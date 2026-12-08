@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# build_dsp.sh - Reproducible SM8850 / Android 16 Hexagon v81 cDSP build + static audit.
+# Link recipe verified on real Redmagic 11 Pro (NX809J, Unsigned PD) by hw-gate #25:
+#   -G0 -fPIC -shared -nodefaultlibs + extracted qurt_hmx_asm.o qurt_user_dma.o
+#   + static v81/G0/pic/libgcc.a libm.a => ZERO NEEDED shared libs (fixes 0x80000406!).
+#
+# Runs inside Docker: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
+# Usage: bash ./dsp/build_dsp.sh [all|sim|host-ref|clean]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+BUILD_DIR="${SCRIPT_DIR}/build"
+GEN_DIR="${BUILD_DIR}/gen"
+
+HEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT:-/opt/hexagon/6.7.0.0}"
+HEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT:-${HEXAGON_SDK_ROOT}/tools/HEXAGON_Tools/21.0.04}"
+TOOLS_BIN="${HEXAGON_TOOLS_ROOT}/Tools/bin"
+
+CC="${TOOLS_BIN}/hexagon-clang"
+OBJDUMP="${TOOLS_BIN}/hexagon-llvm-objdump"
+READELF="${TOOLS_BIN}/hexagon-llvm-readelf"
+SIM="${TOOLS_BIN}/hexagon-sim"
+QAIC="${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin/qaic"
+
+HEX_LIB_PIC="${HEXAGON_TOOLS_ROOT}/Tools/target/hexagon/lib/v81/G0/pic"
+QURT_LIB_PIC="${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/lib/pic/libqurt.a"
+
+MODE="${1:-all}"
+if [[ "${MODE}" == "clean" ]]; then
+    rm -rf "${BUILD_DIR}"
+    echo "[clean] removed ${BUILD_DIR}"
+    exit 0
+fi
+
+mkdir -p "${BUILD_DIR}" "${GEN_DIR}"
+
+if [[ "${MODE}" == "host-ref" ]]; then
+    HOST_CC="${HOST_CC:-clang}"
+    echo "[host-ref] Building portable C11 libq4_host_ref.so & test_golden_host (${HOST_CC})..."
+    HOST_SRCS=(
+        "${SCRIPT_DIR}/q4_iq_tables.c"
+        "${SCRIPT_DIR}/q4_dequant_ref.c"
+        "${SCRIPT_DIR}/q4_matmul.c"
+        "${SCRIPT_DIR}/q4_engine.c"
+        "${SCRIPT_DIR}/deltanet_hmx.c"
+        "${SCRIPT_DIR}/qsa_attn.c"
+        "${SCRIPT_DIR}/moe_fused.c"
+        "${SCRIPT_DIR}/spec_draft.c"
+    )
+    "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
+        "${HOST_SRCS[@]}" -lm -o "${BUILD_DIR}/libq4_host_ref.so"
+    mkdir -p "${BUILD_DIR}/host_obj"
+    HOST_OBJS=()
+    for src in "${HOST_SRCS[@]}"; do
+        base="$(basename "${src}" .c)"
+        hobj="${BUILD_DIR}/host_obj/${base}.o"
+        "${HOST_CC}" -O3 -std=gnu11 -fPIC -pthread \
+            -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+            "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
+            -c "${src}" -o "${hobj}"
+        HOST_OBJS+=("${hobj}")
+    done
+    ar rcs "${BUILD_DIR}/libq4_host_ref.a" "${HOST_OBJS[@]}"
+    if [[ -f "${SCRIPT_DIR}/tests_sim/test_golden_host.c" ]]; then
+        "${HOST_CC}" -O3 -std=gnu11 -pthread \
+            -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+            "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
+            "${SCRIPT_DIR}/tests_sim/test_golden_host.c" \
+            "${BUILD_DIR}/libq4_host_ref.a" -lm -o "${BUILD_DIR}/test_golden_host"
+    fi
+    ls -lh "${BUILD_DIR}/libq4_host_ref.so" "${BUILD_DIR}/libq4_host_ref.a" "${BUILD_DIR}/test_golden_host"
+    exit 0
+fi
+
+ARCH_FLAGS=(
+    -mv81
+    -mhvx
+    -mhvx-length=128B
+    -mhmx
+)
+
+INC_FLAGS=(
+    "-I${GEN_DIR}"
+    "-I${SCRIPT_DIR}"
+    "-I${ROOT_DIR}/include"
+    "-I${HEXAGON_SDK_ROOT}/incs"
+    "-I${HEXAGON_SDK_ROOT}/incs/stddef"
+    "-I${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include/qurt"
+    "-I${HEXAGON_SDK_ROOT}/rtos/qurt/computev81/include/posix"
+    "-I${HEXAGON_SDK_ROOT}/libs/qhl_hmx/inc/qhblas_hmx"
+)
+
+CFLAGS=(
+    "${ARCH_FLAGS[@]}"
+    -O3
+    -G0
+    -std=gnu11
+    -fPIC
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+    -D__V_DYNAMIC__
+    "${INC_FLAGS[@]}"
+)
+
+ASFLAGS=(
+    "${ARCH_FLAGS[@]}"
+    -G0
+    -fPIC
+    "${INC_FLAGS[@]}"
+)
+
+echo "[1/5] Generating FastRPC IDL header, stub, and skel via qaic..."
+"${QAIC}" -mdll -o "${GEN_DIR}" \
+    -I "${HEXAGON_SDK_ROOT}/incs" \
+    -I "${HEXAGON_SDK_ROOT}/incs/stddef" \
+    -I "${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs" \
+    "${SCRIPT_DIR}/q4_dsp.idl"
+# Copy generated header & stub to dsp/build/ for host-runtime convenience.
+cp -f "${GEN_DIR}/q4_dsp.h" "${GEN_DIR}/q4_dsp_stub.c" "${BUILD_DIR}/"
+
+C_SRCS=(
+    "${GEN_DIR}/q4_dsp_skel.c"
+    "${SCRIPT_DIR}/q4_iq_tables.c"
+    "${SCRIPT_DIR}/q4_dequant_ref.c"
+    "${SCRIPT_DIR}/q4_matmul.c"
+    "${SCRIPT_DIR}/q4_engine.c"
+    "${SCRIPT_DIR}/vtcm_mgr.c"
+    "${SCRIPT_DIR}/dma_engine.c"
+    "${SCRIPT_DIR}/q4_dsp_main.c"
+    "${SCRIPT_DIR}/moe_fused.c"
+    "${SCRIPT_DIR}/deltanet_hmx.c"
+    "${SCRIPT_DIR}/qsa_attn.c"
+    "${SCRIPT_DIR}/spec_draft.c"
+)
+
+ASM_SRCS=(
+    "${SCRIPT_DIR}/asm/hvx_dequant_iq.S"
+    "${SCRIPT_DIR}/asm/hmx_gemm_v81.S"
+    "${SCRIPT_DIR}/asm/hvx_elem_v81.S"
+)
+
+OBJS=()
+echo "[2/5] Compiling C sources (hexagon-clang -mv81 -mhvx-length=128B -mhmx -G0)..."
+for src in "${C_SRCS[@]}"; do
+    base="$(basename "${src}" .c)"
+    obj="${BUILD_DIR}/${base}.o"
+    "${CC}" "${CFLAGS[@]}" -c "${src}" -o "${obj}"
+    OBJS+=("${obj}")
+done
+
+echo "[3/5] Assembling hand-scheduled VLIW .S kernels..."
+for src in "${ASM_SRCS[@]}"; do
+    base="$(basename "${src}" .S)"
+    obj="${BUILD_DIR}/${base}.o"
+    "${CC}" "${ASFLAGS[@]}" -c "${src}" -o "${obj}"
+    OBJS+=("${obj}")
+done
+
+echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking libq4_dsp_skel.so (0 NEEDED libs)..."
+(cd "${BUILD_DIR}" && ar x "${QURT_LIB_PIC}" qurt_hmx_asm.o qurt_user_dma.o)
+
+SKEL_SO="${BUILD_DIR}/libq4_dsp_skel.so"
+"${CC}" -mv81 -G0 -fPIC -shared -nodefaultlibs \
+    -Wl,-soname,libq4_dsp_skel.so \
+    -Wl,-Bsymbolic \
+    -Wl,--build-id \
+    -Wl,--no-threads \
+    -Wl,--unresolved-symbols=ignore-all \
+    -Wl,-L"${HEX_LIB_PIC}" \
+    -o "${SKEL_SO}" \
+    "${OBJS[@]}" \
+    "${BUILD_DIR}/qurt_hmx_asm.o" \
+    "${BUILD_DIR}/qurt_user_dma.o" \
+    "${HEX_LIB_PIC}/libgcc.a" \
+    "${HEX_LIB_PIC}/libm.a"
+
+echo "[5/5] Auditing ELF e_flags, NEEDED libs, inner-loop spills, calls & Tools 21.0.04 errata..."
+REPORT="${BUILD_DIR}/spill_report.txt"
+python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" \
+    "${BUILD_DIR}/hvx_dequant_iq.o" "${BUILD_DIR}/hmx_gemm_v81.o" "${BUILD_DIR}/hvx_elem_v81.o" <<'PYEOF'
+import re, subprocess, sys
+
+objdump, readelf, skel_so, report_path, *objs = sys.argv[1:]
+lines_out = []
+errors = 0
+
+hdr = subprocess.check_output([readelf, "-h", skel_so], text=True)
+dyn = subprocess.check_output([readelf, "-d", skel_so], text=True)
+needed = [l.strip() for l in dyn.splitlines() if "(NEEDED)" in l]
+has_v81 = "0x81" in hdr
+lines_out.append(f"[ELF] v81_flag={has_v81}, needed_libs={len(needed)}")
+if not has_v81:
+    lines_out.append("ERROR: missing Hexagon v81 ELF e_flag 0x81")
+    errors += 1
+if needed:
+    lines_out.append(f"ERROR: non-empty NEEDED breaks Android 16 Unsigned PD: {needed}")
+    errors += 1
+
+for obj in objs:
+    dis = subprocess.check_output([objdump, "-d", obj], text=True)
+    fn = "<unknown>"
+    in_loop = False
+    loop_count = 0
+    fn_spills = 0
+    fn_calls = 0
+    fn_ieee = 0
+    for line in dis.splitlines():
+        m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+        if m_fn:
+            fn = m_fn.group(1)
+            in_loop = False
+            continue
+        if re.search(r"\b(sp\d+)?loop[01]\(", line):
+            in_loop = True
+            loop_count += 1
+        if in_loop:
+            if re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r29\b", line, re.I) or \
+               re.search(r"\b(v?mem[bhwd]?u?)\s*\(\s*r30\s*#\s*-", line, re.I):
+                lines_out.append(f"SPILL in {obj}::{fn}: {line.strip()}")
+                fn_spills += 1
+                errors += 1
+            if re.search(r"\bcall\b", line):
+                lines_out.append(f"CALL in loop {obj}::{fn}: {line.strip()}")
+                fn_calls += 1
+                errors += 1
+        # Guard against banned silent-zero experimental -mhvx-ieee-fp opcodes
+        if re.search(r"\.sf\s*(\+)?=\s*v(add|sub|mpy|dmpy)\(", line):
+            lines_out.append(f"BANNED_IEEE_FP in {obj}::{fn}: {line.strip()}")
+            fn_ieee += 1
+            errors += 1
+        if ":endloop0" in line or ":endloop1" in line:
+            in_loop = False
+    ok = (fn_spills == 0 and fn_calls == 0 and fn_ieee == 0)
+    lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
+
+with open(report_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines_out) + "\n")
+print("\n".join(lines_out))
+if errors > 0:
+    print(f"ERROR: {errors} static audit failure(s)!", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+
+ls -lh "${SKEL_SO}" "${BUILD_DIR}/q4_dsp_stub.c" "${BUILD_DIR}/q4_dsp.h" "${REPORT}"
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" ]]; then
+    echo "[sim] Building & running offline hexagon-sim --mv81 parity suite..."
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -std=gnu11 \
+        "-I${SCRIPT_DIR}" \
+        "-I${ROOT_DIR}/include" \
+        "${SCRIPT_DIR}/tests_sim/test_kernels_sim.c" \
+        "${SCRIPT_DIR}/q4_iq_tables.c" \
+        "${SCRIPT_DIR}/q4_dequant_ref.c" \
+        "${SCRIPT_DIR}/asm/hvx_dequant_iq.S" \
+        "${SCRIPT_DIR}/asm/hmx_gemm_v81.S" \
+        "${SCRIPT_DIR}/asm/hvx_elem_v81.S" \
+        -lhexagon -lm -o "${BUILD_DIR}/test_kernels_sim.elf"
+    SIM_OUT="$("${SIM}" --mv81 "${BUILD_DIR}/test_kernels_sim.elf" 2>&1)"
+    echo "${SIM_OUT}"
+    echo "${SIM_OUT}" | grep -q "SIM SUMMARY: fails=0 "
+fi

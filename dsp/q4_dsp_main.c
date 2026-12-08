@@ -1,0 +1,1618 @@
+/* q4_dsp_main.c - FastRPC remote_handle64 entrypoints, DCVS power voting,
+ * 8 MB VTCM + HMX locking, multi-fd RPCMEM DMA-BUF fd->VA resolution (HAP_mmap_get),
+ * persistent QuRT HVX 128B worker pool, and zero-copy atomic q4_ipc_ring_t server loop.
+ *
+ * SM8850 real-silicon rules (#25):
+ *   - Core DCVS_v3(MAX) + CENG_bus(MAX) + HVX(TRUE) + HMX_v2(EXP_MAX) -> 2,112 / 1,785 MHz.
+ *   - NEVER call HAP_power_set_mips_bw without MIPS (drops core 2,112 -> 1,824 MHz).
+ *   - Caller thread MUST hold qurt_hvx_lock(QURT_HVX_MODE_128B) before launching uDMA!
+ */
+#include "q4_dsp_internal.h"
+#include "q4_dsp.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdatomic.h>
+
+#include <qurt.h>
+#include <qurt_hvx.h>
+#include <qurt_hmx.h>
+#include <HAP_power.h>
+#include <HAP_compute_res.h>
+#include <HAP_perf.h>
+#include <HAP_mem.h>
+#include <HAP_farf.h>
+
+/* Weak declarations for DMA-BUF fd -> cDSP VA resolution (available on SM8850 Unsigned PD). */
+#pragma weak HAP_mem_request
+extern int HAP_mmap_get(int fd, void **vaddr, uint64 *paddr) __attribute__((weak));
+extern int HAP_mmap_put(int fd) __attribute__((weak));
+
+typedef struct {
+    int32_t  fd;
+    uint8_t  in_use;
+    uint8_t  needs_unmap; /* 1 = mapped via HAP_MEM_MAP (DELAYED_EXT=18), 0 = GET_FD_INFO (EXT=17) */
+    uint8_t  is_wb;       /* 1 = HAP_MEM_CACHE_WRITEBACK, 0 = HAP_MEM_CACHE_NON_SHARED */
+    uint8_t  pad;
+    uint64_t dsp_va;
+    uint64_t len;
+} q4_ext_map_entry_t;
+
+#define Q4_WORKER_STACK_BYTES 65536u
+
+typedef struct {
+    q4_dsp_session_t *sess;
+    uint32_t          worker_id;
+    qurt_thread_t     tid;
+    uint8_t          *stack;
+} q4_worker_t;
+
+struct q4_dsp_session {
+    void            *pwr_ctx;
+    int32_t          power_rc;
+    uint32_t         dcvs_corner;
+    int32_t          hmx_lock_rc;
+    int              hmx_lock_via_hap; /* 1 = HAP_compute_res_hmx_lock, 0 = qurt_hmx_lock */
+    int              hmx_available;
+    uint32_t         hw_threads;
+    uint32_t         hvx_128b_units;
+    uint32_t         hmx_units;
+    int              initialized;
+
+    q4_vtcm_arena_t  vtcm;
+    q4_dma_ctx_t     dma;
+    q4_engine_ctx_t  engine;
+
+    /* Multi-fd RPCMEM DMA-BUF region table (mirrored from q4_ipc_ring_t.regions) */
+    q4_mem_region_t    regions[Q4_MAX_MEM_REGIONS];
+    q4_ext_map_entry_t ext_maps[Q4_MAX_MEM_REGIONS];
+    q4_state_desc_t    state;
+    q4_prof_t          cum_prof;
+
+    /* Persistent QuRT HVX 128B worker pool */
+    uint32_t         n_workers;
+    int              pool_started;
+    q4_worker_t      workers[Q4_DSP_MAX_WORKERS];
+    _Atomic uint32_t job_epoch;
+    _Atomic uint32_t job_done;
+    _Atomic uint32_t pool_stop;
+    q4_work_fn_t     job_fn;
+    void            *job_arg;
+
+    /* Zero-copy shared-memory atomic ring buffer (uncached RPCMEM, 64 KiB) */
+    q4_ipc_ring_t   *ring;
+    uint32_t         ring_bytes;
+    _Atomic uint32_t ring_stop;
+};
+
+/* Tandem power-mode switching (#72 / #84):
+ *   turbo_active = 1: DCVS_v3(MAX) + CENG_bus(MAX) + HVX(TRUE) + HMX_v2(EXP_MAX) -> 2,112 / 1,785 MHz.
+ *   turbo_active = 0: DCVS_v3(SVS2, dcvs_enable=TRUE, sleep_disable=FALSE) + CENG_bus(SVS2)
+ *                     + HMX_v2(pick_default=TRUE, min=MIN) -> standby ~0.22 W (down from ~0.76 W).
+ *   NEVER call HAP_power_set_mips_bw without MIPS (drops core 2,112 -> 1,824 MHz per #25!). */
+static int32_t q4_set_power(q4_dsp_session_t *s, int turbo_active) {
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_enable     = turbo_active ? FALSE : TRUE;
+    req.dcvs_v3.dcvs_option     = turbo_active ? HAP_DCVS_V2_PERFORMANCE_MODE
+                                               : HAP_DCVS_V2_POWER_SAVER_MODE;
+    HAP_dcvs_voltage_corner_t corner = turbo_active ? HAP_DCVS_VCORNER_MAX
+                                                    : HAP_DCVS_VCORNER_SVS2;
+    req.dcvs_v3.set_bus_params           = TRUE;
+    req.dcvs_v3.bus_params.min_corner    = corner;
+    req.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.target_corner = corner;
+    req.dcvs_v3.set_core_params          = TRUE;
+    req.dcvs_v3.core_params.min_corner   = corner;
+    req.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.target_corner= corner;
+    req.dcvs_v3.set_sleep_disable        = TRUE;
+    req.dcvs_v3.sleep_disable            = turbo_active ? TRUE : FALSE;
+    int32_t rc = (int32_t)HAP_power_set(s->pwr_ctx, &req);
+    s->dcvs_corner = (uint32_t)corner;
+
+    if (turbo_active) {
+        /* Vote max CENG bus corner (also lifts CPU 6T NEON 54->73 GB/s per #62!). */
+        memset(&req, 0, sizeof(req));
+        req.type = HAP_power_set_CENG_bus;
+        req.ceng_bus.min_corner    = HAP_DCVS_VCORNER_MAX;
+        req.ceng_bus.max_corner    = HAP_DCVS_VCORNER_MAX;
+        req.ceng_bus.target_corner = HAP_DCVS_VCORNER_MAX;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+
+        memset(&req, 0, sizeof(req));
+        req.type = HAP_power_set_HVX;
+        req.hvx.power_up = TRUE;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+
+        /* HMX_v2 with EXP_MAX locks HMX to 1,785 MHz on SM8850 (fallback to legacy HMX). */
+        memset(&req, 0, sizeof(req));
+        req.type = HAP_power_set_HMX_v2;
+        req.hmx_v2.set_power     = TRUE;
+        req.hmx_v2.power_up      = TRUE;
+        req.hmx_v2.set_clock     = TRUE;
+        req.hmx_v2.pick_default  = FALSE;
+        req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
+        if (HAP_power_set(s->pwr_ctx, &req) != 0) {
+            memset(&req, 0, sizeof(req));
+            req.type = HAP_power_set_HMX;
+            req.hmx.power_up = TRUE;
+            (void)HAP_power_set(s->pwr_ctx, &req);
+        }
+    } else {
+        /* Release max CENG bus & HMX clock floors while idle (keep HVX/HMX power attached
+         * safely to our active HAP_compute_res context and persistent HVX worker pool!). */
+        memset(&req, 0, sizeof(req));
+        req.type = HAP_power_set_CENG_bus;
+        req.ceng_bus.min_corner    = HAP_DCVS_VCORNER_SVS2;
+        req.ceng_bus.max_corner    = HAP_DCVS_VCORNER_MAX;
+        req.ceng_bus.target_corner = HAP_DCVS_VCORNER_SVS2;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+
+        memset(&req, 0, sizeof(req));
+        req.type = HAP_power_set_HMX_v2;
+        req.hmx_v2.set_power     = FALSE;
+        req.hmx_v2.set_clock     = TRUE;
+        req.hmx_v2.pick_default  = TRUE; /* tracks Q6 core corner (SVS2); target_corner must be 0 */
+        req.hmx_v2.target_corner = (HAP_dcvs_exp_voltage_corner_t)0;
+        req.hmx_v2.min_corner    = HAP_DCVS_EXP_VCORNER_MIN;
+        req.hmx_v2.max_corner    = HAP_DCVS_EXP_VCORNER_MAX;
+        (void)HAP_power_set(s->pwr_ctx, &req);
+    }
+    return rc;
+}
+
+uint32_t q4_session_n_workers(const q4_dsp_session_t *s) {
+    return (s && s->pool_started && s->n_workers > 0u) ? s->n_workers : 1u;
+}
+
+uint64_t q4_session_watchdog_limit(const q4_dsp_session_t *s) {
+    if (s && s->ring && s->ring->watchdog_max_pcycles > 0ULL) {
+        return s->ring->watchdog_max_pcycles;
+    }
+    return Q4_DEFAULT_WATCHDOG_PCYCLES;
+}
+
+int q4_session_abort_requested(const q4_dsp_session_t *s) {
+    if (!s) return 0;
+    if (atomic_load_explicit(&s->ring_stop, memory_order_acquire)) return 1;
+    if (s->ring) {
+        /* Host-only cacheline [128..255] (NG-ISA-10 / #71): invalidate before reading. */
+        q4_dcache_invalidate(&s->ring->cmd_head, Q4_IPC_CACHELINE);
+        if (__atomic_load_n(&s->ring->abort_miss_wait, __ATOMIC_ACQUIRE)) return 1;
+        if (__atomic_load_n(&s->ring->shutdown_req, __ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
+}
+
+q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *s) { return s ? &s->vtcm : NULL; }
+q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *s)  { return s ? &s->dma  : NULL; }
+
+int q4_session_lock_hmx(q4_dsp_session_t *s) {
+    if (!s || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    int rc = s->hmx_lock_via_hap
+           ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
+           : qurt_hmx_lock();
+    return (rc == 0) ? Q4_OK : Q4_ERR_HMX_LOCK;
+}
+
+void q4_session_unlock_hmx(q4_dsp_session_t *s) {
+    if (!s || !s->hmx_available) return;
+    if (s->hmx_lock_via_hap) {
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        (void)qurt_hmx_unlock();
+    }
+}
+
+static uint32_t q4_get_clk_mhz(const q4_dsp_session_t *s) {
+    HAP_power_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.type = HAP_power_get_clk_Freq;
+    if (HAP_power_get(s->pwr_ctx, &resp) == 0) {
+        return resp.clkFreqHz / 1000000u;
+    }
+    return 0u;
+}
+
+static void q4_worker_entry(void *arg) {
+    q4_worker_t *w = (q4_worker_t *)arg;
+    q4_dsp_session_t *s = w->sess;
+    (void)qurt_hvx_lock(QURT_HVX_MODE_128B);
+
+    uint32_t seen = 0u;
+    for (;;) {
+        uint32_t cur = atomic_load_explicit(&s->job_epoch, memory_order_acquire);
+        uint32_t spins = 0u;
+        while (cur == seen) {
+            if (atomic_load_explicit(&s->pool_stop, memory_order_acquire)) {
+                goto out;
+            }
+            if (++spins > 4096u) {
+                (void)qurt_futex_wait((void *)&s->job_epoch, seen);
+                spins = 0u;
+            } else {
+                __asm__ volatile("pause(#16)" ::: "memory");
+            }
+            cur = atomic_load_explicit(&s->job_epoch, memory_order_acquire);
+        }
+        seen = cur;
+        if (s->job_fn) {
+            s->job_fn(s->job_arg, w->worker_id, s->n_workers);
+        }
+        atomic_fetch_add_explicit(&s->job_done, 1u, memory_order_release);
+    }
+
+out:
+    (void)qurt_hvx_unlock();
+}
+
+static void q4_pool_stop(q4_dsp_session_t *s) {
+    if (!s->pool_started) return;
+    atomic_store_explicit(&s->pool_stop, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_release);
+    (void)qurt_futex_wake((void *)&s->job_epoch, (int)s->n_workers);
+    for (uint32_t i = 1u; i < s->n_workers; i++) {
+        int st = 0;
+        (void)qurt_thread_join(s->workers[i].tid, &st);
+        free(s->workers[i].stack);
+        s->workers[i].stack = NULL;
+    }
+    s->pool_started = 0;
+    s->n_workers = 0u;
+}
+
+static int q4_pool_start(q4_dsp_session_t *s, uint32_t n_workers) {
+    q4_pool_stop(s);
+    if (n_workers < 1u) n_workers = 1u;
+    if (n_workers > Q4_DSP_MAX_WORKERS) n_workers = Q4_DSP_MAX_WORKERS;
+
+    atomic_store(&s->job_epoch, 0u);
+    atomic_store(&s->job_done, 0u);
+    atomic_store(&s->pool_stop, 0u);
+    s->job_fn    = NULL;
+    s->job_arg   = NULL;
+    s->n_workers = n_workers;
+
+    for (uint32_t i = 1u; i < n_workers; i++) {
+        q4_worker_t *w = &s->workers[i];
+        w->sess      = s;
+        w->worker_id = i;
+        w->stack     = (uint8_t *)memalign(16u, Q4_WORKER_STACK_BYTES);
+        if (!w->stack) {
+            s->n_workers    = i;
+            s->pool_started = 1;
+            q4_pool_stop(s);
+            return Q4_ERR_INTERNAL;
+        }
+        qurt_thread_attr_t ta;
+        qurt_thread_attr_init(&ta);
+        qurt_thread_attr_set_stack_addr(&ta, w->stack);
+        qurt_thread_attr_set_stack_size(&ta, Q4_WORKER_STACK_BYTES);
+        qurt_thread_attr_set_priority(&ta, 100u);
+        if (qurt_thread_create(&w->tid, &ta, q4_worker_entry, w) != QURT_EOK) {
+            free(w->stack);
+            w->stack        = NULL;
+            s->n_workers    = i;
+            s->pool_started = 1;
+            q4_pool_stop(s);
+            return Q4_ERR_INTERNAL;
+        }
+    }
+    s->pool_started = 1;
+    return Q4_OK;
+}
+
+void q4_pool_dispatch(q4_dsp_session_t *s, q4_work_fn_t fn, void *arg) {
+    if (!s || !fn) return;
+    if (!s->pool_started || s->n_workers <= 1u) {
+        fn(arg, 0u, 1u);
+        return;
+    }
+    s->job_fn  = fn;
+    s->job_arg = arg;
+    atomic_store_explicit(&s->job_done, 0u, memory_order_release);
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_release);
+    (void)qurt_futex_wake((void *)&s->job_epoch, (int)(s->n_workers - 1u));
+
+    fn(arg, 0u, s->n_workers);
+
+    uint32_t expect = s->n_workers - 1u;
+    while (atomic_load_explicit(&s->job_done, memory_order_acquire) < expect) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+}
+
+/* ---- Local A/B kernel microbench helper (C ref vs v81 VLIW .S) ---- */
+static float q4_ref_sum_sq_f32(const float *x, uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) acc += x[i] * x[i];
+    return acc;
+}
+
+static float q4_ref_dot_f32(const float *a, const float *b, uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) acc += a[i] * b[i];
+    return acc;
+}
+
+static int32_t q4_ref_dot_i8(const int8_t *a, const int8_t *b, uint32_t n) {
+    int32_t acc = 0;
+    for (uint32_t i = 0u; i < n; i++) acc += (int32_t)a[i] * (int32_t)b[i];
+    return acc;
+}
+
+static int32_t q4_ref_dot_u8_i8(const uint8_t *a, const int8_t *b, uint32_t n) {
+    int32_t acc = 0;
+    for (uint32_t i = 0u; i < n; i++) acc += (int32_t)a[i] * (int32_t)b[i];
+    return acc;
+}
+
+static int32_t q4_ref_w1_popcnt(const uint8_t *a, const uint8_t *b, uint32_t n_bytes) {
+    int32_t mm = 0;
+    for (uint32_t i = 0u; i < n_bytes; i++) mm += __builtin_popcount((uint32_t)(a[i] ^ b[i]));
+    return (int32_t)(n_bytes * 8u) - 2 * mm;
+}
+
+static int q4_run_bench_kernel(q4_dsp_session_t *s, uint32_t kernel_id,
+                               uint32_t k, uint32_t iters, uint32_t use_ref,
+                               int have_hvx_lock,
+                               uint64_t *usec, uint64_t *pcycles, float *checksum) {
+    if (!s || !s->vtcm.moe.expert_buf[0] || !s->vtcm.moe.expert_buf[1]) return Q4_ERR_OOM_VTCM;
+    if (iters == 0u) iters = 1u;
+    if (k < 128u) k = 2048u;
+    k &= ~127u;
+    if (k * 4u > s->vtcm.moe.expert_buf_bytes) k = (s->vtcm.moe.expert_buf_bytes / 4u) & ~127u;
+
+    if (!have_hvx_lock) {
+        if (qurt_hvx_lock(QURT_HVX_MODE_128B) != QURT_EOK) return Q4_ERR_INTERNAL;
+    }
+
+    uint8_t *buf_a = s->vtcm.moe.expert_buf[0];
+    uint8_t *buf_b = s->vtcm.moe.expert_buf[1];
+    float acc = 0.0f;
+    uint64_t u0 = HAP_perf_get_time_us();
+    uint64_t c0 = HAP_perf_get_pcycles();
+
+    if (kernel_id == 0u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            int32_t r = use_ref ? q4_ref_dot_i8((const int8_t *)buf_a, (const int8_t *)buf_b, k)
+                                : q4_hvx_dot_i8_i8_v81((const int8_t *)buf_a, (const int8_t *)buf_b, k);
+            acc += (float)r;
+        }
+    } else if (kernel_id == 1u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += use_ref ? q4_ref_sum_sq_f32((const float *)buf_a, k)
+                           : q4_hvx_sum_sq_f32_v81((const float *)buf_a, k);
+        }
+    } else if (kernel_id == 2u) {
+        uint32_t n = k & ~511u;
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += (float)q4_hvx_stream_read_nt_v81(buf_a, n);
+        }
+    } else if (kernel_id == 3u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += q4_hvx_dot_f16_f16_v81((const uint16_t *)buf_a, (const uint16_t *)buf_b, k);
+        }
+    } else if (kernel_id == 4u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += q4_hvx_dot_bf16_bf16_v81((const uint16_t *)buf_a, (const uint16_t *)buf_b, k);
+        }
+    } else if (kernel_id == 5u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += use_ref ? q4_ref_dot_f32((const float *)buf_a, (const float *)buf_b, k)
+                           : q4_hvx_dot_f32_f32_v81((const float *)buf_a, (const float *)buf_b, k);
+        }
+    } else if (kernel_id == 6u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += (float)(use_ref ? q4_ref_dot_u8_i8(buf_a, (const int8_t *)buf_b, k)
+                                   : q4_hvx_dot_u8_i8_v81(buf_a, (const int8_t *)buf_b, k));
+        }
+    } else if (kernel_id == 7u) {
+        uint32_t nb = (k >> 3) & ~127u;
+        if (nb < 128u) nb = 128u;
+        for (uint32_t it = 0u; it < iters; it++) {
+            acc += (float)(use_ref ? q4_ref_w1_popcnt(buf_a, buf_b, nb)
+                                   : q4_hvx_xnor_popcnt_w1_v81(buf_a, buf_b, nb));
+        }
+    } else if (kernel_id == 8u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            if (use_ref) (void)q4_fwht_apply_ref((float *)buf_a, k, 64u, 0u, 0u);
+            else         q4_hvx_fwht64_f32_v81((float *)buf_a, k >> 6);
+        }
+        acc = ((const float *)buf_a)[0];
+    } else if (kernel_id == 9u) {
+        for (uint32_t it = 0u; it < iters; it++) {
+            q4_hvx_unpack_tile32_w4_f16_magic_v81((uint16_t *)buf_b, buf_a);
+        }
+        acc = (float)((const uint16_t *)buf_b)[0];
+    } else if (kernel_id == 10u) {
+        /* Live-silicon NG-ISA-11 + TILE32 .S self-test (#147/#148):
+         * returns Q4_OK & *checksum == 0.0f iff every zero-lane, mixed-zero, subnormal FP16,
+         * W4/W6/Q8 fused dot, and qf32 reduction matches exact IEEE-754 reference! */
+        uint32_t fmask = 0u;
+        int32_t  *dots = (int32_t  *)(buf_a + 0u);
+        int32_t  *xsum = (int32_t  *)(buf_a + 512u);
+        uint16_t *sr   = (uint16_t *)(buf_a + 1024u);
+        float    *xd   = (float    *)(buf_a + 1536u);
+        float    *zf   = (float    *)(buf_a + 2048u);
+        uint16_t *zh   = (uint16_t *)(buf_a + 2560u);
+        uint8_t  *wraw = (uint8_t  *)(buf_b + 0u);
+        int8_t   *xq   = (int8_t   *)(buf_b + 4096u);
+        uint8_t  *unp  = (uint8_t  *)(buf_b + 8192u);
+        int32_t  *dref = (int32_t  *)(buf_b + 12288u);
+        memset(dots, 0, 256u); memset(xsum, 0, 256u);
+        memset(sr, 0, 256u);   memset(xd, 0, 256u);
+        memset(zf, 0, 512u);   memset(zh, 0, 512u);
+        /* Bit 0: all-zero scale_dot must be exact 0.0f (NOT 0x76800001!) */
+        if (q4_hvx_scale_dot_g64_32_v81(dots, xsum, sr, xd, 0, 1u) != 0.0f) fmask |= 1u;
+        /* Bit 1: 1 nonzero lane (1e-6) + 31 zero lanes */
+        dots[0] = 1; sr[0] = 0x3C00u; xd[0] = 1e-6f;
+        if (fabsf(q4_hvx_scale_dot_g64_32_v81(dots, xsum, sr, xd, 0, 1u) - 1e-6f) > 1e-11f) fmask |= 2u;
+        /* Bit 2: min FP16 subnormal 0x0001 (non-FTZ: 2^-24 * 1000000) */
+        dots[0] = 1000000; sr[0] = 0x0001u; xd[0] = 1.0f;
+        float exp_sub = q4_f16_to_f32_bits(0x0001u) * 1000000.0f;
+        if (fabsf(q4_hvx_scale_dot_g64_32_v81(dots, xsum, sr, xd, 0, 1u) - exp_sub) > 1e-6f) fmask |= 4u;
+        /* Bit 3: odd row sr_hi_half=1 & bias_c=63 & n_vec32=2 */
+        for (uint32_t g = 0u; g < 64u; g++) {
+            dots[g] = ((g & 3u) == 0u) ? 0 : (int32_t)(g * 31u - 500);
+            xsum[g] = (int32_t)(g * 7u - 100);
+            sr[g]   = q4_f32_to_f16_bits(((g & 1u) ? -0.02f : 0.03f) * (float)(1u + (g & 7u)));
+            xd[g]   = 0.05f;
+        }
+        float ref_hi = 0.0f, ref_nv2 = 0.0f;
+        for (uint32_t g = 0u; g < 32u; g++) {
+            ref_hi += (q4_f16_to_f32_bits(sr[32u + g]) * xd[g]) * (float)(2 * dots[g] - 63 * xsum[g]);
+        }
+        for (uint32_t g = 0u; g < 64u; g++) {
+            ref_nv2 += (q4_f16_to_f32_bits(sr[g]) * xd[g]) * (float)(2 * dots[g] - 15 * xsum[g]);
+        }
+        if (fabsf(q4_hvx_scale_dot_g64_32_v81(dots, xsum, sr, xd, 63, 0x80000001u) - ref_hi) > 1e-3f) fmask |= 8u;
+        if (fabsf(q4_hvx_scale_dot_g64_32_v81(dots, xsum, sr, xd, 15, 2u) - ref_nv2) > 1e-3f) fmask |= 16u;
+        /* Bit 4: fused W4, W6, Q8 exact int32 dot parity */
+        for (uint32_t i = 0u; i < 2048u; i++) {
+            wraw[i] = (uint8_t)((i * 53u + 17u) & 0xFFu);
+            xq[i]   = (int8_t)(((int)(i * 19u + 3u) % 251) - 125);
+        }
+        q4_hvx_dot_t32_w4_g64_v81(wraw, xq, 8u, dots);
+        for (uint32_t b = 0u; b < 8u; b++) {
+            q4_hvx_unpack_tile32_w4_u8_v81(unp, wraw + b * 128u);
+            q4_hvx_dot_u8_g64_pairs_v81(unp, xq + b * 256u, 2u, dref + b * 4u);
+        }
+        if (memcmp(dots, dref, 32u * sizeof(int32_t)) != 0) fmask |= 32u;
+        q4_hvx_dot_t32_w6_g64_v81(wraw, wraw + 1024u, xq, 4u, dots);
+        for (uint32_t b = 0u; b < 4u; b++) {
+            q4_hvx_unpack_tile32_w6_u8_v81(unp, wraw + b * 256u, wraw + 1024u + b * 128u);
+            q4_hvx_dot_u8_g64_pairs_v81(unp, xq + b * 512u, 4u, dref + b * 8u);
+        }
+        if (memcmp(dots, dref, 32u * sizeof(int32_t)) != 0) fmask |= 64u;
+        q4_hvx_dot_i8_g64_pairs_v81((const int8_t *)wraw, xq, 16u, dots);
+        for (uint32_t g = 0u; g < 32u; g++) {
+            int32_t sv = 0;
+            for (uint32_t c = 0u; c < 64u; c++) sv += (int32_t)((const int8_t *)wraw)[g * 64u + c] * (int32_t)xq[g * 64u + c];
+            if (dots[g] != sv) { fmask |= 128u; break; }
+        }
+        /* Bit 8: all other 5 qf32 reduction kernels return exact 0.0f on all-zero */
+        if (q4_hvx_dot_f32_f32_v81(zf, zf, 128u) != 0.0f ||
+            q4_hvx_dot_f16_f16_v81(zh, zh, 128u) != 0.0f ||
+            q4_hvx_dot_bf16_bf16_v81(zh, zh, 128u) != 0.0f ||
+            q4_hvx_dot_bf16_f32_v81(zh, zf, 128u) != 0.0f ||
+            q4_hvx_sum_sq_f32_v81(zf, 128u) != 0.0f) {
+            fmask |= 256u;
+        }
+        acc = (float)fmask;
+        if (fmask != 0u) {
+            uint64_t c1e = HAP_perf_get_pcycles();
+            uint64_t u1e = HAP_perf_get_time_us();
+            if (!have_hvx_lock) (void)qurt_hvx_unlock();
+            *usec = u1e - u0; *pcycles = c1e - c0; *checksum = acc;
+            return Q4_ERR_INTERNAL;
+        }
+    }
+
+    uint64_t c1 = HAP_perf_get_pcycles();
+    uint64_t u1 = HAP_perf_get_time_us();
+    if (!have_hvx_lock) {
+        (void)qurt_hvx_unlock();
+    }
+
+    *usec     = u1 - u0;
+    *pcycles  = c1 - c0;
+    *checksum = acc;
+    return Q4_OK;
+}
+
+static void q4_accum_prof(q4_prof_t *dst, const q4_prof_t *src) {
+    dst->total_pcycles           += src->total_pcycles;
+    dst->hc_pcycles              += src->hc_pcycles;
+    dst->gdn_proj_pcycles        += src->gdn_proj_pcycles;
+    dst->gdn_conv_pcycles        += src->gdn_conv_pcycles;
+    dst->gdn_rec_pcycles         += src->gdn_rec_pcycles;
+    dst->gdn_norm_gate_pcycles   += src->gdn_norm_gate_pcycles;
+    dst->qsa_proj_pcycles        += src->qsa_proj_pcycles;
+    dst->qsa_idx_pcycles         += src->qsa_idx_pcycles;
+    dst->qsa_attn_pcycles        += src->qsa_attn_pcycles;
+    dst->ple_pcycles             += src->ple_pcycles;
+    dst->moe_router_pcycles      += src->moe_router_pcycles;
+    dst->moe_shared_pcycles      += src->moe_shared_pcycles;
+    dst->moe_routed_hit_pcycles  += src->moe_routed_hit_pcycles;
+    dst->moe_miss_wait_pcycles   += src->moe_miss_wait_pcycles;
+    dst->moe_routed_miss_pcycles += src->moe_routed_miss_pcycles;
+    dst->lm_head_pcycles         += src->lm_head_pcycles;
+    dst->mtp_pcycles             += src->mtp_pcycles;
+    dst->dflash2_pcycles         += src->dflash2_pcycles;
+    dst->dma_wait_pcycles        += src->dma_wait_pcycles;
+    dst->fwht_pcycles            += src->fwht_pcycles;
+    dst->hmx_pcycles             += src->hmx_pcycles;
+    dst->ddr_bytes_read          += src->ddr_bytes_read;
+    dst->ufs_bytes_read          += src->ufs_bytes_read;
+    dst->exp_hits                += src->exp_hits;
+    dst->exp_misses              += src->exp_misses;
+    dst->exp_sme_offloaded       += src->exp_sme_offloaded;
+    dst->exp_unique_total        += src->exp_unique_total;
+    dst->scalar_fallbacks        += src->scalar_fallbacks;
+    dst->tile32_scalar_fallbacks += src->tile32_scalar_fallbacks;
+}
+
+static void q4_ext_map_record(q4_dsp_session_t *s, int32_t fd, uint64_t va,
+                              uint64_t len, uint8_t needs_unmap, uint8_t is_wb) {
+    if (!s || fd < 0 || va == 0ULL) return;
+    int free_idx = -1;
+    for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
+        if (s->ext_maps[i].in_use && s->ext_maps[i].fd == fd) {
+            s->ext_maps[i].dsp_va      = va;
+            s->ext_maps[i].len         = len;
+            s->ext_maps[i].needs_unmap = needs_unmap;
+            s->ext_maps[i].is_wb       = is_wb;
+            return;
+        }
+        if (!s->ext_maps[i].in_use && free_idx < 0) free_idx = (int)i;
+    }
+    if (free_idx >= 0) {
+        q4_ext_map_entry_t *e = &s->ext_maps[free_idx];
+        e->fd          = fd;
+        e->in_use      = 1u;
+        e->needs_unmap = needs_unmap;
+        e->is_wb       = is_wb;
+        e->dsp_va      = va;
+        e->len         = len;
+    }
+}
+
+/* Resolve or map a 40-bit extended-VA DMA-BUF fd via weak HAP_mem_request (#131/#134/#137):
+ *   - FASTRPC_MAP_FD_EXTENDED=17: HAP_GET_FD_INFO returns live 40-bit VA (needs_unmap=0).
+ *   - FASTRPC_MAP_FD_DELAYED_EXTENDED=18: tries HAP_MEM_CACHE_WRITEBACK|READ first,
+ *     falling back to HAP_MEM_CACHE_NON_SHARED|READ (both w/ EXTENDED_MAP=2, needs_unmap=1). */
+static int q4_ext_map_fd_va(q4_dsp_session_t *s, int32_t fd, uint64_t hint_len,
+                            int32_t *out_rc, uint64_t *out_va, uint64_t *out_pa) {
+    *out_rc = -99;
+    *out_va = 0ULL;
+    *out_pa = 0ULL;
+    if (!HAP_mem_request) return -99;
+
+    HAP_mem_req_payload_t g;
+    memset(&g, 0, sizeof(g));
+    g.request_id = HAP_GET_FD_INFO;
+    g.getfd.fd   = (int)fd;
+    int grc = HAP_mem_request(&g);
+    if (grc == 0 && g.getfd.va != 0ULL) {
+        *out_rc = 0;
+        *out_va = g.getfd.va;
+        *out_pa = g.getfd.pa;
+        if (q4_va_is_ext40(g.getfd.va)) {
+            q4_ext_map_record(s, fd, g.getfd.va, g.getfd.len ? g.getfd.len : hint_len, 0u, 0u);
+        }
+        return 0;
+    }
+
+    uint64_t map_len = (grc == 0 && g.getfd.len > 0ULL) ? g.getfd.len : hint_len;
+    if (map_len == 0ULL) {
+        *out_rc = (grc != 0) ? (int32_t)grc : -1;
+        return *out_rc;
+    }
+
+    /* Try WRITEBACK|READ first (to test recovering 62.5 -> 71.4 GB/s on sid=13 per #131/#134),
+     * then fall back to live-verified NON_SHARED|READ. */
+    const uint32_t prots[2] = {
+        (uint32_t)(HAP_MEM_CACHE_WRITEBACK  | HAP_PROT_READ),
+        (uint32_t)(HAP_MEM_CACHE_NON_SHARED | HAP_PROT_READ)
+    };
+    int mrc = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        HAP_mem_req_payload_t p;
+        memset(&p, 0, sizeof(p));
+        p.request_id  = HAP_MEM_MAP;
+        p.mmap.addr   = 0ULL;
+        p.mmap.len    = map_len;
+        p.mmap.fd     = (int)fd;
+        p.mmap.dsp_pa = 0ULL;
+        p.mmap.prot   = prots[attempt];
+        p.mmap.flags  = HAP_MEM_FLAGS_EXTENDED_MAP;
+        mrc = HAP_mem_request(&p);
+        if (mrc == 0 && p.mmap.dsp_va != 0ULL) {
+            uint64_t pa = p.mmap.dsp_pa;
+            if (pa == 0ULL) {
+                memset(&g, 0, sizeof(g));
+                g.request_id = HAP_GET_FD_INFO;
+                g.getfd.fd   = (int)fd;
+                if (HAP_mem_request(&g) == 0) pa = g.getfd.pa;
+            }
+            q4_ext_map_record(s, fd, p.mmap.dsp_va, map_len, 1u, (attempt == 0) ? 1u : 0u);
+            *out_rc = 0;
+            *out_va = p.mmap.dsp_va;
+            *out_pa = pa;
+            return 0;
+        }
+    }
+    *out_rc = (int32_t)mrc;
+    return mrc;
+}
+
+static void q4_ext_unmap_all(q4_dsp_session_t *s) {
+    if (!s) return;
+    for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
+        q4_ext_map_entry_t *e = &s->ext_maps[i];
+        if (!e->in_use) continue;
+        if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
+            HAP_mem_req_payload_t p;
+            memset(&p, 0, sizeof(p));
+            p.request_id    = HAP_MEM_UNMAP;
+            p.munmap.dsp_va = e->dsp_va;
+            p.munmap.len    = e->len;
+            (void)HAP_mem_request(&p);
+        }
+        memset(e, 0, sizeof(*e));
+    }
+}
+
+static size_t q4_ckpt_total_bytes(const q4_state_desc_t *st) {
+    if (!st) return 0u;
+    size_t n = sizeof(uint32_t);
+    if (st->gdn_s_vaddr) {
+        size_t el = (st->gdn_state_dtype == 1u) ? 2u : 4u;
+        n += (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * el;
+    }
+    if (st->gdn_conv_vaddr) {
+        n += (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+    }
+    if (st->ple_conv_hist_vaddr) {
+        n += (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+    }
+    return n;
+}
+
+static inline void q4_sync_ring_state(q4_ipc_ring_t *ring, const q4_state_desc_t *st) {
+    if (!ring || !st) return;
+    ring->state = *st;
+    q4_dcache_clean(&ring->state, sizeof(ring->state));
+}
+
+/* ---- Atomic command dispatcher for q4_ipc_ring_t (caller holds HVX 128B lock!) ---- */
+static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
+                            const q4_cmd_t *cmd, q4_cpl_t *cpl, int have_hvx_lock) {
+    memset(cpl, 0, sizeof(*cpl));
+    cpl->seq    = cmd->seq;
+    cpl->opcode = cmd->opcode;
+
+    uint64_t u0 = HAP_perf_get_time_us();
+    uint64_t c0 = HAP_perf_get_pcycles();
+    int32_t  st = Q4_OK;
+    if (s->initialized && s->engine.ready) {
+        __atomic_store_n(&s->engine.scalar_fallbacks, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->engine.tile32_scalar_fallbacks, 0u, __ATOMIC_RELAXED);
+    }
+
+    switch (cmd->opcode) {
+        case Q4_OP_NOP:
+            break;
+        case Q4_OP_PING:
+            cpl->out_val[0] = (uint64_t)q4_get_clk_mhz(s);
+            cpl->out_val[1] = (uint64_t)s->vtcm.usable_size;
+            cpl->out_val[2] = (uint64_t)s->n_workers;
+            cpl->out_val[3] = (uint64_t)s->hmx_available;
+            break;
+        case Q4_OP_INIT: {
+            if (ring) {
+                /* NG-ISA-10 (#71 / #74): invalidate host-populated header, regions, state,
+                 * AND miss_mb line 0 (cpu_{x_moe,y_out}_dsp_vaddr) + line 1 once at INIT! */
+                q4_dcache_invalidate(ring, Q4_IPC_CACHELINE);
+                q4_dcache_invalidate(ring->regions, sizeof(ring->regions));
+                q4_dcache_invalidate(&ring->state, sizeof(ring->state));
+                q4_dcache_invalidate(&ring->miss_mb, Q4_IPC_CACHELINE);
+                q4_dcache_invalidate(&ring->miss_mb.host_ack_seq, Q4_IPC_CACHELINE);
+                memcpy(s->regions, ring->regions, sizeof(s->regions));
+                memcpy(&s->state, &ring->state, sizeof(s->state));
+                if (ring->requested_threads > 0u && ring->requested_threads != s->n_workers) {
+                    st = q4_pool_start(s, ring->requested_threads);
+                }
+            }
+            /* Invalidate metadata tables & expert slot table headers in case of PD reuse. */
+            if (s->state.rm_header_vaddr) {
+                const q4_rm_header_t *rh = (const q4_rm_header_t *)(uintptr_t)s->state.rm_header_vaddr;
+                q4_dcache_invalidate(rh, sizeof(*rh));
+                if (rh->magic == Q4_MAGIC_RM) {
+                    if (s->state.tensor_dir_vaddr && rh->tensor_count > 0ULL && rh->tensor_count <= 65536ULL) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)s->state.tensor_dir_vaddr,
+                                             (size_t)rh->tensor_count * sizeof(q4_tensor_desc_t));
+                    }
+                    if (s->state.expert_dir_vaddr && rh->expert_count > 0ULL && rh->expert_count <= 65536ULL) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)s->state.expert_dir_vaddr,
+                                             (size_t)rh->expert_count * sizeof(q4_expert_desc_t));
+                    }
+                }
+            }
+            if (s->state.df_header_vaddr) {
+                const q4_dflash2_header_t *dh = (const q4_dflash2_header_t *)(uintptr_t)s->state.df_header_vaddr;
+                q4_dcache_invalidate(dh, sizeof(*dh));
+                if (dh->magic == Q4_MAGIC_DFLASH2 && s->state.df_tensor_dir_vaddr &&
+                    dh->tensor_count > 0ULL && dh->tensor_count <= 4096ULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)s->state.df_tensor_dir_vaddr,
+                                         (size_t)dh->tensor_count * sizeof(q4_tensor_desc_t));
+                }
+            }
+            if (s->state.exp_cache_hdr_vaddr) {
+                const q4_exp_cache_hdr_t *ch = (const q4_exp_cache_hdr_t *)(uintptr_t)s->state.exp_cache_hdr_vaddr;
+                q4_dcache_invalidate(ch, sizeof(*ch));
+                if (ch->magic == 0x43584534u) {
+                    size_t lkp_b = (size_t)ch->n_layers_indexed * ch->n_experts_per_layer * sizeof(uint32_t);
+                    size_t slt_b = (size_t)ch->max_slots * sizeof(q4_exp_slot_t);
+                    if (lkp_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->lookup_table_off, lkp_b);
+                    if (slt_b > 0u) q4_dcache_invalidate((const uint8_t *)ch + ch->slots_off, slt_b);
+                }
+            }
+            if (st == Q4_OK) {
+                uint32_t max_k = (cmd->batch_k > 0u && cmd->batch_k <= Q4_MAX_BATCH_K)
+                               ? cmd->batch_k : 8u;
+                st = q4_engine_init(&s->engine, s, s->regions, &s->state,
+                                    ring ? &ring->miss_mb : NULL, max_k);
+                if (st == Q4_OK) s->initialized = 1;
+            }
+            cpl->out_val[0] = s->vtcm.usable_size;
+            cpl->out_val[1] = s->n_workers;
+            break;
+        }
+        case Q4_OP_REGISTER_MEM:
+            if (ring && cmd->region_id < Q4_MAX_MEM_REGIONS) {
+                q4_dcache_invalidate(&ring->regions[cmd->region_id], sizeof(q4_mem_region_t));
+                q4_mem_region_t reg = ring->regions[cmd->region_id];
+                if ((reg.flags & Q4_RGN_FLAG_EXT_VA40) && reg.dsp_vaddr == 0ULL &&
+                    reg.dmabuf_fd >= 0 && reg.size_bytes > 0ULL) {
+                    int32_t  mrc = 0;
+                    uint64_t dva = 0ULL, dpa = 0ULL;
+                    if (q4_ext_map_fd_va(s, reg.dmabuf_fd, reg.size_bytes, &mrc, &dva, &dpa) == 0) {
+                        reg.dsp_vaddr = dva;
+                        ring->regions[cmd->region_id].dsp_vaddr = dva;
+                        q4_dcache_clean(&ring->regions[cmd->region_id], sizeof(q4_mem_region_t));
+                        cpl->out_val[0] = dva;
+                        cpl->out_val[1] = dpa;
+                    } else {
+                        cpl->hw_err_code = mrc;
+                        st = Q4_ERR_DMA_FAULT;
+                    }
+                }
+                s->regions[cmd->region_id] = reg;
+            } else {
+                st = Q4_ERR_INVALID_ARG;
+            }
+            break;
+        case Q4_OP_RESET_STATE:
+            if (s->initialized && s->engine.ready) {
+                st = q4_engine_reset_state(&s->engine);
+            } else {
+                s->state.seq_len          = 0u;
+                s->state.mtp_seq_len      = 0u;
+                s->state.df_ctx_len       = 0u;
+                s->state.pending_verify_k = 0u;
+                s->state.df_epoch++;
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_STATE_SAVE:
+            st = q4_deltanet_state_save(&s->state, (void *)(uintptr_t)cmd->aux_vaddr);
+            if (st == Q4_OK && cmd->aux_vaddr) {
+                q4_dcache_clean((const void *)(uintptr_t)cmd->aux_vaddr, q4_ckpt_total_bytes(&s->state));
+            }
+            break;
+        case Q4_OP_STATE_RESTORE:
+            if (cmd->aux_vaddr) {
+                q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr, q4_ckpt_total_bytes(&s->state));
+            }
+            st = q4_deltanet_state_restore(&s->state, (const void *)(uintptr_t)cmd->aux_vaddr);
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_FORWARD_TRUNK:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t K = cmd->batch_k;
+                const uint32_t n_lay = s->engine.rm_hdr ? s->engine.rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+                const int is_range   = (cmd->flags & Q4_STEP_FLAG_LAYER_RANGE) ? 1 : 0;
+                const uint32_t sl    = is_range ? (uint32_t)cmd->start_layer : 0u;
+                const uint32_t el    = is_range
+                                     ? ((cmd->end_layer == 0u) ? n_lay : (uint32_t)cmd->end_layer)
+                                     : n_lay;
+                const int is_first_slice = (sl == 0u);
+                const int is_final_slice = (el >= n_lay) &&
+                                           !((cmd->flags & Q4_STEP_FLAG_STOP_AFTER_LAYER) &&
+                                             cmd->layer_id + 1u < n_lay);
+                const int has_ple_layer  = (sl <= Q4_PLE_LAYER_ID && Q4_PLE_LAYER_ID < el);
+                if (K > 0u && K <= s->engine.max_batch_k) {
+                    if (is_first_slice && cmd->tokens_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->tokens_vaddr,
+                                             (size_t)K * sizeof(uint32_t));
+                    }
+                    if (is_first_slice && (cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+                        size_t el_b = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                             (size_t)K * Q4_HIDDEN_SIZE * el_b);
+                    }
+                    if (has_ple_layer && (cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
+                        uint64_t pva = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : s->state.ple_emb_in_vaddr;
+                        if (pva) {
+                            size_t el_b = (cmd->arg[7] & 2ULL) ? sizeof(uint16_t) : sizeof(float);
+                            q4_dcache_invalidate((const void *)(uintptr_t)pva,
+                                                 (size_t)K * Q4_HIDDEN_SIZE * el_b);
+                        }
+                    }
+                    if (cmd->mrope_mode && cmd->pos_3d_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
+                                             (size_t)K * 3u * sizeof(int32_t));
+                    }
+                }
+                if (cmd->dump_vaddr && cmd->debug_point) {
+                    s->engine.dbg.point    = cmd->debug_point;
+                    s->engine.dbg.layer_id = cmd->layer_id;
+                    s->engine.dbg.buf      = (uint8_t *)(uintptr_t)cmd->dump_vaddr;
+                    s->engine.dbg.cap      = cmd->dump_max_bytes;
+                    s->engine.dbg.written  = 0u;
+                    s->engine.dbg.captured = 0;
+                }
+                st = q4_engine_forward_trunk(&s->engine, cmd, cpl);
+                if (s->engine.dbg.captured) {
+                    if (s->engine.dbg.buf && s->engine.dbg.written > 0u) {
+                        q4_dcache_clean(s->engine.dbg.buf, s->engine.dbg.written);
+                    }
+                    cpl->out_val[0] = s->engine.dbg.written;
+                }
+                s->engine.dbg.buf = NULL;
+                if (st == Q4_OK && K > 0u && K <= s->engine.max_batch_k) {
+                    if ((cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) && s->state.df_taps_vaddr &&
+                        (is_final_slice || (sl <= 36u && el > 19u))) {
+                        q4_dcache_clean((const void *)(uintptr_t)s->state.df_taps_vaddr,
+                                        (size_t)K * 10240u * sizeof(float));
+                    }
+                    if (is_final_slice && (cmd->flags & Q4_STEP_FLAG_SAVE_R_TRUNK) &&
+                        s->state.r_trunk_save_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)s->state.r_trunk_save_vaddr,
+                                        (size_t)K * 8192u * sizeof(float));
+                    }
+                    if (is_final_slice && cmd->hidden_out_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)K * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if (is_final_slice && (cmd->flags & Q4_STEP_FLAG_COMPUTE_LOGITS) &&
+                        !(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                        const uint32_t out_rows = (cmd->flags & Q4_STEP_FLAG_ALL_LOGITS) ? K : 1u;
+                        const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                        if (cmd->logits_out_vaddr && V > 0u) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                            (size_t)out_rows * V * sizeof(float));
+                        }
+                        if (cmd->out_tokens_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                            (size_t)out_rows * sizeof(uint32_t));
+                        }
+                        if (cmd->flags & Q4_STEP_FLAG_TOP16_LOGITS) {
+                            if (cmd->top16_ids_vaddr) {
+                                q4_dcache_clean((const void *)(uintptr_t)cmd->top16_ids_vaddr,
+                                                (size_t)out_rows * 16u * sizeof(uint32_t));
+                            }
+                            if (cmd->top16_vals_vaddr) {
+                                q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                                (size_t)out_rows * 16u * sizeof(float));
+                            }
+                        }
+                    }
+                }
+                q4_sync_ring_state(ring, &s->state);
+            }
+            break;
+        case Q4_OP_COMMIT_STATE:
+            st = (s->initialized && s->engine.ready)
+               ? q4_engine_commit_state(&s->engine, cmd->n_keep)
+               : Q4_ERR_NOT_INIT;
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_LM_HEAD_ONLY:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                uint32_t nr = cmd->batch_k ? cmd->batch_k : 1u;
+                if (cmd->hidden_out_vaddr) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                         (size_t)nr * Q4_HIDDEN_SIZE * sizeof(float));
+                }
+                const float *xf = cmd->hidden_out_vaddr
+                                ? (const float *)(uintptr_t)cmd->hidden_out_vaddr
+                                : s->engine.buf_mixed;
+                st = q4_engine_lm_head(
+                    &s->engine, xf, nr, cmd->flags,
+                    cmd->logits_out_vaddr ? (float *)(uintptr_t)cmd->logits_out_vaddr : NULL,
+                    cmd->out_tokens_vaddr ? (uint32_t *)(uintptr_t)cmd->out_tokens_vaddr : NULL,
+                    cmd->top16_ids_vaddr  ? (uint32_t *)(uintptr_t)cmd->top16_ids_vaddr : NULL,
+                    cmd->top16_vals_vaddr ? (float *)(uintptr_t)cmd->top16_vals_vaddr : NULL,
+                    &cpl->prof);
+                if (st == Q4_OK) {
+                    const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if (cmd->logits_out_vaddr && V > 0u) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                        (size_t)nr * V * sizeof(float));
+                    }
+                    if (cmd->out_tokens_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                        (size_t)nr * sizeof(uint32_t));
+                    }
+                    if (cmd->top16_ids_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->top16_ids_vaddr,
+                                        (size_t)nr * 16u * sizeof(uint32_t));
+                    }
+                    if (cmd->top16_vals_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                        (size_t)nr * 16u * sizeof(float));
+                    }
+                }
+                cpl->n_out = nr;
+            }
+            break;
+        case Q4_OP_MTP_CATCHUP:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                const uint32_t K = cmd->batch_k;
+                if (K > 0u) {
+                    if (cmd->tokens_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->tokens_vaddr,
+                                             (size_t)K * sizeof(uint32_t));
+                    }
+                    if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+                        size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                             (size_t)K * Q4_HIDDEN_SIZE * el);
+                    }
+                    if (cmd->aux_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,
+                                             (size_t)K * 8192u * sizeof(float));
+                    }
+                }
+                st = q4_spec_mtp_catchup(&s->engine, cmd, cpl);
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_MTP_DRAFT:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+                    size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                         (size_t)Q4_HIDDEN_SIZE * el);
+                }
+                if (cmd->aux_vaddr && cmd->aux_vaddr != 0xFFFFFFFFULL) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,
+                                         8192u * sizeof(float));
+                }
+                st = q4_spec_mtp_draft(&s->engine, cmd, cpl);
+                if (st == Q4_OK) {
+                    uint32_t steps = cmd->draft_steps ? cmd->draft_steps : 1u;
+                    if (steps > 8u) steps = 8u;
+                    const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if (cmd->hidden_out_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)steps * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                        if (cmd->logits_out_vaddr && V > 0u) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                            (size_t)steps * V * sizeof(float));
+                        }
+                        if (cmd->out_tokens_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                            (size_t)steps * sizeof(uint32_t));
+                        }
+                    }
+                }
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_DFLASH2_CONTEXT:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if (cmd->batch_k > 0u && cmd->batch_k <= Q4_MAX_BATCH_K && cmd->aux_vaddr) {
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,
+                                         (size_t)cmd->batch_k * 10240u * sizeof(float));
+                }
+                st = q4_spec_dflash2_context(&s->engine, cmd, cpl);
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_DFLASH2_DRAFT:
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else {
+                if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+                    size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                         (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE * el);
+                }
+                st = q4_spec_dflash2_draft(&s->engine, cmd, cpl);
+                if (s->engine.dbg.captured && s->engine.dbg.buf && s->engine.dbg.written > 0u) {
+                    q4_dcache_clean(s->engine.dbg.buf, s->engine.dbg.written);
+                    s->engine.dbg.buf = NULL;
+                }
+                if (st == Q4_OK) {
+                    uint32_t nd = cmd->draft_steps ? cmd->draft_steps : Q4_DF_MAX_DRAFT;
+                    if (nd > Q4_DF_MAX_DRAFT) nd = Q4_DF_MAX_DRAFT;
+                    const uint32_t V = s->engine.global_t[Q4_TID_OUTPUT_LM_HEAD].n_rows;
+                    if (cmd->hidden_out_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
+                                        (size_t)Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    if (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD)) {
+                        if (cmd->logits_out_vaddr && V > 0u) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->logits_out_vaddr,
+                                            (size_t)nd * V * sizeof(float));
+                        }
+                        if (cmd->out_tokens_vaddr) {
+                            q4_dcache_clean((const void *)(uintptr_t)cmd->out_tokens_vaddr,
+                                            (size_t)nd * sizeof(uint32_t));
+                        }
+                    }
+                    if (cmd->top16_vals_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->top16_vals_vaddr,
+                                        (size_t)nd * sizeof(float));
+                    }
+                }
+            }
+            q4_sync_ring_state(ring, &s->state);
+            break;
+        case Q4_OP_SET_POWER_MODE: {
+            int turbo = (cmd->power_mode != 0u) ? 1 : 0;
+            s->power_rc = q4_set_power(s, turbo);
+            uint32_t clk_now = q4_get_clk_mhz(s);
+            if (ring) {
+                ring->dsp_clk_mhz = clk_now;
+                q4_dcache_clean(&ring->cmd_tail, Q4_IPC_CACHELINE);
+            }
+            cpl->hw_err_code = s->power_rc;
+            cpl->out_val[0]  = (uint64_t)clk_now;
+            cpl->out_val[1]  = (uint64_t)s->dcvs_corner;
+            cpl->out_val[2]  = (uint64_t)turbo;
+            break;
+        }
+        case Q4_OP_GET_TELEMETRY:
+            cpl->prof = s->cum_prof;
+            break;
+        case Q4_OP_BENCH_KERNEL: {
+            uint64_t bu = 0u, bc = 0u;
+            float cs = 0.0f;
+            uint32_t use_ref = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1u : 0u;
+            st = q4_run_bench_kernel(s, cmd->debug_point,
+                                     (uint32_t)cmd->arg[3],
+                                     (uint32_t)cmd->arg[4],
+                                     use_ref, have_hvx_lock, &bu, &bc, &cs);
+            cpl->out_val[0] = bc;
+            cpl->out_val[1] = bu;
+            uint32_t cs_u = 0u;
+            memcpy(&cs_u, &cs, 4);
+            cpl->out_val[2] = cs_u;
+            break;
+        }
+        case Q4_OP_DEBUG_DUMP_TENSOR:
+            if (cmd->debug_point == Q4_DBG_GDN_STATE_HASH) {
+                cpl->out_val[0] = q4_deltanet_state_hash(&s->state);
+            } else if (s->initialized && s->engine.ready && cmd->dump_vaddr && cmd->dump_max_bytes) {
+                /* Direct dump of last final_hidden / final_residual / arm next capture */
+                if (cmd->debug_point == Q4_DBG_FINAL_HIDDEN) {
+                    size_t n = 2048u * sizeof(float);
+                    if (n > cmd->dump_max_bytes) n = (size_t)cmd->dump_max_bytes;
+                    memcpy((void *)(uintptr_t)cmd->dump_vaddr, s->engine.buf_mixed, n);
+                    q4_dcache_clean((const void *)(uintptr_t)cmd->dump_vaddr, n);
+                    cpl->n_out = (uint32_t)n;
+                } else if (cmd->debug_point == Q4_DBG_POST_LAYER_H) {
+                    size_t n = 8192u * sizeof(float);
+                    if (n > cmd->dump_max_bytes) n = (size_t)cmd->dump_max_bytes;
+                    memcpy((void *)(uintptr_t)cmd->dump_vaddr, s->engine.buf_R, n);
+                    q4_dcache_clean((const void *)(uintptr_t)cmd->dump_vaddr, n);
+                    cpl->n_out = (uint32_t)n;
+                } else {
+                    s->engine.dbg.point    = cmd->debug_point;
+                    s->engine.dbg.layer_id = cmd->layer_id;
+                    s->engine.dbg.buf      = (uint8_t *)(uintptr_t)cmd->dump_vaddr;
+                    s->engine.dbg.cap      = cmd->dump_max_bytes;
+                    s->engine.dbg.written  = 0u;
+                    s->engine.dbg.captured = 0;
+                }
+            } else {
+                st = Q4_ERR_INVALID_ARG;
+            }
+            break;
+        case Q4_OP_SHUTDOWN:
+            atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+            break;
+        default:
+            st = Q4_ERR_BAD_OPCODE;
+            break;
+    }
+
+    uint64_t c1 = HAP_perf_get_pcycles();
+    uint64_t u1 = HAP_perf_get_time_us();
+    cpl->status              = st;
+    cpl->dsp_time_us         = u1 - u0;
+    cpl->out_seq_len         = s->state.seq_len;
+    cpl->out_mtp_seq_len     = s->state.mtp_seq_len;
+    cpl->out_df_ctx_len      = s->state.df_ctx_len;
+    cpl->prof.total_pcycles  = c1 - c0;
+    cpl->prof.dsp_clk_mhz    = q4_get_clk_mhz(s);
+    cpl->prof.vtcm_used_kib  = s->vtcm.usable_size >> 10;
+    cpl->prof.dcvs_corner    = s->dcvs_corner;
+    cpl->prof.active_threads = s->n_workers;
+    if (cmd->opcode != Q4_OP_GET_TELEMETRY && s->initialized && s->engine.ready) {
+        cpl->prof.scalar_fallbacks        = __atomic_load_n(&s->engine.scalar_fallbacks, __ATOMIC_RELAXED);
+        cpl->prof.tile32_scalar_fallbacks = __atomic_load_n(&s->engine.tile32_scalar_fallbacks, __ATOMIC_RELAXED);
+    }
+    if (cmd->opcode != Q4_OP_GET_TELEMETRY) {
+        q4_accum_prof(&s->cum_prof, &cpl->prof);
+    }
+}
+
+/* ---- FastRPC remote_handle64 entrypoints ---- */
+
+int q4_dsp_open(const char *uri, remote_handle64 *h) {
+    (void)uri;
+    q4_dsp_session_t *s = (q4_dsp_session_t *)calloc(1u, sizeof(*s));
+    if (!s) return AEE_ENOMEMORY;
+
+    s->pwr_ctx  = (void *)s;
+    s->power_rc = q4_set_power(s, 1);
+
+    qurt_sysenv_max_hthreads_t mh;
+    memset(&mh, 0, sizeof(mh));
+    (void)qurt_sysenv_get_max_hw_threads(&mh);
+    s->hw_threads = mh.max_hthreads;
+
+    uint32_t hvx_raw  = (uint32_t)qurt_hvx_get_units();
+    s->hvx_128b_units = (hvx_raw >> 8) & 0xFFu;
+    s->hmx_units      = 1u;
+
+    (void)q4_vtcm_acquire(&s->vtcm, 0u, 1024u * 1024u, 1);
+    /* Enable real-silicon 75.36 GB/s hardware uDMA (DDR-resident descriptor ring!). */
+    q4_dma_init(&s->dma, 128u, 1);
+
+    /* SM8850 reports HMX_SUPPORT_DEPTH=0 even though HMX works at 27.41 TFLOPS. */
+    if (s->vtcm.res_ctx_id && HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id) == 0) {
+        s->hmx_lock_rc      = 0;
+        s->hmx_lock_via_hap = 1;
+        s->hmx_available    = 1;
+        (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
+    } else {
+        s->hmx_lock_rc = qurt_hmx_lock();
+        if (s->hmx_lock_rc == QURT_EOK) {
+            s->hmx_lock_via_hap = 0;
+            s->hmx_available    = 1;
+            (void)qurt_hmx_unlock();
+        }
+    }
+
+    *h = (remote_handle64)(uintptr_t)s;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_close(remote_handle64 h) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_SUCCESS;
+    atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    q4_pool_stop(s);
+    q4_engine_destroy(&s->engine);
+    q4_ext_unmap_all(s);
+    q4_dma_destroy(&s->dma);
+    q4_vtcm_release(&s->vtcm);
+    (void)HAP_power_destroy(s->pwr_ctx);
+    free(s);
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_get_caps(
+    remote_handle64 h,
+    uint32 *abi_version,
+    uint32 *hw_threads,
+    uint32 *hvx_128b_units,
+    uint32 *hmx_units,
+    uint32 *vtcm_locked_bytes,
+    uint32 *core_clk_mhz,
+    int32  *power_rc,
+    int32  *hmx_lock_rc
+) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+    *abi_version       = Q4_IPC_ABI_VERSION;
+    *hw_threads        = s->hw_threads;
+    *hvx_128b_units    = s->hvx_128b_units;
+    *hmx_units         = s->hmx_units;
+    *vtcm_locked_bytes = s->vtcm.usable_size;
+    *core_clk_mhz      = q4_get_clk_mhz(s);
+    *power_rc          = s->power_rc;
+    *hmx_lock_rc       = s->hmx_lock_rc;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_init_session(
+    remote_handle64 h,
+    uint64 ring_dsp_va,
+    uint32 ring_bytes,
+    uint32 n_workers,
+    uint32 flags,
+    uint32 *active_workers
+) {
+    (void)flags;
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+
+    if (ring_dsp_va != 0u) {
+        if (ring_bytes < sizeof(q4_ipc_ring_t)) return AEE_EBADPARM;
+        q4_ipc_ring_t *r = (q4_ipc_ring_t *)(uintptr_t)ring_dsp_va;
+        /* NG-ISA-10 (#71): invalidate entire ring before inspecting host-written header. */
+        q4_dcache_invalidate(r, sizeof(q4_ipc_ring_t));
+        if (r->magic != Q4_IPC_MAGIC || r->abi_version != Q4_IPC_ABI_VERSION) {
+            return AEE_EBADPARM;
+        }
+        s->ring       = r;
+        s->ring_bytes = ring_bytes;
+    } else {
+        s->ring       = NULL;
+        s->ring_bytes = 0u;
+    }
+
+    atomic_store_explicit(&s->ring_stop, 0u, memory_order_release);
+    if (n_workers == 0u) {
+        n_workers = s->hvx_128b_units ? s->hvx_128b_units : 8u; /* 8x 128B HVX on SM8850 */
+    }
+    if (q4_pool_start(s, n_workers) != Q4_OK) {
+        *active_workers = 0u;
+        return AEE_EFAILED;
+    }
+
+    if (s->ring) {
+        s->ring->dsp_arch_rev  = 0x81u;
+        s->ring->dsp_clk_mhz   = q4_get_clk_mhz(s);
+        s->ring->vtcm_bytes    = s->vtcm.usable_size;
+        s->ring->hvx_threads   = s->n_workers;
+        s->ring->hmx_available = (uint32_t)s->hmx_available;
+        /* Report BOOTING until q4_dsp_run_ring_loop actually enters and transitions to IDLE. */
+        __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_BOOTING, __ATOMIC_RELEASE);
+        q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
+    }
+    *active_workers = s->n_workers;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_shutdown_session(remote_handle64 h) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+    atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    if (s->ring) {
+        __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
+        q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
+    }
+    q4_pool_stop(s);
+    q4_engine_destroy(&s->engine);
+    memset(s->regions, 0, sizeof(s->regions));
+    s->initialized = 0;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_register_slab(
+    remote_handle64 h,
+    uint32 slab_id,
+    uint64 dsp_va,
+    uint64 size_bytes,
+    uint32 flags
+) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s || slab_id >= Q4_MAX_MEM_REGIONS || size_bytes == 0u) return AEE_EBADPARM;
+    s->regions[slab_id].region_id  = slab_id;
+    s->regions[slab_id].dsp_vaddr  = dsp_va;
+    s->regions[slab_id].size_bytes = size_bytes;
+    s->regions[slab_id].flags      = flags | Q4_RGN_FLAG_VALID;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_unregister_slab(remote_handle64 h, uint32 slab_id) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s || slab_id >= Q4_MAX_MEM_REGIONS) return AEE_EBADPARM;
+    memset(&s->regions[slab_id], 0, sizeof(s->regions[slab_id]));
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_map_fd_va(
+    remote_handle64 h,
+    int32   fd,
+    int32  *map_rc,
+    uint64 *dsp_va,
+    uint64 *dsp_pa
+) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!map_rc || !dsp_va || !dsp_pa) return AEE_EBADPARM;
+    *dsp_va = 0ULL;
+    *dsp_pa = 0ULL;
+
+    /* Check HAP_GET_FD_INFO first (no refcount change!) so 40-bit FASTRPC_MAP_FD_EXTENDED=17
+     * mappings are NEVER truncated by 32-bit HAP_mmap_get(void **). */
+    if (HAP_mem_request) {
+        HAP_mem_req_payload_t g;
+        memset(&g, 0, sizeof(g));
+        g.request_id = HAP_GET_FD_INFO;
+        g.getfd.fd   = (int)fd;
+        if (HAP_mem_request(&g) == 0 && q4_va_is_ext40(g.getfd.va)) {
+            q4_ext_map_record(s, fd, g.getfd.va, g.getfd.len, 0u, 0u);
+            *map_rc = 0;
+            *dsp_va = g.getfd.va;
+            *dsp_pa = g.getfd.pa;
+            return AEE_SUCCESS;
+        }
+    }
+
+    int rc32 = -98;
+    if (HAP_mmap_get) {
+        void  *va = NULL;
+        uint64 pa = 0ULL;
+        rc32 = HAP_mmap_get((int)fd, &va, &pa);
+        if (rc32 == 0) {
+            uint64_t full_va = (uint64)(uintptr_t)va;
+            /* Check HAP_GET_FD_INFO in case HAP_mmap_get truncated a 40-bit VA
+             * (e.g. 0x0100000000 has low 32 bits == 0!). */
+            if (HAP_mem_request) {
+                HAP_mem_req_payload_t g2;
+                memset(&g2, 0, sizeof(g2));
+                g2.request_id = HAP_GET_FD_INFO;
+                g2.getfd.fd   = (int)fd;
+                if (HAP_mem_request(&g2) == 0 && q4_va_is_ext40(g2.getfd.va)) {
+                    full_va = g2.getfd.va;
+                    if (pa == 0ULL) pa = g2.getfd.pa;
+                }
+            }
+            if (full_va != 0ULL) {
+                *map_rc = 0;
+                *dsp_va = full_va;
+                *dsp_pa = pa;
+                return AEE_SUCCESS;
+            }
+        }
+    }
+
+    /* Fallback for FASTRPC_MAP_FD_DELAYED_EXTENDED=18 (40-bit sid=13, WB|R then NS|R). */
+    if (HAP_mem_request) {
+        int32_t  erc = -1;
+        uint64_t eva = 0ULL, epa = 0ULL;
+        if (q4_ext_map_fd_va(s, fd, 0ULL, &erc, &eva, &epa) == 0) {
+            *map_rc = 0;
+            *dsp_va = eva;
+            *dsp_pa = epa;
+            return AEE_SUCCESS;
+        }
+        *map_rc = (int32)erc;
+        return AEE_SUCCESS;
+    }
+
+    *map_rc = (int32)rc32;
+    return HAP_mmap_get ? AEE_SUCCESS : AEE_EUNSUPPORTED;
+}
+
+int q4_dsp_unmap_fd_va(
+    remote_handle64 h,
+    int32  fd,
+    int32 *unmap_rc
+) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!unmap_rc) return AEE_EBADPARM;
+
+    if (s) {
+        for (uint32_t i = 0u; i < Q4_MAX_MEM_REGIONS; i++) {
+            q4_ext_map_entry_t *e = &s->ext_maps[i];
+            if (!e->in_use || e->fd != fd) continue;
+            int rc = 0;
+            if (e->needs_unmap && HAP_mem_request && e->dsp_va != 0ULL && e->len > 0ULL) {
+                HAP_mem_req_payload_t p;
+                memset(&p, 0, sizeof(p));
+                p.request_id    = HAP_MEM_UNMAP;
+                p.munmap.dsp_va = e->dsp_va;
+                p.munmap.len    = e->len;
+                rc = HAP_mem_request(&p);
+            }
+            memset(e, 0, sizeof(*e));
+            *unmap_rc = (int32)rc;
+            return AEE_SUCCESS;
+        }
+    }
+
+    if (!HAP_mmap_put) {
+        *unmap_rc = -98;
+        return AEE_EUNSUPPORTED;
+    }
+    *unmap_rc = (int32)HAP_mmap_put((int)fd);
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_submit_sync(
+    remote_handle64 h,
+    uint32 opcode,
+    const uint8 *req, int reqLen,
+    uint8 *rsp, int rspLen
+) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+
+    q4_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    if (req && reqLen >= (int)sizeof(q4_cmd_t)) {
+        memcpy(&cmd, req, sizeof(q4_cmd_t));
+    } else {
+        cmd.opcode = opcode;
+    }
+
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+    q4_cpl_t cpl;
+    q4_dispatch_cmd(s, s->ring, &cmd, &cpl, hvx_locked);
+    if (hvx_locked) (void)qurt_hvx_unlock();
+
+    if (rsp && rspLen >= (int)sizeof(q4_cpl_t)) {
+        memcpy(rsp, &cpl, sizeof(q4_cpl_t));
+    } else if (rsp && rspLen > 0) {
+        memset(rsp, 0, (size_t)rspLen);
+    }
+    return (cpl.status == Q4_OK) ? AEE_SUCCESS : AEE_EFAILED;
+}
+
+int q4_dsp_run_ring_loop(
+    remote_handle64 h,
+    uint32 spin_us,
+    uint32 max_cmds,
+    uint64 *cmds_done,
+    uint64 *total_pcycles
+) {
+    (void)spin_us;
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s || !s->ring) return AEE_EBADPARM;
+    q4_ipc_ring_t *r = s->ring;
+
+    /* Hold HVX 128B lock on worker-0 ring thread for active dispatch (SM8850 uDMA rule #1!). */
+    int hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+
+    /* NG-ISA-10 (#71): refresh static header & DSP control indices from DDR on entry. */
+    q4_dcache_invalidate(r, Q4_IPC_CACHELINE);
+    q4_dcache_invalidate(&r->cmd_tail, Q4_IPC_CACHELINE);
+
+    uint64_t c0         = HAP_perf_get_pcycles();
+    uint64_t loop_t0_us = HAP_perf_get_time_us();
+    const uint64_t slice_us = 4000000ULL; /* NG-FASTRPC-10S-WDOG (#104): 4.0s slice < 10.0s PD kill */
+    int      is_shutdown = 0;
+    uint64_t done       = 0u;
+    uint32_t db_mode    = r->doorbell_mode;
+    uint32_t spin_limit = r->spin_iters_before_yield ? r->spin_iters_before_yield : 50000u;
+    uint32_t idle_spins = 0u;
+    uint64_t tail       = r->cmd_tail;
+    uint64_t cpl_h      = r->cpl_head;
+
+    __atomic_store_n(&r->heartbeat_pcycles, c0, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->dsp_state, (uint32_t)Q4_DSP_IDLE, __ATOMIC_RELEASE);
+    q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
+
+    for (;;) {
+        if (atomic_load_explicit(&s->ring_stop, memory_order_acquire)) {
+            is_shutdown = 1;
+            break;
+        }
+        /* Host-owned cacheline [128..255]: NEVER written by DSP; invalidate each poll! */
+        q4_dcache_invalidate(&r->cmd_head, Q4_IPC_CACHELINE);
+        if (__atomic_load_n(&r->shutdown_req, __ATOMIC_ACQUIRE)) {
+            is_shutdown = 1;
+            break;
+        }
+
+        uint64_t head = __atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE);
+
+        if (tail == head) {
+            if ((++idle_spins & 0xFFu) == 0u) {
+                if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+                if ((idle_spins & 0xFFFu) == 0u) {
+                    __atomic_store_n(&r->heartbeat_pcycles, HAP_perf_get_pcycles(), __ATOMIC_RELAXED);
+                    q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
+                }
+            }
+            if (db_mode == Q4_DOORBELL_ADAPTIVE && idle_spins >= spin_limit) {
+                if (hvx_locked) {
+                    (void)qurt_hvx_unlock();
+                    hvx_locked = 0;
+                }
+                qurt_sleep(100u);
+                if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+            } else {
+                __asm__ volatile("pause(#32)" ::: "memory");
+            }
+            continue;
+        }
+
+        if (!hvx_locked) {
+            hvx_locked = (qurt_hvx_lock(QURT_HVX_MODE_128B) == QURT_EOK);
+        }
+        idle_spins = 0u;
+        __atomic_store_n(&r->dsp_state, (uint32_t)Q4_DSP_BUSY, __ATOMIC_RELEASE);
+        q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
+
+        uint32_t cidx = (uint32_t)(tail & Q4_IPC_RING_MASK);
+        q4_dcache_invalidate(&r->cmds[cidx], sizeof(q4_cmd_t));
+        q4_cmd_t cmd_local = r->cmds[cidx];
+
+        q4_cpl_t *cpl = &r->cpls[(uint32_t)(cpl_h & Q4_IPC_RING_MASK)];
+        q4_dispatch_cmd(s, r, &cmd_local, cpl, hvx_locked);
+
+        /* Flush completion slot (384 B, 128B-aligned) to DDR BEFORE advancing cpl_head! */
+        q4_dcache_clean(cpl, sizeof(q4_cpl_t));
+
+        tail++;
+        cpl_h++;
+        if (cpl->status != Q4_OK) {
+            __atomic_store_n(&r->last_error, cpl->status, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&r->heartbeat_pcycles, HAP_perf_get_pcycles(), __ATOMIC_RELAXED);
+        __atomic_store_n(&r->cmd_tail, tail, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->cpl_head, cpl_h, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->dsp_state, (uint32_t)Q4_DSP_IDLE, __ATOMIC_RELEASE);
+        q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
+
+        done++;
+        if (max_cmds > 0u && done >= (uint64_t)max_cmds) break;
+        if ((HAP_perf_get_time_us() - loop_t0_us) >= slice_us) break;
+    }
+
+    if (hvx_locked) (void)qurt_hvx_unlock();
+
+    /* Only report SHUTDOWN on explicit ring_stop/shutdown_req; slice/max_cmds exits keep IDLE. */
+    if (is_shutdown) {
+        __atomic_store_n(&r->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
+        q4_dcache_clean(&r->cmd_tail, Q4_IPC_CACHELINE);
+    }
+    *cmds_done     = done;
+    *total_pcycles = HAP_perf_get_pcycles() - c0;
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_stop_ring(remote_handle64 h) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    if (!s) return AEE_EBADPARM;
+    /* Only set DSP-local s->ring_stop; NEVER write host-owned r->shutdown_req [128..255]
+     * from DSP (NG-ISA-10: writing would dirty host_ctrl line on Hexagon!). */
+    atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    return AEE_SUCCESS;
+}
+
+int q4_dsp_bench_kernel(
+    remote_handle64 h,
+    uint32 kernel_id,
+    uint32 m, uint32 n, uint32 k,
+    uint32 iters,
+    uint32 use_ref,
+    uint64 *usec,
+    uint64 *pcycles,
+    float  *checksum
+) {
+    (void)m; (void)n;
+    q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
+    int rc = q4_run_bench_kernel(s, kernel_id, k, iters, use_ref, 0, usec, pcycles, checksum);
+    return (rc == Q4_OK) ? AEE_SUCCESS : AEE_EFAILED;
+}

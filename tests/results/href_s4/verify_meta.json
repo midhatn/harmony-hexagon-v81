@@ -1,0 +1,12 @@
+{
+  "backend": "dsp-host-ref",
+  "quant_profile": "GSQ-RCO-IQ3_XXS",
+  "n_tokens": 4,
+  "vocab_size": 248320,
+  "top1_id": 198,
+  "logits_sha256": "e7223bcaef0667abddf34aa5ed997e02cef19f078edf44540b53c0f957f104e5",
+  "rollback_max_abs_diff": 0,
+  "rollback_exact": true,
+  "nop_perturb": false,
+  "ref_c_kernels": false
+}

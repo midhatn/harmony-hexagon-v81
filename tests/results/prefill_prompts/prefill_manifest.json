@@ -1,0 +1,33 @@
+{
+  "exact_tokenizer": true,
+  "files": {
+    "128": {
+      "path": "tests\\results\\prefill_prompts\\prefill_128.txt",
+      "target_tokens": 128,
+      "actual_tokens": 128,
+      "bytes": 674,
+      "contains_needle": false
+    },
+    "512": {
+      "path": "tests\\results\\prefill_prompts\\prefill_512.txt",
+      "target_tokens": 512,
+      "actual_tokens": 512,
+      "bytes": 2634,
+      "contains_needle": false
+    },
+    "1780": {
+      "path": "tests\\results\\prefill_prompts\\prefill_1780_needle.txt",
+      "target_tokens": 1780,
+      "actual_tokens": 1780,
+      "bytes": 8852,
+      "contains_needle": true
+    },
+    "4096": {
+      "path": "tests\\results\\prefill_prompts\\prefill_4096.txt",
+      "target_tokens": 4096,
+      "actual_tokens": 4096,
+      "bytes": 20628,
+      "contains_needle": false
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "backend": "hexagon-v81",
+  "quant_profile": "GSQ-RCO-IQ3_XXS",
+  "n_tokens": 4,
+  "vocab_size": 248320,
+  "top1_id": 198,
+  "logits_sha256": "4ca9809a6432b37c346458977f7935f60784edbb77dbaf7577b6afe1d18f6bdf",
+  "rollback_max_abs_diff": 1.01168811,
+  "rollback_exact": false,
+  "nop_perturb": false,
+  "ref_c_kernels": false
+}

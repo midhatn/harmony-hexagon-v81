@@ -1,0 +1,237 @@
+{
+  "Profile A-cons (HC=Q8, ~3.00 bpw exp)": {
+    "trunk_gb": 13.613510656,
+    "trunk_bpw": 3.1540134737329857,
+    "dense_mb": 1533.390848,
+    "experts_gb": 12.080119808,
+    "experts_bpw": 3.000130208333333,
+    "zero_miss_speedup_vs_iq3xxs": 1.171748539043592,
+    "cache_8gib": {
+      "avail_cache_gib": 6.054340362548828,
+      "cached_experts": 4951,
+      "cached_frac": 0.48349609375,
+      "static_hit_rate": 0.7375658319518901,
+      "act_exp_mb": 423.04191518581797,
+      "tot_active_mb": 1956.432763185818,
+      "ufs_miss_mb_per_tok_static": 94.44941164936641,
+      "avg_miss_exp_kib": 1098.3201312191268
+    },
+    "gu_hist": {
+      "W2": 4324,
+      "W3": 4738,
+      "W4": 1178,
+      "Q8": 0
+    },
+    "dn_hist": {
+      "W2": 3260,
+      "W3": 5108,
+      "W4": 1871,
+      "Q8": 1
+    },
+    "hessian_mse_vs_uniform_w3": 0.9921006951351177,
+    "dense_breakdown_mb": {
+      "lm_head": 270.17,
+      "deltanet_qkvg": 426.25,
+      "deltanet_out": 146.28,
+      "deltanet_ba": 7.86,
+      "qsa_q_out": 150.47,
+      "qsa_kv": 21.63,
+      "shared_expert": 66.85,
+      "hc_down_up": 346.03,
+      "hc_inject": 5.24,
+      "router": 42.27,
+      "engram_ple_proj": 21.69,
+      "qsa_indexer": 13.52,
+      "output_hc": 8.42,
+      "norms_small": 6.71
+    }
+  },
+  "Profile A-fast (HC=W4, ~3.00 bpw exp)": {
+    "trunk_gb": 13.425422336,
+    "trunk_bpw": 3.110436683695337,
+    "dense_mb": 1345.302528,
+    "experts_gb": 12.080119808,
+    "experts_bpw": 3.000130208333333,
+    "zero_miss_speedup_vs_iq3xxs": 1.29638048788163,
+    "cache_8gib": {
+      "avail_cache_gib": 6.229511260986328,
+      "cached_experts": 5110,
+      "cached_frac": 0.4990234375,
+      "static_hit_rate": 0.7511555472204594,
+      "act_exp_mb": 423.04191518581797,
+      "tot_active_mb": 1768.344443185818,
+      "ufs_miss_mb_per_tok_static": 89.20277925332242,
+      "avg_miss_exp_kib": 1093.957592553662
+    },
+    "gu_hist": {
+      "W2": 4324,
+      "W3": 4738,
+      "W4": 1178,
+      "Q8": 0
+    },
+    "dn_hist": {
+      "W2": 3260,
+      "W3": 5108,
+      "W4": 1871,
+      "Q8": 1
+    },
+    "hessian_mse_vs_uniform_w3": 0.9921006951351177,
+    "dense_breakdown_mb": {
+      "lm_head": 270.17,
+      "deltanet_qkvg": 426.25,
+      "deltanet_out": 146.28,
+      "deltanet_ba": 7.86,
+      "qsa_q_out": 150.47,
+      "qsa_kv": 21.63,
+      "shared_expert": 66.85,
+      "hc_down_up": 178.26,
+      "hc_inject": 5.24,
+      "router": 21.95,
+      "engram_ple_proj": 21.69,
+      "qsa_indexer": 13.52,
+      "output_hc": 8.42,
+      "norms_small": 6.71
+    }
+  },
+  "Profile B-turbo (HC=W4, ~2.60 bpw exp)": {
+    "trunk_gb": 11.771293696,
+    "trunk_bpw": 2.7272038681726034,
+    "dense_mb": 1301.262336,
+    "experts_gb": 10.47003136,
+    "experts_bpw": 2.6002604166666665,
+    "zero_miss_speedup_vs_iq3xxs": 1.3785787332896247,
+    "cache_8gib": {
+      "avail_cache_gib": 6.270526885986328,
+      "cached_experts": 6154,
+      "cached_frac": 0.6009765625,
+      "static_hit_rate": 0.831995383021676,
+      "act_exp_mb": 361.64394322981394,
+      "tot_active_mb": 1662.9062792298141,
+      "ufs_miss_mb_per_tok_static": 50.60824666746503,
+      "avg_miss_exp_kib": 919.2849275344016
+    },
+    "gu_hist": {
+      "W2": 7306,
+      "W3": 2735,
+      "W4": 199,
+      "Q8": 0
+    },
+    "dn_hist": {
+      "W2": 6110,
+      "W3": 3770,
+      "W4": 359,
+      "Q8": 1
+    },
+    "hessian_mse_vs_uniform_w3": 1.7361919400452164,
+    "dense_breakdown_mb": {
+      "lm_head": 270.17,
+      "deltanet_qkvg": 413.66,
+      "deltanet_out": 137.89,
+      "deltanet_ba": 7.86,
+      "qsa_q_out": 137.89,
+      "qsa_kv": 21.63,
+      "shared_expert": 66.85,
+      "hc_down_up": 178.26,
+      "hc_inject": 5.24,
+      "router": 21.95,
+      "engram_ple_proj": 11.21,
+      "qsa_indexer": 13.52,
+      "output_hc": 8.42,
+      "norms_small": 6.71
+    }
+  },
+  "Profile B-safe  (HC=Q8, ~2.60 bpw exp)": {
+    "trunk_gb": 12.003422208,
+    "trunk_bpw": 2.780984004170287,
+    "dense_mb": 1533.390848,
+    "experts_gb": 10.47003136,
+    "experts_bpw": 2.6002604166666665,
+    "zero_miss_speedup_vs_iq3xxs": 1.2097124773694938,
+    "cache_8gib": {
+      "avail_cache_gib": 6.054340362548828,
+      "cached_experts": 5930,
+      "cached_frac": 0.5791015625,
+      "static_hit_rate": 0.815030651443684,
+      "act_exp_mb": 361.64394322981394,
+      "tot_active_mb": 1895.0347912298141,
+      "ufs_miss_mb_per_tok_static": 56.363120250584885,
+      "avg_miss_exp_kib": 929.9194374857739
+    },
+    "gu_hist": {
+      "W2": 7306,
+      "W3": 2735,
+      "W4": 199,
+      "Q8": 0
+    },
+    "dn_hist": {
+      "W2": 6110,
+      "W3": 3770,
+      "W4": 359,
+      "Q8": 1
+    },
+    "hessian_mse_vs_uniform_w3": 1.7361919400452164,
+    "dense_breakdown_mb": {
+      "lm_head": 270.17,
+      "deltanet_qkvg": 426.25,
+      "deltanet_out": 146.28,
+      "deltanet_ba": 7.86,
+      "qsa_q_out": 150.47,
+      "qsa_kv": 21.63,
+      "shared_expert": 66.85,
+      "hc_down_up": 346.03,
+      "hc_inject": 5.24,
+      "router": 42.27,
+      "engram_ple_proj": 21.69,
+      "qsa_indexer": 13.52,
+      "output_hc": 8.42,
+      "norms_small": 6.71
+    }
+  },
+  "Profile C-floor (all W2_G64 = 2.25 bpw)": {
+    "trunk_gb": 10.19082752,
+    "trunk_bpw": 2.3610373634520707,
+    "dense_mb": 1130.737664,
+    "experts_gb": 9.060089856,
+    "experts_bpw": 2.25009765625,
+    "zero_miss_speedup_vs_iq3xxs": 1.6213759407956698,
+    "cache_8gib": {
+      "avail_cache_gib": 6.429340362548828,
+      "cached_experts": 7802,
+      "cached_frac": 0.7619140625,
+      "static_hit_rate": 0.9321835869980276,
+      "act_exp_mb": 283.1523378924731,
+      "tot_active_mb": 1413.8900018924733,
+      "ufs_miss_mb_per_tok_static": 19.199879031587688,
+      "avg_miss_exp_kib": 863.9999999999781
+    },
+    "gu_hist": {
+      "W2": 10240,
+      "W3": 0,
+      "W4": 0,
+      "Q8": 0
+    },
+    "dn_hist": {
+      "W2": 10238,
+      "W3": 1,
+      "W4": 1,
+      "Q8": 0
+    },
+    "hessian_mse_vs_uniform_w3": 3.4131194766335367,
+    "dense_breakdown_mb": {
+      "lm_head": 206.6,
+      "deltanet_qkvg": 306.71,
+      "deltanet_out": 137.89,
+      "deltanet_ba": 7.86,
+      "qsa_q_out": 137.89,
+      "qsa_kv": 21.63,
+      "shared_expert": 66.85,
+      "hc_down_up": 178.26,
+      "hc_inject": 5.24,
+      "router": 21.95,
+      "engram_ple_proj": 11.21,
+      "qsa_indexer": 13.52,
+      "output_hc": 8.42,
+      "norms_small": 6.71
+    }
+  }
+}

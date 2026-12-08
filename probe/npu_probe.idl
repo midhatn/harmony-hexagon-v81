@@ -1,0 +1,131 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface npu_probe : remote_handle64 {
+    AEEResult get_info(
+        rout uint32 hw_threads,
+        rout uint32 qurt_arch_ver,
+        rout uint32 hvx_units,
+        rout uint32 hmx_units_concurrent,
+        rout uint32 vtcm_avail_bytes,
+        rout uint32 vtcm_max_page,
+        rout uint32 vtcm_num_pages,
+        rout uint32 vtcm_locked_bytes,
+        rout int32  hmx_lock_rc,
+        rout int32  hmx_lock_mode,
+        rout int32  power_rc,
+        rout int32  power_l5_rc,
+        rout int32  hmx_pwr_rc,
+        rout uint32 clk_mhz,
+        rout uint32 clk_l5_mhz,
+        rout uint32 hmx_clk_mhz,
+        rout uint32 dma_clk_mhz,
+        rout uint32 max_clk_mhz,
+        rout uint32 max_bus_mhz,
+        rout uint64 max_bus_bw_bps
+    );
+
+    AEEResult probe_hmx_bias(
+        in uint32 pattern_id,
+        rout int32  rc_out,
+        rout uint64 pcycles,
+        rout uint32 nonzero,
+        rout uint32 sample0_u16,
+        rout uint32 sample1_u16,
+        rout uint32 sample2_u16,
+        rout float  val0,
+        rout float  max_err
+    );
+
+    AEEResult bench_hmx_fp16(
+        in uint32 k_dim,
+        in uint32 iters,
+        in uint32 bias_pattern_id,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout float  max_err,
+        rout uint32 nonzero
+    );
+
+    AEEResult test_hmx_ahf_nonconst(
+        in uint32 k_dim,
+        in uint32 bias_pattern_id,
+        rout float  max_err,
+        rout uint32 mismatch_cnt,
+        rout uint64 pcycles
+    );
+
+    AEEResult bench_hmx_extra(
+        in uint32 mode,
+        in uint32 k_dim,
+        in uint32 iters,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint32 sample0
+    );
+
+    AEEResult bench_hvx_bw(
+        in sequence<octet> buf,
+        in uint32 n_threads,
+        in uint32 iters,
+        in uint32 mode,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint32 checksum
+    );
+
+    AEEResult bench_udma_bw(
+        in sequence<octet> buf,
+        in uint32 chunk_bytes,
+        in uint32 iters,
+        in uint32 flags,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint32 dm_status,
+        rout uint32 checksum
+    );
+
+    AEEResult bench_vgather_lut(
+        in uint32 n_threads,
+        in uint32 iters,
+        in uint32 mode,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint64 total_weights,
+        rout uint32 checksum
+    );
+
+    AEEResult verify_remote_va(
+        in uint64 remote_va,
+        in uint64 offset,
+        rout uint64 val_read,
+        rout uint32 ptr_size
+    );
+
+    AEEResult verify_fd_map(
+        in int32  fd,
+        in uint64 size,
+        in uint32 use_mmap2,
+        rout int32  map_rc,
+        rout uint64 dsp_va,
+        rout uint64 dsp_pa,
+        rout uint64 val_start,
+        rout uint64 val_end,
+        rout uint32 ptr_size
+    );
+
+    AEEResult bench_udma_verified(
+        in sequence<octet> buf,
+        in uint32 chunk_bytes,
+        in uint32 iters,
+        in uint32 flags,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint32 dm_status,
+        rout uint32 dstate_after,
+        rout uint32 verified_chunks,
+        rout uint32 failed_chunks,
+        rout uint32 first_got,
+        rout uint32 first_exp
+    );
+};

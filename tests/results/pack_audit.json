@@ -1,0 +1,222 @@
+{
+  "q4rm": {
+    "path": "models\\packed\\qwen4_iq3xxs.q4rm",
+    "file_size": 15528427520,
+    "version": "0x00010000",
+    "model_name": "Qwen4 35B A3B GSQ-RCO",
+    "quant_profile": "GSQ-RCO-IQ3_XXS",
+    "default_layout_mode": 1,
+    "header_crc32_ok": true,
+    "n_layers": 40,
+    "n_mtp_layers": 1,
+    "tensor_count": 788,
+    "expert_count": 10496,
+    "max_expert_bytes": 1769472,
+    "alignment": {
+      "dense_128b_bad": 0,
+      "dense_4k_bad": 0,
+      "plane_128b_bad": 0,
+      "expert_4k_bad": 0,
+      "expert_size_4k_bad": 0,
+      "expert_sub_128b_bad": 0,
+      "overlaps": 0
+    },
+    "expert_matrix_qtypes": {
+      "IQ2_XXS": 2816,
+      "IQ3_S": 16896,
+      "IQ1_M": 512,
+      "IQ2_XS": 2304,
+      "IQ2_S": 5632,
+      "IQ3_XXS": 2560,
+      "Q4_K": 768
+    },
+    "dequant_roundtrip": {
+      "BF16": {
+        "blocks_checked": 9,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "F32": {
+        "blocks_checked": 10,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "Q4_K": {
+        "blocks_checked": 45,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "Q8_0": {
+        "blocks_checked": 9,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "Q6_K": {
+        "blocks_checked": 9,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ4_XS": {
+        "blocks_checked": 9,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "Q5_K": {
+        "blocks_checked": 9,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ2_XXS": {
+        "blocks_checked": 132,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ3_S": {
+        "blocks_checked": 783,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ1_M": {
+        "blocks_checked": 24,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ2_XS": {
+        "blocks_checked": 108,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ2_S": {
+        "blocks_checked": 264,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      },
+      "IQ3_XXS": {
+        "blocks_checked": 120,
+        "raw_byte_diffs": 0,
+        "max_abs_diff": 0.0,
+        "u32_bit_diffs": 0
+      }
+    },
+    "hvx_scale_audit": {
+      "subnormals": 0,
+      "nan": 0,
+      "inf": 0,
+      "scales_checked": 0
+    },
+    "warnings": [],
+    "issues": [],
+    "passed": true
+  },
+  "q4e": {
+    "path": "models\\packed\\engram_bf16.q4e",
+    "file_size": 40960921600,
+    "version": "0x00000001",
+    "qtype": "F32",
+    "data_offset": 1099511628032,
+    "aligned_4k": false,
+    "row_bytes": 4682,
+    "rows_per_page": 4142611367,
+    "n_rows_active": 248044,
+    "n_rows_padded": 23703573157769,
+    "header_crc32_ok": false,
+    "chunks_checked": 0,
+    "mismatches": 0,
+    "issues": [
+      "Version 0x00000001 != 0x00010000",
+      "Bad alignment: header_bytes=2, data_offset=1099511628032",
+      "total_file_bytes=160003584 != stat.st_size=40960921600",
+      "Header CRC32 mismatch!",
+      "multipliers mismatch: [0, 0, 0]",
+      "head_vocab 16 primes mismatch",
+      "head_offsets prefix sum mismatch",
+      "eos_token_id=0 != 248044"
+    ],
+    "passed": false
+  },
+  "q4d": [
+    {
+      "path": "models\\packed\\dflash2_q8.q4d",
+      "file_size": 420192256,
+      "version": "0x00010000",
+      "quant_profile": "DFlash2-Q8_0-cbQ8_0-planar",
+      "tensor_count": 81,
+      "tap_style": 1,
+      "mask_token_id": 248077,
+      "codebook_qtype": "Q8_0",
+      "sample_cosines": {
+        "hidden_norm.weight": 1.0,
+        "layers.0.attention_conv.base_kernel": 1.0,
+        "layers.0.input_layernorm.weight": 1.0,
+        "layers.0.mlp_conv.base_kernel": 1.0,
+        "layers.0.post_attention_layernorm.weight": 1.0,
+        "layers.0.self_attn.k_norm.weight": 1.0,
+        "layers.0.self_attn.q_norm.weight": 1.0
+      },
+      "min_sample_cos": 1.0,
+      "issues": [],
+      "passed": true
+    },
+    {
+      "path": "models\\packed\\dflash2_q4.q4d",
+      "file_size": 222666752,
+      "version": "0x00010000",
+      "quant_profile": "DFlash2-Q4_0-cbQ4_0-planar",
+      "tensor_count": 81,
+      "tap_style": 1,
+      "mask_token_id": 248077,
+      "codebook_qtype": "Q4_0",
+      "sample_cosines": {
+        "hidden_norm.weight": 1.0,
+        "layers.0.attention_conv.base_kernel": 1.0,
+        "layers.0.input_layernorm.weight": 1.0,
+        "layers.0.mlp_conv.base_kernel": 1.0,
+        "layers.0.post_attention_layernorm.weight": 1.0,
+        "layers.0.self_attn.k_norm.weight": 1.0,
+        "layers.0.self_attn.q_norm.weight": 1.0
+      },
+      "min_sample_cos": 1.0,
+      "issues": [],
+      "passed": true
+    }
+  ],
+  "q4t": {
+    "path": "models\\packed\\tokenizer.q4t",
+    "file_size": 6074368,
+    "version": "0x00010000",
+    "vocab_size": 248320,
+    "n_merges": 247587,
+    "n_added_tokens": 33,
+    "vocab_mismatches": 0,
+    "merge_mismatches": 0,
+    "issues": [],
+    "passed": true
+  },
+  "q4p": {
+    "path": "hw_quant\\out\\expert_freq_40x256.q4p",
+    "file_size": 123136,
+    "n_layers": 40,
+    "n_experts": 256,
+    "total_tokens": 380928,
+    "has_weight_sums": true,
+    "min_count": 1,
+    "max_count": 98332,
+    "sum_counts": 121907058,
+    "description": "Unsloth Qwen4-35B-A3B imatrix (93x4096=380,928 tok, 121.9M expert acts)",
+    "issues": [],
+    "passed": true
+  },
+  "passed": false
+}

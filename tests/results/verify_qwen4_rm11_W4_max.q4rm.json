@@ -1,0 +1,40 @@
+{
+  "q4rm": {
+    "path": "hw_quant\\out\\qwen4_rm11_W4_max.q4rm",
+    "file_size": 21142601728,
+    "version": "0x00010000",
+    "model_name": "Qwen4-35B-A3B",
+    "quant_profile": "Q4-RM11-HVX-W4_max",
+    "default_layout_mode": 5,
+    "header_crc32_ok": true,
+    "n_layers": 40,
+    "n_mtp_layers": 1,
+    "tensor_count": 943,
+    "expert_count": 10496,
+    "max_expert_bytes": 2195456,
+    "alignment": {
+      "dense_128b_bad": 0,
+      "dense_4k_bad": 0,
+      "plane_128b_bad": 0,
+      "expert_4k_bad": 0,
+      "expert_size_4k_bad": 0,
+      "expert_sub_128b_bad": 0,
+      "overlaps": 0
+    },
+    "expert_matrix_qtypes": {
+      "HVX_W4_G64": 31360,
+      "HVX_Q8_G64": 128
+    },
+    "dequant_roundtrip": {},
+    "hvx_scale_audit": {
+      "subnormals": 0,
+      "nan": 0,
+      "inf": 0,
+      "scales_checked": 0
+    },
+    "warnings": [],
+    "issues": [],
+    "passed": true
+  },
+  "passed": true
+}

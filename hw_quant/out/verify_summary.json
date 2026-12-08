@@ -1,0 +1,149 @@
+{
+  "all_passed": true,
+  "elapsed_sec": 98.5,
+  "deliverables": {
+    "dflash2_hvx_w4q8.q4d": {
+      "bytes": 275714048,
+      "sha256": "426ebd610288608533b07dbcfa9aa88aae88de690a2c749ae255742bb4343e47"
+    },
+    "dflash2_hvx_w4q8.q4d.json": {
+      "bytes": 46096,
+      "sha256": "46e662f4d2cad57376fefec67b9249f4cd7f380b414bb7af52409f4e403b24e7"
+    },
+    "eval_report.json": {
+      "bytes": 31934,
+      "sha256": "1b897ad01d043f0dc92d726358e8ddc7f3666e5947744f2998ec4928085e7665"
+    },
+    "expert_freq_40x256.q4p": {
+      "bytes": 123136,
+      "sha256": "80dc8e1d7aab400a3baff0fe03dbc51186e05a4a51f742b17dac24a3361b5e2d"
+    },
+    "kv_v_center.f32": {
+      "bytes": 20480,
+      "sha256": "771b3508450fa81d074925a023cc25b62dece3d87bbd241c584d5e3ba624b7b6"
+    },
+    "qwen4_rm11_A_iq.q4rm": {
+      "bytes": 16613146624,
+      "sha256": "507a7fd9173e291e333b8d4cc8605cb2003f6d80e8450bad48c6855379b6287b"
+    },
+    "qwen4_rm11_B_safe.q4rm": {
+      "bytes": 13661798400,
+      "sha256": "5cf64c5f71feca0bf5ef127d714f044e774ecbd230cffc4df948969049a4444d"
+    },
+    "qwen4_rm11_W4_max.q4rm": {
+      "bytes": 21142601728,
+      "sha256": "aee4c8dfd8d094093952ce61a8b28889637dfa53f8636c78c7b1bc772a62defd"
+    },
+    "sidecar_hc_w4.q4sc": {
+      "bytes": 180486144,
+      "sha256": "3e83b14bf1828fb71d4250a0d3d6320de2dfd2fe99c7053cfafca5d2a0b829cd"
+    },
+    "sidecar_hc_w4.q4sc.json": {
+      "bytes": 96661,
+      "sha256": "5fccf6e89928ca1343bcfeae345275e8ba586c1a0c8d21909586f49578073344"
+    },
+    "sidecar_lm_head_w4.q4sc": {
+      "bytes": 270172160,
+      "sha256": "27dae43d0627f73f3525a62042c7a7153e616716260bfbb4ccb0cfff6916fce9"
+    },
+    "sidecar_lm_head_w4.q4sc.json": {
+      "bytes": 544,
+      "sha256": "ec15b18e67354ff79e3db0c381afa6d485def99f2c1f9100ad8bd29b920de7cc"
+    },
+    "sidecar_lm_head_w6.q4sc": {
+      "bytes": 397312000,
+      "sha256": "c6abb8a128934acf299a49874aab006d3eb28383f5d5bea43cd8963fc6d2bb90"
+    },
+    "sidecar_lm_head_w6.q4sc.json": {
+      "bytes": 547,
+      "sha256": "ae2e3a388944ac2d7d4cf045b926f0778cbba1e7c50b7608c571e361e0526771"
+    }
+  },
+  "c11_validator": {
+    "qwen4_rm11_W4_max.q4rm": {
+      "rc": 0,
+      "stdout": "[PASS] All 17 _Static_assert sizeof/offsetof ABI checks match include/q4_format.h v1.0 (#31)\n[PASS] C11 Q4RM hw_quant\\out\\qwen4_rm11_W4_max.q4rm: 21142601728 B, profile=Q4-RM11-HVX-W4_max, ctx=1048576, max_exp=2144 KiB, tensors=943, experts=10496, CRC32 OK, audit(nan=0,inf=0,sub=0,zero=0)",
+      "stderr": "",
+      "passed": true
+    },
+    "qwen4_rm11_A_iq.q4rm": {
+      "rc": 0,
+      "stdout": "[PASS] All 17 _Static_assert sizeof/offsetof ABI checks match include/q4_format.h v1.0 (#31)\n[PASS] C11 Q4RM hw_quant\\out\\qwen4_rm11_A_iq.q4rm: 16613146624 B, profile=Q4-RM11-HVX-A_iq, ctx=1048576, max_exp=1888 KiB, tensors=943, experts=10496, CRC32 OK, audit(nan=0,inf=0,sub=0,zero=0)",
+      "stderr": "",
+      "passed": true
+    },
+    "qwen4_rm11_B_safe.q4rm": {
+      "rc": 0,
+      "stdout": "[PASS] All 17 _Static_assert sizeof/offsetof ABI checks match include/q4_format.h v1.0 (#31)\n[PASS] C11 Q4RM hw_quant\\out\\qwen4_rm11_B_safe.q4rm: 13661798400 B, profile=Q4-RM11-HVX-B_safe, ctx=1048576, max_exp=1632 KiB, tensors=943, experts=10496, CRC32 OK, audit(nan=0,inf=0,sub=0,zero=0)",
+      "stderr": "",
+      "passed": true
+    }
+  },
+  "repo_verifier": {
+    "qwen4_rm11_W4_max.q4rm": {
+      "rc": 0,
+      "passed": true,
+      "stdout": "[PASS] q4rm: qwen4_rm11_W4_max.q4rm (21,142,601,728 B, v=0x00010000)",
+      "issues": [],
+      "warnings": []
+    },
+    "qwen4_rm11_A_iq.q4rm": {
+      "rc": 0,
+      "passed": true,
+      "stdout": "[PASS] q4rm: qwen4_rm11_A_iq.q4rm (16,613,146,624 B, v=0x00010000)",
+      "issues": [],
+      "warnings": []
+    },
+    "qwen4_rm11_B_safe.q4rm": {
+      "rc": 0,
+      "passed": true,
+      "stdout": "[PASS] q4rm: qwen4_rm11_B_safe.q4rm (13,661,798,400 B, v=0x00010000)",
+      "issues": [],
+      "warnings": []
+    },
+    "dflash2_and_profile": {
+      "rc": 0,
+      "passed": true,
+      "stdout": "[PASS] q4d : dflash2_hvx_w4q8.q4d (tensors=81, min_cos=1.0)\n[PASS] q4p : expert_freq_40x256.q4p (L=40xE=256, min=1, max=98332, tok=380928)"
+    }
+  },
+  "c11_tile_spotcheck": {
+    "qwen4_rm11_W4_max.q4rm": {
+      "tiles_checked": 40,
+      "qtypes_seen": [
+        "Q8",
+        "W4"
+      ],
+      "max_abs_diff": 0.0,
+      "u32_bit_diffs": 0,
+      "non_finite_tiles": 0,
+      "passed": true
+    },
+    "qwen4_rm11_A_iq.q4rm": {
+      "tiles_checked": 40,
+      "qtypes_seen": [
+        "Q8",
+        "W3",
+        "W4",
+        "W6"
+      ],
+      "max_abs_diff": 0.0,
+      "u32_bit_diffs": 0,
+      "non_finite_tiles": 0,
+      "passed": true
+    },
+    "qwen4_rm11_B_safe.q4rm": {
+      "tiles_checked": 40,
+      "qtypes_seen": [
+        "Q8",
+        "W2",
+        "W3",
+        "W4"
+      ],
+      "max_abs_diff": 0.0,
+      "u32_bit_diffs": 0,
+      "non_finite_tiles": 0,
+      "passed": true
+    }
+  }
+}

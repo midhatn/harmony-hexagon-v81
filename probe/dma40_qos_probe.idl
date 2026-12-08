@@ -1,0 +1,109 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+/*
+ * Standalone Hexagon v81 probe IDL for:
+ *   1. 40-bit User-DMA (dma_descriptor_2d, desc_type=10) + HAP_mem_request(HAP_MEM_FLAGS_EXTENDED_MAP)
+ *      to break the 3.50 GiB 32-bit DSP VA ceiling (> 4 GiB simultaneous DDR->VTCM reads).
+ *   2. FastRPC low-latency QoS RTT (DSPRPC_CONTROL_LATENCY: PM_QOS / ADAPTIVE_QOS / RPC_POLL_QOS).
+ */
+interface dma40_qos_probe : remote_handle64 {
+    AEEResult init_dsp(
+        rout uint32 arch_ver,
+        rout uint32 hvx_arch_macro,
+        rout uint32 ptr_size,
+        rout uint32 vtcm_avail_bytes,
+        rout uint32 vtcm_locked_bytes,
+        rout uint32 clk_mhz,
+        rout uint32 hmx_clk_mhz,
+        rout uint32 has_hap_mem_req,
+        rout uint32 has_hap_mmap_get,
+        rout uint32 has_hap_mmap2,
+        rout int32  pwr_rc
+    );
+
+    AEEResult ping_noop(
+        in   uint32 seq,
+        rout uint32 echo,
+        rout uint64 dsp_us
+    );
+
+    AEEResult spin_work(
+        in   uint32 target_us,
+        rout uint32 actual_us
+    );
+
+    /*
+     * map_mode:
+     *   0 = HAP_MEM_MAP + HAP_MEM_FLAGS_EXTENDED_MAP (NON_SHARED | READ)
+     *   1 = HAP_MEM_MAP + HAP_MEM_FLAGS_EXTENDED_MAP (WRITEBACK  | READ)
+     *   2 = HAP_MEM_MAP + HAP_MEM_FLAGS_EXTENDED_MAP (NON_SHARED | READ | WRITE)
+     *   3 = HAP_GET_FD_INFO (query existing host FASTRPC_MAP_FD_EXTENDED mapping)
+     *   4 = HAP_RESERVE_VA(EXTENDED_MAP) + HAP_MEM_MAP at reserved VA (NON_SHARED | READ)
+     *   5 = legacy 32-bit HAP_mmap_get (control baseline)
+     *   6 = HAP_MEM_MAP + HAP_MEM_FLAGS_DSP_MAP (WRITEBACK | READ, 32-bit control)
+     */
+    AEEResult ext_map_fd(
+        in   int32  fd,
+        in   uint64 size,
+        in   uint32 map_mode,
+        rout int32  map_rc,
+        rout uint64 dsp_va,
+        rout uint64 dsp_pa,
+        rout uint32 sid,
+        rout int32  out_flags,
+        rout uint64 out_len
+    );
+
+    AEEResult ext_unmap_va(
+        in   int32  fd,
+        in   uint64 dsp_va,
+        in   uint64 size,
+        in   uint32 map_mode,
+        rout int32  unmap_rc
+    );
+
+    /*
+     * Single-transfer DDR -> VTCM uDMA read + sentinel return.
+     * desc_mode:
+     *   0  = 1D Type-0 (desc_size=0, 32-bit VA control)
+     *   9  = 2D Type-9 (desc_size=1, desc_type=9, 32-bit VA, nrows=1)
+     *   10 = 2D Type-10 (desc_size=1, desc_type=10, 40-bit VA src_upper, nrows=1, dmwait)
+     *   11 = 2D Type-10 (same as 10, polls via dmpoll instead of dmwait)
+     */
+    AEEResult udma_read_verify(
+        in   uint64 src_va,
+        in   uint64 offset,
+        in   uint32 n_bytes,
+        in   uint32 desc_mode,
+        in   uint32 src_bypass,
+        rout int32  rc_out,
+        rout uint32 dm_status,
+        rout uint32 dstate_after,
+        rout uint64 word_first,
+        rout uint64 word_last,
+        rout uint64 usec
+    );
+
+    /*
+     * Sustained chained DDR -> VTCM uDMA bandwidth benchmark on a 32-bit or 40-bit VA.
+     * Returns start/end uint64 of the last transferred chunk so host verifies bit-exactness.
+     */
+    AEEResult udma_bench_40(
+        in   uint64 src_va,
+        in   uint64 total_bytes,
+        in   uint32 chunk_bytes,
+        in   uint32 iters,
+        in   uint32 desc_mode,
+        in   uint32 src_bypass,
+        in   uint32 use_dmlink,
+        rout int32  rc_out,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout uint32 dm_status,
+        rout uint32 dstate_after,
+        rout uint32 n_chunks_out,
+        rout uint64 last_word_first,
+        rout uint64 last_word_last
+    );
+};

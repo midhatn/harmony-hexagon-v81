@@ -1,0 +1,12 @@
+{
+  "backend": "dsp-host-ref",
+  "quant_profile": "Q4-RM11-HVX-W4_max",
+  "n_tokens": 1,
+  "vocab_size": 248320,
+  "top1_id": 440,
+  "logits_sha256": "57a50cb5ba645736a2b7d0d84dd0b1d13e79f353cb58c0c8925761ddba2a090a",
+  "rollback_max_abs_diff": 0,
+  "rollback_exact": true,
+  "nop_perturb": false,
+  "ref_c_kernels": false
+}

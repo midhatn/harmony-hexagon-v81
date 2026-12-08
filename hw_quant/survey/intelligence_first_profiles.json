@@ -1,0 +1,121 @@
+{
+  "W4_max": {
+    "dense_plus_lm_gb": 2.221,
+    "experts_gb": 17.18,
+    "trunk_gb": 19.401,
+    "trunk_gib": 18.069,
+    "avg_exp_bpw": 4.267,
+    "max_exp_kib": 2144,
+    "cached_experts": 3804,
+    "static_hit_pct": 63.9,
+    "unpack_ms": 7.75,
+    "zm_tps": 31.4,
+    "slru_tps": 28.7,
+    "cold_tps": 19.3,
+    "gu_hist": {
+      "W4": 10240
+    },
+    "dn_hist": {
+      "W4": 10112,
+      "Q8": 128
+    }
+  },
+  "A_iq": {
+    "dense_plus_lm_gb": 1.763,
+    "experts_gb": 13.35,
+    "trunk_gb": 15.113,
+    "trunk_gib": 14.075,
+    "avg_exp_bpw": 3.316,
+    "max_exp_kib": 1888,
+    "cached_experts": 5180,
+    "static_hit_pct": 76.3,
+    "unpack_ms": 7.24,
+    "zm_tps": 38.5,
+    "slru_tps": 36.8,
+    "cold_tps": 36.3,
+    "gu_hist": {
+      "W3": 9701,
+      "W4": 539
+    },
+    "dn_hist": {
+      "W3": 9317,
+      "W4": 917,
+      "W6": 6
+    }
+  },
+  "A_cons": {
+    "dense_plus_lm_gb": 1.877,
+    "experts_gb": 12.08,
+    "trunk_gb": 13.957,
+    "trunk_gib": 12.999,
+    "avg_exp_bpw": 3.0,
+    "max_exp_kib": 1888,
+    "cached_experts": 5029,
+    "static_hit_pct": 75.1,
+    "unpack_ms": 6.91,
+    "zm_tps": 38.9,
+    "slru_tps": 37.1,
+    "cold_tps": 37.1,
+    "gu_hist": {
+      "W2": 4327,
+      "W3": 4738,
+      "W4": 1175
+    },
+    "dn_hist": {
+      "W2": 3263,
+      "W3": 5113,
+      "W4": 1850,
+      "W6": 14
+    }
+  },
+  "B_safe": {
+    "dense_plus_lm_gb": 1.714,
+    "experts_gb": 10.47,
+    "trunk_gb": 12.184,
+    "trunk_gib": 11.348,
+    "avg_exp_bpw": 2.6,
+    "max_exp_kib": 1632,
+    "cached_experts": 6266,
+    "static_hit_pct": 84.4,
+    "unpack_ms": 6.68,
+    "zm_tps": 41.0,
+    "slru_tps": 39.2,
+    "cold_tps": 39.2,
+    "gu_hist": {
+      "W2": 7305,
+      "W3": 2736,
+      "W4": 199
+    },
+    "dn_hist": {
+      "W2": 6110,
+      "W3": 3770,
+      "W4": 359,
+      "W6": 1
+    }
+  },
+  "B_turbo": {
+    "dense_plus_lm_gb": 1.515,
+    "experts_gb": 10.47,
+    "trunk_gb": 11.985,
+    "trunk_gib": 11.162,
+    "avg_exp_bpw": 2.6,
+    "max_exp_kib": 1632,
+    "cached_experts": 6483,
+    "static_hit_pct": 85.8,
+    "unpack_ms": 5.97,
+    "zm_tps": 45.9,
+    "slru_tps": 43.8,
+    "cold_tps": 43.8,
+    "gu_hist": {
+      "W2": 7305,
+      "W3": 2736,
+      "W4": 199
+    },
+    "dn_hist": {
+      "W2": 6110,
+      "W3": 3770,
+      "W4": 359,
+      "W6": 1
+    }
+  }
+}

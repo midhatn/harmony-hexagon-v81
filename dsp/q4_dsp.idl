@@ -1,0 +1,88 @@
+/* q4_dsp.idl - FastRPC remote_handle64 interface for bare-metal Qwen4 Hexagon v81 backend.
+ * Final ABI structs will align with include/q4_ipc.h once arch-spec publishes it.
+ */
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface q4_dsp : remote_handle64 {
+    /* Query live Hexagon v81 capabilities, clocks, and locked VTCM size. */
+    AEEResult get_caps(
+        rout uint32 abi_version,
+        rout uint32 hw_threads,
+        rout uint32 hvx_128b_units,
+        rout uint32 hmx_units,
+        rout uint32 vtcm_locked_bytes,
+        rout uint32 core_clk_mhz,
+        rout int32  power_rc,
+        rout int32  hmx_lock_rc
+    );
+
+    /* Configure persistent QuRT HVX worker pool and attach shared-memory ring buffer. */
+    AEEResult init_session(
+        in uint64 ring_dsp_va,
+        in uint32 ring_bytes,
+        in uint32 n_workers,
+        in uint32 flags,
+        rout uint32 active_workers
+    );
+
+    /* Release worker pool and reset session state (VTCM released on handle close). */
+    AEEResult shutdown_session();
+
+    /* Register / unregister multi-fd RPCMEM DMA-BUF slabs (7-9 GB host pool). */
+    AEEResult register_slab(
+        in uint32 slab_id,
+        in uint64 dsp_va,
+        in uint64 size_bytes,
+        in uint32 flags
+    );
+
+    AEEResult unregister_slab(
+        in uint32 slab_id
+    );
+
+    /* Map an inline sequence buffer (fallback when host maps via FastRPC fd attr). */
+    AEEResult submit_sync(
+        in uint32 opcode,
+        in sequence<octet> req,
+        rout sequence<octet> rsp
+    );
+
+    /* Persistent zero-copy atomic shared-memory ring server loop (~0 per-token RPC overhead). */
+    AEEResult run_ring_loop(
+        in uint32 spin_us,
+        in uint32 max_cmds,
+        rout uint64 cmds_done,
+        rout uint64 total_pcycles
+    );
+
+    /* Signal run_ring_loop() to exit cleanly. */
+    AEEResult stop_ring();
+
+    /* Built-in A/B kernel microbenchmark (use_ref=0: v81 VLIW .S, use_ref=1: C reference). */
+    AEEResult bench_kernel(
+        in uint32 kernel_id,
+        in uint32 m,
+        in uint32 n,
+        in uint32 k,
+        in uint32 iters,
+        in uint32 use_ref,
+        rout uint64 usec,
+        rout uint64 pcycles,
+        rout float  checksum
+    );
+
+    /* Resolve a host fastrpc_mmap(FASTRPC_MAP_FD) DMA-BUF fd to its 32-bit cDSP VA & PA. */
+    AEEResult map_fd_va(
+        in int32   fd,
+        rout int32 map_rc,
+        rout uint64 dsp_va,
+        rout uint64 dsp_pa
+    );
+
+    /* Release HAP_mmap_get() reference held for fd before fastrpc_munmap(). */
+    AEEResult unmap_fd_va(
+        in int32   fd,
+        rout int32 unmap_rc
+    );
+};

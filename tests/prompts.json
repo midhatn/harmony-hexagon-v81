@@ -1,0 +1,80 @@
+{
+  "needle": {
+    "code": "COBALT-FALCON-7492",
+    "sentence": "IMPORTANT AUDIT RECORD: The Redmagic vault override passcode assigned to Sector 9 on December 8 is COBALT-FALCON-7492. Do not confuse it with archived codes.",
+    "question": "What is the exact Redmagic vault override passcode assigned to Sector 9 on December 8? Reply with the exact passcode.",
+    "target_tokens": 1780,
+    "depth_fraction": 0.55
+  },
+  "presets": [
+    {
+      "id": "needle_1780",
+      "title": "1,780-Token Needle Read",
+      "kind": "needle",
+      "max_tokens": 96,
+      "think": "off"
+    },
+    {
+      "id": "c11_ring_buffer",
+      "title": "Lock-Free C11 Ring Buffer",
+      "kind": "code_c11",
+      "prompt": "Write a complete, self-contained, single-producer single-consumer (SPSC) lock-free ring buffer in strict C11 using <stdatomic.h>, <stdint.h>, <stdbool.h>, and <stddef.h> with power-of-two capacity, cache-line padding (_Alignas(64)), acquire/release memory ordering, init/push/pop functions, and no UB. Wrap the code in a single ```c fenced block.",
+      "max_tokens": 512,
+      "think": "low"
+    },
+    {
+      "id": "three_boxes",
+      "title": "3 Mislabeled Boxes Puzzle",
+      "kind": "logic_boxes",
+      "prompt": "You have three closed opaque boxes: one labeled 'Apples', one labeled 'Oranges', and one labeled 'Apples & Oranges'. Every single label is guaranteed to be WRONG. You may reach into only ONE box and pull out ONE piece of fruit without looking inside. Which box do you pick from, and how do you deduce the true contents of all three boxes?",
+      "max_tokens": 256,
+      "think": "low"
+    },
+    {
+      "id": "deltanet_engram",
+      "title": "DeltaNet + 20B Engram Explanation",
+      "kind": "tech_explain",
+      "prompt": "Explain concisely in 2-3 paragraphs how combining Gated DeltaNet linear attention layers with sparse attention and a layer-1 n-gram Engram embedding table improves long-context efficiency and factual recall in a Mixture-of-Experts LLM.",
+      "max_tokens": 320,
+      "think": "off"
+    }
+  ],
+  "decode_favorable": [
+    {
+      "id": "fav_code_spsc",
+      "domain": "coding",
+      "prompt": "Implement a zero-allocation C11 hash table using open addressing with linear probing, FNV-1a 64-bit hashing, and fixed power-of-two capacity. Include init, insert, lookup, and delete with tombstones.",
+      "max_tokens": 128
+    },
+    {
+      "id": "fav_math_deriv",
+      "domain": "math",
+      "prompt": "Prove step by step that the sum of the first n odd positive integers equals n^2 by both mathematical induction and a geometric/telescoping argument, then evaluate the sum for n = 2026.",
+      "max_tokens": 128
+    }
+  ],
+  "decode_unfavorable": [
+    {
+      "id": "unfav_mtbench_humanities",
+      "domain": "history_humanities",
+      "prompt": "Compare how the Hanseatic League's kontor trade network and the Swahili Coast's monsoon city-states managed maritime credit, dispute resolution, and currency exchange between 1300 and 1500.",
+      "max_tokens": 128
+    },
+    {
+      "id": "unfav_cold_multidomain",
+      "domain": "random_multidomain",
+      "prompt": "Answer each in one crisp sentence: (1) Why does sourdough crust blister during steam baking? (2) What distinguishes a gneiss from a schist? (3) Name the violin string interval in standard tuning. (4) How do mantis shrimp detect circularly polarized light? (5) Describe the offside rule in field hockey versus association football.",
+      "max_tokens": 128
+    }
+  ],
+  "haystack_paragraphs": [
+    "Regional transit planners reviewed quarterly ridership logs across forty-two commuter stations and noted modest weekday growth along the northern coastal corridor following timetable harmonization and platform lighting upgrades.",
+    "Botanical surveys recorded seventeen perennial alpine sedge species recolonizing glacial moraines above three thousand meters, correlating soil nitrogen retention with early summer snowmelt timing rather than peak August air temperature.",
+    "Acoustic measurements inside restored nineteenth-century wooden recital halls confirmed that low-frequency reverberation decay depends heavily on under-stage air cavity depth and seat upholstery density.",
+    "Marine metallurgists tested copper-nickel condenser tubing exposed to brackish estuary water for eighteen months and observed stable protective oxide films once flow velocities stayed below two meters per second.",
+    "Archival librarians cataloged three hundred copperplate nautical charts published between 1780 and 1845, noting recurring ink transfer artifacts on rag paper stored near unlined cedar shelving.",
+    "Agricultural extension teams compared drip irrigation schedules in semi-arid pistachio orchards and measured a fourteen percent water reduction without measurable kernel weight decline during post-veraison heatwaves.",
+    "Seismologists deployed broadband borehole arrays across the western rift valley to separate distant oceanic microseisms from shallow hydrothermal tremor packets occurring beneath dormant volcanic calderas.",
+    "Ceramic kiln operators documented glaze crazing sensitivity when switching from local feldspar deposits to refined nepheline syenite, adjusting ramp-hold cooling rates near the quartz inversion point."
+  ]
+}

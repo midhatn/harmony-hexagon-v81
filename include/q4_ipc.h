@@ -1,0 +1,625 @@
+/*
+ * q4_ipc.h — Zero-Copy Shared-Memory IPC ABI (v1) between ARM64 Host & Hexagon v81 cDSP
+ *
+ * Strictly valid ISO C11 (zero external dependencies beyond <stdint.h>).
+ * Binary-identical across LP64 ARM64 host (aarch64-linux-android35-clang) and
+ * ILP32 Hexagon v81 cDSP (hexagon-clang -mv81 -mhvx -mhvx-length=128B -mhmx).
+ *
+ * Design highlights:
+ *   1. Persistent FastRPC worker call -> zero per-token ioctl overhead.
+ *   2. Separate 128-byte aligned producer/consumer cachelines (prevents false
+ *      sharing across ARM64 64B lines & Hexagon 128B HVX lines).
+ *   3. Multi-fd RPCMEM region table (supports Android DMA-BUF / ION multi-chunk
+ *      allocations across dense, lm_head, expert cache, states, and drafters).
+ *   4. Per-layer hit-first / miss-overlap MoE expert mailbox with 256-bit
+ *      incremental host_ready_bitmap so DSP begins executing miss expert 0
+ *      the instant its O_DIRECT pread finishes, while misses 1..M continue loading!
+ *   5. Non-mutating speculative verification & exact 0-byte-diff state rollback
+ *      for both MTP (blk.40) and DFlash2 (7-token draft / 8-token block verify).
+ *   6. Optional heterogeneous offload flags (Adreno 840v2 GPU / Oryon CPU SME).
+ *
+ * Cache coherency:
+ *   Allocate q4_ipc_ring_t (<= 64 KiB) with RPCMEM_FLAG_UNCACHED (or explicitly
+ *   maintain cachelines via DMA_BUF_IOCTL_SYNC on host and qurt_mem_cache_clean
+ *   on DSP). Large multi-GB expert-cache regions should be mapped cached; after
+ *   host writes an O_DIRECT expert, clean/flush CPU cache before setting its
+ *   bit in miss_mb.host_ready_bitmap, and DSP reads via uDMA srcbypass=1 (or
+ *   invalidates D-cache). Use C11 atomic acquire/release memory ordering on all
+ *   *_head, *_tail, *_seq, state, and host_ready_bitmap words.
+ */
+
+#ifndef Q4_IPC_H
+#define Q4_IPC_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#define Q4_IPC_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#define Q4_IPC_ALIGNAS(n)               alignas(n)
+#else
+#define Q4_IPC_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#define Q4_IPC_ALIGNAS(n)               _Alignas(n)
+#endif
+
+/* =========================================================================
+ * ABI Constants & Capacities
+ * ========================================================================= */
+
+#define Q4_IPC_MAGIC             0x43504934u /* "4IPC" */
+#define Q4_IPC_ABI_VERSION       0x00010000u /* v1.0 */
+#define Q4_IPC_CACHELINE         128u        /* 2x ARM64 line = 1x HVX vector */
+
+#define Q4_IPC_RING_CAP          64u         /* Power of two */
+#define Q4_IPC_RING_MASK         (Q4_IPC_RING_CAP - 1u)
+#define Q4_MAX_MEM_REGIONS       32u         /* Multi-fd RPCMEM / DMA-BUF regions */
+#define Q4_MAX_BATCH_K           64u         /* Max tokens per FORWARD_TRUNK command */
+#define Q4_MAX_MISSES_PER_LAYER  256u        /* Covers up to all 256 experts in batch K=64 */
+#define Q4_MISS_BITMAP_WORDS     4u          /* 4 * 64 = 256 bits */
+#define Q4_SLOT_INVALID          0xFFFFFFFFu
+#define Q4_SM8850_DSP_VA_LIMIT   (3758096384ULL) /* Verified SM8850 max simultaneous DSP VA: 3.50 GiB */
+
+/* =========================================================================
+ * Opcodes (stored in uint32_t opcode)
+ * ========================================================================= */
+
+typedef enum q4_op_e {
+    Q4_OP_NOP               = 0,
+    Q4_OP_PING              = 1,  /* Liveness + clock/VTCM echo */
+    Q4_OP_INIT              = 2,  /* Bind model headers, tensor/expert dirs, VTCM, threads */
+    Q4_OP_REGISTER_MEM      = 3,  /* Sync updated region table entry (after FastRPC map) */
+    Q4_OP_RESET_STATE       = 4,  /* Zero GDN S/conv, QSA KV/idx, PLE hist, MTP/DF2 rings */
+
+    /* Core inference */
+    Q4_OP_FORWARD_TRUNK     = 10, /* Run layers [0..39] (+ optional lm_head) for batch_k=1..64 */
+    Q4_OP_COMMIT_STATE      = 11, /* Commit first n_keep tokens after non-mutating verify */
+    Q4_OP_STATE_SAVE        = 12, /* Snapshot GDN + conv + PLE + seq_len to checkpoint slot */
+    Q4_OP_STATE_RESTORE     = 13, /* Restore snapshot (exact 0-byte-diff rollback) */
+    Q4_OP_LM_HEAD_ONLY      = 14, /* Compute logits from already-produced final hidden states */
+
+    /* Speculative decoding: Dec 7, 2026 MTP (blk.40) */
+    Q4_OP_MTP_CATCHUP       = 20, /* Feed prompt/accepted hidden+embd tokens into blk.40 KV */
+    Q4_OP_MTP_DRAFT         = 21, /* Autoregressively draft draft_steps (1..4) via blk.40 */
+
+    /* Speculative decoding: DFlash2 (RadixArk) */
+    Q4_OP_DFLASH2_CONTEXT   = 22, /* Ingest target block-input taps [K, 5, 2048] into DF2 ring */
+    Q4_OP_DFLASH2_DRAFT     = 23, /* Parallel 8-token block (1 anchor + 7 masks) + top-16 sel */
+
+    /* Diagnostics, verification & A/B benchmarking */
+    Q4_OP_DEBUG_DUMP_TENSOR = 30, /* Copy named intermediate tensor buffer to host dump buf */
+    Q4_OP_BENCH_KERNEL      = 31, /* Isolated kernel pcycle microbench (C ref vs HVX/HMX .S) */
+    Q4_OP_GET_TELEMETRY     = 32, /* Read cumulative counters, clocks, power corner, hit rate */
+    Q4_OP_SET_POWER_MODE    = 33, /* Switch DCVS corner: 0=idle/NOM, 1=active/TURBO_L5 */
+
+    Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
+} q4_op_t;
+
+/* Completion status codes (stored in int32_t status) */
+typedef enum q4_status_e {
+    Q4_OK                   = 0,
+    Q4_ERR_INVALID_ARG      = -1,
+    Q4_ERR_NOT_INIT         = -2,
+    Q4_ERR_BAD_MAGIC        = -3,
+    Q4_ERR_BAD_OPCODE       = -4,
+    Q4_ERR_OOM_VTCM         = -5,
+    Q4_ERR_HMX_LOCK         = -6,
+    Q4_ERR_DMA_FAULT        = -7,
+    Q4_ERR_MISS_IO_FAIL     = -8,
+    Q4_ERR_CTX_OVERFLOW     = -9,
+    Q4_ERR_UNSUPPORTED_QT   = -10,
+    Q4_ERR_TIMEOUT          = -11,
+    Q4_ERR_INTERNAL         = -12,
+    Q4_ERR_WATCHDOG         = -13 /* Hardware pcycle spin-wait watchdog (<1s clean exit) */
+} q4_status_t;
+
+/* DSP persistent worker lifecycle state (dsp_ctrl.dsp_state) */
+typedef enum q4_dsp_state_e {
+    Q4_DSP_OFFLINE          = 0,
+    Q4_DSP_BOOTING          = 1,
+    Q4_DSP_IDLE             = 2,
+    Q4_DSP_BUSY             = 3,
+    Q4_DSP_WAIT_MISS        = 4,
+    Q4_DSP_SHUTDOWN         = 5,
+    Q4_DSP_FAULT            = 6
+} q4_dsp_state_t;
+
+/* Doorbell wakeup mode */
+typedef enum q4_doorbell_mode_e {
+    Q4_DOORBELL_SPIN        = 0, /* Lowest latency active generation spin-poll */
+    Q4_DOORBELL_ADAPTIVE    = 1, /* Spin N iters, then yield/sleep backoff */
+    Q4_DOORBELL_DSPQUEUE    = 2  /* Sleep on dspqueue_read when server is idle */
+} q4_doorbell_mode_t;
+
+/* RPCMEM / DMA-BUF region kinds */
+typedef enum q4_region_kind_e {
+    Q4_RGN_NONE             = 0,
+    Q4_RGN_IPC_RING         = 1, /* Uncached q4_ipc_ring_t */
+    Q4_RGN_METADATA         = 2, /* .q4rm/.q4d headers + tensor_dir + expert_dir */
+    Q4_RGN_DENSE_TRUNK      = 3, /* Resident blk.0..39 dense weights */
+    Q4_RGN_LM_HEAD          = 4, /* output.weight (zero-copy shareable with Adreno GPU!) */
+    Q4_RGN_EXPERT_CACHE     = 5, /* Multi-chunk LRU/hot routed expert cache pool */
+    Q4_RGN_GDN_STATE        = 6, /* 30 x (S[32,128,128] + conv_hist) + verify shadow */
+    Q4_RGN_KV_CACHE         = 7, /* 10 trunk + 1 MTP QSA K/V + scales + k_idx */
+    Q4_RGN_PLE_STAGING      = 8, /* PLE conv_hist + host O_DIRECT gathered ple_emb[K,2048] */
+    Q4_RGN_MTP_DENSE        = 9, /* blk.40 dense weights */
+    Q4_RGN_DFLASH2          = 10,/* DFlash2 transformer + ring KV + taps buffer */
+    Q4_RGN_IO_SCRATCH       = 11,/* Tokens, embd_in[K,2048], logits[K,248320], debug dump */
+    Q4_RGN_EXP_SLOT_TABLE   = 12,/* q4_exp_cache_hdr_t + q4_exp_slot_t[max_slots] */
+    Q4_RGN_CHECKPOINT       = 13,/* Optional state save/restore slot */
+    Q4_RGN_TIER1_STAGING    = 14 /* 64-128 MiB Tier-1 DSP VA ping-pong staging ring (from Tier-2 warm RAM / Tier-3 UFS) */
+} q4_region_kind_t;
+
+/* FastRPC latency QoS modes (DSPRPC_CONTROL_LATENCY in SDK 6.7 remote.h) */
+#define Q4_FASTRPC_QOS_DISABLE   0u
+#define Q4_FASTRPC_QOS_PM        1u
+#define Q4_FASTRPC_QOS_ADAPTIVE  2u
+#define Q4_FASTRPC_QOS_POLL      3u    /* Verified -40% RTT @ 1000 us on SM8850 (93.7 -> 56.0 us) */
+#define Q4_FASTRPC_QOS_DEF_US    1000u
+#define Q4_FASTRPC_QOS_MAX_US    5000u /* Hard cap <= 5000 us; 10000 us returns AEE_EBADPARM (0xe) */
+
+/* Region flags */
+#define Q4_RGN_FLAG_UNCACHED    (1u << 0)
+#define Q4_RGN_FLAG_READONLY    (1u << 1)
+#define Q4_RGN_FLAG_GPU_MAPPED  (1u << 2) /* Imported into Adreno OpenCL/Vulkan zero-copy */
+#define Q4_RGN_FLAG_VALID       (1u << 3)
+#define Q4_RGN_FLAG_EXT_VA40    (1u << 4) /* 40-bit extended VA (FASTRPC_MAP_FD_EXTENDED=17 / DELAYED_EXT=18
+                                           * + HAP_mem_request EXTENDED_MAP=2); NEVER cast to (void*),
+                                           * transfer exclusively via uDMA desc_type=10! */
+
+/* Step / forward command flags (q4_cmd_t.flags) */
+#define Q4_STEP_FLAG_COMPUTE_LOGITS    (1u << 0) /* Run output_hc + lm_head */
+#define Q4_STEP_FLAG_ALL_LOGITS        (1u << 1) /* Emit logits for all K tokens (else last only) */
+#define Q4_STEP_FLAG_VERIFY_NOMUT      (1u << 2) /* Do NOT overwrite committed GDN/PLE/KV state until COMMIT_STATE */
+#define Q4_STEP_FLAG_CAPTURE_TAPS      (1u << 3) /* Capture DFlash2 block-input taps of layers [20,24,28,32,36] */
+#define Q4_STEP_FLAG_SAVE_R_TRUNK      (1u << 4) /* Save post-layer-39 4-stream H[K,4,2048] for MTP */
+#define Q4_STEP_FLAG_HAS_PLE_EMB       (1u << 5) /* Host populated ple_emb_in[K, 2048] via O_DIRECT */
+#define Q4_STEP_FLAG_HAS_EMBD_IN       (1u << 6) /* Host populated embd_in[K, 2048] BF16/F32 via O_DIRECT */
+#define Q4_STEP_FLAG_GREEDY_ARGMAX     (1u << 7) /* DSP also outputs argmax token IDs in out_tokens */
+#define Q4_STEP_FLAG_TOP16_LOGITS      (1u << 8) /* Emit top-16 (id, logit) pairs (for DFlash2 selector) */
+#define Q4_STEP_FLAG_REF_C_KERNELS     (1u << 9) /* Force scalar C ref path (for A/B correctness/speed) */
+#define Q4_STEP_FLAG_USE_HMX           (1u << 10)/* Allow Deep-HMX acceleration on this batch */
+#define Q4_STEP_FLAG_PROFILE_DETAIL    (1u << 11)/* Record fine-grained per-stage pcycles */
+#define Q4_STEP_FLAG_MTP_HNORM_STREAM  (1u << 12)/* Override: per-stream 2048 RMSNorm on nextn.hnorm */
+#define Q4_STEP_FLAG_STOP_AFTER_LAYER  (1u << 13)/* Stop after cmd.layer_id (for layer-by-layer golden debug) */
+#define Q4_STEP_FLAG_SYNC_ONLY_MISS    (1u << 14)/* Host already pre-loaded all needed experts (debug) */
+#define Q4_STEP_FLAG_LM_HEAD_SHORTLIST (1u << 15)/* Draft-only opt-in 1-bit FWHT lm_head shortlist (K>=2048; OFF on target!) */
+#define Q4_STEP_FLAG_NOP_PERTURB       (1u << 16)/* Dispatch conservative NOP-padded .S variant (hazard check) */
+#define Q4_STEP_FLAG_LAYER_RANGE       (1u << 17)/* Run half-open trunk slice [start_layer, end_layer) (0 <= start < end <= n_layers;
+                                                  * end==0 defaults to n_layers). Load embd_in iff start_layer==0;
+                                                  * preserve 4-stream H scratch between slices; run output_hc/lm_head/
+                                                  * save_r_trunk iff end_layer==n_layers. Avoids 10s CDSP watchdog. */
+
+/* Heterogeneous offload bitmask (q4_cmd_t.accel_mask) */
+#define Q4_ACCEL_NPU_DEFAULT           (1u << 0)
+#define Q4_ACCEL_GPU_LM_HEAD           (1u << 1) /* Skip lm_head on DSP; host runs on Adreno 840v2 */
+#define Q4_ACCEL_GPU_DF_CODEBOOK       (1u << 2) /* Host runs DFlash2 selector on GPU/CPU */
+#define Q4_ACCEL_CPU_SME_COLD_EXP      (1u << 3) /* Host CPU SME computes miss experts while DSP runs hits */
+
+/* KV cache quantization format (q4_state_desc_t.kv_format) */
+#define Q4_KV_FMT_FP16                 0u
+#define Q4_KV_FMT_INT8_SYM             1u /* Per-head/group int8 + fp16 scale (50% RAM savings) */
+#define Q4_KV_FMT_BF16                 2u
+#define Q4_KV_FMT_K8V4_G64             3u /* K=INT8 g=64 (respects RoPE[0..63]/NoPE), V=INT4 g=64 + optional kv_v_center */
+
+/* Debug capture points for Q4_OP_DEBUG_DUMP_TENSOR / --verify-golden */
+typedef enum q4_debug_point_e {
+    Q4_DBG_POST_EMBD        = 1, /* Initial H[K, 4, 2048] */
+    Q4_DBG_POST_HC_ATTN     = 2, /* mixed[K, 2048] entering token mixer of layer_id */
+    Q4_DBG_POST_PLE         = 3, /* Layer-1 PLE gated delta / updated H */
+    Q4_DBG_POST_GDN         = 4, /* Token mixer output of GDN layer_id */
+    Q4_DBG_POST_QSA         = 5, /* Token mixer output of QSA layer_id */
+    Q4_DBG_QSA_IDX_TOPK     = 6, /* Selected top-512 block indices of QSA layer_id */
+    Q4_DBG_ROUTER_TOPK      = 7, /* (expert_id[8], weight[8]) of layer_id */
+    Q4_DBG_POST_MOE         = 8, /* MoE output (routed + shared) of layer_id */
+    Q4_DBG_POST_LAYER_H     = 9, /* Full 4-stream H[K, 4, 2048] after layer_id */
+    Q4_DBG_GDN_STATE_HASH   = 10,/* FNV-1a / CRC64 hash of GDN S + conv_hist (rollback test) */
+    Q4_DBG_FINAL_HIDDEN     = 11,/* Collapsed [K, 2048] pre-lm_head */
+    Q4_DBG_FINAL_LOGITS     = 12,/* [K, vocab] FP32 logits */
+    Q4_DBG_DFLASH2_TAPS     = 13,/* Captured [K, 5, 2048] DFlash2 taps */
+    Q4_DBG_DFLASH2_HIDDEN   = 14 /* DFlash2 output [8, 2048] */
+} q4_debug_point_t;
+
+/* Expert cache slot states */
+#define Q4_SLOT_EMPTY     0u
+#define Q4_SLOT_LOADING   1u
+#define Q4_SLOT_READY     2u
+#define Q4_SLOT_PINNED    3u
+#define Q4_SLOT_EVICTING  4u
+
+/* Miss entry status */
+#define Q4_MISS_PENDING   0u
+#define Q4_MISS_READY     1u
+#define Q4_MISS_OFFLOADED 2u /* Computed on CPU SME; partial output in cpu_offload_buf */
+#define Q4_MISS_ERROR     3u
+
+/* =========================================================================
+ * Multi-fd RPCMEM Region Descriptor (64 bytes)
+ * ========================================================================= */
+
+typedef struct q4_mem_region_s {
+    uint64_t host_vaddr;       /* Host userspace VA (informational; NEVER deref on DSP) */
+    uint64_t dsp_vaddr;        /* Mapped cDSP VA (32-bit zero-extended to uint64_t) */
+    uint64_t size_bytes;       /* Mapped byte length */
+    uint64_t file_base_off;    /* Optional backing file offset if 1:1 slice */
+    int32_t  dmabuf_fd;        /* Host DMA-BUF / rpcmem fd (-1 if unused) */
+    uint32_t region_id;        /* Slot index 0..31 */
+    uint32_t kind;             /* q4_region_kind_t */
+    uint32_t flags;            /* Q4_RGN_FLAG_* */
+    uint8_t  reserved[16];
+} q4_mem_region_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_mem_region_t) == 64, "q4_mem_region_t must be 64 bytes");
+
+/* =========================================================================
+ * Multi-fd Expert-Cache Slot Table (lives in Q4_RGN_EXP_SLOT_TABLE)
+ *
+ * O(1) lookup table: layer_expert_to_slot[layer * 256 + expert] holds either
+ * Q4_SLOT_INVALID (miss) or slot_idx in [0 .. max_slots - 1] (hit!).
+ * Host manages LRU/clock eviction & assigns destination slots for misses.
+ * ========================================================================= */
+
+typedef struct q4_exp_slot_s {
+    uint32_t packed_key;       /* (layer_id << 16) | expert_id; 0xFFFFFFFF if empty */
+    uint32_t state;            /* Q4_SLOT_* (atomic) */
+    uint32_t generation;       /* Incremented on every load into this slot */
+    uint32_t ref_count;        /* Non-zero while DSP DMA/compute is reading slot */
+    uint64_t dsp_vaddr;        /* Direct 4KB-aligned DSP VA of expert payload */
+    uint32_t region_id;        /* Owning Q4_RGN_EXPERT_CACHE region index */
+    uint32_t byte_size;        /* Capacity / current expert total_bytes (4KB multiple) */
+} q4_exp_slot_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_exp_slot_t) == 32, "q4_exp_slot_t must be 32 bytes");
+
+typedef struct q4_exp_cache_hdr_s {
+    Q4_IPC_ALIGNAS(128) uint32_t magic;        /* 0x43584534u ("4EXC") */
+    uint32_t version;                          /* Q4_IPC_ABI_VERSION */
+    uint32_t max_slots;                        /* Number of q4_exp_slot_t entries */
+    uint32_t n_pinned_slots;                   /* Permanently resident hot slots */
+    uint32_t slot_stride_bytes;                /* 0 if variable-sized, else uniform slot stride */
+    uint32_t n_layers_indexed;                 /* 40 or 41 */
+    uint32_t n_experts_per_layer;              /* 256 */
+    uint32_t flags;
+    uint64_t lookup_table_off;                 /* Byte offset of uint32_t[n_layers * 256] */
+    uint64_t slots_off;                        /* Byte offset of q4_exp_slot_t[max_slots] */
+    uint64_t total_pool_bytes;                 /* Sum across all Q4_RGN_EXPERT_CACHE regions */
+    uint64_t total_hits;                       /* Atomic telemetry */
+    uint64_t total_misses;                     /* Atomic telemetry */
+    uint8_t  reserved[128 - 72];
+} q4_exp_cache_hdr_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_exp_cache_hdr_t) == 128, "q4_exp_cache_hdr_t must be 128 bytes");
+
+/* =========================================================================
+ * Per-Layer Hit-First / Miss-Overlap Mailbox (embedded in q4_ipc_ring_t)
+ *
+ * Protocol per MoE layer L:
+ *   1. DSP runs router for all K tokens, forms deduplicated unique experts set.
+ *   2. DSP probes layer_expert_to_slot[L*256 + e]:
+ *        - Hits: queued locally in DSP hit list (pin ref_count if dynamic).
+ *        - Misses: DSP writes entries[0..n_misses-1] (layer_id, expert_id,
+ *          file_offset, total_bytes, status=PENDING), clears host_ready_bitmap,
+ *          and executes release-store dsp_req_seq++.
+ *   3. IMMEDIATELY (without blocking!), DSP computes shared expert + ALL hit
+ *      routed experts via uDMA ping-pong into VTCM.
+ *   4. In parallel, ARM64 host wakes on dsp_req_seq, assigns/evicts cache slots
+ *      (or computes on Oryon SME if Q4_ACCEL_CPU_SME_COLD_EXP), issues parallel
+ *      O_DIRECT preads, syncs DMA-BUF cache, fills slot_dsp_vaddr + status=READY,
+ *      and atomically sets bit i in host_ready_bitmap[i >> 6].
+ *   5. As DSP finishes hits, it drains any bit set in host_ready_bitmap[0..3]
+ *      incrementally (no barrier waiting for all misses!) until all n_misses
+ *      complete or host_err_count > 0.
+ * ========================================================================= */
+
+typedef struct q4_miss_entry_s {
+    uint16_t layer_id;         /* Written by DSP */
+    uint16_t expert_id;        /* Written by DSP */
+    uint32_t token_mask_lo;    /* Bit t=1 if batch token t (0..31) routed here */
+    uint64_t file_offset;      /* Written by DSP (4KB aligned .q4rm offset) */
+    uint64_t slot_dsp_vaddr;   /* Written by Host before setting ready bitmap bit */
+    uint32_t total_bytes;      /* Written by DSP (4KB multiple) */
+    uint32_t assigned_slot;    /* Written by Host (slot index, or Q4_SLOT_INVALID) */
+} q4_miss_entry_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_miss_entry_t) == 32, "q4_miss_entry_t must be 32 bytes");
+
+typedef struct q4_miss_mailbox_s {
+    /* Cacheline 0: DSP -> Host request trigger (128 B) */
+    Q4_IPC_ALIGNAS(128) uint64_t dsp_req_seq;  /* Monotonic atomic release-store */
+    uint32_t layer_id;
+    uint32_t n_misses;                         /* 0..256 */
+    uint32_t n_hits;                           /* Informational */
+    uint32_t batch_k;
+    uint32_t req_flags;                        /* Bit 0: MTP layer; Bit 1: allow CPU SME offload */
+    uint32_t pad_dsp0;
+    uint64_t cpu_x_moe_dsp_vaddr;              /* Optional input x[K,2048] if SME offload */
+    uint64_t cpu_y_out_dsp_vaddr;              /* Optional partial y[K,2048] from SME offload */
+    uint8_t  pad_dsp[128 - 48];
+
+    /* Cacheline 1: Host -> DSP incremental completion bitmap (128 B) */
+    Q4_IPC_ALIGNAS(128) uint64_t host_ack_seq; /* Set equal to dsp_req_seq when ALL done */
+    uint64_t host_ready_bitmap[Q4_MISS_BITMAP_WORDS]; /* Bit i = entry i READY (atomic OR) */
+    uint64_t host_offload_bitmap[Q4_MISS_BITMAP_WORDS];/* Bit i = entry i computed by CPU SME */
+    uint32_t host_err_count;
+    int32_t  host_last_errno;
+    uint64_t host_io_bytes;                    /* UFS bytes read for this request */
+    uint64_t host_io_ns;                       /* Host measured O_DIRECT elapsed ns */
+    uint8_t  pad_host[128 - 96];
+
+    /* Entries payload (256 * 32 B = 8,192 B) */
+    q4_miss_entry_t entries[Q4_MAX_MISSES_PER_LAYER];
+} q4_miss_mailbox_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_miss_mailbox_t) == 8448, "q4_miss_mailbox_t must be 8448 bytes");
+
+/* =========================================================================
+ * Model Runtime State Descriptor (256 bytes, all DSP virtual addresses)
+ * ========================================================================= */
+
+typedef struct q4_state_desc_s {
+    /* Gated DeltaNet recurrent states (30 layers) */
+    uint64_t gdn_s_vaddr;          /* [30, 32, 128, 128] FP32 (60 MiB) or FP16 (30 MiB) */
+    uint64_t gdn_conv_vaddr;       /* [30, 3, 8192] FP32 causal conv history (2.81 MiB) */
+    uint64_t gdn_shadow_s_vaddr;   /* Non-mutating verify shadow/replay buffer */
+    uint64_t gdn_shadow_conv_vaddr;/* [30, 3 + K_max, 8192] verify conv shadow */
+
+    /* QSA Sparse Attention KV + Block Indexer cache (10 trunk layers) */
+    uint64_t qsa_k_vaddr;          /* [10, max_ctx, 2, 256] (FP16 or INT8) */
+    uint64_t qsa_v_vaddr;          /* [10, max_ctx, 2, 256] (FP16 or INT8) */
+    uint64_t qsa_kv_scale_vaddr;   /* Per-token/head FP16 scales when INT8_SYM */
+    uint64_t qsa_k_idx_vaddr;      /* [10, max_ctx/4, 128] FP16/INT8 compressed keys */
+    uint64_t qsa_k_idx_pending;    /* [10, 4, 128] FP32 partial current R=4 block accum */
+
+    /* Layer-1 Engram / PLE conv1d state */
+    uint64_t ple_conv_hist_vaddr;  /* [9, 8192] FP32 causal history (dilation=3, k=4) */
+    uint64_t ple_shadow_hist_vaddr;/* [9 + K_max, 8192] verify rollback shadow */
+    uint64_t ple_emb_in_vaddr;     /* [K_max, 2048] BF16/F32 gathered by host O_DIRECT */
+
+    /* MTP blk.40 state & handoff */
+    uint64_t mtp_k_vaddr;          /* [max_ctx, 2, 256] */
+    uint64_t mtp_v_vaddr;          /* [max_ctx, 2, 256] */
+    uint64_t mtp_kv_scale_vaddr;
+    uint64_t mtp_k_idx_vaddr;      /* [max_ctx/4, 128] */
+    uint64_t r_trunk_save_vaddr;   /* [K_max, 4, 2048] FP32 post-layer-39 stream state */
+
+    /* DFlash2 state & tap handoff */
+    uint64_t df_kv_ring_vaddr;     /* [5, 2, 2064, 2, 128] FP16 (K & V sliding ring) */
+    uint64_t df_ring_tag_vaddr;    /* int32_t[2064] position/epoch validity tags */
+    uint64_t df_taps_vaddr;        /* [K_max, 5, 2048] FP16/FP32 block-input taps */
+    uint64_t df_conv_state_vaddr;  /* Dynamic 2-tap conv state if any */
+
+    /* Active sequence counters & format flags */
+    uint32_t max_ctx_len;          /* Allocated KV capacity (e.g. 4096, 8192, 32768) */
+    uint32_t seq_len;              /* Current committed trunk sequence length */
+    uint32_t mtp_seq_len;          /* Current committed MTP KV length */
+    uint32_t df_ctx_len;           /* Current committed DFlash2 context length */
+    uint32_t df_epoch;             /* Ring tag epoch counter */
+    uint32_t kv_format;            /* Q4_KV_FMT_* */
+    uint32_t gdn_state_dtype;      /* 0=F32 (default, exact), 1=F16 */
+    uint32_t pending_verify_k;     /* Uncommitted verify batch K awaiting COMMIT_STATE */
+
+    /* Metadata & table pointers (DSP VA) */
+    uint64_t rm_header_vaddr;
+    uint64_t tensor_dir_vaddr;
+    uint64_t expert_dir_vaddr;
+    uint64_t exp_cache_hdr_vaddr;
+    uint64_t df_header_vaddr;
+    uint64_t df_tensor_dir_vaddr;
+
+    uint8_t  reserved[256 - 248];
+} q4_state_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_state_desc_t) == 256, "q4_state_desc_t must be 256 bytes");
+
+/* =========================================================================
+ * Hardware Pcycle & Telemetry Profiling Counters (256 bytes)
+ * All *_pcycles come from Hexagon hardware UP/PCYCLE counter (Q6_P_pcycle / s31:30).
+ * ========================================================================= */
+
+typedef struct q4_prof_s {
+    uint64_t total_pcycles;
+    uint64_t hc_pcycles;               /* Hyper-Connections pre/post mix + norm + inject */
+    uint64_t gdn_proj_pcycles;         /* attn_qkv_gate + ssm_beta_alpha + ssm_out */
+    uint64_t gdn_conv_pcycles;         /* Depthwise causal conv1d + SiLU */
+    uint64_t gdn_rec_pcycles;          /* DeltaNet recurrence or WY chunked HMX */
+    uint64_t gdn_norm_gate_pcycles;    /* L2 norm + gated RMSNorm */
+    uint64_t qsa_proj_pcycles;         /* attn_q/k/v/output + QK norm + IMRoPE */
+    uint64_t qsa_idx_pcycles;          /* R=4 block indexer compress + score + top-512 */
+    uint64_t qsa_attn_pcycles;         /* Sparse GQA attention + output gate */
+    uint64_t ple_pcycles;              /* Layer-1 Engram key/val + signed-sqrt gate + conv1d */
+    uint64_t moe_router_pcycles;       /* Router matmul + softmax + top-8 + grouping */
+    uint64_t moe_shared_pcycles;       /* Shared expert + sigmoid gate */
+    uint64_t moe_routed_hit_pcycles;   /* Compute on cached hit routed experts */
+    uint64_t moe_miss_wait_pcycles;    /* Idle spin waiting for host O_DIRECT misses */
+    uint64_t moe_routed_miss_pcycles;  /* Compute on freshly loaded miss experts */
+    uint64_t lm_head_pcycles;          /* output_hc + 248320-row lm_head */
+    uint64_t mtp_pcycles;              /* blk.40 catch-up or draft */
+    uint64_t dflash2_pcycles;          /* DFlash2 context or 8-token draft block */
+    uint64_t dma_wait_pcycles;         /* Time blocked in Q6_R_dmwait() */
+    uint64_t fwht_pcycles;             /* On-the-fly activation FWHT-64/128 transforms */
+    uint64_t hmx_pcycles;              /* Active HMX croton dispatch time */
+    uint64_t ddr_bytes_read;           /* Estimated weight + state + KV bytes read */
+    uint64_t ufs_bytes_read;           /* Reported miss expert bytes read from UFS */
+    uint32_t exp_hits;                 /* Unique expert cache hits in this step */
+    uint32_t exp_misses;               /* Unique expert cache misses in this step */
+    uint32_t exp_sme_offloaded;        /* Experts computed by CPU SME */
+    uint32_t exp_unique_total;         /* Sum of unique routed experts across 40 layers */
+    uint32_t dsp_clk_mhz;              /* Active cDSP clock snapshot */
+    uint32_t vtcm_used_kib;            /* Peak VTCM KiB used */
+    uint32_t dcvs_corner;              /* Active HAP_DCVS_VCORNER_* */
+    uint32_t active_threads;           /* Active worker threads during this call */
+    uint32_t scalar_fallbacks;         /* offset 216: non-ref scalar GEMM fallbacks (was reserved[0]) */
+    uint32_t tile32_scalar_fallbacks;  /* offset 220: non-ref TILE32 scalar fallbacks (was reserved[1]) */
+    uint32_t reserved[8];              /* offset 224..255 */
+} q4_prof_t;
+
+typedef q4_prof_t q4_prof_counters_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_prof_t) == 256, "q4_prof_t must be 256 bytes");
+
+/* =========================================================================
+ * Command Slot (256 bytes) & Completion Slot (384 bytes)
+ * ========================================================================= */
+
+typedef struct q4_cmd_s {
+    /* [0..63] Control & dimensions */
+    uint64_t seq;                  /* Monotonic command sequence number */
+    uint32_t opcode;               /* q4_op_t */
+    uint32_t flags;                /* Q4_STEP_FLAG_* */
+    uint32_t batch_k;              /* 1..64 tokens (1=decode, 8=DFlash2 verify, 64=prefill) */
+    uint32_t pos_start;            /* Starting logical sequence position */
+    uint32_t n_keep;               /* For Q4_OP_COMMIT_STATE: 1..pending_verify_k */
+    uint32_t draft_steps;          /* For MTP_DRAFT (1..4) or DFLASH2_DRAFT (1..7) */
+    uint32_t layer_id;             /* For DEBUG_DUMP_TENSOR / STOP_AFTER_LAYER */
+    uint32_t debug_point;          /* q4_debug_point_t or kernel_id for BENCH_KERNEL */
+    uint32_t accel_mask;           /* Q4_ACCEL_* */
+    uint32_t checkpoint_slot;      /* For STATE_SAVE / STATE_RESTORE */
+    uint32_t anchor_token_id;      /* For DFLASH2_DRAFT / MTP_DRAFT */
+    uint32_t mrope_mode;           /* 0=1D text (t=h=w=pos), 1=3D pos_3d_vaddr [K,3] */
+    uint32_t region_id;            /* For REGISTER_MEM */
+    uint32_t power_mode;           /* For SET_POWER_MODE (0=idle, 1=turbo) */
+
+    /* [64..159] DSP virtual addresses of I/O buffers (12 x uint64_t = 96 B) */
+    uint64_t tokens_vaddr;         /* uint32_t[batch_k] input token IDs */
+    uint64_t embd_in_vaddr;        /* [batch_k, 2048] BF16 (or F32) input embeddings */
+    uint64_t pos_3d_vaddr;         /* Optional int32_t[batch_k, 3] MRoPE (t, h, w) */
+    uint64_t ple_emb_vaddr;        /* [batch_k, 2048] BF16/F32 gathered Engram rows */
+    uint64_t hidden_out_vaddr;     /* [batch_k, 2048] FP32 final hidden (for GPU lm_head!) */
+    uint64_t logits_out_vaddr;     /* [out_rows, vocab] FP32 output logits */
+    uint64_t top16_ids_vaddr;      /* uint32_t[batch_k, 16] (DFlash2 selector input) */
+    uint64_t top16_vals_vaddr;     /* float[batch_k, 16]    (DFlash2 selector input) */
+    uint64_t out_tokens_vaddr;     /* uint32_t[batch_k or draft_steps] argmax/drafted IDs */
+    uint64_t dump_vaddr;           /* Destination buffer for DEBUG_DUMP_TENSOR */
+    uint64_t dump_max_bytes;       /* Capacity of dump_vaddr */
+    uint64_t aux_vaddr;            /* Extra op-specific buffer (e.g. bench weights) */
+
+    /* [160..223] Generic op arguments (8 x uint64_t = 64 B) */
+    uint64_t arg[8];               /* e.g. BENCH_KERNEL: [qtype, M, N, K, iters, layout, fwht, flags] */
+
+    /* [224..255] Sampling / reserved (32 B) */
+    float    temperature;
+    float    top_p;
+    uint32_t top_k;
+    uint32_t rng_seed;
+    uint16_t start_layer;          /* offset 240: half-open [start_layer, end_layer) when LAYER_RANGE set */
+    uint16_t end_layer;            /* offset 242: exclusive end (0 -> n_layers; 1..n_layers) */
+    uint8_t  reserved[12];         /* offset 244..255: must be zero */
+} q4_cmd_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_cmd_t) == 256, "q4_cmd_t must be 256 bytes");
+
+typedef struct q4_cpl_s {
+    /* [0..127] Result metadata (128 B) */
+    uint64_t seq;                  /* Matches q4_cmd_t.seq */
+    uint32_t opcode;               /* Matches q4_cmd_t.opcode */
+    int32_t  status;               /* q4_status_t (0 = Q4_OK) */
+    int32_t  hw_err_code;          /* QuRT / HAP / uDMA raw code if status < 0 */
+    uint32_t n_out;                /* Count of output tokens / bytes written to dump */
+    uint64_t dsp_time_us;          /* Wall microseconds via qurt_sysclock_get_hw_ticks */
+    uint64_t out_val[4];           /* e.g. state hash, pcycles/iter, vtcm_bytes, argmax */
+    uint32_t out_seq_len;          /* Resulting committed seq_len */
+    uint32_t out_mtp_seq_len;
+    uint32_t out_df_ctx_len;
+    uint32_t flags;
+    uint8_t  reserved[128 - 80];
+
+    /* [128..383] Embedded hardware profiling counters (256 B) */
+    q4_prof_t prof;
+} q4_cpl_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_cpl_t) == 384, "q4_cpl_t must be 384 bytes");
+
+/* =========================================================================
+ * Top-Level Persistent SPSC Ring Buffer (fits inside 64 KiB uncached RPCMEM!)
+ *
+ * Total size:
+ *   header(128) + host_ctrl(128) + dsp_ctrl(128) + regions(32*64 = 2048)
+ *   + state(256) + miss_mb(8448) + cmds(64*256 = 16384) + cpls(64*384 = 24576)
+ *   = 52,096 bytes (~50.88 KiB; allocate 65,536 B / 64 KiB RPCMEM page-aligned!)
+ * ========================================================================= */
+
+typedef struct q4_ipc_ring_s {
+    /* [0..127] Static ring header (written once by host before launching DSP loop) */
+    Q4_IPC_ALIGNAS(128) uint32_t magic;        /* Q4_IPC_MAGIC ("4IPC") */
+    uint32_t abi_version;                      /* Q4_IPC_ABI_VERSION */
+    uint32_t ring_bytes;                       /* sizeof(q4_ipc_ring_t) = 52096 */
+    uint32_t ring_cap;                         /* Q4_IPC_RING_CAP (64) */
+    uint32_t doorbell_mode;                    /* q4_doorbell_mode_t */
+    uint32_t spin_iters_before_yield;          /* e.g. 50000 */
+    uint32_t requested_threads;                /* 0 = auto (all available HVX threads) */
+    uint32_t n_regions;                        /* Active entries in regions[] */
+    uint64_t dspqueue_id;                      /* Exported dspqueue ID if DOORBELL_DSPQUEUE */
+    uint64_t watchdog_max_pcycles;             /* Max pcycles per spin-wait (0=DSP default <1s) */
+    uint32_t fastrpc_qos_mode;                 /* offset 48: Q4_FASTRPC_QOS_* */
+    uint32_t fastrpc_qos_us;                   /* offset 52: poll latency us (<= Q4_FASTRPC_QOS_MAX_US) */
+    uint8_t  pad_hdr[128 - 56];
+
+    /* [128..255] Host-owned atomic cacheline (written ONLY by ARM64 host) */
+    Q4_IPC_ALIGNAS(128) uint64_t cmd_head;     /* Next slot host will publish (monotonic) */
+    uint64_t cpl_tail;                         /* Next completion slot host will consume */
+    uint32_t host_flags;                       /* Bit 0: active burst; Bit 1: log_verbose */
+    uint32_t shutdown_req;                     /* Non-zero requests immediate exit */
+    uint32_t abort_miss_wait;                  /* Emergency escape out of miss-wait spin */
+    uint32_t pad_h0;
+    uint8_t  pad_host_ctrl[128 - 32];
+
+    /* [256..383] DSP-owned atomic cacheline (written ONLY by Hexagon v81 cDSP) */
+    Q4_IPC_ALIGNAS(128) uint64_t cmd_tail;     /* Next command slot DSP will consume */
+    uint64_t cpl_head;                         /* Next completion slot DSP will publish */
+    uint32_t dsp_state;                        /* q4_dsp_state_t */
+    uint32_t dsp_arch_rev;                     /* e.g. 0x81 or 0x0000cc81 */
+    uint32_t dsp_clk_mhz;                      /* Measured/voted clock MHz */
+    uint32_t vtcm_bytes;                       /* Acquired usable VTCM bytes */
+    uint32_t hvx_threads;                      /* Active worker threads in DSP pool */
+    uint32_t hmx_available;                    /* 1 if HMX locked & verified, else 0 */
+    int32_t  last_error;                       /* Last q4_status_t error */
+    uint32_t active_layer;                     /* Live progress heartbeat (0..40) */
+    uint64_t heartbeat_pcycles;                /* Updated periodically for hang watchdogs */
+    uint8_t  pad_dsp_ctrl[128 - 56];
+
+    /* [384..2431] Multi-fd RPCMEM region table (32 * 64 B = 2,048 B) */
+    q4_mem_region_t regions[Q4_MAX_MEM_REGIONS];
+
+    /* [2432..2687] Runtime state descriptors (256 B) */
+    q4_state_desc_t state;
+
+    /* [2688..11135] Per-layer MoE miss-wait mailbox (8,448 B) */
+    q4_miss_mailbox_t miss_mb;
+
+    /* [11136..27519] Host -> DSP command slots (64 * 256 B = 16,384 B) */
+    q4_cmd_t cmds[Q4_IPC_RING_CAP];
+
+    /* [27520..52095] DSP -> Host completion slots (64 * 384 B = 24,576 B) */
+    q4_cpl_t cpls[Q4_IPC_RING_CAP];
+} q4_ipc_ring_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_ipc_ring_t) == 52096, "q4_ipc_ring_t must be 52096 bytes");
+Q4_IPC_STATIC_ASSERT(sizeof(q4_ipc_ring_t) <= 65536, "q4_ipc_ring_t must fit inside 64 KiB");
+
+/* =========================================================================
+ * Inline Helpers
+ * ========================================================================= */
+
+static inline uint32_t q4_pack_expert_key(uint16_t layer_id, uint16_t expert_id) {
+    return ((uint32_t)layer_id << 16) | (uint32_t)expert_id;
+}
+
+static inline uint16_t q4_unpack_expert_layer(uint32_t packed_key) {
+    return (uint16_t)(packed_key >> 16);
+}
+
+static inline uint16_t q4_unpack_expert_id(uint32_t packed_key) {
+    return (uint16_t)(packed_key & 0xFFFFu);
+}
+
+static inline uint32_t q4_va_is_ext40(uint64_t dsp_vaddr) {
+    return ((dsp_vaddr >> 32) != 0ULL) ? 1u : 0u;
+}
+
+#undef Q4_IPC_STATIC_ASSERT
+#undef Q4_IPC_ALIGNAS
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* Q4_IPC_H */

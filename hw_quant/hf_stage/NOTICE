@@ -1,0 +1,31 @@
+Qwen4-35B-A3B-HexagonV81 ("Q4-RM11-HVX" / Harmony)
+Copyright 2026 MidhatN
+
+This derivative quantized release is distributed under the Apache License, Version 2.0.
+It contains clean-room quantized weights and metadata derived from the following upstream
+open artifacts:
+
+1. Base Model Weights (including blk.40 MTP):
+   Qwen/Qwen4-35B-A3B (Alibaba Qwen Team)
+   License: Apache-2.0
+   https://huggingface.co/Qwen/Qwen4-35B-A3B
+
+2. Speculative Parallel Block-Diffusion Drafter:
+   RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk)
+   License: Apache-2.0
+   https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+
+3. Calibration Gram Matrices (2.44M self-generated BF16 tokens):
+   gostar77/qwen4-35b-a3b-hessians
+   https://huggingface.co/datasets/gostar77/qwen4-35b-a3b-hessians
+
+4. Expert Activation Counts / Importance Matrix Prior:
+   unsloth/Qwen4-35B-A3B-GGUF (imatrix_unsloth.gguf_file, 121.9M expert activations)
+   https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
+
+5. Layer/Expert Bit-Allocation Prior Reference:
+   ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ3_XXS RCO allocation table)
+   https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF
+
+Clean-room quantization tooling (FWHT-64 + Cholesky GPTQ + correlated global-H scale
+refit + Q4_LAYOUT_HVX_TILE32 packing) uses zero GPL or non-commercial (NC) code.
