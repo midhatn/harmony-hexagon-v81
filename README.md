@@ -3,30 +3,30 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Target: Hexagon v81](https://img.shields.io/badge/DSP-Hexagon%20v81%20(SM8850)-red.svg)](docs/HEXAGON_V81_HMX_NOTES.md)
 [![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B%20(55.48B)-purple.svg)](docs/QWEN4_MATH_SPEC.md)
-[![Status: Active Stage-4b CCC](https://img.shields.io/badge/Status-Stage--4%20Live%20%7C%20Stage--4b%20CCC%20in%20progress-orange.svg)](docs/plan_dag.md)
+[![Status: Harmony v3 Verified](https://img.shields.io/badge/Status-Harmony%20v3%20FNT--i8%20%7C%205.1%20tok%2Fs%20Live-brightgreen.svg)](docs/plan_dag.md)
 
-**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 VLIW/HVX/HMX assembly** inference engine and hardware co-designed **`TILE32` quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1).
+**Harmony** is a from-scratch, zero-framework, bare-metal **C11 + Hexagon v81 VLIW/HVX/HMX assembly** inference engine and hardware co-designed **`TILE32` + `FNT-i8` (`TRELLIS32`) quantization toolchain** built specifically to run the full **55.48B-parameter `Qwen4-35B-A3B`** architecture on a retail **unrooted 16 GB Android 16 smartphone** (Redmagic 11 Pro `NX809J`, Qualcomm Snapdragon 8 Elite Gen 5 / `SM8850`, Hexagon v81, `8.00 MiB` contiguous VTCM, UFS 4.1).
 
-> **Companion Weights Repository:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) *(publishing once live Stage-4b CCC verification and Harmony Quant v2 finish).*
+> **Companion Weights Repository:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) *(public HF upload held pending final sign-off).*
 >
 > **Flagship Errata Report:** Read [**`BUGS_AND_SILICON_ERRATA.md`**](BUGS_AND_SILICON_ERRATA.md) for the complete, reproducible engineering catalog of **every Hexagon v81 ISA/silicon erratum, Android 16 FastRPC/kernel trap, real-weight parity bug, `O(n²)` scaling defect, and negative result** discovered and fixed on real silicon — including **`NG-ISA-11`** (reproducible `vror + vadd.qf32` `0x400000e9 -> 0x76800001 / 0x73000001` corruption across Hexagon `v79` & `v81`, even through official C intrinsics).
 
 ---
 
-## Live Status & Transparency Notice (`2026-12-08`)
+## Live Status & Verified Records (`2026-12-09`)
 
 Every number in this repository is strictly measured on real hardware or real `Qwen4-35B-A3B` weights — **zero synthetic benchmarks, zero fabricated estimates**:
 
-- **Live Parity & 40-bit DMA Engine:** Verified on Redmagic 11 Pro (`SM8850`, Android 16 / Linux `6.12.38`):
-  - Full 40-layer trunk (`30` Gated DeltaNet + `10` QSA sparse attention, `4`-stream Hyper-Connections, Layer-1 Engram PLE, `256` experts top-`8` + shared expert) + Dec 7, 2026 `blk.40` **MTP** + 5-layer **`DFlash2`** draft + exact DeltaNet state checkpoint/rollback (`rollback_max_abs_diff = 0`).
-  - **40-bit extended-VA User-DMA (`desc_type = 10`):** Breaks Hexagon's `3.50 GiB` 32-bit pointer cap to **`7.50 GiB` simultaneous DSP-mapped memory** (`15×512 MiB` probe PASS; `7,142 MiB` live engine `T1=3,494 + T2=3,648 MiB`, `VmRSS = 46–51 MB`).
-  - **Live numerical exactness (`Stage-4 C1`, `NG-ISA-11/11b` fixed):** `W4_max` `dma40` **`.S`**: **`cos = 0.999976318`** (`max_abs = 0.125`, `5/5` exact top-5 `[2614,220,328,3296,1118]`, `rollback_exact = true (0)`, `--nop-perturb-check bit_exact = true`, `scalar_fallbacks = 0`, `6/6` live `"Paris"` E2E, `mtp --think low` `AL = 2.40`); `W4_max` `--ref-c`: `cos = 1.000000000000`; `IQ3_XXS` `dma40` `.S`: `cos = 0.99987`.
-  - **Live `C1` Decode (`prefill=4, decode=16, off`, `engram_ram_mb=0.00`, `0.56–1.1%` A/A noise floor):** `W4_max` `dma40` **`1.79 tok/s`** (`+107%` vs pre-Stage-4 `0.87`), **`2.87 tok/s` zero-miss** (`+116%` vs `1.33`), **`3.53×` faster than `IQ3_XXS` (`0.51 tok/s`)**! `A_iq` `dma40`: **`1.82 tok/s`** (`2.43` zero-miss).
-  - **`0 DT_NEEDED`** bare-metal cDSP skeleton (`libq4_dsp_skel.so`), `223/223` ELF functions audited (`0` inner-loop spills, `0` `-mhvx-ieee-fp`, `0` `qf32` branch PHIs, `0` `NG-ISA-11` hazards).
-- **Currently In Flight (next update commit):**
-  - Live **Stage-4 `C1` (`NG-ISA-11` fixed) + Stage-4b Sybil CCC** interleaved benchmarks (`Arm 1` `hc`, `Arm 2` `gdn` + `QSA K=513` min-heap, `Arm 3` dense uDMA VTCM ping-pong) are executing on device right now.
-  - **Harmony Quant v2** (`40,960`-token zero-NC permissive calibration, EB-shrunk per-expert `H_gu^(e)`, `QEP`, `CD2+globalH`) is streaming 40 layers offline.
-  - Pre-Stage-4 un-fused baselines (`0.58–1.05 tok/s`) and Stage-4 initial `dsp_prof` hotspots are reported transparently below; final Stage-4b end-to-end `tok/s` cells remain `TBD` until live CCC completes.
+- **Live Parity, Tri-Engine `FNT-i8` & 40-Bit DMA (`arm8_fnti8_fast.so` `766c15fa` + `q4-npu` v3.2 `e8a528b6`):**
+  - Full 40-layer trunk (`30` Gated DeltaNet + `10` QSA sparse attention, `4`-stream Hyper-Connections, Layer-1 `40.96 GB` BF16 Engram at **`0 MiB` RAM**, `256` experts top-`8` + shared expert) + Dec 7, 2026 `blk.40` **MTP** (`d1..d7`) + 5-layer **`DFlash2`** + lossless **`--spec ngram` / `--ngram-first`** + exact DeltaNet state rollback (`rollback_max_abs_diff = 0`).
+  - **40-bit extended-VA User-DMA (`desc_type = 10`):** Breaks Hexagon's `3.50 GiB` 32-bit pointer cap up to **`9.73 GiB` live DMA-BUF** (`13` 40-bit slabs) and **`85.5%` RAM cache hit** on `V3_bal_11g` (`14.29 GB`).
+  - **First `>5 tok/s` live 55.48B decode & `5.05×` pure-HVX `FNT-i8` speedup:** After eliminating **`NG-HW-VTCM-SCALAR`** (scalar `memuh` VTCM stalls in `arm7`), `V3_bal_11g` `dma40` `9.5G` hit **`4.93 tok/s` write** (`2.33/GHz`, `428M pcyc/tok`, `3.45×` vs `arm7` — new `pp4 tg16` record!), **`5.1 tok/s` (`9.5 zm`) / `4.7 r`** on `pp=128 c64`, `moe_hit` **`704.8 → 139.5 ms` (`5.05×` — faster than `W4_G64 148.3 ms`!)**, `hc` **`1,223 → 244.5 ms` (`5.00×`)**, and `lm_head` **`136.7 ms` (`61.4 GB/s`!)**.
+  - **Code-edit `mtp1 + ngram-first` (`351` tok):** **`4.5 tok/s` (`8.6 zm`, `AL=4.36`, `76%` acc)** with **`−72.5%` UFS reads (`18.97 GB` vs `69.0 GB`)** and **byte-exact `258 B` output (`SHA=f03993e55a16`) vs `W4_max_v2`**!
+  - **Tri-engine `FNT-i8` cross-parity (`rollback_exact = true`, `5/5` exact):** `HVX↔NEON = 0.9999646`, `HVX↔CL = 0.9999707`, `NEON↔CL = 0.9999752` (`arm8` vs `arm7` HVX = **`cos=1.0000000, max=0.0`**).
+  - **Long-context needle (`1,803` tok), INT8 Deep-HMX & Live UI:** Exact `COBALT-FALCON-7492` (`Entry #409`) recalled strictly in final `content`; clean-room INT8 `Deep-HMX 64C` (`kernel_id=11`, `rc=0 chk=6.28479`) sped `pp=128` **`2.60×`**; live `http://127.0.0.1:8080` dynamic `/v1/models` SSE server verified (`0` broken UTF-8, `0 DT_NEEDED`, `282/282` ELF funcs `check_asm.py PASS`).
+- **Held / Honesty Notes:**
+  - `arm4 → arm8 → arm4` wall-clock CCC logged `VOID` due to screen-off battery Doze (`3.65–17.99%` host drift; DSP `arm4` C1/C2 drift was `0.06–0.16%`) — re-run plugged-in for formal `ACCEPT` stamp.
+  - Public Hugging Face weights upload (`MidhatN/Qwen4-35B-A3B-HexagonV81`) is **held** pending final user go-ahead.
 
 ---
 
@@ -63,20 +63,23 @@ All measurements recorded on idle hardware (`probe/HW_GATE_REPORT.md`, `probe/ti
 
 ---
 
-## Harmony v1 Quantization Quality (`4,096`-Token Real BF16 Eval)
+## Harmony v1 / v2 / v3 Quantization Quality (`4,096`-Token Real BF16 Eval)
 
-Quantized strictly from original BF16 `Qwen/Qwen4-35B-A3B` (never double-quantized) with `FWHT-64` + dual-V100 GPTQ + exact BF16 Engram `engram_bf16.q4e` (`hw_quant/out/eval_report.json`, 16×256 tokens across `code`, `general`, `math`, `multilingual`, `wikitext2`):
+Quantized strictly from original BF16 `Qwen/Qwen4-35B-A3B` (never double-quantized) with exact BF16 Engram `engram_bf16.q4e` (`16×256` tokens across `code`, `general`, `math`, `multilingual`, `wikitext2`). **Harmony v3** introduces our clean-room HVX-native 16-bit integer tail-biting trellis codec **`FNT-i8` (`Q4_LAYOUT_HVX_TRELLIS32`, `5` MPY/128w incl. `vrmpy.b.b`)**, which matches/beats verbatim FP16 trellis at **half the HVX MPY ops** and feeds `vrmpy` + INT8 `Deep-HMX 64C` directly:
 
-| Profile | Exact Disk Size | PPL (`BF16 = 7.9848`) | Mean KLD | Median / P95 KLD | Top-1 Agree | Top-5 Contain | Sure Flips (`n=1,437`) | Subnormal Scales | Gate (`KLD ≤ 0.12`) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`W4_max`** *(Primary)* | `21.14 GB` | **`8.1490`** | **`0.06774`** | `0.01894 / 0.23563` | **`90.48%`** | **`99.41%`** | **`5` (`0.35%`)** | `0` | **PASS** |
-| **`A_iq`** *(Compact)* | `16.61 GB` | `8.5254` | `0.15994` | `0.05002 / 0.60912` | `85.42%` | `98.49%` | `19` (`1.32%`) | `0` | *v2 in flight* |
-| **`B_safe`** *(Speed ref)* | `13.66 GB` | `8.8597` | `0.29768` | `0.09697 / 1.19317` | `79.91%` | `97.05%` | `23` (`1.60%`) | `0` | Dropped in v2 |
+| Profile | Gen / Codec | Exact Disk Size | PPL (`BF16 = 7.9848`) | Mean KLD | Top-1 Agree | Top-5 Contain | Sure Flips (`n=1,437`) | Gate (`KLD ≤ 0.12`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`V3_max_17g` ★★★** | **v3 `FNT-i8` (`4.066b`)** | `20.361 GB` | `8.1227` | **`0.05445` (`−16.0%` vs v2)** | **`90.58%`** | **`99.61%`** | **`3` (`0.21%`)** | **PASS** |
+| *`V3_max_17g` (BF16 dense abl.)* | *v3 ablation* | — | *`8.0532`* | *`0.05243`* | *`90.67%`* | *`99.61%`* | *`4` (`0.28%`)* | *(Ablation)* |
+| **`V3_iq_13g` ★★** | **v3 `FNT-i8` (`3.068b`)** | `16.339 GB` | `8.1640` | **`0.11105` (`−21.2%` vs v2)** | `86.77%` | `98.83%` | `12` (`0.84%`) | **PASS** |
+| **`V3_bal_11g` ★** | **v3 `FNT-i8` (`2.559b`)** | `14.290 GB` | `8.2822` | `0.17727` (`−40.5%` vs `B_safe`) | `84.06%` | `98.24%` | `12` (`0.84%`) | Compact (`>0.12`) |
+| `W4_max_v2` | v2 `TILE32` (`4.283b`) | `21.234 GB` | **`8.0711`** | `0.06486` (`−4.3%` vs v1) | `89.67%` | `99.51%` | `7` (`0.49%`) | **PASS** |
+| `A_iq_v2` | v2 `TILE32` (`3.268b`) | `16.790 GB` | `8.2760` | `0.14100` (`−11.8%` vs v1) | `85.67%` | `98.41%` | `17` (`1.18%`) | `FAIL (>0.12)` |
+| `W4_max` | v1 `TILE32` (`4.283b`) | `21.143 GB` | `8.1490` | `0.06774` | `90.48%` | `99.41%` | `5` (`0.35%`) | **PASS** |
+| `A_iq` | v1 `TILE32` (`3.268b`) | `16.613 GB` | `8.5254` | `0.15994` | `85.42%` | `98.49%` | `19` (`1.32%`) | `FAIL (>0.12)` |
+| `B_safe` | v1 `TILE32` (`W2/W3`) | `13.662 GB` | `8.8597` | `0.29768` | `79.91%` | `97.05%` | `23` (`1.60%`) | Dropped |
 
-*Notes:*
-- `W4_max` per-domain KLD: `code 0.01902`, `math 0.02777`, `general 0.06089`, `wikitext2 0.08053`, `multilingual 0.11214` (the `5.9×` multilingual gap vs code came from pooled `H_gu` and skipped routed-expert `globalH` refit — both fixed in Harmony Quant v2!).
-- `dflash2_hvx_w4q8.q4d` (`275.7 MB`) achieved **`100.0%` greedy acceptance retention** on real-tap evaluation (`hw_quant/out/dflash2_real_tap_eval.json`).
-- Lossless baseline `qwen4_iq3xxs.q4rm` (`15.53 GB`, repacked from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` `IQ3_XXS`) preserves **`0.0` `max_abs_diff`** (bit-identical dequantization).
+*Highlights:* `V3_max_17g` cuts `W4_max_v2` KLD by **`−16.0%`** while being **`0.87 GB` smaller** (`code KLD = 0.01139, 98.05% top-1, 0/383 flips`; `math KLD = 0.02512, 95.12%, 0/275 flips`; `Q8_G64` dense adds only `+0.00202` KLD!). `V3_iq_13g` cuts `A_iq_v2` KLD **`−21.2%`** into the **`≤ 0.12` PASS gate** (`0/801` code+general+math flips, `0.45 GB` smaller). `V3_bal_11g` achieves **`85.5%` live RAM hit** (`9.5 GiB` `dma40`). See `hw_quant/out_v3/v3_eval_*.json` and [`hw_quant/v3/SPEC_FNT_HVX_V3.md`](hw_quant/v3/SPEC_FNT_HVX_V3.md).
 
 ---
 
@@ -131,7 +134,7 @@ Linking real unmodified C11 runtime code against real artifacts (`tokenizer.q4t`
 | [`tests/`](tests/) | Static ELF/VLIW hazard auditor (`check_asm.py` incl. `NG-ISA-11`), Sybil CCC gate (`ccc_gate.py`), format verifier, parity & preset tests |
 | [`bench_scaling/`](bench_scaling/) | Separate-tree `O(n log n)` `1x → 8x` scaling benchmark suite, `results.json` & `SCALING_REPORT.md` |
 | [`docs/`](docs/) | [`plan_dag.md`](docs/plan_dag.md) (`make-no-mistakes` 3-level DAG), [`QWEN4_MATH_SPEC.md`](docs/QWEN4_MATH_SPEC.md), [`HEXAGON_V81_HMX_NOTES.md`](docs/HEXAGON_V81_HMX_NOTES.md), [`PACK_FORMAT_SPEC.md`](docs/PACK_FORMAT_SPEC.md), [`NO_GO_GRAVEYARD.md`](docs/NO_GO_GRAVEYARD.md), [`SCORECARD.md`](docs/SCORECARD.md) |
-| [`docs/research/`](docs/research/) | **9 deep-research surveys (~715 KiB):** Apple MLX/ANE, AMD Strix XDNA2, Mixed-IC UMA, Bare-Metal ASM, Co-Designed Quants, Qwen4 PRs, Android 16 OS, Harmony v2 Master Synthesis, Sybil `inference-optimisation-skill` & `qwen4-35b-a3b-3090-usb` audits |
+| **`docs/research/`** | **13 deep-research surveys (~850+ KiB):** Apple MLX/ANE, AMD Strix XDNA2, Mixed-IC UMA, Bare-Metal ASM, Co-Designed Quants, Qwen4 PRs, Android 16 OS, Master Synthesis, Sybil `inference-optimisation-skill` & `3090-USB`, `tqllm` `TQT/FNT`, Tri-Engine Quant v3, `SM8850` Tri-Engine ASM, Beyond-DDR Decoding (Dec 2026) |
 | [`.agents/skills/inference-optimisation/`](.agents/skills/inference-optimisation/) | Patched **MIT** `sybil-solutions/inference-optimisation-skill` (7 upstream PR fixes + SM8850 `ceiling.py` JSON configs) |
 
 ---

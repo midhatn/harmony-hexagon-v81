@@ -39,7 +39,7 @@ static void print_usage(const char *prog) {
         "  --io-threads <N>            Expert O_DIRECT pread threads (default: 8)\n"
         "  --engram-threads <N>        Engram O_DIRECT pread threads (default: 8)\n"
         "  --engram-cache-mb <N>       Optional Engram LRU row cache in MiB (default: 0 = 0-RAM!)\n"
-        "  --prefetch-experts <0..4>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
+        "  --prefetch-experts <0..8>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --idle-power-ms <ms>        Tandem idle DCVS release (default: 15000 --serve, 0 --bench)\n"
         "  --cpu-ref                   Force CPU reference/mock backend\n"
@@ -54,9 +54,10 @@ static void print_usage(const char *prog) {
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
         "  -i, --interactive           Interactive multi-turn Termux chat\n"
-        "  --tier2-mode hybrid-cpu|dma40|copy Tier-2 RAM mode (default: hybrid-cpu; dma40=40b VA uDMA)\n"
+        "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (default: hybrid-cpu; trio=NPU||CPU||GPU)\n"
+        "  --gpu-t2-share <0..100>     %% of Tier-2 experts routed to Adreno OpenCL in trio mode (def: 35)\n"
         "  --layer-slice <0..40>       Layers per FORWARD_TRUNK cmd (0=auto: 8 for K>=8, #134)\n"
-        "  --prefill-chunk <1..32>     Tokens per prefill chunk (default: 32)\n"
+        "  --prefill-chunk <1..64>     Tokens per prefill chunk (default: 32; 64 saves cold UFS on dma40/copy)\n"
         "  --fastrpc-qos disable|pm|adaptive|poll FastRPC latency QoS (default: poll 1000us)\n"
         "  --fastrpc-qos-us <0..5000>  FastRPC poll latency us (hard cap 5000, NG-HW-16)\n"
         "  --diag-noplewait            Diagnostic A/B: skip Engram UFS wait (0ms PLE stall check)\n"
@@ -74,8 +75,9 @@ static void print_usage(const char *prog) {
         "Decoding & Speculation:\n"
         "  --think off|low|high|xhigh  Qwen4 reasoning effort (default: low, B8)\n"
         "  --thinking-budget <N>       Max reasoning tokens before forcing </think> (0=unlimited)\n"
-        "  --spec off|mtp|dflash2|auto Speculative decoding mode (default: mtp)\n"
-        "  --draft-n <1..7>            Draft tokens per step (default: 2 MTP / 7 DFlash2)\n"
+        "  --spec off|mtp|dflash2|ngram|auto Speculative decoding mode (default: mtp)\n"
+        "  --ngram-first               Try lossless greedy suffix n-gram draft before MTP/DFlash2\n"
+        "  --draft-n <1..7>            Draft tokens per step (default: 2 MTP [1..7] / 7 DFlash2 & ngram)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -491,8 +493,8 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--prefetch-experts") == 0) {
             NEED_ARG();
             unsigned long pf = strtoul(argv[++i], NULL, 10);
-            if (pf > 4ul) {
-                fprintf(stderr, "Invalid --prefetch-experts (use 0..4)\n"); return 2;
+            if (pf > 8ul) {
+                fprintf(stderr, "Invalid --prefetch-experts (use 0..8)\n"); return 2;
             }
             ecfg.prefetch_experts = (uint32_t)pf;
         }
@@ -504,8 +506,14 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--tier2-mode") == 0 || strcmp(a, "--t2") == 0) {
             NEED_ARG();
             if (!q4_tier2_mode_from_str(argv[++i], &ecfg.tier2_mode)) {
-                fprintf(stderr, "Invalid --tier2-mode (use hybrid-cpu|dma40|copy)\n"); return 2;
+                fprintf(stderr, "Invalid --tier2-mode (use hybrid-cpu|dma40|trio|copy)\n"); return 2;
             }
+        }
+        else if (strcmp(a, "--gpu-t2-share") == 0) {
+            NEED_ARG();
+            unsigned long gs = strtoul(argv[++i], NULL, 10);
+            if (gs > 100ul) { fprintf(stderr, "Invalid --gpu-t2-share (use 0..100)\n"); return 2; }
+            ecfg.gpu_t2_share = (uint32_t)gs;
         }
         else if (strcmp(a, "--layer-slice") == 0) {
             NEED_ARG();
@@ -562,9 +570,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--spec") == 0) {
             NEED_ARG();
             if (!q4_spec_from_str(argv[++i], &gp.spec_mode)) {
-                fprintf(stderr, "Invalid --spec value (use off|mtp|dflash2|auto)\n"); return 2;
+                fprintf(stderr, "Invalid --spec value (use off|mtp|dflash2|ngram|auto)\n"); return 2;
             }
-        } else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
+        } else if (strcmp(a, "--ngram-first") == 0) { gp.ngram_first = true; }
+        else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
         else if (strcmp(a, "--mtp-window") == 0) { NEED_ARG(); gp.mtp_window = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--temp") == 0) { NEED_ARG(); gp.sample.temperature = strtof(argv[++i], NULL); }
         else if (strcmp(a, "--top-p") == 0) { NEED_ARG(); gp.sample.top_p = strtof(argv[++i], NULL); }
@@ -712,7 +721,7 @@ int main(int argc, char **argv) {
             .default_spec       = gp.spec_mode,
             .default_draft_n    = gp.draft_n,
             .default_mtp_window = gp.mtp_window,
-            .model_name         = "qwen4-35b-a3b-iq3xxs",
+            .model_name         = NULL, /* auto-derive from loaded hw->quant_profile (#228) */
             .idle_power_ms      = ecfg.idle_power_ms
         };
         q4_http_server_t *srv = q4_http_start(eng, &hcfg);

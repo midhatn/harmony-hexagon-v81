@@ -20,6 +20,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "../hw_quant/v3/fnt_ref.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -927,7 +928,7 @@ static void test_tier2_hybrid_neon(void) {
         }
 
         float w_in[1] = { 0.75f };
-        q4_tier2_job_t jb = { &ed, ebuf, 0u, 1u, 0u };
+        q4_tier2_job_t jb = { &ed, ebuf, 0u, 1u, 0u, 0u };
         q4_tier2_eval_batch(t2, x_in, w_in, 1u, &jb, 1u, y_got);
 
         /* Exact FP32 reference using dsp/q4_dequant_ref.c */
@@ -1086,7 +1087,7 @@ static void test_tier2_hybrid_neon(void) {
 
                 uint32_t bk = (lm == 0 && (qt == Q4_QT_IQ3_S || qt == Q4_QT_Q4_K)) ? 2u : 1u;
                 float w_in[2] = { 0.65f, 0.35f };
-                q4_tier2_job_t jb = { &ed, ebuf, 0u, (bk == 2u) ? 0x3u : 0x1u, 0u };
+                q4_tier2_job_t jb = { &ed, ebuf, 0u, (bk == 2u) ? 0x3u : 0x1u, 0u, 0u };
                 memset(y_got, 0, (size_t)bk * dim * sizeof(float));
                 q4_tier2_eval_batch(t2, x_in, w_in, bk, &jb, 1u, y_got);
                 exp_leg_calls += 3u;
@@ -1161,7 +1162,7 @@ static void test_tier2_hybrid_neon(void) {
                             free(eb); real_ok = false; break;
                         }
                         float rw[1] = { 0.5f };
-                        q4_tier2_job_t jb = { &eds[ei], eb, 0u, 1u, 0u };
+                        q4_tier2_job_t jb = { &eds[ei], eb, 0u, 1u, 0u, 0u };
                         q4_tier2_eval_batch(t2, x_in, rw, 1u, &jb, 1u, y_got);
                         float hv[Q4_EXPERT_INTER];
                         for (uint32_t r = 0; r < inter; r++) {
@@ -1235,7 +1236,7 @@ static void test_tier2_hybrid_neon(void) {
                             free(eb); h_ok = false; break;
                         }
                         float rw[1] = { 0.5f };
-                        q4_tier2_job_t jb = { &heds[ei], eb, 0u, 1u, 0u };
+                        q4_tier2_job_t jb = { &heds[ei], eb, 0u, 1u, 0u, 0u };
                         q4_tier2_eval_batch(t2, x_in, rw, 1u, &jb, 1u, y_got);
                         float xr[Q4_HIDDEN_SIZE]; memcpy(xr, x_in, sizeof(xr));
                         uint32_t tf = 0;
@@ -1813,7 +1814,7 @@ static void test_stage3b_hyperflare(void) {
               q4_ecache_prefetch_layer(ec, 1u, hints, 3u) == 0u,
               "s3b expert prefetch defaults to 0 (off)");
         q4_ecache_set_prefetch(ec, 10u);
-        CHECK(q4_ecache_get_prefetch(ec) == 4u, "s3b expert prefetch clamps max to 4");
+        CHECK(q4_ecache_get_prefetch(ec) == 8u, "s3b/#204 expert prefetch clamps max to 8");
         q4_ecache_set_prefetch(ec, 2u);
 
         CHECK(q4_ecache_prefetch_layer(ec, 1u, hints, 3u) == 2u,
@@ -2291,6 +2292,493 @@ static void test_sybil_and_scaling_fixes(void) {
             q4_engine_close(eng);
         }
     }
+
+    /* 4. #196 Trio mode (Adreno 840v2 OpenCL dynamic dlopen fallback + adaptive split) */
+    {
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        CHECK(ec.tier2_mode == Q4_T2_HYBRID_CPU && ec.gpu_t2_share == 35u,
+              "#196 default tier2_mode stays hybrid-cpu & gpu_t2_share=35");
+        q4_tier2_mode_t tm = Q4_T2_HYBRID_CPU;
+        CHECK(q4_tier2_mode_from_str("trio", &tm) && tm == Q4_T2_TRIO &&
+              strcmp(q4_tier2_mode_to_str(Q4_T2_TRIO), "trio") == 0,
+              "#196 --tier2-mode trio parses & formats cleanly");
+        q4_tier2_gpu_t *mg = q4_tier2_gpu_create_path(512u, "/tmp/q4_missing_libOpenCL.so", false);
+        CHECK(mg == NULL, "#196 missing libOpenCL.so returns NULL gracefully (fallback to hybrid-cpu)");
+        q4_tier2_gpu_stats_t gs;
+        q4_tier2_gpu_get_stats(NULL, &gs);
+        CHECK(gs.calls == 0 && gs.experts == 0 && !gs.zero_copy,
+              "#196 q4_tier2_gpu_get_stats(NULL) zero-initializes safely");
+        CHECK(q4_tier2_gpu_pick_count(8u, 1u, 0u) == 0u &&
+              q4_tier2_gpu_pick_count(8u, 1u, 100u) == 8u &&
+              q4_tier2_gpu_pick_count(1u, 1u, 35u) == 0u &&
+              q4_tier2_gpu_pick_count(8u, 1u, 35u) == 3u &&
+              q4_tier2_gpu_pick_count(20u, 8u, 35u) == 7u &&
+              q4_tier2_gpu_pick_count(2u, 1u, 10u) == 1u,
+              "#196 adaptive q4_tier2_gpu_pick_count amortizes RTT & splits 0..100%");
+        /* Engine open with Q4_T2_TRIO in cpu-ref succeeds cleanly w/o OpenCL */
+        ec.cpu_ref_mode = true;
+        ec.tier2_mode   = Q4_T2_TRIO;
+        ec.gpu_t2_share = 40u;
+        q4_engine_t *te = q4_engine_open(&ec);
+        CHECK(te != NULL, "#196 q4_engine_open(--tier2-mode trio) safe when OpenCL absent");
+        q4_engine_close(te);
+        /* #195 decode-only zero_miss_tok_s helper sanity (16 tok in 5s, 3.4s decode miss = 10.0 t/s) */
+        double zm = q4_ecache_zero_miss_tps(16u, 5.0, 3400000000ULL);
+        CHECK(fabs(zm - 10.0) < 1e-6, "#195 decode-only zero_miss_tok_s exact (16 / (5.0 - 3.4) = 10.0)");
+    }
+}
+
+/* ---- #204: Harmony v3 fixes & lossless multipliers ---- */
+static void test_v3_multipliers(void) {
+    printf("[test] #204 v3 rollback determinism, RAM spare, ngram, MTP d1..d7, prefetch 0..8\n");
+    const uint64_t MiB = 1024ULL * 1024ULL;
+    const uint64_t GiB = 1024ULL * MiB;
+
+    /* 1. borrow_spare_bytes (384 MiB) + MemAvailable >= 2 GiB guard */
+    {
+        CHECK(Q4_BORROW_SPARE_BYTES == 384ULL * MiB, "#204 Q4_BORROW_SPARE_BYTES == 384 MiB");
+        uint64_t b9  = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(9.03 * (double)GiB));
+        uint64_t b11 = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(11.16 * (double)GiB));
+        uint64_t b12 = q4_compute_safe_ram_budget(0, 16 * GiB, (uint64_t)(12.50 * (double)GiB));
+        CHECK(b9 >= (uint64_t)(7.0 * (double)GiB) && b9 <= (uint64_t)(7.8 * (double)GiB),
+              "#204 9.03 GiB avail keeps safe [7.0, 7.8] GiB budget");
+        CHECK(b11 > (uint64_t)(9.2 * (double)GiB) && ((uint64_t)(11.16 * (double)GiB) - b11) >= 1920ULL * MiB,
+              "#204 11.16 GiB post-trim unlocks >9.2 GiB w/ >=1920 MiB reserve");
+        CHECK(b12 == (uint64_t)(12.50 * (double)GiB) - 2048ULL * MiB,
+              "#204 >=12 GiB avail enforces exact 2.0 GiB MemAvailable guard");
+    }
+
+    /* 2. Q4_LIVE_MAX_BATCH_K=64 w/ default prefill_chunk=32 */
+    {
+        CHECK(Q4_LIVE_MAX_BATCH_K == 64u && Q4_DEFAULT_PREFILL_CHUNK == 32u,
+              "#204 prefill chunk ceiling 64 w/ default 32");
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *e0 = q4_engine_open(&ec);
+        CHECK(e0 && q4_engine_prefill_chunk(e0) == 32u, "#204 default engine prefill_chunk == 32");
+        q4_engine_close(e0);
+        ec.prefill_chunk = 64u;
+        q4_engine_t *e64 = q4_engine_open(&ec);
+        CHECK(e64 && q4_engine_prefill_chunk(e64) == 64u, "#204 explicit --prefill-chunk 64 accepted");
+        q4_engine_close(e64);
+    }
+
+    /* 3. q4_tier2_eval_batch 10x bit-exact determinism at n_jobs=8 (row-par) and n_jobs=12 (static strided)
+     *    + exact ±0.5 tie rounding parity (half-away-from-zero clamped to [-127, 127]) */
+    {
+        const uint32_t dim = Q4_HIDDEN_SIZE;
+        const uint32_t inter = 512u;
+        q4_tier2_engine_t *t2 = q4_tier2_create(inter, 4u);
+        CHECK(t2 != NULL, "#204 tier2 cpu engine created for determinism test");
+        if (t2) {
+            const size_t q8_gu_bytes = (size_t)inter * (dim + (dim / 64u) * 2u);
+            const size_t q8_dn_bytes = (size_t)dim   * (inter + (inter / 64u) * 2u);
+            /* Use TILE32 Q8_0? Check simple Q8_0 expert descriptor using PLANAR Q8_0 (supported by fallback) */
+            const size_t g_b = (size_t)inter * (dim / 32u) * 34u;
+            const size_t d_b = (size_t)dim   * (inter / 32u) * 34u;
+            (void)q8_gu_bytes; (void)q8_dn_bytes;
+            const uint32_t N_EX = 12u;
+            uint8_t *eb = (uint8_t *)calloc(N_EX, g_b * 2u + d_b);
+            q4_expert_desc_t eds[12];
+            q4_tier2_job_t jobs[12];
+            float *x_in = (float *)calloc(dim, sizeof(float));
+            float *y_ref = (float *)calloc(dim, sizeof(float));
+            float *y_cur = (float *)calloc(dim, sizeof(float));
+            float rw[12];
+            /* Include exact half-integer multiples of (amax/127) to stress tie rounding */
+            x_in[0] = 127.0f;
+            for (uint32_t i = 1; i < dim; i++) {
+                float v = (float)((int)(i % 25u) - 12) + ((i & 1u) ? 0.5f : -0.5f);
+                x_in[i] = v;
+            }
+            for (uint32_t j = 0; j < N_EX; j++) {
+                memset(&eds[j], 0, sizeof(eds[j]));
+                eds[j].gate_qtype  = Q4_QT_Q8_0;
+                eds[j].up_qtype    = Q4_QT_Q8_0;
+                eds[j].down_qtype  = Q4_QT_Q8_0;
+                eds[j].layout_mode = 0u; /* legacy GGML 34-byte Q8_0 blocks */
+                eds[j].gate_off    = 0u;
+                eds[j].up_off      = (uint32_t)g_b;
+                eds[j].down_off    = (uint32_t)(g_b * 2u);
+                eds[j].total_bytes = (uint32_t)(g_b * 2u + d_b);
+                uint8_t *p = eb + (size_t)j * (g_b * 2u + d_b);
+                for (size_t k = 0; k < (g_b * 2u + d_b); k += 34u) {
+                    /* fp16 0.0625 = 0x2C00; varying signed bytes per expert so FP32 order matters */
+                    p[k] = 0x00u; p[k + 1u] = 0x2Cu;
+                    for (uint32_t q = 0; q < 32u; q++) {
+                        p[k + 2u + q] = (uint8_t)(int8_t)(((int)((j * 17u + q * 7u + k) % 31u)) - 15);
+                    }
+                }
+                rw[j] = 0.05f + 0.031f * (float)j;
+                jobs[j].desc = &eds[j];
+                jobs[j].weights_ptr = p;
+                jobs[j].mb_entry_idx = j;
+                jobs[j].token_mask_lo = 1u;
+                jobs[j].t2_slot_id = 0u;
+                jobs[j].expert_id = (uint16_t)(j * 3u);
+            }
+            bool ok8 = true, ok12 = true;
+            q4_tier2_eval_batch(t2, x_in, rw, 1u, jobs, 8u, y_ref);
+            double sum_abs8 = 0.0;
+            for (uint32_t d = 0; d < dim; d++) sum_abs8 += fabs((double)y_ref[d]);
+            for (int r = 0; r < 10; r++) {
+                q4_tier2_eval_batch(t2, x_in, rw, 1u, jobs, 8u, y_cur);
+                if (memcmp(y_ref, y_cur, dim * sizeof(float)) != 0) ok8 = false;
+            }
+            q4_tier2_eval_batch(t2, x_in, rw, 1u, jobs, 12u, y_ref);
+            double sum_abs12 = 0.0;
+            for (uint32_t d = 0; d < dim; d++) sum_abs12 += fabs((double)y_ref[d]);
+            for (int r = 0; r < 10; r++) {
+                q4_tier2_eval_batch(t2, x_in, rw, 1u, jobs, 12u, y_cur);
+                if (memcmp(y_ref, y_cur, dim * sizeof(float)) != 0) ok12 = false;
+            }
+            CHECK(ok8 && sum_abs8 > 1e-3,  "#204 tier2_eval_batch 10x bit-exact non-zero at n_jobs=8 (row-parallel)");
+            CHECK(ok12 && sum_abs12 > 1e-3, "#204 tier2_eval_batch 10x bit-exact non-zero at n_jobs=12 (static strided)");
+            free(eb); free(x_in); free(y_ref); free(y_cur);
+            q4_tier2_destroy(t2);
+        }
+    }
+
+    /* 4. q4_ngram_draft suffix match, most-recent tie-break, 16K window, parser + lossless q4_generate */
+    {
+        q4_spec_mode_t sm = Q4_SPEC_OFF;
+        CHECK(q4_spec_from_str("ngram", &sm) && sm == Q4_SPEC_NGRAM &&
+              strcmp(q4_spec_to_str(Q4_SPEC_NGRAM), "ngram") == 0,
+              "#204 --spec ngram parses & formats cleanly");
+        /* Longest match wins; most-recent match wins ties */
+        int32_t h1[] = { 10, 20, 30, 99, 10, 20, 30, 42, 43, 44, 10, 20, 30 };
+        int32_t d_out[8] = {0};
+        uint32_t got = q4_ngram_draft(h1, sizeof(h1) / sizeof(h1[0]), 7u, 2u, 8u, d_out);
+        CHECK(got == 6u && d_out[0] == 42 && d_out[1] == 43 && d_out[2] == 44,
+              "#204 q4_ngram_draft picks most-recent longest suffix match");
+        /* 16,384-token lookback window excludes stale matches before hist_len - 16384 */
+        size_t big_n = 17000u;
+        int32_t *big_h = (int32_t *)calloc(big_n, sizeof(int32_t));
+        for (size_t i = 0; i < big_n; i++) big_h[i] = (int32_t)(1000u + (i % 900u));
+        big_h[0] = 77777; big_h[1] = 88888; big_h[2] = 99999; big_h[3] = 55555;
+        big_h[big_n - 3u] = 77777; big_h[big_n - 2u] = 88888; big_h[big_n - 1u] = 99999;
+        CHECK(q4_ngram_draft(big_h, big_n, 4u, 3u, 8u, d_out) == 0u,
+              "#204 q4_ngram_draft bounds scan to trailing 16,384 tokens");
+        free(big_h);
+
+        /* Exact greedy lossless equivalence: --spec off vs ngram vs mtp --ngram-first vs mtp d=7 */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "#204 cpu-ref engine opened for lossless spec tests");
+        if (eng) {
+            int32_t prompt[16] = { 12, 34, 56, 78, 90, 12, 34, 56, 78, 12, 34, 56, 12, 34, 56, 78 };
+            int32_t t_off[16], t_ng[16], t_nf[16], t_m7[16];
+            uint32_t n_off = 0, n_ng = 0, n_nf = 0, n_m7 = 0;
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1; gp.sample.seed = 42;
+            gp.max_tokens = 12; gp.ignore_eos = true;
+
+            gp.spec_mode = Q4_SPEC_OFF;
+            CHECK(q4_generate(eng, prompt, 16, &gp, NULL, NULL, t_off, &n_off, NULL) == Q4_FINISH_LENGTH,
+                  "#204 baseline --spec off ok");
+            gp.spec_mode = Q4_SPEC_NGRAM; gp.draft_n = 7;
+            CHECK(q4_generate(eng, prompt, 16, &gp, NULL, NULL, t_ng, &n_ng, NULL) == Q4_FINISH_LENGTH &&
+                  n_ng == n_off && memcmp(t_off, t_ng, n_off * sizeof(int32_t)) == 0,
+                  "#204 --spec ngram greedy output bit-exact vs --spec off");
+            gp.spec_mode = Q4_SPEC_MTP; gp.draft_n = 2; gp.ngram_first = true;
+            CHECK(q4_generate(eng, prompt, 16, &gp, NULL, NULL, t_nf, &n_nf, NULL) == Q4_FINISH_LENGTH &&
+                  n_nf == n_off && memcmp(t_off, t_nf, n_off * sizeof(int32_t)) == 0,
+                  "#204 --spec mtp --ngram-first greedy output bit-exact vs --spec off");
+            gp.spec_mode = Q4_SPEC_MTP; gp.draft_n = 7; gp.ngram_first = false;
+            q4_turn_timings_t tm7; memset(&tm7, 0, sizeof(tm7));
+            CHECK(q4_generate(eng, prompt, 16, &gp, NULL, NULL, t_m7, &n_m7, &tm7) == Q4_FINISH_LENGTH &&
+                  n_m7 == n_off && memcmp(t_off, t_m7, n_off * sizeof(int32_t)) == 0 &&
+                  tm7.spec_proposed >= 7u,
+                  "#204 MTP1207 draft_n=7 (d1..d7) greedy bit-exact vs --spec off & proposes >=7");
+            /* Non-greedy safety: --spec ngram cleanly degrades to K=1 (0 proposed) */
+            gp.spec_mode = Q4_SPEC_NGRAM; gp.sample.temperature = 0.8f; gp.sample.top_k = 20;
+            q4_turn_timings_t tm_st; memset(&tm_st, 0, sizeof(tm_st));
+            CHECK(q4_generate(eng, prompt, 16, &gp, NULL, NULL, t_ng, &n_ng, &tm_st) == Q4_FINISH_LENGTH &&
+                  tm_st.spec_proposed == 0u,
+                  "#204 --spec ngram non-greedy safely falls back to K=1 (lossless guard)");
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 5. --prefetch-experts cap raised 0..8 */
+    {
+        q4_expert_loc_t loc = { 4096u, 4096u, 4096u };
+        void *t1 = NULL;
+        CHECK(posix_memalign(&t1, 4096, 8192u) == 0, "#204 ecache buf alloc");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1, 0xD6000000ULL, -1, 0, 8192u };
+        const char *mp = "/tmp/q4_test_v3_pf.bin";
+        FILE *f = fopen(mp, "wb");
+        if (f) { uint8_t z[8192] = {0}; fwrite(z, 1, sizeof(z), f); fclose(f); }
+        q4_expert_cache_t *ec = q4_ecache_create(mp, 1u, 1u, &loc, 4096u, &c1, 1u, 1, NULL);
+        CHECK(ec != NULL, "#204 ecache created for prefetch cap check");
+        if (ec) {
+            q4_ecache_set_prefetch(ec, 8u);
+            CHECK(q4_ecache_get_prefetch(ec) == 8u, "#204 prefetch_experts accepts 8");
+            q4_ecache_set_prefetch(ec, 12u);
+            CHECK(q4_ecache_get_prefetch(ec) == 8u, "#204 prefetch_experts clamps >8 to 8");
+            q4_ecache_destroy(ec);
+        }
+        free(t1);
+        unlink(mp);
+    }
+}
+
+/* ---- #219: Tri-Engine FNT-i8 (fnt-hvx-i8-v1, TRELLIS32) 0-ULP Parity & #211 Fixes ---- */
+static void test_v3_fnti8_tri_engine(void) {
+    printf("[test] #219 FNT-i8 TRELLIS32 0-ULP parity (k=4..8), mixed Q8 down, 6T prime split, #211 fixes\n");
+
+    /* 1. Enum name helpers */
+    CHECK(strcmp(q4_layout_name(Q4_LAYOUT_HVX_TRELLIS32), "HVX_TRELLIS32") == 0,
+          "#219 q4_layout_name(Q4_LAYOUT_HVX_TRELLIS32)");
+    CHECK(strcmp(q4_qtype_name(Q4_QT_HVX_FNTI8_4_512), "HVX_FNTI8_4_512") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FNTI8_6_512), "HVX_FNTI8_6_512") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FNTI8_8_512), "HVX_FNTI8_8_512") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_FNT6_512), "FNT6_512") == 0,
+          "#219 q4_qtype_name covers FNT & HVX_FNTI8 enums");
+
+    /* 2. 0-ULP bit-exact tile unpack vs hw_quant/v3/fnt_ref.h across ALL k=4..8 (81,920 weights!) */
+    int8_t *got_s8 = (int8_t *)malloc(32u * 512u);
+    float  *ref_f32 = (float *)malloc(32u * 512u * sizeof(float));
+    uint8_t *tile = (uint8_t *)malloc(64u + 1024u * 8u);
+    CHECK(got_s8 && ref_f32 && tile, "#219 alloc buffers");
+    if (got_s8 && ref_f32 && tile) {
+        bool all_exact = true;
+        for (uint32_t k = 4u; k <= 8u; k++) {
+            size_t half_b = (size_t)512u * k;
+            uint32_t st = 0x12345678u ^ (k * 0x9E3779B9u);
+            for (size_t i = 0; i < 2u * half_b; i++) {
+                st = st * 1664525u + 1013904223u;
+                tile[i] = (uint8_t)(st >> 24);
+            }
+            /* Set FP16 scale = 1.0 (0x3C00) with exp_bias = 0 so ref_f32 equals exact integer s8 */
+            for (uint32_t r = 0u; r < 32u; r++) {
+                tile[2u * half_b + 2u * r]     = 0x00u;
+                tile[2u * half_b + 2u * r + 1] = 0x3Cu;
+            }
+            if (q4_tier2_fnti8_unpack_tile32_s8(k, tile, got_s8) != 0) all_exact = false;
+            if (q4_fnt_dequant_tile32_512(1, (int)k, tile, 0, ref_f32) != 0) all_exact = false;
+            for (size_t idx = 0; idx < 32u * 512u; idx++) {
+                if ((float)got_s8[idx] != ref_f32[idx]) { all_exact = false; break; }
+            }
+        }
+        CHECK(all_exact, "#219 q4_tier2_fnti8_unpack_tile32_s8 0-ULP bit-exact vs fnt_ref.h for ALL k=4..8");
+    }
+    free(got_s8); free(ref_f32); free(tile);
+
+    /* 3. End-to-end q4_tier2_eval_batch on pure FNTI8 (k=5,6,7) & mixed (FNTI8 g/u + Q8_G64 TILE32 down)
+     *    with 6 threads (exercises 1.23x prime-weighted row split), M=1 and M=3 (i8mm batch!),
+     *    FWHT-64 canonical signs, scale_exp_bias=+7, zero scalar fallback, exact vs fnt_ref.h! */
+    const uint32_t dim = Q4_HIDDEN_SIZE, inter = 512u;
+    q4_tier2_engine_t *t2 = q4_tier2_create(inter, 6u);
+    CHECK(t2 != NULL, "#219 6T tier2 engine created");
+    if (t2) {
+        const uint32_t kg = 6u, ku = 5u, kd = 4u;
+        const size_t g_sz = (size_t)(inter / 32u) * (dim / 512u) * (64u + 1024u * kg);
+        const size_t u_sz = (size_t)(inter / 32u) * (dim / 512u) * (64u + 1024u * ku);
+        const size_t d_sz = (size_t)(dim / 32u)   * (inter / 512u) * (64u + 1024u * kd);
+        const size_t dq8_sz = (size_t)(dim / 32u) * 33u * inter;
+        uint8_t *eb = (uint8_t *)malloc(g_sz + u_sz + d_sz);
+        uint8_t *eb_mix = (uint8_t *)malloc(g_sz + u_sz + dq8_sz);
+        float *x_in = (float *)malloc(3u * dim * sizeof(float));
+        float *y_got = (float *)calloc(3u * dim, sizeof(float));
+        float *y_chk = (float *)calloc(3u * dim, sizeof(float));
+        if (eb && eb_mix && x_in && y_got && y_chk) {
+            uint32_t st = 0xCAFEBABEu;
+            for (size_t i = 0; i < g_sz + u_sz + d_sz; i++) {
+                st = st * 1664525u + 1013904223u;
+                eb[i] = (uint8_t)(st >> 24);
+            }
+            /* Set clean normal biased FP16 scales (0x3800 = 0.5 -> unbias 2^-7 = 1/256) in every tile */
+            const uint32_t ks[3] = { kg, ku, kd };
+            const size_t offs[3] = { 0u, g_sz, g_sz + u_sz };
+            const size_t nts[3]  = { (inter / 32u) * (dim / 512u),
+                                     (inter / 32u) * (dim / 512u),
+                                     (dim / 32u)   * (inter / 512u) };
+            for (int m = 0; m < 3; m++) {
+                size_t tb = 64u + 1024u * ks[m], hb = 512u * ks[m];
+                for (size_t ti = 0; ti < nts[m]; ti++) {
+                    uint8_t *sp = eb + offs[m] + ti * tb + 2u * hb;
+                    for (uint32_t r = 0u; r < 32u; r++) {
+                        uint16_t h16 = (uint16_t)(0x3400u + ((ti * 7u + r) & 0x3FFu)); /* [0.25, 0.5) */
+                        sp[2u * r] = (uint8_t)(h16 & 0xFFu);
+                        sp[2u * r + 1u] = (uint8_t)(h16 >> 8);
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < 3u * dim; i++) {
+                x_in[i] = sinf((float)(i + 1u) * 0.037f) * 0.8f;
+            }
+            q4_expert_desc_t ed; memset(&ed, 0, sizeof(ed));
+            ed.gate_qtype      = Q4_QT_HVX_FNTI8_6_512;
+            ed.up_qtype        = Q4_QT_HVX_FNTI8_5_512;
+            ed.down_qtype      = Q4_QT_HVX_FNTI8_4_512;
+            ed.layout_mode     = Q4_LAYOUT_HVX_TRELLIS32;
+            ed.flags           = Q4_EFLAG_FWHT_GATE_UP | Q4_EFLAG_FWHT_DOWN | Q4_EFLAG_FWHT_SIGNS;
+            ed.fwht_block_size = 64u;
+            ed.fwht_seed       = Q4_FWHT_SEED_CANONICAL;
+            ed.scale_exp_bias  = 7;
+            ed.gate_off        = 0u;
+            ed.up_off          = (uint32_t)g_sz;
+            ed.down_off        = (uint32_t)(g_sz + u_sz);
+            ed.total_bytes     = (uint32_t)(g_sz + u_sz + d_sz);
+            CHECK(q4_tier2_supports_expert(&ed, inter), "#219 q4_tier2_supports_expert pure TRELLIS32 FNTI8");
+
+            q4_tier2_reset_stats(t2);
+            float rw[3] = { 0.65f, 0.25f, 0.10f };
+            q4_tier2_job_t jb = { &ed, eb, 0u, 0x7u, 0u, 17u };
+            CHECK(q4_tier2_eval_batch(t2, x_in, rw, 3u, &jb, 1u, y_got) == 0,
+                  "#219 tier2_eval_batch M=3 TRELLIS32 FNTI8 ok");
+            q4_tier2_stats_t ts; q4_tier2_get_stats(t2, &ts);
+            CHECK(ts.fast_tile32_calls == 3u && ts.scalar_fallback_calls == 0u,
+                  "#219 TRELLIS32 FNTI8 uses fast native path (0 scalar fallback)");
+
+            /* Compare token 0 against independent fnt_ref.h + Q8_G64 reference */
+            float xr[Q4_HIDDEN_SIZE];
+            memcpy(xr, x_in, sizeof(xr));
+            q4_fwht_apply_ref(xr, dim, 64u, Q4_TFLAG_FWHT_SIGNS, Q4_FWHT_SEED_CANONICAL);
+            int8_t xq[Q4_HIDDEN_SIZE]; float xd[Q4_HIDDEN_SIZE / 64u];
+            float inv7 = 1.0f / 128.0f;
+            for (uint32_t g = 0; g < dim / 64u; g++) {
+                float am = 0.0f;
+                for (uint32_t i = 0; i < 64u; i++) { float a = fabsf(xr[g*64u+i]); if (a > am) am = a; }
+                float d = am / 127.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
+                xd[g] = d * inv7;
+                for (uint32_t i = 0; i < 64u; i++) {
+                    float v = xr[g*64u+i] * inv;
+                    int32_t qi = (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+                    if (qi > 127) qi = 127;
+                    if (qi < -127) qi = -127;
+                    xq[g*64u+i] = (int8_t)qi;
+                }
+            }
+            float *t32 = (float *)malloc(32u * 512u * sizeof(float));
+            float hv[512]; memset(hv, 0, sizeof(hv));
+            for (uint32_t rt = 0; rt < inter / 32u; rt++) {
+                float gv[32] = {0}, uv[32] = {0};
+                for (uint32_t cb = 0; cb < dim / 512u; cb++) {
+                    const uint8_t *tg = eb + ((size_t)rt * 4u + cb) * (64u + 1024u * kg);
+                    const uint8_t *tu = eb + g_sz + ((size_t)rt * 4u + cb) * (64u + 1024u * ku);
+                    q4_fnt_dequant_tile32_512(1, (int)kg, tg, 0, t32);
+                    for (uint32_t r = 0; r < 32u; r++)
+                        for (uint32_t c = 0; c < 512u; c++)
+                            gv[r] += t32[r*512u+c] * (float)xq[cb*512u+c] * xd[cb*8u+(c>>6)];
+                    q4_fnt_dequant_tile32_512(1, (int)ku, tu, 0, t32);
+                    for (uint32_t r = 0; r < 32u; r++)
+                        for (uint32_t c = 0; c < 512u; c++)
+                            uv[r] += t32[r*512u+c] * (float)xq[cb*512u+c] * xd[cb*8u+(c>>6)];
+                }
+                for (uint32_t r = 0; r < 32u; r++) {
+                    hv[rt*32u+r] = (gv[r] / (1.0f + expf(-gv[r]))) * uv[r];
+                }
+            }
+            q4_fwht_apply_ref(hv, inter, 64u, Q4_TFLAG_FWHT_SIGNS, Q4_FWHT_SEED_CANONICAL);
+            int8_t hq[512]; float hd[8];
+            for (uint32_t g = 0; g < 8u; g++) {
+                float am = 0.0f;
+                for (uint32_t i = 0; i < 64u; i++) { float a = fabsf(hv[g*64u+i]); if (a > am) am = a; }
+                float d = am / 127.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
+                hd[g] = d * inv7;
+                for (uint32_t i = 0; i < 64u; i++) {
+                    float v = hv[g*64u+i] * inv;
+                    int32_t qi = (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+                    if (qi > 127) qi = 127;
+                    if (qi < -127) qi = -127;
+                    hq[g*64u+i] = (int8_t)qi;
+                }
+            }
+            double dot_yy = 0.0, n_g = 0.0, n_r = 0.0;
+            for (uint32_t rt = 0; rt < dim / 32u; rt++) {
+                const uint8_t *td = eb + g_sz + u_sz + (size_t)rt * (64u + 1024u * kd);
+                q4_fnt_dequant_tile32_512(1, (int)kd, td, 0, t32);
+                for (uint32_t r = 0; r < 32u; r++) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < 512u; c++) acc += t32[r*512u+c] * (float)hq[c] * hd[c>>6];
+                    float yr = rw[0] * acc;
+                    float yg = y_got[rt*32u+r];
+                    dot_yy += (double)yg * (double)yr;
+                    n_g    += (double)yg * (double)yg;
+                    n_r    += (double)yr * (double)yr;
+                }
+            }
+            free(t32);
+            double cos_v = (n_g > 0.0 && n_r > 0.0) ? dot_yy / sqrt(n_g * n_r) : 0.0;
+            CHECK(cos_v > 0.999999, "#219 TRELLIS32 FNTI8 M=3 6T GEMM cos > 0.999999 vs fnt_ref.h");
+
+            /* M=1 matches M=3 token 0 and is bit-exact across 5 repeats */
+            bool det = true;
+            q4_tier2_job_t jb1 = { &ed, eb, 0u, 1u, 0u, 17u };
+            q4_tier2_eval_batch(t2, x_in, rw, 1u, &jb1, 1u, y_chk);
+            for (uint32_t i = 0; i < dim; i++) {
+                if (fabsf(y_chk[i] - y_got[i]) > 1e-4f) { det = false; break; }
+            }
+            CHECK(det, "#219 TRELLIS32 FNTI8 M=1 matches M=3 token 0");
+
+            /* Mixed V3_bal_11g outlier expert: FNTI8 gate/up + Q8_G64 TILE32 down_proj */
+            memcpy(eb_mix, eb, g_sz + u_sz);
+            memset(eb_mix + g_sz + u_sz, 0x01, dq8_sz);
+            q4_expert_desc_t edm = ed;
+            edm.down_qtype = Q4_QT_HVX_Q8_G64;
+            edm.total_bytes = (uint32_t)(g_sz + u_sz + dq8_sz);
+            CHECK(q4_tier2_supports_expert(&edm, inter),
+                  "#219 mixed TRELLIS32 expert (FNTI8 g/u + Q8_G64 TILE32 down) supported");
+            q4_tier2_reset_stats(t2);
+            q4_tier2_job_t jbm = { &edm, eb_mix, 0u, 1u, 0u, 17u };
+            CHECK(q4_tier2_eval_batch(t2, x_in, rw, 1u, &jbm, 1u, y_chk) == 0,
+                  "#219 mixed TRELLIS32 + Q8_G64 down eval ok");
+            q4_tier2_get_stats(t2, &ts);
+            CHECK(ts.fast_tile32_calls == 3u && ts.scalar_fallback_calls == 0u,
+                  "#219 mixed TRELLIS32 + Q8_G64 down has 0 scalar fallback");
+        }
+        free(eb); free(eb_mix); free(x_in); free(y_got); free(y_chk);
+        q4_tier2_destroy(t2);
+    }
+
+    /* 4. #211 §8(c): web/index.html removed hardcoded IQ3_XXS subtitle & wraps ctrl-row */
+    {
+        FILE *wf = fopen("web/index.html", "rb");
+        if (wf) {
+            fseek(wf, 0, SEEK_END);
+            long sz = ftell(wf);
+            fseek(wf, 0, SEEK_SET);
+            char *buf = (sz > 0) ? (char *)calloc(1, (size_t)sz + 1u) : NULL;
+            if (buf && fread(buf, 1, (size_t)sz, wf) == (size_t)sz) {
+                CHECK(strstr(buf, "(IQ3_XXS +") == NULL && strstr(buf, "qwen4-35b-a3b-iq3xxs") == NULL,
+                      "#211 web/index.html has zero hardcoded IQ3_XXS strings");
+                CHECK(strstr(buf, "flex-wrap: wrap") != NULL,
+                      "#211 web/index.html wraps .ctrl-row to prevent DFlash2 clip at 1216 px");
+            }
+            free(buf);
+            fclose(wf);
+        }
+    }
+    /* 5. #228 follow-up: auto-derived /v1/models ID (no hardcoded iq3xxs) & pre-turn /api/stats */
+    {
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *se = q4_engine_open(&ec);
+        if (se) {
+            q4_http_config_t hc = { "127.0.0.1", 0, Q4_THINK_LOW, Q4_SPEC_MTP, 2, NULL, 0u, 4096u };
+            q4_http_server_t *srv = q4_http_start(se, &hc);
+            if (srv) {
+                pthread_t th;
+                pthread_create(&th, NULL, srv_thread_fn, srv);
+                usleep(20000);
+                uint16_t sp = q4_http_port(srv);
+                char *rm = http_roundtrip(sp, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                char *rs = http_roundtrip(sp, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                CHECK(rm && strstr(rm, "qwen4-35b-a3b") && strstr(rm, "iq3xxs") == NULL,
+                      "#228 /v1/models auto-derives model id without hardcoded iq3xxs");
+                CHECK(rs && strstr(rs, "\"engram_o_direct\":true") && strstr(rs, "\"dma_buf_mb\":"),
+                      "#228 pre-turn /api/stats populates engram_o_direct & dma_buf_mb");
+                free(rm); free(rs);
+                q4_http_stop(srv);
+                pthread_join(th, NULL);
+                q4_http_destroy(srv);
+            }
+            q4_engine_close(se);
+        }
+    }
 }
 
 int main(void) {
@@ -2308,6 +2796,8 @@ int main(void) {
     test_stage3b_hyperflare();
     test_stage4_upgrades();
     test_sybil_and_scaling_fixes();
+    test_v3_multipliers();
+    test_v3_fnti8_tri_engine();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

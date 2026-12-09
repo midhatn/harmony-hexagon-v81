@@ -55,6 +55,7 @@ struct q4_dsp_session {
     int32_t          hmx_lock_rc;
     int              hmx_lock_via_hap; /* 1 = HAP_compute_res_hmx_lock, 0 = qurt_hmx_lock */
     int              hmx_available;
+    int              hmx_lock_depth;   /* Arm 6: re-entrant lock avoids ~450 syscalls/prefill */
     uint32_t         hw_threads;
     uint32_t         hvx_128b_units;
     uint32_t         hmx_units;
@@ -70,15 +71,16 @@ struct q4_dsp_session {
     q4_state_desc_t    state;
     q4_prof_t          cum_prof;
 
-    /* Persistent QuRT HVX 128B worker pool */
+    /* Persistent QuRT HVX 128B worker pool (64B cacheline-separated to prevent false sharing!) */
     uint32_t         n_workers;
     int              pool_started;
     q4_worker_t      workers[Q4_DSP_MAX_WORKERS];
-    _Atomic uint32_t job_epoch;
-    _Atomic uint32_t job_done;
+    _Atomic uint32_t job_epoch   __attribute__((aligned(64)));
     _Atomic uint32_t pool_stop;
     q4_work_fn_t     job_fn;
     void            *job_arg;
+    _Atomic uint32_t job_done    __attribute__((aligned(64)));
+    _Atomic uint32_t n_sleepers  __attribute__((aligned(64)));
 
     /* Zero-copy shared-memory atomic ring buffer (uncached RPCMEM, 64 KiB) */
     q4_ipc_ring_t   *ring;
@@ -195,14 +197,23 @@ q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *s)  { return s ? &s->dma  : NU
 
 int q4_session_lock_hmx(q4_dsp_session_t *s) {
     if (!s || !s->hmx_available) return Q4_ERR_HMX_LOCK;
+    if (s->hmx_lock_depth > 0) {
+        s->hmx_lock_depth++;
+        return Q4_OK;
+    }
     int rc = s->hmx_lock_via_hap
            ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
            : qurt_hmx_lock();
-    return (rc == 0) ? Q4_OK : Q4_ERR_HMX_LOCK;
+    if (rc == 0) {
+        s->hmx_lock_depth = 1;
+        return Q4_OK;
+    }
+    return Q4_ERR_HMX_LOCK;
 }
 
 void q4_session_unlock_hmx(q4_dsp_session_t *s) {
-    if (!s || !s->hmx_available) return;
+    if (!s || !s->hmx_available || s->hmx_lock_depth <= 0) return;
+    if (--s->hmx_lock_depth > 0) return;
     if (s->hmx_lock_via_hap) {
         (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
     } else {
@@ -233,8 +244,15 @@ static void q4_worker_entry(void *arg) {
             if (atomic_load_explicit(&s->pool_stop, memory_order_acquire)) {
                 goto out;
             }
-            if (++spins > 4096u) {
-                (void)qurt_futex_wait((void *)&s->job_epoch, seen);
+            if (++spins > 65536u) {
+                /* Dekker seq_cst protocol: publish sleeper BEFORE re-reading epoch/stop. */
+                atomic_fetch_add_explicit(&s->n_sleepers, 1u, memory_order_seq_cst);
+                cur = atomic_load_explicit(&s->job_epoch, memory_order_seq_cst);
+                if (cur == seen &&
+                    !atomic_load_explicit(&s->pool_stop, memory_order_seq_cst)) {
+                    (void)qurt_futex_wait((void *)&s->job_epoch, seen);
+                }
+                atomic_fetch_sub_explicit(&s->n_sleepers, 1u, memory_order_acq_rel);
                 spins = 0u;
             } else {
                 __asm__ volatile("pause(#16)" ::: "memory");
@@ -254,8 +272,8 @@ out:
 
 static void q4_pool_stop(q4_dsp_session_t *s) {
     if (!s->pool_started) return;
-    atomic_store_explicit(&s->pool_stop, 1u, memory_order_release);
-    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_release);
+    atomic_store_explicit(&s->pool_stop, 1u, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_seq_cst);
     (void)qurt_futex_wake((void *)&s->job_epoch, (int)s->n_workers);
     for (uint32_t i = 1u; i < s->n_workers; i++) {
         int st = 0;
@@ -274,6 +292,7 @@ static int q4_pool_start(q4_dsp_session_t *s, uint32_t n_workers) {
 
     atomic_store(&s->job_epoch, 0u);
     atomic_store(&s->job_done, 0u);
+    atomic_store(&s->n_sleepers, 0u);
     atomic_store(&s->pool_stop, 0u);
     s->job_fn    = NULL;
     s->job_arg   = NULL;
@@ -317,8 +336,11 @@ void q4_pool_dispatch(q4_dsp_session_t *s, q4_work_fn_t fn, void *arg) {
     s->job_fn  = fn;
     s->job_arg = arg;
     atomic_store_explicit(&s->job_done, 0u, memory_order_release);
-    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_release);
-    (void)qurt_futex_wake((void *)&s->job_epoch, (int)(s->n_workers - 1u));
+    atomic_fetch_add_explicit(&s->job_epoch, 1u, memory_order_seq_cst);
+    /* Zero QuRT kernel traps during active decode: wake ONLY when >=1 worker sleeps. */
+    if (__builtin_expect(atomic_load_explicit(&s->n_sleepers, memory_order_seq_cst) > 0u, 0)) {
+        (void)qurt_futex_wake((void *)&s->job_epoch, (int)(s->n_workers - 1u));
+    }
 
     fn(arg, 0u, s->n_workers);
 
@@ -513,6 +535,28 @@ static int q4_run_bench_kernel(q4_dsp_session_t *s, uint32_t kernel_id,
             *usec = u1e - u0; *pcycles = c1e - c0; *checksum = acc;
             return Q4_ERR_INTERNAL;
         }
+    } else if (kernel_id == 11u) {
+        /* Live-silicon Arm 5 Deep-HMX INT8 (W8A16 + U8xS8 + dual-:deep + mxswapacc)
+         * parity self-test vs exact scalar FP32/INT32 reference!
+         * Returns Q4_OK and *checksum = max_abs_err iff fmask == 0; else Q4_ERR_INTERNAL
+         * and *checksum = (float)fmask (bits 0..4 pinpoint exact failing sub-check). */
+        if (q4_session_lock_hmx(s) != Q4_OK) {
+            if (!have_hvx_lock) (void)qurt_hvx_unlock();
+            *usec = 0u; *pcycles = 0u; *checksum = -1.0f;
+            return Q4_ERR_INTERNAL;
+        }
+        float max_err = 0.0f;
+        uint32_t fmask = 0u;
+        int st_rc = q4_hmx_i8_selftest_vtcm(&s->vtcm, &max_err, &fmask);
+        q4_session_unlock_hmx(s);
+        if (st_rc != Q4_OK || fmask != 0u) {
+            uint64_t c1e = HAP_perf_get_pcycles();
+            uint64_t u1e = HAP_perf_get_time_us();
+            if (!have_hvx_lock) (void)qurt_hvx_unlock();
+            *usec = u1e - u0; *pcycles = c1e - c0; *checksum = (float)fmask;
+            return Q4_ERR_INTERNAL;
+        }
+        acc = max_err;
     }
 
     uint64_t c1 = HAP_perf_get_pcycles();
@@ -1175,8 +1219,9 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
 
 int q4_dsp_open(const char *uri, remote_handle64 *h) {
     (void)uri;
-    q4_dsp_session_t *s = (q4_dsp_session_t *)calloc(1u, sizeof(*s));
+    q4_dsp_session_t *s = (q4_dsp_session_t *)memalign(64u, sizeof(*s));
     if (!s) return AEE_ENOMEMORY;
+    memset(s, 0, sizeof(*s));
 
     s->pwr_ctx  = (void *)s;
     s->power_rc = q4_set_power(s, 1);

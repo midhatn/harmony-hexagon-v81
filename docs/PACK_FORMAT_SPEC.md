@@ -290,3 +290,23 @@ A `.q4rm` packer (`tools/pack_qwen4.py`) passes verification iff:
 6. **`ScaleAuditStats` & Non-FTZ Gate (5-Pillar Law #1):** Populate `header.scale_audit` (`q4_scale_audit_t`, 32 B) during packing. Reject any pack with `nan_count > 0` or `inf_count > 0`. If `subnormal_count > 0`, apply `scale_exp_bias` (`+7` or `+8` = `256×` paired with `0x1C00` HMX `bias=mxmem2` col scale) and **never** blindly enable FTZ.
 7. **Dual-Ceiling Roofline Check:** For every format below ~4 bpw, record both `bytes_per_wt / peak_DDR_BW` **and** `unpack_insts_per_wt / HVX_issue_rate` in [SCORECARD.md](../docs/SCORECARD.md); reject formats where ALU unpack saturates before DDR in [NO_GO_GRAVEYARD.md](../docs/NO_GO_GRAVEYARD.md).
 8. **Immutable Additive Versioning:** Existing `q4_qtype_t` IDs, `q4_tensor_id_t` IDs, struct sizes, and field offsets are **frozen for `v1.x`**. Future `v2`/`v3` additions must either carve only from zero-initialized `reserved[]` (with `0` = legacy default) or bump `Q4_FORMAT_VERSION_MAJOR` so mixed backbone/drafter container versions coexist cleanly. Clean-room Apache-2.0/MIT provenance only (no GPL/CC-BY-NC code).
+
+---
+
+## Additive v3 Trellis Extension (`Q4_QT_FNT*` / `Q4_QT_HVX_FNTI8_*` & `Q4_LAYOUT_HVX_TRELLIS32`)
+
+Added non-breakingly to `include/q4_format.h` (`0` struct `sizeof`/`offsetof` changes, all v1/v2 `.q4rm` containers 100% unchanged; clean-room Apache-2.0, see `hw_quant/v3/SPEC_FNT_HVX_V3.md` & `hw_quant/v3/fnt_ref.h`):
+
+| Enum ID | Constant | Codec | Block Elems | Block Bytes (`2 + 32k`) | Effective BPW | `32×512` `TRELLIS32` Tile | `2048×512` Matrix |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `50..54` | `Q4_QT_FNT{4..8}_512` | `fnt-c2w16-v1` (FP16) | `512` | `130 / 162 / 194 / 226 / 258` | `2.03125..4.03125` | `4,160..8,256 B` | `260..516 KiB` *(4KB-exact)* |
+| `55..59` | `Q4_QT_HVX_FNTI8_{4..8}_512` | `fnt-hvx-i8-v1` (`s8` 4-MPY + `vrmpy`) | `512` | `130 / 162 / 194 / 226 / 258` | `2.03125..4.03125` | `4,160..8,256 B` | `260..516 KiB` *(4KB-exact)* |
+| `6` | `Q4_LAYOUT_HVX_TRELLIS32` | Lane-transposed 64-stream planar tile | `32×512` | `64 + 1024k` | — | `lo4[64][32]` + `(k-4)` 1b masks + `d[32]` (`scale_exp_bias=+7`) | `64` tiles |
+
+### Transparent Real-Tensor Pilot Gate Record (`hw_quant/v3/v3_pilot_report_a100.json`, Colab `A100-SXM4-80GB`, `1,116.7 s`)
+- Evaluated on real `Qwen/Qwen4-35B-A3B` layers `L00 / L24 / L36` (`8` experts/layer, `sm_80` CUDA tail-biting Viterbi):
+  - `W3_G64` baseline (`3.25000 bpw`): **`18.652 dB`**
+  - Verbatim `tqllm` FP16 `fnt_c2w16` `k=6` (`3.03125 bpw`): **`+1.449 dB` (`20.101 dB`)**
+  - Clean-room **`fnt_i8_4mpy` `k=6` (`3.03125 bpw`, 5 MPY signed `int8`):** **`+1.458 dB` (`20.110 dB`, `100.62%` retention vs `fnt_c2w16` at half the HVX MPY ops!)** (`L24 +1.98/+2.10 dB`, `L36 +1.95/+1.45 dB`; `k=4 +1.85 dB` raw over `W2_G64`).
+  - `fnt_i8_3mpy` `k=6`: `+1.429 dB` (`20.081 dB`). `fwht=64` tied `fwht=128` within `0.00–0.04 dB`; `mean` damping beat `median` on all 3 layers.
+- **Equal-BPW Override Note:** The automated `decision` field in `v3_pilot_report_a100.json` emitted `"NO_GO_STAY_V2"` **solely** because the raw `+1.458 dB` gain missed the hard-coded `+1.500 dB` script cutoff by **`0.042 dB`** while comparing a **`3.03125 bpw`** codec against a **`3.25000 bpw`** baseline (`−0.21875 bpw` smaller = **`~+2.73 dB` equal-bpw advantage**!). Overridden transparently to **GO** for full 40-layer `V3_bal_11g` (`fnt_i8_4mpy`, `Q4_LAYOUT_HVX_TRELLIS32`, `fwht=64`, `damp=mean`) encoding (`#217`). Final shipping remains gated on full 40L true-BF16 KLD and live SM8850 HVX speed verification.

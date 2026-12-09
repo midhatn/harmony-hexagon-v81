@@ -178,6 +178,8 @@ struct q4_expert_cache {
     q4_tier2_mode_t         t2_mode;
     bool                    dmabuf_sync;
     q4_tier2_engine_t      *t2_eng;
+    q4_tier2_gpu_t         *t2_gpu;        /* #196: dynamic Adreno 840v2 OpenCL backend (trio) */
+    uint32_t                gpu_share_pct; /* #196: % of eligible Tier-2 experts -> GPU (def 35) */
     const q4_expert_desc_t *expert_dir;
     uint32_t                expert_inter_dim;
     const float            *cpu_x_moe_host;
@@ -215,6 +217,7 @@ struct q4_expert_cache {
     _Atomic uint64_t stat_t2_offload_ns;
     _Atomic uint64_t stat_t2_dma40_hits;
     _Atomic uint64_t stat_dali_skips;
+    _Atomic uint64_t stat_t2_gpu_fallbacks;
     _Atomic uint64_t stat_ufs_bytes;
     _Atomic uint64_t stat_ufs_read_ns;
     _Atomic uint64_t stat_miss_wait_ns;
@@ -1058,8 +1061,36 @@ int q4_ecache_bind_offload(q4_expert_cache_t *ec,
     return ok;
 }
 
+int q4_ecache_bind_gpu_offload(q4_expert_cache_t *ec,
+                               const q4_rpc_chunk_desc_t *t2_chunks,
+                               uint32_t num_t2_chunks,
+                               uint32_t gpu_share_pct,
+                               bool verbose) {
+    if (!ec || !t2_chunks || num_t2_chunks == 0u) return -1;
+    if (gpu_share_pct > 100u) gpu_share_pct = 100u;
+    uint32_t inter = ec->expert_inter_dim ? ec->expert_inter_dim : Q4_EXPERT_INTER;
+    q4_tier2_gpu_t *gpu = q4_tier2_gpu_create(inter, verbose);
+    if (!gpu) {
+        atomic_fetch_add_explicit(&ec->stat_t2_gpu_fallbacks, 1ULL, memory_order_relaxed);
+        return -1;
+    }
+    uint32_t bound = q4_tier2_gpu_register_chunks(gpu, t2_chunks, num_t2_chunks, verbose);
+    if (bound == 0u) {
+        q4_tier2_gpu_destroy(gpu);
+        atomic_fetch_add_explicit(&ec->stat_t2_gpu_fallbacks, 1ULL, memory_order_relaxed);
+        return -1;
+    }
+    pthread_mutex_lock(&ec->mu);
+    if (ec->t2_gpu) q4_tier2_gpu_destroy(ec->t2_gpu);
+    ec->t2_gpu        = gpu;
+    ec->gpu_share_pct = gpu_share_pct;
+    pthread_mutex_unlock(&ec->mu);
+    return 0;
+}
+
 void q4_ecache_destroy(q4_expert_cache_t *ec) {
     if (!ec) return;
+    if (ec->t2_gpu) { q4_tier2_gpu_destroy(ec->t2_gpu); ec->t2_gpu = NULL; }
     if (ec->t2_eng) { q4_tier2_destroy(ec->t2_eng); ec->t2_eng = NULL; }
     if (ec->queue) {
         pthread_mutex_lock(&ec->q_mu);
@@ -1288,6 +1319,14 @@ void q4_ecache_release_dma40_pins(q4_expert_cache_t *ec) {
     pthread_mutex_unlock(&ec->mu);
 }
 
+static int cmp_t2_job_eid_asc(const void *a, const void *b) {
+    const q4_tier2_job_t *ja = (const q4_tier2_job_t *)a;
+    const q4_tier2_job_t *jb = (const q4_tier2_job_t *)b;
+    if (ja->expert_id < jb->expert_id) return -1;
+    if (ja->expert_id > jb->expert_id) return  1;
+    return (ja->mb_entry_idx < jb->mb_entry_idx) ? -1 : (ja->mb_entry_idx > jb->mb_entry_idx ? 1 : 0);
+}
+
 /* Serve canonical include/q4_ipc.h incremental miss mailbox */
 int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     if (!ec || !mb) return -1;
@@ -1332,9 +1371,9 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     uint32_t n_off = 0;
     uint64_t off_bytes = 0;
 
-    /* Path 3 (#62/#64): only offload in-place on Tier-2 when DSP explicitly signals
-     * req_flags bit 1 (cx + cw populated & DSP will accumulate cy into y_routed)! */
-    const bool allow_offload = (ec->t2_mode == Q4_T2_HYBRID_CPU) &&
+    /* Path 3 (#62/#64) & Trio (#196): only offload in-place on Tier-2 when DSP explicitly
+     * signals req_flags bit 1 (cx + cw populated & DSP will accumulate cy into y_routed)! */
+    const bool allow_offload = (ec->t2_mode == Q4_T2_HYBRID_CPU || ec->t2_mode == Q4_T2_TRIO) &&
                                (ec->t2_eng != NULL) &&
                                (ec->expert_dir != NULL) &&
                                (ec->cpu_x_moe_host != NULL) &&
@@ -1426,9 +1465,28 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
             continue;
         }
 
+        /* Race-safe check: wait on in-flight UFS_TO_T2 prefetch to avoid duplicate UFS pread (#204)! */
+        uint32_t t2id = ec->key_to_t2[key];
+        while (t2id != EC_INVALID_SLOT &&
+               atomic_load_explicit(&ec->t2_ready[t2id], memory_order_acquire) == 0u) {
+            ec->t2_slots[t2id].in_flight++;
+            pthread_mutex_unlock(&ec->mu);
+            pthread_mutex_lock(&ec->done_mu);
+            while (atomic_load_explicit(&ec->t2_ready[t2id], memory_order_acquire) == 0u) {
+                pthread_cond_wait(&ec->done_cv, &ec->done_mu);
+            }
+            pthread_mutex_unlock(&ec->done_mu);
+            pthread_mutex_lock(&ec->mu);
+            ec_t2_slot_t *wts = &ec->t2_slots[t2id];
+            if (wts->in_flight > 0) wts->in_flight--;
+            if (wts->in_flight == 0 && wts->seg == EC_SEG_NONE && wts->expert_key == EC_INVALID_KEY) {
+                t2l_push_front(ec->t2_slots, &ec->t2_cls[wts->size_class].free_list, t2id);
+            }
+            t2id = ec->key_to_t2[key];
+        }
+
         /* Stage-4 (#129/#134): 40-bit extended CDSP VA direct uDMA (desc_type=10) hit!
          * Zero T2->T1 copy, zero CPU compute, zero T1 eviction; DALI skips cold promotions. */
-        uint32_t t2id = ec->key_to_t2[key];
         if (ec->t2_mode == Q4_T2_DMA40 && t2id != EC_INVALID_SLOT &&
             atomic_load_explicit(&ec->t2_ready[t2id], memory_order_acquire) == 1u &&
             q4_va_is_ext40(ec->t2_slots[t2id].dsp_addr)) {
@@ -1512,6 +1570,7 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
             oj->mb_entry_idx  = i;
             oj->token_mask_lo = mb->entries[i].token_mask_lo;
             oj->t2_slot_id    = t2id;
+            oj->expert_id     = eid;
             off_bytes        += ec->expert_dir[key].total_bytes;
             continue;
         }
@@ -1572,13 +1631,78 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         (void)ec_enqueue_tasks(ec, tasks, n_tasks);
     }
 
-    /* Run Path-3 in-place 6T [2..7] NEON vdotq_s32 on all warm Tier-2 hits */
+    /* Run Path-3 in-place 6T [2..7] NEON (or Trio: Adreno 840v2 OpenCL || Oryon 6T NEON) */
     if (n_off > 0) {
+        if (n_off > 1u) qsort(off_jobs, n_off, sizeof(q4_tier2_job_t), cmp_t2_job_eid_asc);
         if (ec->dmabuf_sync && ec->io_dmabuf_fd >= 0) dmabuf_sync_read(ec->io_dmabuf_fd);
         const float *cw = ec->cpu_x_moe_host + (size_t)mb->batch_k * Q4_HIDDEN_SIZE;
         uint64_t ot0 = q4_now_ns();
-        int orc = q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
+        int orc = 0;
+        uint32_t cpu_done_n = n_off;
+        uint64_t cpu_done_b = off_bytes;
+
+        if (ec->t2_mode == Q4_T2_TRIO && ec->t2_gpu != NULL) {
+            uint32_t elig_idx[Q4_MAX_MISSES_PER_LAYER];
+            uint32_t n_elig = 0u;
+            for (uint32_t j = 0; j < n_off; j++) {
+                if (q4_tier2_gpu_supports_expert(ec->t2_gpu, off_jobs[j].desc,
+                                                 off_jobs[j].weights_ptr, ec->expert_inter_dim)) {
+                    elig_idx[n_elig++] = j;
+                }
+            }
+            uint32_t want_gpu = q4_tier2_gpu_pick_count(n_elig, mb->batch_k, ec->gpu_share_pct);
+            if (want_gpu > 0u) {
+                /* Take the highest ascending expert_ids for GPU so sum(cpu) then += sum(gpu)
+                 * preserves strict canonical ascending expert_id order (rollback_exact=true!). */
+                bool is_gpu[Q4_MAX_MISSES_PER_LAYER];
+                memset(is_gpu, 0, n_off * sizeof(bool));
+                for (uint32_t k = n_elig - want_gpu; k < n_elig; k++) is_gpu[elig_idx[k]] = true;
+
+                q4_tier2_job_t cpu_jobs[Q4_MAX_MISSES_PER_LAYER], gpu_jobs[Q4_MAX_MISSES_PER_LAYER];
+                uint32_t nc = 0u, ng = 0u;
+                uint64_t gb = 0ULL;
+                for (uint32_t j = 0; j < n_off; j++) {
+                    if (is_gpu[j]) { gpu_jobs[ng++] = off_jobs[j]; gb += off_jobs[j].desc->total_bytes; }
+                    else           { cpu_jobs[nc++] = off_jobs[j]; }
+                }
+                if (q4_tier2_gpu_submit_async(ec->t2_gpu, ec->cpu_x_moe_host, cw,
+                                              mb->batch_k, gpu_jobs, ng) == 0) {
+                    /* Overlap Oryon 6T [2..7] NEON strictly concurrently with Adreno OpenCL! */
+                    if (nc > 0u) {
+                        orc = q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
+                                                  mb->batch_k, cpu_jobs, nc, ec->cpu_y_out_host);
+                    } else {
+                        memset(ec->cpu_y_out_host, 0,
+                               (size_t)mb->batch_k * Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                    int grc = q4_tier2_gpu_wait_and_accum(ec->t2_gpu, ec->cpu_y_out_host, mb->batch_k);
+                    if (grc == 0) {
+                        cpu_done_n = nc;
+                        cpu_done_b = (off_bytes >= gb) ? (off_bytes - gb) : 0ULL;
+                    } else {
+                        /* Graceful runtime fallback: re-evaluate GPU slice on Oryon 6T CPU */
+                        float *ytmp = (float *)malloc((size_t)mb->batch_k * Q4_HIDDEN_SIZE * sizeof(float));
+                        if (ytmp && q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
+                                                        mb->batch_k, gpu_jobs, ng, ytmp) == 0) {
+                            size_t ne = (size_t)mb->batch_k * Q4_HIDDEN_SIZE;
+                            for (size_t d = 0; d < ne; d++) ec->cpu_y_out_host[d] += ytmp[d];
+                        } else {
+                            orc = -1;
+                        }
+                        free(ytmp);
+                    }
+                } else {
+                    orc = q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
+                                              mb->batch_k, off_jobs, n_off, ec->cpu_y_out_host);
+                }
+            } else {
+                orc = q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
+                                          mb->batch_k, off_jobs, n_off, ec->cpu_y_out_host);
+            }
+        } else {
+            orc = q4_tier2_eval_batch(ec->t2_eng, ec->cpu_x_moe_host, cw,
                                       mb->batch_k, off_jobs, n_off, ec->cpu_y_out_host);
+        }
         uint64_t odt = q4_now_ns() - ot0;
         if (orc == 0) {
             if (ec->dmabuf_sync && ec->io_dmabuf_fd >= 0) dmabuf_flush_write(ec->io_dmabuf_fd);
@@ -1591,8 +1715,8 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
                                   (1ULL << (ei & 63u)), __ATOMIC_RELEASE);
             }
             ec_arm64_dsb_osh();
-            atomic_fetch_add_explicit(&ec->stat_t2_offload_experts, n_off, memory_order_relaxed);
-            atomic_fetch_add_explicit(&ec->stat_t2_offload_bytes, off_bytes, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ec->stat_t2_offload_experts, cpu_done_n, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ec->stat_t2_offload_bytes, cpu_done_b, memory_order_relaxed);
             atomic_fetch_add_explicit(&ec->stat_t2_offload_ns, odt, memory_order_relaxed);
         } else {
             atomic_fetch_add_explicit(&batch.err_count, n_off, memory_order_relaxed);
@@ -2117,6 +2241,18 @@ void q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *o
     out->t2_offload_ns      = atomic_load_explicit(&ec->stat_t2_offload_ns, memory_order_relaxed);
     out->t2_dma40_hits      = atomic_load_explicit(&ec->stat_t2_dma40_hits, memory_order_relaxed);
     out->dali_skip_promotions = atomic_load_explicit(&ec->stat_dali_skips, memory_order_relaxed);
+    out->t2_gpu_fallbacks   = atomic_load_explicit(&ec->stat_t2_gpu_fallbacks, memory_order_relaxed);
+    if (ec->t2_gpu) {
+        q4_tier2_gpu_stats_t gs;
+        q4_tier2_gpu_get_stats(ec->t2_gpu, &gs);
+        out->t2_gpu_calls     = gs.calls;
+        out->t2_gpu_experts   = gs.experts;
+        out->t2_gpu_bytes     = gs.bytes;
+        out->t2_gpu_ns        = gs.time_ns;
+        out->t2_gpu_fallbacks += gs.fallbacks;
+        out->t2_gpu_active    = true;
+        out->t2_gpu_zero_copy = gs.zero_copy;
+    }
     if (ec->t2_eng) {
         q4_tier2_stats_t t2s;
         q4_tier2_get_stats(ec->t2_eng, &t2s);
@@ -2152,7 +2288,7 @@ uint32_t q4_ecache_total_slots(const q4_expert_cache_t *ec) {
 
 void q4_ecache_set_prefetch(q4_expert_cache_t *ec, uint32_t max_per_layer) {
     if (!ec) return;
-    if (max_per_layer > 4u) max_per_layer = 4u;
+    if (max_per_layer > 8u) max_per_layer = 8u;
     pthread_mutex_lock(&ec->mu);
     ec->prefetch_max = max_per_layer;
     pthread_mutex_unlock(&ec->mu);
@@ -2178,8 +2314,8 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
     }
 
     uint32_t cap = ec->prefetch_max;
-    if (cap > 4u) cap = 4u;
-    uint16_t chosen[4];
+    if (cap > 8u) cap = 8u;
+    uint16_t chosen[8];
     uint32_t n_ch = 0u;
     uint32_t base_key = target_layer * ec->experts_per_layer;
 
@@ -2213,7 +2349,7 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
         chosen[n_ch++] = (uint16_t)best_e;
     }
 
-    ec_io_task_t tasks[4];
+    ec_io_task_t tasks[8];
     uint32_t n_tasks = 0u;
     for (uint32_t i = 0; i < n_ch; i++) {
         uint16_t eid = chosen[i];

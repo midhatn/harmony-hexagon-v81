@@ -571,7 +571,7 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              t->expert_ufs_mb, t->vm_rss_mb, t->dma_buf_mb,
              t->dma_buf_t1_mb, t->dma_buf_t2_mb, t->mem_avail_mb,
              t->rpcmem_mb, t->vtcm_mb, t->thermal_c,
-             t->quant_profile[0] ? t->quant_profile : "GSQ-RCO-IQ3_XXS",
+             t->quant_profile[0] ? t->quant_profile : "Harmony-Quant",
              t->kv_fmt[0] ? t->kv_fmt : "int8",
              power_mode ? "turbo" : "idle",
              busy ? "true" : "false",
@@ -874,8 +874,27 @@ static void *conn_thread(void *p) {
         t.thermal_c    = si.thermal_c;
         const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
         if (hw) {
-            t.rpcmem_mb = (double)hw->rpcmem_total_bytes / (1024.0 * 1024.0);
-            t.vtcm_mb   = (double)hw->vtcm_bytes / (1024.0 * 1024.0);
+            t.dma_buf_mb    = (double)hw->dma_buf_total_bytes / (1024.0 * 1024.0);
+            t.dma_buf_t1_mb = (double)hw->dma_buf_t1_bytes / (1024.0 * 1024.0);
+            t.dma_buf_t2_mb = (double)hw->dma_buf_t2_bytes / (1024.0 * 1024.0);
+            t.rpcmem_mb     = (double)hw->rpcmem_total_bytes / (1024.0 * 1024.0);
+            t.vtcm_mb       = (double)hw->vtcm_bytes / (1024.0 * 1024.0);
+            if (!t.quant_profile[0] && hw->quant_profile[0]) {
+                snprintf(t.quant_profile, sizeof(t.quant_profile), "%s", hw->quant_profile);
+            }
+            if (!t.kv_fmt[0]) {
+                snprintf(t.kv_fmt, sizeof(t.kv_fmt), "%s", q4_kv_fmt_to_str(hw->kv_format));
+            }
+        }
+        q4_engram_ctx_t *eg = q4_engine_engram(srv->eng);
+        if (eg) {
+            q4_engram_stats_t egs;
+            q4_engram_get_stats(eg, &egs);
+            t.engram_ram_mb   = egs.cache_ram_mb;
+            t.engram_o_direct = egs.o_direct_active;
+            t.engram_ufs_mb   = (double)egs.ufs_bytes_read / (1024.0 * 1024.0);
+        } else {
+            t.engram_o_direct = true;
         }
         sbuf_t b = {0};
         format_timings_json(&b, &t, hw ? hw->backend : "cpu-ref", busy,
@@ -911,8 +930,25 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     if (cfg) srv->cfg = *cfg;
     snprintf(srv->host_copy, sizeof(srv->host_copy), "%s",
              (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1");
-    snprintf(srv->model_copy, sizeof(srv->model_copy), "%s",
-             (cfg && cfg->model_name && cfg->model_name[0]) ? cfg->model_name : "qwen4-35b-a3b-iq3xxs");
+    if (cfg && cfg->model_name && cfg->model_name[0]) {
+        snprintf(srv->model_copy, sizeof(srv->model_copy), "%s", cfg->model_name);
+    } else {
+        const q4_hw_info_t *hw = q4_engine_hw_info(eng);
+        if (hw && hw->quant_profile[0]) {
+            char slug[64];
+            size_t j = 0u;
+            for (size_t i = 0u; hw->quant_profile[i] && j + 1u < sizeof(slug); i++) {
+                char c = hw->quant_profile[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) c = '-';
+                slug[j++] = c;
+            }
+            slug[j] = '\0';
+            snprintf(srv->model_copy, sizeof(srv->model_copy), "qwen4-35b-a3b-%s", slug);
+        } else {
+            snprintf(srv->model_copy, sizeof(srv->model_copy), "qwen4-35b-a3b");
+        }
+    }
     srv->cfg.host = srv->host_copy;
     srv->cfg.model_name = srv->model_copy;
 

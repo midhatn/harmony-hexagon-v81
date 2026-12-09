@@ -235,7 +235,7 @@ static void dn_head_step_f32(float *S, const float *q, const float *k, const flo
 static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
                                  const float *gate_log, const float *beta,
                                  uint32_t t0, uint32_t bt, uint32_t qh, uint32_t vh,
-                                 float *o_out, float *wy_scratch) {
+                                 float *o_out, float *wy_scratch, int use_ref) {
     const float scale = 0.08838834764831845f;
     float G[32];
     float b_vec[32];
@@ -244,6 +244,14 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
     float (*W)[128]    = (float (*)[128])(wy_scratch + 32u * 32u * 2u);
     float (*U)[128]    = (float (*)[128])(wy_scratch + 32u * 32u * 2u + 32u * 128u);
     float (*Vnew)[128] = (float (*)[128])(wy_scratch + 32u * 32u * 2u + 32u * 128u * 2u);
+#ifdef __hexagon__
+    const int use_hvx = (!use_ref &&
+                         ((((uintptr_t)S | (uintptr_t)h_norm | (uintptr_t)o_out |
+                            (uintptr_t)wy_scratch) & 127u) == 0u));
+    float tmp_128[128] __attribute__((aligned(128)));
+#else
+    (void)use_ref;
+#endif
 
     float gsum = 0.0f;
     for (uint32_t i = 0u; i < bt; i++) {
@@ -259,7 +267,14 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
             if (i > j) {
                 const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
                 float d = 0.0f;
-                for (uint32_t r = 0u; r < 128u; r++) d += ki[r] * kj[r];
+#ifdef __hexagon__
+                if (use_hvx) {
+                    d = q4_hvx_dot_f32_f32_v81(ki, kj, 128u);
+                } else
+#endif
+                {
+                    for (uint32_t r = 0u; r < 128u; r++) d += ki[r] * kj[r];
+                }
                 A[i][j] = b_vec[i] * expf(G[i] - G[j]) * d;
             } else {
                 A[i][j] = 0.0f;
@@ -279,27 +294,45 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
 
     /* W = T @ (diag(beta * exp(G)) @ K), U = T @ (diag(beta) @ V) */
     for (uint32_t i = 0u; i < bt; i++) {
-        for (uint32_t d = 0u; d < 128u; d++) { W[i][d] = 0.0f; U[i][d] = 0.0f; }
+        memset(W[i], 0, 128u * sizeof(float));
+        memset(U[i], 0, 128u * sizeof(float));
         for (uint32_t j = 0u; j <= i; j++) {
             float tij = T[i][j];
             float sw  = tij * b_vec[j] * expf(G[j]);
             float su  = tij * b_vec[j];
             const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
             const float *vj = h_norm + (size_t)(t0 + j) * 8192u + 4096u + (size_t)vh * 128u;
-            for (uint32_t d = 0u; d < 128u; d++) {
-                W[i][d] += sw * kj[d];
-                U[i][d] += su * vj[d];
+#ifdef __hexagon__
+            if (use_hvx) {
+                q4_hvx_vec_axpy_f32_v81(W[i], kj, sw, 128u);
+                q4_hvx_vec_axpy_f32_v81(U[i], vj, su, 128u);
+            } else
+#endif
+            {
+                for (uint32_t d = 0u; d < 128u; d++) {
+                    W[i][d] += sw * kj[d];
+                    U[i][d] += su * vj[d];
+                }
             }
         }
     }
 
     /* Vnew = U - W @ S_prev */
     for (uint32_t i = 0u; i < bt; i++) {
-        for (uint32_t c = 0u; c < 128u; c++) Vnew[i][c] = U[i][c];
-        for (uint32_t r = 0u; r < 128u; r++) {
-            float wir = W[i][r];
-            const float *sr = S + (size_t)r * 128u;
-            for (uint32_t c = 0u; c < 128u; c++) Vnew[i][c] -= wir * sr[c];
+#ifdef __hexagon__
+        if (use_hvx) {
+            memcpy(Vnew[i], U[i], 128u * sizeof(float));
+            q4_hvx_gdn_kv_f32_v81(S, W[i], tmp_128);
+            q4_hvx_vec_axpy_f32_v81(Vnew[i], tmp_128, -1.0f, 128u);
+        } else
+#endif
+        {
+            for (uint32_t c = 0u; c < 128u; c++) Vnew[i][c] = U[i][c];
+            for (uint32_t r = 0u; r < 128u; r++) {
+                float wir = W[i][r];
+                const float *sr = S + (size_t)r * 128u;
+                for (uint32_t c = 0u; c < 128u; c++) Vnew[i][c] -= wir * sr[c];
+            }
         }
     }
 
@@ -308,33 +341,61 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
         const float *qi = h_norm + (size_t)(t0 + i) * 8192u + (size_t)qh * 128u;
         float *oi = o_out + (size_t)(t0 + i) * 4096u + (size_t)vh * 128u;
         float egi = expf(G[i]);
-        for (uint32_t c = 0u; c < 128u; c++) oi[c] = 0.0f;
-        for (uint32_t r = 0u; r < 128u; r++) {
-            float qsc = egi * qi[r];
-            const float *sr = S + (size_t)r * 128u;
-            for (uint32_t c = 0u; c < 128u; c++) oi[c] += qsc * sr[c];
+#ifdef __hexagon__
+        if (use_hvx) {
+            q4_hvx_gdn_kv_f32_v81(S, qi, oi);
+            const float eg_sc = egi * scale;
+            for (uint32_t c = 0u; c < 128u; c++) oi[c] *= eg_sc;
+            for (uint32_t j = 0u; j <= i; j++) {
+                const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+                float qk = q4_hvx_dot_f32_f32_v81(qi, kj, 128u);
+                float w = qk * expf(G[i] - G[j]) * scale;
+                q4_hvx_vec_axpy_f32_v81(oi, Vnew[j], w, 128u);
+            }
+        } else
+#endif
+        {
+            for (uint32_t c = 0u; c < 128u; c++) oi[c] = 0.0f;
+            for (uint32_t r = 0u; r < 128u; r++) {
+                float qsc = egi * qi[r];
+                const float *sr = S + (size_t)r * 128u;
+                for (uint32_t c = 0u; c < 128u; c++) oi[c] += qsc * sr[c];
+            }
+            for (uint32_t j = 0u; j <= i; j++) {
+                const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+                float qk = 0.0f;
+                for (uint32_t r = 0u; r < 128u; r++) qk += qi[r] * kj[r];
+                float w = qk * expf(G[i] - G[j]);
+                for (uint32_t c = 0u; c < 128u; c++) oi[c] += w * Vnew[j][c];
+            }
+            for (uint32_t c = 0u; c < 128u; c++) oi[c] *= scale;
         }
-        for (uint32_t j = 0u; j <= i; j++) {
-            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-            float qk = 0.0f;
-            for (uint32_t r = 0u; r < 128u; r++) qk += qi[r] * kj[r];
-            float w = qk * expf(G[i] - G[j]);
-            for (uint32_t c = 0u; c < 128u; c++) oi[c] += w * Vnew[j][c];
-        }
-        for (uint32_t c = 0u; c < 128u; c++) oi[c] *= scale;
     }
 
     /* S_next = exp(G[bt-1]) * S_prev + (diag(exp(G[bt-1] - G)) @ K)^T @ Vnew */
     float g_end = G[bt - 1u];
     float decay_end = expf(g_end);
-    for (size_t idx = 0; idx < 128u * 128u; idx++) S[idx] *= decay_end;
-    for (uint32_t j = 0u; j < bt; j++) {
-        float wj = expf(g_end - G[j]);
-        const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-        for (uint32_t r = 0u; r < 128u; r++) {
-            float kr = wj * kj[r];
-            float *sr = S + (size_t)r * 128u;
-            for (uint32_t c = 0u; c < 128u; c++) sr[c] += kr * Vnew[j][c];
+#ifdef __hexagon__
+    if (use_hvx) {
+        /* Step j=0 decays S and adds outer product in 1 pass; j=1..bt-1 adds with g=1.0f! */
+        for (uint32_t j = 0u; j < bt; j++) {
+            float wj = expf(g_end - G[j]);
+            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+            for (uint32_t c = 0u; c < 128u; c++) tmp_128[c] = wj * Vnew[j][c];
+            q4_hvx_gdn_state_step_f32_v81(S, NULL, kj, tmp_128, (j == 0u) ? decay_end : 1.0f, NULL);
+        }
+    } else
+#endif
+    {
+        for (size_t idx = 0; idx < 128u * 128u; idx++) S[idx] *= decay_end;
+        for (uint32_t j = 0u; j < bt; j++) {
+            float wj = expf(g_end - G[j]);
+            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+            for (uint32_t r = 0u; r < 128u; r++) {
+                float kr = wj * kj[r];
+                float *sr = S + (size_t)r * 128u;
+                for (uint32_t c = 0u; c < 128u; c++) sr[c] += kr * Vnew[j][c];
+            }
         }
     }
 }
@@ -370,7 +431,7 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
             for (uint32_t t0 = 0u; t0 < j->batch_k; t0 += 32u) {
                 uint32_t bt = (j->batch_k - t0 > 32u) ? 32u : (j->batch_k - t0);
                 dn_head_wy_chunk_f32(S, j->h_norm, j->gate_log, j->beta,
-                                     t0, bt, qh, vh, j->o_out, wy_s);
+                                     t0, bt, qh, vh, j->o_out, wy_s, j->use_ref);
             }
         } else {
             for (uint32_t t = 0u; t < j->batch_k; t++) {
@@ -522,8 +583,9 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     float *qkv = ctx->buf_tmp_a; /* [K, 8192] */
     float *z   = ctx->buf_tmp_c; /* [K, 4096] */
     if (w_qkv->data && w_gate->data) {
-        q4_linear_f32(ctx, w_qkv,  x_in, batch_k, 0u, 8192u, step_flags, qkv, 8192u);
-        q4_linear_f32(ctx, w_gate, x_in, batch_k, 0u, 4096u, step_flags, z,   4096u);
+        /* Arm 6: Share FWHT-64 rotation of x_in across GDN_QKV & GDN_GATE (30x fewer FWHT/tok!). */
+        q4_linear_pair_shared_x(ctx, w_qkv, 8192u, qkv, 8192u,
+                                w_gate, 4096u, z, 4096u, x_in, batch_k, step_flags);
     } else if (w_qkvz->data) {
         float *qkvz = ctx->buf_qkvz; /* [K, 12288] */
         q4_linear_f32(ctx, w_qkvz, x_in, batch_k, 0u, 12288u, step_flags, qkvz, 12288u);
@@ -536,9 +598,15 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         return Q4_ERR_NOT_INIT;
     }
 
-    /* Heap-allocate gate/beta vectors (avoids 41 KiB stack frame on QuRT FastRPC thread!). */
-    float *gb_alloc = (float *)malloc((size_t)batch_k * 160u * sizeof(float));
-    if (!gb_alloc) return Q4_ERR_INTERNAL;
+    /* Reuse pre-allocated ctx->buf_gdn_gb (zero per-layer malloc/free on hot decode path!). */
+    int gb_owned = 0;
+    float *gb_alloc = (ctx->buf_gdn_gb && batch_k <= ctx->max_batch_k)
+                    ? ctx->buf_gdn_gb : NULL;
+    if (!gb_alloc) {
+        gb_alloc = (float *)malloc((size_t)batch_k * 160u * sizeof(float));
+        if (!gb_alloc) return Q4_ERR_INTERNAL;
+        gb_owned = 1;
+    }
     float *ba_buf   = gb_alloc;
     float *gate_log = ba_buf   + (size_t)batch_k * 64u;
     float *g_exp    = gate_log + (size_t)batch_k * 32u;
@@ -549,7 +617,7 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     } else if (w_ba->data) {
         q4_linear_f32(ctx, w_ba, x_in, batch_k, 0u, 64u, step_flags, ba_buf, 64u);
     } else {
-        free(gb_alloc);
+        if (gb_owned) free(gb_alloc);
         return Q4_ERR_NOT_INIT;
     }
     if (prof) prof->gdn_proj_pcycles += q4_read_pcycles() - c0;
@@ -575,6 +643,32 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 beta_v + (size_t)(batch_k - 1u) * 32u, 32u * sizeof(float));
     q4_dbg_emit(ctx, 0u, layer_id, "deltanet_gate",
                 gate_log + (size_t)(batch_k - 1u) * 32u, 32u * sizeof(float));
+
+    /* Arm 6: Pre-kick GDN state S wave 0 (512 KiB) uDMA so it overlaps conv1d + silu + L2 norm! */
+    const int want_wy_early = (!use_ref && (step_flags & Q4_STEP_FLAG_USE_HMX) && batch_k >= 16u) ? 1 : 0;
+    const uint32_t gbit_early = (gslot < 32u) ? (1u << gslot) : 0u;
+    const size_t layer_s_bytes = (size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(float); /* 2 MiB */
+    uint8_t *layer_s_ptr = (uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr + (size_t)gslot * layer_s_bytes;
+    int s_wave0_primed = 0;
+#ifdef __hexagon__
+    if (!use_ref && !want_wy_early && ctx->state->gdn_state_dtype == 0u) {
+        q4_vtcm_arena_t *vtcm_e = q4_session_vtcm(ctx->sess);
+        q4_dma_ctx_t    *dma_e  = q4_session_dma(ctx->sess);
+        const uint32_t wb_e = 8u * 128u * 128u * (uint32_t)sizeof(float);
+        if (vtcm_e && dma_e && dma_e->udma_enabled && vtcm_e->gdn.s_tile &&
+            vtcm_e->gdn.s_tile_bytes >= 3u * wb_e &&
+            ((uintptr_t)vtcm_e->gdn.s_tile & 127u) == 0u &&
+            ((uintptr_t)layer_s_ptr & 63u) == 0u) {
+            if (ctx->gdn_s_l2_dirty & gbit_early) {
+                q4_dcache_flush_inv(layer_s_ptr, layer_s_bytes);
+                ctx->gdn_s_l2_dirty &= ~gbit_early;
+            }
+            if (q4_dma_copy_async_1d(dma_e, 0u, vtcm_e->gdn.s_tile, layer_s_ptr, wb_e, 1) == Q4_OK) {
+                s_wave0_primed = 1;
+            }
+        }
+    }
+#endif
 
     /* 3. Depthwise causal conv1d (kernel=4, dilation=1) + SiLU */
     c0 = q4_read_pcycles();
@@ -647,10 +741,8 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     c0 = q4_read_pcycles();
     float *o_buf = ctx->buf_qkvz; /* [K, 4096] (reuse buf_qkvz) */
     const uint32_t nw = q4_session_n_workers(ctx->sess);
-    const int want_wy = (!use_ref && (step_flags & Q4_STEP_FLAG_USE_HMX) && batch_k >= 16u) ? 1 : 0;
-    const uint32_t gbit = (gslot < 32u) ? (1u << gslot) : 0u;
-    const size_t layer_s_bytes = (size_t)Q4_GDN_HEADS_V * 128u * 128u * sizeof(float); /* 2 MiB */
-    uint8_t *layer_s_ptr = (uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr + (size_t)gslot * layer_s_bytes;
+    const int want_wy = want_wy_early;
+    const uint32_t gbit = gbit_early;
     int did_vtcm_dma = 0;
 
 #ifdef __hexagon__
@@ -662,19 +754,18 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             vtcm->gdn.s_tile_bytes >= 3u * wave_bytes &&
             ((uintptr_t)vtcm->gdn.s_tile & 127u) == 0u &&
             ((uintptr_t)layer_s_ptr & 63u) == 0u) {
-            /* Ensure any prior cached CPU writes (reset/ref/commit) are flushed to DDR once. */
-            if (ctx->gdn_s_l2_dirty & gbit) {
-                q4_dcache_flush_inv(layer_s_ptr, layer_s_bytes);
-                ctx->gdn_s_l2_dirty &= ~gbit;
-            }
-            /* 3-slot VTCM triple-buffer (1.5 MiB <= 2.0 MiB): reads S ONCE from DDR (125.8 MB/tok
-             * instead of 188.7 MB/tok) and overlaps wave w-1 writeback + wave w+1 read with 8T HVX! */
             uint8_t *vslot[3] = {
                 vtcm->gdn.s_tile,
                 vtcm->gdn.s_tile + wave_bytes,
                 vtcm->gdn.s_tile + 2u * wave_bytes
             };
-            (void)q4_dma_copy_async_1d(dma, 0u, vslot[0], layer_s_ptr, wave_bytes, 1);
+            if (!s_wave0_primed) {
+                if (ctx->gdn_s_l2_dirty & gbit) {
+                    q4_dcache_flush_inv(layer_s_ptr, layer_s_bytes);
+                    ctx->gdn_s_l2_dirty &= ~gbit;
+                }
+                (void)q4_dma_copy_async_1d(dma, 0u, vslot[0], layer_s_ptr, wave_bytes, 1);
+            }
             for (uint32_t w = 0u; w < 4u; w++) {
                 uint64_t dw0 = q4_read_pcycles();
                 (void)q4_dma_wait_all(dma);
@@ -735,11 +826,19 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         float *s_tmp_pool = NULL;
         float *wy_pool    = NULL;
         if (nomut || ctx->state->gdn_state_dtype == 1u) {
+#ifdef __hexagon__
+            s_tmp_pool = (float *)memalign(128u, (size_t)nw * 128u * 128u * sizeof(float));
+#else
             s_tmp_pool = (float *)malloc((size_t)nw * 128u * 128u * sizeof(float));
-            if (!s_tmp_pool) { free(gb_alloc); return Q4_ERR_INTERNAL; }
+#endif
+            if (!s_tmp_pool) { if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
         }
         if (want_wy) {
+#ifdef __hexagon__
+            wy_pool = (float *)memalign(128u, (size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
+#else
             wy_pool = (float *)malloc((size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
+#endif
             /* If OOM on WY scratch, gracefully fall back to exact step recurrence. */
         }
 
@@ -765,7 +864,8 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             ctx->gdn_s_l2_dirty |= gbit;
         }
     }
-    free(gb_alloc);
+    if (gb_owned) free(gb_alloc);
+    (void)s_wave0_primed;
     if (prof) prof->gdn_rec_pcycles += q4_read_pcycles() - c0;
 
     q4_dbg_emit(ctx, 0u, layer_id, "deltanet_o",

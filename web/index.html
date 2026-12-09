@@ -275,22 +275,23 @@ html, body {
   background: rgba(11,16,24,0.95); backdrop-filter: blur(12px);
 }
 .ctrl-row {
-  display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
-  overflow-x: auto; scrollbar-width: none;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;
 }
-.ctrl-row::-webkit-scrollbar { display: none; }
 .seg-grp {
   display: inline-flex; align-items: center; background: var(--bg);
-  border: 1px solid var(--border); border-radius: 9px; padding: 2px; flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: 9px; padding: 2px; flex: 0 1 auto;
+  max-width: 100%;
 }
 .seg-lbl {
-  font-family: var(--mono); font-size: 9.5px; font-weight: 700; color: var(--dim);
-  text-transform: uppercase; letter-spacing: .06em; padding: 0 6px 0 7px;
+  font-family: var(--mono); font-size: 9px; font-weight: 700; color: var(--dim);
+  text-transform: uppercase; letter-spacing: .05em; padding: 0 5px 0 6px;
+  white-space: nowrap;
 }
 .seg {
   border: 0; background: transparent; color: var(--muted);
-  font-family: var(--mono); font-size: 10.5px; font-weight: 600;
-  padding: 4px 7px; border-radius: 7px; cursor: pointer; transition: all .12s;
+  font-family: var(--mono); font-size: 10px; font-weight: 600;
+  padding: 4px 6px; border-radius: 7px; cursor: pointer; transition: all .12s;
+  white-space: nowrap;
 }
 .seg:hover { color: var(--text); }
 .seg.on { background: var(--card-2); color: var(--cyan); box-shadow: inset 0 0 0 1px rgba(34,211,238,0.35); }
@@ -414,7 +415,7 @@ html, body {
   <main class="feed" id="feed">
     <div class="empty" id="emptyState">
       <h1>Bare-Metal Hexagon v81</h1>
-      <p>Qwen4-35B-A3B (IQ3_XXS + 20.48B BF16 0-RAM Engram). Zero llama.cpp, zero QNN — pure C11 + VLIW/HVX/HMX assembly on SM8850.</p>
+      <p>Qwen4-35B-A3B (<span id="emptyQuant">Harmony Quant</span> + 20.48B BF16 0-RAM Engram). Zero llama.cpp, zero QNN — pure C11 + VLIW/HVX/HMX assembly on SM8850.</p>
       <div class="preset-grid" id="emptyPresets"></div>
     </div>
   </main>
@@ -539,6 +540,8 @@ html, body {
     messages: [],
     think: "high",
     spec: "mtp",
+    quantProfile: "Harmony Quant",
+    modelId: "qwen4-35b-a3b",
     busy: false,
     abortCtrl: null,
     lastStats: {}
@@ -728,7 +731,7 @@ html, body {
     feed.innerHTML = "";
     const emp = document.createElement("div");
     emp.className = "empty"; emp.id = "emptyState";
-    emp.innerHTML = `<h1>Bare-Metal Hexagon v81</h1><p>Qwen4-35B-A3B (IQ3_XXS + 20.48B BF16 0-RAM Engram). Zero llama.cpp, zero QNN — pure C11 + VLIW/HVX/HMX assembly on SM8850.</p><div class="preset-grid" id="emptyPresets2"></div>`;
+    emp.innerHTML = `<h1>Bare-Metal Hexagon v81</h1><p>Qwen4-35B-A3B (<span id="emptyQuant">${escHtml(state.quantProfile)}</span> + 20.48B BF16 0-RAM Engram). Zero llama.cpp, zero QNN — pure C11 + VLIW/HVX/HMX assembly on SM8850.</p><div class="preset-grid" id="emptyPresets2"></div>`;
     feed.appendChild(emp);
     fillPresets($("emptyPresets2"));
   };
@@ -766,8 +769,11 @@ html, body {
       }
     }
     if (t.quant_profile) {
+      state.quantProfile = t.quant_profile;
       $("bProfile").style.display = "inline-flex";
       $("bProfile").textContent = t.kv_fmt ? `${t.quant_profile} · ${t.kv_fmt.toUpperCase()}` : t.quant_profile;
+      const eq = $("emptyQuant");
+      if (eq) eq.textContent = t.quant_profile;
     }
     if (typeof t.engram_ram_mb === "number") {
       const od = t.engram_o_direct === false ? "fadv" : "O_DIRECT";
@@ -800,6 +806,9 @@ html, body {
       $("statusDot").className = "dot err";
     }
   }
+  fetch("/v1/models", { cache: "no-store" }).then(r => r.ok ? r.json() : null).then(d => {
+    if (d && d.data && d.data[0] && d.data[0].id) state.modelId = d.data[0].id;
+  }).catch(() => {});
   pollStats();
   setInterval(pollStats, 1800);
 
@@ -875,7 +884,7 @@ html, body {
     for (const m of state.messages) reqMsgs.push(m);
 
     const payload = {
-      model: "qwen4-35b-a3b-iq3xxs",
+      model: state.modelId || "qwen4-35b-a3b",
       messages: reqMsgs,
       stream: true,
       reasoning_effort: state.think,

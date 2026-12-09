@@ -197,17 +197,32 @@ typedef enum q4_qtype_e {
     Q4_QT_HVX_FP8_E4M3       = 48, /* blk=1,   bytes=1   (8.0000 bpw): v81 HMX FP8 / Engram */
     Q4_QT_HVX_W1_SIGN        = 49, /* blk=64,  bytes=8   (1.0000 bpw): 1-bit FWHT lm_head shortlist */
 
+    /* Table-free tail-biting bitshift trellis codecs (Harmony v3, L=16, G=512, k=4..8 bits/pair;
+     * bytes = 2 + 32*k per 512 weights [fp16 scale w/ scale_exp_bias=+7 + 4 circular 128w streams];
+     * 32x512 Q4_LAYOUT_HVX_TRELLIS32 tile = 64 + 1024*k bytes; every 2048x512 matrix is 4KB-exact) */
+    Q4_QT_FNT4_512           = 50, /* fnt-c2w16-v1,  blk=512, bytes=130 (2.03125 bpw) */
+    Q4_QT_FNT5_512           = 51, /* fnt-c2w16-v1,  blk=512, bytes=162 (2.53125 bpw) */
+    Q4_QT_FNT6_512           = 52, /* fnt-c2w16-v1,  blk=512, bytes=194 (3.03125 bpw) */
+    Q4_QT_FNT7_512           = 53, /* fnt-c2w16-v1,  blk=512, bytes=226 (3.53125 bpw) */
+    Q4_QT_FNT8_512           = 54, /* fnt-c2w16-v1,  blk=512, bytes=258 (4.03125 bpw) */
+    Q4_QT_HVX_FNTI8_4_512    = 55, /* fnt-hvx-i8-v1, blk=512, bytes=130 (2.03125 bpw, s8 4-mpy + vrmpy) */
+    Q4_QT_HVX_FNTI8_5_512    = 56, /* fnt-hvx-i8-v1, blk=512, bytes=162 (2.53125 bpw, s8 4-mpy + vrmpy) */
+    Q4_QT_HVX_FNTI8_6_512    = 57, /* fnt-hvx-i8-v1, blk=512, bytes=194 (3.03125 bpw, s8 4-mpy + vrmpy) */
+    Q4_QT_HVX_FNTI8_7_512    = 58, /* fnt-hvx-i8-v1, blk=512, bytes=226 (3.53125 bpw, s8 4-mpy + vrmpy) */
+    Q4_QT_HVX_FNTI8_8_512    = 59, /* fnt-hvx-i8-v1, blk=512, bytes=258 (4.03125 bpw, s8 4-mpy + vrmpy) */
+
     Q4_QT_NONE               = 0xFFFF
 } q4_qtype_t;
 
 /* Orthogonal memory layout mode (stored as uint8_t) */
 typedef enum q4_layout_mode_e {
-    Q4_LAYOUT_GGML_RAW     = 0, /* Verbatim GGML AoS block stream */
-    Q4_LAYOUT_HVX_PLANAR   = 1, /* 128B-aligned SoA planar arrays (lossless for GGML; native for HVX_*) */
-    Q4_LAYOUT_HMX_CROTON   = 2, /* Pre-swizzled 2KB spatial-major HMX 32x32 croton tiles */
-    Q4_LAYOUT_ROW_MAJOR    = 3, /* Flat row-major dense floats [dims[1], dims[0]] */
-    Q4_LAYOUT_HVX_SWIZZLED = 4, /* Offline register-bijected HVX/HMX pre-interleaved layout (see swizzle_id) */
-    Q4_LAYOUT_HVX_TILE32   = 5  /* Self-contained 32-row, 128B-chunked planar tiles [q_lo|(q_hi)|fp16 d] */
+    Q4_LAYOUT_GGML_RAW      = 0, /* Verbatim GGML AoS block stream */
+    Q4_LAYOUT_HVX_PLANAR    = 1, /* 128B-aligned SoA planar arrays (lossless for GGML; native for HVX_*) */
+    Q4_LAYOUT_HMX_CROTON    = 2, /* Pre-swizzled 2KB spatial-major HMX 32x32 croton tiles */
+    Q4_LAYOUT_ROW_MAJOR     = 3, /* Flat row-major dense floats [dims[1], dims[0]] */
+    Q4_LAYOUT_HVX_SWIZZLED  = 4, /* Offline register-bijected HVX/HMX pre-interleaved layout (see swizzle_id) */
+    Q4_LAYOUT_HVX_TILE32    = 5, /* Self-contained 32-row, 128B-chunked planar tiles [q_lo|(q_hi)|fp16 d] */
+    Q4_LAYOUT_HVX_TRELLIS32 = 6  /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
 } q4_layout_mode_t;
 
 /* Offline register-bijection swizzle IDs (stored as uint8_t swizzle_id; 0 = none) */
@@ -856,6 +871,16 @@ static inline uint32_t q4_qtype_block_elems(uint16_t qt) {
         case Q4_QT_IQ3_XXS:
         case Q4_QT_IQ3_S:
         case Q4_QT_IQ4_XS:             return 256u;
+        case Q4_QT_FNT4_512:
+        case Q4_QT_FNT5_512:
+        case Q4_QT_FNT6_512:
+        case Q4_QT_FNT7_512:
+        case Q4_QT_FNT8_512:
+        case Q4_QT_HVX_FNTI8_4_512:
+        case Q4_QT_HVX_FNTI8_5_512:
+        case Q4_QT_HVX_FNTI8_6_512:
+        case Q4_QT_HVX_FNTI8_7_512:
+        case Q4_QT_HVX_FNTI8_8_512:    return 512u;
         default:                       return 0u;
     }
 }
@@ -892,6 +917,16 @@ static inline uint32_t q4_qtype_block_bytes(uint16_t qt) {
         case Q4_QT_HVX_W2_TERNARY_G64: return 18u;
         case Q4_QT_HVX_W4_G128:        return 66u;
         case Q4_QT_HVX_W1_SIGN:        return 8u;
+        case Q4_QT_FNT4_512:
+        case Q4_QT_HVX_FNTI8_4_512:    return 130u; /* 2 + 32*4 B per 512 weights */
+        case Q4_QT_FNT5_512:
+        case Q4_QT_HVX_FNTI8_5_512:    return 162u; /* 2 + 32*5 B per 512 weights */
+        case Q4_QT_FNT6_512:
+        case Q4_QT_HVX_FNTI8_6_512:    return 194u; /* 2 + 32*6 B per 512 weights */
+        case Q4_QT_FNT7_512:
+        case Q4_QT_HVX_FNTI8_7_512:    return 226u; /* 2 + 32*7 B per 512 weights */
+        case Q4_QT_FNT8_512:
+        case Q4_QT_HVX_FNTI8_8_512:    return 258u; /* 2 + 32*8 B per 512 weights */
         default:                       return 0u;
     }
 }
@@ -902,6 +937,14 @@ static inline uint32_t q4_qtype_is_hvx_native(uint16_t qt) {
 
 static inline uint32_t q4_qtype_is_iq_codebook(uint16_t qt) {
     return (qt >= Q4_QT_IQ1_S && qt <= Q4_QT_IQ4_XS) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_fnt_trellis(uint16_t qt) {
+    return (qt >= Q4_QT_FNT4_512 && qt <= Q4_QT_HVX_FNTI8_8_512) ? 1u : 0u;
+}
+
+static inline uint32_t q4_qtype_is_fnt_i8(uint16_t qt) {
+    return (qt >= Q4_QT_HVX_FNTI8_4_512 && qt <= Q4_QT_HVX_FNTI8_8_512) ? 1u : 0u;
 }
 
 /* Raw unpadded byte count for n_elems elements (requires n_elems % block_elems == 0) */

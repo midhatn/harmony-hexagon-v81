@@ -147,6 +147,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tokenizer.c"
     "${SCRIPT_DIR}/engram_ufs.c"
     "${SCRIPT_DIR}/tier2_neon.c"
+    "${SCRIPT_DIR}/tier2_gpu_cl.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/prefix_cache.c"
@@ -185,11 +186,11 @@ case "${MODE}" in
         compile_tu "${CC}" "${OBJ_DIR}" "${CFLAGS}" "${SCRIPT_DIR}/test_host_unit.c"
         TEST_OBJ="${COMPILED_OBJ}"
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-cpu" "${CORE_OBJS[@]}" "${CLI_OBJ}"; then
-            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" -o "${BUILD_DIR}/q4-npu-cpu.tmp.$$" -pthread -lm
+            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" -o "${BUILD_DIR}/q4-npu-cpu.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/q4-npu-cpu.tmp.$$" "${BUILD_DIR}/q4-npu-cpu"
         fi
         if link_needs_rebuild "${BUILD_DIR}/test_host_unit" "${CORE_OBJS[@]}" "${TEST_OBJ}"; then
-            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${TEST_OBJ}" -o "${BUILD_DIR}/test_host_unit.tmp.$$" -pthread -lm
+            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${TEST_OBJ}" -o "${BUILD_DIR}/test_host_unit.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit.tmp.$$" "${BUILD_DIR}/test_host_unit"
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
@@ -199,7 +200,7 @@ case "${MODE}" in
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
         OBJ_DIR="${BUILD_DIR}/obj_android_cpu"
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} -O3 -march=armv8.4-a+fp16+dotprod -fPIE -DQ4_CPU_REF"
+        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -DQ4_CPU_REF"
         echo "[build] ARM64 Android API 35 CPU-ref + NEON asm (${CC}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}"
         OBJS=()
@@ -208,7 +209,7 @@ case "${MODE}" in
             OBJS+=("${COMPILED_OBJ}")
         done
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-arm64-cpu" "${OBJS[@]}"; then
-            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod -fPIE -pie "${OBJS[@]}" \
+            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -pie "${OBJS[@]}" \
                 -o "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" -lm -ldl
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" || true
             mv -f "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" "${BUILD_DIR}/q4-npu-arm64-cpu"
@@ -232,7 +233,7 @@ case "${MODE}" in
         else
             echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback"
         fi
-        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} ${RPC_INC} -O3 -march=armv8.4-a+fp16+dotprod -fPIE"
+        CFLAGS="${COMMON_FLAGS} ${DEQ_FLAGS} ${RPC_INC} -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE"
         STUB_CFLAGS="${CFLAGS} -Wno-unused-parameter -Wno-incompatible-pointer-types"
         echo "[build] ARM64 Android API 35 Hexagon v81 binary (${CC}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS}|${STUB_SRC}"
@@ -246,7 +247,7 @@ case "${MODE}" in
             OBJS+=("${COMPILED_OBJ}")
         fi
         if link_needs_rebuild "${BUILD_DIR}/q4-npu" "${OBJS[@]}"; then
-            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod -fPIE -pie -Wl,--rpath,/vendor/lib64 \
+            "${CC}" -O3 -march=armv8.4-a+fp16+dotprod+i8mm -fPIE -pie -Wl,--rpath,/vendor/lib64 \
                 "${OBJS[@]}" -L"${RPC_LIB_DIR}" -lcdsprpc -ldl -lm \
                 -o "${BUILD_DIR}/q4-npu.tmp.$$"
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu.tmp.$$" || true
@@ -272,7 +273,7 @@ case "${MODE}" in
             OBJS+=("${COMPILED_OBJ}")
         done
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-host-ref" "${OBJS[@]}" "${DSP_REF_LIB}"; then
-            "${CC}" -O2 -g "${OBJS[@]}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm
+            "${CC}" -O2 -g "${OBJS[@]}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" "${BUILD_DIR}/q4-npu-host-ref"
         fi
         ls -lh "${BUILD_DIR}/q4-npu-host-ref"

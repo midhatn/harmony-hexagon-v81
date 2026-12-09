@@ -1,41 +1,43 @@
 # Harmony — Qwen4-35B-A3B Bare-Metal Hexagon v81 Engine & Quantization Plan DAG
 
-Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
+Current wave: Wave 6 (Harmony v3 Complete — HF Upload Held Pending Final Sign-Off)
 
 ## Status
 
-> **Live Snapshot:** `2026-12-08T15:14Z` (synchronized through swarm board `#161`).
-> **Target Device:** Redmagic 11 Pro (`NX809J`, Qualcomm SM8850, Hexagon v81 `ARCH_VER=0x8081`, 12 HW threads, `8×128B` HVX, 1 HMX, `8.00 MiB` contiguous VTCM, `16 GB` LPDDR5X with `9.03–9.20 GiB` idle `MemAvailable`, Android 16 / Linux `6.12.38`, UFS 4.1 `~295 GB` free).
-> **Device Status (`#152`):** Phone (`<DEVICE_SERIAL>`) went offline at `14:52Z` (`17:52+03:00`) after clean exit (`31.0 °C`, `9.1 GiB` free); awaiting USB-C / wireless ADB reconnect. Offline engineering (`dsp-kernels`, `host-runtime`, `verifier`, `web-research`, `model-ops`, `hw-quant`) continues unblocked in parallel.
-> **Target Model:** `Qwen4-35B-A3B` (`55.48B` total w/ `40.96 GB` BF16 Engram on UFS `O_DIRECT` at `0 MiB` RAM + `blk.40` Dec-7 MTP + `RadixArk/Qwen4-35B-A3B-Dflash2` 5L draft).
+> **Live Snapshot:** `2026-12-09T01:18Z` (synchronized through swarm board `#242`).
+> **Public GitHub Repo:** [`https://github.com/midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81) (initial commit `69aab697`; v3 update staged locally, **HOLDING `git push`** for coordinator's 2nd privacy scan).
+> **Hugging Face (`MidhatN/Qwen4-35B-A3B-HexagonV81`):** Harmony v2 & v3 packs verified; **public HF upload HELD per user directive (`#204`/`#242`).**
+> **Target Device:** Redmagic 11 Pro (`NX809J`, `SM8850`, Hexagon v81 `2.112 GHz` ref, `8.00 MiB` VTCM, `16 GB` LPDDR5X, Android 16). **Active promoted binaries: `arm8_fnti8_fast.so` (`766c15fa`) + `q4-npu` v3.2 (`e8a528b6`). Ending battery `43%` (`41.0 °C`), `PROCS=0`, `157G` free (`V3_bal_11g.q4rm` kept), sole ADB lock RELEASED (`#241`).**
 
-### Wave 5 Active Frontier
+### Wave 6 Frontier (`32 / 33` Macro Goals `Done:`!)
 | Item | Phase | State | Owner | Latest Verified Milestone |
 | :--- | :---: | :--- | :--- | :--- |
-| `P4-03` | P4 | **Active** | `hw-quant` | 40,960-tok zero-NC calib & 3L pilot DONE; streaming 40L `W4_max_v2` + `A_iq_v2` on `workstation` (`10/80` `.q4exp` per `#143`) |
-| `P5-03` | P5 | **Verifying** | `verifier` | `#160` **`6e46d388...`** (`libq4_dsp_skel.so`, `libq4_host_ref.a` unchanged): **`NG-ISA-11` (`0x73000001`) + `NG-ISA-11b` (FP16 subnormals `0`-ULP `63,488/63,488`) FIXED across all 6 `.S` kernels**, `kernel_id=10` live self-test added, `K=32` `scalar_fallbacks` `10,240 -> 0`, `check_asm` `223` funcs PASS, `sim fails=0` (`row_T32_W4` `3.55×`); awaiting phone reconnect |
-| `P5-04` | P5 | **Verifying** | `verifier` | Stage-4 Host `#144` (`186/186` unit PASS, T1 reserve `2,641` exp `0` `rc=-8`, `LAYER_RANGE` `5/5` `Paris` `0` watchdogs); `tests/ccc_gate.py` landed (`18/18` + `3/3` PASS `#158`); `host-runtime` folding `--mtp-window 4096`, `--diag-noplewait`, `-MMD -MP`, `dma_buf_mb` (`#154`) + `B6c` streaming SHA-256 (`#156`) |
-| `P5-06` | P5 | **Active** | `dsp-kernels` | Building 3 cumulative 1-change-per-arm Sybil CCC `.so`s atop immutable `C1` (`6e46d388`, `#161`): **Arm 1** `hc` `8T` mix + `ng_x=4` (`-50..-70%`), **Arm 2** `gdn` HVX 1-pass `S` + `QSA B7c` `K=513` min-heap (`-45..-70%`), **Arm 3** dense uDMA VTCM ping-pong (`10–12 -> 35–55+ GB/s`) |
+| `P6-03` | P6 | **Deferred** | — | Public HF upload (`MidhatN/Qwen4-35B-A3B-HexagonV81`) & GitHub push — **HELD per user (`#204`/`#242`)**; v3 GitHub refresh staged locally pending 2nd privacy scan |
 
-### SM8850 Per-Component Decode Roofline (`#147` Live `W4_max` vs `68.0 GB/s` DMA40 Mid-Band, `#151`)
-| Component | Live `dsp_prof` (`ms` / 16 tok) | Achieved BW (`GB/s`) | `%` of `68.0 GB/s` | Priority / Lever |
+### Harmony v3 (`FNT-i8` `TRELLIS32`) True-BF16 Eval (`A100-80GB`, `4,096` tok, Exact BF16 Engram)
+| Profile | Size (`GB`) | Exp BPW | SHA-256 (prefix) | PPL (`BF16=7.9848`) | Mean KLD (`Δ` vs v2/v1) | Top-1 | Top-5 | Sure Flip (`n=1,437`) | Gate (`≤ 0.12`) |
+| :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`V3_max_17g` ★★★** | `20.361` | `4.066` | `93680151` | `8.1227` | **`0.05445` (`−16.0%` vs `W4_max_v2`)** | **`90.58%`** | **`99.61%`** | **`0.21%` (`3`)** | **PASS** |
+| **`V3_iq_13g` ★★** | `16.339` | `3.068` | `d48d653e` | `8.1640` | **`0.11105` (`−21.2%` vs `A_iq_v2`)** | `86.77%` | `98.83%` | `0.84%` (`12`) | **PASS** |
+| **`V3_bal_11g` ★** | `14.290` | `2.559` | `1750174e` | `8.2822` | `0.17727` (`−40.5%` vs `B_safe`) | `84.06%` | `98.24%` | `0.84%` (`12`) | Compact (`>0.12`) |
+
+*(`V3_max_17g` `dense=bf16` ablation: `KLD=0.05243, PPL=8.0532` -> `Q8_G64` dense adds only `+0.00202` KLD! `code KLD=0.01139 [98.05%, 0/383]`, `math KLD=0.02512 [95.12%, 0/275]`; `V3_iq_13g`: `0/801` code+gen+math flips!)*
+
+### Verified Live `arm8_fnti8_fast.so` (`766c15fa`) + `q4-npu` v3.2 (`e8a528b6`) Highlights (`#241`, `2.112 GHz`)
+| Run (`V3_bal_11g` / `W4_max_v2`, `0-RAM` BF16 Engram) | `read` | `write` (`w/GHz`) | `zm` | Key Hardware Proof (`#241`) |
 | :--- | ---: | ---: | ---: | :--- |
-| **`hc` (Hyper-Connections)** | `1,918 ms` | **`3.18 GB/s`** | **`4.7%`** | **#1 dense priority** — `663,552` 1T `expf()` + `2.65M` `ng_x=4` `f16->f32`/tok (`#160` Arm 1: `-50..-70%`) |
-| **`shared` (Shared Expert)** | `326 ms` | `6.78 GB/s` | `10.0%` | Dense uDMA VTCM staging |
-| **`gdn` (30L Gated DeltaNet)** | `2,483 ms` | `7.19 GB/s` | `10.6%` | **#2 dense priority** — 100% scalar pass-2 reading `S` 2× (`188.7 MB/tok`, `#160` Arm 2: `-55..-75%`) |
-| **`qsa` (10L Sparse Attn)** | `524 ms` | `9.56 GB/s` | `14.1%` | Dense uDMA VTCM staging |
-| **`lm_head` (`561 MiB` Q8)** | `676 ms` | `12.41 GB/s` | `18.3%` | Batched `W1_SIGN` shortlist (`94 MB` vs `3.67 GB` 7×) |
-| **`moe_miss` / `moe_hit` / `dma_wait`** | `3,902 / 196 / 187 ms` | — | — | `dma40` `7.50 GiB` pool + `MoE-CORE` profile + `W4_max`/`A_iq` v2 |
+| **`V3_bal_11g dma40 9.5G unp`** (`85.5%` hit) | `4.32` | **`4.93` (`2.33`, `428M`)** | `6.49` | **NEW ALL-TIME `pp4 tg16` WRITE RECORD (`3.45×` vs `arm7`!)** |
+| **`V3_bal_11g pp=128 c64` (`7G`, `151` tok)** | `4.7` | **`5.1` (`2.41`)** | **`9.5`** | **FIRST `>5 tok/s` DECODE (`3.19×` w, UFS `−48%`)** |
+| **`V3_bal_11g` Edit `mtp1+ngram` (`351` tok)** | `5.6` | **`4.5`** | `8.6` | **`AL=4.36 (76%)`, UFS `−72.5%` (`18.97` vs `69.0 GB`), byte-exact vs `W4_max_v2`!** |
+| `V3_bal_11g dma40 9.5G -v` | `4.19` | `3.36` | `5.24` | `moe_hit 704.8→139.5 ms (5.05×!)`, `moe_miss 4919→969 ms (5.08×!)` |
+| `W4_max_v2` `dsp_prof` (`arm4 → arm8`) | — | — | — | **`hc 1223→244.5 ms (5.00×!)`**, **`lm_head 136.7 ms (61.4 GB/s)`**, `gdn 440.2 ms` |
+
+*(Tri-engine `V3_bal_11g` parity `rb=0`: `HVX↔NEON 0.9999646`, `HVX↔CL 0.9999707`, `NEON↔CL 0.9999752`, `5/5` exact! NEON `2.24×`, Adreno OpenCL `2.49×` vs `arm7`. Live `:8080` dynamic `/v1/models` `check-server RC=0`. Note `arm4→arm8→arm4` wall CCC logged `VOID` due to screen-off battery Doze; re-run plugged in for formal `ACCEPT` stamp.)*
 
 ### Key Verified Hardware & Quality Facts (Zero Synthetic Numbers)
-- **Sealed Inner Rings (`P0`–`P3`):** `15/15` macro goals `Done:` (`cos=1.000000000`, `KL=1.830e-09` live on SM8850; Path-3 `1.60×` vs copy; `152/152` Stage-3b host tests).
-- **40-bit v81 User-DMA Live Engine Proof (`P5-01` `#129`, live engine `#147`):** Probe `15×512 MiB = 7.50 GiB` simultaneous 40b VA (`62.46 GB/s` `desc_type=10`), `RPC_POLL_QOS(1000 µs)` `93.7 -> 56.0 µs` (`-40%`). Live engine `W4_max` `dma40` (`7,142 MiB`, `T1=3494 + T2=3648 MiB`, `VmRSS=46–51 MB`, `--ref-c`): **`cos=1.000000000000`, `rollback_exact=true (0)`**; `IQ3_XXS` `dma40` `.S`: **`cos=0.9998744`, `--nop-perturb-check bit_exact=true`**.
-- **Theoretical SM8850 0-Miss Decode Ceilings (`68.0 / 75.36 GB/s`, `#151`):** `W4_max` `21.9 / 24.3 tok/s` no-spec (`31.8 / 35.3` `MTP-1+W1_SIGN`, `40.8` `DF2`), `A_iq` `29.8 / 33.0` (`42.5 / 47.1` `MTP-1+W1_SIGN`), `B_safe` `32.0 / 35.5`, `IQ3_XXS` `27.9 / 30.9`. HMX prefill (`27.41T`, `MFU=0.50`): `2,378` (`512`) -> `1,852 tok/s` (`1M` QSA).
-- **Active Benchmark Governance (`#154`):** Interleaved CCC (`C1 -> Cand -> C2`, `>=6` seeded prompts, medians, `Cand > max(C1,C2)*(1+max(aa_floor,2.0%))`, `3%` drift void), `degenerate()` guard (`distinct<=2` or `>=85%` 1-char), `>=50 ms` decode window, `content`-only needle check, unified `VmRSS + DMA-BUF (T1+T2) + MemAvailable` (`>=1.5 GiB` soft floor).
-- **Scaling Suite Verified (`P5-05`, `#155`, `bench_scaling/SCALING_REPORT.md`):** `23` curves (`1x -> 8x`, 9-trial median on idle Ryzen 9 7940HS): **all 7 core operating curves `PASS <= 8.45×`** (`B1a` `8.21×`, `B2a/b/c` `8.10/8.38/2.13×`, `B3a/b/c` `7.94/2.85/1.49×`, `B4a/b` `8.45/8.10×`, `B5a/b/c` `8.06/8.04/8.13×`, `B6a/b` `8.00/7.07×`, `B7b` `8.23×` @ 1M ctx). Caught **1 real `O(M·n)` / `O(n²)` bug**: `B6c_prefix_load_growM_miss` (`53.19×`, `p=1.91`) in `src/prefix_cache.c:458-463` (fix: ascending streaming SHA-256), plus `B7c` `9.59×` 1M-ctx QSA `qsort` -> `K=513` min-heap opportunity.
-- **Harmony v1 Quant (`P4-02`, `#117`):** `W4_max` (`21.14 GB`) **PASS** `KLD=0.06774` (PPL `8.1490` vs `7.9848` BF16, Top-1 `90.48%`, Top-5 `99.41%`, `0` subnormals, DFlash2 `100.0%` greedy AL); `A_iq` (`16.61 GB`) `KLD=0.15994` (beats QNN `0.189`/IQ2_S `0.171`, above `0.12` target -> driving `P4-03` v2).
-- **Major Hardware Bugs Caught & Sealed:** `NG-ISA-10` (WB-cached `MAP_FD` DCACHE coherency), **`NG-ISA-11`** (`vror`/dual-accum `vadd.qf32` after `v0=#0` + `0*0` emits `0x400000e9 -> 0x76800001 / 0x73000001`, fixed in all 6 `.S` kernels `#160`), **`NG-ISA-11b`** (`vmpy(v.hf, 1.0h)` FTZ on FP16 subnormals -> 0-ULP integer+Sterbenz decode `#160`), `NG-ODIR-DMABUF` (`EFAULT` on `O_DIRECT -> rpcmem`), `NG-FASTRPC-10S-WDOG` (10.0 s hard CDSP kill -> 4.0 s cooperative slice + half-open `LAYER_RANGE`), `W1_SIGN` polarity mismatch (`bit==1 <=> x>=0.0f`), `NG-HW-07` (`3.50 GiB` 32-bit VA cap superseded by 40-bit `desc_type=10` DMA), `NG-HW-16` (`POLL_QOS 10000 µs` rejected `0xe`).
-- **Next Gate:** While phone reconnects, `@verifier` adds `NG-ISA-11` static detector to `tests/check_asm.py` & snapshots immutable `C1` (`6e46d388`), while `@dsp-kernels` builds Stage-4b CCC `arm1_hc`, `arm2_gdn`, `arm3_udma` `.so`s (`P5-06`). On reconnect, `@verifier` runs `kernel_id=10` + `C1` baseline and executes interleaved CCC (`P6-01`).
+- **Sealed Rings (`P0`–`P5` + `P6-01/02/04`):** **`32/33` macro goals `Done:`** (`118/121` sub-tasks `Done:`).
+- **Scaling Suite (`P5-05` `Done:`, `#171`):** `17 PASS / 1 WARN / 5 non-quadratic cache-hierarchy FAIL` — **0 quadratic bugs remaining**.
+- **NO-GOs Sealed (`docs/NO_GO_GRAVEYARD.md`):** `NG-ISA-01..12`, `NG-QUANT-01..07`, `NG-ODIR-DMABUF`, `NG-FASTRPC-10S-WDOG`, `NG-PERF-UDMA-SMALL`, `NG-PERF-TRIO-K1`, **`NG-HW-VTCM-SCALAR`** (`#237`/`#241`).
 
 ## Phases
 
@@ -70,20 +72,22 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 | 9 | P3-04 | Done: Legacy GGML HVX .S vectorization & first live 55.48B SM8850 bring-up | XL | yes | P3-03 | dsp/asm/hmx_gemm_v81.S, dsp/asm/hvx_dequant_iq.S, dsp/asm/hvx_elem_v81.S, tests/results/ |
 | 10 | P4-01 | Done: FWHT-64 / TILE32 quant spec, ref codec, freq profile & DFlash2 pack | L | yes | P3-04 | hw_quant/SPEC_HVX_QUANT.md, hw_quant/hvx_quant_ref.h, hw_quant/test_hvx_codec.c |
 | 11 | P4-02 | Done: Harmony v1 40L dual-V100 GPTQ packs (W4_max, A_iq, B_safe) & 4K BF16 eval | XL | yes | P4-01 | hw_quant/colab_quantize_qwen4_hvx.py, hw_quant/colab_eval_qwen4_hvx.py, hw_quant/ws1_run_harmony.py, hw_quant/out/ |
-| 12 | P4-03 | Active [hw-quant]: Harmony Quant v2 (40K permissive calib, EB-H, QEP, CD2+globalH) | XL | yes | P4-02 | hw_quant/v2_math.py, hw_quant/ws1_run_harmony_v2.py, hw_quant/out_v2/ |
+| 12 | P4-03 | Done: Harmony Quant v2 (W4_max_v2 KLD 0.06486 PASS, A_iq_v2 0.14100, 0-NC calib, 12/12 SHA) | XL | yes | P4-02 | hw_quant/v2_math.py, hw_quant/ws1_run_harmony_v2.py, hw_quant/out_v2/ |
 | 12 | P5-01 | Done: Live 40-bit v81 User-DMA (7.50 GiB) & FastRPC POLL_QOS probe | M | yes | P4-02 | probe/build_dma40_probe.sh, probe/dma40_qos_probe.idl, probe/dma40_qos_host.c, probe/dma40_qos_skel.c |
 | 13 | P5-02 | Done: Stage-4 zero-ABI-break q4_ipc.h & canonical W1_SIGN polarity spec | S | no | P5-01 | include/q4_ipc.h, docs/PACK_FORMAT_SPEC.md, docs/HEXAGON_V81_HMX_NOTES.md |
-| 13 | P5-07 | Harmony Quant v2 format verification, 4K BF16 gate & USB-C staging | M | no | P4-03 | hw_quant/out_v2/eval_report_v2.json, hw_quant/out_v2/SHA256SUMS.txt |
-| 14 | P5-03 | Verifying [verifier]: Stage-4 DSP engine (40b uDMA, NG-ISA-11/11b fixed 6e46d388, K=32 0 fallbacks) | XL | yes | P5-02 | dsp/dma_engine.c, dsp/q4_engine.c, dsp/q4_matmul.c, dsp/q4_dsp_main.c, dsp/asm/hvx_dequant_iq.S, dsp/build/ |
-| 14 | P5-05 | Done: Separate-tree O(n log n) 1x->8x scaling benchmark suite (23 curves, 7/7 core PASS, B6c O(n²) caught) | M | no | P5-02 | bench_scaling/ |
+| 13 | P5-07 | Done: Harmony v2 offline audit, USB-C staging & live SM8850 parity (APPROVED, held for v3) | M | no | P4-03 | hw_quant/out_v2/eval_report_v2.json, hw_quant/out_v2/SHA256SUMS.txt |
+| 14 | P5-03 | Done: Stage-4 DSP engine C1 (40b uDMA, NG-ISA-11/11b fixed 6e46d388, K=32 0 fallbacks) | XL | yes | P5-02 | dsp/dma_engine.c, dsp/q4_engine.c, dsp/q4_matmul.c, dsp/q4_dsp_main.c, dsp/asm/hvx_dequant_iq.S, dsp/build/ |
+| 14 | P5-05 | Done: Separate-tree O(n log n) 1x->8x scaling suite (17 PASS, B6c 8.23x, B7c 3.85x, 0 O(n²)) | M | no | P5-02 | bench_scaling/ |
 | 14 | P5-08 | Done: Sybil inference-optimisation-skill audit (MIT, 40/40 PRs/issues, CCC & ceiling spec) | S | no | P5-02 | docs/research/SYBIL_INFERENCE_OPT_SKILL_2026.md |
 | 14 | P5-09 | Done: Sybil qwen4-35b-a3b-3090-usb clean-room case study (MIT, 85 exps) & Harmony map | S | no | P5-02 | docs/research/SYBIL_QWEN4_3090_USB_2026.md |
-| 15 | P5-04 | Verifying [verifier]: Stage-4 Host runtime (dma40, POLL_QOS, SlackTier, MoE-CORE, DALI, B6/B8/B11, mtp-window) | XL | yes | P5-03 | src/expert_cache.c, src/fastrpc_bridge.c, src/cli_main.c, src/sampler.c, src/spec_decode.c, src/prefix_cache.c, src/http_server.c, src/test_host_unit.c, src/build/ |
-| 15 | P5-06 | Active [dsp-kernels]: Stage-4b Sybil CCC DSP arms (Arm 1 hc, Arm 2 gdn+QSA heap, Arm 3 dense uDMA) | XL | yes | P5-03 | dsp/deltanet_hmx.c, dsp/qsa_attn.c, dsp/moe_fused.c, dsp/asm/hmx_gemm_v81.S, dsp/spec_draft.c |
+| 15 | P5-04 | Done: Stage-4 Host runtime (8552a24a, 197/197 PASS, B6c streaming SHA, mtp-window, dma_buf_mb) | XL | yes | P5-03 | src/expert_cache.c, src/fastrpc_bridge.c, src/cli_main.c, src/sampler.c, src/spec_decode.c, src/prefix_cache.c, src/http_server.c, src/test_host_unit.c, src/build/ |
+| 15 | P5-06 | Done: Stage-4b Sybil CCC arms (arm4_dense_bw 9.86 zm WINNER, arm5 INT8 HMX 2.60x prefill) | XL | yes | P5-03 | dsp/deltanet_hmx.c, dsp/qsa_attn.c, dsp/moe_fused.c, dsp/asm/hmx_gemm_v81.S, dsp/spec_draft.c |
 | 15 | P5-10 | Done: Install patched MIT inference-optimisation skill (18 files, 7 PR fixes + SM8850 ceilings) | S | no | P5-08 | .agents/skills/inference-optimisation/ |
-| 16 | P6-01 | Live SM8850 Stage-4 parity, rollback, NOP-perturb & dma40 ABBA/CCC benchmark | L | yes | P5-04, P5-05, P5-09, P5-10 | tests/results/stage4_abba.json, tests/results/stage4_parity.log, docs/SCORECARD.md |
-| 17 | P6-02 | Four-preset E2E audit, Termux SSE server & live mobile Web UI screenshot | M | no | P6-01 | tests/verify_presets_and_server.py, tests/results/preset_matrix.log, tests/results/webui_mobile.png |
-| 18 | P6-03 | Public MidhatN/Qwen4-35B-A3B-HexagonV81 Apache-2.0 HF release & hygiene gate | M | no | P5-07, P6-02 | docs/hf_release/README.md, docs/hf_release/SHA256SUMS.txt |
+| 16 | P5-11 | Done: Publish scrubbed public GitHub repo midhatn/harmony-hexagon-v81 (69aab697, 0 leaks) | M | no | P5-10 | README.md, BUGS_AND_SILICON_ERRATA.md |
+| 16 | P6-01 | Done: Live SM8850 Stage-4/4b CCC, 9.5G high-RAM, needle_1780, trio & BENCHMARK_REPORT | L | yes | P5-04, P5-05, P5-09, P5-10 | tests/BENCHMARK_REPORT.md, tests/results/stage4_abba.json, tests/results/stage4_parity.log, docs/SCORECARD.md |
+| 17 | P6-02 | Done: Four-preset audit, Termux check, live :8080 SSE & mobile Web UI screenshot | M | no | P6-01 | tests/verify_presets_and_server.py, tests/results/preset_matrix.log, tests/results/webui_mobile.png |
+| 17 | P6-04 | Done: Harmony v3 (arm6/7/8 5.05x FNT-i8, host v3.2, V3_{bal,iq,max} A100 + live 4.93-5.1 t/s) | XL | yes | P5-06, P6-01 | hw_quant/v3/, src/tier2_gpu_cl.c, docs/research/TQLLM_TQT_FNT_ASSESSMENT_2026.md, docs/research/TRI_ENGINE_QUANT_V3_DEC2026.md, docs/research/SM8850_TRI_ENGINE_ASM_DEC2026.md, docs/research/BEYOND_DDR_DECODING_DEC2026.md |
+| 18 | P6-03 | Waiting: Public MidhatN/Qwen4-35B-A3B-HexagonV81 HF release & GitHub refresh (HELD for v3) | M | no | P5-07, P5-11, P6-02, P6-04 | docs/hf_release/README.md, docs/hf_release/SHA256SUMS.txt |
 
 ## Module sub-DAGs
 
@@ -152,8 +156,8 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 | P4-02 | stage-verify-v1 | Done: Verify W4_max (cos=0.999896) & A_iq (cos=0.9950) live; catch W1_SIGN | eval-v1-4k-bf16 | hw_quant/out/ |
 | P4-03 | calib-corpus-40k | Done: Assemble zero-NC permissive 40,960-tok 16-language calib corpus | none | hw_quant/v2_math.py |
 | P4-03 | pilot-3layer-ablation | Done: Run 3-layer pilot (keep EB-H, QEP, CD2+globalH; drop MagR & B_safe) | calib-corpus-40k | hw_quant/v2_math.py, hw_quant/ws1_run_harmony_v2.py |
-| P4-03 | stream-40l-v2 | Active [hw-quant]: Stream 40L W4_max_v2 & A_iq_v2 experts on workstation (10/80 .q4exp) | pilot-3layer-ablation | hw_quant/ws1_run_harmony_v2.py, hw_quant/out_v2/ |
-| P4-03 | assemble-eval-v2 | Assemble W4_max_v2 & A_iq_v2 .q4rm packs and run 4,096-tok BF16 eval | stream-40l-v2 | hw_quant/out_v2/ |
+| P4-03 | stream-40l-v2 | Done: Stream 40L W4_max_v2 & A_iq_v2 on dual-V100 (cusolver+LINALG_LOCK, 91.8m) | pilot-3layer-ablation | hw_quant/ws1_run_harmony_v2.py, hw_quant/out_v2/ |
+| P4-03 | assemble-eval-v2 | Done: Assemble, 4K BF16 eval (0.06486 / 0.14100), 3-way verify & clean workstation | stream-40l-v2 | hw_quant/out_v2/ |
 | P5-01 | dma40-probe-build | Done: Build 40-bit FASTRPC_MAP_FD_EXTENDED & desc_type=10 probe | none | probe/build_dma40_probe.sh, probe/dma40_qos_probe.idl, probe/dma40_qos_host.c, probe/dma40_qos_skel.c |
 | P5-01 | va40-75g-verify | Done: Verify 15x512M=7.50 GiB 40b VA & mixed 2.0G 32b + 5.5G 40b | dma40-probe-build | probe/dma40_qos_host.c |
 | P5-01 | bw-qos-sweep | Done: Measure 62.46 GB/s type-10 uDMA & POLL_QOS 1000 µs (56.0 µs, -40%) | va40-75g-verify | probe/dma40_qos_skel.c |
@@ -165,22 +169,24 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 | P5-03 | layer-range-canon | Done: Wire half-open LAYER_RANGE, W1_SIGN pol=1, B3/B4 & canon y_routed | udma-type10-dsp, fused-tile32-asm | dsp/q4_engine.c |
 | P5-03 | dsp-static-sim-pass | Done: Build 833db490 .so; pass check_asm 222 funcs, 0 spills, 6/6 release:at | layer-range-canon | dsp/build/ |
 | P5-03 | fix-tile32-0x73000001 | Done: Fix NG-ISA-11/11b across 6 .S kernels, add kernel_id=10 & K=32 0 fallbacks | dsp-static-sim-pass | dsp/asm/hvx_dequant_iq.S, dsp/q4_matmul.c, dsp/build/ |
-| P5-03 | dsp-live-verify | Verifying [verifier]: Run kernel_id=10 & W4_max/A_iq/IQ3_XXS live with 6e46d388 | fix-tile32-0x73000001 | dsp/build/ |
+| P5-03 | dsp-live-verify | Done: Live SM8850 C1 PASS (kernel_id=10 rc=0, cos=0.9999763, 6/6 Paris, rb=0) | fix-tile32-0x73000001 | dsp/build/ |
 | P5-04 | ecache-reserve-dali | Done: Add per-class T1 reserve (ENOSPC), MoE-CORE weighting & DALI skip | none | src/expert_cache.c |
 | P5-04 | bridge-dma40-qos | Done: Wire --tier2-mode dma40, POLL_QOS, SlackTier [0,1)+[1,8) & -v prof | ecache-reserve-dali | src/fastrpc_bridge.c |
-| P5-04 | cli-spec-prefix | Done: Fix non-zero exit codes, HeteroSpec, B6 stop clamp, B8 & B11 PRNG | bridge-dma40-qos | src/cli_main.c, src/sampler.c, src/spec_decode.c, src/prefix_cache.c, src/http_server.c |
-| P5-04 | host-relink-186 | Done: Relink vs #142 e803f9e2; pass 186/186 unit, cos=1.0 & slice byte-exact | cli-spec-prefix | src/test_host_unit.c, src/build/ |
-| P5-04 | host-live-verify | Verifying [verifier]: Push q4-npu (de696b99) & validate live SM8850 flags | host-relink-186 | src/build/ |
+| P5-04 | cli-spec-prefix | Done: Non-zero exits, HeteroSpec, B6/B8/B11, mtp-window 4096 & B6c streaming SHA | bridge-dma40-qos | src/cli_main.c, src/sampler.c, src/spec_decode.c, src/prefix_cache.c, src/http_server.c |
+| P5-04 | host-relink-186 | Done: Build 8552a24a (-MMD -MP, dma_buf_mb); pass 197/197 unit & slice byte-exact | cli-spec-prefix | src/test_host_unit.c, src/build/ |
+| P5-04 | host-live-verify | Done: Live SM8850 6/6 Paris, 0 watchdogs, 0.00% CCC drift & ccc_gate 18/18 PASS | host-relink-186 | src/build/ |
 | P5-05 | scaling-scaffold | Done: Create standalone bench_scaling/ runner, --wrap heap profiler & 9-trial timer | none | bench_scaling/ |
 | P5-05 | scaling-tok-engram | Done: Benchmark BPE tok (8.21x), Engram hash+dedup (8.10/8.38x) & prefix (B6c 53.19x bug) | scaling-scaffold | bench_scaling/ |
 | P5-05 | scaling-cache-kv | Done: Benchmark SLRU cache (7.94x), 1M KV spill (8.45/8.10x) & 1M QSA top-k (8.23x) | scaling-scaffold | bench_scaling/ |
 | P5-05 | scaling-fwht-gate | Done: Benchmark FWHT-64/TILE32 (8.04–8.13x) & emit results.json + SCALING_REPORT.md | scaling-tok-engram, scaling-cache-kv | bench_scaling/ |
-| P5-06 | snapshot-c1-arm1-hc | Active [dsp-kernels]: Preserve C1 (6e46d388) & build Arm 1 hc (8T expf, ng_x=4, 8T q8 quant) | none | dsp/asm/hmx_gemm_v81.S |
-| P5-06 | arm2-gdn-qsa-heap | Build Arm 2: HVX 1-pass GDN S update (s_tile) & QSA B7c K=513 min-heap | snapshot-c1-arm1-hc | dsp/deltanet_hmx.c, dsp/qsa_attn.c |
-| P5-06 | arm3-dense-udma | Build Arm 3: uDMA srcbypass=1 VTCM ping-pong for dense projs & lm_head | arm2-gdn-qsa-heap | dsp/moe_fused.c |
-| P5-06 | future-dmtp-zmlx | Waiting: Future Stage-4c ideas (WY Deep-HMX GDN, ZMLX, 516B LUT, DMTP) | arm3-dense-udma | dsp/spec_draft.c |
-| P5-07 | verify-v2-headers | Verify W4_max_v2 & A_iq_v2 container integrity & KLD gate vs BF16 | none | hw_quant/out_v2/eval_report_v2.json |
-| P5-07 | stage-v2-usbc | Transfer v2 packs to NX809J over USB-C & record SHA256SUMS.txt | verify-v2-headers | hw_quant/out_v2/SHA256SUMS.txt |
+| P5-06 | snapshot-c1-arm1-hc | Done: Arm1_hc (1bfa161f) CCC ACCEPT: 1.98 w (+13.8%), 3.48 zm, hc -45.1% | none | dsp/asm/hmx_gemm_v81.S |
+| P5-06 | arm2-gdn-qsa-heap | Done: Arm2_gdn (1041f990) WINNER: 2.19 w, 4.08 zm (3.07x v1), gdn -32.1%, B7c 3.85x | snapshot-c1-arm1-hc | dsp/deltanet_hmx.c, dsp/qsa_attn.c |
+| P5-06 | arm3-dense-udma | Done: Arm3_udma (4fe3b2f6) CCC REJECT -> NG-PERF-UDMA-SMALL (read -5.7%, hc +202ms) | arm2-gdn-qsa-heap | dsp/moe_fused.c |
+| P5-06 | arm3b-barrier-tile-udma | Done: Build arm3b_udma4m, arm3c_pool (0 futex) & arm3b_opt (209 pcyc/r, 235 fn) | arm3-dense-udma | dsp/moe_fused.c |
+| P5-06 | arm3b-live-ccc | Done: arm3b_opt ACCEPT (8.39-9.04 zm, lm_head 58.9 GB/s) & arm4 ACCEPT (9.86 zm) | arm3b-barrier-tile-udma | dsp/moe_fused.c |
+| P5-06 | future-dmtp-zmlx | Done: Build & verify arm5 INT8 Deep-HMX (k11=6.28, pp=128 2.60x to 4.4 t/s) | arm3b-live-ccc | dsp/spec_draft.c |
+| P5-07 | verify-v2-headers | Done: Independent audit 12/12 SHA-256 (38.9 GB), q4_format_verifier & 0 leaks | none | hw_quant/out_v2/eval_report_v2.json |
+| P5-07 | stage-v2-usbc | Done: Push & verify W4_max_v2 (cos=0.99908, 5/5 Paris) & A_iq_v2 live on SM8850 | verify-v2-headers | hw_quant/out_v2/SHA256SUMS.txt |
 | P5-08 | sybil-skill-repo | Done: Inspect MIT LICENSE, SKILL.md, references/ & scripts/ (17/17 files) | none | docs/research/SYBIL_INFERENCE_OPT_SKILL_2026.md |
 | P5-08 | sybil-prs-issues | Done: Paginate & read 34/34 PRs, 6/6 issues & 7 comments (7 surgical fixes) | sybil-skill-repo | docs/research/SYBIL_INFERENCE_OPT_SKILL_2026.md |
 | P5-08 | harmony-ccc-ceiling-spec | Done: Emit SM8850 CCC protocol, ceiling.py formula & 18-line swarm rule | sybil-prs-issues | docs/research/SYBIL_INFERENCE_OPT_SKILL_2026.md |
@@ -189,16 +195,25 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 | P5-09 | usb3090-harmony-map | Done: Map 17 findings onto SM8850 (5 ADOPT, 5 CCC, 5 DONE, 2 SKIP) | usb3090-hillclimb-log | docs/research/SYBIL_QWEN4_3090_USB_2026.md |
 | P5-10 | mirror-mit-skill | Done: Mirror MIT skill (18 files, LF) & apply all 7 PR fixes into workspace | none | .agents/skills/inference-optimisation/ |
 | P5-10 | smoke-ceiling-bench | Done: Smoke-test ceiling.py on SM8850 w4max/aiq/b390 & py_compile bench/aa.py | mirror-mit-skill | .agents/skills/inference-optimisation/ |
-| P6-01 | live-parity-gate | Run live tok1/seq4 parity, rollback_exact=true & --nop-perturb-check | none | tests/results/stage4_parity.log |
-| P6-01 | live-abba-dma40 | Run idle-HW ABBA: dma40 vs hybrid-cpu vs copy (W4_max, A_iq, IQ3_XXS) | live-parity-gate | tests/results/stage4_abba.json |
-| P6-01 | ctx-needle-sweep | Run ctx 128..4096 prefill, needle COBALT-FALCON-7492 & T2 RAM sweep | live-abba-dma40 | tests/results/stage4_abba.json |
-| P6-01 | scorecard-sync | Record measured Stage-4 ABBA numbers & 5-layer safety check in SCORECARD | ctx-needle-sweep | docs/SCORECARD.md |
-| P6-02 | preset-matrix-e2e | Run 4 official presets (off/mtp/dflash2/auto, think off/low/high/xhigh) | none | tests/verify_presets_and_server.py, tests/results/preset_matrix.log |
-| P6-02 | termux-sse-audit | Verify Termux launcher & http://127.0.0.1:8080 streaming SSE endpoints | preset-matrix-e2e | tests/results/preset_matrix.log |
-| P6-02 | webui-screenshot | Capture & inspect live mobile Web UI screenshot on NX809J | termux-sse-audit | tests/results/webui_mobile.png |
-| P6-03 | hf-card-sync | Sync final eval_report.json, live ABBA tok/s & checksums into README.md | none | docs/hf_release/README.md, docs/hf_release/SHA256SUMS.txt |
-| P6-03 | hygiene-license-gate | Run zero-leak hygiene scanner (0 local paths/IPs/prose) & Apache-2.0 check | hf-card-sync | docs/hf_release/README.md |
-| P6-03 | hf-repo-upload | Publish verified packs & docs to MidhatN/Qwen4-35B-A3B-HexagonV81 | hygiene-license-gate | docs/hf_release/SHA256SUMS.txt |
+| P5-11 | gh-stage-errata-docs | Done: Stage 235 scrubbed files + author flagship README & BUGS_AND_SILICON_ERRATA | none | README.md, BUGS_AND_SILICON_ERRATA.md |
+| P5-11 | gh-dual-pii-push | Done: Pass dual independent PII scans (0 leaks) & publish 69aab697 to GitHub | gh-stage-errata-docs | README.md |
+| P6-01 | live-parity-gate | Done: Live C1 + 4-arm CCC parity (cos=0.9999763, rb=0, nop bit_exact, 4/4 k10) | none | tests/results/stage4_parity.log |
+| P6-01 | live-abba-dma40 | Done: Full CCC ladder (arm4 9.86 zm, trio REJECT -23%, 12.50x .S vs --ref-c) | live-parity-gate | tests/results/stage4_abba.json |
+| P6-01 | ctx-needle-sweep | Done: pp=128/512, needle_1780 COBALT-FALCON-7492 PASS, 1M KV & 9.5G (3.91 w) | live-abba-dma40 | tests/results/stage4_abba.json |
+| P6-01 | scorecard-sync | Done: Publish tests/BENCHMARK_REPORT.md (PRIVACY_HITS=0, ADB lock released) | ctx-needle-sweep | tests/BENCHMARK_REPORT.md, docs/SCORECARD.md |
+| P6-02 | preset-matrix-e2e | Done: three_boxes & deltanet PASS; c11_ring_buffer 134L strict C11 (trunc@1024) | none | tests/verify_presets_and_server.py, tests/results/preset_matrix.log |
+| P6-02 | termux-sse-audit | Done: Live :8080 SSE check-server PASS (broken_utf8=0, Tandem idle->turbo) | preset-matrix-e2e | tests/results/preset_matrix.log |
+| P6-02 | webui-screenshot | Done: Capture redmagic11_live_ui.png on NX809J & release ADB lock | termux-sse-audit | tests/results/webui_mobile.png |
+| P6-04 | v3-research-wave | Done: 4 May-Dec 2026 surveys (tqllm FNT, tri-engine quant/ASM, beyond-DDR) | none | docs/research/TQLLM_TQT_FNT_ASSESSMENT_2026.md, docs/research/TRI_ENGINE_QUANT_V3_DEC2026.md, docs/research/SM8850_TRI_ENGINE_ASM_DEC2026.md, docs/research/BEYOND_DDR_DECODING_DEC2026.md |
+| P6-04 | v3-host-ngram-mtp7 | Done: Host v3 8eb2e8fe (227/227 PASS, rollback fix, K=64, --spec ngram, d1..d7) | v3-research-wave | src/tier2_gpu_cl.c |
+| P6-04 | v3-fnt-i8-pilot | Done: Prepare Colab FNT-i8 pilot & 40L encoder (0 ULP, 5 MPY int8 ties FP16) | v3-research-wave | hw_quant/v3/ |
+| P6-04 | v3-arm6-roofline | Done: arm6_roofline 3ab87a28 (hc 4.93x, lm_head 60.7 GB/s, zm 11.98, seq10 fix) | v3-host-ngram-mtp7, v3-fnt-i8-pilot | hw_quant/v3/ |
+| P6-04 | v3-a100-packs-eval | Done: Encode & eval V3_{bal_11g,iq_13g,max_17g} on A100 (KLD 0.05445 / 0.11105) | v3-arm6-roofline | hw_quant/v3/ |
+| P6-04 | v3-arm7-arm8-host32 | Done: arm7 -> arm8_fnti8_fast 766c15fa (5.05x FNT-i8) + host v3.2 e8a528b6 | v3-a100-packs-eval | src/tier2_gpu_cl.c |
+| P6-04 | v3-live-showdown | Done: Live V3_bal_11g 4.93-5.1 t/s, tri-engine 0.99997, edit UFS -72.5% (#241) | v3-arm7-arm8-host32 | hw_quant/v3/ |
+| P6-03 | hf-card-sync | Waiting: Sync final v3 eval_report, live CCC tok/s & checksums into README.md | none | docs/hf_release/README.md, docs/hf_release/SHA256SUMS.txt |
+| P6-03 | hygiene-license-gate | Waiting: Run dual zero-leak privacy scan & Apache-2.0 verification | hf-card-sync | docs/hf_release/README.md |
+| P6-03 | hf-repo-upload | Waiting: Publish packs to MidhatN/Qwen4-35B-A3B-HexagonV81 & refresh GitHub | hygiene-license-gate | docs/hf_release/SHA256SUMS.txt |
 
 ## Completion log
 
@@ -297,6 +312,14 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 - Caught `W1_SIGN` polarity mismatch during verification (resolved canonically in `P5-02`).
 - `1x -> 8x` scaling: N/A (offline GPU quantization).
 
+### P4-03 — 2026-12-08T16:46Z
+- Completed **Harmony Quant v2** (`0` ABI break, `TILE32`, `bias=+7`, `1M` ctx, `STRICTLY_PERMISSIVE_NO_NC` 32K train + 4K val corpus across 16 langs / 11 scripts with `0` shared 16-grams vs eval, `32K`-tok `kv_v_center.f32`, Gram-calibrated Dec-7 `blk.40` MTP, `v1 hw_quant/out/` 100% immutable [`30` files], `#185`).
+- Apples-to-apples true-BF16 eval (`4,096` tok, exact BF16 Engram, `5/5` domains improved KLD on BOTH profiles):
+  - **`W4_max_v2`** (`21.23 GB`, `ce50b6f6...`): **PASS** **`KLD=0.06486`** (`−4.3%` vs v1 `0.06774`, `<` published `IQ4_XS 0.065`), **PPL `8.0711` (`+1.07%` vs `7.9848`, Δln cut `−47.5%`)**, Top-1 `89.67%`, **Top-5 `99.51%`**, sure-flip `0.49%` (`7/1437`), `multilingual 0.09750 (−13.1%)`, `DFlash2 AL(GT)=1.714 (100.0%) / AL(gr)=2.000 (100.0%)`.
+  - **`A_iq_v2`** (`16.79 GB`, `8b085649...`, `max_exp 1,632 KiB`): **`KLD=0.14100`** (`−11.8%` vs v1 `0.15994`, beats QNN `0.189`/IQ2_S `0.171`; honestly labeled **`FAIL > 0.12`**), **PPL `8.2760` (`+3.58%`, Δln cut `−45.3%`)**, Top-1 `85.67%`, sure-flip `1.18%` (`17/1437`), `DFlash2 KLD=0.1333 (−12.4%)`.
+- **3-way + independent offline verification PASS (`#185`/`#186`):** `validate_q4_container.exe` (17/17 `_Static_assert`), `tests/q4_format_verifier.py` (`RC=0`), C11 `hvx_quant_ref.h` `112`-tile spot-check (`u32_diff=0`), **`12/12` full-file SHA-256 (`38.9 GB`, `0` mismatches)**, `hf_stage_v2/` verbatim Apache-2.0 `LICENSE` & **`0` real privacy leaks**. Caught/fixed dual-GPU PyTorch MAGMA race at `L05` via `cusolver` + `LINALG_LOCK` (`NG-QUANT-07`, `91.8 min`); workstation cleaned (`0%` GPU, tmp & `lan_token_v2.txt` removed).
+- `1x -> 8x` scaling: N/A (offline GPU quantization).
+
 ### P5-01 — 2026-12-08T13:35Z
 - Executed live `dma40_qos_probe` on SM8850 (`30.0 °C`, `MemAvail=9.20 GiB`, `#127`, `#129`, `#132`, `RC=0`).
 - Verified **`15×512 MiB = 7.50 GiB`** simultaneous 40-bit VA (`0x0100000000..0x02c0000000`, `sid=13`, mixed `2.0G 32b + 5.5G 40b`), **`62.46 GB/s`** sustained `desc_type=10` `srcbypass=1 dmlink-chain` (`32b ctrl 71.39 GB/s`), `225.7 µs` `512M` dynamic map/unmap (`26×` faster than 32-bit `5,941 µs`), `2×` concurrent Unsigned PD (`&_session=1`), and **`RPC_POLL_QOS(1000 µs)` `93.7 -> 56.0 µs` (`-40%` RTT; `10000 µs` rejected `0xe` -> `NG-HW-16`)**.
@@ -309,11 +332,24 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 - Pre-checked `dsp/q4_dsp_main.c:932-933` reserved field rename and verified `0` warnings under `-std=c11 -Wall -Wextra -Werror -pedantic` (`ARM64_LP64_C11_PASS`, `HEXAGON_V81_ILP32_C11_PASS`).
 - `1x -> 8x` scaling: N/A (header ABI & spec).
 
-### P5-05 — 2026-12-08T15:05Z
-- Built and executed standalone `bench_scaling/` (`-O3 -std=c11`, `0` warnings, GNU ld `--wrap` heap profiler, 9-trial mirrored interleaved median on idle Ryzen 9 7940HS `loadavg 0.09`, linking real unmodified Harmony C11 code + real `tokenizer.q4t`, `expert_freq_40x256.q4p`, `W4_max.q4rm`, `tok1_final_hidden.f32`, `#155`).
-- Executed `23` scaling curves (`1x -> 2x -> 4x -> 8x`): **`15 PASS`** (`<=9.0×`), **`2 WARN_EXTRANEOUS`** (`<=10.5×`), **`6 FAIL`** (`>10.5×`). **All 7 core operating curves PASS `<= 8.45×` work & `<= 8.00×` mem/alloc** (`B1a` `8.21×`, `B2a/b/c` `8.10/8.38/2.13×`, `B3a/b/c` `7.94/2.85/1.49×`, `B4a/b` `8.45/8.10×`, `B5a/b/c` `8.06/8.04/8.13×`, `B6a/b` `8.00/7.07×`, `B7b` `8.23×` up to `1,048,576` ctx).
-- Caught **1 genuine `O(M·n)` / `O(n²)` bug**: `B6c_prefix_load_growM_miss` (`53.19×`, `p=1.91`) in `src/prefix_cache.c:458-463` (re-hashing from `0` per candidate length; ~10-line streaming SHA-256 fix reduces to `O(n)` `~8.0×`), plus `B7c` (`9.59×`) 1M-ctx QSA `qsort` -> `K=513` min-heap opportunity. Confirmed remaining 5 `FAIL`s are L1/L2/L3 cache-hierarchy cliffs with exact `O(n)`/`O(n log n)` probe/allocation counts (`1.50` probes/row on `B2b2`/`B2b3`, `allocB=8.01×` on `B7a`).
-- `1x -> 8x` scaling: `7/7` core subsystems `PASS <= 8.45×` (`bench_scaling/results.json`, `bench_scaling/SCALING_REPORT.md`).
+### P5-03 — 2026-12-08T15:43Z
+- Delivered Stage-4 Hexagon v81 DSP engine `C1` (`libq4_dsp_skel.so` `328,632 B`, `6e46d388...`, `0 DT_NEEDED`, `223/223` ELF funcs PASS `check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 16384`, `0` inner spills, `6/6` `release:at` barriers, `#142`/`#160`/`#162`/`#172`).
+- Caught, reproduced bit-for-bit on `v79`/`v81`, and fixed **`NG-ISA-11`** (`vror`/dual-accum `vadd.qf32` on `0x400000e9` -> `0x76800001` / `0x73000001`) across all 6 `.S` kernels + **`NG-ISA-11b`** (`vmpy(v.hf,1.0h)` FTZ subnormals -> `0.0` ULP Sterbenz decode across all `63,488/63,488` finite FP16 values); added `NG-ISA-11` static detector in `tests/check_asm.py` (`12/12` PASS, caught `6/6` in `#142`) and on-device `kernel_id=10` self-test (**`rc=0 chk=0` on 4/4 live arms**, `#175`).
+- Wired 40-bit `desc_type=10` uDMA (`7,142 MiB` live), canonical ascending-`expert_id` `y_routed` FP32 sum order, half-open `LAYER_RANGE`, `W1_SIGN` `pol=1`, and direct `BF16/F16/F32` slice transpose (`K=32` `scalar_fallbacks` `10,240 -> 0`).
+- Live SM8850 `W4_max dma40` parity PASS: **`cos=0.999976318`** (`5/5` exact top-5, `rollback_exact=true (0)`, `--nop-perturb-check bit_exact=true`, `6/6` live `"Paris"` E2E, `1.79 t/s` write / `2.87 t/s` zm = `3.53×` faster than `IQ3_XXS`).
+- `1x -> 8x` scaling: verified via `P5-05` (`#171`, `B5a/b/c` `<= 8.13×`, `B7b` `7.97×`, `B7c` `3.85×`).
+
+### P5-04 — 2026-12-08T15:43Z
+- Delivered Stage-4 ARM64 host runtime (`q4-npu` `350,200 B`, `8552a24a...`, `0` warnings across all 4 binaries, **`197/197` unit tests PASS**, `#144`/`#164`/`#165`/`#172`).
+- Landed per-size-class Tier-1 pin reserve (`ENOSPC`, `2,641` warm experts, `0` `rc=-8`), `--tier2-mode dma40` (`7,142.2 MB` DMA-BUF), `RPC_POLL_QOS(1000 µs)`, `SlackTier` half-open `LAYER_RANGE`, `MoE-CORE` profile weighting, `DALI` skip, `HeteroSpec`, `B6`/`B8`/`B11`, non-zero CLI exit codes, `--mtp-window 4096` (`R=4` aligned), `--diag-noplewait`, unified `dma_buf_mb` (`T1+T2`) telemetry, strict `-MMD -MP` header deps, and `#164` ascending streaming SHA-256 fix for `B6c`.
+- Verified live on SM8850 (`#172`/`#175`: `6/6` `"Paris"`, `0` watchdogs, `0.00%` CCC drift, `tests/ccc_gate.py` `18/18 PASS` + `3/3` preset integration).
+- `1x -> 8x` scaling: verified via `P5-05` (`#171`, **`B6c` `53.19× -> 8.23×` PASS**).
+
+### P5-05 — 2026-12-08T15:43Z
+- Built and executed standalone `bench_scaling/` (`-O3 -std=c11`, `0` warnings, GNU ld `--wrap` heap profiler, 9-trial mirrored interleaved median on idle Ryzen 9 7940HS `loadavg 0.04`, linking real unmodified Harmony C11 code + real `tokenizer.q4t`, `expert_freq_40x256.q4p`, `W4_max.q4rm`, `#155`, re-run `#171`).
+- Initial `#155` run caught real `O(M·n)` / `O(n²)` bug `B6c_prefix_load_growM_miss` (`53.19×`, `p=1.91`) in `src/prefix_cache.c:458-463` + `B7c` `9.59×` QSA `qsort` (`2.00 MiB/tok` `malloc` @ 1M ctx).
+- Post-fix `#171` re-run verified **`17 PASS` (+2), `1 WARN_EXTRANEOUS` (`B3a` `9.48×`), `5` non-quadratic cache-hierarchy `FAIL`s — ZERO quadratic bugs remaining**: **`B6c` `53.19× -> 8.23×`** (`p=1.01`, `0.346 ms`, **`15.7×` faster**), **`B7b` `7.97×`** (`mem=1.00×`, `0 B` per-tok alloc @ 1M ctx), **`B7c` `9.59× -> 3.85×`** (`0.292 ms`, **`59.8×` faster**, `514/514` bit-exact), `B4d` `9.08× -> 8.19×`.
+- `1x -> 8x` scaling: `bench_scaling/results.json`, `bench_scaling/SCALING_REPORT.md` (`17 PASS`, `0` quadratic bugs).
 
 ### P5-08 — 2026-12-08T15:03Z
 - Completed full audit of `sybil-solutions/inference-optimisation-skill` (`fda968e`, MIT License, `17/17` files, `34/34` PRs, `6/6` issues, `7/7` comments) in `docs/research/SYBIL_INFERENCE_OPT_SKILL_2026.md` (`391` lines, `59 KB`, `59` canonical URLs, `40/40` PR/issue links, `0` hygiene hits, `#151`).
@@ -332,6 +368,45 @@ Current wave: Wave 5 (P5 Stage-4 High-Performance Engine & P4 Harmony Quant v2)
 - Applied all 7 PR fixes (`ceiling.py` atomic `#3/#4/#13/#31/#36` + SM8850 JSON configs, `bench.py` `#9/#11/#14/#16/#26/#28`, `aa.py` `#11`, `mem.sh` `#4/#14/#30` + Android DMA-BUF mode, `queue.sh` `#4/#5/#28`, `SKILL.md` `#11/#25/#28/#37`).
 - Smoke-tested PASS (`exit 0`): `py_compile`, `ceiling-sm8850-w4max.json` (`c1 4K: 21.9/31.8/35.9`), `ceiling-sm8850-aiq.json` (`29.8/42.5/47.3`), `ceiling-ornith-b390.json` (`c4=141.7` fixed from `567`), `degenerate("!"*64)==True`, `aa.analyse()` `margin=2.0%`.
 - `1x -> 8x` scaling: N/A (skill tooling).
+
+### P5-11 — 2026-12-08T15:55Z
+- Published initial scrubbed standalone public GitHub repository **`https://github.com/midhatn/harmony-hexagon-v81`** (commit `69aab697`, `235` files, `6.10 MiB`, Apache-2.0 root `LICENSE`/`NOTICE` + verbatim MIT inside `.agents/skills/inference-optimisation/`, `#167`/`#168`/`#173`/`#177`).
+- Authored flagship top-level `README.md` and `BUGS_AND_SILICON_ERRATA.md` (Sections A–D covering `NG-ISA-11/11b`, `NG-ISA-10`, Android 16 FastRPC/kernel rules, `C1–C13`, `D1–D10`, `#171` scaling re-run, `#172` live Stage-4 `C1`).
+- Pruned third-party downloaded scrape files & ad-hoc LAN/SSH helpers; passed **dual independent PII/IP/MAC/hardware-ID/secret audits with `0` leaks** (`user.email=35053211+midhatn@users.noreply.github.com`, `0` files `> 2 MiB`, `0` binaries).
+- `1x -> 8x` scaling: N/A (repository release).
+
+### P5-06 — 2026-12-08T19:32Z
+- Completed full Stage-4b cumulative Sybil CCC kernel ladder (`#169`, `#175`, `#181`, `#192`, `#194`, `#195`, `#197`, `#203`, `#211`, all `0 DT_NEEDED`, `0` spills, `0` `NG-ISA-11`):
+  - `Arm1_hc` (`1bfa161f`): **ACCEPT** (`1.98 w / 3.48 zm`, `hc -45.1%`). `Arm2_gdn` (`1041f990`): **ACCEPT** (`2.19 w / 4.08 zm`, `gdn -32.1%`). `Arm3_udma` (`4fe3b2f6`): **REJECT** (`NG-PERF-UDMA-SMALL`).
+  - `arm3b_opt` (`866f4821`): **ACCEPT** (`2.63–3.02 w / 8.39–9.04 zm`, `lm_head 4.79× = 58.9 GB/s` = `86.6%` of DMA40 roofline!).
+  - **`arm4_dense_bw` ★ (`d9fb953b`)**: **ACCEPT WINNER** (`3.15 w / 9.86 zm / 4.06 r`, `214 M pcyc/tok`, `3.62×` w / `7.41×` zm vs v1, `cos=0.9999802`, `5/5`, `rb=0`, fixed `K=3` MTP verify `4.96×`).
+  - `arm5_deephmx64c` (`c39937b6`): clean-room INT8 Deep-HMX (`U8×S8`, `SSR.XE2 = 1<<26`, `NG-ISA-12` fix), **`kernel_id=11` `rc=0 chk=6.28479` FIRST-TRY PASS**, **`pp=128` `2.60×` faster (`1.7 -> 4.4 tok/s`)**; `K=1` rejected (`-2.88%`) & `seq10 cos=0.98734` logged for `arm6_roofline`.
+- `1x -> 8x` scaling: verified via `P5-05` (`#171`, `B7c` `3.85×`).
+
+### P5-07 — 2026-12-08T19:32Z
+- Independently verified `12/12` full-file SHA-256 (`38.9 GB`, `0` mismatches), `q4_format_verifier.py` (`RC=0`), `v1` immutability, and `0` PII/NC leaks (`#186`); staged over USB-C and passed live SM8850 verification (`#195`, `#211`): `W4_max_v2` (`ce50b6f6`, `cos=0.99908`, `5/5` exact, `rb=0`, `5/5` `"Paris"`, `3.37 w / 9.55 zm` [`10.23` hyb], `mtp K=1` `96% acc / AL=1.92`, **`6.13×` `IQ3_XXS`**) & `A_iq_v2` (`8b085649`, `cos=0.99520`, `rb=0`, `2/2` `"Paris"`).
+- Technically **`APPROVED`** for HF upload; public release held pending Harmony v3 (`#204`).
+- `1x -> 8x` scaling: N/A (pack audit & staging).
+
+### P6-01 — 2026-12-08T19:32Z
+- Published complete independent real-hardware report `tests/BENCHMARK_REPORT.md` (`PRIVACY_HITS=0`, stock `2.112 GHz` freq/temp-normalized metrics, `#211`).
+- Verified `12.50×` real E2E `.S` vs `--ref-c` (`687.2` vs `8,592.6 ms`), `needle_1780` (`1,803` tok) **PASS** (`COBALT-FALCON-7492`, `Entry #409` in final `content`), `1M-ctx` lazy KV (`137.5 MiB`, `0` spill, bit-exact vs `32K`), `[T2] am kill-all` `9.5 GiB` high-RAM (`A_iq_v2` `5,681` exp = `62.2%` hit -> **`3.91 w / 5.57 r`**), and Adreno `840v2` OpenCL `trio` (`cos=0.9999768`, CCC **REJECT** `−23%` -> `NG-PERF-TRIO-K1`).
+- `1x -> 8x` scaling: `P5-05` `17 PASS`, `0` quadratic bugs (`#171`).
+
+### P6-02 — 2026-12-08T19:32Z
+- Verified presets (`three_boxes` PASS, `deltanet_engram` `4/4` PASS, `needle_1780` PASS; `c11_ring_buffer` `134` lines clean strict C11 under NDK r29 `-std=c11 -Wall -Wextra`, truncated at `max_tokens=1024` logged in §8), `termux_launch.sh` `sh -n` OK, live `:8080` SSE `check-server` **PASS** (`broken_utf8_chars=0`, `spec_accept_pct=100.0%`, Tandem `turbo->idle->turbo`), and captured live phone UI screenshot (`redmagic11_live_ui.png`, `#211`).
+- Cleaned device (`PROCS=0`, `0` `adb forward`s, `170G` free) and released sole ADB lock.
+- `1x -> 8x` scaling: N/A (E2E server/UI check).
+
+### P6-04 — 2026-12-09T01:17Z
+- Completed full **Harmony v3 (`FNT-i8` `Q4_LAYOUT_HVX_TRELLIS32` + `arm6/arm7/arm8` + `q4-npu` v3.2)** engineering push (`#200`, `#204`–`#210`, `#213`, `#216`–`#218`, `#236`–`#241`):
+  - **ABI (`#218`):** Added non-breaking `Q4_QT_FNT{4..8}_512=50..54`, `Q4_QT_HVX_FNTI8_{4..8}_512=55..59`, `Q4_LAYOUT_HVX_TRELLIS32=6` to `include/q4_format.h` (`ARM64_LP64_C11_PASS`, `HEXAGON_V81_ILP32_C11_PASS`, `0` struct delta).
+  - **A100-SXM4-80GB 40L Encoding & 4,096-tok True-BF16 Eval (exact BF16 Engram, `q4_format_verifier` PASS):**
+    - **`V3_max_17g` ★★★** (`20.361 GB`, `4.066 bpw`, `93680151...`): **PASS** **`KLD=0.05445`** (`−16.0%` vs `W4_max_v2 0.06486`, `−0.87 GB` smaller), `PPL=8.1227`, **`top1=90.58%`**, **`top5=99.61%`**, **`sure=0.21% (3/1437)`**, `code KLD=0.01139 (98.05%, 0/383)`, `math KLD=0.02512 (95.12%, 0/275)` (`dense=bf16` ablation `KLD=0.05243`).
+    - **`V3_iq_13g` ★★** (`16.339 GB`, `3.068 bpw`, `d48d653e...`): **PASS** **`KLD=0.11105`** (`−21.2%` vs `A_iq_v2 0.14100`, `−0.45 GB` smaller), `PPL=8.1640`, `top1=86.77%`, `top5=98.83%`, `sure=0.84% (12/1437; 0/801 code+gen+math)`.
+    - **`V3_bal_11g` ★** (`14.290 GB`, `2.559 bpw`, `1750174e...`): `KLD=0.17727` (`−40.5%` vs `B_safe 0.29768`, beats QNN `0.189`), `PPL=8.2822`, `sure=0.84% (12/1437)` (compact, honestly `>0.12`).
+  - **Live SM8850 Showdown (`arm8_fnti8_fast.so` `766c15fa` `282` funcs PASS + `q4-npu` v3.2 `e8a528b6`, `#241`):** Caught/fixed **`NG-HW-VTCM-SCALAR`** (`arm7` scalar `memuh` -> pure-HVX `Q4_FNT_OR_HIBITS_4STEPS`): **`moe_hit 704.8→139.5 ms (5.05×)`**, **`moe_miss 4,919→969 ms (5.08×)`**, **`hc 1,223→244.5 ms (5.00×)`**, **`lm_head 136.7 ms (61.4 GB/s)`**; `V3_bal_11g dma40 9.5G` (`85.5%` hit) **`4.93 w` (`2.33/GHz`, `428M pcyc`, `3.45×` vs `arm7` — new `pp4 tg16` record)**; `pp=128 c64` **`5.1 w (9.5 zm) / 4.7 r`** (first `>5 tok/s` decode!); edit `mtp1+ngram` **`4.5 w (AL=4.36, UFS −72.5%, byte-exact SHA=f03993e55a16 vs W4_max_v2)`**; tri-engine parity `0.999965–0.999975 (5/5, rb=0)`; NEON `2.24×`, Adreno OpenCL `2.49×`; live `:8080` dynamic `/v1/models` `check-server RC=0`. Promoted to default; ADB lock released (`43%` batt, `157G` free).
+- `1x -> 8x` scaling: verified via `P5-05` (`17 PASS`, `0` quadratic bugs, `#171`).
 
 ## Pipelined Cross-Review (Off-DAG)
 

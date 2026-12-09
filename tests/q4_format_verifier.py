@@ -80,6 +80,7 @@ Q4_LAYOUT_HMX_CROTON = 2
 Q4_LAYOUT_ROW_MAJOR = 3
 Q4_LAYOUT_HVX_SWIZZLED = 4
 Q4_LAYOUT_HVX_TILE32 = 5
+Q4_LAYOUT_HVX_TRELLIS32 = 6
 
 Q4_FWHT_SEED_CANONICAL = 0x5134524D
 Q4_FWHT_SIGN_LO = 0x9D36C6A3596AC534
@@ -101,6 +102,8 @@ Q4_QT_NAMES: Dict[int, str] = {
     27: "IQ4_NL", 28: "IQ4_XS",
     40: "HVX_Q8_G64", 41: "HVX_W6_G64", 42: "HVX_W4_G64", 43: "HVX_W3_G64", 44: "HVX_W2_G64",
     45: "HVX_W4_G32", 46: "HVX_W4_G128", 47: "HVX_W2_TERNARY_G64", 48: "HVX_FP8_E4M3", 49: "HVX_W1_SIGN",
+    50: "FNT4_512", 51: "FNT5_512", 52: "FNT6_512", 53: "FNT7_512", 54: "FNT8_512",
+    55: "HVX_FNTI8_4_512", 56: "HVX_FNTI8_5_512", 57: "HVX_FNTI8_6_512", 58: "HVX_FNTI8_7_512", 59: "HVX_FNTI8_8_512",
     0xFFFF: "NONE",
 }
 
@@ -114,6 +117,8 @@ Q4_QT_BLOCK_INFO: Dict[str, Tuple[int, int]] = {
     "HVX_Q8_G64": (64, 66), "HVX_W6_G64": (64, 50), "HVX_W4_G64": (64, 34),
     "HVX_W3_G64": (64, 26), "HVX_W2_G64": (64, 18), "HVX_W2_TERNARY_G64": (64, 18),
     "HVX_W4_G32": (32, 18), "HVX_W4_G128": (128, 66), "HVX_FP8_E4M3": (1, 1), "HVX_W1_SIGN": (64, 8),
+    "FNT4_512": (512, 130), "FNT5_512": (512, 162), "FNT6_512": (512, 194), "FNT7_512": (512, 226), "FNT8_512": (512, 258),
+    "HVX_FNTI8_4_512": (512, 130), "HVX_FNTI8_5_512": (512, 162), "HVX_FNTI8_6_512": (512, 194), "HVX_FNTI8_7_512": (512, 226), "HVX_FNTI8_8_512": (512, 258),
 }
 
 # Mapping Q4_TID_* -> GGUF suffix (with {L} substituted for layer_id)
@@ -795,7 +800,7 @@ def verify_q4rm(
                 # 1. Sample dense tensors covering every quant type
                 for td in tdescs:
                     qname = Q4_QT_NAMES.get(int(td.qtype), f"QT_{td.qtype}")
-                    if qname.startswith("HVX_"):
+                    if qname.startswith(("HVX_", "FNT")):
                         # Audit FP16 scale plane for subnormals (Diamond v3 gate)
                         if td.layout_mode == Q4_LAYOUT_HVX_PLANAR and td.plane_size[0] > 0:
                             f.seek(td.file_offset + td.plane_off[0])
@@ -874,7 +879,7 @@ def verify_q4rm(
                             ("down", f"blk.{L}.ffn_down_exps.weight", ed.down_off, ed.down_qtype, ed.down_plane_off),
                         ):
                             qname = Q4_QT_NAMES.get(int(m_qt), f"QT_{m_qt}")
-                            if qname.startswith("HVX_"):
+                            if qname.startswith(("HVX_", "FNT")):
                                 continue
                             ti = gguf.tensors.get(g_suf)
                             if ti is None or ti.type_name != qname:

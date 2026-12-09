@@ -89,6 +89,161 @@ static inline float reconstruct_hvx_level(uint32_t q, uint32_t bits, uint32_t qm
     return d * (float)(2 * (int32_t)q - c);
 }
 
+size_t q4_trellis32_tile_bytes(uint16_t qtype) {
+    if (qtype >= Q4_QT_FNT4_512 && qtype <= Q4_QT_FNT8_512) {
+        return 64u + 1024u * (size_t)(4u + (qtype - Q4_QT_FNT4_512));
+    }
+    if (qtype >= Q4_QT_HVX_FNTI8_4_512 && qtype <= Q4_QT_HVX_FNTI8_8_512) {
+        return 64u + 1024u * (size_t)(4u + (qtype - Q4_QT_HVX_FNTI8_4_512));
+    }
+    return 0u;
+}
+
+static inline int8_t fnt_vavgrnd_s8(int8_t a, int8_t b) {
+    return (int8_t)(((int32_t)a + (int32_t)b + 1) >> 1);
+}
+
+/* Clean-room Apache-2.0 fnt-hvx-i8-v1 (matches hw_quant/v3/fnt_ref.h bit-for-bit!). */
+static inline void fnt_hvx_i8_4mpy_pair(uint16_t w, int8_t *o0, int8_t *o1) {
+    uint16_t x0 = (uint16_t)(w ^ (w >> 8));
+    uint16_t a  = (uint16_t)(x0 * 0x9E37u + 0x7F4Au);
+    uint16_t ax = (uint16_t)(a ^ (a >> 8));
+    uint16_t b  = (uint16_t)(ax * 0xC2B5u + 0x517Du);
+    uint16_t bx = (uint16_t)(b ^ (b >> 8));
+    uint16_t c  = (uint16_t)(bx * 0x85EBu + 0x27D5u);
+    uint16_t cx = (uint16_t)(c ^ (c >> 8));
+    uint16_t d  = (uint16_t)(cx * 0xB4C9u + 0x369Bu);
+    int8_t s1_0 = fnt_vavgrnd_s8((int8_t)(a & 0xFFu), (int8_t)(b & 0xFFu));
+    int8_t s1_1 = fnt_vavgrnd_s8((int8_t)(a >> 8),    (int8_t)(b >> 8));
+    int8_t s2_0 = fnt_vavgrnd_s8((int8_t)(c & 0xFFu), (int8_t)(d & 0xFFu));
+    int8_t s2_1 = fnt_vavgrnd_s8((int8_t)(c >> 8),    (int8_t)(d >> 8));
+    *o0 = fnt_vavgrnd_s8(s1_0, s2_0);
+    *o1 = fnt_vavgrnd_s8(s1_1, s2_1);
+}
+
+/* Verbatim Apache-2.0 tqllm fnt-c2w16-v1 (matches hw_quant/v3/fnt_ref.h bit-for-bit!). */
+static inline void fnt_c2w16_pair(uint16_t w, float *o0, float *o1) {
+    uint32_t y  = ((uint32_t)w * 0x9E3779B1u + 0x7F4A7C15u) & 0xFFFFu;
+    uint32_t z  = y * 0x2C1B3C6Du + 0x9E3779B9u;
+    uint32_t z2 = z * 0x297A2D39u + 0x7F4A7C15u;
+    uint32_t a  = (z  & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint32_t b  = (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint16_t h0 = q4_f32_to_f16_bits(q4_f16_to_f32_bits((uint16_t)a) +
+                                     q4_f16_to_f32_bits((uint16_t)b));
+    uint16_t h1 = q4_f32_to_f16_bits(q4_f16_to_f32_bits((uint16_t)(a >> 16)) +
+                                     q4_f16_to_f32_bits((uint16_t)(b >> 16)));
+    *o0 = q4_f16_to_f32_bits(h0);
+    *o1 = q4_f16_to_f32_bits(h1);
+}
+
+static inline uint16_t fnt_read_sym_row(const uint8_t *stream, uint32_t k, uint32_t p) {
+    uint32_t bit = p * k;
+    uint32_t byte_i = bit >> 3;
+    uint32_t sub = bit & 7u;
+    uint32_t nbytes = 8u * k;
+    uint32_t v = (uint32_t)stream[byte_i % nbytes] |
+                 ((uint32_t)stream[(byte_i + 1u) % nbytes] << 8);
+    return (uint16_t)((v >> sub) & ((1u << k) - 1u));
+}
+
+static int dequant_row_trellis32(uint16_t qtype, int8_t scale_exp_bias,
+                                 const uint8_t *base, uint32_t row_idx,
+                                 uint32_t K, float *out) {
+    if ((K & 511u) != 0u || !q4_qtype_is_fnt_trellis(qtype)) return Q4_ERR_UNSUPPORTED_QT;
+    const int is_i8 = q4_qtype_is_fnt_i8(qtype) ? 1 : 0;
+    const uint32_t k = is_i8 ? (4u + (qtype - Q4_QT_HVX_FNTI8_4_512))
+                             : (4u + (qtype - Q4_QT_FNT4_512));
+    const size_t tbytes = 64u + 1024u * (size_t)k;
+    const size_t half_b = 512u * (size_t)k;
+    const uint32_t ng = K >> 9;
+    const uint32_t rt = row_idx >> 5;
+    const uint32_t r  = row_idx & 31u;
+    const float inv_sh = exp2_neg_bias(scale_exp_bias);
+    const uint32_t smask = (1u << (16u - k)) - 1u;
+
+    for (uint32_t g = 0u; g < ng; g++) {
+        const uint8_t *tile = base + ((size_t)rt * ng + g) * tbytes;
+        const uint8_t *sc_p = tile + 2u * half_b;
+        const float scale = q4_f16_to_f32_bits(rd_u16(sc_p + 2u * r)) * inv_sh;
+        for (uint32_t h = 0u; h < 2u; h++) {
+            const uint8_t *hp = tile + h * half_b;
+            const uint8_t *lo4 = hp;
+            const uint8_t *hi_base = hp + 2048u;
+            for (uint32_t ls = 0u; ls < 2u; ls++) {
+                const uint32_t lane = r * 2u + ls;
+                uint32_t state = 0u;
+                float *dst = out + (size_t)g * 512u + (size_t)(h * 2u + ls) * 128u;
+                for (int pass = 0; pass < 2; pass++) {
+                    uint32_t p0 = (pass == 0) ? 60u : 0u;
+                    for (uint32_t p = p0; p < 64u; p++) {
+                        const uint8_t *lp = lo4 + p * 32u;
+                        uint16_t sym = (uint16_t)((lp[lane >> 1] >> ((lane & 1u) * 4u)) & 0xFu);
+                        for (uint32_t b = 0u; b < k - 4u; b++) {
+                            const uint8_t *bp = hi_base + (b * 64u + p) * 8u;
+                            uint16_t bit = (uint16_t)((bp[lane >> 3] >> (lane & 7u)) & 1u);
+                            sym |= (uint16_t)(bit << (4u + b));
+                        }
+                        uint16_t w = (uint16_t)((state << k) | sym);
+                        state = (uint32_t)w & smask;
+                        if (pass == 1) {
+                            if (is_i8) {
+                                int8_t a, bv;
+                                fnt_hvx_i8_4mpy_pair(w, &a, &bv);
+                                dst[2u * p]      = (float)a  * scale;
+                                dst[2u * p + 1u] = (float)bv * scale;
+                            } else {
+                                float a, bv;
+                                fnt_c2w16_pair(w, &a, &bv);
+                                dst[2u * p]      = a  * scale;
+                                dst[2u * p + 1u] = bv * scale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+/* Quantize float[K] (K % 512 == 0) to symmetric int8 G=512 (half-away-from-zero, [-127, 127])
+ * and pack into x_pack[K/4] uint32 matching TRELLIS32 2-stream step order for 0-shuffle vrmpy! */
+void q4_quantize_q8_g512_pack(const float *x, uint32_t k, uint32_t *x_pack_out, float *d_out) {
+    const uint32_t ng = k >> 9;
+    int8_t qtmp[512];
+    for (uint32_t g = 0u; g < ng; g++) {
+        const float *xg = x + (size_t)g * 512u;
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 512u; i++) {
+            float a = fabsf(xg[i]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        d_out[g] = d;
+        for (uint32_t i = 0u; i < 512u; i++) {
+            float v = xg[i] * inv;
+            int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            qtmp[i] = (int8_t)qi;
+        }
+        uint32_t *dst = x_pack_out + (size_t)g * 128u;
+        for (uint32_t p = 0u; p < 64u; p++) {
+            uint32_t b0 = (uint8_t)qtmp[2u * p];
+            uint32_t b1 = (uint8_t)qtmp[2u * p + 1u];
+            uint32_t b2 = (uint8_t)qtmp[128u + 2u * p];
+            uint32_t b3 = (uint8_t)qtmp[128u + 2u * p + 1u];
+            dst[p] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            uint32_t c0 = (uint8_t)qtmp[256u + 2u * p];
+            uint32_t c1 = (uint8_t)qtmp[256u + 2u * p + 1u];
+            uint32_t c2 = (uint8_t)qtmp[384u + 2u * p];
+            uint32_t c3 = (uint8_t)qtmp[384u + 2u * p + 1u];
+            dst[64u + p] = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        }
+    }
+}
+
 size_t q4_tile32_bytes(uint16_t qtype, uint32_t k_cols) {
     switch (qtype) {
         case Q4_QT_HVX_Q8_G64: return (k_cols % 256u) ? 0u : (size_t)33u * k_cols;
@@ -217,6 +372,9 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
     if (!base || !out || n_cols == 0u) return Q4_ERR_INVALID_ARG;
     if (layout_mode == Q4_LAYOUT_HVX_TILE32) {
         return dequant_row_tile32(qtype, scale_exp_bias, base, row_idx, n_cols, out);
+    }
+    if (layout_mode == Q4_LAYOUT_HVX_TRELLIS32) {
+        return dequant_row_trellis32(qtype, scale_exp_bias, base, row_idx, n_cols, out);
     }
     const int is_planar = (layout_mode == Q4_LAYOUT_HVX_PLANAR);
     const float bias_mul = exp2_neg_bias(scale_exp_bias);
@@ -693,6 +851,48 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
                 for (int j = 0; j < 64; j++) {
                     uint32_t q = (q2[j & 15] >> (2 * (j >> 4))) & 3u;
                     y[j] = (q == 2u) ? d : ((q == 0u) ? -d : 0.0f);
+                }
+                break;
+            }
+            case Q4_QT_FNT4_512:
+            case Q4_QT_FNT5_512:
+            case Q4_QT_FNT6_512:
+            case Q4_QT_FNT7_512:
+            case Q4_QT_FNT8_512:
+            case Q4_QT_HVX_FNTI8_4_512:
+            case Q4_QT_HVX_FNTI8_5_512:
+            case Q4_QT_HVX_FNTI8_6_512:
+            case Q4_QT_HVX_FNTI8_7_512:
+            case Q4_QT_HVX_FNTI8_8_512: {
+                const int is_i8 = q4_qtype_is_fnt_i8(qtype) ? 1 : 0;
+                const uint32_t kf = is_i8 ? (4u + (qtype - Q4_QT_HVX_FNTI8_4_512))
+                                          : (4u + (qtype - Q4_QT_FNT4_512));
+                const uint8_t *blk = base + bidx * blk_bytes;
+                const float scale = q4_f16_to_f32_bits(rd_u16(blk)) * bias_mul;
+                const uint32_t sbytes = 8u * kf;
+                const uint32_t smask = (1u << (16u - kf)) - 1u;
+                for (uint32_t st = 0u; st < 4u; st++) {
+                    const uint8_t *sp = blk + 2u + st * sbytes;
+                    uint32_t state = 0u;
+                    for (uint32_t t = 60u; t < 64u; t++) {
+                        state = ((state << kf) | fnt_read_sym_row(sp, kf, t)) & smask;
+                    }
+                    float *dst = y + st * 128u;
+                    for (uint32_t p = 0u; p < 64u; p++) {
+                        uint16_t w = (uint16_t)((state << kf) | fnt_read_sym_row(sp, kf, p));
+                        state = (uint32_t)w & smask;
+                        if (is_i8) {
+                            int8_t a, bv;
+                            fnt_hvx_i8_4mpy_pair(w, &a, &bv);
+                            dst[2u * p]      = (float)a  * scale;
+                            dst[2u * p + 1u] = (float)bv * scale;
+                        } else {
+                            float a, bv;
+                            fnt_c2w16_pair(w, &a, &bv);
+                            dst[2u * p]      = a  * scale;
+                            dst[2u * p + 1u] = bv * scale;
+                        }
+                    }
                 }
                 break;
             }

@@ -42,6 +42,35 @@ uint32_t q4_mtp_catchup_start(uint32_t n_prompt, uint32_t mtp_window) {
     return (n_prompt - mtp_window) & ~3u;
 }
 
+uint32_t q4_ngram_draft(const int32_t *hist, size_t hist_len,
+                        uint32_t max_draft, uint32_t min_n, uint32_t max_n,
+                        int32_t *out_drafts) {
+    if (!hist || !out_drafts || max_draft == 0u || min_n == 0u || hist_len <= (size_t)min_n) {
+        return 0u;
+    }
+    if (max_n < min_n) max_n = min_n;
+    if ((size_t)max_n >= hist_len) max_n = (uint32_t)(hist_len - 1u);
+    const size_t Q4_NGRAM_WINDOW = 16384u;
+    const size_t win_start = (hist_len > Q4_NGRAM_WINDOW) ? (hist_len - Q4_NGRAM_WINDOW) : 0u;
+
+    for (uint32_t n = max_n; n >= min_n; n--) {
+        if (hist_len - (size_t)n <= win_start) continue;
+        const int32_t *needle = hist + hist_len - (size_t)n;
+        const int32_t last_tok = needle[n - 1u];
+        for (size_t i = hist_len - (size_t)n; i-- > win_start; ) {
+            if (hist[i + (size_t)n - 1u] != last_tok) continue;
+            if (n > 1u && memcmp(hist + i, needle, (size_t)(n - 1u) * sizeof(int32_t)) != 0) {
+                continue;
+            }
+            size_t avail = hist_len - (i + (size_t)n);
+            uint32_t take = (avail < (size_t)max_draft) ? (uint32_t)avail : max_draft;
+            memcpy(out_drafts, hist + i + (size_t)n, (size_t)take * sizeof(int32_t));
+            return take;
+        }
+    }
+    return 0u;
+}
+
 uint32_t q4_heterospec_choose_k(const float *draft_logits,
                                 uint32_t vocab,
                                 uint32_t n_draft,
@@ -161,6 +190,7 @@ static void populate_timings(q4_engine_t *eng,
                              double prompt_s,
                              uint32_t n_gen,
                              double gen_s,
+                             uint64_t prefill_miss_wait_ns,
                              q4_spec_mode_t active_mode,
                              uint64_t spec_steps,
                              uint64_t spec_proposed,
@@ -198,8 +228,11 @@ static void populate_timings(q4_engine_t *eng,
         tm->cache_slots_total = ecs.total_slots;
         tm->t2_slots_used     = ecs.t2_used_slots;
         tm->t2_slots_total    = ecs.t2_total_slots;
-        tm->miss_stall_s      = (double)ecs.turn_miss_wait_ns * 1e-9;
-        tm->zero_miss_tok_s   = q4_ecache_zero_miss_tps(n_gen, gen_s, ecs.turn_miss_wait_ns);
+        /* #195 fix: exclude prefill UFS miss wait from decode zero_miss_tok_s! */
+        uint64_t dec_miss_ns = (ecs.turn_miss_wait_ns > prefill_miss_wait_ns)
+                             ? (ecs.turn_miss_wait_ns - prefill_miss_wait_ns) : 0ULL;
+        tm->miss_stall_s      = (double)dec_miss_ns * 1e-9;
+        tm->zero_miss_tok_s   = q4_ecache_zero_miss_tps(n_gen, gen_s, dec_miss_ns);
         tm->expert_ufs_mb     = (double)ecs.ufs_bytes_read / (1024.0 * 1024.0);
     } else {
         tm->cache_hit_pct   = 100.0;
@@ -285,14 +318,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     size_t hist_len = n_prompt;
 
     bool greedy = (gp.sample.temperature <= 0.0f || gp.sample.top_k == 1);
-    bool may_spec = (gp.spec_mode != Q4_SPEC_OFF) && (hw->has_mtp || hw->has_dflash2);
+    bool has_model_draft = (hw->has_mtp || hw->has_dflash2);
+    bool may_ngram = greedy && (gp.spec_mode == Q4_SPEC_NGRAM ||
+                                (gp.ngram_first && gp.spec_mode != Q4_SPEC_OFF));
+    bool may_model_spec = (gp.spec_mode != Q4_SPEC_OFF && gp.spec_mode != Q4_SPEC_NGRAM) && has_model_draft;
+    bool may_spec = may_model_spec || may_ngram;
     size_t max_k = may_spec ? Q4_MAX_DRAFT_K : 1;
 
     float *target_logits = (float *)malloc(max_k * (size_t)vocab * sizeof(float));
-    float *draft_logits  = may_spec ? (float *)malloc((Q4_MAX_DRAFT_K - 1) * (size_t)vocab * sizeof(float)) : NULL;
-    float *p_probs       = (may_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
-    float *q_probs       = (may_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
-    if (!target_logits || (may_spec && !draft_logits) || (may_spec && !greedy && (!p_probs || !q_probs))) {
+    float *draft_logits  = may_model_spec ? (float *)malloc((Q4_MAX_DRAFT_K - 1) * (size_t)vocab * sizeof(float)) : NULL;
+    float *p_probs       = (may_model_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
+    float *q_probs       = (may_model_spec && !greedy) ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
+    if (!target_logits || (may_model_spec && !draft_logits) || (may_model_spec && !greedy && (!p_probs || !q_probs))) {
         free(hist); free(target_logits); free(draft_logits); free(p_probs); free(q_probs);
         return Q4_FINISH_ERROR;
     }
@@ -316,9 +353,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     double   ema_acc = 0.65; /* optimistic prior so AUTO tests speculation immediately */
     q4_spec_mode_t cur_mode = gp.spec_mode;
 
-    uint32_t CHUNK = gp.prefill_chunk ? gp.prefill_chunk : q4_engine_prefill_chunk(eng);
-    if (CHUNK == 0u || CHUNK > Q4_LIVE_MAX_BATCH_K) CHUNK = Q4_LIVE_MAX_BATCH_K;
+    uint32_t eng_ck = q4_engine_prefill_chunk(eng);
+    uint32_t max_ck = (eng_ck > Q4_DEFAULT_PREFILL_CHUNK) ? eng_ck : Q4_DEFAULT_PREFILL_CHUNK;
+    if (max_ck > Q4_LIVE_MAX_BATCH_K) max_ck = Q4_LIVE_MAX_BATCH_K;
+    uint32_t CHUNK = gp.prefill_chunk ? gp.prefill_chunk : eng_ck;
+    if (CHUNK == 0u || CHUNK > max_ck) CHUNK = max_ck;
     uint32_t pos = 0;
+    bool prefill_ok = false;
+    uint64_t prefill_miss_wait_ns = 0ULL;
     q4_finish_reason_t reason = Q4_FINISH_LENGTH;
 
     /* Stage-3b (#72/#83): optional whole-state prefix cache w/ interior pre-<think> anchor.
@@ -403,7 +445,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             pc_next_a++;
         }
     }
+    prefill_ok = true;
     prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+    if (q4_engine_ecache(eng)) {
+        q4_expert_cache_stats_t pecs;
+        q4_ecache_get_stats(q4_engine_ecache(eng), &pecs);
+        prefill_miss_wait_ns = pecs.turn_miss_wait_ns;
+    }
 
     /* ---- Phase 2: Autoregressive / Speculative Decode ---- */
     td0 = q4_now_ns();
@@ -416,7 +464,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     int32_t cur_tok = q4_sample_token(target_logits, vocab, &gp.sample, hist, hist_len, &rng);
     spec_steps = 1;
 
-    populate_timings(eng, &tm, n_prompt, prompt_s, 0, 0.0, cur_mode, 0, 0, 0, true);
+    populate_timings(eng, &tm, n_prompt, prompt_s, 0, 0.0, prefill_miss_wait_ns, cur_mode, 0, 0, 0, true);
     q4_engine_update_live_timings(eng, &tm, true);
 
     /* Helper macro to emit one verified token and check EOS / stop / abort / max_tokens */
@@ -453,7 +501,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         } \
         double _gs = (double)(q4_now_ns() - td0) * 1e-9; \
         bool _sys_tick = (n_gen == 1 || (n_gen & 7u) == 0); \
-        populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, cur_mode, \
+        populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, prefill_miss_wait_ns, cur_mode, \
                          spec_steps, spec_proposed, spec_accepted, _sys_tick); \
         q4_engine_update_live_timings(eng, &tm, true); \
         if (cb && !cb(cb_user, _tid, _kind, delta_buf, _dlen, &tm)) { \
@@ -480,12 +528,20 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             cur_mode = Q4_SPEC_OFF; dn = 0;
         } else if (gp.spec_mode == Q4_SPEC_MTP && hw->has_mtp) {
             cur_mode = Q4_SPEC_MTP;
-            dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : 2u; /* Dec 7 MTP n-max=1..2 optimal default */
-            if (dn > 3u) dn = 3u;
+            dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : 2u; /* Dec 7 MTP default=2; supports d1..d7 (#204) */
+            if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
         } else if (gp.spec_mode == Q4_SPEC_DFLASH2 && hw->has_dflash2) {
             cur_mode = Q4_SPEC_DFLASH2;
             dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : 7u;
             if (dn > 7u) dn = 7u;
+        } else if (gp.spec_mode == Q4_SPEC_NGRAM) {
+            cur_mode = Q4_SPEC_NGRAM;
+            if (greedy) {
+                dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : (Q4_MAX_DRAFT_K - 1u);
+                if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
+            } else {
+                dn = 0; /* Lossless guard: n-gram self-speculation requires greedy argmax verify */
+            }
         } else if (gp.spec_mode == Q4_SPEC_AUTO) {
             double hit_pct = 0.0;
             if (q4_engine_ecache(eng)) {
@@ -494,6 +550,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (ecs.turn_lookups > 0) hit_pct = ecs.turn_hit_rate_pct;
             }
             q4_spec_auto_choose(hw, hit_pct, ema_acc, &cur_mode, &dn);
+            if (cur_mode == Q4_SPEC_OFF && gp.ngram_first && greedy) {
+                cur_mode = Q4_SPEC_NGRAM;
+                dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : (Q4_MAX_DRAFT_K - 1u);
+                if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
+            }
+        } else if (gp.ngram_first && greedy) {
+            cur_mode = Q4_SPEC_NGRAM;
+            dn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : (Q4_MAX_DRAFT_K - 1u);
+            if (dn > Q4_MAX_DRAFT_K - 1u) dn = Q4_MAX_DRAFT_K - 1u;
         } else {
             cur_mode = Q4_SPEC_OFF; dn = 0;
         }
@@ -518,7 +583,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
             /* Plain K=1 decode */
             if (q4_engine_forward(eng, &cur_tok, 1, pos,
-                                  hist, hist_len, false, may_spec, target_logits) != 0) {
+                                  hist, hist_len, false, may_model_spec, target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             pos += 1;
@@ -533,8 +598,31 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         /* ---- Draft `dn` candidate tokens ---- */
         int32_t drafts[Q4_MAX_DRAFT_K];
         uint32_t actual_dn = 0;
+        bool used_ngram = false;
 
-        if (cur_mode == Q4_SPEC_MTP) {
+        if (cur_mode == Q4_SPEC_NGRAM) {
+            uint32_t ng_got = q4_ngram_draft(hist, hist_len, dn, 2u, 8u, drafts);
+            for (uint32_t d = 0; d < ng_got; d++) {
+                actual_dn++;
+                if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+            }
+            used_ngram = (actual_dn > 0u);
+        } else if (gp.ngram_first && greedy) {
+            uint32_t ng_cap = Q4_MAX_DRAFT_K - 1u;
+            if (ng_cap >= rem) ng_cap = (rem > 1u) ? (rem - 1u) : 0u;
+            if (gp.thinking_budget > 0 && in_think) {
+                uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
+            }
+            uint32_t ng_got = q4_ngram_draft(hist, hist_len, ng_cap, 3u, 8u, drafts);
+            for (uint32_t d = 0; d < ng_got; d++) {
+                actual_dn++;
+                if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+            }
+            used_ngram = (actual_dn > 0u);
+        }
+
+        if (!used_ngram && cur_mode == Q4_SPEC_MTP) {
             int32_t dprev = cur_tok;
             for (uint32_t d = 0; d < dn; d++) {
                 float *drow = draft_logits + (size_t)d * vocab;
@@ -545,7 +633,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 actual_dn++;
                 if (!gp.ignore_eos && q4_tok_is_stop(tok, dtok)) break;
             }
-        } else {
+        } else if (!used_ngram && cur_mode == Q4_SPEC_DFLASH2) {
             /* DFlash2 parallel block draft (up to 7 proposals conditioned on target taps) */
             int32_t sel_toks[Q4_MAX_DRAFT_K];
             for (uint32_t d = 0; d < Q4_MAX_DRAFT_K; d++) sel_toks[d] = -1;
@@ -572,8 +660,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         if (actual_dn == 0) {
-            /* Fallback to K=1 if draft call declined */
-            if (q4_engine_forward(eng, &cur_tok, 1, pos, hist, hist_len, false, true, target_logits) != 0) {
+            /* Fallback to K=1 if draft call declined (or n-gram miss) */
+            if (q4_engine_forward(eng, &cur_tok, 1, pos, hist, hist_len, false, may_model_spec, target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             pos += 1;
@@ -597,14 +685,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             /* Non-mutating 0-byte-diff verify (saves 60 MiB DeltaNet DDR checkpoint!) */
             if (q4_engine_forward_verify(eng, verify_in, K, pos,
                                          hist, hist_len + actual_dn,
-                                         true /* capture_taps */, target_logits) != 0) {
+                                         may_model_spec /* capture_taps */, target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
         } else {
             q4_engine_state_checkpoint(eng, pos);
             if (q4_engine_forward(eng, verify_in, K, pos,
                                   hist, hist_len + actual_dn,
-                                  true /* all_logits */, true /* capture_taps */,
+                                  true /* all_logits */, may_model_spec /* capture_taps */,
                                   target_logits) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
@@ -664,8 +752,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         spec_accepted += accepted;
-        double step_rate = (double)accepted / (double)actual_dn;
-        ema_acc = 0.7 * ema_acc + 0.3 * step_rate;
+        if (!used_ngram || cur_mode == Q4_SPEC_NGRAM) {
+            double step_rate = (double)accepted / (double)actual_dn;
+            ema_acc = 0.7 * ema_acc + 0.3 * step_rate;
+        }
 
         /* Commit strictly the `1 + accepted` valid tokens (0-byte-diff DeltaNet/QSA/PLE!) */
         uint32_t n_keep  = 1u + accepted;
@@ -688,7 +778,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                   false, true, NULL) != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
-            if (cur_mode == Q4_SPEC_DFLASH2) {
+            if (!used_ngram && cur_mode == Q4_SPEC_DFLASH2) {
                 q4_engine_dflash2_rewind(eng, new_pos);
             }
         }
@@ -717,7 +807,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 cleanup:
     {
         double final_gs = (double)(q4_now_ns() - td0) * 1e-9;
-        populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, final_gs, cur_mode,
+        /* #211 §8(b): never divide full n_prompt by partial abort/error elapsed time! */
+        uint32_t rep_prompt = prefill_ok ? n_prompt : ((reason == Q4_FINISH_ERROR) ? 0u : pos);
+        populate_timings(eng, &tm, rep_prompt, prompt_s, n_gen, final_gs, prefill_miss_wait_ns, cur_mode,
                          spec_steps, spec_proposed, spec_accepted, true);
         q4_engine_update_live_timings(eng, &tm, false);
         if (out_timings) *out_timings = tm;

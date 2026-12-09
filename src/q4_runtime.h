@@ -76,13 +76,15 @@ typedef enum q4_spec_mode {
     Q4_SPEC_OFF     = 0,
     Q4_SPEC_MTP     = 1,
     Q4_SPEC_DFLASH2 = 2,
-    Q4_SPEC_AUTO    = 3
+    Q4_SPEC_AUTO    = 3,
+    Q4_SPEC_NGRAM   = 4   /* #204: lossless greedy prompt/output suffix n-gram self-speculation */
 } q4_spec_mode_t;
 
 typedef enum q4_tier2_mode {
     Q4_T2_HYBRID_CPU = 0, /* In-place Oryon 6T [2..7] NEON vdotq_s32 (1x DRAM!) */
     Q4_T2_COPY       = 1, /* Fallback / ABBA control: Tier-2 -> Tier-1 copy + NPU uDMA (3x DRAM) */
-    Q4_T2_DMA40      = 2  /* Stage-4 (#129/#134): 40-bit extended CDSP VA desc_type=10 direct uDMA! */
+    Q4_T2_DMA40      = 2, /* Stage-4 (#129/#134): 40-bit extended CDSP VA desc_type=10 direct uDMA! */
+    Q4_T2_TRIO       = 3  /* #196: Hyper Triple Offload (NPU || Oryon 6T NEON || Adreno 840v2 OpenCL) */
 } q4_tier2_mode_t;
 
 const char *q4_think_to_str(q4_think_effort_t e);
@@ -372,6 +374,13 @@ typedef struct q4_expert_cache_stats {
     uint64_t t2_scalar_fallback_calls; /* Scalar q4_dequant_row_ref fallback calls (target 0!) */
     uint64_t t2_dma40_hits;            /* Direct 40-bit extended VA desc_type=10 hits (#134) */
     uint64_t dali_skip_promotions;     /* DALI cold T2->T1 copy skips (freq < 7, #134) */
+    uint64_t t2_gpu_calls;             /* #196: Adreno 840v2 OpenCL batched submissions */
+    uint64_t t2_gpu_experts;           /* #196: Experts evaluated on Adreno 840v2 GPU */
+    uint64_t t2_gpu_bytes;             /* #196: Weight bytes read on Adreno 840v2 GPU */
+    uint64_t t2_gpu_ns;                /* #196: Wall ns across GPU submit..readback */
+    uint64_t t2_gpu_fallbacks;         /* #196: GPU init/runtime fallbacks to Oryon 6T CPU */
+    bool     t2_gpu_active;            /* #196: true if OpenCL GPU backend initialized */
+    bool     t2_gpu_zero_copy;         /* #196: true if QCOM ION DMA-BUF zero-copy bound */
     uint64_t ufs_bytes_read;
     uint64_t ufs_read_ns;
     uint64_t miss_wait_ns;
@@ -422,7 +431,7 @@ void     q4_ecache_bind_shared_table(q4_expert_cache_t *ec,
  * buffers for in-place 6T [2..7] ARM64 NEON vdotq_s32 Tier-2 evaluation via host_offload_bitmap. */
 void     q4_ecache_set_tier2_mode(q4_expert_cache_t *ec, q4_tier2_mode_t mode);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
-/* Stage-3b (#83): bounded cross-layer O_DIRECT expert prefetch (0..4, default 0 = off). */
+/* Stage-3b (#83/#204): bounded cross-layer O_DIRECT expert prefetch (0..8, default 0 = off). */
 void     q4_ecache_set_prefetch(q4_expert_cache_t *ec, uint32_t max_per_layer);
 uint32_t q4_ecache_get_prefetch(const q4_expert_cache_t *ec);
 uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
@@ -436,6 +445,12 @@ int      q4_ecache_bind_offload(q4_expert_cache_t *ec,
                                 const float *cpu_x_moe_host,
                                 float *cpu_y_out_host,
                                 int32_t io_dmabuf_fd);
+/* #196: bind dynamic Adreno 840v2 OpenCL backend for --tier2-mode trio (returns 0 on success) */
+int      q4_ecache_bind_gpu_offload(q4_expert_cache_t *ec,
+                                    const q4_rpc_chunk_desc_t *t2_chunks,
+                                    uint32_t num_t2_chunks,
+                                    uint32_t gpu_share_pct,
+                                    bool verbose);
 
 /* ============================================================================
  * 4a. In-Place Oryon CPU 6T [2..7] NEON vdotq_s32 Tier-2 Engine (src/tier2_neon.c)
@@ -448,6 +463,7 @@ typedef struct q4_tier2_job {
     uint32_t                mb_entry_idx;  /* Index inside q4_miss_mailbox_t.entries[] */
     uint32_t                token_mask_lo; /* Bit t=1 if batch token t routed here */
     uint32_t                t2_slot_id;    /* Pinned Tier-2 slot index */
+    uint16_t                expert_id;     /* Canonical expert ID for ascending FP32 sum */
 } q4_tier2_job_t;
 
 typedef struct q4_tier2_stats {
@@ -468,6 +484,43 @@ int                q4_tier2_eval_batch(q4_tier2_engine_t *eng,
                                        const q4_tier2_job_t *jobs,
                                        uint32_t n_jobs,
                                        float *y_out);
+/* #219: bit-exact Q4_LAYOUT_HVX_TRELLIS32 FNT-i8 (fnt-hvx-i8-v1, k=4..8) s8 tile unpack */
+int                q4_tier2_fnti8_unpack_tile32_s8(uint32_t k, const uint8_t *tile, int8_t *out_32x512);
+
+/* Dynamic Adreno 840v2 OpenCL Tier-2 Engine (src/tier2_gpu_cl.c, #196) */
+typedef struct q4_tier2_gpu q4_tier2_gpu_t;
+
+typedef struct q4_tier2_gpu_stats {
+    uint64_t calls;
+    uint64_t experts;
+    uint64_t bytes;
+    uint64_t time_ns;
+    uint64_t fallbacks;
+    bool     zero_copy;
+    uint32_t chunks_bound;
+    char     device_name[128];
+} q4_tier2_gpu_stats_t;
+
+q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose);
+q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_so_path, bool verbose);
+void            q4_tier2_gpu_destroy(q4_tier2_gpu_t *gpu);
+uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
+                                             const q4_rpc_chunk_desc_t *chunks,
+                                             uint32_t num_chunks,
+                                             bool verbose);
+bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
+                                             const q4_expert_desc_t *ed,
+                                             const uint8_t *weights_ptr,
+                                             uint32_t inter_dim);
+uint32_t        q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct);
+int             q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
+                                          const float *x_in,
+                                          const float *weights_in,
+                                          uint32_t batch_k,
+                                          const q4_tier2_job_t *jobs,
+                                          uint32_t n_jobs);
+int             q4_tier2_gpu_wait_and_accum(q4_tier2_gpu_t *gpu, float *y_out, uint32_t batch_k);
+void            q4_tier2_gpu_get_stats(const q4_tier2_gpu_t *gpu, q4_tier2_gpu_stats_t *out);
 
 /* Service a single DSP miss-mailbox request (dsp_req_seq != host_ack_seq):
  * assigns/evicts unpinned slots (honoring DSP ref_count), issues sorted parallel
@@ -633,8 +686,13 @@ void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stat
 typedef struct q4_engine q4_engine_t;
 
 #ifndef Q4_LIVE_MAX_BATCH_K
-#define Q4_LIVE_MAX_BATCH_K 32u
+#define Q4_LIVE_MAX_BATCH_K 64u
 #endif
+#ifndef Q4_DEFAULT_PREFILL_CHUNK
+#define Q4_DEFAULT_PREFILL_CHUNK 32u
+#endif
+/* #200/#204: explicit borrow_spare_bytes (384 MiB) lmkd margin above base OS reserve */
+#define Q4_BORROW_SPARE_BYTES (384ULL * 1024ULL * 1024ULL)
 
 typedef struct q4_engine_config {
     const char *model_path;
@@ -656,7 +714,8 @@ typedef struct q4_engine_config {
     bool        dsp_ref_c_kernels;/* Q4_STEP_FLAG_REF_C_KERNELS (for A/B pcycles!) */
     bool        nop_perturb;      /* Q4_STEP_FLAG_NOP_PERTURB (5-layer safety net!) */
     bool        lm_head_shortlist;/* Q4_STEP_FLAG_LM_HEAD_SHORTLIST (1-bit draft!) */
-    q4_tier2_mode_t tier2_mode;   /* Q4_T2_HYBRID_CPU (default #64) or Q4_T2_COPY */
+    q4_tier2_mode_t tier2_mode;   /* Q4_T2_HYBRID_CPU (default #64), dma40, trio, or copy */
+    uint32_t    gpu_t2_share;     /* #196: % of Tier-2 jobs sent to Adreno in trio mode (default 35) */
     bool        no_dmabuf_sync;   /* #62 A/B flag: skip DMA_BUF_IOCTL_SYNC (coherent SM8850) */
     /* Stage-3b zero-intelligence-loss Hyperflare flags (#72/#83, all off by default!) */
     uint32_t    engram_cache_mb;  /* 0 = strict 0-RAM streaming (default!) */
@@ -893,11 +952,12 @@ typedef struct q4_gen_params {
     int32_t            max_tokens;    /* default 1024 */
     q4_think_effort_t  think_effort;
     int32_t            thinking_budget; /* 0 = unlimited; >0 forces </think> after N reasoning toks (B8) */
-    uint32_t           prefill_chunk;   /* 0 = engine default (32), else explicit [1..32] */
+    uint32_t           prefill_chunk;   /* 0 = engine default (32), else explicit [1..64] */
     uint32_t           mtp_window;      /* #150/#154: trailing prompt MTP catch-up cap (default 4096, 0=unlimited) */
     const char        *stop_strs[8];
     int                num_stop_strs;
     bool               ignore_eos;
+    bool               ngram_first;     /* #204: greedy-only suffix n-gram lookup before MTP/DFlash2 */
 } q4_gen_params_t;
 
 void q4_gen_params_default(q4_gen_params_t *p);
@@ -942,6 +1002,11 @@ uint32_t q4_heterospec_choose_k(const float *draft_logits,
 
 /* #150/#154: compute R=4-aligned start position for bounded MTP prompt catch-up */
 uint32_t q4_mtp_catchup_start(uint32_t n_prompt, uint32_t mtp_window);
+
+/* #204: lossless prompt/output suffix n-gram self-speculation (16,384-tok trailing window) */
+uint32_t q4_ngram_draft(const int32_t *hist, size_t hist_len,
+                        uint32_t max_draft, uint32_t min_n, uint32_t max_n,
+                        int32_t *out_drafts);
 
 /* ============================================================================
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)

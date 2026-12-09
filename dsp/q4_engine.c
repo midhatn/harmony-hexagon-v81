@@ -377,6 +377,60 @@ static void q4_hc_norm_worker(void *arg, uint32_t wid, uint32_t nw) {
 }
 #endif
 
+#ifdef __hexagon__
+typedef struct {
+    const uint8_t *w_up_vtcm; /* [256 tiles of 32x256 Q8_G64] in 0-latency VTCM */
+    const int8_t  *xq;
+    const float   *xd;
+    const float   *hn;
+    float         *u;
+    float         *mixed_out;
+    float          inv_sh;
+    uint32_t       batch_k;
+} q4_hc_up_mix_job_t;
+
+/* Arm 6: Fused w_up [8192x256 Q8_G64] + hc_mix4 in ONE dispatch!
+ * Each worker computes matching 32-dim tiles across all 4 streams (c=0..3) directly into
+ * L1-hot u_buf and immediately folds sigmoid(u)*hn into mixed_out (0 extra barrier!). */
+static void q4_hc_up_mix_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const q4_hc_up_mix_job_t *j = (const q4_hc_up_mix_job_t *)arg;
+    const size_t tbytes = 32u * 256u + 32u * 4u * 2u; /* 8,448 B */
+    const uint32_t tpw = (64u + nw - 1u) / nw;
+    const uint32_t ti0 = wid * tpw;
+    if (ti0 >= 64u) return;
+    const uint32_t ti1 = (ti0 + tpw < 64u) ? (ti0 + tpw) : 64u;
+    for (uint32_t t = 0u; t < j->batch_k; t++) {
+        const int8_t *xqt = j->xq + (size_t)t * 256u;
+        const float  *xdt = j->xd + (size_t)t * 4u;
+        const float  *ht  = j->hn + (size_t)t * 8192u;
+        float        *ut  = j->u  + (size_t)t * 8192u;
+        float        *mt  = j->mixed_out + (size_t)t * 2048u;
+        for (uint32_t ti = ti0; ti < ti1; ti++) {
+            const uint32_t d0 = ti << 5;
+            for (uint32_t c = 0u; c < 4u; c++) {
+                const uint8_t *tile = j->w_up_vtcm + (size_t)(c * 64u + ti) * tbytes;
+                q4_hvx_gemv_t32_q8_k256_32rows_v81(
+                    (const int8_t *)tile, (const uint16_t *)(tile + 32u * 256u),
+                    xqt, xdt, j->inv_sh, ut + (size_t)c * 2048u + d0);
+            }
+            q4_hvx_hc_mix4_f32_v81(mt + d0, ht + d0, ut + d0,
+                                   2048u * (uint32_t)sizeof(float), 32u);
+        }
+    }
+}
+
+static inline float q4_hc_exp2_neg(int8_t bias) {
+    if (bias == 0) return 1.0f;
+    int32_t e = 127 - (int32_t)bias;
+    if (e < 1) e = 1;
+    if (e > 254) e = 254;
+    uint32_t u = (uint32_t)e << 23;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+#endif
+
 static inline int q4_is_norm_plus_one(const q4_engine_ctx_t *ctx, const q4_tensor_view_t *tv) {
     if (tv && (tv->flags & Q4_TFLAG_NORM_PLUS_ONE)) return 1;
     if (ctx && ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE)) return 1;
@@ -411,6 +465,106 @@ void q4_hc_read(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
 
     float *hn = ctx->buf_hn;
 #ifdef __hexagon__
+    /* Arm 6: Whole-tensor overlapped srcbypass=1 VTCM uDMA for hc_read (each matrix 2,112 KiB
+     * fits 100% WHOLE inside 2,176 KiB expert_buf[0/1]!). Overlaps w_down DMA with norm+inj+FWHT+Q8,
+     * overlaps w_up DMA with w_down VTCM compute+silu+FWHT+Q8, and fuses w_up+hc_mix4! */
+    if (!use_ref && !ctx->dma_busy_moe && batch_k < 16u &&
+        batch_k <= ctx->act_q8_cap_k && ctx->act_q8_buf &&
+        w_down && w_down->data && w_up && w_up->data &&
+        w_down->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+        w_up->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+        w_down->k_cols == 8192u && w_up->k_cols == 256u &&
+        w_down->scale_exp_bias >= 0 && w_up->scale_exp_bias >= 0 &&
+        ((uintptr_t)w_down->data & 127u) == 0u && ((uintptr_t)w_up->data & 127u) == 0u &&
+        ((uintptr_t)hn & 127u) == 0u && ((uintptr_t)ctx->buf_hc_u & 127u) == 0u &&
+        ((uintptr_t)mixed_out & 127u) == 0u) {
+        q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
+        q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
+        const size_t down_b = ((Q4_HC_LOWRANK + 31u) >> 5) * q4_tile32_bytes(w_down->qtype, 8192u);
+        const size_t up_b   = ((8192u + 31u) >> 5) * q4_tile32_bytes(w_up->qtype, 256u);
+        if (vtcm && dma && dma->udma_enabled &&
+            vtcm->moe.expert_buf[0] && vtcm->moe.expert_buf[1] &&
+            down_b > 0u && down_b <= (size_t)vtcm->moe.expert_buf_bytes &&
+            up_b   > 0u && up_b   <= (size_t)vtcm->moe.expert_buf_bytes &&
+            q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0],
+                                 w_down->data, (uint32_t)down_b, 1) == Q4_OK) {
+            /* Arm 8 (reverts #207 per #228 live CCC: hc 248.1->298.1ms): keep transient hn & u
+             * in L1D/L2-cached ctx->buf_hn/buf_hc_u (32 KiB @ K=1 fits in cache & avoids
+             * uncacheable VTCM scalar stalls + uDMA port contention on y_moe!). */
+            float *hn_use = hn;
+            float *u_use  = ctx->buf_hc_u;
+            /* Step 1 (overlapped with w_down 2.16 MB uDMA!): grouped RMSNorm + w_inj + FWHT + Q8 */
+            if (q4_session_n_workers(ctx->sess) > 1u) {
+                q4_hc_norm_job_t nj = { hn_use, R, wn, batch_k, eps, p1, 0 };
+                q4_pool_dispatch(ctx->sess, q4_hc_norm_worker, &nj);
+            } else {
+                for (uint32_t t = 0u; t < batch_k; t++) {
+                    q4_grouped_rms_norm_f32(hn_use + (size_t)t * 8192u, R + (size_t)t * 8192u,
+                                            wn, Q4_HC_STREAMS, Q4_HIDDEN_SIZE, eps, p1, 0);
+                }
+            }
+            free(wn_tmp);
+            if (inj_out && w_inj && w_inj->data) {
+                if (w_inj->qtype == Q4_QT_F16 && w_inj->fwht_block_size == 0u &&
+                    ((uintptr_t)w_inj->data & 127u) == 0u) {
+                    const uint16_t *wh = (const uint16_t *)w_inj->data;
+                    const float ish = q4_hc_exp2_neg(w_inj->scale_exp_bias);
+                    for (uint32_t t = 0u; t < batch_k; t++) {
+                        const float *ht = hn_use + (size_t)t * 8192u;
+                        float *io = inj_out + (size_t)t * Q4_HC_STREAMS;
+                        for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
+                            io[c] = q4_hvx_dot_f16_f32_v81(wh + (size_t)c * 8192u, ht, 8192u) * ish;
+                        }
+                    }
+                } else {
+                    q4_linear_f32(ctx, w_inj, hn_use, batch_k, 0u, Q4_HC_STREAMS, flags, inj_out, Q4_HC_STREAMS);
+                }
+            }
+            const int8_t *xq_d = NULL; const float *xd_d = NULL; const int32_t *xs_d = NULL;
+            q4_prepare_act_t32_g64(ctx, w_down, hn_use, batch_k, flags, &xq_d, &xd_d, &xs_d, 1);
+
+            /* Step 2: Wait w_down -> immediately kick w_up 2.16 MB uDMA into slot 1! */
+            (void)q4_dma_wait_all(dma);
+            int up_ok = (q4_dma_copy_async_1d(dma, 1u, vtcm->moe.expert_buf[1],
+                                              w_up->data, (uint32_t)up_b, 1) == Q4_OK);
+
+            /* Step 3 (overlapped with w_up uDMA!): compute w_down from VTCM + silu + FWHT + Q8 */
+            float *lo = ctx->buf_hc_lo;
+            q4_linear_vtcm_t32_prequant(ctx, w_down, vtcm->moe.expert_buf[0], Q4_HC_LOWRANK,
+                                        xq_d, xd_d, xs_d, batch_k, flags, lo, Q4_HC_LOWRANK);
+            const uint32_t n_lo = batch_k * Q4_HC_LOWRANK;
+            for (uint32_t i = 0u; i < n_lo; i++) {
+                lo[i] = q4_silu_f32(lo[i] * 0.25f);
+            }
+            const int8_t *xq_u = NULL; const float *xd_u = NULL; const int32_t *xs_u = NULL;
+            q4_prepare_act_t32_g64(ctx, w_up, lo, batch_k, flags, &xq_u, &xd_u, &xs_u, 1);
+
+            /* Step 4: Wait w_up -> fused single-dispatch w_up + hc_mix4 from 0-latency VTCM! */
+            const uint8_t *up_ptr = w_up->data;
+            if (up_ok) {
+                (void)q4_dma_wait_all(dma);
+                up_ptr = vtcm->moe.expert_buf[1];
+            }
+            if (w_up->qtype == Q4_QT_HVX_Q8_G64) {
+                q4_hc_up_mix_job_t umj;
+                umj.w_up_vtcm = up_ptr;
+                umj.xq        = xq_u;
+                umj.xd        = xd_u;
+                umj.hn        = hn_use;
+                umj.u         = u_use;
+                umj.mixed_out = mixed_out;
+                umj.inv_sh    = q4_hc_exp2_neg(w_up->scale_exp_bias);
+                umj.batch_k   = batch_k;
+                q4_pool_dispatch(ctx->sess, q4_hc_up_mix_worker, &umj);
+            } else {
+                q4_linear_vtcm_t32_prequant(ctx, w_up, up_ptr, 8192u,
+                                            xq_u, xd_u, xs_u, batch_k, flags, u_use, 8192u);
+                q4_hc_mix_job_t mj = { hn_use, u_use, mixed_out, batch_k };
+                q4_pool_dispatch(ctx->sess, q4_hc_mix_worker, &mj);
+            }
+            return;
+        }
+    }
     if (!use_ref && q4_session_n_workers(ctx->sess) > 1u) {
         q4_hc_norm_job_t nj;
         nj.hn       = hn;
@@ -748,6 +902,12 @@ int q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
     ctx->buf_moe_u   = (float *)q4_alloc_aligned(128u, K * 512u  * sizeof(float));
     ctx->buf_moe_y   = (float *)q4_alloc_aligned(128u, K * 2048u * sizeof(float));
     ctx->buf_r_mtp   = (float *)q4_alloc_aligned(128u, 8192u * sizeof(float));
+    ctx->buf_fwht_cap_elems = K * 8192u;
+    ctx->buf_fwht_rot = (float *)q4_alloc_aligned(128u, ctx->buf_fwht_cap_elems * sizeof(float));
+    if (!ctx->buf_fwht_rot) ctx->buf_fwht_cap_elems = 0u; /* soft optional pool */
+    ctx->buf_gdn_gb   = (float *)q4_alloc_aligned(128u, K * 160u * sizeof(float));
+    ctx->buf_moe_grp  = NULL;
+    ctx->buf_moe_grp_bytes = 0u;
     ctx->worker_dq   = (float *)q4_alloc_aligned(128u, (size_t)Q4_DSP_MAX_WORKERS * 12288u * sizeof(float));
     const size_t act_k = (K < 8u) ? 8u : K; /* Safe for DFlash2 B=8 & MTP K=4 when max_batch_k<8 */
     ctx->act_q8_buf   = (int8_t *)q4_alloc_aligned(128u, act_k * 12288u);
@@ -790,6 +950,9 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx) {
     free(ctx->buf_moe_u);
     free(ctx->buf_moe_y);
     free(ctx->buf_r_mtp);
+    free(ctx->buf_fwht_rot);
+    free(ctx->buf_gdn_gb);
+    free(ctx->buf_moe_grp);
     free(ctx->worker_dq);
     free(ctx->act_q8_buf);
     free(ctx->act_d_buf);
@@ -1061,6 +1224,14 @@ int q4_engine_lm_head(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n_row
     const q4_tensor_view_t *Wr = &ctx->global_t[Q4_TID_LM_HEAD_RNORM];
 
     if ((flags & Q4_STEP_FLAG_LM_HEAD_SHORTLIST) && W1->data) {
+        if (n_rows > 1u && n_rows <= 8u) {
+            int rc = q4_lm_head_shortlist_batch_f32(ctx, W, W1, Wr->data ? Wr : NULL,
+                                                    x_final, n_rows, flags, Q4_SHORTLIST_TOP_K,
+                                                    logits_out, top16_ids_out, top16_vals_out, argmax_out);
+            if (rc != Q4_OK) return rc;
+            if (prof) prof->lm_head_pcycles += q4_read_pcycles() - c0;
+            return Q4_OK;
+        }
         for (uint32_t r = 0u; r < n_rows; r++) {
             float *lr = logits_out ? (logits_out + (size_t)r * V) : NULL;
             uint32_t *t16i = top16_ids_out ? (top16_ids_out + (size_t)r * 16u) : NULL;
@@ -1235,7 +1406,14 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
                           ? (const int32_t *)(uintptr_t)cmd->pos_3d_vaddr : NULL;
     float inj_buf[Q4_MAX_BATCH_K * Q4_HC_STREAMS];
 
-    /* 2. Run trunk layers [start_l .. loop_end) */
+    /* 2. Run trunk layers [start_l .. loop_end). Hold HMX lock once across prefill chunk! */
+    int held_hmx = 0;
+#ifdef __hexagon__
+    if (!(cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) &&
+        (cmd->flags & Q4_STEP_FLAG_USE_HMX) && K >= 16u) {
+        if (q4_session_lock_hmx(ctx->sess) == Q4_OK) held_hmx = 1;
+    }
+#endif
     for (uint32_t l = start_l; l < loop_end; l++) {
         if (l == Q4_PLE_LAYER_ID && ple_emb_f32) {
             q4_ple_layer1_forward(ctx, R, K, ple_emb_f32, cmd->flags, prof);
@@ -1277,7 +1455,7 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
             rc = q4_deltanet_layer_forward(ctx, l, ctx->buf_mixed, K,
                                            cmd->flags, ctx->buf_out, prof);
         }
-        if (rc != Q4_OK) { free(ple_emb_alloc); return rc; }
+        if (rc != Q4_OK) { if (held_hmx) q4_session_unlock_hmx(ctx->sess); free(ple_emb_alloc); return rc; }
 
         /* Attention Hyper-Connection Write */
         hc0 = q4_read_pcycles();
@@ -1295,7 +1473,7 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
 
         /* MoE Block (256 routed top-8 + 1 gated shared expert) */
         rc = q4_moe_layer_forward(ctx, l, ctx->buf_mixed, K, cmd->flags, ctx->buf_out, prof);
-        if (rc != Q4_OK) { free(ple_emb_alloc); return rc; }
+        if (rc != Q4_OK) { if (held_hmx) q4_session_unlock_hmx(ctx->sess); free(ple_emb_alloc); return rc; }
 
         /* FFN Hyper-Connection Write */
         hc0 = q4_read_pcycles();
@@ -1321,6 +1499,7 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
                     R + (size_t)(K - 1u) * 8192u, 8192u * sizeof(float));
     }
 
+    if (held_hmx) q4_session_unlock_hmx(ctx->sess);
     free(ple_emb_alloc);
 
     /* Non-final LAYER_RANGE slice: keep ctx->buf_R & shadow resident, defer seq_len/output_hc/lm_head! */

@@ -76,7 +76,7 @@
 #define Q4_TIER1_VA_BUDGET_MAX  (Q4_SM8850_DSP_VA_LIMIT - (64ULL * 1024ULL * 1024ULL))
 #define Q4_TIER1_STAGING_BYTES  (96ULL * 1024ULL * 1024ULL)
 #ifndef Q4_LIVE_MAX_BATCH_K
-#define Q4_LIVE_MAX_BATCH_K     32u
+#define Q4_LIVE_MAX_BATCH_K     64u
 #endif
 #define Q4_MAX_SINGLE_SLAB_B    (512ULL * 1024ULL * 1024ULL)
 
@@ -237,19 +237,30 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_HVX_W2_TERNARY_G64: return "HVX_W2_TERNARY_G64";
         case Q4_QT_HVX_FP8_E4M3:       return "HVX_FP8_E4M3";
         case Q4_QT_HVX_W1_SIGN:        return "HVX_W1_SIGN";
+        case Q4_QT_FNT4_512:           return "FNT4_512";
+        case Q4_QT_FNT5_512:           return "FNT5_512";
+        case Q4_QT_FNT6_512:           return "FNT6_512";
+        case Q4_QT_FNT7_512:           return "FNT7_512";
+        case Q4_QT_FNT8_512:           return "FNT8_512";
+        case Q4_QT_HVX_FNTI8_4_512:    return "HVX_FNTI8_4_512";
+        case Q4_QT_HVX_FNTI8_5_512:    return "HVX_FNTI8_5_512";
+        case Q4_QT_HVX_FNTI8_6_512:    return "HVX_FNTI8_6_512";
+        case Q4_QT_HVX_FNTI8_7_512:    return "HVX_FNTI8_7_512";
+        case Q4_QT_HVX_FNTI8_8_512:    return "HVX_FNTI8_8_512";
         default:                       return "UNKNOWN";
     }
 }
 
 const char *q4_layout_name(uint8_t layout) {
     switch (layout) {
-        case Q4_LAYOUT_GGML_RAW:     return "GGML_RAW";
-        case Q4_LAYOUT_HVX_PLANAR:   return "HVX_PLANAR";
-        case Q4_LAYOUT_HMX_CROTON:   return "HMX_CROTON";
-        case Q4_LAYOUT_ROW_MAJOR:    return "ROW_MAJOR";
-        case Q4_LAYOUT_HVX_SWIZZLED: return "HVX_SWIZZLED";
-        case Q4_LAYOUT_HVX_TILE32:   return "HVX_TILE32";
-        default:                     return "UNKNOWN";
+        case Q4_LAYOUT_GGML_RAW:      return "GGML_RAW";
+        case Q4_LAYOUT_HVX_PLANAR:    return "HVX_PLANAR";
+        case Q4_LAYOUT_HMX_CROTON:    return "HMX_CROTON";
+        case Q4_LAYOUT_ROW_MAJOR:     return "ROW_MAJOR";
+        case Q4_LAYOUT_HVX_SWIZZLED:  return "HVX_SWIZZLED";
+        case Q4_LAYOUT_HVX_TILE32:    return "HVX_TILE32";
+        case Q4_LAYOUT_HVX_TRELLIS32: return "HVX_TRELLIS32";
+        default:                      return "UNKNOWN";
     }
 }
 
@@ -283,6 +294,7 @@ const char *q4_spec_to_str(q4_spec_mode_t m) {
         case Q4_SPEC_OFF:     return "off";
         case Q4_SPEC_MTP:     return "mtp";
         case Q4_SPEC_DFLASH2: return "dflash2";
+        case Q4_SPEC_NGRAM:   return "ngram";
         case Q4_SPEC_AUTO:
         default:              return "auto";
     }
@@ -296,6 +308,9 @@ bool q4_spec_from_str(const char *s, q4_spec_mode_t *out) {
     if (strcasecmp(s, "mtp") == 0) { *out = Q4_SPEC_MTP; return true; }
     if (strcasecmp(s, "dflash2") == 0 || strcasecmp(s, "dflash") == 0) {
         *out = Q4_SPEC_DFLASH2; return true;
+    }
+    if (strcasecmp(s, "ngram") == 0 || strcasecmp(s, "suffix") == 0) {
+        *out = Q4_SPEC_NGRAM; return true;
     }
     if (strcasecmp(s, "auto") == 0) { *out = Q4_SPEC_AUTO; return true; }
     return false;
@@ -412,6 +427,7 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->io_threads        = 8;                  /* UFS 4.1 QD8 = 3,551 MB/s (#25) */
     cfg->engram_threads    = 8;                  /* UFS 4.1 QD8-16 = 424-529 MB/s */
     cfg->lm_head_shortlist = false;              /* Off by default (#117/#124: draft-only opt-in!) */
+    cfg->gpu_t2_share      = 35u;                /* #196: default 35% GPU share in --tier2-mode trio */
     cfg->layer_slice       = 0u;                 /* 0 = auto (8 layers/cmd for K>=8 on DSP, #134) */
     cfg->prefill_chunk     = 0u;                 /* 0 = auto (32) */
     cfg->fastrpc_qos_mode  = Q4_FASTRPC_QOS_POLL;/* Live SM8850 -40% RTT (93.7->56.0 us, #129!) */
@@ -432,16 +448,19 @@ uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b,
     }
 
     if (mem_avail_b == 0) return 7500ULL * MiB;
-    uint64_t headroom = 1536ULL * MiB;
-    uint64_t pct_hr   = (mem_avail_b * 18ULL) / 100ULL;
-    if (pct_hr > headroom) headroom = pct_hr;
+    /* #200/#204 (tqllm borrow_spare_bytes): 1536 MiB base + 384 MiB explicit borrow spare
+     * (1920 MiB), rising to a hard 2.0 GiB MemAvailable guard when mem_avail >= 12 GiB.
+     * Unlocks ~9.3-10.5 GiB post-trim on 16 GB phones while keeping ~7.16 GiB at 9.03 GiB. */
+    uint64_t headroom = (1536ULL * MiB) + Q4_BORROW_SPARE_BYTES;
+    if (mem_avail_b >= 12ULL * 1024ULL * MiB) {
+        uint64_t guard_2g = 2048ULL * MiB;
+        if (headroom < guard_2g) headroom = guard_2g;
+    }
     if (mem_avail_b <= headroom + 256ULL * MiB) {
         return (mem_avail_b > 256ULL * MiB) ? (mem_avail_b - 256ULL * MiB) : (128ULL * MiB);
     }
     uint64_t auto_b = mem_avail_b - headroom;
     if (mem_total_b > 0 && mem_total_b <= 17ULL * 1024ULL * MiB) {
-        /* MemAvailable-aware cap (#134): keeps ~7.4 GiB at 9.03 GiB avail AND unlocks
-         * ~9.4-10.0 GiB after Android [T2] RAM sweep (am kill-all / trim-memory)! */
         uint64_t cap16 = 12800ULL * MiB;
         if (auto_b > cap16) auto_b = cap16;
     }
@@ -670,6 +689,7 @@ static void compute_io_layout(uint32_t vocab, q4_io_layout_t *lo) {
 const char *q4_tier2_mode_to_str(q4_tier2_mode_t m) {
     if (m == Q4_T2_COPY)  return "copy";
     if (m == Q4_T2_DMA40) return "dma40";
+    if (m == Q4_T2_TRIO)  return "trio";
     return "hybrid-cpu";
 }
 
@@ -683,6 +703,9 @@ bool q4_tier2_mode_from_str(const char *s, q4_tier2_mode_t *out) {
     }
     if (strcmp(s, "dma40") == 0 || strcmp(s, "ext40") == 0 || strcmp(s, "va40") == 0) {
         *out = Q4_T2_DMA40; return true;
+    }
+    if (strcmp(s, "trio") == 0 || strcmp(s, "triple") == 0 || strcmp(s, "gpu") == 0) {
+        *out = Q4_T2_TRIO; return true;
     }
     return false;
 }
@@ -1132,9 +1155,12 @@ static int href_load_row_cb(void *user, uint32_t tensor_id,
             return q4_dequant_row_ref(td->qtype, td->layout_mode, td->flags & Q4_QMODE_MASK,
                                       td->scale_exp_bias, raw, zoff, 0u, n_cols, out_f32);
         }
-        if (td->layout_mode == Q4_LAYOUT_HVX_TILE32) {
-            /* Read the 32-row HVX_TILE32 superblock containing row_idx (0-RAM!) */
-            size_t tb = q4_tile32_bytes(td->qtype, n_cols);
+        if (td->layout_mode == Q4_LAYOUT_HVX_TILE32 ||
+            (td->layout_mode == Q4_LAYOUT_HVX_TRELLIS32 && q4_qtype_is_fnt_trellis(td->qtype))) {
+            /* Read the 32-row HVX_TILE32 or HVX_TRELLIS32 superblock containing row_idx (0-RAM!) */
+            size_t tb = (td->layout_mode == Q4_LAYOUT_HVX_TRELLIS32 && (n_cols % 512u) == 0u)
+                      ? ((size_t)(n_cols / 512u) * 32u * q4_qtype_block_bytes(td->qtype))
+                      : q4_tile32_bytes(td->qtype, n_cols);
             if (tb == 0 || tb > 65536u) return Q4_ERR_UNSUPPORTED_QT;
             uint8_t *tbuf = (uint8_t *)malloc(tb);
             if (!tbuf) return Q4_ERR_INTERNAL;
@@ -1565,7 +1591,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     eng->ring->doorbell_mode           = Q4_DOORBELL_ADAPTIVE;
     eng->ring->spin_iters_before_yield = 50000u;
     eng->ring->requested_threads       = eng->hw.hvx_128b_units ? eng->hw.hvx_128b_units : 8u;
-    eng->ring->watchdog_max_pcycles    = (eng->hw.clk_mhz ? (uint64_t)eng->hw.clk_mhz : 2112ULL) * 900000ULL;
+    /* #211 §8(a) / #219: 4000 ms MOE_WAIT pcycle watchdog (leaves 6s margin under 10s FastRPC PD cap) */
+    eng->ring->watchdog_max_pcycles    = (eng->hw.clk_mhz ? (uint64_t)eng->hw.clk_mhz : 2112ULL) * 4000000ULL;
     eng->ring->fastrpc_qos_mode        = active_qos_mode;
     eng->ring->fastrpc_qos_us          = active_qos_us;
 
@@ -1773,7 +1800,41 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
 #else
     const uint32_t q4_t2_rpc_flags = RPCMEM_DEFAULT_FLAGS;
 #endif
-    uint32_t t2_heap_cnt = 0u, t2_dma40_cnt = 0u;
+    uint32_t t2_heap_cnt = 0u, t2_dma40_cnt = 0u, t2_ion_cnt = 0u;
+    if (eng->cfg.tier2_mode == Q4_T2_TRIO) {
+        /* #196: allocate cached rpcmem DMA-BUF slabs (unmapped from DSP VA, up to 5.0 GiB
+         * verified SM8850 limit) for Adreno 840v2 CL_MEM_ION_HOST_PTR_QCOM zero-copy! */
+        const uint64_t trio_sizes[4] = { 512ULL << 20, 256ULL << 20, 128ULL << 20, 64ULL << 20 };
+        const uint64_t trio_ion_cap  = 5120ULL << 20;
+        uint64_t trio_used = 0ULL;
+        for (int sz_i = 0; sz_i < 4; sz_i++) {
+            uint64_t csz = trio_sizes[sz_i];
+            while (tot_alloc + csz <= total_budget_b &&
+                   trio_used + csz <= trio_ion_cap &&
+                   eng->n_t2_chunks < 12u && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
+                void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
+                if (!p) break;
+                int fd = rpcmem_to_fd(p);
+                uint32_t idx = eng->n_t2_chunks++;
+                q4_rpc_chunk_desc_t *c2 = &eng->t2_chunks[idx];
+                c2->host_ptr   = (uint8_t *)p;
+                c2->dsp_addr   = 0ULL;
+                c2->dmabuf_fd  = fd;
+                c2->region_id  = 100u + idx;
+                c2->size_bytes = (size_t)csz;
+                eng->t2_chunk_is_rpcmem[idx]  = true;
+                eng->t2_chunk_dsp_mapped[idx] = false;
+                eng->t2_chunk_va_mapped[idx]  = false;
+                eng->hw.t2_ecache_bytes += csz;
+                tot_alloc += csz;
+                trio_used += csz;
+                t2_ion_cnt++;
+            }
+        }
+        if (t2_ion_cnt == 0u && eng->cfg.verbose) {
+            fprintf(stderr, "[q4-npu] WARN: trio ION rpcmem alloc returned 0 slabs; using heap fallback\n");
+        }
+    }
     if (eng->cfg.tier2_mode == Q4_T2_DMA40) {
         const uint64_t ext_sizes[4] = { 512ULL << 20, 256ULL << 20, 128ULL << 20, 64ULL << 20 };
         for (int sz_i = 0; sz_i < 4; sz_i++) {
@@ -1845,7 +1906,7 @@ dma40_fallback:
             eng->hw.extended_map = true;
         }
     }
-    if (t2_dma40_cnt == 0u) {
+    if (t2_dma40_cnt == 0u && t2_ion_cnt == 0u) {
         const uint64_t t2_sizes[3] = { 256ULL << 20, 128ULL << 20, 64ULL << 20 };
         for (int sz_i = 0; sz_i < 3; sz_i++) {
             uint64_t csz = t2_sizes[sz_i];
@@ -1874,12 +1935,12 @@ dma40_fallback:
         }
     }
     if (eng->cfg.verbose) {
-        fprintf(stderr, "[q4-npu] budget=%.1f MiB: T1=%.1f MiB (cap=%.1f), T2=%.1f MiB (heap=%u, dma40=%u)\n",
+        fprintf(stderr, "[q4-npu] budget=%.1f MiB: T1=%.1f MiB (cap=%.1f), T2=%.1f MiB (heap=%u, dma40=%u, ion_gpu=%u)\n",
                 (double)total_budget_b / 1048576.0, (double)t1_used / 1048576.0,
                 (double)t1_cap / 1048576.0, (double)eng->hw.t2_ecache_bytes / 1048576.0,
-                t2_heap_cnt, t2_dma40_cnt);
+                t2_heap_cnt, t2_dma40_cnt, t2_ion_cnt);
     }
-    eng->t2_is_rpcmem          = (t2_dma40_cnt > 0u);
+    eng->t2_is_rpcmem          = (t2_dma40_cnt > 0u || t2_ion_cnt > 0u);
     eng->t1_used_bytes         = t1_used;
     eng->t1_cap_bytes          = t1_cap;
     eng->tot_alloc_bytes       = tot_alloc;
@@ -1969,7 +2030,9 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     if (eng->has_rm) {
         memset(&cmd, 0, sizeof(cmd)); memset(&cpl, 0, sizeof(cpl));
         cmd.opcode  = Q4_OP_INIT;
-        cmd.batch_k = Q4_LIVE_MAX_BATCH_K;
+        /* Size CDSP scratch to 32 by default (0 extra PD heap); expand to 64 on --prefill-chunk > 32 (#204) */
+        cmd.batch_k = (eng->cfg.prefill_chunk > Q4_DEFAULT_PREFILL_CHUNK)
+                    ? Q4_LIVE_MAX_BATCH_K : Q4_DEFAULT_PREFILL_CHUNK;
         int irc = eng_ring_submit(eng, &cmd, &cpl, 15000u);
         if (irc != Q4_OK) {
             if (eng->cfg.verbose) log_ring_diag(eng, "Q4_OP_INIT", irc, cpl.status);
@@ -2183,13 +2246,25 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 if (local.prefetch_experts > 0) {
                     q4_ecache_set_prefetch(eng->ecache, local.prefetch_experts);
                 }
-                if (eng->io_scratch_host && eng->rm_experts && eng->cfg.tier2_mode == Q4_T2_HYBRID_CPU) {
+                if (eng->io_scratch_host && eng->rm_experts &&
+                    (eng->cfg.tier2_mode == Q4_T2_HYBRID_CPU || eng->cfg.tier2_mode == Q4_T2_TRIO)) {
                     (void)q4_ecache_bind_offload(
                         eng->ecache, eng->rm_experts,
                         eng->rm_hdr.expert_inter_size ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER,
                         (const float *)(eng->io_scratch_host + eng->io_lo.cpu_x_moe_off),
                         (float *)(eng->io_scratch_host + eng->io_lo.cpu_y_out_off),
                         eng->io_scratch_fd);
+                    if (eng->cfg.tier2_mode == Q4_T2_TRIO) {
+                        if (eng->n_t2_chunks == 0u ||
+                            q4_ecache_bind_gpu_offload(eng->ecache, eng->t2_chunks, eng->n_t2_chunks,
+                                                       eng->cfg.gpu_t2_share, local.verbose) != 0) {
+                            if (local.verbose) {
+                                fprintf(stderr, "[q4-npu] WARN: trio OpenCL unavailable; falling back to hybrid-cpu\n");
+                            }
+                            eng->cfg.tier2_mode = Q4_T2_HYBRID_CPU;
+                            q4_ecache_set_tier2_mode(eng->ecache, Q4_T2_HYBRID_CPU);
+                        }
+                    }
                 }
             }
             if (eng->ecache && local.expert_profile_in && local.expert_profile_in[0]) {
@@ -2299,7 +2374,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
         print_scale_audit(f, "rm_scale_audit", &hw->rm_scale_audit);
         if (eng->rm_experts && eng->rm_hdr.expert_count > 0) {
             uint32_t g_cnt[64] = {0}, d_cnt[64] = {0};
-            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, fwht = 0;
+            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fwht = 0;
             uint64_t sum_b = 0;
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
                 const q4_expert_desc_t *ed = &eng->rm_experts[i];
@@ -2308,14 +2383,15 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
                 if (ed->total_bytes < min_b) min_b = ed->total_bytes;
                 if (ed->total_bytes > max_b) max_b = ed->total_bytes;
                 sum_b += ed->total_bytes;
-                if (ed->layout_mode == Q4_LAYOUT_HVX_TILE32) tile32++;
+                if (ed->layout_mode == Q4_LAYOUT_HVX_TILE32)    tile32++;
+                if (ed->layout_mode == Q4_LAYOUT_HVX_TRELLIS32) trellis32++;
                 if (ed->fwht_block_size > 0) fwht++;
             }
-            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u fwht=%u\n",
+            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u trellis32=%u fwht=%u\n",
                     (unsigned long long)eng->rm_hdr.expert_count,
                     min_b / 1024u,
                     ((double)sum_b / (double)eng->rm_hdr.expert_count) / 1024.0,
-                    max_b / 1024u, tile32, fwht);
+                    max_b / 1024u, tile32, trellis32, fwht);
             fprintf(f, "  gate_qtypes   :");
             for (uint16_t q = 0; q < 64; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
             fprintf(f, "\n  down_qtypes   :");
@@ -2345,7 +2421,7 @@ void q4_engine_set_layer_slice(q4_engine_t *eng, uint32_t layer_slice) {
 }
 
 uint32_t q4_engine_prefill_chunk(const q4_engine_t *eng) {
-    if (!eng || eng->cfg.prefill_chunk == 0u) return Q4_LIVE_MAX_BATCH_K;
+    if (!eng || eng->cfg.prefill_chunk == 0u) return Q4_DEFAULT_PREFILL_CHUNK;
     return (eng->cfg.prefill_chunk > Q4_LIVE_MAX_BATCH_K) ? Q4_LIVE_MAX_BATCH_K : eng->cfg.prefill_chunk;
 }
 
@@ -2532,6 +2608,20 @@ void q4_engine_close(q4_engine_t *eng) {
                         (unsigned long long)ecs.t2_scalar_fallback_calls,
                         (unsigned long long)ecs.t2_dma40_hits,
                         (unsigned long long)ecs.dali_skip_promotions);
+            }
+            if (ecs.t2_gpu_active || ecs.t2_gpu_calls > 0 || ecs.t2_gpu_fallbacks > 0) {
+                double gbw = (ecs.t2_gpu_ns > 0)
+                    ? ((double)ecs.t2_gpu_bytes / (double)ecs.t2_gpu_ns)
+                    : 0.0;
+                fprintf(stderr,
+                        "[q4-npu] tier2_gpu: calls=%llu experts=%llu bytes=%.1f MiB time=%.2f ms "
+                        "(%.1f GB/s) zero_copy=%s fallback=%llu\n",
+                        (unsigned long long)ecs.t2_gpu_calls,
+                        (unsigned long long)ecs.t2_gpu_experts,
+                        (double)ecs.t2_gpu_bytes / 1048576.0,
+                        (double)ecs.t2_gpu_ns * 1e-6, gbw,
+                        ecs.t2_gpu_zero_copy ? "yes" : "no",
+                        (unsigned long long)ecs.t2_gpu_fallbacks);
             }
         }
         q4_ecache_drain_prefetch(eng->ecache);

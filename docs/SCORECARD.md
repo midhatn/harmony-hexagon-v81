@@ -89,6 +89,25 @@
 | `qwen4_hvx_a.q4rm` *(Colab)* | `Q4-RM11-HVX` Profile A (`~3.00 bpw` exp) | `TBD` (~13.4–13.6 GB) | `~1.6–1.8 GiB` + `~6.0–6.2 GiB` cache | N/A (from BF16) | `TBD` | `TBD` | `TBD` | Planned |
 | `qwen4_hvx_b.q4rm` *(Colab)* | `Q4-RM11-HVX` Profile B (`~2.60 bpw` exp) | `TBD` (~11.8–12.0 GB) | `~1.5–1.8 GiB` + `~6.1–6.3 GiB` cache | N/A (from BF16) | `TBD` | `TBD` | `TBD` | Planned |
 
+### 2B. Harmony Quant v1 / v2 / v3 True-BF16 Eval Matrix (`A100-80GB` / `V100`, `4,096` tok, Exact BF16 Engram)
+
+*(Apples-to-apples `eval_corpus_16x256.npz`: 16×256 tokens across `code`, `general`, `math`, `multilingual`, `wikitext2`; `BF16 PPL = 7.9848`; exact `engram_bf16.q4e`. All v3 containers verified `[PASS]` by `tests/q4_format_verifier.py` — `hw_quant/out_v3/v3_eval_{bal11g,iq13g,max17g}_q8.json` & `v3_eval_max17g_bf16.json`.)*
+
+| Pack / Generation | Codec / Layout | Exact Disk Size (`B` / `GB`) | Exp BPW | PPL (`BF16=7.9848`) | Mean KLD (`Δ` vs prev) | Top-1 | Top-5 | Sure Flips (`n=1,437`) | SHA-256 | Gate (`≤ 0.12`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| **`V3_max_17g` ★★★** *(v3)* | `FNT-i8` `TRELLIS32` + `Q8` dense | `20,360,888,320` (`20.361 GB`) | `4.066` | `8.1227` | **`0.05445` (`−16.0%` vs v2)** | **`90.58%`** | **`99.61%`** | **`3` (`0.21%`)** | `93680151...` | **PASS** |
+| *`V3_max_17g` (`dense=bf16` abl.)* | `FNT-i8` + BF16 dense | *(ablation)* | `4.066` | `8.0532` | `0.05243` (`+0.00202` Q8 tax) | `90.67%` | `99.61%` | `4` (`0.28%`) | — | *(Ablation)* |
+| **`V3_iq_13g` ★★** *(v3)* | `FNT-i8` `TRELLIS32` + `Q8` dense | `16,339,075,072` (`16.339 GB`) | `3.068` | `8.1640` | **`0.11105` (`−21.2%` vs v2)** | `86.77%` | `98.83%` | `12` (`0.84%`) | `d48d653e...` | **PASS** |
+| **`V3_bal_11g` ★** *(v3)* | `FNT-i8` `TRELLIS32` + `Q8` dense | `14,290,419,712` (`14.290 GB`) | `2.559` | `8.2822` | `0.17727` (`−40.5%` vs `B_safe`) | `84.06%` | `98.24%` | `12` (`0.84%`) | `1750174e...` | Compact (`>0.12`) |
+| `W4_max_v2` *(v2)* | `TILE32` `W4/Q8_G64` | `21,234,352,128` (`21.234 GB`) | `4.283` | `8.0711` | `0.06486` (`−4.3%` vs v1) | `89.67%` | `99.51%` | `7` (`0.49%`) | `ce50b6f6...` | **PASS** |
+| `A_iq_v2` *(v2)* | `TILE32` `W3/W4/W6` | `16,789,569,536` (`16.790 GB`) | `3.268` | `8.2760` | `0.14100` (`−11.8%` vs v1) | `85.67%` | `98.41%` | `17` (`1.18%`) | `8b085649...` | `FAIL (>0.12)` |
+| `W4_max` *(v1)* | `TILE32` `W4/Q8_G64` | `21,142,601,728` (`21.143 GB`) | `4.283` | `8.1490` | `0.06774` | `90.48%` | `99.41%` | `5` (`0.35%`) | `aee4c8df...` | **PASS** |
+| `A_iq` *(v1)* | `TILE32` `W3/W4/W6` | `16,613,146,624` (`16.613 GB`) | `3.268` | `8.5254` | `0.15994` | `85.42%` | `98.49%` | `19` (`1.32%`) | `507a7fd9...` | `FAIL (>0.12)` |
+| `B_safe` *(v1)* | `TILE32` `W2/W3/W4` | `13,661,798,400` (`13.662 GB`) | — | `8.8597` | `0.29768` | `79.91%` | `97.05%` | `23` (`1.60%`) | `5cf64c5f...` | Dropped |
+
+*Domain highlights:* `V3_max_17g`: **`code KLD=0.01139` (`98.05%` top-1, `0/383` flips)**, **`math KLD=0.02512` (`95.12%`, `0/275` flips)**, `−0.87 GB` smaller than `W4_max_v2`; `V3_iq_13g`: **`0/801`** code+general+math sure flips, `−0.45 GB` smaller than `A_iq_v2`; `V3_bal_11g`: beats published `omko-ai QNN 0.189` with **`85.5%` live RAM hit** on SM8850 (`9.5 GiB` `dma40`).
+*Full v3 SHA-256:* `V3_max_17g` = `93680151e45de89520f461dfaa9d695d8694e4f7f6e3c5f489b5325e68ed6b04` · `V3_iq_13g` = `d48d653eafaf76cedaef5aadf14b0d54fcb012d04cb8e4ebc6e4f60141dc0cc5` · `V3_bal_11g` = `1750174ea365b8c05603302f9546a80bb07140a583da0ddc63382d7eb7af2319`.
+
 ---
 
 ## 3. Staged Shipping Gates & Rollback Tags
@@ -114,6 +133,23 @@
 | Stage 3 (`IQ3_XXS`) | `auto` | `4096` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | — |
 | Stage 3 (`Q4-RM11-HVX`) | `mtp` | `512` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | — |
 | Stage 3 (`Q4-RM11-HVX`) | `dflash2` | `512` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | — |
+
+### 4B. Live `arm8_fnti8_fast.so` (`766c15fa`) + `q4-npu` v3.2 (`e8a528b6`) SM8850 Showdown (`#241`, `2.112 GHz` Stock)
+
+*(Ending battery `43%` / `41.0 °C`, `0` `rc=-13`, `0` fallbacks, `k10=0`, `k11=6.28479`, `engram_ram_mb=0.0`. Full report in `tests/BENCHMARK_REPORT.md` §1–§12.)*
+
+| Pack / Mode | Workload | Cache Hit | `read` (`tok/s`) | `write` (`tok/s`, `/GHz`) | `zm` (`tok/s`) | Gain vs `arm7` / Notes |
+| :--- | :--- | :---: | ---: | ---: | ---: | :--- |
+| **`V3_bal_11g` `dma40 9.5G` (unp)** | `pp=4 tg=16 off` | **`85.5%`** | `4.32` | **`4.93` (`2.33`, `428M pcyc`)** | `6.49` | **`3.45×` w vs `arm7` (`1.43`) — new `pp4 tg16` record!** |
+| `V3_bal_11g` `dma40 9.5G` (`-v`) | `pp=4 tg=16 off` | `85.5%` | `4.19` | `3.36` | `5.24` | `moe_hit 704.8→139.5 ms` (**`5.05×`!**), `moe_miss 4919→969 ms` (**`5.08×`!**) |
+| **`V3_bal_11g` `pp=128 c64` (`7G`)** | `151 tok` | — | `4.7` | **`5.1` (`2.41`)** | **`9.5`** | **First `>5 tok/s` decode (`3.19×` w, UFS `10.1 GB` `−48%`)** |
+| **`V3_bal_11g` Edit `mtp1+ngram`** | `351 tok` | — | `5.6` | **`4.5`** | `8.6` | **`AL=4.36 (76%)`, UFS `18.97 GB` (`−72.5%` vs `69.0`), byte-exact vs `W4_max_v2`!** |
+| `V3_bal_11g` `hybrid-cpu 9.5G` | `pp=4 tg=16 off` | — | — | `1.46` (unp) / `1.20` (`-v`) | — | NEON **`0.27 GB/s` (`2.24×` vs `0.12`)** *(screen-off Doze throttled)* |
+| `V3_bal_11g` `trio 9.5G` (`10/10` ION) | `pp=4 tg=16 off` | — | `2.24` | `1.08` (`-v`) | — | Adreno OpenCL **`0.15 GB/s` (`2.49×` vs `0.06`, `fallback=0`)** |
+| `W4_max_v2` `dsp_prof` (`arm4 → arm8`) | `16` cmds | — | — | — | — | **`hc 1223→244.5 ms (5.00×)`**, **`lm_head 136.7 ms (61.4 GB/s)`**, `gdn 440.2 ms` |
+
+- **Tri-engine `V3_bal_11g` exact parity (`tok1=760`, `rollback_exact=true`, `5/5` exact `[2614,220,328,1324,359]`):** `HVX↔NEON = 0.9999646`, `HVX↔CL = 0.9999707`, `NEON↔CL = 0.9999752`; `arm8 HVX` vs `arm7 HVX` = **`cos=1.0000000, max=0.0` (0-ULP bit-exact!)**.
+- **Note:** `arm4→arm8→arm4` wall-clock CCC logged `VOID` due to screen-off battery Doze (`3.65–17.99%` host drift; DSP `arm4` C1/C2 control drift was `0.06–0.16%`). Re-run plugged-in for formal `ACCEPT` stamp. Live `:8080` dynamic `/v1/models` check **PASS (`RC=0`, `0` broken UTF-8)**.
 
 ---
 

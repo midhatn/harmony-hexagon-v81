@@ -1124,3 +1124,344 @@ q4_hvx_gdn_state_step_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_state_step_f32_v81, .-q4_hvx_gdn_state_step_f32_v81
+
+
+/* ===========================================================================
+ * Arm 6: HVX FP32 vector scale: y[i] *= alpha  (n_elems mult of 32, 128B aligned)
+ *   void q4_hvx_vec_scale_f32_v81(float *y, float alpha, uint32_t n_elems);
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_vec_scale_f32_v81
+    .type  q4_hvx_vec_scale_f32_v81, @function
+q4_hvx_vec_scale_f32_v81:
+{
+    r2 = lsr(r2, #5)
+}
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+    v4 = vsplat(r1)
+}
+{
+    loop0(.Lvec_scale_loop, r2)
+}
+    .falign
+.Lvec_scale_loop:
+{
+    v0 = vmem(r0+#0)
+}
+{
+    v0.qf32 = vmpy(v0.sf, v4.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmem(r0++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_vec_scale_f32_v81, .-q4_hvx_vec_scale_f32_v81
+
+
+/* ===========================================================================
+ * Arm 6: HVX FP32 fused scale+axpy: acc[i] = acc[i] * alpha + v[i] * beta
+ *   void q4_hvx_vec_scale_axpy_f32_v81(float *acc, const float *v,
+ *                                      float alpha, float beta, uint32_t n_elems);
+ *   Used in QSA GQA-8 online-softmax rescale + update (NG-ISA-11 safe!).
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_vec_scale_axpy_f32_v81
+    .type  q4_hvx_vec_scale_axpy_f32_v81, @function
+q4_hvx_vec_scale_axpy_f32_v81:
+{
+    r4 = lsr(r4, #5)
+}
+{
+    p0 = cmp.gtu(r4, #0)
+    if (!p0.new) jumpr:nt r31
+    v4 = vsplat(r2)
+}
+{
+    v5 = vsplat(r3)
+    loop0(.Lvec_saxpy_loop, r4)
+}
+    .falign
+.Lvec_saxpy_loop:
+{
+    v0 = vmem(r0+#0)
+}
+{
+    v1 = vmem(r1++#1)
+    v2.qf32 = vmpy(v0.sf, v4.sf)
+}
+{
+    v3.qf32 = vmpy(v1.sf, v5.sf)
+    v2.sf = v2.qf32
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    v2.qf32 = vadd(v2.sf, v3.sf)
+}
+{
+    v2.sf = v2.qf32
+}
+{
+    vmem(r0++#1) = v2
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_vec_scale_axpy_f32_v81, .-q4_hvx_vec_scale_axpy_f32_v81
+
+
+/* ===========================================================================
+ * Arm 6: HVX 0-ULP QSA KV INT8 group-64 dequant (256 elems = 4 groups of 64)
+ *   void q4_hvx_dequant_i8_g64_256_v81(const int8_t *ks_256,
+ *                                      const float *sk_4,
+ *                                      float *out_256_128b);
+ *   Uses vmemu on ks_256 (safe for any alignment); out_256_128b MUST be 128B aligned.
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_dequant_i8_g64_256_v81
+    .type  q4_hvx_dequant_i8_g64_256_v81, @function
+q4_hvx_dequant_i8_g64_256_v81:
+{
+    r8 = ##0x4B400000              /* 1.5 * 2^23 exact int32->sf bias */
+    r6 = #-2                       /* vshuff halfword ctrl */
+    r7 = #-4                       /* vshuff word ctrl */
+}
+{
+    v20 = vsplat(r8)
+    loop0(.Ldq_i8_256_loop, #2)
+}
+    .falign
+.Ldq_i8_256_loop:
+{
+    v0 = vmemu(r0++#1)             /* 128 signed int8 (2 groups of 64) */
+}
+{
+    v3:2.h = vsxt(v0.b)
+    r8 = memw(r1+#0)               /* sk[2i] */
+    r9 = memw(r1+#4)               /* sk[2i+1] */
+    r1 = add(r1, #8)
+}
+{
+    v3:2 = vshuff(v3, v2, r6)      /* v2=g0[0..63] i16, v3=g1[0..63] i16 */
+    v18 = vsplat(r8)
+    v19 = vsplat(r9)
+}
+{
+    v5:4.w = vsxt(v2.h)
+}
+{
+    v5:4 = vshuff(v5, v4, r7)      /* v4=g0[0..31], v5=g0[32..63] i32 */
+}
+{
+    v7:6.w = vsxt(v3.h)
+    v4.w = vadd(v4.w, v20.w)
+    v5.w = vadd(v5.w, v20.w)
+}
+{
+    v7:6 = vshuff(v7, v6, r7)      /* v6=g1[0..31], v7=g1[32..63] i32 */
+}
+{
+    v4.qf32 = vsub(v4.sf, v20.sf)
+    v5.qf32 = vsub(v5.sf, v20.sf)
+    v6.w = vadd(v6.w, v20.w)
+    v7.w = vadd(v7.w, v20.w)
+}
+{
+    v4.sf = v4.qf32
+    v6.qf32 = vsub(v6.sf, v20.sf)
+}
+{
+    v5.sf = v5.qf32
+    v7.qf32 = vsub(v7.sf, v20.sf)
+    v4.qf32 = vmpy(v4.sf, v18.sf)
+}
+{
+    v6.sf = v6.qf32
+    v4.sf = v4.qf32
+    v5.qf32 = vmpy(v5.sf, v18.sf)
+}
+{
+    v7.sf = v7.qf32
+    v5.sf = v5.qf32
+    v6.qf32 = vmpy(v6.sf, v19.sf)
+}
+{
+    v6.sf = v6.qf32
+    v7.qf32 = vmpy(v7.sf, v19.sf)
+    vmem(r2++#1) = v4
+}
+{
+    v7.sf = v7.qf32
+    vmem(r2++#1) = v5
+}
+{
+    vmem(r2++#1) = v6
+}
+{
+    vmem(r2++#1) = v7
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dequant_i8_g64_256_v81, .-q4_hvx_dequant_i8_g64_256_v81
+
+
+/* ===========================================================================
+ * Arm 6: HVX 0-ULP QSA KV K8V4 4-bit mid-riser dequant (256 elems = 128 B)
+ *   void q4_hvx_dequant_v4_g64_256_v81(const uint8_t *vs_128,
+ *                                      const float *sv_half_4,
+ *                                      const float *vc_256_or_null,
+ *                                      float *v_out_256_128b);
+ *   v_out[2i]   = (2*(vs[i]&15) - 15) * sv_half[i>>5] (+ vc[2i])
+ *   v_out[2i+1] = (2*(vs[i]>>4) - 15) * sv_half[i>>5] (+ vc[2i+1])
+ * =========================================================================== */
+.macro Q4_DQ_S8_128_OPT_ADD vsrc
+{
+    v3:2.h = vsxt(\vsrc\().b)
+    r8 = memw(r1+#0)
+    r9 = memw(r1+#4)
+    r1 = add(r1, #8)
+}
+{
+    v3:2 = vshuff(v3, v2, r6)
+    v18 = vsplat(r8)
+    v19 = vsplat(r9)
+}
+{
+    v5:4.w = vsxt(v2.h)
+}
+{
+    v5:4 = vshuff(v5, v4, r7)
+}
+{
+    v7:6.w = vsxt(v3.h)
+    v4.w = vadd(v4.w, v20.w)
+    v5.w = vadd(v5.w, v20.w)
+}
+{
+    v7:6 = vshuff(v7, v6, r7)
+}
+{
+    v4.qf32 = vsub(v4.sf, v20.sf)
+    v5.qf32 = vsub(v5.sf, v20.sf)
+    v6.w = vadd(v6.w, v20.w)
+    v7.w = vadd(v7.w, v20.w)
+}
+{
+    v4.sf = v4.qf32
+    v6.qf32 = vsub(v6.sf, v20.sf)
+}
+{
+    v5.sf = v5.qf32
+    v7.qf32 = vsub(v7.sf, v20.sf)
+    v4.qf32 = vmpy(v4.sf, v18.sf)
+}
+{
+    v6.sf = v6.qf32
+    v4.sf = v4.qf32
+    v5.qf32 = vmpy(v5.sf, v18.sf)
+}
+{
+    v7.sf = v7.qf32
+    v5.sf = v5.qf32
+    v6.qf32 = vmpy(v6.sf, v19.sf)
+}
+{
+    v6.sf = v6.qf32
+    v7.qf32 = vmpy(v7.sf, v19.sf)
+}
+{
+    v7.sf = v7.qf32
+    if (!p2) jump 1f
+}
+{
+    v8 = vmemu(r2++#1)
+}
+{
+    v9 = vmemu(r2++#1)
+    v4.qf32 = vadd(v4.sf, v8.sf)
+}
+{
+    v10 = vmemu(r2++#1)
+    v4.sf = v4.qf32
+}
+{
+    v11 = vmemu(r2++#1)
+    v5.qf32 = vadd(v5.sf, v9.sf)
+}
+{
+    v6.qf32 = vadd(v6.sf, v10.sf)
+    v5.sf = v5.qf32
+}
+{
+    v7.qf32 = vadd(v7.sf, v11.sf)
+    v6.sf = v6.qf32
+}
+{
+    v7.sf = v7.qf32
+}
+1:
+{
+    vmem(r3++#1) = v4
+}
+{
+    vmem(r3++#1) = v5
+}
+{
+    vmem(r3++#1) = v6
+}
+{
+    vmem(r3++#1) = v7
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_dequant_v4_g64_256_v81
+    .type  q4_hvx_dequant_v4_g64_256_v81, @function
+q4_hvx_dequant_v4_g64_256_v81:
+{
+    v0 = vmemu(r0+#0)              /* 128 packed nibble pairs (256 elems) */
+    r8 = ##0x0F0F0F0F
+    p2 = cmp.gtu(r2, #0)           /* vc != NULL? */
+}
+{
+    v16 = vsplat(r8)
+    r9 = ##0x4B400000
+    r4 = #-1                       /* vshuff byte interleave */
+    r5 = #4                        /* nibble shift */
+}
+{
+    v20 = vsplat(r9)
+    v1 = vand(v0, v16)             /* even q0 in [0..15] */
+    v2.uh = vlsr(v0.uh, r5)
+    r6 = #-2
+}
+{
+    v2 = vand(v2, v16)             /* odd q1 in [0..15] */
+    v1.b = vadd(v1.b, v1.b)        /* 2*q0 */
+    r7 = #-4
+}
+{
+    v2.b = vadd(v2.b, v2.b)        /* 2*q1 */
+    v1.b = vsub(v1.b, v16.b)       /* 2*q0 - 15 (signed i8) */
+}
+{
+    v2.b = vsub(v2.b, v16.b)       /* 2*q1 - 15 (signed i8) */
+}
+{
+    v23:22 = vshuff(v2, v1, r4)    /* v22=elems[0..127], v23=elems[128..255] */
+}
+    Q4_DQ_S8_128_OPT_ADD v22
+    Q4_DQ_S8_128_OPT_ADD v23
+{
+    jumpr r31
+}
+    .size q4_hvx_dequant_v4_g64_256_v81, .-q4_hvx_dequant_v4_g64_256_v81
