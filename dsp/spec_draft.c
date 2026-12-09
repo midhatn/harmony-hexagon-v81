@@ -19,6 +19,16 @@
 #include <math.h>
 #include <float.h>
 
+#ifdef __hexagon__
+static inline void *sp_alloc128(size_t bytes) {
+    return memalign(128u, (bytes + 127u) & ~(size_t)127u);
+}
+#else
+static inline void *sp_alloc128(size_t bytes) {
+    return malloc(bytes);
+}
+#endif
+
 static inline float sp_sigmoid(float x) {
     if (x >= 0.0f) {
         float e = expf(-x);
@@ -49,9 +59,9 @@ static int sp_load_embd_row(q4_engine_ctx_t *ctx, uint32_t tok_id, float *dst) {
  * 1. Dec 7 2026 Multi-Token Prediction — MTP (blk.40)
  * ========================================================================= */
 
-int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *embd_next,
-                         uint32_t pos, uint32_t step_flags, float *R_out,
-                         float *x_head_out, float *logits_out, q4_prof_t *prof) {
+static int sp_mtp_step_impl(q4_engine_ctx_t *ctx, const float *R_in, const float *embd_next,
+                            uint32_t pos, const int32_t *pos_3d_1tok, uint32_t step_flags,
+                            float *R_out, float *x_head_out, float *logits_out, q4_prof_t *prof) {
     if (!ctx || !ctx->ready || !R_in || !embd_next) return Q4_ERR_INVALID_ARG;
     const uint32_t L = Q4_MTP_LAYER_ID;
     const q4_tensor_view_t *w_enorm = &ctx->layer_t[L][Q4_TID_NEXTN_ENORM];
@@ -73,14 +83,12 @@ int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *e
     const int   per_str = ((step_flags & Q4_STEP_FLAG_MTP_HNORM_STREAM) ||
                            (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_MTP_HNORM_PER_STR))) ? 1 : 0;
 
-    float *r_m    = (float *)malloc(8192u * sizeof(float));
-    float *h_norm = (float *)malloc(8192u * sizeof(float));
-    float *e_norm = (float *)malloc(2048u * sizeof(float));
-    float *e2     = (float *)malloc(2048u * sizeof(float));
-    if (!r_m || !h_norm || !e_norm || !e2) {
-        free(r_m); free(h_norm); free(e_norm); free(e2);
-        return Q4_ERR_INTERNAL;
-    }
+    float *mtp_arena = (float *)sp_alloc128((8192u + 8192u + 2048u + 2048u) * sizeof(float));
+    if (!mtp_arena) return Q4_ERR_INTERNAL;
+    float *r_m    = mtp_arena;
+    float *h_norm = r_m    + 8192u;
+    float *e_norm = h_norm + 8192u;
+    float *e2     = e_norm + 2048u;
 
     const float *enw = (w_enorm->qtype == Q4_QT_F32) ? (const float *)w_enorm->data : NULL;
     const float *hnw = (w_hnorm->qtype == Q4_QT_F32) ? (const float *)w_hnorm->data : NULL;
@@ -118,11 +126,11 @@ int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *e
     }
     for (uint32_t c = 0u; c < 4u; c++) {
         float *rc = r_m + (size_t)c * 2048u;
+#ifdef __hexagon__
+        if (!use_ref) { q4_hvx_vec_add_f32_v81(rc, rc, e2, 2048u); continue; }
+#endif
         for (uint32_t d = 0u; d < 2048u; d++) rc[d] += e2[d];
     }
-    free(h_norm);
-    free(e_norm);
-    free(e2);
 
     /* 3. Transformer layer (blk.40 QSA + blk.40 MoE) */
     uint32_t inner_flags = step_flags & ~Q4_STEP_FLAG_VERIFY_NOMUT;
@@ -135,7 +143,7 @@ int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *e
                &ctx->layer_t[L][Q4_TID_HC_ATTN_UP],
                inner_flags, ctx->buf_mixed, inj);
 
-    int rc = q4_qsa_layer_forward(ctx, L, ctx->buf_mixed, 1u, pos, NULL,
+    int rc = q4_qsa_layer_forward(ctx, L, ctx->buf_mixed, 1u, pos, pos_3d_1tok,
                                   inner_flags, ctx->buf_out, NULL);
     if (rc != Q4_OK) { free(r_m); return rc; }
     q4_hc_write(r_m, ctx->buf_out, inj, 1u);
@@ -171,10 +179,17 @@ int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *e
         }
     }
 
-    free(r_m);
+    free(mtp_arena);
     ctx->state->mtp_seq_len = pos + 1u;
     if (prof) prof->mtp_pcycles += q4_read_pcycles() - c0;
     return Q4_OK;
+}
+
+int q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *embd_next,
+                         uint32_t pos, uint32_t step_flags, float *R_out,
+                         float *x_head_out, float *logits_out, q4_prof_t *prof) {
+    return sp_mtp_step_impl(ctx, R_in, embd_next, pos, NULL, step_flags,
+                            R_out, x_head_out, logits_out, prof);
 }
 
 int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) {
@@ -189,14 +204,24 @@ int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl
     float *emb_row = (float *)malloc(Q4_HIDDEN_SIZE * sizeof(float));
     if (!emb_row) return Q4_ERR_INTERNAL;
     const uint32_t *toks = cmd->tokens_vaddr ? (const uint32_t *)(uintptr_t)cmd->tokens_vaddr : NULL;
-    const float    *embs = ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr)
+    const uint32_t emb_mask = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE;
+    const float    *embs = ((cmd->flags & emb_mask) && cmd->embd_in_vaddr)
                          ? (const float *)(uintptr_t)cmd->embd_in_vaddr : NULL;
     const int emb_bf16   = ((cmd->arg[7] & 1ULL) != 0ULL);
+    const int emb_f16    = (((cmd->flags & Q4_STEP_FLAG_EMBD_OVERRIDE) != 0u) &&
+                            ((cmd->arg[7] & 4ULL) != 0ULL));
+    const int32_t *pos_3d = ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) &&
+                             cmd->pos_3d_vaddr)
+                          ? (const int32_t *)(uintptr_t)cmd->pos_3d_vaddr : NULL;
 
     for (uint32_t t = 0u; t < K; t++) {
         const float *et = NULL;
         if (embs) {
-            if (emb_bf16) {
+            if (emb_f16) {
+                const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
+                for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+                et = emb_row;
+            } else if (emb_bf16) {
                 const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
                 for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
                 et = emb_row;
@@ -211,9 +236,9 @@ int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl
             free(emb_row);
             return Q4_ERR_INVALID_ARG;
         }
-        int rc = q4_spec_mtp_step_ref(ctx, R_seq + (size_t)t * 8192u, et,
-                                      cmd->pos_start + t, cmd->flags,
-                                      NULL, NULL, NULL, cpl ? &cpl->prof : NULL);
+        int rc = sp_mtp_step_impl(ctx, R_seq + (size_t)t * 8192u, et,
+                                  cmd->pos_start + t, pos_3d ? (pos_3d + (size_t)t * 3u) : NULL,
+                                  cmd->flags, NULL, NULL, NULL, cpl ? &cpl->prof : NULL);
         if (rc != Q4_OK) { free(emb_row); return rc; }
     }
     free(emb_row);
@@ -252,11 +277,20 @@ int q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) 
     float *x_head  = ex_buf + Q4_HIDDEN_SIZE;
     uint32_t tok_cur = cmd->anchor_token_id;
     const int emb_bf16 = ((cmd->arg[7] & 1ULL) != 0ULL);
+    const int emb_f16  = (((cmd->flags & Q4_STEP_FLAG_EMBD_OVERRIDE) != 0u) &&
+                          ((cmd->arg[7] & 4ULL) != 0ULL));
+    const uint32_t emb_mask = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE;
+    const int32_t *pos_3d = ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) &&
+                             cmd->pos_3d_vaddr)
+                          ? (const int32_t *)(uintptr_t)cmd->pos_3d_vaddr : NULL;
 
     for (uint32_t s = 0u; s < steps; s++) {
         const float *et = emb_row;
-        if (s == 0u && (cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
-            if (emb_bf16) {
+        if (s == 0u && (cmd->flags & emb_mask) && cmd->embd_in_vaddr) {
+            if (emb_f16) {
+                const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+                for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+            } else if (emb_bf16) {
                 const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
                 for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
             } else {
@@ -268,11 +302,12 @@ int q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) 
         }
         float *l_dst = logits_out ? (logits_out + (size_t)s * V) : logits_tmp;
         float *h_dst = hidden_out ? (hidden_out + (size_t)s * 2048u) : x_head;
-        /* q4_spec_mtp_step_ref writes post-MoE residual to ctx->buf_r_mtp after reading r_cur. */
-        int rc = q4_spec_mtp_step_ref(ctx, r_cur, et, cmd->pos_start + s, cmd->flags,
-                                      NULL, h_dst,
-                                      (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL : l_dst,
-                                      cpl ? &cpl->prof : NULL);
+        /* sp_mtp_step_impl writes post-MoE residual to ctx->buf_r_mtp after reading r_cur. */
+        int rc = sp_mtp_step_impl(ctx, r_cur, et, cmd->pos_start + s,
+                                  pos_3d ? (pos_3d + (size_t)s * 3u) : NULL, cmd->flags,
+                                  NULL, h_dst,
+                                  (cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) ? NULL : l_dst,
+                                  cpl ? &cpl->prof : NULL);
         if (rc != Q4_OK) { free(ex_buf); free(logits_tmp); return rc; }
 
         if (!(cmd->accel_mask & Q4_ACCEL_GPU_LM_HEAD) && l_dst && V > 0u) {
@@ -361,11 +396,14 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
     if (ctx->state->df_epoch == 0u) ctx->state->df_epoch = 1u;
     const uint64_t ep_hi = (uint64_t)ctx->state->df_epoch << 32;
 
-    float *h_ctx = (float *)malloc((size_t)n_toks * 2048u * sizeof(float));
-    float *kc    = (float *)malloc((size_t)n_toks * 256u  * sizeof(float));
-    float *vc    = (float *)malloc((size_t)n_toks * 256u  * sizeof(float));
-    float *hnw   = (float *)malloc(2048u * sizeof(float));
-    if (!h_ctx || !kc || !vc || !hnw) { free(h_ctx); free(kc); free(vc); free(hnw); return Q4_ERR_INTERNAL; }
+    const size_t n_hctx = (size_t)n_toks * 2048u;
+    const size_t n_kv   = (size_t)n_toks * 256u;
+    float *ing_arena = (float *)sp_alloc128((n_hctx + 2u * n_kv + 2048u) * sizeof(float));
+    if (!ing_arena) return Q4_ERR_INTERNAL;
+    float *h_ctx = ing_arena;
+    float *kc    = h_ctx + n_hctx;
+    float *vc    = kc    + n_kv;
+    float *hnw   = vc    + n_kv;
 
     /* h_ctx = rms_norm(fc @ taps, hidden_norm, 2048, eps) */
     q4_linear_f32(ctx, df_glob(ctx, Q4_TID_DF_FC), taps_flat, n_toks, 0u, 2048u,
@@ -375,12 +413,13 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         q4_rms_norm_f32(h_ctx + (size_t)r * 2048u, h_ctx + (size_t)r * 2048u,
                         hnw, 2048u, eps, p1, use_r);
     }
-    free(hnw);
 
-    float knw[128];
+    float knw[128] __attribute__((aligned(128)));
     for (uint32_t l = 0u; l < n_layers; l++) {
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_K_PROJ), h_ctx, n_toks, 0u, 256u, step_flags, kc, 256u);
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_V_PROJ), h_ctx, n_toks, 0u, 256u, step_flags, vc, 256u);
+        q4_linear_pair_shared_x(ctx,
+                                df_lay(ctx, l, Q4_TID_DF_K_PROJ), 256u, kc, 256u,
+                                df_lay(ctx, l, Q4_TID_DF_V_PROJ), 256u, vc, 256u,
+                                h_ctx, n_toks, step_flags);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
 
         for (uint32_t r = 0u; r < n_toks; r++) {
@@ -406,11 +445,145 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         }
     }
 
-    free(h_ctx);
-    free(kc);
-    free(vc);
+    free(ing_arena);
     return Q4_OK;
 }
+
+#ifdef __hexagon__
+/* Arm 10: 8-thread parallel HVX DFlash2 helpers (conv2, SwiGLU, GQA-8 SWA attention). */
+typedef struct {
+    const float *X, *dyn, *base_w, *res;
+    float       *out;
+    uint32_t     dyn_col_off, blk_sz;
+} df_conv2_job_t;
+
+static void df_conv2_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const df_conv2_job_t *j = (const df_conv2_job_t *)arg;
+    for (uint32_t b = wid; b < j->blk_sz; b += nw) {
+        const float *db = j->dyn + (size_t)b * 512u + j->dyn_col_off;
+        float *ob       = j->out + (size_t)b * 2048u;
+        const float *rb = j->res ? (j->res + (size_t)b * 2048u) : NULL;
+        const float *x0 = j->X + (size_t)b * 2048u;
+        const float *x1 = (b >= 1u) ? (j->X + (size_t)(b - 1u) * 2048u) : NULL;
+        const float *b0 = j->base_w;
+        const float *b1 = j->base_w + 2048u;
+        const float *d0 = db;
+        const float *d1 = db + 128u;
+        for (uint32_t c = 0u; c < 2048u; c++) {
+            uint32_t g = c >> 4;
+            float acc = (b0[c] + d0[g]) * x0[c];
+            if (x1) acc += (b1[c] + d1[g]) * x1[c];
+            ob[c] = rb ? (rb[c] + acc) : acc;
+        }
+    }
+}
+
+typedef struct {
+    float       *mg;
+    const float *mu;
+    uint32_t     n_elems;
+} df_silu_job_t;
+
+static void df_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const df_silu_job_t *j = (const df_silu_job_t *)arg;
+    const uint32_t chunk = (j->n_elems + nw - 1u) / nw;
+    const uint32_t i0 = wid * chunk;
+    if (i0 >= j->n_elems) return;
+    const uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    for (uint32_t i = i0; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+}
+
+typedef struct {
+    const q4_engine_ctx_t *ctx;
+    uint32_t               layer;
+    uint32_t               B;
+    int64_t                s, j_lo, win;
+    uint64_t               ep_hi;
+    float                  scale;
+    const float           *q_blk; /* [B, 2048] 128B aligned */
+    const float           *k_blk; /* [B, 256]  128B aligned */
+    const float           *v_blk; /* [B, 256]  128B aligned */
+    float                 *ao;    /* [B, 2048] 128B aligned */
+} df_swa_job_t;
+
+static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const df_swa_job_t *j = (const df_swa_job_t *)arg;
+    const uint32_t n_units = j->B * Q4_DF_HEADS_KV; /* 8 * 2 = 16 */
+    float acc[8][128] __attribute__((aligned(128)));
+    float vf[128]     __attribute__((aligned(128)));
+    for (uint32_t u = wid; u < n_units; u += nw) {
+        const uint32_t b  = u >> 1;
+        const uint32_t kh = u & 1u;
+        int64_t min_j = j->s + (int64_t)b - j->win + 1;
+        if (min_j < j->j_lo) min_j = j->j_lo;
+        float m_max[8], l_sum[8];
+        for (uint32_t g = 0u; g < 8u; g++) { m_max[g] = -FLT_MAX; l_sum[g] = 0.0f; }
+        memset(acc, 0, sizeof(acc));
+        const float *qb = j->q_blk + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
+
+        for (int64_t jj = min_j; jj < j->s; jj++) {
+            if (jj + 4 < j->s) {
+                uint32_t pslot = (uint32_t)((uint64_t)(jj + 4) % Q4_DF_RING_SIZE);
+                q4_dma_l2fetch_1d(df_ring_ptr(j->ctx->state, j->layer, 0u, pslot, kh), 256u);
+                q4_dma_l2fetch_1d(df_ring_ptr(j->ctx->state, j->layer, 1u, pslot, kh), 256u);
+            }
+            uint32_t slot = (uint32_t)((uint64_t)jj % Q4_DF_RING_SIZE);
+            if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
+            const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
+            const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
+            const int kp_al = (((uintptr_t)kp & 127u) == 0u);
+            #pragma clang loop unroll(disable) vectorize(disable)
+            for (uint32_t d = 0u; d < 128u; d++) vf[d] = q4_f16_to_f32_bits(vp[d]);
+            for (uint32_t g = 0u; g < 8u; g++) {
+                const float *qh = qb + (size_t)g * 128u;
+                float dot;
+                if (kp_al) {
+                    dot = q4_hvx_dot_f16_f32_v81(kp, qh, 128u);
+                } else {
+                    dot = 0.0f;
+                    #pragma clang loop unroll(disable) vectorize(disable)
+                    for (uint32_t d = 0u; d < 128u; d++) dot += qh[d] * q4_f16_to_f32_bits(kp[d]);
+                }
+                float sc = dot * j->scale;
+                if (sc > m_max[g]) {
+                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
+                    l_sum[g] = l_sum[g] * ep + 1.0f;
+                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vf, ep, 1.0f, 128u);
+                    m_max[g] = sc;
+                } else {
+                    float p = expf(sc - m_max[g]);
+                    l_sum[g] += p;
+                    q4_hvx_vec_axpy_f32_v81(acc[g], vf, p, 128u);
+                }
+            }
+        }
+        for (uint32_t bk = 0u; bk < j->B; bk++) {
+            const float *kp = j->k_blk + (size_t)bk * 256u + kh * 128u;
+            const float *vp = j->v_blk + (size_t)bk * 256u + kh * 128u;
+            for (uint32_t g = 0u; g < 8u; g++) {
+                const float *qh = qb + (size_t)g * 128u;
+                float sc = q4_hvx_dot_f32_f32_v81(qh, kp, 128u) * j->scale;
+                if (sc > m_max[g]) {
+                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
+                    l_sum[g] = l_sum[g] * ep + 1.0f;
+                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vp, ep, 1.0f, 128u);
+                    m_max[g] = sc;
+                } else {
+                    float p = expf(sc - m_max[g]);
+                    l_sum[g] += p;
+                    q4_hvx_vec_axpy_f32_v81(acc[g], vp, p, 128u);
+                }
+            }
+        }
+        float *ab = j->ao + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
+        for (uint32_t g = 0u; g < 8u; g++) {
+            float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            q4_hvx_vec_scale_f32_v81(acc[g], inv_l, 128u);
+            memcpy(ab + (size_t)g * 128u, acc[g], 128u * sizeof(float));
+        }
+    }
+}
+#endif
 
 static int df_load_codebook_row(q4_engine_ctx_t *ctx, uint32_t tid, uint32_t row_id, float *dst_256) {
     const q4_tensor_view_t *cb = df_glob(ctx, tid);
@@ -447,28 +620,31 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
     const int64_t  win      = (int64_t)(ctx->df_hdr->sliding_window ? ctx->df_hdr->sliding_window : Q4_DF_SLIDING_WINDOW);
     const uint64_t ep_hi    = (uint64_t)ctx->state->df_epoch << 32;
 
-    float *H      = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *xn     = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *xc     = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *dyn    = (float *)malloc((size_t)B * 512u  * sizeof(float));
-    float *q_blk  = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *k_blk  = (float *)malloc((size_t)B * 256u  * sizeof(float));
-    float *v_blk  = (float *)malloc((size_t)B * 256u  * sizeof(float));
-    float *ao     = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *o_proj = (float *)malloc((size_t)B * 2048u * sizeof(float));
-    float *mg     = (float *)malloc((size_t)B * inter * sizeof(float));
-    float *mu     = (float *)malloc((size_t)B * inter * sizeof(float));
-    float *base_w = (float *)malloc((size_t)2u * 2u * 2048u * sizeof(float));
-    float *lnw    = (float *)malloc(2048u * sizeof(float));
-    if (!H || !xn || !xc || !dyn || !q_blk || !k_blk || !v_blk || !ao || !o_proj || !mg || !mu || !base_w || !lnw) {
-        free(H); free(xn); free(xc); free(dyn); free(q_blk); free(k_blk);
-        free(v_blk); free(ao); free(o_proj); free(mg); free(mu); free(base_w); free(lnw);
-        return Q4_ERR_INTERNAL;
-    }
+    /* Single 128B-aligned arena (every slice is a multiple of 256 floats = 1024 B >= 128 B!). */
+    const size_t n_b2k   = (size_t)B * 2048u;
+    const size_t n_b512  = (size_t)B * 512u;
+    const size_t n_b256  = (size_t)B * 256u;
+    const size_t n_bint  = ((size_t)B * inter + 31u) & ~(size_t)31u;
+    const size_t tot_fl  = 6u * n_b2k + n_b512 + 2u * n_b256 + 2u * n_bint + 8192u + 2048u;
+    float *df_arena = (float *)sp_alloc128(tot_fl * sizeof(float));
+    if (!df_arena) return Q4_ERR_INTERNAL;
+    float *H      = df_arena;
+    float *xn     = H      + n_b2k;
+    float *xc     = xn     + n_b2k;
+    float *q_blk  = xc     + n_b2k;
+    float *ao     = q_blk  + n_b2k;
+    float *o_proj = ao     + n_b2k;
+    float *dyn    = o_proj + n_b2k;
+    float *k_blk  = dyn    + n_b512;
+    float *v_blk  = k_blk  + n_b256;
+    float *mg     = v_blk  + n_b256;
+    float *mu     = mg     + n_bint;
+    float *base_w = mu     + n_bint;
+    float *lnw    = base_w + 8192u;
 
     memcpy(H, blk_embd, (size_t)B * 2048u * sizeof(float));
 
-    float qnw[128], knw[128];
+    float qnw[128] __attribute__((aligned(128))), knw[128] __attribute__((aligned(128)));
     const int64_t s = (int64_t)anchor_pos;
     const int64_t j_lo = (s - (win - 1) > 0) ? (s - (win - 1)) : 0;
 
@@ -482,12 +658,22 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         /* 2. attention_conv prepare */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_BASE), base_w, 8192u);
-        df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+#ifdef __hexagon__
+        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+            df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
+            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+        } else
+#endif
+        {
+            df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+        }
 
-        /* 3. Q, K, V projections + QK norm + full RoPE-128 */
+        /* 3. Q, K, V projections (shared FWHT-64 across K+V!) + QK norm + full RoPE-128 */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_Q_PROJ), xc, B, 0u, 2048u, step_flags, q_blk, 2048u);
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_K_PROJ), xc, B, 0u, 256u,  step_flags, k_blk, 256u);
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_V_PROJ), xc, B, 0u, 256u,  step_flags, v_blk, 256u);
+        q4_linear_pair_shared_x(ctx,
+                                df_lay(ctx, l, Q4_TID_DF_K_PROJ), 256u, k_blk, 256u,
+                                df_lay(ctx, l, Q4_TID_DF_V_PROJ), 256u, v_blk, 256u,
+                                xc, B, step_flags);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_Q_NORM), qnw, 128u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
 
@@ -506,6 +692,12 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         }
 
         /* 4. Sliding-window context + bidirectional 8-row block attention (online softmax) */
+#ifdef __hexagon__
+        if (!use_r) {
+            df_swa_job_t swj = { ctx, l, B, s, j_lo, win, ep_hi, scale, q_blk, k_blk, v_blk, ao };
+            q4_pool_dispatch(ctx->sess, df_swa_gqa8_worker, &swj);
+        } else
+#endif
         for (uint32_t b = 0u; b < B; b++) {
             int64_t min_j = s + (int64_t)b - win + 1; /* strictly j > s + b - 2048 */
             if (min_j < j_lo) min_j = j_lo;
@@ -566,7 +758,15 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
 
         /* 5. o_proj + attention_conv finish (residual add into H!) */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_O_PROJ), ao, B, 0u, 2048u, step_flags, o_proj, 2048u);
-        df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
+#ifdef __hexagon__
+        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+            df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
+            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+        } else
+#endif
+        {
+            df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
+        }
 
         /* 6. post_attention_layernorm + mlp_conv prepare */
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_POST_ATTN_LN), lnw, 2048u);
@@ -575,14 +775,40 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_MLP_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
         q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_MLP_CONV_BASE), base_w, 8192u);
-        df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+#ifdef __hexagon__
+        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+            df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
+            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+        } else
+#endif
+        {
+            df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+        }
 
-        /* 7. SwiGLU MLP + mlp_conv finish (residual add into H!) */
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_GATE_PROJ), xc, B, 0u, inter, step_flags, mg, inter);
-        q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_UP_PROJ),   xc, B, 0u, inter, step_flags, mu, inter);
-        for (size_t i = 0; i < (size_t)B * inter; i++) mg[i] = sp_silu(mg[i]) * mu[i];
+        /* 7. SwiGLU MLP (shared FWHT-64 across gate+up, 8T parallel SiLU!) + mlp_conv finish */
+        q4_linear_pair_shared_x(ctx,
+                                df_lay(ctx, l, Q4_TID_DF_GATE_PROJ), inter, mg, inter,
+                                df_lay(ctx, l, Q4_TID_DF_UP_PROJ),   inter, mu, inter,
+                                xc, B, step_flags);
+#ifdef __hexagon__
+        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+            df_silu_job_t sj = { mg, mu, B * inter };
+            q4_pool_dispatch(ctx->sess, df_silu_mul_worker, &sj);
+        } else
+#endif
+        {
+            for (size_t i = 0; i < (size_t)B * inter; i++) mg[i] = sp_silu(mg[i]) * mu[i];
+        }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_DOWN_PROJ), mg, B, 0u, 2048u, step_flags, o_proj, 2048u);
-        df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
+#ifdef __hexagon__
+        if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
+            df_conv2_job_t cj = { o_proj, dyn, base_w + 4096u, H, H, 256u, B };
+            q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
+        } else
+#endif
+        {
+            df_conv2(o_proj, dyn, 256u, base_w + 4096u, H, H, B);
+        }
     }
 
     /* Final norm across all 8 rows (fn[0..7], draft rows are fn[1..ndraft]) */
@@ -593,9 +819,6 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
     if (fn_out) memcpy(fn_out, H, (size_t)B * 2048u * sizeof(float));
     q4_dbg_emit(ctx, Q4_DBG_DFLASH2_HIDDEN, Q4_LAYER_GLOBAL, "dflash2_hidden",
                 H, (size_t)B * 2048u * sizeof(float));
-
-    free(xn); free(xc); free(dyn); free(q_blk); free(k_blk);
-    free(v_blk); free(ao); free(o_proj); free(mg); free(mu); free(base_w); free(lnw);
 
     /* Post-lm_head top-16 + rank-256 CandidateSelector sequential Markov walk */
     int rc = Q4_OK;
@@ -618,7 +841,7 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
             const q4_tensor_view_t *cb_s = df_glob(ctx, Q4_TID_DF_SEL_SUCC_CB);
             if (w_hp->data && ((cb_p->data && cb_s->data) || ctx->host_row_fn)) {
                 float *hp = (float *)malloc((size_t)(Q4_DF_MAX_DRAFT * Q4_DF_SEL_RANK) * sizeof(float));
-                if (!hp) { free(H); return Q4_ERR_INTERNAL; }
+                if (!hp) { free(df_arena); return Q4_ERR_INTERNAL; }
                 q4_linear_f32(ctx, w_hp, fn_draft, ndraft, 0u, Q4_DF_SEL_RANK,
                               step_flags, hp, Q4_DF_SEL_RANK);
                 float pred_row[Q4_DF_SEL_RANK], succ_row[Q4_DF_SEL_RANK], vp[Q4_DF_SEL_RANK];
@@ -659,7 +882,7 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         }
     }
 
-    free(H);
+    free(df_arena);
     return rc;
 }
 
@@ -686,9 +909,9 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
     if (ndraft > Q4_DF_MAX_DRAFT) ndraft = Q4_DF_MAX_DRAFT;
 
     const size_t blk_bytes = (size_t)(Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE) * sizeof(float);
-    float *blk_embd = (float *)malloc(blk_bytes);
+    float *blk_embd = (float *)sp_alloc128(blk_bytes);
     if (!blk_embd) return Q4_ERR_INTERNAL;
-    if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
+    if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) && cmd->embd_in_vaddr) {
         if ((cmd->arg[7] & 1ULL) != 0ULL) {
             const uint16_t *src = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
             for (size_t i = 0; i < Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE; i++) {

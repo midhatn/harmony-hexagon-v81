@@ -427,6 +427,7 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->io_threads        = 8;                  /* UFS 4.1 QD8 = 3,551 MB/s (#25) */
     cfg->engram_threads    = 8;                  /* UFS 4.1 QD8-16 = 424-529 MB/s */
     cfg->lm_head_shortlist = false;              /* Off by default (#117/#124: draft-only opt-in!) */
+    cfg->shortlist_k       = Q4_SHORTLIST_K_DEFAULT; /* #246/#250: draft rerank K=512 [256..4096] */
     cfg->gpu_t2_share      = 35u;                /* #196: default 35% GPU share in --tier2-mode trio */
     cfg->layer_slice       = 0u;                 /* 0 = auto (8 layers/cmd for K>=8 on DSP, #134) */
     cfg->prefill_chunk     = 0u;                 /* 0 = auto (32) */
@@ -656,6 +657,7 @@ static void dmabuf_sync_dir(int fd, bool is_write) {
 /* ---- Shared IO_SCRATCH sub-offsets (128B-aligned, shared host <-> DSP) ---- */
 typedef struct q4_io_layout {
     size_t tokens_off;      /* uint32_t[Q4_LIVE_MAX_BATCH_K] */
+    size_t pos_3d_off;      /* #260: int32_t[Q4_LIVE_MAX_BATCH_K * 3] for MROPE_3D */
     size_t embd_in_off;     /* float[Q4_LIVE_MAX_BATCH_K * 2048] */
     size_t ple_emb_off;     /* float[Q4_LIVE_MAX_BATCH_K * 2048] */
     size_t hidden_out_off;  /* float[Q4_LIVE_MAX_BATCH_K * 2048] */
@@ -673,17 +675,26 @@ static void compute_io_layout(uint32_t vocab, q4_io_layout_t *lo) {
     memset(lo, 0, sizeof(*lo));
     size_t off = 0;
     lo->tokens_off     = off; off = (size_t)q4_align_up_u64(off + Q4_LIVE_MAX_BATCH_K * sizeof(uint32_t), 128u);
+    lo->pos_3d_off     = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * 3u * sizeof(int32_t), 128u);
     lo->embd_in_off    = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * Q4_HIDDEN_SIZE * sizeof(float), 128u);
     lo->ple_emb_off    = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * Q4_PLE_TOTAL_DIM * sizeof(float), 128u);
     lo->hidden_out_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * Q4_HIDDEN_SIZE * sizeof(float), 128u);
-    lo->top16_ids_off  = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_DRAFT_K * 16u * sizeof(uint32_t), 128u);
-    lo->top16_vals_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_DRAFT_K * 16u * sizeof(float), 128u);
+    lo->top16_ids_off  = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_VERIFY_K * 16u * sizeof(uint32_t), 128u);
+    lo->top16_vals_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_VERIFY_K * 16u * sizeof(float), 128u);
     lo->out_tokens_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * sizeof(uint32_t), 128u);
-    lo->logits_out_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_DRAFT_K * (size_t)vocab * sizeof(float), 128u);
+    lo->logits_out_off = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_MAX_VERIFY_K * (size_t)vocab * sizeof(float), 128u);
     lo->cpu_x_moe_off  = off; off = (size_t)q4_align_up_u64(off + ((size_t)Q4_LIVE_MAX_BATCH_K * Q4_HIDDEN_SIZE + (size_t)Q4_MAX_MISSES_PER_LAYER * Q4_LIVE_MAX_BATCH_K) * sizeof(float), 128u);
     lo->cpu_y_out_off  = off; off = (size_t)q4_align_up_u64(off + (size_t)Q4_LIVE_MAX_BATCH_K * Q4_HIDDEN_SIZE * sizeof(float), 128u);
     lo->dump_off       = off; off = (size_t)q4_align_up_u64(off + 256u * 1024u, 4096u);
     lo->total_bytes    = off;
+}
+
+q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
+                                             bool has_trellis32) {
+    if (explicit_mode) return requested;
+    /* #241/#245: dma40 is 3.4-4.6x faster than hybrid-cpu/trio on TRELLIS32 FNT-i8 packs;
+     * keep hybrid-cpu default on TILE32 v1/v2 packs! (dma40 auto-falls back if ext VA unavailable.) */
+    return has_trellis32 ? Q4_T2_DMA40 : requested;
 }
 
 const char *q4_tier2_mode_to_str(q4_tier2_mode_t m) {
@@ -825,6 +836,12 @@ struct q4_engine {
     uint64_t            tot_alloc_bytes;
     bool                has_df_mapped;
     bool                has_mtp_mapped;
+    /* #260: transient per-turn multimodal vision state (0 bytes / inactive on text-only turns) */
+    bool                vis_active;
+    const float *const *vis_emb_rows;
+    const int32_t      *vis_pos3d;
+    uint32_t            vis_n_prompt;
+    int32_t             vis_mrope_delta;
 
 #if defined(Q4_USE_DSP_HOST_REF)
     bool                href_active;
@@ -2056,6 +2073,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (cfg) local = *cfg;
     else q4_engine_config_default(&local);
 
+    if (local.shortlist_k == 0u)                 local.shortlist_k = Q4_SHORTLIST_K_DEFAULT;
+    else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
+    else if (local.shortlist_k > Q4_SHORTLIST_K_MAX) local.shortlist_k = Q4_SHORTLIST_K_MAX;
+
     q4_engine_t *eng = (q4_engine_t *)calloc(1, sizeof(*eng));
     if (!eng) return NULL;
     eng->cfg = local;
@@ -2180,6 +2201,23 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
      * is present, else INT8_SYM (cos=0.9999967 vs 0.9940281 uncentered K8V4)! */
     if (!local.kv_format_explicit && eng->has_rm) {
         local.kv_format = eng->hw.has_kv_v_center ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
+    }
+    /* #245: auto-select --tier2-mode dma40 on TRELLIS32 FNT-i8 packs unless user set explicitly */
+    if (!local.tier2_mode_explicit && eng->has_rm) {
+        bool has_trellis32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_TRELLIS32);
+        if (!has_trellis32 && eng->rm_experts) {
+            for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
+                if (eng->rm_experts[i].layout_mode == Q4_LAYOUT_HVX_TRELLIS32) {
+                    has_trellis32 = true; break;
+                }
+            }
+        }
+        q4_tier2_mode_t sel = q4_select_default_tier2_mode(false, local.tier2_mode, has_trellis32);
+        if (sel != local.tier2_mode && local.verbose) {
+            fprintf(stderr, "[q4-npu] TRELLIS32 FNT-i8 pack detected: auto-selecting --tier2-mode %s\n",
+                    q4_tier2_mode_to_str(sel));
+        }
+        local.tier2_mode = sel;
     }
     eng->cfg = local;
 
@@ -2357,10 +2395,11 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (double)hw->dma_buf_t1_bytes / 1048576.0,
             (double)hw->dma_buf_t2_bytes / 1048576.0,
             hw->has_engram ? "0-RAM O_DIRECT" : "none");
-    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s rnorm=%s kv_v_center=%s tier2=%s dmabuf_sync=%s\n",
+    fprintf(f, "  features      : mtp=%s dflash2=%s shortlist_1bit=%s shortlist_k=%u rnorm=%s kv_v_center=%s tier2=%s dmabuf_sync=%s\n",
             hw->has_mtp ? "yes" : "no",
             hw->has_dflash2 ? "yes" : "no",
             hw->has_1bit_lm_head ? "yes" : "no",
+            eng->cfg.shortlist_k,
             hw->has_lm_head_rnorm ? "yes" : "no",
             hw->has_kv_v_center ? "yes" : "no",
             q4_tier2_mode_to_str(eng->cfg.tier2_mode),
@@ -2615,13 +2654,14 @@ void q4_engine_close(q4_engine_t *eng) {
                     : 0.0;
                 fprintf(stderr,
                         "[q4-npu] tier2_gpu: calls=%llu experts=%llu bytes=%.1f MiB time=%.2f ms "
-                        "(%.1f GB/s) zero_copy=%s fallback=%llu\n",
+                        "(%.1f GB/s) zero_copy=%s fallback=%llu rec_replays=%llu\n",
                         (unsigned long long)ecs.t2_gpu_calls,
                         (unsigned long long)ecs.t2_gpu_experts,
                         (double)ecs.t2_gpu_bytes / 1048576.0,
                         (double)ecs.t2_gpu_ns * 1e-6, gbw,
                         ecs.t2_gpu_zero_copy ? "yes" : "no",
-                        (unsigned long long)ecs.t2_gpu_fallbacks);
+                        (unsigned long long)ecs.t2_gpu_fallbacks,
+                        (unsigned long long)ecs.t2_gpu_rec_replays);
             }
         }
         q4_ecache_drain_prefetch(eng->ecache);
@@ -3006,6 +3046,42 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
     return 0;
 }
 
+void q4_engine_set_vision_ctx(q4_engine_t *eng,
+                              const float *const *emb_rows,
+                              const int32_t *pos_3d,
+                              uint32_t n_prompt,
+                              int32_t mrope_delta) {
+    if (!eng) return;
+    eng->vis_emb_rows    = emb_rows;
+    eng->vis_pos3d       = pos_3d;
+    eng->vis_n_prompt    = n_prompt;
+    eng->vis_mrope_delta = mrope_delta;
+    eng->vis_active      = (emb_rows != NULL || pos_3d != NULL || mrope_delta != 0);
+}
+
+void q4_engine_clear_vision_ctx(q4_engine_t *eng) {
+    if (!eng) return;
+    eng->vis_active      = false;
+    eng->vis_emb_rows    = NULL;
+    eng->vis_pos3d       = NULL;
+    eng->vis_n_prompt    = 0u;
+    eng->vis_mrope_delta = 0;
+}
+
+const char *q4_engine_vision_path(const q4_engine_t *eng) {
+    return (eng && eng->cfg.vision_path && eng->cfg.vision_path[0]) ? eng->cfg.vision_path : NULL;
+}
+
+void q4_engine_vision_opts(const q4_engine_t *eng, q4_vis_encode_opts_t *out) {
+    q4_vis_encode_opts_default(out);
+    if (!eng || !out) return;
+    out->backend             = eng->cfg.vision_backend;
+    out->override_min_pixels = eng->cfg.vision_override_min_pixels;
+    if (eng->cfg.vision_override_min_pixels) out->min_pixels = eng->cfg.vision_min_pixels;
+    if (eng->cfg.vision_max_pixels > 0u)     out->max_pixels = eng->cfg.vision_max_pixels;
+    out->verbose             = eng->cfg.verbose;
+}
+
 int q4_engine_reset_kv(q4_engine_t *eng) {
     if (!eng) return -1;
     if (eng->dsp_ring_active && eng->ring) {
@@ -3153,7 +3229,7 @@ static int engine_forward_impl(q4_engine_t *eng,
 
     if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
         uint32_t out_rows = out_logits ? (all_logits ? n_tok : 1u) : 0u;
-        if (out_rows > Q4_MAX_DRAFT_K) {
+        if (out_rows > Q4_MAX_VERIFY_K) {
             if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
             free(eng_buf);
             return -1;
@@ -3164,10 +3240,45 @@ static int engine_forward_impl(q4_engine_t *eng,
 
         /* 0-RAM token_embd.weight row reads directly into shared IO_SCRATCH (overlaps Engram!) */
         bool has_emb = false;
+        bool use_emb_override = false;
+        bool use_mrope_3d = false;
+        float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
         if (eng->engram) {
-            float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
             if (q4_engram_read_token_embd(eng->engram, tokens, n_tok, e_dst, NULL) == 0) {
                 has_emb = true;
+            }
+        }
+        if (eng->vis_active) {
+            if (eng->vis_emb_rows && start_pos < eng->vis_n_prompt) {
+                for (uint32_t i = 0; i < n_tok; i++) {
+                    uint32_t c = start_pos + i;
+                    if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
+                        if (!has_emb) {
+                            memset(e_dst, 0, (size_t)n_tok * Q4_HIDDEN_SIZE * sizeof(float));
+                            has_emb = true;
+                        }
+                        memcpy(e_dst + (size_t)i * Q4_HIDDEN_SIZE,
+                               eng->vis_emb_rows[c],
+                               Q4_HIDDEN_SIZE * sizeof(float));
+                        use_emb_override = true;
+                    }
+                }
+            }
+            if (start_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0) {
+                int32_t *p3 = (int32_t *)(eng->io_scratch_host + eng->io_lo.pos_3d_off);
+                for (uint32_t i = 0; i < n_tok; i++) {
+                    uint32_t c = start_pos + i;
+                    if (c < eng->vis_n_prompt && eng->vis_pos3d) {
+                        p3[3u*i + 0u] = eng->vis_pos3d[3u*c + 0u];
+                        p3[3u*i + 1u] = eng->vis_pos3d[3u*c + 1u];
+                        p3[3u*i + 2u] = eng->vis_pos3d[3u*c + 2u];
+                    } else {
+                        int32_t sp = (int32_t)c + eng->vis_mrope_delta;
+                        if (sp < 0) sp = 0;
+                        p3[3u*i + 0u] = p3[3u*i + 1u] = p3[3u*i + 2u] = sp;
+                    }
+                }
+                use_mrope_3d = true;
             }
         }
 
@@ -3254,6 +3365,12 @@ static int engine_forward_impl(q4_engine_t *eng,
                 cmd.end_layer   = (uint16_t)s1; /* half-open [s0, s1) canonical #135 */
             }
             if (is_first && has_emb)          cmd.flags |= Q4_STEP_FLAG_HAS_EMBD_IN;
+            if (is_first && use_emb_override) cmd.flags |= Q4_STEP_FLAG_EMBD_OVERRIDE;
+            if (use_mrope_3d) {
+                cmd.mrope_mode   = 1u;
+                cmd.pos_3d_vaddr = eng->io_scratch_dsp + eng->io_lo.pos_3d_off;
+                cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+            }
             if (is_last && out_logits)        cmd.flags |= Q4_STEP_FLAG_COMPUTE_LOGITS;
             if (is_last && all_logits)        cmd.flags |= Q4_STEP_FLAG_ALL_LOGITS;
             if (capture_taps)                 cmd.flags |= Q4_STEP_FLAG_CAPTURE_TAPS;
@@ -3431,6 +3548,35 @@ int q4_engine_mtp_catchup(q4_engine_t *eng,
         if (!eng->engram || q4_engram_read_token_embd(eng->engram, next_tokens, n_tok, e_dst, NULL) != 0) {
             return -1;
         }
+        bool use_mtp_ov = false, use_mtp_mrope = false;
+        if (eng->vis_active) {
+            if (eng->vis_emb_rows) {
+                for (uint32_t i = 0; i < n_tok; i++) {
+                    uint32_t c = start_pos + 1u + i;
+                    if (c < eng->vis_n_prompt && eng->vis_emb_rows[c]) {
+                        memcpy(e_dst + (size_t)i * Q4_HIDDEN_SIZE,
+                               eng->vis_emb_rows[c], Q4_HIDDEN_SIZE * sizeof(float));
+                        use_mtp_ov = true;
+                    }
+                }
+            }
+            if (start_pos < eng->vis_n_prompt || eng->vis_mrope_delta != 0) {
+                int32_t *p3 = (int32_t *)(eng->io_scratch_host + eng->io_lo.pos_3d_off);
+                for (uint32_t i = 0; i < n_tok; i++) {
+                    uint32_t c = start_pos + i;
+                    if (c < eng->vis_n_prompt && eng->vis_pos3d) {
+                        p3[3u*i + 0u] = eng->vis_pos3d[3u*c + 0u];
+                        p3[3u*i + 1u] = eng->vis_pos3d[3u*c + 1u];
+                        p3[3u*i + 2u] = eng->vis_pos3d[3u*c + 2u];
+                    } else {
+                        int32_t sp = (int32_t)c + eng->vis_mrope_delta;
+                        if (sp < 0) sp = 0;
+                        p3[3u*i + 0u] = p3[3u*i + 1u] = p3[3u*i + 2u] = sp;
+                    }
+                }
+                use_mtp_mrope = true;
+            }
+        }
         if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode        = Q4_OP_MTP_CATCHUP;
@@ -3439,6 +3585,12 @@ int q4_engine_mtp_catchup(q4_engine_t *eng,
         cmd.embd_in_vaddr = eng->io_scratch_dsp + eng->io_lo.embd_in_off;
         cmd.aux_vaddr     = eng->ring->state.r_trunk_save_vaddr;
         cmd.flags         = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
+        if (use_mtp_ov) cmd.flags |= Q4_STEP_FLAG_EMBD_OVERRIDE;
+        if (use_mtp_mrope) {
+            cmd.mrope_mode   = 1u;
+            cmd.pos_3d_vaddr = eng->io_scratch_dsp + eng->io_lo.pos_3d_off;
+            cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+        }
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
@@ -3502,6 +3654,16 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+        if (eng->vis_active && eng->vis_mrope_delta != 0) {
+            int32_t *p3 = (int32_t *)(eng->io_scratch_host + eng->io_lo.pos_3d_off);
+            int32_t sp = (int32_t)mtp_pos + eng->vis_mrope_delta;
+            if (sp < 0) sp = 0;
+            p3[0] = p3[1] = p3[2] = sp;
+            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            cmd.mrope_mode   = 1u;
+            cmd.pos_3d_vaddr = eng->io_scratch_dsp + eng->io_lo.pos_3d_off;
+            cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
+        }
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
         int prc = eng_ring_submit(eng, &cmd, &cpl, 60000u);
         q4_ecache_release_dma40_pins(eng->ecache);

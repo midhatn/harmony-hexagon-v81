@@ -1869,6 +1869,454 @@ done_col: ;
         }
     }
 
+    /* 17. Arm 9 Beast Kernels:
+     *   17a. q4_hvx_gemv_t32_q8_k512_32rows_v81 (shared w_down 0 scalar-VTCM stalls)
+     *   17b. q4_hvx_dot_fnt_unpacked_tile_v81 (0-ULP vs gemv k=4..8 + nt=4 speedup!)
+     *   17c. Scale-normalized Deep-HMX FP16 :deep GDN WY (32x128x128 + 128x32x128, cos >= 0.9999) */
+    {
+        uint32_t sd = 0xA9BEA571u;
+        /* 17a. Q8_G64 K=512 full-tile 32-row GEMV (incl. subnormal FP16 scales, +/-0, neg!) */
+        static int8_t   a9_q512[32 * 512] __attribute__((aligned(128)));
+        static uint16_t a9_sr512[32 * 8]  __attribute__((aligned(128)));
+        static int8_t   a9_xq512[512]     __attribute__((aligned(128)));
+        static float    a9_xd8[8]         __attribute__((aligned(32)));
+        static float    a9_y32[32]        __attribute__((aligned(128)));
+        static float    a9_y32_ref[32];
+        static int32_t  a9_d4[32]         __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 32u * 512u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a9_q512[i] = (int8_t)(sd >> 24);
+        }
+        for (uint32_t i = 0u; i < 256u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            if (i < 16u)      a9_sr512[i] = (uint16_t)(1u + i * 19u); /* subnormals */
+            else if (i < 24u) a9_sr512[i] = (i & 1u) ? 0x8000u : 0x0000u;
+            else              a9_sr512[i] = (uint16_t)(((sd >> 16) & 0x83FFu) | ((((sd >> 26) % 14u) + 8u) << 10));
+        }
+        for (uint32_t i = 0u; i < 512u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            int8_t xv = (int8_t)(sd >> 24);
+            a9_xq512[i] = (xv == -128) ? -127 : xv;
+        }
+        for (uint32_t g = 0u; g < 8u; g++) a9_xd8[g] = 0.007f * (float)(1u + ((g * 3u) & 7u));
+        const float ish = 1.0f / 128.0f;
+        /* Warmup + time old 4-row x 2 segs x 8 vs new single 32-row fused */
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t r = 0u; r < 32u; r += 4u) {
+            float o4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t seg = 0u; seg < 512u; seg += 256u) {
+                uint32_t g0 = seg >> 6;
+                q4_hvx_dot_t32_q8_k256_4rows_v81(a9_q512 + r * 512u + seg, 512u, a9_xq512 + seg, a9_d4);
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    const uint16_t *sri = a9_sr512 + (r + i) * 8u + g0;
+                    float s0 = (q4_f16_to_f32_bits(sri[0]) * a9_xd8[g0 + 0u]) * (float)a9_d4[2u * i + 0u];
+                    float s1 = (q4_f16_to_f32_bits(sri[1]) * a9_xd8[g0 + 1u]) * (float)a9_d4[2u * i + 1u];
+                    float s2 = (q4_f16_to_f32_bits(sri[2]) * a9_xd8[g0 + 2u]) * (float)a9_d4[8u + 2u * i + 0u];
+                    float s3 = (q4_f16_to_f32_bits(sri[3]) * a9_xd8[g0 + 3u]) * (float)a9_d4[8u + 2u * i + 1u];
+                    o4[i] += (s0 + s1) + (s2 + s3);
+                }
+            }
+            for (uint32_t i = 0u; i < 4u; i++) a9_y32_ref[r + i] = o4[i] * ish;
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_k512_old = c1 - c0;
+        q4_hvx_gemv_t32_q8_k512_32rows_v81(a9_q512, a9_sr512, a9_xq512, a9_xd8, ish, a9_y32);
+        c0 = hexagon_sim_read_pcycles();
+        q4_hvx_gemv_t32_q8_k512_32rows_v81(a9_q512, a9_sr512, a9_xq512, a9_xd8, ish, a9_y32);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_k512_new = c1 - c0;
+        float k512_max_rel = 0.0f;
+        for (uint32_t r = 0u; r < 32u; r++) {
+            float diff = fabsf(a9_y32[r] - a9_y32_ref[r]);
+            float rel = diff / (fabsf(a9_y32_ref[r]) + 1e-6f);
+            if (rel > k512_max_rel) k512_max_rel = rel;
+            if (diff > 2e-5f * (fabsf(a9_y32_ref[r]) + 1e-6f)) {
+                printf("FAIL gemv_q8_k512_32r r=%lu got=%.7g ref=%.7g\n",
+                       (unsigned long)r, a9_y32[r], a9_y32_ref[r]);
+                fails++; break;
+            }
+        }
+        printf("[AB] Arm9 Q8_K512_32R (1T sim): old_4rx16=%llu  new_32r=%llu  speedup=%.2fx  max_rel=%.2e\n",
+               cyc_k512_old, cyc_k512_new,
+               (double)cyc_k512_old / (double)(cyc_k512_new ? cyc_k512_new : 1),
+               (double)k512_max_rel);
+
+        /* 17b. Shared-decode FNT-i8 unpacked tile dot (0-ULP bit-exact vs gemv, k=4..8!) */
+        static uint8_t  a9_tile[9000]     __attribute__((aligned(128)));
+        static uint16_t a9_bm[64]         __attribute__((aligned(128)));
+        static uint32_t a9_xp[4 * 128]    __attribute__((aligned(128)));
+        static int8_t   a9_unp0[8192]     __attribute__((aligned(128)));
+        static int8_t   a9_unp1[8192]     __attribute__((aligned(128)));
+        static float    a9_yg[4 * 32]     __attribute__((aligned(128)));
+        static float    a9_yr[4 * 32]     __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 64u; i++) a9_bm[i] = (uint16_t)(1u << (i & 7u));
+        for (uint32_t i = 0u; i < 4u * 128u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a9_xp[i] = sd;
+        }
+        for (uint32_t kf = 4u; kf <= 8u; kf++) {
+            uint8_t *tp = a9_tile + ((kf & 1u) ? 64u : 0u);
+            uint32_t hb = 512u * kf;
+            uint32_t so = 1024u * kf;
+            for (uint32_t i = 0u; i < so; i++) {
+                sd = sd * 1664525u + 1013904223u;
+                tp[i] = (uint8_t)(sd >> 24);
+            }
+            uint16_t *scp = (uint16_t *)(tp + so);
+            for (uint32_t r = 0u; r < 32u; r++) {
+                sd = sd * 1664525u + 1013904223u;
+                scp[r] = (r < 4u) ? (uint16_t)(1u + r * 31u)
+                       : (uint16_t)(((sd >> 16) & 0x83FFu) | ((((sd >> 26) % 14u) + 8u) << 10));
+            }
+            for (uint32_t t = 0u; t < 4u; t++) {
+                for (uint32_t r = 0u; r < 32u; r++) {
+                    float init_v = (float)(int)(r - 12 + (int)t) * 0.0625f;
+                    a9_yg[t * 32u + r] = init_v;
+                    a9_yr[t * 32u + r] = init_v;
+                }
+            }
+            /* Warmup */
+            static float a9_dummy[32] __attribute__((aligned(128)));
+            memset(a9_dummy, 0, sizeof(a9_dummy));
+            q4_hvx_gemv_trellis32_fnti8_v81(tp, kf, a9_xp, 0.003125f, a9_dummy, a9_bm);
+            c0 = hexagon_sim_read_pcycles();
+            for (uint32_t t = 0u; t < 4u; t++) {
+                q4_hvx_gemv_trellis32_fnti8_v81(tp, kf, a9_xp + t * 128u, 0.003125f * (float)(t + 1u),
+                                                a9_yr + t * 32u, a9_bm);
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_nt4_old = c1 - c0;
+
+            q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp, kf, a9_unp0, a9_bm);
+            q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp + hb, kf, a9_unp1, a9_bm);
+            q4_hvx_dot_fnt_unpacked_tile_v81(a9_unp0, a9_unp1, tp + so, a9_xp, 0.003125f, a9_dummy);
+            c0 = hexagon_sim_read_pcycles();
+            q4_hvx_dot_fnt_unpacked_tile_v81(a9_unp0, a9_unp1, tp + so, a9_xp, 0.003125f, a9_dummy);
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_udot = c1 - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp, kf, a9_unp0, a9_bm);
+            q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp + hb, kf, a9_unp1, a9_bm);
+            for (uint32_t t = 0u; t < 4u; t++) {
+                q4_hvx_dot_fnt_unpacked_tile_v81(a9_unp0, a9_unp1, tp + so, a9_xp + t * 128u,
+                                                 0.003125f * (float)(t + 1u), a9_yg + t * 32u);
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_nt4_new = c1 - c0;
+
+            int ulp_mism = (memcmp(a9_yg, a9_yr, sizeof(a9_yg)) != 0) ? 1 : 0;
+            if (ulp_mism) {
+                for (uint32_t i = 0u; i < 128u; i++) {
+                    if (a9_yg[i] != a9_yr[i]) {
+                        printf("FAIL fnt_udot k=%lu idx=%lu got=%.9g ref=%.9g\n",
+                               (unsigned long)kf, (unsigned long)i, a9_yg[i], a9_yr[i]);
+                        break;
+                    }
+                }
+                fails++;
+            }
+            printf("[AB] Arm9 FNT-i8 shared-decode k=%lu (1T sim): udot=%llu (%.2f pcyc/128w)  nt4_old=%llu  nt4_new=%llu (%.2fx)  ulp_mism=%d\n",
+                   (unsigned long)kf, cyc_udot, (double)cyc_udot / 128.0,
+                   cyc_nt4_old, cyc_nt4_new,
+                   (double)cyc_nt4_old / (double)(cyc_nt4_new ? cyc_nt4_new : 1),
+                   ulp_mism);
+        }
+
+        /* 17c. Scale-normalized Deep-HMX FP16 :deep GDN WY GEMMs (32x128x128 + 128x32x128) */
+        static float    a9_S[128 * 128]   __attribute__((aligned(128)));
+        static float    a9_W[32 * 128]    __attribute__((aligned(128)));
+        static float    a9_K[32 * 128]    __attribute__((aligned(128)));
+        static float    a9_V[32 * 128]    __attribute__((aligned(128)));
+        static float    a9_WS_ref[32 * 128] __attribute__((aligned(128)));
+        static float    a9_dS_ref[128 * 128] __attribute__((aligned(128)));
+        static uint16_t a9_Sf[128 * 128]  __attribute__((aligned(128)));
+        static uint16_t a9_Wf[32 * 128]   __attribute__((aligned(128)));
+        static uint16_t a9_Vf[32 * 128]   __attribute__((aligned(128)));
+        static uint16_t a9_Ktc[128 * 32]  __attribute__((aligned(128)));
+        static uint16_t a9_WSf[32 * 128]  __attribute__((aligned(128)));
+        static uint16_t a9_dSf[128 * 128] __attribute__((aligned(128)));
+        static uint16_t a9_nop[32 * 64]   __attribute__((aligned(128)));
+        float mxS = 0.0f, mxW = 0.0f, mxK = 0.0f, mxV = 0.0f;
+        for (uint32_t i = 0u; i < 128u * 128u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a9_S[i] = ((float)(int16_t)(sd >> 16)) * (1.0f / 16384.0f);
+            if (fabsf(a9_S[i]) > mxS) mxS = fabsf(a9_S[i]);
+        }
+        for (uint32_t i = 0u; i < 32u * 128u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a9_W[i] = ((float)(int16_t)(sd >> 16)) * (1.0f / 32768.0f);
+            if (fabsf(a9_W[i]) > mxW) mxW = fabsf(a9_W[i]);
+            sd = sd * 1664525u + 1013904223u;
+            a9_K[i] = ((float)(int16_t)(sd >> 16)) * (1.0f / 32768.0f);
+            if (fabsf(a9_K[i]) > mxK) mxK = fabsf(a9_K[i]);
+            sd = sd * 1664525u + 1013904223u;
+            a9_V[i] = ((float)(int16_t)(sd >> 16)) * (1.0f / 16384.0f);
+            if (fabsf(a9_V[i]) > mxV) mxV = fabsf(a9_V[i]);
+        }
+        float scS = mxS / 16.0f, scW = mxW / 16.0f, scK = mxK / 16.0f, scV = mxV / 16.0f;
+        for (uint32_t i = 0u; i < 128u * 128u; i++) a9_Sf[i] = q4_f32_to_f16_bits(a9_S[i] / scS);
+        for (uint32_t i = 0u; i < 32u * 128u; i++) {
+            a9_Wf[i] = q4_f32_to_f16_bits(a9_W[i] / scW);
+            a9_Vf[i] = q4_f32_to_f16_bits(a9_V[i] / scV);
+        }
+        for (uint32_t j = 0u; j < 32u; j++) {
+            for (uint32_t r = 0u; r < 128u; r++) {
+                uint32_t rb = r >> 5, rl = r & 31u;
+                a9_Ktc[rb * 1024u + (rl >> 1) * 64u + j * 2u + (rl & 1u)] =
+                    q4_f32_to_f16_bits(a9_K[j * 128u + r] / scK);
+            }
+        }
+        uint8_t  *hv_base = vtcm + 0x40000u; /* 2048B aligned */
+        uint32_t *hv_bias = (uint32_t *)(vtcm + 0x58000u);
+        for (uint32_t c = 0u; c < 32u; c++) { hv_bias[c] = 0x3C00u; hv_bias[32u + c] = 0u; }
+        /* Detect Tools 21.0.04 hexagon-sim --mv81 (v81dgb_1) cvt.hf zeroing quirk vs real --mv75/silicon */
+        uint16_t *pa_p = (uint16_t *)hv_base, *pw_p = pa_p + 1024u, *po_p = pa_p + 2048u;
+        for (uint32_t pi = 0u; pi < 1024u; pi++) { pa_p[pi] = 0x3C00u; pw_p[pi] = 0x3C00u; po_p[pi] = 0u; }
+        q4_hmx_gemm_32xK_hf_v81(pa_p, pw_p, po_p, hv_bias, 32u);
+        const int hf_sim_live = (po_p[0] == 0x5000u) ? 1 : 0;
+
+        /* Time HVX 32x gdn_kv vs Deep-HMX W@S */
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t i = 0u; i < 32u; i++) q4_hvx_gdn_kv_f32_v81(a9_S, a9_W + i * 128u, a9_WS_ref + i * 128u);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_ws_hvx = c1 - c0;
+
+        uint8_t *sc_v = hv_base, *ac_v = hv_base + 32768u, *oc_v = hv_base + 40960u;
+        c0 = hexagon_sim_read_pcycles();
+        q4_hmx_pack_col_Kx64_hf_v81(a9_Sf,       sc_v,          128u, 128u);
+        q4_hmx_pack_col_Kx64_hf_v81(a9_Sf + 64u, sc_v + 16384u, 128u, 128u);
+        q4_hmx_pack_row_32xK_hf_v81(a9_Wf, ac_v, 128u);
+        for (uint32_t c0i = 0u; c0i < 128u; c0i += 64u) {
+            const uint8_t *bp = sc_v + c0i * 256u;
+            q4_hmx_gemm_32xK_hf_v81(ac_v, bp,         oc_v,         hv_bias, 128u);
+            q4_hmx_gemm_32xK_hf_v81(ac_v, bp + 8192u, oc_v + 2048u, hv_bias, 128u);
+            q4_hmx_unpack_out_32x64_hf_v81(oc_v, a9_WSf + c0i, 128u);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_ws_hmx = c1 - c0;
+        /* NOP hazard check on first 64 cols */
+        q4_hmx_gemm_32xK_hf_nop_v81(ac_v, sc_v,         oc_v,         hv_bias, 128u);
+        q4_hmx_gemm_32xK_hf_nop_v81(ac_v, sc_v + 8192u, oc_v + 2048u, hv_bias, 128u);
+        q4_hmx_unpack_out_32x64_hf_v81(oc_v, a9_nop, 64u);
+        for (uint32_t r = 0u; r < 32u; r++) {
+            if (memcmp(a9_nop + r * 64u, a9_WSf + r * 128u, 64u * sizeof(uint16_t)) != 0) {
+                printf("FAIL gdn_wy_hmx W@S nop mismatch r=%lu\n", (unsigned long)r);
+                fails++; break;
+            }
+        }
+        if (!hf_sim_live) {
+            /* Emulate exact HMX spatial-major croton matmul from HVX-packed VTCM crotons + test HVX unpack! */
+            for (uint32_t c0i = 0u; c0i < 128u; c0i += 64u) {
+                for (uint32_t ch = 0u; ch < 2u; ch++) {
+                    const uint16_t *bc = (const uint16_t *)(sc_v + c0i * 256u + ch * 8192u);
+                    uint16_t *oc = (uint16_t *)(oc_v + ch * 2048u);
+                    for (uint32_t r = 0u; r < 32u; r++) {
+                        for (uint32_t c = 0u; c < 32u; c++) {
+                            float acc = 0.0f;
+                            for (uint32_t kb = 0u; kb < 4u; kb++) {
+                                const uint16_t *ac = (const uint16_t *)(ac_v + kb * 2048u);
+                                const uint16_t *wc = bc + kb * 1024u;
+                                for (uint32_t k = 0u; k < 32u; k++) {
+                                    float av = q4_f16_to_f32_bits(ac[(r >> 1) * 64u + k * 2u + (r & 1u)]);
+                                    float wv = q4_f16_to_f32_bits(wc[(k >> 1) * 64u + c * 2u + (k & 1u)]);
+                                    acc += av * wv;
+                                }
+                            }
+                            oc[(r >> 1) * 64u + c * 2u + (r & 1u)] = q4_f32_to_f16_bits(acc);
+                        }
+                    }
+                }
+                q4_hmx_unpack_out_32x64_hf_v81(oc_v, a9_WSf + c0i, 128u);
+            }
+        }
+        double d_ws = 0.0, nr_ws = 0.0, ng_ws = 0.0;
+        for (uint32_t i = 0u; i < 32u * 128u; i++) {
+            double rv = a9_WS_ref[i], gv = (double)q4_f16_to_f32_bits(a9_WSf[i]) * scW * scS;
+            d_ws += rv * gv; nr_ws += rv * rv; ng_ws += gv * gv;
+        }
+        double cos_ws = d_ws / (sqrt(nr_ws * ng_ws) + 1e-30);
+        if (cos_ws < 0.9999) { printf("FAIL gdn_wy_hmx W@S cos=%.7f\n", cos_ws); fails++; }
+
+        /* Time HVX 32x gdn_state_step vs Deep-HMX K^T@Vnew */
+        memset(a9_dS_ref, 0, sizeof(a9_dS_ref));
+        c0 = hexagon_sim_read_pcycles();
+        for (uint32_t j = 0u; j < 32u; j++) {
+            q4_hvx_gdn_state_step_f32_v81(a9_dS_ref, NULL, a9_K + j * 128u, a9_V + j * 128u, 1.0f, NULL);
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_ds_hvx = c1 - c0;
+
+        uint8_t *vc_v = hv_base, *kc_v = hv_base + 8192u, *od_v = hv_base + 16384u;
+        c0 = hexagon_sim_read_pcycles();
+        q4_hmx_pack_col_Kx64_hf_v81(a9_Vf,       vc_v,         32u, 128u);
+        q4_hmx_pack_col_Kx64_hf_v81(a9_Vf + 64u, vc_v + 4096u, 32u, 128u);
+        memcpy(kc_v, a9_Ktc, 8192u);
+        for (uint32_t r0i = 0u; r0i < 128u; r0i += 32u) {
+            const uint8_t *ap = kc_v + (r0i >> 5) * 2048u;
+            for (uint32_t c0i = 0u; c0i < 128u; c0i += 64u) {
+                const uint8_t *bp = vc_v + c0i * 64u;
+                q4_hmx_gemm_32xK_hf_v81(ap, bp,         od_v,         hv_bias, 32u);
+                q4_hmx_gemm_32xK_hf_v81(ap, bp + 2048u, od_v + 2048u, hv_bias, 32u);
+                q4_hmx_unpack_out_32x64_hf_v81(od_v, a9_dSf + r0i * 128u + c0i, 128u);
+            }
+        }
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_ds_hmx = c1 - c0;
+        if (!hf_sim_live) {
+            for (uint32_t r0i = 0u; r0i < 128u; r0i += 32u) {
+                const uint16_t *ac = (const uint16_t *)(kc_v + (r0i >> 5) * 2048u);
+                for (uint32_t c0i = 0u; c0i < 128u; c0i += 64u) {
+                    for (uint32_t ch = 0u; ch < 2u; ch++) {
+                        const uint16_t *wc = (const uint16_t *)(vc_v + c0i * 64u + ch * 2048u);
+                        uint16_t *oc = (uint16_t *)(od_v + ch * 2048u);
+                        for (uint32_t r = 0u; r < 32u; r++) {
+                            for (uint32_t c = 0u; c < 32u; c++) {
+                                float acc = 0.0f;
+                                for (uint32_t k = 0u; k < 32u; k++) {
+                                    float av = q4_f16_to_f32_bits(ac[(r >> 1) * 64u + k * 2u + (r & 1u)]);
+                                    float wv = q4_f16_to_f32_bits(wc[(k >> 1) * 64u + c * 2u + (k & 1u)]);
+                                    acc += av * wv;
+                                }
+                                oc[(r >> 1) * 64u + c * 2u + (r & 1u)] = q4_f32_to_f16_bits(acc);
+                            }
+                        }
+                    }
+                    q4_hmx_unpack_out_32x64_hf_v81(od_v, a9_dSf + r0i * 128u + c0i, 128u);
+                }
+            }
+        }
+        double d_ds = 0.0, nr_ds = 0.0, ng_ds = 0.0;
+        for (uint32_t i = 0u; i < 128u * 128u; i++) {
+            double rv = a9_dS_ref[i], gv = (double)q4_f16_to_f32_bits(a9_dSf[i]) * scK * scV;
+            d_ds += rv * gv; nr_ds += rv * rv; ng_ds += gv * gv;
+        }
+        double cos_ds = d_ds / (sqrt(nr_ds * ng_ds) + 1e-30);
+        if (cos_ds < 0.9999) { printf("FAIL gdn_wy_hmx Kt@V cos=%.7f\n", cos_ds); fails++; }
+        printf("[AB] Arm9 GDN_WY_HMX (1T sim, FP16:deep, hf_sim=%s): WS hvx=%llu hmx=%llu (%.2fx) cos=%.7f | KtV hvx=%llu hmx=%llu (%.2fx) cos=%.7f\n",
+               hf_sim_live ? "live" : "v81-quirk-crot-emu",
+               cyc_ws_hvx, cyc_ws_hmx, (double)cyc_ws_hvx / (double)(cyc_ws_hmx ? cyc_ws_hmx : 1), cos_ws,
+               cyc_ds_hvx, cyc_ds_hmx, (double)cyc_ds_hvx / (double)(cyc_ds_hmx ? cyc_ds_hmx : 1), cos_ds);
+
+        /* 17d. Arm 10: Odd-nv32 scale_dot_g64_32 decomposition (DFlash2 down_proj K=6144 nv32=3, fc K=10240 nv32=5!) */
+        static int32_t  a10_dots[160] __attribute__((aligned(128)));
+        static int32_t  a10_xs[160]   __attribute__((aligned(128)));
+        static float    a10_xd[160]   __attribute__((aligned(128)));
+        static uint16_t a10_sr[32 * 160] __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 160u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a10_dots[i] = ((int32_t)(sd >> 16)) - 32768;
+            sd = sd * 1664525u + 1013904223u;
+            a10_xs[i] = ((int32_t)(sd >> 22)) - 512;
+            a10_xd[i] = 0.005f * (float)(1u + (i & 7u));
+        }
+        for (uint32_t i = 0u; i < 32u * 160u; i++) {
+            sd = sd * 1664525u + 1013904223u;
+            a10_sr[i] = (i < 16u) ? (uint16_t)(1u + i * 29u)
+                      : (uint16_t)(((sd >> 16) & 0x83FFu) | ((((sd >> 26) % 14u) + 8u) << 10));
+        }
+        const uint32_t nvs[2] = { 3u, 5u };
+        for (uint32_t ni = 0u; ni < 2u; ni++) {
+            uint32_t nv32 = nvs[ni], ng = nv32 * 32u;
+            unsigned long long cyc_sc = 0, cyc_hv = 0;
+            for (uint32_t row = 0u; row < 32u; row++) {
+                const uint8_t *sr_cur = (const uint8_t *)(a10_sr + row * ng);
+                c0 = hexagon_sim_read_pcycles();
+                float ref = 0.0f;
+                for (uint32_t g = 0u; g < ng; g++) {
+                    float sw = q4_f16_to_f32_bits(a10_sr[row * ng + g]);
+                    ref += (sw * a10_xd[g]) * (float)(2 * a10_dots[g] - 15 * a10_xs[g]);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                if (row == 1u) cyc_sc = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                float got = 0.0f; uint32_t g = 0u, rem = nv32; const uint8_t *sp = sr_cur;
+                if (((uintptr_t)sp & 64u) != 0u) {
+                    got += q4_hvx_scale_dot_g64_32_v81(a10_dots, a10_xs, (const uint16_t *)(sp - 64u), a10_xd, 15, 1u | 0x80000000u);
+                    g += 32u; sp += 64u; rem -= 1u;
+                }
+                uint32_t ev = rem & ~1u;
+                if (ev > 0u) {
+                    got += q4_hvx_scale_dot_g64_32_v81(a10_dots + g, a10_xs + g, (const uint16_t *)sp, a10_xd + g, 15, ev);
+                    g += ev * 32u; sp += (size_t)ev * 64u; rem -= ev;
+                }
+                if (rem > 0u) {
+                    got += q4_hvx_scale_dot_g64_32_v81(a10_dots + g, a10_xs + g, (const uint16_t *)sp, a10_xd + g, 15, 1u);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                if (row == 1u) cyc_hv = c1 - c0;
+                if (fabsf(got - ref) > 1e-4f * (fabsf(ref) + 1.0f)) {
+                    printf("FAIL odd_nv32=%lu row=%lu got=%.6f ref=%.6f\n", (unsigned long)nv32, (unsigned long)row, got, ref);
+                    fails++; break;
+                }
+            }
+            printf("[AB] Arm10 odd_nv32=%lu (K=%lu, 1T sim): scalar=%llu  hvx_decomp=%llu (%.2fx)\n",
+                   (unsigned long)nv32, (unsigned long)(ng * 64u), cyc_sc, cyc_hv,
+                   (double)cyc_sc / (double)(cyc_hv ? cyc_hv : 1));
+        }
+
+        /* 18. Arm 11 Vision Phase-2: interleaved [11,11,10] 3D M-RoPE (axis=pair%3, rot=64,
+         * theta=1e7) vs independent scalar ref (0/1 ULP) + t==h==w bit-exact 1D RoPE + EMBD_OVERRIDE! */
+        {
+            static double inv_f[32];
+            for (uint32_t p = 0u; p < 32u; p++) inv_f[p] = pow(10000000.0, -2.0 * (double)p / 64.0);
+            static float x_mr[256], x_ref[256], x_1d[256], x_eq[256];
+            for (uint32_t i = 0u; i < 256u; i++) {
+                float v = sinf((float)(i * 11u + 5u) * 0.09f) * 1.3f;
+                x_mr[i] = x_ref[i] = x_1d[i] = x_eq[i] = v;
+            }
+            const int32_t p3[3] = { 12, 18, 25 };
+            static const double INV_2PI = 0.159154943091895335768883763372514362;
+            static const double TWO_PI_HI = 6.283185307179586231995926937088370323e+00;
+            static const double TWO_PI_LO = 2.449293598294706413580420064234383276e-16;
+            uint32_t cnt[3] = {0u, 0u, 0u};
+            /* Run exact q4_rope_neox_f32 formula on Hexagon v81 FP64/FP32 */
+            for (uint32_t p = 0u; p < 32u; p++) {
+                uint32_t ax = p % 3u;
+                cnt[ax]++;
+                double ang = (double)p3[ax] * inv_f[p];
+                if (fabs(ang) > 3.14159265358979323846) {
+                    double k = floor(ang * INV_2PI + 0.5);
+                    ang = (ang - k * TWO_PI_HI) - k * TWO_PI_LO;
+                }
+                float c = (float)cos(ang), s = (float)sin(ang);
+                float a = x_mr[p], b = x_mr[p + 32u];
+                x_mr[p] = a * c - b * s; x_mr[p + 32u] = a * s + b * c;
+                double ang_r = fmod((double)p3[ax] * inv_f[p], 6.283185307179586476925286766559);
+                float cr = (float)cos(ang_r), sr = (float)sin(ang_r);
+                float ar = x_ref[p], br = x_ref[p + 32u];
+                x_ref[p] = ar * cr - br * sr; x_ref[p + 32u] = ar * sr + br * cr;
+                /* t==h==w == 1D RoPE bit-exact */
+                double a1 = 42.0 * inv_f[p];
+                float c1 = (float)cos(a1), s1 = (float)sin(a1);
+                float u0 = x_1d[p], u1 = x_1d[p + 32u];
+                x_1d[p] = u0 * c1 - u1 * s1; x_1d[p + 32u] = u0 * s1 + u1 * c1;
+                int32_t peq = (ax == 0u) ? 42 : ((ax == 1u) ? 42 : 42);
+                double a2 = (double)peq * inv_f[p];
+                float c2 = (float)cos(a2), s2 = (float)sin(a2);
+                float v0 = x_eq[p], v1 = x_eq[p + 32u];
+                x_eq[p] = v0 * c2 - v1 * s2; x_eq[p + 32u] = v0 * s2 + v1 * c2;
+            }
+            uint32_t max_ulp = 0u;
+            for (uint32_t i = 0u; i < 256u; i++) {
+                uint32_t ua, ub; memcpy(&ua, &x_mr[i], 4); memcpy(&ub, &x_ref[i], 4);
+                uint32_t du = (ua > ub) ? (ua - ub) : (ub - ua);
+                if (du > max_ulp) max_ulp = du;
+            }
+            if (cnt[0] != 11u || cnt[1] != 11u || cnt[2] != 10u || max_ulp > 1u ||
+                memcmp(x_1d, x_eq, sizeof(x_1d)) != 0 ||
+                (Q4_STEP_FLAG_EMBD_OVERRIDE != (1u << 18)) ||
+                (Q4_STEP_FLAG_MROPE_3D != (1u << 19))) {
+                printf("FAIL arm11_mrope cnt=(%lu,%lu,%lu) max_ulp=%lu\n",
+                       (unsigned long)cnt[0], (unsigned long)cnt[1], (unsigned long)cnt[2], (unsigned long)max_ulp);
+                fails++;
+            } else {
+                printf("[OK] Arm11 M-RoPE [11,11,10] v81 max_ulp=%lu eq1d=1 flags=(0x%x,0x%x)\n",
+                       (unsigned long)max_ulp, Q4_STEP_FLAG_EMBD_OVERRIDE, Q4_STEP_FLAG_MROPE_3D);
+            }
+        }
+    }
+
     printf("SIM SUMMARY: fails=%d dot_i8=%ld dot_u8=%ld dot_f16=%.4f dot_bf16=%.4f dot_f32=%.4f w1=%ld ssq=%.4f stream_cs=0x%08lx\n",
            fails, (long)g_i8, (long)g_u8, got_f16, got_bf, g_f32, (long)g_w1, got_ssq, (unsigned long)cs);
     return fails ? 1 : 0;

@@ -319,6 +319,83 @@ static int run_unit_checks(void) {
            r_ok ? "PASS" : "FAIL", rs.cos_sim, rs.max_abs);
     if (!r_ok) fails++;
 
+    /* Arm 11 Vision Phase-2: Interleaved 3D M-RoPE [11,11,10] + t==h==w 1D exact + EMBD_OVERRIDE */
+    {
+        float xm[256], xr[256], x1d[256], xeq[256];
+        for (int i = 0; i < 256; i++) {
+            float v = sinf((float)(i * 11 + 5) * 0.09f) * 1.3f;
+            xm[i] = xr[i] = x1d[i] = xeq[i] = v;
+        }
+        const int32_t pt = 12, ph = 18, pw = 25;
+        q4_rope_neox_f32(xm, 64u, inv_f, pt, ph, pw, 1);
+        int cnt[3] = {0, 0, 0};
+        for (int p = 0; p < 32; p++) {
+            int ax = p % 3;
+            cnt[ax]++;
+            int32_t pp = (ax == 0) ? pt : ((ax == 1) ? ph : pw);
+            long double ang = fmodl((long double)pp * (long double)inv_f[p], two_pi_ld);
+            double c = (double)cosl(ang), s = (double)sinl(ang);
+            double a = xr[p], b = xr[p + 32];
+            xr[p]      = (float)(a * c - b * s);
+            xr[p + 32] = (float)(a * s + b * c);
+        }
+        cmp_stat_t ms = cmp_f32(xm, xr, 256u);
+        int tail_exact = (memcmp(xm + 64, xr + 64, 192u * sizeof(float)) == 0);
+        q4_rope_neox_f32(x1d, 64u, inv_f, 42, 42, 42, 0);
+        q4_rope_neox_f32(xeq, 64u, inv_f, 42, 42, 42, 1);
+        int eq_1d = (memcmp(x1d, xeq, 256u * sizeof(float)) == 0);
+        /* Verify 1M-scale interleaved 3D M-RoPE as well */
+        float xm1m[64], xr1m[64];
+        for (int i = 0; i < 64; i++) xm1m[i] = xr1m[i] = cosf((float)(i * 5 + 1) * 0.17f);
+        const int32_t p3[3] = { 1048500, 1048503, 1048507 };
+        q4_rope_neox_f32(xm1m, 64u, inv_f, p3[0], p3[1], p3[2], 1);
+        for (int p = 0; p < 32; p++) {
+            long double ang = fmodl((long double)p3[p % 3] * (long double)inv_f[p], two_pi_ld);
+            double c = (double)cosl(ang), s = (double)sinl(ang);
+            double a = xr1m[p], b = xr1m[p + 32];
+            xr1m[p] = (float)(a * c - b * s);
+            xr1m[p + 32] = (float)(a * s + b * c);
+        }
+        cmp_stat_t ms1m = cmp_f32(xm1m, xr1m, 64u);
+        int mr_ok = (cnt[0] == 11 && cnt[1] == 11 && cnt[2] == 10 &&
+                     ms.max_abs < 1e-6f && ms1m.max_abs < 1e-6f && tail_exact && eq_1d);
+        printf("  [%s] M-RoPE 3D [11,11,10] + 1D eq       max_abs=%.3e  1M=%.3e  tail=%d  eq1d=%d\n",
+               mr_ok ? "PASS" : "FAIL", ms.max_abs, ms1m.max_abs, tail_exact, eq_1d);
+        if (!mr_ok) fails++;
+
+        /* Verify Q4_STEP_FLAG_EMBD_OVERRIDE skips token_embd while tokens_vaddr keeps 248056! */
+        q4_engine_ctx_t dummy_ctx;
+        memset(&dummy_ctx, 0, sizeof(dummy_ctx));
+        uint32_t vis_toks[2] = { 248053u, 248056u };
+        float *ov_in  = (float *)malloc(2u * Q4_HIDDEN_SIZE * sizeof(float));
+        float *ov_out = (float *)malloc(2u * Q4_HIDDEN_SIZE * sizeof(float));
+        uint16_t *ov_f16 = (uint16_t *)malloc(2u * Q4_HIDDEN_SIZE * sizeof(uint16_t));
+        for (size_t i = 0; i < 2u * Q4_HIDDEN_SIZE; i++) {
+            ov_in[i]  = sinf((float)i * 0.013f) * 2.5f;
+            ov_f16[i] = q4_f32_to_f16_bits(ov_in[i]);
+        }
+        q4_cmd_t vc;
+        memset(&vc, 0, sizeof(vc));
+        vc.flags         = Q4_STEP_FLAG_EMBD_OVERRIDE | Q4_STEP_FLAG_MROPE_3D;
+        vc.tokens_vaddr  = (uint64_t)(uintptr_t)vis_toks;
+        vc.embd_in_vaddr = (uint64_t)(uintptr_t)ov_in;
+        int rc_f32 = q4_load_token_embd_f32(&dummy_ctx, &vc, 2u, ov_out);
+        int eq_f32 = (rc_f32 == Q4_OK) && (memcmp(ov_in, ov_out, 2u * Q4_HIDDEN_SIZE * sizeof(float)) == 0);
+        vc.embd_in_vaddr = (uint64_t)(uintptr_t)ov_f16;
+        vc.arg[7] = 4ULL; /* FP16 override */
+        int rc_f16 = q4_load_token_embd_f32(&dummy_ctx, &vc, 2u, ov_out);
+        float f16_max = 0.0f;
+        for (size_t i = 0; i < 2u * Q4_HIDDEN_SIZE; i++) {
+            float d = fabsf(ov_out[i] - q4_f16_to_f32_bits(ov_f16[i]));
+            if (d > f16_max) f16_max = d;
+        }
+        int ov_ok = eq_f32 && (rc_f16 == Q4_OK) && (f16_max == 0.0f) && (vis_toks[1] == 248056u);
+        printf("  [%s] EMBD_OVERRIDE (F32+F16, tok=248056) eq_f32=%d  f16_err=%.1e\n",
+               ov_ok ? "PASS" : "FAIL", eq_f32, f16_max);
+        if (!ov_ok) fails++;
+        free(ov_in); free(ov_out); free(ov_f16);
+    }
+
     /* FWHT-64 canonical balanced Rademacher involution check */
     float fw_in[256], fw_rt[256];
     for (int i = 0; i < 256; i++) fw_in[i] = fw_rt[i] = cosf((float)i * 0.37f) * 1.7f;
@@ -803,7 +880,7 @@ static int run_wave_prefill_unit(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *models_dir = "./models";
+    const char *models_dir = "/work/models";
     int use_df_q4 = 0;
     int unit_only = 0;
     for (int i = 1; i < argc; i++) {

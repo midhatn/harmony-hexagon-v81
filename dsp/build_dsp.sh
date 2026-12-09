@@ -5,7 +5,7 @@
 #   + static v81/G0/pic/libgcc.a libm.a => ZERO NEEDED shared libs (fixes 0x80000406!).
 #
 # Runs inside Docker: ghcr.io/snapdragon-toolchain/arm64-android:v0.8
-# Usage: bash ./dsp/build_dsp.sh [all|sim|host-ref|clean]
+# Usage: bash /work/dsp/build_dsp.sh [all|sim|host-ref|clean]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -55,6 +55,10 @@ typedef void     *qcl_event;
 #define QCL_TRUE                        1u
 #define QCL_DEVICE_TYPE_GPU             (1ULL << 2)
 #define QCL_DEVICE_NAME                 0x102Bu
+#define QCL_DEVICE_EXTENSIONS           0x1030u
+#define QCL_DEVICE_RECORDABLE_MAX_QCOM  0x41DEu /* cl_qcom_recordable_queues */
+#define QCL_QUEUE_RECORDABLE_QCOM       (1ULL << 30)
+#define Q4_GPU_REC_CACHE_MAX            16u     /* cached 3-kernel graphs for n_pairs=1..16 */
 #define QCL_PROGRAM_BUILD_LOG           0x1183u
 
 #define QCL_MEM_READ_WRITE              (1ULL << 0)
@@ -112,6 +116,15 @@ typedef qcl_int (*pfn_clEnqueueNDRangeKernel)(qcl_command_queue, qcl_kernel, qcl
                                               qcl_uint, const qcl_event *, qcl_event *);
 typedef qcl_int (*pfn_clFlush)(qcl_command_queue);
 typedef qcl_int (*pfn_clFinish)(qcl_command_queue);
+typedef void   *(*pfn_clGetExtensionFunctionAddressForPlatform)(qcl_platform_id, const char *);
+typedef void   *qcl_recording_qcom;
+typedef qcl_recording_qcom (*pfn_clNewRecordingQCOM)(qcl_command_queue, qcl_int *);
+typedef qcl_int (*pfn_clEndRecordingQCOM)(qcl_recording_qcom);
+typedef qcl_int (*pfn_clReleaseRecordingQCOM)(qcl_recording_qcom);
+typedef qcl_int (*pfn_clEnqueueRecordingQCOM)(qcl_command_queue, qcl_recording_qcom,
+                                            size_t, const void *, size_t, const void *,
+                                            size_t, const void *, size_t, const void *,
+                                            qcl_uint, const qcl_event *, qcl_event *);
 
 #define Q4_GPU_MAX_CHUNKS  12u /* 12 x 512 MiB = 6.0 GiB (> 5.0 GiB verified SM8850 limit) */
 #define Q4_GPU_DIM         Q4_HIDDEN_SIZE /* 2048 */
@@ -169,6 +182,15 @@ struct q4_tier2_gpu {
     pfn_clEnqueueNDRangeKernel    EnqueueNDRangeKernel;
     pfn_clFlush                   Flush;
     pfn_clFinish                  Finish;
+    /* #245: optional cl_qcom_recordable_queues (0 new DT_NEEDED, clean fallback!) */
+    pfn_clNewRecordingQCOM        NewRecordingQCOM;
+    pfn_clEndRecordingQCOM        EndRecordingQCOM;
+    pfn_clReleaseRecordingQCOM    ReleaseRecordingQCOM;
+    pfn_clEnqueueRecordingQCOM    EnqueueRecordingQCOM;
+    qcl_command_queue             rec_queue;
+    qcl_recording_qcom            rec_cache[Q4_GPU_REC_CACHE_MAX + 1u];
+    bool                          rec_enabled;
+    _Atomic uint64_t              stat_rec_replays;
 
     qcl_device_id     dev;
     qcl_context       ctx;
@@ -728,17 +750,20 @@ static int find_chunk_for_ptr(const q4_tier2_gpu_t *g, const uint8_t *ptr,
     return -1;
 }
 
+bool q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim) {
+    if (!ed) return false;
+    if (inter_dim == 0u || inter_dim > Q4_GPU_MAX_INTER || (inter_dim % 64u) != 0u) return false;
+    return gpu_tile32_qt_ok(ed->gate_qtype, ed->layout_mode, Q4_GPU_DIM) &&
+           gpu_tile32_qt_ok(ed->up_qtype,   ed->layout_mode, Q4_GPU_DIM) &&
+           gpu_tile32_qt_ok(ed->down_qtype, ed->layout_mode, inter_dim);
+}
+
 bool q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                   const q4_expert_desc_t *ed,
                                   const uint8_t *weights_ptr,
                                   uint32_t inter_dim) {
     if (!gpu || !ed || !weights_ptr || gpu->n_chunks == 0u) return false;
-    if (inter_dim == 0u || inter_dim > Q4_GPU_MAX_INTER || (inter_dim % 64u) != 0u) return false;
-    if (!gpu_tile32_qt_ok(ed->gate_qtype, ed->layout_mode, Q4_GPU_DIM) ||
-        !gpu_tile32_qt_ok(ed->up_qtype,   ed->layout_mode, Q4_GPU_DIM) ||
-        !gpu_tile32_qt_ok(ed->down_qtype, ed->layout_mode, inter_dim)) {
-        return false;
-    }
+    if (!q4_tier2_gpu_supports_desc(ed, inter_dim)) return false;
     uint32_t off = 0u;
     return find_chunk_for_ptr(gpu, weights_ptr, ed->total_bytes, &off) >= 0;
 }
@@ -756,7 +781,18 @@ uint32_t q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t
     return g;
 }
 
+static void release_recordings(q4_tier2_gpu_t *g) {
+    if (!g || !g->ReleaseRecordingQCOM) return;
+    for (uint32_t i = 0u; i <= Q4_GPU_REC_CACHE_MAX; i++) {
+        if (g->rec_cache[i]) {
+            (void)g->ReleaseRecordingQCOM(g->rec_cache[i]);
+            g->rec_cache[i] = NULL;
+        }
+    }
+}
+
 static void release_scratch(q4_tier2_gpu_t *g) {
+    release_recordings(g);
     if (!g) return;
     if (g->d_pdesc) { g->ReleaseMemObject(g->d_pdesc); g->d_pdesc = NULL; }
     if (g->d_xq)    { g->ReleaseMemObject(g->d_xq);    g->d_xq    = NULL; }
@@ -896,11 +932,60 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
     g->dev = dev;
     (void)g->GetDeviceInfo(dev, QCL_DEVICE_NAME, sizeof(g->dev_name) - 1u, g->dev_name, NULL);
 
+    /* Probe cl_qcom_recordable_queues dynamically (#245, 0 new DT_NEEDED) */
+    qcl_platform_id active_plat = plats[0];
+    for (qcl_uint p = 0; p < n_plat; p++) {
+        qcl_device_id td = NULL; qcl_uint nd = 0;
+        if (g->GetDeviceIDs(plats[p], QCL_DEVICE_TYPE_GPU, 1u, &td, &nd) == QCL_SUCCESS && td == dev) {
+            active_plat = plats[p]; break;
+        }
+    }
+    size_t ext_sz = 0u;
+    bool has_rec_ext = false;
+    if (g->GetDeviceInfo(dev, QCL_DEVICE_EXTENSIONS, 0u, NULL, &ext_sz) == QCL_SUCCESS && ext_sz > 0u && ext_sz < 65536u) {
+        char *exts = (char *)calloc(1, ext_sz + 1u);
+        if (exts) {
+            if (g->GetDeviceInfo(dev, QCL_DEVICE_EXTENSIONS, ext_sz, exts, NULL) == QCL_SUCCESS &&
+                strstr(exts, "cl_qcom_recordable_queues") != NULL) {
+                qcl_uint max_rec = 0u;
+                if (g->GetDeviceInfo(dev, QCL_DEVICE_RECORDABLE_MAX_QCOM, sizeof(max_rec), &max_rec, NULL) == QCL_SUCCESS &&
+                    max_rec >= 3u) {
+                    has_rec_ext = true;
+                }
+            }
+            free(exts);
+        }
+    }
+
     qcl_int err = QCL_SUCCESS;
     g->ctx = g->CreateContext(NULL, 1u, &dev, NULL, NULL, &err);
     if (!g->ctx || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
     g->queue = g->CreateCommandQueue(g->ctx, dev, 0ULL, &err);
     if (!g->queue || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
+
+    if (has_rec_ext) {
+        pfn_clGetExtensionFunctionAddressForPlatform get_ext = NULL;
+        void *sym_ext = dlsym(dl, "clGetExtensionFunctionAddressForPlatform");
+        if (sym_ext) memcpy(&get_ext, &sym_ext, sizeof(get_ext));
+        void *fn_new = get_ext ? get_ext(active_plat, "clNewRecordingQCOM")     : dlsym(dl, "clNewRecordingQCOM");
+        void *fn_end = get_ext ? get_ext(active_plat, "clEndRecordingQCOM")     : dlsym(dl, "clEndRecordingQCOM");
+        void *fn_rel = get_ext ? get_ext(active_plat, "clReleaseRecordingQCOM") : dlsym(dl, "clReleaseRecordingQCOM");
+        void *fn_enq = get_ext ? get_ext(active_plat, "clEnqueueRecordingQCOM") : dlsym(dl, "clEnqueueRecordingQCOM");
+        if (fn_new && fn_end && fn_rel && fn_enq) {
+            memcpy(&g->NewRecordingQCOM,     &fn_new, sizeof(fn_new));
+            memcpy(&g->EndRecordingQCOM,     &fn_end, sizeof(fn_end));
+            memcpy(&g->ReleaseRecordingQCOM, &fn_rel, sizeof(fn_rel));
+            memcpy(&g->EnqueueRecordingQCOM, &fn_enq, sizeof(fn_enq));
+            qcl_int rerr = QCL_SUCCESS;
+            g->rec_queue = g->CreateCommandQueue(g->ctx, dev, QCL_QUEUE_RECORDABLE_QCOM, &rerr);
+            if (g->rec_queue && rerr == QCL_SUCCESS) {
+                g->rec_enabled = true;
+            } else if (g->rec_queue) {
+                (void)g->ReleaseCommandQueue(g->rec_queue);
+                g->rec_queue = NULL;
+            }
+        }
+    }
 
     const char *src_ptr = k_t2_opencl_src;
     size_t src_len = sizeof(k_t2_opencl_src) - 1u;
@@ -948,8 +1033,9 @@ q4_tier2_gpu_t *q4_tier2_gpu_create_path(uint32_t inter_dim, const char *opencl_
     if (!g->dummy_chunk || err != QCL_SUCCESS) { q4_tier2_gpu_destroy(g); return NULL; }
 
     if (verbose) {
-        fprintf(stderr, "[q4-npu] tier2_gpu: initialized OpenCL device '%s' (inter=%u)\n",
-                g->dev_name[0] ? g->dev_name : "unknown-gpu", g->inter_dim);
+        fprintf(stderr, "[q4-npu] tier2_gpu: initialized OpenCL device '%s' (inter=%u, recordable_q=%s)\n",
+                g->dev_name[0] ? g->dev_name : "unknown-gpu", g->inter_dim,
+                g->rec_enabled ? "yes" : "no");
     }
     return g;
 }
@@ -972,7 +1058,8 @@ void q4_tier2_gpu_destroy(q4_tier2_gpu_t *g) {
     if (g->k_fwht_quant_h && g->ReleaseKernel) (void)g->ReleaseKernel(g->k_fwht_quant_h);
     if (g->k_gate_up && g->ReleaseKernel)      (void)g->ReleaseKernel(g->k_gate_up);
     if (g->prog && g->ReleaseProgram)          (void)g->ReleaseProgram(g->prog);
-    if (g->queue && g->ReleaseCommandQueue)    (void)g->ReleaseCommandQueue(g->queue);
+    if (g->rec_queue && g->ReleaseCommandQueue) (void)g->ReleaseCommandQueue(g->rec_queue);
+    if (g->queue && g->ReleaseCommandQueue)     (void)g->ReleaseCommandQueue(g->queue);
     if (g->ctx && g->ReleaseContext)           (void)g->ReleaseContext(g->ctx);
     if (g->dl_handle)                          (void)dlclose(g->dl_handle);
     free(g);
@@ -1028,6 +1115,7 @@ uint32_t q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *g,
         if (is_ion) ion_cnt++;
         added++;
     }
+    if (added > 0u) release_recordings(g);
     if (ion_cnt > 0u) g->zero_copy_active = true;
     if (verbose && added > 0u) {
         fprintf(stderr, "[q4-npu] tier2_gpu: registered %u/%u Tier-2 slabs (%u ION zero-copy)\n",
@@ -1163,6 +1251,70 @@ int q4_tier2_gpu_submit_async(q4_tier2_gpu_t *g,
         goto fail;
     }
 
+    /* #245: cl_qcom_recordable_queues single-call replay of 3-kernel pipeline for pi <= 16 */
+    if (g->rec_enabled && pi <= Q4_GPU_REC_CACHE_MAX) {
+        qcl_recording_qcom rec = g->rec_cache[pi];
+        if (!rec) {
+            qcl_int rerr = QCL_SUCCESS;
+            rec = g->NewRecordingQCOM(g->rec_queue, &rerr);
+            if (rec && rerr == QCL_SUCCESS) {
+                const size_t g1r[2] = { (size_t)istr, (size_t)pi }, l1r[2] = { 64u, 1u };
+                const size_t g2r[2] = { 64u, (size_t)pi },          l2r[2] = { 64u, 1u };
+                const size_t g3r[2] = { (size_t)Q4_GPU_DIM, (size_t)pi }, l3r[2] = { 64u, 1u };
+                bool rok = (bind_chunk_args(g, g->k_gate_up) == 0 &&
+                    g->SetKernelArg(g->k_gate_up, 12, sizeof(qcl_mem), &g->d_pdesc) == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_gate_up, 13, sizeof(qcl_mem), &g->d_xq)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_gate_up, 14, sizeof(qcl_mem), &g->d_xd)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_gate_up, 15, sizeof(qcl_mem), &g->d_xsum)  == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_gate_up, 16, sizeof(qcl_mem), &g->d_h)     == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_gate_up, 17, sizeof(uint32_t), &istr)      == QCL_SUCCESS &&
+                    g->EnqueueNDRangeKernel(g->rec_queue, g->k_gate_up, 2u, NULL, g1r, l1r, 0, NULL, NULL) == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 0, sizeof(qcl_mem), &g->d_pdesc) == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 1, sizeof(qcl_mem), &g->d_h)     == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 2, sizeof(qcl_mem), &g->d_hq)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 3, sizeof(qcl_mem), &g->d_hd)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 4, sizeof(qcl_mem), &g->d_hsum)  == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_fwht_quant_h, 5, sizeof(uint32_t), &istr)      == QCL_SUCCESS &&
+                    g->EnqueueNDRangeKernel(g->rec_queue, g->k_fwht_quant_h, 2u, NULL, g2r, l2r, 0, NULL, NULL) == QCL_SUCCESS &&
+                    bind_chunk_args(g, g->k_down) == 0 &&
+                    g->SetKernelArg(g->k_down, 12, sizeof(qcl_mem), &g->d_pdesc) == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_down, 13, sizeof(qcl_mem), &g->d_hq)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_down, 14, sizeof(qcl_mem), &g->d_hd)    == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_down, 15, sizeof(qcl_mem), &g->d_hsum)  == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_down, 16, sizeof(qcl_mem), &g->d_ypair) == QCL_SUCCESS &&
+                    g->SetKernelArg(g->k_down, 17, sizeof(uint32_t), &istr)      == QCL_SUCCESS &&
+                    g->EnqueueNDRangeKernel(g->rec_queue, g->k_down, 2u, NULL, g3r, l3r, 0, NULL, NULL) == QCL_SUCCESS &&
+                    g->EndRecordingQCOM(rec) == QCL_SUCCESS);
+                if (rok) {
+                    g->rec_cache[pi] = rec;
+                } else {
+                    (void)g->EndRecordingQCOM(rec);
+                    (void)g->ReleaseRecordingQCOM(rec);
+                    rec = NULL;
+                    g->rec_enabled = false;
+                }
+            } else {
+                g->rec_enabled = false;
+            }
+        }
+        if (rec) {
+            if (g->EnqueueRecordingQCOM(g->queue, rec, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL,
+                                        0u, NULL, NULL) == QCL_SUCCESS) {
+                atomic_fetch_add_explicit(&g->stat_rec_replays, 1ULL, memory_order_relaxed);
+                (void)g->Flush(g->queue);
+                g->inflight_pairs   = pi;
+                g->inflight_experts = n_jobs;
+                g->inflight_bytes   = bytes;
+                g->inflight_t0_ns   = t0;
+                g->has_inflight     = true;
+                return 0;
+            }
+            /* Clean driver fallback to 3-kernel path without counting a host fallback */
+            g->rec_enabled = false;
+            release_recordings(g);
+        }
+    }
+
     if (bind_chunk_args(g, g->k_gate_up) != 0 ||
         g->SetKernelArg(g->k_gate_up, 12, sizeof(qcl_mem), &g->d_pdesc) != QCL_SUCCESS ||
         g->SetKernelArg(g->k_gate_up, 13, sizeof(qcl_mem), &g->d_xq)    != QCL_SUCCESS ||
@@ -1260,7 +1412,9 @@ void q4_tier2_gpu_get_stats(const q4_tier2_gpu_t *g, q4_tier2_gpu_stats_t *out) 
     out->bytes        = atomic_load_explicit(&g->stat_bytes, memory_order_relaxed);
     out->time_ns      = atomic_load_explicit(&g->stat_ns, memory_order_relaxed);
     out->fallbacks    = atomic_load_explicit(&g->stat_fallbacks, memory_order_relaxed);
-    out->zero_copy    = g->zero_copy_active;
-    out->chunks_bound = g->n_chunks;
+    out->zero_copy         = g->zero_copy_active;
+    out->chunks_bound      = g->n_chunks;
+    out->recordable_queues = g->rec_enabled;
+    out->rec_replays       = atomic_load_explicit(&g->stat_rec_replays, memory_order_relaxed);
     snprintf(out->device_name, sizeof(out->device_name), "%s", g->dev_name);
 }

@@ -247,7 +247,7 @@ static void test_engram_ufs(void) {
           "PLE hash: IM_END 248046 does NOT reset t-2 trigram context");
 
     /* Verify against REAL models/golden/ fixtures if present! */
-    FILE *fg1 = fopen("./models/golden/tok1_layer1_ple_hash_ids.u32", "rb");
+    FILE *fg1 = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_layer1_ple_hash_ids.u32", "rb");
     if (fg1) {
         uint32_t exp1[16];
         if (fread(exp1, sizeof(uint32_t), 16, fg1) == 16) {
@@ -259,8 +259,8 @@ static void test_engram_ufs(void) {
         }
         fclose(fg1);
     }
-    FILE *fgi = fopen("./models/golden/engram_edge_inputs.i32", "rb");
-    FILE *fgo = fopen("./models/golden/engram_edge_hash_ids.u32", "rb");
+    FILE *fgi = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/engram_edge_inputs.i32", "rb");
+    FILE *fgo = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/engram_edge_hash_ids.u32", "rb");
     if (fgi && fgo) {
         int32_t ein[27];
         uint32_t eout[9 * 16];
@@ -282,8 +282,8 @@ static void test_engram_ufs(void) {
     if (fgo) fclose(fgo);
 
     /* REAL 40.96 GB engram_bf16.q4e + 15.53 GB qwen4_iq3xxs.q4rm + 6.07 MB tokenizer.q4t live check! */
-    if (access("./models/packed/tokenizer.q4t", R_OK) == 0) {
-        q4_tokenizer_t *rtok = q4_tok_load("./models/packed/tokenizer.q4t");
+    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t", R_OK) == 0) {
+        q4_tokenizer_t *rtok = q4_tok_load("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t");
         CHECK(rtok != NULL && q4_tok_vocab_size(rtok) == 248320u,
               "REAL tokenizer.q4t (248,320 vocab, 247,587 merges) loads cleanly");
         if (rtok) {
@@ -297,13 +297,13 @@ static void test_engram_ufs(void) {
             q4_tok_free(rtok);
         }
     }
-    if (access("./models/packed/engram_bf16.q4e", R_OK) == 0) {
-        q4_engram_ctx_t *reg = q4_engram_open("./models/packed/engram_bf16.q4e", 8);
+    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/engram_bf16.q4e", R_OK) == 0) {
+        q4_engram_ctx_t *reg = q4_engram_open("/mnt/d/AI/qwen4-rm11-npu/models/packed/engram_bf16.q4e", 8);
         CHECK(reg != NULL && q4_engram_header(reg)->qtype == Q4_QT_BF16 &&
               q4_engram_header(reg)->data_offset == 4096u,
               "REAL 40.96 GB engram_bf16.q4e opens (0-RAM, data_off=4096)");
         if (reg) {
-            FILE *fpe = fopen("./models/golden/tok1_layer1_ple_emb.f32", "rb");
+            FILE *fpe = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_layer1_ple_emb.f32", "rb");
             if (fpe) {
                 float gold[Q4_PLE_TOTAL_DIM], got[Q4_PLE_TOTAL_DIM];
                 if (fread(gold, sizeof(float), Q4_PLE_TOTAL_DIM, fpe) == Q4_PLE_TOTAL_DIM) {
@@ -318,17 +318,17 @@ static void test_engram_ufs(void) {
             q4_engram_close(reg);
         }
     }
-    if (access("./models/packed/qwen4_iq3xxs.q4rm", R_OK) == 0) {
+    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm", R_OK) == 0) {
         q4_engine_config_t rc; q4_engine_config_default(&rc);
-        rc.model_path   = "./models/packed/qwen4_iq3xxs.q4rm";
-        rc.dflash2_path = "./models/packed/dflash2_q8.q4d";
+        rc.model_path   = "/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm";
+        rc.dflash2_path = "/mnt/d/AI/qwen4-rm11-npu/models/packed/dflash2_q8.q4d";
         rc.cpu_ref_mode = true;
         q4_engine_t *reng = q4_engine_open(&rc);
         CHECK(reng != NULL && q4_engine_hw_info(reng)->has_rm_file &&
               q4_engine_hw_info(reng)->has_mtp && q4_engine_hw_info(reng)->has_dflash2,
               "REAL 15.53 GB qwen4_iq3xxs.q4rm + 420 MB dflash2_q8.q4d headers & dirs load cleanly");
         if (reng && q4_engine_engram(reng)) {
-            FILE *fte = fopen("./models/golden/tok1_token_embd.f32", "rb");
+            FILE *fte = fopen("/mnt/d/AI/qwen4-rm11-npu/models/golden/tok1_token_embd.f32", "rb");
             if (fte) {
                 float gold[Q4_HIDDEN_SIZE], got[Q4_HIDDEN_SIZE];
                 if (fread(gold, sizeof(float), Q4_HIDDEN_SIZE, fte) == Q4_HIDDEN_SIZE) {
@@ -579,7 +579,7 @@ static void test_expert_cache(void) {
     CHECK(fabs(ztps - 25.0) < 0.01, "zero_miss_tok_s exact (25.0)");
 
     /* Validate real hw_quant Q4PR header if present */
-    FILE *fq = fopen("./hw_quant/out/expert_freq_40x256.q4p", "rb");
+    FILE *fq = fopen("/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/expert_freq_40x256.q4p", "rb");
     if (fq) {
         q4_profile_header_t ph;
         if (fread(&ph, sizeof(ph), 1, fq) == 1) {
@@ -1138,7 +1138,7 @@ static void test_tier2_hybrid_neon(void) {
               "Path-3 legacy dispatch audit: 60/60 fast_legacy, 0 scalar fallback (#103)");
 
         /* Real-weight sanity check on actual qwen4_iq3xxs.q4rm experts (1 per present qtype) */
-        const char *real_rm = "./models/packed/qwen4_iq3xxs.q4rm";
+        const char *real_rm = "/mnt/d/AI/qwen4-rm11-npu/models/packed/qwen4_iq3xxs.q4rm";
         FILE *rf = fopen(real_rm, "rb");
         if (rf) {
             q4_rm_header_t rh;
@@ -1208,9 +1208,9 @@ static void test_tier2_hybrid_neon(void) {
 
         /* Real Harmony TILE32 packs check (W4_max / A_iq / B_safe from hw_quant/out/) */
         const char *h_packs[3] = {
-            "./hw_quant/out/qwen4_rm11_W4_max.q4rm",
-            "./hw_quant/out/qwen4_rm11_A_iq.q4rm",
-            "./hw_quant/out/qwen4_rm11_B_safe.q4rm"
+            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_W4_max.q4rm",
+            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_A_iq.q4rm",
+            "/mnt/d/AI/qwen4-rm11-npu/hw_quant/out/qwen4_rm11_B_safe.q4rm"
         };
         bool h_seen[64] = {0};
         bool h_ok = true;
@@ -1529,10 +1529,10 @@ static void test_http_server(void) {
     q4_engine_close(eng);
 
     /* Verify #40 fix: --cpu-ref SSE with REAL tokenizer.q4t emits zero U+FFFD */
-    if (access("./models/packed/tokenizer.q4t", R_OK) == 0) {
+    if (access("/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t", R_OK) == 0) {
         q4_engine_config_t rc; q4_engine_config_default(&rc);
         rc.cpu_ref_mode   = true;
-        rc.tokenizer_path = "./models/packed/tokenizer.q4t";
+        rc.tokenizer_path = "/mnt/d/AI/qwen4-rm11-npu/models/packed/tokenizer.q4t";
         q4_engine_t *reng = q4_engine_open(&rc);
         if (reng) {
             q4_http_server_t *rsrv = q4_http_start(reng, &hcfg);
@@ -2779,6 +2779,783 @@ static void test_v3_fnti8_tri_engine(void) {
             q4_engine_close(se);
         }
     }
+    /* 6. #245 Harmony v3.3: O(1) Blumer SAM (up to K=15), HybridSpec, auto-dma40, recordable_queues */
+    {
+        q4_sam_t *sam = q4_sam_create();
+        CHECK(sam != NULL, "#245 q4_sam_create() ok");
+        if (sam) {
+            /* Longest prior suffix & most-recent tie-break */
+            int32_t h1[] = { 10, 20, 30, 99, 10, 20, 30, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+                             51, 52, 53, 54, 55, 56, 10, 20, 30 };
+            size_t n1 = sizeof(h1) / sizeof(h1[0]);
+            for (size_t i = 0; i < n1; i++) q4_sam_push(sam, h1, i + 1u);
+            int32_t d15[15] = {0};
+            uint32_t g15 = q4_sam_draft(sam, h1, n1, 15u, 2u, d15);
+            CHECK(q4_sam_last_match_len(sam) == 3u && g15 == 15u &&
+                  d15[0] == 42 && d15[14] == 56,
+                  "#245 SAM O(1) exact longest most-recent suffix drafts full K=15 tokens");
+
+            /* Sliding rebuild check beyond 65,534 states (35,000 tokens -> triggers clean rebuild!) */
+            q4_sam_reset(sam);
+            const size_t BIG = 35000u;
+            int32_t *bh = (int32_t *)malloc(BIG * sizeof(int32_t));
+            if (bh) {
+                for (size_t i = 0; i < BIG; i++) bh[i] = (int32_t)((i * 131u) % 20000u);
+                bh[BIG - 100u] = 90001; bh[BIG - 99u] = 90002; bh[BIG - 98u] = 90003;
+                bh[BIG - 97u]  = 90004; bh[BIG - 96u] = 90005;
+                bh[BIG - 3u]   = 90001; bh[BIG - 2u]  = 90002; bh[BIG - 1u]  = 90003;
+                for (size_t i = 0; i < BIG; i++) q4_sam_push(sam, bh, i + 1u);
+                int32_t db[4] = {0};
+                uint32_t gb = q4_sam_draft(sam, bh, BIG, 2u, 3u, db);
+                CHECK(q4_sam_last_match_len(sam) == 3u && gb == 2u && db[0] == 90004 && db[1] == 90005,
+                      "#245 SAM survives 35K-token sliding rebuild w/ exact suffix match");
+                free(bh);
+            }
+            q4_sam_destroy(sam);
+        }
+
+        /* HybridSpec (arXiv:2611.04055) adaptivity in {1,2,3,4,6,7} */
+        uint32_t m_cold = q4_hybridspec_choose_m(0.50, 35.0, 7u);
+        uint32_t m_low  = q4_hybridspec_choose_m(0.20, 85.0, 7u);
+        uint32_t m_hot  = q4_hybridspec_choose_m(0.90, 90.0, 7u);
+        CHECK(m_cold <= 2u && m_low == 1u && m_hot >= 6u && m_hot <= 7u,
+              "#245 HybridSpec shrinks on cold/low-acc and expands to 6..7 on hot high-acc");
+
+        /* Auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
+        CHECK(q4_select_default_tier2_mode(false, Q4_T2_HYBRID_CPU, true)  == Q4_T2_DMA40 &&
+              q4_select_default_tier2_mode(false, Q4_T2_HYBRID_CPU, false) == Q4_T2_HYBRID_CPU &&
+              q4_select_default_tier2_mode(true,  Q4_T2_HYBRID_CPU, true)  == Q4_T2_HYBRID_CPU &&
+              q4_select_default_tier2_mode(true,  Q4_T2_TRIO,       true)  == Q4_T2_TRIO,
+              "#245 auto-selects dma40 on TRELLIS32, preserves hybrid-cpu on TILE32 & explicit flags");
+
+        /* Greedy bit-exact equivalence: off == sam(K=15) == mtp+sam(K=15) == dflash2+sam == hybrid-spec */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *ge = q4_engine_open(&ec);
+        if (ge) {
+            int32_t pr[24] = { 10,11,12,13,14,15,16,17,18,19,20,21, 10,11,12,13,14,15,16,17,18,10,11,12 };
+            int32_t o_off[20], o_sam[20], o_ms[20], o_ds[20], o_hs[20];
+            uint32_t n0=0, n1=0, n2=0, n3=0, n4=0;
+            q4_gen_params_t gp; q4_gen_params_default(&gp);
+            gp.sample.temperature = 0.0f; gp.sample.top_k = 1; gp.sample.seed = 7;
+            gp.max_tokens = 20; gp.ignore_eos = true;
+
+            gp.spec_mode = Q4_SPEC_OFF;
+            CHECK(q4_generate(ge, pr, 24, &gp, NULL, NULL, o_off, &n0, NULL) == Q4_FINISH_LENGTH, "#245 off ok");
+            gp.spec_mode = Q4_SPEC_NGRAM; gp.sam_max_k = 15u;
+            CHECK(q4_generate(ge, pr, 24, &gp, NULL, NULL, o_sam, &n1, NULL) == Q4_FINISH_LENGTH &&
+                  n1 == n0 && memcmp(o_off, o_sam, n0 * sizeof(int32_t)) == 0,
+                  "#245 --spec ngram SAM K=15 greedy bit-exact vs --spec off");
+            gp.spec_mode = Q4_SPEC_MTP; gp.ngram_first = true; gp.sam_max_k = 15u;
+            CHECK(q4_generate(ge, pr, 24, &gp, NULL, NULL, o_ms, &n2, NULL) == Q4_FINISH_LENGTH &&
+                  n2 == n0 && memcmp(o_off, o_ms, n0 * sizeof(int32_t)) == 0,
+                  "#245 --spec mtp --ngram-first SAM K=15 bit-exact vs --spec off");
+            gp.spec_mode = Q4_SPEC_DFLASH2; gp.ngram_first = true; gp.sam_max_k = 12u;
+            CHECK(q4_generate(ge, pr, 24, &gp, NULL, NULL, o_ds, &n3, NULL) == Q4_FINISH_LENGTH &&
+                  n3 == n0 && memcmp(o_off, o_ds, n0 * sizeof(int32_t)) == 0,
+                  "#245 --spec dflash2 --ngram-first SAM K=12 bit-exact vs --spec off");
+            gp.spec_mode = Q4_SPEC_AUTO; gp.ngram_first = true; gp.hybrid_spec = true;
+            CHECK(q4_generate(ge, pr, 24, &gp, NULL, NULL, o_hs, &n4, NULL) == Q4_FINISH_LENGTH &&
+                  n4 == n0 && memcmp(o_off, o_hs, n0 * sizeof(int32_t)) == 0,
+                  "#245 --spec auto --hybrid-spec --ngram-first bit-exact vs --spec off");
+            q4_engine_close(ge);
+        }
+
+        /* cl_qcom_recordable_queues stats field clean on NULL */
+        q4_tier2_gpu_stats_t gs; q4_tier2_gpu_get_stats(NULL, &gs);
+        CHECK(!gs.recordable_queues && gs.rec_replays == 0ULL,
+              "#245 gpu recordable_queues stats zero-initialized cleanly");
+    }
+
+    /* 7. #250 Quick Offline v3.3b: draft --shortlist-k defaults + V35_zipf_12g mixed-bit batch */
+    {
+        q4_engine_config_t sc; q4_engine_config_default(&sc);
+        CHECK(!sc.lm_head_shortlist && sc.shortlist_k == 512u &&
+              Q4_SHORTLIST_K_MIN == 256u && Q4_SHORTLIST_K_MAX == 4096u,
+              "#250 shortlist default off (target lossless) and draft shortlist_k=512 [256..4096]");
+        sc.cpu_ref_mode = true;
+        sc.lm_head_shortlist = true;
+        sc.shortlist_k = 256u;
+        q4_engine_t *se256 = q4_engine_open(&sc);
+        CHECK(se256 != NULL, "#250 engine opens cleanly with --shortlist --shortlist-k 256");
+        if (se256) q4_engine_close(se256);
+
+        /* Heterogeneous same-layer V35_zipf_12g TRELLIS32 batch:
+         *   expert 0: cold k=4 (4,4,4)
+         *   expert 1: hot  k=8 (8,8,8)
+         *   expert 2: mixed outlier (k=5, k=6, Q8_G64=40)
+         * Executed together in ONE q4_tier2_eval_batch(M=2, n_jobs=3) call with 0 scalar fallbacks,
+         * and checked against tier2_gpu_cl descriptor acceptance predicate. */
+        const uint32_t hd = Q4_HIDDEN_SIZE;
+        const uint32_t hi = 512u;
+        const size_t fnt_gu_4 = (size_t)(hi / 32u) * (hd / 512u) * (64u + 1024u * 4u);
+        const size_t fnt_dn_4 = (size_t)(hd / 32u) * (hi / 512u) * (64u + 1024u * 4u);
+        const size_t fnt_gu_8 = (size_t)(hi / 32u) * (hd / 512u) * (64u + 1024u * 8u);
+        const size_t fnt_dn_8 = (size_t)(hd / 32u) * (hi / 512u) * (64u + 1024u * 8u);
+        const size_t fnt_gu_5 = (size_t)(hi / 32u) * (hd / 512u) * (64u + 1024u * 5u);
+        const size_t fnt_gu_6 = (size_t)(hi / 32u) * (hd / 512u) * (64u + 1024u * 6u);
+        const size_t q8_dn_sz = (size_t)(hd / 32u) * 33u * hi;
+
+        uint8_t *b0 = (uint8_t *)malloc(fnt_gu_4 + fnt_gu_4 + fnt_dn_4);
+        uint8_t *b1 = (uint8_t *)malloc(fnt_gu_8 + fnt_gu_8 + fnt_dn_8);
+        uint8_t *b2 = (uint8_t *)malloc(fnt_gu_5 + fnt_gu_6 + q8_dn_sz);
+        float *xh = (float *)malloc(2u * hd * sizeof(float));
+        float *ya = (float *)calloc(2u * hd, sizeof(float));
+        float *yb = (float *)calloc(2u * hd, sizeof(float));
+        q4_tier2_engine_t *ht2 = q4_tier2_create(hi, 4u);
+        if (b0 && b1 && b2 && xh && ya && yb && ht2) {
+            memset(b0, 0x35, fnt_gu_4 + fnt_gu_4 + fnt_dn_4);
+            memset(b1, 0x36, fnt_gu_8 + fnt_gu_8 + fnt_dn_8);
+            memset(b2, 0x34, fnt_gu_5 + fnt_gu_6 + q8_dn_sz);
+            for (uint32_t i = 0; i < 2u * hd; i++) {
+                xh[i] = sinf((float)(i + 3u) * 0.029f) * 0.5f;
+            }
+            q4_expert_desc_t eds[3];
+            memset(eds, 0, sizeof(eds));
+            for (int e = 0; e < 3; e++) {
+                eds[e].layout_mode     = Q4_LAYOUT_HVX_TRELLIS32;
+                eds[e].flags           = Q4_EFLAG_FWHT_GATE_UP | Q4_EFLAG_FWHT_DOWN | Q4_EFLAG_FWHT_SIGNS;
+                eds[e].fwht_block_size = 64u;
+                eds[e].fwht_seed       = Q4_FWHT_SEED_CANONICAL;
+                eds[e].scale_exp_bias  = 7;
+            }
+            eds[0].gate_qtype = Q4_QT_HVX_FNTI8_4_512;
+            eds[0].up_qtype   = Q4_QT_HVX_FNTI8_4_512;
+            eds[0].down_qtype = Q4_QT_HVX_FNTI8_4_512;
+            eds[0].gate_off = 0u; eds[0].up_off = (uint32_t)fnt_gu_4;
+            eds[0].down_off = (uint32_t)(2u * fnt_gu_4);
+            eds[0].total_bytes = (uint32_t)(2u * fnt_gu_4 + fnt_dn_4);
+
+            eds[1].gate_qtype = Q4_QT_HVX_FNTI8_8_512;
+            eds[1].up_qtype   = Q4_QT_HVX_FNTI8_8_512;
+            eds[1].down_qtype = Q4_QT_HVX_FNTI8_8_512;
+            eds[1].gate_off = 0u; eds[1].up_off = (uint32_t)fnt_gu_8;
+            eds[1].down_off = (uint32_t)(2u * fnt_gu_8);
+            eds[1].total_bytes = (uint32_t)(2u * fnt_gu_8 + fnt_dn_8);
+
+            eds[2].gate_qtype = Q4_QT_HVX_FNTI8_5_512;
+            eds[2].up_qtype   = Q4_QT_HVX_FNTI8_6_512;
+            eds[2].down_qtype = Q4_QT_HVX_Q8_G64;
+            eds[2].gate_off = 0u; eds[2].up_off = (uint32_t)fnt_gu_5;
+            eds[2].down_off = (uint32_t)(fnt_gu_5 + fnt_gu_6);
+            eds[2].total_bytes = (uint32_t)(fnt_gu_5 + fnt_gu_6 + q8_dn_sz);
+
+            bool cpu_ok = q4_tier2_supports_expert(&eds[0], hi) &&
+                          q4_tier2_supports_expert(&eds[1], hi) &&
+                          q4_tier2_supports_expert(&eds[2], hi);
+            bool gpu_ok = q4_tier2_gpu_supports_desc(&eds[0], hi) &&
+                          q4_tier2_gpu_supports_desc(&eds[1], hi) &&
+                          q4_tier2_gpu_supports_desc(&eds[2], hi);
+            q4_expert_desc_t ed_q8 = eds[0];
+            ed_q8.gate_qtype = Q4_QT_HVX_FNTI8_4_512;
+            ed_q8.up_qtype   = Q4_QT_HVX_FNTI8_8_512;
+            ed_q8.down_qtype = Q4_QT_HVX_Q8_G64;
+            gpu_ok = gpu_ok && q4_tier2_gpu_supports_desc(&ed_q8, hi);
+            q4_expert_desc_t ed_bad = eds[0];
+            ed_bad.down_qtype = 0xFFu;
+            CHECK(cpu_ok, "#250 tier2_neon supports heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40)");
+            CHECK(gpu_ok && !q4_tier2_gpu_supports_desc(&ed_bad, hi) && !q4_tier2_gpu_supports_desc(&eds[0], 32u),
+                  "#250 tier2_gpu_cl accepts heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40) & rejects invalid");
+
+            float rwh[6] = { 0.45f, 0.35f, 0.20f, 0.30f, 0.40f, 0.30f };
+            q4_tier2_job_t jobs[3] = {
+                { &eds[0], b0, 0u, 0x3u, 5u,   3u },
+                { &eds[1], b1, 1u, 0x3u, 5u,  17u },
+                { &eds[2], b2, 2u, 0x3u, 5u, 201u }
+            };
+            q4_tier2_reset_stats(ht2);
+            CHECK(q4_tier2_eval_batch(ht2, xh, rwh, 2u, jobs, 3u, ya) == 0,
+                  "#250 V35_zipf_12g same-layer mixed batch (k=4, k=8, Q8_G64=40) eval ok");
+            q4_tier2_stats_t hts; q4_tier2_get_stats(ht2, &hts);
+            CHECK(hts.fast_tile32_calls == 9u && hts.scalar_fallback_calls == 0u,
+                  "#250 V35_zipf_12g same-layer mixed batch: 9 fast calls, 0 scalar fallbacks");
+
+            double l2 = 0.0;
+            bool all_fin = true;
+            for (uint32_t i = 0; i < 2u * hd; i++) {
+                if (!isfinite(ya[i])) { all_fin = false; break; }
+                l2 += (double)ya[i] * (double)ya[i];
+            }
+            CHECK(all_fin && l2 > 0.0, "#250 V35_zipf_12g mixed batch outputs finite & non-zero");
+            CHECK(q4_tier2_eval_batch(ht2, xh, rwh, 2u, jobs, 3u, yb) == 0 &&
+                  memcmp(ya, yb, 2u * hd * sizeof(float)) == 0,
+                  "#250 V35_zipf_12g mixed batch is bit-exact deterministic across 4T");
+        }
+        free(b0); free(b1); free(b2); free(xh); free(ya); free(yb);
+        if (ht2) q4_tier2_destroy(ht2);
+    }
+
+    /* 8. #255 v3.4: Dynamic EMA draft/verify cost auto-fallback & adaptive SAM cap */
+    {
+        q4_hw_info_t hwm; memset(&hwm, 0, sizeof(hwm));
+        hwm.has_dflash2 = true;
+        hwm.has_mtp     = true;
+        q4_spec_mode_t sm = Q4_SPEC_OFF;
+        uint32_t sdn = 0u;
+
+        /* Regime A (#254 live V3_bal_11g arm9): off=128ms, df2 draft=400ms ver=540ms AL=2.82 -> disables df2,
+         * probes mtp; once mtp draft=85ms ver=390ms AL=2.53 -> falls back cleanly to OFF! */
+        q4_spec_cost_t ca; memset(&ca, 0, sizeof(ca));
+        q4_spec_cost_record(&ca, Q4_SPEC_OFF, 0.0, 128.0, 0u, 0u);
+        q4_spec_auto_choose_cost(&hwm, 85.0, 0.60, &ca, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_DFLASH2 && sdn <= 4u, "#255 AUTO runs lean initial DFlash2 probe (<=4) on warm cache");
+        q4_spec_cost_record(&ca, Q4_SPEC_DFLASH2, 400.0, 540.0, 4u, 2u); /* 313ms/tok > 128ms, draft>1.8x off */
+        CHECK(ca.df_disabled, "#255 disables structurally slow DFlash2 (400ms vs 128ms off)");
+        q4_spec_auto_choose_cost(&hwm, 85.0, 0.60, &ca, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_MTP && sdn >= 1u && sdn <= 3u, "#255 probes MTP after rejecting slow DFlash2");
+        q4_spec_cost_record(&ca, Q4_SPEC_MTP, 85.0, 390.0, 3u, 1u); /* 237.5ms/tok > 128ms */
+        q4_spec_auto_choose_cost(&hwm, 85.0, 0.55, &ca, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_OFF && sdn == 0u,
+              "#255 falls back to OFF when both DFlash2 & MTP are slower than high-hit K=1 off");
+
+        /* Regime B (arm10 fast DFlash2): off=128ms, df2 draft=15ms ver=210ms AL=4.0 (56.25ms/tok) -> picks DF2! */
+        q4_spec_cost_t cb; memset(&cb, 0, sizeof(cb));
+        q4_spec_cost_record(&cb, Q4_SPEC_OFF, 0.0, 128.0, 0u, 0u);
+        q4_spec_cost_record(&cb, Q4_SPEC_DFLASH2, 15.0, 210.0, 4u, 3u);
+        CHECK(!cb.df_disabled && cb.df_cooldown == 0u, "#255 keeps fast 15ms DFlash2 active");
+        q4_spec_auto_choose_cost(&hwm, 85.0, 0.75, &cb, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_DFLASH2 && sdn == 3u, "#255 selects fast DFlash2 (optimal m=3 at a=0.75, hit=85%)");
+        q4_spec_auto_choose_cost(&hwm, 90.0, 0.88, &cb, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_DFLASH2 && sdn >= 4u, "#255 expands fast DFlash2 depth (m>=4) at a=0.88, hit=90%");
+
+        /* Regime C (fast MTP beats slow DFlash2): off=128ms, df2 slow, mtp draft=24ms ver=180ms AL=3.0 (68ms/tok) */
+        q4_spec_cost_t cc; memset(&cc, 0, sizeof(cc));
+        q4_spec_cost_record(&cc, Q4_SPEC_OFF, 0.0, 128.0, 0u, 0u);
+        q4_spec_cost_record(&cc, Q4_SPEC_DFLASH2, 400.0, 540.0, 4u, 2u);
+        q4_spec_cost_record(&cc, Q4_SPEC_MTP, 24.0, 180.0, 2u, 2u);
+        q4_spec_auto_choose_cost(&hwm, 85.0, 0.70, &cc, true, &sm, &sdn);
+        CHECK(sm == Q4_SPEC_MTP && sdn >= 1u, "#255 selects fast MTP when DFlash2 slow and MTP beats off");
+
+        /* Adaptive SAM cap (default 6 chained on MoE when hit<92%, 4 when <75%, 12 when >=92%, explicit honored) */
+        CHECK(q4_sam_adaptive_cap(0u, true,  0.0)  == 6u &&
+              q4_sam_adaptive_cap(0u, true,  85.0) == 6u &&
+              q4_sam_adaptive_cap(0u, true,  60.0) == 4u &&
+              q4_sam_adaptive_cap(0u, true,  95.0) == 12u &&
+              q4_sam_adaptive_cap(15u, true, 60.0) == 15u &&
+              q4_sam_adaptive_cap(0u, false, 95.0) == 15u &&
+              q4_sam_adaptive_cap(0u, false, 85.0) == 6u,
+              "#255 adaptive SAM cap defaults to 6 chained (<92% hit), 4 cold (<75%), honors explicit --sam-max-k");
+    }
+}
+
+/* Helper: pack uint16 FP16 from clean small float (exact for small dyadic values) */
+static uint16_t test_f32_to_f16(float x) {
+    uint32_t u; memcpy(&u, &x, sizeof(u));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = (int)((u >> 23) & 0xFFu) - 127;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp < -14) return (uint16_t)sign;
+    if (exp > 15)  return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)(exp + 15) << 10) | (mant >> 13));
+}
+
+static int write_tiny_q4v(const char *path, uint32_t mat_dtype, float scale_w) {
+    /* Tiny 1-layer valid Q4V1: D=8, H=2, HD=4, FFN=48 (48%32==16 tail zpad!), P=4, G=2, DO=2048 */
+    const uint32_t D = 8u, H = 2u, HD = 4u, FFN = 48u, P = 4u, G = 2u, MI = 32u, MH = 16u, DO = 2048u;
+    const uint32_t n_desc = 3u + 12u + 6u; /* 21 tensors */
+    const uint64_t dir_off = Q4_VIS_HEADER_BYTES;
+    const uint64_t dir_bytes = (uint64_t)n_desc * sizeof(q4_vis_tensor_desc_t);
+    const uint64_t data_off = q4_vis_align_up_u64(dir_off + dir_bytes, Q4_VIS_DATA_ALIGN);
+
+    struct { uint16_t tid, lid; uint8_t dt, nd; uint32_t d[5]; uint16_t fl; } spec[21] = {
+        { Q4_VTID_PATCH_EMBED_W, Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 5, {D,3,2,P,P}, 0 },
+        { Q4_VTID_PATCH_EMBED_B, Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_POS_EMBED_W,   Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 2, {G*G,D,0,0,0}, 0 },
+        { Q4_VTID_BLK_NORM1_W,     0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_NORM1_B,     0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_ATTN_QKV_W,  0, (uint8_t)mat_dtype, 2, {3*D,D,0,0,0}, 0 },
+        { Q4_VTID_BLK_ATTN_QKV_B,  0, Q4_VDT_F32, 1, {3*D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_ATTN_PROJ_W, 0, (uint8_t)mat_dtype, 2, {D,D,0,0,0}, 0 },
+        { Q4_VTID_BLK_ATTN_PROJ_B, 0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_NORM2_W,     0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_NORM2_B,     0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_MLP_FC1_W,   0, (uint8_t)mat_dtype, 2, {FFN,D,0,0,0}, 0 },
+        { Q4_VTID_BLK_MLP_FC1_B,   0, Q4_VDT_F32, 1, {FFN,0,0,0,0}, 0 },
+        { Q4_VTID_BLK_MLP_FC2_W,   0, (uint8_t)mat_dtype, 2, {D,FFN,0,0,0},
+          (uint16_t)(mat_dtype == Q4_VDT_Q8_0 ? Q4_VTFLAG_Q8_TAIL_ZPAD : 0u) },
+        { Q4_VTID_BLK_MLP_FC2_B,   0, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_MERGER_NORM_W, Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_MERGER_NORM_B, Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 1, {D,0,0,0,0}, 0 },
+        { Q4_VTID_MERGER_FC1_W,  Q4_VIS_LAYER_GLOBAL, (uint8_t)mat_dtype, 2, {MH,MI,0,0,0}, 0 },
+        { Q4_VTID_MERGER_FC1_B,  Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 1, {MH,0,0,0,0}, 0 },
+        { Q4_VTID_MERGER_FC2_W,  Q4_VIS_LAYER_GLOBAL, (uint8_t)mat_dtype, 2, {DO,MH,0,0,0}, 0 },
+        { Q4_VTID_MERGER_FC2_B,  Q4_VIS_LAYER_GLOBAL, Q4_VDT_F32, 1, {DO,0,0,0,0}, 0 }
+    };
+
+    q4_vis_tensor_desc_t dir[21];
+    memset(dir, 0, sizeof(dir));
+    uint64_t cur = data_off;
+    for (uint32_t i = 0; i < n_desc; i++) {
+        dir[i].tid = spec[i].tid; dir[i].layer_id = spec[i].lid;
+        dir[i].dtype = spec[i].dt; dir[i].ndims = spec[i].nd;
+        dir[i].flags = (uint16_t)(spec[i].fl | Q4_VTFLAG_HAS_CRC32);
+        uint64_t ne = 1ULL;
+        for (uint8_t k = 0; k < spec[i].nd; k++) { dir[i].dims[k] = spec[i].d[k]; ne *= spec[i].d[k]; }
+        dir[i].n_elems = ne;
+        uint32_t rows = (spec[i].nd == 1u) ? 1u : spec[i].d[0];
+        uint32_t cols = (uint32_t)(ne / rows);
+        uint32_t rs = q4_vis_row_bytes(spec[i].dt, cols);
+        dir[i].row_stride_bytes = rs;
+        dir[i].file_offset = cur;
+        dir[i].byte_size = (uint64_t)rows * rs;
+        cur = q4_vis_align_up_u64(cur + dir[i].byte_size, Q4_VIS_TENSOR_ALIGN_DEF);
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1u, (size_t)cur);
+    if (!buf) return -1;
+    for (uint32_t i = 0; i < n_desc; i++) {
+        uint32_t rows = (spec[i].nd == 1u) ? 1u : spec[i].d[0];
+        uint32_t cols = (uint32_t)(dir[i].n_elems / rows);
+        uint8_t *dst = buf + dir[i].file_offset;
+        bool is_norm_w = (spec[i].tid == Q4_VTID_BLK_NORM1_W || spec[i].tid == Q4_VTID_BLK_NORM2_W ||
+                          spec[i].tid == Q4_VTID_MERGER_NORM_W);
+        for (uint32_t r = 0; r < rows; r++) {
+            float fv[2048];
+            for (uint32_t c = 0; c < cols; c++) {
+                if (is_norm_w) fv[c] = 1.0f;
+                else if (spec[i].nd == 1u) fv[c] = 0.01f * (float)((c + i) % 5u);
+                else fv[c] = scale_w * (float)((int)((r * 13u + c * 7u + i * 3u) % 9u) - 4);
+            }
+            uint8_t *rp = dst + (size_t)r * dir[i].row_stride_bytes;
+            if (spec[i].dt == Q4_VDT_F32) {
+                memcpy(rp, fv, (size_t)cols * sizeof(float));
+            } else if (spec[i].dt == Q4_VDT_F16) {
+                uint16_t *hp = (uint16_t *)rp;
+                for (uint32_t c = 0; c < cols; c++) hp[c] = test_f32_to_f16(fv[c]);
+            } else if (spec[i].dt == Q4_VDT_Q8_0) {
+                uint32_t nblk = (cols + 31u) / 32u;
+                for (uint32_t b = 0; b < nblk; b++) {
+                    uint8_t *bp = rp + (size_t)b * 34u;
+                    float am = 0.0f;
+                    uint32_t cnt = (cols - b * 32u < 32u) ? (cols - b * 32u) : 32u;
+                    for (uint32_t j = 0; j < cnt; j++) {
+                        float a = fabsf(fv[b * 32u + j]);
+                        if (a > am) am = a;
+                    }
+                    float d = (am > 0.0f) ? (am / 127.0f) : 0.0f;
+                    uint16_t dh = test_f32_to_f16(d);
+                    bp[0] = (uint8_t)(dh & 0xFFu); bp[1] = (uint8_t)(dh >> 8);
+                    /* Re-read FP16 scale value for exact quantization */
+                    int8_t *qs = (int8_t *)(bp + 2u);
+                    memset(qs, 0, 32u); /* tail qs[16..31] == 0! */
+                    if (d > 0.0f) {
+                        for (uint32_t j = 0; j < cnt; j++) {
+                            long q = lrintf(fv[b * 32u + j] / d);
+                            if (q < -127) q = -127;
+                            if (q > 127)  q = 127;
+                            qs[j] = (int8_t)q;
+                        }
+                    }
+                }
+            }
+        }
+        dir[i].crc32 = q4_vis_crc32(dst, (size_t)dir[i].byte_size);
+    }
+
+    q4_vis_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = Q4_VIS_MAGIC; hdr.version = Q4_VIS_VERSION;
+    hdr.header_bytes = Q4_VIS_HEADER_BYTES;
+    hdr.flags = Q4_VFLAG_HAS_HEADER_CRC32 | Q4_VFLAG_HAS_DIR_CRC32 |
+                Q4_VFLAG_HAS_DATA_CRC32 | Q4_VFLAG_HAS_TENSOR_CRC32 |
+                Q4_VFLAG_MERGER_PRE_NORM | Q4_VFLAG_QKV_CONTIGUOUS | Q4_VFLAG_POS_ALIGN_CORNERS;
+    hdr.default_dtype = mat_dtype; hdr.norm_dtype = Q4_VDT_F32;
+    hdr.tensor_align = Q4_VIS_TENSOR_ALIGN_DEF; hdr.arch_id = Q4_VARCH_QWEN4_MOE_VISION;
+    hdr.tensor_count = n_desc; hdr.tensor_dir_off = dir_off;
+    hdr.tensor_dir_bytes = dir_bytes; hdr.data_off = data_off; hdr.file_bytes = cur;
+    hdr.depth = 1u; hdr.hidden_size = D; hdr.num_heads = H; hdr.head_dim = HD;
+    hdr.intermediate_size = FFN; hdr.in_channels = 3u; hdr.patch_size = P;
+    hdr.temporal_patch_size = 2u; hdr.spatial_merge_size = 2u;
+    hdr.num_pos_embed = G * G; hdr.pos_grid_size = G;
+    hdr.merger_in_size = MI; hdr.merger_hidden_size = MH; hdr.out_hidden_size = DO;
+    hdr.norm_kind = Q4_VNORM_LAYERNORM; hdr.act_kind = Q4_VACT_GELU_TANH;
+    hdr.norm_eps = 1e-6f; hdr.rope_theta = 10000.0f;
+    for (int c = 0; c < 3; c++) { hdr.image_mean[c] = 0.5f; hdr.image_std[c] = 0.5f; }
+    hdr.img_min_pixels = 0u; hdr.img_max_pixels = 65536u;
+    hdr.vision_start_token_id = Q4_VIS_TOK_VISION_START;
+    hdr.vision_end_token_id   = Q4_VIS_TOK_VISION_END;
+    hdr.image_token_id        = Q4_VIS_TOK_IMAGE_PAD;
+    hdr.video_token_id        = Q4_VIS_TOK_VIDEO_PAD;
+    hdr.mrope_section[0] = 11u; hdr.mrope_section[1] = 11u; hdr.mrope_section[2] = 10u;
+    hdr.mrope_interleaved = 1u; hdr.text_rotary_dim = 64u; hdr.text_head_dim = 256u;
+    hdr.text_rope_theta = 10000000.0f; hdr.ple_image_token_id = Q4_VIS_TOK_IMAGE_PAD;
+    hdr.q8_block_size = 32u;
+    memcpy(buf + dir_off, dir, (size_t)dir_bytes);
+    hdr.dir_crc32  = q4_vis_crc32(buf + dir_off, (size_t)dir_bytes);
+    hdr.data_crc32 = q4_vis_crc32(buf + data_off, (size_t)(cur - data_off));
+    hdr.header_crc32 = 0u;
+    memcpy(buf, &hdr, sizeof(hdr));
+    hdr.header_crc32 = q4_vis_crc32(buf, Q4_VIS_HEADER_BYTES);
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(buf); return -1; }
+    bool ok = (fwrite(buf, 1u, (size_t)cur, f) == (size_t)cur);
+    fclose(f);
+    free(buf);
+    return ok ? 0 : -1;
+}
+
+static void test_vision_phase2(void) {
+    printf("[test] #260 Vision Phase-2 (Q4V1, decoders, bicubic, Q8_0 K=4304 tail, ViT, M-RoPE, HTTP)\n");
+
+    /* 1. smart_resize + bicubic constant-image invariance + RGB CHW normalization */
+    uint32_t rw = 0, rh = 0;
+    CHECK(q4_vis_smart_resize(224, 224, 32, 0, 16777216, &rw, &rh) == 0 && rw == 224 && rh == 224,
+          "#260 smart_resize 224x224 pass-through when min_pixels=0");
+    CHECK(q4_vis_smart_resize(224, 224, 32, 65536, 16777216, &rw, &rh) == 0 && rw == 256 && rh == 256,
+          "#260 smart_resize 224x224 upscales to 256x256 under HF min_pixels=65536");
+    CHECK(q4_vis_smart_resize(4096, 2048, 32, 65536, 1048576, &rw, &rh) == 0 &&
+          (rw % 32u) == 0u && (rh % 32u) == 0u && (uint64_t)rw * rh <= 1048576ULL,
+          "#260 smart_resize downscales 4096x2048 within 1M max_pixels aligned to 32");
+    CHECK(q4_vis_smart_resize(384, 256, 32, 0, 16777216, &rw, &rh) == 0 && rw == 384 && rh == 256,
+          "#260 smart_resize 384x256 non-square exact");
+
+    uint8_t src_c[16 * 12 * 3], dst_c[32 * 24 * 3];
+    for (int i = 0; i < 16 * 12; i++) { src_c[3*i] = 42; src_c[3*i+1] = 128; src_c[3*i+2] = 211; }
+    CHECK(q4_vis_resize_bicubic_rgb(src_c, 16, 12, dst_c, 32, 24) == 0 &&
+          dst_c[0] == 42 && dst_c[1] == 128 && dst_c[2] == 211 &&
+          dst_c[(32*24-1)*3 + 2] == 211,
+          "#260 Keys bicubic (a=-0.5) preserves constant RGB exact");
+    uint8_t norm_px[3] = { 0, 255, 128 };
+    float mean[3] = { 0.5f, 0.5f, 0.5f }, stdv[3] = { 0.5f, 0.5f, 0.5f }, chw[3] = {0};
+    q4_vis_normalize_chw(norm_px, 1, 1, mean, stdv, chw);
+    CHECK(fabsf(chw[0] + 1.0f) < 1e-5f && fabsf(chw[1] - 1.0f) < 1e-5f && fabsf(chw[2] - (128.0f/127.5f - 1.0f)) < 1e-5f,
+          "#260 RGB CHW normalization exact (x/255 - 0.5) / 0.5");
+
+    /* 2. Zero-dep decoders: PPM P6, BMP 24-bit, PNG (zlib stored), data URI security */
+    const uint8_t ppm[] = { 'P','6','\n','2',' ','2','\n','2','5','5','\n',
+                            10,20,30, 40,50,60, 70,80,90, 100,110,120 };
+    q4_vis_image_t im = {0};
+    CHECK(q4_vis_decode_mem(ppm, sizeof(ppm), &im) == 0 && im.w == 2 && im.h == 2 &&
+          im.rgb[0] == 10 && im.rgb[11] == 120,
+          "#260 PPM P6 decode exact");
+    q4_vis_image_free(&im);
+
+    uint8_t bmp[54 + 8]; memset(bmp, 0, sizeof(bmp));
+    bmp[0] = 'B'; bmp[1] = 'M'; bmp[2] = sizeof(bmp); bmp[10] = 54; bmp[14] = 40;
+    bmp[18] = 2; bmp[22] = 1; bmp[26] = 1; bmp[28] = 24;
+    bmp[54] = 3; bmp[55] = 2; bmp[56] = 1; bmp[57] = 9; bmp[58] = 8; bmp[59] = 7; /* BGR */
+    CHECK(q4_vis_decode_mem(bmp, sizeof(bmp), &im) == 0 && im.w == 2 && im.h == 1 &&
+          im.rgb[0] == 1 && im.rgb[1] == 2 && im.rgb[2] == 3 && im.rgb[3] == 7,
+          "#260 BMP 24-bit decode exact");
+    q4_vis_image_free(&im);
+
+    /* Minimal valid 1x1 RGB PNG (filter=0, pixel=(12,34,56), zlib stored block) */
+    const uint8_t png1x1[] = {
+        137,80,78,71,13,10,26,10,
+        0,0,0,13, 'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,2,0,0,0, 0,0,0,0,
+        0,0,0,15, 'I','D','A','T', 0x78,0x01, 0x01, 0x04,0x00, 0xFB,0xFF, 0,12,34,56, 0,0,0,0, 0,0,0,0,
+        0,0,0,0,  'I','E','N','D', 0,0,0,0
+    };
+    CHECK(q4_vis_decode_mem(png1x1, sizeof(png1x1), &im) == 0 && im.w == 1 && im.h == 1 &&
+          im.rgb[0] == 12 && im.rgb[1] == 34 && im.rgb[2] == 56,
+          "#260 clean-room PNG/zlib decode exact");
+    q4_vis_image_free(&im);
+
+    /* #268: Real PIL-encoded 32x16 4:2:0 JPEG w/ APP0 + COM + DRI(1) + RST0 + FF00 stuffing (880 B) */
+    static const uint8_t k_test_jpg_420_dri[] = {
+        0xff,0xd8,0xff,0xe0,0x00,0x10,0x4a,0x46,0x49,0x46,0x00,0x01,0x01,0x00,0x00,0x01,
+        0x00,0x01,0x00,0x00,0xff,0xfe,0x00,0x04,0x71,0x34,0xff,0xdb,0x00,0x43,0x00,0x04,
+        0x03,0x03,0x03,0x03,0x02,0x04,0x03,0x03,0x03,0x04,0x04,0x04,0x05,0x06,0x0a,0x06,
+        0x06,0x05,0x05,0x06,0x0c,0x08,0x09,0x07,0x0a,0x0e,0x0c,0x0f,0x0e,0x0e,0x0c,0x0d,
+        0x0d,0x0f,0x11,0x16,0x13,0x0f,0x10,0x15,0x11,0x0d,0x0d,0x13,0x1a,0x13,0x15,0x17,
+        0x18,0x19,0x19,0x19,0x0f,0x12,0x1b,0x1d,0x1b,0x18,0x1d,0x16,0x18,0x19,0x18,0xff,
+        0xdb,0x00,0x43,0x01,0x04,0x04,0x04,0x06,0x05,0x06,0x0b,0x06,0x06,0x0b,0x18,0x10,
+        0x0d,0x10,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,
+        0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,
+        0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,
+        0x18,0x18,0x18,0x18,0xff,0xc0,0x00,0x11,0x08,0x00,0x10,0x00,0x20,0x03,0x01,0x22,
+        0x00,0x02,0x11,0x01,0x03,0x11,0x01,0xff,0xc4,0x00,0x1f,0x00,0x00,0x01,0x05,0x01,
+        0x01,0x01,0x01,0x01,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x02,0x03,
+        0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0xff,0xc4,0x00,0xb5,0x10,0x00,0x02,0x01,
+        0x03,0x03,0x02,0x04,0x03,0x05,0x05,0x04,0x04,0x00,0x00,0x01,0x7d,0x01,0x02,0x03,
+        0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,0x22,0x71,0x14,
+        0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,0x24,0x33,0x62,
+        0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,0x29,0x2a,0x34,
+        0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x53,0x54,
+        0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x73,0x74,
+        0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x92,0x93,
+        0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,
+        0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,
+        0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,0xe3,0xe4,0xe5,
+        0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xff,
+        0xc4,0x00,0x1f,0x01,0x00,0x03,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x00,
+        0x00,0x00,0x00,0x00,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,
+        0xff,0xc4,0x00,0xb5,0x11,0x00,0x02,0x01,0x02,0x04,0x04,0x03,0x04,0x07,0x05,0x04,
+        0x04,0x00,0x01,0x02,0x77,0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,
+        0x41,0x51,0x07,0x61,0x71,0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,
+        0x09,0x23,0x33,0x52,0xf0,0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,
+        0x17,0x18,0x19,0x1a,0x26,0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,
+        0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,
+        0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,
+        0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,
+        0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,
+        0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,
+        0xd6,0xd7,0xd8,0xd9,0xda,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,
+        0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xff,0xdd,0x00,0x04,0x00,0x01,0xff,0xda,0x00,
+        0x0c,0x03,0x01,0x00,0x02,0x11,0x03,0x11,0x00,0x3f,0x00,0xf0,0x9d,0x07,0xc0,0xba,
+        0x0d,0xbe,0x8d,0x07,0xda,0xb4,0xd5,0x7b,0x9e,0x77,0xb9,0x77,0x19,0xf9,0x8e,0x38,
+        0x07,0x1d,0x31,0x5d,0x2d,0x8f,0x85,0x6c,0x64,0x7c,0x59,0x59,0x84,0x0b,0xf7,0x88,
+        0x24,0xe3,0x3f,0x5a,0xf5,0x69,0xbe,0x15,0x5d,0x5c,0x5c,0xf9,0x91,0xde,0xf9,0x28,
+        0xdf,0xc1,0xe4,0xee,0xdb,0xc0,0xef,0xbb,0x9a,0xd4,0xd0,0x7e,0x1c,0xcf,0xa5,0x3c,
+        0x8d,0x3c,0xbf,0x69,0x32,0x63,0x1f,0xbb,0xd9,0xb3,0x19,0xf7,0x39,0xce,0x7f,0x4a,
+        0xf3,0xaa,0x71,0x0e,0x3f,0x85,0x33,0x17,0x89,0xab,0x56,0x51,0xa7,0x17,0x2b,0x2e,
+        0x6b,0xa6,0x9d,0xd2,0xd1,0x5d,0x75,0x4f,0x55,0xa5,0xba,0x34,0xda,0xf7,0xb0,0xde,
+        0x24,0x70,0x9e,0x2b,0x86,0xa8,0xd2,0xc1,0x55,0x8b,0xc6,0x7b,0x3a,0x57,0x4a,0x9c,
+        0x93,0xe6,0x5c,0xbc,0xfe,0xf3,0x8a,0x4d,0xfc,0x57,0x7c,0xda,0xf4,0x6e,0xfa,0xff,
+        0x00,0xff,0xd0,0xf3,0x9b,0x0f,0x03,0x7d,0x9b,0x1f,0xb9,0xce,0x7d,0xbe,0xef,0xf8,
+        0xd7,0x7d,0x61,0xe0,0x6e,0x9f,0xb9,0xcc,0x07,0xdb,0xef,0x7f,0x8a,0xff,0x00,0x3f,
+        0xa7,0x5f,0x70,0xb0,0xf0,0x37,0x4f,0xdc,0xe6,0x03,0xed,0xf7,0xbf,0xc5,0x7f,0x9f,
+        0xd3,0xad,0xfb,0x0f,0x03,0x7d,0x9b,0x1f,0xb9,0xce,0x7d,0xbe,0xef,0xf8,0xd7,0x95,
+        0x8c,0xe3,0x0f,0xf5,0x6f,0xed,0x73,0x52,0x97,0xcb,0x96,0xdf,0xf8,0x17,0x3c,0x27,
+        0xcd,0xe5,0xb7,0x48,0x23,0xf4,0x0e,0x1b,0xe3,0xdf,0x6d,0x6f,0x7b,0x53,0xff,0xd9
+    };
+    CHECK(q4_vis_decode_mem(k_test_jpg_420_dri, sizeof(k_test_jpg_420_dri), &im) == 0 &&
+          im.w == 32 && im.h == 16,
+          "#268 real PIL 32x16 4:2:0 JPEG w/ APP0+COM+DRI(1)+RST0 decodes cleanly");
+    if (im.rgb && im.w == 32 && im.h == 16) {
+        const struct { uint32_t x, y; int r, g, b; } pts[4] = {
+            {  0,  0,   0,   7,  10 },
+            {  6,  6, 212,  39,  25 },
+            { 22,  4, 175,  73,  61 }, /* post-RST0 MCU #2 */
+            { 31, 15, 255, 244,  32 }
+        };
+        bool px_ok = true;
+        for (int k = 0; k < 4; k++) {
+            const uint8_t *p = im.rgb + ((size_t)pts[k].y * 32u + pts[k].x) * 3u;
+            if (abs((int)p[0] - pts[k].r) > 3 ||
+                abs((int)p[1] - pts[k].g) > 3 ||
+                abs((int)p[2] - pts[k].b) > 3) px_ok = false;
+        }
+        CHECK(px_ok, "#268 4:2:0+DRI+RST0 fancy-upsampled pixels match PIL within <=3/255");
+    }
+    q4_vis_image_free(&im);
+
+    /* Progressive SOF2 JPEG must return clean error (zero crash/UB) */
+    static const uint8_t k_test_jpg_prog_hdr[] = {
+        0xff,0xd8,0xff,0xe0,0x00,0x10,0x4a,0x46,0x49,0x46,0x00,0x01,0x01,0x00,0x00,0x01,
+        0x00,0x01,0x00,0x00,0xff,0xc2,0x00,0x11,0x08,0x00,0x10,0x00,0x20,0x03,0x01,0x22,
+        0x00,0x02,0x11,0x01,0x03,0x11,0x01,0xff,0xd9
+    };
+    CHECK(q4_vis_decode_mem(k_test_jpg_prog_hdr, sizeof(k_test_jpg_prog_hdr), &im) != 0 &&
+          q4_vis_decode_mem(k_test_jpg_420_dri, 120u, &im) != 0,
+          "#268 JPEG decoder cleanly rejects progressive SOF2 and truncated streams");
+    CHECK(q4_vis_decode_data_uri("file:///etc/passwd", 1024, &im) != 0 &&
+          q4_vis_decode_data_uri("/etc/passwd", 1024, &im) != 0 &&
+          q4_vis_decode_data_uri("http://example.com/x.png", 1024, &im) != 0,
+          "#260 data URI rejects local paths and remote HTTP URLs");
+
+    /* 3. Q8_0 K=4304 135-block tail zero-pad safety + Q8_ROW */
+    CHECK(q4_vis_row_bytes(Q4_VDT_Q8_0, 4304u) == 135u * 34u &&
+          q4_vis_row_bytes(Q4_VDT_Q8_ROW, 4304u) == 4320u,
+          "#260 mlp.linear_fc2 K=4304 row stride: Q8_0=4590 B (135 blks), Q8_ROW=4320 B");
+    {
+        uint8_t row_q8[135u * 34u];
+        float x4304[4304];
+        double ref = 0.0;
+        for (uint32_t k = 0; k < 4304u; k++) x4304[k] = sinf((float)(k + 1u) * 0.013f);
+        for (uint32_t b = 0; b < 135u; b++) {
+            uint8_t *bp = row_q8 + b * 34u;
+            uint16_t dh = 0x3800u; /* FP16 0.5 exact */
+            bp[0] = (uint8_t)(dh & 0xFFu); bp[1] = (uint8_t)(dh >> 8);
+            int8_t *qs = (int8_t *)(bp + 2u);
+            for (uint32_t j = 0; j < 32u; j++) {
+                uint32_t idx = b * 32u + j;
+                if (idx < 4304u) {
+                    int8_t q = (int8_t)(((int)((idx * 7u) % 19u)) - 9);
+                    qs[j] = q;
+                    ref += 0.5 * (double)q * (double)x4304[idx];
+                } else {
+                    qs[j] = 127; /* deliberate canary in unused tail lanes [16..31] */
+                }
+            }
+        }
+        float got = q4_vis_dot_row_f32(Q4_VDT_Q8_0, row_q8, x4304, 4304u);
+        CHECK(fabs((double)got - ref) < 1e-2,
+              "#260 Q8_0 K=4304 dot stops strictly at tail=16 (ignores canary lanes 16..31)");
+    }
+
+    /* 4. Synthetic Q4V1 F32 vs F16 vs Q8_0 (FFN=48 non-32-div) forward parity + CRC tamper check + Q4VE */
+    const char *pf32 = "/tmp/q4_t_vis_f32.q4v";
+    const char *pf16 = "/tmp/q4_t_vis_f16.q4v";
+    const char *pq8  = "/tmp/q4_t_vis_q8.q4v";
+    const char *pe   = "/tmp/q4_t_vis.q4ve";
+    CHECK(write_tiny_q4v(pf32, Q4_VDT_F32,  0.05f) == 0 &&
+          write_tiny_q4v(pf16, Q4_VDT_F16,  0.05f) == 0 &&
+          write_tiny_q4v(pq8,  Q4_VDT_Q8_0, 0.05f) == 0,
+          "#260 synthetic Q4V1 F32/F16/Q8_0 containers generated");
+    q4_vis_header_t vh;
+    CHECK(q4_vis_validate_q4v(pq8, true, &vh) == 0 && vh.tensor_count == 21u,
+          "#260 Q4V1 full header+dir+data+tensor CRC32 validation passes");
+
+    /* 16x24 non-square image -> P=4 => pw=4, ph=6, nx=2, ny=3, M=6 merged tokens */
+    uint8_t img16x24[16 * 24 * 3];
+    for (uint32_t y = 0; y < 24u; y++) {
+        for (uint32_t x = 0; x < 16u; x++) {
+            img16x24[(y * 16u + x) * 3u + 0u] = (uint8_t)((x * 255u) / 15u);
+            img16x24[(y * 16u + x) * 3u + 1u] = (uint8_t)((y * 255u) / 23u);
+            img16x24[(y * 16u + x) * 3u + 2u] = (uint8_t)((x ^ y) * 11u);
+        }
+    }
+    q4_vis_encode_opts_t vo; q4_vis_encode_opts_default(&vo);
+    vo.backend = Q4_VIS_BACKEND_CPU; vo.override_min_pixels = true; vo.min_pixels = 0u;
+    vo.verify_tensor_crc = true;
+    q4_vis_emb_t ef32 = {0}, ef16 = {0}, eq8 = {0}, erd = {0};
+    CHECK(q4_vis_encode_rgb(pf32, img16x24, 16, 24, &vo, &ef32) == 0 &&
+          q4_vis_encode_rgb(pf16, img16x24, 16, 24, &vo, &ef16) == 0 &&
+          q4_vis_encode_rgb(pq8,  img16x24, 16, 24, &vo, &eq8)  == 0 &&
+          ef32.n_tokens == 6u && ef32.grid_y == 3u && ef32.grid_x == 2u && ef32.out_dim == 2048u,
+          "#260 synthetic Q4V1 F32/F16/Q8_0 non-square 16x24 -> [6, 2048] encode ok");
+    double dot16 = 0, n32 = 0, n16 = 0, dot8 = 0, n8 = 0;
+    for (size_t i = 0; i < (size_t)ef32.n_tokens * ef32.out_dim; i++) {
+        dot16 += (double)ef32.data[i] * (double)ef16.data[i];
+        dot8  += (double)ef32.data[i] * (double)eq8.data[i];
+        n32   += (double)ef32.data[i] * (double)ef32.data[i];
+        n16   += (double)ef16.data[i] * (double)ef16.data[i];
+        n8    += (double)eq8.data[i]  * (double)eq8.data[i];
+    }
+    double c16 = (n32 > 0 && n16 > 0) ? (dot16 / sqrt(n32 * n16)) : 0.0;
+    double c8  = (n32 > 0 && n8  > 0) ? (dot8  / sqrt(n32 * n8))  : 0.0;
+    CHECK(c16 > 0.9999 && c8 > 0.9995,
+          "#260 synthetic ViT forward parity F16>0.9999 & Q8_0(tail=16)>0.9995 vs F32");
+
+    CHECK(q4_vis_save_q4ve(pe, &ef32) == 0 && q4_vis_load_q4ve(pe, &erd) == 0 &&
+          erd.n_tokens == ef32.n_tokens &&
+          memcmp(erd.data, ef32.data, (size_t)ef32.n_tokens * ef32.out_dim * sizeof(float)) == 0,
+          "#260 Q4VE save/load CRC32 bit-exact round-trip");
+
+    /* Flip 1 byte in Q4V1 header & confirm CRC32 rejection */
+    {
+        FILE *tf = fopen(pf16, "r+b");
+        if (tf) { fseek(tf, 300, SEEK_SET); uint8_t b = 0xAA; (void)fwrite(&b, 1, 1, tf); fclose(tf); }
+        CHECK(q4_vis_validate_q4v(pf16, false, NULL) != 0, "#260 Q4V1 rejects corrupted header CRC32");
+    }
+
+    /* 5. M-RoPE 3D position builder & mrope_delta (square -42, non-square 384x256 -84, guards) */
+    {
+        int32_t tsq[53];
+        tsq[0] = 1; tsq[1] = 2; tsq[2] = (int32_t)Q4_VIS_TOK_VISION_START;
+        for (int j = 0; j < 49; j++) tsq[3 + j] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
+        tsq[52] = (int32_t)Q4_VIS_TOK_VISION_END;
+        q4_vis_span_t ssq = { 1u, 7u, 7u, NULL };
+        int32_t p3[53 * 3]; int32_t delta = 0;
+        CHECK(q4_vis_build_pos3d(tsq, 53u, &ssq, 1u, p3, &delta) == 0 &&
+              delta == -42 && p3[3*3 + 0] == 3 && p3[(3+48)*3 + 1] == 9 &&
+              p3[(3+48)*3 + 2] == 9 && p3[52*3 + 0] == 10,
+              "#260 M-RoPE 224x224 (7x7): post-image p=3+7=10, delta=-42");
+
+        int32_t trect[100];
+        trect[0] = 5; trect[1] = (int32_t)Q4_VIS_TOK_VISION_START;
+        for (int j = 0; j < 96; j++) trect[2 + j] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
+        trect[98] = (int32_t)Q4_VIS_TOK_VISION_END; trect[99] = 6;
+        q4_vis_span_t srect = { 1u, 8u, 12u, NULL };
+        int32_t pr3[100 * 3];
+        CHECK(q4_vis_build_pos3d(trect, 100u, &srect, 1u, pr3, &delta) == 0 &&
+              delta == -84 && pr3[(2 + 12 + 5)*3 + 0] == 2 &&
+              pr3[(2 + 12 + 5)*3 + 1] == 3 && pr3[(2 + 12 + 5)*3 + 2] == 7 &&
+              pr3[98*3 + 0] == 14 && pr3[99*3 + 0] == 15,
+              "#260 M-RoPE 384x256 (ny=8,nx=12): (t,h,w) exact, p_next=2+12=14, delta=-84");
+
+        CHECK(q4_vis_build_pos3d(tsq, 52u, &ssq, 1u, p3, &delta) != 0,
+              "#260 M-RoPE rejects prompt ending in <|image_pad|>");
+        ssq.grid_x = 6u;
+        CHECK(q4_vis_build_pos3d(tsq, 53u, &ssq, 1u, p3, &delta) != 0,
+              "#260 M-RoPE rejects mismatched run length");
+    }
+
+    /* 6. OpenAI image_url JSON parser + security rejection + end-to-end multimodal HTTP 200 */
+    {
+        /* Base64 of 2x2 PPM above: wait use 1x1 P6\n1 1\n255\nRGB(1,2,3) = UDYKMSAxCjI1NQoBAgM= */
+        const char *jok =
+            "{\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"text\",\"text\":\"Look: \"},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=\"}}"
+            ",{\"type\":\"text\",\"text\":\"done\"}]}]}";
+        char **uris = NULL; size_t nu = 0u; char *txt = NULL;
+        CHECK(q4_http_extract_image_uris(jok, strlen(jok), &uris, &nu, &txt) == 0 &&
+              nu == 1u && uris && strncmp(uris[0], "data:image/", 11) == 0 &&
+              txt && strcmp(txt, "Look: done") == 0,
+              "#260 OpenAI image_url JSON parser extracts data URI + text");
+        for (size_t i = 0; i < nu; i++) free(uris[i]);
+        free(uris); free(txt);
+
+        const char *jbad =
+            "{\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"/etc/passwd\"}}]}]}";
+        CHECK(q4_http_extract_image_uris(jbad, strlen(jbad), &uris, &nu, NULL) != 0,
+              "#260 OpenAI image_url JSON parser rejects local file path");
+
+        /* HTTP loopback: reject image w/o --vision (400), accept w/ --vision (200) */
+        q4_engine_config_t ec; q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *e_novis = q4_engine_open(&ec);
+        if (e_novis) {
+            q4_http_config_t hc = { "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, NULL, 0u, 4096u };
+            q4_http_server_t *srv = q4_http_start(e_novis, &hc);
+            if (srv) {
+                pthread_t th; pthread_create(&th, NULL, srv_thread_fn, srv); usleep(15000);
+                char hreq[1024];
+                snprintf(hreq, sizeof(hreq),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(jok), jok);
+                char *resp = http_roundtrip(q4_http_port(srv), hreq);
+                CHECK(resp && strstr(resp, "400 Bad Request") != NULL,
+                      "#260 HTTP rejects image_url with 400 when --vision is unset");
+                free(resp);
+                q4_http_stop(srv); pthread_join(th, NULL); q4_http_destroy(srv);
+            }
+            q4_engine_close(e_novis);
+        }
+
+        ec.vision_path = pq8;
+        ec.vision_backend = Q4_VIS_BACKEND_CPU;
+        ec.vision_override_min_pixels = true;
+        ec.vision_min_pixels = 0u;
+        q4_engine_t *e_vis = q4_engine_open(&ec);
+        if (e_vis) {
+            q4_http_config_t hc = { "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0, NULL, 0u, 4096u };
+            q4_http_server_t *srv = q4_http_start(e_vis, &hc);
+            if (srv) {
+                pthread_t th; pthread_create(&th, NULL, srv_thread_fn, srv); usleep(15000);
+                const char *jmm =
+                    "{\"max_tokens\":4,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":["
+                    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/x-portable-pixmap;base64,UDYKMSAxCjI1NQoBAgM=\"}},"
+                    "{\"type\":\"text\",\"text\":\"hi\"}]}]}";
+                char hreq[1024];
+                snprintf(hreq, sizeof(hreq),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(jmm), jmm);
+                char *resp = http_roundtrip(q4_http_port(srv), hreq);
+                CHECK(resp && strstr(resp, "200 OK") != NULL && strstr(resp, "chat.completion") != NULL,
+                      "#260 HTTP multimodal /v1/chat/completions returns 200 OK end-to-end");
+                free(resp);
+                q4_http_stop(srv); pthread_join(th, NULL); q4_http_destroy(srv);
+            }
+            q4_engine_close(e_vis);
+        }
+    }
+
+    /* 7. Embedded web/index.html upload button & image_url support */
+    {
+        FILE *wf = fopen("web/index.html", "rb");
+        if (wf) {
+            fseek(wf, 0, SEEK_END); long sz = ftell(wf); fseek(wf, 0, SEEK_SET);
+            char *wb = (sz > 0) ? (char *)calloc(1u, (size_t)sz + 1u) : NULL;
+            if (wb && fread(wb, 1u, (size_t)sz, wf) == (size_t)sz) {
+                CHECK(strstr(wb, "accept=\"image/*\"") != NULL &&
+                      strstr(wb, "imgStrip") != NULL &&
+                      strstr(wb, "image_url") != NULL,
+                      "#260 web/index.html includes photo upload, preview strip, and OpenAI image_url");
+            }
+            free(wb); fclose(wf);
+        }
+    }
+
+    q4_vis_emb_free(&ef32); q4_vis_emb_free(&ef16); q4_vis_emb_free(&eq8); q4_vis_emb_free(&erd);
+    unlink(pf32); unlink(pf16); unlink(pq8); unlink(pe);
 }
 
 int main(void) {
@@ -2798,6 +3575,7 @@ int main(void) {
     test_sybil_and_scaling_fixes();
     test_v3_multipliers();
     test_v3_fnti8_tri_engine();
+    test_vision_phase2();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

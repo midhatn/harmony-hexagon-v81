@@ -16,6 +16,7 @@
 
 #include "q4_format.h"
 #include "q4_ipc.h"
+#include "vision_enc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -379,8 +380,10 @@ typedef struct q4_expert_cache_stats {
     uint64_t t2_gpu_bytes;             /* #196: Weight bytes read on Adreno 840v2 GPU */
     uint64_t t2_gpu_ns;                /* #196: Wall ns across GPU submit..readback */
     uint64_t t2_gpu_fallbacks;         /* #196: GPU init/runtime fallbacks to Oryon 6T CPU */
+    uint64_t t2_gpu_rec_replays;       /* #245/#255: cl_qcom_recordable_queues replays */
     bool     t2_gpu_active;            /* #196: true if OpenCL GPU backend initialized */
     bool     t2_gpu_zero_copy;         /* #196: true if QCOM ION DMA-BUF zero-copy bound */
+    bool     t2_gpu_recordable_q;      /* #245/#255: true if cl_qcom_recordable_queues active */
     uint64_t ufs_bytes_read;
     uint64_t ufs_read_ns;
     uint64_t miss_wait_ns;
@@ -499,6 +502,8 @@ typedef struct q4_tier2_gpu_stats {
     bool     zero_copy;
     uint32_t chunks_bound;
     char     device_name[128];
+    bool     recordable_queues;  /* #245: cl_qcom_recordable_queues active on Adreno */
+    uint64_t rec_replays;        /* #245: recorded 3-kernel graph replay count */
 } q4_tier2_gpu_stats_t;
 
 q4_tier2_gpu_t *q4_tier2_gpu_create(uint32_t inter_dim, bool verbose);
@@ -508,6 +513,7 @@ uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
                                              const q4_rpc_chunk_desc_t *chunks,
                                              uint32_t num_chunks,
                                              bool verbose);
+bool            q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim);
 bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                              const q4_expert_desc_t *ed,
                                              const uint8_t *weights_ptr,
@@ -691,6 +697,11 @@ typedef struct q4_engine q4_engine_t;
 #ifndef Q4_DEFAULT_PREFILL_CHUNK
 #define Q4_DEFAULT_PREFILL_CHUNK 32u
 #endif
+/* #245: host-internal verify logits slab cap (1 anchor + up to 15 SAM draft tokens; 0 ABI break) */
+#ifndef Q4_MAX_VERIFY_K
+#define Q4_MAX_VERIFY_K 16u
+#endif
+#define Q4_SAM_MAX_DRAFT_K (Q4_MAX_VERIFY_K - 1u)
 /* #200/#204: explicit borrow_spare_bytes (384 MiB) lmkd margin above base OS reserve */
 #define Q4_BORROW_SPARE_BYTES (384ULL * 1024ULL * 1024ULL)
 
@@ -701,6 +712,11 @@ typedef struct q4_engine_config {
     const char *dflash2_path;
     const char *mtp_path;
     const char *expert_profile_in;
+    const char *vision_path;      /* #260: optional lazy .q4v (0 MB RAM on text-only turns!) */
+    q4_vis_backend_t vision_backend; /* #260: auto|gpu|cpu */
+    uint32_t    vision_min_pixels;/* #260: used iff vision_override_min_pixels */
+    uint32_t    vision_max_pixels;/* #260: 0 -> Q4_VIS_MOBILE_MAX_PIXELS */
+    bool        vision_override_min_pixels;
     const char *expert_profile_out;
     uint32_t    ram_budget_mb;    /* 0 = auto from MemAvailable w/ lmkd guard */
     uint32_t    max_context;      /* up to 1,048,576 (native 1M ctx w/ lazy spill!) */
@@ -713,8 +729,14 @@ typedef struct q4_engine_config {
     bool        cpu_ref_mode;     /* force CPU mock/ref even if DSP available */
     bool        dsp_ref_c_kernels;/* Q4_STEP_FLAG_REF_C_KERNELS (for A/B pcycles!) */
     bool        nop_perturb;      /* Q4_STEP_FLAG_NOP_PERTURB (5-layer safety net!) */
+#define Q4_SHORTLIST_K_MIN      256u
+#define Q4_SHORTLIST_K_MAX      4096u
+#define Q4_SHORTLIST_K_DEFAULT  512u   /* #246 real A100 Probe (b): 100.0% R@1 @ K=512 */
+
     bool        lm_head_shortlist;/* Q4_STEP_FLAG_LM_HEAD_SHORTLIST (1-bit draft!) */
-    q4_tier2_mode_t tier2_mode;   /* Q4_T2_HYBRID_CPU (default #64), dma40, trio, or copy */
+    uint32_t    shortlist_k;      /* Draft W1_SIGN rerank K in [256..4096] (def: 512, #250) */
+    q4_tier2_mode_t tier2_mode;   /* Q4_T2_HYBRID_CPU on TILE32, auto Q4_T2_DMA40 on TRELLIS32 (#245) */
+    bool        tier2_mode_explicit; /* #245: true when caller explicitly set --tier2-mode */
     uint32_t    gpu_t2_share;     /* #196: % of Tier-2 jobs sent to Adreno in trio mode (default 35) */
     bool        no_dmabuf_sync;   /* #62 A/B flag: skip DMA_BUF_IOCTL_SYNC (coherent SM8850) */
     /* Stage-3b zero-intelligence-loss Hyperflare flags (#72/#83, all off by default!) */
@@ -906,6 +928,15 @@ int          q4_engine_verify_golden(q4_engine_t *eng,
 
 /* Toggle DSP A/B step flags at runtime (for --bench --abba & --nop-perturb-check) */
 void         q4_engine_set_step_flags(q4_engine_t *eng, bool ref_c_kernels, bool nop_perturb);
+/* #260: transient per-turn vision context (0 bytes / NULL on text-only turns!) */
+void         q4_engine_set_vision_ctx(q4_engine_t *eng,
+                                      const float *const *emb_rows,
+                                      const int32_t *pos_3d,
+                                      uint32_t n_prompt,
+                                      int32_t mrope_delta);
+void         q4_engine_clear_vision_ctx(q4_engine_t *eng);
+const char  *q4_engine_vision_path(const q4_engine_t *eng);
+void         q4_engine_vision_opts(const q4_engine_t *eng, q4_vis_encode_opts_t *out);
 void         q4_engine_set_layer_slice(q4_engine_t *eng, uint32_t layer_slice);
 uint32_t     q4_engine_prefill_chunk(const q4_engine_t *eng);
 
@@ -957,7 +988,12 @@ typedef struct q4_gen_params {
     const char        *stop_strs[8];
     int                num_stop_strs;
     bool               ignore_eos;
-    bool               ngram_first;     /* #204: greedy-only suffix n-gram lookup before MTP/DFlash2 */
+    bool               ngram_first;     /* #204/#245: greedy-only SAM suffix draft before MTP/DFlash2 */
+    bool               hybrid_spec;     /* #245: HybridSpec (arXiv:2611.04055) dynamic m in {1,2,3,4,6,7} */
+    uint32_t           sam_max_k;       /* #245/#255: explicit SAM draft cap [1..15] (0 -> adaptive: def 6 chained) */
+    /* #260: optional encoded image spans matching <|image_pad|> runs in prompt_ids (NULL on text-only) */
+    const q4_vis_span_t *vis_spans;
+    uint32_t             n_vis_spans;
 } q4_gen_params_t;
 
 void q4_gen_params_default(q4_gen_params_t *p);
@@ -1008,6 +1044,55 @@ uint32_t q4_ngram_draft(const int32_t *hist, size_t hist_len,
                         uint32_t max_draft, uint32_t min_n, uint32_t max_n,
                         int32_t *out_drafts);
 
+/* #245: O(1) amortized online Blumer Suffix Automaton (SAM, bounded 65,536-state pool) */
+typedef struct q4_sam q4_sam_t;
+q4_sam_t *q4_sam_create(void);
+void      q4_sam_destroy(q4_sam_t *sam);
+void      q4_sam_reset(q4_sam_t *sam);
+void      q4_sam_push(q4_sam_t *sam, const int32_t *hist, size_t hist_len_after_tok);
+uint32_t  q4_sam_draft(const q4_sam_t *sam, const int32_t *hist, size_t hist_len,
+                       uint32_t max_draft, uint32_t min_n, int32_t *out_drafts);
+uint32_t  q4_sam_last_match_len(const q4_sam_t *sam);
+
+/* #245: HybridSpec (arXiv:2611.04055) adaptive draft depth m in {1,2,3,4,6,7} */
+uint32_t  q4_hybridspec_choose_m(double ema_accept_rate, double cache_hit_pct, uint32_t max_m);
+
+/* #255: Live EMA wall-time draft/verify cost tracker for --spec auto / --hybrid-spec.
+ * Tracks per-backend ms/tok = (ema_draft_ms + ema_ver_ms) / ema_al vs baseline K=1 off_ms
+ * so --spec auto auto-tracks live draft speed (e.g. 400ms -> off/mtp; 15ms -> dflash2). */
+typedef struct q4_spec_cost {
+    double   ema_off_ms;          /* EMA plain K=1 decode ms */
+    double   ema_mtp_draft_ms;    /* EMA sequential MTP draft ms per draft token */
+    double   ema_mtp_ver_ms;      /* EMA MTP verify+commit+catchup ms */
+    double   ema_mtp_al;          /* EMA MTP (1 + accepted) tokens per step */
+    double   ema_df_draft_ms;     /* EMA parallel DFlash2 block draft ms */
+    double   ema_df_ver_ms;       /* EMA DFlash2 verify+commit+ingest ms */
+    double   ema_df_al;           /* EMA DFlash2 (1 + accepted) tokens per step */
+    uint32_t n_off;
+    uint32_t n_mtp;
+    uint32_t n_df;
+    uint32_t df_cooldown;         /* remaining steps before re-probing slow DFlash2 */
+    uint32_t mtp_cooldown;        /* remaining steps before re-probing slow MTP */
+    bool     df_disabled;         /* true if DFlash2 draft_ms alone > 1.8x off_ms */
+} q4_spec_cost_t;
+
+void      q4_spec_cost_record(q4_spec_cost_t *c, q4_spec_mode_t mode,
+                              double draft_ms, double verify_ms,
+                              uint32_t n_draft, uint32_t accepted);
+void      q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
+                                   double cache_hit_pct,
+                                   double ema_accept_rate,
+                                   const q4_spec_cost_t *cost,
+                                   bool hybrid_spec,
+                                   q4_spec_mode_t *out_mode,
+                                   uint32_t *out_draft_n);
+/* #255: adaptive SAM cap (explicit >0 honored; else def 6 chained when hit<92%, 4 if <75%) */
+uint32_t  q4_sam_adaptive_cap(uint32_t explicit_max_k, bool chained, double cache_hit_pct);
+
+/* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
+q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
+                                             bool has_trellis32);
+
 /* ============================================================================
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)
  * ============================================================================ */
@@ -1029,6 +1114,11 @@ uint16_t          q4_http_port(const q4_http_server_t *srv);
 int               q4_http_serve_blocking(q4_http_server_t *srv);
 void              q4_http_stop(q4_http_server_t *srv);
 void              q4_http_destroy(q4_http_server_t *srv);
+
+/* #260: helper exposed for unit-testing OpenAI multimodal content[] JSON extraction */
+int q4_http_extract_image_uris(const char *json_body, size_t json_len,
+                               char ***out_uris, size_t *out_count,
+                               char **out_concat_text);
 
 #ifdef __cplusplus
 }

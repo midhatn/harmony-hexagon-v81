@@ -228,8 +228,10 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
     const uint32_t dim   = Q4_HIDDEN_SIZE;
     const uint32_t inter = ctx->rm_hdr ? ctx->rm_hdr->shared_inter_size : Q4_SHARED_INTER;
 
-    memset(y_sh, 0, (size_t)batch_k * dim * sizeof(float));
-    if (!w_gate->data || !w_up->data || !w_down->data) return;
+    if (!w_gate->data || !w_up->data || !w_down->data) {
+        memset(y_sh, 0, (size_t)batch_k * dim * sizeof(float));
+        return;
+    }
 
     float *g_buf = ctx->buf_moe_g;
     float *u_buf = ctx->buf_moe_u;
@@ -266,9 +268,10 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
             db > 0u && db <= (size_t)vtcm->moe.expert_buf_bytes &&
             q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0],
                                  w_gate->data, (uint32_t)gb, 1) == Q4_OK) {
-            /* Overlap w_gate uDMA with shared FWHT+Q8(x_in)! */
+            /* Arm 9: Keep xq/xd/xs in L1D-cached DDR (stage_vtcm=0 -> kills NG-HW-VTCM-SCALAR!),
+             * and w_down [2048x512 Q8_G64] uses fused q4_hvx_gemv_t32_q8_k512_32rows_v81! */
             const int8_t *xq_x = NULL; const float *xd_x = NULL; const int32_t *xs_x = NULL;
-            q4_prepare_act_t32_g64(ctx, w_gate, x_in, batch_k, step_flags, &xq_x, &xd_x, &xs_x, 1);
+            q4_prepare_act_t32_g64(ctx, w_gate, x_in, batch_k, step_flags, &xq_x, &xd_x, &xs_x, 0);
             (void)q4_dma_wait_all(dma);
             int up_ok = (q4_dma_copy_async_1d(dma, 1u, vtcm->moe.expert_buf[1],
                                               w_up->data, (uint32_t)ub, 1) == Q4_OK);
@@ -286,7 +289,7 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const uint32_t n_act = batch_k * inter;
             for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
             const int8_t *xq_g = NULL; const float *xd_g = NULL; const int32_t *xs_g = NULL;
-            q4_prepare_act_t32_g64(ctx, w_down, g_buf, batch_k, step_flags, &xq_g, &xd_g, &xs_g, 1);
+            q4_prepare_act_t32_g64(ctx, w_down, g_buf, batch_k, step_flags, &xq_g, &xd_g, &xs_g, 0);
             const uint8_t *dn_ptr = w_down->data;
             if (dn_ok) {
                 (void)q4_dma_wait_all(dma);
@@ -307,6 +310,24 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
 
     if (w_sg->data) {
+#ifdef __hexagon__
+        if (!use_ref && w_sg->fwht_block_size == 0u && w_sg->scale_exp_bias == 0 &&
+            ((uintptr_t)w_sg->data & 127u) == 0u && ((uintptr_t)x_in & 127u) == 0u &&
+            (w_sg->qtype == Q4_QT_F16 || w_sg->qtype == Q4_QT_BF16)) {
+            const uint16_t *wh = (const uint16_t *)w_sg->data;
+            for (uint32_t t = 0u; t < batch_k; t++) {
+                const float *xt = x_in + (size_t)t * dim;
+                float dot = (w_sg->qtype == Q4_QT_F16)
+                          ? q4_hvx_dot_f16_f32_v81(wh, xt, dim)
+                          : q4_hvx_dot_bf16_f32_v81(wh, xt, dim);
+                float sg = moe_sigmoid(dot);
+                float *yt = y_sh + (size_t)t * dim;
+                if (((uintptr_t)yt & 127u) == 0u) q4_hvx_vec_scale_f32_v81(yt, sg, dim);
+                else for (uint32_t d = 0u; d < dim; d++) yt[d] *= sg;
+            }
+            return;
+        }
+#endif
         const float *sgw = (w_sg->qtype == Q4_QT_F32) ? (const float *)w_sg->data : NULL;
         float *sgw_tmp = NULL;
         if (!sgw) {

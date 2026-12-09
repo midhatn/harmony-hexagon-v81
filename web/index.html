@@ -319,6 +319,27 @@ html, body {
 .send-btn:disabled { opacity: .4; cursor: default; }
 .send-btn.stop { background: var(--rose-dim); color: var(--rose); border: 1px solid rgba(251,113,133,0.45); }
 .send-btn:active:not(:disabled) { transform: scale(.96); }
+.img-btn {
+  flex: 0 0 auto; width: 34px; height: 34px; border-radius: 10px;
+  border: 1px solid var(--border-hi); background: var(--bg-2); color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; font-size: 16px; transition: border-color .15s, color .15s;
+}
+.img-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+.img-strip { display: none; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.img-strip.show { display: flex; }
+.img-chip {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  background: var(--card); border: 1px solid var(--border-hi);
+  border-radius: 10px; padding: 3px 8px 3px 3px; font-size: 11px; color: var(--muted);
+}
+.img-chip img { width: 34px; height: 34px; object-fit: cover; border-radius: 7px; }
+.img-chip button {
+  background: transparent; border: 0; color: var(--rose); cursor: pointer;
+  font-size: 14px; font-weight: 700; line-height: 1; padding: 0 2px;
+}
+.msg.user .u-thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.msg.user .u-thumbs img { max-width: 140px; max-height: 110px; border-radius: 8px; border: 1px solid var(--border-hi); object-fit: cover; }
 
 /* Drawer / Modal */
 .backdrop {
@@ -437,7 +458,10 @@ html, body {
         <button class="seg" data-v="auto">Auto</button>
       </div>
     </div>
+    <div class="img-strip" id="imgStrip"></div>
     <div class="comp">
+      <input type="file" id="imgFile" accept="image/*" multiple style="display:none">
+      <button class="img-btn" id="btnImg" type="button" title="Attach image or take photo" aria-label="Attach image">&#128247;</button>
       <textarea id="input" rows="1" placeholder="Ask Qwen4-35B anything..."></textarea>
       <button class="send-btn" id="btnSend">Send</button>
     </div>
@@ -544,7 +568,8 @@ html, body {
     modelId: "qwen4-35b-a3b",
     busy: false,
     abortCtrl: null,
-    lastStats: {}
+    lastStats: {},
+    pendingImages: []
   };
 
   const $ = (id) => document.getElementById(id);
@@ -726,6 +751,8 @@ html, body {
   $("btnNew").onclick = () => {
     if (state.busy) abortGen();
     state.messages = [];
+    state.pendingImages = [];
+    renderImgStrip();
     codeStore.clear();
     const feed = $("feed");
     feed.innerHTML = "";
@@ -825,12 +852,52 @@ html, body {
     fetch("/api/abort", { method: "POST" }).catch(() => {});
   }
 
+  function renderImgStrip() {
+    const st = $("imgStrip");
+    if (!st) return;
+    st.innerHTML = "";
+    if (!state.pendingImages.length) { st.classList.remove("show"); return; }
+    st.classList.add("show");
+    state.pendingImages.forEach((im, idx) => {
+      const chip = document.createElement("div");
+      chip.className = "img-chip";
+      const el = document.createElement("img");
+      el.src = im.url; el.alt = im.name;
+      const lbl = document.createElement("span");
+      lbl.textContent = im.name.length > 18 ? (im.name.slice(0, 15) + "...") : im.name;
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.title = "Remove image"; rm.textContent = "\u00d7";
+      rm.onclick = () => { state.pendingImages.splice(idx, 1); renderImgStrip(); };
+      chip.appendChild(el); chip.appendChild(lbl); chip.appendChild(rm);
+      st.appendChild(chip);
+    });
+  }
+  $("btnImg").onclick = () => { if (!state.busy) $("imgFile").click(); };
+  $("imgFile").onchange = (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    for (const f of files) {
+      if (state.pendingImages.length >= 16) break;
+      if (!f.type.startsWith("image/") || f.size > 32 * 1024 * 1024) continue;
+      const fr = new FileReader();
+      fr.onload = () => {
+        if (typeof fr.result === "string" && fr.result.startsWith("data:image/")) {
+          state.pendingImages.push({ name: f.name || "image", url: fr.result });
+          renderImgStrip();
+        }
+      };
+      fr.readAsDataURL(f);
+    }
+  };
+
   $("btnSend").onclick = () => { if (state.busy) abortGen(); else sendMessage(); };
 
   async function sendMessage() {
     const raw = $("input").value.trim();
-    if (!raw || state.busy) return;
+    const imgs = state.pendingImages.slice();
+    if ((!raw && imgs.length === 0) || state.busy) return;
     $("input").value = ""; autoGrow();
+    state.pendingImages = []; renderImgStrip();
 
     const emp = $("emptyState");
     if (emp) emp.remove();
@@ -840,11 +907,29 @@ html, body {
     uDiv.className = "msg user";
     const uBub = document.createElement("div");
     uBub.className = "bubble";
-    uBub.textContent = raw;
+    if (imgs.length > 0) {
+      const th = document.createElement("div");
+      th.className = "u-thumbs";
+      for (const im of imgs) {
+        const ie = document.createElement("img");
+        ie.src = im.url; ie.alt = im.name;
+        th.appendChild(ie);
+      }
+      uBub.appendChild(th);
+    }
+    const uTxt = document.createElement("div");
+    uTxt.textContent = raw || "(image)";
+    uBub.appendChild(uTxt);
     uDiv.appendChild(uBub);
     feed.appendChild(uDiv);
 
-    state.messages.push({ role: "user", content: raw });
+    if (imgs.length > 0) {
+      const parts = imgs.map((im) => ({ type: "image_url", image_url: { url: im.url } }));
+      if (raw) parts.push({ type: "text", text: raw });
+      state.messages.push({ role: "user", content: parts });
+    } else {
+      state.messages.push({ role: "user", content: raw });
+    }
 
     const aDiv = document.createElement("div");
     aDiv.className = "msg asst";

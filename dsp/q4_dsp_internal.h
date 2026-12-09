@@ -13,6 +13,13 @@
 #include "q4_ipc.h"
 #include "q4_iq_tables.h"
 
+#ifndef Q4_STEP_FLAG_EMBD_OVERRIDE
+#define Q4_STEP_FLAG_EMBD_OVERRIDE  (1u << 18)
+#endif
+#ifndef Q4_STEP_FLAG_MROPE_3D
+#define Q4_STEP_FLAG_MROPE_3D       (1u << 19)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,7 +30,7 @@ extern "C" {
 #define Q4_VTCM_PINNED_BYTES        (96u * 1024u)
 #define Q4_VTCM_EXPERT_SLOT_FULL    (2176u * 1024u)  /* 2x2176 KiB ping-pong on 8MB VTCM */
 #define Q4_DEFAULT_WATCHDOG_PCYCLES 2112000000ULL    /* ~1.0s @ 2,112 MHz SM8850 */
-#define Q4_SHORTLIST_TOP_K          2048u            /* 1-bit FWHT draft lm_head rerank width (#117/#125) */
+#define Q4_SHORTLIST_TOP_K          512u             /* Arm 10 (#246 Probe b: 100.0% R@1 @ K=512 on M=256!) */
 #define Q4_MAX_LAYERS_TOTAL         41u              /* 40 trunk + 1 MTP blk.40 */
 
 static inline uintptr_t q4_align_up_ptr(uintptr_t x, uintptr_t a) {
@@ -585,6 +592,8 @@ int  q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                           uint32_t step_flags, float *y_out, q4_prof_t *prof);
 
 /* Speculative drafters: Dec 7 MTP blk.40 & RadixArk DFlash2 (spec_draft.c) */
+int  q4_load_token_embd_f32(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd,
+                            uint32_t batch_k, float *emb_out);
 int  q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *embd_next,
                           uint32_t pos, uint32_t step_flags, float *R_out,
                           float *x_head_out, float *logits_out, q4_prof_t *prof);
@@ -696,6 +705,17 @@ void     q4_hvx_gemv_trellis32_fnti8_v81(const uint8_t *tile_ptr, uint32_t k,
 void     q4_hvx_unpack_trellis32_fnti8_half_s8_v81(const uint8_t *half_ptr, uint32_t k,
                                                    int8_t *out_step_8k_128b,
                                                    const uint16_t *bmask_64_128b);
+void     q4_hvx_dot_fnt_unpacked_tile_v81(const int8_t *unp_h0_8k_128b,
+                                          const int8_t *unp_h1_8k_128b,
+                                          const uint8_t *sc_ptr_64b,
+                                          const uint32_t *x_pack_128,
+                                          float dx_inv_sh, float *out_32f_acc);
+void     q4_hvx_gemv_t32_q8_k512_32rows_v81(const int8_t *tile_q0_128b,
+                                            const uint16_t *tile_sr0_128b,
+                                            const int8_t *xq_512_128b,
+                                            const float *xd_8,
+                                            float inv_sh,
+                                            float *out_32f);
 extern const uint16_t q4_fnt_bmask_64[64] __attribute__((aligned(128)));
 
 /* asm/hmx_gemm_v81.S */

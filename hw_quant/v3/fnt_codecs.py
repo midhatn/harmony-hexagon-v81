@@ -1021,7 +1021,7 @@ API int dec_t32(int codec, int k, const uint8_t *tile, int8_t bias, float *out) 
             gc.collect()
 
 
-def run_selftest(gcc_exe: str = r"gcc", n_scales: int = 1) -> None:
+def run_selftest(gcc_exe: str = r"C:\msys64\ucrt64\bin\gcc.exe", n_scales: int = 1) -> None:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"=== fnt_codecs.py self-test | device={dev} | n_scales={n_scales} ===")
     for c in ("fnt_c2w16", "fnt_i8_4mpy", "fnt_i8_3mpy"):
@@ -1079,6 +1079,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--n-scales", type=int, default=1)
-    ap.add_argument("--gcc", default=r"gcc")
+    ap.add_argument("--gcc", default=r"C:\msys64\ucrt64\bin\gcc.exe")
     a = ap.parse_args()
     run_selftest(gcc_exe=a.gcc, n_scales=a.n_scales)

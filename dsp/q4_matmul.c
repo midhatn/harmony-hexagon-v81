@@ -243,13 +243,35 @@ static inline float q4_combine_t32_g64_row(const int32_t *dots, const int32_t *x
         ((uintptr_t)dots & 127u) == 0u && ((uintptr_t)xd & 127u) == 0u &&
         (bias_c == 0 || ((uintptr_t)xs & 127u) == 0u)) {
         uint32_t nv32 = ng_x >> 5;
-        if (nv32 == 1u && ((uintptr_t)sr_cur & 63u) == 0u) {
-            const uint16_t *sr128 = (const uint16_t *)((uintptr_t)sr_cur & ~(uintptr_t)127u);
-            uint32_t hi = (((uintptr_t)sr_cur & 64u) != 0u) ? 0x80000000u : 0u;
-            return q4_hvx_scale_dot_g64_32_v81(dots, xs, sr128, xd, bias_c, 1u | hi);
-        }
-        if ((nv32 & 1u) == 0u && ((uintptr_t)sr_cur & 127u) == 0u) {
-            return q4_hvx_scale_dot_g64_32_v81(dots, xs, (const uint16_t *)sr_cur, xd, bias_c, nv32);
+        if (((uintptr_t)sr_cur & 63u) == 0u) {
+            if (nv32 == 1u) {
+                const uint16_t *sr128 = (const uint16_t *)((uintptr_t)sr_cur & ~(uintptr_t)127u);
+                uint32_t hi = (((uintptr_t)sr_cur & 64u) != 0u) ? 0x80000000u : 0u;
+                return q4_hvx_scale_dot_g64_32_v81(dots, xs, sr128, xd, bias_c, 1u | hi);
+            }
+            if ((nv32 & 1u) == 0u && ((uintptr_t)sr_cur & 127u) == 0u) {
+                return q4_hvx_scale_dot_g64_32_v81(dots, xs, (const uint16_t *)sr_cur, xd, bias_c, nv32);
+            }
+            /* Arm 10: Odd nv32 (e.g. DFlash2 down_proj K=6144 nv32=3, fc K=10240 nv32=5!) or 64B-mod-128
+             * row scale pointers — decompose into aligned HVX calls (kills 31.5M scalar-VTCM stalls/draft!). */
+            float total = 0.0f;
+            uint32_t g = 0u, rem = nv32;
+            if (((uintptr_t)sr_cur & 64u) != 0u) {
+                const uint16_t *sr128 = (const uint16_t *)(sr_cur - 64u);
+                total += q4_hvx_scale_dot_g64_32_v81(dots, xs, sr128, xd, bias_c, 1u | 0x80000000u);
+                g += 32u; sr_cur += 64u; rem -= 1u;
+            }
+            uint32_t ev = rem & ~1u;
+            if (ev > 0u) {
+                total += q4_hvx_scale_dot_g64_32_v81(dots + g, xs ? (xs + g) : NULL,
+                                                     (const uint16_t *)sr_cur, xd + g, bias_c, ev);
+                g += ev * 32u; sr_cur += (size_t)ev * 64u; rem -= ev;
+            }
+            if (rem > 0u) {
+                total += q4_hvx_scale_dot_g64_32_v81(dots + g, xs ? (xs + g) : NULL,
+                                                     (const uint16_t *)sr_cur, xd + g, bias_c, 1u);
+            }
+            return total;
         }
     }
     const uint16_t *sr16 = (const uint16_t *)sr_cur;
@@ -1350,6 +1372,13 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int do_pf = q4_ptr_is_ddr(vtcm, j->base);
         const uint32_t *xp_all = (const uint32_t *)j->Xq;
         const float    *xd_all = j->Xd;
+        uint8_t *fnt_ws = (j->batch_k >= 2u && vtcm && vtcm->moe.worker_scratch &&
+                           vtcm->moe.worker_stride >= 16384u && wid < Q4_DSP_MAX_WORKERS)
+                        ? (vtcm->moe.worker_scratch + (size_t)wid * vtcm->moe.worker_stride)
+                        : NULL;
+        if (fnt_ws && ((uintptr_t)fnt_ws & 127u) != 0u) fnt_ws = NULL;
+        const size_t half_b = (size_t)512u * kf;
+        const size_t sc_off = (size_t)1024u * kf;
         float yt[32] __attribute__((aligned(128)));
         for (uint32_t rt = rt0; rt < rt1; rt++) {
             const uint8_t *rt_ptr = j->base + (size_t)(rt_base + rt) * row_tbytes;
@@ -1358,6 +1387,34 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             const uint32_t r_off = rt << 5;
             const uint32_t n_copy = (j->row_count - r_off >= 32u) ? 32u : (j->row_count - r_off);
+            /* Arm 9: Shared-decode batched FNT-i8 (unpack tile ONCE into 16 KiB VTCM scratch,
+             * then 2.00 pkt/128w per token -> 2.7-4.3x less ALU on nt=4..8!). */
+            if (fnt_ws && n_copy == 32u) {
+                int8_t *unp_h0 = (int8_t *)fnt_ws;
+                int8_t *unp_h1 = (int8_t *)(fnt_ws + 8192u);
+                if (!j->accumulate) {
+                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                        memset(j->Y + (size_t)t * j->y_stride + r_off, 0, 32u * sizeof(float));
+                    }
+                }
+                for (uint32_t g = 0u; g < ng512; g++) {
+                    const uint8_t *tp = rt_ptr + (size_t)g * tsz;
+                    if (do_pf && g + 1u < ng512) {
+                        q4_dma_l2fetch_1d(tp + tsz, (uint32_t)tsz);
+                    }
+                    q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp,          kf, unp_h0, q4_fnt_bmask_64);
+                    q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp + half_b, kf, unp_h1, q4_fnt_bmask_64);
+                    const uint8_t *scp = tp + sc_off;
+                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                        const uint32_t *xpt = xp_all + (size_t)t * (size_t)ng512 * 128u;
+                        const float    *xdt = xd_all + (size_t)t * (size_t)ng512;
+                        q4_hvx_dot_fnt_unpacked_tile_v81(
+                            unp_h0, unp_h1, scp, xpt + (size_t)g * 128u,
+                            xdt[g] * inv_sh, j->Y + (size_t)t * j->y_stride + r_off);
+                    }
+                }
+                continue;
+            }
             for (uint32_t t = 0u; t < j->batch_k; t++) {
                 const uint32_t *xpt = xp_all + (size_t)t * (size_t)ng512 * 128u;
                 const float    *xdt = xd_all + (size_t)t * (size_t)ng512;
@@ -1410,14 +1467,17 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float inv_sh_4 = q4_exp2_neg(j->scale_exp_bias);
         const size_t tbytes_4 = (can_4r_2k || can_4r_small) ? q4_tile32_bytes(j->qtype, K) : 0u;
         const uint32_t nb2k = K >> 11;
-        /* Use zero-latency per-worker VTCM scratch when it fits (<=2048 B -> K<=8192),
-         * reserving first 512 B for W3 unpack scratch when qtype == W3_G64! */
+        /* Arm 9: Keep scalar-read dots4 in L1D-cached stack for can_4r_small (0 VTCM scalar stalls!);
+         * HVX-read 2K path keeps zero-latency per-worker VTCM scratch. */
+        int32_t dots4_l1[64] __attribute__((aligned(128)));
         const size_t need_d4 = (can_4r_small) ? 256u : ((size_t)nb2k * 512u);
-        int32_t *dots4 = (vscr && j->qtype != Q4_QT_HVX_W3_G64 && need_d4 <= vtcm->pinned_stride)
-                       ? (int32_t *)vscr
-                       : ((vscr && j->qtype == Q4_QT_HVX_W3_G64 && 512u + need_d4 <= vtcm->pinned_stride)
-                          ? (int32_t *)(vscr + 512u)
-                          : (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u));
+        int32_t *dots4 = can_4r_small
+                       ? dots4_l1
+                       : ((vscr && j->qtype != Q4_QT_HVX_W3_G64 && need_d4 <= vtcm->pinned_stride)
+                          ? (int32_t *)vscr
+                          : ((vscr && j->qtype == Q4_QT_HVX_W3_G64 && 512u + need_d4 <= vtcm->pinned_stride)
+                             ? (int32_t *)(vscr + 512u)
+                             : (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u)));
 
         for (uint32_t r = r0; r < r1; ) {
             const uint32_t gr = j->row_start + r;
@@ -1434,6 +1494,23 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                 for (uint32_t t = 0u; t < j->batch_k; t++) {
                     q4_hvx_gemv_t32_q8_k256_32rows_v81(
                         q0, sr0, j->Xq + (size_t)t * 256u, j->Xd + (size_t)t * 4u,
+                        inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                }
+                r += 32u;
+                continue;
+            }
+            /* Arm 9: Full-tile 32-row fused Q8_G64 K=512 GEMV (kills NG-HW-VTCM-SCALAR on shared w_down!). */
+            if (can_4r_small && j->qtype == Q4_QT_HVX_Q8_G64 && K == 512u &&
+                !j->accumulate && (r + 32u <= r1) && ((gr & 31u) == 0u)) {
+                const uint8_t *tile = j->base + (size_t)(gr >> 5) * tbytes_4;
+                if (do_pf && r + 32u < r1) {
+                    q4_dma_l2fetch_1d(tile + tbytes_4, (uint32_t)tbytes_4);
+                }
+                const int8_t   *q0  = (const int8_t *)tile;
+                const uint16_t *sr0 = (const uint16_t *)(tile + 32u * 512u);
+                for (uint32_t t = 0u; t < j->batch_k; t++) {
+                    q4_hvx_gemv_t32_q8_k512_32rows_v81(
+                        q0, sr0, j->Xq + (size_t)t * 512u, j->Xd + (size_t)t * 8u,
                         inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
                 }
                 r += 32u;
@@ -2029,8 +2106,10 @@ static void q4_linear_dispatch(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t lay
                 const uint64_t total_bytes = (uint64_t)total_tiles * (uint64_t)tbytes;
                 if (total_tiles >= 2u && total_bytes >= udma_min_bytes &&
                     tbytes > 0u && (tbytes & 127u) == 0u && tbytes <= (size_t)slot_cap) {
-                    /* Stage quantized activations into disjoint vtcm->moe.x_moe (512 KiB). */
-                    if (vtcm->moe.x_moe && ((uintptr_t)vtcm->moe.x_moe & 127u) == 0u &&
+                    /* Stage quantized activations into disjoint vtcm->moe.x_moe ONLY when K%2048==0
+                     * (pure HVX vmem reads; non-2K stays in L1D DDR to avoid NG-HW-VTCM-SCALAR!). */
+                    if ((col_count & 2047u) == 0u &&
+                        vtcm->moe.x_moe && ((uintptr_t)vtcm->moe.x_moe & 127u) == 0u &&
                         xq && xd && xsum) {
                         size_t qb = ((size_t)bk * col_count + 127u) & ~(size_t)127u;
                         size_t gb = ((size_t)bk * (col_count >> 6) * sizeof(float) + 127u) & ~(size_t)127u;
@@ -3400,6 +3479,8 @@ typedef struct {
     uint32_t        n_rt;      /* per matrix: (inter + 31) >> 5 */
     uint32_t        batch_k;
     float           inv_sh;
+    uint8_t        *ws_base;
+    uint32_t        ws_stride;
 } q4_fnt_gu_job_t;
 
 static void q4_fnt_gu_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -3410,6 +3491,10 @@ static void q4_fnt_gu_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (u0 >= tot_rt) return;
     const uint32_t u1 = (u0 + chunk < tot_rt) ? (u0 + chunk) : tot_rt;
     const uint32_t ng = j->ng512;
+    uint8_t *fnt_ws = (j->batch_k >= 2u && j->ws_base && j->ws_stride >= 16384u &&
+                       wid < Q4_DSP_MAX_WORKERS)
+                    ? (j->ws_base + (size_t)wid * j->ws_stride) : NULL;
+    if (fnt_ws && ((uintptr_t)fnt_ws & 127u) != 0u) fnt_ws = NULL;
     float yt[32] __attribute__((aligned(128)));
     for (uint32_t u = u0; u < u1; u++) {
         const int is_u = (u >= j->n_rt) ? 1 : 0;
@@ -3420,6 +3505,29 @@ static void q4_fnt_gu_worker(void *arg, uint32_t wid, uint32_t nw) {
         float *y_base = is_u ? j->yu : j->yg;
         const uint32_t r_off = rt << 5;
         const uint32_t n_copy = (j->inter - r_off >= 32u) ? 32u : (j->inter - r_off);
+        if (fnt_ws && n_copy == 32u) {
+            int8_t *unp_h0 = (int8_t *)fnt_ws;
+            int8_t *unp_h1 = (int8_t *)(fnt_ws + 8192u);
+            const size_t half_b = (size_t)512u * kf;
+            const size_t sc_off = (size_t)1024u * kf;
+            for (uint32_t t = 0u; t < j->batch_k; t++) {
+                memset(y_base + (size_t)t * j->inter + r_off, 0, 32u * sizeof(float));
+            }
+            for (uint32_t g = 0u; g < ng; g++) {
+                const uint8_t *tp = rt_ptr + (size_t)g * tsz;
+                q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp,          kf, unp_h0, q4_fnt_bmask_64);
+                q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp + half_b, kf, unp_h1, q4_fnt_bmask_64);
+                const uint8_t *scp = tp + sc_off;
+                for (uint32_t t = 0u; t < j->batch_k; t++) {
+                    const uint32_t *xpt = j->xp + (size_t)t * ng * 128u;
+                    const float    *xdt = j->xd + (size_t)t * ng;
+                    q4_hvx_dot_fnt_unpacked_tile_v81(
+                        unp_h0, unp_h1, scp, xpt + (size_t)g * 128u,
+                        xdt[g] * j->inv_sh, y_base + (size_t)t * j->inter + r_off);
+                }
+            }
+            continue;
+        }
         for (uint32_t t = 0u; t < j->batch_k; t++) {
             const uint32_t *xpt = j->xp + (size_t)t * ng * 128u;
             const float    *xdt = j->xd + (size_t)t * ng;
@@ -3443,22 +3551,25 @@ void q4_linear_fnti8_gate_up_prequant(q4_engine_ctx_t *ctx, uint16_t q_gate, uin
                                       const uint32_t *xp, const float *xd,
                                       uint32_t batch_k, float *y_gate, float *y_up) {
 #ifdef __hexagon__
+    q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
     q4_fnt_gu_job_t gj;
-    gj.base_g  = base_gate;
-    gj.base_u  = base_up;
-    gj.xp      = xp;
-    gj.xd      = xd;
-    gj.yg      = y_gate;
-    gj.yu      = y_up;
-    gj.kf_g    = (uint32_t)(q_gate - Q4_QT_HVX_FNTI8_4_512) + 4u;
-    gj.kf_u    = (uint32_t)(q_up   - Q4_QT_HVX_FNTI8_4_512) + 4u;
-    gj.tsz_g   = q4_trellis32_tile_bytes(q_gate);
-    gj.tsz_u   = q4_trellis32_tile_bytes(q_up);
-    gj.ng512   = k_cols >> 9;
-    gj.inter   = inter;
-    gj.n_rt    = (inter + 31u) >> 5;
-    gj.batch_k = batch_k;
-    gj.inv_sh  = q4_exp2_neg(scale_exp_bias);
+    gj.base_g    = base_gate;
+    gj.base_u    = base_up;
+    gj.xp        = xp;
+    gj.xd        = xd;
+    gj.yg        = y_gate;
+    gj.yu        = y_up;
+    gj.kf_g      = (uint32_t)(q_gate - Q4_QT_HVX_FNTI8_4_512) + 4u;
+    gj.kf_u      = (uint32_t)(q_up   - Q4_QT_HVX_FNTI8_4_512) + 4u;
+    gj.tsz_g     = q4_trellis32_tile_bytes(q_gate);
+    gj.tsz_u     = q4_trellis32_tile_bytes(q_up);
+    gj.ng512     = k_cols >> 9;
+    gj.inter     = inter;
+    gj.n_rt      = (inter + 31u) >> 5;
+    gj.batch_k   = batch_k;
+    gj.inv_sh    = q4_exp2_neg(scale_exp_bias);
+    gj.ws_base   = (vtcm && vtcm->moe.worker_scratch) ? vtcm->moe.worker_scratch : NULL;
+    gj.ws_stride = (vtcm && vtcm->moe.worker_scratch) ? vtcm->moe.worker_stride : 0u;
     q4_pool_dispatch(ctx->sess, q4_fnt_gu_worker, &gj);
 #else
     (void)ctx; (void)q_gate; (void)q_up; (void)scale_exp_bias;
@@ -3698,12 +3809,64 @@ static void q4_w1_scan_worker(void *arg, uint32_t wid, uint32_t nw) {
             corr = (int32_t)K - 2 * (int32_t)mismatches;
         }
         float sc = (float)corr;
+#ifdef __hexagon__
+        if (rn16)      sc *= q4_f16_to_f32_fast(rn16[v]);
+#else
         if (rn16)      sc *= q4_f16_to_f32_bits(rn16[v]);
+#endif
         else if (rn32) sc *= rn32[v];
+        if (hsz == j->top_m && (sc < lh[0].score || (sc == lh[0].score && v > lh[0].id))) continue;
         minheap_push(lh, &hsz, j->top_m, sc, v);
     }
     j->worker_hsz[wid] = hsz;
 }
+
+#ifdef __hexagon__
+/* Arm 10: 8-thread parallel exact TILE32 shortlist rerank w/ 4-ahead l2fetch prefetch! */
+typedef struct {
+    const q4_tensor_view_t *W_full;
+    const q4_cand_t        *heap;
+    uint32_t                hsz;
+    const int8_t           *xq;
+    const float            *xd;
+    const int32_t          *xs;
+    q4_vtcm_arena_t        *vtcm;
+    float                  *worker_dq;
+    float                  *logits_out;
+    float                  *vals_out;
+} q4_rr_t32_job_t;
+
+static void q4_rr_t32_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const q4_rr_t32_job_t *j = (const q4_rr_t32_job_t *)arg;
+    const uint32_t chunk = (j->hsz + nw - 1u) / nw;
+    const uint32_t i0 = wid * chunk;
+    if (i0 >= j->hsz) return;
+    const uint32_t i1 = (i0 + chunk < j->hsz) ? (i0 + chunk) : j->hsz;
+    const uint32_t Kf = j->W_full->k_cols;
+    const uint16_t qt = j->W_full->qtype;
+    const int8_t   sb = j->W_full->scale_exp_bias;
+    const uint8_t *base = j->W_full->data;
+    uint8_t *vscr = (j->vtcm && j->vtcm->pinned_scratch && j->vtcm->pinned_stride >= 2048u &&
+                     wid < Q4_DSP_MAX_WORKERS)
+                  ? (j->vtcm->pinned_scratch + (size_t)wid * j->vtcm->pinned_stride)
+                  : (uint8_t *)(j->worker_dq + (size_t)wid * 12288u);
+    const uint32_t pf_end = (i0 + 4u < i1) ? (i0 + 4u) : i1;
+    for (uint32_t pi = i0; pi < pf_end; pi++) {
+        q4_prefetch_tile32_row(qt, base, j->heap[pi].id, Kf, 0u, Kf);
+    }
+    for (uint32_t i = i0; i < i1; i++) {
+        if (i + 4u < i1) {
+            q4_prefetch_tile32_row(qt, base, j->heap[i + 4u].id, Kf, 0u, Kf);
+        }
+        uint32_t vid = j->heap[i].id;
+        float val;
+        q4_dot_tile32_row_batch_hvx(qt, sb, base, vid, Kf, 0u, Kf,
+                                    j->xq, j->xd, j->xs, 1u, vscr, &val);
+        j->vals_out[i] = val;
+        if (j->logits_out) j->logits_out[vid] = val;
+    }
+}
+#endif
 
 int q4_lm_head_shortlist_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_full,
                              const q4_tensor_view_t *W_1bit,
@@ -3864,8 +4027,30 @@ int q4_lm_head_shortlist_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_ful
     uint32_t best_id = 0u;
     q4_cand_t t16[16];
     uint32_t t16_sz = 0u;
-
-    for (uint32_t i = 0u; i < hsz; i++) {
+    int did_par_rr = 0;
+#ifdef __hexagon__
+    if (rr_t32 && hsz >= 64u && q4_session_n_workers(ctx->sess) > 1u) {
+        float *rr_vals = (float *)malloc((size_t)hsz * sizeof(float));
+        if (rr_vals) {
+            q4_rr_t32_job_t rj = { W_full, heap, hsz, ctx->act_q8_buf, ctx->act_d_buf,
+                                   ctx->act_sum_buf, vtcm, ctx->worker_dq, logits_out, rr_vals };
+            q4_pool_dispatch(ctx->sess, q4_rr_t32_worker, &rj);
+            for (uint32_t i = 0u; i < hsz; i++) {
+                uint32_t vid = heap[i].id;
+                float val = rr_vals[i];
+                if (val > best_v || (val == best_v && vid < best_id)) {
+                    best_v = val; best_id = vid;
+                }
+                if (top16_ids && top16_vals) {
+                    minheap_push(t16, &t16_sz, 16u, val, vid);
+                }
+            }
+            free(rr_vals);
+            did_par_rr = 1;
+        }
+    }
+#endif
+    for (uint32_t i = 0u; !did_par_rr && i < hsz; i++) {
         uint32_t vid = heap[i].id;
         float val;
 #ifdef __hexagon__
@@ -3983,7 +4168,11 @@ static void q4_w1_batch_scan_worker(void *arg, uint32_t wid, uint32_t nw) {
 #endif
         const uint8_t *wr = w1 + (size_t)v * rb;
         float rnw = 1.0f;
+#ifdef __hexagon__
+        if (rn16)      rnw = q4_f16_to_f32_fast(rn16[v]);
+#else
         if (rn16)      rnw = q4_f16_to_f32_bits(rn16[v]);
+#endif
         else if (rn32) rnw = rn32[v];
         for (uint32_t r = 0u; r < nr; r++) {
             const uint8_t *xb = j->x_bits + (size_t)r * xb_stride;
@@ -4003,7 +4192,9 @@ static void q4_w1_batch_scan_worker(void *arg, uint32_t wid, uint32_t nw) {
                 corr = (int32_t)K - 2 * (int32_t)mismatches;
             }
             float sc = (rn16 || rn32) ? ((float)corr * rnw) : (float)corr;
-            minheap_push(wh_base + (size_t)r * tm, &hsz[r], tm, sc, v);
+            q4_cand_t *rh = wh_base + (size_t)r * tm;
+            if (hsz[r] == tm && (sc < rh[0].score || (sc == rh[0].score && v > rh[0].id))) continue;
+            minheap_push(rh, &hsz[r], tm, sc, v);
         }
     }
     for (uint32_t r = 0u; r < nr; r++) j->worker_hsz[wid][r] = hsz[r];
@@ -4167,7 +4358,30 @@ int q4_lm_head_shortlist_batch_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t 
         uint32_t best_id = 0u;
         q4_cand_t t16[16];
         uint32_t t16_sz = 0u;
-        for (uint32_t i = 0u; i < hsz; i++) {
+        int did_par_rr = 0;
+#ifdef __hexagon__
+        if (rr_t32 && hsz >= 64u && q4_session_n_workers(ctx->sess) > 1u) {
+            float *rr_vals = (float *)malloc((size_t)hsz * sizeof(float));
+            if (rr_vals) {
+                q4_rr_t32_job_t rj = { W_full, heap, hsz, ctx->act_q8_buf, ctx->act_d_buf,
+                                       ctx->act_sum_buf, vtcm, ctx->worker_dq, lr, rr_vals };
+                q4_pool_dispatch(ctx->sess, q4_rr_t32_worker, &rj);
+                for (uint32_t i = 0u; i < hsz; i++) {
+                    uint32_t vid = heap[i].id;
+                    float val = rr_vals[i];
+                    if (val > best_v || (val == best_v && vid < best_id)) {
+                        best_v = val; best_id = vid;
+                    }
+                    if (top16_ids_out && top16_vals_out) {
+                        minheap_push(t16, &t16_sz, 16u, val, vid);
+                    }
+                }
+                free(rr_vals);
+                did_par_rr = 1;
+            }
+        }
+#endif
+        for (uint32_t i = 0u; !did_par_rr && i < hsz; i++) {
             uint32_t vid = heap[i].id;
             float val;
 #ifdef __hexagon__

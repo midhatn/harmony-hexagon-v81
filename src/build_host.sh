@@ -152,6 +152,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/prefix_cache.c"
     "${SCRIPT_DIR}/spec_decode.c"
+    "${SCRIPT_DIR}/vision_enc.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )

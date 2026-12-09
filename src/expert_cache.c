@@ -2249,9 +2249,11 @@ void q4_ecache_get_stats(const q4_expert_cache_t *ec, q4_expert_cache_stats_t *o
         out->t2_gpu_experts   = gs.experts;
         out->t2_gpu_bytes     = gs.bytes;
         out->t2_gpu_ns        = gs.time_ns;
-        out->t2_gpu_fallbacks += gs.fallbacks;
-        out->t2_gpu_active    = true;
-        out->t2_gpu_zero_copy = gs.zero_copy;
+        out->t2_gpu_fallbacks    += gs.fallbacks;
+        out->t2_gpu_rec_replays   = gs.rec_replays;
+        out->t2_gpu_active        = true;
+        out->t2_gpu_zero_copy     = gs.zero_copy;
+        out->t2_gpu_recordable_q  = gs.recordable_queues;
     }
     if (ec->t2_eng) {
         q4_tier2_stats_t t2s;

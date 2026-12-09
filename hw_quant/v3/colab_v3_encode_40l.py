@@ -28,11 +28,13 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import heapq
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tarfile
 import time
@@ -87,36 +89,288 @@ V3_PROFILES: Dict[str, dict] = {
     },
     "V3_bal_11g": {
         "desc": "16 GB sweet spot (FNT5 gu w/ shallow FNT4->deep FNT6 dn shift + top 64 Q8 dn)",
-        "dense_gb": 1.763,
+        "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head (actual merged .q4rm = 14.29 GB)
         "shallow_gu_k": 4, "mid_gu_k": 5, "deep_gu_k": 5,
         "shallow_dn_k": 5, "mid_dn_k": 6, "deep_dn_k": 6,
         "cliff_dn_k": 6, "q8_dn_outliers": 64,
-        "est_kld": "0.075-0.100",
+        "est_kld": "0.17727 (meas. Q8d)",
     },
     "V3_iq_13g": {
-        "desc": "Beats W4_max_v2 IQ at -6.2 GiB smaller (FNT6 gu / FNT7 dn + top 128 Q8 dn)",
-        "dense_gb": 2.127,   # A_iq_v2 full zero-W4 dense + W6 lm_head
+        "desc": "PASS <= 0.12 IQ (FNT6 gu / FNT7 dn + top 128 Q8 dn, actual merged .q4rm = 16.34 GB)",
+        "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head
         "shallow_gu_k": 5, "mid_gu_k": 6, "deep_gu_k": 6,
         "shallow_dn_k": 6, "mid_dn_k": 7, "deep_dn_k": 7,
         "cliff_dn_k": 7, "q8_dn_outliers": 128,
-        "est_kld": "0.045-0.062",
+        "est_kld": "0.11105 (meas. Q8d PASS)",
     },
     "V3_max_17g": {
-        "desc": "Flagship near-BF16 IQ (FNT8 all + top 256 cliff-weighted Q8 dn, all-Q8 dense+lm_head)",
+        "desc": "Flagship near-BF16 IQ (FNT8 all + top 256 Q8 dn, all-Q8 dense+lm_head, 20.36 GB)",
         "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head
         "shallow_gu_k": 8, "mid_gu_k": 8, "deep_gu_k": 8,
         "shallow_dn_k": 8, "mid_dn_k": 8, "deep_dn_k": 8,
         "cliff_dn_k": 8, "q8_dn_outliers": 256,
-        "est_kld": "0.032-0.044",
+        "est_kld": "0.05445 (meas. Q8d PASS)",
+    },
+    "V35_zipf_12g": {
+        "desc": "v3.5a raw Zipf+Hessian knapsack (min_k=4, 128 Q8 dn, 14.24 GB; beats bal on code/math)",
+        "mode": "zipf_knapsack",
+        "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head (1.763 -> 13.52 GB if W6 dense)
+        "target_exp_gib": 9.55,  # 2.547 bpw avg -> 14.24 GB merged Q8d
+        "min_k": 4, "max_k": 8,
+        "q8_dn_outliers": 128,
+        "est_kld": "0.17133 (meas. Q8d)",
+    },
+    "V35_zipf_pass_15g": {
+        "desc": "v3.5b tail-safe Zipf+Hessian knapsack: ZERO k=4 (min gu/dn=5), tempered sens, 256 real Q8 dn (~15.58 GB Q8d / ~14.87 GB W6d; run w/ --n-scales 3 --warm-ab 32,32!)",
+        "mode": "zipf_tempered_knapsack",
+        "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head -> 15.58 GB exact file!
+        "target_exp_gib": 10.80,  # 2.880 bpw avg (-0.76 GB smaller than V3_iq_13g 16.34 GB!)
+        "min_gu_k": 5, "min_dn_k": 5, "max_k": 8,
+        "gamma": 0.80, "floor_frac": 0.15, "lp_exp": 0.55, "dn_mult": 1.0,
+        "q8_dn_outliers": 256,
+        "est_kld": "0.103-0.109 (n_scales=3 PASS)",
+    },
+    "V35_ultra_hq": {
+        "desc": "All-time record IQ: FNT8 all + top 512 real cross-layer dn_outlier Q8 dn, all-Q8 dense (~20.50 GB; run w/ --n-scales 3 --warm-ab 32,32!)",
+        "dense_gb": 2.485,   # W4_max_v2 all-Q8 dense + Q8 lm_head
+        "shallow_gu_k": 8, "mid_gu_k": 8, "deep_gu_k": 8,
+        "shallow_dn_k": 8, "mid_dn_k": 8, "deep_dn_k": 8,
+        "cliff_dn_k": 8, "q8_dn_outliers": 512,
+        "est_kld": "0.043-0.047 (n_scales=3 PASS)",
     },
 }
 
 
-def build_layer_expert_plan(prof_name: str, outlier_scores: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+def load_q4p_self(path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Read Harmony expert_freq_40x256.q4p (256B hdr + u64[40,256] counts + f32[40,256] probs)."""
+    raw = Path(path).read_bytes()
+    magic, _, hsz, _, nl, ne = struct.unpack_from("<6I", raw, 0)
+    assert magic == 0x52503451 and hsz == 256 and nl == 40 and ne == 256
+    c = np.frombuffer(raw, dtype=np.uint64, count=nl * ne, offset=256).reshape(nl, ne).astype(np.float64)
+    p = np.frombuffer(raw, dtype=np.float32, count=nl * ne, offset=256 + nl * ne * 8).reshape(nl, ne).astype(np.float64)
+    return c, p
+
+
+def load_rank_tables(
+    rank_npz: Optional[str] = None,
+    q4p_path: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    allow_download: bool = False,
+) -> Dict[str, Optional[np.ndarray]]:
+    """Load real 40x256 Zipf probs + Hessian sensitivity + outlier scores (never silent fake zeros!)."""
+    if not rank_npz and (THIS_DIR / "probes_a100" / "v35_expert_rank_40x256.npz").exists():
+        rank_npz = str(THIS_DIR / "probes_a100" / "v35_expert_rank_40x256.npz")
+    if rank_npz and os.path.exists(rank_npz):
+        z = np.load(rank_npz)
+        return {
+            "probs": z["probs"].astype(np.float64),
+            "gu_sens": z["gu_sens"].astype(np.float64),
+            "dn_sens": z["dn_sens"].astype(np.float64),
+            "dn_outlier": z["dn_outlier"].astype(np.float64),
+            "source": f"rank_npz:{Path(rank_npz).name}",
+        }
+    probs = None
+    if q4p_path and os.path.exists(q4p_path):
+        _, probs = load_q4p_self(q4p_path)
+    elif (THIS_DIR.parent / "out_v2" / "expert_freq_40x256.q4p").exists():
+        _, probs = load_q4p_self(str(THIS_DIR.parent / "out_v2" / "expert_freq_40x256.q4p"))
+
+    gu_sens = dn_sens = dn_outlier = None
+    src = "q4p_only" if probs is not None else "cliff_fallback"
+    if allow_download and cache_dir:
+        try:
+            from colab_v35_probes import parse_gguf_imatrix_self, GGML_BPW
+            im_p = hf_hub_download("unsloth/Qwen4-35B-A3B-GGUF", "imatrix_unsloth.gguf_file", local_dir=cache_dir)
+            im = parse_gguf_imatrix_self(im_p)
+            cnt = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
+            gs2 = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
+            ds2 = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
+            dmx = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
+            for l in range(N_LAYERS):
+                cnt[l] = im[f"blk.{l}.ffn_down_exps.weight.counts"].reshape(N_EXPERTS)
+                gs2[l] = im[f"blk.{l}.ffn_gate_exps.weight.in_sum2"].sum(axis=1)
+                d2 = im[f"blk.{l}.ffn_down_exps.weight.in_sum2"]
+                ds2[l] = d2.sum(axis=1); dmx[l] = d2.max(axis=1)
+            if probs is None:
+                probs = cnt / np.maximum(cnt.sum(axis=1, keepdims=True), 1.0)
+            rco_p = hf_hub_download("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                                    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.rco-allocation.txt",
+                                    local_dir=cache_dir)
+            rco = dict(ln.split(":", 1) for ln in open(rco_p) if ":" in ln and not ln.startswith("#"))
+            gr = np.array([GGML_BPW[rco[f"blk.{l}.ffn_gate_exps.weight"].strip()] for l in range(40)])
+            dr = np.array([GGML_BPW[rco[f"blk.{l}.ffn_down_exps.weight"].strip()] for l in range(40)])
+            glp = 2.0 ** (1.15 * (gr - gr.mean()))
+            dlp = 2.0 ** (1.15 * (dr - gr.mean()))
+            for l in range(40):
+                if l < 12: glp[l] *= 0.65
+                if l in CLIFF_LAYERS: glp[l] *= 1.35; dlp[l] *= 1.80
+                if l in (0, 1, 38, 39): glp[l] *= 1.25; dlp[l] *= 1.35
+            pn = probs / np.maximum(probs.mean(axis=1, keepdims=True), 1e-12)
+            gu_sens = glp[:, None] * (0.45 * pn + 0.55 * (gs2 / np.maximum(gs2.mean(axis=1, keepdims=True), 1e-12)))
+            dn_sens = dlp[:, None] * (0.45 * pn + 0.55 * (ds2 / np.maximum(ds2.mean(axis=1, keepdims=True), 1e-12)))
+            dn_outlier = (dmx / np.maximum(np.median(dmx, axis=1, keepdims=True), 1e-12)) * np.sqrt(np.maximum(pn, 0.05))
+            dn_outlier[36, 17] = max(float(dn_outlier.max()) * 2.0, 1e9)
+            src = "unsloth_imatrix+rco"
+        except Exception as e:
+            print(f"  [alloc warn] imatrix download failed ({e}); falling back to {src}", flush=True)
+
+    if gu_sens is None:
+        # Derive clean deterministic Zipf + cliff-layer sensitivity from real .q4p probs when offline
+        p_use = probs if probs is not None else np.full((N_LAYERS, N_EXPERTS), 1.0 / N_EXPERTS, dtype=np.float64)
+        pn = p_use / np.maximum(p_use.mean(axis=1, keepdims=True), 1e-12)
+        gu_sens = np.empty_like(pn); dn_sens = np.empty_like(pn)
+        for l in range(N_LAYERS):
+            gm = (0.65 if l in SHALLOW_LAYERS else (1.10 if l in DEEP_LAYERS else 1.0)) * (1.35 if l in CLIFF_LAYERS else 1.0)
+            dm = (0.90 if l in SHALLOW_LAYERS else (1.30 if l in DEEP_LAYERS else 1.05)) * (1.80 if l in CLIFF_LAYERS else 1.0)
+            if l in (0, 1, 38, 39): gm *= 1.25; dm *= 1.35
+            gu_sens[l] = gm * pn[l]
+            dn_sens[l] = dm * pn[l]
+        dn_outlier = dn_sens.copy()
+        dn_outlier[36, 17] = max(float(dn_outlier.max()) * 2.0, 1e9)
+    return {"probs": probs, "gu_sens": gu_sens, "dn_sens": dn_sens, "dn_outlier": dn_outlier, "source": src}
+
+
+def build_layer_expert_plan(
+    prof_name: str,
+    outlier_scores: Optional[np.ndarray] = None,
+    rank_tables: Optional[Dict[str, Optional[np.ndarray]]] = None,
+    target_exp_gib_override: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Return (gu_k [40,256] int8 in 4..8, dn_k [40,256] int8 in {4..8, 16=Q8_G64}).
+    Supports fixed layer-band v3 profiles, v3.5a raw knapsack (`V35_zipf_12g`), AND
+    v3.5b tail-safe tempered Zipf+Hessian knapsack (`V35_zipf_pass_15g`, zero k=4!).
     Guarantees every expert record fits cleanly inside 2,176 KiB VTCM double-buffer slot!
     (Max FNT8 gu [2x516 KiB] + Q8 dn [1056 KiB] = 2,088 KiB <= 2,176 KiB!)"""
     p = V3_PROFILES[prof_name]
+    rt = rank_tables or {}
+    os_use = rt.get("dn_outlier") if (outlier_scores is None and rt.get("dn_outlier") is not None) else outlier_scores
+
+    if p.get("mode") == "zipf_tempered_knapsack":
+        min_gu_k = int(p.get("min_gu_k", 5))
+        min_dn_k = int(p.get("min_dn_k", 5))
+        max_k = int(p.get("max_k", 8))
+        gamma = float(p.get("gamma", 0.80))
+        floor_frac = float(p.get("floor_frac", 0.15))
+        lp_exp = float(p.get("lp_exp", 0.55))
+        dn_mult = float(p.get("dn_mult", 1.0))
+
+        gu = np.full((N_LAYERS, N_EXPERTS), min_gu_k, dtype=np.int8)
+        dn = np.full((N_LAYERS, N_EXPERTS), min_dn_k, dtype=np.int8)
+        gu_raw = rt["gu_sens"] if rt.get("gu_sens") is not None else np.ones((N_LAYERS, N_EXPERTS))
+        dn_raw = rt["dn_sens"] if rt.get("dn_sens") is not None else np.ones((N_LAYERS, N_EXPERTS))
+        probs = rt["probs"] if rt.get("probs") is not None else np.full((N_LAYERS, N_EXPERTS), 1.0 / N_EXPERTS)
+
+        # Temper per-layer & per-expert sensitivity to preserve Zipf ordering without starving
+        # multilingual / rare-entity experts (compresses 47.5x p99/p05 down to ~6-8x!).
+        p_norm = probs / np.maximum(probs.mean(axis=1, keepdims=True), 1e-12)
+        g_lm = gu_raw.mean(axis=1, keepdims=True)
+        d_lm = dn_raw.mean(axis=1, keepdims=True)
+        g_lp = (g_lm / max(float(g_lm.mean()), 1e-12)) ** lp_exp
+        d_lp = (d_lm / max(float(d_lm.mean()), 1e-12)) ** lp_exp
+        g_en = gu_raw / np.maximum(g_lm, 1e-12)
+        d_en = dn_raw / np.maximum(d_lm, 1e-12)
+        gu_s = g_lp * (floor_frac + (1.0 - floor_frac) * (0.55 * (p_norm ** gamma) + 0.45 * (g_en ** gamma)))
+        dn_s = d_lp * (floor_frac + (1.0 - floor_frac) * (0.55 * (p_norm ** gamma) + 0.45 * (d_en ** gamma)))
+
+        # Promote top q8_dn_outliers (real cross-layer dn_outlier!) to Q8_G64 FIRST (always L36.e17!)
+        n_q8 = int(p.get("q8_dn_outliers", 256))
+        if n_q8 > 0:
+            sc = (os_use if os_use is not None else dn_raw).astype(np.float64).copy()
+            sc[36, 17] = max(float(sc.max()) * 2.0, 1e9)
+            for idx in np.argpartition(sc.ravel(), -n_q8)[-n_q8:]:
+                dn[idx // N_EXPERTS, idx % N_EXPERTS] = 16
+
+        # Empirical FNT-i8 distortion curves calibrated directly from V3_bal/iq/max A100 manifests:
+        # gu_base(k=4)=14.63 dB, dn_base(k=4)=12.60 dB (2.03 dB lower base SNR -> 1.60x higher rel MSE),
+        # step = +2.84 dB per +1 bit! Both strictly convex -> greedy marginal gain/byte is global opt!
+        d_gu = {k: 10.0 ** (-(14.63 + 2.84 * (k - 4)) / 10.0) for k in range(4, 9)}
+        d_dn = {k: 10.0 ** (-(12.60 + 2.84 * (k - 4)) / 10.0) for k in range(4, 9)}
+        cur_b = 0
+        heap: List[Tuple[float, int, int, int, int]] = []
+        cost_gu = 2 * (fnt_mat_bytes(5) - fnt_mat_bytes(4))  # 131,072 B (128 KiB per step)
+        cost_dn = fnt_mat_bytes(5) - fnt_mat_bytes(4)        #  65,536 B ( 64 KiB per step)
+        for l in range(N_LAYERS):
+            for e in range(N_EXPERTS):
+                gk0, dk0 = int(gu[l, e]), int(dn[l, e])
+                cur_b += 2 * fnt_mat_bytes(gk0) + (q8_g64_mat_bytes() if dk0 == 16 else fnt_mat_bytes(dk0))
+                if gk0 < max_k:
+                    g_gu = float(gu_s[l, e]) * 2.0 * (d_gu[gk0] - d_gu[gk0 + 1]) / (cost_gu / 1e6)
+                    heapq.heappush(heap, (-g_gu, 0, l, e, gk0))
+                if dk0 != 16 and dk0 < max_k:
+                    g_dn = dn_mult * float(dn_s[l, e]) * (d_dn[dk0] - d_dn[dk0 + 1]) / (cost_dn / 1e6)
+                    heapq.heappush(heap, (-g_dn, 1, l, e, dk0))
+        tg = float(target_exp_gib_override) if target_exp_gib_override is not None else float(p["target_exp_gib"])
+        budget_b = int(tg * (1024 ** 3))
+        while heap:
+            _, kind, l, e, ck = heapq.heappop(heap)
+            dc = cost_gu if kind == 0 else cost_dn
+            if cur_b + dc > budget_b:
+                continue
+            nk = ck + 1
+            if kind == 0:
+                gu[l, e] = nk
+            else:
+                dn[l, e] = nk
+            cur_b += dc
+            if nk < max_k:
+                if kind == 0:
+                    nv = float(gu_s[l, e]) * 2.0 * (d_gu[nk] - d_gu[nk + 1]) / (dc / 1e6)
+                else:
+                    nv = dn_mult * float(dn_s[l, e]) * (d_dn[nk] - d_dn[nk + 1]) / (dc / 1e6)
+                heapq.heappush(heap, (-nv, kind, l, e, nk))
+        return gu, dn
+
+    if p.get("mode") == "zipf_knapsack":
+        min_k = int(p.get("min_k", 4))
+        max_k = int(p.get("max_k", 8))
+        gu = np.full((N_LAYERS, N_EXPERTS), min_k, dtype=np.int8)
+        dn = np.full((N_LAYERS, N_EXPERTS), min_k, dtype=np.int8)
+        gu_s = rt["gu_sens"] if rt.get("gu_sens") is not None else np.ones((N_LAYERS, N_EXPERTS))
+        dn_s = rt["dn_sens"] if rt.get("dn_sens") is not None else np.ones((N_LAYERS, N_EXPERTS))
+        # Promote top q8_dn_outliers to Q8_G64 FIRST (always includes L36.e17!)
+        n_q8 = int(p.get("q8_dn_outliers", 128))
+        if n_q8 > 0:
+            sc = (os_use if os_use is not None else dn_s).astype(np.float64).copy()
+            sc[36, 17] = max(float(sc.max()) * 2.0, 1e9)
+            for idx in np.argpartition(sc.ravel(), -n_q8)[-n_q8:]:
+                dn[idx // N_EXPERTS, idx % N_EXPERTS] = 16
+        # Compute current bytes & convex greedy upgrade heap:
+        # FNT-i8 distortion D(k) ~= 2^(-0.96 * k) (~2.89 dB / step measured on real A100 tensors!)
+        # Marginal gain per byte: S(l,e) * (D(k) - D(k+1)) / delta_bytes (strictly concave -> exact!)
+        d_curve = {k: 2.0 ** (-0.96 * k) for k in range(4, 9)}
+        cur_b = 0
+        heap: List[Tuple[float, int, int, int, int]] = []  # (-gain_per_mb, kind 0=gu/1=dn, l, e, cur_k)
+        cost_gu = 2 * (fnt_mat_bytes(5) - fnt_mat_bytes(4))  # 131,072 B (128 KiB per step)
+        cost_dn = fnt_mat_bytes(5) - fnt_mat_bytes(4)        #  65,536 B ( 64 KiB per step)
+        for l in range(N_LAYERS):
+            for e in range(N_EXPERTS):
+                cur_b += 2 * fnt_mat_bytes(min_k)
+                cur_b += q8_g64_mat_bytes() if dn[l, e] == 16 else fnt_mat_bytes(min_k)
+                g_gu = float(gu_s[l, e]) * (d_curve[min_k] - d_curve[min_k + 1]) / (cost_gu / 1e6)
+                heapq.heappush(heap, (-g_gu, 0, l, e, min_k))
+                if dn[l, e] != 16:
+                    # Slight 1.15x weight on down_proj (writes straight into 4-stream HC residual!)
+                    g_dn = 1.15 * float(dn_s[l, e]) * (d_curve[min_k] - d_curve[min_k + 1]) / (cost_dn / 1e6)
+                    heapq.heappush(heap, (-g_dn, 1, l, e, min_k))
+        tg = float(target_exp_gib_override) if target_exp_gib_override is not None else float(p["target_exp_gib"])
+        budget_b = int(tg * (1024 ** 3))
+        while heap:
+            _, kind, l, e, ck = heapq.heappop(heap)
+            dc = cost_gu if kind == 0 else cost_dn
+            if cur_b + dc > budget_b:
+                continue
+            nk = ck + 1
+            if kind == 0:
+                gu[l, e] = nk
+            else:
+                dn[l, e] = nk
+            cur_b += dc
+            if nk < max_k:
+                w_s = float(gu_s[l, e]) if kind == 0 else (1.15 * float(dn_s[l, e]))
+                ng_v = w_s * (d_curve[nk] - d_curve[nk + 1]) / (dc / 1e6)
+                heapq.heappush(heap, (-ng_v, kind, l, e, nk))
+        return gu, dn
+
     gu = np.empty((N_LAYERS, N_EXPERTS), dtype=np.int8)
     dn = np.empty((N_LAYERS, N_EXPERTS), dtype=np.int8)
     for l in range(N_LAYERS):
@@ -135,14 +389,13 @@ def build_layer_expert_plan(prof_name: str, outlier_scores: Optional[np.ndarray]
     # Promote top `q8_dn_outliers` down_proj experts to Q8_G64 (always including L36.e17!)
     n_q8 = int(p["q8_dn_outliers"])
     if n_q8 > 0:
-        if outlier_scores is None:
-            # Deterministic cliff-weighted fallback when running --dry-run-alloc offline
+        if os_use is None:
             sc = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
             for l in range(N_LAYERS):
                 sc[l, :] = 1.0 + (2.0 if l in CLIFF_LAYERS else 0.0) + 0.01 * l
             sc[36, 17] = 1e9
         else:
-            sc = outlier_scores.astype(np.float64).copy()
+            sc = os_use.astype(np.float64).copy()
             for l in CLIFF_LAYERS:
                 sc[l, :] *= 1.8
             sc[36, 17] = max(float(sc.max()) * 2.0, 1e9)
@@ -152,28 +405,43 @@ def build_layer_expert_plan(prof_name: str, outlier_scores: Optional[np.ndarray]
     return gu, dn
 
 
-def summarize_plan(prof_name: str, gu: np.ndarray, dn: np.ndarray) -> dict:
+def summarize_plan(
+    prof_name: str, gu: np.ndarray, dn: np.ndarray, probs: Optional[np.ndarray] = None
+) -> dict:
     p = V3_PROFILES[prof_name]
     exp_bytes = 0
     max_exp = 0
+    sz_arr = np.empty((N_LAYERS, N_EXPERTS), dtype=np.int64)
     for l in range(N_LAYERS):
         for e in range(N_EXPERTS):
             gb = fnt_mat_bytes(int(gu[l, e]))
             db = q8_g64_mat_bytes() if int(dn[l, e]) == 16 else fnt_mat_bytes(int(dn[l, e]))
             eb = 2 * gb + db
             assert eb % 4096 == 0 and eb <= 2176 * 1024, f"Expert VTCM overflow: {eb}"
+            sz_arr[l, e] = eb
             exp_bytes += eb
             if eb > max_exp:
                 max_exp = eb
     exp_gib = exp_bytes / (1024 ** 3)
     dense_gib = (p["dense_gb"] * 1e9) / (1024 ** 3)
     trunk_gib = exp_gib + dense_gib
-    # Active RAM for experts at 9.0 GiB and 10.5 GiB total dma40 budgets (minus 0.40 GiB KV/DF2/scratch)
     fit_90 = min(100.0, 100.0 * max(0.0, 9.0 - 0.40 - dense_gib) / exp_gib)
     fit_105 = min(100.0, 100.0 * max(0.0, 10.5 - 0.40 - dense_gib) / exp_gib)
     avg_bpw = (exp_bytes * 8.0) / (N_LAYERS * N_EXPERTS * 3 * EXP_MAT_ELEMS)
-    # Full .q4rm file includes ~1.017 GB BF16 token_embd + ~0.484 GB MTP blk.40
     total_file_gb = (exp_bytes + p["dense_gb"] * 1e9 + 1.01711872e9 + 0.4835e9) / 1e9
+
+    zipf_hit_95 = None
+    if probs is not None:
+        # Exact static Zipf hit-rate filling 9.5 GiB total dma40 budget greedily by prob/byte!
+        cap_b = int(max(0.0, 9.5 - 0.40 - dense_gib) * (1024 ** 3))
+        pf = probs.ravel(); sf = sz_arr.ravel()
+        order = np.argsort(-(pf / sf))
+        cs = np.cumsum(sf[order])
+        k_fit = int(np.searchsorted(cs, cap_b, side="right"))
+        zipf_hit_95 = round(float(pf[order[:k_fit]].sum() / pf.sum() * 100.0), 2)
+
+    gu_hist = {int(k): int(np.sum(gu == k)) for k in sorted(set(gu.ravel().tolist()))}
+    dn_hist = {("Q8" if k == 16 else int(k)): int(np.sum(dn == k)) for k in sorted(set(dn.ravel().tolist()))}
     return {
         "profile": prof_name,
         "avg_exp_bpw": round(avg_bpw, 3),
@@ -184,7 +452,10 @@ def summarize_plan(prof_name: str, gu: np.ndarray, dn: np.ndarray) -> dict:
         "max_exp_kib": max_exp // 1024,
         "fit_pct_at_9_0_gib": round(fit_90, 1),
         "fit_pct_at_10_5_gib": round(fit_105, 1),
+        "zipf_hit_pct_at_9_5_gib": zipf_hit_95,
         "q8_dn_count": int(np.sum(dn == 16)),
+        "gu_hist": gu_hist,
+        "dn_hist": dn_hist,
         "est_kld": p["est_kld"],
     }
 
@@ -230,18 +501,25 @@ def main() -> int:
     ap.add_argument("--cache-dir", default="/tmp/harmony_v3_cache")
     ap.add_argument("--start-layer", type=int, default=0)
     ap.add_argument("--end-layer", type=int, default=40)
+    ap.add_argument("--rank-npz", default=None, help="v35_expert_rank_40x256.npz from colab_v35_probes.py")
+    ap.add_argument("--q4p", default=None, help="Optional expert_freq_40x256.q4p for Zipf probabilities")
+    ap.add_argument("--target-exp-gib", type=float, default=None, help="Optional expert GiB budget override for knapsack profiles")
     ap.add_argument("--dry-run-alloc", action="store_true", help="Print exact byte & 16 GB residency table and exit")
     args = ap.parse_args()
 
     if args.dry_run_alloc:
-        print("=== Harmony Quant v3 — 16 GB Redmagic 11 Pro (`dma40`) Allocation & Residency Plan ===")
-        print(f"  {'Profile':12s} | {'AvgBPW':>6s} | {'ExpGiB':>6s} | {'TrunkGiB':>8s} | {'FileGB':>6s} | {'MaxExp':>7s} | {'Fit@9G':>6s} | {'Fit@10.5G':>9s} | {'Q8dn':>4s} | Est. KLD")
-        for pn in ("V3_res_9g", "V3_bal_11g", "V3_iq_13g", "V3_max_17g"):
-            gu, dn = build_layer_expert_plan(pn)
-            s = summarize_plan(pn, gu, dn)
-            print(f"  {s['profile']:12s} | {s['avg_exp_bpw']:6.3f} | {s['exp_gib']:6.2f} | {s['trunk_gib']:8.2f} | "
+        rt = load_rank_tables(rank_npz=args.rank_npz, q4p_path=args.q4p, allow_download=False)
+        print(f"=== Harmony Quant v3/v3.5 — 16 GB Redmagic 11 Pro (`dma40`) Allocation & Residency Plan (rank={rt['source']}) ===")
+        print(f"  {'Profile':17s} | {'AvgBPW':>6s} | {'ExpGiB':>6s} | {'TrunkGiB':>8s} | {'FileGB':>6s} | {'MaxExp':>7s} | {'Fit@9G':>6s} | {'Fit@10.5G':>9s} | {'Zipf@9.5G':>9s} | {'Q8dn':>4s} | Est. KLD")
+        for pn in ("V3_res_9g", "V3_bal_11g", "V35_zipf_12g", "V35_zipf_pass_15g", "V3_iq_13g", "V3_max_17g", "V35_ultra_hq"):
+            gu, dn = build_layer_expert_plan(pn, rank_tables=rt, target_exp_gib_override=(args.target_exp_gib if pn == args.profile else None))
+            s = summarize_plan(pn, gu, dn, probs=rt["probs"])
+            zh = f"{s['zipf_hit_pct_at_9_5_gib']:8.2f}%" if s["zipf_hit_pct_at_9_5_gib"] is not None else "      n/a"
+            print(f"  {s['profile']:17s} | {s['avg_exp_bpw']:6.3f} | {s['exp_gib']:6.2f} | {s['trunk_gib']:8.2f} | "
                   f"{s['total_file_gb']:6.2f} | {s['max_exp_kib']:4d}KiB | {s['fit_pct_at_9_0_gib']:5.1f}% | "
-                  f"{s['fit_pct_at_10_5_gib']:8.1f}% | {s['q8_dn_count']:4d} | {s['est_kld']}")
+                  f"{s['fit_pct_at_10_5_gib']:8.1f}% | {zh} | {s['q8_dn_count']:4d} | {s['est_kld']}")
+            if pn in ("V35_zipf_12g", "V35_zipf_pass_15g"):
+                print(f"      -> {pn} gu_hist={s['gu_hist']} | dn_hist={s['dn_hist']}")
         return 0
 
     sign_mode = ("ks1" if args.fwht == 128 else "none") if args.sign_mode == "auto" else args.sign_mode
@@ -259,28 +537,11 @@ def main() -> int:
     idx_path = hf_hub_download(args.model_repo, "model.safetensors.index.json", local_dir=args.cache_dir)
     wmap: Dict[str, str] = json.load(open(idx_path))["weight_map"]
 
-    # Optional: load unsloth imatrix outlier scores if available for Q8 down_proj selection
-    outlier_scores = None
-    try:
-        im_p = hf_hub_download("unsloth/Qwen4-35B-A3B-GGUF", "imatrix_unsloth.gguf_file", local_dir=args.cache_dir)
-        parent = THIS_DIR.parent
-        if (parent / "colab_quantize_qwen4_hvx.py").exists():
-            sys.path.insert(0, str(parent))
-            import colab_quantize_qwen4_hvx as cq
-            im = cq.parse_gguf_imatrix(im_p)
-            sc = np.zeros((N_LAYERS, N_EXPERTS), dtype=np.float64)
-            for l in range(N_LAYERS):
-                k = f"blk.{l}.ffn_down_exps.weight"
-                if k in im:
-                    sc[l] = np.asarray(im[k].in_sum2, dtype=np.float64).reshape(N_EXPERTS, -1).max(axis=1)
-            if sc.max() > 0:
-                outlier_scores = sc
-                print("  [alloc] Loaded unsloth imatrix per-expert outlier scores.", flush=True)
-    except Exception as e:
-        print(f"  [alloc] Using cliff-weighted fallback outlier scores ({e}).", flush=True)
-
-    gu_plan, dn_plan = build_layer_expert_plan(args.profile, outlier_scores)
-    plan_sum = summarize_plan(args.profile, gu_plan, dn_plan)
+    # Load real Zipf-frequency x Hessian-trace sensitivity tables (rank_npz > imatrix+RCO > q4p > fallback)
+    rt = load_rank_tables(rank_npz=args.rank_npz, q4p_path=args.q4p, cache_dir=args.cache_dir, allow_download=True)
+    print(f"  [alloc] Sensitivity source: {rt['source']}", flush=True)
+    gu_plan, dn_plan = build_layer_expert_plan(args.profile, rank_tables=rt, target_exp_gib_override=args.target_exp_gib)
+    plan_sum = summarize_plan(args.profile, gu_plan, dn_plan, probs=rt["probs"])
     print(f"  [plan] {json.dumps(plan_sum)}", flush=True)
 
     pack_fn = fc.pack_fnt_trellis32 if args.layout == "trellis32" else fc.pack_fnt_row_major

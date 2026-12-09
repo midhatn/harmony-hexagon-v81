@@ -275,15 +275,25 @@ static bool j_parse_bool(jcur_t *c, bool *out) {
 }
 
 /* ---- Parsed chat completion request ---- */
+typedef struct owned_part {
+    bool  is_image;
+    char *text_or_uri;
+} owned_part_t;
+
 typedef struct owned_msg {
-    char *role;
-    char *content;
-    char *reasoning;
+    char         *role;
+    char         *content;
+    char         *reasoning;
+    owned_part_t *parts;
+    size_t        n_parts;
 } owned_msg_t;
 
 typedef struct chat_req {
     owned_msg_t       *msgs;
     size_t             n_msgs;
+    size_t             n_images;
+    bool               img_error;
+    char               img_err_msg[160];
     bool               stream;
     bool               has_enable_thinking;
     bool               enable_thinking;
@@ -294,23 +304,69 @@ typedef struct chat_req {
     char              *stop_owned[8];
 } chat_req_t;
 
+static void owned_msg_free_parts(owned_msg_t *m) {
+    for (size_t j = 0; j < m->n_parts; j++) free(m->parts[j].text_or_uri);
+    free(m->parts);
+    m->parts = NULL;
+    m->n_parts = 0u;
+}
+
 static void chat_req_free(chat_req_t *r) {
     for (size_t i = 0; i < r->n_msgs; i++) {
         free(r->msgs[i].role);
         free(r->msgs[i].content);
         free(r->msgs[i].reasoning);
+        owned_msg_free_parts(&r->msgs[i]);
     }
     free(r->msgs);
     for (int i = 0; i < 8; i++) free(r->stop_owned[i]);
 }
 
-static char *parse_msg_content(jcur_t *c) {
+static bool msg_push_part(owned_msg_t *m, bool is_image, char *val) {
+    if (!m || !val) { free(val); return false; }
+    owned_part_t *np = (owned_part_t *)realloc(m->parts, (m->n_parts + 1u) * sizeof(owned_part_t));
+    if (!np) { free(val); return false; }
+    m->parts = np;
+    m->parts[m->n_parts].is_image = is_image;
+    m->parts[m->n_parts].text_or_uri = val;
+    m->n_parts++;
+    return true;
+}
+
+static char *parse_image_url_obj(jcur_t *c) {
+    j_ws(c);
+    if (c->p >= c->end) return NULL;
+    if (*c->p == '"') return j_parse_string(c);
+    if (*c->p != '{') { j_skip_value(c, 3); return NULL; }
+    c->p++;
+    char *url = NULL;
+    while (c->p < c->end) {
+        j_ws(c);
+        if (*c->p == '}') { c->p++; break; }
+        char *k = j_parse_string(c);
+        if (!k) break;
+        j_ws(c);
+        if (c->p < c->end && *c->p == ':') c->p++;
+        if (strcmp(k, "url") == 0) {
+            free(url);
+            url = j_parse_string(c);
+        } else {
+            j_skip_value(c, 4);
+        }
+        free(k);
+        j_ws(c);
+        if (c->p < c->end && *c->p == ',') c->p++;
+    }
+    return url;
+}
+
+static char *parse_msg_content_mm(jcur_t *c, owned_msg_t *m_out, chat_req_t *req_out) {
     j_ws(c);
     if (c->p >= c->end) return NULL;
     if (*c->p == '"') return j_parse_string(c);
     if (c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) { c->p += 4; return strdup(""); }
     if (*c->p == '[') {
-        /* Concatenate text parts of OpenAI multimodal content array */
+        /* Parse OpenAI multimodal content array: text + image_url (data:image/...;base64,...) */
         c->p++;
         sbuf_t b = {0};
         j_ws(c);
@@ -319,9 +375,14 @@ static char *parse_msg_content(jcur_t *c) {
             j_ws(c);
             if (*c->p == '"') {
                 char *s = j_parse_string(c);
-                if (s) { sbuf_puts(&b, s); free(s); }
+                if (s) {
+                    sbuf_puts(&b, s);
+                    if (m_out) (void)msg_push_part(m_out, false, s);
+                    else free(s);
+                }
             } else if (*c->p == '{') {
                 c->p++;
+                char *ptype = NULL, *ptext = NULL, *purl = NULL;
                 while (c->p < c->end) {
                     j_ws(c);
                     if (*c->p == '}') { c->p++; break; }
@@ -329,9 +390,12 @@ static char *parse_msg_content(jcur_t *c) {
                     if (!k) break;
                     j_ws(c);
                     if (c->p < c->end && *c->p == ':') c->p++;
-                    if (strcmp(k, "text") == 0) {
-                        char *t = j_parse_string(c);
-                        if (t) { sbuf_puts(&b, t); free(t); }
+                    if (strcmp(k, "type") == 0) {
+                        free(ptype); ptype = j_parse_string(c);
+                    } else if (strcmp(k, "text") == 0) {
+                        free(ptext); ptext = j_parse_string(c);
+                    } else if (strcmp(k, "image_url") == 0) {
+                        free(purl); purl = parse_image_url_obj(c);
                     } else {
                         j_skip_value(c, 2);
                     }
@@ -339,6 +403,46 @@ static char *parse_msg_content(jcur_t *c) {
                     j_ws(c);
                     if (c->p < c->end && *c->p == ',') c->p++;
                 }
+                if (purl && (!ptype || strcmp(ptype, "image_url") == 0)) {
+                    /* Security: strictly allow data:image/<mime>;base64,... only (no local paths/HTTP) */
+                    const char *comma = (strncasecmp(purl, "data:image/", 11) == 0) ? strchr(purl + 11, ',') : NULL;
+                    bool valid_scheme = (comma != NULL && (size_t)(comma - purl) <= 128u &&
+                                         comma - purl >= 7 && strncasecmp(comma - 7, ";base64", 7) == 0);
+                    if (!valid_scheme) {
+                        if (req_out && !req_out->img_error) {
+                            req_out->img_error = true;
+                            snprintf(req_out->img_err_msg, sizeof(req_out->img_err_msg),
+                                     "Only data:image/<mime>;base64,... URIs are permitted (local paths and remote URLs disabled)");
+                        }
+                        free(purl);
+                    } else if (strlen(comma + 1) > ((size_t)Q4_VIS_MAX_FILE_BYTES * 4u) / 3u + 16u) {
+                        if (req_out && !req_out->img_error) {
+                            req_out->img_error = true;
+                            snprintf(req_out->img_err_msg, sizeof(req_out->img_err_msg),
+                                     "Image payload exceeds 32 MiB limit");
+                        }
+                        free(purl);
+                    } else if (req_out && req_out->n_images >= Q4_VIS_MAX_IMAGES_PER_REQ) {
+                        if (!req_out->img_error) {
+                            req_out->img_error = true;
+                            snprintf(req_out->img_err_msg, sizeof(req_out->img_err_msg),
+                                     "Too many images in request (max %u)", Q4_VIS_MAX_IMAGES_PER_REQ);
+                        }
+                        free(purl);
+                    } else {
+                        if (req_out) req_out->n_images++;
+                        if (m_out) (void)msg_push_part(m_out, true, purl);
+                        else free(purl);
+                    }
+                } else {
+                    free(purl);
+                }
+                if (ptext) {
+                    sbuf_puts(&b, ptext);
+                    if (m_out) (void)msg_push_part(m_out, false, ptext);
+                    else free(ptext);
+                }
+                free(ptype);
             } else {
                 j_skip_value(c, 2);
             }
@@ -351,6 +455,10 @@ static char *parse_msg_content(jcur_t *c) {
     }
     j_skip_value(c, 2);
     return strdup("");
+}
+
+static char *parse_msg_content(jcur_t *c) {
+    return parse_msg_content_mm(c, NULL, NULL);
 }
 
 static bool parse_chat_req(const char *body, size_t len,
@@ -400,7 +508,8 @@ static bool parse_chat_req(const char *body, size_t len,
                         if (strcmp(mk, "role") == 0) {
                             free(m.role); m.role = j_parse_string(&c);
                         } else if (strcmp(mk, "content") == 0) {
-                            free(m.content); m.content = parse_msg_content(&c);
+                            free(m.content); owned_msg_free_parts(&m);
+                            m.content = parse_msg_content_mm(&c, &m, r);
                         } else if (strcmp(mk, "reasoning_content") == 0 || strcmp(mk, "reasoning") == 0) {
                             free(m.reasoning); m.reasoning = parse_msg_content(&c);
                         } else {
@@ -413,7 +522,7 @@ static bool parse_chat_req(const char *body, size_t len,
                     if (r->n_msgs >= cap) {
                         cap = cap ? cap * 2 : 8;
                         owned_msg_t *nm = (owned_msg_t *)realloc(r->msgs, cap * sizeof(owned_msg_t));
-                        if (!nm) { free(m.role); free(m.content); free(m.reasoning); free(key); return false; }
+                        if (!nm) { free(m.role); free(m.content); free(m.reasoning); owned_msg_free_parts(&m); free(key); return false; }
                         r->msgs = nm;
                     }
                     r->msgs[r->n_msgs++] = m;
@@ -662,25 +771,160 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         return;
     }
 
-    q4_chat_msg_t *cmsgs = (q4_chat_msg_t *)calloc(req.n_msgs, sizeof(q4_chat_msg_t));
-    if (!cmsgs) {
+    if (req.img_error) {
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf),
+                 "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}",
+                 req.img_err_msg);
+        send_http_resp(fd, 400, "Bad Request", "application/json", ebuf, strlen(ebuf));
         chat_req_free(&req);
-        send_http_resp(fd, 500, "Internal Server Error", "application/json", "{}", 2);
         return;
     }
-    for (size_t i = 0; i < req.n_msgs; i++) {
-        cmsgs[i].role              = req.msgs[i].role ? req.msgs[i].role : "user";
-        cmsgs[i].content           = req.msgs[i].content;
-        cmsgs[i].reasoning_content = req.msgs[i].reasoning;
+
+    q4_vis_emb_t  vis_embs[Q4_VIS_MAX_IMAGES_PER_REQ];
+    q4_vis_span_t vis_spans[Q4_VIS_MAX_IMAGES_PER_REQ];
+    uint32_t      n_vis = 0u;
+    memset(vis_embs, 0, sizeof(vis_embs));
+    memset(vis_spans, 0, sizeof(vis_spans));
+    if (req.n_images > 0u) {
+        const char *vp = q4_engine_vision_path(srv->eng);
+        if (!vp) {
+            const char *err = "{\"error\":{\"message\":\"Vision model not configured; start server with --vision <model.q4v>\",\"type\":\"invalid_request_error\"}}";
+            send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+            chat_req_free(&req);
+            return;
+        }
+        q4_vis_encode_opts_t vopts;
+        q4_engine_vision_opts(srv->eng, &vopts);
+        for (size_t i = 0; i < req.n_msgs; i++) {
+            for (size_t j = 0; j < req.msgs[i].n_parts; j++) {
+                if (!req.msgs[i].parts[j].is_image) continue;
+                q4_vis_image_t img;
+                if (q4_vis_decode_data_uri(req.msgs[i].parts[j].text_or_uri, Q4_VIS_MAX_FILE_BYTES, &img) != 0) {
+                    for (uint32_t k = 0; k < n_vis; k++) q4_vis_emb_free(&vis_embs[k]);
+                    chat_req_free(&req);
+                    const char *err = "{\"error\":{\"message\":\"Failed to decode image data URI (supported: PNG, baseline JPEG, BMP, PPM/PGM)\",\"type\":\"invalid_request_error\"}}";
+                    send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+                    return;
+                }
+                int erc = q4_vis_encode_rgb(vp, img.rgb, img.w, img.h, &vopts, &vis_embs[n_vis]);
+                q4_vis_image_free(&img);
+                if (erc != 0) {
+                    for (uint32_t k = 0; k < n_vis; k++) q4_vis_emb_free(&vis_embs[k]);
+                    chat_req_free(&req);
+                    const char *err = "{\"error\":{\"message\":\"Vision encoder failed on input image\",\"type\":\"server_error\"}}";
+                    send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+                    return;
+                }
+                vis_spans[n_vis].grid_t = vis_embs[n_vis].grid_t;
+                vis_spans[n_vis].grid_y = vis_embs[n_vis].grid_y;
+                vis_spans[n_vis].grid_x = vis_embs[n_vis].grid_x;
+                vis_spans[n_vis].emb    = vis_embs[n_vis].data;
+                n_vis++;
+            }
+        }
     }
 
+    q4_tokenizer_t *tok = q4_engine_tokenizer(srv->eng);
     int32_t *prompt_ids = NULL;
-    int32_t n_prompt = q4_tok_apply_chat_template(
-        q4_engine_tokenizer(srv->eng), cmsgs, req.n_msgs,
-        req.gp.think_effort, req.preserve_thinking, true, &prompt_ids);
-    free(cmsgs);
+    int32_t n_prompt = 0;
+    if (n_vis == 0u) {
+        q4_chat_msg_t *cmsgs = (q4_chat_msg_t *)calloc(req.n_msgs, sizeof(q4_chat_msg_t));
+        if (!cmsgs) {
+            chat_req_free(&req);
+            send_http_resp(fd, 500, "Internal Server Error", "application/json", "{}", 2);
+            return;
+        }
+        for (size_t i = 0; i < req.n_msgs; i++) {
+            cmsgs[i].role              = req.msgs[i].role ? req.msgs[i].role : "user";
+            cmsgs[i].content           = req.msgs[i].content;
+            cmsgs[i].reasoning_content = req.msgs[i].reasoning;
+        }
+        n_prompt = q4_tok_apply_chat_template(
+            tok, cmsgs, req.n_msgs, req.gp.think_effort, req.preserve_thinking, true, &prompt_ids);
+        free(cmsgs);
+    } else {
+        /* Multimodal tokenization: preserve exact interleaved text / <|vision_start|><|image_pad|>xM<|vision_end|> */
+        size_t pcap = 256u, plen = 0u;
+        prompt_ids = (int32_t *)malloc(pcap * sizeof(int32_t));
+        uint32_t vi = 0u;
+        bool tok_ok = (prompt_ids != NULL);
+        #define PUSH_TID(V) do { \
+            if (plen >= pcap) { \
+                size_t _nc = pcap * 2u; \
+                int32_t *_nb = (int32_t *)realloc(prompt_ids, _nc * sizeof(int32_t)); \
+                if (!_nb) { tok_ok = false; break; } \
+                prompt_ids = _nb; pcap = _nc; \
+            } \
+            prompt_ids[plen++] = (int32_t)(V); \
+        } while (0)
+        for (size_t i = 0; i < req.n_msgs && tok_ok; i++) {
+            const char *role = req.msgs[i].role ? req.msgs[i].role : "user";
+            bool has_img_part = false;
+            for (size_t j = 0; j < req.msgs[i].n_parts; j++) {
+                if (req.msgs[i].parts[j].is_image) { has_img_part = true; break; }
+            }
+            if (!has_img_part) {
+                q4_chat_msg_t one = { role, req.msgs[i].content, req.msgs[i].reasoning };
+                int32_t *sub = NULL;
+                int32_t ns = q4_tok_apply_chat_template(tok, &one, 1u, req.gp.think_effort, req.preserve_thinking, false, &sub);
+                if (ns > 0 && sub) {
+                    for (int32_t k = 0; k < ns && tok_ok; k++) PUSH_TID(sub[k]);
+                }
+                free(sub);
+            } else {
+                q4_chat_msg_t ma = { role, "A", NULL }, mb = { role, "B", NULL };
+                int32_t *pa = NULL, *pb = NULL;
+                int32_t na = q4_tok_apply_chat_template(tok, &ma, 1u, req.gp.think_effort, false, false, &pa);
+                int32_t nb = q4_tok_apply_chat_template(tok, &mb, 1u, req.gp.think_effort, false, false, &pb);
+                int32_t pre = 0;
+                while (pre < na && pre < nb && pa[pre] == pb[pre]) pre++;
+                int32_t suf = 0;
+                while (suf < na - pre && suf < nb - pre && pa[na - 1 - suf] == pb[nb - 1 - suf]) suf++;
+                for (int32_t k = 0; k < pre && tok_ok; k++) PUSH_TID(pa[k]);
+                for (size_t j = 0; j < req.msgs[i].n_parts && tok_ok; j++) {
+                    if (req.msgs[i].parts[j].is_image && vi < n_vis) {
+                        uint32_t m_cnt = vis_embs[vi++].n_tokens;
+                        PUSH_TID(Q4_VIS_TOK_VISION_START);
+                        for (uint32_t m = 0u; m < m_cnt && tok_ok; m++) PUSH_TID(Q4_VIS_TOK_IMAGE_PAD);
+                        PUSH_TID(Q4_VIS_TOK_VISION_END);
+                    } else if (!req.msgs[i].parts[j].is_image && req.msgs[i].parts[j].text_or_uri[0]) {
+                        const char *ts = req.msgs[i].parts[j].text_or_uri;
+                        size_t tl = strlen(ts);
+                        int32_t need = q4_tok_encode(tok, ts, tl, false, NULL, 0);
+                        if (need > 0) {
+                            int32_t *tb = (int32_t *)malloc((size_t)need * sizeof(int32_t));
+                            if (!tb) { tok_ok = false; break; }
+                            q4_tok_encode(tok, ts, tl, false, tb, need);
+                            for (int32_t k = 0; k < need && tok_ok; k++) PUSH_TID(tb[k]);
+                            free(tb);
+                        }
+                    }
+                }
+                for (int32_t k = na - suf; k < na && tok_ok; k++) PUSH_TID(pa[k]);
+                free(pa); free(pb);
+            }
+        }
+        /* Append assistant generation prompt suffix matching q4_tok_apply_chat_template */
+        if (tok_ok) {
+            q4_chat_msg_t dummy = { "user", "X", NULL };
+            int32_t *p0 = NULL, *p1 = NULL;
+            int32_t n0 = q4_tok_apply_chat_template(tok, &dummy, 1u, req.gp.think_effort, req.preserve_thinking, false, &p0);
+            int32_t n1 = q4_tok_apply_chat_template(tok, &dummy, 1u, req.gp.think_effort, req.preserve_thinking, true,  &p1);
+            if (n0 >= 0 && n1 > n0 && p1) {
+                for (int32_t k = n0; k < n1 && tok_ok; k++) PUSH_TID(p1[k]);
+            }
+            free(p0); free(p1);
+        }
+        #undef PUSH_TID
+        if (!tok_ok || vi != n_vis) { free(prompt_ids); prompt_ids = NULL; n_prompt = -1; }
+        else n_prompt = (int32_t)plen;
+        req.gp.vis_spans   = vis_spans;
+        req.gp.n_vis_spans = n_vis;
+    }
 
     if (n_prompt <= 0 || !prompt_ids) {
+        for (uint32_t k = 0; k < n_vis; k++) q4_vis_emb_free(&vis_embs[k]);
         chat_req_free(&req);
         const char *err = "{\"error\":{\"message\":\"Failed to tokenize messages\"}}";
         send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
@@ -722,6 +966,7 @@ static void handle_chat(q4_http_server_t *srv, int fd, const char *body, size_t 
         fr = q4_generate(srv->eng, prompt_ids, (uint32_t)n_prompt, &req.gp,
                          chat_token_cb, &sc, NULL, &n_gen, &tm);
     }
+    for (uint32_t k = 0; k < n_vis; k++) q4_vis_emb_free(&vis_embs[k]);
 
     if (req.stream && sc.ok) {
         sbuf_t endb = {0};
@@ -915,6 +1160,37 @@ static void *conn_thread(void *p) {
     free(buf);
     close(fd);
     return NULL;
+}
+
+int q4_http_extract_image_uris(const char *json_body, size_t json_len,
+                               char ***out_uris, size_t *out_count,
+                               char **out_concat_text) {
+    if (!json_body || !out_uris || !out_count) return -1;
+    *out_uris = NULL; *out_count = 0u;
+    if (out_concat_text) *out_concat_text = NULL;
+    q4_http_config_t hc; memset(&hc, 0, sizeof(hc));
+    chat_req_t req;
+    if (!parse_chat_req(json_body, json_len, &hc, &req) || req.img_error) {
+        chat_req_free(&req);
+        return -1;
+    }
+    sbuf_t tb = {0};
+    char **uris = req.n_images ? (char **)calloc(req.n_images, sizeof(char *)) : NULL;
+    size_t ui = 0u;
+    for (size_t i = 0; i < req.n_msgs; i++) {
+        if (req.msgs[i].content) sbuf_puts(&tb, req.msgs[i].content);
+        for (size_t j = 0; j < req.msgs[i].n_parts; j++) {
+            if (req.msgs[i].parts[j].is_image && uris && ui < req.n_images) {
+                uris[ui++] = strdup(req.msgs[i].parts[j].text_or_uri);
+            }
+        }
+    }
+    chat_req_free(&req);
+    *out_uris = uris;
+    *out_count = ui;
+    if (out_concat_text) *out_concat_text = tb.data ? tb.data : strdup("");
+    else sbuf_free(&tb);
+    return 0;
 }
 
 q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {

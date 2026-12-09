@@ -188,6 +188,13 @@ typedef enum q4_region_kind_e {
                                                   * end==0 defaults to n_layers). Load embd_in iff start_layer==0;
                                                   * preserve 4-stream H scratch between slices; run output_hc/lm_head/
                                                   * save_r_trunk iff end_layer==n_layers. Avoids 10s CDSP watchdog. */
+#define Q4_STEP_FLAG_EMBD_OVERRIDE     (1u << 18)/* Vision Phase-2 (Q4V1, see docs/QWEN4_VISION_SPEC.md): embd_in_vaddr (@72)
+                                                  * holds float[batch_k, 2048] FP32 pre-mixed text+vision embeddings. Skip
+                                                  * token_embd gather and broadcast each row to 4-stream H[k,0..3,:]. Keep
+                                                  * tokens_vaddr (@64) populated (248056 on image cells) for layer-1 PLE hash. */
+#define Q4_STEP_FLAG_MROPE_3D          (1u << 19)/* Vision Phase-2: pos_3d_vaddr (@80) holds int32_t[batch_k, 3] (t,h,w) triples
+                                                  * (with mrope_mode@52 = 1) for interleaved M-RoPE [11,11,10] (axis = pair % 3,
+                                                  * rotary_dim=64, theta=1e7) on all QSA layers and MTP blk.40. */
 
 /* Heterogeneous offload bitmask (q4_cmd_t.accel_mask) */
 #define Q4_ACCEL_NPU_DEFAULT           (1u << 0)
@@ -474,14 +481,14 @@ typedef struct q4_cmd_s {
     uint32_t accel_mask;           /* Q4_ACCEL_* */
     uint32_t checkpoint_slot;      /* For STATE_SAVE / STATE_RESTORE */
     uint32_t anchor_token_id;      /* For DFLASH2_DRAFT / MTP_DRAFT */
-    uint32_t mrope_mode;           /* 0=1D text (t=h=w=pos), 1=3D pos_3d_vaddr [K,3] */
+    uint32_t mrope_mode;           /* @52: 0=1D text (t=h=w=pos), 1=3D pos_3d_vaddr [K,3] (Q4_STEP_FLAG_MROPE_3D) */
     uint32_t region_id;            /* For REGISTER_MEM */
     uint32_t power_mode;           /* For SET_POWER_MODE (0=idle, 1=turbo) */
 
     /* [64..159] DSP virtual addresses of I/O buffers (12 x uint64_t = 96 B) */
-    uint64_t tokens_vaddr;         /* uint32_t[batch_k] input token IDs */
-    uint64_t embd_in_vaddr;        /* [batch_k, 2048] BF16 (or F32) input embeddings */
-    uint64_t pos_3d_vaddr;         /* Optional int32_t[batch_k, 3] MRoPE (t, h, w) */
+    uint64_t tokens_vaddr;         /* @64: uint32_t[batch_k] input token IDs (keep 248056 for PLE) */
+    uint64_t embd_in_vaddr;        /* @72: [batch_k, 2048] BF16/F32 (FP32 when Q4_STEP_FLAG_EMBD_OVERRIDE) */
+    uint64_t pos_3d_vaddr;         /* @80: Optional int32_t[batch_k, 3] interleaved M-RoPE (t, h, w) */
     uint64_t ple_emb_vaddr;        /* [batch_k, 2048] BF16/F32 gathered Engram rows */
     uint64_t hidden_out_vaddr;     /* [batch_k, 2048] FP32 final hidden (for GPU lm_head!) */
     uint64_t logits_out_vaddr;     /* [out_rows, vocab] FP32 output logits */

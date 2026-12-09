@@ -5429,3 +5429,455 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
     dealloc_return
 }
     .size q4_hvx_unpack_trellis32_fnti8_half_s8_v81, .-q4_hvx_unpack_trellis32_fnti8_half_s8_v81
+
+
+/* ===========================================================================
+ * Arm 9: Shared-decode FNT-i8 unpacked tile dot (2.00 pkt/128w per token!)
+ *   void q4_hvx_dot_fnt_unpacked_tile_v81(const int8_t *unp_h0_8k_128b,
+ *                                         const int8_t *unp_h1_8k_128b,
+ *                                         const uint8_t *sc_ptr_64b,
+ *                                         const uint32_t *x_pack_128,
+ *                                         float dx_inv_sh,
+ *                                         float *out_32f_acc);
+ *   Eliminates redundant trellis hashing on nt=2..15 (pp=128/512, MTP, DFlash2)!
+ *   0-ULP bit-exact match to q4_hvx_gemv_trellis32_fnti8_v81, 0 stack, 0 spills.
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_dot_fnt_unpacked_tile_v81
+    .type  q4_hvx_dot_fnt_unpacked_tile_v81, @function
+q4_hvx_dot_fnt_unpacked_tile_v81:
+{
+    v22 = vxor(v22, v22)
+    v23 = vxor(v23, v23)
+    r7 = add(r3, #256)              /* x_pack1 (h=1) */
+    r6 = #-4
+}
+{
+    loop0(.Lfnt_udot_loop, #64)
+}
+    .falign
+.Lfnt_udot_loop:
+{
+    r10 = memw(r3++#4)
+    r11 = memw(r7++#4)
+}
+{
+    v0 = vmem(r0++#1)
+    v14 = vsplat(r10)
+    v15 = vsplat(r11)
+}
+{
+    v1 = vmem(r1++#1)
+    v22.w += vrmpy(v0.b, v14.b)
+}
+{
+    v23.w += vrmpy(v1.b, v15.b)
+}:endloop0
+{
+    r10 = add(r2, #-64)             /* strictly in-bounds: upper 64B = sc[0..31] fp16 */
+}
+{
+    v2 = vmemu(r10+#0)
+}
+{
+    v9:8.uw = vzxt(v2.uh)
+    r8 = ##0x00008000
+}
+{
+    v11:10 = vshuff(v9, v8, r6)     /* v11 = sc[0..31] u32 */
+    v12 = vsplat(r8)
+    r9 = ##0x00007FFF
+}
+{
+    v13 = vsplat(r9)
+    r10 = ##0x00000400
+}
+{
+    v14 = vsplat(r10)
+    r11 = ##0x0001C000
+}
+{
+    v15 = vsplat(r11)
+    r12 = ##0x3F000000
+}
+{
+    v16 = vsplat(r12)
+    r13 = ##0x4B400000
+}
+{
+    v17 = vsplat(r13)
+    v24 = vsplat(r4)                /* dx_inv_sh */
+    r8 = #16
+    r9 = #13
+}
+{
+    v0 = vand(v11, v12)
+    v1 = vand(v11, v13)
+    v22.w = vadd(v22.w, v17.w)
+    v23.w = vadd(v23.w, v17.w)
+}
+{
+    q0 = vcmp.gt(v14.w, v1.w)
+    v0.w = vasl(v0.w, r8)
+    v5.w = vadd(v1.w, v15.w)
+    v7 = vor(v1, v16)
+}
+{
+    v5.w = vasl(v5.w, r9)
+    v7.qf32 = vsub(v7.sf, v16.sf)
+}
+{
+    v22.qf32 = vsub(v22.sf, v17.sf)
+    v23.qf32 = vsub(v23.sf, v17.sf)
+}
+{
+    v7.sf = v7.qf32
+    v22.sf = v22.qf32
+}
+{
+    v10 = vmux(q0, v7, v5)
+    v23.sf = v23.qf32
+}
+{
+    v10 = vor(v10, v0)
+    v22.qf32 = vadd(v22.sf, v23.sf)
+}
+{
+    v22.sf = v22.qf32
+    v10.qf32 = vmpy(v10.sf, v24.sf)
+}
+{
+    v10.sf = v10.qf32
+    v3 = vmemu(r5+#0)
+}
+{
+    v22.qf32 = vmpy(v22.sf, v10.sf)
+}
+{
+    v22.sf = v22.qf32
+}
+{
+    v3.qf32 = vadd(v3.sf, v22.sf)
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    vmemu(r5+#0) = v3
+    jumpr r31
+}
+    .size q4_hvx_dot_fnt_unpacked_tile_v81, .-q4_hvx_dot_fnt_unpacked_tile_v81
+
+
+/* ===========================================================================
+ * Arm 9: Fused 32-row TILE32 Q8_G64 K=512 full-tile GEMV (shared w_down + Q8 outliers!)
+ *   void q4_hvx_gemv_t32_q8_k512_32rows_v81(const int8_t *tile_q0_128b,
+ *                                           const uint16_t *tile_sr0_128b,
+ *                                           const int8_t *xq_512_128b,
+ *                                           const float *xd_8,
+ *                                           float inv_sh,
+ *                                           float *out_32f);
+ *   Eliminates 100% of scalar VTCM memuh loads on shared w_down [2048x512] Q8_G64
+ *   (31.5M serialized scalar-VTCM stalls -> 0! Same design that sped hc up 5.00x!).
+ *   NG-ISA-11 safe, 0-ULP non-FTZ FP16 scales, zero inner spills.
+ * =========================================================================== */
+.macro Q4_K512_4ROWS_CONTIG vdst
+{
+    v0 = vmem(r0+#0)                /* row 0, seg[0..127] */
+}
+{
+    v1 = vmem(r0+#4)                /* row 1, seg[0..127] */
+    v8.w = vrmpy(v0.b, v28.b)
+}
+{
+    v2 = vmem(r0+#1)                /* row 0, seg[128..255] */
+    v9.w = vrmpy(v1.b, v28.b)
+}
+{
+    v3 = vmem(r0+#5)                /* row 1, seg[128..255] */
+    r0 = add(r0, #1024)             /* advance to row 2 (keeps imm in [-8..+7]!) */
+    v13:12 = vdeal(v9, v8, r6)
+}
+{
+    v0 = vmem(r0+#0)                /* row 2, seg[0..127] */
+    v12.w = vadd(v12.w, v13.w)      /* r0,r1 g01 */
+    v8.w = vrmpy(v2.b, v29.b)       /* row 0 g23 */
+}
+{
+    v1 = vmem(r0+#4)                /* row 3, seg[0..127] */
+    v9.w = vrmpy(v3.b, v29.b)       /* row 1 g23 */
+}
+{
+    v10.w = vrmpy(v0.b, v28.b)      /* row 2 g01 */
+    v15:14 = vdeal(v9, v8, r6)
+}
+{
+    v11.w = vrmpy(v1.b, v28.b)      /* row 3 g01 */
+    v14.w = vadd(v14.w, v15.w)      /* r0,r1 g23 (saved in v17 below) */
+    v2 = vmem(r0+#1)                /* row 2, seg[128..255] */
+}
+{
+    v17 = v14
+    v15:14 = vdeal(v11, v10, r6)
+    v3 = vmem(r0+#5)                /* row 3, seg[128..255] */
+    r0 = add(r0, #1024)             /* advance to next 4 rows (+2048 total) */
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g01 */
+    v10.w = vrmpy(v2.b, v29.b)      /* row 2 g23 */
+}
+{
+    v13:12 = vdeal(v14, v12, r6)
+    v11.w = vrmpy(v3.b, v29.b)      /* row 3 g23 */
+}
+{
+    v16.w = vadd(v12.w, v13.w)      /* r0..3 g01 (4 lanes/grp) */
+    v15:14 = vdeal(v11, v10, r6)
+}
+{
+    v14.w = vadd(v14.w, v15.w)      /* r2,r3 g23 */
+}
+{
+    v13:12 = vdeal(v14, v17, r6)
+}
+{
+    v17.w = vadd(v12.w, v13.w)      /* r0..3 g23 (4 lanes/grp) */
+}
+{
+    v13:12 = vdeal(v17, v16, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13:12 = vdeal(v12, v12, r6)
+}
+{
+    v12.w = vadd(v12.w, v13.w)
+}
+{
+    v13 = vror(v12, r15)            /* r15=#32 */
+}
+{
+    v15:14 = vshuff(v13, v12, r7)   /* r7=#-8 */
+}
+{
+    \vdst = v14
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_gemv_t32_q8_k512_32rows_v81
+    .type  q4_hvx_gemv_t32_q8_k512_32rows_v81, @function
+q4_hvx_gemv_t32_q8_k512_32rows_v81:
+{
+    allocframe(#16)
+}
+{
+    memd(r29+#0) = r17:16
+    r16 = r4                        /* inv_sh */
+    r17 = r3                        /* xd_8 */
+}
+    /* ---- Pass A: cols 0..255 (groups 0..3) ---- */
+{
+    v28 = vmem(r2+#0)               /* xq[0..127] */
+    r8 = memw(r17+#0)               /* xd[0] */
+}
+{
+    v29 = vmem(r2+#1)               /* xq[128..255] */
+    r9 = memw(r17+#4)               /* xd[1] */
+}
+{
+    r10 = memw(r17+#8)              /* xd[2] */
+    r11 = memw(r17+#12)             /* xd[3] */
+}
+{
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+    r6 = #-4
+    r7 = #-8
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+    r15 = #32
+    r4 = #64                        /* valign requires Rt in r0..r7 */
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    v0 = vsplat(r16)                /* inv_sh */
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+}
+{
+    v31:30 = vshuff(v6, v4, r7)     /* [xd0, xd1, xd2, xd3] x 8 */
+}
+{
+    v30.qf32 = vmpy(v30.sf, v0.sf)
+}
+{
+    v30.sf = v30.qf32
+}
+    /* Rows 0..15 lo */
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#0)                /* sr rows 0..7 (8 fp16 each) */
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#1)                /* sr rows 8..15 */
+}
+{
+    v3:2 = vdeal(v1, v0, r7)        /* v2=sr_lo[0..15], v3=sr_hi[0..15] */
+}
+{
+    v24 = v3                        /* save sr_hi[0..15] across Pass A */
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    /* Rows 16..31 lo */
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+    v0 = vmem(r1+#2)                /* sr rows 16..23 */
+}
+{
+    v21 = valign(v19, v18, r4)
+    v1 = vmem(r1+#3)                /* sr rows 24..31 */
+}
+{
+    v3:2 = vdeal(v1, v0, r7)        /* v2=sr_lo[16..31], v3=sr_hi[16..31] */
+}
+{
+    v25 = v3                        /* save sr_hi[16..31] across Pass A */
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+    r0 = add(r0, ##-16128)          /* reset to tile_q0 + 256 (cols 256..511!) */
+}
+{
+    v26.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v26.sf = v26.qf32               /* rows 0..31 partial sum (cols 0..255) */
+}
+    /* ---- Pass B: cols 256..511 (groups 4..7) ---- */
+{
+    v28 = vmem(r2+#2)               /* xq[256..383] */
+    r8 = memw(r17+#16)              /* xd[4] */
+}
+{
+    v29 = vmem(r2+#3)               /* xq[384..511] */
+    r9 = memw(r17+#20)              /* xd[5] */
+}
+{
+    r10 = memw(r17+#24)             /* xd[6] */
+    r11 = memw(r17+#28)             /* xd[7] */
+}
+{
+    v0 = vsplat(r8)
+    v1 = vsplat(r9)
+}
+{
+    v2 = vsplat(r10)
+    v3 = vsplat(r11)
+}
+{
+    v5:4 = vshuff(v1, v0, r6)
+    v0 = vsplat(r16)                /* inv_sh */
+}
+{
+    v7:6 = vshuff(v3, v2, r6)
+}
+{
+    v31:30 = vshuff(v6, v4, r7)     /* [xd4, xd5, xd6, xd7] x 8 */
+}
+{
+    v30.qf32 = vmpy(v30.sf, v0.sf)
+}
+{
+    v30.sf = v30.qf32
+}
+    /* Rows 0..15 hi */
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+    v2 = v24                        /* cached sr_hi[0..15] (0 reload!) */
+}
+{
+    v21 = valign(v19, v18, r4)
+}
+    Q4_K256_SCALE_REDUCE16 v22
+    /* Rows 16..31 hi */
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+}
+{
+    v20 = valign(v19, v18, r4)
+}
+    Q4_K512_4ROWS_CONTIG v18
+    Q4_K512_4ROWS_CONTIG v19
+{
+    v18 = vror(v18, r4)
+    v2 = v25                        /* cached sr_hi[16..31] (0 reload!) */
+}
+{
+    v21 = valign(v19, v18, r4)
+}
+    Q4_K256_SCALE_REDUCE16 v23
+{
+    v13:12 = vdeal(v23, v22, r6)
+}
+{
+    v0.qf32 = vadd(v12.sf, v13.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vadd(v0.sf, v26.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5+#0) = v0
+}
+{
+    r17:16 = memd(r29+#0)
+}
+{
+    dealloc_return
+}
+    .size q4_hvx_gemv_t32_q8_k512_32rows_v81, .-q4_hvx_gemv_t32_q8_k512_32rows_v81

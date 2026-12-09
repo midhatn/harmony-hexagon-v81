@@ -414,8 +414,8 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
     for (uint32_t m = m0; m < m1; m++) {
         uint32_t cell = sel_ids ? sel_ids[m] : m;
 #ifdef __hexagon__
-        if (m + 2u < m1) {
-            uint32_t pcell = sel_ids ? sel_ids[m + 2u] : (m + 2u);
+        if (m + 4u < m1) {
+            uint32_t pcell = sel_ids ? sel_ids[m + 4u] : (m + 4u);
             qsa_kv_prefetch_head(ctx, slot, pcell, kh);
         }
 #endif
@@ -742,11 +742,12 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             vtcm->moe.expert_buf[0] && vtcm->moe.expert_buf[1] &&
             kb > 0u && kb <= (size_t)vtcm->moe.expert_buf_bytes &&
             vb > 0u && vb <= (size_t)vtcm->moe.expert_buf_bytes) {
+            /* Arm 9: Stage xq/xd/xs in L1D-cached DDR (stage_vtcm=0 -> 0 scalar-VTCM stalls!). */
             const int8_t *xq = NULL; const float *xd = NULL; const int32_t *xs = NULL;
             q4_linear_f32(ctx, w_q, x_in, batch_k, 0u, 8192u, step_flags, q_full, 8192u);
-            /* Kick whole-tensor w_k uDMA into slot 0 while reusing/staging x_in Q8 */
+            /* Kick whole-tensor w_k uDMA into slot 0 while reusing/preparing x_in Q8 */
             if (q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0], w_k->data, (uint32_t)kb, 1) == Q4_OK) {
-                q4_prepare_act_t32_g64(ctx, w_k, x_in, batch_k, step_flags, &xq, &xd, &xs, 1);
+                q4_prepare_act_t32_g64(ctx, w_k, x_in, batch_k, step_flags, &xq, &xd, &xs, 0);
                 (void)q4_dma_wait_all(dma);
                 int v_ok = (q4_dma_copy_async_1d(dma, 1u, vtcm->moe.expert_buf[1], w_v->data, (uint32_t)vb, 1) == Q4_OK);
                 q4_linear_vtcm_t32_prequant(ctx, w_k, vtcm->moe.expert_buf[0], 512u, xq, xd, xs, batch_k, step_flags, k_raw, 512u);
@@ -820,7 +821,22 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_tensor_load_f32(w_ikn, iknw, Q4_QSA_IDX_DIM);
         iqnp1 = qsa_norm_p1(ctx, w_iqn);
         iknp1 = qsa_norm_p1(ctx, w_ikn);
-        q4_linear_f32(ctx, w_ik, x_in, batch_k, 0u, Q4_QSA_IDX_DIM, step_flags, ik_raw, Q4_QSA_IDX_DIM);
+#ifdef __hexagon__
+        if (did_qkv_fast && w_ik->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
+            w_ik->k_cols == w_k->k_cols &&
+            w_ik->fwht_block_size == w_k->fwht_block_size &&
+            w_ik->fwht_seed == w_k->fwht_seed &&
+            (w_ik->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) ==
+                (w_k->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO)) &&
+            ((uintptr_t)w_ik->data & 127u) == 0u && ctx->act_q8_buf) {
+            q4_linear_vtcm_t32_prequant(ctx, w_ik, w_ik->data, Q4_QSA_IDX_DIM,
+                                        ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
+                                        batch_k, step_flags, ik_raw, Q4_QSA_IDX_DIM);
+        } else
+#endif
+        {
+            q4_linear_f32(ctx, w_ik, x_in, batch_k, 0u, Q4_QSA_IDX_DIM, step_flags, ik_raw, Q4_QSA_IDX_DIM);
+        }
         if (need_scores) {
             q4_linear_f32(ctx, w_iq, x_in, batch_k, 0u, 512u, step_flags, iq_raw, 512u);
         }

@@ -80,7 +80,7 @@ def detect_lan_ip() -> str:
     """Detect local LAN IPv4 address without sending packets."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(("<PRIVATE_IP>", 1))
+        s.connect(("10.255.255.255", 1))
         return s.getsockname()[0]
     except OSError:
         return "127.0.0.1"

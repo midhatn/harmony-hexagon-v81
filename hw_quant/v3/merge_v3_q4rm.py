@@ -290,7 +290,8 @@ def stream_verify_v3_q4rm(q4rm_path: Path, run_repo_verifier: bool = True) -> di
         import q4_format_verifier as qv  # type: ignore
         qv.Q4_QT_NAMES.update(V3_QT_NAMES)
         qv.Q4_QT_BLOCK_INFO.update(V3_QT_BLOCK_INFO)
-        r = qv.verify_q4rm(Path(q4rm_path))
+        r_raw = qv.verify_q4rm(Path(q4rm_path))
+        r = r_raw[1] if isinstance(r_raw, tuple) else r_raw
         # Filter only the known pre-#218 layout_mode<=5 check if present
         r_issues = [x for x in r.get("issues", []) if "layout_mode" not in str(x) or "6" not in str(x)]
         repo_res = {"ok": len(r_issues) == 0, "issues": r_issues, "raw_issues": r.get("issues", [])}

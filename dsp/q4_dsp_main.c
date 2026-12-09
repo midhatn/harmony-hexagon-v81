@@ -890,8 +890,13 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->tokens_vaddr,
                                              (size_t)K * sizeof(uint32_t));
                     }
-                    if (is_first_slice && (cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
-                        size_t el_b = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    if (is_first_slice &&
+                        (cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) &&
+                        cmd->embd_in_vaddr) {
+                        const int is_16 = ((cmd->arg[7] & 1ULL) != 0ULL) ||
+                                          (((cmd->flags & Q4_STEP_FLAG_EMBD_OVERRIDE) != 0u) &&
+                                           ((cmd->arg[7] & 4ULL) != 0ULL));
+                        size_t el_b = is_16 ? sizeof(uint16_t) : sizeof(float);
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
                                              (size_t)K * Q4_HIDDEN_SIZE * el_b);
                     }
@@ -903,7 +908,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                                                  (size_t)K * Q4_HIDDEN_SIZE * el_b);
                         }
                     }
-                    if (cmd->mrope_mode && cmd->pos_3d_vaddr) {
+                    if ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) && cmd->pos_3d_vaddr) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
                                              (size_t)K * 3u * sizeof(int32_t));
                     }
@@ -1023,10 +1028,18 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->tokens_vaddr,
                                              (size_t)K * sizeof(uint32_t));
                     }
-                    if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
-                        size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                    if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) &&
+                        cmd->embd_in_vaddr) {
+                        const int is_16 = ((cmd->arg[7] & 1ULL) != 0ULL) ||
+                                          (((cmd->flags & Q4_STEP_FLAG_EMBD_OVERRIDE) != 0u) &&
+                                           ((cmd->arg[7] & 4ULL) != 0ULL));
+                        size_t el = is_16 ? sizeof(uint16_t) : sizeof(float);
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
                                              (size_t)K * Q4_HIDDEN_SIZE * el);
+                    }
+                    if ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) && cmd->pos_3d_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
+                                             (size_t)K * 3u * sizeof(int32_t));
                     }
                     if (cmd->aux_vaddr) {
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,
@@ -1041,10 +1054,20 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
             } else {
-                if ((cmd->flags & Q4_STEP_FLAG_HAS_EMBD_IN) && cmd->embd_in_vaddr) {
-                    size_t el = (cmd->arg[7] & 1ULL) ? sizeof(uint16_t) : sizeof(float);
+                if ((cmd->flags & (Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_EMBD_OVERRIDE)) &&
+                    cmd->embd_in_vaddr) {
+                    const int is_16 = ((cmd->arg[7] & 1ULL) != 0ULL) ||
+                                      (((cmd->flags & Q4_STEP_FLAG_EMBD_OVERRIDE) != 0u) &&
+                                       ((cmd->arg[7] & 4ULL) != 0ULL));
+                    size_t el = is_16 ? sizeof(uint16_t) : sizeof(float);
                     q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
                                          (size_t)Q4_HIDDEN_SIZE * el);
+                }
+                if ((cmd->mrope_mode || (cmd->flags & Q4_STEP_FLAG_MROPE_3D)) && cmd->pos_3d_vaddr) {
+                    uint32_t dsteps = cmd->draft_steps ? cmd->draft_steps : 1u;
+                    if (dsteps > 8u) dsteps = 8u;
+                    q4_dcache_invalidate((const void *)(uintptr_t)cmd->pos_3d_vaddr,
+                                         (size_t)dsteps * 3u * sizeof(int32_t));
                 }
                 if (cmd->aux_vaddr && cmd->aux_vaddr != 0xFFFFFFFFULL) {
                     q4_dcache_invalidate((const void *)(uintptr_t)cmd->aux_vaddr,

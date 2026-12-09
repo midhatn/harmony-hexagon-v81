@@ -46,7 +46,14 @@ static void print_usage(const char *prog) {
         "  --ref-c                     DSP scalar C kernels (for A/B pcycle check)\n"
         "  --nop-perturb               DSP NOP-perturbation hazard check mode\n"
         "  --shortlist                 Enable opt-in 1-bit FWHT lm_head draft shortlist (MTP/DF2 only)\n"
-        "  --no-shortlist              Disable 1-bit FWHT lm_head draft shortlist (default)\n\n"
+        "  --shortlist-k <256..4096>   Draft W1_SIGN shortlist rerank K (default: 512; target lossless)\n"
+        "  --no-shortlist              Disable 1-bit FWHT lm_head draft shortlist (default)\n"
+        "  --vision <model.q4v>        Lazy Q4V1 vision tower (0 MB RAM when no image is given)\n"
+        "  --image <path>              Input image (PNG/JPEG/BMP/PPM; repeatable up to 16)\n"
+        "  --vision-backend auto|gpu|cpu  Vision encoder backend (default: auto)\n"
+        "  --vision-min-pixels <N>     Override Q4V1 min_pixels (e.g. 0 for 224x224 golden)\n"
+        "  --vision-max-pixels <N>     Cap vision pixel area (default: 1048576 = 1024 toks)\n"
+        "  --vision-dump-emb <out.q4ve>   Dump encoded first --image embedding as Q4VE record\n\n"
         "Modes:\n"
         "  --serve                     Run HTTP server + embedded dark mobile UI\n"
         "  --host <ip>                 Bind address (default: 127.0.0.1)\n"
@@ -54,7 +61,7 @@ static void print_usage(const char *prog) {
         "  --prompt <text>             Single-shot prompt\n"
         "  --prompt-file <path>        Read single-shot prompt from file\n"
         "  -i, --interactive           Interactive multi-turn Termux chat\n"
-        "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (default: hybrid-cpu; trio=NPU||CPU||GPU)\n"
+        "  --tier2-mode hybrid-cpu|dma40|trio|copy Tier-2 RAM mode (auto: dma40 on TRELLIS32, else hybrid-cpu)\n"
         "  --gpu-t2-share <0..100>     %% of Tier-2 experts routed to Adreno OpenCL in trio mode (def: 35)\n"
         "  --layer-slice <0..40>       Layers per FORWARD_TRUNK cmd (0=auto: 8 for K>=8, #134)\n"
         "  --prefill-chunk <1..64>     Tokens per prefill chunk (default: 32; 64 saves cold UFS on dma40/copy)\n"
@@ -75,9 +82,11 @@ static void print_usage(const char *prog) {
         "Decoding & Speculation:\n"
         "  --think off|low|high|xhigh  Qwen4 reasoning effort (default: low, B8)\n"
         "  --thinking-budget <N>       Max reasoning tokens before forcing </think> (0=unlimited)\n"
-        "  --spec off|mtp|dflash2|ngram|auto Speculative decoding mode (default: mtp)\n"
-        "  --ngram-first               Try lossless greedy suffix n-gram draft before MTP/DFlash2\n"
-        "  --draft-n <1..7>            Draft tokens per step (default: 2 MTP [1..7] / 7 DFlash2 & ngram)\n"
+        "  --spec off|mtp|dflash2|ngram|auto Speculative decoding mode (default: mtp; ngram=O(1) SAM)\n"
+        "  --ngram-first               Try lossless greedy O(1) SAM suffix draft before MTP/DFlash2/auto\n"
+        "  --sam-max-k <1..15>         Max SAM suffix draft tokens (def: adaptive 6 chained / 4..15 by hit%%)\n"
+        "  --hybrid-spec               HybridSpec dynamic draft depth m in {1,2,3,4,6,7} (arXiv:2611.04055)\n"
+        "  --draft-n <1..15>           Draft tokens per step (default: 2 MTP [1..7] / 7 DF2 / 15 SAM)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -444,6 +453,9 @@ int main(int argc, char **argv) {
     const char *bench_json = NULL;
     const char *verify_dir = NULL;
     const char *verify_tokens_csv = NULL;
+    const char *img_paths[Q4_VIS_MAX_IMAGES_PER_REQ];
+    uint32_t    n_images = 0u;
+    const char *vis_dump_emb = NULL;
     bool use_color = isatty(STDOUT_FILENO) != 0;
 
     for (int i = 1; i < argc; i++) {
@@ -456,6 +468,31 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--tokenizer") == 0) { NEED_ARG(); ecfg.tokenizer_path = argv[++i]; }
         else if (strcmp(a, "--dflash2") == 0) { NEED_ARG(); ecfg.dflash2_path = argv[++i]; }
         else if (strcmp(a, "--mtp") == 0) { NEED_ARG(); ecfg.mtp_path = argv[++i]; }
+        else if (strcmp(a, "--vision") == 0) { NEED_ARG(); ecfg.vision_path = argv[++i]; }
+        else if (strcmp(a, "--image") == 0) {
+            NEED_ARG();
+            if (n_images >= Q4_VIS_MAX_IMAGES_PER_REQ) {
+                fprintf(stderr, "Too many --image flags (max %u)\n", Q4_VIS_MAX_IMAGES_PER_REQ);
+                return 2;
+            }
+            img_paths[n_images++] = argv[++i];
+        }
+        else if (strcmp(a, "--vision-backend") == 0) {
+            NEED_ARG();
+            if (!q4_vis_backend_from_str(argv[++i], &ecfg.vision_backend)) {
+                fprintf(stderr, "Invalid --vision-backend (use auto|gpu|cpu)\n"); return 2;
+            }
+        }
+        else if (strcmp(a, "--vision-min-pixels") == 0) {
+            NEED_ARG();
+            ecfg.vision_min_pixels = (uint32_t)strtoul(argv[++i], NULL, 10);
+            ecfg.vision_override_min_pixels = true;
+        }
+        else if (strcmp(a, "--vision-max-pixels") == 0) {
+            NEED_ARG();
+            ecfg.vision_max_pixels = (uint32_t)strtoul(argv[++i], NULL, 10);
+        }
+        else if (strcmp(a, "--vision-dump-emb") == 0) { NEED_ARG(); vis_dump_emb = argv[++i]; }
         else if (strcmp(a, "--expert-profile") == 0) { NEED_ARG(); ecfg.expert_profile_in = argv[++i]; }
         else if (strcmp(a, "--save-profile") == 0) { NEED_ARG(); ecfg.expert_profile_out = argv[++i]; }
         else if (strcmp(a, "--ram-budget-mb") == 0) { NEED_ARG(); ecfg.ram_budget_mb = (uint32_t)atoi(argv[++i]); }
@@ -502,12 +539,30 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--ref-c") == 0) { ecfg.dsp_ref_c_kernels = true; }
         else if (strcmp(a, "--nop-perturb") == 0) { ecfg.nop_perturb = true; }
         else if (strcmp(a, "--shortlist") == 0) { ecfg.lm_head_shortlist = true; }
+        else if (strcmp(a, "--shortlist-k") == 0) {
+            NEED_ARG();
+            const char *sv = argv[++i];
+            char *endp = NULL;
+            if (!sv[0] || sv[0] == '-') {
+                fprintf(stderr, "Invalid --shortlist-k (use %u..%u)\n",
+                        Q4_SHORTLIST_K_MIN, Q4_SHORTLIST_K_MAX);
+                return 2;
+            }
+            unsigned long sk = strtoul(sv, &endp, 10);
+            if (!endp || *endp != '\0' || sk < Q4_SHORTLIST_K_MIN || sk > Q4_SHORTLIST_K_MAX) {
+                fprintf(stderr, "Invalid --shortlist-k (use %u..%u)\n",
+                        Q4_SHORTLIST_K_MIN, Q4_SHORTLIST_K_MAX);
+                return 2;
+            }
+            ecfg.shortlist_k = (uint32_t)sk;
+        }
         else if (strcmp(a, "--no-shortlist") == 0) { ecfg.lm_head_shortlist = false; }
         else if (strcmp(a, "--tier2-mode") == 0 || strcmp(a, "--t2") == 0) {
             NEED_ARG();
             if (!q4_tier2_mode_from_str(argv[++i], &ecfg.tier2_mode)) {
                 fprintf(stderr, "Invalid --tier2-mode (use hybrid-cpu|dma40|trio|copy)\n"); return 2;
             }
+            ecfg.tier2_mode_explicit = true;
         }
         else if (strcmp(a, "--gpu-t2-share") == 0) {
             NEED_ARG();
@@ -573,6 +628,15 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Invalid --spec value (use off|mtp|dflash2|ngram|auto)\n"); return 2;
             }
         } else if (strcmp(a, "--ngram-first") == 0) { gp.ngram_first = true; }
+        else if (strcmp(a, "--hybrid-spec") == 0) { gp.hybrid_spec = true; }
+        else if (strcmp(a, "--sam-max-k") == 0) {
+            NEED_ARG();
+            unsigned long sk = strtoul(argv[++i], NULL, 10);
+            if (sk < 1ul || sk > Q4_SAM_MAX_DRAFT_K) {
+                fprintf(stderr, "Invalid --sam-max-k (use 1..%u)\n", Q4_SAM_MAX_DRAFT_K); return 2;
+            }
+            gp.sam_max_k = (uint32_t)sk;
+        }
         else if (strcmp(a, "--draft-n") == 0) { NEED_ARG(); gp.draft_n = atoi(argv[++i]); }
         else if (strcmp(a, "--mtp-window") == 0) { NEED_ARG(); gp.mtp_window = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (strcmp(a, "--temp") == 0) { NEED_ARG(); gp.sample.temperature = strtof(argv[++i], NULL); }
@@ -592,6 +656,35 @@ int main(int argc, char **argv) {
 
     if (mode_serve && !idle_power_explicit) {
         ecfg.idle_power_ms = 15000u; /* Tandem default in --serve (#72/#83); 0 in --bench */
+    }
+
+    /* #260: standalone --vision-dump-emb works without loading 14 GB .q4rm (0 MB extra RAM!) */
+    if (vis_dump_emb && !prompt && !prompt_file && !mode_serve && !mode_inter && !mode_bench) {
+        if (!ecfg.vision_path || n_images == 0u) {
+            fprintf(stderr, "[q4-npu] ERROR: --vision-dump-emb requires --vision <model.q4v> and --image <path>\n");
+            return 2;
+        }
+        q4_vis_encode_opts_t vopts;
+        q4_vis_encode_opts_default(&vopts);
+        vopts.backend = ecfg.vision_backend;
+        vopts.override_min_pixels = ecfg.vision_override_min_pixels;
+        if (ecfg.vision_override_min_pixels) vopts.min_pixels = ecfg.vision_min_pixels;
+        if (ecfg.vision_max_pixels > 0u)     vopts.max_pixels = ecfg.vision_max_pixels;
+        vopts.verbose = ecfg.verbose;
+        q4_vis_emb_t ve;
+        if (q4_vis_encode_file(ecfg.vision_path, img_paths[0], &vopts, &ve) != 0) {
+            fprintf(stderr, "[q4-npu] ERROR: vision encode failed for '%s'\n", img_paths[0]);
+            return 1;
+        }
+        int drc = q4_vis_save_q4ve(vis_dump_emb, &ve);
+        if (drc == 0) {
+            fprintf(stderr, "[q4-npu] vision: wrote %s ([%u, %u] grid=%ux%u backend=%s %.1f ms)\n",
+                    vis_dump_emb, ve.n_tokens, ve.out_dim, ve.grid_y, ve.grid_x, ve.backend_used, ve.encode_ms);
+        } else {
+            fprintf(stderr, "[q4-npu] ERROR: failed to write '%s'\n", vis_dump_emb);
+        }
+        q4_vis_emb_free(&ve);
+        return (drc == 0) ? 0 : 1;
     }
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
@@ -736,36 +829,107 @@ int main(int argc, char **argv) {
             q4_http_destroy(srv);
         }
     } else if (prompt) {
-        q4_chat_msg_t msgs[2];
-        size_t nm = 0;
-        if (sys_prompt && sys_prompt[0]) {
-            msgs[nm].role = "system"; msgs[nm].content = sys_prompt; msgs[nm].reasoning_content = NULL; nm++;
+        q4_vis_emb_t  vis_embs[Q4_VIS_MAX_IMAGES_PER_REQ];
+        q4_vis_span_t vis_spans[Q4_VIS_MAX_IMAGES_PER_REQ];
+        uint32_t      n_vis_ok = 0u;
+        memset(vis_embs, 0, sizeof(vis_embs));
+        memset(vis_spans, 0, sizeof(vis_spans));
+        bool vis_fail = false;
+        if (n_images > 0u) {
+            const char *vp = q4_engine_vision_path(eng);
+            if (!vp) {
+                fprintf(stderr, "[q4-npu] ERROR: --image requires --vision <model.q4v>\n");
+                vis_fail = true;
+            } else {
+                q4_vis_encode_opts_t vopts;
+                q4_engine_vision_opts(eng, &vopts);
+                for (uint32_t ii = 0u; ii < n_images; ii++) {
+                    if (q4_vis_encode_file(vp, img_paths[ii], &vopts, &vis_embs[ii]) != 0) {
+                        fprintf(stderr, "[q4-npu] ERROR: failed to encode image '%s'\n", img_paths[ii]);
+                        vis_fail = true; break;
+                    }
+                    vis_spans[ii].grid_t = vis_embs[ii].grid_t;
+                    vis_spans[ii].grid_y = vis_embs[ii].grid_y;
+                    vis_spans[ii].grid_x = vis_embs[ii].grid_x;
+                    vis_spans[ii].emb    = vis_embs[ii].data;
+                    n_vis_ok++;
+                }
+                if (!vis_fail && vis_dump_emb && n_vis_ok > 0u) {
+                    (void)q4_vis_save_q4ve(vis_dump_emb, &vis_embs[0]);
+                }
+            }
         }
-        msgs[nm].role = "user"; msgs[nm].content = prompt; msgs[nm].reasoning_content = NULL; nm++;
-
-        int32_t *pids = NULL;
-        int32_t np = q4_tok_apply_chat_template(
-            q4_engine_tokenizer(eng), msgs, nm, gp.think_effort, true, true, &pids);
-        if (np <= 0 || !pids) {
-            fprintf(stderr, "[q4-npu] ERROR: tokenization failed\n");
+        if (vis_fail) {
             rc = 1;
         } else {
-            cli_stream_ctx_t sc;
-            memset(&sc, 0, sizeof(sc));
-            sc.use_color = use_color;
-            q4_turn_timings_t tm;
-            q4_finish_reason_t pfr = q4_generate(eng, pids, (uint32_t)np, &gp, cli_tok_cb, &sc, NULL, NULL, &tm);
-            if (sc.last_kind == 1) fputs(use_color ? "\n</think>\033[0m" : "\n</think>", stdout);
-            fputc('\n', stdout);
-            print_timings_line(&tm, use_color);
-            if (pfr == Q4_FINISH_ERROR) {
-                fprintf(stderr, "[q4-npu] ERROR: generation failed (Q4_FINISH_ERROR)\n");
-                rc = 1;
+            q4_chat_msg_t msgs[2];
+            size_t nm = 0;
+            if (sys_prompt && sys_prompt[0]) {
+                msgs[nm].role = "system"; msgs[nm].content = sys_prompt; msgs[nm].reasoning_content = NULL; nm++;
             }
-            free(sc.acc_reason);
-            free(sc.acc_content);
-            free(pids);
+            msgs[nm].role = "user"; msgs[nm].content = prompt; msgs[nm].reasoning_content = NULL; nm++;
+
+            q4_tokenizer_t *tk = q4_engine_tokenizer(eng);
+            int32_t *pids = NULL;
+            int32_t np = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pids);
+            if (np > 0 && pids && n_vis_ok > 0u) {
+                /* Find exact user content start via LCP of two sentinel user prompts */
+                int32_t *pa = NULL, *pb = NULL;
+                msgs[nm - 1u].content = "A";
+                int32_t na = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pa);
+                msgs[nm - 1u].content = "B";
+                int32_t nb = q4_tok_apply_chat_template(tk, msgs, nm, gp.think_effort, true, true, &pb);
+                int32_t ins = 0;
+                while (ins < na && ins < nb && ins < np && pa[ins] == pb[ins] && pa[ins] == pids[ins]) ins++;
+                free(pa); free(pb);
+                size_t add_toks = 0u;
+                for (uint32_t ii = 0u; ii < n_vis_ok; ii++) add_toks += 2u + (size_t)vis_embs[ii].n_tokens;
+                int32_t *exp_ids = (int32_t *)malloc(((size_t)np + add_toks) * sizeof(int32_t));
+                if (!exp_ids) { free(pids); pids = NULL; np = -1; }
+                else {
+                    size_t w = 0u;
+                    memcpy(exp_ids, pids, (size_t)ins * sizeof(int32_t)); w += (size_t)ins;
+                    for (uint32_t ii = 0u; ii < n_vis_ok; ii++) {
+                        exp_ids[w++] = (int32_t)Q4_VIS_TOK_VISION_START;
+                        for (uint32_t m = 0u; m < vis_embs[ii].n_tokens; m++) {
+                            exp_ids[w++] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
+                        }
+                        exp_ids[w++] = (int32_t)Q4_VIS_TOK_VISION_END;
+                    }
+                    memcpy(exp_ids + w, pids + ins, (size_t)(np - ins) * sizeof(int32_t));
+                    w += (size_t)(np - ins);
+                    free(pids);
+                    pids = exp_ids;
+                    np = (int32_t)w;
+                }
+            }
+            if (np <= 0 || !pids) {
+                fprintf(stderr, "[q4-npu] ERROR: tokenization failed\n");
+                rc = 1;
+            } else {
+                q4_gen_params_t run_gp = gp;
+                if (n_vis_ok > 0u) {
+                    run_gp.vis_spans   = vis_spans;
+                    run_gp.n_vis_spans = n_vis_ok;
+                }
+                cli_stream_ctx_t sc;
+                memset(&sc, 0, sizeof(sc));
+                sc.use_color = use_color;
+                q4_turn_timings_t tm;
+                q4_finish_reason_t pfr = q4_generate(eng, pids, (uint32_t)np, &run_gp, cli_tok_cb, &sc, NULL, NULL, &tm);
+                if (sc.last_kind == 1) fputs(use_color ? "\n</think>\033[0m" : "\n</think>", stdout);
+                fputc('\n', stdout);
+                print_timings_line(&tm, use_color);
+                if (pfr == Q4_FINISH_ERROR) {
+                    fprintf(stderr, "[q4-npu] ERROR: generation failed (Q4_FINISH_ERROR)\n");
+                    rc = 1;
+                }
+                free(sc.acc_reason);
+                free(sc.acc_content);
+                free(pids);
+            }
         }
+        for (uint32_t ii = 0u; ii < n_vis_ok; ii++) q4_vis_emb_free(&vis_embs[ii]);
     } else if (mode_inter) {
         rc = run_interactive(eng, &gp, sys_prompt, ecfg.idle_power_ms, use_color);
     } else {
