@@ -620,3 +620,20 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
   - `/data/local/tmp/q4/libq4_dsp_skel.so` ← `dsp/build/arm14_silu_rocket.so` (`20d443583c258c24cd2923ad1aea67e6d3cda657dc9d7957e47989c2ee5d786f`, `0 DT_NEEDED`)
   - `/data/local/tmp/q4/q4-npu` ← `src/build/q4-npu-v37` (`acdb1fe0726c1a0b0d392cee615ae2e588ae77aaebf4b52df4c9ba5dcbcfa3eb`, exact 4 `NEEDED`)
   - Offline Quant v4 (`hw_quant/v4/`): clean-room `FITQ SyAv` (`t2/t2p5/t3/t4`) + `FWHT-{64,128,512}` spec (`SPEC_FITQ_V4.md`, mapping `V4_fitq_ram95g = 9.496 GiB` total `dma_buf`, `0%` UFS expert misses), `fitq_ref.h`, `fitq_syav_codecs.py`, and `colab_v4_fitq_pilot.py` verified at `max_u8_diff=0` across `65,536` weights (awaiting GPU runtime capacity for the real-tensor `L00/L15/L24/L36` Rule #1 gate).
+
+
+### 15.2 `arm15_quant_rocket.so` Live Progression (Pure HVX FWHT-64 XOR Signs + `G=512` `vshuff(-2)` Packer + `G=64` Quantizer, `2,112 MHz` Stock)
+- **Binary:** `dsp/build/arm15_quant_rocket.so` (`53f5aa4f7aec98af17b831179ff3217ed65f171763482ed904de966ce81ec706`, `452,352 B`, `0 DT_NEEDED`, `0` inner spills, `59` HW loops across `dsp/asm/*.S`).
+- **Golden parity (`V3_bal_11g`, `tok1=760`):** `RC=0`, **`cos = 0.9999411`** vs `href_v3_bal11g_tok1` (`max = 0.15311` — tighter than `arm14`'s `0.9999398 / 0.19448`), `cos = 0.9948603` vs BF16 oracle, **`top1 = 2614`**, **`top5_match = 5/5`**, `nan = 0`, `inf = 0`, **`rollback_exact = true`**, **`rollback_max_abs_diff = 0`**. `G=512` `vshuff(-2)` packer also verified `MISM=0` on `hexagon-sim --mv81`.
+- **Promoted on device (`31.0→33.0°C` batt, `51.9–54.6°C` SoC, `9.5G dma40`, `tokenizer.q4t`, `0` fallbacks):**
+
+| Workload / Pack | Mode | `arm14` `write` (`zm`) | **`arm15` `read` / `write` (`zm`)** | `tok/s/GHz` (`w / zm`) | Spec (`AL`) | Hit % | `hc` / `moe` (ms) | `total` (ms) |
+|---|---|---:|---|---:|---|---:|---:|---:|
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `off` | `9.8` (`11.8`) | `10.2` / `8.9` (`11.9`) | `4.21 / 5.63` | `off (1.00)` | **`90.9%`** | `974 / 3,670` | `10,726` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `mtp d=1 sl` | `10.4` (`13.8`) | `9.6` / **`10.7`** (`15.0`) | `5.07 / 7.10` | **`97% (1.94)`** | `83.7%` | `917 / 3,347` | `9,601` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | **`mtp d=3 sl`** | `10.6` (`15.2`) | `9.8` / **`11.4`** (**`16.0`**) | **`5.40 / 7.58`** | `87% (3.37)` | `80.8%` | **`864 / 3,164`** | **`9,286`** |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `df2 d=4 sl` | `8.6` (`14.9`) | **`10.3`** / **`9.8`** (**`16.2`**) | `4.64 / 7.67` | **`88% (4.27)`** | `82.0%` | `870 / `**`3,075`** | `10,067` |
+| C11 palindrome `39+64` (`V3_bal_11g`) | **`mtp d=3 sl`** | `10.1` (`15.2`) | `9.7` / **`11.3`** (**`15.9`**) | **`5.35 / 7.53`** | `85% (3.37)` | `83.1%` | `860 / 3,249` | `9,344` |
+| C11 palindrome `39+64` (`V3_iq_13g` ★★) | **`mtp d=3 sl`** | `8.4` (`16.5`) | `9.6` / **`9.8`** (**`16.9`**) | `4.64 / `**`8.00`** | `87% (3.37)` | `74.7%` | **`854`** / `3,469` | `10,265` |
+| C11 palindrome `39+64` (`V3_max_17g` ★★★) | `mtp d=3 sl` | `—` | `9.0` / **`6.8`** (**`14.6`**) | `3.22 / 6.91` | `70% (2.91)` | `65.3%` | `916 / 4,415` | `13,374` |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | `off LM=0` | `9.5` (`12.5`) | **`9.8`** / **`9.5`** (`12.4`) | `4.50 / 5.87` | `off` | `82.8%` | `3,949 / `**`20,998`** | **`41,248`** |

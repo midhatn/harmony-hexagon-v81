@@ -20,6 +20,128 @@
 #include <math.h>
 
 #ifdef __hexagon__
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+
+static inline HVX_Vector q4m_f2v(float x) {
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    return Q6_V_vsplat_R((int32_t)v.u);
+}
+static inline HVX_Vector q4m_vfadd(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+}
+static inline HVX_Vector q4m_vfmul(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+}
+static inline float q4m_hmax_f32(HVX_Vector v) {
+    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 64));
+    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 32));
+    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 16));
+    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 8));
+    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 4));
+    float tmp[32] __attribute__((aligned(128)));
+    *(HVX_Vector *)tmp = v;
+    return tmp[0];
+}
+static inline HVX_Vector q4m_quant_1vec_w(HVX_Vector x, HVX_Vector vinv,
+                                          HVX_Vector vlo, HVX_Vector vhi,
+                                          HVX_Vector vmag, HVX_Vector vmag_i) {
+    HVX_Vector v = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(q4m_vfmul(x, vinv), vlo), vhi);
+    return Q6_Vw_vsub_VwVw(q4m_vfadd(v, vmag), vmag_i);
+}
+static inline HVX_Vector q4m_pack4_f32_s8(const HVX_UVector *vx, HVX_Vector vinv) {
+    const HVX_Vector vhi    = q4m_f2v(127.0f);
+    const HVX_Vector vlo    = q4m_f2v(-127.0f);
+    const HVX_Vector vmag   = q4m_f2v(12582912.0f);
+    const HVX_Vector vmag_i = Q6_V_vsplat_R(0x4B400000);
+    HVX_Vector w0 = q4m_quant_1vec_w(vx[0], vinv, vlo, vhi, vmag, vmag_i);
+    HVX_Vector w1 = q4m_quant_1vec_w(vx[1], vinv, vlo, vhi, vmag, vmag_i);
+    HVX_Vector w2 = q4m_quant_1vec_w(vx[2], vinv, vlo, vhi, vmag, vmag_i);
+    HVX_Vector w3 = q4m_quant_1vec_w(vx[3], vinv, vlo, vhi, vmag, vmag_i);
+    return Q6_Vb_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(w3, w2), Q6_Vh_vpack_VwVw_sat(w1, w0));
+}
+
+/* Arm 15: Pure HVX symmetric G=512 int8 quantizer + single-insn vshuff(-2) TRELLIS32 packer.
+ * Verified MISM=0 against reference layout on hexagon-sim --mv81. */
+static void q4_hvx_quant_q8_g512_pack(const float *x, uint32_t k, uint32_t *x_pack_out, float *d_out) {
+    const uint32_t ng = k >> 9;
+    const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
+    for (uint32_t g = 0u; g < ng; g++) {
+        const HVX_UVector *vx = (const HVX_UVector *)(x + (size_t)g * 512u);
+        HVX_Vector m0 = Q6_V_vand_VV(vx[0], vabs);
+        HVX_Vector m1 = Q6_V_vand_VV(vx[1], vabs);
+        HVX_Vector m2 = Q6_V_vand_VV(vx[2], vabs);
+        HVX_Vector m3 = Q6_V_vand_VV(vx[3], vabs);
+        for (uint32_t i = 4u; i < 16u; i += 4u) {
+            m0 = Q6_Vsf_vmax_VsfVsf(m0, Q6_V_vand_VV(vx[i + 0u], vabs));
+            m1 = Q6_Vsf_vmax_VsfVsf(m1, Q6_V_vand_VV(vx[i + 1u], vabs));
+            m2 = Q6_Vsf_vmax_VsfVsf(m2, Q6_V_vand_VV(vx[i + 2u], vabs));
+            m3 = Q6_Vsf_vmax_VsfVsf(m3, Q6_V_vand_VV(vx[i + 3u], vabs));
+        }
+        float amax = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmax_VsfVsf(m0, m1),
+                                                     Q6_Vsf_vmax_VsfVsf(m2, m3)));
+        float d   = amax / 127.0f;
+        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        d_out[g]  = d;
+        HVX_Vector vinv = q4m_f2v(inv);
+        HVX_Vector q0 = q4m_pack4_f32_s8(vx + 0u,  vinv);
+        HVX_Vector q1 = q4m_pack4_f32_s8(vx + 4u,  vinv);
+        HVX_Vector q2 = q4m_pack4_f32_s8(vx + 8u,  vinv);
+        HVX_Vector q3 = q4m_pack4_f32_s8(vx + 12u, vinv);
+        HVX_VectorPair s0 = Q6_W_vshuff_VVR(q1, q0, -2);
+        HVX_VectorPair s1 = Q6_W_vshuff_VVR(q3, q2, -2);
+        HVX_UVector *vd = (HVX_UVector *)(x_pack_out + (size_t)g * 128u);
+        vd[0] = Q6_V_lo_W(s0);
+        vd[1] = Q6_V_hi_W(s0);
+        vd[2] = Q6_V_lo_W(s1);
+        vd[3] = Q6_V_hi_W(s1);
+    }
+}
+
+/* Arm 15: Pure HVX symmetric G=64 int8 quantizer + vrmpy row-sum (2 groups = 128B per iter). */
+static void q4_hvx_quant_q8_g64(const float *x, uint32_t k, int8_t *q_out,
+                                float *d_out, int32_t *sum_out) {
+    const uint32_t ng = k >> 6;
+    const HVX_Vector vabs   = Q6_V_vsplat_R(0x7FFFFFFF);
+    const HVX_Vector vhi    = q4m_f2v(127.0f);
+    const HVX_Vector vlo    = q4m_f2v(-127.0f);
+    const HVX_Vector vmag   = q4m_f2v(12582912.0f);
+    const HVX_Vector vmag_i = Q6_V_vsplat_R(0x4B400000);
+    const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
+    uint32_t g = 0u;
+    for (; g + 1u < ng; g += 2u) {
+        const HVX_UVector *vx = (const HVX_UVector *)(x + (size_t)g * 64u);
+        HVX_Vector x0 = vx[0], x1 = vx[1], x2 = vx[2], x3 = vx[3];
+        float a0 = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_V_vand_VV(x0, vabs), Q6_V_vand_VV(x1, vabs)));
+        float a1 = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_V_vand_VV(x2, vabs), Q6_V_vand_VV(x3, vabs)));
+        float d0 = a0 / 127.0f, d1 = a1 / 127.0f;
+        HVX_Vector inv0 = q4m_f2v((d0 > 0.0f) ? (1.0f / d0) : 0.0f);
+        HVX_Vector inv1 = q4m_f2v((d1 > 0.0f) ? (1.0f / d1) : 0.0f);
+        d_out[g] = d0; d_out[g + 1u] = d1;
+        HVX_Vector w0 = q4m_quant_1vec_w(x0, inv0, vlo, vhi, vmag, vmag_i);
+        HVX_Vector w1 = q4m_quant_1vec_w(x1, inv0, vlo, vhi, vmag, vmag_i);
+        HVX_Vector w2 = q4m_quant_1vec_w(x2, inv1, vlo, vhi, vmag, vmag_i);
+        HVX_Vector w3 = q4m_quant_1vec_w(x3, inv1, vlo, vhi, vmag, vmag_i);
+        HVX_Vector q  = Q6_Vb_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(w3, w2),
+                                             Q6_Vh_vpack_VwVw_sat(w1, w0));
+        *(HVX_UVector *)(q_out + (size_t)g * 64u) = q;
+        HVX_Vector s = Q6_Vw_vrmpy_VbVb(q, vones);
+        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 32));
+        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 16));
+        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 8));
+        s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 4));
+        int32_t st[32] __attribute__((aligned(128)));
+        *(HVX_Vector *)st = s;
+        sum_out[g]      = st[0];
+        sum_out[g + 1u] = st[16];
+    }
+    if (g < ng) {
+        q4_quantize_q8_g64_ref(x + (size_t)g * 64u, 64u, q_out + (size_t)g * 64u,
+                               d_out + g, sum_out + g);
+    }
+}
+
 static inline float q4_exp2_neg_i32(int32_t bias) {
     if (bias == 0) return 1.0f;
     int32_t e = 127 - bias;
@@ -82,30 +204,42 @@ static inline void q4_note_scalar_fallback(q4_engine_ctx_t *ctx, uint8_t layout_
 
 /* Fast 128B-aligned HVX FWHT-64 (supports canonical/SplitMix64 Rademacher & Rudin-Shapiro signs). */
 static void q4_fwht64_apply_hvx(float *x, uint32_t k_cols, uint32_t tflags, uint32_t fwht_seed) {
+    static uint32_t rs_mask[64] __attribute__((aligned(128)));
+    static uint32_t cn_mask[64] __attribute__((aligned(128)));
+    static int masks_ready = 0;
+    if (__builtin_expect(__atomic_load_n(&masks_ready, __ATOMIC_ACQUIRE) == 0, 0)) {
+        for (uint32_t i = 0u; i < 64u; i++) {
+            rs_mask[i] = (__builtin_popcount(i & (i >> 1)) & 1) ? 0x80000000u : 0u;
+            cn_mask[i] = ((Q4_FWHT_SIGN_LO >> i) & 1ULL)        ? 0x80000000u : 0u;
+        }
+        __atomic_store_n(&masks_ready, 1, __ATOMIC_RELEASE);
+    }
+    int has_mask = 0;
+    HVX_Vector m0 = Q6_V_vzero(), m1 = Q6_V_vzero();
     if (tflags & Q4_TFLAG_FWHT_RUDIN_SHAPIRO) {
-        float sg[64];
-        for (uint32_t i = 0u; i < 64u; i++) {
-            sg[i] = (__builtin_popcount(i & (i >> 1)) & 1) ? -1.0f : 1.0f;
-        }
-        for (uint32_t off = 0u; off < k_cols; off += 64u) {
-            for (uint32_t i = 0u; i < 64u; i++) x[off + i] *= sg[i];
-        }
+        m0 = *(const HVX_Vector *)(rs_mask + 0u);
+        m1 = *(const HVX_Vector *)(rs_mask + 32u);
+        has_mask = 1;
     } else if ((tflags & Q4_TFLAG_FWHT_SIGNS) && fwht_seed == Q4_FWHT_SEED_CANONICAL) {
-        float sg[64];
-        for (uint32_t i = 0u; i < 64u; i++) {
-            sg[i] = ((Q4_FWHT_SIGN_LO >> i) & 1ULL) ? -1.0f : 1.0f;
-        }
-        for (uint32_t off = 0u; off < k_cols; off += 64u) {
-            for (uint32_t i = 0u; i < 64u; i++) x[off + i] *= sg[i];
-        }
+        m0 = *(const HVX_Vector *)(cn_mask + 0u);
+        m1 = *(const HVX_Vector *)(cn_mask + 32u);
+        has_mask = 1;
     } else if ((tflags & Q4_TFLAG_FWHT_SIGNS) && fwht_seed != 0u) {
-        float sg[64];
+        uint32_t sm[64] __attribute__((aligned(128)));
         uint64_t st = (uint64_t)fwht_seed;
         for (uint32_t i = 0u; i < 64u; i++) {
-            sg[i] = (q4_sm64_next(&st) & 1ULL) ? -1.0f : 1.0f;
+            sm[i] = (q4_sm64_next(&st) & 1ULL) ? 0x80000000u : 0u;
         }
-        for (uint32_t off = 0u; off < k_cols; off += 64u) {
-            for (uint32_t i = 0u; i < 64u; i++) x[off + i] *= sg[i];
+        m0 = *(const HVX_Vector *)(sm + 0u);
+        m1 = *(const HVX_Vector *)(sm + 32u);
+        has_mask = 1;
+    }
+    if (has_mask) {
+        HVX_Vector *vx = (HVX_Vector *)x;
+        const uint32_t nblk = k_cols >> 6;
+        for (uint32_t b = 0u; b < nblk; b++) {
+            vx[2u * b + 0u] = Q6_V_vxor_VV(vx[2u * b + 0u], m0);
+            vx[2u * b + 1u] = Q6_V_vxor_VV(vx[2u * b + 1u], m1);
         }
     }
     q4_hvx_fwht64_f32_v81(x, k_cols >> 6);
@@ -1826,9 +1960,15 @@ static void q4_act_quant_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t g1  = (g0 + gpw < j->total_groups) ? (g0 + gpw) : j->total_groups;
     const uint32_t ng  = g1 - g0;
     if (j->is_g64) {
+#ifdef __hexagon__
+        q4_hvx_quant_q8_g64(j->x + (size_t)g0 * 64u, ng * 64u,
+                            j->q_out + (size_t)g0 * 64u,
+                            j->d_out + g0, j->sum_out + g0);
+#else
         q4_quantize_q8_g64_ref(j->x + (size_t)g0 * 64u, ng * 64u,
                                j->q_out + (size_t)g0 * 64u,
                                j->d_out + g0, j->sum_out + g0);
+#endif
     } else {
         q4_quantize_q8_g32_ref(j->x + (size_t)g0 * 32u, ng * 32u,
                                j->q_out + (size_t)g0 * 32u,
@@ -1850,8 +1990,13 @@ static void q4_act_quant_fnt_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (g0 >= j->total_g512) return;
     const uint32_t g1  = (g0 + gpw < j->total_g512) ? (g0 + gpw) : j->total_g512;
     const uint32_t ng  = g1 - g0;
+#ifdef __hexagon__
+    q4_hvx_quant_q8_g512_pack(j->x + (size_t)g0 * 512u, ng * 512u,
+                              j->x_pack_out + (size_t)g0 * 128u, j->d_out + g0);
+#else
     q4_quantize_q8_g512_pack(j->x + (size_t)g0 * 512u, ng * 512u,
                              j->x_pack_out + (size_t)g0 * 128u, j->d_out + g0);
+#endif
 }
 /* Arm 4: Persistent single-dispatch double-buffered VTCM uDMA stream job.
  * Enters q4_pool_dispatch ONCE per matmul! wid==0 (FastRPC thread holding HVX+uDMA lock)
@@ -1997,8 +2142,13 @@ static void q4_linear_dispatch(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t lay
                 qj.is_g64       = 1;
                 q4_pool_dispatch(ctx->sess, q4_act_quant_worker, &qj);
             } else {
+#ifdef __hexagon__
+                q4_hvx_quant_q8_g64(x_blk, bk * col_count,
+                                    ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
+#else
                 q4_quantize_q8_g64_ref(x_blk, bk * col_count,
                                        ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
+#endif
             }
             xq   = ctx->act_q8_buf;
             xd   = ctx->act_d_buf;
@@ -2006,11 +2156,15 @@ static void q4_linear_dispatch(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t lay
         } else if (want_fnt) {
             const uint32_t ng512_tot = bk * (col_count >> 9);
             uint32_t *xp_buf = (uint32_t *)ctx->act_q8_buf;
-            if (ng512_tot >= 2u && q4_session_n_workers(ctx->sess) > 1u) {
+            if (ng512_tot >= 8u && q4_session_n_workers(ctx->sess) > 1u) {
                 q4_act_quant_fnt_job_t qj = { x_blk, xp_buf, ctx->act_d_buf, ng512_tot };
                 q4_pool_dispatch(ctx->sess, q4_act_quant_fnt_worker, &qj);
             } else {
+#ifdef __hexagon__
+                q4_hvx_quant_q8_g512_pack(x_blk, bk * col_count, xp_buf, ctx->act_d_buf);
+#else
                 q4_quantize_q8_g512_pack(x_blk, bk * col_count, xp_buf, ctx->act_d_buf);
+#endif
             }
             xq     = ctx->act_q8_buf;
             xd     = ctx->act_d_buf;
@@ -3367,16 +3521,20 @@ void q4_prepare_act_t32_g64(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
     const uint32_t ng_tot = batch_k * (K >> 6);
     (void)ng_tot;
 #ifdef __hexagon__
-    if (ng_tot >= 32u && q4_session_n_workers(ctx->sess) > 1u) {
+    if (ng_tot >= 64u && q4_session_n_workers(ctx->sess) > 1u) {
         q4_act_quant_job_t qj = { x_use, ctx->act_q8_buf, ctx->act_d_buf,
                                   ctx->act_sum_buf, ng_tot, 1 };
         q4_pool_dispatch(ctx->sess, q4_act_quant_worker, &qj);
-    } else
-#endif
+    } else {
+        q4_hvx_quant_q8_g64(x_use, batch_k * K,
+                            ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
+    }
+#else
     {
         q4_quantize_q8_g64_ref(x_use, batch_k * K,
                                ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
     }
+#endif
     if (owned) free(rot);
 
     const int8_t  *xq = ctx->act_q8_buf;
@@ -3454,11 +3612,14 @@ void q4_prepare_act_fnti8_g512(q4_engine_ctx_t *ctx, const float *X, uint32_t ba
     if (ng512_tot >= 8u && q4_session_n_workers(ctx->sess) > 1u) {
         q4_act_quant_fnt_job_t qj = { x_use, xp_out, xd_out, ng512_tot };
         q4_pool_dispatch(ctx->sess, q4_act_quant_fnt_worker, &qj);
-    } else
-#endif
+    } else {
+        q4_hvx_quant_q8_g512_pack(x_use, batch_k * k_cols, xp_out, xd_out);
+    }
+#else
     {
         q4_quantize_q8_g512_pack(x_use, batch_k * k_cols, xp_out, xd_out);
     }
+#endif
     if (owned) free(rot);
 }
 
