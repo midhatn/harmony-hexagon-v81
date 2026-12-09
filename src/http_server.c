@@ -1099,8 +1099,24 @@ static void *conn_thread(void *p) {
         send_http_resp(fd, 200, "OK", "text/html; charset=utf-8",
                        q4_web_index_html, q4_web_index_html_len);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-        const char *ok = "{\"status\":\"ok\"}";
-        send_http_resp(fd, 200, "OK", "application/json", ok, strlen(ok));
+        q4_turn_timings_t ht; bool busy = false;
+        q4_engine_get_live_timings(srv->eng, &ht, &busy);
+        q4_sys_info_t si; q4_read_sys_info(&si);
+        const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
+        q4_engram_ctx_t *eg = q4_engine_engram(srv->eng);
+        double ple_mb = 0.0;
+        if (eg) { q4_engram_stats_t egs; q4_engram_get_stats(eg, &egs); ple_mb = egs.cache_ram_mb; }
+        char hjson[512];
+        snprintf(hjson, sizeof(hjson),
+                 "{\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"%s\","
+                 "\"busy\":%s,\"vision\":%s,\"ple_cache_mb\":%.1f,"
+                 "\"vm_rss_mb\":%.1f,\"mem_avail_mb\":%.1f}",
+                 hw ? hw->backend : "cpu-ref",
+                 srv->model_copy[0] ? srv->model_copy : "qwen4-35b-a3b",
+                 busy ? "true" : "false",
+                 q4_engine_vision_path(srv->eng) ? "true" : "false",
+                 ple_mb, si.vm_rss_mb, si.mem_avail_mb);
+        send_http_resp(fd, 200, "OK", "application/json", hjson, strlen(hjson));
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
         char mjson[512];
         snprintf(mjson, sizeof(mjson),

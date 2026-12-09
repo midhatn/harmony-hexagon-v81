@@ -195,6 +195,12 @@ typedef enum q4_region_kind_e {
 #define Q4_STEP_FLAG_MROPE_3D          (1u << 19)/* Vision Phase-2: pos_3d_vaddr (@80) holds int32_t[batch_k, 3] (t,h,w) triples
                                                   * (with mrope_mode@52 = 1) for interleaved M-RoPE [11,11,10] (axis = pair % 3,
                                                   * rotary_dim=64, theta=1e7) on all QSA layers and MTP blk.40. */
+#define Q4_STEP_FLAG_RESIDUAL_IN       (1u << 20)/* Layer-major whole-prompt prefill (v3.7/arm13): when used with LAYER_RANGE
+                                                  * and start_layer > 0, embd_in_vaddr (@72) holds float[batch_k, 8192] FP32
+                                                  * 4-stream residual state loaded verbatim into ctx->buf_R before start_layer. */
+#define Q4_STEP_FLAG_RESIDUAL_OUT      (1u << 21)/* Layer-major whole-prompt prefill (v3.7/arm13): when used with LAYER_RANGE
+                                                  * and end_layer < n_layers, store ctx->buf_R float[batch_k, 8192] FP32
+                                                  * verbatim to hidden_out_vaddr (@96) upon completing end_layer - 1. */
 
 /* Heterogeneous offload bitmask (q4_cmd_t.accel_mask) */
 #define Q4_ACCEL_NPU_DEFAULT           (1u << 0)

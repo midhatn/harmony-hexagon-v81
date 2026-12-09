@@ -3558,6 +3558,320 @@ static void test_vision_phase2(void) {
     unlink(pf32); unlink(pf16); unlink(pq8); unlink(pe);
 }
 
+/* ---- #281 q4-npu v3.6 P0 Lossless Speed Sprint & Production Hardening ---- */
+static void test_v36_p0_sprint(void) {
+    /* 1. Defaults: bounded 64 MiB PLE row cache & prefill cold-admission ON */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        CHECK(ecfg.engram_cache_mb == 64u && ecfg.prefill_cold_admit == true,
+              "#281 defaults: engram_cache_mb=64 and prefill_cold_admit=true");
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        CHECK(gp.loop_guard == 0u, "#281 default loop_guard=0 (off)");
+    }
+
+    /* 2. H=8 multiplicative decayed-frequency eviction, rescale safety & K>=32 prefill cold-admission */
+    const char *mp = "/tmp/q4_test_v36_ecache.q4rm";
+    unlink(mp);
+    {
+        const uint32_t n_layers = 2u, n_exp = 16u, n_tot = n_layers * n_exp, stride = 4096u;
+        FILE *f = fopen(mp, "wb");
+        CHECK(f != NULL, "#281 create synthetic expert blob");
+        if (f) {
+            uint8_t page[4096];
+            for (uint32_t k = 0; k < n_tot; k++) {
+                memset(page, (int)(0x20u + k), sizeof(page));
+                fwrite(page, 1u, sizeof(page), f);
+            }
+            fclose(f);
+        }
+        q4_expert_loc_t locs[32];
+        for (uint32_t k = 0; k < n_tot; k++) {
+            locs[k].file_offset  = (uint64_t)k * stride;
+            locs[k].byte_size    = stride;
+            locs[k].aligned_size = stride;
+        }
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 3u * stride) == 0 &&
+              posix_memalign(&t2_mem, 4096u, 1u * stride) == 0,
+              "#281 alloc 3-slot T1 + 1-slot T2 buffers");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_mem, 0x100000ULL, -1, 0u, 3u * stride };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_mem, 0ULL, -1, 100u, 1u * stride };
+        q4_expert_cache_t *ec = q4_ecache_create(mp, n_layers, n_exp, locs, stride, &c1, 1u, 2, NULL);
+        CHECK(ec != NULL && q4_ecache_attach_tier2(ec, &c2, 1u) == 1u,
+              "#281 ecache created (T1=3, T2=1)");
+        if (ec) {
+            /* 2a. Half-life H=8: 8 passes double cur_freq_weight */
+            CHECK(fabs(q4_ecache_get_decay_weight(ec) - 1.0) < 1e-12,
+                  "#281 initial decay weight == 1.0");
+            for (int p = 0; p < 8; p++) q4_ecache_advance_pass(ec);
+            CHECK(fabs(q4_ecache_get_decay_weight(ec) - 2.0) < 1e-5,
+                  "#281 H=8: 8 passes multiply decay weight by 2.0");
+
+            /* 2b. Warm decode core {0, 1, 2} then boost {0, 1} after another H=8 doubling */
+            uint16_t init3[3] = { 0u, 1u, 2u };
+            q4_expert_dispatch_entry_t ent[3];
+            CHECK(q4_ecache_prepare_layer(ec, 0u, init3, 3u, ent) == 0 &&
+                  q4_ecache_wait_layer(ec, ent, 3u) == 0,
+                  "#281 load initial decode experts {0,1,2}");
+            q4_ecache_release_layer(ec, ent, 3u);
+            for (int p = 0; p < 8; p++) q4_ecache_advance_pass(ec);
+            uint16_t hot2[2] = { 0u, 1u };
+            CHECK(q4_ecache_prepare_layer(ec, 0u, hot2, 2u, ent) == 2,
+                  "#281 boost hot decode experts {0,1} (2/2 T1 hit)");
+            q4_ecache_release_layer(ec, ent, 2u);
+
+            /* 2c. Wide prefill (batch_k=32) loads unseen 3 -> evicts lowest-score 2 (demotes 2 to T2) */
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 3u;
+            mb.dsp_req_seq = 1ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#281 serve prefill K=32 miss eid=3");
+            q4_expert_cache_stats_t st1; q4_ecache_get_stats(ec, &st1);
+            CHECK(st1.prefill_cold_admits == 1ULL && st1.t2_demotions == 1ULL,
+                  "#281 K=32 eid=3 cold-admitted at tail; decode eid=2 demoted to T2");
+
+            /* 2d. Second wide prefill miss eid=4 recycles cold eid=3 (zero T2 eviction, keeps {0,1} in T1!) */
+            mb.entries[0].expert_id = 4u;
+            mb.dsp_req_seq = 2ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#281 serve prefill K=32 miss eid=4");
+            q4_expert_cache_stats_t st2; q4_ecache_get_stats(ec, &st2);
+            CHECK(st2.prefill_cold_admits == 2ULL && st2.t2_demotions == 1ULL,
+                  "#281 K=32 eid=4 recycles transient eid=3 without polluting T2");
+            CHECK(q4_ecache_prepare_layer(ec, 0u, hot2, 2u, ent) == 2,
+                  "#281 hot decode core {0,1} stays 100% resident in T1 across K=32 sweep");
+            q4_ecache_release_layer(ec, ent, 2u);
+
+            /* 2e. Confirm decode eid=2 remained warm in T2 (0 extra UFS miss on recall!) */
+            uint64_t ufs_pre = st2.total_misses;
+            uint16_t e2[1] = { 2u };
+            CHECK(q4_ecache_prepare_layer(ec, 0u, e2, 1u, ent) == 0 &&
+                  q4_ecache_wait_layer(ec, ent, 1u) == 0,
+                  "#281 recall demoted decode eid=2");
+            q4_ecache_release_layer(ec, ent, 1u);
+            q4_expert_cache_stats_t st3; q4_ecache_get_stats(ec, &st3);
+            CHECK(st3.t2_hits == st2.t2_hits + 1ULL && st3.total_misses == ufs_pre,
+                  "#281 demoted decode eid=2 stayed warm in T2 (promoted w/ 0 UFS reads)");
+
+            /* 2f. Disabling prefill_cold_admit suppresses cold-admission counter */
+            q4_ecache_set_prefill_cold_admit(ec, false);
+            mb.entries[0].expert_id = 5u;
+            mb.dsp_req_seq = 3ULL;
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#281 serve K=32 miss with cold-admit off");
+            q4_expert_cache_stats_t st4; q4_ecache_get_stats(ec, &st4);
+            CHECK(st4.prefill_cold_admits == st2.prefill_cold_admits,
+                  "#281 --prefill-cold-admit 0 disables tail cold-admission");
+
+            /* 2g. Periodic 1e30 rescale stability across 1200 passes (2^150 ~= 1.4e45) */
+            for (int p = 0; p < 1200; p++) q4_ecache_advance_pass(ec);
+            double wr = q4_ecache_get_decay_weight(ec);
+            CHECK(isfinite(wr) && wr > 0.0 && wr <= 1e30,
+                  "#281 decay weight rescales cleanly without overflow past 1e30");
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
+    /* 3. O_DIRECT 4 KiB mid-file byte-verification self-test */
+    {
+        int od_rc = q4_engram_verify_odirect_file(mp);
+        CHECK(od_rc == 0 || od_rc == 1,
+              "#281 q4_engram_verify_odirect_file returns verified(1) or buffered-fallback(0)");
+        CHECK(q4_engram_verify_odirect_file("/tmp/q4_nonexistent_v36_selftest.bin") == -1,
+              "#281 q4_engram_verify_odirect_file returns -1 on missing file");
+    }
+    unlink(mp);
+
+    /* 4. PLE row cache bounded eviction + exactness beyond 1 MiB capacity */
+    {
+        const char *ep = "/tmp/q4_test_v36_ple_evict.q4e";
+        unlink(ep);
+        const uint32_t nrows = 2400u;
+        q4_engram_header_t h;
+        memset(&h, 0, sizeof(h));
+        h.magic            = Q4_MAGIC_ENGRAM;
+        h.version          = Q4_FORMAT_VERSION;
+        h.header_bytes     = sizeof(h);
+        h.qtype            = Q4_QT_BF16;
+        h.data_offset      = 4096u;
+        h.row_dim          = Q4_PLE_ROW_DIM;
+        h.row_bytes        = Q4_PLE_ROW_DIM * 2u;
+        h.n_rows_active    = nrows;
+        h.n_rows_padded    = nrows;
+        h.total_file_bytes = 4096u + (uint64_t)nrows * (uint64_t)h.row_bytes;
+        FILE *f = fopen(ep, "wb");
+        if (f) {
+            fwrite(&h, 1u, sizeof(h), f);
+            fseek(f, 4096L, SEEK_SET);
+            uint16_t row[Q4_PLE_ROW_DIM];
+            for (uint32_t r = 0; r < nrows; r++) {
+                float base = (float)(r + 1u) * 0.125f;
+                for (uint32_t d = 0; d < Q4_PLE_ROW_DIM; d++) {
+                    float v = base + (float)d * 0.0078125f;
+                    uint32_t u; memcpy(&u, &v, 4u);
+                    row[d] = (uint16_t)(u >> 16);
+                }
+                fwrite(row, 2u, Q4_PLE_ROW_DIM, f);
+            }
+            fclose(f);
+        }
+        q4_engram_ctx_t *ctx = q4_engram_open(ep, 2);
+        CHECK(ctx != NULL && q4_engram_set_cache_mb(ctx, 1u) == 0,
+              "#281 PLE open + bind 1 MiB LRU row cache");
+        if (ctx) {
+            q4_engram_stats_t s0; q4_engram_get_stats(ctx, &s0);
+            uint32_t sweep = (s0.cache_cap + 64u < nrows) ? (s0.cache_cap + 64u) : nrows;
+            uint64_t *rids = (uint64_t *)malloc((size_t)sweep * sizeof(uint64_t));
+            float *out_a = (float *)malloc((size_t)sweep * Q4_PLE_ROW_DIM * sizeof(float));
+            float out_r0[Q4_PLE_ROW_DIM], out_rlast[Q4_PLE_ROW_DIM];
+            for (uint32_t i = 0; i < sweep; i++) rids[i] = (uint64_t)i;
+            CHECK(q4_engram_read_rows_sync(ctx, rids, sweep, out_a, NULL) == 0,
+                  "#281 PLE sweep > cache_cap populates and evicts cleanly");
+            q4_engram_stats_t s1; q4_engram_get_stats(ctx, &s1);
+            uint64_t last_id = (uint64_t)(sweep - 1u), first_id = 0ULL;
+            CHECK(q4_engram_read_rows_sync(ctx, &last_id, 1u, out_rlast, NULL) == 0,
+                  "#281 PLE read most-recent row after eviction");
+            q4_engram_stats_t s2; q4_engram_get_stats(ctx, &s2);
+            CHECK(q4_engram_read_rows_sync(ctx, &first_id, 1u, out_r0, NULL) == 0,
+                  "#281 PLE reload oldest evicted row");
+            CHECK(s1.cache_entries <= s0.cache_cap && s2.cache_hits == s1.cache_hits + 1ULL &&
+                  memcmp(out_rlast, out_a + (size_t)last_id * Q4_PLE_ROW_DIM, sizeof(out_rlast)) == 0 &&
+                  memcmp(out_r0, out_a, sizeof(out_r0)) == 0,
+                  "#281 PLE LRU stays bounded, hits MRU row, and reloads evicted row bit-exact");
+            free(rids);
+            free(out_a);
+            q4_engram_close(ctx);
+        }
+        unlink(ep);
+    }
+
+    /* 5. Read-only GET /health JSON endpoint */
+    {
+        q4_engine_config_t cfg; q4_engine_config_default(&cfg);
+        cfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&cfg);
+        q4_http_config_t hcfg; memset(&hcfg, 0, sizeof(hcfg));
+        hcfg.host = "127.0.0.1"; hcfg.port = 0; hcfg.model_name = "qwen4-v36-test";
+        q4_http_server_t *srv = eng ? q4_http_start(eng, &hcfg) : NULL;
+        CHECK(srv != NULL, "#281 start HTTP server for GET /health");
+        if (srv) {
+            pthread_t th; pthread_create(&th, NULL, srv_thread_fn, srv);
+            char *resp = http_roundtrip(q4_http_port(srv), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(resp && strstr(resp, "200 OK") &&
+                  strstr(resp, "\"status\":\"ok\"") &&
+                  strstr(resp, "\"backend\":") &&
+                  strstr(resp, "\"model\":") &&
+                  strstr(resp, "\"busy\":") &&
+                  strstr(resp, "\"vision\":") &&
+                  strstr(resp, "\"ple_cache_mb\":") &&
+                  strstr(resp, "\"vm_rss_mb\":") &&
+                  strstr(resp, "\"mem_avail_mb\":"),
+                  "#281 GET /health returns 200 OK with full read-only JSON fields");
+            free(resp);
+            q4_http_stop(srv);
+            pthread_join(th, NULL);
+            q4_http_destroy(srv);
+        }
+        q4_engine_close(eng);
+    }
+
+    /* 6. --loop-guard trailing 4..32-token consecutive repetition detector */
+    {
+        int32_t seq[40];
+        for (int i = 0; i < 40; i++) seq[i] = i * 7 + 3;
+        CHECK(!q4_loop_guard_triggered(seq, 40u, 6u), "#281 loop-guard false on unique sequence");
+        const int32_t pat[5] = { 101, 202, 303, 404, 505 };
+        for (int r = 0; r < 6; r++) memcpy(seq + 4 + r * 5, pat, sizeof(pat));
+        CHECK(!q4_loop_guard_triggered(seq, 29u, 6u), "#281 loop-guard false on 5 repeats (min=6)");
+        CHECK(q4_loop_guard_triggered(seq, 34u, 6u), "#281 loop-guard triggers on 6x repeat of 5-tok span");
+        CHECK(!q4_loop_guard_triggered(seq, 34u, 0u) && !q4_loop_guard_triggered(seq, 34u, 1u),
+              "#281 loop-guard disabled when min_repeats < 2");
+        /* Short 3-token repeat is below the 4..32 window so must not trigger */
+        int32_t p3[24];
+        for (int i = 0; i < 24; i++) p3[i] = 10 + (i % 3);
+        CHECK(!q4_loop_guard_triggered(p3, 24u, 6u),
+              "#281 loop-guard wait: period 3 repeats (period 6 repeats 4x < 6)");
+    }
+
+    /* 7. #286: EC_MAX_CLASSES=16 min-waste adjacent merge + Zipf-ranked T2 sizing + c>=ci preload overflow */
+    {
+        const char *zm = "/tmp/q4_test_v286_zipf.q4rm";
+        const char *zp = "/tmp/q4_test_v286_zipf.q4p";
+        unlink(zm); unlink(zp);
+        /* 64 experts spanning 6 distinct 4KB-aligned sizes with 4 large 128 KiB Q8-like outliers.
+         * Cold experts (0..39) are 4..12 KiB; hot experts (40..59) are 40/48 KiB; outliers (60..63) are 128 KiB. */
+        q4_expert_loc_t locs[64];
+        uint64_t freqs[64];
+        uint64_t foff = 0ULL;
+        for (uint32_t i = 0; i < 64u; i++) {
+            uint32_t sz = (i < 16u) ? 4096u : (i < 28u) ? 8192u : (i < 40u) ? 12288u
+                        : (i < 50u) ? 40960u : (i < 60u) ? 49152u : 131072u;
+            locs[i].file_offset  = foff;
+            locs[i].byte_size    = sz;
+            locs[i].aligned_size = sz;
+            foff += sz;
+            freqs[i] = (i >= 40u && i < 60u) ? (10000ULL - i) : 1ULL;
+        }
+        FILE *f = fopen(zm, "wb");
+        if (f) {
+            uint8_t *zbuf = (uint8_t *)calloc(1u, (size_t)foff);
+            if (zbuf) {
+                for (uint32_t i = 0; i < 64u; i++) zbuf[locs[i].file_offset] = (uint8_t)(i + 1u);
+                fwrite(zbuf, 1u, (size_t)foff, f);
+                free(zbuf);
+            }
+            fclose(f);
+        }
+        q4_profile_header_t ph; memset(&ph, 0, sizeof(ph));
+        ph.magic = Q4_MAGIC_PROFILE; ph.version = Q4_FORMAT_VERSION;
+        ph.header_bytes = sizeof(ph); ph.n_layers = 1u; ph.n_experts = 64u;
+        FILE *pf = fopen(zp, "wb");
+        if (pf) { fwrite(&ph, sizeof(ph), 1u, pf); fwrite(freqs, sizeof(uint64_t), 64u, pf); fclose(pf); }
+
+        /* Total hot size for 40..59 = 10*40 KiB + 10*48 KiB = 880 KiB (old 4-class lumped 48 KiB -> 128 KiB = 1.28 MiB!).
+         * Give 512 KiB T1 + 800 KiB T2 so Zipf-sized 16-class holds ALL 20 hot experts (zero UFS miss!). */
+        size_t t1_sz = 512u * 1024u, t2_sz = 800u * 1024u;
+        void *t1_m = NULL, *t2_m = NULL;
+        CHECK(posix_memalign(&t1_m, 4096u, t1_sz) == 0 && posix_memalign(&t2_m, 4096u, t2_sz) == 0,
+              "#286 alloc heterogeneous T1/T2 buffers");
+        q4_rpc_chunk_desc_t c1 = { (uint8_t *)t1_m, 0x200000ULL, -1, 0u, t1_sz };
+        q4_rpc_chunk_desc_t c2 = { (uint8_t *)t2_m, 0x100000000ULL, -1, 100u, t2_sz };
+        q4_expert_cache_t *ec = q4_ecache_create(zm, 1u, 64u, locs, 0u, &c1, 1u, 2, NULL);
+        CHECK(ec != NULL && q4_ecache_load_profile(ec, zp, false, 0.70) == 0,
+              "#286 seed profile frequencies before attach_tier2");
+        if (ec) {
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            uint32_t t2n = q4_ecache_attach_tier2(ec, &c2, 1u);
+            int n_pre = q4_ecache_load_profile(ec, zp, true, 0.70);
+            CHECK(t2n > 0u && n_pre >= 20,
+                  "#286 attach Zipf-sized Tier-2 and preload with c>=ci overflow");
+            q4_expert_cache_stats_t sb; q4_ecache_get_stats(ec, &sb);
+            uint64_t miss_before = sb.total_misses;
+            bool all_ok = true;
+            for (uint32_t i = 0; i < 20u; i++) {
+                q4_miss_mailbox_t mb;
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+                mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = (uint16_t)(40u + i);
+                mb.dsp_req_seq = (uint64_t)(i + 1u);
+                if (q4_ecache_serve_mailbox(ec, &mb) != 0) { all_ok = false; break; }
+            }
+            q4_ecache_release_dma40_pins(ec);
+            CHECK(all_ok, "#286 fetch all 20 hot 40/48 KiB experts");
+            q4_expert_cache_stats_t sa; q4_ecache_get_stats(ec, &sa);
+            CHECK(sa.total_misses == miss_before && sa.t2_dma40_hits >= 10ULL &&
+                  (sb.used_slots + sb.t2_used_slots) >= 24u,
+                  "#286 16-class min-waste + Zipf T2 caches 20/20 hot 40/48 KiB experts (0 UFS misses)");
+            q4_ecache_destroy(ec);
+        }
+        free(t1_m); free(t2_m);
+        unlink(zm); unlink(zp);
+    }
+}
+
 int main(void) {
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
     test_sampler();
@@ -3576,6 +3890,7 @@ int main(void) {
     test_v3_multipliers();
     test_v3_fnti8_tri_engine();
     test_vision_phase2();
+    test_v36_p0_sprint();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

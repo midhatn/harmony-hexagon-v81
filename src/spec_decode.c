@@ -273,6 +273,25 @@ uint32_t q4_sam_last_match_len(const q4_sam_t *s) {
     return s ? s->best_len : 0u;
 }
 
+bool q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats) {
+    if (!gen_toks || min_repeats < 2u) return false;
+    for (size_t pat = 4u; pat <= 32u; pat++) {
+        size_t need = pat * (size_t)min_repeats;
+        if (n_gen < need) break;
+        const int32_t *tail = gen_toks + (n_gen - pat);
+        bool match = true;
+        for (uint32_t r = 1u; r < min_repeats; r++) {
+            const int32_t *prev = tail - (size_t)r * pat;
+            if (memcmp(prev, tail, pat * sizeof(int32_t)) != 0) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 uint32_t q4_sam_draft(const q4_sam_t *s, const int32_t *hist, size_t hist_len,
                       uint32_t max_draft, uint32_t min_n, int32_t *out_drafts) {
     if (!s || !hist || !out_drafts || max_draft == 0u || s->best_len < min_n) return 0u;
@@ -864,6 +883,41 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     }
 
     const uint32_t mtp_start = q4_mtp_catchup_start(n_prompt, gp.mtp_window);
+    {
+        bool lm_df = may_spec && hw->has_dflash2 &&
+                     (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO);
+        bool lm_mtp = may_spec && hw->has_mtp &&
+                      (gp.spec_mode == Q4_SPEC_MTP || gp.spec_mode == Q4_SPEC_AUTO);
+        if (!pc && !lm_df && n_prompt > pos + CHUNK && q4_engine_supports_layer_major(eng)) {
+            uint32_t rem = n_prompt - pos;
+            uint32_t max_nc = (rem + CHUNK - 1u) / CHUNK + 2u;
+            uint32_t *clens = (uint32_t *)malloc(max_nc * sizeof(uint32_t));
+            if (clens) {
+                uint32_t nc = 0u, cur_p = pos;
+                while (cur_p < n_prompt && nc < max_nc) {
+                    uint32_t tk = n_prompt - cur_p;
+                    if (tk > CHUNK) tk = CHUNK;
+                    if (lm_mtp && mtp_start > cur_p && cur_p + tk > mtp_start) tk = mtp_start - cur_p;
+                    clens[nc++] = tk;
+                    cur_p += tk;
+                }
+                if (nc > 1u && cur_p == n_prompt) {
+                    int lrc = q4_engine_prefill_layer_major(eng, prompt_ids + pos, clens, nc, pos,
+                                                            hist, mtp_start, lm_mtp, target_logits);
+                    free(clens);
+                    if (lrc != 0) {
+                        prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
+                        td0 = q4_now_ns();
+                        reason = Q4_FINISH_ERROR;
+                        goto cleanup;
+                    }
+                    pos = n_prompt;
+                } else {
+                    free(clens);
+                }
+            }
+        }
+    }
     while (pos < n_prompt) {
         if (q4_engine_abort_requested(eng)) {
             prompt_s = (double)(q4_now_ns() - tp0) * 1e-9;
@@ -942,6 +996,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     /* Helper macro to emit one verified token and check EOS / stop / abort / max_tokens */
     bool finished = false;
+    uint32_t ngram_consec_rej = 0u;
+    uint32_t ngram_cooldown = 0u;
     uint32_t think_toks = 0u;
     bool in_think = (gp.think_effort != Q4_THINK_OFF);
     int32_t think_close_id = tok ? q4_tok_special_id(tok, "</think>") : -1;
@@ -983,6 +1039,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         } \
         if (gp.num_stop_strs > 0 && _kind == 2 && \
             tail_matches_stop(stop_tail, stop_tail_len, gp.stop_strs, gp.num_stop_strs)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (gp.loop_guard >= 2u && \
+            q4_loop_guard_triggered(hist + n_prompt, n_gen, gp.loop_guard)) { \
             reason = Q4_FINISH_STOP; finished = true; break; \
         } \
         if (n_gen >= (uint32_t)gp.max_tokens) { \
@@ -1114,8 +1174,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
                 if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
             }
-            uint32_t ng_got = sam ? q4_sam_draft(sam, hist, hist_len, ng_cap, 3u, drafts)
-                                  : q4_ngram_draft(hist, hist_len, ng_cap, 3u, 8u, drafts);
+            uint32_t min_ng = 3u;
+            if (ngram_cooldown > 0u) {
+                ngram_cooldown--;
+                min_ng = 8u; /* #281: adaptive suffix cooldown after repeated 0-accept rejects */
+            }
+            uint32_t ng_got = sam ? q4_sam_draft(sam, hist, hist_len, ng_cap, min_ng, drafts)
+                                  : q4_ngram_draft(hist, hist_len, ng_cap, min_ng, 8u, drafts);
             for (uint32_t d = 0; d < ng_got; d++) {
                 actual_dn++;
                 if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
@@ -1266,6 +1331,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         }
 
         spec_accepted += accepted;
+        if (used_ngram && cur_mode != Q4_SPEC_NGRAM) {
+            if (accepted == 0u) {
+                if (ngram_consec_rej < 2u) ngram_consec_rej++;
+                if (ngram_consec_rej >= 2u) ngram_cooldown = 12u;
+            } else {
+                ngram_consec_rej = 0u;
+                ngram_cooldown = 0u;
+            }
+        }
         if (!used_ngram || cur_mode == Q4_SPEC_NGRAM) {
             double step_rate = (double)accepted / (double)actual_dn;
             ema_acc = 0.7 * ema_acc + 0.3 * step_rate;

@@ -35,6 +35,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#include <sys/syscall.h>
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+typedef APerformanceHintManager *(*q4_adpf_get_mgr_fn)(void);
+typedef APerformanceHintSession *(*q4_adpf_create_fn)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
+typedef void (*q4_adpf_close_fn)(APerformanceHintSession *);
+#endif
+
 #if defined(__aarch64__) && !defined(Q4_NO_ASM)
 #include <arm_neon.h>
 #define Q4_T2_ARM64_NEON 1
@@ -1839,6 +1849,13 @@ struct q4_tier2_engine {
     _Atomic uint64_t     stat_fast_tile32;
     _Atomic uint64_t     stat_fast_legacy;
     _Atomic uint64_t     stat_scalar_fallback;
+#if defined(__ANDROID__)
+    _Atomic int32_t          worker_tids[Q4_T2_MAX_THREADS];
+    _Atomic bool             adpf_tried;
+    void                    *adpf_dl;
+    APerformanceHintSession *adpf_sess;
+    q4_adpf_close_fn         adpf_close;
+#endif
 };
 
 static inline uint8_t t2_classify_mat(uint16_t qt, uint8_t layout, uint32_t K) {
@@ -2084,6 +2101,11 @@ static void *t2_worker_entry(void *vp) {
     free(vp);
     q4_tier2_engine_t *eng = a.eng;
     pin_worker_core(a.wid);
+#if defined(__ANDROID__)
+    if (a.wid < Q4_T2_MAX_THREADS) {
+        atomic_store_explicit(&eng->worker_tids[a.wid], (int32_t)syscall(SYS_gettid), memory_order_release);
+    }
+#endif
 
     uint64_t seen = 0ULL;
     for (;;) {
@@ -2208,6 +2230,16 @@ void q4_tier2_destroy(q4_tier2_engine_t *eng) {
         if (eng->threads[i]) pthread_join(eng->threads[i], NULL);
     }
     for (uint32_t i = 0; i < Q4_T2_MAX_THREADS; i++) free(eng->ws[i]);
+#if defined(__ANDROID__)
+    if (eng->adpf_sess && eng->adpf_close) {
+        eng->adpf_close(eng->adpf_sess);
+        eng->adpf_sess = NULL;
+    }
+    if (eng->adpf_dl) {
+        dlclose(eng->adpf_dl);
+        eng->adpf_dl = NULL;
+    }
+#endif
     pthread_mutex_destroy(&eng->mu);
     pthread_cond_destroy(&eng->cv_go);
     pthread_cond_destroy(&eng->cv_done);
@@ -2230,6 +2262,40 @@ void q4_tier2_reset_stats(q4_tier2_engine_t *eng) {
     atomic_store_explicit(&eng->stat_scalar_fallback, 0ULL, memory_order_relaxed);
 }
 
+#if defined(__ANDROID__)
+/* #281: Runtime dlopen ADPF performance hint session (0 new DT_NEEDED; 10 ms target for 6T Oryon pool) */
+static void t2_adpf_maybe_init(q4_tier2_engine_t *eng) {
+    if (atomic_load_explicit(&eng->adpf_tried, memory_order_acquire)) return;
+    int32_t tids[Q4_T2_MAX_THREADS];
+    tids[0] = (int32_t)syscall(SYS_gettid);
+    for (uint32_t i = 1u; i < eng->n_threads; i++) {
+        int32_t tid = atomic_load_explicit(&eng->worker_tids[i], memory_order_acquire);
+        if (tid <= 0) return; /* wait until worker thread publishes its Linux TID */
+        tids[i] = tid;
+    }
+    pthread_mutex_lock(&eng->mu);
+    if (!atomic_load_explicit(&eng->adpf_tried, memory_order_relaxed)) {
+        void *dl = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (dl) {
+            q4_adpf_get_mgr_fn get_mgr = (q4_adpf_get_mgr_fn)(uintptr_t)dlsym(dl, "APerformanceHint_getManager");
+            q4_adpf_create_fn  create  = (q4_adpf_create_fn)(uintptr_t)dlsym(dl, "APerformanceHint_createSession");
+            q4_adpf_close_fn   close_f = (q4_adpf_close_fn)(uintptr_t)dlsym(dl, "APerformanceHint_closeSession");
+            APerformanceHintManager *mgr = (get_mgr && create && close_f) ? get_mgr() : NULL;
+            APerformanceHintSession *sess = mgr ? create(mgr, tids, (size_t)eng->n_threads, 10000000LL) : NULL;
+            if (sess) {
+                eng->adpf_dl    = dl;
+                eng->adpf_sess  = sess;
+                eng->adpf_close = close_f;
+            } else {
+                dlclose(dl);
+            }
+        }
+        atomic_store_explicit(&eng->adpf_tried, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&eng->mu);
+}
+#endif
+
 int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
                         const float *x_in,
                         const float *weights_in,
@@ -2241,6 +2307,9 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
         return -1;
     }
     if (!jobs || n_jobs == 0u) return 0;
+#if defined(__ANDROID__)
+    t2_adpf_maybe_init(eng);
+#endif
 
     memset(y_out, 0, (size_t)batch_k * Q4_T2_DIM * sizeof(float));
     eng->jobs    = jobs;

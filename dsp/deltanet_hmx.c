@@ -32,7 +32,10 @@ static inline float dn_silu(float x) {
 }
 
 static inline float dn_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    /* Arm 12 (overflow-free FP32 softplus): relu(x) + log1p(exp(-|x|)). */
+    float ax = fabsf(x);
+    float rx = (x > 0.0f) ? x : 0.0f;
+    return rx + log1pf(expf(-ax));
 }
 
 /* =========================================================================
@@ -176,8 +179,9 @@ typedef struct {
     int              nomut;
     int              use_wy;
     int              use_ref;
-    float           *s_tmp_pool; /* [nw, 128*128] scratch for nomut / f16 state */
-    float           *wy_pool;    /* [nw, 14336] heap scratch for WY chunk solver (56 KiB/worker) */
+    float           *s_tmp_pool;  /* [nw, (1 or 2)*128*128] scratch for nomut / f16 state */
+    float           *s_vtcm_pool; /* [nw, 2*128*128] optional 128B-aligned VTCM S pair (HVX vmem only!) */
+    float           *wy_pool;     /* [nw, Q4_DN_WY_SCRATCH_FLOATS] L1D/L2-cached DDR WY scratch */
 } dn_rec_job_t;
 
 static void dn_head_step_f32(float *S, const float *q, const float *k, const float *v,
@@ -188,8 +192,14 @@ static void dn_head_step_f32(float *S, const float *q, const float *k, const flo
 #ifdef __hexagon__
     if (!use_ref && ((uintptr_t)S & 127u) == 0u &&
         (o == NULL || ((uintptr_t)o & 127u) == 0u)) {
-        /* 0-ULP C-exact resident-HVX pass 1 + pass 2 (exact FP32 state #113!). */
+        /* 0-ULP C-exact resident-HVX pass 1 + delta + pass 2 (exact FP32 state #113!). */
         q4_hvx_gdn_kv_f32_v81(S, k, kv);
+        if (((uintptr_t)v & 127u) == 0u) {
+            q4_hvx_vec_scale_axpy_f32_v81(kv, v, -g, 1.0f, 128u);
+            q4_hvx_vec_scale_f32_v81(kv, beta, 128u);
+            q4_hvx_gdn_state_step_f32_v81(S, q, k, kv, g, o);
+            return;
+        }
         for (uint32_t c = 0u; c < 128u; c++) {
             delta[c] = (v[c] - g * kv[c]) * beta;
         }
@@ -229,78 +239,198 @@ static void dn_head_step_f32(float *S, const float *q, const float *k, const flo
     (void)use_ref;
 }
 
-/* Exact algebraic WY chunked DeltaNet (BT <= 32) keeping S in FP32 across chunks!
- * Uses caller-supplied 14,400-float heap scratch (A+T+W+U+Vnew+G+b_vec, 128B aligned). */
-#define Q4_DN_WY_SCRATCH_FLOATS (32u * 32u * 2u + 32u * 128u * 3u + 64u)
-static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
-                                 const float *gate_log, const float *beta,
-                                 uint32_t t0, uint32_t bt, uint32_t qh, uint32_t vh,
-                                 float *o_out, float *wy_scratch, int use_ref) {
+/* Arm 12 (GDN_FAST=1): Exact closed-form 3-step factored Neumann inverse for an 8x8
+ * strictly lower-triangular matrix N (N^8 == 0): (I + N)^-1 = (I - N)(I + N^2)(I + N^4). */
+static __attribute__((noinline)) void dn_inv_unit_lower_8x8_f32(const float N[8][8],
+                                                                float D[8][8]) {
+    float N2[8][8];
+    float N4[8][8];
+    float Q[8][8];
+    memset(N2, 0, sizeof(N2));
+    memset(N4, 0, sizeof(N4));
+
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 2u; i < 8u; i++) {
+        for (uint32_t j = 0u; j <= i - 2u; j++) {
+            float s = 0.0f;
+            for (uint32_t m = j + 1u; m < i; m++) s += N[i][m] * N[m][j];
+            N2[i][j] = s;
+        }
+    }
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 4u; i < 8u; i++) {
+        for (uint32_t j = 0u; j <= i - 4u; j++) {
+            float s = 0.0f;
+            for (uint32_t m = j + 2u; m <= i - 2u; m++) s += N2[i][m] * N2[m][j];
+            N4[i][j] = s;
+        }
+    }
+    /* Q = (I - N)(I + N^2) = I - N + N^2 - N * N^2 */
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 0u; i < 8u; i++) {
+        for (uint32_t j = 0u; j < 8u; j++) {
+            Q[i][j] = (i == j) ? 1.0f : ((i > j) ? (N2[i][j] - N[i][j]) : 0.0f);
+        }
+    }
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 3u; i < 8u; i++) {
+        for (uint32_t j = 0u; j <= i - 3u; j++) {
+            float s = 0.0f;
+            for (uint32_t m = j + 2u; m < i; m++) s += N[i][m] * N2[m][j];
+            Q[i][j] -= s;
+        }
+    }
+    /* D = Q * (I + N^4) = Q + N^4 + (Q - I) * N^4 */
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 0u; i < 8u; i++) {
+        for (uint32_t j = 0u; j < 8u; j++) {
+            D[i][j] = Q[i][j] + N4[i][j];
+        }
+    }
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t i = 5u; i < 8u; i++) {
+        for (uint32_t j = 0u; j <= i - 5u; j++) {
+            float s = 0.0f;
+            for (uint32_t m = j + 4u; m < i; m++) s += Q[i][m] * N4[m][j];
+            D[i][j] += s;
+        }
+    }
+}
+
+/* Invert unit lower-triangular (I + A) for bt <= 32 via exact 8x8 factored diagonal
+ * blocks D_b = (I + A_bb)^-1 and block forward solve T_bc = -D_b * sum_{k=c}^{b-1} A_bk T_kc. */
+void q4_gdn_wy_inv_factored8_f32(const float *A_32x32, float *T_32x32, uint32_t bt) {
+    if (!A_32x32 || !T_32x32 || bt == 0u || bt > 32u) return;
+    const float (*A)[32] = (const float (*)[32])A_32x32;
+    float (*T)[32]       = (float (*)[32])T_32x32;
+    float N[8][8];
+    float D[8][8];
+    float B[8][8];
+    for (uint32_t i = 0u; i < bt; i++) {
+        memset(T[i], 0, (size_t)bt * sizeof(float));
+    }
+    const uint32_t nb = (bt + 7u) >> 3;
+    #pragma clang loop unroll(disable) vectorize(disable)
+    for (uint32_t b = 0u; b < nb; b++) {
+        const uint32_t r0 = b << 3;
+        const uint32_t mr = (bt - r0 > 8u) ? 8u : (bt - r0);
+        memset(N, 0, sizeof(N));
+        for (uint32_t r = 1u; r < mr; r++) {
+            for (uint32_t c = 0u; c < r; c++) {
+                N[r][c] = A[r0 + r][r0 + c];
+            }
+        }
+        dn_inv_unit_lower_8x8_f32(N, D);
+        for (uint32_t r = 0u; r < mr; r++) {
+            for (uint32_t c = 0u; c <= r; c++) {
+                T[r0 + r][r0 + c] = D[r][c];
+            }
+        }
+        for (uint32_t cb = 0u; cb < b; cb++) {
+            const uint32_t c0 = cb << 3;
+            for (uint32_t r = 0u; r < mr; r++) {
+                const float *ar = A[r0 + r];
+                for (uint32_t c = 0u; c < 8u; c++) {
+                    float s = 0.0f;
+                    const uint32_t m_start = c0 + c;
+                    for (uint32_t m = m_start; m < r0; m++) {
+                        s += ar[m] * T[m][c0 + c];
+                    }
+                    B[r][c] = s;
+                }
+            }
+            for (uint32_t r = 0u; r < mr; r++) {
+                for (uint32_t c = 0u; c < 8u; c++) {
+                    float s = B[r][c];
+                    for (uint32_t m = 0u; m < r; m++) {
+                        s += D[r][m] * B[m][c];
+                    }
+                    T[r0 + r][c0 + c] = -s;
+                }
+            }
+        }
+    }
+}
+
+/* Arm 12 exact algebraic WY chunked DeltaNet (BT <= 32, GDN_FAST=1 + GDN_PAIR):
+ *   - Caller supplies 26,816-float (104.75 KiB) 128B-aligned L1D/L2-cached DDR scratch per worker.
+ *   - Q_blk, K_blk (contiguous, eliminating 32 KiB L1D stride aliasing), KK, and QK are
+ *     computed ONCE per Q/K head pair (vh0, vh1) and shared across both value heads.
+ *   - On Hexagon, S is 128B-aligned (VTCM when >= 2*nw*64 KiB available, HVX vmem only)
+ *     and traversed in 8-token x 64-col dual-vector strips (8x fewer S passes: 32 -> 4). */
+#define Q4_DN_WY_SCRATCH_FLOATS (32u * 32u * 5u + 32u * 128u * 5u + 8u * 128u + 192u)
+
+static __attribute__((noinline)) void dn_head_wy_from_qk_f32(
+        float *S,
+        const float (*Q_blk)[128], const float (*K_blk)[128],
+        const float (*KK)[32], const float (*QK)[32],
+        const float *h_norm, const float *gate_log, const float *beta,
+        uint32_t t0, uint32_t bt, uint32_t bt_pad, uint32_t vh,
+        float *o_out, float *wy_scratch, int use_hvx) {
     const float scale = 0.08838834764831845f;
-    float G[32];
-    float b_vec[32];
-    float (*A)[32]     = (float (*)[32])wy_scratch;
-    float (*T)[32]     = (float (*)[32])(wy_scratch + 32u * 32u);
-    float (*W)[128]    = (float (*)[128])(wy_scratch + 32u * 32u * 2u);
-    float (*U)[128]    = (float (*)[128])(wy_scratch + 32u * 32u * 2u + 32u * 128u);
-    float (*Vnew)[128] = (float (*)[128])(wy_scratch + 32u * 32u * 2u + 32u * 128u * 2u);
-#ifdef __hexagon__
-    const int use_hvx = (!use_ref &&
-                         ((((uintptr_t)S | (uintptr_t)h_norm | (uintptr_t)o_out |
-                            (uintptr_t)wy_scratch) & 127u) == 0u));
-    float tmp_128[128] __attribute__((aligned(128)));
-#else
-    (void)use_ref;
+    float (*A)[32]      = (float (*)[32])wy_scratch;
+    float (*T)[32]      = (float (*)[32])(wy_scratch + 1024u);
+    float (*dec_ij)[32] = (float (*)[32])(wy_scratch + 4096u);
+    float (*W)[128]     = (float (*)[128])(wy_scratch + 5120u);
+    float (*U)[128]     = (float (*)[128])(wy_scratch + 9216u);
+    float (*Vnew)[128]  = (float (*)[128])(wy_scratch + 13312u);
+    float (*ws_tmp)[128]= (float (*)[128])(wy_scratch + 25600u);
+    float *G            = wy_scratch + 26624u;
+    float *b_vec        = G + 32u;
+    float *exp_g        = G + 64u;
+    float *inv_exp_g    = G + 96u;
+    float *b_eg         = G + 128u;
+#ifndef __hexagon__
+    (void)bt_pad;
+    (void)ws_tmp;
+    (void)use_hvx;
 #endif
 
     float gsum = 0.0f;
+    float g_min = 0.0f, g_max = 0.0f;
     for (uint32_t i = 0u; i < bt; i++) {
         gsum += gate_log[(size_t)(t0 + i) * 32u + vh];
         G[i]     = gsum;
         b_vec[i] = beta[(size_t)(t0 + i) * 32u + vh];
+        if (i == 0u || gsum < g_min) g_min = gsum;
+        if (i == 0u || gsum > g_max) g_max = gsum;
     }
 
-    /* Strict lower triangular A[i, j] = beta[i] * exp(G[i] - G[j]) * (k[i] . k[j]) */
+    const int fast_exp = (g_min > -80.0f && g_max < 80.0f && (g_max - g_min) < 80.0f);
     for (uint32_t i = 0u; i < bt; i++) {
-        const float *ki = h_norm + (size_t)(t0 + i) * 8192u + 2048u + (size_t)qh * 128u;
-        for (uint32_t j = 0u; j < bt; j++) {
-            if (i > j) {
-                const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-                float d = 0.0f;
-#ifdef __hexagon__
-                if (use_hvx) {
-                    d = q4_hvx_dot_f32_f32_v81(ki, kj, 128u);
-                } else
-#endif
-                {
-                    for (uint32_t r = 0u; r < 128u; r++) d += ki[r] * kj[r];
-                }
-                A[i][j] = b_vec[i] * expf(G[i] - G[j]) * d;
-            } else {
-                A[i][j] = 0.0f;
-            }
-        }
+        float eg = expf(G[i]);
+        exp_g[i] = eg;
+        b_eg[i]  = b_vec[i] * eg;
+        if (fast_exp) inv_exp_g[i] = expf(-G[i]);
     }
 
-    /* Forward substitution: T = (I + A)^-1 (unit lower triangular) */
+    /* Reuse shared KK[i][j] and precompute lower-triangular dec_ij[i][j] = exp(G[i] - G[j]). */
     for (uint32_t i = 0u; i < bt; i++) {
-        for (uint32_t j = 0u; j < bt; j++) T[i][j] = (i == j) ? 1.0f : 0.0f;
+        const float egi = exp_g[i];
+        const float bi  = b_vec[i];
         for (uint32_t j = 0u; j < i; j++) {
-            float sum = 0.0f;
-            for (uint32_t m = j; m < i; m++) sum += A[i][m] * T[m][j];
-            T[i][j] = -sum;
+            float dec = fast_exp ? (egi * inv_exp_g[j]) : expf(G[i] - G[j]);
+            dec_ij[i][j] = dec;
+            A[i][j]      = bi * dec * KK[i][j];
+        }
+        dec_ij[i][i] = 1.0f;
+        for (uint32_t j = i; j < bt; j++) {
+            A[i][j] = 0.0f;
         }
     }
 
-    /* W = T @ (diag(beta * exp(G)) @ K), U = T @ (diag(beta) @ V) */
+    /* Exact 3-step factored 8x8 block WY inverse T = (I + A)^-1 */
+    q4_gdn_wy_inv_factored8_f32(&A[0][0], &T[0][0], bt);
+
+    /* W = T @ (diag(beta * exp(G)) @ K_blk), U = T @ (diag(beta) @ V) */
     for (uint32_t i = 0u; i < bt; i++) {
         memset(W[i], 0, 128u * sizeof(float));
         memset(U[i], 0, 128u * sizeof(float));
         for (uint32_t j = 0u; j <= i; j++) {
-            float tij = T[i][j];
-            float sw  = tij * b_vec[j] * expf(G[j]);
-            float su  = tij * b_vec[j];
-            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+            const float tij = T[i][j];
+            const float sw  = tij * b_eg[j];
+            const float su  = tij * b_vec[j];
+            const float *kj = K_blk[j];
             const float *vj = h_norm + (size_t)(t0 + j) * 8192u + 4096u + (size_t)vh * 128u;
 #ifdef __hexagon__
             if (use_hvx) {
@@ -316,17 +446,28 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
             }
         }
     }
-
-    /* Vnew = U - W @ S_prev */
-    for (uint32_t i = 0u; i < bt; i++) {
 #ifdef __hexagon__
-        if (use_hvx) {
-            memcpy(Vnew[i], U[i], 128u * sizeof(float));
-            q4_hvx_gdn_kv_f32_v81(S, W[i], tmp_128);
-            q4_hvx_vec_axpy_f32_v81(Vnew[i], tmp_128, -1.0f, 128u);
-        } else
+    if (use_hvx && bt < bt_pad) {
+        memset(W[bt], 0, (size_t)(bt_pad - bt) * 128u * sizeof(float));
+    }
 #endif
-        {
+
+    /* Vnew = U - W @ S_prev (8-token x 64-col HVX dual-vector tiles: 8x fewer S reads!) */
+#ifdef __hexagon__
+    if (use_hvx) {
+        for (uint32_t i0 = 0u; i0 < bt_pad; i0 += 8u) {
+            q4_hvx_gdn_gemm_8x64_f32_v81(S,       W[i0], ws_tmp[0],       128u * sizeof(float));
+            q4_hvx_gdn_gemm_8x64_f32_v81(S + 64u, W[i0], ws_tmp[0] + 64u, 128u * sizeof(float));
+            const uint32_t cnt = (bt - i0 > 8u) ? 8u : (bt - i0);
+            for (uint32_t ii = 0u; ii < cnt; ii++) {
+                memcpy(Vnew[i0 + ii], U[i0 + ii], 128u * sizeof(float));
+                q4_hvx_vec_axpy_f32_v81(Vnew[i0 + ii], ws_tmp[ii], -1.0f, 128u);
+            }
+        }
+    } else
+#endif
+    {
+        for (uint32_t i = 0u; i < bt; i++) {
             for (uint32_t c = 0u; c < 128u; c++) Vnew[i][c] = U[i][c];
             for (uint32_t r = 0u; r < 128u; r++) {
                 float wir = W[i][r];
@@ -336,25 +477,40 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
         }
     }
 
-    /* O = ((diag(exp(G)) @ Q) @ S_prev + ((Q @ K^T) * M_causal_decay) @ Vnew) * rsqrt(128) */
-    for (uint32_t i = 0u; i < bt; i++) {
-        const float *qi = h_norm + (size_t)(t0 + i) * 8192u + (size_t)qh * 128u;
-        float *oi = o_out + (size_t)(t0 + i) * 4096u + (size_t)vh * 128u;
-        float egi = expf(G[i]);
+    /* O = ((diag(exp(G)) @ Q_blk) @ S_prev + (QK * dec_ij) @ Vnew) * rsqrt(128) */
 #ifdef __hexagon__
-        if (use_hvx) {
-            q4_hvx_gdn_kv_f32_v81(S, qi, oi);
-            const float eg_sc = egi * scale;
-            q4_hvx_vec_scale_f32_v81(oi, eg_sc, 128u);
-            for (uint32_t j = 0u; j <= i; j++) {
-                const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-                float qk = q4_hvx_dot_f32_f32_v81(qi, kj, 128u);
-                float w = qk * expf(G[i] - G[j]) * scale;
-                q4_hvx_vec_axpy_f32_v81(oi, Vnew[j], w, 128u);
+    if (use_hvx) {
+        for (uint32_t i0 = 0u; i0 < bt_pad; i0 += 8u) {
+            const uint32_t cnt = (bt - i0 > 8u) ? 8u : (bt - i0);
+            if (cnt == 8u) {
+                float *ob = o_out + (size_t)(t0 + i0) * 4096u + (size_t)vh * 128u;
+                q4_hvx_gdn_gemm_8x64_f32_v81(S,       Q_blk[i0], ob,       4096u * sizeof(float));
+                q4_hvx_gdn_gemm_8x64_f32_v81(S + 64u, Q_blk[i0], ob + 64u, 4096u * sizeof(float));
+            } else {
+                q4_hvx_gdn_gemm_8x64_f32_v81(S,       Q_blk[i0], ws_tmp[0],       128u * sizeof(float));
+                q4_hvx_gdn_gemm_8x64_f32_v81(S + 64u, Q_blk[i0], ws_tmp[0] + 64u, 128u * sizeof(float));
+                for (uint32_t ii = 0u; ii < cnt; ii++) {
+                    memcpy(o_out + (size_t)(t0 + i0 + ii) * 4096u + (size_t)vh * 128u,
+                           ws_tmp[ii], 128u * sizeof(float));
+                }
             }
-        } else
+            for (uint32_t ii = 0u; ii < cnt; ii++) {
+                const uint32_t i = i0 + ii;
+                float *oi = o_out + (size_t)(t0 + i) * 4096u + (size_t)vh * 128u;
+                q4_hvx_vec_scale_f32_v81(oi, exp_g[i] * scale, 128u);
+                for (uint32_t j = 0u; j <= i; j++) {
+                    float w = QK[i][j] * dec_ij[i][j] * scale;
+                    q4_hvx_vec_axpy_f32_v81(oi, Vnew[j], w, 128u);
+                }
+            }
+        }
+    } else
 #endif
-        {
+    {
+        for (uint32_t i = 0u; i < bt; i++) {
+            const float *qi = Q_blk[i];
+            float *oi = o_out + (size_t)(t0 + i) * 4096u + (size_t)vh * 128u;
+            const float egi = exp_g[i];
             for (uint32_t c = 0u; c < 128u; c++) oi[c] = 0.0f;
             for (uint32_t r = 0u; r < 128u; r++) {
                 float qsc = egi * qi[r];
@@ -362,36 +518,35 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
                 for (uint32_t c = 0u; c < 128u; c++) oi[c] += qsc * sr[c];
             }
             for (uint32_t j = 0u; j <= i; j++) {
-                const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-                float qk = 0.0f;
-                for (uint32_t r = 0u; r < 128u; r++) qk += qi[r] * kj[r];
-                float w = qk * expf(G[i] - G[j]);
+                float w = QK[i][j] * dec_ij[i][j];
                 for (uint32_t c = 0u; c < 128u; c++) oi[c] += w * Vnew[j][c];
             }
             for (uint32_t c = 0u; c < 128u; c++) oi[c] *= scale;
         }
     }
 
-    /* S_next = exp(G[bt-1]) * S_prev + (diag(exp(G[bt-1] - G)) @ K)^T @ Vnew */
-    float g_end = G[bt - 1u];
-    float decay_end = expf(g_end);
+    /* S_next = exp(G[bt-1]) * S_prev + (diag(dec_ij[bt-1, :]) @ K_blk)^T @ Vnew */
+    const float decay_end = exp_g[bt - 1u];
 #ifdef __hexagon__
     if (use_hvx) {
-        /* Step j=0 decays S and adds outer product in 1 pass; j=1..bt-1 adds with g=1.0f!
-         * Vnew[j] is dead after this loop — scale in-place via HVX (0 copy!). */
         for (uint32_t j = 0u; j < bt; j++) {
-            float wj = expf(g_end - G[j]);
-            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
-            q4_hvx_vec_scale_f32_v81(Vnew[j], wj, 128u);
-            q4_hvx_gdn_state_step_f32_v81(S, NULL, kj, Vnew[j], (j == 0u) ? decay_end : 1.0f, NULL);
+            q4_hvx_vec_scale_f32_v81(Vnew[j], dec_ij[bt - 1u][j], 128u);
+        }
+        if (bt < bt_pad) {
+            memset(Vnew[bt], 0, (size_t)(bt_pad - bt) * 128u * sizeof(float));
+        }
+        for (uint32_t j0 = 0u; j0 < bt_pad; j0 += 8u) {
+            const float dec = (j0 == 0u) ? decay_end : 1.0f;
+            q4_hvx_gdn_rank8_update_f32_v81(S,       K_blk[j0], Vnew[j0],       dec);
+            q4_hvx_gdn_rank8_update_f32_v81(S + 64u, K_blk[j0], Vnew[j0] + 64u, dec);
         }
     } else
 #endif
     {
         for (size_t idx = 0; idx < 128u * 128u; idx++) S[idx] *= decay_end;
         for (uint32_t j = 0u; j < bt; j++) {
-            float wj = expf(g_end - G[j]);
-            const float *kj = h_norm + (size_t)(t0 + j) * 8192u + 2048u + (size_t)qh * 128u;
+            const float wj = dec_ij[bt - 1u][j];
+            const float *kj = K_blk[j];
             for (uint32_t r = 0u; r < 128u; r++) {
                 float kr = wj * kj[r];
                 float *sr = S + (size_t)r * 128u;
@@ -401,14 +556,153 @@ static void dn_head_wy_chunk_f32(float *S, const float *h_norm,
     }
 }
 
+static void dn_head_wy_pair_chunk_f32(float *S0, float *S1, const float *h_norm,
+                                      const float *gate_log, const float *beta,
+                                      uint32_t t0, uint32_t bt, uint32_t qh,
+                                      uint32_t vh0, uint32_t vh1,
+                                      float *o_out, float *wy_scratch, int use_ref) {
+    float (*KK)[32]     = (float (*)[32])(wy_scratch + 2048u);
+    float (*QK)[32]     = (float (*)[32])(wy_scratch + 3072u);
+    float (*Q_blk)[128] = (float (*)[128])(wy_scratch + 17408u);
+    float (*K_blk)[128] = (float (*)[128])(wy_scratch + 21504u);
+    const uint32_t bt_pad = (bt + 7u) & ~7u;
+    int use_hvx_qk = 0;
+#ifdef __hexagon__
+    use_hvx_qk = (!use_ref && (((uintptr_t)wy_scratch & 127u) == 0u));
+#else
+    (void)use_ref;
+#endif
+
+    for (uint32_t i = 0u; i < bt; i++) {
+        const float *ht = h_norm + (size_t)(t0 + i) * 8192u;
+        memcpy(Q_blk[i], ht + (size_t)qh * 128u,         128u * sizeof(float));
+        memcpy(K_blk[i], ht + 2048u + (size_t)qh * 128u, 128u * sizeof(float));
+    }
+    if (bt < bt_pad) {
+        const size_t pad_b = (size_t)(bt_pad - bt) * 128u * sizeof(float);
+        memset(Q_blk[bt], 0, pad_b);
+        memset(K_blk[bt], 0, pad_b);
+    }
+
+    /* Share KK and QK Gram triangles across both value heads vh0 and vh1! */
+    for (uint32_t i = 0u; i < bt; i++) {
+        const float *qi = Q_blk[i];
+        const float *ki = K_blk[i];
+        for (uint32_t j = 0u; j <= i; j++) {
+            const float *kj = K_blk[j];
+            float dqk = 0.0f, dkk = 0.0f;
+#ifdef __hexagon__
+            if (use_hvx_qk) {
+                dqk = q4_hvx_dot_f32_f32_v81(qi, kj, 128u);
+                if (j < i) dkk = q4_hvx_dot_f32_f32_v81(ki, kj, 128u);
+            } else
+#endif
+            {
+                for (uint32_t r = 0u; r < 128u; r++) dqk += qi[r] * kj[r];
+                if (j < i) {
+                    for (uint32_t r = 0u; r < 128u; r++) dkk += ki[r] * kj[r];
+                }
+            }
+            QK[i][j] = dqk;
+            if (j < i) KK[i][j] = dkk;
+        }
+    }
+
+    int use_hvx0 = 0, use_hvx1 = 0;
+#ifdef __hexagon__
+    if (use_hvx_qk && ((((uintptr_t)h_norm | (uintptr_t)o_out) & 127u) == 0u)) {
+        use_hvx0 = (((uintptr_t)S0 & 127u) == 0u);
+        use_hvx1 = (((uintptr_t)S1 & 127u) == 0u);
+    }
+#endif
+    dn_head_wy_from_qk_f32(S0, (const float (*)[128])Q_blk, (const float (*)[128])K_blk,
+                           (const float (*)[32])KK, (const float (*)[32])QK,
+                           h_norm, gate_log, beta, t0, bt, bt_pad, vh0, o_out, wy_scratch, use_hvx0);
+    dn_head_wy_from_qk_f32(S1, (const float (*)[128])Q_blk, (const float (*)[128])K_blk,
+                           (const float (*)[32])KK, (const float (*)[32])QK,
+                           h_norm, gate_log, beta, t0, bt, bt_pad, vh1, o_out, wy_scratch, use_hvx1);
+}
+
 static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
     const dn_rec_job_t *j = (const dn_rec_job_t *)arg;
+    const q4_state_desc_t *st = j->ctx->state;
+    const int in_place = (!j->nomut && st->gdn_state_dtype == 0u);
+
+    if (j->use_wy && j->wy_pool && j->batch_k >= 16u) {
+        const uint32_t ppw = (16u + nw - 1u) / nw;
+        const uint32_t p0  = wid * ppw;
+        if (p0 >= 16u) return;
+        const uint32_t p1  = (p0 + ppw < 16u) ? (p0 + ppw) : 16u;
+        float *wy_s = j->wy_pool + (size_t)wid * Q4_DN_WY_SCRATCH_FLOATS;
+        float *s_base = (float *)(uintptr_t)st->gdn_s_vaddr
+                      + (size_t)j->gslot * Q4_GDN_HEADS_V * (128u * 128u);
+        const size_t h_el = 128u * 128u;
+        for (uint32_t p = p0; p < p1; p++) {
+            const uint32_t qh  = p;
+            const uint32_t vh0 = j->grouped ? (p << 1)        : p;
+            const uint32_t vh1 = j->grouped ? ((p << 1) + 1u) : (p + 16u);
+            float *S0 = NULL;
+            float *S1 = NULL;
+            int used_vtcm = 0;
+#ifdef __hexagon__
+            if (!j->use_ref && st->gdn_state_dtype == 0u && j->s_vtcm_pool &&
+                (((uintptr_t)(s_base + (size_t)vh0 * h_el) |
+                  (uintptr_t)(s_base + (size_t)vh1 * h_el)) & 127u) == 0u) {
+                S0 = j->s_vtcm_pool + (size_t)wid * 2u * h_el;
+                S1 = S0 + h_el;
+                q4_hvx_copy_64k_v81(S0, s_base + (size_t)vh0 * h_el);
+                q4_hvx_copy_64k_v81(S1, s_base + (size_t)vh1 * h_el);
+                used_vtcm = 1;
+                if (p + 1u < p1) {
+                    uint32_t nvh0 = j->grouped ? ((p + 1u) << 1) : (p + 1u);
+                    uint32_t nvh1 = j->grouped ? (((p + 1u) << 1) + 1u) : (p + 17u);
+                    q4_dma_l2fetch_1d(s_base + (size_t)nvh0 * h_el, 65536u);
+                    q4_dma_l2fetch_1d(s_base + (size_t)nvh1 * h_el, 65536u);
+                }
+            } else
+#endif
+            if (in_place) {
+                S0 = s_base + (size_t)vh0 * h_el;
+                S1 = s_base + (size_t)vh1 * h_el;
+#ifdef __hexagon__
+                if (!j->use_ref && p + 1u < p1) {
+                    uint32_t nvh0 = j->grouped ? ((p + 1u) << 1) : (p + 1u);
+                    q4_dma_l2fetch_1d(s_base + (size_t)nvh0 * h_el, 65536u);
+                }
+#endif
+            } else {
+                S0 = j->s_tmp_pool + (size_t)wid * 2u * h_el;
+                S1 = S0 + h_el;
+                dn_load_head_s(st, j->gslot, vh0, S0);
+                dn_load_head_s(st, j->gslot, vh1, S1);
+            }
+            for (uint32_t t0 = 0u; t0 < j->batch_k; t0 += 32u) {
+                uint32_t bt = (j->batch_k - t0 > 32u) ? 32u : (j->batch_k - t0);
+                dn_head_wy_pair_chunk_f32(S0, S1, j->h_norm, j->gate_log, j->beta,
+                                          t0, bt, qh, vh0, vh1, j->o_out, wy_s, j->use_ref);
+            }
+#ifdef __hexagon__
+            if (used_vtcm) {
+                if (!j->nomut) {
+                    q4_hvx_copy_64k_v81(s_base + (size_t)vh0 * h_el, S0);
+                    q4_hvx_copy_64k_v81(s_base + (size_t)vh1 * h_el, S1);
+                }
+                continue;
+            }
+#endif
+            (void)used_vtcm;
+            if (!in_place && !j->nomut) {
+                dn_store_head_s(st, j->gslot, vh0, S0);
+                dn_store_head_s(st, j->gslot, vh1, S1);
+            }
+        }
+        return;
+    }
+
     const uint32_t per = (Q4_GDN_HEADS_V + nw - 1u) / nw;
     const uint32_t h0 = wid * per;
     if (h0 >= Q4_GDN_HEADS_V) return;
     const uint32_t h1 = (h0 + per < Q4_GDN_HEADS_V) ? (h0 + per) : Q4_GDN_HEADS_V;
-    const q4_state_desc_t *st = j->ctx->state;
-    const int in_place = (!j->nomut && st->gdn_state_dtype == 0u);
     float *s_local = j->s_tmp_pool ? (j->s_tmp_pool + (size_t)wid * 128u * 128u) : NULL;
 
     for (uint32_t vh = h0; vh < h1; vh++) {
@@ -427,25 +721,16 @@ static void dn_rec_worker(void *arg, uint32_t wid, uint32_t nw) {
             dn_load_head_s(st, j->gslot, vh, S);
         }
 
-        if (j->use_wy && j->wy_pool && j->batch_k >= 16u) {
-            float *wy_s = j->wy_pool + (size_t)wid * Q4_DN_WY_SCRATCH_FLOATS;
-            for (uint32_t t0 = 0u; t0 < j->batch_k; t0 += 32u) {
-                uint32_t bt = (j->batch_k - t0 > 32u) ? 32u : (j->batch_k - t0);
-                dn_head_wy_chunk_f32(S, j->h_norm, j->gate_log, j->beta,
-                                     t0, bt, qh, vh, j->o_out, wy_s, j->use_ref);
-            }
-        } else {
-            for (uint32_t t = 0u; t < j->batch_k; t++) {
-                const float *ht = j->h_norm + (size_t)t * 8192u;
-                const float *q  = ht + (size_t)qh * 128u;
-                const float *k  = ht + 2048u + (size_t)qh * 128u;
-                const float *v  = ht + 4096u + (size_t)vh * 128u;
-                float *ot = j->o_out + (size_t)t * 4096u + (size_t)vh * 128u;
-                dn_head_step_f32(S, q, k, v,
-                                 j->g_exp[(size_t)t * 32u + vh],
-                                 j->beta[(size_t)t * 32u + vh],
-                                 ot, j->use_ref);
-            }
+        for (uint32_t t = 0u; t < j->batch_k; t++) {
+            const float *ht = j->h_norm + (size_t)t * 8192u;
+            const float *q  = ht + (size_t)qh * 128u;
+            const float *k  = ht + 2048u + (size_t)qh * 128u;
+            const float *v  = ht + 4096u + (size_t)vh * 128u;
+            float *ot = j->o_out + (size_t)t * 4096u + (size_t)vh * 128u;
+            dn_head_step_f32(S, q, k, v,
+                             j->g_exp[(size_t)t * 32u + vh],
+                             j->beta[(size_t)t * 32u + vh],
+                             ot, j->use_ref);
         }
 
         if (!in_place && !j->nomut) {
@@ -766,15 +1051,7 @@ static __attribute__((noinline)) void dn_wy_hmx_prep_head(dn_wy_hmx_job_t *p, ui
             }
         }
     }
-    #pragma clang loop unroll(disable) vectorize(disable)
-    for (uint32_t i = 0u; i < bt; i++) {
-        for (uint32_t j = 0u; j < bt; j++) T[i][j] = (i == j) ? 1.0f : 0.0f;
-        for (uint32_t j = 0u; j < i; j++) {
-            float sum = 0.0f;
-            for (uint32_t m = j; m < i; m++) sum += A[i][m] * T[m][j];
-            T[i][j] = -sum;
-        }
-    }
+    q4_gdn_wy_inv_factored8_f32(&A[0][0], &T[0][0], bt);
     for (uint32_t i = 0u; i < bt; i++) {
         memset(W[i], 0, 128u * sizeof(float));
         memset(U[i], 0, 128u * sizeof(float));
@@ -1383,40 +1660,55 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             q4_dcache_invalidate(layer_s_ptr, layer_s_bytes);
             ctx->gdn_s_dma_written &= ~gbit;
         }
-        float *s_tmp_pool = NULL;
-        float *wy_pool    = NULL;
-        if (nomut || ctx->state->gdn_state_dtype == 1u) {
-#ifdef __hexagon__
-            s_tmp_pool = (float *)memalign(128u, (size_t)nw * 128u * 128u * sizeof(float));
-#else
-            s_tmp_pool = (float *)malloc((size_t)nw * 128u * 128u * sizeof(float));
-#endif
-            if (!s_tmp_pool) { if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
-        }
+        float *s_tmp_pool  = NULL;
+        float *s_vtcm_pool = NULL;
+        float *wy_pool     = NULL;
         if (want_wy) {
 #ifdef __hexagon__
             wy_pool = (float *)memalign(128u, (size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
+            if (wy_pool && !use_ref && ctx->state->gdn_state_dtype == 0u) {
+                q4_vtcm_arena_t *vtcm_w = q4_session_vtcm(ctx->sess);
+                const size_t need_s = (size_t)nw * 2u * 128u * 128u * sizeof(float); /* 1 MiB @ 8T */
+                if (vtcm_w && vtcm_w->gdn.s_tile && vtcm_w->gdn.s_tile_bytes >= need_s &&
+                    ((uintptr_t)vtcm_w->gdn.s_tile & 127u) == 0u) {
+                    s_vtcm_pool = (float *)vtcm_w->gdn.s_tile;
+                }
+            }
 #else
             wy_pool = (float *)malloc((size_t)nw * Q4_DN_WY_SCRATCH_FLOATS * sizeof(float));
 #endif
             /* If OOM on WY scratch, gracefully fall back to exact step recurrence. */
         }
+        const int use_wy_now = (want_wy && wy_pool != NULL) ? 1 : 0;
+        if (nomut || ctx->state->gdn_state_dtype == 1u) {
+            const size_t heads_per_w = use_wy_now ? 2u : 1u;
+#ifdef __hexagon__
+            if (!s_vtcm_pool) {
+                s_tmp_pool = (float *)memalign(128u, (size_t)nw * heads_per_w * 128u * 128u * sizeof(float));
+                if (!s_tmp_pool) { free(wy_pool); if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
+            }
+#else
+            s_tmp_pool = (float *)malloc((size_t)nw * heads_per_w * 128u * 128u * sizeof(float));
+            if (!s_tmp_pool) { free(wy_pool); if (gb_owned) free(gb_alloc); return Q4_ERR_INTERNAL; }
+#endif
+        }
 
         dn_rec_job_t rjob;
-        rjob.ctx        = ctx;
-        rjob.gslot      = gslot;
-        rjob.batch_k    = batch_k;
-        rjob.h_norm     = h;
-        rjob.gate_log   = gate_log;
-        rjob.g_exp      = g_exp;
-        rjob.beta       = beta_v;
-        rjob.o_out      = o_buf;
-        rjob.grouped    = grouped;
-        rjob.nomut      = nomut;
-        rjob.use_wy     = (want_wy && wy_pool != NULL) ? 1 : 0;
-        rjob.use_ref    = use_ref;
-        rjob.s_tmp_pool = s_tmp_pool;
-        rjob.wy_pool    = wy_pool;
+        rjob.ctx         = ctx;
+        rjob.gslot       = gslot;
+        rjob.batch_k     = batch_k;
+        rjob.h_norm      = h;
+        rjob.gate_log    = gate_log;
+        rjob.g_exp       = g_exp;
+        rjob.beta        = beta_v;
+        rjob.o_out       = o_buf;
+        rjob.grouped     = grouped;
+        rjob.nomut       = nomut;
+        rjob.use_wy      = use_wy_now;
+        rjob.use_ref     = use_ref;
+        rjob.s_tmp_pool  = s_tmp_pool;
+        rjob.s_vtcm_pool = s_vtcm_pool;
+        rjob.wy_pool     = wy_pool;
         q4_pool_dispatch(ctx->sess, dn_rec_worker, &rjob);
         free(wy_pool);
         free(s_tmp_pool);
@@ -1506,6 +1798,14 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
                     + ((size_t)j->gslot * Q4_GDN_HEADS_V + vh) * (128u * 128u))
                  : s_loc;
         if (!S) return;
+#ifdef __hexagon__
+        if (st->gdn_state_dtype == 0u && vh + 1u < h1) {
+            q4_dma_l2fetch_1d(S + 128u * 128u, 65536u);
+        }
+        const int commit_use_ref = 0; /* 0-ULP C-exact HVX replay commit (was scalar!) */
+#else
+        const int commit_use_ref = 1;
+#endif
         if (st->gdn_state_dtype == 1u) dn_load_head_s(st, j->gslot, vh, S);
         for (uint32_t t = 0u; t < j->n_keep; t++) {
             const float *kvt = j->ctx->shadow.gdn_kv_norm + kv_base + (size_t)t * 6144u;
@@ -1513,7 +1813,7 @@ static void dn_commit_worker(void *arg, uint32_t wid, uint32_t nw) {
             dn_head_step_f32(S, NULL,
                              kvt + (size_t)qh * 128u,
                              kvt + 2048u + (size_t)vh * 128u,
-                             gbt[vh], gbt[32u + vh], NULL, 1);
+                             gbt[vh], gbt[32u + vh], NULL, commit_use_ref);
         }
         if (st->gdn_state_dtype == 1u) dn_store_head_s(st, j->gslot, vh, S);
     }

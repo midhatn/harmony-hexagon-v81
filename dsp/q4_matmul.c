@@ -2006,7 +2006,7 @@ static void q4_linear_dispatch(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t lay
         } else if (want_fnt) {
             const uint32_t ng512_tot = bk * (col_count >> 9);
             uint32_t *xp_buf = (uint32_t *)ctx->act_q8_buf;
-            if (ng512_tot >= 8u && q4_session_n_workers(ctx->sess) > 1u) {
+            if (ng512_tot >= 2u && q4_session_n_workers(ctx->sess) > 1u) {
                 q4_act_quant_fnt_job_t qj = { x_blk, xp_buf, ctx->act_d_buf, ng512_tot };
                 q4_pool_dispatch(ctx->sess, q4_act_quant_fnt_worker, &qj);
             } else {

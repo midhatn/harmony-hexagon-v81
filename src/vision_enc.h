@@ -31,8 +31,8 @@ extern "C" {
 #define Q4_VIS_MAX_IMAGES_PER_REQ 16u
 
 typedef enum q4_vis_backend_e {
-    Q4_VIS_BACKEND_AUTO = 0, /* Try Adreno OpenCL dlopen for N>=64, fallback to NEON 6T */
-    Q4_VIS_BACKEND_GPU  = 1, /* Prefer Adreno OpenCL dlopen, fallback to NEON 6T if absent */
+    Q4_VIS_BACKEND_AUTO = 0, /* Default Oryon NEON 6T (70.5x faster than untiled v1 OpenCL on SM8850) */
+    Q4_VIS_BACKEND_GPU  = 1, /* Explicit Adreno OpenCL dlopen, fallback to NEON 6T if absent */
     Q4_VIS_BACKEND_CPU  = 2  /* Force Oryon NEON 6T / scalar C11 CPU path */
 } q4_vis_backend_t;
 

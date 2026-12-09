@@ -578,6 +578,8 @@ int      q4_deltanet_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
 int      q4_deltanet_state_save(const q4_state_desc_t *st, void *ckpt_dst);
 int      q4_deltanet_state_restore(q4_state_desc_t *st, const void *ckpt_src);
 uint64_t q4_deltanet_state_hash(const q4_state_desc_t *st);
+/* Arm 12 (GDN_FAST=1): Exact 3-step factored 8x8 block WY inverse (I-N)(I+N^2)(I+N^4). */
+void     q4_gdn_wy_inv_factored8_f32(const float *A_32x32, float *T_32x32, uint32_t bt);
 
 /* Qwen Sparse Attention (qsa_attn.c) */
 int  q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -784,6 +786,11 @@ void     q4_hvx_gdn_kv_f32_v81(const float *S_128x128, const float *k_128, float
 void     q4_hvx_gdn_state_step_f32_v81(float *S_128x128, const float *q_128,
                                        const float *k_128, const float *delta_128,
                                        float g, float *o_out_128);
+void     q4_hvx_copy_64k_v81(void *dst_128b, const void *src_128b);
+void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x128_128b,
+                                      float *Y_8x64_128b, uint32_t y_stride_bytes);
+void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
+                                         const float *V_8x64_128b, float decay);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));

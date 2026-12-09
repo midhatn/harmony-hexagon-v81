@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef O_DIRECT
@@ -180,13 +181,47 @@ static void dequant_row_to_fp32(const uint8_t *src, uint32_t qtype,
     }
 }
 
+static bool verify_odirect_page(const char *path, int od_fd) {
+    struct stat st;
+    if (fstat(od_fd, &st) != 0 || st.st_size < 4096) return true;
+    off_t off = (off_t)(((uint64_t)(st.st_size / 2)) & ~4095ULL);
+    int bfd = open(path, O_RDONLY);
+    if (bfd < 0) return true;
+    void *obuf = NULL;
+    uint8_t bbuf[4096];
+    bool ok = true;
+    if (posix_memalign(&obuf, 4096, 4096) == 0 && obuf) {
+        ssize_t r1 = pread(od_fd, obuf, 4096, off);
+        ssize_t r2 = pread(bfd, bbuf, 4096, off);
+        if (r1 != 4096 || r2 != 4096 || memcmp(obuf, bbuf, 4096) != 0) ok = false;
+        free(obuf);
+    }
+#if defined(POSIX_FADV_DONTNEED)
+    (void)posix_fadvise(bfd, off, 4096, POSIX_FADV_DONTNEED);
+#endif
+    close(bfd);
+    return ok;
+}
+
 static int open_odirect(const char *path, bool *out_odirect) {
     *out_odirect = false;
 #if O_DIRECT != 0
     int fd = open(path, O_RDONLY | O_DIRECT);
     if (fd >= 0) {
-        *out_odirect = true;
-        return fd;
+        if (verify_odirect_page(path, fd)) {
+            *out_odirect = true;
+            return fd;
+        }
+        fprintf(stderr, "[engram_ufs] WARNING: O_DIRECT 4 KiB self-test mismatch on '%s'; falling back to buffered+DONTNEED\n", path);
+        close(fd);
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+#if defined(POSIX_FADV_RANDOM)
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+            return fd;
+        }
+        return -1;
     }
     if (errno == EINVAL || errno == EPERM || errno == ENOTSUP) {
         fd = open(path, O_RDONLY);
@@ -203,11 +238,38 @@ static int open_odirect(const char *path, bool *out_odirect) {
 #endif
 }
 
+int q4_engram_verify_odirect_file(const char *path) {
+    if (!path || !path[0]) return -1;
+#if O_DIRECT != 0
+    int fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        bool ok = verify_odirect_page(path, fd);
+        close(fd);
+        return ok ? 1 : -1;
+    }
+    if (errno == EINVAL || errno == EPERM || errno == ENOTSUP) {
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
+    }
+    return -1;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+#endif
+}
+
 static ssize_t pread_aligned(int fd, bool o_direct,
                              uint64_t byte_off, uint32_t byte_len,
                              uint8_t *scratch, size_t scratch_cap,
                              const uint8_t **out_slice,
                              uint64_t *out_ufs_bytes) {
+    if (byte_len == 0u || byte_off > UINT64_MAX - (uint64_t)byte_len ||
+        byte_off > UINT64_MAX - 8191ULL) return -1;
     uint64_t a_off  = byte_off & ~4095ULL;
     size_t   in_off = (size_t)(byte_off - a_off);
     size_t   a_len  = (in_off + byte_len + 4095u) & ~4095u;

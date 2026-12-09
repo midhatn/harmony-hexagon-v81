@@ -509,12 +509,18 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 
 ## 14. Addendum — `arm10_spec_rocket.so`, `arm11_vision.so` & `q4-npu-v35` Live Suite (`DFlash2` `6.4×–9.3×` Faster, All 4 v3/v3.5 Packs, 27L ViT `cos = 1.0000000000`)
 
-- **Raw logs:** `tests/results/arm10_arm11_res/` (`123` files, USB-C `<DEVICE_SERIAL>`, AC charging `59% → 80%`, `T_batt = 32–39°C`, HVX locked `2,112 MHz`, note host Oryon idle clock `c0=384–883 MHz / c6=768 MHz`, `scalar_fallbacks=0`, `tile32_scalar_fallbacks=0`, `rc=-13` count `= 0`).
+- **Raw logs:** `tests/results/arm10_arm11_res/` (`161+` files, USB-C ADB, AC charging `58% → 80%`, `T_batt = 31.0–36.0°C` pre/post [`32–39°C` peak mid-run], HVX locked `2,112 MHz`, note host Oryon idle clock `c0=384–883 MHz / c6=768 MHz`, `scalar_fallbacks=0`, `tile32_scalar_fallbacks=0`, `rc=-13` count `= 0`).
 - **Artifacts verified on silicon:**
   - `skel_arm10/libq4_dsp_skel.so` (`arm10_spec_rocket.so`, `422,744 B`, `c2f1ff3e2a70711391b1630908ebea2ab47393564b475a63d6a4a34d9b18d692`): `dsp_kbench RC=0` (`k10=0`, `k11=6.28479`, `sum_sq 267.18×`, `dot_f32 397.77×`, `fwht64 235.79×`).
   - `skel_arm11/libq4_dsp_skel.so` (`arm11_vision.so`, `426,872 B`, `adf34c99c8130d94d5a501c767df125c1c6a91a6a2eeface3a90761b80ecedca`): `dsp_kbench RC=0` (`k10=0`, `k11=6.28479`, `sum_sq 267.19×`).
   - `q4-npu-v35` (`517,416 B`, `0eee0931ed76779b4863d2970cfd764a90f662ece2a7a901fa10f8779f9edaac`, `302/302` host unit tests PASS, `18/18` `PIL` JPEG torture suite PASS `+26–31 dB` PSNR).
-- **Parity & Telemetry:** All 5 verify-golden runs exited `RC=0` with **`rollback_exact=true, rollback_max_abs_diff=0`** (`a11_w4_t1`, `a11_v3_t1_auto`, `a10_v3_t1_auto`, `a11_w4_s10`, `a11_w4_s32`). Adreno 840v2 recordable queues confirmed **`rec_replays=612` / `612` calls (`100.0%` replay, `8/8` ION zero-copy, `fallback=0`)**.
+- **Parity & Telemetry:** All 5 verify-golden runs exited `RC=0` with **`rollback_exact=true, rollback_max_abs_diff=0`** (`0` fallbacks):
+  - `a11_w4_t1` vs `href_w4max_tok1_full`: **`cos=0.9999804`**, `max=0.19309`, `5/5` exact (`top1=2614`), `tok1 df2=135.1 ms` (vs `arm9 335.3 ms`, `2.48×` faster).
+  - `a11_v3_t1_auto` vs `href_v3_bal11g_tok1`: **`cos=0.9999747`**, `max=0.12999`, `4/5` (`top1=2614`), `df2=134.4 ms`.
+  - **`a11_v3_t1_auto` vs `a10_v3_t1_auto`:** **`cos=1.0000000`**, `max=0.00000`, `5/5` exact (`SHA=6c8e29923977` — 0-ULP bit-exact text-only output, matching `arm9`).
+  - `a11_w4_s10` vs `href_w4max_s10`: **`cos=0.9832815`**, `max=2.23223`, `5/5` exact (`top1=11`).
+  - `a11_w4_s32` vs `href_w4max_s32`: **`cos=0.8931922`**, `max=4.37811`, `2/5` (`top1=576`; note stayed `0.8932` vs `arm8 0.9096–0.9244` even with `dn_wy_hmx` disabled — originated in `arm9` `Q8_K512`/`w_sg` rounding across 40L MoE).
+  - Adreno 840v2 recordable queues (`--tier2-mode trio -v`, `V3_bal 7G pp4 tg16 off`): **`rec_replays=612` / `612` calls (`100.0%` replay, `8/8` ION zero-copy, `fallback=0`)**, `tier2_gpu 0.3 GB/s` (`949.8 MiB / 3,245.8 ms`), `tier2_neon 0.6 GB/s` (`1,882.3 MiB / 3,294.2 ms`).
 
 ### 14.1 `DFlash2` `odd nv32` Kill, Code-Edit `SAM`, Prefill `gdn` & Zero-Overhead Vision CCC (`2,112 MHz`)
 - **`DFlash2` `df2` DSP time (falsifier `<= 1,700 ms` — CRUSHED!):**
@@ -554,4 +560,63 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 | `qwen4_vision_q8.q4v` (`golden_224.jpg` 4:2:0)* | `neon-cpu` / `opencl` | `8,763.4 / 116,624.3 ms` | `0.8564026 / 0.8564023` | `0.5654` | `5.422e-01` |
 
 *\*`golden_224.jpg` matches `cpu↔gpu` to 7 digits (`0.8564026` vs `0.8564023`); the gap vs the lossless PNG oracle is `4:2:0` lossy JPEG smoothing on the 1-px `(x^y)&255` XOR blue checkerboard (Section `#270` verified `flat_cos=0.999945` vs `PIL`-decoded JPEG RGB).*
-- **Action item caught live:** v1 un-tiled OpenCL ViT is **`16.8×` slower** than `neon-cpu` (`116.3 s` vs `6.93 s`; `227.5 s` on `384×256`), which caused `--vision-backend auto` in Step 5B (`timeout 240`) to hit `RC=124` right after handing embeddings to the DSP. Change `--vision-backend auto` default to `neon-cpu` until tiled FP16 Adreno / Hexagon v81 HMX ViT ships, then re-run Step 5B (`shapes_384x256.{png,jpg}`) once ADB is reconnected (`<DEVICE_SERIAL>` disconnected right at `23:18`).
+- **Action items caught live (for `host-runtime` / `dsp-kernels`):**
+  1. **`--vision-backend auto` picks un-tiled OpenCL (`15.1–70.5×` slower than `neon-cpu`):** On SM8850, Adreno OpenCL 27L ViT takes `104.8 s` (`fp16`) / `116.3 s` (`q8`) on `224×224` vs `6.93 s` on Oryon `neon-cpu` (`15.1–16.8×`), and `227.5 s` on `384×256` vs **`3.23–3.49 s`** (at `7G` budget, `4.1 GB` `MemAvail`) or `11.70 s` (under `9.5G` budget, `643 MB` `MemAvail`) on `neon-cpu`. **Fix:** default `--vision-backend auto` to `cpu` (`neon-cpu`) until tiled FP16 Adreno / Hexagon v81 HMX ViT lands.
+  2. **Post-OpenCL DSP `rc=-11` after `227.5 s` GPU encode:** All 3 initial Step 5B runs using `opencl` (`227.5 s` encode) exited with `Q4_OP_FORWARD_TRUNK failed: op=10 rc=-11 cpl_st=0 hw_err=0x0 dsp_state=3` (`mb_layer=5/14/22`, `0.72–2.86 s` into prefill; `prefill_ok` guard exited cleanly with `0.0 tok/s`). Switching strictly to `--vision-backend cpu` (`3.23–11.70 s` encode) yielded **`4/4` `RC=0` PASS** on the exact same binaries and models (`3` CLI + `1` live HTTP `:8080`). Investigate FastRPC idle-session / GPU-NPU thermal-resource state after multi-minute OpenCL workloads.
+  3. **Memory headroom guidance with Vision:** At `--ram-budget-mb 9728` (`9.5G`), `DMA-BUF 9,717 MB` left only `643.4 MB` `MemAvailable` during `384×256` ViT encode (slowing CPU ViT from `3.23–3.49 s` to `11.70 s`). Use `--ram-budget-mb 7168–8192` for Vision on 16 GB devices (`MemAvail ≈ 4.1 GB`).
+
+### 14.4 Live End-to-End Multimodal Vision Generation & HTTP `:8080` API (`arm11_vision` + `q4-npu-v35`, `--vision-backend cpu`, `2,112 MHz`)
+*Ground truth for `shapes_384x256.{png,jpg}` (`grid 8×12, 96 visual tokens, 2048D`, `--spec off --think off --greedy`): **Red square/rectangle (left), Blue circle (center), Green vertical rectangle/bar (right)**.*
+
+| Run / Interface | Pack (`RAM budget`) | Input | ViT Encode (`neon-cpu`) | `read` tok/s | `write` (`zm`) | `tok/s/GHz` (`w / zm`) | Cache Hit | `VmRSS` / `DMA-BUF` / `Avail` | Output Verdict (3/3 Left→Right) |
+|---|---|---|---:|---:|---|---:|---:|---|---|
+| CLI `mm_cpu_iq13g_png` (`RC=0`) | `V3_iq_13g` (`9.5G`) | `shapes_384x256.png` | `11,702.5 ms` | `6.7` (`139t, 20.70s`) | **`6.2`** (`10.3`) | `2.94 / 4.88` | `70.9%` | **`24.6 MB`** / `9,717.3` / `643.4 MB` (`53.0°C`) | **PASS 3/3** — `Red Square`, `Blue Circle`, `Green Rectangle` |
+| CLI `mm_cpu_iq13g_jpg` (`RC=0`) | `V3_iq_13g` (`7G`) | `shapes_384x256.jpg` | **`3,229.1 ms`** | `6.5` (`139t, 21.36s`) | `5.7` (`12.1`) | `2.70 / 5.73` | `52.6%` | `36.8 MB` / `7,157.3` / `4,100.8 MB` (`49.9°C`) | **PASS 3/3** — `Red Square (Leftmost)`, `Blue Circle (Middle)`, `Green Rectangle (Rightmost)` |
+| CLI `mm_cpu_max17g_png` (`RC=0`) | `V3_max_17g` (`7G`) | `shapes_384x256.png` | **`3,494.3 ms`** | `6.3` (`139t, 21.91s`) | `4.1` (**`12.8`**) | `1.94 / 6.06` | `37.3%` | **`24.6 MB`** / `7,157.3` / `4,065.5 MB` (`50.7°C`) | **PASS 3/3** — `Red Square (Leftmost)`, `Blue Circle (Middle)`, `Green Rectangle (Rightmost)` |
+| HTTP `:8080` Text-Only (`6.80 s`) | `V3_iq_13g` (`7G`) | `"Reply with only the number 42."` | `—` (`0 ms`) | `4.96` | `6.09` | `2.88 / —` | `—` | `53.2 → 44.4 MB` (**`0 MB` vision delta**), `O_DIRECT=true` | **PASS** — exact `'42'` (`reasoning=None`) |
+| HTTP `:8080` Multimodal (`32.09 s` wall) | `V3_iq_13g` (`7G`) | `image_url` base64 PNG (`shapes_384x256.png`) | `neon-cpu` (incl. in `32.09 s`) | **`6.82`** | `5.79` | `2.74 / —` | `—` | `44.4 → 45.1 MB` (**ViT `munmap`'d**), `DMA-BUF 7,157.3 MB` | **PASS 3/3** — `Red square (leftmost)`, `Blue circle (middle)`, `Green rectangle (rightmost)` |
+
+- **Promoted on-device active binaries (`SHA-256` verified):**
+  - `/data/local/tmp/q4/libq4_dsp_skel.so` ← `skel_arm11/libq4_dsp_skel.so` (`adf34c99c8130d94d5a501c767df125c1c6a91a6a2eeface3a90761b80ecedca`)
+  - `/data/local/tmp/q4/q4-npu` ← `q4-npu-v35` (`0eee0931ed76779b4863d2970cfd764a90f662ece2a7a901fa10f8779f9edaac`)
+  - Preserved all prior `skel_arm*`, `q4-npu-v34/v35`, `.q4rm`, `.q4v`, and `vision_golden/` artifacts; all temporary run logs cleaned and `engram_bf16.q4e` `O_DIRECT=true` confirmed. (`/v1/models`: `qwen4-35b-a3b-q4-rm11-hvx-v3_iq_13g-fnt_i8_4mpy`.)
+
+
+## 15. Addendum — `arm12`/`arm13`/`arm14` & `q4-npu-v36`/`v37` Live Showdown (`10.6 tok/s` Decode, `16.5 tok/s` Zero-Miss, `10.6 tok/s` Prefill, `90.9%` Cache Hit, `2.37×` MoE Speedup)
+
+- **Environment & normalization:** Snapdragon 8 Elite Gen 5 (`SM8850`), stock HVX clock **`2,112 MHz`** (zero overclock), USB-C ADB, AC charging (`80%`), battery `30.0 → 37.0°C` (`ΔT` logged per run), SoC sensor `52.3–58.0°C`, `MemAvailable >= 10.2 GB` drain-wait enforced between runs (eliminates transient 1–2 s Android deferred `dma_buf` pool reclaim), **`scalar_fallbacks=0`**, **`tile32_scalar_fallbacks=0`**, `tokenizer.q4t`, `--tier2-mode dma40 --ram-budget-mb 9728 --think off --greedy`.
+- **What landed (0 ABI break):**
+  - **`q4-npu-v36` (`9e71ce93ac0b`, `340/340` unit tests PASS):** `EC_MAX_CLASSES 4 → 16` greedy exact min-waste adjacent-pair size bucketing (`+616` warm experts on `V35_zipf_12g`, `+340` on `V3_bal_11g`, `+240` on `V3_iq_13g` at identical `9,673 MiB` `dma_buf`), Zipf-demand-aware Tier-2 slab budgeting seeded via `q4_ecache_load_profile(..., false, 0.70)` prior to `q4_ecache_attach_tier2()`, fixed descending `preload_from_profile()` `prot.tail` inversion with `push_back`, `H=8` multiplicative decayed-frequency eviction, `batch_k >= 32` prefill cold-admission (`--prefill-cold-admit 0|1`), default `64 MiB` bounded PLE/Engram LRU row cache (`--engram-cache-mb` / `--ple-cache-mb`) + 4 KiB mid-file `O_DIRECT` byte-verification self-test, `--vision-backend auto` defaulting to Oryon `neon-cpu`, `--vision-preset <64..1024>`, `GET /health`, `--loop-guard`, adaptive `--ngram-first` cooldown, and `dlopen("libandroid.so")` ADPF `APerformanceHintManager` hint session.
+  - **`q4-npu-v37` (`acdb1fe0726c`, `340/340` PASS, exact 4 `NEEDED`):** additive `--layer-major <0|1>` whole-prompt prefill over `Q4_STEP_FLAG_RESIDUAL_IN` (`1<<20`) / `Q4_STEP_FLAG_RESIDUAL_OUT` (`1<<21`) in `include/q4_ipc.h` (`0` struct change).
+  - **`arm12_gdn_rocket.so` (`5d30bd00a014`, `0 DT_NEEDED`, `0` spills):** 3 hand-scheduled Hexagon v81 VLIW `.S` kernels (`q4_hvx_copy_64k_v81`, `q4_hvx_gdn_gemm_8x64_f32_v81`, `q4_hvx_gdn_rank8_update_f32_v81` cutting `S` passes `8×`), exact 3-step factored `8×8` WY inverse `(I - N)(I + N^2)(I + N^4)`, `GDN_PAIR` dual-head VTCM residency (`~25×` fewer `expf()`), and fixed `dn_commit_worker` passing scalar `use_ref=1` on speculative accepts.
+  - **`arm13_layermajor.so` (`1c7040cfb4d4`, `0 DT_NEEDED`, `0` spills):** `arm12` + `Q4_STEP_FLAG_RESIDUAL_IN/OUT` + fixed `NG-HW-VTCM-SCALAR` trap in `dsp/moe_fused.c` `moe_eval_expert()` (`g_buf`/`u_buf` moved from `vtcm->moe.inter` back to 128B-aligned L1D-cached DDR `ctx->buf_moe_g`/`buf_moe_u`, lifted fused `FNT-i8` gate+up cap to `nt <= ctx->max_batch_k`).
+  - **`arm14_silu_rocket.so` (`20d443583c25`, `0 DT_NEEDED`, `0` spills):** `arm13` + 32-wide HVX SwiGLU (`q4_hvx_silu_mul_f32_inplace`, degree-5 minimax `exp2` + magic round + 3-step NR reciprocal, `.qf32` `NG-ISA-11` safe) in routed & shared MoE + single-pass 32-wide HVX `q4_hvx_scale_copy_f32()` for canonical `y_slots` writeback + lowered parallel `FNT-i8` activation packing threshold `ng512_tot 8 → 2`.
+- **Golden parity gate (`arm14` + `q4-npu-v37`, `V3_bal_11g`, `tok1_id=760`):**
+  - `RC=0`, **`top1_id = 2614`**, **`top5_match = 5/5`**, **`rollback_exact = true`**, **`rollback_max_abs_diff = 0`**, `nan=0`, `inf=0`.
+  - vs `href_v3_bal11g_tok1`: **`cos = 0.9999398`**, `max = 0.19448` (`5/5` exact). vs BF16 oracle: `cos = 0.9947722` (`top1=2614` exact).
+
+### 15.1 Live Real-Tokenizer Progression (`2,112 MHz` Stock, `9.5G dma40`, `tokenizer.q4t`)
+
+| Workload / Pack | Engine + Host | `read` (`tok/s` / s) | `write` (`zm`) | `tok/s/GHz` (`w / zm`) | Spec (`AL`) | Preloaded / Hit % | UFS MB | `moe_hit / miss` (ms) | `total` (ms) | Temp (`batt` / SoC) | Output SHA |
+|---|---|---:|---:|---:|---|---|---:|---:|---:|---|---|
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `arm11 + v35` `off` | `6.0` (`6.54 s`) | `6.9` (`12.6`) | `3.27 / 5.97` | `off (1.00)` | `5,902` / `67.7%` | `13,274` | `777 / 7,251` | `15,684` | `35.0 / 52.6°C` | `87609ab9ab31` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `arm13 + v37` `off` | `9.4` (`4.13 s`) | `7.2` (`11.1`) | `3.41 / 5.26` | `off (1.00)` | `6,518` / `90.7%` | `8,554` | `570 / 4,207` | `12,864` | `35.0 / 52.6°C` | `93abf3bd08eb` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | **`arm14 + v37` `off`** | **`10.6`** (`3.68 s`) | **`9.8`** (`11.8`) | **`4.64 / 5.59`** | `off (1.00)` | **`6,518` / `90.9%`** | **`8,524`** | **`472 / 3,228`** | `10,111` | `36.0 / 56.5°C` | **`87609ab9ab31`** |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `arm14 + v37` `mtp d=1 sl` | `9.3` (`4.22 s`) | `10.4` (`13.8`) | `4.92 / 6.53` | `88% (1.83)` | `6,518` / `86.0%` | `9,686` | `453 / 3,013` | `9,982` | `36.0 / 56.1°C` | **`87609ab9ab31`** |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | **`arm14 + v37` `mtp d=3 sl`** | `9.9` (`3.94 s`) | **`10.6`** (**`15.2`**) | **`5.02 / 7.20`** | `83% (3.37)` | `6,518` / `79.5%` | `10,504` | `431 / 2,782` | **`9,602`** | `36→37 / 56.5°C` | `e42eccbb66ec` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `arm14 + v37` `mtp d=5 sl` | `9.8` (`3.98 s`) | `9.8` (`14.2`) | `4.64 / 6.72` | `73% (4.27)` | `6,518` / `77.7%` | `10,843` | `435 / 2,832` | `10,170` | `37.0 / 58.0°C` | `e42eccbb66ec` |
+| C11 palindrome `39+64` (`V35_zipf_12g`) | `arm14 + v37` `df2 d=4 sl` | `9.6` (`4.05 s`) | `8.6` (`14.9`) | `4.07 / 7.05` | **`86% (4.00)`** | `6,518` / `82.1%` | `9,196` | **`425 / 2,720`** | `11,212` | `37.0 / 55.3°C` | `e42eccbb66ec` |
+| C11 palindrome `39+64` (`V3_bal_11g`) | `arm14 + v37` `mtp d=3 sl` | `9.6` (`4.04 s`) | **`10.1`** (**`15.2`**) | `4.78 / 7.20` | `83% (3.37)` | **`7,010`** / `83.6%` | `10,354` | `526 / 2,843` | `9,929` | `37.0 / 54.2°C` | `369054f444a3` |
+| C11 palindrome `39+64` (`V3_iq_13g` ★★) | `arm14 + v37` `mtp d=3 sl` | `9.3` (`4.21 s`) | `8.4` (**`16.5`**) | `3.98 / `**`7.81`** | **`87% (3.37)`** | **`5,866`** / `73.7%` | `12,734` | `444 / 3,186` | `11,407` | `37.0 / 53.4°C` | `5f8117a6aeb2` |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | `arm11 + v35` `off` | `5.7` (`66.84 s`) | `6.9` (`11.5`) | `3.27 / 5.45` | `off` | `5,902` / `68.0%` | `16,418` | `2,732 / 47,844` | `71,011` | `36.0 / 55.3°C` | `c9365bb86f23` |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | `arm13 + v37` `off LM=0` | `9.0` (`42.21 s`) | `7.3` (`10.5`) | `3.46 / 4.97` | `off` | `6,518` / `83.2%` | `11,486` | `1,832 / 24,049` | `46,106` | `36→37 / 54.2°C` | `2818a7c2a3a0` |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | `arm13 + v37` `off LM=1` | `8.9` (`42.31 s`) | `7.1` (`10.8`) | `3.36 / 5.11` | `off` | `6,518` / `87.5%` | `10,255` | `3,370 / 22,505` | `46,178` | `37.0 / 56.1°C` | **`2818a7c2a3a0`** |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | **`arm14 + v37` `off LM=0`** | **`9.8`** (`38.52 s`) | **`9.5`** (`12.5`) | **`4.50 / 5.92`** | `off` | `6,518` / `82.0%` | `11,826` | **`1,507 / 19,793`** | **`41,391`** | `37.0 / 56.9°C` | `c1ea2ec66128` |
+| Long prompt `378+32 c64` (`V35_zipf_12g`) | `arm14 + v37` `off LM=1` | `9.7` (`38.98 s`) | `6.8` (`12.1`) | `3.22 / 5.73` | `off` | `6,518` / **`87.2%`** | **`10,336`** | `2,756 / 18,428` | `43,031` | `37.0 / 53.8°C` | **`c1ea2ec66128`** |
+| Long prompt `378+16 c64` (`V3_max_17g` ★★★) | `arm13 + v37` `off LM=0 / 1` | `8.7 / 8.4` | `5.4 / 5.7` (`13.5 / 13.9`) | `2.56 / 2.70` | `off` | `4,418` / `58.1→`**`67.7%`** | `25,009→`**`20,876`** | `27,341 / 27,493` | `45,808 / 47,255` | `37.0 / 54.9°C` | **`30579f7cca43`** |
+| Vision `384×256` (`7G`, `V3_iq_13g`, preset `64`) | `arm13 + v37` **`auto`** | **`8.7`** (`10.37 s`) | `5.7` (`14.0`) | `2.70 / 6.63` | `off` | `3,632` / `44.4%` | `11,620` | `679 / 4,259` | `11,644` | `37.0 / 54.9°C` | **PASS 3/3** (`3.87 s` ViT) |
+
+- **Promoted on-device active binaries (`SHA-256` verified):**
+  - `/data/local/tmp/q4/libq4_dsp_skel.so` ← `dsp/build/arm14_silu_rocket.so` (`20d443583c258c24cd2923ad1aea67e6d3cda657dc9d7957e47989c2ee5d786f`, `0 DT_NEEDED`)
+  - `/data/local/tmp/q4/q4-npu` ← `src/build/q4-npu-v37` (`acdb1fe0726c1a0b0d392cee615ae2e588ae77aaebf4b52df4c9ba5dcbcfa3eb`, exact 4 `NEEDED`)
+  - Offline Quant v4 (`hw_quant/v4/`): clean-room `FITQ SyAv` (`t2/t2p5/t3/t4`) + `FWHT-{64,128,512}` spec (`SPEC_FITQ_V4.md`, mapping `V4_fitq_ram95g = 9.496 GiB` total `dma_buf`, `0%` UFS expert misses), `fitq_ref.h`, `fitq_syav_codecs.py`, and `colab_v4_fitq_pilot.py` verified at `max_u8_diff=0` across `65,536` weights (awaiting GPU runtime capacity for the real-tensor `L00/L15/L24/L36` Rule #1 gate).

@@ -1409,6 +1409,9 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
         }
         q4_dbg_emit(ctx, Q4_DBG_POST_EMBD, Q4_LAYER_GLOBAL, "post_embd_R",
                     R + (size_t)(K - 1u) * 8192u, 8192u * sizeof(float));
+    } else if ((cmd->flags & Q4_STEP_FLAG_RESIDUAL_IN) && cmd->embd_in_vaddr) {
+        /* Layer-major whole-prompt prefill (arm13): restore 4-stream FP32 residual [K, 8192]. */
+        memcpy(R, (const void *)(uintptr_t)cmd->embd_in_vaddr, (size_t)K * 8192u * sizeof(float));
     }
 
     /* Optional PLE embeddings [K, 2048] (loaded on whichever slice executes Q4_PLE_LAYER_ID=1,
@@ -1544,8 +1547,11 @@ int q4_engine_forward_trunk(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t 
     if (held_hmx) q4_session_unlock_hmx(ctx->sess);
     free(ple_emb_alloc);
 
-    /* Non-final LAYER_RANGE slice: keep ctx->buf_R & shadow resident, defer seq_len/output_hc/lm_head! */
+    /* Non-final LAYER_RANGE slice: save 4-stream residual if RESIDUAL_OUT set, else keep ctx->buf_R resident. */
     if (!is_final_slice) {
+        if ((cmd->flags & Q4_STEP_FLAG_RESIDUAL_OUT) && cmd->hidden_out_vaddr) {
+            memcpy((void *)(uintptr_t)cmd->hidden_out_vaddr, R, (size_t)K * 8192u * sizeof(float));
+        }
         return Q4_OK;
     }
 

@@ -38,8 +38,10 @@ static void print_usage(const char *prog) {
         "  --kv-fmt auto|k8v4|int8|fp16 QSA KV cache format (default: auto)\n"
         "  --io-threads <N>            Expert O_DIRECT pread threads (default: 8)\n"
         "  --engram-threads <N>        Engram O_DIRECT pread threads (default: 8)\n"
-        "  --engram-cache-mb <N>       Optional Engram LRU row cache in MiB (default: 0 = 0-RAM!)\n"
+        "  --engram-cache-mb <N>       Bounded PLE/Engram LRU row cache MiB (def: 64; 0=0-RAM; alias: --ple-cache-mb)\n"
         "  --prefetch-experts <0..8>   Speculative cross-layer O_DIRECT prefetch (default: 0)\n"
+        "  --prefill-cold-admit <0|1>  Admit unseen prefill (K>=32) experts at LRU tail (default: 1)\n"
+        "  --layer-major <0|1>         Layer-major whole-prompt prefill (1x cold UFS read; def: 0)\n"
         "  --prefix-cache-dir <dir>    Whole-state .q4pc prefix cache w/ pre-<think> anchor\n"
         "  --idle-power-ms <ms>        Tandem idle DCVS release (default: 15000 --serve, 0 --bench)\n"
         "  --cpu-ref                   Force CPU reference/mock backend\n"
@@ -50,9 +52,10 @@ static void print_usage(const char *prog) {
         "  --no-shortlist              Disable 1-bit FWHT lm_head draft shortlist (default)\n"
         "  --vision <model.q4v>        Lazy Q4V1 vision tower (0 MB RAM when no image is given)\n"
         "  --image <path>              Input image (PNG/JPEG/BMP/PPM; repeatable up to 16)\n"
-        "  --vision-backend auto|gpu|cpu  Vision encoder backend (default: auto)\n"
+        "  --vision-backend auto|gpu|cpu  Vision encoder backend (default: auto -> neon-cpu)\n"
         "  --vision-min-pixels <N>     Override Q4V1 min_pixels (e.g. 0 for 224x224 golden)\n"
         "  --vision-max-pixels <N>     Cap vision pixel area (default: 1048576 = 1024 toks)\n"
+"  --vision-preset <N>         Photo token budget preset: 64|128|192|256 (sets max-pixels=N*1024)\n"
         "  --vision-dump-emb <out.q4ve>   Dump encoded first --image embedding as Q4VE record\n\n"
         "Modes:\n"
         "  --serve                     Run HTTP server + embedded dark mobile UI\n"
@@ -94,6 +97,7 @@ static void print_usage(const char *prog) {
         "  --min-p <f>                 Min-p relative threshold (default: 0.0)\n"
         "  --rep-penalty <f>           Repetition penalty (default: 1.0)\n"
         "  --presence-penalty <f>      OpenAI flat presence penalty (default: 0.0, B8)\n"
+        "  --loop-guard <0..64>        Stop on >=N repeats of a 4..32-tok tail (default: 0 = off)\n"
         "  --greedy                    Shortcut for --temp 0 --top-k 1\n"
         "  --seed <u64>                Deterministic PRNG seed (0 = random)\n"
         "  --max-tokens <N>            Max generated tokens (default: 1024)\n"
@@ -492,6 +496,15 @@ int main(int argc, char **argv) {
             NEED_ARG();
             ecfg.vision_max_pixels = (uint32_t)strtoul(argv[++i], NULL, 10);
         }
+        else if (strcmp(a, "--vision-preset") == 0) {
+            NEED_ARG();
+            unsigned long tok_p = strtoul(argv[++i], NULL, 10);
+            if (tok_p != 64ul && tok_p != 128ul && tok_p != 192ul && tok_p != 256ul &&
+                tok_p != 512ul && tok_p != 1024ul) {
+                fprintf(stderr, "Invalid --vision-preset (use 64|128|192|256|512|1024)\n"); return 2;
+            }
+            ecfg.vision_max_pixels = (uint32_t)(tok_p * 1024ul);
+        }
         else if (strcmp(a, "--vision-dump-emb") == 0) { NEED_ARG(); vis_dump_emb = argv[++i]; }
         else if (strcmp(a, "--expert-profile") == 0) { NEED_ARG(); ecfg.expert_profile_in = argv[++i]; }
         else if (strcmp(a, "--save-profile") == 0) { NEED_ARG(); ecfg.expert_profile_out = argv[++i]; }
@@ -519,8 +532,35 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--io-threads") == 0) { NEED_ARG(); ecfg.io_threads = atoi(argv[++i]); }
         else if (strcmp(a, "--engram-threads") == 0) { NEED_ARG(); ecfg.engram_threads = atoi(argv[++i]); }
-        else if (strcmp(a, "--engram-cache-mb") == 0) {
+        else if (strcmp(a, "--engram-cache-mb") == 0 || strcmp(a, "--ple-cache-mb") == 0) {
             NEED_ARG(); ecfg.engram_cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+        }
+        else if (strcmp(a, "--prefill-cold-admit") == 0) {
+            NEED_ARG();
+            const char *pv = argv[++i];
+            if (strcmp(pv, "0") == 0) ecfg.prefill_cold_admit = false;
+            else if (strcmp(pv, "1") == 0) ecfg.prefill_cold_admit = true;
+            else { fprintf(stderr, "Invalid --prefill-cold-admit (use 0|1)\n"); return 2; }
+        }
+        else if (strcmp(a, "--layer-major") == 0) {
+            NEED_ARG();
+            const char *lv = argv[++i];
+            if (strcmp(lv, "0") == 0) ecfg.layer_major_prefill = false;
+            else if (strcmp(lv, "1") == 0) ecfg.layer_major_prefill = true;
+            else { fprintf(stderr, "Invalid --layer-major (use 0|1)\n"); return 2; }
+        }
+        else if (strcmp(a, "--loop-guard") == 0) {
+            NEED_ARG();
+            const char *lv = argv[++i];
+            char *endp = NULL;
+            if (!lv[0] || lv[0] == '-') {
+                fprintf(stderr, "Invalid --loop-guard (use 0..64)\n"); return 2;
+            }
+            unsigned long lg = strtoul(lv, &endp, 10);
+            if (!endp || *endp != '\0' || lg > 64ul) {
+                fprintf(stderr, "Invalid --loop-guard (use 0..64)\n"); return 2;
+            }
+            gp.loop_guard = (uint32_t)lg;
         }
         else if (strcmp(a, "--idle-power-ms") == 0) {
             NEED_ARG(); ecfg.idle_power_ms = (uint32_t)strtoul(argv[++i], NULL, 10);

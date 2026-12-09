@@ -2264,7 +2264,9 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
 
     vis_ocl_t ocl;
     memset(&ocl, 0, sizeof(ocl));
-    if ((o.backend == Q4_VIS_BACKEND_GPU) || (o.backend == Q4_VIS_BACKEND_AUTO && N >= 64u)) {
+    /* #285#1: default Q4_VIS_BACKEND_AUTO to Oryon NEON 6T cpu (15-70x faster live than
+     * un-tiled OpenCL: 3.23s vs 227.5s on 384x256). Use --vision-backend gpu explicitly. */
+    if (o.backend == Q4_VIS_BACKEND_GPU) {
         (void)vis_ocl_try_init(&ocl);
     }
 

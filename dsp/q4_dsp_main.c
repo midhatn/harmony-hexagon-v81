@@ -900,6 +900,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                         q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
                                              (size_t)K * Q4_HIDDEN_SIZE * el_b);
                     }
+                    if (!is_first_slice && (cmd->flags & Q4_STEP_FLAG_RESIDUAL_IN) && cmd->embd_in_vaddr) {
+                        q4_dcache_invalidate((const void *)(uintptr_t)cmd->embd_in_vaddr,
+                                             (size_t)K * 8192u * sizeof(float));
+                    }
                     if (has_ple_layer && (cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
                         uint64_t pva = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : s->state.ple_emb_in_vaddr;
                         if (pva) {
@@ -938,6 +942,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                     if (is_final_slice && (cmd->flags & Q4_STEP_FLAG_SAVE_R_TRUNK) &&
                         s->state.r_trunk_save_vaddr) {
                         q4_dcache_clean((const void *)(uintptr_t)s->state.r_trunk_save_vaddr,
+                                        (size_t)K * 8192u * sizeof(float));
+                    }
+                    if (!is_final_slice && (cmd->flags & Q4_STEP_FLAG_RESIDUAL_OUT) && cmd->hidden_out_vaddr) {
+                        q4_dcache_clean((const void *)(uintptr_t)cmd->hidden_out_vaddr,
                                         (size_t)K * 8192u * sizeof(float));
                     }
                     if (is_final_slice && cmd->hidden_out_vaddr) {

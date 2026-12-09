@@ -305,6 +305,8 @@ int              q4_engram_read_token_embd(q4_engram_ctx_t *ctx,
 
 void             q4_engram_get_stats(const q4_engram_ctx_t *ctx, q4_engram_stats_t *out);
 void             q4_engram_reset_turn_stats(q4_engram_ctx_t *ctx);
+/* #281: 4 KiB mid-file O_DIRECT vs buffered memcmp self-test (1=O_DIRECT ok, 0=buffered fallback, -1=err/mismatch) */
+int              q4_engram_verify_odirect_file(const char *path);
 
 void             q4_engram_set_hash_params(q4_engram_ctx_t *ctx,
                                            const uint64_t mult[3],
@@ -365,6 +367,7 @@ typedef struct q4_expert_cache_stats {
     uint64_t turn_misses;
     uint64_t evictions;
     uint64_t t2_demotions;
+    uint64_t prefill_cold_admits;   /* #281: unseen prefill (K>=32) experts admitted at LRU tail */
     uint64_t t2_copy_bytes;
     uint64_t t2_copy_ns;
     uint64_t t2_offload_experts;       /* Path 3 in-place CPU 6T NEON experts computed */
@@ -434,6 +437,10 @@ void     q4_ecache_bind_shared_table(q4_expert_cache_t *ec,
  * buffers for in-place 6T [2..7] ARM64 NEON vdotq_s32 Tier-2 evaluation via host_offload_bitmap. */
 void     q4_ecache_set_tier2_mode(q4_expert_cache_t *ec, q4_tier2_mode_t mode);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
+/* #281: O(1) multiplicative decayed frequency (H=8) & prefill (K>=32) cold-admission */
+void     q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable);
+void     q4_ecache_advance_pass(q4_expert_cache_t *ec);
+double   q4_ecache_get_decay_weight(const q4_expert_cache_t *ec);
 /* Stage-3b (#83/#204): bounded cross-layer O_DIRECT expert prefetch (0..8, default 0 = off). */
 void     q4_ecache_set_prefetch(q4_expert_cache_t *ec, uint32_t max_per_layer);
 uint32_t q4_ecache_get_prefetch(const q4_expert_cache_t *ec);
@@ -739,8 +746,10 @@ typedef struct q4_engine_config {
     bool        tier2_mode_explicit; /* #245: true when caller explicitly set --tier2-mode */
     uint32_t    gpu_t2_share;     /* #196: % of Tier-2 jobs sent to Adreno in trio mode (default 35) */
     bool        no_dmabuf_sync;   /* #62 A/B flag: skip DMA_BUF_IOCTL_SYNC (coherent SM8850) */
-    /* Stage-3b zero-intelligence-loss Hyperflare flags (#72/#83, all off by default!) */
-    uint32_t    engram_cache_mb;  /* 0 = strict 0-RAM streaming (default!) */
+    /* Stage-3b/v3.6 lossless cache & power controls (#72/#83/#281) */
+    uint32_t    engram_cache_mb;  /* #281: bounded PLE/Engram LRU row cache MiB (def: 64; 0 = strict 0-RAM) */
+    bool        prefill_cold_admit; /* #281: admit unseen prefill (K>=32) experts at LRU tail (def: true) */
+    bool        layer_major_prefill;/* v3.7/arm13: layer-major whole-prompt prefill (1x cold expert UFS read) */
     uint32_t    idle_power_ms;    /* 0 = always active (default in bench); 15000 in --serve */
     const char *prefix_cache_dir; /* NULL = disabled; dir for whole-state .q4pc checkpoints */
     uint32_t    prefetch_experts; /* 0..4 speculative cross-layer O_DIRECT prefetch (default 0) */
@@ -879,6 +888,17 @@ int          q4_engine_state_commit(q4_engine_t *eng, uint32_t n_keep, uint32_t 
 bool         q4_engine_supports_nomut_verify(const q4_engine_t *eng);
 uint64_t     q4_engine_rollback_count(const q4_engine_t *eng);
 
+bool         q4_engine_supports_layer_major(const q4_engine_t *eng);
+int          q4_engine_prefill_layer_major(q4_engine_t *eng,
+                                           const int32_t *tokens,
+                                           const uint32_t *chunk_lens,
+                                           uint32_t n_chunks,
+                                           uint32_t start_pos,
+                                           const int32_t *hist_tokens,
+                                           uint32_t mtp_start,
+                                           bool want_mtp_r,
+                                           float *out_logits);
+
 int          q4_engine_forward(q4_engine_t *eng,
                                const int32_t *tokens,
                                uint32_t n_tok,
@@ -991,6 +1011,7 @@ typedef struct q4_gen_params {
     bool               ngram_first;     /* #204/#245: greedy-only SAM suffix draft before MTP/DFlash2 */
     bool               hybrid_spec;     /* #245: HybridSpec (arXiv:2611.04055) dynamic m in {1,2,3,4,6,7} */
     uint32_t           sam_max_k;       /* #245/#255: explicit SAM draft cap [1..15] (0 -> adaptive: def 6 chained) */
+    uint32_t           loop_guard;      /* #281: stop on >=N repeats of trailing 4..32-tok span (0=off, max 64) */
     /* #260: optional encoded image spans matching <|image_pad|> runs in prompt_ids (NULL on text-only) */
     const q4_vis_span_t *vis_spans;
     uint32_t             n_vis_spans;
@@ -1088,6 +1109,8 @@ void      q4_spec_auto_choose_cost(const q4_hw_info_t *hw,
                                    uint32_t *out_draft_n);
 /* #255: adaptive SAM cap (explicit >0 honored; else def 6 chained when hit<92%, 4 if <75%) */
 uint32_t  q4_sam_adaptive_cap(uint32_t explicit_max_k, bool chained, double cache_hit_pct);
+/* #281: true iff trailing gen_toks[0..n_gen-1] ends with >= min_repeats consecutive copies of a 4..32-tok span */
+bool      q4_loop_guard_triggered(const int32_t *gen_toks, size_t n_gen, uint32_t min_repeats);
 
 /* #245: auto-select dma40 on TRELLIS32 FNT-i8 packs unless --tier2-mode explicit */
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
