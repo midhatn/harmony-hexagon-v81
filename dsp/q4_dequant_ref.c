@@ -9,6 +9,7 @@
 #endif
 
 #include "q4_dsp_internal.h"
+#include "../hw_quant/v4/fitq_ref.h"
 #include <string.h>
 #include <math.h>
 
@@ -95,6 +96,9 @@ size_t q4_trellis32_tile_bytes(uint16_t qtype) {
     }
     if (qtype >= Q4_QT_HVX_FNTI8_4_512 && qtype <= Q4_QT_HVX_FNTI8_8_512) {
         return 64u + 1024u * (size_t)(4u + (qtype - Q4_QT_HVX_FNTI8_4_512));
+    }
+    if (qtype >= Q4_QT_HVX_FITQ_T2 && qtype <= Q4_QT_HVX_FITQ_T4) {
+        return (size_t)fitq_tile_words((int)(qtype - Q4_QT_HVX_FITQ_T2)) * 128u;
     }
     return 0u;
 }
@@ -375,6 +379,28 @@ int q4_dequant_row_ref(uint16_t qtype, uint8_t layout_mode, uint32_t qmode,
     }
     if (layout_mode == Q4_LAYOUT_HVX_TRELLIS32) {
         return dequant_row_trellis32(qtype, scale_exp_bias, base, row_idx, n_cols, out);
+    }
+    if (layout_mode == Q4_LAYOUT_HVX_FITQ32) {
+        q4_fitq_mat_hdr_t hdr;
+        memcpy(&hdr, base, sizeof(hdr));
+        if (hdr.magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
+        const uint32_t nw = fitq_tile_words((int)hdr.code_id);
+        if (nw == 0u || row_idx >= hdr.n_rows || n_cols != hdr.n_cols) return Q4_ERR_INVALID_ARG;
+        const uint32_t band = row_idx >> 9;
+        const uint32_t lane = (row_idx >> 4) & 31u;
+        const uint32_t r    = row_idx & 15u;
+        const uint32_t n_kt = n_cols >> 4;
+        const uint32_t *bt  = (const uint32_t *)(base + hdr.tiles_off) + (size_t)band * n_kt * nw * 32u;
+        const float sr = q4_f16_to_f32_bits(rd_u16(base + hdr.srow_off + (size_t)row_idx * 2u));
+        const float sc = hdr.unit_f32 * sr * (1.0f / 256.0f);
+        uint8_t tile_u8[256];
+        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+            fitq_decode_tile32_lane(bt + (size_t)kt * nw * 32u, lane, (int)hdr.code_id, tile_u8, NULL);
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                out[kt * 16u + c] = (float)(256 * (int32_t)tile_u8[r * 16u + c] - hdr.c256) * sc;
+            }
+        }
+        return Q4_OK;
     }
     const int is_planar = (layout_mode == Q4_LAYOUT_HVX_PLANAR);
     const float bias_mul = exp2_neg_bias(scale_exp_bias);

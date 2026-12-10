@@ -48,9 +48,10 @@ static const uint32_t FITQ_Q3_K1[4] = {
 #define FITQ_SYAV_S8_BIAS   421     /* 32768 - 32347 (after q ^ 0x80u) */
 #define FITQ_T4_C256        7296    /* 28.5 * 256; q in [0..57], already signed int8! */
 
-#define FITQ_UNIT_T2P5_F32  0.020539f
-#define FITQ_UNIT_T3_F32    0.020900f
-#define FITQ_UNIT_T4_F32    0.120199f
+#define FITQ_UNIT_T2_F32    0.018788149f /* upstream FITQ 1.0: a_opt=1.0428 / SD=55.503072 */
+#define FITQ_UNIT_T2P5_F32  0.020539405f /* 0x3CA84241 */
+#define FITQ_UNIT_T3_F32    0.020899745f /* 0x3CAB35F1 */
+#define FITQ_UNIT_T4_F32    0.12019884f
 
 static inline uint32_t fitq_ks_coarse(int code_id) {
     switch (code_id) {
@@ -107,17 +108,14 @@ static inline uint32_t fitq_syav_step_hvx_u32(uint32_t x, uint32_t step_t) {
 }
 
 /* Exact Q3 split-trellis decode (t4: sc=1, delta=4, q in [0..57]).
- * fine_byte packs four 2-bit fine codes: f[v] = (fine_byte >> (2*v)) & 3u. */
-static inline uint32_t fitq_t4_step_u32(uint32_t x, uint32_t step_t, uint8_t fine_byte) {
+ * Matches canonical upstream Morrowmake/fitq (commit 06529180b5) 4-lane planar
+ * fine-word packing: f_word = (fine_words[t >> 2] >> (2 * (t & 3))) & 0x03030303u. */
+static inline uint32_t fitq_t4_step_u32(uint32_t x, uint32_t step_t, uint32_t fine_word) {
     const uint32_t phase = step_t & 3u;
     const uint32_t A = x * FITQ_Q3_K0[phase];
     const uint32_t B = x * FITQ_Q3_K1[phase];
     const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-    const uint32_t f_word =
-        ((uint32_t)((fine_byte >> 0) & 3u) <<  0) |
-        ((uint32_t)((fine_byte >> 2) & 3u) <<  8) |
-        ((uint32_t)((fine_byte >> 4) & 3u) << 16) |
-        ((uint32_t)((fine_byte >> 6) & 3u) << 24);
+    const uint32_t f_word = (fine_word >> (2u * phase)) & 0x03030303u;
     return c + (f_word << 2);
 }
 
@@ -143,8 +141,7 @@ static inline int fitq_decode_tile_16x16(
         const uint32_t x = fitq_read_win32_msb(tile_words, n_coarse, t, kS);
         uint32_t packed;
         if (code_id == FITQ_CODE_T4) {
-            const uint8_t fb = (uint8_t)((fine_words[t >> 2] >> (8u * (t & 3u))) & 0xFFu);
-            packed = fitq_t4_step_u32(x, t, fb);
+            packed = fitq_t4_step_u32(x, t, fine_words[t >> 2]);
         } else {
             packed = fitq_syav_step_u32(x, t);
         }

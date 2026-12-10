@@ -3891,6 +3891,12 @@ int main(void) {
     test_v3_fnti8_tri_engine();
     test_vision_phase2();
     test_v36_p0_sprint();
+    CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
+          Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
+          strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T4), "HVX_FITQ_T4") == 0 &&
+          strcmp(q4_layout_name(Q4_LAYOUT_HVX_FITQ32), "HVX_FITQ32") == 0,
+          "#294 FITQ 1.0 ABI constants (128B FTQ1 hdr, qtype 60..63, layout 7) & name helpers");
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

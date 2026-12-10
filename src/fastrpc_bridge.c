@@ -247,6 +247,10 @@ const char *q4_qtype_name(uint16_t qt) {
         case Q4_QT_HVX_FNTI8_6_512:    return "HVX_FNTI8_6_512";
         case Q4_QT_HVX_FNTI8_7_512:    return "HVX_FNTI8_7_512";
         case Q4_QT_HVX_FNTI8_8_512:    return "HVX_FNTI8_8_512";
+        case Q4_QT_HVX_FITQ_T2:        return "HVX_FITQ_T2";
+        case Q4_QT_HVX_FITQ_T2P5:      return "HVX_FITQ_T2P5";
+        case Q4_QT_HVX_FITQ_T3:        return "HVX_FITQ_T3";
+        case Q4_QT_HVX_FITQ_T4:        return "HVX_FITQ_T4";
         default:                       return "UNKNOWN";
     }
 }
@@ -260,6 +264,7 @@ const char *q4_layout_name(uint8_t layout) {
         case Q4_LAYOUT_HVX_SWIZZLED:  return "HVX_SWIZZLED";
         case Q4_LAYOUT_HVX_TILE32:    return "HVX_TILE32";
         case Q4_LAYOUT_HVX_TRELLIS32: return "HVX_TRELLIS32";
+        case Q4_LAYOUT_HVX_FITQ32:    return "HVX_FITQ32";
         default:                      return "UNKNOWN";
     }
 }
@@ -697,8 +702,9 @@ static void compute_io_layout(uint32_t vocab, q4_io_layout_t *lo) {
 q4_tier2_mode_t q4_select_default_tier2_mode(bool explicit_mode, q4_tier2_mode_t requested,
                                              bool has_trellis32) {
     if (explicit_mode) return requested;
-    /* #241/#245: dma40 is 3.4-4.6x faster than hybrid-cpu/trio on TRELLIS32 FNT-i8 packs;
-     * keep hybrid-cpu default on TILE32 v1/v2 packs! (dma40 auto-falls back if ext VA unavailable.) */
+    /* #241/#245/#294: dma40 is 3.4-4.6x faster than hybrid-cpu/trio on TRELLIS32 FNT-i8
+     * and native for FITQ32 v4 packs; keep hybrid-cpu default on TILE32 v1/v2 packs!
+     * (dma40 auto-falls back if ext VA unavailable.) */
     return has_trellis32 ? Q4_T2_DMA40 : requested;
 }
 
@@ -2207,19 +2213,28 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (!local.kv_format_explicit && eng->has_rm) {
         local.kv_format = eng->hw.has_kv_v_center ? Q4_KV_FMT_K8V4_G64 : Q4_KV_FMT_INT8_SYM;
     }
-    /* #245: auto-select --tier2-mode dma40 on TRELLIS32 FNT-i8 packs unless user set explicitly */
+    /* #245/#294: auto-select --tier2-mode dma40 on TRELLIS32 FNT-i8 / FITQ32 packs unless explicit */
     if (!local.tier2_mode_explicit && eng->has_rm) {
-        bool has_trellis32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_TRELLIS32);
-        if (!has_trellis32 && eng->rm_experts) {
+        bool has_trellis32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_TRELLIS32 ||
+                              eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_FITQ32);
+        bool has_fitq32 = (eng->rm_hdr.default_layout_mode == Q4_LAYOUT_HVX_FITQ32);
+        if ((!has_trellis32 || !has_fitq32) && eng->rm_experts) {
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
-                if (eng->rm_experts[i].layout_mode == Q4_LAYOUT_HVX_TRELLIS32) {
-                    has_trellis32 = true; break;
+                uint8_t lm = eng->rm_experts[i].layout_mode;
+                if (lm == Q4_LAYOUT_HVX_FITQ32) {
+                    has_trellis32 = true;
+                    has_fitq32 = true;
+                    break;
+                }
+                if (lm == Q4_LAYOUT_HVX_TRELLIS32) {
+                    has_trellis32 = true;
                 }
             }
         }
         q4_tier2_mode_t sel = q4_select_default_tier2_mode(false, local.tier2_mode, has_trellis32);
         if (sel != local.tier2_mode && local.verbose) {
-            fprintf(stderr, "[q4-npu] TRELLIS32 FNT-i8 pack detected: auto-selecting --tier2-mode %s\n",
+            fprintf(stderr, "[q4-npu] %s pack detected: auto-selecting --tier2-mode %s\n",
+                    has_fitq32 ? "FITQ32 v4" : "TRELLIS32 FNT-i8",
                     q4_tier2_mode_to_str(sel));
         }
         local.tier2_mode = sel;
@@ -2423,7 +2438,7 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
         print_scale_audit(f, "rm_scale_audit", &hw->rm_scale_audit);
         if (eng->rm_experts && eng->rm_hdr.expert_count > 0) {
             uint32_t g_cnt[64] = {0}, d_cnt[64] = {0};
-            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fwht = 0;
+            uint32_t min_b = UINT32_MAX, max_b = 0, tile32 = 0, trellis32 = 0, fitq32 = 0, fwht = 0;
             uint64_t sum_b = 0;
             for (uint64_t i = 0; i < eng->rm_hdr.expert_count; i++) {
                 const q4_expert_desc_t *ed = &eng->rm_experts[i];
@@ -2434,13 +2449,14 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
                 sum_b += ed->total_bytes;
                 if (ed->layout_mode == Q4_LAYOUT_HVX_TILE32)    tile32++;
                 if (ed->layout_mode == Q4_LAYOUT_HVX_TRELLIS32) trellis32++;
+                if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32)    fitq32++;
                 if (ed->fwht_block_size > 0) fwht++;
             }
-            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u trellis32=%u fwht=%u\n",
+            fprintf(f, "  experts (%llu): min=%u KiB avg=%.1f KiB max=%u KiB tile32=%u trellis32=%u fitq32=%u fwht=%u\n",
                     (unsigned long long)eng->rm_hdr.expert_count,
                     min_b / 1024u,
                     ((double)sum_b / (double)eng->rm_hdr.expert_count) / 1024.0,
-                    max_b / 1024u, tile32, trellis32, fwht);
+                    max_b / 1024u, tile32, trellis32, fitq32, fwht);
             fprintf(f, "  gate_qtypes   :");
             for (uint16_t q = 0; q < 64; q++) if (g_cnt[q]) fprintf(f, " %s=%u", q4_qtype_name(q), g_cnt[q]);
             fprintf(f, "\n  down_qtypes   :");

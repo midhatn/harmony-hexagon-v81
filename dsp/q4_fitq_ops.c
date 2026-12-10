@@ -1,0 +1,864 @@
+/*
+ * q4_fitq_ops.c — HVX-vectorized epilogue (16x32 vshuff transpose + exact
+ * int64-split DC removal + non-FTZ Sterbenz FP16->FP32), orthonormal
+ * FWHT-512/128 pre/post-sign helpers, symmetric per-vector int8 quantizer
+ * with exact int32 sum_a, and parallel FTQ1 matrix/gate+up dispatch.
+ *
+ * Clean-room Apache-2.0 with Morrowmake/fitq (commit 06529180b5) attribution.
+ * Compiles for both Hexagon v81 (-mv81 -mhvx -mhvx-length=128B) and portable
+ * host-ref C11 (zero VTCM scalar accesses on Hexagon; NG-HW-VTCM-SCALAR safe).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "q4_fitq_v81.h"
+#include "q4_format.h"
+#include "q4_ipc.h"
+#include "../hw_quant/v4/fitq_ref.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __hexagon__
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+extern void *memalign(size_t alignment, size_t size);
+extern void q4_hvx_fwht64_f32_v81(float *x, uint32_t n_blocks);
+#endif
+
+typedef void (*q4_fitq_work_fn_t)(void *arg, uint32_t worker_id, uint32_t n_workers);
+#ifndef Q4_FITQ_STANDALONE_SIM
+extern void     q4_pool_dispatch(struct q4_dsp_session *sess, q4_fitq_work_fn_t fn, void *arg);
+extern uint32_t q4_session_n_workers(const struct q4_dsp_session *sess);
+#else
+static void q4_pool_dispatch(struct q4_dsp_session *sess, q4_fitq_work_fn_t fn, void *arg) {
+    (void)sess;
+    fn(arg, 0u, 1u);
+}
+static uint32_t q4_session_n_workers(const struct q4_dsp_session *sess) {
+    (void)sess;
+    return 1u;
+}
+#endif
+
+static inline float fitq_f16_to_f32_scalar(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp5 = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x3FFu;
+    uint32_t u;
+    if (exp5 == 0x1Fu) {
+        u = sign | 0x7F800000u | (man << 13);
+    } else if (exp5 == 0u) {
+        if (man == 0u) {
+            u = sign;
+        } else {
+            uint32_t su = 0x33800000u; /* 2^-24 exact */
+            float sf;
+            memcpy(&sf, &su, 4);
+            float mag = (float)man * sf;
+            return sign ? -mag : mag;
+        }
+    } else {
+        u = sign | ((exp5 + 112u) << 23) | (man << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void fitq_fwht_scalar_inplace(float *x, uint32_t blk, uint32_t n_blocks) {
+    const float inv = 1.0f / sqrtf((float)blk);
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        float *p = x + (size_t)b * blk;
+        for (uint32_t h = 1u; h < blk; h <<= 1) {
+            for (uint32_t i = 0u; i < blk; i += (h << 1)) {
+                for (uint32_t j = 0u; j < h; ++j) {
+                    float u = p[i + j];
+                    float v = p[i + j + h];
+                    p[i + j]     = u + v;
+                    p[i + j + h] = u - v;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < blk; ++i) p[i] *= inv;
+    }
+}
+
+static void fitq_apply_signs_scalar(float *x, const uint8_t *bits, uint32_t n) {
+    if (!bits) return;
+    uint32_t *xu = (uint32_t *)x;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if ((bits[i >> 3] >> (i & 7u)) & 1u) {
+            xu[i] ^= 0x80000000u;
+        }
+    }
+}
+
+static inline void *fitq_alloc128(size_t bytes) {
+#ifdef __hexagon__
+    return memalign(128u, (bytes + 127u) & ~(size_t)127u);
+#else
+    return malloc(bytes);
+#endif
+}
+
+void q4_fitq_copy_128b(void *dst, const void *src, uint32_t n_bytes) {
+#ifdef __hexagon__
+    if (n_bytes == 0u) return;
+    if (((uintptr_t)src & 127u) == 0u) {
+        const HVX_Vector *s = (const HVX_Vector *)src;
+        const uint32_t nv = n_bytes >> 7;
+        const uint32_t rem = n_bytes & 127u;
+        if (((uintptr_t)dst & 127u) == 0u) {
+            HVX_Vector *d = (HVX_Vector *)dst;
+            for (uint32_t i = 0u; i < nv; ++i) d[i] = s[i];
+        } else {
+            uint8_t *db = (uint8_t *)dst;
+            for (uint32_t i = 0u; i < nv; ++i) {
+                *(HVX_UVector *)(db + (i << 7)) = s[i];
+            }
+        }
+        if (rem) {
+            uint8_t tmp[128] __attribute__((aligned(128)));
+            *(HVX_Vector *)tmp = s[nv];
+            memcpy((uint8_t *)dst + (nv << 7), tmp, rem);
+        }
+        return;
+    }
+#endif
+    memcpy(dst, src, n_bytes);
+}
+
+static inline void fitq_copy_section_safe(void *dst, const uint8_t *base,
+                                          uint32_t off, uint32_t n_bytes, uint32_t cap) {
+    const uint32_t padded = (n_bytes + 127u) & ~127u;
+    if ((uint64_t)off + (uint64_t)padded <= (uint64_t)cap) {
+        q4_fitq_copy_128b(dst, base + off, n_bytes);
+    } else {
+        memcpy(dst, base + off, n_bytes);
+    }
+}
+
+#ifdef __hexagon__
+static const uint32_t k_fitq_bitmask_32[32] __attribute__((aligned(128))) = {
+    1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,
+    1u << 8,  1u << 9,  1u << 10, 1u << 11, 1u << 12, 1u << 13, 1u << 14, 1u << 15,
+    1u << 16, 1u << 17, 1u << 18, 1u << 19, 1u << 20, 1u << 21, 1u << 22, 1u << 23,
+    1u << 24, 1u << 25, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31
+};
+
+static inline HVX_Vector fq_f2v(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return Q6_V_vsplat_R((int32_t)u);
+}
+
+static inline HVX_Vector fq_add(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+}
+
+static inline HVX_Vector fq_sub(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
+}
+
+static inline HVX_Vector fq_mul(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+}
+
+/* Exact 0-ULP full-range int32 -> IEEE-754 sf (safe across all [-2^31, 2^31-1]). */
+static inline HVX_Vector fq_i32_to_sf(HVX_Vector x) {
+    const HVX_Vector vm16    = Q6_V_vsplat_R(0x0000FFFF);
+    const HVX_Vector vs15    = Q6_V_vsplat_R(0x00008000);
+    const HVX_Vector vexp_lo = Q6_V_vsplat_R(0x4B000000); /* 2^23, ULP=1 */
+    const HVX_Vector vexp_hi = Q6_V_vsplat_R(0x53000000); /* 2^39, ULP=2^16 */
+    const HVX_Vector voff_hi = Q6_V_vsplat_R(0x53008000); /* 2^39 + 2^31 */
+    HVX_Vector lo   = Q6_V_vand_VV(x, vm16);
+    HVX_Vector hi   = Q6_V_vxor_VV(Q6_Vuw_vlsr_VuwR(x, 16), vs15);
+    HVX_Vector f_lo = fq_sub(Q6_V_vor_VV(vexp_lo, lo), vexp_lo);
+    HVX_Vector f_hi = fq_sub(Q6_V_vor_VV(vexp_hi, hi), voff_hi);
+    return fq_add(f_hi, f_lo);
+}
+
+/* Exact non-FTZ IEEE-754 binary16 (in low 16 bits of each u32 lane) -> sf (NG-ISA-11b). */
+static inline HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
+    const HVX_Vector vsmask  = Q6_V_vsplat_R(0x00008000);
+    const HVX_Vector vemmask = Q6_V_vsplat_R(0x00007FFF);
+    const HVX_Vector vmin_n  = Q6_V_vsplat_R(0x00000400);
+    const HVX_Vector vebias  = Q6_V_vsplat_R(0x0001C000); /* (127 - 15) << 10 */
+    const HVX_Vector vhalf   = Q6_V_vsplat_R(0x3F000000); /* 0.5f, LSB=2^-24 exact */
+    HVX_Vector sign = Q6_Vw_vasl_VwR(Q6_V_vand_VV(vh, vsmask), 16);
+    HVX_Vector em   = Q6_V_vand_VV(vh, vemmask);
+    HVX_Vector norm = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(em, vebias), 13);
+    HVX_Vector sub  = fq_sub(Q6_V_vor_VV(vhalf, em), vhalf);
+    HVX_VectorPred q_sub = Q6_Q_vcmp_gt_VwVw(vmin_n, em);
+    return Q6_V_vor_VV(Q6_V_vmux_QVV(q_sub, sub, norm), sign);
+}
+
+static inline void fq_apply_signs_hvx(HVX_Vector *vecs, const uint8_t *bits, uint32_t n_vecs) {
+    if (!bits) return;
+    const HVX_Vector vbm   = *(const HVX_Vector *)k_fitq_bitmask_32;
+    const HVX_Vector vsign = Q6_V_vsplat_R((int32_t)0x80000000u);
+    const HVX_Vector vzero = Q6_V_vzero();
+    for (uint32_t i = 0u; i < n_vecs; ++i) {
+        uint32_t w;
+        memcpy(&w, bits + i * 4u, 4);
+        HVX_VectorPred q = Q6_Q_vcmp_eq_VwVw(Q6_V_vand_VV(Q6_V_vsplat_R((int32_t)w), vbm), vbm);
+        vecs[i] = Q6_V_vxor_VV(vecs[i], Q6_V_vmux_QVV(q, vsign, vzero));
+    }
+}
+#endif
+
+/* =========================================================================
+ * HVX-vectorized epilogue: 16x32 vshuff transpose + int64-split DC removal
+ * + non-FTZ Sterbenz FP16->FP32. acc_swz and y_out MUST be 128B aligned.
+ * ========================================================================= */
+__attribute__((noinline))
+void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
+                                  const uint16_t *s_row_f16,
+                                  float scale_mul,
+                                  int32_t sum_a,
+                                  int32_t c256,
+                                  float *y_out) {
+    const int64_t bias256 = (int64_t)sum_a * (int64_t)c256;
+    const int32_t bias_r_i = (int32_t)(bias256 & 255LL);
+    const int32_t bias_q = (int32_t)((bias256 - (int64_t)bias_r_i) >> 8);
+    const float bias_r = (float)bias_r_i * (1.0f / 256.0f);
+
+#ifdef __hexagon__
+    if ((((uintptr_t)acc_swz | (uintptr_t)y_out) & 127u) == 0u) {
+        const HVX_Vector *in = (const HVX_Vector *)acc_swz;
+        HVX_Vector *out = (HVX_Vector *)y_out;
+        const HVX_Vector vbq = Q6_V_vsplat_R(bias_q);
+        const HVX_Vector vbr = fq_f2v(bias_r);
+        const HVX_Vector vsm = fq_f2v(scale_mul);
+
+        HVX_Vector a[16], b[16];
+        /* Stage 0: subtract bias_q in exact int32 & interleave 4B (r0) */
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            HVX_Vector v0 = Q6_Vw_vsub_VwVw(in[2u * i],      vbq);
+            HVX_Vector v1 = Q6_Vw_vsub_VwVw(in[2u * i + 1u], vbq);
+            HVX_VectorPair p = Q6_W_vshuff_VVR(v1, v0, -4);
+            a[i]      = Q6_V_lo_W(p);
+            a[8u + i] = Q6_V_hi_W(p);
+        }
+        /* Stage 1: interleave 8B (r1) */
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -8);
+            uint32_t base = (i & 3u) + ((i >> 2) << 3);
+            b[base]      = Q6_V_lo_W(p);
+            b[base + 4u] = Q6_V_hi_W(p);
+        }
+        /* Stage 2: interleave 16B (r2) (reuse a[16] to halve live vector footprint) */
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(b[2u * i + 1u], b[2u * i], -16);
+            uint32_t base = (i & 1u) + ((i >> 1) << 2);
+            a[base]      = Q6_V_lo_W(p);
+            a[base + 2u] = Q6_V_hi_W(p);
+        }
+        /* Stage 3: interleave 32B (r3), convert i32->sf, scale by non-FTZ FP16 s_row */
+        const uint8_t *sp = (const uint8_t *)s_row_f16;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -32);
+            HVX_Vector sr64 = *(const HVX_UVector *)(sp + i * 128u);
+            HVX_VectorPair z = Q6_Wuw_vzxt_Vuh(sr64);
+            HVX_VectorPair sr = Q6_W_vshuff_VVR(Q6_V_hi_W(z), Q6_V_lo_W(z), -4);
+            HVX_Vector d0 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_lo_W(p)), vbr), vsm);
+            HVX_Vector d1 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_hi_W(p)), vbr), vsm);
+            out[2u * i]      = fq_mul(d0, fq_f16u32_to_sf(Q6_V_lo_W(sr)));
+            out[2u * i + 1u] = fq_mul(d1, fq_f16u32_to_sf(Q6_V_hi_W(sr)));
+        }
+        return;
+    }
+#endif
+    for (uint32_t lane = 0u; lane < 32u; ++lane) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            const uint32_t row = lane * 16u + r;
+            float df = (float)(acc_swz[r * 32u + lane] - bias_q) - bias_r;
+            y_out[row] = (df * scale_mul) * fitq_f16_to_f32_scalar(s_row_f16[row]);
+        }
+    }
+}
+
+void q4_hvx_fwht512_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint32_t n_blocks) {
+    if (!x || n_blocks == 0u) return;
+#ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u) {
+        const HVX_Vector vsc = fq_f2v(0.3535533905932737622f); /* 1 / sqrt(8) */
+        for (uint32_t b = 0u; b < n_blocks; ++b) {
+            float *blk = x + (size_t)b * 512u;
+            HVX_Vector *vp = (HVX_Vector *)blk;
+            if (in_sign_bits) fq_apply_signs_hvx(vp, in_sign_bits + b * 64u, 16u);
+            q4_hvx_fwht64_f32_v81(blk, 8u);
+            HVX_Vector v[16];
+            for (uint32_t i = 0u; i < 16u; ++i) v[i] = vp[i];
+            for (uint32_t s = 2u; s <= 8u; s <<= 1) {
+                for (uint32_t i = 0u; i < 16u; i += (s << 1)) {
+                    for (uint32_t j = 0u; j < s; ++j) {
+                        HVX_Vector u = v[i + j];
+                        HVX_Vector w = v[i + j + s];
+                        v[i + j]     = fq_add(u, w);
+                        v[i + j + s] = fq_sub(u, w);
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < 16u; ++i) vp[i] = fq_mul(v[i], vsc);
+        }
+        return;
+    }
+#endif
+    fitq_apply_signs_scalar(x, in_sign_bits, n_blocks * 512u);
+    fitq_fwht_scalar_inplace(x, 512u, n_blocks);
+}
+
+void q4_hvx_fwht128_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint32_t n_blocks) {
+    if (!x || n_blocks == 0u) return;
+#ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u) {
+        const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
+        for (uint32_t b = 0u; b < n_blocks; ++b) {
+            float *blk = x + (size_t)b * 128u;
+            HVX_Vector *vp = (HVX_Vector *)blk;
+            if (in_sign_bits) fq_apply_signs_hvx(vp, in_sign_bits + b * 16u, 4u);
+            q4_hvx_fwht64_f32_v81(blk, 2u);
+            HVX_Vector v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3];
+            vp[0] = fq_mul(fq_add(v0, v2), vsc);
+            vp[1] = fq_mul(fq_add(v1, v3), vsc);
+            vp[2] = fq_mul(fq_sub(v0, v2), vsc);
+            vp[3] = fq_mul(fq_sub(v1, v3), vsc);
+        }
+        return;
+    }
+#endif
+    fitq_apply_signs_scalar(x, in_sign_bits, n_blocks * 128u);
+    fitq_fwht_scalar_inplace(x, 128u, n_blocks);
+}
+
+void q4_hvx_fwht128_postsign_f32_v81(float *x, const uint8_t *out_sign_bits, uint32_t n_blocks) {
+    if (!x || n_blocks == 0u) return;
+#ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u) {
+        const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
+        for (uint32_t b = 0u; b < n_blocks; ++b) {
+            float *blk = x + (size_t)b * 128u;
+            HVX_Vector *vp = (HVX_Vector *)blk;
+            q4_hvx_fwht64_f32_v81(blk, 2u);
+            HVX_Vector v0 = vp[0], v1 = vp[1], v2 = vp[2], v3 = vp[3];
+            vp[0] = fq_mul(fq_add(v0, v2), vsc);
+            vp[1] = fq_mul(fq_add(v1, v3), vsc);
+            vp[2] = fq_mul(fq_sub(v0, v2), vsc);
+            vp[3] = fq_mul(fq_sub(v1, v3), vsc);
+            if (out_sign_bits) fq_apply_signs_hvx(vp, out_sign_bits + b * 16u, 4u);
+        }
+        return;
+    }
+#endif
+    fitq_fwht_scalar_inplace(x, 128u, n_blocks);
+    fitq_apply_signs_scalar(x, out_sign_bits, n_blocks * 128u);
+}
+
+void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
+                             float *scale_out, int32_t *sum_a_out) {
+#ifdef __hexagon__
+    if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
+        const HVX_Vector *xv = (const HVX_Vector *)x;
+        HVX_Vector *qv = (HVX_Vector *)q_out;
+        const uint32_t nv = K >> 5;
+        const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
+        HVX_Vector vmax = Q6_V_vzero();
+        for (uint32_t i = 0u; i < nv; ++i) {
+            vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(xv[i], vabs));
+        }
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
+        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
+        int32_t amax_i = Q6_R_vextract_VR(vmax, 0);
+        float amax;
+        memcpy(&amax, &amax_i, 4);
+        if (!(amax > 0.0f)) {
+            memset(q_out, 0, K);
+            *scale_out = 0.0f;
+            *sum_a_out = 0;
+            return;
+        }
+        const float sc = amax * (1.0f / 127.0f);
+        const HVX_Vector vinv   = fq_f2v(127.0f / amax);
+        const HVX_Vector vhi    = fq_f2v(127.0f);
+        const HVX_Vector vlo    = fq_f2v(-127.0f);
+        const HVX_Vector vmagic = Q6_V_vsplat_R(0x4B400000); /* 1.5 * 2^23, exact RNE */
+        const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
+        HVX_Vector vsum = Q6_V_vzero();
+        const uint32_t ng = K >> 7;
+        for (uint32_t g = 0u; g < ng; ++g) {
+            HVX_Vector q[4];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                HVX_Vector s = fq_mul(xv[g * 4u + j], vinv);
+                HVX_VectorPred qgt = Q6_Q_vcmp_gt_VsfVsf(s, vhi);
+                HVX_VectorPred qlt = Q6_Q_vcmp_gt_VsfVsf(vlo, s);
+                s = Q6_V_vmux_QVV(qgt, vhi, s);
+                s = Q6_V_vmux_QVV(qlt, vlo, s);
+                q[j] = Q6_Vw_vsub_VwVw(fq_add(s, vmagic), vmagic);
+            }
+            HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q[1], q[0]);
+            HVX_Vector h23 = Q6_Vh_vpacke_VwVw(q[3], q[2]);
+            HVX_Vector vb  = Q6_Vb_vpacke_VhVh(h23, h01);
+            vsum = Q6_Vw_vrmpyacc_VwVbVb(vsum, vb, vones);
+            qv[g] = vb;
+        }
+        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 64));
+        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 32));
+        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 16));
+        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 8));
+        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 4));
+        *scale_out = sc;
+        *sum_a_out = Q6_R_vextract_VR(vsum, 0);
+        return;
+    }
+#endif
+    float amax = 0.0f;
+    for (uint32_t i = 0u; i < K; ++i) {
+        float a = fabsf(x[i]);
+        if (a > amax) amax = a;
+    }
+    if (!(amax > 0.0f)) {
+        memset(q_out, 0, K);
+        *scale_out = 0.0f;
+        *sum_a_out = 0;
+        return;
+    }
+    const float sc = amax * (1.0f / 127.0f);
+    const float inv = 127.0f / amax;
+    int32_t sum = 0;
+    for (uint32_t i = 0u; i < K; ++i) {
+        float s = x[i] * inv;
+        if (s > 127.0f) s = 127.0f;
+        if (s < -127.0f) s = -127.0f;
+        int32_t q = (int32_t)nearbyintf(s);
+        q_out[i] = (int8_t)q;
+        sum += q;
+    }
+    *scale_out = sc;
+    *sum_a_out = sum;
+}
+
+static int fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
+                                  uint32_t exp_rows, uint32_t exp_cols,
+                                  q4_fitq_mat_hdr_t *hdr) {
+    if (!mat_base || mat_max_bytes < 128u || !hdr) return Q4_ERR_INVALID_ARG;
+    q4_fitq_copy_128b(hdr, mat_base, 128u);
+    if (hdr->magic != Q4_FITQ_MAT_MAGIC) return Q4_ERR_BAD_MAGIC;
+    const uint32_t nw = fitq_tile_words((int)hdr->code_id);
+    if (nw == 0u) return Q4_ERR_UNSUPPORTED_QT;
+    if (hdr->n_rows == 0u || (hdr->n_rows & 511u) != 0u ||
+        hdr->n_cols == 0u || (hdr->n_cols & 15u) != 0u) return Q4_ERR_INVALID_ARG;
+    if ((exp_rows && hdr->n_rows != exp_rows) || (exp_cols && hdr->n_cols != exp_cols)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint64_t r_bands = hdr->n_rows >> 9;
+    const uint64_t n_kt = hdr->n_cols >> 4;
+    const uint64_t tile_bytes = r_bands * n_kt * (uint64_t)nw * 128ULL;
+    const uint64_t srow_bytes = (uint64_t)hdr->n_rows * 2ULL;
+    if (hdr->tiles_off < 128u || (hdr->tiles_off & 127u) != 0u ||
+        (uint64_t)hdr->tiles_off + tile_bytes > (uint64_t)mat_max_bytes) return Q4_ERR_INVALID_ARG;
+    if (hdr->srow_off < 128u || (hdr->srow_off & 127u) != 0u ||
+        (uint64_t)hdr->srow_off + srow_bytes > (uint64_t)mat_max_bytes) return Q4_ERR_INVALID_ARG;
+    if (hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) {
+        if (hdr->insign_off < 128u || (hdr->insign_off & 127u) != 0u ||
+            (uint64_t)hdr->insign_off + (hdr->n_cols >> 3) > (uint64_t)mat_max_bytes) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    if (hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
+        if (hdr->outsign_off < 128u || (hdr->outsign_off & 127u) != 0u ||
+            (uint64_t)hdr->outsign_off + (hdr->n_rows >> 3) > (uint64_t)mat_max_bytes) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+    return Q4_OK;
+}
+
+static void fitq_rot_in_inplace(float *x, uint32_t n_cols, uint16_t rot_in, const uint8_t *in_signs) {
+    if (rot_in == 512u && (n_cols & 511u) == 0u) {
+        q4_hvx_fwht512_presign_f32_v81(x, in_signs, n_cols >> 9);
+    } else if (rot_in == 128u && (n_cols & 127u) == 0u) {
+        q4_hvx_fwht128_presign_f32_v81(x, in_signs, n_cols >> 7);
+    } else {
+        fitq_apply_signs_scalar(x, in_signs, n_cols);
+        if (rot_in > 1u && (rot_in & (rot_in - 1u)) == 0u && (n_cols % rot_in) == 0u) {
+            fitq_fwht_scalar_inplace(x, rot_in, n_cols / rot_in);
+        }
+    }
+}
+
+static void fitq_rot_out_inplace(float *y, uint32_t n_rows, uint16_t rot_out, const uint8_t *out_signs) {
+    if (rot_out == 128u && (n_rows & 127u) == 0u) {
+        q4_hvx_fwht128_postsign_f32_v81(y, out_signs, n_rows >> 7);
+    } else {
+        if (rot_out > 1u && (rot_out & (rot_out - 1u)) == 0u && (n_rows % rot_out) == 0u) {
+            fitq_fwht_scalar_inplace(y, rot_out, n_rows / rot_out);
+        }
+        fitq_apply_signs_scalar(y, out_signs, n_rows);
+    }
+}
+
+static void fitq_band_gemv_scalar(const uint32_t *band_tiles, uint32_t n_kt, uint32_t code_id,
+                                  const int8_t *a_s8, int32_t *acc_swz) {
+    const uint32_t nw = fitq_tile_words((int)code_id);
+    uint8_t tile_u8[256];
+    memset(acc_swz, 0, 512u * sizeof(int32_t));
+    for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+        const uint32_t *tk = band_tiles + (size_t)kt * nw * 32u;
+        const int8_t *ak = a_s8 + (size_t)kt * 16u;
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            fitq_decode_tile32_lane(tk, lane, (int)code_id, tile_u8, NULL);
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                int32_t s = 0;
+                for (uint32_t c = 0u; c < 16u; ++c) s += (int32_t)tile_u8[r * 16u + c] * (int32_t)ak[c];
+                acc_swz[r * 32u + lane] += s;
+            }
+        }
+    }
+}
+
+static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
+                                  const int8_t *a_ptr, uint32_t a_stride,
+                                  int32_t *acc_dst, uint32_t kt_cnt, uint32_t step, int use_hvx) {
+    if (kt_cnt == 0u) {
+        memset(acc_dst, 0, (size_t)step * 512u * sizeof(int32_t));
+        return;
+    }
+#ifdef __hexagon__
+    if (use_hvx && code_id == FITQ_CODE_T2) {
+        if (step == 4u) {
+            q4_hvx_fitq_t2_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 2u) {
+            q4_hvx_fitq_t2_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else {
+            q4_hvx_fitq_t2_tile32_k1_v81(tiles_ptr, a_ptr, acc_dst, kt_cnt);
+        }
+        return;
+    }
+    if (use_hvx && code_id == FITQ_CODE_T4) {
+        for (uint32_t s = 0u; s < step; ++s) {
+            q4_hvx_fitq_t4_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                         acc_dst + (size_t)s * 512u, kt_cnt);
+        }
+        return;
+    }
+#else
+    (void)use_hvx;
+#endif
+    for (uint32_t s = 0u; s < step; ++s) {
+        fitq_band_gemv_scalar(tiles_ptr, kt_cnt, code_id,
+                              a_ptr + (size_t)s * a_stride, acc_dst + (size_t)s * 512u);
+    }
+}
+
+static inline void fitq_acc_add_512(int32_t *dst, const int32_t *src) {
+#ifdef __hexagon__
+    HVX_Vector *d = (HVX_Vector *)dst;
+    const HVX_Vector *s = (const HVX_Vector *)src;
+    for (uint32_t i = 0u; i < 16u; ++i) d[i] = Q6_Vw_vadd_VwVw(d[i], s[i]);
+#else
+    for (uint32_t i = 0u; i < 512u; ++i) dst[i] += src[i];
+#endif
+}
+
+typedef struct {
+    const uint32_t *tiles;
+    const int8_t   *x_q;
+    uint32_t        n_bands;
+    uint32_t        n_kt;
+    uint32_t        nw;
+    uint32_t        code_id;
+    uint32_t        a_stride;
+    uint32_t        step;
+    uint32_t        splits;
+    int             use_hvx;
+    int32_t        *acc_pool; /* [n_bands * splits * step * 512] */
+} fitq_mat_job_t;
+
+static void fitq_mat_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
+    const fitq_mat_job_t *j = (const fitq_mat_job_t *)arg;
+    const uint32_t n_tasks = j->n_bands * j->splits;
+    if (wid >= n_tasks) return;
+    for (uint32_t tid = wid; tid < n_tasks; tid += nw_tot) {
+        const uint32_t band = tid / j->splits;
+        const uint32_t sp   = tid % j->splits;
+        const uint32_t kt0  = (j->n_kt * sp) / j->splits;
+        const uint32_t kt1  = (j->n_kt * (sp + 1u)) / j->splits;
+        const uint32_t *tp  = j->tiles + ((size_t)band * j->n_kt + kt0) * j->nw * 32u;
+        const int8_t   *ap  = j->x_q + (size_t)kt0 * 16u;
+        int32_t *dst = j->acc_pool + (size_t)tid * j->step * 512u;
+        fitq_run_slice(tp, j->code_id, ap, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
+    }
+}
+
+typedef struct {
+    const uint32_t *g_tiles;
+    const uint32_t *u_tiles;
+    const int8_t   *x_q;
+    uint32_t        n_kt;
+    uint32_t        g_nw, u_nw;
+    uint32_t        g_code, u_code;
+    uint32_t        a_stride;
+    uint32_t        step;
+    uint32_t        splits; /* tasks per matrix (<= 4 so 2*splits <= 8) */
+    int             use_hvx;
+    int32_t        *acc_pool;
+} fitq_gu_job_t;
+
+static void fitq_gu_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
+    const fitq_gu_job_t *j = (const fitq_gu_job_t *)arg;
+    const uint32_t n_tasks = 2u * j->splits;
+    if (wid >= n_tasks) return;
+    for (uint32_t tid = wid; tid < n_tasks; tid += nw_tot) {
+        const int is_u     = (tid >= j->splits);
+        const uint32_t sp  = is_u ? (tid - j->splits) : tid;
+        const uint32_t kt0 = (j->n_kt * sp) / j->splits;
+        const uint32_t kt1 = (j->n_kt * (sp + 1u)) / j->splits;
+        const uint32_t nw  = is_u ? j->u_nw : j->g_nw;
+        const uint32_t *tp = (is_u ? j->u_tiles : j->g_tiles) + (size_t)kt0 * nw * 32u;
+        int32_t *dst = j->acc_pool + (size_t)tid * j->step * 512u;
+        fitq_run_slice(tp, is_u ? j->u_code : j->g_code,
+                       j->x_q + (size_t)kt0 * 16u, j->a_stride, dst, kt1 - kt0, j->step, j->use_hvx);
+    }
+}
+
+int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
+                            const uint8_t *mat_base, uint32_t mat_max_bytes,
+                            uint32_t exp_rows, uint32_t exp_cols,
+                            const float *x_f32, const int8_t *preq_x,
+                            const float *preq_scale, const int32_t *preq_sum,
+                            uint32_t nt, int use_ref,
+                            q4_fitq_scratch_t *scratch, float *y_out) {
+    if (!mat_base || mat_max_bytes < 128u || nt == 0u || !y_out) return Q4_ERR_INVALID_ARG;
+    q4_fitq_scratch_t *sc_heap = NULL;
+    if (!scratch) {
+        sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
+        if (!sc_heap) return Q4_ERR_INTERNAL;
+        scratch = sc_heap;
+    }
+    q4_fitq_mat_hdr_t *hdr = (q4_fitq_mat_hdr_t *)scratch->hdr0;
+    int rc = fitq_read_validate_hdr(mat_base, mat_max_bytes, exp_rows, exp_cols, hdr);
+    if (rc != Q4_OK) { free(sc_heap); return rc; }
+
+    const uint32_t rows    = hdr->n_rows;
+    const uint32_t cols    = hdr->n_cols;
+    const uint32_t n_bands = rows >> 9;
+    const uint32_t n_kt    = cols >> 4;
+    const uint32_t nw      = fitq_tile_words((int)hdr->code_id);
+    const int use_hvx      = (!use_ref && (((uintptr_t)(mat_base + hdr->tiles_off) & 127u) == 0u));
+
+    /* All temporaries live in 128B-aligned heap workspace (frame < 512 B, 0 scalar VTCM reads). */
+    uint16_t *srow_heap = NULL;
+    uint16_t *srow_ddr  = scratch->srow;
+    if (rows > 2048u) {
+        srow_heap = (uint16_t *)fitq_alloc128((size_t)rows * 2u);
+        if (!srow_heap) { free(sc_heap); return Q4_ERR_INTERNAL; }
+        srow_ddr = srow_heap;
+    }
+    fitq_copy_section_safe(srow_ddr, mat_base, hdr->srow_off, rows * 2u, mat_max_bytes);
+
+    const uint8_t *in_signs = NULL;
+    const uint8_t *out_signs = NULL;
+    if ((hdr->flags & Q4_FITQ_FLAG_IN_SIGNS) && (cols >> 3) <= sizeof(scratch->insign0)) {
+        fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, cols >> 3, mat_max_bytes);
+        in_signs = scratch->insign0;
+    }
+    if ((hdr->flags & Q4_FITQ_FLAG_OUT_SIGNS) && (rows >> 3) <= sizeof(scratch->outsign0)) {
+        fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, rows >> 3, mat_max_bytes);
+        out_signs = scratch->outsign0;
+    }
+
+    int32_t *acc_heap = NULL;
+    int32_t *acc_pool = scratch->acc;
+    const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
+    uint32_t splits = (n_bands < 8u && n_workers > n_bands) ? (8u / n_bands) : 1u;
+    if (splits > n_kt) splits = n_kt;
+    if (splits < 1u) splits = 1u;
+    if (n_bands * splits > 8u) splits = 1u;
+    if (n_bands * splits > 8u) {
+        const size_t need_acc = (size_t)n_bands * splits * 4u * 512u * sizeof(int32_t);
+        acc_heap = (int32_t *)fitq_alloc128(need_acc);
+        if (!acc_heap) { free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
+        acc_pool = acc_heap;
+    }
+
+    float sc_loc[4];
+    int32_t sum_loc[4];
+    float *xrot_heap = NULL;
+    int8_t *xq_heap = NULL;
+    if (!preq_x && cols > 2048u) {
+        xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
+    }
+    if (!preq_x && cols > 512u) {
+        xq_heap = (int8_t *)fitq_alloc128((size_t)4u * cols);
+    }
+    if ((!preq_x && cols > 2048u && !xrot_heap) || (!preq_x && cols > 512u && !xq_heap)) {
+        free(xrot_heap); free(xq_heap); free(acc_heap); free(srow_heap); free(sc_heap);
+        return Q4_ERR_INTERNAL;
+    }
+    float  *xrot   = xrot_heap ? xrot_heap : scratch->xrot;
+    int8_t *xq_buf = xq_heap   ? xq_heap   : scratch->xq;
+
+    for (uint32_t t0 = 0u; t0 < nt; ) {
+        const uint32_t rem = nt - t0;
+        const uint32_t step = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+        const int8_t  *cur_xq;
+        const float   *cur_sc;
+        const int32_t *cur_sum;
+        if (preq_x) {
+            cur_xq  = preq_x + (size_t)t0 * cols;
+            cur_sc  = preq_scale + t0;
+            cur_sum = preq_sum + t0;
+        } else {
+            for (uint32_t s = 0u; s < step; ++s) {
+                memcpy(xrot, x_f32 + (size_t)(t0 + s) * cols, (size_t)cols * sizeof(float));
+                fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
+                q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
+            }
+            cur_xq  = xq_buf;
+            cur_sc  = sc_loc;
+            cur_sum = sum_loc;
+        }
+
+        fitq_mat_job_t job;
+        job.tiles    = (const uint32_t *)(mat_base + hdr->tiles_off);
+        job.x_q      = cur_xq;
+        job.n_bands  = n_bands;
+        job.n_kt     = n_kt;
+        job.nw       = nw;
+        job.code_id  = hdr->code_id;
+        job.a_stride = cols;
+        job.step     = step;
+        job.splits   = splits;
+        job.use_hvx  = use_hvx;
+        job.acc_pool = acc_pool;
+        if (sess && n_workers > 1u && n_bands * splits > 1u) {
+            q4_pool_dispatch(sess, fitq_mat_worker, &job);
+        } else {
+            fitq_mat_worker(&job, 0u, 1u);
+        }
+
+        for (uint32_t s = 0u; s < step; ++s) {
+            float *ys = y_out + (size_t)(t0 + s) * rows;
+            const float sm = cur_sc[s] * hdr->unit_f32;
+            const int32_t sa = cur_sum[s];
+            for (uint32_t b = 0u; b < n_bands; ++b) {
+                int32_t *acc0 = acc_pool + ((size_t)(b * splits) * step + s) * 512u;
+                for (uint32_t sp = 1u; sp < splits; ++sp) {
+                    fitq_acc_add_512(acc0, acc_pool + ((size_t)(b * splits + sp) * step + s) * 512u);
+                }
+                q4_hvx_fitq_epilogue_512_v81(acc0, srow_ddr + b * 512u, sm, sa, hdr->c256, ys + b * 512u);
+            }
+            if (hdr->rot_out > 1u || out_signs != NULL) {
+                fitq_rot_out_inplace(ys, rows, hdr->rot_out, out_signs);
+            }
+        }
+        t0 += step;
+    }
+
+    free(xrot_heap);
+    free(xq_heap);
+    free(acc_heap);
+    free(srow_heap);
+    free(sc_heap);
+    return Q4_OK;
+}
+
+int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
+                                const uint8_t *gate_base, uint32_t gate_max_bytes,
+                                const uint8_t *up_base, uint32_t up_max_bytes,
+                                uint32_t inter, uint32_t dim,
+                                const int8_t *x_q, const float *x_scale, const int32_t *x_sum,
+                                uint32_t nt, int use_ref,
+                                q4_fitq_scratch_t *scratch,
+                                float *g_out, float *u_out) {
+    if (!gate_base || !up_base || nt == 0u || !x_q || !g_out || !u_out) return Q4_ERR_INVALID_ARG;
+    q4_fitq_scratch_t *sc_heap = NULL;
+    if (!scratch) {
+        sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
+        if (!sc_heap) return Q4_ERR_INTERNAL;
+        scratch = sc_heap;
+    }
+    q4_fitq_mat_hdr_t *hg = (q4_fitq_mat_hdr_t *)scratch->hdr0;
+    q4_fitq_mat_hdr_t *hu = (q4_fitq_mat_hdr_t *)scratch->hdr1;
+    int rc = fitq_read_validate_hdr(gate_base, gate_max_bytes, inter, dim, hg);
+    if (rc == Q4_OK) rc = fitq_read_validate_hdr(up_base, up_max_bytes, inter, dim, hu);
+    if (rc != Q4_OK) { free(sc_heap); return rc; }
+    if (inter != 512u) {
+        rc = q4_fitq_mat_forward_f32(sess, gate_base, gate_max_bytes, inter, dim,
+                                     NULL, x_q, x_scale, x_sum, nt, use_ref, scratch, g_out);
+        if (rc == Q4_OK) {
+            rc = q4_fitq_mat_forward_f32(sess, up_base, up_max_bytes, inter, dim,
+                                         NULL, x_q, x_scale, x_sum, nt, use_ref, scratch, u_out);
+        }
+        free(sc_heap);
+        return rc;
+    }
+
+    uint16_t *gsrow = scratch->srow;
+    uint16_t *usrow = scratch->srow + 512u;
+    fitq_copy_section_safe(gsrow, gate_base, hg->srow_off, 1024u, gate_max_bytes);
+    fitq_copy_section_safe(usrow, up_base,   hu->srow_off, 1024u, up_max_bytes);
+    const uint8_t *gos = NULL, *uos = NULL;
+    if (hg->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
+        fitq_copy_section_safe(scratch->outsign0, gate_base, hg->outsign_off, 64u, gate_max_bytes);
+        gos = scratch->outsign0;
+    }
+    if (hu->flags & Q4_FITQ_FLAG_OUT_SIGNS) {
+        fitq_copy_section_safe(scratch->outsign1, up_base, hu->outsign_off, 64u, up_max_bytes);
+        uos = scratch->outsign1;
+    }
+
+    const uint32_t n_kt = dim >> 4;
+    const uint32_t n_workers = sess ? q4_session_n_workers(sess) : 1u;
+    uint32_t splits = (n_workers >= 8u) ? 4u : ((n_workers >= 2u) ? (n_workers >> 1) : 1u);
+    if (splits > n_kt) splits = n_kt;
+    const int use_hvx = (!use_ref &&
+                         ((((uintptr_t)(gate_base + hg->tiles_off) |
+                            (uintptr_t)(up_base + hu->tiles_off)) & 127u) == 0u));
+
+    for (uint32_t t0 = 0u; t0 < nt; ) {
+        const uint32_t rem  = nt - t0;
+        const uint32_t step = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+        fitq_gu_job_t job;
+        job.g_tiles  = (const uint32_t *)(gate_base + hg->tiles_off);
+        job.u_tiles  = (const uint32_t *)(up_base + hu->tiles_off);
+        job.x_q      = x_q + (size_t)t0 * dim;
+        job.n_kt     = n_kt;
+        job.g_nw     = fitq_tile_words((int)hg->code_id);
+        job.u_nw     = fitq_tile_words((int)hu->code_id);
+        job.g_code   = hg->code_id;
+        job.u_code   = hu->code_id;
+        job.a_stride = dim;
+        job.step     = step;
+        job.splits   = splits;
+        job.use_hvx  = use_hvx;
+        job.acc_pool = scratch->acc;
+        if (sess && n_workers > 1u) {
+            q4_pool_dispatch(sess, fitq_gu_worker, &job);
+        } else {
+            fitq_gu_worker(&job, 0u, 1u);
+        }
+        for (uint32_t s = 0u; s < step; ++s) {
+            int32_t *ga = scratch->acc + (size_t)s * 512u;
+            int32_t *ua = scratch->acc + ((size_t)splits * step + s) * 512u;
+            for (uint32_t sp = 1u; sp < splits; ++sp) {
+                fitq_acc_add_512(ga, scratch->acc + ((size_t)sp * step + s) * 512u);
+                fitq_acc_add_512(ua, scratch->acc + ((size_t)(splits + sp) * step + s) * 512u);
+            }
+            float *gy = g_out + (size_t)(t0 + s) * 512u;
+            float *uy = u_out + (size_t)(t0 + s) * 512u;
+            q4_hvx_fitq_epilogue_512_v81(ga, gsrow, x_scale[t0 + s] * hg->unit_f32, x_sum[t0 + s], hg->c256, gy);
+            q4_hvx_fitq_epilogue_512_v81(ua, usrow, x_scale[t0 + s] * hu->unit_f32, x_sum[t0 + s], hu->c256, uy);
+            if (hg->rot_out > 1u || gos) fitq_rot_out_inplace(gy, 512u, hg->rot_out, gos);
+            if (hu->rot_out > 1u || uos) fitq_rot_out_inplace(uy, 512u, hu->rot_out, uos);
+        }
+        t0 += step;
+    }
+    free(sc_heap);
+    return Q4_OK;
+}

@@ -637,3 +637,17 @@ All runs at **stock Hexagon v81 clock `2.112 GHz`** (`--ram-budget-mb 7168`, `dm
 | C11 palindrome `39+64` (`V3_iq_13g` ★★) | **`mtp d=3 sl`** | `8.4` (`16.5`) | `9.6` / **`9.8`** (**`16.9`**) | `4.64 / `**`8.00`** | `87% (3.37)` | `74.7%` | **`854`** / `3,469` | `10,265` |
 | C11 palindrome `39+64` (`V3_max_17g` ★★★) | `mtp d=3 sl` | `—` | `9.0` / **`6.8`** (**`14.6`**) | `3.22 / 6.91` | `70% (2.91)` | `65.3%` | `916 / 4,415` | `13,374` |
 | Long prompt `378+32 c64` (`V35_zipf_12g`) | `off LM=0` | `9.5` (`12.5`) | **`9.8`** / **`9.5`** (`12.4`) | `4.50 / 5.87` | `off` | `82.8%` | `3,949 / `**`20,998`** | **`41,248`** |
+
+
+### 15.3 `q4-npu-v38` ARMv8.2-A `sdot` (`vdotq_s32`) 27L ViT Acceleration (`26.0°C` Batt)
+- **Binary:** `src/build/q4-npu-v38` (`537,328 B`, `a4a870efc72e9d205f298e07a2ce2a179847e0f90a6fd57d3eef70ffa9a88d16`, promoted to `/data/local/tmp/q4/q4-npu`; `q4-npu-v37` preserved immutable on host and device). Built cleanly with `0` warnings, `340/340` unit tests passed, exact `4 NEEDED`, `RUNPATH=[/vendor/lib64]`, and **`50` `sdot` instructions** in `vision_enc.c.o`.
+- **Change (`src/vision_enc.c`):** Added per-call symmetric per-32 `Q8_0` activation quantization (zero-padding tail lanes for `K = 4304 = 134*32 + 16`) + register-resident `4-row × 4-token` `vdotq_s32` micro-kernel (`512` int8 MACs/iter, `21/32` NEON regs, `0` spills, `0 B` persistent RAM, hardware `vcvt_f32_f16` 4-way scale unpack) + `tanhf` GELU.
+- **Back-to-back standalone `--vision-dump-emb` A/B (`qwen4_vision_q8.q4v`, warm pagecache, idle screen-off governor `cpu0=384–537 MHz` / `cpu6=768 MHz`, `26.0°C` batt):**
+
+| Image / Preset | Grid (`M` toks) | `v37` (FP32 widen) | `v38` (`4×4` `sdot`) | Speedup | Cosine Parity (`0` NaN/Inf) |
+|---|---|---:|---:|---:|---|
+| `golden_224.png` (`min_pixels=0`) | `7×7` (`49`) | `7,940.6 ms` | **`2,409.6 ms`** | **`3.30×`** | `0.9985577` vs golden (`0.9987806` vs `v37`) |
+| `shapes_384x256.png` `--vision-preset 64` | `6×9` (`54`) | `9,113.1 ms` | **`2,709.3 ms`** | **`3.36×`** | `0.9956947` vs `v37` |
+| `shapes_384x256.png` `--vision-preset 128` | `8×12` (`96`) | `16,571.4 ms` | **`6,105.7 ms`** | **`2.71×`** | `0.9993877` vs `v37` |
+
+- **End-to-end multimodal sanity check (`qwen4_rm11_V3_iq_13g.q4rm`, `7 GiB`, `shapes_384x256.png --vision-preset 64`, `--spec off`, `--thinking-budget 1`, `26.0→26.0°C` batt, `42.3°C` SoC, `VmRSS: 25 MB`):** `read: 7.2 tok/s (88 tok, 12.30 s)`, `write: 7.4 tok/s (12.2 zero-miss)` — output: `Red square`, `Blue circle`, `Green rectangle` (**PASS 3/3**).

@@ -1,0 +1,201 @@
+{
+  "schema_version": "harmony_fitq_v4_ram95g_manifest_v1",
+  "created_utc": "2026-12-09T23:09:04Z",
+  "config": {
+    "recipe": "V4_fitq_ram95g",
+    "upstream_repo": "https://github.com/Morrowmake/fitq",
+    "upstream_commit": "06529180b5362799fbd9252a6b619152e55c26aa",
+    "upstream_license_code": "Apache-2.0",
+    "upstream_license_spec": "CC-BY-4.0",
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "model_repo": "Qwen/Qwen4-35B-A3B",
+    "gram_repo": "gostar77/qwen4-35b-a3b-hessians",
+    "layers_planned": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40
+    ],
+    "has_mtp_blk40": true,
+    "mtp_hessian_mode": "identity_no_mtp_gram",
+    "gu_code": "t2",
+    "gu_keep": 512,
+    "gu_rot_in": 512,
+    "gu_rot_out": 1,
+    "gu_in_signs_shared": true,
+    "gu_batch": 256,
+    "gate_up_layout": "chunk2_gate_first",
+    "dn_t2_code": "t2",
+    "dn_keep": 512,
+    "dn_t4_code": "t4",
+    "dn_t4_keep": 1024,
+    "dn_t4_fine_packing": "canonical_4lane_planar_fitq10",
+    "dn_rot_in": 512,
+    "dn_rot_out": 128,
+    "dn_signs_per_expert": true,
+    "dn_batch": 128,
+    "dn_t4_policy": {
+      "min_k": 4,
+      "max_k": 6,
+      "thresh_2s_db": 9.2,
+      "mandatory": {
+        "11": [
+          154
+        ],
+        "24": [
+          247
+        ],
+        "36": [
+          17
+        ]
+      }
+    },
+    "damp": 0.01,
+    "damp_form": "mean",
+    "blend_alpha": 0.85,
+    "post_ldlq_sv": true,
+    "unit_t2_f32": 0.018788149145457823,
+    "unit_t4_f32": 0.12019883841276169,
+    "c256_t2": 32347,
+    "c256_t4": 7296,
+    "centre_t2": 126.35546875,
+    "centre_t4": 28.5,
+    "scale_dtype": "float16",
+    "scale_min_normal": 6.103515625e-05,
+    "recon_formula": "(q_u8.float() - centre) * unit_f32 * s_row.float()[:, None]",
+    "sign_bitmask_spec": "uint8 packed little-endian: bit (i & 7) of byte (i >> 3) == 1 means -1.0f"
+  },
+  "rot_convention": {
+    "matrix_equation": "W_rot = (H_out @ diag(s_out)) @ W @ (diag(s_in) @ H_in)",
+    "inverse_equation": "W = (diag(s_out) @ H_out) @ W_rot @ (H_in @ diag(s_in))",
+    "inference_equation": "x_rot = H_in @ (s_in * x); y_rot = W_rot @ x_rot; y = s_out * (H_out @ y_rot)",
+    "hadamard_family": "block-diagonal symmetric orthonormal Sylvester Walsh-Hadamard (H_1=[[1]], H_{2m}=[[H_m,H_m],[H_m,-H_m]], scaled by 1/sqrt(B))",
+    "gate_up": {
+      "rot_in": 512,
+      "rot_out": 1,
+      "in_signs_shared_across_layer_experts": true,
+      "in_signs_key": "in_signs_gu",
+      "out_signs": null
+    },
+    "down": {
+      "rot_in": 512,
+      "rot_out": 128,
+      "signs_shared": false,
+      "in_signs_key": "in_signs_dn",
+      "out_signs_key": "out_signs_dn",
+      "shared_between_t2_and_t4_per_expert": true
+    },
+    "sign_bitmask": "packed little-endian uint8: bit (i & 7) of byte (i >> 3) == 1 means -1.0f, 0 means +1.0f"
+  },
+  "dequant_convention": {
+    "formula": "w_rot[r, c] = (q_u8[r, c].float() - centre) * unit_f32 * s_row[r].float()",
+    "t2": {
+      "code_id": 0,
+      "family": "syav",
+      "kS": 8,
+      "L": 32,
+      "V": 4,
+      "words_per_tile": 16,
+      "c256": 32347,
+      "centre": 126.35546875,
+      "unit_f32": 0.018788149145457823,
+      "sya_k_u32": [
+        580651191,
+        388088577,
+        482245041,
+        4019453421
+      ],
+      "sya_mask_u32": 2273806215,
+      "sya_s8_xor": 128,
+      "sya_s8_bias_256": 421
+    },
+    "t4": {
+      "code_id": 3,
+      "family": "q3_split",
+      "kS_c": 8,
+      "f_bits": 2,
+      "L": 32,
+      "V": 4,
+      "words_per_tile": 32,
+      "coarse_words": 16,
+      "fine_words": 16,
+      "fine_packing": "canonical_4lane_planar_fitq10: f_word = (fine_words[t >> 2] >> (2 * (t & 3))) & 0x03030303u",
+      "sc": 1,
+      "delta": 4,
+      "c256": 7296,
+      "centre": 28.5,
+      "unit_f32": 0.12019883841276169,
+      "q3_k0_u32": [
+        2763038931,
+        1453558779,
+        1740407341,
+        3983819811
+      ],
+      "q3_k1_u32": [
+        3391488409,
+        3768826599,
+        810818725,
+        1734650423
+      ]
+    },
+    "scale_dtype": "float16",
+    "scale_range_clamped": [
+      6.103515625e-05,
+      65504.0
+    ],
+    "tile_order": "row-major [N/16, K/16, W] uint32 little-endian; within each 16x16 tile step t in 0..63 maps to row (t>>2), cols ((t&3)<<2)..+3; MSB-first circular 32-bit state window ending at bit ((t+1)*kS) mod (64*kS)"
+  },
+  "layer_pt_schema": {
+    "meta": "dict",
+    "gate_words": "uint32 [256, 32, 128, 16] (gate_up_proj rows 0..511)",
+    "up_words": "uint32 [256, 32, 128, 16] (gate_up_proj rows 512..1023)",
+    "gate_scales": "float16 [256, 512]",
+    "up_scales": "float16 [256, 512]",
+    "in_signs_gu": "uint8 [256]",
+    "dn_t2_words": "uint32 [256, 128, 32, 16]",
+    "dn_t2_scales": "float16 [256, 2048]",
+    "dn_t4_indices": "int16 [k] (4 <= k <= 6; sorted expert indices promoted to t4; mandatory L11:154, L24:247, L36:17)",
+    "dn_t4_words": "uint32 [k, 128, 32, 32]",
+    "dn_t4_scales": "float16 [k, 2048]",
+    "in_signs_dn": "uint8 [256, 64]",
+    "out_signs_dn": "uint8 [256, 256]",
+    "metrics": "dict of float32 per-expert H_in/2S dB arrays"
+  }
+}

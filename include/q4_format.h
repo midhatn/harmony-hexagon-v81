@@ -211,6 +211,14 @@ typedef enum q4_qtype_e {
     Q4_QT_HVX_FNTI8_7_512    = 58, /* fnt-hvx-i8-v1, blk=512, bytes=226 (3.53125 bpw, s8 4-mpy + vrmpy) */
     Q4_QT_HVX_FNTI8_8_512    = 59, /* fnt-hvx-i8-v1, blk=512, bytes=258 (4.03125 bpw, s8 4-mpy + vrmpy) */
 
+    /* Harmony Quant v4 — FITQ 1.0 zero-LUT direct-INT8 trellis codecs (16x16 tiles, L=32, V=4;
+     * SyAv: t2/t2p5/t3; Q3 split w/ planar 2-bit fine words: t4. Morrowmake/fitq, Apache-2.0).
+     * Stored in self-contained FTQ1 matrix blobs with Q4_LAYOUT_HVX_FITQ32 (512x16 super-tiles). */
+    Q4_QT_HVX_FITQ_T2        = 60, /* SyAv, kS=8,      W=16 u32 (64 B/tile,  2,048 B/FITQ32), 2.0 bpw */
+    Q4_QT_HVX_FITQ_T2P5      = 61, /* SyAv, kS=10,     W=20 u32 (80 B/tile,  2,560 B/FITQ32), 2.5 bpw */
+    Q4_QT_HVX_FITQ_T3        = 62, /* SyAv, kS=12,     W=24 u32 (96 B/tile,  3,072 B/FITQ32), 3.0 bpw */
+    Q4_QT_HVX_FITQ_T4        = 63, /* Q3,   kS=8c+8f,  W=32 u32 (128 B/tile, 4,096 B/FITQ32), 4.0 bpw */
+
     Q4_QT_NONE               = 0xFFFF
 } q4_qtype_t;
 
@@ -222,8 +230,35 @@ typedef enum q4_layout_mode_e {
     Q4_LAYOUT_ROW_MAJOR     = 3, /* Flat row-major dense floats [dims[1], dims[0]] */
     Q4_LAYOUT_HVX_SWIZZLED  = 4, /* Offline register-bijected HVX/HMX pre-interleaved layout (see swizzle_id) */
     Q4_LAYOUT_HVX_TILE32    = 5, /* Self-contained 32-row, 128B-chunked planar tiles [q_lo|(q_hi)|fp16 d] */
-    Q4_LAYOUT_HVX_TRELLIS32 = 6  /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
+    Q4_LAYOUT_HVX_TRELLIS32 = 6, /* 32-row lane-transposed 64-stream planar trellis tile [lo4|(hi_bits)|d[32]] */
+    Q4_LAYOUT_HVX_FITQ32    = 7  /* FITQ 1.0 FTQ1 128B header + 512x16 lane-transposed u32[W][32] super-tiles */
 } q4_layout_mode_t;
+
+/* Self-contained 128B header at offset 0 of each Q4_LAYOUT_HVX_FITQ32 matrix blob.
+ * All section offsets are relative to the start of this header and 128B-aligned.
+ * Super-tile array at tiles_off is laid out as u32[n_rows/512][n_cols/16][W_c][32] LE. */
+#define Q4_FITQ_MAT_MAGIC       0x31515446u /* "FTQ1" little-endian */
+#define Q4_FITQ_FLAG_IN_SIGNS   (1u << 0)   /* packed bitmask in_signs[n_cols/8] at insign_off */
+#define Q4_FITQ_FLAG_OUT_SIGNS  (1u << 1)   /* packed bitmask out_signs[n_rows/8] at outsign_off */
+#define Q4_FITQ_FLAG_POST_SV    (1u << 2)   /* closed-form post-LDLQ row-scale refit applied */
+
+typedef struct q4_fitq_mat_hdr_s {
+    uint32_t magic;        /* Q4_FITQ_MAT_MAGIC ("FTQ1") */
+    uint16_t code_id;      /* 0=t2, 1=t2p5, 2=t3, 3=t4 */
+    uint16_t flags;        /* Q4_FITQ_FLAG_* */
+    uint16_t rot_in;       /* FWHT input block size (512; 0 or 1 = none) */
+    uint16_t rot_out;      /* FWHT output block size (1 for gate/up, 128 for down) */
+    uint32_t n_rows;       /* Multiple of 512 (512 for gate/up, 2048 for down) */
+    uint32_t n_cols;       /* Multiple of 16 (2048 for gate/up, 512 for down) */
+    float    unit_f32;     /* Normative FITQ scale unit (t2=0.018788149f, t4=0.12019884f) */
+    int32_t  c256;         /* 32347 for SyAv (t2/t2p5/t3), 7296 for Q3 (t4) */
+    uint32_t tiles_off;    /* 128B-aligned offset to FITQ_TILE32 u32 stream */
+    uint32_t srow_off;     /* 128B-aligned offset to uint16_t s_row_f16[n_rows] */
+    uint32_t insign_off;   /* 128B-aligned offset to uint8_t in_signs[n_cols/8] (0 if absent) */
+    uint32_t outsign_off;  /* 128B-aligned offset to uint8_t out_signs[n_rows/8] (0 if absent) */
+    uint8_t  reserved[84]; /* Zero-initialized (44 + 84 = 128 B exact) */
+} q4_fitq_mat_hdr_t;
+_Static_assert(sizeof(q4_fitq_mat_hdr_t) == 128, "q4_fitq_mat_hdr_t must be 128 bytes");
 
 /* Offline register-bijection swizzle IDs (stored as uint8_t swizzle_id; 0 = none) */
 typedef enum q4_swizzle_id_e {

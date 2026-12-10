@@ -1,0 +1,582 @@
+{
+  "version": "Harmony-v4-FITQ-Pilot",
+  "device": "NVIDIA A100-SXM4-80GB",
+  "args": {
+    "layers": "0,15,24,36",
+    "n_experts": 2,
+    "codes": "t2,t2p5,t3",
+    "beam": 16,
+    "warm_steps": 16,
+    "branch_cap": 4096,
+    "fnt_n_scales": 3,
+    "damp": 0.01,
+    "damp_form": "mean",
+    "blend_alpha": 0.85,
+    "model_repo": "Qwen/Qwen4-35B-A3B",
+    "gram_repo": "gostar77/qwen4-35b-a3b-hessians",
+    "cache_dir": "/tmp/harmony_v4_pilot",
+    "out_json": "/content/v4/v4_fitq_pilot_report_clean.json",
+    "skip_fnt_baseline": false
+  },
+  "elapsed_sec": 1190.0,
+  "aggregate": {
+    "dn:fitq_t2_r128x1": {
+      "eff_bpw": 2.0317,
+      "mean_hin_db": 11.685,
+      "mean_2s_db": 11.733,
+      "worst_tail_mse_2s": 0.077107
+    },
+    "dn:fitq_t2_r512x1": {
+      "eff_bpw": 2.0317,
+      "mean_hin_db": 11.71,
+      "mean_2s_db": 11.761,
+      "worst_tail_mse_2s": 0.076875
+    },
+    "dn:fitq_t2_r512x128": {
+      "eff_bpw": 2.0337,
+      "mean_hin_db": 11.679,
+      "mean_2s_db": 11.926,
+      "worst_tail_mse_2s": 0.075867
+    },
+    "dn:fitq_t2p5_r128x1": {
+      "eff_bpw": 2.5317,
+      "mean_hin_db": 14.502,
+      "mean_2s_db": 14.532,
+      "worst_tail_mse_2s": 0.040418
+    },
+    "dn:fitq_t2p5_r512x1": {
+      "eff_bpw": 2.5317,
+      "mean_hin_db": 14.527,
+      "mean_2s_db": 14.559,
+      "worst_tail_mse_2s": 0.040353
+    },
+    "dn:fitq_t2p5_r512x128": {
+      "eff_bpw": 2.5337,
+      "mean_hin_db": 14.511,
+      "mean_2s_db": 14.769,
+      "worst_tail_mse_2s": 0.039636
+    },
+    "dn:fitq_t3_r128x1": {
+      "eff_bpw": 3.0317,
+      "mean_hin_db": 17.374,
+      "mean_2s_db": 17.405,
+      "worst_tail_mse_2s": 0.020898
+    },
+    "dn:fitq_t3_r512x1": {
+      "eff_bpw": 3.0317,
+      "mean_hin_db": 17.4,
+      "mean_2s_db": 17.434,
+      "worst_tail_mse_2s": 0.020808
+    },
+    "dn:fitq_t3_r512x128": {
+      "eff_bpw": 3.0337,
+      "mean_hin_db": 17.386,
+      "mean_2s_db": 17.649,
+      "worst_tail_mse_2s": 0.02046
+    },
+    "dn:fnt_i8_k4_h512": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 12.28,
+      "mean_2s_db": 12.303,
+      "worst_tail_mse_2s": 0.064337
+    },
+    "dn:fnt_i8_k4_h64": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 12.093,
+      "mean_2s_db": 12.111,
+      "worst_tail_mse_2s": 0.06765
+    },
+    "dn:fnt_i8_k5_h512": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 15.193,
+      "mean_2s_db": 15.218,
+      "worst_tail_mse_2s": 0.033101
+    },
+    "dn:fnt_i8_k5_h64": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 15.01,
+      "mean_2s_db": 15.031,
+      "worst_tail_mse_2s": 0.034442
+    },
+    "dn:fnt_i8_k6_h64": {
+      "eff_bpw": 3.0312,
+      "mean_hin_db": 17.892,
+      "mean_2s_db": 17.913,
+      "worst_tail_mse_2s": 0.017794
+    },
+    "gu:fitq_t2_r128x1": {
+      "eff_bpw": 2.0078,
+      "mean_hin_db": 15.121,
+      "mean_2s_db": 15.686,
+      "worst_tail_mse_2s": 0.046153
+    },
+    "gu:fitq_t2_r512x128": {
+      "eff_bpw": 2.0083,
+      "mean_hin_db": 15.232,
+      "mean_2s_db": 15.555,
+      "worst_tail_mse_2s": 0.047095
+    },
+    "gu:fitq_t2p5_r128x1": {
+      "eff_bpw": 2.5078,
+      "mean_hin_db": 17.998,
+      "mean_2s_db": 18.505,
+      "worst_tail_mse_2s": 0.024152
+    },
+    "gu:fitq_t2p5_r512x128": {
+      "eff_bpw": 2.5083,
+      "mean_hin_db": 18.08,
+      "mean_2s_db": 18.404,
+      "worst_tail_mse_2s": 0.02453
+    },
+    "gu:fitq_t3_r128x1": {
+      "eff_bpw": 3.0078,
+      "mean_hin_db": 20.879,
+      "mean_2s_db": 21.375,
+      "worst_tail_mse_2s": 0.012462
+    },
+    "gu:fitq_t3_r512x128": {
+      "eff_bpw": 3.0083,
+      "mean_hin_db": 20.965,
+      "mean_2s_db": 21.287,
+      "worst_tail_mse_2s": 0.012648
+    },
+    "gu:fnt_i8_k4_h64": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 15.293,
+      "mean_2s_db": 15.648,
+      "worst_tail_mse_2s": 0.043909
+    },
+    "gu:fnt_i8_k5_h64": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 18.227,
+      "mean_2s_db": 18.592,
+      "worst_tail_mse_2s": 0.0222
+    },
+    "gu:fnt_i8_k6_h64": {
+      "eff_bpw": 3.0312,
+      "mean_hin_db": 21.13,
+      "mean_2s_db": 21.491,
+      "worst_tail_mse_2s": 0.011427
+    }
+  },
+  "verdict": {
+    "decision": "NO_GO_STAY_V3",
+    "t2_vs_fnti8k4_gu_db": -0.061,
+    "t2_vs_fnti8k4_dn_db": -0.414,
+    "t2_vs_fnti8k4_weighted_db": -0.179,
+    "dn_r512x128_vs_r128x1_db": -0.006,
+    "dn_fnti8_h512_vs_h64_db": 0.187,
+    "dn_worst_tail_mse_ratio": 1.1215,
+    "gate_rule": "GO_FITQ_V4 iff weighted_gain >= +0.35 dB OR (gain >= 0.0 dB & worst_tail_mse_ratio <= 0.85)"
+  },
+  "per_layer": {
+    "L00": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          15.341,
+          14.408
+        ],
+        "gu:fnt_i8_k5_h64": [
+          18.204,
+          17.376
+        ],
+        "gu:fnt_i8_k6_h64": [
+          21.121,
+          20.298
+        ],
+        "gu:fitq_t2_r128x1": [
+          15.989,
+          15.11
+        ],
+        "gu:fitq_t2_r512x128": [
+          16.092,
+          15.256
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          18.89,
+          18.025
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          18.969,
+          18.127
+        ],
+        "gu:fitq_t3_r128x1": [
+          21.78,
+          20.929
+        ],
+        "gu:fitq_t3_r512x128": [
+          21.875,
+          21.036
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          12.573,
+          12.822
+        ],
+        "dn:fnt_i8_k5_h64": [
+          15.511,
+          15.764
+        ],
+        "dn:fnt_i8_k6_h64": [
+          18.417,
+          18.67
+        ],
+        "dn:fnt_i8_k4_h512": [
+          12.802,
+          13.358
+        ],
+        "dn:fnt_i8_k5_h512": [
+          15.75,
+          16.29
+        ],
+        "dn:fitq_t2_r128x1": [
+          12.051,
+          12.883
+        ],
+        "dn:fitq_t2_r512x1": [
+          12.083,
+          12.975
+        ],
+        "dn:fitq_t2_r512x128": [
+          12.052,
+          12.945
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          14.85,
+          15.713
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          14.885,
+          15.805
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          14.895,
+          15.795
+        ],
+        "dn:fitq_t3_r128x1": [
+          17.733,
+          18.597
+        ],
+        "dn:fitq_t3_r512x1": [
+          17.773,
+          18.698
+        ],
+        "dn:fitq_t3_r512x128": [
+          17.777,
+          18.677
+        ]
+      }
+    },
+    "L15": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          14.154,
+          12.896
+        ],
+        "gu:fnt_i8_k5_h64": [
+          17.112,
+          15.834
+        ],
+        "gu:fnt_i8_k6_h64": [
+          20.015,
+          18.721
+        ],
+        "gu:fitq_t2_r128x1": [
+          13.792,
+          12.543
+        ],
+        "gu:fitq_t2_r512x128": [
+          13.845,
+          12.598
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          16.652,
+          15.376
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          16.695,
+          15.428
+        ],
+        "gu:fitq_t3_r128x1": [
+          19.525,
+          18.249
+        ],
+        "gu:fitq_t3_r512x128": [
+          19.574,
+          18.304
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          11.843,
+          11.779
+        ],
+        "dn:fnt_i8_k5_h64": [
+          14.773,
+          14.701
+        ],
+        "dn:fnt_i8_k6_h64": [
+          17.676,
+          17.61
+        ],
+        "dn:fnt_i8_k4_h512": [
+          11.924,
+          11.864
+        ],
+        "dn:fnt_i8_k5_h512": [
+          14.856,
+          14.782
+        ],
+        "dn:fitq_t2_r128x1": [
+          11.055,
+          10.999
+        ],
+        "dn:fitq_t2_r512x1": [
+          11.061,
+          11.01
+        ],
+        "dn:fitq_t2_r512x128": [
+          11.032,
+          10.997
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          13.864,
+          13.822
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          13.878,
+          13.842
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          13.856,
+          13.818
+        ],
+        "dn:fitq_t3_r128x1": [
+          16.744,
+          16.685
+        ],
+        "dn:fitq_t3_r512x1": [
+          16.753,
+          16.694
+        ],
+        "dn:fitq_t3_r512x128": [
+          16.727,
+          16.687
+        ]
+      }
+    },
+    "L24": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          13.829,
+          14.182
+        ],
+        "gu:fnt_i8_k5_h64": [
+          16.778,
+          17.129
+        ],
+        "gu:fnt_i8_k6_h64": [
+          19.676,
+          20.046
+        ],
+        "gu:fitq_t2_r128x1": [
+          13.321,
+          13.769
+        ],
+        "gu:fitq_t2_r512x128": [
+          13.46,
+          13.814
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          16.222,
+          16.618
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          16.307,
+          16.657
+        ],
+        "gu:fitq_t3_r128x1": [
+          19.107,
+          19.498
+        ],
+        "gu:fitq_t3_r512x128": [
+          19.193,
+          19.533
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          12.209,
+          11.756
+        ],
+        "dn:fnt_i8_k5_h64": [
+          15.12,
+          14.684
+        ],
+        "dn:fnt_i8_k6_h64": [
+          18.01,
+          17.594
+        ],
+        "dn:fnt_i8_k4_h512": [
+          12.321,
+          11.831
+        ],
+        "dn:fnt_i8_k5_h512": [
+          15.229,
+          14.765
+        ],
+        "dn:fitq_t2_r128x1": [
+          11.713,
+          10.909
+        ],
+        "dn:fitq_t2_r512x1": [
+          11.722,
+          10.918
+        ],
+        "dn:fitq_t2_r512x128": [
+          11.713,
+          10.902
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          14.536,
+          13.719
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          14.539,
+          13.719
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          14.546,
+          13.712
+        ],
+        "dn:fitq_t3_r128x1": [
+          17.415,
+          16.582
+        ],
+        "dn:fitq_t3_r512x1": [
+          17.409,
+          16.597
+        ],
+        "dn:fitq_t3_r512x128": [
+          17.417,
+          16.581
+        ]
+      }
+    },
+    "L36": {
+      "experts": [
+        0,
+        17
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          19.644,
+          17.891
+        ],
+        "gu:fnt_i8_k5_h64": [
+          22.576,
+          20.807
+        ],
+        "gu:fnt_i8_k6_h64": [
+          25.442,
+          23.726
+        ],
+        "gu:fitq_t2_r128x1": [
+          19.055,
+          17.391
+        ],
+        "gu:fitq_t2_r512x128": [
+          19.233,
+          17.559
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          21.926,
+          20.274
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          22.061,
+          20.393
+        ],
+        "gu:fitq_t3_r128x1": [
+          24.799,
+          23.142
+        ],
+        "gu:fitq_t3_r512x128": [
+          24.932,
+          23.27
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          11.564,
+          12.2
+        ],
+        "dn:fnt_i8_k5_h64": [
+          14.475,
+          15.049
+        ],
+        "dn:fnt_i8_k6_h64": [
+          17.33,
+          17.827
+        ],
+        "dn:fnt_i8_k4_h512": [
+          11.779,
+          12.364
+        ],
+        "dn:fnt_i8_k5_h512": [
+          14.652,
+          15.22
+        ],
+        "dn:fitq_t2_r128x1": [
+          11.348,
+          12.523
+        ],
+        "dn:fitq_t2_r512x1": [
+          11.398,
+          12.512
+        ],
+        "dn:fitq_t2_r512x128": [
+          11.355,
+          12.434
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          14.166,
+          15.343
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          14.223,
+          15.325
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          14.173,
+          15.295
+        ],
+        "dn:fitq_t3_r128x1": [
+          17.027,
+          18.206
+        ],
+        "dn:fitq_t3_r512x1": [
+          17.078,
+          18.199
+        ],
+        "dn:fitq_t3_r512x128": [
+          17.048,
+          18.176
+        ]
+      }
+    }
+  }
+}

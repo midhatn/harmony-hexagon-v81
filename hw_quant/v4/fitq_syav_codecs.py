@@ -135,17 +135,18 @@ def pack_symbols_msb(syms: np.ndarray, kS: int) -> np.ndarray:
 
 
 def pack_t4_fine(f_codes: np.ndarray) -> np.ndarray:
-    """Pack [T, 64, 4] 2-bit fine codes (0..3) into uint32[T, 16] matching fitq_ref.h."""
+    """Pack [T, 64, 4] 2-bit fine codes (0..3) into canonical upstream Morrowmake/fitq 4-lane planar
+    uint32[T, 16]: f_word = (fine_words[t >> 2] >> (2 * (t & 3))) & 0x03030303u."""
     T = f_codes.shape[0]
-    fb = (
-        (f_codes[:, :, 0] & 3)
-        | ((f_codes[:, :, 1] & 3) << 2)
-        | ((f_codes[:, :, 2] & 3) << 4)
-        | ((f_codes[:, :, 3] & 3) << 6)
-    ).astype(np.uint32)  # [T, 64]
     out = np.zeros((T, 16), dtype=np.uint32)
+    fc = (f_codes.astype(np.uint32) & np.uint32(3))
     for r in range(16):
-        out[:, r] = fb[:, 4 * r] | (fb[:, 4 * r + 1] << 8) | (fb[:, 4 * r + 2] << 16) | (fb[:, 4 * r + 3] << 24)
+        w = np.zeros((T,), dtype=np.uint32)
+        for ph in range(4):
+            t = 4 * r + ph
+            fw_step = fc[:, t, 0] | (fc[:, t, 1] << np.uint32(8)) | (fc[:, t, 2] << np.uint32(16)) | (fc[:, t, 3] << np.uint32(24))
+            w |= fw_step << np.uint32(2 * ph)
+        out[:, r] = w
     return out
 
 
@@ -168,8 +169,8 @@ def decode_tiles_u8(tile_words: np.ndarray, code: str) -> np.ndarray:
             x = (cw[:, wi] << np.uint32(bo)) | (cw[:, (wi + 1) % nc] >> np.uint32(32 - bo))
         if code == "t4":
             cb = t4_coarse_bytes_np(x, t)
-            fb = ((fw[:, t >> 2] >> np.uint32(8 * (t & 3))) & np.uint32(0xFF)).astype(np.uint8)
-            f4 = np.stack([(fb >> (2 * v)) & 3 for v in range(4)], axis=-1).astype(np.uint8)
+            f_word = (fw[:, t >> 2] >> np.uint32(2 * (t & 3))) & np.uint32(0x03030303)
+            f4 = np.stack([(f_word >> np.uint32(8 * v)) & np.uint32(0xFF) for v in range(4)], axis=-1).astype(np.uint8)
             out[:, t, :] = cb + (f4 << 2)
         else:
             pk = syav_step_np(x, t)
@@ -361,11 +362,12 @@ def _beam_pass(
     bp_sym = torch.empty((n_steps, T, beam), dtype=torch.int16, device=dev) if pin_seam else None
     t_idx = torch.arange(T, device=dev)[:, None]
 
-    # Deterministic strided candidate table when kS > 8 and branch_cap < 2^kS (keeps CPU/low-VRAM fast!)
+    # Un-aliased coprime Weyl permutation when branch_cap < 2^kS (avoids mod-256 lane-0 coset aliasing
+    # from odd SYA_K multipliers on t2p5/t3 when running low-VRAM/CPU sweeps).
     use_sub = (n_branch_full > branch_cap)
     if use_sub:
-        stride = (n_branch_full // branch_cap)
-        base_cands = torch.arange(branch_cap, dtype=torch.int64, device=dev) * stride
+        idx = torch.arange(branch_cap, dtype=torch.int64, device=dev)
+        base_cands = (idx * 613) & (n_branch_full - 1)
     else:
         base_cands = torch.arange(n_branch_full, dtype=torch.int64, device=dev)
 
@@ -374,7 +376,7 @@ def _beam_pass(
         n_free, n_fixed, s0_shift = _closure_spec(kS, t) if pin_seam else (kS, 0, 0)
         cur_b = states.shape[1]
         if n_fixed == 0:
-            c_vec = (base_cands + (si * 17)) & (n_branch_full - 1) if use_sub else base_cands
+            c_vec = (base_cands + (si * branch_cap * 613)) & (n_branch_full - 1) if use_sub else base_cands
             cand_states = ((states[:, :, None] << kS) | c_vec[None, None, :]) & MASK32
             cand_syms = c_vec[None, None, :].expand(T, cur_b, c_vec.numel())
         else:
@@ -404,8 +406,34 @@ def _beam_pass(
         step_err = (diff * diff).sum(dim=-1) * row_w[:, t, None, None]  # [T, cur_b, M]
         tot_cost = (costs[:, :, None] + step_err).reshape(T, cur_b * M)
 
+        rank_cost = tot_cost
+        if pin_seam and n_free > 0 and si + 1 < n_steps and _closure_spec(kS, (t + 1) % 64)[0] == 0:
+            # Exact forced-tail lookahead: evaluate all surviving cur_b*M candidates through the
+            # deterministic circular closure steps so row 15 does not suffer blind beam truncation.
+            st_f = flat_s
+            extra = torch.zeros_like(tot_cost)
+            rw_exp = None
+            for fi in range(si + 1, n_steps):
+                ft = (start_step + fi) % 64
+                _, fn_fix, fs_sh = _closure_spec(kS, ft)
+                fval = ((init_state >> fs_sh) & ((1 << fn_fix) - 1))[:, None].expand(T, cur_b * M).reshape(-1)
+                st_f = ((st_f << kS) | fval) & MASK32
+                ftgt = targets[:, ft, :][:, None, :].expand(T, cur_b * M, 4).reshape(-1, 4)
+                if is_t4:
+                    fcb = q3_coarse_torch(st_f, ft).float()
+                    fraw = ftgt + centre
+                    ffine = torch.round((fraw - fcb) * 0.25).clamp_(0.0, 3.0)
+                    fdiff = (fcb + 4.0 * ffine) - fraw
+                else:
+                    fqb = syav_bytes_torch(st_f, ft).float()
+                    fdiff = (fqb - centre) - ftgt
+                rw_exp = row_w[:, ft, None].expand(T, cur_b * M)
+                extra = extra + fdiff.pow(2).sum(dim=-1).reshape(T, cur_b * M) * rw_exp
+            rank_cost = tot_cost + extra
+
         k_keep = min(beam, cur_b * M)
-        top_c, top_i = torch.topk(tot_cost, k=k_keep, dim=1, largest=False, sorted=True)
+        _, top_i = torch.topk(rank_cost, k=k_keep, dim=1, largest=False, sorted=True)
+        top_c = tot_cost.gather(1, top_i)
         prev_b = (top_i // M)
         sel_m = (top_i % M)
         sel_s = cand_states[t_idx, prev_b, sel_m]
@@ -539,9 +567,8 @@ def fitq_quantize_matrix_ldlq(
     else:
         hw = torch.ones(N, dtype=torch.float32, device=dev)
 
-    cb_sd = _codebook_std(code)
     row_rms = Wr.pow(2).mean(dim=1).sqrt().clamp(min=1e-12)
-    s_row_init = (row_rms / cb_sd) * float(scale_mult)
+    s_row_init = row_rms * float(CODE_SPECS[code]["unit"]) * float(scale_mult)
     s_row_f16 = s_row_init.clamp(min=1e-7, max=65504.0).to(torch.float16)
     s_row = s_row_f16.float()
 
@@ -563,7 +590,7 @@ def fitq_quantize_matrix_ldlq(
         dq_2d = dq_b.reshape(N, 16)
         Q_rot[:, c0:c1] = dq_2d
         if F is not None and bc > 0:
-            err = W_work[:, c0:c1] - dq_2d
+            err = Wr[:, c0:c1] - dq_2d
             W_work[:, :c0].addmm_(err, F[c0:c1, :c0])
 
     # Closed-form post_ldlq_sv per-row H_in-optimal scale refit (0 extra bytes / 0 runtime ops!)

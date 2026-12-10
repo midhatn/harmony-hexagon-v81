@@ -1,0 +1,582 @@
+{
+  "version": "Harmony-v4-FITQ-Pilot",
+  "device": "NVIDIA A100-SXM4-80GB",
+  "args": {
+    "layers": "0,15,24,36",
+    "n_experts": 2,
+    "codes": "t2,t2p5,t3",
+    "beam": 16,
+    "warm_steps": 16,
+    "branch_cap": 256,
+    "fnt_n_scales": 3,
+    "damp": 0.01,
+    "damp_form": "mean",
+    "blend_alpha": 0.85,
+    "model_repo": "Qwen/Qwen4-35B-A3B",
+    "gram_repo": "gostar77/qwen4-35b-a3b-hessians",
+    "cache_dir": "/tmp/harmony_v4_pilot",
+    "out_json": "/content/v4/v4_fitq_pilot_report.json",
+    "skip_fnt_baseline": false
+  },
+  "elapsed_sec": 846.7,
+  "aggregate": {
+    "dn:fitq_t2_r128x1": {
+      "eff_bpw": 2.0317,
+      "mean_hin_db": 9.147,
+      "mean_2s_db": 9.171,
+      "worst_tail_mse_2s": 0.246783
+    },
+    "dn:fitq_t2_r512x1": {
+      "eff_bpw": 2.0317,
+      "mean_hin_db": 9.22,
+      "mean_2s_db": 9.234,
+      "worst_tail_mse_2s": 0.228106
+    },
+    "dn:fitq_t2_r512x128": {
+      "eff_bpw": 2.0337,
+      "mean_hin_db": 9.187,
+      "mean_2s_db": 9.4,
+      "worst_tail_mse_2s": 0.217658
+    },
+    "dn:fitq_t2p5_r128x1": {
+      "eff_bpw": 2.5317,
+      "mean_hin_db": 9.019,
+      "mean_2s_db": 9.034,
+      "worst_tail_mse_2s": 0.261008
+    },
+    "dn:fitq_t2p5_r512x1": {
+      "eff_bpw": 2.5317,
+      "mean_hin_db": 9.119,
+      "mean_2s_db": 9.151,
+      "worst_tail_mse_2s": 0.231889
+    },
+    "dn:fitq_t2p5_r512x128": {
+      "eff_bpw": 2.5337,
+      "mean_hin_db": 9.088,
+      "mean_2s_db": 9.293,
+      "worst_tail_mse_2s": 0.220417
+    },
+    "dn:fitq_t3_r128x1": {
+      "eff_bpw": 3.0317,
+      "mean_hin_db": 6.842,
+      "mean_2s_db": 6.863,
+      "worst_tail_mse_2s": 0.382662
+    },
+    "dn:fitq_t3_r512x1": {
+      "eff_bpw": 3.0317,
+      "mean_hin_db": 6.997,
+      "mean_2s_db": 7.019,
+      "worst_tail_mse_2s": 0.320481
+    },
+    "dn:fitq_t3_r512x128": {
+      "eff_bpw": 3.0337,
+      "mean_hin_db": 6.967,
+      "mean_2s_db": 7.129,
+      "worst_tail_mse_2s": 0.314799
+    },
+    "dn:fnt_i8_k4_h512": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 12.28,
+      "mean_2s_db": 12.303,
+      "worst_tail_mse_2s": 0.064337
+    },
+    "dn:fnt_i8_k4_h64": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 12.093,
+      "mean_2s_db": 12.111,
+      "worst_tail_mse_2s": 0.06765
+    },
+    "dn:fnt_i8_k5_h512": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 15.193,
+      "mean_2s_db": 15.218,
+      "worst_tail_mse_2s": 0.033101
+    },
+    "dn:fnt_i8_k5_h64": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 15.01,
+      "mean_2s_db": 15.031,
+      "worst_tail_mse_2s": 0.034442
+    },
+    "dn:fnt_i8_k6_h64": {
+      "eff_bpw": 3.0312,
+      "mean_hin_db": 17.892,
+      "mean_2s_db": 17.913,
+      "worst_tail_mse_2s": 0.017794
+    },
+    "gu:fitq_t2_r128x1": {
+      "eff_bpw": 2.0078,
+      "mean_hin_db": 8.589,
+      "mean_2s_db": 9.061,
+      "worst_tail_mse_2s": 0.214416
+    },
+    "gu:fitq_t2_r512x128": {
+      "eff_bpw": 2.0083,
+      "mean_hin_db": 9.016,
+      "mean_2s_db": 9.318,
+      "worst_tail_mse_2s": 0.191434
+    },
+    "gu:fitq_t2p5_r128x1": {
+      "eff_bpw": 2.5078,
+      "mean_hin_db": 8.466,
+      "mean_2s_db": 8.981,
+      "worst_tail_mse_2s": 0.205145
+    },
+    "gu:fitq_t2p5_r512x128": {
+      "eff_bpw": 2.5083,
+      "mean_hin_db": 8.847,
+      "mean_2s_db": 9.166,
+      "worst_tail_mse_2s": 0.197098
+    },
+    "gu:fitq_t3_r128x1": {
+      "eff_bpw": 3.0078,
+      "mean_hin_db": 6.69,
+      "mean_2s_db": 7.083,
+      "worst_tail_mse_2s": 0.310884
+    },
+    "gu:fitq_t3_r512x128": {
+      "eff_bpw": 3.0083,
+      "mean_hin_db": 7.074,
+      "mean_2s_db": 7.395,
+      "worst_tail_mse_2s": 0.283401
+    },
+    "gu:fnt_i8_k4_h64": {
+      "eff_bpw": 2.0312,
+      "mean_hin_db": 15.293,
+      "mean_2s_db": 15.648,
+      "worst_tail_mse_2s": 0.043909
+    },
+    "gu:fnt_i8_k5_h64": {
+      "eff_bpw": 2.5312,
+      "mean_hin_db": 18.227,
+      "mean_2s_db": 18.592,
+      "worst_tail_mse_2s": 0.0222
+    },
+    "gu:fnt_i8_k6_h64": {
+      "eff_bpw": 3.0312,
+      "mean_hin_db": 21.13,
+      "mean_2s_db": 21.491,
+      "worst_tail_mse_2s": 0.011427
+    }
+  },
+  "verdict": {
+    "decision": "NO_GO_STAY_V3",
+    "t2_vs_fnti8k4_gu_db": -6.277,
+    "t2_vs_fnti8k4_dn_db": -2.906,
+    "t2_vs_fnti8k4_weighted_db": -5.153,
+    "dn_r512x128_vs_r128x1_db": 0.04,
+    "dn_fnti8_h512_vs_h64_db": 0.187,
+    "dn_worst_tail_mse_ratio": 3.2174,
+    "gate_rule": "GO_FITQ_V4 iff weighted_gain >= +0.35 dB OR (gain >= 0.0 dB & worst_tail_mse_ratio <= 0.85)"
+  },
+  "per_layer": {
+    "L00": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          15.341,
+          14.408
+        ],
+        "gu:fnt_i8_k5_h64": [
+          18.204,
+          17.376
+        ],
+        "gu:fnt_i8_k6_h64": [
+          21.121,
+          20.298
+        ],
+        "gu:fitq_t2_r128x1": [
+          6.154,
+          5.255
+        ],
+        "gu:fitq_t2_r512x128": [
+          6.571,
+          5.96
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          6.111,
+          5.278
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          6.492,
+          5.696
+        ],
+        "gu:fitq_t3_r128x1": [
+          4.709,
+          3.85
+        ],
+        "gu:fitq_t3_r512x128": [
+          4.889,
+          4.162
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          12.573,
+          12.822
+        ],
+        "dn:fnt_i8_k5_h64": [
+          15.511,
+          15.764
+        ],
+        "dn:fnt_i8_k6_h64": [
+          18.417,
+          18.67
+        ],
+        "dn:fnt_i8_k4_h512": [
+          12.802,
+          13.358
+        ],
+        "dn:fnt_i8_k5_h512": [
+          15.75,
+          16.29
+        ],
+        "dn:fitq_t2_r128x1": [
+          10.965,
+          10.328
+        ],
+        "dn:fitq_t2_r512x1": [
+          11.057,
+          10.207
+        ],
+        "dn:fitq_t2_r512x128": [
+          11.103,
+          10.183
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          10.922,
+          10.18
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          11.031,
+          10.101
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          11.004,
+          10.033
+        ],
+        "dn:fitq_t3_r128x1": [
+          8.437,
+          7.753
+        ],
+        "dn:fitq_t3_r512x1": [
+          8.612,
+          7.919
+        ],
+        "dn:fitq_t3_r512x128": [
+          8.574,
+          7.853
+        ]
+      }
+    },
+    "L15": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          14.154,
+          12.896
+        ],
+        "gu:fnt_i8_k5_h64": [
+          17.112,
+          15.834
+        ],
+        "gu:fnt_i8_k6_h64": [
+          20.015,
+          18.721
+        ],
+        "gu:fitq_t2_r128x1": [
+          8.409,
+          7.339
+        ],
+        "gu:fitq_t2_r512x128": [
+          8.777,
+          7.66
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          8.091,
+          6.956
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          8.588,
+          7.549
+        ],
+        "gu:fitq_t3_r128x1": [
+          6.314,
+          5.22
+        ],
+        "gu:fitq_t3_r512x128": [
+          6.616,
+          5.485
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          11.843,
+          11.779
+        ],
+        "dn:fnt_i8_k5_h64": [
+          14.773,
+          14.701
+        ],
+        "dn:fnt_i8_k6_h64": [
+          17.676,
+          17.61
+        ],
+        "dn:fnt_i8_k4_h512": [
+          11.924,
+          11.864
+        ],
+        "dn:fnt_i8_k5_h512": [
+          14.856,
+          14.782
+        ],
+        "dn:fitq_t2_r128x1": [
+          10.373,
+          10.215
+        ],
+        "dn:fitq_t2_r512x1": [
+          10.328,
+          10.23
+        ],
+        "dn:fitq_t2_r512x128": [
+          10.306,
+          10.218
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          10.273,
+          10.116
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          10.244,
+          10.127
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          10.224,
+          10.11
+        ],
+        "dn:fitq_t3_r128x1": [
+          7.861,
+          7.662
+        ],
+        "dn:fitq_t3_r512x1": [
+          7.778,
+          7.712
+        ],
+        "dn:fitq_t3_r512x128": [
+          7.766,
+          7.73
+        ]
+      }
+    },
+    "L24": {
+      "experts": [
+        0,
+        128
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          13.829,
+          14.182
+        ],
+        "gu:fnt_i8_k5_h64": [
+          16.778,
+          17.129
+        ],
+        "gu:fnt_i8_k6_h64": [
+          19.676,
+          20.046
+        ],
+        "gu:fitq_t2_r128x1": [
+          8.6,
+          9.381
+        ],
+        "gu:fitq_t2_r512x128": [
+          8.793,
+          9.282
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          8.629,
+          9.257
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          8.592,
+          8.999
+        ],
+        "gu:fitq_t3_r128x1": [
+          6.753,
+          7.152
+        ],
+        "gu:fitq_t3_r512x128": [
+          6.715,
+          7.044
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          12.209,
+          11.756
+        ],
+        "dn:fnt_i8_k5_h64": [
+          15.12,
+          14.684
+        ],
+        "dn:fnt_i8_k6_h64": [
+          18.01,
+          17.594
+        ],
+        "dn:fnt_i8_k4_h512": [
+          12.321,
+          11.831
+        ],
+        "dn:fnt_i8_k5_h512": [
+          15.229,
+          14.765
+        ],
+        "dn:fitq_t2_r128x1": [
+          9.317,
+          10.545
+        ],
+        "dn:fitq_t2_r512x1": [
+          9.548,
+          10.554
+        ],
+        "dn:fitq_t2_r512x128": [
+          9.481,
+          10.555
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          9.082,
+          10.484
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          9.332,
+          10.479
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          9.343,
+          10.478
+        ],
+        "dn:fitq_t3_r128x1": [
+          6.912,
+          8.056
+        ],
+        "dn:fitq_t3_r512x1": [
+          7.107,
+          8.034
+        ],
+        "dn:fitq_t3_r512x128": [
+          7.106,
+          8.039
+        ]
+      }
+    },
+    "L36": {
+      "experts": [
+        0,
+        17
+      ],
+      "gate_up": {
+        "gu:fnt_i8_k4_h64": [
+          19.644,
+          17.891
+        ],
+        "gu:fnt_i8_k5_h64": [
+          22.576,
+          20.807
+        ],
+        "gu:fnt_i8_k6_h64": [
+          25.442,
+          23.726
+        ],
+        "gu:fitq_t2_r128x1": [
+          12.826,
+          10.745
+        ],
+        "gu:fitq_t2_r512x128": [
+          13.737,
+          11.349
+        ],
+        "gu:fitq_t2p5_r128x1": [
+          12.862,
+          10.541
+        ],
+        "gu:fitq_t2p5_r512x128": [
+          13.733,
+          11.131
+        ],
+        "gu:fitq_t3_r128x1": [
+          10.897,
+          8.622
+        ],
+        "gu:fitq_t3_r512x128": [
+          12.0,
+          9.678
+        ]
+      },
+      "down": {
+        "dn:fnt_i8_k4_h64": [
+          11.564,
+          12.2
+        ],
+        "dn:fnt_i8_k5_h64": [
+          14.475,
+          15.049
+        ],
+        "dn:fnt_i8_k6_h64": [
+          17.33,
+          17.827
+        ],
+        "dn:fnt_i8_k4_h512": [
+          11.779,
+          12.364
+        ],
+        "dn:fnt_i8_k5_h512": [
+          14.652,
+          15.22
+        ],
+        "dn:fitq_t2_r128x1": [
+          6.101,
+          5.331
+        ],
+        "dn:fitq_t2_r512x1": [
+          6.082,
+          5.751
+        ],
+        "dn:fitq_t2_r512x128": [
+          6.044,
+          5.601
+        ],
+        "dn:fitq_t2p5_r128x1": [
+          6.001,
+          5.097
+        ],
+        "dn:fitq_t2p5_r512x1": [
+          5.975,
+          5.664
+        ],
+        "dn:fitq_t2p5_r512x128": [
+          5.938,
+          5.574
+        ],
+        "dn:fitq_t3_r128x1": [
+          4.553,
+          3.505
+        ],
+        "dn:fitq_t3_r512x1": [
+          4.419,
+          4.394
+        ],
+        "dn:fitq_t3_r512x128": [
+          4.46,
+          4.21
+        ]
+      }
+    }
+  }
+}

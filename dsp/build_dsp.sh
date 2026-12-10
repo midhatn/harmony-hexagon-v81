@@ -41,6 +41,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
     HOST_SRCS=(
         "${SCRIPT_DIR}/q4_iq_tables.c"
         "${SCRIPT_DIR}/q4_dequant_ref.c"
+        "${SCRIPT_DIR}/q4_fitq_ops.c"
         "${SCRIPT_DIR}/q4_matmul.c"
         "${SCRIPT_DIR}/q4_engine.c"
         "${SCRIPT_DIR}/deltanet_hmx.c"
@@ -126,6 +127,7 @@ C_SRCS=(
     "${GEN_DIR}/q4_dsp_skel.c"
     "${SCRIPT_DIR}/q4_iq_tables.c"
     "${SCRIPT_DIR}/q4_dequant_ref.c"
+    "${SCRIPT_DIR}/q4_fitq_ops.c"
     "${SCRIPT_DIR}/q4_matmul.c"
     "${SCRIPT_DIR}/q4_engine.c"
     "${SCRIPT_DIR}/vtcm_mgr.c"
@@ -141,6 +143,7 @@ ASM_SRCS=(
     "${SCRIPT_DIR}/asm/hvx_dequant_iq.S"
     "${SCRIPT_DIR}/asm/hmx_gemm_v81.S"
     "${SCRIPT_DIR}/asm/hvx_elem_v81.S"
+    "${SCRIPT_DIR}/asm/hvx_fitq_v81.S"
 )
 
 OBJS=()
@@ -181,7 +184,7 @@ SKEL_SO="${BUILD_DIR}/libq4_dsp_skel.so"
 echo "[5/5] Auditing ELF e_flags, NEEDED libs, inner-loop spills, calls & Tools 21.0.04 errata..."
 REPORT="${BUILD_DIR}/spill_report.txt"
 python3 - "${OBJDUMP}" "${READELF}" "${SKEL_SO}" "${REPORT}" \
-    "${BUILD_DIR}/hvx_dequant_iq.o" "${BUILD_DIR}/hmx_gemm_v81.o" "${BUILD_DIR}/hvx_elem_v81.o" <<'PYEOF'
+    "${BUILD_DIR}/hvx_dequant_iq.o" "${BUILD_DIR}/hmx_gemm_v81.o" "${BUILD_DIR}/hvx_elem_v81.o" "${BUILD_DIR}/hvx_fitq_v81.o" <<'PYEOF'
 import re, subprocess, sys
 
 objdump, readelf, skel_so, report_path, *objs = sys.argv[1:]
