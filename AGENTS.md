@@ -7,10 +7,11 @@ This file is the **single source of truth** for all contributors — human engin
 ## 1. Read Order Before Editing
 1. `AGENTS.md` (this file — non-negotiable rules and commands)
 2. `HANDOFF.md` (current verified state, open checkpoints, and pending priorities)
-3. `BUGS_AND_SILICON_ERRATA.md` (verified Hexagon v81 ISA/silicon/Android 16 traps — do not reintroduce fixed bugs)
-4. `docs/NO_GO_GRAVEYARD.md` (measured negative results — do not retry without new empirical evidence)
-5. `CONTRIBUTING.md` (cross-provider branch, claim-before-edit, review, license, and privacy protocol)
-6. `docs/HUGGINGFACE_POLICY.md` (if working on quantization packs, eval cards, or `MidhatN/Qwen4-35B-A3B-HexagonV81`)
+3. `ROADMAP.md` (phased continuation plan connecting completed repo work to all planned ideas and research docs)
+4. `BUGS_AND_SILICON_ERRATA.md` (verified Hexagon v81 ISA/silicon/Android 16 traps — do not reintroduce fixed bugs)
+5. `docs/NO_GO_GRAVEYARD.md` (measured negative results — do not retry without new empirical evidence)
+6. `CONTRIBUTING.md` (cross-provider branch, claim-before-edit, review, license, and privacy protocol)
+7. `docs/HUGGINGFACE_POLICY.md` (if working on quantization packs, eval cards, or `MidhatN/Qwen4-35B-A3B-HexagonV81`)
 
 ## 2. Exact Build, Audit & Verification Commands
 

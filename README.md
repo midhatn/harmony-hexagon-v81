@@ -9,7 +9,7 @@
 
 > **Companion Weights Repository:** [`MidhatN/Qwen4-35B-A3B-HexagonV81`](https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81) *(public HF upload held pending final sign-off; see [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md)).*
 >
-> **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-10` verified status and open checkpoints, and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
+> **Contributors & AI Agents (All Providers):** Read [**`AGENTS.md`**](AGENTS.md) first (single source of truth; mirrored by thin pointers in `CLAUDE.md`, `GEMINI.md`, and `.github/copilot-instructions.md`), check [**`HANDOFF.md`**](HANDOFF.md) for current `2026-12-10` verified status, browse [**`ROADMAP.md`**](ROADMAP.md) for the full phased continuation plan (`A1–G4`), and follow [**`CONTRIBUTING.md`**](CONTRIBUTING.md) before opening an Issue or PR.
 >
 > **Flagship Errata Report:** Read [**`BUGS_AND_SILICON_ERRATA.md`**](BUGS_AND_SILICON_ERRATA.md) for the complete, reproducible engineering catalog of **every Hexagon v81 ISA/silicon erratum, Android 16 FastRPC/kernel trap, real-weight parity bug, `O(n²)` scaling defect, and negative result** discovered and fixed on real silicon — including **`NG-ISA-11`** (reproducible `vror + vadd.qf32` `0x400000e9 -> 0x76800001 / 0x73000001` corruption across Hexagon `v79` & `v81`, even through official C intrinsics).
 

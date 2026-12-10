@@ -4,7 +4,7 @@ Welcome to **Harmony** (`https://github.com/midhatn/harmony-hexagon-v81`). This 
 
 Every contributor operates under the **same contract**: the GitHub repository is the single shared source of truth. Do not assume private chat context, shared local disk, or direct agent-to-agent channels exist outside GitHub.
 
-> **Start with [`AGENTS.md`](AGENTS.md)** for concise build commands, `Always / Ask First / Never` boundaries, and Hexagon v81 hardware invariants. Keep this file as the operational handbook.
+> **Start with [`AGENTS.md`](AGENTS.md)** for concise build commands, `Always / Ask First / Never` boundaries, and Hexagon v81 hardware invariants, check [`HANDOFF.md`](HANDOFF.md) for current baselines, and browse [`ROADMAP.md`](ROADMAP.md) (`A1–G4`) for the full phased continuation plan. Keep this file as the operational handbook.
 
 ---
 

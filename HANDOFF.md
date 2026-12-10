@@ -1,7 +1,7 @@
 # HANDOFF.md — Project Checkpoint & Open Priorities
 
 > **Last updated:** `2026-12-10`  
-> **Canonical rules:** [`AGENTS.md`](AGENTS.md) · **Workflow & review:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · **HF weights rules:** [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md)  
+> **Canonical rules:** [`AGENTS.md`](AGENTS.md) · **Full roadmap:** [`ROADMAP.md`](ROADMAP.md) · **Workflow & review:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · **HF weights rules:** [`docs/HUGGINGFACE_POLICY.md`](docs/HUGGINGFACE_POLICY.md)  
 > **Note:** This document summarizes verified project-wide baselines and the immediate handoff queue. Update it only when a project-wide milestone changes — track day-to-day task claims and discussion in GitHub Issues and PRs.
 
 ---
