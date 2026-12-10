@@ -1,0 +1,57 @@
+name: Task / Agent Work Claim
+description: Scope and claim a task so human contributors and AI agents across providers do not duplicate or collide on edits.
+title: "[task] "
+labels: ["task"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read `AGENTS.md`, `HANDOFF.md`, `BUGS_AND_SILICON_ERRATA.md`, and `docs/NO_GO_GRAVEYARD.md` before claiming work.
+        Un-updated claims older than 48 hours may be released.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Motivation
+      description: Clear objective and (for perf/quant work) the expected real-data ceiling or bottleneck addressed.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Owned Paths (Edit Scope)
+      description: List the exact files or directories this task intends to edit to avoid overlapping PRs.
+      placeholder: |
+        - dsp/q4_fitq_ops.c
+        - dsp/tests_sim/test_fitq_sim.c
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals / Out of Scope
+      description: Explicitly list adjacent files or changes you will leave untouched.
+  - type: checkboxes
+    id: hardware
+    attributes:
+      label: Hardware / Environment Required
+      options:
+        - label: None (docs / Python / design only)
+        - label: Linux x86_64 (`gcc` / `clang` unit tests)
+        - label: Toolchain Docker (`arm64-android:v0.8` — NDK r29 + Hexagon SDK 6.7.0.0)
+        - label: Physical `SM8850` Android 16 device (live silicon verification)
+        - label: High-VRAM CUDA GPU (`A100` / `H100` / `G4`)
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria & Parity Bar
+      description: Exact commands, numerical parity thresholds, or benchmark gates defining "done".
+    validations:
+      required: true
+  - type: input
+    id: claimant
+    attributes:
+      label: Claimed By (optional)
+      description: Leave blank if open for pickup; otherwise list human handle or agent provider/model + UTC date.
+      placeholder: "e.g., agent: <provider>/<model> (via @handle) — 2026-12-10 UTC"
+    validations:
+      required: false

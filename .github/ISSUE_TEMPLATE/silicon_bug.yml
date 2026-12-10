@@ -1,0 +1,42 @@
+name: Silicon / ISA / Runtime Bug Report
+description: Report a reproducible Hexagon v81 erratum, runtime fault, parity mismatch, or container defect.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check `BUGS_AND_SILICON_ERRATA.md` first. Strip all device serials, ADB mDNS IDs, private IPs, MACs, local absolute paths, and tokens before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What Happened
+      description: Concise summary of the failure, error code (e.g., `ring_loop_rc`), or parity divergence.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Revision & Environment (Sanitized)
+      placeholder: |
+        - Git commit:
+        - DSP skeleton / ABI build flags:
+        - Host binary build flags:
+        - SoC / Android / Kernel (no serials):
+        - Model pack & quantization profile:
+        - Clocks / temperature / MemAvailable:
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducer
+      description: Exact sanitized CLI command(s) and relevant stderr/parity excerpt.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Result & Impact
+    validations:
+      required: true
