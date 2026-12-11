@@ -219,7 +219,11 @@ int q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl
         if (embs) {
             if (emb_f16) {
                 const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
+#ifdef __hexagon__
+                q4_hvx_f16_to_f32_v81(h16, emb_row, 2048u);
+#else
                 for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+#endif
                 et = emb_row;
             } else if (emb_bf16) {
                 const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr + (size_t)t * 2048u;
@@ -289,7 +293,11 @@ int q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl) 
         if (s == 0u && (cmd->flags & emb_mask) && cmd->embd_in_vaddr) {
             if (emb_f16) {
                 const uint16_t *h16 = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
+#ifdef __hexagon__
+                q4_hvx_f16_to_f32_v81(h16, emb_row, 2048u);
+#else
                 for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_f16_to_f32_bits(h16[d]);
+#endif
             } else if (emb_bf16) {
                 const uint16_t *b = (const uint16_t *)(uintptr_t)cmd->embd_in_vaddr;
                 for (uint32_t d = 0u; d < 2048u; d++) emb_row[d] = q4_bf16_to_f32_bits(b[d]);
@@ -433,6 +441,12 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                  (int32_t)pos, (int32_t)pos, (int32_t)pos, 0);
                 uint16_t *kd = df_ring_ptr(ctx->state, l, 0u, slot, kh);
                 uint16_t *vd = df_ring_ptr(ctx->state, l, 1u, slot, kh);
+#ifdef __hexagon__
+                if (!use_r) {
+                    q4_hvx_f32_to_f16_v81(kr, kd, 128u);
+                    q4_hvx_f32_to_f16_v81(vr, vd, 128u);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 128u; d++) {
                     kd[d] = q4_f32_to_f16_bits(kr[d]);
                     vd[d] = q4_f32_to_f16_bits(vr[d]);
@@ -532,8 +546,7 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
             const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
             const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
             const int kp_al = (((uintptr_t)kp & 127u) == 0u);
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t d = 0u; d < 128u; d++) vf[d] = q4_f16_to_f32_bits(vp[d]);
+            q4_hvx_f16_to_f32_v81(vp, vf, 128u);
             for (uint32_t g = 0u; g < 8u; g++) {
                 const float *qh = qb + (size_t)g * 128u;
                 float dot;

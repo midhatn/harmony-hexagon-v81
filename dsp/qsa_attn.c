@@ -78,10 +78,15 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
     if (st->kv_format == Q4_KV_FMT_FP16) {
         uint16_t *kd = (uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL);
         uint16_t *vd = (uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL);
+#ifdef __hexagon__
+        q4_hvx_f32_to_f16_v81(k_512, kd, 512u);
+        q4_hvx_f32_to_f16_v81(v_512, vd, 512u);
+#else
         for (uint32_t i = 0u; i < 512u; i++) {
             kd[i] = q4_f32_to_f16_bits(k_512[i]);
             vd[i] = q4_f32_to_f16_bits(v_512[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         uint16_t *kd = (uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL);
         uint16_t *vd = (uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL);
@@ -176,10 +181,15 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     if (st->kv_format == Q4_KV_FMT_FP16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
+#ifdef __hexagon__
+        q4_hvx_f16_to_f32_v81(ks, k_out, 256u);
+        q4_hvx_f16_to_f32_v81(vs, v_out, 256u);
+#else
         for (uint32_t i = 0u; i < 256u; i++) {
             k_out[i] = q4_f16_to_f32_bits(ks[i]);
             v_out[i] = q4_f16_to_f32_bits(vs[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
