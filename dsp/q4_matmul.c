@@ -1650,6 +1650,33 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                 r += 32u;
                 continue;
             }
+            /* C1: Full-tile 32-row fused W4_G64 K=256 & K=512 GEMV (MoE down_proj, 320 calls/tok!). */
+            if (can_4r_small && j->qtype == Q4_QT_HVX_W4_G64 &&
+                !j->accumulate && (r + 32u <= r1) && ((gr & 31u) == 0u)) {
+                const uint8_t *tile = j->base + (size_t)(gr >> 5) * tbytes_4;
+                if (do_pf && r + 32u < r1) {
+                    q4_dma_l2fetch_1d(tile + tbytes_4, (uint32_t)tbytes_4);
+                }
+                const uint16_t *sr0 = (const uint16_t *)(tile + (size_t)16u * K);
+                const uint32_t ng = K >> 6;
+                for (uint32_t t = 0u; t < j->batch_k; t++) {
+                    const void *const xds[2] = {
+                        j->Xd   + (size_t)t * ng,
+                        j->Xsum + (size_t)t * ng
+                    };
+                    if (K == 256u) {
+                        q4_hvx_gemv_t32_w4_k256_32rows_v81(
+                            tile, sr0, j->Xq + (size_t)t * 256u, xds,
+                            inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                    } else {
+                        q4_hvx_gemv_t32_w4_k512_32rows_v81(
+                            tile, sr0, j->Xq + (size_t)t * 512u, xds,
+                            inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                    }
+                }
+                r += 32u;
+                continue;
+            }
             if (can_4r_small && (r + 4u <= r1) && ((gr & 3u) == 0u)) {
                 if (do_pf && r + pf_ahead < r1) {
                     /* Single coalesced data l2fetch (avoids tiny 8B scale l2fetch aborting stream!) */
