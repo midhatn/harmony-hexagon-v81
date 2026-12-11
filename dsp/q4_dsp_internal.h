@@ -791,6 +791,11 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_qsa_idx_score_4h_f32_v81(const float *qi_4x128, const float *kb_blocks,
+                                         uint32_t n_blocks, float *scores_out);
+void     q4_hvx_qsa_gated_out_f32_v81(float *dst, const float *acc, const float *gate,
+                                      float inv_l, uint32_t n_mult32);
+void     q4_hvx_softmax_f32_v81(const float *logits, float *probs_out, uint32_t n_mult32);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));

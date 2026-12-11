@@ -1078,6 +1078,126 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Zero-spill QSA 4h block indexer + QSA sigmoid output gate + MoE 256-expert softmax A/B */
+            {
+                extern void q4_hvx_qsa_idx_score_4h_f32_v81(const float *, const float *, uint32_t, float *);
+                extern void q4_hvx_qsa_gated_out_f32_v81(float *, const float *, const float *, float, uint32_t);
+                extern void q4_hvx_softmax_f32_v81(const float *, float *, uint32_t);
+                static float qi4[4 * 128]   __attribute__((aligned(128)));
+                static float kb64[64 * 128 + 3] __attribute__((aligned(128))); /* +3 offset tests unaligned realloc! */
+                static float sc_ref[64], sc_hvx[64];
+                static float go_acc[256]    __attribute__((aligned(128)));
+                static float go_gate[256]   __attribute__((aligned(128)));
+                static float go_ref[256]    __attribute__((aligned(128)));
+                static float go_hvx[256]    __attribute__((aligned(128)));
+                static float sm_log[256]    __attribute__((aligned(128)));
+                static float sm_ref[256]    __attribute__((aligned(128)));
+                static float sm_hvx[256]    __attribute__((aligned(128)));
+                uint32_t ss = 0x53B917A3u;
+                for (int i = 0; i < 4 * 128; i++) {
+                    ss = ss * 1664525u + 1013904223u;
+                    qi4[i] = ((float)(int16_t)(ss >> 16)) * 0.00018f;
+                }
+                float *kb_un = kb64 + 3; /* deliberately unaligned (+12B) to prove zero scalar fallback! */
+                for (int i = 0; i < 64 * 128; i++) {
+                    ss = ss * 1664525u + 1013904223u;
+                    kb_un[i] = ((float)(int16_t)(ss >> 16)) * 0.00015f;
+                }
+                kb_un[7 * 128 + 5] = NAN; /* NaN guard test on block 7 */
+                c0 = hexagon_sim_read_pcycles();
+                for (int b = 0; b < 64; b++) {
+                    const float *kb = kb_un + b * 128;
+                    float sc = 0.0f;
+                    for (int ih = 0; ih < 4; ih++) {
+                        float d = 0.0f;
+                        for (int k = 0; k < 128; k++) d += qi4[ih * 128 + k] * kb[k];
+                        if (isfinite(d) && d > 0.0f) sc += d;
+                    }
+                    sc_ref[b] = sc;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_idx_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_qsa_idx_score_4h_f32_v81(qi4, kb_un, 64u, sc_hvx);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_idx_hvx = c1 - c0;
+                float idx_err = 0.0f;
+                for (int b = 0; b < 64; b++) {
+                    float e = fabsf(sc_hvx[b] - sc_ref[b]);
+                    if (e > idx_err) idx_err = e;
+                }
+                /* QSA sigmoid output gate (256 floats incl. extreme +/-100 values!) */
+                for (int i = 0; i < 256; i++) {
+                    ss = ss * 1664525u + 1013904223u;
+                    go_acc[i]  = ((float)(int16_t)(ss >> 16)) * 0.0004f;
+                    ss = ss * 1664525u + 1013904223u;
+                    go_gate[i] = ((float)(int16_t)(ss >> 16)) * 0.0005f;
+                }
+                go_gate[0] = -100.0f; go_gate[1] = 100.0f; go_gate[2] = 0.0f;
+                const float inv_l_t = 0.1375f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float g = go_gate[i];
+                    float sig = (g >= 0.0f) ? (1.0f / (1.0f + expf(-g))) : (expf(g) / (1.0f + expf(g)));
+                    go_ref[i] = (go_acc[i] * inv_l_t) * sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_go_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_qsa_gated_out_f32_v81(go_hvx, go_acc, go_gate, inv_l_t, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_go_hvx = c1 - c0;
+                float go_err = 0.0f;
+                for (int i = 0; i < 256; i++) {
+                    float e = fabsf(go_hvx[i] - go_ref[i]);
+                    if (e > go_err) go_err = e;
+                }
+                /* MoE 256-expert router softmax (incl. NaN & -200 underflow!) */
+                for (int i = 0; i < 256; i++) {
+                    ss = ss * 1664525u + 1013904223u;
+                    sm_log[i] = ((float)(int16_t)(ss >> 16)) * 0.00025f;
+                }
+                sm_log[13] = NAN; sm_log[200] = -200.0f;
+                c0 = hexagon_sim_read_pcycles();
+                {
+                    const float nflt = -3.402823466e+38f;
+                    float rmax = nflt;
+                    for (int i = 0; i < 256; i++) {
+                        float v = isnan(sm_log[i]) ? nflt : sm_log[i];
+                        sm_ref[i] = v;
+                        if (v > rmax) rmax = v;
+                    }
+                    float psum = 0.0f;
+                    for (int i = 0; i < 256; i++) {
+                        float pe = (sm_ref[i] == nflt) ? 0.0f : expf(sm_ref[i] - rmax);
+                        sm_ref[i] = pe; psum += pe;
+                    }
+                    float iz = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+                    for (int i = 0; i < 256; i++) sm_ref[i] *= iz;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_softmax_f32_v81(sm_log, sm_hvx, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_hvx = c1 - c0;
+                float sm_err = 0.0f;
+                for (int i = 0; i < 256; i++) {
+                    float e = fabsf(sm_hvx[i] - sm_ref[i]);
+                    if (e > sm_err) sm_err = e;
+                }
+                if (!(idx_err < 1e-4f) || !(go_err < 1e-5f) || !(sm_err < 1e-6f) ||
+                    sc_hvx[7] != 0.0f || sm_hvx[13] != 0.0f) {
+                    printf("FAIL C3 idx/gate/sm idx_err=%.3e go_err=%.3e sm_err=%.3e sc7=%.3e sm13=%.3e\n",
+                           (double)idx_err, (double)go_err, (double)sm_err, (double)sc_hvx[7], (double)sm_hvx[13]);
+                    fails++;
+                }
+                printf("[AB] C3 idx4h(64b)=%llu->%llu (%.1fx, err=%.1e) | qsa_gate(256)=%llu->%llu (%.1fx, err=%.1e) | moe_sm(256)=%llu->%llu (%.1fx, err=%.1e)\n",
+                       cyc_idx_ref, cyc_idx_hvx, (double)cyc_idx_ref / (double)(cyc_idx_hvx ? cyc_idx_hvx : 1u), (double)idx_err,
+                       cyc_go_ref,  cyc_go_hvx,  (double)cyc_go_ref  / (double)(cyc_go_hvx  ? cyc_go_hvx  : 1u), (double)go_err,
+                       cyc_sm_ref,  cyc_sm_hvx,  (double)cyc_sm_ref  / (double)(cyc_sm_hvx  ? cyc_sm_hvx  : 1u), (double)sm_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

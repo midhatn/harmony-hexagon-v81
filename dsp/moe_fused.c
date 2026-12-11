@@ -723,21 +723,28 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *rl = r_logits + (size_t)t * n_exp;
-        float probs[Q4_NUM_EXPERTS];
-        float rmax = -FLT_MAX;
-        for (uint32_t e = 0u; e < n_exp; e++) {
-            float v = isnan(rl[e]) ? -FLT_MAX : rl[e];
-            probs[e] = v;
-            if (v > rmax) rmax = v;
+        float probs[Q4_NUM_EXPERTS] __attribute__((aligned(128)));
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_exp & 31u) == 0u && n_exp >= 32u) {
+            q4_hvx_softmax_f32_v81(rl, probs, n_exp);
+        } else
+#endif
+        {
+            float rmax = -FLT_MAX;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                float v = isnan(rl[e]) ? -FLT_MAX : rl[e];
+                probs[e] = v;
+                if (v > rmax) rmax = v;
+            }
+            float psum = 0.0f;
+            for (uint32_t e = 0u; e < n_exp; e++) {
+                float pe = (probs[e] == -FLT_MAX) ? 0.0f : expf(probs[e] - rmax);
+                probs[e] = pe;
+                psum += pe;
+            }
+            float inv_z = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+            for (uint32_t e = 0u; e < n_exp; e++) probs[e] *= inv_z;
         }
-        float psum = 0.0f;
-        for (uint32_t e = 0u; e < n_exp; e++) {
-            float pe = (probs[e] == -FLT_MAX) ? 0.0f : expf(probs[e] - rmax);
-            probs[e] = pe;
-            psum += pe;
-        }
-        float inv_z = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
-        for (uint32_t e = 0u; e < n_exp; e++) probs[e] *= inv_z;
 
         uint32_t best_id[Q4_TOP_K_EXPERTS];
         float    best_p[Q4_TOP_K_EXPERTS];
