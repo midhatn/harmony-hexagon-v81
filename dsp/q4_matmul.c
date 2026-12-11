@@ -1590,6 +1590,11 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                                   j->scale_exp_bias >= 0 && (K == 256u || K == 512u) &&
                                   (j->qtype == Q4_QT_HVX_Q8_G64 ||
                                    (j->qtype == Q4_QT_HVX_W4_G64 && j->Xsum != NULL)));
+        const int can_32r_k512_w236 = (cs == 0u && cc == K && !j->accumulate &&
+                                       j->scale_exp_bias >= 0 && K == 512u && j->Xsum != NULL &&
+                                       (j->qtype == Q4_QT_HVX_W2_G64 ||
+                                        j->qtype == Q4_QT_HVX_W3_G64 ||
+                                        j->qtype == Q4_QT_HVX_W6_G64));
         const int can_4r_2k    = (cs == 0u && cc == K &&
                                   j->scale_exp_bias >= 0 && K >= 2048u && K <= 12288u &&
                                   (K & 2047u) == 0u && ((uintptr_t)j->Xd & 127u) == 0u &&
@@ -1599,7 +1604,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                                    (j->qtype == Q4_QT_HVX_W3_G64 && K == 2048u &&
                                     ((uintptr_t)j->Xsum & 127u) == 0u)));
         const float inv_sh_4 = q4_exp2_neg(j->scale_exp_bias);
-        const size_t tbytes_4 = (can_4r_2k || can_4r_small) ? q4_tile32_bytes(j->qtype, K) : 0u;
+        const size_t tbytes_4 = (can_4r_2k || can_4r_small || can_32r_k512_w236) ? q4_tile32_bytes(j->qtype, K) : 0u;
         const uint32_t nb2k = K >> 11;
         /* Arm 9: Keep scalar-read dots4 in L1D-cached stack for can_4r_small (0 VTCM scalar stalls!);
          * HVX-read 2K path keeps zero-latency per-worker VTCM scratch. */
@@ -1646,6 +1651,42 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                     q4_hvx_gemv_t32_q8_k512_32rows_v81(
                         q0, sr0, j->Xq + (size_t)t * 512u, j->Xd + (size_t)t * 8u,
                         inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                }
+                r += 32u;
+                continue;
+            }
+            /* C1: Full-tile 32-row fused W2_G64, W3_G64, & W6_G64 K=512 GEMV (MoE down_proj)! */
+            if (can_32r_k512_w236 && (r + 32u <= r1) && ((gr & 31u) == 0u)) {
+                const uint8_t *tile = j->base + (size_t)(gr >> 5) * tbytes_4;
+                if (do_pf && r + 32u < r1) {
+                    q4_dma_l2fetch_1d(tile + tbytes_4, (uint32_t)tbytes_4);
+                }
+                if (j->qtype == Q4_QT_HVX_W2_G64) {
+                    const uint16_t *sr0 = (const uint16_t *)(tile + 8u * 512u);
+                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                        const void *const xds[2] = { j->Xd + (size_t)t * 8u, j->Xsum + (size_t)t * 8u };
+                        q4_hvx_gemv_t32_w2_k512_32rows_v81(
+                            tile, sr0, j->Xq + (size_t)t * 512u, xds,
+                            inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                    }
+                } else if (j->qtype == Q4_QT_HVX_W3_G64) {
+                    const uint8_t  *hi0 = tile + 8u * 512u;
+                    const uint16_t *sr0 = (const uint16_t *)(tile + 12u * 512u);
+                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                        const void *const args[3] = { hi0, j->Xd + (size_t)t * 8u, j->Xsum + (size_t)t * 8u };
+                        q4_hvx_gemv_t32_w3_k512_32rows_v81(
+                            tile, sr0, j->Xq + (size_t)t * 512u, args,
+                            inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                    }
+                } else { /* Q4_QT_HVX_W6_G64 */
+                    const uint8_t  *h20 = tile + 16u * 512u;
+                    const uint16_t *sr0 = (const uint16_t *)(tile + 24u * 512u);
+                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                        const void *const args[3] = { h20, j->Xd + (size_t)t * 8u, j->Xsum + (size_t)t * 8u };
+                        q4_hvx_gemv_t32_w6_k512_32rows_v81(
+                            tile, sr0, j->Xq + (size_t)t * 512u, args,
+                            inv_sh_4, j->Y + (size_t)t * j->y_stride + r);
+                    }
                 }
                 r += 32u;
                 continue;
