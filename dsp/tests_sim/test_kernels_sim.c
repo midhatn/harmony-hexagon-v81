@@ -1078,6 +1078,96 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Zero-spill GDN conv1d+SiLU (4-way vdeal transpose) + GDN sigmoid gate + DFlash2 SwiGLU A/B */
+            {
+                extern void q4_hvx_gdn_conv1d_silu_f32_v81(float *, const float *const [4], const float *, uint32_t);
+                extern void q4_hvx_mul_sigmoid_inplace_f32_v81(float *, const float *, uint32_t);
+                extern void q4_hvx_swiglu_inplace_f32_v81(float *, const float *, uint32_t);
+                static float ct0[256]    __attribute__((aligned(128)));
+                static float ct1[256]    __attribute__((aligned(128)));
+                static float ct2[256]    __attribute__((aligned(128)));
+                static float ct3[256]    __attribute__((aligned(128)));
+                static float cw4[256*4]  __attribute__((aligned(128)));
+                static float c_ref[256]  __attribute__((aligned(128)));
+                static float c_hvx[256]  __attribute__((aligned(128)));
+                static float g_ref[256]  __attribute__((aligned(128)));
+                static float g_hvx[256]  __attribute__((aligned(128)));
+                static float z_in[256]   __attribute__((aligned(128)));
+                static float s_ref[256]  __attribute__((aligned(128)));
+                static float s_hvx[256]  __attribute__((aligned(128)));
+                uint32_t cs = 0x55E2914Du;
+                for (int i = 0; i < 256; i++) {
+                    cs = cs * 1664525u + 1013904223u; ct0[i] = ((float)(int16_t)(cs >> 16)) * 0.00021f;
+                    cs = cs * 1664525u + 1013904223u; ct1[i] = ((float)(int16_t)(cs >> 16)) * 0.00019f;
+                    cs = cs * 1664525u + 1013904223u; ct2[i] = ((float)(int16_t)(cs >> 16)) * 0.00023f;
+                    cs = cs * 1664525u + 1013904223u; ct3[i] = ((float)(int16_t)(cs >> 16)) * 0.00017f;
+                    cs = cs * 1664525u + 1013904223u; z_in[i] = ((float)(int16_t)(cs >> 16)) * 0.00045f;
+                    for (int k = 0; k < 4; k++) {
+                        cs = cs * 1664525u + 1013904223u;
+                        cw4[i * 4 + k] = ((float)(int16_t)(cs >> 16)) * 0.00013f;
+                    }
+                    g_ref[i] = g_hvx[i] = ct0[i];
+                    s_ref[i] = s_hvx[i] = z_in[i];
+                }
+                z_in[0] = -100.0f; z_in[1] = 100.0f; z_in[2] = 0.0f;
+                s_ref[0] = s_hvx[0] = -100.0f; s_ref[1] = s_hvx[1] = 100.0f;
+                /* 1. GDN conv1d(k=4) + SiLU */
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float s = cw4[i*4+0]*ct0[i] + cw4[i*4+1]*ct1[i] + cw4[i*4+2]*ct2[i] + cw4[i*4+3]*ct3[i];
+                    float sig = (s >= 0.0f) ? (1.0f / (1.0f + expf(-s))) : (expf(s) / (1.0f + expf(s)));
+                    c_ref[i] = s * sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_c1d_ref = c1 - c0;
+                const float *const taps[4] = { ct0, ct1, ct2, ct3 };
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gdn_conv1d_silu_f32_v81(c_hvx, taps, cw4, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_c1d_hvx = c1 - c0;
+                /* 2. GDN mul_sigmoid */
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float z = z_in[i];
+                    float sig = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+                    g_ref[i] *= sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_ms_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_mul_sigmoid_inplace_f32_v81(g_hvx, z_in, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_ms_hvx = c1 - c0;
+                /* 3. DFlash2 SwiGLU */
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float g = s_ref[i];
+                    float sig = (g >= 0.0f) ? (1.0f / (1.0f + expf(-g))) : (expf(g) / (1.0f + expf(g)));
+                    s_ref[i] = (g * sig) * ct1[i];
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sw_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_swiglu_inplace_f32_v81(s_hvx, ct1, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sw_hvx = c1 - c0;
+                float c1d_err = 0.0f, ms_err = 0.0f, sw_err = 0.0f;
+                for (int i = 0; i < 256; i++) {
+                    float ec = fabsf(c_hvx[i] - c_ref[i]); if (ec > c1d_err) c1d_err = ec;
+                    float eg = fabsf(g_hvx[i] - g_ref[i]); if (eg > ms_err)  ms_err  = eg;
+                    float es = fabsf(s_hvx[i] - s_ref[i]); if (es > sw_err)  sw_err  = es;
+                }
+                if (!(c1d_err < 1e-5f) || !(ms_err < 1e-5f) || !(sw_err < 2e-5f)) {
+                    printf("FAIL C3 gdn/df conv_err=%.3e ms_err=%.3e sw_err=%.3e\n",
+                           (double)c1d_err, (double)ms_err, (double)sw_err);
+                    fails++;
+                }
+                printf("[AB] C3 gdn_conv1d+silu(256)=%llu->%llu (%.1fx, err=%.1e) | gdn_msig(256)=%llu->%llu (%.1fx, err=%.1e) | df_swiglu(256)=%llu->%llu (%.1fx, err=%.1e)\n",
+                       cyc_c1d_ref, cyc_c1d_hvx, (double)cyc_c1d_ref / (double)(cyc_c1d_hvx ? cyc_c1d_hvx : 1u), (double)c1d_err,
+                       cyc_ms_ref,  cyc_ms_hvx,  (double)cyc_ms_ref  / (double)(cyc_ms_hvx  ? cyc_ms_hvx  : 1u), (double)ms_err,
+                       cyc_sw_ref,  cyc_sw_hvx,  (double)cyc_sw_ref  / (double)(cyc_sw_hvx  ? cyc_sw_hvx  : 1u), (double)sw_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

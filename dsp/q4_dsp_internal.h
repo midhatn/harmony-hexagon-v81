@@ -791,6 +791,10 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_gdn_conv1d_silu_f32_v81(float *ht, const float *const taps[4],
+                                        const float *cw_4x, uint32_t n_mult32);
+void     q4_hvx_mul_sigmoid_inplace_f32_v81(float *o, const float *z, uint32_t n_mult32);
+void     q4_hvx_swiglu_inplace_f32_v81(float *g, const float *u, uint32_t n_mult32);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));

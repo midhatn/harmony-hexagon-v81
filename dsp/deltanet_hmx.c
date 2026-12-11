@@ -1276,7 +1276,13 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *t2 = (t >= 1u) ? (j->qkv + (size_t)(t - 1u) * 8192u) : (j->chist + (size_t)(t + 2u) * 8192u);
         const float *t3 = j->qkv + (size_t)t * 8192u;
         float *ht       = j->h   + (size_t)t * 8192u;
-        for (uint32_t c = c0; c < c1; c++) {
+        const uint32_t n_ch = c1 - c0;
+        const uint32_t n32  = n_ch & ~31u;
+        if (n32 > 0u) {
+            const float *const taps[4] = { t0 + c0, t1 + c0, t2 + c0, t3 + c0 };
+            q4_hvx_gdn_conv1d_silu_f32_v81(ht + c0, taps, j->cw + (size_t)c0 * 4u, n32);
+        }
+        for (uint32_t c = c0 + n32; c < c1; c++) {
             const float *wc = j->cw + (size_t)c * 4u;
             float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
             ht[c] = dn_silu(sum);
@@ -1313,7 +1319,11 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
             float *oh       = j->o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
             const float *zh = j->z     + (size_t)t * 4096u + (size_t)vh * 128u;
             q4_rms_norm_f32(oh, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
-            for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            if (!j->use_ref) {
+                q4_hvx_mul_sigmoid_inplace_f32_v81(oh, zh, 128u);
+            } else {
+                for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            }
         }
     }
 }
@@ -1505,6 +1515,12 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const float *t2 = (t >= 1u) ? (qkv + (size_t)(t - 1u) * 8192u) : (chist + (size_t)(t + 2u) * 8192u);
             const float *t3 = qkv + (size_t)t * 8192u;
             float *ht = h + (size_t)t * 8192u;
+#ifdef __hexagon__
+            if (!use_ref && cw) {
+                const float *const taps[4] = { t0, t1, t2, t3 };
+                q4_hvx_gdn_conv1d_silu_f32_v81(ht, taps, cw, 8192u);
+            } else
+#endif
             for (uint32_t c = 0u; c < 8192u; c++) {
                 const float *wc = cw + (size_t)c * 4u;
                 float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
@@ -1751,6 +1767,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 float *oh = o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
                 const float *zh = z + (size_t)t * 4096u + (size_t)vh * 128u;
                 q4_rms_norm_f32(oh, oh, ssm_nw, 128u, eps, np1, use_ref);
+#ifdef __hexagon__
+                if (!use_ref) {
+                    q4_hvx_mul_sigmoid_inplace_f32_v81(oh, zh, 128u);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
             }
         }
