@@ -1078,6 +1078,156 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Zero-spill DFlash2 fused GQA-8 SWA (FP16-KV & FP32-KV) + Dynamic Conv2 A/B */
+            {
+                extern void q4_hvx_df_conv2_f32_v81(float *, const float *const [5], const float *, const float *);
+                extern void q4_hvx_df_gqa8_online_step_f16kv_v81(const float *, const uint16_t *, const uint16_t *, float, float *, float *);
+                extern void q4_hvx_df_gqa8_online_step_f32_v81(const float *, const float *, const float *, float, float *, float *);
+                static float df_x0[2048]  __attribute__((aligned(128)));
+                static float df_x1[2048]  __attribute__((aligned(128)));
+                static float df_b0[2048]  __attribute__((aligned(128)));
+                static float df_b1[2048]  __attribute__((aligned(128)));
+                static float df_rb[2048]  __attribute__((aligned(128)));
+                static float df_d0[128]   __attribute__((aligned(128)));
+                static float df_d1[128]   __attribute__((aligned(128)));
+                static float df_ob_r[2048] __attribute__((aligned(128)));
+                static float df_ob_h[2048] __attribute__((aligned(128)));
+                static float df_q[8*128]   __attribute__((aligned(128)));
+                static uint16_t df_k16[32][128] __attribute__((aligned(128)));
+                static uint16_t df_v16[32][128] __attribute__((aligned(128)));
+                static float df_k32[8][128] __attribute__((aligned(128)));
+                static float df_v32[8][128] __attribute__((aligned(128)));
+                static float df_acc_r[8][128] __attribute__((aligned(128)));
+                static float df_acc_h[8][128] __attribute__((aligned(128)));
+                static float df_ml[32]        __attribute__((aligned(128)));
+                uint32_t ds = 0x59C17D23u;
+                for (int i = 0; i < 2048; i++) {
+                    ds = ds * 1664525u + 1013904223u; df_x0[i] = ((float)(int16_t)(ds >> 16)) * 0.0002f;
+                    ds = ds * 1664525u + 1013904223u; df_x1[i] = ((float)(int16_t)(ds >> 16)) * 0.0002f;
+                    ds = ds * 1664525u + 1013904223u; df_b0[i] = ((float)(int16_t)(ds >> 16)) * 0.0001f;
+                    ds = ds * 1664525u + 1013904223u; df_b1[i] = ((float)(int16_t)(ds >> 16)) * 0.0001f;
+                    ds = ds * 1664525u + 1013904223u; df_rb[i] = ((float)(int16_t)(ds >> 16)) * 0.0003f;
+                }
+                for (int i = 0; i < 128; i++) {
+                    ds = ds * 1664525u + 1013904223u; df_d0[i] = ((float)(int16_t)(ds >> 16)) * 0.0001f;
+                    ds = ds * 1664525u + 1013904223u; df_d1[i] = ((float)(int16_t)(ds >> 16)) * 0.0001f;
+                }
+                /* 1. Test all 4 (x1, rb) combinations of df_conv2 + A/B on (1, 1) */
+                float c2_err = 0.0f;
+                unsigned long long cyc_c2_r = 0, cyc_c2_h = 0;
+                for (int m = 0; m < 4; m++) {
+                    const float *px1 = (m & 1) ? df_x1 : NULL;
+                    const float *prb = (m & 2) ? df_rb : NULL;
+                    c0 = hexagon_sim_read_pcycles();
+                    for (uint32_t c = 0u; c < 2048u; c++) {
+                        uint32_t g = c >> 4;
+                        float a = (df_b0[c] + df_d0[g]) * df_x0[c];
+                        if (px1) a += (df_b1[c] + df_d1[g]) * px1[c];
+                        df_ob_r[c] = prb ? (prb[c] + a) : a;
+                    }
+                    c1 = hexagon_sim_read_pcycles();
+                    if (m == 3) cyc_c2_r = c1 - c0;
+                    const float *const ptrs[5] = { df_x0, px1, df_b0, df_b1, prb };
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_df_conv2_f32_v81(df_ob_h, ptrs, df_d0, df_d1);
+                    c1 = hexagon_sim_read_pcycles();
+                    if (m == 3) cyc_c2_h = c1 - c0;
+                    for (int i = 0; i < 2048; i++) {
+                        float e = fabsf(df_ob_h[i] - df_ob_r[i]);
+                        if (e > c2_err) c2_err = e;
+                    }
+                }
+                /* 2. Test DFlash2 GQA-8 SWA (32 FP16-KV cells + 8 FP32-KV cells) */
+                for (int i = 0; i < 8 * 128; i++) {
+                    ds = ds * 1664525u + 1013904223u;
+                    df_q[i] = ((float)(int16_t)(ds >> 16)) * 0.00018f;
+                }
+                for (int c = 0; c < 32; c++) {
+                    for (int d = 0; d < 128; d++) {
+                        ds = ds * 1664525u + 1013904223u;
+                        df_k16[c][d] = q4_f32_to_f16_bits(((float)(int16_t)(ds >> 16)) * 0.00018f);
+                        ds = ds * 1664525u + 1013904223u;
+                        df_v16[c][d] = q4_f32_to_f16_bits(((float)(int16_t)(ds >> 16)) * 0.00018f);
+                    }
+                }
+                for (int c = 0; c < 8; c++) {
+                    for (int d = 0; d < 128; d++) {
+                        ds = ds * 1664525u + 1013904223u;
+                        df_k32[c][d] = ((float)(int16_t)(ds >> 16)) * 0.00018f;
+                        ds = ds * 1664525u + 1013904223u;
+                        df_v32[c][d] = ((float)(int16_t)(ds >> 16)) * 0.00018f;
+                    }
+                }
+                const float df_sc = 0.0883883476f; /* 1/sqrt(128) */
+                float mm_r[8], ls_r[8], vf_r[128] __attribute__((aligned(128)));
+                const float nflt = -3.402823466e+38f;
+                for (int g = 0; g < 8; g++) { mm_r[g] = nflt; ls_r[g] = 0.0f; }
+                memset(df_acc_r, 0, sizeof(df_acc_r));
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 32; c++) {
+                    for (int d = 0; d < 128; d++) vf_r[d] = q4_f16_to_f32_bits(df_v16[c][d]);
+                    for (int g = 0; g < 8; g++) {
+                        float dot = q4_hvx_dot_f16_f32_v81(df_k16[c], df_q + g * 128, 128u) * df_sc;
+                        if (dot > mm_r[g]) {
+                            float ep = (mm_r[g] == nflt) ? 0.0f : expf(mm_r[g] - dot);
+                            ls_r[g] = ls_r[g] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(df_acc_r[g], vf_r, ep, 1.0f, 128u);
+                            mm_r[g] = dot;
+                        } else {
+                            float p = expf(dot - mm_r[g]);
+                            ls_r[g] += p;
+                            q4_hvx_vec_axpy_f32_v81(df_acc_r[g], vf_r, p, 128u);
+                        }
+                    }
+                }
+                for (int c = 0; c < 8; c++) {
+                    for (int g = 0; g < 8; g++) {
+                        float dot = q4_hvx_dot_f32_f32_v81(df_q + g * 128, df_k32[c], 128u) * df_sc;
+                        if (dot > mm_r[g]) {
+                            float ep = (mm_r[g] == nflt) ? 0.0f : expf(mm_r[g] - dot);
+                            ls_r[g] = ls_r[g] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(df_acc_r[g], df_v32[c], ep, 1.0f, 128u);
+                            mm_r[g] = dot;
+                        } else {
+                            float p = expf(dot - mm_r[g]);
+                            ls_r[g] += p;
+                            q4_hvx_vec_axpy_f32_v81(df_acc_r[g], df_v32[c], p, 128u);
+                        }
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_swa_r = c1 - c0;
+                for (int g = 0; g < 8; g++) { df_ml[g] = nflt; df_ml[8 + g] = 0.0f; }
+                for (int g = 16; g < 32; g++) df_ml[g] = 0.0f;
+                memset(df_acc_h, 0, sizeof(df_acc_h));
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 32; c++) {
+                    q4_hvx_df_gqa8_online_step_f16kv_v81(df_q, df_k16[c], df_v16[c], df_sc, df_acc_h[0], df_ml);
+                }
+                for (int c = 0; c < 8; c++) {
+                    q4_hvx_df_gqa8_online_step_f32_v81(df_q, df_k32[c], df_v32[c], df_sc, df_acc_h[0], df_ml);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_swa_h = c1 - c0;
+                float swa_out_err = 0.0f, swa_ml_err = 0.0f;
+                for (int g = 0; g < 8; g++) {
+                    float em = fabsf(df_ml[g] - mm_r[g]); if (em > swa_ml_err) swa_ml_err = em;
+                    float el = fabsf(df_ml[8 + g] - ls_r[g]); if (el > swa_ml_err) swa_ml_err = el;
+                    for (int d = 0; d < 128; d++) {
+                        float eo = fabsf(df_acc_h[g][d] / df_ml[8 + g] - df_acc_r[g][d] / ls_r[g]);
+                        if (eo > swa_out_err) swa_out_err = eo;
+                    }
+                }
+                if (!(c2_err < 1e-5f) || !(swa_out_err < 1e-5f) || !(swa_ml_err < 1e-4f)) {
+                    printf("FAIL C3 df_swa/conv2 c2_err=%.3e out_err=%.3e ml_err=%.3e\n",
+                           (double)c2_err, (double)swa_out_err, (double)swa_ml_err);
+                    fails++;
+                }
+                printf("[AB] C3 df_conv2(2048)=%llu->%llu (%.1fx, err=%.1e) | df_swa_gqa8(40c)=%llu->%llu (%.2fx, out=%.1e ml=%.1e)\n",
+                       cyc_c2_r,  cyc_c2_h,  (double)cyc_c2_r  / (double)(cyc_c2_h  ? cyc_c2_h  : 1u), (double)c2_err,
+                       cyc_swa_r, cyc_swa_h, (double)cyc_swa_r / (double)(cyc_swa_h ? cyc_swa_h : 1u), (double)swa_out_err, (double)swa_ml_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

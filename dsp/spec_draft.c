@@ -465,16 +465,8 @@ static void df_conv2_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *rb = j->res ? (j->res + (size_t)b * 2048u) : NULL;
         const float *x0 = j->X + (size_t)b * 2048u;
         const float *x1 = (b >= 1u) ? (j->X + (size_t)(b - 1u) * 2048u) : NULL;
-        const float *b0 = j->base_w;
-        const float *b1 = j->base_w + 2048u;
-        const float *d0 = db;
-        const float *d1 = db + 128u;
-        for (uint32_t c = 0u; c < 2048u; c++) {
-            uint32_t g = c >> 4;
-            float acc = (b0[c] + d0[g]) * x0[c];
-            if (x1) acc += (b1[c] + d1[g]) * x1[c];
-            ob[c] = rb ? (rb[c] + acc) : acc;
-        }
+        const float *const ptrs[5] = { x0, x1, j->base_w, j->base_w + 2048u, rb };
+        q4_hvx_df_conv2_f32_v81(ob, ptrs, db, db + 128u);
     }
 }
 
@@ -510,14 +502,14 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
     const df_swa_job_t *j = (const df_swa_job_t *)arg;
     const uint32_t n_units = j->B * Q4_DF_HEADS_KV; /* 8 * 2 = 16 */
     float acc[8][128] __attribute__((aligned(128)));
-    float vf[128]     __attribute__((aligned(128)));
+    float ml[32]      __attribute__((aligned(128)));
     for (uint32_t u = wid; u < n_units; u += nw) {
         const uint32_t b  = u >> 1;
         const uint32_t kh = u & 1u;
         int64_t min_j = j->s + (int64_t)b - j->win + 1;
         if (min_j < j->j_lo) min_j = j->j_lo;
-        float m_max[8], l_sum[8];
-        for (uint32_t g = 0u; g < 8u; g++) { m_max[g] = -FLT_MAX; l_sum[g] = 0.0f; }
+        for (uint32_t g = 0u; g < 8u; g++) { ml[g] = -FLT_MAX; ml[8u + g] = 0.0f; }
+        for (uint32_t g = 16u; g < 32u; g++) ml[g] = 0.0f;
         memset(acc, 0, sizeof(acc));
         const float *qb = j->q_blk + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
 
@@ -531,53 +523,17 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
             const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
             const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
-            const int kp_al = (((uintptr_t)kp & 127u) == 0u);
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t d = 0u; d < 128u; d++) vf[d] = q4_f16_to_f32_bits(vp[d]);
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float dot;
-                if (kp_al) {
-                    dot = q4_hvx_dot_f16_f32_v81(kp, qh, 128u);
-                } else {
-                    dot = 0.0f;
-                    #pragma clang loop unroll(disable) vectorize(disable)
-                    for (uint32_t d = 0u; d < 128u; d++) dot += qh[d] * q4_f16_to_f32_bits(kp[d]);
-                }
-                float sc = dot * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vf, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vf, p, 128u);
-                }
-            }
+            q4_hvx_df_gqa8_online_step_f16kv_v81(qb, kp, vp, j->scale, acc[0], ml);
         }
         for (uint32_t bk = 0u; bk < j->B; bk++) {
             const float *kp = j->k_blk + (size_t)bk * 256u + kh * 128u;
             const float *vp = j->v_blk + (size_t)bk * 256u + kh * 128u;
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float sc = q4_hvx_dot_f32_f32_v81(qh, kp, 128u) * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vp, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vp, p, 128u);
-                }
-            }
+            q4_hvx_df_gqa8_online_step_f32_v81(qb, kp, vp, j->scale, acc[0], ml);
         }
         float *ab = j->ao + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
         for (uint32_t g = 0u; g < 8u; g++) {
-            float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            float ls = ml[8u + g];
+            float inv_l = (ls > 0.0f && isfinite(ls)) ? (1.0f / ls) : 0.0f;
             q4_hvx_vec_scale_f32_v81(acc[g], inv_l, 128u);
             memcpy(ab + (size_t)g * 128u, acc[g], 128u * sizeof(float));
         }
