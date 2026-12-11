@@ -1779,3 +1779,1151 @@ q4_hvx_gdn_rank8_update_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_rank8_update_f32_v81, .-q4_hvx_gdn_rank8_update_f32_v81
+
+/* =========================================================================
+ * ROADMAP B1: QSA Full-Attention Bare-Metal Hexagon v81 HVX Kernels
+ *   Extrapolated clean-room from llama.cpp #33741 (zero-vextract FlashAttn):
+ *   1. q4_hvx_gqa8_step_f32_v81     — Fused 8-head Q*K + online exp + P*V
+ *   2. q4_hvx_qsa_gate_scale_f32_v81— Fused (acc * inv_l) * sigmoid(gate)
+ *   3. q4_hvx_dequant_f16_256_v81   — Exact non-FTZ FP16[256] -> FP32[256]
+ *   4. q4_hvx_dequant_bf16_256_v81  — Exact BF16[256] -> FP32[256]
+ *   5. q4_hvx_qsa_idx4_score_f32_v81— 4-head R=4 Block Indexer ReLU score
+ *   All 5: 0 B stack frame, 0 spills, 0 calls, 0 banned IEEE, --strict-qf32-phi clean!
+ * ========================================================================= */
+
+/* Helper macro: 8-vector dot(q_ptr, v0..v7) -> vacc (.qf32); advances q_ptr by 8*128B.
+ * 12 packets/head (exact HVX 3-slot floor for 8 vmpy + 8 vmem + 7 vadd + 7 sf=qf32). */
+.macro GQA8_DOT256 vacc, r_q, t0, t1, t2
+{
+    \t0 = vmem(\r_q++#1)
+}
+{
+    \t1 = vmem(\r_q++#1)
+    \vacc\().qf32 = vmpy(\t0\().sf, v0.sf)
+}
+{
+    \t0 = vmem(\r_q++#1)
+    \t2\().qf32 = vmpy(\t1\().sf, v1.sf)
+}
+{
+    \t1 = vmem(\r_q++#1)
+    \t0\().qf32 = vmpy(\t0\().sf, v2.sf)
+    \t2\().sf = \t2\().qf32
+}
+{
+    \t1\().qf32 = vmpy(\t1\().sf, v3.sf)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t2\().sf)
+    \t0\().sf = \t0\().qf32
+}
+{
+    \t2 = vmem(\r_q++#1)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t0\().sf)
+    \t1\().sf = \t1\().qf32
+}
+{
+    \t2\().qf32 = vmpy(\t2\().sf, v4.sf)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t1\().sf)
+    \t0 = vmem(\r_q++#1)
+}
+{
+    \t0\().qf32 = vmpy(\t0\().sf, v5.sf)
+    \t2\().sf = \t2\().qf32
+    \t1 = vmem(\r_q++#1)
+}
+{
+    \t1\().qf32 = vmpy(\t1\().sf, v6.sf)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t2\().sf)
+    \t0\().sf = \t0\().qf32
+}
+{
+    \t2 = vmem(\r_q++#1)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t0\().sf)
+    \t1\().sf = \t1\().qf32
+}
+{
+    \t2\().qf32 = vmpy(\t2\().sf, v7.sf)
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t1\().sf)
+}
+{
+    \t2\().sf = \t2\().qf32
+}
+{
+    \vacc\().qf32 = vadd(\vacc\().qf32, \t2\().sf)
+}
+.endm
+
+/* =========================================================================
+ * void q4_hvx_gqa8_step_f32_v81(const float *q_8x256, const float *k_256,
+ *                               const float *v_256, float scale,
+ *                               float *acc_8x256, float *m_max_32,
+ *                               float *l_sum_32)
+ *   Fused GQA 8:1 online Flash attention cell update (all 8 heads in 1 call):
+ *     - Single load of k_256 into v0..v7, 8-head Q*K dot + 9-op vdeal-tree
+ *       reduction directly into lanes 0..7 of v8 (zero vextract in Q*K!).
+ *     - Single vectorized HVX online softmax exp(-|s - m|) across all 8 heads
+ *       simultaneously (ZERO libm expf() calls, exact NaN & -FLT_MAX guards!).
+ *     - Single load of v_256 into v0..v7, 8-head acc = acc*alpha + v*beta.
+ *   Args: r0=q_8x256, r1=k_256, r2=v_256, r3=scale, r4=acc_8x256, r5=m_max_32,
+ *         memw(r29+#0)=l_sum_32. All pointers 128B aligned!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_gqa8_step_f32_v81
+    .type  q4_hvx_gqa8_step_f32_v81, @function
+q4_hvx_gqa8_step_f32_v81:
+    /* Stage A: Load k_256 ONCE into v0..v7 */
+{
+    r6 = memw(r29+#0)          /* l_sum_32 */
+    v0 = vmem(r1++#1)
+}
+{
+    v1 = vmem(r1++#1)
+}
+{
+    v2 = vmem(r1++#1)
+}
+{
+    v3 = vmem(r1++#1)
+}
+{
+    v4 = vmem(r1++#1)
+}
+{
+    v5 = vmem(r1++#1)
+}
+{
+    v6 = vmem(r1++#1)
+}
+{
+    v7 = vmem(r1++#1)
+}
+    GQA8_DOT256 v8,  r0, v16, v17, v18
+    GQA8_DOT256 v9,  r0, v16, v17, v18
+    GQA8_DOT256 v10, r0, v16, v17, v18
+    GQA8_DOT256 v11, r0, v16, v17, v18
+    GQA8_DOT256 v12, r0, v16, v17, v18
+    GQA8_DOT256 v13, r0, v16, v17, v18
+    GQA8_DOT256 v14, r0, v16, v17, v18
+    GQA8_DOT256 v15, r0, v16, v17, v18
+    /* Normalize v8..v15 once before vdeal-tree 8-head reduction */
+{
+    v8.sf  = v8.qf32
+    v9.sf  = v9.qf32
+    r7 = #-4
+}
+{
+    v10.sf = v10.qf32
+    v11.sf = v11.qf32
+}
+{
+    v12.sf = v12.qf32
+    v13.sf = v13.qf32
+}
+{
+    v14.sf = v14.qf32
+    v15.sf = v15.qf32
+}
+    /* 9-op vdeal-tree reduction: [H0..H7] land contiguously in v8[0..7] (0 vextract!) */
+{
+    vdeal(v9, v8, r7)
+}
+{
+    vdeal(v11, v10, r7)
+}
+{
+    vdeal(v13, v12, r7)
+}
+{
+    vdeal(v15, v14, r7)
+}
+{
+    v8.qf32  = vadd(v8.sf, v9.sf)
+    v10.qf32 = vadd(v10.sf, v11.sf)
+}
+{
+    v12.qf32 = vadd(v12.sf, v13.sf)
+    v14.qf32 = vadd(v14.sf, v15.sf)
+}
+{
+    v8.sf  = v8.qf32
+    v10.sf = v10.qf32
+}
+{
+    v12.sf = v12.qf32
+    v14.sf = v14.qf32
+}
+{
+    vdeal(v10, v8, r7)
+}
+{
+    vdeal(v14, v12, r7)
+}
+{
+    v8.qf32  = vadd(v8.sf, v10.sf)
+    v12.qf32 = vadd(v12.sf, v14.sf)
+}
+{
+    v8.sf  = v8.qf32
+    v12.sf = v12.qf32
+}
+{
+    vdeal(v12, v8, r7)
+}
+{
+    v8.qf32 = vadd(v8.sf, v12.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = v8
+}
+{
+    vdeal(v9, v8, r7)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = v8
+    v10 = vsplat(r3)           /* scale */
+}
+{
+    vdeal(v9, v8, r7)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v10.sf) /* s[0..7] = dot * scale */
+    v16 = vmem(r5+#0)             /* m_max_32 */
+}
+{
+    v8.sf = v8.qf32
+    v17 = vmem(r6+#0)             /* l_sum_32 */
+    r8 = ##0x7FFFFFFF
+}
+    /* Stage B: Single-vector 8-head online softmax exp(-|s - m|) (ZERO libm expf()!) */
+{
+    v24 = vsplat(r8)           /* 0x7FFFFFFF */
+    r9  = ##0x7F800000         /* +inf exponent (NaN iff abs > 0x7F800000) */
+}
+{
+    v25 = vsplat(r9)           /* 0x7F800000 */
+    v18 = vand(v8, v24)        /* |s| */
+    r10 = ##0xFF7FFFFF         /* -FLT_MAX */
+}
+{
+    v26 = vsplat(r10)          /* -FLT_MAX */
+    q2  = vcmp.gt(v18.w, v25.w)  /* q2 = isnan(s) */
+    q0  = vcmp.gt(v8.sf, v16.sf) /* s > m_max */
+}
+{
+    q0  = and(q0, !q2)         /* !isnan(s) && s > m_max */
+    q1  = vcmp.eq(v16.w, v26.w)/* m_max == -FLT_MAX (first cell) */
+    r11 = ##0xC2B00000         /* -88.0f exp underflow clamp */
+}
+{
+    v19 = vmux(q0, v8, v16)    /* new_m = (s > m_max) ? s : m_max */
+    v20.qf32 = vsub(v16.sf, v8.sf) /* m - s */
+    v21.qf32 = vsub(v8.sf, v16.sf) /* s - m */
+    v27 = vsplat(r11)          /* -88.0f */
+}
+{
+    v20.sf = v20.qf32
+    v21.sf = v21.qf32
+    r8 = ##0x3FB8AA3B          /* 1 / ln(2) */
+}
+{
+    v18 = vmux(q0, v20, v21)   /* diff = -|s - m| <= 0.0f */
+    v24 = vsplat(r8)           /* 1 / ln(2) */
+    r9 = ##0x4B400000          /* 1.5 * 2^23 RNE magic */
+}
+{
+    q3  = vcmp.gt(v27.sf, v18.sf) /* diff < -88.0f -> underflow to 0 */
+    v25 = vsplat(r9)           /* magic */
+    r10 = ##0xBF317200         /* -ln2_hi */
+}
+{
+    v18 = vmux(q3, v27, v18)   /* clamp diff >= -88.0f */
+    v26 = vsplat(r10)          /* -ln2_hi */
+    r11 = ##0xB5BFBE8E         /* -ln2_lo */
+}
+{
+    v20.qf32 = vmpy(v18.sf, v24.sf)   /* diff * 1/ln2 */
+}
+{
+    v20.qf32 = vadd(v20.qf32, v25.sf) /* + magic */
+    v27 = vsplat(r11)          /* -ln2_lo */
+    r8 = ##0x3C088889          /* 1/120 */
+}
+{
+    v20.sf = v20.qf32
+    v28 = vsplat(r8)           /* 1/120 */
+    r9 = ##0x3D2AAAAB          /* 1/24 */
+}
+{
+    v21.qf32 = vsub(v20.sf, v25.sf)   /* n_f */
+    v20.w = vsub(v20.w, v25.w)        /* n_int */
+    v29 = vsplat(r9)           /* 1/24 */
+    r13 = #23
+}
+{
+    v21.sf = v21.qf32
+    v20.w = vasl(v20.w, r13)          /* n_int << 23 */
+    r10 = ##0x3F800000         /* 1.0f */
+}
+{
+    v22.qf32 = vmpy(v21.sf, v26.sf)   /* -n * ln2_hi */
+}
+{
+    v31 = vsplat(r10)          /* 1.0f */
+    v18.qf32 = vadd(v22.qf32, v18.sf) /* diff - n*ln2_hi */
+}
+{
+    v21.qf32 = vmpy(v21.sf, v27.sf)   /* -n * ln2_lo */
+    v20.w = vadd(v20.w, v31.w)        /* 2^n = (n+127)<<23 */
+}
+{
+    v21.sf = v21.qf32
+    r11 = ##0x3E2AAAAB         /* 1/6 */
+}
+{
+    v18.qf32 = vadd(v18.qf32, v21.sf) /* f */
+    v30 = vsplat(r11)          /* 1/6 */
+    r8 = ##0x3F000000          /* 0.5f */
+}
+{
+    v18.sf = v18.qf32
+    v26 = vsplat(r8)           /* 0.5f */
+}
+    /* Horner exp(f) = 1 + f*(1 + f*(1/2 + f*(1/6 + f*(1/24 + f/120)))) */
+{
+    v21.qf32 = vmpy(v18.sf, v28.sf)
+}
+{
+    v21.qf32 = vadd(v21.qf32, v29.sf)
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21.qf32 = vmpy(v21.sf, v18.sf)
+}
+{
+    v21.qf32 = vadd(v21.qf32, v30.sf)
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21.qf32 = vmpy(v21.sf, v18.sf)
+}
+{
+    v21.qf32 = vadd(v21.qf32, v26.sf)
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21.qf32 = vmpy(v21.sf, v18.sf)
+}
+{
+    v21.qf32 = vadd(v21.qf32, v31.sf)
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21.qf32 = vmpy(v21.sf, v18.sf)
+}
+{
+    v21.qf32 = vadd(v21.qf32, v31.sf)
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21.qf32 = vmpy(v21.sf, v20.sf)   /* exp(diff) = poly(f) * 2^n */
+    v25 = #0                          /* 0.0f */
+}
+{
+    v21.sf = v21.qf32
+}
+{
+    v21 = vmux(q3, v25, v21)          /* underflow -> 0.0f */
+}
+{
+    v21 = vmux(q1, v25, v21)          /* first cell (m == -FLT_MAX) -> 0.0f */
+}
+{
+    v20 = vmux(q0, v21, v31)          /* alpha = (s > m) ? e_prev : 1.0f */
+    v21 = vmux(q0, v31, v21)          /* beta  = (s > m) ? 1.0f   : e_curr (0 if q1!) */
+}
+{
+    v20 = vmux(q2, v31, v20)          /* NaN guard: alpha = 1.0f */
+    v21 = vmux(q2, v25, v21)          /* NaN guard: beta  = 0.0f */
+}
+{
+    v22.qf32 = vmpy(v17.sf, v20.sf)   /* l_sum * alpha */
+    vmem(r5+#0) = v19                 /* store updated m_max_32 */
+}
+{
+    v22.qf32 = vadd(v22.qf32, v21.sf) /* l_sum * alpha + beta */
+}
+{
+    v22.sf = v22.qf32
+    v0 = vmem(r2++#1)                 /* Stage C: load v_256 ONCE into v0..v7! */
+}
+{
+    vmem(r6+#0) = v22                 /* store updated l_sum_32 */
+    v1 = vmem(r2++#1)
+}
+{
+    v2 = vmem(r2++#1)
+    r8 = #0                           /* byte lane offset for vextract (0,4..28) */
+}
+{
+    v3 = vmem(r2++#1)
+    r5 = r4                           /* acc write cursor */
+}
+{
+    v4 = vmem(r2++#1)
+}
+{
+    v5 = vmem(r2++#1)
+}
+{
+    v6 = vmem(r2++#1)
+}
+{
+    v7 = vmem(r2++#1)
+    loop0(.Lgqa8_acc_loop, #8)
+}
+    .falign
+.Lgqa8_acc_loop:
+{
+    r9 = vextract(v20, r8)            /* alpha[j] (isSolo) */
+}
+{
+    r10 = vextract(v21, r8)           /* beta[j]  (isSolo) */
+}
+{
+    v22 = vsplat(r9)                  /* alpha */
+    v8 = vmem(r4++#1)                 /* acc[0] */
+    r8 = add(r8, #4)
+}
+{
+    v23 = vsplat(r10)                 /* beta */
+    v9 = vmem(r4++#1)                 /* acc[1] */
+}
+{
+    v16.qf32 = vmpy(v8.sf, v22.sf)
+    v10 = vmem(r4++#1)                /* acc[2] */
+}
+{
+    v24.qf32 = vmpy(v0.sf, v23.sf)
+    v11 = vmem(r4++#1)                /* acc[3] */
+}
+{
+    v17.qf32 = vmpy(v9.sf, v22.sf)
+    v24.sf = v24.qf32
+    v12 = vmem(r4++#1)                /* acc[4] */
+}
+{
+    v25.qf32 = vmpy(v1.sf, v23.sf)
+    v16.qf32 = vadd(v16.qf32, v24.sf) /* out0.qf */
+    v13 = vmem(r4++#1)                /* acc[5] */
+}
+{
+    v18.qf32 = vmpy(v10.sf, v22.sf)
+    v16.sf = v16.qf32
+    v25.sf = v25.qf32
+}
+{
+    v26.qf32 = vmpy(v2.sf, v23.sf)
+    v17.qf32 = vadd(v17.qf32, v25.sf) /* out1.qf */
+    vmem(r5++#1) = v16
+}
+{
+    v19.qf32 = vmpy(v11.sf, v22.sf)
+    v17.sf = v17.qf32
+    v26.sf = v26.qf32
+}
+{
+    v27.qf32 = vmpy(v3.sf, v23.sf)
+    v18.qf32 = vadd(v18.qf32, v26.sf) /* out2.qf */
+    vmem(r5++#1) = v17
+}
+{
+    v28.qf32 = vmpy(v12.sf, v22.sf)
+    v18.sf = v18.qf32
+    v27.sf = v27.qf32
+}
+{
+    v29.qf32 = vmpy(v4.sf, v23.sf)
+    v19.qf32 = vadd(v19.qf32, v27.sf) /* out3.qf */
+    vmem(r5++#1) = v18
+}
+{
+    v30.qf32 = vmpy(v13.sf, v22.sf)
+    v19.sf = v19.qf32
+    v29.sf = v29.qf32
+}
+{
+    v31.qf32 = vmpy(v5.sf, v23.sf)
+    v28.qf32 = vadd(v28.qf32, v29.sf) /* out4.qf */
+    vmem(r5++#1) = v19
+}
+{
+    v14 = vmem(r4++#1)                /* acc[6] */
+    v28.sf = v28.qf32
+    v31.sf = v31.qf32
+}
+{
+    v16.qf32 = vmpy(v14.sf, v22.sf)
+    v30.qf32 = vadd(v30.qf32, v31.sf) /* out5.qf */
+    vmem(r5++#1) = v28
+}
+{
+    v24.qf32 = vmpy(v6.sf, v23.sf)
+    v30.sf = v30.qf32
+    v15 = vmem(r4++#1)                /* acc[7] */
+}
+{
+    v17.qf32 = vmpy(v15.sf, v22.sf)
+    v24.sf = v24.qf32
+    vmem(r5++#1) = v30
+}
+{
+    v25.qf32 = vmpy(v7.sf, v23.sf)
+    v16.qf32 = vadd(v16.qf32, v24.sf) /* out6.qf */
+}
+{
+    v16.sf = v16.qf32
+    v25.sf = v25.qf32
+}
+{
+    v17.qf32 = vadd(v17.qf32, v25.sf) /* out7.qf */
+    vmem(r5++#1) = v16
+}
+{
+    v17.sf = v17.qf32
+    vmem(r5++#1) = v17.new
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_gqa8_step_f32_v81, .-q4_hvx_gqa8_step_f32_v81
+
+/* =========================================================================
+ * void q4_hvx_qsa_gate_scale_f32_v81(float *dst_256, const float *acc_256,
+ *                                    const float *gate_256, float inv_l)
+ *   Fused QSA output gate: dst[d] = (acc[d] * inv_l) * sigmoid(gate[d]) for d=0..255.
+ *   Replaces 40,960 scalar libm expf() calls/tok across 10 QSA layers x 16 heads!
+ *   Uses factored NR (e0^8 <= 1.7e-11, 24-bit exact), 0 B frame, 0 spills, 0 branches.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_qsa_gate_scale_f32_v81
+    .type  q4_hvx_qsa_gate_scale_f32_v81, @function
+q4_hvx_qsa_gate_scale_f32_v81:
+{
+    v20 = vsplat(r3)           /* inv_l */
+    r4  = ##0x42200000         /* 40.0f */
+}
+{
+    v21 = vsplat(r4)           /* 40.0f */
+    r5  = ##0x80000000
+}
+{
+    v22 = vsplat(r5)           /* 0x80000000 */
+    r6  = ##0x3FB8AA3B         /* 1 / ln(2) */
+}
+{
+    v23 = vsplat(r6)           /* 1 / ln(2) */
+    r7  = ##0x4B400000         /* 1.5 * 2^23 */
+}
+{
+    v24 = vsplat(r7)           /* 1.5 * 2^23 */
+    r8  = ##0xBF317200         /* -ln2_hi */
+}
+{
+    v25 = vsplat(r8)           /* -ln2_hi */
+    r9  = ##0xB5BFBE8E         /* -ln2_lo */
+}
+{
+    v26 = vsplat(r9)           /* -ln2_lo */
+    r10 = ##0x3F000000         /* 0.5f */
+}
+{
+    v27 = vsplat(r10)          /* 0.5f */
+    r11 = ##0x3E2AAAAB         /* 1/6 */
+}
+{
+    v28 = vsplat(r11)          /* 1/6 */
+    r4  = ##0x3D2AAAAB         /* 1/24 */
+}
+{
+    v29 = vsplat(r4)           /* 1/24 */
+    r5  = ##0x3C088889         /* 1/120 */
+}
+{
+    v30 = vsplat(r5)           /* 1/120 */
+    r6  = ##0x3F800000         /* 1.0f */
+}
+{
+    v31 = vsplat(r6)           /* 1.0f */
+    r12 = ##0x7EF311C3         /* IEEE-754 recip seed */
+    r13 = #23
+}
+{
+    v15 = vnot(v22)            /* 0x7FFFFFFF */
+    loop0(.Lqsa_gate_loop, #4) /* 2x unrolled = 64 floats/iter, dual-issue vadd/sf! */
+}
+    .falign
+.Lqsa_gate_loop:
+{
+    v0 = vmem(r2++#1)          /* gate A */
+}
+{
+    v1 = vmem(r2++#1)          /* gate B */
+    v2 = vand(v0, v15)         /* |gA| */
+    v3 = vand(v0, v22)         /* sign(gA) */
+}
+{
+    v2.w = vmin(v2.w, v21.w)
+    v3 = vxor(v3, v22)
+    v4 = vand(v1, v15)         /* |gB| */
+    v5 = vand(v1, v22)         /* sign(gB) */
+}
+{
+    v2 = vor(v2, v3)           /* tA */
+    v4.w = vmin(v4.w, v21.w)
+    v5 = vxor(v5, v22)
+}
+{
+    v4 = vor(v4, v5)           /* tB */
+    v6.qf32 = vmpy(v2.sf, v23.sf)
+}
+{
+    v7.qf32 = vmpy(v4.sf, v23.sf)
+    v6.qf32 = vadd(v6.qf32, v24.sf)
+}
+{
+    v7.qf32 = vadd(v7.qf32, v24.sf)
+    v6.sf = v6.qf32
+}
+{
+    v7.sf = v7.qf32
+    v8.qf32 = vsub(v6.sf, v24.sf)
+    v6.w = vsub(v6.w, v24.w)
+}
+{
+    v9.qf32 = vsub(v7.sf, v24.sf)
+    v7.w = vsub(v7.w, v24.w)
+    v8.sf = v8.qf32
+}
+{
+    v6.w = vasl(v6.w, r13)
+    v9.sf = v9.qf32
+    v10.qf32 = vmpy(v8.sf, v25.sf)
+}
+{
+    v11.qf32 = vmpy(v9.sf, v25.sf)
+    v7.w = vasl(v7.w, r13)
+    v6.w = vadd(v6.w, v31.w)   /* 2^nA */
+}
+{
+    v8.qf32 = vmpy(v8.sf, v26.sf)
+    v2.qf32 = vadd(v10.qf32, v2.sf)
+    v7.w = vadd(v7.w, v31.w)   /* 2^nB */
+}
+{
+    v9.qf32 = vmpy(v9.sf, v26.sf)
+    v4.qf32 = vadd(v11.qf32, v4.sf)
+    v8.sf = v8.qf32
+}
+{
+    v2.qf32 = vadd(v2.qf32, v8.sf)  /* fA */
+    v9.sf = v9.qf32
+}
+{
+    v4.qf32 = vadd(v4.qf32, v9.sf)  /* fB */
+    v2.sf = v2.qf32
+}
+{
+    v8.qf32 = vmpy(v2.sf, v30.sf)
+    v4.sf = v4.qf32
+}
+{
+    v9.qf32 = vmpy(v4.sf, v30.sf)
+    v8.qf32 = vadd(v8.qf32, v29.sf)
+}
+{
+    v9.qf32 = vadd(v9.qf32, v29.sf)
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v2.sf)
+    v9.sf = v9.qf32
+}
+{
+    v9.qf32 = vmpy(v9.sf, v4.sf)
+    v8.qf32 = vadd(v8.qf32, v28.sf)
+}
+{
+    v9.qf32 = vadd(v9.qf32, v28.sf)
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v2.sf)
+    v9.sf = v9.qf32
+}
+{
+    v9.qf32 = vmpy(v9.sf, v4.sf)
+    v8.qf32 = vadd(v8.qf32, v27.sf)
+}
+{
+    v9.qf32 = vadd(v9.qf32, v27.sf)
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v2.sf)
+    v9.sf = v9.qf32
+}
+{
+    v9.qf32 = vmpy(v9.sf, v4.sf)
+    v8.qf32 = vadd(v8.qf32, v31.sf)
+}
+{
+    v9.qf32 = vadd(v9.qf32, v31.sf)
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v2.sf)
+    v9.sf = v9.qf32
+}
+{
+    v9.qf32 = vmpy(v9.sf, v4.sf)
+    v8.qf32 = vadd(v8.qf32, v31.sf)
+}
+{
+    v9.qf32 = vadd(v9.qf32, v31.sf)
+    v8.sf = v8.qf32
+}
+{
+    v2.qf32 = vmpy(v8.sf, v6.sf)
+    v9.sf = v9.qf32
+}
+{
+    v4.qf32 = vmpy(v9.sf, v7.sf)
+    v2.qf32 = vadd(v2.qf32, v31.sf) /* dA */
+}
+{
+    v4.qf32 = vadd(v4.qf32, v31.sf) /* dB */
+    v2.sf = v2.qf32
+    v14 = vsplat(r12)
+}
+{
+    v4.sf = v4.qf32
+    v6.w = vsub(v14.w, v2.w)        /* y0A */
+}
+{
+    v7.w = vsub(v14.w, v4.w)        /* y0B */
+    v8.qf32 = vmpy(v2.sf, v6.sf)
+}
+{
+    v9.qf32 = vmpy(v4.sf, v7.sf)
+    v8.sf = v8.qf32
+}
+{
+    v2.qf32 = vsub(v31.sf, v8.sf)   /* e0A */
+    v9.sf = v9.qf32
+}
+{
+    v4.qf32 = vsub(v31.sf, v9.sf)   /* e0B */
+    v2.sf = v2.qf32
+}
+{
+    v8.qf32 = vmpy(v6.sf, v2.sf)    /* y0A * e0A */
+    v4.sf = v4.qf32
+}
+{
+    v9.qf32 = vmpy(v7.sf, v4.sf)    /* y0B * e0B */
+    v6.qf32 = vadd(v8.qf32, v6.sf)  /* y1A */
+}
+{
+    v10.qf32 = vmpy(v2.sf, v2.sf)   /* e0A^2 */
+    v7.qf32 = vadd(v9.qf32, v7.sf)  /* y1B */
+    v6.sf = v6.qf32
+}
+{
+    v11.qf32 = vmpy(v4.sf, v4.sf)   /* e0B^2 */
+    v7.sf = v7.qf32
+    v10.sf = v10.qf32
+}
+{
+    v8.qf32 = vmpy(v6.sf, v10.sf)   /* y1A * e0A^2 */
+    v11.sf = v11.qf32
+}
+{
+    v9.qf32 = vmpy(v7.sf, v11.sf)   /* y1B * e0B^2 */
+    v6.qf32 = vadd(v8.qf32, v6.sf)  /* y2A */
+}
+{
+    v2.qf32 = vmpy(v10.sf, v10.sf)  /* e0A^4 */
+    v7.qf32 = vadd(v9.qf32, v7.sf)  /* y2B */
+    v6.sf = v6.qf32
+}
+{
+    v4.qf32 = vmpy(v11.sf, v11.sf)  /* e0B^4 */
+    v7.sf = v7.qf32
+    v2.sf = v2.qf32
+}
+{
+    v8.qf32 = vmpy(v6.sf, v2.sf)    /* y2A * e0A^4 */
+    v4.sf = v4.qf32
+    v0 = vmem(r1++#1)               /* acc A */
+}
+{
+    v9.qf32 = vmpy(v7.sf, v4.sf)    /* y2B * e0B^4 */
+    v6.qf32 = vadd(v8.qf32, v6.sf)  /* sigA */
+    v1 = vmem(r1++#1)               /* acc B */
+}
+{
+    v10.qf32 = vmpy(v0.sf, v20.sf)  /* accA * inv_l */
+    v7.qf32 = vadd(v9.qf32, v7.sf)  /* sigB */
+    v6.sf = v6.qf32
+}
+{
+    v11.qf32 = vmpy(v1.sf, v20.sf)  /* accB * inv_l */
+    v7.sf = v7.qf32
+    v10.sf = v10.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v6.sf)  /* outA */
+    v11.sf = v11.qf32
+}
+{
+    v11.qf32 = vmpy(v11.sf, v7.sf)  /* outB */
+    v10.sf = v10.qf32
+}
+{
+    v11.sf = v11.qf32
+    vmem(r0++#1) = v10
+}
+{
+    vmem(r0++#1) = v11
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_qsa_gate_scale_f32_v81, .-q4_hvx_qsa_gate_scale_f32_v81
+
+/* =========================================================================
+ * void q4_hvx_dequant_f16_256_v81(const uint16_t *src_256, float *dst_256_128b)
+ *   Exact non-FTZ IEEE-754 binary16[256] -> FP32[256] (NG-ISA-11b Sterbenz).
+ *   src_256 may be unaligned (vmemu); dst_256_128b MUST be 128B aligned.
+ *   0 B frame, 0 spills, 0 calls, 0 banned IEEE, --strict-qf32-phi clean.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_dequant_f16_256_v81
+    .type  q4_hvx_dequant_f16_256_v81, @function
+q4_hvx_dequant_f16_256_v81:
+{
+    r2 = ##0x00008000          /* sign mask */
+}
+{
+    v24 = vsplat(r2)
+    r3 = ##0x00007FFF          /* exp+mant mask */
+}
+{
+    v25 = vsplat(r3)
+    r4 = ##0x00000400          /* min normal (1 << 10) */
+}
+{
+    v26 = vsplat(r4)
+    r5 = ##0x0001C000          /* (127 - 15) << 10 */
+}
+{
+    v27 = vsplat(r5)
+    r6 = ##0x3F000000          /* 0.5f Sterbenz subnormal base (2^-24 LSB) */
+}
+{
+    v28 = vsplat(r6)
+    r7 = #-4
+    r8 = #16
+    r9 = #13
+}
+{
+    loop0(.Ldq_f16_256, #4)
+}
+    .falign
+.Ldq_f16_256:
+{
+    v0 = vmemu(r0++#1)         /* 64 x uint16_t */
+}
+{
+    v3:2.uw = vzxt(v0.uh)
+}
+{
+    vshuff(v3, v2, r7)         /* v2 = [0..31], v3 = [32..63] contiguous u32 */
+}
+    /* Convert low 32 (v2) & high 32 (v3) in parallel! */
+{
+    v4 = vand(v2, v24)         /* sign0 */
+    v5 = vand(v3, v24)         /* sign1 */
+    v6 = vand(v2, v25)         /* em0 */
+    v7 = vand(v3, v25)         /* em1 */
+}
+{
+    v4.w = vasl(v4.w, r8)      /* sign0 << 16 */
+    v5.w = vasl(v5.w, r8)      /* sign1 << 16 */
+    v8.w = vadd(v6.w, v27.w)
+    v9.w = vadd(v7.w, v27.w)
+}
+{
+    v8.w = vasl(v8.w, r9)      /* norm0 */
+    v9.w = vasl(v9.w, r9)      /* norm1 */
+    v10 = vor(v28, v6)
+    v11 = vor(v28, v7)
+}
+{
+    v10.qf32 = vsub(v10.sf, v28.sf)  /* sub0 exact non-FTZ */
+    v11.qf32 = vsub(v11.sf, v28.sf)  /* sub1 exact non-FTZ */
+    q0 = vcmp.gt(v26.w, v6.w)
+    q1 = vcmp.gt(v26.w, v7.w)
+}
+{
+    v10.sf = v10.qf32
+    v11.sf = v11.qf32
+}
+{
+    v8 = vmux(q0, v10, v8)
+    v9 = vmux(q1, v11, v9)
+}
+{
+    v8 = vor(v8, v4)
+    v9 = vor(v9, v5)
+    vmem(r1++#1) = v8.new
+}
+{
+    vmem(r1++#1) = v9
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dequant_f16_256_v81, .-q4_hvx_dequant_f16_256_v81
+
+/* =========================================================================
+ * void q4_hvx_dequant_bf16_256_v81(const uint16_t *src_256, float *dst_256_128b)
+ *   Exact BF16[256] -> FP32[256] (zero-extend + vshuff(-4) + vasl(#16)).
+ *   0 B frame, 0 spills, 0 calls, 0 banned IEEE.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_dequant_bf16_256_v81
+    .type  q4_hvx_dequant_bf16_256_v81, @function
+q4_hvx_dequant_bf16_256_v81:
+{
+    r2 = #-4
+    r3 = #16
+    loop0(.Ldq_bf16_256, #4)
+}
+    .falign
+.Ldq_bf16_256:
+{
+    v0 = vmemu(r0++#1)
+}
+{
+    v3:2.uw = vzxt(v0.uh)
+}
+{
+    vshuff(v3, v2, r2)
+}
+{
+    v2.w = vasl(v2.w, r3)
+    v3.w = vasl(v3.w, r3)
+    vmem(r1++#1) = v2.new
+}
+{
+    vmem(r1++#1) = v3
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dequant_bf16_256_v81, .-q4_hvx_dequant_bf16_256_v81
+
+/* =========================================================================
+ * float q4_hvx_qsa_idx4_score_f32_v81(const float *qi_4x128, const float *kb_128)
+ *   4-head R=4 Block Indexer score: sum_{h=0..3} max(0, dot(qi[h], kb)) with
+ *   exact NaN/Inf guard. Loads kb_128 ONCE into v0..v3 + 4-head vdeal-tree!
+ *   0 B frame, 0 spills, 0 calls, 0 banned IEEE, --strict-qf32-phi clean.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_qsa_idx4_score_f32_v81
+    .type  q4_hvx_qsa_idx4_score_f32_v81, @function
+q4_hvx_qsa_idx4_score_f32_v81:
+{
+    v0 = vmem(r1+#0)
+    r2 = #-4
+}
+{
+    v1 = vmem(r1+#1)
+}
+{
+    v2 = vmem(r1+#2)
+}
+{
+    v3 = vmem(r1+#3)
+}
+    /* 4 heads x 4 vectors dot against resident v0..v3 -> v8..v11 (.qf32) */
+    .irp acc, 8, 9, 10, 11
+    {
+        v4 = vmem(r0++#1)
+    }
+    {
+        v5 = vmem(r0++#1)
+        v\acc\().qf32 = vmpy(v4.sf, v0.sf)
+    }
+    {
+        v6 = vmem(r0++#1)
+        v12.qf32 = vmpy(v5.sf, v1.sf)
+    }
+    {
+        v7 = vmem(r0++#1)
+        v13.qf32 = vmpy(v6.sf, v2.sf)
+        v12.sf = v12.qf32
+    }
+    {
+        v14.qf32 = vmpy(v7.sf, v3.sf)
+        v\acc\().qf32 = vadd(v\acc\().qf32, v12.sf)
+        v13.sf = v13.qf32
+    }
+    {
+        v\acc\().qf32 = vadd(v\acc\().qf32, v13.sf)
+        v14.sf = v14.qf32
+    }
+    {
+        v\acc\().qf32 = vadd(v\acc\().qf32, v14.sf)
+    }
+    .endr
+{
+    v8.sf  = v8.qf32
+    v9.sf  = v9.qf32
+}
+{
+    v10.sf = v10.qf32
+    v11.sf = v11.qf32
+}
+    /* 4-head vdeal-tree: [H0, H1, H2, H3] land contiguously in v8[0..3]! */
+{
+    vdeal(v9, v8, r2)
+}
+{
+    vdeal(v11, v10, r2)
+}
+{
+    v8.qf32  = vadd(v8.sf, v9.sf)
+    v10.qf32 = vadd(v10.sf, v11.sf)
+}
+{
+    v8.sf  = v8.qf32
+    v10.sf = v10.qf32
+}
+{
+    vdeal(v10, v8, r2)
+}
+{
+    v8.qf32 = vadd(v8.sf, v10.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = v8
+}
+{
+    vdeal(v9, v8, r2)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = v8
+}
+{
+    vdeal(v9, v8, r2)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = v8
+    r3 = ##0x7FFFFFFF
+}
+{
+    vdeal(v9, v8, r2)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf)
+    v12 = vsplat(r3)           /* 0x7FFFFFFF */
+}
+{
+    v8.sf = v8.qf32
+    r4 = ##0x7F800000          /* +inf */
+}
+    /* NaN/Inf-safe ReLU on lanes 0..3 -> sum lanes 0..3 -> return in r0 */
+{
+    v13 = vsplat(r4)
+    v14 = #0
+    v15 = vand(v8, v12)        /* |d| */
+}
+{
+    q0 = vcmp.gt(v13.w, v15.w) /* isfinite(d) */
+    q1 = vcmp.gt(v8.sf, v14.sf)/* d > 0.0f */
+    r5 = #4
+    r6 = #8
+}
+{
+    q0 = and(q0, q1)
+}
+{
+    v8 = vmux(q0, v8, v14)     /* ReLU(d) if finite else 0.0f */
+}
+{
+    v9 = vror(v8, r5)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf) /* lane0 = d0+d1, lane2 = d2+d3 */
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v9 = vror(v8, r6)
+}
+{
+    v8.qf32 = vadd(v8.sf, v9.sf) /* lane0 = d0+d1+d2+d3 */
+    r7 = #0
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    r0 = vextract(v8, r7)      /* isSolo */
+}
+{
+    jumpr r31
+}
+    .size q4_hvx_qsa_idx4_score_f32_v81, .-q4_hvx_qsa_idx4_score_f32_v81

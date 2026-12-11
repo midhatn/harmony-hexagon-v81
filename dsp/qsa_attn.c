@@ -176,6 +176,13 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     if (st->kv_format == Q4_KV_FMT_FP16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
+#ifdef __hexagon__
+        if (((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
+            q4_hvx_dequant_f16_256_v81(ks, k_out);
+            q4_hvx_dequant_f16_256_v81(vs, v_out);
+            return;
+        }
+#endif
         for (uint32_t i = 0u; i < 256u; i++) {
             k_out[i] = q4_f16_to_f32_bits(ks[i]);
             v_out[i] = q4_f16_to_f32_bits(vs[i]);
@@ -183,6 +190,13 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
+#ifdef __hexagon__
+        if (((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
+            q4_hvx_dequant_bf16_256_v81(ks, k_out);
+            q4_hvx_dequant_bf16_256_v81(vs, v_out);
+            return;
+        }
+#endif
         for (uint32_t i = 0u; i < 256u; i++) {
             k_out[i] = q4_bf16_to_f32_bits(ks[i]);
             v_out[i] = q4_bf16_to_f32_bits(vs[i]);
@@ -405,6 +419,29 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
                                 float scale, float *acc_8x256, float *m_max_8, float *l_sum_8) {
     float k_tmp[256] __attribute__((aligned(128)));
     float v_tmp[256] __attribute__((aligned(128)));
+#ifdef __hexagon__
+    if ((((uintptr_t)q_kh8 | (uintptr_t)acc_8x256) & 127u) == 0u) {
+        float mm_vec[32] __attribute__((aligned(128)));
+        float ls_vec[32] __attribute__((aligned(128)));
+        for (uint32_t j = 0u; j < 32u; j++) {
+            mm_vec[j] = -FLT_MAX;
+            ls_vec[j] = 0.0f;
+        }
+        memset(acc_8x256, 0, 8u * 256u * sizeof(float));
+        for (uint32_t m = m0; m < m1; m++) {
+            uint32_t cell = sel_ids ? sel_ids[m] : m;
+            if (m + 4u < m1) {
+                uint32_t pcell = sel_ids ? sel_ids[m + 4u] : (m + 4u);
+                qsa_kv_prefetch_head(ctx, slot, pcell, kh);
+            }
+            qsa_kv_load_head(ctx, slot, cell, kh, v_center, k_tmp, v_tmp);
+            q4_hvx_gqa8_step_f32_v81(q_kh8, k_tmp, v_tmp, scale, acc_8x256, mm_vec, ls_vec);
+        }
+        memcpy(m_max_8, mm_vec, 8u * sizeof(float));
+        memcpy(l_sum_8, ls_vec, 8u * sizeof(float));
+        return;
+    }
+#endif
     for (uint32_t j = 0u; j < 8u; j++) {
         m_max_8[j] = -FLT_MAX;
         l_sum_8[j] = 0.0f;
@@ -527,6 +564,11 @@ static void qsa_attn_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
             } else {
                 const float *ac = acc8 + (size_t)h * 256u;
                 const float *gh = qft  + (size_t)h * 512u + 256u;
+#ifdef __hexagon__
+                if ((((uintptr_t)dst | (uintptr_t)ac | (uintptr_t)gh) & 127u) == 0u) {
+                    q4_hvx_qsa_gate_scale_f32_v81(dst, ac, gh, inv_l);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 256u; d++) {
                     dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
                 }
@@ -567,6 +609,11 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
                     memset(dst, 0, 256u * sizeof(float));
                 } else {
                     const float *ac = pw + (size_t)j * 256u;
+#ifdef __hexagon__
+                    if ((((uintptr_t)dst | (uintptr_t)ac | (uintptr_t)gh) & 127u) == 0u) {
+                        q4_hvx_qsa_gate_scale_f32_v81(dst, ac, gh, inv_l);
+                    } else
+#endif
                     for (uint32_t d = 0u; d < 256u; d++) {
                         dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
                     }
@@ -604,6 +651,11 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
             if (inv_l == 0.0f) {
                 memset(dst, 0, 256u * sizeof(float));
             } else {
+#ifdef __hexagon__
+                if ((((uintptr_t)dst | (uintptr_t)gh) & 127u) == 0u) {
+                    q4_hvx_qsa_gate_scale_f32_v81(dst, merged, gh, inv_l);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 256u; d++) {
                     dst[d] = (merged[d] * inv_l) * qsa_sigmoid(gh[d]);
                 }
@@ -944,16 +996,14 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                     const float *kb = (b == n_bid) ? ix->ix_dead
                                     : (ix->ix_pooled + (size_t)b * Q4_QSA_IDX_DIM);
                     float sc = 0.0f;
+#ifdef __hexagon__
+                    if (!use_ref && ((uintptr_t)kb & 127u) == 0u) {
+                        sc = q4_hvx_qsa_idx4_score_f32_v81(&qi[0][0], kb);
+                    } else
+#endif
                     for (uint32_t ih = 0u; ih < 4u; ih++) {
                         float d = 0.0f;
-#ifdef __hexagon__
-                        if (!use_ref && ((uintptr_t)kb & 127u) == 0u) {
-                            d = q4_hvx_dot_f32_f32_v81(qi[ih], kb, Q4_QSA_IDX_DIM);
-                        } else
-#endif
-                        {
-                            for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih][k] * kb[k];
-                        }
+                        for (uint32_t k = 0u; k < Q4_QSA_IDX_DIM; k++) d += qi[ih][k] * kb[k];
                         if (isfinite(d) && d > 0.0f) sc += d; /* ReLU, NO 1/sqrt(128)! B4 NaN guard */
                     }
                     if (b == n_bid && tail != 0u) sc += 1e9f;
