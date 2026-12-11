@@ -3420,6 +3420,78 @@ static void test_vision_phase2(void) {
     CHECK(c16 > 0.9999 && c8 > 0.9995,
           "#260 synthetic ViT forward parity F16>0.9999 & Q8_0(tail=16)>0.9995 vs F32");
 
+    /* B4-cpu: persistent pthread worker pool determinism across n_threads = 1, 4, 8 */
+    {
+        q4_vis_encode_opts_t v1 = vo, v4 = vo, v8 = vo;
+        v1.n_threads = 1u; v4.n_threads = 4u; v8.n_threads = 8u;
+        q4_vis_emb_t e1 = {0}, e4 = {0}, e8 = {0};
+        CHECK(q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v1, &e1) == 0 &&
+              q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v4, &e4) == 0 &&
+              q4_vis_encode_rgb(pq8, img16x24, 16, 24, &v8, &e8) == 0 &&
+              memcmp(e1.data, e4.data, (size_t)e1.n_tokens * e1.out_dim * sizeof(float)) == 0 &&
+              memcmp(e1.data, e8.data, (size_t)e1.n_tokens * e1.out_dim * sizeof(float)) == 0,
+              "B4-cpu persistent worker pool bit-exact deterministic across n_threads=1,4,8");
+        q4_vis_emb_free(&e1); q4_vis_emb_free(&e4); q4_vis_emb_free(&e8);
+
+        /* Verify exact 2x8 SMMLA block-packing + 4-lane scale multiply semantics vs exact dot */
+        int8_t w4[4][32], x4[4][32];
+        float  dw4[4] = { 0.125f, -0.25f, 0.375f, 0.5f };
+        float  dx4[4] = { 0.25f, 0.5f, -0.125f, 0.75f };
+        uint32_t s = 0xB418AA01u;
+        for (int r = 0; r < 4; r++) {
+            for (int k = 0; k < 32; k++) {
+                s = s * 1664525u + 1013904223u;
+                w4[r][k] = (int8_t)((int)((s >> 24) % 127u) - 63);
+                s = s * 1664525u + 1013904223u;
+                x4[r][k] = (int8_t)((int)((s >> 24) % 127u) - 63);
+            }
+        }
+        /* Pack x pairs (0,1) and (2,3) into 4 x [2x8] SMMLA blocks, then emulate SMMLA 4x4 */
+        int8_t xp[2][64];
+        for (int p = 0; p < 2; p++) {
+            for (int c = 0; c < 4; c++) {
+                memcpy(xp[p] + c * 16 + 0, x4[p * 2 + 0] + c * 8, 8);
+                memcpy(xp[p] + c * 16 + 8, x4[p * 2 + 1] + c * 8, 8);
+            }
+        }
+        float smmla_out[4][4] = {{0}};
+        for (int rp = 0; rp < 2; rp++) {
+            float wsc[4] = { dw4[rp * 2], dw4[rp * 2], dw4[rp * 2 + 1], dw4[rp * 2 + 1] };
+            for (int tp = 0; tp < 2; tp++) {
+                float xsc[4] = { dx4[tp * 2], dx4[tp * 2 + 1], dx4[tp * 2], dx4[tp * 2 + 1] };
+                int32_t acc[4] = {0, 0, 0, 0};
+                for (int c = 0; c < 4; c++) {
+                    int8_t wb[16];
+                    memcpy(wb + 0, w4[rp * 2 + 0] + c * 8, 8);
+                    memcpy(wb + 8, w4[rp * 2 + 1] + c * 8, 8);
+                    const int8_t *xb = xp[tp] + c * 16;
+                    for (int k = 0; k < 8; k++) {
+                        acc[0] += (int32_t)wb[0 + k] * (int32_t)xb[0 + k];
+                        acc[1] += (int32_t)wb[0 + k] * (int32_t)xb[8 + k];
+                        acc[2] += (int32_t)wb[8 + k] * (int32_t)xb[0 + k];
+                        acc[3] += (int32_t)wb[8 + k] * (int32_t)xb[8 + k];
+                    }
+                }
+                smmla_out[rp * 2 + 0][tp * 2 + 0] = (float)acc[0] * (wsc[0] * xsc[0]);
+                smmla_out[rp * 2 + 0][tp * 2 + 1] = (float)acc[1] * (wsc[1] * xsc[1]);
+                smmla_out[rp * 2 + 1][tp * 2 + 0] = (float)acc[2] * (wsc[2] * xsc[2]);
+                smmla_out[rp * 2 + 1][tp * 2 + 1] = (float)acc[3] * (wsc[3] * xsc[3]);
+            }
+        }
+        float max_smmla_err = 0.0f;
+        for (int r = 0; r < 4; r++) {
+            for (int t = 0; t < 4; t++) {
+                int32_t ref_i = 0;
+                for (int k = 0; k < 32; k++) ref_i += (int32_t)w4[r][k] * (int32_t)x4[t][k];
+                float ref_f = (float)ref_i * (dw4[r] * dx4[t]);
+                float e = fabsf(smmla_out[r][t] - ref_f);
+                if (e > max_smmla_err) max_smmla_err = e;
+            }
+        }
+        CHECK(max_smmla_err == 0.0f,
+              "B4-cpu SMMLA 2x8 block packing & 4-lane scale multiply 0-ULP exact");
+    }
+
     CHECK(q4_vis_save_q4ve(pe, &ef32) == 0 && q4_vis_load_q4ve(pe, &erd) == 0 &&
           erd.n_tokens == ef32.n_tokens &&
           memcmp(erd.data, ef32.data, (size_t)ef32.n_tokens * ef32.out_dim * sizeof(float)) == 0,
