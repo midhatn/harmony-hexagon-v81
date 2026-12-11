@@ -1605,13 +1605,30 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
          * HVX-read 2K path keeps zero-latency per-worker VTCM scratch. */
         int32_t dots4_l1[64] __attribute__((aligned(128)));
         const size_t need_d4 = (can_4r_small) ? 256u : ((size_t)nb2k * 512u);
-        int32_t *dots4 = can_4r_small
-                       ? dots4_l1
-                       : ((vscr && j->qtype != Q4_QT_HVX_W3_G64 && need_d4 <= vtcm->pinned_stride)
-                          ? (int32_t *)vscr
-                          : ((vscr && j->qtype == Q4_QT_HVX_W3_G64 && 512u + need_d4 <= vtcm->pinned_stride)
-                             ? (int32_t *)(vscr + 512u)
-                             : (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u)));
+        const uint32_t lock_k_max = (!can_4r_small && j->batch_k >= 2u &&
+                                     (j->qtype == Q4_QT_HVX_Q8_G64 ||
+                                      j->qtype == Q4_QT_HVX_W4_G64 ||
+                                      j->qtype == Q4_QT_HVX_W6_G64))
+                                  ? ((j->batch_k >= 4u) ? 4u : 2u) : 1u;
+        const size_t need_d4_lk = need_d4 * (size_t)lock_k_max;
+        size_t d4_cap = 0u;
+        int32_t *dots4 = NULL;
+        if (can_4r_small) {
+            dots4 = dots4_l1;
+            d4_cap = sizeof(dots4_l1);
+        } else if (vscr && j->qtype != Q4_QT_HVX_W3_G64 && need_d4_lk <= vtcm->pinned_stride) {
+            dots4 = (int32_t *)vscr;
+            d4_cap = vtcm->pinned_stride;
+        } else if (vscr && j->qtype != Q4_QT_HVX_W3_G64 && lock_k_max == 1u && need_d4 <= vtcm->pinned_stride) {
+            dots4 = (int32_t *)vscr;
+            d4_cap = vtcm->pinned_stride;
+        } else if (vscr && j->qtype == Q4_QT_HVX_W3_G64 && 512u + need_d4 <= vtcm->pinned_stride) {
+            dots4 = (int32_t *)(vscr + 512u);
+            d4_cap = vtcm->pinned_stride - 512u;
+        } else {
+            dots4 = (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u);
+            d4_cap = 12288u;
+        }
 
         for (uint32_t r = r0; r < r1; ) {
             const uint32_t gr = j->row_start + r;
@@ -1719,8 +1736,87 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint8_t *tile = j->base + (size_t)(gr >> 5) * tbytes_4;
                 const uint32_t tr   = gr & 31u;
                 const uint32_t ng   = K >> 6; /* always multiple of 32 -> xdt/xst 128B aligned! */
-                for (uint32_t t = 0u; t < j->batch_k; t++) {
-                    const int8_t  *xqt = j->Xq   + (size_t)t * K;
+                const int has_lock_2k = (j->qtype == Q4_QT_HVX_Q8_G64 ||
+                                         j->qtype == Q4_QT_HVX_W4_G64 ||
+                                         j->qtype == Q4_QT_HVX_W6_G64);
+                for (uint32_t t0 = 0u; t0 < j->batch_k; ) {
+                    uint32_t step = 1u;
+                    if (has_lock_2k) {
+                        if (t0 + 4u <= j->batch_k && need_d4 * 4u <= d4_cap) step = 4u;
+                        else if (t0 + 2u <= j->batch_k && need_d4 * 2u <= d4_cap) step = 2u;
+                    }
+                    const int8_t *xq0 = j->Xq + (size_t)t0 * K;
+                    if (step >= 2u) {
+                        /* C1: Lockstep K=2/K=4 weight pass (2x/4x fewer weight loads & unpacks). */
+                        const uint16_t *sr0 = NULL;
+                        int32_t bias_c = 0;
+                        if (j->qtype == Q4_QT_HVX_Q8_G64) {
+                            const int8_t *qr0 = (const int8_t *)(tile + (size_t)tr * K);
+                            sr0 = (const uint16_t *)(tile + (size_t)32u * K + (size_t)tr * ng * 2u);
+                            if (step == 4u) {
+                                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(qr0, K, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(qr0 + (size_t)2u * K, K, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            } else {
+                                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(qr0, K, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(qr0 + (size_t)2u * K, K, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            }
+                            bias_c = 0;
+                        } else if (j->qtype == Q4_QT_HVX_W4_G64) {
+                            const uint32_t rs = K >> 1;
+                            const uint8_t *qr0 = tile + (size_t)tr * rs;
+                            sr0 = (const uint16_t *)(tile + (size_t)16u * K + (size_t)tr * ng * 2u);
+                            if (step == 4u) {
+                                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0, rs, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0 + (size_t)2u * rs, rs, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            } else {
+                                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0, rs, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0 + (size_t)2u * rs, rs, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            }
+                            bias_c = 15;
+                        } else { /* Q4_QT_HVX_W6_G64 */
+                            const uint32_t l4s = K >> 1;
+                            const uint32_t h2s = K >> 2;
+                            const uint8_t *l4 = tile + (size_t)tr * l4s;
+                            const uint8_t *h2 = tile + (size_t)16u * K + (size_t)tr * h2s;
+                            sr0 = (const uint16_t *)(tile + (size_t)24u * K + (size_t)tr * ng * 2u);
+                            if (step == 4u) {
+                                q4_hvx_dot_t32_w6_2048_2rows_k4_v81(l4, h2, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_w6_2048_2rows_k4_v81(l4 + (size_t)2u * l4s, h2 + (size_t)2u * h2s, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            } else {
+                                q4_hvx_dot_t32_w6_2048_2rows_k2_v81(l4, h2, xq0, K, nb2k, dots4);
+                                q4_hvx_dot_t32_w6_2048_2rows_k2_v81(l4 + (size_t)2u * l4s, h2 + (size_t)2u * h2s, xq0, K, nb2k, dots4 + (size_t)2u * ng);
+                            }
+                            bias_c = 63;
+                        }
+                        for (uint32_t s = 0u; s < step; s++) {
+                            const uint32_t t = t0 + s;
+                            const float   *xdt = j->Xd   + (size_t)t * ng;
+                            const int32_t *xst = (bias_c && j->Xsum) ? (j->Xsum + (size_t)t * ng) : NULL;
+                            const int32_t *dt  = dots4 + (size_t)s * 4u * ng;
+                            float out4[4];
+                            if (nb2k == 1u) {
+                                q4_hvx_scale_dot_g64_k2048_4rows_v81(dt, xst, sr0, xdt, bias_c, out4);
+                            } else {
+                                for (uint32_t i = 0u; i < 4u; i++) {
+                                    out4[i] = q4_combine_t32_g64_row(dt + (size_t)i * ng, xst,
+                                                                     (const uint8_t *)(sr0 + (size_t)i * ng),
+                                                                     xdt, bias_c, ng, j->scale_exp_bias);
+                                }
+                            }
+                            float *yt = j->Y + (size_t)t * j->y_stride + r;
+                            if (j->accumulate) {
+                                yt[0] += out4[0] * inv_sh_4; yt[1] += out4[1] * inv_sh_4;
+                                yt[2] += out4[2] * inv_sh_4; yt[3] += out4[3] * inv_sh_4;
+                            } else {
+                                yt[0]  = out4[0] * inv_sh_4; yt[1]  = out4[1] * inv_sh_4;
+                                yt[2]  = out4[2] * inv_sh_4; yt[3]  = out4[3] * inv_sh_4;
+                            }
+                        }
+                        t0 += step;
+                        continue;
+                    }
+                    const uint32_t t = t0;
+                    const int8_t  *xqt = xq0;
                     const float   *xdt = j->Xd   + (size_t)t * ng;
                     const int32_t *xst = j->Xsum ? (j->Xsum + (size_t)t * ng) : NULL;
                     float out4[4];
@@ -1785,6 +1881,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                         yt[0]  = out4[0] * inv_sh_4; yt[1]  = out4[1] * inv_sh_4;
                         yt[2]  = out4[2] * inv_sh_4; yt[3]  = out4[3] * inv_sh_4;
                     }
+                    t0 += 1u;
                 }
                 r += 4u;
                 continue;
