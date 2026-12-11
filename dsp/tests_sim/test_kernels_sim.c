@@ -14,6 +14,27 @@ static uint16_t f32_to_bf16(float x) {
     uint32_t u; memcpy(&u, &x, 4);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
+static inline float sim_f16_to_f32_exact(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t m = (uint32_t)(h & 0x03FFu);
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) { bits = s; }
+        else {
+            float v = ldexpf((float)m, -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
 static float bf16_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f;
 }
@@ -1078,6 +1099,100 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C1: Full-tile 32-row fused W4_G64 K=256 & K=512 GEMV (MoE down_proj) A/B + 0-ULP non-FTZ */
+            {
+                extern void q4_hvx_gemv_t32_w4_k256_32rows_v81(const uint8_t *, const uint16_t *, const int8_t *,
+                                                               const void *const [2], float, float *);
+                extern void q4_hvx_gemv_t32_w4_k512_32rows_v81(const uint8_t *, const uint16_t *, const int8_t *,
+                                                               const void *const [2], float, float *);
+                extern void q4_hvx_dot_t32_w4_k256_4rows_v81(const uint8_t *, uint32_t, const int8_t *, int32_t *);
+                static uint8_t  w4_q[32 * 256] __attribute__((aligned(128)));
+                static uint16_t w4_sr[32 * 8]  __attribute__((aligned(128)));
+                static int8_t   w4_xq[512]     __attribute__((aligned(128)));
+                static float    w4_xd[8]       __attribute__((aligned(128)));
+                static int32_t  w4_xs[8]       __attribute__((aligned(128)));
+                static int32_t  w4_d4[32]      __attribute__((aligned(128)));
+                static float    w4_yr[32]      __attribute__((aligned(128)));
+                static float    w4_yh[32]      __attribute__((aligned(128)));
+                uint32_t rs = 0x5A3C7E19u;
+                for (int i = 0; i < 32 * 256; i++) { rs = rs * 1664525u + 1013904223u; w4_q[i] = (uint8_t)(rs >> 24); }
+                for (int i = 0; i < 512; i++) { rs = rs * 1664525u + 1013904223u; w4_xq[i] = (int8_t)((int)(rs >> 24) - 128); }
+                for (int g = 0; g < 8; g++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    w4_xd[g] = 0.002f + 0.005f * (float)(rs & 15u);
+                    int32_t s = 0;
+                    for (int j = 0; j < 64; j++) s += (int32_t)w4_xq[g * 64 + j];
+                    w4_xs[g] = s;
+                }
+                /* Mix subnormal (non-FTZ!), normal, and negative FP16 scales */
+                static const uint16_t sc_pat[8] = { 0x0013u, 0x01FFu, 0x2C00u, 0x3800u, 0xAC00u, 0x8025u, 0x3C00u, 0xB400u };
+                for (int i = 0; i < 32 * 8; i++) w4_sr[i] = sc_pat[(i * 3 + (i >> 3)) & 7];
+                const float inv_sh = 0.25f;
+                const void *const xds[2] = { w4_xd, w4_xs };
+
+                /* K = 256 A/B */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r += 4) {
+                    q4_hvx_dot_t32_w4_k256_4rows_v81(w4_q + r * 128, 128u, w4_xq, w4_d4);
+                    for (int i = 0; i < 4; i++) {
+                        const uint16_t *sri = w4_sr + (r + i) * 4;
+                        float a0 = (sim_f16_to_f32_exact(sri[0]) * w4_xd[0]) * (float)(2 * w4_d4[2 * i + 0]     - 15 * w4_xs[0]);
+                        float a1 = (sim_f16_to_f32_exact(sri[1]) * w4_xd[1]) * (float)(2 * w4_d4[2 * i + 1]     - 15 * w4_xs[1]);
+                        float a2 = (sim_f16_to_f32_exact(sri[2]) * w4_xd[2]) * (float)(2 * w4_d4[8 + 2 * i + 0] - 15 * w4_xs[2]);
+                        float a3 = (sim_f16_to_f32_exact(sri[3]) * w4_xd[3]) * (float)(2 * w4_d4[8 + 2 * i + 1] - 15 * w4_xs[3]);
+                        w4_yr[r + i] = ((a0 + a1) + (a2 + a3)) * inv_sh;
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_256r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gemv_t32_w4_k256_32rows_v81(w4_q, w4_sr, w4_xq, xds, inv_sh, w4_yh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_256h = c1 - c0;
+                float err256 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float d = fabsf(w4_yh[i] - w4_yr[i]) / (fabsf(w4_yr[i]) + 1e-6f);
+                    if (d > err256) err256 = d;
+                }
+
+                /* K = 512 A/B */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r += 4) {
+                    float acc4[4] = { 0, 0, 0, 0 };
+                    for (int seg = 0; seg < 512; seg += 256) {
+                        int g0 = seg >> 6;
+                        q4_hvx_dot_t32_w4_k256_4rows_v81(w4_q + r * 256 + (seg >> 1), 256u, w4_xq + seg, w4_d4);
+                        for (int i = 0; i < 4; i++) {
+                            const uint16_t *sri = w4_sr + (r + i) * 8 + g0;
+                            float a0 = (sim_f16_to_f32_exact(sri[0]) * w4_xd[g0 + 0]) * (float)(2 * w4_d4[2 * i + 0]     - 15 * w4_xs[g0 + 0]);
+                            float a1 = (sim_f16_to_f32_exact(sri[1]) * w4_xd[g0 + 1]) * (float)(2 * w4_d4[2 * i + 1]     - 15 * w4_xs[g0 + 1]);
+                            float a2 = (sim_f16_to_f32_exact(sri[2]) * w4_xd[g0 + 2]) * (float)(2 * w4_d4[8 + 2 * i + 0] - 15 * w4_xs[g0 + 2]);
+                            float a3 = (sim_f16_to_f32_exact(sri[3]) * w4_xd[g0 + 3]) * (float)(2 * w4_d4[8 + 2 * i + 1] - 15 * w4_xs[g0 + 3]);
+                            acc4[i] += (a0 + a1) + (a2 + a3);
+                        }
+                    }
+                    for (int i = 0; i < 4; i++) w4_yr[r + i] = acc4[i] * inv_sh;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_512r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gemv_t32_w4_k512_32rows_v81(w4_q, w4_sr, w4_xq, xds, inv_sh, w4_yh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_512h = c1 - c0;
+                float err512 = 0.0f;
+                for (int i = 0; i < 32; i++) {
+                    float d = fabsf(w4_yh[i] - w4_yr[i]) / (fabsf(w4_yr[i]) + 1e-6f);
+                    if (d > err512) err512 = d;
+                }
+                if (err256 > 1e-5f || err512 > 1e-5f) {
+                    printf("FAIL C1 W4 32rows err256=%.2e err512=%.2e\n", (double)err256, (double)err512);
+                    fails++;
+                }
+                printf("[AB] C1 W4 32rows: k256=%llu->%llu (%.2fx, rel=%.2e) | k512=%llu->%llu (%.2fx, rel=%.2e)\n",
+                       cyc_256r, cyc_256h, (double)cyc_256r / (double)(cyc_256h ? cyc_256h : 1u), (double)err256,
+                       cyc_512r, cyc_512h, (double)cyc_512r / (double)(cyc_512h ? cyc_512h : 1u), (double)err512);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

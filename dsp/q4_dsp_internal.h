@@ -717,7 +717,19 @@ void     q4_hvx_gemv_t32_q8_k512_32rows_v81(const int8_t *tile_q0_128b,
                                             const int8_t *xq_512_128b,
                                             const float *xd_8,
                                             float inv_sh,
-                                            float *out_32f);
+                                            float *y_out_32);
+void     q4_hvx_gemv_t32_w4_k256_32rows_v81(const uint8_t *tile_q0_128b,
+                                            const uint16_t *tile_sr0_128b,
+                                            const int8_t *xq_256_128b,
+                                            const void *const xds_2ptrs[2],
+                                            float inv_sh,
+                                            float *y_out_32);
+void     q4_hvx_gemv_t32_w4_k512_32rows_v81(const uint8_t *tile_q0_128b,
+                                            const uint16_t *tile_sr0_128b,
+                                            const int8_t *xq_512_128b,
+                                            const void *const xds_2ptrs[2],
+                                            float inv_sh,
+                                            float *y_out_32);
 extern const uint16_t q4_fnt_bmask_64[64] __attribute__((aligned(128)));
 
 /* asm/hmx_gemm_v81.S */
