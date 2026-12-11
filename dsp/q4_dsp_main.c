@@ -40,6 +40,38 @@ typedef struct {
 } q4_ext_map_entry_t;
 
 #define Q4_WORKER_STACK_BYTES 65536u
+#define Q4_HMX_QUEUE_CAP      32u
+#define Q4_HMX_QUEUE_MASK     (Q4_HMX_QUEUE_CAP - 1u)
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ > 79)
+#define Q4_HMX_QUEUE_POLL_COUNT 2000u
+#else
+#define Q4_HMX_QUEUE_POLL_COUNT 1u
+#endif
+
+enum {
+    Q4_HMX_SIG_WAKEUP  = 1u,
+    Q4_HMX_SIG_SUSPEND = 2u,
+    Q4_HMX_SIG_KILL    = 3u
+};
+
+typedef struct {
+    q4_hmx_work_fn_t fn;
+    void            *arg;
+} q4_hmx_queue_desc_t;
+
+typedef struct {
+    q4_hmx_queue_desc_t desc[Q4_HMX_QUEUE_CAP];
+    _Atomic uint32_t    idx_write __attribute__((aligned(64)));
+    uint32_t            idx_pop;
+    _Atomic uint32_t    seqn;
+
+    _Atomic uint32_t    idx_read  __attribute__((aligned(64)));
+    int                 hmx_locked;
+    int                 started;
+    qurt_thread_t       tid;
+    uint8_t            *stack;
+    q4_dsp_session_t   *sess;
+} q4_hmx_queue_t;
 
 typedef struct {
     q4_dsp_session_t *sess;
@@ -86,6 +118,9 @@ struct q4_dsp_session {
     q4_ipc_ring_t   *ring;
     uint32_t         ring_bytes;
     _Atomic uint32_t ring_stop;
+
+    /* ROADMAP B1: Dedicated asynchronous HMX queue thread (frees all 8 HVX contexts!) */
+    q4_hmx_queue_t   hmx_q;
 };
 
 /* Tandem power-mode switching (#72 / #84):
@@ -201,6 +236,10 @@ int q4_session_lock_hmx(q4_dsp_session_t *s) {
         s->hmx_lock_depth++;
         return Q4_OK;
     }
+    /* Release persistent HMX lock from async hmx-queue thread before synchronous acquire! */
+    if (s->hmx_q.started) {
+        q4_session_hmx_suspend(s);
+    }
     int rc = s->hmx_lock_via_hap
            ? HAP_compute_res_hmx_lock(s->vtcm.res_ctx_id)
            : qurt_hmx_lock();
@@ -218,6 +257,175 @@ void q4_session_unlock_hmx(q4_dsp_session_t *s) {
         (void)HAP_compute_res_hmx_unlock(s->vtcm.res_ctx_id);
     } else {
         (void)qurt_hmx_unlock();
+    }
+}
+
+/* =========================================================================
+ * ROADMAP B1: Dedicated Asynchronous HMX Queue QuRT Worker Thread
+ *   - Persistently holds HAP_compute_res_hmx_lock (or qurt_hmx_lock fallback)
+ *     while active; releases on Q4_HMX_SIG_SUSPEND / Q4_HMX_SIG_KILL.
+ *   - Explicitly calls qurt_hvx_unlock() before spinning/sleeping so ZERO
+ *     of the 8 SM8850 HVX contexts are idled by the HMX dispatcher thread.
+ *   - Spins Q4_HMX_QUEUE_POLL_COUNT (2000 on v81, 1 on <=v79) pause(#8)
+ *     iterations before qurt_futex_wait.
+ *   - Fences HMX VTCM stores with `syncht` before publishing idx_read on a
+ *     separate 64B L2 cache line.
+ * ========================================================================= */
+static inline void q4_mat_q_lock(q4_hmx_queue_t *q) {
+    if (!q->hmx_locked && q->sess && q->sess->hmx_available) {
+        int rc = q->sess->hmx_lock_via_hap
+               ? HAP_compute_res_hmx_lock(q->sess->vtcm.res_ctx_id)
+               : qurt_hmx_lock();
+        if (rc == 0) q->hmx_locked = 1;
+    }
+}
+
+static inline void q4_mat_q_unlock(q4_hmx_queue_t *q) {
+    if (q->hmx_locked && q->sess) {
+        if (q->sess->hmx_lock_via_hap) {
+            (void)HAP_compute_res_hmx_unlock(q->sess->vtcm.res_ctx_id);
+        } else {
+            (void)qurt_hmx_unlock();
+        }
+        q->hmx_locked = 0;
+    }
+}
+
+static void q4_async_mat_worker_thread(void *arg) {
+    q4_hmx_queue_t *q = (q4_hmx_queue_t *)arg;
+    int killed = 0;
+    uint32_t poll_cnt = Q4_HMX_QUEUE_POLL_COUNT;
+    uint32_t prev_seqn = 0u;
+
+    while (!killed) {
+        uint32_t seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
+        if (seqn == prev_seqn) {
+            /* Release HVX context before spinning/sleeping (never idle an HVX unit!). */
+            if (poll_cnt == Q4_HMX_QUEUE_POLL_COUNT) {
+                (void)qurt_hvx_unlock();
+            }
+            if (--poll_cnt) {
+                __asm__ volatile("pause(#8)" ::: "memory");
+                continue;
+            }
+            (void)qurt_futex_wait((void *)&q->seqn, prev_seqn);
+            poll_cnt = Q4_HMX_QUEUE_POLL_COUNT;
+            continue;
+        }
+        prev_seqn = seqn;
+        poll_cnt  = Q4_HMX_QUEUE_POLL_COUNT;
+
+        uint32_t ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+        while (ir != atomic_load_explicit(&q->idx_write, memory_order_acquire)) {
+            q4_hmx_queue_desc_t d = q->desc[ir & Q4_HMX_QUEUE_MASK];
+            uintptr_t sig = (uintptr_t)d.fn;
+            if (sig == Q4_HMX_SIG_KILL) {
+                q4_mat_q_unlock(q);
+                killed = 1;
+            } else if (sig == Q4_HMX_SIG_SUSPEND) {
+                q4_mat_q_unlock(q);
+            } else if (sig == Q4_HMX_SIG_WAKEUP) {
+                q4_mat_q_lock(q);
+            } else if (d.fn) {
+                q4_mat_q_lock(q);
+                d.fn(d.arg);
+                /* Drain HMX VTCM stores before signaling completion to HVX workers! */
+                __asm__ volatile("syncht" ::: "memory");
+            }
+            ir++;
+            atomic_store_explicit(&q->idx_read, ir, memory_order_release);
+            if (killed) break;
+        }
+    }
+    q4_mat_q_unlock(q);
+    (void)qurt_hvx_unlock();
+}
+
+static int q4_mat_q_push_raw(q4_hmx_queue_t *q, q4_hmx_work_fn_t fn, void *arg) {
+    uint32_t iw = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
+    while ((iw - q->idx_pop) >= Q4_HMX_QUEUE_CAP) {
+        q->idx_pop = atomic_load_explicit(&q->idx_read, memory_order_acquire);
+        if ((iw - q->idx_pop) >= Q4_HMX_QUEUE_CAP) {
+            __asm__ volatile("pause(#8)" ::: "memory");
+        }
+    }
+    q->desc[iw & Q4_HMX_QUEUE_MASK].fn  = fn;
+    q->desc[iw & Q4_HMX_QUEUE_MASK].arg = arg;
+    atomic_store_explicit(&q->idx_write, iw + 1u, memory_order_release);
+    uint32_t seqn = atomic_load_explicit(&q->seqn, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&q->seqn, seqn, memory_order_release);
+    (void)qurt_futex_wake((void *)&q->seqn, 1);
+    return Q4_OK;
+}
+
+static void q4_mat_q_flush_internal(q4_hmx_queue_t *q) {
+    if (!q || !q->started) return;
+    uint32_t target = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
+    while (atomic_load_explicit(&q->idx_read, memory_order_acquire) != target) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    q->idx_pop = target;
+}
+
+static int q4_mat_q_start(q4_dsp_session_t *s) {
+    if (!s || !s->hmx_available) return Q4_OK;
+    q4_hmx_queue_t *q = &s->hmx_q;
+    if (q->started) return Q4_OK;
+    memset(q, 0, sizeof(*q));
+    q->sess = s;
+    atomic_store(&q->idx_write, 0u);
+    atomic_store(&q->idx_read,  0u);
+    atomic_store(&q->seqn,      0u);
+    q->stack = (uint8_t *)memalign(16u, Q4_WORKER_STACK_BYTES);
+    if (!q->stack) return Q4_ERR_INTERNAL;
+    qurt_thread_attr_t ta;
+    qurt_thread_attr_init(&ta);
+    qurt_thread_attr_set_stack_addr(&ta, q->stack);
+    qurt_thread_attr_set_stack_size(&ta, Q4_WORKER_STACK_BYTES);
+    qurt_thread_attr_set_priority(&ta, 100u);
+    qurt_thread_attr_set_name(&ta, "q4-hmx-q");
+    if (qurt_thread_create(&q->tid, &ta, q4_async_mat_worker_thread, q) != QURT_EOK) {
+        free(q->stack);
+        q->stack = NULL;
+        return Q4_ERR_INTERNAL;
+    }
+    q->started = 1;
+    return Q4_OK;
+}
+
+static void q4_mat_q_stop(q4_dsp_session_t *s) {
+    if (!s || !s->hmx_q.started) return;
+    q4_hmx_queue_t *q = &s->hmx_q;
+    q4_mat_q_flush_internal(q);
+    (void)q4_mat_q_push_raw(q, (q4_hmx_work_fn_t)(uintptr_t)Q4_HMX_SIG_KILL, NULL);
+    q4_mat_q_flush_internal(q);
+    int st = 0;
+    (void)qurt_thread_join(q->tid, &st);
+    free(q->stack);
+    q->stack = NULL;
+    q->started = 0;
+}
+
+int q4_session_hmx_submit(q4_dsp_session_t *s, q4_hmx_work_fn_t fn, void *arg) {
+    if (!fn) return Q4_ERR_INVALID_ARG;
+    if (s && s->hmx_q.started && s->hmx_lock_depth == 0) {
+        return q4_mat_q_push_raw(&s->hmx_q, fn, arg);
+    }
+    /* Fallback when caller already holds synchronous HMX lock or queue inactive. */
+    fn(arg);
+    return Q4_OK;
+}
+
+void q4_session_hmx_flush(q4_dsp_session_t *s) {
+    if (s && s->hmx_q.started) {
+        q4_mat_q_flush_internal(&s->hmx_q);
+    }
+}
+
+void q4_session_hmx_suspend(q4_dsp_session_t *s) {
+    if (s && s->hmx_q.started) {
+        (void)q4_mat_q_push_raw(&s->hmx_q, (q4_hmx_work_fn_t)(uintptr_t)Q4_HMX_SIG_SUSPEND, NULL);
+        q4_mat_q_flush_internal(&s->hmx_q);
     }
 }
 
@@ -1293,6 +1501,7 @@ int q4_dsp_close(remote_handle64 h) {
     q4_dsp_session_t *s = (q4_dsp_session_t *)(uintptr_t)h;
     if (!s) return AEE_SUCCESS;
     atomic_store_explicit(&s->ring_stop, 1u, memory_order_release);
+    q4_mat_q_stop(s);
     q4_pool_stop(s);
     q4_engine_destroy(&s->engine);
     q4_ext_unmap_all(s);
@@ -1362,6 +1571,7 @@ int q4_dsp_init_session(
         *active_workers = 0u;
         return AEE_EFAILED;
     }
+    (void)q4_mat_q_start(s);
 
     if (s->ring) {
         s->ring->dsp_arch_rev  = 0x81u;
@@ -1385,6 +1595,7 @@ int q4_dsp_shutdown_session(remote_handle64 h) {
         __atomic_store_n(&s->ring->dsp_state, (uint32_t)Q4_DSP_SHUTDOWN, __ATOMIC_RELEASE);
         q4_dcache_clean(&s->ring->cmd_tail, Q4_IPC_CACHELINE);
     }
+    q4_mat_q_stop(s);
     q4_pool_stop(s);
     q4_engine_destroy(&s->engine);
     memset(s->regions, 0, sizeof(s->regions));

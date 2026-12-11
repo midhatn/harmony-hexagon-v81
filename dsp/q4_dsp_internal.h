@@ -461,8 +461,12 @@ uint32_t         q4_session_n_workers(const q4_dsp_session_t *sess);
 uint64_t         q4_session_watchdog_limit(const q4_dsp_session_t *sess);
 q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *sess);
 q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *sess);
+typedef void (*q4_hmx_work_fn_t)(void *arg);
 int              q4_session_lock_hmx(q4_dsp_session_t *sess);
 void             q4_session_unlock_hmx(q4_dsp_session_t *sess);
+int              q4_session_hmx_submit(q4_dsp_session_t *sess, q4_hmx_work_fn_t fn, void *arg);
+void             q4_session_hmx_flush(q4_dsp_session_t *sess);
+void             q4_session_hmx_suspend(q4_dsp_session_t *sess);
 int              q4_session_abort_requested(const q4_dsp_session_t *sess);
 
 /* Engine lifecycle & forward API (q4_engine.c) */
@@ -791,6 +795,8 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_quant_q8_g64_v81(const float *x, uint32_t k_mult128,
+                                 int8_t *q_out, float *d_out, int32_t *sum_out);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));
