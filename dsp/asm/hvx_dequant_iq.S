@@ -909,26 +909,28 @@ q4_hvx_dot_f32_f32_v81:
     if (!p0) r0 = #0
 }
 {
+    p0 = cmp.eq(r3, #1)
+    if (p0.new) jump:nt .Ldf32_one
+    r4 = add(r3, #-2)
+}
+{
+    p1 = cmp.eq(r3, #2)
+    if (p1.new) jump:nt .Ldf32_two
+}
+    /* n_vecs >= 3: software-pipelined loop0 with 0 conditional branches after first .qf32! */
+{
     v4 = vmem(r0++#1)
-    r3 = add(r3, #-1)
 }
 {
     v5 = vmem(r1++#1)
-    p0 = cmp.gtu(r3, #0)
-    if (!p0.new) jump:nt .Ldf32_tail
 }
 {
     v6.qf32 = vmpy(v4.sf, v5.sf)
     v4 = vmem(r0++#1)
-    r3 = add(r3, #-1)
 }
 {
     v5 = vmem(r1++#1)
-    p0 = cmp.gtu(r3, #0)
-    if (!p0.new) jump:nt .Ldf32_tail2
-}
-{
-    loop0(.Ldf32_loop, r3)
+    loop0(.Ldf32_loop, r4)
 }
     .falign
 .Ldf32_loop:
@@ -940,16 +942,47 @@ q4_hvx_dot_f32_f32_v81:
 {
     v5 = vmem(r1++#1)
 }:endloop0
-.Ldf32_tail2:
 {
     v0.qf32 = vadd(v0.qf32, v6.qf32)
+    v6.qf32 = vmpy(v4.sf, v5.sf)
 }
-.Ldf32_tail:
+{
+    v0.qf32 = vadd(v0.qf32, v6.qf32)
+    jump .Ldf32_reduce
+}
+.Ldf32_two:
+{
+    v4 = vmem(r0++#1)
+}
+{
+    v5 = vmem(r1++#1)
+}
+{
+    v0.qf32 = vmpy(v4.sf, v5.sf)
+    v4 = vmem(r0++#1)
+}
+{
+    v5 = vmem(r1++#1)
+}
 {
     v6.qf32 = vmpy(v4.sf, v5.sf)
 }
 {
     v0.qf32 = vadd(v0.qf32, v6.qf32)
+    jump .Ldf32_reduce
+}
+.Ldf32_one:
+{
+    v4 = vmem(r0++#1)
+}
+{
+    v5 = vmem(r1++#1)
+}
+{
+    v0.qf32 = vmpy(v4.sf, v5.sf)
+}
+.Ldf32_reduce:
+{
     r6 = #64
 }
     /* NG-ISA-11: normalize qf32 -> sf BEFORE horizontal vror tree! */
