@@ -1078,6 +1078,166 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* B1: QSA bare-metal GQA-8 fused step, output-gate, FP16/BF16 KV decode, 4-head indexer */
+            {
+                extern void  q4_hvx_gqa8_step_f32_v81(const float *, const float *, const float *, float,
+                                                      float *, float *, float *);
+                extern void  q4_hvx_qsa_gate_scale_f32_v81(float *, const float *, const float *, float);
+                extern void  q4_hvx_dequant_f16_256_v81(const uint16_t *, float *);
+                extern void  q4_hvx_dequant_bf16_256_v81(const uint16_t *, float *);
+                extern float q4_hvx_qsa_idx4_score_f32_v81(const float *, const float *);
+                static float b1_q[8 * 256]     __attribute__((aligned(128)));
+                static float b1_k[16][256]     __attribute__((aligned(128)));
+                static float b1_v[16][256]     __attribute__((aligned(128)));
+                static float b1_acc_r[8 * 256] __attribute__((aligned(128)));
+                static float b1_acc_h[8 * 256] __attribute__((aligned(128)));
+                static float b1_mm_r[32]       __attribute__((aligned(128)));
+                static float b1_ls_r[32]       __attribute__((aligned(128)));
+                static float b1_mm_h[32]       __attribute__((aligned(128)));
+                static float b1_ls_h[32]       __attribute__((aligned(128)));
+                static float b1_gate[256]      __attribute__((aligned(128)));
+                static float b1_out_r[256]     __attribute__((aligned(128)));
+                static float b1_out_h[256]     __attribute__((aligned(128)));
+                static uint16_t b1_h16[256]    __attribute__((aligned(128)));
+                static uint16_t b1_bf16[256]   __attribute__((aligned(128)));
+                uint32_t bs = 0xB105A801u;
+                for (int i = 0; i < 8 * 256; i++) {
+                    bs = bs * 1664525u + 1013904223u;
+                    b1_q[i] = ((float)(int16_t)(bs >> 16)) * 0.00018f;
+                }
+                for (int c = 0; c < 16; c++) {
+                    for (int i = 0; i < 256; i++) {
+                        bs = bs * 1664525u + 1013904223u;
+                        b1_k[c][i] = ((float)(int16_t)(bs >> 16)) * 0.00022f;
+                        bs = bs * 1664525u + 1013904223u;
+                        b1_v[c][i] = ((float)(int16_t)(bs >> 16)) * 0.00015f;
+                    }
+                }
+                /* Inject a NaN cell at c=7 to verify exact NaN guard! */
+                b1_k[7][13] = 0.0f / 0.0f;
+                for (int j = 0; j < 32; j++) {
+                    b1_mm_r[j] = b1_mm_h[j] = -3.402823466e+38f;
+                    b1_ls_r[j] = b1_ls_h[j] = 0.0f;
+                }
+                memset(b1_acc_r, 0, sizeof(b1_acc_r));
+                memset(b1_acc_h, 0, sizeof(b1_acc_h));
+
+                /* Baseline: previous QSA path (8x hvx_dot_f32 + 8x expf + 8x hvx_scale_axpy) */
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 16; c++) {
+                    for (int j = 0; j < 8; j++) {
+                        float dot = q4_hvx_dot_f32_f32_v81(b1_q + j * 256, b1_k[c], 256u);
+                        float s = dot * 0.0625f;
+                        if (isnan(s)) continue;
+                        float *ac = b1_acc_r + j * 256;
+                        float mm = b1_mm_r[j];
+                        if (s > mm) {
+                            float ep = (mm == -3.402823466e+38f) ? 0.0f : expf(mm - s);
+                            b1_ls_r[j] = b1_ls_r[j] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(ac, b1_v[c], ep, 1.0f, 256u);
+                            b1_mm_r[j] = s;
+                        } else if (mm != -3.402823466e+38f) {
+                            float p = expf(s - mm);
+                            b1_ls_r[j] += p;
+                            q4_hvx_vec_axpy_f32_v81(ac, b1_v[c], p, 256u);
+                        }
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gqa_old = c1 - c0;
+
+                /* New B1 bare-metal fused GQA-8 step */
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 16; c++) {
+                    q4_hvx_gqa8_step_f32_v81(b1_q, b1_k[c], b1_v[c], 0.0625f, b1_acc_h, b1_mm_h, b1_ls_h);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gqa_new = c1 - c0;
+
+                float gqa_err = 0.0f;
+                for (int j = 0; j < 8; j++) {
+                    float er_m = fabsf(b1_mm_h[j] - b1_mm_r[j]);
+                    float er_l = fabsf(b1_ls_h[j] - b1_ls_r[j]) / (fabsf(b1_ls_r[j]) + 1e-6f);
+                    if (er_m > gqa_err) gqa_err = er_m;
+                    if (er_l > gqa_err) gqa_err = er_l;
+                    for (int d = 0; d < 256; d++) {
+                        float ea = fabsf(b1_acc_h[j * 256 + d] / b1_ls_h[j] - b1_acc_r[j * 256 + d] / b1_ls_r[j]);
+                        if (ea > gqa_err) gqa_err = ea;
+                    }
+                }
+                if (!(gqa_err < 1e-5f)) { printf("FAIL B1 gqa8_step err=%.3e\n", (double)gqa_err); fails++; }
+
+                /* B1 Output gate (acc * inv_l) * sigmoid(gate) */
+                for (int d = 0; d < 256; d++) {
+                    bs = bs * 1664525u + 1013904223u;
+                    b1_gate[d] = ((float)(int16_t)(bs >> 16)) * 0.0005f;
+                }
+                float inv_l = 1.0f / b1_ls_r[0];
+                c0 = hexagon_sim_read_pcycles();
+                for (int d = 0; d < 256; d++) {
+                    float g = b1_gate[d];
+                    float sig = (g >= 0.0f) ? (1.0f / (1.0f + expf(-g))) : (expf(g) / (1.0f + expf(g)));
+                    b1_out_r[d] = (b1_acc_r[d] * inv_l) * sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gt_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_qsa_gate_scale_f32_v81(b1_out_h, b1_acc_r, b1_gate, inv_l);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gt_h = c1 - c0;
+                float gt_err = 0.0f;
+                for (int d = 0; d < 256; d++) { float e = fabsf(b1_out_h[d] - b1_out_r[d]); if (e > gt_err) gt_err = e; }
+                if (!(gt_err < 2e-6f)) { printf("FAIL B1 qsa_gate_scale err=%.3e\n", (double)gt_err); fails++; }
+
+                /* B1 FP16 (incl. subnormals + -0.0) & BF16 KV decode */
+                for (int d = 0; d < 256; d++) {
+                    b1_h16[d]  = (d < 16) ? (uint16_t)d : (uint16_t)((d < 32) ? (0x8000u | (uint16_t)(d - 16)) : q4_f32_to_f16_bits(b1_gate[d]));
+                    b1_bf16[d] = q4_f32_to_bf16_bits(b1_gate[d]);
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int d = 0; d < 256; d++) b1_out_r[d] = q4_f16_to_f32_bits(b1_h16[d]);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_f16_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dequant_f16_256_v81(b1_h16, b1_out_h);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_f16_h = c1 - c0;
+                int f16_bad = 0;
+                for (int d = 0; d < 256; d++) if (memcmp(&b1_out_h[d], &b1_out_r[d], 4) != 0) f16_bad++;
+                q4_hvx_dequant_bf16_256_v81(b1_bf16, b1_out_h);
+                int bf16_bad = 0;
+                for (int d = 0; d < 256; d++) {
+                    float rf = q4_bf16_to_f32_bits(b1_bf16[d]);
+                    if (memcmp(&b1_out_h[d], &rf, 4) != 0) bf16_bad++;
+                }
+                if (f16_bad || bf16_bad) { printf("FAIL B1 kv_dq f16_bad=%d bf16_bad=%d\n", f16_bad, bf16_bad); fails++; }
+
+                /* B1 4-head R=4 Block Indexer score */
+                static float b1_qi[4 * 128] __attribute__((aligned(128)));
+                for (int i = 0; i < 4 * 128; i++) b1_qi[i] = b1_q[i];
+                float idx_ref = 0.0f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int h = 0; h < 4; h++) {
+                    float d = q4_hvx_dot_f32_f32_v81(b1_qi + h * 128, b1_k[0], 128u);
+                    if (isfinite(d) && d > 0.0f) idx_ref += d;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_ix_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                float idx_new = q4_hvx_qsa_idx4_score_f32_v81(b1_qi, b1_k[0]);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_ix_new = c1 - c0;
+                if (!(fabsf(idx_new - idx_ref) < 1e-5f * (1.0f + fabsf(idx_ref)))) {
+                    printf("FAIL B1 idx4_score got=%.6f ref=%.6f\n", (double)idx_new, (double)idx_ref);
+                    fails++;
+                }
+                printf("[AB] B1 gqa8(16c): old=%llu new=%llu (%.2fx, err=%.1e) | gate(256): C=%llu HVX=%llu (%.1fx, err=%.1e) | f16_dq: C=%llu HVX=%llu (%.1fx, bad=%d/%d) | idx4: old=%llu new=%llu (%.2fx)\n",
+                       cyc_gqa_old, cyc_gqa_new, (double)cyc_gqa_old / (double)(cyc_gqa_new ? cyc_gqa_new : 1u), (double)gqa_err,
+                       cyc_gt_c, cyc_gt_h, (double)cyc_gt_c / (double)(cyc_gt_h ? cyc_gt_h : 1u), (double)gt_err,
+                       cyc_f16_c, cyc_f16_h, (double)cyc_f16_c / (double)(cyc_f16_h ? cyc_f16_h : 1u), f16_bad, bf16_bad,
+                       cyc_ix_old, cyc_ix_new, (double)cyc_ix_old / (double)(cyc_ix_new ? cyc_ix_new : 1u));
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
