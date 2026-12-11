@@ -489,6 +489,20 @@ static void qsa_attn_split_worker(void *arg, uint32_t wid, uint32_t nw) {
                         j->v_center, j->sel_ids, m0, m1, j->scale, acc8, mm8, ls8);
 }
 
+static inline void qsa_apply_gate_256(float *dst, const float *ac, const float *gh, float inv_l) {
+#ifdef __hexagon__
+    if (((uintptr_t)dst & 127u) == 0u && ((uintptr_t)ac & 127u) == 0u &&
+        ((uintptr_t)gh & 127u) == 0u) {
+        q4_hvx_sigmoid_mul_f32_v81(dst, ac, gh, 256u);
+        q4_hvx_vec_scale_f32_v81(dst, inv_l, 256u);
+        return;
+    }
+#endif
+    for (uint32_t d = 0u; d < 256u; d++) {
+        dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
+    }
+}
+
 /* Batched dense causal prefill worker: single q4_pool_dispatch across (t, kh)! */
 typedef struct {
     const q4_engine_ctx_t *ctx;
@@ -527,9 +541,7 @@ static void qsa_attn_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
             } else {
                 const float *ac = acc8 + (size_t)h * 256u;
                 const float *gh = qft  + (size_t)h * 512u + 256u;
-                for (uint32_t d = 0u; d < 256u; d++) {
-                    dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
-                }
+                qsa_apply_gate_256(dst, ac, gh, inv_l);
             }
         }
     }
@@ -567,9 +579,7 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
                     memset(dst, 0, 256u * sizeof(float));
                 } else {
                     const float *ac = pw + (size_t)j * 256u;
-                    for (uint32_t d = 0u; d < 256u; d++) {
-                        dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
-                    }
+                    qsa_apply_gate_256(dst, ac, gh, inv_l);
                 }
                 continue;
             }
@@ -604,9 +614,7 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
             if (inv_l == 0.0f) {
                 memset(dst, 0, 256u * sizeof(float));
             } else {
-                for (uint32_t d = 0u; d < 256u; d++) {
-                    dst[d] = (merged[d] * inv_l) * qsa_sigmoid(gh[d]);
-                }
+                qsa_apply_gate_256(dst, merged, gh, inv_l);
             }
         }
     }

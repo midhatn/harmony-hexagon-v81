@@ -966,6 +966,212 @@ done_col: ;
             printf("[AB] hc_mix4(256x4):     C_expf=%llu  HVX_v81=%llu  speedup=%.2fx (max_err=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_e);
 
+            /* C4: Comprehensive verification + A/B pcycles for parallel factored NR HVX v81
+             * sigmoid, sigmoid_mul, silu, silu_mul (dense [-16, 16] < 1e-6, [-85, 18],
+             * exact saturation outside incl. +-inf, in-place aliasing, and 1-vec tail n=32/96). */
+            {
+                static float c4_x[4096]    __attribute__((aligned(128)));
+                static float c4_u[4096]    __attribute__((aligned(128)));
+                static float c4_out[4096]  __attribute__((aligned(128)));
+                static float c4_ref[4096]  __attribute__((aligned(128)));
+                static float c4_inp[4096]  __attribute__((aligned(128)));
+
+                /* 1) Dense [-16, 16] (4096 points): strictly verify max_abs < 1e-6 */
+                for (int i = 0; i < 4096; i++) {
+                    c4_x[i] = -16.0f + 32.0f * ((float)i / 4095.0f);
+                    c4_u[i] = ((float)((i * 73 + 19) % 200) - 100.0f) * 0.025f;
+                    c4_inp[i] = c4_x[i];
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 4096; i++) {
+                    float xv = c4_x[i];
+                    float e = expf(-fabsf(xv));
+                    c4_ref[i] = (xv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sig_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_sigmoid_f32_v81(c4_out, c4_x, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sig_v = c1 - c0;
+                float max_sig16 = 0.0f;
+                for (int i = 0; i < 4096; i++) {
+                    float e = fabsf(c4_out[i] - c4_ref[i]);
+                    if (!(e < 1e-6f)) {
+                        printf("FAIL C4 sigmoid[-16,16] i=%d x=%.6f got=%.8g exp=%.8g err=%.3e\n",
+                               i, (double)c4_x[i], (double)c4_out[i], (double)c4_ref[i], (double)e);
+                        fails++; break;
+                    }
+                    if (e > max_sig16) max_sig16 = e;
+                }
+                /* Verify in-place out == x matches out-of-place bit-for-bit */
+                q4_hvx_sigmoid_f32_v81(c4_inp, c4_inp, 4096u);
+                for (int i = 0; i < 4096; i++) {
+                    if (c4_inp[i] != c4_out[i]) {
+                        printf("FAIL C4 sigmoid inplace i=%d\n", i);
+                        fails++; break;
+                    }
+                }
+                printf("[AB] C4 sigmoid(4096):   C_expf=%llu  HVX_v81=%llu  speedup=%.2fx ([-16,16] max_err=%.2e)\n",
+                       cyc_sig_c, cyc_sig_v,
+                       (double)cyc_sig_c / (double)(cyc_sig_v ? cyc_sig_v : 1), (double)max_sig16);
+
+                /* 2) sigmoid_mul(4096) A/B + parity */
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 4096; i++) {
+                    float xv = c4_x[i];
+                    float e = expf(-fabsf(xv));
+                    float s = (xv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+                    c4_ref[i] = c4_u[i] * s;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_sigmoid_mul_f32_v81(c4_out, c4_u, c4_x, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_v = c1 - c0;
+                float max_sm = 0.0f;
+                for (int i = 0; i < 4096; i++) {
+                    float e = fabsf(c4_out[i] - c4_ref[i]);
+                    if (!(e <= 3e-6f)) {
+                        printf("FAIL C4 sigmoid_mul i=%d err=%.3e\n", i, (double)e);
+                        fails++; break;
+                    }
+                    if (e > max_sm) max_sm = e;
+                }
+                printf("[AB] C4 sig_mul(4096):   C_expf=%llu  HVX_v81=%llu  speedup=%.2fx (max_err=%.2e)\n",
+                       cyc_sm_c, cyc_sm_v,
+                       (double)cyc_sm_c / (double)(cyc_sm_v ? cyc_sm_v : 1), (double)max_sm);
+
+                /* 3) silu(4096) A/B + parity */
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 4096; i++) {
+                    float xv = c4_x[i];
+                    float e = expf(-fabsf(xv));
+                    float s = (xv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+                    c4_ref[i] = xv * s;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_si_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_silu_f32_v81(c4_out, c4_x, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_si_v = c1 - c0;
+                float max_si = 0.0f;
+                for (int i = 0; i < 4096; i++) {
+                    float e = fabsf(c4_out[i] - c4_ref[i]);
+                    if (!(e <= 5e-6f)) {
+                        printf("FAIL C4 silu i=%d x=%.6f got=%.8g exp=%.8g err=%.3e\n",
+                               i, (double)c4_x[i], (double)c4_out[i], (double)c4_ref[i], (double)e);
+                        fails++; break;
+                    }
+                    if (e > max_si) max_si = e;
+                }
+                printf("[AB] C4 silu(4096):      C_expf=%llu  HVX_v81=%llu  speedup=%.2fx (max_err=%.2e)\n",
+                       cyc_si_c, cyc_si_v,
+                       (double)cyc_si_c / (double)(cyc_si_v ? cyc_si_v : 1), (double)max_si);
+
+                /* 4) silu_mul(4096) A/B + parity */
+                for (int i = 0; i < 4096; i++) c4_inp[i] = c4_x[i];
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 4096; i++) {
+                    float xv = c4_x[i];
+                    float e = expf(-fabsf(xv));
+                    float s = (xv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+                    c4_ref[i] = (xv * s) * c4_u[i];
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_slm_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_silu_mul_f32_v81(c4_inp, c4_u, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_slm_v = c1 - c0;
+                float max_slm = 0.0f;
+                for (int i = 0; i < 4096; i++) {
+                    float e = fabsf(c4_inp[i] - c4_ref[i]);
+                    if (!(e <= 1.2e-5f)) {
+                        printf("FAIL C4 silu_mul i=%d err=%.3e\n", i, (double)e);
+                        fails++; break;
+                    }
+                    if (e > max_slm) max_slm = e;
+                }
+                printf("[AB] C4 silu_mul(4096):  C_expf=%llu  HVX_v81=%llu  speedup=%.2fx (max_err=%.2e)\n",
+                       cyc_slm_c, cyc_slm_v,
+                       (double)cyc_slm_c / (double)(cyc_slm_v ? cyc_slm_v : 1), (double)max_slm);
+
+                /* 5) Extended [-85, 18] + saturation edges + +-inf + +-0.0 + 1-vec tail (n=32 & n=96) */
+                static float c4_edge[96]  __attribute__((aligned(128)));
+                static float c4_eu[96]    __attribute__((aligned(128)));
+                static float c4_eo[96]    __attribute__((aligned(128)));
+                const float specials[18] = {
+                    0.0f, -0.0f, 18.0f, 18.0001f, -85.0f, -85.0001f,
+                    87.33654f, -87.33654f, 88.7228f, -88.7228f,
+                    120.0f, -120.0f, 1e6f, -1e6f, 3.4e38f, -3.4e38f,
+                    INFINITY, -INFINITY
+                };
+                for (int i = 0; i < 96; i++) {
+                    c4_edge[i] = (i < 18) ? specials[i] : (-85.0f + 103.0f * ((float)(i - 18) / 77.0f));
+                    c4_eu[i]   = (i & 1) ? -1.5f : 2.0f;
+                }
+                /* Test 1-vec tail directly (n=32) AND pair+tail (n=96) */
+                q4_hvx_sigmoid_f32_v81(c4_eo, c4_edge, 32u);
+                q4_hvx_sigmoid_f32_v81(c4_eo, c4_edge, 96u);
+                float max_ext = 0.0f;
+                for (int i = 0; i < 96; i++) {
+                    float xv = c4_edge[i];
+                    float gv = c4_eo[i];
+                    if (xv > 18.0f) {
+                        if (gv != 1.0f) { printf("FAIL C4 sat+ i=%d x=%g got=%g\n", i, (double)xv, (double)gv); fails++; break; }
+                    } else if (xv < -85.0f) {
+                        if (gv != 0.0f) { printf("FAIL C4 sat- i=%d x=%g got=%g\n", i, (double)xv, (double)gv); fails++; break; }
+                    } else {
+                        float e = expf(-fabsf(xv));
+                        float r = (xv >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+                        float d = fabsf(gv - r);
+                        if (!(d < 1e-6f)) { printf("FAIL C4 ext i=%d x=%g err=%.3e\n", i, (double)xv, (double)d); fails++; break; }
+                        if (d > max_ext) max_ext = d;
+                    }
+                }
+                /* Verify NaN-free exact saturation on +-inf for silu, silu_mul, sigmoid_mul, hc_mix4 */
+                q4_hvx_silu_f32_v81(c4_eo, c4_edge, 32u);
+                if (c4_eo[17] != 0.0f || !isinf(c4_eo[16]) || c4_eo[16] <= 0.0f || c4_eo[12] != 1e6f || c4_eo[13] != 0.0f) {
+                    printf("FAIL C4 silu edges: -inf->%g +inf->%g 1e6->%g -1e6->%g\n",
+                           (double)c4_eo[17], (double)c4_eo[16], (double)c4_eo[12], (double)c4_eo[13]);
+                    fails++;
+                }
+                q4_hvx_sigmoid_mul_f32_v81(c4_eo, c4_eu, c4_edge, 32u);
+                if (c4_eo[17] != 0.0f || c4_eo[16] != c4_eu[16]) {
+                    printf("FAIL C4 sig_mul inf: -inf->%g +inf->%g\n", (double)c4_eo[17], (double)c4_eo[16]);
+                    fails++;
+                }
+                for (int i = 0; i < 32; i++) c4_eo[i] = c4_edge[i];
+                q4_hvx_silu_mul_f32_v81(c4_eo, c4_eu, 32u);
+                if (c4_eo[17] != 0.0f || !isinf(c4_eo[16]) || c4_eo[13] != 0.0f || c4_eo[12] != 1e6f * c4_eu[12]) {
+                    printf("FAIL C4 silu_mul edges: -inf->%g +inf->%g\n", (double)c4_eo[17], (double)c4_eo[16]);
+                    fails++;
+                }
+                /* Also test hc_mix4 with +-inf in u (NaN-free exact saturation!) */
+                static float inf_h[4 * 32] __attribute__((aligned(128)));
+                static float inf_u[4 * 32] __attribute__((aligned(128)));
+                static float inf_o[32]     __attribute__((aligned(128)));
+                for (int i = 0; i < 32; i++) {
+                    for (int c = 0; c < 4; c++) {
+                        inf_h[c * 32 + i] = (float)(c + 1);
+                        inf_u[c * 32 + i] = (c < 2) ? INFINITY : -INFINITY;
+                    }
+                }
+                q4_hvx_hc_mix4_f32_v81(inf_o, inf_h, inf_u, 32u * (uint32_t)sizeof(float), 32u);
+                /* Expected: 0.25f * ((1 + 2) + (0 + 0)) = 0.75f exact */
+                for (int i = 0; i < 32; i++) {
+                    if (inf_o[i] != 0.75f) {
+                        printf("FAIL C4 hc_mix4 +-inf lane=%d got=%g exp=0.75\n", i, (double)inf_o[i]);
+                        fails++; break;
+                    }
+                }
+                printf("[OK] C4 ext[-85,18]+sat+inf+tail(32/96): max_err=%.2e (0 NaN, exact 0/1 sat)\n",
+                       (double)max_ext);
+            }
+
             /* Verify q4_hvx_rmsnorm_scale_p1_f32_v81 */
             q4_hvx_rmsnorm_scale_p1_f32_v81(hc_out, hc_h, hc_h + 256, 0.375f, 256u);
             float max_rn = 0.0f;

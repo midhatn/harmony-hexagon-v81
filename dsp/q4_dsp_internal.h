@@ -782,6 +782,11 @@ void     q4_hvx_dequant_v4_g64_256_v81(const uint8_t *vs_128, const float *sv_ha
 void     q4_hvx_fwht64_f32_v81(float *x, uint32_t n_blocks);
 void     q4_hvx_hc_mix4_f32_v81(float *out, const float *hn, const float *u,
                                 uint32_t stride_bytes, uint32_t n_elems);
+void     q4_hvx_sigmoid_f32_v81(float *out, const float *x, uint32_t n_elems);
+void     q4_hvx_sigmoid_mul_f32_v81(float *out, const float *x, const float *gate,
+                                    uint32_t n_elems);
+void     q4_hvx_silu_f32_v81(float *out, const float *x, uint32_t n_elems);
+void     q4_hvx_silu_mul_f32_v81(float *gate_inout, const float *up, uint32_t n_elems);
 void     q4_hvx_gdn_kv_f32_v81(const float *S_128x128, const float *k_128, float *kv_128);
 void     q4_hvx_gdn_state_step_f32_v81(float *S_128x128, const float *q_128,
                                        const float *k_128, const float *delta_128,

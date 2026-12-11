@@ -28,57 +28,8 @@ static inline HVX_Vector q4_vsf_f2v(float x) {
     v.f = x;
     return Q6_V_vsplat_R((int32_t)v.u);
 }
-static inline HVX_Vector q4_vsf_add(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
-}
-static inline HVX_Vector q4_vsf_sub(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
-}
 static inline HVX_Vector q4_vsf_mul(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
-}
-
-/* Arm 14: 32-wide HVX SwiGLU g[i] = (g[i] / (1 + exp(-g[i]))) * u[i].
- * Uses 1.5*2^23 magic rounding, degree-5 minimax exp2 on [-0.5, 0.5], IEEE exponent
- * injection, and 3-step NR reciprocal (max rel err < 5e-7; NG-ISA-11 safe via .qf32). */
-static void q4_hvx_silu_mul_f32_inplace(float *g, const float *u, uint32_t n) {
-    const HVX_Vector vmlog2e = q4_vsf_f2v(-1.4426950408889634f);
-    const HVX_Vector vhi     = q4_vsf_f2v(124.0f);
-    const HVX_Vector vlo     = q4_vsf_f2v(-124.0f);
-    const HVX_Vector vmagic  = q4_vsf_f2v(12582912.0f); /* 1.5 * 2^23 = 0x4B400000 */
-    const HVX_Vector vmag_i  = Q6_V_vsplat_R(0x4B400000);
-    const HVX_Vector vrcp_c  = Q6_V_vsplat_R(0x7EF311C3);
-    const HVX_Vector vc5     = q4_vsf_f2v(1.8775767e-3f);
-    const HVX_Vector vc4     = q4_vsf_f2v(8.9893397e-3f);
-    const HVX_Vector vc3     = q4_vsf_f2v(5.5826318e-2f);
-    const HVX_Vector vc2     = q4_vsf_f2v(2.4015361e-1f);
-    const HVX_Vector vc1     = q4_vsf_f2v(6.9315308e-1f);
-    const HVX_Vector vone    = q4_vsf_f2v(1.0f);
-    const HVX_Vector vtwo    = q4_vsf_f2v(2.0f);
-    HVX_Vector *vg = (HVX_Vector *)g;
-    const HVX_Vector *vu = (const HVX_Vector *)u;
-    const uint32_t nv = n >> 5;
-    for (uint32_t i = 0u; i < nv; i++) {
-        HVX_Vector x = vg[i];
-        HVX_Vector y = vu[i];
-        HVX_Vector z = q4_vsf_mul(x, vmlog2e);
-        z = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(z, vlo), vhi);
-        HVX_Vector t = q4_vsf_add(z, vmagic);
-        HVX_Vector ni = Q6_Vw_vsub_VwVw(t, vmag_i);
-        HVX_Vector f  = q4_vsf_sub(z, q4_vsf_sub(t, vmagic));
-        HVX_Vector p  = q4_vsf_add(q4_vsf_mul(vc5, f), vc4);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc3);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc2);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vc1);
-        p = q4_vsf_add(q4_vsf_mul(p, f), vone);
-        HVX_Vector e = Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(ni, 23));
-        HVX_Vector d = q4_vsf_add(vone, e);
-        HVX_Vector r = Q6_Vw_vsub_VwVw(vrcp_c, d);
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        r = q4_vsf_mul(r, q4_vsf_sub(vtwo, q4_vsf_mul(d, r)));
-        vg[i] = q4_vsf_mul(q4_vsf_mul(x, r), y);
-    }
 }
 
 /* Arm 14: single-pass 32-wide HVX dst[i] = w * src[i] (0-ULP vs .qf32). */
@@ -371,7 +322,7 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
 #ifdef __hexagon__
     if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
         ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-        q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
+        q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
     } else
 #endif
     for (uint32_t i = 0u; i < n_act; i++) {
@@ -505,7 +456,7 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #ifdef __hexagon__
             if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
                 ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-                q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
+                q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
             } else
 #endif
             for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
@@ -526,6 +477,12 @@ static void moe_eval_shared_expert(q4_engine_ctx_t *ctx, uint32_t layer_id,
         q4_linear_pair_shared_x(ctx, w_gate, inter, g_buf, inter,
                                 w_up, inter, u_buf, inter, x_in, batch_k, step_flags);
         const uint32_t n_act = batch_k * inter;
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
+            ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_v81(g_buf, u_buf, n_act);
+        } else
+#endif
         for (uint32_t i = 0u; i < n_act; i++) g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
         q4_linear_f32(ctx, w_down, g_buf, batch_k, 0u, dim, step_flags, y_sh, dim);
     }
