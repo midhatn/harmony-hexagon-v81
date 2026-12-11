@@ -1278,9 +1278,19 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
         float *ht       = j->h   + (size_t)t * 8192u;
         for (uint32_t c = c0; c < c1; c++) {
             const float *wc = j->cw + (size_t)c * 4u;
-            float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
-            ht[c] = dn_silu(sum);
+            ht[c] = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
         }
+        uint32_t ca = (c0 + 31u) & ~31u;
+        if (ca > c1) ca = c1;
+        uint32_t cb = c1 & ~31u;
+        if (cb < ca) cb = ca;
+        for (uint32_t c = c0; c < ca; c++) ht[c] = dn_silu(ht[c]);
+        if (cb > ca && ((uintptr_t)(ht + ca) & 127u) == 0u) {
+            q4_hvx_silu_f32_v81(ht + ca, ht + ca, cb - ca);
+        } else {
+            for (uint32_t c = ca; c < cb; c++) ht[c] = dn_silu(ht[c]);
+        }
+        for (uint32_t c = cb; c < c1; c++) ht[c] = dn_silu(ht[c]);
         /* Arm 10: Fuse L2 norm on q[0:2048] and k[2048:4096] while hot in L1D! */
         if (j->do_l2_norm && c0 < 4096u) {
             uint32_t nend = (c1 < 4096u) ? c1 : 4096u;
@@ -1313,7 +1323,11 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
             float *oh       = j->o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
             const float *zh = j->z     + (size_t)t * 4096u + (size_t)vh * 128u;
             q4_rms_norm_f32(oh, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
-            for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            if (!j->use_ref && ((uintptr_t)oh & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
+                q4_hvx_sigmoid_mul_f32_v81(oh, oh, zh, 128u);
+            } else {
+                for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            }
         }
     }
 }
@@ -1434,11 +1448,19 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *bt = ba_buf + (size_t)t * 64u;
         const float *at = bt + 32u;
+        float *b_dst = beta_v + (size_t)t * 32u;
         for (uint32_t vh = 0u; vh < 32u; vh++) {
             float gl = ssm_a_v[vh] * dn_softplus(at[vh] + ssm_dt_v[vh]);
             gate_log[(size_t)t * 32u + vh] = gl;
             g_exp[(size_t)t * 32u + vh]    = expf(gl);
-            beta_v[(size_t)t * 32u + vh]   = dn_sigmoid(bt[vh]);
+        }
+#ifdef __hexagon__
+        if (!use_ref && ((uintptr_t)bt & 127u) == 0u && ((uintptr_t)b_dst & 127u) == 0u) {
+            q4_hvx_sigmoid_f32_v81(b_dst, bt, 32u);
+        } else
+#endif
+        for (uint32_t vh = 0u; vh < 32u; vh++) {
+            b_dst[vh] = dn_sigmoid(bt[vh]);
         }
     }
     q4_dbg_emit(ctx, 0u, layer_id, "deltanet_beta",
@@ -1507,8 +1529,15 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             float *ht = h + (size_t)t * 8192u;
             for (uint32_t c = 0u; c < 8192u; c++) {
                 const float *wc = cw + (size_t)c * 4u;
-                float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
-                ht[c] = dn_silu(sum);
+                ht[c] = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
+            }
+#ifdef __hexagon__
+            if (!use_ref && ((uintptr_t)ht & 127u) == 0u) {
+                q4_hvx_silu_f32_v81(ht, ht, 8192u);
+            } else
+#endif
+            for (uint32_t c = 0u; c < 8192u; c++) {
+                ht[c] = dn_silu(ht[c]);
             }
         }
     }
@@ -1751,6 +1780,11 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 float *oh = o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
                 const float *zh = z + (size_t)t * 4096u + (size_t)vh * 128u;
                 q4_rms_norm_f32(oh, oh, ssm_nw, 128u, eps, np1, use_ref);
+#ifdef __hexagon__
+                if (!use_ref && ((uintptr_t)oh & 127u) == 0u && ((uintptr_t)zh & 127u) == 0u) {
+                    q4_hvx_sigmoid_mul_f32_v81(oh, oh, zh, 128u);
+                } else
+#endif
                 for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
             }
         }
