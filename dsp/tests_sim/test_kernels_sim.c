@@ -1078,6 +1078,83 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/NG-ISA-01: Zero-spill bare-metal Q8_G64 & Q8_G512_PACK quantizers A/B (incl. zero group!) */
+            {
+                extern void q4_hvx_quant_q8_g64_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+                extern void q4_hvx_quant_q8_g512_pack_v81(const float *, uint32_t, uint32_t *, float *);
+                static float    qx_in[2048]   __attribute__((aligned(128)));
+                static int8_t   qq_ref[2048]  __attribute__((aligned(128)));
+                static int8_t   qq_hvx[2048]  __attribute__((aligned(128)));
+                static float    qd_ref[32]    __attribute__((aligned(128)));
+                static float    qd_hvx[32]    __attribute__((aligned(128)));
+                static int32_t  qs_ref[32]    __attribute__((aligned(128)));
+                static int32_t  qs_hvx[32]    __attribute__((aligned(128)));
+                static uint32_t qp_ref[512]   __attribute__((aligned(128)));
+                static uint32_t qp_hvx[512]   __attribute__((aligned(128)));
+                static float    qdp_ref[4]    __attribute__((aligned(128)));
+                static float    qdp_hvx[4]    __attribute__((aligned(128)));
+                uint32_t qs = 0x49C3AA55u;
+                for (int i = 0; i < 2048; i++) {
+                    qs = qs * 1664525u + 1013904223u;
+                    qx_in[i] = ((float)(int16_t)(qs >> 16)) * 0.00031f;
+                }
+                /* Make group 7 (floats 448..511) all zero to test exact zero-group guard! */
+                for (int i = 448; i < 512; i++) qx_in[i] = 0.0f;
+                c0 = hexagon_sim_read_pcycles();
+                q4_quantize_q8_g64_ref(qx_in, 2048u, qq_ref, qd_ref, qs_ref);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_q64_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_q8_g64_v81(qx_in, 2048u, qq_hvx, qd_hvx, qs_hvx);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_q64_hvx = c1 - c0;
+                int q64_max_dq = 0, q64_sum_ok = 1;
+                float q64_d_err = 0.0f;
+                for (int i = 0; i < 2048; i++) {
+                    int dq = abs((int)qq_hvx[i] - (int)qq_ref[i]);
+                    if (dq > q64_max_dq) q64_max_dq = dq;
+                }
+                for (int g = 0; g < 32; g++) {
+                    int32_t s_chk = 0;
+                    for (int i = 0; i < 64; i++) s_chk += (int32_t)qq_hvx[g * 64 + i];
+                    if (qs_hvx[g] != s_chk) q64_sum_ok = 0;
+                    float de = fabsf(qd_hvx[g] - qd_ref[g]);
+                    if (de > q64_d_err) q64_d_err = de;
+                }
+                if (q64_max_dq > 1 || !q64_sum_ok || !(q64_d_err < 1e-6f) || qd_hvx[7] != 0.0f || qs_hvx[7] != 0) {
+                    printf("FAIL C3 Q8_G64 hvx max_dq=%d sum_ok=%d d_err=%.3e\n", q64_max_dq, q64_sum_ok, (double)q64_d_err);
+                    fails++;
+                }
+                /* Also test G512 pack (incl. all-zero 512-block test at block 3!) */
+                for (int i = 1536; i < 2048; i++) qx_in[i] = 0.0f;
+                c0 = hexagon_sim_read_pcycles();
+                q4_quantize_q8_g512_pack(qx_in, 2048u, qp_ref, qdp_ref);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_q512_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_q8_g512_pack_v81(qx_in, 2048u, qp_hvx, qdp_hvx);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_q512_hvx = c1 - c0;
+                int q512_max_dq = 0;
+                float q512_d_err = 0.0f;
+                const int8_t *bp_r = (const int8_t *)qp_ref, *bp_h = (const int8_t *)qp_hvx;
+                for (int i = 0; i < 2048; i++) {
+                    int dq = abs((int)bp_h[i] - (int)bp_r[i]);
+                    if (dq > q512_max_dq) q512_max_dq = dq;
+                }
+                for (int g = 0; g < 4; g++) {
+                    float de = fabsf(qdp_hvx[g] - qdp_ref[g]);
+                    if (de > q512_d_err) q512_d_err = de;
+                }
+                if (q512_max_dq > 1 || !(q512_d_err < 1e-6f) || qdp_hvx[3] != 0.0f) {
+                    printf("FAIL C3 Q8_G512_PACK hvx max_dq=%d d_err=%.3e\n", q512_max_dq, (double)q512_d_err);
+                    fails++;
+                }
+                printf("[AB] C3 quant_q8(K=2048): G64 ref=%llu hvx=%llu (%.1fx, dq<=%d, d_err=%.1e) | G512_pack ref=%llu hvx=%llu (%.1fx, dq<=%d, d_err=%.1e)\n",
+                       cyc_q64_ref, cyc_q64_hvx, (double)cyc_q64_ref / (double)(cyc_q64_hvx ? cyc_q64_hvx : 1u), q64_max_dq, (double)q64_d_err,
+                       cyc_q512_ref, cyc_q512_hvx, (double)cyc_q512_ref / (double)(cyc_q512_hvx ? cyc_q512_hvx : 1u), q512_max_dq, (double)q512_d_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
