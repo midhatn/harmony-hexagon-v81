@@ -1276,10 +1276,18 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
         const float *t2 = (t >= 1u) ? (j->qkv + (size_t)(t - 1u) * 8192u) : (j->chist + (size_t)(t + 2u) * 8192u);
         const float *t3 = j->qkv + (size_t)t * 8192u;
         float *ht       = j->h   + (size_t)t * 8192u;
-        for (uint32_t c = c0; c < c1; c++) {
-            const float *wc = j->cw + (size_t)c * 4u;
-            float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
-            ht[c] = dn_silu(sum);
+        const uint32_t n_ch = c1 - c0;
+        if (n_ch >= 64u && (n_ch & 63u) == 0u &&
+            (((uintptr_t)(ht + c0) | (uintptr_t)(t0 + c0) | (uintptr_t)(t1 + c0) |
+              (uintptr_t)(t2 + c0) | (uintptr_t)(t3 + c0)) & 127u) == 0u) {
+            q4_hvx_conv1d4_silu_f32_v81(ht + c0, t0 + c0, t1 + c0, t2 + c0, t3 + c0,
+                                        j->cw + (size_t)c0 * 4u, n_ch);
+        } else {
+            for (uint32_t c = c0; c < c1; c++) {
+                const float *wc = j->cw + (size_t)c * 4u;
+                float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
+                ht[c] = dn_silu(sum);
+            }
         }
         /* Arm 10: Fuse L2 norm on q[0:2048] and k[2048:4096] while hot in L1D! */
         if (j->do_l2_norm && c0 < 4096u) {
@@ -1312,8 +1320,13 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
         for (uint32_t vh = h0; vh < h1; vh++) {
             float *oh       = j->o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
             const float *zh = j->z     + (size_t)t * 4096u + (size_t)vh * 128u;
-            q4_rms_norm_f32(oh, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
-            for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            if (!j->use_ref &&
+                (((uintptr_t)oh | (uintptr_t)zh | (uintptr_t)j->ssm_nw) & 127u) == 0u) {
+                q4_hvx_gdn_gnorm_sig_128_v81(oh, zh, j->ssm_nw, j->eps, j->np1);
+            } else {
+                q4_rms_norm_f32(oh, oh, j->ssm_nw, 128u, j->eps, j->np1, j->use_ref);
+                for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+            }
         }
     }
 }
@@ -1505,6 +1518,13 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const float *t2 = (t >= 1u) ? (qkv + (size_t)(t - 1u) * 8192u) : (chist + (size_t)(t + 2u) * 8192u);
             const float *t3 = qkv + (size_t)t * 8192u;
             float *ht = h + (size_t)t * 8192u;
+#ifdef __hexagon__
+            if (!use_ref && cw &&
+                (((uintptr_t)ht | (uintptr_t)t0 | (uintptr_t)t1 |
+                  (uintptr_t)t2 | (uintptr_t)t3) & 127u) == 0u) {
+                q4_hvx_conv1d4_silu_f32_v81(ht, t0, t1, t2, t3, cw, 8192u);
+            } else
+#endif
             for (uint32_t c = 0u; c < 8192u; c++) {
                 const float *wc = cw + (size_t)c * 4u;
                 float sum = wc[0] * t0[c] + wc[1] * t1[c] + wc[2] * t2[c] + wc[3] * t3[c];
@@ -1750,8 +1770,15 @@ int q4_deltanet_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             for (uint32_t vh = 0u; vh < 32u; vh++) {
                 float *oh = o_buf + (size_t)t * 4096u + (size_t)vh * 128u;
                 const float *zh = z + (size_t)t * 4096u + (size_t)vh * 128u;
-                q4_rms_norm_f32(oh, oh, ssm_nw, 128u, eps, np1, use_ref);
-                for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+#ifdef __hexagon__
+                if (!use_ref && (((uintptr_t)oh | (uintptr_t)zh) & 127u) == 0u) {
+                    q4_hvx_gdn_gnorm_sig_128_v81(oh, zh, ssm_nw, eps, np1);
+                } else
+#endif
+                {
+                    q4_rms_norm_f32(oh, oh, ssm_nw, 128u, eps, np1, use_ref);
+                    for (uint32_t d = 0u; d < 128u; d++) oh[d] *= dn_sigmoid(zh[d]);
+                }
             }
         }
     }
