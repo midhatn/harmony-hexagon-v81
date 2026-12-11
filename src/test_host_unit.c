@@ -2957,6 +2957,37 @@ static void test_v3_fnti8_tri_engine(void) {
             CHECK(gpu_ok && !q4_tier2_gpu_supports_desc(&ed_bad, hi) && !q4_tier2_gpu_supports_desc(&eds[0], 32u),
                   "#250 tier2_gpu_cl accepts heterogeneous V35_zipf_12g (k=4, k=8, Q8_G64=40) & rejects invalid");
 
+            /* GPU/T2: big.LITTLE fast-core selector & OpenCL DP4A/LDS/FWHT bitmask checks */
+            {
+                const uint32_t sm_het[8]  = { 600u, 600u, 600u, 647u, 647u, 647u, 1024u, 1024u };
+                const uint32_t sm_840[8]  = { 760u, 760u, 760u, 760u, 760u, 760u, 1024u, 1024u };
+                const uint32_t sm_hom[4]  = { 1024u, 1024u, 1024u, 1024u };
+                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_het, 8u) == 0xC0ULL,
+                      "tier2_gpu_cl fast-core selector isolates prime cluster on big.LITTLE (600/647/1024)");
+                CHECK(q4_tier2_gpu_select_fast_cores_mask(sm_840, 8u) == 0ULL &&
+                      q4_tier2_gpu_select_fast_cores_mask(sm_hom, 4u) == 0ULL,
+                      "tier2_gpu_cl fast-core selector leaves balanced/homogeneous clusters untouched");
+                /* Verify division-free power-of-2 FWHT butterfly index identity for bs=32,64,128 */
+                bool fwht_idx_ok = true;
+                for (uint32_t bs = 32u; bs <= 128u; bs <<= 1) {
+                    uint32_t half_bs = bs >> 1;
+                    for (uint32_t h = 1u; h < bs; h <<= 1) {
+                        uint32_t mask = h - 1u;
+                        for (uint32_t k = 0u; k < half_bs; k++) {
+                            if (((k & ~mask) << 1) != (k / h) * (h << 1) || (k & mask) != (k % h)) {
+                                fwht_idx_ok = false;
+                            }
+                        }
+                    }
+                }
+                const char *cl_src = q4_tier2_gpu_kernel_source();
+                CHECK(fwht_idx_ok && cl_src != NULL &&
+                      strstr(cl_src, "dot_acc_sat_4x8packed_ss_int") != NULL &&
+                      strstr(cl_src, "dot_acc_sat_4x8packed_us_int") != NULL &&
+                      strstr(cl_src, "__local uint  lx_u32[512]") != NULL,
+                      "tier2_gpu_cl DP4A + LDS activation cache + division-free FWHT invariants");
+            }
+
             float rwh[6] = { 0.45f, 0.35f, 0.20f, 0.30f, 0.40f, 0.30f };
             q4_tier2_job_t jobs[3] = {
                 { &eds[0], b0, 0u, 0x3u, 5u,   3u },
