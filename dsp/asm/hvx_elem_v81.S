@@ -22,24 +22,22 @@ q4_hvx_sum_sq_f32_v81:
     if (!p0) r0 = #0
 }
 {
-    v4 = vmem(r0++#1)
-    r2 = add(r2, #-1)
+    p0 = cmp.eq(r2, #1)
+    if (p0.new) jump:nt .Lssq_one
+    r3 = add(r2, #-2)
 }
 {
-    p0 = cmp.gtu(r2, #0)
-    if (!p0.new) jump:nt .Lssq_tail
+    p1 = cmp.eq(r2, #2)
+    if (p1.new) jump:nt .Lssq_two
+}
+    /* n_vecs >= 3: software-pipelined 1-packet loop0 with 0 branches after first .qf32! */
+{
+    v4 = vmem(r0++#1)
 }
 {
     v5.qf32 = vmpy(v4.sf, v4.sf)
     v4 = vmem(r0++#1)
-    r2 = add(r2, #-1)
-}
-{
-    p0 = cmp.gtu(r2, #0)
-    if (!p0.new) jump:nt .Lssq_tail2
-}
-{
-    loop0(.Lssq_loop, r2)
+    loop0(.Lssq_loop, r3)
 }
     .falign
 .Lssq_loop:
@@ -48,16 +46,38 @@ q4_hvx_sum_sq_f32_v81:
     v5.qf32 = vmpy(v4.sf, v4.sf)
     v4 = vmem(r0++#1)
 }:endloop0
-.Lssq_tail2:
 {
     v0.qf32 = vadd(v0.qf32, v5.qf32)
-}
-.Lssq_tail:
-{
     v5.qf32 = vmpy(v4.sf, v4.sf)
 }
 {
     v0.qf32 = vadd(v0.qf32, v5.qf32)
+    jump .Lssq_reduce
+}
+.Lssq_two:
+{
+    v4 = vmem(r0++#1)
+}
+{
+    v5 = vmem(r0++#1)
+    v0.qf32 = vmpy(v4.sf, v4.sf)
+}
+{
+    v5.qf32 = vmpy(v5.sf, v5.sf)
+}
+{
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+    jump .Lssq_reduce
+}
+.Lssq_one:
+{
+    v4 = vmem(r0++#1)
+}
+{
+    v0.qf32 = vmpy(v4.sf, v4.sf)
+}
+.Lssq_reduce:
+{
     r6 = #64
 }
     /* NG-ISA-11: convert qf32 -> sf BEFORE horizontal vror tree (avoids 0x400000e9 -> 0x76800001!). */
@@ -1779,3 +1799,323 @@ q4_hvx_gdn_rank8_update_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_rank8_update_f32_v81, .-q4_hvx_gdn_rank8_update_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Shared macro for exact 24-bit HVX sum_sq reduction + 3-step NR
+ * rsqrt(v0 * inv_d + eps) -> v10 (all 32 lanes). 0 libm sqrtf(), 0 vextract!
+ * Inputs: v0.qf32 = partial sum_sq, r4 = inv_d (f32), r5 = eps (f32).
+ * Clobbers: v0, v1, v2, v6..v11, r8..r12. Output: v10 = inv_rms (sf, 32 lanes).
+ * ========================================================================= */
+.macro HVX_REDUCE_RSQRT_V10
+{
+    v0.sf = v0.qf32
+    r8 = #64
+    r9 = #32
+    r10 = #16
+}
+{
+    v1 = vror(v0, r8)
+    r11 = #8
+    r12 = #4
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v1 = vror(v0, r9)
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v1 = vror(v0, r10)
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v1 = vror(v0, r11)
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v1 = vror(v0, r12)
+}
+{
+    v0.qf32 = vadd(v0.sf, v1.sf)
+    v2 = vsplat(r4)                    /* inv_d */
+    v6 = vsplat(r5)                    /* eps */
+}
+{
+    v0.sf = v0.qf32
+    r8 = ##0x5F3759DF                  /* rsqrt seed */
+}
+{
+    v0.qf32 = vmpy(v0.sf, v2.sf)       /* ss * inv_d */
+    r9 = ##0x3FC00000                  /* 1.5f */
+}
+{
+    v0.qf32 = vadd(v0.qf32, v6.sf)     /* y = ss * inv_d + eps */
+    v7 = vsplat(r8)                    /* 0x5F3759DF */
+    r10 = ##0x3F000000                 /* 0.5f */
+}
+{
+    v0.sf = v0.qf32
+    v8 = vsplat(r9)                    /* 1.5f */
+    v9 = vsplat(r10)                   /* 0.5f */
+    r11 = #1
+}
+    /* 3x NR in native .qf32: r = r * (1.5 - half_y * r * r) -> 24-bit IEEE exact in 15 pkts! */
+{
+    v11.qf32 = vmpy(v0.sf, v9.sf)      /* half_y = 0.5 * y (stays qf32!) */
+    v10.uw = vlsr(v0.uw, r11)          /* y >> 1 */
+}
+{
+    v10.w = vsub(v7.w, v10.w)          /* r0 = 0x5F3759DF - (y >> 1) (sf) */
+}
+    /* Iter 1: r0 is sf -> produce r1 in qf32 */
+{
+    v1.qf32 = vmpy(v10.sf, v10.sf)     /* r0^2 */
+}
+{
+    v1.qf32 = vmpy(v11.qf32, v1.qf32)  /* half_y * r0^2 */
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    v1.qf32 = vsub(v8.sf, v1.sf)       /* 1.5 - half_y * r0^2 */
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v1.sf)     /* r1 (qf32) */
+}
+    /* Iter 2 & 3: r stays in qf32 -> 4 packets per NR step! */
+    .rept 2
+{
+    v1.qf32 = vmpy(v10.qf32, v10.qf32) /* r^2 */
+}
+{
+    v1.qf32 = vmpy(v11.qf32, v1.qf32)  /* half_y * r^2 */
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    v1.qf32 = vsub(v8.sf, v1.sf)       /* 1.5 - half_y * r^2 */
+}
+{
+    v10.qf32 = vmpy(v10.qf32, v1.qf32) /* r_next (qf32) */
+}
+    .endr
+{
+    v10.sf = v10.qf32                  /* inv_rms (sf, all 32 lanes) */
+}
+.endm
+
+/* =========================================================================
+ * ROADMAP C3: Fused zero-spill bare-metal HVX RMSNorm (direct weight w)!
+ *   void q4_hvx_rmsnorm_f32_v81(float *out, const float *x, const float *w,
+ *                               uint32_t d, float inv_d, float eps)
+ *   Pass 1: 1 pkt/vec (.cur pipelined sum_sq) + 15-pkt qf32 NR rsqrt + Pass 2: 3 pkts/vec!
+ *   0 B frame, 0 spills, 0 calls, 0 libm sqrtf(), 0 vextract, --strict-qf32-phi clean!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_rmsnorm_f32_v81
+    .type  q4_hvx_rmsnorm_f32_v81, @function
+q4_hvx_rmsnorm_f32_v81:
+{
+    r7 = lsr(r3, #5)                   /* n_vecs = d / 32 */
+    r6 = r1                            /* Pass 1 read cursor */
+    v0 = vxor(v0, v0)
+    v5 = vxor(v5, v5)
+}
+{
+    loop0(.Lrms_ssq_loop, r7)
+}
+    .falign
+.Lrms_ssq_loop:
+{
+    v4.cur = vmem(r6++#1)
+    v5.qf32 = vmpy(v4.sf, v4.sf)
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}:endloop0
+{
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}
+    HVX_REDUCE_RSQRT_V10
+    /* Software-pipelined 3 packets/vec Pass 2 (vs old 4 pkts/vec + libm sqrtf()!) */
+{
+    v4.cur = vmem(r1++#1)
+    v6.qf32 = vmpy(v4.sf, v10.sf)
+    r7 = add(r7, #-1)
+}
+{
+    v5 = vmem(r2++#1)
+    v6.sf = v6.qf32
+}
+{
+    v7.qf32 = vmpy(v6.sf, v5.sf)
+    loop0(.Lrms_scl_loop, r7)
+}
+    .falign
+.Lrms_scl_loop:
+{
+    v4.cur = vmem(r1++#1)
+    v6.qf32 = vmpy(v4.sf, v10.sf)
+    v8.sf = v7.qf32
+}
+{
+    v5 = vmem(r2++#1)
+    v6.sf = v6.qf32
+    vmem(r0++#1) = v8
+}
+{
+    v7.qf32 = vmpy(v6.sf, v5.sf)
+}:endloop0
+{
+    v8.sf = v7.qf32
+    vmem(r0++#1) = v8.new
+}
+{
+    jumpr r31
+}
+    .size q4_hvx_rmsnorm_f32_v81, .-q4_hvx_rmsnorm_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Fused zero-spill bare-metal HVX RMSNorm (plus_one: 1.0f + w)!
+ *   void q4_hvx_rmsnorm_p1_f32_v81(float *out, const float *x, const float *w,
+ *                                  uint32_t d, float inv_d, float eps)
+ *   Pass 1: 1 pkt/vec + 15-pkt qf32 NR rsqrt + Pass 2: 3 pkts/vec (native qf32*qf32)!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_rmsnorm_p1_f32_v81
+    .type  q4_hvx_rmsnorm_p1_f32_v81, @function
+q4_hvx_rmsnorm_p1_f32_v81:
+{
+    r7 = lsr(r3, #5)
+    r6 = r1
+    v0 = vxor(v0, v0)
+    v5 = vxor(v5, v5)
+}
+{
+    loop0(.Lrmsp1_ssq_loop, r7)
+}
+    .falign
+.Lrmsp1_ssq_loop:
+{
+    v4.cur = vmem(r6++#1)
+    v5.qf32 = vmpy(v4.sf, v4.sf)
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}:endloop0
+{
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}
+    HVX_REDUCE_RSQRT_V10
+{
+    r8 = ##0x3F800000                  /* 1.0f */
+    r7 = add(r7, #-1)
+}
+{
+    v12 = vsplat(r8)
+}
+{
+    v4.cur = vmem(r1++#1)
+    v6.qf32 = vmpy(v4.sf, v10.sf)      /* x * inv_rms (stays qf32!) */
+}
+{
+    v5.cur = vmem(r2++#1)
+    v9.qf32 = vadd(v5.sf, v12.sf)      /* 1.0f + w (stays qf32!) */
+}
+{
+    v7.qf32 = vmpy(v6.qf32, v9.qf32)
+    loop0(.Lrmsp1_scl_loop, r7)
+}
+    .falign
+.Lrmsp1_scl_loop:
+{
+    v4.cur = vmem(r1++#1)
+    v6.qf32 = vmpy(v4.sf, v10.sf)
+    v8.sf = v7.qf32
+}
+{
+    v5.cur = vmem(r2++#1)
+    v9.qf32 = vadd(v5.sf, v12.sf)
+    vmem(r0++#1) = v8
+}
+{
+    v7.qf32 = vmpy(v6.qf32, v9.qf32)
+}:endloop0
+{
+    v8.sf = v7.qf32
+    vmem(r0++#1) = v8.new
+}
+{
+    jumpr r31
+}
+    .size q4_hvx_rmsnorm_p1_f32_v81, .-q4_hvx_rmsnorm_p1_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Fused zero-spill bare-metal HVX L2-Norm / weightless RMSNorm!
+ *   void q4_hvx_l2_norm_f32_v81(float *out, const float *x, uint32_t d,
+ *                               float inv_d, float eps)
+ *   Pass 1: 1 pkt/vec + 15-pkt qf32 NR rsqrt + Pass 2: 2 pkts/vec!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_l2_norm_f32_v81
+    .type  q4_hvx_l2_norm_f32_v81, @function
+q4_hvx_l2_norm_f32_v81:
+{
+    r7 = lsr(r2, #5)
+    r6 = r1
+    r5 = r4                            /* eps */
+    r4 = r3                            /* inv_d */
+}
+{
+    v0 = vxor(v0, v0)
+    v5 = vxor(v5, v5)
+    loop0(.Ll2_ssq_loop, r7)
+}
+    .falign
+.Ll2_ssq_loop:
+{
+    v4.cur = vmem(r6++#1)
+    v5.qf32 = vmpy(v4.sf, v4.sf)
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}:endloop0
+{
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}
+    HVX_REDUCE_RSQRT_V10
+{
+    loop0(.Ll2_scl_loop, r7)
+}
+    .falign
+.Ll2_scl_loop:
+{
+    v4.cur = vmem(r1++#1)
+    v6.qf32 = vmpy(v4.sf, v10.sf)
+}
+{
+    v6.sf = v6.qf32
+    vmem(r0++#1) = v6.new
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_l2_norm_f32_v81, .-q4_hvx_l2_norm_f32_v81

@@ -1078,6 +1078,81 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Fused zero-spill bare-metal HVX RMSNorm (direct & p1) + L2-Norm A/B! */
+            {
+                extern void q4_hvx_rmsnorm_f32_v81(float *, const float *, const float *, uint32_t, float, float);
+                extern void q4_hvx_rmsnorm_p1_f32_v81(float *, const float *, const float *, uint32_t, float, float);
+                extern void q4_hvx_l2_norm_f32_v81(float *, const float *, uint32_t, float, float);
+                static float rn_x[2048]  __attribute__((aligned(128)));
+                static float rn_w[2048]  __attribute__((aligned(128)));
+                static float rn_r[2048]  __attribute__((aligned(128)));
+                static float rn_h[2048]  __attribute__((aligned(128)));
+                uint32_t rs = 0x31C30001u;
+                for (int i = 0; i < 2048; i++) {
+                    rs = rs * 1664525u + 1013904223u; rn_x[i] = ((float)(int16_t)(rs >> 16)) * 0.0005f;
+                    rs = rs * 1664525u + 1013904223u; rn_w[i] = ((float)(int16_t)(rs >> 16)) * 0.0002f;
+                }
+                const float eps = 1e-6f;
+                /* Compare old 2-call (sum_sq + sqrtf + rmsnorm_scale_p1) vs new fused q4_hvx_rmsnorm_p1_f32_v81 at d=256 (QSA Q/K) and d=2048 (trunk)! */
+                c0 = hexagon_sim_read_pcycles();
+                for (int it = 0; it < 16; it++) {
+                    float ss = q4_hvx_sum_sq_f32_v81(rn_x, 256u);
+                    float ir = 1.0f / sqrtf(ss * (1.0f / 256.0f) + eps);
+                    q4_hvx_rmsnorm_scale_p1_f32_v81(rn_r, rn_x, rn_w, ir, 256u);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rn256_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                for (int it = 0; it < 16; it++) {
+                    q4_hvx_rmsnorm_p1_f32_v81(rn_h, rn_x, rn_w, 256u, 1.0f / 256.0f, eps);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rn256_new = c1 - c0;
+                float err_p1 = 0.0f;
+                for (int i = 0; i < 256; i++) { float e = fabsf(rn_h[i] - rn_r[i]); if (e > err_p1) err_p1 = e; }
+                /* Also test direct d=2048 & L2 d=128 (out != x) */
+                c0 = hexagon_sim_read_pcycles();
+                {
+                    float ss = q4_hvx_sum_sq_f32_v81(rn_x, 2048u);
+                    float ir = 1.0f / sqrtf(ss * (1.0f / 2048.0f) + eps);
+                    q4_hvx_rmsnorm_scale_f32_v81(rn_r, rn_x, rn_w, ir, 2048u);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rn2048_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_rmsnorm_f32_v81(rn_h, rn_x, rn_w, 2048u, 1.0f / 2048.0f, eps);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rn2048_new = c1 - c0;
+                float err_dir = 0.0f;
+                for (int i = 0; i < 2048; i++) { float e = fabsf(rn_h[i] - rn_r[i]); if (e > err_dir) err_dir = e; }
+                /* L2 d=128 out != x */
+                c0 = hexagon_sim_read_pcycles();
+                for (int it = 0; it < 16; it++) {
+                    float ss = q4_hvx_sum_sq_f32_v81(rn_x, 128u);
+                    float ir = 1.0f / sqrtf(ss + eps);
+                    memcpy(rn_r, rn_x, 128u * sizeof(float));
+                    q4_hvx_vec_scale_f32_v81(rn_r, ir, 128u);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_l2_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                for (int it = 0; it < 16; it++) {
+                    q4_hvx_l2_norm_f32_v81(rn_h, rn_x, 128u, 1.0f, eps);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_l2_new = c1 - c0;
+                float err_l2 = 0.0f;
+                for (int i = 0; i < 128; i++) { float e = fabsf(rn_h[i] - rn_r[i]); if (e > err_l2) err_l2 = e; }
+                if (!(err_p1 < 2e-6f) || !(err_dir < 2e-6f) || !(err_l2 < 1e-6f)) {
+                    printf("FAIL C3 fused norms p1=%.3e dir=%.3e l2=%.3e\n", (double)err_p1, (double)err_dir, (double)err_l2);
+                    fails++;
+                }
+                printf("[AB] C3 rmsnorm_p1(256x16): old=%llu new=%llu (%.2fx, err=%.1e) | dir(2048): old=%llu new=%llu (%.2fx, err=%.1e) | l2(128x16): old=%llu new=%llu (%.2fx, err=%.1e)\n",
+                       cyc_rn256_old, cyc_rn256_new, (double)cyc_rn256_old / (double)(cyc_rn256_new ? cyc_rn256_new : 1u), (double)err_p1,
+                       cyc_rn2048_old, cyc_rn2048_new, (double)cyc_rn2048_old / (double)(cyc_rn2048_new ? cyc_rn2048_new : 1u), (double)err_dir,
+                       cyc_l2_old, cyc_l2_new, (double)cyc_l2_old / (double)(cyc_l2_new ? cyc_l2_new : 1u), (double)err_l2);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

@@ -188,6 +188,23 @@ int  q4_session_abort_requested(const q4_dsp_session_t *sess) { (void)sess; retu
 void q4_rms_norm_f32(float *out, const float *x, const float *w, uint32_t d,
                      float eps, int plus_one, int use_ref) {
     if (!out || !x || d == 0u) return;
+#ifdef __hexagon__
+    if (!use_ref && d >= 64u && (d & 31u) == 0u &&
+        ((uintptr_t)out & 127u) == 0u && ((uintptr_t)x & 127u) == 0u) {
+        const float inv_d = 1.0f / (float)d;
+        if (w && ((uintptr_t)w & 127u) == 0u) {
+            if (plus_one) {
+                q4_hvx_rmsnorm_p1_f32_v81(out, x, w, d, inv_d, eps);
+            } else {
+                q4_hvx_rmsnorm_f32_v81(out, x, w, d, inv_d, eps);
+            }
+            return;
+        } else if (!w) {
+            q4_hvx_l2_norm_f32_v81(out, x, d, inv_d, eps);
+            return;
+        }
+    }
+#endif
     float ss = 0.0f;
 #ifdef __hexagon__
     if (!use_ref && (d & 31u) == 0u && ((uintptr_t)x & 127u) == 0u) {
@@ -200,18 +217,6 @@ void q4_rms_norm_f32(float *out, const float *x, const float *w, uint32_t d,
         }
     }
     float inv_rms = 1.0f / sqrtf(ss / (float)d + eps);
-#ifdef __hexagon__
-    if (!use_ref && w && (d & 31u) == 0u &&
-        ((uintptr_t)out & 127u) == 0u && ((uintptr_t)x & 127u) == 0u &&
-        ((uintptr_t)w & 127u) == 0u) {
-        if (plus_one) {
-            q4_hvx_rmsnorm_scale_p1_f32_v81(out, x, w, inv_rms, d);
-        } else {
-            q4_hvx_rmsnorm_scale_f32_v81(out, x, w, inv_rms, d);
-        }
-        return;
-    }
-#endif
     (void)use_ref;
     if (w) {
         if (plus_one) {
@@ -238,10 +243,7 @@ void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps) {
 #ifdef __hexagon__
     if (d >= 32u && (d & 31u) == 0u &&
         ((uintptr_t)x & 127u) == 0u && ((uintptr_t)out & 127u) == 0u) {
-        float ss = q4_hvx_sum_sq_f32_v81(x, d);
-        float inv = 1.0f / sqrtf(ss + eps);
-        if (out != x) memcpy(out, x, (size_t)d * sizeof(float));
-        q4_hvx_vec_scale_f32_v81(out, inv, d);
+        q4_hvx_l2_norm_f32_v81(out, x, d, 1.0f, eps);
         return;
     }
 #endif
