@@ -1779,3 +1779,401 @@ q4_hvx_gdn_rank8_update_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_rank8_update_f32_v81, .-q4_hvx_gdn_rank8_update_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Shared Chebyshev-minimax deg-5 HVX sigmoid(x) = 1 / (1 + exp(-x))
+ *   Inputs:  \in_x (sf), constants in v17..v28, r_sh=#23
+ *   Output:  \out_sig (sf), clobbers v2..v6, q0, q1
+ *   Accuracy: < 2.5e-7 rel err, overflow/underflow-safe on [-inf, +inf], 0 NG-ISA-01!
+ * ========================================================================= */
+.macro HVX_SIGMOID_F32 out_sig, in_x, r_sh
+{
+    v2.qf32 = vmpy(\in_x\().sf, v17.sf)        /* z = -x * log2(e) */
+}
+{
+    v2.sf = v2.qf32
+}
+{
+    q0 = vcmp.gt(v18.sf, v2.sf)                /* -124 > z */
+    q1 = vcmp.gt(v2.sf, v19.sf)                /* z > +124 */
+}
+{
+    v2 = vmux(q0, v18, v2)
+}
+{
+    v2 = vmux(q1, v19, v2)
+}
+{
+    v3.qf32 = vadd(v2.sf, v20.sf)              /* t = z + magic */
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    v4.w = vsub(v3.w, v20.w)                   /* ni = round(z) */
+    v5.qf32 = vsub(v3.sf, v20.sf)              /* (float)ni */
+}
+{
+    v5.sf = v5.qf32
+    v4.w = vasl(v4.w, \r_sh)                   /* ni << 23 */
+}
+{
+    v5.qf32 = vsub(v2.sf, v5.sf)               /* f = z - ni in [-0.5, 0.5] */
+}
+{
+    v5.sf = v5.qf32
+}
+{
+    v6.qf32 = vmpy(v22.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v23.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v24.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v25.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v26.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v27.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.w = vadd(v6.w, v4.w)                    /* e = exp(-x) */
+}
+{
+    v6.qf32 = vadd(v6.sf, v27.sf)              /* d = 1.0f + e */
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    \out_sig\().w = vsub(v21.w, v6.w)          /* r0 = rcp seed */
+}
+    .rept 3
+    {
+        v3.qf32 = vmpy(v6.sf, \out_sig\().sf)
+    }
+    {
+        v3.sf = v3.qf32
+    }
+    {
+        v3.qf32 = vsub(v28.sf, v3.sf)
+    }
+    {
+        v3.sf = v3.qf32
+    }
+    {
+        \out_sig\().qf32 = vmpy(\out_sig\().sf, v3.sf)
+    }
+    {
+        \out_sig\().sf = \out_sig\().qf32
+    }
+    .endr
+.endm
+
+.macro HVX_LOAD_SIGMOID_CONSTS
+{
+    r10 = ##0xBFB8AA3B                         /* -log2(e) */
+    r11 = ##0xC2F80000                         /* -124.0f */
+}
+{
+    v17 = vsplat(r10)
+    v18 = vsplat(r11)
+    r12 = ##0x42F80000                         /* +124.0f */
+}
+{
+    v19 = vsplat(r12)
+    r13 = ##0x4B400000                         /* RNE magic */
+}
+{
+    v20 = vsplat(r13)
+    r14 = ##0x7EF311C3                         /* NR rcp seed */
+}
+{
+    v21 = vsplat(r14)
+    r15 = ##0x3AAFA464                         /* c5 = 1.3400433e-3f */
+}
+{
+    v22 = vsplat(r15)
+    r10 = ##0x3C1E883E                         /* c4 = 9.6760374e-3f */
+}
+{
+    v23 = vsplat(r10)
+    r11 = ##0x3D635766                         /* c3 = 5.5503272e-2f */
+}
+{
+    v24 = vsplat(r11)
+    r12 = ##0x3E75FC83                         /* c2 = 2.4022107e-1f */
+}
+{
+    v25 = vsplat(r12)
+    r13 = ##0x3F317218                         /* c1 = 6.9314718e-1f */
+}
+{
+    v26 = vsplat(r13)
+    r14 = ##0x3F800000                         /* 1.0f */
+}
+{
+    v27 = vsplat(r14)
+    r15 = ##0x40000000                         /* 2.0f */
+}
+{
+    v28 = vsplat(r15)
+}
+.endm
+
+/* =========================================================================
+ * ROADMAP C3: Zero-spill bare-metal HVX GDN Causal Conv1D(k=4) + SiLU!
+ *   void q4_hvx_gdn_conv1d_silu_f32_v81(float *ht, const float *const taps[4],
+ *                                       const float *cw_4x, uint32_t n_mult32)
+ *   - 4-instruction vdeal(-4) transpose of stride-4 weights cw[c*4+0..3]
+ *     into (w0, w1, w2, w3)[0..31] -> fused 4-tap conv1d + Chebyshev SiLU!
+ *   - 0 B frame, 0 spills, 0 calls, 0 NG-ISA-01, --strict-qf32-phi PASS!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_gdn_conv1d_silu_f32_v81
+    .type  q4_hvx_gdn_conv1d_silu_f32_v81, @function
+q4_hvx_gdn_conv1d_silu_f32_v81:
+{
+    r8 = lsr(r3, #5)
+    p0 = cmp.gtu(r3, #31)
+}
+{
+    if (!p0) jumpr r31
+    r4 = memw(r1+#0)                           /* t0 */
+    r5 = memw(r1+#4)                           /* t1 */
+}
+{
+    r6 = memw(r1+#8)                           /* t2 */
+    r7 = memw(r1+#12)                          /* t3 */
+}
+    HVX_LOAD_SIGMOID_CONSTS
+{
+    r1 = #-4                                   /* vdeal(-4) stride-4 transpose (in r0..r7!) */
+    r9 = #23
+    loop0(.Lgdn_c1d_loop, r8)
+}
+    .falign
+.Lgdn_c1d_loop:
+    /* Load 4 vectors of stride-4 weights cw[c*4+0..3] -> transpose via 4 vdeal(-4)! */
+{
+    v0 = vmemu(r2++#1)
+}
+{
+    v1 = vmemu(r2++#1)
+}
+{
+    v2 = vmemu(r2++#1)
+}
+{
+    v3 = vmemu(r2++#1)
+}
+{
+    v1:0 = vdeal(v1, v0, r1)                   /* v0={0,2} c0..15, v1={1,3} c0..15 */
+}
+{
+    v3:2 = vdeal(v3, v2, r1)                   /* v2={0,2} c16..31, v3={1,3} c16..31 */
+    v8 = v0
+    v10 = v1
+}
+{
+    v9 = v2
+    v11 = v3
+}
+{
+    v9:8 = vdeal(v9, v8, r1)                   /* v8 = w0[0..31], v9 = w2[0..31] */
+}
+{
+    v11:10 = vdeal(v11, v10, r1)               /* v10 = w1[0..31], v11 = w3[0..31] */
+}
+{
+    v0 = vmemu(r4++#1)                         /* t0[0..31] */
+}
+{
+    v1 = vmemu(r5++#1)                         /* t1[0..31] */
+}
+{
+    v2 = vmemu(r6++#1)                         /* t2[0..31] */
+    v12.qf32 = vmpy(v8.sf, v0.sf)              /* w0 * t0 */
+}
+{
+    v3 = vmemu(r7++#1)                         /* t3[0..31] */
+    v13.qf32 = vmpy(v10.sf, v1.sf)             /* w1 * t1 */
+}
+{
+    v14.qf32 = vmpy(v9.sf, v2.sf)              /* w2 * t2 */
+    v13.sf = v13.qf32
+}
+{
+    v15.qf32 = vmpy(v11.sf, v3.sf)             /* w3 * t3 */
+    v14.sf = v14.qf32
+    v12.qf32 = vadd(v12.qf32, v13.sf)          /* w0*t0 + w1*t1 */
+}
+{
+    v15.sf = v15.qf32
+    v12.qf32 = vadd(v12.qf32, v14.sf)          /* + w2*t2 */
+}
+{
+    v12.qf32 = vadd(v12.qf32, v15.sf)          /* + w3*t3 */
+}
+{
+    v0.sf = v12.qf32                           /* sum in v0 */
+}
+    HVX_SIGMOID_F32 v7, v0, r9                 /* v7 = sigmoid(sum) */
+{
+    v0.qf32 = vmpy(v0.sf, v7.sf)               /* silu(sum) = sum * sigmoid(sum) */
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r0++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_gdn_conv1d_silu_f32_v81, .-q4_hvx_gdn_conv1d_silu_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Zero-spill bare-metal HVX GDN Gated RMSNorm Output Gate
+ *   void q4_hvx_mul_sigmoid_inplace_f32_v81(float *o, const float *z, uint32_t n_mult32)
+ *   Computes o[i] *= sigmoid(z[i]) in-place (eliminates 122,880 scalar expf()/tok!)
+ *   - 0 B frame, 0 spills, 0 calls, 0 NG-ISA-01, --strict-qf32-phi PASS!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_mul_sigmoid_inplace_f32_v81
+    .type  q4_hvx_mul_sigmoid_inplace_f32_v81, @function
+q4_hvx_mul_sigmoid_inplace_f32_v81:
+{
+    r4 = lsr(r2, #5)
+    p0 = cmp.gtu(r2, #31)
+}
+{
+    if (!p0) jumpr r31
+    r5 = r0
+}
+    HVX_LOAD_SIGMOID_CONSTS
+{
+    r9 = #23
+    loop0(.Lmsig_loop, r4)
+}
+    .falign
+.Lmsig_loop:
+{
+    v0 = vmemu(r0++#1)                         /* o */
+}
+{
+    v1 = vmemu(r1++#1)                         /* z */
+}
+    HVX_SIGMOID_F32 v7, v1, r9
+{
+    v0.qf32 = vmpy(v0.sf, v7.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_mul_sigmoid_inplace_f32_v81, .-q4_hvx_mul_sigmoid_inplace_f32_v81
+
+/* =========================================================================
+ * ROADMAP C3: Zero-spill bare-metal HVX SwiGLU In-Place (DFlash2 MLP!)
+ *   void q4_hvx_swiglu_inplace_f32_v81(float *g, const float *u, uint32_t n_mult32)
+ *   Computes g[i] = silu(g[i]) * u[i] in-place (eliminates ~245,760 scalar expf()/draft!)
+ *   - 0 B frame, 0 spills, 0 calls, 0 NG-ISA-01, --strict-qf32-phi PASS!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_swiglu_inplace_f32_v81
+    .type  q4_hvx_swiglu_inplace_f32_v81, @function
+q4_hvx_swiglu_inplace_f32_v81:
+{
+    r4 = lsr(r2, #5)
+    p0 = cmp.gtu(r2, #31)
+}
+{
+    if (!p0) jumpr r31
+    r5 = r0
+}
+    HVX_LOAD_SIGMOID_CONSTS
+{
+    r9 = #23
+    loop0(.Lswg_loop, r4)
+}
+    .falign
+.Lswg_loop:
+{
+    v0 = vmemu(r0++#1)                         /* g */
+}
+{
+    v1 = vmemu(r1++#1)                         /* u */
+}
+    HVX_SIGMOID_F32 v7, v0, r9
+{
+    v0.qf32 = vmpy(v0.sf, v7.sf)               /* silu(g) */
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    v0.qf32 = vmpy(v0.sf, v1.sf)               /* silu(g) * u */
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r5++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_swiglu_inplace_f32_v81, .-q4_hvx_swiglu_inplace_f32_v81

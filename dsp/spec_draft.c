@@ -490,7 +490,11 @@ static void df_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t i0 = wid * chunk;
     if (i0 >= j->n_elems) return;
     const uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
-    for (uint32_t i = i0; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
+    const uint32_t n32 = (i1 - i0) & ~31u;
+    if (n32 > 0u) {
+        q4_hvx_swiglu_inplace_f32_v81(j->mg + i0, j->mu + i0, n32);
+    }
+    for (uint32_t i = i0 + n32; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
 }
 
 typedef struct {
@@ -794,6 +798,8 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
         if (!use_r && q4_session_n_workers(ctx->sess) > 1u) {
             df_silu_job_t sj = { mg, mu, B * inter };
             q4_pool_dispatch(ctx->sess, df_silu_mul_worker, &sj);
+        } else if (!use_r && ((B * inter) & 31u) == 0u) {
+            q4_hvx_swiglu_inplace_f32_v81(mg, mu, B * inter);
         } else
 #endif
         {
