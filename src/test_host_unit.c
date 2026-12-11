@@ -973,16 +973,42 @@ static void test_tier2_hybrid_neon(void) {
             }
             CHECK(md < 1e-4, "Path-3 work-steal (N=8>6, K=3) matches row-parallel (N=1) <1e-4");
         }
+        /* Multi-token batch (M=3 odd & M=4 even, exercises ARM64 i8mm SMMLA 2x2 path on Q8/W4) */
+        if (qi == 0 || qi == 2) {
+            float xb[4 * dim], wb[4], yb[4 * dim];
+            for (uint32_t t = 0; t < 4u; t++) {
+                float sc = 1.0f + 0.15f * (float)t;
+                for (uint32_t c = 0; c < dim; c++) xb[t * dim + c] = x_in[c] * sc;
+                wb[t] = 0.75f;
+            }
+            for (uint32_t bm = 3u; bm <= 4u; bm++) {
+                memset(yb, 0, sizeof(yb));
+                q4_tier2_job_t jb_m = { &ed, ebuf, 0u, (1u << bm) - 1u, 0u, 0u };
+                q4_tier2_eval_batch(t2, xb, wb, bm, &jb_m, 1u, yb);
+                double md = 0.0;
+                for (uint32_t t = 0; t < bm; t++) {
+                    float y1[dim];
+                    memset(y1, 0, sizeof(y1));
+                    q4_tier2_job_t jb1 = { &ed, ebuf, 0u, 1u, 0u, 0u };
+                    q4_tier2_eval_batch(t2, xb + t * dim, &wb[t], 1u, &jb1, 1u, y1);
+                    for (uint32_t r = 0; r < dim; r++) {
+                        double d = fabs((double)yb[t * dim + r] - (double)y1[r]);
+                        if (d > md) md = d;
+                    }
+                }
+                CHECK(md < 1e-4, "Path-3 TILE32 multi-token batch (M=3,4) matches M=1 <1e-4");
+            }
+        }
         free(ebuf);
     }
     CHECK(all_qt_ok, "Path-3 TILE32 Q8/W6/W4/W3/W2 (bias=+7 + FWHT-64 + RS) cos >= 0.9990 vs FP32 ref");
     {
         q4_tier2_stats_t t2s;
         q4_tier2_get_stats(t2, &t2s);
-        /* 5 single-expert TILE32 evals + 1 work-steal batch of 8 W4_G64 experts = 13 experts * 3 mats = 39 */
-        CHECK(t2s.fast_tile32_calls == 39u && t2s.fast_legacy_calls == 0u &&
+        /* 5 single-expert TILE32 + 1 work-steal (8 experts) + 2 qtypes * (2 batches + 7 M=1 refs = 9) = 31 experts * 3 = 93 */
+        CHECK(t2s.fast_tile32_calls == 93u && t2s.fast_legacy_calls == 0u &&
               t2s.scalar_fallback_calls == 0u,
-              "Path-3 TILE32 dispatch audit: 39/39 fast_tile32, 0 scalar fallback (#103)");
+              "Path-3 TILE32 dispatch audit: 93/93 fast_tile32, 0 scalar fallback (#103)");
     }
 
     /* 1b. Exact FP32 NEON parity + ZERO scalar fallback across ALL 10 legacy GGML qtypes
