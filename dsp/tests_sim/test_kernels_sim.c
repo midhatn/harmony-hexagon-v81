@@ -1265,6 +1265,87 @@ done_col: ;
             c1 = hexagon_sim_read_pcycles(); cyc_s = c1 - c0;
             printf("[AB] row4_T32_Q8(256):   1row_x4=%llu (%llu/r)  4row_vdeal=%llu (%llu/r)  speedup=%.2fx\n",
                    cyc_c, cyc_c / 4, cyc_s, cyc_s / 4, (double)cyc_c / (double)(cyc_s ? cyc_s : 1));
+
+            /* C1: Lockstep K=2 & K=4 2-row TILE32 Q8/W4/W6 parity (max_abs_i32 == 0) + A/B speedup */
+            {
+                static int8_t  qx4t[4 * 2048] __attribute__((aligned(128)));
+                static int32_t d_ref[4 * 4 * 32] __attribute__((aligned(128)));
+                static int32_t d_got[4 * 4 * 32] __attribute__((aligned(128)));
+                for (int t = 0; t < 4; t++)
+                    for (int i = 0; i < 2048; i++)
+                        qx4t[t * 2048 + i] = (int8_t)((((i * 7 + t * 29 + 11) % 199) - 99));
+
+                /* --- Q8 K=2 & K=4 --- */
+                c0 = hexagon_sim_read_pcycles();
+                for (int t = 0; t < 4; t++)
+                    q4_hvx_dot_t32_q8_2048_4rows_v81(w4r, 2048u, qx4t + t * 2048, 1u, d_ref + t * 128);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long q8_k4_old = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(w4r, 2048u, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(w4r + 2 * 2048, 2048u, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long q8_k2_new = c1 - c0;
+                int32_t m_q8_k2 = 0;
+                for (int i = 0; i < 2 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_q8_k2) m_q8_k2 = d; }
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(w4r, 2048u, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(w4r + 2 * 2048, 2048u, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long q8_k4_new = c1 - c0;
+                int32_t m_q8_k4 = 0;
+                for (int i = 0; i < 4 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_q8_k4) m_q8_k4 = d; }
+
+                /* --- W4 K=2 & K=4 --- */
+                c0 = hexagon_sim_read_pcycles();
+                for (int t = 0; t < 4; t++)
+                    q4_hvx_dot_t32_w4_2048_4rows_v81(w4p, 1024u, qx4t + t * 2048, 1u, d_ref + t * 128);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w4_k4_old = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(w4p, 1024u, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(w4p + 2 * 1024, 1024u, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w4_k2_new = c1 - c0;
+                int32_t m_w4_k2 = 0;
+                for (int i = 0; i < 2 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_w4_k2) m_w4_k2 = d; }
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(w4p, 1024u, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(w4p + 2 * 1024, 1024u, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w4_k4_new = c1 - c0;
+                int32_t m_w4_k4 = 0;
+                for (int i = 0; i < 4 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_w4_k4) m_w4_k4 = d; }
+
+                /* --- W6 K=2 & K=4 --- */
+                c0 = hexagon_sim_read_pcycles();
+                for (int t = 0; t < 4; t++)
+                    q4_hvx_dot_t32_w6_2048_4rows_v81(w4p, w6h, qx4t + t * 2048, 1u, d_ref + t * 128);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w6_k4_old = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_w6_2048_2rows_k2_v81(w4p, w6h, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_w6_2048_2rows_k2_v81(w4p + 2 * 1024, w6h + 2 * 512, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w6_k2_new = c1 - c0;
+                int32_t m_w6_k2 = 0;
+                for (int i = 0; i < 2 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_w6_k2) m_w6_k2 = d; }
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_w6_2048_2rows_k4_v81(w4p, w6h, qx4t, 2048u, 1u, d_got);
+                q4_hvx_dot_t32_w6_2048_2rows_k4_v81(w4p + 2 * 1024, w6h + 2 * 512, qx4t, 2048u, 1u, d_got + 64);
+                c1 = hexagon_sim_read_pcycles(); unsigned long long w6_k4_new = c1 - c0;
+                int32_t m_w6_k4 = 0;
+                for (int i = 0; i < 4 * 128; i++) { int32_t d = abs(d_got[i] - d_ref[i]); if (d > m_w6_k4) m_w6_k4 = d; }
+
+                if (m_q8_k2 || m_q8_k4 || m_w4_k2 || m_w4_k4 || m_w6_k2 || m_w6_k4) fails++;
+                printf("[AB] C1 T32_Q8(4x2048): k4_old=%llu k2=%llu (%.2fx,m=%ld) k4=%llu (%.2fx,m=%ld)\n",
+                       q8_k4_old, q8_k2_new, (double)(q8_k4_old / 2) / (double)(q8_k2_new ? q8_k2_new : 1), (long)m_q8_k2,
+                       q8_k4_new, (double)q8_k4_old / (double)(q8_k4_new ? q8_k4_new : 1), (long)m_q8_k4);
+                printf("[AB] C1 T32_W4(4x2048): k4_old=%llu k2=%llu (%.2fx,m=%ld) k4=%llu (%.2fx,m=%ld)\n",
+                       w4_k4_old, w4_k2_new, (double)(w4_k4_old / 2) / (double)(w4_k2_new ? w4_k2_new : 1), (long)m_w4_k2,
+                       w4_k4_new, (double)w4_k4_old / (double)(w4_k4_new ? w4_k4_new : 1), (long)m_w4_k4);
+                printf("[AB] C1 T32_W6(4x2048): k4_old=%llu k2=%llu (%.2fx,m=%ld) k4=%llu (%.2fx,m=%ld)\n",
+                       w6_k4_old, w6_k2_new, (double)(w6_k4_old / 2) / (double)(w6_k2_new ? w6_k2_new : 1), (long)m_w6_k2,
+                       w6_k4_new, (double)w6_k4_old / (double)(w6_k4_new ? w6_k4_new : 1), (long)m_w6_k4);
+            }
         }
     }
 
