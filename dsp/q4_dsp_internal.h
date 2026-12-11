@@ -786,6 +786,12 @@ void     q4_hvx_gdn_kv_f32_v81(const float *S_128x128, const float *k_128, float
 void     q4_hvx_gdn_state_step_f32_v81(float *S_128x128, const float *q_128,
                                        const float *k_128, const float *delta_128,
                                        float g, float *o_out_128);
+void     q4_hvx_gdn_state_step_dual_f32_v81(float *S_128x128, const float *q_128,
+                                            const float *k_128, const float *delta_128,
+                                            float g, float *o_out_128,
+                                            const float *k_next_128, float *kv_next_128);
+float    q4_hvx_quant_f32_to_f16_scaled_v81(const float *src_f32, uint16_t *dst_f16,
+                                            uint32_t n_elems);
 void     q4_hvx_copy_64k_v81(void *dst_128b, const void *src_128b);
 void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x128_128b,
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
