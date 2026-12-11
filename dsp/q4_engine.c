@@ -178,6 +178,14 @@ q4_vtcm_arena_t *q4_session_vtcm(q4_dsp_session_t *sess) { (void)sess; return NU
 q4_dma_ctx_t    *q4_session_dma(q4_dsp_session_t *sess)  { (void)sess; return NULL; }
 int  q4_session_lock_hmx(q4_dsp_session_t *sess)         { (void)sess; return Q4_ERR_HMX_LOCK; }
 void q4_session_unlock_hmx(q4_dsp_session_t *sess)       { (void)sess; }
+int  q4_session_hmx_submit(q4_dsp_session_t *sess, q4_hmx_work_fn_t fn, void *arg) {
+    (void)sess;
+    if (!fn) return Q4_ERR_INVALID_ARG;
+    fn(arg);
+    return Q4_OK;
+}
+void q4_session_hmx_flush(q4_dsp_session_t *sess)        { (void)sess; }
+void q4_session_hmx_suspend(q4_dsp_session_t *sess)      { (void)sess; }
 int  q4_session_abort_requested(const q4_dsp_session_t *sess) { (void)sess; return 0; }
 #endif /* !__hexagon__ */
 

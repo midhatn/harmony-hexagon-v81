@@ -1078,6 +1078,69 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3 / NG-ISA-01: Bare-metal zero-spill HVX Q8_G64 quantizer A/B vs C reference! */
+            {
+                extern void q4_hvx_quant_q8_g64_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+                static float   qg_x[2048]   __attribute__((aligned(128)));
+                static int8_t  qg_qr[2048]  __attribute__((aligned(128)));
+                static int8_t  qg_qh[2048]  __attribute__((aligned(128)));
+                static float   qg_dr[32]    __attribute__((aligned(128)));
+                static float   qg_dh[32]    __attribute__((aligned(128)));
+                static int32_t qg_sr[32]    __attribute__((aligned(128)));
+                static int32_t qg_sh[32]    __attribute__((aligned(128)));
+                uint32_t qs = 0x08642026u;
+                for (int i = 0; i < 2048; i++) {
+                    qs = qs * 1664525u + 1013904223u;
+                    qg_x[i] = ((i >= 128 && i < 192) ? 0.0f : ((float)(int16_t)(qs >> 16)) * 0.0004f);
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int g = 0; g < 32; g++) {
+                    const float *xp = qg_x + g * 64;
+                    float am = 0.0f;
+                    for (int i = 0; i < 64; i++) { float a = fabsf(xp[i]); if (a > am) am = a; }
+                    float d = am / 127.0f;
+                    float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    qg_dr[g] = d;
+                    int32_t s = 0;
+                    for (int i = 0; i < 64; i++) {
+                        float v = xp[i] * inv;
+                        if (v > 127.0f) v = 127.0f;
+                        if (v < -127.0f) v = -127.0f;
+                        int32_t q = (int32_t)nearbyintf(v);
+                        qg_qr[g * 64 + i] = (int8_t)q;
+                        s += q;
+                    }
+                    qg_sr[g] = s;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qg_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_q8_g64_v81(qg_x, 2048u, qg_qh, qg_dh, qg_sh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qg_h = c1 - c0;
+                int max_dq = 0, sum_bad = 0;
+                float max_dd = 0.0f;
+                for (int i = 0; i < 2048; i++) {
+                    int dq = (int)qg_qh[i] - (int)qg_qr[i];
+                    if (dq < 0) dq = -dq;
+                    if (dq > max_dq) max_dq = dq;
+                }
+                for (int g = 0; g < 32; g++) {
+                    float dd = fabsf(qg_dh[g] - qg_dr[g]) / (1.0f + fabsf(qg_dr[g]));
+                    if (dd > max_dd) max_dd = dd;
+                    int32_t s_chk = 0;
+                    for (int i = 0; i < 64; i++) s_chk += (int32_t)qg_qh[g * 64 + i];
+                    if (s_chk != qg_sh[g]) sum_bad++;
+                }
+                if (max_dq > 1 || sum_bad != 0 || !(max_dd < 1e-6f)) {
+                    printf("FAIL C3 quant_q8_g64 max_dq=%d sum_bad=%d max_dd=%.3e\n", max_dq, sum_bad, (double)max_dd);
+                    fails++;
+                }
+                printf("[AB] C3 quant_q8_g64(2048): C=%llu HVX_v81=%llu (%.1fx, max_dq=%d sum_eq=%d max_dd=%.1e)\n",
+                       cyc_qg_c, cyc_qg_h, (double)cyc_qg_c / (double)(cyc_qg_h ? cyc_qg_h : 1u),
+                       max_dq, sum_bad == 0, (double)max_dd);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
