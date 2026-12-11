@@ -2428,10 +2428,28 @@ static inline uint32_t q4_hmx_pick_shift_p(uint32_t l1_w) {
     return p;
 }
 
+/* B2: Hardware-direct W8A8 dynamic right-shift & zero-point bias (branchless HVX on v81). */
 static inline void q4_hmx_fill_i8_bias(uint32_t *dst_256b, const int32_t *sum_w,
                                        const uint32_t *l1_w, float *sc_eff_32,
                                        const uint8_t *sr_base, size_t sr_row_stride,
                                        uint32_t g_idx, float inv_sh) {
+#ifdef __hexagon__
+    if ((((uintptr_t)dst_256b | (uintptr_t)sum_w | (uintptr_t)l1_w) & 127u) == 0u) {
+        uint32_t h32[32] __attribute__((aligned(128)));
+        const uint32_t *h32_ptr = NULL;
+        if (sc_eff_32 && sr_base) {
+            const uint8_t *sp = sr_base + (size_t)g_idx * 2u;
+            for (uint32_t c = 0u; c < 32u; c++) {
+                h32[c] = (uint32_t)rd_u16_m(sp + (size_t)c * sr_row_stride);
+            }
+            h32_ptr = h32;
+        }
+        uint32_t inv_sh_bits = 0u;
+        memcpy(&inv_sh_bits, &inv_sh, 4u);
+        q4_hmx_fill_i8_bias_v81(dst_256b, sum_w, l1_w, sc_eff_32, h32_ptr, inv_sh_bits);
+        return;
+    }
+#endif
     for (uint32_t c = 0u; c < 32u; c++) {
         uint32_t p = q4_hmx_pick_shift_p(l1_w[c]);
         dst_256b[c] = 0x4000u - (p << 10);
@@ -2641,6 +2659,16 @@ typedef struct {
 static void q4_hmx_quant_act_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_hmx_act_i8_job_t *j = (const q4_hmx_act_i8_job_t *)arg;
     const uint32_t ng = j->k_tile >> 6;
+#ifdef __hexagon__
+    for (uint32_t r = wid; r < 32u; r += nw) {
+        uint16_t *dst = j->tmp_a_rm + (size_t)r * j->k_tile;
+        float    *sxr = j->sx_rows  + (size_t)r * ng;
+        const float *src = (r < j->mb)
+            ? (j->X + (size_t)(j->m0 + r) * j->k_cols + j->k0)
+            : NULL;
+        q4_hmx_quant_act_i8_row_v81(src, ng, dst, sxr);
+    }
+#else
     for (uint32_t r = wid; r < 32u; r += nw) {
         uint16_t *dst = j->tmp_a_rm + (size_t)r * j->k_tile;
         float    *sxr = j->sx_rows  + (size_t)r * ng;
@@ -2677,6 +2705,7 @@ static void q4_hmx_quant_act_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
     }
+#endif
 }
 
 /* Transpose one unpacked FNT-i8 64-stream half [p=0..63][r=0..31][ls=0..1] (u16 = 2 s8)

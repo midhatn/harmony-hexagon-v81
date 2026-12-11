@@ -1486,6 +1486,170 @@ done_col: ;
         }
         printf("[AB] HMX_I8_G64 [32x2048x64] (1T sim): pack_wgt(1tile)=%llu  hmx_32g=%llu  epi_32rows=%llu  cos=%.7f\n",
                cyc_pw, cyc_hmx32, cyc_epi, cos_hmx);
+
+        /* 14b. B2: q4_hmx_fill_i8_bias_v81 (32-lane branchless HVX vcl0 + non-FTZ FP16->FP32)
+         *      + q4_hmx_quant_act_i8_row_v81 (branchless HVX u16 act-quant, 0 spills)
+         *      + q4_hmx_epilogue_rowpair_f32_v81 ng=1/2 + acc_flag=1 + y_b=NULL parity! */
+        {
+            static int32_t  b2_sw[32]     __attribute__((aligned(128)));
+            static uint32_t b2_l1[32]     __attribute__((aligned(128)));
+            static uint32_t b2_h32[32]    __attribute__((aligned(128)));
+            static uint32_t b2_dst_ref[64] __attribute__((aligned(128)));
+            static uint32_t b2_dst_hvx[64] __attribute__((aligned(128)));
+            static float    b2_sc_ref[32] __attribute__((aligned(128)));
+            static float    b2_sc_hvx[32] __attribute__((aligned(128)));
+            /* Cover l1_w boundary values: 0, 1, 127, 255, 256, 511, 512, 1024, 4096, 8192
+             * + subnormal, -0, negative, and normal FP16 scales! */
+            static const uint32_t l1_edges[10] = {0u, 1u, 127u, 255u, 256u, 511u, 512u, 1024u, 4096u, 8192u};
+            uint32_t bs = 0xB2F11101u;
+            for (uint32_t c = 0u; c < 32u; c++) {
+                bs = bs * 1664525u + 1013904223u;
+                b2_l1[c] = (c < 10u) ? l1_edges[c] : (bs & 8191u);
+                b2_sw[c] = (c == 0u) ? 0 : (int32_t)((bs >> 16) & 8191u) - 4096;
+                if (c < 6u)       b2_h32[c] = c * 17u;                        /* +0 & subnormals */
+                else if (c < 10u) b2_h32[c] = 0x8000u | ((c - 6u) * 31u);     /* -0 & neg subnormals */
+                else              b2_h32[c] = ((bs >> 16) & 0x83FFu) | ((((bs >> 26) % 16u) + 6u) << 10);
+            }
+            const float inv_sh = 1.0f / 16.0f;
+            uint32_t inv_sh_bits = 0u;
+            memcpy(&inv_sh_bits, &inv_sh, 4u);
+
+            c0 = hexagon_sim_read_pcycles();
+            for (uint32_t it = 0u; it < 32u; it++) {
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    uint32_t mag = b2_l1[c] << 7;
+                    uint32_t p = 0u;
+                    while (p < 14u && mag >= (32768u << p)) p++;
+                    b2_dst_ref[c] = 0x4000u - (p << 10);
+                    int32_t half_r = (p > 0u) ? (1 << (p - 1u)) : 0;
+                    b2_dst_ref[32u + c] = (uint32_t)((32768 << p) + half_r - (b2_sw[c] << 7));
+                    b2_sc_ref[c] = q4_f16_to_f32_bits((uint16_t)b2_h32[c]) * inv_sh * (float)(1u << p);
+                }
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_bias_c = c1 - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            for (uint32_t it = 0u; it < 32u; it++) {
+                q4_hmx_fill_i8_bias_v81(b2_dst_hvx, b2_sw, b2_l1, b2_sc_hvx, b2_h32, inv_sh_bits);
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_bias_hvx = c1 - c0;
+
+            int bias_mism = 0;
+            for (uint32_t c = 0u; c < 64u; c++) {
+                if (b2_dst_hvx[c] != b2_dst_ref[c]) bias_mism++;
+            }
+            float max_sc_err = 0.0f;
+            for (uint32_t c = 0u; c < 32u; c++) {
+                float e = fabsf(b2_sc_hvx[c] - b2_sc_ref[c]);
+                if (e > max_sc_err) max_sc_err = e;
+            }
+            if (bias_mism != 0 || max_sc_err > 1e-7f) {
+                printf("FAIL B2 fill_i8_bias: mism=%d max_sc_err=%.3e\n", bias_mism, max_sc_err);
+                fails++;
+            }
+
+            /* B2 act-quant parity & A/B benchmark (1 row x K=2048 = 32 groups, incl. all-zero group!) */
+            static float    b2_x[2048]     __attribute__((aligned(128)));
+            static uint16_t b2_q_ref[2048] __attribute__((aligned(128)));
+            static uint16_t b2_q_hvx[2048] __attribute__((aligned(128)));
+            static float    b2_sx_ref[32]  __attribute__((aligned(128)));
+            static float    b2_sx_hvx[32]  __attribute__((aligned(128)));
+            for (uint32_t i = 0u; i < 2048u; i++) {
+                bs = bs * 1664525u + 1013904223u;
+                if (i >= 128u && i < 192u) b2_x[i] = 0.0f; /* all-zero group */
+                else b2_x[i] = ((float)(int16_t)(bs >> 16)) * 0.0004f;
+            }
+            c0 = hexagon_sim_read_pcycles();
+            for (uint32_t g = 0u; g < 32u; g++) {
+                const float *sg = b2_x + g * 64u;
+                uint16_t *dg = b2_q_ref + g * 64u;
+                float amax = 0.0f;
+                for (uint32_t i = 0u; i < 64u; i++) { float a = fabsf(sg[i]); if (a > amax) amax = a; }
+                if (amax == 0.0f) {
+                    b2_sx_ref[g] = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; i++) dg[i] = 32768u;
+                } else {
+                    float inv = 32767.0f / amax;
+                    b2_sx_ref[g] = amax * (256.0f / 32767.0f);
+                    for (uint32_t i = 0u; i < 64u; i++) {
+                        float vf = sg[i] * inv;
+                        int32_t q = (int32_t)(vf + (vf >= 0.0f ? 0.5f : -0.5f));
+                        if (q > 32767) q = 32767;
+                        if (q < -32767) q = -32767;
+                        dg[i] = (uint16_t)(q + 32768);
+                    }
+                }
+            }
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_qa_c = c1 - c0;
+
+            c0 = hexagon_sim_read_pcycles();
+            q4_hmx_quant_act_i8_row_v81(b2_x, 32u, b2_q_hvx, b2_sx_hvx);
+            c1 = hexagon_sim_read_pcycles();
+            unsigned long long cyc_qa_hvx = c1 - c0;
+
+            /* Also exercise NULL padding row path (all 32768u, sx == 0.0f) */
+            static uint16_t b2_pad_q[128] __attribute__((aligned(128)));
+            static float    b2_pad_s[2]   __attribute__((aligned(16)));
+            b2_pad_s[0] = 1.0f; b2_pad_s[1] = 2.0f;
+            q4_hmx_quant_act_i8_row_v81(NULL, 2u, b2_pad_q, b2_pad_s);
+            for (uint32_t i = 0u; i < 128u; i++) {
+                if (b2_pad_q[i] != 32768u) { printf("FAIL B2 pad_q[%u]=%u\n", (unsigned)i, (unsigned)b2_pad_q[i]); fails++; break; }
+            }
+            if (b2_pad_s[0] != 0.0f || b2_pad_s[1] != 0.0f) { printf("FAIL B2 pad_sx\n"); fails++; }
+
+            int max_q_diff = 0;
+            for (uint32_t i = 0u; i < 2048u; i++) {
+                int d = abs((int)b2_q_hvx[i] - (int)b2_q_ref[i]);
+                if (d > max_q_diff) max_q_diff = d;
+            }
+            float max_sx_err = 0.0f;
+            for (uint32_t g = 0u; g < 32u; g++) {
+                float e = fabsf(b2_sx_hvx[g] - b2_sx_ref[g]);
+                if (e > max_sx_err) max_sx_err = e;
+            }
+            if (max_q_diff > 1 || max_sx_err > 1e-6f) {
+                printf("FAIL B2 quant_act_i8: max_q_diff=%d max_sx_err=%.3e\n", max_q_diff, max_sx_err);
+                fails++;
+            }
+
+            /* Verify epilogue ng=1, ng=2, acc_flag=1, and y_b=NULL edge cases */
+            static float b2_ya1[64] __attribute__((aligned(128)));
+            static float b2_yb1[64] __attribute__((aligned(128)));
+            static float b2_ya2[64] __attribute__((aligned(128)));
+            static float b2_yb2[64] __attribute__((aligned(128)));
+            q4_hmx_epilogue_rowpair_f32_v81(ho16, sc_all, sx_all, sx_all + 32u, 1u, b2_ya1, b2_yb1);
+            q4_hmx_epilogue_rowpair_f32_v81(ho16 + 2048u, sc_all + 64u, sx_all + 1u, sx_all + 33u,
+                                            1u | 0x80000000u, b2_ya1, b2_yb1);
+            q4_hmx_epilogue_rowpair_f32_v81(ho16, sc_all, sx_all, sx_all + 32u, 2u, b2_ya2, b2_yb2);
+            float epi_edge_err = 0.0f;
+            for (uint32_t c = 0u; c < 64u; c++) {
+                float ea = fabsf(b2_ya1[c] - b2_ya2[c]);
+                float eb = fabsf(b2_yb1[c] - b2_yb2[c]);
+                if (ea > epi_edge_err) epi_edge_err = ea;
+                if (eb > epi_edge_err) epi_edge_err = eb;
+            }
+            /* Also test y_b == NULL with acc_flag=1 */
+            static float b2_ynull[64] __attribute__((aligned(128)));
+            q4_hmx_epilogue_rowpair_f32_v81(ho16, sc_all, sx_all, sx_all + 32u, 1u, b2_ynull, NULL);
+            q4_hmx_epilogue_rowpair_f32_v81(ho16 + 2048u, sc_all + 64u, sx_all + 1u, sx_all + 33u,
+                                            1u | 0x80000000u, b2_ynull, NULL);
+            for (uint32_t c = 0u; c < 64u; c++) {
+                float e = fabsf(b2_ynull[c] - b2_ya2[c]);
+                if (e > epi_edge_err) epi_edge_err = e;
+            }
+            if (epi_edge_err > 1e-2f) {
+                printf("FAIL B2 epilogue ng=1/2/acc/NULL err=%.3e\n", epi_edge_err);
+                fails++;
+            }
+            printf("[AB] B2 fill_i8_bias(32g): C=%llu HVX=%llu (%.2fx, m=%d, sc=%.1e) | quant_act_i8(2048): C=%llu HVX=%llu (%.2fx, qd=%d, sx=%.1e) | epi_edge=%.1e\n",
+                   cyc_bias_c, cyc_bias_hvx, (double)cyc_bias_c / (double)(cyc_bias_hvx ? cyc_bias_hvx : 1u),
+                   bias_mism, max_sc_err,
+                   cyc_qa_c, cyc_qa_hvx, (double)cyc_qa_c / (double)(cyc_qa_hvx ? cyc_qa_hvx : 1u),
+                   max_q_diff, max_sx_err, epi_edge_err);
+        }
     }
 
     /* 15. Arm 6 Roofline Kernels: direct f16xf32 dot, full-tile 32-row Q8 K=256 GEMV,
