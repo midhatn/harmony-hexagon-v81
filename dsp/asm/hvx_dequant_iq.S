@@ -4575,13 +4575,52 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
     v\n1\():\n0\().uh = vzxt(v10.ub)
 }
 {
+    v\n3\():\n2\().uh = vzxt(v11.ub)
     v\n1\():\n0 = vshuff(v\n1, v\n0, r3) /* r3=-2: s0=step0[0..63] u16, s1=step1[0..63] u16 */
 }
 {
-    v\n3\():\n2\().uh = vzxt(v11.ub)
+    v\n3\():\n2 = vshuff(v\n3, v\n2, r3) /* s2=step2[0..63] u16, s3=step3[0..63] u16 */
+}
+.endm
+
+/* ROADMAP C1: Dual-half lockstep lo4 unpack (h0 -> v0..v3, h1 -> v4..v7) in 9 packets
+ * (vs 16 packets sequential — co-issues vzxt with vshuff & vmemu with vand/vlsr!). */
+.macro Q4_FNT_UNPACK_LO4_4STEPS_DUAL ptr0, ptr1
+{
+    v8 = vmemu(\ptr0\()++#1)
 }
 {
-    v\n3\():\n2 = vshuff(v\n3, v\n2, r3) /* s2=step2[0..63] u16, s3=step3[0..63] u16 */
+    v9 = vand(v8, v18)
+    v10.uh = vlsr(v8.uh, r1)
+    v12 = vmemu(\ptr1\()++#1)
+}
+{
+    v10 = vand(v10, v18)
+    v13 = vand(v12, v18)
+    v14.uh = vlsr(v12.uh, r1)
+}
+{
+    v11:10 = vshuff(v10, v9, r2)
+    v14 = vand(v14, v18)
+}
+{
+    v1:0.uh = vzxt(v10.ub)
+    v15:14 = vshuff(v14, v13, r2)
+}
+{
+    v3:2.uh = vzxt(v11.ub)
+    v1:0 = vshuff(v1, v0, r3)
+}
+{
+    v5:4.uh = vzxt(v14.ub)
+    v3:2 = vshuff(v3, v2, r3)
+}
+{
+    v7:6.uh = vzxt(v15.ub)
+    v5:4 = vshuff(v5, v4, r3)
+}
+{
+    v7:6 = vshuff(v7, v6, r3)
 }
 .endm
 
@@ -4606,24 +4645,24 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
 }
 {
     v13:12 = vshuff(v12, v12, r6)   /* r6=-4: x8 replicate (v12=s0|s1, v13=s2|s3) */
+    v10 = vor(\s2, \vbit)
+    v11 = vor(\s3, \vbit)
 }
 {
     v15:14 = vshuff(v12, v12, r7)   /* r7=-8: x16 replicate (v14=s0, v15=s1) */
+    v8 = vor(\s0, \vbit)
+    v9 = vor(\s1, \vbit)
 }
 {
     v13:12 = vshuff(v13, v13, r7)   /* r7=-8: x16 replicate (v12=s2, v13=s3) */
-}
-{
     v14 = vand(v14, v19)
     v15 = vand(v15, v19)
-    v12 = vand(v12, v19)
-    v13 = vand(v13, v19)
 }
 {
     q0 = vcmp.eq(v14.h, v19.h)
     q1 = vcmp.eq(v15.h, v19.h)
-    v8 = vor(\s0, \vbit)
-    v9 = vor(\s1, \vbit)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
 }
 {
     q2 = vcmp.eq(v12.h, v19.h)
@@ -4632,12 +4671,97 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
     \s1 = vmux(q1, v9, \s1)
 }
 {
-    v10 = vor(\s2, \vbit)
-    v11 = vor(\s3, \vbit)
-}
-{
     \s2 = vmux(q2, v10, \s2)
     \s3 = vmux(q3, v11, \s3)
+}
+.endm
+
+/* ROADMAP C1: Dual-half lockstep hi-bit plane expander (h0 -> v0..v3, h1 -> v4..v7) in 18 packets
+ * (vs 24 packets baseline — overlaps h1 vmemu + vror directly into h0 q2/q3 + vmux!). */
+.macro Q4_FNT_OR_HIBITS_4STEPS_DUAL bp0, bp1, rot_reg, vbit
+{
+    v12 = vmemu(\bp0\()+#0)
+}
+{
+    v12 = vror(v12, \rot_reg)
+}
+{
+    v13:12 = vshuff(v12, v12, r2)
+}
+{
+    v13:12 = vshuff(v12, v12, r3)
+}
+{
+    v13:12 = vshuff(v12, v12, r6)
+    v10 = vor(v2, \vbit)
+    v11 = vor(v3, \vbit)
+}
+{
+    v15:14 = vshuff(v12, v12, r7)
+    v8 = vor(v0, \vbit)
+    v9 = vor(v1, \vbit)
+}
+{
+    v13:12 = vshuff(v13, v13, r7)
+    v14 = vand(v14, v19)
+    v15 = vand(v15, v19)
+}
+{
+    q0 = vcmp.eq(v14.h, v19.h)
+    q1 = vcmp.eq(v15.h, v19.h)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
+}
+{
+    q2 = vcmp.eq(v12.h, v19.h)
+    q3 = vcmp.eq(v13.h, v19.h)
+    v0 = vmux(q0, v8, v0)
+    v1 = vmux(q1, v9, v1)
+}
+{
+    v12 = vmemu(\bp1\()+#0)
+    v2 = vmux(q2, v10, v2)
+    v3 = vmux(q3, v11, v3)
+}
+{
+    v12 = vror(v12, \rot_reg)
+}
+{
+    v13:12 = vshuff(v12, v12, r2)
+}
+{
+    v13:12 = vshuff(v12, v12, r3)
+}
+{
+    v13:12 = vshuff(v12, v12, r6)
+    v10 = vor(v6, \vbit)
+    v11 = vor(v7, \vbit)
+}
+{
+    v15:14 = vshuff(v12, v12, r7)
+    v8 = vor(v4, \vbit)
+    v9 = vor(v5, \vbit)
+}
+{
+    v13:12 = vshuff(v13, v13, r7)
+    v14 = vand(v14, v19)
+    v15 = vand(v15, v19)
+}
+{
+    q0 = vcmp.eq(v14.h, v19.h)
+    q1 = vcmp.eq(v15.h, v19.h)
+    v12 = vand(v12, v19)
+    v13 = vand(v13, v19)
+}
+{
+    q2 = vcmp.eq(v12.h, v19.h)
+    q3 = vcmp.eq(v13.h, v19.h)
+    v4 = vmux(q0, v8, v4)
+    v5 = vmux(q1, v9, v5)
+}
+{
+    v6 = vmux(q2, v10, v6)
+    v7 = vmux(q3, v11, v7)
 }
 .endm
 
@@ -4679,103 +4803,177 @@ q4_hvx_gemv_t32_q8_k256_32rows_v81:
 }
 .endm
 
-/* Dual-half lockstep `fnt_hvx_i8_4mpy` + `vrmpy` (256 weights = 1 step of h=0 & h=1!).
- * Inputs: v20=w0, v21=w1, sym0/sym1 (u16), r15=k, r14=#8, r4=x_pack0++, r5=x_pack1++.
- * Accumulates 32 row int32 dots into v22 (h=0) and v23 (h=1).
- * 23 packets / 256w = 11.5 pkts / 128w! Clobbers v8..v17, r10, r11. */
-.macro Q4_FNT_I8_DUAL_STEP sym0, sym1
+/* ROADMAP C1: 4-stream quad-interleaved `fnt_hvx_i8_4mpy` + `vrmpy` (512 weights =
+ * 2 consecutive steps x 2 halves: A=h0[p], B=h1[p], C=h0[p+1], D=h1[p+1])!
+ * 31 packets / 512w = 15.5 pkts / 256w (vs 23.0 pkts/256w dual-step -> 1.48x faster!).
+ * Inputs: v20=w0, v21=w1, s0=sym0[p], s1=sym0[p+1], t0=sym1[p], t1=sym1[p+1],
+ *   r15=k, r14=#8, r4=x_pack0++, r5=x_pack1++. Updates v20=w0[p+1], v21=w1[p+1].
+ * Clobbers s0, s1, t0, t1, v8..v17, r10, r11. Preserves v18, v19, v24..v31! */
+.macro Q4_FNT_I8_QUAD_STEP s0, s1, t0, t1, end_tag=
 {
     v20.h = vasl(v20.h, r15)
     v21.h = vasl(v21.h, r15)
 }
 {
-    v20 = vor(v20, \sym0)
-    v21 = vor(v21, \sym1)
+    \s0 = vor(v20, \s0)             /* A = w0[p] */
+    \t0 = vor(v21, \t0)             /* B = w1[p] */
 }
 {
-    v8.uh = vlsr(v20.uh, r14)
-    v9.uh = vlsr(v21.uh, r14)
+    v20.h = vasl(\s0\().h, r15)
+    v21.h = vasl(\t0\().h, r15)
 }
 {
-    v10 = vxor(v20, v8)
-    v11 = vxor(v21, v9)
+    \s1 = vor(v20, \s1)             /* C = w0[p+1] */
+    \t1 = vor(v21, \t1)             /* D = w1[p+1] */
+    v16.uh = vlsr(\s0\().uh, r14)
+    v17.uh = vlsr(\t0\().uh, r14)
+}
+{
+    v20 = \s1                       /* advance sliding window h0 -> w0[p+1] */
+    v21 = \t1                       /* advance sliding window h1 -> w1[p+1] */
+    \s0 = vxor(\s0, v16)
+    \t0 = vxor(\t0, v17)
+}
+    /* Round 0: vmpyi(*, v24) + v28 -> v8, v9, v10, v11 */
+{
+    v8.h = vmpyi(\s0\().h, v24.h)
+    v16.uh = vlsr(\s1\().uh, r14)
+    v17.uh = vlsr(\t1\().uh, r14)
+}
+{
+    v9.h = vmpyi(\t0\().h, v24.h)
+    v8.h = vadd(v8.h, v28.h)
+    \s1 = vxor(\s1, v16)
+}
+{
+    v10.h = vmpyi(\s1\().h, v24.h)
+    v9.h = vadd(v9.h, v28.h)
+    \t1 = vxor(\t1, v17)
+}
+{
+    v11.h = vmpyi(\t1\().h, v24.h)
+    v10.h = vadd(v10.h, v28.h)
+    v16.uh = vlsr(v8.uh, r14)
+}
+{
+    \s0 = vxor(v8, v16)
+    v11.h = vadd(v11.h, v28.h)
+    v17.uh = vlsr(v9.uh, r14)
+    v16.uh = vlsr(v10.uh, r14)
+}
+    /* Round 1: vmpyi(*, v25) + v29 -> s0, t0, s1, t1 */
+{
+    \s0\().h = vmpyi(\s0\().h, v25.h)
+    \t0 = vxor(v9, v17)
+    v17.uh = vlsr(v11.uh, r14)
+}
+{
+    \t0\().h = vmpyi(\t0\().h, v25.h)
+    \s0\().h = vadd(\s0\().h, v29.h)
+    \s1 = vxor(v10, v16)
+}
+{
+    \s1\().h = vmpyi(\s1\().h, v25.h)
+    \t0\().h = vadd(\t0\().h, v29.h)
+    \t1 = vxor(v11, v17)
+}
+{
+    \t1\().h = vmpyi(\t1\().h, v25.h)
+    \s1\().h = vadd(\s1\().h, v29.h)
+    v16.uh = vlsr(\s0\().uh, r14)
+}
+{
+    v12 = vxor(\s0, v16)
+    \t1\().h = vadd(\t1\().h, v29.h)
+    v17.uh = vlsr(\t0\().uh, r14)
+    v16.uh = vlsr(\s1\().uh, r14)
+}
+    /* Round 2: vmpyi(*, v26) + v30 -> v12..v15, fold v8..v11 = vavg(r0, r1) */
+{
+    v12.h = vmpyi(v12.h, v26.h)
+    v13 = vxor(\t0, v17)
+    v8.b = vavg(v8.b, \s0\().b):rnd
+}
+{
+    v13.h = vmpyi(v13.h, v26.h)
+    v12.h = vadd(v12.h, v30.h)
+    v17.uh = vlsr(\t1\().uh, r14)
+}
+{
+    v14 = vxor(\s1, v16)
+    v15 = vxor(\t1, v17)
+    v9.b = vavg(v9.b, \t0\().b):rnd
+    v10.b = vavg(v10.b, \s1\().b):rnd
+}
+{
+    v14.h = vmpyi(v14.h, v26.h)
+    v13.h = vadd(v13.h, v30.h)
+    v11.b = vavg(v11.b, \t1\().b):rnd
+}
+{
+    v15.h = vmpyi(v15.h, v26.h)
+    v14.h = vadd(v14.h, v30.h)
+    v16.uh = vlsr(v12.uh, r14)
+}
+{
+    \s0 = vxor(v12, v16)
+    v15.h = vadd(v15.h, v30.h)
+    v17.uh = vlsr(v13.uh, r14)
+    v16.uh = vlsr(v14.uh, r14)
+}
+    /* Round 3: vmpyi(*, v27) + v31 -> s0, t0, s1, t1 + fold vavg + vrmpy! */
+{
+    \s0\().h = vmpyi(\s0\().h, v27.h)
+    \t0 = vxor(v13, v17)
+    v17.uh = vlsr(v15.uh, r14)
+}
+{
+    \t0\().h = vmpyi(\t0\().h, v27.h)
+    \s0\().h = vadd(\s0\().h, v31.h)
+    \s1 = vxor(v14, v16)
+}
+{
+    \s1\().h = vmpyi(\s1\().h, v27.h)
+    \t0\().h = vadd(\t0\().h, v31.h)
+    \t1 = vxor(v15, v17)
     r10 = memw(r4++#4)
+}
+{
+    \t1\().h = vmpyi(\t1\().h, v27.h)
+    \s1\().h = vadd(\s1\().h, v31.h)
+    \s0\().b = vavg(v12.b, \s0\().b):rnd
     r11 = memw(r5++#4)
 }
 {
-    v8.h = vmpyi(v10.h, v24.h)
+    \t1\().h = vadd(\t1\().h, v31.h)
+    \t0\().b = vavg(v13.b, \t0\().b):rnd
+    \s1\().b = vavg(v14.b, \s1\().b):rnd
+    v16 = vsplat(r10)
 }
 {
-    v9.h = vmpyi(v11.h, v24.h)
-    v8.h = vadd(v8.h, v28.h)
+    \s0\().b = vavg(v8.b, \s0\().b):rnd
+    \t1\().b = vavg(v15.b, \t1\().b):rnd
+    v17 = vsplat(r11)
+    r10 = memw(r4++#4)
 }
 {
-    v10.uh = vlsr(v8.uh, r14)
-    v9.h = vadd(v9.h, v28.h)
-    v14 = vsplat(r10)
+    v22.w += vrmpy(\s0\().b, v16.b)
+    \t0\().b = vavg(v9.b, \t0\().b):rnd
+    \s1\().b = vavg(v10.b, \s1\().b):rnd
+    r11 = memw(r5++#4)
 }
 {
-    v10 = vxor(v8, v10)
-    v11.uh = vlsr(v9.uh, r14)
-    v15 = vsplat(r11)
+    v23.w += vrmpy(\t0\().b, v17.b)
+    \t1\().b = vavg(v11.b, \t1\().b):rnd
+    v16 = vsplat(r10)
 }
 {
-    v12.h = vmpyi(v10.h, v25.h)
-    v11 = vxor(v9, v11)
+    v22.w += vrmpy(\s1\().b, v16.b)
+    v17 = vsplat(r11)
 }
 {
-    v13.h = vmpyi(v11.h, v25.h)
-    v12.h = vadd(v12.h, v29.h)
-}
-{
-    v10.uh = vlsr(v12.uh, r14)
-    v13.h = vadd(v13.h, v29.h)
-}
-{
-    v10 = vxor(v12, v10)
-    v11.uh = vlsr(v13.uh, r14)
-}
-{
-    v16.h = vmpyi(v10.h, v26.h)
-    v11 = vxor(v13, v11)
-    v8.b = vavg(v8.b, v12.b):rnd
-}
-{
-    v17.h = vmpyi(v11.h, v26.h)
-    v16.h = vadd(v16.h, v30.h)
-    v9.b = vavg(v9.b, v13.b):rnd
-}
-{
-    v10.uh = vlsr(v16.uh, r14)
-    v17.h = vadd(v17.h, v30.h)
-}
-{
-    v10 = vxor(v16, v10)
-    v11.uh = vlsr(v17.uh, r14)
-}
-{
-    v12.h = vmpyi(v10.h, v27.h)
-    v11 = vxor(v17, v11)
-}
-{
-    v13.h = vmpyi(v11.h, v27.h)
-    v12.h = vadd(v12.h, v31.h)
-}
-{
-    v13.h = vadd(v13.h, v31.h)
-    v12.b = vavg(v16.b, v12.b):rnd
-}
-{
-    v13.b = vavg(v17.b, v13.b):rnd
-    v8.b = vavg(v8.b, v12.b):rnd
-}
-{
-    v9.b = vavg(v9.b, v13.b):rnd
-    v22.w += vrmpy(v8.b, v14.b)
-}
-{
-    v23.w += vrmpy(v9.b, v15.b)
-}
+    v23.w += vrmpy(\t1\().b, v17.b)
+}\end_tag
 .endm
 
 /* ---------------------------------------------------------------------------
@@ -4947,15 +5145,9 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 }
     .falign
 .Lfnt_k4_loop:
-    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
-    Q4_FNT_UNPACK_LO4_4STEPS r8, 4, 5, 6, 7
-    Q4_FNT_I8_DUAL_STEP v0, v4
-    Q4_FNT_I8_DUAL_STEP v1, v5
-    Q4_FNT_I8_DUAL_STEP v2, v6
-    Q4_FNT_I8_DUAL_STEP v3, v7
-{
-    nop
-}:endloop0
+    Q4_FNT_UNPACK_LO4_4STEPS_DUAL r0, r8
+    Q4_FNT_I8_QUAD_STEP v0, v1, v4, v5
+    Q4_FNT_I8_QUAD_STEP v2, v3, v6, v7, :endloop0
 {
     jump .Lfnt_epilogue
 }
@@ -4973,8 +5165,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 }
     .falign
 .Lfnt_k58_loop:
-    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
-    Q4_FNT_UNPACK_LO4_4STEPS r8, 4, 5, 6, 7
+    Q4_FNT_UNPACK_LO4_4STEPS_DUAL r0, r8
 {
     r12 = and(r17, #-128)           /* 0, 128, 256, 384 (strictly in-bounds!) */
     r13 = and(r17, #96)             /* 0, 32, 64, 96 (vror shift) */
@@ -4985,8 +5176,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
     r20 = add(r23, r12)
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     if (!p2) jump .Lfnt_k58_hash
     r16 = add(r16, #512)
@@ -4998,8 +5188,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     if (!p3) jump .Lfnt_k58_hash
     r16 = add(r16, #512)
@@ -5011,8 +5200,7 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 {
     p1 = cmp.eq(r15, #8)
     if (!p1.new) jump:t .Lfnt_k58_hash
@@ -5025,13 +5213,10 @@ q4_hvx_gemv_trellis32_fnti8_v81:
 {
     v16 = vsplat(r9)
 }
-    Q4_FNT_OR_HIBITS_4STEPS r16, r13, v0, v1, v2, v3, v16
-    Q4_FNT_OR_HIBITS_4STEPS r20, r13, v4, v5, v6, v7, v16
+    Q4_FNT_OR_HIBITS_4STEPS_DUAL r16, r20, r13, v16
 .Lfnt_k58_hash:
-    Q4_FNT_I8_DUAL_STEP v0, v4
-    Q4_FNT_I8_DUAL_STEP v1, v5
-    Q4_FNT_I8_DUAL_STEP v2, v6
-    Q4_FNT_I8_DUAL_STEP v3, v7
+    Q4_FNT_I8_QUAD_STEP v0, v1, v4, v5
+    Q4_FNT_I8_QUAD_STEP v2, v3, v6, v7
 {
     r17 = add(r17, #32)
 }:endloop0
@@ -5146,100 +5331,167 @@ q4_hvx_gemv_trellis32_fnti8_v81:
     .size q4_hvx_gemv_trellis32_fnti8_v81, .-q4_hvx_gemv_trellis32_fnti8_v81
 
 
-/* Arm 8: Dual-step lockstep `fnt_hvx_i8_4mpy` unpack + store 256 signed int8 -> [r4++#1]!
- * Computes w[p] (v20) and w[p+1] (v21) first, then hashes both in parallel (~2x faster!). */
-.macro Q4_FNT_I8_DUAL_UNPACK s0, s1
+/* ROADMAP C1: 4-stream quad-interleaved `fnt_hvx_i8_4mpy` unpack + store 512 signed int8!
+ * Computes all 4 steps w[p..p+3] and hashes all 4 in lockstep (29 packets / 512w vs 44 pkts!).
+ * Updates v20 = w[p+3]. Clobbers s0..s3, v8..v17. Preserves v18, v19, v24..v31! */
+.macro Q4_FNT_I8_QUAD_UNPACK s0, s1, s2, s3, end_tag=
 {
     v20.h = vasl(v20.h, r15)
 }
 {
-    v20 = vor(v20, \s0)             /* w[p] */
+    \s0 = vor(v20, \s0)             /* A = w[p] */
 }
 {
-    v21.h = vasl(v20.h, r15)
-    v8.uh = vlsr(v20.uh, r14)
+    v20.h = vasl(\s0\().h, r15)
+    v16.uh = vlsr(\s0\().uh, r14)
 }
 {
-    v21 = vor(v21, \s1)             /* w[p+1] */
-    v10 = vxor(v20, v8)
+    \s1 = vor(v20, \s1)             /* B = w[p+1] */
+    \s0 = vxor(\s0, v16)
+}
+    /* Round 0: vmpyi(*, v24) + v28 -> v8..v11 (overlaps window shift of C & D!) */
+{
+    v8.h = vmpyi(\s0\().h, v24.h)
+    v20.h = vasl(\s1\().h, r15)
+    v17.uh = vlsr(\s1\().uh, r14)
 }
 {
-    v8.h = vmpyi(v10.h, v24.h)
-    v9.uh = vlsr(v21.uh, r14)
-}
-{
+    \s2 = vor(v20, \s2)             /* C = w[p+2] */
+    \s1 = vxor(\s1, v17)
     v8.h = vadd(v8.h, v28.h)
-    v11 = vxor(v21, v9)
 }
 {
-    v9.h = vmpyi(v11.h, v24.h)
-    v10.uh = vlsr(v8.uh, r14)
+    v9.h = vmpyi(\s1\().h, v24.h)
+    v20.h = vasl(\s2\().h, r15)
+    v16.uh = vlsr(\s2\().uh, r14)
 }
 {
-    v10 = vxor(v8, v10)
+    \s3 = vor(v20, \s3)             /* D = w[p+3] */
+    \s2 = vxor(\s2, v16)
     v9.h = vadd(v9.h, v28.h)
 }
 {
-    v12.h = vmpyi(v10.h, v25.h)
-    v11.uh = vlsr(v9.uh, r14)
+    v10.h = vmpyi(\s2\().h, v24.h)
+    v20 = \s3                       /* advance sliding window -> w[p+3] */
+    v17.uh = vlsr(\s3\().uh, r14)
 }
 {
-    v11 = vxor(v9, v11)
-    v12.h = vadd(v12.h, v29.h)
+    \s3 = vxor(\s3, v17)
+    v10.h = vadd(v10.h, v28.h)
+    v16.uh = vlsr(v8.uh, r14)
+    v17.uh = vlsr(v9.uh, r14)
 }
 {
-    v13.h = vmpyi(v11.h, v25.h)
-    v10.uh = vlsr(v12.uh, r14)
-    v8.b = vavg(v8.b, v12.b):rnd
+    v11.h = vmpyi(\s3\().h, v24.h)
+    \s0 = vxor(v8, v16)
+    v16.uh = vlsr(v10.uh, r14)
+}
+    /* Round 1: vmpyi(*, v25) + v29 -> s0..s3 */
+{
+    \s0\().h = vmpyi(\s0\().h, v25.h)
+    \s1 = vxor(v9, v17)
+    v11.h = vadd(v11.h, v28.h)
 }
 {
-    v10 = vxor(v12, v10)
-    v13.h = vadd(v13.h, v29.h)
+    \s1\().h = vmpyi(\s1\().h, v25.h)
+    \s0\().h = vadd(\s0\().h, v29.h)
+    v17.uh = vlsr(v11.uh, r14)
 }
 {
-    v16.h = vmpyi(v10.h, v26.h)
-    v11.uh = vlsr(v13.uh, r14)
-    v9.b = vavg(v9.b, v13.b):rnd
+    \s2 = vxor(v10, v16)
+    \s3 = vxor(v11, v17)
+    \s1\().h = vadd(\s1\().h, v29.h)
+    v16.uh = vlsr(\s0\().uh, r14)
 }
 {
-    v11 = vxor(v13, v11)
-    v16.h = vadd(v16.h, v30.h)
+    \s2\().h = vmpyi(\s2\().h, v25.h)
+    v12 = vxor(\s0, v16)
+    v17.uh = vlsr(\s1\().uh, r14)
 }
 {
-    v17.h = vmpyi(v11.h, v26.h)
-    v10.uh = vlsr(v16.uh, r14)
+    \s3\().h = vmpyi(\s3\().h, v25.h)
+    \s2\().h = vadd(\s2\().h, v29.h)
+    v8.b = vavg(v8.b, \s0\().b):rnd
+}
+    /* Round 2: vmpyi(*, v26) + v30 -> v12..v15, fold v8..v11 = vavg(r0, r1) */
+{
+    v12.h = vmpyi(v12.h, v26.h)
+    v13 = vxor(\s1, v17)
+    \s3\().h = vadd(\s3\().h, v29.h)
 }
 {
-    v10 = vxor(v16, v10)
-    v17.h = vadd(v17.h, v30.h)
+    v13.h = vmpyi(v13.h, v26.h)
+    v12.h = vadd(v12.h, v30.h)
+    v16.uh = vlsr(\s2\().uh, r14)
 }
 {
-    v12.h = vmpyi(v10.h, v27.h)
-    v11.uh = vlsr(v17.uh, r14)
+    v14 = vxor(\s2, v16)
+    v17.uh = vlsr(\s3\().uh, r14)
+    v9.b = vavg(v9.b, \s1\().b):rnd
+    v10.b = vavg(v10.b, \s2\().b):rnd
 }
 {
-    v11 = vxor(v17, v11)
-    v12.h = vadd(v12.h, v31.h)
+    v14.h = vmpyi(v14.h, v26.h)
+    v15 = vxor(\s3, v17)
+    v13.h = vadd(v13.h, v30.h)
 }
 {
-    v13.h = vmpyi(v11.h, v27.h)
-    v12.b = vavg(v16.b, v12.b):rnd
+    v15.h = vmpyi(v15.h, v26.h)
+    v14.h = vadd(v14.h, v30.h)
+    v11.b = vavg(v11.b, \s3\().b):rnd
 }
 {
-    v13.h = vadd(v13.h, v31.h)
-    v8.b = vavg(v8.b, v12.b):rnd
+    v16.uh = vlsr(v12.uh, r14)
+    v17.uh = vlsr(v13.uh, r14)
+    v15.h = vadd(v15.h, v30.h)
 }
 {
-    v13.b = vavg(v17.b, v13.b):rnd
-    vmem(r4++#1) = v8
+    \s0 = vxor(v12, v16)
+    \s1 = vxor(v13, v17)
+    v16.uh = vlsr(v14.uh, r14)
+    v17.uh = vlsr(v15.uh, r14)
+}
+    /* Round 3: vmpyi(*, v27) + v31 -> s0..s3 + fold vavg + overlapped vmem stores! */
+{
+    \s0\().h = vmpyi(\s0\().h, v27.h)
+    \s2 = vxor(v14, v16)
+    \s3 = vxor(v15, v17)
 }
 {
-    v9.b = vavg(v9.b, v13.b):rnd
-    v20 = v21                       /* advance sliding window state to w[p+1] */
+    \s1\().h = vmpyi(\s1\().h, v27.h)
+    \s0\().h = vadd(\s0\().h, v31.h)
 }
 {
-    vmem(r4++#1) = v9
+    \s2\().h = vmpyi(\s2\().h, v27.h)
+    \s1\().h = vadd(\s1\().h, v31.h)
+    \s0\().b = vavg(v12.b, \s0\().b):rnd
 }
+{
+    \s3\().h = vmpyi(\s3\().h, v27.h)
+    \s2\().h = vadd(\s2\().h, v31.h)
+    \s1\().b = vavg(v13.b, \s1\().b):rnd
+}
+{
+    \s3\().h = vadd(\s3\().h, v31.h)
+    \s0\().b = vavg(v8.b, \s0\().b):rnd
+    \s2\().b = vavg(v14.b, \s2\().b):rnd
+    \s1\().b = vavg(v9.b, \s1\().b):rnd
+}
+{
+    vmem(r4++#1) = \s0
+    \s3\().b = vavg(v15.b, \s3\().b):rnd
+    \s2\().b = vavg(v10.b, \s2\().b):rnd
+}
+{
+    vmem(r4++#1) = \s1
+    \s3\().b = vavg(v11.b, \s3\().b):rnd
+}
+{
+    vmem(r4++#1) = \s2
+}
+{
+    vmem(r4++#1) = \s3
+}\end_tag
 .endm
 
 /* ---------------------------------------------------------------------------
@@ -5358,6 +5610,21 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 }
 {
     v20 = vor(v20, v3)
+    if (!p0) jump .Lfntu_start_k58
+}
+    /* Fast zero-branch k==4 unpack loop (16 iters x 4 steps x 128w = 8,192w!) */
+{
+    loop0(.Lfntu_k4_loop, #16)
+}
+    .falign
+.Lfntu_k4_loop:
+    Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
+    Q4_FNT_I8_QUAD_UNPACK v0, v1, v2, v3, :endloop0
+{
+    jump .Lfntu_done
+}
+.Lfntu_start_k58:
+{
     r16 = add(r16, #2048)           /* hi_base[0] */
     p2 = cmp.gtu(r15, #5)
     p3 = cmp.gtu(r15, #6)
@@ -5370,15 +5637,12 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 .Lfntu_loop:
     Q4_FNT_UNPACK_LO4_4STEPS r0, 0, 1, 2, 3
 {
-    if (p0) jump .Lfntu_hash
     r12 = and(r17, #-128)
     r13 = and(r17, #96)
-}
-{
-    r5 = add(r16, r12)
     r9 = ##0x00100010
 }
 {
+    r5 = add(r16, r12)
     v16 = vsplat(r9)
 }
     Q4_FNT_OR_HIBITS_4STEPS r5, r13, v0, v1, v2, v3, v16
@@ -5417,11 +5681,11 @@ q4_hvx_unpack_trellis32_fnti8_half_s8_v81:
 }
     Q4_FNT_OR_HIBITS_4STEPS r5, r13, v0, v1, v2, v3, v16
 .Lfntu_hash:
-    Q4_FNT_I8_DUAL_UNPACK v0, v1
-    Q4_FNT_I8_DUAL_UNPACK v2, v3
+    Q4_FNT_I8_QUAD_UNPACK v0, v1, v2, v3
 {
     r17 = add(r17, #32)
 }:endloop0
+.Lfntu_done:
 {
     r17:16 = memd(r29+#0)
 }
