@@ -490,6 +490,12 @@ static void df_silu_mul_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t i0 = wid * chunk;
     if (i0 >= j->n_elems) return;
     const uint32_t i1 = (i0 + chunk < j->n_elems) ? (i0 + chunk) : j->n_elems;
+    const uint32_t n = i1 - i0;
+    if (n >= 64u && (n & 63u) == 0u &&
+        (((uintptr_t)(j->mg + i0) | (uintptr_t)(j->mu + i0)) & 127u) == 0u) {
+        q4_hvx_swiglu_inplace_f32_v81(j->mg + i0, j->mu + i0, n);
+        return;
+    }
     for (uint32_t i = i0; i < i1; i++) j->mg[i] = sp_silu(j->mg[i]) * j->mu[i];
 }
 
@@ -510,14 +516,14 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
     const df_swa_job_t *j = (const df_swa_job_t *)arg;
     const uint32_t n_units = j->B * Q4_DF_HEADS_KV; /* 8 * 2 = 16 */
     float acc[8][128] __attribute__((aligned(128)));
-    float vf[128]     __attribute__((aligned(128)));
+    float mm_vec[32]  __attribute__((aligned(128)));
+    float ls_vec[32]  __attribute__((aligned(128)));
     for (uint32_t u = wid; u < n_units; u += nw) {
         const uint32_t b  = u >> 1;
         const uint32_t kh = u & 1u;
         int64_t min_j = j->s + (int64_t)b - j->win + 1;
         if (min_j < j->j_lo) min_j = j->j_lo;
-        float m_max[8], l_sum[8];
-        for (uint32_t g = 0u; g < 8u; g++) { m_max[g] = -FLT_MAX; l_sum[g] = 0.0f; }
+        for (uint32_t g = 0u; g < 32u; g++) { mm_vec[g] = -FLT_MAX; ls_vec[g] = 0.0f; }
         memset(acc, 0, sizeof(acc));
         const float *qb = j->q_blk + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
 
@@ -531,53 +537,16 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
             const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
             const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
-            const int kp_al = (((uintptr_t)kp & 127u) == 0u);
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t d = 0u; d < 128u; d++) vf[d] = q4_f16_to_f32_bits(vp[d]);
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float dot;
-                if (kp_al) {
-                    dot = q4_hvx_dot_f16_f32_v81(kp, qh, 128u);
-                } else {
-                    dot = 0.0f;
-                    #pragma clang loop unroll(disable) vectorize(disable)
-                    for (uint32_t d = 0u; d < 128u; d++) dot += qh[d] * q4_f16_to_f32_bits(kp[d]);
-                }
-                float sc = dot * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vf, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vf, p, 128u);
-                }
-            }
+            q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale, &acc[0][0], mm_vec, ls_vec);
         }
         for (uint32_t bk = 0u; bk < j->B; bk++) {
             const float *kp = j->k_blk + (size_t)bk * 256u + kh * 128u;
             const float *vp = j->v_blk + (size_t)bk * 256u + kh * 128u;
-            for (uint32_t g = 0u; g < 8u; g++) {
-                const float *qh = qb + (size_t)g * 128u;
-                float sc = q4_hvx_dot_f32_f32_v81(qh, kp, 128u) * j->scale;
-                if (sc > m_max[g]) {
-                    float ep = (m_max[g] == -FLT_MAX) ? 0.0f : expf(m_max[g] - sc);
-                    l_sum[g] = l_sum[g] * ep + 1.0f;
-                    q4_hvx_vec_scale_axpy_f32_v81(acc[g], vp, ep, 1.0f, 128u);
-                    m_max[g] = sc;
-                } else {
-                    float p = expf(sc - m_max[g]);
-                    l_sum[g] += p;
-                    q4_hvx_vec_axpy_f32_v81(acc[g], vp, p, 128u);
-                }
-            }
+            q4_hvx_gqa8_step_d128_f32_v81(qb, kp, vp, j->scale, &acc[0][0], mm_vec, ls_vec);
         }
         float *ab = j->ao + (size_t)b * 2048u + (size_t)kh * 8u * 128u;
         for (uint32_t g = 0u; g < 8u; g++) {
-            float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            float inv_l = (ls_vec[g] > 0.0f) ? (1.0f / ls_vec[g]) : 0.0f;
             q4_hvx_vec_scale_f32_v81(acc[g], inv_l, 128u);
             memcpy(ab + (size_t)g * 128u, acc[g], 128u * sizeof(float));
         }
@@ -679,15 +648,36 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
 
         for (uint32_t b = 0u; b < B; b++) {
             int32_t bp = (int32_t)(anchor_pos + b);
-            for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
-                float *qh = q_blk + (size_t)b * 2048u + h * 128u;
-                q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(qh, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
-            }
-            for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                float *khp = k_blk + (size_t)b * 256u + kh * 128u;
-                q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(khp, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
+            float *qrow = q_blk + (size_t)b * 2048u;
+            float *krow = k_blk + (size_t)b * 256u;
+#ifdef __hexagon__
+            if (!use_r && (((uintptr_t)qrow | (uintptr_t)krow) & 127u) == 0u) {
+                float rc64[64] __attribute__((aligned(128)));
+                float rs64[64] __attribute__((aligned(128)));
+                q4_rope_sincos_f32(rc64, rs64, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
+                for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
+                    float *qh = qrow + h * 128u;
+                    q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, 0);
+                }
+                q4_hvx_rope_neox128_heads_f32_v81(qrow, 128u * (uint32_t)sizeof(float), Q4_DF_HEADS_Q, rc64, rs64);
+                for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+                    float *khp = krow + kh * 128u;
+                    q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, 0);
+                }
+                q4_hvx_rope_neox128_heads_f32_v81(krow, 128u * (uint32_t)sizeof(float), Q4_DF_HEADS_KV, rc64, rs64);
+            } else
+#endif
+            {
+                for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
+                    float *qh = qrow + h * 128u;
+                    q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, use_r);
+                    q4_rope_neox_f32(qh, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
+                }
+                for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+                    float *khp = krow + kh * 128u;
+                    q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, use_r);
+                    q4_rope_neox_f32(khp, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
+                }
             }
         }
 

@@ -791,16 +791,35 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
         const float *qft = q_full + (size_t)t * 8192u;
         float *qht = q_heads + (size_t)t * 4096u;
-        for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
-            float *dst = qht + (size_t)h * 256u;
-            q4_rms_norm_f32(dst, qft + (size_t)h * 512u, qnw, 256u, eps, qnp1, use_ref);
-            q4_rope_neox_f32(dst, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
-        }
         float *kt = k_raw + (size_t)t * 512u;
-        for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
-            float *dk = kt + (size_t)kh * 256u;
-            q4_rms_norm_f32(dk, dk, knw, 256u, eps, knp1, use_ref);
-            q4_rope_neox_f32(dk, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+#ifdef __hexagon__
+        if (!use_ref && (((uintptr_t)qht | (uintptr_t)kt) & 127u) == 0u) {
+            float rc32[32] __attribute__((aligned(128)));
+            float rs32[32] __attribute__((aligned(128)));
+            q4_rope_sincos_f32(rc32, rs32, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+            for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
+                float *dst = qht + (size_t)h * 256u;
+                q4_rms_norm_f32(dst, qft + (size_t)h * 512u, qnw, 256u, eps, qnp1, 0);
+            }
+            q4_hvx_rope_neox64_heads_f32_v81(qht, 256u * (uint32_t)sizeof(float), Q4_QSA_HEADS_Q, rc32, rs32);
+            for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
+                float *dk = kt + (size_t)kh * 256u;
+                q4_rms_norm_f32(dk, dk, knw, 256u, eps, knp1, 0);
+            }
+            q4_hvx_rope_neox64_heads_f32_v81(kt, 256u * (uint32_t)sizeof(float), Q4_QSA_HEADS_KV, rc32, rs32);
+        } else
+#endif
+        {
+            for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
+                float *dst = qht + (size_t)h * 256u;
+                q4_rms_norm_f32(dst, qft + (size_t)h * 512u, qnw, 256u, eps, qnp1, use_ref);
+                q4_rope_neox_f32(dst, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+            }
+            for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
+                float *dk = kt + (size_t)kh * 256u;
+                q4_rms_norm_f32(dk, dk, knw, 256u, eps, knp1, use_ref);
+                q4_rope_neox_f32(dk, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+            }
         }
         int rc = qsa_kv_store(ctx, slot, pos, kt, v_raw + (size_t)t * 512u, v_center);
         if (rc != Q4_OK) return rc;
@@ -924,6 +943,16 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const float *iq_t = iq_raw + (size_t)t * 512u;
             for (uint32_t ih = 0u; ih < 4u; ih++) {
                 q4_rms_norm_f32(qi[ih], iq_t + ih * Q4_QSA_IDX_DIM, iqnw, Q4_QSA_IDX_DIM, eps, iqnp1, 1);
+            }
+#ifdef __hexagon__
+            if (!use_ref) {
+                float irc32[32] __attribute__((aligned(128)));
+                float irs32[32] __attribute__((aligned(128)));
+                q4_rope_sincos_f32(irc32, irs32, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
+                q4_hvx_rope_neox64_heads_f32_v81(&qi[0][0], Q4_QSA_IDX_DIM * (uint32_t)sizeof(float), 4u, irc32, irs32);
+            } else
+#endif
+            for (uint32_t ih = 0u; ih < 4u; ih++) {
                 q4_rope_neox_f32(qi[ih], Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
             }
             uint32_t n_bid = n_kv >> 2;

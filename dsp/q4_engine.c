@@ -251,11 +251,10 @@ void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps) {
     for (uint32_t i = 0u; i < d; i++) out[i] = x[i] * inv;
 }
 
-/* 1M-context safe NeoX half-split RoPE (rot_dim = 64 for QSA, 128 for DFlash2).
- * Uses double-precision Cody-Waite modular reduction modulo 2*pi so pos=1,048,576+
- * retains full FP32 sin/cos precision on high-frequency dims! */
-void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
-                      int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope) {
+/* 1M-context safe Cody-Waite double sin/cos table computed ONCE per token position! */
+void q4_rope_sincos_f32(float *cos_out, float *sin_out, uint32_t rot_dim,
+                        const double *inv_freq, int32_t pos_t, int32_t pos_h,
+                        int32_t pos_w, int is_mrope) {
     static const double INV_TWO_PI = 0.159154943091895335768883763372514362;
     /* Exact Cody-Waite split of 2*pi: HI has 24 trailing zero mantissa bits */
     static const double TWO_PI_HI  = 6.283185307179586231995926937088370323e+00;
@@ -273,6 +272,39 @@ void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
         if (fabs(angle) > 3.14159265358979323846) {
             double k = floor(angle * INV_TWO_PI + 0.5);
             angle = (angle - k * TWO_PI_HI) - k * TWO_PI_LO;
+        }
+        cos_out[p] = (float)cos(angle);
+        sin_out[p] = (float)sin(angle);
+    }
+}
+
+void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
+                      int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope) {
+    float cos_b[64] __attribute__((aligned(128)));
+    float sin_b[64] __attribute__((aligned(128)));
+    const uint32_t half = rot_dim >> 1;
+    if (half <= 64u) {
+        q4_rope_sincos_f32(cos_b, sin_b, rot_dim, inv_freq, pos_t, pos_h, pos_w, is_mrope);
+        for (uint32_t p = 0u; p < half; p++) {
+            float c = cos_b[p], s = sin_b[p];
+            float a = x[p], b = x[p + half];
+            x[p]        = a * c - b * s;
+            x[p + half] = a * s + b * c;
+        }
+        return;
+    }
+    for (uint32_t p = 0u; p < half; p++) {
+        int32_t pos = pos_t;
+        if (is_mrope) {
+            uint32_t sec = p % 3u;
+            pos = (sec == 0u) ? pos_t : ((sec == 1u) ? pos_h : pos_w);
+        }
+        double dp    = (pos >= 0) ? (double)(uint32_t)pos : (double)pos;
+        double angle = dp * inv_freq[p];
+        if (fabs(angle) > 3.14159265358979323846) {
+            double k = floor(angle * 0.159154943091895335768883763372514362 + 0.5);
+            angle = (angle - k * 6.283185307179586231995926937088370323e+00)
+                  - k * 2.449293598294706413580420064234383276e-16;
         }
         float c = (float)cos(angle);
         float s = (float)sin(angle);

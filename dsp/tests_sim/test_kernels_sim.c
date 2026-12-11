@@ -1078,6 +1078,191 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/B1-DFlash2: Multi-head RoPE-64/128, DFlash2 SwiGLU, d=128 FP16/FP32 GQA-8 SWA */
+            {
+                extern void q4_hvx_rope_neox64_heads_f32_v81(float *, uint32_t, uint32_t, const float *, const float *);
+                extern void q4_hvx_rope_neox128_heads_f32_v81(float *, uint32_t, uint32_t, const float *, const float *);
+                extern void q4_hvx_swiglu_inplace_f32_v81(float *, const float *, uint32_t);
+                extern void q4_hvx_gqa8_step_d128_f16kv_v81(const float *, const uint16_t *, const uint16_t *,
+                                                            float, float *, float *, float *);
+                extern void q4_hvx_gqa8_step_d128_f32_v81(const float *, const float *, const float *,
+                                                          float, float *, float *, float *);
+                static float rp_r[16 * 256] __attribute__((aligned(128)));
+                static float rp_h[16 * 256] __attribute__((aligned(128)));
+                static float rcos[64]       __attribute__((aligned(128)));
+                static float rsin[64]       __attribute__((aligned(128)));
+                static double invf[64];
+                static float df_mg_r[512]   __attribute__((aligned(128)));
+                static float df_mg_h[512]   __attribute__((aligned(128)));
+                static float df_mu[512]     __attribute__((aligned(128)));
+                static float sw_q[8 * 128]  __attribute__((aligned(128)));
+                static uint16_t sw_kf[12][128] __attribute__((aligned(128)));
+                static uint16_t sw_vf[12][128] __attribute__((aligned(128)));
+                static float sw_k32[4][128] __attribute__((aligned(128)));
+                static float sw_v32[4][128] __attribute__((aligned(128)));
+                static float sw_ar[8 * 128] __attribute__((aligned(128)));
+                static float sw_ah[8 * 128] __attribute__((aligned(128)));
+                static float sw_mm[32]      __attribute__((aligned(128)));
+                static float sw_ls[32]      __attribute__((aligned(128)));
+                uint32_t rs = 0xD2F5A801u;
+                for (int i = 0; i < 64; i++) invf[i] = 1.0 / pow(10000000.0, (2.0 * (double)i) / 128.0);
+                for (int i = 0; i < 16 * 256; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    rp_r[i] = rp_h[i] = ((float)(int16_t)(rs >> 16)) * 0.0002f;
+                }
+                /* RoPE-64 across 16 Q heads at pos=1,048,575 (1M-context exact Cody-Waite!) */
+                const double INV_2PI = 0.159154943091895335768883763372514362;
+                const double TWO_PI_HI = 6.283185307179586231995926937088370323e+00;
+                const double TWO_PI_LO = 2.449293598294706413580420064234383276e-16;
+                c0 = hexagon_sim_read_pcycles();
+                for (int h = 0; h < 16; h++) {
+                    float *x = rp_r + h * 256;
+                    for (int p = 0; p < 32; p++) {
+                        double ang = 1048575.0 * invf[p];
+                        if (fabs(ang) > 3.14159265358979323846) {
+                            double k = floor(ang * INV_2PI + 0.5);
+                            ang = (ang - k * TWO_PI_HI) - k * TWO_PI_LO;
+                        }
+                        float cc = (float)cos(ang), ss = (float)sin(ang);
+                        float a = x[p], b = x[p + 32];
+                        x[p] = a * cc - b * ss; x[p + 32] = a * ss + b * cc;
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_r64_old = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                for (int p = 0; p < 32; p++) {
+                    double ang = 1048575.0 * invf[p];
+                    if (fabs(ang) > 3.14159265358979323846) {
+                        double k = floor(ang * INV_2PI + 0.5);
+                        ang = (ang - k * TWO_PI_HI) - k * TWO_PI_LO;
+                    }
+                    rcos[p] = (float)cos(ang); rsin[p] = (float)sin(ang);
+                }
+                q4_hvx_rope_neox64_heads_f32_v81(rp_h, 256u * 4u, 16u, rcos, rsin);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_r64_new = c1 - c0;
+                float r64_err = 0.0f;
+                for (int i = 0; i < 16 * 256; i++) { float e = fabsf(rp_h[i] - rp_r[i]); if (e > r64_err) r64_err = e; }
+                if (!(r64_err < 1e-6f)) { printf("FAIL DF rope64 err=%.3e\n", (double)r64_err); fails++; }
+
+                /* RoPE-128 across 16 DFlash2 heads */
+                for (int i = 0; i < 16 * 128; i++) rp_r[i] = rp_h[i] = ((float)(int16_t)(i * 73 - 5000)) * 0.0002f;
+                for (int p = 0; p < 64; p++) {
+                    double ang = 4097.0 * invf[p];
+                    if (fabs(ang) > 3.14159265358979323846) {
+                        double k = floor(ang * INV_2PI + 0.5);
+                        ang = (ang - k * TWO_PI_HI) - k * TWO_PI_LO;
+                    }
+                    rcos[p] = (float)cos(ang); rsin[p] = (float)sin(ang);
+                }
+                for (int h = 0; h < 16; h++) {
+                    float *x = rp_r + h * 128;
+                    for (int p = 0; p < 64; p++) {
+                        float a = x[p], b = x[p + 64];
+                        x[p] = a * rcos[p] - b * rsin[p]; x[p + 64] = a * rsin[p] + b * rcos[p];
+                    }
+                }
+                q4_hvx_rope_neox128_heads_f32_v81(rp_h, 128u * 4u, 16u, rcos, rsin);
+                float r128_err = 0.0f;
+                for (int i = 0; i < 16 * 128; i++) { float e = fabsf(rp_h[i] - rp_r[i]); if (e > r128_err) r128_err = e; }
+                if (!(r128_err < 1e-6f)) { printf("FAIL DF rope128 err=%.3e\n", (double)r128_err); fails++; }
+
+                /* DFlash2 SwiGLU inplace (512) */
+                for (int i = 0; i < 512; i++) {
+                    rs = rs * 1664525u + 1013904223u; df_mg_r[i] = df_mg_h[i] = ((float)(int16_t)(rs >> 16)) * 0.0003f;
+                    rs = rs * 1664525u + 1013904223u; df_mu[i] = ((float)(int16_t)(rs >> 16)) * 0.0002f;
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 512; i++) {
+                    float g = df_mg_r[i];
+                    float sg = (g >= 0.0f) ? (g / (1.0f + expf(-g))) : ((g * expf(g)) / (1.0f + expf(g)));
+                    df_mg_r[i] = sg * df_mu[i];
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sg_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_swiglu_inplace_f32_v81(df_mg_h, df_mu, 512u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sg_h = c1 - c0;
+                float sg_err = 0.0f;
+                for (int i = 0; i < 512; i++) {
+                    float e = fabsf(df_mg_h[i] - df_mg_r[i]) / (1.0f + fabsf(df_mg_r[i]));
+                    if (e > sg_err) sg_err = e;
+                }
+                if (!(sg_err < 2e-6f)) { printf("FAIL DF swiglu rel=%.3e\n", (double)sg_err); fails++; }
+
+                /* DFlash2 SWA d=128 (12 FP16 ring cells + 4 FP32 block cells) */
+                for (int i = 0; i < 8 * 128; i++) { rs = rs * 1664525u + 1013904223u; sw_q[i] = ((float)(int16_t)(rs >> 16)) * 0.0002f; }
+                for (int c = 0; c < 12; c++)
+                    for (int d = 0; d < 128; d++) {
+                        rs = rs * 1664525u + 1013904223u; sw_kf[c][d] = q4_f32_to_f16_bits(((float)(int16_t)(rs >> 16)) * 0.0002f);
+                        rs = rs * 1664525u + 1013904223u; sw_vf[c][d] = q4_f32_to_f16_bits(((float)(int16_t)(rs >> 16)) * 0.0002f);
+                    }
+                for (int c = 0; c < 4; c++)
+                    for (int d = 0; d < 128; d++) {
+                        rs = rs * 1664525u + 1013904223u; sw_k32[c][d] = ((float)(int16_t)(rs >> 16)) * 0.0002f;
+                        rs = rs * 1664525u + 1013904223u; sw_v32[c][d] = ((float)(int16_t)(rs >> 16)) * 0.0002f;
+                    }
+                float mr[8], lr[8], vf_t[128] __attribute__((aligned(128)));
+                for (int g = 0; g < 8; g++) { mr[g] = -3.402823466e+38f; lr[g] = 0.0f; }
+                for (int g = 0; g < 32; g++) { sw_mm[g] = -3.402823466e+38f; sw_ls[g] = 0.0f; }
+                memset(sw_ar, 0, sizeof(sw_ar)); memset(sw_ah, 0, sizeof(sw_ah));
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 12; c++) {
+                    for (int d = 0; d < 128; d++) vf_t[d] = q4_f16_to_f32_bits(sw_vf[c][d]);
+                    for (int g = 0; g < 8; g++) {
+                        float sc = q4_hvx_dot_f16_f32_v81(sw_kf[c], sw_q + g * 128, 128u) * 0.0883883476f;
+                        if (sc > mr[g]) {
+                            float ep = (mr[g] == -3.402823466e+38f) ? 0.0f : expf(mr[g] - sc);
+                            lr[g] = lr[g] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(sw_ar + g * 128, vf_t, ep, 1.0f, 128u);
+                            mr[g] = sc;
+                        } else {
+                            float p = expf(sc - mr[g]); lr[g] += p;
+                            q4_hvx_vec_axpy_f32_v81(sw_ar + g * 128, vf_t, p, 128u);
+                        }
+                    }
+                }
+                for (int c = 0; c < 4; c++) {
+                    for (int g = 0; g < 8; g++) {
+                        float sc = q4_hvx_dot_f32_f32_v81(sw_q + g * 128, sw_k32[c], 128u) * 0.0883883476f;
+                        if (sc > mr[g]) {
+                            float ep = (mr[g] == -3.402823466e+38f) ? 0.0f : expf(mr[g] - sc);
+                            lr[g] = lr[g] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(sw_ar + g * 128, sw_v32[c], ep, 1.0f, 128u);
+                            mr[g] = sc;
+                        } else {
+                            float p = expf(sc - mr[g]); lr[g] += p;
+                            q4_hvx_vec_axpy_f32_v81(sw_ar + g * 128, sw_v32[c], p, 128u);
+                        }
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sw_old = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 12; c++)
+                    q4_hvx_gqa8_step_d128_f16kv_v81(sw_q, sw_kf[c], sw_vf[c], 0.0883883476f, sw_ah, sw_mm, sw_ls);
+                for (int c = 0; c < 4; c++)
+                    q4_hvx_gqa8_step_d128_f32_v81(sw_q, sw_k32[c], sw_v32[c], 0.0883883476f, sw_ah, sw_mm, sw_ls);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sw_new = c1 - c0;
+
+                float sw_err = 0.0f;
+                for (int g = 0; g < 8; g++)
+                    for (int d = 0; d < 128; d++) {
+                        float e = fabsf(sw_ah[g * 128 + d] / sw_ls[g] - sw_ar[g * 128 + d] / lr[g]);
+                        if (e > sw_err) sw_err = e;
+                    }
+                if (!(sw_err < 1e-5f)) { printf("FAIL DF swa_d128 err=%.3e\n", (double)sw_err); fails++; }
+                printf("[AB] DF rope64(16h@1M): old=%llu new=%llu (%.1fx, err=%.1e/%.1e) | swiglu(512): C=%llu HVX=%llu (%.1fx, err=%.1e) | swa_d128(12f16+4f32): old=%llu new=%llu (%.2fx, err=%.1e)\n",
+                       cyc_r64_old, cyc_r64_new, (double)cyc_r64_old / (double)(cyc_r64_new ? cyc_r64_new : 1u), (double)r64_err, (double)r128_err,
+                       cyc_sg_c, cyc_sg_h, (double)cyc_sg_c / (double)(cyc_sg_h ? cyc_sg_h : 1u), (double)sg_err,
+                       cyc_sw_old, cyc_sw_new, (double)cyc_sw_old / (double)(cyc_sw_new ? cyc_sw_new : 1u), (double)sw_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
