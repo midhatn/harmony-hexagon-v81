@@ -679,16 +679,21 @@ int q4_spec_dflash2_block_ref(q4_engine_ctx_t *ctx, const float *blk_embd,
 
         for (uint32_t b = 0u; b < B; b++) {
             int32_t bp = (int32_t)(anchor_pos + b);
+            float df_c[64] __attribute__((aligned(128)));
+            float df_s[64] __attribute__((aligned(128)));
+            q4_rope_neox_sincos_f32(Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0, df_c, df_s);
+            float *qb = q_blk + (size_t)b * 2048u;
             for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
-                float *qh = q_blk + (size_t)b * 2048u + h * 128u;
+                float *qh = qb + h * 128u;
                 q4_rms_norm_f32(qh, qh, qnw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(qh, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
             }
+            q4_rope_neox_apply_f32(qb, Q4_DF_HEADS_Q, 128u, Q4_DF_ROTARY_DIM, df_c, df_s, use_r);
+            float *kb = k_blk + (size_t)b * 256u;
             for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                float *khp = k_blk + (size_t)b * 256u + kh * 128u;
+                float *khp = kb + kh * 128u;
                 q4_rms_norm_f32(khp, khp, knw, 128u, eps, p1, use_r);
-                q4_rope_neox_f32(khp, Q4_DF_ROTARY_DIM, ctx->df_inv_freq, bp, bp, bp, 0);
             }
+            q4_rope_neox_apply_f32(kb, Q4_DF_HEADS_KV, 128u, Q4_DF_ROTARY_DIM, df_c, df_s, use_r);
         }
 
         /* 4. Sliding-window context + bidirectional 8-row block attention (online softmax) */

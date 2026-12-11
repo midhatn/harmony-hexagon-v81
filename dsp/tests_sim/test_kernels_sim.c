@@ -1078,6 +1078,114 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Cached HVX sincos + zero-spill bare-metal HVX NeoX RoPE (QSA 18h rot=64 & DF 18h rot=128) A/B! */
+            {
+                extern void q4_hvx_sincos_f32_v81(const float *, float *, float *, uint32_t);
+                extern void q4_hvx_rope_neox64_f32_v81(float *, uint32_t, uint32_t, const float *, const float *);
+                extern void q4_hvx_rope_neox128_f32_v81(float *, uint32_t, uint32_t, const float *, const float *);
+                static float rp_r64[18 * 256] __attribute__((aligned(128)));
+                static float rp_h64[18 * 256] __attribute__((aligned(128)));
+                static float rp_r128[18 * 128] __attribute__((aligned(128)));
+                static float rp_h128[18 * 128] __attribute__((aligned(128)));
+                static float rp_a[64] __attribute__((aligned(128)));
+                static float rp_c[64] __attribute__((aligned(128)));
+                static float rp_s[64] __attribute__((aligned(128)));
+                static const double INV_2PI = 0.159154943091895335768883763372514362;
+                static const double TPI_HI  = 6.283185307179586231995926937088370323e+00;
+                static const double TPI_LO  = 2.449293598294706413580420064234383276e-16;
+                double invf[64];
+                for (int p = 0; p < 64; p++) invf[p] = pow(10000000.0, -2.0 * (double)p / 128.0);
+                uint32_t rs = 0x41C30001u;
+                for (int i = 0; i < 18 * 256; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    rp_r64[i] = rp_h64[i] = ((float)(int16_t)(rs >> 16)) * 0.0005f;
+                }
+                for (int i = 0; i < 18 * 128; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    rp_r128[i] = rp_h128[i] = ((float)(int16_t)(rs >> 16)) * 0.0005f;
+                }
+                /* Old: 18 per-head Cody-Waite scalar RoPE at 1M context pos=1,048,575 */
+                c0 = hexagon_sim_read_pcycles();
+                for (int h = 0; h < 18; h++) {
+                    float *xh = rp_r64 + h * 256;
+                    for (int p = 0; p < 32; p++) {
+                        double ang = 1048575.0 * invf[p];
+                        if (fabs(ang) > 3.14159265358979323846) {
+                            double k = floor(ang * INV_2PI + 0.5);
+                            ang = (ang - k * TPI_HI) - k * TPI_LO;
+                        }
+                        float c = (float)cos(ang), s = (float)sin(ang);
+                        float a = xh[p], b = xh[p + 32];
+                        xh[p] = a * c - b * s; xh[p + 32] = a * s + b * c;
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rp64_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                for (int p = 0; p < 32; p++) {
+                    double ang = 1048575.0 * invf[p];
+                    if (fabs(ang) > 3.14159265358979323846) {
+                        double k = floor(ang * INV_2PI + 0.5);
+                        ang = (ang - k * TPI_HI) - k * TPI_LO;
+                    }
+                    rp_a[p] = (float)ang;
+                }
+                q4_hvx_sincos_f32_v81(rp_a, rp_c, rp_s, 32u);
+                q4_hvx_rope_neox64_f32_v81(rp_h64, 18u, 256u * 4u, rp_c, rp_s);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rp64_new = c1 - c0;
+                float err64 = 0.0f;
+                for (int i = 0; i < 18 * 256; i++) { float e = fabsf(rp_h64[i] - rp_r64[i]); if (e > err64) err64 = e; }
+                /* DFlash2 rot=128, 18 heads */
+                c0 = hexagon_sim_read_pcycles();
+                for (int h = 0; h < 18; h++) {
+                    float *xh = rp_r128 + h * 128;
+                    for (int p = 0; p < 64; p++) {
+                        double ang = 4096.0 * invf[p];
+                        if (fabs(ang) > 3.14159265358979323846) {
+                            double k = floor(ang * INV_2PI + 0.5);
+                            ang = (ang - k * TPI_HI) - k * TPI_LO;
+                        }
+                        float c = (float)cos(ang), s = (float)sin(ang);
+                        float a = xh[p], b = xh[p + 64];
+                        xh[p] = a * c - b * s; xh[p + 64] = a * s + b * c;
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rp128_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                for (int p = 0; p < 64; p++) {
+                    double ang = 4096.0 * invf[p];
+                    if (fabs(ang) > 3.14159265358979323846) {
+                        double k = floor(ang * INV_2PI + 0.5);
+                        ang = (ang - k * TPI_HI) - k * TPI_LO;
+                    }
+                    rp_a[p] = (float)ang;
+                }
+                q4_hvx_sincos_f32_v81(rp_a, rp_c, rp_s, 64u);
+                q4_hvx_rope_neox128_f32_v81(rp_h128, 18u, 128u * 4u, rp_c, rp_s);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_rp128_new = c1 - c0;
+                float err128 = 0.0f;
+                for (int i = 0; i < 18 * 128; i++) { float e = fabsf(rp_h128[i] - rp_r128[i]); if (e > err128) err128 = e; }
+                /* Exact sincos accuracy check over [-pi, pi] */
+                float sc_err = 0.0f;
+                for (int p = 0; p < 64; p++) {
+                    float ce = fabsf(rp_c[p] - cosf(rp_a[p]));
+                    float se = fabsf(rp_s[p] - sinf(rp_a[p]));
+                    if (ce > sc_err) sc_err = ce;
+                    if (se > sc_err) sc_err = se;
+                }
+                if (!(err64 < 4e-6f) || !(err128 < 4e-6f) || !(sc_err < 3e-7f)) {
+                    printf("FAIL C3 HVX RoPE err64=%.3e err128=%.3e sc=%.3e\n", (double)err64, (double)err128, (double)sc_err);
+                    fails++;
+                }
+                printf("[AB] C3 RoPE QSA(18h,rot64@1M): old=%llu new=%llu (%.1fx, err=%.1e) | DF(18h,rot128): old=%llu new=%llu (%.1fx, err=%.1e) | sc_err=%.1e\n",
+                       cyc_rp64_old, cyc_rp64_new, (double)cyc_rp64_old / (double)(cyc_rp64_new ? cyc_rp64_new : 1u), (double)err64,
+                       cyc_rp128_old, cyc_rp128_new, (double)cyc_rp128_old / (double)(cyc_rp128_new ? cyc_rp128_new : 1u), (double)err128,
+                       (double)sc_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
