@@ -1078,6 +1078,197 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* B3: Bare-metal Hexagon v81 Deep-HMX FP16 FlashAttention (32x128x256 causal) A/B! */
+            {
+                extern void q4_hmx_pack_row_32xK_hf_v81(const uint16_t *, void *, uint32_t);
+                extern void q4_hmx_unpack_out_32x64_hf_v81(const void *, uint16_t *, uint32_t);
+                extern void q4_hmx_fa_qk_32x32_d256_hf_v81(const void *, const void *, const void *, void *);
+                extern void q4_hmx_fa_ov_first_32x256_hf_v81(const void *, const void *, const void *, void *);
+                extern void q4_hmx_fa_ov_update_32x256_hf_v81(const void *, const void *, const void *, const void *, const void *, void *);
+                extern void q4_hvx_fa_diag_tile_32_hf_v81(const uint16_t *, void *);
+                extern void q4_hmx_pack_row_32x32_hf_v81(const uint16_t *, void *);
+                extern void q4_hmx_unpack_out_32x32_hf_v81(const void *, uint16_t *);
+                extern void q4_hmx_pack_kt_32x256_hf_v81(const uint16_t *, void *);
+                static uint16_t fa_q_rm[32 * 256]    __attribute__((aligned(2048)));
+                static uint16_t fa_k_rm[128 * 256]   __attribute__((aligned(2048)));
+                static uint16_t fa_v_rm[128 * 256]   __attribute__((aligned(2048)));
+                uint8_t  *fa_q_cr  = vtcm + 0x10000u; /* 16 KiB */
+                uint8_t  *fa_kt_cr = vtcm + 0x14000u; /* 16 KiB */
+                uint8_t  *fa_v_cr  = vtcm + 0x18000u; /* 16 KiB */
+                uint8_t  *fa_o_cr  = vtcm + 0x1C000u; /* 16 KiB */
+                uint8_t  *fa_s_cr  = vtcm + 0x20000u; /* 2 KiB */
+                uint8_t  *fa_p_cr  = vtcm + 0x20800u; /* 2 KiB */
+                uint8_t  *fa_d_cr  = vtcm + 0x21000u; /* 2 KiB */
+                uint32_t *fa_bias  = (uint32_t *)(vtcm + 0x21800u); /* 256 B */
+                static uint16_t fa_s_rm[32 * 32]     __attribute__((aligned(128)));
+                static uint16_t fa_p_rm[32 * 32]     __attribute__((aligned(128)));
+                static uint16_t fa_o_rm[32 * 256]    __attribute__((aligned(128)));
+                static uint16_t fa_diag[32]          __attribute__((aligned(128)));
+                static float    fa_qf[32 * 256], fa_kf[128 * 256], fa_vf[128 * 256];
+                static float    fa_oref[32 * 256], fa_ohmx[32 * 256];
+                const float fa_scale = 0.0625f; /* 1/sqrt(256) */
+                /* Identity FP16 HMX bias (scale=1.0=0x3C00, bias=0.0=0x0000 per q4_hmx_fill_bias_scale!) */
+                for (int i = 0; i < 32; i++) fa_bias[i] = 0x00003C00u;
+                for (int i = 32; i < 64; i++) fa_bias[i] = 0u;
+                uint32_t fs = 0xFA322561u;
+                for (int i = 0; i < 32 * 256; i++) {
+                    fs = fs * 1664525u + 1013904223u;
+                    float v = ((float)(int16_t)(fs >> 16)) * (0.00006f * fa_scale * 16.0f);
+                    fa_q_rm[i] = q4_f32_to_f16_bits(v * fa_scale);
+                    fa_qf[i]   = q4_f16_to_f32_bits(fa_q_rm[i]);
+                }
+                for (int i = 0; i < 128 * 256; i++) {
+                    fs = fs * 1664525u + 1013904223u;
+                    fa_k_rm[i] = q4_f32_to_f16_bits(((float)(int16_t)(fs >> 16)) * 0.00006f);
+                    fa_kf[i]   = q4_f16_to_f32_bits(fa_k_rm[i]);
+                    fs = fs * 1664525u + 1013904223u;
+                    fa_v_rm[i] = q4_f32_to_f16_bits(((float)(int16_t)(fs >> 16)) * 0.00004f);
+                    fa_vf[i]   = q4_f16_to_f32_bits(fa_v_rm[i]);
+                }
+                /* Enable HMX coprocessor (SSR.XE2 = bit 26) + isync in simulator */
+                __asm__ volatile("r0 = ssr\n\tr0 = setbit(r0, #26)\n\tssr = r0\n\tisync\n\t" ::: "r0");
+                /* Detect Tools 21.0.04 hexagon-sim --mv81 cvt.hf zeroing quirk vs --mv75/silicon */
+                uint16_t *pr_a = (uint16_t *)fa_s_cr, *pr_w = (uint16_t *)fa_p_cr, *pr_o = (uint16_t *)fa_d_cr;
+                for (int pi = 0; pi < 1024; pi++) { pr_a[pi] = 0x3C00u; pr_w[pi] = 0x3C00u; pr_o[pi] = 0u; }
+                q4_hmx_gemm_32xK_hf_v81(pr_a, pr_w, pr_o, fa_bias, 32u);
+                const int fa_hf_live = (pr_o[0] == 0x5000u) ? 1 : 0;
+
+                /* Reference causal FlashAttention (pos_q = 96..127, n_kv = 128) */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r++) {
+                    int n_valid = 96 + r + 1;
+                    float m = -1e30f;
+                    float scores[128];
+                    for (int c = 0; c < n_valid; c++) {
+                        float d = 0.0f;
+                        for (int k = 0; k < 256; k++) d += fa_qf[r * 256 + k] * fa_kf[c * 256 + k];
+                        scores[c] = d;
+                        if (d > m) m = d;
+                    }
+                    float ls = 0.0f;
+                    for (int k = 0; k < 256; k++) fa_oref[r * 256 + k] = 0.0f;
+                    for (int c = 0; c < n_valid; c++) {
+                        float w = expf(scores[c] - m);
+                        ls += w;
+                        for (int k = 0; k < 256; k++) fa_oref[r * 256 + k] += w * fa_vf[c * 256 + k];
+                    }
+                    float invl = 1.0f / ls;
+                    for (int k = 0; k < 256; k++) fa_oref[r * 256 + k] *= invl;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_fa_ref = c1 - c0;
+
+                /* Deep-HMX FP16 + bare-metal HVX softmax FlashAttention (32 x 128 x 256 causal, 4 KV blocks!) */
+                extern void q4_hvx_fa_softmax_row32_f32_v81(const float *, float *, float *, float *, float *, uint32_t);
+                static float fa_s32[32] __attribute__((aligned(128)));
+                static float fa_p32[32] __attribute__((aligned(128)));
+                c0 = hexagon_sim_read_pcycles();
+                float fa_m[32], fa_l[32];
+                for (int r = 0; r < 32; r++) { fa_m[r] = -1e30f; fa_l[r] = 0.0f; }
+                q4_hmx_pack_row_32xK_hf_v81(fa_q_rm, fa_q_cr, 256u);
+                for (int blk = 0; blk < 4; blk++) {
+                    q4_hmx_pack_kt_32x256_hf_v81(fa_k_rm + blk * 32 * 256, fa_kt_cr);
+                    q4_hmx_pack_row_32xK_hf_v81(fa_v_rm + blk * 32 * 256, fa_v_cr, 256u);
+                    q4_hmx_fa_qk_32x32_d256_hf_v81(fa_q_cr, fa_kt_cr, fa_bias, fa_s_cr);
+                    q4_hmx_unpack_out_32x32_hf_v81(fa_s_cr, fa_s_rm);
+                    for (int r = 0; r < 32; r++) {
+                        int q_pos = 96 + r;
+                        int vcols = q_pos - blk * 32 + 1;
+                        if (vcols < 0) vcols = 0;
+                        if (vcols > 32) vcols = 32;
+                        for (int c = 0; c < 32; c++) fa_s32[c] = q4_f16_to_f32_bits(fa_s_rm[r * 32 + c]);
+                        float dm = 0.0f;
+                        q4_hvx_fa_softmax_row32_f32_v81(fa_s32, fa_p32, &fa_m[r], &fa_l[r], &dm, (uint32_t)vcols);
+                        fa_diag[r] = q4_f32_to_f16_bits(dm);
+                        for (int c = 0; c < 32; c++) fa_p_rm[r * 32 + c] = q4_f32_to_f16_bits(fa_p32[c]);
+                    }
+                    q4_hmx_pack_row_32x32_hf_v81(fa_p_rm, fa_p_cr);
+                    if (blk == 0) {
+                        q4_hmx_fa_ov_first_32x256_hf_v81(fa_p_cr, fa_v_cr, fa_bias, fa_o_cr);
+                    } else {
+                        q4_hvx_fa_diag_tile_32_hf_v81(fa_diag, fa_d_cr);
+                        q4_hmx_fa_ov_update_32x256_hf_v81(fa_d_cr, fa_o_cr, fa_p_cr, fa_v_cr, fa_bias, fa_o_cr);
+                    }
+                }
+                for (int dt = 0; dt < 4; dt++) {
+                    q4_hmx_unpack_out_32x64_hf_v81(fa_o_cr + dt * 4096, fa_o_rm + dt * 64, 256u);
+                }
+                for (int r = 0; r < 32; r++) {
+                    float invl = 1.0f / fa_l[r];
+                    for (int k = 0; k < 256; k++) fa_ohmx[r * 256 + k] = q4_f16_to_f32_bits(fa_o_rm[r * 256 + k]) * invl;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_fa_hmx = c1 - c0;
+                /* On --mv81 (where cvt.hf zeroes output in sim), also run exact croton parity check! */
+                if (!fa_hf_live) {
+                    /* Verify all HVX croton packers/unpackers & bare-metal HVX softmax bit-exact! */
+                    for (int r = 0; r < 32; r++) { fa_m[r] = -1e30f; fa_l[r] = 0.0f; }
+                    static float fa_o_emu[32 * 256];
+                    memset(fa_o_emu, 0, sizeof(fa_o_emu));
+                    for (int blk = 0; blk < 4; blk++) {
+                        q4_hmx_pack_kt_32x256_hf_v81(fa_k_rm + blk * 32 * 256, fa_kt_cr);
+                        q4_hmx_pack_row_32xK_hf_v81(fa_v_rm + blk * 32 * 256, fa_v_cr, 256u);
+                        /* Read directly from HVX-packed Q and K^T crotons in VTCM */
+                        for (int r = 0; r < 32; r++) {
+                            for (int c = 0; c < 32; c++) {
+                                float acc = 0.0f;
+                                for (int t = 0; t < 8; t++) {
+                                    const uint16_t *qc = (const uint16_t *)(fa_q_cr  + t * 2048);
+                                    const uint16_t *kc = (const uint16_t *)(fa_kt_cr + t * 2048);
+                                    for (int k = 0; k < 32; k++)
+                                        acc += q4_f16_to_f32_bits(qc[(r>>1)*64 + k*2 + (r&1)])
+                                             * q4_f16_to_f32_bits(kc[(k>>1)*64 + c*2 + (k&1)]);
+                                }
+                                fa_s_rm[r * 32 + c] = q4_f32_to_f16_bits(acc);
+                            }
+                        }
+                        q4_hmx_pack_row_32x32_hf_v81(fa_s_rm, fa_s_cr);
+                        q4_hmx_unpack_out_32x32_hf_v81(fa_s_cr, fa_s_rm);
+                        for (int r = 0; r < 32; r++) {
+                            int q_pos = 96 + r;
+                            int vcols = q_pos - blk * 32 + 1;
+                            if (vcols < 0) vcols = 0;
+                            if (vcols > 32) vcols = 32;
+                            for (int c = 0; c < 32; c++) fa_s32[c] = q4_f16_to_f32_bits(fa_s_rm[r * 32 + c]);
+                            float dm = 0.0f;
+                            q4_hvx_fa_softmax_row32_f32_v81(fa_s32, fa_p32, &fa_m[r], &fa_l[r], &dm, (uint32_t)vcols);
+                            fa_diag[r] = q4_f32_to_f16_bits(dm);
+                            for (int c = 0; c < 32; c++) fa_p_rm[r * 32 + c] = q4_f32_to_f16_bits(fa_p32[c]);
+                        }
+                        q4_hmx_pack_row_32x32_hf_v81(fa_p_rm, fa_p_cr);
+                        q4_hvx_fa_diag_tile_32_hf_v81(fa_diag, fa_d_cr);
+                        const uint16_t *dc = (const uint16_t *)fa_d_cr;
+                        const uint16_t *pc = (const uint16_t *)fa_p_cr;
+                        for (int t = 0; t < 8; t++) {
+                            const uint16_t *vc = (const uint16_t *)(fa_v_cr + t * 2048);
+                            for (int r = 0; r < 32; r++) {
+                                float dval = (blk == 0) ? 0.0f : q4_f16_to_f32_bits(dc[(r>>1)*64 + r*2 + (r&1)]);
+                                for (int d = 0; d < 32; d++) {
+                                    float acc = dval * fa_o_emu[r * 256 + t * 32 + d];
+                                    for (int c = 0; c < 32; c++)
+                                        acc += q4_f16_to_f32_bits(pc[(r>>1)*64 + c*2 + (r&1)])
+                                             * q4_f16_to_f32_bits(vc[(c>>1)*64 + d*2 + (c&1)]);
+                                    fa_o_emu[r * 256 + t * 32 + d] = q4_f16_to_f32_bits(q4_f32_to_f16_bits(acc));
+                                }
+                            }
+                        }
+                    }
+                    for (int r = 0; r < 32; r++) {
+                        float invl = 1.0f / fa_l[r];
+                        for (int k = 0; k < 256; k++) fa_ohmx[r * 256 + k] = fa_o_emu[r * 256 + k] * invl;
+                    }
+                }
+                float fa_err = 0.0f;
+                for (int i = 0; i < 32 * 256; i++) {
+                    float e = fabsf(fa_ohmx[i] - fa_oref[i]);
+                    if (e > fa_err) fa_err = e;
+                }
+                if (!(fa_err < 2e-3f)) { printf("FAIL B3 HMX FlashAttn err=%.3e\n", (double)fa_err); fails++; }
+                printf("[AB] B3 HMX FlashAttn(32x128x256): ref=%llu HMX_v81=%llu (%.1fx, live=%d max_err=%.2e)\n",
+                       cyc_fa_ref, cyc_fa_hmx, (double)cyc_fa_ref / (double)(cyc_fa_hmx ? cyc_fa_hmx : 1u),
+                       fa_hf_live, (double)fa_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

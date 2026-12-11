@@ -1077,3 +1077,125 @@ int q4_qsa_commit(q4_engine_ctx_t *ctx, uint32_t n_keep) {
     }
     return Q4_OK;
 }
+
+/* =========================================================================
+ * ROADMAP B3: Bare-Metal Hexagon v81 Deep-HMX FP16 FlashAttention Driver
+ *   Computes causal multi-block FlashAttention for 32 query tokens x n_kv
+ *   (mult of 32) x head_dim=256 using 72 KiB of 2048B-aligned VTCM scratch:
+ *     - q4_hmx_pack_row_32xK_hf_v81     (Q & V croton pack)
+ *     - q4_hmx_pack_kt_32x256_hf_v81    (zero-spill 32x32 u32 K^T pack)
+ *     - q4_hmx_fa_qk_32x32_d256_hf_v81  (single 6-pkt :deep HMX Q @ K^T)
+ *     - q4_hvx_fa_softmax_row32_f32_v81 (zero-spill HVX online softmax, 0 expf)
+ *     - q4_hvx_fa_diag_tile_32_hf_v81   (32x32 diagonal rescale croton)
+ *     - q4_hmx_fa_ov_first/update_32x256_hf_v81 (fused diag(dm)*O + P@V in HMX!)
+ *   Caller holds HMX lock (or dispatches on ROADMAP B1 async HMX queue).
+ * ========================================================================= */
+int q4_qsa_hmx_flash_attn_32x256_f16(const uint16_t *q_32x256_f16,
+                                     const uint16_t *k_nkvx256_f16,
+                                     const uint16_t *v_nkvx256_f16,
+                                     uint32_t        n_kv_mult32,
+                                     uint32_t        q_pos_base,
+                                     void           *vtcm_scratch_72kb,
+                                     const uint32_t *hmx_bias_id_256b,
+                                     float          *o_32x256_f32) {
+    if (!q_32x256_f16 || !k_nkvx256_f16 || !v_nkvx256_f16 || !o_32x256_f32 ||
+        n_kv_mult32 == 0u || (n_kv_mult32 & 31u) != 0u) {
+        return Q4_ERR_INVALID_ARG;
+    }
+#ifdef __hexagon__
+    if (vtcm_scratch_72kb && hmx_bias_id_256b &&
+        (((uintptr_t)vtcm_scratch_72kb & 2047u) == 0u)) {
+        uint8_t *vb    = (uint8_t *)vtcm_scratch_72kb;
+        uint8_t *q_cr  = vb + 0x00000u; /* 16 KiB */
+        uint8_t *kt_cr = vb + 0x04000u; /* 16 KiB */
+        uint8_t *v_cr  = vb + 0x08000u; /* 16 KiB */
+        uint8_t *o_cr  = vb + 0x0C000u; /* 16 KiB */
+        uint8_t *s_cr  = vb + 0x10000u; /*  2 KiB */
+        uint8_t *p_cr  = vb + 0x10800u; /*  2 KiB */
+        uint8_t *d_cr  = vb + 0x11000u; /*  2 KiB */
+        uint16_t s_rm[32 * 32]  __attribute__((aligned(128)));
+        uint16_t p_rm[32 * 32]  __attribute__((aligned(128)));
+        uint16_t o_rm[32 * 256] __attribute__((aligned(128)));
+        uint16_t diag16[32]     __attribute__((aligned(128)));
+        float    s32[32]        __attribute__((aligned(128)));
+        float    p32[32]        __attribute__((aligned(128)));
+        float    m[32], l[32];
+        for (uint32_t r = 0u; r < 32u; r++) { m[r] = -1e30f; l[r] = 0.0f; }
+
+        q4_hmx_pack_row_32xK_hf_v81(q_32x256_f16, q_cr, 256u);
+        const uint32_t n_blks = n_kv_mult32 >> 5;
+        for (uint32_t blk = 0u; blk < n_blks; blk++) {
+            const uint32_t k_base = blk << 5;
+            if (k_base > q_pos_base + 31u) break; /* causal early exit */
+            q4_hmx_pack_kt_32x256_hf_v81(k_nkvx256_f16 + (size_t)k_base * 256u, kt_cr);
+            q4_hmx_pack_row_32xK_hf_v81(v_nkvx256_f16 + (size_t)k_base * 256u, v_cr, 256u);
+            q4_hmx_fa_qk_32x32_d256_hf_v81(q_cr, kt_cr, hmx_bias_id_256b, s_cr);
+            q4_hmx_unpack_out_32x32_hf_v81(s_cr, s_rm);
+            for (uint32_t r = 0u; r < 32u; r++) {
+                uint32_t q_pos = q_pos_base + r;
+                uint32_t vcols = (q_pos >= k_base) ? (q_pos - k_base + 1u) : 0u;
+                if (vcols > 32u) vcols = 32u;
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    s32[c] = q4_f16_to_f32_bits(s_rm[r * 32u + c]);
+                }
+                float dm = 0.0f;
+                q4_hvx_fa_softmax_row32_f32_v81(s32, p32, &m[r], &l[r], &dm, vcols);
+                diag16[r] = q4_f32_to_f16_bits(dm);
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    p_rm[r * 32u + c] = q4_f32_to_f16_bits(p32[c]);
+                }
+            }
+            q4_hmx_pack_row_32x32_hf_v81(p_rm, p_cr);
+            if (blk == 0u) {
+                q4_hmx_fa_ov_first_32x256_hf_v81(p_cr, v_cr, hmx_bias_id_256b, o_cr);
+            } else {
+                q4_hvx_fa_diag_tile_32_hf_v81(diag16, d_cr);
+                q4_hmx_fa_ov_update_32x256_hf_v81(d_cr, o_cr, p_cr, v_cr, hmx_bias_id_256b, o_cr);
+            }
+        }
+        for (uint32_t dt = 0u; dt < 4u; dt++) {
+            q4_hmx_unpack_out_32x64_hf_v81(o_cr + dt * 4096u, o_rm + dt * 64u, 256u);
+        }
+        for (uint32_t r = 0u; r < 32u; r++) {
+            float inv_l = (l[r] > 0.0f) ? (1.0f / l[r]) : 0.0f;
+            float *odst = o_32x256_f32 + (size_t)r * 256u;
+            const uint16_t *osrc = o_rm + (size_t)r * 256u;
+            for (uint32_t d = 0u; d < 256u; d++) {
+                odst[d] = q4_f16_to_f32_bits(osrc[d]) * inv_l;
+            }
+        }
+        return Q4_OK;
+    }
+#endif
+    (void)vtcm_scratch_72kb;
+    (void)hmx_bias_id_256b;
+    /* Portable exact scalar fallback for host-ref & non-HMX builds */
+    for (uint32_t r = 0u; r < 32u; r++) {
+        uint32_t n_valid = q_pos_base + r + 1u;
+        if (n_valid > n_kv_mult32) n_valid = n_kv_mult32;
+        float m = -1e30f;
+        float *odst = o_32x256_f32 + (size_t)r * 256u;
+        memset(odst, 0, 256u * sizeof(float));
+        float ls = 0.0f;
+        for (uint32_t c = 0u; c < n_valid; c++) {
+            float dot = 0.0f;
+            const uint16_t *qr = q_32x256_f16 + (size_t)r * 256u;
+            const uint16_t *kc = k_nkvx256_f16 + (size_t)c * 256u;
+            for (uint32_t d = 0u; d < 256u; d++) {
+                dot += q4_f16_to_f32_bits(qr[d]) * q4_f16_to_f32_bits(kc[d]);
+            }
+            float mn = (dot > m) ? dot : m;
+            float dm = (c == 0u) ? 0.0f : expf(m - mn);
+            float w  = expf(dot - mn);
+            const uint16_t *vc = v_nkvx256_f16 + (size_t)c * 256u;
+            for (uint32_t d = 0u; d < 256u; d++) {
+                odst[d] = odst[d] * dm + w * q4_f16_to_f32_bits(vc[d]);
+            }
+            ls = ls * dm + w;
+            m = mn;
+        }
+        float inv_l = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
+        for (uint32_t d = 0u; d < 256u; d++) odst[d] *= inv_l;
+    }
+    return Q4_OK;
+}

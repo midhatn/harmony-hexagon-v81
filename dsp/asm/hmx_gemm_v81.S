@@ -1092,3 +1092,353 @@ q4_hmx_epilogue_rowpair_f32_v81:
     jumpr r31
 }
     .size q4_hmx_epilogue_rowpair_f32_v81, .-q4_hmx_epilogue_rowpair_f32_v81
+
+
+/* ===========================================================================
+ * ROADMAP B3: Bare-Metal Hexagon v81 Deep-HMX FP16 FlashAttention Kernels!
+ *   - q4_hmx_fa_qk_32x32_d256_hf_v81:       S[32x32] = Q[32x256] @ K^T[256x32] (1 :deep burst!)
+ *   - q4_hmx_fa_ov_first_32x256_hf_v81:     O[32x256] = P[32x32] @ V[32x256] (8 d-tiles)
+ *   - q4_hmx_fa_ov_update_32x256_hf_v81:    O[32x256] = diag(exp(dm)) @ O + P @ V (fused in HMX!)
+ *   - q4_hvx_fa_diag_tile_32_hf_v81:        Builds 32x32 diagonal FP16 croton (136*p / 136*p+6)
+ *   - q4_hmx_pack_row_32x32_hf_v81:         Packs row-major [32x32] FP16 -> 2KB HMX croton
+ *   - q4_hmx_unpack_out_32x32_hf_v81:       Unpacks 2KB HMX croton -> row-major [32x32] FP16
+ *   - q4_hmx_pack_kt_32x256_hf_v81:         Zero-spill 32x32 u32 transpose K[32x256] -> K^T[256x32]
+ *   All 7 kernels: 0 B stack frame, 0 spills, 0 calls, 0 banned IEEE!
+ * =========================================================================== */
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_fa_qk_32x32_d256_hf_v81(const void *q_act_16kb, const void *kt_wgt_16kb,
+ *                                     const void *bias_256b, void *s_out_2kb);
+ *   Single 6-packet :deep HMX burst (K=256 = 8 crotons = 16,384 B, 524,288 FLOPs).
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_fa_qk_32x32_d256_hf_v81
+    .type  q4_hmx_fa_qk_32x32_d256_hf_v81, @function
+q4_hmx_fa_qk_32x32_d256_hf_v81:
+{
+    mxclracc.hf
+    r4 = ##0x0000407C                  /* 16384 B | 0x7C */
+}
+{
+    r5 = ##0x00003FFF                  /* 16384 - 1 */
+    r6 = #2
+    r7 = #0
+}
+{
+    activation.hf = mxmem(r0, r4):deep
+    weight.hf = mxmem(r1, r5)
+}
+{
+    bias = mxmem2(r2)
+}
+{
+    cvt.hf = acc(r6)
+}
+{
+    mxmem(r3, r7) = cvt
+}
+{
+    jumpr r31
+}
+    .size q4_hmx_fa_qk_32x32_d256_hf_v81, .-q4_hmx_fa_qk_32x32_d256_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_fa_ov_first_32x256_hf_v81(const void *p_2kb, const void *v_16kb,
+ *                                       const void *bias_256b, void *o_out_16kb);
+ *   First KV tile: O[32x256] = P[32x32] @ V[32x256] across all 8 d-tiles.
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_fa_ov_first_32x256_hf_v81
+    .type  q4_hmx_fa_ov_first_32x256_hf_v81, @function
+q4_hmx_fa_ov_first_32x256_hf_v81:
+{
+    r4 = ##0x0000087C                  /* 2048 B | 0x7C */
+    r6 = #2
+    r7 = #0
+}
+{
+    r5 = ##0x000007FF                  /* 2047 */
+    r8 = #2048
+    loop0(.Lhmx_fa_ov1_loop, #8)
+}
+    .falign
+.Lhmx_fa_ov1_loop:
+{
+    mxclracc.hf
+}
+{
+    activation.hf = mxmem(r0, r4):deep
+    weight.hf = mxmem(r1, r5)
+    r1 = add(r1, r8)
+}
+{
+    bias = mxmem2(r2)
+}
+{
+    cvt.hf = acc(r6)
+}
+{
+    mxmem(r3, r7) = cvt
+    r3 = add(r3, r8)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_fa_ov_first_32x256_hf_v81, .-q4_hmx_fa_ov_first_32x256_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_fa_ov_update_32x256_hf_v81(const void *d_diag_2kb, const void *o_old_16kb,
+ *                                        const void *p_2kb, const void *v_16kb,
+ *                                        const void *bias_256b, void *o_new_16kb);
+ *   Fused online-softmax rescale + P@V inside HMX accumulator across all 8 d-tiles:
+ *     O_new[t] = d_diag @ O_old[t] + P @ V[t]   (in-place o_new == o_old is safe!).
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_fa_ov_update_32x256_hf_v81
+    .type  q4_hmx_fa_ov_update_32x256_hf_v81, @function
+q4_hmx_fa_ov_update_32x256_hf_v81:
+{
+    r6 = ##0x0000087C                  /* 2048 B | 0x7C */
+    r8 = #2
+    r9 = #0
+}
+{
+    r7  = ##0x000007FF                 /* 2047 */
+    r10 = #2048
+    loop0(.Lhmx_fa_ov_upd_loop, #8)
+}
+    .falign
+.Lhmx_fa_ov_upd_loop:
+{
+    mxclracc.hf
+}
+{
+    activation.hf = mxmem(r0, r6):deep /* d_diag @ O_old[t] */
+    weight.hf = mxmem(r1, r7)
+    r1 = add(r1, r10)
+}
+{
+    activation.hf = mxmem(r2, r6):deep /* + P @ V[t] in same HMX accumulator! */
+    weight.hf = mxmem(r3, r7)
+    r3 = add(r3, r10)
+}
+{
+    bias = mxmem2(r4)
+}
+{
+    cvt.hf = acc(r8)
+}
+{
+    mxmem(r5, r9) = cvt
+    r5 = add(r5, r10)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_fa_ov_update_32x256_hf_v81, .-q4_hmx_fa_ov_update_32x256_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hvx_fa_diag_tile_32_hf_v81(const uint16_t *diag_32_f16, void *d_diag_2kb);
+ *   Zeroes 2048B croton and scatters diag[2p] @ 136*p and diag[2p+1] @ 136*p+6.
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hvx_fa_diag_tile_32_hf_v81
+    .type  q4_hvx_fa_diag_tile_32_hf_v81, @function
+q4_hvx_fa_diag_tile_32_hf_v81:
+{
+    r2 = r1
+    r3 = #0
+    v0 = vxor(v0, v0)
+    loop0(.Lfa_diag_zero, #16)
+}
+    .falign
+.Lfa_diag_zero:
+{
+    vmem(r2++#1) = v0
+}:endloop0
+{
+    loop0(.Lfa_diag_scatter, #16)
+}
+    .falign
+.Lfa_diag_scatter:
+{
+    r4 = memuh(r0++#2)
+    r5 = memuh(r0+#2)
+}
+{
+    r0 = add(r0, #2)
+    memh(r1+#0) = r4
+    memh(r1+#6) = r5
+    r1 = add(r1, #136)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_fa_diag_tile_32_hf_v81, .-q4_hvx_fa_diag_tile_32_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_pack_row_32x32_hf_v81(const uint16_t *src_32x32, void *dst_2kb);
+ *   Packs contiguous [32 x 32] FP16 (64 B/row) into one 2048 B HMX croton.
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_pack_row_32x32_hf_v81
+    .type  q4_hmx_pack_row_32x32_hf_v81, @function
+q4_hmx_pack_row_32x32_hf_v81:
+{
+    r2 = #64
+    r3 = #-2
+    loop0(.Lpack_32x32_loop, #16)
+}
+    .falign
+.Lpack_32x32_loop:
+{
+    v0 = vmem(r0++#1)                  /* lo64B=row 2p, hi64B=row 2p+1 */
+}
+{
+    v1 = vror(v0, r2)                  /* lo64B=row 2p+1 */
+}
+{
+    v3:2 = vshuff(v1, v0, r3)          /* v2 = interleaved 32 pairs = 128B */
+}
+{
+    vmem(r1++#1) = v2
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_pack_row_32x32_hf_v81, .-q4_hmx_pack_row_32x32_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_unpack_out_32x32_hf_v81(const void *src_2kb, uint16_t *dst_32x32);
+ *   Unpacks one 2048 B HMX croton into contiguous [32 x 32] FP16 (64 B/row).
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hmx_unpack_out_32x32_hf_v81
+    .type  q4_hmx_unpack_out_32x32_hf_v81, @function
+q4_hmx_unpack_out_32x32_hf_v81:
+{
+    r2 = #-2
+    r3 = #-64
+    loop0(.Lunpack_32x32_loop, #16)
+}
+    .falign
+.Lunpack_32x32_loop:
+{
+    v0 = vmem(r0++#1)
+}
+{
+    v3:2 = vdeal(v0, v0, r2)           /* v2[0..63B]=row 2p, v3[0..63B]=row 2p+1 */
+}
+{
+    vshuff(v3, v2, r3)                 /* v2 = [row 2p (64B) | row 2p+1 (64B)] */
+}
+{
+    vmem(r1++#1) = v2
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_unpack_out_32x32_hf_v81, .-q4_hmx_unpack_out_32x32_hf_v81
+
+/* ---------------------------------------------------------------------------
+ * void q4_hmx_pack_kt_32x256_hf_v81(const uint16_t *k_32x256, void *kt_16kb);
+ *   Packs row-major K[32 x 256] FP16 directly into 8 sequential 2KB HMX weight
+ *   crotons representing K^T[256 x 32] via 100% register-resident 32x32 u32
+ *   vshuff(-4/-8/-16/-32/-64) transpose across v0..v31 (0 B frame, 0 spills!).
+ * --------------------------------------------------------------------------- */
+.macro KT_LOAD_HALF16 base_r, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15
+{ \v0  = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v8  = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v1  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v8, \v0, r4) }
+{ \v9  = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v2  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v9, \v1, r4) }
+{ \v10 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v3  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v10, \v2, r4) }
+{ \v11 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v4  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v11, \v3, r4) }
+{ \v12 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v5  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v12, \v4, r4) }
+{ \v13 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v6  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v13, \v5, r4) }
+{ \v14 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ \v7  = vmem(\base_r+#0); \base_r = add(\base_r, r10); vshuff(\v14, \v6, r4) }
+{ \v15 = vmem(\base_r+#0); \base_r = add(\base_r, r10) }
+{ vshuff(\v15, \v7, r4) }
+    /* Stage 1 (-8), Stage 2 (-16), Stage 3 (-32) 100% in-place! */
+{ vshuff(\v1,  \v0,  r5) }
+{ vshuff(\v3,  \v2,  r5) }
+{ vshuff(\v5,  \v4,  r5) }
+{ vshuff(\v7,  \v6,  r5) }
+{ vshuff(\v9,  \v8,  r5) }
+{ vshuff(\v11, \v10, r5) }
+{ vshuff(\v13, \v12, r5) }
+{ vshuff(\v15, \v14, r5) }
+{ vshuff(\v2,  \v0,  r6) }
+{ vshuff(\v6,  \v4,  r6) }
+{ vshuff(\v3,  \v1,  r6) }
+{ vshuff(\v7,  \v5,  r6) }
+{ vshuff(\v10, \v8,  r6) }
+{ vshuff(\v14, \v12, r6) }
+{ vshuff(\v11, \v9,  r6) }
+{ vshuff(\v15, \v13, r6) }
+{ vshuff(\v4,  \v0,  r7) }
+{ vshuff(\v6,  \v2,  r7) }
+{ vshuff(\v5,  \v1,  r7) }
+{ vshuff(\v7,  \v3,  r7) }
+{ vshuff(\v12, \v8,  r7) }
+{ vshuff(\v14, \v10, r7) }
+{ vshuff(\v13, \v9,  r7) }
+{ vshuff(\v15, \v11, r7) }
+.endm
+
+.macro KT_EMIT_PAIR vlo, vhi
+{ vshuff(\vhi, \vlo, r8) }
+{ vmem(r1++#1) = \vlo }
+{ vmem(r1++#1) = \vhi }
+.endm
+
+    .p2align 5
+    .globl q4_hmx_pack_kt_32x256_hf_v81
+    .type  q4_hmx_pack_kt_32x256_hf_v81, @function
+q4_hmx_pack_kt_32x256_hf_v81:
+{
+    r4 = #-4
+    r5 = #-8
+    r6 = #-16
+    r7 = #-32
+}
+{
+    r8  = #-64
+    r10 = #512                         /* 256 FP16 = 512 B row stride */
+    loop0(.Lpack_kt_chunk_loop, #4)
+}
+    .falign
+.Lpack_kt_chunk_loop:
+{
+    r9 = r0                            /* cursor for current 64-FP16 (128B) col chunk */
+}
+    KT_LOAD_HALF16 r9, v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15
+    KT_LOAD_HALF16 r9, v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31
+    KT_EMIT_PAIR v0,  v16
+    KT_EMIT_PAIR v4,  v20
+    KT_EMIT_PAIR v2,  v18
+    KT_EMIT_PAIR v6,  v22
+    KT_EMIT_PAIR v1,  v17
+    KT_EMIT_PAIR v5,  v21
+    KT_EMIT_PAIR v3,  v19
+    KT_EMIT_PAIR v7,  v23
+    KT_EMIT_PAIR v8,  v24
+    KT_EMIT_PAIR v12, v28
+    KT_EMIT_PAIR v10, v26
+    KT_EMIT_PAIR v14, v30
+    KT_EMIT_PAIR v9,  v25
+    KT_EMIT_PAIR v13, v29
+    KT_EMIT_PAIR v11, v27
+    KT_EMIT_PAIR v15, v31
+{
+    r0 = add(r0, #128)                 /* advance to next 64 FP16 columns */
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hmx_pack_kt_32x256_hf_v81, .-q4_hmx_pack_kt_32x256_hf_v81
