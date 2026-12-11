@@ -665,6 +665,12 @@ void     q4_hvx_dot_t32_w4_g64_v81(const uint8_t *qr_128b, const int8_t *xq_128b
 void     q4_hvx_dot_t32_w6_g64_v81(const uint8_t *l4_128b, const uint8_t *h2_128b,
                                    const int8_t *xq_128b, uint32_t n_chunks512,
                                    int32_t *out_dots);
+void     q4_hvx_dot_t32_w2_g64_v81(const uint8_t *qr_128b, const int8_t *xq_128b,
+                                   uint32_t n_chunks512, int32_t *out_dots);
+void     q4_hvx_dot_t32_w3_g64_v81(const uint8_t *lor_128b, const uint8_t *hir_128b,
+                                   const int8_t *xq_128b, uint32_t n_chunks_and_odd,
+                                   int32_t *out_dots);
+void     q4_hvx_moe_swiglu_inplace_f32_v81(float *g, const float *u, uint32_t n_mult32);
 float    q4_hvx_scale_dot_g64_32_v81(const int32_t *dots_128b, const int32_t *xsum_128b,
                                      const uint16_t *sr_128b, const float *xd_128b,
                                      int32_t bias_c, uint32_t n_vec32_and_hi);

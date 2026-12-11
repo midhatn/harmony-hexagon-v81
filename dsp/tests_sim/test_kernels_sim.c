@@ -1078,6 +1078,96 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C1/NG-ISA-01: Fused zero-scratch TILE32 W2/W3_G64 dot + zero-NG-ISA-01 MoE SwiGLU A/B */
+            {
+                extern void q4_hvx_dot_t32_w2_g64_v81(const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                extern void q4_hvx_dot_t32_w3_g64_v81(const uint8_t *, const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                extern void q4_hvx_unpack_tile32_w2_u8_v81(uint8_t *, const uint8_t *);
+                extern void q4_hvx_unpack_tile32_w3_u8_v81(uint8_t *, const uint8_t *, const uint8_t *, uint32_t);
+                extern void q4_hvx_dot_u8_g64_pairs_v81(const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                extern void q4_hvx_moe_swiglu_inplace_f32_v81(float *, const float *, uint32_t);
+                static uint8_t w2_lo[512]   __attribute__((aligned(128))); /* 4 chunks x 128B = K=2048 */
+                static uint8_t w3_hi[512]   __attribute__((aligned(128)));
+                static int8_t  wx_q[2048]   __attribute__((aligned(128)));
+                static uint8_t w_scr[512]   __attribute__((aligned(128)));
+                static int32_t wd_r[32]     __attribute__((aligned(128)));
+                static int32_t wd_h[32]     __attribute__((aligned(128)));
+                static float   mg_r[1024]   __attribute__((aligned(128)));
+                static float   mg_h[1024]   __attribute__((aligned(128)));
+                static float   mu_in[1024]  __attribute__((aligned(128)));
+                uint32_t ws = 0x67A19F3Bu;
+                for (int i = 0; i < 512; i++) {
+                    ws = ws * 1664525u + 1013904223u; w2_lo[i] = (uint8_t)(ws >> 24);
+                    ws = ws * 1664525u + 1013904223u; w3_hi[i] = (uint8_t)(ws >> 24);
+                }
+                for (int i = 0; i < 2048; i++) {
+                    ws = ws * 1664525u + 1013904223u; wx_q[i] = (int8_t)((int)(ws >> 24) - 128);
+                }
+                /* 1. TILE32 W2_G64 (K=2048, 4 chunks) */
+                c0 = hexagon_sim_read_pcycles();
+                for (int c = 0; c < 4; c++) {
+                    q4_hvx_unpack_tile32_w2_u8_v81(w_scr, w2_lo + c * 128);
+                    q4_hvx_dot_u8_g64_pairs_v81(w_scr, wx_q + c * 512, 4u, wd_r + c * 8);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w2_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_t32_w2_g64_v81(w2_lo, wx_q, 4u, wd_h);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w2_h = c1 - c0;
+                int w2_mism = 0;
+                for (int g = 0; g < 32; g++) if (wd_h[g] != wd_r[g]) w2_mism++;
+                /* 2. TILE32 W3_G64 (K=2048, both even=0 & odd=1 rows!) */
+                int w3_mism = 0;
+                unsigned long long cyc_w3_r = 0, cyc_w3_h = 0;
+                for (uint32_t odd = 0u; odd < 2u; odd++) {
+                    c0 = hexagon_sim_read_pcycles();
+                    for (int c = 0; c < 4; c++) {
+                        q4_hvx_unpack_tile32_w3_u8_v81(w_scr, w2_lo + c * 128, w3_hi + c * 128, odd);
+                        q4_hvx_dot_u8_g64_pairs_v81(w_scr, wx_q + c * 512, 4u, wd_r + c * 8);
+                    }
+                    c1 = hexagon_sim_read_pcycles();
+                    if (odd == 1u) cyc_w3_r = c1 - c0;
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_dot_t32_w3_g64_v81(w2_lo, w3_hi, wx_q, 4u | (odd << 31), wd_h);
+                    c1 = hexagon_sim_read_pcycles();
+                    if (odd == 1u) cyc_w3_h = c1 - c0;
+                    for (int g = 0; g < 32; g++) if (wd_h[g] != wd_r[g]) w3_mism++;
+                }
+                /* 3. Zero-NG-ISA-01 MoE SwiGLU (1024 floats incl. extreme x=-100/+100 stability) */
+                for (int i = 0; i < 1024; i++) {
+                    ws = ws * 1664525u + 1013904223u; mg_r[i] = mg_h[i] = ((float)(int16_t)(ws >> 16)) * 0.0005f;
+                    ws = ws * 1664525u + 1013904223u; mu_in[i] = ((float)(int16_t)(ws >> 16)) * 0.0003f;
+                }
+                mg_r[0] = mg_h[0] = -100.0f; mg_r[1] = mg_h[1] = 100.0f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 1024; i++) {
+                    float x = mg_r[i];
+                    float sg = (x >= 0.0f) ? (x / (1.0f + expf(-x))) : (x * expf(x) / (1.0f + expf(x)));
+                    mg_r[i] = sg * mu_in[i];
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sg_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_moe_swiglu_inplace_f32_v81(mg_h, mu_in, 1024u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sg_h = c1 - c0;
+                float sg_err = 0.0f;
+                for (int i = 0; i < 1024; i++) {
+                    if (isnan(mg_h[i]) || isinf(mg_h[i])) sg_err = 999.0f;
+                    float e = fabsf(mg_h[i] - mg_r[i]) / (1.0f + fabsf(mg_r[i]));
+                    if (e > sg_err) sg_err = e;
+                }
+                if (w2_mism || w3_mism || !(sg_err < 2e-6f)) {
+                    printf("FAIL C1 w2=%d w3=%d sg_err=%.3e\n", w2_mism, w3_mism, (double)sg_err);
+                    fails++;
+                }
+                printf("[AB] C1 t32_w2(K2048)=%llu->%llu (%.2fx, 0-diff) | t32_w3(K2048)=%llu->%llu (%.2fx, 0-diff) | moe_swiglu(1024)=%llu->%llu (%.1fx, rel=%.1e)\n",
+                       cyc_w2_r, cyc_w2_h, (double)cyc_w2_r / (double)(cyc_w2_h ? cyc_w2_h : 1u),
+                       cyc_w3_r, cyc_w3_h, (double)cyc_w3_r / (double)(cyc_w3_h ? cyc_w3_h : 1u),
+                       cyc_sg_r, cyc_sg_h, (double)cyc_sg_r / (double)(cyc_sg_h ? cyc_sg_h : 1u), (double)sg_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
