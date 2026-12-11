@@ -360,59 +360,8 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
                              float *scale_out, int32_t *sum_a_out) {
 #ifdef __hexagon__
     if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
-        const HVX_Vector *xv = (const HVX_Vector *)x;
-        HVX_Vector *qv = (HVX_Vector *)q_out;
-        const uint32_t nv = K >> 5;
-        const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
-        HVX_Vector vmax = Q6_V_vzero();
-        for (uint32_t i = 0u; i < nv; ++i) {
-            vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(xv[i], vabs));
-        }
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
-        int32_t amax_i = Q6_R_vextract_VR(vmax, 0);
-        float amax;
-        memcpy(&amax, &amax_i, 4);
-        if (!(amax > 0.0f)) {
-            memset(q_out, 0, K);
-            *scale_out = 0.0f;
-            *sum_a_out = 0;
-            return;
-        }
-        const float sc = amax * (1.0f / 127.0f);
-        const HVX_Vector vinv   = fq_f2v(127.0f / amax);
-        const HVX_Vector vhi    = fq_f2v(127.0f);
-        const HVX_Vector vlo    = fq_f2v(-127.0f);
-        const HVX_Vector vmagic = Q6_V_vsplat_R(0x4B400000); /* 1.5 * 2^23, exact RNE */
-        const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
-        HVX_Vector vsum = Q6_V_vzero();
-        const uint32_t ng = K >> 7;
-        for (uint32_t g = 0u; g < ng; ++g) {
-            HVX_Vector q[4];
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                HVX_Vector s = fq_mul(xv[g * 4u + j], vinv);
-                HVX_VectorPred qgt = Q6_Q_vcmp_gt_VsfVsf(s, vhi);
-                HVX_VectorPred qlt = Q6_Q_vcmp_gt_VsfVsf(vlo, s);
-                s = Q6_V_vmux_QVV(qgt, vhi, s);
-                s = Q6_V_vmux_QVV(qlt, vlo, s);
-                q[j] = Q6_Vw_vsub_VwVw(fq_add(s, vmagic), vmagic);
-            }
-            HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q[1], q[0]);
-            HVX_Vector h23 = Q6_Vh_vpacke_VwVw(q[3], q[2]);
-            HVX_Vector vb  = Q6_Vb_vpacke_VhVh(h23, h01);
-            vsum = Q6_Vw_vrmpyacc_VwVbVb(vsum, vb, vones);
-            qv[g] = vb;
-        }
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 64));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 32));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 16));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 8));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 4));
-        *scale_out = sc;
-        *sum_a_out = Q6_R_vextract_VR(vsum, 0);
+        extern void q4_hvx_quant_vec_i8_sum_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+        q4_hvx_quant_vec_i8_sum_v81(x, K, q_out, scale_out, sum_a_out);
         return;
     }
 #endif

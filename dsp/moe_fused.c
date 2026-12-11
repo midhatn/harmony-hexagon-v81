@@ -62,7 +62,9 @@ static void q4_hvx_silu_mul_f32_inplace(float *g, const float *u, uint32_t n) {
         HVX_Vector x = vg[i];
         HVX_Vector y = vu[i];
         HVX_Vector z = q4_vsf_mul(x, vmlog2e);
-        z = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(z, vlo), vhi);
+        /* NG-ISA-01: errata-free clamp via vcmp.gt + vmux (never Vsf = vmax/vmin!) */
+        z = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(z, vhi), vhi, z);
+        z = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(vlo, z), vlo, z);
         HVX_Vector t = q4_vsf_add(z, vmagic);
         HVX_Vector ni = Q6_Vw_vsub_VwVw(t, vmag_i);
         HVX_Vector f  = q4_vsf_sub(z, q4_vsf_sub(t, vmagic));
