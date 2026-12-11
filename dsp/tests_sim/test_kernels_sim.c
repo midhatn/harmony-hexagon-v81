@@ -1078,6 +1078,119 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Zero-spill bare-metal HVX QSA 1M-context KV-cache store/load (K8V4_G64 + BF16) A/B */
+            {
+                extern void q4_hvx_kv_amax8_f32_v81(const float *, const float *, float *, float *);
+                extern void q4_hvx_kv_quant_k8_512_v81(const float *, const float *, int8_t *);
+                extern void q4_hvx_kv_quant_v4_512_v81(const float *, const float *, uint8_t *);
+                extern void q4_hvx_f32_to_bf16_512_v81(const float *, uint16_t *);
+                extern void q4_hvx_bf16_to_f32_256_v81(const uint16_t *, float *);
+                static float    kv_k[512]     __attribute__((aligned(128)));
+                static float    kv_v[512]     __attribute__((aligned(128)));
+                static float    kv_vc[512]    __attribute__((aligned(128)));
+                static float    kv_vtmp[512]  __attribute__((aligned(128)));
+                static int8_t   kd_ref[512]   __attribute__((aligned(128)));
+                static int8_t   kd_hvx[512]   __attribute__((aligned(128)));
+                static uint8_t  vd_ref[256]   __attribute__((aligned(128)));
+                static uint8_t  vd_hvx[256]   __attribute__((aligned(128)));
+                static uint16_t sd_ref[16], sd_hvx[16];
+                static uint16_t bf_ref[512]   __attribute__((aligned(128)));
+                static uint16_t bf_hvx[512]   __attribute__((aligned(128)));
+                static float    bf_out_r[256] __attribute__((aligned(128)));
+                static float    bf_out_h[256] __attribute__((aligned(128)));
+                uint32_t ks = 0x51A7C319u;
+                for (int i = 0; i < 512; i++) {
+                    ks = ks * 1664525u + 1013904223u;
+                    kv_k[i]  = ((float)(int16_t)(ks >> 16)) * 0.00027f;
+                    ks = ks * 1664525u + 1013904223u;
+                    kv_v[i]  = ((float)(int16_t)(ks >> 16)) * 0.00023f;
+                    ks = ks * 1664525u + 1013904223u;
+                    kv_vc[i] = ((float)(int16_t)(ks >> 16)) * 0.00009f;
+                }
+                /* Zero-group test: group 5 of K & group 6 of (V - v_center) */
+                for (int i = 320; i < 384; i++) kv_k[i] = 0.0f;
+                for (int i = 384; i < 448; i++) kv_v[i] = kv_vc[i];
+                c0 = hexagon_sim_read_pcycles();
+                for (uint32_t g = 0u; g < 8u; g++) {
+                    float ak = 0.0f, av = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; i++) {
+                        uint32_t idx = g * 64u + i;
+                        float fk = fabsf(kv_k[idx]);
+                        float fv = fabsf(kv_v[idx] - kv_vc[idx]);
+                        if (fk > ak) ak = fk;
+                        if (fv > av) av = fv;
+                    }
+                    uint16_t sk16 = q4_f32_to_f16_bits(ak / 127.0f);
+                    uint16_t sv16 = q4_f32_to_f16_bits(av / 7.5f);
+                    sd_ref[g] = sk16; sd_ref[8u + g] = sv16;
+                    float sk = q4_f16_to_f32_bits(sk16), sv = q4_f16_to_f32_bits(sv16);
+                    float ik = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+                    float iv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+                    for (uint32_t i = 0u; i < 64u; i++) {
+                        int32_t q = (int32_t)lrintf(kv_k[g * 64u + i] * ik);
+                        kd_ref[g * 64u + i] = (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
+                    }
+                    for (uint32_t i = 0u; i < 32u; i++) {
+                        uint32_t i0 = g * 64u + 2u * i, i1 = i0 + 1u;
+                        int32_t q0 = (int32_t)lrintf((kv_v[i0] - kv_vc[i0]) * iv + 7.5f);
+                        int32_t q1 = (int32_t)lrintf((kv_v[i1] - kv_vc[i1]) * iv + 7.5f);
+                        q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                        q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                        vd_ref[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_kv_ref = c1 - c0;
+                float ak8[8], av8[8], sk8[8], sv8[8];
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_kv_amax8_f32_v81(kv_k, NULL, NULL, ak8);
+                q4_hvx_kv_amax8_f32_v81(kv_v, kv_vc, kv_vtmp, av8);
+                for (uint32_t g = 0u; g < 8u; g++) {
+                    uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+                    uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 7.5f);
+                    sd_hvx[g] = sk16; sd_hvx[8u + g] = sv16;
+                    sk8[g] = q4_f16_to_f32_bits(sk16);
+                    sv8[g] = q4_f16_to_f32_bits(sv16);
+                }
+                q4_hvx_kv_quant_k8_512_v81(kv_k, sk8, kd_hvx);
+                q4_hvx_kv_quant_v4_512_v81(kv_vtmp, sv8, vd_hvx);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_kv_hvx = c1 - c0;
+                int sd_mism = 0, kd_max = 0, vd_max = 0;
+                for (int g = 0; g < 16; g++) if (sd_hvx[g] != sd_ref[g]) sd_mism++;
+                for (int i = 0; i < 512; i++) {
+                    int dq = abs((int)kd_hvx[i] - (int)kd_ref[i]);
+                    if (dq > kd_max) kd_max = dq;
+                }
+                for (int i = 0; i < 256; i++) {
+                    int d0 = abs((int)(vd_hvx[i] & 0xF) - (int)(vd_ref[i] & 0xF));
+                    int d1 = abs((int)(vd_hvx[i] >> 4)  - (int)(vd_ref[i] >> 4));
+                    if (d0 > vd_max) vd_max = d0;
+                    if (d1 > vd_max) vd_max = d1;
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 512; i++) bf_ref[i] = q4_f32_to_bf16_bits(kv_k[i]);
+                for (int i = 0; i < 256; i++) bf_out_r[i] = q4_bf16_to_f32_bits(bf_ref[i]);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_bf_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_f32_to_bf16_512_v81(kv_k, bf_hvx);
+                q4_hvx_bf16_to_f32_256_v81(bf_hvx, bf_out_h);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_bf_hvx = c1 - c0;
+                int bf_mism = 0;
+                for (int i = 0; i < 512; i++) if (bf_hvx[i] != bf_ref[i]) bf_mism++;
+                for (int i = 0; i < 256; i++) if (memcmp(&bf_out_h[i], &bf_out_r[i], 4) != 0) bf_mism++;
+                if (sd_mism || kd_max > 1 || vd_max > 1 || bf_mism) {
+                    printf("FAIL C3 KV store/load sd_mism=%d kd_max=%d vd_max=%d bf_mism=%d\n",
+                           sd_mism, kd_max, vd_max, bf_mism);
+                    fails++;
+                }
+                printf("[AB] C3 qsa_kv: K8V4_store ref=%llu hvx=%llu (%.1fx, sd=%d kd<=%d vd<=%d) | BF16_st+ld ref=%llu hvx=%llu (%.1fx, mism=%d)\n",
+                       cyc_kv_ref, cyc_kv_hvx, (double)cyc_kv_ref / (double)(cyc_kv_hvx ? cyc_kv_hvx : 1u), sd_mism, kd_max, vd_max,
+                       cyc_bf_ref, cyc_bf_hvx, (double)cyc_bf_ref / (double)(cyc_bf_hvx ? cyc_bf_hvx : 1u), bf_mism);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
