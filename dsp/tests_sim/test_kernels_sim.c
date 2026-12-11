@@ -1078,6 +1078,108 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/B2: Zero-spill HVX native FP16<->FP32 & fused HMX WY prefill epilogues A/B */
+            {
+                extern void  q4_hvx_f16_to_f32_v81(const uint16_t *, float *, uint32_t);
+                extern void  q4_hvx_f32_to_f16_v81(const float *, uint16_t *, uint32_t);
+                extern float q4_hvx_quant_f32_to_f16_scaled_v81(const float *, uint16_t *, uint32_t);
+                extern void  q4_hvx_gdn_wy_fin_f16_v81(float *, const uint16_t *, float, float, uint32_t);
+                extern void  q4_hvx_gdn_wy_sub_f16_v81(float *, const float *, const uint16_t *, float, uint32_t);
+                extern void  q4_hvx_f16_scale_to_f32_v81(float *, const uint16_t *, float, uint32_t);
+                static float    f_in[1024]   __attribute__((aligned(128)));
+                static float    f_u[1024]    __attribute__((aligned(128)));
+                static float    s_ref[1024]  __attribute__((aligned(128)));
+                static float    s_hvx[1024]  __attribute__((aligned(128)));
+                static float    sub_r[1024]  __attribute__((aligned(128)));
+                static float    sub_h[1024]  __attribute__((aligned(128)));
+                static float    sc_r[1024]   __attribute__((aligned(128)));
+                static float    sc_h[1024]   __attribute__((aligned(128)));
+                static uint16_t h_ref[1024]  __attribute__((aligned(128)));
+                static uint16_t h_hvx[1024]  __attribute__((aligned(128)));
+                static uint16_t hq_ref[1024] __attribute__((aligned(128)));
+                static uint16_t hq_hvx[1024] __attribute__((aligned(128)));
+                uint32_t fs = 0x57B24F11u;
+                for (int i = 0; i < 1024; i++) {
+                    fs = fs * 1664525u + 1013904223u;
+                    f_in[i] = ((float)(int16_t)(fs >> 16)) * 0.0011f;
+                    fs = fs * 1664525u + 1013904223u;
+                    f_u[i]  = ((float)(int16_t)(fs >> 16)) * 0.0007f;
+                    s_ref[i] = s_hvx[i] = f_u[i];
+                }
+                /* Test #32198 FP16 finite saturation clamp on +/-70000 */
+                f_in[0] = 70000.0f; f_in[1] = -70000.0f; f_in[2] = 0.0f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 1024; i++) h_ref[i] = q4_f32_to_f16_bits(f_in[i]);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_f32_16_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_f32_to_f16_v81(f_in, h_hvx, 1024u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_f32_16_h = c1 - c0;
+                int f16_mism = 0;
+                for (int i = 0; i < 1024; i++) {
+                    if (h_hvx[i] != h_ref[i]) {
+                        /* Allow +/-1 ULP or FTZ on tiny subnormals (< 6.1e-5) */
+                        float vr = q4_f16_to_f32_bits(h_ref[i]);
+                        float vh = q4_f16_to_f32_bits(h_hvx[i]);
+                        if (fabsf(vr - vh) > 6.2e-5f + 1e-3f * fabsf(vr)) f16_mism++;
+                    }
+                }
+                /* Test scaled quant (restore normal range for f_in[0..1]) */
+                f_in[0] = 12.5f; f_in[1] = -9.25f;
+                c0 = hexagon_sim_read_pcycles();
+                float mx_r = 0.0f;
+                for (int i = 0; i < 1024; i++) { float a = fabsf(f_in[i]); if (a > mx_r) mx_r = a; }
+                float sc_ref_v = mx_r * (1.0f / 16.0f), inv_r = 16.0f / mx_r;
+                for (int i = 0; i < 1024; i++) hq_ref[i] = q4_f32_to_f16_bits(f_in[i] * inv_r);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qs_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                float sc_hvx_v = q4_hvx_quant_f32_to_f16_scaled_v81(f_in, hq_hvx, 1024u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qs_h = c1 - c0;
+                float qs_err = fabsf(sc_hvx_v - sc_ref_v);
+                for (int i = 0; i < 1024; i++) {
+                    float e = fabsf(q4_f16_to_f32_bits(hq_hvx[i]) - q4_f16_to_f32_bits(hq_ref[i]));
+                    if (e > qs_err) qs_err = e;
+                }
+                /* Test zero-input guard on quant_f32_to_f16_scaled */
+                memset(sc_r, 0, sizeof(sc_r));
+                float sc_z = q4_hvx_quant_f32_to_f16_scaled_v81(sc_r, h_ref, 64u);
+                /* Test fused WY fin: S = S * dec + f16(ds) * un_ds */
+                const float dec_t = 0.875f, unds_t = 0.0625f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 1024; i++) s_ref[i] = s_ref[i] * dec_t + q4_f16_to_f32_bits(hq_hvx[i]) * unds_t;
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_fin_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gdn_wy_fin_f16_v81(s_hvx, hq_hvx, dec_t, unds_t, 1024u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_fin_h = c1 - c0;
+                /* Test fused WY sub & f16_scale_to_f32 & f16_to_f32 */
+                q4_hvx_gdn_wy_sub_f16_v81(sub_h, f_u, hq_hvx, unds_t, 1024u);
+                q4_hvx_f16_scale_to_f32_v81(sc_h, hq_hvx, unds_t, 1024u);
+                q4_hvx_f16_to_f32_v81(hq_hvx, sc_r, 1024u);
+                float wy_err = 0.0f;
+                for (int i = 0; i < 1024; i++) {
+                    float vf = q4_f16_to_f32_bits(hq_hvx[i]);
+                    sub_r[i] = f_u[i] - vf * unds_t;
+                    float e1 = fabsf(s_hvx[i] - s_ref[i]); if (e1 > wy_err) wy_err = e1;
+                    float e2 = fabsf(sub_h[i] - sub_r[i]); if (e2 > wy_err) wy_err = e2;
+                    float e3 = fabsf(sc_h[i]  - vf * unds_t); if (e3 > wy_err) wy_err = e3;
+                    float e4 = fabsf(sc_r[i]  - vf); if (e4 > wy_err) wy_err = e4;
+                }
+                if (f16_mism || !(qs_err < 1e-2f) || sc_z != 0.0f || !(wy_err < 1e-4f)) {
+                    printf("FAIL C3 f16/wy mism=%d qs_err=%.3e sc_z=%.3e wy_err=%.3e\n",
+                           f16_mism, (double)qs_err, (double)sc_z, (double)wy_err);
+                    fails++;
+                }
+                printf("[AB] C3 f16(1024): f32->f16=%llu->%llu (%.1fx) | q_scaled=%llu->%llu (%.1fx, err=%.1e) | wy_fin=%llu->%llu (%.1fx, err=%.1e)\n",
+                       cyc_f32_16_r, cyc_f32_16_h, (double)cyc_f32_16_r / (double)(cyc_f32_16_h ? cyc_f32_16_h : 1u),
+                       cyc_qs_r,     cyc_qs_h,     (double)cyc_qs_r     / (double)(cyc_qs_h     ? cyc_qs_h     : 1u), (double)qs_err,
+                       cyc_fin_r,    cyc_fin_h,    (double)cyc_fin_r    / (double)(cyc_fin_h    ? cyc_fin_h    : 1u), (double)wy_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

@@ -131,7 +131,11 @@ static void dn_load_head_s(const q4_state_desc_t *st, uint32_t gslot, uint32_t v
     const size_t idx = ((size_t)gslot * Q4_GDN_HEADS_V + vh) * head_elems;
     if (st->gdn_state_dtype == 1u) {
         const uint16_t *p = (const uint16_t *)(uintptr_t)st->gdn_s_vaddr + idx;
+#ifdef __hexagon__
+        q4_hvx_f16_to_f32_v81(p, dst, (uint32_t)head_elems);
+#else
         for (size_t i = 0; i < head_elems; i++) dst[i] = q4_f16_to_f32_bits(p[i]);
+#endif
     } else {
         const float *p = (const float *)(uintptr_t)st->gdn_s_vaddr + idx;
         memcpy(dst, p, head_elems * sizeof(float));
@@ -143,7 +147,11 @@ static void dn_store_head_s(const q4_state_desc_t *st, uint32_t gslot, uint32_t 
     const size_t idx = ((size_t)gslot * Q4_GDN_HEADS_V + vh) * head_elems;
     if (st->gdn_state_dtype == 1u) {
         uint16_t *p = (uint16_t *)(uintptr_t)st->gdn_s_vaddr + idx;
+#ifdef __hexagon__
+        q4_hvx_f32_to_f16_v81(src, p, (uint32_t)head_elems);
+#else
         for (size_t i = 0; i < head_elems; i++) p[i] = q4_f32_to_f16_bits(src[i]);
+#endif
     } else {
         float *p = (float *)(uintptr_t)st->gdn_s_vaddr + idx;
         memcpy(p, src, head_elems * sizeof(float));
@@ -911,8 +919,12 @@ static void dn_ba_f16_worker(void *arg, uint32_t wid, uint32_t nw) {
 /* Arm 9: Scale-normalized Deep-HMX FP16 :deep chunked WY recurrence (BT=32, pp=128/512!).
  * Keeps persistent state S exact FP32 across chunks; normalizes each matrix by max_abs/16.0
  * so 128 * 16 * 16 = 32768 < 65504 (zero FP16 overflow, cos >= 0.99999 vs FP32!). */
-static __attribute__((noinline)) float dn_quant_f32_to_f16_scaled(const float *src, uint16_t *dst,
+static __attribute__((noinline)) float dn_quant_f32_to_f16_scaled(const float *src,
+                                                                  uint16_t *dst,
                                                                   uint32_t n) {
+    if ((n & 63u) == 0u && n >= 64u) {
+        return q4_hvx_quant_f32_to_f16_scaled_v81(src, dst, n);
+    }
     float mx = 0.0f;
     #pragma clang loop unroll(disable) vectorize(disable)
     for (uint32_t i = 0u; i < n; i++) {
@@ -1110,10 +1122,7 @@ static __attribute__((noinline)) void dn_wy_hmx_mid_head(dn_wy_hmx_job_t *p, uin
     for (uint32_t i = 0u; i < bt; i++) {
         if (un_ws > 0.0f) {
             const uint16_t *wr = ws_f16 + (size_t)i * 128u;
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t c = 0u; c < 128u; c++) {
-                Vnew[i][c] = U[i][c] - q4_f16_to_f32_bits(wr[c]) * un_ws;
-            }
+            q4_hvx_gdn_wy_sub_f16_v81(Vnew[i], U[i], wr, un_ws, 128u);
         } else {
             memcpy(Vnew[i], U[i], 128u * sizeof(float));
         }
@@ -1124,10 +1133,7 @@ static __attribute__((noinline)) void dn_wy_hmx_mid_head(dn_wy_hmx_job_t *p, uin
         const float eg_sc = expf(G[i]) * scale * un_qs;
         if (eg_sc > 0.0f) {
             const uint16_t *qr = qs_f16 + (size_t)i * 128u;
-            #pragma clang loop unroll(disable) vectorize(disable)
-            for (uint32_t c = 0u; c < 128u; c++) {
-                oi[c] = q4_f16_to_f32_bits(qr[c]) * eg_sc;
-            }
+            q4_hvx_f16_scale_to_f32_v81(oi, qr, eg_sc, 128u);
         } else {
             memset(oi, 0, 128u * sizeof(float));
         }
@@ -1184,10 +1190,7 @@ static __attribute__((noinline)) void dn_wy_hmx_fin_head(dn_wy_hmx_job_t *p, uin
     const float un_ds = p->sc_k[hi] * p->sc_v[hi];
     const uint16_t *ds_f16 = p->fp16_pool + (size_t)hi * 32768u;
     if (un_ds > 0.0f) {
-        #pragma clang loop unroll(disable) vectorize(disable)
-        for (uint32_t idx = 0u; idx < 128u * 128u; idx++) {
-            S[idx] = S[idx] * dec + q4_f16_to_f32_bits(ds_f16[idx]) * un_ds;
-        }
+        q4_hvx_gdn_wy_fin_f16_v81(S, ds_f16, dec, un_ds, 128u * 128u);
     } else {
         q4_hvx_vec_scale_f32_v81(S, dec, 128u * 128u);
     }
