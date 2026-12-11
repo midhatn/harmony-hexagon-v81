@@ -37,9 +37,11 @@ static inline int qsa_norm_p1(const q4_engine_ctx_t *ctx, const q4_tensor_view_t
             (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
 }
 
+#ifndef __hexagon__
 static inline int32_t qsa_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
+#endif
 
 /* =========================================================================
  * KV Cache Store / Load (64-bit offsets; all 4 formats + paged-KV hooks)
@@ -85,15 +87,35 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         uint16_t *kd = (uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL);
         uint16_t *vd = (uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL);
+#ifdef __hexagon__
+        q4_hvx_f32_to_bf16_512_v81(k_512, kd);
+        q4_hvx_f32_to_bf16_512_v81(v_512, vd);
+#else
         for (uint32_t i = 0u; i < 512u; i++) {
             kd[i] = q4_f32_to_bf16_bits(k_512[i]);
             vd[i] = q4_f32_to_bf16_bits(v_512[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_INT8_SYM) {
         if (!sb) return Q4_ERR_NOT_INIT;
         int8_t   *kd = (int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL);
         int8_t   *vd = (int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL); /* [0..7]=K, [8..15]=V */
+#ifdef __hexagon__
+        float ak8[8], av8[8], sk8[8], sv8[8];
+        q4_hvx_kv_amax8_f32_v81(k_512, NULL, NULL, ak8);
+        q4_hvx_kv_amax8_f32_v81(v_512, NULL, NULL, av8);
+        for (uint32_t g = 0u; g < 8u; g++) {
+            uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+            uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 127.0f);
+            sd[g]      = sk16;
+            sd[8u + g] = sv16;
+            sk8[g] = q4_f16_to_f32_bits(sk16);
+            sv8[g] = q4_f16_to_f32_bits(sv16);
+        }
+        q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
+        q4_hvx_kv_quant_k8_512_v81(v_512, sv8, vd);
+#else
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
             for (uint32_t i = 0u; i < 64u; i++) {
@@ -115,6 +137,7 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
                 vd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(v_512[g * 64u + i] * iv), -127, 127);
             }
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_K8V4_G64) {
         /* 1M-context K8V4_G64: K=INT8 g=64 (group 0 = RoPE[0..63] isolated!),
          * V=INT4 g=64 mid-riser (2q-15)*(s/2) centered by optional kv_v_center[512]. */
@@ -122,6 +145,22 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         int8_t   *kd = (int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL);
         uint8_t  *vd = (uint8_t  *)(uintptr_t)(vb + tok_idx * 256ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
+#ifdef __hexagon__
+        float ak8[8], av8[8], sk8[8], sv8[8];
+        float vc_tmp[512] __attribute__((aligned(128)));
+        q4_hvx_kv_amax8_f32_v81(k_512, NULL, NULL, ak8);
+        q4_hvx_kv_amax8_f32_v81(v_512, v_center, v_center ? vc_tmp : NULL, av8);
+        for (uint32_t g = 0u; g < 8u; g++) {
+            uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+            uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 7.5f);
+            sd[g]      = sk16;
+            sd[8u + g] = sv16;
+            sk8[g] = q4_f16_to_f32_bits(sk16);
+            sv8[g] = q4_f16_to_f32_bits(sv16);
+        }
+        q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
+        q4_hvx_kv_quant_v4_512_v81(v_center ? vc_tmp : v_512, sv8, vd);
+#else
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
             for (uint32_t i = 0u; i < 64u; i++) {
@@ -153,6 +192,7 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
                 vd[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
             }
         }
+#endif
     } else {
         return Q4_ERR_UNSUPPORTED_QT;
     }
@@ -183,10 +223,15 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
+#ifdef __hexagon__
+        q4_hvx_bf16_to_f32_256_v81(ks, k_out);
+        q4_hvx_bf16_to_f32_256_v81(vs, v_out);
+#else
         for (uint32_t i = 0u; i < 256u; i++) {
             k_out[i] = q4_bf16_to_f32_bits(ks[i]);
             v_out[i] = q4_bf16_to_f32_bits(vs[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_INT8_SYM) {
         const int8_t   *ks = (const int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL) + hoff;
         const int8_t   *vs = (const int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL) + hoff;
