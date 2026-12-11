@@ -1779,3 +1779,236 @@ q4_hvx_gdn_rank8_update_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_rank8_update_f32_v81, .-q4_hvx_gdn_rank8_update_f32_v81
+
+/* =========================================================================
+ * ROADMAP NG-ISA-01: Zero-spill, zero-NG-ISA-01, exp(-|x|)-stable MoE SwiGLU
+ *   void q4_hvx_moe_swiglu_inplace_f32_v81(float *g, const float *u, uint32_t n_mult32)
+ *   Computes g[i] = (g[i] * sigmoid(g[i])) * u[i] with 0 NG-ISA-01 vmax.sf/vmin.sf,
+ *   0 NaN overflow on x < -90 (evaluates exp(-|x|)), 0 B frame, 0 spills, 0 calls!
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_hvx_moe_swiglu_inplace_f32_v81
+    .type  q4_hvx_moe_swiglu_inplace_f32_v81, @function
+q4_hvx_moe_swiglu_inplace_f32_v81:
+{
+    r3 = lsr(r2, #5)
+    p0 = cmp.gtu(r2, #31)
+}
+{
+    if (!p0) jumpr r31
+    r4 = ##0x7FFFFFFF                  /* abs mask */
+}
+{
+    v16 = vsplat(r4)
+    r5 = ##0xBFB8AA3B                  /* -log2(e) */
+}
+{
+    v17 = vsplat(r5)
+    r4 = ##0xC2FC0000                  /* -126.0f */
+}
+{
+    v18 = vsplat(r4)
+    r5 = ##0x4B400000                  /* RNE magic */
+}
+{
+    v19 = vsplat(r5)
+    r4 = ##0x3AAFA464                  /* c5 */
+}
+{
+    v20 = vsplat(r4)
+    r5 = ##0x3C1E883E                  /* c4 */
+}
+{
+    v21 = vsplat(r5)
+    r4 = ##0x3D635766                  /* c3 */
+}
+{
+    v22 = vsplat(r4)
+    r5 = ##0x3E75FC83                  /* c2 */
+}
+{
+    v23 = vsplat(r5)
+    r4 = ##0x3F317218                  /* c1 */
+}
+{
+    v24 = vsplat(r4)
+    r5 = ##0x3F800000                  /* 1.0f */
+}
+{
+    v25 = vsplat(r5)
+    r4 = ##0x7EF311C3                  /* NR rcp seed */
+}
+{
+    v26 = vsplat(r4)
+    r5 = ##0x40000000                  /* 2.0f */
+}
+{
+    v27 = vsplat(r5)
+    v28 = vxor(v28, v28)               /* 0.0f */
+    r6 = r0                            /* store ptr */
+    r15 = #23
+}
+{
+    loop0(.Lmoe_swiglu_loop, r3)
+}
+    .falign
+.Lmoe_swiglu_loop:
+{
+    v0 = vmemu(r0++#1)                 /* g */
+}
+{
+    v1 = vmemu(r1++#1)                 /* u */
+    v2 = vand(v0, v16)                 /* |g| */
+    q0 = vcmp.gt(v28.sf, v0.sf)        /* q0 = (g < 0) */
+}
+{
+    v2.qf32 = vmpy(v2.sf, v17.sf)      /* z = -|g| * log2(e) <= 0 */
+}
+{
+    v2.sf = v2.qf32
+}
+{
+    q1 = vcmp.gt(v2.sf, v18.sf)        /* z > -126 */
+}
+{
+    v2 = vmux(q1, v2, v18)
+}
+{
+    v3.qf32 = vadd(v2.sf, v19.sf)
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    v4.w = vsub(v3.w, v19.w)
+    v5.qf32 = vsub(v3.sf, v19.sf)
+}
+{
+    v5.sf = v5.qf32
+    v4.w = vasl(v4.w, r15)
+}
+{
+    v5.qf32 = vsub(v2.sf, v5.sf)
+}
+{
+    v5.sf = v5.qf32
+}
+{
+    v6.qf32 = vmpy(v20.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v21.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v22.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v23.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v24.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vmpy(v6.sf, v5.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.qf32 = vadd(v6.sf, v25.sf)
+}
+{
+    v6.sf = v6.qf32
+}
+{
+    v6.w = vadd(v6.w, v4.w)            /* e = exp(-|g|) */
+}
+{
+    v6 = vmux(q1, v6, v28)             /* underflow -> 0 */
+}
+{
+    v7.qf32 = vadd(v6.sf, v25.sf)      /* d = 1 + e */
+}
+{
+    v7.sf = v7.qf32
+}
+{
+    v8.w = vsub(v26.w, v7.w)
+}
+    .rept 3
+    {
+        v9.qf32 = vmpy(v7.sf, v8.sf)
+    }
+    {
+        v9.sf = v9.qf32
+    }
+    {
+        v9.qf32 = vsub(v27.sf, v9.sf)
+    }
+    {
+        v9.sf = v9.qf32
+    }
+    {
+        v8.qf32 = vmpy(v8.sf, v9.sf)
+    }
+    {
+        v8.sf = v8.qf32
+    }
+    .endr
+{
+    v9.qf32 = vmpy(v6.sf, v8.sf)       /* e / (1 + e) for g < 0 */
+}
+{
+    v0.qf32 = vmpy(v0.sf, v1.sf)       /* g * u */
+    v9.sf = v9.qf32
+}
+{
+    v0.sf = v0.qf32
+    v8 = vmux(q0, v9, v8)              /* sigmoid(g) */
+}
+{
+    v0.qf32 = vmpy(v0.sf, v8.sf)       /* (g * u) * sigmoid(g) */
+}
+{
+    v0.sf = v0.qf32
+}
+{
+    vmemu(r6++#1) = v0
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_moe_swiglu_inplace_f32_v81, .-q4_hvx_moe_swiglu_inplace_f32_v81

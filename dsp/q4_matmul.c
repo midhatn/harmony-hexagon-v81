@@ -530,18 +530,21 @@ static void q4_dot_tile32_row_batch_hvx(uint16_t qtype, int8_t scale_exp_bias,
                 acc_out[t] += sum;
             }
         }
+    } else if (qtype == Q4_QT_HVX_W2_G64 && ng_x <= 192u && batch_k <= 4u) {
+        const uint8_t *qr = tile + (size_t)r * (K >> 2) + (c_start >> 2);
+        const uint8_t *sr = tile + (size_t)8u * K + ((size_t)r * ng_k + (c_start >> 6)) * 2u;
+        const uint32_t nchk = c_count >> 9;
+        for (uint32_t t = 0u; t < batch_k; t++) {
+            const int8_t  *xq = Xq   + (size_t)t * c_count;
+            const float   *xd = Xd   + (size_t)t * ng_x;
+            const int32_t *xs = Xsum + (size_t)t * ng_x;
+            q4_hvx_dot_t32_w2_g64_v81(qr, xq, nchk, dots);
+            acc_out[t] = q4_combine_t32_g64_row(dots, xs, sr, xd, 3, ng_x, scale_exp_bias);
+        }
     } else if (qtype == Q4_QT_HVX_W2_G64) {
         const uint8_t *qr = tile + (size_t)r * (K >> 2);
         const uint8_t *sr = tile + (size_t)8u * K + (size_t)r * ng_k * 2u;
-        if (batch_k == 1u && ng_x <= 192u) {
-            for (uint32_t c = c_start; c < c_end; c += 512u) {
-                q4_hvx_unpack_tile32_w2_u8_v81(scratch_512, qr + (c >> 2));
-                uint32_t gx0 = (c - c_start) >> 6;
-                q4_hvx_dot_u8_g64_pairs_v81(scratch_512, Xq + (c - c_start), 4u, dots + gx0);
-            }
-            acc_out[0] = q4_combine_t32_g64_row(dots, Xsum, sr + 2u * (c_start >> 6),
-                                                Xd, 3, ng_x, scale_exp_bias);
-        } else {
+        {
             float sw[8];
             for (uint32_t t = 0u; t < batch_k; t++) acc_out[t] = 0.0f;
             for (uint32_t c = c_start; c < c_end; c += 512u) {
@@ -564,20 +567,24 @@ static void q4_dot_tile32_row_batch_hvx(uint16_t qtype, int8_t scale_exp_bias,
                 }
             }
         }
+    } else if (qtype == Q4_QT_HVX_W3_G64 && ng_x <= 192u && batch_k <= 4u) {
+        const uint8_t *lor = tile + (size_t)r * (K >> 2) + (c_start >> 2);
+        const uint8_t *hir = tile + (size_t)8u * K + (size_t)(r >> 1) * (K >> 2) + (c_start >> 2);
+        const uint8_t *sr  = tile + (size_t)12u * K + ((size_t)r * ng_k + (c_start >> 6)) * 2u;
+        const uint32_t nchk_odd = (c_count >> 9) | ((r & 1u) << 31);
+        for (uint32_t t = 0u; t < batch_k; t++) {
+            const int8_t  *xq = Xq   + (size_t)t * c_count;
+            const float   *xd = Xd   + (size_t)t * ng_x;
+            const int32_t *xs = Xsum + (size_t)t * ng_x;
+            q4_hvx_dot_t32_w3_g64_v81(lor, hir, xq, nchk_odd, dots);
+            acc_out[t] = q4_combine_t32_g64_row(dots, xs, sr, xd, 7, ng_x, scale_exp_bias);
+        }
     } else if (qtype == Q4_QT_HVX_W3_G64) {
         const uint8_t *lor = tile + (size_t)r * (K >> 2);
         const uint8_t *hir = tile + (size_t)8u * K + (size_t)(r >> 1) * (K >> 2);
         const uint8_t *sr  = tile + (size_t)12u * K + (size_t)r * ng_k * 2u;
         uint32_t odd = r & 1u;
-        if (batch_k == 1u && ng_x <= 192u) {
-            for (uint32_t c = c_start; c < c_end; c += 512u) {
-                q4_hvx_unpack_tile32_w3_u8_v81(scratch_512, lor + (c >> 2), hir + (c >> 2), odd);
-                uint32_t gx0 = (c - c_start) >> 6;
-                q4_hvx_dot_u8_g64_pairs_v81(scratch_512, Xq + (c - c_start), 4u, dots + gx0);
-            }
-            acc_out[0] = q4_combine_t32_g64_row(dots, Xsum, sr + 2u * (c_start >> 6),
-                                                Xd, 7, ng_x, scale_exp_bias);
-        } else {
+        {
             float sw[8];
             for (uint32_t t = 0u; t < batch_k; t++) acc_out[t] = 0.0f;
             for (uint32_t c = c_start; c < c_end; c += 512u) {

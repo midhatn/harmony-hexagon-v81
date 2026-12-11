@@ -2769,6 +2769,398 @@ q4_hvx_dot_t32_w6_g64_v81:
 }
     .size q4_hvx_dot_t32_w6_g64_v81, .-q4_hvx_dot_t32_w6_g64_v81
 
+/* ---------------------------------------------------------------------------
+ * ROADMAP C1: Fused zero-VTCM-scratch TILE32 W2_G64 dot kernel
+ * void q4_hvx_dot_t32_w2_g64_v81(const uint8_t *qr_128b, const int8_t *xq_128b,
+ *                                uint32_t n_chunks512, int32_t *out_dots);
+ *   In-register W2 unpack (128B -> 512 weights = 8 g64 dots).
+ *   0 VTCM scratch stores/loads, 0 spills, 0 frame bytes!
+ * --------------------------------------------------------------------------- */
+    .p2align 5
+    .globl q4_hvx_dot_t32_w2_g64_v81
+    .type  q4_hvx_dot_t32_w2_g64_v81, @function
+q4_hvx_dot_t32_w2_g64_v81:
+{
+    p0 = cmp.gtu(r2, #0)
+    if (!p0.new) jumpr:nt r31
+    r8 = ##0x03030303
+}
+{
+    r14 = r3                       /* out_dots */
+    v2 = vsplat(r8)                /* 0x03 */
+    r4 = #32
+    r5 = #16
+}
+{
+    r6 = #8
+    r7 = #4
+    r8 = #0
+    r9 = #64
+}
+{
+    r15 = #2
+    r3 = #6
+    loop0(.Lt32_w2_loop, r2)
+}
+    .falign
+.Lt32_w2_loop:
+{
+    v4 = vmem(r0++#1)              /* 128B packed 2-bit weights (512 W2 weights) */
+}
+{
+    v12 = vmem(r1++#1)             /* x0 */
+    v16 = vand(v4, v2)             /* seg0 */
+    v17.uh = vlsr(v4.uh, r15)      /* seg1 >> 2 */
+}
+{
+    v13 = vmem(r1++#1)             /* x1 */
+    v17 = vand(v17, v2)
+    v18.uh = vlsr(v4.uh, r7)       /* seg2 >> 4 */
+    v8.w = vrmpy(v16.ub, v12.b)    /* g0, g1 */
+}
+{
+    v14 = vmem(r1++#1)             /* x2 */
+    v18 = vand(v18, v2)
+    v19.uh = vlsr(v4.uh, r3)       /* seg3 >> 6 */
+    v9.w = vrmpy(v17.ub, v13.b)    /* g2, g3 */
+}
+{
+    v15 = vmem(r1++#1)             /* x3 */
+    v19 = vand(v19, v2)
+    v10.w = vrmpy(v18.ub, v14.b)   /* g4, g5 */
+}
+{
+    v11.w = vrmpy(v19.ub, v15.b)   /* g6, g7 */
+    v20 = vror(v8, r4)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r4)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v10, r4)
+}
+{
+    v10.w = vadd(v10.w, v22.w)
+    v23 = vror(v11, r4)
+}
+{
+    v11.w = vadd(v11.w, v23.w)
+    v20 = vror(v8, r5)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r5)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v10, r5)
+}
+{
+    v10.w = vadd(v10.w, v22.w)
+    v23 = vror(v11, r5)
+}
+{
+    v11.w = vadd(v11.w, v23.w)
+    v20 = vror(v8, r6)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r6)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v10, r6)
+}
+{
+    v10.w = vadd(v10.w, v22.w)
+    v23 = vror(v11, r6)
+}
+{
+    v11.w = vadd(v11.w, v23.w)
+    v20 = vror(v8, r7)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r7)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v10, r7)
+}
+{
+    v10.w = vadd(v10.w, v22.w)
+    v23 = vror(v11, r7)
+}
+{
+    v11.w = vadd(v11.w, v23.w)
+}
+{
+    r10 = vextract(v8, r8)
+}
+{
+    r11 = vextract(v8, r9)
+}
+{
+    r12 = vextract(v9, r8)
+}
+{
+    r13 = vextract(v9, r9)
+}
+{
+    memw(r14+#0) = r10
+    memw(r14+#4) = r11
+}
+{
+    memw(r14+#8) = r12
+    memw(r14+#12) = r13
+}
+{
+    r10 = vextract(v10, r8)
+}
+{
+    r11 = vextract(v10, r9)
+}
+{
+    r12 = vextract(v11, r8)
+}
+{
+    r13 = vextract(v11, r9)
+}
+{
+    memw(r14+#16) = r10
+    memw(r14+#20) = r11
+}
+{
+    memw(r14+#24) = r12
+    memw(r14+#28) = r13
+    r14 = add(r14, #32)
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_t32_w2_g64_v81, .-q4_hvx_dot_t32_w2_g64_v81
+
+/* ---------------------------------------------------------------------------
+ * ROADMAP C1: Fused zero-VTCM-scratch TILE32 W3_G64 dot kernel
+ * void q4_hvx_dot_t32_w3_g64_v81(const uint8_t *lor_128b, const uint8_t *hir_128b,
+ *                                const int8_t *xq_128b, uint32_t n_chunks_and_odd,
+ *                                int32_t *out_dots);
+ *   n_chunks_and_odd = n_chunks512 | (odd_row << 31).
+ *   In-register W3 unpack (128B lo2 + 128B hi1 -> 512 weights = 8 g64 dots).
+ *   0 VTCM scratch stores/loads, 0 spills, 0 frame bytes!
+ * --------------------------------------------------------------------------- */
+.macro T32_W3_DOT_LOOP is_odd, lbl
+{
+    loop0(\lbl, r3)
+}
+    .falign
+\lbl:
+{
+    v4 = vmem(r0++#1)              /* lo2 seg 0..3 */
+}
+{
+    v10 = vmem(r1++#1)             /* hi1 seg 0..3 */
+}
+.if \is_odd
+{
+    v10.uh = vlsr(v10.uh, r7)      /* odd row: hi nibble -> bits [3:0] */
+}
+.endif
+{
+    v12 = vmem(r2++#1)             /* x0 */
+    v16 = vand(v4, v2)             /* seg0 lo */
+    v20.h = vasl(v10.h, r15)       /* bit0 -> bit2 */
+}
+{
+    v13 = vmem(r2++#1)             /* x1 */
+    v20 = vand(v20, v3)
+    v17.uh = vlsr(v4.uh, r15)      /* seg1 lo */
+    v21.h = vasl(v10.h, r10)       /* bit1 -> bit2 (r10 = #1) */
+}
+{
+    v16 = vor(v16, v20)            /* seg0 complete */
+    v17 = vand(v17, v2)
+    v21 = vand(v21, v3)
+}
+{
+    v14 = vmem(r2++#1)             /* x2 */
+    v17 = vor(v17, v21)            /* seg1 complete */
+    v18.uh = vlsr(v4.uh, r7)       /* seg2 lo */
+    v8.w = vrmpy(v16.ub, v12.b)    /* g0, g1 */
+}
+{
+    v15 = vmem(r2++#1)             /* x3 */
+    v18 = vand(v18, v2)
+    v22 = vand(v10, v3)            /* bit2 already at bit2 */
+    v9.w = vrmpy(v17.ub, v13.b)    /* g2, g3 */
+}
+{
+    v18 = vor(v18, v22)            /* seg2 complete */
+    v19.uh = vlsr(v4.uh, r11)      /* seg3 lo (r11 = #6) */
+    v23.uh = vlsr(v10.uh, r10)     /* bit3 -> bit2 */
+}
+{
+    v19 = vand(v19, v2)
+    v23 = vand(v23, v3)
+    v24.w = vrmpy(v18.ub, v14.b)   /* g4, g5 */
+}
+{
+    v19 = vor(v19, v23)            /* seg3 complete */
+    v20 = vror(v8, r4)
+}
+{
+    v25.w = vrmpy(v19.ub, v15.b)   /* g6, g7 */
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r4)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v24, r4)
+}
+{
+    v24.w = vadd(v24.w, v22.w)
+    v23 = vror(v25, r4)
+}
+{
+    v25.w = vadd(v25.w, v23.w)
+    v20 = vror(v8, r5)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r5)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v24, r5)
+}
+{
+    v24.w = vadd(v24.w, v22.w)
+    v23 = vror(v25, r5)
+}
+{
+    v25.w = vadd(v25.w, v23.w)
+    v20 = vror(v8, r6)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r6)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v24, r6)
+}
+{
+    v24.w = vadd(v24.w, v22.w)
+    v23 = vror(v25, r6)
+}
+{
+    v25.w = vadd(v25.w, v23.w)
+    v20 = vror(v8, r7)
+}
+{
+    v8.w = vadd(v8.w, v20.w)
+    v21 = vror(v9, r7)
+}
+{
+    v9.w = vadd(v9.w, v21.w)
+    v22 = vror(v24, r7)
+}
+{
+    v24.w = vadd(v24.w, v22.w)
+    v23 = vror(v25, r7)
+}
+{
+    v25.w = vadd(v25.w, v23.w)
+}
+{
+    r12 = vextract(v8, r8)
+}
+{
+    r13 = vextract(v8, r9)
+}
+{
+    memw(r14+#0) = r12
+    memw(r14+#4) = r13
+}
+{
+    r12 = vextract(v9, r8)
+}
+{
+    r13 = vextract(v9, r9)
+}
+{
+    memw(r14+#8) = r12
+    memw(r14+#12) = r13
+}
+{
+    r12 = vextract(v24, r8)
+}
+{
+    r13 = vextract(v24, r9)
+}
+{
+    memw(r14+#16) = r12
+    memw(r14+#20) = r13
+}
+{
+    r12 = vextract(v25, r8)
+}
+{
+    r13 = vextract(v25, r9)
+}
+{
+    memw(r14+#24) = r12
+    memw(r14+#28) = r13
+    r14 = add(r14, #32)
+}:endloop0
+{
+    jumpr r31
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_dot_t32_w3_g64_v81
+    .type  q4_hvx_dot_t32_w3_g64_v81, @function
+q4_hvx_dot_t32_w3_g64_v81:
+{
+    p1 = tstbit(r3, #31)           /* odd_row flag */
+    r3 = clrbit(r3, #31)           /* n_chunks512 */
+}
+{
+    p0 = cmp.gtu(r3, #0)
+    if (!p0.new) jumpr:nt r31
+    r8 = ##0x03030303
+}
+{
+    r14 = r4                       /* out_dots */
+    v2 = vsplat(r8)                /* 0x03 */
+    r9 = ##0x04040404
+}
+{
+    v3 = vsplat(r9)                /* 0x04 */
+    r4 = #32
+    r5 = #16
+    r6 = #8
+}
+{
+    r7 = #4
+    r8 = #0
+    r9 = #64
+    r10 = #1
+}
+{
+    r11 = #6
+    r15 = #2
+    if (p1) jump .Lt32_w3_odd_entry
+}
+    T32_W3_DOT_LOOP 0, .Lt32_w3_even_loop
+    .falign
+.Lt32_w3_odd_entry:
+    T32_W3_DOT_LOOP 1, .Lt32_w3_odd_loop
+    .size q4_hvx_dot_t32_w3_g64_v81, .-q4_hvx_dot_t32_w3_g64_v81
+
 
 /* ---------------------------------------------------------------------------
  * float q4_hvx_scale_dot_g64_32_v81(const int32_t *dots_128b, const int32_t *xsum_128b,
