@@ -28,42 +28,42 @@ static inline HVX_Vector q4m_f2v(float x) {
     v.f = x;
     return Q6_V_vsplat_R((int32_t)v.u);
 }
-static inline HVX_Vector q4m_vfadd(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
-}
-static inline HVX_Vector q4m_vfmul(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
-}
-static inline float q4m_hmax_f32(HVX_Vector v) {
-    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 64));
-    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 32));
-    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 16));
-    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 8));
-    v = Q6_Vsf_vmax_VsfVsf(v, Q6_V_vror_VR(v, 4));
+static inline float q4m_hmax_abs_f32(HVX_Vector v) {
+    /* Non-negative finite IEEE-754 floats (sign bit cleared) have exact monotonic
+     * ordering as signed int32; Q6_Vw_vmax_VwVw is 1-cycle and avoids NG-ISA-01. */
+    v = Q6_Vw_vmax_VwVw(v, Q6_V_vror_VR(v, 64));
+    v = Q6_Vw_vmax_VwVw(v, Q6_V_vror_VR(v, 32));
+    v = Q6_Vw_vmax_VwVw(v, Q6_V_vror_VR(v, 16));
+    v = Q6_Vw_vmax_VwVw(v, Q6_V_vror_VR(v, 8));
+    v = Q6_Vw_vmax_VwVw(v, Q6_V_vror_VR(v, 4));
     float tmp[32] __attribute__((aligned(128)));
     *(HVX_Vector *)tmp = v;
     return tmp[0];
 }
 static inline HVX_Vector q4m_quant_1vec_w(HVX_Vector x, HVX_Vector vinv,
-                                          HVX_Vector vlo, HVX_Vector vhi,
+                                          HVX_Vector vlo_i, HVX_Vector vhi_i,
                                           HVX_Vector vmag, HVX_Vector vmag_i) {
-    HVX_Vector v = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(q4m_vfmul(x, vinv), vlo), vhi);
-    return Q6_Vw_vsub_VwVw(q4m_vfadd(v, vmag), vmag_i);
+    /* |x * inv| <= 127 + 1 ULP << 2^22 (inv = 127/amax), so chaining qf32 vmpy->vadd
+     * magic-round and clamping in int32 saves 1 qf32->sf convert & avoids NG-ISA-01. */
+    HVX_Vector r = Q6_Vsf_equals_Vqf32(
+        Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(x, vinv), vmag));
+    HVX_Vector w = Q6_Vw_vsub_VwVw(r, vmag_i);
+    return Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(w, vlo_i), vhi_i);
 }
 static inline HVX_Vector q4m_pack4_f32_s8(const HVX_UVector *vx, HVX_Vector vinv) {
-    const HVX_Vector vhi    = q4m_f2v(127.0f);
-    const HVX_Vector vlo    = q4m_f2v(-127.0f);
+    const HVX_Vector vhi_i  = Q6_V_vsplat_R(127);
+    const HVX_Vector vlo_i  = Q6_V_vsplat_R(-127);
     const HVX_Vector vmag   = q4m_f2v(12582912.0f);
     const HVX_Vector vmag_i = Q6_V_vsplat_R(0x4B400000);
-    HVX_Vector w0 = q4m_quant_1vec_w(vx[0], vinv, vlo, vhi, vmag, vmag_i);
-    HVX_Vector w1 = q4m_quant_1vec_w(vx[1], vinv, vlo, vhi, vmag, vmag_i);
-    HVX_Vector w2 = q4m_quant_1vec_w(vx[2], vinv, vlo, vhi, vmag, vmag_i);
-    HVX_Vector w3 = q4m_quant_1vec_w(vx[3], vinv, vlo, vhi, vmag, vmag_i);
+    HVX_Vector w0 = q4m_quant_1vec_w(vx[0], vinv, vlo_i, vhi_i, vmag, vmag_i);
+    HVX_Vector w1 = q4m_quant_1vec_w(vx[1], vinv, vlo_i, vhi_i, vmag, vmag_i);
+    HVX_Vector w2 = q4m_quant_1vec_w(vx[2], vinv, vlo_i, vhi_i, vmag, vmag_i);
+    HVX_Vector w3 = q4m_quant_1vec_w(vx[3], vinv, vlo_i, vhi_i, vmag, vmag_i);
     return Q6_Vb_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(w3, w2), Q6_Vh_vpack_VwVw_sat(w1, w0));
 }
 
 /* Arm 15: Pure HVX symmetric G=512 int8 quantizer + single-insn vshuff(-2) TRELLIS32 packer.
- * Verified MISM=0 against reference layout on hexagon-sim --mv81. */
+ * Verified MISM=0 against reference layout on hexagon-sim --mv81 (0 NG-ISA-01 .sf opcodes). */
 static void q4_hvx_quant_q8_g512_pack(const float *x, uint32_t k, uint32_t *x_pack_out, float *d_out) {
     const uint32_t ng = k >> 9;
     const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
@@ -74,13 +74,13 @@ static void q4_hvx_quant_q8_g512_pack(const float *x, uint32_t k, uint32_t *x_pa
         HVX_Vector m2 = Q6_V_vand_VV(vx[2], vabs);
         HVX_Vector m3 = Q6_V_vand_VV(vx[3], vabs);
         for (uint32_t i = 4u; i < 16u; i += 4u) {
-            m0 = Q6_Vsf_vmax_VsfVsf(m0, Q6_V_vand_VV(vx[i + 0u], vabs));
-            m1 = Q6_Vsf_vmax_VsfVsf(m1, Q6_V_vand_VV(vx[i + 1u], vabs));
-            m2 = Q6_Vsf_vmax_VsfVsf(m2, Q6_V_vand_VV(vx[i + 2u], vabs));
-            m3 = Q6_Vsf_vmax_VsfVsf(m3, Q6_V_vand_VV(vx[i + 3u], vabs));
+            m0 = Q6_Vw_vmax_VwVw(m0, Q6_V_vand_VV(vx[i + 0u], vabs));
+            m1 = Q6_Vw_vmax_VwVw(m1, Q6_V_vand_VV(vx[i + 1u], vabs));
+            m2 = Q6_Vw_vmax_VwVw(m2, Q6_V_vand_VV(vx[i + 2u], vabs));
+            m3 = Q6_Vw_vmax_VwVw(m3, Q6_V_vand_VV(vx[i + 3u], vabs));
         }
-        float amax = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmax_VsfVsf(m0, m1),
-                                                     Q6_Vsf_vmax_VsfVsf(m2, m3)));
+        float amax = q4m_hmax_abs_f32(Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(m0, m1),
+                                                      Q6_Vw_vmax_VwVw(m2, m3)));
         float d   = amax / 127.0f;
         float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
         d_out[g]  = d;
@@ -104,8 +104,8 @@ static void q4_hvx_quant_q8_g64(const float *x, uint32_t k, int8_t *q_out,
                                 float *d_out, int32_t *sum_out) {
     const uint32_t ng = k >> 6;
     const HVX_Vector vabs   = Q6_V_vsplat_R(0x7FFFFFFF);
-    const HVX_Vector vhi    = q4m_f2v(127.0f);
-    const HVX_Vector vlo    = q4m_f2v(-127.0f);
+    const HVX_Vector vhi_i  = Q6_V_vsplat_R(127);
+    const HVX_Vector vlo_i  = Q6_V_vsplat_R(-127);
     const HVX_Vector vmag   = q4m_f2v(12582912.0f);
     const HVX_Vector vmag_i = Q6_V_vsplat_R(0x4B400000);
     const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
@@ -113,16 +113,16 @@ static void q4_hvx_quant_q8_g64(const float *x, uint32_t k, int8_t *q_out,
     for (; g + 1u < ng; g += 2u) {
         const HVX_UVector *vx = (const HVX_UVector *)(x + (size_t)g * 64u);
         HVX_Vector x0 = vx[0], x1 = vx[1], x2 = vx[2], x3 = vx[3];
-        float a0 = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_V_vand_VV(x0, vabs), Q6_V_vand_VV(x1, vabs)));
-        float a1 = q4m_hmax_f32(Q6_Vsf_vmax_VsfVsf(Q6_V_vand_VV(x2, vabs), Q6_V_vand_VV(x3, vabs)));
+        float a0 = q4m_hmax_abs_f32(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(x0, vabs), Q6_V_vand_VV(x1, vabs)));
+        float a1 = q4m_hmax_abs_f32(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(x2, vabs), Q6_V_vand_VV(x3, vabs)));
         float d0 = a0 / 127.0f, d1 = a1 / 127.0f;
         HVX_Vector inv0 = q4m_f2v((d0 > 0.0f) ? (1.0f / d0) : 0.0f);
         HVX_Vector inv1 = q4m_f2v((d1 > 0.0f) ? (1.0f / d1) : 0.0f);
         d_out[g] = d0; d_out[g + 1u] = d1;
-        HVX_Vector w0 = q4m_quant_1vec_w(x0, inv0, vlo, vhi, vmag, vmag_i);
-        HVX_Vector w1 = q4m_quant_1vec_w(x1, inv0, vlo, vhi, vmag, vmag_i);
-        HVX_Vector w2 = q4m_quant_1vec_w(x2, inv1, vlo, vhi, vmag, vmag_i);
-        HVX_Vector w3 = q4m_quant_1vec_w(x3, inv1, vlo, vhi, vmag, vmag_i);
+        HVX_Vector w0 = q4m_quant_1vec_w(x0, inv0, vlo_i, vhi_i, vmag, vmag_i);
+        HVX_Vector w1 = q4m_quant_1vec_w(x1, inv0, vlo_i, vhi_i, vmag, vmag_i);
+        HVX_Vector w2 = q4m_quant_1vec_w(x2, inv1, vlo_i, vhi_i, vmag, vmag_i);
+        HVX_Vector w3 = q4m_quant_1vec_w(x3, inv1, vlo_i, vhi_i, vmag, vmag_i);
         HVX_Vector q  = Q6_Vb_vpack_VhVh_sat(Q6_Vh_vpack_VwVw_sat(w3, w2),
                                              Q6_Vh_vpack_VwVw_sat(w1, w0));
         *(HVX_UVector *)(q_out + (size_t)g * 64u) = q;
