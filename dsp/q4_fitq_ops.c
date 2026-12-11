@@ -166,7 +166,7 @@ static inline HVX_Vector fq_mul(HVX_Vector a, HVX_Vector b) {
 }
 
 /* Exact 0-ULP full-range int32 -> IEEE-754 sf (safe across all [-2^31, 2^31-1]). */
-static inline HVX_Vector fq_i32_to_sf(HVX_Vector x) {
+static inline __attribute__((unused)) HVX_Vector fq_i32_to_sf(HVX_Vector x) {
     const HVX_Vector vm16    = Q6_V_vsplat_R(0x0000FFFF);
     const HVX_Vector vs15    = Q6_V_vsplat_R(0x00008000);
     const HVX_Vector vexp_lo = Q6_V_vsplat_R(0x4B000000); /* 2^23, ULP=1 */
@@ -180,7 +180,7 @@ static inline HVX_Vector fq_i32_to_sf(HVX_Vector x) {
 }
 
 /* Exact non-FTZ IEEE-754 binary16 (in low 16 bits of each u32 lane) -> sf (NG-ISA-11b). */
-static inline HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
+static inline __attribute__((unused)) HVX_Vector fq_f16u32_to_sf(HVX_Vector vh) {
     const HVX_Vector vsmask  = Q6_V_vsplat_R(0x00008000);
     const HVX_Vector vemmask = Q6_V_vsplat_R(0x00007FFF);
     const HVX_Vector vmin_n  = Q6_V_vsplat_R(0x00000400);
@@ -226,47 +226,7 @@ void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
 
 #ifdef __hexagon__
     if ((((uintptr_t)acc_swz | (uintptr_t)y_out) & 127u) == 0u) {
-        const HVX_Vector *in = (const HVX_Vector *)acc_swz;
-        HVX_Vector *out = (HVX_Vector *)y_out;
-        const HVX_Vector vbq = Q6_V_vsplat_R(bias_q);
-        const HVX_Vector vbr = fq_f2v(bias_r);
-        const HVX_Vector vsm = fq_f2v(scale_mul);
-
-        HVX_Vector a[16], b[16];
-        /* Stage 0: subtract bias_q in exact int32 & interleave 4B (r0) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_Vector v0 = Q6_Vw_vsub_VwVw(in[2u * i],      vbq);
-            HVX_Vector v1 = Q6_Vw_vsub_VwVw(in[2u * i + 1u], vbq);
-            HVX_VectorPair p = Q6_W_vshuff_VVR(v1, v0, -4);
-            a[i]      = Q6_V_lo_W(p);
-            a[8u + i] = Q6_V_hi_W(p);
-        }
-        /* Stage 1: interleave 8B (r1) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -8);
-            uint32_t base = (i & 3u) + ((i >> 2) << 3);
-            b[base]      = Q6_V_lo_W(p);
-            b[base + 4u] = Q6_V_hi_W(p);
-        }
-        /* Stage 2: interleave 16B (r2) (reuse a[16] to halve live vector footprint) */
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(b[2u * i + 1u], b[2u * i], -16);
-            uint32_t base = (i & 1u) + ((i >> 1) << 2);
-            a[base]      = Q6_V_lo_W(p);
-            a[base + 2u] = Q6_V_hi_W(p);
-        }
-        /* Stage 3: interleave 32B (r3), convert i32->sf, scale by non-FTZ FP16 s_row */
-        const uint8_t *sp = (const uint8_t *)s_row_f16;
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            HVX_VectorPair p = Q6_W_vshuff_VVR(a[2u * i + 1u], a[2u * i], -32);
-            HVX_Vector sr64 = *(const HVX_UVector *)(sp + i * 128u);
-            HVX_VectorPair z = Q6_Wuw_vzxt_Vuh(sr64);
-            HVX_VectorPair sr = Q6_W_vshuff_VVR(Q6_V_hi_W(z), Q6_V_lo_W(z), -4);
-            HVX_Vector d0 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_lo_W(p)), vbr), vsm);
-            HVX_Vector d1 = fq_mul(fq_sub(fq_i32_to_sf(Q6_V_hi_W(p)), vbr), vsm);
-            out[2u * i]      = fq_mul(d0, fq_f16u32_to_sf(Q6_V_lo_W(sr)));
-            out[2u * i + 1u] = fq_mul(d1, fq_f16u32_to_sf(Q6_V_hi_W(sr)));
-        }
+        q4_hvx_fitq_epilogue_512_asm_v81(acc_swz, s_row_f16, scale_mul, bias_q, bias_r, y_out);
         return;
     }
 #endif

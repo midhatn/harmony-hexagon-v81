@@ -82,6 +82,14 @@ void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
                                   int32_t sum_a,
                                   int32_t c256,
                                   float *y_out);
+#ifdef __hexagon__
+void q4_hvx_fitq_epilogue_512_asm_v81(const int32_t *acc_swz,
+                                      const uint16_t *s_row_f16,
+                                      float scale_mul,
+                                      int32_t bias_q,
+                                      float bias_r,
+                                      float *y_out);
+#endif
 
 /* Orthonormal input sign + FWHT-512 (H_512 / sqrt(512) after diag(s_in)).
  * Bit (i & 7) of in_sign_bits[i >> 3] == 1 negates element i. x is 128B aligned. */

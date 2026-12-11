@@ -269,8 +269,34 @@ int      q4_dma_link_1d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_
                              void *dst_vtcm, uint64_t src_va64, uint32_t bytes, int bypass_l2);
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d);
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d);
+void     q4_dma_poll_desc_done(const volatile q4_udma_desc0_t *desc);
 void     q4_dma_l2fetch_1d(const void *ptr, uint32_t bytes);
 void     q4_dma_l2fetch_2d(const void *ptr, uint32_t width, uint32_t height, uint32_t stride);
+
+/* ROADMAP C5: Dummy-push pointer-recycling uDMA pipeline ring (64B-isolated DDR descs). */
+#define Q4_DMA_RING_MAX_CAP 32u
+
+typedef struct {
+    q4_dma_ctx_t *dma;
+    uint8_t      *descs_raw; /* cap * 64B DDR-resident 64B-aligned descriptors */
+    void         *ptrs[Q4_DMA_RING_MAX_CAP];
+    uint32_t      cap;
+    uint32_t      mask;
+    uint32_t      head;      /* next slot to pop */
+    uint32_t      tail;      /* next slot to push */
+    uint32_t      in_flight;
+    int           hw_active; /* 1 after first live dmstart, 0 after drain */
+    uint32_t      last_live; /* index of last live HW descriptor for dmlink */
+} q4_dma_ring_t;
+
+int   q4_dma_ring_init(q4_dma_ring_t *r, q4_dma_ctx_t *dma, uint32_t cap_pow2);
+void  q4_dma_ring_destroy(q4_dma_ring_t *r);
+int   q4_dma_ring_seed_dummy(q4_dma_ring_t *r, void *vtcm_buf);
+int   q4_dma_ring_push_1d(q4_dma_ring_t *r, void *dst_vtcm, const void *src_ddr,
+                          uint32_t bytes, int bypass_l2);
+int   q4_dma_ring_push_va64(q4_dma_ring_t *r, void *dst_vtcm, uint64_t src_va64,
+                            uint32_t bytes, int bypass_l2);
+void *q4_dma_ring_pop(q4_dma_ring_t *r);
 #ifdef __hexagon__
 void     q4_dcache_invalidate(const void *ptr, size_t bytes);
 void     q4_dcache_clean(const void *ptr, size_t bytes);
@@ -791,6 +817,9 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_hc_write4_f32_v81(float *R_4xD, const float *bo_D,
+                                  float g0, float g1, float g2, float g3,
+                                  uint32_t d_elems);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));

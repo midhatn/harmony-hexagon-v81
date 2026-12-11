@@ -842,5 +842,211 @@ q4_hvx_fitq_t4_tile32_k1_v81:
 { dealloc_return }
     .size q4_hvx_fitq_t4_tile32_k1_v81, .-q4_hvx_fitq_t4_tile32_k1_v81
 
-/* q4_hvx_fitq_epilogue_512_v81 is now HVX-vectorized (16x32 vshuff transpose +
- * non-FTZ Sterbenz FP16->FP32 + int64-split DC removal) in dsp/q4_fitq_ops.c. */
+/* =========================================================================
+ * ROADMAP C3: Zero-spill bare-metal FITQ 512-row epilogue!
+ *   void q4_hvx_fitq_epilogue_512_asm_v81(const int32_t *acc_swz,
+ *                                         const uint16_t *s_row_f16,
+ *                                         float scale_mul,
+ *                                         int32_t bias_q,
+ *                                         float bias_r,
+ *                                         float *y_out)
+ *   100% register-resident in-place 16x32 vshuff transpose across v0..v15
+ *   (0 B stack frame, 0 spills, 0 calls, 0 branches!) + exact non-FTZ
+ *   Sterbenz FP16 s_row decode + ((float)(acc - bias_q) - bias_r) * scale_mul * s_row.
+ *   Args: r0=acc_swz (128B aligned), r1=s_row_f16 (unaligned OK), r2=scale_mul,
+ *         r3=bias_q, r4=bias_r, r5=y_out (128B aligned).
+ * ========================================================================= */
+.macro FITQ_EPI_STAGE3 vlo, vhi
+{
+    vshuff(\vhi, \vlo, r9)             /* Stage 3: 32B interleave -> contiguous 64 ints! */
+}
+{
+    v16 = vmemu(r1++#1)                /* 64 x uint16_t s_row_f16 */
+    \vlo\().sf = \vlo\().w
+}
+{
+    v19:18.uw = vzxt(v16.uh)
+    \vhi\().sf = \vhi\().w
+}
+{
+    vshuff(v19, v18, r6)               /* v18=s_row[0..31], v19=s_row[32..63] u32 */
+}
+{
+    v20 = vand(v18, v26)               /* sign0 */
+    v21 = vand(v19, v26)               /* sign1 */
+    v22 = vand(v18, v27)               /* em0 */
+    v23 = vand(v19, v27)               /* em1 */
+}
+{
+    v20.w = vasl(v20.w, r10)           /* sign0 << 16 */
+    v21.w = vasl(v21.w, r10)           /* sign1 << 16 */
+    v18.w = vadd(v22.w, v29.w)
+    v19.w = vadd(v23.w, v29.w)
+}
+{
+    v18.w = vasl(v18.w, r11)           /* norm0 */
+    v19.w = vasl(v19.w, r11)           /* norm1 */
+    v16 = vor(v30, v22)
+    v17 = vor(v30, v23)
+}
+{
+    v16.qf32 = vsub(v16.sf, v30.sf)    /* sub0 exact non-FTZ */
+    v17.qf32 = vsub(v17.sf, v30.sf)    /* sub1 exact non-FTZ */
+    q0 = vcmp.gt(v28.w, v22.w)
+    q1 = vcmp.gt(v28.w, v23.w)
+}
+{
+    v16.sf = v16.qf32
+    v17.sf = v17.qf32
+}
+{
+    v18 = vmux(q0, v16, v18)
+    v19 = vmux(q1, v17, v19)
+    \vlo\().qf32 = vsub(\vlo\().sf, v24.sf) /* df0 */
+    \vhi\().qf32 = vsub(\vhi\().sf, v24.sf) /* df1 */
+}
+{
+    v18 = vor(v18, v20)                /* s_row0 f32 */
+    v19 = vor(v19, v21)                /* s_row1 f32 */
+    \vlo\().sf = \vlo\().qf32
+    \vhi\().sf = \vhi\().qf32
+}
+{
+    \vlo\().qf32 = vmpy(\vlo\().sf, v25.sf) /* d0 = df0 * scale_mul */
+}
+{
+    \vhi\().qf32 = vmpy(\vhi\().sf, v25.sf) /* d1 = df1 * scale_mul */
+    \vlo\().sf = \vlo\().qf32
+}
+{
+    \vlo\().qf32 = vmpy(\vlo\().sf, v18.sf) /* out0 = d0 * s_row0 */
+    \vhi\().sf = \vhi\().qf32
+}
+{
+    \vhi\().qf32 = vmpy(\vhi\().sf, v19.sf) /* out1 = d1 * s_row1 */
+    \vlo\().sf = \vlo\().qf32
+    vmem(r5++#1) = \vlo\().new
+}
+{
+    \vhi\().sf = \vhi\().qf32
+    vmem(r5++#1) = \vhi\().new
+}
+.endm
+
+.macro FITQ_EPI_STAGE0 vlo, vhi
+{
+    v16 = vmem(r0++#1)
+}
+{
+    v17 = vmem(r0++#1)
+    \vlo\().w = vsub(v16.w, v31.w)
+}
+{
+    \vhi\().w = vsub(v17.w, v31.w)
+}
+{
+    vshuff(\vhi, \vlo, r6)             /* Stage 0: 4B interleave -> a[i], a[8+i] */
+}
+.endm
+
+    .p2align 5
+    .globl q4_hvx_fitq_epilogue_512_asm_v81
+    .type  q4_hvx_fitq_epilogue_512_asm_v81, @function
+q4_hvx_fitq_epilogue_512_asm_v81:
+{
+    v31 = vsplat(r3)                   /* bias_q */
+    r6 = #-4
+    r7 = #-8
+    r8 = #-16
+}
+{
+    r9  = #-32
+    r10 = #16
+    r11 = #13
+}
+    /* Stage 0: load 16 acc vectors, subtract bias_q, interleave -4 into v0..v15 */
+    FITQ_EPI_STAGE0 v0, v8
+    FITQ_EPI_STAGE0 v1, v9
+    FITQ_EPI_STAGE0 v2, v10
+    FITQ_EPI_STAGE0 v3, v11
+    FITQ_EPI_STAGE0 v4, v12
+    FITQ_EPI_STAGE0 v5, v13
+    FITQ_EPI_STAGE0 v6, v14
+    FITQ_EPI_STAGE0 v7, v15
+    /* Stage 1: 100% in-place 8B interleave on v0..v15!
+     * Overlaps loading Stage 3 FP16 & scale constants into free v24..v30! */
+{
+    vshuff(v1, v0, r7)
+    r3 = ##0x00008000                  /* sign mask */
+}
+{
+    vshuff(v3, v2, r7)
+    r12 = ##0x00007FFF                 /* em mask */
+}
+{
+    vshuff(v5, v4, r7)
+    r13 = ##0x00000400                 /* min normal */
+}
+{
+    vshuff(v7, v6, r7)
+    r14 = ##0x0001C000                 /* (127-15)<<10 */
+}
+{
+    vshuff(v9, v8, r7)
+    r15 = ##0x3F000000                 /* 0.5f Sterbenz base */
+}
+{
+    vshuff(v11, v10, r7)
+    v24 = vsplat(r4)                   /* bias_r */
+}
+{
+    vshuff(v13, v12, r7)
+    v25 = vsplat(r2)                   /* scale_mul */
+}
+{
+    vshuff(v15, v14, r7)
+    v26 = vsplat(r3)                   /* 0x00008000 */
+}
+    /* Stage 2: 100% in-place 16B interleave on v0..v15!
+     * Overlaps finishing constants v27..v30! */
+{
+    vshuff(v2, v0, r8)
+    v27 = vsplat(r12)                  /* 0x00007FFF */
+}
+{
+    vshuff(v6, v4, r8)
+    v28 = vsplat(r13)                  /* 0x00000400 */
+}
+{
+    vshuff(v3, v1, r8)
+    v29 = vsplat(r14)                  /* 0x0001C000 */
+}
+{
+    vshuff(v7, v5, r8)
+    v30 = vsplat(r15)                  /* 0x3F000000 */
+}
+{
+    vshuff(v10, v8, r8)
+}
+{
+    vshuff(v14, v12, r8)
+}
+{
+    vshuff(v11, v9, r8)
+}
+{
+    vshuff(v15, v13, r8)
+}
+    /* Stage 3: 32B interleave + i32->sf - bias_r * scale_mul * non-FTZ FP16 s_row! */
+    FITQ_EPI_STAGE3 v0,  v4
+    FITQ_EPI_STAGE3 v2,  v6
+    FITQ_EPI_STAGE3 v1,  v5
+    FITQ_EPI_STAGE3 v3,  v7
+    FITQ_EPI_STAGE3 v8,  v12
+    FITQ_EPI_STAGE3 v10, v14
+    FITQ_EPI_STAGE3 v9,  v13
+    FITQ_EPI_STAGE3 v11, v15
+{
+    jumpr r31
+}
+    .size q4_hvx_fitq_epilogue_512_asm_v81, .-q4_hvx_fitq_epilogue_512_asm_v81
