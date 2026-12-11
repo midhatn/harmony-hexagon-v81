@@ -587,6 +587,14 @@ int  q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                           uint32_t pos_start, const int32_t *pos_3d,
                           uint32_t step_flags, float *y_out, q4_prof_t *prof);
 int  q4_qsa_commit(q4_engine_ctx_t *ctx, uint32_t n_keep);
+int  q4_qsa_hmx_flash_attn_32x256_f16(const uint16_t *q_32x256_f16,
+                                      const uint16_t *k_nkvx256_f16,
+                                      const uint16_t *v_nkvx256_f16,
+                                      uint32_t        n_kv_mult32,
+                                      uint32_t        q_pos_base,
+                                      void           *vtcm_scratch_72kb,
+                                      const uint32_t *hmx_bias_id_256b,
+                                      float          *o_32x256_f32);
 
 /* Fused MoE inside 8 MB VTCM (moe_fused.c) */
 int  q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -734,8 +742,19 @@ void     q4_hmx_gemm_32xK_hf_nop_v81(const void *act_vtcm, const void *wgt_vtcm,
 void     q4_hmx_pack_row_32xK_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm, uint32_t k_dim);
 void     q4_hmx_pack_col_Kx64_hf_v81(const uint16_t *src_rowmajor, void *dst_vtcm,
                                      uint32_t k_dim, uint32_t src_stride_elems);
-void     q4_hmx_unpack_out_32x64_hf_v81(const void *src_vtcm_2crotons, uint16_t *dst_rowmajor,
-                                        uint32_t dst_stride_elems);
+void     q4_hmx_unpack_out_32x64_hf_v81(const void *src_vtcm_2crotons,
+                                        uint16_t *dst_rowmajor, uint32_t dst_stride_elems);
+void     q4_hmx_fa_qk_32x32_d256_hf_v81(const void *q_act_16kb, const void *kt_wgt_16kb,
+                                        const void *bias_256b, void *s_out_2kb);
+void     q4_hmx_fa_ov_first_32x256_hf_v81(const void *p_2kb, const void *v_16kb,
+                                          const void *bias_256b, void *o_out_16kb);
+void     q4_hmx_fa_ov_update_32x256_hf_v81(const void *d_diag_2kb, const void *o_old_16kb,
+                                           const void *p_2kb, const void *v_16kb,
+                                           const void *bias_256b, void *o_new_16kb);
+void     q4_hvx_fa_diag_tile_32_hf_v81(const uint16_t *diag_32_f16, void *d_diag_2kb);
+void     q4_hmx_pack_row_32x32_hf_v81(const uint16_t *src_32x32, void *dst_2kb);
+void     q4_hmx_unpack_out_32x32_hf_v81(const void *src_2kb, uint16_t *dst_32x32);
+void     q4_hmx_pack_kt_32x256_hf_v81(const uint16_t *k_32x256, void *kt_16kb);
 void     q4_hmx_gemm_32xK_w8a16_v81(const void *act_vtcm, const void *wgt_vtcm,
                                     void *out_vtcm, const void *bias_256b, uint32_t k_dim);
 void     q4_hmx_gemm_32x32_u8s8_deep_v81(const void *act_2k, const void *wgt_2k,
@@ -791,6 +810,9 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_fa_softmax_row32_f32_v81(const float *s_32, float *p_32,
+                                         float *m_io, float *l_io,
+                                         float *dm_out, uint32_t valid_cols);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));
