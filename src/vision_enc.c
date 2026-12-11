@@ -1651,6 +1651,7 @@ typedef void    *vcl_kernel;
 
 typedef vcl_int (*pfn_clGetPlatformIDs)(vcl_uint, vcl_platform_id *, vcl_uint *);
 typedef vcl_int (*pfn_clGetDeviceIDs)(vcl_platform_id, vcl_ulong, vcl_uint, vcl_device_id *, vcl_uint *);
+typedef vcl_int (*pfn_clGetDeviceInfo)(vcl_device_id, vcl_uint, size_t, void *, size_t *);
 typedef vcl_context (*pfn_clCreateContext)(const intptr_t *, vcl_uint, const vcl_device_id *, void (*)(const char *, const void *, size_t, void *), void *, vcl_int *);
 typedef vcl_command_queue (*pfn_clCreateCommandQueue)(vcl_context, vcl_device_id, vcl_ulong, vcl_int *);
 typedef vcl_program (*pfn_clCreateProgramWithSource)(vcl_context, vcl_uint, const char **, const size_t *, vcl_int *);
@@ -1687,99 +1688,207 @@ typedef struct {
 } vis_ocl_t;
 
 static const char *k_vis_ocl_src =
-"inline float f16_u16(ushort h) {\n"
-"  return vload_half(0, (const __private half *)&h);\n"
+"#ifdef Q4_VIS_SG64\n"
+"#define VIS_SG64 __attribute__((qcom_reqd_sub_group_size(\"half\")))\n"
+"#else\n"
+"#define VIS_SG64\n"
+"#endif\n"
+"/* Exact non-FTZ IEEE FP16->FP32 bit unpack (Adreno 840v2 safe) */\n"
+"inline float f16_u16_exact(ushort h) {\n"
+"  uint s = ((uint)h & 0x8000u) << 16;\n"
+"  uint e = ((uint)h >> 10) & 0x1Fu;\n"
+"  uint m = (uint)h & 0x03FFu;\n"
+"  if (e == 0u) {\n"
+"    if (m == 0u) return as_float(s);\n"
+"    float v = (float)m * (1.0f / 16777216.0f);\n"
+"    return s ? -v : v;\n"
+"  }\n"
+"  if (e == 31u) return as_float(s | 0x7F800000u | (m << 13));\n"
+"  return as_float(s | ((e + 112u) << 23) | (m << 13));\n"
 "}\n"
 "inline float gelu_t(float z) {\n"
 "  float t = tanh(0.79788456f * z * (1.0f + 0.044715f * z * z));\n"
 "  return 0.5f * z * (1.0f + t);\n"
 "}\n"
-"__kernel void vis_gemm_f32(__global const float *X, __global const float *W,\n"
+"/* Cooperative 16x16 workgroup (256 threads = 4 Adreno half-wavefronts), 16x32 LDS tiles (4.2 KiB).\n"
+" * Cuts global LPDDR5X reads of both X and W by 16x; handles arbitrary M, N, and K tails (e.g. K=4304). */\n"
+"VIS_SG64 __kernel void vis_gemm_f32(__global const float *X, __global const float *W,\n"
 "    __global const float *B, __global float *Y,\n"
 "    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
-"  uint o = get_global_id(0), t = get_global_id(1);\n"
-"  if (o >= N || t >= M) return;\n"
-"  __global const float *xr = X + (ulong)t * K;\n"
-"  __global const float *wr = (__global const float *)((__global const uchar *)W + (ulong)o * rstride);\n"
-"  float s = B ? B[o] : 0.0f;\n"
-"  for (uint k = 0; k < K; k++) s = fma(wr[k], xr[k], s);\n"
-"  if (do_gelu) s = gelu_t(s);\n"
-"  ulong yi = (ulong)t * N + o;\n"
-"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
-"}\n"
-"__kernel void vis_gemm_f16(__global const float *X, __global const uchar *W,\n"
-"    __global const float *B, __global float *Y,\n"
-"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
-"  uint o = get_global_id(0), t = get_global_id(1);\n"
-"  if (o >= N || t >= M) return;\n"
-"  __global const float *xr = X + (ulong)t * K;\n"
-"  __global const half *wr = (__global const half *)(W + (ulong)o * rstride);\n"
-"  float4 acc = (float4)(0.0f);\n"
-"  uint k = 0;\n"
-"  for (; k + 4 <= K; k += 4) acc = fma(vload_half4(k >> 2, wr), vload4(k >> 2, xr), acc);\n"
-"  float s = (B ? B[o] : 0.0f) + acc.x + acc.y + acc.z + acc.w;\n"
-"  for (; k < K; k++) s = fma(vload_half(k, wr), xr[k], s);\n"
-"  if (do_gelu) s = gelu_t(s);\n"
-"  ulong yi = (ulong)t * N + o;\n"
-"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
-"}\n"
-"__kernel void vis_gemm_bf16(__global const float *X, __global const uchar *W,\n"
-"    __global const float *B, __global float *Y,\n"
-"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
-"  uint o = get_global_id(0), t = get_global_id(1);\n"
-"  if (o >= N || t >= M) return;\n"
-"  __global const float *xr = X + (ulong)t * K;\n"
-"  __global const ushort *wr = (__global const ushort *)(W + (ulong)o * rstride);\n"
-"  float s = B ? B[o] : 0.0f;\n"
-"  for (uint k = 0; k < K; k++) s = fma(as_float((uint)wr[k] << 16), xr[k], s);\n"
-"  if (do_gelu) s = gelu_t(s);\n"
-"  ulong yi = (ulong)t * N + o;\n"
-"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
-"}\n"
-"__kernel void vis_gemm_q8_0(__global const float *X, __global const uchar *W,\n"
-"    __global const float *B, __global float *Y,\n"
-"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
-"  uint o = get_global_id(0), t = get_global_id(1);\n"
-"  if (o >= N || t >= M) return;\n"
-"  __global const float *xr = X + (ulong)t * K;\n"
-"  __global const uchar *bp = W + (ulong)o * rstride;\n"
-"  uint nfull = K >> 5, tail = K & 31u;\n"
-"  float s = B ? B[o] : 0.0f;\n"
-"  for (uint b = 0; b < nfull; b++) {\n"
-"    ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8);\n"
-"    float d = f16_u16(dh);\n"
-"    __global const char *qs = (__global const char *)(bp + 2);\n"
-"    __global const float *xb = xr + (b << 5);\n"
-"    float bs = 0.0f;\n"
-"    for (uint i = 0; i < 32; i++) bs = fma((float)qs[i], xb[i], bs);\n"
-"    s = fma(d, bs, s);\n"
-"    bp += 34;\n"
+"  __local float sX[16][33];\n"
+"  __local float sW[16][33];\n"
+"  const uint lo = get_local_id(0), lt = get_local_id(1);\n"
+"  const uint o0 = get_group_id(0) * 16u, t0 = get_group_id(1) * 16u;\n"
+"  const uint o = o0 + lo, t = t0 + lt;\n"
+"  const uint lid = lt * 16u + lo;\n"
+"  const uint r = lid >> 4, c0 = (lid & 15u) << 1;\n"
+"  const uint tr = t0 + r, orow = o0 + r;\n"
+"  __global const float *xrow = (tr < M) ? (X + (ulong)tr * K) : 0;\n"
+"  __global const float *wrow = (orow < N) ? ((__global const float *)((__global const uchar *)W + (ulong)orow * rstride)) : 0;\n"
+"  float s = (o < N && B) ? B[o] : 0.0f;\n"
+"  for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+"    const uint kc0 = k0 + c0, kc1 = kc0 + 1u;\n"
+"    sX[r][c0]      = (xrow && kc0 < K) ? xrow[kc0] : 0.0f;\n"
+"    sX[r][c0 + 1u] = (xrow && kc1 < K) ? xrow[kc1] : 0.0f;\n"
+"    sW[r][c0]      = (wrow && kc0 < K) ? wrow[kc0] : 0.0f;\n"
+"    sW[r][c0 + 1u] = (wrow && kc1 < K) ? wrow[kc1] : 0.0f;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint k = 0; k < 32u; k += 4u) {\n"
+"      s = fma(sW[lo][k + 0u], sX[lt][k + 0u], s);\n"
+"      s = fma(sW[lo][k + 1u], sX[lt][k + 1u], s);\n"
+"      s = fma(sW[lo][k + 2u], sX[lt][k + 2u], s);\n"
+"      s = fma(sW[lo][k + 3u], sX[lt][k + 3u], s);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
 "  }\n"
-"  if (tail > 0u) {\n"
-"    ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8);\n"
-"    float d = f16_u16(dh);\n"
-"    __global const char *qs = (__global const char *)(bp + 2);\n"
-"    __global const float *xb = xr + (nfull << 5);\n"
-"    float bs = 0.0f;\n"
-"    for (uint i = 0; i < tail; i++) bs = fma((float)qs[i], xb[i], bs);\n"
-"    s = fma(d, bs, s);\n"
-"  }\n"
+"  if (o >= N || t >= M) return;\n"
 "  if (do_gelu) s = gelu_t(s);\n"
 "  ulong yi = (ulong)t * N + o;\n"
 "  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
 "}\n"
-"__kernel void vis_gemm_q8_row(__global const float *X, __global const uchar *W,\n"
+"VIS_SG64 __kernel void vis_gemm_f16(__global const float *X, __global const uchar *W,\n"
 "    __global const float *B, __global float *Y,\n"
 "    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
-"  uint o = get_global_id(0), t = get_global_id(1);\n"
+"  __local float sX[16][33];\n"
+"  __local float sW[16][33];\n"
+"  const uint lo = get_local_id(0), lt = get_local_id(1);\n"
+"  const uint o0 = get_group_id(0) * 16u, t0 = get_group_id(1) * 16u;\n"
+"  const uint o = o0 + lo, t = t0 + lt;\n"
+"  const uint lid = lt * 16u + lo;\n"
+"  const uint r = lid >> 4, c0 = (lid & 15u) << 1;\n"
+"  const uint tr = t0 + r, orow = o0 + r;\n"
+"  __global const float  *xrow = (tr < M) ? (X + (ulong)tr * K) : 0;\n"
+"  __global const ushort *wrow = (orow < N) ? ((__global const ushort *)(W + (ulong)orow * rstride)) : 0;\n"
+"  float s = (o < N && B) ? B[o] : 0.0f;\n"
+"  for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+"    const uint kc0 = k0 + c0, kc1 = kc0 + 1u;\n"
+"    sX[r][c0]      = (xrow && kc0 < K) ? xrow[kc0] : 0.0f;\n"
+"    sX[r][c0 + 1u] = (xrow && kc1 < K) ? xrow[kc1] : 0.0f;\n"
+"    sW[r][c0]      = (wrow && kc0 < K) ? f16_u16_exact(wrow[kc0]) : 0.0f;\n"
+"    sW[r][c0 + 1u] = (wrow && kc1 < K) ? f16_u16_exact(wrow[kc1]) : 0.0f;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint k = 0; k < 32u; k += 4u) {\n"
+"      s = fma(sW[lo][k + 0u], sX[lt][k + 0u], s);\n"
+"      s = fma(sW[lo][k + 1u], sX[lt][k + 1u], s);\n"
+"      s = fma(sW[lo][k + 2u], sX[lt][k + 2u], s);\n"
+"      s = fma(sW[lo][k + 3u], sX[lt][k + 3u], s);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
 "  if (o >= N || t >= M) return;\n"
-"  __global const float *xr = X + (ulong)t * K;\n"
-"  __global const uchar *rp = W + (ulong)o * rstride;\n"
-"  float d = *(__global const float *)rp;\n"
-"  __global const char *qs = (__global const char *)(rp + 4);\n"
-"  float s = 0.0f;\n"
-"  for (uint k = 0; k < K; k++) s = fma((float)qs[k], xr[k], s);\n"
-"  s = fma(d, s, B ? B[o] : 0.0f);\n"
+"  if (do_gelu) s = gelu_t(s);\n"
+"  ulong yi = (ulong)t * N + o;\n"
+"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
+"}\n"
+"VIS_SG64 __kernel void vis_gemm_bf16(__global const float *X, __global const uchar *W,\n"
+"    __global const float *B, __global float *Y,\n"
+"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
+"  __local float sX[16][33];\n"
+"  __local float sW[16][33];\n"
+"  const uint lo = get_local_id(0), lt = get_local_id(1);\n"
+"  const uint o0 = get_group_id(0) * 16u, t0 = get_group_id(1) * 16u;\n"
+"  const uint o = o0 + lo, t = t0 + lt;\n"
+"  const uint lid = lt * 16u + lo;\n"
+"  const uint r = lid >> 4, c0 = (lid & 15u) << 1;\n"
+"  const uint tr = t0 + r, orow = o0 + r;\n"
+"  __global const float  *xrow = (tr < M) ? (X + (ulong)tr * K) : 0;\n"
+"  __global const ushort *wrow = (orow < N) ? ((__global const ushort *)(W + (ulong)orow * rstride)) : 0;\n"
+"  float s = (o < N && B) ? B[o] : 0.0f;\n"
+"  for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+"    const uint kc0 = k0 + c0, kc1 = kc0 + 1u;\n"
+"    sX[r][c0]      = (xrow && kc0 < K) ? xrow[kc0] : 0.0f;\n"
+"    sX[r][c0 + 1u] = (xrow && kc1 < K) ? xrow[kc1] : 0.0f;\n"
+"    sW[r][c0]      = (wrow && kc0 < K) ? as_float((uint)wrow[kc0] << 16) : 0.0f;\n"
+"    sW[r][c0 + 1u] = (wrow && kc1 < K) ? as_float((uint)wrow[kc1] << 16) : 0.0f;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint k = 0; k < 32u; k += 4u) {\n"
+"      s = fma(sW[lo][k + 0u], sX[lt][k + 0u], s);\n"
+"      s = fma(sW[lo][k + 1u], sX[lt][k + 1u], s);\n"
+"      s = fma(sW[lo][k + 2u], sX[lt][k + 2u], s);\n"
+"      s = fma(sW[lo][k + 3u], sX[lt][k + 3u], s);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (o >= N || t >= M) return;\n"
+"  if (do_gelu) s = gelu_t(s);\n"
+"  ulong yi = (ulong)t * N + o;\n"
+"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
+"}\n"
+"VIS_SG64 __kernel void vis_gemm_q8_0(__global const float *X, __global const uchar *W,\n"
+"    __global const float *B, __global float *Y,\n"
+"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
+"  __local float sX[16][33];\n"
+"  __local float sW[16][33];\n"
+"  const uint lo = get_local_id(0), lt = get_local_id(1);\n"
+"  const uint o0 = get_group_id(0) * 16u, t0 = get_group_id(1) * 16u;\n"
+"  const uint o = o0 + lo, t = t0 + lt;\n"
+"  const uint lid = lt * 16u + lo;\n"
+"  const uint r = lid >> 4, c0 = (lid & 15u) << 1;\n"
+"  const uint tr = t0 + r, orow = o0 + r;\n"
+"  __global const float *xrow = (tr < M) ? (X + (ulong)tr * K) : 0;\n"
+"  __global const uchar *wrow = (orow < N) ? (W + (ulong)orow * rstride) : 0;\n"
+"  float s = (o < N && B) ? B[o] : 0.0f;\n"
+"  for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+"    const uint kc0 = k0 + c0, kc1 = kc0 + 1u;\n"
+"    sX[r][c0]      = (xrow && kc0 < K) ? xrow[kc0] : 0.0f;\n"
+"    sX[r][c0 + 1u] = (xrow && kc1 < K) ? xrow[kc1] : 0.0f;\n"
+"    if (wrow && kc0 < K) {\n"
+"      __global const uchar *bp = wrow + (ulong)(k0 >> 5) * 34u;\n"
+"      ushort dh = (ushort)bp[0] | ((ushort)bp[1] << 8);\n"
+"      float d = f16_u16_exact(dh);\n"
+"      __global const char *qs = (__global const char *)(bp + 2);\n"
+"      sW[r][c0]      = d * (float)qs[c0];\n"
+"      sW[r][c0 + 1u] = (kc1 < K) ? (d * (float)qs[c0 + 1u]) : 0.0f;\n"
+"    } else {\n"
+"      sW[r][c0]      = 0.0f;\n"
+"      sW[r][c0 + 1u] = 0.0f;\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint k = 0; k < 32u; k += 4u) {\n"
+"      s = fma(sW[lo][k + 0u], sX[lt][k + 0u], s);\n"
+"      s = fma(sW[lo][k + 1u], sX[lt][k + 1u], s);\n"
+"      s = fma(sW[lo][k + 2u], sX[lt][k + 2u], s);\n"
+"      s = fma(sW[lo][k + 3u], sX[lt][k + 3u], s);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (o >= N || t >= M) return;\n"
+"  if (do_gelu) s = gelu_t(s);\n"
+"  ulong yi = (ulong)t * N + o;\n"
+"  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
+"}\n"
+"VIS_SG64 __kernel void vis_gemm_q8_row(__global const float *X, __global const uchar *W,\n"
+"    __global const float *B, __global float *Y,\n"
+"    uint M, uint N, uint K, uint rstride, uint add_res, uint do_gelu) {\n"
+"  __local float sX[16][33];\n"
+"  __local float sW[16][33];\n"
+"  const uint lo = get_local_id(0), lt = get_local_id(1);\n"
+"  const uint o0 = get_group_id(0) * 16u, t0 = get_group_id(1) * 16u;\n"
+"  const uint o = o0 + lo, t = t0 + lt;\n"
+"  const uint lid = lt * 16u + lo;\n"
+"  const uint r = lid >> 4, c0 = (lid & 15u) << 1;\n"
+"  const uint tr = t0 + r, orow = o0 + r;\n"
+"  __global const float *xrow = (tr < M) ? (X + (ulong)tr * K) : 0;\n"
+"  __global const uchar *rp   = (orow < N) ? (W + (ulong)orow * rstride) : 0;\n"
+"  const float wd = rp ? (*(__global const float *)rp) : 0.0f;\n"
+"  __global const char *qs = rp ? ((__global const char *)(rp + 4)) : 0;\n"
+"  float s = (o < N && B) ? B[o] : 0.0f;\n"
+"  for (uint k0 = 0; k0 < K; k0 += 32u) {\n"
+"    const uint kc0 = k0 + c0, kc1 = kc0 + 1u;\n"
+"    sX[r][c0]      = (xrow && kc0 < K) ? xrow[kc0] : 0.0f;\n"
+"    sX[r][c0 + 1u] = (xrow && kc1 < K) ? xrow[kc1] : 0.0f;\n"
+"    sW[r][c0]      = (qs && kc0 < K) ? (wd * (float)qs[kc0]) : 0.0f;\n"
+"    sW[r][c0 + 1u] = (qs && kc1 < K) ? (wd * (float)qs[kc1]) : 0.0f;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    for (uint k = 0; k < 32u; k += 4u) {\n"
+"      s = fma(sW[lo][k + 0u], sX[lt][k + 0u], s);\n"
+"      s = fma(sW[lo][k + 1u], sX[lt][k + 1u], s);\n"
+"      s = fma(sW[lo][k + 2u], sX[lt][k + 2u], s);\n"
+"      s = fma(sW[lo][k + 3u], sX[lt][k + 3u], s);\n"
+"    }\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"  }\n"
+"  if (o >= N || t >= M) return;\n"
 "  if (do_gelu) s = gelu_t(s);\n"
 "  ulong yi = (ulong)t * N + o;\n"
 "  Y[yi] = add_res ? (Y[yi] + s) : s;\n"
@@ -1855,8 +1964,25 @@ static bool vis_ocl_try_init(vis_ocl_t *o) {
     size_t slen = strlen(src);
     o->prog = CreateProg(o->ctx, 1, &src, &slen, &err);
     if (!o->prog || err != 0) { vis_ocl_close(o); return false; }
-    if (BuildProg(o->prog, 1, &dev, "-cl-mad-enable", NULL, NULL) != 0) {
-        vis_ocl_close(o); return false;
+    /* Probe optional cl_qcom_reqd_sub_group_size ("half" = 64-wide Adreno 840v2 wavefront) */
+    const char *build_opts = "-cl-mad-enable";
+    pfn_clGetDeviceInfo GetDevInfo = NULL;
+    void *_gdi = dlsym(o->so, "clGetDeviceInfo");
+    if (_gdi) memcpy(&GetDevInfo, &_gdi, sizeof(GetDevInfo));
+    if (GetDevInfo) {
+        char ext[2048];
+        memset(ext, 0, sizeof(ext));
+        size_t ret_sz = 0;
+        if (GetDevInfo(dev, 0x1030u /* CL_DEVICE_EXTENSIONS */, sizeof(ext) - 1u, ext, &ret_sz) == 0 &&
+            strstr(ext, "cl_qcom_reqd_sub_group_size") != NULL) {
+            build_opts = "-cl-mad-enable -DQ4_VIS_SG64=1";
+        }
+    }
+    if (BuildProg(o->prog, 1, &dev, build_opts, NULL, NULL) != 0) {
+        if (strcmp(build_opts, "-cl-mad-enable") == 0 ||
+            BuildProg(o->prog, 1, &dev, "-cl-mad-enable", NULL, NULL) != 0) {
+            vis_ocl_close(o); return false;
+        }
     }
     o->k_f32    = CreateKern(o->prog, "vis_gemm_f32", &err);
     o->k_f16    = CreateKern(o->prog, "vis_gemm_f16", &err);
@@ -1907,8 +2033,8 @@ static bool vis_ocl_gemm(vis_ocl_t *o, uint32_t dtype,
         err |= o->SetKernelArg(kern, 7, sizeof(vcl_uint), &uRS);
         err |= o->SetKernelArg(kern, 8, sizeof(vcl_uint), &uAdd);
         err |= o->SetKernelArg(kern, 9, sizeof(vcl_uint), &uG);
-        size_t gsz[2] = { ((size_t)N + 15u) & ~15u, (size_t)M };
-        size_t lsz[2] = { 16u, 1u };
+        size_t gsz[2] = { ((size_t)N + 15u) & ~15u, ((size_t)M + 15u) & ~15u };
+        size_t lsz[2] = { 16u, 16u };
         if (err == 0 && o->EnqueueNDRangeKernel(o->q, kern, 2, NULL, gsz, lsz, 0, NULL, NULL) == 0) {
             if (o->EnqueueReadBuffer(o->q, by, 1u, 0, y_bytes, Y, 0, NULL, NULL) == 0) ok = true;
         }
@@ -2026,7 +2152,86 @@ static void vis_quant_mat_q8_0(const float *X, uint32_t M, uint32_t K, uint32_t 
     }
 }
 
+/* 4-row x 4-token ARMv8.4-A i8mm SMMLA micro-kernel (Oryon v3):
+ * 16 smmla (32 int8 MACs/insn = 512 MACs/block) + ZERO vpaddq_s32 horizontal reductions!
+ * Falls back cleanly to ARMv8.2-A SDOT when compiled without +i8mm. */
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+static void vis_dot_q8_0_i8mm_4x4(const uint8_t *w0, const uint8_t *w1,
+                                  const uint8_t *w2, const uint8_t *w3,
+                                  const int8_t *x0, const int8_t *x1,
+                                  const int8_t *x2, const int8_t *x3,
+                                  const float *xd0, const float *xd1,
+                                  const float *xd2, const float *xd3,
+                                  uint32_t nblk, float out[4][4]) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    for (uint32_t b = 0; b < nblk; b++) {
+        float32x4_t dw = vis_f16_load4_f32(w0, w1, w2, w3);
+        float dxa[4] = { xd0[b], xd1[b], xd2[b], xd3[b] };
+        float32x4_t dx = vld1q_f32(dxa);
+        int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
+        int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0);
+        /* Half 0 (bytes 0..15): 2 x 8-byte smmla slices */
+        int8x16_t w0h = vld1q_s8((const int8_t *)(w0 + 2));
+        int8x16_t w1h = vld1q_s8((const int8_t *)(w1 + 2));
+        int8x16_t w2h = vld1q_s8((const int8_t *)(w2 + 2));
+        int8x16_t w3h = vld1q_s8((const int8_t *)(w3 + 2));
+        int8x16_t x0h = vld1q_s8(x0), x1h = vld1q_s8(x1);
+        int8x16_t x2h = vld1q_s8(x2), x3h = vld1q_s8(x3);
+        int8x16_t wa0 = vcombine_s8(vget_low_s8(w0h),  vget_low_s8(w1h));
+        int8x16_t wb0 = vcombine_s8(vget_low_s8(w2h),  vget_low_s8(w3h));
+        int8x16_t xa0 = vcombine_s8(vget_low_s8(x0h),  vget_low_s8(x1h));
+        int8x16_t xb0 = vcombine_s8(vget_low_s8(x2h),  vget_low_s8(x3h));
+        c00 = vmmlaq_s32(c00, wa0, xa0); c01 = vmmlaq_s32(c01, wa0, xb0);
+        c10 = vmmlaq_s32(c10, wb0, xa0); c11 = vmmlaq_s32(c11, wb0, xb0);
+        int8x16_t wa1 = vcombine_s8(vget_high_s8(w0h), vget_high_s8(w1h));
+        int8x16_t wb1 = vcombine_s8(vget_high_s8(w2h), vget_high_s8(w3h));
+        int8x16_t xa1 = vcombine_s8(vget_high_s8(x0h), vget_high_s8(x1h));
+        int8x16_t xb1 = vcombine_s8(vget_high_s8(x2h), vget_high_s8(x3h));
+        c00 = vmmlaq_s32(c00, wa1, xa1); c01 = vmmlaq_s32(c01, wa1, xb1);
+        c10 = vmmlaq_s32(c10, wb1, xa1); c11 = vmmlaq_s32(c11, wb1, xb1);
+        /* Half 1 (bytes 16..31): 2 x 8-byte smmla slices */
+        w0h = vld1q_s8((const int8_t *)(w0 + 18));
+        w1h = vld1q_s8((const int8_t *)(w1 + 18));
+        w2h = vld1q_s8((const int8_t *)(w2 + 18));
+        w3h = vld1q_s8((const int8_t *)(w3 + 18));
+        x0h = vld1q_s8(x0 + 16); x1h = vld1q_s8(x1 + 16);
+        x2h = vld1q_s8(x2 + 16); x3h = vld1q_s8(x3 + 16);
+        wa0 = vcombine_s8(vget_low_s8(w0h),  vget_low_s8(w1h));
+        wb0 = vcombine_s8(vget_low_s8(w2h),  vget_low_s8(w3h));
+        xa0 = vcombine_s8(vget_low_s8(x0h),  vget_low_s8(x1h));
+        xb0 = vcombine_s8(vget_low_s8(x2h),  vget_low_s8(x3h));
+        c00 = vmmlaq_s32(c00, wa0, xa0); c01 = vmmlaq_s32(c01, wa0, xb0);
+        c10 = vmmlaq_s32(c10, wb0, xa0); c11 = vmmlaq_s32(c11, wb0, xb0);
+        wa1 = vcombine_s8(vget_high_s8(w0h), vget_high_s8(w1h));
+        wb1 = vcombine_s8(vget_high_s8(w2h), vget_high_s8(w3h));
+        xa1 = vcombine_s8(vget_high_s8(x0h), vget_high_s8(x1h));
+        xb1 = vcombine_s8(vget_high_s8(x2h), vget_high_s8(x3h));
+        c00 = vmmlaq_s32(c00, wa1, xa1); c01 = vmmlaq_s32(c01, wa1, xb1);
+        c10 = vmmlaq_s32(c10, wb1, xa1); c11 = vmmlaq_s32(c11, wb1, xb1);
+        int32x4_t r0 = vcombine_s32(vget_low_s32(c00),  vget_low_s32(c01));
+        int32x4_t r1 = vcombine_s32(vget_high_s32(c00), vget_high_s32(c01));
+        int32x4_t r2 = vcombine_s32(vget_low_s32(c10),  vget_low_s32(c11));
+        int32x4_t r3 = vcombine_s32(vget_high_s32(c10), vget_high_s32(c11));
+        a0 = vfmaq_f32(a0, vcvtq_f32_s32(r0), vmulq_laneq_f32(dx, dw, 0));
+        a1 = vfmaq_f32(a1, vcvtq_f32_s32(r1), vmulq_laneq_f32(dx, dw, 1));
+        a2 = vfmaq_f32(a2, vcvtq_f32_s32(r2), vmulq_laneq_f32(dx, dw, 2));
+        a3 = vfmaq_f32(a3, vcvtq_f32_s32(r3), vmulq_laneq_f32(dx, dw, 3));
+        w0 += Q4_VIS_Q8_0_BLOCK_BYTES; w1 += Q4_VIS_Q8_0_BLOCK_BYTES;
+        w2 += Q4_VIS_Q8_0_BLOCK_BYTES; w3 += Q4_VIS_Q8_0_BLOCK_BYTES;
+        x0 += 32; x1 += 32; x2 += 32; x3 += 32;
+    }
+    vst1q_f32(out[0], a0);
+    vst1q_f32(out[1], a1);
+    vst1q_f32(out[2], a2);
+    vst1q_f32(out[3], a3);
+}
+#endif
+
 /* 4-row x 4-token ARMv8.2-A SDOT micro-kernel: 512 int8 MACs/iter, 21/32 vec regs (0 spills). */
+#if !defined(__ARM_FEATURE_MATMUL_INT8)
 static void vis_dot_q8_0_sdot_4x4(const uint8_t *w0, const uint8_t *w1,
                                   const uint8_t *w2, const uint8_t *w3,
                                   const int8_t *x0, const int8_t *x1,
@@ -2071,6 +2276,7 @@ static void vis_dot_q8_0_sdot_4x4(const uint8_t *w0, const uint8_t *w1,
     vst1q_f32(out[2], a2);
     vst1q_f32(out[3], a3);
 }
+#endif
 
 static void vis_dot_q8_0_sdot_1x4(const uint8_t *w0,
                                   const int8_t *x0, const int8_t *x1,
@@ -2151,6 +2357,18 @@ static void gemm_run_worker(gemm_task_t *tk, uint32_t tid) {
                 uint32_t t = 0u;
                 for (; t + 4u <= M; t += 4u) {
                     float r44[4][4];
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                    vis_dot_q8_0_i8mm_4x4(w0, w1, w2, w3,
+                                          tk->xq + (size_t)(t + 0u) * xq_rs,
+                                          tk->xq + (size_t)(t + 1u) * xq_rs,
+                                          tk->xq + (size_t)(t + 2u) * xq_rs,
+                                          tk->xq + (size_t)(t + 3u) * xq_rs,
+                                          tk->xd + (size_t)(t + 0u) * xd_rs,
+                                          tk->xd + (size_t)(t + 1u) * xd_rs,
+                                          tk->xd + (size_t)(t + 2u) * xd_rs,
+                                          tk->xd + (size_t)(t + 3u) * xd_rs,
+                                          nblk, r44);
+#else
                     vis_dot_q8_0_sdot_4x4(w0, w1, w2, w3,
                                           tk->xq + (size_t)(t + 0u) * xq_rs,
                                           tk->xq + (size_t)(t + 1u) * xq_rs,
@@ -2161,6 +2379,7 @@ static void gemm_run_worker(gemm_task_t *tk, uint32_t tid) {
                                           tk->xd + (size_t)(t + 2u) * xd_rs,
                                           tk->xd + (size_t)(t + 3u) * xd_rs,
                                           nblk, r44);
+#endif
                     for (uint32_t i = 0; i < 4u; i++) {
                         float *yr = tk->Y + (size_t)(t + i) * N + o;
                         for (uint32_t r = 0; r < 4u; r++) {
