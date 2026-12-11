@@ -483,6 +483,9 @@ void q4_rms_norm_f32(float *out, const float *x, const float *w, uint32_t d,
 void q4_grouped_rms_norm_f32(float *out, const float *x, const float *w,
                              uint32_t groups, uint32_t d, float eps, int plus_one, int use_ref);
 void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps);
+void q4_rope_sincos_f32(float *cos_out, float *sin_out, uint32_t rot_dim,
+                        const double *inv_freq, int32_t pos_t, int32_t pos_h,
+                        int32_t pos_w, int is_mrope);
 void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
                       int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope);
 void q4_hc_read(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
@@ -791,6 +794,21 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_rope_neox64_heads_f32_v81(float *x_heads, uint32_t stride_bytes,
+                                          uint32_t n_heads,
+                                          const float *cos_32, const float *sin_32);
+void     q4_hvx_rope_neox128_heads_f32_v81(float *x_heads, uint32_t stride_bytes,
+                                           uint32_t n_heads,
+                                           const float *cos_64, const float *sin_64);
+void     q4_hvx_swiglu_inplace_f32_v81(float *mg, const float *mu, uint32_t n_elems);
+void     q4_hvx_gqa8_step_d128_f16kv_v81(const float *q_8x128,
+                                         const uint16_t *k_f16_128, const uint16_t *v_f16_128,
+                                         float scale, float *acc_8x128,
+                                         float *m_max_32, float *l_sum_32);
+void     q4_hvx_gqa8_step_d128_f32_v81(const float *q_8x128,
+                                       const float *k_f32_128, const float *v_f32_128,
+                                       float scale, float *acc_8x128,
+                                       float *m_max_32, float *l_sum_32);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));
