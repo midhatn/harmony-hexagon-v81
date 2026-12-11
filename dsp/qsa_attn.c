@@ -791,17 +791,20 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
         const float *qft = q_full + (size_t)t * 8192u;
         float *qht = q_heads + (size_t)t * 4096u;
+        float rope_c[32] __attribute__((aligned(128)));
+        float rope_s[32] __attribute__((aligned(128)));
+        q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr, rope_c, rope_s);
         for (uint32_t h = 0u; h < Q4_QSA_HEADS_Q; h++) {
             float *dst = qht + (size_t)h * 256u;
             q4_rms_norm_f32(dst, qft + (size_t)h * 512u, qnw, 256u, eps, qnp1, use_ref);
-            q4_rope_neox_f32(dst, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
         }
+        q4_rope_neox_apply_f32(qht, Q4_QSA_HEADS_Q, 256u, Q4_QSA_ROTARY_DIM, rope_c, rope_s, use_ref);
         float *kt = k_raw + (size_t)t * 512u;
         for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
             float *dk = kt + (size_t)kh * 256u;
             q4_rms_norm_f32(dk, dk, knw, 256u, eps, knp1, use_ref);
-            q4_rope_neox_f32(dk, Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
         }
+        q4_rope_neox_apply_f32(kt, Q4_QSA_HEADS_KV, 256u, Q4_QSA_ROTARY_DIM, rope_c, rope_s, use_ref);
         int rc = qsa_kv_store(ctx, slot, pos, kt, v_raw + (size_t)t * 512u, v_center);
         if (rc != Q4_OK) return rc;
     }
@@ -921,11 +924,14 @@ int q4_qsa_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             int32_t ph = is_mr ? pos_3d[t * 3u + 1u] : (int32_t)pos;
             int32_t pw = is_mr ? pos_3d[t * 3u + 2u] : (int32_t)pos;
             float qi[4][Q4_QSA_IDX_DIM] __attribute__((aligned(128)));
+            float iq_c[32] __attribute__((aligned(128)));
+            float iq_s[32] __attribute__((aligned(128)));
             const float *iq_t = iq_raw + (size_t)t * 512u;
+            q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr, iq_c, iq_s);
             for (uint32_t ih = 0u; ih < 4u; ih++) {
                 q4_rms_norm_f32(qi[ih], iq_t + ih * Q4_QSA_IDX_DIM, iqnw, Q4_QSA_IDX_DIM, eps, iqnp1, 1);
-                q4_rope_neox_f32(qi[ih], Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr);
             }
+            q4_rope_neox_apply_f32(&qi[0][0], 4u, Q4_QSA_IDX_DIM, Q4_QSA_ROTARY_DIM, iq_c, iq_s, use_ref);
             uint32_t n_bid = n_kv >> 2;
             uint32_t tail  = n_kv & 3u;
             uint32_t n_blks = n_bid + (tail ? 1u : 0u);

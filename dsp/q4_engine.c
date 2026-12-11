@@ -254,13 +254,36 @@ void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps) {
 /* 1M-context safe NeoX half-split RoPE (rot_dim = 64 for QSA, 128 for DFlash2).
  * Uses double-precision Cody-Waite modular reduction modulo 2*pi so pos=1,048,576+
  * retains full FP32 sin/cos precision on high-frequency dims! */
-void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
-                      int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope) {
+void q4_rope_neox_sincos_f32(uint32_t rot_dim, const double *inv_freq,
+                             int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope,
+                             float *cos_out, float *sin_out) {
     static const double INV_TWO_PI = 0.159154943091895335768883763372514362;
     /* Exact Cody-Waite split of 2*pi: HI has 24 trailing zero mantissa bits */
     static const double TWO_PI_HI  = 6.283185307179586231995926937088370323e+00;
     static const double TWO_PI_LO  = 2.449293598294706413580420064234383276e-16;
     const uint32_t half = rot_dim >> 1;
+#ifdef __hexagon__
+    if (half >= 32u && (half & 31u) == 0u && half <= 128u &&
+        (((uintptr_t)cos_out | (uintptr_t)sin_out) & 127u) == 0u) {
+        float ang_f[128] __attribute__((aligned(128)));
+        for (uint32_t p = 0u; p < half; p++) {
+            int32_t pos = pos_t;
+            if (is_mrope) {
+                uint32_t sec = p % 3u;
+                pos = (sec == 0u) ? pos_t : ((sec == 1u) ? pos_h : pos_w);
+            }
+            double dp    = (pos >= 0) ? (double)(uint32_t)pos : (double)pos;
+            double angle = dp * inv_freq[p];
+            if (fabs(angle) > 3.14159265358979323846) {
+                double k = floor(angle * INV_TWO_PI + 0.5);
+                angle = (angle - k * TWO_PI_HI) - k * TWO_PI_LO;
+            }
+            ang_f[p] = (float)angle;
+        }
+        q4_hvx_sincos_f32_v81(ang_f, cos_out, sin_out, half);
+        return;
+    }
+#endif
     for (uint32_t p = 0u; p < half; p++) {
         int32_t pos = pos_t;
         if (is_mrope) {
@@ -274,10 +297,68 @@ void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
             double k = floor(angle * INV_TWO_PI + 0.5);
             angle = (angle - k * TWO_PI_HI) - k * TWO_PI_LO;
         }
-        float c = (float)cos(angle);
-        float s = (float)sin(angle);
-        float a = x[p];
-        float b = x[p + half];
+        cos_out[p] = (float)cos(angle);
+        sin_out[p] = (float)sin(angle);
+    }
+}
+
+void q4_rope_neox_apply_f32(float *heads, uint32_t n_heads, uint32_t head_stride_f32,
+                            uint32_t rot_dim, const float *cos_tab, const float *sin_tab,
+                            int use_ref) {
+    if (!heads || !cos_tab || !sin_tab || n_heads == 0u || rot_dim == 0u) return;
+#ifdef __hexagon__
+    if (!use_ref && (((uintptr_t)cos_tab | (uintptr_t)sin_tab) & 127u) == 0u) {
+        if (rot_dim == 64u) {
+            q4_hvx_rope_neox64_f32_v81(heads, n_heads, head_stride_f32 * 4u, cos_tab, sin_tab);
+            return;
+        }
+        if (rot_dim == 128u) {
+            q4_hvx_rope_neox128_f32_v81(heads, n_heads, head_stride_f32 * 4u, cos_tab, sin_tab);
+            return;
+        }
+    }
+#else
+    (void)use_ref;
+#endif
+    const uint32_t half = rot_dim >> 1;
+    for (uint32_t h = 0u; h < n_heads; h++) {
+        float *x = heads + (size_t)h * head_stride_f32;
+        for (uint32_t p = 0u; p < half; p++) {
+            float c = cos_tab[p], s = sin_tab[p];
+            float a = x[p], b = x[p + half];
+            x[p]        = a * c - b * s;
+            x[p + half] = a * s + b * c;
+        }
+    }
+}
+
+void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
+                      int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope) {
+    float cos_tab[128] __attribute__((aligned(128)));
+    float sin_tab[128] __attribute__((aligned(128)));
+    const uint32_t half = rot_dim >> 1;
+    if (half <= 128u) {
+        q4_rope_neox_sincos_f32(rot_dim, inv_freq, pos_t, pos_h, pos_w, is_mrope, cos_tab, sin_tab);
+        q4_rope_neox_apply_f32(x, 1u, rot_dim, rot_dim, cos_tab, sin_tab, 0);
+        return;
+    }
+    static const double INV_TWO_PI = 0.159154943091895335768883763372514362;
+    static const double TWO_PI_HI  = 6.283185307179586231995926937088370323e+00;
+    static const double TWO_PI_LO  = 2.449293598294706413580420064234383276e-16;
+    for (uint32_t p = 0u; p < half; p++) {
+        int32_t pos = pos_t;
+        if (is_mrope) {
+            uint32_t sec = p % 3u;
+            pos = (sec == 0u) ? pos_t : ((sec == 1u) ? pos_h : pos_w);
+        }
+        double dp    = (pos >= 0) ? (double)(uint32_t)pos : (double)pos;
+        double angle = dp * inv_freq[p];
+        if (fabs(angle) > 3.14159265358979323846) {
+            double k = floor(angle * INV_TWO_PI + 0.5);
+            angle = (angle - k * TWO_PI_HI) - k * TWO_PI_LO;
+        }
+        float c = (float)cos(angle), s = (float)sin(angle);
+        float a = x[p], b = x[p + half];
         x[p]        = a * c - b * s;
         x[p + half] = a * s + b * c;
     }

@@ -485,6 +485,12 @@ void q4_grouped_rms_norm_f32(float *out, const float *x, const float *w,
 void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps);
 void q4_rope_neox_f32(float *x, uint32_t rot_dim, const double *inv_freq,
                       int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope);
+void q4_rope_neox_sincos_f32(uint32_t rot_dim, const double *inv_freq,
+                             int32_t pos_t, int32_t pos_h, int32_t pos_w, int is_mrope,
+                             float *cos_out, float *sin_out);
+void q4_rope_neox_apply_f32(float *heads, uint32_t n_heads, uint32_t head_stride_f32,
+                            uint32_t rot_dim, const float *cos_tab, const float *sin_tab,
+                            int use_ref);
 void q4_hc_read(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
                 const q4_tensor_view_t *w_norm,
                 const q4_tensor_view_t *w_down_inj,
@@ -791,6 +797,14 @@ void     q4_hvx_gdn_gemm_8x64_f32_v81(const float *S_col_128b, const float *X_8x
                                       float *Y_8x64_128b, uint32_t y_stride_bytes);
 void     q4_hvx_gdn_rank8_update_f32_v81(float *S_col_128b, const float *K_8x128_128b,
                                          const float *V_8x64_128b, float decay);
+void     q4_hvx_rope_neox64_f32_v81(float *heads, uint32_t n_heads,
+                                    uint32_t head_stride_bytes,
+                                    const float *cos32_128b, const float *sin32_128b);
+void     q4_hvx_rope_neox128_f32_v81(float *heads, uint32_t n_heads,
+                                     uint32_t head_stride_bytes,
+                                     const float *cos64_128b, const float *sin64_128b);
+void     q4_hvx_sincos_f32_v81(const float *ang_128b, float *cos_128b,
+                               float *sin_128b, uint32_t n_elems);
 #endif /* __hexagon__ */
 
 extern const uint8_t q4_vrdelta_ctrl_in[128]  __attribute__((aligned(128)));
