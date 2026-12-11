@@ -775,6 +775,10 @@ void     q4_hvx_vec_axpy_f32_v81(float *y, const float *x, float alpha, uint32_t
 void     q4_hvx_vec_scale_f32_v81(float *y, float alpha, uint32_t n_elems);
 void     q4_hvx_vec_scale_axpy_f32_v81(float *acc, const float *v, float alpha, float beta,
                                        uint32_t n_elems);
+void     q4_hvx_f32_to_bf16_rne_v81(uint16_t *dst_u16, const float *src_f32, uint32_t n_mult64);
+void     q4_hvx_bf16_to_f32_v81(float *dst_f32, const uint16_t *src_u16, uint32_t n_mult64);
+void     q4_hvx_qsa_gate_sigmoid_scale_f32_v81(float *dst, const float *acc, const float *gate,
+                                               float inv_l, uint32_t n_mult32);
 void     q4_hvx_dequant_i8_g64_256_v81(const int8_t *ks_256, const float *sk_4,
                                        float *out_256_128b);
 void     q4_hvx_dequant_v4_g64_256_v81(const uint8_t *vs_128, const float *sv_half_4,
