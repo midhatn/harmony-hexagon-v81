@@ -540,9 +540,15 @@ static inline void fitq_run_slice(const uint32_t *tiles_ptr, uint32_t code_id,
         return;
     }
     if (use_hvx && code_id == FITQ_CODE_T4) {
-        for (uint32_t s = 0u; s < step; ++s) {
-            q4_hvx_fitq_t4_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
-                                         acc_dst + (size_t)s * 512u, kt_cnt);
+        if (step == 4u) {
+            q4_hvx_fitq_t4_tile32_k4_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else if (step == 2u) {
+            q4_hvx_fitq_t4_tile32_k2_v81(tiles_ptr, a_ptr, a_stride, acc_dst, kt_cnt);
+        } else {
+            for (uint32_t s = 0u; s < step; ++s) {
+                q4_hvx_fitq_t4_tile32_k1_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                             acc_dst + (size_t)s * 512u, kt_cnt);
+            }
         }
         return;
     }
