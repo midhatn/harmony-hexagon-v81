@@ -236,6 +236,10 @@ void q4_grouped_rms_norm_f32(float *out, const float *x, const float *w,
 
 void q4_l2_norm_f32(float *out, const float *x, uint32_t d, float eps) {
 #ifdef __hexagon__
+    if (d == 128u && out == x && ((uintptr_t)x & 127u) == 0u) {
+        q4_hvx_l2_norm_128_v81(out, eps);
+        return;
+    }
     if (d >= 32u && (d & 31u) == 0u &&
         ((uintptr_t)x & 127u) == 0u && ((uintptr_t)out & 127u) == 0u) {
         float ss = q4_hvx_sum_sq_f32_v81(x, d);
@@ -568,8 +572,12 @@ void q4_hc_read(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
             q4_linear_vtcm_t32_prequant(ctx, w_down, vtcm->moe.expert_buf[0], Q4_HC_LOWRANK,
                                         xq_d, xd_d, xs_d, batch_k, flags, lo, Q4_HC_LOWRANK);
             const uint32_t n_lo = batch_k * Q4_HC_LOWRANK;
-            for (uint32_t i = 0u; i < n_lo; i++) {
-                lo[i] = q4_silu_f32(lo[i] * 0.25f);
+            if (!use_ref && n_lo >= 64u && (n_lo & 63u) == 0u && ((uintptr_t)lo & 127u) == 0u) {
+                q4_hvx_silu_scale_inplace_f32_v81(lo, 0.25f, n_lo);
+            } else {
+                for (uint32_t i = 0u; i < n_lo; i++) {
+                    lo[i] = q4_silu_f32(lo[i] * 0.25f);
+                }
             }
             const int8_t *xq_u = NULL; const float *xd_u = NULL; const int32_t *xs_u = NULL;
             q4_prepare_act_t32_g64(ctx, w_up, lo, batch_k, flags, &xq_u, &xd_u, &xs_u, 0);
@@ -648,6 +656,11 @@ void q4_hc_read(q4_engine_ctx_t *ctx, const float *R, uint32_t batch_k,
 
     /* lo[r] = silu(t_lo[r] * 0.25f) */
     const uint32_t n_lo = batch_k * Q4_HC_LOWRANK;
+#ifdef __hexagon__
+    if (!use_ref && n_lo >= 64u && (n_lo & 63u) == 0u && ((uintptr_t)lo & 127u) == 0u) {
+        q4_hvx_silu_scale_inplace_f32_v81(lo, 0.25f, n_lo);
+    } else
+#endif
     for (uint32_t i = 0u; i < n_lo; i++) {
         lo[i] = q4_silu_f32(lo[i] * 0.25f);
     }

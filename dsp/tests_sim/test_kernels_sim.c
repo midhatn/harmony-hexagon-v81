@@ -1078,6 +1078,115 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/B5: DeltaNet conv1d+SiLU, single-pass gated RMSNorm, L2 norm, HC SiLU */
+            {
+                extern void q4_hvx_conv1d4_silu_f32_v81(float *, const float *, const float *,
+                                                        const float *, const float *, const float *, uint32_t);
+                extern void q4_hvx_gdn_gnorm_sig_128_v81(float *, const float *, const float *, float, int);
+                extern void q4_hvx_l2_norm_128_v81(float *, float);
+                extern void q4_hvx_silu_scale_inplace_f32_v81(float *, float, uint32_t);
+                static float ct0[1024]  __attribute__((aligned(128)));
+                static float ct1[1024]  __attribute__((aligned(128)));
+                static float ct2[1024]  __attribute__((aligned(128)));
+                static float ct3[1024]  __attribute__((aligned(128)));
+                static float ccw[4096]  __attribute__((aligned(128)));
+                static float cor[1024]  __attribute__((aligned(128)));
+                static float coh[1024]  __attribute__((aligned(128)));
+                static float gw[128]    __attribute__((aligned(128)));
+                static float go_r[128]  __attribute__((aligned(128)));
+                static float go_h[128]  __attribute__((aligned(128)));
+                static float gz[128]    __attribute__((aligned(128)));
+                uint32_t cs = 0xC3B50101u;
+                for (int i = 0; i < 1024; i++) {
+                    cs = cs * 1664525u + 1013904223u; ct0[i] = ((float)(int16_t)(cs >> 16)) * 0.00025f;
+                    cs = cs * 1664525u + 1013904223u; ct1[i] = ((float)(int16_t)(cs >> 16)) * 0.00025f;
+                    cs = cs * 1664525u + 1013904223u; ct2[i] = ((float)(int16_t)(cs >> 16)) * 0.00025f;
+                    cs = cs * 1664525u + 1013904223u; ct3[i] = ((float)(int16_t)(cs >> 16)) * 0.00025f;
+                    for (int k = 0; k < 4; k++) {
+                        cs = cs * 1664525u + 1013904223u;
+                        ccw[i * 4 + k] = ((float)(int16_t)(cs >> 16)) * 0.00018f;
+                    }
+                }
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 1024; i++) {
+                    float s = ccw[i*4+0]*ct0[i] + ccw[i*4+1]*ct1[i] + ccw[i*4+2]*ct2[i] + ccw[i*4+3]*ct3[i];
+                    cor[i] = (s >= 0.0f) ? (s / (1.0f + expf(-s))) : ((s * expf(s)) / (1.0f + expf(s)));
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_cv_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_conv1d4_silu_f32_v81(coh, ct0, ct1, ct2, ct3, ccw, 1024u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_cv_h = c1 - c0;
+                float cv_err = 0.0f;
+                for (int i = 0; i < 1024; i++) { float e = fabsf(coh[i] - cor[i]); if (e > cv_err) cv_err = e; }
+                if (!(cv_err < 2e-5f)) { printf("FAIL C3 conv1d4_silu err=%.3e\n", (double)cv_err); fails++; }
+
+                /* Gated RMSNorm (plus_one=0 and plus_one=1) */
+                float gn_err = 0.0f;
+                unsigned long long cyc_gn_c = 0, cyc_gn_h = 0;
+                for (int p1 = 0; p1 <= 1; p1++) {
+                    for (int i = 0; i < 128; i++) {
+                        go_r[i] = go_h[i] = ct0[i] * 0.8f;
+                        gz[i]   = ct1[i] * 1.5f;
+                        gw[i]   = ct2[i] * 0.4f;
+                    }
+                    c0 = hexagon_sim_read_pcycles();
+                    float ss = q4_hvx_sum_sq_f32_v81(go_r, 128u);
+                    float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+                    for (int i = 0; i < 128; i++) {
+                        float wv = p1 ? (1.0f + gw[i]) : gw[i];
+                        go_r[i] = (go_r[i] * inv * wv) / (1.0f + expf(-gz[i]));
+                    }
+                    c1 = hexagon_sim_read_pcycles();
+                    if (p1 == 1) cyc_gn_c = c1 - c0;
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_gdn_gnorm_sig_128_v81(go_h, gz, gw, 1e-6f, p1);
+                    c1 = hexagon_sim_read_pcycles();
+                    if (p1 == 1) cyc_gn_h = c1 - c0;
+                    for (int i = 0; i < 128; i++) { float e = fabsf(go_h[i] - go_r[i]); if (e > gn_err) gn_err = e; }
+                }
+                if (!(gn_err < 2e-5f)) { printf("FAIL C3 gnorm_sig err=%.3e\n", (double)gn_err); fails++; }
+
+                /* Single-pass L2 norm (128) */
+                for (int i = 0; i < 128; i++) go_r[i] = go_h[i] = ct0[i];
+                c0 = hexagon_sim_read_pcycles();
+                {
+                    float ss = q4_hvx_sum_sq_f32_v81(go_r, 128u);
+                    float inv = 1.0f / sqrtf(ss + 1e-6f);
+                    q4_hvx_vec_scale_f32_v81(go_r, inv, 128u);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_l2_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_l2_norm_128_v81(go_h, 1e-6f);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_l2_new = c1 - c0;
+                float l2_err = 0.0f;
+                for (int i = 0; i < 128; i++) { float e = fabsf(go_h[i] - go_r[i]); if (e > l2_err) l2_err = e; }
+                if (!(l2_err < 1e-6f)) { printf("FAIL C3 l2_norm_128 err=%.3e\n", (double)l2_err); fails++; }
+
+                /* HC in-place silu(x * 0.25f) (256) */
+                for (int i = 0; i < 256; i++) cor[i] = coh[i] = ct0[i] * 2.0f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) { float v = cor[i] * 0.25f; cor[i] = v / (1.0f + expf(-v)); }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_hc_c = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_silu_scale_inplace_f32_v81(coh, 0.25f, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_hc_h = c1 - c0;
+                float hc_err = 0.0f;
+                for (int i = 0; i < 256; i++) { float e = fabsf(coh[i] - cor[i]); if (e > hc_err) hc_err = e; }
+                if (!(hc_err < 1e-5f)) { printf("FAIL C3 hc_silu err=%.3e\n", (double)hc_err); fails++; }
+
+                printf("[AB] C3 conv1d4_silu(1024): C=%llu HVX=%llu (%.1fx, err=%.1e) | gnorm_sig(128): old=%llu new=%llu (%.1fx, err=%.1e) | l2(128): old=%llu new=%llu (%.2fx, err=%.1e) | hc_silu(256): C=%llu HVX=%llu (%.1fx, err=%.1e)\n",
+                       cyc_cv_c, cyc_cv_h, (double)cyc_cv_c / (double)(cyc_cv_h ? cyc_cv_h : 1u), (double)cv_err,
+                       cyc_gn_c, cyc_gn_h, (double)cyc_gn_c / (double)(cyc_gn_h ? cyc_gn_h : 1u), (double)gn_err,
+                       cyc_l2_old, cyc_l2_new, (double)cyc_l2_old / (double)(cyc_l2_new ? cyc_l2_new : 1u), (double)l2_err,
+                       cyc_hc_c, cyc_hc_h, (double)cyc_hc_c / (double)(cyc_hc_h ? cyc_hc_h : 1u), (double)hc_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
