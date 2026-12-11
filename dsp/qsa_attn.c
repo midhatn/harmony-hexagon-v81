@@ -567,9 +567,13 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
                     memset(dst, 0, 256u * sizeof(float));
                 } else {
                     const float *ac = pw + (size_t)j * 256u;
+#ifdef __hexagon__
+                    q4_hvx_qsa_gate_scale_sigmoid_f32_v81(dst, ac, gh, inv_l, 256u);
+#else
                     for (uint32_t d = 0u; d < 256u; d++) {
                         dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
                     }
+#endif
                 }
                 continue;
             }
@@ -604,9 +608,13 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
             if (inv_l == 0.0f) {
                 memset(dst, 0, 256u * sizeof(float));
             } else {
+#ifdef __hexagon__
+                q4_hvx_qsa_gate_scale_sigmoid_f32_v81(dst, merged, gh, inv_l, 256u);
+#else
                 for (uint32_t d = 0u; d < 256u; d++) {
                     dst[d] = (merged[d] * inv_l) * qsa_sigmoid(gh[d]);
                 }
+#endif
             }
         }
     }
@@ -662,6 +670,11 @@ static void qsa_attn_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (inv_l == 0.0f) {
             memset(dst, 0, 256u * sizeof(float));
         } else {
+#ifdef __hexagon__
+            if (!j->use_ref) {
+                q4_hvx_qsa_gate_scale_sigmoid_f32_v81(dst, acc, gh, inv_l, 256u);
+            } else
+#endif
             for (uint32_t d = 0u; d < 256u; d++) {
                 dst[d] = (acc[d] * inv_l) * qsa_sigmoid(gh[d]);
             }

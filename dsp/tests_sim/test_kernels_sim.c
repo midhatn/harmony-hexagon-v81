@@ -1078,6 +1078,135 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Zero-spill QSA gate-sigmoid, MoE 256-expert softmax, PLE Conv4+SiLU+Res, & Argmax A/B */
+            {
+                extern void     q4_hvx_qsa_gate_scale_sigmoid_f32_v81(float *, const float *, const float *, float, uint32_t);
+                extern void     q4_hvx_softmax_f32_v81(const float *, float *, uint32_t);
+                extern void     q4_hvx_ple_conv4_silu_res_f32_v81(float *, const float *, const float *, const float *const [4], float *, uint32_t);
+                extern uint32_t q4_hvx_argmax_f32_v81(const float *, uint32_t);
+                static float qs_src[256] __attribute__((aligned(128)));
+                static float qs_gh[256]  __attribute__((aligned(128)));
+                static float qs_r[256]   __attribute__((aligned(128)));
+                static float qs_h[256]   __attribute__((aligned(128)));
+                static float sm_in[256]  __attribute__((aligned(128)));
+                static float sm_r[256]   __attribute__((aligned(128)));
+                static float sm_h[256]   __attribute__((aligned(128)));
+                static float pl_rt_r[512] __attribute__((aligned(128)));
+                static float pl_rt_h[512] __attribute__((aligned(128)));
+                static float pl_gt[512]   __attribute__((aligned(128)));
+                static float pl_kw[512*4] __attribute__((aligned(128)));
+                static float pl_t0[512]   __attribute__((aligned(128)));
+                static float pl_t2[512]   __attribute__((aligned(128)));
+                static float pl_t3[512]   __attribute__((aligned(128)));
+                static float pl_co_r[512] __attribute__((aligned(128)));
+                static float pl_co_h[512] __attribute__((aligned(128)));
+                static float am_in[4096]  __attribute__((aligned(128)));
+                uint32_t ss = 0x61C34F19u;
+                for (int i = 0; i < 256; i++) {
+                    ss = ss * 1664525u + 1013904223u; qs_src[i] = ((float)(int16_t)(ss >> 16)) * 0.0003f;
+                    ss = ss * 1664525u + 1013904223u; qs_gh[i]  = ((float)(int16_t)(ss >> 16)) * 0.0005f;
+                    ss = ss * 1664525u + 1013904223u; sm_in[i]  = ((float)(int16_t)(ss >> 16)) * 0.0004f;
+                }
+                /* Inject NaN into MoE router softmax to verify NaN safety */
+                sm_in[17] = 0.0f / 0.0f;
+                for (int i = 0; i < 512; i++) {
+                    ss = ss * 1664525u + 1013904223u; pl_rt_r[i] = pl_rt_h[i] = ((float)(int16_t)(ss >> 16)) * 0.0002f;
+                    ss = ss * 1664525u + 1013904223u; pl_gt[i] = ((float)(int16_t)(ss >> 16)) * 0.0002f;
+                    ss = ss * 1664525u + 1013904223u; pl_t0[i] = ((float)(int16_t)(ss >> 16)) * 0.0003f;
+                    ss = ss * 1664525u + 1013904223u; pl_t2[i] = ((float)(int16_t)(ss >> 16)) * 0.0003f;
+                    ss = ss * 1664525u + 1013904223u; pl_t3[i] = ((float)(int16_t)(ss >> 16)) * 0.0003f;
+                    for (int k = 0; k < 4; k++) {
+                        ss = ss * 1664525u + 1013904223u;
+                        pl_kw[i * 4 + k] = ((float)(int16_t)(ss >> 16)) * 0.0002f;
+                    }
+                }
+                for (int i = 0; i < 4096; i++) {
+                    ss = ss * 1664525u + 1013904223u;
+                    am_in[i] = ((float)(int16_t)(ss >> 16)) * 0.001f;
+                }
+                /* Inject exact tie & NaN into argmax (must return earliest index 1237!) */
+                am_in[1237] = 42.5f; am_in[3901] = 42.5f; am_in[2000] = 0.0f / 0.0f;
+                /* 1. QSA gate-scale-sigmoid */
+                const float qs_invl = 0.125f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float gx = qs_gh[i];
+                    float sig = (gx >= 0.0f) ? (1.0f / (1.0f + expf(-gx))) : (expf(gx) / (1.0f + expf(gx)));
+                    qs_r[i] = (qs_src[i] * qs_invl) * sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qs_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_qsa_gate_scale_sigmoid_f32_v81(qs_h, qs_src, qs_gh, qs_invl, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qs_h = c1 - c0;
+                float qs_err = 0.0f;
+                for (int i = 0; i < 256; i++) { float e = fabsf(qs_h[i] - qs_r[i]); if (e > qs_err) qs_err = e; }
+                /* 2. MoE 256-expert router softmax */
+                const float nflt = -3.402823466e+38f;
+                c0 = hexagon_sim_read_pcycles();
+                float rm = nflt;
+                for (int i = 0; i < 256; i++) { float v = isnan(sm_in[i]) ? nflt : sm_in[i]; sm_r[i] = v; if (v > rm) rm = v; }
+                float ps = 0.0f;
+                for (int i = 0; i < 256; i++) { float pe = (sm_r[i] == nflt) ? 0.0f : expf(sm_r[i] - rm); sm_r[i] = pe; ps += pe; }
+                float iz = (ps > 0.0f) ? (1.0f / ps) : 0.0f;
+                for (int i = 0; i < 256; i++) sm_r[i] *= iz;
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_softmax_f32_v81(sm_in, sm_h, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_sm_h = c1 - c0;
+                float sm_err = 0.0f;
+                for (int i = 0; i < 256; i++) { float e = fabsf(sm_h[i] - sm_r[i]); if (e > sm_err) sm_err = e; }
+                /* 3. PLE Conv4+SiLU+Res (with tap[1] == NULL to verify null-safe stride-0!) */
+                const float *const pl_taps[4] = { pl_t0, NULL, pl_t2, pl_t3 };
+                c0 = hexagon_sim_read_pcycles();
+                for (int ch = 0; ch < 512; ch++) {
+                    float a = 0.0f;
+                    const float *kc = pl_kw + ch * 4;
+                    if (pl_taps[0]) a += kc[0] * pl_taps[0][ch];
+                    if (pl_taps[1]) a += kc[1] * pl_taps[1][ch];
+                    if (pl_taps[2]) a += kc[2] * pl_taps[2][ch];
+                    if (pl_taps[3]) a += kc[3] * pl_taps[3][ch];
+                    pl_co_r[ch] = a;
+                    float co = (a >= 0.0f) ? (a / (1.0f + expf(-a))) : (a * expf(a) / (1.0f + expf(a)));
+                    pl_rt_r[ch] = pl_rt_r[ch] + pl_gt[ch] + co;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_pl_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_ple_conv4_silu_res_f32_v81(pl_rt_h, pl_gt, pl_kw, pl_taps, pl_co_h, 512u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_pl_h = c1 - c0;
+                float pl_err = 0.0f, pl_rel = 0.0f;
+                for (int i = 0; i < 512; i++) {
+                    float e1 = fabsf(pl_rt_h[i] - pl_rt_r[i]); if (e1 > pl_err) pl_err = e1;
+                    float e2 = fabsf(pl_co_h[i] - pl_co_r[i]); if (e2 > pl_err) pl_err = e2;
+                    float r1 = e1 / (1.0f + fabsf(pl_rt_r[i])); if (r1 > pl_rel) pl_rel = r1;
+                }
+                /* 4. Argmax (4096 logits with tie + NaN) */
+                c0 = hexagon_sim_read_pcycles();
+                float bv = nflt; uint32_t bi_r = 0u;
+                for (uint32_t i = 0u; i < 4096u; i++) { if (am_in[i] > bv) { bv = am_in[i]; bi_r = i; } }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_am_r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                uint32_t bi_h = q4_hvx_argmax_f32_v81(am_in, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_am_h = c1 - c0;
+                if (!(qs_err < 1e-5f) || !(sm_err < 1e-5f) || !(pl_rel < 2e-6f) || bi_h != bi_r || bi_h != 1237u) {
+                    printf("FAIL C3 qsa/sm/ple/am qs=%.2e sm=%.2e pl_rel=%.2e am=%u(ref=%u)\n",
+                           (double)qs_err, (double)sm_err, (double)pl_rel, (unsigned)bi_h, (unsigned)bi_r);
+                    fails++;
+                }
+                printf("[AB] C3 qsa_gsig=%llu->%llu (%.1fx, err=%.1e) | moe_sm256=%llu->%llu (%.1fx, err=%.1e) | ple_c4=%llu->%llu (%.1fx, rel=%.1e) | argmax4k=%llu->%llu (%.1fx, id=%u)\n",
+                       cyc_qs_r, cyc_qs_h, (double)cyc_qs_r / (double)(cyc_qs_h ? cyc_qs_h : 1u), (double)qs_err,
+                       cyc_sm_r, cyc_sm_h, (double)cyc_sm_r / (double)(cyc_sm_h ? cyc_sm_h : 1u), (double)sm_err,
+                       cyc_pl_r, cyc_pl_h, (double)cyc_pl_r / (double)(cyc_pl_h ? cyc_pl_h : 1u), (double)pl_rel,
+                       cyc_am_r, cyc_am_h, (double)cyc_am_r / (double)(cyc_am_h ? cyc_am_h : 1u), (unsigned)bi_h);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
