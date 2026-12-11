@@ -24,6 +24,11 @@
 #include <hexagon_protos.h>
 extern void *memalign(size_t alignment, size_t size);
 extern void q4_hvx_fwht64_f32_v81(float *x, uint32_t n_blocks);
+extern void q4_hvx_fwht128_presign_asm_v81(float *x, const uint8_t *in_signs, uint32_t n_blocks);
+extern void q4_hvx_fwht128_postsign_asm_v81(float *x, const uint8_t *out_signs, uint32_t n_blocks);
+extern void q4_hvx_fwht512_presign_asm_v81(float *x, const uint8_t *in_signs, uint32_t n_blocks);
+extern void q4_hvx_quant_vec_i8_sum_asm_v81(const float *x, uint32_t K, int8_t *q_out,
+                                            float *scale_out, int32_t *sum_a_out);
 #endif
 
 typedef void (*q4_fitq_work_fn_t)(void *arg, uint32_t worker_id, uint32_t n_workers);
@@ -282,6 +287,10 @@ void q4_hvx_fitq_epilogue_512_v81(const int32_t *acc_swz,
 void q4_hvx_fwht512_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint32_t n_blocks) {
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u && (((uintptr_t)in_sign_bits & 3u) == 0u)) {
+        q4_hvx_fwht512_presign_asm_v81(x, in_sign_bits, n_blocks);
+        return;
+    }
     if (((uintptr_t)x & 127u) == 0u) {
         const HVX_Vector vsc = fq_f2v(0.3535533905932737622f); /* 1 / sqrt(8) */
         for (uint32_t b = 0u; b < n_blocks; ++b) {
@@ -313,6 +322,10 @@ void q4_hvx_fwht512_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint3
 void q4_hvx_fwht128_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint32_t n_blocks) {
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u && (((uintptr_t)in_sign_bits & 3u) == 0u)) {
+        q4_hvx_fwht128_presign_asm_v81(x, in_sign_bits, n_blocks);
+        return;
+    }
     if (((uintptr_t)x & 127u) == 0u) {
         const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
         for (uint32_t b = 0u; b < n_blocks; ++b) {
@@ -336,6 +349,10 @@ void q4_hvx_fwht128_presign_f32_v81(float *x, const uint8_t *in_sign_bits, uint3
 void q4_hvx_fwht128_postsign_f32_v81(float *x, const uint8_t *out_sign_bits, uint32_t n_blocks) {
     if (!x || n_blocks == 0u) return;
 #ifdef __hexagon__
+    if (((uintptr_t)x & 127u) == 0u && (((uintptr_t)out_sign_bits & 3u) == 0u)) {
+        q4_hvx_fwht128_postsign_asm_v81(x, out_sign_bits, n_blocks);
+        return;
+    }
     if (((uintptr_t)x & 127u) == 0u) {
         const HVX_Vector vsc = fq_f2v(0.7071067811865475244f); /* 1 / sqrt(2) */
         for (uint32_t b = 0u; b < n_blocks; ++b) {
@@ -360,59 +377,7 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
                              float *scale_out, int32_t *sum_a_out) {
 #ifdef __hexagon__
     if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
-        const HVX_Vector *xv = (const HVX_Vector *)x;
-        HVX_Vector *qv = (HVX_Vector *)q_out;
-        const uint32_t nv = K >> 5;
-        const HVX_Vector vabs = Q6_V_vsplat_R(0x7FFFFFFF);
-        HVX_Vector vmax = Q6_V_vzero();
-        for (uint32_t i = 0u; i < nv; ++i) {
-            vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(xv[i], vabs));
-        }
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
-        int32_t amax_i = Q6_R_vextract_VR(vmax, 0);
-        float amax;
-        memcpy(&amax, &amax_i, 4);
-        if (!(amax > 0.0f)) {
-            memset(q_out, 0, K);
-            *scale_out = 0.0f;
-            *sum_a_out = 0;
-            return;
-        }
-        const float sc = amax * (1.0f / 127.0f);
-        const HVX_Vector vinv   = fq_f2v(127.0f / amax);
-        const HVX_Vector vhi    = fq_f2v(127.0f);
-        const HVX_Vector vlo    = fq_f2v(-127.0f);
-        const HVX_Vector vmagic = Q6_V_vsplat_R(0x4B400000); /* 1.5 * 2^23, exact RNE */
-        const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
-        HVX_Vector vsum = Q6_V_vzero();
-        const uint32_t ng = K >> 7;
-        for (uint32_t g = 0u; g < ng; ++g) {
-            HVX_Vector q[4];
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                HVX_Vector s = fq_mul(xv[g * 4u + j], vinv);
-                HVX_VectorPred qgt = Q6_Q_vcmp_gt_VsfVsf(s, vhi);
-                HVX_VectorPred qlt = Q6_Q_vcmp_gt_VsfVsf(vlo, s);
-                s = Q6_V_vmux_QVV(qgt, vhi, s);
-                s = Q6_V_vmux_QVV(qlt, vlo, s);
-                q[j] = Q6_Vw_vsub_VwVw(fq_add(s, vmagic), vmagic);
-            }
-            HVX_Vector h01 = Q6_Vh_vpacke_VwVw(q[1], q[0]);
-            HVX_Vector h23 = Q6_Vh_vpacke_VwVw(q[3], q[2]);
-            HVX_Vector vb  = Q6_Vb_vpacke_VhVh(h23, h01);
-            vsum = Q6_Vw_vrmpyacc_VwVbVb(vsum, vb, vones);
-            qv[g] = vb;
-        }
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 64));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 32));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 16));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 8));
-        vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 4));
-        *scale_out = sc;
-        *sum_a_out = Q6_R_vextract_VR(vsum, 0);
+        q4_hvx_quant_vec_i8_sum_asm_v81(x, K, q_out, scale_out, sum_a_out);
         return;
     }
 #endif
@@ -715,7 +680,17 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
             cur_sum = preq_sum + t0;
         } else {
             for (uint32_t s = 0u; s < step; ++s) {
-                memcpy(xrot, x_f32 + (size_t)(t0 + s) * cols, (size_t)cols * sizeof(float));
+                const float *xs = x_f32 + (size_t)(t0 + s) * cols;
+#ifdef __hexagon__
+                if (use_hvx && hdr->rot_in == 512u && (cols & 511u) == 0u &&
+                    (((uintptr_t)xs | (uintptr_t)xrot | (uintptr_t)(xq_buf + (size_t)s * cols)) & 127u) == 0u &&
+                    (((uintptr_t)in_signs & 3u) == 0u)) {
+                    q4_hvx_fwht512_quant_i8_sum_v81(xs, in_signs, cols >> 9, xrot,
+                                                    xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
+                    continue;
+                }
+#endif
+                memcpy(xrot, xs, (size_t)cols * sizeof(float));
                 fitq_rot_in_inplace(xrot, cols, hdr->rot_in, in_signs);
                 q4_hvx_quant_vec_i8_sum(xrot, cols, xq_buf + (size_t)s * cols, &sc_loc[s], &sum_loc[s]);
             }

@@ -1078,6 +1078,130 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C2/C3: Bare-metal vdeal FWHT-512/128, quant_i8_sum, fwht512_quant, and
+             * 100% register-resident fused SwiGLU + FWHT-512 + quant_i8_sum parity + A/B */
+            {
+                extern void q4_hvx_fwht512_presign_asm_v81(float *, const uint8_t *, uint32_t);
+                extern void q4_hvx_fwht128_presign_asm_v81(float *, const uint8_t *, uint32_t);
+                extern void q4_hvx_fwht128_postsign_asm_v81(float *, const uint8_t *, uint32_t);
+                extern void q4_hvx_quant_vec_i8_sum_asm_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+                extern void q4_hvx_fwht512_quant_i8_sum_v81(const float *, const uint8_t *, uint32_t,
+                                                            float *, int8_t *, float *, int32_t *);
+                extern void q4_hvx_swiglu_fwht512_quant_i8_sum_v81(const float *, const float *,
+                                                                   const uint8_t *, int8_t *, float *, int32_t *);
+                static float    c2_g[512]     __attribute__((aligned(128)));
+                static float    c2_u[512]     __attribute__((aligned(128)));
+                static float    c2_ref[512]   __attribute__((aligned(128)));
+                static float    c2_x2k[2048]  __attribute__((aligned(128)));
+                static float    c2_tmp[2048]  __attribute__((aligned(128)));
+                static uint8_t  c2_sgn[256]   __attribute__((aligned(128)));
+                static int8_t   c2_q_ref[2048] __attribute__((aligned(128)));
+                static int8_t   c2_q_fus[2048] __attribute__((aligned(128)));
+                uint32_t cs = 0xC2512081u;
+                for (int i = 0; i < 256; i++) { cs = cs * 1664525u + 1013904223u; c2_sgn[i] = (uint8_t)(cs >> 24); }
+                for (int i = 0; i < 512; i++) {
+                    cs = cs * 1664525u + 1013904223u; c2_g[i] = ((float)(int16_t)(cs >> 16)) * 0.00025f;
+                    cs = cs * 1664525u + 1013904223u; c2_u[i] = ((float)(int16_t)(cs >> 16)) * 0.00020f;
+                }
+                for (int i = 0; i < 2048; i++) {
+                    cs = cs * 1664525u + 1013904223u; c2_x2k[i] = ((float)(int16_t)(cs >> 16)) * 0.00022f;
+                }
+                /* 1. Fused SwiGLU+FWHT-512+quant_i8_sum (with signs & without signs) vs scalar FP32 ref */
+                for (int with_sgn = 0; with_sgn < 2; with_sgn++) {
+                    const uint8_t *sp = with_sgn ? c2_sgn : NULL;
+                    for (int i = 0; i < 512; i++) {
+                        float gv = c2_g[i];
+                        float v = (gv / (1.0f + expf(-gv))) * c2_u[i];
+                        if (sp && ((sp[i >> 3] >> (i & 7)) & 1u)) v = -v;
+                        c2_ref[i] = v;
+                    }
+                    for (int len = 1; len < 512; len <<= 1) {
+                        for (int i = 0; i < 512; i += len << 1) {
+                            for (int j = 0; j < len; j++) {
+                                float a = c2_ref[i + j], b = c2_ref[i + j + len];
+                                c2_ref[i + j] = a + b; c2_ref[i + j + len] = a - b;
+                            }
+                        }
+                    }
+                    float inv_s512 = 1.0f / sqrtf(512.0f), amax = 0.0f;
+                    for (int i = 0; i < 512; i++) { c2_ref[i] *= inv_s512; float a = fabsf(c2_ref[i]); if (a > amax) amax = a; }
+                    float sc_ref = amax * (1.0f / 127.0f), inv_q = 127.0f / amax;
+                    int32_t sum_ref = 0;
+                    for (int i = 0; i < 512; i++) {
+                        int32_t qi = (int32_t)nearbyintf(c2_ref[i] * inv_q);
+                        if (qi > 127) qi = 127; if (qi < -127) qi = -127;
+                        c2_q_ref[i] = (int8_t)qi; sum_ref += qi;
+                    }
+                    float sc_fus = 0.0f; int32_t sum_fus = 0;
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_swiglu_fwht512_quant_i8_sum_v81(c2_g, c2_u, sp, c2_q_fus, &sc_fus, &sum_fus);
+                    c1 = hexagon_sim_read_pcycles();
+                    unsigned long long cyc_c2 = c1 - c0;
+                    int32_t sum_chk = 0, q_maxd = 0;
+                    for (int i = 0; i < 512; i++) {
+                        sum_chk += (int32_t)c2_q_fus[i];
+                        int32_t d = (int32_t)c2_q_fus[i] - (int32_t)c2_q_ref[i];
+                        if (d < 0) d = -d;
+                        if (d > q_maxd) q_maxd = d;
+                    }
+                    float sc_rel = fabsf(sc_fus - sc_ref) / (sc_ref + 1e-12f);
+                    if (sum_fus != sum_chk || q_maxd > 1 || sc_rel > 1e-5f) {
+                        printf("FAIL C2 swiglu_fwht512_quant(sgn=%d): q_maxd=%ld sum=%ld/%ld sc_rel=%.3e\n",
+                               with_sgn, (long)q_maxd, (long)sum_fus, (long)sum_chk, (double)sc_rel);
+                        fails++;
+                    }
+                    if (with_sgn) {
+                        /* Separate baseline: scalar SwiGLU + fwht512_asm + quant_asm */
+                        c0 = hexagon_sim_read_pcycles();
+                        memcpy(c2_tmp, c2_x2k, 2048u * sizeof(float));
+                        q4_hvx_fwht512_presign_asm_v81(c2_tmp, c2_sgn, 4u);
+                        q4_hvx_quant_vec_i8_sum_asm_v81(c2_tmp, 2048u, c2_q_ref, &sc_ref, &sum_ref);
+                        c1 = hexagon_sim_read_pcycles();
+                        unsigned long long cyc_2k_sep = c1 - c0;
+
+                        c0 = hexagon_sim_read_pcycles();
+                        q4_hvx_fwht512_quant_i8_sum_v81(c2_x2k, c2_sgn, 4u, c2_tmp, c2_q_fus, &sc_fus, &sum_fus);
+                        c1 = hexagon_sim_read_pcycles();
+                        unsigned long long cyc_2k_fus = c1 - c0;
+
+                        int32_t q2k_maxd = 0, s2k_chk = 0;
+                        for (int i = 0; i < 2048; i++) {
+                            s2k_chk += (int32_t)c2_q_fus[i];
+                            int32_t d = (int32_t)c2_q_fus[i] - (int32_t)c2_q_ref[i];
+                            if (d < 0) d = -d;
+                            if (d > q2k_maxd) q2k_maxd = d;
+                        }
+                        if (sum_fus != s2k_chk || q2k_maxd > 1 || fabsf(sc_fus - sc_ref) > 1e-6f) {
+                            printf("FAIL C2 fwht512_quant(2048): maxd=%ld sum=%ld/%ld\n",
+                                   (long)q2k_maxd, (long)sum_fus, (long)s2k_chk);
+                            fails++;
+                        }
+                        /* Also check 1-block in-register path + FWHT-128 pre/post round-trip */
+                        q4_hvx_fwht512_quant_i8_sum_v81(c2_x2k, c2_sgn, 1u, NULL, c2_q_fus, &sc_fus, &sum_fus);
+                        memcpy(c2_tmp, c2_x2k, 512u * sizeof(float));
+                        q4_hvx_fwht512_presign_asm_v81(c2_tmp, c2_sgn, 1u);
+                        q4_hvx_quant_vec_i8_sum_asm_v81(c2_tmp, 512u, c2_q_ref, &sc_ref, &sum_ref);
+                        int32_t q512_d = 0;
+                        for (int i = 0; i < 512; i++) {
+                            int32_t d = (int32_t)c2_q_fus[i] - (int32_t)c2_q_ref[i];
+                            if (d < 0) d = -d; if (d > q512_d) q512_d = d;
+                        }
+                        memcpy(c2_tmp, c2_x2k, 512u * sizeof(float));
+                        q4_hvx_fwht128_presign_asm_v81(c2_tmp, c2_sgn, 4u);
+                        q4_hvx_fwht128_postsign_asm_v81(c2_tmp, c2_sgn, 4u);
+                        float rt_err = 0.0f;
+                        for (int i = 0; i < 512; i++) { float e = fabsf(c2_tmp[i] - c2_x2k[i]); if (e > rt_err) rt_err = e; }
+                        if (q512_d > 1 || rt_err > 1e-5f) {
+                            printf("FAIL C2 1blk/f128rt: q512_d=%ld rt_err=%.3e\n", (long)q512_d, (double)rt_err);
+                            fails++;
+                        }
+                        printf("[AB] C2 swiglu_fwht512_q8(512)=%llu pcyc (maxd=%ld sc_rel=%.1e) | fwht512_q8(2048): sep=%llu fus=%llu (%.2fx, maxd=%ld) | f128_rt=%.1e\n",
+                               cyc_c2, (long)q_maxd, (double)sc_rel, cyc_2k_sep, cyc_2k_fus,
+                               (double)cyc_2k_sep / (double)(cyc_2k_fus ? cyc_2k_fus : 1u), (long)q2k_maxd, (double)rt_err);
+                    }
+                }
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
