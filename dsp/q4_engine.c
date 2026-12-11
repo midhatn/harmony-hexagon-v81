@@ -1136,6 +1136,11 @@ static void q4_ple_layer1_forward(q4_engine_ctx_t *ctx, float *R, uint32_t batch
             const float *kc = kt  + (size_t)c * 2048u;
             const float *qc = qry + (size_t)c * 2048u;
             float dot = 0.0f;
+#ifdef __hexagon__
+            if (!use_ref && (((uintptr_t)kc | (uintptr_t)qc) & 127u) == 0u) {
+                dot = q4_hvx_dot_f32_f32_v81(kc, qc, 2048u);
+            } else
+#endif
             for (uint32_t d = 0u; d < 2048u; d++) dot += kc[d] * qc[d];
             float s   = dot * inv_sq;
             float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
@@ -1173,6 +1178,12 @@ static void q4_ple_layer1_forward(q4_engine_ctx_t *ctx, float *R, uint32_t batch
                 taps[k] = NULL;
             }
         }
+#ifdef __hexagon__
+        if (!use_ref && kw) {
+            q4_hvx_ple_conv4_silu_res_f32_v81(rt, gt, kw, taps,
+                                              (t + 1u == batch_k) ? conv_last : NULL, 8192u);
+        } else
+#endif
         for (uint32_t ch = 0u; ch < 8192u; ch++) {
             float acc = 0.0f;
             if (kw) {
@@ -1214,10 +1225,23 @@ static void q4_extract_topk_row(const float *row, uint32_t vocab,
     float best_v = -FLT_MAX;
     uint32_t best_id = 0u;
     if (!top16_ids || !top16_vals) {
+#ifdef __hexagon__
+        uint32_t n32 = vocab & ~31u;
+        if (n32 >= 32u) {
+            best_id = q4_hvx_argmax_f32_v81(row, n32);
+            best_v  = row[best_id];
+            if (isnan(best_v)) { best_v = -FLT_MAX; best_id = 0u; }
+        }
+        for (uint32_t v = n32; v < vocab; v++) {
+            float x = row[v];
+            if (x > best_v) { best_v = x; best_id = v; }
+        }
+#else
         for (uint32_t v = 0u; v < vocab; v++) {
             float x = row[v];
             if (x > best_v) { best_v = x; best_id = v; }
         }
+#endif
         if (argmax_out) *argmax_out = best_id;
         return;
     }
