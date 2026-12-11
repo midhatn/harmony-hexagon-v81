@@ -23,6 +23,7 @@
 #include <math.h>
 #include <float.h>
 
+#ifndef __hexagon__
 static inline float qsa_sigmoid(float x) {
     if (x >= 0.0f) {
         float e = expf(-x);
@@ -31,6 +32,7 @@ static inline float qsa_sigmoid(float x) {
     float e = expf(x);
     return e / (1.0f + e);
 }
+#endif
 
 static inline int qsa_norm_p1(const q4_engine_ctx_t *ctx, const q4_tensor_view_t *tv) {
     return ((tv && (tv->flags & Q4_TFLAG_NORM_PLUS_ONE)) ||
@@ -85,10 +87,15 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         uint16_t *kd = (uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL);
         uint16_t *vd = (uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL);
+#ifdef __hexagon__
+        q4_hvx_f32_to_bf16_rne_v81(kd, k_512, 512u);
+        q4_hvx_f32_to_bf16_rne_v81(vd, v_512, 512u);
+#else
         for (uint32_t i = 0u; i < 512u; i++) {
             kd[i] = q4_f32_to_bf16_bits(k_512[i]);
             vd[i] = q4_f32_to_bf16_bits(v_512[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_INT8_SYM) {
         if (!sb) return Q4_ERR_NOT_INIT;
         int8_t   *kd = (int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL);
@@ -183,10 +190,15 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     } else if (st->kv_format == Q4_KV_FMT_BF16) {
         const uint16_t *ks = (const uint16_t *)(uintptr_t)(kb + tok_idx * 512ULL * 2ULL) + hoff;
         const uint16_t *vs = (const uint16_t *)(uintptr_t)(vb + tok_idx * 512ULL * 2ULL) + hoff;
+#ifdef __hexagon__
+        q4_hvx_bf16_to_f32_v81(k_out, ks, 256u);
+        q4_hvx_bf16_to_f32_v81(v_out, vs, 256u);
+#else
         for (uint32_t i = 0u; i < 256u; i++) {
             k_out[i] = q4_bf16_to_f32_bits(ks[i]);
             v_out[i] = q4_bf16_to_f32_bits(vs[i]);
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_INT8_SYM) {
         const int8_t   *ks = (const int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL) + hoff;
         const int8_t   *vs = (const int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL) + hoff;
@@ -527,9 +539,13 @@ static void qsa_attn_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
             } else {
                 const float *ac = acc8 + (size_t)h * 256u;
                 const float *gh = qft  + (size_t)h * 512u + 256u;
+#ifdef __hexagon__
+                q4_hvx_qsa_gate_sigmoid_scale_f32_v81(dst, ac, gh, inv_l, 256u);
+#else
                 for (uint32_t d = 0u; d < 256u; d++) {
                     dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
                 }
+#endif
             }
         }
     }
@@ -567,9 +583,13 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
                     memset(dst, 0, 256u * sizeof(float));
                 } else {
                     const float *ac = pw + (size_t)j * 256u;
+#ifdef __hexagon__
+                    q4_hvx_qsa_gate_sigmoid_scale_f32_v81(dst, ac, gh, inv_l, 256u);
+#else
                     for (uint32_t d = 0u; d < 256u; d++) {
                         dst[d] = (ac[d] * inv_l) * qsa_sigmoid(gh[d]);
                     }
+#endif
                 }
                 continue;
             }
@@ -604,9 +624,13 @@ static void qsa_attn_dispatch_fast(q4_engine_ctx_t *ctx, uint32_t slot,
             if (inv_l == 0.0f) {
                 memset(dst, 0, 256u * sizeof(float));
             } else {
+#ifdef __hexagon__
+                q4_hvx_qsa_gate_sigmoid_scale_f32_v81(dst, merged, gh, inv_l, 256u);
+#else
                 for (uint32_t d = 0u; d < 256u; d++) {
                     dst[d] = (merged[d] * inv_l) * qsa_sigmoid(gh[d]);
                 }
+#endif
             }
         }
     }
@@ -662,9 +686,13 @@ static void qsa_attn_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (inv_l == 0.0f) {
             memset(dst, 0, 256u * sizeof(float));
         } else {
+#ifdef __hexagon__
+            q4_hvx_qsa_gate_sigmoid_scale_f32_v81(dst, acc, gh, inv_l, 256u);
+#else
             for (uint32_t d = 0u; d < 256u; d++) {
                 dst[d] = (acc[d] * inv_l) * qsa_sigmoid(gh[d]);
             }
+#endif
         }
     }
 }

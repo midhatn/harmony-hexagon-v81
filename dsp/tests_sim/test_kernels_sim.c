@@ -1078,6 +1078,94 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/B1: HVX QSA BF16 KV store/load + fused gate-sigmoid scale A/B */
+            {
+                extern void q4_hvx_f32_to_bf16_rne_v81(uint16_t *, const float *, uint32_t);
+                extern void q4_hvx_bf16_to_f32_v81(float *, const uint16_t *, uint32_t);
+                extern void q4_hvx_qsa_gate_sigmoid_scale_f32_v81(float *, const float *, const float *, float, uint32_t);
+                static float    bf_in[512]   __attribute__((aligned(128)));
+                static float    bf_g[512]    __attribute__((aligned(128)));
+                static uint16_t bf_r[512]    __attribute__((aligned(128)));
+                static uint16_t bf_h[512]    __attribute__((aligned(128)));
+                static float    uf_r[512]    __attribute__((aligned(128)));
+                static float    uf_h[512]    __attribute__((aligned(128)));
+                uint32_t rs = 0x9E3779B9u;
+                for (int i = 0; i < 512; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    bf_in[i] = ((float)((int)(rs >> 20) - 2048)) * 0.005f;
+                    rs = rs * 1664525u + 1013904223u;
+                    bf_g[i]  = ((float)((int)(rs >> 20) - 2048)) * 0.01f;
+                }
+                /* Edge cases: +-0, +-100 (extreme sigmoid), exact tie-to-even, NaN, Inf */
+                bf_g[0] = 0.0f; bf_g[1] = -0.0f; bf_g[2] = 100.0f; bf_g[3] = -100.0f;
+                bf_g[4] = 88.0f; bf_g[5] = -88.0f;
+                { uint32_t t = 0x3F808000u; memcpy(&bf_in[0], &t, 4); } /* tie->even */
+                { uint32_t t = 0x3F818000u; memcpy(&bf_in[1], &t, 4); } /* tie->even */
+                { uint32_t t = 0x7FC00001u; memcpy(&bf_in[2], &t, 4); } /* qNaN */
+                { uint32_t t = 0x7F800000u; memcpy(&bf_in[3], &t, 4); } /* +Inf */
+
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 512; i++) {
+                    uint32_t u; memcpy(&u, &bf_in[i], 4);
+                    bf_r[i] = ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                            ? (uint16_t)((u >> 16) | 0x0040u)
+                            : (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_pkr = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_f32_to_bf16_rne_v81(bf_h, bf_in, 512u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_pkh = c1 - c0;
+                int pk_mism = 0;
+                for (int i = 0; i < 512; i++) if (bf_h[i] != bf_r[i]) pk_mism++;
+
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 512; i++) uf_r[i] = bf16_to_f32(bf_r[i]);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_unr = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_bf16_to_f32_v81(uf_h, bf_r, 512u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_unh = c1 - c0;
+                int un_mism = 0;
+                for (int i = 0; i < 512; i++) {
+                    uint32_t a, b; memcpy(&a, &uf_h[i], 4); memcpy(&b, &uf_r[i], 4);
+                    if (a != b) un_mism++;
+                }
+
+                /* Restore normal floats for gate-sigmoid test */
+                bf_in[0] = 1.25f; bf_in[1] = -2.5f; bf_in[2] = 0.75f; bf_in[3] = -0.5f;
+                const float inv_l = 0.375f;
+                c0 = hexagon_sim_read_pcycles();
+                for (int i = 0; i < 256; i++) {
+                    float g = bf_g[i];
+                    float sig = (g >= 0.0f) ? (1.0f / (1.0f + expf(-g))) : (expf(g) / (1.0f + expf(g)));
+                    uf_r[i] = (bf_in[i] * inv_l) * sig;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gsr = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_qsa_gate_sigmoid_scale_f32_v81(uf_h, bf_in, bf_g, inv_l, 256u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gsh = c1 - c0;
+                float gs_err = 0.0f;
+                int gs_nan = 0;
+                for (int i = 0; i < 256; i++) {
+                    if (!isfinite(uf_h[i])) gs_nan++;
+                    float d = fabsf(uf_h[i] - uf_r[i]) / (fabsf(uf_r[i]) + 1e-6f);
+                    if (d > gs_err) gs_err = d;
+                }
+                if (pk_mism || un_mism || gs_nan || gs_err > 1e-6f) {
+                    printf("FAIL C3 QSA pk=%d un=%d nan=%d gs_err=%.2e\n", pk_mism, un_mism, gs_nan, (double)gs_err);
+                    fails++;
+                }
+                printf("[AB] C3 QSA: f32->bf16(512)=%llu->%llu (%.2fx, 0-diff) | bf16->f32(512)=%llu->%llu (%.2fx, 0-diff) | gate_sig(256)=%llu->%llu (%.2fx, rel=%.2e)\n",
+                       cyc_pkr, cyc_pkh, (double)cyc_pkr / (double)(cyc_pkh ? cyc_pkh : 1u),
+                       cyc_unr, cyc_unh, (double)cyc_unr / (double)(cyc_unh ? cyc_unh : 1u),
+                       cyc_gsr, cyc_gsh, (double)cyc_gsr / (double)(cyc_gsh ? cyc_gsh : 1u), (double)gs_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

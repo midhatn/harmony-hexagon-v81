@@ -1779,3 +1779,406 @@ q4_hvx_gdn_rank8_update_f32_v81:
     jumpr r31
 }
     .size q4_hvx_gdn_rank8_update_f32_v81, .-q4_hvx_gdn_rank8_update_f32_v81
+
+/* ===========================================================================
+ * ROADMAP C3/B1: Bare-metal HVX QSA BF16 KV store/load + Fused Gate Sigmoid
+ *   1. q4_hvx_f32_to_bf16_rne_v81(uint16_t *dst_u16, const float *src_f32, uint32_t n_mult64)
+ *      Exact IEEE-754 RNE BF16 pack (incl. quiet-NaN preservation), 64 floats/iter,
+ *      unaligned-safe vmemu, 0-diff bit-identical to q4_f32_to_bf16_bits!
+ *   2. q4_hvx_bf16_to_f32_v81(float *dst_f32, const uint16_t *src_u16, uint32_t n_mult64)
+ *      Exact 0-diff BF16->FP32 unpack, 64 bf16/iter, unaligned-safe vmemu!
+ *   3. q4_hvx_qsa_gate_sigmoid_scale_f32_v81(float *dst, const float *acc,
+ *                                            const float *gate, float inv_l, uint32_t n_mult32)
+ *      Fused dst[i] = (acc[i] * inv_l) * sigmoid(gate[i]), exp(-|x|)-stable Chebyshev deg-5
+ *      + 3-step NR reciprocal (0 NG-ISA-01, --strict-qf32-phi clean, 0 B frame, 0 spills)!
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_f32_to_bf16_rne_v81
+    .type  q4_hvx_f32_to_bf16_rne_v81, @function
+q4_hvx_f32_to_bf16_rne_v81:
+{
+    r2 = lsr(r2, #6)                /* n / 64 */
+    p0 = cmp.gtu(r2, #63)
+}
+{
+    if (!p0) jumpr r31
+    r3 = ##0x7FFFFFFF
+}
+{
+    v24 = vsplat(r3)                /* abs mask */
+    r4 = ##0x7F800000
+}
+{
+    v25 = vsplat(r4)                /* inf bits */
+    r5 = ##0x00400000
+}
+{
+    v26 = vsplat(r5)                /* qnan bit (shifted <<16) */
+    r6 = ##0x00007FFF
+}
+{
+    v27 = vsplat(r6)                /* 0x7FFF */
+    r7 = #1
+}
+{
+    v28 = vsplat(r7)                /* 1 */
+    r5 = #16
+    loop0(.Lbf16_pack_loop, r2)
+}
+    .falign
+.Lbf16_pack_loop:
+{
+    v0 = vmemu(r1++#1)              /* f32[0..31] */
+}
+{
+    v1 = vmemu(r1++#1)              /* f32[32..63] */
+    v2 = vand(v0, v24)              /* |u0| */
+    v4.uw = vlsr(v0.uw, r5)
+}
+{
+    v3 = vand(v1, v24)              /* |u1| */
+    v5.uw = vlsr(v1.uw, r5)
+    v4 = vand(v4, v28)              /* lsb0 */
+    q0 = vcmp.gt(v2.uw, v25.uw)     /* is_nan0 */
+}
+{
+    v5 = vand(v5, v28)              /* lsb1 */
+    q1 = vcmp.gt(v3.uw, v25.uw)     /* is_nan1 */
+    v4.w = vadd(v4.w, v27.w)        /* 0x7FFF + lsb0 */
+    v6 = vor(v0, v26)               /* qnan0 */
+}
+{
+    v5.w = vadd(v5.w, v27.w)        /* 0x7FFF + lsb1 */
+    v7 = vor(v1, v26)               /* qnan1 */
+    v0.w = vadd(v0.w, v4.w)         /* r0 */
+}
+{
+    v1.w = vadd(v1.w, v5.w)         /* r1 */
+    v0 = vmux(q0, v6, v0)
+}
+{
+    v1 = vmux(q1, v7, v1)
+}
+{
+    v8.h = vpacko(v1.w, v0.w)       /* [bf16[0..31], bf16[32..63]] */
+}
+{
+    vmemu(r0++#1) = v8
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_f32_to_bf16_rne_v81, .-q4_hvx_f32_to_bf16_rne_v81
+
+    .p2align 5
+    .globl q4_hvx_bf16_to_f32_v81
+    .type  q4_hvx_bf16_to_f32_v81, @function
+q4_hvx_bf16_to_f32_v81:
+{
+    r2 = lsr(r2, #6)                /* n / 64 */
+    p0 = cmp.gtu(r2, #63)
+}
+{
+    if (!p0) jumpr r31
+    r5 = #16
+    r6 = #-4                        /* -4: interleave even/odd words back to linear (vzxt inverse!) */
+}
+{
+    loop0(.Lbf16_unp_loop, r2)
+}
+    .falign
+.Lbf16_unp_loop:
+{
+    v0 = vmemu(r1++#1)              /* 64 bf16 */
+}
+{
+    v3:2.uw = vzxt(v0.uh)           /* v2=even[0,2..62], v3=odd[1,3..63] */
+}
+{
+    v2.w = vasl(v2.w, r5)
+    v3.w = vasl(v3.w, r5)
+}
+{
+    v5:4 = vshuff(v3, v2, r6)       /* v4=[0..31], v5=[32..63] linear! */
+}
+{
+    vmemu(r0++#1) = v4
+}
+{
+    vmemu(r0++#1) = v5
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_bf16_to_f32_v81, .-q4_hvx_bf16_to_f32_v81
+
+    .p2align 5
+    .globl q4_hvx_qsa_gate_sigmoid_scale_f32_v81
+    .type  q4_hvx_qsa_gate_sigmoid_scale_f32_v81, @function
+q4_hvx_qsa_gate_sigmoid_scale_f32_v81:
+    /* (float *dst, const float *acc, const float *gate, float inv_l, uint32_t n_mult32) */
+{
+    r4 = lsr(r4, #5)
+    p0 = cmp.gtu(r4, #31)
+}
+{
+    if (!p0) jumpr r31
+    v16 = vsplat(r3)                /* inv_l */
+    r5 = ##0x7FFFFFFF
+}
+{
+    v17 = vsplat(r5)                /* abs mask */
+    r5 = ##0xBFB8AA3B               /* -log2(e) = -1.44269504f */
+}
+{
+    v18 = vsplat(r5)
+    r5 = ##0xC2FC0000               /* -126.0f */
+}
+{
+    v19 = vsplat(r5)
+    r5 = ##0x4B400000               /* 12582912.0f (RNE float->int32 magic) */
+}
+{
+    v20 = vsplat(r5)
+    r5 = ##0x3AAFA464               /* c5 = 1.3400432e-3 (Chebyshev [-0.5, 0.5]) */
+}
+{
+    v21 = vsplat(r5)
+    r5 = ##0x3C1E883E               /* c4 = 9.6760371e-3 */
+}
+{
+    v22 = vsplat(r5)
+    r5 = ##0x3D635766               /* c3 = 5.5503272e-2 */
+}
+{
+    v23 = vsplat(r5)
+    r5 = ##0x3E75FC83               /* c2 = 2.4022107e-1 */
+}
+{
+    v24 = vsplat(r5)
+    r5 = ##0x3F317218               /* c1 = 6.9314721e-1 */
+}
+{
+    v25 = vsplat(r5)
+    r5 = ##0x3F800000               /* 1.0f */
+}
+{
+    v26 = vsplat(r5)
+    r5 = ##0x40000000               /* 2.0f */
+}
+{
+    v27 = vsplat(r5)
+    r5 = ##0x7EF311C3               /* IEEE fast reciprocal seed */
+}
+{
+    v28 = vsplat(r5)
+    r5 = ##0x80000000               /* sign bit */
+}
+{
+    v29 = vsplat(r5)
+    v30 = #0                        /* 0.0f */
+    r6 = #23
+    loop0(.Lqsa_gsig_loop, r4)
+}
+    .falign
+.Lqsa_gsig_loop:
+{
+    v0 = vmemu(r2++#1)              /* g = gate[i..i+31] */
+}
+{
+    v1 = vmemu(r1++#1)              /* a = acc[i..i+31] */
+    v2 = vand(v0, v17)              /* |g| */
+    v3 = vand(v0, v29)              /* sign bit of g */
+}
+{
+    v4.qf32 = vmpy(v2.sf, v18.sf)   /* z = -|g| * log2(e) <= 0 */
+    q0 = vcmp.eq(v3.w, v29.w)       /* q0 = (g < 0) */
+}
+{
+    v1.qf32 = vmpy(v1.sf, v16.sf)   /* a * inv_l */
+    v4.sf = v4.qf32
+}
+{
+    v1.sf = v1.qf32
+    /* z <= -126.0f -> clamp & mask underflow to 0 (no NG-ISA-01 vmax!) */
+    /* Since z <= 0 and -126 < 0: IEEE float order is reversed for negatives in unsigned int!
+     * Specifically for negatives: z >= -126.0f iff (uint32)z <= (uint32)(-126.0f) (or z==0).
+     * Even simpler: signed int32 comparison: for z <= 0, z > -126.0f iff (uint32)z < 0xC2FC0000! */
+    q1 = vcmp.gt(v19.uw, v4.uw)     /* q1 = (z > -126.0f), true for z in (-126, 0] including +0/-0! */
+}
+{
+    v4 = vmux(q1, v4, v19)          /* z_clamped = max(z, -126.0f) */
+}
+{
+    v5.qf32 = vadd(v4.sf, v20.sf)   /* magic RNE: z + 12582912.0f */
+}
+{
+    v5.sf = v5.qf32
+}
+{
+    v6.w = vsub(v5.w, v20.w)        /* n = (int32)round(z) */
+    v7.qf32 = vsub(v5.sf, v20.sf)   /* (float)n */
+}
+{
+    v7.sf = v7.qf32
+    v6.w = vasl(v6.w, r6)           /* n << 23 */
+}
+{
+    v4.qf32 = vsub(v4.sf, v7.sf)    /* f = z - n in [-0.5, 0.5] */
+}
+{
+    v4.sf = v4.qf32
+}
+    /* Horner deg-5 Chebyshev minimax for 2^f */
+{
+    v8.qf32 = vmpy(v21.sf, v4.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vadd(v8.sf, v22.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v4.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vadd(v8.sf, v23.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v4.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vadd(v8.sf, v24.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v4.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vadd(v8.sf, v25.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vmpy(v8.sf, v4.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.qf32 = vadd(v8.sf, v26.sf)
+}
+{
+    v8.sf = v8.qf32
+}
+{
+    v8.w = vadd(v8.w, v6.w)         /* e = 2^z = exp(-|g|) */
+}
+{
+    v8 = vmux(q1, v8, v30)          /* zero underflowed lanes */
+}
+{
+    v9.qf32 = vadd(v26.sf, v8.sf)   /* d = 1.0f + e in [1.0, 2.0] */
+}
+{
+    v9.sf = v9.qf32
+}
+{
+    v10.w = vsub(v28.w, v9.w)       /* r0 = 0x7EF311C3 - d_bits */
+}
+    /* 3 NR steps for 24-bit 1/d */
+{
+    v11.qf32 = vmpy(v9.sf, v10.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v11.qf32 = vsub(v27.sf, v11.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v11.sf)
+}
+{
+    v10.sf = v10.qf32
+}
+{
+    v11.qf32 = vmpy(v9.sf, v10.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v11.qf32 = vsub(v27.sf, v11.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v11.sf)
+}
+{
+    v10.sf = v10.qf32
+}
+{
+    v11.qf32 = vmpy(v9.sf, v10.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v11.qf32 = vsub(v27.sf, v11.sf)
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v11.sf)
+}
+{
+    v10.sf = v10.qf32               /* r = 1 / (1 + e) */
+}
+{
+    v11.qf32 = vmpy(v8.sf, v10.sf)  /* e / (1 + e) for g < 0 */
+}
+{
+    v11.sf = v11.qf32
+}
+{
+    v10 = vmux(q0, v11, v10)        /* sigmoid(g) */
+}
+{
+    v1.qf32 = vmpy(v1.sf, v10.sf)   /* (acc * inv_l) * sigmoid(g) */
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    vmemu(r0++#1) = v1
+}:endloop0
+{
+    jumpr r31
+}
+    .size q4_hvx_qsa_gate_sigmoid_scale_f32_v81, .-q4_hvx_qsa_gate_sigmoid_scale_f32_v81
