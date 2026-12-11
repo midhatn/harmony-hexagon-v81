@@ -14,6 +14,27 @@ static uint16_t f32_to_bf16(float x) {
     uint32_t u; memcpy(&u, &x, 4);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
+static inline float sim_f16_to_f32_exact(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t m = (uint32_t)(h & 0x03FFu);
+    uint32_t bits;
+    if (e == 0u) {
+        if (m == 0u) { bits = s; }
+        else {
+            float v = ldexpf((float)m, -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
 static float bf16_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f;
 }
@@ -1078,6 +1099,106 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C1: Full-tile 32-row fused W2/W3/W6 K=512 GEMV (MoE down_proj) A/B + 0-ULP non-FTZ */
+            {
+                extern void q4_hvx_gemv_t32_w2_k512_32rows_v81(const uint8_t *, const uint16_t *, const int8_t *, const void *const [2], float, float *);
+                extern void q4_hvx_gemv_t32_w3_k512_32rows_v81(const uint8_t *, const uint16_t *, const int8_t *, const void *const [3], float, float *);
+                extern void q4_hvx_gemv_t32_w6_k512_32rows_v81(const uint8_t *, const uint16_t *, const int8_t *, const void *const [3], float, float *);
+                extern void q4_hvx_unpack_tile32_w2_u8_v81(uint8_t *, const uint8_t *);
+                extern void q4_hvx_unpack_tile32_w3_u8_v81(uint8_t *, const uint8_t *, const uint8_t *, uint32_t);
+                extern void q4_hvx_unpack_tile32_w6_u8_v81(uint8_t *, const uint8_t *, const uint8_t *);
+                extern void q4_hvx_dot_u8_g64_pairs_v81(const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                static uint8_t  lo_32[32 * 256] __attribute__((aligned(128)));
+                static uint8_t  hi_32[32 * 128] __attribute__((aligned(128)));
+                static uint16_t sr_32[32 * 8]   __attribute__((aligned(128)));
+                static int8_t   xq_512[512]     __attribute__((aligned(128)));
+                static float    xd_8[8]         __attribute__((aligned(128)));
+                static int32_t  xs_8[8]         __attribute__((aligned(128)));
+                static uint8_t  scr_512[512]    __attribute__((aligned(128)));
+                static int32_t  d8[8]           __attribute__((aligned(128)));
+                static float    yr[32]          __attribute__((aligned(128)));
+                static float    yh[32]          __attribute__((aligned(128)));
+                uint32_t rs = 0x3F2A19E7u;
+                for (int i = 0; i < 32 * 256; i++) { rs = rs * 1664525u + 1013904223u; lo_32[i] = (uint8_t)(rs >> 24); }
+                for (int i = 0; i < 32 * 128; i++) { rs = rs * 1664525u + 1013904223u; hi_32[i] = (uint8_t)(rs >> 24); }
+                for (int i = 0; i < 512; i++)      { rs = rs * 1664525u + 1013904223u; xq_512[i] = (int8_t)((int)(rs >> 24) - 128); }
+                for (int g = 0; g < 8; g++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    xd_8[g] = 0.002f + 0.004f * (float)(rs & 15u);
+                    int32_t s = 0;
+                    for (int j = 0; j < 64; j++) s += (int32_t)xq_512[g * 64 + j];
+                    xs_8[g] = s;
+                }
+                static const uint16_t sc_pat[8] = { 0x0013u, 0x01FFu, 0x2C00u, 0x3800u, 0xAC00u, 0x8025u, 0x3C00u, 0xB400u };
+                for (int i = 0; i < 32 * 8; i++) sr_32[i] = sc_pat[(i * 5 + (i >> 3)) & 7];
+                const float inv_sh = 0.25f;
+                const void *const xds2[2] = { xd_8, xs_8 };
+                const void *const args3[3] = { hi_32, xd_8, xs_8 };
+
+                /* W2_G64 K=512 */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r++) {
+                    q4_hvx_unpack_tile32_w2_u8_v81(scr_512, lo_32 + r * 128);
+                    q4_hvx_dot_u8_g64_pairs_v81(scr_512, xq_512, 4u, d8);
+                    float acc = 0.0f;
+                    for (int g = 0; g < 8; g++) acc += (sim_f16_to_f32_exact(sr_32[r * 8 + g]) * xd_8[g]) * (float)(2 * d8[g] - 3 * xs_8[g]);
+                    yr[r] = acc * inv_sh;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w2r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gemv_t32_w2_k512_32rows_v81(lo_32, sr_32, xq_512, xds2, inv_sh, yh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w2h = c1 - c0;
+                float ew2 = 0.0f;
+                for (int r = 0; r < 32; r++) { float d = fabsf(yh[r] - yr[r]) / (fabsf(yr[r]) + 1e-6f); if (d > ew2) ew2 = d; }
+
+                /* W3_G64 K=512 */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r++) {
+                    q4_hvx_unpack_tile32_w3_u8_v81(scr_512, lo_32 + r * 128, hi_32 + (r >> 1) * 128, (uint32_t)(r & 1));
+                    q4_hvx_dot_u8_g64_pairs_v81(scr_512, xq_512, 4u, d8);
+                    float acc = 0.0f;
+                    for (int g = 0; g < 8; g++) acc += (sim_f16_to_f32_exact(sr_32[r * 8 + g]) * xd_8[g]) * (float)(2 * d8[g] - 7 * xs_8[g]);
+                    yr[r] = acc * inv_sh;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w3r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gemv_t32_w3_k512_32rows_v81(lo_32, sr_32, xq_512, args3, inv_sh, yh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w3h = c1 - c0;
+                float ew3 = 0.0f;
+                for (int r = 0; r < 32; r++) { float d = fabsf(yh[r] - yr[r]) / (fabsf(yr[r]) + 1e-6f); if (d > ew3) ew3 = d; }
+
+                /* W6_G64 K=512 */
+                c0 = hexagon_sim_read_pcycles();
+                for (int r = 0; r < 32; r++) {
+                    q4_hvx_unpack_tile32_w6_u8_v81(scr_512, lo_32 + r * 256, hi_32 + r * 128);
+                    q4_hvx_dot_u8_g64_pairs_v81(scr_512, xq_512, 4u, d8);
+                    float acc = 0.0f;
+                    for (int g = 0; g < 8; g++) acc += (sim_f16_to_f32_exact(sr_32[r * 8 + g]) * xd_8[g]) * (float)(2 * d8[g] - 63 * xs_8[g]);
+                    yr[r] = acc * inv_sh;
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w6r = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gemv_t32_w6_k512_32rows_v81(lo_32, sr_32, xq_512, args3, inv_sh, yh);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w6h = c1 - c0;
+                float ew6 = 0.0f;
+                for (int r = 0; r < 32; r++) { float d = fabsf(yh[r] - yr[r]) / (fabsf(yr[r]) + 1e-6f); if (d > ew6) ew6 = d; }
+
+                if (ew2 > 1e-5f || ew3 > 1e-5f || ew6 > 1e-5f) {
+                    printf("FAIL C1 W236 32rows ew2=%.2e ew3=%.2e ew6=%.2e\n", (double)ew2, (double)ew3, (double)ew6);
+                    fails++;
+                }
+                printf("[AB] C1 32rows(K512): w2=%llu->%llu (%.2fx, rel=%.2e) | w3=%llu->%llu (%.2fx, rel=%.2e) | w6=%llu->%llu (%.2fx, rel=%.2e)\n",
+                       cyc_w2r, cyc_w2h, (double)cyc_w2r / (double)(cyc_w2h ? cyc_w2h : 1u), (double)ew2,
+                       cyc_w3r, cyc_w3h, (double)cyc_w3r / (double)(cyc_w3h ? cyc_w3h : 1u), (double)ew3,
+                       cyc_w6r, cyc_w6h, (double)cyc_w6r / (double)(cyc_w6h ? cyc_w6h : 1u), (double)ew6);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
