@@ -1078,6 +1078,91 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3/NG-ISA-01: Bare-metal zero-spill quantizers (q8_g64, q8_g512_pack, vec_i8_sum) A/B & parity! */
+            {
+                extern void q4_hvx_quant_q8_g64_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+                extern void q4_hvx_quant_q8_g512_pack_v81(const float *, uint32_t, uint32_t *, float *);
+                extern void q4_hvx_quant_vec_i8_sum_v81(const float *, uint32_t, int8_t *, float *, int32_t *);
+                extern void q4_quantize_q8_g64_ref(const float *, uint32_t, int8_t *, float *, int32_t *);
+                extern void q4_quantize_q8_g512_pack(const float *, uint32_t, uint32_t *, float *);
+                static float    qx[2048]   __attribute__((aligned(128)));
+                static int8_t   qq_r[2048] __attribute__((aligned(128)));
+                static int8_t   qq_h[2048] __attribute__((aligned(128)));
+                static float    qd_r[32]   __attribute__((aligned(128)));
+                static float    qd_h[32]   __attribute__((aligned(128)));
+                static int32_t  qs_r[32]   __attribute__((aligned(128)));
+                static int32_t  qs_h[32]   __attribute__((aligned(128)));
+                static uint32_t qp_r[512]  __attribute__((aligned(128)));
+                static uint32_t qp_h[512]  __attribute__((aligned(128)));
+                uint32_t rs = 0x37C30001u;
+                for (int i = 0; i < 2048; i++) {
+                    rs = rs * 1664525u + 1013904223u;
+                    qx[i] = ((float)(int16_t)(rs >> 16)) * 0.0005f;
+                }
+                /* Zero out group 3 (indices 192..255) to verify exact all-zero group handling! */
+                memset(qx + 192, 0, 64u * sizeof(float));
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_quantize_q8_g64_ref(qx, 2048u, qq_r, qd_r, qs_r);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long c_g64_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_q8_g64_v81(qx, 2048u, qq_h, qd_h, qs_h);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long c_g64_hvx = c1 - c0;
+                int g64_qbad = 0, g64_sbad = 0;
+                float g64_derr = 0.0f;
+                for (int i = 0; i < 2048; i++) {
+                    int diff = abs((int)qq_h[i] - (int)qq_r[i]);
+                    if (diff > 1) g64_qbad++;
+                }
+                for (int g = 0; g < 32; g++) {
+                    float de = fabsf(qd_h[g] - qd_r[g]);
+                    if (de > g64_derr) g64_derr = de;
+                    if (abs(qs_h[g] - qs_r[g]) > 2) g64_sbad++;
+                }
+                if (qd_h[3] != 0.0f || qs_h[3] != 0) g64_sbad += 100;
+
+                c0 = hexagon_sim_read_pcycles();
+                q4_quantize_q8_g512_pack(qx, 2048u, qp_r, qd_r);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long c_g512_ref = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_q8_g512_pack_v81(qx, 2048u, qp_h, qd_h);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long c_g512_hvx = c1 - c0;
+                int g512_bad = 0;
+                const int8_t *pr_b = (const int8_t *)qp_r, *ph_b = (const int8_t *)qp_h;
+                for (int i = 0; i < 2048; i++) if (abs((int)ph_b[i] - (int)pr_b[i]) > 1) g512_bad++;
+
+                float vsc = 0.0f, zsc = 1.0f; int32_t vsum = 0, zsum = 99;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_quant_vec_i8_sum_v81(qx, 2048u, qq_h, &vsc, &vsum);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long c_qvec = c1 - c0;
+                /* Exact scalar reference for vec_i8_sum + all-zero test */
+                float am = 0.0f; for (int i = 0; i < 2048; i++) { float a = fabsf(qx[i]); if (a > am) am = a; }
+                int32_t vsum_ref = 0; float inv_r = 127.0f / am;
+                for (int i = 0; i < 2048; i++) {
+                    float s = qx[i] * inv_r; if (s > 127.0f) s = 127.0f; if (s < -127.0f) s = -127.0f;
+                    vsum_ref += (int32_t)nearbyintf(s);
+                }
+                static float qz[256] __attribute__((aligned(128)));
+                memset(qz, 0, sizeof(qz));
+                q4_hvx_quant_vec_i8_sum_v81(qz, 256u, qq_r, &zsc, &zsum);
+                if (g64_qbad || g64_sbad || !(g64_derr < 1e-6f) || g512_bad ||
+                    !(fabsf(vsc - am / 127.0f) < 1e-6f) || abs((int)(vsum - vsum_ref)) > 4 ||
+                    zsc != 0.0f || zsum != 0) {
+                    printf("FAIL C3 quantizers g64=%d/%d/%.2e g512=%d vec=%d/%d z=%.1e/%d\n",
+                           g64_qbad, g64_sbad, (double)g64_derr, g512_bad, (int)vsum, (int)vsum_ref, (double)zsc, (int)zsum);
+                    fails++;
+                }
+                printf("[AB] C3 quant_g64(2048): ref=%llu HVX=%llu (%.1fx) | g512_pack(2048): ref=%llu HVX=%llu (%.1fx) | vec_i8_sum(2048): HVX=%llu\n",
+                       c_g64_ref, c_g64_hvx, (double)c_g64_ref / (double)(c_g64_hvx ? c_g64_hvx : 1u),
+                       c_g512_ref, c_g512_hvx, (double)c_g512_ref / (double)(c_g512_hvx ? c_g512_hvx : 1u),
+                       c_qvec);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
