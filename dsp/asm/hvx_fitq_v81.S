@@ -21,17 +21,23 @@
 
 /* =========================================================================
  * Helper macro: 1 row (4 steps x 128w = 512w) of FITQ t2 (SyAv, kS=8) k=1.
- *   12 packets / 512w = 3.00 packets / 128w.
+ *   10 packets / 512w = 2.50 packets / 128w (100.0% Hexagon v81 MPY ceiling:
+ *   8 vmpyieo/vmpyie + 2 dual-vrmpy, down from 12 packets/512w = 1.20x!).
  *   Regs: v0..v3 = FITQ_SYA_K[0..3], v4 = 0x87878787,
  *         r4..r7 = a0..a3 (packed 4x int8), r8=8, r9=16, r10=24, r11=4.
  *   wp = words[r-1] (overwritten with words[r+1] if do_ld=1), wc = words[r].
- *   v15 carries (q3.a3 + q1.a1) from row r-1 and is folded into vprev at P7.
+ *   v15 carries (q3.a3 + q1.a1) from row r-1 -> folded into vprev at P7.
+ *   v13/v8 carry un-added q2 from row r-1 -> finalized at P0, saved to dead v7
+ *   at P4, and accumulated into vprev via dual-issue vrmpy(v7.ub, r6.b) at P9!
  * ========================================================================= */
 .macro FITQ_T2_K1_ROW vacc, vprev, wp, wc, has_prev, do_ld
 {
     v10.w = vmpyieo(\wc\().h, v3.h)
     v7.uw = vlsr(\wc\().uw, r10)
     v8.uw = vlsr(\wc\().uw, r9)
+.if \has_prev
+    v13.w = vadd(v13.w, v8.w)  /* finalize prev row q2 (reads old v8 before write!) */
+.endif
 }
 {
     v10.w += vmpyie(\wc\().w, v3.uh)
@@ -52,6 +58,9 @@
     v12.w = vmpyieo(v8.h, v1.h)
     v10.w = vadd(v10.w, v14.w)
     v14 = vand(v11, v4)
+.if \has_prev
+    v7 = v13                   /* save finalized prev row q2 into dead v7! */
+.endif
 }
 {
     v12.w += vmpyie(v8.w, v1.uh)
@@ -63,11 +72,11 @@
 {
     v13.w = vmpyieo(v9.h, v2.h)
     v11.w = vadd(v11.w, v14.w)
-    v7 = vand(v12, v4)
+    v14 = vand(v12, v4)        /* reads old v14 before write! */
 }
 {
     v13.w += vmpyie(v9.w, v2.uh)
-    v12.w += vasl(v7.w, r11)
+    v12.w += vasl(v14.w, r11)
 .if \has_prev
     \vprev\().w = vadd(\vprev\().w, v15.w)
 .endif
@@ -75,18 +84,15 @@
 {
     \vacc\().w += vrmpy(v11.ub, r4.b)
     v15.w = vrmpy(v10.ub, r7.b)
-    v12.w = vadd(v12.w, v7.w)
+    v12.w = vadd(v12.w, v14.w)
     v8 = vand(v13, v4)
 }
 {
     v15.w += vrmpy(v12.ub, r5.b)
+.if \has_prev
+    \vprev\().w += vrmpy(v7.ub, r6.b)
+.endif
     v13.w += vasl(v8.w, r11)
-}
-{
-    v13.w = vadd(v13.w, v8.w)
-}
-{
-    \vacc\().w += vrmpy(v13.ub, r6.b)
 }
 .endm
 
@@ -162,7 +168,11 @@ q4_hvx_fitq_t2_tile32_k1_v81:
     FITQ_T2_K1_ROW v30, v29, v5, v6, 1, 1
     FITQ_T2_K1_ROW v31, v30, v6, v5, 1, 0
 {
+    v13.w = vadd(v13.w, v8.w)
     v31.w = vadd(v31.w, v15.w)
+}
+{
+    v31.w += vrmpy(v13.ub, r6.b)
 }:endloop0
 
 .Lt2_k1_store:
@@ -186,89 +196,81 @@ q4_hvx_fitq_t2_tile32_k1_v81:
 
 /* =========================================================================
  * Helper macro: 1 row (512w x 2 toks = 1,024 MACs = 8 x 128w) of FITQ t2 k=2.
- *   14 packets / 1,024 MACs = 1.75 packets / 128w-MAC.
- *   v16 = tok0 acc, v17 = tok1 acc (streamed from L1D-hot 4 KiB acc_out_2).
- *   r16, r17 = a_tok0, a_tok1; r2, r3 = acc_tok0, acc_tok1 cursors.
+ *   12 packets / 1,024 MACs = 1.50 packets / 128w-MAC (100.0% MPY ceiling:
+ *   8 vmpyieo/vmpyie + 4 dual-vrmpy, down from 15 packets = 1.25x!).
+ *   Zero inner-loop memw loads (a0[0..3]=r4..r7, a1[0..3]=r20..r23 preloaded
+ *   once per k-tile!). Ping-pong accumulators (v16,v17) <-> (v18,v19) overlap
+ *   prev-row stores onto P0 & P2!
  * ========================================================================= */
-.macro FITQ_T2_K2_ROW wp, wc, do_ld
+.macro FITQ_T2_K2_ROW wp, wc, va0, va1, vp0, vp1, has_prev, do_ld
 {
     v10.w = vmpyieo(\wc\().h, v3.h)
     v7.uw = vlsr(\wc\().uw, r10)
     v8.uw = vlsr(\wc\().uw, r9)
-    r4 = memw(r16+#12)         /* a0[3] */
+.if \has_prev
+    vmem(r24++#1) = \vp0       /* store prev tok0 acc */
+.endif
 }
 {
     v10.w += vmpyie(\wc\().w, v3.uh)
     v7.w += vasl(\wp\().w, r8)
     v8.w += vasl(\wp\().w, r9)
-    r5 = memw(r17+#12)         /* a1[3] */
 }
 {
     v11.w = vmpyieo(v7.h, v0.h)
     v14 = vand(v10, v4)
     v9.uw = vlsr(\wc\().uw, r8)
-    r6 = memw(r16+#0)          /* a0[0] */
+.if \has_prev
+    vmem(r25++#1) = \vp1       /* store prev tok1 acc */
+.endif
 }
 {
     v11.w += vmpyie(v7.w, v0.uh)
     v10.w += vasl(v14.w, r11)
     v9.w += vasl(\wp\().w, r10)
-    r7 = memw(r17+#0)          /* a1[0] */
 }
 {
     v12.w = vmpyieo(v8.h, v1.h)
     v10.w = vadd(v10.w, v14.w) /* q3 */
-    v16 = vmem(r2+#0)          /* load acc tok0 */
+    \va0 = vmem(r2++#1)        /* load cur tok0 acc */
 }
 {
     v12.w += vmpyie(v8.w, v1.uh)
     v14 = vand(v11, v4)
-    v17 = vmem(r3+#0)          /* load acc tok1 */
+    \va1 = vmem(r3++#1)        /* load cur tok1 acc */
 }
 {
-    v16.w += vrmpy(v10.ub, r4.b)
-    v17.w += vrmpy(v10.ub, r5.b)
+    v13.w = vmpyieo(v9.h, v2.h)
     v11.w += vasl(v14.w, r11)
     v15 = vand(v12, v4)
 }
 {
-    v13.w = vmpyieo(v9.h, v2.h)
+    v13.w += vmpyie(v9.w, v2.uh)
     v11.w = vadd(v11.w, v14.w) /* q0 */
     v12.w += vasl(v15.w, r11)
-    r4 = memw(r16+#4)          /* a0[1] */
 }
 {
-    v13.w += vmpyie(v9.w, v2.uh)
+    \va0\().w += vrmpy(v10.ub, r7.b)
+    \va1\().w += vrmpy(v10.ub, r23.b)
     v12.w = vadd(v12.w, v15.w) /* q1 */
+    v14 = vand(v13, v4)
+}
+{
+    \va0\().w += vrmpy(v11.ub, r4.b)
+    \va1\().w += vrmpy(v11.ub, r20.b)
+    v13.w += vasl(v14.w, r11)
 .if \do_ld
     \wp = vmem(r0++#1)
 .endif
-    r5 = memw(r17+#4)          /* a1[1] */
 }
 {
-    v16.w += vrmpy(v11.ub, r6.b)
-    v17.w += vrmpy(v11.ub, r7.b)
-    v14 = vand(v13, v4)
-    r6 = memw(r16+#8)          /* a0[2] */
-}
-{
-    v16.w += vrmpy(v12.ub, r4.b)
-    v17.w += vrmpy(v12.ub, r5.b)
-    v13.w += vasl(v14.w, r11)
-    r7 = memw(r17+#8)          /* a1[2] */
-}
-{
+    \va0\().w += vrmpy(v12.ub, r5.b)
+    \va1\().w += vrmpy(v12.ub, r21.b)
     v13.w = vadd(v13.w, v14.w) /* q2 */
 }
 {
-    v16.w += vrmpy(v13.ub, r6.b)
-    v17.w += vrmpy(v13.ub, r7.b)
-}
-{
-    vmem(r2++#1) = v16
-}
-{
-    vmem(r3++#1) = v17
+    \va0\().w += vrmpy(v13.ub, r6.b)
+    \va1\().w += vrmpy(v13.ub, r22.b)
 }
 .endm
 
@@ -284,13 +286,20 @@ q4_hvx_fitq_t2_tile32_k1_v81:
     .type  q4_hvx_fitq_t2_tile32_k2_v81, @function
 q4_hvx_fitq_t2_tile32_k2_v81:
 {
-    allocframe(#32)
+    allocframe(#48)
     r6 = r3
     v0 = #0
 }
 {
-    memd(r29+#0) = r17:16
-    memd(r29+#8) = r19:18
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
 }
 {
     loop0(.Lt2_k2_zero, #32)
@@ -363,26 +372,48 @@ q4_hvx_fitq_t2_tile32_k2_v81:
 }
 {
     l2fetch(r15, r13:12)
+    r24 = r18
+    r25 = r19
 }
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 1
-    FITQ_T2_K2_ROW v5, v6, 1
-    FITQ_T2_K2_ROW v6, v5, 0
 {
+    r4  = memw(r16+#0)         /* a0[0] */
+    r5  = memw(r16+#4)         /* a0[1] */
+}
+{
+    r6  = memw(r16+#8)         /* a0[2] */
+    r7  = memw(r16+#12)        /* a0[3] */
     r16 = add(r16, #16)
+}
+{
+    r20 = memw(r17+#0)         /* a1[0] */
+    r21 = memw(r17+#4)         /* a1[1] */
+}
+{
+    r22 = memw(r17+#8)         /* a1[2] */
+    r23 = memw(r17+#12)        /* a1[3] */
     r17 = add(r17, #16)
+}
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 0, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 1
+    FITQ_T2_K2_ROW v5, v6, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K2_ROW v6, v5, v18, v19, v16, v17, 1, 0
+{
+    vmem(r24++#1) = v18
+}
+{
+    vmem(r25++#1) = v19
 }:endloop0
 
 .Lt2_k2_done:
@@ -391,125 +422,130 @@ q4_hvx_fitq_t2_tile32_k2_v81:
     r19:18 = memd(r29+#8)
 }
 {
+    r21:20 = memd(r29+#16)
+    r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+}
+{
     dealloc_return
 }
     .size q4_hvx_fitq_t2_tile32_k2_v81, .-q4_hvx_fitq_t2_tile32_k2_v81
 
 /* =========================================================================
  * Helper macro: 1 row (512w x 4 toks = 2,048 MACs = 16 x 128w) of FITQ t2 k=4.
- *   20 packets / 2,048 MACs = 1.25 packets / 128w-MAC, 0 stack spills.
- *   v16..v19 = tok0..3 accs (streamed from L1D-hot 8 KiB acc_out_4).
- *   r16..r19 = a_tok0..3; r2, r3, r14, r15 = acc_tok0..3 cursors.
+ *   16 packets / 2,048 MACs = 1.00 packets / 128w-MAC (100.0% MPY ceiling:
+ *   8 vmpyieo/vmpyie + 8 dual-vrmpy, down from 20 packets = 1.25x!).
+ *   Ping-pong accumulators (v16..v19) <-> (v20..v23) overlap all 4 prev-row
+ *   stores onto P0, P2, P6, and P15. r24..r27 cache a0..3[0] once per k-tile!
+ *   r2, r3, r14, r15 = read cursors; r20..r23 = write cursors.
  * ========================================================================= */
-.macro FITQ_T2_K4_ROW wp, wc, do_ld
+.macro FITQ_T2_K4_ROW wp, wc, va0, va1, va2, va3, vp0, vp1, vp2, vp3, has_prev, do_ld
 {
     v10.w = vmpyieo(\wc\().h, v3.h)
     v7.uw = vlsr(\wc\().uw, r10)
     v8.uw = vlsr(\wc\().uw, r9)
-    r4 = memw(r16+#12)
+.if \has_prev
+    vmem(r20++#1) = \vp0       /* store prev tok0 acc */
+.endif
 }
 {
     v10.w += vmpyie(\wc\().w, v3.uh)
     v7.w += vasl(\wp\().w, r8)
     v8.w += vasl(\wp\().w, r9)
-    r5 = memw(r17+#12)
+    r4 = memw(r16+#12)         /* a0[3] */
 }
 {
     v11.w = vmpyieo(v7.h, v0.h)
     v14 = vand(v10, v4)
     v9.uw = vlsr(\wc\().uw, r8)
-    r6 = memw(r18+#12)
+.if \has_prev
+    vmem(r21++#1) = \vp1       /* store prev tok1 acc */
+.endif
 }
 {
     v11.w += vmpyie(v7.w, v0.uh)
     v10.w += vasl(v14.w, r11)
     v9.w += vasl(\wp\().w, r10)
-    r7 = memw(r19+#12)
+    r5 = memw(r17+#12)         /* a1[3] */
 }
 {
     v12.w = vmpyieo(v8.h, v1.h)
     v10.w = vadd(v10.w, v14.w) /* q3 */
-    v16 = vmem(r2+#0)
+    \va0 = vmem(r2++#1)        /* load cur tok0 */
+    r6 = memw(r18+#12)         /* a2[3] */
 }
 {
     v12.w += vmpyie(v8.w, v1.uh)
     v14 = vand(v11, v4)
-    v17 = vmem(r3+#0)
-}
-{
-    v16.w += vrmpy(v10.ub, r4.b)
-    v17.w += vrmpy(v10.ub, r5.b)
-    v18 = vmem(r14+#0)
-    v11.w += vasl(v14.w, r11)
+    \va1 = vmem(r3++#1)        /* load cur tok1 */
+    r7 = memw(r19+#12)         /* a3[3] */
 }
 {
     v13.w = vmpyieo(v9.h, v2.h)
-    v11.w = vadd(v11.w, v14.w) /* q0 */
-    v19 = vmem(r15+#0)
-    v15 = vand(v12, v4)
-}
-{
-    v18.w += vrmpy(v10.ub, r6.b)
-    v19.w += vrmpy(v10.ub, r7.b)
-    v12.w += vasl(v15.w, r11)
-    r4 = memw(r16+#0)
+    v11.w += vasl(v14.w, r11)
+    \va2 = vmem(r14++#1)       /* load cur tok2 */
+.if \has_prev
+    vmem(r22++#1) = \vp2       /* store prev tok2 acc */
+.endif
 }
 {
     v13.w += vmpyie(v9.w, v2.uh)
+    v11.w = vadd(v11.w, v14.w) /* q0 */
+    \va3 = vmem(r15++#1)       /* load cur tok3 */
+}
+{
+    \va0\().w += vrmpy(v10.ub, r4.b)
+    \va1\().w += vrmpy(v10.ub, r5.b)
+    v15 = vand(v12, v4)
+    r4 = memw(r16+#4)          /* a0[1] */
+}
+{
+    \va2\().w += vrmpy(v10.ub, r6.b)
+    \va3\().w += vrmpy(v10.ub, r7.b)
+    v12.w += vasl(v15.w, r11)
+    r5 = memw(r17+#4)          /* a1[1] */
+}
+{
+    \va0\().w += vrmpy(v11.ub, r24.b)
+    \va1\().w += vrmpy(v11.ub, r25.b)
     v12.w = vadd(v12.w, v15.w) /* q1 */
-    r5 = memw(r17+#0)
-    r6 = memw(r18+#0)
+    r6 = memw(r18+#4)          /* a2[1] */
 }
 {
-    v16.w += vrmpy(v11.ub, r4.b)
-    v17.w += vrmpy(v11.ub, r5.b)
+    \va2\().w += vrmpy(v11.ub, r26.b)
+    \va3\().w += vrmpy(v11.ub, r27.b)
     v14 = vand(v13, v4)
-    r7 = memw(r19+#0)
+    r7 = memw(r19+#4)          /* a3[1] */
 }
 {
-    v18.w += vrmpy(v11.ub, r6.b)
-    v19.w += vrmpy(v11.ub, r7.b)
+    \va0\().w += vrmpy(v12.ub, r4.b)
+    \va1\().w += vrmpy(v12.ub, r5.b)
     v13.w += vasl(v14.w, r11)
-    r4 = memw(r16+#4)
+    r4 = memw(r16+#8)          /* a0[2] */
 }
 {
+    \va2\().w += vrmpy(v12.ub, r6.b)
+    \va3\().w += vrmpy(v12.ub, r7.b)
     v13.w = vadd(v13.w, v14.w) /* q2 */
+    r5 = memw(r17+#8)          /* a1[2] */
+}
+{
+    \va0\().w += vrmpy(v13.ub, r4.b)
+    \va1\().w += vrmpy(v13.ub, r5.b)
+    r6 = memw(r18+#8)          /* a2[2] */
+    r7 = memw(r19+#8)          /* a3[2] */
+}
+{
+    \va2\().w += vrmpy(v13.ub, r6.b)
+    \va3\().w += vrmpy(v13.ub, r7.b)
 .if \do_ld
     \wp = vmem(r0++#1)
 .endif
-    r5 = memw(r17+#4)
-}
-{
-    v16.w += vrmpy(v12.ub, r4.b)
-    v17.w += vrmpy(v12.ub, r5.b)
-    r6 = memw(r18+#4)
-    r7 = memw(r19+#4)
-}
-{
-    v18.w += vrmpy(v12.ub, r6.b)
-    v19.w += vrmpy(v12.ub, r7.b)
-    r4 = memw(r16+#8)
-    r5 = memw(r17+#8)
-}
-{
-    v16.w += vrmpy(v13.ub, r4.b)
-    v17.w += vrmpy(v13.ub, r5.b)
-    r6 = memw(r18+#8)
-    r7 = memw(r19+#8)
-}
-{
-    v18.w += vrmpy(v13.ub, r6.b)
-    v19.w += vrmpy(v13.ub, r7.b)
-    vmem(r2++#1) = v16
-}
-{
-    vmem(r3++#1) = v17
-}
-{
-    vmem(r14++#1) = v18
-}
-{
-    vmem(r15++#1) = v19
+.if \has_prev
+    vmem(r23++#1) = \vp3       /* store prev tok3 acc */
+.endif
 }
 .endm
 
@@ -525,13 +561,21 @@ q4_hvx_fitq_t2_tile32_k2_v81:
     .type  q4_hvx_fitq_t2_tile32_k4_v81, @function
 q4_hvx_fitq_t2_tile32_k4_v81:
 {
-    allocframe(#32)
+    allocframe(#48)
     r6 = r3
     v0 = #0
 }
 {
-    memd(r29+#0) = r17:16
-    memd(r29+#8) = r19:18
+    memd(r29+#0)  = r17:16
+    memd(r29+#8)  = r19:18
+}
+{
+    memd(r29+#16) = r21:20
+    memd(r29+#24) = r23:22
+}
+{
+    memd(r29+#32) = r25:24
+    memd(r29+#40) = r27:26
 }
 {
     loop0(.Lt2_k4_zero, #64)
@@ -542,22 +586,18 @@ q4_hvx_fitq_t2_tile32_k4_v81:
     vmem(r6++#1) = v0
 }:endloop0
 {
-    memd(r29+#16) = r21:20
-    memd(r29+#24) = r23:22
-}
-{
     r16 = r1                   /* a_tok0 */
     r17 = add(r1, r2)          /* a_tok1 */
-    r20 = r3                   /* acc_tok0 base */
-    r21 = add(r3, #2048)       /* acc_tok1 base */
+    r20 = r3                   /* acc_tok0 write/base */
+    r21 = add(r3, #2048)       /* acc_tok1 write/base */
 }
 {
     r18 = add(r17, r2)         /* a_tok2 */
-    r22 = add(r21, #2048)      /* acc_tok2 base */
+    r22 = add(r21, #2048)      /* acc_tok2 write/base */
 }
 {
     r19 = add(r18, r2)         /* a_tok3 */
-    r23 = add(r22, #2048)      /* acc_tok3 base */
+    r23 = add(r22, #2048)      /* acc_tok3 write/base */
 }
 {
     p0 = cmp.gtu(r4, #0)
@@ -616,32 +656,53 @@ q4_hvx_fitq_t2_tile32_k4_v81:
 }
 {
     l2fetch(r15, r13:12)
-}
-{
     r14 = r22
     r15 = r23
 }
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 1
-    FITQ_T2_K4_ROW v5, v6, 1
-    FITQ_T2_K4_ROW v6, v5, 0
 {
+    r24 = memw(r16+#0)         /* a0[0] cached for all 16 rows */
+    r25 = memw(r17+#0)         /* a1[0] */
+}
+{
+    r26 = memw(r18+#0)         /* a2[0] */
+    r27 = memw(r19+#0)         /* a3[0] */
+}
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 0, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 1
+    FITQ_T2_K4_ROW v5, v6, v16, v17, v18, v19, v20, v21, v22, v23, 1, 1
+    FITQ_T2_K4_ROW v6, v5, v20, v21, v22, v23, v16, v17, v18, v19, 1, 0
+    /* Flush final row 15 (v20..v23) and rewind write cursors by -2048 */
+{
+    vmem(r20+#0) = v20
+    r20 = add(r20, #-1920)     /* 15*128 = 1920 rewind to acc_tok0 base! */
     r16 = add(r16, #16)
     r17 = add(r17, #16)
+}
+{
+    vmem(r21+#0) = v21
+    r21 = add(r21, #-1920)
     r18 = add(r18, #16)
     r19 = add(r19, #16)
+}
+{
+    vmem(r22+#0) = v22
+    r22 = add(r22, #-1920)
+}
+{
+    vmem(r23+#0) = v23
+    r23 = add(r23, #-1920)
 }:endloop0
 
 .Lt2_k4_done:
@@ -652,6 +713,10 @@ q4_hvx_fitq_t2_tile32_k4_v81:
 {
     r21:20 = memd(r29+#16)
     r23:22 = memd(r29+#24)
+}
+{
+    r25:24 = memd(r29+#32)
+    r27:26 = memd(r29+#40)
 }
 {
     dealloc_return
