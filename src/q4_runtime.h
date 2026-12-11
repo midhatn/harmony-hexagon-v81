@@ -526,6 +526,8 @@ bool            q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,
                                              const uint8_t *weights_ptr,
                                              uint32_t inter_dim);
 uint32_t        q4_tier2_gpu_pick_count(uint32_t n_eligible, uint32_t batch_k, uint32_t share_pct);
+uint64_t        q4_tier2_gpu_select_fast_cores_mask(const uint32_t *caps, uint32_t n_cpus);
+const char     *q4_tier2_gpu_kernel_source(void);
 int             q4_tier2_gpu_submit_async(q4_tier2_gpu_t *gpu,
                                           const float *x_in,
                                           const float *weights_in,
