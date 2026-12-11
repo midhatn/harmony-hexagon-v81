@@ -762,6 +762,11 @@ void     q4_hmx_epilogue_rowpair_f32_v81(const uint16_t *out_g0_rp_left,
                                          uint32_t ng_and_acc_flag,
                                          float *y_a_64,
                                          float *y_b_64_or_null);
+void     q4_hmx_fill_i8_bias_v81(uint32_t *dst_256b, const int32_t *sum_w,
+                                 const uint32_t *l1_w, float *sc_eff_32,
+                                 const uint32_t *h32_or_null, uint32_t inv_sh_bits);
+void     q4_hmx_quant_act_i8_row_v81(const float *src_f32, uint32_t ng,
+                                     uint16_t *dst_u16, float *sx_out);
 int      q4_hmx_i8_selftest_vtcm(q4_vtcm_arena_t *vtcm, float *max_err_out, uint32_t *fmask_out);
 
 /* asm/hvx_elem_v81.S */
