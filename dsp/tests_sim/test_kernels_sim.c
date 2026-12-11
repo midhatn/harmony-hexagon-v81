@@ -1078,6 +1078,60 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C1/B1: 100% MPY-saturated TRELLIS32 FNT-i8 unpacked 4-token lockstep (m4) A/B & 0-ULP parity! */
+            {
+                extern void q4_hvx_dot_fnt_unpacked_tile_v81(const int8_t *, const int8_t *, const uint8_t *,
+                                                             const uint32_t *, float, float *);
+                extern void q4_hvx_dot_fnt_unpacked_tile_m4_v81(const int8_t *, const int8_t *, const uint8_t *,
+                                                                const uint32_t *const [4], const float [4], float *const [4]);
+                static int8_t   fnt_h0[8192] __attribute__((aligned(128)));
+                static int8_t   fnt_h1[8192] __attribute__((aligned(128)));
+                static uint8_t  fnt_sc[128]  __attribute__((aligned(128))); /* upper 64B = sc_ptr_64b */
+                static uint32_t fnt_xp[4][128] __attribute__((aligned(128)));
+                static float    fnt_y1[4][32]  __attribute__((aligned(128)));
+                static float    fnt_y4[4][32]  __attribute__((aligned(128)));
+                uint32_t rs = 0x39C10001u;
+                for (int i = 0; i < 8192; i++) {
+                    rs = rs * 1664525u + 1013904223u; fnt_h0[i] = (int8_t)(rs >> 24);
+                    rs = rs * 1664525u + 1013904223u; fnt_h1[i] = (int8_t)(rs >> 24);
+                }
+                uint16_t *sc16 = (uint16_t *)(fnt_sc + 64);
+                for (int i = 0; i < 32; i++) sc16[i] = (uint16_t)(0x3800u + (i * 19u)); /* 0.5..~1.0 fp16 */
+                sc16[5] = 0x0123u; /* FP16 subnormal to verify non-FTZ parity! */
+                for (int t = 0; t < 4; t++) {
+                    for (int i = 0; i < 128; i++) { rs = rs * 1664525u + 1013904223u; fnt_xp[t][i] = rs; }
+                    for (int i = 0; i < 32; i++) { fnt_y1[t][i] = fnt_y4[t][i] = 0.25f * (float)(t + 1) - 0.01f * (float)i; }
+                }
+                const float dx4[4] = { 0.013f, -0.021f, 0.017f, 0.009f };
+                const uint32_t *xp4[4] = { fnt_xp[0], fnt_xp[1], fnt_xp[2], fnt_xp[3] };
+                float *y4p[4] = { fnt_y4[0], fnt_y4[1], fnt_y4[2], fnt_y4[3] };
+                c0 = hexagon_sim_read_pcycles();
+                for (int t = 0; t < 4; t++) {
+                    q4_hvx_dot_fnt_unpacked_tile_v81(fnt_h0, fnt_h1, fnt_sc + 64, fnt_xp[t], dx4[t], fnt_y1[t]);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_4x1 = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_dot_fnt_unpacked_tile_m4_v81(fnt_h0, fnt_h1, fnt_sc + 64, xp4, dx4, y4p);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_m4 = c1 - c0;
+                int m4_diff = 0;
+                float m4_err = 0.0f;
+                for (int t = 0; t < 4; t++) {
+                    for (int i = 0; i < 32; i++) {
+                        if (memcmp(&fnt_y1[t][i], &fnt_y4[t][i], 4) != 0) m4_diff++;
+                        float e = fabsf(fnt_y1[t][i] - fnt_y4[t][i]);
+                        if (e > m4_err) m4_err = e;
+                    }
+                }
+                if (m4_diff != 0 || !(m4_err == 0.0f)) {
+                    printf("FAIL C1 fnt_unpacked_m4 bit_diffs=%d err=%.3e\n", m4_diff, (double)m4_err);
+                    fails++;
+                }
+                printf("[AB] C1 fnt_unpacked_4tok(32x512): 4x_1T_pipelined=%llu  m4_lockstep=%llu  speedup=%.2fx (bit_diffs=%d err=%.1e)\n",
+                       cyc_4x1, cyc_m4, (double)cyc_4x1 / (double)(cyc_m4 ? cyc_m4 : 1u), m4_diff, (double)m4_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

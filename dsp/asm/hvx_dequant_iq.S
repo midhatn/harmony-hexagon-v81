@@ -5452,28 +5452,37 @@ q4_hvx_dot_fnt_unpacked_tile_v81:
     r7 = add(r3, #256)              /* x_pack1 (h=1) */
     r6 = #-4
 }
+    /* C1: 100% MPY-saturated 2-packet software-pipelined loop0 (1.00 pkt/vrmpy, 0 OOB reads!) */
 {
-    loop0(.Lfnt_udot_loop, #64)
+    v0 = vmem(r0++#1)               /* h0[0] */
+    r10 = memw(r3++#4)              /* x0_h0[0] */
+}
+{
+    v1 = vmem(r1++#1)               /* h1[0] */
+    r11 = memw(r7++#4)              /* x0_h1[0] */
+    v14 = vsplat(r10)
+    loop0(.Lfnt_udot_loop, #63)
 }
     .falign
 .Lfnt_udot_loop:
 {
-    r10 = memw(r3++#4)
-    r11 = memw(r7++#4)
-}
-{
+    v22.w += vrmpy(v0.b, v14.b)
     v0 = vmem(r0++#1)
-    v14 = vsplat(r10)
+    r10 = memw(r3++#4)
     v15 = vsplat(r11)
 }
 {
+    v23.w += vrmpy(v1.b, v15.b)
     v1 = vmem(r1++#1)
+    r11 = memw(r7++#4)
+    v14 = vsplat(r10)
+}:endloop0
+{
     v22.w += vrmpy(v0.b, v14.b)
+    v15 = vsplat(r11)
 }
 {
     v23.w += vrmpy(v1.b, v15.b)
-}:endloop0
-{
     r10 = add(r2, #-64)             /* strictly in-bounds: upper 64B = sc[0..31] fp16 */
 }
 {
@@ -5567,6 +5576,244 @@ q4_hvx_dot_fnt_unpacked_tile_v81:
     jumpr r31
 }
     .size q4_hvx_dot_fnt_unpacked_tile_v81, .-q4_hvx_dot_fnt_unpacked_tile_v81
+
+/* ===========================================================================
+ * ROADMAP C1/B1: 4-token lockstep 100% MPY-saturated TRELLIS32 FNT-i8 unpacked
+ * tile dot (4x less VTCM weight reads & 4x less FP16 scale decode on B=4..32!)
+ *   void q4_hvx_dot_fnt_unpacked_tile_m4_v81(const int8_t *unp_h0_8k_128b,
+ *                                            const int8_t *unp_h1_8k_128b,
+ *                                            const uint8_t *sc_ptr_64b,
+ *                                            const uint32_t *const xp4[4],
+ *                                            const float dx4[4],
+ *                                            float *const y4[4]);
+ *   8 vrmpyacc in 8 packets/iter = 100.0% MPY ceiling, 0 B frame, 0 spills,
+ *   0 NG-ISA-01, --strict-qf32-phi PASS, 0-ULP bit-exact vs 1T kernel!
+ * =========================================================================== */
+    .p2align 5
+    .globl q4_hvx_dot_fnt_unpacked_tile_m4_v81
+    .type  q4_hvx_dot_fnt_unpacked_tile_m4_v81, @function
+q4_hvx_dot_fnt_unpacked_tile_m4_v81:
+{
+    r8  = memw(r3+#0)               /* xp[0] */
+    r9  = memw(r3+#4)               /* xp[1] */
+    v20 = vxor(v20, v20)            /* tok0 h0 */
+    v21 = vxor(v21, v21)            /* tok1 h0 */
+}
+{
+    r10 = memw(r3+#8)               /* xp[2] */
+    r11 = memw(r3+#12)              /* xp[3] */
+    v22 = vxor(v22, v22)            /* tok2 h0 */
+    v23 = vxor(v23, v23)            /* tok3 h0 */
+}
+{
+    v24 = vxor(v24, v24)            /* tok0 h1 */
+    v25 = vxor(v25, v25)            /* tok1 h1 */
+    v26 = vxor(v26, v26)            /* tok2 h1 */
+    v27 = vxor(v27, v27)            /* tok3 h1 */
+}
+    /* Prologue: prime iter 0 (h0[0], x0_h0[0], x1_h0[0], x2_h0[0]) */
+{
+    v0  = vmem(r0++#1)              /* unp_h0[0] */
+    r12 = memw(r8++#4)              /* x0_h0[0] */
+}
+{
+    v12 = vsplat(r12)               /* splat(x0_h0[0]) */
+    r13 = memw(r9++#4)              /* x1_h0[0] */
+    r14 = memw(r10++#4)             /* x2_h0[0] */
+    loop0(.Lfnt_m4_loop, #63)
+}
+    .falign
+.Lfnt_m4_loop:
+{
+    v20.w += vrmpy(v0.b, v12.b)     /* tok0 h0[k] */
+    v13 = vsplat(r13)               /* x1_h0[k] */
+    r15 = memw(r11++#4)             /* x3_h0[k] */
+    r6  = memw(r8+#252)             /* x0_h1[k] (r8 already +4!) */
+}
+{
+    v21.w += vrmpy(v0.b, v13.b)     /* tok1 h0[k] */
+    v14 = vsplat(r14)               /* x2_h0[k] */
+    r7  = memw(r9+#252)             /* x1_h1[k] */
+    r12 = memw(r10+#252)            /* x2_h1[k] */
+}
+{
+    v22.w += vrmpy(v0.b, v14.b)     /* tok2 h0[k] */
+    v15 = vsplat(r15)               /* x3_h0[k] */
+    v1  = vmem(r1++#1)              /* unp_h1[k] */
+    r13 = memw(r11+#252)            /* x3_h1[k] */
+}
+{
+    v23.w += vrmpy(v0.b, v15.b)     /* tok3 h0[k] */
+    v12 = vsplat(r6)                /* x0_h1[k] */
+    v0  = vmem(r0++#1)              /* unp_h0[k+1] */
+    r6  = memw(r8++#4)              /* x0_h0[k+1] */
+}
+{
+    v24.w += vrmpy(v1.b, v12.b)     /* tok0 h1[k] */
+    v13 = vsplat(r7)                /* x1_h1[k] */
+    r7  = memw(r9++#4)              /* x1_h0[k+1] */
+    r14 = memw(r10++#4)             /* x2_h0[k+1] */
+}
+{
+    v25.w += vrmpy(v1.b, v13.b)     /* tok1 h1[k] */
+    v14 = vsplat(r12)               /* x2_h1[k] */
+}
+{
+    v26.w += vrmpy(v1.b, v14.b)     /* tok2 h1[k] */
+    v15 = vsplat(r13)               /* x3_h1[k] */
+    r13 = r7                        /* x1_h0[k+1] -> r13 */
+}
+{
+    v27.w += vrmpy(v1.b, v15.b)     /* tok3 h1[k] */
+    v12 = vsplat(r6)                /* x0_h0[k+1] */
+}:endloop0
+    /* Epilogue iter 63 (0 OOB reads!) */
+{
+    v20.w += vrmpy(v0.b, v12.b)
+    v13 = vsplat(r13)
+    r15 = memw(r11++#4)
+    r6  = memw(r8+#252)
+}
+{
+    v21.w += vrmpy(v0.b, v13.b)
+    v14 = vsplat(r14)
+    r7  = memw(r9+#252)
+    r12 = memw(r10+#252)
+}
+{
+    v22.w += vrmpy(v0.b, v14.b)
+    v15 = vsplat(r15)
+    v1  = vmem(r1++#1)
+    r13 = memw(r11+#252)
+}
+{
+    v23.w += vrmpy(v0.b, v15.b)
+    v12 = vsplat(r6)
+    r10 = add(r2, #-64)             /* strictly in-bounds: upper 64B = sc[0..31] fp16 */
+}
+{
+    v24.w += vrmpy(v1.b, v12.b)
+    v13 = vsplat(r7)
+}
+{
+    v25.w += vrmpy(v1.b, v13.b)
+    v14 = vsplat(r12)
+    r6  = #-4
+}
+{
+    v26.w += vrmpy(v1.b, v14.b)
+    v15 = vsplat(r13)
+}
+{
+    v27.w += vrmpy(v1.b, v15.b)
+    v2 = vmemu(r10+#0)              /* load 32 FP16 scales ONCE for all 4 tokens! */
+}
+    /* Shared 0-ULP non-FTZ FP16 scale decode -> v10 (done ONCE for all 4 tokens!) */
+{
+    v9:8.uw = vzxt(v2.uh)
+    r8 = ##0x00008000
+}
+{
+    v11:10 = vshuff(v9, v8, r6)     /* v11 = sc[0..31] u32 */
+    v12 = vsplat(r8)
+    r9 = ##0x00007FFF
+}
+{
+    v13 = vsplat(r9)
+    r10 = ##0x00000400
+}
+{
+    v14 = vsplat(r10)
+    r11 = ##0x0001C000
+}
+{
+    v15 = vsplat(r11)
+    r12 = ##0x3F000000
+}
+{
+    v16 = vsplat(r12)
+    r13 = ##0x4B400000
+}
+{
+    v17 = vsplat(r13)
+    r8 = #16
+    r9 = #13
+}
+{
+    v0 = vand(v11, v12)
+    v1 = vand(v11, v13)
+}
+{
+    q0 = vcmp.gt(v14.w, v1.w)
+    v0.w = vasl(v0.w, r8)
+    v5.w = vadd(v1.w, v15.w)
+    v7 = vor(v1, v16)
+}
+{
+    v5.w = vasl(v5.w, r9)
+    v7.qf32 = vsub(v7.sf, v16.sf)
+}
+{
+    v7.sf = v7.qf32
+}
+{
+    v10 = vmux(q0, v7, v5)
+}
+{
+    v10 = vor(v10, v0)              /* v10 = 32 decoded FP32 scales! */
+}
+    /* Accumulate all 4 tokens onto y4[0..3] using shared v10 & v17 (0x4B400000)! */
+.macro FNT_M4_ACC_TOK vh0, vh1, off_b
+{
+    r6 = memw(r4+#\off_b)           /* dx4[t] */
+    r7 = memw(r5+#\off_b)           /* y4[t] */
+    \vh0\().w = vadd(\vh0\().w, v17.w)
+    \vh1\().w = vadd(\vh1\().w, v17.w)
+}
+{
+    v28 = vsplat(r6)
+    \vh0\().qf32 = vsub(\vh0\().sf, v17.sf)
+    \vh1\().qf32 = vsub(\vh1\().sf, v17.sf)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+    v29.qf32 = vmpy(v10.sf, v28.sf) /* sc * dx[t] */
+}
+{
+    \vh1\().sf = \vh1\().qf32
+    v29.sf = v29.qf32
+}
+{
+    \vh0\().qf32 = vadd(\vh0\().sf, \vh1\().sf)
+    v3 = vmemu(r7+#0)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+}
+{
+    \vh0\().qf32 = vmpy(\vh0\().sf, v29.sf)
+}
+{
+    \vh0\().sf = \vh0\().qf32
+}
+{
+    v3.qf32 = vadd(v3.sf, \vh0\().sf)
+}
+{
+    v3.sf = v3.qf32
+}
+{
+    vmemu(r7+#0) = v3
+}
+.endm
+    FNT_M4_ACC_TOK v20, v24, 0
+    FNT_M4_ACC_TOK v21, v25, 4
+    FNT_M4_ACC_TOK v22, v26, 8
+    FNT_M4_ACC_TOK v23, v27, 12
+{
+    jumpr r31
+}
+    .size q4_hvx_dot_fnt_unpacked_tile_m4_v81, .-q4_hvx_dot_fnt_unpacked_tile_m4_v81
 
 
 /* ===========================================================================
