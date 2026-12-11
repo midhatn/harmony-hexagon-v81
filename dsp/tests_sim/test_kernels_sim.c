@@ -1078,6 +1078,141 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* B5/C1: K=4 dual-dot multi-token GDN parity + A/B benchmark & quant_f32_to_f16_scaled */
+            {
+                static float k4_q[4][128]    __attribute__((aligned(128)));
+                static float k4_k[4][128]    __attribute__((aligned(128)));
+                static float k4_v[4][128]    __attribute__((aligned(128)));
+                static float k4_o_sep[4][128] __attribute__((aligned(128)));
+                static float k4_o_duo[4][128] __attribute__((aligned(128)));
+                static float k4_kv[128]      __attribute__((aligned(128)));
+                static float k4_del[128]     __attribute__((aligned(128)));
+                static float k4_S_sep[128 * 128] __attribute__((aligned(128)));
+                static float k4_S_duo[128 * 128] __attribute__((aligned(128)));
+                static const float k4_g[4] = { 0.87f, 0.91f, 0.83f, 0.94f };
+                static const float k4_b[4] = { 0.35f, 0.42f, 0.28f, 0.51f };
+                uint32_t gs = 0xB5C16D41u;
+                for (int i = 0; i < 128 * 128; i++) {
+                    gs = gs * 1664525u + 1013904223u;
+                    k4_S_sep[i] = k4_S_duo[i] = ((float)(int16_t)(gs >> 16)) * 0.00015f;
+                }
+                for (int t = 0; t < 4; t++) {
+                    for (int i = 0; i < 128; i++) {
+                        gs = gs * 1664525u + 1013904223u; k4_q[t][i] = ((float)(int16_t)(gs >> 16)) * 0.0001f;
+                        gs = gs * 1664525u + 1013904223u; k4_k[t][i] = ((float)(int16_t)(gs >> 16)) * 0.0001f;
+                        gs = gs * 1664525u + 1013904223u; k4_v[t][i] = ((float)(int16_t)(gs >> 16)) * 0.0002f;
+                    }
+                }
+                /* Separate K=4 (4x kv + 4x step) */
+                c0 = hexagon_sim_read_pcycles();
+                for (int t = 0; t < 4; t++) {
+                    q4_hvx_gdn_kv_f32_v81(k4_S_sep, k4_k[t], k4_kv);
+                    for (int c = 0; c < 128; c++) k4_del[c] = (k4_v[t][c] - k4_g[t] * k4_kv[c]) * k4_b[t];
+                    q4_hvx_gdn_state_step_f32_v81(k4_S_sep, k4_q[t], k4_k[t], k4_del, k4_g[t], k4_o_sep[t]);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_k4_sep = c1 - c0;
+
+                /* Fused dual-dot K=4 (1x kv + 3x dual_step + 1x step) */
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_gdn_kv_f32_v81(k4_S_duo, k4_k[0], k4_kv);
+                for (int t = 0; t < 4; t++) {
+                    for (int c = 0; c < 128; c++) k4_del[c] = (k4_v[t][c] - k4_g[t] * k4_kv[c]) * k4_b[t];
+                    if (t < 3) {
+                        q4_hvx_gdn_state_step_dual_f32_v81(k4_S_duo, k4_q[t], k4_k[t], k4_del,
+                                                           k4_g[t], k4_o_duo[t], k4_k[t + 1], k4_kv);
+                    } else {
+                        q4_hvx_gdn_state_step_f32_v81(k4_S_duo, k4_q[t], k4_k[t], k4_del, k4_g[t], k4_o_duo[t]);
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_k4_duo = c1 - c0;
+
+                float max_ds = 0.0f, max_do = 0.0f;
+                for (int i = 0; i < 128 * 128; i++) {
+                    float e = fabsf(k4_S_duo[i] - k4_S_sep[i]);
+                    if (e > max_ds) max_ds = e;
+                }
+                for (int t = 0; t < 4; t++) {
+                    for (int c = 0; c < 128; c++) {
+                        float e = fabsf(k4_o_duo[t][c] - k4_o_sep[t][c]);
+                        if (e > max_do) max_do = e;
+                    }
+                }
+                if (!(max_ds <= 1e-6f) || !(max_do <= 1e-6f)) {
+                    printf("FAIL B5/C1 gdn_k4_dual max_ds=%.3e max_do=%.3e\n", (double)max_ds, (double)max_do);
+                    fails++;
+                }
+
+                /* Also verify q==NULL dual-dot commit replay path vs separate commit */
+                for (int i = 0; i < 128 * 128; i++) k4_S_sep[i] = k4_S_duo[i];
+                for (int t = 0; t < 2; t++) {
+                    q4_hvx_gdn_kv_f32_v81(k4_S_sep, k4_k[t], k4_kv);
+                    for (int c = 0; c < 128; c++) k4_del[c] = (k4_v[t][c] - k4_g[t] * k4_kv[c]) * k4_b[t];
+                    q4_hvx_gdn_state_step_f32_v81(k4_S_sep, NULL, k4_k[t], k4_del, k4_g[t], NULL);
+                }
+                q4_hvx_gdn_kv_f32_v81(k4_S_duo, k4_k[0], k4_kv);
+                for (int c = 0; c < 128; c++) k4_del[c] = (k4_v[0][c] - k4_g[0] * k4_kv[c]) * k4_b[0];
+                q4_hvx_gdn_state_step_dual_f32_v81(k4_S_duo, NULL, k4_k[0], k4_del, k4_g[0], NULL, k4_k[1], k4_kv);
+                for (int c = 0; c < 128; c++) k4_del[c] = (k4_v[1][c] - k4_g[1] * k4_kv[c]) * k4_b[1];
+                q4_hvx_gdn_state_step_f32_v81(k4_S_duo, NULL, k4_k[1], k4_del, k4_g[1], NULL);
+                float max_cm = 0.0f;
+                for (int i = 0; i < 128 * 128; i++) {
+                    float e = fabsf(k4_S_duo[i] - k4_S_sep[i]);
+                    if (e > max_cm) max_cm = e;
+                }
+                if (!(max_cm <= 1e-6f)) {
+                    printf("FAIL B5/C1 gdn_commit_dual max_cm=%.3e\n", (double)max_cm);
+                    fails++;
+                }
+
+                /* B5: q4_hvx_quant_f32_to_f16_scaled_v81 parity & A/B benchmark (4096 floats + zeros) */
+                static float    qf_src[4096]     __attribute__((aligned(128)));
+                static uint16_t qf_dst_ref[4096] __attribute__((aligned(128)));
+                static uint16_t qf_dst_hvx[4096] __attribute__((aligned(128)));
+                for (int i = 0; i < 4096; i++) {
+                    gs = gs * 1664525u + 1013904223u;
+                    qf_src[i] = ((float)(int16_t)(gs >> 16)) * 0.0023f;
+                }
+                c0 = hexagon_sim_read_pcycles();
+                float qf_mx = 0.0f;
+                for (int i = 0; i < 4096; i++) { float a = fabsf(qf_src[i]); if (a > qf_mx) qf_mx = a; }
+                float qf_sc_ref = qf_mx * (1.0f / 16.0f);
+                float qf_inv = 16.0f / qf_mx;
+                for (int i = 0; i < 4096; i++) qf_dst_ref[i] = q4_f32_to_f16_bits(qf_src[i] * qf_inv);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qf_c = c1 - c0;
+
+                c0 = hexagon_sim_read_pcycles();
+                float qf_sc_hvx = q4_hvx_quant_f32_to_f16_scaled_v81(qf_src, qf_dst_hvx, 4096u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_qf_hvx = c1 - c0;
+
+                float max_qf_err = 0.0f;
+                for (int i = 0; i < 4096; i++) {
+                    float er = fabsf(q4_f16_to_f32_bits(qf_dst_hvx[i]) - q4_f16_to_f32_bits(qf_dst_ref[i]));
+                    if (er > max_qf_err) max_qf_err = er;
+                }
+                /* Zero-input edge check */
+                static float z_in[128] __attribute__((aligned(128)));
+                static uint16_t z_out[128] __attribute__((aligned(128)));
+                memset(z_in, 0, sizeof(z_in));
+                memset(z_out, 0x5A, sizeof(z_out));
+                float z_sc = q4_hvx_quant_f32_to_f16_scaled_v81(z_in, z_out, 128u);
+                int z_bad = (z_sc != 0.0f);
+                for (int i = 0; i < 128; i++) if (z_out[i] != 0u) z_bad = 1;
+                if (fabsf(qf_sc_hvx - qf_sc_ref) > 1e-6f || max_qf_err > 1e-2f || z_bad) {
+                    printf("FAIL B5 quant_f32_f16: sc_err=%.3e max_err=%.3e z_bad=%d\n",
+                           (double)fabsf(qf_sc_hvx - qf_sc_ref), (double)max_qf_err, z_bad);
+                    fails++;
+                }
+                printf("[AB] B5/C1 gdn_k4: sep=%llu dual=%llu (%.2fx, ds=%.1e do=%.1e cm=%.1e) | qf32_f16(4096): C=%llu HVX=%llu (%.2fx, err=%.1e)\n",
+                       cyc_k4_sep, cyc_k4_duo, (double)cyc_k4_sep / (double)(cyc_k4_duo ? cyc_k4_duo : 1u),
+                       (double)max_ds, (double)max_do, (double)max_cm,
+                       cyc_qf_c, cyc_qf_hvx, (double)cyc_qf_c / (double)(cyc_qf_hvx ? cyc_qf_hvx : 1u),
+                       (double)max_qf_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
