@@ -405,11 +405,17 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
                                 float scale, float *acc_8x256, float *m_max_8, float *l_sum_8) {
     float k_tmp[256] __attribute__((aligned(128)));
     float v_tmp[256] __attribute__((aligned(128)));
+    float ml_buf[64] __attribute__((aligned(128)));
     for (uint32_t j = 0u; j < 8u; j++) {
         m_max_8[j] = -FLT_MAX;
         l_sum_8[j] = 0.0f;
+        ml_buf[j]       = -FLT_MAX;
+        ml_buf[8u + j]  = 0.0f;
     }
     memset(acc_8x256, 0, 8u * 256u * sizeof(float));
+#ifdef __hexagon__
+    const int use_fused_gqa8 = ((((uintptr_t)q_kh8 | (uintptr_t)acc_8x256) & 127u) == 0u);
+#endif
 
     for (uint32_t m = m0; m < m1; m++) {
         uint32_t cell = sel_ids ? sel_ids[m] : m;
@@ -420,6 +426,12 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
         }
 #endif
         qsa_kv_load_head(ctx, slot, cell, kh, v_center, k_tmp, v_tmp);
+#ifdef __hexagon__
+        if (use_fused_gqa8) {
+            q4_hvx_qsa_gqa8_online_step_f32_v81(q_kh8, k_tmp, v_tmp, scale, ml_buf, acc_8x256);
+            continue;
+        }
+#endif
         for (uint32_t j = 0u; j < 8u; j++) {
             const float *qh = q_kh8 + (size_t)j * 256u;
             float dot = 0.0f;
@@ -455,6 +467,14 @@ static void qsa_gqa8_scan_slice(const q4_engine_ctx_t *ctx, uint32_t slot, uint3
             }
         }
     }
+#ifdef __hexagon__
+    if (use_fused_gqa8) {
+        for (uint32_t j = 0u; j < 8u; j++) {
+            m_max_8[j] = ml_buf[j];
+            l_sum_8[j] = ml_buf[8u + j];
+        }
+    }
+#endif
 }
 
 /* Split-K worker: 2 KV heads x nw_per_kh cell-chunks (all 8 HVX workers busy at K=1!).

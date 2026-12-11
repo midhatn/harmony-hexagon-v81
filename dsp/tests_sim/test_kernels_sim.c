@@ -1078,6 +1078,90 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Fused 8-head GQA online FlashAttention step A/B (64 KV cells + NaN/-FLT_MAX test!) */
+            {
+                extern void q4_hvx_qsa_gqa8_online_step_f32_v81(const float *, const float *, const float *,
+                                                                float, float *, float *);
+                static float gqa_q[8 * 256] __attribute__((aligned(128)));
+                static float gqa_k[64 * 256] __attribute__((aligned(128)));
+                static float gqa_v[64 * 256] __attribute__((aligned(128)));
+                static float gqa_acc_old[8 * 256] __attribute__((aligned(128)));
+                static float gqa_acc_new[8 * 256] __attribute__((aligned(128)));
+                static float gqa_ml[64] __attribute__((aligned(128)));
+                float m_old[8], l_old[8];
+                uint32_t gs = 0x45C31234u;
+                for (int i = 0; i < 8 * 256; i++) {
+                    gs = gs * 1664525u + 1013904223u;
+                    gqa_q[i] = ((float)(int16_t)(gs >> 16)) * 0.00012f;
+                }
+                for (int i = 0; i < 64 * 256; i++) {
+                    gs = gs * 1664525u + 1013904223u;
+                    gqa_k[i] = ((float)(int16_t)(gs >> 16)) * 0.00012f;
+                    gs = gs * 1664525u + 1013904223u;
+                    gqa_v[i] = ((float)(int16_t)(gs >> 16)) * 0.00010f;
+                }
+                /* Inject NaN in cell 17 to verify IEEE-exact NaN-skip parity! */
+                gqa_k[17 * 256 + 5] = NAN;
+                const float neg_flt_max = -3.4028234663852886e+38f;
+                for (int j = 0; j < 8; j++) { m_old[j] = neg_flt_max; l_old[j] = 0.0f; gqa_ml[j] = neg_flt_max; gqa_ml[8 + j] = 0.0f; }
+                memset(gqa_acc_old, 0, sizeof(gqa_acc_old));
+                memset(gqa_acc_new, 0, sizeof(gqa_acc_new));
+                const float gqa_sc = 0.0625f;
+                /* Prior path: 8x q4_hvx_dot_f32_f32_v81 + 8x expf + 8x axpy/scale_axpy */
+                c0 = hexagon_sim_read_pcycles();
+                for (int m = 0; m < 64; m++) {
+                    const float *km = gqa_k + m * 256;
+                    const float *vm = gqa_v + m * 256;
+                    for (int j = 0; j < 8; j++) {
+                        float dot = q4_hvx_dot_f32_f32_v81(gqa_q + j * 256, km, 256u);
+                        float s = dot * gqa_sc;
+                        if (isnan(s)) continue;
+                        float *ac = gqa_acc_old + j * 256;
+                        float mm = m_old[j];
+                        if (s > mm) {
+                            float ep = (mm == neg_flt_max) ? 0.0f : expf(mm - s);
+                            l_old[j] = l_old[j] * ep + 1.0f;
+                            q4_hvx_vec_scale_axpy_f32_v81(ac, vm, ep, 1.0f, 256u);
+                            m_old[j] = s;
+                        } else if (mm != neg_flt_max) {
+                            float p = expf(s - mm);
+                            l_old[j] += p;
+                            q4_hvx_vec_axpy_f32_v81(ac, vm, p, 256u);
+                        }
+                    }
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gqa_old = c1 - c0;
+                /* New fused path */
+                c0 = hexagon_sim_read_pcycles();
+                for (int m = 0; m < 64; m++) {
+                    q4_hvx_qsa_gqa8_online_step_f32_v81(gqa_q, gqa_k + m * 256, gqa_v + m * 256,
+                                                        gqa_sc, gqa_ml, gqa_acc_new);
+                }
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_gqa_new = c1 - c0;
+                float gqa_err = 0.0f, gqa_ml_err = 0.0f;
+                for (int j = 0; j < 8; j++) {
+                    float em = fabsf(gqa_ml[j] - m_old[j]);
+                    float el = fabsf(gqa_ml[8 + j] - l_old[j]);
+                    if (em > gqa_ml_err) gqa_ml_err = em;
+                    if (el > gqa_ml_err) gqa_ml_err = el;
+                    for (int d = 0; d < 256; d++) {
+                        float o_old = gqa_acc_old[j * 256 + d] / l_old[j];
+                        float o_new = gqa_acc_new[j * 256 + d] / gqa_ml[8 + j];
+                        float e = fabsf(o_new - o_old);
+                        if (e > gqa_err) gqa_err = e;
+                    }
+                }
+                if (!(gqa_err < 1e-5f) || !(gqa_ml_err < 1e-4f)) {
+                    printf("FAIL C3 QSA GQA8 fused step err=%.3e ml_err=%.3e\n", (double)gqa_err, (double)gqa_ml_err);
+                    fails++;
+                }
+                printf("[AB] C3 QSA GQA8 online(64 cells,8h,d256): old=%llu new=%llu (%.2fx, out_err=%.2e, ml_err=%.2e)\n",
+                       cyc_gqa_old, cyc_gqa_new, (double)cyc_gqa_old / (double)(cyc_gqa_new ? cyc_gqa_new : 1u),
+                       (double)gqa_err, (double)gqa_ml_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
