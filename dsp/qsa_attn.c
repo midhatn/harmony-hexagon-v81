@@ -37,7 +37,7 @@ static inline int qsa_norm_p1(const q4_engine_ctx_t *ctx, const q4_tensor_view_t
             (ctx->rm_hdr && (ctx->rm_hdr->flags & Q4_MODEL_FLAG_NORM_PLUS_ONE))) ? 1 : 0;
 }
 
-static inline int32_t qsa_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+static inline __attribute__((unused)) int32_t qsa_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
@@ -94,6 +94,10 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         int8_t   *kd = (int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL);
         int8_t   *vd = (int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL); /* [0..7]=K, [8..15]=V */
+#ifdef __hexagon__
+        q4_hvx_kv_quant_i8_g64_512_v81(k_512, kd, sd);
+        q4_hvx_kv_quant_i8_g64_512_v81(v_512, vd, sd + 8u);
+#else
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
             for (uint32_t i = 0u; i < 64u; i++) {
@@ -115,6 +119,7 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
                 vd[g * 64u + i] = (int8_t)qsa_clamp_i32((int32_t)lrintf(v_512[g * 64u + i] * iv), -127, 127);
             }
         }
+#endif
     } else if (st->kv_format == Q4_KV_FMT_K8V4_G64) {
         /* 1M-context K8V4_G64: K=INT8 g=64 (group 0 = RoPE[0..63] isolated!),
          * V=INT4 g=64 mid-riser (2q-15)*(s/2) centered by optional kv_v_center[512]. */
@@ -122,6 +127,10 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         int8_t   *kd = (int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL);
         uint8_t  *vd = (uint8_t  *)(uintptr_t)(vb + tok_idx * 256ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
+#ifdef __hexagon__
+        q4_hvx_kv_quant_i8_g64_512_v81(k_512, kd, sd);
+        q4_hvx_kv_quant_v4_g64_512_v81(v_512, v_center, vd, sd + 8u);
+#else
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
             for (uint32_t i = 0u; i < 64u; i++) {
@@ -153,6 +162,7 @@ static int qsa_kv_store(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
                 vd[g * 32u + i] = (uint8_t)(q0 | (q1 << 4));
             }
         }
+#endif
     } else {
         return Q4_ERR_UNSUPPORTED_QT;
     }
