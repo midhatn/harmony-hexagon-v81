@@ -1539,7 +1539,29 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                     q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp,          kf, unp_h0, q4_fnt_bmask_64);
                     q4_hvx_unpack_trellis32_fnti8_half_s8_v81(tp + half_b, kf, unp_h1, q4_fnt_bmask_64);
                     const uint8_t *scp = tp + sc_off;
-                    for (uint32_t t = 0u; t < j->batch_k; t++) {
+                    uint32_t t = 0u;
+                    for (; t + 4u <= j->batch_k; t += 4u) {
+                        const uint32_t *xp4[4] = {
+                            xp_all + (size_t)(t + 0u) * (size_t)ng512 * 128u + (size_t)g * 128u,
+                            xp_all + (size_t)(t + 1u) * (size_t)ng512 * 128u + (size_t)g * 128u,
+                            xp_all + (size_t)(t + 2u) * (size_t)ng512 * 128u + (size_t)g * 128u,
+                            xp_all + (size_t)(t + 3u) * (size_t)ng512 * 128u + (size_t)g * 128u
+                        };
+                        const float dx4[4] = {
+                            xd_all[(size_t)(t + 0u) * (size_t)ng512 + g] * inv_sh,
+                            xd_all[(size_t)(t + 1u) * (size_t)ng512 + g] * inv_sh,
+                            xd_all[(size_t)(t + 2u) * (size_t)ng512 + g] * inv_sh,
+                            xd_all[(size_t)(t + 3u) * (size_t)ng512 + g] * inv_sh
+                        };
+                        float *y4[4] = {
+                            j->Y + (size_t)(t + 0u) * j->y_stride + r_off,
+                            j->Y + (size_t)(t + 1u) * j->y_stride + r_off,
+                            j->Y + (size_t)(t + 2u) * j->y_stride + r_off,
+                            j->Y + (size_t)(t + 3u) * j->y_stride + r_off
+                        };
+                        q4_hvx_dot_fnt_unpacked_tile_m4_v81(unp_h0, unp_h1, scp, xp4, dx4, y4);
+                    }
+                    for (; t < j->batch_k; t++) {
                         const uint32_t *xpt = xp_all + (size_t)t * (size_t)ng512 * 128u;
                         const float    *xdt = xd_all + (size_t)t * (size_t)ng512;
                         q4_hvx_dot_fnt_unpacked_tile_v81(

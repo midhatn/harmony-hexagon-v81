@@ -711,7 +711,14 @@ void     q4_hvx_dot_fnt_unpacked_tile_v81(const int8_t *unp_h0_8k_128b,
                                           const int8_t *unp_h1_8k_128b,
                                           const uint8_t *sc_ptr_64b,
                                           const uint32_t *x_pack_128,
-                                          float dx_inv_sh, float *out_32f_acc);
+                                          float dx_inv_sh,
+                                          float *out_32f_acc);
+void     q4_hvx_dot_fnt_unpacked_tile_m4_v81(const int8_t *unp_h0_8k_128b,
+                                             const int8_t *unp_h1_8k_128b,
+                                             const uint8_t *sc_ptr_64b,
+                                             const uint32_t *const xp4[4],
+                                             const float dx4[4],
+                                             float *const y4[4]);
 void     q4_hvx_gemv_t32_q8_k512_32rows_v81(const int8_t *tile_q0_128b,
                                             const uint16_t *tile_sr0_128b,
                                             const int8_t *xq_512_128b,
