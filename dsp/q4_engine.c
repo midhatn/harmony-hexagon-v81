@@ -691,15 +691,20 @@ void q4_hc_write(float *R, const float *block_out, const float *inj, uint32_t ba
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *bo = block_out + (size_t)t * Q4_HIDDEN_SIZE;
         const float *ij = inj + (size_t)t * Q4_HC_STREAMS;
+        float *rt = R + (size_t)t * 8192u;
+#ifdef __hexagon__
+        if ((((uintptr_t)rt | (uintptr_t)bo) & 127u) == 0u) {
+            float g0 = 2.0f * q4_sigmoid_f32(ij[0] * 0.25f);
+            float g1 = 2.0f * q4_sigmoid_f32(ij[1] * 0.25f);
+            float g2 = 2.0f * q4_sigmoid_f32(ij[2] * 0.25f);
+            float g3 = 2.0f * q4_sigmoid_f32(ij[3] * 0.25f);
+            q4_hvx_hc_write4_f32_v81(rt, bo, g0, g1, g2, g3, Q4_HIDDEN_SIZE);
+            continue;
+        }
+#endif
         for (uint32_t c = 0u; c < Q4_HC_STREAMS; c++) {
             float g = 2.0f * q4_sigmoid_f32(ij[c] * 0.25f);
-            float *rc = R + (size_t)t * 8192u + (size_t)c * Q4_HIDDEN_SIZE;
-#ifdef __hexagon__
-            if (((uintptr_t)rc & 127u) == 0u && ((uintptr_t)bo & 127u) == 0u) {
-                q4_hvx_vec_axpy_f32_v81(rc, bo, g, Q4_HIDDEN_SIZE);
-                continue;
-            }
-#endif
+            float *rc = rt + (size_t)c * Q4_HIDDEN_SIZE;
             for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; d++) {
                 rc[d] += bo[d] * g;
             }

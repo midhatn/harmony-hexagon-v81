@@ -1078,6 +1078,31 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C3: Single-pass 4-stream HC writeback A/B vs 4x q4_hvx_vec_axpy_f32_v81 */
+            {
+                extern void q4_hvx_hc_write4_f32_v81(float *, const float *, float, float, float, float, uint32_t);
+                static float w4_rr[4 * 2048] __attribute__((aligned(128)));
+                static float w4_rh[4 * 2048] __attribute__((aligned(128)));
+                static float w4_bo[2048]     __attribute__((aligned(128)));
+                uint32_t ws = 0xC3C50101u;
+                for (int i = 0; i < 4 * 2048; i++) { ws = ws * 1664525u + 1013904223u; w4_rr[i] = w4_rh[i] = ((float)(int16_t)(ws >> 16)) * 0.0002f; }
+                for (int i = 0; i < 2048; i++)     { ws = ws * 1664525u + 1013904223u; w4_bo[i] = ((float)(int16_t)(ws >> 16)) * 0.0003f; }
+                const float g[4] = { 0.73f, 1.21f, 0.44f, 1.65f };
+                c0 = hexagon_sim_read_pcycles();
+                for (int s = 0; s < 4; s++) q4_hvx_vec_axpy_f32_v81(w4_rr + s * 2048, w4_bo, g[s], 2048u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w4_old = c1 - c0;
+                c0 = hexagon_sim_read_pcycles();
+                q4_hvx_hc_write4_f32_v81(w4_rh, w4_bo, g[0], g[1], g[2], g[3], 2048u);
+                c1 = hexagon_sim_read_pcycles();
+                unsigned long long cyc_w4_new = c1 - c0;
+                float w4_err = 0.0f;
+                for (int i = 0; i < 4 * 2048; i++) { float e = fabsf(w4_rh[i] - w4_rr[i]); if (e > w4_err) w4_err = e; }
+                if (!(w4_err < 1e-6f)) { printf("FAIL C3 hc_write4 err=%.3e\n", (double)w4_err); fails++; }
+                printf("[AB] C3 hc_write4(4x2048): old_4x_axpy=%llu new_write4=%llu (%.2fx, err=%.1e)\n",
+                       cyc_w4_old, cyc_w4_new, (double)cyc_w4_old / (double)(cyc_w4_new ? cyc_w4_new : 1u), (double)w4_err);
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */
