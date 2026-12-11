@@ -1078,6 +1078,68 @@ done_col: ;
             }
             printf("[AB] gdn_head(128x128):  C_f32=%llu  HVX_v81=%llu  speedup=%.2fx (max_s=%.2e max_o=%.2e)\n",
                    cyc_c, cyc_s, (double)cyc_c / (double)(cyc_s ? cyc_s : 1), (double)max_s, (double)max_o);
+
+            /* C1: Zero-vextract 4-row lockstep TILE32 W2_G64 & W3_G64 (K=2048 & K=4096) A/B */
+            {
+                extern void q4_hvx_dot_t32_w2_2048_4rows_v81(const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                extern void q4_hvx_dot_t32_w3_2048_4rows_v81(const uint8_t *, const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                extern void q4_hvx_unpack_tile32_w2_u8_v81(uint8_t *, const uint8_t *);
+                extern void q4_hvx_unpack_tile32_w3_u8_v81(uint8_t *, const uint8_t *, const uint8_t *, uint32_t);
+                extern void q4_hvx_dot_u8_g64_pairs_v81(const uint8_t *, const int8_t *, uint32_t, int32_t *);
+                static uint8_t lo4_4k[4 * 1024] __attribute__((aligned(128))); /* 4 rows x K=4096 */
+                static uint8_t hi2_4k[2 * 1024] __attribute__((aligned(128))); /* 2 pairs x K=4096 */
+                static int8_t  xq_4k[4096]      __attribute__((aligned(128)));
+                static uint8_t scr4[512]        __attribute__((aligned(128)));
+                static int32_t d4_r[4 * 64]     __attribute__((aligned(128)));
+                static int32_t d4_h[4 * 64]     __attribute__((aligned(128)));
+                uint32_t rs = 0x71D4E359u;
+                for (int i = 0; i < 4 * 1024; i++) { rs = rs * 1664525u + 1013904223u; lo4_4k[i] = (uint8_t)(rs >> 24); }
+                for (int i = 0; i < 2 * 1024; i++) { rs = rs * 1664525u + 1013904223u; hi2_4k[i] = (uint8_t)(rs >> 24); }
+                for (int i = 0; i < 4096; i++)     { rs = rs * 1664525u + 1013904223u; xq_4k[i]  = (int8_t)((int)(rs >> 24) - 128); }
+                /* Test BOTH K=2048 (nb2k=1) and K=4096 (nb2k=2) for W2 and W3! */
+                int w2_4r_mism = 0, w3_4r_mism = 0;
+                unsigned long long cyc_w2r = 0, cyc_w2h = 0, cyc_w3r = 0, cyc_w3h = 0;
+                for (uint32_t nb = 1u; nb <= 2u; nb++) {
+                    const uint32_t K = nb * 2048u, ng = nb * 32u, rstr = nb * 512u;
+                    c0 = hexagon_sim_read_pcycles();
+                    for (uint32_t i = 0u; i < 4u; i++) {
+                        for (uint32_t c = 0u; c < K; c += 512u) {
+                            q4_hvx_unpack_tile32_w2_u8_v81(scr4, lo4_4k + i * rstr + (c >> 2));
+                            q4_hvx_dot_u8_g64_pairs_v81(scr4, xq_4k + c, 4u, d4_r + i * ng + (c >> 6));
+                        }
+                    }
+                    c1 = hexagon_sim_read_pcycles();
+                    if (nb == 1u) cyc_w2r = c1 - c0;
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_dot_t32_w2_2048_4rows_v81(lo4_4k, xq_4k, nb, d4_h);
+                    c1 = hexagon_sim_read_pcycles();
+                    if (nb == 1u) cyc_w2h = c1 - c0;
+                    for (uint32_t i = 0u; i < 4u * ng; i++) if (d4_h[i] != d4_r[i]) w2_4r_mism++;
+
+                    c0 = hexagon_sim_read_pcycles();
+                    for (uint32_t i = 0u; i < 4u; i++) {
+                        for (uint32_t c = 0u; c < K; c += 512u) {
+                            q4_hvx_unpack_tile32_w3_u8_v81(scr4, lo4_4k + i * rstr + (c >> 2),
+                                                           hi2_4k + (i >> 1) * rstr + (c >> 2), i & 1u);
+                            q4_hvx_dot_u8_g64_pairs_v81(scr4, xq_4k + c, 4u, d4_r + i * ng + (c >> 6));
+                        }
+                    }
+                    c1 = hexagon_sim_read_pcycles();
+                    if (nb == 1u) cyc_w3r = c1 - c0;
+                    c0 = hexagon_sim_read_pcycles();
+                    q4_hvx_dot_t32_w3_2048_4rows_v81(lo4_4k, hi2_4k, xq_4k, nb, d4_h);
+                    c1 = hexagon_sim_read_pcycles();
+                    if (nb == 1u) cyc_w3h = c1 - c0;
+                    for (uint32_t i = 0u; i < 4u * ng; i++) if (d4_h[i] != d4_r[i]) w3_4r_mism++;
+                }
+                if (w2_4r_mism || w3_4r_mism) {
+                    printf("FAIL C1 4rows w2=%d w3=%d\n", w2_4r_mism, w3_4r_mism);
+                    fails++;
+                }
+                printf("[AB] C1 4rows(K2048): t32_w2=%llu->%llu (%.2fx, 0-diff) | t32_w3=%llu->%llu (%.2fx, 0-diff)\n",
+                       cyc_w2r, cyc_w2h, (double)cyc_w2r / (double)(cyc_w2h ? cyc_w2h : 1u),
+                       cyc_w3r, cyc_w3h, (double)cyc_w3r / (double)(cyc_w3h ? cyc_w3h : 1u));
+            }
         }
 
         /* Arm 3b_opt: Verify zero-vextract 4-row vdeal-pyramid Q8_G64 + 4-row non-FTZ scale-dot! */

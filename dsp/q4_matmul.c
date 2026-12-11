@@ -1594,24 +1594,21 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                                   j->scale_exp_bias >= 0 && K >= 2048u && K <= 12288u &&
                                   (K & 2047u) == 0u && ((uintptr_t)j->Xd & 127u) == 0u &&
                                   (j->qtype == Q4_QT_HVX_Q8_G64 ||
-                                   ((j->qtype == Q4_QT_HVX_W4_G64 || j->qtype == Q4_QT_HVX_W6_G64) &&
-                                    ((uintptr_t)j->Xsum & 127u) == 0u) ||
-                                   (j->qtype == Q4_QT_HVX_W3_G64 && K == 2048u &&
+                                   ((j->qtype == Q4_QT_HVX_W4_G64 || j->qtype == Q4_QT_HVX_W6_G64 ||
+                                     j->qtype == Q4_QT_HVX_W3_G64 || j->qtype == Q4_QT_HVX_W2_G64) &&
                                     ((uintptr_t)j->Xsum & 127u) == 0u)));
         const float inv_sh_4 = q4_exp2_neg(j->scale_exp_bias);
         const size_t tbytes_4 = (can_4r_2k || can_4r_small) ? q4_tile32_bytes(j->qtype, K) : 0u;
         const uint32_t nb2k = K >> 11;
         /* Arm 9: Keep scalar-read dots4 in L1D-cached stack for can_4r_small (0 VTCM scalar stalls!);
-         * HVX-read 2K path keeps zero-latency per-worker VTCM scratch. */
+         * HVX-read 2K path keeps zero-latency per-worker VTCM scratch (all formats zero-scratch!). */
         int32_t dots4_l1[64] __attribute__((aligned(128)));
         const size_t need_d4 = (can_4r_small) ? 256u : ((size_t)nb2k * 512u);
         int32_t *dots4 = can_4r_small
                        ? dots4_l1
-                       : ((vscr && j->qtype != Q4_QT_HVX_W3_G64 && need_d4 <= vtcm->pinned_stride)
+                       : ((vscr && need_d4 <= vtcm->pinned_stride)
                           ? (int32_t *)vscr
-                          : ((vscr && j->qtype == Q4_QT_HVX_W3_G64 && 512u + need_d4 <= vtcm->pinned_stride)
-                             ? (int32_t *)(vscr + 512u)
-                             : (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u)));
+                          : (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u));
 
         for (uint32_t r = r0; r < r1; ) {
             const uint32_t gr = j->row_start + r;
@@ -1764,18 +1761,33 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
                                                                  xdt, 63, ng, j->scale_exp_bias);
                             }
                         }
-                    } else { /* Q4_QT_HVX_W3_G64 K=2048: reuse 4-row batched non-FTZ scale-dot! */
-                        const uint16_t *sr0 = (const uint16_t *)(tile + (size_t)12u * 2048u + (size_t)tr * 64u);
-                        for (uint32_t i = 0u; i < 4u; i++) {
-                            uint32_t ri = tr + i;
-                            const uint8_t *lor = tile + (size_t)ri * 512u;
-                            const uint8_t *hir = tile + (size_t)8u * 2048u + (size_t)(ri >> 1) * 512u;
-                            for (uint32_t c = 0u; c < 2048u; c += 512u) {
-                                q4_hvx_unpack_tile32_w3_u8_v81(scr, lor + (c >> 2), hir + (c >> 2), ri & 1u);
-                                q4_hvx_dot_u8_g64_pairs_v81(scr, xqt + c, 4u, dots4 + i * 32u + (c >> 6));
+                    } else if (j->qtype == Q4_QT_HVX_W3_G64) {
+                        const uint8_t *lo0 = tile + (size_t)tr * (K >> 2);
+                        const uint8_t *hi0 = tile + (size_t)8u * K + (size_t)(tr >> 1) * (K >> 2);
+                        const uint16_t *sr0 = (const uint16_t *)(tile + (size_t)12u * K + (size_t)tr * ng * 2u);
+                        q4_hvx_dot_t32_w3_2048_4rows_v81(lo0, hi0, xqt, nb2k, dots4);
+                        if (nb2k == 1u) {
+                            q4_hvx_scale_dot_g64_k2048_4rows_v81(dots4, xst, sr0, xdt, 7, out4);
+                        } else {
+                            for (uint32_t i = 0u; i < 4u; i++) {
+                                out4[i] = q4_combine_t32_g64_row(dots4 + (size_t)i * ng, xst,
+                                                                 (const uint8_t *)(sr0 + (size_t)i * ng),
+                                                                 xdt, 7, ng, j->scale_exp_bias);
                             }
                         }
-                        q4_hvx_scale_dot_g64_k2048_4rows_v81(dots4, xst, sr0, xdt, 7, out4);
+                    } else { /* Q4_QT_HVX_W2_G64: zero-vextract 4-row lockstep! */
+                        const uint8_t *qr0 = tile + (size_t)tr * (K >> 2);
+                        const uint16_t *sr0 = (const uint16_t *)(tile + (size_t)8u * K + (size_t)tr * ng * 2u);
+                        q4_hvx_dot_t32_w2_2048_4rows_v81(qr0, xqt, nb2k, dots4);
+                        if (nb2k == 1u) {
+                            q4_hvx_scale_dot_g64_k2048_4rows_v81(dots4, xst, sr0, xdt, 3, out4);
+                        } else {
+                            for (uint32_t i = 0u; i < 4u; i++) {
+                                out4[i] = q4_combine_t32_g64_row(dots4 + (size_t)i * ng, xst,
+                                                                 (const uint8_t *)(sr0 + (size_t)i * ng),
+                                                                 xdt, 3, ng, j->scale_exp_bias);
+                            }
+                        }
                     }
                     float *yt = j->Y + (size_t)t * j->y_stride + r;
                     if (j->accumulate) {
