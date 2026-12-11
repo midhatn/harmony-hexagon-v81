@@ -686,9 +686,14 @@ void     q4_hvx_dot_t32_w4_2048_4rows_v81(const uint8_t *qr0_128b, uint32_t row_
                                           int32_t *out_4x_ng_128b);
 void     q4_hvx_dot_t32_w4_k256_4rows_v81(const uint8_t *qr0_128b, uint32_t row_stride_bytes,
                                           const int8_t *xq_128b, int32_t *out_32i32_128b);
-void     q4_hvx_dot_t32_w6_2048_4rows_v81(const uint8_t *l4_0_128b, const uint8_t *h2_0_128b,
+void     q4_hvx_dot_t32_w6_2048_4rows_v81(const uint8_t *l4_0, const uint8_t *h2_0,
                                           const int8_t *xq_128b, uint32_t n_blocks_2048,
-                                          int32_t *out_4x_ng_128b);
+                                          int32_t *out_4x_ng);
+void     q4_hvx_dot_t32_w2_2048_4rows_v81(const uint8_t *qr0_128b, const int8_t *xq_128b,
+                                          uint32_t n_blocks_2048, int32_t *out_4x_ng);
+void     q4_hvx_dot_t32_w3_2048_4rows_v81(const uint8_t *lo0_128b, const uint8_t *hi_pair0_128b,
+                                          const int8_t *xq_128b, uint32_t n_blocks_2048,
+                                          int32_t *out_4x_ng);
 void     q4_hvx_scale_dot_g64_k2048_4rows_v81(const int32_t *dots_4x32_128b,
                                               const int32_t *xsum_32_128b,
                                               const uint16_t *sr0_256b_128b,

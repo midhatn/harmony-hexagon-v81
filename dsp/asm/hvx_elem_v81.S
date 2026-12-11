@@ -23,22 +23,17 @@ q4_hvx_sum_sq_f32_v81:
 }
 {
     v4 = vmem(r0++#1)
-    r2 = add(r2, #-1)
+    p0 = cmp.gtu(r2, #1)
+    if (!p0.new) jump:nt .Lssq_1vec
 }
 {
-    p0 = cmp.gtu(r2, #0)
-    if (!p0.new) jump:nt .Lssq_tail
+    p0 = cmp.gtu(r2, #2)
+    r2 = add(r2, #-2)
+    if (!p0.new) jump:nt .Lssq_2vec
 }
 {
     v5.qf32 = vmpy(v4.sf, v4.sf)
     v4 = vmem(r0++#1)
-    r2 = add(r2, #-1)
-}
-{
-    p0 = cmp.gtu(r2, #0)
-    if (!p0.new) jump:nt .Lssq_tail2
-}
-{
     loop0(.Lssq_loop, r2)
 }
     .falign
@@ -48,21 +43,47 @@ q4_hvx_sum_sq_f32_v81:
     v5.qf32 = vmpy(v4.sf, v4.sf)
     v4 = vmem(r0++#1)
 }:endloop0
-.Lssq_tail2:
 {
     v0.qf32 = vadd(v0.qf32, v5.qf32)
 }
-.Lssq_tail:
 {
     v5.qf32 = vmpy(v4.sf, v4.sf)
 }
 {
     v0.qf32 = vadd(v0.qf32, v5.qf32)
-    r6 = #64
 }
-    /* NG-ISA-11: convert qf32 -> sf BEFORE horizontal vror tree (avoids 0x400000e9 -> 0x76800001!). */
 {
     v0.sf = v0.qf32
+    jump .Lssq_reduce
+}
+    .falign
+.Lssq_2vec:
+{
+    v5.qf32 = vmpy(v4.sf, v4.sf)
+    v4 = vmem(r0++#1)
+}
+{
+    v0.qf32 = vmpy(v4.sf, v4.sf)
+}
+{
+    v0.qf32 = vadd(v0.qf32, v5.qf32)
+}
+{
+    v0.sf = v0.qf32
+    jump .Lssq_reduce
+}
+    .falign
+.Lssq_1vec:
+{
+    v0.qf32 = vmpy(v4.sf, v4.sf)
+}
+{
+    v0.sf = v0.qf32
+}
+.Lssq_reduce:
+    /* NG-ISA-11: convert qf32 -> sf BEFORE horizontal vror tree (avoids 0x400000e9 -> 0x76800001!). */
+{
+    r6 = #64
 }
 {
     v1 = vror(v0, r6)
