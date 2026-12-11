@@ -206,7 +206,17 @@ static __attribute__((noinline)) int moe_fitq_prepare_gu_cache(moe_fnt_xcache_t 
                      (!hsg || memcmp(fxc->fq_signs, ws->insign0, 256u) == 0));
     if (!hit) {
         for (uint32_t t = 0u; t < batch_k; ++t) {
-            memcpy(ws->xrot, x_in + (size_t)t * dim, dim * sizeof(float));
+            const float *xt = x_in + (size_t)t * dim;
+#ifdef __hexagon__
+            if (hg->rot_in == 512u && (dim & 511u) == 0u &&
+                (((uintptr_t)xt | (uintptr_t)ws->xrot | (uintptr_t)(fxc->fq_x + (size_t)t * dim)) & 127u) == 0u) {
+                q4_hvx_fwht512_quant_i8_sum_v81(xt, hsg ? ws->insign0 : NULL, dim >> 9, ws->xrot,
+                                                fxc->fq_x + (size_t)t * dim,
+                                                &fxc->fq_sc[t], &fxc->fq_sum[t]);
+                continue;
+            }
+#endif
+            memcpy(ws->xrot, xt, dim * sizeof(float));
             if (hg->rot_in == 512u) {
                 q4_hvx_fwht512_presign_f32_v81(ws->xrot, hsg ? ws->insign0 : NULL, dim >> 9);
             } else if (hg->rot_in == 128u) {
@@ -367,26 +377,75 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
                           dim, inter, x_sub, nt, step_flags, u_buf, inter);
     }
 
-    const uint32_t n_act = nt * inter;
+    /* ROADMAP C2: 100% register-resident fused SwiGLU + FWHT-512 + quant_i8_sum
+     * directly onto ws->xq for 512-wide FITQ down_proj (eliminates g_buf/u_buf/xrot
+     * intermediate memory bounce across all 8 routed experts x 40 layers!). */
+    int did_fused_fitq_dn = 0;
 #ifdef __hexagon__
-    if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
-        ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
-        q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
-    } else
-#endif
-    for (uint32_t i = 0u; i < n_act; i++) {
-        g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
-    }
-
-    if (is_fitq) {
+    if (is_fitq && !use_ref && inter == 512u && nt > 0u && nt <= 4u &&
+        fxc && fxc->is_fitq && fxc->fq_ws &&
+        (((uintptr_t)g_buf | (uintptr_t)u_buf) & 127u) == 0u) {
         const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
-        q4_fitq_scratch_t *ws = (fxc && fxc->is_fitq) ? fxc->fq_ws : NULL;
-        (void)q4_fitq_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap,
-                                      dim, inter, g_buf, NULL, NULL, NULL, nt, use_ref, ws, y_buf);
-    } else {
-        q4_linear_raw_f32(ctx, ed->down_qtype, lm_d, tflags, fwht_dn, ed->fwht_seed,
-                          ed->scale_exp_bias, ebase + ed->down_off, ed->down_plane_off,
-                          inter, dim, g_buf, nt, step_flags, y_buf, dim);
+        if (d_cap >= 128u) {
+            q4_fitq_scratch_t *ws = fxc->fq_ws;
+            const uint8_t *dn_base = ebase + ed->down_off;
+            q4_fitq_copy_128b(ws->hdr0, dn_base, 128u);
+            const q4_fitq_mat_hdr_t *hd = (const q4_fitq_mat_hdr_t *)ws->hdr0;
+            if (hd->magic == Q4_FITQ_MAT_MAGIC &&
+                hd->rot_in == 512u && hd->n_rows == dim && hd->n_cols == inter) {
+                const uint8_t *dn_insign = NULL;
+                int ok_sgn = 1;
+                if (hd->flags & Q4_FITQ_FLAG_IN_SIGNS) {
+                    if (hd->insign_off >= 128u && hd->insign_off + 64u <= d_cap) {
+                        q4_fitq_copy_128b(ws->insign0, dn_base + hd->insign_off, 64u);
+                        dn_insign = ws->insign0;
+                    } else {
+                        ok_sgn = 0;
+                    }
+                }
+                if (ok_sgn) {
+                    float dn_sc[4];
+                    int32_t dn_sum[4];
+                    for (uint32_t t = 0u; t < nt; ++t) {
+                        q4_hvx_swiglu_fwht512_quant_i8_sum_v81(
+                            g_buf + (size_t)t * 512u,
+                            u_buf + (size_t)t * 512u,
+                            dn_insign,
+                            ws->xq + (size_t)t * 512u,
+                            &dn_sc[t], &dn_sum[t]);
+                    }
+                    (void)q4_fitq_mat_forward_f32(ctx->sess, dn_base, d_cap,
+                                                  dim, inter, NULL, ws->xq, dn_sc, dn_sum,
+                                                  nt, use_ref, ws, y_buf);
+                    did_fused_fitq_dn = 1;
+                }
+            }
+        }
+    }
+#endif
+
+    if (!did_fused_fitq_dn) {
+        const uint32_t n_act = nt * inter;
+#ifdef __hexagon__
+        if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_act & 31u) == 0u &&
+            ((uintptr_t)g_buf & 127u) == 0u && ((uintptr_t)u_buf & 127u) == 0u) {
+            q4_hvx_silu_mul_f32_inplace(g_buf, u_buf, n_act);
+        } else
+#endif
+        for (uint32_t i = 0u; i < n_act; i++) {
+            g_buf[i] = moe_silu(g_buf[i]) * u_buf[i];
+        }
+
+        if (is_fitq) {
+            const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
+            q4_fitq_scratch_t *ws = (fxc && fxc->is_fitq) ? fxc->fq_ws : NULL;
+            (void)q4_fitq_mat_forward_f32(ctx->sess, ebase + ed->down_off, d_cap,
+                                          dim, inter, g_buf, NULL, NULL, NULL, nt, use_ref, ws, y_buf);
+        } else {
+            q4_linear_raw_f32(ctx, ed->down_qtype, lm_d, tflags, fwht_dn, ed->fwht_seed,
+                              ed->scale_exp_bias, ebase + ed->down_off, ed->down_plane_off,
+                              inter, dim, g_buf, nt, step_flags, y_buf, dim);
+        }
     }
 
     for (uint32_t i = 0u; i < nt; i++) {

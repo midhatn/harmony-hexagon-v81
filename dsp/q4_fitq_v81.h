@@ -106,6 +106,25 @@ void q4_hvx_quant_vec_i8_sum(const float *x,
                              float *scale_out,
                              int32_t *sum_a_out);
 
+/* C2/C3 bare-metal fused pre-sign + FWHT-512 + int8 quant + sum_a (no memcpy,
+ * no 1/sqrt(512) multiply, no separate amax pass; n_blocks==1 is 100% in-register). */
+void q4_hvx_fwht512_quant_i8_sum_v81(const float *x_in,
+                                     const uint8_t *in_sign_bits,
+                                     uint32_t n_blocks,
+                                     float *xrot_tmp,
+                                     int8_t *q_out,
+                                     float *scale_out,
+                                     int32_t *sum_a_out);
+
+/* ROADMAP C2: 100% register-resident (v0..v15) fused SiLU(gate)*up*pre_sign ->
+ * 9-stage vdeal FWHT-512 -> int8 quant + sum_a for 512-wide FITQ down_proj. */
+void q4_hvx_swiglu_fwht512_quant_i8_sum_v81(const float *gate_512,
+                                            const float *up_512,
+                                            const uint8_t *in_sign_bits_64,
+                                            int8_t *q_out_512,
+                                            float *scale_out,
+                                            int32_t *sum_a_out);
+
 /* 128B-aligned heap workspace for FITQ forward (keeps all caller stack frames < 1 KiB
  * on the FastRPC ring thread and keeps all VTCM-copied headers/tables 128B-aligned). */
 typedef struct __attribute__((aligned(128))) q4_fitq_scratch_s {
