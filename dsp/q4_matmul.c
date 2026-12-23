@@ -9480,7 +9480,7 @@ static void q4_fitq_hmx_build_bias_w8a8_host(uint32_t *bias_512b, const int32_t 
         if (p < 0)  p = 0;
         if (p > 15) p = 15;
         uint32_t half_r = (1u << p) >> 1;
-        uint32_t ib = (32768u << p) + half_r - (uint32_t)(sum_w_32[c] << 7);
+        uint32_t ib = (32768u << p) + half_r - ((uint32_t)sum_w_32[c] << 7);
         bias_512b[0u  + c] = (uint32_t)(16 - p) << 10;
         bias_512b[32u + c] = ib;
         bias_512b[64u + c] = (uint32_t)(24 - p) << 10;
