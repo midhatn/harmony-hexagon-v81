@@ -4315,8 +4315,8 @@ static void test_v301_security_codec_and_robustness_fixes(void) {
                     q4_img_header_t lh;
                     memcpy(&lh, buf, sizeof(lh));
                     lh.flags &= ~Q4_IMG_FLAG_HDR_AUTH_SHA256;
-                    q4_img_sha256(buf + lh.tensor_table_off, (size_t)(lh.total_file_bytes - lh.tensor_table_off),
-                                  lh.payload_sha256);
+                    q4_img_sha256_buf(buf + lh.tensor_table_off, (size_t)(lh.total_file_bytes - lh.tensor_table_off),
+                                      lh.payload_sha256);
                     memcpy(buf, &lh, sizeof(lh));
                     fseek(fp, 0L, SEEK_SET);
                     (void)fwrite(buf, 1u, (size_t)fsz, fp);
