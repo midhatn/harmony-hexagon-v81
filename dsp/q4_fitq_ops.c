@@ -136,8 +136,9 @@ void q4_fitq_copy_128b(void *dst, const void *src, uint32_t n_bytes) {
 
 void q4_fitq_copy_section_safe(void *dst, const uint8_t *base,
                                uint32_t off, uint32_t n_bytes, uint32_t cap) {
-    const uint32_t padded = (n_bytes + 127u) & ~127u;
-    if ((uint64_t)off + (uint64_t)padded <= (uint64_t)cap) {
+    if (!dst || !base || n_bytes == 0u || off > cap || n_bytes > cap - off) return;
+    const uint64_t padded64 = ((uint64_t)n_bytes + 127ULL) & ~127ULL;
+    if ((uint64_t)off + padded64 <= (uint64_t)cap) {
         q4_fitq_copy_128b(dst, base + off, n_bytes);
     } else {
         memcpy(dst, base + off, n_bytes);
@@ -302,6 +303,7 @@ void q4_hvx_fwht128_postsign_f32_v81(float *x, const uint8_t *out_sign_bits, uin
 
 void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
                              float *scale_out, int32_t *sum_a_out) {
+    if (!x || !q_out || !scale_out || !sum_a_out) return;
 #ifdef __hexagon__
     if (K > 0u && (K & 127u) == 0u && (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
         q4_hvx_quant_vec_i8_sum_asm_v81(x, K, q_out, scale_out, sum_a_out);
@@ -310,10 +312,12 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
 #endif
     float amax = 0.0f;
     for (uint32_t i = 0u; i < K; ++i) {
-        float a = fabsf(x[i]);
+        const float xi = x[i];
+        if (!isfinite(xi)) continue;
+        float a = fabsf(xi);
         if (a > amax) amax = a;
     }
-    if (!(amax > 0.0f)) {
+    if (!(amax > 0.0f) || !isfinite(amax)) {
         memset(q_out, 0, K);
         *scale_out = 0.0f;
         *sum_a_out = 0;
@@ -323,10 +327,14 @@ void q4_hvx_quant_vec_i8_sum(const float *x, uint32_t K, int8_t *q_out,
     const float inv = 127.0f / amax;
     int32_t sum = 0;
     for (uint32_t i = 0u; i < K; ++i) {
-        float s = x[i] * inv;
+        const float xi = x[i];
+        float s = isfinite(xi) ? (xi * inv) : 0.0f;
+        if (!isfinite(s)) s = 0.0f;
         if (s > 127.0f) s = 127.0f;
         if (s < -127.0f) s = -127.0f;
         int32_t q = (int32_t)nearbyintf(s);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
         q_out[i] = (int8_t)q;
         sum += q;
     }
@@ -345,6 +353,14 @@ int q4_fitq_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
     if (hdr->n_rows == 0u || (hdr->n_rows & 511u) != 0u ||
         hdr->n_cols == 0u || (hdr->n_cols & 15u) != 0u) return Q4_ERR_INVALID_ARG;
     if ((exp_rows && hdr->n_rows != exp_rows) || (exp_cols && hdr->n_cols != exp_cols)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->rot_in > 1u &&
+        ((hdr->rot_in & (hdr->rot_in - 1u)) != 0u || (hdr->n_cols % hdr->rot_in) != 0u)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (hdr->rot_out > 1u &&
+        ((hdr->rot_out & (hdr->rot_out - 1u)) != 0u || (hdr->n_rows % hdr->rot_out) != 0u)) {
         return Q4_ERR_INVALID_ARG;
     }
     const uint64_t r_bands = hdr->n_rows >> 9;
@@ -590,6 +606,11 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
                             uint32_t nt, int use_ref,
                             q4_fitq_scratch_t *scratch, float *y_out) {
     if (!mat_base || mat_max_bytes < 128u || nt == 0u || !y_out) return Q4_ERR_INVALID_ARG;
+    if (preq_x) {
+        if (!preq_scale || !preq_sum) return Q4_ERR_INVALID_ARG;
+    } else {
+        if (!x_f32) return Q4_ERR_INVALID_ARG;
+    }
     q4_fitq_scratch_t *sc_heap = NULL;
     if (!scratch) {
         sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
@@ -813,7 +834,9 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
                                 uint32_t nt, int use_ref,
                                 q4_fitq_scratch_t *scratch,
                                 float *g_out, float *u_out) {
-    if (!gate_base || !up_base || nt == 0u || !x_q || !g_out || !u_out) return Q4_ERR_INVALID_ARG;
+    if (!gate_base || !up_base || nt == 0u || !x_q || !x_scale || !x_sum || !g_out || !u_out) {
+        return Q4_ERR_INVALID_ARG;
+    }
     q4_fitq_scratch_t *sc_heap = NULL;
     if (!scratch) {
         sc_heap = (q4_fitq_scratch_t *)fitq_alloc128(sizeof(q4_fitq_scratch_t));
