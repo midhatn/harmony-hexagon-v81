@@ -58,8 +58,12 @@ void q4_visual_cache_make_key(const void *payload,
     const char *vp        = q4v_path ? q4v_path : "";
     const size_t vp_len   = strlen(vp);
 
-    uint32_t meta[6] = {
-        src_w, src_h, min_px, max_px, flags, (uint32_t)(payload_len & 0xFFFFFFFFu)
+    const uint64_t plen64 = (uint64_t)payload_len;
+    const uint64_t vplen64 = (uint64_t)vp_len;
+    uint32_t meta[9] = {
+        src_w, src_h, min_px, max_px, flags,
+        (uint32_t)(plen64 & 0xFFFFFFFFULL), (uint32_t)(plen64 >> 32),
+        (uint32_t)(vplen64 & 0xFFFFFFFFULL), (uint32_t)(vplen64 >> 32)
     };
 
     q4_sha256_ctx_t sctx;
@@ -75,7 +79,7 @@ void q4_visual_cache_make_key(const void *payload,
     if (payload && payload_len > 0u) h = fnv1a_update(h, payload, payload_len);
 
     out_key->fnv1a         = h;
-    out_key->payload_bytes = (uint32_t)(payload_len > UINT32_MAX ? UINT32_MAX : payload_len);
+    out_key->payload_bytes = plen64;
     out_key->src_w         = src_w;
     out_key->src_h         = src_h;
     out_key->min_pixels    = min_px;
@@ -119,7 +123,11 @@ static void node_free(vis_cache_node_t *n) {
 
 static size_t emb_payload_bytes(const q4_vis_emb_t *e) {
     if (!e || !e->data || e->n_tokens == 0u || e->out_dim == 0u) return 0u;
-    return (size_t)e->n_tokens * (size_t)e->out_dim * sizeof(float);
+    const size_t nt = (size_t)e->n_tokens;
+    const size_t od = (size_t)e->out_dim;
+    const size_t max_elems = SIZE_MAX / sizeof(float);
+    if (nt > max_elems || od > max_elems / nt) return 0u;
+    return nt * od * sizeof(float);
 }
 
 static int emb_clone(const q4_vis_emb_t *src, q4_vis_emb_t *dst, bool mark_cached) {

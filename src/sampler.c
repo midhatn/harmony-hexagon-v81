@@ -213,7 +213,8 @@ static size_t dedup_recent(const int32_t *recent, size_t n_recent,
         start = n_recent - (size_t)rep_window;
     }
     size_t n = 0;
-    for (size_t i = start; i < n_recent; i++) {
+    /* Iterate newest-to-oldest so the cap always retains the most recent unique tokens */
+    for (size_t i = n_recent; i-- > start; ) {
         int32_t id = recent[i];
         if (id < 0 || (size_t)id >= vocab) continue;
         bool dup = false;

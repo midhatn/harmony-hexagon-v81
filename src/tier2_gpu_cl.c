@@ -1,4 +1,6 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
+ *
  * tier2_gpu_cl.c - Dynamic Adreno 840v2 OpenCL Tier-2 MoE backend ("Hyper Triple Offload")
  *
  * Implements optional `--tier2-mode trio` (#196):
@@ -2026,6 +2028,9 @@ static void gpu_quant_q8_g64(const float *x, uint32_t K, float inv_sh,
         int32_t s = 0;
         for (uint32_t i = 0; i < 64u; i++) {
             float v = xg[i] * inv;
+            if (!isfinite(v)) v = 0.0f;
+            if (v >  127.0f) v =  127.0f;
+            if (v < -127.0f) v = -127.0f;
             int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
             if (qi > 127) qi = 127;
             if (qi < -127) qi = -127;
@@ -3108,9 +3113,12 @@ static void gpu_fitq_quant_i8_sum(const float *x, uint32_t K,
     int32_t sum = 0;
     for (uint32_t i = 0u; i < K; i++) {
         float s = x[i] * inv;
+        if (!isfinite(s)) s = 0.0f;
         if (s > 127.0f) s = 127.0f;
         if (s < -127.0f) s = -127.0f;
         int32_t q = (int32_t)nearbyintf(s);
+        if (q >  127) q =  127;
+        if (q < -127) q = -127;
         q_out[i] = (int8_t)q;
         sum += q;
     }
@@ -3989,8 +3997,15 @@ static int qcl_submit_async_impl(void *impl,
     }
     if (g->has_inflight) return -1;
 
+    /* #129: Validate every job has a non-NULL desc and homogeneous layout_mode before dispatch. */
+    const uint8_t first_layout = jobs[0].desc ? jobs[0].desc->layout_mode : 0xFFu;
+    for (uint32_t ji = 0u; ji < n_jobs; ji++) {
+        if (!jobs[ji].desc) return -1;
+        if (jobs[ji].desc->layout_mode != first_layout) return -1;
+    }
+
     /* Wave-10 V5: Zero-dup FITQ_TILE32 (t2/t2p5/t3/t4) path supports K=1..64 via cw[] */
-    if (jobs[0].desc && jobs[0].desc->layout_mode == Q4_LAYOUT_HVX_FITQ32) {
+    if (first_layout == Q4_LAYOUT_HVX_FITQ32) {
         return gpu_submit_fitq_async(g, x_in, weights_in, batch_k, jobs, n_jobs);
     }
     if (batch_k > 32u) return -1;
@@ -4234,6 +4249,9 @@ static int qcl_submit_async_impl(void *impl,
     return 0;
 
 fail:
+    /* #129: Drain any already-enqueued non-blocking EnqueueWriteBuffer DMA reads from host
+     * staging buffers (g->h_*) before returning so callers cannot mutate/free them mid-DMA. */
+    if (g->Finish && g->queue) (void)g->Finish(g->queue);
     atomic_fetch_add_explicit(&g->stat_fallbacks, 1ULL, memory_order_relaxed);
     return -1;
 }
