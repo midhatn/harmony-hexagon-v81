@@ -158,7 +158,7 @@ static int asr_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, q
     const char *end = p + len;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
 
-    char tmp[512];
+    char tmp[512] = {0};
     if (p < end && *p == '[') {
         /* JSON array: ["tok0", "tok1", ...] */
         p++;

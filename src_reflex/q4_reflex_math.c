@@ -240,6 +240,10 @@ void q4_rf_sha256_update(q4_rf_sha256_ctx_t *ctx, const void *data, size_t len) 
 
 void q4_rf_sha256_final(q4_rf_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     if (!ctx || !out_digest) return;
+    if (ctx->buf_len >= 64u) {
+        memset(out_digest, 0, 32u);
+        return;
+    }
     const uint64_t bit_len = ctx->total_bytes * 8ULL;
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56u) {

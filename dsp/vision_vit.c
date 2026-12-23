@@ -436,6 +436,7 @@ typedef struct {
 
 static void vis_rope_precomp_worker(void *arg, uint32_t wid, uint32_t nw) {
     const vis_rope_precomp_job_t *j = (const vis_rope_precomp_job_t *)arg;
+    if (nw == 0u || j->quarter == 0u) return;
     for (uint32_t ts = wid; ts < j->N_sp; ts += nw) {
         float *cr = j->rope_c + (size_t)ts * j->half;
         float *sr = j->rope_s + (size_t)ts * j->half;

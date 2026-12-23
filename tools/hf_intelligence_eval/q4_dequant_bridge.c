@@ -186,13 +186,13 @@ static int dequant_fitq32_impl(
         const uint32_t lane = rg & 31u;
         const uint32_t *bt  = tiles_base + (size_t)band * n_kt * nw * 32u;
 
-        float sc[16];
+        float sc[16] = {0};
         for (uint32_t r = 0u; r < n_r; ++r) {
             const float sr = q4_f16_to_f32_bits(bridge_rd_u16(srow_base + (size_t)(row0 + r) * 2u));
             sc[r] = hdr.unit_f32 * sr * (1.0f / 256.0f);
         }
 
-        uint8_t tile_u8[256];
+        uint8_t tile_u8[256] = {0};
         for (uint32_t kt = 0u; kt < n_kt; ++kt) {
             fitq_decode_tile32_lane(bt + (size_t)kt * nw * 32u, lane, code_id, tile_u8, NULL);
             const uint32_t col0 = kt << 4;

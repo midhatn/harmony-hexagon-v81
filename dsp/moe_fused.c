@@ -278,10 +278,10 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
         const int8_t *fxq = NULL;
         const float *fsc = NULL;
         const int32_t *fsum = NULL;
-        if (moe_fitq_prepare_gu_cache(fxc, x_in, bk, dim,
-                                      ebase + ed->gate_off, g_cap,
-                                      ebase + ed->up_off, u_cap,
-                                      &fxq, &fsc, &fsum, grp)) {
+        if (fxc && moe_fitq_prepare_gu_cache(fxc, x_in, bk, dim,
+                                             ebase + ed->gate_off, g_cap,
+                                             ebase + ed->up_off, u_cap,
+                                             &fxq, &fsc, &fsum, grp)) {
             (void)q4_fitq_gate_up_forward_f32(ctx->sess,
                                               ebase + ed->gate_off, g_cap,
                                               ebase + ed->up_off, u_cap,
@@ -1177,12 +1177,14 @@ static void moe_fitq_hmx_unpack_crot_host(const uint32_t *tiles_slice,
     const size_t   kt_u32 = (size_t)nw_tile * 32u;
     memset(sum_w_512, 0, 512u * sizeof(int32_t));
     memset(l2_w_512, 0, 512u * sizeof(uint32_t));
-    uint8_t tile_u8[256];
+    uint8_t tile_u8[256] = {0};
     for (uint32_t kt = 0u; kt < kt_cnt; ++kt) {
         const uint32_t *tk = tiles_slice + (size_t)kt * kt_u32;
         const uint32_t c0  = (kt0 + kt) << 4;
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
-            fitq_decode_tile32_lane(tk, lane, (fitq_code_id_t)code_id, tile_u8, NULL);
+            if (fitq_decode_tile32_lane(tk, lane, (fitq_code_id_t)code_id, tile_u8, NULL) != 0) {
+                for (uint32_t zi = 0u; zi < 256u; ++zi) tile_u8[zi] = 0u;
+            }
             for (uint32_t tr = 0u; tr < 16u; ++tr) {
                 int8_t *dst = wgt_base + ((size_t)tr * 32u + lane) * k_cols + c0;
                 int32_t sw = 0;

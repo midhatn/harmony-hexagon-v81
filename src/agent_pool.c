@@ -276,17 +276,19 @@ static void sanitize_agent_id(const char *src, char dst[Q4_AGENT_ID_MAX], uint32
         snprintf(dst, Q4_AGENT_ID_MAX, "u-%016llx", (unsigned long long)agent_id_fnv1a(src));
         return;
     }
+    dst[j] = '\0';
     if (truncated || stripped_any) {
         uint64_t h = agent_id_fnv1a(src);
         /* Leave room for "-XXXXXXXX" (9 bytes) + NUL and avoid splitting a UTF-8 codepoint */
         size_t keep = (j > (Q4_AGENT_ID_MAX - 10u)) ? (Q4_AGENT_ID_MAX - 10u) : j;
-        while (keep > 0u && (((unsigned char)dst[keep] & 0xC0u) == 0x80u)) {
-            keep--;
+        if (keep < j) {
+            while (keep > 0u && (((unsigned char)dst[keep] & 0xC0u) == 0x80u)) {
+                keep--;
+            }
         }
         snprintf(dst + keep, Q4_AGENT_ID_MAX - keep, "-%08x", (uint32_t)(h ^ (h >> 32)));
         return;
     }
-    dst[j] = '\0';
 }
 
 uint32_t q4_agent_pool_select_hot_budget(double mem_total_mb,
@@ -1700,8 +1702,12 @@ static size_t append_fmt(char *out, size_t cap, size_t pos, const char *s, bool 
 
 static void json_escape_id(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0u) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
     size_t j = 0u;
-    for (const unsigned char *p = (const unsigned char *)(src ? src : ""); *p && j + 1u < cap; p++) {
+    for (const unsigned char *p = (const unsigned char *)src; *p && j + 1u < cap; p++) {
         unsigned char c = *p;
         if (c == '"' || c == '\\') {
             if (j + 2u >= cap) break;

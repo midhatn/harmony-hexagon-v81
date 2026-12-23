@@ -2218,7 +2218,7 @@ static int ensure_fitq_scratch(q4_tier2_gpu_cl_t *g, uint32_t need_strips,
     g->h_fdn_raw       = (qcl_fitq_down_task_t *)malloc((size_t)cs * sizeof(qcl_fitq_down_task_t));
     g->h_fdn_bkt       = (uint8_t *)malloc((size_t)cs);
     g->h_fxht          = (int32_t *)malloc((size_t)Q4_GPU_FITQ_XHT_SIZE * sizeof(int32_t));
-    g->h_fxkeys        = (fxslot_key_t *)malloc((size_t)cx * sizeof(fxslot_key_t));
+    g->h_fxkeys        = (fxslot_key_t *)calloc((size_t)cx, sizeof(fxslot_key_t));
     g->h_fyout         = (float *)malloc((size_t)Q4_MAX_BATCH_K * Q4_GPU_DIM * sizeof(float));
     g->h_fitq_pair_tok = (uint16_t *)malloc((size_t)cp * sizeof(uint16_t));
     if (!g->h_fmeta || !g->h_fgu_raw || !g->h_fgu_bkt ||
@@ -3160,6 +3160,9 @@ static uint32_t gpu_fitq_alloc_xslot_o1(int32_t *xht,
             qdesc[n].rot_in     = rot_in;
             return n;
         }
+        if ((uint32_t)cur >= *io_nxs || (uint32_t)cur >= max_xs) {
+            return UINT32_MAX;
+        }
         const fxslot_key_t *k = &keys[(uint32_t)cur];
         if (k->tok == tok && k->rot_in == rot_in &&
             k->has_signs == has_signs &&
@@ -3786,7 +3789,7 @@ static void gpu_fitq_host_t2_ksplit_ref(const uint32_t *band_tiles, uint32_t n_k
             const uint32_t *tk = band_tiles + (size_t)(kt0 + kt) * 512u;
             const int8_t   *ak = a_s8 + (size_t)(kt0 + kt) * 16u;
             for (uint32_t lid = 0u; lid < 32u; lid++) {
-                (void)fitq_decode_tile32_lane(tk, lid, FITQ_CODE_T2, u8, s8);
+                if (fitq_decode_tile32_lane(tk, lid, FITQ_CODE_T2, u8, s8) != 0) continue;
                 for (uint32_t r = 0u; r < 16u; r++) {
                     int32_t s = 0;
                     for (uint32_t c = 0u; c < 16u; c++) {
@@ -3832,7 +3835,7 @@ static void gpu_fitq_host_band_ref(const uint32_t *band_tiles, uint32_t n_ktiles
         const uint32_t *tk = band_tiles + (size_t)kt * nw * 32u;
         const int8_t   *ak = a_s8 + (size_t)kt * 16u;
         for (uint32_t lane = 0u; lane < 32u; lane++) {
-            (void)fitq_decode_tile32_lane(tk, lane, (int)code_id, u8, s8);
+            if (fitq_decode_tile32_lane(tk, lane, (int)code_id, u8, s8) != 0) continue;
             for (uint32_t r = 0u; r < 16u; r++) {
                 int32_t s = 0;
                 for (uint32_t c = 0u; c < 16u; c++) {

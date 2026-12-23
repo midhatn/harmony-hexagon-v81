@@ -1171,6 +1171,9 @@ static int pc_state_clone(const q4_prefix_state_t *src, q4_prefix_state_t *dst) 
 }
 
 static void ram_free_slot_locked(q4_prefix_cache_t *pc, uint32_t idx, bool count_evict) {
+    if (pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        pc->n_ram_entries = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
+    }
     if (idx >= pc->n_ram_entries) return;
     pc_ram_entry_t *re = &pc->ram[idx];
     free(re->tokens);
@@ -1404,6 +1407,9 @@ void q4_prefix_cache_set_ram_slots(q4_prefix_cache_t *pc, uint32_t max_ram_slots
         max_ram_slots = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
     }
     pthread_mutex_lock(&pc->mu);
+    if (pc->n_ram_entries > Q4_PREFIX_CACHE_MAX_RAM_SLOTS) {
+        pc->n_ram_entries = Q4_PREFIX_CACHE_MAX_RAM_SLOTS;
+    }
     pc->ram_max_slots = max_ram_slots;
     while (pc->n_ram_entries > pc->ram_max_slots && pc->n_ram_entries > 0u) {
         uint32_t vic = ram_pick_victim_locked(pc, (uint8_t)Q4_PC_ANCHOR_EXACT);

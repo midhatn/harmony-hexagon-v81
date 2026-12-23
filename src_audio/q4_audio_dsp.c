@@ -466,11 +466,13 @@ int q4_aud_fft_c2c(float *re, float *im, uint32_t n, bool inverse) {
     }
 
     /* General N: Exact Bluestein Chirp-Z Transform via M = next_pow2(2*N - 1) */
+    if (n == 0u || n > (1u << 27)) return Q4_AUD_ERR_ARG;
     uint32_t m = 1u;
     while (m < 2u * n - 1u) {
         if (m > (1u << 28)) return Q4_AUD_ERR_ARG;
         m <<= 1;
     }
+    if (m < n || m < 2u * n - 1u) return Q4_AUD_ERR_ARG;
     double *cr = (double *)malloc((size_t)n * sizeof(double));
     double *ci = (double *)malloc((size_t)n * sizeof(double));
     double *ar = (double *)calloc((size_t)m, sizeof(double));
@@ -1370,10 +1372,10 @@ static float *build_mel_filterbank(uint32_t sample_rate,
                                    double f_max,
                                    bool slaney_scale,
                                    bool slaney_norm) {
-    if (sample_rate == 0u || n_fft < 2u || n_mels == 0u || !(f_max > f_min)) return NULL;
+    if (sample_rate == 0u || n_fft < 2u || n_mels == 0u || n_mels > 4096u || !(f_max > f_min)) return NULL;
     const uint32_t n_bins = n_fft / 2u + 1u;
     float *fb = (float *)calloc((size_t)n_mels * n_bins, sizeof(float));
-    double *pts = (double *)malloc((size_t)(n_mels + 2u) * sizeof(double));
+    double *pts = (double *)calloc((size_t)n_mels + 2u, sizeof(double));
     if (!fb || !pts) { free(fb); free(pts); return NULL; }
 
     const double mel_min = slaney_scale ? hz_to_mel_slaney(f_min) : hz_to_mel_htk(f_min);

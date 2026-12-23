@@ -516,11 +516,18 @@ static inline uint8_t png_paeth(int a, int b, int c) {
     return (uint8_t)c;
 }
 
+static inline size_t png_row_bytes(uint32_t pw, uint32_t ch, uint8_t bit_depth) {
+    if (bit_depth >= 8u) return (size_t)pw * (size_t)ch * (size_t)(bit_depth / 8u);
+    uint32_t ppb = 8u / (uint32_t)bit_depth;
+    return ((size_t)pw + (size_t)ppb - 1u) / (size_t)ppb;
+}
+
 static bool png_unfilter_pass(uint8_t *raw, size_t raw_len, uint32_t pw, uint32_t ph,
                               uint32_t bpp_bytes, size_t row_bytes, size_t *consumed) {
     if (pw == 0u || ph == 0u) return true;
+    if (row_bytes == 0u || row_bytes < (size_t)bpp_bytes) return false;
     size_t need = (size_t)ph * (1u + row_bytes);
-    if (*consumed + need > raw_len) return false;
+    if (need > raw_len || *consumed > raw_len - need) return false;
     uint8_t *base = raw + *consumed;
     uint8_t *prev = NULL;
     for (uint32_t y = 0; y < ph; y++) {
@@ -564,84 +571,105 @@ static inline uint8_t png_blend_white(uint8_t c, uint8_t a) {
     return (uint8_t)(((uint32_t)c * (uint32_t)a + 255u * (255u - (uint32_t)a) + 127u) / 255u);
 }
 
-static void png_put_pixel(uint8_t *dst_rgb, const uint8_t *row, uint32_t px,
+static void png_put_pixel(uint8_t *dst_rgb, const uint8_t *row, size_t row_bytes, uint32_t px,
                           uint8_t ctype, uint8_t bit_depth,
                           const uint8_t pal[256][3], uint32_t pal_n,
                           bool have_trns, const uint8_t trns_pal[256],
                           uint16_t trns_gray, uint16_t trns_r, uint16_t trns_g, uint16_t trns_b) {
     uint8_t r = 0, g = 0, b = 0;
+    const size_t pxs = (size_t)px;
     if (bit_depth == 8u) {
         if (ctype == 0u) {
-            uint8_t gv = row[px];
-            r = g = b = (have_trns && gv == (uint8_t)trns_gray) ? 255u : gv;
+            if (pxs < row_bytes) {
+                uint8_t gv = row[pxs];
+                r = g = b = (have_trns && gv == (uint8_t)trns_gray) ? 255u : gv;
+            }
         } else if (ctype == 2u) {
-            r = row[3u*px]; g = row[3u*px+1u]; b = row[3u*px+2u];
-            if (have_trns && r == (uint8_t)trns_r && g == (uint8_t)trns_g && b == (uint8_t)trns_b) {
-                r = g = b = 255u;
+            if (pxs * 3u + 2u < row_bytes) {
+                r = row[3u*pxs]; g = row[3u*pxs+1u]; b = row[3u*pxs+2u];
+                if (have_trns && r == (uint8_t)trns_r && g == (uint8_t)trns_g && b == (uint8_t)trns_b) {
+                    r = g = b = 255u;
+                }
             }
         } else if (ctype == 3u) {
-            uint8_t idx = row[px];
-            if (idx < pal_n) {
-                uint8_t a = have_trns ? trns_pal[idx] : 255u;
-                r = png_blend_white(pal[idx][0], a);
-                g = png_blend_white(pal[idx][1], a);
-                b = png_blend_white(pal[idx][2], a);
+            if (pxs < row_bytes) {
+                uint8_t idx = row[pxs];
+                if (idx < pal_n) {
+                    uint8_t a = have_trns ? trns_pal[idx] : 255u;
+                    r = png_blend_white(pal[idx][0], a);
+                    g = png_blend_white(pal[idx][1], a);
+                    b = png_blend_white(pal[idx][2], a);
+                }
             }
         } else if (ctype == 4u) {
-            uint8_t gv = row[2u*px];
-            uint8_t a  = row[2u*px + 1u];
-            r = g = b = png_blend_white(gv, a);
+            if (pxs * 2u + 1u < row_bytes) {
+                uint8_t gv = row[2u*pxs];
+                uint8_t a  = row[2u*pxs + 1u];
+                r = g = b = png_blend_white(gv, a);
+            }
         } else if (ctype == 6u) {
-            uint8_t a = row[4u*px + 3u];
-            r = png_blend_white(row[4u*px],      a);
-            g = png_blend_white(row[4u*px + 1u], a);
-            b = png_blend_white(row[4u*px + 2u], a);
+            if (pxs * 4u + 3u < row_bytes) {
+                uint8_t a = row[4u*pxs + 3u];
+                r = png_blend_white(row[4u*pxs],      a);
+                g = png_blend_white(row[4u*pxs + 1u], a);
+                b = png_blend_white(row[4u*pxs + 2u], a);
+            }
         }
     } else if (bit_depth == 16u) {
         if (ctype == 0u) {
-            if (have_trns && vis_rd_u16_be(row + 2u*px) == trns_gray) {
-                r = g = b = 255u;
-            } else {
-                r = g = b = row[2u*px];
+            if (pxs * 2u + 1u < row_bytes) {
+                if (have_trns && vis_rd_u16_be(row + 2u*pxs) == trns_gray) {
+                    r = g = b = 255u;
+                } else {
+                    r = g = b = row[2u*pxs];
+                }
             }
         } else if (ctype == 2u) {
-            if (have_trns &&
-                vis_rd_u16_be(row + 6u*px)      == trns_r &&
-                vis_rd_u16_be(row + 6u*px + 2u) == trns_g &&
-                vis_rd_u16_be(row + 6u*px + 4u) == trns_b) {
-                r = g = b = 255u;
-            } else {
-                r = row[6u*px]; g = row[6u*px+2u]; b = row[6u*px+4u];
+            if (pxs * 6u + 5u < row_bytes) {
+                if (have_trns &&
+                    vis_rd_u16_be(row + 6u*pxs)      == trns_r &&
+                    vis_rd_u16_be(row + 6u*pxs + 2u) == trns_g &&
+                    vis_rd_u16_be(row + 6u*pxs + 4u) == trns_b) {
+                    r = g = b = 255u;
+                } else {
+                    r = row[6u*pxs]; g = row[6u*pxs+2u]; b = row[6u*pxs+4u];
+                }
             }
         } else if (ctype == 4u) {
-            uint8_t gv = row[4u*px];
-            uint8_t a  = row[4u*px + 2u];
-            r = g = b = png_blend_white(gv, a);
+            if (pxs * 4u + 3u < row_bytes) {
+                uint8_t gv = row[4u*pxs];
+                uint8_t a  = row[4u*pxs + 2u];
+                r = g = b = png_blend_white(gv, a);
+            }
         } else if (ctype == 6u) {
-            uint8_t a = row[8u*px + 6u];
-            r = png_blend_white(row[8u*px],      a);
-            g = png_blend_white(row[8u*px + 2u], a);
-            b = png_blend_white(row[8u*px + 4u], a);
+            if (pxs * 8u + 7u < row_bytes) {
+                uint8_t a = row[8u*pxs + 6u];
+                r = png_blend_white(row[8u*pxs],      a);
+                g = png_blend_white(row[8u*pxs + 2u], a);
+                b = png_blend_white(row[8u*pxs + 4u], a);
+            }
         }
     } else {
         /* 1/2/4-bit grayscale or indexed */
         uint32_t ppb = 8u / bit_depth;
-        uint32_t shift = (ppb - 1u - (px % ppb)) * bit_depth;
-        uint32_t mask = (1u << bit_depth) - 1u;
-        uint32_t val = (row[px / ppb] >> shift) & mask;
-        if (ctype == 3u) {
-            if (val < pal_n) {
-                uint8_t a = have_trns ? trns_pal[val] : 255u;
-                r = png_blend_white(pal[val][0], a);
-                g = png_blend_white(pal[val][1], a);
-                b = png_blend_white(pal[val][2], a);
-            }
-        } else {
-            if (have_trns && val == (uint32_t)trns_gray) {
-                r = g = b = 255u;
+        if (pxs / ppb < row_bytes) {
+            uint32_t shift = (ppb - 1u - (px % ppb)) * bit_depth;
+            uint32_t mask = (1u << bit_depth) - 1u;
+            uint32_t val = (row[pxs / ppb] >> shift) & mask;
+            if (ctype == 3u) {
+                if (val < pal_n) {
+                    uint8_t a = have_trns ? trns_pal[val] : 255u;
+                    r = png_blend_white(pal[val][0], a);
+                    g = png_blend_white(pal[val][1], a);
+                    b = png_blend_white(pal[val][2], a);
+                }
             } else {
-                uint8_t gv = (uint8_t)((val * 255u) / mask);
-                r = g = b = gv;
+                if (have_trns && val == (uint32_t)trns_gray) {
+                    r = g = b = 255u;
+                } else {
+                    uint8_t gv = (uint8_t)((val * 255u) / mask);
+                    r = g = b = gv;
+                }
             }
         }
     }
@@ -736,36 +764,48 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
 
     size_t raw_need = 0u;
     if (interlace == 0u) {
-        size_t rb = ((size_t)w * bpp_bits + 7u) / 8u;
+        size_t rb = png_row_bytes(w, ch, bit_depth);
+        if (rb == 0u || (size_t)h > SIZE_MAX / (1u + rb)) { free(idat); return -1; }
         raw_need = (size_t)h * (1u + rb);
+        if (raw_need < 1u + rb) { free(idat); return -1; }
     } else {
         for (int p = 0; p < 7; p++) {
             uint32_t pw = (w > a7_x0[p]) ? ((w - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
             uint32_t ph = (h > a7_y0[p]) ? ((h - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
-            if (pw && ph) raw_need += (size_t)ph * (1u + ((size_t)pw * bpp_bits + 7u) / 8u);
+            if (pw && ph) {
+                size_t rb = png_row_bytes(pw, ch, bit_depth);
+                if (rb == 0u || (size_t)ph > SIZE_MAX / (1u + rb)) { free(idat); return -1; }
+                size_t pn = (size_t)ph * (1u + rb);
+                if (pn < 1u + rb || pn > SIZE_MAX - raw_need) { free(idat); return -1; }
+                raw_need += pn;
+            }
         }
     }
-    uint8_t *raw = (uint8_t *)malloc(raw_need ? raw_need : 1u);
+    if (raw_need == 0u) { free(idat); return -1; }
+    uint8_t *raw = (uint8_t *)malloc(raw_need);
     if (!raw) { free(idat); return -1; }
     size_t raw_got = 0u;
     bool inf_ok = inf_zlib_decode(idat, idat_len, raw, raw_need, &raw_got);
     free(idat);
     if (!inf_ok || raw_got < raw_need) { free(raw); return -1; }
+    if (raw_got > raw_need) raw_got = raw_need;
 
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3u);
     if (!rgb) { free(raw); return -1; }
 
     size_t off = 0u;
     if (interlace == 0u) {
-        size_t rb = ((size_t)w * bpp_bits + 7u) / 8u;
+        size_t rb = png_row_bytes(w, ch, bit_depth);
         if (!png_unfilter_pass(raw, raw_got, w, h, bpp_bytes, rb, &off)) {
             free(raw); free(rgb); return -1;
         }
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *row = raw + (size_t)y * (1u + rb) + 1u;
+            size_t row_off = (size_t)y * (1u + rb);
+            if (row_off >= raw_need || 1u + rb > raw_need - row_off) { free(raw); free(rgb); return -1; }
+            const uint8_t *row = raw + row_off + 1u;
             uint8_t *dp = rgb + (size_t)y * w * 3u;
             for (uint32_t x = 0; x < w; x++) {
-                png_put_pixel(dp + (size_t)x * 3u, row, x, ctype, bit_depth, pal, pal_n,
+                png_put_pixel(dp + (size_t)x * 3u, row, rb, x, ctype, bit_depth, pal, pal_n,
                               have_trns, trns_pal, trns_gray, trns_r, trns_g, trns_b);
             }
         }
@@ -774,17 +814,19 @@ static int decode_png(const uint8_t *buf, size_t len, q4_vis_image_t *out) {
             uint32_t pw = (w > a7_x0[p]) ? ((w - a7_x0[p] + a7_dx[p] - 1u) / a7_dx[p]) : 0u;
             uint32_t ph = (h > a7_y0[p]) ? ((h - a7_y0[p] + a7_dy[p] - 1u) / a7_dy[p]) : 0u;
             if (!pw || !ph) continue;
-            size_t rb = ((size_t)pw * bpp_bits + 7u) / 8u;
+            size_t rb = png_row_bytes(pw, ch, bit_depth);
             size_t p_start = off;
             if (!png_unfilter_pass(raw, raw_got, pw, ph, bpp_bytes, rb, &off)) {
                 free(raw); free(rgb); return -1;
             }
             for (uint32_t y = 0; y < ph; y++) {
-                const uint8_t *row = raw + p_start + (size_t)y * (1u + rb) + 1u;
+                size_t row_off = p_start + (size_t)y * (1u + rb);
+                if (row_off >= raw_need || 1u + rb > raw_need - row_off) { free(raw); free(rgb); return -1; }
+                const uint8_t *row = raw + row_off + 1u;
                 uint32_t dy = a7_y0[p] + y * a7_dy[p];
                 for (uint32_t x = 0; x < pw; x++) {
                     uint32_t dx = a7_x0[p] + x * a7_dx[p];
-                    png_put_pixel(rgb + ((size_t)dy * w + dx) * 3u, row, x, ctype, bit_depth, pal, pal_n,
+                    png_put_pixel(rgb + ((size_t)dy * w + dx) * 3u, row, rb, x, ctype, bit_depth, pal, pal_n,
                                   have_trns, trns_pal, trns_gray, trns_r, trns_g, trns_b);
                 }
             }
@@ -4248,7 +4290,7 @@ int q4_vis_encode_rgb(const char *q4v_path, const uint8_t *rgb, uint32_t w, uint
         const uint32_t half = HD / 2u, quarter = HD / 4u;
         double theta = (hdr.rope_theta > 0.0f) ? (double)hdr.rope_theta : 10000.0;
         double inv_f[128];
-        if (quarter > 128u) goto done;
+        if (quarter == 0u || quarter > 128u) goto done;
         for (uint32_t m = 0; m < quarter; m++) {
             inv_f[m] = pow(theta, -2.0 * (double)m / (double)half);
         }
@@ -5410,7 +5452,7 @@ int q4_vis_encode_video_patches(const char *q4v_path,
         const uint32_t half = HD / 2u, quarter = HD / 4u;
         double theta = (hdr.rope_theta > 0.0f) ? (double)hdr.rope_theta : 10000.0;
         double inv_f[128];
-        if (quarter > 128u) goto done;
+        if (quarter == 0u || quarter > 128u) goto done;
         for (uint32_t m = 0; m < quarter; m++) {
             inv_f[m] = pow(theta, -2.0 * (double)m / (double)half);
         }
@@ -5673,13 +5715,15 @@ int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
     if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
     if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
 
+    const uint32_t idx_cap = (n_paths > max_frames) ? max_frames : n_paths;
     uint32_t use_n = n_paths;
-    uint32_t *indices = (uint32_t *)malloc((size_t)((n_paths > max_frames) ? max_frames : n_paths) * sizeof(uint32_t));
+    uint32_t *indices = (uint32_t *)malloc((size_t)idx_cap * sizeof(uint32_t));
     if (!indices) return -1;
 
     if (n_paths > max_frames) {
         if (q4_vis_sample_frame_indices(n_paths, fps, 0.0, max_frames, 1u, max_frames,
-                                        indices, &use_n) != 0) {
+                                        indices, &use_n) != 0 ||
+            use_n == 0u || use_n > idx_cap) {
             free(indices);
             return -1;
         }
@@ -5691,7 +5735,7 @@ int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
     if (!frames) { free(indices); return -1; }
 
     for (uint32_t k = 0; k < use_n; k++) {
-        if (q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
+        if (indices[k] >= n_paths || q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
             for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
             free(frames);
             free(indices);
@@ -5896,6 +5940,8 @@ static void vis_yuv420_to_rgb24(const uint8_t *buf, size_t buf_sz,
 static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_fps,
                                         uint32_t max_frames, uint64_t max_pixels,
                                         q4_vis_video_frames_t *out) {
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
     vis_mndk_api_t m;
     if (!vis_mndk_load(&m)) return -2; /* libmediandk.so unavailable -> allow fallback */
 
@@ -5949,7 +5995,8 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
     uint32_t n_samp = 0u;
     if (q4_vis_sample_frame_indices(total_est, src_fps, target_fps, 0u,
                                     (total_est < 4u) ? total_est : 4u, max_frames,
-                                    indices, &n_samp) != 0) {
+                                    indices, &n_samp) != 0 ||
+        n_samp == 0u || n_samp > max_frames) {
         goto cleanup;
     }
 

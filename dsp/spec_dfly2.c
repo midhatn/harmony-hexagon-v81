@@ -2394,6 +2394,7 @@ int q4_dfly2_draft_block_ref(q4_engine_ctx_t *ctx,
     const uint32_t H = hdr->hidden_size;
 
     if (ndraft == 0u) ndraft = hdr->n_draft_tokens;
+    if (ndraft == 0u) return Q4_ERR_INVALID_ARG;
     if (ndraft > Q4_DFLY2_MAX_DRAFT) ndraft = Q4_DFLY2_MAX_DRAFT;
     if (shortlist_m == 0u) shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;
     if (shortlist_m < Q4_DFLY2_MIN_SHORTLIST_M) shortlist_m = Q4_DFLY2_MIN_SHORTLIST_M;
@@ -2453,6 +2454,7 @@ int q4_dfly2_draft_cmd(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl)
     const q4_dfly2_header_t *hdr = &ctx->dfly2.hdr;
     const uint32_t H = hdr->hidden_size;
     uint32_t ndraft = cmd->draft_steps ? cmd->draft_steps : hdr->n_draft_tokens;
+    if (ndraft == 0u) return Q4_ERR_INVALID_ARG;
     if (ndraft > Q4_DFLY2_MAX_DRAFT) ndraft = Q4_DFLY2_MAX_DRAFT;
     uint32_t shortlist_m = (uint32_t)cmd->arg[0];
     if (shortlist_m == 0u) shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M;

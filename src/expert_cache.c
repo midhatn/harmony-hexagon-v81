@@ -1223,8 +1223,12 @@ static int ec_enqueue_tasks(q4_expert_cache_t *ec, const ec_io_task_t *tasks, si
         while (nc < ec->q_count + n) nc *= 2;
         ec_io_task_t *nq = (ec_io_task_t *)malloc(nc * sizeof(ec_io_task_t));
         if (!nq) { pthread_mutex_unlock(&ec->q_mu); return -1; }
-        for (size_t i = 0; i < ec->q_count; i++) {
-            nq[i] = ec->queue[(ec->q_head + i) % ec->q_cap];
+        if (ec->queue && ec->q_cap > 0u) {
+            for (size_t i = 0; i < ec->q_count; i++) {
+                nq[i] = ec->queue[(ec->q_head + i) % ec->q_cap];
+            }
+        } else {
+            ec->q_count = 0;
         }
         free(ec->queue);
         ec->queue = nq; ec->q_cap = nc; ec->q_head = 0; ec->q_tail = ec->q_count;
@@ -1247,8 +1251,12 @@ static int ec_enqueue_prefetch_tasks(q4_expert_cache_t *ec, const ec_io_task_t *
         while (nc < ec->pf_q_count + n) nc *= 2;
         ec_io_task_t *nq = (ec_io_task_t *)malloc(nc * sizeof(ec_io_task_t));
         if (!nq) { pthread_mutex_unlock(&ec->q_mu); return -1; }
-        for (size_t i = 0; i < ec->pf_q_count; i++) {
-            nq[i] = ec->pf_queue[(ec->pf_q_head + i) % ec->pf_q_cap];
+        if (ec->pf_queue && ec->pf_q_cap > 0u) {
+            for (size_t i = 0; i < ec->pf_q_count; i++) {
+                nq[i] = ec->pf_queue[(ec->pf_q_head + i) % ec->pf_q_cap];
+            }
+        } else {
+            ec->pf_q_count = 0;
         }
         free(ec->pf_queue);
         ec->pf_queue = nq; ec->pf_q_cap = nc; ec->pf_q_head = 0; ec->pf_q_tail = ec->pf_q_count;
@@ -1580,19 +1588,26 @@ static int cmp_ec_rank_desc(const void *pa, const void *pb) {
 }
 
 /* MoE-CORE (#111/#134/#286): entropy-weighted descending expert hotness ranking. */
-static ec_rank_item_t *ec_build_ranked_items(const q4_expert_cache_t *ec, const uint64_t *freqs) {
-    double *layer_w = (double *)malloc((ec->num_layers ? ec->num_layers : 1u) * sizeof(double));
+static ec_rank_item_t *ec_build_ranked_items(const q4_expert_cache_t *ec,
+                                             const uint64_t *freqs,
+                                             uint32_t n_freqs) {
+    if (!ec || !freqs || n_freqs == 0u) return NULL;
+    const uint32_t nl  = ec->num_layers;
+    const uint32_t epl = ec->experts_per_layer;
+    double *layer_w = (double *)malloc((nl ? nl : 1u) * sizeof(double));
     if (layer_w) {
-        double log_e = (ec->experts_per_layer > 1u) ? log2((double)ec->experts_per_layer) : 1.0;
-        for (uint32_t l = 0; l < ec->num_layers; l++) {
+        double log_e = (epl > 1u) ? log2((double)epl) : 1.0;
+        for (uint32_t l = 0; l < nl; l++) {
             layer_w[l] = 1.0;
-            if (ec->num_layers <= 1u || ec->experts_per_layer <= 1u) continue;
+            if (nl <= 1u || epl <= 1u) continue;
+            uint64_t base_k64 = (uint64_t)l * (uint64_t)epl;
+            if (base_k64 >= (uint64_t)n_freqs || (uint64_t)epl > (uint64_t)n_freqs - base_k64) continue;
+            uint32_t base_k = (uint32_t)base_k64;
             double lsum = 0.0;
-            uint32_t base_k = l * ec->experts_per_layer;
-            for (uint32_t e = 0; e < ec->experts_per_layer; e++) lsum += (double)freqs[base_k + e];
+            for (uint32_t e = 0; e < epl; e++) lsum += (double)freqs[base_k + e];
             if (lsum <= 0.0) continue;
             double h = 0.0;
-            for (uint32_t e = 0; e < ec->experts_per_layer; e++) {
+            for (uint32_t e = 0; e < epl; e++) {
                 double p = (double)freqs[base_k + e] / lsum;
                 if (p > 0.0) h -= p * log2(p);
             }
@@ -1602,17 +1617,17 @@ static ec_rank_item_t *ec_build_ranked_items(const q4_expert_cache_t *ec, const 
             layer_w[l] = 1.5 - 0.5 * hn;
         }
     }
-    ec_rank_item_t *items = (ec_rank_item_t *)malloc(ec->num_experts_total * sizeof(ec_rank_item_t));
+    ec_rank_item_t *items = (ec_rank_item_t *)malloc((size_t)n_freqs * sizeof(ec_rank_item_t));
     if (!items) { free(layer_w); return NULL; }
-    for (uint32_t i = 0; i < ec->num_experts_total; i++) {
-        uint32_t lid = ec->experts_per_layer ? (i / ec->experts_per_layer) : 0u;
-        double lw = (layer_w && lid < ec->num_layers) ? layer_w[lid] : 1.0;
+    for (uint32_t i = 0; i < n_freqs; i++) {
+        uint32_t lid = epl ? (i / epl) : 0u;
+        double lw = (layer_w && lid < nl) ? layer_w[lid] : 1.0;
         items[i].key   = i;
         items[i].freq  = freqs[i];
         items[i].score = (double)freqs[i] * lw;
     }
     free(layer_w);
-    qsort(items, ec->num_experts_total, sizeof(ec_rank_item_t), cmp_ec_rank_desc);
+    qsort(items, n_freqs, sizeof(ec_rank_item_t), cmp_ec_rank_desc);
     return items;
 }
 
@@ -1640,7 +1655,7 @@ uint32_t q4_ecache_attach_tier2(q4_expert_cache_t *ec,
         if (ec->key_freq[i] > 0ULL) { has_prof = true; break; }
     }
     ec_rank_item_t *ranked = (has_prof && ec->num_classes > 1u)
-                           ? ec_build_ranked_items(ec, ec->key_freq) : NULL;
+                           ? ec_build_ranked_items(ec, ec->key_freq, ec->num_experts_total) : NULL;
     if (ranked) {
         /* #286: size Tier-2 class slot budgets strictly from Zipf-ranked spill beyond Tier-1 */
         uint32_t t1_rem[EC_MAX_CLASSES] = {0};
@@ -5160,10 +5175,12 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
                               bool preload_now, double pin_fraction,
                               bool async_t2) {
     if (!ec || !path) return -1;
+    const uint32_t n_total = ec->num_experts_total;
+    if (n_total == 0u) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
 
-    uint64_t *freqs = (uint64_t *)calloc(ec->num_experts_total, sizeof(uint64_t));
+    uint64_t *freqs = (uint64_t *)calloc(n_total, sizeof(uint64_t));
     if (!freqs) { fclose(f); return -1; }
 
     q4_profile_header_t h;
@@ -5175,17 +5192,17 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
         }
         uint32_t copy_layers = (h.n_layers < ec->num_layers) ? h.n_layers : ec->num_layers;
         size_t need = (size_t)copy_layers * h.n_experts;
-        if (fread(freqs, sizeof(uint64_t), need, f) != need) {
+        if (need > n_total || fread(freqs, sizeof(uint64_t), need, f) != need) {
             free(freqs); fclose(f); return -1;
         }
     } else {
         /* Fallback: flat uint32_t[n_layers * n_experts] */
         rewind(f);
-        uint32_t *tmp32 = (uint32_t *)malloc(ec->num_experts_total * sizeof(uint32_t));
-        if (!tmp32 || fread(tmp32, sizeof(uint32_t), ec->num_experts_total, f) != ec->num_experts_total) {
+        uint32_t *tmp32 = (uint32_t *)malloc((size_t)n_total * sizeof(uint32_t));
+        if (!tmp32 || fread(tmp32, sizeof(uint32_t), n_total, f) != n_total) {
             free(tmp32); free(freqs); fclose(f); return -1;
         }
-        for (uint32_t i = 0; i < ec->num_experts_total; i++) freqs[i] = tmp32[i];
+        for (uint32_t i = 0; i < n_total; i++) freqs[i] = tmp32[i];
         free(tmp32);
     }
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
@@ -5195,11 +5212,11 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
     if (pin_fraction > 0.85) pin_fraction = 0.85;
 
     pthread_mutex_lock(&ec->mu);
-    for (uint32_t i = 0; i < ec->num_experts_total; i++) ec->key_freq[i] = freqs[i];
+    for (uint32_t i = 0; i < n_total; i++) ec->key_freq[i] = freqs[i];
     pthread_mutex_unlock(&ec->mu);
     if (!preload_now) { free(freqs); return 0; }
 
-    ec_rank_item_t *items = ec_build_ranked_items(ec, freqs);
+    ec_rank_item_t *items = ec_build_ranked_items(ec, freqs, n_total);
     free(freqs);
     if (!items) return -1;
 
@@ -5235,10 +5252,10 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
     uint32_t n_tasks = 0u;
     uint32_t n_t2_async = 0u;
 
-    const double top_freq = (ec->num_experts_total > 0u && items[0].freq > 0ULL)
+    const double top_freq = (n_total > 0u && items[0].freq > 0ULL)
                           ? (double)items[0].freq : 1.0;
     pthread_mutex_lock(&ec->mu);
-    for (uint32_t i = 0; i < ec->num_experts_total && (n_tasks + n_t2_async) < total_cap; i++) {
+    for (uint32_t i = 0; i < n_total && (n_tasks + n_t2_async) < total_cap; i++) {
         uint32_t key = items[i].key;
         if (items[i].freq == 0) break;
         if (ec->key_to_t1[key] != EC_INVALID_SLOT || ec->key_to_t2[key] != EC_INVALID_SLOT) continue;

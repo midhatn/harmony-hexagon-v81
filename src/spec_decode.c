@@ -3170,6 +3170,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_spec_hybrid_hyst_init(&hybrid_hyst);
     q4_df2_adapt_k_t df2_adapt;
     q4_df2_adapt_k_init(&df2_adapt);
+    q4_think_loop_breaker_t tlb;
+    memset(&tlb, 0, sizeof(tlb));
     /* #1689 D6a: Hazard-K* DynamicVerifyGuard + monotonic UCB + occupancy-clamped cost + 1.02x AR guard */
     q4_hazard_k_guard_t hazard_guard;
     q4_hazard_k_guard_init(&hazard_guard);
@@ -3625,7 +3627,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     uint32_t ngram_consec_rej = 0u;
     uint32_t ngram_cooldown = 0u;
     uint32_t prev_step_accepted = 0u;
-    q4_think_loop_breaker_t tlb;
     q4_tlb_init(&tlb,
                 (think_close_id >= 0 && (uint32_t)think_close_id < vocab) ? think_close_id : -1,
                 in_think, in_think);

@@ -1246,8 +1246,9 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
                 /* Causal GQA attention across [0 .. cur_pos] */
                 const uint32_t n_kv = cur_pos + 1u;
                 float *scores = eng->s_attn_scores;
+                const uint32_t gqa_div = (GQA_G > 0u) ? GQA_G : 1u;
                 for (uint32_t qh = 0u; qh < NQ; qh++) {
-                    const uint32_t kh = qh / GQA_G;
+                    const uint32_t kh = qh / gqa_div;
                     const float *qvec = qt + (size_t)qh * q_head_stride;
                     float *ovec = ot + (size_t)qh * HD;
 

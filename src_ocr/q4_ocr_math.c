@@ -1251,13 +1251,16 @@ static void ocr_dw_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
 
     const size_t   sp_in  = (size_t)j->H_in * j->W_in;
     const size_t   sp_out = (size_t)j->H_out * j->W_out;
-    const uint32_t ksz    = j->kH * j->kW;
+    if (j->kH == 0u || j->kW == 0u) return;
+    const uint64_t ksz64  = (uint64_t)j->kH * (uint64_t)j->kW;
+    if (ksz64 == 0ULL || ksz64 > (uint64_t)UINT32_MAX) return;
+    const uint32_t ksz    = (uint32_t)ksz64;
     const float   *xin    = j->in_nchw + (size_t)c * sp_in;
     float         *yo     = j->out_nchw + (size_t)c * sp_out;
     const float   *res    = j->res_add ? (j->res_add + (size_t)c * sp_out) : NULL;
     const float    bc     = j->bias ? j->bias[c] : 0.0f;
 
-    float wf[49];
+    float wf[49] = { 0.0f };
     if (ksz <= 49u) {
         if (j->w_is_q8) {
             const int8_t *wq = (const int8_t *)j->w_data + (size_t)c * ksz;
@@ -1481,7 +1484,7 @@ static void ocr_dw_conv2d_dyn_worker(void *arg, uint32_t task_idx) {
                     if (ix < 0 || (uint32_t)ix >= j->W_in) continue;
                     const uint32_t ki = ky * j->kW + kx;
                     float wv;
-                    if (ksz <= 49u) wv = wf[ki];
+                    if (ksz <= 49u && ki < 49u) wv = wf[ki];
                     else if (j->w_is_q8) wv = (float)((const int8_t *)j->w_data)[(size_t)c * ksz + ki] * j->w_scales[c];
                     else wv = ((const float *)j->w_data)[(size_t)c * ksz + ki];
                     acc += xrow[ix] * wv;
@@ -2086,8 +2089,8 @@ static void im2col_rows_nchw(const float *in_nchw,
                              uint32_t p0, uint32_t p1,
                              float *col_mk) {
     (void)H_out;
-    const uint32_t K     = C_g * kH * kW;
-    const size_t   sp_in = (size_t)H_in * W_in;
+    const size_t K     = (size_t)C_g * (size_t)kH * (size_t)kW;
+    const size_t sp_in = (size_t)H_in * W_in;
     for (uint32_t p = p0; p < p1; p++) {
         const uint32_t oy  = p / W_out;
         const uint32_t ox  = p % W_out;
@@ -2141,15 +2144,22 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
         return Q4_OCR_ERR_ARG;
     }
 
+    const uint64_t k_hw64 = (uint64_t)kH * (uint64_t)kW;
+    if (k_hw64 == 0ULL || k_hw64 > (uint64_t)UINT32_MAX) {
+        return Q4_OCR_ERR_ARG;
+    }
+
     const uint64_t h_out64 = ((uint64_t)H_in + 2ULL * (uint64_t)pad_h - (uint64_t)kH) / (uint64_t)stride_h + 1ULL;
     const uint64_t w_out64 = ((uint64_t)W_in + 2ULL * (uint64_t)pad_w - (uint64_t)kW) / (uint64_t)stride_w + 1ULL;
-    if (h_out64 > (uint64_t)UINT32_MAX || w_out64 > (uint64_t)UINT32_MAX ||
+    if (h_out64 == 0ULL || w_out64 == 0ULL ||
+        h_out64 > (uint64_t)UINT32_MAX || w_out64 > (uint64_t)UINT32_MAX ||
         h_out64 * w_out64 > (uint64_t)UINT32_MAX) {
         return Q4_OCR_ERR_ARG;
     }
     const uint32_t H_out  = (uint32_t)h_out64;
     const uint32_t W_out  = (uint32_t)w_out64;
     const uint32_t sp_out = H_out * W_out;
+    if (sp_out == 0u) return Q4_OCR_ERR_ARG;
     if (out_H) *out_H = H_out;
     if (out_W) *out_W = W_out;
 
@@ -2178,7 +2188,9 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
         if (!w_data && (backend == Q4_OCR_BACKEND_SCALAR || !w_packed_opt)) {
             return Q4_OCR_ERR_ARG;
         }
-        const uint32_t K = C_in * kH * kW;
+        if ((uint64_t)C_in > (uint64_t)UINT32_MAX / k_hw64) return Q4_OCR_ERR_ARG;
+        const uint32_t K = (uint32_t)((uint64_t)C_in * k_hw64);
+        if (K == 0u || K > UINT32_MAX - 7u) return Q4_OCR_ERR_ARG;
         uint32_t k_pad = K;
         if (backend == Q4_OCR_BACKEND_ARM64_I8MM)      k_pad = (K + 7u) & ~7u;
         else if (backend == Q4_OCR_BACKEND_ARM64_SDOT) k_pad = (K + 3u) & ~3u;
@@ -2200,6 +2212,8 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
         q4_ocr_tpool_run_dyn(pool, n_tasks, ocr_q8_conv2d_dyn_worker, &qj);
         return atomic_load_explicit(&worker_err, memory_order_acquire);
     }
+
+    if (!w_data) return Q4_OCR_ERR_ARG;
 
     /* Path 3: Direct NCHW-Native NEON FP32 1x1 Conv2d (24 of 25 DBNet FP32 Convs!) */
     if (!w_is_q8 && groups == 1u && kH == 1u && kW == 1u &&
@@ -2228,18 +2242,29 @@ int q4_ocr_conv2d_ex(q4_ocr_tpool_t *pool,
     /* Path 5: General fallback (grouped or large-kernel) */
     const uint32_t C_in_g  = C_in / groups;
     const uint32_t C_out_g = C_out / groups;
-    const uint32_t K       = C_in_g * kH * kW;
+    if (C_in_g == 0u || C_out_g == 0u ||
+        (uint64_t)C_in_g > (uint64_t)UINT32_MAX / k_hw64) {
+        return Q4_OCR_ERR_ARG;
+    }
+    const uint32_t K       = (uint32_t)((uint64_t)C_in_g * k_hw64);
     const size_t   sp_in   = (size_t)H_in * W_in;
+    if (K == 0u) return Q4_OCR_ERR_ARG;
 
-    uint32_t tile_m = (K > 0u) ? (uint32_t)((1024u * 1024u) / K) : 256u;
-    if (tile_m < 64u)   tile_m = 64u;
-    if (tile_m > 1024u) tile_m = 1024u;
+    uint32_t tile_m = (uint32_t)((1024u * 1024u) / K);
+    if (tile_m < 64u)    tile_m = 64u;
+    if (tile_m > 1024u)  tile_m = 1024u;
     if (tile_m > sp_out) tile_m = sp_out;
     tile_m = (tile_m + 7u) & ~7u;
     if (tile_m > sp_out) tile_m = sp_out;
+    if (tile_m == 0u)    tile_m = 1u;
 
-    float *col_buf = (float *)malloc((size_t)tile_m * K * sizeof(float));
-    float *out_tmp = (float *)malloc((size_t)tile_m * C_out_g * sizeof(float));
+    if ((size_t)tile_m > SIZE_MAX / (size_t)K / sizeof(float) ||
+        (size_t)tile_m > SIZE_MAX / (size_t)C_out_g / sizeof(float)) {
+        return Q4_OCR_ERR_OOM;
+    }
+
+    float *col_buf = (float *)malloc((size_t)tile_m * (size_t)K * sizeof(float));
+    float *out_tmp = (float *)malloc((size_t)tile_m * (size_t)C_out_g * sizeof(float));
     if (!col_buf || !out_tmp) { free(col_buf); free(out_tmp); return Q4_OCR_ERR_OOM; }
 
     int rc = Q4_OCR_OK;

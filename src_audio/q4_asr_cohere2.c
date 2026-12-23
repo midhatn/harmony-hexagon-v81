@@ -224,7 +224,7 @@ static int coh2_vocab_load(const uint8_t *buf, size_t len, uint32_t vocab_size, 
     const char *end = p + len;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
 
-    char tmp[512];
+    char tmp[512] = {0};
     if (p < end && *p == '[') {
         p++;
         uint32_t id = 0u;
@@ -708,17 +708,25 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
     const float    eps = c->rms_norm_eps;
     const float    fsc = c->enc_ff_scale;
 
-    float *xn     = (float *)malloc((size_t)T * D * sizeof(float));
-    float *tmp_d  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *q_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *k_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *v_buf  = (float *)malloc((size_t)T * D * sizeof(float));
-    float *ctx_b  = (float *)malloc((size_t)T * D * sizeof(float));
+    if (T == 0u || T > (1u << 20) || D == 0u || D > (1u << 20) ||
+        H == 0u || HD == 0u || FFN == 0u || K == 0u ||
+        (uint64_t)H * (uint64_t)HD > (uint64_t)D) {
+        free(x);
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const size_t td = (size_t)T * (size_t)D;
+
+    float *xn     = (float *)malloc(td * sizeof(float));
+    float *tmp_d  = (float *)malloc(td * sizeof(float));
+    float *q_buf  = (float *)malloc(td * sizeof(float));
+    float *k_buf  = (float *)malloc(td * sizeof(float));
+    float *v_buf  = (float *)malloc(td * sizeof(float));
+    float *ctx_b  = (float *)malloc(td * sizeof(float));
     float *scores = (float *)malloc((size_t)T * sizeof(float));
     float *gate_b = (float *)malloc((size_t)T * FFN * sizeof(float));
     float *up_b   = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *pw1_b  = (float *)malloc((size_t)T * (2u * D) * sizeof(float));
-    float *dw_b   = (float *)malloc((size_t)T * D * sizeof(float));
+    float *pw1_b  = (float *)malloc((2u * td) * sizeof(float));
+    float *dw_b   = (float *)malloc(td * sizeof(float));
 
     if (!xn || !tmp_d || !q_buf || !k_buf || !v_buf || !ctx_b ||
         !scores || !gate_b || !up_b || !pw1_b || !dw_b) {
@@ -772,22 +780,28 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         q4_aud_apply_rope_neox(q_buf, T, 0u, H, HD, c->rope_theta);
         q4_aud_apply_rope_neox(k_buf, T, 0u, H, HD, c->rope_theta);
 
-        memset(ctx_b, 0, (size_t)T * D * sizeof(float));
+        memset(ctx_b, 0, td * sizeof(float));
         for (uint32_t h = 0u; h < H; h++) {
             const uint32_t hoff = h * HD;
             for (uint32_t ti = 0u; ti < T; ti++) {
-                const float *qt = q_buf + (size_t)ti * D + hoff;
+                const size_t q_off = (size_t)ti * D + hoff;
+                if (q_off + HD > td) break;
+                const float *qt = q_buf + q_off;
                 for (uint32_t tj = 0u; tj < T; tj++) {
-                    const float *kt = k_buf + (size_t)tj * D + hoff;
+                    const size_t k_off = (size_t)tj * D + hoff;
+                    if (k_off + HD > td) { scores[tj] = 0.0f; continue; }
+                    const float *kt = k_buf + k_off;
                     float dot = 0.0f;
                     for (uint32_t d = 0u; d < HD; d++) dot += qt[d] * kt[d];
                     scores[tj] = dot * attn_scale;
                 }
                 q4_aud_softmax_inplace(scores, T);
-                float *dst = ctx_b + (size_t)ti * D + hoff;
+                float *dst = ctx_b + q_off;
                 for (uint32_t tj = 0u; tj < T; tj++) {
+                    const size_t v_off = (size_t)tj * D + hoff;
+                    if (v_off + HD > td) continue;
                     const float p = scores[tj];
-                    const float *vt = v_buf + (size_t)tj * D + hoff;
+                    const float *vt = v_buf + v_off;
                     for (uint32_t d = 0u; d < HD; d++) dst[d] += p * vt[d];
                 }
             }
@@ -797,7 +811,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         snprintf(n2, sizeof(n2), "enc.L%u.attn.o.b", l);
         rc = coh2_linear_named(f, nm, n2, ctx_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
 
         /* 3. Conformer Conv Module: norm -> pw1 -> GLU -> folded DW Conv1D(k=9) -> SiLU -> pw2 */
         snprintf(nm, sizeof(nm), "enc.L%u.norm_conv", l);
@@ -812,8 +826,10 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
 
         /* GLU: first half D * sigmoid(second half D) */
         for (uint32_t ti = 0u; ti < T; ti++) {
-            const float *src = pw1_b + (size_t)ti * (2u * D);
-            float *dst = tmp_d + (size_t)ti * D;
+            const size_t t_off = (size_t)ti * D;
+            if (t_off + D > td) break;
+            const float *src = pw1_b + 2u * t_off;
+            float *dst = tmp_d + t_off;
             for (uint32_t d = 0u; d < D; d++) {
                 dst[d] = src[d] / (1.0f + expf(-src[d + D]));
             }
@@ -828,14 +844,17 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         (void)coh2_load_vec_f32(f, nm, D, &dw_bias);
 
         for (uint32_t ti = 0u; ti < T; ti++) {
-            float *out_t = dw_b + (size_t)ti * D;
+            const size_t t_off = (size_t)ti * D;
+            if (t_off + D > td) break;
+            float *out_t = dw_b + t_off;
             for (uint32_t d = 0u; d < D; d++) {
                 const float *wk = dw_w + (size_t)d * K;
                 float acc = dw_bias ? dw_bias[d] : 0.0f;
                 for (uint32_t k = 0u; k < K; k++) {
                     const int src_t = (int)ti + (int)k - pad_k;
                     if (src_t >= 0 && src_t < (int)T) {
-                        acc += tmp_d[(size_t)src_t * D + d] * wk[k];
+                        const size_t s_off = (size_t)src_t * D + d;
+                        if (s_off < td) acc += tmp_d[s_off] * wk[k];
                     }
                 }
                 out_t[d] = acc / (1.0f + expf(-acc)); /* SiLU */
@@ -847,7 +866,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
         snprintf(n2, sizeof(n2), "enc.L%u.conv_pw2.b", l);
         rc = coh2_linear_named(f, nm, n2, dw_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += tmp_d[i];
 
         /* 4. Half-step SwiGLU ff2 */
         snprintf(nm, sizeof(nm), "enc.L%u.norm_ff2", l);
@@ -857,7 +876,7 @@ static int coh2_run_encoder(const q4_asr_cohere2_ctx_t *ctx,
 
         rc = coh2_run_encoder_swiglu(ctx, l, "ff2", xn, gate_b, up_b, tmp_d, T);
         if (rc != Q4_AUD_OK) break;
-        for (size_t i = 0u; i < (size_t)T * D; i++) x[i] += fsc * tmp_d[i];
+        for (size_t i = 0u; i < td; i++) x[i] += fsc * tmp_d[i];
     }
 
     if (rc == Q4_AUD_OK) {
@@ -1070,8 +1089,7 @@ static void coh2_select_prompt_tokens(const coh2_cfg_t *c,
                                       uint32_t out_prompt[6],
                                       char out_prompt_lang_opt[16]) {
     /* Parse optional ",verbatim" / ",clean" suffix and base language hint */
-    char base[32];
-    base[0] = '\0';
+    char base[32] = {0};
     bool use_verbatim = false;
     const char *resolved_lang = "auto";
 

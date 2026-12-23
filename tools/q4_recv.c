@@ -846,7 +846,7 @@ typedef struct {
     uint8_t  chunk_sha[32];
     bool     conn_close;
     size_t   extra_len;
-    uint8_t  extra[4096];
+    uint8_t  extra[8192];
 } http_resp_t;
 
 static int http_read_headers(int fd, http_resp_t *r) {
@@ -1053,6 +1053,7 @@ static void *pull_worker(void *arg) {
                 if (!ct_eq_bytes(digest, resp.chunk_sha, 32)) {
                     fprintf(stderr, "[warn] chunk %u SHA-256 mismatch (attempt %d/%d), retrying\n",
                             idx, attempt + 1, ps->retries + 1);
+                    if (sock >= 0) { close(sock); sock = -1; }
                     continue;
                 }
             }
@@ -1142,7 +1143,7 @@ static int cmd_pull(int argc, char **argv) {
     bool skip_final_sha = false;
     bool quiet = false;
     bool has_cli_sha = false;
-    uint8_t cli_sha[32];
+    uint8_t cli_sha[32] = {0};
 
     for (int i = 3; i < argc; ++i) {
         if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
@@ -1208,7 +1209,7 @@ static int cmd_pull(int argc, char **argv) {
 
     uint64_t total_size = (uint64_t)hresp.content_length;
     bool has_sha = has_cli_sha || hresp.has_file_sha;
-    uint8_t exp_sha[32];
+    uint8_t exp_sha[32] = {0};
     if (has_cli_sha && hresp.has_file_sha && !ct_eq_bytes(cli_sha, hresp.file_sha, 32)) {
         fprintf(stderr, "[err] CLI --sha256 disagrees with server X-Q4-SHA256\n");
         return 1;
@@ -1433,7 +1434,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            uint8_t body[1024];
+            uint8_t body[1024] = {0};
             if (recv_all(cfd, body, (size_t)plen) != 0) break;
             uint64_t total_size = load_le64(body + 0);
             uint32_t chunk_size = load_le32(body + 4 + 4);
@@ -1446,7 +1447,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, body + 52, tok_len); tok[tok_len] = '\0';
             memcpy(name, body + 52 + tok_len, name_len); name[name_len] = '\0';
 
@@ -1577,9 +1578,9 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tn[Q4_MAX_TOKEN_LEN + Q4_MAX_NAME_LEN];
+            char tn[Q4_MAX_TOKEN_LEN + Q4_MAX_NAME_LEN] = {0};
             if (recv_all(cfd, tn, tok_len + name_len) != 0) break;
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, tn, tok_len); tok[tok_len] = '\0';
             memcpy(name, tn + tok_len, name_len); name[name_len] = '\0';
 
@@ -1659,7 +1660,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            uint8_t body[1024];
+            uint8_t body[1024] = {0};
             if (recv_all(cfd, body, (size_t)plen) != 0) break;
             uint32_t verify_full = load_le32(body + 0);
             uint32_t has_sha     = load_le32(body + 4);
@@ -1671,7 +1672,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1], name[Q4_MAX_NAME_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0}, name[Q4_MAX_NAME_LEN + 1] = {0};
             memcpy(tok, body + 44, tok_len); tok[tok_len] = '\0';
             memcpy(name, body + 44 + tok_len, name_len); name[name_len] = '\0';
 
@@ -1725,7 +1726,7 @@ static void *srv_conn_thread(void *arg) {
                 (void)send_resp(cfd, Q4FT_ST_BAD_REQ, NULL, 0);
                 break;
             }
-            char tok[Q4_MAX_TOKEN_LEN + 1];
+            char tok[Q4_MAX_TOKEN_LEN + 1] = {0};
             if (plen > 0 && recv_all(cfd, tok, (size_t)plen) != 0) break;
             tok[plen] = '\0';
             if (srv->token[0] && !ct_eq_str(tok, srv->token)) {

@@ -2051,8 +2051,8 @@ int q4_img_ming_te_encode_vision_rgba(const q4_img_file_t *te_file,
     const uint32_t n_wx  = (grid_w_m + win_m - 1u) / win_m;
     const uint32_t n_win = n_wy * n_wx;
 
-    uint32_t *win_idx      = (uint32_t *)malloc((size_t)n_merged * sizeof(uint32_t));
-    uint32_t *cu_win       = (uint32_t *)malloc((size_t)(n_win + 1u) * sizeof(uint32_t));
+    uint32_t *win_idx      = (uint32_t *)calloc((size_t)n_merged, sizeof(uint32_t));
+    uint32_t *cu_win       = (uint32_t *)calloc((size_t)(n_win + 1u), sizeof(uint32_t));
     uint32_t *pos_row_win  = (uint32_t *)malloc((size_t)n_patch * sizeof(uint32_t));
     uint32_t *pos_col_win  = (uint32_t *)malloc((size_t)n_patch * sizeof(uint32_t));
     float    *patch_vecs   = (float *)malloc((size_t)n_patch * vp.patch_in_dim * sizeof(float));

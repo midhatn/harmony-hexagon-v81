@@ -2523,18 +2523,24 @@ static int builtin_vae_tile_decode(const float *tile_lat,
     }
     free(gn_buf);
 
+    if (lh == 0u || lw == 0u || oh == 0u || ow == 0u) {
+        free(low_rgb);
+        return Q4_IMG_ERR_ARG;
+    }
     const size_t osp = (size_t)oh * (size_t)ow;
     for (uint32_t ch = 0u; ch < 3u; ch++) {
         const float *src = low_rgb + (size_t)ch * lsp;
         float       *dst = tile_rgb_f32 + (size_t)ch * osp;
         for (uint32_t oy = 0u; oy < oh; oy++) {
             float fy = (oh > 1u) ? ((float)oy * (float)(lh - 1u) / (float)(oh - 1u)) : 0.0f;
-            uint32_t y0 = (uint32_t)fy;
+            uint32_t y0 = (fy >= 0.0f) ? (uint32_t)fy : 0u;
+            if (y0 >= lh) y0 = lh - 1u;
             uint32_t y1 = (y0 + 1u < lh) ? (y0 + 1u) : (lh - 1u);
             float wy = fy - (float)y0;
             for (uint32_t ox = 0u; ox < ow; ox++) {
                 float fx = (ow > 1u) ? ((float)ox * (float)(lw - 1u) / (float)(ow - 1u)) : 0.0f;
-                uint32_t x0 = (uint32_t)fx;
+                uint32_t x0 = (fx >= 0.0f) ? (uint32_t)fx : 0u;
+                if (x0 >= lw) x0 = lw - 1u;
                 uint32_t x1 = (x0 + 1u < lw) ? (x0 + 1u) : (lw - 1u);
                 float wx = fx - (float)x0;
                 float v00 = src[(size_t)y0 * lw + x0];

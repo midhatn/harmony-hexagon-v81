@@ -13392,10 +13392,11 @@ static int engine_export_state_impl(q4_engine_t *eng,
         eng->cur_state_hash, eng->ckpt_state_hash, eng->kv_pos,
         skip_df_ring ? 0u : eng->dflash2_kv_pos, eng->last_token, eng->r_trunk_last_idx
     };
-    out_state->aux_data = (uint8_t *)malloc(sizeof(meta));
+    const size_t aux_b = sizeof(meta);
+    out_state->aux_data = (uint8_t *)malloc(aux_b);
     if (!out_state->aux_data) return -1;
-    memcpy(out_state->aux_data, &meta, sizeof(meta));
-    out_state->aux_bytes = sizeof(meta);
+    memcpy(out_state->aux_data, &meta, aux_b);
+    out_state->aux_bytes = aux_b;
     return 0;
 }
 

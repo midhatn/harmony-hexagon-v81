@@ -1080,38 +1080,45 @@ bool q4_ocr_text_needs_margin_reread(const char *utf8, float conf) {
 }
 
 static bool has_arabic_decimal_cp(const char *utf8) {
-    if (!utf8) return false;
-    const uint8_t *p = (const uint8_t *)utf8;
-    for (; *p; p++) {
-        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
+    if (!utf8 || utf8[0] == '\0') return false;
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i + 1u < len; i++) {
+        if ((uint8_t)utf8[i] == 0xD9u && (uint8_t)utf8[i + 1u] == 0xABu) return true; /* U+066B */
     }
     return false;
 }
 
 static bool has_any_decimal_sep(const char *utf8) {
-    if (!utf8) return false;
-    const uint8_t *p = (const uint8_t *)utf8;
-    for (; *p; p++) {
-        if (p[0] == 0xD9u && p[1] == 0xABu) return true; /* U+066B */
-        if (p[0] == 0xD8u && p[1] == 0x8Cu) return true; /* U+060C */
-        if (p[0] == '.' || p[0] == ',') return true;
+    if (!utf8 || utf8[0] == '\0') return false;
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i < len; i++) {
+        const uint8_t b0 = (uint8_t)utf8[i];
+        if (b0 == '.' || b0 == ',') return true;
+        if (i + 1u < len) {
+            const uint8_t b1 = (uint8_t)utf8[i + 1u];
+            if (b0 == 0xD9u && b1 == 0xABu) return true; /* U+066B */
+            if (b0 == 0xD8u && b1 == 0x8Cu) return true; /* U+060C */
+        }
     }
     return false;
 }
 
 static void extract_digits_only(const char *utf8, char *out, size_t cap) {
     size_t pos = 0u;
-    if (!utf8 || cap == 0u) { if (cap > 0u) out[0] = '\0'; return; }
-    const uint8_t *p = (const uint8_t *)utf8;
-    while (*p && pos + 1u < cap) {
-        if (*p >= '0' && *p <= '9') {
-            out[pos++] = (char)*p;
-            p++;
-        } else if (p[0] == 0xD9u && p[1] >= 0xA0u && p[1] <= 0xA9u) {
-            out[pos++] = (char)('0' + (p[1] - 0xA0u));
-            p += 2u;
+    if (cap == 0u) return;
+    if (!utf8 || utf8[0] == '\0') { out[0] = '\0'; return; }
+    const size_t len = strlen(utf8);
+    for (size_t i = 0u; i < len && pos + 1u < cap; ) {
+        const uint8_t b0 = (uint8_t)utf8[i];
+        if (b0 >= '0' && b0 <= '9') {
+            out[pos++] = (char)b0;
+            i++;
+        } else if (b0 == 0xD9u && i + 1u < len &&
+                   (uint8_t)utf8[i + 1u] >= 0xA0u && (uint8_t)utf8[i + 1u] <= 0xA9u) {
+            out[pos++] = (char)('0' + ((uint8_t)utf8[i + 1u] - 0xA0u));
+            i += 2u;
         } else {
-            p++;
+            i++;
         }
     }
     out[pos] = '\0';

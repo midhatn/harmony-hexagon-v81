@@ -60,21 +60,29 @@ void q4_visual_cache_make_key(const void *payload,
 
     const uint64_t plen64 = (uint64_t)payload_len;
     const uint64_t vplen64 = (uint64_t)vp_len;
-    uint32_t meta[9] = {
+    const uint32_t meta[9] = {
         src_w, src_h, min_px, max_px, flags,
         (uint32_t)(plen64 & 0xFFFFFFFFULL), (uint32_t)(plen64 >> 32),
         (uint32_t)(vplen64 & 0xFFFFFFFFULL), (uint32_t)(vplen64 >> 32)
     };
+    uint8_t meta_bytes[sizeof(meta)];
+    for (size_t i = 0u; i < 9u; i++) {
+        const uint32_t v = meta[i];
+        meta_bytes[i * 4u + 0u] = (uint8_t)(v & 0xFFu);
+        meta_bytes[i * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+        meta_bytes[i * 4u + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+        meta_bytes[i * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+    }
 
     q4_sha256_ctx_t sctx;
     q4_sha256_init(&sctx);
-    q4_sha256_update(&sctx, meta, sizeof(meta));
+    q4_sha256_update(&sctx, meta_bytes, sizeof(meta_bytes));
     if (vp_len > 0u) q4_sha256_update(&sctx, vp, vp_len);
     if (payload && payload_len > 0u) q4_sha256_update(&sctx, payload, payload_len);
     q4_sha256_final(&sctx, out_key->sha256);
 
     uint64_t h = 14695981039346656037ULL;
-    h = fnv1a_update(h, meta, sizeof(meta));
+    h = fnv1a_update(h, meta_bytes, sizeof(meta_bytes));
     if (vp_len > 0u) h = fnv1a_update(h, vp, vp_len);
     if (payload && payload_len > 0u) h = fnv1a_update(h, payload, payload_len);
 
@@ -99,10 +107,14 @@ static bool key_equal(const q4_visual_cache_key_t *a, const q4_visual_cache_key_
 }
 
 static void list_unlink(q4_visual_cache_t *c, vis_cache_node_t *n) {
-    if (n->prev) n->prev->next = n->next;
-    else         c->head       = n->next;
-    if (n->next) n->next->prev = n->prev;
-    else         c->tail       = n->prev;
+    vis_cache_node_t *prev = n->prev;
+    vis_cache_node_t *next = n->next;
+    if (prev == n) prev = NULL;
+    if (next == n) next = NULL;
+    if (n == c->head || !prev) c->head = next;
+    if (prev)                  prev->next = next;
+    if (n == c->tail || !next) c->tail = prev;
+    if (next)                  next->prev = prev;
     n->prev = NULL;
     n->next = NULL;
 }

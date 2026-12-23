@@ -161,6 +161,10 @@ void q4_img_sha256_update(q4_img_sha256_ctx_t *ctx, const void *data, size_t len
 
 void q4_img_sha256_final(q4_img_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     if (!ctx || !out_digest) return;
+    if (ctx->buf_len >= 64u) {
+        memset(out_digest, 0, 32u);
+        return;
+    }
     uint64_t total_bits = ctx->total_bytes * 8ULL;
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56u) {
@@ -873,7 +877,7 @@ static bool vcache_stamp_path(const char *cache_dir,
                               char *out_path,
                               size_t out_cap) {
     if (!cache_dir || !pack_path || !out_path || out_cap < 64u) return false;
-    uint8_t digest[32];
+    uint8_t digest[32] = {0};
     q4_img_sha256_buf(pack_path, strlen(pack_path), digest);
     char hex[33];
     static const char k_hex[] = "0123456789abcdef";

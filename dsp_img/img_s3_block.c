@@ -400,7 +400,8 @@ int q4_img_s3_block_run(q4_img_session_t *sess, const q4_img_s3_block_params_t *
     size_t ffn_tok_floats = 0u, ffn_tok_b = 0u;
     if (!q4_img_mul_size(fuse_swiglu ? 1u : 2u, (size_t)M_mlp, &ffn_tok_floats) ||
         !q4_img_add_size((size_t)H, ffn_tok_floats, &ffn_tok_floats) ||
-        !q4_img_mul_size(ffn_tok_floats, sizeof(float), &ffn_tok_b)) {
+        !q4_img_mul_size(ffn_tok_floats, sizeof(float), &ffn_tok_b) ||
+        ffn_tok_b == 0u) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -730,7 +731,8 @@ int q4_img_moe_chunk_run(q4_img_session_t *sess, const q4_img_moe_chunk_params_t
     size_t tok_floats = 0u, tok_bytes = 0u;
     if (!q4_img_mul_size(fuse_swiglu ? 1u : 2u, (size_t)I, &tok_floats) ||
         !q4_img_add_size((size_t)H, tok_floats, &tok_floats) ||
-        !q4_img_mul_size(tok_floats, sizeof(float), &tok_bytes)) {
+        !q4_img_mul_size(tok_floats, sizeof(float), &tok_bytes) ||
+        tok_bytes == 0u) {
         return Q4_ERR_INVALID_ARG;
     }
     const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)

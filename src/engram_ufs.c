@@ -872,6 +872,7 @@ static void *engram_worker_main(void *p) {
     uint8_t *scratch = ctx->scratch[wa->tid];
     size_t scap = ctx->scratch_size;
     free(wa);
+    if (!scratch) return NULL;
     (void)q4_thread_pin_non_prime(true);
 
     for (;;) {
@@ -1008,7 +1009,7 @@ static void *engram_worker_main(void *p) {
                         if (span_ok && rbuf) {
                             pg_ptr  = rbuf + (size_t)(g->page_idx - span_start) * Q4_ENGRAM_P4K_PAGE_BYTES;
                             page_ok = true;
-                        } else {
+                        } else if (scratch) {
                             /* Fallback to individual 4 KiB pread if coalesced bounce allocation failed */
                             const uint64_t poff = job->data_offset + (g->page_idx << 12);
                             ssize_t got = pread(job->fd, scratch, Q4_ENGRAM_P4K_PAGE_BYTES, (off_t)poff);
@@ -1024,7 +1025,7 @@ static void *engram_worker_main(void *p) {
 #endif
                             }
                         }
-                        if (page_ok && job->q4e2_page_crc32) {
+                        if (page_ok && pg_ptr && job->q4e2_page_crc32) {
                             const uint32_t stored = eng_rd_u32_le(pg_ptr + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
                             const uint32_t calc   = eng_crc32(pg_ptr, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
                             if (stored != calc) page_ok = false;
@@ -1033,7 +1034,7 @@ static void *engram_worker_main(void *p) {
                             if (m < 64u && (grp_hit_bits[k] & (1ULL << m))) continue;
                             const eng_p4k_item_t *it = &job->p4k_items[g->start + m];
                             const size_t idx = (size_t)it->out_idx;
-                            if (!page_ok) {
+                            if (!page_ok || !pg_ptr) {
                                 atomic_store_explicit(&job->err, -1, memory_order_release);
                                 if (job->out_fp32) memset(job->out_fp32 + idx * job->dim, 0, job->dim * sizeof(float));
                                 if (job->out_raw)  memset(job->out_raw + idx * job->row_bytes, 0, job->row_bytes);

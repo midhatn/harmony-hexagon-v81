@@ -1628,6 +1628,7 @@ static void trim_ascii_slice(const char *s, size_t len, const char **out_p, size
 
 typedef struct parsed_param {
     char *key;
+    size_t key_len;
     char *json_val;
 } parsed_param_t;
 
@@ -1751,6 +1752,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
                                     char **out_name, sb_t *out_args) {
     *out_name = NULL;
     sb_clear(out_args);
+    if (!body || body_len == 0u) return false;
 
     size_t pos = 0;
     if (pos < body_len && body[pos] == '\n') pos++;
@@ -1837,6 +1839,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
                 cap_params = nc;
             }
             params[n_params].key = key;
+            params[n_params].key_len = kl;
             params[n_params].json_val = val_json;
             n_params++;
         }
@@ -1845,7 +1848,7 @@ static bool parse_call_body_to_json(const q4_tool_detector_t *det,
     sb_putc(out_args, '{');
     for (size_t i = 0; i < n_params; i++) {
         if (i > 0) sb_append(out_args, ", ", 2);
-        sb_append_json_str(out_args, params[i].key, strlen(params[i].key));
+        sb_append_json_str(out_args, params[i].key, params[i].key_len);
         sb_append(out_args, ": ", 2);
         sb_append_cstr(out_args, params[i].json_val);
         free(params[i].key);
@@ -1932,7 +1935,7 @@ static int param_close_follower_state(const char *buf, size_t len, size_t after,
 static void det_fsm_step_streaming_ex(q4_tool_detector_t *det, bool end_is_body_end) {
     for (;;) {
         const char *buf = det->scratch.data ? det->scratch.data : "";
-        size_t len = det->scratch.len;
+        size_t len = det->scratch.data ? det->scratch.len : 0u;
 
         if (det->fsm == FSM_EXPECT_FUNC) {
             /* Strip optional leading '\n' right after <tool_call> */
@@ -2232,7 +2235,7 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
             det_fsm_step_streaming_ex(det, true);
             if (det->cur_call_opened) {
                 const char *buf = det->scratch.data ? det->scratch.data : "";
-                size_t len = det->scratch.len;
+                size_t len = det->scratch.data ? det->scratch.len : 0u;
                 if (det->fsm == FSM_STREAM_STR_VAL) {
                     size_t rem = trim_eof_param_close(buf, len);
                     if (rem > 0) {
@@ -2275,7 +2278,8 @@ bool q4_tool_detector_push_token(q4_tool_detector_t *det,
             sb_init(&args_json);
             if (parse_call_body_to_json(det,
                                         det->scratch.data ? det->scratch.data : "",
-                                        det->scratch.len, &fn_name, &args_json)) {
+                                        det->scratch.data ? det->scratch.len : 0u,
+                                        &fn_name, &args_json)) {
                 det_record_call(det, fn_name,
                                 args_json.data ? args_json.data : "{}",
                                 args_json.data ? args_json.len : 2,
@@ -2407,7 +2411,8 @@ void q4_tool_detector_push_text(q4_tool_detector_t *det,
         sb_init(&args_json);
         if (parse_call_body_to_json(det,
                                     norm_body.data ? norm_body.data : "",
-                                    norm_body.len, &fn_name, &args_json)) {
+                                    norm_body.data ? norm_body.len : 0u,
+                                    &fn_name, &args_json)) {
             det_record_call(det, fn_name,
                             args_json.data ? args_json.data : "{}",
                             args_json.data ? args_json.len : 2,

@@ -282,11 +282,13 @@ if [[ "${RUN_ANALYZER}" == "1" ]]; then
     ARRAY_BOUND_CHECKER=""
     if [[ -n "${CLANG_BIN}" ]]; then
         ANALYZER_MODE="clang"
-        if "${CLANG_BIN}" -cc1 -analyzer-checker-help 2>/dev/null | grep -q "security\.ArrayBound"; then
+        _chk_std="$("${CLANG_BIN}" -cc1 -analyzer-checker-help 2>/dev/null || true)"
+        _chk_alpha="$("${CLANG_BIN}" -cc1 -analyzer-checker-help-alpha 2>/dev/null || true)"
+        if grep -q "security\.ArrayBound" <<< "${_chk_std}"; then
             ARRAY_BOUND_CHECKER=",security.ArrayBound"
-        elif "${CLANG_BIN}" -cc1 -analyzer-checker-help-alpha 2>/dev/null | grep -q "alpha\.security\.ArrayBoundV2"; then
+        elif grep -q "alpha\.security\.ArrayBoundV2" <<< "${_chk_alpha}"; then
             ARRAY_BOUND_CHECKER=",alpha.security.ArrayBoundV2"
-        elif "${CLANG_BIN}" -cc1 -analyzer-checker-help-alpha 2>/dev/null | grep -q "alpha\.security\.ArrayBound"; then
+        elif grep -q "alpha\.security\.ArrayBound" <<< "${_chk_alpha}"; then
             ARRAY_BOUND_CHECKER=",alpha.security.ArrayBound"
         fi
         echo "--- [Stage 3/3] Clang Static Analyzer (core,unix,security,deadcode${ARRAY_BOUND_CHECKER}; STRICT_HIGH_BUGS=${STRICT_HIGH_BUGS}) ---"
@@ -452,10 +454,10 @@ for lf in logs:
 top_str = ", ".join(f"{k}={v}" for k, v in by_checker.most_common(6)) or "none"
 status = "FAIL" if (compile_errs > 0 or (strict_high and len(high_findings) > 0)) else "PASS"
 print(f"  [{status}] {mod_name:6s} | TUs={len(logs):2d} | compile_errs={compile_errs} | analyzer_warns={total_warns:3d} | high={len(high_findings):2d} | checkers: {top_str}")
-for hf in high_findings[:15]:
+for hf in high_findings[:60]:
     print(f"    [HIGH] {hf}")
-if len(high_findings) > 15:
-    print(f"    ... ({len(high_findings) - 15} more high findings; see {mod_dir})")
+if len(high_findings) > 60:
+    print(f"    ... ({len(high_findings) - 60} more high findings; see {mod_dir})")
 sys.exit(1 if status == "FAIL" else 0)
 PYEOF
         }
@@ -537,7 +539,7 @@ PYEOF
                 [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
             done
             if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then
-                DSP_FLAGS="-std=c11 -O1 -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
                 run_module_analyze "dsp" "${DSP_FLAGS}" "${DSP_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
             fi
         fi

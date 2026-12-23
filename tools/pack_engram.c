@@ -423,15 +423,23 @@ int main(int argc, char** argv) {
     setvbuf(fs, NULL, _IONBF, 0);
     setvbuf(fd, NULL, _IONBF, 0);
 
-    if (fwrite(&hdr, 1, sizeof(hdr), fd) != sizeof(hdr)) { fprintf(stderr, "Write header failed\n"); return 1; }
-    if (fseek64(fs, (int64_t)src.abs_offset, SEEK_SET) != 0) { fprintf(stderr, "Seek failed\n"); return 1; }
+    if (fwrite(&hdr, 1, sizeof(hdr), fd) != sizeof(hdr)) { fprintf(stderr, "Write header failed\n"); fclose(fs); fclose(fd); return 1; }
+    if (fseek64(fs, (int64_t)src.abs_offset, SEEK_SET) != 0) { fprintf(stderr, "Seek failed\n"); fclose(fs); fclose(fd); return 1; }
 
     const uint64_t chunk_rows = 262144ULL; /* 64 MiB BF16 */
     const size_t src_rb = (size_t)(src.dim * 2);
     uint8_t* in_buf = (uint8_t*)malloc(chunk_rows * src_rb);
     uint8_t* out_buf = (q4_qt == Q4_QT_BF16) ? in_buf : (uint8_t*)malloc(chunk_rows * out_rb);
-    if (!in_buf || !out_buf) { fprintf(stderr, "OOM\n"); return 1; }
+    if (!in_buf || !out_buf) {
+        fprintf(stderr, "OOM\n");
+        if (out_buf && out_buf != in_buf) free(out_buf);
+        free(in_buf);
+        fclose(fs);
+        fclose(fd);
+        return 1;
+    }
 
+    int err_rc = 0;
     double t0 = now_sec();
     uint64_t done = 0;
     uint64_t total_out = Q4_ALIGN_PAGE;
@@ -439,25 +447,31 @@ int main(int argc, char** argv) {
         uint64_t nr = src.num_rows - done;
         if (nr > chunk_rows) nr = chunk_rows;
         size_t ib = (size_t)nr * src_rb;
-        if (read_exact(fs, in_buf, ib) != 0) { fprintf(stderr, "Read err at row %llu\n", (unsigned long long)done); return 1; }
+        if (read_exact(fs, in_buf, ib) != 0) { fprintf(stderr, "Read err at row %llu\n", (unsigned long long)done); err_rc = 1; break; }
         size_t ob = (size_t)nr * out_rb;
         if (q4_qt != Q4_QT_BF16) {
-            if (ggml_ref_quantize_bf16(dst_ggml, (const uint16_t*)in_buf, out_buf, (int64_t)src.dim, (int64_t)nr, threads) != 0) return 1;
+            if (ggml_ref_quantize_bf16(dst_ggml, (const uint16_t*)in_buf, out_buf, (int64_t)src.dim, (int64_t)nr, threads) != 0) { err_rc = 1; break; }
         }
-        if (fwrite(out_buf, 1, ob, fd) != ob) { fprintf(stderr, "Write err at row %llu\n", (unsigned long long)done); return 1; }
+        if (fwrite(out_buf, 1, ob, fd) != ob) { fprintf(stderr, "Write err at row %llu\n", (unsigned long long)done); err_rc = 1; break; }
         done += nr;
         total_out += ob;
     }
-    uint64_t rem = total_out % Q4_ALIGN_PAGE;
-    if (rem != 0) {
-        uint8_t zeros[Q4_ALIGN_PAGE] = {0};
-        size_t pad = (size_t)(Q4_ALIGN_PAGE - rem);
-        if (fwrite(zeros, 1, pad, fd) != pad) return 1;
-        total_out += pad;
+    if (err_rc == 0) {
+        uint64_t rem = total_out % Q4_ALIGN_PAGE;
+        if (rem != 0) {
+            uint8_t zeros[Q4_ALIGN_PAGE] = {0};
+            size_t pad = (size_t)(Q4_ALIGN_PAGE - rem);
+            if (fwrite(zeros, 1, pad, fd) != pad) err_rc = 1;
+            else total_out += pad;
+        }
     }
     if (out_buf != in_buf) free(out_buf);
     free(in_buf);
     fclose(fs);
+    if (err_rc != 0) {
+        fclose(fd);
+        return 1;
+    }
     fclose(fd);
 
     double dt = now_sec() - t0;
