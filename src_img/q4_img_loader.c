@@ -512,14 +512,20 @@ int q4_img_file_verify_payload_sha256(const q4_img_file_t *f) {
     uint8_t *buf = (uint8_t *)malloc(chunk_sz);
     if (!buf) return Q4_IMG_ERR_OOM;
 
-    /* Authenticate the 4096-byte Q4IM header (with payload_sha256 zeroed) first */
-    uint8_t hdr_bytes[sizeof(q4_img_header_t)];
-    memcpy(hdr_bytes, &f->hdr, sizeof(hdr_bytes));
-    memset(hdr_bytes + offsetof(q4_img_header_t, payload_sha256), 0, 32u);
-
+    /* Authenticate the 4096-byte Q4IM header (with payload_sha256 zeroed) when
+     * Q4_IMG_FLAG_HDR_AUTH_SHA256 is set (v3.0.1+ packs, #126). Stripping the
+     * flag on a header-authenticated pack cannot downgrade because
+     * SHA256(payload) != SHA256(hdr_zeroed || payload). Legacy v3.0.0 HF packs
+     * verify payload_sha256 over [tensor_table_off .. total_file_bytes) while
+     * full-file SHA-256 pinning covers all header bytes on download. */
     q4_img_sha256_ctx_t ctx;
     q4_img_sha256_init(&ctx);
-    q4_img_sha256_update(&ctx, hdr_bytes, sizeof(hdr_bytes));
+    if ((f->hdr.flags & Q4_IMG_FLAG_HDR_AUTH_SHA256) != 0u) {
+        uint8_t hdr_bytes[sizeof(q4_img_header_t)];
+        memcpy(hdr_bytes, &f->hdr, sizeof(hdr_bytes));
+        memset(hdr_bytes + offsetof(q4_img_header_t, payload_sha256), 0, 32u);
+        q4_img_sha256_update(&ctx, hdr_bytes, sizeof(hdr_bytes));
+    }
 
     uint64_t off = f->hdr.tensor_table_off;
     uint64_t rem = f->hdr.total_file_bytes - off;

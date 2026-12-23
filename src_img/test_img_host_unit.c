@@ -161,6 +161,7 @@ static int write_mock_q4img(const char *path,
     }
 
     /* Compute FIPS 180-4 SHA-256 over zeroed-hash header + [tensor_table_off .. total_file_bytes) (#126) */
+    hdr.flags |= Q4_IMG_FLAG_HDR_AUTH_SHA256;
     q4_img_compute_file_sha256(&hdr, img + tbl_off, (size_t)(total_bytes - tbl_off), hdr.payload_sha256);
     memcpy(img, &hdr, sizeof(hdr));
 
@@ -690,6 +691,7 @@ static int write_stub_valid_ming_te_pack(const char *path) {
         descs[i].byte_size   = 0u;
     }
 
+    hdr.flags |= Q4_IMG_FLAG_HDR_AUTH_SHA256;
     q4_img_compute_file_sha256(&hdr, img + tbl_off, (size_t)(total_sz - tbl_off), hdr.payload_sha256);
     memcpy(img, &hdr, sizeof(hdr));
     FILE *fp = fopen(path, "wb");
@@ -3230,6 +3232,7 @@ static int write_synthetic_ming_te_pack(const char *path,
         }
     }
 
+    hdr.flags |= Q4_IMG_FLAG_HDR_AUTH_SHA256;
     q4_img_compute_file_sha256(&hdr, img + tbl_off, (size_t)(total_bytes - tbl_off), hdr.payload_sha256);
     memcpy(img, &hdr, sizeof(hdr));
     FILE *fp = fopen(path, "wb");
@@ -3441,6 +3444,7 @@ static int write_synthetic_ming_dit_pack(const char *path,
     }
 
     memcpy(img + tbl_off, descs, (size_t)tbl_sz);
+    hdr.flags |= Q4_IMG_FLAG_HDR_AUTH_SHA256;
     q4_img_compute_file_sha256(&hdr, img + tbl_off, (size_t)(total_sz - tbl_off), hdr.payload_sha256);
     memcpy(img, &hdr, sizeof(hdr));
     FILE *fp = fopen(path, "wb");
@@ -4267,7 +4271,7 @@ static void test_v301_security_codec_and_robustness_fixes(void) {
         snprintf(p_off,    sizeof(p_off),    "/tmp/q4img_v301_off_%ld.q4img",  (long)getpid());
         char err[256] = {0};
 
-        /* Tamper PoC: flip license_spdx & flags in 4096B header without touching payload -> Q4_IMG_ERR_SHA256 */
+        /* Tamper PoC: flip license_spdx & flags (and attempt HDR_AUTH strip downgrade) -> Q4_IMG_ERR_SHA256 */
         bool tamp_ok = (write_mock_q4img(p_tamper, Q4_IMG_ARCH_Z_IMAGE_TURBO, Q4_IMG_COMP_DIT,
                                          0u, "BYOM-RESEARCH-NC", 16u, 2u, 4096u, false, false) == 0);
         if (tamp_ok) {
@@ -4283,7 +4287,54 @@ static void test_v301_security_codec_and_robustness_fixes(void) {
             q4_img_file_t *ft = NULL;
             tamp_ok = (q4_img_file_open(p_tamper, true, false, &ft, err, sizeof(err)) == Q4_IMG_ERR_SHA256 &&
                        ft == NULL);
+            /* Downgrade PoC: stripping Q4_IMG_FLAG_HDR_AUTH_SHA256 MUST STILL fail closed */
+            if (tamp_ok) {
+                FILE *fp2 = fopen(p_tamper, "r+b");
+                if (fp2 && fread(&h, 1u, sizeof(h), fp2) == sizeof(h)) {
+                    h.flags &= ~Q4_IMG_FLAG_HDR_AUTH_SHA256;
+                    fseek(fp2, 0L, SEEK_SET);
+                    (void)fwrite(&h, 1u, sizeof(h), fp2);
+                }
+                if (fp2) fclose(fp2);
+                q4_img_file_t *ft2 = NULL;
+                tamp_ok = (q4_img_file_open(p_tamper, true, false, &ft2, err, sizeof(err)) == Q4_IMG_ERR_SHA256 &&
+                           ft2 == NULL);
+            }
         }
+        /* Legacy v3.0.0 HF pack compatibility: payload_sha256 = SHA256(payload) without HDR_AUTH flag opens OK */
+        bool legacy_ok = (write_mock_q4img(p_tamper, Q4_IMG_ARCH_MING_IMAGE_02, Q4_IMG_COMP_DIT,
+                                           Q4_IMG_FLAG_COMMERCIAL_OK, "MIT", 16u, 2u, 4096u, false, false) == 0);
+        if (legacy_ok) {
+            FILE *fp = fopen(p_tamper, "r+b");
+            if (fp) {
+                fseek(fp, 0L, SEEK_END);
+                long fsz = ftell(fp);
+                fseek(fp, 0L, SEEK_SET);
+                uint8_t *buf = (fsz > (long)sizeof(q4_img_header_t)) ? (uint8_t *)malloc((size_t)fsz) : NULL;
+                if (buf && fread(buf, 1u, (size_t)fsz, fp) == (size_t)fsz) {
+                    q4_img_header_t lh;
+                    memcpy(&lh, buf, sizeof(lh));
+                    lh.flags &= ~Q4_IMG_FLAG_HDR_AUTH_SHA256;
+                    q4_img_sha256(buf + lh.tensor_table_off, (size_t)(lh.total_file_bytes - lh.tensor_table_off),
+                                  lh.payload_sha256);
+                    memcpy(buf, &lh, sizeof(lh));
+                    fseek(fp, 0L, SEEK_SET);
+                    (void)fwrite(buf, 1u, (size_t)fsz, fp);
+                } else {
+                    legacy_ok = false;
+                }
+                free(buf);
+                fclose(fp);
+            } else {
+                legacy_ok = false;
+            }
+            if (legacy_ok) {
+                q4_img_file_t *fl = NULL;
+                legacy_ok = (q4_img_file_open(p_tamper, true, false, &fl, err, sizeof(err)) == Q4_IMG_OK && fl != NULL);
+                if (fl) q4_img_file_close(fl);
+            }
+        }
+        tamp_ok = tamp_ok && legacy_ok;
 
         /* All-zero payload_sha256 rejected */
         bool zero_ok = (write_mock_q4img(p_zero, Q4_IMG_ARCH_Z_IMAGE_TURBO, Q4_IMG_COMP_DIT,
