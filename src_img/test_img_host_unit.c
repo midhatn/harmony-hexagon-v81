@@ -3249,13 +3249,15 @@ static int write_synthetic_ming_te_pack(const char *path,
 /* Build a valid 34-block Ming-Image-0.2-Design (13 globals) or Design-Layer (15 globals with
  * cap_pad_token [1,3840] & x_pad_token [3840]) synthetic .q4img file sharing one compact W4_G64
  * block slab so full create + prepare_caption + step_vpred_layers runs cleanly under ASan/UBSan! */
-static int write_synthetic_ming_dit_pack(const char *path,
-                                         bool with_pad_tokens,
-                                         float cap_pad_val,
-                                         float x_pad_val) {
+static int write_synthetic_ming_dit_pack_layers(const char *path,
+                                                bool with_pad_tokens,
+                                                float cap_pad_val,
+                                                float x_pad_val,
+                                                uint32_t n_main_layers) {
+    if (n_main_layers == 0u || n_main_layers > 30u) n_main_layers = 2u;
     const uint32_t H = 3840u, MLP = 10240u, HD = 128u, TD = 256u, TH = 1024u, CD = 2560u, PD = 64u;
     const uint32_t n_globals = with_pad_tokens ? 15u : 13u;
-    const uint32_t n_tensors = n_globals + 2u * 11u + 32u * 13u; /* 451 or 453 */
+    const uint32_t n_tensors = n_globals + 2u * 11u + (n_main_layers + 2u) * 13u;
 
     const uint64_t tbl_off  = 4096ULL;
     const uint64_t tbl_sz   = (uint64_t)n_tensors * (uint64_t)sizeof(q4_img_tensor_desc_t);
@@ -3329,7 +3331,7 @@ static int write_synthetic_ming_dit_pack(const char *path,
     int16_t blk_ids[34];
     bool    blk_ada[34];
     uint32_t nb = 0u;
-    for (uint32_t i = 0u; i < 30u; i++) { blk_ids[nb] = (int16_t)i;          blk_ada[nb++] = true;  }
+    for (uint32_t i = 0u; i < n_main_layers; i++) { blk_ids[nb] = (int16_t)i; blk_ada[nb++] = true; }
     for (uint32_t i = 0u; i < 2u;  i++) { blk_ids[nb] = (int16_t)(1000 + i); blk_ada[nb++] = false; }
     for (uint32_t i = 0u; i < 2u;  i++) { blk_ids[nb] = (int16_t)(2000 + i); blk_ada[nb++] = true;  }
 
@@ -3387,7 +3389,7 @@ static int write_synthetic_ming_dit_pack(const char *path,
     hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK;
     hdr.hidden_size      = H;
     hdr.mlp_dim          = MLP;
-    hdr.n_single_layers  = 30u;
+    hdr.n_single_layers  = n_main_layers;
     hdr.n_heads          = 30u;
     hdr.n_kv_heads       = 30u;
     hdr.head_dim         = HD;
@@ -3456,6 +3458,16 @@ static int write_synthetic_ming_dit_pack(const char *path,
     free(img);
     free(descs);
     return rc;
+}
+
+static int write_synthetic_ming_dit_pack(const char *path,
+                                         bool with_pad_tokens,
+                                         float cap_pad_val,
+                                         float x_pad_val) {
+    /* 2 main S3-DiT layers + 2 context_refiner + 2 noise_refiner = 6 full 3840x10240 blocks:
+     * exercises 100% of ping-pong, FBCache, yield/resume, preemption & Design-Layer paths
+     * without burning 8+ minutes in -O1 ASan/UBSan or GitHub Actions CI. */
+    return write_synthetic_ming_dit_pack_layers(path, with_pad_tokens, cap_pad_val, x_pad_val, 2u);
 }
 
 static void test_v31_ming_vision_and_design_layer(void) {

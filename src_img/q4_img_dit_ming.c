@@ -133,6 +133,7 @@ struct q4_img_ming_dit {
     uint32_t layer_count;  /* g_cnt: 1 (default single image) .. Q4_IMG_MING_MAX_LAYERS (8) */
 
     /* Canonical validated block index tables */
+    uint32_t           n_layers; /* 1..MING_DIT_N_LAYERS (30 for full Ming-Image-0.2-Design) */
     ming_blk_indices_t ctx_ref[MING_DIT_N_REFINER];
     ming_blk_indices_t noise_ref[MING_DIT_N_REFINER];
     ming_blk_indices_t layers[MING_DIT_N_LAYERS];
@@ -635,7 +636,11 @@ static int bind_ming_dit_globals(const q4_img_file_t *f, ming_dit_global_bind_t 
 
 bool q4_img_ming_dit_file_valid(const q4_img_file_t *dit_file) {
     if (!dit_file || dit_file->hdr.arch_id != (uint32_t)Q4_IMG_ARCH_MING_IMAGE_02) return false;
-    return (dit_file->tensor_count >= 451u &&
+    uint32_t nl = dit_file->hdr.n_single_layers;
+    if (nl == 0u) nl = MING_DIT_N_LAYERS;
+    if (nl > MING_DIT_N_LAYERS) return false;
+    const uint32_t min_tensors = 13u + 2u * 11u + 2u * 13u + nl * 13u; /* 451 for 30L */
+    return (dit_file->tensor_count >= min_tensors &&
             dit_file->hdr.hidden_size == MING_DIT_DIM &&
             dit_file->hdr.in_channels == 16u);
 }
@@ -698,12 +703,17 @@ int q4_img_ming_dit_create(const q4_img_file_t *dit_file,
         if ((rc = load_bf16_pad_token_f32(dit_file, gb.x_pad_token, MING_DIT_DIM, &d->x_pad_token)) != Q4_IMG_OK) goto fail;
     }
 
-    /* Validate all 34 transformer blocks */
+    d->n_layers = (dit_file->hdr.n_single_layers > 0u &&
+                   dit_file->hdr.n_single_layers <= MING_DIT_N_LAYERS)
+                      ? dit_file->hdr.n_single_layers
+                      : MING_DIT_N_LAYERS;
+
+    /* Validate refiner + main transformer blocks (4 + d->n_layers, 34 for full 30L pack) */
     for (uint32_t i = 0u; i < MING_DIT_N_REFINER; i++) {
         if ((rc = bind_ming_block(dit_file, (int16_t)(1000 + i), false, -1,             &d->ctx_ref[i]))   != Q4_IMG_OK) goto fail;
         if ((rc = bind_ming_block(dit_file, (int16_t)(2000 + i), true,  (int32_t)i,     &d->noise_ref[i])) != Q4_IMG_OK) goto fail;
     }
-    for (uint32_t i = 0u; i < MING_DIT_N_LAYERS; i++) {
+    for (uint32_t i = 0u; i < d->n_layers; i++) {
         if ((rc = bind_ming_block(dit_file, (int16_t)i, true, (int32_t)(MING_DIT_N_REFINER + i), &d->layers[i])) != Q4_IMG_OK) goto fail;
     }
 
@@ -1663,8 +1673,8 @@ int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
     d->glue_ms += (double)(q4_img_now_ns() - tg1) * 1e-6;
     if (rc != Q4_IMG_OK) { free(U); free(umask); return rc; }
 
-    /* 5. Run 30-layer main S3-DiT (blk=0..29) in-place on T1 with Path A/B + FBCache */
-    rc = run_ming_s3_sequence(d, d->layers, MING_DIT_N_LAYERS,
+    /* 5. Run main S3-DiT layers (blk=0..n_layers-1; 30L for full pack) in-place on T1 with Path A/B + FBCache */
+    rc = run_ming_s3_sequence(d, d->layers, d->n_layers,
                               U, n_tot, t_emb, ucos, usin, umask,
                               true, n_img, step_idx, total_steps, io_pcycles);
     free(ucos); free(usin); free(umask);
