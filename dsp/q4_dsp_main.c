@@ -491,9 +491,24 @@ static void q4_idle_watch_entry(void *arg) {
         uint64_t sleep_us = 0ULL;
         q4_dcvs_poll_action_t act = q4_dcvs_poll_check(&s->dcvs, now_us, &sleep_us);
         if (act == Q4_DCVS_POLL_ENTER_SLEEP) {
-            (void)q4_dcvs_enter_deep_sleep(&s->dcvs, now_us, 0);
+            int32_t erc = q4_dcvs_enter_deep_sleep(&s->dcvs, now_us, 0);
             q4_session_sync_dcvs_mirrors_locked(s);
-            q4_futex_unlock(&s->pwr_lock);
+            if (erc != 0 &&
+                s->dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP &&
+                atomic_load_explicit(&s->idle_watch_stop, memory_order_acquire) == 0u) {
+                /* #189-3 + #214-18: Bounded 10 ms backoff outside pwr_lock when quiesce aborts
+                 * (e.g. async HMX worker busy), publishing idle_watch_in_timer BEFORE unlock
+                 * so q4_idle_watch_stop() never misses a deferrable timer under LPM_ENABLE_ALL. */
+                atomic_store_explicit(&s->idle_watch_in_timer, 1u, memory_order_release);
+                q4_futex_unlock(&s->pwr_lock);
+                if (atomic_load_explicit(&s->idle_watch_stop, memory_order_acquire) == 0u &&
+                    atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) == 0u) {
+                    qurt_sleep(10000u);
+                }
+                atomic_store_explicit(&s->idle_watch_in_timer, 0u, memory_order_release);
+            } else {
+                q4_futex_unlock(&s->pwr_lock);
+            }
             continue;
         }
         if (act == Q4_DCVS_POLL_PARK) {
@@ -504,15 +519,23 @@ static void q4_idle_watch_entry(void *arg) {
             }
             continue;
         }
-        q4_futex_unlock(&s->pwr_lock);
         if (sleep_us > 0ULL &&
+            s->dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP &&
             atomic_load_explicit(&s->idle_watch_stop, memory_order_acquire) == 0u) {
             /* Cap each countdown sleep step to 100 ms so q4_dsp_close() joins promptly
-             * regardless of idle_timeout_ms; DEEP_SLEEP / active use Q4_DCVS_POLL_PARK (0 wakeups). */
+             * regardless of idle_timeout_ms; DEEP_SLEEP / active use Q4_DCVS_POLL_PARK (0 wakeups).
+             * #214-18: Publish idle_watch_in_timer BEFORE unlocking pwr_lock and re-check
+             * dcvs_sleeping == 0u before qurt_sleep() so q4_idle_watch_stop() never deadlocks. */
             if (sleep_us > 100000ULL) sleep_us = 100000ULL;
             atomic_store_explicit(&s->idle_watch_in_timer, 1u, memory_order_release);
-            qurt_sleep((qurt_timer_duration_t)sleep_us);
+            q4_futex_unlock(&s->pwr_lock);
+            if (atomic_load_explicit(&s->idle_watch_stop, memory_order_acquire) == 0u &&
+                atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) == 0u) {
+                qurt_sleep((qurt_timer_duration_t)sleep_us);
+            }
             atomic_store_explicit(&s->idle_watch_in_timer, 0u, memory_order_release);
+        } else {
+            q4_futex_unlock(&s->pwr_lock);
         }
     }
 }
@@ -3652,12 +3675,43 @@ int q4_dsp_run_ring_loop(
                     q4_session_power_end_active(s);
                     pwr_active = 0;
                 }
-                if (atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) {
+                int exit_sleep = 0;
+                q4_futex_lock(&s->pwr_lock);
+                uint64_t pre_us = HAP_perf_get_time_us();
+                if (s->dcvs.state != Q4_DCVS_STATE_ACTIVE || s->dcvs.active_cmds == UINT32_MAX) {
+                    exit_sleep = 1;
+                } else if (q4_dcvs_poll_check(&s->dcvs, pre_us, NULL) == Q4_DCVS_POLL_ENTER_SLEEP) {
+                    q4_idle_watch_nudge_locked(s);
+                    exit_sleep = 1;
+                } else {
+                    /* #214-19: Pin active_cmds across deferrable qurt_sleep(100u) without bumping
+                     * last_activity_us so neither q4_idle_watch_entry nor Q4_OP_SET_POWER_MODE can
+                     * enable HAP_DCVS_LPM_ENABLE_ALL mid-sleep (SM8850 PD kill / ring deadlock). */
+                    s->dcvs.active_cmds++;
+                }
+                q4_futex_unlock(&s->pwr_lock);
+                if (exit_sleep) {
                     break;
                 }
                 qurt_sleep(100u);
+                q4_futex_lock(&s->pwr_lock);
+                if (s->dcvs.active_cmds > 0u) {
+                    s->dcvs.active_cmds--;
+                }
                 uint64_t now_us = HAP_perf_get_time_us();
-                if ((now_us - loop_t0_us) >= slice_us || (now_us - last_act_us) >= idle_exit_us) {
+                if (s->dcvs.active_cmds == 0u &&
+                    s->dcvs.state == Q4_DCVS_STATE_ACTIVE &&
+                    s->dcvs.idle_timeout_us > 0ULL) {
+                    q4_idle_watch_nudge_locked(s);
+                }
+                if (s->dcvs.state != Q4_DCVS_STATE_ACTIVE ||
+                    q4_dcvs_poll_check(&s->dcvs, now_us, NULL) == Q4_DCVS_POLL_ENTER_SLEEP) {
+                    exit_sleep = 1;
+                }
+                q4_futex_unlock(&s->pwr_lock);
+                if (exit_sleep ||
+                    (now_us - loop_t0_us) >= slice_us ||
+                    (now_us - last_act_us) >= idle_exit_us) {
                     break;
                 }
             } else {
