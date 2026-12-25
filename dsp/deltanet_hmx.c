@@ -151,7 +151,9 @@ static inline float dn_silu(float x) {
 }
 
 static inline float dn_softplus(float x) {
-    /* Arm 12 (overflow-free FP32 softplus): relu(x) + log1p(exp(-|x|)). */
+    /* Arm 12 (overflow-free FP32 softplus): relu(x) + log1p(exp(-|x|)).
+     * Guard isnan(x) explicitly: Hexagon libm expf(-NaN) can return 0.0f instead of NaN. */
+    if (isnan(x)) return x;
     float ax = fabsf(x);
     float rx = (x > 0.0f) ? x : 0.0f;
     return rx + log1pf(expf(-ax));
@@ -2761,7 +2763,10 @@ static inline HVX_Vector dn_exp_neg_f32(HVX_Vector x) {
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     const HVX_Vector ki_c    = Q6_Vw_vmax_VwVw(ki, Q6_V_vsplat_R(-126));
     const HVX_Vector ebits   = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ki_c, Q6_V_vsplat_R(127)), 23);
-    return Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
+    const HVX_Vector res     = Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
+    const HVX_VectorPred qnan = Q6_Q_vcmp_gt_VwVw(
+        Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF)), Q6_V_vsplat_R(0x7F800000));
+    return Q6_V_vmux_QVV(qnan, x, res);
 }
 
 /* Degree-6 HVX FP32 exp(x) for x <= 0 (max abs err < 3e-7 on [-87.3, 0], exact 0 for x <= -87.3f).
@@ -2785,7 +2790,10 @@ static inline HVX_Vector dn_exp_neg_f32_deg6(HVX_Vector x) {
     p                        = dn_vadd_f32(dn_vmul_f32(p, f), dn_vsplat_f32(1.0f));
     const HVX_Vector ki_c    = Q6_Vw_vmax_VwVw(ki, Q6_V_vsplat_R(-126));
     const HVX_Vector ebits   = Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ki_c, Q6_V_vsplat_R(127)), 23);
-    return Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
+    const HVX_Vector res     = Q6_V_vmux_QVV(qok, dn_vmul_f32(p, ebits), v_zero);
+    const HVX_VectorPred qnan = Q6_Q_vcmp_gt_VwVw(
+        Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF)), Q6_V_vsplat_R(0x7F800000));
+    return Q6_V_vmux_QVV(qnan, x, res);
 }
 
 /* Overflow-free HVX FP32 softplus(x) = relu(x) + log1p(exp(-|x|)) (deg-8 Chebyshev minimax). */
@@ -2803,7 +2811,10 @@ static inline HVX_Vector dn_softplus_f32_hvx(HVX_Vector x) {
     p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 0.3333109617f));
     p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32(-0.4999998212f));
     p            = dn_vadd_f32(dn_vmul_f32(p, u), dn_vsplat_f32( 1.0f));
-    return dn_vadd_f32(rx, dn_vmul_f32(u, p));
+    const HVX_Vector out      = dn_vadd_f32(rx, dn_vmul_f32(u, p));
+    const HVX_VectorPred qnan = Q6_Q_vcmp_gt_VwVw(
+        Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF)), Q6_V_vsplat_R(0x7F800000));
+    return Q6_V_vmux_QVV(qnan, x, out);
 }
 
 /* Branch-free, loop-free 1-vector (32 heads) GDN gate_log = a * softplus(at + dt).
@@ -5603,7 +5614,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
         for (uint32_t vh = 0u; vh < 32u; vh++) {
             float gl = ssm_a_v[vh] * dn_softplus(at[vh] + ssm_dt_v[vh]);
             gl_dst[vh] = gl;
-            ge_dst[vh] = expf(gl);
+            ge_dst[vh] = isnan(gl) ? gl : expf(gl);
         }
 #ifdef __hexagon__
         if (!use_ref && ((uintptr_t)bt & 127u) == 0u && ((uintptr_t)b_dst & 127u) == 0u) {

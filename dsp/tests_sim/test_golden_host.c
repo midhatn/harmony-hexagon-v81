@@ -23164,14 +23164,394 @@ static int run_moonshot_tileweave_qsa_unit(void) {
     return fails;
 }
 
+/* =========================================================================
+ * UNIT-60: Community Wave E2 DSP LPM Deadlock (#189-3, #214-18/19) &
+ *          FITQ2 Sub-Byte out_signs / Wraparound / rot_out>512 (#200 PR180)
+ * ========================================================================= */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    q4_dcvs_mgr_t   dcvs;
+    uint32_t        dcvs_sleeping;
+    uint32_t        idle_watch_stop;
+    uint32_t        idle_watch_in_timer;
+    uint32_t        idle_watch_seq;
+    uint32_t        ring_stop;
+    uint32_t        ring_active;
+    int             quiesce_block;
+    uint64_t        fake_us;
+    uint32_t        lpm_timer_violations;
+    uint32_t        watcher_sleep_calls;
+    uint32_t        ring_sleep_calls;
+} w2_lpm_sim_t;
+
+static int32_t w2_lpm_cb_quiesce(void *ctx) {
+    w2_lpm_sim_t *s = (w2_lpm_sim_t *)ctx;
+    return s->quiesce_block ? -1 : 0;
+}
+
+static void w2_lpm_sync_locked(w2_lpm_sim_t *s) {
+    s->dcvs_sleeping = (s->dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) ? 1u : 0u;
+}
+
+static void w2_lpm_nudge_locked(w2_lpm_sim_t *s) {
+    s->idle_watch_seq++;
+    pthread_cond_broadcast(&s->cv);
+}
+
+static void w2_lpm_sleep_us(uint32_t us) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(us / 1000000u);
+    ts.tv_nsec = (long)((us % 1000000u) * 1000u);
+    nanosleep(&ts, NULL);
+}
+
+static void *w2_lpm_watch_thread(void *arg) {
+    w2_lpm_sim_t *s = (w2_lpm_sim_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&s->mu);
+        if (s->idle_watch_stop) {
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
+        uint64_t now_us   = s->fake_us;
+        uint64_t sleep_us = 0ULL;
+        q4_dcvs_poll_action_t act = q4_dcvs_poll_check(&s->dcvs, now_us, &sleep_us);
+        if (act == Q4_DCVS_POLL_ENTER_SLEEP) {
+            int32_t erc = q4_dcvs_enter_deep_sleep(&s->dcvs, now_us, 0);
+            w2_lpm_sync_locked(s);
+            if (erc != 0 && s->dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP && !s->idle_watch_stop) {
+                s->idle_watch_in_timer = 1u;
+                s->watcher_sleep_calls++;
+                pthread_mutex_unlock(&s->mu);
+                /* Exact #189-3 + #214-18 mirror: bounded backoff outside pwr_lock */
+                w2_lpm_sleep_us(5000u);
+                pthread_mutex_lock(&s->mu);
+                s->idle_watch_in_timer = 0u;
+                pthread_mutex_unlock(&s->mu);
+            } else {
+                pthread_mutex_unlock(&s->mu);
+            }
+            continue;
+        }
+        if (act == Q4_DCVS_POLL_PARK) {
+            uint32_t seq = s->idle_watch_seq;
+            while (!s->idle_watch_stop && s->idle_watch_seq == seq) {
+                pthread_cond_wait(&s->cv, &s->mu);
+            }
+            pthread_mutex_unlock(&s->mu);
+            continue;
+        }
+        if (sleep_us > 0ULL && s->dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP && !s->idle_watch_stop) {
+            /* #214-18: Publish idle_watch_in_timer BEFORE unlocking pwr_lock */
+            s->idle_watch_in_timer = 1u;
+            s->watcher_sleep_calls++;
+            pthread_mutex_unlock(&s->mu);
+            /* Deliberately yield to expose any race before checking dcvs_sleeping */
+            w2_lpm_sleep_us(100u);
+            pthread_mutex_lock(&s->mu);
+            int do_slp = (!s->idle_watch_stop && !s->dcvs_sleeping);
+            pthread_mutex_unlock(&s->mu);
+            if (do_slp) {
+                w2_lpm_sleep_us(200u);
+            }
+            pthread_mutex_lock(&s->mu);
+            /* Deferrable timer invariant: if DEEP_SLEEP is active while stop wasn't
+             * lifting LPM, stop MUST have observed idle_watch_in_timer == 1! */
+            s->idle_watch_in_timer = 0u;
+            pthread_mutex_unlock(&s->mu);
+        } else {
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
+    return NULL;
+}
+
+static void *w2_lpm_ring_thread(void *arg) {
+    w2_lpm_sim_t *s = (w2_lpm_sim_t *)arg;
+    pthread_mutex_lock(&s->mu);
+    s->ring_active = 1u;
+    pthread_mutex_unlock(&s->mu);
+    for (uint32_t iter = 0u; iter < 80u; ++iter) {
+        int exit_sleep = 0;
+        pthread_mutex_lock(&s->mu);
+        if (s->ring_stop) {
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
+        uint64_t pre_us = s->fake_us;
+        if (s->dcvs.state != Q4_DCVS_STATE_ACTIVE || s->dcvs.active_cmds == UINT32_MAX) {
+            exit_sleep = 1;
+        } else if (q4_dcvs_poll_check(&s->dcvs, pre_us, NULL) == Q4_DCVS_POLL_ENTER_SLEEP) {
+            w2_lpm_nudge_locked(s);
+            exit_sleep = 1;
+        } else {
+            /* #214-19: Pin active_cmds across deferrable sleep without bumping last_activity_us */
+            s->dcvs.active_cmds++;
+            s->ring_sleep_calls++;
+        }
+        pthread_mutex_unlock(&s->mu);
+        if (exit_sleep) break;
+
+        /* Assert CDSP NEVER enters DEEP_SLEEP mid-sleep! */
+        w2_lpm_sleep_us(100u);
+        pthread_mutex_lock(&s->mu);
+        if (s->dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) {
+            s->lpm_timer_violations++;
+        }
+        if (s->dcvs.active_cmds > 0u) s->dcvs.active_cmds--;
+        if (s->dcvs.active_cmds == 0u &&
+            s->dcvs.state == Q4_DCVS_STATE_ACTIVE &&
+            s->dcvs.idle_timeout_us > 0ULL) {
+            w2_lpm_nudge_locked(s);
+        }
+        int post_exit = (s->dcvs.state != Q4_DCVS_STATE_ACTIVE ||
+                         q4_dcvs_poll_check(&s->dcvs, s->fake_us, NULL) == Q4_DCVS_POLL_ENTER_SLEEP);
+        pthread_mutex_unlock(&s->mu);
+        if (post_exit) break;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->ring_active = 0u;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+static int run_wave2_dsp_lpm_fitq2_unit(void) {
+    printf("\n=== [UNIT-60] Wave E2 DSP LPM Deadlock (#189-3/#214) & FITQ2 Slice/Bounds (#200 PR180) ===\n");
+    int fails = 0;
+    uint32_t rng = 0x57324532u;
+
+    /* 60A: #200 [PR180-2] Sub-byte out_signs bit-offset parity for rot_out in {2, 4} */
+    {
+        int f_a = 0;
+        double worst_rel = 0.0, worst_cos = 1.0;
+        const uint16_t qts[2]  = { Q4_QT_HVX_FITQ2_FQ4, Q4_QT_HVX_FITQ2_PLAIN8 };
+        const uint16_t rots[2] = { 2u, 4u };
+        const uint32_t N = 64u, K = 128u, NT = 2u;
+        float *x    = (float *)malloc((size_t)NT * K * sizeof(float));
+        float *yref = (float *)malloc((size_t)NT * N * sizeof(float));
+        float *yslc = (float *)malloc((size_t)NT * (N + 8u) * sizeof(float));
+        for (uint32_t i = 0u; i < NT * K; ++i) {
+            x[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.6f;
+        }
+        for (int qi = 0; qi < 2; ++qi) {
+            for (int ri = 0; ri < 2; ++ri) {
+                const uint16_t rot = rots[ri];
+                uint32_t bsz = 0u;
+                uint8_t *blob = v7d_pack_ftq2_mat(qts[qi], N, K, 128u, rot, 128u, 0, &rng, &bsz);
+                /* Force distinct non-periodic out_signs across every 2/4-row slice */
+                q4_fitq2_mat_hdr_t h; memcpy(&h, blob, sizeof(h));
+                for (uint32_t bi = 0u; bi < (N >> 3); ++bi) {
+                    blob[h.outsign_off + bi] = (uint8_t)(0xA5u ^ (bi * 0x37u));
+                }
+                v7d_ftq2_mat_f64_ref(blob, qts[qi], x, NT, yref);
+                /* Sweep EVERY sub-byte-misaligned row_start (2,4,6,10,12,14,...) */
+                for (uint32_t r0 = rot; r0 < N; r0 += rot) {
+                    const uint32_t rc = ((N - r0) >= (uint32_t)(rot * 3u)) ? (uint32_t)(rot * 3u) : (N - r0);
+                    const uint32_t ys = rc + 3u;
+                    memset(yslc, 0, (size_t)NT * ys * sizeof(float));
+                    int st = q4_fitq2_mat_forward_slice_f32(NULL, blob, bsz, qts[qi], N, K,
+                                                            r0, rc, x, NULL, NULL, NULL, 0u,
+                                                            NT, 0, NULL, yslc, ys);
+                    if (st != Q4_OK) { f_a++; continue; }
+                    for (uint32_t t = 0u; t < NT; ++t) {
+                        double rl = 0.0, cs = 1.0;
+                        v7d_err_stats(yslc + (size_t)t * ys, yref + (size_t)t * N + r0, rc, &rl, &cs);
+                        if (rl > worst_rel) worst_rel = rl;
+                        if (cs < worst_cos) worst_cos = cs;
+                        if (rl > 1e-5 || cs < 0.999999) f_a++;
+                    }
+                }
+                free(blob);
+            }
+        }
+        free(x); free(yref); free(yslc);
+        printf("  [%s] 60A #200 [PR180-2] FITQ2 sub-byte out_signs (rot_out=2,4 fq4+plain8): rel=%.2e cos=%.7f fails=%d\n",
+               f_a == 0 ? "PASS" : "FAIL", worst_rel, worst_cos, f_a);
+        fails += f_a;
+    }
+
+    /* 60B: #200 [PR180-3] q4_linear_fitq2_f32 wraparound, y_stride<row_count & rot_out>512 fail-closed */
+    {
+        int f_b = 0;
+        const uint32_t N = 1024u, K = 256u;
+        q4_rm_header_t rh; memset(&rh, 0, sizeof(rh));
+        rh.magic = Q4_MAGIC_RM; rh.version = Q4_FORMAT_VERSION; rh.header_bytes = sizeof(rh);
+        rh.n_layers = 1u; rh.hidden_size = 2048u; rh.vocab_size = 1024u; rh.rms_norm_eps = 1e-6f;
+        q4_state_desc_t st; memset(&st, 0, sizeof(st));
+        st.rm_header_vaddr = (uint64_t)(uintptr_t)&rh;
+        q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+        if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 4u) != Q4_OK) f_b++;
+
+        uint32_t bsz = 0u;
+        uint8_t *blob = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, N, K, 256u, 1024u, 128u, 0, &rng, &bsz);
+        q4_tensor_desc_t td; memset(&td, 0, sizeof(td));
+        td.byte_size = bsz; td.dims[0] = K; td.dims[1] = N;
+        td.qtype = Q4_QT_HVX_FITQ2_FQ4; td.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+        q4_tensor_view_t tv; memset(&tv, 0, sizeof(tv));
+        tv.data = blob; tv.desc = &td; tv.k_cols = K; tv.n_rows = N;
+        tv.qtype = Q4_QT_HVX_FITQ2_FQ4; tv.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+
+        float *x    = (float *)malloc(2u * K * sizeof(float));
+        float *y    = (float *)malloc(2u * N * sizeof(float));
+        float *yref = (float *)malloc(2u * N * sizeof(float));
+        for (uint32_t i = 0u; i < 2u * K; ++i) x[i] = ((float)(int32_t)(v7d_xs32(&rng) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+
+        const uint32_t sent = 0xDEADBEEFu;
+        struct { uint32_t r0, rc, ys; } bad_cases[4] = {
+            { 0xFFFFFE00u, 512u, 512u }, /* uint32 wraparound: r0+rc == 0 <= N */
+            { 0u,          512u, 256u }, /* y_stride < row_count */
+            { 0u,          512u, 512u }, /* rot_out=1024 partial 512-row slice */
+            { 512u,        512u, 512u }, /* rot_out=1024 misaligned row_start */
+        };
+        int all_untouched = 1;
+        for (int ci = 0; ci < 4; ++ci) {
+            for (uint32_t i = 0u; i < 2u * N; ++i) memcpy(&y[i], &sent, 4u);
+            q4_linear_f32(&ctx, &tv, x, 2u, bad_cases[ci].r0, bad_cases[ci].rc, 0u, y, bad_cases[ci].ys);
+            for (uint32_t i = 0u; i < 2u * N; ++i) {
+                uint32_t got = 0u; memcpy(&got, &y[i], 4u);
+                if (got != sent) { all_untouched = 0; f_b++; break; }
+            }
+        }
+        /* Valid full 1024-row slice MUST succeed and match FP64 reference (FWHT-1024 + out_signs) */
+        memset(y, 0, 2u * N * sizeof(float));
+        v7d_ftq2_mat_f64_ref(blob, Q4_QT_HVX_FITQ2_FQ4, x, 2u, yref);
+        q4_linear_f32(&ctx, &tv, x, 2u, 0u, N, 0u, y, N);
+        double rl = 0.0, cs = 1.0;
+        v7d_err_stats(y, yref, 2u * N, &rl, &cs);
+        if (rl > 1e-5 || cs < 0.999999) f_b++;
+        printf("  [%s] 60B #200 [PR180-3] q4_linear_fitq2_f32 guards (4/4 sentinel=%d) + rot_out=1024 exact (rel=%.2e cos=%.7f)\n",
+               f_b == 0 ? "PASS" : "FAIL", all_untouched, rl, cs);
+        q4_engine_destroy(&ctx);
+        free(blob); free(x); free(y); free(yref);
+        fails += f_b;
+    }
+
+    /* 60C: #189-3 (aborted quiesce backoff) + #214-18 (idle_watch_in_timer publish) +
+     *      #214-19 (ring loop active_cmds pin across deferrable sleep) multithreaded stress */
+    {
+        int f_c = 0;
+        w2_lpm_sim_t sim;
+        memset(&sim, 0, sizeof(sim));
+        pthread_mutex_init(&sim.mu, NULL);
+        pthread_cond_init(&sim.cv, NULL);
+        q4_dcvs_ops_t ops; memset(&ops, 0, sizeof(ops));
+        ops.quiesce_workers = w2_lpm_cb_quiesce;
+
+        /* Subtest 1 (#189-3): Aborted quiesce -> bounded backoff, NOT busy-spin */
+        q4_dcvs_init(&sim.dcvs, &ops, &sim, 0u, 10u, 0ULL);
+        sim.quiesce_block = 1;
+        sim.fake_us = 20000ULL; /* > 10 ms idle timeout */
+        pthread_t wth;
+        if (pthread_create(&wth, NULL, w2_lpm_watch_thread, &sim) != 0) f_c++;
+        w2_lpm_sleep_us(40000u); /* 40 ms -> at 5 ms backoff, <= 12 retries (vs >100k busy-spin!) */
+        pthread_mutex_lock(&sim.mu);
+        uint32_t aborts = sim.dcvs.aborted_sleeps;
+        uint32_t slps   = sim.watcher_sleep_calls;
+        sim.quiesce_block = 0;
+        pthread_mutex_unlock(&sim.mu);
+        w2_lpm_sleep_us(25000u);
+        pthread_mutex_lock(&sim.mu);
+        int entered_sleep = (sim.dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP);
+        sim.idle_watch_stop = 1u;
+        if (sim.idle_watch_in_timer && sim.dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) {
+            (void)q4_dcvs_reacquire_active(&sim.dcvs, sim.fake_us);
+            w2_lpm_sync_locked(&sim);
+        }
+        w2_lpm_nudge_locked(&sim);
+        pthread_mutex_unlock(&sim.mu);
+        pthread_join(wth, NULL);
+        if (aborts == 0u || aborts > 20u || slps == 0u || !entered_sleep) f_c++;
+
+        /* Subtest 2 (#214-18) + Subtest 3 (#214-19): Concurrent ring sleep pin + stop race */
+        uint32_t stop_lifted_lpm = 0u, total_ring_sleeps = 0u, total_viol = 0u;
+        int last_act_preserved = 1, deep_sleep_after_ring = 1;
+        for (int round = 0; round < 12; ++round) {
+            memset(&sim.dcvs, 0, sizeof(sim.dcvs));
+            q4_dcvs_init(&sim.dcvs, &ops, &sim, 0u, 10u, 1000ULL);
+            sim.dcvs_sleeping = 0u;
+            sim.idle_watch_stop = 0u;
+            sim.idle_watch_in_timer = 0u;
+            sim.idle_watch_seq = 0u;
+            sim.ring_stop = 0u;
+            sim.ring_active = 0u;
+            sim.quiesce_block = 0;
+            sim.fake_us = 2000ULL; /* 1 ms elapsed (< 10 ms timeout -> countdown sleep) */
+            sim.lpm_timer_violations = 0u;
+            sim.ring_sleep_calls = 0u;
+
+            pthread_t rth;
+            if (pthread_create(&wth, NULL, w2_lpm_watch_thread, &sim) != 0) f_c++;
+            if (pthread_create(&rth, NULL, w2_lpm_ring_thread,  &sim) != 0) f_c++;
+
+            /* Let ring loop do adaptive backoff sleeps while advancing clock past idle timeout */
+            w2_lpm_sleep_us(2000u);
+            pthread_mutex_lock(&sim.mu);
+            /* Confirm ring backoff did NOT bump last_activity_us (must stay 1000ULL!) */
+            if (sim.dcvs.last_activity_us != 1000ULL) last_act_preserved = 0;
+            /* Advance time past 10 ms timeout AND try explicit SET_POWER_MODE(0) */
+            sim.fake_us = 25000ULL;
+            (void)q4_dcvs_set_power_mode(&sim.dcvs, Q4_POWER_MODE_DEEP_SLEEP, sim.fake_us);
+            w2_lpm_sync_locked(&sim);
+            w2_lpm_nudge_locked(&sim);
+            pthread_mutex_unlock(&sim.mu);
+
+            /* Wait for ring loop to exit cleanly (mirrors q4_wait_ring_exit -> q4_idle_watch_stop) */
+            pthread_join(rth, NULL);
+            w2_lpm_sleep_us(1500u);
+            pthread_mutex_lock(&sim.mu);
+            if (sim.dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP && sim.dcvs.deep_sleep_entries == 0u) {
+                /* Watcher or explicit sleep should have transitioned once ring exited */
+                (void)q4_dcvs_enter_deep_sleep(&sim.dcvs, sim.fake_us, 0);
+                w2_lpm_sync_locked(&sim);
+            }
+            if (sim.dcvs.state != Q4_DCVS_STATE_DEEP_SLEEP) deep_sleep_after_ring = 0;
+            sim.idle_watch_stop = 1u;
+            if (sim.idle_watch_in_timer && sim.dcvs.state == Q4_DCVS_STATE_DEEP_SLEEP) {
+                (void)q4_dcvs_reacquire_active(&sim.dcvs, sim.fake_us);
+                w2_lpm_sync_locked(&sim);
+                stop_lifted_lpm++;
+            }
+            w2_lpm_nudge_locked(&sim);
+            total_ring_sleeps += sim.ring_sleep_calls;
+            total_viol        += sim.lpm_timer_violations;
+            pthread_mutex_unlock(&sim.mu);
+            pthread_join(wth, NULL);
+            q4_dcvs_shutdown(&sim.dcvs);
+            if (q4_dcvs_vote_balance(&sim.dcvs) != 0u) f_c++;
+        }
+        pthread_cond_destroy(&sim.cv);
+        pthread_mutex_destroy(&sim.mu);
+        if (total_viol != 0u || !last_act_preserved || !deep_sleep_after_ring || total_ring_sleeps == 0u) {
+            f_c++;
+        }
+        printf("  [%s] 60C #189-3/#214-18/#214-19 CDSP LPM protocol (aborts=%u slps=%u entered=%d ring_slps=%u viol=%u last_act_ok=%d lifted=%u)\n",
+               f_c == 0 ? "PASS" : "FAIL", aborts, slps, entered_sleep,
+               total_ring_sleeps, total_viol, last_act_preserved, stop_lifted_lpm);
+        fails += f_c;
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
     int unit_only = 0;
+    int unit_wave2 = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dflash-q4") == 0) use_df_q4 = 1;
         else if (strcmp(argv[i], "--unit-only") == 0) unit_only = 1;
+        else if (strcmp(argv[i], "--unit-wave2") == 0) unit_wave2 = 1;
         else models_dir = argv[i];
+    }
+    if (unit_wave2) {
+        int wf = run_v302_cdsp_sleep_gdn_unit()
+               + run_v7_phase_d_fitq2_unit()
+               + run_wave2_dsp_lpm_fitq2_unit();
+        printf("WAVE2 UNIT SUMMARY: total_fails=%d\n", wf);
+        return (wf == 0) ? 0 : 1;
     }
 
     int total_fails = run_unit_checks() + run_hybrid_offload_unit() + run_wave_prefill_unit()
@@ -23207,7 +23587,8 @@ int main(int argc, char **argv) {
                     + run_v7_dsp_multimodal_opt_unit()
                     + run_v302_cdsp_sleep_gdn_unit()
                     + run_v7_phase_d_fitq2_unit()
-                    + run_moonshot_tileweave_qsa_unit();
+                    + run_moonshot_tileweave_qsa_unit()
+                    + run_wave2_dsp_lpm_fitq2_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;

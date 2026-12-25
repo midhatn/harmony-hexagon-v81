@@ -259,6 +259,20 @@ static void t7_noop_dbg(void *u, const char *nm, uint32_t ly, const void *dt, si
     (void)u; (void)nm; (void)ly; (void)dt; (void)nb;
 }
 
+typedef struct {
+    float gl[32];
+    int   seen;
+} t11_gdn_gate_cap_t;
+
+static void t11_capture_gdn_gate(void *u, const char *nm, uint32_t ly, const void *dt, size_t nb) {
+    (void)ly;
+    t11_gdn_gate_cap_t *c = (t11_gdn_gate_cap_t *)u;
+    if (c && nm && strcmp(nm, "deltanet_gate") == 0 && nb >= 32u * sizeof(float)) {
+        memcpy(c->gl, dt, 32u * sizeof(float));
+        c->seen = 1;
+    }
+}
+
 int main(void) {
     int fails = 0;
     for (size_t i = 0u; i < sizeof(g_poison_slab); i += 4u) {
@@ -2000,6 +2014,281 @@ int main(void) {
         printf("  [%s] T10 Moonshot QSA (TileWeave Br=64 + Split-KV T=1..4 + K1/K2/K3 + BUG-4/6): fails=%d\n",
                t9_fails == 0 ? "PASS" : "FAIL", t9_fails);
         fails += t9_fails;
+    }
+
+    /* =========================================================================
+     * Test 11: Community Wave E2 Live Hexagon v81/v79 Regression Suite:
+     *   T11A (#181 PR169-2): HVX GDN dn_softplus_f32_hvx & dn_exp_neg_f32_deg6
+     *        faithful NaN / +-Inf propagation matching scalar --ref-c 1:1.
+     *   T11B (#200 PR180-1): Live 32-bit ILP32 size_t overflow guard in FITQ2
+     *        blkt_heap / fitq_alloc128 (n_workers=0x80000 -> 2^32 wraps to 0).
+     *   T11C (#200 PR180-2 & PR180-3): Sub-byte out_signs bit-offset parity for
+     *        rot_out in {2,4} + q4_linear_fitq2_f32 wraparound/y_stride/rot_out>512.
+     * ========================================================================= */
+    {
+        int t11_fails = 0;
+
+        /* --- T11A: #181 [PR169-2] HVX GDN NaN / +-Inf propagation vs scalar --ref-c --- */
+        {
+            int fa = 0;
+            q4_rm_header_t ghdr; memset(&ghdr, 0, sizeof(ghdr));
+            ghdr.magic = Q4_MAGIC_RM; ghdr.version = 1u; ghdr.n_layers = 1u;
+            ghdr.hidden_size = 2048u; ghdr.rms_norm_eps = 1e-6f;
+            ghdr.gdn_heads_k = 16u; ghdr.gdn_heads_v = 32u; ghdr.gdn_head_dim = 128u;
+            ghdr.gdn_conv_kernel = 4u; ghdr.qsa_layer_mask = 0ULL;
+            ghdr.flags = Q4_MODEL_FLAG_GDN_PAIR_GROUPED | Q4_MODEL_FLAG_HAS_SPLIT_QKVZ;
+
+            float *w_a     = (float *)xmemalign(128u, 32u * sizeof(float));
+            float *w_dt    = (float *)xmemalign(128u, 32u * sizeof(float));
+            float *w_conv  = (float *)xmemalign(128u, 4u * 8192u * sizeof(float));
+            float *w_norm  = (float *)xmemalign(128u, 128u * sizeof(float));
+            float *gs_r    = (float *)xmemalign(128u, 32u * 128u * 128u * sizeof(float));
+            float *gs_f    = (float *)xmemalign(128u, 32u * 128u * 128u * sizeof(float));
+            float *gc_r    = (float *)xmemalign(128u, 3u * 8192u * sizeof(float));
+            float *gc_f    = (float *)xmemalign(128u, 3u * 8192u * sizeof(float));
+            float *pre_qkv = (float *)xmemalign(128u, 8192u * sizeof(float));
+            float *pre_aux = (float *)xmemalign(128u, 4160u * sizeof(float));
+            float *yr      = (float *)xmemalign(128u, 4096u * sizeof(float));
+            float *yf      = (float *)xmemalign(128u, 4096u * sizeof(float));
+
+            for (uint32_t i = 0u; i < 32u; ++i) { w_a[i] = -0.35f; w_dt[i] = -0.8f; }
+            for (uint32_t i = 0u; i < 4u * 8192u; ++i) w_conv[i] = rand_f(0.15f);
+            for (uint32_t i = 0u; i < 128u; ++i) w_norm[i] = 0.9f;
+            for (uint32_t i = 0u; i < 8192u; ++i) pre_qkv[i] = rand_f(0.25f);
+            for (uint32_t i = 0u; i < 4160u; ++i) pre_aux[i] = rand_f(0.45f);
+            /* Seed non-zero initial state S so g_exp directly scales S in recurrence */
+            for (uint32_t i = 0u; i < 32u * 128u * 128u; ++i) {
+                float sv = ((i & 7u) == 0u) ? 0.25f : -0.125f;
+                gs_r[i] = sv; gs_f[i] = sv;
+            }
+            memset(gc_r, 0, 3u * 8192u * sizeof(float));
+            memset(gc_f, 0, 3u * 8192u * sizeof(float));
+
+            /* Inject qNaN, -qNaN, +Inf, -Inf into at[0..3] (pre_aux + 4096 + 32) */
+            uint32_t neg_qnan_u = 0xFFC00000u;
+            float neg_qnan = 0.0f; memcpy(&neg_qnan, &neg_qnan_u, 4u);
+            pre_aux[4096u + 32u + 0u] = NAN;
+            pre_aux[4096u + 32u + 1u] = neg_qnan;
+            pre_aux[4096u + 32u + 2u] = INFINITY;
+            pre_aux[4096u + 32u + 3u] = -INFINITY;
+
+            q4_state_desc_t sr, sf; memset(&sr, 0, sizeof(sr)); memset(&sf, 0, sizeof(sf));
+            sr.rm_header_vaddr = sf.rm_header_vaddr = (uint64_t)(uintptr_t)&ghdr;
+            sr.gdn_s_vaddr = (uint64_t)(uintptr_t)gs_r; sr.gdn_conv_vaddr = (uint64_t)(uintptr_t)gc_r;
+            sf.gdn_s_vaddr = (uint64_t)(uintptr_t)gs_f; sf.gdn_conv_vaddr = (uint64_t)(uintptr_t)gc_f;
+
+            sess.n_workers = 1u; sess.dma.udma_enabled = 0;
+            q4_engine_ctx_t cr, cf; memset(&cr, 0, sizeof(cr)); memset(&cf, 0, sizeof(cf));
+            if (q4_engine_init(&cr, &sess, NULL, &sr, NULL, 4u) != Q4_OK ||
+                q4_engine_init(&cf, &sess, NULL, &sf, NULL, 4u) != Q4_OK) fa++;
+
+            q4_tensor_desc_t gtd[4]; memset(gtd, 0, sizeof(gtd));
+            gtd[0].n_dims = 1u; gtd[0].dims[0] = 32u;
+            gtd[1].n_dims = 1u; gtd[1].dims[0] = 32u;
+            gtd[2].n_dims = 2u; gtd[2].dims[0] = 4u; gtd[2].dims[1] = 8192u;
+            gtd[3].n_dims = 1u; gtd[3].dims[0] = 128u;
+            q4_tensor_view_t tv_a    = { (const uint8_t *)w_a,    &gtd[0], {0}, 1u, 32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_dt   = { (const uint8_t *)w_dt,   &gtd[1], {0}, 1u, 32u,   0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_conv = { (const uint8_t *)w_conv, &gtd[2], {0}, 4u, 8192u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_tensor_view_t tv_norm = { (const uint8_t *)w_norm, &gtd[3], {0}, 1u, 128u,  0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+            q4_engine_ctx_t *cs2[2] = { &cr, &cf };
+            for (int j = 0; j < 2; ++j) {
+                cs2[j]->layer_t[0][Q4_TID_SSM_A]       = tv_a;
+                cs2[j]->layer_t[0][Q4_TID_SSM_DT_BIAS] = tv_dt;
+                cs2[j]->layer_t[0][Q4_TID_SSM_CONV1D]  = tv_conv;
+                cs2[j]->layer_t[0][Q4_TID_SSM_NORM]    = tv_norm;
+            }
+            t11_gdn_gate_cap_t cap_r, cap_f;
+            memset(&cap_r, 0, sizeof(cap_r)); memset(&cap_f, 0, sizeof(cap_f));
+            cr.dbg.on_tensor = t11_capture_gdn_gate; cr.dbg.user = &cap_r;
+            cf.dbg.on_tensor = t11_capture_gdn_gate; cf.dbg.user = &cap_f;
+
+            if (q4_deltanet_layer_causal_batched_ex(&cr, 0u, pre_qkv, pre_aux, 1u, 0u, 1u,
+                                                    Q4_STEP_FLAG_REF_C_KERNELS, yr, NULL) != Q4_OK) fa++;
+            if (q4_deltanet_layer_causal_batched_ex(&cf, 0u, pre_qkv, pre_aux, 1u, 0u, 1u,
+                                                    0u, yf, NULL) != Q4_OK) fa++;
+
+            int gl_nan_ok = (cap_r.seen && cap_f.seen &&
+                             isnan(cap_r.gl[0]) && isnan(cap_f.gl[0]) &&
+                             isnan(cap_r.gl[1]) && isnan(cap_f.gl[1]) &&
+                             isinf(cap_r.gl[2]) && cap_r.gl[2] < 0.0f &&
+                             isinf(cap_f.gl[2]) && cap_f.gl[2] < 0.0f &&
+                             cap_r.gl[3] == 0.0f && cap_f.gl[3] == 0.0f);
+            int y_nan_ok  = (isnan(yr[0]) && isnan(yf[0]) &&
+                             isnan(yr[128]) && isnan(yf[128]));
+            int fin_nans  = 0;
+            double fin_cos = vec_cosine(yf + 2u * 128u, yr + 2u * 128u, 30u * 128u, &fin_nans);
+            if (!gl_nan_ok || !y_nan_ok || fin_nans != 0 || !(fin_cos >= 0.99999)) fa++;
+
+            printf("  [%s] T11A #181 [PR169-2] HVX GDN NaN/+-Inf propagation: gl_ok=%d y_nan=%d fin_cos=%.6f fin_nan=%d\n",
+                   fa == 0 ? "PASS" : "FAIL", gl_nan_ok, y_nan_ok, fin_cos, fin_nans);
+            q4_engine_destroy(&cr); q4_engine_destroy(&cf);
+            free(w_a); free(w_dt); free(w_conv); free(w_norm);
+            free(gs_r); free(gs_f); free(gc_r); free(gc_f);
+            free(pre_qkv); free(pre_aux); free(yr); free(yf);
+            t11_fails += fa;
+        }
+
+        /* --- T11B/C: #200 [PR180-1/2/3] Live Hexagon ILP32 overflow, out_signs rot_out=2/4 & wraparound --- */
+        {
+            int fbc = 0;
+            if (sizeof(size_t) != 4u) fbc++;
+
+            /* Build tiny 512x256 blk128 fq4 matrix for ILP32 n_workers overflow proof */
+            const uint16_t qt = Q4_QT_HVX_FITQ2_FQ4;
+            const uint16_t cid = (uint16_t)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+            const uint32_t nw = q4_fitq2_tile_words(qt);
+            const uint32_t nr = 512u, nc = 256u;
+            const uint32_t tb = 1u * (nc >> 4) * nw * 128u;
+            const uint32_t sr_off = (128u + tb + 127u) & ~127u;
+            const uint32_t tot_b  = (sr_off + nr * 4u + 127u) & ~127u;
+            uint8_t *mb = (uint8_t *)xmemalign(128u, tot_b);
+            memset(mb, 0, tot_b);
+            q4_fitq2_mat_hdr_t h; memset(&h, 0, sizeof(h));
+            h.magic = Q4_FITQ2_MAT_MAGIC; h.version = Q4_FITQ2_MAT_VERSION; h.code_id = cid;
+            h.flags = Q4_FITQ2_FLAG_SROW_FP32; h.a8_block_size = 128u; h.rot_in = 1u; h.rot_out = 1u;
+            h.n_rows = nr; h.n_cols = nc;
+            h.unit_f32 = fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+            h.centre_f32 = fitq2_code_centre((int)cid);
+            h.tile_words = nw; h.tiles_off = 128u; h.srow_off = sr_off; h.total_bytes = tot_b;
+            memcpy(mb, &h, sizeof(h));
+            float *sr = (float *)(void *)(mb + sr_off);
+            for (uint32_t r = 0u; r < nr; ++r) sr[r] = 0.02f;
+
+            float   *xin = (float   *)xmemalign(128u, nc * sizeof(float));
+            int8_t  *xq  = (int8_t  *)xmemalign(128u, nc);
+            float   *xsc = (float   *)xmemalign(128u, 2u * sizeof(float));
+            int32_t *xsm = (int32_t *)xmemalign(128u, 2u * sizeof(int32_t));
+            float   *yo0 = (float   *)xmemalign(128u, nr * sizeof(float));
+            float   *yo1 = (float   *)xmemalign(128u, nr * sizeof(float));
+            for (uint32_t i = 0u; i < nc; ++i) { xin[i] = 0.1f; xq[i] = 1; }
+            xsc[0] = xsc[1] = 0.01f; xsm[0] = xsm[1] = 128;
+
+            /* 0x00080000 * 4 * 512 * 4 == 2^32 (wraps to 0 on ILP32); 0x00080001 wraps to 8192 */
+            sess.n_workers = 0x00080000u;
+            int ovf1 = q4_fitq2_mat_forward_slice_f32(&sess, mb, tot_b, qt, nr, nc, 0u, nr,
+                                                      xin, NULL, NULL, NULL, 0u, 1u, 0, NULL, yo0, nr);
+            int ovf2 = q4_fitq2_gate_up_forward_f32(&sess, mb, tot_b, qt, mb, tot_b, qt, nr, nc,
+                                                    xq, xsc, xsm, 128u, 1u, 0, NULL, yo0, yo1);
+            sess.n_workers = 0x00080001u;
+            int ovf3 = q4_fitq2_mat_forward_slice_f32(&sess, mb, tot_b, qt, nr, nc, 0u, nr,
+                                                      xin, NULL, NULL, NULL, 0u, 1u, 0, NULL, yo0, nr);
+            sess.n_workers = 1u;
+            int ovf_ok = (ovf1 == Q4_ERR_INTERNAL && ovf2 == Q4_ERR_INTERNAL && ovf3 == Q4_ERR_INTERNAL);
+            if (!ovf_ok) fbc++;
+            free(mb); free(xin); free(xq); free(xsc); free(xsm); free(yo0); free(yo1);
+
+            /* T11C-1 (#200 PR180-2): rot_out=2 & rot_out=4 sub-byte out_signs on Hexagon */
+            const uint32_t sn = 64u, sk = 128u;
+            const uint32_t stb = 1u * (sk >> 4) * nw * 128u;
+            const uint32_t ssr = (128u + stb + 127u) & ~127u;
+            const uint32_t sos = (ssr + sn * 4u + 127u) & ~127u;
+            const uint32_t stot = (sos + ((sn + 31u) >> 5) * 4u + 127u) & ~127u;
+            uint8_t *smb = (uint8_t *)xmemalign(128u, stot);
+            float   *sx  = (float   *)xmemalign(128u, sk * sizeof(float));
+            float   *syf = (float   *)xmemalign(128u, sn * sizeof(float));
+            float   *sys = (float   *)xmemalign(128u, sn * sizeof(float));
+            for (uint32_t i = 0u; i < sk; ++i) sx[i] = rand_f(0.5f);
+            int sub_ok = 1;
+            const uint16_t rots[2] = { 2u, 4u };
+            for (int ri = 0; ri < 2; ++ri) {
+                memset(smb, 0, stot);
+                q4_fitq2_mat_hdr_t sh; memset(&sh, 0, sizeof(sh));
+                sh.magic = Q4_FITQ2_MAT_MAGIC; sh.version = Q4_FITQ2_MAT_VERSION; sh.code_id = cid;
+                sh.flags = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_OUT_SIGNS;
+                sh.a8_block_size = 128u; sh.rot_in = 1u; sh.rot_out = rots[ri];
+                sh.n_rows = sn; sh.n_cols = sk;
+                sh.unit_f32 = fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+                sh.centre_f32 = fitq2_code_centre((int)cid);
+                sh.tile_words = nw; sh.tiles_off = 128u; sh.srow_off = ssr;
+                sh.outsign_off = sos; sh.total_bytes = stot;
+                memcpy(smb, &sh, sizeof(sh));
+                for (uint32_t bi = 0u; bi < stb; ++bi) smb[128u + bi] = (uint8_t)(xorsh32() & 0xFFu);
+                float *srp = (float *)(void *)(smb + ssr);
+                for (uint32_t r = 0u; r < sn; ++r) srp[r] = 0.02f + 0.001f * (float)(r & 15u);
+                for (uint32_t bi = 0u; bi < (sn >> 3); ++bi) smb[sos + bi] = (uint8_t)(0x5Au ^ (bi * 0x2Du));
+                if (q4_fitq2_mat_forward_slice_f32(&sess, smb, stot, qt, sn, sk, 0u, sn,
+                                                   sx, NULL, NULL, NULL, 0u, 1u, 0, NULL, syf, sn) != Q4_OK) sub_ok = 0;
+                for (uint32_t r0 = rots[ri]; r0 < sn; r0 += rots[ri]) {
+                    const uint32_t rc = ((sn - r0) >= (uint32_t)(rots[ri] * 2u)) ? (uint32_t)(rots[ri] * 2u) : (sn - r0);
+                    if (q4_fitq2_mat_forward_slice_f32(&sess, smb, stot, qt, sn, sk, r0, rc,
+                                                       sx, NULL, NULL, NULL, 0u, 1u, 0, NULL, sys, rc) != Q4_OK) sub_ok = 0;
+                    for (uint32_t i = 0u; i < rc; ++i) {
+                        if (fabsf(sys[i] - syf[r0 + i]) > 1e-5f) sub_ok = 0;
+                    }
+                }
+            }
+            if (!sub_ok) fbc++;
+            free(smb); free(sx); free(syf); free(sys);
+
+            /* T11C-2 (#200 PR180-3): q4_linear_fitq2_f32 wraparound / y_stride / rot_out=1024 */
+            const uint32_t ln = 1024u, lk = 256u;
+            const uint32_t ltb = 2u * (lk >> 4) * nw * 128u;
+            const uint32_t lsr = (128u + ltb + 127u) & ~127u;
+            const uint32_t los = (lsr + ln * 4u + 127u) & ~127u;
+            const uint32_t ltot = (los + ((ln + 31u) >> 5) * 4u + 127u) & ~127u;
+            uint8_t *lmb = (uint8_t *)xmemalign(128u, ltot);
+            memset(lmb, 0, ltot);
+            q4_fitq2_mat_hdr_t lh; memset(&lh, 0, sizeof(lh));
+            lh.magic = Q4_FITQ2_MAT_MAGIC; lh.version = Q4_FITQ2_MAT_VERSION; lh.code_id = cid;
+            lh.flags = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_OUT_SIGNS;
+            lh.a8_block_size = 128u; lh.rot_in = 1u; lh.rot_out = 1024u;
+            lh.n_rows = ln; lh.n_cols = lk;
+            lh.unit_f32 = fitq2_default_unit_f32(fitq2_code_by_id((int)cid));
+            lh.centre_f32 = fitq2_code_centre((int)cid);
+            lh.tile_words = nw; lh.tiles_off = 128u; lh.srow_off = lsr;
+            lh.outsign_off = los; lh.total_bytes = ltot;
+            memcpy(lmb, &lh, sizeof(lh));
+            for (uint32_t bi = 0u; bi < ltb; ++bi) lmb[128u + bi] = (uint8_t)(xorsh32() & 0xFFu);
+            float *lsrp = (float *)(void *)(lmb + lsr);
+            for (uint32_t r = 0u; r < ln; ++r) lsrp[r] = 0.02f;
+            for (uint32_t bi = 0u; bi < (ln >> 3); ++bi) lmb[los + bi] = (uint8_t)(xorsh32() & 0xFFu);
+
+            q4_rm_header_t lhdr; memset(&lhdr, 0, sizeof(lhdr));
+            lhdr.magic = Q4_MAGIC_RM; lhdr.version = Q4_FORMAT_VERSION; lhdr.header_bytes = sizeof(lhdr);
+            lhdr.n_layers = 1u; lhdr.hidden_size = 2048u; lhdr.vocab_size = 1024u; lhdr.rms_norm_eps = 1e-6f;
+            q4_state_desc_t lst; memset(&lst, 0, sizeof(lst));
+            lst.rm_header_vaddr = (uint64_t)(uintptr_t)&lhdr;
+            q4_engine_ctx_t lctx; memset(&lctx, 0, sizeof(lctx));
+            sess.n_workers = 1u; sess.dma.udma_enabled = 0;
+            if (q4_engine_init(&lctx, &sess, NULL, &lst, NULL, 4u) != Q4_OK) fbc++;
+            q4_tensor_desc_t ltd; memset(&ltd, 0, sizeof(ltd));
+            ltd.byte_size = ltot; ltd.dims[0] = lk; ltd.dims[1] = ln;
+            ltd.qtype = qt; ltd.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            q4_tensor_view_t ltv = { lmb, &ltd, {0}, lk, ln, 0, 0, qt, 1u, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+
+            float *lx  = (float *)xmemalign(128u, lk * sizeof(float));
+            float *ly  = (float *)xmemalign(128u, ln * sizeof(float));
+            float *lyr = (float *)xmemalign(128u, ln * sizeof(float));
+            for (uint32_t i = 0u; i < lk; ++i) lx[i] = rand_f(0.4f);
+            const uint32_t sent = 0xDEADBEEFu;
+            int guard_ok = 1;
+            const uint32_t bad_r0[3] = { 0xFFFFFE00u, 0u, 0u };
+            const uint32_t bad_rc[3] = { 512u, 512u, 512u };
+            const uint32_t bad_ys[3] = { 512u, 256u, 512u };
+            for (int bi = 0; bi < 3; ++bi) {
+                for (uint32_t i = 0u; i < ln; ++i) memcpy(&ly[i], &sent, 4u);
+                q4_linear_f32(&lctx, &ltv, lx, 1u, bad_r0[bi], bad_rc[bi], 0u, ly, bad_ys[bi]);
+                for (uint32_t i = 0u; i < ln; ++i) {
+                    uint32_t got = 0u; memcpy(&got, &ly[i], 4u);
+                    if (got != sent) { guard_ok = 0; break; }
+                }
+            }
+            memset(ly, 0, ln * sizeof(float)); memset(lyr, 0, ln * sizeof(float));
+            q4_linear_f32(&lctx, &ltv, lx, 1u, 0u, ln, 0u, ly, ln);
+            q4_linear_f32(&lctx, &ltv, lx, 1u, 0u, ln, Q4_STEP_FLAG_REF_C_KERNELS, lyr, ln);
+            int nn11 = 0;
+            double c11 = vec_cosine(ly, lyr, ln, &nn11);
+            if (!guard_ok || nn11 != 0 || !(c11 >= 0.999999)) fbc++;
+
+            printf("  [%s] T11B/C #200 [PR180-1/2/3] ILP32 ovf=%d sub_outsign=%d linear_guards=%d rot1024_cos=%.7f\n",
+                   fbc == 0 ? "PASS" : "FAIL", ovf_ok, sub_ok, guard_ok, c11);
+            q4_engine_destroy(&lctx);
+            free(lmb); free(lx); free(ly); free(lyr);
+            t11_fails += fbc;
+        }
+
+        fails += t11_fails;
     }
 
     if (g_udma_align_errs > 0u) {

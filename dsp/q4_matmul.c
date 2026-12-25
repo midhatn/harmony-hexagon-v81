@@ -9484,9 +9484,23 @@ static __attribute__((noinline)) void q4_linear_fitq2_f32(
     uint32_t flags, float *Y, uint32_t y_stride,
     const int8_t *preq_x, const float *preq_sc, const int32_t *preq_sum,
     uint32_t preq_b_a8) {
+    if (!ctx || !W || !W->data || batch_k == 0u || !Y) return;
+    if (preq_x) {
+        if (!preq_sc || !preq_sum) return;
+    } else {
+        if (!X) return;
+    }
     const uint32_t cap = q4_fitq_max_bytes(W);
     q4_fitq2_mat_hdr_t hdr __attribute__((aligned(128)));
     if (q4_fitq2_read_validate_hdr(W->data, cap, W->qtype, W->n_rows, W->k_cols, &hdr) != Q4_OK) return;
+    if (row_count == 0u || row_start >= W->n_rows || row_count > W->n_rows - row_start ||
+        y_stride < row_count) {
+        return;
+    }
+    if (hdr.rot_out > 1u &&
+        ((row_start % hdr.rot_out) != 0u || (row_count % hdr.rot_out) != 0u)) {
+        return;
+    }
 
     const int use_ref = (flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     const uint32_t K = W->k_cols;
@@ -9506,7 +9520,7 @@ static __attribute__((noinline)) void q4_linear_fitq2_f32(
 
     if (!base_is_ddr || is_plain8 || is_inmajor || !(is_whole || is_blk128) ||
         (row_start & 511u) != 0u || (row_count & 511u) != 0u ||
-        row_start + row_count > W->n_rows || !ctx->worker_dq ||
+        !ctx->worker_dq ||
         K > 12288u || n_blocks == 0u || n_blocks > 256u ||
         n_workers > Q4_DSP_MAX_WORKERS || (preq_x && preq_b_a8 != b_a8)) {
         (void)q4_fitq2_mat_forward_slice_f32(ctx->sess, W->data, cap, W->qtype,

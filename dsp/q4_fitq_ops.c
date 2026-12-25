@@ -18,6 +18,7 @@
 #include "../hw_quant/v4/fitq2_ref.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -104,7 +105,15 @@ static void fitq_apply_signs_scalar(float *x, const uint8_t *bits, uint32_t n) {
     }
 }
 
+static inline int fitq_mul_fits_size(uint64_t count, uint64_t elem_bytes, size_t *out_bytes) {
+    const uint64_t max_b = (uint64_t)(SIZE_MAX - 127u);
+    if (elem_bytes == 0ULL || count > max_b / elem_bytes) return 0;
+    if (out_bytes) *out_bytes = (size_t)(count * elem_bytes);
+    return 1;
+}
+
 static inline void *fitq_alloc128(size_t bytes) {
+    if (bytes == 0u || bytes > SIZE_MAX - 127u) return NULL;
 #ifdef __hexagon__
     return memalign(128u, (bytes + 127u) & ~(size_t)127u);
 #else
@@ -639,7 +648,12 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     uint16_t *srow_heap = NULL;
     uint16_t *srow_ddr  = scratch->srow;
     if (rows > 2048u) {
-        srow_heap = (uint16_t *)fitq_alloc128((size_t)rows * 2u);
+        size_t srow_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)rows, 2ULL, &srow_bytes)) {
+            free(sc_heap);
+            return Q4_ERR_INTERNAL;
+        }
+        srow_heap = (uint16_t *)fitq_alloc128(srow_bytes);
         if (!srow_heap) { free(sc_heap); return Q4_ERR_INTERNAL; }
         srow_ddr = srow_heap;
     }
@@ -684,8 +698,13 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     if (splits > n_kt) splits = n_kt;
     if (splits < 1u) splits = 1u;
     if (n_bands * splits > 12u) splits = 1u;
-    if ((size_t)n_bands * splits * max_step > 48u) {
-        const size_t need_acc = (size_t)n_bands * splits * max_step * 512u * sizeof(int32_t);
+    const uint64_t need_acc_slots = (uint64_t)n_bands * (uint64_t)splits * (uint64_t)max_step;
+    if (need_acc_slots > 48ULL) {
+        size_t need_acc = 0u;
+        if (!fitq_mul_fits_size(need_acc_slots, 512ULL * sizeof(int32_t), &need_acc)) {
+            free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap);
+            return Q4_ERR_INTERNAL;
+        }
         acc_heap = (int32_t *)fitq_alloc128(need_acc);
         if (!acc_heap) { free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL; }
         acc_pool = acc_heap;
@@ -696,14 +715,21 @@ int q4_fitq_mat_forward_f32(struct q4_dsp_session *sess,
     float *xrot_heap = NULL;
     int8_t *xq_heap = NULL;
     const int need_pad_xq = (use_hvx && (((nt & 3u) == 3u) || (can_k8 && (nt & 7u) == 5u))) ? 1 : 0;
+    const uint64_t need_xq = (uint64_t)max_step * (uint64_t)cols;
     if (!preq_x && cols > 2048u) {
-        xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
+        size_t xrot_bytes = 0u;
+        if (fitq_mul_fits_size((uint64_t)cols, sizeof(float), &xrot_bytes)) {
+            xrot_heap = (float *)fitq_alloc128(xrot_bytes);
+        }
     }
-    if ((!preq_x || need_pad_xq) && (size_t)max_step * cols > sizeof(scratch->xq)) {
-        xq_heap = (int8_t *)fitq_alloc128((size_t)max_step * cols);
+    if ((!preq_x || need_pad_xq) && need_xq > (uint64_t)sizeof(scratch->xq)) {
+        size_t xq_bytes = 0u;
+        if (fitq_mul_fits_size(need_xq, 1ULL, &xq_bytes)) {
+            xq_heap = (int8_t *)fitq_alloc128(xq_bytes);
+        }
     }
     if ((!preq_x && cols > 2048u && !xrot_heap) ||
-        ((!preq_x || need_pad_xq) && (size_t)max_step * cols > sizeof(scratch->xq) && !xq_heap)) {
+        ((!preq_x || need_pad_xq) && need_xq > (uint64_t)sizeof(scratch->xq) && !xq_heap)) {
         free(xrot_heap); free(xq_heap); free(acc_heap); free(outsign_heap); free(insign_heap); free(srow_heap); free(sc_heap);
         return Q4_ERR_INTERNAL;
     }
@@ -901,10 +927,12 @@ int q4_fitq_gate_up_forward_f32(struct q4_dsp_session *sess,
         xq_pad_rows = 4u;
     }
     if (xq_pad_rows > 0u) {
-        if ((size_t)xq_pad_rows * dim <= sizeof(scratch->xq)) {
+        const uint64_t need_xq_pad = (uint64_t)xq_pad_rows * (uint64_t)dim;
+        size_t xq_pad_bytes = 0u;
+        if (need_xq_pad <= (uint64_t)sizeof(scratch->xq)) {
             xq_pad = scratch->xq;
-        } else {
-            xq_pad_heap = (int8_t *)fitq_alloc128((size_t)xq_pad_rows * dim);
+        } else if (fitq_mul_fits_size(need_xq_pad, 1ULL, &xq_pad_bytes)) {
+            xq_pad_heap = (int8_t *)fitq_alloc128(xq_pad_bytes);
             xq_pad = xq_pad_heap;
         }
     }
@@ -1334,7 +1362,9 @@ void q4_fitq2_run_blk_generic_slice(const uint32_t *tiles_ptr, uint32_t code_id,
     int32_t *acc_heap = NULL;
     int32_t *acc_use  = acc_tmp;
     if (!acc_use) {
-        acc_heap = (int32_t *)fitq_alloc128((size_t)step * 512u * sizeof(int32_t));
+        size_t acc_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)step, 512ULL * sizeof(int32_t), &acc_bytes)) return;
+        acc_heap = (int32_t *)fitq_alloc128(acc_bytes);
         if (!acc_heap) return;
         acc_use = acc_heap;
     }
@@ -1606,7 +1636,10 @@ static void fitq2_mat_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
 static inline void fitq2_apply_out_slice(float *ys, uint32_t row_start, uint32_t row_count,
                                          uint16_t rot_out, const uint8_t *out_signs) {
     if (rot_out <= 1u && !out_signs) return;
-    if (rot_out <= 1u && (row_start & 7u) != 0u) {
+    if (out_signs && (row_start & 7u) != 0u) {
+        if (rot_out > 1u) {
+            q4_fitq_rot_out_inplace(ys, row_count, rot_out, NULL);
+        }
         uint32_t *yu = (uint32_t *)ys;
         for (uint32_t i = 0u; i < row_count; ++i) {
             const uint32_t gi = row_start + i;
@@ -1682,7 +1715,12 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
     float *srow_heap = NULL;
     float *srow_ddr  = scratch->srow_f32;
     if (rows > 2048u) {
-        srow_heap = (float *)fitq_alloc128((size_t)rows * sizeof(float));
+        size_t srow_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)rows, sizeof(float), &srow_bytes)) {
+            free(sc_heap);
+            return Q4_ERR_INTERNAL;
+        }
+        srow_heap = (float *)fitq_alloc128(srow_bytes);
         if (!srow_heap) { free(sc_heap); return Q4_ERR_INTERNAL; }
         srow_ddr = srow_heap;
     }
@@ -1693,7 +1731,11 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
     const uint8_t *in_signs  = NULL;
     const uint8_t *out_signs = NULL;
     if ((hdr->flags & Q4_FITQ2_FLAG_IN_SIGNS) != 0u && !preq_x) {
-        const uint32_t isz = ((cols + 31u) >> 5) * 4u;
+        const uint64_t isz64 = (((uint64_t)cols + 31ULL) >> 5) * 4ULL;
+        if (!fitq_mul_fits_size(isz64, 1ULL, NULL) || isz64 > (uint64_t)UINT32_MAX) {
+            free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL;
+        }
+        const uint32_t isz = (uint32_t)isz64;
         if (isz <= sizeof(scratch->insign0)) {
             q4_fitq_copy_section_safe(scratch->insign0, mat_base, hdr->insign_off, isz, cap);
             in_signs = scratch->insign0;
@@ -1705,7 +1747,11 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
         }
     }
     if ((hdr->flags & Q4_FITQ2_FLAG_OUT_SIGNS) != 0u) {
-        const uint32_t osz = ((rows + 31u) >> 5) * 4u;
+        const uint64_t osz64 = (((uint64_t)rows + 31ULL) >> 5) * 4ULL;
+        if (!fitq_mul_fits_size(osz64, 1ULL, NULL) || osz64 > (uint64_t)UINT32_MAX) {
+            free(insign_heap); free(srow_heap); free(sc_heap); return Q4_ERR_INTERNAL;
+        }
+        const uint32_t osz = (uint32_t)osz64;
         if (osz <= sizeof(scratch->outsign0)) {
             q4_fitq_copy_section_safe(scratch->outsign0, mat_base, hdr->outsign_off, osz, cap);
             out_signs = scratch->outsign0;
@@ -1732,16 +1778,28 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
     const int need_pad_xq = (!is_plain8 && use_hvx && is_barbell &&
                              (((nt & 3u) == 3u) || (can_k8 && (nt & 7u) == 5u))) ? 1 : 0;
     if (!preq_x && cols > 2048u) {
-        xrot_heap = (float *)fitq_alloc128((size_t)cols * sizeof(float));
+        size_t xrot_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)cols, sizeof(float), &xrot_bytes)) {
+            rc = Q4_ERR_INTERNAL; goto cleanup;
+        }
+        xrot_heap = (float *)fitq_alloc128(xrot_bytes);
         if (!xrot_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
     }
-    if ((!preq_x || need_pad_xq) && (size_t)max_step * cols > sizeof(scratch->xq)) {
-        xq_heap = (int8_t *)fitq_alloc128((size_t)max_step * cols);
+    const uint64_t need_xq = (uint64_t)max_step * (uint64_t)cols;
+    if ((!preq_x || need_pad_xq) && need_xq > (uint64_t)sizeof(scratch->xq)) {
+        size_t xq_bytes = 0u;
+        if (!fitq_mul_fits_size(need_xq, 1ULL, &xq_bytes)) { rc = Q4_ERR_INTERNAL; goto cleanup; }
+        xq_heap = (int8_t *)fitq_alloc128(xq_bytes);
         if (!xq_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
     }
-    if ((!preq_x || need_pad_xq) && (size_t)max_step * n_blocks > 1024u) {
-        sc_blk_heap = (float   *)fitq_alloc128((size_t)max_step * n_blocks * sizeof(float));
-        sm_blk_heap = (int32_t *)fitq_alloc128((size_t)max_step * n_blocks * sizeof(int32_t));
+    const uint64_t need_blk = (uint64_t)max_step * (uint64_t)n_blocks;
+    if ((!preq_x || need_pad_xq) && need_blk > 1024ULL) {
+        size_t blk_bytes = 0u;
+        if (!fitq_mul_fits_size(need_blk, sizeof(float), &blk_bytes)) {
+            rc = Q4_ERR_INTERNAL; goto cleanup;
+        }
+        sc_blk_heap = (float   *)fitq_alloc128(blk_bytes);
+        sm_blk_heap = (int32_t *)fitq_alloc128(blk_bytes);
         if (!sc_blk_heap || !sm_blk_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
     }
 
@@ -1834,14 +1892,23 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
     if (n_bands_run * splits > 12u) splits = 1u;
 
     int32_t *acc_pool = scratch->acc;
-    if ((size_t)n_bands_run * splits * max_step > 96u) {
-        acc_heap = (int32_t *)fitq_alloc128((size_t)n_bands_run * splits * max_step * 512u * sizeof(int32_t));
+    const uint64_t need_acc_slots = (uint64_t)n_bands_run * (uint64_t)splits * (uint64_t)max_step;
+    if (need_acc_slots > 96ULL) {
+        size_t acc_bytes = 0u;
+        if (!fitq_mul_fits_size(need_acc_slots, 512ULL * sizeof(int32_t), &acc_bytes)) {
+            rc = Q4_ERR_INTERNAL; goto cleanup;
+        }
+        acc_heap = (int32_t *)fitq_alloc128(acc_bytes);
         if (!acc_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
         acc_pool = acc_heap;
     }
     int32_t *blk_acc_tmp = scratch->blk_acc_tmp;
     if (!is_whole && n_workers > 12u) {
-        blkt_heap = (int32_t *)fitq_alloc128((size_t)n_workers * 4u * 512u * sizeof(int32_t));
+        size_t blkt_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)n_workers, 4ULL * 512ULL * sizeof(int32_t), &blkt_bytes)) {
+            rc = Q4_ERR_INTERNAL; goto cleanup;
+        }
+        blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
         if (!blkt_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
         blk_acc_tmp = blkt_heap;
     }
@@ -2186,25 +2253,34 @@ int q4_fitq2_gate_up_forward_f32(struct q4_dsp_session *sess,
         pad_rows = 4u;
     }
     if (pad_rows > 0u) {
-        if ((size_t)pad_rows * dim <= sizeof(scratch->xq)) {
+        const uint64_t need_xq_pad = (uint64_t)pad_rows * (uint64_t)dim;
+        size_t xq_pad_bytes = 0u;
+        if (need_xq_pad <= (uint64_t)sizeof(scratch->xq)) {
             xq_pad = scratch->xq;
-        } else {
-            xq_pad_heap = (int8_t *)fitq_alloc128((size_t)pad_rows * dim);
+        } else if (fitq_mul_fits_size(need_xq_pad, 1ULL, &xq_pad_bytes)) {
+            xq_pad_heap = (int8_t *)fitq_alloc128(xq_pad_bytes);
             xq_pad = xq_pad_heap;
         }
-        if ((size_t)pad_rows * n_blocks <= 1024u) {
+        const uint64_t need_blk_pad = (uint64_t)pad_rows * (uint64_t)n_blocks;
+        size_t blk_pad_bytes = 0u;
+        if (need_blk_pad <= 1024ULL) {
             sc_pad = scratch->sc_blk;
             sm_pad = scratch->sum_blk;
-        } else {
-            sc_pad_heap = (float   *)fitq_alloc128((size_t)pad_rows * n_blocks * sizeof(float));
-            sm_pad_heap = (int32_t *)fitq_alloc128((size_t)pad_rows * n_blocks * sizeof(int32_t));
+        } else if (fitq_mul_fits_size(need_blk_pad, sizeof(float), &blk_pad_bytes)) {
+            sc_pad_heap = (float   *)fitq_alloc128(blk_pad_bytes);
+            sm_pad_heap = (int32_t *)fitq_alloc128(blk_pad_bytes);
             sc_pad = sc_pad_heap;
             sm_pad = sm_pad_heap;
         }
     }
     int32_t *blk_acc_tmp = scratch->blk_acc_tmp;
     if (!is_whole && n_workers > 12u) {
-        blkt_heap = (int32_t *)fitq_alloc128((size_t)n_workers * 4u * 512u * sizeof(int32_t));
+        size_t blkt_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)n_workers, 4ULL * 512ULL * sizeof(int32_t), &blkt_bytes)) {
+            free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
+            return Q4_ERR_INTERNAL;
+        }
+        blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
         if (!blkt_heap) {
             free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
             return Q4_ERR_INTERNAL;
