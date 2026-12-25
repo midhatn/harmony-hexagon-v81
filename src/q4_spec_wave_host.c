@@ -39,7 +39,7 @@ int q4_wave_host_init(q4_wave_host_ctx_t *ctx,
                       uint32_t vocab_size,
                       bool is_16gb_resident,
                       float rtt_ms_per_step_est) {
-    if (!ctx || vocab_size == 0u) return Q4_WAVE_ERR_INVALID_ARG;
+    if (!ctx || vocab_size == 0u || vocab_size > Q4_SPEC_WAVE_MAX_VOCAB) return Q4_WAVE_ERR_INVALID_ARG;
     memset(ctx, 0, sizeof(*ctx));
     ctx->initialized = true;
     ctx->is_16gb_resident = is_16gb_resident;
@@ -57,7 +57,8 @@ int q4_wave_host_init(q4_wave_host_ctx_t *ctx,
 
 int q4_wave_host_set_sampling(q4_wave_host_ctx_t *ctx,
                               const q4_wave_sample_cfg_t *sample_cfg) {
-    if (!ctx || !ctx->initialized || !sample_cfg || sample_cfg->vocab_size == 0u) {
+    if (!ctx || !ctx->initialized || !sample_cfg ||
+        sample_cfg->vocab_size == 0u || sample_cfg->vocab_size > Q4_SPEC_WAVE_MAX_VOCAB) {
         return Q4_WAVE_ERR_INVALID_ARG;
     }
     if (sample_cfg->mode > (uint32_t)Q4_WAVE_SAMPLE_COUPLED_GUMBEL) {
@@ -109,7 +110,10 @@ int q4_wave_host_prepare_wave(q4_wave_host_ctx_t *ctx,
                               uint32_t max_steps,
                               uint32_t max_new_tokens,
                               uint64_t seed_override) {
-    if (!ctx || !ctx->initialized || !shm || anchor_token_id < 0 ||
+    if (!ctx || !ctx->initialized || !shm ||
+        ctx->sample_cfg.vocab_size == 0u ||
+        ctx->sample_cfg.vocab_size > Q4_SPEC_WAVE_MAX_VOCAB ||
+        anchor_token_id < 0 ||
         (uint32_t)anchor_token_id >= ctx->sample_cfg.vocab_size) {
         return Q4_WAVE_ERR_INVALID_ARG;
     }

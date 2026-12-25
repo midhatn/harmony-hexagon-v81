@@ -2094,7 +2094,7 @@ typedef struct sse_cb_ctx {
     http_api_proto_t      proto;
     q4_engine_t          *eng;
     const char           *model;
-    const char           *backend;
+    char                  backend[64];
     const q4_tokenizer_t *tok;
     char                  id[48];
     uint64_t              req_seq;
@@ -3727,7 +3727,8 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     sc.proto                = proto;
     sc.eng                  = srv->eng;
     sc.model                = srv->model_copy;
-    sc.backend              = hw ? hw->backend : "cpu-ref";
+    snprintf(sc.backend, sizeof(sc.backend), "%s",
+             (hw && hw->backend[0]) ? hw->backend : "cpu-ref");
     sc.tok                  = tok;
     sc.created              = (long)time(NULL);
     sc.ok                   = !q4_http_socket_peer_disconnected(fd);
@@ -3888,6 +3889,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         tok = q4_engine_tokenizer(srv->eng);
         sc.tok = tok;
         sc.eng = srv->eng;
+        const q4_hw_info_t *resume_hw = q4_engine_hw_info(srv->eng);
+        snprintf(sc.backend, sizeof(sc.backend), "%s",
+                 (resume_hw && resume_hw->backend[0]) ? resume_hw->backend : "cpu-ref");
         (void)q4_agent_pool_switch_to_slot(srv->agent_pool, srv->eng, slot_id, NULL);
         q4_engine_clear_abort(srv->eng);
         if (have_slot) q4_engine_agent_clear_cancel_slot(srv->eng, slot_id);
@@ -5348,13 +5352,15 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         pthread_rwlock_rdlock(&srv->eng_rwlock);
         const bool is_susp = atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng;
         q4_engine_t *seng = is_susp ? NULL : srv->eng;
-        const char *backend_s = is_susp ? "suspended" : "cpu-ref";
+        char backend_buf[64];
+        snprintf(backend_buf, sizeof(backend_buf), "%s", is_susp ? "suspended" : "cpu-ref");
         uint32_t pmode = 0u;
         if (seng) {
             q4_engine_get_live_timings(seng, &t, &busy);
             const q4_hw_info_t *hw = q4_engine_hw_info(seng);
             if (hw) {
-                backend_s       = hw->backend[0] ? hw->backend : "cpu-ref";
+                snprintf(backend_buf, sizeof(backend_buf), "%s",
+                         hw->backend[0] ? hw->backend : "cpu-ref");
                 t.dma_buf_mb    = (double)hw->dma_buf_total_bytes / (1024.0 * 1024.0);
                 t.dma_buf_t1_mb = (double)hw->dma_buf_t1_bytes / (1024.0 * 1024.0);
                 t.dma_buf_t2_mb = (double)hw->dma_buf_t2_bytes / (1024.0 * 1024.0);
@@ -5400,7 +5406,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         t.thermal_c    = si.thermal_c;
         if (t.loop_mean_t <= 0.0) t.loop_mean_t = 1.0;
         sbuf_t b = {0};
-        format_timings_json(&b, &t, backend_s, busy, pmode);
+        format_timings_json(&b, &t, backend_buf, busy, pmode);
         q4_http_live_stats_t sls;
         q4_http_get_live_stats(srv, &sls);
         if (b.data && b.len > 0u && b.data[b.len - 1u] == '}') {

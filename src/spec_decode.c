@@ -4066,11 +4066,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 || gp.spec_mode == Q4_SPEC_AUTO)) {
                 q4_8gb_adapt_k_observe_ar_step(&adapt_8gb, adapt_8gb_hit_pct);
             }
+            /* #205 [C5-SPEC-1]: Always ingest K=1 fallback taps under explicit DFlash2/DMTP
+             * as well as AUTO so df_ring_tags[4096] never develops holes on dn==0 fallbacks! */
+            if (hw->has_dflash2 &&
+                (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DMTP ||
+                 (gp.spec_mode == Q4_SPEC_AUTO && cur_mode != Q4_SPEC_DFLY2 &&
+                  !scost.df_disabled &&
+                  !(hw->has_dfly2 && pos >= Q4_DFLY2_AUTO_CROSSOVER_POS)))) {
+                (void)q4_engine_dflash2_ingest(eng, 1u, pos);
+            }
             if (gp.spec_mode == Q4_SPEC_AUTO) {
-                if (hw->has_dflash2 && !scost.df_disabled &&
-                    !(hw->has_dfly2 && pos >= Q4_DFLY2_AUTO_CROSSOVER_POS)) {
-                    (void)q4_engine_dflash2_ingest(eng, 1u, pos);
-                }
                 q4_spec_cost_record(&scost, Q4_SPEC_OFF, 0.0, k1_ms, 0u, 0u);
             }
             pos += 1;
@@ -5291,7 +5296,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 pf_df2_has_top2  = false;
                 pf_df2_has_astra = false;
             }
-            if ((cur_mode == Q4_SPEC_MTP || (gp.spec_mode == Q4_SPEC_AUTO && hw->has_mtp)) && emitted_drafts > 0u) {
+            if (hw->has_mtp && emitted_drafts > 0u &&
+                (cur_mode == Q4_SPEC_MTP || cur_mode == Q4_SPEC_DMTP ||
+                 (gp.spec_mode == Q4_SPEC_AUTO && cur_mode != Q4_SPEC_DFLY2))) {
                 (void)q4_engine_mtp_catchup(eng, accepted_seq, emitted_drafts, pos);
             }
         } else if (use_nomut) {
@@ -5305,8 +5312,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (need_df2_ingest) {
                 (void)q4_engine_dflash2_ingest(eng, n_keep, pos);
             }
-            if ((cur_mode == Q4_SPEC_MTP || cur_mode == Q4_SPEC_DMTP ||
-                 (gp.spec_mode == Q4_SPEC_AUTO && hw->has_mtp)) && emitted_drafts > 0u) {
+            if (hw->has_mtp && emitted_drafts > 0u &&
+                (cur_mode == Q4_SPEC_MTP || cur_mode == Q4_SPEC_DMTP ||
+                 (gp.spec_mode == Q4_SPEC_AUTO && cur_mode != Q4_SPEC_DFLY2))) {
                 /* Catch up blk.40 MTP KV over emitted accepted prefix R[pos..pos+emitted_drafts-1] */
                 (void)q4_engine_mtp_catchup(eng, accepted_seq, emitted_drafts, pos);
             }
@@ -5325,7 +5333,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 (void)q4_engine_dflash2_rewind(eng, pos);
                 (void)q4_engine_dflash2_ingest(eng, n_keep, pos);
             }
-            if (hw->has_mtp && cur_mode == Q4_SPEC_DMTP && emitted_drafts > 0u) {
+            if (hw->has_mtp && emitted_drafts > 0u &&
+                (cur_mode == Q4_SPEC_MTP || cur_mode == Q4_SPEC_DMTP ||
+                 (gp.spec_mode == Q4_SPEC_AUTO && cur_mode != Q4_SPEC_DFLY2))) {
                 (void)q4_engine_mtp_catchup(eng, accepted_seq, emitted_drafts, pos);
             }
         }

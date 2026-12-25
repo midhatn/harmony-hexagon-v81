@@ -95,6 +95,10 @@ Q4_WAVE_STATIC_ASSERT(sizeof(Q4_WAVE_ATOMIC_U32) == 4u,
 #define Q4_SPEC_WAVE_MAX_DEADLINE_US     1500000u    /* 1.5 s absolute fail-closed ceiling */
 #define Q4_SPEC_WAVE_DEFAULT_HOT_EMBD    65536u      /* 64K bilingual hot token_embd slab */
 #define Q4_SPEC_WAVE_DEFAULT_EOS         248046u     /* Qwen4 <|im_end|> */
+/* #205 [PR194-1]: Overflow-safe vocab ceiling across ILP32 cDSP & LP64 host:
+ * guarantees MAX_K * vocab * sizeof(float) <= SIZE_MAX, heapsort 2*root+1 < UINT32_MAX,
+ * and (int32_t)(vocab - 1u) >= 0 with zero 32-bit wrap. */
+#define Q4_SPEC_WAVE_MAX_VOCAB           (UINT32_MAX / (Q4_SPEC_WAVE_MAX_K * (uint32_t)sizeof(float)))
 
 /* Canonical V8 EAGLE-3 5-tap 0-based layer indices */
 #define Q4_SPEC_WAVE_NUM_TAPS            5u

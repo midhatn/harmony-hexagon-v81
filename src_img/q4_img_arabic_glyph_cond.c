@@ -188,6 +188,10 @@ int q4_ar_glyph_shape_rtl(const char *utf8_line,
     if ((!utf8_line && utf8_len > 0u) || !out_glyphs || !out_count) return Q4_ERR_INVALID_ARG;
     *out_count = 0u;
     if (utf8_len == 0u) return Q4_OK;
+    /* #205 [PR192-3]: Guard cp_cap * sizeof(uint32_t) against size_t overflow before malloc! */
+    if (utf8_len > (SIZE_MAX / sizeof(uint32_t)) - 1u) {
+        return Q4_ERR_INVALID_ARG;
+    }
 
     const size_t cp_cap = utf8_len + 1u;
     uint32_t *cps = (uint32_t *)malloc(cp_cap * sizeof(uint32_t));
@@ -204,6 +208,10 @@ int q4_ar_glyph_shape_rtl(const char *utf8_line,
         uint32_t lig_alef_cp;
     } base_unit_t;
 
+    if (n_cp > (SIZE_MAX / sizeof(base_unit_t)) - 1u) {
+        free(cps);
+        return Q4_ERR_INVALID_ARG;
+    }
     base_unit_t *units = (base_unit_t *)calloc(n_cp + 1u, sizeof(base_unit_t));
     if (!units) { free(cps); return Q4_ERR_INTERNAL; }
     size_t n_u = 0u;
@@ -226,7 +234,7 @@ int q4_ar_glyph_shape_rtl(const char *utf8_line,
         n_u++;
     }
 
-    if (n_u > max_glyphs) {
+    if (n_u > max_glyphs || n_u > (SIZE_MAX / sizeof(q4_ar_shaped_glyph_t)) - 1u) {
         free(units); free(cps);
         return Q4_ERR_INVALID_ARG;
     }
