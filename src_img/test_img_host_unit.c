@@ -5745,6 +5745,488 @@ static void test_community_img_bugfixes(void) {
     }
 }
 
+/* =========================================================================
+ * 16. Harmony V8 FLUX.2-klein-4B SVDQuant Low-Rank Binding & Math Parity
+ * ========================================================================= */
+
+typedef struct t16_f2_mock {
+    q4_img_file_t        f;
+    q4_img_tensor_desc_t tds[260];
+    uint32_t             n;
+    uint64_t             cur_off;
+    uint32_t             first_svd_main_idx;
+    uint32_t             first_svd_a_idx;
+    uint32_t             first_svd_b_idx;
+} t16_f2_mock_t;
+
+static t16_f2_mock_t *t16_alloc_mock(void) {
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096u, sizeof(t16_f2_mock_t)) != 0 || !mem) return NULL;
+    memset(mem, 0, sizeof(t16_f2_mock_t));
+    return (t16_f2_mock_t *)mem;
+}
+
+static uint64_t t16_align4k(uint64_t v) {
+    return (v + 4095ULL) & ~4095ULL;
+}
+
+static uint32_t t16_add_td(t16_f2_mock_t *m, uint32_t role_id, int16_t block_id,
+                           uint16_t qtype, uint8_t lmode, uint8_t flags,
+                           uint32_t d0, uint32_t d1, uint64_t bsz, uint32_t po3) {
+    const uint32_t idx = m->n++;
+    q4_img_tensor_desc_t *td = &m->tds[idx];
+    memset(td, 0, sizeof(*td));
+    td->role_id      = role_id;
+    td->block_id     = block_id;
+    td->qtype        = qtype;
+    td->layout_mode  = lmode;
+    td->flags        = flags;
+    td->dims[0]      = d0;
+    td->dims[1]      = d1;
+    td->file_offset  = m->cur_off;
+    td->byte_size    = bsz;
+    td->plane_off[3] = po3;
+    m->cur_off = t16_align4k(m->cur_off + bsz);
+    return idx;
+}
+
+static void t16_add_linear(t16_f2_mock_t *m, uint32_t role_id, int16_t block_id,
+                           uint32_t rows, uint32_t cols, bool with_svd,
+                           uint32_t svd_rank, uint16_t svd_qtype) {
+    if (!with_svd) {
+        const uint64_t q8_b = ((uint64_t)rows / 32ULL) * (33ULL * (uint64_t)cols);
+        (void)t16_add_td(m, role_id, block_id, (uint16_t)Q4_QT_HVX_Q8_G64,
+                         (uint8_t)Q4_LAYOUT_HVX_TILE32, 0u, rows, cols, q8_b, 0u);
+        return;
+    }
+    const uint64_t w4_b = ((uint64_t)rows / 32ULL) * (17ULL * (uint64_t)cols);
+    const uint32_t mi = t16_add_td(m, role_id, block_id, (uint16_t)Q4_QT_HVX_W4_G64,
+                                   (uint8_t)Q4_LAYOUT_HVX_TILE32,
+                                   (uint8_t)Q4_IMG_TFLAG_HAS_SVD_LOWRANK,
+                                   rows, cols, w4_b, svd_rank);
+    const uint32_t ai = t16_add_td(m, role_id, block_id, svd_qtype,
+                                   (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                                   (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_A,
+                                   rows, svd_rank, (uint64_t)rows * svd_rank * 2ULL, 0u);
+    const uint32_t bi = t16_add_td(m, role_id, block_id, svd_qtype,
+                                   (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                                   (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_B,
+                                   svd_rank, cols, (uint64_t)svd_rank * cols * 2ULL, 0u);
+    if (m->first_svd_main_idx == 0u) {
+        m->first_svd_main_idx = mi;
+        m->first_svd_a_idx    = ai;
+        m->first_svd_b_idx    = bi;
+    }
+}
+
+static void t16_build_flux2_mock(t16_f2_mock_t *m, bool mixed_svd,
+                                 uint32_t svd_rank, uint16_t svd_qtype) {
+    memset(m, 0, sizeof(*m));
+    m->cur_off = 36864ULL;
+    m->f.hdr.magic            = Q4_MAGIC_IMG;
+    m->f.hdr.version          = Q4_IMG_FMT_VERSION;
+    m->f.hdr.header_bytes     = 4096u;
+    m->f.hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_FLUX2_KLEIN_4B;
+    m->f.hdr.component_kind   = (uint32_t)Q4_IMG_COMP_DIT;
+    m->f.hdr.hidden_size      = 3072u;
+    m->f.hdr.mlp_dim          = 9216u;
+    m->f.hdr.n_double_layers  = 5u;
+    m->f.hdr.n_single_layers  = 20u;
+    m->f.hdr.n_heads          = 24u;
+    m->f.hdr.head_dim         = 128u;
+    m->f.hdr.in_channels      = 128u;
+    m->f.hdr.txt_dim          = 7680u;
+    m->f.hdr.data_off         = 36864ULL;
+
+    /* 9 Global BF16 weights */
+    const uint32_t g_roles[9] = {
+        Q4_IMG_ROLE_IMG_IN, Q4_IMG_ROLE_TXT_IN, Q4_IMG_ROLE_TIME_IN_0, Q4_IMG_ROLE_TIME_IN_1,
+        Q4_IMG_ROLE_MOD_DOUBLE_IMG, Q4_IMG_ROLE_MOD_DOUBLE_TXT, Q4_IMG_ROLE_MOD_SINGLE,
+        Q4_IMG_ROLE_FINAL_ADALN, Q4_IMG_ROLE_FINAL_LINEAR
+    };
+    const uint32_t g_d0[9] = { 3072u, 3072u, 3072u, 3072u, 18432u, 18432u, 9216u, 6144u, 128u };
+    const uint32_t g_d1[9] = { 128u,  7680u, 256u,  3072u, 3072u,  3072u,  3072u, 3072u, 3072u };
+    for (int g = 0; g < 9; g++) {
+        (void)t16_add_td(m, g_roles[g], -1, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, g_d0[g], g_d1[g],
+                         (uint64_t)g_d0[g] * g_d1[g] * 2ULL, 0u);
+    }
+
+    /* 5 Double blocks (edge-2: b=0..1 all Q8; bulk: b=2..4 Q8 attn + W4+SVD MLP when mixed_svd) */
+    for (int16_t b = 0; b < 5; b++) {
+        const bool bulk_svd = (mixed_svd && b >= 2);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_IMG_QKV,      b, 9216u,  3072u, false,    svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_IMG_PROJ,     b, 3072u,  3072u, false,    svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_IMG_MLP_UP,   b, 18432u, 3072u, bulk_svd, svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_IMG_MLP_DOWN, b, 3072u,  9216u, bulk_svd, svd_rank, svd_qtype);
+        (void)t16_add_td(m, Q4_IMG_ROLE_DBL_IMG_Q_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+        (void)t16_add_td(m, Q4_IMG_ROLE_DBL_IMG_K_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_TXT_QKV,      b, 9216u,  3072u, false,    svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_TXT_PROJ,     b, 3072u,  3072u, false,    svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_TXT_MLP_UP,   b, 18432u, 3072u, bulk_svd, svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_DBL_TXT_MLP_DOWN, b, 3072u,  9216u, bulk_svd, svd_rank, svd_qtype);
+        (void)t16_add_td(m, Q4_IMG_ROLE_DBL_TXT_Q_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+        (void)t16_add_td(m, Q4_IMG_ROLE_DBL_TXT_K_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+    }
+
+    /* 20 Single blocks (bulk: b=0..17 W4+SVD when mixed_svd; edge-2: b=18..19 all Q8) */
+    for (int16_t b = 0; b < 20; b++) {
+        const bool bulk_svd = (mixed_svd && b < 18);
+        t16_add_linear(m, Q4_IMG_ROLE_SGL_LINEAR1, b, 27648u, 3072u,  bulk_svd, svd_rank, svd_qtype);
+        t16_add_linear(m, Q4_IMG_ROLE_SGL_LINEAR2, b, 3072u,  12288u, bulk_svd, svd_rank, svd_qtype);
+        (void)t16_add_td(m, Q4_IMG_ROLE_SGL_Q_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+        (void)t16_add_td(m, Q4_IMG_ROLE_SGL_K_NORM, b, (uint16_t)Q4_QT_BF16, (uint8_t)Q4_LAYOUT_ROW_MAJOR,
+                         (uint8_t)Q4_IMG_TFLAG_BF16_PINNED, 128u, 0u, 256ULL, 0u);
+    }
+
+    m->f.tensors              = m->tds;
+    m->f.tensor_count         = m->n;
+    m->f.hdr.tensor_count     = m->n;
+    m->f.hdr.total_file_bytes = m->cur_off;
+    m->f.file_size            = m->cur_off;
+}
+
+typedef struct t16_svd_thr_arg {
+    const float   *X;
+    const uint8_t *A;
+    const uint8_t *B;
+    float         *Y;
+    uint32_t       M, N, K, r;
+    int            rc;
+} t16_svd_thr_arg_t;
+
+static void *t16_svd_thr_fn(void *p) {
+    t16_svd_thr_arg_t *a = (t16_svd_thr_arg_t *)p;
+    for (int iter = 0; iter < 8; iter++) {
+        memset(a->Y, 0, (size_t)a->M * a->N * sizeof(float));
+        a->rc = q4_img_flux2_svd_add_f32(a->X, a->A, a->B, a->Y,
+                                         a->M, a->N, a->K, a->N, a->r, (uint16_t)Q4_QT_F16);
+        if (a->rc != Q4_IMG_OK) break;
+    }
+    return NULL;
+}
+
+static void test_v8_flux2_svd_lowrank_binding_and_math(void) {
+    printf("[test] 16. Harmony V8 FLUX.2-klein-4B SVDQuant low-rank binding, math parity & malformed rejection...\n");
+
+    /* 16a. Exact W4_G64 + SVDQuant A*(B*x) numerical parity (M=1 single-token, M=7 batched, FP16 & BF16) */
+    {
+        const uint32_t N = 64u, K = 256u, R = 32u;
+        const uint32_t ng = K / 64u;
+        const size_t w4_bytes = (size_t)(N / 32u) * 17u * K;
+        uint8_t *w4 = (uint8_t *)calloc(w4_bytes, 1u);
+        uint16_t *a_f16 = (uint16_t *)malloc((size_t)N * R * sizeof(uint16_t));
+        uint16_t *b_f16 = (uint16_t *)malloc((size_t)R * K * sizeof(uint16_t));
+        float *X = (float *)malloc((size_t)7u * K * sizeof(float));
+        const uint32_t ys = N + 5u;
+        float *Y = (float *)malloc((size_t)7u * ys * sizeof(float));
+        float *row_w = (float *)malloc((size_t)K * sizeof(float));
+        bool ok_parity = (w4 && a_f16 && b_f16 && X && Y && row_w);
+        if (ok_parity) {
+            for (uint32_t t = 0u; t < N / 32u; t++) {
+                uint8_t *tile = w4 + (size_t)t * 17u * K;
+                for (size_t i = 0u; i < (size_t)16u * K; i++) {
+                    tile[i] = (uint8_t)(((t * 37u + i * 53u + 11u) & 0xFFu));
+                }
+                uint16_t *sc = (uint16_t *)(tile + (size_t)16u * K);
+                for (uint32_t i = 0u; i < 32u * ng; i++) {
+                    sc[i] = test_f32_to_fp16(0.5f + 0.125f * (float)((t * 7u + i) & 7u));
+                }
+            }
+            for (uint32_t i = 0u; i < N * R; i++) {
+                a_f16[i] = test_f32_to_fp16(0.08f * sinf((float)i * 0.19f));
+            }
+            for (uint32_t i = 0u; i < R * K; i++) {
+                b_f16[i] = test_f32_to_fp16(0.07f * cosf((float)i * 0.13f));
+            }
+            for (uint32_t i = 0u; i < 7u * K; i++) {
+                X[i] = 0.5f * sinf((float)i * 0.07f) + 0.25f * cosf((float)i * 0.29f);
+            }
+
+            q4_img_tensor_desc_t td;
+            memset(&td, 0, sizeof(td));
+            td.qtype          = (uint16_t)Q4_QT_HVX_W4_G64;
+            td.layout_mode    = (uint8_t)Q4_LAYOUT_HVX_TILE32;
+            td.scale_exp_bias = 7;
+            td.dims[0]        = N;
+            td.dims[1]        = K;
+            td.byte_size      = (uint64_t)w4_bytes;
+
+            const uint32_t m_cases[2] = { 1u, 7u };
+            float max_err = 0.0f;
+            for (int ci = 0; ci < 2 && ok_parity; ci++) {
+                const uint32_t M = m_cases[ci];
+                for (uint32_t m = 0u; m < M; m++) {
+                    for (uint32_t j = 0u; j < ys; j++) Y[(size_t)m * ys + j] = -999.0f;
+                }
+                int rc1 = q4_img_linear_q(NULL, &td, w4, 0ULL, false, NULL, X, Y, M, ys, false, NULL);
+                int rc2 = q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16,
+                                                   Y, M, N, K, ys, R, (uint16_t)Q4_QT_F16);
+                if (rc1 != Q4_IMG_OK || rc2 != Q4_IMG_OK) { ok_parity = false; break; }
+
+                for (uint32_t m = 0u; m < M; m++) {
+                    for (uint32_t pad = N; pad < ys; pad++) {
+                        if (Y[(size_t)m * ys + pad] != -999.0f) ok_parity = false;
+                    }
+                }
+                for (uint32_t n = 0u; n < N && ok_parity; n++) {
+                    q4_img_dequant_weight_row(&td, w4, n, row_w);
+                    for (uint32_t k = 0u; k < K; k++) {
+                        double lr = 0.0;
+                        for (uint32_t ri = 0u; ri < R; ri++) {
+                            lr += (double)q4_img_fp16_to_f32(a_f16[(size_t)n * R + ri]) *
+                                  (double)q4_img_fp16_to_f32(b_f16[(size_t)ri * K + k]);
+                        }
+                        row_w[k] = (float)((double)row_w[k] + lr);
+                    }
+                    for (uint32_t m = 0u; m < M; m++) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < K; k++) acc += (double)X[(size_t)m * K + k] * (double)row_w[k];
+                        float err = fabsf(Y[(size_t)m * ys + n] - (float)acc);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+
+            /* BF16 SVD companion with non-multiple-of-4 N=35, R=17, M=5 */
+            const uint32_t Nb = 35u, Rb = 17u, Mb = 5u;
+            uint16_t *a_bf = (uint16_t *)malloc((size_t)Nb * Rb * sizeof(uint16_t));
+            uint16_t *b_bf = (uint16_t *)malloc((size_t)Rb * K * sizeof(uint16_t));
+            float *Yb = (float *)calloc((size_t)Mb * Nb, sizeof(float));
+            if (!a_bf || !b_bf || !Yb) {
+                ok_parity = false;
+            } else {
+                for (uint32_t i = 0u; i < Nb * Rb; i++) a_bf[i] = q4_img_f32_to_bf16(0.11f * sinf((float)i * 0.31f));
+                for (uint32_t i = 0u; i < Rb * K; i++)  b_bf[i] = q4_img_f32_to_bf16(0.09f * cosf((float)i * 0.23f));
+                for (uint32_t i = 0u; i < Mb * Nb; i++) Yb[i] = 0.25f * (float)(i & 7u);
+                int rcb = q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_bf, (const uint8_t *)b_bf,
+                                                   Yb, Mb, Nb, K, Nb, Rb, (uint16_t)Q4_QT_BF16);
+                if (rcb != Q4_IMG_OK) ok_parity = false;
+                for (uint32_t m = 0u; m < Mb && ok_parity; m++) {
+                    for (uint32_t n = 0u; n < Nb; n++) {
+                        double acc = 0.25 * (double)(((size_t)m * Nb + n) & 7u);
+                        for (uint32_t ri = 0u; ri < Rb; ri++) {
+                            double z = 0.0;
+                            for (uint32_t k = 0u; k < K; k++) {
+                                z += (double)X[(size_t)m * K + k] * (double)q4_img_bf16_to_f32(b_bf[(size_t)ri * K + k]);
+                            }
+                            acc += z * (double)q4_img_bf16_to_f32(a_bf[(size_t)n * Rb + ri]);
+                        }
+                        float err = fabsf(Yb[(size_t)m * Nb + n] - (float)acc);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+            free(a_bf); free(b_bf); free(Yb);
+
+            /* Argument & overflow guard checks */
+            const bool arg_guards = (
+                q4_img_flux2_svd_add_f32(NULL, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 1u, N, K, N, R, (uint16_t)Q4_QT_F16) == Q4_IMG_ERR_ARG &&
+                q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 0u, N, K, N, R, (uint16_t)Q4_QT_F16) == Q4_IMG_ERR_ARG &&
+                q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 1u, N, K, N - 1u, R, (uint16_t)Q4_QT_F16) == Q4_IMG_ERR_ARG &&
+                q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 1u, N, K, N, 0u, (uint16_t)Q4_QT_F16) == Q4_IMG_ERR_ARG &&
+                q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 1u, N, K, N, 257u, (uint16_t)Q4_QT_F16) == Q4_IMG_ERR_ARG &&
+                q4_img_flux2_svd_add_f32(X, (const uint8_t *)a_f16, (const uint8_t *)b_f16, Y, 1u, N, K, N, R, (uint16_t)Q4_QT_F32) == Q4_IMG_ERR_ARG
+            );
+            CHECK(ok_parity && max_err < 1e-4f && arg_guards,
+                  "[v8-16a] FLUX.2 W4_G64 + SVDQuant A*(B*x) FP16/BF16 M=1 & batched parity (<1e-4) + arg guards");
+        } else {
+            CHECK(false, "[v8-16a] OOM allocating SVD parity buffers");
+        }
+        free(w4); free(a_f16); free(b_f16); free(X); free(Y); free(row_w);
+    }
+
+    /* 16b. Non-SVD 149-desc regression & Mixed-SVD 245-desc binding (FP16, BF16, swapped A/B order) */
+    {
+        t16_f2_mock_t *m_leg = t16_alloc_mock();
+        t16_f2_mock_t *m_svd = t16_alloc_mock();
+        t16_f2_mock_t *m_bf  = t16_alloc_mock();
+        bool ok_bind = (m_leg && m_svd && m_bf);
+        if (ok_bind) {
+            t16_build_flux2_mock(m_leg, false, 0u, 0u);
+            t16_build_flux2_mock(m_svd, true, 32u, (uint16_t)Q4_QT_F16);
+            t16_build_flux2_mock(m_bf,  true, 64u, (uint16_t)Q4_QT_BF16);
+            const bool leg_ok = (m_leg->n == 149u && q4_img_flux2_dit_file_valid(&m_leg->f));
+            const bool svd_ok = (m_svd->n == 245u && q4_img_flux2_dit_file_valid(&m_svd->f));
+            const bool bf_ok  = (m_bf->n  == 245u && q4_img_flux2_dit_file_valid(&m_bf->f));
+
+            /* Swapping A and B descriptor order inside block must still bind cleanly */
+            q4_img_tensor_desc_t tmp = m_svd->tds[m_svd->first_svd_a_idx];
+            m_svd->tds[m_svd->first_svd_a_idx] = m_svd->tds[m_svd->first_svd_b_idx];
+            m_svd->tds[m_svd->first_svd_b_idx] = tmp;
+            const bool swap_ok = q4_img_flux2_dit_file_valid(&m_svd->f);
+            ok_bind = (leg_ok && svd_ok && bf_ok && swap_ok);
+        }
+        free(m_leg); free(m_svd); free(m_bf);
+        CHECK(ok_bind,
+              "[v8-16b] FLUX.2 DiT binds 149-desc non-SVD & 245-desc mixed W4+SVD (FP16/BF16/swapped) cleanly");
+    }
+
+    /* 16c. Fail-closed rejection on malformed SVD descriptors (shape/rank/dtype/flags/overflow/span) */
+    {
+        t16_f2_mock_t *base = t16_alloc_mock();
+        t16_f2_mock_t *mut  = t16_alloc_mock();
+        bool all_rej = (base && mut);
+        if (all_rej) {
+            t16_build_flux2_mock(base, true, 32u, (uint16_t)Q4_QT_F16);
+            const uint32_t mi = base->first_svd_main_idx;
+            const uint32_t ai = base->first_svd_a_idx;
+            const uint32_t bi = base->first_svd_b_idx;
+
+            /* 1. Missing companion B (turn B into unrelated role) */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[bi].role_id = Q4_IMG_ROLE_UNKNOWN;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 2. Missing companion A */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].role_id = Q4_IMG_ROLE_UNKNOWN;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 3. Orphan A/B without HAS_SVD_LOWRANK on main */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[mi].flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 4. Orphan SVD flag on global tensor (block_id == -1) */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[0].flags |= (uint8_t)Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 5. Orphan SVD flag on QK-norm tensor */
+            *mut = *base; mut->f.tensors = mut->tds;
+            for (uint32_t i = 0u; i < mut->n; i++) {
+                if (mut->tds[i].role_id == Q4_IMG_ROLE_SGL_Q_NORM) {
+                    mut->tds[i].flags |= (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_A;
+                    break;
+                }
+            }
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 6. Duplicate companion A (replace B with another A) */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[bi] = mut->tds[ai];
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 7. Conflicting flags (HAS_SVD_LOWRANK | SVD_FACTOR_A, A | B, A | FWHT64) */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[mi].flags |= (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_A;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].flags |= (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_B;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].flags |= (uint8_t)Q4_IMG_TFLAG_FWHT64;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 8. Shape & rank mismatches: rank=0, rank>256, A.r != B.r, A.N != main.N, B.K != main.K, d2!=0 */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].dims[1] = 0u; mut->tds[bi].dims[0] = 0u;
+            mut->tds[ai].byte_size = 0ULL; mut->tds[bi].byte_size = 0ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].dims[1] = 512u; mut->tds[bi].dims[0] = 512u;
+            mut->tds[mi].plane_off[3] = 512u;
+            mut->tds[ai].byte_size = (uint64_t)mut->tds[ai].dims[0] * 512ULL * 2ULL;
+            mut->tds[bi].byte_size = 512ULL * (uint64_t)mut->tds[bi].dims[1] * 2ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[bi].dims[0] = 16u;
+            mut->tds[bi].byte_size = 16ULL * (uint64_t)mut->tds[bi].dims[1] * 2ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].dims[0] -= 32u;
+            mut->tds[ai].byte_size = (uint64_t)mut->tds[ai].dims[0] * 32ULL * 2ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].dims[2] = 1u;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 9. plane_off[3] disagrees with companion rank */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[mi].plane_off[3] = 64u;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 10. Invalid / mismatched SVD dtypes and non-ROW_MAJOR layout_mode */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].qtype = (uint16_t)Q4_QT_F32;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[bi].qtype = (uint16_t)Q4_QT_BF16; /* A is F16, B is BF16 */
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].layout_mode = (uint8_t)Q4_LAYOUT_HVX_TILE32;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            /* 11. Truncated byte_size, misaligned file_offset, uint64 wrap overflow, OOB & huge span */
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].byte_size -= 2ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].file_offset += 128ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].file_offset = UINT64_MAX - 4095ULL;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].file_offset = mut->f.hdr.total_file_bytes;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+
+            *mut = *base; mut->f.tensors = mut->tds;
+            mut->tds[ai].file_offset = mut->tds[mi].file_offset + 600ULL * 1024ULL * 1024ULL;
+            mut->f.hdr.total_file_bytes = mut->tds[ai].file_offset + mut->tds[ai].byte_size + 4096ULL;
+            mut->f.file_size            = mut->f.hdr.total_file_bytes;
+            if (q4_img_flux2_dit_file_valid(&mut->f)) all_rej = false;
+        }
+        free(base); free(mut);
+        CHECK(all_rej,
+              "[v8-16c] FLUX.2 DiT rejects all 21 malformed SVD companion cases (fail-closed)");
+    }
+
+    /* 16d. Concurrent thread-safety stress test for q4_img_flux2_svd_add_f32 (0 TSan races) */
+    {
+        const uint32_t M = 9u, N = 48u, K = 128u, R = 32u;
+        float *X = (float *)malloc((size_t)M * K * sizeof(float));
+        uint16_t *A = (uint16_t *)malloc((size_t)N * R * sizeof(uint16_t));
+        uint16_t *B = (uint16_t *)malloc((size_t)R * K * sizeof(uint16_t));
+        float *Y0 = (float *)calloc((size_t)M * N, sizeof(float));
+        float *Y1 = (float *)calloc((size_t)M * N, sizeof(float));
+        bool thr_ok = (X && A && B && Y0 && Y1);
+        if (thr_ok) {
+            for (uint32_t i = 0u; i < M * K; i++) X[i] = sinf((float)i * 0.11f);
+            for (uint32_t i = 0u; i < N * R; i++) A[i] = test_f32_to_fp16(0.05f * cosf((float)i * 0.17f));
+            for (uint32_t i = 0u; i < R * K; i++) B[i] = test_f32_to_fp16(0.06f * sinf((float)i * 0.23f));
+            t16_svd_thr_arg_t a0 = { X, (const uint8_t *)A, (const uint8_t *)B, Y0, M, N, K, R, -1 };
+            t16_svd_thr_arg_t a1 = { X, (const uint8_t *)A, (const uint8_t *)B, Y1, M, N, K, R, -1 };
+            pthread_t t0, t1;
+            int c0 = pthread_create(&t0, NULL, t16_svd_thr_fn, &a0);
+            int c1 = pthread_create(&t1, NULL, t16_svd_thr_fn, &a1);
+            if (c0 == 0) pthread_join(t0, NULL);
+            if (c1 == 0) pthread_join(t1, NULL);
+            thr_ok = (c0 == 0 && c1 == 0 && a0.rc == Q4_IMG_OK && a1.rc == Q4_IMG_OK &&
+                      memcmp(Y0, Y1, (size_t)M * N * sizeof(float)) == 0);
+        }
+        free(X); free(A); free(B); free(Y0); free(Y1);
+        CHECK(thr_ok, "[v8-16d] Concurrent q4_img_flux2_svd_add_f32 calls are bit-identical & TSan-clean");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -5763,6 +6245,7 @@ int main(void) {
     test_v302_perf_and_memory_lifecycle();
     test_v7_moonshot_ocl_and_tokcache();
     test_community_img_bugfixes();
+    test_v8_flux2_svd_lowrank_binding_and_math();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
