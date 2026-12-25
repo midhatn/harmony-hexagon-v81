@@ -86,6 +86,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/deltanet_hmx.c"
         "${SCRIPT_DIR}/q4_treewy_gdn.c"
         "${SCRIPT_DIR}/q4_spec_wave.c"
+        "${SCRIPT_DIR}/q4_turboquant_kv.c"
         "${SCRIPT_DIR}/qsa_attn.c"
         "${SCRIPT_DIR}/moe_fused.c"
         "${SCRIPT_DIR}/spec_draft.c"
@@ -93,7 +94,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/vision_vit.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
-        -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 \
+        -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
         "${HOST_SRCS[@]}" -lm -o "${BUILD_DIR}/libq4_host_ref.so"
@@ -103,7 +104,7 @@ if [[ "${MODE}" == "host-ref" ]]; then
         base="$(basename "${src}" .c)"
         hobj="${BUILD_DIR}/host_obj/${base}.o"
         "${HOST_CC}" -O3 -std=gnu11 -fPIC -pthread \
-            -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 \
+            -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/include" \
             -c "${src}" -o "${hobj}"
@@ -182,6 +183,7 @@ C_SRCS=(
     "${SCRIPT_DIR}/deltanet_hmx.c"
     "${SCRIPT_DIR}/q4_treewy_gdn.c"
     "${SCRIPT_DIR}/q4_spec_wave.c"
+    "${SCRIPT_DIR}/q4_turboquant_kv.c"
     "${SCRIPT_DIR}/qsa_attn.c"
     "${SCRIPT_DIR}/spec_draft.c"
     "${SCRIPT_DIR}/spec_dfly2.c"
@@ -476,6 +478,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
         "${OBJ_DIR}/q4_spec_wave.o"
+        "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
         "${OBJ_DIR}/spec_dfly2.o"
@@ -512,6 +515,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" ]]; t
         "${OBJ_DIR}/deltanet_hmx.o"
         "${OBJ_DIR}/q4_treewy_gdn.o"
         "${OBJ_DIR}/q4_spec_wave.o"
+        "${OBJ_DIR}/q4_turboquant_kv.o"
         "${OBJ_DIR}/qsa_attn.o"
         "${OBJ_DIR}/spec_draft.o"
         "${OBJ_DIR}/spec_dfly2.o"
@@ -548,4 +552,40 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_spec_wave_sim.c" ]]
     SW_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${SW_ELF}" 2>&1)"
     echo "${SW_OUT}"
     echo "${SW_OUT}" | grep -q "SPEC WAVE SIM SUMMARY: fails=0"
+fi
+
+if [[ "${MODE}" == "sim" && -f "${ROOT_DIR}/tests/test_flashadapter_sim.c" ]]; then
+    echo "[sim-flashadapter] Building & running Hexagon ${SIM_MFLAG} FlashAdapter-KV + #217 TQ + #181 BUG-6 suite..."
+    FA_ELF="${BUILD_DIR}/test_flashadapter_sim_${HEXAGON_ARCH}.elf"
+    FA_OBJS=(
+        "${OBJ_DIR}/q4_iq_tables.o"
+        "${OBJ_DIR}/q4_dequant_ref.o"
+        "${OBJ_DIR}/q4_fitq_ops.o"
+        "${OBJ_DIR}/q4_matmul.o"
+        "${OBJ_DIR}/q4_engine.o"
+        "${OBJ_DIR}/moe_fused.o"
+        "${OBJ_DIR}/deltanet_hmx.o"
+        "${OBJ_DIR}/q4_treewy_gdn.o"
+        "${OBJ_DIR}/q4_spec_wave.o"
+        "${OBJ_DIR}/q4_turboquant_kv.o"
+        "${OBJ_DIR}/qsa_attn.o"
+        "${OBJ_DIR}/spec_draft.o"
+        "${OBJ_DIR}/spec_dfly2.o"
+        "${OBJ_DIR}/vision_vit.o"
+        "${OBJ_DIR}/hvx_dequant_iq.o"
+        "${OBJ_DIR}/hmx_gemm_v81.o"
+        "${OBJ_DIR}/hvx_elem_v81.o"
+        "${OBJ_DIR}/hvx_fitq_v81.o"
+        "${OBJ_DIR}/hvx_fitq2_v81.o"
+        "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
+    )
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_TURBOQUANT_LINKED=1 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "${INC_FLAGS[@]}" \
+        "${ROOT_DIR}/tests/test_flashadapter_sim.c" \
+        "${FA_OBJS[@]}" \
+        -lhexagon -lm -o "${FA_ELF}"
+    FA_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${FA_ELF}" 2>&1)"
+    echo "${FA_OUT}"
+    echo "${FA_OUT}" | grep -q "FLASHADAPTER SIM SUMMARY: fails=0"
 fi

@@ -23,6 +23,7 @@
  */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
+#include "kv_spill.h"
 #include "q4_runtime.h"
 #include "q4_stridekv.h"
 #include "thermal_guard.h"
@@ -80,6 +81,9 @@ void q4_kv_format_strides(uint32_t kv_fmt, uint64_t *k_bpt, uint64_t *v_bpt, uin
         kb = 512ULL; vb = 256ULL; sb = 32ULL;
     } else if (kv_fmt == Q4_KV_FMT_INT8_SYM) {
         kb = 512ULL; vb = 512ULL; sb = 32ULL;
+    } else if (kv_fmt == Q4_KV_FMT_TQ_K4V3) {
+        /* #217 TQ-K4V3: 2x136 B K4 + 2x100 B V3 = 472 B/tok*L (8 tok = 3,776 B <= 4 KiB!) */
+        kb = 272ULL; vb = 200ULL; sb = 0ULL;
     }
     if (k_bpt) *k_bpt = kb;
     if (v_bpt) *v_bpt = vb;
@@ -218,6 +222,13 @@ struct q4_kv_cache {
     uint64_t  stat_ram_hits;
     uint64_t  stat_disk_read_bytes;
     uint64_t  stat_disk_write_bytes;
+
+    /* Additive V8 FlashAdapter-KV 8-tok 4 KiB TQ-K4V3 page table (lazy: 0 B on legacy paths!) */
+    uint32_t         tq_page8_per_layer;
+    uint64_t        *tq_page8_disk_off;
+    q4_kv_fa_hooks_t fa_hooks;
+    bool             fa_hooks_attached;
+
     bool      mu_init;
     pthread_mutex_t mu;
 };
@@ -286,8 +297,11 @@ static void kv_zero_block_planar(uint32_t kb, uint32_t vb, uint32_t sb,
 static int ensure_spill_file(q4_kv_cache_t *kv) {
     if (kv->spill_fd >= 0) return 0;
     if (!kv->spill_path[0]) {
+        /* Issue #173 [CORE-5]: prefer TMPDIR on Android where /tmp is non-writable */
+        const char *tmp_dir = getenv("TMPDIR");
+        if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
         snprintf(kv->spill_path, sizeof(kv->spill_path),
-                 "/tmp/q4_kv_spill_%d.bin", (int)getpid());
+                 "%s/q4_kv_spill_%d.bin", tmp_dir, (int)getpid());
         kv->owns_spill_file = true;
     }
 #if O_DIRECT != 0
@@ -537,6 +551,7 @@ void q4_kv_destroy(q4_kv_cache_t *kv) {
     }
     free(kv->ram_owner);
     free(kv->pages);
+    free(kv->tq_page8_disk_off);
     free(kv->v_center);
     free(kv->io_scratch);
     if (kv->spill_fd >= 0) {
@@ -618,6 +633,10 @@ void q4_kv_reset(q4_kv_cache_t *kv) {
     kv->lru_head = kv->lru_tail = Q4_KV_INVALID_U32;
     kv->resident_count = kv->spilled_count = kv->seq_len = 0;
     kv->next_disk_off = 0;
+    if (kv->tq_page8_disk_off && kv->tq_page8_per_layer > 0u) {
+        const size_t n_ent = (size_t)kv->n_layers * (size_t)kv->tq_page8_per_layer;
+        for (size_t i = 0u; i < n_ent; i++) kv->tq_page8_disk_off[i] = UINT64_MAX;
+    }
     pthread_mutex_unlock(&kv->mu);
 }
 
@@ -1255,4 +1274,159 @@ uint64_t q4_kv_elastic_shrink(q4_kv_cache_t *kv) {
 void q4_kv_elastic_reclaim(q4_kv_cache_t *kv) {
     /* Virtual page slots remain mapped & zero-initialized on demand-fault; nothing to realloc. */
     (void)kv;
+}
+
+/* =========================================================================
+ * Additive V8 FlashAdapter-KV 8-Token 4 KiB TQ-K4V3 Page Spill Bridge
+ * (Zero overhead & zero behavior change on legacy V6/V7 KV formats!)
+ * ========================================================================= */
+
+static int kv_ensure_tq_page8_table_locked(q4_kv_cache_t *kv) {
+    if (kv->tq_page8_disk_off) return 0;
+    const uint32_t p8_per_l = (kv->max_ctx + Q4_KV_TQ_PAGE8_TOKENS - 1u) / Q4_KV_TQ_PAGE8_TOKENS;
+    if (p8_per_l == 0u || (size_t)kv->n_layers > SIZE_MAX / (size_t)p8_per_l) return -1;
+    const size_t total_p8 = (size_t)kv->n_layers * (size_t)p8_per_l;
+    if (total_p8 > SIZE_MAX / sizeof(uint64_t)) return -1;
+    uint64_t *tbl = (uint64_t *)malloc(total_p8 * sizeof(uint64_t));
+    if (!tbl) return -1;
+    for (size_t i = 0u; i < total_p8; i++) tbl[i] = UINT64_MAX;
+    kv->tq_page8_disk_off  = tbl;
+    kv->tq_page8_per_layer = p8_per_l;
+    return 0;
+}
+
+void q4_kv_attach_flashadapter_hooks(q4_kv_cache_t *kv,
+                                     const q4_kv_fa_hooks_t *hooks) {
+    if (!kv) return;
+    pthread_mutex_lock(&kv->mu);
+    if (hooks) {
+        kv->fa_hooks          = *hooks;
+        kv->fa_hooks_attached = true;
+    } else {
+        memset(&kv->fa_hooks, 0, sizeof(kv->fa_hooks));
+        kv->fa_hooks_attached = false;
+    }
+    pthread_mutex_unlock(&kv->mu);
+}
+
+int q4_kv_spill_write_page4k_tq(q4_kv_cache_t *kv,
+                                uint32_t layer,
+                                uint32_t page8_id,
+                                const void *page_4k_aligned) {
+    if (!kv || !page_4k_aligned || layer >= kv->n_layers) return -1;
+    const uint32_t max_p8 = (kv->max_ctx + Q4_KV_TQ_PAGE8_TOKENS - 1u) / Q4_KV_TQ_PAGE8_TOKENS;
+    if (page8_id >= max_p8) return -1;
+
+    pthread_mutex_lock(&kv->mu);
+    if (kv_ensure_tq_page8_table_locked(kv) != 0) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    if (ensure_spill_file(kv) != 0) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    if (kv->spill_o_direct && (((uintptr_t)page_4k_aligned & (Q4_KV_TQ_PAGE8_BYTES - 1u)) != 0u)) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+
+    const size_t idx = (size_t)layer * (size_t)kv->tq_page8_per_layer + (size_t)page8_id;
+    const bool is_new = (kv->tq_page8_disk_off[idx] == UINT64_MAX);
+    if (is_new && kv->next_disk_off > UINT64_MAX - (uint64_t)Q4_KV_TQ_PAGE8_BYTES) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    const uint64_t off = is_new ? kv->next_disk_off : kv->tq_page8_disk_off[idx];
+    const uint8_t *buf = (const uint8_t *)page_4k_aligned;
+    size_t done = 0u;
+    while (done < Q4_KV_TQ_PAGE8_BYTES) {
+        ssize_t r = pwrite(kv->spill_fd, buf + done, Q4_KV_TQ_PAGE8_BYTES - done, (off_t)(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            pthread_mutex_unlock(&kv->mu);
+            return -1;
+        }
+        if (r == 0) {
+            pthread_mutex_unlock(&kv->mu);
+            return -1;
+        }
+        done += (size_t)r;
+    }
+#if defined(POSIX_FADV_DONTNEED)
+    if (!kv->spill_o_direct) {
+        (void)posix_fadvise(kv->spill_fd, (off_t)off, (off_t)Q4_KV_TQ_PAGE8_BYTES, POSIX_FADV_DONTNEED);
+    }
+#endif
+    if (is_new) {
+        kv->tq_page8_disk_off[idx] = off;
+        kv->next_disk_off += (uint64_t)Q4_KV_TQ_PAGE8_BYTES;
+    }
+    kv->stat_spills++;
+    kv->stat_disk_write_bytes += Q4_KV_TQ_PAGE8_BYTES;
+    uint32_t end_pos = (page8_id + 1u) * Q4_KV_TQ_PAGE8_TOKENS;
+    if (end_pos > kv->max_ctx) end_pos = kv->max_ctx;
+    if (end_pos > kv->seq_len) kv->seq_len = end_pos;
+    pthread_mutex_unlock(&kv->mu);
+    return 0;
+}
+
+int q4_kv_spill_read_page4k_tq(q4_kv_cache_t *kv,
+                               uint32_t layer,
+                               uint32_t page8_id,
+                               void *out_page_4k_aligned) {
+    if (!kv || !out_page_4k_aligned || layer >= kv->n_layers) return -1;
+
+    pthread_mutex_lock(&kv->mu);
+    if (!kv->tq_page8_disk_off || page8_id >= kv->tq_page8_per_layer || kv->spill_fd < 0) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    if (kv->spill_o_direct && (((uintptr_t)out_page_4k_aligned & (Q4_KV_TQ_PAGE8_BYTES - 1u)) != 0u)) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    const size_t idx = (size_t)layer * (size_t)kv->tq_page8_per_layer + (size_t)page8_id;
+    const uint64_t off = kv->tq_page8_disk_off[idx];
+    if (off == UINT64_MAX) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    if (kv_pread_bytes(kv->spill_fd, kv->spill_o_direct, off,
+                       (uint8_t *)out_page_4k_aligned, Q4_KV_TQ_PAGE8_BYTES) != 0) {
+        pthread_mutex_unlock(&kv->mu);
+        return -1;
+    }
+    kv->stat_reloads++;
+    kv->stat_disk_read_bytes += Q4_KV_TQ_PAGE8_BYTES;
+    pthread_mutex_unlock(&kv->mu);
+    return 0;
+}
+
+bool q4_kv_spill_has_page8_tq(const q4_kv_cache_t *kv,
+                              uint32_t layer,
+                              uint32_t page8_id) {
+    if (!kv || layer >= kv->n_layers) return false;
+    q4_kv_cache_t *m = (q4_kv_cache_t *)kv;
+    pthread_mutex_lock(&m->mu);
+    bool has = (m->tq_page8_disk_off != NULL &&
+                page8_id < m->tq_page8_per_layer &&
+                m->tq_page8_disk_off[(size_t)layer * (size_t)m->tq_page8_per_layer + (size_t)page8_id] != UINT64_MAX);
+    pthread_mutex_unlock(&m->mu);
+    return has;
+}
+
+int q4_kv_dispatch_flashadapter_prefetch(q4_kv_cache_t *kv,
+                                         uint32_t qsa_slot,
+                                         const uint32_t *page8_ids,
+                                         uint32_t n_pages) {
+    if (!kv) return -1;
+    if (n_pages > 0u && !page8_ids) return -1;
+    pthread_mutex_lock(&kv->mu);
+    const bool attached = kv->fa_hooks_attached && (kv->fa_hooks.on_premoe_prefetch != NULL);
+    int (*cb)(void *, uint32_t, const uint32_t *, uint32_t) = kv->fa_hooks.on_premoe_prefetch;
+    void *user = kv->fa_hooks.user;
+    pthread_mutex_unlock(&kv->mu);
+    if (!attached) return 0;
+    return cb(user, qsa_slot, page8_ids, n_pages);
 }
