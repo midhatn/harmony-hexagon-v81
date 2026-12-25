@@ -10776,6 +10776,7 @@ int q4_qsa_tq4b_select_topk_pages(const float *qi_4x128,
     *out_n_pages = 0u;
     if (topk_pages == 0u || overfetch_pct > Q4_FA_OVERFETCH_MAX_PCT) return Q4_ERR_INVALID_ARG;
     if (n_kv_toks == 0u) return Q4_OK;
+    if (n_kv_toks > Q4_FA_MAX_CTX_TOKENS) return Q4_ERR_INVALID_ARG;
     if (n_r4_blocks > 0u && !blocks) return Q4_ERR_INVALID_ARG;
     if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
 

@@ -13,8 +13,12 @@
  *   8. ILP32 / Overflow / OOM / NaN-Inf Fail-Closed Guards
  *   9. src/kv_spill.c Q4_KV_FMT_TQ_K4V3 Bridge, #173 TMPDIR, & TSan Concurrency
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
+#endif
 
 #include "q4_flashadapter_kv.h"
 #include "q4_runtime.h"
@@ -715,6 +719,281 @@ static void test_09_kv_spill_bridge_tmpdir_and_tsan(void) {
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Test 10: Round-2 Concurrency, Deadlock, Cold-Miss HT Integrity,
+ *          FA_SLOT_ERROR Rewrite Recovery, u32 Wraparound & Unlocked Overlap
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    q4_flashadapter_kv_t *fa;
+    const float          *q_attn;
+    const float          *q_ix;
+    uint32_t              iters;
+    int                   is_prefetcher;
+    int                   rc;
+} r2_worker_arg_t;
+
+static void *r2_sync_deadlock_worker(void *arg) {
+    r2_worker_arg_t *a = (r2_worker_arg_t *)arg;
+    float out[16 * 256];
+    a->rc = Q4_FA_OK;
+    for (uint32_t it = 0u; it < a->iters; ++it) {
+        if (a->is_prefetcher) {
+            q4_fa_prefetch_ticket_t tk;
+            int rc = q4_fa_begin_premoe_prefetch(a->fa, 0u, a->q_ix, NULL, NULL, 127u, NULL, &tk);
+            if (rc != Q4_FA_OK) { a->rc = rc; break; }
+        } else {
+            q4_fa_verify_result_t vr;
+            int rc = q4_fa_verify_and_attend_d0(a->fa, 0u, a->q_attn, a->q_ix, 0.0f, NULL, out, &vr);
+            if (rc != Q4_FA_OK) { a->rc = rc; break; }
+        }
+    }
+    return NULL;
+}
+
+static void *r2_cold_miss_racer(void *arg) {
+    r2_worker_arg_t *a = (r2_worker_arg_t *)arg;
+    float out[16 * 256];
+    q4_fa_verify_result_t vr;
+    a->rc = q4_fa_verify_and_attend_d0(a->fa, 0u, a->q_attn, a->q_ix, 0.0f, NULL, out, &vr);
+    return NULL;
+}
+
+static void *r2_rewrite_overlap_worker(void *arg) {
+    r2_worker_arg_t *a = (r2_worker_arg_t *)arg;
+    float k_tok[512], v_tok[512], idx_k[128];
+    for (uint32_t i = 0u; i < 512u; ++i) { k_tok[i] = 0.25f; v_tok[i] = 0.35f; }
+    for (uint32_t i = 0u; i < 128u; ++i) idx_k[i] = 0.3f;
+    a->rc = Q4_FA_OK;
+    for (uint32_t it = 0u; it < a->iters; ++it) {
+        /* Rewrite page 0 (tokens 0..7) concurrently with unlocked GQA attention readers */
+        for (uint32_t lane = 0u; lane < 8u; ++lane) {
+            int rc = q4_fa_ingest_token(a->fa, 0u, lane, k_tok, v_tok, idx_k);
+            if (rc != Q4_FA_OK) { a->rc = rc; return NULL; }
+        }
+    }
+    return NULL;
+}
+
+static void test_10_round2_concurrency_and_regressions(void) {
+    float k_tok[512], v_tok[512], idx_k[128], q_attn[16 * 256], q_ix[512], out[16 * 256];
+    for (uint32_t i = 0u; i < 512u; ++i) { k_tok[i] = 0.25f; v_tok[i] = 0.2f; q_ix[i] = 0.4f; }
+    for (uint32_t i = 0u; i < 128u; ++i) idx_k[i] = 0.4f;
+    for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = 0.15f;
+
+    /* REPRO 4: uint32_t wraparound in q4_fa_select_topk_pages_from_r4 */
+    {
+        float dummy_r4[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        uint32_t pids[16];
+        uint32_t n_out = 99u;
+        CHECK(q4_fa_select_topk_pages_from_r4(dummy_r4, 4u, 0xFFFFFFF9u, 4u, 0u, pids, NULL, &n_out)
+                  == Q4_FA_ERR_CTX_OVERFLOW && n_out == 0u,
+              "REPRO4: 0xFFFFFFF9u rejected with CTX_OVERFLOW (0 u32 wraparound)");
+        CHECK(q4_fa_select_topk_pages_from_r4(dummy_r4, 4u, 0xFFFFFFFFu, 4u, 0u, pids, NULL, &n_out)
+                  == Q4_FA_ERR_CTX_OVERFLOW && n_out == 0u,
+              "REPRO4: 0xFFFFFFFFu rejected with CTX_OVERFLOW");
+        CHECK(q4_fa_select_topk_pages_from_r4(dummy_r4, 4u, Q4_FA_MAX_CTX_TOKENS + 1u, 4u, 0u, pids, NULL, &n_out)
+                  == Q4_FA_ERR_CTX_OVERFLOW && n_out == 0u,
+              "REPRO4: >1M tokens rejected with CTX_OVERFLOW");
+    }
+
+    /* REPRO 1: Q4_FA_IO_PREAD_SYNC concurrent prefetch + verify_and_attend_d0 (no cv_slot deadlock!) */
+    {
+        q4_fa_config_t cfg;
+        q4_fa_config_default(&cfg);
+        cfg.n_qsa_layers         = 1u;
+        cfg.max_ctx_toks         = 256u;
+        cfg.min_spill_ctx_toks   = 64u;
+        cfg.topk_tokens          = 128u; /* 16 pages */
+        cfg.overfetch_pct        = 0u;
+        cfg.active_ring_layers   = 1u;
+        cfg.cache_capacity_pages = 16u;
+        cfg.n_io_workers         = 0u;
+        cfg.io_backend           = Q4_FA_IO_PREAD_SYNC;
+        q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+        CHECK(fa != NULL, "REPRO1: create PREAD_SYNC instance");
+        if (fa) {
+            for (uint32_t t = 0u; t < 128u; ++t) {
+                CHECK(q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k) == Q4_FA_OK, "REPRO1 ingest");
+            }
+            for (uint32_t trial = 0u; trial < 8u; ++trial) {
+                /* Force fresh cold reads on every trial so PREAD_SYNC holds FA_SLOT_LOADING while reader waits */
+                q4_fa_config_t cfg2 = cfg;
+                q4_flashadapter_kv_t *fa_t = (trial == 0u) ? fa : q4_fa_create(&cfg2);
+                if (trial > 0u && fa_t) {
+                    for (uint32_t t = 0u; t < 128u; ++t) {
+                        (void)q4_fa_ingest_token(fa_t, 0u, t, k_tok, v_tok, idx_k);
+                    }
+                }
+                if (fa_t) {
+                    pthread_t th[2];
+                    r2_worker_arg_t wa[2];
+                    wa[0] = (r2_worker_arg_t){ fa_t, q_attn, q_ix, 4u, 1, -99 };
+                    wa[1] = (r2_worker_arg_t){ fa_t, q_attn, q_ix, 4u, 0, -99 };
+                    CHECK(pthread_create(&th[0], NULL, r2_sync_deadlock_worker, &wa[0]) == 0 &&
+                          pthread_create(&th[1], NULL, r2_sync_deadlock_worker, &wa[1]) == 0,
+                          "REPRO1 spawn sync prefetch + attend");
+                    pthread_join(th[0], NULL);
+                    pthread_join(th[1], NULL);
+                    CHECK(wa[0].rc == Q4_FA_OK && wa[1].rc == Q4_FA_OK,
+                          "REPRO1: PREAD_SYNC prefetch + verify_and_attend_d0 completed without deadlock");
+                    if (trial > 0u) q4_fa_destroy(fa_t);
+                }
+            }
+            q4_fa_destroy(fa);
+        }
+    }
+
+    /* REPRO 2: 4-thread concurrent cold miss on 16 unique pages -> ZERO duplicate HT/orphan slots! */
+    {
+        q4_fa_config_t cfg;
+        q4_fa_config_default(&cfg);
+        cfg.n_qsa_layers         = 1u;
+        cfg.max_ctx_toks         = 256u;
+        cfg.min_spill_ctx_toks   = 64u;
+        cfg.topk_tokens          = 128u; /* 16 unique pages */
+        cfg.overfetch_pct        = 0u;
+        cfg.active_ring_layers   = 1u;
+        cfg.cache_capacity_pages = 64u;  /* Larger than 16 so any duplicate leak is immediately visible */
+        cfg.n_io_workers         = 2u;
+        cfg.io_backend           = Q4_FA_IO_PREAD_ASYNC;
+
+        uint32_t corrupt_trials = 0u;
+        for (uint32_t trial = 0u; trial < 20u; ++trial) {
+            q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+            if (!fa) { corrupt_trials++; continue; }
+            for (uint32_t t = 0u; t < 128u; ++t) {
+                (void)q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k);
+            }
+            pthread_t th[4];
+            r2_worker_arg_t wa[4];
+            for (int i = 0; i < 4; ++i) {
+                wa[i] = (r2_worker_arg_t){ fa, q_attn, q_ix, 1u, 0, -99 };
+                (void)pthread_create(&th[i], NULL, r2_cold_miss_racer, &wa[i]);
+            }
+            for (int i = 0; i < 4; ++i) {
+                pthread_join(th[i], NULL);
+                if (wa[i].rc != Q4_FA_OK) corrupt_trials++;
+            }
+            q4_fa_stats_t st;
+            q4_fa_get_stats(fa, &st);
+            uint32_t probed = 0u;
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                bool is_prot = false;
+                if (q4_fa_cache_probe(fa, 0u, p, &is_prot) && is_prot) probed++;
+            }
+            if (st.cache_used_pages != 16u || st.cache_protected_pages != 16u || probed != 16u) {
+                corrupt_trials++;
+            }
+            q4_fa_destroy(fa);
+        }
+        CHECK(corrupt_trials == 0u,
+              "REPRO2: 4-thread concurrent cold miss has 0/20 corrupt trials (used==prot==probed==16)");
+    }
+
+    /* REPRO 3: FA_SLOT_ERROR recovery on valid page rewrite & after transient read error */
+    {
+        q4_fa_config_t cfg;
+        q4_fa_config_default(&cfg);
+        cfg.n_qsa_layers         = 1u;
+        cfg.max_ctx_toks         = 256u;
+        cfg.min_spill_ctx_toks   = 64u;
+        cfg.topk_tokens          = 128u;
+        cfg.overfetch_pct        = 0u;
+        cfg.active_ring_layers   = 1u;
+        cfg.cache_capacity_pages = 32u;
+        cfg.n_io_workers         = 1u;
+        cfg.io_backend           = Q4_FA_IO_PREAD_ASYNC;
+        q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+        CHECK(fa != NULL, "REPRO3: create instance");
+        if (fa) {
+            for (uint32_t t = 0u; t < 128u; ++t) {
+                CHECK(q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k) == Q4_FA_OK, "REPRO3 ingest");
+            }
+            /* Corrupt page 0 on disk, then trigger async prefetch so slot enters FA_SLOT_ERROR */
+            uint64_t off0 = 0ULL;
+            CHECK(q4_fa_get_page_disk_offset(fa, 0u, 0u, &off0) == Q4_FA_OK, "REPRO3 get off0");
+            int fd = q4_fa_get_spill_fd(fa);
+            uint8_t *bad_pg = NULL;
+            CHECK(fd >= 0 && posix_memalign((void **)&bad_pg, 4096u, 4096u) == 0, "REPRO3 alloc bad_pg");
+            if (fd >= 0 && bad_pg) {
+                memset(bad_pg, 0x5Au, 4096u);
+                CHECK(pwrite(fd, bad_pg, 4096u, (off_t)off0) == 4096, "REPRO3 inject corrupt page 0");
+                q4_fa_prefetch_ticket_t tk;
+                CHECK(q4_fa_begin_premoe_prefetch(fa, 0u, q_ix, NULL, NULL, 127u, NULL, &tk) == Q4_FA_OK,
+                      "REPRO3 prefetch corrupt page");
+                q4_fa_drain_prefetch(fa);
+
+                /* Now cleanly rewrite page 0 (tokens 0..7) BEFORE attend -> MUST recover FA_SLOT_ERROR! */
+                for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                    CHECK(q4_fa_ingest_token(fa, 0u, lane, k_tok, v_tok, idx_k) == Q4_FA_OK,
+                          "REPRO3 valid rewrite page 0");
+                }
+                q4_fa_verify_result_t vr;
+                int rc_after = q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0f, NULL, out, &vr);
+                CHECK(rc_after == Q4_FA_OK, "REPRO3: attend succeeds immediately after valid rewrite of errored slot");
+
+                /* Also verify FA_SLOT_ERROR seen by attend is evicted so next rewrite succeeds */
+                q4_fa_reset(fa);
+                for (uint32_t t = 0u; t < 128u; ++t) {
+                    (void)q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k);
+                }
+                CHECK(q4_fa_get_page_disk_offset(fa, 0u, 0u, &off0) == Q4_FA_OK, "REPRO3b get off0");
+                CHECK(pwrite(fd, bad_pg, 4096u, (off_t)off0) == 4096, "REPRO3b inject corrupt page 0");
+                CHECK(q4_fa_begin_premoe_prefetch(fa, 0u, q_ix, NULL, NULL, 127u, NULL, &tk) == Q4_FA_OK,
+                      "REPRO3b prefetch corrupt");
+                q4_fa_drain_prefetch(fa);
+                int rc_err = q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0f, NULL, out, &vr);
+                CHECK(rc_err == Q4_FA_ERR_TORN_PAGE, "REPRO3b: torn page caught on first attend");
+                for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                    (void)q4_fa_ingest_token(fa, 0u, lane, k_tok, v_tok, idx_k);
+                }
+                int rc_rec = q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0f, NULL, out, &vr);
+                CHECK(rc_rec == Q4_FA_OK, "REPRO3b: recovery after evicted FA_SLOT_ERROR + valid rewrite");
+            }
+            free(bad_pg);
+            q4_fa_destroy(fa);
+        }
+    }
+
+    /* REPRO 5: Unlocked GQA attention concurrent with rewrite & async prefetch (TSan clean!) */
+    {
+        q4_fa_config_t cfg;
+        q4_fa_config_default(&cfg);
+        cfg.n_qsa_layers         = 2u;
+        cfg.max_ctx_toks         = 256u;
+        cfg.min_spill_ctx_toks   = 64u;
+        cfg.topk_tokens          = 128u;
+        cfg.overfetch_pct        = 25u;
+        cfg.active_ring_layers   = 2u;
+        cfg.n_io_workers         = 2u;
+        cfg.io_backend           = Q4_FA_IO_PREAD_ASYNC;
+        q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+        CHECK(fa != NULL, "REPRO5: create overlap instance");
+        if (fa) {
+            for (uint32_t l = 0u; l < 2u; ++l) {
+                for (uint32_t t = 0u; t < 128u; ++t) {
+                    (void)q4_fa_ingest_token(fa, l, t, k_tok, v_tok, idx_k);
+                }
+            }
+            pthread_t th[3];
+            r2_worker_arg_t wa[3];
+            wa[0] = (r2_worker_arg_t){ fa, q_attn, q_ix, 8u, 0, -99 };
+            wa[1] = (r2_worker_arg_t){ fa, q_attn, q_ix, 8u, 1, -99 };
+            wa[2] = (r2_worker_arg_t){ fa, q_attn, q_ix, 6u, 0, -99 };
+            CHECK(pthread_create(&th[0], NULL, r2_sync_deadlock_worker, &wa[0]) == 0 &&
+                  pthread_create(&th[1], NULL, r2_sync_deadlock_worker, &wa[1]) == 0 &&
+                  pthread_create(&th[2], NULL, r2_rewrite_overlap_worker, &wa[2]) == 0,
+                  "REPRO5 spawn attend + prefetch + rewrite threads");
+            for (int i = 0; i < 3; ++i) pthread_join(th[i], NULL);
+            CHECK(wa[0].rc == Q4_FA_OK && wa[1].rc == Q4_FA_OK && wa[2].rc == Q4_FA_OK,
+                  "REPRO5: concurrent unlocked GQA + prefetch + page rewrite 0 errors / 0 TSan races");
+            q4_fa_drain_prefetch(fa);
+            q4_fa_destroy(fa);
+        }
+    }
+    printf("[FA TEST 10] Round-2 concurrency/deadlock/cold-miss/poison/wraparound/overlap regressions PASS\n");
+}
+
 int main(void) {
     printf("=== Harmony V8 Live FlashAdapter-KV + #217 TurboQuant + kv_spill Suite ===\n");
     test_01_abi_and_layer_map();
@@ -726,6 +1005,7 @@ int main(void) {
     test_07_inram_fallback_and_spill_disabled();
     test_08_overflow_and_fail_closed();
     test_09_kv_spill_bridge_tmpdir_and_tsan();
+    test_10_round2_concurrency_and_regressions();
 
     printf("FLASHADAPTER HOST SUMMARY: fails=%d pass=%d\n", g_fail, g_pass);
     return (g_fail == 0) ? 0 : 1;

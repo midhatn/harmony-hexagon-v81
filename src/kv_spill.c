@@ -21,8 +21,12 @@
  *     Q4_MB_FLAG_KV_FETCH (1<<3) directly on the shared q4_miss_mailbox_t.
  *   - Includes exact double-precision modular-reduced RoPE cos/sin generator safe at pos=1M+!
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
+#endif
 #include "kv_spill.h"
 #include "q4_runtime.h"
 #include "q4_stridekv.h"

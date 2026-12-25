@@ -327,6 +327,11 @@ static void sim_test_01_live_dsp_premoe_and_tq4b(void) {
                                                    8u, 25u, q_pred, pred_pages, &n_bad) == Q4_ERR_INVALID_ARG &&
               n_bad == 0u,
               "non-precursor layer 3 fails closed");
+    n_bad = 99u;
+    SIM_CHECK(q4_qsa_tq4b_select_topk_pages(q_pred, g_tq4b_blks, SIM_N_R4, 0xFFFFFFF9u,
+                                            8u, 0u, pred_pages, NULL, &n_bad) == Q4_ERR_INVALID_ARG &&
+              n_bad == 0u,
+              "DSP TQ-4b select_topk rejects u32 wraparound 0xFFFFFFF9u");
 
     printf("[FA SIM 1] DSP zero_param_preMoE + TQ-4b: q_ix_cos=%.4f, pred=%u, exact=%u, pcycles=%llu\n",
            qcos, (unsigned)n_pred, (unsigned)n_exact, (unsigned long long)(t1 - t0));
