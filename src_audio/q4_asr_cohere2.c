@@ -3130,9 +3130,17 @@ int q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
     if (!pcm_16k) return Q4_AUD_ERR_ARG;
 
     const uint64_t t0 = q4_aud_now_ns();
-    if (st->pcm_len + n_samples > st->pcm_cap) {
-        size_t ncap = (st->pcm_cap > 0u) ? (st->pcm_cap * 2u) : 16384u;
-        while (ncap < st->pcm_len + n_samples) ncap *= 2u;
+    const size_t max_elems = (SIZE_MAX / 2u) / sizeof(float);
+    if (n_samples > max_elems || st->pcm_len > max_elems - n_samples) {
+        return Q4_AUD_ERR_OOM;
+    }
+    const size_t need = st->pcm_len + n_samples;
+    if (need > st->pcm_cap) {
+        size_t ncap = (st->pcm_cap > 0u) ? st->pcm_cap : 16384u;
+        if (ncap > max_elems) ncap = max_elems;
+        while (ncap < need) {
+            ncap = (ncap <= max_elems / 2u) ? (ncap * 2u) : need;
+        }
         float *nb = (float *)realloc(st->pcm_buf, ncap * sizeof(float));
         if (!nb) return Q4_AUD_ERR_OOM;
         st->pcm_buf = nb;
@@ -3147,7 +3155,7 @@ int q4_asr_cohere2_stream_feed_f32(q4_asr_cohere2_stream_t *st,
         if (av > st->peak_abs) st->peak_abs = av;
         st->sum_sq += (double)v * (double)v;
     }
-    st->pcm_len += n_samples;
+    st->pcm_len = need;
     st->stats.samples_fed = st->pcm_len;
 
     if (st->max_clip_samples > 0u && st->pcm_len > st->max_clip_samples) {

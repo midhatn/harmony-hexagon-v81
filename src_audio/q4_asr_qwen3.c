@@ -1317,8 +1317,8 @@ int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
     if (n_samples == 0u) return Q4_AUD_OK;
     if (!pcm16) return Q4_AUD_ERR_ARG;
 
-    st->samples_fed += n_samples;
     if (st->coh2_stream) {
+        if (n_samples > (SIZE_MAX / 2u) / sizeof(float)) return Q4_AUD_ERR_OOM;
         float *f32 = (float *)malloc(n_samples * sizeof(float));
         if (!f32) return Q4_AUD_ERR_OOM;
         const float scale = 1.0f / 32768.0f;
@@ -1333,17 +1333,27 @@ int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
             if (rc != Q4_AUD_OK) return rc;
             rc = q4_asr_cohere2_stream_feed_f32(st->coh2_stream, rs, rn);
             free(rs);
+            if (rc == Q4_AUD_OK) st->samples_fed += (uint64_t)n_samples;
             return rc;
         }
         rc = q4_asr_cohere2_stream_feed_f32(st->coh2_stream, f32, n_samples);
         free(f32);
+        if (rc == Q4_AUD_OK) st->samples_fed += (uint64_t)n_samples;
         return rc;
     }
 
     /* Buffered path for Qwen3-ASR or non-16kHz EXACT mode */
-    if (st->pcm16_len + n_samples > st->pcm16_cap) {
-        size_t ncap = (st->pcm16_cap > 0u) ? (st->pcm16_cap * 2u) : 16384u;
-        while (ncap < st->pcm16_len + n_samples) ncap *= 2u;
+    const size_t max_elems = (SIZE_MAX / 2u) / sizeof(int16_t);
+    if (n_samples > max_elems || st->pcm16_len > max_elems - n_samples) {
+        return Q4_AUD_ERR_OOM;
+    }
+    const size_t need = st->pcm16_len + n_samples;
+    if (need > st->pcm16_cap) {
+        size_t ncap = (st->pcm16_cap > 0u) ? st->pcm16_cap : 16384u;
+        if (ncap > max_elems) ncap = max_elems;
+        while (ncap < need) {
+            ncap = (ncap <= max_elems / 2u) ? (ncap * 2u) : need;
+        }
         int16_t *nb = (int16_t *)realloc(st->pcm16_buf, ncap * sizeof(int16_t));
         if (!nb) return Q4_AUD_ERR_OOM;
         st->pcm16_buf = nb;
@@ -1351,6 +1361,7 @@ int q4_asr_stream_feed_pcm16(q4_asr_stream_t *st,
     }
     memcpy(st->pcm16_buf + st->pcm16_len, pcm16, n_samples * sizeof(int16_t));
     st->pcm16_len += n_samples;
+    st->samples_fed += (uint64_t)n_samples;
     return Q4_AUD_OK;
 }
 
