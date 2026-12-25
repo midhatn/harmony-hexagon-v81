@@ -20,10 +20,110 @@
  */
 #include "q4_dsp_internal.h"
 #include "qsa_moonshot_hvx.h"
+#include "q4_turboquant_kv.h"
+#include "q4_flashadapter_kv.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
+
+/* Clean linkage bridge for #217 TurboQuant FWHT-64 KV & TQ-4b Indexer:
+ * strong on Hexagon cDSP and full host-ref builds; weak on standalone CI
+ * host-ref/fuzz TUs that compile dsp/qsa_attn.c without dsp/q4_turboquant_kv.c. */
+#if defined(__hexagon__) || defined(Q4_TURBOQUANT_LINKED)
+#define QSA_TQ_STRONG_LINK 1
+#elif defined(__GNUC__) || defined(__clang__)
+#define QSA_TQ_STRONG_LINK 0
+extern const float *q4_tq_lloyd3_centroids(void) __attribute__((weak));
+extern float q4_tq_f16_to_f32(uint16_t h) __attribute__((weak));
+extern int q4_tq_fwht64_f32(float *dst, const float *src, uint32_t n_blocks) __attribute__((weak));
+extern int q4_tq_quant_k4_head(const float *k_post_rope_256, q4_tq_k4_head_t *out_k) __attribute__((weak));
+extern int q4_tq_quant_v3_head(const float *v_256, q4_tq_v3_head_t *out_v) __attribute__((weak));
+extern int q4_tq_prepare_query_head(const float *q_post_rope_256, q4_tq_q_prep_t *out_q) __attribute__((weak));
+extern int q4_tq_score_k4_batch(const q4_tq_q_prep_t *q_prep, const q4_tq_k4_head_t *k_cache,
+                                const uint32_t *sel_pos, uint32_t n_toks, uint32_t cache_cap,
+                                float attn_scale, float *out_scores) __attribute__((weak));
+extern int q4_tq_idx_quant_tq4b(const float *pooled_128, q4_tq_idx_tq4b_blk_t *out_blk) __attribute__((weak));
+extern int q4_tq_idx_score_tq4b(const float *q_idx_128, const q4_tq_idx_tq4b_blk_t *blocks,
+                                uint32_t n_blocks, float *out_scores) __attribute__((weak));
+#else
+#define QSA_TQ_STRONG_LINK 1
+#endif
+
+static inline int qsa_tq_is_linked(void) {
+#if QSA_TQ_STRONG_LINK
+    return 1;
+#else
+    return (q4_tq_idx_quant_tq4b != NULL && q4_tq_idx_score_tq4b != NULL &&
+            q4_tq_quant_k4_head != NULL && q4_tq_quant_v3_head != NULL &&
+            q4_tq_prepare_query_head != NULL && q4_tq_score_k4_batch != NULL &&
+            q4_tq_fwht64_f32 != NULL && q4_tq_lloyd3_centroids != NULL) ? 1 : 0;
+#endif
+}
+
+/* Issue #181 [PR169-1]: Non-finite FP16 scale detector & safe +-Inf/NaN group dequantizers.
+ * Preserves the exact wire format (0x7C00, +-127/0, 0/15/7) with zero overhead on finite lanes! */
+static inline int qsa_f16_is_nonfinite(uint16_t h) {
+    return ((h & 0x7C00u) == 0x7C00u) ? 1 : 0;
+}
+
+static __attribute__((noinline)) void qsa_dequant_i8_group_safe(
+    const int8_t *src64, uint16_t s16, float *dst64) {
+    if (__builtin_expect(!qsa_f16_is_nonfinite(s16), 1)) {
+        const float sc = q4_f16_to_f32_bits(s16);
+        for (uint32_t i = 0u; i < 64u; i++) {
+            dst64[i] = (float)src64[i] * sc;
+        }
+        return;
+    }
+    if ((s16 & 0x03FFu) != 0u) {
+        for (uint32_t i = 0u; i < 64u; i++) dst64[i] = NAN;
+        return;
+    }
+    const int neg = ((s16 & 0x8000u) != 0u) ? 1 : 0;
+    for (uint32_t i = 0u; i < 64u; i++) {
+        const int8_t q = src64[i];
+        if (q == 0) {
+            dst64[i] = 0.0f; /* Finite lane: NEVER 0 * (+Inf) == NaN! */
+        } else {
+            const int is_neg = ((q < 0) ^ neg) ? 1 : 0;
+            dst64[i] = is_neg ? -INFINITY : INFINITY;
+        }
+    }
+}
+
+static __attribute__((noinline)) void qsa_dequant_v4_group_safe(
+    const uint8_t *src32, uint16_t s16, const float *vc64, float *dst64) {
+    if (__builtin_expect(!qsa_f16_is_nonfinite(s16), 1)) {
+        const float sv_half = 0.5f * q4_f16_to_f32_bits(s16);
+        for (uint32_t i = 0u; i < 32u; i++) {
+            const uint8_t b = src32[i];
+            const int32_t q0 = (int32_t)(b & 0x0Fu);
+            const int32_t q1 = (int32_t)(b >> 4);
+            const uint32_t i0 = 2u * i;
+            dst64[i0]      = (float)(2 * q0 - 15) * sv_half + (vc64 ? vc64[i0]      : 0.0f);
+            dst64[i0 + 1u] = (float)(2 * q1 - 15) * sv_half + (vc64 ? vc64[i0 + 1u] : 0.0f);
+        }
+        return;
+    }
+    if ((s16 & 0x03FFu) != 0u) {
+        for (uint32_t i = 0u; i < 64u; i++) dst64[i] = NAN;
+        return;
+    }
+    const int neg = ((s16 & 0x8000u) != 0u) ? 1 : 0;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        const uint8_t b  = src32[i];
+        const uint32_t q0 = (uint32_t)(b & 0x0Fu);
+        const uint32_t q1 = (uint32_t)(b >> 4);
+        const uint32_t i0 = 2u * i;
+        if (q0 == 0u)       dst64[i0]      = neg ?  INFINITY : -INFINITY;
+        else if (q0 == 15u) dst64[i0]      = neg ? -INFINITY :  INFINITY;
+        else                dst64[i0]      = vc64 ? vc64[i0]      : 0.0f; /* q==7 finite sentinel */
+        if (q1 == 0u)       dst64[i0 + 1u] = neg ?  INFINITY : -INFINITY;
+        else if (q1 == 15u) dst64[i0 + 1u] = neg ? -INFINITY :  INFINITY;
+        else                dst64[i0 + 1u] = vc64 ? vc64[i0 + 1u] : 0.0f;
+    }
+}
 
 static inline void *qsa_alloc_128(size_t bytes) {
 #ifdef __hexagon__
@@ -515,17 +615,24 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
             float sv8[8] __attribute__((aligned(8)));
             q4_hvx_kv_amax8_f32_v81(k_512, NULL, NULL, ak8);
             q4_hvx_kv_amax8_f32_v81(v_512, NULL, NULL, av8);
+            int amax_fin = 1;
             for (uint32_t g = 0u; g < 8u; g++) {
-                uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
-                uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 127.0f);
-                sd[g]      = sk16;
-                sd[8u + g] = sv16;
-                sk8[g] = q4_f16_to_f32_bits(sk16);
-                sv8[g] = q4_f16_to_f32_bits(sv16);
+                if (!isfinite(ak8[g]) || !isfinite(av8[g])) { amax_fin = 0; break; }
             }
-            q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
-            q4_hvx_kv_quant_k8_512_v81(v_512, sv8, vd);
-        } else
+            if (__builtin_expect(amax_fin, 1)) {
+                for (uint32_t g = 0u; g < 8u; g++) {
+                    uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+                    uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 127.0f);
+                    sd[g]      = sk16;
+                    sd[8u + g] = sv16;
+                    sk8[g] = q4_f16_to_f32_bits(sk16);
+                    sv8[g] = q4_f16_to_f32_bits(sv16);
+                }
+                q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
+                q4_hvx_kv_quant_k8_512_v81(v_512, sv8, vd);
+                return Q4_OK;
+            }
+        }
 #endif
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
@@ -591,27 +698,37 @@ static int qsa_kv_store_ex(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
         uint8_t  *vd = (uint8_t  *)(uintptr_t)(vb + tok_idx * 256ULL);
         uint16_t *sd = (uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
 #ifdef __hexagon__
+        int k8v4_hvx_done = 0;
         if (!use_ref && __builtin_expect(!qsa_has_nonfinite_512(k_512) &&
                                          !qsa_has_nonfinite_512(v_512) &&
                                          (!v_center || !qsa_has_nonfinite_512(v_center)), 1)) {
-            /* Issue #81: direct v_center in HVX registers -> 0 B vc_tmp[512] stack alloc! */
+            /* Issue #81 & #181 [PR169-1]: direct v_center in HVX registers + verify
+             * isfinite(ak8[g] && av8[g]) AFTER v_512 - v_center subtraction! */
             float ak8[8] __attribute__((aligned(8)));
             float av8[8] __attribute__((aligned(8)));
             float sk8[8] __attribute__((aligned(8)));
             float sv8[8] __attribute__((aligned(8)));
             q4_hvx_kv_amax8_f32_v81(k_512, NULL, NULL, ak8);
             q4_hvx_kv_amax8_f32_v81(v_512, v_center, NULL, av8);
+            int amax_fin = 1;
             for (uint32_t g = 0u; g < 8u; g++) {
-                uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
-                uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 7.5f);
-                sd[g]      = sk16;
-                sd[8u + g] = sv16;
-                sk8[g] = q4_f16_to_f32_bits(sk16);
-                sv8[g] = q4_f16_to_f32_bits(sv16);
+                if (!isfinite(ak8[g]) || !isfinite(av8[g])) { amax_fin = 0; break; }
             }
-            q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
-            q4_hvx_kv_quant_v4_512_v81(v_512, v_center, sv8, vd);
-        } else
+            if (__builtin_expect(amax_fin, 1)) {
+                for (uint32_t g = 0u; g < 8u; g++) {
+                    uint16_t sk16 = q4_f32_to_f16_bits(ak8[g] / 127.0f);
+                    uint16_t sv16 = q4_f32_to_f16_bits(av8[g] / 7.5f);
+                    sd[g]      = sk16;
+                    sd[8u + g] = sv16;
+                    sk8[g] = q4_f16_to_f32_bits(sk16);
+                    sv8[g] = q4_f16_to_f32_bits(sv16);
+                }
+                q4_hvx_kv_quant_k8_512_v81(k_512, sk8, kd);
+                q4_hvx_kv_quant_v4_512_v81(v_512, v_center, sv8, vd);
+                k8v4_hvx_done = 1;
+            }
+        }
+        if (!k8v4_hvx_done)
 #endif
         for (uint32_t g = 0u; g < 8u; g++) {
             float ak = 0.0f, av = 0.0f;
@@ -837,8 +954,14 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
         const int8_t   *ks = (const int8_t   *)(uintptr_t)(kb + tok_idx * 512ULL) + hoff;
         const int8_t   *vs = (const int8_t   *)(uintptr_t)(vb + tok_idx * 512ULL) + hoff;
         const uint16_t *ss = (const uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
+        int has_nf = 0;
+        for (uint32_t g = 0u; g < 4u; g++) {
+            has_nf |= qsa_f16_is_nonfinite(ss[kh * 4u + g]) |
+                      qsa_f16_is_nonfinite(ss[8u + kh * 4u + g]);
+        }
 #ifdef __hexagon__
-        if (!use_ref && ((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
+        if (__builtin_expect(!has_nf, 1) && !use_ref &&
+            ((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
             float sk4[4], sv4[4];
             for (uint32_t g = 0u; g < 4u; g++) {
                 sk4[g] = q4_f16_to_f32_bits(ss[kh * 4u + g]);
@@ -849,12 +972,19 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
             return;
         }
 #endif
-        for (uint32_t g = 0u; g < 4u; g++) {
-            float sk = q4_f16_to_f32_bits(ss[kh * 4u + g]);
-            float sv = q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
-            for (uint32_t i = 0u; i < 64u; i++) {
-                k_out[g * 64u + i] = (float)ks[g * 64u + i] * sk;
-                v_out[g * 64u + i] = (float)vs[g * 64u + i] * sv;
+        if (__builtin_expect(!has_nf, 1)) {
+            for (uint32_t g = 0u; g < 4u; g++) {
+                float sk = q4_f16_to_f32_bits(ss[kh * 4u + g]);
+                float sv = q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    k_out[g * 64u + i] = (float)ks[g * 64u + i] * sk;
+                    v_out[g * 64u + i] = (float)vs[g * 64u + i] * sv;
+                }
+            }
+        } else {
+            for (uint32_t g = 0u; g < 4u; g++) {
+                qsa_dequant_i8_group_safe(ks + g * 64u, ss[kh * 4u + g], k_out + g * 64u);
+                qsa_dequant_i8_group_safe(vs + g * 64u, ss[8u + kh * 4u + g], v_out + g * 64u);
             }
         }
     } else if (st->kv_format == Q4_KV_FMT_K8V4_G64) {
@@ -866,8 +996,14 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
         const uint8_t  *vs = (const uint8_t  *)(uintptr_t)(vb + tok_idx * 256ULL) + kh * 128u;
         const uint16_t *ss = (const uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
         const float    *vc = v_center ? (v_center + hoff) : NULL;
+        int has_nf = 0;
+        for (uint32_t g = 0u; g < 4u; g++) {
+            has_nf |= qsa_f16_is_nonfinite(ss[kh * 4u + g]) |
+                      qsa_f16_is_nonfinite(ss[8u + kh * 4u + g]);
+        }
 #ifdef __hexagon__
-        if (!use_ref && ((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
+        if (__builtin_expect(!has_nf, 1) && !use_ref &&
+            ((uintptr_t)k_out & 127u) == 0u && ((uintptr_t)v_out & 127u) == 0u) {
             float sk4[4], svh4[4];
             for (uint32_t g = 0u; g < 4u; g++) {
                 sk4[g]  = q4_f16_to_f32_bits(ss[kh * 4u + g]);
@@ -878,19 +1014,27 @@ static void qsa_kv_load_head(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
             return;
         }
 #endif
-        for (uint32_t g = 0u; g < 4u; g++) {
-            float sk = q4_f16_to_f32_bits(ss[kh * 4u + g]);
-            float sv_half = 0.5f * q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
-            for (uint32_t i = 0u; i < 64u; i++) {
-                k_out[g * 64u + i] = (float)ks[g * 64u + i] * sk;
+        if (__builtin_expect(!has_nf, 1)) {
+            for (uint32_t g = 0u; g < 4u; g++) {
+                float sk = q4_f16_to_f32_bits(ss[kh * 4u + g]);
+                float sv_half = 0.5f * q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
+                for (uint32_t i = 0u; i < 64u; i++) {
+                    k_out[g * 64u + i] = (float)ks[g * 64u + i] * sk;
+                }
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    uint8_t b = vs[g * 32u + i];
+                    int32_t q0 = (int32_t)(b & 0x0Fu);
+                    int32_t q1 = (int32_t)(b >> 4);
+                    uint32_t i0 = g * 64u + 2u * i;
+                    v_out[i0]      = (float)(2 * q0 - 15) * sv_half + (vc ? vc[i0]      : 0.0f);
+                    v_out[i0 + 1u] = (float)(2 * q1 - 15) * sv_half + (vc ? vc[i0 + 1u] : 0.0f);
+                }
             }
-            for (uint32_t i = 0u; i < 32u; i++) {
-                uint8_t b = vs[g * 32u + i];
-                int32_t q0 = (int32_t)(b & 0x0Fu);
-                int32_t q1 = (int32_t)(b >> 4);
-                uint32_t i0 = g * 64u + 2u * i;
-                v_out[i0]      = (float)(2 * q0 - 15) * sv_half + (vc ? vc[i0]      : 0.0f);
-                v_out[i0 + 1u] = (float)(2 * q1 - 15) * sv_half + (vc ? vc[i0 + 1u] : 0.0f);
+        } else {
+            for (uint32_t g = 0u; g < 4u; g++) {
+                qsa_dequant_i8_group_safe(ks + g * 64u, ss[kh * 4u + g], k_out + g * 64u);
+                qsa_dequant_v4_group_safe(vs + g * 32u, ss[8u + kh * 4u + g],
+                                          vc ? (vc + g * 64u) : NULL, v_out + g * 64u);
             }
         }
     }
@@ -933,6 +1077,12 @@ static inline int qsa_kv_load_v_and_k8_ptr(const q4_engine_ctx_t *ctx, uint32_t 
 
     const uint32_t hoff = kh * 256u;
     const uint16_t *ss  = (const uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
+    for (uint32_t g = 0u; g < 4u; g++) {
+        if (__builtin_expect(qsa_f16_is_nonfinite(ss[kh * 4u + g]) ||
+                             qsa_f16_is_nonfinite(ss[8u + kh * 4u + g]), 0)) {
+            return 0; /* Issue #181 [PR169-1]: route +-Inf/NaN scales to safe qsa_kv_load_head */
+        }
+    }
     *k_i8_out = (const int8_t *)(uintptr_t)(kb + tok_idx * 512ULL) + hoff;
     for (uint32_t g = 0u; g < 4u; g++) {
         k_sc_4[g] = q4_f16_to_f32_bits(ss[kh * 4u + g]);
@@ -1012,6 +1162,12 @@ static inline int qsa_kv_get_raw_kv_ptrs(const q4_engine_ctx_t *ctx, uint32_t sl
 
     const uint32_t hoff = kh * 256u;
     const uint16_t *ss  = (const uint16_t *)(uintptr_t)(sb + tok_idx * 16ULL * 2ULL);
+    for (uint32_t g = 0u; g < 4u; g++) {
+        if (__builtin_expect(qsa_f16_is_nonfinite(ss[kh * 4u + g]) ||
+                             qsa_f16_is_nonfinite(ss[8u + kh * 4u + g]), 0)) {
+            return 0; /* Issue #181 [PR169-1]: route +-Inf/NaN scales to safe qsa_kv_load_head */
+        }
+    }
     *k_i8_out = (const int8_t *)(uintptr_t)(kb + tok_idx * 512ULL) + hoff;
     for (uint32_t g = 0u; g < 4u; g++) {
         k_sc_4[g] = q4_f16_to_f32_bits(ss[kh * 4u + g]);
@@ -3444,8 +3600,9 @@ static void qsa_bs2_host_pack_k32_k256_and_bias(const int8_t *src_r0, uint32_t r
         float s4[4];
         float smax = 0.0f;
         for (uint32_t g = 0u; g < 4u; g++) {
-            s4[g] = q4_f16_to_f32_bits((uint16_t)sr_h32[g * 32u + c]);
-            if (s4[g] > smax) smax = s4[g];
+            uint16_t h16 = (uint16_t)sr_h32[g * 32u + c];
+            s4[g] = qsa_f16_is_nonfinite(h16) ? 0.0f : q4_f16_to_f32_bits(h16);
+            if (isfinite(s4[g]) && s4[g] > smax) smax = s4[g];
         }
         uint32_t l1 = 0u;
         for (uint32_t g = 0u; g < 4u; g++) {
@@ -4778,52 +4935,88 @@ static void qsa_hmx_prepack_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
 
-        /* 2. Per-KV-head V dequant -> tile FP16 scale -> V croton pack (+40K, +72K) */
+        /* 2. Per-KV-head V dequant -> tile FP16 scale -> V croton pack (+40K, +72K)
+         * Issue #181 [PR169-1]: detect non-finite V scales (0x7C00/0x7E00), decode +-Inf/NaN
+         * lanes safely without 0*+Inf=NaN or (2*7-15)*+Inf=-Inf, and compute tile amax `am`
+         * over FINITE lanes only so 1 +-Inf token never zeroes out 63 sibling finite tokens! */
         for (uint32_t kh = 0u; kh < 2u; kh++) {
             float am = 0.0f;
+            int tile_has_nf = 0;
             for (uint32_t idx = 0u; idx < kv_cnt; idx++) {
                 uint32_t rp = j->kvp ? ((kv0 + idx) % j->kvp->ring_cap_toks) : (kv0 + idx);
                 uint64_t tok_idx = (uint64_t)j->lidx * (uint64_t)j->stride_toks + (uint64_t)rp;
                 float *v_dst = v_f32_kh + (size_t)idx * 256u;
                 const uint16_t *ss = (const uint16_t *)(uintptr_t)(j->sb + tok_idx * 32ULL);
+                int row_nf = 0;
+                for (uint32_t g = 0u; g < 4u; g++) {
+                    row_nf |= qsa_f16_is_nonfinite(ss[8u + kh * 4u + g]);
+                }
                 if (j->kv_fmt == Q4_KV_FMT_K8V4_G64) {
                     const uint8_t *vs = (const uint8_t *)(uintptr_t)(j->vb + tok_idx * 256ULL) + kh * 128u;
                     const float   *vc = j->v_center ? (j->v_center + kh * 256u) : NULL;
-                    float svh4[4];
-                    for (uint32_t g = 0u; g < 4u; g++) svh4[g] = 0.5f * q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
+                    if (__builtin_expect(!row_nf, 1)) {
+                        float svh4[4];
+                        for (uint32_t g = 0u; g < 4u; g++) svh4[g] = 0.5f * q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
 #ifdef __hexagon__
-                    q4_hvx_dequant_v4_g64_256_v81(vs, svh4, vc, v_dst);
+                        q4_hvx_dequant_v4_g64_256_v81(vs, svh4, vc, v_dst);
 #else
-                    for (uint32_t g = 0u; g < 4u; g++) {
-                        for (uint32_t i = 0u; i < 32u; i++) {
-                            uint8_t b = vs[g * 32u + i];
-                            uint32_t i0 = g * 64u + 2u * i;
-                            v_dst[i0]      = (float)(2 * (int32_t)(b & 0x0Fu) - 15) * svh4[g] + (vc ? vc[i0]      : 0.0f);
-                            v_dst[i0 + 1u] = (float)(2 * (int32_t)(b >> 4)    - 15) * svh4[g] + (vc ? vc[i0 + 1u] : 0.0f);
+                        for (uint32_t g = 0u; g < 4u; g++) {
+                            for (uint32_t i = 0u; i < 32u; i++) {
+                                uint8_t b = vs[g * 32u + i];
+                                uint32_t i0 = g * 64u + 2u * i;
+                                v_dst[i0]      = (float)(2 * (int32_t)(b & 0x0Fu) - 15) * svh4[g] + (vc ? vc[i0]      : 0.0f);
+                                v_dst[i0 + 1u] = (float)(2 * (int32_t)(b >> 4)    - 15) * svh4[g] + (vc ? vc[i0 + 1u] : 0.0f);
+                            }
+                        }
+#endif
+                    } else {
+                        tile_has_nf = 1;
+                        for (uint32_t g = 0u; g < 4u; g++) {
+                            qsa_dequant_v4_group_safe(vs + g * 32u, ss[8u + kh * 4u + g],
+                                                      vc ? (vc + g * 64u) : NULL, v_dst + g * 64u);
                         }
                     }
-#endif
                 } else {
                     const int8_t *vs = (const int8_t *)(uintptr_t)(j->vb + tok_idx * 512ULL) + kh * 256u;
-                    float sv4[4];
-                    for (uint32_t g = 0u; g < 4u; g++) sv4[g] = q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
+                    if (__builtin_expect(!row_nf, 1)) {
+                        float sv4[4];
+                        for (uint32_t g = 0u; g < 4u; g++) sv4[g] = q4_f16_to_f32_bits(ss[8u + kh * 4u + g]);
 #ifdef __hexagon__
-                    q4_hvx_dequant_i8_g64_256_v81(vs, sv4, v_dst);
+                        q4_hvx_dequant_i8_g64_256_v81(vs, sv4, v_dst);
 #else
-                    for (uint32_t g = 0u; g < 4u; g++) {
-                        for (uint32_t i = 0u; i < 64u; i++) v_dst[g * 64u + i] = (float)vs[g * 64u + i] * sv4[g];
+                        for (uint32_t g = 0u; g < 4u; g++) {
+                            for (uint32_t i = 0u; i < 64u; i++) v_dst[g * 64u + i] = (float)vs[g * 64u + i] * sv4[g];
+                        }
+#endif
+                    } else {
+                        tile_has_nf = 1;
+                        for (uint32_t g = 0u; g < 4u; g++) {
+                            qsa_dequant_i8_group_safe(vs + g * 64u, ss[8u + kh * 4u + g], v_dst + g * 64u);
+                        }
+                    }
+                }
+                float ra = 0.0f;
+                if (__builtin_expect(!row_nf, 1)) {
+#ifdef __hexagon__
+                    ra = q4_hvx_amax_f32_v81(v_dst, 256u);
+#else
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        float a = fabsf(v_dst[d]);
+                        if (a > ra) ra = a;
                     }
 #endif
                 }
-#ifdef __hexagon__
-                float ra = q4_hvx_amax_f32_v81(v_dst, 256u);
-#else
-                float ra = 0.0f;
-                for (uint32_t d = 0u; d < 256u; d++) {
-                    float a = fabsf(v_dst[d]);
-                    if (a > ra) ra = a;
+                if (row_nf || !isfinite(ra)) {
+                    tile_has_nf = 1;
+                    ra = 0.0f;
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        float vd = v_dst[d];
+                        if (isfinite(vd)) {
+                            float a = fabsf(vd);
+                            if (a > ra) ra = a;
+                        }
+                    }
                 }
-#endif
                 if (ra > am) am = ra;
             }
             float sv_kh  = (am > 1e-12f) ? (am * 0.25f) : 1.0f;
@@ -4832,11 +5025,19 @@ static void qsa_hmx_prepack_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
             for (uint32_t idx = 0u; idx < kv_cnt; idx++) {
                 const float *src32 = v_f32_kh + (size_t)idx * 256u;
                 uint16_t    *dst16 = v_f16_kh + (size_t)idx * 256u;
+                if (__builtin_expect(!tile_has_nf, 1)) {
 #ifdef __hexagon__
-                q4_hvx_f32_to_f16_scale_256_v81(src32, dst16, inv_sv);
+                    q4_hvx_f32_to_f16_scale_256_v81(src32, dst16, inv_sv);
 #else
-                for (uint32_t d = 0u; d < 256u; d++) dst16[d] = q4_f32_to_f16_bits(src32[d] * inv_sv);
+                    for (uint32_t d = 0u; d < 256u; d++) dst16[d] = q4_f32_to_f16_bits(src32[d] * inv_sv);
 #endif
+                } else {
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        float x = src32[d];
+                        dst16[d] = isfinite(x) ? q4_f32_to_f16_bits(x * inv_sv)
+                                               : q4_f32_to_f16_bits(x);
+                    }
+                }
             }
             if (kv_cnt < 64u) {
                 memset(v_f16_kh + (size_t)kv_cnt * 256u, 0, (size_t)(64u - kv_cnt) * 256u * sizeof(uint16_t));
@@ -10252,6 +10453,24 @@ void q4_qsa_kv_load_head_pub(const q4_engine_ctx_t *ctx, uint32_t slot, uint32_t
     qsa_kv_load_head(ctx, slot, pos, kh, v_center, k_out, v_out, use_ref);
 }
 
+int q4_qsa_kv_store_pub(q4_engine_ctx_t *ctx, uint32_t slot, uint32_t pos,
+                        const float *k_512, const float *v_512,
+                        const float *v_center, int use_ref) {
+    if (!ctx || !k_512 || !v_512) return Q4_ERR_INVALID_ARG;
+    return qsa_kv_store(ctx, slot, pos, k_512, v_512, v_center, use_ref);
+}
+
+int q4_qsa_hmx_prepack_kv_pub(q4_engine_ctx_t *ctx, uint32_t slot,
+                              const float *v_center, uint32_t n_kv_cells,
+                              float scale, int use_k256,
+                              uint8_t *dst_banks, float *dst_sc_w, float *dst_sc_v) {
+    if (!ctx || !dst_banks || !dst_sc_w || !dst_sc_v) return Q4_ERR_INVALID_ARG;
+    qsa_u8_ws_t *ws = qsa_ensure_u8_ws(ctx);
+    if (!ws) return Q4_ERR_INTERNAL;
+    return qsa_hmx_prepack_kv_all(ctx, ws, slot, v_center, n_kv_cells, scale,
+                                  use_k256, dst_banks, dst_sc_w, dst_sc_v);
+}
+
 typedef struct {
     const q4_engine_ctx_t *ctx;
     uint32_t               slot;
@@ -10488,4 +10707,467 @@ void q4_qsa_cross_attn_gqa8(q4_engine_ctx_t *ctx, uint32_t slot,
     } else {
         qsa_dfly2_xattn_worker(&job, 0u, 1u);
     }
+}
+
+/* =========================================================================
+ * Harmony V8 Live Wiring: #217 TurboQuant FWHT-64 TQ-4b Indexer & TQ-K4V3
+ * 4 KiB Pages + FlashAdapter-KV zero_param_preMoE (+0 B Extra Weights!)
+ *   - Runs natively on Hexagon v79/v81/v85 cDSP (HVX via q4_turboquant_kv.c)
+ *     and host-ref (libq4_host_ref.a); zero mutations to legacy V6/V7 paths.
+ * ========================================================================= */
+
+static uint32_t qsa_fa_crc32_local(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)p[i];
+        for (uint32_t b = 0u; b < 8u; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+int q4_qsa_tq4b_idx_quant_blk(const float *pooled_128, q4_tq_idx_tq4b_blk_t *out_blk) {
+    if (!pooled_128 || !out_blk) return Q4_ERR_INVALID_ARG;
+    if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+    return (q4_tq_idx_quant_tq4b(pooled_128, out_blk) == Q4_TQ_OK) ? Q4_OK : Q4_ERR_INVALID_ARG;
+}
+
+int q4_qsa_tq4b_idx_score_4h(const float *qi_4x128,
+                             const q4_tq_idx_tq4b_blk_t *blocks,
+                             uint32_t n_r4_blocks,
+                             float *out_scores) {
+    if (n_r4_blocks == 0u) return Q4_OK;
+    if (!qi_4x128 || !blocks || !out_scores) return Q4_ERR_INVALID_ARG;
+    if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+
+    memset(out_scores, 0, (size_t)n_r4_blocks * sizeof(float));
+    float chunk[64];
+    for (uint32_t b0 = 0u; b0 < n_r4_blocks; b0 += 64u) {
+        const uint32_t nb = (n_r4_blocks - b0 > 64u) ? 64u : (n_r4_blocks - b0);
+        for (uint32_t ih = 0u; ih < Q4_QSA_IDX_HEADS; ih++) {
+            int rc = q4_tq_idx_score_tq4b(qi_4x128 + (size_t)ih * Q4_QSA_IDX_DIM,
+                                          blocks + b0, nb, chunk);
+            if (rc != Q4_TQ_OK) {
+                memset(out_scores, 0, (size_t)n_r4_blocks * sizeof(float));
+                return Q4_ERR_INVALID_ARG;
+            }
+            for (uint32_t i = 0u; i < nb; i++) {
+                float d = chunk[i];
+                if (isfinite(d) && d > 0.0f) out_scores[b0 + i] += d;
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+int q4_qsa_tq4b_select_topk_pages(const float *qi_4x128,
+                                  const q4_tq_idx_tq4b_blk_t *blocks,
+                                  uint32_t n_r4_blocks,
+                                  uint32_t n_kv_toks,
+                                  uint32_t topk_pages,
+                                  uint32_t overfetch_pct,
+                                  uint32_t *out_page_ids,
+                                  float *out_page_scores,
+                                  uint32_t *out_n_pages) {
+    if (!qi_4x128 || !out_page_ids || !out_n_pages) return Q4_ERR_INVALID_ARG;
+    *out_n_pages = 0u;
+    if (topk_pages == 0u || overfetch_pct > Q4_FA_OVERFETCH_MAX_PCT) return Q4_ERR_INVALID_ARG;
+    if (n_kv_toks == 0u) return Q4_OK;
+    if (n_kv_toks > Q4_FA_MAX_CTX_TOKENS) return Q4_ERR_INVALID_ARG;
+    if (n_r4_blocks > 0u && !blocks) return Q4_ERR_INVALID_ARG;
+    if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+
+    const uint32_t n_pages = ((n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    uint64_t k_want = (uint64_t)topk_pages + (((uint64_t)topk_pages * (uint64_t)overfetch_pct) / 100ULL);
+    if (k_want > Q4_FA_MAX_PREFETCH_PAGES) k_want = Q4_FA_MAX_PREFETCH_PAGES;
+    uint32_t k_cap = (uint32_t)k_want;
+    if (k_cap > n_pages) k_cap = n_pages;
+    if (k_cap == 0u) return Q4_OK;
+
+    /* Zero-heap bounded min-heap (<= 4 KiB) + 64-block chunked TQ-4b scoring (<= 256 B) */
+    qsa_bscore_t *heap = (qsa_bscore_t *)qsa_alloc_128((size_t)Q4_FA_MAX_PREFETCH_PAGES * sizeof(qsa_bscore_t));
+    if (!heap) return Q4_ERR_INTERNAL;
+    memset(heap, 0, (size_t)Q4_FA_MAX_PREFETCH_PAGES * sizeof(qsa_bscore_t));
+    uint32_t hsz = 0u;
+    const uint32_t tail_page = (n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE;
+    const int has_tail = ((n_kv_toks % Q4_FA_TOKENS_PER_PAGE) != 0u) ? 1 : 0;
+
+    float r4_chunk[64];
+    for (uint32_t p0 = 0u; p0 < n_pages; p0 += 32u) {
+        const uint32_t np = (n_pages - p0 > 32u) ? 32u : (n_pages - p0);
+        const uint32_t b_start = p0 * Q4_FA_IDX_BLKS_PER_PAGE;
+        uint32_t nb = np * Q4_FA_IDX_BLKS_PER_PAGE;
+        if (b_start >= n_r4_blocks) {
+            nb = 0u;
+        } else if (b_start + nb > n_r4_blocks) {
+            nb = n_r4_blocks - b_start;
+        }
+        if (nb > 0u) {
+            int rc = q4_qsa_tq4b_idx_score_4h(qi_4x128, blocks + b_start, nb, r4_chunk);
+            if (rc != Q4_OK) {
+                free(heap);
+                return rc;
+            }
+        }
+        for (uint32_t i = 0u; i < np; i++) {
+            const uint32_t p = p0 + i;
+            const uint32_t l0 = i * 2u;
+            const uint32_t l1 = l0 + 1u;
+            float sc = -FLT_MAX;
+            if (l0 < nb && isfinite(r4_chunk[l0]) && r4_chunk[l0] > sc) sc = r4_chunk[l0];
+            if (l1 < nb && isfinite(r4_chunk[l1]) && r4_chunk[l1] > sc) sc = r4_chunk[l1];
+            if (sc == -FLT_MAX) sc = 0.0f;
+            if (has_tail && p == tail_page) sc += 1.0e9f;
+            qsa_bscore_t cand = { sc, p };
+            qsa_heap_push_or_replace(heap, &hsz, k_cap, cand);
+        }
+    }
+
+    if (hsz > 1u) {
+        qsort(heap, hsz, sizeof(qsa_bscore_t), qsa_cmp_bscore_desc);
+    }
+    for (uint32_t i = 0u; i < hsz; i++) {
+        out_page_ids[i] = heap[i].blk;
+        if (out_page_scores) out_page_scores[i] = heap[i].score;
+    }
+    *out_n_pages = hsz;
+    free(heap);
+    return Q4_OK;
+}
+
+/* Live DSP Zero-Param preMoE Lookahead (+0 B Extra Weights!):
+ * Invoked at QSA precursor layer l-1 (l in {3,7,...,39}) BEFORE MoE_{l-1} runs.
+ * Feeds post-GDN / pre-MoE residual directly into QSA layer l's ALREADY-OWNED
+ * attn_hyper_connection + indexer.q_proj + indexer.q_norm + RoPE, then scores
+ * resident TQ-4b (68 B/blk) blocks to produce top-k*(1+overfetch) 8-tok 4 KiB
+ * page IDs for overlapped async UFS prefetch! */
+int q4_qsa_flashadapter_premoe_lookahead(q4_engine_ctx_t *ctx,
+                                         uint32_t precursor_layer_id,
+                                         const float *h_pre_moe_R_or_mixed,
+                                         int is_4stream_R,
+                                         uint32_t pos,
+                                         const int32_t *pos_3d,
+                                         uint32_t step_flags,
+                                         const q4_tq_idx_tq4b_blk_t *tq4b_blocks,
+                                         uint32_t n_r4_blocks,
+                                         uint32_t n_kv_toks,
+                                         uint32_t topk_pages,
+                                         uint32_t overfetch_pct,
+                                         float *out_q_ix_512,
+                                         uint32_t *out_page_ids,
+                                         uint32_t *out_n_pages) {
+    if (!ctx || !h_pre_moe_R_or_mixed || !out_q_ix_512 || !out_page_ids || !out_n_pages) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    *out_n_pages = 0u;
+    const int32_t target_l = q4_fa_precursor_target_qsa_layer(precursor_layer_id);
+    if (target_l < 0 || (uint32_t)target_l >= Q4_MAX_LAYERS_TOTAL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const uint32_t ql = (uint32_t)target_l;
+    if (ctx->qsa_slot[ql] < 0) return Q4_ERR_INVALID_ARG;
+
+    const q4_tensor_view_t *w_iq  = &ctx->layer_t[ql][Q4_TID_INDEXER_Q_PROJ];
+    const q4_tensor_view_t *w_iqn = &ctx->layer_t[ql][Q4_TID_INDEXER_Q_NORM];
+    if (!w_iq->data || !w_iqn->data) return Q4_ERR_NOT_INIT;
+
+    const float *x_mixed = h_pre_moe_R_or_mixed;
+    float *hc_tmp = NULL;
+    if (is_4stream_R) {
+        const q4_tensor_view_t *w_hcn = &ctx->layer_t[ql][Q4_TID_HC_ATTN_NORM];
+        const q4_tensor_view_t *w_hcd = &ctx->layer_t[ql][Q4_TID_HC_ATTN_DOWN];
+        const q4_tensor_view_t *w_hci = &ctx->layer_t[ql][Q4_TID_HC_ATTN_INJECT];
+        const q4_tensor_view_t *w_hdi = &ctx->layer_t[ql][Q4_TID_HC_ATTN_DOWN_INJECT];
+        const q4_tensor_view_t *w_hcu = &ctx->layer_t[ql][Q4_TID_HC_ATTN_UP];
+        if (w_hcn->data && (w_hdi->data || (w_hcd->data && w_hci->data)) && w_hcu->data) {
+            hc_tmp = (float *)qsa_alloc_128((Q4_HIDDEN_SIZE + 4u) * sizeof(float));
+            if (!hc_tmp) return Q4_ERR_INTERNAL;
+            q4_hc_read(ctx, h_pre_moe_R_or_mixed, 1u, w_hcn, w_hdi, w_hcd, w_hci, w_hcu,
+                       step_flags, hc_tmp, hc_tmp + Q4_HIDDEN_SIZE);
+            x_mixed = hc_tmp;
+        } else {
+            /* Stream-0 direct view when HC tensors are absent in unit harnesses */
+            x_mixed = h_pre_moe_R_or_mixed;
+        }
+    }
+
+    float iq_raw[Q4_QSA_IDX_HEADS * Q4_QSA_IDX_DIM] __attribute__((aligned(128)));
+    float iqnw[Q4_QSA_IDX_DIM] __attribute__((aligned(128)));
+    float rc_tab[32] __attribute__((aligned(128)));
+    float rs_tab[32] __attribute__((aligned(128)));
+    memset(iq_raw, 0, sizeof(iq_raw));
+    memset(iqnw, 0, sizeof(iqnw));
+
+    q4_linear_f32(ctx, w_iq, x_mixed, 1u, 0u, Q4_QSA_IDX_HEADS * Q4_QSA_IDX_DIM,
+                  step_flags, iq_raw, Q4_QSA_IDX_HEADS * Q4_QSA_IDX_DIM);
+    free(hc_tmp);
+
+    if (q4_tensor_load_f32(w_iqn, iqnw, Q4_QSA_IDX_DIM) != Q4_OK) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const float eps   = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1.0e-6f;
+    const int   iqnp1 = qsa_norm_p1(ctx, w_iqn);
+    const int   is_mr = (pos_3d != NULL) ? 1 : 0;
+    const int   use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+
+    for (uint32_t ih = 0u; ih < Q4_QSA_IDX_HEADS; ih++) {
+        q4_rms_norm_f32(out_q_ix_512 + (size_t)ih * Q4_QSA_IDX_DIM,
+                        iq_raw + (size_t)ih * Q4_QSA_IDX_DIM,
+                        iqnw, Q4_QSA_IDX_DIM, eps, iqnp1, 1);
+    }
+    const int32_t pt = is_mr ? pos_3d[0] : (int32_t)pos;
+    const int32_t ph = is_mr ? pos_3d[1] : (int32_t)pos;
+    const int32_t pw = is_mr ? pos_3d[2] : (int32_t)pos;
+    q4_rope_neox_sincos_f32(Q4_QSA_ROTARY_DIM, ctx->qsa_inv_freq, pt, ph, pw, is_mr,
+                            rc_tab, rs_tab, use_ref);
+    q4_rope_neox_apply_f32(out_q_ix_512, Q4_QSA_IDX_HEADS, Q4_QSA_IDX_DIM,
+                           Q4_QSA_ROTARY_DIM, rc_tab, rs_tab, use_ref);
+
+    if (n_kv_toks == 0u || !tq4b_blocks || n_r4_blocks == 0u) {
+        return Q4_OK;
+    }
+    return q4_qsa_tq4b_select_topk_pages(out_q_ix_512, tq4b_blocks, n_r4_blocks,
+                                         n_kv_toks, topk_pages, overfetch_pct,
+                                         out_page_ids, NULL, out_n_pages);
+}
+
+int q4_qsa_tq_k4v3_pack_page(uint16_t layer_slot,
+                             uint32_t page_id,
+                             uint64_t write_seq,
+                             const float *k_toks_f32,
+                             const float *v_toks_f32,
+                             uint16_t valid_tokens,
+                             q4_fa_ufs_page_t *out_page) {
+    if (!k_toks_f32 || !v_toks_f32 || !out_page) return Q4_ERR_INVALID_ARG;
+    if (layer_slot >= Q4_FA_MAX_QSA_LAYERS || valid_tokens == 0u ||
+        valid_tokens > Q4_FA_TOKENS_PER_PAGE) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+
+    memset(out_page, 0, sizeof(*out_page));
+    for (uint16_t t = 0u; t < valid_tokens; t++) {
+        const float *kt = k_toks_f32 + (size_t)t * 512u;
+        const float *vt = v_toks_f32 + (size_t)t * 512u;
+        for (uint32_t kh = 0u; kh < Q4_QSA_HEADS_KV; kh++) {
+            if (q4_tq_quant_k4_head(kt + (size_t)kh * 256u, &out_page->tokens[t].k[kh]) != Q4_TQ_OK ||
+                q4_tq_quant_v3_head(vt + (size_t)kh * 256u, &out_page->tokens[t].v[kh]) != Q4_TQ_OK) {
+                memset(out_page, 0, sizeof(*out_page));
+                return Q4_ERR_INVALID_ARG;
+            }
+        }
+    }
+    out_page->hdr.magic         = Q4_FA_PAGE_MAGIC;
+    out_page->hdr.version       = Q4_FA_PAGE_VERSION;
+    out_page->hdr.layer_slot    = layer_slot;
+    out_page->hdr.page_id       = page_id;
+    out_page->hdr.valid_tokens  = valid_tokens;
+    out_page->hdr.flags         = Q4_FA_PAGE_FLAG_TQ_K4V3;
+    out_page->hdr.write_seq     = write_seq;
+    out_page->hdr.payload_crc32 = qsa_fa_crc32_local(out_page->tokens, sizeof(out_page->tokens));
+    out_page->hdr.header_crc32  = qsa_fa_crc32_local(&out_page->hdr, offsetof(q4_fa_page_hdr_t, header_crc32));
+    out_page->tail_write_seq_lo = (uint32_t)(write_seq & 0xFFFFFFFFULL);
+    out_page->tail_magic        = Q4_FA_PAGE_TAIL_MAGIC;
+    return Q4_OK;
+}
+
+int q4_qsa_tq_k4v3_validate_page(const q4_fa_ufs_page_t *page,
+                                 uint16_t expected_layer_slot,
+                                 uint32_t expected_page_id) {
+    if (!page) return Q4_ERR_INVALID_ARG;
+    if (page->hdr.magic != Q4_FA_PAGE_MAGIC ||
+        page->hdr.version != Q4_FA_PAGE_VERSION ||
+        page->tail_magic != Q4_FA_PAGE_TAIL_MAGIC ||
+        page->tail_write_seq_lo != (uint32_t)(page->hdr.write_seq & 0xFFFFFFFFULL) ||
+        page->hdr.layer_slot != expected_layer_slot ||
+        page->hdr.page_id != expected_page_id ||
+        page->hdr.valid_tokens == 0u ||
+        page->hdr.valid_tokens > Q4_FA_TOKENS_PER_PAGE) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    if (qsa_fa_crc32_local(&page->hdr, offsetof(q4_fa_page_hdr_t, header_crc32)) != page->hdr.header_crc32 ||
+        qsa_fa_crc32_local(page->tokens, sizeof(page->tokens)) != page->hdr.payload_crc32) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    return Q4_OK;
+}
+
+int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
+                                     const q4_fa_ufs_page_t *const *pages,
+                                     uint32_t n_pages,
+                                     const uint16_t *sidecar_k_f16,
+                                     const uint16_t *sidecar_v_f16,
+                                     const uint32_t *sidecar_pos,
+                                     uint32_t n_sidecar_toks,
+                                     uint32_t max_visible_tok,
+                                     float attn_scale,
+                                     float *out_16x256) {
+    if (!q_post_rope_16x256 || !out_16x256) return Q4_ERR_INVALID_ARG;
+    if (n_pages > 0u && !pages) return Q4_ERR_INVALID_ARG;
+    if (n_sidecar_toks > 0u && (!sidecar_k_f16 || !sidecar_v_f16 || !sidecar_pos)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+    if (attn_scale <= 0.0f) attn_scale = Q4_TQ_DEFAULT_ATTN_SCALE;
+
+    memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+    const float *c3 = q4_tq_lloyd3_centroids();
+
+    for (uint32_t qh = 0u; qh < Q4_QSA_HEADS_Q; qh++) {
+        const uint32_t kh = qh >> 3;
+        const float *q_vec = q_post_rope_16x256 + (size_t)qh * 256u;
+        float       *o_vec = out_16x256 + (size_t)qh * 256u;
+
+        q4_tq_q_prep_t q_prep;
+        if (q4_tq_prepare_query_head(q_vec, &q_prep) != Q4_TQ_OK) {
+            memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+            return Q4_ERR_INVALID_ARG;
+        }
+
+        float m_tq = -FLT_MAX;
+        float l_tq = 0.0f;
+        float o_had[256] __attribute__((aligned(128)));
+        memset(o_had, 0, sizeof(o_had));
+
+        for (uint32_t pi = 0u; pi < n_pages; pi++) {
+            const q4_fa_ufs_page_t *pg = pages[pi];
+            if (!pg) continue;
+            const uint32_t base_pos = pg->hdr.page_id * Q4_FA_TOKENS_PER_PAGE;
+            const uint32_t nv = (pg->hdr.valid_tokens <= Q4_FA_TOKENS_PER_PAGE)
+                              ? pg->hdr.valid_tokens : Q4_FA_TOKENS_PER_PAGE;
+            q4_tq_k4_head_t k_batch[Q4_FA_TOKENS_PER_PAGE];
+            q4_tq_v3_head_t v_batch[Q4_FA_TOKENS_PER_PAGE];
+            uint32_t cnt = 0u;
+            for (uint32_t t = 0u; t < nv; t++) {
+                const uint32_t pos = base_pos + t;
+                if (pos >= max_visible_tok) continue;
+                int in_sc = 0;
+                for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+                    if (sidecar_pos[si] == pos) { in_sc = 1; break; }
+                }
+                if (in_sc) continue;
+                k_batch[cnt] = pg->tokens[t].k[kh];
+                v_batch[cnt] = pg->tokens[t].v[kh];
+                cnt++;
+            }
+            if (cnt == 0u) continue;
+
+            float scores[Q4_FA_TOKENS_PER_PAGE];
+            if (q4_tq_score_k4_batch(&q_prep, k_batch, NULL, cnt, cnt, attn_scale, scores) != Q4_TQ_OK) {
+                memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                return Q4_ERR_INVALID_ARG;
+            }
+            float blk_m = -FLT_MAX;
+            for (uint32_t j = 0u; j < cnt; j++) {
+                if (scores[j] > blk_m) blk_m = scores[j];
+            }
+            const float new_m = (blk_m > m_tq) ? blk_m : m_tq;
+            const float alpha = (l_tq > 0.0f) ? expf(m_tq - new_m) : 0.0f;
+            float blk_l = 0.0f;
+            float wts[Q4_FA_TOKENS_PER_PAGE];
+            for (uint32_t j = 0u; j < cnt; j++) {
+                float w = expf(scores[j] - new_m);
+                wts[j] = w;
+                blk_l += w;
+            }
+            if (alpha != 1.0f) {
+                for (uint32_t d = 0u; d < 256u; d++) o_had[d] *= alpha;
+            }
+            for (uint32_t j = 0u; j < cnt; j++) {
+                const float w = wts[j];
+                if (w == 0.0f) continue;
+                const q4_tq_v3_head_t *vh = &v_batch[j];
+                const float sc0 = q4_tq_f16_to_f32(vh->scale_f16[0]);
+                const float sc1 = q4_tq_f16_to_f32(vh->scale_f16[1]);
+                if (!isfinite(sc0) || !isfinite(sc1)) {
+                    memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                    return Q4_ERR_INVALID_ARG;
+                }
+                const float ws[4] = { w * sc0, w * sc0, w * sc1, w * sc1 };
+                for (uint32_t b = 0u; b < 4u; b++) {
+                    const uint8_t *lo2 = vh->q + (size_t)b * 16u;
+                    const uint8_t *hi1 = vh->q + 64u + (size_t)b * 8u;
+                    const float wsb = ws[b];
+                    float *od = o_had + (size_t)b * 64u;
+                    for (uint32_t i = 0u; i < 16u; i++) {
+                        const uint8_t lb    = lo2[i];
+                        const uint8_t hb_lo = hi1[i >> 2u];
+                        const uint8_t hb_hi = hi1[4u + (i >> 2u)];
+                        const uint32_t sh0  = (i & 3u) * 2u;
+                        const uint32_t sh1  = sh0 + 1u;
+                        const uint32_t c00  = (uint32_t)((lb >> 0u) & 3u) | (uint32_t)(((hb_lo >> sh0) & 1u) << 2u);
+                        const uint32_t c01  = (uint32_t)((lb >> 2u) & 3u) | (uint32_t)(((hb_lo >> sh1) & 1u) << 2u);
+                        const uint32_t c10  = (uint32_t)((lb >> 4u) & 3u) | (uint32_t)(((hb_hi >> sh0) & 1u) << 2u);
+                        const uint32_t c11  = (uint32_t)((lb >> 6u) & 3u) | (uint32_t)(((hb_hi >> sh1) & 1u) << 2u);
+                        od[2u * i]           += wsb * c3[c00];
+                        od[2u * i + 1u]      += wsb * c3[c01];
+                        od[32u + 2u * i]     += wsb * c3[c10];
+                        od[32u + 2u * i + 1u] += wsb * c3[c11];
+                    }
+                }
+            }
+            l_tq = l_tq * alpha + blk_l;
+            m_tq = new_m;
+        }
+
+        float o_tq[256] __attribute__((aligned(128)));
+        if (l_tq > 0.0f) {
+            if (q4_tq_fwht64_f32(o_tq, o_had, 4u) != Q4_TQ_OK) {
+                memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                return Q4_ERR_INVALID_ARG;
+            }
+        } else {
+            memset(o_tq, 0, sizeof(o_tq));
+        }
+
+        float m_fp = -FLT_MAX;
+        float l_fp = 0.0f;
+        float o_fp[256] __attribute__((aligned(128)));
+        memset(o_fp, 0, sizeof(o_fp));
+
+        for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+            if (sidecar_pos[si] >= max_visible_tok) continue;
+            const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
+            const uint16_t *vs = sidecar_v_f16 + ((size_t)si * 2u + kh) * 256u;
+            float dot = 0.0f;
+            for (uint32_t d = 0u; d < 256u; d++) dot += q_vec[d] * q4_f16_to_f32_bits(ks[d]);
+            const float sc = dot * attn_scale;
+            if (!isfinite(sc)) continue;
+            if (sc > m_fp) {
+                const float ep = (l_fp > 0.0f) ? expf(m_fp - sc) : 0.0f;
+                for (uint32_t d = 0u; d < 256u; d++) {
+                    o_fp[d] = o_fp[d] * ep + q4_f16_to_f32_bits(vs[d]);
+                }
+                l_fp = l_fp * ep + 1.0f;
+                m_fp = sc;
+            } else {
+                const float w = expf(sc - m_fp);
+                for (uint32_t d = 0u; d < 256u; d++) {
+                    o_fp[d] += w * q4_f16_to_f32_bits(vs[d]);
+                }
+                l_fp += w;
+            }
+        }
+
+        if (l_tq > 0.0f && l_fp > 0.0f) {
+            const float m_g  = (m_tq > m_fp) ? m_tq : m_fp;
+            const float w_tq = expf(m_tq - m_g);
+            const float w_fp = expf(m_fp - m_g);
+            const float l_g  = l_tq * w_tq + l_fp * w_fp;
+            const float inv  = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
+            for (uint32_t d = 0u; d < 256u; d++) {
+                o_vec[d] = (o_tq[d] * w_tq + o_fp[d] * w_fp) * inv;
+            }
+        } else if (l_tq > 0.0f) {
+            const float inv = 1.0f / l_tq;
+            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = o_tq[d] * inv;
+        } else if (l_fp > 0.0f) {
+            const float inv = 1.0f / l_fp;
+            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = o_fp[d] * inv;
+        }
+    }
+    return Q4_OK;
 }
