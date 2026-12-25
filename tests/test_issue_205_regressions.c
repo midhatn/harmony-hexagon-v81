@@ -1113,57 +1113,12 @@ static void test_pr196_1_and_2_moe_lookahead(void) {
         q4_ml_streamer_destroy(st);
     }
 
-    /* 7b. [PR196-2]: Destructive partial Tier-1 eviction guard!
-     * Capacity = 80 MiB + 8 KiB.
-     * Resident: 1 Tier-2 Hot Protected (48 MiB) + 1 Tier-1 Young Medium (32 MiB) = 80 MiB mapped.
-     * Reclaimable from Tier-0/Tier-1 = 32 MiB.
-     * Actually, set Capacity = 80 MiB, Tier-2 Hot = 48 MiB, Tier-1 Young = 32 MiB -> 0 B free.
-     * Wait: to make Tier-1 INSUFFICIENT (partial eviction bug!), make Tier-1 = 32 MiB,
-     * Tier-2 Hot = 48 MiB, Capacity = 80 MiB, and speculative prefetch > 32 MiB?
-     * Even simpler & exact: Capacity = 96 MiB, Tier-2 Hot = 64 MiB (protected), Tier-1 Young = 32 MiB
-     * (reclaimable), wait: we need need_bytes > 32 MiB! Since Q4_8GB_MAX_RUN_BYTES_CAP = 32 MiB or
-     * staging_slot_bytes can be up to e.g. 64 KiB, let's check with Tier-2 Hot = 48 MiB + Tier-2 Hot = 48 MiB
-     * -> instead make Tier-2 Hot = 48 MiB + Tier-1 Young = 32 MiB = 80 MiB with Capacity = 80 MiB - ...
-     * Wait: mapped_bytes <= capacity_bytes always! So if Capacity = 48 MiB + 32 MiB + 4 KiB = 80 MiB + 4 KiB:
-     * Tier-2 Hot (48 MiB) + Tier-1 Young (32 MiB) = 80 MiB, leaving 4 KiB free.
-     * If we only had 32 MiB in Tier-1, evicting Tier-1 WOULD free 32 MiB >= 16 KiB!
-     * When does partial Tier-1 eviction happen? When:
-     *   - Capacity = 80 MiB (pinned/Tier-2 Hot = 48 MiB, Tier-1 Young = 32 MiB -> wait, need_bytes =
-     *     (mapped + s_len) - cap > 32 MiB -> requires s_len > 32 MiB! Wait: what if we have TWO Tier-1
-     *     entries? Still need_bytes <= s_len!)
-     *   - OR when capacity_bytes = 48 MiB + 32 MiB = 80 MiB, Tier-2 Hot = 80 MiB? No, then 0 Tier-1.
-     *   - AHA! When capacity_bytes = 128 MiB, Tier-2 Hot = 96 MiB (not evictable), Tier-1 = 32 MiB,
-     *     s_len = 32 MiB + 4 KiB? No, max run cap is 8 MiB!
-     *   - WAIT A SECOND! What about when ALL 256 entries are full OR mapped_bytes = 48 MiB (Tier-2 Hot)
-     *     + 32 MiB (Tier-1) and a single-entry Tier-0/Tier-1 is NOT enough because capacity_bytes =
-     *     80 MiB, Tier-2 Hot = 80 MiB... Wait: how CAN need_bytes > sum(Tier-0 + Tier-1) when s_len <= 8 MiB?
-     *     EASY!! If a Tier-3 Small Protected entry (< 32 MiB) is NOT evictable, OR if capacity is tight:
-     *     Wait: suppose Tier-2 Hot = 48 MiB, Tier-1 = 32 MiB -> Tier-1 alone is >= 32 MiB, UNLESS
-     *     capacity_bytes was lowered OR s_len > 32 MiB? Wait: in q4_vmem_policy, Tier-1 entries are
-     *     in [32 MiB, 384 MiB), so a SINGLE Tier-1 entry is >= 32 MiB!
-     *     WHAT ABOUT `vp->free_head == Q4_VMEM_IDX_NONE` (256 entries)? If there is 1 Tier-1 entry
-     *     and 255 Tier-3 Small Protected entries totaling `capacity_bytes`, evicting the 1 Tier-1 entry
-     *     frees 1 slot AND 32 MiB!
-     *     WAIT: WHAT IF `s->byte_len` IS LARGER THAN `reclaim_bytes`? Let's test BOTH:
-     *     (1) Tier-2 Hot = 48 MiB + Tier-3 Small = 32 MiB - 4 KiB (say 16 x 2 MiB - 4 KiB) -> 0 Tier-1,
-     *         verify 0 Tier-2/Tier-3 evicted!
-     *     (2) Direct capacity boundary with 1 Tier-1 (32 MiB) + Tier-2 Hot (48 MiB), capacity = 80 MiB,
-     *         and check that when capacity = 80 MiB and s_len = 16 KiB, Tier-1 IS cleanly evicted if needed,
-     *         WHEREAS if capacity_bytes is artificially tight (e.g., mapped_bytes already == capacity_bytes
-     *         with 2 Tier-2 Hot = 96 MiB and 1 Tier-1 = 32 MiB, capacity = 128 MiB -> wait: if we have
-     *         256 entries where 255 are Tier-3 Small (e.g. 4 KiB each = 1020 KiB) and 1 is Tier-1 (32 MiB)
-     *         Wait: if 1 Tier-1 is evicted, 32 MiB IS freed!
-     *         When is Tier-1 NOT enough? ONLY when `need_bytes > total_tier0_tier1_bytes`, i.e., when
-     *         `s->byte_len > (cap - mapped) + total_tier0_tier1_bytes`! That happens if `cap < mapped + s_len - total_t01`
-     *         — e.g. if caller lowered `vp->capacity_bytes` dynamically (elastic shrink!) below `mapped_bytes`!
-     *         BINGO!! Under elastic shrink, `vp->capacity_bytes` drops to `50 MiB` while `mapped_bytes = 80 MiB`
-     *         (48 MiB Tier-2 Hot + 32 MiB Tier-1 Young): `need_bytes = (80 MiB + 16 KiB) - 50 MiB = 30 MiB + 16 KiB` ->
-     *         wait: if `vp->capacity_bytes` drops to `40 MiB` while `mapped_bytes = 80 MiB` (48 MiB Tier-2 Hot + 32 MiB Tier-1 Young):
-     *         `need_bytes = 40 MiB + 16 KiB > 32 MiB`!
-     *         OLD CODE: evicted the 32 MiB Tier-1 Young slab, then hit the 48 MiB Tier-2 Hot slab and returned
-     *         WITHOUT inserting the speculative slot — DESTRUCTIVELY EVICTING THE LIVE TIER-1 SLAB FOR NOTHING!
-     *         NEW CODE: sees `reclaim_bytes (32 MiB) < need_bytes (40 MiB + 16 KiB)` and returns immediately
-     *         with ZERO evictions — BOTH the 48 MiB Tier-2 Hot AND the 32 MiB Tier-1 Young survive 100% intact!! */
+    /* 7b. [PR196-2]: Destructive partial Tier-1 eviction guard under tight capacity.
+     * Populate 48 MiB Tier-2 Hot (protected) + 32 MiB Tier-1 Young (reclaimable), then
+     * simulate elastic shrink lowering capacity_bytes to 40 MiB so need_bytes (40 MiB + 16 KiB)
+     * exceeds reclaimable Tier-0/Tier-1 bytes (32 MiB). The pre-check in
+     * ml_vmem_admit_speculative_locked() must reject speculative admission with zero evictions,
+     * keeping both 0xAAA1ULL (Tier-2 Hot) and 0xBBB1ULL (Tier-1 Young) intact. */
     {
         q4_vmem_policy_t vmem;
         const uint64_t t2_hot_sz = Q4_VA_MIB(48);
