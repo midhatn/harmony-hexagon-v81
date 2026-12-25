@@ -260,7 +260,7 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
  * ========================================================================= */
 
 int32_t q4_wave_argmax_f32(const float *logits, uint32_t vocab) {
-    if (!logits || vocab == 0u) return 0;
+    if (!logits || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) return 0;
     uint32_t best_id = 0u;
     float best_val = -FLT_MAX;
     bool found = false;
@@ -285,19 +285,23 @@ static inline bool wave_pair_less_priority(float va, uint32_t ia, float vb, uint
 
 static void wave_heapsort_desc(float *vals, uint32_t *ids, uint32_t n) {
     if (n <= 1u) return;
-    /* Build min-heap (smallest priority at root -> ends up at tail after pop) */
+    /* Build min-heap (smallest priority at root -> ends up at tail after pop).
+     * #205 [PR194-1]: Guard 2*root+1 and left+1 against uint32_t wrap. */
     for (uint32_t start = n / 2u; start > 0u; --start) {
         uint32_t root = start - 1u;
         for (;;) {
+            if (root > (n - 1u) / 2u) break;
             uint32_t left = 2u * root + 1u;
             if (left >= n) break;
             uint32_t swap_i = root;
             if (wave_pair_less_priority(vals[left], ids[left], vals[swap_i], ids[swap_i])) {
                 swap_i = left;
             }
-            uint32_t right = left + 1u;
-            if (right < n && wave_pair_less_priority(vals[right], ids[right], vals[swap_i], ids[swap_i])) {
-                swap_i = right;
+            if (left < n - 1u) {
+                uint32_t right = left + 1u;
+                if (wave_pair_less_priority(vals[right], ids[right], vals[swap_i], ids[swap_i])) {
+                    swap_i = right;
+                }
             }
             if (swap_i == root) break;
             float tv = vals[root];
@@ -321,15 +325,18 @@ static void wave_heapsort_desc(float *vals, uint32_t *ids, uint32_t n) {
 
         uint32_t root = 0u;
         for (;;) {
+            if (last == 0u || root > (last - 1u) / 2u) break;
             uint32_t left = 2u * root + 1u;
             if (left >= last) break;
             uint32_t swap_i = root;
             if (wave_pair_less_priority(vals[left], ids[left], vals[swap_i], ids[swap_i])) {
                 swap_i = left;
             }
-            uint32_t right = left + 1u;
-            if (right < last && wave_pair_less_priority(vals[right], ids[right], vals[swap_i], ids[swap_i])) {
-                swap_i = right;
+            if (left < last - 1u) {
+                uint32_t right = left + 1u;
+                if (wave_pair_less_priority(vals[right], ids[right], vals[swap_i], ids[swap_i])) {
+                    swap_i = right;
+                }
             }
             if (swap_i == root) break;
             float sv = vals[root];
@@ -352,7 +359,9 @@ int q4_wave_logits_to_probs(const float *logits,
                             float *out_probs,
                             float *work_vals,
                             uint32_t *work_ids) {
-    if (!logits || !out_probs || vocab == 0u) return Q4_WAVE_ERR_INVALID_ARG;
+    if (!logits || !out_probs || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
 
     memset(out_probs, 0, (size_t)vocab * sizeof(float));
 
@@ -489,7 +498,7 @@ int q4_wave_logits_to_probs(const float *logits,
  * ========================================================================= */
 
 int32_t q4_wave_sample_probs(const float *probs, uint32_t vocab, q4_xoshiro128ss_t *rng) {
-    if (!probs || vocab == 0u) return 0;
+    if (!probs || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) return 0;
     const double u = rng ? q4_xoshiro128ss_next_open01_f64(rng) : 0.0;
     double cum = 0.0;
     int32_t last_nz = -1;
@@ -537,7 +546,7 @@ static double wave_neg_log_open01(double u) {
 }
 
 int32_t q4_wave_coupled_gumbel_draw(const float *probs, uint32_t vocab, uint64_t slot_seed) {
-    if (!probs || vocab == 0u) return 0;
+    if (!probs || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) return 0;
     /* Exact Exponential-Race / Gumbel-Max identity:
      *   E_i = -log(u_i) ~ Exp(1), u_i in (0, 1) deterministic from (slot_seed, i).
      *   argmin_i (E_i / p_i) == argmax_i (log(p_i) + G_i), G_i ~ Gumbel(0, 1).
@@ -635,7 +644,7 @@ bool q4_wave_verify_slot_exact(uint32_t sample_mode,
                                uint64_t slot_seed,
                                q4_xoshiro128ss_t *rng,
                                int32_t *out_tok) {
-    if (!p_target_probs || vocab == 0u || !out_tok) return false;
+    if (!p_target_probs || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB || !out_tok) return false;
 
     if (sample_mode == (uint32_t)Q4_WAVE_SAMPLE_GREEDY) {
         const int32_t greedy = q4_wave_argmax_f32(p_target_probs, vocab);
@@ -772,7 +781,7 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
     }
 
     const uint32_t vocab = shm->sample_cfg.vocab_size;
-    if (vocab == 0u || vocab > scratch->vocab_cap ||
+    if (vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB || vocab > scratch->vocab_cap ||
         (vocab > 256u && (!scratch->work_vals || !scratch->work_ids)) ||
         shm->ctrl.anchor_token_id < 0 ||
         (uint32_t)shm->ctrl.anchor_token_id >= vocab) {
@@ -1812,7 +1821,7 @@ int q4_wave_verify_tree_exact(uint32_t sample_mode,
                               float *work_p_res,
                               q4_wave_tree_verify_out_t *out_res) {
     if (!parent || !tree_tokens || !target_probs || !out_res ||
-        k == 0u || k > Q4_SPEC_WAVE_MAX_K || vocab == 0u ||
+        k == 0u || k > Q4_SPEC_WAVE_MAX_K || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB ||
         sample_mode > (uint32_t)Q4_WAVE_SAMPLE_COUPLED_GUMBEL) {
         return Q4_WAVE_ERR_INVALID_ARG;
     }

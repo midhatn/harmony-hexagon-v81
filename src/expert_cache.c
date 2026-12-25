@@ -371,6 +371,7 @@ struct q4_expert_cache {
     uint32_t            d05_stg_count;      /* 0 when OFF (+0 B), 6 when attached */
     uint32_t            d05_stg_stride;     /* Minimum uniform staging slot capacity */
     _Atomic uint32_t    d05_active_slots;   /* <5 ns has_ahead==0 fast-path counter */
+    _Atomic uint32_t    d05_tasks_in_flight;/* #205 [C5-EC-1]: queued + running EC_TASK_UFS_TO_STG */
     q4_d05_mailbox_t   *d05_mb;             /* Uncached 48 KiB tail of Q4_RGN_EXP_SLOT_TABLE */
     q4_d05_predictor_t *d05_pred;           /* Host ErrorHistoryRing + K1/K4/K8 MLP */
     q4_d05_hot_gate_t   d05_hot_gate;       /* v2.0 (#1222 Anemll): hot-cache auto-disable hysteresis */
@@ -926,13 +927,25 @@ static void *ec_io_worker(void *arg) {
         if (task.kind == EC_TASK_UFS_TO_STG) {
             /* #963/#965/#1028: Single ABA-proof 64-bit CAS(pack(gen,PENDING) -> pack(gen,READING))
              * skips cancelled/reclaimed/superseded slots at 0 B UFS and prevents any gen ABA! */
-            if (task.slot_id >= ec->d05_stg_count) continue;
+            if (task.slot_id >= ec->d05_stg_count) {
+                if (atomic_fetch_sub_explicit(&ec->d05_tasks_in_flight, 1u, memory_order_acq_rel) == 1u) {
+                    pthread_mutex_lock(&ec->done_mu);
+                    pthread_cond_broadcast(&ec->done_cv);
+                    pthread_mutex_unlock(&ec->done_mu);
+                }
+                continue;
+            }
             ec_d05_stg_slot_t *stg = &ec->d05_stg[task.slot_id];
             uint64_t expected_sg = ec_stg_pack(task.stg_gen, EC_STG_PENDING);
             uint64_t reading_sg  = ec_stg_pack(task.stg_gen, EC_STG_READING);
             if (!atomic_compare_exchange_strong_explicit(
                     &stg->state_gen, &expected_sg, reading_sg,
                     memory_order_acq_rel, memory_order_acquire)) {
+                if (atomic_fetch_sub_explicit(&ec->d05_tasks_in_flight, 1u, memory_order_acq_rel) == 1u) {
+                    pthread_mutex_lock(&ec->done_mu);
+                    pthread_cond_broadcast(&ec->done_cv);
+                    pthread_mutex_unlock(&ec->done_mu);
+                }
                 continue; /* Already CANCELLED, RECLAIMED, or newer gen -> 0 B UFS, 0 syscalls! */
             }
             /* Whole-expert O_DIRECT pread (chunk=0; NO io_uring, NO SCHED_IDLE!) */
@@ -988,6 +1001,7 @@ static void *ec_io_worker(void *arg) {
                                       memory_order_release);
             }
             pthread_mutex_unlock(&ec->mu);
+            atomic_fetch_sub_explicit(&ec->d05_tasks_in_flight, 1u, memory_order_acq_rel);
             pthread_mutex_lock(&ec->done_mu);
             pthread_cond_broadcast(&ec->done_cv);
             pthread_mutex_unlock(&ec->done_mu);
@@ -1596,6 +1610,8 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     ec->pending_sh_cap = 1024u;
     ec->pending_sh_pub = (ec_deferred_slot_t *)calloc(ec->pending_sh_cap, sizeof(ec_deferred_slot_t));
     atomic_init(&ec->bg_flush_active, false);
+    atomic_init(&ec->d05_active_slots, 0u);
+    atomic_init(&ec->d05_tasks_in_flight, 0u);
     if (!ec->queue || !ec->deferred_slots || !ec->pending_sh_pub) { q4_ecache_destroy(ec); return NULL; }
 
     for (int t = 0; t < ec->num_threads; t++) {
@@ -6948,6 +6964,7 @@ uint32_t q4_ecache_d05_enqueue(q4_expert_cache_t *ec,
 
     if (n_tasks > 0u) {
         if (n_tasks > 1u) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
+        atomic_fetch_add_explicit(&ec->d05_tasks_in_flight, n_tasks, memory_order_acq_rel);
         if (ec_enqueue_prefetch_tasks(ec, tasks, n_tasks) != 0) {
             /* Rollback slots cleanly on OOM */
             pthread_mutex_lock(&ec->mu);
@@ -6963,6 +6980,10 @@ uint32_t q4_ecache_d05_enqueue(q4_expert_cache_t *ec,
                 }
             }
             pthread_mutex_unlock(&ec->mu);
+            atomic_fetch_sub_explicit(&ec->d05_tasks_in_flight, n_tasks, memory_order_acq_rel);
+            pthread_mutex_lock(&ec->done_mu);
+            pthread_cond_broadcast(&ec->done_cv);
+            pthread_mutex_unlock(&ec->done_mu);
             return 0u;
         }
         atomic_fetch_add_explicit(&ec->stat_d05_enqueued, (uint64_t)n_tasks, memory_order_relaxed);
@@ -7503,6 +7524,15 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
 
     /* 1. Drain all background prefetch, D0.5 staging, wave pins & GPU DMA-BUF refs first! */
     q4_ecache_d05_cancel_all(ec);
+    /* #205 [C5-EC-1]: Wait for every in-flight D0.5 worker slot and queued task to drain
+     * strictly before draining prefetch and unmapping DMA-BUF slabs (prevents DMA-BUF UAF
+     * SIGSEGV, d05_active_slots underflow, and TSan races during d05_stg teardown!). */
+    pthread_mutex_lock(&ec->done_mu);
+    while (atomic_load_explicit(&ec->d05_active_slots, memory_order_acquire) > 0u ||
+           atomic_load_explicit(&ec->d05_tasks_in_flight, memory_order_acquire) > 0u) {
+        pthread_cond_wait(&ec->done_cv, &ec->done_mu);
+    }
+    pthread_mutex_unlock(&ec->done_mu);
     q4_ecache_drain_prefetch(ec);
     q4_ecache_release_dma40_pins(ec);
     q4_ecache_detach_gpu(ec);

@@ -102,10 +102,11 @@ uint32_t q4_img_flux2k_v8_compute_trim_ntxt(uint32_t active_tok,
     if (min_ntxt == 0u) min_ntxt = 32u;
     if (max_ntxt < min_ntxt) max_ntxt = min_ntxt;
     if (active_tok == 0u) return min_ntxt;
-    uint32_t aligned = (active_tok + 31u) & ~31u;
-    if (aligned < min_ntxt) aligned = min_ntxt;
-    if (aligned > max_ntxt) aligned = max_ntxt;
-    return aligned;
+    /* #205 [PR192-2]: Align in uint64_t so large active_tok never wraps uint32_t! */
+    uint64_t aligned64 = ((uint64_t)active_tok + 31ULL) & ~31ULL;
+    if (aligned64 < (uint64_t)min_ntxt) aligned64 = (uint64_t)min_ntxt;
+    if (aligned64 > (uint64_t)max_ntxt) aligned64 = (uint64_t)max_ntxt;
+    return (uint32_t)aligned64;
 }
 
 int q4_img_flux2k_v8_plan_memory(uint32_t ram_total_mib,
@@ -244,8 +245,13 @@ int q4_img_flux2k_v8_trim_prompt_embeds(float *dst,
         return Q4_ERR_INVALID_ARG;
     }
     if (active_tok > full_n_txt) return Q4_ERR_INVALID_ARG;
+    /* #205 [PR192-2]: Reject 32-bit alignment wrap or trimmed < active_tok before memmove! */
+    const uint64_t aligned64 = (active_tok > 0u) ? (((uint64_t)active_tok + 31ULL) & ~31ULL) : 32ULL;
+    if (aligned64 > (uint64_t)UINT32_MAX || aligned64 < (uint64_t)active_tok) {
+        return Q4_ERR_INVALID_ARG;
+    }
     const uint32_t trimmed = q4_img_flux2k_v8_compute_trim_ntxt(active_tok, 32u, full_n_txt);
-    if (trimmed > dst_cap_tokens) return Q4_ERR_INVALID_ARG;
+    if (trimmed < active_tok || trimmed > dst_cap_tokens) return Q4_ERR_INVALID_ARG;
 
     /* Overflow-safe byte size check */
     const uint64_t row_bytes64 = (uint64_t)embed_dim * (uint64_t)sizeof(float);

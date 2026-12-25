@@ -777,7 +777,7 @@ static void fuzz_http_sse_framing(const uint8_t *data, size_t size) {
         sc.req_seq = 1ULL;
         sc.created = 1765065600L;
         sc.model   = "fuzz-model";
-        sc.backend = "cpu-ref";
+        snprintf(sc.backend, sizeof(sc.backend), "cpu-ref");
         snprintf(sc.id, sizeof(sc.id), "chatcmpl-fuzz");
         sc.anth_open_block_idx = -1;
 

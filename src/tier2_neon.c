@@ -276,8 +276,38 @@ static inline bool t2_is_fast_legacy(uint16_t qt, uint8_t layout, uint32_t K) {
 #endif
 }
 
+static inline bool t2_is_fitq_qtype(uint16_t qt) {
+    return (qt >= Q4_QT_HVX_FITQ_T2 && qt <= Q4_QT_HVX_FITQ_T4) ||
+           (q4_qtype_is_fitq2_any(qt) != 0u);
+}
+
 bool q4_tier2_supports_expert(const q4_expert_desc_t *ed, uint32_t inter_dim) {
     if (!ed || inter_dim == 0u || inter_dim > Q4_T2_MAX_INTER) return false;
+    /* #205 [P0-LIVE-TIER2]: CPU Tier-2 does NOT implement FITQ 1.0 (FTQ1) or
+     * FITQ 2.0 (FTQ2) per-matrix Hadamard rotations (rot_in/rot_out, in_signs/out_signs),
+     * and t2_fwht_apply() only supports block_size in {32, 64, 128} (not 512/16/etc.).
+     * Return false so Tier-2 hits cleanly promote via EC_TASK_T2_TO_T1 to bit-exact
+     * HVX DSP execution instead of slow unrotated scalar dequant corruption! */
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32 ||
+        ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 ||
+        ed->layout_mode == Q4_LAYOUT_HMX_CROTON ||
+        ed->layout_mode == Q4_LAYOUT_HVX_SWIZZLED ||
+        t2_is_fitq_qtype(ed->gate_qtype) ||
+        t2_is_fitq_qtype(ed->up_qtype) ||
+        t2_is_fitq_qtype(ed->down_qtype)) {
+        return false;
+    }
+    if (ed->fwht_block_size != 0u &&
+        ed->fwht_block_size != 32u &&
+        ed->fwht_block_size != 64u &&
+        ed->fwht_block_size != 128u) {
+        return false;
+    }
+    if ((ed->flags & Q4_EFLAG_FWHT_DOWN) != 0u &&
+        ed->fwht_block_size != 0u &&
+        (inter_dim % ed->fwht_block_size) != 0u) {
+        return false;
+    }
     if (t2_is_native_mat(ed->gate_qtype, ed->layout_mode, Q4_T2_DIM) &&
         t2_is_native_mat(ed->up_qtype,   ed->layout_mode, Q4_T2_DIM) &&
         t2_is_native_mat(ed->down_qtype, ed->layout_mode, inter_dim)) {
@@ -2960,6 +2990,12 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
         return -1;
     }
     if (!jobs || n_jobs == 0u) return 0;
+    for (uint32_t ji = 0u; ji < n_jobs; ji++) {
+        if (jobs[ji].desc && jobs[ji].weights_ptr &&
+            !q4_tier2_supports_expert(jobs[ji].desc, eng->inter_dim)) {
+            return -1;
+        }
+    }
 #if defined(__ANDROID__)
     t2_adpf_maybe_init(eng);
 #endif

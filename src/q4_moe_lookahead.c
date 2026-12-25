@@ -1450,7 +1450,8 @@ static void ml_wave_finish_preadv_op(q4_ml_streamer_t *st,
     pthread_mutex_unlock(&wave->wait_mu);
 }
 
-/* Optional #152 anti-Belady tracking: admit speculative slot cleanly (never evict PINNED/HOT) */
+/* Optional #152 anti-Belady tracking: admit speculative slot cleanly (never evict PINNED/HOT
+ * and never perform destructive partial Tier-0/Tier-1 evictions if admission cannot succeed!). */
 static void ml_vmem_admit_speculative_locked(q4_ml_streamer_t *st, ml_stg_slot_t *s) {
     if (!st->vmem_policy || s->vmem_tracked) return;
     q4_vmem_policy_t *vp = st->vmem_policy;
@@ -1460,23 +1461,63 @@ static void ml_vmem_admit_speculative_locked(q4_ml_streamer_t *st, ml_stg_slot_t
          * so expiring this staging slot can NEVER remove an existing hot/demanded entry! */
         return;
     }
-    /* Only evict non-hot speculative/cyclic Tier-0/Tier-1 victims if VMEM policy is full;
-     * NEVER evict Tier-2 Hot (Arabic/Code core), Tier-3 Small, Tier-4 Huge, or PINNED! */
-    if (vp->capacity_bytes > 0ULL && vp->mapped_bytes + (uint64_t)s->byte_len > vp->capacity_bytes) {
+    const uint64_t need_sz = (uint64_t)s->byte_len;
+    if (need_sz == 0ULL) return;
+    if (vp->capacity_bytes > 0ULL && need_sz > vp->capacity_bytes) {
+        return;
+    }
+
+    const bool need_slot = (vp->free_head == Q4_VMEM_IDX_NONE);
+    uint64_t need_bytes = 0ULL;
+    if (vp->capacity_bytes > 0ULL) {
+        const uint64_t limit = vp->capacity_bytes - need_sz;
+        if (vp->mapped_bytes > limit) {
+            need_bytes = vp->mapped_bytes - limit;
+        }
+    }
+
+    /* #205 [PR196-2]: Read-only feasibility pre-check over ONLY Tier-0 (Cyclic MRU) and
+     * Tier-1 (Young Medium LRU) BEFORE evicting ANY live entry! Prevents destructive partial
+     * Tier-1 eviction when protected Tier-2/3/4/PINNED slabs consume the remaining capacity. */
+    if (need_bytes > 0ULL || need_slot) {
+        uint64_t reclaim_bytes = 0ULL;
+        uint32_t reclaim_cnt   = 0u;
+        for (uint16_t cur = vp->tiers[Q4_VMEM_TIER_CYCLIC_MRU].head;
+             cur != Q4_VMEM_IDX_NONE && reclaim_cnt < Q4_VMEM_MAX_ENTRIES;
+             cur = vp->entries[cur].next) {
+            reclaim_bytes += vp->entries[cur].size_bytes;
+            reclaim_cnt++;
+            if (reclaim_bytes >= need_bytes && (!need_slot || reclaim_cnt >= 1u)) break;
+        }
+        if (reclaim_bytes < need_bytes || (need_slot && reclaim_cnt == 0u)) {
+            for (uint16_t cur = vp->tiers[Q4_VMEM_TIER_YOUNG_MEDIUM_LRU].tail;
+                 cur != Q4_VMEM_IDX_NONE && reclaim_cnt < Q4_VMEM_MAX_ENTRIES;
+                 cur = vp->entries[cur].prev) {
+                reclaim_bytes += vp->entries[cur].size_bytes;
+                reclaim_cnt++;
+                if (reclaim_bytes >= need_bytes && (!need_slot || reclaim_cnt >= 1u)) break;
+            }
+        }
+        if (reclaim_bytes < need_bytes || (need_slot && reclaim_cnt == 0u)) {
+            return; /* Cannot fit without touching Tier-2+ Hot/Protected/Pinned -> 0 evictions! */
+        }
+
         q4_vmem_tier_t vtier = Q4_VMEM_TIER_DETACHED;
         uint64_t vkey = 0ULL;
         uint64_t vsz  = 0ULL;
-        while (vp->mapped_bytes + (uint64_t)s->byte_len > vp->capacity_bytes &&
+        while (((vp->capacity_bytes > 0ULL && vp->mapped_bytes > vp->capacity_bytes - need_sz) ||
+                vp->free_head == Q4_VMEM_IDX_NONE) &&
                q4_vmem_policy_peek_victim(vp, &vkey, &vsz, &vtier)) {
             if (vtier != Q4_VMEM_TIER_CYCLIC_MRU && vtier != Q4_VMEM_TIER_YOUNG_MEDIUM_LRU) {
-                /* Stop: never let an unused speculative prefetch evict hot/protected core experts! */
+                /* Defensive guardrail: never evict hot/protected core experts! */
                 return;
             }
             (void)q4_vmem_policy_evict_one(vp, NULL, NULL, NULL);
         }
     }
-    if (vp->capacity_bytes == 0ULL || vp->mapped_bytes + (uint64_t)s->byte_len <= vp->capacity_bytes) {
-        if (q4_vmem_policy_insert(vp, key, (uint64_t)s->byte_len, 0u)) {
+    if ((vp->capacity_bytes == 0ULL || vp->mapped_bytes <= vp->capacity_bytes - need_sz) &&
+        vp->free_head != Q4_VMEM_IDX_NONE) {
+        if (q4_vmem_policy_insert(vp, key, need_sz, 0u)) {
             s->vmem_tracked = true;
             s->vmem_key     = key;
             atomic_fetch_add_explicit(&st->stat_vmem_spec_admits, 1ULL, memory_order_relaxed);
@@ -1495,8 +1536,11 @@ static void ml_vmem_discard_speculative_locked(q4_ml_streamer_t *st, ml_stg_slot
 
 static void ml_vmem_promote_demanded_locked(q4_ml_streamer_t *st, ml_stg_slot_t *s) {
     if (!st->vmem_policy || !s->vmem_tracked) return;
-    (void)q4_vmem_policy_touch(st->vmem_policy, s->vmem_key);
-    atomic_fetch_add_explicit(&st->stat_vmem_spec_promotions, 1ULL, memory_order_relaxed);
+    /* #205 [PR196-2]: Remove private 0x4D4C staging key upon promotion so the 256-entry
+     * VMEM policy table and mapped_bytes never leak permanently across turns! */
+    if (q4_vmem_policy_remove(st->vmem_policy, s->vmem_key)) {
+        atomic_fetch_add_explicit(&st->stat_vmem_spec_promotions, 1ULL, memory_order_relaxed);
+    }
     s->vmem_tracked = false;
     s->vmem_key     = 0ULL;
 }
@@ -1843,8 +1887,33 @@ q4_ml_streamer_t *q4_ml_streamer_create(const q4_ml_streamer_cfg_t *cfg) {
         return NULL;
     }
     if (n_stg > 0u && stride > 0u) {
+        bool has_ext_buf = false;
+        if (cfg->ext_staging_ptrs) {
+            for (uint32_t i = 0u; i < n_stg; i++) {
+                if (cfg->ext_staging_ptrs[i]) {
+                    has_ext_buf = true;
+                    break;
+                }
+            }
+        }
         if (st->o_direct) {
-            stride = (stride + (Q4_ML_ODIRECT_ALIGN - 1u)) & ~(Q4_ML_ODIRECT_ALIGN - 1u);
+            if (has_ext_buf) {
+                /* #205 [PR196-1]: Never round staging_slot_bytes up past caller-owned ext_staging_ptrs! */
+                if ((stride & (Q4_ML_ODIRECT_ALIGN - 1u)) != 0u) {
+                    q4_ml_streamer_destroy(st);
+                    return NULL;
+                }
+            } else {
+                if (stride > UINT32_MAX - (Q4_ML_ODIRECT_ALIGN - 1u)) {
+                    q4_ml_streamer_destroy(st);
+                    return NULL;
+                }
+                stride = (stride + (Q4_ML_ODIRECT_ALIGN - 1u)) & ~(Q4_ML_ODIRECT_ALIGN - 1u);
+                if (stride > Q4_8GB_MAX_RUN_BYTES_CAP) {
+                    q4_ml_streamer_destroy(st);
+                    return NULL;
+                }
+            }
         }
         size_t palign = q4_page_align_bytes();
         if (palign < Q4_ML_ODIRECT_ALIGN) palign = Q4_ML_ODIRECT_ALIGN;

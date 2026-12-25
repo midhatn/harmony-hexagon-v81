@@ -181,8 +181,8 @@ int q4_img_cv2_plan_vtcm(q4_img_cv2_vtcm_layout_t *L,
 int q4_img_cv2_select_plan(q4_img_cv2_vtcm_layout_t *L,
                            uintptr_t base_va, size_t budget_bytes,
                            uint32_t fmt, uint32_t M, uint32_t K, uint32_t hdr_k_tile) {
-    if (!L || M == 0u || K == 0u) return 0;
-    const uint32_t m64_tiles = (M + 63u) >> 6;
+    if (!L || M == 0u || K == 0u || M > (UINT32_MAX - 63u)) return 0;
+    const uint32_t m64_tiles = (uint32_t)(((uint64_t)M + 63ULL) >> 6);
     static const uint32_t nm_cands[14] = {
         48u, 36u, 32u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 3u, 2u, 1u
     };
@@ -271,10 +271,23 @@ static int cv2_gemm_ref_c(const q4_hmx_cv2_hdr_t *h, const uint8_t *blob,
     const int use_fwht = ((h->flags & Q4_HMX_CV2_FLAG_FWHT64) != 0u) ? 1 : 0;
     const float inv_sh = cv2_exp2_neg_bias(h->scale_exp_bias);
 
-    float *x_rot = (float *)cv2_alloc_aligned(128u, (size_t)K * sizeof(float));
-    float *w_row = (float *)cv2_alloc_aligned(128u, (size_t)K * sizeof(float));
+    /* #205 [PR192-1]: Overflow-checked ILP32 byte counts before allocation or indexing. */
+    size_t k_bytes = 0u, x_bytes = 0u, y_bytes = 0u, svd_z_bytes = 0u;
+    if (!q4_img_f32_bytes(1u, (size_t)K, &k_bytes) ||
+        !q4_img_f32_bytes((size_t)M, (size_t)K, &x_bytes) ||
+        !q4_img_f32_bytes((size_t)M, (size_t)y_stride, &y_bytes)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (h->svd_rank > 0u && !q4_img_f32_bytes((size_t)M, (size_t)h->svd_rank, &svd_z_bytes)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    (void)x_bytes;
+    (void)y_bytes;
+
+    float *x_rot = (float *)cv2_alloc_aligned(128u, k_bytes);
+    float *w_row = (float *)cv2_alloc_aligned(128u, k_bytes);
     float *svd_z = (h->svd_rank > 0u)
-                 ? (float *)cv2_alloc_aligned(128u, (size_t)M * h->svd_rank * sizeof(float))
+                 ? (float *)cv2_alloc_aligned(128u, svd_z_bytes)
                  : NULL;
     if (!x_rot || !w_row || (h->svd_rank > 0u && !svd_z)) {
         free(svd_z); free(w_row); free(x_rot);
@@ -968,7 +981,15 @@ static int cv2_apply_svd_branch(const q4_hmx_cv2_hdr_t *h, const uint8_t *blob_d
     const uint32_t r = h->svd_rank;
     const uint32_t N = h->n_rows;
     const uint32_t K = h->k_cols;
-    float *Z = (float *)cv2_alloc_aligned(128u, (size_t)M * r * sizeof(float));
+    size_t z_bytes = 0u, x_bytes = 0u, y_bytes = 0u;
+    if (!q4_img_f32_bytes((size_t)M, (size_t)r, &z_bytes) ||
+        !q4_img_f32_bytes((size_t)M, (size_t)K, &x_bytes) ||
+        !q4_img_f32_bytes((size_t)M, (size_t)y_stride, &y_bytes)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    (void)x_bytes;
+    (void)y_bytes;
+    float *Z = (float *)cv2_alloc_aligned(128u, z_bytes);
     if (!Z) return Q4_ERR_INTERNAL;
 
     const uint16_t *b_ptr = (const uint16_t *)(blob_ddr + h->svd_b_off);
@@ -1075,6 +1096,22 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
     const uint32_t y_stride = (p->y_stride != 0u) ? p->y_stride : N;
     if (y_stride < N) { free(hdr); return Q4_ERR_INVALID_ARG; }
 
+    /* #205 [PR192-1]: Explicit M ceiling + ILP32 size_t overflow checks for X, Y, and SVD Z
+     * before any allocation or tiled M loop (eliminates 32-bit size_t wrap & m_base wrap). */
+    {
+        size_t x_chk = 0u, y_chk = 0u, z_chk = 0u;
+        if (M > (UINT32_MAX - (Q4_IMG_GEMM_MAX_M_SLOTS * 64u)) ||
+            !q4_img_f32_bytes((size_t)M, (size_t)hdr->k_cols, &x_chk) ||
+            !q4_img_f32_bytes((size_t)M, (size_t)y_stride, &y_chk) ||
+            (hdr->svd_rank > 0u && !q4_img_f32_bytes((size_t)M, (size_t)hdr->svd_rank, &z_chk))) {
+            free(hdr);
+            return Q4_ERR_INVALID_ARG;
+        }
+        (void)x_chk;
+        (void)y_chk;
+        (void)z_chk;
+    }
+
     const float *X        = (const float *)(uintptr_t)p->x_va;
     float       *Y        = (float       *)(uintptr_t)p->y_va;
     const float *bias_ddr = (p->bias_ddr_va64 != 0ULL)
@@ -1171,9 +1208,10 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
     uint32_t       total_dmas  = 0u;
     int            rc          = Q4_OK;
 
-    for (uint32_t m_base = 0u; m_base < M && rc == Q4_OK; m_base += nm64_max * 64u) {
+    const uint32_t m_step = nm64_max * 64u;
+    for (uint32_t m_base = 0u; m_base < M && rc == Q4_OK; ) {
         uint32_t rem_m = M - m_base;
-        uint32_t n_m64 = (rem_m + 63u) >> 6;
+        uint32_t n_m64 = (uint32_t)(((uint64_t)rem_m + 63ULL) >> 6);
         if (n_m64 > nm64_max) n_m64 = nm64_max;
         uint32_t mb[Q4_IMG_GEMM_MAX_M_SLOTS];
         for (uint32_t mi = 0u; mi < n_m64; mi++) {
@@ -1287,6 +1325,8 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
             total_dmas += pipe->dma_transfers;
             if (pipe->hmx_err != Q4_OK) rc = pipe->hmx_err;
         }
+        if (M - m_base <= m_step) break;
+        m_base += m_step;
     }
 
     /* Optional fused SVDQuant low-rank residual add: Y += epi_mul * ((X @ B^T) @ A^T) */
@@ -1295,24 +1335,35 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
             rc = cv2_apply_svd_branch(hdr, (const uint8_t *)(uintptr_t)p->blob_va64,
                                       X, Y, M, y_stride, epi_mul);
         } else {
-            const uint32_t a_b = (uint32_t)((uint64_t)N * hdr->svd_rank * 2ULL);
-            const uint32_t b_b = (uint32_t)((uint64_t)hdr->svd_rank * K * 2ULL);
-            uint8_t *svd_tmp = (uint8_t *)cv2_alloc_aligned(128u, (size_t)a_b + (size_t)b_b + 128u);
-            if (!svd_tmp) {
-                rc = Q4_ERR_INTERNAL;
+            size_t a_el = 0u, b_el = 0u, a_sz = 0u, b_sz = 0u, a_al = 0u, svd_tot = 0u;
+            if (!q4_img_mul_size((size_t)N, (size_t)hdr->svd_rank, &a_el) ||
+                !q4_img_mul_size(a_el, 2u, &a_sz) ||
+                !q4_img_mul_size((size_t)hdr->svd_rank, (size_t)K, &b_el) ||
+                !q4_img_mul_size(b_el, 2u, &b_sz) ||
+                !q4_img_align_size(a_sz, 128u, &a_al) ||
+                !q4_img_add_size(a_al, b_sz, &svd_tot) ||
+                a_sz > UINT32_MAX || b_sz > UINT32_MAX || a_al > UINT32_MAX) {
+                rc = Q4_ERR_INVALID_ARG;
             } else {
-                q4_hmx_cv2_hdr_t h_svd = *hdr;
-                h_svd.svd_a_off = 0u;
-                h_svd.svd_b_off = (a_b + 127u) & ~127u;
-                rc = cv2_stage_sidecar_va40(sess, p->blob_va64 + hdr->svd_a_off, svd_tmp, a_b);
-                if (rc == Q4_OK) {
-                    rc = cv2_stage_sidecar_va40(sess, p->blob_va64 + hdr->svd_b_off,
-                                                svd_tmp + h_svd.svd_b_off, b_b);
+                const uint32_t a_b = (uint32_t)a_sz;
+                const uint32_t b_b = (uint32_t)b_sz;
+                uint8_t *svd_tmp = (uint8_t *)cv2_alloc_aligned(128u, svd_tot);
+                if (!svd_tmp) {
+                    rc = Q4_ERR_INTERNAL;
+                } else {
+                    q4_hmx_cv2_hdr_t h_svd = *hdr;
+                    h_svd.svd_a_off = 0u;
+                    h_svd.svd_b_off = (uint32_t)a_al;
+                    rc = cv2_stage_sidecar_va40(sess, p->blob_va64 + hdr->svd_a_off, svd_tmp, a_b);
+                    if (rc == Q4_OK) {
+                        rc = cv2_stage_sidecar_va40(sess, p->blob_va64 + hdr->svd_b_off,
+                                                    svd_tmp + h_svd.svd_b_off, b_b);
+                    }
+                    if (rc == Q4_OK) {
+                        rc = cv2_apply_svd_branch(&h_svd, svd_tmp, X, Y, M, y_stride, epi_mul);
+                    }
+                    free(svd_tmp);
                 }
-                if (rc == Q4_OK) {
-                    rc = cv2_apply_svd_branch(&h_svd, svd_tmp, X, Y, M, y_stride, epi_mul);
-                }
-                free(svd_tmp);
             }
         }
     }
