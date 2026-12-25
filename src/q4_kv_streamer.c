@@ -166,8 +166,10 @@ int32_t q4_kv_streamer_prefetch_target_for_gdn(uint32_t trunk_layer) {
 static int kvs_ensure_fd_locked(q4_kv_streamer_t *ks) {
     if (ks->fd >= 0) return 0;
     if (!ks->backing_path[0]) {
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !tmp[0]) tmp = "/tmp";
         snprintf(ks->backing_path, sizeof(ks->backing_path),
-                 "/tmp/q4_kv_stream_%d_%p.bin", (int)getpid(), (void *)ks);
+                 "%s/q4_kv_stream_%d_%p.bin", tmp, (int)getpid(), (void *)ks);
         ks->owns_backing_file = true;
     }
 #if O_DIRECT != 0

@@ -85,8 +85,12 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
 
 static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     if (!env || !js) return NULL;
+    if ((*env)->ExceptionCheck(env)) return NULL;
     const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
-    if (!utf) return NULL;
+    if (!utf) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
     char *copy = (utf[0] != '\0') ? strdup(utf) : NULL;
     (*env)->ReleaseStringUTFChars(env, js, utf);
     return copy;
@@ -142,9 +146,14 @@ static char *prepare_sibling_prefix_cache_dir(const char *model_path) {
     return dir;
 }
 
+static pthread_mutex_t g_dsp_env_mu = PTHREAD_MUTEX_INITIALIZER;
+static char            g_dsp_env_applied[768] = {0};
+
 static void configure_dsp_library_paths(const char *dsp_lib_dir) {
     /* Prepend semicolon-delimited dspLibDir to ADSP_LIBRARY_PATH & CDSP_LIBRARY_PATH.
-     * NEVER touch LD_LIBRARY_PATH on Android 16! */
+     * NEVER touch LD_LIBRARY_PATH on Android 16!
+     * Serialized via g_dsp_env_mu and idempotent so concurrent getenv() readers do not
+     * race repeated environ reallocations once the desired path is already installed. */
     const char *sys_paths = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
     char buf[1024];
     if (dsp_lib_dir && dsp_lib_dir[0]) {
@@ -152,8 +161,22 @@ static void configure_dsp_library_paths(const char *dsp_lib_dir) {
     } else {
         snprintf(buf, sizeof(buf), "%s", sys_paths);
     }
-    (void)setenv("ADSP_LIBRARY_PATH", buf, 1);
-    (void)setenv("CDSP_LIBRARY_PATH", buf, 1);
+    pthread_mutex_lock(&g_dsp_env_mu);
+    const char *cur_adsp = getenv("ADSP_LIBRARY_PATH");
+    const char *cur_cdsp = getenv("CDSP_LIBRARY_PATH");
+    const bool already_same = (g_dsp_env_applied[0] != '\0' && strcmp(g_dsp_env_applied, buf) == 0 &&
+                               cur_adsp && strcmp(cur_adsp, buf) == 0 &&
+                               cur_cdsp && strcmp(cur_cdsp, buf) == 0);
+    if (!already_same) {
+        /* Never overwrite an explicit non-empty app dsp_lib_dir with a bare system fallback */
+        const bool downgrade_to_empty = ((!dsp_lib_dir || !dsp_lib_dir[0]) && g_dsp_env_applied[0] != '\0');
+        if (!downgrade_to_empty) {
+            (void)setenv("ADSP_LIBRARY_PATH", buf, 1);
+            (void)setenv("CDSP_LIBRARY_PATH", buf, 1);
+            snprintf(g_dsp_env_applied, sizeof(g_dsp_env_applied), "%s", buf);
+        }
+    }
+    pthread_mutex_unlock(&g_dsp_env_mu);
 }
 
 /* ---- Global native runtime state guarded by short-held g_jni_mu ---- */
@@ -174,6 +197,7 @@ static _Atomic int32_t     g_srv_tid      = 0;
 static harmony_owned_cfg_t g_owned_cfg;
 static q4_engine_config_t  g_saved_ecfg;
 static bool                g_has_saved_ecfg = false;
+static bool                g_lm_head_w2_auto_discovered = false;
 static char                g_error_msg[256];
 
 static void set_error_locked(const char *msg) {
@@ -226,6 +250,7 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     g_adpf           = NULL;
     g_has_thread     = false;
     g_has_saved_ecfg = false;
+    g_lm_head_w2_auto_discovered = false;
     memset(&g_owned_cfg, 0, sizeof(g_owned_cfg));
     memset(&g_saved_ecfg, 0, sizeof(g_saved_ecfg));
     atomic_store_explicit(&g_suspended, false, memory_order_release);
@@ -303,14 +328,18 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
     /* #1701 GAP-A03: Wire W2_LMHEAD (.q4sc) via Q4_LM_HEAD_W2_PATH env or trunk-matched sibling auto-discovery */
+    bool lm_head_w2_auto_discovered = false;
     {
         char w2_path_buf[1024];
         const char *w2_env = getenv("Q4_LM_HEAD_W2_PATH");
         const char *w2_en  = getenv("Q4_LM_HEAD_W2");
         if (q4_resolve_sibling_lm_head_w2_path(ocfg.model_path, w2_env, w2_en,
                                                w2_path_buf, sizeof(w2_path_buf))) {
-            ocfg.lm_head_w2_path = strdup(w2_path_buf);
-            LOGI("W2_LMHEAD sidecar enabled: %s", ocfg.lm_head_w2_path ? ocfg.lm_head_w2_path : "(oom)");
+            ocfg.lm_head_w2_path       = strdup(w2_path_buf);
+            lm_head_w2_auto_discovered = !(w2_env && w2_env[0]);
+            LOGI("W2_LMHEAD sidecar enabled (%s): %s",
+                 lm_head_w2_auto_discovered ? "sibling" : "env",
+                 ocfg.lm_head_w2_path ? ocfg.lm_head_w2_path : "(oom)");
         } else {
             LOGI("W2_LMHEAD sidecar absent/disabled (Q4_LM_HEAD_W2_PATH=%s, Q4_LM_HEAD_W2=%s)",
                  (w2_env && w2_env[0]) ? w2_env : "unset",
@@ -360,14 +389,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     {
         char *spill_path = build_sibling_kv_spill_path(ocfg.model_path);
         if (spill_path) {
-            /* Always clear any stale orphan spill file left by a prior SIGKILL/lmkd crash */
+            /* Always clear any stale orphan spill file left by a prior SIGKILL/lmkd crash,
+             * and ALWAYS bind kv_spill_file (file creation is strictly lazy with unlink_on_open=true)
+             * because 8 GB/12 GB RAM tiers lower kv_resident_toks to 4096/8192 below 16384 and
+             * elastic KV reclaim needs a writable app-private path (Android has no /tmp!). */
             (void)unlink(spill_path);
-            if (ecfg.max_context > ecfg.kv_resident_toks) {
-                ocfg.kv_spill_path = spill_path;
-                ecfg.kv_spill_file = ocfg.kv_spill_path;
-            } else {
-                free(spill_path);
-            }
+            ocfg.kv_spill_path = spill_path;
+            ecfg.kv_spill_file = ocfg.kv_spill_path;
         }
     }
     ecfg.ram_budget_mb     = (ramBudgetMb > 0) ? (uint32_t)ramBudgetMb : 0u;
@@ -483,6 +511,16 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
          ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
     q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng && ecfg.lm_head_w2_path && lm_head_w2_auto_discovered) {
+        const char *w2_err = q4_engine_last_open_error();
+        LOGW("W2_LMHEAD: auto-discovered sidecar refused (%s); retrying cleanly without W2_LMHEAD",
+             (w2_err && w2_err[0]) ? w2_err : "unknown");
+        free(ocfg.lm_head_w2_path);
+        ocfg.lm_head_w2_path       = NULL;
+        ecfg.lm_head_w2_path       = NULL;
+        lm_head_w2_auto_discovered = false;
+        eng = q4_engine_open(&ecfg);
+    }
     if (!eng && ecfg.dfly2_path && dfly2_auto_discovered) {
         LOGW("EG-B5: auto-discovered Q4DY DFly2 refused (missing DSP cap or VA); retrying cleanly without DFly2");
         free(ocfg.dfly2_path);
@@ -498,9 +536,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         eng = q4_engine_open(&ecfg);
     }
     if (!eng) {
-        LOGE("nativeStartServer: q4_engine_open failed for model");
+        const char *open_err = q4_engine_last_open_error();
+        const char *err_detail = (open_err && open_err[0])
+            ? open_err
+            : "Failed to initialize Harmony engine (check model files and memory)";
+        LOGE("nativeStartServer: q4_engine_open failed for model: %s", err_detail);
         pthread_mutex_lock(&g_jni_mu);
-        set_error_locked("Failed to initialize Harmony engine (check model files and memory)");
+        set_error_locked(err_detail);
         g_starting = false;
         pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
@@ -587,6 +629,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         return -5;
     }
 
+    /* Snapshot telemetry fields BEFORE releasing g_jni_mu / g_starting so a racing
+     * nativeStopServer() cannot free srv/eng before LOGI reads them. */
+    char backend_snap[64];
+    snprintf(backend_snap, sizeof(backend_snap), "%s", (hw && hw->backend[0]) ? hw->backend : "cpu-ref");
+    const unsigned port_snap = (unsigned)q4_http_port(srv);
+    const int has_adpf_snap  = adpf ? 1 : 0;
+
     pthread_mutex_lock(&g_jni_mu);
     g_eng            = eng;
     g_srv            = srv;
@@ -596,6 +645,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     g_owned_cfg      = ocfg;
     g_saved_ecfg     = ecfg;
     g_has_saved_ecfg = true;
+    g_lm_head_w2_auto_discovered = lm_head_w2_auto_discovered;
     g_starting       = false;
     set_error_locked("");
     atomic_store_explicit(&g_suspended, false, memory_order_release);
@@ -604,12 +654,12 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     pthread_mutex_unlock(&g_jni_mu);
 
     LOGI("Harmony server ready: backend=%s port=%u i8mm=%d cdsprpc=%d gpu=%d adpf=%d",
-         hw ? hw->backend : "cpu-ref",
-         (unsigned)q4_http_port(srv),
+         backend_snap,
+         port_snap,
          q4_arm64_has_i8mm() ? 1 : 0,
          q4_fastrpc_dl_available() ? 1 : 0,
          has_gpu ? 1 : 0,
-         adpf ? 1 : 0);
+         has_adpf_snap);
     return 0;
 }
 
@@ -897,6 +947,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     }
     q4_http_server_t  *srv     = g_srv;
     q4_engine_config_t ecfg    = g_saved_ecfg;
+    bool               w2_auto = g_lm_head_w2_auto_discovered;
     char              *dsp_dir = g_owned_cfg.dsp_lib_dir ? strdup(g_owned_cfg.dsp_lib_dir) : NULL;
     if (g_owned_cfg.profile_path && g_owned_cfg.profile_path[0] &&
         access(g_owned_cfg.profile_path, R_OK) == 0) {
@@ -911,19 +962,32 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
 
     /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
     ecfg.fast_resume_async_t2 = true;
+    bool w2_dropped = false;
     q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (!eng && ecfg.lm_head_w2_path && w2_auto) {
+        const char *w2_err = q4_engine_last_open_error();
+        LOGW("nativeResumeEngine: auto-discovered W2_LMHEAD refused (%s); retrying without W2_LMHEAD",
+             (w2_err && w2_err[0]) ? w2_err : "unknown");
+        ecfg.lm_head_w2_path = NULL;
+        w2_dropped = true;
+        eng = q4_engine_open(&ecfg);
+    }
     if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
         ecfg.moe_top_k = 0u;
         eng = q4_engine_open(&ecfg);
     }
     if (!eng) {
+        const char *open_err = q4_engine_last_open_error();
+        const char *err_detail = (open_err && open_err[0])
+            ? open_err
+            : "Failed to reopen Harmony engine on resume";
         free(state_path);
         pthread_mutex_lock(&g_jni_mu);
-        set_error_locked("Failed to reopen Harmony engine on resume");
+        set_error_locked(err_detail);
         g_transitioning = false;
         pthread_cond_broadcast(&g_trans_cv);
         pthread_mutex_unlock(&g_jni_mu);
-        LOGE("nativeResumeEngine: q4_engine_open failed");
+        LOGE("nativeResumeEngine: q4_engine_open failed: %s", err_detail);
         return -3;
     }
 
@@ -964,9 +1028,19 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     (void)q4_http_rebind_engine(srv, eng);
     (void)q4_http_set_suspended(srv, false, 0u);
 
+    /* Snapshot epoch/kv_pos BEFORE clearing g_transitioning & unlocking g_jni_mu */
+    const unsigned long long epoch_snap = (unsigned long long)q4_engine_get_owner_epoch(eng);
+    const unsigned seq_snap             = (unsigned)q4_engine_kv_pos(eng);
+
     pthread_mutex_lock(&g_jni_mu);
     g_eng  = eng;
     g_adpf = adpf;
+    if (w2_dropped) {
+        free(g_owned_cfg.lm_head_w2_path);
+        g_owned_cfg.lm_head_w2_path   = NULL;
+        g_saved_ecfg.lm_head_w2_path  = NULL;
+        g_lm_head_w2_auto_discovered  = false;
+    }
     atomic_store_explicit(&g_suspended, false, memory_order_release);
     g_transitioning = false;
     set_error_locked("");
@@ -975,8 +1049,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
 
     const uint64_t resume_ms = (q4_now_ns() - t0) / 1000000ULL;
     LOGI("nativeResumeEngine OK (rc=%d, epoch=%llu, seq=%u, resume=%llu ms)",
-         ret_code, (unsigned long long)q4_engine_get_owner_epoch(eng),
-         q4_engine_kv_pos(eng), (unsigned long long)resume_ms);
+         ret_code, epoch_snap, seq_snap, (unsigned long long)resume_ms);
     return ret_code;
 }
 

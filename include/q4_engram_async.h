@@ -77,7 +77,7 @@ struct q4_rng;
 
 #define Q4_HETERO_PIPE_DEFAULT_CAP       64u
 #define Q4_HETERO_PIPE_MAX_CAP           256u
-#define Q4_HETERO_PIPE_TEXT_BUF          128u
+#define Q4_HETERO_PIPE_TEXT_BUF          1024u
 
 /* =========================================================================
  * 2. Read-Only Engram I/O Descriptor & Thread-Safe Cache Bridge (engram_ufs.c)

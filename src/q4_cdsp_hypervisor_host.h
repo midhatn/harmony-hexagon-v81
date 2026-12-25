@@ -92,6 +92,7 @@ typedef struct q4_hyp_host_coord_s {
     bool                  cond_uses_monotonic;
     bool                  initialized;
     bool                  shutting_down;
+    bool                  preempt_from_waiter;
 
     uintptr_t             vtcm_base;
     uint32_t              vtcm_bytes;

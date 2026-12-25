@@ -3371,6 +3371,7 @@ int          q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
                                       uint32_t *out_r_trunk_last_idx);
 
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg);
+const char  *q4_engine_last_open_error(void);
 void         q4_engine_close(q4_engine_t *eng);
 uint64_t     q4_engine_get_owner_epoch(const q4_engine_t *eng);
 

@@ -30538,12 +30538,25 @@ static void test_v322_1701_forensic_p0_and_dmtp(void) {
         snprintf(m_oth, sizeof(m_oth), "%s/Qwen4-35B-A3B-custom.q4rm", dpath);
 
         const char *mk[4] = { f_v6b, f_v5a, f_gen, f_env };
+        char mk_json[4][240];
         for (int i = 0; i < 4; i++) {
             FILE *fp = fopen(mk[i], "wb");
             if (fp) { fputc('Q', fp); fclose(fp); }
+            snprintf(mk_json[i], sizeof(mk_json[i]), "%s.json", mk[i]);
         }
 
         char out[512];
+        /* Orphan .q4sc without companion .q4sc.json MUST NOT be auto-discovered! */
+        CHECK(!q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
+              !q4_resolve_sibling_lm_head_w2_path(m_v5a, NULL, NULL, out, sizeof(out)),
+              "#1701 GAP-A03 skips orphan .q4sc missing companion .q4sc.json during auto-discovery");
+
+        /* Create companion .q4sc.json manifests for all sibling candidates */
+        for (int i = 0; i < 4; i++) {
+            FILE *jf = fopen(mk_json[i], "wb");
+            if (jf) { fputs("[{\"tid\":5}]", jf); fclose(jf); }
+        }
+
         CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
               strcmp(out, f_v6b) == 0,
               "#1701 GAP-A03 V6-B trunk auto-discovers lm_head_2bit_fwht128_v6b.q4sc");
@@ -30558,13 +30571,33 @@ static void test_v322_1701_forensic_p0_and_dmtp(void) {
               !q4_resolve_sibling_lm_head_w2_path(m_v6b, "/tmp/nonexistent_1701.q4sc", NULL, out, sizeof(out)),
               "#1701 GAP-A03 Q4_LM_HEAD_W2=0/off & unreadable explicit path disable cleanly");
 
+        /* Missing v6b .q4sc.json skips incomplete v6b sidecar and falls back to complete generic sidecar */
+        unlink(mk_json[0]);
+        CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
+              strcmp(out, f_gen) == 0,
+              "#1701 GAP-A03 incomplete v6b .q4sc (missing .json) falls back to complete generic .q4sc");
+
+        /* Explicit bad W2 sidecar fails closed and populates q4_engine_last_open_error() */
+        {
+            q4_engine_config_t bad_w2_cfg;
+            q4_engine_config_default(&bad_w2_cfg);
+            bad_w2_cfg.cpu_ref_mode    = true;
+            bad_w2_cfg.lm_head_w2_path = f_v6b; /* .json unlinked above */
+            q4_engine_t *bad_eng = q4_engine_open(&bad_w2_cfg);
+            const char *last_err = q4_engine_last_open_error();
+            CHECK(bad_eng == NULL && last_err != NULL && strstr(last_err, "W2 LM-head") != NULL,
+                  "q4_engine_open records descriptive q4_engine_last_open_error() on rejected W2 sidecar");
+            if (bad_eng) q4_engine_close(bad_eng);
+        }
+
         unlink(f_v6b);
         CHECK(q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
               strcmp(out, f_gen) == 0,
               "#1701 GAP-A03 V6-B falls back to generic lm_head_2bit_fwht128.q4sc (NEVER loads V5-A!)");
-        unlink(f_v5a);
-        unlink(f_gen);
-        unlink(f_env);
+        for (int i = 0; i < 4; i++) {
+            unlink(mk[i]);
+            unlink(mk_json[i]);
+        }
         CHECK(!q4_resolve_sibling_lm_head_w2_path(m_v6b, NULL, NULL, out, sizeof(out)) &&
               !q4_resolve_sibling_lm_head_w2_path(m_oth, NULL, NULL, out, sizeof(out)),
               "#1701 GAP-A03 returns false cleanly when no sibling sidecar exists");
@@ -36385,6 +36418,135 @@ static void test_v7_moonshot_hetero_overlap(void) {
     }
 }
 
+static void test_wave2_community_170_173_regressions(void) {
+    printf("=== Community Wave E2 (#170 / #173) Host Regressions ===\n");
+
+    /* #173 [CORE-8]: q4_vis_smart_resize aspect > 200 rejection, beta >= 1.0f & max_pixels post-clamp */
+    {
+        uint32_t rw = 0u, rh = 0u;
+        CHECK(q4_vis_smart_resize(20100u, 100u, 32u, 0u, 1048576u, &rw, &rh) == -1 &&
+              q4_vis_smart_resize(100u, 20100u, 32u, 0u, 1048576u, &rw, &rh) == -1,
+              "#173 [CORE-8] q4_vis_smart_resize rejects extreme aspect ratio > 200.0");
+
+        /* Extreme valid aspect (190:1): small side clamps up to align=32, area=6080*32=194560 > max_pixels=65536 */
+        CHECK(q4_vis_smart_resize(6080u, 32u, 32u, 0u, 65536u, &rw, &rh) == 0 &&
+              rw >= 32u && rh >= 32u && (uint64_t)rw * (uint64_t)rh <= 65536ULL,
+              "#173 [CORE-8] q4_vis_smart_resize clamps beta>=1 and enforces rw*rh <= max_pixels");
+
+        /* Tiny width=1, height=190 (aspect=190 <= 200): clamped area 32*192=6144 > max_pixels=4096 while w*h=190 < 4096! */
+        CHECK(q4_vis_smart_resize(1u, 190u, 32u, 0u, 4096u, &rw, &rh) == 0 &&
+              rw >= 32u && rh >= 32u && (uint64_t)rw * (uint64_t)rh <= 4096ULL,
+              "#173 [CORE-8] q4_vis_smart_resize never computes beta<1.0 when clamped area exceeds max_pixels");
+    }
+
+    /* #173 [CORE-5]: q4_kv_streamer honors TMPDIR when backing_path is NULL (Android has no /tmp) */
+    {
+        char custom_tmp[256];
+        snprintf(custom_tmp, sizeof(custom_tmp), "/tmp/q4_173_tmpdir_%u", (unsigned)getpid());
+        (void)mkdir(custom_tmp, 0700);
+        const char *old_tmp = getenv("TMPDIR");
+        char *saved_tmp = old_tmp ? strdup(old_tmp) : NULL;
+        (void)setenv("TMPDIR", custom_tmp, 1);
+
+        q4_kv_streamer_config_t scfg;
+        q4_kv_streamer_config_default(&scfg);
+        scfg.backing_path   = NULL;
+        scfg.unlink_on_open = false;
+        scfg.max_ctx        = 4096u;
+        q4_kv_streamer_t *ks = q4_kv_streamer_create(&scfg);
+        bool used_tmpdir = false;
+        if (ks) {
+            const uint32_t tb = q4_kv_bytes_per_tok_layer(Q4_KV_FMT_K8V4_G64);
+            uint8_t *blk = (uint8_t *)calloc(8u, tb);
+            if (blk && q4_kv_streamer_write_block(ks, 0u, 0u, blk, 8u) == 0) {
+                DIR *d = opendir(custom_tmp);
+                if (d) {
+                    struct dirent *de;
+                    while ((de = readdir(d)) != NULL) {
+                        if (strncmp(de->d_name, "q4_kv_stream_", 13u) == 0) {
+                            used_tmpdir = true;
+                            char full[600];
+                            snprintf(full, sizeof(full), "%s/%s", custom_tmp, de->d_name);
+                            (void)unlink(full);
+                        }
+                    }
+                    closedir(d);
+                }
+            }
+            free(blk);
+            q4_kv_streamer_destroy(ks);
+        }
+        if (saved_tmp) {
+            (void)setenv("TMPDIR", saved_tmp, 1);
+            free(saved_tmp);
+        } else {
+            (void)unsetenv("TMPDIR");
+        }
+        (void)rmdir(custom_tmp);
+        CHECK(used_tmpdir, "#173 [CORE-5] q4_kv_streamer default backing path uses getenv(\"TMPDIR\")");
+    }
+
+    /* #173 [CORE-1]/[CORE-2]/[CORE-4]/[CORE-7]: HTTP poll(), clamped forced_tool_name, bounded max_tokens, shrink/reclaim */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        q4_http_config_t hcfg = {
+            .host = "127.0.0.1", .port = 0,
+            .default_think = Q4_THINK_OFF, .default_spec = Q4_SPEC_OFF,
+            .model_name = "harmony-wave2-173-test"
+        };
+        q4_http_server_t *srv = eng ? q4_http_start(eng, &hcfg) : NULL;
+        if (srv) {
+            uint16_t port = q4_http_port(srv);
+            pthread_t th;
+            pthread_create(&th, NULL, srv_thread_fn, srv);
+            usleep(15000);
+
+            /* [CORE-7]: huge max_tokens (1e12) safely clamped & returns 200 OK */
+            const char *b_huge =
+                "{\"model\":\"harmony-wave2-173-test\",\"max_tokens\":1000000000000,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            char req_huge[1024];
+            snprintf(req_huge, sizeof(req_huge),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(b_huge), b_huge);
+            char *r_huge = http_roundtrip(port, req_huge);
+            CHECK(r_huge != NULL && strstr(r_huge, "200 OK") != NULL,
+                  "#173 [CORE-7] unbounded max_tokens clamped safely without overflow/OOM");
+            free(r_huge);
+
+            /* [CORE-2]: forced_tool_name > 300 chars triggers snprintf truncation -> safely clamped */
+            char long_fn[320];
+            memset(long_fn, 'x', 310u);
+            long_fn[310u] = '\0';
+            char b_tool[1024];
+            snprintf(b_tool, sizeof(b_tool),
+                     "{\"model\":\"harmony-wave2-173-test\",\"max_tokens\":8,"
+                     "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"parameters\":{\"type\":\"object\"}}}],"
+                     "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"%s\"}},"
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"call it\"}]}",
+                     long_fn, long_fn);
+            char req_tool[1536];
+            snprintf(req_tool, sizeof(req_tool),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(b_tool), b_tool);
+            char *r_tool = http_roundtrip(port, req_tool);
+            CHECK(r_tool != NULL && strstr(r_tool, "200 OK") != NULL,
+                  "#173 [CORE-2] >256B forced_tool_name snprintf truncation clamped with 0 OOB read");
+            free(r_tool);
+
+            q4_http_stop(srv);
+            pthread_join(th, NULL);
+            q4_http_destroy(srv);
+        }
+        q4_engine_close(eng);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -36495,6 +36657,7 @@ int main(void) {
     test_v8_effort_router();
     test_v7_moonshot_moe_lookahead();
     test_v7_moonshot_hetero_overlap();
+    test_wave2_community_170_173_regressions();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

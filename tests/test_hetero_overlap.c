@@ -1486,6 +1486,187 @@ static void test_audit_regressions(void) {
         }
         unlink(p_tok);
     }
+
+    /* Reg 6 (#212 PR201-1): collect_prefix() transient EA_STATE_PROBING never causes
+     * spurious ERR_NOT_FOUND or ring slot leaks when racing try_collect()/collect()/cancel()/cancel_all() */
+    {
+        char p_file[160];
+        snprintf(p_file, sizeof(p_file), "/tmp/q4_test_ho_212_probe_%ld.q4e2", (long)getpid());
+        CHECK(synth_q4e2_file(p_file, Q4_QT_ENGRAM_P4K_Q4_LLOYD, 8ULL, true, NULL) == 0,
+              "Reg6 (#212-1): synthesize Q4E2");
+        q4_engram_ctx_t *eg = q4_engram_open(p_file, 2);
+        q4_engram_async_cfg_t cfg;
+        q4_engram_async_cfg_default(&cfg);
+        cfg.ring_slots  = 4u; /* small ring exposes slot leaks immediately */
+        cfg.num_workers = 1u; /* exercises READY, QUEUED, RUNNING under concurrent PROBING */
+        q4_engram_async_t *ea = eg ? q4_engram_async_create(eg, &cfg) : NULL;
+        if (ea) {
+            /* Forward-declared below; spawn concurrent collect_prefix({42, 999}) hammer thread! */
+            extern void *probe_212_hammer_thread(void *p);
+            typedef struct {
+                q4_engram_async_t *ea;
+                _Atomic int        stop;
+                _Atomic int        bad_hits;
+            } probe_212_local_t;
+            probe_212_local_t ph;
+            ph.ea = ea;
+            atomic_init(&ph.stop, 0);
+            atomic_init(&ph.bad_hits, 0);
+            pthread_t pth;
+            CHECK(pthread_create(&pth, NULL, probe_212_hammer_thread, &ph) == 0,
+                  "Reg6 (#212 PR201-1): spawn concurrent collect_prefix hammer thread");
+
+            int leak_or_not_found = 0;
+            float out1[Q4_PLE_TOTAL_DIM];
+            int32_t sub_1tok[1] = { 42 };
+            for (int iter = 0; iter < 150; iter++) {
+                uint64_t tk = 0ULL;
+                if (q4_engram_async_submit_speculative(ea, 10, 20, sub_1tok, 1u, &tk) != Q4_ENGRAM_ASYNC_OK) {
+                    leak_or_not_found++;
+                    break;
+                }
+                if ((iter % 4) == 0) {
+                    /* Hammer try_collect() spinning until READY while probe thread CASes PROBING */
+                    int tr = 0;
+                    for (int spin = 0; spin < 20000; spin++) {
+                        tr = q4_engram_async_try_collect(ea, tk, out1, Q4_PLE_TOTAL_DIM);
+                        if (tr != 0) break;
+                        sched_yield();
+                    }
+                    if (tr != 1) {
+                        if (tr == 0) {
+                            if (q4_engram_async_collect(ea, tk, out1, Q4_PLE_TOTAL_DIM) != Q4_ENGRAM_ASYNC_OK) {
+                                leak_or_not_found++;
+                            }
+                        } else {
+                            leak_or_not_found++;
+                        }
+                    }
+                } else if ((iter % 4) == 1) {
+                    if (q4_engram_async_collect(ea, tk, out1, Q4_PLE_TOTAL_DIM) != Q4_ENGRAM_ASYNC_OK) {
+                        leak_or_not_found++;
+                    }
+                } else if ((iter % 4) == 2) {
+                    if (q4_engram_async_cancel(ea, tk) != Q4_ENGRAM_ASYNC_OK) {
+                        leak_or_not_found++;
+                    }
+                } else {
+                    q4_engram_async_cancel_all(ea);
+                }
+            }
+            atomic_store_explicit(&ph.stop, 1, memory_order_release);
+            pthread_join(pth, NULL);
+            CHECK(leak_or_not_found == 0 && atomic_load_explicit(&ph.bad_hits, memory_order_acquire) == 0,
+                  "Reg6 (#212 PR201-1): concurrent collect_prefix PROBING vs try_collect/collect/cancel/cancel_all: 0 ERR_NOT_FOUND & 0 slot leaks");
+            q4_engram_async_destroy(ea);
+        }
+        if (eg) q4_engram_close(eg);
+        unlink(p_file);
+    }
+
+    /* Reg 7 (#212 PR201-2): Long Arabic UTF-8 token pieces (>128 B AND >1024 B) through
+     * q4_hetero_token_pipe_t must emit 100% intact UTF-8 with ZERO truncation or split codepoints */
+    {
+        char p_ltok[160];
+        snprintf(p_ltok, sizeof(p_ltok), "/tmp/q4_test_ho_212_longtok_%ld.q4t", (long)getpid());
+        /* Build valid Q4T with 260-byte Arabic piece (tid=256) and 1400-byte Arabic piece (tid=257) */
+        const uint32_t vsz = 264u;
+        static char ar260[261];
+        static char ar1400[1401];
+        for (size_t i = 0u; i < 130u; i++) { ar260[2u * i] = (char)0xD8; ar260[2u * i + 1u] = (char)0xB9; }
+        ar260[260] = '\0';
+        for (size_t i = 0u; i < 700u; i++) { ar1400[2u * i] = (char)0xD9; ar1400[2u * i + 1u] = (char)0x85; }
+        ar1400[1400] = '\0';
+
+        uint8_t single_b[256];
+        const char *pcs[264];
+        uint32_t pln[264];
+        uint8_t vtp[264];
+        memset(vtp, 0, sizeof(vtp));
+        for (uint32_t i = 0u; i < 256u; i++) { single_b[i] = (uint8_t)i; pcs[i] = (const char *)&single_b[i]; pln[i] = 1u; }
+        pcs[256] = ar260;  pln[256] = 260u;
+        pcs[257] = ar1400; pln[257] = 1400u;
+        pcs[258] = "<|endoftext|>"; pln[258] = 13u; vtp[258] = Q4_TOK_TYPE_CONTROL;
+        pcs[259] = "<|im_start|>";  pln[259] = 12u; vtp[259] = Q4_TOK_TYPE_CONTROL;
+        pcs[260] = "<|im_end|>";    pln[260] = 10u; vtp[260] = Q4_TOK_TYPE_CONTROL;
+        pcs[261] = "<think>";       pln[261] = 7u;  vtp[261] = Q4_TOK_TYPE_CONTROL;
+        pcs[262] = "</think>";      pln[262] = 8u;  vtp[262] = Q4_TOK_TYPE_CONTROL;
+        pcs[263] = "<|pad|>";       pln[263] = 7u;  vtp[263] = Q4_TOK_TYPE_CONTROL;
+
+        uint32_t vof[265];
+        uint32_t tot = 0u;
+        for (uint32_t i = 0u; i < vsz; i++) { vof[i] = tot; tot += pln[i]; }
+        vof[vsz] = tot;
+
+        q4_tok_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = Q4_MAGIC_TOK; hdr.version = Q4_FORMAT_VERSION; hdr.header_bytes = sizeof(hdr);
+        hdr.vocab_size = vsz; hdr.n_merges = 0u;
+        hdr.tok_bos = 258u; hdr.tok_eot = 258u; hdr.tok_im_start = 259u; hdr.tok_im_end = 260u;
+        hdr.tok_eos = 260u; hdr.tok_think_start = 261u; hdr.tok_think_end = 262u;
+        hdr.vocab_offsets_off = sizeof(hdr);
+        hdr.vocab_strings_off = hdr.vocab_offsets_off + (uint64_t)(vsz + 1u) * sizeof(uint32_t);
+        hdr.vocab_strings_bytes = tot;
+        hdr.token_types_off = hdr.vocab_strings_off + (uint64_t)tot;
+        hdr.merges_off = hdr.token_types_off + (uint64_t)vsz;
+
+        FILE *fp = fopen(p_ltok, "wb");
+        if (fp) {
+            fwrite(&hdr, sizeof(hdr), 1, fp);
+            fwrite(vof, sizeof(uint32_t), vsz + 1u, fp);
+            for (uint32_t i = 0u; i < vsz; i++) fwrite(pcs[i], 1, pln[i], fp);
+            fwrite(vtp, 1, vsz, fp);
+            fclose(fp);
+        }
+
+        q4_tokenizer_t *ltok = q4_tok_load(p_ltok);
+        CHECK(ltok != NULL, "Reg7 (#212 PR201-2): loaded long-piece Q4T");
+        if (ltok) {
+            pipe_acc_t acc;
+            memset(&acc, 0, sizeof(acc));
+            q4_hetero_pipe_cfg_t pcfg;
+            q4_hetero_pipe_cfg_default(&pcfg);
+            pcfg.think_effort = (int)Q4_THINK_OFF;
+            pcfg.on_text = on_pipe_text;
+            pcfg.on_text_user = &acc;
+            q4_hetero_token_pipe_t *pipe = q4_hetero_pipe_create(ltok, NULL, &pcfg);
+            CHECK(pipe != NULL, "Reg7 (#212 PR201-2): created hetero token pipe");
+            if (pipe) {
+                CHECK(q4_hetero_pipe_push_token(pipe, 256, -1, -1, false) == Q4_ENGRAM_ASYNC_OK &&
+                      q4_hetero_pipe_push_token(pipe, 257, -1, 256, false) == Q4_ENGRAM_ASYNC_OK &&
+                      q4_hetero_pipe_flush(pipe) == Q4_ENGRAM_ASYNC_OK,
+                      "Reg7 (#212 PR201-2): pushed & flushed 260B + 1400B Arabic tokens");
+                CHECK(acc.clen == 1660u &&
+                      memcmp(acc.content, ar260, 260u) == 0 &&
+                      memcmp(acc.content + 260u, ar1400, 1400u) == 0,
+                      "Reg7 (#212 PR201-2): 260B (>128B) & 1400B (>1024B dynamic) Arabic UTF-8 tokens emitted 100% intact (0 truncation/split)");
+                q4_hetero_pipe_destroy(pipe);
+            }
+            q4_tok_free(ltok);
+        }
+        unlink(p_ltok);
+    }
+}
+
+typedef struct {
+    q4_engram_async_t *ea;
+    _Atomic int        stop;
+    _Atomic int        bad_hits;
+} probe_212_arg_t;
+
+void *probe_212_hammer_thread(void *p) {
+    probe_212_arg_t *arg = (probe_212_arg_t *)p;
+    float out2[2u * Q4_PLE_TOTAL_DIM];
+    int32_t probe_2tok[2] = { 42, 999 };
+    while (atomic_load_explicit(&arg->stop, memory_order_acquire) == 0) {
+        int pr = q4_engram_async_collect_prefix(arg->ea, 10, 20, probe_2tok, 2u,
+                                                out2, 2u * Q4_PLE_TOTAL_DIM);
+        if (pr != 0) {
+            atomic_fetch_add_explicit(&arg->bad_hits, 1, memory_order_relaxed);
+        }
+        sched_yield();
+    }
+    return NULL;
 }
 
 int main(void) {

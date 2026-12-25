@@ -42,6 +42,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4509,6 +4510,20 @@ static bool fb_contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+static bool fb_q4sc_manifest_ready(const char *q4sc_path) {
+    if (!q4sc_path || !q4sc_path[0]) return false;
+    const size_t plen = strlen(q4sc_path);
+    if (plen > 1016u) return false;
+    char jpath[1024];
+    int wr = snprintf(jpath, sizeof(jpath), "%s.json", q4sc_path);
+    if (wr <= 0 || (size_t)wr >= sizeof(jpath)) return false;
+    struct stat st;
+    if (stat(jpath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return false;
+    }
+    return access(jpath, R_OK) == 0;
+}
+
 bool q4_resolve_sibling_lm_head_w2_path(const char *model_path,
                                         const char *env_path,
                                         const char *env_enable,
@@ -4571,7 +4586,11 @@ bool q4_resolve_sibling_lm_head_w2_path(const char *model_path,
     for (size_t i = 0u; i < 3u; i++) {
         if (!cands[i]) continue;
         int wr = snprintf(out_buf, out_cap, "%.*s/%s", (int)dlen, model_path, cands[i]);
-        if (wr > 0 && (size_t)wr < out_cap && access(out_buf, R_OK) == 0) {
+        /* Require companion <file>.q4sc.json to exist & be non-empty so an orphan/partial
+         * .q4sc download is never auto-discovered and rejected fatally by q4_engine_open(). */
+        if (wr > 0 && (size_t)wr < out_cap &&
+            access(out_buf, R_OK) == 0 &&
+            fb_q4sc_manifest_ready(out_buf)) {
             return true;
         }
     }
@@ -8564,6 +8583,10 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
     uint64 dva = 0, dpa = 0;
     int map_rpc = q4_dsp_map_fd_va(eng->dsp_h, fd, &mrc, &dva, &dpa);
     if (map_rpc != 0 || mrc != 0 || dva == 0ULL) {
+        if (map_rpc == 0 && mrc == 0) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+        }
         if (eng->cfg.verbose) {
             fprintf(stderr, "[q4-npu] map_fd_va(kind=%u, sz=%.1f MiB, fd=%d) failed rpc=0x%x mrc=%d dva=0x%llx\n",
                     kind, (double)size_b / 1048576.0, fd, (unsigned)map_rpc, mrc, (unsigned long long)dva);
@@ -8778,7 +8801,9 @@ static int ensure_kv_idx_ext40(q4_engine_t *eng, uint32_t target_end_pos) {
     }
     int32_t dmrc = -1;
     uint64 nva = 0ULL, npa = 0ULL;
-    if (q4_dsp_map_fd_va(eng->dsp_h, nfd, &dmrc, &nva, &npa) != 0 || dmrc != 0 || !q4_va_is_ext40(nva)) {
+    const bool nva_mapped = (q4_dsp_map_fd_va(eng->dsp_h, nfd, &dmrc, &nva, &npa) == 0 && dmrc == 0);
+    if (!nva_mapped || !q4_va_is_ext40(nva)) {
+        if (nva_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, nfd, &urc); }
         (void)fastrpc_munmap(CDSP_DOMAIN_ID, nfd, np, new_bytes);
         rpcmem_free(np);
         return -1;
@@ -9016,12 +9041,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
 
     int32_t mrc = -1; uint64 r_dva = 0, r_dpa = 0;
     rc = q4_dsp_map_fd_va(eng->dsp_h, eng->ring_fd, &mrc, &r_dva, &r_dpa);
+    if (rc == 0 && mrc == 0) {
+        eng->ring_va_mapped = true;
+    }
     if (rc != 0 || mrc != 0 || r_dva == 0ULL) {
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] map_fd_va(ring) rc=0x%x mrc=%d\n", rc, mrc);
         return -1;
     }
     eng->ring_dsp_va   = r_dva;
-    eng->ring_va_mapped = true;
     if (eng->va_ledger.initialized) {
         (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_IPC_RING, 65536ULL,
                                       false, eng->ring_fd, r_dva, NULL);
@@ -9198,8 +9225,9 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 eng->dfly2_load_failed = true;
                 return -1;
             }
-            if (q4_dsp_map_fd_va(eng->dsp_h, dy_fd, &dymrc, &dy_va, &dy_pa) != 0 ||
-                dymrc != 0 || dy_va == 0ULL || dy_va > 0xFFFFFFFFULL) {
+            const bool dy_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, dy_fd, &dymrc, &dy_va, &dy_pa) == 0 && dymrc == 0);
+            if (!dy_va_mapped || dy_va == 0ULL || dy_va > 0xFFFFFFFFULL) {
+                if (dy_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, dy_fd, &urc); }
                 (void)fastrpc_munmap(CDSP_DOMAIN_ID, dy_fd, dy_p, dy_alloc);
                 rpcmem_free(dy_p);
                 eng->dfly2_load_failed = true;
@@ -9442,8 +9470,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                     int tp_fmrc = (tp_fd < 0) ? -1
                                               : fastrpc_mmap(CDSP_DOMAIN_ID, tp_fd, tp_p, 0, lo.total_bytes, FASTRPC_MAP_FD);
                     if (tp_fmrc == 0) {
-                        if (q4_dsp_map_fd_va(eng->dsp_h, tp_fd, &dmrc, &tva, &tpa) == 0 &&
-                            dmrc == 0 && tva != 0ULL && tva <= 0xFFFFFFFFULL) {
+                        const bool tp_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, tp_fd, &dmrc, &tva, &tpa) == 0 && dmrc == 0);
+                        if (tp_va_mapped && tva != 0ULL && tva <= 0xFFFFFFFFULL) {
                             memset(tp_p, 0, lo.total_bytes);
                             dmabuf_sync_dir(tp_fd, true);
                             eng->two_pass_arena.layout     = lo;
@@ -9477,8 +9505,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                                                            : fastrpc_mmap(CDSP_DOMAIN_ID, cfd, cp, 0, lo.ctrl_total_bytes,
                                                                           FASTRPC_MAP_FD);
                                     if (c_fmrc == 0) {
-                                        if (q4_dsp_map_fd_va(eng->dsp_h, cfd, &cdmrc, &cva, &cpa) == 0 &&
-                                            cdmrc == 0 && cva != 0ULL && cva <= 0xFFFFFFFFULL) {
+                                        const bool c_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, cfd, &cdmrc, &cva, &cpa) == 0 && cdmrc == 0);
+                                        if (c_va_mapped && cva != 0ULL && cva <= 0xFFFFFFFFULL) {
                                             memset(cp, 0, lo.ctrl_total_bytes);
                                             dmabuf_sync_dir(cfd, true);
                                             if (q4_two_pass_arena_attach_ctrl(&eng->two_pass_arena,
@@ -9500,6 +9528,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                                                 rpcmem_free(cp);
                                             }
                                         } else {
+                                            if (c_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, cfd, &urc); }
                                             (void)fastrpc_munmap(CDSP_DOMAIN_ID, cfd, cp, lo.ctrl_total_bytes);
                                             rpcmem_free(cp);
                                         }
@@ -9512,6 +9541,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                                 }
                             }
                         } else {
+                            if (tp_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, tp_fd, &urc); }
                             (void)fastrpc_munmap(CDSP_DOMAIN_ID, tp_fd, tp_p, lo.total_bytes);
                             rpcmem_free(tp_p);
                         }
@@ -9541,8 +9571,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         int df_fmrc = (df_fd < 0) ? -1
                                                   : fastrpc_mmap(CDSP_DOMAIN_ID, df_fd, df_p, 0, df_tb, FASTRPC_MAP_FD);
                         if (df_fmrc == 0) {
-                            if (q4_dsp_map_fd_va(eng->dsp_h, df_fd, &dmrc, &dva, &dpa) == 0 &&
-                                dmrc == 0 && dva != 0ULL && dva <= 0xFFFFFFFFULL) {
+                            const bool df_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, df_fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
+                            if (df_va_mapped && dva != 0ULL && dva <= 0xFFFFFFFFULL) {
                                 memset(df_p, 0, df_tb);
                                 dmabuf_sync_dir(df_fd, true);
                                 eng->tp_df_taps_ptr        = (uint8_t *)df_p;
@@ -9559,6 +9589,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                                 t1_used   += df_tb;
                                 tot_alloc += df_tb;
                             } else {
+                                if (df_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, df_fd, &urc); }
                                 (void)fastrpc_munmap(CDSP_DOMAIN_ID, df_fd, df_p, df_tb);
                                 rpcmem_free(df_p);
                             }
@@ -9633,8 +9664,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 int yg_fmrc = (yg_fd < 0) ? -1
                                           : fastrpc_mmap(CDSP_DOMAIN_ID, yg_fd, yg_p, 0, yg_tb, FASTRPC_MAP_FD);
                 if (yg_fmrc == 0) {
-                    if (q4_dsp_map_fd_va(eng->dsp_h, yg_fd, &ymrc, &yva, &ypa) == 0 &&
-                        ymrc == 0 && yva != 0ULL && yva <= 0xFFFFFFFFULL) {
+                    const bool yg_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, yg_fd, &ymrc, &yva, &ypa) == 0 && ymrc == 0);
+                    if (yg_va_mapped && yva != 0ULL && yva <= 0xFFFFFFFFULL) {
                         memset(yg_p, 0, yg_tb);
                         dmabuf_sync_dir(yg_fd, true);
                         eng->tp_ygpu_ptr              = (uint8_t *)yg_p;
@@ -9653,6 +9684,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         t1_used   += yg_tb;
                         tot_alloc += yg_tb;
                     } else {
+                        if (yg_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, yg_fd, &urc); }
                         (void)fastrpc_munmap(CDSP_DOMAIN_ID, yg_fd, yg_p, yg_tb);
                         rpcmem_free(yg_p);
                     }
@@ -9773,8 +9805,12 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 }
                 int32_t dmrc = -1;
                 uint64 dva = 0ULL, dpa = 0ULL;
-                bool mapped_ok = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 &&
-                                  dmrc == 0 && q4_va_is_ext40(dva));
+                const bool t2_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
+                bool mapped_ok = (t2_va_mapped && q4_va_is_ext40(dva));
+                if (t2_va_mapped && !mapped_ok) {
+                    int32_t urc = 0;
+                    (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                }
                 /* #401 GATE-UMA-0 (--dma40-wb): if DELAYED_EXTENDED=18 needs explicit size_bytes
                  * (g.getfd.len == 0 in HAP_GET_FD_INFO), resolve via Q4_OP_REGISTER_MEM which invokes
                  * q4_ext_map_fd_va(s, fd, csz) -> HAP_MEM_MAP(WB|R, EXTENDED_MAP)! */
@@ -9842,10 +9878,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                     (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz);
                     try_wb_delayed = false;
                     mflags = FASTRPC_MAP_FD_EXTENDED;
-                    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0 &&
-                        q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 &&
-                        dmrc == 0 && q4_va_is_ext40(dva)) {
-                        mapped_ok = true;
+                    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0) {
+                        const bool fb_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
+                        if (fb_va_mapped && q4_va_is_ext40(dva)) {
+                            mapped_ok = true;
+                        } else if (fb_va_mapped) {
+                            int32_t urc = 0;
+                            (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                        }
                     }
                 }
                 if (!mapped_ok) {
@@ -11154,7 +11194,28 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
     }
 }
 
+static _Thread_local char g_last_open_error[256];
+
+static void fb_clear_open_error(void) {
+    g_last_open_error[0] = '\0';
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void fb_set_open_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(g_last_open_error, sizeof(g_last_open_error), fmt, ap);
+    va_end(ap);
+}
+
+const char *q4_engine_last_open_error(void) {
+    return g_last_open_error;
+}
+
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
+    fb_clear_open_error();
     q4_runtime_init_env();
     q4_engine_config_t local;
     if (cfg) local = *cfg;
@@ -11264,7 +11325,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     else if (local.shortlist_k > Q4_SHORTLIST_K_MAX) local.shortlist_k = Q4_SHORTLIST_K_MAX;
 
     q4_engine_t *eng = (q4_engine_t *)calloc(1, sizeof(*eng));
-    if (!eng) return NULL;
+    if (!eng) {
+        fb_set_open_error("out of memory allocating engine context");
+        return NULL;
+    }
     eng->owner_epoch = atomic_fetch_add_explicit(&g_q4_engine_owner_epoch_seq, 1ULL, memory_order_acq_rel) + 1ULL;
     eng->cfg = local;
     eng->gpu_pass_b_frac_locked = gpu_frac_locked;
@@ -11320,7 +11384,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 
     if (local.model_path && local.model_path[0]) {
         if (load_rm_metadata(eng, local.model_path) != 0) {
-            fprintf(stderr, "[q4-npu] ERROR: invalid or unreadable .q4rm '%s'\n", local.model_path);
+            fb_set_open_error("invalid or unreadable .q4rm '%s'", local.model_path);
+            fprintf(stderr, "[q4-npu] ERROR: %s\n", g_last_open_error);
             q4_engine_close(eng);
             return NULL;
         }
@@ -11333,6 +11398,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.dfly2_path && local.dfly2_path[0]) {
         int dy_hrc = load_dfly2_header(eng, local.dfly2_path);
         if (dy_hrc != Q4_OK) {
+            fb_set_open_error("invalid or rejected Q4DY DFly2 file (rc=%d)", dy_hrc);
             fprintf(stderr,
                     "[q4-npu] ERROR: invalid or rejected Q4DY DFly2 file '%s' (rc=%d; requires Q4DY v1.0 header, valid CRC32 & non-FTZ scales)\n",
                     local.dfly2_path, dy_hrc);
@@ -11347,6 +11413,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
     if (local.loop_path && local.loop_path[0]) {
         if (load_loop_header(eng, local.loop_path) != 0) {
+            fb_set_open_error("invalid or rejected Q4LP sidecar '%s'", local.loop_path);
             fprintf(stderr,
                     "[q4-npu] ERROR: invalid or rejected Q4LP sidecar '%s' "
                     "(verify Q4LP v1 header, core=[12..28), and lora_b_param_count == 0)\n",
@@ -11359,8 +11426,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         eng->hw.loop_bytes    = eng->loop_file_bytes;
     } else {
         if (local.loop_mode_explicit && local.loop_mode != Q4_LOOP_OFF) {
-            fprintf(stderr, "[q4-npu] ERROR: --loop-mode %s requires --loop <path.q4lp>\n",
-                    q4_loop_mode_to_str(local.loop_mode));
+            fb_set_open_error("--loop-mode %s requires --loop <path.q4lp>",
+                              q4_loop_mode_to_str(local.loop_mode));
+            fprintf(stderr, "[q4-npu] ERROR: %s\n", g_last_open_error);
             q4_engine_close(eng);
             return NULL;
         }
@@ -11400,6 +11468,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                                              &eng->lm_head_w2, local.verbose);
         if (w2rc != 0) {
             if (!w2_auto_discovered) {
+                fb_set_open_error("invalid or rejected W2 LM-head sidecar (rc=%d)", w2rc);
                 fprintf(stderr, "[q4-npu] ERROR: invalid or rejected W2 LM-head sidecar '%s' (rc=%d)\n",
                         local.lm_head_w2_path, w2rc);
                 q4_engine_close(eng);
@@ -11464,6 +11533,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 q4_tensor_desc_t *ntd = (q4_tensor_desc_t *)realloc(
                     eng->rm_tensors, (size_t)new_cnt * sizeof(q4_tensor_desc_t));
                 if (!ntd) {
+                    fb_set_open_error("out of memory extending tensor directory for W2 LM-head");
                     q4_engine_close(eng);
                     return NULL;
                 }
@@ -11478,6 +11548,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.tokenizer_path && local.tokenizer_path[0]) {
         eng->tok = q4_tok_load(local.tokenizer_path);
         if (!eng->tok) {
+            fb_set_open_error("failed to load canonical Q4TK tokenizer");
             fprintf(stderr, "[q4-npu] ERROR: failed to load canonical Q4TK tokenizer '%s'\n",
                     local.tokenizer_path);
             q4_engine_close(eng);
@@ -11649,6 +11720,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     fprintf(stderr, "[q4-npu] INFO: fell back to real ARM64 dsp-host-ref backend\n");
                 }
             } else {
+                fb_set_open_error("Hexagon NPU unavailable and dsp-host-ref fallback failed");
                 fprintf(stderr, "[q4-npu] ERROR: Hexagon NPU unavailable and dsp-host-ref fallback failed; failing closed (#83)\n");
                 q4_engine_close(eng);
                 return NULL;
@@ -11656,6 +11728,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 #else
             /* #83: Never silently fall back to the hardcoded cpu-ref mock verification string
              * in production Android JNI builds; fail closed with an explicit error! */
+            fb_set_open_error("Hexagon v79/v81+ NPU init failed (check DSP skeleton and memory)");
             fprintf(stderr, "[q4-npu] ERROR: Hexagon v79/v81+ NPU unavailable and no real CPU backend linked; failing closed (#83)\n");
             q4_engine_close(eng);
             return NULL;
@@ -11675,6 +11748,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 #endif
 
     if (eng->dfly2_load_failed) {
+        fb_set_open_error("Q4DY DFly2 failed DSP/host-ref load");
         fprintf(stderr,
                 "[q4-npu] ERROR: Q4DY DFly2 '%s' failed DSP/host-ref load (failing closed)\n",
                 local.dfly2_path ? local.dfly2_path : "(null)");
@@ -11716,6 +11790,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     /* BS-A5: Strict fail-closed enforcement for --dense-overlay across all backends (DSP/host-ref/cpu-ref) */
     if (local.dense_overlay_path && local.dense_overlay_path[0]) {
         if (eng->dense_overlay_failed) {
+            fb_set_open_error("dense overlay validation/load failed");
             fprintf(stderr, "[q4-npu] ERROR: --dense-overlay '%s' failed validation/load (refusing un-overlaid fallback)\n",
                     local.dense_overlay_path);
             q4_engine_close(eng);
@@ -11729,6 +11804,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                                              NULL, 0u, true,
                                              eng->dense_overlay_sha256, &ov_cnt,
                                              local.verbose) != 0) {
+                fb_set_open_error("dense overlay validation failed");
                 fprintf(stderr, "[q4-npu] ERROR: --dense-overlay '%s' validation failed\n",
                         local.dense_overlay_path);
                 q4_engine_close(eng);
@@ -11909,8 +11985,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                           ? eng->rm_hdr.n_experts_used : Q4_TOP_K_EXPERTS;
         if (q4_moe_resolve_routing(local.moe_top_k, local.moe_norm_cal, local.moe_norm_cal_explicit,
                                    model_kt, &eng->moe_top_k, &eng->moe_k_train, &eng->moe_norm_cal) != Q4_OK) {
-            fprintf(stderr, "[q4-npu] ERROR: invalid MoE routing config (moe_top_k=%u, moe_norm_cal=%u)\n",
-                    (unsigned)local.moe_top_k, (unsigned)local.moe_norm_cal);
+            fb_set_open_error("invalid MoE routing config (moe_top_k=%u, moe_norm_cal=%u)",
+                              (unsigned)local.moe_top_k, (unsigned)local.moe_norm_cal);
+            fprintf(stderr, "[q4-npu] ERROR: %s\n", g_last_open_error);
             q4_engine_close(eng);
             return NULL;
         }
@@ -11928,6 +12005,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             uint64_t ram_slots = (uint64_t)ecs.total_slots + (uint64_t)ecs.t2_total_slots;
             uint64_t total_exp = (uint64_t)eng->rm_hdr.expert_count;
             if (!q4_moe_ufs_guard_allows(eng->moe_top_k, ram_slots, total_exp, local.allow_ufs_top_k_expand)) {
+                fb_set_open_error("--moe-top-k %u refused on UFS-offloaded model",
+                                  (unsigned)eng->moe_top_k);
                 fprintf(stderr,
                         "[q4-npu] ERROR: --moe-top-k %u (>8) refused on UFS-offloaded model "
                         "(RAM slots %llu < %llu total experts): r>8 amplifies cold UFS miss traffic; "
@@ -11979,6 +12058,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     /* EG-B5: Fail closed if DSP lacked Q4_DSP_CAP_DFLY2 or rejected Q4_OP_DFLY2_LOAD;
      * otherwise in pure cpu-ref mode, verify full payload CRC32 before activating DFly2! */
     if (eng->dfly2_load_failed) {
+        fb_set_open_error("Q4DY DFly2 rejected by DSP");
         fprintf(stderr,
                 "[q4-npu] ERROR: Q4DY DFly2 '%s' rejected by DSP (missing Q4_DSP_CAP_DFLY2 or Q4_OP_DFLY2_LOAD fail; failing closed)\n",
                 local.dfly2_path ? local.dfly2_path : "(null)");
@@ -11987,6 +12067,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
     if (eng->has_dfly2_file && !eng->has_dfly2_mapped) {
         if (verify_dfly2_file_payload_crc32(local.dfly2_path, &eng->dfly2_hdr) != Q4_OK) {
+            fb_set_open_error("Q4DY DFly2 payload CRC32 mismatch");
             fprintf(stderr,
                     "[q4-npu] ERROR: Q4DY DFly2 '%s' payload CRC32 mismatch (failing closed)\n",
                     local.dfly2_path ? local.dfly2_path : "(null)");
@@ -12172,6 +12253,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (local.frspec_vocab_path && local.frspec_vocab_path[0]) {
         q4_frspec_vocab_t vp;
         if (q4_frspec_load_q4vp(local.frspec_vocab_path, &vp) != 0) {
+            fb_set_open_error("invalid or corrupt FR-Spec .q4vp");
             fprintf(stderr, "[q4-npu] ERROR: invalid or corrupt FR-Spec .q4vp '%s'\n",
                     local.frspec_vocab_path);
             q4_engine_close(eng);
@@ -12180,6 +12262,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         int frc = q4_engine_frspec_attach_vocab(eng, &vp);
         q4_frspec_free_vocab(&vp);
         if (frc != 0) {
+            fb_set_open_error("failed to attach FR-Spec vocab (rc=%d)", frc);
             fprintf(stderr, "[q4-npu] ERROR: failed to attach FR-Spec vocab '%s'\n",
                     local.frspec_vocab_path);
             q4_engine_close(eng);
@@ -15953,14 +16036,40 @@ static int and_vis_open_standalone(and_vis_npu_ctx_t *c) {
 #if defined(Q4_ANDROID_APK_DLOPEN)
     if (!q4_fastrpc_dl_available()) return Q4_ERR_NOT_INIT;
 #endif
+    uint32_t probed_arch = 0u, probed_hvx = 0u;
+    {
+        fastrpc_capability cap;
+        memset(&cap, 0, sizeof(cap));
+        cap.domain = CDSP_DOMAIN_ID;
+        cap.attribute_ID = ARCH_VER;
+        if (remote_handle_control(DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) == 0 && cap.capability != 0u) {
+            probed_arch = cap.capability;
+        }
+        memset(&cap, 0, sizeof(cap));
+        cap.domain = CDSP_DOMAIN_ID;
+        cap.attribute_ID = HVX_SUPPORT_128B;
+        if (remote_handle_control(DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) == 0 && cap.capability != 0u) {
+            probed_hvx = cap.capability;
+        }
+    }
+    if (probed_arch != 0u && !q4_arch_is_supported_npu(probed_arch)) {
+        return Q4_ERR_NOT_INIT;
+    }
+
     struct remote_rpc_control_unsigned_module um;
     memset(&um, 0, sizeof(um));
     um.domain = CDSP_DOMAIN_ID;
     um.enable = 1;
     (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
 
-    const char *uri = q4_dsp_URI "&_dom=cdsp";
-    if (q4_dsp_open(uri, &c->dsp_h) != 0) return Q4_ERR_NOT_INIT;
+    bool used_alt_uri = false;
+    const char *sel_skel = NULL;
+    const char *uri = select_dsp_open_uri(probed_arch, probed_hvx, &used_alt_uri, &sel_skel);
+    int orc = q4_dsp_open(uri, &c->dsp_h);
+    if (orc != 0 && used_alt_uri) {
+        orc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &c->dsp_h);
+    }
+    if (orc != 0) return Q4_ERR_NOT_INIT;
     c->dsp_open = true;
 
     uint32_t abi = 0, hwt = 0, hvx = 0, hmx = 0, vtcm = 0, clk = 0;
@@ -15986,11 +16095,12 @@ static int and_vis_open_standalone(and_vis_npu_ctx_t *c) {
     c->ring_mapped = true;
 
     int32_t mrc = -1; uint64 r_dva = 0ULL, r_dpa = 0ULL;
-    if (q4_dsp_map_fd_va(c->dsp_h, c->ring_fd, &mrc, &r_dva, &r_dpa) != 0 || mrc != 0 || r_dva == 0ULL) {
+    const bool r_va_ok = (q4_dsp_map_fd_va(c->dsp_h, c->ring_fd, &mrc, &r_dva, &r_dpa) == 0 && mrc == 0);
+    if (r_va_ok) c->ring_va_mapped = true;
+    if (!r_va_ok || r_dva == 0ULL) {
         return Q4_ERR_NOT_INIT;
     }
-    c->ring_dva       = r_dva;
-    c->ring_va_mapped = true;
+    c->ring_dva = r_dva;
     q4_arm64_dsb_osh();
 
     uint32_t act_w = 0u;
@@ -16062,9 +16172,27 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
 
     /* 1. Lazily allocate & load transient .q4v weights (Q4_RGN_VISION_WEIGHTS = 15)
      *    #411: Align 40-bit extended SMMU slab to 16 MiB (464 MiB exact for 458.1 MiB .q4v,
-     *    matching dma40_qos_probe's verified 16 MiB floor) & zero-fill tail cleanly! */
+     *    matching dma40_qos_probe's verified 16 MiB floor) & zero-fill tail cleanly!
+     *    Pre-check VA ledger BEFORE allocating 464 MiB DMA-BUF or reading 458 MiB from UFS so
+     *    Hexagon v79 (no ext40) never spikes 464 MiB + reads 458 MiB only to fail closed. */
     const uint64_t t_alloc0 = t_open1;
     c->w_sz = (size_t)q4_align_up_u64(file_bytes, 16ULL << 20);
+    bool pre_can_ext40 = true;
+    bool pre_can_va32  = (c->eng == NULL);
+    if (c->eng && c->eng->va_ledger.initialized) {
+        q4_va_deny_reason_t deny40 = Q4_VA_ALLOW, deny32 = Q4_VA_ALLOW;
+        pre_can_ext40 = q4_va_ledger_can_map(&c->eng->va_ledger, Q4_RGN_VISION_WEIGHTS,
+                                             (uint64_t)c->w_sz, true, -1, &deny40);
+        if (!pre_can_ext40) {
+            pre_can_va32 = q4_va_ledger_can_map(&c->eng->va_ledger, Q4_RGN_VISION_WEIGHTS,
+                                                (uint64_t)c->w_sz, false, -1, &deny32);
+            if (!pre_can_va32) {
+                c->eng->va_ledger.map_refused_count++;
+                c->eng->va_ledger.last_deny_reason = deny40;
+                return Q4_ERR_OOM_VTCM;
+            }
+        }
+    }
     void *wp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, vis_rpc_flags, c->w_sz);
     if (!wp) return Q4_ERR_OOM_VTCM;
     c->w_ptr = (uint8_t *)wp;
@@ -16084,18 +16212,24 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
     }
     const uint64_t t_read1 = q4_now_ns();
 
-    /* Standalone uses fast 32-bit FASTRPC_MAP_FD first; attached LLM goes straight to 40-bit
-     * extended VA (0 B 32-bit VA pressure when T1 is full!) honoring --dma40-wb when set. */
-    const bool try_va32_first = (c->eng == NULL);
+    /* Standalone (or attached Hexagon v79 when 40-bit ext VA is unavailable and 32-bit fits)
+     * uses 32-bit FASTRPC_MAP_FD first; v81+ attached LLM uses 40-bit extended VA. */
+    const bool try_va32_first = (c->eng == NULL) || (!pre_can_ext40 && pre_can_va32);
     if (try_va32_first &&
         fastrpc_mmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, 0, c->w_sz, FASTRPC_MAP_FD) == 0) {
         int32_t mrc = -1; uint64 dva = 0ULL, dpa = 0ULL;
-        if (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0 && dva != 0ULL) {
+        const bool w32_mapped = (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0);
+        if (w32_mapped && dva != 0ULL) {
             c->w_mapped    = true;
             c->w_va_mapped = true;
             c->w_dva       = dva;
             c->w_ext40     = (q4_va_is_ext40(dva) != 0u);
+            if (c->eng && c->eng->va_ledger.initialized) {
+                (void)q4_va_ledger_record_map(&c->eng->va_ledger, Q4_RGN_VISION_WEIGHTS,
+                                              (uint64_t)c->w_sz, c->w_ext40, c->w_fd, dva, NULL);
+            }
         } else {
+            if (w32_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(h, c->w_fd, &urc); }
             (void)fastrpc_munmap(CDSP_DOMAIN_ID, c->w_fd, c->w_ptr, c->w_sz);
         }
     }
@@ -16134,10 +16268,11 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
                                           (uint64_t)c->w_sz, true, c->w_fd, 0ULL, NULL);
         }
         int32_t mrc = -1; uint64 dva = 0ULL, dpa = 0ULL;
-        if (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0 && dva != 0ULL) {
-            c->w_va_mapped = true;
-            c->w_dva       = dva;
-            c->w_ext40     = (q4_va_is_ext40(dva) != 0u);
+        const bool w40_mapped = (q4_dsp_map_fd_va(h, c->w_fd, &mrc, &dva, &dpa) == 0 && mrc == 0);
+        if (w40_mapped) c->w_va_mapped = true;
+        if (w40_mapped && dva != 0ULL) {
+            c->w_dva   = dva;
+            c->w_ext40 = (q4_va_is_ext40(dva) != 0u);
         } else {
             /* Allow Q4_OP_REGISTER_MEM to map DELAYED_EXTENDED with explicit size_bytes */
             c->w_ext40 = true;
@@ -16216,12 +16351,12 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
                                           (uint64_t)c->io_sz, false, c->io_fd, 0ULL, NULL);
         }
         int32_t imrc = -1; uint64 idva = 0ULL, idpa = 0ULL;
-        if (q4_dsp_map_fd_va(h, c->io_fd, &imrc, &idva, &idpa) != 0 ||
-            imrc != 0 || idva == 0ULL || q4_va_is_ext40(idva)) {
+        const bool io_va_ok = (q4_dsp_map_fd_va(h, c->io_fd, &imrc, &idva, &idpa) == 0 && imrc == 0);
+        if (io_va_ok) c->io_va_mapped = true;
+        if (!io_va_ok || idva == 0ULL || q4_va_is_ext40(idva)) {
             return Q4_ERR_OOM_VTCM;
         }
-        c->io_dva       = idva;
-        c->io_va_mapped = true;
+        c->io_dva = idva;
 
         q4_mem_region_t *imr = &r->regions[c->io_rgn];
         memset(imr, 0, sizeof(*imr));
@@ -16941,7 +17076,9 @@ static int ensure_q4pc_slot_ext40(q4_engine_t *eng, uint32_t slot_id) {
     }
     int32_t dmrc = -1;
     uint64 sva = 0ULL, spa = 0ULL;
-    if (q4_dsp_map_fd_va(eng->dsp_h, sfd, &dmrc, &sva, &spa) != 0 || dmrc != 0 || !q4_va_is_ext40(sva)) {
+    const bool sva_mapped = (q4_dsp_map_fd_va(eng->dsp_h, sfd, &dmrc, &sva, &spa) == 0 && dmrc == 0);
+    if (!sva_mapped || !q4_va_is_ext40(sva)) {
+        if (sva_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, sfd, &urc); }
         (void)fastrpc_munmap(CDSP_DOMAIN_ID, sfd, sp, (size_t)cap_b);
         rpcmem_free(sp);
         return -1;
@@ -20232,8 +20369,9 @@ static int ensure_df_gmask_buf(q4_engine_t *eng, size_t need_bytes) {
         }
         int32_t mrc = -1;
         uint64 sva = 0ULL, spa = 0ULL;
-        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 ||
-            mrc != 0 || sva == 0ULL || q4_va_is_ext40(sva)) {
+        const bool gm_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) == 0 && mrc == 0);
+        if (!gm_va_mapped || sva == 0ULL || q4_va_is_ext40(sva)) {
+            if (gm_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, rfd, &urc); }
             (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, alloc_b);
             rpcmem_free(rp);
             eng->df_gmask_alloc_failed = true;
@@ -22915,7 +23053,9 @@ int q4_engine_agent_dsp_init(q4_engine_t *eng, uint32_t max_hot_slots) {
         }
         int32_t mrc = -1;
         uint64 sva = 0ULL, spa = 0ULL;
-        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 || mrc != 0 || sva == 0ULL) {
+        const bool ac_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) == 0 && mrc == 0);
+        if (!ac_va_mapped || sva == 0ULL) {
+            if (ac_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, rfd, &urc); }
             (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, Q4_AGENT_CTRL_SLAB_BYTES);
             rpcmem_free(rp);
             return Q4_ERR_INTERNAL;
@@ -23166,7 +23306,9 @@ int q4_engine_agent_slot_alloc(q4_engine_t *eng,
         }
         int32_t mrc = -1;
         uint64 sva = 0ULL, spa = 0ULL;
-        if (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) != 0 || mrc != 0 || sva == 0ULL) {
+        const bool as_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) == 0 && mrc == 0);
+        if (!as_va_mapped || sva == 0ULL) {
+            if (as_va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, rfd, &urc); }
             (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, total_b);
             rpcmem_free(rp);
             return Q4_ERR_OOM_VTCM;
