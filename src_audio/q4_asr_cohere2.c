@@ -556,8 +556,16 @@ static void coh2_detect_lang_tag(const char *utf8,
 static int coh2_load_vec_f32(const q4_audio_file_t *f, const char *name, uint32_t n, float **out) {
     *out = NULL;
     const q4_audio_tensor_entry_t *te = q4_aud_find_tensor(f, name);
-    if (!te) return Q4_AUD_ERR_NOTFOUND;
-    float *buf = (float *)malloc((size_t)n * sizeof(float));
+    if (!te || te->n_dims == 0u || te->n_dims > 4u) return Q4_AUD_ERR_NOTFOUND;
+    uint64_t total = 1ULL;
+    for (uint32_t i = 0u; i < te->n_dims; i++) {
+        if (te->dims[i] == 0u || total > (uint64_t)n / (uint64_t)te->dims[i]) {
+            return Q4_AUD_ERR_FORMAT;
+        }
+        total *= (uint64_t)te->dims[i];
+    }
+    if (total != (uint64_t)n) return Q4_AUD_ERR_FORMAT;
+    float *buf = (float *)calloc((size_t)n, sizeof(float));
     if (!buf) return Q4_AUD_ERR_OOM;
     int rc = q4_aud_tensor_to_f32(f, te, buf, n);
     if (rc != Q4_AUD_OK) { free(buf); return rc; }
@@ -568,12 +576,17 @@ static int coh2_load_vec_f32(const q4_audio_file_t *f, const char *name, uint32_
 static inline int coh2_linear_cached(const q4_audio_tensor_entry_t *w_te,
                                      const uint8_t *w_data,
                                      const float *bias_opt,
+                                     uint32_t exp_out,
+                                     uint32_t exp_in,
                                      const float *X,
                                      float *Y,
                                      uint32_t M,
                                      int n_threads) {
-    if (!w_te || !w_data || w_te->n_dims < 2u) return Q4_AUD_ERR_NOTFOUND;
-    q4_aud_gemm(w_data, w_te->qtype, M, w_te->dims[0], w_te->dims[1], bias_opt, X, Y, n_threads);
+    if (!w_te || !w_data) return Q4_AUD_ERR_NOTFOUND;
+    if (w_te->n_dims != 2u || w_te->dims[0] != exp_out || w_te->dims[1] != exp_in) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    q4_aud_gemm(w_data, w_te->qtype, M, exp_out, exp_in, bias_opt, X, Y, n_threads);
     return Q4_AUD_OK;
 }
 
@@ -934,7 +947,7 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
                        (size_t)F3 * sizeof(float));
             }
         }
-        rc = coh2_linear_cached(cc->pre_out_w, cc->pre_out_data, cc->pre_out_b, flt, enc, T3, ctx->n_threads);
+        rc = coh2_linear_cached(cc->pre_out_w, cc->pre_out_data, cc->pre_out_b, c->enc_dim, cf, flt, enc, T3, ctx->n_threads);
     }
 
     free(in0);
@@ -993,7 +1006,7 @@ static int coh2_run_encoder_swiglu_cached(const q4_audio_tensor_entry_t *gate_w,
     for (size_t i = 0u; i < n_inter; i++) gate_buf[i] *= up_buf[i];
 #endif
 
-    return coh2_linear_cached(down_w, down_data, down_b, gate_buf, out_buf, T, n_threads);
+    return coh2_linear_cached(down_w, down_data, down_b, D, FFN, gate_buf, out_buf, T, n_threads);
 }
 
 typedef struct coh2_enc_mhsa_ctx_s {
@@ -1212,14 +1225,14 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
             coh2_enc_mhsa_worker(&mc, 0, 1);
         }
 
-        rc = coh2_linear_cached(L->attn_o_w, L->attn_o_data, L->attn_o_b, ctx_b, tmp_d, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->attn_o_w, L->attn_o_data, L->attn_o_b, D, D, ctx_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(x, tmp_d, td);
 
         /* 3. Conformer Conv Module: norm -> pw1 -> parallel GLU -> parallel unit-stride NEON DW1D -> SiLU -> pw2 */
         q4_aud_rmsnorm(x, L->norm_conv, xn, T, D, eps);
 
-        rc = coh2_linear_cached(L->conv_pw1_w, L->conv_pw1_data, L->conv_pw1_b, xn, pw1_b, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->conv_pw1_w, L->conv_pw1_data, L->conv_pw1_b, 2u * D, D, xn, pw1_b, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
 
         coh2_glu_ctx_t gc = { pw1_b, tmp_d, T, D, td };
@@ -1238,7 +1251,7 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
         }
         q4_aud_silu_inplace(dw_b, td);
 
-        rc = coh2_linear_cached(L->conv_pw2_w, L->conv_pw2_data, L->conv_pw2_b, dw_b, tmp_d, T, ctx->n_threads);
+        rc = coh2_linear_cached(L->conv_pw2_w, L->conv_pw2_data, L->conv_pw2_b, D, D, dw_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(x, tmp_d, td);
 
@@ -1463,14 +1476,14 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
 
         coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim, scores, att);
 
-        rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, att, proj, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, D, Q_DIM, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(h, proj, D);
 
         /* 2. Cross-Attention over precomputed encoder K_ca/V_ca (per-head q_norm, no RoPE) */
         q4_aud_rmsnorm(h, L->norm_ca, xn, 1u, D, eps);
 
-        rc = coh2_linear_cached(L->ca_q_w, L->ca_q_data, NULL, xn, q, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->ca_q_w, L->ca_q_data, NULL, Q_DIM, D, xn, q, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         if (L->ca_q_norm) coh2_rmsnorm_per_head(q, L->ca_q_norm, 1u, H, HD, eps);
         if (!L->ca_q_scale_folded) coh2_scale_inplace_f32(q, Q_DIM, scale);
@@ -1479,7 +1492,7 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         const float *cv_base = dc->ca_v + (size_t)l * dc->T_enc * dc->ca_kv_dim;
         coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim, scores, att);
 
-        rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, att, proj, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, D, Q_DIM, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(h, proj, D);
 
@@ -1497,15 +1510,15 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
                                L->ffn_up_data,   L->ffn_up_w->qtype,   NULL,
                                FFN, D, xn, gate, ctx->n_threads);
         } else {
-            rc = coh2_linear_cached(L->ffn_gate_w, L->ffn_gate_data, NULL, xn, gate, 1u, ctx->n_threads);
+            rc = coh2_linear_cached(L->ffn_gate_w, L->ffn_gate_data, NULL, FFN, D, xn, gate, 1u, ctx->n_threads);
             if (rc != Q4_AUD_OK) break;
-            rc = coh2_linear_cached(L->ffn_up_w, L->ffn_up_data, NULL, xn, up, 1u, ctx->n_threads);
+            rc = coh2_linear_cached(L->ffn_up_w, L->ffn_up_data, NULL, FFN, D, xn, up, 1u, ctx->n_threads);
             if (rc != Q4_AUD_OK) break;
             q4_aud_silu_inplace(gate, FFN);
             for (uint32_t i = 0u; i < FFN; i++) gate[i] *= up[i];
         }
 
-        rc = coh2_linear_cached(L->ffn_down_w, L->ffn_down_data, NULL, gate, proj, 1u, ctx->n_threads);
+        rc = coh2_linear_cached(L->ffn_down_w, L->ffn_down_data, NULL, D, FFN, gate, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(h, proj, D);
     }
@@ -1925,6 +1938,7 @@ static int coh2_compute_ca_kv_slice(const q4_asr_cohere2_ctx_t *ctx,
     float *enc_proj = (float *)malloc((size_t)T_slice * c->dec_dim * sizeof(float));
     if (!enc_proj) return Q4_AUD_ERR_OOM;
     int rc = coh2_linear_cached(cc->dec_bridge_w, cc->dec_bridge_data, NULL,
+                                c->dec_dim, c->enc_dim,
                                 enc_slice, enc_proj, T_slice, ctx->n_threads);
     const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
 
@@ -2669,8 +2683,19 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
         return Q4_AUD_ERR_NOTFOUND;
     }
 
-    if (c->vocab_size > 1048576u || c->enc_layers > 256u || c->dec_layers > 256u ||
-        c->n_fft < 2u || c->n_fft > 65536u || c->n_mel_bins == 0u || c->n_mel_bins > 4096u ||
+    if (c->vocab_size == 0u || c->vocab_size > 1048576u ||
+        c->enc_layers > 256u || c->dec_layers > 256u ||
+        c->enc_dim == 0u || c->enc_dim > 16384u ||
+        c->dec_dim == 0u || c->dec_dim > 16384u ||
+        c->enc_ffn_dim == 0u || c->enc_ffn_dim > 65536u ||
+        c->dec_ffn_dim == 0u || c->dec_ffn_dim > 65536u ||
+        c->subsampling_conv_ch == 0u || c->subsampling_conv_ch > 4096u ||
+        c->enc_head_dim == 0u || c->enc_head_dim > 512u ||
+        c->dec_head_dim == 0u || c->dec_head_dim > 512u ||
+        (uint64_t)c->dec_heads * (uint64_t)c->dec_head_dim == 0ULL ||
+        (uint64_t)c->dec_heads * (uint64_t)c->dec_head_dim > 65536ULL ||
+        c->n_fft < 2u || c->n_fft > 65536u ||
+        c->n_mel_bins < 8u || c->n_mel_bins > 4096u ||
         c->win_length > 65536u || c->hop_length == 0u || c->hop_length > 65536u) {
         if (err_buf && err_cap > 0u) {
             snprintf(err_buf, err_cap, "q4_asr_cohere2_open: invalid model dimensions");

@@ -164,28 +164,31 @@ int q4_img_tokcache_build_edge_mask_latent(const float *latents_chw,
     }
     const uint32_t hp = h_lat >> 1u;
     const uint32_t wp = w_lat >> 1u;
-    size_t n_tok_sz = 0u, sp_sz = 0u, mean_el = 0u, mean_bytes = 0u, tok_f_bytes = 0u;
-    if (!tokcache_mul_sz((size_t)hp, (size_t)wp, &n_tok_sz) ||
+    size_t n_tok_sz = 0u, sp_sz = 0u, lat_el = 0u, lat_bytes = 0u, mean_el = 0u, mean_bytes = 0u, tok_d_bytes = 0u;
+    if (hp > (uint32_t)(INT32_MAX - 2) || wp > (uint32_t)(INT32_MAX - 2) ||
+        !tokcache_mul_sz((size_t)hp, (size_t)wp, &n_tok_sz) ||
         n_tok_sz == 0u || n_tok_sz > (size_t)UINT32_MAX ||
         !tokcache_mul_sz((size_t)h_lat, (size_t)w_lat, &sp_sz) ||
+        !tokcache_mul_sz(sp_sz, (size_t)c_lat, &lat_el) ||
+        !tokcache_mul_sz(lat_el, sizeof(float), &lat_bytes) ||
         !tokcache_mul_sz(n_tok_sz, (size_t)c_lat, &mean_el) ||
         !tokcache_mul_sz(mean_el, sizeof(float), &mean_bytes) ||
-        !tokcache_mul_sz(n_tok_sz, sizeof(float), &tok_f_bytes)) {
+        !tokcache_mul_sz(n_tok_sz, sizeof(double), &tok_d_bytes)) {
         return TOKCACHE_ERR_ARG;
     }
     const uint32_t n_tok = (uint32_t)n_tok_sz;
-    if (!or_into_existing) {
-        memset(out_edge_mask, 0, n_tok_sz);
-    }
 
-    float *patch_mean = (float *)calloc(mean_el, sizeof(float));
-    float *patch_l1   = (float *)calloc(n_tok_sz, sizeof(float));
-    float *patch_sub  = (float *)calloc(n_tok_sz, sizeof(float));
+    float  *patch_mean = (float  *)calloc(mean_el, sizeof(float));
+    double *patch_l1   = (double *)calloc(n_tok_sz, sizeof(double));
+    double *patch_sub  = (double *)calloc(n_tok_sz, sizeof(double));
     if (!patch_mean || !patch_l1 || !patch_sub) {
         free(patch_mean);
         free(patch_l1);
         free(patch_sub);
         return TOKCACHE_ERR_OOM;
+    }
+    if (!or_into_existing) {
+        memset(out_edge_mask, 0, n_tok_sz);
     }
 
     /* Pass 1: compute per-patch mean vector [C], L1 norm, and 2x2 sub-pixel contrast.
@@ -217,21 +220,22 @@ int q4_img_tokcache_build_edge_mask_latent(const float *latents_chw,
                     patch_mean[pm_i] = 0.0f;
                     continue;
                 }
-                const float m = 0.25f * ((v00 + v01) + (v10 + v11));
-                patch_mean[pm_i] = m;
-                l1 += fabs((double)m);
+                const double md = 0.25 * (((double)v00 + (double)v01) +
+                                          ((double)v10 + (double)v11));
+                patch_mean[pm_i] = (float)md;
+                l1 += fabs(md);
                 /* Max sub-pixel deviation from patch mean across the 4 sub-pixels */
-                const double d00 = fabs((double)v00 - (double)m);
-                const double d01 = fabs((double)v01 - (double)m);
-                const double d10 = fabs((double)v10 - (double)m);
-                const double d11 = fabs((double)v11 - (double)m);
+                const double d00 = fabs((double)v00 - md);
+                const double d01 = fabs((double)v01 - md);
+                const double d10 = fabs((double)v10 - md);
+                const double d11 = fabs((double)v11 - md);
                 double dmax = (d00 > d01) ? d00 : d01;
                 if (d10 > dmax) dmax = d10;
                 if (d11 > dmax) dmax = d11;
                 sub_dev += dmax;
             }
-            patch_l1[tok_idx]  = (float)l1;
-            patch_sub[tok_idx] = (float)sub_dev;
+            patch_l1[tok_idx]  = l1;
+            patch_sub[tok_idx] = sub_dev;
             global_l1_sum += l1;
             if (nonfinite) {
                 /* Fail-closed: non-finite patch is always protected for exact compute */
@@ -312,19 +316,22 @@ int q4_img_tokcache_build_edge_mask_features(const float *feat_tok_d,
     if (!feat_tok_d || !cfg || !out_edge_mask || hp == 0u || wp == 0u || dim == 0u) {
         return TOKCACHE_ERR_ARG;
     }
-    size_t n_tok_sz = 0u, tok_f_bytes = 0u;
-    if (!tokcache_mul_sz((size_t)hp, (size_t)wp, &n_tok_sz) ||
+    size_t n_tok_sz = 0u, feat_el = 0u, feat_bytes = 0u, tok_d_bytes = 0u;
+    if (hp > (uint32_t)(INT32_MAX - 2) || wp > (uint32_t)(INT32_MAX - 2) ||
+        !tokcache_mul_sz((size_t)hp, (size_t)wp, &n_tok_sz) ||
         n_tok_sz == 0u || n_tok_sz > (size_t)UINT32_MAX ||
-        !tokcache_mul_sz(n_tok_sz, sizeof(float), &tok_f_bytes)) {
+        !tokcache_mul_sz(n_tok_sz, (size_t)dim, &feat_el) ||
+        !tokcache_mul_sz(feat_el, sizeof(float), &feat_bytes) ||
+        !tokcache_mul_sz(n_tok_sz, sizeof(double), &tok_d_bytes)) {
         return TOKCACHE_ERR_ARG;
     }
     const uint32_t n_tok = (uint32_t)n_tok_sz;
+
+    double *tok_l1 = (double *)calloc(n_tok_sz, sizeof(double));
+    if (!tok_l1) return TOKCACHE_ERR_OOM;
     if (!or_into_existing) {
         memset(out_edge_mask, 0, n_tok_sz);
     }
-
-    float *tok_l1 = (float *)calloc(n_tok_sz, sizeof(float));
-    if (!tok_l1) return TOKCACHE_ERR_OOM;
 
     double global_l1_sum = 0.0;
     for (uint32_t t = 0u; t < n_tok; t++) {
@@ -336,7 +343,7 @@ int q4_img_tokcache_build_edge_mask_features(const float *feat_tok_d,
             if (!isfinite(v)) { nonfinite = true; continue; }
             l1 += fabs((double)v);
         }
-        tok_l1[t] = (float)l1;
+        tok_l1[t] = l1;
         global_l1_sum += l1;
         if (nonfinite) out_edge_mask[t] |= Q4_IMG_TOKCACHE_EDGE_CORE;
     }
@@ -420,8 +427,9 @@ int q4_img_tokcache_plan_step(q4_img_tokcache_state_t *st,
     if (out_plan) memset(out_plan, 0, sizeof(*out_plan));
     if (!st || !cfg || !u_pre0 || !u_post0 ||
         st->n_img_tok == 0u || st->dim == 0u ||
-        !st->prev_delta0 || !st->tok_action ||
-        !st->active_indices || !st->reuse_indices) {
+        !st->prev_delta0 || !st->cached_res1_29 ||
+        (st->has_deriv && !st->res1_29_deriv) ||
+        !st->tok_action || !st->active_indices || !st->reuse_indices) {
         if (out_plan) out_plan->reason = Q4_IMG_TOKCACHE_REASON_BAD_ARGS;
         return TOKCACHE_ERR_ARG;
     }
@@ -445,7 +453,7 @@ int q4_img_tokcache_plan_step(q4_img_tokcache_state_t *st,
         tokcache_fill_all_compute(st, out_plan, Q4_IMG_TOKCACHE_REASON_WARMUP);
         return TOKCACHE_OK;
     }
-    if (total_steps <= cfg->tail_steps || step_idx + cfg->tail_steps >= total_steps) {
+    if (total_steps <= cfg->tail_steps || step_idx >= total_steps - cfg->tail_steps) {
         tokcache_fill_all_compute(st, out_plan, Q4_IMG_TOKCACHE_REASON_TAIL);
         return TOKCACHE_OK;
     }
@@ -562,12 +570,18 @@ int q4_img_tokcache_gather_active(const q4_img_tokcache_state_t *st,
         !u_compact || !cos_compact || !sin_compact ||
         !out_n_active_img_pad || !out_n_compact_tot ||
         st->n_img_tok == 0u || st->dim == 0u ||
+        st->n_active > st->n_img_tok ||
+        (st->n_active > 0u && !st->active_indices) ||
+        st->n_active > UINT32_MAX - 31u ||
         n_img_pad < st->n_img_tok || rope_half_dim == 0u) {
         return TOKCACHE_ERR_ARG;
     }
     const uint32_t D         = st->dim;
     const uint32_t n_act     = st->n_active;
     const uint32_t n_act_pad = (n_act + 31u) & ~31u;
+    if (n_act_pad > n_img_pad || n_cap_pad > UINT32_MAX - n_act_pad) {
+        return TOKCACHE_ERR_ARG;
+    }
     const uint32_t n_tot     = n_act_pad + n_cap_pad;
 
     /* Gather active image tokens preserving exact 3D mRoPE (cos, sin) and valid mask */
@@ -658,17 +672,26 @@ int q4_img_tokcache_scatter_and_reuse(q4_img_tokcache_state_t *st,
                                       uint32_t step_idx,
                                       float *u_full_out) {
     if (!st || !u_post0 || (st->n_active > 0u && !u_compact_out) || !u_full_out ||
-        st->n_img_tok == 0u || st->dim == 0u) {
+        st->n_img_tok == 0u || st->dim == 0u ||
+        st->n_active > st->n_img_tok || st->n_reuse > st->n_img_tok ||
+        (st->n_active > 0u && !st->active_indices) ||
+        (st->n_reuse > 0u && (!st->reuse_indices || !st->cached_res1_29 ||
+                              (st->has_deriv && !st->res1_29_deriv)))) {
         return TOKCACHE_ERR_ARG;
     }
-    const uint32_t D = st->dim;
-    /* Scatter exact computed active tokens verbatim into their exact grid slots */
     for (uint32_t ai = 0u; ai < st->n_active; ai++) {
+        if (st->active_indices[ai] >= st->n_img_tok) return TOKCACHE_ERR_ARG;
+    }
+    for (uint32_t ri = 0u; ri < st->n_reuse; ri++) {
+        if (st->reuse_indices[ri] >= st->n_img_tok) return TOKCACHE_ERR_ARG;
+    }
+    const uint32_t D = st->dim;
+    /* Scatter exact computed active tokens verbatim (descending for in-place alias safety) */
+    for (uint32_t ai = st->n_active; ai-- > 0u; ) {
         const uint32_t t = st->active_indices[ai];
-        if (t >= st->n_img_tok) return TOKCACHE_ERR_ARG;
-        memcpy(u_full_out    + (size_t)t * D,
-               u_compact_out + (size_t)ai * D,
-               (size_t)D * sizeof(float));
+        memmove(u_full_out    + (size_t)t * D,
+                u_compact_out + (size_t)ai * D,
+                (size_t)D * sizeof(float));
     }
     /* Apply TaylorSeer-O1 ONLY to converged flat-background REUSE tokens */
     tokcache_apply_taylor_reuse_tokens(st, u_post0, step_idx, u_full_out);
@@ -685,14 +708,23 @@ int q4_img_tokcache_apply_protected_blend(q4_img_tokcache_state_t *st,
                                           uint32_t step_idx,
                                           float *u_out) {
     if (!st || !u_post0 || !u_exact_full || !u_out ||
-        st->n_img_tok == 0u || st->dim == 0u) {
+        st->n_img_tok == 0u || st->dim == 0u ||
+        st->n_active > st->n_img_tok || st->n_reuse > st->n_img_tok ||
+        (st->n_active > 0u && !st->active_indices) ||
+        (st->n_reuse > 0u && (!st->reuse_indices || !st->cached_res1_29 ||
+                              (st->has_deriv && !st->res1_29_deriv)))) {
         return TOKCACHE_ERR_ARG;
+    }
+    for (uint32_t ai = 0u; ai < st->n_active; ai++) {
+        if (st->active_indices[ai] >= st->n_img_tok) return TOKCACHE_ERR_ARG;
+    }
+    for (uint32_t ri = 0u; ri < st->n_reuse; ri++) {
+        if (st->reuse_indices[ri] >= st->n_img_tok) return TOKCACHE_ERR_ARG;
     }
     const uint32_t D = st->dim;
     /* Preserve 100% of COMPUTE (Arabic glyph/edge/halo/drifting) tokens bit-exact! */
     for (uint32_t ai = 0u; ai < st->n_active; ai++) {
         const uint32_t t = st->active_indices[ai];
-        if (t >= st->n_img_tok) return TOKCACHE_ERR_ARG;
         if (u_out != u_exact_full) {
             memcpy(u_out        + (size_t)t * D,
                    u_exact_full + (size_t)t * D,

@@ -18,6 +18,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +75,9 @@ struct q4_img_engine {
     flux2_mod_cache_t       f2_mod_cache;
     te_prompt_cache_t       te_cache;
     q4_img_dsp_caps_t       caps;
+    pthread_mutex_t         cancel_mu;
+    bool                    cancel_mu_inited;
+    bool                    dsp_active_init;
     _Atomic bool            cancel_flag;
     _Atomic bool            cancel_armed_preempt;
     _Atomic bool            local_yielded;
@@ -283,6 +287,12 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_img_engine_open: OOM");
         return Q4_IMG_ERR_OOM;
     }
+    if (pthread_mutex_init(&eng->cancel_mu, NULL) != 0) {
+        free(eng);
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_img_engine_open: mutex init failed");
+        return Q4_IMG_ERR_OOM;
+    }
+    eng->cancel_mu_inited = true;
     atomic_init(&eng->cancel_flag, false);
     atomic_init(&eng->cancel_armed_preempt, false);
     atomic_init(&eng->local_yielded, false);
@@ -319,10 +329,12 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
 
     if (!cfg->force_cpu_ref) {
         eng->rpc = q4_img_fastrpc_open(cfg->dsp_lib_dir, &eng->caps);
+        eng->dsp_active_init = eng->caps.dsp_active;
         if (eng->vae) {
             eng->vae_ocl_cache = q4_img_vae_ocl_cache_create();
         }
     } else {
+        eng->dsp_active_init = false;
         snprintf(eng->caps.backend_name, sizeof(eng->caps.backend_name), "cpu-ref");
     }
 
@@ -341,11 +353,13 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
 
 void q4_img_engine_cancel(q4_img_engine_t *eng) {
     if (!eng) return;
+    pthread_mutex_lock(&eng->cancel_mu);
     atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
-    if (eng->rpc && eng->caps.dsp_active) {
+    if (eng->rpc && eng->dsp_active_init) {
         atomic_store_explicit(&eng->cancel_armed_preempt, true, memory_order_release);
         (void)q4_img_fastrpc_request_preempt(eng->rpc, false);
     }
+    pthread_mutex_unlock(&eng->cancel_mu);
 }
 
 static bool eng_is_preempt_requested(const q4_img_engine_t *eng) {
@@ -364,9 +378,21 @@ static bool eng_auto_yield_requested(const q4_img_engine_t *eng) {
 
 static void eng_clear_cancel_preempt_latch(q4_img_engine_t *eng) {
     if (!eng) return;
+    pthread_mutex_lock(&eng->cancel_mu);
     if (atomic_exchange_explicit(&eng->cancel_armed_preempt, false, memory_order_acq_rel)) {
         (void)q4_img_engine_clear_preempt(eng);
     }
+    pthread_mutex_unlock(&eng->cancel_mu);
+}
+
+static void eng_reset_cancel_for_generate(q4_img_engine_t *eng) {
+    if (!eng) return;
+    pthread_mutex_lock(&eng->cancel_mu);
+    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    if (atomic_exchange_explicit(&eng->cancel_armed_preempt, false, memory_order_acq_rel)) {
+        (void)q4_img_engine_clear_preempt(eng);
+    }
+    pthread_mutex_unlock(&eng->cancel_mu);
 }
 
 int q4_img_engine_yield_vtcm(q4_img_engine_t *eng,
@@ -565,6 +591,10 @@ void q4_img_engine_close(q4_img_engine_t *eng) {
     q4_img_file_close(eng->vae);
     q4_img_file_close(eng->te);
     q4_img_file_close(eng->dit);
+    if (eng->cancel_mu_inited) {
+        (void)pthread_mutex_destroy(&eng->cancel_mu);
+        eng->cancel_mu_inited = false;
+    }
     free(eng);
     purge_host_allocator();
 }
@@ -1962,8 +1992,7 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     }
 
     const uint64_t t_total0 = q4_img_now_ns();
-    eng_clear_cancel_preempt_latch(eng);
-    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    eng_reset_cancel_for_generate(eng);
     eng_set_err(eng, "");
 
     if (eng_is_preempt_requested(eng)) {

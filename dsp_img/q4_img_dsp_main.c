@@ -1249,8 +1249,8 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         }
     }
 
-    if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     if (n_img > 0u) {
+        if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
         rc = img_run_gemm_helper(s, &p->w_img_proj, o_all + (size_t)n_txt * H, mod_buf, n_img, op_f);
         if (rc != Q4_OK) return rc;
         {

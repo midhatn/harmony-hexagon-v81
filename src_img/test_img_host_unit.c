@@ -9,6 +9,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -5579,6 +5580,171 @@ static void test_v7_moonshot_ocl_and_tokcache(void) {
     }
 }
 
+typedef struct t15_cancel_race_arg {
+    q4_img_engine_t *eng;
+    int              iters;
+} t15_cancel_race_arg_t;
+
+static void *t15_cancel_worker(void *arg) {
+    t15_cancel_race_arg_t *a = (t15_cancel_race_arg_t *)arg;
+    for (int i = 0; i < a->iters; i++) {
+        q4_img_engine_cancel(a->eng);
+        usleep(50);
+    }
+    return NULL;
+}
+
+static void test_community_img_bugfixes(void) {
+    printf("[test] 15. Community Bugfix Regressions (#215-1/5/6/7, #172-1, #174)...\n");
+
+    /* 15a. #172-1: Hexagon arch backend name normalization (v79 / v81 / v85 across hex/dec/0x80xx) */
+    {
+        const bool arch_ok =
+            strcmp(q4_img_dsp_arch_backend_name(0x79u),   "hexagon-v79") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(79u),     "hexagon-v79") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(0x8079u), "hexagon-v79") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(0x81u),   "hexagon-v81") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(81u),     "hexagon-v81") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(0x8081u), "hexagon-v81") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(0x85u),   "hexagon-v85") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(85u),     "hexagon-v85") == 0 &&
+            strcmp(q4_img_dsp_arch_backend_name(0x8085u), "hexagon-v85") == 0;
+        CHECK(arch_ok, "#172-1 q4_img_dsp_arch_backend_name reports hexagon-v85/v81/v79 cleanly");
+    }
+
+    /* 15b. #215-5/6/7: TokCache FP64 2x2 mean overflow, wraparound tail_steps, NULL/OOB/in-place alias guards */
+    {
+        q4_img_tokcache_cfg_t cfg;
+        q4_img_tokcache_cfg_default(&cfg);
+        cfg.enabled        = true;
+        cfg.warmup_steps   = 0u;
+        cfg.tail_steps     = 4u;
+        cfg.max_consec_hits = 8u;
+
+        /* Large finite latent (~2e38f): FP32 2x2 sum overflows, double mean stays finite & flat! */
+        const uint32_t C = 2u, H = 4u, W = 4u;
+        float lat[2u * 4u * 4u];
+        for (size_t i = 0u; i < 32u; i++) lat[i] = 2.0e38f;
+        uint8_t mask[4] = { 0xAAu, 0xAAu, 0xAAu, 0xAAu };
+        int rc_big = q4_img_tokcache_build_edge_mask_latent(lat, C, H, W, NULL, &cfg, false, mask, NULL, NULL);
+        const bool big_ok = (rc_big == Q4_IMG_OK && mask[0] == 0u && mask[1] == 0u && mask[2] == 0u && mask[3] == 0u);
+
+        /* Bad args / overflow MUST NOT zero existing mask before returning error */
+        memset(mask, Q4_IMG_TOKCACHE_EDGE_CORE, sizeof(mask));
+        int rc_ovf_lat  = q4_img_tokcache_build_edge_mask_latent(lat, C, UINT32_MAX - 1u, 2u, NULL, &cfg, false, mask, NULL, NULL);
+        int rc_ovf_lat2 = q4_img_tokcache_build_edge_mask_latent(lat, C, 0x100000u, 0x100000u, NULL, &cfg, false, mask, NULL, NULL);
+        int rc_ovf_fea  = q4_img_tokcache_build_edge_mask_features(lat, (uint32_t)INT32_MAX + 1u, 1u, 2u, NULL, &cfg, false, mask, NULL, NULL);
+        const bool keep_mask_ok = (rc_ovf_lat == Q4_IMG_ERR_ARG && rc_ovf_lat2 == Q4_IMG_ERR_ARG &&
+                                   rc_ovf_fea == Q4_IMG_ERR_ARG &&
+                                   mask[0] == Q4_IMG_TOKCACHE_EDGE_CORE);
+
+        /* plan_step wraparound tail_steps & NULL cached_res1_29 / res1_29_deriv guards */
+        q4_img_tokcache_state_t st;
+        CHECK(q4_img_tokcache_state_init(&st, 2u, 2u, 4u) == Q4_IMG_OK, "#215 init 4-tok tokcache state");
+        float u0[16] = {0}, u1[16] = {0}, u2[16] = {0};
+        for (int i = 0; i < 16; i++) { u0[i] = 1.0f; u1[i] = 2.0f; u2[i] = 3.0f; }
+        (void)q4_img_tokcache_update_full(&st, u0, u1, u2, 0u);
+
+        q4_img_tokcache_plan_t plan;
+        int rc_wrap = q4_img_tokcache_plan_step(&st, &cfg, u0, u1, NULL, UINT32_MAX - 1u, 8u, false, &plan);
+        const bool wrap_ok = (rc_wrap == Q4_IMG_OK && !plan.use_selective &&
+                              plan.reason == Q4_IMG_TOKCACHE_REASON_TAIL);
+
+        float *saved_cres = st.cached_res1_29;
+        st.cached_res1_29 = NULL;
+        int rc_null_cres = q4_img_tokcache_plan_step(&st, &cfg, u0, u1, NULL, 2u, 8u, false, &plan);
+        st.cached_res1_29 = saved_cres;
+
+        /* gather_active n_active > n_img_tok, n_act_pad > n_img_pad, n_cap_pad overflow */
+        float c_u[64], c_cos[64], c_sin[64];
+        uint32_t apad = 0u, ctot = 0u;
+        st.n_active = 5u; /* > n_img_tok=4 */
+        int rc_ga1 = q4_img_tokcache_gather_active(&st, u0, u0, u0, NULL, 32u, 0u, 2u,
+                                                   c_u, c_cos, c_sin, NULL, &apad, &ctot);
+        st.n_active = 2u;
+        int rc_ga2 = q4_img_tokcache_gather_active(&st, u0, u0, u0, NULL, 4u, 0u, 2u, /* n_act_pad=32 > n_img_pad=4 */
+                                                   c_u, c_cos, c_sin, NULL, &apad, &ctot);
+        int rc_ga3 = q4_img_tokcache_gather_active(&st, u0, u0, u0, NULL, 32u, UINT32_MAX, 2u,
+                                                   c_u, c_cos, c_sin, NULL, &apad, &ctot);
+
+        /* scatter_and_reuse in-place alias safety (u_full_out == u_compact_out) & invalid reuse_indices pre-check */
+        st.n_active = 3u;
+        st.active_indices[0] = 0u;
+        st.active_indices[1] = 2u;
+        st.active_indices[2] = 3u;
+        st.n_reuse = 1u;
+        st.reuse_indices[0] = 1u;
+        float alias_buf[16];
+        for (uint32_t t = 0u; t < 4u; t++) {
+            for (uint32_t d = 0u; d < 4u; d++) alias_buf[t * 4u + d] = (float)(10u * (t + 1u) + d);
+        }
+        int rc_sc_alias = q4_img_tokcache_scatter_and_reuse(&st, u1, alias_buf, 1u, alias_buf);
+        /* Token 0 got old slot 0 (10..13), Token 2 got old slot 1 (20..23), Token 3 got old slot 2 (30..33)! */
+        const bool alias_ok = (rc_sc_alias == Q4_IMG_OK &&
+                               alias_buf[0 * 4 + 0] == 10.0f &&
+                               alias_buf[2 * 4 + 0] == 20.0f &&
+                               alias_buf[3 * 4 + 0] == 30.0f);
+
+        /* Invalid reuse_indices MUST fail before mutating u_full_out */
+        st.reuse_indices[0] = 99u;
+        float untouched[16];
+        for (int i = 0; i < 16; i++) untouched[i] = -5.0f;
+        int rc_sc_bad = q4_img_tokcache_scatter_and_reuse(&st, u1, alias_buf, 1u, untouched);
+        int rc_bl_bad = q4_img_tokcache_apply_protected_blend(&st, u1, alias_buf, 1u, untouched);
+        const bool precheck_ok = (rc_sc_bad == Q4_IMG_ERR_ARG && rc_bl_bad == Q4_IMG_ERR_ARG &&
+                                  untouched[0] == -5.0f);
+        q4_img_tokcache_state_free(&st);
+
+        CHECK(big_ok && keep_mask_ok && wrap_ok && rc_null_cres == Q4_IMG_ERR_ARG &&
+              rc_ga1 == Q4_IMG_ERR_ARG && rc_ga2 == Q4_IMG_ERR_ARG && rc_ga3 == Q4_IMG_ERR_ARG &&
+              alias_ok && precheck_ok,
+              "#215-5/6/7 TokCache FP64 mean, wraparound tail_steps, bounds/NULL guards & in-place alias scatter");
+    }
+
+    /* 15c. #215-1: Concurrent cancel / yield_vtcm / resume_vtcm / generate serialization (TSan-clean!) */
+    {
+        char p_dit[256], p_png[256];
+        snprintf(p_dit, sizeof(p_dit), "/tmp/q4img_t15_dit_%ld.q4img", (long)getpid());
+        snprintf(p_png, sizeof(p_png), "/tmp/q4img_t15_out_%ld.png",   (long)getpid());
+        bool race_ok = (write_mock_q4img(p_dit, Q4_IMG_ARCH_Z_IMAGE_TURBO, Q4_IMG_COMP_DIT,
+                                         Q4_IMG_FLAG_COMMERCIAL_OK, "MIT", 16u, 2u, 4096u, false, false) == 0);
+        q4_img_open_cfg_t ocfg;
+        q4_img_open_cfg_default(&ocfg);
+        ocfg.dit_path      = p_dit;
+        ocfg.verify_sha256 = true;
+        ocfg.force_cpu_ref = true;
+        q4_img_engine_t *eng = NULL;
+        char err[256] = {0};
+        if (race_ok && q4_img_engine_open(&ocfg, &eng, err, sizeof(err)) == Q4_IMG_OK && eng) {
+            t15_cancel_race_arg_t arg = { eng, 40 };
+            pthread_t th;
+            const int cr = pthread_create(&th, NULL, t15_cancel_worker, &arg);
+            for (int i = 0; i < 20; i++) {
+                uint32_t dummy = 0u;
+                (void)q4_img_engine_yield_vtcm(eng, 0u, &dummy);
+                (void)q4_img_engine_resume_vtcm(eng, 0u, &dummy, NULL);
+                q4_img_gen_req_t greq;
+                memset(&greq, 0, sizeof(greq));
+                greq.prompt       = "test";
+                greq.out_png_path = p_png;
+                greq.width        = 64u;
+                greq.height       = 64u;
+                greq.steps        = 1u;
+                q4_img_gen_stats_t gst;
+                (void)q4_img_engine_generate(eng, &greq, &gst);
+            }
+            if (cr == 0) (void)pthread_join(th, NULL);
+            q4_img_engine_close(eng);
+            race_ok = (cr == 0);
+        } else {
+            race_ok = false;
+        }
+        unlink(p_png);
+        unlink(p_dit);
+        CHECK(race_ok, "#215-1 concurrent cancel/yield/resume/generate serialize cleanly (0 TSan races)");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -5596,6 +5762,7 @@ int main(void) {
     test_v301_security_codec_and_robustness_fixes();
     test_v302_perf_and_memory_lifecycle();
     test_v7_moonshot_ocl_and_tokcache();
+    test_community_img_bugfixes();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

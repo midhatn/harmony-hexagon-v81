@@ -2014,9 +2014,13 @@ int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
         float *tc_pre0  = d->tokcache_st_ready ? (float *)malloc(tc_el * sizeof(float)) : NULL;
         float *tc_post0 = d->tokcache_st_ready ? (float *)malloc(tc_el * sizeof(float)) : NULL;
         if (d->tokcache_st_ready && tc_pre0 && tc_post0) {
-            (void)q4_img_tokcache_build_edge_mask_latent(latents_gchw, 16u, h_lat, w_lat,
-                                                         NULL, &d->tokcache_cfg, false,
-                                                         d->tokcache_st.edge_mask, NULL, NULL);
+            const int em_rc = q4_img_tokcache_build_edge_mask_latent(latents_gchw, 16u, h_lat, w_lat,
+                                                                     NULL, &d->tokcache_cfg, false,
+                                                                     d->tokcache_st.edge_mask, NULL, NULL);
+            if (em_rc != Q4_IMG_OK && d->tokcache_st.edge_mask) {
+                /* Fail closed on OOM/error: protect every token for exact compute */
+                memset(d->tokcache_st.edge_mask, Q4_IMG_TOKCACHE_EDGE_CORE, (size_t)n_target_tok);
+            }
             memcpy(tc_pre0, U, tc_el * sizeof(float));
             /* Block 0 runs full sequence (n_blks == 1 -> flushes L2 cleanly before host reads!) */
             rc = run_ming_s3_sequence(d, &d->layers[0], 1u,
@@ -2111,11 +2115,23 @@ int q4_img_ming_dit_step_vpred_layers(q4_img_ming_dit_t *d,
         } else {
             free(tc_post0);
             free(tc_pre0);
+            if (d->tokcache_st_ready) {
+                d->tokcache_st.prev_valid  = false;
+                d->tokcache_st.has_deriv   = false;
+                d->tokcache_st.consec_hits = 0u;
+                memset(&d->tokcache_last_plan, 0, sizeof(d->tokcache_last_plan));
+            }
             rc = run_ming_s3_sequence(d, d->layers, d->n_layers,
                                       U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
                                       false, 0u, step_idx, total_steps, io_pcycles);
         }
     } else {
+        if (d->tokcache_st_ready) {
+            d->tokcache_st.prev_valid  = false;
+            d->tokcache_st.has_deriv   = false;
+            d->tokcache_st.consec_hits = 0u;
+            memset(&d->tokcache_last_plan, 0, sizeof(d->tokcache_last_plan));
+        }
         rc = run_ming_s3_sequence(d, d->layers, d->n_layers,
                                   U, n_tot, t_emb, d->cache_ucos, d->cache_usin, d->cache_umask,
                                   !has_ref, n_target_tok, step_idx, total_steps, io_pcycles);

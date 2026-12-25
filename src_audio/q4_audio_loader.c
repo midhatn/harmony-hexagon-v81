@@ -1027,11 +1027,17 @@ int q4_aud_tensor_to_f32(const q4_audio_file_t *f,
         for (size_t r = 0u; r < outer; r++) {
             q4_aud_dequantize_q5_0_4x4_row(data, (uint32_t)r, inner, out_f32 + r * inner);
         }
+        if (total_elems < max_elems) {
+            memset(out_f32 + total_elems, 0, (max_elems - total_elems) * sizeof(float));
+        }
         return Q4_AUD_OK;
     }
     const size_t rstride = row_byte_stride(te->qtype, inner);
     for (size_t r = 0u; r < outer; r++) {
         dequant_row(data + r * rstride, te->qtype, inner, out_f32 + r * inner);
+    }
+    if (total_elems < max_elems) {
+        memset(out_f32 + total_elems, 0, (max_elems - total_elems) * sizeof(float));
     }
     return Q4_AUD_OK;
 }
@@ -3186,8 +3192,11 @@ int q4_aud_linear_tensor(const q4_audio_file_t *f,
     float *bias_tmp = NULL;
     const float *bias_ptr = NULL;
     if (b_te_opt) {
+        if (b_te_opt->n_dims != 1u || b_te_opt->dims[0] != N) {
+            return Q4_AUD_ERR_FORMAT;
+        }
         const uint8_t *braw = q4_aud_tensor_data(f, b_te_opt);
-        if (b_te_opt->qtype == (uint32_t)Q4_AUD_QT_F32 && b_te_opt->dims[0] >= N &&
+        if (b_te_opt->qtype == (uint32_t)Q4_AUD_QT_F32 &&
             braw && (((uintptr_t)braw) & (sizeof(float) - 1u)) == 0u) {
             bias_ptr = (const float *)braw;
         } else {
@@ -3720,6 +3729,240 @@ void q4_aud_apply_rope_interleaved(float *x, uint32_t n_tok, uint32_t pos_offset
             }
         }
     }
+}
+
+/* =========================================================================
+ * 7. App-Private Verified-Pack Stamp Cache (#171 / #83)
+ * ========================================================================= */
+
+#define Q4_AUD_VSTAMP_MAGIC   0x53413451u /* "Q4AS" */
+#define Q4_AUD_VSTAMP_VERSION 1u
+
+typedef struct q4_aud_verify_stamp {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_size;
+    int64_t  mtim_sec;
+    int64_t  mtim_nsec;
+    uint8_t  hdr_sha256[32];
+    uint8_t  stamp_sha256[32];
+} q4_aud_verify_stamp_t;
+
+static _Atomic uint32_t g_aud_vstamp_seq = 0u;
+
+static int aud_vcache_pread_all(int fd, uint64_t off, void *dst, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0u;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return Q4_AUD_ERR_IO;
+        }
+        if (r == 0) return Q4_AUD_ERR_IO;
+        got += (size_t)r;
+    }
+    return Q4_AUD_OK;
+}
+
+static bool aud_vcache_path_is_forbidden_tmp(const char *path) {
+    if (!path || !path[0]) return true;
+    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+        const size_t n = strlen(k_bad[i]);
+        if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
+            return true;
+        }
+    }
+    if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
+    const size_t plen = strlen(path);
+    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;
+    if (plen >= 3u && strncmp(path, "../", 3u) == 0) return true;
+    return false;
+}
+
+static bool aud_vcache_verify_private_dir(const char *dir, bool create_if_missing) {
+    if (aud_vcache_path_is_forbidden_tmp(dir)) return false;
+    if (create_if_missing) {
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
+    struct stat st;
+    if (lstat(dir, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid != getuid()) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    if (access(dir, R_OK | W_OK | X_OK) != 0) return false;
+    return true;
+}
+
+bool q4_aud_verify_cache_resolve_dir(const char *pack_path,
+                                     char *out_dir,
+                                     size_t out_cap,
+                                     bool create_if_missing) {
+    if (!out_dir || out_cap < 8u) return false;
+    out_dir[0] = '\0';
+
+    const char *env_dir = getenv("HARMONY_AUDIO_VERIFY_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+        if (!aud_vcache_verify_private_dir(env_dir, create_if_missing)) return false;
+        int n = snprintf(out_dir, out_cap, "%s", env_dir);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+
+    if (pack_path && pack_path[0]) {
+        const char *slash = strrchr(pack_path, '/');
+        if (slash && slash > pack_path) {
+            const size_t plen = (size_t)(slash - pack_path);
+            if (plen < 448u) {
+                char parent[448];
+                memcpy(parent, pack_path, plen);
+                parent[plen] = '\0';
+                if (aud_vcache_verify_private_dir(parent, false)) {
+                    char cand[512];
+                    int n = snprintf(cand, sizeof(cand), "%s/.q4aud_verify_cache", parent);
+                    if (n > 0 && (size_t)n < sizeof(cand) &&
+                        aud_vcache_verify_private_dir(cand, create_if_missing)) {
+                        int m = snprintf(out_dir, out_cap, "%s", cand);
+                        return (m > 0 && (size_t)m < out_cap);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool aud_vcache_stamp_path(const char *cache_dir,
+                                  const char *pack_path,
+                                  char *out_path,
+                                  size_t out_cap) {
+    if (!cache_dir || !pack_path || !out_path || out_cap < 64u) return false;
+    uint8_t digest[32] = {0};
+    q4_aud_sha256((const uint8_t *)pack_path, strlen(pack_path), digest);
+    char hex[33];
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 16u; i++) {
+        hex[i * 2u + 0u] = k_hex[(digest[i] >> 4) & 0x0Fu];
+        hex[i * 2u + 1u] = k_hex[digest[i] & 0x0Fu];
+    }
+    hex[32] = '\0';
+    int n = snprintf(out_path, out_cap, "%s/v%u_%s.stamp",
+                     cache_dir, Q4_AUD_VSTAMP_VERSION, hex);
+    return (n > 0 && (size_t)n < out_cap);
+}
+
+static bool aud_vcache_compute_fingerprint(const char *pack_path, q4_aud_verify_stamp_t *out) {
+    if (!pack_path || !pack_path[0] || !out) return false;
+    memset(out, 0, sizeof(*out));
+    int fd = open(pack_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)Q4_AUD_HEADER_BYTES) {
+        close(fd);
+        return false;
+    }
+    uint8_t hdr_raw[Q4_AUD_HEADER_BYTES];
+    if (aud_vcache_pread_all(fd, 0ULL, hdr_raw, sizeof(hdr_raw)) != Q4_AUD_OK) {
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    out->magic     = Q4_AUD_VSTAMP_MAGIC;
+    out->version   = Q4_AUD_VSTAMP_VERSION;
+    out->st_dev    = (uint64_t)st.st_dev;
+    out->st_ino    = (uint64_t)st.st_ino;
+    out->st_size   = (uint64_t)st.st_size;
+    out->mtim_sec  = (int64_t)st.st_mtim.tv_sec;
+    out->mtim_nsec = (int64_t)st.st_mtim.tv_nsec;
+    q4_aud_sha256(hdr_raw, sizeof(hdr_raw), out->hdr_sha256);
+    q4_aud_sha256((const uint8_t *)out, offsetof(q4_aud_verify_stamp_t, stamp_sha256), out->stamp_sha256);
+    return true;
+}
+
+bool q4_aud_verify_cache_check(const char *cache_dir, const char *pack_path) {
+    if (!aud_vcache_verify_private_dir(cache_dir, false)) return false;
+    char spath[640];
+    if (!aud_vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    q4_aud_verify_stamp_t want;
+    if (!aud_vcache_compute_fingerprint(pack_path, &want)) return false;
+
+    int fd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat sst;
+    if (fstat(fd, &sst) != 0 ||
+        !S_ISREG(sst.st_mode) ||
+        sst.st_uid != getuid() ||
+        (sst.st_mode & 0777) != 0600 ||
+        sst.st_size != (off_t)sizeof(q4_aud_verify_stamp_t)) {
+        close(fd);
+        return false;
+    }
+    q4_aud_verify_stamp_t got;
+    int rc = aud_vcache_pread_all(fd, 0ULL, &got, sizeof(got));
+    close(fd);
+    if (rc != Q4_AUD_OK) return false;
+
+    if (got.magic != Q4_AUD_VSTAMP_MAGIC || got.version != Q4_AUD_VSTAMP_VERSION) {
+        return false;
+    }
+    uint8_t expect_self[32];
+    q4_aud_sha256((const uint8_t *)&got, offsetof(q4_aud_verify_stamp_t, stamp_sha256), expect_self);
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        diff |= (uint8_t)(got.stamp_sha256[i] ^ expect_self[i]);
+        diff |= (uint8_t)(got.hdr_sha256[i]   ^ want.hdr_sha256[i]);
+    }
+    if (diff != 0u) return false;
+
+    return (got.st_dev    == want.st_dev &&
+            got.st_ino    == want.st_ino &&
+            got.st_size   == want.st_size &&
+            got.mtim_sec  == want.mtim_sec &&
+            got.mtim_nsec == want.mtim_nsec);
+}
+
+bool q4_aud_verify_cache_record(const char *cache_dir, const char *pack_path) {
+    if (!aud_vcache_verify_private_dir(cache_dir, true)) return false;
+    char spath[640];
+    if (!aud_vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    q4_aud_verify_stamp_t stamp;
+    if (!aud_vcache_compute_fingerprint(pack_path, &stamp)) return false;
+
+    const uint32_t seq = atomic_fetch_add_explicit(&g_aud_vstamp_seq, 1u, memory_order_relaxed);
+    char tpath[704];
+    int n = snprintf(tpath, sizeof(tpath), "%s.tmp.%ld.%u", spath, (long)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof(tpath)) return false;
+
+    int fd = open(tpath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+
+    const uint8_t *p = (const uint8_t *)&stamp;
+    size_t written = 0u;
+    bool ok = true;
+    while (written < sizeof(stamp)) {
+        ssize_t w = write(fd, p + written, sizeof(stamp) - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tpath, spath) != 0) {
+        (void)unlink(tpath);
+        return false;
+    }
+    return true;
 }
 
 #if defined(__aarch64__) && defined(__clang__)

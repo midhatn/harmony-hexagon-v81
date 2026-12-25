@@ -104,9 +104,9 @@ static uint32_t mark_host_vtcm_yielded(q4_img_fastrpc_t *rpc) {
     return released;
 }
 
-static pthread_mutex_t g_dsp_path_mu       = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t  g_dsp_path_once     = PTHREAD_ONCE_INIT;
-static const char     *g_dsp_path_init_dir = NULL;
+static pthread_mutex_t g_dsp_path_mu          = PTHREAD_MUTEX_INITIALIZER;
+static bool            g_dsp_path_sys_done    = false;
+static char            g_dsp_path_last_dir[512];
 
 static bool dsp_path_list_contains(const char *list, const char *entry) {
     if (!list || !list[0] || !entry || !entry[0]) return false;
@@ -172,17 +172,36 @@ static void dsp_path_update_var(const char *var_name, const char *dsp_lib_dir) {
     }
 }
 
-static void configure_img_dsp_paths_once(void) {
-    dsp_path_update_var("ADSP_LIBRARY_PATH", g_dsp_path_init_dir);
-    dsp_path_update_var("CDSP_LIBRARY_PATH", g_dsp_path_init_dir);
-}
-
 static void configure_img_dsp_paths(const char *dsp_lib_dir) {
     pthread_mutex_lock(&g_dsp_path_mu);
-    g_dsp_path_init_dir = dsp_lib_dir;
-    pthread_once(&g_dsp_path_once, configure_img_dsp_paths_once);
-    g_dsp_path_init_dir = NULL;
+    const bool has_dir = (dsp_lib_dir && dsp_lib_dir[0] != '\0');
+    const bool dir_changed = has_dir &&
+                             (g_dsp_path_last_dir[0] == '\0' ||
+                              strcmp(g_dsp_path_last_dir, dsp_lib_dir) != 0);
+    if (!g_dsp_path_sys_done || dir_changed) {
+        dsp_path_update_var("ADSP_LIBRARY_PATH", has_dir ? dsp_lib_dir : NULL);
+        dsp_path_update_var("CDSP_LIBRARY_PATH", has_dir ? dsp_lib_dir : NULL);
+        g_dsp_path_sys_done = true;
+        if (has_dir) {
+            snprintf(g_dsp_path_last_dir, sizeof(g_dsp_path_last_dir), "%s", dsp_lib_dir);
+        }
+    }
     pthread_mutex_unlock(&g_dsp_path_mu);
+}
+
+static uint32_t normalize_dsp_arch_rev(uint32_t arch_rev) {
+    uint32_t a = ((arch_rev & 0xFF00u) == 0x8000u) ? (arch_rev & 0xFFu) : arch_rev;
+    if (a == 85u) return 0x85u;
+    if (a == 81u) return 0x81u;
+    if (a == 79u) return 0x79u;
+    return a;
+}
+
+const char *q4_img_dsp_arch_backend_name(uint32_t arch_rev) {
+    const uint32_t a = normalize_dsp_arch_rev(arch_rev);
+    if (a >= 0x85u) return "hexagon-v85";
+    if (a >= 0x81u) return "hexagon-v81";
+    return "hexagon-v79";
 }
 
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps) {
@@ -227,10 +246,11 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
                     rpc->caps.hmx_units         = hmx;
                     rpc->caps.vtcm_locked_bytes = vtcm;
                     rpc->pre_yield_vtcm_bytes   = vtcm;
+                    const uint32_t norm_arch    = normalize_dsp_arch_rev(arch);
                     rpc->caps.core_clk_mhz      = clk;
-                    rpc->caps.dma40_supported   = (arch >= 0x81u);
+                    rpc->caps.dma40_supported   = (norm_arch >= 0x81u);
                     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name),
-                             (arch >= 0x81u) ? "hexagon-v81" : "hexagon-v79");
+                             "%s", q4_img_dsp_arch_backend_name(arch));
 #ifdef DSPRPC_CONTROL_LATENCY
                     /* FastRPC low-latency QoS (NG-HW-16): RPC_POLL_QOS(3, 1000 us) cuts RTT
                      * 93.7 -> 56.0 us (-40%); hard-clamped <= 5000 us (never pass 10000 us!). */
@@ -1006,6 +1026,9 @@ int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
      * q4_dcache_flush_inv(x_va, n_rows * row_floats * 4) before returning AEE_SUCCESS. */
     AEEResult r = q4_img_dsp_s3_block(rpc->handle, (const unsigned char *)&sp, (int)sizeof(sp), &st, &pc);
     if (r == 0 && (st == -1 || st == Q4_IMG_ERR_PREEMPTED || st == -5)) {
+        if (st == -5 || (st == Q4_IMG_ERR_PREEMPTED && q4_img_fastrpc_auto_yield_requested(rpc))) {
+            (void)mark_host_vtcm_yielded(rpc);
+        }
         return Q4_IMG_OK;
     }
     return Q4_IMG_ERR_DSP;

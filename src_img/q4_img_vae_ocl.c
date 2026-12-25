@@ -38,7 +38,7 @@
 
 #define Q4_WAN_VAE_SCALING_FACTOR 8.0064f
 #define Q4_VAE_OCL_BIN_MAGIC      0x51345643u /* "Q4VC" */
-#define Q4_VAE_OCL_BIN_VERSION    8u          /* v8: 6-load-4-out 3x3 reuse + CU wave-round LWS + W>=32 co1 */
+#define Q4_VAE_OCL_BIN_VERSION    9u          /* v9: preserve NaN across FP16 clamp & drop -cl-finite-math-only */
 
 /* ---- Minimal self-contained OpenCL 1.2 + QCOM hints ABI (zero <CL/cl.h> dep) ---- */
 typedef int32_t   ocl_int;
@@ -383,7 +383,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "#endif\n"
 "\n"
 "static inline half4 f4_to_h4(float4 v) {\n"
-"    v = fmin(fmax(v, (float4)(-65000.0f)), (float4)(65000.0f));\n"
+"    float4 c = fmin(fmax(v, (float4)(-65000.0f)), (float4)(65000.0f));\n"
+"    v = select(c, v, isnan(v));\n"
 "    return (half4)((half)v.s0, (half)v.s1, (half)v.s2, (half)v.s3);\n"
 "}\n"
 "\n"
@@ -1375,7 +1376,7 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
 
     char build_opts[192];
     const bool try_sg_reduce = (has_qcom_sg && has_subgrp);
-    snprintf(build_opts, sizeof(build_opts), "%s-cl-mad-enable -cl-fast-relaxed-math%s%s",
+    snprintf(build_opts, sizeof(build_opts), "%s-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s%s",
              try_sg_reduce ? "-cl-std=CL2.0 " : "",
              has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "",
              try_sg_reduce ? " -DQ4_USE_SG64_REDUCE" : "");
@@ -1399,7 +1400,7 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
         if (err != OCL_SUCCESS && try_sg_reduce) {
             o->cl.ReleaseProgram(o->prog);
             o->prog = NULL;
-            snprintf(build_opts, sizeof(build_opts), "-cl-mad-enable -cl-fast-relaxed-math%s",
+            snprintf(build_opts, sizeof(build_opts), "-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s",
                      has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "");
             ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
             has_cache_path = ocl_build_cache_path(meta_sha, cache_path, sizeof(cache_path));
