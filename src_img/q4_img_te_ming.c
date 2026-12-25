@@ -1473,18 +1473,24 @@ static void bailing_route_from_logits(const float *logits,    /* [256] */
  *   - is_img_tok[t] == false -> text router (mlp.gate.weight + mlp.gate.expert_bias)
  *   - is_img_tok[t] == true  -> image router (mlp.image_gate.weight + mlp.image_gate.expert_bias)
  * Uses fast contiguous GEMMs for the common [text_prefix..., image_suffix...] layout! */
-void q4_img_ming_route_tokens(const float *h_buf,
-                              const bool *is_img_tok,
-                              const float *txt_w,
-                              const float *txt_bias,
-                              const float *img_w,
-                              const float *img_bias,
-                              uint32_t n_tok,
-                              uint32_t dim,
-                              uint16_t *out_eidx,
-                              float *out_ew) {
+static int ming_route_tokens_impl(const float *h_buf,
+                                  const bool *is_img_tok,
+                                  const float *txt_w,
+                                  const float *txt_bias,
+                                  const float *img_w,
+                                  const float *img_bias,
+                                  uint32_t n_tok,
+                                  uint32_t dim,
+                                  uint16_t *out_eidx,
+                                  float *out_ew) {
     if (!h_buf || !txt_w || !txt_bias || !out_eidx || !out_ew || n_tok == 0u || dim == 0u) {
-        return;
+        return Q4_IMG_ERR_ARG;
+    }
+    const uint64_t rlogits_bytes = (uint64_t)n_tok * (uint64_t)MING_TE_NUM_EXPERTS * (uint64_t)sizeof(float);
+    if (rlogits_bytes > (uint64_t)SIZE_MAX) {
+        memset(out_eidx, 0, (size_t)n_tok * MING_TE_TOP_K * sizeof(uint16_t));
+        memset(out_ew,   0, (size_t)n_tok * MING_TE_TOP_K * sizeof(float));
+        return Q4_IMG_ERR_OOM;
     }
     const bool have_img = (is_img_tok != NULL && img_w != NULL && img_bias != NULL);
 
@@ -1505,7 +1511,11 @@ void q4_img_ming_route_tokens(const float *h_buf,
     }
 
     float *rlogits = (float *)malloc((size_t)n_tok * MING_TE_NUM_EXPERTS * sizeof(float));
-    if (!rlogits) return;
+    if (!rlogits) {
+        memset(out_eidx, 0, (size_t)n_tok * MING_TE_TOP_K * sizeof(uint16_t));
+        memset(out_ew,   0, (size_t)n_tok * MING_TE_TOP_K * sizeof(float));
+        return Q4_IMG_ERR_OOM;
+    }
 
     if (!have_img || n_txt == n_tok) {
         q4_img_gemm_f32_mt(h_buf, txt_w, NULL, rlogits, n_tok, MING_TE_NUM_EXPERTS, dim, MING_TE_NUM_EXPERTS, false);
@@ -1548,6 +1558,21 @@ void q4_img_ming_route_tokens(const float *h_buf,
         }
     }
     free(rlogits);
+    return Q4_IMG_OK;
+}
+
+void q4_img_ming_route_tokens(const float *h_buf,
+                              const bool *is_img_tok,
+                              const float *txt_w,
+                              const float *txt_bias,
+                              const float *img_w,
+                              const float *img_bias,
+                              uint32_t n_tok,
+                              uint32_t dim,
+                              uint16_t *out_eidx,
+                              float *out_ew) {
+    (void)ming_route_tokens_impl(h_buf, is_img_tok, txt_w, txt_bias,
+                                 img_w, img_bias, n_tok, dim, out_eidx, out_ew);
 }
 
 /* =========================================================================
@@ -2815,20 +2840,31 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                         break;
                     }
                 }
-                uint16_t *tok_eidx = (uint16_t *)malloc((size_t)T_tot * MING_TE_TOP_K * sizeof(uint16_t));
-                float    *tok_ew   = (float *)malloc((size_t)T_tot * MING_TE_TOP_K * sizeof(float));
+                uint16_t *tok_eidx = (uint16_t *)calloc((size_t)T_tot * MING_TE_TOP_K, sizeof(uint16_t));
+                float    *tok_ew   = (float *)calloc((size_t)T_tot * MING_TE_TOP_K, sizeof(float));
                 uint32_t  exp_cnt[MING_TE_NUM_EXPERTS];
                 memset(exp_cnt, 0, sizeof(exp_cnt));
                 if (!tok_eidx || !tok_ew) {
                     free(rb); free(rw); free(irb); free(irw); free(tok_eidx); free(tok_ew);
                     rc = Q4_IMG_ERR_OOM; break;
                 }
-                q4_img_ming_route_tokens(h_buf, is_img, rw, rb, irw, irb, T_tot, H, tok_eidx, tok_ew);
+                rc = ming_route_tokens_impl(h_buf, is_img, rw, rb, irw, irb, T_tot, H, tok_eidx, tok_ew);
                 free(rb); free(rw); free(irb); free(irw);
+                if (rc != Q4_IMG_OK) {
+                    free(tok_eidx); free(tok_ew);
+                    break;
+                }
                 for (uint32_t t = 0u; t < T_tot; t++) {
                     for (uint32_t k = 0u; k < MING_TE_TOP_K; k++) {
-                        exp_cnt[tok_eidx[(size_t)t * MING_TE_TOP_K + k]]++;
+                        const uint32_t e = tok_eidx[(size_t)t * MING_TE_TOP_K + k];
+                        if (e >= MING_TE_NUM_EXPERTS) { rc = Q4_IMG_ERR_FORMAT; break; }
+                        exp_cnt[e]++;
                     }
+                    if (rc != Q4_IMG_OK) break;
+                }
+                if (rc != Q4_IMG_OK) {
+                    free(tok_eidx); free(tok_ew);
+                    break;
                 }
                 te_cmp_ms += (double)(q4_img_now_ns() - tr0) * 1e-6;
 
@@ -3110,6 +3146,14 @@ static int ming_te_encode_core(const q4_img_file_t *te_file,
                         te_cmp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                     }
                     if (chunk_done_dsp) continue;
+                    /* Seamless fallback from fused DSP MoE chunk to per-op/CPU path: flush any
+                     * prior DSP chunks accumulated in mc_t1 -> mlp_y and disable mc_t1 reuse for
+                     * this layer (since fallback q4_img_linear_q shares Q4_IMG_RPC_SCRATCH_ACT!). */
+                    if (mc_used_any && mc_t1) {
+                        memcpy(mlp_y, (const uint8_t *)mc_t1 + mc_off_y, (size_t)T_tot * H * sizeof(float));
+                        mc_used_any = false;
+                    }
+                    mc_t1_ready = false;
 
                     if (!batch_toks) {
                         batch_toks = (uint32_t *)malloc((size_t)T_tot * sizeof(uint32_t));

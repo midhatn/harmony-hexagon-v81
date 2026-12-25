@@ -53,6 +53,215 @@
 static pthread_mutex_t    g_fallback_vad_mu = PTHREAD_MUTEX_INITIALIZER;
 static q4_aud_vad_state_t g_fallback_vad;
 
+/* Thread-safe refcounted handle registries (#175 AUD-1):
+ *   - Concurrent full-duplex ASR + TTS + VAD + Abort share active_calls refcount.
+ *   - nativeClose() marks closing=true, signals atomic TTS abort, waits for all in-flight
+ *     JNI calls on that handle to drain to active_calls==0, then closes cleanly (zero UAF!). */
+#define AUD_JNI_MAX_HANDLES 32u
+
+typedef struct aud_jni_handle_entry {
+    jlong              id;
+    q4_audio_engine_t *eng;
+    uint32_t           active_calls;
+    bool               closing;
+    bool               in_use;
+} aud_jni_handle_entry_t;
+
+static pthread_mutex_t        g_aud_jni_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t         g_aud_jni_cv = PTHREAD_COND_INITIALIZER;
+static aud_jni_handle_entry_t g_aud_jni_handles[AUD_JNI_MAX_HANDLES];
+static jlong                  g_aud_jni_next_id = 1;
+
+static aud_jni_handle_entry_t *aud_jni_find_locked(jlong handle) {
+    if (handle <= 0) return NULL;
+    for (uint32_t i = 0u; i < AUD_JNI_MAX_HANDLES; i++) {
+        if (g_aud_jni_handles[i].in_use && g_aud_jni_handles[i].id == handle) {
+            return &g_aud_jni_handles[i];
+        }
+    }
+    return NULL;
+}
+
+static jlong aud_jni_register(q4_audio_engine_t *eng) {
+    if (!eng) return (jlong)0;
+    pthread_mutex_lock(&g_aud_jni_mu);
+    aud_jni_handle_entry_t *slot = NULL;
+    for (uint32_t i = 0u; i < AUD_JNI_MAX_HANDLES; i++) {
+        if (!g_aud_jni_handles[i].in_use) {
+            slot = &g_aud_jni_handles[i];
+            break;
+        }
+    }
+    if (!slot) {
+        pthread_mutex_unlock(&g_aud_jni_mu);
+        return (jlong)0;
+    }
+    jlong id = 0;
+    do {
+        if (g_aud_jni_next_id <= 0 || g_aud_jni_next_id == INT64_MAX) {
+            g_aud_jni_next_id = 1;
+        }
+        id = g_aud_jni_next_id++;
+    } while (aud_jni_find_locked(id) != NULL);
+
+    slot->id           = id;
+    slot->eng          = eng;
+    slot->active_calls = 0u;
+    slot->closing      = false;
+    slot->in_use       = true;
+    pthread_mutex_unlock(&g_aud_jni_mu);
+    return id;
+}
+
+static q4_audio_engine_t *aud_jni_acquire(jlong handle) {
+    if (handle <= 0) return NULL;
+    pthread_mutex_lock(&g_aud_jni_mu);
+    aud_jni_handle_entry_t *slot = aud_jni_find_locked(handle);
+    if (!slot || slot->closing || !slot->eng) {
+        pthread_mutex_unlock(&g_aud_jni_mu);
+        return NULL;
+    }
+    slot->active_calls++;
+    q4_audio_engine_t *eng = slot->eng;
+    pthread_mutex_unlock(&g_aud_jni_mu);
+    return eng;
+}
+
+static void aud_jni_release(jlong handle) {
+    pthread_mutex_lock(&g_aud_jni_mu);
+    aud_jni_handle_entry_t *slot = aud_jni_find_locked(handle);
+    if (slot && slot->active_calls > 0u) {
+        slot->active_calls--;
+        if (slot->active_calls == 0u && slot->closing) {
+            pthread_cond_broadcast(&g_aud_jni_cv);
+        }
+    }
+    pthread_mutex_unlock(&g_aud_jni_mu);
+}
+
+static void aud_jni_close(jlong handle) {
+    if (handle <= 0) return;
+    pthread_mutex_lock(&g_aud_jni_mu);
+    aud_jni_handle_entry_t *slot = aud_jni_find_locked(handle);
+    if (!slot || slot->closing) {
+        pthread_mutex_unlock(&g_aud_jni_mu);
+        return;
+    }
+    slot->closing = true;
+    q4_audio_engine_t *eng = slot->eng;
+    if (eng) {
+        q4_audio_engine_tts_abort(eng);
+    }
+    while (slot->active_calls > 0u) {
+        pthread_cond_wait(&g_aud_jni_cv, &g_aud_jni_mu);
+    }
+    memset(slot, 0, sizeof(*slot));
+    pthread_mutex_unlock(&g_aud_jni_mu);
+    if (eng) {
+        q4_audio_engine_close(eng);
+    }
+}
+
+typedef struct st_jni_handle_entry {
+    jlong                id;
+    q4_smart_turn_ctx_t *ctx;
+    uint32_t             active_calls;
+    bool                 closing;
+    bool                 in_use;
+} st_jni_handle_entry_t;
+
+static pthread_mutex_t       g_st_jni_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t        g_st_jni_cv = PTHREAD_COND_INITIALIZER;
+static st_jni_handle_entry_t g_st_jni_handles[AUD_JNI_MAX_HANDLES];
+static jlong                 g_st_jni_next_id = 1;
+
+static st_jni_handle_entry_t *st_jni_find_locked(jlong handle) {
+    if (handle <= 0) return NULL;
+    for (uint32_t i = 0u; i < AUD_JNI_MAX_HANDLES; i++) {
+        if (g_st_jni_handles[i].in_use && g_st_jni_handles[i].id == handle) {
+            return &g_st_jni_handles[i];
+        }
+    }
+    return NULL;
+}
+
+static jlong st_jni_register(q4_smart_turn_ctx_t *ctx) {
+    if (!ctx) return (jlong)0;
+    pthread_mutex_lock(&g_st_jni_mu);
+    st_jni_handle_entry_t *slot = NULL;
+    for (uint32_t i = 0u; i < AUD_JNI_MAX_HANDLES; i++) {
+        if (!g_st_jni_handles[i].in_use) {
+            slot = &g_st_jni_handles[i];
+            break;
+        }
+    }
+    if (!slot) {
+        pthread_mutex_unlock(&g_st_jni_mu);
+        return (jlong)0;
+    }
+    jlong id = 0;
+    do {
+        if (g_st_jni_next_id <= 0 || g_st_jni_next_id == INT64_MAX) {
+            g_st_jni_next_id = 1;
+        }
+        id = g_st_jni_next_id++;
+    } while (st_jni_find_locked(id) != NULL);
+
+    slot->id           = id;
+    slot->ctx          = ctx;
+    slot->active_calls = 0u;
+    slot->closing      = false;
+    slot->in_use       = true;
+    pthread_mutex_unlock(&g_st_jni_mu);
+    return id;
+}
+
+static q4_smart_turn_ctx_t *st_jni_acquire(jlong handle) {
+    if (handle <= 0) return NULL;
+    pthread_mutex_lock(&g_st_jni_mu);
+    st_jni_handle_entry_t *slot = st_jni_find_locked(handle);
+    if (!slot || slot->closing || !slot->ctx) {
+        pthread_mutex_unlock(&g_st_jni_mu);
+        return NULL;
+    }
+    slot->active_calls++;
+    q4_smart_turn_ctx_t *ctx = slot->ctx;
+    pthread_mutex_unlock(&g_st_jni_mu);
+    return ctx;
+}
+
+static void st_jni_release(jlong handle) {
+    pthread_mutex_lock(&g_st_jni_mu);
+    st_jni_handle_entry_t *slot = st_jni_find_locked(handle);
+    if (slot && slot->active_calls > 0u) {
+        slot->active_calls--;
+        if (slot->active_calls == 0u && slot->closing) {
+            pthread_cond_broadcast(&g_st_jni_cv);
+        }
+    }
+    pthread_mutex_unlock(&g_st_jni_mu);
+}
+
+static void st_jni_close(jlong handle) {
+    if (handle <= 0) return;
+    pthread_mutex_lock(&g_st_jni_mu);
+    st_jni_handle_entry_t *slot = st_jni_find_locked(handle);
+    if (!slot || slot->closing) {
+        pthread_mutex_unlock(&g_st_jni_mu);
+        return;
+    }
+    slot->closing = true;
+    q4_smart_turn_ctx_t *ctx = slot->ctx;
+    while (slot->active_calls > 0u) {
+        pthread_cond_wait(&g_st_jni_cv, &g_st_jni_mu);
+    }
+    memset(slot, 0, sizeof(*slot));
+    pthread_mutex_unlock(&g_st_jni_mu);
+    if (ctx) {
+        q4_smart_turn_close(ctx);
+    }
+}
+
 /* Convert RFC 3629 UTF-8 -> UTF-16 jstring (handles 4-byte supplementary codepoints as
  * proper UTF-16 surrogate pairs and replaces invalid UTF-8 bytes with U+FFFD; avoids
  * JNI NewStringUTF Modified-UTF-8 crashes on emojis/supplementary characters). */
@@ -60,7 +269,9 @@ static jstring new_jstr_from_utf8(JNIEnv *env, const char *utf8) {
     if (!env) return NULL;
     if (!utf8 || utf8[0] == '\0') {
         jchar empty = 0;
-        return (*env)->NewString(env, &empty, 0);
+        jstring jempty = (*env)->NewString(env, &empty, 0);
+        if (!jempty && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return jempty;
     }
     const uint8_t *s = (const uint8_t *)utf8;
     const size_t slen = strlen(utf8);
@@ -107,6 +318,7 @@ static jstring new_jstr_from_utf8(JNIEnv *env, const char *utf8) {
     }
 
     jstring jout = (*env)->NewString(env, u16, (jsize)u16_len);
+    if (!jout && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (u16 != stack_u16) free(u16);
     return jout;
 }
@@ -118,7 +330,10 @@ static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     const jsize u16_len = (*env)->GetStringLength(env, js);
     if (u16_len <= 0) return NULL;
     const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
-    if (!u16) return NULL;
+    if (!u16) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
 
     const size_t cap = (size_t)u16_len * 3u + 1u;
     char *out = (char *)malloc(cap);
@@ -281,18 +496,49 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen(
     char *asr_path = dup_jstr_opt(env, jAsrPath);
     char *tts_path = dup_jstr_opt(env, jTtsPath);
 
+    /* App-private verified-pack stamp cache (#171 / #83): skips full SHA-256 re-hash
+     * across cold starts ONLY when (dev, ino, size, mtime, 128B-header-SHA256) match
+     * a 0600 uid-owned stamp inside a verified 0700 app-private directory (never /tmp). */
+    char asr_vdir[512] = {0};
+    char tts_vdir[512] = {0};
+    const bool has_asr_vcache = asr_path &&
+        q4_aud_verify_cache_resolve_dir(asr_path, asr_vdir, sizeof(asr_vdir), true);
+    const bool has_tts_vcache = tts_path &&
+        q4_aud_verify_cache_resolve_dir(tts_path, tts_vdir, sizeof(tts_vdir), true);
+    bool all_stamps_valid = (asr_path != NULL || tts_path != NULL);
+    if (asr_path) {
+        all_stamps_valid = all_stamps_valid && has_asr_vcache &&
+                           q4_aud_verify_cache_check(asr_vdir, asr_path);
+    }
+    if (tts_path) {
+        all_stamps_valid = all_stamps_valid && has_tts_vcache &&
+                           q4_aud_verify_cache_check(tts_vdir, tts_path);
+    }
+    const bool verify_sha256 = !all_stamps_valid;
+
     q4_audio_engine_t *eng = NULL;
     char err[256] = {0};
-    int rc = q4_audio_engine_open(asr_path, tts_path, true, (int)nThreads, &eng, err, sizeof(err));
+    int rc = q4_audio_engine_open(asr_path, tts_path, verify_sha256, (int)nThreads, &eng, err, sizeof(err));
+    if (rc == Q4_AUD_OK && eng && verify_sha256) {
+        if (asr_path && has_asr_vcache) (void)q4_aud_verify_cache_record(asr_vdir, asr_path);
+        if (tts_path && has_tts_vcache) (void)q4_aud_verify_cache_record(tts_vdir, tts_path);
+    }
     free(asr_path);
     free(tts_path);
     if (rc != Q4_AUD_OK || !eng) {
         AUD_LOGE("nativeOpen failed (rc=%d): %s", rc, err);
         return (jlong)0;
     }
-    AUD_LOGI("nativeOpen ok (asr=%d tts=%d threads=%d)",
-             eng->asr != NULL ? 1 : 0, eng->tts != NULL ? 1 : 0, eng->n_threads);
-    return (jlong)(intptr_t)eng;
+    const jlong handle = aud_jni_register(eng);
+    if (handle == (jlong)0) {
+        AUD_LOGE("nativeOpen failed: handle registry full");
+        q4_audio_engine_close(eng);
+        return (jlong)0;
+    }
+    AUD_LOGI("nativeOpen ok (asr=%d tts=%d threads=%d sha256=%s)",
+             eng->asr != NULL ? 1 : 0, eng->tts != NULL ? 1 : 0, eng->n_threads,
+             verify_sha256 ? "full" : "stamp-hit");
+    return handle;
 }
 
 JNIEXPORT void JNICALL
@@ -302,9 +548,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeClose(
     jlong   handle) {
     (void)env;
     (void)clazz;
-    if (handle == 0) return;
-    q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
-    q4_audio_engine_close(eng);
+    aud_jni_close(handle);
 }
 
 JNIEXPORT jstring JNICALL
@@ -316,18 +560,20 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribeWav(
     jstring jLangHint) {
     (void)clazz;
     if (!env) return NULL;
-    q4_audio_engine_t *eng = (handle != 0) ? (q4_audio_engine_t *)(intptr_t)handle : NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
     char *wav_path  = dup_jstr_opt(env, jWavPath);
     char *lang_hint = dup_jstr_opt(env, jLangHint);
 
     if (!eng || !eng->asr || !wav_path) {
         free(wav_path);
         free(lang_hint);
+        if (eng) aud_jni_release(handle);
         return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
     }
 
     q4_asr_result_t res;
     int rc = q4_asr_transcribe_wav(eng->asr, wav_path, lang_hint, &res);
+    aud_jni_release(handle);
     free(wav_path);
     free(lang_hint);
 
@@ -353,19 +599,21 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizeToWav(
     jfloat  speed) {
     (void)clazz;
     if (!env) return (jint)Q4_AUD_ERR_ARG;
-    q4_audio_engine_t *eng = (handle != 0) ? (q4_audio_engine_t *)(intptr_t)handle : NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
     char *text     = dup_jstr_opt(env, jText);
     char *lang     = dup_jstr_opt(env, jLangHint);
     char *out_path = dup_jstr_opt(env, jOutWavPath);
 
     if (!eng || !eng->tts || !text || !out_path) {
         free(text); free(lang); free(out_path);
+        if (eng) aud_jni_release(handle);
         return (jint)Q4_AUD_ERR_ARG;
     }
 
     q4_tts_stats_t st;
     int rc = q4_tts_synthesize_to_wav(eng->tts, text, lang, out_path,
                                       (float)speed, 0u, false, &st);
+    aud_jni_release(handle);
     free(text); free(lang); free(out_path);
     return (jint)rc;
 }
@@ -377,9 +625,11 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeGetCapabilities(
     jlong   handle) {
     (void)clazz;
     if (!env) return NULL;
-    const q4_audio_engine_t *eng = (handle != 0) ? (const q4_audio_engine_t *)(intptr_t)handle : NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
     char buf[1024];
-    if (q4_audio_engine_get_capabilities_json(eng, buf, sizeof(buf)) != Q4_AUD_OK) {
+    int rc = q4_audio_engine_get_capabilities_json(eng, buf, sizeof(buf));
+    if (eng) aud_jni_release(handle);
+    if (rc != Q4_AUD_OK) {
         return new_jstr_from_utf8(env, "{\"engine\":\"harmony-audio\",\"ok\":false}");
     }
     return new_jstr_from_utf8(env, buf);
@@ -408,14 +658,20 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadStep(
         pcm_ptr = stack_buf;
     } else {
         heap_elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
-        if (!heap_elems) return 0.0f;
+        if (!heap_elems) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            return 0.0f;
+        }
         pcm_ptr = (const int16_t *)heap_elems;
     }
 
     float prob = 0.0f;
     if (handle != 0) {
-        q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
-        prob = q4_audio_engine_vad_step(eng, pcm_ptr, (size_t)n, sr);
+        q4_audio_engine_t *eng = aud_jni_acquire(handle);
+        if (eng) {
+            prob = q4_audio_engine_vad_step(eng, pcm_ptr, (size_t)n, sr);
+            aud_jni_release(handle);
+        }
     } else {
         pthread_mutex_lock(&g_fallback_vad_mu);
         prob = q4_vad_step(&g_fallback_vad, pcm_ptr, (size_t)n, sr);
@@ -436,8 +692,11 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeVadReset(
     (void)env;
     (void)clazz;
     if (handle != 0) {
-        q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
-        q4_audio_engine_vad_reset(eng);
+        q4_audio_engine_t *eng = aud_jni_acquire(handle);
+        if (eng) {
+            q4_audio_engine_vad_reset(eng);
+            aud_jni_release(handle);
+        }
     } else {
         pthread_mutex_lock(&g_fallback_vad_mu);
         q4_vad_reset(&g_fallback_vad);
@@ -455,27 +714,32 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTranscribePcm16(
     jstring     jLangHint) {
     (void)clazz;
     if (!env) return NULL;
-    q4_audio_engine_t *eng = (handle != 0) ? (q4_audio_engine_t *)(intptr_t)handle : NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
     char *lang_hint = dup_jstr_opt(env, jLangHint);
 
     if (!eng || !eng->asr || !jPcm16) {
         free(lang_hint);
+        if (eng) aud_jni_release(handle);
         return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"asr_not_loaded_or_bad_arg\"}");
     }
     const jsize n = (*env)->GetArrayLength(env, jPcm16);
     if (n <= 0) {
         free(lang_hint);
+        aud_jni_release(handle);
         return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"empty_pcm16\"}");
     }
     jshort *elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
     if (!elems) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         free(lang_hint);
+        aud_jni_release(handle);
         return new_jstr_from_utf8(env, "{\"ok\":false,\"error\":\"pcm16_copy_failed\"}");
     }
     const uint32_t sr = (sampleRate >= 4000) ? (uint32_t)sampleRate : 16000u;
     q4_asr_result_t res;
     int rc = q4_asr_transcribe_pcm16(eng->asr, (const int16_t *)elems, (size_t)n, sr, lang_hint, &res);
     (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+    aud_jni_release(handle);
     free(lang_hint);
 
     if (rc != Q4_AUD_OK) {
@@ -502,12 +766,19 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     jint     outSampleRate) {
     (void)clazz;
     if (!env || handle == 0 || !jText) return NULL;
-    q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
-    if (!eng->tts) return NULL;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
+    if (!eng || !eng->tts) {
+        if (eng) aud_jni_release(handle);
+        return NULL;
+    }
 
     char *text = dup_jstr_opt(env, jText);
     char *lang = dup_jstr_opt(env, jLangHint);
-    if (!text) { free(lang); return NULL; }
+    if (!text) {
+        free(lang);
+        aud_jni_release(handle);
+        return NULL;
+    }
 
     /* When odeSteps <= 0: Supertonic-3 uses proven 5-step default (0u), SILMA uses 10-step Sway */
     const uint32_t default_steps =
@@ -525,6 +796,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     int rc = q4_tts_synthesize_pcm16(eng->tts, text, lang, (float)speed,
                                      steps, midpoint, out_sr,
                                      &pcm16, &n_pcm, &actual_sr, &st);
+    aud_jni_release(handle);
     free(text);
     free(lang);
     if (rc != Q4_AUD_OK || !pcm16 || n_pcm == 0u || n_pcm > (size_t)INT32_MAX) {
@@ -535,6 +807,13 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16(
     jshortArray jarr = (*env)->NewShortArray(env, (jsize)n_pcm);
     if (jarr) {
         (*env)->SetShortArrayRegion(env, jarr, 0, (jsize)n_pcm, (const jshort *)pcm16);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, jarr);
+            jarr = NULL;
+        }
+    } else if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
     }
     free(pcm16);
     return jarr;
@@ -644,20 +923,25 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     jobject  jCallback) {
     (void)clazz;
     if (!env || handle == 0 || !jText || !jCallback) return (jint)Q4_AUD_ERR_ARG;
-    q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
-    if (!eng->tts) return (jint)Q4_AUD_ERR_ARG;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
+    if (!eng || !eng->tts) {
+        if (eng) aud_jni_release(handle);
+        return (jint)Q4_AUD_ERR_ARG;
+    }
 
     pthread_once(&g_jni_detach_once, jni_init_detach_key);
 
     jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
     if (!cb_cls) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        aud_jni_release(handle);
         return (jint)Q4_AUD_ERR_ARG;
     }
     jmethodID mid = (*env)->GetMethodID(env, cb_cls, "onPcmChunk", "([SIZ)Z");
     (*env)->DeleteLocalRef(env, cb_cls);
     if (!mid || (*env)->ExceptionCheck(env)) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        aud_jni_release(handle);
         return (jint)Q4_AUD_ERR_ARG;
     }
 
@@ -666,6 +950,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     jobject g_cb = (*env)->NewGlobalRef(env, jCallback);
     if (!g_cb) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        aud_jni_release(handle);
         return (jint)Q4_AUD_ERR_OOM;
     }
 
@@ -674,6 +959,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     if (!text) {
         free(lang);
         (*env)->DeleteGlobalRef(env, g_cb);
+        aud_jni_release(handle);
         return (jint)Q4_AUD_ERR_ARG;
     }
 
@@ -697,6 +983,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSynthesizePcm16Streaming
     int rc = q4_tts_synthesize_pcm16_stream(eng->tts, text, lang, (float)speed,
                                             steps, midpoint, out_sr,
                                             jni_pcm_chunk_trampoline, &jctx, &st);
+    aud_jni_release(handle);
     (*env)->DeleteGlobalRef(env, g_cb);
     free(text);
     free(lang);
@@ -713,9 +1000,10 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     jlong   handle) {
     (void)env;
     (void)clazz;
-    if (handle == 0) return;
-    q4_audio_engine_t *eng = (q4_audio_engine_t *)(intptr_t)handle;
+    q4_audio_engine_t *eng = aud_jni_acquire(handle);
+    if (!eng) return;
     q4_audio_engine_tts_abort(eng);
+    aud_jni_release(handle);
 }
 
 /* =========================================================================
@@ -741,8 +1029,14 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad(
         AUD_LOGE("nativeSmartTurnLoad failed (rc=%d): %s", rc, err);
         return (jlong)0;
     }
+    const jlong handle = st_jni_register(ctx);
+    if (handle == (jlong)0) {
+        AUD_LOGE("nativeSmartTurnLoad failed: handle registry full");
+        q4_smart_turn_close(ctx);
+        return (jlong)0;
+    }
     AUD_LOGI("nativeSmartTurnLoad ok (threads=%d)", nt);
-    return (jlong)(intptr_t)ctx;
+    return handle;
 }
 
 JNIEXPORT jfloat JNICALL
@@ -755,12 +1049,20 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
     jfloat      threshold) {
     (void)clazz;
     if (!env || handle == 0 || !jPcm16) return (jfloat)-1.0f;
-    q4_smart_turn_ctx_t *ctx = (q4_smart_turn_ctx_t *)(intptr_t)handle;
+    q4_smart_turn_ctx_t *ctx = st_jni_acquire(handle);
+    if (!ctx) return (jfloat)-1.0f;
 
     const jsize n = (*env)->GetArrayLength(env, jPcm16);
-    if (n <= 0) return (jfloat)-1.0f;
+    if (n <= 0) {
+        st_jni_release(handle);
+        return (jfloat)-1.0f;
+    }
     jshort *elems = (*env)->GetShortArrayElements(env, jPcm16, NULL);
-    if (!elems) return (jfloat)-1.0f;
+    if (!elems) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        st_jni_release(handle);
+        return (jfloat)-1.0f;
+    }
 
     const uint32_t sr = (sampleRate >= 8000 && sampleRate <= 192000) ? (uint32_t)sampleRate : 16000u;
     const float thresh = (isfinite((float)threshold) && (float)threshold > 0.0f && (float)threshold < 1.0f)
@@ -779,6 +1081,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
         float *f_in = (float *)malloc(take * sizeof(float));
         if (!f_in) {
             (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+            st_jni_release(handle);
             return (jfloat)-1.0f;
         }
         const float inv = 1.0f / 32768.0f;
@@ -790,12 +1093,14 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnPredict(
         if (rrc != Q4_AUD_OK || !f_16k) {
             free(f_16k);
             (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+            st_jni_release(handle);
             return (jfloat)-1.0f;
         }
         rc = q4_smart_turn_score_f32(ctx, f_16k, n_16k, thresh, &res);
         free(f_16k);
     }
     (*env)->ReleaseShortArrayElements(env, jPcm16, elems, JNI_ABORT);
+    st_jni_release(handle);
     if (rc != Q4_DUPLEX_OK || !isfinite(res.eot_prob)) return (jfloat)-1.0f;
     return (jfloat)res.eot_prob;
 }
@@ -807,9 +1112,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnUnload(
     jlong   handle) {
     (void)env;
     (void)clazz;
-    if (handle == 0) return;
-    q4_smart_turn_ctx_t *ctx = (q4_smart_turn_ctx_t *)(intptr_t)handle;
-    q4_smart_turn_close(ctx);
+    st_jni_close(handle);
 }
 
 #if defined(__aarch64__) && defined(__clang__)

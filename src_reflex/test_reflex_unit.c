@@ -3123,6 +3123,124 @@ static void test_fastpath_adversarial_negative_and_fuzz(void) {
     CHECK(fuzz_ok, "10,000-iter adversarial fast-path fuzzer (mutations + random bytes + token soup): 0 crashes/UB");
 }
 
+typedef struct rf_mt_worker_arg {
+    q4_reflex_engine_t *eng;
+    const int32_t      *prompt;
+    const int32_t      *r_toks;
+    const int32_t      *h_toks;
+    int                 tid;
+    bool                ok;
+} rf_mt_worker_arg_t;
+
+static void *rf_mt_concurrent_worker(void *arg) {
+    rf_mt_worker_arg_t *a = (rf_mt_worker_arg_t *)arg;
+    a->ok = true;
+    for (int it = 0; it < 6; it++) {
+        if ((a->tid & 1) == 0) {
+            q4_reflex_reset(a->eng);
+            int32_t out[4];
+            uint32_t ng = 0u;
+            int rc = q4_reflex_generate(a->eng, a->prompt, 2u, 2u, NULL, NULL, NULL, out, &ng);
+            if (rc != Q4_RF_OK && rc != Q4_RF_ERR_CANCEL) a->ok = false;
+        } else {
+            q4_rf_route_result_t rres;
+            int rc = q4_reflex_route_intent(a->eng, a->prompt, 2u, a->r_toks, a->h_toks, true, &rres);
+            if (rc != Q4_RF_OK && rc != Q4_RF_ERR_CANCEL) a->ok = false;
+            char *js = q4_reflex_format_stats_json(a->eng);
+            if (!js || strstr(js, "nan") != NULL || strstr(js, "inf") != NULL) a->ok = false;
+            free(js);
+        }
+    }
+    return NULL;
+}
+
+static void test_community_reflex_bugfixes(void) {
+    printf("[test] 19. Community Bugfix Regressions (#175 RF-1/2/3)...\n");
+
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/q4rf_comm175_%ld.q4rf", (long)getpid());
+    const tiny_q4rf_spec_t spec = { 200u, Q4_RF_QWEN35_EOS_TOKEN_ID, false, 0 };
+    uint32_t vmap[200];
+    CHECK(write_tiny_custom_q4rf(path, &spec, vmap) == 0, "#175 write Q4RF model for RF-1/2/3 tests");
+
+    /* 19a. #175 RF-3: open() and set_bus_pace() reject non-finite / negative / < 0.1 tok/s */
+    {
+        q4_reflex_cfg_t bad_cfg;
+        q4_reflex_cfg_default(&bad_cfg);
+        bad_cfg.bus_pace_max_tok_s = 0.01f;
+        q4_reflex_engine_t *bad_eng = NULL;
+        char err[128] = {0};
+        const int r_open_tiny = q4_reflex_open(path, &bad_cfg, &bad_eng, err, sizeof(err));
+        bad_cfg.bus_pace_max_tok_s = NAN;
+        const int r_open_nan  = q4_reflex_open(path, &bad_cfg, &bad_eng, err, sizeof(err));
+        CHECK(r_open_tiny == Q4_RF_ERR_ARG && r_open_nan == Q4_RF_ERR_ARG && bad_eng == NULL,
+              "#175 RF-3 q4_reflex_open rejects sub-0.1 & NaN bus_pace_max_tok_s");
+    }
+
+    q4_reflex_cfg_t cfg;
+    q4_reflex_cfg_default(&cfg);
+    cfg.num_threads   = 2u;
+    cfg.verify_sha256 = true;
+    q4_reflex_engine_t *eng = NULL;
+    char err[256] = {0};
+    CHECK(q4_reflex_open(path, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+          "#175 open Reflex engine");
+    if (!eng) { unlink(path); return; }
+
+    /* 19b. #175 RF-3: set_bus_pace() boundary checks & finite JSON telemetry */
+    {
+        const bool pace_ok =
+            q4_reflex_set_bus_pace(eng, 1e-6f)   == Q4_RF_ERR_ARG &&
+            q4_reflex_set_bus_pace(eng, 0.09f)   == Q4_RF_ERR_ARG &&
+            q4_reflex_set_bus_pace(eng, -1.0f)   == Q4_RF_ERR_ARG &&
+            q4_reflex_set_bus_pace(eng, NAN)     == Q4_RF_ERR_ARG &&
+            q4_reflex_set_bus_pace(eng, INFINITY)== Q4_RF_ERR_ARG &&
+            q4_reflex_set_bus_pace(eng, 0.1f)    == Q4_RF_OK &&
+            q4_reflex_set_bus_pace(eng, 0.0f)    == Q4_RF_OK;
+        char *js = q4_reflex_format_stats_json(eng);
+        const bool js_ok = (js != NULL && strstr(js, "nan") == NULL && strstr(js, "inf") == NULL &&
+                            strstr(js, "NaN") == NULL && strstr(js, "Inf") == NULL);
+        free(js);
+        CHECK(pace_ok && js_ok, "#175 RF-3 set_bus_pace rejects <0.1/NaN/Inf & stats JSON stays strictly finite");
+    }
+
+    const int32_t prompt[2] = { (int32_t)vmap[1], (int32_t)vmap[2] };
+    const int32_t r_toks[Q4_RF_ROUTE_COUNT]  = { (int32_t)vmap[10], (int32_t)vmap[11], (int32_t)vmap[12], (int32_t)vmap[13] };
+    const int32_t h_toks[Q4_RF_HANDLE_COUNT] = { (int32_t)vmap[20], (int32_t)vmap[21], (int32_t)vmap[22] };
+
+    /* 19c. #175 RF-1: Concurrent multi-threaded generate + route_intent + stats_json (0 TSan races!) */
+    {
+        rf_mt_worker_arg_t a0 = { eng, prompt, r_toks, h_toks, 0, false };
+        rf_mt_worker_arg_t a1 = { eng, prompt, r_toks, h_toks, 1, false };
+        pthread_t th0, th1;
+        const int c0 = pthread_create(&th0, NULL, rf_mt_concurrent_worker, &a0);
+        const int c1 = pthread_create(&th1, NULL, rf_mt_concurrent_worker, &a1);
+        if (c0 == 0) (void)pthread_join(th0, NULL);
+        if (c1 == 0) (void)pthread_join(th1, NULL);
+        CHECK(c0 == 0 && c1 == 0 && a0.ok && a1.ok,
+              "#175 RF-1 concurrent multi-threaded generate/route_intent/stats_json serialize cleanly");
+    }
+
+    /* 19d. #175 RF-2: Sticky q4_reflex_mark_closing survives clear_cancel/reset/generate/route_intent */
+    {
+        q4_reflex_mark_closing(eng);
+        q4_reflex_clear_cancel(eng);
+        q4_reflex_reset(eng);
+        int32_t out[4];
+        uint32_t ng = 0u;
+        q4_rf_route_result_t rres;
+        const bool still_c1 = q4_reflex_is_canceled(eng);
+        const int rc_gen    = q4_reflex_generate(eng, prompt, 2u, 2u, NULL, NULL, NULL, out, &ng);
+        const int rc_route  = q4_reflex_route_intent(eng, prompt, 2u, r_toks, h_toks, true, &rres);
+        const bool still_c2 = q4_reflex_is_canceled(eng);
+        CHECK(still_c1 && still_c2 && rc_gen == Q4_RF_ERR_CANCEL && rc_route == Q4_RF_ERR_CANCEL,
+              "#175 RF-2 q4_reflex_mark_closing sticky latch survives clear_cancel/reset/generate/route_intent");
+    }
+
+    q4_reflex_close(eng);
+    unlink(path);
+}
+
 int main(void) {
     printf("=== q4-reflex bare-metal ARM64 Tier-0 Reflex Runtime unit tests ===\n");
     test_crc32_multithreaded_tsan();
@@ -3137,6 +3255,7 @@ int main(void) {
     test_simd_fused_and_sparse_parity();
     test_fastpath_positive_bilingual_and_calendar();
     test_fastpath_adversarial_negative_and_fuzz();
+    test_community_reflex_bugfixes();
     test_live_q4rf_smoke_if_present();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

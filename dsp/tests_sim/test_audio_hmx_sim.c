@@ -61,6 +61,31 @@ static double sim_cos_f32(const float *a, const float *b, size_t n) {
     return dot / (sqrt(na * nb) + 1e-30);
 }
 
+typedef struct sim_wake_fail_ctx_s {
+    int ceng_turbo_calls;
+    int dcvs_idle_calls;
+    int ceng_idle_calls;
+} sim_wake_fail_ctx_t;
+
+static int32_t sim_wake_fail_ceng_turbo(void *vctx) {
+    sim_wake_fail_ctx_t *c = (sim_wake_fail_ctx_t *)vctx;
+    c->ceng_turbo_calls++;
+    /* Succeed during q4_hyp_init (call 1), fail during wake-from-idle (call 2+) */
+    return (c->ceng_turbo_calls >= 2) ? -1 : 0;
+}
+
+static int32_t sim_wake_track_dcvs_idle(void *vctx) {
+    sim_wake_fail_ctx_t *c = (sim_wake_fail_ctx_t *)vctx;
+    c->dcvs_idle_calls++;
+    return 0;
+}
+
+static int32_t sim_wake_track_ceng_idle(void *vctx) {
+    sim_wake_fail_ctx_t *c = (sim_wake_fail_ctx_t *)vctx;
+    c->ceng_idle_calls++;
+    return 0;
+}
+
 /* Independent scalar FP32 reference kernels (noinline for fair A/B cycle measurement) */
 __attribute__((noinline))
 static void ref_gemm_f32(const float *X, const float *W_deq, const float *bias,
@@ -701,9 +726,82 @@ int main(void) {
         }
     }
 
+    /* ---------------------------------------------------------------------
+     * 7. #206 Regressions: ILP32 Overflow Guards, Non-Sticky BUSY Acquire &
+     *    Partial Idle-Wake Failure Vote Rollback
+     * --------------------------------------------------------------------- */
+    {
+        /* #206-1: 32-bit ILP32 size/VTCM overflow rejection in q4_audio_hmx */
+        SIM_CHECK(q4_audio_hmx_wgt_crot_bytes(0x100000u, 4096u) == 0u,
+                  "#206-1 crot_bytes rejects 4 GiB ILP32 wraparound");
+        SIM_CHECK(q4_audio_hmx_wgt_bias_bytes(0x2000000u, 1024u, 64u) == 0u,
+                  "#206-1 bias_bytes rejects ILP32 overflow");
+        SIM_CHECK(q4_audio_hmx_wgt_sc_bytes(0x4000000u, 1024u, 64u) == 0u,
+                  "#206-1 sc_bytes rejects ILP32 overflow");
+
+        q4_audio_hmx_wgt_t bad_w;
+        memset(&bad_w, 0, sizeof(bad_w));
+        bad_w.N          = 0x100000u;
+        bad_w.K          = 4096u;
+        bad_w.k_chunk    = 64u;
+        bad_w.n_tiles    = bad_w.N >> 6;
+        bad_w.n_chunks   = bad_w.K / bad_w.k_chunk;
+        bad_w.crot_s8    = g_crot;
+        bad_w.bias_hmx   = g_bhmx;
+        bad_w.sc_eff     = g_sceff;
+        bad_w.crot_bytes = 0u;
+        bad_w.bias_bytes = q4_audio_hmx_wgt_bias_bytes(bad_w.N, bad_w.K, bad_w.k_chunk);
+        bad_w.sc_bytes   = q4_audio_hmx_wgt_sc_bytes(bad_w.N, bad_w.K, bad_w.k_chunk);
+        SIM_CHECK(q4_audio_hmx_linear_precrouton(&hyp, &lease, &bad_w, g_X, 32u, NULL, g_Y_got, 0) == Q4_HYP_ERR_ARG,
+                  "#206-1 linear_precrouton rejects overflowed crot_bytes==0 weight");
+
+        SIM_CHECK(q4_audio_gemv_q8_0_g32(&hyp, &lease, g_w_q8, 1u, 0x4BDA1400u, NULL, g_X, g_Y_got) == Q4_HYP_ERR_VTCM,
+                  "#206-1 gemv_q8 rejects 32-bit wrapped K=0x4BDA1400 with ERR_VTCM");
+        SIM_CHECK(q4_audio_gemv_q4_0_g32(&hyp, &lease, g_w_q4, 1u, 0x42108800u, NULL, g_X, g_Y_got) == Q4_HYP_ERR_VTCM,
+                  "#206-1 gemv_q4 rejects 32-bit wrapped K=0x42108800 with ERR_VTCM");
+
+        /* #206-3: Higher-priority acquire_lease returning BUSY MUST NOT latch preempt_req */
+        q4_hyp_lease_t busy_probe;
+        SIM_CHECK(q4_hyp_acquire_lease(&hyp, Q4_HYP_MOD_LLM, 99u, 100u, 200010000ULL, &busy_probe) == Q4_HYP_ERR_BUSY,
+                  "#206-3 higher-prio acquire while AUDIO_TTS active returns BUSY");
+        SIM_CHECK(!q4_hyp_should_yield(&hyp, &lease, 200010100ULL),
+                  "#206-3 BUSY acquire_lease leaves preempt_req==0 (no sticky livelock!)");
+    }
+
     SIM_CHECK(q4_hyp_release_lease(&hyp, &lease, 200020000ULL) == Q4_HYP_OK, "release AUDIO_TTS");
     SIM_CHECK(q4_hyp_shutdown(&hyp) == Q4_HYP_OK, "shutdown hyp");
     SIM_CHECK(q4_hyp_verify_vote_invariants(&hyp), "final zero-leak vote invariant");
+
+    /* #206-4: Failed turbo wake after DCVS+latency vote rolls back partial votes cleanly */
+    {
+        sim_wake_fail_ctx_t wctx = { 0, 0, 0 };
+        q4_cdsp_hypervisor_t hyp_wake;
+        q4_hyp_power_ops_t wops;
+        memset(&wops, 0, sizeof(wops));
+        wops.set_ceng_turbo    = sim_wake_fail_ceng_turbo;
+        wops.set_dcvs_idle_min = sim_wake_track_dcvs_idle;
+        wops.set_ceng_idle_min = sim_wake_track_ceng_idle;
+
+        SIM_CHECK(q4_hyp_init(&hyp_wake, (uintptr_t)vtcm, 8u * 1024u * 1024u,
+                              &wops, &wctx, NULL, 10u, 1000ULL) == Q4_HYP_OK,
+                  "#206-4 init wake-fail hypervisor");
+        SIM_CHECK(q4_hyp_poll_idle_power(&hyp_wake, 50000ULL) == Q4_HYP_OK &&
+                  hyp_wake.power_state == Q4_HYP_PWR_IDLE_MIN,
+                  "#206-4 enter IDLE_MIN before failing wake");
+        const uint64_t idle_before = hyp_wake.idle_entries;
+        q4_hyp_lease_t l_fail;
+        SIM_CHECK(q4_hyp_acquire_lease(&hyp_wake, Q4_HYP_MOD_AUDIO_ASR, 7u, 10u, 60000ULL, &l_fail) == Q4_HYP_ERR_STATE,
+                  "#206-4 failed CENG wake returns Q4_HYP_ERR_STATE");
+        SIM_CHECK(hyp_wake.power_state == Q4_HYP_PWR_IDLE_MIN &&
+                  hyp_wake.dcvs_votes == 0u && hyp_wake.latency_voted == 0u &&
+                  hyp_wake.ceng_votes == 0u && hyp_wake.hmx_clock_turbo == 0u &&
+                  hyp_wake.idle_entries == idle_before &&
+                  wctx.dcvs_idle_calls >= 2,
+                  "#206-4 partial DCVS+latency votes rolled back cleanly & idle_entries preserved");
+        SIM_CHECK(q4_hyp_shutdown(&hyp_wake) == Q4_HYP_OK &&
+                  q4_hyp_verify_vote_invariants(&hyp_wake),
+                  "#206-4 shutdown after failed wake maintains zero-leak vote invariants");
+    }
 
     if (g_fails == 0) {
         printf("\nALL_PASS test_audio_hmx_sim (fails=0)\n");

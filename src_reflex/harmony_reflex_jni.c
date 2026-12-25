@@ -33,6 +33,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define RF_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HarmonyReflex", __VA_ARGS__)
+#else
+#define RF_LOGE(...) ((void)0)
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -59,7 +66,10 @@ static char *rf_jstring_to_utf8(JNIEnv *env, jstring jstr) {
     if (n > (SIZE_MAX - 1u) / 3u) return NULL;
 
     const jchar *chars = (*env)->GetStringChars(env, jstr, NULL);
-    if (!chars) return NULL;
+    if (!chars) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
 
     char *out = (char *)malloc(n * 3u + 1u);
     if (!out) {
@@ -112,7 +122,9 @@ static jstring rf_utf8_to_jstring(JNIEnv *env, const char *utf8) {
     const size_t len = strlen(utf8);
     if (len == 0u) {
         const jchar empty_ch = 0u;
-        return (*env)->NewString(env, &empty_ch, 0);
+        jstring jempty = (*env)->NewString(env, &empty_ch, 0);
+        if (!jempty && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return jempty;
     }
     if (len > (size_t)INT32_MAX || len > (SIZE_MAX / sizeof(jchar))) return NULL;
 
@@ -173,6 +185,7 @@ static jstring rf_utf8_to_jstring(JNIEnv *env, const char *utf8) {
     }
 
     jstring jstr = (*env)->NewString(env, u16, (jsize)o);
+    if (!jstr && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     free(u16);
     return jstr;
 }
@@ -278,7 +291,7 @@ static void rf_jni_close(jlong handle) {
     slot->closing = true;
     q4_reflex_engine_t *eng = slot->eng;
     if (eng) {
-        q4_reflex_cancel(eng);
+        q4_reflex_mark_closing(eng);
     }
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_jni_cv, &g_jni_mu);
@@ -313,9 +326,15 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeOpen(
     jstring q4rfPath, jint numThreads, jint maxCtx,
     jlong coreMask, jfloat busPaceMaxTokS, jboolean verifySha256) {
     (void)clazz;
-    if (!env || !q4rfPath) return (jlong)0;
+    if (!env || !q4rfPath) {
+        RF_LOGE("nativeOpen failed: null env or q4rfPath");
+        return (jlong)0;
+    }
     char *path = rf_jstring_to_utf8(env, q4rfPath);
-    if (!path) return (jlong)0;
+    if (!path) {
+        RF_LOGE("nativeOpen failed: UTF-8 conversion failed");
+        return (jlong)0;
+    }
 
     q4_reflex_cfg_t cfg;
     q4_reflex_cfg_default(&cfg);
@@ -326,13 +345,17 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeOpen(
     cfg.verify_sha256      = (verifySha256 != JNI_FALSE);
 
     q4_reflex_engine_t *eng = NULL;
-    char err[256];
+    char err[256] = {0};
     int rc = q4_reflex_open(path, &cfg, &eng, err, sizeof(err));
     free(path);
-    if (rc != Q4_RF_OK || !eng) return (jlong)0;
+    if (rc != Q4_RF_OK || !eng) {
+        RF_LOGE("nativeOpen failed (rc=%d): %s", rc, err);
+        return (jlong)0;
+    }
 
     const jlong handle = rf_jni_register(eng);
     if (handle == (jlong)0) {
+        RF_LOGE("nativeOpen failed: handle registry full");
         q4_reflex_close(eng);
         return (jlong)0;
     }
@@ -402,6 +425,7 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativePrefill(
     }
     jint *elems = (*env)->GetIntArrayElements(env, tokenIds, NULL);
     if (!elems) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         rf_jni_release(handle);
         return (jint)Q4_RF_ERR_OOM;
     }
@@ -453,6 +477,7 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGenerate(
 
     jint *pe = (*env)->GetIntArrayElements(env, promptIds, NULL);
     if (!pe) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         rf_jni_release(handle);
         return NULL;
     }
@@ -484,8 +509,15 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeGenerate(
     }
 
     jintArray jout = (*env)->NewIntArray(env, (jsize)n_gen);
-    if (jout && n_gen > 0u) {
+    if (!jout) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    } else if (n_gen > 0u) {
         (*env)->SetIntArrayRegion(env, jout, 0, (jsize)n_gen, (const jint *)out_buf);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, jout);
+            jout = NULL;
+        }
     }
     free(out_buf);
     return jout;
@@ -608,10 +640,21 @@ Java_com_harmony_qwen4_reflex_ReflexNativeBridge_nativeRouteIntentJson(
     int32_t rtoks[Q4_RF_ROUTE_COUNT];
     int32_t htoks[Q4_RF_HANDLE_COUNT];
     (*env)->GetIntArrayRegion(env, routeTokenIds,  0, Q4_RF_ROUTE_COUNT,  (jint *)rtoks);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        rf_jni_release(handle);
+        return NULL;
+    }
     (*env)->GetIntArrayRegion(env, handleTokenIds, 0, Q4_RF_HANDLE_COUNT, (jint *)htoks);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        rf_jni_release(handle);
+        return NULL;
+    }
 
     jint *pe = (*env)->GetIntArrayElements(env, promptIds, NULL);
     if (!pe) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         rf_jni_release(handle);
         return NULL;
     }

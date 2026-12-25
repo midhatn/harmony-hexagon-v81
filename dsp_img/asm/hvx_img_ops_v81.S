@@ -672,8 +672,27 @@ q4_hvx_fp8_e4m3_to_f16_div256_v81:
     if (!p0.new) jumpr:t r31
 }
 {
+    r9  = and(r0, #127)
+    r10 = and(r0, #-128)
+}
+{
+    p1 = cmp.gtu(r9, #64)
+    if (p1.new) jump:nt .Lfp8_tail64_unaligned
+}
+{
+    v0 = vmem(r10+#0)
+}
+{
+    v0 = vror(v0, r9)
+}
+{
+    jump .Lfp8_tail64_loaded
+}
+.Lfp8_tail64_unaligned:
+{
     v0 = vmemu(r0+#0)
 }
+.Lfp8_tail64_loaded:
 {
     v3:2.uh = vzxt(v0.ub)
 }
@@ -849,24 +868,28 @@ q4_hvx_fill_i8_bias_hilo_f32_v81:
 {
     v20 = vmux(q0, v20, v8)             /* non-finite scale_f32 -> 0.0f */
     v0 = vmux(q1, v0, v8)               /* non-finite sk_f32 -> 0.0f (prevents Inf*0=NaN!) */
+    r8 = ##0x7C010204                   /* strict FLT_MAX / 127.0f + 1 ULP bound */
 }
 {
-    v15.qf32 = vmpy(v18.sf, v20.sf)     /* scale * 2^p */
+    v19 = vsplat(r8)
 }
 {
-    v15.sf = v15.qf32
+    v16.qf32 = vmpy(v0.sf, v20.sf)      /* sk_f32 * scale_f32 */
 }
 {
-    v1 = vand(v15, v21)                 /* |scale * 2^p| */
+    v16.sf = v16.qf32
 }
 {
-    q0 = vcmp.gt(v22.uw, v1.uw)         /* isfinite(scale * 2^p) */
+    v1 = vand(v16, v21)                 /* |sk_f32 * scale_f32| */
 }
 {
-    v15 = vmux(q0, v15, v8)             /* overflowing scale * 2^p -> 0.0f */
+    q0 = vcmp.gt(v19.uw, v1.uw)         /* isfinite(sk_f32 * scale_f32 * 127.0f) */
 }
 {
-    v14.qf32 = vmpy(v0.sf, v15.sf)      /* sk_f32 * scale * 2^p */
+    v16 = vmux(q0, v16, v8)             /* large finite/overflow/NaN -> 0.0f (matches REF_C) */
+}
+{
+    v14.qf32 = vmpy(v16.sf, v18.sf)     /* (sk_f32 * scale_f32) * 2^p */
 }
 {
     v14.sf = v14.qf32
@@ -915,13 +938,17 @@ q4_img_hvx_fp8_sanitize_scales_f32_v81:
     r6 = ##0x7F800000
 }
 {
+    r7 = ##0x7F124925                   /* strict FLT_MAX / 1.75f + 1 ULP (matches s*448 finite) */
     v4 = vsplat(r5)                     /* FP32 abs mask */
     v1 = vsplat(r2)                     /* mul */
-    v6 = vxor(v6, v6)                   /* 0.0f */
 }
 {
+    v6 = vxor(v6, v6)                   /* 0.0f */
     v5 = vsplat(r6)                     /* FP32 +Inf bits */
+}
+{
     v7 = vand(v1, v4)                   /* |mul| */
+    v8 = vsplat(r7)                     /* max finite FP8 output scale bound */
 }
 {
     q1 = vcmp.gt(v5.uw, v7.uw)          /* isfinite(mul) */
@@ -954,7 +981,7 @@ q4_img_hvx_fp8_sanitize_scales_f32_v81:
     v2 = vand(v3, v4)                   /* |out| */
 }
 {
-    q0 = vcmp.gt(v5.uw, v2.uw)          /* isfinite(out) */
+    q0 = vcmp.gt(v8.uw, v2.uw)          /* isfinite(out * 1.75f) == isfinite(src * 448 * inv_sh) */
 }
 {
     v3 = vmux(q0, v3, v6)               /* overflow/NaN -> 0.0f */

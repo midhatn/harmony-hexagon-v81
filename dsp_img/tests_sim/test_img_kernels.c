@@ -5710,6 +5710,88 @@ static int test_v7_moonshot_dsp_kernels(q4_img_session_t *sess) {
         free(W_fp8); free(Y_ref); free(Y_hmx); free(X);
     }
 
+    /* 12c. #215-2 & #215-3: FP8->F16 tail64 safe aligned load+vror (zero OOB past 64B tail)
+     *      & strict FLT_MAX/127 and FLT_MAX/1.75 scale-sanitizer boundary guards! */
+    {
+        /* #215-2: Test n=64 and n=192 across all alignment classes mod 128 including r0%128==64 */
+        static const uint32_t k_offs[8] = { 0u, 1u, 32u, 63u, 64u, 65u, 96u, 127u };
+        static const uint32_t k_ns[2]   = { 64u, 192u };
+        uint8_t  *raw_in  = (uint8_t  *)memalign(128u, 512u);
+        uint16_t *out_hvx = (uint16_t *)memalign(128u, 512u * sizeof(uint16_t));
+        uint16_t *out_ref = (uint16_t *)memalign(128u, 512u * sizeof(uint16_t));
+        int fp8_bad = 0;
+        for (uint32_t i = 0u; i < 512u; i++) raw_in[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+        for (int ni = 0; ni < 2; ni++) {
+            const uint32_t n = k_ns[ni];
+            for (int oi = 0; oi < 8; oi++) {
+                const uint32_t off = k_offs[oi];
+                const uint8_t *src = raw_in + off;
+                memset(out_hvx, 0xA5, n * sizeof(uint16_t));
+                q4_hvx_fp8_e4m3_to_f16_div256_v81(src, out_hvx, n);
+                for (uint32_t j = 0u; j < n; j++) {
+                    const uint16_t b = (uint16_t)src[j];
+                    const uint16_t sgn = (uint16_t)((b & 0x80u) << 8);
+                    const uint16_t mag = (uint16_t)(b & 0x7Fu);
+                    const uint16_t exp_m = (mag == 0x7Fu) ? 0x0000u : (uint16_t)(mag << 7);
+                    out_ref[j] = (uint16_t)(sgn | exp_m);
+                    if (out_hvx[j] != out_ref[j]) fp8_bad++;
+                }
+            }
+        }
+        free(out_ref); free(out_hvx); free(raw_in);
+
+        /* #215-3a: q4_hvx_fill_i8_bias_hilo_f32_v81 exact FLT_MAX/127 boundary (0x7C010203 vs 0x7C010204) */
+        uint32_t bias_out[128] __attribute__((aligned(128)));
+        int32_t  sum_w[32]     __attribute__((aligned(128)));
+        uint32_t l1_w[32]      __attribute__((aligned(128)));
+        float    sk_in[32]     __attribute__((aligned(128)));
+        float    sc_eff[32]    __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 32u; i++) {
+            sum_w[i] = 0;
+            l1_w[i]  = 16u; /* mag=2048 -> p=0, 2^p=1.0f */
+            sk_in[i] = 1.0f;
+        }
+        const uint32_t u_q8_ok  = 0x7C010203u; /* max finite (s * 127.0f) */
+        const uint32_t u_q8_ovf = 0x7C010204u; /* smallest overflowing (s * 127.0f) */
+        const uint32_t u_q8_neg = 0xFC010204u;
+        memcpy(&sk_in[0], &u_q8_ok,  4u);
+        memcpy(&sk_in[1], &u_q8_ovf, 4u);
+        memcpy(&sk_in[2], &u_q8_neg, 4u);
+        sk_in[3] = FLT_MAX;
+        sk_in[4] = INFINITY;
+        sk_in[5] = NAN;
+        q4_hvx_fill_i8_bias_hilo_f32_v81(bias_out, sum_w, l1_w, sc_eff, sk_in, 1.0f);
+        int q8_bad = 0;
+        if (!isfinite(sc_eff[0]) || sc_eff[0] == 0.0f) q8_bad++;
+        for (uint32_t i = 1u; i <= 5u; i++) {
+            if (!isfinite(sc_eff[i]) || sc_eff[i] != 0.0f) q8_bad++;
+        }
+
+        /* #215-3b: q4_img_hvx_fp8_sanitize_scales_f32_v81 exact FLT_MAX/1.75 boundary (0x7F124924 vs 0x7F124925) */
+        float fp8_in[32]  __attribute__((aligned(128)));
+        float fp8_out[32] __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < 32u; i++) fp8_in[i] = 1.0f;
+        const uint32_t u_fp8_ok  = 0x7F124924u; /* max finite (out * 1.75f) */
+        const uint32_t u_fp8_ovf = 0x7F124925u; /* smallest overflowing (out * 1.75f) */
+        const uint32_t u_fp8_neg = 0xFF124925u;
+        memcpy(&fp8_in[0], &u_fp8_ok,  4u);
+        memcpy(&fp8_in[1], &u_fp8_ovf, 4u);
+        memcpy(&fp8_in[2], &u_fp8_neg, 4u);
+        fp8_in[3] = FLT_MAX;
+        q4_img_hvx_fp8_sanitize_scales_f32_v81(fp8_out, fp8_in, 1.0f, 32u);
+        int fp8_san_bad = 0;
+        if (!isfinite(fp8_out[0]) || fp8_out[0] == 0.0f) fp8_san_bad++;
+        for (uint32_t i = 1u; i <= 3u; i++) {
+            if (!isfinite(fp8_out[i]) || fp8_out[i] != 0.0f) fp8_san_bad++;
+        }
+
+        const int ok = (fp8_bad == 0 && q8_bad == 0 && fp8_san_bad == 0);
+        printf("[#215]  %-25s tail64_bad=%d q8_bnd_bad=%d fp8_bnd_bad=%d %s\n",
+               "FP8_TAIL64_AND_SCALE_BND", fp8_bad, q8_bad, fp8_san_bad,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
     return fails;
 }
 

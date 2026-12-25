@@ -769,6 +769,7 @@ typedef struct q4_img_dsp_caps {
 } q4_img_dsp_caps_t;
 
 bool              q4_img_fastrpc_dl_available(void);
+const char       *q4_img_dsp_arch_backend_name(uint32_t arch_rev);
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps);
 void              q4_img_fastrpc_close(q4_img_fastrpc_t *rpc);
 void              q4_img_fastrpc_get_caps(const q4_img_fastrpc_t *rpc, q4_img_dsp_caps_t *out_caps);

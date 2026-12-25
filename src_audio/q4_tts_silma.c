@@ -218,12 +218,28 @@ static int tts_load_vec(const q4_audio_file_t *f, const char *name, uint32_t dim
     *out_v = NULL;
     const q4_audio_tensor_entry_t *te = q4_aud_find_tensor(f, name);
     if (!te) return Q4_AUD_ERR_NOTFOUND;
+    if (te->n_dims != 1u || te->dims[0] != dim) return Q4_AUD_ERR_FORMAT;
     float *v = (float *)malloc((size_t)dim * sizeof(float));
     if (!v) return Q4_AUD_ERR_OOM;
     int rc = q4_aud_tensor_to_f32(f, te, v, dim);
     if (rc != Q4_AUD_OK) { free(v); return rc; }
     *out_v = v;
     return Q4_AUD_OK;
+}
+
+static int tts_linear_checked(const q4_audio_file_t *f,
+                              const q4_audio_tensor_entry_t *w_te,
+                              const q4_audio_tensor_entry_t *b_te_opt,
+                              uint32_t exp_out,
+                              uint32_t exp_in,
+                              const float *X,
+                              float *Y,
+                              uint32_t M,
+                              int n_threads) {
+    if (!w_te || w_te->n_dims != 2u || w_te->dims[0] != exp_out || w_te->dims[1] != exp_in) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    return q4_aud_linear_tensor(f, w_te, b_te_opt, X, Y, M, n_threads);
 }
 
 /* 1D Convolution on [T, C_in] -> [T, C_out] (supports full & depthwise groups=C_in) */
@@ -237,6 +253,7 @@ static int run_conv1d_tc(const q4_audio_file_t *f,
                          uint32_t C_out) {
     /* w_te shape: [C_out, C_in/groups, K] */
     if (!w_te || w_te->n_dims != 3u || w_te->dims[0] != C_out) return Q4_AUD_ERR_FORMAT;
+    if (b_te && (b_te->n_dims != 1u || b_te->dims[0] != C_out)) return Q4_AUD_ERR_FORMAT;
     const uint32_t c_per_g = w_te->dims[1];
     const uint32_t K       = w_te->dims[2];
     const bool depthwise   = (c_per_g == 1u && C_out == C_in);
@@ -311,6 +328,10 @@ static int run_convnext_1d_block(const q4_audio_file_t *f,
     const q4_audio_tensor_entry_t *p1w = q4_aud_find_tensor(f, n_p1w);
     const q4_audio_tensor_entry_t *p2w = q4_aud_find_tensor(f, n_p2w);
     if (!dw || !p1w || !p2w) return Q4_AUD_ERR_NOTFOUND;
+    if (p1w->n_dims != 2u || p1w->dims[0] == 0u || p1w->dims[0] > 32768u || p1w->dims[1] != dim ||
+        p2w->n_dims != 2u || p2w->dims[0] != dim || p2w->dims[1] != p1w->dims[0]) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
     const uint32_t mid = p1w->dims[0];
     (void)inter_dim;
@@ -326,11 +347,11 @@ static int run_convnext_1d_block(const q4_audio_file_t *f,
         (void)tts_load_vec(f, n_nb, dim, &nb);
         q4_aud_layernorm(h1, nw, nb, h2, T, dim, 1e-6f);
         free(nw); free(nb);
-        rc = q4_aud_linear_tensor(f, p1w, q4_aud_find_tensor(f, n_p1b), h2, hm, T, n_threads);
+        rc = tts_linear_checked(f, p1w, q4_aud_find_tensor(f, n_p1b), mid, dim, h2, hm, T, n_threads);
     }
     if (rc == Q4_AUD_OK) {
         q4_aud_gelu_inplace(hm, (size_t)T * mid);
-        rc = q4_aud_linear_tensor(f, p2w, q4_aud_find_tensor(f, n_p2b), hm, h1, T, n_threads);
+        rc = tts_linear_checked(f, p2w, q4_aud_find_tensor(f, n_p2b), dim, mid, hm, h1, T, n_threads);
     }
     if (rc == Q4_AUD_OK) {
         float *gm = NULL;
@@ -393,6 +414,9 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
     const q4_audio_tensor_entry_t *ip_w = q4_aud_find_tensor(f, "dit.input_proj.weight");
     const q4_audio_tensor_entry_t *ip_b = q4_aud_find_tensor(f, "dit.input_proj.bias");
     if (!ip_w) return Q4_AUD_ERR_NOTFOUND;
+    if (ip_w->n_dims != 2u || ip_w->dims[0] != D || ip_w->dims[1] == 0u || ip_w->dims[1] > 32768u) {
+        return Q4_AUD_ERR_FORMAT;
+    }
     const uint32_t in_dim = ip_w->dims[1];
 
     float *cat_in = (float *)calloc((size_t)T * in_dim, sizeof(float));
@@ -415,7 +439,7 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
         }
     }
 
-    int rc = q4_aud_linear_tensor(f, ip_w, ip_b, cat_in, h, T, ctx->n_threads);
+    int rc = tts_linear_checked(f, ip_w, ip_b, D, in_dim, cat_in, h, T, ctx->n_threads);
     free(cat_in);
     if (rc != Q4_AUD_OK) { free(h); free(t_emb); free(t_silu); return rc; }
 
@@ -423,16 +447,22 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
     const q4_audio_tensor_entry_t *tm1_w = q4_aud_find_tensor(f, "dit.time_mlp.fc1.weight");
     const q4_audio_tensor_entry_t *tm2_w = q4_aud_find_tensor(f, "dit.time_mlp.fc2.weight");
     if (tm1_w && tm2_w) {
+        if (tm1_w->n_dims != 2u || tm1_w->dims[0] == 0u || tm1_w->dims[0] > 32768u ||
+            tm1_w->dims[1] == 0u || tm1_w->dims[1] > 32768u ||
+            tm2_w->n_dims != 2u || tm2_w->dims[0] != D || tm2_w->dims[1] != tm1_w->dims[0]) {
+            free(h); free(t_emb); free(t_silu);
+            return Q4_AUD_ERR_FORMAT;
+        }
         const uint32_t sin_d = tm1_w->dims[1];
         const uint32_t mid_d = tm1_w->dims[0];
         float *sin_v = (float *)malloc((size_t)sin_d * sizeof(float));
         float *mid_v = (float *)malloc((size_t)mid_d * sizeof(float));
         if (!sin_v || !mid_v) { free(sin_v); free(mid_v); free(h); free(t_emb); free(t_silu); return Q4_AUD_ERR_OOM; }
         sinusoidal_time_emb(t_scalar, sin_v, sin_d);
-        rc = q4_aud_linear_tensor(f, tm1_w, q4_aud_find_tensor(f, "dit.time_mlp.fc1.bias"), sin_v, mid_v, 1u, 1);
+        rc = tts_linear_checked(f, tm1_w, q4_aud_find_tensor(f, "dit.time_mlp.fc1.bias"), mid_d, sin_d, sin_v, mid_v, 1u, 1);
         if (rc == Q4_AUD_OK) {
             q4_aud_silu_inplace(mid_v, mid_d);
-            rc = q4_aud_linear_tensor(f, tm2_w, q4_aud_find_tensor(f, "dit.time_mlp.fc2.bias"), mid_v, t_emb, 1u, 1);
+            rc = tts_linear_checked(f, tm2_w, q4_aud_find_tensor(f, "dit.time_mlp.fc2.bias"), D, mid_d, mid_v, t_emb, 1u, 1);
         }
         free(sin_v); free(mid_v);
     } else {
@@ -478,8 +508,8 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
         snprintf(n_f2b, sizeof(n_f2b), "dit.layers.%u.ff2.bias",      l);
 
         const q4_audio_tensor_entry_t *aw = q4_aud_find_tensor(f, n_aw);
-        if (aw && aw->dims[0] == 6u * D) {
-            rc = q4_aud_linear_tensor(f, aw, q4_aud_find_tensor(f, n_ab), t_silu, mod6, 1u, 1);
+        if (aw && aw->n_dims == 2u && aw->dims[0] == 6u * D && aw->dims[1] == D) {
+            rc = tts_linear_checked(f, aw, q4_aud_find_tensor(f, n_ab), 6u * D, D, t_silu, mod6, 1u, 1);
             if (rc != Q4_AUD_OK) break;
         } else {
             memset(mod6, 0, (size_t)6u * D * sizeof(float));
@@ -503,9 +533,9 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
         const q4_audio_tensor_entry_t *ow = q4_aud_find_tensor(f, n_ow);
         if (!qw || !kw || !vw || !ow) { rc = Q4_AUD_ERR_NOTFOUND; break; }
 
-        rc = q4_aud_linear_tensor(f, qw, q4_aud_find_tensor(f, n_qb), h_mod, Q, T, ctx->n_threads);
-        if (rc == Q4_AUD_OK) rc = q4_aud_linear_tensor(f, kw, q4_aud_find_tensor(f, n_kb), h_mod, K, T, ctx->n_threads);
-        if (rc == Q4_AUD_OK) rc = q4_aud_linear_tensor(f, vw, q4_aud_find_tensor(f, n_vb), h_mod, V, T, ctx->n_threads);
+        rc = tts_linear_checked(f, qw, q4_aud_find_tensor(f, n_qb), D, D, h_mod, Q, T, ctx->n_threads);
+        if (rc == Q4_AUD_OK) rc = tts_linear_checked(f, kw, q4_aud_find_tensor(f, n_kb), D, D, h_mod, K, T, ctx->n_threads);
+        if (rc == Q4_AUD_OK) rc = tts_linear_checked(f, vw, q4_aud_find_tensor(f, n_vb), D, D, h_mod, V, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
 
         q4_aud_apply_rope_neox(Q, T, 0u, nh, hd, c->rope_theta);
@@ -530,7 +560,7 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
                 }
             }
         }
-        rc = q4_aud_linear_tensor(f, ow, q4_aud_find_tensor(f, n_ob), O, proj, T, ctx->n_threads);
+        rc = tts_linear_checked(f, ow, q4_aud_find_tensor(f, n_ob), D, D, O, proj, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         for (uint32_t t = 0u; t < T; t++) {
             for (uint32_t d = 0u; d < D; d++) h[(size_t)t * D + d] += gt_msa[d] * proj[(size_t)t * D + d];
@@ -540,10 +570,10 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
         const q4_audio_tensor_entry_t *f1w = q4_aud_find_tensor(f, n_f1w);
         const q4_audio_tensor_entry_t *f2w = q4_aud_find_tensor(f, n_f2w);
         if (!f1w || !f2w) { rc = Q4_AUD_ERR_NOTFOUND; break; }
-        rc = q4_aud_linear_tensor(f, f1w, q4_aud_find_tensor(f, n_f1b), h_mod, ff_buf, T, ctx->n_threads);
+        rc = tts_linear_checked(f, f1w, q4_aud_find_tensor(f, n_f1b), ff, D, h_mod, ff_buf, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         q4_aud_gelu_inplace(ff_buf, (size_t)T * ff);
-        rc = q4_aud_linear_tensor(f, f2w, q4_aud_find_tensor(f, n_f2b), ff_buf, proj, T, ctx->n_threads);
+        rc = tts_linear_checked(f, f2w, q4_aud_find_tensor(f, n_f2b), D, ff, ff_buf, proj, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         for (uint32_t t = 0u; t < T; t++) {
             for (uint32_t d = 0u; d < D; d++) h[(size_t)t * D + d] += gt_mlp[d] * proj[(size_t)t * D + d];
@@ -555,8 +585,8 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
     /* 4. Final AdaLN + linear projection -> [T, n_mel] */
     if (rc == Q4_AUD_OK) {
         const q4_audio_tensor_entry_t *faw = q4_aud_find_tensor(f, "dit.final_adaln.weight");
-        if (faw && faw->dims[0] == 2u * D) {
-            rc = q4_aud_linear_tensor(f, faw, q4_aud_find_tensor(f, "dit.final_adaln.bias"), t_silu, mod6, 1u, 1);
+        if (faw && faw->n_dims == 2u && faw->dims[0] == 2u * D && faw->dims[1] == D) {
+            rc = tts_linear_checked(f, faw, q4_aud_find_tensor(f, "dit.final_adaln.bias"), 2u * D, D, t_silu, mod6, 1u, 1);
             if (rc == Q4_AUD_OK) adaln_modulate(h, mod6, mod6 + D, h_mod, T, D);
         } else {
             q4_aud_layernorm(h, NULL, NULL, h_mod, T, D, 1e-6f);
@@ -565,8 +595,8 @@ static int run_f5_dit_velocity(const q4_tts_ctx_t *ctx,
         if (!fpw) {
             rc = Q4_AUD_ERR_NOTFOUND;
         } else if (rc == Q4_AUD_OK) {
-            rc = q4_aud_linear_tensor(f, fpw, q4_aud_find_tensor(f, "dit.final_proj.bias"),
-                                      h_mod, out_vel, T, ctx->n_threads);
+            rc = tts_linear_checked(f, fpw, q4_aud_find_tensor(f, "dit.final_proj.bias"),
+                                    M, D, h_mod, out_vel, T, ctx->n_threads);
         }
     }
 
@@ -626,7 +656,8 @@ static int run_vocos_vocoder(const q4_tts_ctx_t *ctx,
     float *im = (float *)malloc((size_t)T * n_bins * sizeof(float));
     if (!mp || !re || !im) { free(h); free(mp); free(re); free(im); return Q4_AUD_ERR_OOM; }
 
-    rc = q4_aud_linear_tensor(f, hw, q4_aud_find_tensor(f, "vocos.head.bias"), h, mp, T, ctx->n_threads);
+    rc = tts_linear_checked(f, hw, q4_aud_find_tensor(f, "vocos.head.bias"),
+                            head_out, Vdim, h, mp, T, ctx->n_threads);
     free(h);
     if (rc != Q4_AUD_OK) { free(mp); free(re); free(im); return rc; }
 
@@ -938,8 +969,16 @@ int q4_tts_open(const char *q4aud_path, bool verify_sha256, int n_threads,
         c->text_dim   = te->dims[1];
     }
 
-    if (c->vocab_size > 1048576u || c->dit_layers > 256u || c->vocos_layers > 256u ||
-        c->n_fft > 65536u || c->n_mel_bins > 4096u || c->hop_length > 65536u) {
+    if (c->vocab_size == 0u || c->vocab_size > 1048576u ||
+        c->dit_layers > 256u || c->vocos_layers > 256u || c->text_conv_layers > 64u ||
+        c->dit_dim == 0u || c->dit_dim > 8192u ||
+        c->dit_ff_mult == 0u || c->dit_ff_mult > 16u ||
+        c->text_dim == 0u || c->text_dim > 8192u ||
+        c->vocos_dim == 0u || c->vocos_dim > 8192u ||
+        c->vocos_inter == 0u || c->vocos_inter > 32768u ||
+        c->n_fft < 16u || c->n_fft > 65536u ||
+        c->n_mel_bins == 0u || c->n_mel_bins > 4096u ||
+        c->hop_length == 0u || c->hop_length > 65536u) {
         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_tts_open: invalid model dimensions");
         q4_tts_close(ctx);
         return Q4_AUD_ERR_FORMAT;

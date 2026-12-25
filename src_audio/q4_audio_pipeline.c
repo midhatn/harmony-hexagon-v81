@@ -67,6 +67,15 @@ struct q4_audio_pipeline_s {
     bool              worker_started;
     bool              worker_joined;
 
+    /* Lightweight external_abort watcher (created ONLY when cfg.external_abort != NULL) */
+    pthread_t         abort_watcher;
+    pthread_cond_t    cv_watcher;
+    bool              cv_watcher_init;
+    bool              watcher_started;
+    bool              watcher_joined;
+    bool              watcher_stop;
+    bool              in_decode;
+
     /* Producer-only utterance token history & window cursor */
     uint32_t         *code_hist;
     uint32_t          hist_len;
@@ -166,8 +175,9 @@ static void pipe_trigger_abort_internal(q4_audio_pipeline_t *p) {
     atomic_store_explicit(&p->abort_flag, true, memory_order_release);
     if (p->mu_init) {
         pthread_mutex_lock(&p->mu);
-        if (p->cv_ne_init) pthread_cond_broadcast(&p->cv_not_empty);
-        if (p->cv_nf_init) pthread_cond_broadcast(&p->cv_not_full);
+        if (p->cv_ne_init)      pthread_cond_broadcast(&p->cv_not_empty);
+        if (p->cv_nf_init)      pthread_cond_broadcast(&p->cv_not_full);
+        if (p->cv_watcher_init) pthread_cond_broadcast(&p->cv_watcher);
         pthread_mutex_unlock(&p->mu);
     }
 }
@@ -284,13 +294,15 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
     }
     need_samps = trim_left + emit_samps;
 
-    /* In ASYNC mode always pass &p->abort_flag so both q4_aud_pipe_request_abort() /
-     * q4_aud_pipe_destroy() AND mirrored external_abort stop decode_fn within <= 20 ms.
-     * In SYNC mode (no worker thread), pass external_abort directly when configured. */
+    /* Always pass &p->abort_flag in BOTH ASYNC and SYNC modes so q4_aud_pipe_request_abort(),
+     * q4_aud_pipe_destroy(), AND mirrored external_abort (via lightweight watcher thread when
+     * external_abort != NULL) stop active decode_fn within <= 20 ms! */
     const _Atomic bool *abort_ptr = &p->abort_flag;
-    if (p->cfg.exec_mode == Q4_AUD_PIPE_MODE_SYNC && p->cfg.external_abort != NULL &&
-        !atomic_load_explicit(&p->abort_flag, memory_order_acquire)) {
-        abort_ptr = p->cfg.external_abort;
+    if (p->watcher_started) {
+        pthread_mutex_lock(&p->mu);
+        p->in_decode = true;
+        pthread_cond_signal(&p->cv_watcher);
+        pthread_mutex_unlock(&p->mu);
     }
 
     float *win_pcm = NULL;
@@ -306,6 +318,8 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
                               p->cfg.user);
     const uint64_t tv1 = pipe_now_ns();
     pthread_mutex_lock(&p->mu);
+    p->in_decode       = false;
+    if (p->cv_watcher_init) pthread_cond_signal(&p->cv_watcher);
     p->vocoder_ms     += (double)(tv1 - tv0) * 1e-6;
     p->tokens_decoded += job->n_codes;
     pthread_mutex_unlock(&p->mu);
@@ -380,6 +394,33 @@ static int pipe_process_job(q4_audio_pipeline_t *p, const pipe_job_t *job) {
         pthread_mutex_unlock(&p->mu);
     }
     return rc;
+}
+
+static void *pipe_abort_watcher_main(void *arg) {
+    q4_audio_pipeline_t *p = (q4_audio_pipeline_t *)arg;
+    pthread_mutex_lock(&p->mu);
+    for (;;) {
+        if (p->watcher_stop) break;
+        if (pipe_is_aborted(p)) {
+            if (p->cv_ne_init) pthread_cond_broadcast(&p->cv_not_empty);
+            if (p->cv_nf_init) pthread_cond_broadcast(&p->cv_not_full);
+            break;
+        }
+        if (!p->in_decode) {
+            pthread_cond_wait(&p->cv_watcher, &p->mu);
+            continue;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 1000000L; /* <= 1 ms mirror cadence while decode_fn is active */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&p->cv_watcher, &p->mu, &ts);
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
 }
 
 static void *pipe_consumer_main(void *arg) {
@@ -636,6 +677,13 @@ int q4_aud_pipe_create(const q4_aud_pipe_cfg_t *cfg, q4_audio_pipeline_t **out_p
         return Q4_AUD_ERR_INTERNAL;
     }
     p->cv_wd_init = true;
+    if (cfg->external_abort != NULL) {
+        if (pthread_cond_init(&p->cv_watcher, NULL) != 0) {
+            q4_aud_pipe_destroy(p);
+            return Q4_AUD_ERR_INTERNAL;
+        }
+        p->cv_watcher_init = true;
+    }
 
     p->ring = (pipe_job_t *)calloc(p->ring_cap, sizeof(pipe_job_t));
     if (!p->ring) {
@@ -675,6 +723,14 @@ int q4_aud_pipe_create(const q4_aud_pipe_cfg_t *cfg, q4_audio_pipeline_t **out_p
             q4_aud_pipe_destroy(p);
             return Q4_AUD_ERR_OOM;
         }
+    }
+
+    if (cfg->external_abort != NULL) {
+        if (pthread_create(&p->abort_watcher, NULL, pipe_abort_watcher_main, p) != 0) {
+            q4_aud_pipe_destroy(p);
+            return Q4_AUD_ERR_INTERNAL;
+        }
+        p->watcher_started = true;
     }
 
     if (cfg->exec_mode == Q4_AUD_PIPE_MODE_ASYNC) {
@@ -802,7 +858,7 @@ void q4_aud_pipe_request_abort(q4_audio_pipeline_t *pipe) {
 
 bool q4_aud_pipe_is_aborted(const q4_audio_pipeline_t *pipe) {
     if (!pipe) return false;
-    return pipe_is_aborted_const(pipe);
+    return pipe_is_aborted((q4_audio_pipeline_t *)(uintptr_t)pipe);
 }
 
 void q4_aud_pipe_get_stats(const q4_audio_pipeline_t *pipe, q4_aud_pipe_stats_t *out_stats) {
@@ -864,6 +920,14 @@ void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe) {
         (void)pthread_join(pipe->worker, NULL);
         pipe->worker_joined = true;
     }
+    if (pipe->watcher_started && !pipe->watcher_joined) {
+        pthread_mutex_lock(&pipe->mu);
+        pipe->watcher_stop = true;
+        if (pipe->cv_watcher_init) pthread_cond_broadcast(&pipe->cv_watcher);
+        pthread_mutex_unlock(&pipe->mu);
+        (void)pthread_join(pipe->abort_watcher, NULL);
+        pipe->watcher_joined = true;
+    }
     if (pipe->ring) {
         for (uint32_t i = 0u; i < pipe->ring_cap; i++) {
             free(pipe->ring[i].codes);
@@ -876,6 +940,7 @@ void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe) {
     free(pipe->prev_tail);
     free(pipe->xfade_scratch);
     free(pipe->pcm16_buf);
+    if (pipe->cv_watcher_init) pthread_cond_destroy(&pipe->cv_watcher);
     if (pipe->cv_wd_init) pthread_cond_destroy(&pipe->cv_worker_done);
     if (pipe->cv_nf_init) pthread_cond_destroy(&pipe->cv_not_full);
     if (pipe->cv_ne_init) pthread_cond_destroy(&pipe->cv_not_empty);

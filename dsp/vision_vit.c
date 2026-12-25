@@ -31,7 +31,9 @@ typedef HVX_Vector __attribute__((aligned(1))) vis_hvx_u_t;
 #endif
 
 static void *vis_alloc_aligned_uninit(size_t align, size_t bytes) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return NULL;
     if (bytes == 0u) bytes = align;
+    if (bytes > SIZE_MAX - (align - 1u)) return NULL;
     size_t sz = (bytes + align - 1u) & ~(align - 1u);
 #ifdef __hexagon__
     return memalign(align, sz);
@@ -43,7 +45,9 @@ static void *vis_alloc_aligned_uninit(size_t align, size_t bytes) {
 }
 
 static void *vis_alloc_aligned(size_t align, size_t bytes) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return NULL;
     if (bytes == 0u) bytes = align;
+    if (bytes > SIZE_MAX - (align - 1u)) return NULL;
     size_t sz = (bytes + align - 1u) & ~(align - 1u);
     void *p = vis_alloc_aligned_uninit(align, sz);
     if (p) memset(p, 0, sz);
@@ -3216,7 +3220,11 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
             uint8_t *strip_alloc = NULL;
             uint8_t *strip_buf = w_ddr_buf;
             if ((size_t)rs_pw > w_ddr_cap) {
-                strip_alloc = (uint8_t *)vis_alloc_aligned_uninit(128u, (size_t)rs_pw + 128u);
+                const size_t rs_pw_sz = (size_t)rs_pw;
+                if (rs_pw_sz > SIZE_MAX - 128u) {
+                    rc = Q4_ERR_INVALID_ARG; goto cleanup;
+                }
+                strip_alloc = (uint8_t *)vis_alloc_aligned_uninit(128u, rs_pw_sz + 128u);
                 if (!strip_alloc) { rc = Q4_ERR_INTERNAL; goto cleanup; }
                 strip_buf = strip_alloc;
             }
@@ -3278,7 +3286,11 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
         if (!vis_check_mat2d(d_pe, G * G, D, src.file_bytes, &pe_rs)) {
             rc = Q4_ERR_INVALID_ARG; goto cleanup;
         }
-        const size_t strip_b = (size_t)G * pe_rs;
+        const uint64_t strip_b64 = (uint64_t)G * (uint64_t)pe_rs;
+        if (strip_b64 == 0ULL || strip_b64 > (uint64_t)SIZE_MAX - 128ULL) {
+            rc = Q4_ERR_INVALID_ARG; goto cleanup;
+        }
+        const size_t strip_b = (size_t)strip_b64;
         const double sfx = (pw > 1u && G > 1u) ? ((double)(pw - 1u) / (double)(G - 1u)) : ((double)pw / (double)G);
         const double sfy = (ph > 1u && G > 1u) ? ((double)(ph - 1u) / (double)(G - 1u)) : ((double)ph / (double)G);
         const uint32_t D_al = (D + 31u) & ~31u;
@@ -3318,9 +3330,11 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
             for (uint32_t y = 0u; y < G; y++) {
                 if (y_slot[y] > 0) y_slot[y] = (int32_t)(n_uniq_y++);
             }
-            const size_t cache_bytes = (size_t)n_uniq_y * strip_b;
-            uint8_t *pe_cache = (can_8t_ws && cache_bytes <= 16u * 1024u * 1024u)
-                ? (uint8_t *)vis_alloc_aligned_uninit(128u, cache_bytes + 128u) : NULL;
+            const uint64_t cache_bytes64 = (uint64_t)n_uniq_y * strip_b64;
+            uint8_t *pe_cache = (can_8t_ws &&
+                                 cache_bytes64 <= 16ULL * 1024ULL * 1024ULL &&
+                                 cache_bytes64 <= (uint64_t)SIZE_MAX - 128ULL)
+                ? (uint8_t *)vis_alloc_aligned_uninit(128u, (size_t)cache_bytes64 + 128u) : NULL;
             if (pe_cache) {
                 uint32_t y = 0u;
                 while (y < G) {

@@ -19,6 +19,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,8 +154,11 @@ struct q4_reflex_engine {
     float              *s_sample_prob;   /* [pruned_vocab_size] */
 
     /* Bus-contention token pacer & lock-free atomic preempt/cancel */
+    pthread_mutex_t     exec_mu;
+    bool                exec_mu_inited;
     _Atomic float       bus_pace_max_tok_s;
     _Atomic bool        cancel_flag;
+    _Atomic bool        closing_flag;
     _Atomic uint64_t    last_decode_ts_ns;
     q4_reflex_layer_cb  layer_cb;
     void               *layer_cb_user;
@@ -411,8 +415,34 @@ int q4_reflex_open(const char *q4rf_path,
     } else {
         q4_reflex_cfg_default(&eng->cfg);
     }
-    atomic_init(&eng->bus_pace_max_tok_s, eng->cfg.bus_pace_max_tok_s > 0.0f ? eng->cfg.bus_pace_max_tok_s : 0.0f);
+    {
+        pthread_mutexattr_t mattr;
+        if (pthread_mutexattr_init(&mattr) != 0) {
+            free(eng);
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_reflex_open: mutexattr init failed");
+            return Q4_RF_ERR_OOM;
+        }
+        (void)pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
+        if (pthread_mutex_init(&eng->exec_mu, &mattr) != 0) {
+            pthread_mutexattr_destroy(&mattr);
+            free(eng);
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_reflex_open: mutex init failed");
+            return Q4_RF_ERR_OOM;
+        }
+        pthread_mutexattr_destroy(&mattr);
+        eng->exec_mu_inited = true;
+    }
+    {
+        const float init_pace = eng->cfg.bus_pace_max_tok_s;
+        if (!isfinite(init_pace) || init_pace < 0.0f || (init_pace > 0.0f && init_pace < 0.1f)) {
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "q4_reflex_open: invalid bus_pace_max_tok_s");
+            q4_reflex_close(eng);
+            return Q4_RF_ERR_ARG;
+        }
+        atomic_init(&eng->bus_pace_max_tok_s, init_pace);
+    }
     atomic_init(&eng->cancel_flag, false);
+    atomic_init(&eng->closing_flag, false);
     atomic_init(&eng->last_decode_ts_ns, 0ULL);
     eng->active_slot = -1;
     eng->backend     = q4_reflex_detect_backend();
@@ -828,6 +858,33 @@ int q4_reflex_open(const char *q4rf_path,
     return Q4_RF_OK;
 }
 
+static inline void rf_exec_lock(const q4_reflex_engine_t *eng) {
+    if (eng && eng->exec_mu_inited) {
+        pthread_mutex_lock(&((q4_reflex_engine_t *)(uintptr_t)eng)->exec_mu);
+    }
+}
+
+static inline void rf_exec_unlock(const q4_reflex_engine_t *eng) {
+    if (eng && eng->exec_mu_inited) {
+        pthread_mutex_unlock(&((q4_reflex_engine_t *)(uintptr_t)eng)->exec_mu);
+    }
+}
+
+static inline bool rf_is_canceled_internal(const q4_reflex_engine_t *eng) {
+    return atomic_load_explicit(&eng->closing_flag, memory_order_acquire) ||
+           atomic_load_explicit(&eng->cancel_flag, memory_order_acquire);
+}
+
+static inline void rf_clear_cancel_if_open(q4_reflex_engine_t *eng) {
+    if (!atomic_load_explicit(&eng->closing_flag, memory_order_acquire)) {
+        atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    }
+}
+
+static inline double rf_finite_or_zero(double v) {
+    return isfinite(v) ? v : 0.0;
+}
+
 void q4_reflex_close(q4_reflex_engine_t *eng) {
     if (!eng) return;
     q4_rf_tpool_destroy(eng->pool);
@@ -892,6 +949,10 @@ void q4_reflex_close(q4_reflex_engine_t *eng) {
         }
     }
     if (eng->fd >= 0) close(eng->fd);
+    if (eng->exec_mu_inited) {
+        (void)pthread_mutex_destroy(&eng->exec_mu);
+        eng->exec_mu_inited = false;
+    }
     free(eng);
 }
 
@@ -899,6 +960,7 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
     if (out_slot_id) *out_slot_id = -1;
     if (!eng || !eng->layers || !out_slot_id) return Q4_RF_ERR_ARG;
 
+    rf_exec_lock(eng);
     int32_t free_idx = -1;
     for (uint32_t s = 0u; s < Q4_RF_MAX_SLOTS; s++) {
         if (!eng->slots[s].in_use) {
@@ -906,12 +968,18 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
             break;
         }
     }
-    if (free_idx < 0) return Q4_RF_ERR_FULL;
+    if (free_idx < 0) {
+        rf_exec_unlock(eng);
+        return Q4_RF_ERR_FULL;
+    }
 
     rf_layer_state_t *layers = NULL;
     uint64_t bytes = 0ULL;
     int rc = rf_slot_alloc_layers(eng, &layers, &bytes);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) {
+        rf_exec_unlock(eng);
+        return rc;
+    }
 
     rf_slot_state_t *slot = &eng->slots[free_idx];
     slot->in_use         = true;
@@ -925,6 +993,7 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
     eng->live_slots        += 1u;
     eng->state_alloc_bytes += bytes;
     *out_slot_id = free_idx;
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -932,8 +1001,12 @@ int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
     if (!eng || slot_id < 0 || (uint32_t)slot_id >= Q4_RF_MAX_SLOTS) {
         return Q4_RF_ERR_ARG;
     }
+    rf_exec_lock(eng);
     rf_slot_state_t *slot = &eng->slots[slot_id];
-    if (!slot->in_use || !slot->layers) return Q4_RF_ERR_ARG;
+    if (!slot->in_use || !slot->layers) {
+        rf_exec_unlock(eng);
+        return Q4_RF_ERR_ARG;
+    }
 
     rf_slot_zero_layers(eng, slot->layers);
     slot->desynced  = false;
@@ -943,6 +1016,7 @@ int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
         eng->pos       = 0u;
         eng->rng_state = slot->rng_state;
     }
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -950,8 +1024,12 @@ int q4_reflex_slot_select(q4_reflex_engine_t *eng, int32_t slot_id) {
     if (!eng || slot_id < 0 || (uint32_t)slot_id >= Q4_RF_MAX_SLOTS) {
         return Q4_RF_ERR_ARG;
     }
+    rf_exec_lock(eng);
     rf_slot_state_t *dst = &eng->slots[slot_id];
-    if (!dst->in_use || !dst->layers) return Q4_RF_ERR_ARG;
+    if (!dst->in_use || !dst->layers) {
+        rf_exec_unlock(eng);
+        return Q4_RF_ERR_ARG;
+    }
 
     const uint64_t t0 = q4_reflex_now_ns();
     if (eng->active_slot != slot_id) {
@@ -972,6 +1050,7 @@ int q4_reflex_slot_select(q4_reflex_engine_t *eng, int32_t slot_id) {
         dst->last_active_ns = t0;
     }
     eng->last_slot_switch_ns = q4_reflex_now_ns() - t0;
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -979,9 +1058,12 @@ int q4_reflex_slot_destroy(q4_reflex_engine_t *eng, int32_t slot_id) {
     if (!eng || slot_id < 0 || (uint32_t)slot_id >= Q4_RF_MAX_SLOTS) {
         return Q4_RF_ERR_ARG;
     }
+    rf_exec_lock(eng);
     rf_slot_state_t *slot = &eng->slots[slot_id];
-    if (!slot->in_use || !slot->layers) return Q4_RF_ERR_ARG;
-    if (eng->live_slots <= 1u) return Q4_RF_ERR_ARG;
+    if (!slot->in_use || !slot->layers || eng->live_slots <= 1u) {
+        rf_exec_unlock(eng);
+        return Q4_RF_ERR_ARG;
+    }
 
     const uint64_t bytes = slot->state_bytes;
     rf_slot_free_layers(slot->layers, eng->hdr.num_layers);
@@ -1005,15 +1087,24 @@ int q4_reflex_slot_destroy(q4_reflex_engine_t *eng, int32_t slot_id) {
             }
         }
     }
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
 int32_t q4_reflex_slot_active(const q4_reflex_engine_t *eng) {
-    return eng ? eng->active_slot : -1;
+    if (!eng) return -1;
+    rf_exec_lock(eng);
+    const int32_t active = eng->active_slot;
+    rf_exec_unlock(eng);
+    return active;
 }
 
 uint32_t q4_reflex_slot_count(const q4_reflex_engine_t *eng) {
-    return eng ? eng->live_slots : 0u;
+    if (!eng) return 0u;
+    rf_exec_lock(eng);
+    const uint32_t cnt = eng->live_slots;
+    rf_exec_unlock(eng);
+    return cnt;
 }
 
 int q4_reflex_slot_get_info(const q4_reflex_engine_t *eng,
@@ -1022,6 +1113,7 @@ int q4_reflex_slot_get_info(const q4_reflex_engine_t *eng,
     if (!eng || !out_info || slot_id < 0 || (uint32_t)slot_id >= Q4_RF_MAX_SLOTS) {
         return Q4_RF_ERR_ARG;
     }
+    rf_exec_lock(eng);
     const rf_slot_state_t *slot = &eng->slots[slot_id];
     memset(out_info, 0, sizeof(*out_info));
     out_info->slot_id        = slot_id;
@@ -1030,11 +1122,13 @@ int q4_reflex_slot_get_info(const q4_reflex_engine_t *eng,
     out_info->pos            = out_info->is_active ? eng->pos : slot->pos;
     out_info->state_bytes    = slot->state_bytes;
     out_info->last_active_ns = slot->last_active_ns;
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
 void q4_reflex_reset(q4_reflex_engine_t *eng) {
     if (!eng) return;
+    rf_exec_lock(eng);
     if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS) {
         (void)q4_reflex_slot_reset(eng, eng->active_slot);
     }
@@ -1045,12 +1139,15 @@ void q4_reflex_reset(q4_reflex_engine_t *eng) {
     eng->decode_tokens      = 0u;
     eng->decode_alloc_count = 0ULL;
     atomic_store_explicit(&eng->last_decode_ts_ns, 0ULL, memory_order_release);
-    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    rf_clear_cancel_if_open(eng);
+    rf_exec_unlock(eng);
 }
 
 int q4_reflex_set_bus_pace(q4_reflex_engine_t *eng, float max_tok_s) {
     if (!eng) return Q4_RF_ERR_ARG;
-    if (!isfinite(max_tok_s) || max_tok_s < 0.0f) return Q4_RF_ERR_ARG;
+    if (!isfinite(max_tok_s) || max_tok_s < 0.0f || (max_tok_s > 0.0f && max_tok_s < 0.1f)) {
+        return Q4_RF_ERR_ARG;
+    }
     atomic_store_explicit(&eng->bus_pace_max_tok_s, max_tok_s, memory_order_release);
     if (max_tok_s == 0.0f) {
         atomic_store_explicit(&eng->last_decode_ts_ns, 0ULL, memory_order_release);
@@ -1075,12 +1172,14 @@ int q4_reflex_set_core_affinity(q4_reflex_engine_t *eng,
                                 uint64_t core_mask,
                                 uint64_t *out_applied_mask) {
     if (!eng || !eng->pool) return Q4_RF_ERR_ARG;
+    rf_exec_lock(eng);
     uint64_t eff = 0ULL;
     int rc = q4_rf_tpool_set_affinity(eng->pool, core_mask, &eff);
     if (rc == Q4_RF_OK) {
         eng->applied_core_mask = eff;
         if (out_applied_mask) *out_applied_mask = eff;
     }
+    rf_exec_unlock(eng);
     return rc;
 }
 
@@ -1089,20 +1188,28 @@ void q4_reflex_cancel(q4_reflex_engine_t *eng) {
     atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
 }
 
+void q4_reflex_mark_closing(q4_reflex_engine_t *eng) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->closing_flag, true, memory_order_release);
+    atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
+}
+
 void q4_reflex_clear_cancel(q4_reflex_engine_t *eng) {
     if (!eng) return;
-    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    rf_clear_cancel_if_open(eng);
 }
 
 bool q4_reflex_is_canceled(const q4_reflex_engine_t *eng) {
     if (!eng) return false;
-    return atomic_load_explicit(&eng->cancel_flag, memory_order_acquire);
+    return rf_is_canceled_internal(eng);
 }
 
 void q4_reflex_set_layer_cb(q4_reflex_engine_t *eng, q4_reflex_layer_cb cb, void *user) {
     if (!eng) return;
+    rf_exec_lock(eng);
     eng->layer_cb      = cb;
     eng->layer_cb_user = user;
+    rf_exec_unlock(eng);
 }
 
 /* =========================================================================
@@ -1239,7 +1346,7 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
         rf_set_err(eng, "context length exceeded");
         return Q4_RF_ERR_CTX;
     }
-    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+    if (rf_is_canceled_internal(eng)) {
         eng->cancel_aborts += 1ULL;
         return Q4_RF_ERR_CANCEL;
     }
@@ -1259,7 +1366,7 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
         if (eng->layer_cb) {
             eng->layer_cb(l, h->num_layers, eng->layer_cb_user);
         }
-        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        if (rf_is_canceled_internal(eng)) {
             eng->cancel_aborts += 1ULL;
             return Q4_RF_ERR_CANCEL;
         }
@@ -1443,7 +1550,7 @@ static int rf_forward_chunk(q4_reflex_engine_t *eng,
         if (mrc != Q4_RF_OK) return mrc;
     }
 
-    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+    if (rf_is_canceled_internal(eng)) {
         eng->cancel_aborts += 1ULL;
         return Q4_RF_ERR_CANCEL;
     }
@@ -1701,28 +1808,35 @@ int q4_reflex_prefill(q4_reflex_engine_t *eng,
                       float *out_logits_opt,
                       uint32_t logits_cap) {
     if (!eng || !token_ids || n_tokens == 0u) return Q4_RF_ERR_ARG;
+    rf_exec_lock(eng);
     if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS &&
         eng->slots[eng->active_slot].desynced) {
         rf_set_err(eng, "active slot state desynchronized after mid-forward abort; reset slot before continuing");
+        rf_exec_unlock(eng);
         return Q4_RF_ERR_STATE;
     }
     if (eng->pos + n_tokens > eng->max_ctx) {
         rf_set_err(eng, "prefill exceeds max_context_len");
+        rf_exec_unlock(eng);
         return Q4_RF_ERR_CTX;
     }
 
     const uint64_t t0 = q4_reflex_now_ns();
     uint32_t done = 0u;
     while (done < n_tokens) {
-        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        if (rf_is_canceled_internal(eng)) {
             eng->cancel_aborts += 1ULL;
+            rf_exec_unlock(eng);
             return Q4_RF_ERR_CANCEL;
         }
         uint32_t chunk = n_tokens - done;
         if (chunk > Q4_RF_PREFILL_CHUNK) chunk = Q4_RF_PREFILL_CHUNK;
         const bool is_last = (done + chunk == n_tokens);
         int rc = rf_forward_chunk(eng, token_ids + done, chunk, is_last);
-        if (rc != Q4_RF_OK) return rc;
+        if (rc != Q4_RF_OK) {
+            rf_exec_unlock(eng);
+            return rc;
+        }
         done += chunk;
     }
     eng->prefill_ns     += (q4_reflex_now_ns() - t0);
@@ -1733,6 +1847,7 @@ int q4_reflex_prefill(q4_reflex_engine_t *eng,
                              ? logits_cap : eng->hdr.pruned_vocab_size;
         memcpy(out_logits_opt, eng->s_logits, (size_t)ncopy * sizeof(float));
     }
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -1743,19 +1858,25 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
                    uint32_t logits_cap,
                    int32_t *out_next_token) {
     if (!eng) return Q4_RF_ERR_ARG;
+    rf_exec_lock(eng);
     if (eng->active_slot >= 0 && (uint32_t)eng->active_slot < Q4_RF_MAX_SLOTS &&
         eng->slots[eng->active_slot].desynced) {
         rf_set_err(eng, "active slot state desynchronized after mid-forward abort; reset slot before continuing");
+        rf_exec_unlock(eng);
         return Q4_RF_ERR_STATE;
     }
-    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+    if (rf_is_canceled_internal(eng)) {
         eng->cancel_aborts += 1ULL;
+        rf_exec_unlock(eng);
         return Q4_RF_ERR_CANCEL;
     }
 
     const uint64_t t_start = q4_reflex_now_ns();
     int rc = rf_forward_chunk(eng, &token_id, 1u, true);
-    if (rc != Q4_RF_OK) return rc;
+    if (rc != Q4_RF_OK) {
+        rf_exec_unlock(eng);
+        return rc;
+    }
 
     if (out_logits_opt && logits_cap > 0u) {
         const uint32_t ncopy = (logits_cap < eng->hdr.pruned_vocab_size)
@@ -1773,8 +1894,9 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
     /* LPDDR5X Bus-Contention Token Pacer: yield CPU in <= 0.5 ms slices so cancel wakes in < 1 ms */
     const uint64_t t_after_compute = q4_reflex_now_ns();
     const float cap_tok_s = atomic_load_explicit(&eng->bus_pace_max_tok_s, memory_order_acquire);
-    if (cap_tok_s > 0.0f) {
-        const uint64_t target_ns = (uint64_t)(1000000000.0 / (double)cap_tok_s);
+    if (isfinite(cap_tok_s) && cap_tok_s >= 0.1f) {
+        const double raw_ns = 1000000000.0 / (double)cap_tok_s;
+        uint64_t target_ns = (raw_ns >= 10000000000.0) ? 10000000000ULL : (uint64_t)raw_ns;
         const uint64_t prev_ts   = atomic_load_explicit(&eng->last_decode_ts_ns, memory_order_acquire);
         const uint64_t anchor_ns = (prev_ts != 0ULL) ? prev_ts : t_start;
         if (t_after_compute >= anchor_ns) {
@@ -1784,7 +1906,7 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
                 const uint64_t ts0 = q4_reflex_now_ns();
                 bool canceled_in_sleep = false;
                 for (;;) {
-                    if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+                    if (rf_is_canceled_internal(eng)) {
                         canceled_in_sleep = true;
                         break;
                     }
@@ -1797,6 +1919,7 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
                 eng->paced_sleep_ns += (q4_reflex_now_ns() - ts0);
                 if (canceled_in_sleep) {
                     eng->cancel_aborts += 1ULL;
+                    rf_exec_unlock(eng);
                     return Q4_RF_ERR_CANCEL;
                 }
             }
@@ -1807,6 +1930,7 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
     atomic_store_explicit(&eng->last_decode_ts_ns, t_end, memory_order_release);
     eng->decode_ns     += (t_end - t_start);
     eng->decode_tokens += 1u;
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -1912,7 +2036,8 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     if (out_n_generated) *out_n_generated = 0u;
     if (!eng || !prompt_ids || n_prompt == 0u) return Q4_RF_ERR_ARG;
 
-    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    rf_exec_lock(eng);
+    rf_clear_cancel_if_open(eng);
     q4_reflex_sample_cfg_t step_scfg;
     const q4_reflex_sample_cfg_t *step_scfg_ptr = NULL;
     if (sample_opt) {
@@ -1925,8 +2050,14 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     }
 
     int rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);
-    if (rc != Q4_RF_OK) return rc;
-    if (max_new_tokens == 0u) return Q4_RF_OK;
+    if (rc != Q4_RF_OK) {
+        rf_exec_unlock(eng);
+        return rc;
+    }
+    if (max_new_tokens == 0u) {
+        rf_exec_unlock(eng);
+        return Q4_RF_OK;
+    }
 
     int32_t  gen_hist[Q4_RF_GEN_HIST_CAP];
     uint32_t gen_hist_count = 0u;
@@ -1936,8 +2067,9 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     int32_t next_tok = q4_reflex_pruned_to_canonical(eng, rf_sample_pruned_idx(eng, step_scfg_ptr));
 
     for (uint32_t step = 0u; step < max_new_tokens; step++) {
-        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        if (rf_is_canceled_internal(eng)) {
             if (out_n_generated) *out_n_generated = n_gen;
+            rf_exec_unlock(eng);
             return Q4_RF_ERR_CANCEL;
         }
         if (out_tokens) out_tokens[n_gen] = next_tok;
@@ -1954,6 +2086,7 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
         rc = q4_reflex_step(eng, next_tok, NULL, NULL, 0u, NULL);
         if (rc != Q4_RF_OK) {
             if (out_n_generated) *out_n_generated = n_gen;
+            rf_exec_unlock(eng);
             return rc;
         }
         if (sample_opt && sample_opt->repeat_penalty > 1.0f) {
@@ -1964,6 +2097,7 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     }
 
     if (out_n_generated) *out_n_generated = n_gen;
+    rf_exec_unlock(eng);
     return Q4_RF_OK;
 }
 
@@ -1984,6 +2118,7 @@ void q4_reflex_get_stats(const q4_reflex_engine_t *eng, q4_reflex_stats_t *out_s
         snprintf(out_stats->backend_name, sizeof(out_stats->backend_name), "cpu_scalar");
         return;
     }
+    rf_exec_lock(eng);
     const double prefill_ms = (double)eng->prefill_ns * 1e-6;
     const double decode_ms  = (double)eng->decode_ns * 1e-6;
     const double sleep_ms   = (double)eng->paced_sleep_ns * 1e-6;
@@ -2016,6 +2151,7 @@ void q4_reflex_get_stats(const q4_reflex_engine_t *eng, q4_reflex_stats_t *out_s
     out_stats->slot_switches        = eng->slot_switches;
     out_stats->last_slot_switch_ns  = eng->last_slot_switch_ns;
     out_stats->cancel_aborts        = eng->cancel_aborts;
+    rf_exec_unlock(eng);
 }
 
 const char *q4_reflex_last_error(const q4_reflex_engine_t *eng) {
@@ -2055,11 +2191,13 @@ char *q4_reflex_format_stats_json(const q4_reflex_engine_t *eng) {
              "\"decode_allocs\":%llu,\"active_slot\":%d,\"live_slots\":%u,"
              "\"slot_switches\":%llu,\"last_slot_switch_ns\":%llu,\"cancel_aborts\":%llu}",
              s.backend_name, s.num_threads, (unsigned long long)s.applied_core_mask,
-             s.load_ms, s.sha256_ms, s.sha256_hw_used ? "true" : "false",
+             rf_finite_or_zero(s.load_ms), rf_finite_or_zero(s.sha256_ms),
+             s.sha256_hw_used ? "true" : "false",
              s.sha256_verified ? "true" : "false",
-             s.prefill_tokens, s.prefill_ms, s.prefill_tok_s,
-             s.decode_tokens, s.decode_ms, s.paced_sleep_ms,
-             s.decode_tok_s, s.decode_compute_tok_s, (double)s.bus_pace_max_tok_s,
+             s.prefill_tokens, rf_finite_or_zero(s.prefill_ms), rf_finite_or_zero(s.prefill_tok_s),
+             s.decode_tokens, rf_finite_or_zero(s.decode_ms), rf_finite_or_zero(s.paced_sleep_ms),
+             rf_finite_or_zero(s.decode_tok_s), rf_finite_or_zero(s.decode_compute_tok_s),
+             rf_finite_or_zero((double)s.bus_pace_max_tok_s),
              s.pos, (unsigned long long)s.model_file_bytes,
              (unsigned long long)s.state_alloc_bytes,
              (unsigned long long)s.scratch_alloc_bytes,
@@ -2319,8 +2457,10 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
     int rc = q4_reflex_router_init(&router, route_canon_toks, handle_canon_toks, enforce_none_for_local);
     if (rc != Q4_RF_OK) return rc;
 
-    /* Clear any stale cancel flag from a prior aborted request */
-    atomic_store_explicit(&eng->cancel_flag, false, memory_order_release);
+    rf_exec_lock(eng);
+
+    /* Clear any stale cancel flag from a prior aborted request (unless closing!) */
+    rf_clear_cancel_if_open(eng);
 
     const uint64_t t0 = q4_reflex_now_ns();
 
@@ -2361,7 +2501,7 @@ int q4_reflex_route_intent(q4_reflex_engine_t *eng,
     uint32_t done = 0u;
     uint32_t last_chunk = 0u;
     while (done < n_prompt) {
-        if (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+        if (rf_is_canceled_internal(eng)) {
             eng->cancel_aborts += 1ULL;
             rc = Q4_RF_ERR_CANCEL;
             goto cleanup;
@@ -2455,6 +2595,7 @@ cleanup:
     eng->pos         = saved_pos;
     eng->rng_state   = saved_rng;
     eng->active_slot = saved_slot;
+    rf_exec_unlock(eng);
     return rc;
 }
 

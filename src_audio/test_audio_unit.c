@@ -6,6 +6,7 @@
 
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
+#include "q4_audio_pipeline.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -4722,6 +4723,295 @@ static void test_v7_moonshot_audio_svei8mm_q5_async_stream_asr(void) {
     }
 }
 
+/* =========================================================================
+ * 14. Community Bugfix Regressions (#171, #175 AUD-2/4, #181 PR168-1, #212)
+ * ========================================================================= */
+
+typedef struct t14_pipe_abort_ctx_s {
+    _Atomic bool *ext_abort;
+    q4_audio_pipeline_t *pipe;
+    bool use_pipe_req;
+    _Atomic int entered;
+    _Atomic int exited;
+    _Atomic int saw_abort;
+} t14_pipe_abort_ctx_t;
+
+static int t14_slow_decode_fn(const uint32_t *codes,
+                              uint32_t n_codes,
+                              uint32_t ctx_left,
+                              uint32_t ctx_right,
+                              const _Atomic bool *abort_flag,
+                              float **out_pcm,
+                              size_t *out_n,
+                              void *user) {
+    (void)codes; (void)ctx_left; (void)ctx_right;
+    t14_pipe_abort_ctx_t *c = (t14_pipe_abort_ctx_t *)user;
+    atomic_store_explicit(&c->entered, 1, memory_order_release);
+    for (int i = 0; i < 400; i++) {
+        if (abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) {
+            atomic_store_explicit(&c->saw_abort, 1, memory_order_release);
+            atomic_store_explicit(&c->exited, 1, memory_order_release);
+            *out_pcm = NULL;
+            *out_n   = 0u;
+            return Q4_AUD_OK;
+        }
+        usleep(1000);
+    }
+    atomic_store_explicit(&c->exited, 1, memory_order_release);
+    const size_t n = (size_t)n_codes * 480u;
+    float *pcm = (float *)calloc(n ? n : 480u, sizeof(float));
+    if (!pcm) return Q4_AUD_ERR_OOM;
+    *out_pcm = pcm;
+    *out_n   = n ? n : 480u;
+    return Q4_AUD_OK;
+}
+
+static bool t14_dummy_f32_cb(const float *s, size_t n, uint32_t sr, bool fin, void *user) {
+    (void)s; (void)n; (void)sr; (void)fin; (void)user;
+    return true;
+}
+
+static void *t14_abort_trigger_thread(void *arg) {
+    t14_pipe_abort_ctx_t *c = (t14_pipe_abort_ctx_t *)arg;
+    for (int i = 0; i < 500; i++) {
+        if (atomic_load_explicit(&c->entered, memory_order_acquire)) break;
+        usleep(500);
+    }
+    usleep(5000);
+    if (c->use_pipe_req && c->pipe) {
+        q4_aud_pipe_request_abort(c->pipe);
+    } else if (c->ext_abort) {
+        atomic_store_explicit(c->ext_abort, true, memory_order_release);
+    }
+    return NULL;
+}
+
+typedef struct t14_audar_race_arg_s {
+    q4_tts_ctx_t *tts;
+    int tid;
+    bool ok;
+} t14_audar_race_arg_t;
+
+static void *t14_audar_race_worker(void *arg) {
+    t14_audar_race_arg_t *a = (t14_audar_race_arg_t *)arg;
+    a->ok = true;
+    for (int it = 0; it < 3; it++) {
+        int16_t *pcm = NULL;
+        size_t n_pcm = 0u;
+        uint32_t sr = 0u;
+        q4_tts_stats_t st;
+        int rc = q4_tts_synthesize_pcm16(a->tts, "hello",
+                                         (a->tid & 1) ? "en;voice=demo_male_1" : "ar;voice=demo_male_1",
+                                         1.0f, 0u, true, 24000u, &pcm, &n_pcm, &sr, &st);
+        free(pcm);
+        if (rc != Q4_AUD_OK || n_pcm == 0u) a->ok = false;
+    }
+    return NULL;
+}
+
+static void test_community_audio_bugfixes(void) {
+    printf("\n[TEST 14] Community Bugfix Regressions (#171, #175 AUD-2/4, #181 PR168-1, #212)...\n");
+
+    /* 14a. #171: App-private verified-pack stamp cache (reject /tmp, miss->record->hit, tamper invalidate) */
+    {
+        const char *old_env = getenv("HARMONY_AUDIO_VERIFY_CACHE_DIR");
+        char saved_env[512] = {0};
+        if (old_env) snprintf(saved_env, sizeof(saved_env), "%s", old_env);
+
+        char resolved[512];
+        setenv("HARMONY_AUDIO_VERIFY_CACHE_DIR", "/tmp", 1);
+        const bool rej_tmp = !q4_aud_verify_cache_resolve_dir("/tmp/x.q4aud", resolved, sizeof(resolved), false);
+        setenv("HARMONY_AUDIO_VERIFY_CACHE_DIR", "/data/local/tmp", 1);
+        const bool rej_dlt = !q4_aud_verify_cache_resolve_dir("/tmp/x.q4aud", resolved, sizeof(resolved), false);
+        setenv("HARMONY_AUDIO_VERIFY_CACHE_DIR", "/var/tmp/sub", 1);
+        const bool rej_vtmp = !q4_aud_verify_cache_resolve_dir("/tmp/x.q4aud", resolved, sizeof(resolved), false);
+
+        const char *home = getenv("HOME");
+        bool stamp_ok = (rej_tmp && rej_dlt && rej_vtmp);
+        if (home && home[0] == '/') {
+            char priv_dir[512], p_pack[256];
+            snprintf(priv_dir, sizeof(priv_dir), "%s/.q4aud_unit_vcache_%ld", home, (long)getpid());
+            snprintf(p_pack, sizeof(p_pack), "/tmp/q4aud_t14_stamp_%ld.q4aud", (long)getpid());
+            if (mkdir(priv_dir, 0700) == 0 && build_mini_tts_q4aud(p_pack)) {
+                setenv("HARMONY_AUDIO_VERIFY_CACHE_DIR", priv_dir, 1);
+                const bool res_ok = q4_aud_verify_cache_resolve_dir(p_pack, resolved, sizeof(resolved), false);
+                const bool miss0  = !q4_aud_verify_cache_check(resolved, p_pack);
+                const bool rec_ok = q4_aud_verify_cache_record(resolved, p_pack);
+                const bool hit1   = q4_aud_verify_cache_check(resolved, p_pack);
+                /* Flip 1 byte in 128B header -> stamp MUST invalidate immediately */
+                FILE *fp = fopen(p_pack, "r+b");
+                if (fp) {
+                    fseek(fp, 16L, SEEK_SET);
+                    int c = fgetc(fp);
+                    fseek(fp, 16L, SEEK_SET);
+                    fputc(c ^ 0x55, fp);
+                    fclose(fp);
+                }
+                const bool inv_hdr = !q4_aud_verify_cache_check(resolved, p_pack);
+                stamp_ok = (stamp_ok && res_ok && miss0 && rec_ok && hit1 && inv_hdr);
+
+                DIR *dd = opendir(priv_dir);
+                if (dd) {
+                    struct dirent *de;
+                    while ((de = readdir(dd)) != NULL) {
+                        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                        char fpath[768];
+                        snprintf(fpath, sizeof(fpath), "%s/%s", priv_dir, de->d_name);
+                        unlink(fpath);
+                    }
+                    closedir(dd);
+                }
+                rmdir(priv_dir);
+            } else {
+                rmdir(priv_dir);
+            }
+            unlink(p_pack);
+        }
+        if (old_env) setenv("HARMONY_AUDIO_VERIFY_CACHE_DIR", saved_env, 1);
+        else unsetenv("HARMONY_AUDIO_VERIFY_CACHE_DIR");
+        CHECK(stamp_ok, "#171 app-private audio verify stamp cache rejects /tmp, hits valid pack & invalidates on tamper");
+    }
+
+    /* 14b. #175 AUD-4 & #212 PR202-2/3: tail-zeroing in tensor_to_f32, strict bias shape, SILMA dim bounds */
+    {
+        char p_bad[256];
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4aud_t14_shape_%ld.q4aud", (long)getpid());
+        mock_q4au_t m;
+        memset(&m, 0, sizeof(m));
+        m.model_kind  = Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS;
+        m.sample_rate = 24000u;
+        m.n_mel_bins  = 100u;
+        m.n_fft       = 1024u;
+        m.hop_length  = 256u;
+        m.meta_json   = "{\"dit_dim\":0,\"dit_ff_mult\":99,\"vocos_dim\":0,\"n_fft\":8}";
+        uint32_t d4[4]   = { 4u, 0u, 0u, 0u };
+        uint32_t d8x4[4] = { 8u, 4u, 0u, 0u };
+        uint32_t d2d[4]  = { 2u, 4u, 0u, 0u };
+        float v4[4]   = { 1.0f, 2.0f, 3.0f, 4.0f };
+        float w8x4[32];
+        for (int i = 0; i < 32; i++) w8x4[i] = 0.25f;
+        bool wrote = mock_q4au_add_tensor(&m, "short_b", Q4_AUD_QT_F32, 1u, d4, v4)
+                  && mock_q4au_add_tensor(&m, "bad2d_b", Q4_AUD_QT_F32, 2u, d2d, w8x4)
+                  && mock_q4au_add_tensor(&m, "w8x4",    Q4_AUD_QT_F32, 2u, d8x4, w8x4)
+                  && mock_q4au_write(&m, p_bad);
+        mock_q4au_free(&m);
+
+        bool tail_zero_ok = false, bias_rej_ok = false, silma_dim_rej = false;
+        if (wrote) {
+            q4_audio_file_t *af = NULL;
+            char eb[128] = {0};
+            if (q4_aud_file_open(p_bad, true, &af, eb, sizeof(eb)) == Q4_AUD_OK && af) {
+                const q4_audio_tensor_entry_t *tb = q4_aud_find_tensor(af, "short_b");
+                const q4_audio_tensor_entry_t *t2 = q4_aud_find_tensor(af, "bad2d_b");
+                const q4_audio_tensor_entry_t *tw = q4_aud_find_tensor(af, "w8x4");
+                float out8[8];
+                for (int i = 0; i < 8; i++) out8[i] = 777.0f;
+                if (tb && q4_aud_tensor_to_f32(af, tb, out8, 8u) == Q4_AUD_OK) {
+                    tail_zero_ok = (out8[0] == 1.0f && out8[3] == 4.0f &&
+                                    out8[4] == 0.0f && out8[5] == 0.0f &&
+                                    out8[6] == 0.0f && out8[7] == 0.0f);
+                }
+                float x4[4] = { 1.0f, 1.0f, 1.0f, 1.0f }, y8[8] = {0};
+                if (tw && tb && t2) {
+                    int r_short = q4_aud_linear_tensor(af, tw, tb, x4, y8, 1u, 1);
+                    int r_2d    = q4_aud_linear_tensor(af, tw, t2, x4, y8, 1u, 1);
+                    bias_rej_ok = (r_short == Q4_AUD_ERR_FORMAT && r_2d == Q4_AUD_ERR_FORMAT);
+                }
+                q4_aud_file_close(af);
+            }
+            q4_tts_ctx_t *tctx = NULL;
+            silma_dim_rej = (q4_tts_open(p_bad, true, 1, &tctx, eb, sizeof(eb)) == Q4_AUD_ERR_FORMAT && tctx == NULL);
+            if (tctx) q4_tts_close(tctx);
+        }
+        unlink(p_bad);
+        CHECK(tail_zero_ok && bias_rej_ok && silma_dim_rej,
+              "#175/#212 tensor_to_f32 zero-fills tail, linear_tensor rejects short/2D bias & SILMA rejects zero/extreme dims");
+    }
+
+    /* 14c. #181 PR168-1: external_abort during active decode_fn (ASYNC & SYNC) + pipe_request_abort in SYNC */
+    {
+        bool all_abort_ok = true;
+        for (int mode = 0; mode < 3; mode++) {
+            /* mode 0: ASYNC + external_abort; mode 1: SYNC + pipe_request_abort; mode 2: SYNC + external_abort */
+            _Atomic bool ext_ab;
+            atomic_init(&ext_ab, false);
+            t14_pipe_abort_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ext_abort    = &ext_ab;
+            ctx.use_pipe_req = (mode == 1);
+            atomic_init(&ctx.entered, 0);
+            atomic_init(&ctx.exited, 0);
+            atomic_init(&ctx.saw_abort, 0);
+
+            q4_aud_pipe_cfg_t cfg;
+            q4_aud_pipe_cfg_default(&cfg);
+            cfg.first_chunk_toks  = 2u;
+            cfg.steady_chunk_toks = 2u;
+            cfg.left_ctx_toks     = 0u;
+            cfg.right_ctx_toks    = 0u;
+            cfg.xfade_samples     = 0u;
+            cfg.exec_mode         = (mode == 0) ? Q4_AUD_PIPE_MODE_ASYNC : Q4_AUD_PIPE_MODE_SYNC;
+            cfg.decode_fn         = t14_slow_decode_fn;
+            cfg.pcm_f32_cb        = t14_dummy_f32_cb;
+            cfg.external_abort    = &ext_ab;
+            cfg.user              = &ctx;
+
+            q4_audio_pipeline_t *pipe = NULL;
+            if (q4_aud_pipe_create(&cfg, &pipe) != Q4_AUD_OK || !pipe) {
+                all_abort_ok = false;
+                continue;
+            }
+            ctx.pipe = pipe;
+            pthread_t th;
+            const int cr = pthread_create(&th, NULL, t14_abort_trigger_thread, &ctx);
+            const uint64_t t0 = q4_aud_now_ns();
+            const uint32_t codes[2] = { 1u, 2u };
+            (void)q4_aud_pipe_push_codes(pipe, codes, 2u);
+            (void)q4_aud_pipe_finish(pipe);
+            const double elapsed_ms = (double)(q4_aud_now_ns() - t0) * 1e-6;
+            if (cr == 0) (void)pthread_join(th, NULL);
+            q4_aud_pipe_stats_t st;
+            q4_aud_pipe_get_stats(pipe, &st);
+            const bool is_ab = q4_aud_pipe_is_aborted(pipe);
+            q4_aud_pipe_destroy(pipe);
+
+            if (!atomic_load_explicit(&ctx.saw_abort, memory_order_acquire) ||
+                !st.aborted || !is_ab || elapsed_ms >= 250.0) {
+                printf("  [T14c] mode=%d FAILED saw=%d ab=%d is_ab=%d elapsed=%.1fms\n",
+                       mode, atomic_load_explicit(&ctx.saw_abort, memory_order_acquire),
+                       st.aborted ? 1 : 0, is_ab ? 1 : 0, elapsed_ms);
+                all_abort_ok = false;
+            }
+        }
+        CHECK(all_abort_ok,
+              "#181 PR168-1 pipeline external_abort (ASYNC & SYNC) & request_abort (SYNC) stop active decode_fn promptly");
+    }
+
+    /* 14d. #175 AUD-2: Concurrent Audar synthesis serialization (zero TSan races on prefix cache/RNG) */
+    {
+        char p_aud[256];
+        snprintf(p_aud, sizeof(p_aud), "/tmp/q4aud_t14_audar_mt_%ld.q4aud", (long)getpid());
+        bool mt_ok = build_mini_audar_neucodec_q4aud_ex(p_aud, 8u, 8u);
+        q4_audio_engine_t *eng = NULL;
+        char eb[256] = {0};
+        if (mt_ok && q4_audio_engine_open(NULL, p_aud, true, 2, &eng, eb, sizeof(eb)) == Q4_AUD_OK && eng && eng->tts) {
+            t14_audar_race_arg_t a0 = { eng->tts, 0, false };
+            t14_audar_race_arg_t a1 = { eng->tts, 1, false };
+            pthread_t th0, th1;
+            const int c0 = pthread_create(&th0, NULL, t14_audar_race_worker, &a0);
+            const int c1 = pthread_create(&th1, NULL, t14_audar_race_worker, &a1);
+            if (c0 == 0) (void)pthread_join(th0, NULL);
+            if (c1 == 0) (void)pthread_join(th1, NULL);
+            mt_ok = (c0 == 0 && c1 == 0 && a0.ok && a1.ok);
+            q4_audio_engine_close(eng);
+        } else {
+            mt_ok = false;
+        }
+        unlink(p_aud);
+        CHECK(mt_ok, "#175 AUD-2 concurrent Audar synthesize calls serialize cleanly with zero TSan races");
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -4737,6 +5027,7 @@ int main(void) {
     test_v301_audio_hardening_and_correctness();
     test_v302_perf_roofline_and_disk_kv_cache();
     test_v7_moonshot_audio_svei8mm_q5_async_stream_asr();
+    test_community_audio_bugfixes();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

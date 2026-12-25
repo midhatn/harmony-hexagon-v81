@@ -209,21 +209,29 @@ static inline bool aud_ptr_in_vtcm(const q4_hyp_lease_t *lease, const void *ptr,
  * ========================================================================= */
 
 size_t q4_audio_hmx_wgt_crot_bytes(uint32_t N, uint32_t K) {
-    return (size_t)N * (size_t)K;
+    if (N == 0u || K == 0u) return 0u;
+    const uint64_t bytes = (uint64_t)N * (uint64_t)K;
+    if (bytes > (uint64_t)SIZE_MAX) return 0u;
+    return (size_t)bytes;
 }
 
 size_t q4_audio_hmx_wgt_bias_bytes(uint32_t N, uint32_t K, uint32_t k_chunk) {
-    if (k_chunk == 0u || (N & 63u) != 0u || (K % k_chunk) != 0u) return 0u;
-    const size_t n_tiles  = (size_t)(N >> 6);
-    const size_t n_chunks = (size_t)(K / k_chunk);
-    return n_tiles * n_chunks * 512u; /* L_256B + R_256B per 64-col tile per chunk */
+    if (N == 0u || K == 0u || k_chunk == 0u || (N & 63u) != 0u || (K % k_chunk) != 0u) return 0u;
+    const uint64_t n_tiles  = (uint64_t)(N >> 6);
+    const uint64_t n_chunks = (uint64_t)(K / k_chunk);
+    const uint64_t tc       = n_tiles * n_chunks;
+    if (tc > (uint64_t)SIZE_MAX / 512ULL) return 0u;
+    return (size_t)(tc * 512ULL); /* L_256B + R_256B per 64-col tile per chunk */
 }
 
 size_t q4_audio_hmx_wgt_sc_bytes(uint32_t N, uint32_t K, uint32_t k_chunk) {
-    if (k_chunk == 0u || (N & 63u) != 0u || (K % k_chunk) != 0u) return 0u;
-    const size_t n_tiles  = (size_t)(N >> 6);
-    const size_t n_chunks = (size_t)(K / k_chunk);
-    return n_tiles * n_chunks * 64u * sizeof(float);
+    if (N == 0u || K == 0u || k_chunk == 0u || (N & 63u) != 0u || (K % k_chunk) != 0u) return 0u;
+    const uint64_t n_tiles  = (uint64_t)(N >> 6);
+    const uint64_t n_chunks = (uint64_t)(K / k_chunk);
+    const uint64_t tc       = n_tiles * n_chunks;
+    const uint64_t per_tc   = 64ULL * (uint64_t)sizeof(float);
+    if (tc > (uint64_t)SIZE_MAX / per_tc) return 0u;
+    return (size_t)(tc * per_tc);
 }
 
 #ifndef __hexagon__
@@ -283,6 +291,10 @@ static int aud_pack_generic_g32(const uint8_t *src,
                                 q4_audio_hmx_wgt_t *out_wgt) {
     if (!src || !crot_buf || !bias_buf || !sc_buf || !out_wgt) return Q4_HYP_ERR_ARG;
     if (N == 0u || (N & 63u) != 0u || !aud_valid_kchunk(k_chunk, K)) return Q4_HYP_ERR_ARG;
+    const size_t crot_bytes = q4_audio_hmx_wgt_crot_bytes(N, K);
+    const size_t bias_bytes = q4_audio_hmx_wgt_bias_bytes(N, K, k_chunk);
+    const size_t sc_bytes   = q4_audio_hmx_wgt_sc_bytes(N, K, k_chunk);
+    if (crot_bytes == 0u || bias_bytes == 0u || sc_bytes == 0u) return Q4_HYP_ERR_ARG;
     if ((((uintptr_t)crot_buf) & (Q4_HYP_ALIGN_HMX_CROUTON - 1u)) != 0u ||
         (((uintptr_t)bias_buf) & (Q4_HYP_ALIGN_HMX_BIAS - 1u)) != 0u ||
         (((uintptr_t)sc_buf)   & (Q4_HYP_ALIGN_HVX - 1u)) != 0u) {
@@ -292,6 +304,9 @@ static int aud_pack_generic_g32(const uint8_t *src,
     const uint32_t blk_bytes = (qtype == Q4_AUD_HMX_QT_Q8_0_G32) ?
                                Q4_AUD_HMX_Q8_BLK_BYTES : Q4_AUD_HMX_Q4_BLK_BYTES;
     const uint32_t nb_row    = K >> 5;
+    if ((uint64_t)N * (uint64_t)nb_row > (uint64_t)SIZE_MAX / (uint64_t)blk_bytes) {
+        return Q4_HYP_ERR_ARG;
+    }
     const uint32_t n_tiles   = N >> 6;
     const uint32_t n_chunks  = K / k_chunk;
     const uint32_t g64_per_chunk = k_chunk >> 6;
@@ -405,9 +420,9 @@ static int aud_pack_generic_g32(const uint8_t *src,
     out_wgt->crot_s8    = crot_buf;
     out_wgt->bias_hmx   = bias_buf;
     out_wgt->sc_eff     = sc_buf;
-    out_wgt->crot_bytes = q4_audio_hmx_wgt_crot_bytes(N, K);
-    out_wgt->bias_bytes = q4_audio_hmx_wgt_bias_bytes(N, K, k_chunk);
-    out_wgt->sc_bytes   = q4_audio_hmx_wgt_sc_bytes(N, K, k_chunk);
+    out_wgt->crot_bytes = crot_bytes;
+    out_wgt->bias_bytes = bias_bytes;
+    out_wgt->sc_bytes   = sc_bytes;
     return Q4_HYP_OK;
 }
 
@@ -525,9 +540,13 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
     if (W->n_tiles != (W->N >> 6) || W->n_chunks != (W->K / W->k_chunk)) {
         return Q4_HYP_ERR_ARG;
     }
-    if (W->crot_bytes != q4_audio_hmx_wgt_crot_bytes(W->N, W->K) ||
-        W->bias_bytes != q4_audio_hmx_wgt_bias_bytes(W->N, W->K, W->k_chunk) ||
-        W->sc_bytes   != q4_audio_hmx_wgt_sc_bytes(W->N, W->K, W->k_chunk)) {
+    const size_t exp_crot = q4_audio_hmx_wgt_crot_bytes(W->N, W->K);
+    const size_t exp_bias = q4_audio_hmx_wgt_bias_bytes(W->N, W->K, W->k_chunk);
+    const size_t exp_sc   = q4_audio_hmx_wgt_sc_bytes(W->N, W->K, W->k_chunk);
+    if (exp_crot == 0u || exp_bias == 0u || exp_sc == 0u ||
+        W->crot_bytes != exp_crot ||
+        W->bias_bytes != exp_bias ||
+        W->sc_bytes   != exp_sc) {
         return Q4_HYP_ERR_ARG;
     }
     if ((((uintptr_t)W->crot_s8)  & (Q4_HYP_ALIGN_HMX_CROUTON - 1u)) != 0u ||
@@ -572,7 +591,7 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
     const bool bias_resident = aud_ptr_in_vtcm(lease, W->bias_hmx, W->bias_bytes);
 
     /* Keep per-row sx in 128B-aligned VTCM worker_scratch (max 32 * 64 * 4 = 8 KiB) */
-    if ((size_t)32u * n_chunks * sizeof(float) > av.worker_scratch_bytes) {
+    if (32ULL * (uint64_t)n_chunks * (uint64_t)sizeof(float) > (uint64_t)av.worker_scratch_bytes) {
         if (h) (void)q4_hyp_hmx_lock_exit(h, lease);
         return Q4_HYP_ERR_VTCM;
     }
@@ -749,14 +768,21 @@ static int aud_gemv_q8_core(q4_cdsp_hypervisor_t *h,
     if (rc != Q4_HYP_OK) return rc;
 
     const uint32_t nb = K >> 5;
-    const size_t x_hi_bytes = (size_t)K;
-    const size_t x_lo_bytes = (size_t)K;
-    const size_t dx_bytes   = ((size_t)nb * sizeof(float) + 127u) & ~(size_t)127u;
-    const size_t d_hi_bytes = ((size_t)nb * sizeof(int32_t) + 127u) & ~(size_t)127u;
-    const size_t d_lo_bytes = d_hi_bytes;
-    const size_t w_row_bytes = (size_t)K;
-    const size_t need = x_hi_bytes + x_lo_bytes + dx_bytes + d_hi_bytes + d_lo_bytes + w_row_bytes;
-    if (need > av.conv_scratch_bytes) return Q4_HYP_ERR_VTCM;
+    const uint64_t x_hi_bytes64  = (uint64_t)K;
+    const uint64_t x_lo_bytes64  = (uint64_t)K;
+    const uint64_t dx_bytes64    = ((uint64_t)nb * (uint64_t)sizeof(float) + 127ULL) & ~127ULL;
+    const uint64_t d_hi_bytes64  = ((uint64_t)nb * (uint64_t)sizeof(int32_t) + 127ULL) & ~127ULL;
+    const uint64_t d_lo_bytes64  = d_hi_bytes64;
+    const uint64_t w_row_bytes64 = (uint64_t)K;
+    const uint64_t need64        = x_hi_bytes64 + x_lo_bytes64 + dx_bytes64 +
+                                   d_hi_bytes64 + d_lo_bytes64 + w_row_bytes64;
+    if (need64 > (uint64_t)av.conv_scratch_bytes) return Q4_HYP_ERR_VTCM;
+
+    const size_t x_hi_bytes  = (size_t)x_hi_bytes64;
+    const size_t x_lo_bytes  = (size_t)x_lo_bytes64;
+    const size_t dx_bytes    = (size_t)dx_bytes64;
+    const size_t d_hi_bytes  = (size_t)d_hi_bytes64;
+    const size_t d_lo_bytes  = (size_t)d_lo_bytes64;
 
     int8_t  *x_hi   = (int8_t *)av.conv_scratch;
     int8_t  *x_lo   = x_hi + x_hi_bytes;
@@ -871,17 +897,25 @@ static int aud_gemv_q4_core(q4_cdsp_hypervisor_t *h,
     if (rc != Q4_HYP_OK) return rc;
 
     const uint32_t nb     = K >> 5;
-    const uint32_t n_blks = ((K >> 1) + 127u) >> 7; /* 128B blocks -> 256 int8 unpacked each */
-    const size_t x_hi_bytes   = (size_t)K;
-    const size_t x_lo_bytes   = (size_t)K;
-    const size_t dx_bytes     = ((size_t)nb * sizeof(float) + 127u) & ~(size_t)127u;
-    const size_t d_hi_bytes   = ((size_t)nb * sizeof(int32_t) + 127u) & ~(size_t)127u;
-    const size_t d_lo_bytes   = d_hi_bytes;
-    const size_t qs_tmp_bytes = (size_t)n_blks * 128u;
-    const size_t w_unp_bytes  = (size_t)n_blks * 256u;
-    const size_t need = x_hi_bytes + x_lo_bytes + dx_bytes + d_hi_bytes +
-                        d_lo_bytes + qs_tmp_bytes + w_unp_bytes;
-    if (need > av.conv_scratch_bytes) return Q4_HYP_ERR_VTCM;
+    const uint64_t n_blks64 = (((uint64_t)K >> 1) + 127ULL) >> 7; /* 128B blocks -> 256 int8 unpacked each */
+    const uint64_t x_hi_bytes64   = (uint64_t)K;
+    const uint64_t x_lo_bytes64   = (uint64_t)K;
+    const uint64_t dx_bytes64     = ((uint64_t)nb * (uint64_t)sizeof(float) + 127ULL) & ~127ULL;
+    const uint64_t d_hi_bytes64   = ((uint64_t)nb * (uint64_t)sizeof(int32_t) + 127ULL) & ~127ULL;
+    const uint64_t d_lo_bytes64   = d_hi_bytes64;
+    const uint64_t qs_tmp_bytes64 = n_blks64 * 128ULL;
+    const uint64_t w_unp_bytes64  = n_blks64 * 256ULL;
+    const uint64_t need64 = x_hi_bytes64 + x_lo_bytes64 + dx_bytes64 + d_hi_bytes64 +
+                            d_lo_bytes64 + qs_tmp_bytes64 + w_unp_bytes64;
+    if (need64 > (uint64_t)av.conv_scratch_bytes) return Q4_HYP_ERR_VTCM;
+
+    const uint32_t n_blks       = (uint32_t)n_blks64;
+    const size_t   x_hi_bytes   = (size_t)x_hi_bytes64;
+    const size_t   x_lo_bytes   = (size_t)x_lo_bytes64;
+    const size_t   dx_bytes     = (size_t)dx_bytes64;
+    const size_t   d_hi_bytes   = (size_t)d_hi_bytes64;
+    const size_t   d_lo_bytes   = (size_t)d_lo_bytes64;
+    const size_t   qs_tmp_bytes = (size_t)qs_tmp_bytes64;
 
     int8_t  *x_hi   = (int8_t *)av.conv_scratch;
     int8_t  *x_lo   = x_hi + x_hi_bytes;
@@ -1662,7 +1696,8 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
 
 #ifdef __hexagon__
     const float *b_use = bias_opt;
-    if (!b_use && (D & 31u) == 0u && ((size_t)D * sizeof(float) <= av.worker_scratch_bytes)) {
+    if (!b_use && (D & 31u) == 0u &&
+        ((uint64_t)D * (uint64_t)sizeof(float) <= (uint64_t)av.worker_scratch_bytes)) {
         memset(av.worker_scratch, 0, (size_t)D * sizeof(float));
         b_use = (const float *)(const void *)av.worker_scratch;
     }

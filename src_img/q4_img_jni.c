@@ -50,7 +50,10 @@ static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     const jsize u16_len = (*env)->GetStringLength(env, js);
     if (u16_len <= 0) return NULL;
     const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
-    if (!u16) return NULL;
+    if (!u16) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
     size_t utf8_len = 0u;
     int rc = q4_img_utf16_to_utf8((const uint16_t *)u16, (size_t)u16_len, NULL, 0u, &utf8_len);
     char *copy = NULL;
@@ -92,6 +95,8 @@ static bool jni_progress_trampoline(uint32_t step,
         jarr = (*env)->NewByteArray(env, nbytes);
         if (jarr) {
             (*env)->SetByteArrayRegion(env, jarr, 0, nbytes, (const jbyte *)preview_rgb);
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
         }
     }
 
@@ -278,6 +283,8 @@ static jint jni_image_generate_impl(JNIEnv  *env,
                 jctx.on_step_mid = mid;
                 has_cb           = true;
             }
+        } else if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
         }
     }
 

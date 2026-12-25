@@ -1114,7 +1114,9 @@ static int hyp_apply_idle_min_locked(q4_cdsp_hypervisor_t *h) {
     if (h->active_ops > 0u || h->hmx_lock_depth > 0u) {
         return Q4_HYP_ERR_BUSY;
     }
-    if (h->power_state == Q4_HYP_PWR_IDLE_MIN) {
+    if (h->power_state == Q4_HYP_PWR_IDLE_MIN &&
+        !h->hmx_clock_turbo && !h->ceng_votes &&
+        !h->dcvs_votes && !h->latency_voted) {
         return Q4_HYP_OK;
     }
     if (h->hmx_clock_turbo) {
@@ -1289,25 +1291,10 @@ int q4_hyp_acquire_lease(q4_cdsp_hypervisor_t *h,
         return Q4_HYP_ERR_STATE;
     }
 
-    /* Exclusive single-VTCM ownership: reject if another modality or owner holds active_ops. */
+    /* Exclusive single-VTCM ownership: reject if another modality or owner holds active_ops.
+     * Preemption is armed exclusively via q4_hyp_request_preempt() so a probe/busy acquire
+     * cannot leave a sticky preempt_req latch that livelocks the active modality! */
     if (h->active_ops > 0u) {
-        if (h->active_mod != mod || h->active_owner_id != owner_id) {
-            /* If higher-priority requester (e.g. Voice barge-in), latch cooperative preemption! */
-            if (priority > h->active_priority) {
-                atomic_store_explicit(&h->preempt_target_mod, (uint32_t)mod, memory_order_relaxed);
-                atomic_store_explicit(&h->preempt_requester_id, owner_id, memory_order_relaxed);
-                atomic_store_explicit(&h->preempt_requested_us, now_us, memory_order_relaxed);
-                atomic_store_explicit(&h->preempt_deadline_us,
-                                      hyp_sat_add_u64(now_us, Q4_HYP_DEFAULT_PREEMPT_BUDGET_US),
-                                      memory_order_relaxed);
-                atomic_fetch_add_explicit(&h->preempt_seq, 1u, memory_order_acq_rel);
-                atomic_store_explicit(&h->preempt_req, 1u, memory_order_release);
-                hyp_sync_shm_locked(h);
-            }
-            hyp_unlock(h);
-            return Q4_HYP_ERR_BUSY;
-        }
-        /* Re-entrant same-owner same-modality acquire is forbidden to prevent ambiguous release. */
         hyp_unlock(h);
         return Q4_HYP_ERR_BUSY;
     }
@@ -1332,6 +1319,9 @@ int q4_hyp_acquire_lease(q4_cdsp_hypervisor_t *h,
     if (h->power_state == Q4_HYP_PWR_IDLE_MIN) {
         rc = hyp_apply_turbo_locked(h);
         if (rc != Q4_HYP_OK) {
+            const uint64_t prev_idle_entries = h->idle_entries;
+            (void)hyp_apply_idle_min_locked(h);
+            h->idle_entries = prev_idle_entries;
             hyp_sync_shm_locked(h);
             hyp_unlock(h);
             return rc;

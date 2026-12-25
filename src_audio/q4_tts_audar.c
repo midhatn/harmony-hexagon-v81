@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -239,6 +240,8 @@ struct q4_tts_audar_ctx_s {
     int              last_prefix_source; /* Q4_AUD_PREFIX_SRC_* */
     uint64_t         rng_state;
     /* Atomic <=20ms barge-in abort + live async pipeline & streaming diagnostics */
+    pthread_mutex_t    synth_mu;
+    bool               synth_mu_inited;
     _Atomic bool       abort_requested;
     bool               stream_async;
     q4_tts_step_hook_t step_hook;
@@ -1094,8 +1097,16 @@ static void audar_parse_expr_tags_json(const char *json, audar_cfg_t *c) {
 static int audar_load_vec_f32(const q4_audio_file_t *f, const char *name, uint32_t n, float **out) {
     *out = NULL;
     const q4_audio_tensor_entry_t *te = q4_aud_find_tensor(f, name);
-    if (!te) return Q4_AUD_ERR_NOTFOUND;
-    float *buf = (float *)malloc((size_t)n * sizeof(float));
+    if (!te || te->n_dims == 0u || te->n_dims > 4u) return Q4_AUD_ERR_NOTFOUND;
+    uint64_t total = 1ULL;
+    for (uint32_t i = 0u; i < te->n_dims; i++) {
+        if (te->dims[i] == 0u || total > (uint64_t)n / (uint64_t)te->dims[i]) {
+            return Q4_AUD_ERR_FORMAT;
+        }
+        total *= (uint64_t)te->dims[i];
+    }
+    if (total != (uint64_t)n) return Q4_AUD_ERR_FORMAT;
+    float *buf = (float *)calloc((size_t)n, sizeof(float));
     if (!buf) return Q4_AUD_ERR_OOM;
     int rc = q4_aud_tensor_to_f32(f, te, buf, n);
     if (rc != Q4_AUD_OK) { free(buf); return rc; }
@@ -1351,12 +1362,17 @@ static inline void audar_pv_accum_f32(float *dst,
 static inline int audar_linear_cached(const q4_audio_tensor_entry_t *w_te,
                                       const uint8_t *w_data,
                                       const float *bias_opt,
+                                      uint32_t exp_out,
+                                      uint32_t exp_in,
                                       const float *X,
                                       float *Y,
                                       uint32_t M,
                                       int n_threads) {
-    if (!w_te || !w_data || w_te->n_dims < 2u) return Q4_AUD_ERR_NOTFOUND;
-    q4_aud_gemm(w_data, w_te->qtype, M, w_te->dims[0], w_te->dims[1], bias_opt, X, Y, n_threads);
+    if (!w_te || !w_data) return Q4_AUD_ERR_NOTFOUND;
+    if (w_te->n_dims != 2u || w_te->dims[0] != exp_out || w_te->dims[1] != exp_in) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    q4_aud_gemm(w_data, w_te->qtype, M, exp_out, exp_in, bias_opt, X, Y, n_threads);
     return Q4_AUD_OK;
 }
 
@@ -1567,7 +1583,7 @@ static int audar_qwen2_forward_batch(const q4_tts_audar_ctx_t *ctx,
             }
         }
 
-        rc = audar_linear_cached(L->o_w, L->o_data, NULL, att, proj, M, nt);
+        rc = audar_linear_cached(L->o_w, L->o_data, NULL, D, Q_DIM, att, proj, M, nt);
         if (rc != Q4_AUD_OK) break;
         audar_add_inplace_f32(H_mat, proj, (size_t)M * D);
 
@@ -1597,16 +1613,16 @@ static int audar_qwen2_forward_batch(const q4_tts_audar_ctx_t *ctx,
             q4_aud_silu_inplace(gate, n_inter);
             for (size_t i = 0u; i < n_inter; i++) gate[i] *= up[i];
         } else {
-            rc = audar_linear_cached(L->gate_w, L->gate_data, NULL, xn, gate, M, nt);
+            rc = audar_linear_cached(L->gate_w, L->gate_data, NULL, FFN, D, xn, gate, M, nt);
             if (rc != Q4_AUD_OK) break;
-            rc = audar_linear_cached(L->up_w, L->up_data, NULL, xn, up, M, nt);
+            rc = audar_linear_cached(L->up_w, L->up_data, NULL, FFN, D, xn, up, M, nt);
             if (rc != Q4_AUD_OK) break;
             const size_t n_inter = (size_t)M * FFN;
             q4_aud_silu_inplace(gate, n_inter);
             for (size_t i = 0u; i < n_inter; i++) gate[i] *= up[i];
         }
 
-        rc = audar_linear_cached(L->down_w, L->down_data, NULL, gate, proj, M, nt);
+        rc = audar_linear_cached(L->down_w, L->down_data, NULL, D, FFN, gate, proj, M, nt);
         if (rc != Q4_AUD_OK) break;
         audar_add_inplace_f32(H_mat, proj, (size_t)M * D);
     }
@@ -1819,7 +1835,7 @@ static int neucodec_conv1d_gemm_cached(const q4_audio_tensor_entry_t *w_te,
         }
     }
 
-    return audar_linear_cached(w_te, w_data, b_opt, im2col, y, T, n_threads);
+    return audar_linear_cached(w_te, w_data, b_opt, C_in, (uint32_t)kc, im2col, y, T, n_threads);
 }
 
 static int neucodec_resnet_block_cached(const q4_tts_audar_ctx_t *ctx,
@@ -1956,7 +1972,7 @@ static int audar_decode_codes_to_spec_ex(const q4_tts_audar_ctx_t *ctx,
                   : (((float)d - 2.0f) * 0.5f); /* exact {-1.0, -0.5, 0.0, +0.5} */
         }
     }
-    int rc = audar_linear_cached(cc->fsq_w, cc->fsq_data, cc->fsq_b, fsq_z, tmp_d, T, nt);
+    int rc = audar_linear_cached(cc->fsq_w, cc->fsq_data, cc->fsq_b, D, 8u, fsq_z, tmp_d, T, nt);
     free(fsq_z);
     if (rc != Q4_AUD_OK) { free(x); free(tmp_d); free(rb_h2); free(im2col); return rc; }
 
@@ -2002,7 +2018,7 @@ static int audar_decode_codes_to_spec_ex(const q4_tts_audar_ctx_t *ctx,
 
         q4_aud_rmsnorm(x, L->norm_att, tmp_d, T, D, c->codec_rms_eps);
 
-        rc = audar_linear_cached(L->c_attn_w, L->c_attn_data, NULL, tmp_d, qkv, T, nt);
+        rc = audar_linear_cached(L->c_attn_w, L->c_attn_data, NULL, 3u * D, D, tmp_d, qkv, T, nt);
         if (rc != Q4_AUD_OK) break;
 
         /* Unpack [T, 3*D] -> Q[T, D], K[T, D], V[T, D] */
@@ -2029,18 +2045,18 @@ static int audar_decode_codes_to_spec_ex(const q4_tts_audar_ctx_t *ctx,
             audar_roformer_sdpa_worker(&sc, 0, 1);
         }
 
-        rc = audar_linear_cached(L->c_proj_w, L->c_proj_data, NULL, att_b, tmp_d, T, nt);
+        rc = audar_linear_cached(L->c_proj_w, L->c_proj_data, NULL, D, D, att_b, tmp_d, T, nt);
         if (rc != Q4_AUD_OK) break;
         audar_add_inplace_f32(x, tmp_d, (size_t)T * D);
 
         /* 2-layer SiLU MLP: norm_ffn -> fc1 -> SiLU -> fc2 -> residual */
         q4_aud_rmsnorm(x, L->norm_ffn, tmp_d, T, D, c->codec_rms_eps);
 
-        rc = audar_linear_cached(L->fc1_w, L->fc1_data, NULL, tmp_d, mlp_h, T, nt);
+        rc = audar_linear_cached(L->fc1_w, L->fc1_data, NULL, MLP, D, tmp_d, mlp_h, T, nt);
         if (rc != Q4_AUD_OK) break;
         q4_aud_silu_inplace(mlp_h, (size_t)T * MLP);
 
-        rc = audar_linear_cached(L->fc2_w, L->fc2_data, NULL, mlp_h, tmp_d, T, nt);
+        rc = audar_linear_cached(L->fc2_w, L->fc2_data, NULL, D, MLP, mlp_h, tmp_d, T, nt);
         if (rc != Q4_AUD_OK) break;
         audar_add_inplace_f32(x, tmp_d, (size_t)T * D);
     }
@@ -2083,7 +2099,7 @@ static int audar_decode_codes_to_spec_ex(const q4_tts_audar_ctx_t *ctx,
         return Q4_AUD_ERR_OOM;
     }
 
-    rc = audar_linear_cached(cc->head_out_w, cc->head_out_data, cc->head_out_b, tmp_d, hpred, T, nt);
+    rc = audar_linear_cached(cc->head_out_w, cc->head_out_data, cc->head_out_b, out_ch, D, tmp_d, hpred, T, nt);
     free(tmp_d);
     if (rc != Q4_AUD_OK) { free(hpred); free(sre); free(sim); return rc; }
 
@@ -2156,6 +2172,18 @@ int q4_tts_audar_decode_codes(const q4_tts_audar_ctx_t *ctx,
                                    ctx ? ctx->n_threads : 1, NULL, out_pcm_f32, out_n_pcm);
 }
 
+static inline void audar_lock(const q4_tts_audar_ctx_t *ctx) {
+    if (ctx && ctx->synth_mu_inited) {
+        pthread_mutex_lock(&((q4_tts_audar_ctx_t *)(uintptr_t)ctx)->synth_mu);
+    }
+}
+
+static inline void audar_unlock(const q4_tts_audar_ctx_t *ctx) {
+    if (ctx && ctx->synth_mu_inited) {
+        pthread_mutex_unlock(&((q4_tts_audar_ctx_t *)(uintptr_t)ctx)->synth_mu);
+    }
+}
+
 void q4_tts_audar_request_abort(q4_tts_audar_ctx_t *ctx) {
     if (!ctx) return;
     atomic_store_explicit(&ctx->abort_requested, true, memory_order_release);
@@ -2163,13 +2191,17 @@ void q4_tts_audar_request_abort(q4_tts_audar_ctx_t *ctx) {
 
 void q4_tts_audar_set_step_hook(q4_tts_audar_ctx_t *ctx, q4_tts_step_hook_t hook, void *user) {
     if (!ctx) return;
+    audar_lock(ctx);
     ctx->step_hook      = hook;
     ctx->step_hook_user = user;
+    audar_unlock(ctx);
 }
 
 void q4_tts_audar_set_stream_async(q4_tts_audar_ctx_t *ctx, bool enable) {
     if (!ctx) return;
+    audar_lock(ctx);
     ctx->stream_async = enable;
+    audar_unlock(ctx);
 }
 
 bool q4_tts_audar_get_last_stream_info(const q4_tts_audar_ctx_t *ctx,
@@ -2178,10 +2210,12 @@ bool q4_tts_audar_get_last_stream_info(const q4_tts_audar_ctx_t *ctx,
                                        uint32_t *out_n_flushes,
                                        bool *out_aborted) {
     if (!ctx) return false;
+    audar_lock(ctx);
     if (out_ttfa_codes)  *out_ttfa_codes  = ctx->last_stream_ttfa_codes;
     if (out_total_codes) *out_total_codes = ctx->last_stream_total_codes;
     if (out_n_flushes)   *out_n_flushes   = ctx->last_stream_n_flushes;
     if (out_aborted)     *out_aborted     = ctx->last_stream_aborted;
+    audar_unlock(ctx);
     return true;
 }
 
@@ -2598,6 +2632,7 @@ static void audar_vkv_save_atomic(const q4_tts_audar_ctx_t *ctx,
 
 void q4_tts_audar_set_prefix_cache_dir(q4_tts_audar_ctx_t *ctx, const char *dir_or_null) {
     if (!ctx) return;
+    audar_lock(ctx);
     free(ctx->prefix_cache_dir);
     ctx->prefix_cache_dir          = NULL;
     ctx->prefix_cache_dir_explicit = true;
@@ -2606,20 +2641,25 @@ void q4_tts_audar_set_prefix_cache_dir(q4_tts_audar_ctx_t *ctx, const char *dir_
         ctx->prefix_cache_dir = (char *)malloc(n + 1u);
         if (ctx->prefix_cache_dir) memcpy(ctx->prefix_cache_dir, dir_or_null, n + 1u);
     }
+    audar_unlock(ctx);
 }
 
 void q4_tts_audar_set_prefix_cache_max_bytes(q4_tts_audar_ctx_t *ctx, size_t max_bytes) {
     if (!ctx) return;
+    audar_lock(ctx);
     ctx->prefix_cache_max_bytes = max_bytes;
+    audar_unlock(ctx);
 }
 
 bool q4_tts_audar_get_last_prefix_source(const q4_tts_audar_ctx_t *ctx, int *out_source) {
     if (!ctx || !out_source) return false;
+    audar_lock(ctx);
     *out_source = ctx->last_prefix_source;
+    audar_unlock(ctx);
     return true;
 }
 
-void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx) {
+static void audar_clear_prefix_cache_locked(q4_tts_audar_ctx_t *ctx) {
     if (!ctx) return;
     free(ctx->cached_k);
     free(ctx->cached_v);
@@ -2627,6 +2667,13 @@ void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx) {
     ctx->cached_v          = NULL;
     ctx->cached_prefix_len = 0u;
     ctx->cached_voice[0]   = '\0';
+}
+
+void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx) {
+    if (!ctx) return;
+    audar_lock(ctx);
+    audar_clear_prefix_cache_locked(ctx);
+    audar_unlock(ctx);
 }
 
 static void audar_codec_resblock_free(audar_codec_resblock_t *rb) {
@@ -2976,8 +3023,17 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
     if (c->codec_gn_groups == 0u || (c->codec_dim % c->codec_gn_groups) != 0u) c->codec_gn_groups = 1u;
 
     if (c->llm_layers > 256u || c->codec_layers > 256u ||
-        c->llm_vocab_size > 1048576u || c->llm_hidden == 0u || c->llm_hidden > 16384u ||
+        c->llm_vocab_size == 0u || c->llm_vocab_size > 1048576u ||
+        c->llm_hidden == 0u || c->llm_hidden > 16384u ||
+        c->llm_inter == 0u || c->llm_inter > 65536u ||
+        c->llm_head_dim == 0u || c->llm_head_dim > 512u || (c->llm_head_dim & 1u) != 0u ||
+        (uint64_t)c->llm_heads * (uint64_t)c->llm_head_dim == 0ULL ||
+        (uint64_t)c->llm_heads * (uint64_t)c->llm_head_dim > 65536ULL ||
+        (uint64_t)c->llm_kv_heads * (uint64_t)c->llm_head_dim > 65536ULL ||
         c->codec_dim == 0u || c->codec_dim > 16384u ||
+        c->codec_mlp_dim == 0u || c->codec_mlp_dim > 65536u ||
+        c->codec_head_dim == 0u || c->codec_head_dim > 512u ||
+        (uint64_t)c->codec_heads * (uint64_t)c->codec_head_dim != (uint64_t)c->codec_dim ||
         c->n_fft < 4u || c->n_fft > 65536u ||
         c->hop_length == 0u || c->hop_length > c->n_fft) {
         if (err_buf && err_cap > 0u) {
@@ -3025,13 +3081,24 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
         return Q4_AUD_ERR_OOM;
     }
 
+    if (pthread_mutex_init(&ctx->synth_mu, NULL) != 0) {
+        audar_codec_cache_free(ctx);
+        audar_llm_cache_free(ctx);
+        bpe_free(&ctx->bpe);
+        free(ctx->text_id_remap);
+        audar_voices_free(c);
+        free(ctx);
+        return Q4_AUD_ERR_OOM;
+    }
+    ctx->synth_mu_inited = true;
+
     *out_ctx = ctx;
     return Q4_AUD_OK;
 }
 
 void q4_tts_audar_close(q4_tts_audar_ctx_t *ctx) {
     if (!ctx) return;
-    q4_tts_audar_clear_prefix_cache(ctx);
+    audar_clear_prefix_cache_locked(ctx);
     free(ctx->prefix_cache_dir);
     audar_codec_cache_free(ctx);
     audar_llm_cache_free(ctx);
@@ -3040,6 +3107,10 @@ void q4_tts_audar_close(q4_tts_audar_ctx_t *ctx) {
     audar_voices_free(&ctx->cfg);
     q4_aud_scratch_release();
     q4_aud_file_close(ctx->file); /* calls madvise(MADV_DONTNEED) before munmap */
+    if (ctx->synth_mu_inited) {
+        (void)pthread_mutex_destroy(&ctx->synth_mu);
+        ctx->synth_mu_inited = false;
+    }
     free(ctx);
 }
 
@@ -3393,7 +3464,7 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     int prefix_src = Q4_AUD_PREFIX_SRC_RAM_HIT;
     const uint32_t kv_dim = c->llm_kv_heads * c->llm_head_dim;
     if (!ctx->cached_k || ctx->cached_prefix_len == 0u || strcmp(ctx->cached_voice, vname) != 0) {
-        q4_tts_audar_clear_prefix_cache(ctx);
+        audar_clear_prefix_cache_locked(ctx);
         tok_vec_t pref = { NULL, 0u, 0u };
         bool ok = audar_tokenize_text(ctx, "user: Convert the text to speech:", &pref);
         ok = ok && tok_vec_push(&pref, c->ref_text_start_id);
@@ -3669,6 +3740,8 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
     if (!isfinite(speed) || speed <= 0.0f) return Q4_AUD_ERR_ARG;
     if (speed < 0.5f) speed = 0.5f;
     if (speed > 2.0f) speed = 2.0f;
+
+    audar_lock(ctx);
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
 
     *out_pcm_f32 = NULL;
@@ -3683,7 +3756,10 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
     int rc = audar_generate_codes_ex(ctx, utf8_text, lang_hint_opt, max_tokens_opt, deterministic_opt,
                                      NULL, ctx->n_threads, &gen, &n_gen, &vname, &P, &prefix_src, &prefix_ms,
                                      &n_suf_toks, &suffix_ms, &llm_ms);
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) {
+        audar_unlock(ctx);
+        return rc;
+    }
 
     /* 4. Decode 50 Hz FSQ codes -> 24 kHz mono FP32 waveform via NeuCodec */
     const uint64_t t_cod0 = q4_aud_now_ns();
@@ -3691,7 +3767,10 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
     size_t n_pcm = 0u;
     rc = q4_tts_audar_decode_codes(ctx, gen, n_gen, &pcm, &n_pcm);
     free(gen);
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) {
+        audar_unlock(ctx);
+        return rc;
+    }
 
     /* Optional pitch-preserving WSOLA time-scale modification when speed != 1.0 */
     if (fabsf(speed - 1.0f) > 1e-3f) {
@@ -3699,7 +3778,10 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
         size_t n_scaled = 0u;
         rc = audar_wsola_time_scale(pcm, n_pcm, ctx->cfg.sample_rate, speed, &scaled, &n_scaled);
         free(pcm);
-        if (rc != Q4_AUD_OK) return rc;
+        if (rc != Q4_AUD_OK) {
+            audar_unlock(ctx);
+            return rc;
+        }
         pcm   = scaled;
         n_pcm = n_scaled;
     }
@@ -3716,6 +3798,7 @@ int q4_tts_audar_synthesize_f32(q4_tts_audar_ctx_t *ctx,
     *out_sr      = ctx->cfg.sample_rate;
     if (out_frames) *out_frames = n_gen;
     if (out_steps)  *out_steps  = n_gen;
+    audar_unlock(ctx);
     return Q4_AUD_OK;
 }
 
@@ -3743,6 +3826,7 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     if (speed < 0.5f) speed = 0.5f;
     if (speed > 2.0f) speed = 2.0f;
 
+    audar_lock(ctx);
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
     ctx->last_stream_ttfa_codes  = 0u;
     ctx->last_stream_total_codes = 0u;
@@ -3751,7 +3835,10 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
 
     q4_aud_inc_streamer_t *streamer = q4_aud_inc_streamer_create(
         ctx->cfg.sample_rate, target_sample_rate, cb, user);
-    if (!streamer) return Q4_AUD_ERR_OOM;
+    if (!streamer) {
+        audar_unlock(ctx);
+        return Q4_AUD_ERR_OOM;
+    }
 
     /* Rule-2 Zero-Contention Partitioning:
      *   - ASYNC (stream_async && n_threads >= 2): LLM producer runs on pool 0 (llm_nt),
@@ -3792,6 +3879,7 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     int rc = q4_aud_pipe_create(&pcfg, &pipe);
     if (rc != Q4_AUD_OK) {
         q4_aud_inc_streamer_destroy(streamer);
+        audar_unlock(ctx);
         return rc;
     }
 
@@ -3820,7 +3908,10 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     ctx->last_stream_total_codes = n_gen;
     ctx->last_stream_n_flushes   = pstats.chunks_dispatched;
     ctx->last_stream_aborted     = cancelled;
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) {
+        audar_unlock(ctx);
+        return rc;
+    }
 
     const double pure_llm_ms = use_async ? llm_ms
                              : ((llm_ms > pstats.vocoder_ms) ? (llm_ms - pstats.vocoder_ms) : 0.0);
@@ -3839,6 +3930,7 @@ int q4_tts_audar_synthesize_stream(q4_tts_audar_ctx_t *ctx,
     if (out_frames)          *out_frames          = n_gen;
     if (out_steps)           *out_steps           = n_gen;
     if (out_cancelled)       *out_cancelled       = cancelled;
+    audar_unlock(ctx);
     return Q4_AUD_OK;
 }
 

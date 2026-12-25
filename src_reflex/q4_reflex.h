@@ -197,6 +197,7 @@ int   q4_reflex_set_core_affinity(q4_reflex_engine_t *eng,
 
 /* Lock-free atomic preempt/cancel (checked before EVERY layer & during paced sleep, < 1 ms abort) */
 void  q4_reflex_cancel(q4_reflex_engine_t *eng);
+void  q4_reflex_mark_closing(q4_reflex_engine_t *eng);
 void  q4_reflex_clear_cancel(q4_reflex_engine_t *eng);
 bool  q4_reflex_is_canceled(const q4_reflex_engine_t *eng);
 void  q4_reflex_set_layer_cb(q4_reflex_engine_t *eng, q4_reflex_layer_cb cb, void *user);

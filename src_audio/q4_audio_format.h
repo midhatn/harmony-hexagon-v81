@@ -224,6 +224,16 @@ int      q4_aud_tensor_row_to_f32(const q4_audio_file_t *f,
                                   float *out_row,
                                   uint32_t k_cols);
 
+/* App-private verified-pack stamp cache (#171 / #83): skips full SHA-256 re-hash across
+ * restarts ONLY when (st_dev, st_ino, st_size, st_mtim, SHA-256(128B header)) match a
+ * 0600 uid-owned stamp inside a verified 0700 app-private directory (never /tmp). */
+bool     q4_aud_verify_cache_resolve_dir(const char *pack_path,
+                                         char *out_dir,
+                                         size_t out_cap,
+                                         bool create_if_missing);
+bool     q4_aud_verify_cache_check(const char *cache_dir, const char *pack_path);
+bool     q4_aud_verify_cache_record(const char *cache_dir, const char *pack_path);
+
 /* Reusable GEMM scratch release (0 MB idle audio RAM on close) & disjoint worker pools */
 typedef void (*q4_aud_par_fn_t)(void *ctx, int tid, int nt);
 void     q4_aud_thread_set_pool(int pool_id); /* 0 = primary (LLM/ASR), 1 = disjoint secondary (NeuCodec) */
