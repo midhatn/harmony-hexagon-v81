@@ -5010,6 +5010,116 @@ static void test_community_audio_bugfixes(void) {
         unlink(p_aud);
         CHECK(mt_ok, "#175 AUD-2 concurrent Audar synthesize calls serialize cleanly with zero TSan races");
     }
+
+    /* 14e. #200 [PR186-1]: Overflow-safe size_t guards in streaming ASR feed buffers */
+    {
+        /* 1. q4_aud_mel_cohere_stream_feed_f32: wraparound, > SIZE_MAX/2, and > SIZE_MAX/sizeof(float) */
+        q4_aud_mel_cohere_stream_t *ms = q4_aud_mel_cohere_stream_create(
+            16000u, 512u, 400u, 160u, 128u, 0.97f, NULL, NULL);
+        bool mel_ok = (ms != NULL);
+        const float one_f = 0.25f;
+        if (mel_ok) {
+            uint32_t nf = 0u;
+            const int r0 = q4_aud_mel_cohere_stream_feed_f32(ms, &one_f, 1u, &nf);
+            const int r1 = q4_aud_mel_cohere_stream_feed_f32(ms, &one_f, SIZE_MAX, &nf);
+            const int r2 = q4_aud_mel_cohere_stream_feed_f32(ms, &one_f, (SIZE_MAX / sizeof(float)) + 1u, &nf);
+            const int r3 = q4_aud_mel_cohere_stream_feed_f32(ms, &one_f, (SIZE_MAX / sizeof(float)), &nf);
+            const int r4 = q4_aud_mel_cohere_stream_feed_f32(ms, &one_f, (SIZE_MAX / 2u) + 1u, &nf);
+            mel_ok = (r0 == Q4_AUD_OK &&
+                      r1 == Q4_AUD_ERR_OOM &&
+                      r2 == Q4_AUD_ERR_OOM &&
+                      r3 == Q4_AUD_ERR_OOM &&
+                      r4 == Q4_AUD_ERR_OOM);
+            q4_aud_mel_cohere_stream_destroy(ms);
+        }
+
+        /* 2. q4_asr_cohere2_stream_feed_f32 & q4_asr_stream_feed_pcm16 (buffered + coh2 paths) */
+        char p_coh[256];
+        snprintf(p_coh, sizeof(p_coh), "/tmp/q4aud_t14_pr186_%ld.q4aud", (long)getpid());
+        bool asr_ovf_ok = build_mini_cohere2_q4aud(p_coh);
+        q4_audio_engine_t *eng = NULL;
+        char eb[256] = {0};
+        if (asr_ovf_ok && q4_audio_engine_open(p_coh, NULL, true, 1, &eng, eb, sizeof(eb)) == Q4_AUD_OK && eng && eng->asr) {
+            const int16_t one_s = 1000;
+            /* 2a. Cohere2 direct stream path (16 kHz CHUNKED) */
+            q4_asr_stream_cfg_t cfg_c;
+            q4_asr_stream_cfg_default(&cfg_c);
+            cfg_c.sample_rate = 16000u;
+            cfg_c.mode        = Q4_ASR_STREAM_MODE_CHUNKED;
+            q4_asr_stream_t *st_c = NULL;
+            if (q4_asr_stream_begin(eng->asr, &cfg_c, &st_c) == Q4_AUD_OK && st_c) {
+                const int rc0 = q4_asr_stream_feed_pcm16(st_c, &one_s, 1u);
+                const int rc1 = q4_asr_stream_feed_pcm16(st_c, &one_s, SIZE_MAX);
+                const int rc2 = q4_asr_stream_feed_pcm16(st_c, &one_s, (SIZE_MAX / sizeof(float)) + 1u);
+                const int rc3 = q4_asr_stream_feed_pcm16(st_c, &one_s, (SIZE_MAX / 2u) + 1u);
+                if (rc0 != Q4_AUD_OK || rc1 != Q4_AUD_ERR_OOM ||
+                    rc2 != Q4_AUD_ERR_OOM || rc3 != Q4_AUD_ERR_OOM) {
+                    asr_ovf_ok = false;
+                }
+                q4_asr_stream_destroy(st_c);
+            } else {
+                asr_ovf_ok = false;
+            }
+
+            /* 2b. Buffered pcm16 path (48 kHz EXACT forces buffered int16_t accumulation in q4_asr_qwen3.c!) */
+            q4_asr_stream_cfg_t cfg_b;
+            q4_asr_stream_cfg_default(&cfg_b);
+            cfg_b.sample_rate = 48000u;
+            cfg_b.mode        = Q4_ASR_STREAM_MODE_EXACT;
+            q4_asr_stream_t *st_b = NULL;
+            if (q4_asr_stream_begin(eng->asr, &cfg_b, &st_b) == Q4_AUD_OK && st_b) {
+                const int rb0 = q4_asr_stream_feed_pcm16(st_b, &one_s, 1u);
+                const int rb1 = q4_asr_stream_feed_pcm16(st_b, &one_s, SIZE_MAX);
+                const int rb2 = q4_asr_stream_feed_pcm16(st_b, &one_s, (SIZE_MAX / sizeof(int16_t)) + 1u);
+                const int rb3 = q4_asr_stream_feed_pcm16(st_b, &one_s, (SIZE_MAX / sizeof(int16_t)));
+                const int rb4 = q4_asr_stream_feed_pcm16(st_b, &one_s, (SIZE_MAX / 2u) + 1u);
+                if (rb0 != Q4_AUD_OK || rb1 != Q4_AUD_ERR_OOM || rb2 != Q4_AUD_ERR_OOM ||
+                    rb3 != Q4_AUD_ERR_OOM || rb4 != Q4_AUD_ERR_OOM) {
+                    asr_ovf_ok = false;
+                }
+                q4_asr_stream_destroy(st_b);
+            } else {
+                asr_ovf_ok = false;
+            }
+            q4_audio_engine_close(eng);
+        } else {
+            asr_ovf_ok = false;
+        }
+        unlink(p_coh);
+
+        /* 3. Direct q4_asr_cohere2_stream_feed_f32 overflow check */
+        bool coh2_direct_ok = false;
+        char p_coh2[256];
+        snprintf(p_coh2, sizeof(p_coh2), "/tmp/q4aud_t14_pr186d_%ld.q4aud", (long)getpid());
+        if (build_mini_cohere2_q4aud(p_coh2)) {
+            q4_audio_file_t *af = NULL;
+            q4_asr_cohere2_ctx_t *c2 = NULL;
+            if (q4_aud_file_open(p_coh2, true, &af, eb, sizeof(eb)) == Q4_AUD_OK && af &&
+                q4_asr_cohere2_open_from_file(af, 1, &c2, eb, sizeof(eb)) == Q4_AUD_OK && c2) {
+                q4_asr_cohere2_stream_t *cs = NULL;
+                if (q4_asr_cohere2_stream_begin(c2, NULL, &cs) == Q4_AUD_OK && cs) {
+                    const int d0 = q4_asr_cohere2_stream_feed_f32(cs, &one_f, 1u);
+                    const int d1 = q4_asr_cohere2_stream_feed_f32(cs, &one_f, SIZE_MAX);
+                    const int d2 = q4_asr_cohere2_stream_feed_f32(cs, &one_f, (SIZE_MAX / sizeof(float)) + 1u);
+                    const int d3 = q4_asr_cohere2_stream_feed_f32(cs, &one_f, (SIZE_MAX / sizeof(float)));
+                    const int d4 = q4_asr_cohere2_stream_feed_f32(cs, &one_f, (SIZE_MAX / 2u) + 1u);
+                    coh2_direct_ok = (d0 == Q4_AUD_OK &&
+                                      d1 == Q4_AUD_ERR_OOM &&
+                                      d2 == Q4_AUD_ERR_OOM &&
+                                      d3 == Q4_AUD_ERR_OOM &&
+                                      d4 == Q4_AUD_ERR_OOM);
+                    q4_asr_cohere2_stream_destroy(cs);
+                }
+                q4_asr_cohere2_close(c2);
+            } else if (af) {
+                q4_aud_file_close(af);
+            }
+        }
+        unlink(p_coh2);
+
+        CHECK(mel_ok && asr_ovf_ok && coh2_direct_ok,
+              "#200 [PR186-1] streaming ASR feed buffers reject size_t add/double/mul overflows cleanly");
+    }
 }
 
 int main(void) {

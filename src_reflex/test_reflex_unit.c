@@ -3237,6 +3237,61 @@ static void test_community_reflex_bugfixes(void) {
               "#175 RF-2 q4_reflex_mark_closing sticky latch survives clear_cancel/reset/generate/route_intent");
     }
 
+    /* 19e. #200 [PR188-1]: rf_prepare_quant_act rejects undersized max_threads & NULL scratch fields */
+    {
+        const uint32_t M = 16u, N = 64u, K = 64u;
+        float *X      = (float *)malloc((size_t)M * K * sizeof(float));
+        float *Wf     = (float *)malloc((size_t)N * K * sizeof(float));
+        float *Y_ref  = (float *)calloc((size_t)M * N, sizeof(float));
+        float *Y_got  = (float *)calloc((size_t)M * N, sizeof(float));
+        uint8_t *Wq8  = (uint8_t *)malloc((size_t)N * K + (size_t)N * sizeof(float));
+        uint8_t *Ww4  = (uint8_t *)malloc((size_t)N * (K / 64u) * Q4_RF_W4_G64_BLK_BYTES);
+        q4_rf_tpool_t *pool = q4_rf_tpool_create(4u, 0ULL, NULL);
+        bool sc_ok = (X && Wf && Y_ref && Y_got && Wq8 && Ww4 && pool);
+        if (sc_ok) {
+            for (uint32_t i = 0u; i < M * K; i++) X[i]  = sinf((float)i * 0.13f);
+            for (uint32_t i = 0u; i < N * K; i++) Wf[i] = cosf((float)i * 0.07f);
+            if (q4_rf_quantize_q8_row(Wf, N, K, Wq8) != Q4_RF_OK ||
+                q4_rf_quantize_w4_g64(Wf, N, K, Ww4) != Q4_RF_OK) {
+                sc_ok = false;
+            }
+
+            /* Case 1: Scratch initialized for 1 thread passed to 4-thread pool (must fall back to local_sc!) */
+            q4_rf_gemm_scratch_t sc_1t;
+            memset(&sc_1t, 0, sizeof(sc_1t));
+            if (sc_ok && q4_rf_gemm_scratch_init(&sc_1t, 1u, M, K) == Q4_RF_OK) {
+                const uint32_t qtypes[2] = { Q4_RF_QT_Q8_ROW, Q4_RF_QT_W4_G64 };
+                const uint8_t *ws[2]     = { Wq8, Ww4 };
+                for (int qi = 0; qi < 2 && sc_ok; qi++) {
+                    int r_ref = q4_rf_linear(NULL, Q4_RF_BACKEND_SCALAR, NULL, X, qtypes[qi], ws[qi], Y_ref, M, N, K, false);
+                    int r_1t  = q4_rf_linear(pool, q4_reflex_detect_backend(), &sc_1t, X, qtypes[qi], ws[qi], Y_got, M, N, K, false);
+                    if (r_ref != Q4_RF_OK || r_1t != Q4_RF_OK) { sc_ok = false; break; }
+                    for (uint32_t i = 0u; i < M * N; i++) {
+                        if (!isfinite(Y_got[i]) || fabsf(Y_got[i] - Y_ref[i]) > 1e-3f) { sc_ok = false; break; }
+                    }
+                }
+                q4_rf_gemm_scratch_free(&sc_1t);
+            } else {
+                sc_ok = false;
+            }
+
+            /* Case 2: Zeroed / partially-populated scratch (max_threads==0 or NULL pointers with large caps!) */
+            q4_rf_gemm_scratch_t sc_bad;
+            memset(&sc_bad, 0, sizeof(sc_bad));
+            sc_bad.a_q8_cap     = (size_t)M * K * 2u;
+            sc_bad.a_scales_cap = (size_t)M * K;
+            sc_bad.tile_stride  = 65536u;
+            sc_bad.max_threads  = 0u; /* would SIGFPE on tid % max_threads or NULL deref without fix! */
+            int r_bad0 = q4_rf_linear(pool, q4_reflex_detect_backend(), &sc_bad, X, Q4_RF_QT_Q8_ROW, Wq8, Y_got, M, N, K, false);
+            sc_bad.max_threads  = 4u; /* still NULL a_q8 / a_scales / tile_bufs! */
+            int r_bad1 = q4_rf_linear(pool, q4_reflex_detect_backend(), &sc_bad, X, Q4_RF_QT_W4_G64, Ww4, Y_got, M, N, K, false);
+            if (r_bad0 != Q4_RF_OK || r_bad1 != Q4_RF_OK) sc_ok = false;
+        }
+        q4_rf_tpool_destroy(pool);
+        free(X); free(Wf); free(Y_ref); free(Y_got); free(Wq8); free(Ww4);
+        CHECK(sc_ok, "#200 [PR188-1] rf_prepare_quant_act rejects undersized max_threads & NULL scratch pointers");
+    }
+
     q4_reflex_close(eng);
     unlink(path);
 }

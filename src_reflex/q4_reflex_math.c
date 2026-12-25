@@ -1982,10 +1982,13 @@ static int rf_prepare_quant_act(q4_rf_tpool_t *pool,
         const size_t need_sc = (qtype == Q4_RF_QT_Q8_ROW) ? (size_t)M
                              : (size_t)M * (size_t)(K / ((qtype == Q4_RF_QT_W4_G64) ? 64u : 32u));
         const size_t need_tb = (size_t)(16u * ((k_pad + 63u) & ~63u) + 512u);
+        const uint32_t need_nt = q4_rf_tpool_size(pool);
         q4_rf_gemm_scratch_t *sc = *io_scratch;
-        if (!sc || sc->a_q8_cap < need_a || sc->a_scales_cap < need_sc ||
+        if (!sc || !sc->a_q8 || !sc->a_scales || !sc->tile_bufs ||
+            sc->max_threads < need_nt ||
+            sc->a_q8_cap < need_a || sc->a_scales_cap < need_sc ||
             sc->tile_stride < need_tb) {
-            int src = q4_rf_gemm_scratch_init(local_sc, q4_rf_tpool_size(pool), M, k_pad);
+            int src = q4_rf_gemm_scratch_init(local_sc, need_nt, M, k_pad);
             if (src != Q4_RF_OK) return src;
             *io_scratch = local_sc;
             *out_own_sc = true;
