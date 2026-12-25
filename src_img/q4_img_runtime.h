@@ -1181,6 +1181,16 @@ void q4_img_flux2_adaln_continuous_f32(const float *x,
                                        uint32_t n_tok,
                                        uint32_t dim,
                                        float eps);
+int  q4_img_flux2_svd_add_f32(const float *X,           /* [M, K] FP32 */
+                              const uint8_t *svd_a_raw, /* [N, svd_rank] F16/BF16 row-major */
+                              const uint8_t *svd_b_raw, /* [svd_rank, K] F16/BF16 row-major */
+                              float *Y,                 /* in/out [M, y_stride] FP32 (Y += (X @ B^T) @ A^T) */
+                              uint32_t M,
+                              uint32_t N,
+                              uint32_t K,
+                              uint32_t y_stride,
+                              uint32_t svd_rank,
+                              uint16_t svd_qtype);
 
 /* =========================================================================
  * 6. End-to-End 3-Stage Heterogeneous Image Runtime (q4_img_runtime.c)
