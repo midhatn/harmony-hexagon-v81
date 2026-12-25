@@ -1943,6 +1943,8 @@ int q4_vis_smart_resize(uint32_t w, uint32_t h, uint32_t align,
                         uint32_t min_pixels, uint32_t max_pixels,
                         uint32_t *out_w, uint32_t *out_h) {
     if (w == 0u || h == 0u || align == 0u || !out_w || !out_h) return -1;
+    const double aspect = (w >= h) ? ((double)w / (double)h) : ((double)h / (double)w);
+    if (aspect > 200.0) return -1;
     int a = (int)align;
     int wb = (int)roundf((float)w / (float)a) * a;
     int hb = (int)roundf((float)h / (float)a) * a;
@@ -1950,11 +1952,19 @@ int q4_vis_smart_resize(uint32_t w, uint32_t h, uint32_t align,
     if (hb < a) hb = a;
     int64_t area = (int64_t)hb * (int64_t)wb;
     if (max_pixels > 0u && area > (int64_t)max_pixels) {
-        float beta = sqrtf(((float)h * (float)w) / (float)max_pixels);
-        hb = (int)floorf((float)h / beta / (float)a) * a;
-        wb = (int)floorf((float)w / beta / (float)a) * a;
+        /* Compute beta from clamped area (guaranteed >= 1.0f) so extreme-aspect inputs
+         * whose small side clamped up to `align` never get upscaled with beta < 1.0f. */
+        float beta = sqrtf((float)area / (float)max_pixels);
+        if (beta < 1.0f) beta = 1.0f;
+        hb = (int)floorf((float)hb / beta / (float)a) * a;
+        wb = (int)floorf((float)wb / beta / (float)a) * a;
         if (hb < a) hb = a;
         if (wb < a) wb = a;
+        while ((int64_t)hb * (int64_t)wb > (int64_t)max_pixels) {
+            if (wb >= hb && wb > a) wb -= a;
+            else if (hb > a) hb -= a;
+            else break;
+        }
     } else if (min_pixels > 0u && area < (int64_t)min_pixels) {
         float beta = sqrtf((float)min_pixels / ((float)h * (float)w));
         hb = (int)ceilf((float)h * beta / (float)a) * a;

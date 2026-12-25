@@ -625,7 +625,8 @@ enum {
     EA_STATE_RUNNING        = 3u,
     EA_STATE_RUNNING_CANCEL = 4u,
     EA_STATE_READY          = 5u,
-    EA_STATE_COLLECTING     = 6u
+    EA_STATE_COLLECTING     = 6u,
+    EA_STATE_PROBING        = 7u
 };
 
 #define EA_CTRL_STATE_MASK  0xFULL
@@ -1420,24 +1421,30 @@ int q4_engram_async_try_collect(q4_engram_async_t *a,
     for (uint32_t i = 0u; i < a->n_slots; i++) {
         ea_slot_t *s = &a->slots[i];
         uint64_t c = atomic_load_explicit(&s->ctrl, memory_order_acquire);
-        if (EA_CTRL_TICKET(c) != ticket) continue;
-        uint32_t st = EA_CTRL_STATE(c);
-        if (st == EA_STATE_READY) {
-            if (atomic_compare_exchange_strong_explicit(
-                    &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING),
-                    memory_order_acq_rel, memory_order_acquire)) {
-                int rc = ea_copy_and_release(a, s, ticket, s->n_tok, out_fp32, out_floats, 0ULL);
-                return (rc == Q4_ENGRAM_ASYNC_OK) ? 1 : rc;
+        while (EA_CTRL_TICKET(c) == ticket) {
+            uint32_t st = EA_CTRL_STATE(c);
+            if (st == EA_STATE_PROBING) {
+                sched_yield();
+                c = atomic_load_explicit(&s->ctrl, memory_order_acquire);
+                continue;
+            }
+            if (st == EA_STATE_READY) {
+                if (atomic_compare_exchange_strong_explicit(
+                        &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING),
+                        memory_order_acq_rel, memory_order_acquire)) {
+                    int rc = ea_copy_and_release(a, s, ticket, s->n_tok, out_fp32, out_floats, 0ULL);
+                    return (rc == Q4_ENGRAM_ASYNC_OK) ? 1 : rc;
+                }
+                continue;
+            }
+            if (st == EA_STATE_QUEUED || st == EA_STATE_RUNNING || st == EA_STATE_FILLING) {
+                return 0; /* Still in flight */
+            }
+            if (st == EA_STATE_RUNNING_CANCEL) {
+                return Q4_ENGRAM_ASYNC_ERR_CANCELLED;
             }
             return Q4_ENGRAM_ASYNC_ERR_NOT_FOUND;
         }
-        if (st == EA_STATE_QUEUED || st == EA_STATE_RUNNING || st == EA_STATE_FILLING) {
-            return 0; /* Still in flight */
-        }
-        if (st == EA_STATE_RUNNING_CANCEL) {
-            return Q4_ENGRAM_ASYNC_ERR_CANCELLED;
-        }
-        return Q4_ENGRAM_ASYNC_ERR_NOT_FOUND;
     }
     return Q4_ENGRAM_ASYNC_ERR_NOT_FOUND;
 }
@@ -1499,9 +1506,8 @@ int q4_engram_async_collect(q4_engram_async_t *a,
         if (st == EA_STATE_FREE || st == EA_STATE_COLLECTING) {
             return Q4_ENGRAM_ASYNC_ERR_NOT_FOUND;
         }
-        if (st == EA_STATE_FILLING) {
-            /* Producer is populating slot metadata before transitioning FILLING -> QUEUED.
-             * Yield rather than sleeping on done_cv (ea_submit_window does not broadcast done_cv). */
+        if (st == EA_STATE_FILLING || st == EA_STATE_PROBING) {
+            /* Producer is populating slot metadata or another caller is briefly probing prefix match. */
             sched_yield();
             continue;
         }
@@ -1534,6 +1540,10 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
     for (uint32_t i = 0u; i < a->n_slots; i++) {
         ea_slot_t *s = &a->slots[i];
         uint64_t c = atomic_load_explicit(&s->ctrl, memory_order_acquire);
+        while (EA_CTRL_STATE(c) == EA_STATE_PROBING) {
+            sched_yield();
+            c = atomic_load_explicit(&s->ctrl, memory_order_acquire);
+        }
         uint32_t st = EA_CTRL_STATE(c);
         if (st != EA_STATE_READY && st != EA_STATE_QUEUED && st != EA_STATE_RUNNING) {
             continue;
@@ -1561,14 +1571,16 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
 
         if (st == EA_STATE_READY) {
             if (!atomic_compare_exchange_strong_explicit(
-                    &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING),
+                    &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_PROBING),
                     memory_order_acq_rel, memory_order_acquire)) {
                 continue;
             }
-            /* Exclusive ownership: exact race-free prefix verification */
+            /* Exclusive transient probe: exact race-free prefix verification without falsely
+             * exposing terminal COLLECTING to concurrent collect()/cancel()/cancel_all() callers. */
             if (s->t_m2 == t_m2 && s->t_m1 == t_m1 &&
                 (size_t)s->n_tok >= n_tok &&
                 memcmp(s->tokens, tokens, n_tok * sizeof(int32_t)) == 0) {
+                atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING), memory_order_release);
                 const uint64_t wait_ns = q4_now_ns() - t_wait0;
                 int rc = ea_copy_and_release(a, s, ticket, n_tok, out_fp32, out_floats, wait_ns);
                 if (rc == Q4_ENGRAM_ASYNC_OK) {
@@ -1586,17 +1598,17 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
         }
 
         if (st == EA_STATE_QUEUED) {
-            /* Claim exclusively as COLLECTING so concurrent cancel() cannot flip RUNNING_CANCEL
-             * either during inline execution or before a hash-collision restore back to QUEUED. */
+            /* Claim transient PROBING without mutating queued_count unless prefix matches. */
             if (!atomic_compare_exchange_strong_explicit(
-                    &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING),
+                    &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_PROBING),
                     memory_order_acq_rel, memory_order_acquire)) {
                 continue;
             }
-            atomic_fetch_sub_explicit(&a->queued_count, 1u, memory_order_acq_rel);
             if (s->t_m2 == t_m2 && s->t_m1 == t_m1 &&
                 (size_t)s->n_tok >= n_tok &&
                 memcmp(s->tokens, tokens, n_tok * sizeof(int32_t)) == 0) {
+                atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING), memory_order_release);
+                atomic_fetch_sub_explicit(&a->queued_count, 1u, memory_order_acq_rel);
                 atomic_fetch_add_explicit(&a->stat_inline_stolen, 1ULL, memory_order_relaxed);
                 pthread_mutex_lock(&a->inline_mu);
                 ea_execute_slot(a, s, &a->inline_scratch);
@@ -1609,10 +1621,8 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
                 }
                 return rc;
             }
-            /* Restore QUEUED cleanly (slot is exclusively COLLECTING, so no concurrent cancel
-             * could have modified ctrl) and wake workers. */
+            /* Restore QUEUED cleanly (queued_count untouched) and wake workers if needed. */
             atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_QUEUED), memory_order_release);
-            atomic_fetch_add_explicit(&a->queued_count, 1u, memory_order_seq_cst);
             if (a->num_workers > 0u) {
                 pthread_mutex_lock(&a->work_mu);
                 pthread_cond_signal(&a->work_cv);
@@ -1652,6 +1662,11 @@ int q4_engram_async_cancel(q4_engram_async_t *a, uint64_t ticket) {
                 }
                 continue;
             }
+            if (st == EA_STATE_PROBING) {
+                sched_yield();
+                c = atomic_load_explicit(&s->ctrl, memory_order_acquire);
+                continue;
+            }
             return Q4_ENGRAM_ASYNC_ERR_NOT_FOUND;
         }
     }
@@ -1663,7 +1678,8 @@ void q4_engram_async_cancel_all(q4_engram_async_t *a) {
     for (uint32_t i = 0u; i < a->n_slots; i++) {
         uint64_t c = atomic_load_explicit(&a->slots[i].ctrl, memory_order_acquire);
         uint32_t st = EA_CTRL_STATE(c);
-        if (st == EA_STATE_QUEUED || st == EA_STATE_READY || st == EA_STATE_RUNNING) {
+        if (st == EA_STATE_QUEUED || st == EA_STATE_READY ||
+            st == EA_STATE_RUNNING || st == EA_STATE_PROBING) {
             (void)q4_engram_async_cancel(a, EA_CTRL_TICKET(c));
         }
     }
@@ -1841,16 +1857,22 @@ static void *hp_worker_main(void *p) {
             }
 
             if (pipe->tok) {
+                size_t plen = q4_tok_piece(pipe->tok, it.token_id, NULL);
+                size_t need = (plen <= (SIZE_MAX - 64u) / 3u) ? (plen * 3u + 64u) : sizeof(text_buf);
+                char *dyn_buf = (need > sizeof(text_buf)) ? (char *)malloc(need) : NULL;
+                char *dst_buf = dyn_buf ? dyn_buf : text_buf;
+                size_t dst_cap = dyn_buf ? need : sizeof(text_buf);
                 size_t out_len = 0u;
                 int kind = q4_think_stream_push(&pipe->think, pipe->tok, it.token_id,
-                                                text_buf, sizeof(text_buf), &out_len);
+                                                dst_buf, dst_cap, &out_len);
                 if (kind > 0 && out_len > 0u) {
                     atomic_fetch_add_explicit(&pipe->stat_chunks, 1ULL, memory_order_relaxed);
                     atomic_fetch_add_explicit(&pipe->stat_utf8_bytes, (uint64_t)out_len, memory_order_relaxed);
                     if (pipe->cfg.on_text) {
-                        pipe->cfg.on_text(pipe->cfg.on_text_user, kind, text_buf, out_len);
+                        pipe->cfg.on_text(pipe->cfg.on_text_user, kind, dst_buf, out_len);
                     }
                 }
+                free(dyn_buf);
             }
             atomic_fetch_add_explicit(&pipe->stat_processed, 1ULL, memory_order_relaxed);
             atomic_store_explicit(&pipe->completed_seq, tail, memory_order_release);

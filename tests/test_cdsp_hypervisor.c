@@ -960,6 +960,116 @@ static void test_host_sticky_preempt_and_safe_destroy(void) {
     CHECK(q4_hyp_host_destroy(&hc) == Q4_HYP_OK, "destroy succeeds once idle & 0 waiters");
 }
 
+typedef struct {
+    _Atomic uint32_t preempt_signals;
+} mock_barge_backend_t;
+
+static void mock_barge_on_preempt(void *ctx, q4_hyp_modality_t target_mod,
+                                  uint32_t requester_id, uint64_t deadline_us) {
+    (void)target_mod; (void)requester_id; (void)deadline_us;
+    mock_barge_backend_t *mb = (mock_barge_backend_t *)ctx;
+    if (mb) atomic_fetch_add_explicit(&mb->preempt_signals, 1u, memory_order_relaxed);
+}
+
+typedef struct {
+    q4_hyp_host_coord_t *hc;
+    q4_hyp_modality_t    mod;
+    uint32_t             owner_id;
+    uint32_t             priority;
+    uint32_t             timeout_ms;
+    _Atomic uint32_t     started;
+    int                  rc;
+    bool                 self_preempted;
+} prio_waiter_arg_t;
+
+static void *prio_waiter_fn(void *arg) {
+    prio_waiter_arg_t *w = (prio_waiter_arg_t *)arg;
+    q4_hyp_lease_t l;
+    memset(&l, 0, sizeof(l));
+    atomic_store_explicit(&w->started, 1u, memory_order_release);
+    w->rc = q4_hyp_host_acquire_lease(w->hc, w->mod, w->owner_id, w->priority, w->timeout_ms, &l);
+    if (w->rc == Q4_HYP_OK) {
+        w->self_preempted = q4_hyp_host_poll_preempt(w->hc, &l);
+        sleep_us_short(2000u);
+        (void)q4_hyp_host_release_lease(w->hc, &l);
+    }
+    return NULL;
+}
+
+static void test_host_wave2_206_barge_in_regressions(void) {
+    printf("[5c/5] Testing #206-2 host barge-in priority inversion, timeout_ms=0 signal & retarget leak...\n");
+    mock_barge_backend_t mb;
+    atomic_init(&mb.preempt_signals, 0u);
+    q4_hyp_host_backend_t b;
+    memset(&b, 0, sizeof(b));
+    b.on_preempt_signal = mock_barge_on_preempt;
+
+    q4_hyp_host_coord_t hc;
+    CHECK(q4_hyp_host_init(&hc, (uintptr_t)0x20000000u, Q4_HYP_VTCM_8MB_BYTES,
+                           &b, &mb, NULL, 2000u) == Q4_HYP_OK, "#206-2 init");
+
+    /* 1. Spurious timeout_ms == 0 backend signal: MUST NOT call on_preempt_signal! */
+    q4_hyp_lease_t l_llm, l_probe;
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_LLM, 100u, 50u, 0u, &l_llm) == Q4_HYP_OK,
+          "#206-2 LLM acquires lease");
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_AUDIO_ASR, 200u, 100u, 0u, &l_probe) == Q4_HYP_ERR_BUSY,
+          "#206-2 non-blocking timeout_ms=0 probe returns BUSY");
+    CHECK(atomic_load_explicit(&mb.preempt_signals, memory_order_acquire) == 0u &&
+          q4_hyp_host_poll_preempt(&hc, &l_llm) == false,
+          "#206-2 timeout_ms=0 probe fires 0 backend preempt signals");
+
+    /* 2. Priority inversion & self-preemption:
+     *    LLM(50) holds -> ASR(100) waits -> lower-prio TTS(80) waits -> MUST NOT overwrite ASR target!
+     *    When LLM releases, ASR wins and MUST NOT self-preempt! */
+    prio_waiter_arg_t w_asr = { &hc, Q4_HYP_MOD_AUDIO_ASR, 201u, 100u, 500u, 0u, -99, true };
+    prio_waiter_arg_t w_tts = { &hc, Q4_HYP_MOD_AUDIO_TTS, 202u,  80u, 500u, 0u, -99, true };
+    pthread_t t_asr, t_tts;
+    CHECK(pthread_create(&t_asr, NULL, prio_waiter_fn, &w_asr) == 0, "#206-2 spawn ASR waiter");
+    while (atomic_load_explicit(&w_asr.started, memory_order_acquire) == 0u) sleep_us_short(200u);
+    /* Wait until ASR has signaled preempt */
+    for (int i = 0; i < 200 && !q4_hyp_host_poll_preempt(&hc, &l_llm); ++i) sleep_us_short(500u);
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm) == true, "#206-2 ASR signaled LLM preempt");
+    uint32_t sigs_after_asr = atomic_load_explicit(&mb.preempt_signals, memory_order_acquire);
+
+    CHECK(pthread_create(&t_tts, NULL, prio_waiter_fn, &w_tts) == 0, "#206-2 spawn lower-prio TTS waiter");
+    while (atomic_load_explicit(&w_tts.started, memory_order_acquire) == 0u) sleep_us_short(200u);
+    sleep_us_short(10000u);
+    CHECK(atomic_load_explicit(&mb.preempt_signals, memory_order_acquire) == sigs_after_asr &&
+          atomic_load_explicit(&hc.preempt_requester_id, memory_order_acquire) == 201u,
+          "#206-2 lower-prio TTS waiter did NOT clobber ASR preempt_requester_id");
+
+    CHECK(q4_hyp_host_release_lease(&hc, &l_llm) == Q4_HYP_OK, "#206-2 LLM releases to ASR");
+    (void)pthread_join(t_asr, NULL);
+    (void)pthread_join(t_tts, NULL);
+    CHECK(w_asr.rc == Q4_HYP_OK && !w_asr.self_preempted,
+          "#206-2 ASR acquired lease with ZERO self-preemption");
+    CHECK(w_tts.rc == Q4_HYP_OK && !w_tts.self_preempted,
+          "#206-2 TTS subsequently acquired cleanly with ZERO self-preemption");
+
+    /* 3. Retargeted waiter sticky leak:
+     *    LLM(50) holds -> ASR(100, 20ms) waits & triggers -> TTS(80, 60ms) waits ->
+     *    ASR times out (retargets preempt to TTS) -> TTS times out -> preempt_req MUST clear to 0! */
+    CHECK(q4_hyp_host_acquire_lease(&hc, Q4_HYP_MOD_LLM, 101u, 50u, 0u, &l_llm) == Q4_HYP_OK,
+          "#206-2 LLM re-acquires for retarget test");
+    prio_waiter_arg_t r_asr = { &hc, Q4_HYP_MOD_AUDIO_ASR, 301u, 100u, 25u, 0u, -99, false };
+    prio_waiter_arg_t r_tts = { &hc, Q4_HYP_MOD_AUDIO_TTS, 302u,  80u, 70u, 0u, -99, false };
+    CHECK(pthread_create(&t_asr, NULL, prio_waiter_fn, &r_asr) == 0, "#206-2 spawn timeout ASR");
+    while (atomic_load_explicit(&r_asr.started, memory_order_acquire) == 0u) sleep_us_short(200u);
+    for (int i = 0; i < 200 && !q4_hyp_host_poll_preempt(&hc, &l_llm); ++i) sleep_us_short(500u);
+    CHECK(pthread_create(&t_tts, NULL, prio_waiter_fn, &r_tts) == 0, "#206-2 spawn timeout TTS");
+    while (atomic_load_explicit(&r_tts.started, memory_order_acquire) == 0u) sleep_us_short(200u);
+    (void)pthread_join(t_asr, NULL);
+    (void)pthread_join(t_tts, NULL);
+    CHECK(r_asr.rc == Q4_HYP_ERR_TIMEOUT && r_tts.rc == Q4_HYP_ERR_TIMEOUT,
+          "#206-2 both ASR and retargeted TTS waiters timed out");
+    CHECK(q4_hyp_host_poll_preempt(&hc, &l_llm) == false &&
+          atomic_load_explicit(&hc.preempt_req, memory_order_acquire) == 0u,
+          "#206-2 retargeted waiter timeout clears preempt_req cleanly (zero sticky leak!)");
+
+    CHECK(q4_hyp_host_release_lease(&hc, &l_llm) == Q4_HYP_OK, "#206-2 LLM final release");
+    CHECK(q4_hyp_host_destroy(&hc) == Q4_HYP_OK, "#206-2 destroy");
+}
+
 int main(void) {
     test_vtcm_partition_validator();
     test_hypervisor_state_machine_and_2095();
@@ -968,6 +1078,7 @@ int main(void) {
     test_portable_audio_kernels();
     test_host_multithreaded_barge_in_tsan();
     test_host_sticky_preempt_and_safe_destroy();
+    test_host_wave2_206_barge_in_regressions();
 
     if (g_fails == 0) {
         printf("\nALL_PASS test_cdsp_hypervisor (fails=0)\n");

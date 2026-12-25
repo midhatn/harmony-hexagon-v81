@@ -1602,6 +1602,170 @@ static void test_audit_regressions_p0_p1(void) {
     }
 }
 
+static void test_wave2_214_audit_regressions(void) {
+    printf("[10/10] Testing #214 Salient-KV bugs #1-#10 (OOB, atomicity, wrap, spill, >256 query, Inf/NaN)...\n");
+
+    /* #214-1: Zero-width EOF token on text_len % (8 * noise_chunk) == 0 & non-monotonic rejection */
+    {
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        cfg.noise_cfg.chunk_bytes = 64u;
+        cfg.auto_noise_gate = true;
+        char txt[512];
+        memset(txt, 'a', sizeof(txt)); /* 512 % (8 * 64) == 0 */
+        q4_skv_token_span_t eof_toks[2] = { { 0u, 512u, -1 }, { 512u, 512u, -1 } };
+        q4_skv_selection_t *sel = (q4_skv_selection_t *)calloc(1u, sizeof(q4_skv_selection_t));
+        SKV_CHECK(sel != NULL && q4_skv_select_spans(txt, sizeof(txt), eof_toks, 2u, NULL, &cfg, sel) == 0,
+                  "#214-1: zero-width EOF token on 8*chunk boundary succeeds with 0 ASan OOB read");
+
+        q4_skv_token_span_t bad_toks[2] = { { 10u, 20u, -1 }, { 15u, 30u, -1 } };
+        SKV_CHECK(q4_skv_select_spans(txt, sizeof(txt), bad_toks, 2u, NULL, &cfg, sel) == -1,
+                  "#214-1: overlapping/non-monotonic caller tokens rejected fail-closed");
+        free(sel);
+    }
+
+    /* #214-3: Invalid noise_cfg rejected at create; failed ingest never corrupts prior engine */
+    {
+        q4_skv_config_t bad_cfg;
+        q4_skv_config_default(&bad_cfg);
+        bad_cfg.noise_cfg.chunk_bytes = 0u;
+        SKV_CHECK(q4_skv_engine_create(&bad_cfg) == NULL,
+                  "#214-3: invalid noise_cfg.chunk_bytes=0 rejected by q4_skv_engine_create");
+
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        const char *doc = "Initial valid document with ALPHA_ATOMIC_KEY_12345 preserved.";
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, doc, strlen(doc), NULL) == 0,
+                  "#214-3: initial ingest succeeds");
+        /* Attempt invalid ingest (NULL with non-zero len) -> must leave prior doc intact */
+        SKV_CHECK(q4_skv_ingest(eng, NULL, 128u, NULL) == -1 &&
+                  q4_skv_active_contains_symbol(eng, "ALPHA_ATOMIC_KEY_12345", 22u),
+                  "#214-3: failed ingest preserves prior engine doc/spans atomically");
+        q4_skv_engine_destroy(eng);
+    }
+
+    /* #214-4: uint32_t wrap in sink_tokens + recent_tokens clamped via 64-bit math */
+    {
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        cfg.max_salient_tokens = 64u;
+        cfg.max_spans          = 4u;
+        cfg.max_span_toks      = 16u;
+        cfg.max_merge_toks     = 24u;
+        cfg.sink_tokens        = UINT32_MAX - 8u;
+        cfg.recent_tokens      = 32u; /* wraps 32-bit add to 23 < 64! */
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        str_builder_t sb;
+        sb_init(&sb, 4096u);
+        for (int i = 0; i < 120; ++i) {
+            char line[64];
+            snprintf(line, sizeof(line), "Token word_%03d SYM_%04d value=%d.\n", i, i, i * 7);
+            sb_append(&sb, line);
+        }
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, sb.data, sb.len, NULL) == 0,
+                  "#214-4: ingest with wrapping sink+recent config succeeds");
+        q4_skv_engine_stats_t st;
+        (void)q4_skv_get_stats(eng, &st);
+        SKV_CHECK(st.active_tokens <= cfg.max_salient_tokens,
+                  "#214-4: 64-bit sink+recent clamp strictly enforces O(1) active_tokens <= budget");
+        size_t ssz = q4_skv_snapshot_size(eng);
+        uint8_t *sbuf = (uint8_t *)malloc(ssz);
+        size_t sw = 0u;
+        q4_skv_engine_t *eng2 = q4_skv_engine_create(&cfg);
+        SKV_CHECK(sbuf && eng2 && q4_skv_snapshot_save(eng, sbuf, ssz, &sw) == 0 &&
+                  q4_skv_snapshot_load(eng2, sbuf, sw) == 0,
+                  "#214-4: clamped snapshot round-trips through q4_skv_snapshot_load");
+        free(sbuf);
+        q4_skv_engine_destroy(eng2);
+        q4_skv_engine_destroy(eng);
+        sb_free(&sb);
+    }
+
+    /* #214-5: Overflow-safe q4_skv_noise_mask_bytes */
+    {
+        SKV_CHECK(q4_skv_noise_mask_bytes(SIZE_MAX, 64u) > 0u,
+                  "#214-5: q4_skv_noise_mask_bytes(SIZE_MAX, 64) does not wrap to 0");
+    }
+
+    /* #214-9: q4_skv_query_spill does NOT truncate queries past 256 tokens */
+    {
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        cfg.max_salient_tokens = 48u;
+        cfg.sink_tokens        = 8u;
+        cfg.recent_tokens      = 8u;
+        cfg.max_spans          = 4u;
+        cfg.max_span_toks      = 12u;
+        cfg.max_merge_toks     = 16u;
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        str_builder_t doc;
+        sb_init(&doc, 16384u);
+        for (int i = 0; i < 60; ++i) {
+            sb_append(&doc, "ordinary filler prose paragraph describing routine operations and logs.\n");
+        }
+        sb_append(&doc, "middle section mentions EVICTED_TAIL_SYMBOL_987654 once quietly.\n");
+        for (int i = 0; i < 60; ++i) {
+            sb_append(&doc, "more ordinary filler prose paragraph describing routine operations and logs.\n");
+        }
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, doc.data, doc.len, NULL) == 0,
+                  "#214-9: ingest large doc with evictable rare symbol");
+
+        /* Only assert spill route if symbol was indeed evicted from the tiny 48-tok active set */
+        if (!q4_skv_active_contains_symbol(eng, "EVICTED_TAIL_SYMBOL_987654", 26u)) {
+            str_builder_t q;
+            sb_init(&q, 4096u);
+            for (int i = 0; i < 320; ++i) {
+                sb_append(&q, "the ");
+            }
+            sb_append(&q, "EVICTED_TAIL_SYMBOL_987654");
+            q4_skv_spill_query_result_t rt;
+            SKV_CHECK(q4_skv_query_spill(eng, q.data, q.len, &rt) == 0 &&
+                      rt.route != Q4_SKV_ROUTE_FAST_O1,
+                      "#214-9: q4_skv_query_spill finds evicted symbol past token 320 (>256)");
+            sb_free(&q);
+        }
+        q4_skv_engine_destroy(eng);
+        sb_free(&doc);
+    }
+
+    /* #214-10: Extreme FLT_MAX signals / huge weights rejected or clamped with 0 NaN/Inf */
+    {
+        q4_skv_config_t wcfg;
+        q4_skv_config_default(&wcfg);
+        wcfg.gdn_weight = 1e20f;
+        SKV_CHECK(q4_skv_engine_create(&wcfg) == NULL,
+                  "#214-10: unbounded config weight > 1e6f rejected");
+
+        q4_skv_config_t cfg;
+        q4_skv_config_default(&cfg);
+        const char *txt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon.";
+        uint32_t ntok = 0u;
+        (void)q4_skv_tokenize_utf8(txt, strlen(txt), NULL, 0u, &ntok);
+        float *sig_vals = (float *)malloc((size_t)ntok * sizeof(float));
+        for (uint32_t i = 0u; i < ntok; ++i) sig_vals[i] = (i & 1u) ? 3.4e38f : 0.0f;
+        q4_skv_signals_t sig;
+        memset(&sig, 0, sizeof(sig));
+        sig.gdn_delta_l2 = sig_vals;
+        sig.qsa_attn_score = sig_vals;
+        sig.n_tokens = ntok;
+        q4_skv_engine_t *eng = q4_skv_engine_create(&cfg);
+        SKV_CHECK(eng != NULL && q4_skv_ingest(eng, txt, strlen(txt), &sig) == 0,
+                  "#214-10: FLT_MAX signals ingest without +Inf/NaN UB");
+        size_t ssz = q4_skv_snapshot_size(eng);
+        uint8_t *sbuf = (uint8_t *)malloc(ssz);
+        size_t sw = 0u;
+        q4_skv_engine_t *eng2 = q4_skv_engine_create(&cfg);
+        SKV_CHECK(sbuf && eng2 && q4_skv_snapshot_save(eng, sbuf, ssz, &sw) == 0 &&
+                  q4_skv_snapshot_load(eng2, sbuf, sw) == 0,
+                  "#214-10: FLT_MAX-ingested engine produces valid loadable snapshot (0 NaN/Inf)");
+        free(sbuf);
+        free(sig_vals);
+        q4_skv_engine_destroy(eng2);
+        q4_skv_engine_destroy(eng);
+    }
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony V8 Clean-Room O(1) Salient-Hippocampus QSA KV Test Suite\n");
@@ -1617,6 +1781,7 @@ int main(void) {
     test_tsan_concurrent_rw();
     test_fuzz_5000_iters();
     test_audit_regressions_p0_p1();
+    test_wave2_214_audit_regressions();
 
     printf("========================================================================\n");
     printf("SUMMARY: passed=%d failed=%d\n", g_pass, g_fail);

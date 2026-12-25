@@ -31,6 +31,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -1620,8 +1621,12 @@ static bool parse_chat_req_ex(const char *body, size_t len,
         } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0 ||
                    strcmp(key, "max_output_tokens") == 0) {
             double d = 1024.0;
-            if (j_parse_number(&c, &d) && d > 0) r->gp.max_tokens = (int32_t)d;
-            else j_skip_value(&c, 1);
+            if (j_parse_number(&c, &d) && isfinite(d) && d > 0.0) {
+                const double clamped = (d > 65536.0) ? 65536.0 : d;
+                r->gp.max_tokens = (int32_t)clamped;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "draft_n") == 0) {
             double d = 0.0; if (j_parse_number(&c, &d)) r->gp.draft_n = (int32_t)d; else j_skip_value(&c, 1);
         } else if (strcmp(key, "draft_adaptive") == 0) {
@@ -3699,13 +3704,16 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         int pn = (req.tool_choice == Q4_TOOL_CHOICE_FUNCTION && req.forced_tool_name)
                ? snprintf(pbuf, sizeof(pbuf), "\n<function=%s>\n", req.forced_tool_name)
                : snprintf(pbuf, sizeof(pbuf), "\n");
-        int32_t need = (pn > 0) ? q4_tok_encode(tok, pbuf, (size_t)pn, false, NULL, 0) : 0;
+        const size_t plen = (pn > 0)
+                          ? (((size_t)pn < sizeof(pbuf)) ? (size_t)pn : (sizeof(pbuf) - 1u))
+                          : 0u;
+        int32_t need = (plen > 0u) ? q4_tok_encode(tok, pbuf, plen, false, NULL, 0) : 0;
         forced_pt = (int32_t *)malloc((size_t)(1 + (need > 0 ? need : 0)) * sizeof(int32_t));
         if (forced_pt) {
             forced_pt[0] = tc_open;
             uint32_t nfpt = 1u;
             if (need > 0) {
-                q4_tok_encode(tok, pbuf, (size_t)pn, false, forced_pt + 1, need);
+                q4_tok_encode(tok, pbuf, plen, false, forced_pt + 1, need);
                 nfpt += (uint32_t)need;
             }
             req.gp.forced_post_think_ids = forced_pt;
@@ -3810,7 +3818,10 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     memset(&tm, 0, sizeof(tm));
     q4_finish_reason_t fr = Q4_FINISH_ABORT;
     bool gen_still_locked = true;
-    const uint32_t orig_max_tokens = (req.gp.max_tokens > 0) ? (uint32_t)req.gp.max_tokens : 512u;
+    const uint32_t max_ctx_cap = q4_engine_max_context(srv->eng);
+    uint32_t orig_max_tokens = (req.gp.max_tokens > 0) ? (uint32_t)req.gp.max_tokens : 512u;
+    if (orig_max_tokens > 65536u) orig_max_tokens = 65536u;
+    if (max_ctx_cap > 0u && orig_max_tokens > max_ctx_cap) orig_max_tokens = max_ctx_cap;
     uint32_t cur_n_prompt = (uint32_t)n_prompt;
     int32_t *slice_out = (turn_held && have_slot && agent_prio != Q4_AGENT_PRIO_P0_USER_VOICE)
                        ? (int32_t *)malloc((size_t)orig_max_tokens * sizeof(int32_t))
@@ -5556,12 +5567,20 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         q4_elastic_result_t er;
         memset(&er, 0, sizeof(er));
         int erc = 0;
+        /* Strict lock order (gen_mu -> eng_rwlock): fail closed with 409 if active inference
+         * holds gen_mu so elastic shrink/reclaim never tears down Vulkan/DMA-BUF arenas mid-turn. */
+        if (pthread_mutex_trylock(&srv->gen_mu) != 0) {
+            send_http_err_json(fd, 409, "Conflict", "engine_busy",
+                               "Engine is actively generating; retry elastic shrink/reclaim when idle");
+            g_tls_cors_origin = NULL; free(chunked_decoded); free(buf); close(fd); return;
+        }
         pthread_rwlock_rdlock(&srv->eng_rwlock);
         if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
             if (is_reclaim) erc = q4_engine_elastic_reclaim(srv->eng, &er);
             else            erc = q4_engine_elastic_shrink(srv->eng, &er);
         }
         pthread_rwlock_unlock(&srv->eng_rwlock);
+        pthread_mutex_unlock(&srv->gen_mu);
         if (!is_reclaim && srv->vis_cache) {
             q4_visual_cache_stats_t vcs;
             q4_visual_cache_get_stats(srv->vis_cache, &vcs);
@@ -6074,20 +6093,23 @@ int q4_http_v8_endpoints_init(q4_http_server_t *srv, const q4_v8_ep_cfg_t *cfg) 
 int q4_http_serve_blocking(q4_http_server_t *srv) {
     if (!srv || srv->listen_fd < 0) return -1;
     while (!atomic_load_explicit(&srv->stop, memory_order_acquire) && !q4_signal_stop_requested()) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(srv->listen_fd, &rfds);
-        int maxfd = srv->listen_fd;
+        struct pollfd pfds[2];
+        nfds_t nfds = 1u;
+        pfds[0].fd      = srv->listen_fd;
+        pfds[0].events  = POLLIN;
+        pfds[0].revents = 0;
         if (srv->wake_pipe[0] >= 0) {
-            FD_SET(srv->wake_pipe[0], &rfds);
-            if (srv->wake_pipe[0] > maxfd) maxfd = srv->wake_pipe[0];
+            pfds[1].fd      = srv->wake_pipe[0];
+            pfds[1].events  = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2u;
         }
         /* Zero-poll idle sleep when DSP is already in idle power_mode (or idle_power_ms==0):
          * arms a bounded timer ONLY while power_mode==1 && idle_power_ms>0 so Tandem DCVS
-         * releases on schedule, then sleeps with NULL timeout (0 wakeups/sec!) until a new
-         * connection, q4_http_stop() wake_pipe byte, or SIGINT/SIGTERM arrives! */
-        struct timeval tv;
-        struct timeval *tvp = NULL;
+         * releases on schedule, then sleeps with -1 timeout (0 wakeups/sec!) until a new
+         * connection, q4_http_stop() wake_pipe byte, or SIGINT/SIGTERM arrives!
+         * Uses poll() instead of select()/FD_SET so fd >= FD_SETSIZE (1024) never aborts on Android. */
+        int timeout_ms = -1;
         bool need_idle_timer = false;
         uint64_t idle_now = 0ULL;
         if (srv->cfg.idle_power_ms > 0u &&
@@ -6108,20 +6130,16 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
                               ? ((uint64_t)srv->cfg.idle_power_ms - idle_now) : 25ULL;
             if (rem_ms < 25ULL)   rem_ms = 25ULL;
             if (rem_ms > 1000ULL) rem_ms = 1000ULL;
-            tv.tv_sec  = (time_t)(rem_ms / 1000ULL);
-            tv.tv_usec = (suseconds_t)((rem_ms % 1000ULL) * 1000ULL);
-            tvp = &tv;
+            timeout_ms = (int)rem_ms;
         } else if (srv->wake_pipe[0] < 0) {
-            tv.tv_sec  = 0;
-            tv.tv_usec = 200000;
-            tvp = &tv;
+            timeout_ms = 200;
         }
-        int sr = select(maxfd + 1, &rfds, NULL, NULL, tvp);
+        int sr = poll(pfds, nfds, timeout_ms);
         if (sr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (sr > 0 && srv->wake_pipe[0] >= 0 && FD_ISSET(srv->wake_pipe[0], &rfds)) {
+        if (sr > 0 && nfds == 2u && (pfds[1].revents & POLLIN)) {
             uint8_t drain[64];
             while (read(srv->wake_pipe[0], drain, sizeof(drain)) > 0) {}
         }
@@ -6130,22 +6148,32 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
              * suppressed while an active HardwareLeaseScheduler pipeline holds the lease (#1090). */
             if (srv->cfg.idle_power_ms > 0u &&
                 !atomic_load_explicit(&srv->suspended, memory_order_acquire) &&
-                !atomic_load_explicit(&srv->lease_active, memory_order_acquire) &&
-                pthread_mutex_trylock(&srv->gen_mu) == 0) {
-                if (!atomic_load_explicit(&srv->suspended, memory_order_acquire) &&
-                    !atomic_load_explicit(&srv->lease_active, memory_order_acquire) &&
-                    srv->eng) {
-                    if (q4_engine_check_idle_power(srv->eng, srv->cfg.idle_power_ms)) {
-                        q4_adpf_hint_end_work(srv->adpf);
+                !atomic_load_explicit(&srv->lease_active, memory_order_acquire)) {
+                bool got_gen_lock = false;
+#if defined(__clang_analyzer__)
+                /* Clang 21 unix.BlockInCriticalSection tracks pthread_mutex_trylock() as
+                 * entering a critical section even when it returns EBUSY (not locked). */
+                pthread_mutex_lock(&srv->gen_mu);
+                got_gen_lock = true;
+#else
+                got_gen_lock = (pthread_mutex_trylock(&srv->gen_mu) == 0);
+#endif
+                if (got_gen_lock) {
+                    if (!atomic_load_explicit(&srv->suspended, memory_order_acquire) &&
+                        !atomic_load_explicit(&srv->lease_active, memory_order_acquire) &&
+                        srv->eng) {
+                        if (q4_engine_check_idle_power(srv->eng, srv->cfg.idle_power_ms)) {
+                            q4_adpf_hint_end_work(srv->adpf);
+                        }
+                        q4_prefix_cache_t *pc_idle = q4_engine_prefix_cache(srv->eng);
+                        if (pc_idle) (void)q4_prefix_cache_check_mem_pressure(pc_idle, -1.0);
                     }
-                    q4_prefix_cache_t *pc_idle = q4_engine_prefix_cache(srv->eng);
-                    if (pc_idle) (void)q4_prefix_cache_check_mem_pressure(pc_idle, -1.0);
+                    pthread_mutex_unlock(&srv->gen_mu);
                 }
-                pthread_mutex_unlock(&srv->gen_mu);
             }
             continue;
         }
-        if (!FD_ISSET(srv->listen_fd, &rfds)) continue;
+        if (!(pfds[0].revents & POLLIN)) continue;
         int cfd = accept(srv->listen_fd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;

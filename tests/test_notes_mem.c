@@ -1122,6 +1122,152 @@ static void run_recall40_benchmark(void) {
     q4_notes_close(mem);
 }
 
+static uint32_t t214_crc32_ieee(const uint8_t *p, size_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < n; i++) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static void t214_init_file_hdr(uint8_t *hdr) {
+    memset(hdr, 0, 16u);
+    hdr[0] = 'Q'; hdr[1] = '4'; hdr[2] = 'N'; hdr[3] = 'M';
+    hdr[4] = 1u; hdr[5] = 0u;
+    uint32_t crc = t214_crc32_ieee(hdr, 12u);
+    for (int i = 0; i < 4; i++) hdr[12 + i] = (uint8_t)((crc >> (8 * i)) & 0xFFu);
+}
+
+static size_t t214_append_rec(uint8_t *dst, uint8_t op, uint64_t id, uint32_t rev,
+                              const char *subj, const char *body, const char *tags) {
+    uint16_t sl = (uint16_t)strlen(subj), bl = (uint16_t)strlen(body), tl = (uint16_t)strlen(tags);
+    dst[0] = 'Q'; dst[1] = '4'; dst[2] = 'N'; dst[3] = 'R';
+    dst[4] = op; dst[5] = 0u;
+    dst[6] = (uint8_t)(sl & 0xFFu); dst[7] = (uint8_t)(sl >> 8);
+    dst[8] = (uint8_t)(bl & 0xFFu); dst[9] = (uint8_t)(bl >> 8);
+    dst[10] = (uint8_t)(tl & 0xFFu); dst[11] = (uint8_t)(tl >> 8);
+    for (int i = 0; i < 8; i++) dst[12 + i] = (uint8_t)((id >> (8 * i)) & 0xFFu);
+    for (int i = 0; i < 4; i++) dst[20 + i] = (uint8_t)((rev >> (8 * i)) & 0xFFu);
+    dst[24] = 1u; dst[25] = 0u; dst[26] = 0u; dst[27] = 0u;
+    memcpy(dst + 28u, subj, sl);
+    memcpy(dst + 28u + sl, body, bl);
+    memcpy(dst + 28u + sl + bl, tags, tl);
+    size_t hdr_pay = 28u + (size_t)sl + (size_t)bl + (size_t)tl;
+    uint32_t crc = t214_crc32_ieee(dst, hdr_pay);
+    for (int i = 0; i < 4; i++) dst[hdr_pay + (size_t)i] = (uint8_t)((crc >> (8 * i)) & 0xFFu);
+    return hdr_pay + 4u;
+}
+
+static void test_wave2_214_audit_regressions(void) {
+    printf("[run] test_wave2_214_audit_regressions (#214 notes_mem bugs #11-#17)\n");
+
+    /* #214-11: FIFO rejected immediately without blocking (O_NONBLOCK + S_ISREG) + direct tfd adoption */
+    {
+        char fifo_p[160];
+        snprintf(fifo_p, sizeof(fifo_p), "/tmp/q4_notes_214_fifo_%ld.fifo", (long)getpid());
+        (void)unlink(fifo_p);
+        if (mkfifo(fifo_p, 0600) == 0) {
+            q4_notes_mem_t *fm = NULL;
+            int rc = q4_notes_open_ex(fifo_p, NULL, &fm);
+            CHECK(rc == Q4_NOTES_ERR_INVAL && fm == NULL,
+                  "#214-11: FIFO journal rejected immediately via O_NONBLOCK + S_ISREG");
+            (void)unlink(fifo_p);
+        }
+
+        char jp[160];
+        snprintf(jp, sizeof(jp), "/tmp/q4_notes_214_compact_%ld.q4nm", (long)getpid());
+        (void)unlink(jp);
+        q4_notes_opts_t opts;
+        q4_notes_default_opts(&opts);
+        opts.compact_on_erase = true;
+        q4_notes_mem_t *m = q4_notes_open(jp, &opts);
+        CHECK(m != NULL, "#214-11: open durable journal");
+        if (m) {
+            uint64_t id1 = 0u, id2 = 0u, id3 = 0u;
+            CHECK(q4_notes_put(m, "First", "body1", "t", &id1) == Q4_NOTES_OK &&
+                  q4_notes_put(m, "Second", "body2", "t", &id2) == Q4_NOTES_OK &&
+                  q4_notes_erase(m, id1) == Q4_NOTES_OK &&
+                  q4_notes_put(m, "AfterCompact", "survives reopen", "t", &id3) == Q4_NOTES_OK,
+                  "#214-11: post-compaction put writes to adopted fd");
+            q4_notes_close(m);
+            m = q4_notes_open(jp, &opts);
+            q4_note_copy_t c;
+            CHECK(m != NULL && q4_notes_get(m, id3, &c) == Q4_NOTES_OK &&
+                  strcmp(c.body, "survives reopen") == 0,
+                  "#214-11: post-compaction note persists cleanly across reopen");
+            if (m && c.body) q4_notes_free_copy(&c);
+            if (m) q4_notes_close(m);
+        }
+        (void)unlink(jp);
+    }
+
+    /* #214-13: id == UINT64_MAX - 1 replay must NOT let next put() assign UINT64_MAX */
+    {
+        uint8_t buf[256];
+        t214_init_file_hdr(buf);
+        size_t pos = 16u;
+        pos += t214_append_rec(buf + pos, 1u /* PUT */, UINT64_MAX - 1ULL, 1u, "maxid", "val", "tag");
+
+        q4_notes_mem_t *m = q4_notes_open(NULL, NULL);
+        CHECK(m != NULL && q4_notes_replay_buffer(m, buf, pos) == Q4_NOTES_OK,
+              "#214-13: replay valid id == UINT64_MAX - 1 succeeds");
+        uint64_t nid = 0u;
+        CHECK(q4_notes_put(m, "next_note", "must fail closed", "tag", &nid) == Q4_NOTES_ERR_FULL,
+              "#214-13: exhausted next_id returns Q4_NOTES_ERR_FULL instead of writing UINT64_MAX");
+        q4_notes_close(m);
+    }
+
+    /* #214-14: Fail-closed 2-pass q4_notes_replay_buffer leaves live state untouched on later corruption */
+    {
+        uint8_t buf[768];
+        t214_init_file_hdr(buf);
+        size_t pos = 16u;
+        pos += t214_append_rec(buf + pos, 1u, 1u, 1u, "ValidPrefix", "should not leak", "t");
+        size_t rec2 = t214_append_rec(buf + pos, 1u, 2u, 2u, "CorruptMid", "bad crc", "t");
+        buf[pos + rec2 - 1u] ^= 0xFFu; /* corrupt CRC of mid-stream 2nd record */
+        pos += rec2;
+        pos += t214_append_rec(buf + pos, 1u, 3u, 3u, "TrailingValid", "after corrupt", "t");
+
+        q4_notes_opts_t sopts;
+        q4_notes_default_opts(&sopts);
+        sopts.strict_replay = true;
+        q4_notes_mem_t *m = q4_notes_open(NULL, &sopts);
+        q4_notes_stats_t st;
+        CHECK(m != NULL &&
+              q4_notes_replay_buffer(m, buf, pos) == Q4_NOTES_ERR_CORRUPT &&
+              q4_notes_get_stats(m, &st) == Q4_NOTES_OK && st.live_notes == 0u,
+              "#214-14: 2-pass replay fails closed on corrupt 2nd record without mutating live state");
+        q4_notes_close(m);
+    }
+
+    /* #214-17: >512-byte Arabic subjects sharing 560-byte prefix do NOT collide/overwrite on upsert */
+    {
+        char subj_a[700], subj_b[700];
+        size_t p = 0u;
+        for (int i = 0; i < 280; i++) {
+            subj_a[p] = (char)0xD8; subj_a[p + 1u] = (char)0xB9; /* ع (2 bytes) -> 560 bytes */
+            subj_b[p] = (char)0xD8; subj_b[p + 1u] = (char)0xB9;
+            p += 2u;
+        }
+        memcpy(subj_a + p, " ألف", strlen(" ألف") + 1u);
+        memcpy(subj_b + p, " باء", strlen(" باء") + 1u);
+
+        q4_notes_mem_t *m = q4_notes_open(NULL, NULL);
+        uint64_t id_a = 0u, id_b = 0u;
+        q4_notes_stats_t st;
+        CHECK(m != NULL &&
+              q4_notes_put(m, subj_a, "body alpha", "ar", &id_a) == Q4_NOTES_OK &&
+              q4_notes_put(m, subj_b, "body beta", "ar", &id_b) == Q4_NOTES_OK &&
+              id_a != id_b &&
+              q4_notes_get_stats(m, &st) == Q4_NOTES_OK && st.live_notes == 2u,
+              "#214-17: 560B+ Arabic subjects differing past byte 512 do NOT collide/overwrite");
+        q4_notes_close(m);
+    }
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     bool skip_10k = false;
@@ -1148,6 +1294,7 @@ int main(int argc, char **argv) {
     test_crash_recovery_and_corruption();
     printf("[run] test_prompt_packer\n");
     test_prompt_packer();
+    test_wave2_214_audit_regressions();
     if (!skip_fuzz) {
         printf("[run] test_journal_fuzzer_5000\n");
         test_journal_fuzzer_5000();

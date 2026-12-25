@@ -677,18 +677,111 @@ static void q4_extract_field_features(const uint8_t *text,
     }
 }
 
+typedef struct q4_norm_stream_s {
+    const uint8_t *in;
+    size_t         len;
+    size_t         pos;
+    bool           pending_space;
+    bool           wrote_any;
+    uint32_t       buffered_cp;
+    bool           has_buffered;
+} q4_norm_stream_t;
+
+static void q4_norm_stream_init(q4_norm_stream_t *st, const char *s, size_t len) {
+    st->in = (const uint8_t *)s;
+    st->len = len;
+    st->pos = 0u;
+    st->pending_space = false;
+    st->wrote_any = false;
+    st->buffered_cp = 0u;
+    st->has_buffered = false;
+}
+
+static bool q4_norm_stream_next(q4_norm_stream_t *st, uint32_t *out_cp) {
+    if (st->has_buffered) {
+        *out_cp = st->buffered_cp;
+        st->has_buffered = false;
+        st->wrote_any = true;
+        return true;
+    }
+    while (st->pos < st->len) {
+        uint32_t cp = 0u;
+        bool valid = q4_utf8_decode(st->in, st->len, &st->pos, &cp);
+        if (!valid) {
+            if (st->wrote_any) {
+                st->pending_space = true;
+            }
+            continue;
+        }
+        if (q4_cp_is_arabic_strip(cp)) {
+            continue;
+        }
+        cp = q4_cp_normalize(cp);
+        if (!q4_cp_is_word_char(cp)) {
+            if (st->wrote_any) {
+                st->pending_space = true;
+            }
+            continue;
+        }
+        if (st->pending_space) {
+            st->pending_space = false;
+            st->buffered_cp = cp;
+            st->has_buffered = true;
+            *out_cp = (uint32_t)' ';
+            return true;
+        }
+        st->wrote_any = true;
+        *out_cp = cp;
+        return true;
+    }
+    return false;
+}
+
 static uint32_t q4_norm_subject_hash(const char *subj, size_t slen, size_t *out_norm_len) {
-    char norm[512];
-    size_t nlen = q4_notes_normalize_utf8(subj, slen, norm, sizeof(norm));
+    q4_norm_stream_t st;
+    q4_norm_stream_init(&st, subj, slen);
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)Q4_DOM_SUBJ;
+    h *= 1099511628211ULL;
+    size_t nlen = 0u;
+    uint32_t cp = 0u;
+    while (q4_norm_stream_next(&st, &cp)) {
+        uint8_t enc[4];
+        size_t elen = q4_utf8_encode(cp, enc);
+        for (size_t i = 0u; i < elen; i++) {
+            h ^= (uint64_t)enc[i];
+            h *= 1099511628211ULL;
+        }
+        nlen += elen;
+    }
     if (out_norm_len) {
         *out_norm_len = nlen;
     }
     if (nlen == 0u) {
         return 0u;
     }
-    uint64_t h = q4_hash64_bytes(Q4_DOM_SUBJ, norm, nlen);
+    h = q4_splitmix64(h);
     uint32_t h32 = (uint32_t)(h ^ (h >> 32));
     return (h32 == 0u) ? 1u : h32;
+}
+
+static bool q4_norm_utf8_equal(const char *a, size_t alen, const char *b, size_t blen) {
+    q4_norm_stream_t sa, sb;
+    q4_norm_stream_init(&sa, a, alen);
+    q4_norm_stream_init(&sb, b, blen);
+    for (;;) {
+        uint32_t ca = 0u, cb = 0u;
+        bool ha = q4_norm_stream_next(&sa, &ca);
+        bool hb = q4_norm_stream_next(&sb, &cb);
+        if (ha != hb) {
+            return false;
+        }
+        if (!ha) {
+            return true;
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
 }
 
 static void q4_extract_index_features(const uint8_t *subj, size_t slen,
@@ -828,12 +921,29 @@ static int q4_post_append_bytes(q4_notes_mem_t *mem,
                                 q4_post_bucket_t *b,
                                 const uint8_t *bytes,
                                 size_t nbytes) {
+    uint32_t orig_head = b->head;
+    uint32_t orig_tail = b->tail;
+    uint8_t orig_tail_used = 0u;
+    if (orig_tail != Q4_POST_BLK_NONE && orig_tail < mem->post_blks_used) {
+        orig_tail_used = q4_blk_used(&mem->post_blks[orig_tail]);
+    }
+
     for (size_t i = 0u; i < nbytes; i++) {
         if (b->tail == Q4_POST_BLK_NONE || b->tail >= mem->post_blks_used ||
             q4_blk_used(&mem->post_blks[b->tail]) >= Q4_POST_BLK_DATA) {
             uint32_t nb = Q4_POST_BLK_NONE;
             int rc = q4_post_alloc_blk(mem, &nb);
             if (rc != Q4_NOTES_OK) {
+                if (orig_head == Q4_POST_BLK_NONE) {
+                    q4_post_free_chain(mem, b->head);
+                    b->head = Q4_POST_BLK_NONE;
+                    b->tail = Q4_POST_BLK_NONE;
+                } else if (orig_tail < mem->post_blks_used) {
+                    uint32_t added = q4_blk_next(&mem->post_blks[orig_tail]);
+                    q4_blk_set(&mem->post_blks[orig_tail], Q4_POST_BLK_NONE, orig_tail_used);
+                    q4_post_free_chain(mem, added);
+                    b->tail = orig_tail;
+                }
                 return rc;
             }
             if (b->head == Q4_POST_BLK_NONE || b->tail == Q4_POST_BLK_NONE ||
@@ -1502,11 +1612,6 @@ static uint32_t q4_find_by_norm_subject(const q4_notes_mem_t *mem,
     if (slen == 0u || f->subj_hash == 0u || !f->has_subj_first_uni) {
         return Q4_SLOT_NONE;
     }
-    char target_norm[512];
-    size_t target_len = q4_notes_normalize_utf8(subj, slen, target_norm, sizeof(target_norm));
-    if (target_len == 0u) {
-        return Q4_SLOT_NONE;
-    }
     uint32_t b_idx = (uint32_t)f->subj_first_uni & (mem->inv_uni_cap - 1u);
     q4_post_iter_t it;
     q4_post_iter_init(&it, mem, &mem->inv_uni[b_idx]);
@@ -1522,10 +1627,8 @@ static uint32_t q4_find_by_norm_subject(const q4_notes_mem_t *mem,
         if (s->subject_hash != f->subj_hash || s->subj_len == 0u || !mem->text_buf) {
             continue;
         }
-        char cand_norm[512];
-        size_t clen = q4_notes_normalize_utf8((const char *)(mem->text_buf + s->text_off),
-                                              s->subj_len, cand_norm, sizeof(cand_norm));
-        if (clen == target_len && memcmp(cand_norm, target_norm, target_len) == 0) {
+        if (q4_norm_utf8_equal((const char *)(mem->text_buf + s->text_off),
+                               s->subj_len, subj, slen)) {
             return slot_idx;
         }
     }
@@ -1684,7 +1787,7 @@ static int q4_compact_journal_locked(q4_notes_mem_t *mem) {
         return Q4_NOTES_ERR_INVAL;
     }
 
-    int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+    int tfd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                    (mode_t)0600);
     if (tfd < 0) {
         free(tmp_path);
@@ -1720,16 +1823,15 @@ static int q4_compact_journal_locked(q4_notes_mem_t *mem) {
     if (rc == Q4_NOTES_OK && fsync(tfd) != 0) {
         rc = Q4_NOTES_ERR_IO;
     }
-    if (close(tfd) != 0 && rc == Q4_NOTES_OK) {
-        rc = Q4_NOTES_ERR_IO;
-    }
     if (rc != Q4_NOTES_OK) {
+        (void)close(tfd);
         (void)unlink(tmp_path);
         free(tmp_path);
         return rc;
     }
 
     if (rename(tmp_path, mem->journal_path) != 0) {
+        (void)close(tfd);
         (void)unlink(tmp_path);
         free(tmp_path);
         return Q4_NOTES_ERR_IO;
@@ -1737,20 +1839,49 @@ static int q4_compact_journal_locked(q4_notes_mem_t *mem) {
     free(tmp_path);
     q4_fsync_parent_dir(mem->journal_path);
 
-    int new_fd = open(mem->journal_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-    if (new_fd < 0) {
-        return Q4_NOTES_ERR_IO;
-    }
-    if (lseek(new_fd, 0, SEEK_END) < 0) {
-        (void)close(new_fd);
-        return Q4_NOTES_ERR_IO;
-    }
+    /* Adopt already-open, fsynced O_RDWR tfd directly: zero post-rename reopen TOCTOU
+     * and zero risk of leaving mem->journal_fd pinned to the old unlinked inode. */
     if (mem->journal_fd >= 0) {
         (void)close(mem->journal_fd);
     }
-    mem->journal_fd = new_fd;
+    mem->journal_fd = tfd;
     mem->journal_size = new_size;
     mem->dead_ops_since_compact = 0u;
+    return Q4_NOTES_OK;
+}
+
+/* Append a single journal record atomically at mem->journal_size; rolls back partial
+ * bytes with ftruncate + lseek on any write/fsync error so no torn record is left mid-file. */
+static int q4_journal_append_record_locked(q4_notes_mem_t *mem,
+                                           uint8_t op,
+                                           uint64_t id,
+                                           uint32_t rev_seq,
+                                           uint32_t updated_sec,
+                                           const char *subj, uint16_t slen,
+                                           const char *body, uint16_t blen,
+                                           const char *tags, uint16_t tlen) {
+    if (mem->journal_fd < 0) {
+        return Q4_NOTES_OK;
+    }
+    if (lseek(mem->journal_fd, (off_t)mem->journal_size, SEEK_SET) < 0) {
+        return Q4_NOTES_ERR_IO;
+    }
+    size_t written = 0u;
+    int rc = q4_journal_write_record_fd(mem->journal_fd, op, id,
+                                        rev_seq, updated_sec,
+                                        subj, slen, body, blen, tags, tlen,
+                                        &written);
+    if (rc == Q4_NOTES_OK && mem->opts.sync_on_write && fsync(mem->journal_fd) != 0) {
+        rc = Q4_NOTES_ERR_IO;
+    }
+    if (rc != Q4_NOTES_OK) {
+        if (ftruncate(mem->journal_fd, (off_t)mem->journal_size) != 0) {
+            /* Best-effort rollback on prior I/O error */
+        }
+        (void)lseek(mem->journal_fd, (off_t)mem->journal_size, SEEK_SET);
+        return rc;
+    }
+    mem->journal_size += (uint64_t)written;
     return Q4_NOTES_OK;
 }
 
@@ -1789,7 +1920,7 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
         existing_slot = q4_find_by_norm_subject(mem, subj, slen, &f);
     }
 
-    /* Update existing live note in-place */
+    /* Update existing live note in-place (transactional RAM + index + journal commit) */
     if (existing_slot != Q4_SLOT_NONE) {
         uint32_t new_off = 0u;
         int rc = q4_arena_append(mem, subj, slen, body, blen, tags, tlen, &new_off);
@@ -1797,15 +1928,24 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
             return rc;
         }
         q4_note_slot_t *s = &mem->slots[existing_slot];
-        uint32_t old_off = s->text_off;
-        size_t old_total = (size_t)s->subj_len + (size_t)s->body_len + (size_t)s->tags_len;
-        uint16_t old_doclen = (uint16_t)(s->doc_len_flags & Q4_SLOT_DOCLEN_MASK);
+        q4_note_slot_t old_slot = *s;
+        uint32_t old_rev_seq = mem->rev_seq;
+        uint64_t old_total_doc_len = mem->total_doc_len;
+        uint32_t old_off = old_slot.text_off;
+        size_t old_total = (size_t)old_slot.subj_len + (size_t)old_slot.body_len + (size_t)old_slot.tags_len;
+        uint16_t old_doclen = (uint16_t)(old_slot.doc_len_flags & Q4_SLOT_DOCLEN_MASK);
+
+        const uint8_t *old_subj = NULL;
+        const uint8_t *old_body = NULL;
+        const uint8_t *old_tags = NULL;
+        q4_slot_slices(mem, &old_slot, &old_subj, &old_body, &old_tags);
+        q4_idx_features_t old_f;
+        q4_extract_index_features(old_subj, old_slot.subj_len,
+                                  old_body, old_slot.body_len,
+                                  old_tags, old_slot.tags_len,
+                                  &old_f);
 
         q4_index_remove_slot(mem, existing_slot);
-        if (old_total > 0u) {
-            q4_secure_zero(mem->text_buf + old_off, old_total);
-            mem->dead_text_bytes += old_total;
-        }
         mem->total_doc_len -= (uint64_t)old_doclen;
 
         uint32_t next_rev = q4_next_rev(mem->rev_seq, explicit_rev);
@@ -1826,32 +1966,50 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
 
         rc = q4_index_add_features(mem, existing_slot, &f);
         if (rc != Q4_NOTES_OK) {
+            *s = old_slot;
+            mem->total_doc_len = old_total_doc_len;
+            mem->rev_seq = old_rev_seq;
+            (void)q4_index_add_features(mem, existing_slot, &old_f);
+            if (total > 0u) {
+                q4_secure_zero(mem->text_buf + new_off, total);
+                mem->dead_text_bytes += total;
+            }
             return rc;
+        }
+
+        if (write_journal && mem->journal_fd >= 0) {
+            rc = q4_journal_append_record_locked(mem, Q4_OP_EDIT, s->id,
+                                                 s->rev_seq, s->updated_sec,
+                                                 subj, (uint16_t)slen,
+                                                 body, (uint16_t)blen,
+                                                 tags, (uint16_t)tlen);
+            if (rc != Q4_NOTES_OK) {
+                q4_index_remove_slot(mem, existing_slot);
+                *s = old_slot;
+                mem->total_doc_len = old_total_doc_len;
+                mem->rev_seq = old_rev_seq;
+                (void)q4_index_add_features(mem, existing_slot, &old_f);
+                if (total > 0u) {
+                    q4_secure_zero(mem->text_buf + new_off, total);
+                    mem->dead_text_bytes += total;
+                }
+                return rc;
+            }
+        }
+
+        if (old_total > 0u) {
+            q4_secure_zero(mem->text_buf + old_off, old_total);
+            mem->dead_text_bytes += old_total;
         }
         mem->dead_ops_since_compact++;
 
-        if (write_journal && mem->journal_fd >= 0) {
-            size_t written = 0u;
-            rc = q4_journal_write_record_fd(mem->journal_fd, Q4_OP_EDIT, s->id,
-                                            s->rev_seq, s->updated_sec,
-                                            subj, (uint16_t)slen,
-                                            body, (uint16_t)blen,
-                                            tags, (uint16_t)tlen,
-                                            &written);
+        if (write_journal && mem->journal_fd >= 0 &&
+            mem->opts.auto_compact_dead > 0u &&
+            mem->dead_ops_since_compact >= mem->opts.auto_compact_dead) {
+            (void)q4_compact_text_arena(mem);
+            rc = q4_compact_journal_locked(mem);
             if (rc != Q4_NOTES_OK) {
                 return rc;
-            }
-            mem->journal_size += (uint64_t)written;
-            if (mem->opts.sync_on_write && fsync(mem->journal_fd) != 0) {
-                return Q4_NOTES_ERR_IO;
-            }
-            if (mem->opts.auto_compact_dead > 0u &&
-                mem->dead_ops_since_compact >= mem->opts.auto_compact_dead) {
-                (void)q4_compact_text_arena(mem);
-                rc = q4_compact_journal_locked(mem);
-                if (rc != Q4_NOTES_OK) {
-                    return rc;
-                }
             }
         }
         if (out_id) {
@@ -1861,6 +2019,12 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
     }
 
     /* Insert brand new note */
+    if (explicit_id == UINT64_MAX) {
+        return Q4_NOTES_ERR_INVAL;
+    }
+    if (explicit_id == 0u && (mem->next_id == 0u || mem->next_id == UINT64_MAX)) {
+        return Q4_NOTES_ERR_FULL;
+    }
     if (mem->live_notes >= mem->opts.max_notes) {
         return Q4_NOTES_ERR_FULL;
     }
@@ -1935,6 +2099,25 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
         return rc;
     }
 
+    if (write_journal && mem->journal_fd >= 0) {
+        rc = q4_journal_append_record_locked(mem, Q4_OP_PUT, new_id,
+                                             next_rev, next_sec,
+                                             subj, (uint16_t)slen,
+                                             body, (uint16_t)blen,
+                                             tags, (uint16_t)tlen);
+        if (rc != Q4_NOTES_OK) {
+            q4_index_remove_slot(mem, slot_idx);
+            q4_idmap_remove(mem, new_id);
+            if (total > 0u) {
+                q4_secure_zero(mem->text_buf + text_off, total);
+                mem->dead_text_bytes += total;
+            }
+            s->doc_len_flags = 0u;
+            s->text_off = saved_free_next;
+            return rc;
+        }
+    }
+
     if (reused) {
         mem->free_slot_head = saved_free_next;
     } else {
@@ -1954,23 +2137,6 @@ static int q4_apply_put_internal(q4_notes_mem_t *mem,
         (void)q4_rebuild_index(mem, Q4_LARGE_INV_UNI_CAP, Q4_LARGE_INV_TRI_CAP, Q4_LARGE_DF_CAP);
     }
 
-    if (write_journal && mem->journal_fd >= 0) {
-        size_t written = 0u;
-        rc = q4_journal_write_record_fd(mem->journal_fd, Q4_OP_PUT, new_id,
-                                        next_rev, next_sec,
-                                        subj, (uint16_t)slen,
-                                        body, (uint16_t)blen,
-                                        tags, (uint16_t)tlen,
-                                        &written);
-        if (rc != Q4_NOTES_OK) {
-            return rc;
-        }
-        mem->journal_size += (uint64_t)written;
-        if (mem->opts.sync_on_write && fsync(mem->journal_fd) != 0) {
-            return Q4_NOTES_ERR_IO;
-        }
-    }
-
     if (out_id) {
         *out_id = new_id;
     }
@@ -1985,6 +2151,24 @@ static int q4_apply_erase_internal(q4_notes_mem_t *mem,
     uint32_t slot_idx = q4_idmap_find(mem, id);
     if (slot_idx == Q4_SLOT_NONE) {
         return Q4_NOTES_ERR_NOT_FOUND;
+    }
+
+    uint32_t next_rev = q4_next_rev(mem->rev_seq, explicit_rev);
+    uint32_t next_sec = (explicit_sec != 0u) ? explicit_sec : q4_now_sec();
+    bool do_compact = (write_journal && mem->journal_fd >= 0) &&
+                      (mem->opts.compact_on_erase ||
+                       (mem->opts.auto_compact_dead > 0u &&
+                        (mem->dead_ops_since_compact + 1u) >= mem->opts.auto_compact_dead));
+
+    /* For non-compacting erase, persist Q4_OP_ERASE BEFORE mutating RAM so I/O error
+     * leaves in-memory state and journal strictly consistent. */
+    if (write_journal && mem->journal_fd >= 0 && !do_compact) {
+        int rc = q4_journal_append_record_locked(mem, Q4_OP_ERASE, id,
+                                                 next_rev, next_sec,
+                                                 NULL, 0u, NULL, 0u, NULL, 0u);
+        if (rc != Q4_NOTES_OK) {
+            return rc;
+        }
     }
 
     q4_note_slot_t *s = &mem->slots[slot_idx];
@@ -2008,36 +2192,21 @@ static int q4_apply_erase_internal(q4_notes_mem_t *mem,
 
     mem->live_notes--;
     mem->total_doc_len -= (uint64_t)doclen;
-    uint32_t next_rev = q4_next_rev(mem->rev_seq, explicit_rev);
-    uint32_t next_sec = (explicit_sec != 0u) ? explicit_sec : q4_now_sec();
     if (next_rev > mem->rev_seq) {
         mem->rev_seq = next_rev;
     }
     mem->dead_ops_since_compact++;
 
-    /* 4. Persist ERASE or perform immediate atomic scrubbing compaction */
-    if (write_journal && mem->journal_fd >= 0) {
-        bool do_compact = mem->opts.compact_on_erase ||
-                          (mem->opts.auto_compact_dead > 0u &&
-                           mem->dead_ops_since_compact >= mem->opts.auto_compact_dead);
-        if (do_compact) {
-            int rc = q4_compact_text_arena(mem);
-            if (rc != Q4_NOTES_OK) {
-                return rc;
-            }
-            return q4_compact_journal_locked(mem);
-        }
-        size_t written = 0u;
-        int rc = q4_journal_write_record_fd(mem->journal_fd, Q4_OP_ERASE, id,
-                                            next_rev, next_sec,
-                                            NULL, 0u, NULL, 0u, NULL, 0u,
-                                            &written);
+    /* 4. Immediate atomic scrubbing compaction (ignore arena-compact OOM so journal
+     *    compaction still runs; fall back to Q4_OP_ERASE if rename/compaction fails). */
+    if (do_compact) {
+        (void)q4_compact_text_arena(mem);
+        int rc = q4_compact_journal_locked(mem);
         if (rc != Q4_NOTES_OK) {
-            return rc;
-        }
-        mem->journal_size += (uint64_t)written;
-        if (mem->opts.sync_on_write && fsync(mem->journal_fd) != 0) {
-            return Q4_NOTES_ERR_IO;
+            int fb_rc = q4_journal_append_record_locked(mem, Q4_OP_ERASE, id,
+                                                        next_rev, next_sec,
+                                                        NULL, 0u, NULL, 0u, NULL, 0u);
+            return (fb_rc == Q4_NOTES_OK) ? rc : fb_rc;
         }
     }
     return Q4_NOTES_OK;
@@ -2089,17 +2258,20 @@ static int q4_replay_internal(q4_notes_mem_t *mem,
         return Q4_NOTES_ERR_CORRUPT;
     }
 
-    size_t off = Q4_FILE_HDR_BYTES;
-    *out_valid_end = off;
+    /* Pass 1: fail-closed read-only validation of all framing, bounds, and CRC32
+     * before mutating mem state. */
+    size_t scan = Q4_FILE_HDR_BYTES;
+    size_t valid_end = scan;
+    uint32_t trimmed = 0u;
 
-    while (off < len) {
-        size_t rem = len - off;
-        const uint8_t *rec = data + off;
+    while (scan < len) {
+        size_t rem = len - scan;
+        const uint8_t *rec = data + scan;
 
         if (rem < Q4_REC_MIN_BYTES) {
             if (allow_torn_tail && q4_is_torn_magic_prefix(rec, rem)) {
-                *out_trimmed = 1u;
-                return Q4_NOTES_OK;
+                trimmed = 1u;
+                break;
             }
             return Q4_NOTES_ERR_CORRUPT;
         }
@@ -2115,7 +2287,6 @@ static int q4_replay_internal(q4_notes_mem_t *mem,
         uint16_t tlen = q4_rd16_le(rec + 10);
         uint64_t id = q4_rd64_le(rec + 12);
         uint32_t rev_seq = q4_rd32_le(rec + 20);
-        uint32_t updated_sec = q4_rd32_le(rec + 24);
 
         if ((op != Q4_OP_PUT && op != Q4_OP_EDIT && op != Q4_OP_ERASE) ||
             rflags != 0u || id == 0u || id == UINT64_MAX || rev_seq == 0u) {
@@ -2131,8 +2302,8 @@ static int q4_replay_internal(q4_notes_mem_t *mem,
         size_t total_rec = Q4_REC_HDR_BYTES + payload + Q4_REC_CRC_BYTES;
         if (total_rec > rem) {
             if (allow_torn_tail) {
-                *out_trimmed = 1u;
-                return Q4_NOTES_OK;
+                trimmed = 1u;
+                break;
             }
             return Q4_NOTES_ERR_CORRUPT;
         }
@@ -2141,11 +2312,31 @@ static int q4_replay_internal(q4_notes_mem_t *mem,
         uint32_t calc_crc = q4_crc32_ieee(rec, Q4_REC_HDR_BYTES + payload);
         if (stored_crc != calc_crc) {
             if (allow_torn_tail && total_rec == rem) {
-                *out_trimmed = 1u;
-                return Q4_NOTES_OK;
+                trimmed = 1u;
+                break;
             }
             return Q4_NOTES_ERR_CORRUPT;
         }
+
+        scan += total_rec;
+        valid_end = scan;
+    }
+
+    /* Pass 2: apply validated prefix [Q4_FILE_HDR_BYTES, valid_end) */
+    size_t off = Q4_FILE_HDR_BYTES;
+    *out_valid_end = off;
+
+    while (off < valid_end) {
+        const uint8_t *rec = data + off;
+        uint8_t op = rec[4];
+        uint16_t slen = q4_rd16_le(rec + 6);
+        uint16_t blen = q4_rd16_le(rec + 8);
+        uint16_t tlen = q4_rd16_le(rec + 10);
+        uint64_t id = q4_rd64_le(rec + 12);
+        uint32_t rev_seq = q4_rd32_le(rec + 20);
+        uint32_t updated_sec = q4_rd32_le(rec + 24);
+        size_t payload = (size_t)slen + (size_t)blen + (size_t)tlen;
+        size_t total_rec = Q4_REC_HDR_BYTES + payload + Q4_REC_CRC_BYTES;
 
         const char *subj = (const char *)(rec + Q4_REC_HDR_BYTES);
         const char *body = subj + slen;
@@ -2176,6 +2367,7 @@ static int q4_replay_internal(q4_notes_mem_t *mem,
         off += total_rec;
         *out_valid_end = off;
     }
+    *out_trimmed = trimmed;
     return Q4_NOTES_OK;
 }
 
@@ -2288,7 +2480,9 @@ int q4_notes_open_ex(const char *journal_path,
         }
         memcpy(mem->journal_path, journal_path, plen + 1u);
 
-        int fd = open(journal_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
+        int fd = open(journal_path,
+                      O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                      (mode_t)0600);
         if (fd < 0) {
             q4_notes_close(mem);
             return Q4_NOTES_ERR_IO;
@@ -2299,6 +2493,11 @@ int q4_notes_open_ex(const char *journal_path,
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
             q4_notes_close(mem);
             return Q4_NOTES_ERR_INVAL;
+        }
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+            q4_notes_close(mem);
+            return Q4_NOTES_ERR_IO;
         }
         (void)fchmod(fd, (mode_t)0600);
 
@@ -2814,11 +3013,10 @@ static int q4_cmp_cand_desc(const void *a, const void *b) {
 static int q4_cmp_hit_desc(const void *a, const void *b) {
     const q4_notes_hit_t *ha = (const q4_notes_hit_t *)a;
     const q4_notes_hit_t *hb = (const q4_notes_hit_t *)b;
-    double diff = ha->score - hb->score;
-    if (diff > 1e-9) {
+    if (ha->score > hb->score) {
         return -1;
     }
-    if (diff < -1e-9) {
+    if (ha->score < hb->score) {
         return 1;
     }
     /* Recency tie-break (most recent rev_seq first) */

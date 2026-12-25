@@ -138,9 +138,14 @@ ENGRAM_FILE=""
 DFLASH2_FILE=""
 DFLY2_FILE=""
 LMHEAD_W2_FILE=""
+LMHEAD_W2_ORPHAN=""
 VISION_FILE=""
 PROFILE_FILE=""
 TOK_FILE=""
+
+q4sc_sidecar_ready() {
+    [ -f "$1" ] && [ -r "$1" ] && [ -f "$1.json" ] && [ -s "$1.json" ] && [ -r "$1.json" ]
+}
 
 detect_assets() {
     MODEL_FILE=""
@@ -148,6 +153,7 @@ detect_assets() {
     DFLASH2_FILE=""
     DFLY2_FILE=""
     LMHEAD_W2_FILE=""
+    LMHEAD_W2_ORPHAN=""
     VISION_FILE=""
     PROFILE_FILE=""
     TOK_FILE=""
@@ -177,14 +183,30 @@ detect_assets() {
         ENGRAM_FILE="${MODEL_DIR}/engram_bf16.q4e"
     fi
 
-    # 3. C2A 2-bit FWHT-128 LM-head sidecar (--lm-head-w2): V6-B -> V5-A -> lm_head_2bit*.q4sc
-    if [ -f "${MODEL_DIR}/lm_head_2bit_fwht128_v6b.q4sc" ]; then
-        LMHEAD_W2_FILE="${MODEL_DIR}/lm_head_2bit_fwht128_v6b.q4sc"
-    elif [ -f "${MODEL_DIR}/lm_head_2bit_fwht128_v5a.q4sc" ]; then
-        LMHEAD_W2_FILE="${MODEL_DIR}/lm_head_2bit_fwht128_v5a.q4sc"
-    else
-        LMHEAD_W2_FILE="$(pick_first_glob "${MODEL_DIR}" "lm_head_2bit*.q4sc")"
-    fi
+    # 3. C2A 2-bit FWHT-128 LM-head sidecar (--lm-head-w2): trunk-matched & require companion .q4sc.json
+    _model_base=""
+    [ -n "${MODEL_FILE}" ] && _model_base="$(basename -- "${MODEL_FILE}")"
+    _w2_cands=""
+    case "${_model_base}" in
+        *V6B*|*v6b*|*V6-B*|*v6-b*)
+            _w2_cands="lm_head_2bit_fwht128_v6b.q4sc lm_head_2bit_fwht128.q4sc"
+            ;;
+        *V5A*|*v5a*|*V5-A*|*v5-a*)
+            _w2_cands="lm_head_2bit_fwht128_v5a.q4sc lm_head_2bit_fwht128.q4sc"
+            ;;
+        *)
+            _w2_cands="lm_head_2bit_fwht128.q4sc"
+            ;;
+    esac
+    for _wc in ${_w2_cands}; do
+        _wp="${MODEL_DIR}/${_wc}"
+        if q4sc_sidecar_ready "${_wp}"; then
+            LMHEAD_W2_FILE="${_wp}"
+            break
+        elif [ -f "${_wp}" ] && [ -z "${LMHEAD_W2_ORPHAN}" ]; then
+            LMHEAD_W2_ORPHAN="${_wp}"
+        fi
+    done
 
     # 4. DFlash2 drafter (--dflash2): V6-B W4Q8 -> V6-B FITQ -> OceanZ W4Q8 -> dflash2*.q4d
     if [ -f "${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d" ]; then
@@ -546,7 +568,13 @@ cmd_doctor() {
         OK=0
     fi
     echo "  [INFO] Engram (.q4e2/.q4e) : ${ENGRAM_FILE:-not found}"
-    echo "  [INFO] LM-Head W2 (.q4sc)  : ${LMHEAD_W2_FILE:-not found}"
+    if [ -n "${LMHEAD_W2_FILE}" ]; then
+        echo "  [OK]   LM-Head W2 (.q4sc)  : ${LMHEAD_W2_FILE}"
+    elif [ -n "${LMHEAD_W2_ORPHAN}" ]; then
+        echo "  [WARN] LM-Head W2 (.q4sc)  : skipped orphan ${LMHEAD_W2_ORPHAN} (missing non-empty .q4sc.json)"
+    else
+        echo "  [INFO] LM-Head W2 (.q4sc)  : not found"
+    fi
     echo "  [INFO] DFlash2 (.q4d)      : ${DFLASH2_FILE:-not found}"
     echo "  [INFO] DFly2 (.q4d)        : ${DFLY2_FILE:-not found}"
     echo "  [INFO] Vision (.q4v)       : ${VISION_FILE:-not found}"

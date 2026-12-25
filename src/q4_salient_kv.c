@@ -603,8 +603,8 @@ void q4_skv_noise_cfg_default(q4_skv_noise_cfg_t *cfg) {
 
 size_t q4_skv_noise_mask_bytes(size_t len, uint32_t chunk_bytes) {
     if (len == 0u || chunk_bytes == 0u) return 0u;
-    size_t n_chunks = (len + (size_t)chunk_bytes - 1u) / (size_t)chunk_bytes;
-    return (n_chunks + 7u) / 8u;
+    size_t n_chunks = (len - 1u) / (size_t)chunk_bytes + 1u;
+    return (n_chunks - 1u) / 8u + 1u;
 }
 
 /* Pure-C11 fast hash-table LZ77 compressibility estimator (0 heap allocs!).
@@ -1244,8 +1244,8 @@ int q4_skv_noise_gate_scan(const uint8_t *data,
                 } else {
                     size_t l1 = (i > inner) ? (i - inner) : 0u;
                     size_t l0 = (i > outer) ? (i - outer) : 0u;
-                    size_t r0 = (i + inner < len) ? (i + inner) : len;
-                    size_t r1 = (i + outer < len) ? (i + outer) : len;
+                    size_t r0 = (len - i > inner) ? (i + inner) : len;
+                    size_t r1 = (len - i > outer) ? (i + outer) : len;
                     size_t llen = l1 - l0;
                     size_t rlen = r1 - r0;
                     double ambient = 0.0;
@@ -1329,16 +1329,17 @@ int q4_skv_noise_gate_compact(const uint8_t *data,
     if (len > 0u && !data) return -1;
     if (len == 0u) return 0;
 
-    const uint32_t num_chunks = (uint32_t)((len + (size_t)chunk_bytes - 1u) / (size_t)chunk_bytes);
+    size_t n_chunks_sz = (len - 1u) / (size_t)chunk_bytes + 1u;
+    if (n_chunks_sz > (size_t)UINT32_MAX) return -1;
+    const uint32_t num_chunks = (uint32_t)n_chunks_sz;
     size_t wpos = 0u;
     for (uint32_t c = 0u; c < num_chunks; ++c) {
         if (q4_skv_chunk_is_shed(shed_mask, c)) continue;
         size_t cs = (size_t)c * (size_t)chunk_bytes;
-        size_t ce = cs + (size_t)chunk_bytes;
-        if (ce > len) ce = len;
-        size_t clen = ce - cs;
+        size_t rem = len - cs;
+        size_t clen = (rem < (size_t)chunk_bytes) ? rem : (size_t)chunk_bytes;
         if (out_buf) {
-            if (wpos + clen > out_cap) return -1;
+            if (wpos > out_cap || clen > out_cap - wpos) return -1;
             memcpy(out_buf + wpos, data + cs, clen);
         }
         wpos += clen;
@@ -1624,9 +1625,10 @@ static void skv_robust_baseline(const float *vals,
         sum_sq += (double)d * (double)d;
     }
     qsort(devs, ns, sizeof(float), skv_cmp_f32);
-    float mad_scale = devs[ns / 2u] * 1.4826f;
-    float rms_scale = (float)sqrt(sum_sq / (double)ns);
-    float scale = (mad_scale > 1e-3f) ? mad_scale : ((rms_scale > 1e-3f) ? rms_scale : 0.25f);
+    double mad_scale_d = (double)devs[ns / 2u] * 1.4826;
+    double rms_scale_d = sqrt(sum_sq / (double)ns);
+    double scale_d = (mad_scale_d > 1e-3) ? mad_scale_d : ((rms_scale_d > 1e-3) ? rms_scale_d : 0.25);
+    float scale = (!isfinite(scale_d) || scale_d > 1e30) ? 1e30f : (float)scale_d;
 
     *out_med = med;
     *out_scale = scale;
@@ -1686,10 +1688,37 @@ static bool skv_validate_config(const q4_skv_config_t *cfg) {
     if (cfg->max_span_toks == 0u || cfg->max_span_toks > cfg->max_salient_tokens) return false;
     if (cfg->max_merge_toks < cfg->max_span_toks) return false;
     if (cfg->min_symbol_bytes < 1u || cfg->min_symbol_bytes > 32u) return false;
-    if (!isfinite(cfg->gdn_weight) || cfg->gdn_weight < 0.0f) return false;
-    if (!isfinite(cfg->qsa_weight) || cfg->qsa_weight < 0.0f) return false;
-    if (!isfinite(cfg->entropy_weight) || cfg->entropy_weight < 0.0f) return false;
+    if (!isfinite(cfg->gdn_weight) || cfg->gdn_weight < 0.0f || cfg->gdn_weight > 1e6f) return false;
+    if (!isfinite(cfg->qsa_weight) || cfg->qsa_weight < 0.0f || cfg->qsa_weight > 1e6f) return false;
+    if (!isfinite(cfg->entropy_weight) || cfg->entropy_weight < 0.0f || cfg->entropy_weight > 1e6f) return false;
+    if (cfg->noise_cfg.chunk_bytes < Q4_SKV_NOISE_CHUNK_MIN ||
+        cfg->noise_cfg.chunk_bytes > Q4_SKV_NOISE_CHUNK_MAX) {
+        return false;
+    }
+    if (cfg->auto_noise_gate) {
+        if (cfg->noise_cfg.window_bytes < 32u || cfg->noise_cfg.window_bytes > 4096u) return false;
+        if (!isfinite(cfg->noise_cfg.entropy_thresh_bpb) ||
+            cfg->noise_cfg.entropy_thresh_bpb < 1.0f ||
+            cfg->noise_cfg.entropy_thresh_bpb > 8.0f) {
+            return false;
+        }
+        if (cfg->noise_cfg.flank_inner_bytes > cfg->noise_cfg.flank_outer_bytes) return false;
+    }
     return true;
+}
+
+static inline void skv_clamp_sink_recent(uint32_t sink_cfg,
+                                         uint32_t recent_cfg,
+                                         uint32_t budget,
+                                         uint32_t *out_sink,
+                                         uint32_t *out_recent) {
+    if ((uint64_t)sink_cfg + (uint64_t)recent_cfg > (uint64_t)budget) {
+        *out_sink   = budget / 4u;
+        *out_recent = budget / 2u;
+    } else {
+        *out_sink   = sink_cfg;
+        *out_recent = recent_cfg;
+    }
 }
 
 void q4_skv_budget_cfg_qwen4_default(q4_skv_budget_cfg_t *cfg, uint32_t context_len_toks) {
@@ -1955,7 +1984,8 @@ static int skv_select_spans_core(const char *text,
         }
         for (uint32_t t = 0u; t < n_tokens; ++t) {
             if (tokens[t].byte_start > tokens[t].byte_end ||
-                (size_t)tokens[t].byte_end > text_len) {
+                (size_t)tokens[t].byte_end > text_len ||
+                (t > 0u && tokens[t].byte_start < tokens[t - 1u].byte_end)) {
                 free(own_mask);
                 return -1;
             }
@@ -1993,8 +2023,9 @@ static int skv_select_spans_core(const char *text,
     /* Step 3: Noise tagging & frequency sketch build */
     uint32_t non_noise_toks = 0u;
     for (uint32_t t = 0u; t < n_tokens; ++t) {
-        if (shed_mask) {
+        if (shed_mask && text_len > 0u) {
             uint32_t mid_b = tokens[t].byte_start + (tokens[t].byte_end - tokens[t].byte_start) / 2u;
+            if ((size_t)mid_b >= text_len) mid_b = (uint32_t)(text_len - 1u);
             uint32_t cidx = mid_b / noise_chunk;
             if (q4_skv_chunk_is_shed(shed_mask, cidx)) {
                 is_noise[t] = 1u;
@@ -2095,6 +2126,7 @@ static int skv_select_spans_core(const char *text,
             }
         }
 
+        if (!isfinite(sc) || sc > 1e6f) sc = 1e6f;
         tok_score[t] = sc;
         is_anchor[t] = anchor ? 1u : 0u;
     }
@@ -2166,12 +2198,10 @@ static int skv_select_spans_core(const char *text,
             }
         }
 
-        uint32_t want_sink = cfg->sink_tokens;
-        uint32_t want_recent = cfg->recent_tokens;
-        if (want_sink + want_recent > budget) {
-            want_sink = budget / 4u;
-            want_recent = budget / 2u;
-        }
+        uint32_t want_sink = 0u;
+        uint32_t want_recent = 0u;
+        skv_clamp_sink_recent(cfg->sink_tokens, cfg->recent_tokens, budget,
+                              &want_sink, &want_recent);
 
         /* Collect up to want_sink contiguous non-noise prefix tokens (never swallow noise holes) */
         uint32_t got_sink = 0u;
@@ -2239,6 +2269,7 @@ static int skv_select_spans_core(const char *text,
         float macro_int = (float)(pref_score[ma1] - pref_score[ma0]);
         float micro_int = (float)(pref_score[mi1] - pref_score[mi0]);
         float peak = macro_int + 1.5f * micro_int + 2.0f * tok_score[t];
+        if (!isfinite(peak) || peak > 1e30f) peak = 1e30f;
         float gval = (signals && signals->gdn_delta_l2) ? skv_sanitize_nonneg_f32(signals->gdn_delta_l2[t]) : 0.0f;
 
         /* Lightweight local-peak check within +/- stride_peak */
@@ -2671,9 +2702,11 @@ static void skv_rebuild_bloom_exact(skv_engine_full_t *ef) {
     q4_skv_bloom_t fresh;
     q4_skv_bloom_init(&fresh);
     for (uint32_t i = 0u; i < eng->spill_dir_count; ++i) {
-        if (ef->spill_keys[i].len > 0u) {
+        uint8_t klen = ef->spill_keys[i].len;
+        if (klen > Q4_SKV_MAX_SYMBOL_NORM_LEN) klen = Q4_SKV_MAX_SYMBOL_NORM_LEN;
+        if (klen > 0u) {
             q4_skv_bloom_insert_raw(&fresh, (const uint8_t *)ef->spill_keys[i].norm,
-                                    (size_t)ef->spill_keys[i].len);
+                                    (size_t)klen);
         }
     }
     if (eng->spill_dir_overflowed) {
@@ -2770,18 +2803,21 @@ static int skv_build_blocks_for_range(const char *buf,
     return 0;
 }
 
-/* Populate spill_keys matching spill_dir entries from text + tokens (no fixed 64-tok cap). */
-static void skv_populate_spill_keys_for_selection(const char *text,
+/* Populate spill_keys matching spill_dir entries from text + tokens (no fixed 64-tok cap).
+ * Returns false on transient allocation failure so callers can fail-closed (set overflow flag). */
+static bool skv_populate_spill_keys_for_selection(const char *text,
                                                   size_t text_len,
                                                   const q4_skv_selection_t *sel,
                                                   uint32_t min_sym_bytes,
                                                   skv_spill_key_t *out_keys) {
+    if (sel->spill_dir_count > 0u) {
+        memset(out_keys, 0, (size_t)sel->spill_dir_count * sizeof(skv_spill_key_t));
+    }
+    bool ok = true;
     q4_skv_token_span_t *ptoks = NULL;
     uint32_t ptoks_cap = 0u;
 
     for (uint32_t i = 0u; i < sel->spill_dir_count; ++i) {
-        out_keys[i].len = 0u;
-        out_keys[i].norm[0] = '\0';
         uint32_t bs = sel->spill_dir[i].byte_start;
         uint32_t be = sel->spill_dir[i].byte_end;
         if (bs >= be || (size_t)be > text_len) continue;
@@ -2793,7 +2829,10 @@ static void skv_populate_spill_keys_for_selection(const char *text,
         if (ntok > ptoks_cap) {
             q4_skv_token_span_t *nb = (q4_skv_token_span_t *)realloc(
                 ptoks, (size_t)ntok * sizeof(q4_skv_token_span_t));
-            if (!nb) break;
+            if (!nb) {
+                ok = false;
+                break;
+            }
             ptoks = nb;
             ptoks_cap = ntok;
         }
@@ -2816,6 +2855,7 @@ static void skv_populate_spill_keys_for_selection(const char *text,
         }
     }
     free(ptoks);
+    return ok;
 }
 
 q4_skv_engine_t *q4_skv_engine_create(const q4_skv_config_t *cfg_in) {
@@ -2873,45 +2913,22 @@ void q4_skv_engine_reset(q4_skv_engine_t *eng) {
     pthread_rwlock_unlock(&eng->rwlock);
 }
 
-int q4_skv_ingest(q4_skv_engine_t *eng,
-                  const char *text,
-                  size_t text_len,
-                  const q4_skv_signals_t *signals) {
-    if (!eng) return -1;
-    if (text_len > (size_t)Q4_SKV_MAX_DOC_BYTES) return -1;
-    if (text_len > 0u && !text) return -1;
-
+/* Caller MUST hold eng->rwlock exclusively. Runs all fallible work before mutating eng. */
+static int skv_ingest_locked(q4_skv_engine_t *eng,
+                             const char *text,
+                             size_t text_len,
+                             const q4_skv_signals_t *signals) {
     skv_engine_full_t *ef = (skv_engine_full_t *)eng;
     q4_skv_selection_t *sel = (q4_skv_selection_t *)calloc(1u, sizeof(q4_skv_selection_t));
     if (!sel) return -1;
 
-    pthread_rwlock_wrlock(&eng->rwlock);
-
-    /* Ensure backing document capacity */
-    if (text_len + 1u > eng->doc_cap) {
-        size_t new_cap = (text_len + 1u) < 4096u ? 4096u : (text_len + 1u + (text_len / 4u));
-        if (new_cap > (size_t)Q4_SKV_MAX_DOC_BYTES + 1u) {
-            new_cap = (size_t)Q4_SKV_MAX_DOC_BYTES + 1u;
-        }
-        char *nb = (char *)realloc(eng->doc_buf, new_cap);
-        if (!nb) {
-            pthread_rwlock_unlock(&eng->rwlock);
-            free(sel);
-            return -1;
-        }
-        eng->doc_buf = nb;
-        eng->doc_cap = new_cap;
+    uint16_t *tmp_freq = (uint16_t *)calloc(SKV_FREQ_SKETCH_SIZE, sizeof(uint16_t));
+    if (!tmp_freq) {
+        free(sel);
+        return -1;
     }
 
-    if (text_len > 0u) {
-        memcpy(eng->doc_buf, text, text_len);
-    }
-    if (eng->doc_buf) {
-        eng->doc_buf[text_len] = '\0';
-    }
-    eng->doc_len = text_len;
-
-    /* Run noise mask once for both selection and block index */
+    /* Run noise mask once for both selection and block index on caller text */
     uint8_t *noise_mask = NULL;
     q4_skv_signals_t eff_sig;
     memset(&eff_sig, 0, sizeof(eff_sig));
@@ -2921,14 +2938,14 @@ int q4_skv_ingest(q4_skv_engine_t *eng,
         size_t mbytes = q4_skv_noise_mask_bytes(text_len, eng->cfg.noise_cfg.chunk_bytes);
         noise_mask = (uint8_t *)calloc(mbytes ? mbytes : 1u, 1u);
         if (!noise_mask) {
-            pthread_rwlock_unlock(&eng->rwlock);
+            free(tmp_freq);
             free(sel);
             return -1;
         }
-        if (q4_skv_noise_gate_scan((const uint8_t *)eng->doc_buf, text_len, &eng->cfg.noise_cfg,
+        if (q4_skv_noise_gate_scan((const uint8_t *)text, text_len, &eng->cfg.noise_cfg,
                                    noise_mask, mbytes, &sel->noise_stats) != 0) {
             free(noise_mask);
-            pthread_rwlock_unlock(&eng->rwlock);
+            free(tmp_freq);
             free(sel);
             return -1;
         }
@@ -2937,13 +2954,13 @@ int q4_skv_ingest(q4_skv_engine_t *eng,
     }
 
     q4_skv_noise_stats_t saved_nstats = sel->noise_stats;
-    int rc = skv_select_spans_core(eng->doc_buf, text_len, NULL, 0u,
+    int rc = skv_select_spans_core(text, text_len, NULL, 0u,
                                    (signals || noise_mask) ? &eff_sig : NULL,
                                    &eng->cfg, NULL, 0u, true,
-                                   eng->freq_sketch, sel);
+                                   tmp_freq, sel);
     if (rc != 0) {
         free(noise_mask);
-        pthread_rwlock_unlock(&eng->rwlock);
+        free(tmp_freq);
         free(sel);
         return -1;
     }
@@ -2955,15 +2972,43 @@ int q4_skv_ingest(q4_skv_engine_t *eng,
     skv_block_entry_t *new_blks = NULL;
     uint32_t new_n_blks = 0u;
     uint32_t blk_toks = 0u;
-    if (skv_build_blocks_for_range(eng->doc_buf, 0u, text_len, 0u,
+    if (skv_build_blocks_for_range(text, 0u, text_len, 0u,
                                    eff_sig.noise_shed_mask,
                                    eff_sig.noise_chunk_bytes ? eff_sig.noise_chunk_bytes : eng->cfg.noise_cfg.chunk_bytes,
                                    &new_blks, &new_n_blks, &blk_toks) != 0) {
         free(noise_mask);
-        pthread_rwlock_unlock(&eng->rwlock);
+        free(tmp_freq);
         free(sel);
         return -1;
     }
+
+    /* Ensure backing document capacity BEFORE committing any mutated fields */
+    if (!eng->doc_buf || text_len + 1u > eng->doc_cap) {
+        size_t new_cap = (text_len + 1u) < 4096u ? 4096u : (text_len + 1u + (text_len / 4u));
+        if (new_cap > (size_t)Q4_SKV_MAX_DOC_BYTES + 1u) {
+            new_cap = (size_t)Q4_SKV_MAX_DOC_BYTES + 1u;
+        }
+        char *nb = (char *)realloc(eng->doc_buf, new_cap);
+        if (!nb) {
+            free(new_blks);
+            free(noise_mask);
+            free(tmp_freq);
+            free(sel);
+            return -1;
+        }
+        eng->doc_buf = nb;
+        eng->doc_cap = new_cap;
+    }
+
+    /* Infallible atomic commit */
+    if (text_len > 0u && eng->doc_buf && text) {
+        memcpy(eng->doc_buf, text, text_len);
+    }
+    if (eng->doc_buf) {
+        eng->doc_buf[text_len] = '\0';
+    }
+    eng->doc_len = text_len;
+    memcpy(eng->freq_sketch, tmp_freq, SKV_FREQ_SKETCH_SIZE * sizeof(uint16_t));
 
     free(eng->blocks);
     eng->blocks = new_blks;
@@ -2981,23 +3026,40 @@ int q4_skv_ingest(q4_skv_engine_t *eng,
     memcpy(eng->spill_dir, sel->spill_dir, (size_t)sel->spill_dir_count * sizeof(q4_skv_spill_entry_t));
     eng->noise_shed_ratio     = sel->noise_stats.shed_ratio;
 
-    skv_populate_spill_keys_for_selection(eng->doc_buf, text_len, sel,
-                                          eng->cfg.min_symbol_bytes, ef->spill_keys);
+    memset(ef->spill_keys, 0, sizeof(ef->spill_keys));
+    if (!skv_populate_spill_keys_for_selection(eng->doc_buf, text_len, sel,
+                                               eng->cfg.min_symbol_bytes, ef->spill_keys)) {
+        eng->spill_dir_overflowed = true;
+    }
     skv_rebuild_active_symbol_set(eng);
     eng->ingests++;
 
     free(noise_mask);
-    pthread_rwlock_unlock(&eng->rwlock);
+    free(tmp_freq);
     free(sel);
     return 0;
 }
 
-/* Adjust global 8 KiB frequency sketch for a byte window (+1 or -1) in O(delta). */
-static void skv_update_freq_sketch_slice(q4_skv_engine_t *eng,
-                                         const char *slice,
-                                         size_t slen,
-                                         int delta) {
-    if (!slice || slen == 0u) return;
+int q4_skv_ingest(q4_skv_engine_t *eng,
+                  const char *text,
+                  size_t text_len,
+                  const q4_skv_signals_t *signals) {
+    if (!eng) return -1;
+    if (text_len > (size_t)Q4_SKV_MAX_DOC_BYTES) return -1;
+    if (text_len > 0u && !text) return -1;
+
+    pthread_rwlock_wrlock(&eng->rwlock);
+    int rc = skv_ingest_locked(eng, text, text_len, signals);
+    pthread_rwlock_unlock(&eng->rwlock);
+    return rc;
+}
+
+/* Adjust an 8 KiB frequency sketch for a byte window (+1 or -1) in O(delta). */
+static void skv_update_freq_sketch_buf(uint16_t freq_sketch[SKV_FREQ_SKETCH_SIZE],
+                                       const char *slice,
+                                       size_t slen,
+                                       int delta) {
+    if (!freq_sketch || !slice || slen == 0u) return;
     uint32_t ntok = 0u;
     if (q4_skv_tokenize_utf8(slice, slen, NULL, 0u, &ntok) != 0 || ntok == 0u) return;
     q4_skv_token_span_t *toks = (q4_skv_token_span_t *)malloc((size_t)ntok * sizeof(q4_skv_token_span_t));
@@ -3013,9 +3075,9 @@ static void skv_update_freq_sketch_slice(q4_skv_engine_t *eng,
             uint64_t h = q4_skv_siphash24((const uint8_t *)norm, nlen, SKV_SIP_DIR_K0, SKV_SIP_DIR_K1);
             uint32_t bkt = (uint32_t)(h & SKV_FREQ_SKETCH_MASK);
             if (delta > 0) {
-                if (eng->freq_sketch[bkt] < UINT16_MAX) eng->freq_sketch[bkt]++;
+                if (freq_sketch[bkt] < UINT16_MAX) freq_sketch[bkt]++;
             } else if (delta < 0) {
-                if (eng->freq_sketch[bkt] > 0u) eng->freq_sketch[bkt]--;
+                if (freq_sketch[bkt] > 0u) freq_sketch[bkt]--;
             }
         }
     }
@@ -3089,8 +3151,10 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         return 0;
     }
 
-    /* If document was empty or tiny (<= 4 KiB), full ingest is already < 0.2 ms */
+    /* If document was empty or tiny (<= 4 KiB), full ingest is already < 0.2 ms.
+     * Hold eng->rwlock continuously to avoid TOCTOU lost updates and torn out_res. */
     if (eng->doc_len == 0u || eng->num_blocks == 0u || new_doc_len <= 4096u) {
+        const uint32_t old_doc_tokens = eng->doc_tokens;
         char *tmp_doc = (char *)malloc(new_doc_len + 1u);
         if (!tmp_doc) {
             pthread_rwlock_unlock(&eng->rwlock);
@@ -3102,20 +3166,21 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
             memcpy(tmp_doc + edit_start + new_len, eng->doc_buf + old_end, eng->doc_len - old_end);
         }
         tmp_doc[new_doc_len] = '\0';
-        pthread_rwlock_unlock(&eng->rwlock);
 
-        int rc = q4_skv_ingest(eng, tmp_doc, new_doc_len, NULL);
+        int rc = skv_ingest_locked(eng, tmp_doc, new_doc_len, NULL);
         free(tmp_doc);
-        if (rc != 0) return -1;
+        if (rc != 0) {
+            pthread_rwlock_unlock(&eng->rwlock);
+            return -1;
+        }
 
-        pthread_rwlock_wrlock(&eng->rwlock);
         eng->diffs_applied++;
         if (out_res) {
             out_res->dirty_byte_start       = (uint32_t)edit_start;
             out_res->dirty_byte_end_old     = (uint32_t)old_end;
             out_res->dirty_byte_end_new     = (uint32_t)(edit_start + new_len);
             out_res->dirty_tok_start        = 0u;
-            out_res->dirty_tok_end_old      = eng->doc_tokens;
+            out_res->dirty_tok_end_old      = old_doc_tokens;
             out_res->dirty_tok_end_new      = eng->doc_tokens;
             out_res->prefix_reusable_tokens = 0u;
             out_res->total_tokens_after     = eng->doc_tokens;
@@ -3131,8 +3196,7 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
     /* Step 1: Locate dirty block window [b_lo .. b_hi) with flanking overlap */
     const size_t flank = (size_t)eng->cfg.diff_flank_bytes;
     size_t req_win_start = (edit_start > flank) ? (edit_start - flank) : 0u;
-    size_t req_win_end_old = old_end + flank;
-    if (req_win_end_old > eng->doc_len) req_win_end_old = eng->doc_len;
+    size_t req_win_end_old = (eng->doc_len - old_end > flank) ? (old_end + flank) : eng->doc_len;
 
     uint32_t b_lo = skv_find_block_for_byte(eng->blocks, eng->num_blocks, req_win_start);
     if (b_lo >= eng->num_blocks) b_lo = eng->num_blocks - 1u;
@@ -3140,33 +3204,69 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
     if (b_hi < eng->num_blocks) b_hi++;
     if (b_hi <= b_lo) b_hi = (b_lo + 1u <= eng->num_blocks) ? (b_lo + 1u) : eng->num_blocks;
 
-    /* Expand [b_lo, b_hi) slightly if any existing span straddles its boundary */
-    for (uint32_t s = 0u; s < eng->num_spans; ++s) {
-        size_t w0 = (size_t)eng->blocks[b_lo].byte_start;
-        size_t w1 = (size_t)eng->blocks[b_hi - 1u].byte_start +
-                    (size_t)eng->blocks[b_hi - 1u].byte_len;
-        if ((size_t)eng->spans[s].byte_start < w0 && (size_t)eng->spans[s].byte_end > w0) {
-            uint32_t nb = skv_find_block_for_byte(eng->blocks, eng->num_blocks,
-                                                  (size_t)eng->spans[s].byte_start);
-            if (nb < b_lo) b_lo = nb;
-        }
-        if ((size_t)eng->spans[s].byte_start < w1 && (size_t)eng->spans[s].byte_end > w1) {
-            uint32_t nb = skv_find_block_for_byte(eng->blocks, eng->num_blocks,
-                                                  (size_t)eng->spans[s].byte_end);
-            if (nb < eng->num_blocks) nb++;
-            if (nb > b_hi) b_hi = nb;
+    /* Expand [b_lo, b_hi) to fixed point so no earlier/later span straddles the boundary */
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (uint32_t s = 0u; s < eng->num_spans; ++s) {
+            size_t w0 = (size_t)eng->blocks[b_lo].byte_start;
+            size_t w1 = (size_t)eng->blocks[b_hi - 1u].byte_start +
+                        (size_t)eng->blocks[b_hi - 1u].byte_len;
+            if ((size_t)eng->spans[s].byte_start < w0 && (size_t)eng->spans[s].byte_end > w0) {
+                uint32_t nb = skv_find_block_for_byte(eng->blocks, eng->num_blocks,
+                                                      (size_t)eng->spans[s].byte_start);
+                if (nb < b_lo) {
+                    b_lo = nb;
+                    expanded = true;
+                }
+            }
+            if ((size_t)eng->spans[s].byte_start < w1 && (size_t)eng->spans[s].byte_end > w1) {
+                uint32_t nb = skv_find_block_for_byte(eng->blocks, eng->num_blocks,
+                                                      (size_t)eng->spans[s].byte_end);
+                if (nb < eng->num_blocks) nb++;
+                if (nb > b_hi) {
+                    b_hi = nb;
+                    expanded = true;
+                }
+            }
         }
     }
 
     const size_t win_start     = (size_t)eng->blocks[b_lo].byte_start;
     const size_t win_end_old   = (size_t)eng->blocks[b_hi - 1u].byte_start +
                                  (size_t)eng->blocks[b_hi - 1u].byte_len;
+    if (win_start > edit_start || old_end > win_end_old) {
+        pthread_rwlock_unlock(&eng->rwlock);
+        return -1;
+    }
     const uint32_t win_tok0    = eng->blocks[b_lo].tok_start;
     uint32_t old_win_toks      = 0u;
     for (uint32_t b = b_lo; b < b_hi; ++b) {
         old_win_toks += eng->blocks[b].tok_count;
     }
     const uint32_t win_tok1_old = win_tok0 + old_win_toks;
+    const int64_t byte_delta    = (int64_t)new_len - (int64_t)old_span_len;
+    const size_t win_end_new    = (size_t)((int64_t)win_end_old + byte_delta);
+    const size_t win_len_new    = win_end_new - win_start;
+
+    /* Stage ALL fallible allocations, scans, and selections BEFORE mutating eng state */
+    char *new_win_buf = (char *)malloc(win_len_new + 1u);
+    uint16_t *tmp_freq = (uint16_t *)malloc(SKV_FREQ_SKETCH_SIZE * sizeof(uint16_t));
+    if (!new_win_buf || !tmp_freq) {
+        free(new_win_buf);
+        free(tmp_freq);
+        pthread_rwlock_unlock(&eng->rwlock);
+        return -1;
+    }
+    {
+        size_t pre_len  = edit_start - win_start;
+        size_t post_len = win_end_old - old_end;
+        if (pre_len > 0u) memcpy(new_win_buf, eng->doc_buf + win_start, pre_len);
+        if (new_len > 0u) memcpy(new_win_buf + pre_len, new_bytes, new_len);
+        if (post_len > 0u) memcpy(new_win_buf + pre_len + new_len, eng->doc_buf + old_end, post_len);
+        new_win_buf[win_len_new] = '\0';
+    }
+    memcpy(tmp_freq, eng->freq_sketch, SKV_FREQ_SKETCH_SIZE * sizeof(uint16_t));
 
     /* Snapshot old dirty-window token boundaries BEFORE splicing so mid-token
      * and adjacent-insertion edits compute exact prefix_reusable_tokens (0 +1 over-count!). */
@@ -3177,6 +3277,8 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
                                  NULL, 0u, &old_wtok_cnt) == 0 && old_wtok_cnt > 0u) {
             old_wtoks = (q4_skv_token_span_t *)malloc((size_t)old_wtok_cnt * sizeof(q4_skv_token_span_t));
             if (!old_wtoks) {
+                free(tmp_freq);
+                free(new_win_buf);
                 pthread_rwlock_unlock(&eng->rwlock);
                 return -1;
             }
@@ -3187,56 +3289,22 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         }
     }
 
-    /* Remove old dirty-window symbol counts from frequency sketch */
-    skv_update_freq_sketch_slice(eng, eng->doc_buf + win_start, win_end_old - win_start, -1);
-
-    /* Step 2: Splice raw UTF-8 bytes into doc_buf */
-    if (new_doc_len + 1u > eng->doc_cap) {
-        size_t new_cap = new_doc_len + 1u + (new_doc_len / 4u);
-        if (new_cap > (size_t)Q4_SKV_MAX_DOC_BYTES + 1u) {
-            new_cap = (size_t)Q4_SKV_MAX_DOC_BYTES + 1u;
-        }
-        char *nb = (char *)realloc(eng->doc_buf, new_cap);
-        if (!nb) {
-            /* Restore sketch on OOM */
-            skv_update_freq_sketch_slice(eng, eng->doc_buf + win_start, win_end_old - win_start, +1);
-            free(old_wtoks);
-            pthread_rwlock_unlock(&eng->rwlock);
-            return -1;
-        }
-        eng->doc_buf = nb;
-        eng->doc_cap = new_cap;
-    }
-
-    const int64_t byte_delta = (int64_t)new_len - (int64_t)old_span_len;
-    if (old_end < eng->doc_len && byte_delta != 0) {
-        memmove(eng->doc_buf + edit_start + new_len,
-                eng->doc_buf + old_end,
-                eng->doc_len - old_end);
-    }
-    if (new_len > 0u) {
-        memcpy(eng->doc_buf + edit_start, new_bytes, new_len);
-    }
-    eng->doc_len = new_doc_len;
-    eng->doc_buf[new_doc_len] = '\0';
-
-    const size_t win_end_new = (size_t)((int64_t)win_end_old + byte_delta);
-    const size_t win_len_new = win_end_new - win_start;
-
-    /* Tokenize new dirty window and compute exact unchanged prefix_reusable_tokens */
+    /* Tokenize staged new dirty window and compute exact unchanged prefix_reusable_tokens */
     uint32_t new_wtok_cnt = 0u;
     q4_skv_token_span_t *new_wtoks = NULL;
     if (win_len_new > 0u) {
-        if (q4_skv_tokenize_utf8(eng->doc_buf + win_start, win_len_new,
+        if (q4_skv_tokenize_utf8(new_win_buf, win_len_new,
                                  NULL, 0u, &new_wtok_cnt) == 0 && new_wtok_cnt > 0u) {
             new_wtoks = (q4_skv_token_span_t *)malloc((size_t)new_wtok_cnt * sizeof(q4_skv_token_span_t));
             if (!new_wtoks) {
                 free(old_wtoks);
+                free(tmp_freq);
+                free(new_win_buf);
                 pthread_rwlock_unlock(&eng->rwlock);
                 return -1;
             }
             uint32_t got_new = 0u;
-            (void)q4_skv_tokenize_utf8(eng->doc_buf + win_start, win_len_new,
+            (void)q4_skv_tokenize_utf8(new_win_buf, win_len_new,
                                        new_wtoks, new_wtok_cnt, &got_new);
             new_wtok_cnt = got_new;
         }
@@ -3258,10 +3326,11 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
     const uint32_t exact_dirty_tok_start = win_tok0 + pre_edit_toks;
     free(old_wtoks);
 
-    /* Update frequency sketch with new dirty window */
-    skv_update_freq_sketch_slice(eng, eng->doc_buf + win_start, win_len_new, +1);
+    /* Update staged frequency sketch for old (-) and new (+) dirty window */
+    skv_update_freq_sketch_buf(tmp_freq, eng->doc_buf + win_start, win_end_old - win_start, -1);
+    skv_update_freq_sketch_buf(tmp_freq, new_win_buf, win_len_new, +1);
 
-    /* Step 3: O(delta) Noise Gate scan on dirty window ONLY */
+    /* Step 3: O(delta) Noise Gate scan on staged dirty window ONLY */
     uint8_t *win_mask = NULL;
     q4_skv_noise_stats_t win_nstats;
     memset(&win_nstats, 0, sizeof(win_nstats));
@@ -3270,29 +3339,112 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         win_mask = (uint8_t *)calloc(mbytes ? mbytes : 1u, 1u);
         if (!win_mask) {
             free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
             pthread_rwlock_unlock(&eng->rwlock);
             return -1;
         }
-        if (q4_skv_noise_gate_scan((const uint8_t *)(eng->doc_buf + win_start), win_len_new,
+        if (q4_skv_noise_gate_scan((const uint8_t *)new_win_buf, win_len_new,
                                    &eng->cfg.noise_cfg, win_mask, mbytes, &win_nstats) != 0) {
             free(win_mask);
             free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
             pthread_rwlock_unlock(&eng->rwlock);
             return -1;
         }
     }
 
-    /* Step 4: Rebuild ONLY the dirty blocks [b_lo .. b_hi) and shift trailing blocks */
+    /* Step 4: Build replacement dirty blocks on staged buffer */
     skv_block_entry_t *rep_blks = NULL;
     uint32_t rep_n_blks = 0u;
     uint32_t new_win_toks = 0u;
-    if (skv_build_blocks_for_range(eng->doc_buf, win_start, win_end_new, win_tok0,
+    if (skv_build_blocks_for_range(new_win_buf, 0u, win_len_new, win_tok0,
                                    win_mask, eng->cfg.noise_cfg.chunk_bytes,
                                    &rep_blks, &rep_n_blks, &new_win_toks) != 0) {
         free(win_mask);
         free(new_wtoks);
+        free(tmp_freq);
+        free(new_win_buf);
         pthread_rwlock_unlock(&eng->rwlock);
         return -1;
+    }
+    for (uint32_t k = 0u; k < rep_n_blks; ++k) {
+        rep_blks[k].byte_start += (uint32_t)win_start;
+    }
+
+    /* Check if the entire edited range landed strictly inside Regime-3 shed noise */
+    bool edit_is_noise_only = false;
+    if (win_mask && new_len > 0u) {
+        size_t rel_e0 = edit_start - win_start;
+        size_t rel_e1 = rel_e0 + new_len;
+        uint32_t c0 = (uint32_t)(rel_e0 / (size_t)eng->cfg.noise_cfg.chunk_bytes);
+        uint32_t c1 = (uint32_t)((rel_e1 - 1u) / (size_t)eng->cfg.noise_cfg.chunk_bytes);
+        edit_is_noise_only = true;
+        for (uint32_t c = c0; c <= c1; ++c) {
+            if (!q4_skv_chunk_is_shed(win_mask, c)) {
+                edit_is_noise_only = false;
+                break;
+            }
+        }
+    }
+
+    /* Run dirty-window salient selection BEFORE mutating eng so OOM/error fails atomically */
+    q4_skv_selection_t *win_sel = NULL;
+    if (!edit_is_noise_only && win_len_new > 0u) {
+        win_sel = (q4_skv_selection_t *)calloc(1u, sizeof(q4_skv_selection_t));
+        if (!win_sel) {
+            free(rep_blks);
+            free(win_mask);
+            free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
+            pthread_rwlock_unlock(&eng->rwlock);
+            return -1;
+        }
+        q4_skv_config_t wcfg = eng->cfg;
+        wcfg.auto_noise_gate = false;
+        /* Bound dirty-window local spans to avoid blowing overall span cap */
+        wcfg.max_spans = 8u;
+        q4_skv_signals_t wsig;
+        memset(&wsig, 0, sizeof(wsig));
+        wsig.noise_shed_mask = win_mask;
+        wsig.noise_chunk_bytes = eng->cfg.noise_cfg.chunk_bytes;
+
+        if (skv_select_spans_core(new_win_buf, win_len_new,
+                                  new_wtoks, new_wtok_cnt, win_mask ? &wsig : NULL,
+                                  &wcfg, tmp_freq, eng->non_noise_tokens,
+                                  false, NULL, win_sel) != 0) {
+            free(win_sel);
+            free(rep_blks);
+            free(win_mask);
+            free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
+            pthread_rwlock_unlock(&eng->rwlock);
+            return -1;
+        }
+    }
+
+    /* Grow backing doc_buf and blocks BEFORE committing any in-place mutations */
+    if (new_doc_len + 1u > eng->doc_cap) {
+        size_t new_cap = new_doc_len + 1u + (new_doc_len / 4u);
+        if (new_cap > (size_t)Q4_SKV_MAX_DOC_BYTES + 1u) {
+            new_cap = (size_t)Q4_SKV_MAX_DOC_BYTES + 1u;
+        }
+        char *nb = (char *)realloc(eng->doc_buf, new_cap);
+        if (!nb) {
+            free(win_sel);
+            free(rep_blks);
+            free(win_mask);
+            free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
+            pthread_rwlock_unlock(&eng->rwlock);
+            return -1;
+        }
+        eng->doc_buf = nb;
+        eng->doc_cap = new_cap;
     }
 
     const int64_t tok_delta = (int64_t)new_win_toks - (int64_t)old_win_toks;
@@ -3304,15 +3456,34 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         skv_block_entry_t *nb = (skv_block_entry_t *)realloc(eng->blocks,
                                                              (size_t)ncap * sizeof(skv_block_entry_t));
         if (!nb) {
+            free(win_sel);
             free(rep_blks);
             free(win_mask);
             free(new_wtoks);
+            free(tmp_freq);
+            free(new_win_buf);
             pthread_rwlock_unlock(&eng->rwlock);
             return -1;
         }
         eng->blocks = nb;
         eng->cap_blocks = ncap;
     }
+
+    /* === Infallible atomic commit phase === */
+    if (old_end < eng->doc_len && byte_delta != 0) {
+        memmove(eng->doc_buf + edit_start + new_len,
+                eng->doc_buf + old_end,
+                eng->doc_len - old_end);
+    }
+    if (new_len > 0u) {
+        memcpy(eng->doc_buf + edit_start, new_bytes, new_len);
+    }
+    eng->doc_len = new_doc_len;
+    eng->doc_buf[new_doc_len] = '\0';
+    memcpy(eng->freq_sketch, tmp_freq, SKV_FREQ_SKETCH_SIZE * sizeof(uint16_t));
+    free(tmp_freq);
+    free(new_win_buf);
+
     if (tail_blks > 0u) {
         memmove(eng->blocks + b_lo + rep_n_blks,
                 eng->blocks + b_hi,
@@ -3330,22 +3501,6 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         eng->blocks[b].tok_start  = (uint32_t)((int64_t)eng->blocks[b].tok_start + tok_delta);
     }
     eng->doc_tokens = (uint32_t)((int64_t)eng->doc_tokens + tok_delta);
-
-    /* Check if the entire edited range landed strictly inside Regime-3 shed noise */
-    bool edit_is_noise_only = false;
-    if (win_mask && new_len > 0u) {
-        size_t rel_e0 = edit_start - win_start;
-        size_t rel_e1 = rel_e0 + new_len;
-        uint32_t c0 = (uint32_t)(rel_e0 / (size_t)eng->cfg.noise_cfg.chunk_bytes);
-        uint32_t c1 = (uint32_t)((rel_e1 - 1u) / (size_t)eng->cfg.noise_cfg.chunk_bytes);
-        edit_is_noise_only = true;
-        for (uint32_t c = c0; c <= c1; ++c) {
-            if (!q4_skv_chunk_is_shed(win_mask, c)) {
-                edit_is_noise_only = false;
-                break;
-            }
-        }
-    }
 
     /* Step 5: O(delta) Salient Span Update (keep untouched prefix/suffix, re-score ONLY dirty window!) */
     q4_skv_span_t updated_spans[Q4_SKV_MAX_SPANS * 2u + 4u];
@@ -3384,7 +3539,8 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
         }
     }
 
-    /* Update spill directory: keep entries outside dirty window (shifting trailing ones) */
+    /* Update spill directory: keep entries outside dirty window (shifting trailing ones),
+     * and preserve non-overlapping flanking entries on noise-only edits. */
     uint32_t new_spill_cnt = 0u;
     for (uint32_t i = 0u; i < eng->spill_dir_count; ++i) {
         q4_skv_spill_entry_t ent = eng->spill_dir[i];
@@ -3401,154 +3557,159 @@ int q4_skv_apply_diff(q4_skv_engine_t *eng,
             eng->spill_dir[new_spill_cnt] = ent;
             ef->spill_keys[new_spill_cnt] = key;
             new_spill_cnt++;
+        } else if (edit_is_noise_only) {
+            if ((size_t)ent.byte_end <= edit_start) {
+                eng->spill_dir[new_spill_cnt] = ent;
+                ef->spill_keys[new_spill_cnt] = key;
+                new_spill_cnt++;
+            } else if ((size_t)ent.byte_start >= old_end) {
+                ent.byte_start = (uint32_t)((int64_t)ent.byte_start + byte_delta);
+                ent.byte_end   = (uint32_t)((int64_t)ent.byte_end + byte_delta);
+                ent.tok_start  = (uint32_t)((int64_t)ent.tok_start + tok_delta);
+                ent.tok_end    = (uint32_t)((int64_t)ent.tok_end + tok_delta);
+                eng->spill_dir[new_spill_cnt] = ent;
+                ef->spill_keys[new_spill_cnt] = key;
+                new_spill_cnt++;
+            }
         }
     }
     eng->spill_dir_count = new_spill_cnt;
 
-    /* Run salient span extraction ONLY on the dirty window [win_start, win_end_new) */
-    if (!edit_is_noise_only && win_len_new > 0u) {
-        q4_skv_selection_t *win_sel = (q4_skv_selection_t *)calloc(1u, sizeof(q4_skv_selection_t));
-        if (win_sel) {
-            q4_skv_config_t wcfg = eng->cfg;
-            wcfg.auto_noise_gate = false;
-            /* Bound dirty-window local spans to avoid blowing overall span cap */
-            wcfg.max_spans = 8u;
-            q4_skv_signals_t wsig;
-            memset(&wsig, 0, sizeof(wsig));
-            wsig.noise_shed_mask = win_mask;
-            wsig.noise_chunk_bytes = eng->cfg.noise_cfg.chunk_bytes;
+    /* Apply staged dirty-window salient selection */
+    if (win_sel) {
+        /* If dirty window touches doc BOF/EOF, pin exact non-overlapping SINK / RECENT bounds
+         * and exclude/trim their token ranges from win_sel->spans[] so zero duplicate spans arise! */
+        uint32_t pin_sink_end_local = 0u;
+        uint32_t pin_recent_start_local = new_wtok_cnt;
+        const uint32_t nchunk = eng->cfg.noise_cfg.chunk_bytes;
+        uint32_t want_sink = 0u;
+        uint32_t want_recent = 0u;
+        skv_clamp_sink_recent(eng->cfg.sink_tokens, eng->cfg.recent_tokens,
+                              eng->cfg.max_salient_tokens, &want_sink, &want_recent);
 
-            if (skv_select_spans_core(eng->doc_buf + win_start, win_len_new,
-                                      new_wtoks, new_wtok_cnt, win_mask ? &wsig : NULL,
-                                      &wcfg, eng->freq_sketch, eng->non_noise_tokens,
-                                      false, NULL, win_sel) == 0) {
-                /* If dirty window touches doc BOF/EOF, pin exact non-overlapping SINK / RECENT bounds
-                 * and exclude/trim their token ranges from win_sel->spans[] so zero duplicate spans arise! */
-                uint32_t pin_sink_end_local = 0u;
-                uint32_t pin_recent_start_local = new_wtok_cnt;
-                const uint32_t nchunk = eng->cfg.noise_cfg.chunk_bytes;
-
-                if (win_start == 0u && new_wtok_cnt > 0u && new_wtoks &&
-                    n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u)) {
-                    uint32_t st0 = 0u;
-                    while (st0 < new_wtok_cnt && win_mask) {
-                        uint32_t mb = new_wtoks[st0].byte_start +
-                                      (new_wtoks[st0].byte_end - new_wtoks[st0].byte_start) / 2u;
-                        if (!q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
-                        st0++;
-                    }
-                    uint32_t st1 = st0;
-                    uint32_t want = eng->cfg.sink_tokens;
-                    while (st1 < new_wtok_cnt && (st1 - st0) < want) {
-                        if (win_mask) {
-                            uint32_t mb = new_wtoks[st1].byte_start +
-                                          (new_wtoks[st1].byte_end - new_wtoks[st1].byte_start) / 2u;
-                            if (q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
-                        }
-                        st1++;
-                    }
-                    if (st1 > st0) {
-                        q4_skv_span_t ssp;
-                        memset(&ssp, 0, sizeof(ssp));
-                        ssp.tok_start  = st0;
-                        ssp.tok_end    = st1;
-                        ssp.byte_start = new_wtoks[st0].byte_start;
-                        ssp.byte_end   = new_wtoks[st1 - 1u].byte_end;
-                        ssp.score      = 1e6f;
-                        ssp.kind       = Q4_SKV_SPAN_SINK;
-                        updated_spans[n_upd++] = ssp;
-                        recomputed_cnt++;
-                        pin_sink_end_local = st1;
-                    }
+        if (win_start == 0u && new_wtok_cnt > 0u && new_wtoks &&
+            n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u)) {
+            uint32_t st0 = 0u;
+            while (st0 < new_wtok_cnt && win_mask) {
+                uint32_t mb = new_wtoks[st0].byte_start +
+                              (new_wtoks[st0].byte_end - new_wtoks[st0].byte_start) / 2u;
+                if ((size_t)mb >= win_len_new) mb = (uint32_t)(win_len_new - 1u);
+                if (!q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
+                st0++;
+            }
+            uint32_t st1 = st0;
+            while (st1 < new_wtok_cnt && (st1 - st0) < want_sink) {
+                if (win_mask) {
+                    uint32_t mb = new_wtoks[st1].byte_start +
+                                  (new_wtoks[st1].byte_end - new_wtoks[st1].byte_start) / 2u;
+                    if ((size_t)mb >= win_len_new) mb = (uint32_t)(win_len_new - 1u);
+                    if (q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
                 }
-                if (win_end_new == eng->doc_len && new_wtok_cnt > pin_sink_end_local && new_wtoks &&
-                    n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u)) {
-                    uint32_t rt1 = new_wtok_cnt;
-                    while (rt1 > pin_sink_end_local && win_mask) {
-                        uint32_t mb = new_wtoks[rt1 - 1u].byte_start +
-                                      (new_wtoks[rt1 - 1u].byte_end - new_wtoks[rt1 - 1u].byte_start) / 2u;
-                        if (!q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
-                        rt1--;
-                    }
-                    uint32_t rt0 = rt1;
-                    uint32_t want = eng->cfg.recent_tokens;
-                    while (rt0 > pin_sink_end_local && (rt1 - rt0) < want) {
-                        if (win_mask) {
-                            uint32_t mb = new_wtoks[rt0 - 1u].byte_start +
-                                          (new_wtoks[rt0 - 1u].byte_end - new_wtoks[rt0 - 1u].byte_start) / 2u;
-                            if (q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
-                        }
-                        rt0--;
-                    }
-                    if (rt1 > rt0) {
-                        q4_skv_span_t rsp;
-                        memset(&rsp, 0, sizeof(rsp));
-                        rsp.tok_start  = win_tok0 + rt0;
-                        rsp.tok_end    = win_tok0 + rt1;
-                        rsp.byte_start = (uint32_t)win_start + new_wtoks[rt0].byte_start;
-                        rsp.byte_end   = (uint32_t)win_start + new_wtoks[rt1 - 1u].byte_end;
-                        rsp.score      = 1e6f;
-                        rsp.kind       = Q4_SKV_SPAN_RECENT;
-                        updated_spans[n_upd++] = rsp;
-                        recomputed_cnt++;
-                        pin_recent_start_local = rt0;
-                    }
+                st1++;
+            }
+            if (st1 > st0) {
+                q4_skv_span_t ssp;
+                memset(&ssp, 0, sizeof(ssp));
+                ssp.tok_start  = st0;
+                ssp.tok_end    = st1;
+                ssp.byte_start = new_wtoks[st0].byte_start;
+                ssp.byte_end   = new_wtoks[st1 - 1u].byte_end;
+                ssp.score      = 1e6f;
+                ssp.kind       = Q4_SKV_SPAN_SINK;
+                updated_spans[n_upd++] = ssp;
+                recomputed_cnt++;
+                pin_sink_end_local = st1;
+            }
+        }
+        if (win_end_new == eng->doc_len && new_wtok_cnt > pin_sink_end_local && new_wtoks &&
+            n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u)) {
+            uint32_t rt1 = new_wtok_cnt;
+            while (rt1 > pin_sink_end_local && win_mask) {
+                uint32_t mb = new_wtoks[rt1 - 1u].byte_start +
+                              (new_wtoks[rt1 - 1u].byte_end - new_wtoks[rt1 - 1u].byte_start) / 2u;
+                if ((size_t)mb >= win_len_new) mb = (uint32_t)(win_len_new - 1u);
+                if (!q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
+                rt1--;
+            }
+            uint32_t rt0 = rt1;
+            while (rt0 > pin_sink_end_local && (rt1 - rt0) < want_recent) {
+                if (win_mask) {
+                    uint32_t mb = new_wtoks[rt0 - 1u].byte_start +
+                                  (new_wtoks[rt0 - 1u].byte_end - new_wtoks[rt0 - 1u].byte_start) / 2u;
+                    if ((size_t)mb >= win_len_new) mb = (uint32_t)(win_len_new - 1u);
+                    if (q4_skv_chunk_is_shed(win_mask, mb / nchunk)) break;
                 }
-                /* Translate local window offsets to global document offsets, strictly trimming
-                 * away any overlap with pinned SINK / RECENT ranges */
-                for (uint32_t i = 0u; i < win_sel->num_spans && n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u); ++i) {
-                    uint32_t ls = win_sel->spans[i].tok_start;
-                    uint32_t le = win_sel->spans[i].tok_end;
-                    if (ls < pin_sink_end_local) ls = pin_sink_end_local;
-                    if (le > pin_recent_start_local) le = pin_recent_start_local;
-                    if (ls >= le || !new_wtoks || le > new_wtok_cnt) continue;
+                rt0--;
+            }
+            if (rt1 > rt0) {
+                q4_skv_span_t rsp;
+                memset(&rsp, 0, sizeof(rsp));
+                rsp.tok_start  = win_tok0 + rt0;
+                rsp.tok_end    = win_tok0 + rt1;
+                rsp.byte_start = (uint32_t)win_start + new_wtoks[rt0].byte_start;
+                rsp.byte_end   = (uint32_t)win_start + new_wtoks[rt1 - 1u].byte_end;
+                rsp.score      = 1e6f;
+                rsp.kind       = Q4_SKV_SPAN_RECENT;
+                updated_spans[n_upd++] = rsp;
+                recomputed_cnt++;
+                pin_recent_start_local = rt0;
+            }
+        }
+        /* Translate local window offsets to global document offsets, strictly trimming
+         * away any overlap with pinned SINK / RECENT ranges */
+        for (uint32_t i = 0u; i < win_sel->num_spans && n_upd < (Q4_SKV_MAX_SPANS * 2u + 4u); ++i) {
+            uint32_t ls = win_sel->spans[i].tok_start;
+            uint32_t le = win_sel->spans[i].tok_end;
+            if (ls < pin_sink_end_local) ls = pin_sink_end_local;
+            if (le > pin_recent_start_local) le = pin_recent_start_local;
+            if (ls >= le || !new_wtoks || le > new_wtok_cnt) continue;
 
-                    q4_skv_span_t sp = win_sel->spans[i];
-                    sp.tok_start  = win_tok0 + ls;
-                    sp.tok_end    = win_tok0 + le;
-                    sp.byte_start = (uint32_t)win_start + new_wtoks[ls].byte_start;
-                    sp.byte_end   = (uint32_t)win_start + new_wtoks[le - 1u].byte_end;
-                    /* Boost freshly edited span slightly so 1-char code/clause edits stay resident */
-                    if ((size_t)sp.byte_start <= edit_start + new_len && (size_t)sp.byte_end >= edit_start) {
-                        sp.score += 12.0f;
-                    }
-                    updated_spans[n_upd++] = sp;
-                    recomputed_cnt++;
-                }
+            q4_skv_span_t sp = win_sel->spans[i];
+            sp.tok_start  = win_tok0 + ls;
+            sp.tok_end    = win_tok0 + le;
+            sp.byte_start = (uint32_t)win_start + new_wtoks[ls].byte_start;
+            sp.byte_end   = (uint32_t)win_start + new_wtoks[le - 1u].byte_end;
+            /* Boost freshly edited span slightly so 1-char code/clause edits stay resident */
+            if ((size_t)sp.byte_start <= edit_start + new_len && (size_t)sp.byte_end >= edit_start) {
+                sp.score += 12.0f;
+            }
+            updated_spans[n_upd++] = sp;
+            recomputed_cnt++;
+        }
 
-                /* Merge newly evicted symbols from dirty window into spill directory */
-                skv_spill_key_t win_keys[Q4_SKV_MAX_SPILL_ENTRIES];
-                skv_populate_spill_keys_for_selection(eng->doc_buf + win_start, win_len_new,
-                                                      win_sel, eng->cfg.min_symbol_bytes, win_keys);
-                for (uint32_t i = 0u; i < win_sel->spill_dir_count; ++i) {
-                    q4_skv_spill_entry_t ent = win_sel->spill_dir[i];
-                    ent.byte_start += (uint32_t)win_start;
-                    ent.byte_end   += (uint32_t)win_start;
-                    ent.tok_start  += win_tok0;
-                    ent.tok_end    += win_tok0;
+        /* Merge newly evicted symbols from dirty window into spill directory */
+        skv_spill_key_t win_keys[Q4_SKV_MAX_SPILL_ENTRIES];
+        if (!skv_populate_spill_keys_for_selection(eng->doc_buf + win_start, win_len_new,
+                                                   win_sel, eng->cfg.min_symbol_bytes, win_keys)) {
+            eng->spill_dir_overflowed = true;
+        }
+        for (uint32_t i = 0u; i < win_sel->spill_dir_count; ++i) {
+            q4_skv_spill_entry_t ent = win_sel->spill_dir[i];
+            ent.byte_start += (uint32_t)win_start;
+            ent.byte_end   += (uint32_t)win_start;
+            ent.tok_start  += win_tok0;
+            ent.tok_end    += win_tok0;
 
-                    bool dup = false;
-                    for (uint32_t d = 0u; d < eng->spill_dir_count; ++d) {
-                        if (eng->spill_dir[d].symbol_hash == ent.symbol_hash) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (dup) continue;
-                    if (eng->spill_dir_count < Q4_SKV_MAX_SPILL_ENTRIES) {
-                        eng->spill_dir[eng->spill_dir_count] = ent;
-                        ef->spill_keys[eng->spill_dir_count] = win_keys[i];
-                        eng->spill_dir_count++;
-                    } else {
-                        eng->spill_dir_overflowed = true;
-                    }
-                }
-                if (win_sel->spill_dir_overflowed) {
-                    eng->spill_dir_overflowed = true;
+            bool dup = false;
+            for (uint32_t d = 0u; d < eng->spill_dir_count; ++d) {
+                if (eng->spill_dir[d].symbol_hash == ent.symbol_hash) {
+                    dup = true;
+                    break;
                 }
             }
-            free(win_sel);
+            if (dup) continue;
+            if (eng->spill_dir_count < Q4_SKV_MAX_SPILL_ENTRIES) {
+                eng->spill_dir[eng->spill_dir_count] = ent;
+                ef->spill_keys[eng->spill_dir_count] = win_keys[i];
+                eng->spill_dir_count++;
+            } else {
+                eng->spill_dir_overflowed = true;
+            }
         }
+        if (win_sel->spill_dir_overflowed) {
+            eng->spill_dir_overflowed = true;
+        }
+        free(win_sel);
     }
 
     /* Enforce strict O(1) span count & token budget: evict lowest-score middle spans if needed */
@@ -3691,13 +3852,33 @@ int q4_skv_query_spill(q4_skv_engine_t *eng,
     out_res->bloom_saturated      = bloom_sat;
     out_res->spill_dir_overflowed = dir_ovf;
 
-    /* Extract normalized whole symbols from query */
-    q4_skv_token_span_t qtoks[256];
+    /* Extract normalized whole symbols from query (dynamic fallback past 256 tokens) */
+    q4_skv_token_span_t stack_qtoks[256];
+    q4_skv_token_span_t *qtoks = stack_qtoks;
+    q4_skv_token_span_t *heap_qtoks = NULL;
     uint32_t n_qtoks = 0u;
     if (query_len > 0u) {
-        (void)q4_skv_tokenize_utf8(query_text, query_len, qtoks, 256u, &n_qtoks);
+        if (q4_skv_tokenize_utf8(query_text, query_len, stack_qtoks, 256u, &n_qtoks) != 0) {
+            pthread_rwlock_unlock(&eng->rwlock);
+            return -1;
+        }
+        if (n_qtoks > 256u) {
+            heap_qtoks = (q4_skv_token_span_t *)malloc((size_t)n_qtoks * sizeof(q4_skv_token_span_t));
+            if (!heap_qtoks) {
+                pthread_rwlock_unlock(&eng->rwlock);
+                return -1;
+            }
+            uint32_t actual = 0u;
+            if (q4_skv_tokenize_utf8(query_text, query_len, heap_qtoks, n_qtoks, &actual) != 0) {
+                free(heap_qtoks);
+                pthread_rwlock_unlock(&eng->rwlock);
+                return -1;
+            }
+            n_qtoks = (actual < n_qtoks) ? actual : n_qtoks;
+            qtoks = heap_qtoks;
+        }
     }
-    uint32_t lim = (n_qtoks < 256u) ? n_qtoks : 256u;
+    uint32_t lim = n_qtoks;
 
     uint32_t sym_cnt = 0u;
     uint32_t active_hits = 0u;
@@ -3738,6 +3919,7 @@ int q4_skv_query_spill(q4_skv_engine_t *eng,
     }
 
     out_res->query_symbol_count  = sym_cnt;
+    free(heap_qtoks);
     out_res->active_register_hits = active_hits;
     out_res->bloom_hits          = bloom_hits;
     out_res->fetch_span_count    = fetch_cnt;
@@ -3914,7 +4096,9 @@ static size_t skv_snap_payload_bytes(const q4_skv_engine_t *eng) {
     bytes += (size_t)eng->num_spans * 28u;
     const skv_engine_full_t *ef = (const skv_engine_full_t *)eng;
     for (uint32_t i = 0u; i < eng->spill_dir_count; ++i) {
-        bytes += 29u + (size_t)ef->spill_keys[i].len;
+        uint8_t klen = ef->spill_keys[i].len;
+        if (klen > Q4_SKV_MAX_SYMBOL_NORM_LEN) klen = Q4_SKV_MAX_SYMBOL_NORM_LEN;
+        bytes += 29u + (size_t)klen;
     }
     return bytes;
 }
@@ -3971,6 +4155,7 @@ int q4_skv_snapshot_save(q4_skv_engine_t *eng,
         skv_write_u32_le(p, eng->spill_dir[i].tok_end);                    p += 4u;
         skv_write_u32_le(p, skv_float_to_bits(eng->spill_dir[i].salience));p += 4u;
         uint8_t klen = ef->spill_keys[i].len;
+        if (klen > Q4_SKV_MAX_SYMBOL_NORM_LEN) klen = Q4_SKV_MAX_SYMBOL_NORM_LEN;
         *p++ = klen;
         if (klen > 0u) {
             memcpy(p, ef->spill_keys[i].norm, klen);
