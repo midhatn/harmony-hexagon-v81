@@ -21,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_engram_hotpin.h"
 #include "adpf_hint.h"
 #include "thermal_guard.h"
 
@@ -56,6 +57,8 @@ typedef struct harmony_owned_cfg {
     char *state_cache_dir;
     char *dense_overlay_path;
     char *lm_head_w2_path;
+    char *frspec_vocab_path;
+    char *engram_warmseed_path;
     char *dsp_lib_dir;
     char *bind_host;
     char *api_key;
@@ -76,11 +79,51 @@ static void harmony_owned_cfg_free(harmony_owned_cfg_t *c) {
     free(c->state_cache_dir);
     free(c->dense_overlay_path);
     free(c->lm_head_w2_path);
+    free(c->frspec_vocab_path);
+    free(c->engram_warmseed_path);
     free(c->dsp_lib_dir);
     free(c->bind_host);
     free(c->api_key);
     free(c->moe_tier2_mode);
     memset(c, 0, sizeof(*c));
+}
+
+static q4_engine_t *open_engine_drop_bad_frspec(q4_engine_config_t *ecfg,
+                                                char **owned_frspec,
+                                                const char *phase) {
+    bool dropped = false;
+    q4_engine_t *eng = q4_engine_open_with_frspec_fallback(ecfg, &dropped);
+    if (dropped) {
+        LOGW("%s: FR-Spec .q4vp rejected ('%s'); continuing cleanly without FR-Spec vocab",
+             phase, (owned_frspec && *owned_frspec) ? *owned_frspec : "");
+        if (owned_frspec) {
+            free(*owned_frspec);
+            *owned_frspec = NULL;
+        }
+        ecfg->frspec_vocab_path = NULL;
+    }
+    return eng;
+}
+
+static void apply_engram_warmseed_if_configured(q4_engine_t *eng,
+                                                const char *ws_path,
+                                                const char *phase) {
+    if (!eng || !ws_path || !ws_path[0]) return;
+    q4_engram_lru_stats_t lst;
+    memset(&lst, 0, sizeof(lst));
+    int64_t ws_rc = q4_engine_apply_engram_warmseed(eng, ws_path, &lst);
+    if (ws_rc >= 0) {
+        LOGI("%s: Q4WS v1 warm-seed loaded %lld rows from '%s' (used=%u/%u rows, resident=%.2f MiB)",
+             phase, (long long)ws_rc, ws_path,
+             (unsigned)lst.used_rows, (unsigned)lst.capacity_rows,
+             (double)lst.bytes_resident / (1024.0 * 1024.0));
+    } else if (ws_rc == Q4_HOTPIN_ERR_STATE) {
+        LOGI("%s: skipping Q4WS warm-seed '%s' (PLE LRU disabled or no Q4E2 Engram)",
+             phase, ws_path);
+    } else {
+        LOGW("%s: rejected invalid/corrupt Q4WS warm-seed '%s' (rc=%lld); continuing with cold PLE LRU",
+             phase, ws_path, (long long)ws_rc);
+    }
 }
 
 static char *dup_jstr_opt(JNIEnv *env, jstring js) {
@@ -361,6 +404,25 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
                  ocfg.dfly2_path ? ocfg.dfly2_path : "(oom)");
         }
     }
+    /* v4.0.0: Optional FR-Spec .q4vp vocab permutation & Q4WS v1 Engram warm-seed (0 JNI ABI breaks!) */
+    {
+        const char *fs_env = getenv("HARMONY_FRSPEC_VOCAB");
+        bool fs_set = false;
+        ocfg.frspec_vocab_path = q4_parse_readable_file_env(fs_env, &fs_set);
+        if (ocfg.frspec_vocab_path) {
+            LOGI("FR-Spec vocab enabled (env): %s", ocfg.frspec_vocab_path);
+        } else if (fs_set) {
+            LOGW("FR-Spec: ignoring missing/unreadable HARMONY_FRSPEC_VOCAB='%s'", fs_env);
+        }
+    }
+    {
+        const char *ws_env = getenv("HARMONY_ENGRAM_WARMSEED");
+        bool ws_set = false;
+        ocfg.engram_warmseed_path = q4_parse_readable_file_env(ws_env, &ws_set);
+        if (!ocfg.engram_warmseed_path && ws_set) {
+            LOGW("Engram warm-seed: ignoring missing/unreadable HARMONY_ENGRAM_WARMSEED='%s'", ws_env);
+        }
+    }
 
     if (!ocfg.model_path) {
         LOGE("nativeStartServer: modelPath is null or empty");
@@ -462,6 +524,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     ecfg.dense_overlay_path       = ocfg.dense_overlay_path;
     /* #1701 GAP-A03: Optional C2A 2-bit FWHT-128 LM-head shortlist sidecar (+0 B RAM when absent). */
     ecfg.lm_head_w2_path          = ocfg.lm_head_w2_path;
+    /* v4.0.0: Optional FR-Spec .q4vp stratified draft vocab permutation (fail-safe fallback on corrupt file). */
+    ecfg.frspec_vocab_path        = ocfg.frspec_vocab_path;
     /* BS-S4: 16 GB RAM (>= 14.5 GiB) + 100%-RAM-resident guard for optional HARMONY_MOE_TOP_K > 8.
      * #638/#643: Enable 2-slot in-RAM Q4PC LRU in Play APK when MemTotal >= 14.5 GiB & MemAvail >= 640 MiB
      * (override via HARMONY_PREFIX_CACHE_RAM_SLOTS=0..4; auto-evicts on memory pressure). */
@@ -470,6 +534,18 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         q4_sys_info_t si;
         q4_read_sys_info(&si);
         ecfg.moe_top_k = q4_parse_moe_top_k_env(getenv("HARMONY_MOE_TOP_K"), si.mem_total_mb, true);
+        if (ocfg.engram_path && ocfg.engram_path[0]) {
+            bool lru_explicit = false;
+            ecfg.engram_cache_mb = q4_resolve_jni_engram_lru_mb(
+                getenv("HARMONY_ENGRAM_LRU_MB"),
+                si.mem_total_mb,
+                ecfg.ram_budget_mb,
+                &lru_explicit);
+            ecfg.engram_cache_mb_explicit = lru_explicit;
+        } else {
+            ecfg.engram_cache_mb          = 0u;
+            ecfg.engram_cache_mb_explicit = false;
+        }
         const char *rs_env = getenv("HARMONY_PREFIX_CACHE_RAM_SLOTS");
         bool rs_explicit = false;
         uint32_t rs_req  = 0u;
@@ -493,7 +569,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%)",
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.prefix_cache_dir ? "on(8)" : "off",
@@ -502,6 +578,9 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
          ecfg.dense_overlay_path ? "on" : "off",
          ecfg.lm_head_w2_path ? "on" : "off",
          ecfg.dfly2_path ? "on" : "off",
+         ecfg.frspec_vocab_path ? "on" : "off",
+         (unsigned)ecfg.engram_cache_mb,
+         ocfg.engram_warmseed_path ? "on" : "off",
          (unsigned)ecfg.moe_top_k,
          ecfg.ram_budget_mb, ecfg.lm_head_shortlist ? 1 : 0,
          ecfg.tier2_mode_explicit ? q4_tier2_mode_to_str(ecfg.tier2_mode) : "auto",
@@ -510,7 +589,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
          ecfg.gpu_pass_b ? "on" : "off",
          ecfg.prefill_chunk, ecfg.prefill_gpu_share);
 
-    q4_engine_t *eng = q4_engine_open(&ecfg);
+    q4_engine_t *eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
     if (!eng && ecfg.lm_head_w2_path && lm_head_w2_auto_discovered) {
         const char *w2_err = q4_engine_last_open_error();
         LOGW("W2_LMHEAD: auto-discovered sidecar refused (%s); retrying cleanly without W2_LMHEAD",
@@ -519,20 +598,30 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         ocfg.lm_head_w2_path       = NULL;
         ecfg.lm_head_w2_path       = NULL;
         lm_head_w2_auto_discovered = false;
-        eng = q4_engine_open(&ecfg);
+        eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
     }
     if (!eng && ecfg.dfly2_path && dfly2_auto_discovered) {
         LOGW("EG-B5: auto-discovered Q4DY DFly2 refused (missing DSP cap or VA); retrying cleanly without DFly2");
         free(ocfg.dfly2_path);
         ocfg.dfly2_path   = NULL;
         ecfg.dfly2_path   = NULL;
-        eng = q4_engine_open(&ecfg);
+        eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
     }
     if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
         /* BS-S4 safe fallback: if UFS-offloaded model refused top_k > 8, retry cleanly with stock top-8 */
         LOGW("BS-S4: moe_top_k=%u refused (likely UFS-offloaded model); retrying cleanly with stock top-8",
              (unsigned)ecfg.moe_top_k);
         ecfg.moe_top_k = 0u;
+        eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
+    }
+    if (!eng && ecfg.frspec_vocab_path) {
+        const char *fs_err = q4_engine_last_open_error();
+        LOGW("FR-Spec: retrying engine open cleanly without .q4vp '%s' (err=%s)",
+             ocfg.frspec_vocab_path ? ocfg.frspec_vocab_path : "",
+             (fs_err && fs_err[0]) ? fs_err : "unknown");
+        free(ocfg.frspec_vocab_path);
+        ocfg.frspec_vocab_path = NULL;
+        ecfg.frspec_vocab_path = NULL;
         eng = q4_engine_open(&ecfg);
     }
     if (!eng) {
@@ -549,6 +638,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         harmony_owned_cfg_free(&ocfg);
         return -3;
     }
+
+    apply_engram_warmseed_if_configured(eng, ocfg.engram_warmseed_path, "nativeStartServer");
 
     int cur_therm = atomic_load_explicit(&g_thermal_lvl, memory_order_acquire);
     if (cur_therm >= 2) {
@@ -945,10 +1036,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         free(state_path);
         return -2;
     }
-    q4_http_server_t  *srv     = g_srv;
-    q4_engine_config_t ecfg    = g_saved_ecfg;
-    bool               w2_auto = g_lm_head_w2_auto_discovered;
-    char              *dsp_dir = g_owned_cfg.dsp_lib_dir ? strdup(g_owned_cfg.dsp_lib_dir) : NULL;
+    q4_http_server_t  *srv            = g_srv;
+    q4_engine_config_t ecfg           = g_saved_ecfg;
+    bool               w2_auto        = g_lm_head_w2_auto_discovered;
+    char              *dsp_dir        = g_owned_cfg.dsp_lib_dir ? strdup(g_owned_cfg.dsp_lib_dir) : NULL;
+    char              *saved_frspec   = g_owned_cfg.frspec_vocab_path ? strdup(g_owned_cfg.frspec_vocab_path) : NULL;
+    char              *saved_warmseed = g_owned_cfg.engram_warmseed_path ? strdup(g_owned_cfg.engram_warmseed_path) : NULL;
+    ecfg.frspec_vocab_path            = NULL;
     if (g_owned_cfg.profile_path && g_owned_cfg.profile_path[0] &&
         access(g_owned_cfg.profile_path, R_OK) == 0) {
         ecfg.expert_profile_in = g_owned_cfg.profile_path;
@@ -960,20 +1054,81 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     configure_dsp_library_paths(dsp_dir);
     free(dsp_dir);
 
+    /* v4.0.0: Re-resolve FR-Spec .q4vp, Engram PLE LRU budget, and Q4WS warm-seed on resume */
+    char *resume_frspec = NULL;
+    {
+        const char *fs_env = getenv("HARMONY_FRSPEC_VOCAB");
+        bool fs_set = false;
+        resume_frspec = q4_parse_readable_file_env(fs_env, &fs_set);
+        if (!resume_frspec && fs_set) {
+            LOGW("nativeResumeEngine: ignoring missing/unreadable HARMONY_FRSPEC_VOCAB='%s'", fs_env);
+        } else if (!resume_frspec && saved_frspec) {
+            resume_frspec = q4_parse_readable_file_env(saved_frspec, NULL);
+            if (!resume_frspec) {
+                LOGW("nativeResumeEngine: saved FR-Spec .q4vp no longer readable ('%s'); resuming without FR-Spec",
+                     saved_frspec);
+            }
+        }
+        free(saved_frspec);
+        saved_frspec = NULL;
+    }
+    char *resume_warmseed = NULL;
+    {
+        const char *ws_env = getenv("HARMONY_ENGRAM_WARMSEED");
+        bool ws_set = false;
+        resume_warmseed = q4_parse_readable_file_env(ws_env, &ws_set);
+        if (!resume_warmseed && ws_set) {
+            LOGW("nativeResumeEngine: ignoring missing/unreadable HARMONY_ENGRAM_WARMSEED='%s'", ws_env);
+        } else if (!resume_warmseed && saved_warmseed) {
+            resume_warmseed = q4_parse_readable_file_env(saved_warmseed, NULL);
+            if (!resume_warmseed) {
+                LOGW("nativeResumeEngine: saved Q4WS warm-seed no longer readable ('%s'); resuming with cold PLE LRU",
+                     saved_warmseed);
+            }
+        }
+        free(saved_warmseed);
+        saved_warmseed = NULL;
+    }
+    ecfg.frspec_vocab_path = resume_frspec;
+    if (ecfg.engram_path && ecfg.engram_path[0]) {
+        q4_sys_info_t rsi;
+        q4_read_sys_info(&rsi);
+        bool lru_explicit = false;
+        ecfg.engram_cache_mb = q4_resolve_jni_engram_lru_mb(
+            getenv("HARMONY_ENGRAM_LRU_MB"),
+            rsi.mem_total_mb,
+            ecfg.ram_budget_mb,
+            &lru_explicit);
+        ecfg.engram_cache_mb_explicit = lru_explicit;
+    } else {
+        ecfg.engram_cache_mb          = 0u;
+        ecfg.engram_cache_mb_explicit = false;
+    }
+
     /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
     ecfg.fast_resume_async_t2 = true;
     bool w2_dropped = false;
-    q4_engine_t *eng = q4_engine_open(&ecfg);
+    q4_engine_t *eng = open_engine_drop_bad_frspec(&ecfg, &resume_frspec, "nativeResumeEngine");
     if (!eng && ecfg.lm_head_w2_path && w2_auto) {
         const char *w2_err = q4_engine_last_open_error();
         LOGW("nativeResumeEngine: auto-discovered W2_LMHEAD refused (%s); retrying without W2_LMHEAD",
              (w2_err && w2_err[0]) ? w2_err : "unknown");
         ecfg.lm_head_w2_path = NULL;
         w2_dropped = true;
-        eng = q4_engine_open(&ecfg);
+        eng = open_engine_drop_bad_frspec(&ecfg, &resume_frspec, "nativeResumeEngine");
     }
     if (!eng && ecfg.moe_top_k > (uint8_t)Q4_TOP_K_EXPERTS) {
         ecfg.moe_top_k = 0u;
+        eng = open_engine_drop_bad_frspec(&ecfg, &resume_frspec, "nativeResumeEngine");
+    }
+    if (!eng && ecfg.frspec_vocab_path) {
+        const char *fs_err = q4_engine_last_open_error();
+        LOGW("nativeResumeEngine: retrying cleanly without FR-Spec .q4vp '%s' (err=%s)",
+             resume_frspec ? resume_frspec : "",
+             (fs_err && fs_err[0]) ? fs_err : "unknown");
+        free(resume_frspec);
+        resume_frspec = NULL;
+        ecfg.frspec_vocab_path = NULL;
         eng = q4_engine_open(&ecfg);
     }
     if (!eng) {
@@ -982,6 +1137,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
             ? open_err
             : "Failed to reopen Harmony engine on resume";
         free(state_path);
+        free(resume_frspec);
+        free(resume_warmseed);
         pthread_mutex_lock(&g_jni_mu);
         set_error_locked(err_detail);
         g_transitioning = false;
@@ -990,6 +1147,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         LOGE("nativeResumeEngine: q4_engine_open failed: %s", err_detail);
         return -3;
     }
+
+    apply_engram_warmseed_if_configured(eng, resume_warmseed, "nativeResumeEngine");
 
     /* Step 3 (§A.3): Verified .q4state restore (fail-safe cold fallback returns 1) */
     int ret_code = 1;
@@ -1041,6 +1200,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         g_saved_ecfg.lm_head_w2_path  = NULL;
         g_lm_head_w2_auto_discovered  = false;
     }
+    free(g_owned_cfg.frspec_vocab_path);
+    g_owned_cfg.frspec_vocab_path         = resume_frspec;
+    g_saved_ecfg.frspec_vocab_path        = resume_frspec;
+    free(g_owned_cfg.engram_warmseed_path);
+    g_owned_cfg.engram_warmseed_path      = resume_warmseed;
+    g_saved_ecfg.engram_cache_mb          = ecfg.engram_cache_mb;
+    g_saved_ecfg.engram_cache_mb_explicit = ecfg.engram_cache_mb_explicit;
     atomic_store_explicit(&g_suspended, false, memory_order_release);
     g_transitioning = false;
     set_error_locked("");

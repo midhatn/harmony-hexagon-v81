@@ -172,7 +172,7 @@ static void print_usage(const char *prog) {
         "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
         "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
         "  --spec-schedule off|dspark  DSpark MoE-aware causal verify truncation (def: off)\n"
-        "  --frspec-vocab <file.q4vp>  FR-Spec 60K+V_p stratified draft vocab permutation (def: off)\n"
+        "  --frspec-vocab <file.q4vp>  FR-Spec 60K+V_p stratified draft vocab permutation (def: off; env HARMONY_FRSPEC_VOCAB)\n"
         "  --mtp-window <N>            Trailing prompt MTP catch-up cap (default: 4096, 0=unlimited)\n"
         "  --temp <f>                  Sampling temperature (default: 1.0, 0 = greedy)\n"
         "  --top-p <f>                 Nucleus top-p (default: 0.95)\n"
@@ -1007,7 +1007,9 @@ int main(int argc, char **argv) {
     const char *vis_dump_emb = NULL;
     bool use_color = isatty(STDOUT_FILENO) != 0;
 
-    /* Environment defaults for V8 live Engram PLE LRU & Q4WS v1 warm-seed (overridden by CLI flags). */
+    /* Environment defaults for V8 live Engram PLE LRU, Q4WS v1 warm-seed & FR-Spec vocab (overridden by CLI flags). */
+    char env_frspec_buf[1024];
+    env_frspec_buf[0] = '\0';
     {
         const char *env_lru_mb = getenv("HARMONY_ENGRAM_LRU_MB");
         if (env_lru_mb && env_lru_mb[0]) {
@@ -1027,6 +1029,25 @@ int main(int argc, char **argv) {
         const char *env_ws = getenv("HARMONY_ENGRAM_WARMSEED");
         if (env_ws && env_ws[0]) {
             engram_warmseed_path = env_ws;
+        }
+        const char *env_frspec = getenv("HARMONY_FRSPEC_VOCAB");
+        if (env_frspec && env_frspec[0]) {
+            const char *s = env_frspec;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+            size_t len = strlen(s);
+            while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t' ||
+                                s[len - 1u] == '\r' || s[len - 1u] == '\n')) {
+                len--;
+            }
+            if (len > 0u) {
+                if (len < sizeof(env_frspec_buf)) {
+                    memcpy(env_frspec_buf, s, len);
+                    env_frspec_buf[len] = '\0';
+                    ecfg.frspec_vocab_path = env_frspec_buf;
+                } else {
+                    ecfg.frspec_vocab_path = env_frspec;
+                }
+            }
         }
     }
 

@@ -3259,6 +3259,18 @@ void              q4_resolve_jni_prefill_env(const char *mode_env,
                                              q4_prefill_mode_t *out_mode,
                                              uint32_t *out_k_super,
                                              uint32_t *out_gpu_share);
+/* v4.0.0 zero-JNI-break env-var helpers (HARMONY_FRSPEC_VOCAB, HARMONY_ENGRAM_LRU_MB, HARMONY_ENGRAM_WARMSEED) */
+struct q4_engram_lru_stats;
+char             *q4_parse_readable_file_env(const char *env_val, bool *out_was_set);
+uint32_t          q4_resolve_jni_engram_lru_mb(const char *env_val,
+                                               double mem_total_mb,
+                                               uint32_t ram_budget_mb,
+                                               bool *out_explicit);
+q4_engine_t      *q4_engine_open_with_frspec_fallback(q4_engine_config_t *ecfg,
+                                                      bool *out_frspec_dropped);
+int64_t           q4_engine_apply_engram_warmseed(q4_engine_t *eng,
+                                                  const char *ws_path,
+                                                  struct q4_engram_lru_stats *out_stats);
 /* Wave-11A-2: auto layer slice (5 on K>=128 v79/cold-UFS for <0.7s/slice watchdog safety, 8 on K>=8) */
 uint32_t     q4_select_auto_layer_slice(uint32_t n_tok, bool is_v79, bool cold_ufs);
 
