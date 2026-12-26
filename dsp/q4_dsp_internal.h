@@ -834,8 +834,8 @@ typedef struct q4_engine_ctx_s {
     /* O(1) tensor dispatch tables */
     q4_tensor_view_t        global_t[Q4_TID_MAX + 1u];
     q4_tensor_view_t        layer_t[Q4_MAX_LAYERS_TOTAL][96]; /* covers IDs 0..95 */
-    q4_tensor_view_t        df_global_t[32];                 /* IDs 100..131 -> idx - 100 */
-    q4_tensor_view_t        df_layer_t[Q4_DF_LAYERS][32];
+    q4_tensor_view_t        df_global_t[40];                 /* IDs 100..139 -> idx - 100 */
+    q4_tensor_view_t        df_layer_t[Q4_DF_LAYERS][40];
 
     /* Precomputed float64 RoPE inv_freq tables */
     double                  qsa_inv_freq[32];  /* N_ROT=64 -> 32 pairs */
@@ -894,7 +894,7 @@ typedef struct q4_engine_ctx_s {
     int8_t                 *act_q8_buf;  /* [act_q8_cap_k, 12288] quantized activation pool */
     float                  *act_d_buf;   /* [act_q8_cap_k, 384] group-32/64 scales */
     int32_t                *act_sum_buf; /* [act_q8_cap_k, 384] group-32/64 sums */
-    uint32_t                act_q8_cap_k;/* >= max(max_batch_k, 8) (safe for DFlash2 B=8!) */
+    uint32_t                act_q8_cap_k;/* >= max(max_batch_k, 16) (safe for DFlash2 B<=16!) */
     uint32_t                scalar_fallbacks;        /* exported via q4_prof_t.reserved[0] */
     uint32_t                tile32_scalar_fallbacks; /* exported via q4_prof_t.reserved[1] */
     uint8_t                *host_exp_scratch[2]; /* Host-ref expert staging (2x2.2MB) */
@@ -1852,8 +1852,8 @@ int  q4_spec_mtp_step_ref(q4_engine_ctx_t *ctx, const float *R_in, const float *
 int  q4_spec_mtp_catchup(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 int  q4_spec_mtp_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 typedef struct q4_df2_top2_out_s {
-    uint32_t tok2[Q4_DF_MAX_DRAFT];
-    float    p2[Q4_DF_MAX_DRAFT];
+    uint32_t tok2[Q4_DF_MAX_DRAFT_B16];
+    float    p2[Q4_DF_MAX_DRAFT_B16];
 } q4_df2_top2_out_t;
 
 /* EG-B3: On-DSP ancestor-closed K<=8 Astra-Tree output (0 B heap) */
@@ -1892,6 +1892,10 @@ int  q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
                                    float *unary_logits_out);
 /* Wave 1K/150 D4a: Exact backward Bellman DP over [ndraft][16][16] transition table. */
 void q4_df2_bellman_dp_solve(const float *p_trans, uint32_t ndraft, float *v_dp);
+/* v4.1: V8 DSpark calibrated confidence head over draft hidden states fn_draft[ndraft, 2048]. */
+int  q4_spec_dflash2_dspark_conf(q4_engine_ctx_t *ctx, const float *fn_draft,
+                                 uint32_t ndraft, uint32_t step_flags,
+                                 float *conf_logits_out, float *conf_probs_out);
 
 /* Wave 2A-3 (EG-B9 + Bitonic Argsort + Zero-Dequant INT8 vrmpy K8 QSA + 4H Lockstep PV) */
 #define Q4_QSA_FP16_TAIL_W     128u
@@ -2570,6 +2574,19 @@ void     q4_hmx_pack_act_quad_u8_v81(const uint8_t *src_4xK, void *dst_q,
 void     q4_hmx_build_fitq_bias_w8a8_v81(uint32_t *bias_512b, const int32_t *sum_w_32,
                                          const uint32_t *l2_w_32, const uint32_t *srow_h32,
                                          float *sc_dc_64, const float *params_2);
+/* v4.1: Native FITQ 2.0 (fq1p5/fq3/fq4 + FP32 s_row) Deep-HMX W8A8/W8A16 kernels. */
+void     q4_hvx_fitq2_fq1p5_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                                uint32_t n_kt_packed, int32_t *sum_w_512,
+                                                uint32_t *l2_w_512);
+void     q4_hvx_fitq2_fq3_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                              uint32_t n_kt_packed, int32_t *sum_w_512,
+                                              uint32_t *l2_w_512);
+void     q4_hmx_build_fitq2_bias_w8a8_f32_v81(uint32_t *bias_512b, const int32_t *sum_w_32,
+                                              const uint32_t *l2_w_32, const float *srow_f32_32,
+                                              float *sc_dc_64, const float *params_2);
+void     q4_hmx_build_fitq2_bias_w8a16_f32_v81(uint32_t *bias_256b, const int32_t *sum_w_32,
+                                               const uint32_t *l2_w_32, const float *srow_f32_32,
+                                               float *sc_dc_64, const float *params_2);
 void     q4_hmx_epi_fitq_w8a8_quad_v81(const uint8_t *out_q_tr0, const float *sc_dc_band,
                                        const float *sx_quad, const float *dc_quad,
                                        float *dst_swz_4);

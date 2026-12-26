@@ -127,14 +127,27 @@ typedef enum q4_op_e {
     Q4_OP_BENCH_KERNEL      = 31, /* Isolated kernel pcycle microbench (C ref vs HVX/HMX .S) */
     Q4_OP_GET_TELEMETRY     = 32, /* Read cumulative counters, clocks, power corner, hit rate */
     Q4_OP_SET_POWER_MODE    = 33, /* Switch DCVS corner: 0=idle/NOM, 1=active/TURBO_L5 */
+    /* 34 = Q4_OP_AUTONOMOUS_SPEC_WAVE (include/q4_spec_wave.h) */
+    Q4_OP_SET_DF2_FRSPEC    = 35, /* v4.1: Configure/observe/reset live DSP draft-only FR-Spec 64K:
+                                   * arg[0]=action (0=disable, 1=enable+reset, 2=observe, 3=reset),
+                                   * arg[1]=static_prefix_end (0=default 60000),
+                                   * arg[2]=tail_hi_start (0=default 248044),
+                                   * arg[3]=n_extra prompt IDs at aux_vaddr (uint32_t[n_extra]). */
 
     Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
 } q4_op_t;
 
 /* Self-macro so #ifndef guards in host/DSP headers evaluate false cleanly */
-#define Q4_OP_DFLY2_LOAD   Q4_OP_DFLY2_LOAD
-#define Q4_OP_DFLY2_DRAFT  Q4_OP_DFLY2_DRAFT
-#define Q4_OP_Q4PC_SLOT_OP Q4_OP_Q4PC_SLOT_OP
+#define Q4_OP_DFLY2_LOAD     Q4_OP_DFLY2_LOAD
+#define Q4_OP_DFLY2_DRAFT    Q4_OP_DFLY2_DRAFT
+#define Q4_OP_Q4PC_SLOT_OP   Q4_OP_Q4PC_SLOT_OP
+#define Q4_OP_SET_DF2_FRSPEC Q4_OP_SET_DF2_FRSPEC
+
+/* Q4_OP_SET_DF2_FRSPEC arg[0] actions */
+#define Q4_FRSPEC_OP_DISABLE 0u
+#define Q4_FRSPEC_OP_ENABLE  1u
+#define Q4_FRSPEC_OP_OBSERVE 2u
+#define Q4_FRSPEC_OP_RESET   3u
 
 /* Completion status codes (stored in int32_t status) */
 typedef enum q4_status_e {
@@ -435,6 +448,8 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_DSP_CAP_HC_FFN_PREFETCH   (1u << 23) /* EG-B4: Zero-shot L->L+1 hc_ffn + router top-16 cold-miss (<=4/layer) prefetch */
 #define Q4_DSP_CAP_DFLY2             (1u << 24) /* EG-B5: Q4DY Zero-KV QSA DFly2 drafter (Q4_OP_DFLY2_LOAD=27 / DRAFT=28) */
 #define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D (1u << 25) /* V7 Wave-13C: full-s_tok QSA accepts Q4_STEP_FLAG_MROPE_3D via arena pos_3d */
+/* bits 26..28: IDLE_DEEP_SLEEP (26), TREEWY_GDN (27), SPEC_WAVE_MFD (28) */
+#define Q4_DSP_CAP_DF2_FRSPEC        (1u << 29) /* v4.1: Live DSP Q4_OP_SET_DF2_FRSPEC (35) + B=16 DFlash2 + Spec-Wave PLE sync */
 
 /* EG-B5 DFly2 Q4_OP_DFLY2_LOAD (arg[1]) & Q4_OP_DFLY2_DRAFT (arg[0], arg[3]) constants */
 #define Q4_DFLY2_LOAD_VERIFY_CRC     (1ULL << 0) /* Verify full Q4DY payload CRC32 at load time (header CRC always verified) */

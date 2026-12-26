@@ -124,8 +124,10 @@ extern "C" {
 #define Q4_DF_ROTARY_DIM       128u
 #define Q4_DF_SLIDING_WINDOW   2048u
 #define Q4_DF_RING_SIZE        2064u
-#define Q4_DF_BLOCK_SIZE       8u     /* 1 anchor + 7 draft masks */
+#define Q4_DF_BLOCK_SIZE       8u     /* Default v4.0.0 block (1 anchor + 7 draft masks) */
 #define Q4_DF_MAX_DRAFT        7u
+#define Q4_DF_MAX_BLOCK_SIZE   16u    /* v4.1 wide B=16 block (1 anchor + 15 draft masks) */
+#define Q4_DF_MAX_DRAFT_B16    15u
 #define Q4_DF_NUM_TAPS         5u
 #define Q4_DF_CONV_KERNEL      2u
 #define Q4_DF_CONV_GROUP_SIZE  16u
@@ -411,6 +413,10 @@ typedef enum q4_scale_dtype_e {
 #define Q4_DF_FLAG_CODEBOOK_ODIRECT     (1u << 1) /* pred/succ codebooks 4KB-aligned for O_DIRECT */
 #define Q4_DF_FLAG_HAS_DRAFT_VOCAB      (1u << 2) /* pruned draft vocab map tensor present */
 #define Q4_DF_FLAG_HAS_EMBED_TOKENS     (1u << 3) /* embedded token table copy included */
+#define Q4_DF_FLAG_EAGLE3_GATED_FUSION  (1u << 4) /* v4.1 V8 EAGLE-3 5-tap gated fusion (TIDs 123..126) */
+#define Q4_DF_FLAG_DSPARK_CONF_HEAD     (1u << 5) /* v4.1 V8 DSpark calibrated confidence head (TIDs 127..133) */
+#define Q4_DF_FLAG_CASCADE_B16          (1u << 6) /* v4.1 V8 B=16 cascade (1 anchor + up to 15 drafts) */
+#define Q4_DF_FLAG_MFD_TREE_B16         (1u << 7) /* v4.1 V8 MFD M=3 mode embeddings (TID 134) */
 
 /* DFlash2 tap_style */
 #define Q4_DF_TAP_BLOCK_OUTPUT          0u /* post-FFN residual stream mean */
@@ -532,6 +538,19 @@ typedef enum q4_tensor_id_e {
     Q4_TID_DF_SEL_SUCC_CB      = 120, /* candidate_selector.successor_codebook [256, 248320] */
     Q4_TID_DF_DRAFT_VOCAB_MAP  = 121, /* optional uint32_t[draft_vocab_size] -> target token id */
     Q4_TID_DF_EMBED_TOKENS     = 122, /* optional embed_tokens copy */
+    /* Additive V8 EAGLE-3 x DFlash2 B=16 + DSpark + MFD tensors (strictly disjoint from 121/122!) */
+    Q4_TID_DF_V8_TAP_NORMS        = 123, /* [5, 2048] per-tap RMSNorm weights */
+    Q4_TID_DF_V8_TAP_GATE_W       = 124, /* [5, 10240] tap gating projection */
+    Q4_TID_DF_V8_TAP_GATE_B       = 125, /* [5] tap gating bias */
+    Q4_TID_DF_V8_FUSION_GATE_PROJ = 126, /* [2048, 10240] gated SiLU fusion projection */
+    Q4_TID_DF_V8_CONF_NORM        = 127, /* [2048] DSpark confidence RMSNorm */
+    Q4_TID_DF_V8_CONF_IN_W        = 128, /* [256, 2048] DSpark confidence hidden proj */
+    Q4_TID_DF_V8_CONF_IN_B        = 129, /* [256] DSpark confidence hidden bias */
+    Q4_TID_DF_V8_CONF_OUT_W       = 130, /* [1, 256] DSpark confidence output proj */
+    Q4_TID_DF_V8_CONF_OUT_B       = 131, /* [1] DSpark confidence output bias */
+    Q4_TID_DF_V8_CONF_CAL_TEMP    = 132, /* [1] DSpark Platt temperature (> 0) */
+    Q4_TID_DF_V8_CONF_CAL_BIAS    = 133, /* [1] DSpark Platt calibration bias */
+    Q4_TID_DF_V8_MODE_EMBD        = 134, /* [3, 2048] MFD M=3 mode embeddings */
 
     Q4_TID_MAX                 = 255
 } q4_tensor_id_t;

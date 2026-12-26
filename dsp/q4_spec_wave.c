@@ -1043,30 +1043,37 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
 
         for (uint32_t i = 0u; i < n_draft_used; ++i) {
             const float *row_logits = scratch->target_logits + (size_t)i * (size_t)vocab;
-            int prc = q4_wave_logits_to_probs(row_logits, vocab,
-                                              shm->sample_cfg.temperature,
-                                              shm->sample_cfg.top_k,
-                                              shm->sample_cfg.top_p,
-                                              shm->sample_cfg.min_p,
-                                              scratch->p_probs_tmp,
-                                              scratch->work_vals,
-                                              scratch->work_ids);
-            if (prc != Q4_WAVE_OK) {
-                exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
-                final_status = prc;
-                step_stopped = true;
-                step_stop_reason = exit_reason;
-                break;
-            }
-
-            const float *q_row = have_all_q
-                                     ? (scratch->draft_q_probs + (size_t)i * (size_t)vocab)
-                                     : NULL;
-            const uint64_t slot_seed = wave_derive_slot_seed(
-                shm->sample_cfg.base_seed, shm->ctrl.wave_id, step, i);
             int32_t out_tok = 0;
-            const bool acc = q4_wave_verify_slot_exact(
-                eff_mode, scratch->p_probs_tmp, q_row, vocab, draft_toks[i], slot_seed, &step_rng, &out_tok);
+            bool acc = false;
+            if (eff_mode == (uint32_t)Q4_WAVE_SAMPLE_GREEDY) {
+                /* 0-ULP exact greedy fast-path: skip full 248K softmax + heapsort + memset! */
+                out_tok = q4_wave_argmax_f32(row_logits, vocab);
+                acc = (out_tok == draft_toks[i]);
+            } else {
+                int prc = q4_wave_logits_to_probs(row_logits, vocab,
+                                                  shm->sample_cfg.temperature,
+                                                  shm->sample_cfg.top_k,
+                                                  shm->sample_cfg.top_p,
+                                                  shm->sample_cfg.min_p,
+                                                  scratch->p_probs_tmp,
+                                                  scratch->work_vals,
+                                                  scratch->work_ids);
+                if (prc != Q4_WAVE_OK) {
+                    exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
+                    final_status = prc;
+                    step_stopped = true;
+                    step_stop_reason = exit_reason;
+                    break;
+                }
+
+                const float *q_row = have_all_q
+                                         ? (scratch->draft_q_probs + (size_t)i * (size_t)vocab)
+                                         : NULL;
+                const uint64_t slot_seed = wave_derive_slot_seed(
+                    shm->sample_cfg.base_seed, shm->ctrl.wave_id, step, i);
+                acc = q4_wave_verify_slot_exact(
+                    eff_mode, scratch->p_probs_tmp, q_row, vocab, draft_toks[i], slot_seed, &step_rng, &out_tok);
+            }
 
             bool is_eos = false;
             const bool is_stop = wave_is_stop_token(&shm->sample_cfg, out_tok, &is_eos);
@@ -1106,7 +1113,12 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         /* 11. All drafted tokens accepted (or K==1) -> emit exact bonus token from slot n_draft_used */
         if (!rejected && !step_stopped && (total_emitted + step_emitted) < max_new_tokens) {
             const float *bonus_logits = scratch->target_logits + (size_t)n_draft_used * (size_t)vocab;
-            int prc = q4_wave_logits_to_probs(bonus_logits, vocab,
+            int32_t bonus_tok = 0;
+            int prc = Q4_WAVE_OK;
+            if (eff_mode == (uint32_t)Q4_WAVE_SAMPLE_GREEDY) {
+                bonus_tok = q4_wave_argmax_f32(bonus_logits, vocab);
+            } else {
+                prc = q4_wave_logits_to_probs(bonus_logits, vocab,
                                               shm->sample_cfg.temperature,
                                               shm->sample_cfg.top_k,
                                               shm->sample_cfg.top_p,
@@ -1114,23 +1126,22 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
                                               scratch->p_probs_tmp,
                                               scratch->work_vals,
                                               scratch->work_ids);
+                if (prc == Q4_WAVE_OK) {
+                    if (eff_mode == (uint32_t)Q4_WAVE_SAMPLE_COUPLED_GUMBEL) {
+                        const uint64_t bseed = wave_derive_slot_seed(
+                            shm->sample_cfg.base_seed, shm->ctrl.wave_id, step, n_draft_used);
+                        bonus_tok = q4_wave_coupled_gumbel_draw(scratch->p_probs_tmp, vocab, bseed);
+                    } else {
+                        bonus_tok = q4_wave_sample_probs(scratch->p_probs_tmp, vocab, &step_rng);
+                    }
+                }
+            }
             if (prc != Q4_WAVE_OK) {
                 exit_reason = (uint32_t)Q4_WAVE_EXIT_ERROR;
                 final_status = prc;
                 step_stopped = true;
                 step_stop_reason = exit_reason;
             } else {
-                int32_t bonus_tok = 0;
-                if (eff_mode == (uint32_t)Q4_WAVE_SAMPLE_GREEDY) {
-                    bonus_tok = q4_wave_argmax_f32(scratch->p_probs_tmp, vocab);
-                } else if (eff_mode == (uint32_t)Q4_WAVE_SAMPLE_COUPLED_GUMBEL) {
-                    const uint64_t bseed = wave_derive_slot_seed(
-                        shm->sample_cfg.base_seed, shm->ctrl.wave_id, step, n_draft_used);
-                    bonus_tok = q4_wave_coupled_gumbel_draw(scratch->p_probs_tmp, vocab, bseed);
-                } else {
-                    bonus_tok = q4_wave_sample_probs(scratch->p_probs_tmp, vocab, &step_rng);
-                }
-
                 bool is_eos = false;
                 const bool is_stop = wave_is_stop_token(&shm->sample_cfg, bonus_tok, &is_eos);
                 q4_wave_spsc_entry_t ent;
