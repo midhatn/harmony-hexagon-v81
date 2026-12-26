@@ -794,19 +794,115 @@ static void test_05_cross_quant_and_cross_model_isolation(const char *root) {
         q4_kv_snapshot_close(m_ks);
     }
 
-    /* Live identity switch via q4_prefix_cache_set_identity purges RAM & disk index */
+    /* Live identity switch via q4_prefix_cache_set_identity purges RAM, disk index, AND DFlash2 KV ring */
     {
-        q4_prefix_cache_t *pc = q4_prefix_cache_open_v41(pc1_dir, &id_258, 16u, 0u, false, 8u, 8u, Q4_MOE_CAL_OFF);
+        char df2_dir[512];
+        snprintf(df2_dir, sizeof(df2_dir), "%s/t5_live_df2", root);
+        q4_prefix_cache_t *pc = q4_prefix_cache_open_v41(df2_dir, &id_258, 16u, 0u, false, 8u, 8u, Q4_MOE_CAL_OFF);
+        CHECK(pc != NULL, "T5 live df2 isolation open_v41");
         q4_prefix_cache_set_ram_slots(pc, 2u);
+
+        synth_fixture_t fx_258;
+        init_fixture(&fx_258, 55u);
+        memset(fx_258.aux, 0xA5, sizeof(fx_258.aux));
+        fx_258.st.df_ctx_len = 16u;
+        fx_258.st.df_epoch   = 7u;
+        CHECK(q4_prefix_cache_save(pc, fx_258.tokens, 16u, Q4_PC_ANCHOR_EXACT, &fx_258.st) == 0,
+              "T5 save 2.58bpw state with 0xA5 DFlash2 ring");
+
+        uint8_t rbuf[64];
+        memset(rbuf, 0, sizeof(rbuf));
+        uint32_t rctx = 0u, rep = 0u;
+        size_t rbytes = 0u;
+        CHECK(q4_prefix_cache_restore_df2_ring(pc, fx_258.tokens, 16u,
+                                               &rctx, &rep, rbuf, sizeof(rbuf), &rbytes) == 1 &&
+              rctx == 16u && rep == 7u && rbytes == sizeof(fx_258.aux) && rbuf[0] == 0xA5u,
+              "T5 DFlash2 ring restores cleanly under matching 2.58bpw identity");
+
         q4_prefix_state_t got; uint32_t ml = 0u;
-        CHECK(q4_prefix_cache_load_best(pc, fx.tokens, 16u, 16u, &got, &ml, NULL) == 1,
+        CHECK(q4_prefix_cache_load_best(pc, fx_258.tokens, 16u, 16u, &got, &ml, NULL) == 1,
               "T5 live hit under 2.58bpw before switch");
         q4_prefix_state_free(&got);
+
+        /* Switch to v4.1 2.00bpw Compact Core identity! */
         CHECK(q4_prefix_cache_set_identity(pc, &mismatches[0]) == 0,
               "T5 live switch to v4.1 2.00bpw identity succeeds");
-        CHECK(q4_prefix_cache_load_best(pc, fx.tokens, 16u, 16u, &got, &ml, NULL) == 0,
+        CHECK(q4_prefix_cache_load_best(pc, fx_258.tokens, 16u, 16u, &got, &ml, NULL) == 0,
               "T5 live switch immediately isolates RAM & disk entries from 2.58bpw");
+
+        /* Direct restore_df2_ring MUST miss (0 cross-quant DFlash2 ring bleed!) */
+        memset(rbuf, 0, sizeof(rbuf));
+        rctx = 99u; rep = 99u; rbytes = 99u;
+        CHECK(q4_prefix_cache_restore_df2_ring(pc, fx_258.tokens, 16u,
+                                               &rctx, &rep, rbuf, sizeof(rbuf), &rbytes) == 0 &&
+              rctx == 0u && rep == 0u && rbytes == 0u,
+              "T5 restore_df2_ring returns 0 after set_identity (zero 2.58bpw ring bleed)");
+
+        /* Save a no-aux 2.00bpw state for the exact same tokens; load_best MUST NOT rehydrate 2.58bpw aux! */
+        synth_fixture_t fx_200 = fx_258;
+        fx_200.st.df_ctx_len = 0u;
+        fx_200.st.df_epoch   = 0u;
+        fx_200.st.aux_data   = NULL;
+        fx_200.st.aux_bytes  = 0ULL;
+        CHECK(q4_prefix_cache_save(pc, fx_200.tokens, 16u, Q4_PC_ANCHOR_EXACT, &fx_200.st) == 0,
+              "T5 save no-aux 2.00bpw state on same tokens");
+
+        /* Check RAM-hit path */
+        CHECK(q4_prefix_cache_load_best(pc, fx_200.tokens, 16u, 16u, &got, &ml, NULL) == 1 &&
+              got.aux_bytes == 0ULL && got.aux_data == NULL &&
+              got.df_ctx_len == 0u && got.df_epoch == 0u,
+              "T5 RAM load_best does not rehydrate stale 2.58bpw DFlash2 ring into 2.00bpw");
+        q4_prefix_state_free(&got);
+
+        /* Drop RAM slots and check disk-hit path too! */
+        q4_prefix_cache_set_ram_slots(pc, 0u);
+        CHECK(q4_prefix_cache_load_best(pc, fx_200.tokens, 16u, 16u, &got, &ml, NULL) == 1 &&
+              got.aux_bytes == 0ULL && got.aux_data == NULL &&
+              got.df_ctx_len == 0u && got.df_epoch == 0u,
+              "T5 disk load_best does not rehydrate stale 2.58bpw DFlash2 ring into 2.00bpw");
+        q4_prefix_state_free(&got);
         q4_prefix_cache_close(pc);
+
+        /* Also verify a failed disk save (destination symlink trap) does NOT pollute df2_ring_cache! */
+        {
+            char fail_dir[512], victim[512], trap_path[640];
+            snprintf(fail_dir, sizeof(fail_dir), "%s/t5_df2_failed_save", root);
+            snprintf(victim, sizeof(victim), "%s/t5_df2_victim.txt", root);
+            CHECK(write_raw_file(victim, "CANARY", 6u), "T5 write failed-save canary");
+            q4_prefix_cache_t *fpc = q4_prefix_cache_open_v41(fail_dir, &id_258, 8u, 0u, false, 8u, 8u, Q4_MOE_CAL_OFF);
+            CHECK(fpc != NULL, "T5 open_v41 for failed-save df2 test");
+            uint8_t psha[32];
+            q4_sha256(fx_258.tokens, sizeof(fx_258.tokens), psha);
+            static const char hx[] = "0123456789abcdef";
+            char hex16[17];
+            for (int hi = 0; hi < 8; hi++) {
+                hex16[hi * 2]     = hx[(psha[hi] >> 4) & 0xFu];
+                hex16[hi * 2 + 1] = hx[psha[hi] & 0xFu];
+            }
+            hex16[16] = '\0';
+            snprintf(trap_path, sizeof(trap_path), "%s/%s_16_exact.q4pc", fail_dir, hex16);
+            CHECK(symlink(victim, trap_path) == 0, "T5 plant destination symlink trap for failed save");
+            CHECK(q4_prefix_cache_save(fpc, fx_258.tokens, 16u, Q4_PC_ANCHOR_EXACT, &fx_258.st) != 0,
+                  "T5 disk save fails closed on destination symlink");
+            CHECK(q4_prefix_cache_restore_df2_ring(fpc, fx_258.tokens, 16u,
+                                                   &rctx, &rep, rbuf, sizeof(rbuf), &rbytes) == 0,
+                  "T5 failed disk save does NOT prematurely populate df2_ring_cache");
+            q4_prefix_cache_close(fpc);
+        }
+
+        /* Also verify RAM-only cache DF2 ring isolation across set_identity */
+        uint8_t fp258[32];
+        CHECK(q4_cache_identity_derive_fp(&id_258, fp258) == 0, "T5 derive fp for RAM-only DF2 test");
+        q4_prefix_cache_t *rpc = q4_prefix_cache_open_ram_only(fp258, 2u, 8u, 8u, Q4_MOE_CAL_OFF);
+        CHECK(rpc != NULL &&
+              q4_prefix_cache_set_identity(rpc, &id_258) == 0 &&
+              q4_prefix_cache_save_ram_only(rpc, fx_258.tokens, 16u, Q4_PC_ANCHOR_EXACT, &fx_258.st) == 0,
+              "T5 RAM-only save under 2.58bpw with DFlash2 ring");
+        CHECK(q4_prefix_cache_set_identity(rpc, &mismatches[0]) == 0 &&
+              q4_prefix_cache_restore_df2_ring(rpc, fx_258.tokens, 16u,
+                                               &rctx, &rep, rbuf, sizeof(rbuf), &rbytes) == 0,
+              "T5 RAM-only set_identity clears DFlash2 ring (zero cross-quant bleed)");
+        q4_prefix_cache_close(rpc);
     }
 }
 
@@ -1161,6 +1257,10 @@ static void *tsan_pc_reader_thread(void *arg) {
         }
         q4_prefix_cache_stats_t ps;
         q4_prefix_cache_get_stats(ctx->pc, &ps);
+        uint32_t dctx = 0u, dep = 0u;
+        size_t dsz = 0u;
+        (void)q4_prefix_cache_restore_df2_ring(ctx->pc, ctx->keys[k], 16u,
+                                               &dctx, &dep, NULL, 0u, &dsz);
         it++;
     }
     return NULL;

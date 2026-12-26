@@ -2064,6 +2064,22 @@ q4_prefix_cache_t *q4_prefix_cache_open_v41(const char *dir_path,
                           moe_top_k, moe_k_train, moe_norm_cal);
 }
 
+static void df2_ring_cache_clear(q4_df2_kv_ring_cache_t *c);
+
+static void pc_df2_ring_bind_key(const uint8_t model_fp[32],
+                                 const uint8_t prefix_sha[32],
+                                 uint8_t out_key[32]) {
+    static const uint8_t dom[16] = {
+        'H','A','R','M','O','N','Y','_','D','F','2','R','_','V','4','1'
+    };
+    q4_sha256_ctx_t ctx;
+    q4_sha256_init(&ctx);
+    q4_sha256_update(&ctx, dom, sizeof(dom));
+    q4_sha256_update(&ctx, model_fp, 32u);
+    q4_sha256_update(&ctx, prefix_sha, 32u);
+    q4_sha256_final(&ctx, out_key);
+}
+
 int q4_prefix_cache_set_identity(q4_prefix_cache_t *pc,
                                  const q4_cache_identity_t *identity) {
     if (!pc || !identity || !q4_cache_identity_validate(identity)) return -1;
@@ -2082,6 +2098,9 @@ int q4_prefix_cache_set_identity(q4_prefix_cache_t *pc,
         }
         pc->n_entries        = 0u;
         pc->total_disk_bytes = 0ULL;
+        if (pc->df2_ring_cache) {
+            df2_ring_cache_clear(pc->df2_ring_cache);
+        }
     }
     pthread_mutex_unlock(&pc->mu);
     return 0;
@@ -2183,13 +2202,6 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
     uint8_t prefix_sha[32];
     q4_sha256(tokens, (size_t)n_tokens * sizeof(int32_t), prefix_sha);
 
-    /* #1689 D6c (nefon v0.5.1): Warm-cache DFlash2 sliding KV ring alongside prefix snapshot */
-    if (pc->df2_ring_cache && state->df_ctx_len > 0u && state->aux_data && state->aux_bytes > 0ULL) {
-        (void)q4_df2_ring_cache_put(pc->df2_ring_cache, prefix_sha, n_tokens,
-                                    state->df_ctx_len, state->df_epoch,
-                                    state->aux_data, (size_t)state->aux_bytes);
-    }
-
     int32_t norm_ng[3];
     norm_ng[0] = (n_tokens >= 3u) ? tokens[n_tokens - 3u] : state->ngram_window[0];
     norm_ng[1] = (n_tokens >= 2u) ? tokens[n_tokens - 2u] : state->ngram_window[1];
@@ -2202,6 +2214,16 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
         uint8_t sr_r = state->moe_top_k ? state->moe_top_k : pc->moe_top_k;
         uint8_t sk_r = state->moe_k_train ? state->moe_k_train : pc->moe_k_train;
         uint8_t sc_r = state->moe_top_k ? state->moe_norm_cal : pc->moe_norm_cal;
+        /* #1689 D6c: bind DFlash2 KV ring to current identity under pc->mu before state_move transfer */
+        if (pc->df2_ring_cache && state->df_ctx_len > 0u &&
+            state->aux_data && state->aux_bytes > 0ULL &&
+            pc_u64_fits_size(state->aux_bytes)) {
+            uint8_t df2_key[32];
+            pc_df2_ring_bind_key(pc->model_fp, prefix_sha, df2_key);
+            (void)q4_df2_ring_cache_put(pc->df2_ring_cache, df2_key, n_tokens,
+                                        state->df_ctx_len, state->df_epoch,
+                                        state->aux_data, (size_t)state->aux_bytes);
+        }
         if (pc->ram_max_slots > 0u) {
             if (state_move) {
                 memcpy(state_move->ngram_window, norm_ng, sizeof(norm_ng));
@@ -2420,6 +2442,16 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
         ie.file_bytes   = fsz;
         ie.last_used_ns = h.created_ns;
         irc = index_add_or_update(pc, &ie);
+    }
+    if (irc == 0 && still_same_id &&
+        pc->df2_ring_cache && disk_state->df_ctx_len > 0u &&
+        disk_state->aux_data && disk_state->aux_bytes > 0ULL &&
+        pc_u64_fits_size(disk_state->aux_bytes)) {
+        uint8_t df2_key[32];
+        pc_df2_ring_bind_key(snap_model_fp, h.prefix_sha256, df2_key);
+        (void)q4_df2_ring_cache_put(pc->df2_ring_cache, df2_key, n_tokens,
+                                    disk_state->df_ctx_len, disk_state->df_epoch,
+                                    disk_state->aux_data, (size_t)disk_state->aux_bytes);
     }
     if (irc == 0 && still_same_id && pc->ram_max_slots > 0u) {
         if (state_move) {
@@ -2774,8 +2806,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
         } else {
             q4_prefix_state_t cloned;
             if (pc_state_clone(&re->state, &cloned) == 0) {
-                uint8_t m_sha[32];
+                uint8_t m_sha[32], ram_model_fp[32];
                 memcpy(m_sha, re->prefix_sha256, 32u);
+                memcpy(ram_model_fp, pc->model_fp, 32u);
                 uint64_t now = pc_next_ts_locked(pc);
                 re->last_used_ns = now;
                 if (match_idx != UINT32_MAX && disk_match_len == ram_match_len) {
@@ -2787,15 +2820,17 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                 if (m_kind == (uint8_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
                 if (m_kind == (uint8_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
                 pthread_mutex_unlock(&pc->mu);
-                /* #1689 D6c (nefon v0.5.1): Rehydrate warm DFlash2 KV ring from 4-slot LRU if absent */
+                /* #1689 D6c (nefon v0.5.1): Rehydrate warm DFlash2 KV ring bound to ram_model_fp */
                 if (pc->df2_ring_cache && (cloned.df_ctx_len == 0u || !cloned.aux_data || cloned.aux_bytes == 0ULL)) {
+                    uint8_t df2_key[32];
+                    pc_df2_ring_bind_key(ram_model_fp, m_sha, df2_key);
                     size_t ring_sz = 0u;
                     uint32_t df_ctx = 0u, df_ep = 0u;
-                    if (q4_df2_ring_cache_get(pc->df2_ring_cache, m_sha, m_ntok,
+                    if (q4_df2_ring_cache_get(pc->df2_ring_cache, df2_key, m_ntok,
                                               &df_ctx, &df_ep, NULL, 0u, &ring_sz) == 1 && ring_sz > 0u) {
                         uint8_t *rbuf = (uint8_t *)malloc(ring_sz);
                         if (rbuf) {
-                            if (q4_df2_ring_cache_get(pc->df2_ring_cache, m_sha, m_ntok,
+                            if (q4_df2_ring_cache_get(pc->df2_ring_cache, df2_key, m_ntok,
                                                       &df_ctx, &df_ep, rbuf, ring_sz, &ring_sz) == 1) {
                                 free(cloned.aux_data);
                                 cloned.aux_data   = rbuf;
@@ -3212,15 +3247,17 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
     if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
     pthread_mutex_unlock(&pc->mu);
 
-    /* #1689 D6c (nefon v0.5.1): Rehydrate warm DFlash2 KV ring from 4-slot LRU if absent on disk */
+    /* #1689 D6c (nefon v0.5.1): Rehydrate warm DFlash2 KV ring bound to snap_model_fp if absent on disk */
     if (pc->df2_ring_cache && (tmp.df_ctx_len == 0u || !tmp.aux_data || tmp.aux_bytes == 0ULL)) {
+        uint8_t df2_key[32];
+        pc_df2_ring_bind_key(snap_model_fp, h.prefix_sha256, df2_key);
         size_t ring_sz = 0u;
         uint32_t df_ctx = 0u, df_ep = 0u;
-        if (q4_df2_ring_cache_get(pc->df2_ring_cache, h.prefix_sha256, h.n_tokens,
+        if (q4_df2_ring_cache_get(pc->df2_ring_cache, df2_key, h.n_tokens,
                                   &df_ctx, &df_ep, NULL, 0u, &ring_sz) == 1 && ring_sz > 0u) {
             uint8_t *rbuf = (uint8_t *)malloc(ring_sz);
             if (rbuf) {
-                if (q4_df2_ring_cache_get(pc->df2_ring_cache, h.prefix_sha256, h.n_tokens,
+                if (q4_df2_ring_cache_get(pc->df2_ring_cache, df2_key, h.n_tokens,
                                           &df_ctx, &df_ep, rbuf, ring_sz, &ring_sz) == 1) {
                     free(tmp.aux_data);
                     tmp.aux_data   = rbuf;
@@ -4868,6 +4905,12 @@ q4_lsc_t *q4_lsc_open(const char *path) {
     if (!path || !path[0]) return NULL;
     int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0) return NULL;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
     (void)fchmod(fd, 0600);
 
     q4_lsc_t *lsc = (q4_lsc_t *)calloc(1, sizeof(*lsc));
@@ -4878,12 +4921,6 @@ q4_lsc_t *q4_lsc_open(const char *path) {
     snprintf(lsc->path, sizeof(lsc->path), "%s", path);
     lsc->fd = fd;
     pthread_mutex_init(&lsc->mu, NULL);
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        q4_lsc_close(lsc);
-        return NULL;
-    }
     const uint64_t fsize = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
 
     bool init_fresh = (fsize == 0ULL);
@@ -5454,6 +5491,19 @@ q4_df2_kv_ring_cache_t *q4_df2_ring_cache_create(uint32_t max_slots, size_t max_
     return c;
 }
 
+static void df2_ring_cache_clear(q4_df2_kv_ring_cache_t *c) {
+    if (!c) return;
+    pthread_mutex_lock(&c->mu);
+    for (uint32_t i = 0u; i < c->max_slots; i++) {
+        if (c->slots[i].used) {
+            df2_ring_evict_slot_locked(c, i, false);
+        }
+    }
+    c->entries     = 0u;
+    c->total_bytes = 0u;
+    pthread_mutex_unlock(&c->mu);
+}
+
 void q4_df2_ring_cache_destroy(q4_df2_kv_ring_cache_t *c) {
     if (!c) return;
     for (uint32_t i = 0u; i < c->max_slots; i++) {
@@ -5590,10 +5640,14 @@ int q4_prefix_cache_save_df2_ring(q4_prefix_cache_t *pc,
         return -1;
     }
     if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return -1;
-    uint8_t psha[32];
+    uint8_t psha[32], df2_key[32];
     q4_sha256(tokens, (size_t)n_tokens * sizeof(int32_t), psha);
-    return q4_df2_ring_cache_put(pc->df2_ring_cache, psha, n_tokens,
-                                 df_ctx_len, df_epoch, ring_data, ring_bytes);
+    pthread_mutex_lock(&pc->mu);
+    pc_df2_ring_bind_key(pc->model_fp, psha, df2_key);
+    int rc = q4_df2_ring_cache_put(pc->df2_ring_cache, df2_key, n_tokens,
+                                   df_ctx_len, df_epoch, ring_data, ring_bytes);
+    pthread_mutex_unlock(&pc->mu);
+    return rc;
 }
 
 int q4_prefix_cache_restore_df2_ring(q4_prefix_cache_t *pc,
@@ -5609,11 +5663,15 @@ int q4_prefix_cache_restore_df2_ring(q4_prefix_cache_t *pc,
     if (out_ring_bytes) *out_ring_bytes = 0u;
     if (!pc || !pc->df2_ring_cache || !tokens || n_tokens == 0u) return -1;
     if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return 0;
-    uint8_t psha[32];
+    uint8_t psha[32], df2_key[32];
     q4_sha256(tokens, (size_t)n_tokens * sizeof(int32_t), psha);
-    return q4_df2_ring_cache_get(pc->df2_ring_cache, psha, n_tokens,
-                                 out_df_ctx_len, out_df_epoch,
-                                 dst_buf, dst_cap, out_ring_bytes);
+    pthread_mutex_lock(&pc->mu);
+    pc_df2_ring_bind_key(pc->model_fp, psha, df2_key);
+    int rc = q4_df2_ring_cache_get(pc->df2_ring_cache, df2_key, n_tokens,
+                                   out_df_ctx_len, out_df_epoch,
+                                   dst_buf, dst_cap, out_ring_bytes);
+    pthread_mutex_unlock(&pc->mu);
+    return rc;
 }
 
 void q4_prefix_cache_df2_ring_stats(const q4_prefix_cache_t *pc,
