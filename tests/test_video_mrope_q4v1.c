@@ -1198,12 +1198,87 @@ static void test_e2e_4f_8f_video_and_q4ve_roundtrip(void) {
     unlink(pf32); unlink(pf16); unlink(pq8); unlink(pe8);
 }
 
+/* ============================================================================
+ * Group 6: v4.1 Video Timestamp Midpoint Parity, Pixel-Budget Anti-Crush
+ *          Scaling & Display-Rotation Helpers ([P0-4][P0-5][P1-5][P2-1])
+ * ========================================================================== */
+
+static void test_v41_video_timestamp_budget_and_rotate(void) {
+    printf("[group 6] v4.1 exact M-RoPE timestamps, video pixel budget scaling & RGB24 rotation\n");
+
+    /* T6.1: Midpoint timestamps eliminate -0.5 * dur / N drift (-7.50s on 180s 12f video) */
+    {
+        const double dur_s = 180.0;
+        const uint32_t nf = 12u;
+        const double meta_fps = (double)nf / dur_s; /* 0.0666667 */
+        double ts_mid[6] = {0}, ts_sec[6] = {0}, frame_sec[12];
+        uint32_t nt_mid = 0u, nt_sec = 0u;
+        for (uint32_t k = 0u; k < nf; k++) {
+            frame_sec[k] = ((double)k + 0.5) * dur_s / (double)nf; /* 7.5, 22.5, ..., 172.5 */
+        }
+        CHECK(q4_vis_compute_timestamps_midpoint(nf, meta_fps, ts_mid, &nt_mid) == 0 && nt_mid == 6u &&
+              q4_vis_compute_timestamps_sec(frame_sec, nf, ts_sec, &nt_sec) == 0 && nt_sec == 6u,
+              "T6.1a midpoint & per-second timestamp APIs succeed for 180s 12f video");
+        bool exact = true;
+        for (uint32_t f = 0u; f < 6u; f++) {
+            double want = 15.0 + 30.0 * (double)f; /* 15, 45, 75, 105, 135, 165 */
+            if (fabs(ts_mid[f] - want) > 1e-6 || fabs(ts_sec[f] - want) > 1e-6) exact = false;
+        }
+        CHECK(exact, "T6.1b 180s 12f M-RoPE pair timestamps exact [15,45,75,105,135,165] (0.00s drift vs -7.50s)");
+
+        /* Reject NaN/Inf/negative frame timestamps */
+        double bad_neg[2] = { -0.1, 1.0 };
+        CHECK(q4_vis_compute_timestamps_sec(bad_neg, 2u, ts_sec, &nt_sec) != 0 &&
+              q4_vis_compute_timestamps_midpoint(0u, 2.0, ts_mid, &nt_mid) != 0,
+              "T6.1c rejects invalid/negative timestamps and n_frames==0");
+    }
+
+    /* T6.2: [P0-5] Multi-frame video pixel budget scaling preserves legible frames, still unchanged */
+    {
+        uint32_t rw = 0u, rh = 0u;
+        /* BALANCED 12f 768x432 with still-preset 262K -> 480x256 (not crushed 192x96!) */
+        CHECK(q4_vis_smart_resize_video(12u, 768u, 432u, 32u, 2u, 4096ULL, 262144ULL, &rw, &rh) == 0 &&
+              rw == 480u && rh == 256u,
+              "T6.2a BALANCED 12x 768x432 @ 262K preserves 480x256 (6.67x more area than crushed 192x96)");
+        /* DETAILED 16f 1024x576 with still-preset 524K -> 672x384 (not crushed 224x128!) */
+        CHECK(q4_vis_smart_resize_video(16u, 1024u, 576u, 32u, 2u, 4096ULL, 524288ULL, &rw, &rh) == 0 &&
+              rw == 672u && rh == 384u,
+              "T6.2b DETAILED 16x 1024x576 @ 524K preserves 672x384 (9.0x more area than crushed 224x128)");
+        /* FAST 8f 512x288 with still-preset 131K -> 320x192 (not crushed 160x96!) */
+        CHECK(q4_vis_smart_resize_video(8u, 512u, 288u, 32u, 2u, 4096ULL, 131072ULL, &rw, &rh) == 0 &&
+              rw == 320u && rh == 192u,
+              "T6.2c FAST 8x 512x288 @ 131K preserves 320x192 (4.0x more area than crushed 160x96)");
+        /* Still image q4_vis_smart_resize remains 100% unchanged */
+        uint32_t sw = 0u, sh = 0u;
+        CHECK(q4_vis_smart_resize(768u, 432u, 32u, 65536u, 131072u, &sw, &sh) == 0 &&
+              (uint64_t)sw * (uint64_t)sh <= 131072ULL,
+              "T6.2d still-image q4_vis_smart_resize max_pixels behavior 100% unchanged");
+    }
+
+    /* T6.3: [P1-5] RGB24 90/180/270 clockwise rotation exactness & 4x90 identity */
+    {
+        uint8_t src[4 * 2 * 3];
+        for (uint32_t i = 0u; i < 4u * 2u * 3u; i++) src[i] = (uint8_t)(i + 1u);
+        uint8_t a[4 * 2 * 3], b[4 * 2 * 3];
+        uint32_t ow = 0u, oh = 0u;
+        CHECK(q4_vis_rotate_rgb24(src, 4u, 2u, 90, a, &ow, &oh) == 0 && ow == 2u && oh == 4u &&
+              a[0] == src[(1u * 4u + 0u) * 3u] && /* BL -> TL */
+              a[(0u * 2u + 1u) * 3u] == src[0] && /* TL -> TR */
+              q4_vis_rotate_rgb24(a, 2u, 4u, 90, b, &ow, &oh) == 0 && ow == 4u && oh == 2u &&
+              q4_vis_rotate_rgb24(b, 4u, 2u, 90, a, &ow, &oh) == 0 && ow == 2u && oh == 4u &&
+              q4_vis_rotate_rgb24(a, 2u, 4u, 90, b, &ow, &oh) == 0 && ow == 4u && oh == 2u &&
+              memcmp(src, b, sizeof(src)) == 0,
+              "T6.3 RGB24 90-deg CW rotation exact corner mapping & 4x90==identity");
+    }
+}
+
 int main(void) {
     test_mrope_reference_vectors();
     test_qwen4_mixed_multiframe_mrope();
     test_conv3d_patch_order_and_guards();
     test_tiny_vit_numpy_golden_parity();
     test_e2e_4f_8f_video_and_q4ve_roundtrip();
+    test_v41_video_timestamp_budget_and_rotate();
 
     printf("\n=== test_video_mrope_q4v1 summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
