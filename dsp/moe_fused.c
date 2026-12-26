@@ -1207,18 +1207,18 @@ typedef struct __attribute__((aligned(128))) moe_fitq_pipe_ws_s {
     moe_layer_u8_cache_t  u8c;
     q4_fitq_scratch_t     fq_ws;
     moe_fitq_meta_t       meta[2];
-    float                 tmp_band[4u * 512u];
-    int8_t                gu_xq_strip[4u * 2048u];
-    uint8_t               cached_gu_signs[256u];
-    uint8_t               fallback_mask[Q4_NUM_EXPERTS];
-    int8_t                gu_xq_all[Q4_MAX_BATCH_K * 2048u];
-    float                 gu_sc_all[Q4_MAX_BATCH_K];
-    int32_t               gu_sum_all[Q4_MAX_BATCH_K];
+    float                 tmp_band[4u * 512u]              __attribute__((aligned(128)));
+    int8_t                gu_xq_strip[4u * 2048u]          __attribute__((aligned(128)));
+    uint8_t               cached_gu_signs[256u]            __attribute__((aligned(128)));
+    uint8_t               fallback_mask[Q4_NUM_EXPERTS]    __attribute__((aligned(128)));
+    int8_t                gu_xq_all[Q4_MAX_BATCH_K * 2048u] __attribute__((aligned(128)));
+    float                 gu_sc_all[Q4_MAX_BATCH_K]        __attribute__((aligned(128)));
+    int32_t               gu_sum_all[Q4_MAX_BATCH_K]       __attribute__((aligned(128)));
     /* v4.1: FTQ2 (Q4_LAYOUT_HVX_FITQ2_32) dedicated aligned buffers (0 VTCM, 0 stack!) */
-    float                 f32_acc_pool[12u * 4u * 512u];
-    int32_t               blk_acc_tmp[8u * 4u * 512u];
-    float                 gu_sc_blk_all[Q4_MAX_BATCH_K * 16u];
-    int32_t               gu_sum_blk_all[Q4_MAX_BATCH_K * 16u];
+    float                 f32_acc_pool[12u * 4u * 512u]    __attribute__((aligned(128)));
+    int32_t               blk_acc_tmp[8u * 4u * 512u]      __attribute__((aligned(128)));
+    float                 gu_sc_blk_all[Q4_MAX_BATCH_K * 16u] __attribute__((aligned(128)));
+    int32_t               gu_sum_blk_all[Q4_MAX_BATCH_K * 16u] __attribute__((aligned(128)));
 } moe_fitq_pipe_ws_t;
 
 static inline int moe_is_pipe_fitq_layout(uint8_t lm) {
@@ -1268,7 +1268,8 @@ static void moe_fitq_load_gu_meta(const uint8_t *ebase, const q4_expert_desc_t *
         if ((hg2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u ||
             (hu2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return;
         if (hg2.rot_in != hu2.rot_in ||
-            (hg2.rot_in != 512u && hg2.rot_in != 128u && hg2.rot_in != 1u)) return;
+            (hg2.rot_in != 2048u && hg2.rot_in != 1024u && hg2.rot_in != 512u &&
+             hg2.rot_in != 256u  && hg2.rot_in != 128u  && hg2.rot_in != 1u)) return;
         const uint32_t bg = q4_fitq2_eff_a8_block(2048u, hg2.a8_block_size);
         const uint32_t bu = q4_fitq2_eff_a8_block(2048u, hu2.a8_block_size);
         if (bg != bu || (bg != 128u && bg != 2048u)) return;
@@ -3869,7 +3870,7 @@ static void moe_u8_cache_setup(q4_engine_ctx_t *ctx, moe_layer_u8_cache_t *u8c,
     u8c->sx_all     = (float   *)(base + u8_b);
     u8c->sum_all    = (int32_t *)(base + u8_b + arr_b);
     u8c->l2_all     = (float   *)(base + u8_b + 2u * arr_b);
-    if (core_b + dn_b <= pool_b) {
+    if (core_b + dn_b <= avail_b) {
         uint8_t *db      = base + core_b;
         u8c->dn_u8_all   = db;
         u8c->dn_sx_all   = (float *)(db + dn_u8_b);
@@ -3894,7 +3895,7 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
         ctx->buf_fitq_pipe_ws = moe_alloc_aligned_128(sizeof(moe_fitq_pipe_ws_t));
         ctx->buf_fitq_pipe_ws_bytes = ctx->buf_fitq_pipe_ws ? sizeof(moe_fitq_pipe_ws_t) : 0u;
         if (ctx->buf_fitq_pipe_ws) {
-            memset(&((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c, 0, sizeof(moe_layer_u8_cache_t));
+            memset(ctx->buf_fitq_pipe_ws, 0, sizeof(moe_fitq_pipe_ws_t));
         }
     }
     if (!ctx->buf_fitq_pipe_ws) return Q4_ERR_INTERNAL;
