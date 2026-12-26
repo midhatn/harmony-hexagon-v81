@@ -7768,6 +7768,7 @@ struct q4_engine {
     q4_wave_host_ctx_t  wave_host_ctx;
     bool                wave_host_inited;
     uint64_t            wave_ple_syncs;
+    int32_t             wave_last_ple_prev2[2];
     q4_moe_lookahead_t *moe_lookahead;
     q4_ace_ctx_t       *ace_ctx;
 
@@ -23712,7 +23713,17 @@ bool q4_engine_has_frspec(const q4_engine_t *eng) {
 void q4_engine_frspec_reset_turn(q4_engine_t *eng) {
     if (!eng || !eng->frspec_active) return;
     q4_frspec_dyn_reset(&eng->frspec_dyn);
-    (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_RESET, 0u, 0u, NULL, 0u, NULL);
+    if (q4_engine_supports_df2_frspec(eng) && !eng->frspec_dsp_unsupported) {
+        if (!eng->frspec_dsp_synced) {
+            /* Re-enable DSP FR-Spec cleanly on the new turn after a prior-turn overflow DISABLE */
+            (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_ENABLE,
+                                               eng->frspec_dyn.m_static,
+                                               eng->frspec_dyn.tail_hi_start,
+                                               NULL, 0u, NULL);
+        } else {
+            (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_RESET, 0u, 0u, NULL, 0u, NULL);
+        }
+    }
 }
 
 uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
@@ -23724,18 +23735,24 @@ uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
 
     const bool sync_dsp = q4_engine_supports_df2_frspec(eng) && !eng->frspec_dsp_unsupported;
     if (sync_dsp) {
+        const bool was_overflow = eng->frspec_dyn.overflow;
         uint32_t new_ids[256];
         uint32_t off = 0u;
         while (off < n_toks && !eng->frspec_dyn.overflow) {
             const uint32_t chunk = (n_toks - off > 256u) ? 256u : (n_toks - off);
             const uint32_t got = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab,
                                                        toks + off, chunk, new_ids, 256u);
-            if (got > 0u) {
+            if (got > 0u && !eng->frspec_dyn.overflow) {
                 (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_OBSERVE,
                                                    0u, 0u, new_ids, got, NULL);
             }
             added += got;
             off += chunk;
+        }
+        if (eng->frspec_dyn.overflow && (!was_overflow || eng->frspec_dsp_synced)) {
+            /* Fail closed on DSP in lockstep with host overflow so DSP never prunes stale vocab */
+            (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_DISABLE,
+                                               0u, 0u, NULL, 0u, NULL);
         }
     } else {
         added = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab, toks, n_toks, NULL, 0u);
@@ -23883,8 +23900,9 @@ typedef struct eng_wave_ple_bridge {
     q4_wave_tokens_cb_t  user_toks_cb;
     void                *user_toks_ctx;
     uint32_t             init_seq_pos;
-    int32_t              seed_prev2[2]; /* Committed tokens at init_seq_pos-2 and init_seq_pos-1 */
-    int32_t              emitted_toks[Q4_SPEC_WAVE_SPSC_CAP];
+    int32_t              init_anchor_tok; /* Committed KV input token at init_seq_pos */
+    int32_t              seed_prev2[2];   /* Committed KV input tokens at init_seq_pos-2 and init_seq_pos-1 */
+    int32_t              emitted_toks[Q4_SPEC_WAVE_SPSC_CAP]; /* Next-tokens emitted at ent.seq_pos */
     uint32_t             n_emitted;
 } eng_wave_ple_bridge_t;
 
@@ -23913,10 +23931,17 @@ static void eng_wave_tokens_proxy_cb(void *user,
     }
 }
 
+/* Lookup the exact committed KV input token at position `target_pos`:
+ *   - target_pos == init_seq_pos      -> init_anchor_tok (T_P)
+ *   - target_pos >  init_seq_pos      -> next-token emitted at ent.seq_pos == target_pos - 1
+ *   - target_pos == init_seq_pos - 1  -> seed_prev2[1]
+ *   - target_pos == init_seq_pos - 2  -> seed_prev2[0] */
 static int32_t eng_wave_lookup_prev_tok(const eng_wave_ple_bridge_t *br, uint32_t target_pos) {
     if (!br) return -1;
-    if (target_pos >= br->init_seq_pos) {
-        uint32_t off = target_pos - br->init_seq_pos;
+    if (target_pos == br->init_seq_pos) return br->init_anchor_tok;
+    if (target_pos > br->init_seq_pos) {
+        const uint32_t emit_pos = target_pos - 1u;
+        const uint32_t off      = emit_pos - br->init_seq_pos;
         if (off < br->n_emitted) return br->emitted_toks[off];
         /* Peek unread DSP SPSC entries (host has acquire visibility from req_seq!) */
         if (br->shm) {
@@ -23926,7 +23951,7 @@ static int32_t eng_wave_lookup_prev_tok(const eng_wave_ple_bridge_t *br, uint32_
             if (avail > Q4_SPEC_WAVE_SPSC_CAP) avail = Q4_SPEC_WAVE_SPSC_CAP;
             for (uint32_t i = 0u; i < avail; i++) {
                 const q4_wave_spsc_entry_t *e = &br->shm->spsc.entries[(r + i) & Q4_SPEC_WAVE_SPSC_MASK];
-                if (e->seq_pos == target_pos) return e->token_id;
+                if (e->seq_pos == emit_pos) return e->token_id;
             }
         }
         return -1;
@@ -23934,6 +23959,19 @@ static int32_t eng_wave_lookup_prev_tok(const eng_wave_ple_bridge_t *br, uint32_
     if (target_pos + 1u == br->init_seq_pos) return br->seed_prev2[1];
     if (target_pos + 2u == br->init_seq_pos) return br->seed_prev2[0];
     return -1;
+}
+
+static void eng_wave_commit_hist(q4_engine_t *eng, const eng_wave_ple_bridge_t *br) {
+    if (!eng || !br || br->n_emitted == 0u) return;
+    /* Committed KV inputs at [init_seq_pos .. init_seq_pos + n_emitted - 1] are
+     * [init_anchor_tok, emitted_toks[0 .. n_emitted - 2]] (length == n_emitted). */
+    const uint32_t n = (br->n_emitted <= Q4_SPEC_WAVE_SPSC_CAP) ? br->n_emitted : Q4_SPEC_WAVE_SPSC_CAP;
+    int32_t committed_in[Q4_SPEC_WAVE_SPSC_CAP];
+    committed_in[0] = br->init_anchor_tok;
+    for (uint32_t i = 1u; i < n; i++) {
+        committed_in[i] = br->emitted_toks[i - 1u];
+    }
+    eng_hist_record(eng, br->init_seq_pos, committed_in, n, NULL, 0u);
 }
 
 static int eng_wave_ple_fetch_cb(void *user,
@@ -23946,6 +23984,10 @@ static int eng_wave_ple_fetch_cb(void *user,
     }
     q4_engine_t *eng = br->eng;
     eng->wave_ple_syncs++;
+    const int32_t prev_m2 = (seq_pos >= 2u) ? eng_wave_lookup_prev_tok(br, seq_pos - 2u) : -1;
+    const int32_t prev_m1 = (seq_pos >= 1u) ? eng_wave_lookup_prev_tok(br, seq_pos - 1u) : -1;
+    eng->wave_last_ple_prev2[0] = prev_m2;
+    eng->wave_last_ple_prev2[1] = prev_m1;
     if (br->custom_fn) {
         int rc = br->custom_fn(br->custom_user, seq_pos, token_ids, n_tokens);
         if (rc == Q4_WAVE_OK && eng->io_scratch_host && eng->io_scratch_fd >= 0 &&
@@ -23959,8 +24001,8 @@ static int eng_wave_ple_fetch_cb(void *user,
         float *ple_dst = (float *)(eng->io_scratch_host + eng->io_lo.ple_emb_off);
         /* Exact rolling 2-token history prefix + K candidate tokens across multi-step waves */
         int32_t hist_win[Q4_SPEC_WAVE_MAX_K + 2u];
-        hist_win[0] = (seq_pos >= 2u) ? eng_wave_lookup_prev_tok(br, seq_pos - 2u) : -1;
-        hist_win[1] = (seq_pos >= 1u) ? eng_wave_lookup_prev_tok(br, seq_pos - 1u) : -1;
+        hist_win[0] = prev_m2;
+        hist_win[1] = prev_m1;
         for (uint32_t i = 0u; i < n_tokens; i++) hist_win[2u + i] = token_ids[i];
         int job = q4_engram_prefetch_async(eng->engram, hist_win, (size_t)n_tokens + 2u,
                                            2u, (size_t)n_tokens, ple_dst, NULL);
@@ -24018,15 +24060,23 @@ int q4_engine_run_spec_wave(q4_engine_t *eng,
 
     eng_wave_ple_bridge_t ple_br;
     memset(&ple_br, 0, sizeof(ple_br));
-    ple_br.eng           = eng;
-    ple_br.shm           = shm;
-    ple_br.custom_fn     = custom_ple_fn_opt;
-    ple_br.custom_user   = custom_ple_user_opt;
-    ple_br.user_toks_cb  = on_tokens_cb_opt;
-    ple_br.user_toks_ctx = on_tokens_user_opt;
-    ple_br.init_seq_pos  = seq_pos;
-    ple_br.seed_prev2[0] = (eng->hist_len >= 2u) ? eng->hist_tokens[eng->hist_len - 2u] : eng->last_ngram[0];
-    ple_br.seed_prev2[1] = (eng->hist_len >= 1u) ? eng->hist_tokens[eng->hist_len - 1u] : eng->last_ngram[1];
+    ple_br.eng             = eng;
+    ple_br.shm             = shm;
+    ple_br.custom_fn       = custom_ple_fn_opt;
+    ple_br.custom_user     = custom_ple_user_opt;
+    ple_br.user_toks_cb    = on_tokens_cb_opt;
+    ple_br.user_toks_ctx   = on_tokens_user_opt;
+    ple_br.init_seq_pos    = seq_pos;
+    ple_br.init_anchor_tok = anchor_token_id;
+    if (seq_pos <= (uint32_t)eng->hist_len && eng->hist_tokens) {
+        ple_br.seed_prev2[0] = (seq_pos >= 2u) ? eng->hist_tokens[seq_pos - 2u] : -1;
+        ple_br.seed_prev2[1] = (seq_pos >= 1u) ? eng->hist_tokens[seq_pos - 1u] : -1;
+    } else {
+        ple_br.seed_prev2[0] = (eng->hist_len >= 2u && eng->hist_tokens)
+                             ? eng->hist_tokens[eng->hist_len - 2u] : eng->last_ngram[0];
+        ple_br.seed_prev2[1] = (eng->hist_len >= 1u && eng->hist_tokens)
+                             ? eng->hist_tokens[eng->hist_len - 1u] : eng->last_ngram[1];
+    }
 
     if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
         uint32_t eff_k = Q4_SPEC_WAVE_MAX_K;
@@ -24073,9 +24123,7 @@ int q4_engine_run_spec_wave(q4_engine_t *eng,
         if (rem_n > 0u) {
             eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
         }
-        if (ple_br.n_emitted > 0u) {
-            eng_hist_record(eng, seq_pos, ple_br.emitted_toks, ple_br.n_emitted, NULL, 0u);
-        }
+        eng_wave_commit_hist(eng, &ple_br);
         if (out_result) *out_result = shm->result;
         if (shm->result.final_seq_pos > eng->kv_pos) {
             eng->kv_pos     = shm->result.final_seq_pos;
@@ -24188,13 +24236,28 @@ int q4_engine_run_spec_wave(q4_engine_t *eng,
     if (rem_n > 0u) {
         eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
     }
-    if (ple_br.n_emitted > 0u) {
-        eng_hist_record(eng, seq_pos, ple_br.emitted_toks, ple_br.n_emitted, NULL, 0u);
-    }
+    eng_wave_commit_hist(eng, &ple_br);
     if (out_result) *out_result = shm->result;
     eng->kv_pos     = cur_pos;
     eng->last_token = cur_anc;
     return (rrc == Q4_WAVE_OK) ? 0 : -1;
+}
+
+void q4_engine_wave_last_ple_prev2(const q4_engine_t *eng, int32_t out_prev2[2]) {
+    if (!out_prev2) return;
+    if (!eng) { out_prev2[0] = -1; out_prev2[1] = -1; return; }
+    out_prev2[0] = eng->wave_last_ple_prev2[0];
+    out_prev2[1] = eng->wave_last_ple_prev2[1];
+}
+
+size_t q4_engine_copy_live_hist(const q4_engine_t *eng, int32_t *out_toks, size_t cap) {
+    if (!eng || !eng->hist_tokens || eng->hist_len == 0u) return 0u;
+    size_t n = eng->hist_len;
+    if (out_toks && cap > 0u) {
+        size_t cp = (n < cap) ? n : cap;
+        memcpy(out_toks, eng->hist_tokens, cp * sizeof(int32_t));
+    }
+    return n;
 }
 
 q4_moe_lookahead_t *q4_engine_moe_lookahead(q4_engine_t *eng) {

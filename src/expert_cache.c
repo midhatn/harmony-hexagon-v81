@@ -5496,8 +5496,9 @@ int q4_ecache_prepare_layer(q4_expert_cache_t *ec,
                     ec_slot_t *ms = &ec->t1_slots[msid];
                     if (ms->in_flight > 0u) ms->in_flight--;
                     if (ms->expert_key != EC_INVALID_KEY) {
-                        if (ec->key_to_t1[ms->expert_key] == msid)
-                            ec->key_to_t1[ms->expert_key] = EC_INVALID_SLOT;
+                        const uint32_t fk = ms->expert_key;
+                        if (ec->key_to_t1[fk] == msid)
+                            ec->key_to_t1[fk] = EC_INVALID_SLOT;
                         ec_class_t *cl = &ec->t1_cls[ms->size_class];
                         if (ms->seg == EC_SEG_PROB) t1l_remove(ec->t1_slots, &cl->prob, msid);
                         else if (ms->seg == EC_SEG_PROT) t1l_remove(ec->t1_slots, &cl->prot, msid);
@@ -5506,6 +5507,7 @@ int q4_ecache_prepare_layer(q4_expert_cache_t *ec,
                         ms->prefetched = 0u;
                         ms->cold_admit = 0u;
                         ms->needs_dmabuf_sync = 0u;
+                        ec_l1d_sync_key_locked(ec, fk);
                         if (ec->t1_used > 0u) ec->t1_used--;
                         if (ms->in_flight == 0u) t1l_push_front(ec->t1_slots, &cl->free_list, msid);
                     }
@@ -5547,8 +5549,9 @@ int q4_ecache_prepare_layer(q4_expert_cache_t *ec,
                 ec_slot_t *ms = &ec->t1_slots[msid];
                 if (ms->in_flight > 0u) ms->in_flight--;
                 if (ms->expert_key != EC_INVALID_KEY) {
-                    if (ec->key_to_t1[ms->expert_key] == msid)
-                        ec->key_to_t1[ms->expert_key] = EC_INVALID_SLOT;
+                    const uint32_t fk = ms->expert_key;
+                    if (ec->key_to_t1[fk] == msid)
+                        ec->key_to_t1[fk] = EC_INVALID_SLOT;
                     ec_class_t *cl = &ec->t1_cls[ms->size_class];
                     if (ms->seg == EC_SEG_PROB) t1l_remove(ec->t1_slots, &cl->prob, msid);
                     else if (ms->seg == EC_SEG_PROT) t1l_remove(ec->t1_slots, &cl->prot, msid);
@@ -5557,6 +5560,7 @@ int q4_ecache_prepare_layer(q4_expert_cache_t *ec,
                     ms->prefetched = 0u;
                     ms->cold_admit = 0u;
                     ms->needs_dmabuf_sync = 0u;
+                    ec_l1d_sync_key_locked(ec, fk);
                     if (ec->t1_used > 0u) ec->t1_used--;
                     if (ms->in_flight == 0u) t1l_push_front(ec->t1_slots, &cl->free_list, msid);
                 }
@@ -5736,8 +5740,9 @@ static void ec_rollback_prefetch_tasks(q4_expert_cache_t *ec,
             ec_t2_slot_t *ts = &ec->t2_slots[sid];
             if (ts->in_flight > 0u) ts->in_flight--;
             if (ts->expert_key != EC_INVALID_KEY) {
-                if (ec->key_to_t2[ts->expert_key] == sid) {
-                    ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+                const uint32_t fk = ts->expert_key;
+                if (ec->key_to_t2[fk] == sid) {
+                    ec->key_to_t2[fk] = EC_INVALID_SLOT;
                 }
                 ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                 if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
@@ -5747,6 +5752,7 @@ static void ec_rollback_prefetch_tasks(q4_expert_cache_t *ec,
                 ts->prefetched        = 0u;
                 ts->cold_admit        = 0u;
                 ts->needs_dmabuf_sync = 0u;
+                ec_l1d_sync_key_locked(ec, fk);
                 if (ec->t2_used > 0u) ec->t2_used--;
                 if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
             }
@@ -5756,8 +5762,9 @@ static void ec_rollback_prefetch_tasks(q4_expert_cache_t *ec,
             ec_slot_t *s = &ec->t1_slots[sid];
             if (s->in_flight > 0u) s->in_flight--;
             if (s->expert_key != EC_INVALID_KEY) {
-                if (ec->key_to_t1[s->expert_key] == sid) {
-                    ec->key_to_t1[s->expert_key] = EC_INVALID_SLOT;
+                const uint32_t fk = s->expert_key;
+                if (ec->key_to_t1[fk] == sid) {
+                    ec->key_to_t1[fk] = EC_INVALID_SLOT;
                 }
                 ec_class_t *cl = &ec->t1_cls[s->size_class];
                 if (s->seg == EC_SEG_PROB) t1l_remove(ec->t1_slots, &cl->prob, sid);
@@ -5767,6 +5774,7 @@ static void ec_rollback_prefetch_tasks(q4_expert_cache_t *ec,
                 s->prefetched        = 0u;
                 s->cold_admit        = 0u;
                 s->needs_dmabuf_sync = 0u;
+                ec_l1d_sync_key_locked(ec, fk);
                 if (ec->t1_used > 0u) ec->t1_used--;
                 if (s->in_flight == 0u) t1l_push_front(ec->t1_slots, &cl->free_list, sid);
             }
@@ -5787,8 +5795,9 @@ static void ec_rollback_async_t2_tasks(q4_expert_cache_t *ec,
         ec_t2_slot_t *ts = &ec->t2_slots[sid];
         if (ts->in_flight > 0u) ts->in_flight--;
         if (ts->expert_key != EC_INVALID_KEY) {
-            if (ec->key_to_t2[ts->expert_key] == sid) {
-                ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+            const uint32_t fk = ts->expert_key;
+            if (ec->key_to_t2[fk] == sid) {
+                ec->key_to_t2[fk] = EC_INVALID_SLOT;
             }
             ec_class_t *tcl = &ec->t2_cls[ts->size_class];
             if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
@@ -5797,6 +5806,7 @@ static void ec_rollback_async_t2_tasks(q4_expert_cache_t *ec,
             ts->expert_key        = EC_INVALID_KEY;
             ts->prefetched        = 0u;
             ts->needs_dmabuf_sync = 0u;
+            ec_l1d_sync_key_locked(ec, fk);
             if (ec->t2_used > 0u) ec->t2_used--;
             if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
         }
@@ -5816,8 +5826,9 @@ static void ec_rollback_sync_preload_tasks(q4_expert_cache_t *ec,
             if (sid >= ec->t2_total) continue;
             ec_t2_slot_t *ts = &ec->t2_slots[sid];
             if (ts->expert_key != EC_INVALID_KEY) {
-                if (ec->key_to_t2[ts->expert_key] == sid) {
-                    ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+                const uint32_t fk = ts->expert_key;
+                if (ec->key_to_t2[fk] == sid) {
+                    ec->key_to_t2[fk] = EC_INVALID_SLOT;
                 }
                 ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                 if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
@@ -5825,6 +5836,7 @@ static void ec_rollback_sync_preload_tasks(q4_expert_cache_t *ec,
                 ts->seg        = EC_SEG_NONE;
                 ts->expert_key = EC_INVALID_KEY;
                 ts->prefetched = 0u;
+                ec_l1d_sync_key_locked(ec, fk);
                 if (ec->t2_used > 0u) ec->t2_used--;
                 if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
             }
@@ -5942,17 +5954,19 @@ static void ec_preload_flush_and_publish(q4_expert_cache_t *ec,
                 n_err++;
                 ec_t2_slot_t *ts = &ec->t2_slots[sid];
                 if (ts->expert_key != EC_INVALID_KEY) {
-                    if (ec->key_to_t1[ts->expert_key] == EC_INVALID_SLOT) {
-                        sync_shared_lookup(ec, ts->expert_key, Q4_SLOT_INVALID);
+                    const uint32_t fk = ts->expert_key;
+                    if (ec->key_to_t1[fk] == EC_INVALID_SLOT) {
+                        sync_shared_lookup(ec, fk, Q4_SLOT_INVALID);
                     }
                     sync_shared_t2_slot(ec, sid, 0xFFFFFFFFu, Q4_SLOT_EMPTY, ts->stride_bytes, false);
-                    ec->key_to_t2[ts->expert_key] = EC_INVALID_SLOT;
+                    ec->key_to_t2[fk] = EC_INVALID_SLOT;
                     ec_class_t *tcl = &ec->t2_cls[ts->size_class];
                     if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, sid);
                     else if (ts->seg == EC_SEG_PROT) t2l_remove(ec->t2_slots, &tcl->prot, sid);
                     ts->seg = EC_SEG_NONE;
                     ts->expert_key = EC_INVALID_KEY;
                     ts->prefetched = 0;
+                    ec_l1d_sync_key_locked(ec, fk);
                     if (ec->t2_used > 0u) ec->t2_used--;
                     if (ts->in_flight == 0u) t2l_push_front(ec->t2_slots, &tcl->free_list, sid);
                 }

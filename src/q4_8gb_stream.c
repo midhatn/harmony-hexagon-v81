@@ -1523,6 +1523,7 @@ static void cecar_select_topk(const float *scores,
     if (forced_first_id >= 0 && (uint32_t)forced_first_id < n_experts) {
         out_ids[0]  = (uint16_t)forced_first_id;
         out_vals[0] = scores[(uint32_t)forced_first_id];
+        if (top_k <= 1u) return;
         filled = 1u;
     }
     for (uint32_t e = 0u; e < n_experts; e++) {

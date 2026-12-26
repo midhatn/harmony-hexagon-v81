@@ -37428,6 +37428,22 @@ static void test_v41_host_cecar_ace_frspec(void) {
             q4_engine_frspec_get_stats(eng, &fst);
             CHECK(fst.dsp_synced && fst.dsp_rpc_calls >= 2ULL && fst.n_prompt_oov == 2u,
                   "v4.1 PR #239 FR-Spec live ENABLE + OBSERVE synced");
+            /* Overflow -> fail-closed DSP DISABLE -> reset_turn -> re-ENABLE */
+            {
+                q4_frspec_vocab_t vpovf = vp;
+                vpovf.p3_max_slots = 4u;
+                vpovf.v_eff = (m_static + 4u <= V) ? (m_static + 4u) : V;
+                CHECK(q4_engine_frspec_attach_vocab(eng, &vpovf) == 0, "v4.1 FR-Spec overflow attach");
+                int32_t ov5[5] = { (int32_t)m_static, (int32_t)(m_static + 1u), (int32_t)(m_static + 2u),
+                                   (int32_t)(m_static + 3u), (int32_t)(m_static + 4u) };
+                (void)q4_engine_frspec_observe(eng, ov5, 5u, true);
+                q4_engine_frspec_get_stats(eng, &fst);
+                CHECK(fst.overflow && !fst.dsp_synced, "v4.1 FR-Spec overflow disables DSP fail-closed");
+                q4_engine_frspec_reset_turn(eng);
+                q4_engine_frspec_get_stats(eng, &fst);
+                CHECK(!fst.overflow && fst.dsp_synced && fst.n_prompt_oov == 0u,
+                      "v4.1 FR-Spec reset_turn re-enables DSP cleanly");
+            }
             q4_engine_frspec_disable(eng);
 
             q4_engine_set_mock_df2_block_size(eng, Q4_DF_MAX_BLOCK_SIZE);
@@ -37443,6 +37459,38 @@ static void test_v41_host_cecar_ace_frspec(void) {
                                           NULL, NULL, NULL, NULL, &wres) == 0 &&
                   wres.steps_executed == 2u && wres.total_emitted == 32u,
                   "v4.1 Q4_OP_AUTONOMOUS_SPEC_WAVE host runner executes 2x B=16 wave");
+
+            /* 2-step K=1 wave PLE history boundary: Step 1 prev2 == [seed_prev1, init_anchor] */
+            q4_engine_reset_kv(eng);
+            const int32_t sp2[2] = { 11, 22 };
+            q4_engine_sync_live_hist(eng, sp2, 2u);
+            q4_wave_dspark_cfg_t dc1;
+            q4_wave_dspark_cfg_default(&dc1, true);
+            dc1.min_k = 1u; dc1.max_k = 1u;
+            int32_t prev2[2] = { -1, -1 };
+            CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 2u, NULL, &dc1, true,
+                                          NULL, NULL, NULL, NULL, &wres) == 0,
+                  "v4.1 2-step K=1 wave completes");
+            q4_engine_wave_last_ple_prev2(eng, prev2);
+            int32_t hc[8] = {0};
+            size_t hl = q4_engine_copy_live_hist(eng, hc, 8u);
+            CHECK(prev2[0] == 22 && prev2[1] == 33 && hl == 4u &&
+                  hc[0] == 11 && hc[1] == 22 && hc[2] == 33,
+                  "v4.1 2-step wave rolling PLE prev2 & eng->hist_tokens exact alignment");
+
+            /* CECAR top_k==1 cold top-1 protection regression */
+            {
+                q4_cecar_ctx_t c1;
+                q4_cecar_cfg_t c1c;
+                q4_cecar_cfg_fixed(&c1c, 1.0f);
+                q4_cecar_ctx_init(&c1, &c1c, 1u);
+                const float lg1[8] = { 2.0f, 1.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                const uint8_t st1[8] = { Q4_EC_L1D_TIER_COLD, Q4_EC_L1D_TIER_T1, 0u, 0u, 0u, 0u, 0u, 0u };
+                uint16_t e1 = 999u; float w1 = 0.0f; q4_cecar_decision_t d1;
+                CHECK(q4_cecar_route_layer(&c1, 0u, lg1, 8u, 1u, st1, &e1, &w1, &d1) == 0 &&
+                      e1 == 0u && fabsf(w1 - 1.0f) < 1e-6f,
+                      "v4.1 CECAR top_k==1 unconditionally protects COLD top-1");
+            }
         }
         free(n2o);
         free(o2n);

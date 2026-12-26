@@ -3932,6 +3932,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 df2_max_d > Q4_DF_MAX_DRAFT) {
                 dn = (uint32_t)gp.draft_n;
                 if (dn > df2_max_d) dn = df2_max_d;
+                if (ctx_rem <= 1u) dn = 0u;
+                else if (dn >= ctx_rem) dn = ctx_rem - 1u;
             }
             if (gp.draft_adaptive && !tree_cap_ok && gp.draft_n == 0) {
                 uint32_t occ = q4_hazard_k_occ_bucket(cur_hit_pct);

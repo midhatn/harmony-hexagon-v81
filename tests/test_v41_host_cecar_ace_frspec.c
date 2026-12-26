@@ -324,6 +324,28 @@ static void test_deliverable1_pr239_opcodes_and_b16(void) {
     CHECK(fst.n_prompt_oov == 0u && fst.dsp_rpc_calls >= 3ULL,
           "frspec_reset_turn issues Q4_FRSPEC_OP_RESET & clears OOV prompt set");
 
+    /* Round-2 [P1] #2 regression: FR-Spec overflow MUST disable DSP fail-closed,
+     * and reset_turn MUST re-enable DSP cleanly on the next turn! */
+    {
+        q4_frspec_vocab_t vp_ovf = vp;
+        vp_ovf.p3_max_slots = 4u;
+        vp_ovf.v_eff        = (m_static + 4u <= V) ? (m_static + 4u) : V;
+        CHECK(q4_engine_frspec_attach_vocab(eng, &vp_ovf) == 0,
+              "attach small p3_max_slots=4 FR-Spec vocab for overflow test");
+        int32_t ovf_toks[5] = {
+            (int32_t)m_static, (int32_t)(m_static + 1u), (int32_t)(m_static + 2u),
+            (int32_t)(m_static + 3u), (int32_t)(m_static + 4u)
+        };
+        (void)q4_engine_frspec_observe(eng, ovf_toks, 5u, true);
+        q4_engine_frspec_get_stats(eng, &fst);
+        CHECK(fst.overflow && !fst.dsp_synced,
+              "FR-Spec overflow immediately disables DSP fail-closed (overflow=1 -> dsp_synced=0)");
+        q4_engine_frspec_reset_turn(eng);
+        q4_engine_frspec_get_stats(eng, &fst);
+        CHECK(!fst.overflow && fst.dsp_synced && fst.n_prompt_oov == 0u,
+              "frspec_reset_turn cleanly re-enables DSP on next turn after overflow");
+    }
+
     q4_engine_frspec_disable(eng);
     CHECK(!q4_engine_has_frspec(eng), "frspec_disable cleanly disables FR-Spec");
     free(n2o);
@@ -466,6 +488,54 @@ static void test_deliverable1_pr239_opcodes_and_b16(void) {
           wres.steps_executed == 2u && wres.total_emitted == 32u &&
           atomic_load(&eng_col.ple_calls) == 2u && eng_col.spsc_toks == 32u,
           "q4_engine_run_spec_wave runs 2x B=16 steps w/ PLE sync & live SPSC stream");
+
+    /* Round-2 [P1] #1 regression: 2-step SPEC_WAVE rolling PLE 3-gram history & eng_hist_record
+     * alignment (both K=3 multi-token steps AND K=1 boundary where step 1 needs init_anchor_tok!) */
+    {
+        /* Case A: 2 steps of K=3 starting at seq_pos=2 after committed prompt [11, 22], anchor=33 */
+        q4_engine_reset_kv(eng);
+        const int32_t seed_p[2] = { 11, 22 };
+        q4_engine_sync_live_hist(eng, seed_p, 2u);
+        q4_wave_dspark_cfg_t dc3;
+        q4_wave_dspark_cfg_default(&dc3, true);
+        dc3.min_k = 3u; dc3.max_k = 3u;
+        wave_cb_collect_t c3;
+        memset(&c3, 0, sizeof(c3));
+        q4_wave_result_t r3;
+        CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 6u, NULL, &dc3, true,
+                                      test_ple_fetch_cb, &c3,
+                                      test_spsc_tokens_cb, &c3, &r3) == 0 &&
+              r3.steps_executed == 2u && c3.spsc_toks == 6u,
+              "2-step K=3 wave executes cleanly with PLE history tracking");
+        int32_t prev2[2] = { -1, -1 };
+        q4_engine_wave_last_ple_prev2(eng, prev2);
+        /* Step 0 verified [33, D_3, D_4] and emitted [D_3=c3.emitted[0], D_4=c3.emitted[1], B_5=c3.emitted[2]].
+         * Step 1 at seq_pos=5 verifies [B_5, ...] so PLE prev2 MUST be [D_3, D_4] = [emitted[0], emitted[1]]! */
+        CHECK(prev2[0] == c3.emitted[0] && prev2[1] == c3.emitted[1],
+              "2-step K=3 wave Step-1 PLE prev2 == [emitted[0], emitted[1]] (0 off-by-one shift!)");
+        int32_t hcopy[16];
+        size_t hlen = q4_engine_copy_live_hist(eng, hcopy, 16u);
+        /* Committed KV inputs at [0..7] MUST be [11, 22, 33(anchor), emitted[0..4]]! */
+        CHECK(hlen == 8u && hcopy[0] == 11 && hcopy[1] == 22 && hcopy[2] == 33 &&
+              hcopy[3] == c3.emitted[0] && hcopy[4] == c3.emitted[1] &&
+              hcopy[5] == c3.emitted[2] && hcopy[6] == c3.emitted[3] &&
+              hcopy[7] == c3.emitted[4],
+              "2-step K=3 wave commits exact KV inputs [seed, anchor, emitted[0..n-2]] to eng->hist_tokens");
+
+        /* Case B: 2 steps of K=1 starting at seq_pos=2 after [11, 22], anchor=33 -> Step-1 prev2 == [22, 33]! */
+        q4_engine_reset_kv(eng);
+        q4_engine_sync_live_hist(eng, seed_p, 2u);
+        dc3.min_k = 1u; dc3.max_k = 1u;
+        memset(&c3, 0, sizeof(c3));
+        CHECK(q4_engine_run_spec_wave(eng, 33, 2u, 2u, 2u, NULL, &dc3, true,
+                                      test_ple_fetch_cb, &c3,
+                                      test_spsc_tokens_cb, &c3, &r3) == 0 &&
+              r3.steps_executed == 2u && c3.spsc_toks == 2u,
+              "2-step K=1 wave executes cleanly");
+        q4_engine_wave_last_ple_prev2(eng, prev2);
+        CHECK(prev2[0] == 22 && prev2[1] == 33,
+              "2-step K=1 wave Step-1 PLE prev2 == [seed_prev1=22, init_anchor=33]");
+    }
 
     /* 1E. E2E q4_generate() with B=16 DFlash2 (draft_n=15): greedy bit-exact parity + T>0 ASan safety */
     {
@@ -746,6 +816,11 @@ static void test_deliverable3_l1d_flashmoe_adapmoe_cecar(void) {
         q4_ecache_release_layer(ec, ent, 4u);
     }
 
+    /* Round-2 [P1] #5 fix: wait deterministically until reader completes >=1 probe before stopping */
+    for (uint32_t w = 0u; w < 2000u && atomic_load_explicit(&rarg.reads, memory_order_acquire) == 0ULL; w++) {
+        struct timespec ts = { 0, 100000 }; /* 100 us */
+        nanosleep(&ts, NULL);
+    }
     atomic_store_explicit(&stop_rd, true, memory_order_release);
     pthread_join(rth, NULL);
     CHECK(atomic_load(&rarg.reads) > 0ULL, "concurrent L1d reader executed lock-free probes cleanly");
@@ -859,6 +934,20 @@ static void test_deliverable3_l1d_flashmoe_adapmoe_cecar(void) {
     CHECK(dec_cool.pi_after < pi_high && dec_cool.pi_after >= 0.0f,
           "PD-LRU pi_{t+1} relaxes smoothly toward 0 when cold misses < kappa");
 
+    /* Round-2 [P1] #3 regression: top_k == 1 MUST unconditionally protect COLD top-1 */
+    {
+        q4_cecar_ctx_t c1;
+        q4_cecar_cfg_t c1_cfg;
+        q4_cecar_cfg_fixed(&c1_cfg, 1.0f); /* huge bonus to resident expert 1 */
+        q4_cecar_ctx_init(&c1, &c1_cfg, 1u);
+        const float l1[8] = { 2.0f, 1.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        const uint8_t s1[8] = { Q4_EC_L1D_TIER_COLD, Q4_EC_L1D_TIER_T1, 0u, 0u, 0u, 0u, 0u, 0u };
+        uint16_t sel1 = 999u; float w1 = 0.0f; q4_cecar_decision_t d1;
+        CHECK(q4_cecar_route_layer(&c1, 0u, l1, 8u, 1u, s1, &sel1, &w1, &d1) == 0 &&
+              sel1 == 0u && fabsf(w1 - 1.0f) < 1e-6f && d1.n_rerouted == 0u,
+              "CECAR top_k==1 unconditionally protects COLD top-1 expert at slot 0");
+    }
+
     /* Env parser checks (without mutating persistent process env) */
     (void)unsetenv("Q4_CECAR_MODE");
     (void)unsetenv("Q4_CECAR_KAPPA");
@@ -877,6 +966,65 @@ static void test_deliverable3_l1d_flashmoe_adapmoe_cecar(void) {
     free(t1_mem);
     free(locs);
     (void)unlink(fpath);
+
+    /* Round-2 [P1] #4 regression: failed T1+T2 preload reclamation clears L1d state & AdapMoE layer_res */
+    {
+        char rpath[160];
+        snprintf(rpath, sizeof(rpath), "/tmp/q4_v41_rb_%ld.bin", (long)getpid());
+        const uint32_t rnl = 2u, repl = 4u, rsz = 4096u;
+        int rfd = open(rpath, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        uint8_t rpage[4096];
+        memset(rpage, 0x77u, sizeof(rpage));
+        CHECK(rfd >= 0 && pwrite(rfd, rpage, sizeof(rpage), 0) == (ssize_t)sizeof(rpage),
+              "create tiny 1-page file for failed preload rollback L1d test");
+        if (rfd >= 0) close(rfd);
+        q4_expert_loc_t rlocs[8];
+        for (uint32_t k = 0u; k < 8u; k++) {
+            /* Experts 0..3 readable at offset 0; experts 4..7 intentionally past EOF -> I/O fail & reclaim! */
+            rlocs[k].file_offset  = (k < 4u) ? 0ULL : (64ULL * 4096ULL);
+            rlocs[k].byte_size    = rsz;
+            rlocs[k].aligned_size = rsz;
+        }
+        void *rt1 = NULL, *rt2 = NULL;
+        CHECK(posix_memalign(&rt1, 4096u, 4u * rsz) == 0 && rt1 != NULL &&
+              posix_memalign(&rt2, 4096u, 4u * rsz) == 0 && rt2 != NULL,
+              "alloc 4-slot T1 + 4-slot T2 for rollback test");
+        if (rt1 && rt2) {
+            q4_rpc_chunk_desc_t rch, rt2_ch;
+            memset(&rch, 0, sizeof(rch));
+            rch.host_ptr = (uint8_t *)rt1;
+            rch.dsp_addr = 0x38000000ULL;
+            rch.dmabuf_fd = -1;
+            rch.size_bytes = 4u * rsz;
+            memset(&rt2_ch, 0, sizeof(rt2_ch));
+            rt2_ch.host_ptr = (uint8_t *)rt2;
+            rt2_ch.dsp_addr = 0x1000000000ULL;
+            rt2_ch.dmabuf_fd = -1;
+            rt2_ch.size_bytes = 4u * rsz;
+            q4_expert_cache_t *rec = q4_ecache_create(rpath, rnl, repl, rlocs, rsz, &rch, 1u, 1, NULL);
+            CHECK(rec != NULL, "create rollback test expert cache");
+            if (rec) {
+                q4_ecache_set_tier2_mode(rec, Q4_T2_DMA40);
+                CHECK(q4_ecache_attach_tier2(rec, &rt2_ch, 1u) == 4u,
+                      "attach 4-slot T2 DMA40 for failed preload rollback");
+                (void)q4_ecache_preload_all_if_fits_ex(rec, false);
+                q4_ecache_v41_policy_stats_t rps;
+                q4_ecache_get_v41_policy_stats(rec, &rps);
+                bool failed_clean = true;
+                for (uint32_t e = 0u; e < repl; e++) {
+                    if ((q4_ecache_l1d_probe_fast(rec, 1u, e) & Q4_EC_L1D_TIER_MASK) != Q4_EC_L1D_TIER_COLD) {
+                        failed_clean = false;
+                    }
+                }
+                CHECK(failed_clean && rps.adapmoe_layer_resident[1] == 0u,
+                      "failed T2 preload reclamation clears L1d state to COLD & adapmoe_layer_resident == 0");
+                q4_ecache_destroy(rec);
+            }
+        }
+        free(rt1);
+        free(rt2);
+        (void)unlink(rpath);
+    }
 }
 
 /* ============================================================================

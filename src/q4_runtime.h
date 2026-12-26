@@ -5633,6 +5633,8 @@ int      q4_engine_run_spec_wave(q4_engine_t *eng,
                                  q4_wave_tokens_cb_t on_tokens_cb_opt,
                                  void *on_tokens_user_opt,
                                  q4_wave_result_t *out_result);
+void     q4_engine_wave_last_ple_prev2(const q4_engine_t *eng, int32_t out_prev2[2]);
+size_t   q4_engine_copy_live_hist(const q4_engine_t *eng, int32_t *out_toks, size_t cap);
 void     q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps);
 void     q4_engine_set_mock_df2_block_size(q4_engine_t *eng, uint32_t block_size);
 
