@@ -3,9 +3,10 @@
 # build_audio.sh — Build Bare-Metal Pure-C11/ARM64-NEON Bilingual Offline Audio Engine
 #
 # Modes:
-#   ./build_audio.sh cpu [--clean]          Host gcc CLI (q4-audio-host) + unit tests (-Werror)
-#   ./build_audio.sh android [--clean]      ARM64 Android API 31 standalone CLI (q4-audio, 16KB PT_LOAD)
+#   ./build_audio.sh cpu [--clean]          Host gcc CLI (q4-audio-host, q4-av-video-host) + unit tests (-Werror)
+#   ./build_audio.sh android [--clean]      ARM64 Android API 31 standalone CLIs (q4-audio, q4-av-video, 16KB PT_LOAD)
 #   ./build_audio.sh android-jni [--clean]  ARM64 Android API 31 16KB JNI (libharmony_audio_engine.so)
+#   ./build_audio.sh av-video-jni [--clean] ARM64 Android API 31 16KB AV Video JNI (libharmony_av_video_engine.so)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,9 +18,9 @@ CLEAN="${Q4_CLEAN:-0}"
 for arg in "$@"; do
     case "${arg}" in
         --clean) CLEAN=1 ;;
-        cpu|android|android-jni) MODE="${arg}" ;;
+        cpu|android|android-jni|av-video-jni) MODE="${arg}" ;;
         *)
-            echo "Usage: $0 [cpu|android|android-jni] [--clean]" >&2
+            echo "Usage: $0 [cpu|android|android-jni|av-video-jni] [--clean]" >&2
             exit 2
             ;;
     esac
@@ -38,6 +39,19 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_tts_audar.c"
     "${SCRIPT_DIR}/q4_tts_supertonic3.c"
     "${SCRIPT_DIR}/q4_eager_duplex.c"
+)
+
+AV_VIDEO_EXTRA_SRCS=(
+    "${SCRIPT_DIR}/q4_av_ced_tiny.c"
+    "${SCRIPT_DIR}/q4_av_campp.c"
+    "${SCRIPT_DIR}/q4_av_diarize.c"
+    "${SCRIPT_DIR}/q4_av_visual_asd.c"
+)
+
+AV_VIDEO_SRCS=(
+    "${SCRIPT_DIR}/q4_audio_loader.c"
+    "${SCRIPT_DIR}/q4_audio_dsp.c"
+    "${AV_VIDEO_EXTRA_SRCS[@]}"
 )
 
 COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}")
@@ -106,7 +120,28 @@ case "${MODE}" in
             -o "${BUILD_DIR}/q4-audio-host" -pthread -lm
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_audio_unit.c.o" \
             -o "${BUILD_DIR}/test_audio_unit" -pthread -lm
-        ls -lh "${BUILD_DIR}/q4-audio-host" "${BUILD_DIR}/test_audio_unit"
+        for s in "${AV_VIDEO_EXTRA_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
+        done
+        AV_OBJS=()
+        for s in "${AV_VIDEO_SRCS[@]}"; do
+            AV_OBJS+=("${OBJ_DIR}/$(basename "${s}").o")
+        done
+        "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/q4_av_video_cli.c" -o "${OBJ_DIR}/q4_av_video_cli.c.o"
+        "${CC}" -O2 -g "${AV_OBJS[@]}" "${OBJ_DIR}/q4_av_video_cli.c.o" \
+            -o "${BUILD_DIR}/q4-av-video-host" -pthread -lm
+        if [[ -f "${ROOT_DIR}/tests/test_v41_av_video_pack.c" ]]; then
+            "${CC}" "${CFLAGS[@]}" -c "${ROOT_DIR}/tests/test_v41_av_video_pack.c" \
+                -o "${OBJ_DIR}/test_v41_av_video_pack.c.o"
+            "${CC}" -O2 -g "${AV_OBJS[@]}" "${OBJ_DIR}/test_v41_av_video_pack.c.o" \
+                -o "${BUILD_DIR}/test_v41_av_video_pack" -pthread -lm
+            ls -lh "${BUILD_DIR}/q4-audio-host" "${BUILD_DIR}/test_audio_unit" \
+                "${BUILD_DIR}/q4-av-video-host" "${BUILD_DIR}/test_v41_av_video_pack"
+        else
+            ls -lh "${BUILD_DIR}/q4-audio-host" "${BUILD_DIR}/test_audio_unit" \
+                "${BUILD_DIR}/q4-av-video-host"
+        fi
         ;;
 
     android)
@@ -145,7 +180,24 @@ case "${MODE}" in
             "${OBJS[@]}" -lm -ldl -llog -o "${BUILD_DIR}/q4-audio.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-audio.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-audio.tmp.$$" "${BUILD_DIR}/q4-audio"
-        ls -lh "${BUILD_DIR}/q4-audio"
+        for s in "${AV_VIDEO_EXTRA_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
+        done
+        AV_OBJS=()
+        for s in "${AV_VIDEO_SRCS[@]}"; do
+            AV_OBJS+=("${OBJ_DIR}/$(basename "${s}").o")
+        done
+        "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/q4_av_video_cli.c" -o "${OBJ_DIR}/q4_av_video_cli.c.o"
+        AV_OBJS+=("${OBJ_DIR}/q4_av_video_cli.c.o")
+        if [[ -f "${OBJ_DIR}/audio_gemm_aarch64.S.o" ]]; then
+            AV_OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
+        fi
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
+            "${AV_OBJS[@]}" -lm -llog -o "${BUILD_DIR}/q4-av-video.tmp.$$"
+        "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-av-video.tmp.$$" || true
+        mv -f "${BUILD_DIR}/q4-av-video.tmp.$$" "${BUILD_DIR}/q4-av-video"
+        ls -lh "${BUILD_DIR}/q4-audio" "${BUILD_DIR}/q4-av-video"
         ;;
 
     android-jni)
@@ -204,5 +256,50 @@ case "${MODE}" in
             "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$"
         mv -f "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_audio_engine.so"
         ls -lh "${BUILD_DIR}/libharmony_audio_engine.so" "${DBG_OUT}"
+        ;;
+
+    av-video-jni)
+        NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
+        LLVM_BIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        CC="${LLVM_BIN}/aarch64-linux-android${ANDROID_API}-clang"
+        LLVM_OBJCOPY="${LLVM_BIN}/llvm-objcopy"
+        LLVM_STRIP="${LLVM_BIN}/llvm-strip"
+        OBJ_DIR="${BUILD_DIR}/obj_av_video_jni"
+        [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
+        mkdir -p "${OBJ_DIR}"
+        VERSION_MAP="${SCRIPT_DIR}/harmony_av_video_jni.map"
+        DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
+        DBG_OUT="${SYM_DIR}/libharmony_av_video_engine.so.dbg"
+        echo "[build_audio] ARM64 Android API ${ANDROID_API} 16KB AV Video JNI (libharmony_av_video_engine.so, -Wall -Wextra -Werror)"
+        OBJS=()
+        for s in "${AV_VIDEO_SRCS[@]}" "${SCRIPT_DIR}/q4_av_video_jni.c"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
+            OBJS+=("${obj}")
+        done
+        if [[ -f "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" ]]; then
+            "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" -o "${OBJ_DIR}/audio_gemm_aarch64.S.o"
+            OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
+        fi
+        mkdir -p "${SYM_DIR}"
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--build-id=sha1 \
+            -Wl,--soname,libharmony_av_video_engine.so \
+            -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--exclude-libs,ALL \
+            "${OBJS[@]}" -lc -lm -llog \
+            -o "${BUILD_DIR}/libharmony_av_video_engine.so.tmp.$$"
+        "${LLVM_OBJCOPY}" --only-keep-debug \
+            "${BUILD_DIR}/libharmony_av_video_engine.so.tmp.$$" \
+            "${DBG_OUT}.tmp.$$"
+        mv -f "${DBG_OUT}.tmp.$$" "${DBG_OUT}"
+        "${LLVM_STRIP}" --strip-unneeded \
+            "${BUILD_DIR}/libharmony_av_video_engine.so.tmp.$$"
+        mv -f "${BUILD_DIR}/libharmony_av_video_engine.so.tmp.$$" "${BUILD_DIR}/libharmony_av_video_engine.so"
+        ls -lh "${BUILD_DIR}/libharmony_av_video_engine.so" "${DBG_OUT}"
         ;;
 esac

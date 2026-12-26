@@ -63,9 +63,17 @@ typedef enum q4_audio_model_kind_e {
     Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS = 2, /* SILMA TTS v1 (Apache-2.0) + Vocos 24kHz (MIT) */
     Q4_AUD_MODEL_COHERE_ASR2        = 3, /* CohereLabs/cohere-transcribe-2.0[-nano] (Apache-2.0) */
     Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC = 4, /* Audar-TTS-V1-Flash (AudarAI Open v1.0) + NeuCodec (Apache-2.0) */
-    Q4_AUD_MODEL_SUPERTONIC3        = 5  /* Supertone/supertonic-3 44.1 kHz 5-step Flow-Matching TTS (Open RAIL-M) */
+    Q4_AUD_MODEL_SUPERTONIC3        = 5, /* Supertone/supertonic-3 44.1 kHz 5-step Flow-Matching TTS (Open RAIL-M) */
+    Q4_AUD_MODEL_AV_CED_TINY        = 6, /* mispeech/ced-tiny AudioSet-527 ViT event tagger (Apache-2.0) */
+    Q4_AUD_MODEL_AV_CAMPP           = 7, /* 3D-Speaker CAM++ speaker embedder (Apache-2.0) */
+    Q4_AUD_MODEL_AV_YUNET           = 8, /* OpenCV Zoo YuNet 5-landmark face detector (MIT) */
+    Q4_AUD_MODEL_AV_LRASD           = 9  /* LR-ASD audio-visual active speaker scorer (MIT) */
 } q4_audio_model_kind_t;
 #define Q4_AUD_MODEL_SUPERTONIC3 Q4_AUD_MODEL_SUPERTONIC3
+#define Q4_AUD_MODEL_AV_CED_TINY Q4_AUD_MODEL_AV_CED_TINY
+#define Q4_AUD_MODEL_AV_CAMPP    Q4_AUD_MODEL_AV_CAMPP
+#define Q4_AUD_MODEL_AV_YUNET    Q4_AUD_MODEL_AV_YUNET
+#define Q4_AUD_MODEL_AV_LRASD    Q4_AUD_MODEL_AV_LRASD
 
 typedef enum q4_audio_qtype_e {
     Q4_AUD_QT_F32      = 0, /* IEEE-754 float32 (4 B/elem) */

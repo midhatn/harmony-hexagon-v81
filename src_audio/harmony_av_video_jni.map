@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+{
+  global:
+    Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeOpen;
+    Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeClose;
+    Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeGetCapabilities;
+    Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson;
+    Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson;
+  local:
+    *;
+};
