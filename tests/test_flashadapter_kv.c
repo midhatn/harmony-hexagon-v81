@@ -12,6 +12,11 @@
  *   7. Small-Context (< 4K) & Spill-Disabled In-RAM Fallback
  *   8. ILP32 / Overflow / OOM / NaN-Inf Fail-Closed Guards
  *   9. src/kv_spill.c Q4_KV_FMT_TQ_K4V3 Bridge, #173 TMPDIR, & TSan Concurrency
+ *  10. Round-2 Concurrency, Deadlock, Cold-Miss HT Integrity & Rewrite Regressions
+ *  11. v4.1 Card 3 Primal-Dual LRU Flash-Miss Controller (pi_t Convergence & Capping)
+ *  12. v4.1 Card 2 Exact-Mean Post-RoPE Residual (Monoid Subtraction & 0 Double-Count)
+ *  13. v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index (Parity, 9.97 MiB & Ranking)
+ *  14. v4.1 Triple-Fusion Multi-Threaded TSan Stress (PD-LRU + Residual + XNOR + Rewrite)
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -994,8 +999,833 @@ static void test_10_round2_concurrency_and_regressions(void) {
     printf("[FA TEST 10] Round-2 concurrency/deadlock/cold-miss/poison/wraparound/overlap regressions PASS\n");
 }
 
+/* -------------------------------------------------------------------------
+ * Test 11: v4.1 Card 3 Primal-Dual LRU Flash-Miss Controller
+ *   - Exact lambda_t, pi_{t+1}, R_{t+1} closed-form step parity
+ *   - Read-only prefetch bias (commit_update=false) leaves state untouched
+ *   - pi_t convergence & miss-budget capping (-50%..-80% misses vs baseline)
+ *   - Needle salience breakthrough & live q4_flashadapter_kv_t integration
+ *   - NaN/Inf/bounds/u32 wraparound fail-closed hardening
+ * ------------------------------------------------------------------------- */
+static void test_11_primal_dual_lru_controller(void) {
+    /* 11a. Validation & fail-closed config guards */
+    q4_fa_pd_lru_cfg_t cfg;
+    q4_fa_pd_lru_cfg_default(&cfg);
+    CHECK(cfg.lru_capacity_pages == 384u, "PD-LRU default C == 384");
+    CHECK(fabsf(cfg.kappa - 16.0f) < 1e-6f, "PD-LRU default kappa == 16");
+    CHECK(q4_fa_pd_lru_validate_cfg(&cfg) == Q4_FA_OK, "PD-LRU default cfg valid");
+
+    q4_fa_pd_lru_cfg_t bad = cfg;
+    bad.lru_capacity_pages = 0u;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU C=0 rejected");
+    bad = cfg; bad.lru_capacity_pages = Q4_FA_PD_LRU_MAX_CAP + 1u;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU C>max rejected");
+    bad = cfg; bad.kappa = -1.0f;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU negative kappa rejected");
+    bad = cfg; bad.beta = NAN;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU NaN beta rejected");
+    bad = cfg; bad.eta = INFINITY;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU Inf eta rejected");
+    bad = cfg; bad.ell0 = 0.0f;
+    CHECK(q4_fa_pd_lru_create(&bad) == NULL, "PD-LRU ell0=0 rejected");
+
+    /* 11b. Exact analytical step parity & read-only prefetch invariance */
+    q4_fa_pd_lru_cfg_t scfg;
+    q4_fa_pd_lru_cfg_default(&scfg);
+    scfg.lru_capacity_pages = 6u;
+    scfg.kappa              = 2.0f;
+    scfg.beta               = 0.10f;
+    scfg.eta                = 0.25f;
+    scfg.ell0               = 0.50f;
+    q4_fa_pd_lru_t *ctrl = q4_fa_pd_lru_create(&scfg);
+    CHECK(ctrl != NULL, "create small PD-LRU controller");
+    if (!ctrl) return;
+
+    /* 16 pages = 32 R=4 blocks (128 tokens) */
+    float r4[32];
+    for (uint32_t b = 0u; b < 32u; ++b) r4[b] = 1.0f + 0.1f * (float)(b >> 1u);
+    uint32_t pids_base[16], pids_null[16], pids_pd[16];
+    uint32_t n_base = 0u, n_null = 0u, n_pd = 0u, misses = 99u;
+
+    /* ctrl_opt == NULL matches baseline q4_fa_select_topk_pages_from_r4 bit-for-bit */
+    CHECK(q4_fa_select_topk_pages_from_r4(r4, 32u, 128u, 4u, 0u, pids_base, NULL, &n_base) == Q4_FA_OK,
+          "baseline select OK");
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 0u, NULL, true,
+                                                pids_null, NULL, &n_null, &misses) == Q4_FA_OK,
+          "pdlru NULL select OK");
+    CHECK(n_base == 4u && n_null == 4u && memcmp(pids_base, pids_null, 4u * sizeof(uint32_t)) == 0,
+          "ctrl_opt == NULL matches baseline identically");
+
+    /* Step 0 (cold start, R_0 = empty): selects pages {15,14,13,12}, skips pi update (pi stays 0) */
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 0u, ctrl, true,
+                                                pids_pd, NULL, &n_pd, &misses) == Q4_FA_OK,
+          "PD-LRU step 0 OK");
+    CHECK(n_pd == 4u && misses == 4u, "step 0 has 4 cold misses");
+    q4_fa_pd_lru_state_t st;
+    q4_fa_pd_lru_get_state(ctrl, &st);
+    /* l_bar = |2.5 - 2.2| = 0.3 < ell0 (0.5) => lambda_0 = (0.10 + 0) * 0.5 = 0.05 */
+    CHECK(fabsf(st.pi - 0.0f) < 1e-6f, "step 0 skips cold-start pi spike");
+    CHECK(fabsf(st.last_lambda - 0.05f) < 1e-5f, "step 0 lambda_0 == (beta+0)*max(l_bar,ell0)");
+    CHECK(st.lru_used == 4u && q4_fa_pd_lru_contains(ctrl, 15u) && q4_fa_pd_lru_contains(ctrl, 12u),
+          "R_1 contains {15,14,13,12}");
+
+    /* Read-only preview (commit_update=false) MUST NOT mutate pi, steps, or R_t */
+    uint32_t pids_ro[16];
+    uint32_t n_ro = 0u, m_ro = 0u;
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 25u, ctrl, false,
+                                                pids_ro, NULL, &n_ro, &m_ro) == Q4_FA_OK,
+          "PD-LRU read-only prefetch preview OK");
+    q4_fa_pd_lru_state_t st_after_ro;
+    q4_fa_pd_lru_get_state(ctrl, &st_after_ro);
+    CHECK(st_after_ro.steps == st.steps && st_after_ro.pi == st.pi &&
+          st_after_ro.lru_used == st.lru_used && st_after_ro.total_misses == st.total_misses,
+          "commit_update=false leaves PD-LRU state 100% unchanged");
+
+    /* Step 1: force 4 misses by boosting pages 0..3 far above lambda_1 -> pi_2 = 0 + 0.25*(4-2) = 0.50 */
+    for (uint32_t b = 0u; b < 32u; ++b) r4[b] = ((b >> 1u) < 4u) ? 10.0f : 1.0f;
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 0u, ctrl, true,
+                                                pids_pd, NULL, &n_pd, &misses) == Q4_FA_OK,
+          "PD-LRU step 1 OK");
+    CHECK(misses == 4u, "step 1 has 4 misses on strong spike");
+    q4_fa_pd_lru_get_state(ctrl, &st);
+    CHECK(fabsf(st.pi - 0.50f) < 1e-5f, "pi_2 == [0 + 0.25*(4 - 2)]_+ == 0.50 exact");
+    CHECK(st.lru_used == 6u, "LRU capped exactly at C=6");
+
+    /* Step 2: repeat same 4 resident pages (0 misses) -> pi_3 = max(0, 0.50 + 0.25*(0-2)) = 0.0 exact! */
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 0u, ctrl, true,
+                                                pids_pd, NULL, &n_pd, &misses) == Q4_FA_OK,
+          "PD-LRU step 2 OK");
+    CHECK(misses == 0u, "step 2 has 0 misses (100% resident)");
+    q4_fa_pd_lru_get_state(ctrl, &st);
+    CHECK(fabsf(st.pi - 0.0f) < 1e-6f, "pi_3 clamps cleanly at 0.0 when misses < kappa");
+
+    /* Wraparound & NaN score hardening */
+    r4[0] = NAN; r4[1] = INFINITY;
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 128u, 4u, 0u, ctrl, false,
+                                                pids_pd, NULL, &n_pd, &misses) == Q4_FA_OK && n_pd == 4u,
+          "PD-LRU ignores NaN/Inf r4 scores safely");
+    CHECK(q4_fa_select_topk_pages_from_r4_pdlru(r4, 32u, 0xFFFFFFF9u, 4u, 0u, ctrl, false,
+                                                pids_pd, NULL, &n_pd, &misses) == Q4_FA_ERR_CTX_OVERFLOW,
+          "PD-LRU rejects u32 wraparound CTX_OVERFLOW");
+    q4_fa_pd_lru_destroy(ctrl);
+
+    /* 11c. 80-step Realistic Streaming Convergence & Miss-Budget Capping (N=1024 pages, k=256, C=384) */
+    const uint32_t n_pgs = 1024u;
+    const uint32_t n_r4  = n_pgs * 2u;
+    const uint32_t n_tok = n_pgs * 8u;
+    float *scores_stream = (float *)malloc((size_t)n_r4 * sizeof(float));
+    float *base_page_sc  = (float *)malloc((size_t)n_pgs * sizeof(float));
+    CHECK(scores_stream != NULL && base_page_sc != NULL, "alloc stream scores");
+    if (!scores_stream || !base_page_sc) {
+        free(scores_stream);
+        free(base_page_sc);
+        return;
+    }
+    for (uint32_t p = 0u; p < n_pgs; ++p) {
+        /* Realistic heavy-tailed base importance + per-step query jitter */
+        base_page_sc[p] = 2.0f * expf(-(float)p / 260.0f) + 0.15f * next_gauss();
+    }
+
+    q4_fa_pd_lru_cfg_t c_base, c_k16, c_k32;
+    q4_fa_pd_lru_cfg_default(&c_base);
+    c_base.beta = 0.0f; c_base.eta = 0.0f; /* Pure un-biased LRU baseline (lambda == 0) */
+    q4_fa_pd_lru_cfg_default(&c_k16);      /* kappa=16, C=384, beta=0.02, eta=0.004, ell0=0.05 */
+    q4_fa_pd_lru_cfg_default(&c_k32);
+    c_k32.kappa = 32.0f;
+
+    q4_fa_pd_lru_t *p_base = q4_fa_pd_lru_create(&c_base);
+    q4_fa_pd_lru_t *p_k16  = q4_fa_pd_lru_create(&c_k16);
+    q4_fa_pd_lru_t *p_k32  = q4_fa_pd_lru_create(&c_k32);
+    CHECK(p_base && p_k16 && p_k32, "create 3 streaming LRU controllers");
+    if (p_base && p_k16 && p_k32) {
+        uint32_t sel_b[Q4_FA_MAX_PREFETCH_PAGES];
+        uint32_t sel_16[Q4_FA_MAX_PREFETCH_PAGES];
+        uint32_t sel_32[Q4_FA_MAX_PREFETCH_PAGES];
+        uint64_t steady_miss_base = 0ULL, steady_miss_k16 = 0ULL, steady_miss_k32 = 0ULL;
+        uint32_t needle_hits = 0u;
+        const uint32_t needle_pid = 950u; /* Cold page far outside initial top-256! */
+
+        for (uint32_t step = 0u; step < 80u; ++step) {
+            for (uint32_t p = 0u; p < n_pgs; ++p) {
+                float sc = base_page_sc[p] + 0.55f * next_gauss();
+                /* At steps 60..69, inject a strong needle spike on cold page 950 */
+                if (step >= 60u && step < 70u && p == needle_pid) {
+                    sc += 8.0f;
+                }
+                scores_stream[2u * p]      = sc;
+                scores_stream[2u * p + 1u] = sc;
+            }
+            uint32_t nb = 0u, n16 = 0u, n32 = 0u;
+            uint32_t mb = 0u, m16 = 0u, m32 = 0u;
+            CHECK(q4_fa_select_topk_pages_from_r4_pdlru(scores_stream, n_r4, n_tok, 256u, 0u,
+                                                        p_base, true, sel_b, NULL, &nb, &mb) == Q4_FA_OK,
+                  "stream base step");
+            CHECK(q4_fa_select_topk_pages_from_r4_pdlru(scores_stream, n_r4, n_tok, 256u, 0u,
+                                                        p_k16, true, sel_16, NULL, &n16, &m16) == Q4_FA_OK,
+                  "stream k16 step");
+            CHECK(q4_fa_select_topk_pages_from_r4_pdlru(scores_stream, n_r4, n_tok, 256u, 0u,
+                                                        p_k32, true, sel_32, NULL, &n32, &m32) == Q4_FA_OK,
+                  "stream k32 step");
+            if (step >= 20u) {
+                steady_miss_base += mb;
+                steady_miss_k16  += m16;
+                steady_miss_k32  += m32;
+            }
+            if (step >= 60u && step < 70u) {
+                for (uint32_t i = 0u; i < n16; ++i) {
+                    if (sel_16[i] == needle_pid) { needle_hits++; break; }
+                }
+            }
+        }
+        double avg_base = (double)steady_miss_base / 60.0;
+        double avg_k16  = (double)steady_miss_k16  / 60.0;
+        double avg_k32  = (double)steady_miss_k32  / 60.0;
+        double red_k16  = 100.0 * (1.0 - avg_k16 / (avg_base > 1e-6 ? avg_base : 1.0));
+        q4_fa_pd_lru_state_t st16, st32;
+        q4_fa_pd_lru_get_state(p_k16, &st16);
+        q4_fa_pd_lru_get_state(p_k32, &st32);
+
+        CHECK(avg_k16 < avg_k32 && avg_k32 < avg_base,
+              "strict miss ordering: PD-LRU(k16) < PD-LRU(k32) < Baseline LRU");
+        CHECK(red_k16 > 55.0, "PD-LRU k=16 achieves >55% steady-state miss reduction");
+        CHECK(avg_k16 <= 24.0, "PD-LRU k=16 converges close to kappa=16 budget");
+        CHECK(st16.pi > 0.0f && st16.pi < 5.0f, "pi_t converges to stable finite positive price");
+        CHECK(needle_hits == 10u, "high-salience cold needle breaks through lambda_t 10/10 times!");
+
+        printf("[FA TEST 11] PD-LRU stream (1024p, k=256, C=384): base=%.1f -> k32=%.1f -> k16=%.1f misses/step (-%.1f%%), pi=%.3f, needle=%u/10 PASS\n",
+               avg_base, avg_k32, avg_k16, red_k16, (double)st16.pi, needle_hits);
+    }
+    q4_fa_pd_lru_destroy(p_base);
+    q4_fa_pd_lru_destroy(p_k16);
+    q4_fa_pd_lru_destroy(p_k32);
+    free(scores_stream);
+    free(base_page_sc);
+
+    /* 11d. End-to-end live q4_flashadapter_kv_t physical UFS miss reduction with enable_pd_lru=true */
+    q4_fa_config_t fcfg_b, fcfg_p;
+    q4_fa_config_default(&fcfg_b);
+    fcfg_b.n_qsa_layers         = 1u;
+    fcfg_b.max_ctx_toks         = 1024u; /* 128 pages */
+    fcfg_b.min_spill_ctx_toks   = 64u;
+    fcfg_b.topk_tokens          = 256u;  /* 32 pages */
+    fcfg_b.overfetch_pct        = 0u;
+    fcfg_b.active_ring_layers   = 1u;
+    fcfg_b.cache_capacity_pages = 48u;   /* C = 48 pages physical slab */
+    fcfg_b.sink_tokens          = 0u;
+    fcfg_b.recent_tokens        = 0u;
+    fcfg_b.io_backend           = Q4_FA_IO_PREAD_SYNC;
+
+    fcfg_p = fcfg_b;
+    fcfg_p.enable_pd_lru         = true;
+    fcfg_p.pd_lru_capacity_pages = 48u;
+    fcfg_p.pd_lru_kappa          = 4.0f;
+    fcfg_p.pd_lru_beta           = 0.05f;
+    fcfg_p.pd_lru_eta            = 0.05f;
+    fcfg_p.pd_lru_ell0           = 0.05f;
+
+    q4_flashadapter_kv_t *fa_b = q4_fa_create(&fcfg_b);
+    q4_flashadapter_kv_t *fa_p = q4_fa_create(&fcfg_p);
+    CHECK(fa_b != NULL && fa_p != NULL, "create live baseline & PD-LRU FlashAdapter instances");
+    if (fa_b && fa_p) {
+        float k_tok[512], v_tok[512], idx_k[128], q_attn[16 * 256], q_ix[512], out[16 * 256];
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = next_gauss() * 0.25f;
+        for (uint32_t t = 0u; t < 1024u; ++t) {
+            for (uint32_t d = 0u; d < 512u; ++d) { k_tok[d] = 0.2f * next_gauss(); v_tok[d] = 0.2f * next_gauss(); }
+            for (uint32_t d = 0u; d < 128u; ++d) idx_k[d] = next_gauss();
+            (void)q4_fa_ingest_token(fa_b, 0u, t, k_tok, v_tok, idx_k);
+            (void)q4_fa_ingest_token(fa_p, 0u, t, k_tok, v_tok, idx_k);
+        }
+        float q_base_ix[512];
+        for (uint32_t i = 0u; i < 512u; ++i) q_base_ix[i] = next_gauss();
+        uint64_t phys_miss_b = 0ULL, phys_miss_p = 0ULL;
+        for (uint32_t step = 0u; step < 30u; ++step) {
+            for (uint32_t i = 0u; i < 512u; ++i) q_ix[i] = q_base_ix[i] + 0.55f * next_gauss();
+            q4_fa_verify_result_t vrb, vrp;
+            CHECK(q4_fa_verify_and_attend_d0(fa_b, 0u, q_attn, q_ix, 0.0625f, NULL, out, &vrb) == Q4_FA_OK,
+                  "live baseline step OK");
+            CHECK(q4_fa_verify_and_attend_d0(fa_p, 0u, q_attn, q_ix, 0.0625f, NULL, out, &vrp) == Q4_FA_OK,
+                  "live PD-LRU step OK");
+            if (step >= 5u) {
+                phys_miss_b += vrb.n_sync_cold_misses;
+                phys_miss_p += vrp.n_sync_cold_misses;
+            }
+        }
+        q4_fa_pd_lru_state_t lpds;
+        CHECK(q4_fa_get_pd_lru_state(fa_p, 0u, &lpds) == Q4_FA_OK && lpds.steps == 30ULL,
+              "q4_fa_get_pd_lru_state reports 30 steps");
+        CHECK(q4_fa_get_pd_lru_state(fa_b, 0u, &lpds) == Q4_FA_ERR_NOT_FOUND,
+              "baseline returns NOT_FOUND for PD-LRU state");
+        CHECK(phys_miss_p * 2ULL < phys_miss_b,
+              "live PD-LRU cuts physical UFS sync cold misses by >50%!");
+        q4_fa_stats_t stp;
+        q4_fa_get_stats(fa_p, &stp);
+        CHECK(stp.pd_lru_enabled && stp.pd_lru_total_misses > 0ULL && stp.pd_lru_total_hits > 0ULL,
+              "stats reflect live PD-LRU activity");
+    }
+    q4_fa_destroy(fa_b);
+    q4_fa_destroy(fa_p);
+}
+
+/* -------------------------------------------------------------------------
+ * Test 12: v4.1 Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta_g in {0, 1})
+ *   - Exact monoid merge & inverse subtraction (0 double-count, 0 residue)
+ *   - Partition extraction with duplicate & OOB unfolded page IDs
+ *   - Exact analytical attention parity theorem (piecewise-constant pages)
+ *   - Per-head eta_g in {0, 1} gating & live q4_flashadapter_kv_t rewrite test
+ * ------------------------------------------------------------------------- */
+static void test_12_exact_mean_residual_monoid(void) {
+    CHECK(sizeof(q4_fa_res_moment_t) == Q4_FA_RES_MOMENT_BYTES, "q4_fa_res_moment_t == 8200 B");
+
+    /* 12a. Monoid merge, exact inverse subtraction & partition conservation */
+    const uint32_t N_PGS = 32u;
+    q4_fa_ufs_page_t *pgs = (q4_fa_ufs_page_t *)calloc(N_PGS, sizeof(q4_fa_ufs_page_t));
+    q4_fa_res_moment_t *leaves = (q4_fa_res_moment_t *)calloc(N_PGS, sizeof(q4_fa_res_moment_t));
+    q4_fa_res_moment_t *regions = (q4_fa_res_moment_t *)calloc(N_PGS, sizeof(q4_fa_res_moment_t));
+    CHECK(pgs && leaves && regions, "alloc residual test buffers");
+    if (!pgs || !leaves || !regions) {
+        free(pgs); free(leaves); free(regions);
+        return;
+    }
+
+    /* Pack 32 pages where every token inside page p has IDENTICAL (K_p, V_p),
+     * varying strongly across pages -> exact analytical test for Delta_D = 0! */
+    float k8[8 * 512], v8[8 * 512];
+    for (uint32_t p = 0u; p < N_PGS; ++p) {
+        float kp[512], vp[512];
+        for (uint32_t d = 0u; d < 512u; ++d) {
+            kp[d] = next_gauss() * 0.7f;
+            vp[d] = next_gauss() * 0.7f;
+        }
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            memcpy(k8 + (size_t)t * 512u, kp, sizeof(kp));
+            memcpy(v8 + (size_t)t * 512u, vp, sizeof(vp));
+        }
+        CHECK(q4_fa_pack_page4k_tq_k4v3(0u, p, (uint64_t)(p + 1u), k8, v8, 8u, &pgs[p]) == Q4_FA_OK,
+              "pack constant-in-page TQ page");
+        CHECK(q4_fa_res_moment_from_page4k(&pgs[p], N_PGS * 8u, &leaves[p]) == Q4_FA_OK,
+              "moment from page4k");
+        CHECK(leaves[p].count == 8u, "each full page moment has count == 8");
+    }
+
+    /* Sum all 32 leaves -> root moment */
+    q4_fa_res_moment_t *root_m = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+    q4_fa_res_moment_t *tmp_m  = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+    CHECK(root_m && tmp_m, "alloc root/tmp moments");
+    if (root_m && tmp_m) {
+        for (uint32_t p = 0u; p < N_PGS; ++p) {
+            CHECK(q4_fa_res_moment_merge(root_m, root_m, &leaves[p]) == Q4_FA_OK, "merge root");
+        }
+        CHECK(root_m->count == N_PGS * 8u, "root count == 256");
+
+        /* Subtract all -> exact 0 count AND exact 0.0 sums */
+        CHECK(q4_fa_res_moment_subtract(tmp_m, root_m, root_m) == Q4_FA_OK, "subtract self OK");
+        CHECK(tmp_m->count == 0u, "root - root count == 0");
+        double max_dust = 0.0;
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            if (fabs(tmp_m->sum_k[i]) > max_dust) max_dust = fabs(tmp_m->sum_k[i]);
+            if (fabs(tmp_m->sum_v[i]) > max_dust) max_dust = fabs(tmp_m->sum_v[i]);
+        }
+        CHECK(max_dust == 0.0, "root - root leaves exact 0.0 (zero residue)");
+
+        /* Underflow guard: subtract larger from smaller MUST fail closed */
+        CHECK(q4_fa_res_moment_subtract(tmp_m, &leaves[0], root_m) == Q4_FA_ERR_INVALID_ARG,
+              "underflow subtraction fails closed");
+
+        /* Extract partition for group_pages in {1, 4, 8, 16} with duplicate & OOB unfolded IDs */
+        const uint32_t unf_ids[10] = { 0u, 3u, 3u, 7u, 11u, 15u, 15u, 22u, 31u, 9999u };
+        const uint32_t unf_unique[7] = { 0u, 3u, 7u, 11u, 15u, 22u, 31u };
+        const uint32_t grps[4] = { 1u, 4u, 8u, 16u };
+        for (uint32_t gi = 0u; gi < 4u; ++gi) {
+            uint32_t n_reg = 0u;
+            CHECK(q4_fa_res_extract_partition(leaves, N_PGS, grps[gi], unf_ids, 10u,
+                                              regions, N_PGS, &n_reg) == Q4_FA_OK,
+                  "extract residual partition OK");
+            q4_fa_res_moment_zero(tmp_m);
+            for (uint32_t ri = 0u; ri < n_reg; ++ri) {
+                CHECK(q4_fa_res_moment_merge(tmp_m, tmp_m, &regions[ri]) == Q4_FA_OK, "sum residual regions");
+            }
+            for (uint32_t ui = 0u; ui < 7u; ++ui) {
+                CHECK(q4_fa_res_moment_merge(tmp_m, tmp_m, &leaves[unf_unique[ui]]) == Q4_FA_OK,
+                      "add back unique unfolded pages");
+            }
+            CHECK(tmp_m->count == root_m->count,
+                  "EXACT partition count conservation (sum |D| + |U| == N, 0 double-count!)");
+            double max_err = 0.0;
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                double ek = fabs(tmp_m->sum_k[i] - root_m->sum_k[i]);
+                double ev = fabs(tmp_m->sum_v[i] - root_m->sum_v[i]);
+                if (ek > max_err) max_err = ek;
+                if (ev > max_err) max_err = ev;
+            }
+            CHECK(max_err < 1.0e-10, "monoid conservation error < 1e-10 across all group sizes");
+        }
+    }
+    free(root_m);
+    free(tmp_m);
+
+    /* 12b. Exact Analytical Attention Theorem (Delta_D = 0, eta_g in {0, 1}) */
+    float q_attn[16 * 256];
+    for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = next_gauss() * 0.5f;
+
+    const q4_fa_ufs_page_t *all_ptrs[32];
+    const q4_fa_ufs_page_t *unf_ptrs[8];
+    uint32_t unf_8[8] = { 0u, 4u, 8u, 12u, 16u, 20u, 24u, 28u };
+    for (uint32_t p = 0u; p < N_PGS; ++p) all_ptrs[p] = &pgs[p];
+    for (uint32_t i = 0u; i < 8u; ++i) unf_ptrs[i] = &pgs[unf_8[i]];
+
+    uint32_t n_cold = 0u;
+    CHECK(q4_fa_res_extract_partition(leaves, N_PGS, 1u, unf_8, 8u, regions, N_PGS, &n_cold) == Q4_FA_OK,
+          "extract 24 cold page moments");
+    CHECK(n_cold == 24u, "exact 24 cold regions");
+
+    float out_full[16 * 256], out_eta0[16 * 256], out_eta1[16 * 256], out_mixed[16 * 256];
+    float res_mass_1[16], res_mass_mix[16];
+    CHECK(q4_fa_attend_pages_gqa8(q_attn, all_ptrs, 32u, NULL, NULL, NULL, 0u, 256u, 0.0625f, out_full) == Q4_FA_OK,
+          "full dense 32-page attention OK");
+    CHECK(q4_fa_attend_pages_gqa8(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u, 256u, 0.0625f, out_eta0) == Q4_FA_OK,
+          "sparse 8-page eta=0 attention OK");
+    CHECK(q4_fa_attend_pages_gqa8_with_residual(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u,
+                                                regions, n_cold, NULL, 1.0f,
+                                                256u, 0.0625f, out_eta1, res_mass_1) == Q4_FA_OK,
+          "sparse 8-page + exact-mean residual eta=1 OK");
+
+    float err_eta0 = 0.0f, err_eta1 = 0.0f;
+    for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+        float d0 = fabsf(out_full[i] - out_eta0[i]);
+        float d1 = fabsf(out_full[i] - out_eta1[i]);
+        if (d0 > err_eta0) err_eta0 = d0;
+        if (d1 > err_eta1) err_eta1 = d1;
+    }
+    CHECK(err_eta0 > 0.05f, "sparse eta=0 has substantial omission error");
+    CHECK(err_eta1 < 2.0e-5f, "sparse + exact-mean residual (eta=1, Delta_D=0) recovers EXACT full attention!");
+
+    /* Per-head eta_g in {0, 1}: even heads == exact eta0 (0.0f diff), odd heads == exact full (<2e-5f) */
+    float eta_vec[16];
+    for (uint32_t h = 0u; h < 16u; ++h) eta_vec[h] = (h & 1u) ? 1.0f : 0.0f;
+    CHECK(q4_fa_attend_pages_gqa8_with_residual(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u,
+                                                regions, n_cold, eta_vec, 0.0f,
+                                                256u, 0.0625f, out_mixed, res_mass_mix) == Q4_FA_OK,
+          "per-head eta_g in {0,1} attention OK");
+    for (uint32_t h = 0u; h < 16u; ++h) {
+        float max_d = 0.0f;
+        const float *ref = (h & 1u) ? (out_full + (size_t)h * 256u) : (out_eta0 + (size_t)h * 256u);
+        for (uint32_t d = 0u; d < 256u; ++d) {
+            float df = fabsf(out_mixed[(size_t)h * 256u + d] - ref[d]);
+            if (df > max_d) max_d = df;
+        }
+        if ((h & 1u) == 0u) {
+            CHECK(max_d == 0.0f && res_mass_mix[h] == 0.0f, "eta_g=0 head matches baseline bit-for-bit");
+        } else {
+            CHECK(max_d < 2.0e-5f && res_mass_mix[h] > 0.05f && res_mass_mix[h] < 0.99f,
+                  "eta_g=1 head matches full attention with positive residual mass");
+        }
+    }
+
+    /* Fail-closed hardening on invalid eta / NaN moment */
+    CHECK(q4_fa_attend_pages_gqa8_with_residual(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u,
+                                                regions, n_cold, NULL, -0.1f,
+                                                256u, 0.0625f, out_mixed, NULL) == Q4_FA_ERR_INVALID_ARG,
+          "negative eta rejected");
+    CHECK(q4_fa_attend_pages_gqa8_with_residual(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u,
+                                                regions, n_cold, NULL, 1.5f,
+                                                256u, 0.0625f, out_mixed, NULL) == Q4_FA_ERR_INVALID_ARG,
+          "eta > 1 rejected");
+    regions[0].sum_k[7] = NAN;
+    CHECK(q4_fa_attend_pages_gqa8_with_residual(q_attn, unf_ptrs, 8u, NULL, NULL, NULL, 0u,
+                                                regions, n_cold, NULL, 1.0f,
+                                                256u, 0.0625f, out_mixed, NULL) == Q4_FA_ERR_NONFINITE,
+          "NaN residual moment fails closed");
+
+    /* 12c. Live q4_flashadapter_kv_t residual integration (group_pages=1 & group_pages=8 + rewrite!) */
+    const uint32_t live_grps[2] = { 1u, 8u };
+    for (uint32_t gi = 0u; gi < 2u; ++gi) {
+        q4_fa_config_t cfg;
+        q4_fa_config_default(&cfg);
+        cfg.n_qsa_layers         = 1u;
+        cfg.max_ctx_toks         = 512u;
+        cfg.min_spill_ctx_toks   = 64u;
+        cfg.topk_tokens          = 128u; /* 16 pages unfolded, 48 pages cold = 384 residual tokens */
+        cfg.overfetch_pct        = 0u;
+        cfg.active_ring_layers   = 1u;
+        cfg.sink_tokens          = 0u;
+        cfg.recent_tokens        = 0u;
+        cfg.io_backend           = Q4_FA_IO_PREAD_SYNC;
+        cfg.enable_residual_mean = true;
+        cfg.residual_group_pages = live_grps[gi];
+        cfg.residual_eta         = 1.0f;
+
+        q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+        CHECK(fa != NULL, "create live residual FlashAdapter");
+        if (!fa) continue;
+
+        float k_tok[512], v_tok[512], idx_k[128], q_ix[512], out[16 * 256];
+        for (uint32_t i = 0u; i < 512u; ++i) q_ix[i] = next_gauss();
+        for (uint32_t t = 0u; t < 512u; ++t) {
+            for (uint32_t d = 0u; d < 512u; ++d) { k_tok[d] = 0.3f * next_gauss(); v_tok[d] = 0.3f * next_gauss(); }
+            for (uint32_t d = 0u; d < 128u; ++d) idx_k[d] = next_gauss();
+            CHECK(q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k) == Q4_FA_OK, "ingest live res tok");
+        }
+        q4_fa_verify_result_t vr;
+        CHECK(q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0625f, NULL, out, &vr) == Q4_FA_OK,
+              "live residual attend OK");
+        CHECK(vr.n_exact_pages == 16u && vr.n_residual_tokens == 384u,
+              "EXACT token conservation in live FlashAdapter (128 unfolded + 384 residual == 512!)");
+        CHECK(vr.max_residual_mass > 0.01f && vr.max_residual_mass < 0.99f,
+              "live residual mass in (0, 1)");
+
+        /* Rewrite page 0 and page 17 in place -> token conservation MUST stay exact 384! */
+        for (uint32_t lane = 0u; lane < 8u; ++lane) {
+            for (uint32_t d = 0u; d < 512u; ++d) { k_tok[d] = 0.1f; v_tok[d] = -0.2f; }
+            CHECK(q4_fa_ingest_token(fa, 0u, lane, k_tok, v_tok, idx_k) == Q4_FA_OK, "rewrite page 0");
+            CHECK(q4_fa_ingest_token(fa, 0u, 17u * 8u + lane, k_tok, v_tok, idx_k) == Q4_FA_OK, "rewrite page 17");
+        }
+        CHECK(q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0625f, NULL, out, &vr) == Q4_FA_OK,
+              "live residual attend after rewrite OK");
+        CHECK(vr.n_residual_tokens == 384u, "token count stays exact 384 after in-place page rewrites!");
+        q4_fa_destroy(fa);
+    }
+
+    printf("[FA TEST 12] Card 2 Exact-Mean Residual: err_eta0=%.4f -> err_eta1=%.2e (Delta_D=0 exact!), 0 double-count PASS\n",
+           (double)err_eta0, (double)err_eta1);
+    free(pgs);
+    free(leaves);
+    free(regions);
+}
+
+/* -------------------------------------------------------------------------
+ * Test 13: v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index
+ *   - 16 B/blk (d=128) & 32 B/head (d=256) ABI + 9.97 MiB @ 128K DRAM proof
+ *   - Bit-exact Hamming dot parity vs naive bit-by-bit reference
+ *   - 128-dim 4-head & 256-dim GQA-8 (246/256 Nyquist IR mask) needle recall
+ *   - Live triple-fusion FlashAdapter (XNOR1B + PD-LRU + Exact-Mean Residual)
+ * ------------------------------------------------------------------------- */
+static int32_t ref_xnor_dot_u64(const uint64_t *a, const uint64_t *b, uint32_t n_words) {
+    int32_t matches = 0;
+    for (uint32_t w = 0u; w < n_words; ++w) {
+        uint64_t xnor = ~(a[w] ^ b[w]);
+        for (uint32_t bit = 0u; bit < 64u; ++bit) {
+            if ((xnor >> bit) & 1ULL) matches++;
+        }
+    }
+    return 2 * matches - (int32_t)(n_words * 64u);
+}
+
+static void test_13_xnor_popcnt_1bit_index(void) {
+    CHECK(sizeof(q4_fa_xnor128_blk_t) == 16u, "xnor128 blk == 16 B exact");
+    CHECK(sizeof(q4_fa_xnor256_head_t) == 32u, "xnor256 head == 32 B exact");
+
+    /* 13a. Exact 128K DRAM Footprint Verification (9.97 MiB @ 128K = 2.13x smaller than TQ-4b!) */
+    uint64_t xnor_128k_p8_mid = q4_fa_xnor_index_dram_bytes(10u, 130720u, 2u, 8u, 256u);
+    double xnor_128k_mib = (double)xnor_128k_p8_mid / (1024.0 * 1024.0);
+    CHECK(xnor_128k_mib > 9.96 && xnor_128k_mib < 9.99, "10L 128K 2-KV d=256 1-bit XNOR == 9.97 MiB");
+    uint64_t xnor_128k_r4 = q4_fa_xnor_index_dram_bytes(10u, 131072u, 1u, 4u, 128u);
+    CHECK(xnor_128k_r4 == 5242880ULL, "10L 128K R=4 d=128 1-bit XNOR == 5.00 MiB (4.25x vs TQ-4b!)");
+    CHECK(q4_fa_xnor_index_dram_bytes(0u, 131072u, 2u, 8u, 256u) == 0ULL, "0 layers returns 0");
+    CHECK(q4_fa_xnor_index_dram_bytes(10u, 131072u, 2u, 8u, 13u) == 0ULL, "non-byte sig_dim returns 0");
+
+    /* 13b. Bit-Exact Hamming Dot Parity (Boundaries + 256 Random Pairs) */
+    q4_fa_xnor128_blk_t a128 = { { 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL } };
+    q4_fa_xnor128_blk_t b128 = { { 0x0000000000000000ULL, 0x0000000000000000ULL } };
+    CHECK(q4_fa_xnor128_hamming_dot(&a128, &a128) == 128, "xnor128 self == +128");
+    CHECK(q4_fa_xnor128_hamming_dot(&a128, &b128) == -128, "xnor128 complement == -128");
+
+    q4_fa_xnor256_head_t a256 = { { ~0ULL, ~0ULL, ~0ULL, ~0ULL } };
+    q4_fa_xnor256_head_t b256 = { { 0ULL, 0ULL, 0ULL, 0ULL } };
+    CHECK(q4_fa_xnor256_hamming_dot(&a256, &a256) == 256, "xnor256 self == +256");
+    CHECK(q4_fa_xnor256_hamming_dot(&a256, &b256) == -256, "xnor256 complement == -256");
+
+    uint32_t dot_mismatches = 0u;
+    for (uint32_t trial = 0u; trial < 256u; ++trial) {
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            a128.bits[w] = ((uint64_t)next_u32() << 32u) | (uint64_t)next_u32();
+            b128.bits[w] = ((uint64_t)next_u32() << 32u) | (uint64_t)next_u32();
+        }
+        if (q4_fa_xnor128_hamming_dot(&a128, &b128) != ref_xnor_dot_u64(a128.bits, b128.bits, 2u)) {
+            dot_mismatches++;
+        }
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            a256.bits[w] = ((uint64_t)next_u32() << 32u) | (uint64_t)next_u32();
+            b256.bits[w] = ((uint64_t)next_u32() << 32u) | (uint64_t)next_u32();
+        }
+        if (q4_fa_xnor256_hamming_dot(&a256, &b256) != ref_xnor_dot_u64(a256.bits, b256.bits, 4u)) {
+            dot_mismatches++;
+        }
+    }
+    CHECK(dot_mismatches == 0u, "256/256 random XNOR128 & XNOR256 Hamming dots bit-exact vs reference!");
+
+    /* 13c. 128-dim 4-Head Ranking & 256-dim GQA-8 Nyquist IR Mask Isolation */
+    const uint32_t N_BLKS = 512u;
+    q4_fa_xnor128_blk_t *blks128 = (q4_fa_xnor128_blk_t *)calloc(N_BLKS, sizeof(q4_fa_xnor128_blk_t));
+    float *sc128 = (float *)calloc(N_BLKS, sizeof(float));
+    float q_ix[512];
+    CHECK(blks128 && sc128, "alloc xnor128 ranking arrays");
+    if (blks128 && sc128) {
+        for (uint32_t i = 0u; i < 512u; ++i) q_ix[i] = next_gauss();
+        const uint32_t needles[3] = { 77u, 231u, 419u };
+        const uint32_t anti_blk   = 111u;
+        for (uint32_t b = 0u; b < N_BLKS; ++b) {
+            float kv[128];
+            if (b == needles[0] || b == needles[1] || b == needles[2]) {
+                uint32_t h = (b == needles[0]) ? 0u : ((b == needles[1]) ? 1u : 2u);
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    kv[d] = q_ix[h * 128u + d] + 0.15f * next_gauss();
+                }
+            } else if (b == anti_blk) {
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    kv[d] = -(q_ix[d] + q_ix[128u + d] + q_ix[256u + d] + q_ix[384u + d]);
+                }
+            } else {
+                for (uint32_t d = 0u; d < 128u; ++d) kv[d] = next_gauss();
+            }
+            CHECK(q4_fa_xnor128_quant(kv, &blks128[b]) == Q4_FA_OK, "quant xnor128 blk");
+        }
+        CHECK(q4_fa_score_xnor128_idx_4h(q_ix, blks128, N_BLKS, sc128) == Q4_FA_OK,
+              "score xnor128 4h OK");
+        uint32_t top_needles = 0u;
+        for (uint32_t ni = 0u; ni < 3u; ++ni) {
+            uint32_t rank = 0u;
+            for (uint32_t b = 0u; b < N_BLKS; ++b) {
+                if (sc128[b] > sc128[needles[ni]]) rank++;
+            }
+            if (rank < 5u) top_needles++;
+        }
+        CHECK(top_needles == 3u, "ALL 3/3 buried needles rank in Top-5 via 1-bit XNOR128!");
+        CHECK(sc128[anti_blk] < 0.25f, "anti-correlated distractor suppressed by ReLU");
+    }
+    free(blks128);
+    free(sc128);
+
+    /* 256-dim GQA-8 with exact Qwen4-35B-A3B 246/256 Nyquist IR mask (5 high-freq rotary pairs zeroed) */
+    uint8_t ir_mask[256];
+    memset(ir_mask, 1, sizeof(ir_mask));
+    for (uint32_t p = 0u; p < 5u; ++p) {
+        ir_mask[p]       = 0u; /* High-freq rotary half 0 */
+        ir_mask[32u + p] = 0u; /* High-freq rotary half 1 */
+    }
+    const uint32_t N_PG256 = 256u;
+    q4_fa_xnor256_head_t *sigs256 = (q4_fa_xnor256_head_t *)calloc(N_PG256 * 2u, sizeof(q4_fa_xnor256_head_t));
+    float *sc256 = (float *)calloc(2u * N_PG256, sizeof(float));
+    float q16[16 * 256];
+    CHECK(sigs256 && sc256, "alloc xnor256 test arrays");
+    if (sigs256 && sc256) {
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q16[i] = next_gauss();
+        const uint32_t n256[3] = { 41u, 129u, 211u };
+        for (uint32_t p = 0u; p < N_PG256; ++p) {
+            for (uint32_t kh = 0u; kh < 2u; ++kh) {
+                float kv[256];
+                if (p == n256[0] || p == n256[1] || p == n256[2]) {
+                    uint32_t qh = kh * 8u + ((p == n256[0]) ? 0u : ((p == n256[1]) ? 3u : 7u));
+                    for (uint32_t d = 0u; d < 256u; ++d) {
+                        /* Inject huge UV noise (1e4) into masked rotary dims to prove IR isolation! */
+                        kv[d] = ir_mask[d] ? (q16[qh * 256u + d] + 0.1f * next_gauss())
+                                           : (1.0e4f * next_gauss());
+                    }
+                } else {
+                    for (uint32_t d = 0u; d < 256u; ++d) kv[d] = next_gauss();
+                }
+                CHECK(q4_fa_xnor256_quant(kv, ir_mask, &sigs256[p * 2u + kh]) == Q4_FA_OK,
+                      "quant xnor256 head");
+            }
+        }
+        CHECK(q4_fa_score_xnor256_gqa8_pages(q16, ir_mask, sigs256, N_PG256, sc256) == Q4_FA_OK,
+              "score xnor256 gqa8 OK");
+        uint32_t rec256 = 0u;
+        for (uint32_t ni = 0u; ni < 3u; ++ni) {
+            uint32_t rank0 = 0u;
+            for (uint32_t p = 0u; p < N_PG256; ++p) {
+                if (sc256[p] > sc256[n256[ni]]) rank0++;
+            }
+            if (rank0 < 3u) rec256++;
+        }
+        CHECK(rec256 == 3u, "ALL 3/3 needles rank Top-3 under 246/256 Nyquist IR mask despite 1e4 UV noise!");
+
+        /* NaN fail-closed checks */
+        float bad_v[256];
+        memset(bad_v, 0, sizeof(bad_v));
+        bad_v[13] = NAN;
+        q4_fa_xnor128_blk_t s128;
+        q4_fa_xnor256_head_t s256;
+        CHECK(q4_fa_xnor128_quant(bad_v, &s128) == Q4_FA_ERR_NONFINITE, "xnor128 NaN fails closed");
+        CHECK(q4_fa_xnor256_quant(bad_v, ir_mask, &s256) == Q4_FA_ERR_NONFINITE, "xnor256 NaN fails closed");
+        q16[5] = INFINITY;
+        CHECK(q4_fa_score_xnor256_gqa8_pages(q16, ir_mask, sigs256, N_PG256, sc256) == Q4_FA_ERR_NONFINITE,
+              "xnor256_gqa8 Inf fails closed");
+    }
+    free(sigs256);
+    free(sc256);
+
+    /* 13d. Live Triple-Fusion End-to-End Test (XNOR1B + PD-LRU + Exact-Mean Residual!) */
+    q4_fa_config_t cfg;
+    q4_fa_config_default(&cfg);
+    cfg.n_qsa_layers          = 1u;
+    cfg.max_ctx_toks          = 1024u;
+    cfg.min_spill_ctx_toks    = 64u;
+    cfg.topk_tokens           = 128u; /* 16 pages */
+    cfg.overfetch_pct         = 25u;  /* 20 prefetch pages */
+    cfg.active_ring_layers    = 1u;
+    cfg.cache_capacity_pages  = 32u;
+    cfg.sink_tokens           = 0u;
+    cfg.recent_tokens         = 0u;
+    cfg.n_io_workers          = 2u;
+    cfg.io_backend            = Q4_FA_IO_PREAD_ASYNC;
+    cfg.idx_mode              = Q4_FA_IDX_MODE_XNOR1B;
+    cfg.enable_pd_lru         = true;
+    cfg.pd_lru_capacity_pages = 32u;
+    cfg.pd_lru_kappa          = 4.0f;
+    cfg.enable_residual_mean  = true;
+    cfg.residual_group_pages  = 4u;
+    cfg.residual_eta          = 1.0f;
+
+    q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+    CHECK(fa != NULL, "create Triple-Fusion FlashAdapter (XNOR1B + PD-LRU + Residual)");
+    if (fa) {
+        float k_tok[512], v_tok[512], idx_k[128], q_ix[512], q_attn[16 * 256], out[16 * 256];
+        for (uint32_t i = 0u; i < 512u; ++i) q_ix[i] = next_gauss();
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = next_gauss() * 0.3f;
+
+        /* Wrong-mode setter fails closed */
+        memset(idx_k, 0, sizeof(idx_k));
+        CHECK(q4_fa_set_tq4b_idx_block(fa, 0u, 0u, idx_k) == Q4_FA_ERR_INVALID_ARG,
+              "set_tq4b rejected in XNOR1B mode");
+
+        for (uint32_t t = 0u; t < 1024u; ++t) {
+            for (uint32_t d = 0u; d < 512u; ++d) { k_tok[d] = 0.25f * next_gauss(); v_tok[d] = 0.25f * next_gauss(); }
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                idx_k[d] = (t >= 512u && t < 516u) ? (q_ix[d] * 3.0f) : next_gauss();
+            }
+            CHECK(q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k) == Q4_FA_OK, "ingest triple-fusion tok");
+        }
+        CHECK(q4_fa_set_xnor128_idx_block(fa, 0u, 128u, q_ix) == Q4_FA_OK, "set_xnor128_idx_block OK");
+
+        q4_fa_prefetch_ticket_t tk;
+        CHECK(q4_fa_begin_premoe_prefetch(fa, 0u, q_ix, NULL, NULL, 1024u, NULL, &tk) == Q4_FA_OK,
+              "triple-fusion prefetch OK");
+        q4_fa_verify_result_t vr;
+        CHECK(q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix, 0.0625f, &tk, out, &vr) == Q4_FA_OK,
+              "triple-fusion verify & attend OK");
+        CHECK(vr.n_exact_pages == 16u && vr.n_residual_tokens == (1024u - 128u),
+              "triple-fusion exact token partition (128 unfolded + 896 residual == 1024)");
+        CHECK(vr.max_residual_mass > 0.0f && vr.max_residual_mass < 1.0f,
+              "triple-fusion residual mass valid");
+
+        q4_fa_stats_t st;
+        q4_fa_get_stats(fa, &st);
+        CHECK(st.active_idx_mode == Q4_FA_IDX_MODE_XNOR1B && st.pd_lru_enabled &&
+              st.residual_mean_enabled && st.residual_evals == 1ULL,
+              "triple-fusion stats verified");
+        q4_fa_destroy(fa);
+    }
+
+    printf("[FA TEST 13] Card 3 1-Bit XNOR+POPCNT: 128K=%.2f MiB (2.13x smaller), 256/256 bit-exact, 3/3 needles PASS\n",
+           xnor_128k_mib);
+}
+
+/* -------------------------------------------------------------------------
+ * Test 14: v4.1 Triple-Fusion Multi-Threaded TSan Stress
+ *   Concurrent async prefetch + PD-LRU + Exact-Mean Residual (group_pages=4)
+ *   + XNOR1B + In-Place Page Rewrites + Concurrent Stats/State Inspection!
+ * ------------------------------------------------------------------------- */
+typedef struct v41_tsan_arg_s {
+    q4_flashadapter_kv_t *fa;
+    const float          *q_attn;
+    const float          *q_ix;
+    uint32_t              role; /* 0=attend+prefetch, 1=rewrite pages, 2=stats/probe */
+    int                   rc;
+} v41_tsan_arg_t;
+
+static void *v41_tsan_worker(void *arg) {
+    v41_tsan_arg_t *a = (v41_tsan_arg_t *)arg;
+    a->rc = Q4_FA_OK;
+    if (a->role == 0u) {
+        float out[16 * 256];
+        for (uint32_t it = 0u; it < 10u; ++it) {
+            q4_fa_prefetch_ticket_t tk;
+            q4_fa_verify_result_t vr;
+            int r0 = q4_fa_begin_premoe_prefetch(a->fa, 0u, a->q_ix, NULL, NULL, 256u, NULL, &tk);
+            int r1 = q4_fa_verify_and_attend_d0(a->fa, 0u, a->q_attn, a->q_ix, 0.0625f, &tk, out, &vr);
+            if (r0 != Q4_FA_OK || r1 != Q4_FA_OK) {
+                a->rc = (r0 != Q4_FA_OK) ? r0 : r1;
+                return NULL;
+            }
+        }
+    } else if (a->role == 1u) {
+        float k_tok[512], v_tok[512], idx_k[128];
+        for (uint32_t i = 0u; i < 512u; ++i) { k_tok[i] = 0.2f; v_tok[i] = -0.15f; }
+        for (uint32_t i = 0u; i < 128u; ++i) idx_k[i] = 0.25f;
+        for (uint32_t it = 0u; it < 6u; ++it) {
+            uint32_t base = (it & 3u) * 8u;
+            for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                int rc = q4_fa_ingest_token(a->fa, 0u, base + lane, k_tok, v_tok, idx_k);
+                if (rc != Q4_FA_OK) { a->rc = rc; return NULL; }
+            }
+        }
+    } else {
+        for (uint32_t it = 0u; it < 30u; ++it) {
+            q4_fa_stats_t st;
+            q4_fa_pd_lru_state_t pds;
+            q4_fa_get_stats(a->fa, &st);
+            int rc = q4_fa_get_pd_lru_state(a->fa, 0u, &pds);
+            if (rc != Q4_FA_OK) { a->rc = rc; return NULL; }
+            (void)q4_fa_cache_probe(a->fa, 0u, it & 31u, NULL);
+        }
+    }
+    return NULL;
+}
+
+static void test_14_v41_triple_fusion_tsan_stress(void) {
+    q4_fa_config_t cfg;
+    q4_fa_config_default(&cfg);
+    cfg.n_qsa_layers          = 1u;
+    cfg.max_ctx_toks          = 256u;
+    cfg.min_spill_ctx_toks    = 64u;
+    cfg.topk_tokens           = 64u;  /* 8 pages */
+    cfg.overfetch_pct         = 25u;  /* 10 prefetch pages */
+    cfg.active_ring_layers    = 1u;
+    cfg.cache_capacity_pages  = 24u;
+    cfg.n_io_workers          = 2u;
+    cfg.io_backend            = Q4_FA_IO_PREAD_ASYNC;
+    cfg.idx_mode              = Q4_FA_IDX_MODE_XNOR1B;
+    cfg.enable_pd_lru         = true;
+    cfg.pd_lru_capacity_pages = 24u;
+    cfg.pd_lru_kappa          = 2.0f;
+    cfg.enable_residual_mean  = true;
+    cfg.residual_group_pages  = 4u;
+    cfg.residual_eta          = 1.0f;
+
+    q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+    CHECK(fa != NULL, "create v4.1 TSan triple-fusion stress instance");
+    if (!fa) return;
+
+    float k_tok[512], v_tok[512], idx_k[128], q_attn[16 * 256], q_ix[512];
+    for (uint32_t i = 0u; i < 512u; ++i) { k_tok[i] = 0.25f; v_tok[i] = 0.2f; q_ix[i] = 0.35f; }
+    for (uint32_t i = 0u; i < 128u; ++i) idx_k[i] = 0.35f;
+    for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = 0.15f;
+    for (uint32_t t = 0u; t < 256u; ++t) {
+        CHECK(q4_fa_ingest_token(fa, 0u, t, k_tok, v_tok, idx_k) == Q4_FA_OK, "ingest v41 TSan tok");
+    }
+
+    pthread_t th[4];
+    v41_tsan_arg_t args[4] = {
+        { fa, q_attn, q_ix, 0u, -99 },
+        { fa, q_attn, q_ix, 0u, -99 },
+        { fa, q_attn, q_ix, 1u, -99 },
+        { fa, q_attn, q_ix, 2u, -99 }
+    };
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pthread_create(&th[i], NULL, v41_tsan_worker, &args[i]) == 0, "spawn v41 TSan thread");
+    }
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(th[i], NULL);
+        CHECK(args[i].rc == Q4_FA_OK, "v41 TSan worker PASS");
+    }
+    q4_fa_drain_prefetch(fa);
+    q4_fa_reset(fa);
+    q4_fa_destroy(fa);
+    printf("[FA TEST 14] v4.1 Triple-Fusion Multi-Threaded TSan Stress PASS\n");
+}
+
 int main(void) {
-    printf("=== Harmony V8 Live FlashAdapter-KV + #217 TurboQuant + kv_spill Suite ===\n");
+    printf("=== Harmony V8/v4.1 Live FlashAdapter-KV + PD-LRU + Residual + 1-Bit XNOR Suite ===\n");
     test_01_abi_and_layer_map();
     test_02_128k_dram_budget();
     test_03_zero_param_premoe();
@@ -1006,6 +1836,10 @@ int main(void) {
     test_08_overflow_and_fail_closed();
     test_09_kv_spill_bridge_tmpdir_and_tsan();
     test_10_round2_concurrency_and_regressions();
+    test_11_primal_dual_lru_controller();
+    test_12_exact_mean_residual_monoid();
+    test_13_xnor_popcnt_1bit_index();
+    test_14_v41_triple_fusion_tsan_stress();
 
     printf("FLASHADAPTER HOST SUMMARY: fails=%d pass=%d\n", g_fail, g_pass);
     return (g_fail == 0) ? 0 : 1;
