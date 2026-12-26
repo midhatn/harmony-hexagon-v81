@@ -92,6 +92,8 @@ FLUX2K_V8_PROFILES: Dict[str, Dict[str, Any]] = {
 }
 
 Q4_IMG_FLAG_HDR_AUTH_SHA256 = 1 << 5
+Q4_IMG_FLAG_ETN2_SWIGLU = 1 << 6
+Q4_IMG_ROLE_TE_GATE_UP = 78
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,6 +303,7 @@ def _write_q4im_v8_container(
     preview_proj: Optional[np.ndarray] = None,
     vae_bn_mean: Optional[np.ndarray] = None,
     vae_bn_var: Optional[np.ndarray] = None,
+    extra_flags: int = 0,
 ) -> Dict[str, Any]:
     """Emit a verified Q4IM v1 container holding Q4_HMX_CROTON_V2 + BF16/F32 payloads."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -358,7 +361,7 @@ def _write_q4im_v8_container(
         )
 
     total_bytes = cursor
-    flags = pk.Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_HDR_AUTH_SHA256
+    flags = pk.Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_HDR_AUTH_SHA256 | int(extra_flags)
     if arch.is_distilled:
         flags |= pk.Q4_IMG_FLAG_IS_DISTILLED
     if arch.fp32_adaln:
@@ -437,8 +440,11 @@ def pack_flux2_klein_v8_dit(
     *,
     profile: str = "v8_universal_8gb",
     svd_rank_override: Optional[int] = None,
+    etn2_swiglu: bool = False,
 ) -> Dict[str, Any]:
-    """Pack FLUX.2-klein-4B DiT using Q4_HMX_CROTON_V2 (W4_G64+SVD-r32 / S8_CHAINED)."""
+    """Pack FLUX.2-klein-4B DiT using Q4_HMX_CROTON_V2 (W4_G64+SVD-r32 / S8_CHAINED).
+    When `etn2_swiglu=True`, double-block `W_gate|W_up` MLP projections are offline
+    column-interleaved with `ET_N/2 = 32` (+0 B bloat) and flagged with `Q4_IMG_FLAG_ETN2_SWIGLU`."""
     if profile not in FLUX2K_V8_PROFILES:
         raise ValueError(f"Unknown profile: {profile}")
     spec = FLUX2K_V8_PROFILES[profile]
@@ -458,6 +464,7 @@ def pack_flux2_klein_v8_dit(
     entries = []
     cos_list: List[float] = []
     cv2_count = 0
+    etn2_count = 0
 
     for key in sorted(tensors.keys()):
         t = tensors[key]
@@ -483,18 +490,26 @@ def pack_flux2_klein_v8_dit(
             is_sgl_role = role_id in (pk.Q4_IMG_ROLE_SGL_LINEAR1, pk.Q4_IMG_ROLE_SGL_LINEAR2)
             is_edge = (is_dbl_role and block_id == 0) or (is_sgl_role and block_id == n_single - 1)
             chosen = spec["dit_edge_fmt"] if is_edge else (spec["dit_attn_fmt"] if is_attn else spec["dit_ffn_fmt"])
+            use_etn2 = bool(
+                etn2_swiglu and
+                role_id in (pk.Q4_IMG_ROLE_DBL_IMG_MLP_UP, pk.Q4_IMG_ROLE_DBL_TXT_MLP_UP) and
+                int(wf.shape[0]) == 2 * mlp_dim
+            )
+            if use_etn2:
+                cv2.validate_etn2_dims(int(wf.shape[0]))
+                etn2_count += 1
 
             if chosen == "S8_CHAINED":
-                blob, cos_s, _ = cv2.pack_crouton_v2_s8_chained(wf)
+                blob, cos_s, _ = cv2.pack_crouton_v2_s8_chained(wf, etn2_swiglu=use_etn2)
                 qtype = pk.Q4_QT_HVX_Q8_G64
-                swz = cv2.Q4_SWZ_HMX_CROTON_V2_S8
+                swz = cv2.Q4_SWZ_HMX_CROTON_V2_S8_ETN2 if use_etn2 else cv2.Q4_SWZ_HMX_CROTON_V2_S8
                 exp_bias = 0
                 tflags = pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ
             else:
                 eff_r = svd_rank if min(wf.shape) >= svd_rank and svd_rank in (32, 64, 128) else 0
-                blob, cos_s, _ = cv2.pack_crouton_v2_w4_g64_svd(wf, svd_rank=eff_r)
+                blob, cos_s, _ = cv2.pack_crouton_v2_w4_g64_svd(wf, svd_rank=eff_r, etn2_swiglu=use_etn2)
                 qtype = pk.Q4_QT_HVX_W4_G64
-                swz = cv2.Q4_SWZ_HMX_CROTON_V2_W4
+                swz = cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2 if use_etn2 else cv2.Q4_SWZ_HMX_CROTON_V2_W4
                 exp_bias = cv2.Q4_CANONICAL_EXP_BIAS
                 tflags = pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ | (pk.Q4_IMG_TFLAG_HAS_SVD_LOWRANK if eff_r > 0 else 0)
 
@@ -518,7 +533,7 @@ def pack_flux2_klein_v8_dit(
     rec = _write_q4im_v8_container(
         out_path,
         arch=arch,
-        profile_tag=spec["tag"],
+        profile_tag=(f"{spec['tag']}-etn2" if etn2_count > 0 else spec["tag"]),
         hidden_size=hidden_size,
         mlp_dim=mlp_dim,
         n_double=n_double,
@@ -532,8 +547,10 @@ def pack_flux2_klein_v8_dit(
         entries=entries,
         source_sha256=src_sha,
         preview_proj=preview_proj,
+        extra_flags=(Q4_IMG_FLAG_ETN2_SWIGLU if etn2_count > 0 else 0),
     )
     rec["cv2_tensors"] = cv2_count
+    rec["etn2_tensors"] = etn2_count
     rec["min_cos"] = round(min(cos_list), 6) if cos_list else 1.0
     rec["mean_cos"] = round(sum(cos_list) / len(cos_list), 6) if cos_list else 1.0
     return rec
@@ -568,8 +585,11 @@ def pack_qwen3_27l_v8_te(
     max_layers: int = 27,
     tap_layers: Tuple[int, int, int, int] = (9, 18, 27, 0),
     embed_q8: bool = True,
+    etn2_swiglu: bool = False,
 ) -> Dict[str, Any]:
-    """Pack 27-layer truncated Qwen3-4B TE in W4_G64 Q4_HMX_CROTON_V2 + O_DIRECT embed_tokens."""
+    """Pack 27-layer truncated Qwen3-4B TE in W4_G64 Q4_HMX_CROTON_V2 + O_DIRECT embed_tokens.
+    When `etn2_swiglu=True`, fuses each layer's `gate_proj` + `up_proj` into one `ET_N/2=32`
+    interleaved `Q4_IMG_ROLE_TE_GATE_UP` tensor (+0 B weight overhead)."""
     arch = pk.ARCH_SPECS["qwen3_4b_te"]
     tensors, cfg, src_sha = _load_safetensors_dir(src_dir)
 
@@ -582,6 +602,9 @@ def pack_qwen3_27l_v8_te(
     entries = []
     cos_list: List[float] = []
     skipped_upper = 0
+    etn2_count = 0
+    pending_gate: Dict[int, torch.Tensor] = {}
+    pending_up: Dict[int, torch.Tensor] = {}
 
     for key in sorted(tensors.keys()):
         role_id, block_id = pk._map_qwen3_te_role(key)
@@ -589,6 +612,33 @@ def pack_qwen3_27l_v8_te(
             skipped_upper += 1
             continue
         t = tensors[key]
+        if (
+            etn2_swiglu and block_id >= 0 and t.ndim == 2 and
+            (int(t.shape[0]) % 128) == 0 and (int(t.shape[1]) % 256) == 0 and
+            role_id in (pk.Q4_IMG_ROLE_TE_GATE_PROJ, pk.Q4_IMG_ROLE_TE_UP_PROJ)
+        ):
+            if role_id == pk.Q4_IMG_ROLE_TE_GATE_PROJ:
+                pending_gate[block_id] = t
+            else:
+                pending_up[block_id] = t
+            if block_id in pending_gate and block_id in pending_up:
+                wg = pending_gate.pop(block_id).float().cpu().numpy()
+                wu = pending_up.pop(block_id).float().cpu().numpy()
+                if wg.shape != wu.shape:
+                    raise ValueError(f"TE layer {block_id} gate/up shape mismatch: {wg.shape} vs {wu.shape}")
+                w_cat = np.concatenate([wg, wu], axis=0)
+                cv2.validate_etn2_dims(int(w_cat.shape[0]))
+                blob, cos_s, _ = cv2.pack_crouton_v2_w4_g64_svd(w_cat, svd_rank=0, etn2_swiglu=True)
+                cos_list.append(cos_s)
+                etn2_count += 1
+                dims = (int(w_cat.shape[0]), int(w_cat.shape[1]), 0, 0)
+                entries.append((
+                    Q4_IMG_ROLE_TE_GATE_UP, block_id, pk.Q4_QT_HVX_W4_G64, cv2.Q4_LAYOUT_HMX_CROTON_V2,
+                    cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2, cv2.Q4_CANONICAL_EXP_BIAS,
+                    pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ, dims, 0, 0, (0, 0, 0, 0), blob,
+                ))
+            continue
+
         if role_id == pk.Q4_IMG_ROLE_TE_EMBED_TOKENS:
             dims = (int(t.shape[0]), int(t.shape[1]), 0, 0)
             if embed_q8 and t.ndim == 2 and (int(t.shape[1]) % 64) == 0:
@@ -624,10 +674,13 @@ def pack_qwen3_27l_v8_te(
                 pk.Q4_IMG_TFLAG_BF16_PINNED, dims, 0, 0, (0, 0, 0, 0), blob,
             ))
 
+    if pending_gate or pending_up:
+        raise ValueError(f"Unpaired TE gate/up layers: gate={sorted(pending_gate)} up={sorted(pending_up)}")
+
     rec = _write_q4im_v8_container(
         out_path,
         arch=arch,
-        profile_tag="qwen3-4b-te27-v8-w4g64-cv2",
+        profile_tag=("qwen3-4b-te27-v8-w4g64-cv2-etn2" if etn2_count > 0 else "qwen3-4b-te27-v8-w4g64-cv2"),
         hidden_size=hidden_size,
         mlp_dim=mlp_dim,
         n_double=0,
@@ -640,8 +693,10 @@ def pack_qwen3_27l_v8_te(
         te_tap_layers=tap_layers,
         entries=entries,
         source_sha256=src_sha,
+        extra_flags=(Q4_IMG_FLAG_ETN2_SWIGLU if etn2_count > 0 else 0),
     )
     rec["truncated_upper_tensors"] = skipped_upper
+    rec["etn2_tensors"] = etn2_count
     rec["min_cos"] = round(min(cos_list), 6) if cos_list else 1.0
     return rec
 
@@ -717,6 +772,7 @@ def verify_q4im_v8_container(path: Path) -> Dict[str, Any]:
         raise ValueError("Q4IM payload_sha256 mismatch!")
 
     cv2_verified = 0
+    etn2_verified = 0
     tensor_spans: List[Tuple[int, int]] = []
     for i in range(hdr["tensor_count"]):
         off = hdr["tensor_table_off"] + i * pk.Q4_IMG_DESC_BYTES
@@ -727,7 +783,13 @@ def verify_q4im_v8_container(path: Path) -> Dict[str, Any]:
             raise ValueError(f"Tensor {i} offset/bounds invalid: {t_start}..{t_end}")
         tensor_spans.append((t_start, t_end))
         if td["layout_mode"] == cv2.Q4_LAYOUT_HMX_CROTON_V2:
-            cv2.verify_crouton_v2_blob(data[t_start:t_end])
+            ch = cv2.verify_crouton_v2_blob(data[t_start:t_end])
+            is_etn2_hdr = (ch["flags"] & cv2.Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0
+            is_etn2_swz = td["swizzle_id"] in (cv2.Q4_SWZ_HMX_CROTON_V2_S8_ETN2, cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2)
+            if is_etn2_hdr != is_etn2_swz:
+                raise ValueError(f"Tensor {i} ETN2 swizzle/header mismatch: swz={td['swizzle_id']} flags={ch['flags']:#x}")
+            if is_etn2_hdr:
+                etn2_verified += 1
             cv2_verified += 1
     tensor_spans.sort()
     for i in range(1, len(tensor_spans)):
@@ -737,10 +799,128 @@ def verify_q4im_v8_container(path: Path) -> Dict[str, Any]:
     return {
         "path": str(path),
         "arch_id": hdr["arch_id"],
+        "flags": hdr["flags"],
         "tensor_count": hdr["tensor_count"],
         "cv2_verified": cv2_verified,
+        "etn2_verified": etn2_verified,
         "bytes": len(data),
     }
+
+
+def repack_q4im_v8_to_etn2(in_path: Path, out_path: Path) -> Dict[str, Any]:
+    """Losslessly (`0-ULP`) convert an existing V8 Q4IM `.q4img` container (DiT or TE)
+    to `ET_N/2 = 32` column-interleaved `W_gate|W_up` layout without requantizing any weight!"""
+    verify_q4im_v8_container(in_path)
+    data = in_path.read_bytes()
+    hdr = pk.unpack_img_header(data[:pk.Q4_IMG_HEADER_BYTES])
+
+    descs = [
+        pk.unpack_img_tensor_desc(
+            data[hdr["tensor_table_off"] + i * pk.Q4_IMG_DESC_BYTES:
+                 hdr["tensor_table_off"] + (i + 1) * pk.Q4_IMG_DESC_BYTES]
+        )
+        for i in range(hdr["tensor_count"])
+    ]
+
+    preview_proj = None
+    if hdr["preview_proj_off"] > 0 and hdr["preview_proj_bytes"] > 0:
+        preview_proj = np.frombuffer(
+            data, dtype=np.float32, offset=hdr["preview_proj_off"],
+            count=hdr["preview_proj_bytes"] // 4,
+        ).copy()
+    vae_bn_mean = None
+    vae_bn_var = None
+    if hdr["vae_bn_off"] > 0 and hdr["vae_bn_channels"] > 0:
+        c = int(hdr["vae_bn_channels"])
+        vae_bn_mean = np.frombuffer(data, dtype=np.float32, offset=hdr["vae_bn_off"], count=c).copy()
+        vae_bn_var = np.frombuffer(data, dtype=np.float32, offset=hdr["vae_bn_off"] + c * 4, count=c).copy()
+
+    new_entries = []
+    repacked_count = 0
+    te_gate_pending: Dict[int, Tuple[Dict[str, Any], bytes]] = {}
+    te_up_pending: Dict[int, Tuple[Dict[str, Any], bytes]] = {}
+
+    for td in descs:
+        blob = data[td["file_offset"]:td["file_offset"] + td["byte_size"]]
+        role = int(td["role_id"])
+        blk = int(td["block_id"])
+        swz = int(td["swizzle_id"])
+        dims = tuple(int(x) for x in td["dims"])
+        poff = tuple(int(x) for x in td["plane_off"])
+
+        if (
+            td["layout_mode"] == cv2.Q4_LAYOUT_HMX_CROTON_V2 and
+            role in (pk.Q4_IMG_ROLE_DBL_IMG_MLP_UP, pk.Q4_IMG_ROLE_DBL_TXT_MLP_UP) and
+            dims[0] == 2 * int(hdr["mlp_dim"]) and dims[0] >= 256 and ((dims[0] // 2) % 128) == 0
+        ):
+            blob = cv2.repack_crouton_v2_to_etn2(blob)
+            swz = (cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2 if td["qtype"] == pk.Q4_QT_HVX_W4_G64
+                   else cv2.Q4_SWZ_HMX_CROTON_V2_S8_ETN2)
+            repacked_count += 1
+            new_entries.append((
+                role, blk, td["qtype"], td["layout_mode"], swz, td["scale_exp_bias"], td["flags"],
+                dims, td["fwht_block_size"], td["fwht_seed"], poff, blob,
+            ))
+        elif (
+            td["layout_mode"] == cv2.Q4_LAYOUT_HMX_CROTON_V2 and blk >= 0 and
+            role in (pk.Q4_IMG_ROLE_TE_GATE_PROJ, pk.Q4_IMG_ROLE_TE_UP_PROJ) and
+            dims[0] >= 128 and (dims[0] % 128) == 0
+        ):
+            if role == pk.Q4_IMG_ROLE_TE_GATE_PROJ:
+                te_gate_pending[blk] = (td, blob)
+            else:
+                te_up_pending[blk] = (td, blob)
+            if blk in te_gate_pending and blk in te_up_pending:
+                td_g, b_g = te_gate_pending.pop(blk)
+                _, b_u = te_up_pending.pop(blk)
+                merged = cv2.repack_crouton_v2_pair_to_etn2(b_g, b_u)
+                m_swz = (cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2 if td_g["qtype"] == pk.Q4_QT_HVX_W4_G64
+                         else cv2.Q4_SWZ_HMX_CROTON_V2_S8_ETN2)
+                m_dims = (2 * int(td_g["dims"][0]), int(td_g["dims"][1]), 0, 0)
+                repacked_count += 1
+                new_entries.append((
+                    Q4_IMG_ROLE_TE_GATE_UP, blk, td_g["qtype"], td_g["layout_mode"], m_swz,
+                    td_g["scale_exp_bias"], td_g["flags"], m_dims,
+                    td_g["fwht_block_size"], td_g["fwht_seed"], tuple(int(x) for x in td_g["plane_off"]),
+                    merged,
+                ))
+        else:
+            new_entries.append((
+                role, blk, td["qtype"], td["layout_mode"], swz, td["scale_exp_bias"], td["flags"],
+                dims, td["fwht_block_size"], td["fwht_seed"], poff, blob,
+            ))
+
+    if te_gate_pending or te_up_pending:
+        raise ValueError("Unpaired TE gate/up Q4C2 tensors during ETN2 repack")
+
+    # Preserve exact architecture metadata from source header
+    arch_match = next((a for a in pk.ARCH_SPECS.values() if a.arch_id == hdr["arch_id"]), None)
+    if arch_match is None:
+        raise ValueError(f"Unknown Q4IM arch_id={hdr['arch_id']}")
+    rec = _write_q4im_v8_container(
+        out_path,
+        arch=arch_match,
+        profile_tag=(hdr["quant_profile"][:58] + "-etn2" if repacked_count > 0 and not hdr["quant_profile"].endswith("-etn2") else hdr["quant_profile"]),
+        hidden_size=hdr["hidden_size"],
+        mlp_dim=hdr["mlp_dim"],
+        n_double=hdr["n_double_layers"],
+        n_single=hdr["n_single_layers"],
+        n_heads=hdr["n_heads"],
+        n_kv_heads=hdr["n_kv_heads"],
+        head_dim=hdr["head_dim"],
+        in_channels=hdr["in_channels"],
+        txt_dim=hdr["txt_dim"],
+        te_tap_layers=tuple(int(x) for x in hdr["te_tap_layers"]),
+        entries=new_entries,
+        source_sha256=hdr["source_sha256"],
+        preview_proj=preview_proj,
+        vae_bn_mean=vae_bn_mean,
+        vae_bn_var=vae_bn_var,
+        extra_flags=(Q4_IMG_FLAG_ETN2_SWIGLU if repacked_count > 0 else 0),
+    )
+    verify_q4im_v8_container(out_path)
+    rec["repacked_etn2_tensors"] = repacked_count
+    return rec
 
 
 def pack_flux2_klein_v8_bundle(
@@ -752,15 +932,21 @@ def pack_flux2_klein_v8_bundle(
     profile: str = "v8_universal_8gb",
     te_max_layers: int = 27,
     svd_rank_override: Optional[int] = None,
+    etn2_swiglu: bool = False,
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    dit_out = out_dir / f"flux2_klein_4b_dit_{profile}.q4img"
-    te_out = out_dir / "qwen3_4b_te27_v8_w4g64_cv2.q4img"
+    suf = "_etn2" if etn2_swiglu else ""
+    dit_out = out_dir / f"flux2_klein_4b_dit_{profile}{suf}.q4img"
+    te_out = out_dir / f"qwen3_4b_te27_v8_w4g64_cv2{suf}.q4img"
     vae_out = out_dir / "vae_flux2_v8_bf16.q4img"
 
     spec = FLUX2K_V8_PROFILES[profile]
-    dit_rec = pack_flux2_klein_v8_dit(dit_src, dit_out, profile=profile, svd_rank_override=svd_rank_override)
-    te_rec = pack_qwen3_27l_v8_te(te_src, te_out, max_layers=te_max_layers, embed_q8=bool(spec["te_embed_q8"]))
+    dit_rec = pack_flux2_klein_v8_dit(
+        dit_src, dit_out, profile=profile, svd_rank_override=svd_rank_override, etn2_swiglu=etn2_swiglu
+    )
+    te_rec = pack_qwen3_27l_v8_te(
+        te_src, te_out, max_layers=te_max_layers, embed_q8=bool(spec["te_embed_q8"]), etn2_swiglu=etn2_swiglu
+    )
     vae_rec = pack_vae_v8(vae_src, vae_out, arch_name="vae_flux2")
 
     budget = compute_v8_memory_budget(profile)
@@ -938,6 +1124,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-dir", type=Path, help="Output directory for V8 .q4img bundle + manifest.")
     ap.add_argument("--profile", choices=sorted(FLUX2K_V8_PROFILES.keys()), default="v8_universal_8gb")
     ap.add_argument("--active-tok", type=int, default=96, help="Active prompt tokens for pad-trim budget.")
+    ap.add_argument("--etn2-swiglu", action="store_true", help="Enable v4.1 ET_N/2=32 offline W_gate|W_up column interleaving.")
+    ap.add_argument("--repack-etn2", nargs=2, metavar=("IN_Q4IMG", "OUT_Q4IMG"), help="Losslessly repack an existing V8 .q4img to ET_N/2=32.")
     ap.add_argument("--verify", type=Path, help="Verify an existing V8 .q4img container.")
     args = ap.parse_args(argv)
 
@@ -945,6 +1133,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_test()
     if args.budget_only:
         print(json.dumps(dataclasses.asdict(compute_v8_memory_budget(args.profile, active_tok=args.active_tok)), indent=2))
+        return 0
+    if args.repack_etn2:
+        res = repack_q4im_v8_to_etn2(Path(args.repack_etn2[0]), Path(args.repack_etn2[1]))
+        print(json.dumps(res, indent=2))
         return 0
     if args.verify:
         res = verify_q4im_v8_container(args.verify)
@@ -957,6 +1149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vae_src=args.vae_src,
             out_dir=args.out_dir,
             profile=args.profile,
+            etn2_swiglu=bool(args.etn2_swiglu),
         )
         print(json.dumps(res, indent=2))
         return 0

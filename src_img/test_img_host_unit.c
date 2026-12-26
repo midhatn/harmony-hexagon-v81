@@ -6513,6 +6513,87 @@ static void test_v41_flux2_speedup_parity_cv2_and_ocl_cache(void) {
         CHECK(plan_ok && def_512 && trim_ok,
               "[v41-17e] FLUX.2 default keeps canonical n_txt=512 (0.00% loss) & opt-in trim aligns to 32");
     }
+
+    /* 17f. v4.1 Track 5B-FLUX2 ET_N/2=32 lossless repack (+0 B, 0-ULP) + SwiGLU 4-mode parity & fail-closed */
+    {
+        const uint32_t M = 5u, N = 256u, N_out = 128u, K = 256u;
+        const uint32_t n_blk = N >> 6, ng = K >> 6, n_u = n_blk * ng;
+        const uint32_t w_off = 128u, w_b = n_u * 2048u;
+        const uint32_t s_off = (w_off + w_b + 127u) & ~127u;
+        const uint32_t s_b   = n_u * Q4_HMX_CV2_W4_META_BYTES;
+        const uint32_t tot   = (s_off + s_b + 127u) & ~127u;
+        uint8_t *orig = (uint8_t *)calloc(1u, tot);
+        uint8_t *etn2 = (uint8_t *)calloc(1u, tot);
+        float *X      = (float *)malloc((size_t)M * K * sizeof(float));
+        float *Y_orig = (float *)calloc((size_t)M * N, sizeof(float));
+        float *Y_etn2 = (float *)calloc((size_t)M * N_out, sizeof(float));
+        int8_t  *Q_a8 = (int8_t  *)malloc((size_t)M * N_out);
+        float   *S_a8 = (float   *)malloc((size_t)M * (N_out >> 7) * sizeof(float));
+        int32_t *M_a8 = (int32_t *)malloc((size_t)M * (N_out >> 7) * sizeof(int32_t));
+        bool ok = (orig && etn2 && X && Y_orig && Y_etn2 && Q_a8 && S_a8 && M_a8);
+        size_t out_b = 0u;
+        float max_diff = 0.0f;
+        bool fc_ok = false;
+        if (ok) {
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = 0.4f * cosf((float)i * 0.13f);
+            for (uint32_t u = 0u; u < n_u; u++) {
+                uint8_t *wd = orig + w_off + (size_t)u * 2048u;
+                for (size_t i = 0u; i < 2048u; i++) wd[i] = (uint8_t)((u * 37u + i * 19u + 5u) & 0xFFu);
+                uint16_t *meta = (uint16_t *)(orig + s_off + (size_t)u * Q4_HMX_CV2_W4_META_BYTES);
+                for (uint32_t c = 0u; c < 64u; c++) {
+                    meta[c]       = q4_img_flux2k_v8_f32_to_f16(0.25f + 0.03125f * (float)(c & 7u));
+                    meta[64u + c] = q4_hmx_cv2_pack_w4_meta(0u, 0);
+                }
+            }
+            q4_hmx_cv2_hdr_t hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic          = Q4_HMX_CV2_MAGIC;
+            hdr.version        = Q4_HMX_CV2_VERSION;
+            hdr.fmt            = (uint16_t)Q4_HMX_CV2_FMT_W4_G64_CROT;
+            hdr.flags          = Q4_HMX_CV2_FLAG_HAS_W4_COMPACT | Q4_HMX_CV2_FLAG_HAS_CRC32 |
+                                 Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT;
+            hdr.n_rows         = N;
+            hdr.k_cols         = K;
+            hdr.k_tile         = 64u;
+            hdr.n_blk64        = n_blk;
+            hdr.n_k_chunks     = ng;
+            hdr.wgt_off        = w_off;
+            hdr.wgt_bytes      = w_b;
+            hdr.sceff_off      = s_off;
+            hdr.sceff_bytes    = s_b;
+            hdr.scale_exp_bias = 7;
+            hdr.group_size     = 64u;
+            hdr.total_bytes    = tot;
+            hdr.blk_wgt_stride = 2048u;
+            hdr.crc32_payload  = q4_img_flux2k_v8_crc32(orig + Q4_HMX_CV2_HDR_BYTES, tot - Q4_HMX_CV2_HDR_BYTES);
+            memcpy(orig, &hdr, sizeof(hdr));
+
+            if (q4_img_flux2k_v8_repack_cv2_to_etn2(orig, tot, etn2, tot, &out_b) != Q4_OK || out_b != tot) {
+                ok = false;
+            }
+            if (ok && q4_img_flux2k_v8_gemm_cv2_ref(orig, tot, X, Y_orig, NULL, M, N, 0, 1.0f) != Q4_OK) ok = false;
+            if (ok && q4_img_flux2k_v8_swiglu_cv2_ref(etn2, out_b, X, M, Q4_IMG_ETN2_OUT_F32,
+                                                      Y_etn2, N_out, NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) ok = false;
+            if (ok && q4_img_flux2k_v8_swiglu_cv2_ref(etn2, out_b, X, M, Q4_IMG_ETN2_OUT_A8_BLK128,
+                                                      Q_a8, N_out, S_a8, N_out >> 7, M_a8, N_out >> 7, 1.0f) != Q4_OK) ok = false;
+            for (uint32_t m = 0u; m < M && ok; m++) {
+                for (uint32_t n = 0u; n < N_out; n++) {
+                    float g = Y_orig[(size_t)m * N + n];
+                    float u = Y_orig[(size_t)m * N + N_out + n];
+                    float ref = (g / (1.0f + expf(-g))) * u;
+                    float e = fabsf(Y_etn2[(size_t)m * N_out + n] - ref);
+                    if (e > max_diff) max_diff = e;
+                }
+            }
+            fc_ok = (q4_img_flux2k_v8_swiglu_cv2_ref(orig, tot, X, M, Q4_IMG_ETN2_OUT_F32,
+                                                     Y_etn2, N_out, NULL, 0u, NULL, 0u, 1.0f) == Q4_ERR_INVALID_ARG) &&
+                    (q4_hmx_cv2_etn2_dims_valid(192u) == 0) &&
+                    (q4_hmx_cv2_etn2_dims_valid(18432u) == 1);
+        }
+        free(M_a8); free(S_a8); free(Q_a8); free(Y_etn2); free(Y_orig); free(X); free(etn2); free(orig);
+        CHECK(ok && max_diff == 0.0f && fc_ok,
+              "[v41-17f] ET_N/2=32 lossless repack (+0 B, 0-ULP) + fused SwiGLU F32/A8 & fail-closed guards");
+    }
 }
 
 int main(void) {

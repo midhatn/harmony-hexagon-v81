@@ -998,6 +998,40 @@ static int test_g64_and_w4_svd_and_mt(q4_img_session_t *sess) {
            bad_rc, bad_ovf, bad_trunc, bad_zero, bad_kt0, bad_ktmod, ok_fc ? "PASS" : "FAIL");
     if (!ok_fc) fails++;
 
+    /* 4d. v4.1 ET_N/2=32 regression check: verify ETN2 flag + 4-tile direct VTCM SwiGLU parity */
+    {
+        const uint32_t Ne = 256u, Ne_out = 128u, Me = 17u, Ke = 256u;
+        float *Xe = (float *)memalign(128u, (size_t)Me * Ke * sizeof(float));
+        int8_t *Ws = (int8_t *)memalign(128u, (size_t)Ne * Ke);
+        float *sr = (float *)memalign(128u, (size_t)Ne * sizeof(float));
+        float *Ye_ref = (float *)memalign(128u, (size_t)Me * Ne_out * sizeof(float));
+        float *Ye_dsp = (float *)memalign(128u, (size_t)Me * Ne_out * sizeof(float));
+        for (size_t i = 0u; i < (size_t)Me * Ke; i++) Xe[i] = rng_f32(-1.2f, 1.2f);
+        for (size_t i = 0u; i < (size_t)Ne * Ke; i++) Ws[i] = (int8_t)((int)(rng_u32() % 255u) - 127);
+        for (uint32_t i = 0u; i < Ne; i++) sr[i] = rng_f32(0.001f, 0.02f);
+        uint32_t be_b = 0u;
+        uint8_t *blob_etn2 = build_s8_chained_blob(Ws, sr, Ne, Ke, Ke, Q4_HMX_CV2_FLAG_ETN2_SWIGLU, &be_b);
+        q4_img_cv2_swiglu_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.blob_va64  = (uint64_t)(uintptr_t)blob_etn2;
+        sp.blob_bytes = be_b;
+        sp.x_va       = (uint64_t)(uintptr_t)Xe;
+        sp.m_tokens   = Me;
+        sp.y_stride   = Ne_out;
+        sp.out_mode   = (uint32_t)Q4_IMG_CV2_SWIGLU_OUT_F32;
+        sp.y_va       = (uint64_t)(uintptr_t)Ye_ref; sp.op_flags = Q4_IMG_OP_FLAG_REF_C;
+        int re0 = q4_img_crouton_v2_swiglu_run(sess, &sp, NULL);
+        sp.y_va       = (uint64_t)(uintptr_t)Ye_dsp; sp.op_flags = 0u;
+        int re1 = q4_img_crouton_v2_swiglu_run(sess, &sp, NULL);
+        double ce = 0.0; float ee = 0.0f; int ne = 0;
+        compute_metrics(Ye_dsp, Ye_ref, (size_t)Me * Ne_out, &ce, &ee, &ne);
+        int ok_e = (re0 == Q4_OK && re1 == Q4_OK && ne == 0 && ce >= 0.9990);
+        printf("[CV2-4d] v4.1 ET_N/2=32 SwiGLU regression M=%lu N_out=%lu K=%lu | cos=%.6f %s\n",
+               (unsigned long)Me, (unsigned long)Ne_out, (unsigned long)Ke, ce, ok_e ? "PASS" : "FAIL");
+        if (!ok_e) fails++;
+        free(blob_etn2); free(Ye_dsp); free(Ye_ref); free(sr); free(Ws); free(Xe);
+    }
+
     free(blob_w4);
     free(X); free(W_f32); free(bias); free(Y_ref); free(Y_1t); free(Y_4t);
     return fails;

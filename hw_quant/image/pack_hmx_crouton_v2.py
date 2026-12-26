@@ -59,6 +59,8 @@ Q4_HMX_CV2_HDR_BYTES = 128
 Q4_LAYOUT_HMX_CROTON_V2 = 11
 Q4_SWZ_HMX_CROTON_V2_S8 = 6
 Q4_SWZ_HMX_CROTON_V2_W4 = 7
+Q4_SWZ_HMX_CROTON_V2_S8_ETN2 = 8
+Q4_SWZ_HMX_CROTON_V2_W4_ETN2 = 9
 
 Q4_HMX_CV2_FMT_S8_CHAINED = 1
 Q4_HMX_CV2_FMT_S8_G64 = 2
@@ -73,6 +75,8 @@ Q4_HMX_CV2_FLAG_FROM_FP8 = 1 << 5
 Q4_HMX_CV2_FLAG_HAS_CRC32 = 1 << 6
 Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT = 1 << 7
 Q4_HMX_CV2_FLAG_HAS_W4_COMPACT = 1 << 8
+Q4_HMX_CV2_FLAG_ETN2_SWIGLU = 1 << 9
+Q4_HMX_CV2_FLAGS_KNOWN_MASK = (1 << 10) - 1
 
 Q4_HMX_CV2_CROT_32X64_BYTES = 2048
 Q4_HMX_CV2_CROT_64X64_BYTES = 4096
@@ -102,6 +106,52 @@ assert struct.calcsize("<IHH16IHHbBH4I") == 96  # reserved @ 96
 
 def align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) & ~(alignment - 1)
+
+
+def validate_etn2_dims(n_rows: int) -> int:
+    """Validate ET_N/2=32 interleaved W_gate|W_up row dimension (fail-closed).
+
+    Requires n_rows = 2 * n_out with n_out >= 128, n_out % 32 == 0,
+    (n_out // 32) even, and n_out % 128 == 0 (for fused 4-tile blk128 quantizer).
+    Matches `q4_hmx_cv2_etn2_dims_valid()` in `include/q4_hmx_crouton_v2.h`.
+    """
+    n = int(n_rows)
+    if n < 256 or (n & 1) != 0:
+        raise ValueError(f"ET_N/2=32 requires even n_rows >= 256, got {n}")
+    n_out = n // 2
+    if (n_out % 32) != 0 or ((n_out // 32) & 1) != 0 or (n_out % 128) != 0:
+        raise ValueError(
+            f"ET_N/2=32 requires n_out=n_rows/2 divisible by 128 (even N/32), got n_out={n_out}"
+        )
+    return n_out
+
+
+def interleave_etn2_rows(arr: np.ndarray) -> np.ndarray:
+    """Permute `[gate(N_out, ...); up(N_out, ...)]` into ET_N/2=32 tile-interleaved order:
+    tile `t` (rows `64*t..64*t+63`) holds `[gate[32*t..32*t+31], up[32*t..32*t+31]]`."""
+    a = np.asarray(arr)
+    if a.ndim < 1:
+        raise ValueError(f"Expected >=1D array for ET_N/2 interleaving, got shape {a.shape}")
+    n_out = validate_etn2_dims(int(a.shape[0]))
+    n_tiles = n_out // 32
+    tail = a.shape[1:]
+    g = a[:n_out].reshape(n_tiles, 32, *tail)
+    u = a[n_out:].reshape(n_tiles, 32, *tail)
+    return np.ascontiguousarray(np.concatenate([g, u], axis=1).reshape(a.shape))
+
+
+def deinterleave_etn2_rows(arr_il: np.ndarray) -> np.ndarray:
+    """Exact inverse of `interleave_etn2_rows` -> `[gate(N_out, ...); up(N_out, ...)]`."""
+    a = np.asarray(arr_il)
+    if a.ndim < 1:
+        raise ValueError(f"Expected >=1D array for ET_N/2 deinterleaving, got shape {a.shape}")
+    n_out = validate_etn2_dims(int(a.shape[0]))
+    n_tiles = n_out // 32
+    tail = a.shape[1:]
+    x = a.reshape(n_tiles, 2, 32, *tail)
+    g = x[:, 0].reshape(n_out, *tail)
+    u = x[:, 1].reshape(n_out, *tail)
+    return np.ascontiguousarray(np.concatenate([g, u], axis=0))
 
 
 # =============================================================================
@@ -417,11 +467,13 @@ def pack_crouton_v2_s8_chained(
     from_fp8_u8: Optional[np.ndarray] = None,
     fp8_row_scales: Optional[np.ndarray] = None,
     include_raw_stats: bool = True,
+    etn2_swiglu: bool = False,
 ) -> Tuple[bytes, float, float]:
     """Pack `[N, K]` matrix into `Q4_HMX_CV2_FMT_S8_CHAINED` (direct uDMA -> VTCM wgt_crot!).
 
     If `from_fp8_u8` & `fp8_row_scales` are provided, converts FP8_E4M3 offline via the
     exact `dsp_img` `vlut32` table so runtime skips 100% of online FP8->S8 + transpose + stats!
+    If `etn2_swiglu=True`, applies `ET_N/2=32` row interleaving of `[W_gate; W_up]` with +0 B bloat.
     """
     wf = np.asarray(w_f32, dtype=np.float32)
     if wf.ndim != 2:
@@ -429,6 +481,8 @@ def pack_crouton_v2_s8_chained(
     n_rows, k_cols = int(wf.shape[0]), int(wf.shape[1])
     if (n_rows % 64) != 0 or (k_cols % 128) != 0:
         raise ValueError(f"S8_CHAINED requires N%64==0 and K%128==0, got {(n_rows, k_cols)}")
+    if etn2_swiglu:
+        validate_etn2_dims(n_rows)
     kt = choose_chained_k_tile(k_cols) if k_tile == 0 else int(k_tile)
     if kt <= 0 or (kt % 128) != 0 or (k_cols % kt) != 0 or kt > 6144:
         raise ValueError(f"Invalid k_tile={kt} for K={k_cols}")
@@ -436,16 +490,23 @@ def pack_crouton_v2_s8_chained(
     flags = Q4_HMX_CV2_FLAG_HAS_BIAS_HILO | Q4_HMX_CV2_FLAG_HAS_SC_EFF | Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT
     if include_raw_stats:
         flags |= Q4_HMX_CV2_FLAG_HAS_RAW_STATS
+    if etn2_swiglu:
+        flags |= Q4_HMX_CV2_FLAG_ETN2_SWIGLU
     fwht_seed = 0
+    wf_pack = interleave_etn2_rows(wf) if etn2_swiglu else wf
     if from_fp8_u8 is not None:
         if fp8_row_scales is None:
             raise ValueError("fp8_row_scales required when from_fp8_u8 is provided")
-        w_s8 = _FP8_TO_S8_LUT[np.asarray(from_fp8_u8, dtype=np.uint8)].reshape(n_rows, k_cols)
-        s_row = (np.asarray(fp8_row_scales, dtype=np.float32).reshape(n_rows) *
-                 np.float32(FP8_E4M3_MAX / 127.0))
+        fp8_src = np.asarray(from_fp8_u8, dtype=np.uint8).reshape(n_rows, k_cols)
+        fp8_sc_src = np.asarray(fp8_row_scales, dtype=np.float32).reshape(n_rows)
+        if etn2_swiglu:
+            fp8_src = interleave_etn2_rows(fp8_src)
+            fp8_sc_src = interleave_etn2_rows(fp8_sc_src)
+        w_s8 = _FP8_TO_S8_LUT[fp8_src]
+        s_row = fp8_sc_src * np.float32(FP8_E4M3_MAX / 127.0)
         flags |= Q4_HMX_CV2_FLAG_FROM_FP8
     else:
-        w_work = apply_fwht64_np(wf, inverse=False, use_signs=True) if fwht64 else wf
+        w_work = apply_fwht64_np(wf_pack, inverse=False, use_signs=True) if fwht64 else wf_pack
         if fwht64:
             flags |= Q4_HMX_CV2_FLAG_FWHT64
             fwht_seed = Q4_FWHT_SEED_CANONICAL
@@ -535,7 +596,7 @@ def pack_crouton_v2_s8_chained(
         tuple(parts),
         total_bytes,
     )
-    dq = dequant_crouton_v2_blob(blob)
+    dq = dequant_crouton_v2_blob(blob, deinterleave=etn2_swiglu)
     cos_sim, sqnr_db = _compute_metrics_np(wf, dq)
     return blob, cos_sim, sqnr_db
 
@@ -544,6 +605,7 @@ def pack_crouton_v2_s8_g64(
     w_f32: np.ndarray,
     *,
     fwht64: bool = False,
+    etn2_swiglu: bool = False,
 ) -> Tuple[bytes, float, float]:
     """Pack `[N, K]` matrix into `Q4_HMX_CV2_FMT_S8_G64` (per-G64 pre-croutonized S8)."""
     wf = np.asarray(w_f32, dtype=np.float32)
@@ -552,9 +614,14 @@ def pack_crouton_v2_s8_g64(
     n_rows, k_cols = int(wf.shape[0]), int(wf.shape[1])
     if (n_rows % 64) != 0 or (k_cols % 256) != 0:
         raise ValueError(f"S8_G64 requires N%64==0 and K%256==0, got {(n_rows, k_cols)}")
+    if etn2_swiglu:
+        validate_etn2_dims(n_rows)
 
-    w_work = apply_fwht64_np(wf, inverse=False, use_signs=True) if fwht64 else wf
+    wf_pack = interleave_etn2_rows(wf) if etn2_swiglu else wf
+    w_work = apply_fwht64_np(wf_pack, inverse=False, use_signs=True) if fwht64 else wf_pack
     flags = Q4_HMX_CV2_FLAG_HAS_BIAS_HILO | Q4_HMX_CV2_FLAG_HAS_SC_EFF | Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT
+    if etn2_swiglu:
+        flags |= Q4_HMX_CV2_FLAG_ETN2_SWIGLU
     fwht_seed = Q4_FWHT_SEED_CANONICAL if fwht64 else 0
     if fwht64:
         flags |= Q4_HMX_CV2_FLAG_FWHT64
@@ -622,7 +689,7 @@ def pack_crouton_v2_s8_g64(
         ((wgt_off, wgt_raw), (bias_off, bias_raw), (sceff_off, sc_raw)),
         total_bytes,
     )
-    dq = dequant_crouton_v2_blob(blob)
+    dq = dequant_crouton_v2_blob(blob, deinterleave=etn2_swiglu)
     cos_sim, sqnr_db = _compute_metrics_np(wf, dq)
     return blob, cos_sim, sqnr_db
 
@@ -676,12 +743,15 @@ def pack_crouton_v2_w4_g64_svd(
     svd_rank: int = 32,
     svd_qtype: int = Q4_QT_F16,
     fwht64: bool = False,
+    etn2_swiglu: bool = False,
 ) -> Tuple[bytes, float, float]:
     """Pack `[N, K]` matrix into compact `4.50 bpw` `Q4_HMX_CV2_FMT_W4_G64_CROT` + optional SVD!
 
     Pre-transposes 4-bit mid-riser codes offline into exact HMX `weight.b` croton order
     and packs consecutive `k4` croton vectors into lo4/hi4 nibbles + compact `256 B/group`
     `(s_f16[64], packed(p, sum_w)[64])` — eliminating 100% of online transpose & sum_w/l1_w!
+    If `etn2_swiglu=True`, applies `ET_N/2=32` row interleaving (including matching SVD factor A)
+    with +0 B weight overhead.
     """
     wf = np.asarray(w_f32, dtype=np.float32)
     if wf.ndim != 2:
@@ -689,20 +759,25 @@ def pack_crouton_v2_w4_g64_svd(
     n_rows, k_cols = int(wf.shape[0]), int(wf.shape[1])
     if (n_rows % 64) != 0 or (k_cols % 256) != 0:
         raise ValueError(f"W4_G64_CROT requires N%64==0 and K%256==0, got {(n_rows, k_cols)}")
+    if etn2_swiglu:
+        validate_etn2_dims(n_rows)
     if svd_rank not in (0, 32, 64, 128):
         raise ValueError(f"svd_rank must be 0/32/64/128, got {svd_rank}")
     if svd_rank > 0 and svd_qtype not in (Q4_QT_F16, Q4_QT_BF16):
         raise ValueError(f"Unsupported svd_qtype={svd_qtype}")
 
     flags = Q4_HMX_CV2_FLAG_HAS_W4_COMPACT | Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT
+    if etn2_swiglu:
+        flags |= Q4_HMX_CV2_FLAG_ETN2_SWIGLU
+    wf_pack = interleave_etn2_rows(wf) if etn2_swiglu else wf
     a_bytes = b""
     b_bytes = b""
     if svd_rank > 0:
-        a_bytes, b_bytes, low_rank = _compute_svd_factors_np(wf, svd_rank, svd_qtype)
-        residual = wf - low_rank
+        a_bytes, b_bytes, low_rank = _compute_svd_factors_np(wf_pack, svd_rank, svd_qtype)
+        residual = wf_pack - low_rank
         flags |= Q4_HMX_CV2_FLAG_HAS_SVD
     else:
-        residual = wf
+        residual = wf_pack
 
     w_work = apply_fwht64_np(residual, inverse=False, use_signs=True) if fwht64 else residual
     fwht_seed = Q4_FWHT_SEED_CANONICAL if fwht64 else 0
@@ -807,9 +882,233 @@ def pack_crouton_v2_w4_g64_svd(
         tuple(parts),
         total_bytes,
     )
-    dq = dequant_crouton_v2_blob(blob)
+    dq = dequant_crouton_v2_blob(blob, deinterleave=etn2_swiglu)
     cos_sim, sqnr_db = _compute_metrics_np(wf, dq)
     return blob, cos_sim, sqnr_db
+
+
+# =============================================================================
+# 4b. Fast 0-ULP Lossless Repackers: Non-Interleaved Q4C2 -> ET_N/2=32 Q4C2
+# =============================================================================
+
+def _etn2_permute_halves(arr_blk_kc_2_elem: np.ndarray) -> np.ndarray:
+    """Permute `(n_blk64, n_kc, 2, elem)` from `[gate_blks; up_blks]` -> `[gate_t, up_t]` per tile."""
+    n_blk64 = int(arr_blk_kc_2_elem.shape[0])
+    half_b = n_blk64 // 2
+    out = np.empty_like(arr_blk_kc_2_elem)
+    for t in range(n_blk64):
+        src_b_g = t >> 1
+        src_b_u = half_b + (t >> 1)
+        src_h = t & 1
+        out[t, :, 0] = arr_blk_kc_2_elem[src_b_g, :, src_h]
+        out[t, :, 1] = arr_blk_kc_2_elem[src_b_u, :, src_h]
+    return np.ascontiguousarray(out)
+
+
+def _etn2_merge_pair_halves(arr_g: np.ndarray, arr_u: np.ndarray) -> np.ndarray:
+    """Merge two `(n_blk_half, n_kc, 2, elem)` arrays (gate, up) -> `(2*n_blk_half, n_kc, 2, elem)`."""
+    n_blk_half = int(arr_g.shape[0])
+    n_blk64 = 2 * n_blk_half
+    out = np.empty((n_blk64,) + arr_g.shape[1:], dtype=arr_g.dtype)
+    for t in range(n_blk64):
+        src_b = t >> 1
+        src_h = t & 1
+        out[t, :, 0] = arr_g[src_b, :, src_h]
+        out[t, :, 1] = arr_u[src_b, :, src_h]
+    return np.ascontiguousarray(out)
+
+
+def repack_crouton_v2_to_etn2(blob: bytes) -> bytes:
+    """Losslessly (`0-ULP`, `+0 B` weight bloat) convert an existing non-interleaved
+    `[W_gate; W_up]` Q4C2 blob (S8_CHAINED, S8_G64, or W4_G64_CROT + optional SVD)
+    into `ET_N/2 = 32` interleaved `Q4_HMX_CV2_FLAG_ETN2_SWIGLU` layout without requantizing!
+    """
+    h = verify_crouton_v2_blob(blob)
+    if (h["flags"] & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0:
+        return blob
+    validate_etn2_dims(int(h["n_rows"]))
+
+    n_blk64 = int(h["n_blk64"])
+    n_kc = int(h["n_k_chunks"])
+    stride = int(h["blk_wgt_stride"])
+    half_stride = stride // 2
+
+    out = bytearray(blob)
+    wgt_view = np.frombuffer(blob, dtype=np.uint8, offset=h["wgt_off"], count=h["wgt_bytes"]).reshape(
+        n_blk64, n_kc, 2, half_stride
+    )
+    out[h["wgt_off"]:h["wgt_off"] + h["wgt_bytes"]] = _etn2_permute_halves(wgt_view).tobytes()
+
+    if h["bias_bytes"] > 0:
+        bias_view = np.frombuffer(blob, dtype=np.uint8, offset=h["bias_off"], count=h["bias_bytes"]).reshape(
+            n_blk64, n_kc, 2, Q4_HMX_CV2_BIAS_HILO_BYTES // 2
+        )
+        out[h["bias_off"]:h["bias_off"] + h["bias_bytes"]] = _etn2_permute_halves(bias_view).tobytes()
+
+    if h["sceff_bytes"] > 0:
+        if h["fmt"] == Q4_HMX_CV2_FMT_W4_G64_CROT:
+            meta_view = np.frombuffer(blob, dtype=np.uint16, offset=h["sceff_off"], count=h["sceff_bytes"] // 2).reshape(
+                n_blk64, n_kc, 2, 64
+            )
+            s_perm = _etn2_permute_halves(meta_view[:, :, 0, :].reshape(n_blk64, n_kc, 2, 32))
+            p_perm = _etn2_permute_halves(meta_view[:, :, 1, :].reshape(n_blk64, n_kc, 2, 32))
+            meta_out = np.concatenate([s_perm.reshape(n_blk64, n_kc, 64), p_perm.reshape(n_blk64, n_kc, 64)], axis=2)
+            out[h["sceff_off"]:h["sceff_off"] + h["sceff_bytes"]] = np.ascontiguousarray(meta_out).tobytes()
+        else:
+            sc_view = np.frombuffer(blob, dtype=np.uint8, offset=h["sceff_off"], count=h["sceff_bytes"]).reshape(
+                n_blk64, n_kc, 2, Q4_HMX_CV2_SCEFF_BYTES // 2
+            )
+            out[h["sceff_off"]:h["sceff_off"] + h["sceff_bytes"]] = _etn2_permute_halves(sc_view).tobytes()
+
+    if h["stats_bytes"] > 0:
+        st_view = np.frombuffer(blob, dtype=np.uint8, offset=h["stats_off"], count=h["stats_bytes"]).reshape(
+            n_blk64, n_kc, 3, 2, 128
+        )
+        st_out = np.empty_like(st_view)
+        for field in range(3):
+            st_out[:, :, field] = _etn2_permute_halves(st_view[:, :, field])
+        out[h["stats_off"]:h["stats_off"] + h["stats_bytes"]] = np.ascontiguousarray(st_out).tobytes()
+
+    if (h["flags"] & Q4_HMX_CV2_FLAG_HAS_SVD) != 0 and h["svd_rank"] > 0:
+        r = int(h["svd_rank"])
+        a_b = int(h["n_rows"]) * r * 2
+        a_view = np.frombuffer(blob, dtype=np.uint16, offset=h["svd_a_off"], count=int(h["n_rows"]) * r).reshape(
+            int(h["n_rows"]), r
+        )
+        out[h["svd_a_off"]:h["svd_a_off"] + a_b] = interleave_etn2_rows(a_view).tobytes()
+
+    new_flags = int(h["flags"]) | Q4_HMX_CV2_FLAG_ETN2_SWIGLU | Q4_HMX_CV2_FLAG_HAS_CRC32
+    new_crc = zlib.crc32(memoryview(out)[Q4_HMX_CV2_HDR_BYTES:]) & 0xFFFFFFFF
+    struct.pack_into("<I", out, 8, new_flags)
+    struct.pack_into("<I", out, 88, new_crc)
+    res = bytes(out)
+    verify_crouton_v2_blob(res)
+    return res
+
+
+def repack_crouton_v2_pair_to_etn2(blob_gate: bytes, blob_up: bytes) -> bytes:
+    """Losslessly (`0-ULP`) merge two separate Q4C2 blobs `W_gate [N_out, K]` & `W_up [N_out, K]`
+    (e.g., Qwen3-4B TE `gate_proj` + `up_proj`) into one `ET_N/2 = 32` interleaved `[2*N_out, K]` blob!
+    """
+    hg = verify_crouton_v2_blob(blob_gate)
+    hu = verify_crouton_v2_blob(blob_up)
+    if (hg["flags"] & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0 or (hu["flags"] & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0:
+        raise ValueError("Input blobs to repack_crouton_v2_pair_to_etn2 must not already be ETN2")
+    for k in ("fmt", "n_rows", "k_cols", "k_tile", "scale_exp_bias", "group_size", "fwht_seed", "svd_rank", "svd_qtype"):
+        if hg[k] != hu[k]:
+            raise ValueError(f"Mismatched Q4C2 header field {k}: gate={hg[k]} vs up={hu[k]}")
+    if (hg["flags"] & ~Q4_HMX_CV2_FLAG_HAS_CRC32) != (hu["flags"] & ~Q4_HMX_CV2_FLAG_HAS_CRC32):
+        raise ValueError(f"Mismatched Q4C2 flags: gate={hg['flags']:#x} vs up={hu['flags']:#x}")
+
+    n_out = int(hg["n_rows"])
+    n_rows = 2 * n_out
+    validate_etn2_dims(n_rows)
+    n_blk_h = int(hg["n_blk64"])
+    n_kc = int(hg["n_k_chunks"])
+    stride = int(hg["blk_wgt_stride"])
+    half_stride = stride // 2
+
+    if hg["svd_rank"] > 0:
+        b_len = int(hg["svd_rank"]) * int(hg["k_cols"]) * 2
+        if blob_gate[hg["svd_b_off"]:hg["svd_b_off"] + b_len] != blob_up[hu["svd_b_off"]:hu["svd_b_off"] + b_len]:
+            raise ValueError("Cannot losslessly merge pair with distinct SVD B factors; repack from FP32 instead")
+
+    wg = np.frombuffer(blob_gate, dtype=np.uint8, offset=hg["wgt_off"], count=hg["wgt_bytes"]).reshape(n_blk_h, n_kc, 2, half_stride)
+    wu = np.frombuffer(blob_up, dtype=np.uint8, offset=hu["wgt_off"], count=hu["wgt_bytes"]).reshape(n_blk_h, n_kc, 2, half_stride)
+    wgt_raw = _etn2_merge_pair_halves(wg, wu).tobytes()
+
+    wgt_off = Q4_HMX_CV2_HDR_BYTES
+    cursor = wgt_off + len(wgt_raw)
+    parts = [(wgt_off, wgt_raw)]
+
+    bias_off = 0
+    bias_bytes = 0
+    if hg["bias_bytes"] > 0:
+        bg = np.frombuffer(blob_gate, dtype=np.uint8, offset=hg["bias_off"], count=hg["bias_bytes"]).reshape(n_blk_h, n_kc, 2, Q4_HMX_CV2_BIAS_HILO_BYTES // 2)
+        bu = np.frombuffer(blob_up, dtype=np.uint8, offset=hu["bias_off"], count=hu["bias_bytes"]).reshape(n_blk_h, n_kc, 2, Q4_HMX_CV2_BIAS_HILO_BYTES // 2)
+        bias_raw = _etn2_merge_pair_halves(bg, bu).tobytes()
+        bias_off = align_up(cursor, 256)
+        bias_bytes = len(bias_raw)
+        parts.append((bias_off, bias_raw))
+        cursor = bias_off + bias_bytes
+
+    sceff_off = 0
+    sceff_bytes = 0
+    if hg["sceff_bytes"] > 0:
+        if hg["fmt"] == Q4_HMX_CV2_FMT_W4_G64_CROT:
+            mg = np.frombuffer(blob_gate, dtype=np.uint16, offset=hg["sceff_off"], count=hg["sceff_bytes"] // 2).reshape(n_blk_h, n_kc, 2, 64)
+            mu = np.frombuffer(blob_up, dtype=np.uint16, offset=hu["sceff_off"], count=hu["sceff_bytes"] // 2).reshape(n_blk_h, n_kc, 2, 64)
+            s_m = _etn2_merge_pair_halves(mg[:, :, 0, :].reshape(n_blk_h, n_kc, 2, 32), mu[:, :, 0, :].reshape(n_blk_h, n_kc, 2, 32))
+            p_m = _etn2_merge_pair_halves(mg[:, :, 1, :].reshape(n_blk_h, n_kc, 2, 32), mu[:, :, 1, :].reshape(n_blk_h, n_kc, 2, 32))
+            sc_raw = np.ascontiguousarray(np.concatenate([s_m.reshape(2 * n_blk_h, n_kc, 64), p_m.reshape(2 * n_blk_h, n_kc, 64)], axis=2)).tobytes()
+        else:
+            sg = np.frombuffer(blob_gate, dtype=np.uint8, offset=hg["sceff_off"], count=hg["sceff_bytes"]).reshape(n_blk_h, n_kc, 2, Q4_HMX_CV2_SCEFF_BYTES // 2)
+            su = np.frombuffer(blob_up, dtype=np.uint8, offset=hu["sceff_off"], count=hu["sceff_bytes"]).reshape(n_blk_h, n_kc, 2, Q4_HMX_CV2_SCEFF_BYTES // 2)
+            sc_raw = _etn2_merge_pair_halves(sg, su).tobytes()
+        sceff_off = align_up(cursor, 128)
+        sceff_bytes = len(sc_raw)
+        parts.append((sceff_off, sc_raw))
+        cursor = sceff_off + sceff_bytes
+
+    stats_off = 0
+    stats_bytes = 0
+    if hg["stats_bytes"] > 0:
+        stg = np.frombuffer(blob_gate, dtype=np.uint8, offset=hg["stats_off"], count=hg["stats_bytes"]).reshape(n_blk_h, n_kc, 3, 2, 128)
+        stu = np.frombuffer(blob_up, dtype=np.uint8, offset=hu["stats_off"], count=hu["stats_bytes"]).reshape(n_blk_h, n_kc, 3, 2, 128)
+        st_out = np.empty((2 * n_blk_h, n_kc, 3, 2, 128), dtype=np.uint8)
+        for field in range(3):
+            st_out[:, :, field] = _etn2_merge_pair_halves(stg[:, :, field], stu[:, :, field])
+        st_raw = np.ascontiguousarray(st_out).tobytes()
+        stats_off = align_up(cursor, 128)
+        stats_bytes = len(st_raw)
+        parts.append((stats_off, st_raw))
+        cursor = stats_off + stats_bytes
+
+    svd_a_off = 0
+    svd_b_off = 0
+    if hg["svd_rank"] > 0:
+        r = int(hg["svd_rank"])
+        ag = np.frombuffer(blob_gate, dtype=np.uint16, offset=hg["svd_a_off"], count=n_out * r).reshape(n_out, r)
+        au = np.frombuffer(blob_up, dtype=np.uint16, offset=hu["svd_a_off"], count=n_out * r).reshape(n_out, r)
+        a_raw = interleave_etn2_rows(np.concatenate([ag, au], axis=0)).tobytes()
+        b_len = r * int(hg["k_cols"]) * 2
+        b_raw = blob_gate[hg["svd_b_off"]:hg["svd_b_off"] + b_len]
+        svd_a_off = align_up(cursor, 128)
+        parts.append((svd_a_off, a_raw))
+        svd_b_off = align_up(svd_a_off + len(a_raw), 128)
+        parts.append((svd_b_off, b_raw))
+        cursor = svd_b_off + len(b_raw)
+
+    total_bytes = align_up(cursor, 128)
+    res = _finalize_cv2_blob(
+        dict(
+            fmt=hg["fmt"],
+            flags=int(hg["flags"]) | Q4_HMX_CV2_FLAG_ETN2_SWIGLU,
+            n_rows=n_rows,
+            k_cols=hg["k_cols"],
+            k_tile=hg["k_tile"],
+            wgt_off=wgt_off,
+            wgt_bytes=len(wgt_raw),
+            bias_off=bias_off,
+            bias_bytes=bias_bytes,
+            sceff_off=sceff_off,
+            sceff_bytes=sceff_bytes,
+            stats_off=stats_off,
+            stats_bytes=stats_bytes,
+            svd_a_off=svd_a_off,
+            svd_b_off=svd_b_off,
+            svd_rank=hg["svd_rank"],
+            svd_qtype=hg["svd_qtype"],
+            scale_exp_bias=hg["scale_exp_bias"],
+            group_size=hg["group_size"],
+            fwht_seed=hg["fwht_seed"],
+            blk_wgt_stride=stride,
+        ),
+        tuple(parts),
+        total_bytes,
+    )
+    verify_crouton_v2_blob(res)
+    return res
 
 
 # =============================================================================
@@ -821,6 +1120,8 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
     h = unpack_cv2_header(blob)
     if h["magic"] != Q4_HMX_CV2_MAGIC or h["version"] != Q4_HMX_CV2_VERSION:
         raise ValueError(f"Bad Q4C2 magic/version: {h['magic']:#x} v{h['version']}")
+    if (h["flags"] & ~Q4_HMX_CV2_FLAGS_KNOWN_MASK) != 0:
+        raise ValueError(f"Unknown Q4C2 header flags: {h['flags']:#x}")
     if h["total_bytes"] != len(blob) or (h["total_bytes"] % 128) != 0:
         raise ValueError(f"Bad Q4C2 total_bytes: hdr={h['total_bytes']} actual={len(blob)}")
     if h["reserved0"] != 0 or h["reserved"] != b"\x00" * 32:
@@ -831,6 +1132,8 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
             raise ValueError(f"Q4C2 CRC32 mismatch: calc={calc_crc:#010x} hdr={h['crc32_payload']:#010x}")
     if h["n_rows"] == 0 or (h["n_rows"] % 64) != 0 or h["k_cols"] == 0 or (h["k_cols"] % 128) != 0:
         raise ValueError(f"Invalid Q4C2 dims: ({h['n_rows']}, {h['k_cols']})")
+    if (h["flags"] & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0:
+        validate_etn2_dims(int(h["n_rows"]))
     if h["n_blk64"] != h["n_rows"] // 64 or h["k_tile"] == 0 or (h["k_cols"] % h["k_tile"]) != 0:
         raise ValueError("Invalid Q4C2 tiling metadata")
     if h["n_k_chunks"] != h["k_cols"] // h["k_tile"]:
@@ -945,8 +1248,10 @@ def verify_crouton_v2_blob(blob: bytes) -> Dict[str, Any]:
     return h
 
 
-def dequant_crouton_v2_blob(blob: bytes) -> np.ndarray:
-    """Exact decoder reconstructing `[N, K]` FP32 matrix (including inverse FWHT-64 & SVD!)."""
+def dequant_crouton_v2_blob(blob: bytes, *, deinterleave: bool = False) -> np.ndarray:
+    """Exact decoder reconstructing `[N, K]` FP32 matrix (including inverse FWHT-64 & SVD!).
+    When `deinterleave=True` and `Q4_HMX_CV2_FLAG_ETN2_SWIGLU` is set, returns logical
+    `[W_gate(N/2, K); W_up(N/2, K)]` order."""
     h = verify_crouton_v2_blob(blob)
     n_rows, k_cols = int(h["n_rows"]), int(h["k_cols"])
     n_blk64, n_kc = int(h["n_blk64"]), int(h["n_k_chunks"])
@@ -1017,6 +1322,8 @@ def dequant_crouton_v2_blob(blob: bytes) -> np.ndarray:
             b_f16 = np.frombuffer(blob, dtype=np.float16, offset=h["svd_b_off"], count=r * k_cols).reshape(r, k_cols)
             out = out + a_f16.astype(np.float32) @ b_f16.astype(np.float32)
 
+    if deinterleave and (h["flags"] & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0:
+        out = deinterleave_etn2_rows(out)
     return out
 
 

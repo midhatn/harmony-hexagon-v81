@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 #include "q4_hmx_crouton_v2.h"
+#include "q4_img_flux2k_v8.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -1684,7 +1685,19 @@ static void f2_fill_wref(const q4_img_tensor_desc_t *td, uint64_t base_va,
     w->flags          = td->flags;
     w->fwht_seed      = td->fwht_seed;
     w->is_va40        = is_va40 ? 1u : 0u;
-    w->scale_group    = td->plane_off[2];
+    if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
+        w->scale_group = (uint32_t)td->swizzle_id;
+        w->reserved1   = (td->byte_size <= (uint64_t)UINT32_MAX) ? (uint32_t)td->byte_size : 0u;
+    } else {
+        w->scale_group = td->plane_off[2];
+    }
+}
+
+static inline bool f2_td_is_cv2_etn2(const q4_img_tensor_desc_t *td, uint32_t m_mlp) {
+    return (td && td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2 &&
+            (td->swizzle_id == (uint16_t)Q4_SWZ_HMX_CROTON_V2_S8_ETN2 ||
+             td->swizzle_id == (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4_ETN2) &&
+            td->dims[0] == 2u * m_mlp && (m_mlp & 127u) == 0u);
 }
 
 static void f2_unpack_norm(const q4_img_file_t *f, uint64_t span_off,
@@ -2782,8 +2795,7 @@ static int f2_t1_gemm_dispatch(q4_img_flux2_dit_t *d,
                                uint64_t *io_pc) {
     const uint32_t N = td->dims[0], K = td->dims[1];
     const bool k_ok = (td->qtype == (uint16_t)Q4_QT_BF16) ? ((K & 31u) == 0u) : ((K & 63u) == 0u);
-    const bool qt_ok = (td->layout_mode != (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) &&
-                       (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
+    const bool qt_ok = (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
                         td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
                         td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
                         td->qtype == (uint16_t)Q4_QT_BF16);
@@ -3443,11 +3455,24 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
     if (rc == Q4_IMG_OK) {
         f2_gate_res_add_mt(txt, mod_buf, mod_txt + 2u * H, n_txt, H);
         f2_adaln_mod_mt(txt, mod_txt + 3u * H, mod_txt + 4u * H, mod_buf, n_txt, H, norm_eps);
-        rc = f2_linear_chunked(d, &db->txt_mlp_up, db->span_off, s_host, s_va, s_va40,
-                               mod_buf, mlp_up, n_txt, 2u * M, io_pc);
+        const q4_img_tensor_desc_t *td_tu = &d->file->tensors[db->txt_mlp_up.idx];
+        if (f2_td_is_cv2_etn2(td_tu, M)) {
+            const uint8_t *w_h = s_host + (size_t)(td_tu->file_offset - db->span_off);
+            if (td_tu->byte_size > (uint64_t)SIZE_MAX ||
+                q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td_tu->byte_size, mod_buf, n_txt,
+                                                Q4_IMG_ETN2_OUT_F32, mlp_act, M,
+                                                NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
+                rc = Q4_IMG_ERR_FORMAT;
+            }
+        } else {
+            rc = f2_linear_chunked(d, &db->txt_mlp_up, db->span_off, s_host, s_va, s_va40,
+                                   mod_buf, mlp_up, n_txt, 2u * M, io_pc);
+            if (rc == Q4_IMG_OK) {
+                f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_txt, M, 2u * M, 2u * M, M);
+            }
+        }
     }
     if (rc == Q4_IMG_OK) {
-        f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_txt, M, 2u * M, 2u * M, M);
         rc = f2_linear_chunked(d, &db->txt_mlp_down, db->span_off, s_host, s_va, s_va40,
                                mlp_act, mod_buf, n_txt, H, io_pc);
     }
@@ -3463,11 +3488,24 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
     if (rc == Q4_IMG_OK) {
         f2_gate_res_add_mt(img, mod_buf, mod_img + 2u * H, n_img, H);
         f2_adaln_mod_mt(img, mod_img + 3u * H, mod_img + 4u * H, mod_buf, n_img, H, norm_eps);
-        rc = f2_linear_chunked(d, &db->img_mlp_up, db->span_off, s_host, s_va, s_va40,
-                               mod_buf, mlp_up, n_img, 2u * M, io_pc);
+        const q4_img_tensor_desc_t *td_iu = &d->file->tensors[db->img_mlp_up.idx];
+        if (f2_td_is_cv2_etn2(td_iu, M)) {
+            const uint8_t *w_h = s_host + (size_t)(td_iu->file_offset - db->span_off);
+            if (td_iu->byte_size > (uint64_t)SIZE_MAX ||
+                q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td_iu->byte_size, mod_buf, n_img,
+                                                Q4_IMG_ETN2_OUT_F32, mlp_act, M,
+                                                NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
+                rc = Q4_IMG_ERR_FORMAT;
+            }
+        } else {
+            rc = f2_linear_chunked(d, &db->img_mlp_up, db->span_off, s_host, s_va, s_va40,
+                                   mod_buf, mlp_up, n_img, 2u * M, io_pc);
+            if (rc == Q4_IMG_OK) {
+                f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_img, M, 2u * M, 2u * M, M);
+            }
+        }
     }
     if (rc == Q4_IMG_OK) {
-        f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_img, M, 2u * M, 2u * M, M);
         rc = f2_linear_chunked(d, &db->img_mlp_down, db->span_off, s_host, s_va, s_va40,
                                mlp_act, mod_buf, n_img, H, io_pc);
     }

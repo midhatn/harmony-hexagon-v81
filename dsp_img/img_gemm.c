@@ -15,6 +15,7 @@
  */
 
 #include "q4_img_internal.h"
+#include "img_hmx_crouton_v2.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -4387,6 +4388,39 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 81)
     if (p->w.is_va40 != 0u) return Q4_ERR_DMA_FAULT;
 #endif
+
+    if (p->w.layout_mode == Q4_LAYOUT_HMX_CROTON_V2) {
+        if (y_split != NULL || swiglu_inplace ||
+            (p->flags & Q4_IMG_OP_FLAG_GELU_APPROX) != 0u ||
+            override_scales_va64 != 0ULL) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const uint32_t is_etn2 = (p->flags & Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32) ? 1u : 0u;
+        uint64_t blob_b = (uint64_t)p->w.reserved1;
+        if (blob_b < Q4_HMX_CV2_HDR_BYTES) {
+            if (p->w.is_va40 != 0u) return Q4_ERR_INVALID_ARG;
+            q4_hmx_cv2_hdr_t hdr_tmp;
+            memcpy(&hdr_tmp, (const void *)(uintptr_t)p->w.base_va64, sizeof(hdr_tmp));
+            if (hdr_tmp.magic != Q4_HMX_CV2_MAGIC || hdr_tmp.total_bytes < Q4_HMX_CV2_HDR_BYTES) {
+                return Q4_ERR_INVALID_ARG;
+            }
+            blob_b = hdr_tmp.total_bytes;
+        }
+        q4_img_cv2_gemm_params_t cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.blob_va64     = p->w.base_va64;
+        cp.blob_bytes    = blob_b;
+        cp.bias_ddr_va64 = p->w.bias_va64;
+        cp.x_va          = p->x_va;
+        cp.y_va          = p->y_va;
+        cp.m_tokens      = p->m_tokens;
+        cp.y_stride      = p->y_stride ? p->y_stride : (is_etn2 ? (p->w.n_rows >> 1) : p->w.n_rows);
+        cp.is_va40       = p->w.is_va40;
+        cp.op_flags      = p->flags & (Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y |
+                                       Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32);
+        cp.epilogue_mul  = extra_epilogue_mul;
+        return q4_img_crouton_v2_gemm_run(sess, &cp, NULL);
+    }
 
     const uint32_t M        = p->m_tokens;
     const uint32_t N        = p->w.n_rows;

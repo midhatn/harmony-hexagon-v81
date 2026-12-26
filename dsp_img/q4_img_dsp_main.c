@@ -9,6 +9,7 @@
 
 #include "q4_img_internal.h"
 #include "q4_img_dsp.h"
+#include "q4_hmx_crouton_v2.h"
 #include "q4_smmu_quarantine.h"
 
 #include <math.h>
@@ -1004,6 +1005,14 @@ static void img_copy_f32_worker(void *arg, uint32_t wid, uint32_t nw) {
     memcpy(j->dst + i0, j->src + i0, (size_t)n * sizeof(float));
 }
 
+static inline int img_wref_is_cv2_etn2(const q4_img_weight_ref_t *w, uint32_t m_mlp) {
+    return (w && w->base_va64 != 0ULL &&
+            w->layout_mode == Q4_LAYOUT_HMX_CROTON_V2 &&
+            (w->scale_group == Q4_SWZ_HMX_CROTON_V2_S8_ETN2 ||
+             w->scale_group == Q4_SWZ_HMX_CROTON_V2_W4_ETN2) &&
+            w->n_rows == 2u * m_mlp && (m_mlp & 127u) == 0u) ? 1 : 0;
+}
+
 static int img_run_gemm_helper(q4_img_session_t *s, const q4_img_weight_ref_t *w,
                                const float *x, float *y, uint32_t m, uint32_t flags) {
     q4_img_gemm_params_t gp;
@@ -1012,7 +1021,7 @@ static int img_run_gemm_helper(q4_img_session_t *s, const q4_img_weight_ref_t *w
     gp.x_va     = (uint64_t)(uintptr_t)x;
     gp.y_va     = (uint64_t)(uintptr_t)y;
     gp.m_tokens = m;
-    gp.y_stride = w->n_rows;
+    gp.y_stride = (flags & Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32) ? (w->n_rows >> 1) : w->n_rows;
     gp.flags    = flags;
     return q4_img_gemm_run(s, &gp);
 }
@@ -1061,6 +1070,10 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         return Q4_ERR_INVALID_ARG;
     }
 
+    const int txt_etn2 = (n_txt > 0u) ? img_wref_is_cv2_etn2(&p->w_txt_mlp_up, M_mlp) : 0;
+    const int img_etn2 = (n_img > 0u) ? img_wref_is_cv2_etn2(&p->w_img_mlp_up, M_mlp) : 0;
+    const int need_mlp_up = ((n_txt > 0u && !txt_etn2) || (n_img > 0u && !img_etn2)) ? 1 : 0;
+
     const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
                          ? SIZE_MAX : (size_t)p->scratch_bytes;
     img_arena_t ar = { (uint8_t *)(uintptr_t)p->scratch_va, scr_cap, 0u };
@@ -1071,9 +1084,10 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     const size_t max_tok = (n_img > n_txt) ? (size_t)n_img : (size_t)n_txt;
     float *mod_buf = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)H);
     float *qkv_tmp = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)(3u * H));
-    float *mlp_up  = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)(2u * M_mlp));
+    float *mlp_up  = need_mlp_up ? img_arena_alloc_f32_2d(&ar, max_tok, (size_t)(2u * M_mlp)) : NULL;
     float *mlp_act = img_arena_alloc_f32_2d(&ar, max_tok, (size_t)M_mlp);
-    if (!q_all || !k_all || !v_all || !o_all || !mod_buf || !qkv_tmp || !mlp_up || !mlp_act) {
+    if (!q_all || !k_all || !v_all || !o_all || !mod_buf || !qkv_tmp ||
+        (need_mlp_up && !mlp_up) || !mlp_act) {
         return Q4_ERR_INVALID_ARG;
     }
 
@@ -1091,7 +1105,8 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         rc = img_run_adaln_helper(s, mod_buf, txt, mod_txt + 0u * H, mod_txt + 1u * H, NULL,
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
-        if ((H & 63u) == 0u && p->w_txt_qkv.n_rows == 3u * H) {
+        if ((H & 63u) == 0u && p->w_txt_qkv.n_rows == 3u * H &&
+            p->w_txt_qkv.layout_mode != Q4_LAYOUT_HMX_CROTON_V2) {
             q4_img_gemm_params_t gp;
             memset(&gp, 0, sizeof(gp));
             gp.w        = p->w_txt_qkv;
@@ -1130,7 +1145,8 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
         float *q_img = q_all + (size_t)n_txt * H;
         float *k_img = k_all + (size_t)n_txt * H;
         float *v_img = v_all + (size_t)n_txt * H;
-        if ((H & 63u) == 0u && p->w_img_qkv.n_rows == 3u * H) {
+        if ((H & 63u) == 0u && p->w_img_qkv.n_rows == 3u * H &&
+            p->w_img_qkv.layout_mode != Q4_LAYOUT_HMX_CROTON_V2) {
             q4_img_gemm_params_t gp;
             memset(&gp, 0, sizeof(gp));
             gp.w        = p->w_img_qkv;
@@ -1224,7 +1240,11 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                                   (p->w_txt_mlp_up.qtype == Q4_QT_HVX_Q8_G64 &&
                                    (p->w_txt_mlp_up.layout_mode == Q4_LAYOUT_ROW_MAJOR || n_txt >= 32u))))
                                 ? 1 : 0;
-        if (fuse_txt_up) {
+        if (txt_etn2) {
+            rc = img_run_gemm_helper(s, &p->w_txt_mlp_up, mod_buf, mlp_act, n_txt,
+                                     op_f | Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32);
+            if (rc != Q4_OK) return rc;
+        } else if (fuse_txt_up) {
             q4_img_gemm_multi_out_t mouts[2];
             memset(mouts, 0, sizeof(mouts));
             rc = q4_img_gemm_prep_rowslice_out(&p->w_txt_mlp_up, 0u, M_mlp, &mouts[0]);
@@ -1268,7 +1288,11 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                                   (p->w_img_mlp_up.qtype == Q4_QT_HVX_Q8_G64 &&
                                    (p->w_img_mlp_up.layout_mode == Q4_LAYOUT_ROW_MAJOR || n_img >= 32u))))
                                 ? 1 : 0;
-        if (fuse_img_up) {
+        if (img_etn2) {
+            rc = img_run_gemm_helper(s, &p->w_img_mlp_up, mod_buf, mlp_act, n_img,
+                                     op_f | Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32);
+            if (rc != Q4_OK) return rc;
+        } else if (fuse_img_up) {
             q4_img_gemm_multi_out_t mouts[2];
             memset(mouts, 0, sizeof(mouts));
             rc = q4_img_gemm_prep_rowslice_out(&p->w_img_mlp_up, 0u, M_mlp, &mouts[0]);
@@ -1503,7 +1527,10 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     const int norm_p1     = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
     const int is_bidir    = (p->flags & Q4_IMG_TE_FLAG_BIDIRECTIONAL) ? 1 : 0;
     const uint32_t op_f   = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
-    const int fuse_swiglu = ((p->w_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
+    const int te_etn2     = (img_wref_is_cv2_etn2(&p->w_gate, M_mlp) &&
+                             p->w_up.base_va64 == 0ULL) ? 1 : 0;
+    const int fuse_swiglu = (!te_etn2 &&
+                             (p->w_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
                               p->w_up.qtype == Q4_QT_HVX_Q8_G64   ||
                               p->w_up.qtype == Q4_QT_BF16         ||
                               p->w_up.qtype == Q4_QT_F32) &&
@@ -1607,8 +1634,8 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     if (__builtin_expect(q4_img_session_should_yield(s) != 0, 0)) return Q4_IMG_ERR_PREEMPTED;
     ar.off = phase_base;
     float *gate_b = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)M_mlp);
-    float *up_b   = fuse_swiglu ? NULL : img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)M_mlp);
-    if (!gate_b || (!fuse_swiglu && !up_b)) return Q4_ERR_INVALID_ARG;
+    float *up_b   = (fuse_swiglu || te_etn2) ? NULL : img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)M_mlp);
+    if (!gate_b || (!fuse_swiglu && !te_etn2 && !up_b)) return Q4_ERR_INVALID_ARG;
 
     float *x_work_heap = NULL;
     float *x_work      = img_arena_alloc_f32_2d(&ar, (size_t)n_tok, (size_t)H);
@@ -1628,7 +1655,14 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     rn.w   = (const float *)(uintptr_t)p->post_norm_va;
     q4_img_pool_dispatch(s, img_rmsnorm_worker, &rn);
 
-    {
+    if (te_etn2) {
+        rc = img_run_gemm_helper(s, &p->w_gate, x_norm, gate_b, n_tok,
+                                 op_f | Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32);
+        if (rc != Q4_OK) {
+            free(x_work_heap);
+            return rc;
+        }
+    } else {
         q4_img_gemm_multi_out_t mlp_outs[2];
         memset(mlp_outs, 0, sizeof(mlp_outs));
         mlp_outs[0].w              = p->w_gate;
@@ -2060,8 +2094,9 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
         q4_dcache_invalidate((const void *)(uintptr_t)p.x_va,
                              (size_t)p.m_tokens * p.w.k_cols * sizeof(float));
     }
+    const uint32_t def_n = (p.flags & Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32) ? (p.w.n_rows >> 1) : p.w.n_rows;
     if (p.y_va && p.m_tokens && (p.flags & Q4_IMG_OP_FLAG_ACCUM_Y) != 0u) {
-        uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
+        uint32_t ys = p.y_stride ? p.y_stride : def_n;
         if (ys > 0u) {
             q4_dcache_invalidate((const void *)(uintptr_t)p.y_va,
                                  (size_t)p.m_tokens * ys * sizeof(float));
@@ -2071,7 +2106,7 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
     img_dcache_inv_sync();
     int rc = q4_img_gemm_run(s, &p);
     if (p.y_va && p.m_tokens) {
-        uint32_t ys = p.y_stride ? p.y_stride : p.w.n_rows;
+        uint32_t ys = p.y_stride ? p.y_stride : def_n;
         size_t yb = 0u;
         if (ys > 0u && q4_img_f32_bytes((size_t)p.m_tokens, (size_t)ys, &yb)) {
             img_dcache_clean_or_flush_inv(p.y_va, yb, rc);

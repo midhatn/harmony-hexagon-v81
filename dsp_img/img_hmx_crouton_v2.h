@@ -38,11 +38,20 @@ typedef struct q4_img_cv2_vtcm_layout_s {
     uint32_t n_m64_slots;                        /* 1..48 (each slot = 64 rows; M_tile = n_m64 * 64) */
     uint32_t n_k_tiles;                          /* 1..16 */
     uint32_t k_tile;                             /* 128..6144 (S8_CHAINED) or 256..1024 (G64/W4) */
+    uint32_t out_tiles_per_slot;                 /* 1 (standard) or 4 (ET_N/2=32 direct blk128!) */
     int      zero_vbuf;                          /* 1 when direct uDMA -> wgt_crot (0 vbuf!) */
     size_t   hmx_end;
     size_t   total_bytes;
     int      valid;
 } q4_img_cv2_vtcm_layout_t;
+
+/* Output mode for Harmony v4.1 Track 5B-FLUX2 ET_N/2=32 Fused SwiGLU engine */
+typedef enum q4_img_cv2_swiglu_out_mode_e {
+    Q4_IMG_CV2_SWIGLU_OUT_F32       = 0, /* FP32 [M, y_stride] (y_stride >= N/2) */
+    Q4_IMG_CV2_SWIGLU_OUT_A8_BLK128 = 1, /* int8 [M, y_stride] + f32 sc[M, sc_str] + i32 sum[M, sum_str] */
+    Q4_IMG_CV2_SWIGLU_OUT_U8_BLK128 = 2, /* uint8 [M, y_stride] + f32 sc[M, sc_str] (blk128, ^0x80) */
+    Q4_IMG_CV2_SWIGLU_OUT_U8_G64    = 3  /* uint8 [M, y_stride] + f32 sc[M, sc_str] (G64, ^0x80) */
+} q4_img_cv2_swiglu_out_mode_t;
 
 /* Execution parameters for q4_img_crouton_v2_gemm_run() */
 typedef struct q4_img_cv2_gemm_params_s {
@@ -52,13 +61,31 @@ typedef struct q4_img_cv2_gemm_params_s {
     uint64_t x_va;            /* input  FP32 [M, K] (128B aligned, 32-bit T1 VA) */
     uint64_t y_va;            /* output FP32 [M, y_stride] (128B aligned, 32-bit T1 VA) */
     uint32_t m_tokens;        /* M >= 1 */
-    uint32_t y_stride;        /* >= N (0 => N) */
+    uint32_t y_stride;        /* >= N (or >= N/2 when ETN2_SWIGLU_F32; 0 => default) */
     uint32_t is_va40;         /* 1 = blob_va64 uses 40-bit dma40 uDMA, 0 = 32-bit VA */
-    uint32_t op_flags;        /* Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y */
+    uint32_t op_flags;        /* Q4_IMG_OP_FLAG_REF_C | ACCUM_Y | ETN2_SWIGLU_F32 */
     float    epilogue_mul;    /* 0.0f or 1.0f => identity; else scale factor */
 } q4_img_cv2_gemm_params_t;
 
-/* Runtime diagnostics returned optionally by q4_img_crouton_v2_gemm_run() */
+/* Execution parameters for Harmony v4.1 ET_N/2=32 Fused SwiGLU (+ blk128 A8/U8/G64-U8/F32) */
+typedef struct q4_img_cv2_swiglu_params_s {
+    uint64_t blob_va64;       /* 128B-aligned Q4C2 blob with Q4_HMX_CV2_FLAG_ETN2_SWIGLU */
+    uint64_t blob_bytes;      /* total valid byte capacity at blob_va64 */
+    uint64_t x_va;            /* input FP32 [M, K] (128B aligned, 32-bit T1 VA) */
+    uint64_t y_va;            /* output [M, y_stride] (f32 / i8 / u8 per out_mode) */
+    uint64_t sc_out_va;       /* output FP32 scales [M, sc_stride] (0 for OUT_F32) */
+    uint64_t sum_out_va;      /* output int32 sum_a [M, sum_stride] (OUT_A8_BLK128 only) */
+    uint32_t m_tokens;        /* M >= 1 */
+    uint32_t y_stride;        /* elements per row (>= N_out = hdr.n_rows/2; 0 => N_out) */
+    uint32_t sc_stride;       /* floats per row (0 => N_out/128 for blk128, N_out/64 for G64) */
+    uint32_t sum_stride;      /* int32s per row (0 => N_out/128) */
+    uint32_t is_va40;         /* 1 = blob_va64 uses 40-bit dma40 uDMA, 0 = 32-bit VA */
+    uint32_t out_mode;        /* q4_img_cv2_swiglu_out_mode_t */
+    uint32_t op_flags;        /* Q4_IMG_OP_FLAG_REF_C */
+    float    epilogue_mul;    /* 0.0f or 1.0f => identity; else scale factor */
+} q4_img_cv2_swiglu_params_t;
+
+/* Runtime diagnostics returned optionally by q4_img_crouton_v2_gemm_run() / _swiglu_run() */
 typedef struct q4_img_cv2_stats_s {
     uint32_t m_tile_rows;     /* Resident M-tile rows (= n_m64_slots * 64) */
     uint32_t k_tile_cols;     /* Active K-tile width */
@@ -73,13 +100,28 @@ int q4_img_cv2_plan_vtcm(q4_img_cv2_vtcm_layout_t *L,
                          uint32_t fmt, uint32_t k_tile,
                          uint32_t n_m64_slots, uint32_t n_k_tiles);
 
+int q4_img_cv2_plan_vtcm_etn2(q4_img_cv2_vtcm_layout_t *L,
+                              uintptr_t base_va, size_t budget_bytes,
+                              uint32_t fmt, uint32_t k_tile,
+                              uint32_t n_m64_slots, uint32_t n_k_tiles,
+                              uint32_t out_tiles_per_slot);
+
 int q4_img_cv2_select_plan(q4_img_cv2_vtcm_layout_t *L,
                            uintptr_t base_va, size_t budget_bytes,
                            uint32_t fmt, uint32_t M, uint32_t K, uint32_t hdr_k_tile);
 
+int q4_img_cv2_select_plan_etn2(q4_img_cv2_vtcm_layout_t *L,
+                                uintptr_t base_va, size_t budget_bytes,
+                                uint32_t fmt, uint32_t M, uint32_t K, uint32_t hdr_k_tile,
+                                uint32_t out_tiles_per_slot);
+
 int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
                                const q4_img_cv2_gemm_params_t *p,
                                q4_img_cv2_stats_t *out_stats);
+
+int q4_img_crouton_v2_swiglu_run(q4_img_session_t *sess,
+                                 const q4_img_cv2_swiglu_params_t *p,
+                                 q4_img_cv2_stats_t *out_stats);
 
 #ifdef __cplusplus
 }
