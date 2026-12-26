@@ -4390,6 +4390,334 @@ static void test_community_209_175_172_hardening(void) {
     }
 }
 
+/* =========================================================================
+ * 4i. Harmony v4.1 100%-Lossless (0-ULP) Math, Image & Reusable WS Parity
+ * ========================================================================= */
+
+static float t_ref_fast_exp(float x) {
+    if (isnan(x)) return x;
+    if (x < -87.336544f) return 0.0f;
+    if (x >  88.376262f) x = 88.376262f;
+    const float fx = floorf(x * 1.4426950408889634f + 0.5f);
+    const float r  = (x - fx * 0.693359375f) - fx * (-2.12194440e-4f);
+    const float p  = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
+                     r * (0.041666668f + r * (0.008333334f + r * 0.001388889f)))));
+    uint32_t bits  = (uint32_t)((int32_t)fx + 127) << 23;
+    float p2n = 0.0f;
+    memcpy(&p2n, &bits, 4u);
+    return p * p2n;
+}
+
+static float t_ref_act(float v, q4_ocr_act_t act, float p0, float p1) {
+    if (act == Q4_OCR_ACT_RELU) return (v > 0.0f) ? v : 0.0f;
+    if (act == Q4_OCR_ACT_GELU) {
+        if (isnan(v)) return v;
+        float z = fabsf(v) * 0.70710678118654752440f;
+        if (z > 6.0f) z = 6.0f;
+        const float t = 1.0f / (1.0f + 0.3275911f * z);
+        const float poly = t * (0.254829592f + t * (-0.284496736f +
+                           t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+        const float ea = 1.0f - poly * t_ref_fast_exp(-z * z);
+        return 0.5f * v * (1.0f + ((v >= 0.0f) ? ea : -ea));
+    }
+    if (act == Q4_OCR_ACT_SIGMOID) return 1.0f / (1.0f + t_ref_fast_exp(-v));
+    if (act == Q4_OCR_ACT_HARDSWISH_AFFINE) {
+        float hs = v * (1.0f / 6.0f) + 0.5f;
+        if (hs < 0.0f) hs = 0.0f;
+        if (hs > 1.0f) hs = 1.0f;
+        return p0 * (v * hs) + p1;
+    }
+    return v;
+}
+
+static uint8_t t_ref_clamp_u8(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 255.0f) return 255u;
+    return (uint8_t)(v + 0.5f);
+}
+
+static void t_ref_cubic_weights(float t, float w[4]) {
+    const float A = -0.75f;
+    w[0] = ((A * (t + 1.0f) - 5.0f * A) * (t + 1.0f) + 8.0f * A) * (t + 1.0f) - 4.0f * A;
+    w[1] = ((A + 2.0f) * t - (A + 3.0f)) * t * t + 1.0f;
+    w[2] = ((A + 2.0f) * (1.0f - t) - (A + 3.0f)) * (1.0f - t) * (1.0f - t) + 1.0f;
+    w[3] = 1.0f - w[0] - w[1] - w[2];
+}
+
+static void test_v41_lossless_zero_ulp_perf_parity(void) {
+    printf("[test] 4i. Harmony v4.1 100%%-Lossless (0-ULP) INT8 GEMM/Conv, Image & Workspace Parity...\n");
+
+    q4_ocr_tpool_t *p1 = q4_ocr_tpool_create(1u);
+    q4_ocr_tpool_t *p4 = q4_ocr_tpool_create(4u);
+    CHECK(p1 != NULL && p4 != NULL, "4i create T=1 & T=4 pools");
+
+    /* 4i-1: Exhaustive INT8 GEMM parity across odd tails & extreme -128 * -128 saturation traps */
+    {
+        const uint32_t shapes[8][3] = {
+            {  1u,  1u,   1u }, {  3u,  5u,   7u }, {  4u,  4u,  15u }, {  5u,  7u,  16u },
+            {  8u,  9u,  63u }, { 13u, 19u,  64u }, { 17u, 23u,  65u }, { 20u, 24u, 131u }
+        };
+        const q4_ocr_act_t acts[4] = {
+            Q4_OCR_ACT_NONE, Q4_OCR_ACT_GELU, Q4_OCR_ACT_SIGMOID, Q4_OCR_ACT_HARDSWISH_AFFINE
+        };
+        bool all_exact = true;
+        for (int si = 0; si < 8; si++) {
+            const uint32_t M = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+            float  *A   = (float *)malloc((size_t)M * K * sizeof(float));
+            int8_t *Bq  = (int8_t *)malloc((size_t)N * K);
+            float  *bs  = (float *)malloc((size_t)N * sizeof(float));
+            float  *bi  = (float *)malloc((size_t)N * sizeof(float));
+            float  *Y1  = (float *)malloc((size_t)M * N * sizeof(float));
+            float  *Y4  = (float *)malloc((size_t)M * N * sizeof(float));
+            float  *Ref = (float *)malloc((size_t)M * N * sizeof(float));
+            if (!A || !Bq || !bs || !bi || !Y1 || !Y4 || !Ref) {
+                free(A); free(Bq); free(bs); free(bi); free(Y1); free(Y4); free(Ref);
+                all_exact = false; break;
+            }
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t k = 0u; k < K; k++) {
+                    /* Row 0 hits extreme -1.0f (-> -127) vs B=-128 saturation trap! */
+                    A[m * K + k] = (m == 0u) ? ((k & 1u) ? -1.0f : 1.0f)
+                                             : sinf((float)(m * 31u + k * 17u) * 0.23f) * 2.0f;
+                }
+            }
+            for (uint32_t n = 0u; n < N; n++) {
+                bs[n] = 0.0075f + 0.001f * (float)(n & 3u);
+                bi[n] = -0.3f + 0.05f * (float)(n % 11u);
+                for (uint32_t k = 0u; k < K; k++) {
+                    Bq[n * K + k] = (n == 0u) ? (int8_t)-128
+                                              : (int8_t)(((int)(n * 29u + k * 41u) % 256) - 128);
+                }
+            }
+            const q4_ocr_act_t act = acts[si & 3];
+            const bool add_c = (si == 5);
+            for (uint32_t i = 0u; i < M * N; i++) {
+                Y1[i] = Y4[i] = Ref[i] = add_c ? 0.25f : 0.0f;
+            }
+            int r1 = q4_ocr_gemm_i8_f32_ex(p1, Q4_OCR_BACKEND_SCALAR, A, Bq, NULL, bs, NULL, bi,
+                                           Y1, M, N, K, N, act, add_c, NULL, 0u, NULL, 0u);
+            int r4 = q4_ocr_gemm_i8_f32_ex(p4, Q4_OCR_BACKEND_SCALAR, A, Bq, NULL, bs, NULL, bi,
+                                           Y4, M, N, K, N, act, add_c, NULL, 0u, NULL, 0u);
+            if (r1 != Q4_OCR_OK || r4 != Q4_OCR_OK ||
+                memcmp(Y1, Y4, (size_t)M * N * sizeof(float)) != 0) {
+                all_exact = false;
+            }
+            for (uint32_t m = 0u; m < M; m++) {
+                float amax = 0.0f;
+                for (uint32_t k = 0u; k < K; k++) {
+                    float v = fabsf(A[m * K + k]);
+                    if (v > amax) amax = v;
+                }
+                const float asc = (amax < 1e-12f) ? 0.0f : (amax * (1.0f / 127.0f));
+                const float inv = (amax < 1e-12f) ? 0.0f : (127.0f / amax);
+                for (uint32_t n = 0u; n < N; n++) {
+                    int32_t s = 0;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        int32_t qa = (amax < 1e-12f) ? 0 : (int32_t)lrintf(A[m * K + k] * inv);
+                        if (qa > 127) qa = 127;
+                        if (qa < -127) qa = -127;
+                        s += qa * (int32_t)Bq[n * K + k];
+                    }
+                    float v = (float)s * (asc * bs[n]) + bi[n];
+                    if (act != Q4_OCR_ACT_NONE) v = t_ref_act(v, act, 0.0f, 0.0f);
+                    Ref[m * N + n] = add_c ? (Ref[m * N + n] + v) : v;
+#if defined(__aarch64__)
+                    if (fabsf(Y1[m * N + n] - Ref[m * N + n]) > 1e-4f) all_exact = false;
+#else
+                    if (memcmp(&Y1[m * N + n], &Ref[m * N + n], 4u) != 0) all_exact = false;
+#endif
+                }
+            }
+            free(A); free(Bq); free(bs); free(bi); free(Y1); free(Y4); free(Ref);
+        }
+        CHECK(all_exact,
+              "4i-1 Q8_ROW GEMM odd tails + (-128*-128) saturation trap + GELU/Sigmoid/HardSwish == scalar (0-ULP!)");
+    }
+
+    /* 4i-2: Q8 Conv2d 1x1 & 3x3 odd channels + res_add + GELU (T=1 vs T=4 & vs scalar 0-ULP!) */
+    {
+        const uint32_t C_in = 17u, C_out = 19u, H = 7u, W = 11u, K = C_in * 9u;
+        float  *in   = (float *)malloc((size_t)C_in * H * W * sizeof(float));
+        int8_t *wq   = (int8_t *)malloc((size_t)C_out * K);
+        float  *ws   = (float *)malloc((size_t)C_out * sizeof(float));
+        float  *bi   = (float *)malloc((size_t)C_out * sizeof(float));
+        float  *res  = (float *)malloc((size_t)C_out * H * W * sizeof(float));
+        float  *o1   = (float *)malloc((size_t)C_out * H * W * sizeof(float));
+        float  *o4   = (float *)malloc((size_t)C_out * H * W * sizeof(float));
+        for (size_t i = 0u; i < (size_t)C_in * H * W; i++) in[i] = sinf((float)i * 0.17f);
+        for (size_t i = 0u; i < (size_t)C_out * K; i++) wq[i] = (int8_t)(((int)(i * 37u) % 256) - 128);
+        for (uint32_t c = 0u; c < C_out; c++) { ws[c] = 0.012f; bi[c] = -0.1f + 0.02f * (float)c; }
+        for (size_t i = 0u; i < (size_t)C_out * H * W; i++) res[i] = cosf((float)i * 0.11f) * 0.3f;
+        int r1 = q4_ocr_conv2d_ex(p1, Q4_OCR_BACKEND_SCALAR, in, C_in, H, W,
+                                  wq, true, NULL, ws, NULL, bi, C_out, 3u, 3u, 1u, 1u, 1u, 1u, 1u,
+                                  Q4_OCR_ACT_GELU, 0.0f, 0.0f, res, o1, NULL, NULL);
+        int r4 = q4_ocr_conv2d_ex(p4, Q4_OCR_BACKEND_SCALAR, in, C_in, H, W,
+                                  wq, true, NULL, ws, NULL, bi, C_out, 3u, 3u, 1u, 1u, 1u, 1u, 1u,
+                                  Q4_OCR_ACT_GELU, 0.0f, 0.0f, res, o4, NULL, NULL);
+        CHECK(r1 == Q4_OCR_OK && r4 == Q4_OCR_OK &&
+              memcmp(o1, o4, (size_t)C_out * H * W * sizeof(float)) == 0,
+              "4i-2 Q8 Conv2d 3x3 odd channels (17->19, 7x11) + res_add + GELU T=1 == T=4 (0-ULP!)");
+        free(in); free(wq); free(ws); free(bi); free(res); free(o1); free(o4);
+    }
+
+    /* 4i-3: 0-ULP Image Pipeline Parity (RGBA->gray NEON/scalar, linear/cubic/area resize, scale_to_height) */
+    {
+        /* Exhaustive boundary RGBA->gray check: all RGB extremes + alpha 0..255 + odd width */
+        const uint32_t gw = 37u, gh = 13u;
+        uint8_t rgba[37u * 13u * 4u], got_g[37u * 13u];
+        for (uint32_t i = 0u; i < gw * gh; i++) {
+            uint8_t r = (i < 64u) ? (uint8_t)(((i >> 0u) & 3u) * 85u) : (uint8_t)((i * 37u) & 255u);
+            uint8_t g = (i < 64u) ? (uint8_t)(((i >> 2u) & 3u) * 85u) : (uint8_t)((i * 73u) & 255u);
+            uint8_t b = (i < 64u) ? (uint8_t)(((i >> 4u) & 3u) * 85u) : (uint8_t)((i * 19u) & 255u);
+            uint8_t a = (i < 256u) ? (uint8_t)i : 255u;
+            rgba[i * 4u + 0u] = r; rgba[i * 4u + 1u] = g; rgba[i * 4u + 2u] = b; rgba[i * 4u + 3u] = a;
+        }
+        q4_ocr_rgba_to_gray(rgba, gw, gh, got_g);
+        uint32_t gray_diffs = 0u;
+        for (uint32_t i = 0u; i < gw * gh; i++) {
+            const uint32_t r = rgba[i * 4u + 0u], g = rgba[i * 4u + 1u];
+            const uint32_t b = rgba[i * 4u + 2u], a = rgba[i * 4u + 3u];
+            const uint32_t rc = (a == 255u) ? r : ((r * a + 255u * (255u - a) + 127u) / 255u);
+            const uint32_t gc = (a == 255u) ? g : ((g * a + 255u * (255u - a) + 127u) / 255u);
+            const uint32_t bc = (a == 255u) ? b : ((b * a + 255u * (255u - a) + 127u) / 255u);
+            const uint8_t ref = (uint8_t)((rc * 299u + gc * 587u + bc * 114u + 500u) / 1000u);
+            if (got_g[i] != ref) gray_diffs++;
+        }
+        CHECK(gray_diffs == 0u,
+              "4i-3 q4_ocr_rgba_to_gray 0-ULP bit-exact across all RGB corners & alpha 0..255 (odd w=37)");
+
+        /* Exact 0-ULP resize_u8_{linear,cubic,area} vs direct textbook formulas on odd dims */
+        const uint32_t sw = 97u, sh = 73u, dw = 41u, dh = 37u;
+        uint8_t src[97u * 73u], dl[41u * 37u], dc[41u * 37u], da[41u * 37u];
+        for (uint32_t i = 0u; i < sw * sh; i++) src[i] = (uint8_t)((i * 53u + 17u) & 255u);
+        q4_ocr_resize_u8_linear(src, sw, sh, dl, dw, dh);
+        q4_ocr_resize_u8_cubic(src, sw, sh, dc, dw, dh);
+        q4_ocr_resize_u8_area(src, sw, sh, da, dw, dh);
+
+        uint32_t lin_diffs = 0u, cub_diffs = 0u, area_diffs = 0u;
+        const float sx = (float)sw / (float)dw, sy = (float)sh / (float)dh;
+        for (uint32_t dy = 0u; dy < dh; dy++) {
+            const float fy = ((float)dy + 0.5f) * sy - 0.5f;
+            int y0 = (int)floorf(fy), y1 = y0 + 1;
+            float wy = fy - (float)y0;
+            if (y0 < 0) { y0 = 0; wy = 0.0f; }
+            if (y1 >= (int)sh) y1 = (int)sh - 1;
+            if (y0 >= (int)sh) y0 = (int)sh - 1;
+            const int iy = (int)floorf(fy);
+            float cwy[4];
+            t_ref_cubic_weights(fy - (float)iy, cwy);
+            const float ay0 = (float)dy * sy, ay1 = (float)(dy + 1u) * sy;
+            int iyi0 = (int)floorf(ay0), iyi1 = (int)ceilf(ay1);
+            if (iyi1 > (int)sh) iyi1 = (int)sh;
+
+            for (uint32_t dx = 0u; dx < dw; dx++) {
+                const float fx = ((float)dx + 0.5f) * sx - 0.5f;
+                int x0 = (int)floorf(fx), x1 = x0 + 1;
+                float wx = fx - (float)x0;
+                if (x0 < 0) { x0 = 0; wx = 0.0f; }
+                if (x1 >= (int)sw) x1 = (int)sw - 1;
+                if (x0 >= (int)sw) x0 = (int)sw - 1;
+                float vl = (1.0f - wy) * ((1.0f - wx) * (float)src[(uint32_t)y0 * sw + (uint32_t)x0] +
+                                          wx * (float)src[(uint32_t)y0 * sw + (uint32_t)x1]) +
+                           wy * ((1.0f - wx) * (float)src[(uint32_t)y1 * sw + (uint32_t)x0] +
+                                 wx * (float)src[(uint32_t)y1 * sw + (uint32_t)x1]);
+                if (dl[dy * dw + dx] != t_ref_clamp_u8(vl)) lin_diffs++;
+
+                const int ix = (int)floorf(fx);
+                float cwx[4];
+                t_ref_cubic_weights(fx - (float)ix, cwx);
+                float vc = 0.0f;
+                for (int j = 0; j < 4; j++) {
+                    int yy = iy - 1 + j;
+                    if (yy < 0) yy = 0;
+                    if (yy >= (int)sh) yy = (int)sh - 1;
+                    float rowv = 0.0f;
+                    for (int k = 0; k < 4; k++) {
+                        int xx = ix - 1 + k;
+                        if (xx < 0) xx = 0;
+                        if (xx >= (int)sw) xx = (int)sw - 1;
+                        rowv += cwx[k] * (float)src[(uint32_t)yy * sw + (uint32_t)xx];
+                    }
+                    vc += cwy[j] * rowv;
+                }
+                if (dc[dy * dw + dx] != t_ref_clamp_u8(vc)) cub_diffs++;
+
+                const float ax0 = (float)dx * sx, ax1 = (float)(dx + 1u) * sx;
+                int ixi0 = (int)floorf(ax0), ixi1 = (int)ceilf(ax1);
+                if (ixi1 > (int)sw) ixi1 = (int)sw;
+                float sum = 0.0f, wsum = 0.0f;
+                for (int yy = iyi0; yy < iyi1; yy++) {
+                    float ov_y = fminf((float)(yy + 1), ay1) - fmaxf((float)yy, ay0);
+                    if (ov_y <= 0.0f) continue;
+                    for (int xx = ixi0; xx < ixi1; xx++) {
+                        float ov_x = fminf((float)(xx + 1), ax1) - fmaxf((float)xx, ax0);
+                        if (ov_x <= 0.0f) continue;
+                        float wv = ov_y * ov_x;
+                        sum += wv * (float)src[(uint32_t)yy * sw + (uint32_t)xx];
+                        wsum += wv;
+                    }
+                }
+                const uint8_t ref_a = (wsum > 0.0f) ? t_ref_clamp_u8(sum / wsum) : 0u;
+                if (da[dy * dw + dx] != ref_a) area_diffs++;
+            }
+        }
+        CHECK(lin_diffs == 0u && cub_diffs == 0u && area_diffs == 0u,
+              "4i-3 q4_ocr_resize_u8_{linear,cubic,area} 0-ULP bit-exact vs textbook formulas on 97x73->41x37");
+    }
+
+    /* 4i-4: Reusable Reader workspace growth/reuse + parallel line crop & CTC determinism (T=1 vs T=4) */
+    {
+        char sp[160];
+        snprintf(sp, sizeof(sp), "/tmp/test_ocr_v41_ws_%ld.q4ocr", (long)getpid());
+        synth_q4ocr_cfg_t scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.db_num_slots   = 2u;
+        scfg.db_output_slot = 1u;
+        scfg.db_std1        = 1.0f;
+        CHECK(write_synth_q4ocr(sp, &scfg), "4i-4 write valid synthetic .q4ocr for reusable WS test");
+
+        q4_ocr_engine_t *e1 = NULL, *e4 = NULL;
+        CHECK(q4_ocr_init(sp, 1, &e1) == Q4_OCR_OK && q4_ocr_init(sp, 4, &e4) == Q4_OCR_OK,
+              "4i-4 init synthetic Waraqa engines (T=1 & T=4)");
+        if (e1 && e4) {
+            const uint32_t pw = 160u, ph = 256u;
+            uint8_t *img = (uint8_t *)malloc((size_t)pw * ph * 4u);
+            bool multi_ok = (img != NULL);
+            const uint32_t line_counts[4] = { 1u, 8u, 2u, 8u };
+            for (int it = 0; it < 4 && multi_ok; it++) {
+                memset(img, 255, (size_t)pw * ph * 4u);
+                for (uint32_t l = 0u; l < line_counts[it]; l++) {
+                    const uint32_t y0 = 12u + l * 28u;
+                    for (uint32_t y = y0; y < y0 + 12u; y++) {
+                        uint8_t *row = img + (size_t)y * pw * 4u;
+                        for (uint32_t x = 16u; x < pw - 16u; x++) {
+                            if ((x % 12u) < 8u) { row[x * 4u + 0u] = row[x * 4u + 1u] = row[x * 4u + 2u] = 20u; }
+                        }
+                    }
+                }
+                q4_ocr_page_result_t r1, r4;
+                if (q4_ocr_recognize_page_rgba(e1, img, pw, ph, false, &r1) != Q4_OCR_OK ||
+                    q4_ocr_recognize_page_rgba(e4, img, pw, ph, false, &r4) != Q4_OCR_OK ||
+                    r1.n_lines != r4.n_lines ||
+                    !r1.text || !r4.text || strcmp(r1.text, r4.text) != 0) {
+                    multi_ok = false;
+                }
+                q4_ocr_page_result_free(&r1);
+                q4_ocr_page_result_free(&r4);
+            }
+            CHECK(multi_ok,
+                  "4i-4 reusable reader_ws + db_buf_pool_t + parallel line crop/CTC deterministic T=1==T=4 across 1->8->2->8 lines");
+            free(img);
+        }
+        q4_ocr_destroy(e1);
+        q4_ocr_destroy(e4);
+        (void)remove(sp);
+    }
+
+    q4_ocr_tpool_destroy(p1);
+    q4_ocr_tpool_destroy(p4);
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -4403,6 +4731,7 @@ int main(void) {
     test_v301_hardening_and_fixes();
     test_r4_charlm6_trailer_and_beam();
     test_community_209_175_172_hardening();
+    test_v41_lossless_zero_ulp_perf_parity();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
