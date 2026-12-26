@@ -2792,11 +2792,15 @@ int q4_engram_enable_default_lru(q4_engram_ctx_t *ctx, uint32_t total_ram_mb) {
     return q4_engram_set_cache_mb(ctx, q4_engram_lru_default_mb(total_ram_mb));
 }
 
-int64_t q4_engram_load_warmseed_file(q4_engram_ctx_t *ctx, const char *q4ws_path) {
+int64_t q4_engram_load_warmseed_file_cancellable(q4_engram_ctx_t *ctx,
+                                                 const char *q4ws_path,
+                                                 const _Atomic bool *cancel_flag) {
     if (!ctx || !q4ws_path || !q4ws_path[0]) return Q4_HOTPIN_ERR_ARG;
     if (!ctx->is_q4e2 || !ctx->ple_lru) return Q4_HOTPIN_ERR_STATE;
+    if (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire)) return 0;
 
-    int64_t seeded = q4_ple_row_lru_load_warmseed_file(ctx->ple_lru, q4ws_path);
+    int64_t seeded = q4_ple_row_lru_load_warmseed_file_cancellable(
+        ctx->ple_lru, q4ws_path, cancel_flag);
     if (seeded < 0) return seeded;
     if (seeded > 0) {
         q4_ple_row_lru_stats_t ps;
@@ -2817,6 +2821,10 @@ int64_t q4_engram_load_warmseed_file(q4_engram_ctx_t *ctx, const char *q4ws_path
         }
     }
     return seeded;
+}
+
+int64_t q4_engram_load_warmseed_file(q4_engram_ctx_t *ctx, const char *q4ws_path) {
+    return q4_engram_load_warmseed_file_cancellable(ctx, q4ws_path, NULL);
 }
 
 uint64_t q4_engram_shrink_lru_to_zero(q4_engram_ctx_t *ctx) {

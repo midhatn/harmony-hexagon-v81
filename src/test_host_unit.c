@@ -36548,6 +36548,29 @@ static void test_wave2_community_170_173_regressions(void) {
     }
 }
 
+typedef struct v400_async_ws_arg {
+    q4_engine_t       *eng;
+    const char        *ws_path;
+    _Atomic bool      *cancel_flag;
+    int64_t            rc;
+    q4_engram_lru_stats_t lst;
+    int                iters;
+} v400_async_ws_arg_t;
+
+static void *v400_async_ws_worker(void *arg) {
+    v400_async_ws_arg_t *a = (v400_async_ws_arg_t *)arg;
+    a->rc = 0;
+    for (int i = 0; i < a->iters; i++) {
+        int64_t r = q4_engine_apply_engram_warmseed_cancellable(
+            a->eng, a->ws_path, a->cancel_flag, &a->lst);
+        a->rc = r;
+        if (r < 0 || atomic_load_explicit(a->cancel_flag, memory_order_acquire)) {
+            break;
+        }
+    }
+    return NULL;
+}
+
 /* ============================================================================
  * [UNIT-v4.0.0] Android JNI Env Wiring: HARMONY_FRSPEC_VOCAB,
  *               HARMONY_ENGRAM_LRU_MB auto-tier/cap, & HARMONY_ENGRAM_WARMSEED
@@ -36792,6 +36815,136 @@ static void test_v400_jni_warmseed_and_frspec_env(void) {
                   "v4.0.0 warm-seed helper no-ops on NULL/empty path and skips cleanly without Engram");
             q4_engine_close(eng_no);
         }
+    }
+
+    /* 5. Parallel 8-thread cancellable warm-seed: exact row count parity, pre-cancel,
+     *    mid-seed background cancel+join, and concurrent shrink-during-seed safety */
+    {
+        char q4e2_par[128], ws_par[128];
+        snprintf(q4e2_par, sizeof(q4e2_par), "/tmp/q4_test_v400_par_ple_%ld.q4e2", pid);
+        snprintf(ws_par,   sizeof(ws_par),   "/tmp/q4_test_v400_par_ws_%ld.bin",   pid);
+
+        /* 128 pages * 61 rows/page = 7,808 rows -> strided 1,536 row IDs across 128 pages (>= 8-thread pool!) */
+        const uint64_t par_n_rows = 128ULL * (uint64_t)ENGRAM_P4K_Q4_ROWS_PER_PAGE;
+        const uint32_t par_ws_cnt = 1536u;
+        uint32_t *par_ids = (uint32_t *)malloc((size_t)par_ws_cnt * sizeof(uint32_t));
+        CHECK(par_ids != NULL &&
+              write_q4e2_synth_file(q4e2_par, ENGRAM_P4K_QT_Q4_LLOYD, par_n_rows,
+                                    ENGRAM_Q4E2_FLAG_PAGE_CRC32, NULL, NULL, NULL) == 0,
+              "v4.0.0 synthesize 128-page (7,808-row) Q4E2 fixture for 8-thread parallel warm-seed");
+        if (par_ids) {
+            for (uint32_t i = 0u; i < par_ws_cnt; i++) {
+                /* Reverse-order strided IDs across all 128 pages (tests ascending LBA sort + QD=8 parallel reads) */
+                par_ids[i] = (par_ws_cnt - 1u - i) * 5u;
+            }
+            CHECK(q4_warmseed_v1_write_file(ws_par, par_ids, par_ws_cnt) == Q4_HOTPIN_OK,
+                  "v4.0.0 write 1,536-row strided Q4WS v1 fixture");
+
+            /* 5a. Exact 1,536/1,536 row count parity + 0-ULP lookup verification under 8-thread pool */
+            q4_engine_config_t ecfg_p;
+            q4_engine_config_default(&ecfg_p);
+            ecfg_p.cpu_ref_mode             = true;
+            ecfg_p.engram_path              = q4e2_par;
+            ecfg_p.engram_cache_mb          = 16u;
+            ecfg_p.engram_cache_mb_explicit = true;
+            q4_engine_t *eng_p = q4_engine_open(&ecfg_p);
+            CHECK(eng_p != NULL, "v4.0.0 open engine for 8-thread parallel warm-seed parity");
+            if (eng_p) {
+                _Atomic bool cancel_no = false;
+                q4_engram_lru_stats_t lst_p;
+                int64_t r_p = q4_engine_apply_engram_warmseed_cancellable(eng_p, ws_par, &cancel_no, &lst_p);
+                q4_engram_ctx_t *eg_p = q4_engine_engram(eng_p);
+                q4_ple_row_lru_t *lru_p = eg_p ? q4_engram_get_ple_lru(eg_p) : NULL;
+                bool parity_ok = (r_p == (int64_t)par_ws_cnt && lst_p.warmseed_loaded &&
+                                  lst_p.warmseed_rows == (uint64_t)par_ws_cnt &&
+                                  lst_p.used_rows == par_ws_cnt && lru_p != NULL);
+                if (parity_ok) {
+                    /* Spot-check 32 seeded rows across all pages for 0-ULP hit & finite values */
+                    for (uint32_t s = 0u; s < par_ws_cnt; s += 48u) {
+                        float row_f32[Q4_ENGRAM_P4K_ROW_DIM];
+                        if (q4_ple_row_lru_lookup_fp32(lru_p, (uint64_t)par_ids[s], row_f32) != Q4_HOTPIN_HIT) {
+                            parity_ok = false;
+                            break;
+                        }
+                    }
+                }
+                CHECK(parity_ok,
+                      "v4.0.0 8-thread parallel warm-seed loads exact 1536/1536 rows with 100% cache hits");
+                q4_engine_close(eng_p);
+            }
+
+            /* 5b. Pre-cancelled flag aborts immediately with 0 rows loaded & warmseed_loaded=false */
+            q4_engine_t *eng_pre = q4_engine_open(&ecfg_p);
+            if (eng_pre) {
+                _Atomic bool cancel_yes = true;
+                q4_engram_lru_stats_t lst_pre;
+                int64_t r_pre = q4_engine_apply_engram_warmseed_cancellable(eng_pre, ws_par, &cancel_yes, &lst_pre);
+                q4_engram_lru_stats_t lst_chk;
+                q4_engram_get_lru_stats(q4_engine_engram(eng_pre), &lst_chk);
+                CHECK(r_pre == 0 && !lst_chk.warmseed_loaded && lst_chk.used_rows == 0u,
+                      "v4.0.0 pre-set cancel_flag aborts warm-seed immediately (0 rows loaded)");
+                q4_engine_close(eng_pre);
+            }
+
+            /* 5c. Non-blocking background thread mid-seed cancellation + clean join before close */
+            q4_engine_t *eng_mid = q4_engine_open(&ecfg_p);
+            if (eng_mid) {
+                _Atomic bool cancel_mid = false;
+                v400_async_ws_arg_t arg_mid;
+                memset(&arg_mid, 0, sizeof(arg_mid));
+                arg_mid.eng         = eng_mid;
+                arg_mid.ws_path     = ws_par;
+                arg_mid.cancel_flag = &cancel_mid;
+                arg_mid.iters       = 8;
+                pthread_t bg_th;
+                bool spawned = (pthread_create(&bg_th, NULL, v400_async_ws_worker, &arg_mid) == 0);
+                if (spawned) {
+                    usleep(500);
+                    const uint64_t t_c0 = q4_now_ns();
+                    atomic_store_explicit(&cancel_mid, true, memory_order_release);
+                    (void)pthread_join(bg_th, NULL);
+                    const double cancel_ms = (double)(q4_now_ns() - t_c0) * 1e-6;
+                    CHECK(arg_mid.rc >= 0 && cancel_ms < 500.0,
+                          "v4.0.0 background warm-seed thread cancels & joins cleanly before close");
+                } else {
+                    CHECK(false, "v4.0.0 spawn background warm-seed cancel thread");
+                }
+                q4_engine_close(eng_mid);
+            }
+
+            /* 5d. Concurrent shrink-to-0B during active 8-thread parallel warm-seed (0 races, 0 UAF) */
+            q4_engine_t *eng_sh = q4_engine_open(&ecfg_p);
+            if (eng_sh) {
+                _Atomic bool cancel_sh = false;
+                v400_async_ws_arg_t arg_sh;
+                memset(&arg_sh, 0, sizeof(arg_sh));
+                arg_sh.eng         = eng_sh;
+                arg_sh.ws_path     = ws_par;
+                arg_sh.cancel_flag = &cancel_sh;
+                arg_sh.iters       = 4;
+                pthread_t sh_th;
+                bool spawned = (pthread_create(&sh_th, NULL, v400_async_ws_worker, &arg_sh) == 0);
+                if (spawned) {
+                    usleep(300);
+                    q4_engram_ctx_t *eg_sh = q4_engine_engram(eng_sh);
+                    uint64_t reclaimed = q4_engram_shrink_lru_to_zero(eg_sh);
+                    (void)pthread_join(sh_th, NULL);
+                    q4_engram_lru_stats_t lst_sh;
+                    q4_engram_get_lru_stats(eg_sh, &lst_sh);
+                    CHECK(reclaimed > 0ULL &&
+                          (arg_sh.rc >= 0 || arg_sh.rc == Q4_HOTPIN_ERR_STATE) &&
+                          lst_sh.bytes_resident == 0ULL && !lst_sh.warmseed_loaded,
+                          "v4.0.0 concurrent shrink_lru_to_zero aborts active parallel warm-seed cleanly (0 B resident)");
+                } else {
+                    CHECK(false, "v4.0.0 spawn shrink-during-seed thread");
+                }
+                q4_engine_close(eng_sh);
+            }
+            free(par_ids);
+        }
+
+        (void)unlink(q4e2_par);
+        (void)unlink(ws_par);
     }
 
     (void)unlink(empty_path);

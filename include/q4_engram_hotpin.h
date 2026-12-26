@@ -38,6 +38,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if !defined(__cplusplus)
+#include <stdatomic.h>
+#endif
 
 #include "q4_format.h"
 
@@ -86,6 +89,9 @@ extern "C" {
 #define Q4_WARMSEED_VERSION               1u
 #define Q4_WARMSEED_HEADER_BYTES          16u
 #define Q4_WARMSEED_MAX_COUNT             4194304u    /* 4M row_ids max (16 MiB cap) */
+#define Q4_WARMSEED_IO_THREADS            8u          /* Parallel QD=8 UFS 4.1 warm-seed I/O threads */
+#define Q4_WARMSEED_COALESCE_MAX_GAP_PGS  4u          /* <= 16 KiB gap page-run coalescing */
+#define Q4_WARMSEED_COALESCE_MAX_SPAN_PGS 32u         /* <= 128 KiB max coalesced pread span */
 
 typedef struct q4_warmseed_v1_header {
     uint32_t magic;
@@ -296,17 +302,24 @@ int                q4_ple_row_lru_lookup_or_fetch_fp32(q4_ple_row_lru_t *lru,
                                                        bool *out_was_hit);
 
 /* Optional bilingual EN/AR/Uthmani n-gram `row_id` warm-seed loaders (ascending LBA
- * page-sorted coalesced <= 256 KiB reads with POSIX_FADV_DONTNEED; returns rows seeded
- * or negative q4_hotpin_status_t). */
+ * page-sorted, 8-thread parallel QD=8 coalesced reads with POSIX_FADV_RANDOM +
+ * batched POSIX_FADV_DONTNEED; returns rows seeded or negative q4_hotpin_status_t). */
 int64_t            q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
                                                  const uint64_t *row_ids,
                                                  size_t n_rows);
+
+#if !defined(__cplusplus)
+int64_t            q4_ple_row_lru_warm_seed_rows_cancellable(q4_ple_row_lru_t *lru,
+                                                             const uint64_t *row_ids,
+                                                             size_t n_rows,
+                                                             const _Atomic bool *cancel_flag);
+#endif
 
 int64_t            q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
                                                    const int32_t *token_stream,
                                                    size_t n_tokens);
 
-/* Canonical Q4WS v1 binary warm-seed writer & strict fail-closed loader.
+/* Canonical Q4WS v1 binary warm-seed writer & strict fail-closed loaders.
  * Loader validates header magic/version, exact file length, IEEE-802.3 CRC32,
  * and EVERY row_id < n_rows_active BEFORE mutating any LRU slot. */
 int                q4_warmseed_v1_write_file(const char *path,
@@ -315,6 +328,12 @@ int                q4_warmseed_v1_write_file(const char *path,
 
 int64_t            q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
                                                      const char *q4ws_path);
+
+#if !defined(__cplusplus)
+int64_t            q4_ple_row_lru_load_warmseed_file_cancellable(q4_ple_row_lru_t *lru,
+                                                                 const char *q4ws_path,
+                                                                 const _Atomic bool *cancel_flag);
+#endif
 
 /* Scoped read-guard (100% TSan-safe & TOCTOU-free O(1) 8-way read-only lookup). */
 bool               q4_ple_row_lru_read_begin(const q4_ple_row_lru_t *lru,
@@ -537,9 +556,16 @@ typedef struct q4_engram_lru_stats {
 int                q4_engram_enable_default_lru(struct q4_engram_ctx *ctx,
                                                 uint32_t total_ram_mb);
 
-/* Fail-closed Q4WS v1 warm-seed loader into `ctx`'s live elastic PLE LRU. */
+/* Fail-closed Q4WS v1 warm-seed loaders into `ctx`'s live elastic PLE LRU
+ * (cancellable variant checks `cancel_flag` & shrink state every chunk for <5 ms abort). */
 int64_t            q4_engram_load_warmseed_file(struct q4_engram_ctx *ctx,
                                                 const char *q4ws_path);
+
+#if !defined(__cplusplus)
+int64_t            q4_engram_load_warmseed_file_cancellable(struct q4_engram_ctx *ctx,
+                                                            const char *q4ws_path,
+                                                            const _Atomic bool *cancel_flag);
+#endif
 
 /* Reclaim 100% of live PLE LRU resident bytes immediately (0 B resident). */
 uint64_t           q4_engram_shrink_lru_to_zero(struct q4_engram_ctx *ctx);

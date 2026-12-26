@@ -105,27 +105,6 @@ static q4_engine_t *open_engine_drop_bad_frspec(q4_engine_config_t *ecfg,
     return eng;
 }
 
-static void apply_engram_warmseed_if_configured(q4_engine_t *eng,
-                                                const char *ws_path,
-                                                const char *phase) {
-    if (!eng || !ws_path || !ws_path[0]) return;
-    q4_engram_lru_stats_t lst;
-    memset(&lst, 0, sizeof(lst));
-    int64_t ws_rc = q4_engine_apply_engram_warmseed(eng, ws_path, &lst);
-    if (ws_rc >= 0) {
-        LOGI("%s: Q4WS v1 warm-seed loaded %lld rows from '%s' (used=%u/%u rows, resident=%.2f MiB)",
-             phase, (long long)ws_rc, ws_path,
-             (unsigned)lst.used_rows, (unsigned)lst.capacity_rows,
-             (double)lst.bytes_resident / (1024.0 * 1024.0));
-    } else if (ws_rc == Q4_HOTPIN_ERR_STATE) {
-        LOGI("%s: skipping Q4WS warm-seed '%s' (PLE LRU disabled or no Q4E2 Engram)",
-             phase, ws_path);
-    } else {
-        LOGW("%s: rejected invalid/corrupt Q4WS warm-seed '%s' (rc=%lld); continuing with cold PLE LRU",
-             phase, ws_path, (long long)ws_rc);
-    }
-}
-
 static char *dup_jstr_opt(JNIEnv *env, jstring js) {
     if (!env || !js) return NULL;
     if ((*env)->ExceptionCheck(env)) return NULL;
@@ -230,6 +209,9 @@ static q4_http_server_t   *g_srv           = NULL;
 static q4_adpf_hint_t     *g_adpf          = NULL;
 static pthread_t           g_srv_thread;
 static bool                g_has_thread    = false;
+static pthread_t           g_ws_thread;
+static bool                g_has_ws_thread = false;
+static _Atomic bool        g_ws_cancel     = false;
 static bool                g_starting      = false;
 static bool                g_transitioning = false;
 static bool                g_stopping      = false;
@@ -242,6 +224,84 @@ static q4_engine_config_t  g_saved_ecfg;
 static bool                g_has_saved_ecfg = false;
 static bool                g_lm_head_w2_auto_discovered = false;
 static char                g_error_msg[256];
+
+typedef struct harmony_ws_thread_arg {
+    q4_engine_t *eng;
+    char        *ws_path; /* Heap-owned copy; freed by warmseed_thread_fn */
+    const char  *phase;   /* Static literal */
+} harmony_ws_thread_arg_t;
+
+static void *warmseed_thread_fn(void *arg) {
+    harmony_ws_thread_arg_t *wa = (harmony_ws_thread_arg_t *)arg;
+    if (!wa) return NULL;
+    const uint64_t t0 = q4_now_ns();
+    q4_engram_lru_stats_t lst;
+    memset(&lst, 0, sizeof(lst));
+    int64_t ws_rc = q4_engine_apply_engram_warmseed_cancellable(
+        wa->eng, wa->ws_path, &g_ws_cancel, &lst);
+    const double elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    const bool cancelled = atomic_load_explicit(&g_ws_cancel, memory_order_acquire);
+    if (ws_rc >= 0) {
+        if (cancelled) {
+            LOGI("%s: async Q4WS warm-seed cancelled cleanly after %lld rows in %.1f ms",
+                 wa->phase, (long long)ws_rc, elapsed_ms);
+        } else {
+            LOGI("%s: async Q4WS v1 warm-seed loaded %lld rows from '%s' in %.1f ms (used=%u/%u rows, resident=%.2f MiB)",
+                 wa->phase, (long long)ws_rc, wa->ws_path, elapsed_ms,
+                 (unsigned)lst.used_rows, (unsigned)lst.capacity_rows,
+                 (double)lst.bytes_resident / (1024.0 * 1024.0));
+        }
+    } else if (ws_rc == Q4_HOTPIN_ERR_STATE) {
+        LOGI("%s: skipping async Q4WS warm-seed '%s' (PLE LRU disabled or no Q4E2 Engram)",
+             wa->phase, wa->ws_path);
+    } else {
+        LOGW("%s: rejected invalid/corrupt Q4WS warm-seed '%s' (rc=%lld); continuing with cold PLE LRU",
+             wa->phase, wa->ws_path, (long long)ws_rc);
+    }
+    free(wa->ws_path);
+    free(wa);
+    return NULL;
+}
+
+/* Spawn non-blocking background warm-seed thread AFTER engine + HTTP are ready (0 ms launch overhead).
+ * Caller MUST be serialized under g_starting or g_transitioning with no prior warm-seed thread active. */
+static bool launch_async_warmseed_thread(q4_engine_t *eng,
+                                         const char *ws_path,
+                                         const char *phase,
+                                         pthread_t *out_th) {
+    if (!eng || !ws_path || !ws_path[0] || !out_th) return false;
+    q4_engram_ctx_t *eg = q4_engine_engram(eng);
+    if (!eg || !q4_engram_header(eg) || !q4_engram_get_ple_lru(eg)) {
+        LOGI("%s: skipping async Q4WS warm-seed '%s' (PLE LRU disabled or no Q4E2 Engram)",
+             phase, ws_path);
+        return false;
+    }
+    q4_engram_lru_stats_t pre;
+    q4_engram_get_lru_stats(eg, &pre);
+    if (pre.capacity_rows == 0u) {
+        LOGI("%s: skipping async Q4WS warm-seed '%s' (PLE LRU disabled)",
+             phase, ws_path);
+        return false;
+    }
+    harmony_ws_thread_arg_t *wa = (harmony_ws_thread_arg_t *)calloc(1u, sizeof(*wa));
+    if (!wa) return false;
+    wa->ws_path = strdup(ws_path);
+    if (!wa->ws_path) {
+        free(wa);
+        return false;
+    }
+    wa->eng   = eng;
+    wa->phase = phase;
+    atomic_store_explicit(&g_ws_cancel, false, memory_order_release);
+    if (pthread_create(out_th, NULL, warmseed_thread_fn, wa) != 0) {
+        LOGW("%s: failed to spawn async Q4WS warm-seed thread for '%s'; continuing with cold PLE LRU",
+             phase, ws_path);
+        free(wa->ws_path);
+        free(wa);
+        return false;
+    }
+    return true;
+}
 
 static void set_error_locked(const char *msg) {
     snprintf(g_error_msg, sizeof(g_error_msg), "%s", msg ? msg : "");
@@ -272,6 +332,8 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     q4_adpf_hint_t     *adpf = NULL;
     pthread_t           th;
     bool                has_th = false;
+    pthread_t           ws_th;
+    bool                has_ws = false;
     harmony_owned_cfg_t old_cfg;
     memset(&old_cfg, 0, sizeof(old_cfg));
 
@@ -287,6 +349,12 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     adpf             = g_adpf;
     th               = g_srv_thread;
     has_th           = g_has_thread;
+    if (g_has_ws_thread) {
+        atomic_store_explicit(&g_ws_cancel, true, memory_order_release);
+        ws_th           = g_ws_thread;
+        has_ws          = true;
+        g_has_ws_thread = false;
+    }
     old_cfg          = g_owned_cfg;
     g_srv            = NULL;
     g_eng            = NULL;
@@ -301,6 +369,8 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     pthread_mutex_unlock(&g_jni_mu);
 
     if (srv) q4_http_stop(srv);
+    /* Strictly cancel + join background warm-seed thread BEFORE closing eng! */
+    if (has_ws) (void)pthread_join(ws_th, NULL);
     if (has_th) (void)pthread_join(th, NULL);
     if (srv) q4_http_destroy(srv);
     if (adpf) q4_adpf_hint_destroy(adpf);
@@ -339,7 +409,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         LOGW("nativeStartServer rejected: startup, stop, or suspend/resume already in progress");
         return -1;
     }
-    bool need_stop = (g_srv != NULL || g_eng != NULL || g_has_thread);
+    bool need_stop = (g_srv != NULL || g_eng != NULL || g_has_thread || g_has_ws_thread);
     g_starting = true;
     set_error_locked("");
     pthread_mutex_unlock(&g_jni_mu);
@@ -639,8 +709,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         return -3;
     }
 
-    apply_engram_warmseed_if_configured(eng, ocfg.engram_warmseed_path, "nativeStartServer");
-
     int cur_therm = atomic_load_explicit(&g_thermal_lvl, memory_order_acquire);
     if (cur_therm >= 2) {
         q4_engine_set_thermal_status(eng, cur_therm);
@@ -727,12 +795,22 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     const unsigned port_snap = (unsigned)q4_http_port(srv);
     const int has_adpf_snap  = adpf ? 1 : 0;
 
+    /* Launch parallel Q4WS warm-seed asynchronously AFTER HTTP server start (0 ms launch latency!). */
+    pthread_t ws_th;
+    memset(&ws_th, 0, sizeof(ws_th));
+    const bool has_ws = launch_async_warmseed_thread(
+        eng, ocfg.engram_warmseed_path, "nativeStartServer", &ws_th);
+
     pthread_mutex_lock(&g_jni_mu);
     g_eng            = eng;
     g_srv            = srv;
     g_adpf           = adpf;
     g_srv_thread     = th;
     g_has_thread     = true;
+    if (has_ws) {
+        g_ws_thread  = ws_th;
+    }
+    g_has_ws_thread  = has_ws;
     g_owned_cfg      = ocfg;
     g_saved_ecfg     = ecfg;
     g_has_saved_ecfg = true;
@@ -933,12 +1011,25 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeSuspendEngine(
     q4_http_server_t *srv  = g_srv;
     q4_engine_t      *eng  = g_eng;
     q4_adpf_hint_t   *adpf = g_adpf;
+    pthread_t         ws_th;
+    bool              has_ws = false;
+    if (g_has_ws_thread) {
+        atomic_store_explicit(&g_ws_cancel, true, memory_order_release);
+        ws_th           = g_ws_thread;
+        has_ws          = true;
+        g_has_ws_thread = false;
+    }
     g_transitioning = true;
     pthread_mutex_unlock(&g_jni_mu);
 
     const uint64_t t0 = q4_now_ns();
     q4_sys_info_t si_before;
     q4_read_sys_info(&si_before);
+
+    /* Step 0: Cancel & join background warm-seed thread BEFORE quiescing/closing eng (<5 ms abort). */
+    if (has_ws) {
+        (void)pthread_join(ws_th, NULL);
+    }
 
     /* Step 1: Quiesce HTTP without dropping port */
     q4_http_cancel_prewarm(srv);
@@ -1148,8 +1239,6 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         return -3;
     }
 
-    apply_engram_warmseed_if_configured(eng, resume_warmseed, "nativeResumeEngine");
-
     /* Step 3 (§A.3): Verified .q4state restore (fail-safe cold fallback returns 1) */
     int ret_code = 1;
     if (state_path && state_path[0]) {
@@ -1187,13 +1276,23 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     (void)q4_http_rebind_engine(srv, eng);
     (void)q4_http_set_suspended(srv, false, 0u);
 
+    /* Launch parallel Q4WS warm-seed asynchronously AFTER HTTP resume (0 ms resume latency!). */
+    pthread_t ws_th;
+    memset(&ws_th, 0, sizeof(ws_th));
+    const bool has_ws = launch_async_warmseed_thread(
+        eng, resume_warmseed, "nativeResumeEngine", &ws_th);
+
     /* Snapshot epoch/kv_pos BEFORE clearing g_transitioning & unlocking g_jni_mu */
     const unsigned long long epoch_snap = (unsigned long long)q4_engine_get_owner_epoch(eng);
     const unsigned seq_snap             = (unsigned)q4_engine_kv_pos(eng);
 
     pthread_mutex_lock(&g_jni_mu);
-    g_eng  = eng;
-    g_adpf = adpf;
+    g_eng           = eng;
+    g_adpf          = adpf;
+    if (has_ws) {
+        g_ws_thread = ws_th;
+    }
+    g_has_ws_thread = has_ws;
     if (w2_dropped) {
         free(g_owned_cfg.lm_head_w2_path);
         g_owned_cfg.lm_head_w2_path   = NULL;
