@@ -15,7 +15,9 @@
  *   ./test_v41_ipc_shrink_ocr_stamp --bench-mb 502 # Also run 502 MiB Q4VO open A/B
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #define Q4_OCR_JNI_MOCK_HEADER "mock_jni_vlocr.h"
 
 #include "q4_runtime.h"
@@ -468,7 +470,7 @@ static void *slow_sse_client_fn(void *arg) {
 
 typedef struct tsan_storm_arg {
     uint16_t       port;
-    int            role; /* 0=stream chat, 1=shrink storm, 2=stats poll */
+    int            role; /* 0=stream chat, 1=shrink storm, 2=stats poll, 3=reclaim storm */
     int            iters;
     _Atomic bool  *stop_flag;
     int            ok_200;
@@ -494,8 +496,8 @@ static void *tsan_storm_worker(void *arg) {
         } else if (w->role == 1) {
             if (w->stop_flag && atomic_load_explicit(w->stop_flag, memory_order_acquire)) break;
             const char *payload = (i % 3 == 0) ? "{}"
-                                : ((i % 3 == 1) ? "{\"target_bytes\":67108864}"
-                                                : "{\"target_bytes\":0,\"min_base_chunks\":1}");
+                                : ((i % 3 == 1) ? "{\"target_bytes\":67108864,\"min_base_chunks\":4}"
+                                                : "{\"target_bytes\":0,\"min_base_chunks\":0}");
             char *r = http_post_json(w->port, "/v1/harmony/shrink", payload);
             if (!r) {
                 w->other_err++;
@@ -510,6 +512,21 @@ static void *tsan_storm_worker(void *arg) {
             }
             free(r);
             struct timespec ts = { 0, 1000000L }; /* 1 ms */
+            nanosleep(&ts, NULL);
+        } else if (w->role == 3) {
+            if (w->stop_flag && atomic_load_explicit(w->stop_flag, memory_order_acquire)) break;
+            char *r = http_post_json(w->port, "/v1/harmony/reclaim", "{}");
+            if (!r) {
+                w->other_err++;
+            } else if (strstr(r, "409 Conflict") != NULL) {
+                w->err_409++;
+            } else if (strstr(r, "200 OK") != NULL && strstr(r, "\"ok\":true") != NULL) {
+                w->ok_200++;
+            } else {
+                w->other_err++;
+            }
+            free(r);
+            struct timespec ts = { 0, 1000000L };
             nanosleep(&ts, NULL);
         } else {
             if (w->stop_flag && atomic_load_explicit(w->stop_flag, memory_order_acquire)) break;
@@ -737,11 +754,203 @@ static void test_p05_cooperative_mid_stream_shrink(void) {
         free(st);
     }
 
+    /* 1e. Round-2 [P1-1] + [P1-2] + [P1-3] + [P2-1] Targeted Concurrency Regressions:
+     *     - Concurrent reclaim + shrink storm (202 Accepted shrink during reclaim NEVER erased)
+     *     - High-frequency Dekker unlock-boundary race (short turns + tight shrink storm -> 0 stranded)
+     *     - 2-producer mid-stream (0,0) vs (64MB,4) coalescing + min_base_chunks=0 turn-end latch */
+    {
+        /* 1e-1: Concurrent reclaim vs shrink storm across 4 threads (2 reclaim + 2 shrink) */
+        {
+            pthread_t rth[4];
+            tsan_storm_arg_t rwa[4];
+            memset(rwa, 0, sizeof(rwa));
+            for (int i = 0; i < 4; i++) {
+                rwa[i].port  = port;
+                rwa[i].role  = (i < 2) ? 3 : 1;
+                rwa[i].iters = 20;
+                CHECK(pthread_create(&rth[i], NULL, tsan_storm_worker, &rwa[i]) == 0,
+                      "1.7a spawn concurrent reclaim-vs-shrink worker");
+            }
+            for (int i = 0; i < 4; i++) (void)pthread_join(rth[i], NULL);
+            CHECK(rwa[2].err_409 + rwa[3].err_409 == 0 &&
+                  rwa[0].other_err + rwa[1].other_err + rwa[2].other_err + rwa[3].other_err == 0 &&
+                  rwa[2].ok_200 + rwa[2].ok_202 + rwa[3].ok_200 + rwa[3].ok_202 == 40,
+                  "1.7b concurrent reclaim-vs-shrink storm: 40/40 shrinks OK (0 409), 0 errors");
+            char *st_r = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            CHECK(st_r != NULL && strstr(st_r, "\"deferred_shrink_pending\":false") != NULL,
+                  "1.7c zero stranded/erased shrinks after concurrent reclaim-vs-shrink storm");
+            free(st_r);
+        }
+
+        /* 1e-2: High-frequency Dekker unlock-boundary race (2 streamers + 2 shrinkers) */
+        char *r_rst = http_post_json(port, "/v1/harmony/reclaim", "{}");
+        free(r_rst);
+
+        _Atomic bool stop_dekker = false;
+        pthread_t dth[4];
+        tsan_storm_arg_t dwa[4];
+        memset(dwa, 0, sizeof(dwa));
+        for (int i = 0; i < 4; i++) {
+            dwa[i].port      = port;
+            dwa[i].stop_flag = &stop_dekker;
+            if (i < 2) { dwa[i].role = 0; dwa[i].iters = 8; }
+            else       { dwa[i].role = 1; dwa[i].iters = 40; }
+            CHECK(pthread_create(&dth[i], NULL, tsan_storm_worker, &dwa[i]) == 0,
+                  "1.7d spawn Dekker unlock-boundary stress thread");
+        }
+        for (int i = 0; i < 2; i++) (void)pthread_join(dth[i], NULL);
+        atomic_store_explicit(&stop_dekker, true, memory_order_release);
+        for (int i = 2; i < 4; i++) (void)pthread_join(dth[i], NULL);
+
+        CHECK(dwa[0].ok_200 + dwa[1].ok_200 == 16 &&
+              dwa[2].err_409 + dwa[3].err_409 == 0 &&
+              dwa[0].other_err + dwa[1].other_err + dwa[2].other_err + dwa[3].other_err == 0,
+              "1.7e Dekker boundary storm: 16/16 turns OK, 0 HTTP 409, 0 errors");
+
+        char *st_d = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(st_d != NULL &&
+              strstr(st_d, "\"deferred_shrink_pending\":false") != NULL &&
+              q4_engine_is_elastic_shrunk(eng),
+              "1.7f Dekker post-unlock drain guarantees 0 stranded 202 shrinks when idle");
+        free(st_d);
+
+        /* 1e-3: Mid-stream 2-producer (0,0) vs (64MB,4) coalescing + min_base_chunks=0 turn-end latch */
+        char *r_rst2 = http_post_json(port, "/v1/harmony/reclaim", "{}");
+        CHECK(r_rst2 != NULL && strstr(r_rst2, "200 OK") != NULL && !q4_engine_is_elastic_shrunk(eng),
+              "1.8a reclaim before mid-stream coalescing + zero-base latch test");
+        free(r_rst2);
+
+        slow_sse_client_t cli2;
+        memset(&cli2, 0, sizeof(cli2));
+        cli2.port       = port;
+        cli2.max_tokens = 256;
+        atomic_init(&cli2.headers_seen, 0);
+        atomic_init(&cli2.release_drain, 0);
+        pthread_t cth2;
+        CHECK(pthread_create(&cth2, NULL, slow_sse_client_fn, &cli2) == 0,
+              "1.8b spawn SSE stream for 2-producer (0,0) vs (64MB,4) coalescing");
+
+        int w2 = 0;
+        while (atomic_load_explicit(&cli2.headers_seen, memory_order_acquire) == 0 && w2 < 5000) {
+            struct timespec ts = { 0, 1000000L };
+            nanosleep(&ts, NULL);
+            w2++;
+        }
+        CHECK(atomic_load_explicit(&cli2.headers_seen, memory_order_acquire) == 1,
+              "1.8c SSE stream active for coalescing test");
+
+        /* Enqueue full (0,0) shrink then weaker (64MB,4) shrink while stream holds gen_mu */
+        char *sh_full = http_post_json(port, "/v1/harmony/shrink",
+                                       "{\"target_bytes\":0,\"min_base_chunks\":0}");
+        char *sh_part = http_post_json(port, "/v1/harmony/shrink",
+                                       "{\"target_bytes\":67108864,\"min_base_chunks\":4}");
+        CHECK(sh_full != NULL && strstr(sh_full, "409 Conflict") == NULL &&
+              (strstr(sh_full, "202 Accepted") != NULL || strstr(sh_full, "200 OK") != NULL) &&
+              sh_part != NULL && strstr(sh_part, "409 Conflict") == NULL &&
+              (strstr(sh_part, "202 Accepted") != NULL || strstr(sh_part, "200 OK") != NULL),
+              "1.8d concurrent full (0,0) + partial (64MB,4) mid-stream shrinks accepted (0 409)");
+        free(sh_full);
+        free(sh_part);
+
+        atomic_store_explicit(&cli2.release_drain, 1, memory_order_release);
+        (void)pthread_join(cth2, NULL);
+
+        CHECK(cli2.got_http_200 && cli2.got_done && q4_engine_is_elastic_shrunk(eng),
+              "1.8e SSE completed cleanly and zero-base turn-end shrink executed");
+        char *st_c = http_roundtrip(port, "GET /api/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(st_c != NULL && strstr(st_c, "\"deferred_shrink_pending\":false") != NULL,
+              "1.8f zero pending shrinks after coalesced zero-base turn-end drain");
+        free(st_c);
+    }
+
     q4_http_stop(srv);
     (void)pthread_join(srv_th, NULL);
     q4_http_destroy(srv);
     q4_engine_close(eng); /* owns & destroys attached ks */
     (void)unlink(ks_path);
+
+    /* 1f. Pre-SSE context_length_exceeded guard: oversized prompt MUST fail closed
+     *     with 400 Bad Request JSON BEFORE transmitting HTTP 200 OK SSE headers! */
+    {
+        q4_engine_config_t scfg;
+        q4_engine_config_default(&scfg);
+        scfg.cpu_ref_mode = true;
+        scfg.max_context  = 256u;
+        q4_engine_t *seng = q4_engine_open(&scfg);
+        CHECK(seng != NULL && q4_engine_max_context(seng) == 256u,
+              "1.9a open 256-tok max_context CPU-ref engine for context_length_exceeded guard");
+        if (seng) {
+            q4_http_config_t shcfg;
+            memset(&shcfg, 0, sizeof(shcfg));
+            shcfg.host          = "127.0.0.1";
+            shcfg.port          = 0;
+            shcfg.default_think = Q4_THINK_OFF;
+            shcfg.default_spec  = Q4_SPEC_OFF;
+            shcfg.model_name    = "qwen4-ctx-guard";
+            q4_http_server_t *ssrv = q4_http_start(seng, &shcfg);
+            uint16_t sport = ssrv ? q4_http_port(ssrv) : 0u;
+            pthread_t ssth;
+            bool started = (ssrv != NULL && sport != 0u &&
+                            pthread_create(&ssth, NULL, http_srv_thread, ssrv) == 0);
+            if (started) usleep(15000);
+            CHECK(started, "1.9b start HTTP server on 256-tok max_context engine");
+            if (started) {
+                /* Build a >700-token prompt (>256 max_context under byte tokenizer) */
+                char big_msg[2048];
+                size_t p = 0u;
+                p += (size_t)snprintf(big_msg + p, sizeof(big_msg) - p,
+                                      "{\"model\":\"qwen4-ctx-guard\",\"stream\":true,\"max_tokens\":8,"
+                                      "\"messages\":[{\"role\":\"user\",\"content\":\"");
+                for (int i = 0; i < 120 && p + 12u < sizeof(big_msg); i++) {
+                    p += (size_t)snprintf(big_msg + p, sizeof(big_msg) - p, "tok%d ", i);
+                }
+                (void)snprintf(big_msg + p, sizeof(big_msg) - p, "\"}]}");
+
+                char *r_sse = http_post_json(sport, "/v1/chat/completions", big_msg);
+                CHECK(r_sse != NULL &&
+                      strstr(r_sse, "400 Bad Request") != NULL &&
+                      strstr(r_sse, "200 OK") == NULL &&
+                      strstr(r_sse, "text/event-stream") == NULL &&
+                      strstr(r_sse, "\"context_length_exceeded\"") != NULL,
+                      "1.9c oversized SSE prompt returns 400 context_length_exceeded BEFORE HTTP 200 SSE headers");
+                free(r_sse);
+
+                /* Non-streaming oversized prompt also returns 400 context_length_exceeded */
+                char big_ns[2048];
+                size_t q = 0u;
+                q += (size_t)snprintf(big_ns + q, sizeof(big_ns) - q,
+                                      "{\"model\":\"qwen4-ctx-guard\",\"stream\":false,\"max_tokens\":8,"
+                                      "\"messages\":[{\"role\":\"user\",\"content\":\"");
+                for (int i = 0; i < 120 && q + 12u < sizeof(big_ns); i++) {
+                    q += (size_t)snprintf(big_ns + q, sizeof(big_ns) - q, "tok%d ", i);
+                }
+                (void)snprintf(big_ns + q, sizeof(big_ns) - q, "\"}]}");
+                char *r_ns = http_post_json(sport, "/v1/chat/completions", big_ns);
+                CHECK(r_ns != NULL &&
+                      strstr(r_ns, "400 Bad Request") != NULL &&
+                      strstr(r_ns, "\"context_length_exceeded\"") != NULL,
+                      "1.9d oversized non-stream prompt returns 400 context_length_exceeded");
+                free(r_ns);
+
+                /* Valid short prompt with oversized max_tokens clamps cleanly and returns 200 SSE */
+                char *r_ok = http_post_json(
+                    sport, "/v1/chat/completions",
+                    "{\"model\":\"qwen4-ctx-guard\",\"stream\":true,\"max_tokens\":512,"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+                CHECK(r_ok != NULL &&
+                      strstr(r_ok, "200 OK") != NULL &&
+                      strstr(r_ok, "text/event-stream") != NULL &&
+                      strstr(r_ok, "data: [DONE]") != NULL,
+                      "1.9e valid short prompt clamps max_tokens to remaining context and completes 200 SSE");
+                free(r_ok);
+
+                q4_http_stop(ssrv);
+                (void)pthread_join(ssth, NULL);
+            }
+            if (ssrv) q4_http_destroy(ssrv);
+            q4_engine_close(seng);
+        }
+    }
 }
 
 /* =========================================================================
@@ -866,9 +1075,10 @@ static void test_p04_ocr_verify_stamp_cache(void) {
               v1 && !h1 && v2 && !h2,
               "2.1b /tmp pack always runs full SHA-256 (0 stamp cache in forbidden /tmp)");
 
-        /* Explicitly test forbidden HARMONY_OCR_VERIFY_CACHE_DIR values */
+        /* Explicitly test forbidden HARMONY_OCR_VERIFY_CACHE_DIR values (incl. repeated slashes) */
         static const char *const k_bad_env[] = {
-            "/tmp", "/var/tmp", "/data/local/tmp", "/tmp/sub", "../escape"
+            "/tmp", "//tmp", "///tmp/sub", "/var/tmp", "/var//tmp",
+            "/data/local/tmp", "/data///local//tmp", "/tmp/sub", "../escape"
         };
         bool all_rejected = true;
         for (size_t i = 0u; i < sizeof(k_bad_env) / sizeof(k_bad_env[0]); i++) {

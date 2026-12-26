@@ -405,17 +405,25 @@ static void vl_sha256_bytes(const void *data, size_t len, uint8_t out[32]) {
 
 static bool vl_vcache_path_is_forbidden_tmp(const char *path) {
     if (!path || !path[0]) return true;
+    /* Collapse repeated slashes ("//tmp/...", "/var//tmp") before prefix & traversal checks. */
+    char norm[768];
+    size_t j = 0u;
+    for (size_t i = 0u; path[i] != '\0'; i++) {
+        if (path[i] == '/' && j > 0u && norm[j - 1u] == '/') continue;
+        if (j + 1u >= sizeof(norm)) return true;
+        norm[j++] = path[i];
+    }
+    norm[j] = '\0';
     static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
     for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
         const size_t n = strlen(k_bad[i]);
-        if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
+        if (j >= n && memcmp(norm, k_bad[i], n) == 0 && (j == n || norm[n] == '/')) {
             return true;
         }
     }
-    if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
-    const size_t plen = strlen(path);
-    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;
-    if (plen >= 3u && strncmp(path, "../", 3u) == 0) return true;
+    if (strstr(norm, "/../") != NULL || strcmp(norm, "..") == 0) return true;
+    if (j >= 3u && strcmp(norm + j - 3u, "/..") == 0) return true;
+    if (j >= 3u && strncmp(norm, "../", 3u) == 0) return true;
     return false;
 }
 

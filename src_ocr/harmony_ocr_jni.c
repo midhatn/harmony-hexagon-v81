@@ -435,6 +435,12 @@ static jlong jni_open_auto_dispatch(const char *path,
                      vrc, verify_crc32 ? 1 : 0, path);
             return (jlong)0;
         }
+#if defined(__ANDROID__)
+        /* Capture stats BEFORE publishing veng into the handle registry so veng is never
+         * dereferenced after another JNI thread can close it. */
+        q4_vlocr_stats_t vstats;
+        q4_vlocr_get_stats(veng, &vstats);
+#endif
         jlong hid = ocr_slot_register(Q4_VLOCR_CONTAINER_VLOCR, NULL, veng);
         if (hid == 0) {
             OCR_LOGE("Q4VLOCR open failed: JNI handle registry full (%u slots)",
@@ -443,8 +449,6 @@ static jlong jni_open_auto_dispatch(const char *path,
             return (jlong)0;
         }
 #if defined(__ANDROID__)
-        q4_vlocr_stats_t vstats;
-        q4_vlocr_get_stats(veng, &vstats);
         OCR_LOGI("Q4VLOCR opened '%s' in %.2f ms (threads=%u, sha256_verified=%d, verify_crc32=%d)",
                  path, vstats.load_ms, (unsigned int)vopts.num_threads,
                  vstats.sha256_verified ? 1 : 0, verify_crc32 ? 1 : 0);
