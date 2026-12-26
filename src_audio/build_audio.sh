@@ -39,6 +39,9 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_tts_audar.c"
     "${SCRIPT_DIR}/q4_tts_supertonic3.c"
     "${SCRIPT_DIR}/q4_eager_duplex.c"
+)
+
+AV_VIDEO_EXTRA_SRCS=(
     "${SCRIPT_DIR}/q4_av_ced_tiny.c"
     "${SCRIPT_DIR}/q4_av_campp.c"
     "${SCRIPT_DIR}/q4_av_diarize.c"
@@ -48,10 +51,7 @@ CORE_SRCS=(
 AV_VIDEO_SRCS=(
     "${SCRIPT_DIR}/q4_audio_loader.c"
     "${SCRIPT_DIR}/q4_audio_dsp.c"
-    "${SCRIPT_DIR}/q4_av_ced_tiny.c"
-    "${SCRIPT_DIR}/q4_av_campp.c"
-    "${SCRIPT_DIR}/q4_av_diarize.c"
-    "${SCRIPT_DIR}/q4_av_visual_asd.c"
+    "${AV_VIDEO_EXTRA_SRCS[@]}"
 )
 
 COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}")
@@ -120,6 +120,10 @@ case "${MODE}" in
             -o "${BUILD_DIR}/q4-audio-host" -pthread -lm
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_audio_unit.c.o" \
             -o "${BUILD_DIR}/test_audio_unit" -pthread -lm
+        for s in "${AV_VIDEO_EXTRA_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
+        done
         AV_OBJS=()
         for s in "${AV_VIDEO_SRCS[@]}"; do
             AV_OBJS+=("${OBJ_DIR}/$(basename "${s}").o")
@@ -176,6 +180,10 @@ case "${MODE}" in
             "${OBJS[@]}" -lm -ldl -llog -o "${BUILD_DIR}/q4-audio.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-audio.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-audio.tmp.$$" "${BUILD_DIR}/q4-audio"
+        for s in "${AV_VIDEO_EXTRA_SRCS[@]}"; do
+            obj="${OBJ_DIR}/$(basename "${s}").o"
+            "${CC}" "${CFLAGS[@]}" -c "${s}" -o "${obj}"
+        done
         AV_OBJS=()
         for s in "${AV_VIDEO_SRCS[@]}"; do
             AV_OBJS+=("${OBJ_DIR}/$(basename "${s}").o")

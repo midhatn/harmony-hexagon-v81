@@ -117,6 +117,7 @@ int  q4_av_find_longest_shot(const uint8_t *frames_seq,
                              uint32_t width,
                              uint32_t height,
                              uint32_t channels, /* 1 (luma) or 3 (RGB/BGR) */
+                             bool is_bgr,
                              float l1_thr,
                              uint32_t *out_start,
                              uint32_t *out_end,

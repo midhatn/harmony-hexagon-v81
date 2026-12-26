@@ -336,16 +336,28 @@ static void test_shot_cut_guard(void) {
         memset(frames + (size_t)f * (size_t)w * (size_t)h, (f < 8u) ? 30 : 200, (size_t)w * (size_t)h);
     }
     uint32_t s = 0u, e = 0u, cuts = 0u;
-    CHECK(q4_av_find_longest_shot(frames, nf, w, h, 1u, 28.0f, &s, &e, &cuts) == Q4_AUD_OK, "Shot-cut guard OK");
+    CHECK(q4_av_find_longest_shot(frames, nf, w, h, 1u, false, 28.0f, &s, &e, &cuts) == Q4_AUD_OK, "Shot-cut guard OK");
     CHECK(cuts == 1u && s == 8u && e == 25u, "Shot-cut guard isolates longest shot [8, 25) with 1 cut");
 
     /* Smooth sequence (diff=1 per frame) */
     for (uint32_t f = 0u; f < nf; f++) {
         memset(frames + (size_t)f * (size_t)w * (size_t)h, (int)(50u + f), (size_t)w * (size_t)h);
     }
-    CHECK(q4_av_find_longest_shot(frames, nf, w, h, 1u, 28.0f, &s, &e, &cuts) == Q4_AUD_OK, "Smooth shot OK");
+    CHECK(q4_av_find_longest_shot(frames, nf, w, h, 1u, false, 28.0f, &s, &e, &cuts) == Q4_AUD_OK, "Smooth shot OK");
     CHECK(cuts == 0u && s == 0u && e == 25u, "Smooth sequence has 0 cuts and full [0, 25) span");
     free(frames);
+
+    /* [P2-2] Verify is_bgr luma weight dispatch: (255,0,0) vs (0,0,0) has luma 76.2 in RGB vs 29.1 in BGR */
+    uint8_t *c3 = (uint8_t *)calloc(2u * 4u * 4u * 3u, 1u);
+    CHECK(c3 != NULL, "Alloc 3ch RGB/BGR shot-cut frames");
+    if (c3) {
+        for (size_t p = 0u; p < 16u; p++) c3[(16u + p) * 3u + 0u] = 255u;
+        CHECK(q4_av_find_longest_shot(c3, 2u, 4u, 4u, 3u, false, 50.0f, &s, &e, &cuts) == Q4_AUD_OK && cuts == 1u,
+              "RGB (255,0,0) vs black triggers luma cut > 50 (0.299*255=76.2)");
+        CHECK(q4_av_find_longest_shot(c3, 2u, 4u, 4u, 3u, true, 50.0f, &s, &e, &cuts) == Q4_AUD_OK && cuts == 0u,
+              "BGR (255,0,0) vs black stays below 50 (0.114*255=29.1)");
+        free(c3);
+    }
 }
 
 /* =========================================================================
@@ -642,6 +654,23 @@ static void test_synthetic_yunet_lrasd(void) {
             CHECK(bres.n_faces > 0u, "Synthetic YuNet detected >= 1 face");
             CHECK(bres.abstained && bres.active_face_idx == -1, "Fail-closed abstention on silent score -2.5 < 0.0");
             CHECK(fabsf(bres.active_score - (-2.5f)) < 1e-3f, "LR-ASD score matches exact -2.5");
+
+            /* [P1-2] Overflowing / out-of-range burst & detect dimensions fail closed without OOB */
+            uint8_t dummy_px[4] = {0};
+            q4_av_face_det_t dets_ovf[2];
+            uint32_t nd_ovf = 0u;
+            uint32_t sh_s = 0u, sh_e = 0u, n_c = 0u;
+            CHECK(q4_av_find_longest_shot(dummy_px, 536870912u, 268435456u, 134217728u, 1u, false, 28.0f,
+                                          &sh_s, &sh_e, &n_c) == Q4_AUD_ERR_ARG,
+                  "[P1-2] q4_av_find_longest_shot rejects 64-bit wrap dimensions");
+            CHECK(q4_av_attribute_burst(yn, asd, dummy_px, 536870912u, 268435456u, 134217728u, 1u, false,
+                                        pcm, 640u, 1u, &bres) == Q4_AUD_ERR_ARG,
+                  "[P1-2] q4_av_attribute_burst rejects 64-bit wrap dimensions");
+            CHECK(q4_av_attribute_burst(yn, asd, dummy_px, 1u, 9000u, 9000u, 3u, true,
+                                        pcm, 640u, 1u, &bres) == Q4_AUD_ERR_ARG,
+                  "[P1-2] q4_av_attribute_burst rejects dims > 8192");
+            CHECK(q4_av_yunet_detect(yn, dummy_px, 9000u, 180u, true, 0.0f, 0.0f, dets_ovf, 2u, &nd_ovf) == Q4_AUD_ERR_ARG,
+                  "[P1-2] q4_av_yunet_detect rejects dims > 8192");
         }
         free(frames);
         free(pcm);
@@ -653,6 +682,144 @@ static void test_synthetic_yunet_lrasd(void) {
     unlink(asd_path);
 }
 
+/* =========================================================================
+ * Test 7: Round-2 Adversarial Security & Robustness Regressions ([P1-1]..[P1-3])
+ * ========================================================================= */
+
+static void test_round2_adversarial_hardening(void) {
+    printf("[test] 7. Round-2 Adversarial Hardening (Q4AU bounds, overflow, NaN PCM)...\n");
+    char err[128] = {0};
+
+    /* [P1-1a] Malformed SHA-256-valid YuNet with m1.c1.co = 96 (> 64 buffer cap) MUST fail open() */
+    const char *bad_yn_path = "ut_v41_av_yunet_bad_co96.q4aud";
+    {
+        ut_pack_t py;
+        memset(&py, 0, sizeof(py));
+        py.model_kind = Q4_AUD_MODEL_AV_YUNET;
+        py.meta_json  = "{\"schema\":\"harmony_av_yunet_v1\",\"default_width\":64,\"default_height\":64,"
+                        "\"pad_multiple\":32,\"score_threshold\":0.60,\"nms_threshold\":0.30,"
+                        "\"stride0\":8,\"stride1\":16,\"stride2\":32}";
+        bool ok = ut_pack_add_const(&py, "m0.c0.w", 16u, 27u, 0.0f, Q4_AUD_QT_F16) &&
+                  ut_pack_add_const(&py, "m0.c0.b", 16u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                  add_yn_sep(&py, "m0.c2", 16u, 16u, 0.0f) &&
+                  add_yn_sep(&py, "m1.c1", 96u, 16u, 0.0f) && /* INVALID: > 64! */
+                  add_yn_sep(&py, "m1.c2", 32u, 96u, 0.0f) &&
+                  add_yn_sep(&py, "m2.c1", 32u, 32u, 0.0f) &&
+                  add_yn_sep(&py, "m2.c2", 64u, 32u, 0.0f) &&
+                  add_yn_sep(&py, "m3.c1", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "m3.c2", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "m4.c1", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "m4.c2", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "m5.c1", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "m5.c2", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "n2", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "n1", 64u, 64u, 0.0f) &&
+                  add_yn_sep(&py, "n0", 64u, 64u, 0.0f);
+        for (int s = 0; s < 3 && ok; s++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "cls.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, 0.0f);
+            snprintf(nm, sizeof(nm), "obj.%d", s);  ok = ok && add_yn_sep(&py, nm, 1u, 64u, 0.0f);
+            snprintf(nm, sizeof(nm), "bbox.%d", s); ok = ok && add_yn_sep(&py, nm, 4u, 64u, 0.0f);
+            snprintf(nm, sizeof(nm), "kps.%d", s);  ok = ok && add_yn_sep(&py, nm, 10u, 64u, 0.0f);
+        }
+        CHECK(ok && ut_pack_write(&py, bad_yn_path), "[P1-1] Write malformed YuNet (m1.c1.co=96)");
+        ut_pack_free(&py);
+        q4_av_yunet_ctx_t *yn_bad = NULL;
+        CHECK(q4_av_yunet_open(bad_yn_path, true, 1, &yn_bad, err, sizeof(err)) == Q4_AUD_ERR_FORMAT && yn_bad == NULL,
+              "[P1-1] q4_av_yunet_open rejects m1.c1.co=96 (> 64)");
+        unlink(bad_yn_path);
+    }
+
+    /* [P1-1b] Malformed SHA-256-valid LR-ASD with fc.w dims=[2,32] (> 2*ghid=8) MUST fail open() */
+    const char *bad_asd_path = "ut_v41_av_lrasd_bad_fc.q4aud";
+    {
+        ut_pack_t pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.model_kind  = Q4_AUD_MODEL_AV_LRASD;
+        pa.sample_rate = 16000u;
+        pa.n_mel_bins  = 26u;
+        pa.n_fft       = 512u;
+        pa.hop_length  = 160u;
+        pa.meta_json   = "{\"schema\":\"harmony_av_lrasd_v1\",\"fps\":25,\"mfcc_numcep\":13,"
+                         "\"mfcc_nfilt\":26,\"mfcc_winlen\":400,\"mfcc_hop\":160,\"mfcc_nfft\":512,"
+                         "\"mfcc_preemph\":0.97,\"visual_size\":112,\"visual_mean\":0.4161,"
+                         "\"visual_std\":0.1688,\"crop_scale\":0.40,\"gru_hidden\":4,"
+                         "\"margin_threshold\":0.35,\"active_threshold\":0.0}";
+        bool ok = ut_pack_add_const(&pa, "mfcc.fb", 26u, 257u, 0.01f, Q4_AUD_QT_F32) &&
+                  ut_pack_add_const(&pa, "mfcc.dct", 13u, 26u, 0.1f, Q4_AUD_QT_F32) &&
+                  ut_pack_add_const(&pa, "mfcc.lifter", 13u, 0u, 1.0f, Q4_AUD_QT_F32);
+        const uint32_t ci_b[3] = { 1u, 4u, 8u };
+        const uint32_t cm_b[3] = { 2u, 4u, 8u };
+        const uint32_t co_b[3] = { 4u, 8u, 8u };
+        for (int b = 0; b < 3 && ok; b++) {
+            char nm[32];
+            snprintf(nm, sizeof(nm), "ae.b%d.m1.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, cm_b[b], ci_b[b] * 5u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ae.b%d.m1.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, cm_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ae.b%d.m2.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], cm_b[b] * 3u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ae.b%d.m2.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ae.b%d.t1.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], co_b[b] * 5u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ae.b%d.t1.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ae.b%d.t2.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], co_b[b] * 3u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ae.b%d.t2.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ve.b%d.s1.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, cm_b[b], ci_b[b] * 25u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ve.b%d.s1.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, cm_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ve.b%d.s2.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], cm_b[b] * 9u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ve.b%d.s2.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ve.b%d.t1.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], co_b[b] * 5u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ve.b%d.t1.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+            snprintf(nm, sizeof(nm), "ve.b%d.t2.w", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], co_b[b] * 3u, 0.01f, Q4_AUD_QT_F16);
+            snprintf(nm, sizeof(nm), "ve.b%d.t2.b", b + 1); ok = ok && ut_pack_add_const(&pa, nm, co_b[b], 0u, 0.0f, Q4_AUD_QT_F32);
+        }
+        ok = ok && ut_pack_add_const(&pa, "fus.w", 16u, 16u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "fus.b", 16u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "det.fw.wih", 12u, 16u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "det.fw.whh", 12u, 4u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "det.fw.bih", 12u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "det.fw.bhh", 12u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "det.bw.wih", 12u, 16u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "det.bw.whh", 12u, 4u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "det.bw.bih", 12u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "det.bw.bhh", 12u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "det.att.w", 8u, 8u, 0.01f, Q4_AUD_QT_Q8_0_G32) &&
+                   ut_pack_add_const(&pa, "det.att.b", 8u, 0u, 0.0f, Q4_AUD_QT_F32) &&
+                   ut_pack_add_const(&pa, "fc.w", 2u, 32u, 0.0f, Q4_AUD_QT_F32) && /* INVALID: 32 != 2*4 */
+                   ut_pack_add_const(&pa, "fc.b", 2u, 0u, 0.0f, Q4_AUD_QT_F32);
+        CHECK(ok && ut_pack_write(&pa, bad_asd_path), "[P1-1] Write malformed LR-ASD (fc.w=32)");
+        ut_pack_free(&pa);
+        q4_av_lrasd_ctx_t *asd_bad = NULL;
+        CHECK(q4_av_lrasd_open(bad_asd_path, true, 1, &asd_bad, err, sizeof(err)) == Q4_AUD_ERR_FORMAT && asd_bad == NULL,
+              "[P1-1] q4_av_lrasd_open rejects fc.w dim mismatch (32 != 2*ghid)");
+        unlink(bad_asd_path);
+    }
+
+    /* [P1-3] Non-finite (all-NaN and mixed NaN/Inf) PCM produces strictly finite prosody (0 qsort UB) */
+    {
+        const uint32_t sr = 16000u;
+        const size_t n = (size_t)sr * 3u;
+        float *nan_pcm = (float *)malloc(n * sizeof(float));
+        CHECK(nan_pcm != NULL, "[P1-3] Alloc NaN/Inf PCM buffer");
+        if (nan_pcm) {
+            for (size_t i = 0u; i < n; i++) {
+                if ((i % 3u) == 0u) nan_pcm[i] = NAN;
+                else if ((i % 3u) == 1u) nan_pcm[i] = INFINITY;
+                else nan_pcm[i] = -INFINITY;
+            }
+            q4_av_turn_t t[2];
+            memset(t, 0, sizeof(t));
+            t[0].start_ms = 0u;    t[0].end_ms = 1500u; t[0].speaker_id = 1u;
+            t[1].start_ms = 1500u; t[1].end_ms = 3000u; t[1].speaker_id = 2u;
+            float nf_db = NAN;
+            CHECK(q4_av_compute_prosody(nan_pcm, n, sr, NULL, t, 2u, &nf_db) == Q4_AUD_OK,
+                  "[P1-3] q4_av_compute_prosody handles all-NaN/Inf PCM without UB");
+            CHECK(isfinite(nf_db) && isfinite(t[0].prosody.rms_db) && isfinite(t[0].prosody.snr_db) &&
+                  isfinite(t[0].prosody.z_score) && isfinite(t[0].prosody.pitch_hz) &&
+                  isfinite(t[1].prosody.rms_db) && isfinite(t[1].prosody.snr_db),
+                  "[P1-3] All prosody metrics strictly finite on NaN/Inf PCM");
+            free(nan_pcm);
+        }
+    }
+}
+
 int main(void) {
     printf("=== Harmony v4.1 Pure-C11 Audio-Visual Video Pack Unit Suite ===\n");
     test_spectral_clustering();
@@ -661,6 +828,7 @@ int main(void) {
     test_synthetic_ced();
     test_synthetic_campp();
     test_synthetic_yunet_lrasd();
+    test_round2_adversarial_hardening();
     q4_aud_scratch_release();
     printf("=== Summary: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

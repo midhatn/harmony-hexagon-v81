@@ -24,12 +24,26 @@
 #include "q4_av_visual_asd.h"
 
 #include <jni.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define AV_JNI_MAX_DIM    8192
+#define AV_JNI_MAX_FRAMES 60000
+
+static inline float av_jni_json_f32(float v) {
+    return isfinite(v) ? v : 0.0f;
+}
+
+static bool av_jni_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
 
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
@@ -318,13 +332,13 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     memset(&sb, 0, sizeof(sb));
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "{\"n_speakers\":%u,\"noise_floor_db\":%.2f,\"turns\":[",
-             dres.n_speakers, dres.noise_floor_db);
+             dres.n_speakers, av_jni_json_f32(dres.noise_floor_db));
     sbuf_append(&sb, tmp);
     for (uint32_t i = 0u; i < dres.n_turns; i++) {
         const q4_av_turn_t *t = &dres.turns[i];
         snprintf(tmp, sizeof(tmp),
                  "%s{\"start_ms\":%u,\"end_ms\":%u,\"speaker_id\":%u,\"snr_db\":%.2f,\"delivery\":",
-                 i ? "," : "", t->start_ms, t->end_ms, t->speaker_id, t->prosody.snr_db);
+                 i ? "," : "", t->start_ms, t->end_ms, t->speaker_id, av_jni_json_f32(t->prosody.snr_db));
         sbuf_append(&sb, tmp);
         sbuf_append_json_str(&sb, t->prosody.delivery);
         sbuf_append(&sb, ",\"events\":");
@@ -334,7 +348,8 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     sbuf_append(&sb, "],\"events\":[");
     for (uint32_t i = 0u; i < dres.n_events; i++) {
         snprintf(tmp, sizeof(tmp), "%s{\"start_ms\":%u,\"end_ms\":%u,\"score\":%.4f,\"label\":",
-                 i ? "," : "", dres.events[i].start_ms, dres.events[i].end_ms, dres.events[i].score);
+                 i ? "," : "", dres.events[i].start_ms, dres.events[i].end_ms,
+                 av_jni_json_f32(dres.events[i].score));
         sbuf_append(&sb, tmp);
         sbuf_append_json_str(&sb, dres.events[i].label);
         sbuf_append(&sb, "}");
@@ -355,15 +370,21 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
     (void)cls;
     av_jni_engine_t *eng = av_jni_acquire(handle);
     if (!eng || !eng->yunet || !eng->lrasd || !framesBytes || !pcm16 ||
-        nFrames <= 0 || width <= 0 || height <= 0 || (channels != 1 && channels != 3) || sampleRate <= 0) {
+        nFrames <= 0 || nFrames > AV_JNI_MAX_FRAMES ||
+        width <= 0 || width > AV_JNI_MAX_DIM ||
+        height <= 0 || height > AV_JNI_MAX_DIM ||
+        (channels != 1 && channels != 3) || sampleRate <= 0 || sampleRate > 192000) {
         if (eng) av_jni_release(handle);
         return (*env)->NewStringUTF(env, "{\"error\":\"invalid_args\"}");
     }
 
     const jsize f_len = (*env)->GetArrayLength(env, framesBytes);
     const jsize a_len = (*env)->GetArrayLength(env, pcm16);
-    const size_t need = (size_t)nFrames * (size_t)width * (size_t)height * (size_t)channels;
-    if (f_len <= 0 || a_len <= 0 || (size_t)f_len < need) {
+    size_t t1 = 0u, t2 = 0u, need = 0u;
+    if (!av_jni_mul_size_ok((size_t)nFrames, (size_t)width, &t1) ||
+        !av_jni_mul_size_ok(t1, (size_t)height, &t2) ||
+        !av_jni_mul_size_ok(t2, (size_t)channels, &need) ||
+        f_len <= 0 || a_len <= 0 || (size_t)f_len < need) {
         av_jni_release(handle);
         return (*env)->NewStringUTF(env, "{\"error\":\"short_buffer\"}");
     }
@@ -423,7 +444,8 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
              "{\"speaker_id\":%u,\"n_faces\":%u,\"n_shot_cuts\":%u,\"active_face_idx\":%d,"
              "\"active_score\":%.4f,\"margin\":%.4f,\"abstained\":%s,\"position\":\"%s\",\"x_pct\":%d}",
              bres.speaker_id, bres.n_faces, bres.n_shot_cuts, bres.active_face_idx,
-             bres.active_score, bres.margin, bres.abstained ? "true" : "false",
+             av_jni_json_f32(bres.active_score), av_jni_json_f32(bres.margin),
+             bres.abstained ? "true" : "false",
              bres.position, bres.x_pct);
     return (*env)->NewStringUTF(env, out);
 }

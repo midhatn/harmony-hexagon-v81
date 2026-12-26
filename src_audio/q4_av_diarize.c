@@ -361,9 +361,22 @@ int q4_av_spectral_cluster(const float *embeddings,
  * 3. SNR-Gated Pure-C11 Prosody (SNR >= 12 dB, |z| >= 1.5 sigma)
  * ========================================================================= */
 
+static inline double sanitize_pcm_sample(float x) {
+    return isfinite(x) ? (double)x : 0.0;
+}
+
+static inline float finite_f32_or(float x, float fallback) {
+    return isfinite(x) ? x : fallback;
+}
+
 static int cmp_float_asc(const void *a, const void *b) {
     const float fa = *(const float *)a;
     const float fb = *(const float *)b;
+    const bool na = isnan(fa);
+    const bool nb = isnan(fb);
+    if (na && nb) return 0;
+    if (na) return -1;
+    if (nb) return 1;
     return (fa < fb) ? -1 : ((fa > fb) ? 1 : 0);
 }
 
@@ -377,7 +390,10 @@ static float estimate_turn_pitch_hz(const float *pcm, size_t n, uint32_t sr) {
     if (lag_max >= win) return 0.0f;
 
     double e0 = 0.0;
-    for (size_t i = 0u; i < win; i++) e0 += (double)x[i] * (double)x[i];
+    for (size_t i = 0u; i < win; i++) {
+        const double v = sanitize_pcm_sample(x[i]);
+        e0 += v * v;
+    }
     if (e0 < 1e-9) return 0.0f;
 
     double best_r = 0.0;
@@ -386,8 +402,8 @@ static float estimate_turn_pitch_hz(const float *pcm, size_t n, uint32_t sr) {
         double num = 0.0, d1 = 0.0, d2 = 0.0;
         const size_t lim = win - lag;
         for (size_t i = 0u; i < lim; i++) {
-            const double a = (double)x[i];
-            const double b = (double)x[i + lag];
+            const double a = sanitize_pcm_sample(x[i]);
+            const double b = sanitize_pcm_sample(x[i + lag]);
             num += a * b;
             d1  += a * a;
             d2  += b * b;
@@ -425,14 +441,17 @@ int q4_av_compute_prosody(const float *pcm_16k,
         size_t s1 = s0 + f_samp;
         if (s1 > n_samples) s1 = n_samples;
         double ss = 0.0;
-        for (size_t k = s0; k < s1; k++) ss += (double)pcm_16k[k] * (double)pcm_16k[k];
+        for (size_t k = s0; k < s1; k++) {
+            const double v = sanitize_pcm_sample(pcm_16k[k]);
+            ss += v * v;
+        }
         const double rms = sqrt(ss / (double)((s1 > s0) ? (s1 - s0) : 1u));
-        fr_db[i] = (float)(20.0 * log10(rms + 1e-7));
+        fr_db[i] = finite_f32_or((float)(20.0 * log10(rms + 1e-7)), -70.0f);
     }
     qsort(fr_db, n_fr, sizeof(float), cmp_float_asc);
     /* Global 10th-percentile clip noise floor (clamped at -70 dBFS to avoid digital-zero artifacts) */
     const size_t p10_idx = (n_fr > 10u) ? (n_fr / 10u) : 0u;
-    float clip_noise_db = fr_db[p10_idx];
+    float clip_noise_db = finite_f32_or(fr_db[p10_idx], -70.0f);
     if (clip_noise_db < -70.0f) clip_noise_db = -70.0f;
     free(fr_db);
     if (out_noise_floor_db) *out_noise_floor_db = clip_noise_db;
@@ -458,12 +477,15 @@ int q4_av_compute_prosody(const float *pcm_16k,
             size_t b = a + f_samp;
             if (b > s1) b = s1;
             double ss = 0.0;
-            for (size_t k = a; k < b; k++) ss += (double)pcm_16k[k] * (double)pcm_16k[k];
-            in_db[i] = (float)(20.0 * log10(sqrt(ss / (double)((b > a) ? (b - a) : 1u)) + 1e-7));
+            for (size_t k = a; k < b; k++) {
+                const double v = sanitize_pcm_sample(pcm_16k[k]);
+                ss += v * v;
+            }
+            in_db[i] = finite_f32_or((float)(20.0 * log10(sqrt(ss / (double)((b > a) ? (b - a) : 1u)) + 1e-7)), -70.0f);
         }
         qsort(in_db, in_fr, sizeof(float), cmp_float_asc);
-        const float active_p85 = in_db[(in_fr * 85u) / 100u];
-        float local_p05        = in_db[(in_fr * 5u) / 100u];
+        const float active_p85 = finite_f32_or(in_db[(in_fr * 85u) / 100u], -70.0f);
+        float local_p05        = finite_f32_or(in_db[(in_fr * 5u) / 100u], -70.0f);
         if (local_p05 < -70.0f) local_p05 = -70.0f;
         /* Active speech RMS: average of speech-bearing frames within 12 dB of p85 */
         double act_lin = 0.0;
@@ -474,11 +496,13 @@ int q4_av_compute_prosody(const float *pcm_16k,
                 act_cnt++;
             }
         }
-        const float turn_rms_db = (act_cnt > 0u) ? (float)(10.0 * log10(act_lin / (double)act_cnt)) : active_p85;
+        const float turn_rms_db = finite_f32_or(
+            (act_cnt > 0u) ? (float)(10.0 * log10(act_lin / (double)act_cnt)) : active_p85,
+            active_p85);
         free(in_db);
 
         const float eff_noise_db = (local_p05 > clip_noise_db) ? local_p05 : clip_noise_db;
-        const float snr_db       = active_p85 - eff_noise_db;
+        const float snr_db       = finite_f32_or(active_p85 - eff_noise_db, 0.0f);
 
         turns[ti].prosody.rms_db   = turn_rms_db;
         turns[ti].prosody.snr_db   = snr_db;
@@ -586,8 +610,11 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
         size_t b = a + vad_fsamp;
         if (b > n_samples) b = n_samples;
         double ss = 0.0;
-        for (size_t k = a; k < b; k++) ss += (double)pcm_16k[k] * (double)pcm_16k[k];
-        const float db = (float)(20.0 * log10(sqrt(ss / (double)((b > a) ? (b - a) : 1u)) + 1e-7));
+        for (size_t k = a; k < b; k++) {
+            const double v = sanitize_pcm_sample(pcm_16k[k]);
+            ss += v * v;
+        }
+        const float db = finite_f32_or((float)(20.0 * log10(sqrt(ss / (double)((b > a) ? (b - a) : 1u)) + 1e-7)), -70.0f);
         vfr_db[i]  = db;
         vfr_srt[i] = db;
     }

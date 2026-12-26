@@ -33,6 +33,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define AV_CLI_MAX_DIM    8192u
+#define AV_CLI_MAX_FRAMES 60000u
+
+static inline float av_cli_json_f32(float v) {
+    return isfinite(v) ? v : 0.0f;
+}
+
+static bool av_cli_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -320,13 +333,20 @@ int main(int argc, char **argv) {
         if (!yunet_path || !frame_arg) { fprintf(stderr, "--probe-yunet requires --yunet and --frame\n"); return 2; }
         uint32_t fw = 0u, fh = 0u, fc = 0u;
         const char *fpath = NULL;
-        if (!parse_wxhxc_path(frame_arg, &fw, &fh, &fc, &fpath) || fc != 3u) {
+        if (!parse_wxhxc_path(frame_arg, &fw, &fh, &fc, &fpath) ||
+            fc != 3u || fw == 0u || fw > AV_CLI_MAX_DIM || fh == 0u || fh > AV_CLI_MAX_DIM) {
             fprintf(stderr, "Invalid --frame spec (need WxHx3:path)\n");
+            return 2;
+        }
+        size_t fwh = 0u, need_f = 0u;
+        if (!av_cli_mul_size_ok((size_t)fw, (size_t)fh, &fwh) ||
+            !av_cli_mul_size_ok(fwh, 3u, &need_f)) {
+            fprintf(stderr, "Frame dimensions overflow\n");
             return 2;
         }
         size_t fsz = 0u;
         uint8_t *raw = read_whole_file(fpath, &fsz);
-        if (!raw || fsz < (size_t)fw * (size_t)fh * 3u) {
+        if (!raw || fsz < need_f) {
             free(raw);
             fprintf(stderr, "Failed reading frame %s\n", fpath);
             return 1;
@@ -364,9 +384,15 @@ int main(int argc, char **argv) {
         const char *colon = strchr(crops_arg, ':');
         if (!colon || colon[1] == '\0') { fprintf(stderr, "Invalid --crops spec\n"); return 2; }
         uint32_t nf = (uint32_t)strtoul(crops_arg, NULL, 10);
+        size_t need_c = 0u;
+        if (nf == 0u || nf > AV_CLI_MAX_FRAMES ||
+            !av_cli_mul_size_ok((size_t)nf, 112u * 112u, &need_c)) {
+            fprintf(stderr, "Invalid --crops frame count\n");
+            return 2;
+        }
         size_t csz = 0u;
         uint8_t *crops = read_whole_file(colon + 1, &csz);
-        if (!crops || nf == 0u || csz < (size_t)nf * 112u * 112u) {
+        if (!crops || csz < need_c) {
             free(crops);
             fprintf(stderr, "Failed reading crops\n");
             return 1;
@@ -459,11 +485,20 @@ int main(int argc, char **argv) {
 
         /* Explicit bursts */
         for (uint32_t bi = 0u; bi < n_burst_specs && n_burst_res < 16u; bi++) {
+            size_t bwh = 0u, fbytes = 0u;
+            if (bursts[bi].w == 0u || bursts[bi].w > AV_CLI_MAX_DIM ||
+                bursts[bi].h == 0u || bursts[bi].h > AV_CLI_MAX_DIM ||
+                (bursts[bi].ch != 1u && bursts[bi].ch != 3u) ||
+                !av_cli_mul_size_ok((size_t)bursts[bi].w, (size_t)bursts[bi].h, &bwh) ||
+                !av_cli_mul_size_ok(bwh, (size_t)bursts[bi].ch, &fbytes) || fbytes == 0u) {
+                continue;
+            }
             size_t bsz = 0u;
             uint8_t *raw = read_whole_file(bursts[bi].path, &bsz);
-            const size_t fbytes = (size_t)bursts[bi].w * (size_t)bursts[bi].h * (size_t)bursts[bi].ch;
-            if (!raw || fbytes == 0u || bsz < fbytes) { free(raw); continue; }
-            const uint32_t nf = (uint32_t)(bsz / fbytes);
+            if (!raw || bsz < fbytes) { free(raw); continue; }
+            size_t nf_sz = bsz / fbytes;
+            if (nf_sz > (size_t)AV_CLI_MAX_FRAMES) nf_sz = (size_t)AV_CLI_MAX_FRAMES;
+            const uint32_t nf = (uint32_t)nf_sz;
             size_t a0 = ((size_t)bursts[bi].t_ms * 16000u) / 1000u;
             size_t a1 = a0 + (size_t)nf * 640u;
             if (a0 >= n_pcm) a0 = 0u;
@@ -479,11 +514,17 @@ int main(int argc, char **argv) {
         if (video_raw_arg && n_burst_specs == 0u) {
             uint32_t vw = 0u, vh = 0u, vc = 0u;
             const char *vpath = NULL;
-            if (parse_wxhxc_path(video_raw_arg, &vw, &vh, &vc, &vpath)) {
+            size_t vwh = 0u, fbytes = 0u;
+            if (parse_wxhxc_path(video_raw_arg, &vw, &vh, &vc, &vpath) &&
+                vw > 0u && vw <= AV_CLI_MAX_DIM && vh > 0u && vh <= AV_CLI_MAX_DIM &&
+                (vc == 1u || vc == 3u) &&
+                av_cli_mul_size_ok((size_t)vw, (size_t)vh, &vwh) &&
+                av_cli_mul_size_ok(vwh, (size_t)vc, &fbytes) && fbytes > 0u) {
                 size_t vsz = 0u;
                 uint8_t *vraw = read_whole_file(vpath, &vsz);
-                const size_t fbytes = (size_t)vw * (size_t)vh * (size_t)vc;
-                const uint32_t total_f = (vraw && fbytes > 0u) ? (uint32_t)(vsz / fbytes) : 0u;
+                size_t tf_sz = vraw ? (vsz / fbytes) : 0u;
+                if (tf_sz > (size_t)AV_CLI_MAX_FRAMES) tf_sz = (size_t)AV_CLI_MAX_FRAMES;
+                const uint32_t total_f = (uint32_t)tf_sz;
                 if (vraw && total_f >= 25u) {
                     /* Pick the longest clean turn for each discovered speaker (up to 4 speakers) */
                     for (uint32_t spk = 1u; spk <= dres.n_speakers && n_burst_res < 16u; spk++) {
@@ -532,7 +573,7 @@ int main(int argc, char **argv) {
     fprintf(jfp, "{\n");
     fprintf(jfp, "  \"duration_ms\": %llu,\n", (unsigned long long)((n_pcm * 1000ULL) / 16000ULL));
     fprintf(jfp, "  \"n_speakers\": %u,\n", dres.n_speakers);
-    fprintf(jfp, "  \"noise_floor_db\": %.2f,\n", dres.noise_floor_db);
+    fprintf(jfp, "  \"noise_floor_db\": %.2f,\n", av_cli_json_f32(dres.noise_floor_db));
     fprintf(jfp, "  \"turns\": [\n");
     for (uint32_t i = 0u; i < dres.n_turns; i++) {
         const q4_av_turn_t *t = &dres.turns[i];
@@ -549,15 +590,16 @@ int main(int argc, char **argv) {
         }
         if (t->prosody.delivery[0] && lp < sizeof(line)) {
             lp += (size_t)snprintf(line + lp, sizeof(line) - lp, " | prosody: %s (%.1f dB)",
-                                   t->prosody.delivery, t->prosody.snr_db);
+                                   t->prosody.delivery, av_cli_json_f32(t->prosody.snr_db));
         }
         if (lp < sizeof(line)) snprintf(line + lp, sizeof(line) - lp, "]");
 
         fprintf(jfp, "    {\"start_ms\":%u,\"end_ms\":%u,\"speaker_id\":%u,\"speech_prob\":%.4f,"
                      "\"rms_db\":%.2f,\"snr_db\":%.2f,\"z_score\":%.2f,\"snr_suppressed\":%s,"
                      "\"delivery\":",
-                t->start_ms, t->end_ms, t->speaker_id, t->speech_prob,
-                t->prosody.rms_db, t->prosody.snr_db, t->prosody.z_score,
+                t->start_ms, t->end_ms, t->speaker_id, av_cli_json_f32(t->speech_prob),
+                av_cli_json_f32(t->prosody.rms_db), av_cli_json_f32(t->prosody.snr_db),
+                av_cli_json_f32(t->prosody.z_score),
                 t->prosody.snr_suppressed ? "true" : "false");
         json_escape_print(jfp, t->prosody.delivery);
         fprintf(jfp, ",\"events\":");
@@ -565,7 +607,7 @@ int main(int argc, char **argv) {
         fprintf(jfp, ",\"visual_pos\":");
         json_escape_print(jfp, t->visual_pos);
         fprintf(jfp, ",\"visual_x_pct\":%d,\"visual_margin\":%.3f,\"formatted\":",
-                t->visual_x_pct, t->visual_margin);
+                t->visual_x_pct, av_cli_json_f32(t->visual_margin));
         json_escape_print(jfp, line);
         fprintf(jfp, "}%s\n", (i + 1u < dres.n_turns) ? "," : "");
     }
@@ -573,7 +615,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0u; i < dres.n_windows; i++) {
         fprintf(jfp, "    {\"start_ms\":%u,\"end_ms\":%u,\"speaker_id\":%u,\"speech_prob\":%.4f}%s\n",
                 dres.windows[i].start_ms, dres.windows[i].end_ms,
-                dres.windows[i].speaker_id, dres.windows[i].speech_prob,
+                dres.windows[i].speaker_id, av_cli_json_f32(dres.windows[i].speech_prob),
                 (i + 1u < dres.n_windows) ? "," : "");
     }
     fprintf(jfp, "  ],\n  \"events\": [\n");
@@ -583,7 +625,7 @@ int main(int argc, char **argv) {
                 ev->start_ms, ev->end_ms, ev->class_id);
         json_escape_print(jfp, ev->label);
         fprintf(jfp, ",\"score\":%.4f,\"is_alert\":%s}%s\n",
-                ev->score, ev->is_alert ? "true" : "false",
+                av_cli_json_f32(ev->score), ev->is_alert ? "true" : "false",
                 (i + 1u < dres.n_events) ? "," : "");
     }
     fprintf(jfp, "  ],\n  \"bursts\": [\n");
@@ -595,16 +637,18 @@ int main(int argc, char **argv) {
                      "\"position\":",
                 b->speaker_id, b->shot_start_frame, b->shot_end_frame,
                 b->n_shot_cuts, b->n_faces, b->active_face_idx,
-                b->active_score, b->margin, b->abstained ? "true" : "false");
+                av_cli_json_f32(b->active_score), av_cli_json_f32(b->margin),
+                b->abstained ? "true" : "false");
         json_escape_print(jfp, b->position);
         fprintf(jfp, ",\"x_pct\":%d,\"faces\":[", b->x_pct);
         for (uint32_t fi = 0u; fi < b->n_faces; fi++) {
             fprintf(jfp, "%s{\"x_pct\":%d,\"position\":", fi ? "," : "", b->faces[fi].x_pct);
             json_escape_print(jfp, b->faces[fi].position);
             fprintf(jfp, ",\"asd_score\":%.4f,\"bbox\":[%.2f,%.2f,%.2f,%.2f],\"det_score\":%.4f}",
-                    b->faces[fi].asd_score,
-                    b->faces[fi].det.x, b->faces[fi].det.y, b->faces[fi].det.w, b->faces[fi].det.h,
-                    b->faces[fi].det.score);
+                    av_cli_json_f32(b->faces[fi].asd_score),
+                    av_cli_json_f32(b->faces[fi].det.x), av_cli_json_f32(b->faces[fi].det.y),
+                    av_cli_json_f32(b->faces[fi].det.w), av_cli_json_f32(b->faces[fi].det.h),
+                    av_cli_json_f32(b->faces[fi].det.score));
         }
         fprintf(jfp, "]}%s\n", (i + 1u < n_burst_res) ? "," : "");
     }

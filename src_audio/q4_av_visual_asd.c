@@ -27,6 +27,18 @@ static void vasd_set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0u) snprintf(buf, cap, "%s", msg ? msg : "visual_asd error");
 }
 
+#define AV_MAX_FRAME_DIM    8192u
+#define AV_MAX_BURST_FRAMES 60000u
+#define YUNET_MAX_CH        64u
+#define LRASD_MAX_CH        512u
+#define LRASD_MAX_GRU_HID   1024u
+
+static bool av_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 typedef struct av_conv_w_s {
     const q4_audio_tensor_entry_t *w;
     float                         *b;
@@ -211,15 +223,18 @@ int q4_av_yunet_open(const char *q4aud_path,
     (void)q4_aud_meta_get_u32(mj, "stride0", &ctx->strides[0]);
     (void)q4_aud_meta_get_u32(mj, "stride1", &ctx->strides[1]);
     (void)q4_aud_meta_get_u32(mj, "stride2", &ctx->strides[2]);
-    if (ctx->pad_mult == 0u || ctx->default_w == 0u || ctx->default_h == 0u) {
+    if (ctx->pad_mult < 32u || ctx->pad_mult > 256u || (ctx->pad_mult % 32u) != 0u ||
+        ctx->default_w == 0u || ctx->default_w > 4096u ||
+        ctx->default_h == 0u || ctx->default_h > 4096u ||
+        ctx->strides[0] == 0u || ctx->strides[1] == 0u || ctx->strides[2] == 0u) {
         vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: invalid metadata dimensions");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
 
     const q4_audio_tensor_entry_t *c0w = q4_aud_find_tensor(f, "m0.c0.w");
-    if (!c0w || c0w->n_dims != 2u || c0w->dims[1] != 27u) {
-        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: missing stem m0.c0.w");
+    if (!c0w || c0w->n_dims != 2u || c0w->dims[0] == 0u || c0w->dims[0] > YUNET_MAX_CH || c0w->dims[1] != 27u) {
+        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: missing or invalid stem m0.c0.w");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -250,6 +265,40 @@ int q4_av_yunet_open(const char *q4aud_path,
     }
     if (!ok) {
         vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: missing conv tensors");
+        q4_av_yunet_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
+
+    /* Validate all intermediate channel capacities (<= 64) and exact FPN/head chaining */
+    bool shape_ok = (ctx->m0_c2.pw.k_in == ctx->m0_c0_co) &&
+                    (ctx->m0_c2.c > 0u && ctx->m0_c2.c <= YUNET_MAX_CH);
+    uint32_t prev_c = ctx->m0_c2.c;
+    for (int i = 0; shape_ok && i < 5; i++) {
+        shape_ok = (ctx->m[i][0].pw.k_in == prev_c) &&
+                   (ctx->m[i][0].c > 0u && ctx->m[i][0].c <= YUNET_MAX_CH) &&
+                   (ctx->m[i][1].pw.k_in == ctx->m[i][0].c) &&
+                   (ctx->m[i][1].c > 0u && ctx->m[i][1].c <= YUNET_MAX_CH);
+        prev_c = ctx->m[i][1].c;
+    }
+    if (shape_ok) {
+        shape_ok = (ctx->n[2].pw.k_in == ctx->m[4][1].c) &&
+                   (ctx->n[2].c > 0u && ctx->n[2].c <= YUNET_MAX_CH) &&
+                   (ctx->m[3][1].c == ctx->n[2].c) &&
+                   (ctx->n[1].pw.k_in == ctx->n[2].c) &&
+                   (ctx->n[1].c > 0u && ctx->n[1].c <= YUNET_MAX_CH) &&
+                   (ctx->m[2][1].c == ctx->n[1].c) &&
+                   (ctx->n[0].pw.k_in == ctx->n[1].c) &&
+                   (ctx->n[0].c > 0u && ctx->n[0].c <= YUNET_MAX_CH);
+    }
+    for (int s = 0; shape_ok && s < 3; s++) {
+        const uint32_t nc = ctx->n[s].c;
+        shape_ok = (ctx->cls[s].pw.k_in == nc && ctx->cls[s].c == 1u) &&
+                   (ctx->obj[s].pw.k_in == nc && ctx->obj[s].c == 1u) &&
+                   (ctx->bbox[s].pw.k_in == nc && ctx->bbox[s].c == 4u) &&
+                   (ctx->kps[s].pw.k_in == nc && ctx->kps[s].c == 10u);
+    }
+    if (!shape_ok) {
+        vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: inconsistent tensor channel topology");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
     }
@@ -407,7 +456,8 @@ int q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                        uint32_t max_dets,
                        uint32_t *out_n_dets) {
     if (out_n_dets) *out_n_dets = 0u;
-    if (!ctx || !img_hwc3 || width == 0u || height == 0u || !out_dets || max_dets == 0u || !out_n_dets) {
+    if (!ctx || !img_hwc3 || width == 0u || width > AV_MAX_FRAME_DIM ||
+        height == 0u || height > AV_MAX_FRAME_DIM || !out_dets || max_dets == 0u || !out_n_dets) {
         return Q4_AUD_ERR_ARG;
     }
 
@@ -781,9 +831,14 @@ int q4_av_lrasd_open(const char *q4aud_path,
     (void)q4_aud_meta_get_f32(mj, "margin_threshold", &ctx->margin_thr);
     (void)q4_aud_meta_get_f32(mj, "active_threshold", &ctx->active_thr);
 
-    if (ctx->mfcc_nfft < 16u || ctx->mfcc_winlen == 0u || ctx->mfcc_winlen > ctx->mfcc_nfft ||
-        ctx->mfcc_hop == 0u || ctx->mfcc_nfilt == 0u || ctx->mfcc_numcep == 0u ||
-        ctx->visual_size < 16u || ctx->visual_std <= 0.0f) {
+    if (ctx->sample_rate == 0u || ctx->sample_rate > 48000u ||
+        ctx->fps == 0u || ctx->fps > 120u ||
+        ctx->mfcc_nfft < 16u || ctx->mfcc_nfft > 4096u ||
+        ctx->mfcc_winlen == 0u || ctx->mfcc_winlen > ctx->mfcc_nfft ||
+        ctx->mfcc_hop == 0u || ctx->mfcc_nfilt == 0u || ctx->mfcc_nfilt > 128u ||
+        ctx->mfcc_numcep == 0u || ctx->mfcc_numcep > 64u ||
+        ctx->visual_size != 112u || !isfinite(ctx->visual_mean) ||
+        !isfinite(ctx->visual_std) || ctx->visual_std <= 0.0f) {
         vasd_set_err(err_buf, err_cap, "q4_av_lrasd_open: invalid metadata");
         q4_av_lrasd_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -817,6 +872,40 @@ int q4_av_lrasd_open(const char *q4aud_path,
         return Q4_AUD_ERR_FORMAT;
     }
     ctx->fc_in = fcw->dims[1];
+
+    /* Validate exact per-block audio/visual conv chaining, fusion, BiGRU, attention, and FC dims */
+    uint32_t ca_ch = 1u, cv_ch = 1u;
+    bool topo_ok = true;
+    for (int i = 0; topo_ok && i < 3; i++) {
+        const lrasd_blk_t *ab = &ctx->ae[i];
+        const lrasd_blk_t *vb = &ctx->ve[i];
+        topo_ok = (ab->c1.co > 0u && ab->c1.co <= LRASD_MAX_CH && ab->c1.k_in == ca_ch * 5u) &&
+                  (ab->c2.co > 0u && ab->c2.co <= LRASD_MAX_CH && ab->c2.k_in == ab->c1.co * 3u) &&
+                  (ab->t1.co > 0u && ab->t1.co <= LRASD_MAX_CH && ab->t1.k_in == ab->c2.co * 5u) &&
+                  (ab->t2.co > 0u && ab->t2.co <= LRASD_MAX_CH && ab->t2.k_in == ab->t1.co * 3u) &&
+                  (vb->c1.co > 0u && vb->c1.co <= LRASD_MAX_CH && vb->c1.k_in == cv_ch * 25u) &&
+                  (vb->c2.co > 0u && vb->c2.co <= LRASD_MAX_CH && vb->c2.k_in == vb->c1.co * 9u) &&
+                  (vb->t1.co > 0u && vb->t1.co <= LRASD_MAX_CH && vb->t1.k_in == vb->c2.co * 5u) &&
+                  (vb->t2.co > 0u && vb->t2.co <= LRASD_MAX_CH && vb->t2.k_in == vb->t1.co * 3u);
+        ca_ch = ab->t2.co;
+        cv_ch = vb->t2.co;
+    }
+    if (topo_ok) {
+        const uint32_t c_fus = ca_ch + cv_ch;
+        const uint32_t ghid  = ctx->gru_fw.hid;
+        topo_ok = (ca_ch == cv_ch) &&
+                  (ctx->fus.co == c_fus && ctx->fus.k_in == c_fus) &&
+                  (ghid > 0u && ghid <= LRASD_MAX_GRU_HID && ctx->gru_bw.hid == ghid) &&
+                  (ctx->gru_fw.in_dim == c_fus && ctx->gru_bw.in_dim == c_fus) &&
+                  (ctx->det_att.co == 2u * ghid && ctx->det_att.k_in == 2u * ghid) &&
+                  (ctx->fc_in == 2u * ghid);
+    }
+    if (!topo_ok) {
+        vasd_set_err(err_buf, err_cap, "q4_av_lrasd_open: inconsistent encoder/fusion/gru/fc dimensions");
+        q4_av_lrasd_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
+
     if (!av_load_f32(f, "fc.w", (size_t)(2u * ctx->fc_in), &ctx->fc_w) ||
         !av_load_f32(f, "fc.b", 2u, &ctx->fc_b)) {
         vasd_set_err(err_buf, err_cap, "q4_av_lrasd_open: failed loading fc head");
@@ -1064,7 +1153,8 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
                             size_t n_samples,
                             float *out_frame_scores_opt,
                             float *out_mean_score) {
-    if (!ctx || !luma_112x112_seq || n_frames == 0u || !pcm_16k || n_samples == 0u || !out_mean_score) {
+    if (!ctx || !luma_112x112_seq || n_frames == 0u || n_frames > AV_MAX_BURST_FRAMES ||
+        !pcm_16k || n_samples == 0u || !out_mean_score) {
         return Q4_AUD_ERR_ARG;
     }
 
@@ -1300,7 +1390,8 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
  * ========================================================================= */
 
 static float frame_luma_l1_diff(const uint8_t *a, const uint8_t *b,
-                                uint32_t width, uint32_t height, uint32_t channels) {
+                                uint32_t width, uint32_t height, uint32_t channels,
+                                bool is_bgr) {
     /* Subsample stride 2x2 for fast exact L1 shot-cut detection */
     double acc = 0.0;
     uint64_t cnt = 0ULL;
@@ -1311,9 +1402,12 @@ static float frame_luma_l1_diff(const uint8_t *a, const uint8_t *b,
             if (channels == 1u) {
                 la = (float)a[idx];
                 lb = (float)b[idx];
+            } else if (is_bgr) {
+                la = 0.114f * (float)a[idx + 0u] + 0.587f * (float)a[idx + 1u] + 0.299f * (float)a[idx + 2u];
+                lb = 0.114f * (float)b[idx + 0u] + 0.587f * (float)b[idx + 1u] + 0.299f * (float)b[idx + 2u];
             } else {
-                la = 0.299f * (float)a[idx + 2u] + 0.587f * (float)a[idx + 1u] + 0.114f * (float)a[idx + 0u];
-                lb = 0.299f * (float)b[idx + 2u] + 0.587f * (float)b[idx + 1u] + 0.114f * (float)b[idx + 0u];
+                la = 0.299f * (float)a[idx + 0u] + 0.587f * (float)a[idx + 1u] + 0.114f * (float)a[idx + 2u];
+                lb = 0.299f * (float)b[idx + 0u] + 0.587f * (float)b[idx + 1u] + 0.114f * (float)b[idx + 2u];
             }
             acc += fabs((double)la - (double)lb);
             cnt++;
@@ -1327,17 +1421,24 @@ int q4_av_find_longest_shot(const uint8_t *frames_seq,
                             uint32_t width,
                             uint32_t height,
                             uint32_t channels,
+                            bool is_bgr,
                             float l1_thr,
                             uint32_t *out_start,
                             uint32_t *out_end,
                             uint32_t *out_n_cuts) {
-    if (!frames_seq || n_frames == 0u || width == 0u || height == 0u ||
+    if (!frames_seq || n_frames == 0u || n_frames > AV_MAX_BURST_FRAMES ||
+        width == 0u || width > AV_MAX_FRAME_DIM || height == 0u || height > AV_MAX_FRAME_DIM ||
         (channels != 1u && channels != 3u) || !out_start || !out_end) {
         return Q4_AUD_ERR_ARG;
     }
     if (l1_thr <= 0.0f) l1_thr = 28.0f;
 
-    const size_t fbytes = (size_t)width * (size_t)height * (size_t)channels;
+    size_t wh = 0u, fbytes = 0u, total_bytes = 0u;
+    if (!av_mul_size_ok((size_t)width, (size_t)height, &wh) ||
+        !av_mul_size_ok(wh, (size_t)channels, &fbytes) ||
+        !av_mul_size_ok((size_t)n_frames, fbytes, &total_bytes)) {
+        return Q4_AUD_ERR_ARG;
+    }
     uint32_t best_s = 0u, best_e = 1u;
     uint32_t cur_s = 0u;
     uint32_t cuts = 0u;
@@ -1345,7 +1446,7 @@ int q4_av_find_longest_shot(const uint8_t *frames_seq,
     for (uint32_t f = 1u; f < n_frames; f++) {
         const float diff = frame_luma_l1_diff(frames_seq + (size_t)(f - 1u) * fbytes,
                                               frames_seq + (size_t)f * fbytes,
-                                              width, height, channels);
+                                              width, height, channels, is_bgr);
         if (diff > l1_thr) {
             cuts++;
             if (f - cur_s > best_e - best_s) {
@@ -1464,8 +1565,16 @@ int q4_av_attribute_burst(const q4_av_yunet_ctx_t *yunet,
                           size_t n_samples,
                           uint32_t speaker_id,
                           q4_av_burst_result_t *out_res) {
-    if (!yunet || !lrasd || !frames_hwc || n_frames == 0u || width == 0u || height == 0u ||
+    if (!yunet || !lrasd || !frames_hwc || n_frames == 0u || n_frames > AV_MAX_BURST_FRAMES ||
+        width == 0u || width > AV_MAX_FRAME_DIM || height == 0u || height > AV_MAX_FRAME_DIM ||
         (channels != 1u && channels != 3u) || !pcm_16k || n_samples == 0u || !out_res) {
+        return Q4_AUD_ERR_ARG;
+    }
+    size_t wh = 0u, fbytes = 0u, total_bytes = 0u, rgb_bytes = 0u;
+    if (!av_mul_size_ok((size_t)width, (size_t)height, &wh) ||
+        !av_mul_size_ok(wh, (size_t)channels, &fbytes) ||
+        !av_mul_size_ok((size_t)n_frames, fbytes, &total_bytes) ||
+        !av_mul_size_ok(wh, 3u, &rgb_bytes)) {
         return Q4_AUD_ERR_ARG;
     }
     memset(out_res, 0, sizeof(*out_res));
@@ -1476,7 +1585,7 @@ int q4_av_attribute_burst(const q4_av_yunet_ctx_t *yunet,
 
     /* 1. L1 > 28 shot-cut guard */
     uint32_t sh_s = 0u, sh_e = n_frames, n_cuts = 0u;
-    int rc = q4_av_find_longest_shot(frames_hwc, n_frames, width, height, channels,
+    int rc = q4_av_find_longest_shot(frames_hwc, n_frames, width, height, channels, is_bgr,
                                      28.0f, &sh_s, &sh_e, &n_cuts);
     if (rc != Q4_AUD_OK) return rc;
     out_res->shot_start_frame = sh_s;
@@ -1485,15 +1594,14 @@ int q4_av_attribute_burst(const q4_av_yunet_ctx_t *yunet,
 
     const uint32_t sh_len = (sh_e > sh_s) ? (sh_e - sh_s) : 1u;
     const uint32_t mid_f  = sh_s + sh_len / 2u;
-    const size_t fbytes   = (size_t)width * (size_t)height * (size_t)channels;
 
     /* Prepare 3-channel image of midpoint frame for YuNet */
     const uint8_t *mid_ptr = frames_hwc + (size_t)mid_f * fbytes;
     uint8_t *mid_rgb_tmp = NULL;
     if (channels == 1u) {
-        mid_rgb_tmp = (uint8_t *)malloc((size_t)width * (size_t)height * 3u);
+        mid_rgb_tmp = (uint8_t *)malloc(rgb_bytes);
         if (!mid_rgb_tmp) return Q4_AUD_ERR_OOM;
-        for (size_t p = 0u; p < (size_t)width * (size_t)height; p++) {
+        for (size_t p = 0u; p < wh; p++) {
             mid_rgb_tmp[p * 3u + 0u] = mid_ptr[p];
             mid_rgb_tmp[p * 3u + 1u] = mid_ptr[p];
             mid_rgb_tmp[p * 3u + 2u] = mid_ptr[p];
