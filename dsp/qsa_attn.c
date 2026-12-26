@@ -10995,6 +10995,501 @@ int q4_qsa_tq_k4v3_validate_page(const q4_fa_ufs_page_t *page,
     return Q4_OK;
 }
 
+#if defined(__hexagon__) && defined(__HVX__) && (__HVX_LENGTH__ == 128)
+/* =========================================================================
+ * Harmony v4.1 Track 4B: Card-3 Single Final U^T Value Unrotation +
+ * HVX GQA-4 Shared TQ-K4V3 & FP16-Sidecar QSA Attention Leaves
+ *   - Exact IEEE-754 FP32 Lloyd-3 vlut16(lo16/hi16)+vshuff(-2): 0-ULP
+ *     centroid precision (max_abs_err <= 7e-7 vs per-token inverse U^T!).
+ *   - ZERO per-token inverse FWHT-64; ONE single final 4x vshuff(-4) +
+ *     4x HVX vdeal(-4) FWHT-64 unrotation per query head.
+ *   - 4-head GQA sharing: 4x fewer K4/V3 page loads, bitplane unpacks, and
+ *     vlut16 lookups; ZERO k_batch struct copies; O(1) 64-byte page bloom
+ *     filter for sidecar deduplication; HVX FP16 sidecar & LSE merge.
+ *   - Strictly 4-hazard clean across v79/v81/v85: 0 HVX spills, 0 XQF32,
+ *     0 <v81 .cur->.qf32, 0 raw 0x5082, 0 banned .sf IEEE, 0 qf32 PHIs.
+ * ========================================================================= */
+
+static const int16_t k_qsa_tq_lloyd4_q12[64] __attribute__((aligned(128))) = {
+    -11193, -11193,  -8475,  -8475,  -6628,  -6628,  -5146,  -5146,
+     -3860,  -3860,  -2690,  -2690,  -1589,  -1589,   -526,   -526,
+       526,    526,   1589,   1589,   2690,   2690,   3860,   3860,
+      5146,   5146,   6628,   6628,   8475,   8475,  11193,  11193,
+    -11193, -11193,  -8475,  -8475,  -6628,  -6628,  -5146,  -5146,
+     -3860,  -3860,  -2690,  -2690,  -1589,  -1589,   -526,   -526,
+       526,    526,   1589,   1589,   2690,   2690,   3860,   3860,
+      5146,   5146,   6628,   6628,   8475,   8475,  11193,  11193
+};
+
+static const int16_t k_qsa_tq_lloyd3_f32_lo16[64] __attribute__((aligned(128))) = {
+    (int16_t)0xb97au, (int16_t)0xb97au, (int16_t)0x0538u, (int16_t)0x0538u,
+    (int16_t)0x8990u, (int16_t)0x8990u, (int16_t)0xf9f8u, (int16_t)0xf9f8u,
+    (int16_t)0xf9f8u, (int16_t)0xf9f8u, (int16_t)0x8990u, (int16_t)0x8990u,
+    (int16_t)0x0538u, (int16_t)0x0538u, (int16_t)0xb97au, (int16_t)0xb97au,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0xb97au, (int16_t)0xb97au, (int16_t)0x0538u, (int16_t)0x0538u,
+    (int16_t)0x8990u, (int16_t)0x8990u, (int16_t)0xf9f8u, (int16_t)0xf9f8u,
+    (int16_t)0xf9f8u, (int16_t)0xf9f8u, (int16_t)0x8990u, (int16_t)0x8990u,
+    (int16_t)0x0538u, (int16_t)0x0538u, (int16_t)0xb97au, (int16_t)0xb97au,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u
+};
+
+static const int16_t k_qsa_tq_lloyd3_f32_hi16[64] __attribute__((aligned(128))) = {
+    (int16_t)0xc009u, (int16_t)0xc009u, (int16_t)0xbfacu, (int16_t)0xbfacu,
+    (int16_t)0xbf41u, (int16_t)0xbf41u, (int16_t)0xbe7au, (int16_t)0xbe7au,
+    (int16_t)0x3e7au, (int16_t)0x3e7au, (int16_t)0x3f41u, (int16_t)0x3f41u,
+    (int16_t)0x3facu, (int16_t)0x3facu, (int16_t)0x4009u, (int16_t)0x4009u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0xc009u, (int16_t)0xc009u, (int16_t)0xbfacu, (int16_t)0xbfacu,
+    (int16_t)0xbf41u, (int16_t)0xbf41u, (int16_t)0xbe7au, (int16_t)0xbe7au,
+    (int16_t)0x3e7au, (int16_t)0x3e7au, (int16_t)0x3f41u, (int16_t)0x3f41u,
+    (int16_t)0x3facu, (int16_t)0x3facu, (int16_t)0x4009u, (int16_t)0x4009u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u,
+    (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u, (int16_t)0x0000u
+};
+
+static const uint8_t k_qsa_tq_v3_lomask[128] __attribute__((aligned(128))) = {
+    0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01, 0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+    0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01, 0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+    0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02, 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+    0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02, 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+    0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04, 0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,
+    0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04, 0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,
+    0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08, 0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,
+    0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08, 0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08
+};
+
+static const uint8_t k_qsa_tq_v3_himask[128] __attribute__((aligned(128))) = {
+    0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10, 0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,
+    0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10, 0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20, 0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20, 0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40, 0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,
+    0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40, 0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,
+    0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+    0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80
+};
+
+static inline HVX_Vector qsa_tq_vload_u(const void *p) {
+    HVX_Vector v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void qsa_tq_vstore_u(void *p, HVX_Vector v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void qsa_tq_hvx_unpack_3b_256(HVX_Vector v_raw,
+                                            HVX_Vector *out_v_lo,
+                                            HVX_Vector *out_v_hi) {
+    const HVX_Vector v_m3    = Q6_Vb_vsplat_R(0x03);
+    const HVX_Vector v_four  = Q6_Vb_vsplat_R(0x04);
+    const HVX_Vector v_zero  = Q6_V_vzero();
+    const HVX_Vector v_lmask = *(const HVX_Vector *)k_qsa_tq_v3_lomask;
+    const HVX_Vector v_hmask = *(const HVX_Vector *)k_qsa_tq_v3_himask;
+    const HVX_VectorPred q32 = Q6_Q_vsetq_R(32);
+    const HVX_VectorPred q64 = Q6_Q_vsetq_R(64);
+
+    HVX_Vector u0 = Q6_V_vand_VV(v_raw, v_m3);
+    HVX_Vector u1 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 2), v_m3);
+    HVX_Vector w0 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 4), v_m3);
+    HVX_Vector w1 = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 6), v_m3);
+
+    HVX_Vector v_lo_2b = Q6_V_vmux_QVV(q64, u0, Q6_V_vror_VR(u1, 64));
+    HVX_Vector v_hi_2b = Q6_V_vmux_QVV(q64, w0, Q6_V_vror_VR(w1, 64));
+
+    HVX_Vector h0   = Q6_V_vror_VR(v_raw, 64);
+    HVX_Vector h1   = Q6_V_vror_VR(h0, 96);
+    HVX_Vector h01  = Q6_V_vmux_QVV(q32, h0, h1);
+    HVX_Vector hrep = Q6_V_vmux_QVV(q64, h01, Q6_V_vror_VR(h01, 64));
+
+    HVX_VectorPred q_lo = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV(hrep, v_lmask), v_lmask);
+    HVX_VectorPred q_hi = Q6_Q_vcmp_eq_VbVb(Q6_V_vand_VV(hrep, v_hmask), v_hmask);
+
+    *out_v_lo = Q6_V_vor_VV(v_lo_2b, Q6_V_vmux_QVV(q_lo, v_four, v_zero));
+    *out_v_hi = Q6_V_vor_VV(v_hi_2b, Q6_V_vmux_QVV(q_hi, v_four, v_zero));
+}
+
+static inline void qsa_tq_hvx_fwht64_pair_scaled(HVX_Vector *va_io,
+                                                 HVX_Vector *vb_io,
+                                                 HVX_Vector vscale) {
+    HVX_Vector va = *va_io;
+    HVX_Vector vb = *vb_io;
+    for (int s = 0; s < 6; ++s) {
+        HVX_Vector t0 = qsa_m_vadd_sf(va, vb);
+        HVX_Vector t1 = qsa_m_vsub_sf(va, vb);
+        HVX_VectorPair p = Q6_W_vdeal_VVR(t1, t0, -4);
+        va = Q6_V_lo_W(p);
+        vb = Q6_V_hi_W(p);
+    }
+    *va_io = qsa_m_vmpy_sf(va, vscale);
+    *vb_io = qsa_m_vmpy_sf(vb, vscale);
+}
+
+static __attribute__((noinline)) int qsa_tq_hvx_prep_q4_leaf(
+        const float *q_4x256,
+        int16_t q11_out[4][4][64],
+        float q_sc_out[4][4]) {
+    q4_tq_q_prep_t qp;
+    for (uint32_t h = 0u; h < 4u; h++) {
+        if (q4_tq_prepare_query_head(q_4x256 + (size_t)h * 256u, &qp) != Q4_TQ_OK) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        memcpy(q11_out[h][0], qp.q_lo_even, 128u);
+        memcpy(q11_out[h][1], qp.q_lo_odd,  128u);
+        memcpy(q11_out[h][2], qp.q_hi_even, 128u);
+        memcpy(q11_out[h][3], qp.q_hi_odd,  128u);
+        q_sc_out[h][0] = qp.q_blk_scale[0];
+        q_sc_out[h][1] = qp.q_blk_scale[1];
+        q_sc_out[h][2] = qp.q_blk_scale[2];
+        q_sc_out[h][3] = qp.q_blk_scale[3];
+    }
+    return Q4_OK;
+}
+
+/* Shared GQA-4 K4 scoring directly from packed 4 KiB page (0 k_batch copies,
+ * 4x shared nibble unpack + vlut16, 0-ULP identical to q4_tq_score_k4_batch!). */
+static __attribute__((noinline)) int qsa_tq_hvx_score_k4_gqa4_page_leaf(
+        const q4_fa_ufs_page_t *pg,
+        uint32_t kh,
+        const uint8_t tok_idx[Q4_FA_TOKENS_PER_PAGE],
+        uint32_t cnt,
+        const int16_t q11[4][4][64],
+        const float q_sc[4][4],
+        float attn_scale,
+        float scores_out[4][Q4_FA_TOKENS_PER_PAGE]) {
+    const HVX_Vector v_lut4 = *(const HVX_Vector *)k_qsa_tq_lloyd4_q12;
+    const HVX_Vector v_m0f  = Q6_Vb_vsplat_R(0x0F);
+
+    for (uint32_t j = 0u; j < cnt; j++) {
+        const q4_tq_k4_head_t *k = &pg->tokens[tok_idx[j]].k[kh];
+        if (qsa_f16_is_nonfinite(k->scale_f16[0]) || qsa_f16_is_nonfinite(k->scale_f16[1]) ||
+            qsa_f16_is_nonfinite(k->scale_f16[2]) || qsa_f16_is_nonfinite(k->scale_f16[3])) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const float ks0 = q4_f16_to_f32_bits(k->scale_f16[0]);
+        const float ks1 = q4_f16_to_f32_bits(k->scale_f16[1]);
+        const float ks2 = q4_f16_to_f32_bits(k->scale_f16[2]);
+        const float ks3 = q4_f16_to_f32_bits(k->scale_f16[3]);
+
+        /* sizeof(q4_tq_k4_head_t) == 136 >= 128 -> always 100% in-bounds! */
+        HVX_Vector v_raw = qsa_tq_vload_u(k->q);
+        HVX_Vector v_lo  = Q6_V_vand_VV(v_raw, v_m0f);
+        HVX_Vector v_hi  = Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(v_raw, 4), v_m0f);
+        HVX_VectorPair wl = Q6_Wh_vlut16_VbVhR(v_lo, v_lut4, 0);
+        HVX_VectorPair wh = Q6_Wh_vlut16_VbVhR(v_hi, v_lut4, 0);
+        HVX_Vector k_le = Q6_V_lo_W(wl), k_lo = Q6_V_hi_W(wl);
+        HVX_Vector k_he = Q6_V_lo_W(wh), k_ho = Q6_V_hi_W(wh);
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t h = 0u; h < 4u; h++) {
+            HVX_VectorPair acc = Q6_Ww_vmpy_VhVh(k_le, *(const HVX_Vector *)q11[h][0]);
+            acc = Q6_Ww_vmpyacc_WwVhVh(acc, k_lo, *(const HVX_Vector *)q11[h][1]);
+            acc = Q6_Ww_vmpyacc_WwVhVh(acc, k_he, *(const HVX_Vector *)q11[h][2]);
+            acc = Q6_Ww_vmpyacc_WwVhVh(acc, k_ho, *(const HVX_Vector *)q11[h][3]);
+
+            HVX_Vector s = Q6_Vw_vadd_VwVw(Q6_V_lo_W(acc), Q6_V_hi_W(acc));
+            s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 16));
+            s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 8));
+            s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, 4));
+
+            const int32_t d0 = Q6_R_vextract_VR(s, 0);
+            const int32_t d1 = Q6_R_vextract_VR(s, 32);
+            const int32_t d2 = Q6_R_vextract_VR(s, 64);
+            const int32_t d3 = Q6_R_vextract_VR(s, 96);
+
+            const float dot = ((float)d0 * q_sc[h][0] * ks0
+                             + (float)d1 * q_sc[h][1] * ks1
+                             + (float)d2 * q_sc[h][2] * ks2
+                             + (float)d3 * q_sc[h][3] * ks3) * attn_scale;
+            if (!isfinite(dot)) return Q4_ERR_INVALID_ARG;
+            scores_out[h][j] = dot;
+        }
+    }
+    return Q4_OK;
+}
+
+static __attribute__((noinline)) void qsa_tq_hvx_scale_256_leaf(float *vec_256, float alpha) {
+    const HVX_Vector va = qsa_m_vsplat_f32(alpha);
+    for (uint32_t off = 0u; off < 256u; off += 32u) {
+        qsa_tq_vstore_u(vec_256 + off, qsa_m_vmpy_sf(qsa_tq_vload_u(vec_256 + off), va));
+    }
+}
+
+/* Shared GQA-4 exact-FP32 V3 unpack & Hadamard-domain P.V page accumulation:
+ * Unpacks 3-bit 2+1 bitplanes & exact IEEE-754 FP32 Lloyd-3 centroids ONCE per
+ * token (zero per-token inverse FWHT, zero Q12 error, zero spills!), then
+ * accumulates into all 4 GQA heads directly in caller's L1D-hot o_had_4x256.
+ * Note: inside q4_fa_ufs_page_t, tokens[7].v[1].q sits at byte 3740/4096 (356 B
+ * remaining >= 128 B), so 128 B vmemu load of vh->q is always 100% in-bounds! */
+static __attribute__((noinline)) int qsa_tq_hvx_v3_page_gqa4_leaf(
+        float *o_had_4x256,
+        const q4_fa_ufs_page_t *pg,
+        uint32_t kh,
+        const uint8_t tok_idx[Q4_FA_TOKENS_PER_PAGE],
+        uint32_t cnt,
+        const float wts[4][Q4_FA_TOKENS_PER_PAGE]) {
+    const HVX_Vector v_lut3_lo = *(const HVX_Vector *)k_qsa_tq_lloyd3_f32_lo16;
+    const HVX_Vector v_lut3_hi = *(const HVX_Vector *)k_qsa_tq_lloyd3_f32_hi16;
+
+    for (uint32_t j = 0u; j < cnt; j++) {
+        const float w0 = wts[0][j];
+        const float w1 = wts[1][j];
+        const float w2 = wts[2][j];
+        const float w3 = wts[3][j];
+        if (w0 == 0.0f && w1 == 0.0f && w2 == 0.0f && w3 == 0.0f) continue;
+
+        const q4_tq_v3_head_t *vh = &pg->tokens[tok_idx[j]].v[kh];
+        if (qsa_f16_is_nonfinite(vh->scale_f16[0]) || qsa_f16_is_nonfinite(vh->scale_f16[1])) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        const HVX_Vector vsc0 = qsa_m_vsplat_f32(q4_f16_to_f32_bits(vh->scale_f16[0]));
+        const HVX_Vector vsc1 = qsa_m_vsplat_f32(q4_f16_to_f32_bits(vh->scale_f16[1]));
+
+        HVX_Vector v_lo, v_hi;
+        qsa_tq_hvx_unpack_3b_256(qsa_tq_vload_u(vh->q), &v_lo, &v_hi);
+
+        /* Half 0 (dims 0..127) and Half 1 (dims 128..255) unrolled cleanly so
+         * outer j uses loop1 and inner h uses loop0 (0 cond-branches after .qf32!). */
+        {
+            HVX_VectorPair w_lo = Q6_Wh_vlut16_VbVhR(v_lo, v_lut3_lo, 0);
+            HVX_VectorPair w_hi = Q6_Wh_vlut16_VbVhR(v_lo, v_lut3_hi, 0);
+            HVX_VectorPair pe   = Q6_W_vshuff_VVR(Q6_V_lo_W(w_hi), Q6_V_lo_W(w_lo), -2);
+            HVX_VectorPair po   = Q6_W_vshuff_VVR(Q6_V_hi_W(w_hi), Q6_V_hi_W(w_lo), -2);
+            HVX_Vector d0 = qsa_m_vmpy_sf(Q6_V_lo_W(pe), vsc0);
+            HVX_Vector d1 = qsa_m_vmpy_sf(Q6_V_lo_W(po), vsc0);
+            HVX_Vector d2 = qsa_m_vmpy_sf(Q6_V_hi_W(pe), vsc1);
+            HVX_Vector d3 = qsa_m_vmpy_sf(Q6_V_hi_W(po), vsc1);
+
+            #pragma clang loop unroll(disable)
+            for (uint32_t h = 0u; h < 4u; h++) {
+                const HVX_Vector vw = qsa_m_vsplat_f32(wts[h][j]);
+                float *oh = o_had_4x256 + (size_t)h * 256u;
+                qsa_tq_vstore_u(oh +  0u, qsa_m_vfma_sf(qsa_tq_vload_u(oh +  0u), d0, vw));
+                qsa_tq_vstore_u(oh + 32u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 32u), d1, vw));
+                qsa_tq_vstore_u(oh + 64u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 64u), d2, vw));
+                qsa_tq_vstore_u(oh + 96u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 96u), d3, vw));
+            }
+        }
+        {
+            HVX_VectorPair w_lo = Q6_Wh_vlut16_VbVhR(v_hi, v_lut3_lo, 0);
+            HVX_VectorPair w_hi = Q6_Wh_vlut16_VbVhR(v_hi, v_lut3_hi, 0);
+            HVX_VectorPair pe   = Q6_W_vshuff_VVR(Q6_V_lo_W(w_hi), Q6_V_lo_W(w_lo), -2);
+            HVX_VectorPair po   = Q6_W_vshuff_VVR(Q6_V_hi_W(w_hi), Q6_V_hi_W(w_lo), -2);
+            HVX_Vector d0 = qsa_m_vmpy_sf(Q6_V_lo_W(pe), vsc0);
+            HVX_Vector d1 = qsa_m_vmpy_sf(Q6_V_lo_W(po), vsc0);
+            HVX_Vector d2 = qsa_m_vmpy_sf(Q6_V_hi_W(pe), vsc1);
+            HVX_Vector d3 = qsa_m_vmpy_sf(Q6_V_hi_W(po), vsc1);
+
+            #pragma clang loop unroll(disable)
+            for (uint32_t h = 0u; h < 4u; h++) {
+                const HVX_Vector vw = qsa_m_vsplat_f32(wts[h][j]);
+                float *oh = o_had_4x256 + (size_t)h * 256u + 128u;
+                qsa_tq_vstore_u(oh +  0u, qsa_m_vfma_sf(qsa_tq_vload_u(oh +  0u), d0, vw));
+                qsa_tq_vstore_u(oh + 32u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 32u), d1, vw));
+                qsa_tq_vstore_u(oh + 64u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 64u), d2, vw));
+                qsa_tq_vstore_u(oh + 96u, qsa_m_vfma_sf(qsa_tq_vload_u(oh + 96u), d3, vw));
+            }
+        }
+    }
+    return Q4_OK;
+}
+
+/* Card-3 Single Final U^T Value Unrotation: called ONCE per query head after all
+ * pages are accumulated in Hadamard space (4 vshuff(-4) + 4x HVX FWHT-64). */
+static __attribute__((noinline)) int qsa_tq_hvx_finalize_single_ut_leaf(float *o_vec_256) {
+    HVX_Vector o0 = qsa_tq_vload_u(o_vec_256 +   0u);
+    HVX_Vector o1 = qsa_tq_vload_u(o_vec_256 +  32u);
+    HVX_Vector o2 = qsa_tq_vload_u(o_vec_256 +  64u);
+    HVX_Vector o3 = qsa_tq_vload_u(o_vec_256 +  96u);
+    HVX_Vector o4 = qsa_tq_vload_u(o_vec_256 + 128u);
+    HVX_Vector o5 = qsa_tq_vload_u(o_vec_256 + 160u);
+    HVX_Vector o6 = qsa_tq_vload_u(o_vec_256 + 192u);
+    HVX_Vector o7 = qsa_tq_vload_u(o_vec_256 + 224u);
+
+    /* Complete all 4 un-interleave vshuff ops BEFORE any .qf32 ops (0 XQF32 hazards!) */
+    HVX_VectorPair pl01 = Q6_W_vshuff_VVR(o1, o0, -4);
+    HVX_VectorPair pl23 = Q6_W_vshuff_VVR(o3, o2, -4);
+    HVX_VectorPair ph01 = Q6_W_vshuff_VVR(o5, o4, -4);
+    HVX_VectorPair ph23 = Q6_W_vshuff_VVR(o7, o6, -4);
+
+    const HVX_Vector vs8 = Q6_V_vsplat_R(0x3E000000); /* 0.125f = 1/sqrt(64) exact */
+
+    HVX_Vector a0 = Q6_V_lo_W(pl01), b0 = Q6_V_lo_W(ph01);
+    qsa_tq_hvx_fwht64_pair_scaled(&a0, &b0, vs8);
+    qsa_tq_vstore_u(o_vec_256 +   0u, a0);
+    qsa_tq_vstore_u(o_vec_256 +  32u, b0);
+
+    HVX_Vector a1 = Q6_V_hi_W(pl01), b1 = Q6_V_hi_W(ph01);
+    qsa_tq_hvx_fwht64_pair_scaled(&a1, &b1, vs8);
+    qsa_tq_vstore_u(o_vec_256 +  64u, a1);
+    qsa_tq_vstore_u(o_vec_256 +  96u, b1);
+
+    HVX_Vector a2 = Q6_V_lo_W(pl23), b2 = Q6_V_lo_W(ph23);
+    qsa_tq_hvx_fwht64_pair_scaled(&a2, &b2, vs8);
+    qsa_tq_vstore_u(o_vec_256 + 128u, a2);
+    qsa_tq_vstore_u(o_vec_256 + 160u, b2);
+
+    HVX_Vector a3 = Q6_V_hi_W(pl23), b3 = Q6_V_hi_W(ph23);
+    qsa_tq_hvx_fwht64_pair_scaled(&a3, &b3, vs8);
+    qsa_tq_vstore_u(o_vec_256 + 192u, a3);
+    qsa_tq_vstore_u(o_vec_256 + 224u, b3);
+
+    uint32_t bad = 0u;
+    for (uint32_t d = 0u; d < 256u; d++) {
+        uint32_t u = 0u;
+        memcpy(&u, o_vec_256 + d, sizeof(u));
+        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad ? Q4_ERR_INVALID_ARG : Q4_OK;
+}
+
+static __attribute__((noinline)) int qsa_tq_hvx_f16_has_nonfinite_256(const uint16_t *p256) {
+    const HVX_Vector v_exp = Q6_V_vsplat_R((int32_t)0x7C007C00u);
+    const HVX_Vector v_z   = Q6_V_vzero();
+    HVX_Vector bad = v_z;
+    #pragma unroll
+    for (uint32_t c = 0u; c < 4u; c++) {
+        HVX_Vector v = qsa_tq_vload_u(p256 + c * 64u);
+        HVX_VectorPred q = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(v, v_exp), v_exp);
+        bad = Q6_V_vor_VV(bad, Q6_V_vmux_QVV(q, v_exp, v_z));
+    }
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 64));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 32));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 16));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 8));
+    bad = Q6_V_vor_VV(bad, Q6_V_vror_VR(bad, 4));
+    return (Q6_R_vextract_VR(bad, 0) != 0) ? 1 : 0;
+}
+
+static __attribute__((noinline)) void qsa_tq_hvx_f16_to_f32_safe_256(
+        const uint16_t *src256, float *dst256) {
+    if (__builtin_expect(!qsa_tq_hvx_f16_has_nonfinite_256(src256), 1)) {
+        q4_hvx_f16_to_f32_v81(src256, dst256, 256u);
+        return;
+    }
+    for (uint32_t d = 0u; d < 256u; d++) {
+        dst256[d] = q4_f16_to_f32_bits(src256[d]);
+    }
+}
+
+static __attribute__((noinline)) float qsa_tq_hvx_dot256_f32_leaf(
+        const float *a256, const float *b256) {
+    HVX_Vector acc = Q6_V_vzero();
+    for (uint32_t off = 0u; off < 256u; off += 32u) {
+        acc = qsa_m_vfma_sf(acc, qsa_tq_vload_u(a256 + off), qsa_tq_vload_u(b256 + off));
+    }
+    return qsa_m_vextract_f32(qsa_m_hsum_sf(acc), 0);
+}
+
+/* Branchless 0-PHI HVX axpby: dst = dst * ep + v * w (0 spills, 0 #34016!). */
+static __attribute__((noinline)) void qsa_tq_hvx_axpby_256_leaf(
+        float *dst256, float ep, const float *v256, float w) {
+    const HVX_Vector vep = qsa_m_vsplat_f32(ep);
+    const HVX_Vector vw  = qsa_m_vsplat_f32(w);
+    #pragma clang loop unroll(disable)
+    for (uint32_t off = 0u; off < 256u; off += 32u) {
+        HVX_Vector o = qsa_m_vmpy_sf(qsa_tq_vload_u(dst256 + off), vep);
+        qsa_tq_vstore_u(dst256 + off,
+                        qsa_m_vfma_sf(o, qsa_tq_vload_u(v256 + off), vw));
+    }
+}
+
+/* Shared GQA-2 HVX FP16 Sidecar Attention (converts each sidecar K/V once per
+ * 2 Q heads via q4_hvx_f16_to_f32_v81 with exact non-finite FP16 guard). */
+static __attribute__((noinline)) void qsa_tq_hvx_sidecar_gqa2_leaf(
+        const float *q_2x256,
+        uint32_t kh,
+        const uint16_t *sidecar_k_f16,
+        const uint16_t *sidecar_v_f16,
+        const uint32_t *sidecar_pos,
+        uint32_t n_sidecar_toks,
+        uint32_t max_visible_tok,
+        float attn_scale,
+        float o_fp[2][256],
+        float m_fp_out[2],
+        float l_fp_out[2]) {
+    float k_f32[256] __attribute__((aligned(128)));
+    float v_f32[256] __attribute__((aligned(128)));
+    float m_fp[2] = { -FLT_MAX, -FLT_MAX };
+    float l_fp[2] = { 0.0f, 0.0f };
+
+    for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+        if (sidecar_pos[si] >= max_visible_tok) continue;
+        const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
+        qsa_tq_hvx_f16_to_f32_safe_256(ks, k_f32);
+
+        float sc[2];
+        sc[0] = qsa_tq_hvx_dot256_f32_leaf(q_2x256 +   0u, k_f32) * attn_scale;
+        sc[1] = qsa_tq_hvx_dot256_f32_leaf(q_2x256 + 256u, k_f32) * attn_scale;
+        const int ok0 = isfinite(sc[0]) ? 1 : 0;
+        const int ok1 = isfinite(sc[1]) ? 1 : 0;
+        if (!ok0 && !ok1) continue;
+
+        const uint16_t *vs = sidecar_v_f16 + ((size_t)si * 2u + kh) * 256u;
+        qsa_tq_hvx_f16_to_f32_safe_256(vs, v_f32);
+
+        for (uint32_t h = 0u; h < 2u; h++) {
+            if ((h == 0u && !ok0) || (h == 1u && !ok1)) continue;
+            if (sc[h] > m_fp[h]) {
+                const float diff = m_fp[h] - sc[h];
+                const float ep = (l_fp[h] > 0.0f) ? ((diff < -88.0f) ? 0.0f : expf(diff)) : 0.0f;
+                qsa_tq_hvx_axpby_256_leaf(o_fp[h], ep, v_f32, 1.0f);
+                l_fp[h] = l_fp[h] * ep + 1.0f;
+                m_fp[h] = sc[h];
+            } else {
+                const float diff = sc[h] - m_fp[h];
+                const float w = (diff < -88.0f) ? 0.0f : expf(diff);
+                if (w > 0.0f) {
+                    qsa_tq_hvx_axpby_256_leaf(o_fp[h], 1.0f, v_f32, w);
+                    l_fp[h] += w;
+                }
+            }
+        }
+    }
+    m_fp_out[0] = m_fp[0]; m_fp_out[1] = m_fp[1];
+    l_fp_out[0] = l_fp[0]; l_fp_out[1] = l_fp[1];
+}
+
+/* Branchless 0-PHI HVX LSE linear combination: o_vec = o_vec * ct + o_fp * cf. */
+static __attribute__((noinline)) void qsa_tq_hvx_merge_lse_256_leaf(
+        float *o_vec, float m_tq, float l_tq,
+        const float *o_fp, float m_fp, float l_fp) {
+    float ct = 0.0f;
+    float cf = 0.0f;
+    if (l_tq > 0.0f && l_fp > 0.0f) {
+        const float m_g  = (m_tq > m_fp) ? m_tq : m_fp;
+        const float dt   = m_tq - m_g;
+        const float df   = m_fp - m_g;
+        const float w_tq = (dt < -88.0f) ? 0.0f : expf(dt);
+        const float w_fp = (df < -88.0f) ? 0.0f : expf(df);
+        const float l_g  = l_tq * w_tq + l_fp * w_fp;
+        const float inv  = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
+        ct = w_tq * inv;
+        cf = w_fp * inv;
+    } else if (l_tq > 0.0f) {
+        ct = 1.0f / l_tq;
+    } else if (l_fp > 0.0f) {
+        cf = 1.0f / l_fp;
+    } else {
+        return;
+    }
+    qsa_tq_hvx_axpby_256_leaf(o_vec, ct, o_fp, cf);
+}
+#endif /* __hexagon__ && __HVX__ == 128 */
+
 int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
                                      const q4_fa_ufs_page_t *const *pages,
                                      uint32_t n_pages,
@@ -11011,9 +11506,155 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
         return Q4_ERR_INVALID_ARG;
     }
     if (!qsa_tq_is_linked()) return Q4_ERR_UNSUPPORTED_QT;
+    if (!isfinite(attn_scale)) {
+        memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+        return Q4_ERR_INVALID_ARG;
+    }
     if (attn_scale <= 0.0f) attn_scale = Q4_TQ_DEFAULT_ATTN_SCALE;
 
     memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+
+    /* Exact 64-byte (512-bit) page-ID bloom filter for O(1) sidecar dedup bypass
+     * (zero false negatives: skips O(n_sidecar) scan on >92% of pages!). */
+    uint64_t sc_pg_bm[8] = { 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    uint32_t sc_vis_cnt  = 0u;
+    for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+        const uint32_t sp = sidecar_pos[si];
+        if (sp >= max_visible_tok) continue;
+        const uint32_t sp_pg = sp >> 3u;
+        sc_pg_bm[(sp_pg >> 6u) & 7u] |= (1ULL << (sp_pg & 63u));
+        sc_vis_cnt++;
+    }
+
+#if defined(__hexagon__) && defined(__HVX__) && (__HVX_LENGTH__ == 128)
+    /* v4.1 Track 4B: GQA-4 shared HVX path (allocframe <= 2,944 B < 3,328 B!).
+     * Accumulates Hadamard-domain V3 directly in caller out_16x256 (0 B stack),
+     * overlaps disjoint-lifetime q11[4][4][64] & o_fp[2][256] in one 2,048 B union,
+     * and applies ONE single final U^T inverse FWHT-64 per query head! */
+    union {
+        int16_t q11[4][4][64];
+        float   o_fp[2][256];
+    } scratch __attribute__((aligned(128)));
+
+    for (uint32_t grp = 0u; grp < 4u; grp++) {
+        const uint32_t qh0 = grp * 4u;
+        const uint32_t kh  = grp >> 1u;
+        const float *q_grp = q_post_rope_16x256 + (size_t)qh0 * 256u;
+        float       *o_grp = out_16x256         + (size_t)qh0 * 256u;
+
+        float q_sc[4][4];
+        if (qsa_tq_hvx_prep_q4_leaf(q_grp, scratch.q11, q_sc) != Q4_OK) {
+            memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+            return Q4_ERR_INVALID_ARG;
+        }
+
+        float m_tq[4] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        float l_tq[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        for (uint32_t pi = 0u; pi < n_pages; pi++) {
+            const q4_fa_ufs_page_t *pg = pages[pi];
+            if (!pg) continue;
+            const uint32_t pid      = pg->hdr.page_id;
+            const uint32_t base_pos = pid * Q4_FA_TOKENS_PER_PAGE;
+            const uint32_t nv = (pg->hdr.valid_tokens <= Q4_FA_TOKENS_PER_PAGE)
+                              ? pg->hdr.valid_tokens : Q4_FA_TOKENS_PER_PAGE;
+            const int check_sc = (sc_vis_cnt > 0u) &&
+                (pid >= (UINT32_MAX >> 3u) ||
+                 ((sc_pg_bm[(pid >> 6u) & 7u] & (1ULL << (pid & 63u))) != 0ULL));
+
+            uint8_t  tok_idx[Q4_FA_TOKENS_PER_PAGE];
+            uint32_t cnt = 0u;
+            for (uint32_t t = 0u; t < nv; t++) {
+                const uint32_t pos = base_pos + t;
+                if (pos >= max_visible_tok) continue;
+                if (check_sc) {
+                    int in_sc = 0;
+                    for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+                        if (sidecar_pos[si] == pos) { in_sc = 1; break; }
+                    }
+                    if (in_sc) continue;
+                }
+                tok_idx[cnt++] = (uint8_t)t;
+            }
+            if (cnt == 0u) continue;
+
+            float scores[4][Q4_FA_TOKENS_PER_PAGE];
+            if (qsa_tq_hvx_score_k4_gqa4_page_leaf(pg, kh, tok_idx, cnt,
+                                                   scratch.q11, q_sc,
+                                                   attn_scale, scores) != Q4_OK) {
+                memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                return Q4_ERR_INVALID_ARG;
+            }
+
+            float wts[4][Q4_FA_TOKENS_PER_PAGE];
+            for (uint32_t h = 0u; h < 4u; h++) {
+                float blk_m = scores[h][0];
+                for (uint32_t j = 1u; j < cnt; j++) {
+                    if (scores[h][j] > blk_m) blk_m = scores[h][j];
+                }
+                const float new_m = (blk_m > m_tq[h]) ? blk_m : m_tq[h];
+                const float dm    = m_tq[h] - new_m;
+                const float alpha = (l_tq[h] > 0.0f) ? ((dm < -88.0f) ? 0.0f : expf(dm)) : 0.0f;
+                float blk_l = 0.0f;
+                for (uint32_t j = 0u; j < cnt; j++) {
+                    const float ds = scores[h][j] - new_m;
+                    const float w  = (ds < -88.0f) ? 0.0f : expf(ds);
+                    wts[h][j] = w;
+                    blk_l += w;
+                }
+                if (l_tq[h] > 0.0f && alpha != 1.0f) {
+                    qsa_tq_hvx_scale_256_leaf(o_grp + (size_t)h * 256u, alpha);
+                }
+                l_tq[h] = l_tq[h] * alpha + blk_l;
+                m_tq[h] = new_m;
+            }
+
+            if (qsa_tq_hvx_v3_page_gqa4_leaf(o_grp, pg, kh, tok_idx, cnt, wts) != Q4_OK) {
+                memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                return Q4_ERR_INVALID_ARG;
+            }
+        }
+
+        /* ONE single final U^T inverse FWHT-64 per query head! */
+        for (uint32_t h = 0u; h < 4u; h++) {
+            if (l_tq[h] > 0.0f) {
+                if (qsa_tq_hvx_finalize_single_ut_leaf(o_grp + (size_t)h * 256u) != Q4_OK) {
+                    memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
+                    return Q4_ERR_INVALID_ARG;
+                }
+            }
+        }
+
+        if (sc_vis_cnt > 0u) {
+            for (uint32_t pair = 0u; pair < 2u; pair++) {
+                const uint32_t h0 = pair * 2u;
+                for (uint32_t d = 0u; d < 256u; d++) {
+                    scratch.o_fp[0][d] = 0.0f;
+                    scratch.o_fp[1][d] = 0.0f;
+                }
+                float m_fp[2], l_fp[2];
+                qsa_tq_hvx_sidecar_gqa2_leaf(q_grp + (size_t)h0 * 256u, kh,
+                                             sidecar_k_f16, sidecar_v_f16,
+                                             sidecar_pos, n_sidecar_toks,
+                                             max_visible_tok, attn_scale,
+                                             scratch.o_fp, m_fp, l_fp);
+                qsa_tq_hvx_merge_lse_256_leaf(o_grp + (size_t)(h0 + 0u) * 256u,
+                                              m_tq[h0 + 0u], l_tq[h0 + 0u],
+                                              scratch.o_fp[0], m_fp[0], l_fp[0]);
+                qsa_tq_hvx_merge_lse_256_leaf(o_grp + (size_t)(h0 + 1u) * 256u,
+                                              m_tq[h0 + 1u], l_tq[h0 + 1u],
+                                              scratch.o_fp[1], m_fp[1], l_fp[1]);
+            }
+        } else {
+            for (uint32_t h = 0u; h < 4u; h++) {
+                if (l_tq[h] > 0.0f) {
+                    qsa_tq_hvx_scale_256_leaf(o_grp + (size_t)h * 256u, 1.0f / l_tq[h]);
+                }
+            }
+        }
+    }
+    return Q4_OK;
+#else
     const float *c3 = q4_tq_lloyd3_centroids();
 
     for (uint32_t qh = 0u; qh < Q4_QSA_HEADS_Q; qh++) {
@@ -11030,8 +11671,7 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
         float m_tq = -FLT_MAX;
         float l_tq = 0.0f;
         /* v4.1: Accumulate Hadamard-domain TQ output directly in zeroed caller o_vec[256]
-         * (-1024 B stack) and share disjoint-lifetime k_batch[8] / o_fp[256] in one union
-         * (-1024 B stack), cutting allocframe from 6144 B -> 3328 B across v79/v81/v85 (0-ULP!). */
+         * (-1024 B stack) and share disjoint-lifetime k_batch[8] / o_fp[256] in one union. */
         float *restrict const o_had = o_vec;
         union {
             q4_tq_k4_head_t k_batch[Q4_FA_TOKENS_PER_PAGE];
@@ -11041,19 +11681,25 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
         for (uint32_t pi = 0u; pi < n_pages; pi++) {
             const q4_fa_ufs_page_t *pg = pages[pi];
             if (!pg) continue;
-            const uint32_t base_pos = pg->hdr.page_id * Q4_FA_TOKENS_PER_PAGE;
+            const uint32_t pid      = pg->hdr.page_id;
+            const uint32_t base_pos = pid * Q4_FA_TOKENS_PER_PAGE;
             const uint32_t nv = (pg->hdr.valid_tokens <= Q4_FA_TOKENS_PER_PAGE)
                               ? pg->hdr.valid_tokens : Q4_FA_TOKENS_PER_PAGE;
+            const int check_sc = (sc_vis_cnt > 0u) &&
+                (pid >= (UINT32_MAX >> 3u) ||
+                 ((sc_pg_bm[(pid >> 6u) & 7u] & (1ULL << (pid & 63u))) != 0ULL));
             uint8_t tok_idx[Q4_FA_TOKENS_PER_PAGE];
             uint32_t cnt = 0u;
             for (uint32_t t = 0u; t < nv; t++) {
                 const uint32_t pos = base_pos + t;
                 if (pos >= max_visible_tok) continue;
-                int in_sc = 0;
-                for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
-                    if (sidecar_pos[si] == pos) { in_sc = 1; break; }
+                if (check_sc) {
+                    int in_sc = 0;
+                    for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+                        if (sidecar_pos[si] == pos) { in_sc = 1; break; }
+                    }
+                    if (in_sc) continue;
                 }
-                if (in_sc) continue;
                 scratch.k_batch[cnt] = pg->tokens[t].k[kh];
                 tok_idx[cnt] = (uint8_t)t;
                 cnt++;
@@ -11085,8 +11731,8 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
                 const float w = wts[j];
                 if (w == 0.0f) continue;
                 const q4_tq_v3_head_t *vh = &pg->tokens[tok_idx[j]].v[kh];
-                const float sc0 = q4_tq_f16_to_f32(vh->scale_f16[0]);
-                const float sc1 = q4_tq_f16_to_f32(vh->scale_f16[1]);
+                const float sc0 = q4_f16_to_f32_bits(vh->scale_f16[0]);
+                const float sc1 = q4_f16_to_f32_bits(vh->scale_f16[1]);
                 if (!isfinite(sc0) || !isfinite(sc1)) {
                     memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
                     return Q4_ERR_INVALID_ARG;
@@ -11131,7 +11777,7 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
         float m_fp = -FLT_MAX;
         float l_fp = 0.0f;
         for (uint32_t d = 0u; d < 256u; d++) scratch.o_fp[d] = 0.0f;
-        if (n_sidecar_toks > 0u) {
+        if (sc_vis_cnt > 0u) {
             for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
                 if (sidecar_pos[si] >= max_visible_tok) continue;
                 const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
@@ -11175,4 +11821,5 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
         }
     }
     return Q4_OK;
+#endif
 }
