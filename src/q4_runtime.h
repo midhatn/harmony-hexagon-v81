@@ -1747,6 +1747,28 @@ int                q4_tier2_eval_batch(q4_tier2_engine_t *eng,
 /* #219: bit-exact Q4_LAYOUT_HVX_TRELLIS32 FNT-i8 (fnt-hvx-i8-v1, k=4..8) s8 tile unpack */
 int                q4_tier2_fnti8_unpack_tile32_s8(uint32_t k, const uint8_t *tile, int8_t *out_32x512);
 
+/* [H-6] Dynamic frequency-based CPU topology ranking & proportional row splitting */
+#define Q4_T2_MAX_TOPO_CPUS 32u
+
+typedef struct q4_tier2_cpu_topo {
+    uint32_t n_cpus;
+    uint32_t n_pool;
+    uint32_t pool_cpus[Q4_T2_MAX_TOPO_CPUS];
+    uint64_t pool_freq_khz[Q4_T2_MAX_TOPO_CPUS];
+    uint32_t cum_weight[Q4_T2_MAX_TOPO_CPUS + 1u];
+} q4_tier2_cpu_topo_t;
+
+void q4_tier2_rank_cpu_topology(const uint64_t *max_freq_khz,
+                                uint32_t n_cpus,
+                                uint32_t n_workers,
+                                q4_tier2_cpu_topo_t *out);
+void q4_tier2_compute_row_range(const q4_tier2_cpu_topo_t *topo,
+                                uint32_t total_rows,
+                                uint32_t wid,
+                                uint32_t nw,
+                                uint32_t *out_r0,
+                                uint32_t *out_r1);
+
 /* Dynamic Adreno 840v2 OpenCL Tier-2 Engine (src/tier2_gpu_cl.c, #196) */
 typedef struct q4_tier2_gpu q4_tier2_gpu_t;
 
@@ -4589,9 +4611,11 @@ bool         q4_engine_supports_spec_commit_and_draft(const q4_engine_t *eng);
 bool         q4_engine_supports_tree_verify(const q4_engine_t *eng);
 /* EG-B3 (#1655): General ancestor-closed K<=8 Astra-Tree capability & mock control */
 bool         q4_engine_supports_astra_tree(const q4_engine_t *eng);
+#ifdef Q4_ENABLE_TEST_MOCKS
 void         q4_engine_set_mock_fused_spec(q4_engine_t *eng, bool enable);
 void         q4_engine_set_mock_tree_verify(q4_engine_t *eng, bool enable, bool force_bimodal_draft);
 void         q4_engine_set_mock_astra_tree(q4_engine_t *eng, bool enable);
+#endif
 /* EG-B4 (#1655): Zero-shot L->L+1 hc_ffn + router prefetch capability query */
 bool         q4_engine_supports_d05_hc_zeroshot(const q4_engine_t *eng);
 void         q4_engine_get_spec_fused_stats(const q4_engine_t *eng,
@@ -4866,7 +4890,9 @@ bool         q4_resolve_sibling_dfly2_path(const char *model_path,
 bool         q4_engine_supports_dfly2(const q4_engine_t *eng);
 bool         q4_engine_has_dfly2(const q4_engine_t *eng);
 uint32_t     q4_engine_dfly2_shortlist_m(const q4_engine_t *eng);
+#ifdef Q4_ENABLE_TEST_MOCKS
 void         q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable);
+#endif
 int          q4_engine_dfly2_load_buffer(q4_engine_t *eng,
                                          const void *q4dy_buf,
                                          size_t q4dy_bytes,
@@ -5789,8 +5815,10 @@ int      q4_engine_run_spec_wave(q4_engine_t *eng,
                                  q4_wave_result_t *out_result);
 void     q4_engine_wave_last_ple_prev2(const q4_engine_t *eng, int32_t out_prev2[2]);
 size_t   q4_engine_copy_live_hist(const q4_engine_t *eng, int32_t *out_toks, size_t cap);
+#ifdef Q4_ENABLE_TEST_MOCKS
 void     q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps);
 void     q4_engine_set_mock_df2_block_size(q4_engine_t *eng, uint32_t block_size);
+#endif
 
 struct q4_moe_lookahead;
 struct q4_moe_lookahead *q4_engine_moe_lookahead(q4_engine_t *eng);

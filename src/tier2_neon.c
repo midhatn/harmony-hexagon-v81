@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -2460,6 +2461,7 @@ struct q4_tier2_engine {
     _Atomic uint32_t     active_threads; /* Dynamic thermal cap in [1..n_threads] */
     uint32_t             cur_nw;         /* Snapshotted active worker count for current batch */
     uint32_t             inter_dim;
+    q4_tier2_cpu_topo_t  topo;           /* Dynamic cpufreq-ranked pool & proportional row weights */
     pthread_t            threads[Q4_T2_MAX_THREADS];
     uint32_t             wids[Q4_T2_MAX_THREADS];
     t2_worker_scratch_t *ws[Q4_T2_MAX_THREADS];
@@ -2546,53 +2548,145 @@ static inline void t2_dispatch_mat_rows(uint8_t kind, uint16_t qt, uint8_t layou
     }
 }
 
-/* #207/#219: 1.23x prime-weighted 32-row tile-aligned row split for SM8850 Oryon v3
- * 6T pool [2..7] = 4p@3.63GHz (wid 0..3, 18.5w each) + 2P@4.61GHz (wid 4..5, 23.0w each).
- * Eliminates fixed-split tail straggler & prevents duplicate TRELLIS32/TILE32 warmup. */
-static inline void t2_prime_row_range(uint32_t total_rows, uint32_t wid, uint32_t nw,
-                                      uint32_t *out_r0, uint32_t *out_r1) {
-    if (nw == 6u && (total_rows & 31u) == 0u && total_rows >= 192u) {
-        const uint32_t nt = total_rows >> 5;
-        if (nt == 64u) {
-            /* Exact symmetric 1.20x split: [320,320,320,320,384,384] = 2048 rows */
-            static const uint32_t c64[7] = { 0u, 10u, 20u, 30u, 40u, 52u, 64u };
-            *out_r0 = c64[wid] << 5;
-            *out_r1 = c64[wid + 1u] << 5;
-            return;
+/* [H-6] Dynamic frequency-based CPU topology ranking & proportional row splitting.
+ * Replaces hardcoded SM8850 core IDs [2..7] & weights [185..230] with live
+ * /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq probing (matching vision_enc.c). */
+void q4_tier2_rank_cpu_topology(const uint64_t *max_freq_khz,
+                                uint32_t n_cpus,
+                                uint32_t n_workers,
+                                q4_tier2_cpu_topo_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (n_cpus == 0u) return;
+    if (n_cpus > Q4_T2_MAX_TOPO_CPUS) n_cpus = Q4_T2_MAX_TOPO_CPUS;
+    out->n_cpus = n_cpus;
+
+    struct { uint32_t cpu; uint64_t freq; } cinfo[Q4_T2_MAX_TOPO_CPUS];
+    for (uint32_t c = 0u; c < n_cpus; c++) {
+        cinfo[c].cpu  = c;
+        cinfo[c].freq = max_freq_khz ? max_freq_khz[c] : 0ULL;
+    }
+
+    /* Descending sort by cpuinfo_max_freq; tie-break higher CPU index first (avoids cpu0 IRQ core). */
+    for (uint32_t i = 0u; i < n_cpus; i++) {
+        for (uint32_t j = i + 1u; j < n_cpus; j++) {
+            if (cinfo[j].freq > cinfo[i].freq ||
+                (cinfo[j].freq == cinfo[i].freq && cinfo[j].cpu > cinfo[i].cpu)) {
+                uint32_t tc = cinfo[i].cpu; uint64_t tf = cinfo[i].freq;
+                cinfo[i] = cinfo[j];
+                cinfo[j].cpu = tc; cinfo[j].freq = tf;
+            }
         }
-        /* Normalized weights [18.5,18.5,18.5,18.5,23,23] (sum=120 -> 1.243x prime/perf) */
-        static const uint32_t cw[7] = { 0u, 185u, 370u, 555u, 740u, 970u, 1200u };
-        uint32_t t0 = (nt * cw[wid] + 600u) / 1200u;
-        uint32_t t1 = (nt * cw[wid + 1u] + 600u) / 1200u;
+    }
+
+    uint32_t pool_n = n_cpus;
+    if (n_workers > 0u && n_workers < pool_n) {
+        pool_n = n_workers;
+    } else if (n_cpus >= 4u && n_workers == 0u) {
+        pool_n = n_cpus - 1u; /* avoid cpu0 IRQ core by default when >=4 CPUs */
+    }
+    if (pool_n > Q4_T2_MAX_TOPO_CPUS) pool_n = Q4_T2_MAX_TOPO_CPUS;
+    out->n_pool = pool_n;
+
+    uint64_t min_f = UINT64_MAX;
+    bool all_have_freq = (pool_n > 0u);
+    for (uint32_t i = 0u; i < pool_n; i++) {
+        out->pool_cpus[i]     = cinfo[i].cpu;
+        out->pool_freq_khz[i] = cinfo[i].freq;
+        if (cinfo[i].freq == 0ULL) {
+            all_have_freq = false;
+        } else if (cinfo[i].freq < min_f) {
+            min_f = cinfo[i].freq;
+        }
+    }
+
+    out->cum_weight[0] = 0u;
+    for (uint32_t i = 0u; i < pool_n; i++) {
+        uint32_t w = 1000u;
+        if (all_have_freq && min_f > 0ULL) {
+            uint64_t scaled = (out->pool_freq_khz[i] * 1000ULL + (min_f / 2ULL)) / min_f;
+            if (scaled < 1000ULL) scaled = 1000ULL;
+            if (scaled > 4000ULL) scaled = 4000ULL;
+            w = (uint32_t)scaled;
+        }
+        out->cum_weight[i + 1u] = out->cum_weight[i] + w;
+    }
+}
+
+void q4_tier2_compute_row_range(const q4_tier2_cpu_topo_t *topo,
+                                uint32_t total_rows,
+                                uint32_t wid,
+                                uint32_t nw,
+                                uint32_t *out_r0,
+                                uint32_t *out_r1) {
+    if (!out_r0 || !out_r1) return;
+    if (nw == 0u || wid >= nw || total_rows == 0u) {
+        *out_r0 = 0u;
+        *out_r1 = 0u;
+        return;
+    }
+    const bool use_weighted = (topo != NULL && nw <= topo->n_pool &&
+                               topo->cum_weight[nw] > 0u);
+    const uint32_t tw = use_weighted ? topo->cum_weight[nw] : nw;
+    const uint32_t w0 = use_weighted ? topo->cum_weight[wid] : wid;
+    const uint32_t w1 = use_weighted ? topo->cum_weight[wid + 1u] : (wid + 1u);
+
+    if ((total_rows & 31u) == 0u && (total_rows >> 5) >= nw) {
+        const uint32_t nt = total_rows >> 5;
+        uint32_t t0 = (uint32_t)(((uint64_t)nt * (uint64_t)w0 + (uint64_t)(tw / 2u)) / (uint64_t)tw);
+        uint32_t t1 = (uint32_t)(((uint64_t)nt * (uint64_t)w1 + (uint64_t)(tw / 2u)) / (uint64_t)tw);
+        if (wid == 0u)      t0 = 0u;
+        if (wid + 1u == nw) t1 = nt;
+        if (t1 < t0)        t1 = t0;
         *out_r0 = t0 << 5;
         *out_r1 = t1 << 5;
         return;
     }
-    if ((total_rows & 31u) == 0u && (total_rows >> 5) >= nw) {
-        const uint32_t nt = total_rows >> 5;
-        *out_r0 = ((nt * wid) / nw) << 5;
-        *out_r1 = ((nt * (wid + 1u)) / nw) << 5;
-        return;
-    }
-    *out_r0 = (total_rows * wid) / nw;
-    *out_r1 = (total_rows * (wid + 1u)) / nw;
+    uint32_t r0 = (uint32_t)(((uint64_t)total_rows * (uint64_t)w0) / (uint64_t)tw);
+    uint32_t r1 = (uint32_t)(((uint64_t)total_rows * (uint64_t)w1) / (uint64_t)tw);
+    if (wid == 0u)      r0 = 0u;
+    if (wid + 1u == nw) r1 = total_rows;
+    if (r1 < r0)        r1 = r0;
+    *out_r0 = r0;
+    *out_r1 = r1;
 }
 
-static void pin_worker_core(uint32_t wid) {
+static void t2_probe_host_cpu_topology(uint32_t n_workers, q4_tier2_cpu_topo_t *out) {
 #if defined(__linux__)
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu <= 0) return;
-    /* SM8850 Oryon verified #62 optimum: cores [2..7] (2P + 4p), avoiding core 0/1 IRQ noise.
-     * #1519: On 4..7-core hosts, strictly avoid cpu0 (IRQ core) via [1..ncpu-1]; fallback <4. */
-    int target;
-    if (ncpu >= 8)      target = (int)(2u + (wid % 6u));
-    else if (ncpu >= 4) target = (int)(1u + (wid % (uint32_t)(ncpu - 1)));
-    else                target = (int)(wid % (uint32_t)ncpu);
+    long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t ncpu = (ncpu_l > 0) ? (uint32_t)ncpu_l : 0u;
+    if (ncpu > Q4_T2_MAX_TOPO_CPUS) ncpu = Q4_T2_MAX_TOPO_CPUS;
+    uint64_t freqs[Q4_T2_MAX_TOPO_CPUS];
+    memset(freqs, 0, sizeof(freqs));
+    for (uint32_t c = 0u; c < ncpu; c++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            unsigned long long khz = 0ULL;
+            if (fscanf(f, "%llu", &khz) == 1) {
+                freqs[c] = (uint64_t)khz;
+            }
+            fclose(f);
+        }
+    }
+    q4_tier2_rank_cpu_topology(freqs, ncpu, n_workers, out);
+#else
+    (void)n_workers;
+    if (out) memset(out, 0, sizeof(*out));
+#endif
+}
+
+static void pin_worker_core(const q4_tier2_engine_t *eng, uint32_t wid) {
+#if defined(__linux__)
+    if (!eng || eng->topo.n_pool == 0u) return;
+    int target = (int)eng->topo.pool_cpus[wid % eng->topo.n_pool];
     cpu_set_t cs;
     CPU_ZERO(&cs);
     CPU_SET(target, &cs);
     (void)sched_setaffinity(0, sizeof(cs), &cs);
 #else
+    (void)eng;
     (void)wid;
 #endif
 }
@@ -2689,7 +2783,7 @@ static void run_worker_phase(q4_tier2_engine_t *eng, uint32_t wid) {
             const uint8_t *eb = eng->cur_job->weights_ptr;
             const uint32_t inter = eng->inter_dim;
             uint32_t r0 = 0u, r1 = 0u;
-            t2_prime_row_range(inter, wid, nw, &r0, &r1);
+            q4_tier2_compute_row_range(&eng->topo, inter, wid, nw, &r0, &r1);
             if (r0 >= r1) break;
             t2_dispatch_mat_rows(eng->cur_kind_g, ed->gate_qtype, ed->layout_mode, ed->flags,
                                  ed->scale_exp_bias, eb + ed->gate_off, ed->gate_plane_off,
@@ -2711,7 +2805,7 @@ static void run_worker_phase(q4_tier2_engine_t *eng, uint32_t wid) {
             const uint8_t *eb = eng->cur_job->weights_ptr;
             const uint32_t inter = eng->inter_dim;
             uint32_t r0 = 0u, r1 = 0u;
-            t2_prime_row_range(Q4_T2_DIM, wid, nw, &r0, &r1);
+            q4_tier2_compute_row_range(&eng->topo, Q4_T2_DIM, wid, nw, &r0, &r1);
             if (r0 >= r1) break;
             t2_dispatch_mat_rows(eng->cur_kind_d, ed->down_qtype, ed->layout_mode, ed->flags,
                                  ed->scale_exp_bias, eb + ed->down_off, ed->down_plane_off,
@@ -2762,7 +2856,7 @@ static void *t2_worker_entry(void *vp) {
     t2_warg_t a = *(const t2_warg_t *)vp;
     free(vp);
     q4_tier2_engine_t *eng = a.eng;
-    pin_worker_core(a.wid);
+    pin_worker_core(eng, a.wid);
 #if defined(__ANDROID__)
     if (a.wid < Q4_T2_MAX_THREADS) {
         atomic_store_explicit(&eng->worker_tids[a.wid], (int32_t)syscall(SYS_gettid), memory_order_release);
@@ -2845,6 +2939,7 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     atomic_init(&eng->active_threads, 1u);
     eng->cur_nw    = 1u;
     eng->inter_dim = inter_dim;
+    t2_probe_host_cpu_topology(n_threads, &eng->topo);
     pthread_mutex_init(&eng->mu, NULL);
     pthread_cond_init(&eng->cv_done, NULL);
     q4_prewake_init(&eng->prewake);

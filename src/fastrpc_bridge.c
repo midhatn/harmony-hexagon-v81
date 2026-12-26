@@ -8461,6 +8461,7 @@ static inline uint64_t mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+#ifdef Q4_ENABLE_TEST_MOCKS
 static void cpu_ref_fill_logits(const int32_t ascii_tok[128],
                                 uint64_t state_hash, int32_t tok, uint32_t pos,
                                 uint32_t vocab, float *out, bool noisy_draft,
@@ -8487,6 +8488,7 @@ static void cpu_ref_fill_logits(const int32_t ascii_tok[128],
         if (alt != top0 && alt < vocab) out[alt] = 4.0f - 0.45f * (float)k;
     }
 }
+#endif /* Q4_ENABLE_TEST_MOCKS */
 
 static uint64_t estimate_kv_bytes(uint32_t max_ctx, uint32_t resident_toks,
                                   uint32_t kv_fmt, bool with_mtp) {
@@ -19403,6 +19405,7 @@ uint32_t q4_engine_dfly2_shortlist_m(const q4_engine_t *eng) {
     return m;
 }
 
+#ifdef Q4_ENABLE_TEST_MOCKS
 void q4_engine_set_mock_dfly2(q4_engine_t *eng, bool enable) {
     if (!eng) return;
     eng->mock_dfly2 = enable;
@@ -19473,6 +19476,7 @@ void q4_engine_set_mock_tree_verify(q4_engine_t *eng, bool enable, bool force_bi
         eng->dsp_caps &= ~Q4_DSP_CAP_TREE_VERIFY_K8;
     }
 }
+#endif /* Q4_ENABLE_TEST_MOCKS */
 
 void q4_engine_get_spec_fused_stats(const q4_engine_t *eng,
                                     uint64_t *out_fused_calls,
@@ -20384,6 +20388,7 @@ static int engine_forward_impl(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
     float *tmp_ref_logits = want_greedy ? (float *)malloc((size_t)vocab * sizeof(float)) : NULL;
 #if !defined(Q4_CPU_REF)
     if (!eng->cfg.cpu_ref_mode) {
@@ -20484,6 +20489,16 @@ static int engine_forward_impl(q4_engine_t *eng,
     if (eng_buf_owned) free(eng_buf);
     ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
     return 0;
+#else
+    /* [C-2]: Production builds NEVER synthesize canned mock logits when DSP/host-ref is inactive. */
+    if (eng_job >= 0) (void)q4_engram_wait(eng->engram, eng_job);
+    if (eng_buf_owned) free(eng_buf);
+    ple_finish_consumed_slot(eng, ple_slot_kind, start_pos + n_tok);
+    (void)want_greedy; (void)tree; (void)verify_nomut; (void)all_logits;
+    (void)out_logits; (void)out_greedy_toks; (void)capture_taps;
+    (void)hist_tokens; (void)hist_len; (void)vocab; (void)tokens;
+    return -1;
+#endif /* Q4_ENABLE_TEST_MOCKS */
 }
 
 bool q4_engine_supports_layer_major(const q4_engine_t *eng) {
@@ -22351,9 +22366,17 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     uint64_t sim_st = mix64(eng->cur_state_hash ^ ((uint64_t)(uint32_t)prev_token + step_idx));
     cpu_ref_fill_logits(eng->ascii_tok, sim_st, prev_token, pos, eng->hw.vocab_size, out_logits, true, 3u);
     return 0;
+#else
+    (void)prev_token; (void)pos; (void)step_idx;
+    return -1;
+#endif
 }
 
 static int engine_dflash2_ingest_at(q4_engine_t *eng,
@@ -22591,6 +22614,7 @@ uint32_t q4_engine_dflash2_max_draft(const q4_engine_t *eng) {
     return q4_engine_supports_df2_b16(eng) ? Q4_DF_MAX_DRAFT_B16 : Q4_DF_MAX_DRAFT;
 }
 
+#ifdef Q4_ENABLE_TEST_MOCKS
 void q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps) {
     if (!eng) return;
     eng->dsp_caps = caps;
@@ -22605,6 +22629,7 @@ void q4_engine_set_mock_df2_block_size(q4_engine_t *eng, uint32_t block_size) {
         eng->df_hdr.block_size = block_size;
     }
 }
+#endif /* Q4_ENABLE_TEST_MOCKS */
 
 int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
                                int32_t anchor_token,
@@ -22738,6 +22763,10 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     float *tmp_row = out_logits ? NULL : (float *)malloc((size_t)vocab * sizeof(float));
     if (!out_logits && !tmp_row) return -1;
     const bool frs_filter = (eng->frspec_active && !eng->frspec_dyn.overflow);
@@ -22761,6 +22790,11 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
     free(tmp_row);
     /* #1413: DFlash2 drafting is read-only over committed context; dflash2_kv_pos advances only on ingest/commit */
     return 0;
+#else
+    (void)blk_sz; (void)vocab; (void)anchor_token; (void)anchor_pos;
+    (void)out_sel_probs;
+    return -1;
+#endif
 }
 
 int q4_engine_dflash2_draft(q4_engine_t *eng,
@@ -22910,6 +22944,10 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     /* CPU-ref mock dual-anchor chain starting at slot 1 from anchor1_mtp_token */
     float *tmp_row = out_tail_logits ? NULL : (float *)malloc((size_t)vocab * sizeof(float));
     if (!out_tail_logits && !tmp_row) return -1;
@@ -22933,6 +22971,11 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
     }
     free(tmp_row);
     return 0;
+#else
+    (void)n_tail; (void)vocab; (void)anchor0_token; (void)anchor1_mtp_token;
+    (void)anchor_pos; (void)out_tail_probs;
+    return -1;
+#endif
 }
 
 /* ============================================================================
@@ -23287,6 +23330,10 @@ int q4_engine_dfly2_draft(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     /* Pure CPU-ref deterministic DFly2 proposal path (honors grammar_mask when active) */
     float *tmp_row = (float *)malloc((size_t)vocab * sizeof(float));
     if (!tmp_row) return -1;
@@ -23321,6 +23368,11 @@ int q4_engine_dfly2_draft(q4_engine_t *eng,
     }
     free(tmp_row);
     return 0;
+#else
+    (void)vocab; (void)anchor_token; (void)anchor_pos; (void)eff_m;
+    (void)out_sel_probs; (void)out_conf_probs; (void)out_used_w2;
+    return -1;
+#endif
 }
 
 bool q4_io_ctrl_extract_draft_top2(const q4_io_ctrl_slab_t *slab,
@@ -24003,6 +24055,10 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         return 0;
     }
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     /* CPU-ref mock top-2 draft (exact bimodal fork rescue test support for [UNIT-32C]!) */
     float *tmp_row = (float *)malloc((size_t)vocab * sizeof(float));
     if (!tmp_row) return -1;
@@ -24038,6 +24094,11 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
     /* #1413: DFlash2 top-2 drafting is read-only over committed context; dflash2_kv_pos advances only on ingest/commit */
     if (out_has_top2) *out_has_top2 = true;
     return 0;
+#else
+    (void)vocab; (void)anchor_token; (void)anchor_pos;
+    (void)out_tok2; (void)out_p1; (void)out_p2;
+    return -1;
+#endif
 }
 
 /* EG-B3 (#1655): Request general ancestor-closed K<=8 Astra-Tree directly from DSP / host-ref / mock! */
@@ -24162,6 +24223,10 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
     }
 #endif
 
+#ifdef Q4_ENABLE_TEST_MOCKS
+#if !defined(Q4_CPU_REF)
+    if (!eng->cfg.cpu_ref_mode) return -1;
+#endif
     if (!eng->mock_astra_tree) return 0;
 
     /* 3. CPU-ref mock multi-way K<=8 Astra-Tree (deterministic 3-way root fork + depth-2 branches
@@ -24217,6 +24282,10 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
     }
     if (out_has_astra) *out_has_astra = true;
     return 0;
+#else
+    (void)anchor_pos;
+    return -1;
+#endif
 }
 
 int q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,

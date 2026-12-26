@@ -17,10 +17,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #ifndef O_DIRECT
 #define O_DIRECT 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
 #endif
 
 typedef struct kvs_gather_job {
@@ -163,32 +171,108 @@ int32_t q4_kv_streamer_prefetch_target_for_gdn(uint32_t trunk_layer) {
     return (q >= 0 && q < (int32_t)Q4_KV_STREAMER_QSA_LAYERS) ? q : -1;
 }
 
-static int kvs_ensure_fd_locked(q4_kv_streamer_t *ks) {
-    if (ks->fd >= 0) return 0;
-    if (!ks->backing_path[0]) {
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !tmp[0]) tmp = "/tmp";
-        snprintf(ks->backing_path, sizeof(ks->backing_path),
-                 "%s/q4_kv_stream_%d_%p.bin", tmp, (int)getpid(), (void *)ks);
-        ks->owns_backing_file = true;
+static uint64_t kvs_temp_entropy_u64(void) {
+    uint64_t v = 0ULL;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) != (long)sizeof(v)) {
+        v = 0ULL;
     }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+#endif
+    static _Atomic uint64_t s_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec tr = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &tr);
+    v ^= (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+       ^ (((uint64_t)tr.tv_sec * 1000000000ULL) + (uint64_t)tr.tv_nsec)
+       ^ ((uint64_t)getpid() << 32u)
+       ^ (seq * 0x9E3779B97F4A7C15ULL);
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    v ^= (v >> 31u);
+    return (v != 0ULL) ? v : 0xA0761D6478BD642FULL;
+}
+
+static const char *kvs_resolve_temp_dir(void) {
+    const char *d = getenv("HARMONY_CACHE_DIR");
+    if (d && d[0]) return d;
+    d = getenv("TMPDIR");
+    if (d && d[0]) return d;
+#if defined(__ANDROID__)
+    return NULL;
+#else
+    return "/tmp";
+#endif
+}
+
+static int kvs_open_exclusive_nofollow(const char *path, bool want_o_direct, bool *out_o_direct) {
+    if (out_o_direct) *out_o_direct = false;
+    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
 #if O_DIRECT != 0
-    if (ks->want_o_direct) {
-        int fd = open(ks->backing_path, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0600);
+    if (want_o_direct) {
+        int fd = open(path, base_flags | O_DIRECT, 0600);
         if (fd >= 0) {
-            ks->fd = fd;
-            ks->o_direct_active = true;
-            if (ks->want_unlink_on_open && unlink(ks->backing_path) == 0) {
-                ks->unlinked_on_open = true;
-            }
-            return 0;
+            if (out_o_direct) *out_o_direct = true;
+            return fd;
+        }
+        if (errno == EEXIST || errno == ELOOP || errno == ENOENT || errno == EACCES) {
+            return -1;
         }
     }
+#else
+    (void)want_o_direct;
 #endif
-    int fd2 = open(ks->backing_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
-    if (fd2 < 0) return -1;
-    ks->fd = fd2;
-    ks->o_direct_active = false;
+    return open(path, base_flags, 0600);
+}
+
+static int kvs_ensure_fd_locked(q4_kv_streamer_t *ks) {
+    if (ks->fd >= 0) return 0;
+
+    int fd = -1;
+    bool od = false;
+    if (!ks->backing_path[0]) {
+        const char *tmp = kvs_resolve_temp_dir();
+        if (!tmp) return -1;
+        for (int attempt = 0; attempt < 32; attempt++) {
+            uint64_t rnd = kvs_temp_entropy_u64();
+            int wr = snprintf(ks->backing_path, sizeof(ks->backing_path),
+                              "%s/q4_kv_stream_%016llx.bin",
+                              tmp, (unsigned long long)rnd);
+            if (wr <= 0 || (size_t)wr >= sizeof(ks->backing_path)) {
+                ks->backing_path[0] = '\0';
+                return -1;
+            }
+            fd = kvs_open_exclusive_nofollow(ks->backing_path, ks->want_o_direct, &od);
+            if (fd >= 0) {
+                ks->owns_backing_file = true;
+                break;
+            }
+            if (errno != EEXIST) {
+                ks->backing_path[0] = '\0';
+                return -1;
+            }
+        }
+        if (fd < 0) {
+            ks->backing_path[0] = '\0';
+            return -1;
+        }
+    } else {
+        struct stat st;
+        if (lstat(ks->backing_path, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return -1; /* Reject symlinks / non-regular files */
+            if (unlink(ks->backing_path) != 0) return -1;
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+        fd = kvs_open_exclusive_nofollow(ks->backing_path, ks->want_o_direct, &od);
+        if (fd < 0) return -1;
+    }
+
+    ks->fd = fd;
+    ks->o_direct_active = od;
     if (ks->want_unlink_on_open && unlink(ks->backing_path) == 0) {
         ks->unlinked_on_open = true;
     }

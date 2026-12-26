@@ -166,7 +166,7 @@ typedef struct q4_rf_header {
     int32_t  bos_token_id;
     int32_t  eos_token_id;
     int32_t  pad_token_id;
-    uint32_t reserved_tok;
+    int32_t  im_end_token_id;        /* 0 => unset (legacy Qwen3.5 fallback); -1 => disabled; >0 => explicit */
 
     /* File layout offsets & counts */
     uint32_t tensor_count;

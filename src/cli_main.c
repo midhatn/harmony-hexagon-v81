@@ -143,7 +143,7 @@ static void print_usage(const char *prog) {
         "  --abba                      With --bench: interleaved A-B-B-A fast vs --ref-c\n"
         "  --nop-perturb-check         Compare SHA-256 logits: fast vs Q4_STEP_FLAG_NOP_PERTURB\n"
         "  --test-suspend-resume <N>   Run N back-to-back zero-OOM suspend/resume 0-ULP & FD-leak cycles\n"
-        "  --suspend-state <path>      Optional .q4state path for --test-suspend-resume (def: /data/local/tmp/q4_suspend_test.q4state)\n"
+        "  --suspend-state <path>      Required .q4state path when --test-suspend-resume is used\n"
         "  --verify-golden <dir>       Run golden token IDs & dump logits/rollback audit\n"
         "  --tokens <csv>              Comma-separated token IDs for --verify-golden\n"
         "  --info                      Print container metadata, qtypes & ScaleAuditStats\n"
@@ -965,7 +965,7 @@ int main(int argc, char **argv) {
     bool mode_bench_gdn_pp = false;
     bool mode_bench_vk_qsa_tile = false;
     uint32_t test_suspend_iters = 0u;
-    const char *suspend_state_path = "/data/local/tmp/q4_suspend_test.q4state";
+    const char *suspend_state_path = NULL;
     int  bench_kernel_id = -1;
     uint32_t bench_kernel_k = 64u;
     uint32_t bench_kernel_iters = 10u;
@@ -1950,7 +1950,12 @@ int main(int argc, char **argv) {
                     (unsigned long long)lst.warmseed_rows);
         }
     } else if (test_suspend_iters > 0u) {
-        rc = run_test_suspend_resume(&ecfg, &eng, test_suspend_iters, suspend_state_path, verify_tokens_csv);
+        if (!suspend_state_path || !suspend_state_path[0]) {
+            fprintf(stderr, "ERROR: --test-suspend-resume requires explicit --suspend-state <path>\n");
+            rc = 2;
+        } else {
+            rc = run_test_suspend_resume(&ecfg, &eng, test_suspend_iters, suspend_state_path, verify_tokens_csv);
+        }
     } else if (mode_bench_gdn_pp || bench_kernel_id >= 0) {
         if (mode_bench_gdn_pp) {
             const uint32_t ks[2] = { 64u, 128u };

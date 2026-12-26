@@ -3731,7 +3731,7 @@ static void test_vision_phase2(void) {
         tsq[0] = 1; tsq[1] = 2; tsq[2] = (int32_t)Q4_VIS_TOK_VISION_START;
         for (int j = 0; j < 49; j++) tsq[3 + j] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
         tsq[52] = (int32_t)Q4_VIS_TOK_VISION_END;
-        q4_vis_span_t ssq = { 1u, 7u, 7u, NULL };
+        q4_vis_span_t ssq = { 1u, 7u, 7u, NULL, 0u };
         int32_t p3[53 * 3]; int32_t delta = 0;
         CHECK(q4_vis_build_pos3d(tsq, 53u, &ssq, 1u, p3, &delta) == 0 &&
               delta == -42 && p3[3*3 + 0] == 3 && p3[(3+48)*3 + 1] == 9 &&
@@ -3742,7 +3742,7 @@ static void test_vision_phase2(void) {
         trect[0] = 5; trect[1] = (int32_t)Q4_VIS_TOK_VISION_START;
         for (int j = 0; j < 96; j++) trect[2 + j] = (int32_t)Q4_VIS_TOK_IMAGE_PAD;
         trect[98] = (int32_t)Q4_VIS_TOK_VISION_END; trect[99] = 6;
-        q4_vis_span_t srect = { 1u, 8u, 12u, NULL };
+        q4_vis_span_t srect = { 1u, 8u, 12u, NULL, 0u };
         int32_t pr3[100 * 3];
         CHECK(q4_vis_build_pos3d(trect, 100u, &srect, 1u, pr3, &delta) == 0 &&
               delta == -84 && pr3[(2 + 12 + 5)*3 + 0] == 2 &&
@@ -25141,13 +25141,13 @@ static void test_v210_1476_multiframe_video_mrope_host(void) {
 
             /* Expanded HTTP/CLI dual-queue layout: images[] = {IMAGE0, IMAGE1}, videos[] = {V0_p0, V0_p1, V1(whole)} */
             q4_vis_span_t img_q[2] = {
-                { 1u, 2u, 3u, emb_i0 },
-                { 1u, 2u, 2u, emb_i1 }
+                { 1u, 2u, 3u, emb_i0, 0u },
+                { 1u, 2u, 2u, emb_i1, 0u }
             };
             q4_vis_span_t vid_q[3] = {
-                { 1u, 2u, 2u, emb_v0 },
-                { 1u, 2u, 2u, emb_v0 + (size_t)4u * Q4_HIDDEN_SIZE },
-                { 2u, 1u, 2u, emb_v1 }
+                { 1u, 2u, 2u, emb_v0, 0u },
+                { 1u, 2u, 2u, emb_v0 + (size_t)4u * Q4_HIDDEN_SIZE, 0u },
+                { 2u, 1u, 2u, emb_v1, 0u }
             };
             /* Legacy flat layout (all images before all videos) MUST fail on [VIDEO0, IMAGE0] */
             q4_vis_span_t flat_bad[5] = { img_q[0], img_q[1], vid_q[0], vid_q[1], vid_q[2] };

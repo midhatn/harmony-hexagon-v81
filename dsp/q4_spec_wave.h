@@ -124,6 +124,8 @@ typedef struct q4_spec_wave_ops_s {
 
 /* SM8850 V7 fq1p5 unique routed expert occupancy u(K) for K in [1..16]. */
 float q4_wave_sm8850_unique_experts(uint32_t k);
+/* Analytical unique-expert occupancy E[u(K)] = E * (1 - (1 - top_k/E)^K) for arbitrary MoE geometry. */
+float q4_wave_unique_experts_analytical(uint32_t k, uint32_t n_experts, uint32_t top_k);
 
 /* DSpark confidence-scheduled ragged K in [1..16] + BigMoMo UFS cost pruner. */
 int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,

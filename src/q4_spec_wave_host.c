@@ -7,11 +7,50 @@
  * Strictly valid ISO C11, zero heap allocations, fail-closed validation,
  * lock-free acquire/release SPSC consumer & async PLE prefetch mailbox driver.
  */
+#define _GNU_SOURCE
 #include "q4_spec_wave_host.h"
 
+#include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
+
+static uint64_t wave_host_draw_entropy_u64(void) {
+    uint64_t v = 0ULL;
+    bool got = false;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) == (long)sizeof(v)) got = true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+    got = true;
+#endif
+    if (!got) {
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            if (read(rfd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0ULL;
+            close(rfd);
+        }
+    }
+    static _Atomic uint64_t s_wh_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_wh_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    struct timespec tm = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &tm);
+    uint64_t z = v
+               ^ (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+               ^ (((uint64_t)tm.tv_sec * 1000000000ULL) + (uint64_t)tm.tv_nsec)
+               ^ ((uint64_t)getpid() << 32u)
+               ^ (seq * 0x9E3779B97F4A7C15ULL);
+    uint64_t out = q4_wave_splitmix64(&z);
+    return (out != 0ULL) ? out : 0xA0761D6478BD642FULL;
+}
 
 static inline float host_clampf(float x, float lo, float hi) {
     if (!isfinite(x)) return lo;
@@ -153,6 +192,8 @@ int q4_wave_host_prepare_wave(q4_wave_host_ctx_t *ctx,
     shm->sample_cfg = ctx->sample_cfg;
     if (seed_override != 0ULL) {
         shm->sample_cfg.base_seed = seed_override;
+    } else if (shm->sample_cfg.base_seed == 0ULL) {
+        shm->sample_cfg.base_seed = wave_host_draw_entropy_u64();
     }
     shm->dspark_cfg = ctx->dspark_cfg;
 

@@ -70,15 +70,15 @@ static q4_fastrpc_dl_tbl_t g_fastrpc_tbl;
 
 static void fastrpc_dl_load_once(void) {
     /* Try bare soname first per Android 16 SP-HAL public.libraries.txt policy,
-     * then probe vendor/system/staging fallback candidates validating all required
-     * symbols on each candidate rather than giving up after the first dlopen(). */
+     * then probe read-only vendor/system fallback candidates validating all required
+     * symbols on each candidate rather than giving up after the first dlopen().
+     * Never probe world-writable / shell-writable staging directories. */
     static const char *const k_candidates[] = {
         "libcdsprpc.so",
         "/vendor/lib64/libcdsprpc.so",
         "/system/lib64/libcdsprpc.so",
         "/vendor/lib/libcdsprpc.so",
-        "/system/lib/libcdsprpc.so",
-        "/data/local/tmp/q4/libcdsprpc.so"
+        "/system/lib/libcdsprpc.so"
     };
 
     for (size_t i = 0u; i < sizeof(k_candidates) / sizeof(k_candidates[0]); i++) {

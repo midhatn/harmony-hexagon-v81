@@ -221,7 +221,7 @@ typedef struct q4_vlocr_header {
     uint32_t gdn_conv_kernel;        /* @208 4 */
     uint32_t full_attn_interval;     /* @212 4 */
     uint64_t gqa_layer_mask;         /* @216 bit l == 1 => GQA, 0 => GDN */
-    uint32_t llm_reserved0;          /* @224 0 */
+    int32_t  im_end_token_id;        /* @224 0 => unset (resolve from tok_table / Qwen fallback); -1 => disabled */
     uint32_t llm_reserved1;          /* @228 0 */
 
     /* [232..263] Special Tokens */
@@ -336,7 +336,7 @@ typedef struct q4_vlocr_gen_opts {
     uint32_t rep_guard_max_period; /* max cycle period checked (default 32, 0 disables) */
     uint32_t rep_guard_min_repeats;/* stop after N consecutive repeats (default 4) */
     bool     stop_on_eos;          /* default true */
-    bool     stop_on_im_end;       /* default true (stops on Qwen3.5 <|im_end|> 248046) */
+    bool     stop_on_im_end;       /* default true (header/tok-table driven <|im_end|>) */
     uint32_t n_stop_tokens;        /* optional extra stop token count (<= Q4_VLOCR_MAX_STOP_TOKENS) */
     int32_t  stop_token_ids[Q4_VLOCR_MAX_STOP_TOKENS];
 } q4_vlocr_gen_opts_t;

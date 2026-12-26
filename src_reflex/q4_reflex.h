@@ -97,10 +97,10 @@ typedef struct q4_reflex_sample_cfg {
     float    temperature;          /* <= 0.0f => exact greedy argmax */
     uint32_t top_k;                /* 0 => disabled */
     float    top_p;                /* <= 0.0f or >= 1.0f => disabled */
-    uint64_t seed;                 /* SplitMix64 seed */
+    uint64_t seed;                 /* SplitMix64 seed (0 = draw live OS entropy) */
     /* Extra stop tokens & repetition / loop guards (zero-initialized = safe defaults) */
     int32_t  stop_token_ids[Q4_RF_MAX_STOP_TOKENS];
-    uint32_t n_stop_tokens;        /* 0 => default (hdr.eos_token_id + Qwen3.5 <|im_end|> 248046) */
+    uint32_t n_stop_tokens;        /* 0 => default (hdr.eos_token_id + header/fallback <|im_end|>) */
     float    repeat_penalty;       /* <= 1.0f (incl. 0.0f) => disabled; > 1.0f penalizes recent tokens */
     uint32_t repeat_last_n;        /* 0 => default 64 when repeat_penalty > 1.0f */
     bool     ignore_eos;           /* true => ignore EOS, <|im_end|>, and stop_token_ids */
@@ -155,6 +155,8 @@ typedef void (*q4_reflex_layer_cb)(uint32_t layer_idx,
 
 void q4_reflex_cfg_default(q4_reflex_cfg_t *cfg);
 void q4_reflex_sample_cfg_default(q4_reflex_sample_cfg_t *scfg);
+/* Resolve sampling seed: non-zero returns explicit deterministic seed; 0 draws live OS entropy. */
+uint64_t q4_reflex_resolve_seed(uint64_t requested_seed);
 
 int  q4_reflex_open(const char *q4rf_path,
                     const q4_reflex_cfg_t *cfg_opt,

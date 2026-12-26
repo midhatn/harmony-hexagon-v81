@@ -10,12 +10,18 @@
 #include "q4_tts_supertonic3.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 
 #if defined(__aarch64__)
 #include <sys/auxv.h>
@@ -74,7 +80,58 @@ struct q4_tts_ctx_s {
     _Atomic bool        abort_requested;
     _Atomic uint32_t    st3_last_chunks;
     _Atomic bool        st3_last_aborted;
+    uint64_t            explicit_seed;
 };
+
+uint64_t q4_aud_resolve_seed(uint64_t requested_seed) {
+    if (requested_seed != 0ULL) return requested_seed;
+    uint64_t v = 0ULL;
+    bool got = false;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) == (long)sizeof(v)) got = true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+    got = true;
+#endif
+    if (!got) {
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            if (read(rfd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0ULL;
+            close(rfd);
+        }
+    }
+    static _Atomic uint64_t s_aud_ent_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_aud_ent_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t z = v
+               ^ q4_aud_now_ns()
+               ^ (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+               ^ ((uint64_t)getpid() << 32u)
+               ^ (seq * 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31u);
+    return (z != 0ULL) ? z : 0xA0761D6478BD642FULL;
+}
+
+static uint64_t silma_parse_seed_from_hint(const char *hint) {
+    if (!hint || !hint[0]) return 0ULL;
+    const char *p = strstr(hint, "seed=");
+    if (!p) return 0ULL;
+    if (p > hint && p[-1] != ';' && p[-1] != ',' && p[-1] != ' ') return 0ULL;
+    p += 5u;
+    if (!isdigit((unsigned char)*p)) return 0ULL;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+void q4_tts_set_seed(q4_tts_ctx_t *ctx, uint64_t seed) {
+    if (!ctx) return;
+    ctx->explicit_seed = seed;
+    if (ctx->audar) {
+        q4_tts_audar_set_seed(ctx->audar, seed);
+    }
+}
 
 /* =========================================================================
  * 1. UTF-8 Character Vocab (Preserving Arabic Letters + Tashkeel Diacritics)
@@ -1156,10 +1213,23 @@ static int tts_synthesize_f32_core(q4_tts_ctx_t *ctx,
         return Q4_AUD_ERR_OOM;
     }
 
-    uint64_t seed = 1469598103934665603ULL;
-    for (uint32_t i = 0u; i < n_tok; i++) {
-        seed ^= (uint64_t)tok_ids[i];
-        seed *= 1099511628211ULL;
+    uint64_t req_seed = silma_parse_seed_from_hint(lang_hint_opt);
+    if (req_seed == 0ULL) req_seed = ctx->explicit_seed;
+    uint64_t seed = 0ULL;
+    if (req_seed != 0ULL) {
+        /* Explicit non-zero seed: 100% deterministic for reproducible tests */
+        seed = req_seed;
+        for (uint32_t i = 0u; i < n_tok; i++) {
+            seed ^= (uint64_t)tok_ids[i];
+            seed *= 1099511628211ULL;
+        }
+    } else {
+        /* seed == 0 (unspecified): draw live OS entropy so repeated calls vary naturally */
+        seed = q4_aud_resolve_seed(0ULL);
+        for (uint32_t i = 0u; i < n_tok; i++) {
+            seed ^= (uint64_t)tok_ids[i];
+            seed *= 1099511628211ULL;
+        }
     }
     fill_gaussian(x_mel, mel_elems, seed);
 
