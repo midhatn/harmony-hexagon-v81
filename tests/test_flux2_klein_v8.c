@@ -786,6 +786,163 @@ static void test_dsp_cv2_host_failclosed(void) {
 }
 #endif
 
+static void test_v41_etn2_repack_and_swiglu(void) {
+    /* Verify v4.1 Track 5B-FLUX2 ET_N/2=32 lossless (+0 B, 0-ULP) repacker,
+     * logical dequantizer, all 4 SwiGLU+quant modes, and fail-closed guards! */
+    const uint32_t M = 7u, N = 256u, N_out = 128u, K = 256u;
+    const uint32_t nb128 = N_out >> 7;
+    const uint32_t ng64  = N_out >> 6;
+
+    float *X    = (float *)malloc((size_t)M * K * sizeof(float));
+    float *W    = (float *)malloc((size_t)N * K * sizeof(float));
+    float *W_dq_orig = (float *)malloc((size_t)N * K * sizeof(float));
+    float *W_dq_log  = (float *)malloc((size_t)N * K * sizeof(float));
+    float *Y_orig    = (float *)malloc((size_t)M * N * sizeof(float));
+    float *Y_sw_ref  = (float *)malloc((size_t)M * N_out * sizeof(float));
+    float *Y_sw_f32  = (float *)malloc((size_t)M * N_out * sizeof(float));
+    int8_t  *Y_a8    = (int8_t  *)malloc((size_t)M * N_out);
+    uint8_t *Y_u8    = (uint8_t *)malloc((size_t)M * N_out);
+    uint8_t *Y_g64   = (uint8_t *)malloc((size_t)M * N_out);
+    float   *sc_a8   = (float   *)malloc((size_t)M * nb128 * sizeof(float));
+    int32_t *sm_a8   = (int32_t *)malloc((size_t)M * nb128 * sizeof(int32_t));
+    float   *sc_u8   = (float   *)malloc((size_t)M * nb128 * sizeof(float));
+    float   *sc_g64  = (float   *)malloc((size_t)M * ng64  * sizeof(float));
+    CHECK(X && W && W_dq_orig && W_dq_log && Y_orig && Y_sw_ref && Y_sw_f32 &&
+          Y_a8 && Y_u8 && Y_g64 && sc_a8 && sm_a8 && sc_u8 && sc_g64, "etn2 alloc");
+    if (!X || !W || !W_dq_orig || !W_dq_log || !Y_orig || !Y_sw_ref || !Y_sw_f32 ||
+        !Y_a8 || !Y_u8 || !Y_g64 || !sc_a8 || !sm_a8 || !sc_u8 || !sc_g64) {
+        free(sc_g64); free(sc_u8); free(sm_a8); free(sc_a8);
+        free(Y_g64); free(Y_u8); free(Y_a8); free(Y_sw_f32); free(Y_sw_ref);
+        free(Y_orig); free(W_dq_log); free(W_dq_orig); free(W); free(X);
+        return;
+    }
+
+    for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = next_f32(-1.2f, 1.2f);
+    for (size_t i = 0u; i < (size_t)N * K; i++) W[i] = next_f32(-0.15f, 0.15f);
+
+    /* Test BOTH S8_CHAINED+FWHT64 AND W4_G64_CROT+SVD-r32! */
+    for (int kind = 0; kind < 2; kind++) {
+        size_t sz = 0u;
+        uint8_t *orig = (kind == 0) ? make_s8_chained_blob(W, N, K, 128u, 1, &sz)
+                                    : make_w4_g64_svd_blob(W, N, K, 32u, &sz);
+        CHECK(orig != NULL, "etn2 build orig blob");
+        if (!orig) continue;
+
+        uint8_t *repacked = (uint8_t *)malloc(sz);
+        size_t out_sz = 0u;
+        CHECK(repacked != NULL, "etn2 alloc repacked");
+        if (repacked) {
+            CHECK(q4_img_flux2k_v8_repack_cv2_to_etn2(orig, sz, repacked, sz, &out_sz) == Q4_OK,
+                  "repack_cv2_to_etn2 succeeds");
+            CHECK(out_sz == sz, "ETN2 repack has +0 B weight bloat");
+
+            q4_hmx_cv2_hdr_t rh;
+            CHECK(q4_img_flux2k_v8_verify_cv2_blob(repacked, out_sz, &rh) == Q4_OK,
+                  "repacked ETN2 blob passes verify+CRC32");
+            CHECK((rh.flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0u, "ETN2 flag set");
+
+            /* 0-ULP bit-exact logical weight preservation! */
+            CHECK(q4_img_flux2k_v8_dequant_cv2(orig, sz, W_dq_orig, (size_t)N * K) == Q4_OK, "dequant orig");
+            CHECK(q4_img_flux2k_v8_dequant_cv2_logical(repacked, out_sz, W_dq_log, (size_t)N * K) == Q4_OK,
+                  "dequant_cv2_logical");
+            CHECK(memcmp(W_dq_orig, W_dq_log, (size_t)N * K * sizeof(float)) == 0,
+                  "0-ULP lossless ETN2 repack weight parity");
+
+            /* Compute reference unfused GEMM -> SwiGLU on orig blob */
+            CHECK(q4_img_flux2k_v8_gemm_cv2_ref(orig, sz, X, Y_orig, NULL, M, N, 0, 1.0f) == Q4_OK, "orig gemm");
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t n = 0u; n < N_out; n++) {
+                    float g = Y_orig[(size_t)m * N + n];
+                    float u = Y_orig[(size_t)m * N + N_out + n];
+                    Y_sw_ref[(size_t)m * N_out + n] = (g / (1.0f + expf(-g))) * u;
+                }
+            }
+
+            /* Run all 4 ETN2 SwiGLU output modes */
+            CHECK(q4_img_flux2k_v8_swiglu_cv2_ref(repacked, out_sz, X, M, Q4_IMG_ETN2_OUT_F32,
+                                                  Y_sw_f32, N_out, NULL, 0u, NULL, 0u, 1.0f) == Q4_OK,
+                  "swiglu_cv2_ref F32");
+            float merr = 0.0f;
+            for (size_t i = 0u; i < (size_t)M * N_out; i++) {
+                float e = fabsf(Y_sw_f32[i] - Y_sw_ref[i]);
+                if (e > merr) merr = e;
+            }
+            CHECK(merr == 0.0f, "ETN2 SwiGLU F32 bit-exact vs unfused GEMM+SwiGLU");
+
+            CHECK(q4_img_flux2k_v8_swiglu_cv2_ref(repacked, out_sz, X, M, Q4_IMG_ETN2_OUT_A8_BLK128,
+                                                  Y_a8, N_out, sc_a8, nb128, sm_a8, nb128, 1.0f) == Q4_OK,
+                  "swiglu_cv2_ref A8_BLK128");
+            CHECK(q4_img_flux2k_v8_swiglu_cv2_ref(repacked, out_sz, X, M, Q4_IMG_ETN2_OUT_U8_BLK128,
+                                                  Y_u8, N_out, sc_u8, nb128, NULL, 0u, 1.0f) == Q4_OK,
+                  "swiglu_cv2_ref U8_BLK128");
+            CHECK(q4_img_flux2k_v8_swiglu_cv2_ref(repacked, out_sz, X, M, Q4_IMG_ETN2_OUT_U8_G64,
+                                                  Y_g64, N_out, sc_g64, ng64, NULL, 0u, 1.0f) == Q4_OK,
+                  "swiglu_cv2_ref U8_G64");
+
+            int xor_bad = 0, sum_bad = 0;
+            for (size_t i = 0u; i < (size_t)M * N_out; i++) {
+                if (Y_u8[i] != (uint8_t)((uint8_t)Y_a8[i] ^ 0x80u)) xor_bad++;
+            }
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t b = 0u; b < nb128; b++) {
+                    int32_t s = 0;
+                    for (uint32_t c = 0u; c < 128u; c++) s += (int32_t)Y_a8[(size_t)m * N_out + b * 128u + c];
+                    if (s != sm_a8[(size_t)m * nb128 + b]) sum_bad++;
+                }
+            }
+            CHECK(xor_bad == 0 && sum_bad == 0, "A8/U8 xor80 + sum_a exact invariants");
+
+#ifdef Q4_TEST_LINK_DSP_CV2
+            /* Also exercise portable DSP C11 entry point q4_img_crouton_v2_swiglu_run under ASan/TSan! */
+            uint8_t *al_blob = (uint8_t *)aligned_alloc(128u, (out_sz + 127u) & ~(size_t)127u);
+            float   *dsp_f32 = (float   *)aligned_alloc(128u, (((size_t)M * N_out * sizeof(float)) + 127u) & ~(size_t)127u);
+            if (al_blob && dsp_f32) {
+                memcpy(al_blob, repacked, out_sz);
+                q4_img_cv2_swiglu_params_t sp;
+                memset(&sp, 0, sizeof(sp));
+                sp.blob_va64  = (uint64_t)(uintptr_t)al_blob;
+                sp.blob_bytes = out_sz;
+                sp.x_va       = (uint64_t)(uintptr_t)X;
+                sp.y_va       = (uint64_t)(uintptr_t)dsp_f32;
+                sp.m_tokens   = M;
+                sp.y_stride   = N_out;
+                sp.out_mode   = (uint32_t)Q4_IMG_CV2_SWIGLU_OUT_F32;
+                CHECK(q4_img_crouton_v2_swiglu_run(NULL, &sp, NULL) == Q4_OK, "DSP host swiglu_run OK");
+                float dmerr = 0.0f;
+                for (size_t i = 0u; i < (size_t)M * N_out; i++) {
+                    float e = fabsf(dsp_f32[i] - Y_sw_ref[i]);
+                    if (e > dmerr) dmerr = e;
+                }
+                CHECK(dmerr < 1e-4f, "DSP host swiglu_run matches ref (<1e-4)");
+            }
+            free(dsp_f32);
+            free(al_blob);
+#endif
+            /* Fail-closed checks: non-ETN2 blob rejected by swiglu_cv2_ref, CRC32 tamper rejected,
+             * unknown flag bit rejected, invalid N=128 (N_out%128!=0) rejected! */
+            CHECK(q4_img_flux2k_v8_swiglu_cv2_ref(orig, sz, X, M, Q4_IMG_ETN2_OUT_F32,
+                                                  Y_sw_f32, N_out, NULL, 0u, NULL, 0u, 1.0f) == Q4_ERR_INVALID_ARG,
+                  "non-ETN2 blob rejected by swiglu_cv2_ref");
+            repacked[200] ^= 0x40u;
+            CHECK(q4_img_flux2k_v8_verify_cv2_blob(repacked, out_sz, NULL) != Q4_OK,
+                  "ETN2 CRC32 tamper rejected");
+            repacked[200] ^= 0x40u;
+            rh.flags |= (1u << 12);
+            CHECK(q4_hmx_cv2_validate_hdr(&rh, out_sz) != 0, "unknown future flag bit rejected");
+            CHECK(q4_hmx_cv2_etn2_dims_valid(128u) == 0 && q4_hmx_cv2_etn2_dims_valid(192u) == 0 &&
+                  q4_hmx_cv2_etn2_dims_valid(256u) == 1 && q4_hmx_cv2_etn2_dims_valid(18432u) == 1 &&
+                  q4_hmx_cv2_etn2_dims_valid(19456u) == 1, "ETN2 dims validation exact");
+            free(repacked);
+        }
+        free(orig);
+    }
+
+    free(sc_g64); free(sc_u8); free(sm_a8); free(sc_a8);
+    free(Y_g64); free(Y_u8); free(Y_a8); free(Y_sw_f32); free(Y_sw_ref);
+    free(Y_orig); free(W_dq_log); free(W_dq_orig); free(W); free(X);
+    printf("[V8-5] v4.1 ET_N/2=32 lossless repack (+0 B, 0-ULP), SwiGLU 4-mode ref & fail-closed: OK\n");
+}
+
 int main(void) {
     printf("=== Harmony V8 Q4_HMX_CROTON_V2 + FLUX.2-klein-4B + Arabic Glyph Host Test ===\n");
     test_cv2_abi_and_gemm();
@@ -794,6 +951,7 @@ int main(void) {
 #ifdef Q4_TEST_LINK_DSP_CV2
     test_dsp_cv2_host_failclosed();
 #endif
+    test_v41_etn2_repack_and_swiglu();
     printf("=== SUMMARY: fails=%d (%s) ===\n", g_fails, g_fails == 0 ? "ALL_PASS" : "FAILED");
     return (g_fails == 0) ? 0 : 1;
 }

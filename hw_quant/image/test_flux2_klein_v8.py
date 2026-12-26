@@ -60,6 +60,8 @@ class TestCroutonV2ABIAndMath(unittest.TestCase):
         self.assertEqual(_macro_int("Q4_LAYOUT_HMX_CROTON_V2"), cv2.Q4_LAYOUT_HMX_CROTON_V2)
         self.assertEqual(_macro_int("Q4_SWZ_HMX_CROTON_V2_S8"), cv2.Q4_SWZ_HMX_CROTON_V2_S8)
         self.assertEqual(_macro_int("Q4_SWZ_HMX_CROTON_V2_W4"), cv2.Q4_SWZ_HMX_CROTON_V2_W4)
+        self.assertEqual(_macro_int("Q4_SWZ_HMX_CROTON_V2_S8_ETN2"), cv2.Q4_SWZ_HMX_CROTON_V2_S8_ETN2)
+        self.assertEqual(_macro_int("Q4_SWZ_HMX_CROTON_V2_W4_ETN2"), cv2.Q4_SWZ_HMX_CROTON_V2_W4_ETN2)
         self.assertEqual(_macro_int("Q4_HMX_CV2_CROT_32X64_BYTES"), cv2.Q4_HMX_CV2_CROT_32X64_BYTES)
         self.assertEqual(_macro_int("Q4_HMX_CV2_CROT_64X64_BYTES"), cv2.Q4_HMX_CV2_CROT_64X64_BYTES)
         self.assertEqual(_macro_int("Q4_HMX_CV2_W4_64X64_BYTES"), cv2.Q4_HMX_CV2_W4_64X64_BYTES)
@@ -199,6 +201,84 @@ class TestCroutonV2ABIAndMath(unittest.TestCase):
         with self.assertRaises(ValueError):
             cv2.verify_crouton_v2_blob(bytes(bad_svd))
 
+    def test_etn2_swiglu_interleave_zero_bloat_lossless_repack_and_fail_closed(self) -> None:
+        rng = np.random.default_rng(404)
+        n_out, k = 256, 512
+        w_cat = rng.normal(0.0, 1.0 / math.sqrt(k), size=(2 * n_out, k)).astype(np.float32)
+        u_lr = rng.normal(0.0, 0.25, size=(2 * n_out, 8)).astype(np.float32)
+        v_lr = rng.normal(0.0, 0.25, size=(8, k)).astype(np.float32)
+        w_spiky = w_cat + u_lr @ v_lr
+
+        # 1. Interleave / deinterleave bijection
+        w_il = cv2.interleave_etn2_rows(w_cat)
+        np.testing.assert_array_equal(cv2.deinterleave_etn2_rows(w_il), w_cat)
+        # Verify tile 0 = [gate[0:32], up[0:32]], tile 1 = [gate[32:64], up[32:64]]
+        np.testing.assert_array_equal(w_il[0:32], w_cat[0:32])
+        np.testing.assert_array_equal(w_il[32:64], w_cat[n_out:n_out + 32])
+        np.testing.assert_array_equal(w_il[64:96], w_cat[32:64])
+        np.testing.assert_array_equal(w_il[96:128], w_cat[n_out + 32:n_out + 64])
+
+        # 2. +0 B bloat & 0-ULP lossless repack across S8_CHAINED, S8_G64, W4_G64+SVD (FP16 & BF16)
+        for name, pack_fn in (
+            ("s8_chained", lambda m, **kw: cv2.pack_crouton_v2_s8_chained(m, k_tile=256, fwht64=True, **kw)),
+            ("s8_g64", lambda m, **kw: cv2.pack_crouton_v2_s8_g64(m, fwht64=True, **kw)),
+            ("w4_svd_f16", lambda m, **kw: cv2.pack_crouton_v2_w4_g64_svd(m, svd_rank=32, svd_qtype=cv2.Q4_QT_F16, **kw)),
+            ("w4_svd_bf16", lambda m, **kw: cv2.pack_crouton_v2_w4_g64_svd(m, svd_rank=32, svd_qtype=cv2.Q4_QT_BF16, fwht64=True, **kw)),
+        ):
+            b_std, _, _ = pack_fn(w_spiky, etn2_swiglu=False)
+            b_etn, _, _ = pack_fn(w_spiky, etn2_swiglu=True)
+            self.assertEqual(len(b_etn), len(b_std), f"{name}: ETN2 must have +0 B weight bloat")
+
+            b_rep = cv2.repack_crouton_v2_to_etn2(b_std)
+            self.assertEqual(len(b_rep), len(b_std), f"{name}: lossless repack must have +0 B bloat")
+            h_rep = cv2.verify_crouton_v2_blob(b_rep)
+            self.assertTrue((h_rep["flags"] & cv2.Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0)
+            # 0-ULP exact match between dequant(std) and dequant(repacked, deinterleave=True)!
+            dq_std = cv2.dequant_crouton_v2_blob(b_std)
+            dq_rep = cv2.dequant_crouton_v2_blob(b_rep, deinterleave=True)
+            np.testing.assert_array_equal(dq_rep, dq_std, err_msg=f"{name}: lossless repack must be 0-ULP exact!")
+            # Idempotent re-repack
+            self.assertEqual(cv2.repack_crouton_v2_to_etn2(b_rep), b_rep)
+
+        # 3. 0-ULP lossless pair merge (TE gate_proj + up_proj -> single ETN2 blob)
+        w_g = w_cat[:n_out]
+        w_u = w_cat[n_out:]
+        for name, pack_fn in (
+            ("pair_s8c", lambda m: cv2.pack_crouton_v2_s8_chained(m, k_tile=256)),
+            ("pair_s8g", lambda m: cv2.pack_crouton_v2_s8_g64(m)),
+            ("pair_w4", lambda m: cv2.pack_crouton_v2_w4_g64_svd(m, svd_rank=0)),
+        ):
+            bg, _, _ = pack_fn(w_g)
+            bu, _, _ = pack_fn(w_u)
+            b_pair = cv2.repack_crouton_v2_pair_to_etn2(bg, bu)
+            dq_pair = cv2.dequant_crouton_v2_blob(b_pair, deinterleave=True)
+            dq_cat = np.concatenate([cv2.dequant_crouton_v2_blob(bg), cv2.dequant_crouton_v2_blob(bu)], axis=0)
+            np.testing.assert_array_equal(dq_pair, dq_cat, err_msg=f"{name}: pair merge must be 0-ULP exact!")
+
+        # 4. Fail-closed validation: odd N/32, N%128!=0 (e.g., n_out=64 or 96 or 192), unknown flags
+        for bad_n_rows in (64, 128, 192, 384):
+            with self.assertRaises(ValueError):
+                cv2.validate_etn2_dims(bad_n_rows)
+        w_bad = rng.normal(0.0, 0.05, size=(128, 256)).astype(np.float32)  # n_out=64 (not %128!)
+        b_small, _, _ = cv2.pack_crouton_v2_s8_chained(w_bad, k_tile=256)
+        with self.assertRaises(ValueError):
+            cv2.repack_crouton_v2_to_etn2(b_small)
+        # Force ETN2 flag on invalid n_rows=128 (n_out=64) and verify fail-closed rejection!
+        bad_flag_blob = bytearray(b_small)
+        old_f = struct.unpack_from("<I", bad_flag_blob, 8)[0]
+        struct.pack_into("<I", bad_flag_blob, 8, old_f | cv2.Q4_HMX_CV2_FLAG_ETN2_SWIGLU)
+        crc_bf = zlib.crc32(memoryview(bad_flag_blob)[cv2.Q4_HMX_CV2_HDR_BYTES:]) & 0xFFFFFFFF
+        struct.pack_into("<I", bad_flag_blob, 88, crc_bf)
+        with self.assertRaises(ValueError):
+            cv2.verify_crouton_v2_blob(bytes(bad_flag_blob))
+        # Force unknown flag bit (1 << 15) and verify fail-closed rejection!
+        unk_flag_blob = bytearray(b_small)
+        struct.pack_into("<I", unk_flag_blob, 8, old_f | (1 << 15))
+        crc_uf = zlib.crc32(memoryview(unk_flag_blob)[cv2.Q4_HMX_CV2_HDR_BYTES:]) & 0xFFFFFFFF
+        struct.pack_into("<I", unk_flag_blob, 88, crc_uf)
+        with self.assertRaises(ValueError):
+            cv2.verify_crouton_v2_blob(bytes(unk_flag_blob))
+
 
 @unittest.skipUnless(_HAS_F2V8, "pack_flux2_klein_v8 requires torch & safetensors")
 class TestFlux2KleinV8Packer(unittest.TestCase):
@@ -334,6 +414,35 @@ class TestFlux2KleinV8Packer(unittest.TestCase):
                 if td["role_id"] == f2v8.pk.Q4_IMG_ROLE_TE_EMBED_TOKENS:
                     pro_embed_qt = td["qtype"]
             self.assertEqual(pro_embed_qt, f2v8.pk.Q4_QT_BF16)
+
+            # Verify v4.1 ET_N/2=32 bundle round-trip + lossless container repack from v4.0.0!
+            out_etn2 = root / "bundle_etn2"
+            mf_etn2 = f2v8.pack_flux2_klein_v8_bundle(
+                dit_src=dit_src,
+                te_src=te_src,
+                vae_src=vae_src,
+                out_dir=out_etn2,
+                profile="v8_universal_8gb",
+                te_max_layers=2,
+                svd_rank_override=32,
+                etn2_swiglu=True,
+            )
+            v_dit_e = f2v8.verify_q4im_v8_container(Path(mf_etn2["components"]["dit"]["path"]))
+            v_te_e = f2v8.verify_q4im_v8_container(Path(mf_etn2["components"]["te"]["path"]))
+            self.assertTrue((v_dit_e["flags"] & f2v8.Q4_IMG_FLAG_ETN2_SWIGLU) != 0)
+            self.assertTrue((v_te_e["flags"] & f2v8.Q4_IMG_FLAG_ETN2_SWIGLU) != 0)
+            self.assertEqual(v_dit_e["etn2_verified"], 2)  # 1 double block x (img + txt mlp_up)
+            self.assertEqual(v_te_e["etn2_verified"], 2)   # 2 TE layers x fused gate_up
+
+            # Lossless repack of v4.0.0 DiT & TE containers -> ETN2 (exact +0 B weight bloat on DiT!)
+            rep_dit = out_dir / "repacked_dit_etn2.q4img"
+            rep_te = out_dir / "repacked_te_etn2.q4img"
+            r_dit = f2v8.repack_q4im_v8_to_etn2(dit_path, rep_dit)
+            r_te = f2v8.repack_q4im_v8_to_etn2(te_path, rep_te)
+            self.assertEqual(r_dit["repacked_etn2_tensors"], 2)
+            self.assertEqual(r_te["repacked_etn2_tensors"], 2)
+            self.assertEqual(rep_dit.stat().st_size, dit_path.stat().st_size)
+            self.assertLessEqual(rep_te.stat().st_size, te_path.stat().st_size)
 
 
 if __name__ == "__main__":
