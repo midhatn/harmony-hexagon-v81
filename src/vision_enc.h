@@ -28,7 +28,9 @@ extern "C" {
 #define Q4_VIS_MAX_IMG_DIM        8192u                 /* max width or height */
 #define Q4_VIS_MAX_DECODED_PIXELS (32u * 1024u * 1024u) /* 32 MP (~96 MiB RGB) */
 #define Q4_VIS_MOBILE_MAX_PIXELS       1048576u              /* 1024 merged toks default mobile cap */
-#define Q4_VIS_MOBILE_VID_MAX_PIXELS   4194304u              /* 4096 merged video toks mobile cap */
+#define Q4_VIS_MOBILE_VID_MAX_PIXELS   4194304u              /* 2048 merged video toks (4M vol-px) mobile cap */
+#define Q4_VIS_VID_STILL_BUDGET_THRESH 524288u               /* <=256-tok still-preset budget triggers multi-frame scaling */
+#define Q4_VIS_VID_MIN_FRAME_PIXELS    65536u                /* 64 spatial toks/frame floor before still-preset scaling */
 #define Q4_VIS_MAX_IMAGES_PER_REQ      16u
 #define Q4_VIS_MAX_TOTAL_SPANS         1024u                 /* Dynamic cap across images + video pairs */
 #define Q4_VIS_DEFAULT_VIDEO_FPS       2.0
@@ -224,15 +226,16 @@ int q4_vis_mrope_rotate_head(float *head, uint32_t head_dim,
                              int32_t pos_t, int32_t pos_h, int32_t pos_w);
 
 /* ============================================================================
- * Native Video Encoding & Zero-DT_NEEDED Frame Extraction (v47)
+ * Native Video Encoding & Zero-DT_NEEDED Frame Extraction (v47 / v4.1)
  * ============================================================================ */
 typedef struct q4_vis_video_frames_s {
-    q4_vis_image_t *frames;     /* [n_frames] RGB24 frames */
+    q4_vis_image_t *frames;         /* [n_frames] RGB24 frames */
     uint32_t        n_frames;
-    uint32_t       *indices;    /* [n_frames] 0-based source frame indices */
-    double          meta_fps;   /* source or effective FPS for midpoint timestamps */
-    uint32_t        src_w;
-    uint32_t        src_h;
+    uint32_t       *indices;        /* [n_frames] 0-based source frame or ms timestamps (with meta_fps) */
+    double          meta_fps;       /* source or timestamp tick rate for q4_vis_compute_timestamps() */
+    uint32_t        src_w;          /* upright display width (post-rotation) */
+    uint32_t        src_h;          /* upright display height (post-rotation) */
+    double         *timestamps_sec; /* [n_frames] exact captured frame timestamps in seconds (optional) */
 } q4_vis_video_frames_t;
 
 void q4_vis_video_frames_free(q4_vis_video_frames_t *vf);
@@ -245,10 +248,22 @@ int  q4_vis_sample_frame_indices(uint32_t total_num_frames, double src_fps,
 int  q4_vis_compute_timestamps(const uint32_t *indices, uint32_t n_frames,
                                double meta_fps,
                                double *out_timestamps, uint32_t *out_nt);
+int  q4_vis_compute_timestamps_sec(const double *frame_timestamps_sec, uint32_t n_frames,
+                                   double *out_timestamps, uint32_t *out_nt);
+int  q4_vis_compute_timestamps_midpoint(uint32_t n_frames, double meta_fps,
+                                        double *out_timestamps, uint32_t *out_nt);
+uint64_t q4_vis_scale_video_max_pixels(uint32_t n_frames, uint64_t max_pixels);
+uint64_t q4_vis_video_budget_from_per_frame(uint32_t n_frames, uint32_t per_frame_max_pixels);
 int  q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
                                uint32_t align, uint32_t temporal_factor,
                                uint64_t min_pixels, uint64_t max_pixels,
                                uint32_t *out_w, uint32_t *out_h);
+int  q4_vis_rotate_rgb24(const uint8_t *src, uint32_t w, uint32_t h,
+                         int32_t rotation_cw_deg, uint8_t *dst,
+                         uint32_t *out_w, uint32_t *out_h);
+int  q4_vis_plan_uniform_timestamps_us(int64_t duration_us, double target_fps,
+                                       uint32_t max_frames,
+                                       int64_t *out_target_us, uint32_t *out_count);
 
 /* Expand one image (grid_t=1) or video (grid_t=nt) into grid_t per-pair M-RoPE spans */
 int  q4_vis_expand_emb_to_spans(const q4_vis_emb_t *emb,

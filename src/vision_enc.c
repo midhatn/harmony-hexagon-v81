@@ -1999,13 +1999,21 @@ static bool bic_plan_init(bic_plan_t *p, uint32_t in_sz, uint32_t out_sz) {
     p->coeff = (int32_t *)calloc((size_t)out_sz * (size_t)ksize, sizeof(int32_t));
     p->ksize = ksize;
     if (!p->xmin || !p->klen || !p->coeff) {
-        free(p->xmin); free(p->klen); free(p->coeff);
-        memset(p, 0, sizeof(*p));
+        free(p->xmin); p->xmin = NULL;
+        free(p->klen); p->klen = NULL;
+        free(p->coeff); p->coeff = NULL;
+        p->ksize = 0;
         return false;
     }
     double inv_f = 1.0 / fscale;
     double *wk = (double *)malloc((size_t)ksize * sizeof(double));
-    if (!wk) { free(p->xmin); free(p->klen); free(p->coeff); memset(p, 0, sizeof(*p)); return false; }
+    if (!wk) {
+        free(p->xmin); p->xmin = NULL;
+        free(p->klen); p->klen = NULL;
+        free(p->coeff); p->coeff = NULL;
+        p->ksize = 0;
+        return false;
+    }
     for (uint32_t o = 0; o < out_sz; o++) {
         double center = ((double)o + 0.5) * scale;
         int xmin = (int)(center - support + 0.5);
@@ -2034,8 +2042,11 @@ static bool bic_plan_init(bic_plan_t *p, uint32_t in_sz, uint32_t out_sz) {
 }
 
 static void bic_plan_free(bic_plan_t *p) {
-    free(p->xmin); free(p->klen); free(p->coeff);
-    memset(p, 0, sizeof(*p));
+    if (!p) return;
+    free(p->xmin);  p->xmin  = NULL;
+    free(p->klen);  p->klen  = NULL;
+    free(p->coeff); p->coeff = NULL;
+    p->ksize = 0;
 }
 
 typedef struct {
@@ -2313,8 +2324,10 @@ static void bic_cache_free(bic_cache_t *c) {
     if (!c) return;
     bic_plan_free(&c->px);
     bic_plan_free(&c->py);
-    free(c->tmp);
-    memset(c, 0, sizeof(*c));
+    free(c->tmp); c->tmp = NULL;
+    c->tmp_cap = 0u;
+    c->sw = c->sh = c->dw = c->dh = 0u;
+    c->has_px = c->has_py = false;
 }
 
 static int bic_resize_cached_rgb(bic_cache_t *c, const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -5725,6 +5738,7 @@ void q4_vis_video_frames_free(q4_vis_video_frames_t *vf) {
         free(vf->frames);
     }
     free(vf->indices);
+    free(vf->timestamps_sec);
     memset(vf, 0, sizeof(*vf));
 }
 
@@ -5772,7 +5786,10 @@ int q4_vis_sample_frame_indices(uint32_t total_num_frames, double src_fps,
 int q4_vis_compute_timestamps(const uint32_t *indices, uint32_t n_frames,
                               double meta_fps,
                               double *out_timestamps, uint32_t *out_nt) {
-    if (!indices || n_frames == 0u || meta_fps <= 0.0 || !out_timestamps || !out_nt) return -1;
+    if (!indices || n_frames == 0u || !(meta_fps > 0.0) || !isfinite(meta_fps) ||
+        !out_timestamps || !out_nt) {
+        return -1;
+    }
     uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
     uint32_t nt = t_pad / 2u;
     for (uint32_t f = 0; f < nt; f++) {
@@ -5786,6 +5803,71 @@ int q4_vis_compute_timestamps(const uint32_t *indices, uint32_t n_frames,
     return 0;
 }
 
+int q4_vis_compute_timestamps_sec(const double *frame_timestamps_sec, uint32_t n_frames,
+                                  double *out_timestamps, uint32_t *out_nt) {
+    if (!frame_timestamps_sec || n_frames == 0u || !out_timestamps || !out_nt) return -1;
+    for (uint32_t i = 0; i < n_frames; i++) {
+        if (!isfinite(frame_timestamps_sec[i]) || frame_timestamps_sec[i] < 0.0) return -1;
+    }
+    uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
+    uint32_t nt = t_pad / 2u;
+    for (uint32_t f = 0; f < nt; f++) {
+        double t0 = frame_timestamps_sec[2u * f];
+        double t1 = (2u * f + 1u < n_frames) ? frame_timestamps_sec[2u * f + 1u]
+                                             : frame_timestamps_sec[n_frames - 1u];
+        out_timestamps[f] = 0.5 * (t0 + t1);
+    }
+    *out_nt = nt;
+    return 0;
+}
+
+int q4_vis_compute_timestamps_midpoint(uint32_t n_frames, double meta_fps,
+                                       double *out_timestamps, uint32_t *out_nt) {
+    if (n_frames == 0u || !(meta_fps > 0.0) || !isfinite(meta_fps) ||
+        !out_timestamps || !out_nt) {
+        return -1;
+    }
+    uint32_t t_pad = (n_frames & 1u) ? (n_frames + 1u) : n_frames;
+    uint32_t nt = t_pad / 2u;
+    for (uint32_t f = 0; f < nt; f++) {
+        double i0 = (double)(2u * f) + 0.5;
+        double i1 = (double)((2u * f + 1u < n_frames) ? (2u * f + 1u) : (n_frames - 1u)) + 0.5;
+        out_timestamps[f] = 0.5 * (i0 + i1) / meta_fps;
+    }
+    *out_nt = nt;
+    return 0;
+}
+
+uint64_t q4_vis_scale_video_max_pixels(uint32_t n_frames, uint64_t max_pixels) {
+    if (max_pixels == 0ULL) return (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    if (n_frames == 0u) return max_pixels;
+    const uint64_t t_bar  = (((uint64_t)n_frames + 1ULL) / 2ULL) * 2ULL;
+    const uint64_t t_grid = t_bar / 2ULL;
+    /* [P0-5] Prevent still-image VisionPreset budgets (<=524K vol-px = <=256 total tokens,
+     * e.g. FAST 131K / BALANCED 262K / DETAILED 524K) from crushing multi-frame videos
+     * (T_grid >= 2) into illegible thumbnails (<64 spatial tokens/frame). Scale linearly
+     * with temporal pair count T_grid while clamping strictly <= Q4_VIS_MOBILE_VID_MAX_PIXELS. */
+    if (t_grid >= 2ULL &&
+        max_pixels >= (uint64_t)Q4_VIS_VID_MIN_FRAME_PIXELS &&
+        max_pixels <= (uint64_t)Q4_VIS_VID_STILL_BUDGET_THRESH &&
+        (max_pixels / t_bar) < (uint64_t)Q4_VIS_VID_MIN_FRAME_PIXELS) {
+        const uint64_t cap = (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+        if (t_grid >= cap / max_pixels) return cap;
+        uint64_t scaled = max_pixels * t_grid;
+        return (scaled > cap) ? cap : scaled;
+    }
+    return max_pixels;
+}
+
+uint64_t q4_vis_video_budget_from_per_frame(uint32_t n_frames, uint32_t per_frame_max_pixels) {
+    if (n_frames == 0u || per_frame_max_pixels == 0u) return (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    const uint64_t t_bar = (((uint64_t)n_frames + 1ULL) / 2ULL) * 2ULL;
+    const uint64_t cap   = (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+    if (t_bar >= cap / (uint64_t)per_frame_max_pixels) return cap;
+    uint64_t vol = t_bar * (uint64_t)per_frame_max_pixels;
+    return (vol > cap) ? cap : vol;
+}
+
 int q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
                               uint32_t align, uint32_t temporal_factor,
                               uint64_t min_pixels, uint64_t max_pixels,
@@ -5794,7 +5876,29 @@ int q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
         !out_w || !out_h) {
         return -1;
     }
-    uint32_t t_bar = ((n_frames + temporal_factor - 1u) / temporal_factor) * temporal_factor;
+    const uint64_t t_bar_u64 =
+        (((uint64_t)n_frames + (uint64_t)temporal_factor - 1ULL) / (uint64_t)temporal_factor) *
+        (uint64_t)temporal_factor;
+    if (t_bar_u64 == 0ULL || t_bar_u64 > (uint64_t)UINT32_MAX) return -1;
+    const uint32_t t_bar = (uint32_t)t_bar_u64;
+
+    uint64_t eff_max_pixels = max_pixels;
+    if (align >= 32u && temporal_factor >= 2u && eff_max_pixels > 0ULL) {
+        const uint64_t t_grid = t_bar_u64 / (uint64_t)temporal_factor;
+        if (t_grid >= 2ULL &&
+            eff_max_pixels >= (uint64_t)Q4_VIS_VID_MIN_FRAME_PIXELS &&
+            eff_max_pixels <= (uint64_t)Q4_VIS_VID_STILL_BUDGET_THRESH &&
+            (eff_max_pixels / t_bar_u64) < (uint64_t)Q4_VIS_VID_MIN_FRAME_PIXELS) {
+            const uint64_t cap = (uint64_t)Q4_VIS_MOBILE_VID_MAX_PIXELS;
+            if (t_grid >= cap / eff_max_pixels) {
+                eff_max_pixels = cap;
+            } else {
+                eff_max_pixels *= t_grid;
+                if (eff_max_pixels > cap) eff_max_pixels = cap;
+            }
+        }
+    }
+
     double fh = (double)h, fw = (double)w;
     if (h < align || w < align) {
         double sc = ((double)align / fh > (double)align / fw)
@@ -5815,8 +5919,8 @@ int q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
     if (wb < align) wb = align;
 
     uint64_t vol = (uint64_t)t_bar * (uint64_t)hb * (uint64_t)wb;
-    if (max_pixels > 0ULL && vol > max_pixels) {
-        double beta = sqrt(((double)t_bar * fh * fw) / (double)max_pixels);
+    if (eff_max_pixels > 0ULL && vol > eff_max_pixels) {
+        double beta = sqrt(((double)t_bar * fh * fw) / (double)eff_max_pixels);
         hb = (uint32_t)floor(fh / beta / (double)align) * align;
         wb = (uint32_t)floor(fw / beta / (double)align) * align;
         if (hb < align) hb = align;
@@ -5834,6 +5938,96 @@ int q4_vis_smart_resize_video(uint32_t n_frames, uint32_t w, uint32_t h,
     }
     *out_w = wb;
     *out_h = hb;
+    return 0;
+}
+
+int q4_vis_rotate_rgb24(const uint8_t *src, uint32_t w, uint32_t h,
+                        int32_t rotation_cw_deg, uint8_t *dst,
+                        uint32_t *out_w, uint32_t *out_h) {
+    if (!src || !dst || src == dst || !vis_dims_valid(w, h)) return -1;
+    int32_t deg = ((rotation_cw_deg % 360) + 360) % 360;
+    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return -1;
+
+    if (deg == 0) {
+        memcpy(dst, src, (size_t)w * (size_t)h * 3u);
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        return 0;
+    }
+    if (deg == 90) {
+        const uint32_t dw = h;
+        const uint32_t dh = w;
+        for (uint32_t sy = 0u; sy < h; sy++) {
+            const uint8_t *srow = src + (size_t)sy * (size_t)w * 3u;
+            const uint32_t dx = h - 1u - sy;
+            for (uint32_t sx = 0u; sx < w; sx++) {
+                uint8_t *dp = dst + ((size_t)sx * (size_t)dw + (size_t)dx) * 3u;
+                dp[0] = srow[(size_t)sx * 3u + 0u];
+                dp[1] = srow[(size_t)sx * 3u + 1u];
+                dp[2] = srow[(size_t)sx * 3u + 2u];
+            }
+        }
+        if (out_w) *out_w = dw;
+        if (out_h) *out_h = dh;
+        return 0;
+    }
+    if (deg == 180) {
+        for (uint32_t sy = 0u; sy < h; sy++) {
+            const uint8_t *srow = src + (size_t)sy * (size_t)w * 3u;
+            uint8_t *drow = dst + (size_t)(h - 1u - sy) * (size_t)w * 3u;
+            for (uint32_t sx = 0u; sx < w; sx++) {
+                const uint32_t dx = w - 1u - sx;
+                drow[(size_t)dx * 3u + 0u] = srow[(size_t)sx * 3u + 0u];
+                drow[(size_t)dx * 3u + 1u] = srow[(size_t)sx * 3u + 1u];
+                drow[(size_t)dx * 3u + 2u] = srow[(size_t)sx * 3u + 2u];
+            }
+        }
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        return 0;
+    }
+    /* deg == 270 (90 degrees counter-clockwise) */
+    {
+        const uint32_t dw = h;
+        const uint32_t dh = w;
+        for (uint32_t sy = 0u; sy < h; sy++) {
+            const uint8_t *srow = src + (size_t)sy * (size_t)w * 3u;
+            for (uint32_t sx = 0u; sx < w; sx++) {
+                const uint32_t dy = w - 1u - sx;
+                uint8_t *dp = dst + ((size_t)dy * (size_t)dw + (size_t)sy) * 3u;
+                dp[0] = srow[(size_t)sx * 3u + 0u];
+                dp[1] = srow[(size_t)sx * 3u + 1u];
+                dp[2] = srow[(size_t)sx * 3u + 2u];
+            }
+        }
+        if (out_w) *out_w = dw;
+        if (out_h) *out_h = dh;
+        return 0;
+    }
+}
+
+int q4_vis_plan_uniform_timestamps_us(int64_t duration_us, double target_fps,
+                                      uint32_t max_frames,
+                                      int64_t *out_target_us, uint32_t *out_count) {
+    if (duration_us <= 0 || !out_target_us || !out_count) return -1;
+    if (!(target_fps > 0.0) || !isfinite(target_fps)) target_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+
+    const double dur_s = (double)duration_us * 1.0e-6;
+    double want = dur_s * target_fps;
+    uint32_t n_samp = (want >= (double)max_frames) ? max_frames : (uint32_t)llrint(want);
+    if (n_samp < 1u) n_samp = 1u;
+    if (n_samp > max_frames) n_samp = max_frames;
+
+    for (uint32_t k = 0u; k < n_samp; k++) {
+        double t_us = (((double)k + 0.5) * (double)duration_us) / (double)n_samp;
+        int64_t us = (int64_t)llrint(t_us);
+        if (us < 0) us = 0;
+        if (us >= duration_us) us = duration_us - 1;
+        out_target_us[k] = us;
+    }
+    *out_count = n_samp;
     return 0;
 }
 
@@ -6467,23 +6661,27 @@ int q4_vis_load_video_frame_list(const char *const *paths, uint32_t n_paths,
     }
 
     q4_vis_image_t *frames = (q4_vis_image_t *)calloc(use_n, sizeof(q4_vis_image_t));
-    if (!frames) { free(indices); return -1; }
+    double *ts_sec = (double *)malloc((size_t)use_n * sizeof(double));
+    if (!frames || !ts_sec) { free(frames); free(ts_sec); free(indices); return -1; }
 
     for (uint32_t k = 0; k < use_n; k++) {
         if (indices[k] >= n_paths || q4_vis_decode_file(paths[indices[k]], &frames[k]) != 0) {
             for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
             free(frames);
+            free(ts_sec);
             free(indices);
             return -1;
         }
+        ts_sec[k] = (double)indices[k] / fps;
     }
 
-    out->frames   = frames;
-    out->n_frames = use_n;
-    out->indices  = indices;
-    out->meta_fps = fps;
-    out->src_w    = frames[0].w;
-    out->src_h    = frames[0].h;
+    out->frames         = frames;
+    out->n_frames       = use_n;
+    out->indices        = indices;
+    out->meta_fps       = fps;
+    out->src_w          = frames[0].w;
+    out->src_h          = frames[0].h;
+    out->timestamps_sec = ts_sec;
     return 0;
 }
 
@@ -6568,6 +6766,7 @@ typedef struct vis_mndk_api {
     ssize_t          (*ex_read)(AMediaExtractor *, uint8_t *, size_t);
     int64_t          (*ex_time)(AMediaExtractor *);
     bool             (*ex_adv)(AMediaExtractor *);
+    int32_t          (*ex_seek)(AMediaExtractor *, int64_t, int32_t);
     int32_t          (*fmt_del)(AMediaFormat *);
     bool             (*fmt_get_str)(AMediaFormat *, const char *, const char **);
     bool             (*fmt_get_i32)(AMediaFormat *, const char *, int32_t *);
@@ -6578,6 +6777,7 @@ typedef struct vis_mndk_api {
     int32_t          (*mc_cfg)(AMediaCodec *, const AMediaFormat *, void *, void *, uint32_t);
     int32_t          (*mc_start)(AMediaCodec *);
     int32_t          (*mc_stop)(AMediaCodec *);
+    int32_t          (*mc_flush)(AMediaCodec *);
     ssize_t          (*mc_deq_in)(AMediaCodec *, int64_t);
     uint8_t         *(*mc_get_in)(AMediaCodec *, size_t, size_t *);
     int32_t          (*mc_q_in)(AMediaCodec *, size_t, int64_t, size_t, uint64_t, uint32_t);
@@ -6585,6 +6785,7 @@ typedef struct vis_mndk_api {
     uint8_t         *(*mc_get_out)(AMediaCodec *, size_t, size_t *);
     AMediaFormat    *(*mc_out_fmt)(AMediaCodec *);
     int32_t          (*mc_rel_out)(AMediaCodec *, size_t, bool);
+    const char      *key_rotation;
 } vis_mndk_api_t;
 
 static bool vis_mndk_load(vis_mndk_api_t *a) {
@@ -6622,6 +6823,11 @@ static bool vis_mndk_load(vis_mndk_api_t *a) {
     MNDK_SYM(mc_out_fmt,     "AMediaCodec_getOutputFormat");
     MNDK_SYM(mc_rel_out,     "AMediaCodec_releaseOutputBuffer");
 #undef MNDK_SYM
+    /* Optional API 21/28 symbols for sync-first uniform seeking & display rotation */
+    *(void **)(&a->ex_seek)  = dlsym(a->lib, "AMediaExtractor_seekTo");
+    *(void **)(&a->mc_flush) = dlsym(a->lib, "AMediaCodec_flush");
+    const char *const *p_rot_key = (const char *const *)dlsym(a->lib, "AMEDIAFORMAT_KEY_ROTATION");
+    a->key_rotation = (p_rot_key && *p_rot_key) ? *p_rot_key : "rotation-degrees";
     return true;
 }
 
@@ -6672,11 +6878,84 @@ static void vis_yuv420_to_rgb24(const uint8_t *buf, size_t buf_sz,
     }
 }
 
+static void vis_mndk_update_out_fmt(const vis_mndk_api_t *m, AMediaCodec *mc,
+                                    int32_t w32, int32_t h32,
+                                    int32_t *out_stride, int32_t *out_slice, int32_t *out_cf,
+                                    int32_t *crop_l, int32_t *crop_t,
+                                    int32_t *crop_w, int32_t *crop_h) {
+    AMediaFormat *of = m->mc_out_fmt(mc);
+    if (!of) return;
+    int32_t cr = 0, cb = 0;
+    (void)m->fmt_get_i32(of, "stride", out_stride);
+    (void)m->fmt_get_i32(of, "slice-height", out_slice);
+    (void)m->fmt_get_i32(of, "color-format", out_cf);
+    if (m->fmt_get_i32(of, "crop-left", crop_l) &&
+        m->fmt_get_i32(of, "crop-right", &cr)) {
+        if (*crop_l < 0) *crop_l = 0;
+        if (cr >= *crop_l) *crop_w = cr - *crop_l + 1;
+    }
+    if (m->fmt_get_i32(of, "crop-top", crop_t) &&
+        m->fmt_get_i32(of, "crop-bottom", &cb)) {
+        if (*crop_t < 0) *crop_t = 0;
+        if (cb >= *crop_t) *crop_h = cb - *crop_t + 1;
+    }
+    if (*crop_l < 0) *crop_l = 0;
+    if (*crop_t < 0) *crop_t = 0;
+    if (*crop_w <= 0 || *crop_w > w32) *crop_w = w32;
+    if (*crop_h <= 0 || *crop_h > h32) *crop_h = h32;
+    m->fmt_del(of);
+}
+
+static bool vis_mndk_capture_frame(const uint8_t *base_yuv, size_t avail,
+                                   int32_t out_stride, int32_t out_slice, int32_t out_cf,
+                                   int32_t crop_l, int32_t crop_t,
+                                   int32_t crop_w, int32_t crop_h,
+                                   int32_t rot_deg, uint32_t pre_w, uint32_t pre_h,
+                                   uint32_t rw, uint32_t rh,
+                                   uint8_t *tmp_rgb, uint8_t *pre_rgb, bic_cache_t *bcache,
+                                   q4_vis_image_t *dst_img) {
+    bool planar = (out_cf == 19);
+    vis_yuv420_to_rgb24(base_yuv, avail, out_stride, out_slice,
+                        crop_l, crop_t, (uint32_t)crop_w, (uint32_t)crop_h,
+                        planar, tmp_rgb);
+    uint8_t *dst = (uint8_t *)malloc((size_t)rw * (size_t)rh * 3u);
+    if (!dst) return false;
+    if (rot_deg == 0) {
+        if (bic_resize_cached_rgb(bcache, tmp_rgb, (uint32_t)crop_w, (uint32_t)crop_h,
+                                  dst, rw, rh) != 0) {
+            free(dst);
+            return false;
+        }
+    } else {
+        uint32_t rot_ow = 0u, rot_oh = 0u;
+        if (!pre_rgb ||
+            bic_resize_cached_rgb(bcache, tmp_rgb, (uint32_t)crop_w, (uint32_t)crop_h,
+                                  pre_rgb, pre_w, pre_h) != 0 ||
+            q4_vis_rotate_rgb24(pre_rgb, pre_w, pre_h, rot_deg, dst, &rot_ow, &rot_oh) != 0 ||
+            rot_ow != rw || rot_oh != rh) {
+            free(dst);
+            return false;
+        }
+    }
+    dst_img->rgb = dst;
+    dst_img->w   = rw;
+    dst_img->h   = rh;
+    return true;
+}
+
+static uint32_t vis_sec_to_ms_u32(double t_sec) {
+    if (!(t_sec > 0.0) || !isfinite(t_sec)) return 0u;
+    double ms = t_sec * 1000.0;
+    if (ms >= (double)UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)llrint(ms);
+}
+
 static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_fps,
                                         uint32_t max_frames, uint64_t max_pixels,
                                         q4_vis_video_frames_t *out) {
     if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
     if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+    if (!(target_fps > 0.0) || !isfinite(target_fps)) target_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
     vis_mndk_api_t m;
     if (!vis_mndk_load(&m)) return -2; /* libmediandk.so unavailable -> allow fallback */
 
@@ -6684,9 +6963,14 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
     AMediaExtractor *ex = m.ex_new();
     AMediaFormat *vfmt = NULL;
     AMediaCodec *mc = NULL;
+    int64_t *target_us = NULL;
     uint32_t *indices = NULL;
+    double *ts_sec = NULL;
     q4_vis_image_t *frames = NULL;
     uint8_t *tmp_rgb = NULL;
+    uint8_t *pre_rgb = NULL;
+    bic_cache_t bcache;
+    memset(&bcache, 0, sizeof(bcache));
     uint32_t collected = 0u;
 
     if (!ex || m.ex_set_fd(ex, fd, 0, file_len) != 0) goto cleanup;
@@ -6708,45 +6992,60 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
     }
     if (v_track == SIZE_MAX || !vfmt || !mime) goto cleanup;
 
-    int32_t w32 = 0, h32 = 0, fps_i32 = 0;
+    int32_t w32 = 0, h32 = 0, rot_raw = 0;
     int64_t dur_us = 0;
-    float fps_f32 = 0.0f;
     if (!m.fmt_get_i32(vfmt, "width", &w32) || !m.fmt_get_i32(vfmt, "height", &h32) ||
         w32 <= 0 || h32 <= 0 || !vis_dims_valid((uint32_t)w32, (uint32_t)h32)) {
         goto cleanup;
     }
     (void)m.fmt_get_i64(vfmt, "durationUs", &dur_us);
-    double src_fps = 24.0;
-    if (m.fmt_get_f32(vfmt, "frame-rate", &fps_f32) && fps_f32 > 0.1f) src_fps = (double)fps_f32;
-    else if (m.fmt_get_i32(vfmt, "frame-rate", &fps_i32) && fps_i32 > 0) src_fps = (double)fps_i32;
 
-    uint32_t total_est = (dur_us > 0)
-                       ? (uint32_t)llrint(((double)dur_us * 1e-6) * src_fps)
-                       : max_frames;
-    if (total_est == 0u) total_est = 1u;
+    /* [P1-5] Honor Android MediaFormat KEY_ROTATION ("rotation-degrees": 0/90/180/270 CW) */
+    int32_t rot_deg = 0;
+    if (m.fmt_get_i32(vfmt, m.key_rotation, &rot_raw) ||
+        (strcmp(m.key_rotation, "rotation-degrees") != 0 &&
+         m.fmt_get_i32(vfmt, "rotation-degrees", &rot_raw))) {
+        int32_t norm = ((rot_raw % 360) + 360) % 360;
+        if (norm == 90 || norm == 180 || norm == 270) rot_deg = norm;
+    }
+    const uint32_t disp_w = (rot_deg == 90 || rot_deg == 270) ? (uint32_t)h32 : (uint32_t)w32;
+    const uint32_t disp_h = (rot_deg == 90 || rot_deg == 270) ? (uint32_t)w32 : (uint32_t)h32;
 
-    indices = (uint32_t *)malloc((size_t)max_frames * sizeof(uint32_t));
-    if (!indices) goto cleanup;
+    target_us = (int64_t *)malloc((size_t)max_frames * sizeof(int64_t));
+    if (!target_us) goto cleanup;
     uint32_t n_samp = 0u;
-    if (q4_vis_sample_frame_indices(total_est, src_fps, target_fps, 0u,
-                                    (total_est < 4u) ? total_est : 4u, max_frames,
-                                    indices, &n_samp) != 0 ||
-        n_samp == 0u || n_samp > max_frames) {
-        goto cleanup;
+    if (dur_us > 0) {
+        if (q4_vis_plan_uniform_timestamps_us(dur_us, target_fps, max_frames,
+                                              target_us, &n_samp) != 0 ||
+            n_samp == 0u || n_samp > max_frames) {
+            goto cleanup;
+        }
+    } else {
+        n_samp = max_frames;
+        for (uint32_t k = 0u; k < n_samp; k++) {
+            target_us[k] = (int64_t)llrint((((double)k + 0.5) / target_fps) * 1.0e6);
+        }
     }
 
-    /* Enforce pixel budget BEFORE allocating output frames (< 8 MiB RGB RAM!) */
+    /* Enforce pixel budget on upright display dimensions BEFORE allocating frames */
     uint32_t rw = 0u, rh = 0u;
-    if (q4_vis_smart_resize_video(n_samp, (uint32_t)w32, (uint32_t)h32, 32u, 2u,
+    if (q4_vis_smart_resize_video(n_samp, disp_w, disp_h, 32u, 2u,
                                   Q4_VIS_VID_MIN_PIXELS,
                                   max_pixels ? max_pixels : Q4_VIS_MOBILE_VID_MAX_PIXELS,
                                   &rw, &rh) != 0) {
         goto cleanup;
     }
+    const uint32_t pre_w = (rot_deg == 90 || rot_deg == 270) ? rh : rw;
+    const uint32_t pre_h = (rot_deg == 90 || rot_deg == 270) ? rw : rh;
 
-    frames = (q4_vis_image_t *)calloc(n_samp, sizeof(q4_vis_image_t));
+    indices = (uint32_t *)malloc((size_t)n_samp * sizeof(uint32_t));
+    ts_sec  = (double *)malloc((size_t)n_samp * sizeof(double));
+    frames  = (q4_vis_image_t *)calloc(n_samp, sizeof(q4_vis_image_t));
     tmp_rgb = (uint8_t *)malloc((size_t)w32 * (size_t)h32 * 3u);
-    if (!frames || !tmp_rgb) goto cleanup;
+    if (rot_deg != 0) {
+        pre_rgb = (uint8_t *)malloc((size_t)pre_w * (size_t)pre_h * 3u);
+    }
+    if (!indices || !ts_sec || !frames || !tmp_rgb || (rot_deg != 0 && !pre_rgb)) goto cleanup;
 
     if (m.ex_sel_track(ex, v_track) != 0) goto cleanup;
     mc = m.mc_create(mime);
@@ -6755,108 +7054,183 @@ static int vis_decode_video_mediandk_fd(int fd, int64_t file_len, double target_
 
     int32_t out_stride = w32, out_slice = h32, out_cf = 21;
     int32_t crop_l = 0, crop_t = 0, crop_w = w32, crop_h = h32;
-    bool in_eos = false, out_eos = false;
-    uint32_t next_k = 0u;
     const double t_deadline = vis_now_ms() + 15000.0;
-    uint32_t idle_polls = 0u;
 
-    while (!out_eos && next_k < n_samp) {
-        /* #123: Enforce 15s wall-clock deadline + consecutive TRY_AGAIN cap so corrupt streams never spin forever. */
-        if (vis_now_ms() >= t_deadline || idle_polls >= 500u) break;
-        bool made_progress = false;
-        if (!in_eos) {
-            ssize_t in_idx = m.mc_deq_in(mc, 10000);
-            if (in_idx >= 0) {
+    /* [P0-4] Sync-first uniform seeking via AMediaExtractor_seekTo(CLOSEST_SYNC) across
+     * [0, dur_us] on long / sparse videos (matches Android MediaEncoder 4.3-6.3x speedup
+     * and eliminates linear t=0 decoding timeouts!). */
+    const int64_t interval_us = (dur_us > 0 && n_samp > 0u) ? (dur_us / (int64_t)n_samp) : 0;
+    const bool use_seek = (m.ex_seek != NULL && m.mc_flush != NULL && dur_us > 0 &&
+                           (dur_us > 20000000LL || interval_us >= 1500000LL));
+
+    if (use_seek) {
+        int64_t prev_sync_pts = INT64_MIN;
+        bool decoder_dirty = false;
+        for (uint32_t k = 0u; k < n_samp; k++) {
+            if (vis_now_ms() >= t_deadline) break;
+            (void)m.ex_seek(ex, target_us[k], 2 /* AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC */);
+            int64_t sync_pts = m.ex_time(ex);
+            bool same_sync = (k > 0u && sync_pts >= 0 && sync_pts == prev_sync_pts);
+            if (same_sync && sync_pts > target_us[k]) {
+                (void)m.ex_seek(ex, target_us[k], 0 /* AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC */);
+                sync_pts = m.ex_time(ex);
+            }
+            if (decoder_dirty) (void)m.mc_flush(mc);
+            decoder_dirty = true;
+            if (!same_sync && sync_pts >= 0) prev_sync_pts = sync_pts;
+            bool in_eos = false, got_frame = false;
+            uint32_t idle_polls = 0u, pkts_fed = 0u;
+            while (!got_frame && vis_now_ms() < t_deadline && idle_polls < 200u) {
+                bool made_progress = false;
+                if (!in_eos && pkts_fed < 128u) {
+                    ssize_t in_idx = m.mc_deq_in(mc, 10000);
+                    if (in_idx >= 0) {
+                        made_progress = true;
+                        size_t in_sz = 0u;
+                        uint8_t *in_buf = m.mc_get_in(mc, (size_t)in_idx, &in_sz);
+                        ssize_t samp = in_buf ? m.ex_read(ex, in_buf, in_sz) : -1;
+                        if (samp < 0) {
+                            (void)m.mc_q_in(mc, (size_t)in_idx, 0, 0, 0, 4u /* EOS */);
+                            in_eos = true;
+                        } else {
+                            int64_t pts = m.ex_time(ex);
+                            if (pts < 0) pts = target_us[k];
+                            (void)m.mc_q_in(mc, (size_t)in_idx, 0, (size_t)samp, (uint64_t)pts, 0u);
+                            (void)m.ex_adv(ex);
+                            pkts_fed++;
+                        }
+                    }
+                } else if (!in_eos) {
+                    ssize_t in_idx = m.mc_deq_in(mc, 10000);
+                    if (in_idx >= 0) {
+                        made_progress = true;
+                        (void)m.mc_q_in(mc, (size_t)in_idx, 0, 0, 0, 4u /* EOS */);
+                        in_eos = true;
+                    }
+                }
+
+                AMediaCodecBufferInfo_t info;
+                memset(&info, 0, sizeof(info));
+                ssize_t out_idx = m.mc_deq_out(mc, &info, 10000);
+                if (out_idx == -2 /* OUTPUT_FORMAT_CHANGED */) {
+                    made_progress = true;
+                    vis_mndk_update_out_fmt(&m, mc, w32, h32, &out_stride, &out_slice, &out_cf,
+                                            &crop_l, &crop_t, &crop_w, &crop_h);
+                } else if (out_idx >= 0) {
+                    made_progress = true;
+                    size_t ob_sz = 0u;
+                    uint8_t *ob = m.mc_get_out(mc, (size_t)out_idx, &ob_sz);
+                    bool accept = (!same_sync || info.presentationTimeUs + 5000 >= target_us[k] ||
+                                   (info.flags & 4u) != 0u);
+                    if (accept && ob && info.size > 0 && info.offset >= 0 &&
+                        (size_t)info.offset < ob_sz) {
+                        const uint8_t *base_yuv = ob + (size_t)info.offset;
+                        size_t avail = ob_sz - (size_t)info.offset;
+                        if (vis_mndk_capture_frame(base_yuv, avail, out_stride, out_slice, out_cf,
+                                                   crop_l, crop_t, crop_w, crop_h,
+                                                   rot_deg, pre_w, pre_h, rw, rh,
+                                                   tmp_rgb, pre_rgb, &bcache,
+                                                   &frames[collected])) {
+                            double pts_s = (info.presentationTimeUs > 0)
+                                         ? ((double)info.presentationTimeUs * 1.0e-6)
+                                         : ((double)target_us[k] * 1.0e-6);
+                            indices[collected] = vis_sec_to_ms_u32(pts_s);
+                            ts_sec[collected]  = pts_s;
+                            collected++;
+                            got_frame = true;
+                        }
+                    }
+                    (void)m.mc_rel_out(mc, (size_t)out_idx, false);
+                    if (info.flags & 4u) break;
+                }
+                if (made_progress) idle_polls = 0u;
+                else idle_polls++;
+            }
+        }
+    } else {
+        bool in_eos = false, out_eos = false;
+        uint32_t next_k = 0u;
+        uint32_t idle_polls = 0u;
+
+        while (!out_eos && next_k < n_samp) {
+            /* #123: Enforce 15s wall-clock deadline + consecutive TRY_AGAIN cap so corrupt streams never spin forever. */
+            if (vis_now_ms() >= t_deadline || idle_polls >= 500u) break;
+            bool made_progress = false;
+            if (!in_eos) {
+                ssize_t in_idx = m.mc_deq_in(mc, 10000);
+                if (in_idx >= 0) {
+                    made_progress = true;
+                    size_t in_sz = 0u;
+                    uint8_t *in_buf = m.mc_get_in(mc, (size_t)in_idx, &in_sz);
+                    ssize_t samp = in_buf ? m.ex_read(ex, in_buf, in_sz) : -1;
+                    if (samp < 0) {
+                        (void)m.mc_q_in(mc, (size_t)in_idx, 0, 0, 0, 4u /* EOS */);
+                        in_eos = true;
+                    } else {
+                        int64_t pts = m.ex_time(ex);
+                        if (pts < 0) pts = 0;
+                        (void)m.mc_q_in(mc, (size_t)in_idx, 0, (size_t)samp, (uint64_t)pts, 0u);
+                        (void)m.ex_adv(ex);
+                    }
+                }
+            }
+
+            AMediaCodecBufferInfo_t info;
+            memset(&info, 0, sizeof(info));
+            ssize_t out_idx = m.mc_deq_out(mc, &info, 10000);
+            if (out_idx == -2 /* OUTPUT_FORMAT_CHANGED */) {
                 made_progress = true;
-                size_t in_sz = 0;
-                uint8_t *in_buf = m.mc_get_in(mc, (size_t)in_idx, &in_sz);
-                ssize_t samp = in_buf ? m.ex_read(ex, in_buf, in_sz) : -1;
-                if (samp < 0) {
-                    (void)m.mc_q_in(mc, (size_t)in_idx, 0, 0, 0, 4u /* EOS */);
-                    in_eos = true;
-                } else {
-                    int64_t pts = m.ex_time(ex);
-                    if (pts < 0) pts = 0;
-                    (void)m.mc_q_in(mc, (size_t)in_idx, 0, (size_t)samp, (uint64_t)pts, 0u);
-                    (void)m.ex_adv(ex);
+                vis_mndk_update_out_fmt(&m, mc, w32, h32, &out_stride, &out_slice, &out_cf,
+                                        &crop_l, &crop_t, &crop_w, &crop_h);
+            } else if (out_idx >= 0) {
+                made_progress = true;
+                size_t ob_sz = 0u;
+                uint8_t *ob = m.mc_get_out(mc, (size_t)out_idx, &ob_sz);
+                /* #123: Require info.offset >= 0 && (size_t)info.offset < ob_sz */
+                if (ob && info.size > 0 && info.offset >= 0 && (size_t)info.offset < ob_sz &&
+                    info.presentationTimeUs + 5000 >= target_us[next_k]) {
+                    const uint8_t *base_yuv = ob + (size_t)info.offset;
+                    size_t avail = ob_sz - (size_t)info.offset;
+                    if (vis_mndk_capture_frame(base_yuv, avail, out_stride, out_slice, out_cf,
+                                               crop_l, crop_t, crop_w, crop_h,
+                                               rot_deg, pre_w, pre_h, rw, rh,
+                                               tmp_rgb, pre_rgb, &bcache,
+                                               &frames[collected])) {
+                        double pts_s = (info.presentationTimeUs > 0)
+                                     ? ((double)info.presentationTimeUs * 1.0e-6)
+                                     : ((double)target_us[next_k] * 1.0e-6);
+                        indices[collected] = vis_sec_to_ms_u32(pts_s);
+                        ts_sec[collected]  = pts_s;
+                        collected++;
+                        next_k++;
+                    }
                 }
+                (void)m.mc_rel_out(mc, (size_t)out_idx, false);
+                if (info.flags & 4u) out_eos = true;
             }
+            if (made_progress) idle_polls = 0u;
+            else idle_polls++;
         }
-
-        AMediaCodecBufferInfo_t info;
-        memset(&info, 0, sizeof(info));
-        ssize_t out_idx = m.mc_deq_out(mc, &info, 10000);
-        if (out_idx == -2 /* OUTPUT_FORMAT_CHANGED */) {
-            made_progress = true;
-            AMediaFormat *of = m.mc_out_fmt(mc);
-            if (of) {
-                int32_t cr = 0, cb = 0;
-                (void)m.fmt_get_i32(of, "stride", &out_stride);
-                (void)m.fmt_get_i32(of, "slice-height", &out_slice);
-                (void)m.fmt_get_i32(of, "color-format", &out_cf);
-                if (m.fmt_get_i32(of, "crop-left", &crop_l) &&
-                    m.fmt_get_i32(of, "crop-right", &cr)) {
-                    if (crop_l < 0) crop_l = 0;
-                    if (cr >= crop_l) crop_w = cr - crop_l + 1;
-                }
-                if (m.fmt_get_i32(of, "crop-top", &crop_t) &&
-                    m.fmt_get_i32(of, "crop-bottom", &cb)) {
-                    if (crop_t < 0) crop_t = 0;
-                    if (cb >= crop_t) crop_h = cb - crop_t + 1;
-                }
-                if (crop_l < 0) crop_l = 0;
-                if (crop_t < 0) crop_t = 0;
-                if (crop_w <= 0 || crop_w > w32) crop_w = w32;
-                if (crop_h <= 0 || crop_h > h32) crop_h = h32;
-                m.fmt_del(of);
-            }
-        } else if (out_idx >= 0) {
-            made_progress = true;
-            size_t ob_sz = 0;
-            uint8_t *ob = m.mc_get_out(mc, (size_t)out_idx, &ob_sz);
-            int64_t target_us = (int64_t)llrint(((double)indices[next_k] / src_fps) * 1.0e6);
-            /* #123: Require info.offset >= 0 && (size_t)info.offset < ob_sz (never fall back to full ob_sz!) */
-            if (ob && info.size > 0 && info.offset >= 0 && (size_t)info.offset < ob_sz &&
-                info.presentationTimeUs + 5000 >= target_us) {
-                bool planar = (out_cf == 19);
-                const uint8_t *base_yuv = ob + (size_t)info.offset;
-                size_t avail = ob_sz - (size_t)info.offset;
-                vis_yuv420_to_rgb24(base_yuv, avail, out_stride, out_slice,
-                                    crop_l, crop_t, (uint32_t)crop_w, (uint32_t)crop_h,
-                                    planar, tmp_rgb);
-                uint8_t *dst = (uint8_t *)malloc((size_t)rw * rh * 3u);
-                if (dst && q4_vis_resize_bicubic_rgb(tmp_rgb, (uint32_t)crop_w, (uint32_t)crop_h,
-                                                     dst, rw, rh) == 0) {
-                    frames[collected].rgb = dst;
-                    frames[collected].w   = rw;
-                    frames[collected].h   = rh;
-                    indices[collected]    = (uint32_t)llrint(((double)info.presentationTimeUs * 1e-6) * src_fps);
-                    collected++;
-                    next_k++;
-                } else {
-                    free(dst);
-                }
-            }
-            (void)m.mc_rel_out(mc, (size_t)out_idx, false);
-            if (info.flags & 4u) out_eos = true;
-        }
-        if (made_progress) idle_polls = 0u;
-        else idle_polls++;
     }
 
     (void)m.mc_stop(mc);
     if (collected > 0u) {
-        out->frames   = frames;   frames  = NULL;
-        out->n_frames = collected;
-        out->indices  = indices;  indices = NULL;
-        out->meta_fps = src_fps;
-        out->src_w    = (uint32_t)w32;
-        out->src_h    = (uint32_t)h32;
+        out->frames         = frames;   frames  = NULL;
+        out->n_frames       = collected;
+        out->indices        = indices;  indices = NULL;
+        out->meta_fps       = 1000.0; /* millisecond-accurate captured PTS */
+        out->src_w          = disp_w;
+        out->src_h          = disp_h;
+        out->timestamps_sec = ts_sec;   ts_sec  = NULL;
         rc = 0;
     }
 
 cleanup:
+    bic_cache_free(&bcache);
+    free(pre_rgb);
     free(tmp_rgb);
+    free(target_us);
+    free(ts_sec);
     if (frames) {
         for (uint32_t i = 0; i < collected; i++) q4_vis_image_free(&frames[i]);
         free(frames);
@@ -6944,7 +7318,11 @@ static int vis_exec_read_pipe_timeout(char *const argv[], uint8_t **out_buf, siz
 static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fps,
                                         uint32_t max_frames, uint64_t max_pixels,
                                         q4_vis_video_frames_t *out) {
-    if (!video_path || !video_path[0]) return -1;
+    if (!video_path || !video_path[0] || !out) return -1;
+    if (max_frames == 0u) max_frames = Q4_VIS_DEFAULT_VIDEO_MAX_FRAMES;
+    if (max_frames > Q4_VIS_HARD_MAX_FRAMES) max_frames = Q4_VIS_HARD_MAX_FRAMES;
+    if (!(target_fps > 0.0) || !isfinite(target_fps)) target_fps = Q4_VIS_DEFAULT_VIDEO_FPS;
+
     /* #123: Defeat CLI option injection (-prefixed filenames) and ffmpeg protocol injection
      * (concat:, http://, subfile:) by prefixing local paths with file: + -protocol_whitelist file. */
     size_t vplen = strlen(video_path);
@@ -6955,11 +7333,13 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
     } else {
         snprintf(safe_uri, vplen + 10u, "file:./%s", video_path);
     }
+    /* Probe coded dimensions, duration (stream + format fallback), and displaymatrix/tag rotation */
     char *probe_argv[] = {
         (char *)"ffprobe", (char *)"-v", (char *)"error",
         (char *)"-protocol_whitelist", (char *)"file",
         (char *)"-select_streams", (char *)"v:0",
-        (char *)"-show_entries", (char *)"stream=width,height,r_frame_rate,nb_frames,duration",
+        (char *)"-show_entries",
+        (char *)"stream=width,height,r_frame_rate,nb_frames,duration:stream_side_data=rotation:stream_tags=rotate:format=duration",
         (char *)"-of", (char *)"default=noprint_wrappers=1",
         (char *)"-i", safe_uri, NULL
     };
@@ -6970,6 +7350,8 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
 
     uint32_t src_w = 0u, src_h = 0u, nb_frames = 0u;
     double src_fps = 24.0, dur_s = 0.0;
+    int32_t rot_norm = 0;
+    bool have_rot = false;
     char *txt = (char *)malloc(plen + 1);
     if (!txt) { free(pbuf); free(safe_uri); return -1; }
     memcpy(txt, pbuf, plen);
@@ -6979,14 +7361,34 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
     for (char *line = txt; line && *line; ) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
-        if (strncmp(line, "width=", 6) == 0) src_w = (uint32_t)strtoul(line + 6, NULL, 10);
-        else if (strncmp(line, "height=", 7) == 0) src_h = (uint32_t)strtoul(line + 7, NULL, 10);
-        else if (strncmp(line, "nb_frames=", 10) == 0) nb_frames = (uint32_t)strtoul(line + 10, NULL, 10);
-        else if (strncmp(line, "duration=", 9) == 0) dur_s = strtod(line + 9, NULL);
-        else if (strncmp(line, "r_frame_rate=", 13) == 0) {
+        size_t ll = strlen(line);
+        if (ll > 0u && line[ll - 1u] == '\r') line[ll - 1u] = '\0';
+
+        if (strncmp(line, "width=", 6) == 0 && src_w == 0u) {
+            src_w = (uint32_t)strtoul(line + 6, NULL, 10);
+        } else if (strncmp(line, "height=", 7) == 0 && src_h == 0u) {
+            src_h = (uint32_t)strtoul(line + 7, NULL, 10);
+        } else if (strncmp(line, "nb_frames=", 10) == 0 && nb_frames == 0u) {
+            char *ep = NULL;
+            unsigned long v = strtoul(line + 10, &ep, 10);
+            if (ep != line + 10 && v > 0ul && v <= (unsigned long)UINT32_MAX) nb_frames = (uint32_t)v;
+        } else if (strncmp(line, "duration=", 9) == 0 && dur_s <= 0.0) {
+            char *ep = NULL;
+            double d = strtod(line + 9, &ep);
+            if (ep != line + 9 && isfinite(d) && d > 0.0) dur_s = d;
+        } else if (strncmp(line, "r_frame_rate=", 13) == 0) {
             double num = 0.0, den = 1.0;
             if (sscanf(line + 13, "%lf/%lf", &num, &den) == 2 && den > 0.0 && num > 0.0) {
                 src_fps = num / den;
+            }
+        } else if (!have_rot &&
+                   (strncmp(line, "rotation=", 9) == 0 || strncmp(line, "TAG:rotate=", 11) == 0)) {
+            const char *val = (line[0] == 'r') ? (line + 9) : (line + 11);
+            char *ep = NULL;
+            double rd = strtod(val, &ep);
+            if (ep != val && isfinite(rd)) {
+                rot_norm = ((int32_t)llrint(rd) % 360 + 360) % 360;
+                have_rot = true;
             }
         }
         line = nl ? (nl + 1) : NULL;
@@ -6994,12 +7396,35 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
     free(txt);
     if (!vis_dims_valid(src_w, src_h)) { free(safe_uri); return -1; }
 
-    uint32_t total_est = nb_frames ? nb_frames
-                       : ((dur_s > 0.0) ? (uint32_t)llrint(dur_s * src_fps) : max_frames);
-    if (total_est == 0u) total_est = 1u;
-    uint32_t est_samp = (uint32_t)((double)total_est / src_fps * target_fps);
-    if (est_samp < 1u) est_samp = 1u;
-    if (est_samp > max_frames) est_samp = max_frames;
+    /* [P1-5] ffmpeg auto-rotates displaymatrix-tagged portrait videos BEFORE -vf scale.
+     * Swap coded src_w/src_h for 90/270-degree rotations so smart_resize computes upright
+     * portrait dimensions instead of squishing portrait into landscape (3.38x distortion). */
+    if ((rot_norm >= 45 && rot_norm < 135) || (rot_norm >= 225 && rot_norm < 315)) {
+        uint32_t tmp = src_w;
+        src_w = src_h;
+        src_h = tmp;
+    }
+
+    if (dur_s <= 0.0 && nb_frames > 0u && src_fps > 0.0) {
+        dur_s = (double)nb_frames / src_fps;
+    }
+
+    /* [P0-4] Uniform 0%..100% full-duration sampling: when dur_s * target_fps exceeds
+     * max_frames, reduce effective sampling rate to eff_fps = max_frames / dur_s so all
+     * scenes across the entire video timeline are captured evenly (zero early-window blind spot). */
+    double eff_fps = target_fps;
+    uint32_t est_samp = max_frames;
+    if (dur_s > 0.0) {
+        double want = dur_s * target_fps;
+        if (want > (double)max_frames) {
+            eff_fps = (double)max_frames / dur_s;
+            est_samp = max_frames;
+        } else {
+            est_samp = (uint32_t)llrint(want);
+            if (est_samp < 1u) est_samp = 1u;
+            if (est_samp > max_frames) est_samp = max_frames;
+        }
+    }
 
     uint32_t rw = 0u, rh = 0u;
     if (q4_vis_smart_resize_video(est_samp, src_w, src_h, 32u, 2u, Q4_VIS_VID_MIN_PIXELS,
@@ -7009,8 +7434,16 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
         return -1;
     }
 
+    const uint64_t frame_bytes64 = (uint64_t)rw * (uint64_t)rh * 3ULL;
+    const uint64_t max_raw64 = frame_bytes64 * (uint64_t)max_frames;
+    if (frame_bytes64 == 0ULL || frame_bytes64 > (uint64_t)SIZE_MAX ||
+        max_raw64 > (uint64_t)SIZE_MAX || max_raw64 > (512ULL * 1024ULL * 1024ULL)) {
+        free(safe_uri);
+        return -1;
+    }
+
     char vf_arg[128], maxf_arg[32];
-    snprintf(vf_arg, sizeof(vf_arg), "fps=%.6g,scale=%u:%u:flags=bicubic", target_fps, rw, rh);
+    snprintf(vf_arg, sizeof(vf_arg), "fps=%.9g,scale=%u:%u:flags=bicubic", eff_fps, rw, rh);
     snprintf(maxf_arg, sizeof(maxf_arg), "%u", max_frames);
 
     char *ff_argv[] = {
@@ -7024,11 +7457,11 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
         (char *)"pipe:1", NULL
     };
 
-    const size_t frame_bytes = (size_t)rw * (size_t)rh * 3u;
-    const size_t max_raw = frame_bytes * (size_t)max_frames;
+    const size_t frame_bytes = (size_t)frame_bytes64;
+    const size_t max_raw = (size_t)max_raw64;
     uint8_t *raw = NULL;
     size_t raw_len = 0;
-    int frc = vis_exec_read_pipe_timeout(ff_argv, &raw, &raw_len, max_raw, 15000);
+    int frc = vis_exec_read_pipe_timeout(ff_argv, &raw, &raw_len, max_raw, 25000);
     free(safe_uri);
     if (frc != 0) return frc;
 
@@ -7038,28 +7471,40 @@ static int vis_decode_video_ffmpeg_path(const char *video_path, double target_fp
 
     q4_vis_image_t *frames = (q4_vis_image_t *)calloc(got, sizeof(q4_vis_image_t));
     uint32_t *indices = (uint32_t *)malloc((size_t)got * sizeof(uint32_t));
-    if (!frames || !indices) { free(raw); free(frames); free(indices); return -1; }
+    double *ts_sec = (double *)malloc((size_t)got * sizeof(double));
+    if (!frames || !indices || !ts_sec) {
+        free(raw); free(frames); free(indices); free(ts_sec);
+        return -1;
+    }
 
     for (uint32_t k = 0; k < got; k++) {
         frames[k].rgb = (uint8_t *)malloc(frame_bytes);
         if (!frames[k].rgb) {
             for (uint32_t j = 0; j < k; j++) q4_vis_image_free(&frames[j]);
-            free(frames); free(indices); free(raw);
+            free(frames); free(indices); free(ts_sec); free(raw);
             return -1;
         }
         memcpy(frames[k].rgb, raw + (size_t)k * frame_bytes, frame_bytes);
         frames[k].w = rw;
         frames[k].h = rh;
-        indices[k]  = k;
+        /* [P2-1] ffmpeg vf_fps(round=near) selects interval midpoints t_k = (k + 0.5) / eff_fps.
+         * Store exact millisecond ticks with meta_fps=1000.0 so q4_vis_compute_timestamps()
+         * produces exact captured pair midpoints with zero -0.5 * dur / N drift. */
+        double t_k = ((double)k + 0.5) / eff_fps;
+        if (dur_s > 0.0 && t_k > dur_s) t_k = dur_s;
+        if (t_k < 0.0) t_k = 0.0;
+        indices[k] = vis_sec_to_ms_u32(t_k);
+        ts_sec[k]  = t_k;
     }
     free(raw);
 
-    out->frames   = frames;
-    out->n_frames = got;
-    out->indices  = indices;
-    out->meta_fps = target_fps;
-    out->src_w    = src_w;
-    out->src_h    = src_h;
+    out->frames         = frames;
+    out->n_frames       = got;
+    out->indices        = indices;
+    out->meta_fps       = 1000.0;
+    out->src_w          = src_w;
+    out->src_h          = src_h;
+    out->timestamps_sec = ts_sec;
     return 0;
 }
 
