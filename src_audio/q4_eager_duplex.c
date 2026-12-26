@@ -19,6 +19,7 @@
 
 #define _GNU_SOURCE
 #include "q4_eager_duplex.h"
+#include "q4_audio_format.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1378,6 +1379,16 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
                       uint32_t M) {
     const uint32_t N      = w->rows;
     const uint32_t K      = w->k;
+    {
+        uint32_t npu_qt = w->qtype;
+        if (w->qtype == Q4_ST_QT_I8_PER_ROW) {
+            npu_qt = Q4_AUD_NPU_QT_I8_PER_ROW;
+        }
+        if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_DUPLEX, w->data, npu_qt,
+                                     M, N, K, bias_opt, X, Y, NULL) == Q4_AUD_NPU_OK) {
+            return;
+        }
+    }
     const uint32_t nb_act = (K + Q4_ST_ACT_BLK - 1u) / Q4_ST_ACT_BLK;
     const uint32_t k_pad  = nb_act * Q4_ST_ACT_BLK;
 
@@ -1535,6 +1546,10 @@ static void *st_attn_worker(void *arg) {
 
 static void st_layernorm(const float *x, const float *w, const float *b,
                          float *y, uint32_t rows, uint32_t dim, float eps) {
+    if (q4_aud_npu_dispatch_layernorm(Q4_AUD_NPU_DOMAIN_DUPLEX, x, w, b,
+                                      rows, dim, eps, y, NULL) == Q4_AUD_NPU_OK) {
+        return;
+    }
     for (uint32_t r = 0u; r < rows; r++) {
         const float *xr = x + (size_t)r * dim;
         float       *yr = y + (size_t)r * dim;
@@ -2232,45 +2247,49 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
         st_linear(ctx, &lr->k_w, NULL,    ctx->hn_buf, ctx->k_buf, T);
         st_linear(ctx, &lr->v_w, lr->v_b, ctx->hn_buf, ctx->v_buf, T);
 
-        int nt_h = ctx->n_threads;
-        if (nt_h > (int)H) nt_h = (int)H;
-        if (nt_h > 8) nt_h = 8;
-        if (nt_h < 1 || T < 64u) nt_h = 1;
-        if (nt_h == 1) {
-            st_attn_head_task_t at;
-            at.q_buf = ctx->q_buf; at.k_buf = ctx->k_buf; at.v_buf = ctx->v_buf;
-            at.attn_out = ctx->attn_out;
-            at.T = T; at.D = D; at.HD = HD;
-            at.h_start = 0u; at.h_end = H;
-            at.inv_sqrt_hd = inv_sqrt_hd;
-            st_attn_exec_heads(&at);
-        } else {
-            st_attn_head_task_t at[8];
-            pthread_t htids[8];
-            const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
-            bool hcreated[8] = { false };
-            for (int t = 0; t < nt_h; t++) {
-                const uint32_t hs = (uint32_t)t * hchunk;
-                uint32_t he = hs + hchunk;
-                if (hs >= H) break;
-                if (he > H) he = H;
-                at[t].q_buf = ctx->q_buf; at[t].k_buf = ctx->k_buf; at[t].v_buf = ctx->v_buf;
-                at[t].attn_out = ctx->attn_out;
-                at[t].T = T; at[t].D = D; at[t].HD = HD;
-                at[t].h_start = hs; at[t].h_end = he;
-                at[t].inv_sqrt_hd = inv_sqrt_hd;
-                if (t > 0) {
-                    if (pthread_create(&htids[t], NULL, st_attn_worker, &at[t]) == 0) {
-                        hcreated[t] = true;
-                    } else {
-                        st_attn_exec_heads(&at[t]);
+        if (H * HD != D ||
+            q4_aud_npu_dispatch_mhsa(Q4_AUD_NPU_DOMAIN_DUPLEX, ctx->q_buf, ctx->k_buf, ctx->v_buf,
+                                     T, H, HD, inv_sqrt_hd, false, NULL, NULL, ctx->attn_out, NULL) != Q4_AUD_NPU_OK) {
+            int nt_h = ctx->n_threads;
+            if (nt_h > (int)H) nt_h = (int)H;
+            if (nt_h > 8) nt_h = 8;
+            if (nt_h < 1 || T < 64u) nt_h = 1;
+            if (nt_h == 1) {
+                st_attn_head_task_t at;
+                at.q_buf = ctx->q_buf; at.k_buf = ctx->k_buf; at.v_buf = ctx->v_buf;
+                at.attn_out = ctx->attn_out;
+                at.T = T; at.D = D; at.HD = HD;
+                at.h_start = 0u; at.h_end = H;
+                at.inv_sqrt_hd = inv_sqrt_hd;
+                st_attn_exec_heads(&at);
+            } else {
+                st_attn_head_task_t at[8];
+                pthread_t htids[8];
+                const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
+                bool hcreated[8] = { false };
+                for (int t = 0; t < nt_h; t++) {
+                    const uint32_t hs = (uint32_t)t * hchunk;
+                    uint32_t he = hs + hchunk;
+                    if (hs >= H) break;
+                    if (he > H) he = H;
+                    at[t].q_buf = ctx->q_buf; at[t].k_buf = ctx->k_buf; at[t].v_buf = ctx->v_buf;
+                    at[t].attn_out = ctx->attn_out;
+                    at[t].T = T; at[t].D = D; at[t].HD = HD;
+                    at[t].h_start = hs; at[t].h_end = he;
+                    at[t].inv_sqrt_hd = inv_sqrt_hd;
+                    if (t > 0) {
+                        if (pthread_create(&htids[t], NULL, st_attn_worker, &at[t]) == 0) {
+                            hcreated[t] = true;
+                        } else {
+                            st_attn_exec_heads(&at[t]);
+                        }
                     }
                 }
-            }
-            st_attn_exec_heads(&at[0]);
-            for (int t = 1; t < nt_h; t++) {
-                if (hcreated[t]) {
-                    (void)pthread_join(htids[t], NULL);
+                st_attn_exec_heads(&at[0]);
+                for (int t = 1; t < nt_h; t++) {
+                    if (hcreated[t]) {
+                        (void)pthread_join(htids[t], NULL);
+                    }
                 }
             }
         }
@@ -2940,6 +2959,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                  * cleared only when a fresh speculative/commit cycle begins or on reset(). */
                 const uint64_t bt0 = duplex_now_ns();
                 atomic_store_explicit(&eng->abort_flag, true, memory_order_release);
+                q4_aud_npu_dispatch_barge_in();
                 eng->stats.aborted = true;
                 const uint64_t aborted_gen = eng->generation_id;
                 const size_t   discarded   = eng->hold_len;
@@ -3290,6 +3310,7 @@ int q4_duplex_trigger_barge_in(q4_duplex_engine_t *eng) {
     /* Set atomic abort flag IMMEDIATELY before acquiring mutex (sub-microsecond visibility!) */
     const uint64_t t0 = duplex_now_ns();
     atomic_store_explicit(&eng->abort_flag, true, memory_order_release);
+    q4_aud_npu_dispatch_barge_in();
 
     q4_duplex_event_t evts[4];
     uint32_t n_evts = 0u;

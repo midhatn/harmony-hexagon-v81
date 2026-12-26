@@ -25,6 +25,11 @@
 extern "C" {
 #endif
 
+/* < 1 ms external barge-in abort error code (additive to include/q4_cdsp_hypervisor.h) */
+#ifndef Q4_HYP_ERR_ABORTED
+#define Q4_HYP_ERR_ABORTED (-14)
+#endif
+
 /* Platform callbacks (real HAP/QuRT on cDSP; deterministic mock/accounting in host/sim tests). */
 typedef struct q4_hyp_power_ops_s {
     /* Called ONCE at single-PD init to power up HVX + HMX + initial clocks. */
@@ -49,6 +54,9 @@ typedef struct q4_hyp_power_ops_s {
 
     /* Cycle counter for sub-0.1 ms switch profiling. */
     uint64_t (*read_pcycles)(void *ctx);
+
+    /* Optional < 1 ms external barge-in abort poller (returns non-zero when aborted). */
+    uint32_t (*poll_ext_abort)(void *ctx);
 } q4_hyp_power_ops_t;
 
 typedef struct q4_cdsp_hypervisor_s {
@@ -82,6 +90,11 @@ typedef struct q4_cdsp_hypervisor_s {
     _Atomic uint32_t   preempt_requester_id;
     _Atomic uint64_t   preempt_requested_us;
     _Atomic uint64_t   preempt_deadline_us;
+
+    /* Lock-free < 1 ms external/local barge-in abort state (TSan-clean atomic loads) */
+    _Atomic uintptr_t  ext_abort_flag_addr;
+    _Atomic uint32_t   local_abort_flag;
+    _Atomic uint32_t   barge_in_aborts;
 
     /* Idle power governor bookkeeping */
     uint32_t           idle_timeout_ms;
@@ -173,6 +186,12 @@ void q4_hyp_clear_preempt(q4_cdsp_hypervisor_t *h);
 bool q4_hyp_should_yield(const q4_cdsp_hypervisor_t *h,
                          const q4_hyp_lease_t *lease,
                          uint64_t now_us);
+
+/* Lock-free < 1 ms external/local barge-in abort controls (zero mutex in inner loops). */
+void q4_hyp_bind_abort_flag(q4_cdsp_hypervisor_t *h, const uint32_t *ext_abort_flag_opt);
+void q4_hyp_trigger_abort(q4_cdsp_hypervisor_t *h);
+void q4_hyp_clear_abort(q4_cdsp_hypervisor_t *h);
+bool q4_hyp_should_abort(q4_cdsp_hypervisor_t *h);
 
 /* #2095-safe idle power governor: drops DCVS/CENG to MIN while keeping HMX/VTCM intact. */
 int  q4_hyp_enter_idle_power(q4_cdsp_hypervisor_t *h, uint64_t now_us);

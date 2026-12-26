@@ -902,6 +902,8 @@ static void *st3_gemm_worker(void *arg) {
     return NULL;
 }
 
+static _Thread_local const _Atomic bool *t_st3_abort_flag = NULL;
+
 /* Y[M, N] = bias[N] + X[M, K] @ W[N, K]^T */
 static int st3_gemm(const st3_mat_t *W,
                     const float *bias_opt,
@@ -914,6 +916,12 @@ static int st3_gemm(const st3_mat_t *W,
     }
     const uint32_t N = W->rows;
     const uint32_t K = W->cols;
+    {
+        const int nrc = q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_TTS, W->data, W->qtype,
+                                                 M, N, K, bias_opt, X, Y, t_st3_abort_flag);
+        if (nrc == Q4_AUD_NPU_OK) return Q4_AUD_OK;
+        if (nrc == Q4_AUD_NPU_ABORTED) return Q4_AUD_ERR_ABORT;
+    }
     const size_t w_stride = st3_row_stride(W->qtype, K);
     const uint32_t nb = (K + 31u) >> 5;
 
@@ -982,6 +990,10 @@ static void st3_dwconv1d_edge(const float *x_tc,
                               uint32_t k,
                               uint32_t dil,
                               bool causal) {
+    const int nrc = q4_aud_npu_dispatch_dwconv1d(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w_kc, b_c,
+                                                 T, C, k, dil, causal, true, y_tc,
+                                                 t_st3_abort_flag);
+    if (nrc == Q4_AUD_NPU_OK || nrc == Q4_AUD_NPU_ABORTED) return;
     const int64_t pad_l = causal ? (int64_t)(k - 1u) * (int64_t)dil
                                  : ((int64_t)(k - 1u) * (int64_t)dil) / 2;
     const int64_t t_max = (int64_t)T - 1;
@@ -1009,6 +1021,9 @@ static void st3_dwconv1d_edge(const float *x_tc,
 
 static void st3_layernorm(float *x_tc, const float *w, const float *b,
                           uint32_t T, uint32_t C, float eps) {
+    const int nrc = q4_aud_npu_dispatch_layernorm(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w, b,
+                                                  T, C, eps, x_tc, t_st3_abort_flag);
+    if (nrc == Q4_AUD_NPU_OK || nrc == Q4_AUD_NPU_ABORTED) return;
     for (uint32_t t = 0u; t < T; t++) {
         float *row = x_tc + (size_t)t * C;
         double mean = 0.0;
@@ -1062,7 +1077,13 @@ static int st3_run_convnext(float *x_tc,
     const uint32_t C = cn->dim;
     const uint32_t inter = cn->inter;
     st3_dwconv1d_edge(x_tc, cn->dw_kc, cn->dw_b, tmp_c, T, C, cn->kernel_k, cn->dilation, causal);
+    if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
+        return Q4_AUD_ERR_ABORT;
+    }
     st3_layernorm(tmp_c, cn->norm_w, cn->norm_b, T, C, 1e-6f);
+    if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
+        return Q4_AUD_ERR_ABORT;
+    }
     int rc = st3_gemm(&cn->pw1_w, cn->pw1_b, tmp_c, tmp_inter, T, n_threads);
     if (rc != Q4_AUD_OK) return rc;
     st3_gelu_exact_inplace(tmp_inter, (size_t)T * inter);
@@ -4073,6 +4094,7 @@ uint32_t q4_tts_supertonic3_list_voices(const q4_tts_st3_ctx_t *ctx,
 
 void q4_tts_supertonic3_request_abort(q4_tts_st3_ctx_t *ctx) {
     if (ctx) atomic_store_explicit(&ctx->abort_requested, true, memory_order_release);
+    q4_aud_npu_dispatch_barge_in();
 }
 
 static const st3_voice_t *st3_select_voice(const q4_tts_st3_ctx_t *ctx, const char *voice_opt) {
@@ -4679,9 +4701,15 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
         if (!isfinite(z0_tl_clat[i])) return Q4_AUD_ERR_ARG;
     }
 
+    const _Atomic bool *prev_abort = t_st3_abort_flag;
+    t_st3_abort_flag = &ctx->abort_requested;
+
     float dur = 0.0f;
     int rc = st3_run_duration_predictor(ctx, text_ids, n_text_ids, voice, speed, &dur);
-    if (rc != Q4_AUD_OK) return rc;
+    if (rc != Q4_AUD_OK) {
+        t_st3_abort_flag = prev_abort;
+        return rc;
+    }
     if (out_duration_sec) *out_duration_sec = dur;
 
     float *text_emb = (float *)st3_calloc_checked(n_text_ids * ctx->te_dim, sizeof(float));
@@ -4689,6 +4717,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     float *xt = (float *)st3_calloc_checked((size_t)t_lat * c_lat, sizeof(float));
     if (!text_emb || !xt) {
         free(text_emb); free(xt);
+        t_st3_abort_flag = prev_abort;
         return Q4_AUD_ERR_OOM;
     }
 
@@ -4704,6 +4733,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
 
     free(text_emb);
     free(xt);
+    t_st3_abort_flag = prev_abort;
     return rc;
 }
 
@@ -4847,10 +4877,14 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
         return rc;
     }
 
+    const _Atomic bool *prev_abort = t_st3_abort_flag;
+    t_st3_abort_flag = &ctx->abort_requested;
+
     float dur_sec = 0.0f;
     rc = st3_run_duration_predictor(ctx, ids, n_ids, voice, speed, &dur_sec);
     if (rc != Q4_AUD_OK) {
         free(ids);
+        t_st3_abort_flag = prev_abort;
         return rc;
     }
 
@@ -4866,6 +4900,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     float *text_emb = (float *)st3_calloc_checked(n_ids * ctx->te_dim, sizeof(float));
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
+        t_st3_abort_flag = prev_abort;
         return Q4_AUD_ERR_OOM;
     }
 
@@ -4880,6 +4915,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     free(ids);
     free(z0);
     free(text_emb);
+    t_st3_abort_flag = prev_abort;
     if (rc == Q4_AUD_OK && out_t_lat) *out_t_lat = t_lat;
     return rc;
 }

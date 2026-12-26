@@ -134,6 +134,17 @@ typedef enum q4_op_e {
                                    * arg[2]=tail_hi_start (0=default 248044),
                                    * arg[3]=n_extra prompt IDs at aux_vaddr (uint32_t[n_extra]). */
 
+    /* v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor + HMX/HVX Audio Offload
+     * (Cohere Transcribe 2.0, Supertonic-3, Smart Turn v3.2) */
+    Q4_OP_AUDIO_HYP_CTRL    = 36, /* Audio hypervisor lease/preempt/abort/idle control:
+                                   * arg[0]=Q4_AUD_HYP_ACT_*, arg[1]=modality/domain,
+                                   * arg[2]=owner_id, arg[3]=priority, arg[4]=budget_us/timeout_ms,
+                                   * aux_vaddr=optional q4_hyp_shm_ctrl_t* or abort_flag VA. */
+    Q4_OP_AUDIO_HMX_EXEC    = 37, /* Live Hexagon HMX/HVX audio kernel dispatch:
+                                   * aux_vaddr=128B q4_audio_hmx_op_desc_t* (GEMM/GEMV/DWConv1d/
+                                   * MHSA/SwiGLU/LayerNorm inside CDSP VTCM lease with <=20ms
+                                   * cooperative preemption + <1ms external barge-in abort). */
+
     Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
 } q4_op_t;
 
@@ -142,6 +153,8 @@ typedef enum q4_op_e {
 #define Q4_OP_DFLY2_DRAFT    Q4_OP_DFLY2_DRAFT
 #define Q4_OP_Q4PC_SLOT_OP   Q4_OP_Q4PC_SLOT_OP
 #define Q4_OP_SET_DF2_FRSPEC Q4_OP_SET_DF2_FRSPEC
+#define Q4_OP_AUDIO_HYP_CTRL Q4_OP_AUDIO_HYP_CTRL
+#define Q4_OP_AUDIO_HMX_EXEC Q4_OP_AUDIO_HMX_EXEC
 
 /* Q4_OP_SET_DF2_FRSPEC arg[0] actions */
 #define Q4_FRSPEC_OP_DISABLE 0u
@@ -164,7 +177,9 @@ typedef enum q4_status_e {
     Q4_ERR_UNSUPPORTED_QT   = -10,
     Q4_ERR_TIMEOUT          = -11,
     Q4_ERR_INTERNAL         = -12,
-    Q4_ERR_WATCHDOG         = -13 /* Hardware pcycle spin-wait watchdog (<1s clean exit) */
+    Q4_ERR_WATCHDOG         = -13, /* Hardware pcycle spin-wait watchdog (<1s clean exit) */
+    Q4_ERR_AUDIO_PREEMPTED  = -14, /* Cooperative <= 20 ms yield to higher-priority LLM lease */
+    Q4_ERR_AUDIO_ABORTED    = -15  /* < 1 ms external barge-in abort flag observed on CDSP */
 } q4_status_t;
 
 /* DSP persistent worker lifecycle state (dsp_ctrl.dsp_state) */
@@ -450,6 +465,69 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D (1u << 25) /* V7 Wave-13C: full-s_tok QSA accepts Q4_STEP_FLAG_MROPE_3D via arena pos_3d */
 /* bits 26..28: IDLE_DEEP_SLEEP (26), TREEWY_GDN (27), SPEC_WAVE_MFD (28) */
 #define Q4_DSP_CAP_DF2_FRSPEC        (1u << 29) /* v4.1: Live DSP Q4_OP_SET_DF2_FRSPEC (35) + B=16 DFlash2 + Spec-Wave PLE sync */
+#define Q4_DSP_CAP_AUDIO_HMX_HYP     (1u << 30) /* v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor + HMX/HVX Audio Offload */
+
+/* =========================================================================
+ * v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor & HMX Audio ABI (128 B)
+ * ========================================================================= */
+
+#define Q4_AUD_HMX_DESC_MAGIC        0x584D4841u /* "AHMX" LE */
+#define Q4_AUD_HMX_DESC_VERSION      1u
+
+/* Q4_OP_AUDIO_HYP_CTRL arg[0] actions */
+#define Q4_AUD_HYP_ACT_STATUS          0u /* Snapshot hypervisor state into cpl->out_val / aux_vaddr */
+#define Q4_AUD_HYP_ACT_ACQUIRE         1u /* Acquire exclusive modality lease (arg[1]=mod, arg[2]=owner, arg[3]=prio) */
+#define Q4_AUD_HYP_ACT_RELEASE         2u /* Release active lease (arg[1]=mod, arg[2]=owner, arg[3]=lease_gen) */
+#define Q4_AUD_HYP_ACT_REQUEST_PREEMPT 3u /* Request <= 20 ms cooperative yield (arg[1]=target_mod, arg[2]=req_id, arg[4]=budget_us) */
+#define Q4_AUD_HYP_ACT_CLEAR_PREEMPT   4u /* Clear pending preemption request */
+#define Q4_AUD_HYP_ACT_IDLE_MIN        5u /* Enter #2095-safe DCVS/CENG MIN idle (0 HMX power-off calls) */
+#define Q4_AUD_HYP_ACT_TRIGGER_ABORT   6u /* Set < 1 ms barge-in abort flag (immediate TTS/ASR stop) */
+#define Q4_AUD_HYP_ACT_CLEAR_ABORT     7u /* Clear barge-in abort flag */
+
+/* Q4_OP_AUDIO_HMX_EXEC desc->op sub-operations */
+#define Q4_AUD_HMX_OP_GEMM             1u /* Y[M, N] = bias + X[M, K] @ W[N, K]^T (HMX/HVX tiled) */
+#define Q4_AUD_HMX_OP_GEMV             2u /* y[N]    = bias + W[N, K] @ x[K]      (HVX M=1) */
+#define Q4_AUD_HMX_OP_DWCONV1D         3u /* Y[T, C] = depthwise conv1d(X, W[K, C], bias, dil, pad) */
+#define Q4_AUD_HMX_OP_MHSA             4u /* O[T, D] = MHSA(Q, K, V, H, HD, scale, causal, optional RoPE) */
+#define Q4_AUD_HMX_OP_SWIGLU           5u /* out[n]  = silu(gate[n]) * up[n] */
+#define Q4_AUD_HMX_OP_LAYERNORM        6u /* Y[R, D] = ((X - mu) / sqrt(var + eps)) * gamma + beta */
+
+/* Q4_OP_AUDIO_HMX_EXEC desc->flags bitmask */
+#define Q4_AUD_HMX_FLAG_NOP            (1u << 0) /* NOP-padded HMX hazard-check variant */
+#define Q4_AUD_HMX_FLAG_CAUSAL         (1u << 1) /* Causal padding (DWConv1d) / causal mask (MHSA) */
+#define Q4_AUD_HMX_FLAG_EDGE_PAD       (1u << 2) /* Edge-clamp padding for Supertonic-3 ConvNeXt/Vocoder */
+#define Q4_AUD_HMX_FLAG_PLANAR         (1u << 3) /* Planar 128B-aligned weight layout */
+#define Q4_AUD_HMX_FLAG_AUTO_LEASE     (1u << 4) /* Acquire/release temporary modality lease around single op */
+#define Q4_AUD_HMX_FLAG_ROPE_NEOX      (1u << 5) /* Apply NeoX RoPE inside MHSA (cos/sin in aux) */
+
+typedef struct q4_audio_hmx_op_desc_s {
+    uint32_t magic;            /* @0   Q4_AUD_HMX_DESC_MAGIC ("AHMX") */
+    uint32_t version;          /* @4   Q4_AUD_HMX_DESC_VERSION (1) */
+    uint32_t op;               /* @8   Q4_AUD_HMX_OP_* */
+    uint32_t flags;            /* @12  Q4_AUD_HMX_FLAG_* */
+    uint32_t model_kind;       /* @16  Audio model kind (Cohere 2.0 / Supertonic-3 / Smart Turn v3.2) */
+    uint32_t qtype;            /* @20  Q4_AUD_HMX_QT_* (matches q4_audio_qtype_t + I8_PER_ROW=8) */
+    uint32_t m;                /* @24  M (tokens/frames T / n_rows / n_elems) */
+    uint32_t n;                /* @28  N (out_dim / channels C / n_heads for MHSA) */
+    uint32_t k;                /* @32  K (in_dim / kernel_k for DWConv1d / head_dim for MHSA) */
+    uint32_t param0;           /* @36  dilation (DWConv1d) | pos_offset (RoPE) | n_kv_heads | w_stride */
+    float    fparam0;          /* @40  eps (LayerNorm) | attn_scale (MHSA; <=0 -> 1/sqrt(HD)) */
+    float    fparam1;          /* @44  rope_theta (MHSA) */
+    uint64_t a_vaddr;          /* @48  Input X | Q | gate_in (DSP VA / host VA in host-ref) */
+    uint64_t b_vaddr;          /* @56  Weights W | K | up_in | gamma */
+    uint64_t c_vaddr;          /* @64  Optional bias | V | beta (0 if absent) */
+    uint64_t out_vaddr;        /* @72  Output Y | O | out */
+    uint64_t abort_flag_vaddr; /* @80  Optional volatile uint32_t* <1ms external barge-in abort flag */
+    uint64_t lease_token;      /* @88  (lease_gen << 32) | owner_id (0 with AUTO_LEASE) */
+    uint32_t modality;         /* @96  q4_hyp_modality_t (AUDIO_ASR=3, AUDIO_TTS=4, etc.) */
+    uint32_t priority;         /* @100 Q4_HYP_PRIO_* */
+    uint32_t deadline_us;      /* @104 Cooperative preemption budget us (default 20000) */
+    uint32_t extra_vaddr_lo;   /* @108 Optional extra VA low 32b (e.g., RoPE cos/sin table) */
+    uint32_t extra_vaddr_hi;   /* @112 Optional extra VA high 32b */
+    uint32_t reserved[3];      /* @116..127 Zero-padded to 128 B */
+} q4_audio_hmx_op_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_hmx_op_desc_t) == 128, "q4_audio_hmx_op_desc_t must be 128 bytes");
 
 /* EG-B5 DFly2 Q4_OP_DFLY2_LOAD (arg[1]) & Q4_OP_DFLY2_DRAFT (arg[0], arg[3]) constants */
 #define Q4_DFLY2_LOAD_VERIFY_CRC     (1ULL << 0) /* Verify full Q4DY payload CRC32 at load time (header CRC always verified) */

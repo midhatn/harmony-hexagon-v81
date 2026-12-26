@@ -303,6 +303,26 @@ float q4_vad_step(q4_aud_vad_state_t *st,
     return st->smooth_prob;
 }
 
+float q4_vad_step_ex(q4_aud_vad_state_t *st,
+                     const int16_t *pcm16,
+                     size_t n_samples,
+                     uint32_t sample_rate,
+                     _Atomic bool *barge_in_flag_opt,
+                     bool notify_npu_on_onset) {
+    const bool was_speech = st ? st->in_speech : false;
+    const float prob = q4_vad_step(st, pcm16, n_samples, sample_rate);
+    const bool now_speech = st ? st->in_speech : false;
+    if (!was_speech && now_speech) {
+        if (barge_in_flag_opt) {
+            atomic_store_explicit(barge_in_flag_opt, true, memory_order_release);
+        }
+        if (notify_npu_on_onset) {
+            q4_aud_npu_dispatch_barge_in();
+        }
+    }
+    return prob;
+}
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute pop
 #endif

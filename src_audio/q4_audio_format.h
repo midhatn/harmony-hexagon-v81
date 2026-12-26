@@ -17,6 +17,7 @@
 #ifndef Q4_AUDIO_FORMAT_H
 #define Q4_AUDIO_FORMAT_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -560,6 +561,15 @@ float q4_vad_step(q4_aud_vad_state_t *st,
                   size_t n_samples,
                   uint32_t sample_rate);
 
+/* Extended VAD step with optional < 1 ms atomic barge-in abort flag & NPU barge-in trigger
+ * fired on the non-speech -> speech onset edge (preserves exact q4_vad_step() behavior). */
+float q4_vad_step_ex(q4_aud_vad_state_t *st,
+                     const int16_t *pcm16,
+                     size_t n_samples,
+                     uint32_t sample_rate,
+                     _Atomic bool *barge_in_flag_opt,
+                     bool notify_npu_on_onset);
+
 /* =========================================================================
  * 5. Offline Bilingual ASR (Qwen3-ASR-0.6B) & TTS (SILMA v1 + Vocos 24kHz)
  * ========================================================================= */
@@ -861,6 +871,269 @@ void q4_audio_engine_close(q4_audio_engine_t *eng);
 int  q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
                                            char *out_json,
                                            size_t cap);
+
+/* =========================================================================
+ * 6. v4.1 Track 5C-Audio: Pluggable Hexagon NPU HMX/HVX Offload Interface
+ *
+ * Clean injectable transport vtable (zero hard dependency on fastrpc_bridge.c
+ * or extra DT_NEEDED) with 100% lossless automatic fallback to ARMv8.0-A NEON
+ * CPU kernels whenever DSP is unavailable, disabled, or cooperatively preempted
+ * by the LLM (<= 20 ms), plus < 1 ms external barge-in abort propagation.
+ * ========================================================================= */
+
+#define Q4_AUD_NPU_OK            0
+#define Q4_AUD_NPU_UNAVAIL      -1   /* Absent/disabled/unsupported -> lossless CPU fallback */
+#define Q4_AUD_NPU_PREEMPTED    -14  /* <= 20 ms LLM yield -> lossless CPU fallback */
+#define Q4_AUD_NPU_ABORTED      -15  /* < 1 ms external barge-in abort -> propagate abort */
+
+#define Q4_AUD_NPU_QT_I8_PER_ROW 8u  /* Smart Turn v3.2 Q4ST: f32 scale + int8 qs[align4(K)] */
+
+typedef enum q4_audio_npu_domain_e {
+    Q4_AUD_NPU_DOMAIN_ASR    = 3, /* Cohere Transcribe 2.0 (Q4_HYP_MOD_AUDIO_ASR) */
+    Q4_AUD_NPU_DOMAIN_TTS    = 4, /* Supertonic-3 / Audar TTS (Q4_HYP_MOD_AUDIO_TTS) */
+    Q4_AUD_NPU_DOMAIN_DUPLEX = 5  /* Smart Turn v3.2 EOT (leases AUDIO_ASR VTCM) */
+} q4_audio_npu_domain_t;
+
+typedef struct q4_audio_npu_backend_s {
+    void *ctx;
+    int  (*gemm)(void *ctx,
+                 q4_audio_npu_domain_t domain,
+                 const uint8_t *w_data,
+                 uint32_t qtype,
+                 uint32_t M,
+                 uint32_t N,
+                 uint32_t K,
+                 const float *bias_opt,
+                 const float *X,
+                 float *Y,
+                 const _Atomic bool *abort_opt);
+    int  (*dwconv1d)(void *ctx,
+                     q4_audio_npu_domain_t domain,
+                     const float *X,
+                     const float *W_kd,
+                     const float *bias_opt,
+                     uint32_t T,
+                     uint32_t D,
+                     uint32_t K_tap,
+                     uint32_t dilation,
+                     bool causal,
+                     bool edge_pad,
+                     float *Y,
+                     const _Atomic bool *abort_opt);
+    int  (*mhsa)(void *ctx,
+                 q4_audio_npu_domain_t domain,
+                 const float *Q,
+                 const float *K,
+                 const float *V,
+                 uint32_t T,
+                 uint32_t n_heads,
+                 uint32_t head_dim,
+                 float scale,
+                 bool causal,
+                 const float *rope_cos_opt,
+                 const float *rope_sin_opt,
+                 float *O,
+                 const _Atomic bool *abort_opt);
+    int  (*swiglu)(void *ctx,
+                   q4_audio_npu_domain_t domain,
+                   const float *gate,
+                   const float *up,
+                   uint32_t n_elems,
+                   float *out,
+                   const _Atomic bool *abort_opt);
+    int  (*layernorm)(void *ctx,
+                      q4_audio_npu_domain_t domain,
+                      const float *X,
+                      const float *weight,
+                      const float *bias_opt,
+                      uint32_t n_rows,
+                      uint32_t D,
+                      float eps,
+                      float *Y,
+                      const _Atomic bool *abort_opt);
+    void (*signal_barge_in)(void *ctx);
+    void (*clear_barge_in)(void *ctx);
+} q4_audio_npu_backend_t;
+
+typedef struct q4_audio_npu_stats_s {
+    uint64_t npu_calls_ok;
+    uint64_t cpu_fallbacks;
+    uint64_t preempt_fallbacks;
+    uint64_t barge_in_aborts;
+    uint64_t gemm_ok;
+    uint64_t dwconv_ok;
+    uint64_t mhsa_ok;
+    uint64_t swiglu_ok;
+    uint64_t layernorm_ok;
+} q4_audio_npu_stats_t;
+
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#define Q4_AUD_NPU_WEAK_REF __attribute__((weak))
+#else
+#define Q4_AUD_NPU_WEAK_REF
+#endif
+
+int  q4_audio_npu_set_backend(const q4_audio_npu_backend_t *backend_opt);
+bool q4_audio_npu_is_available(void) Q4_AUD_NPU_WEAK_REF;
+void q4_audio_npu_get_stats(q4_audio_npu_stats_t *out_stats);
+void q4_audio_npu_reset_stats(void);
+void q4_audio_npu_signal_barge_in(void) Q4_AUD_NPU_WEAK_REF;
+void q4_audio_npu_clear_barge_in(void) Q4_AUD_NPU_WEAK_REF;
+
+int  q4_audio_npu_try_gemm(q4_audio_npu_domain_t domain,
+                           const uint8_t *w_data,
+                           uint32_t qtype,
+                           uint32_t M,
+                           uint32_t N,
+                           uint32_t K,
+                           const float *bias_opt,
+                           const float *X,
+                           float *Y,
+                           const _Atomic bool *abort_opt) Q4_AUD_NPU_WEAK_REF;
+
+int  q4_audio_npu_try_dwconv1d(q4_audio_npu_domain_t domain,
+                               const float *X,
+                               const float *W_kd,
+                               const float *bias_opt,
+                               uint32_t T,
+                               uint32_t D,
+                               uint32_t K_tap,
+                               uint32_t dilation,
+                               bool causal,
+                               bool edge_pad,
+                               float *Y,
+                               const _Atomic bool *abort_opt) Q4_AUD_NPU_WEAK_REF;
+
+int  q4_audio_npu_try_mhsa(q4_audio_npu_domain_t domain,
+                           const float *Q,
+                           const float *K,
+                           const float *V,
+                           uint32_t T,
+                           uint32_t n_heads,
+                           uint32_t head_dim,
+                           float scale,
+                           bool causal,
+                           const float *rope_cos_opt,
+                           const float *rope_sin_opt,
+                           float *O,
+                           const _Atomic bool *abort_opt) Q4_AUD_NPU_WEAK_REF;
+
+int  q4_audio_npu_try_swiglu(q4_audio_npu_domain_t domain,
+                             const float *gate,
+                             const float *up,
+                             uint32_t n_elems,
+                             float *out,
+                             const _Atomic bool *abort_opt) Q4_AUD_NPU_WEAK_REF;
+
+int  q4_audio_npu_try_layernorm(q4_audio_npu_domain_t domain,
+                                const float *X,
+                                const float *weight,
+                                const float *bias_opt,
+                                uint32_t n_rows,
+                                uint32_t D,
+                                float eps,
+                                float *Y,
+                                const _Atomic bool *abort_opt) Q4_AUD_NPU_WEAK_REF;
+
+/* Safe dispatch wrappers: work identically in full-stack builds (bound to q4_audio_pipeline.c)
+ * AND standalone single-TU builds (weak symbol resolves to NULL -> lossless CPU fallback). */
+static inline bool q4_aud_npu_dispatch_available(void) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_is_available) return false;
+#endif
+    return q4_audio_npu_is_available();
+}
+
+static inline void q4_aud_npu_dispatch_barge_in(void) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_signal_barge_in) return;
+#endif
+    q4_audio_npu_signal_barge_in();
+}
+
+static inline int q4_aud_npu_dispatch_gemm(q4_audio_npu_domain_t domain,
+                                           const uint8_t *w_data,
+                                           uint32_t qtype,
+                                           uint32_t M,
+                                           uint32_t N,
+                                           uint32_t K,
+                                           const float *bias_opt,
+                                           const float *X,
+                                           float *Y,
+                                           const _Atomic bool *abort_opt) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_try_gemm) return Q4_AUD_NPU_UNAVAIL;
+#endif
+    return q4_audio_npu_try_gemm(domain, w_data, qtype, M, N, K, bias_opt, X, Y, abort_opt);
+}
+
+static inline int q4_aud_npu_dispatch_dwconv1d(q4_audio_npu_domain_t domain,
+                                               const float *X,
+                                               const float *W_kd,
+                                               const float *bias_opt,
+                                               uint32_t T,
+                                               uint32_t D,
+                                               uint32_t K_tap,
+                                               uint32_t dilation,
+                                               bool causal,
+                                               bool edge_pad,
+                                               float *Y,
+                                               const _Atomic bool *abort_opt) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_try_dwconv1d) return Q4_AUD_NPU_UNAVAIL;
+#endif
+    return q4_audio_npu_try_dwconv1d(domain, X, W_kd, bias_opt, T, D, K_tap, dilation,
+                                     causal, edge_pad, Y, abort_opt);
+}
+
+static inline int q4_aud_npu_dispatch_mhsa(q4_audio_npu_domain_t domain,
+                                           const float *Q,
+                                           const float *K,
+                                           const float *V,
+                                           uint32_t T,
+                                           uint32_t n_heads,
+                                           uint32_t head_dim,
+                                           float scale,
+                                           bool causal,
+                                           const float *rope_cos_opt,
+                                           const float *rope_sin_opt,
+                                           float *O,
+                                           const _Atomic bool *abort_opt) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_try_mhsa) return Q4_AUD_NPU_UNAVAIL;
+#endif
+    return q4_audio_npu_try_mhsa(domain, Q, K, V, T, n_heads, head_dim, scale, causal,
+                                 rope_cos_opt, rope_sin_opt, O, abort_opt);
+}
+
+static inline int q4_aud_npu_dispatch_swiglu(q4_audio_npu_domain_t domain,
+                                             const float *gate,
+                                             const float *up,
+                                             uint32_t n_elems,
+                                             float *out,
+                                             const _Atomic bool *abort_opt) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_try_swiglu) return Q4_AUD_NPU_UNAVAIL;
+#endif
+    return q4_audio_npu_try_swiglu(domain, gate, up, n_elems, out, abort_opt);
+}
+
+static inline int q4_aud_npu_dispatch_layernorm(q4_audio_npu_domain_t domain,
+                                                const float *X,
+                                                const float *weight,
+                                                const float *bias_opt,
+                                                uint32_t n_rows,
+                                                uint32_t D,
+                                                float eps,
+                                                float *Y,
+                                                const _Atomic bool *abort_opt) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_try_layernorm) return Q4_AUD_NPU_UNAVAIL;
+#endif
+    return q4_audio_npu_try_layernorm(domain, X, weight, bias_opt, n_rows, D, eps, Y, abort_opt);
+}
+
+#undef Q4_AUD_NPU_WEAK_REF
 
 #ifdef __cplusplus
 }

@@ -52,7 +52,7 @@ typedef enum q4_aud_pipe_exec_mode_e {
 
 typedef enum q4_aud_pipe_backend_e {
     Q4_AUD_PIPE_BACKEND_CPU_DISJOINT = 0, /* Disjoint CPU cores (no LLM pool lock clash) */
-    Q4_AUD_PIPE_BACKEND_HEXAGON_HTP  = 1  /* Future Hexagon HTP/HMX vocoder offload */
+    Q4_AUD_PIPE_BACKEND_HEXAGON_HTP  = 1  /* Live Hexagon HTP/HMX offload via q4_audio_npu_* */
 } q4_aud_pipe_backend_t;
 
 /* Chunk vocoder callback:

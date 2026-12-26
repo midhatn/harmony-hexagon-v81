@@ -29,11 +29,20 @@
 extern "C" {
 #endif
 
-/* Audio quantization formats (matching src_audio/q4_audio_format.h verbatim) */
-#define Q4_AUD_HMX_QT_Q8_0_G32    2u /* 34 B / 32 elems: fp16 d + int8 qs[32] */
-#define Q4_AUD_HMX_QT_Q4_0_G32    3u /* 18 B / 32 elems: fp16 d + uint8 qs[16] (lo4/hi4, zp=8) */
-#define Q4_AUD_HMX_Q8_BLK_BYTES   34u
-#define Q4_AUD_HMX_Q4_BLK_BYTES   18u
+/* Audio quantization formats (matching src_audio/q4_audio_format.h verbatim + Smart Turn I8) */
+#define Q4_AUD_HMX_QT_F32          0u /* IEEE-754 float32 (4 B/elem) */
+#define Q4_AUD_HMX_QT_F16          1u /* IEEE-754 float16 (2 B/elem) */
+#define Q4_AUD_HMX_QT_Q8_0_G32     2u /* 34 B / 32 elems: fp16 d + int8 qs[32] */
+#define Q4_AUD_HMX_QT_Q4_0_G32     3u /* 18 B / 32 elems: fp16 d + uint8 qs[16] (lo4/hi4, zp=8) */
+#define Q4_AUD_HMX_QT_BF16         4u /* bfloat16 (2 B/elem) */
+#define Q4_AUD_HMX_QT_Q5_0_G32     5u /* 22 B / 32 elems: fp16 d + u8 qh[4] + u8 qs[16] */
+#define Q4_AUD_HMX_QT_Q5_0_4X4     6u /* 88 B / 4-row x 32-elem superblock */
+#define Q4_AUD_HMX_QT_FITQ4_FWHT64 7u /* 34 B / 64 elems: fp16 RMS d + u8 qs[32] (FWHT-64 Lloyd-Max) */
+#define Q4_AUD_HMX_QT_I8_PER_ROW   8u /* Smart Turn v3.2 Q4ST: f32 scale + int8 qs[align4(K)] */
+#define Q4_AUD_HMX_Q8_BLK_BYTES    34u
+#define Q4_AUD_HMX_Q4_BLK_BYTES    18u
+#define Q4_AUD_HMX_Q5_BLK_BYTES    22u
+#define Q4_AUD_HMX_FITQ4_BLK_BYTES 34u
 
 /* Pre-croutonized W8A16 Deep-HMX weight descriptor (zero HVX weight pack at inference!)
  * Layout for N (multiple of 64), K (multiple of k_chunk), k_chunk in {64,128,256,512,1024}:
@@ -81,6 +90,32 @@ int q4_audio_hmx_pack_q4_0_g32(const uint8_t *src_q4,
                                uint32_t *bias_buf,
                                float *sc_buf,
                                q4_audio_hmx_wgt_t *out_wgt);
+
+/* Pack Smart Turn v3.2 Q4_ST_QT_I8_PER_ROW (float scale + int8 qs[align4(K)]) -> HMX crotons. */
+int q4_audio_hmx_pack_i8_per_row(const uint8_t *src_i8_pr,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t k_chunk,
+                                 uint8_t *crot_buf,
+                                 uint32_t *bias_buf,
+                                 float *sc_buf,
+                                 q4_audio_hmx_wgt_t *out_wgt);
+
+/* 1b. Live streaming tiled W8A16 Deep-HMX / HVX linear GEMM across arbitrary (M, N, K)
+ *     and all audio weight formats (Cohere 2.0 Q8_0/Q4_0/FITQ4_FWHT64/F16/F32,
+ *     Supertonic-3 Q8_0/Q4_0/F16/F32, Smart Turn v3.2 I8_PER_ROW/Q8_0/F16/F32).
+ *     Polls <= 20 ms cooperative preemption & < 1 ms external barge-in abort per tile. */
+int q4_audio_hmx_linear_stream(q4_cdsp_hypervisor_t *h,
+                             const q4_hyp_lease_t *lease,
+                             const uint8_t *w_data,
+                             uint32_t qtype,
+                             uint32_t M,
+                             uint32_t N,
+                             uint32_t K,
+                             const float *bias_opt,
+                             const float *X,
+                             float *Y,
+                             int use_nop);
 
 /* 1. Pre-croutonized W8A16 Deep-HMX GEMM inside hypervisor VTCM lease:
  *    Y[m, n] = (bias_opt ? bias_opt[n] : 0) + sum_k X[m, k] * W[n, k]
@@ -139,6 +174,25 @@ int q4_audio_gemv_q4_0_planar(q4_cdsp_hypervisor_t *h,
                               const float *x,
                               float *y);
 
+/* Smart Turn v3.2 M=1 I8_PER_ROW HVX GEMV & Cohere 2.0 M=1 FITQ4_FWHT64 HVX GEMV. */
+int q4_audio_gemv_i8_per_row(q4_cdsp_hypervisor_t *h,
+                             const q4_hyp_lease_t *lease,
+                             const uint8_t *w_i8_pr,
+                             uint32_t N,
+                             uint32_t K,
+                             const float *bias_opt,
+                             const float *x,
+                             float *y);
+
+int q4_audio_gemv_fitq4_fwht64(q4_cdsp_hypervisor_t *h,
+                               const q4_hyp_lease_t *lease,
+                               const uint8_t *w_fitq4,
+                               uint32_t N,
+                               uint32_t K,
+                               const float *bias_opt,
+                               const float *x,
+                               float *y);
+
 /* 3. HVX Depthwise Conv1d (K=9 Cohere FastConformer, K=31 Conformer / NeuCodec):
  *    X: [T, D] (D % 32 == 0, 128B aligned), W: [K_tap, D] (tap-major, 128B aligned),
  *    bias_opt: [D] (or NULL), Y: [T, D] (128B aligned).
@@ -154,6 +208,21 @@ int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
                            uint32_t K_tap,
                            int causal,
                            float *Y);
+
+/* 3b. Extended HVX Depthwise Conv1d with arbitrary dilation >= 1 and optional edge-clamp
+ *     padding (Supertonic-3 ConvNeXt/Vocoder edge_pad=1 + Cohere 2.0 K=9 zero_pad=0). */
+int q4_audio_dwconv1d_dilated_exec(q4_cdsp_hypervisor_t *h,
+                                   const q4_hyp_lease_t *lease,
+                                   const float *X,
+                                   const float *W_kd,
+                                   const float *bias_opt,
+                                   uint32_t T,
+                                   uint32_t D,
+                                   uint32_t K_tap,
+                                   uint32_t dilation,
+                                   int causal,
+                                   int edge_pad,
+                                   float *Y);
 
 #ifdef __hexagon__
 /* Leaf zero-spill HVX hardware-loop0 depthwise tap accumulator (audited by check_asm.py). */

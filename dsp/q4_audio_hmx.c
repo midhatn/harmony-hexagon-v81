@@ -67,6 +67,7 @@ extern void  q4_hvx_rope_neox64_f32_v81(float *heads, uint32_t n_heads,
 extern void  q4_hvx_rope_neox128_f32_v81(float *heads, uint32_t n_heads,
                                          uint32_t head_stride_bytes,
                                          const float *cos64_128b, const float *sin64_128b);
+extern void  q4_hvx_fwht64_f32_v81(float *buf_128b, uint32_t n_blocks64);
 #endif
 
 /* =========================================================================
@@ -75,6 +76,84 @@ extern void  q4_hvx_rope_neox128_f32_v81(float *heads, uint32_t n_heads,
 
 static inline uint16_t aud_rd_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline float aud_rd_f32(const uint8_t *p) {
+    float v = 0.0f;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline float aud_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Lock-free inner-loop poll: < 1 ms external barge-in abort takes priority over <= 20 ms yield. */
+static inline int aud_poll_stop(q4_cdsp_hypervisor_t *h, const q4_hyp_lease_t *lease) {
+    if (!h) return Q4_HYP_OK;
+    if (q4_hyp_should_abort(h)) return Q4_HYP_ERR_ABORTED;
+    if (q4_hyp_should_yield(h, lease, 0ULL)) return Q4_HYP_ERR_PREEMPTED;
+    return Q4_HYP_OK;
+}
+
+/* Optimal 4-bit Gaussian N(0,1) Lloyd-Max centroids (verbatim match with src_audio/q4_audio_loader.c). */
+static const float k_aud_fitq4_centroids[16] = {
+    -2.73258957f, -2.06901723f, -1.61804639f, -1.25623120f,
+    -0.94234046f, -0.65675912f, -0.38804830f, -0.12839503f,
+     0.12839503f,  0.38804830f,  0.65675912f,  0.94234046f,
+     1.25623120f,  1.61804639f,  2.06901723f,  2.73258957f
+};
+
+/* Optimal int8 representation of k_aud_fitq4_centroids for Deep-HMX W8A16:
+ * cos = 0.99999607 unweighted / 0.99999404 Gaussian-weighted, 0 inter-block rescaling! */
+static const int8_t k_aud_fitq4_i8[16] = {
+    -104, -79, -62, -48, -36, -25, -15, -5,
+       5,  15,  25,  36,  48,  62,  79, 104
+};
+#define Q4_AUD_FITQ4_I8_SCALE 0.0261742296f
+
+/* Orthonormal 64-point Sylvester FWHT across K elements (zero-padded to K_pad64 = align64(K)).
+ * dst_128b must be 128B-aligned and hold at least K_pad64 floats. */
+static void aud_fwht64_blocks_f32(const float *src, float *dst_128b, uint32_t K) {
+    const uint32_t k_pad = (K + 63u) & ~63u;
+#ifdef __hexagon__
+    memcpy(dst_128b, src, (size_t)K * sizeof(float));
+    if (k_pad > K) {
+        memset(dst_128b + K, 0, (size_t)(k_pad - K) * sizeof(float));
+    }
+    const uint32_t n_blk = k_pad >> 6;
+    if ((((uintptr_t)dst_128b) & 127u) == 0u && n_blk > 0u) {
+        q4_hvx_fwht64_f32_v81(dst_128b, n_blk);
+        return;
+    }
+#else
+    for (uint32_t i = 0u; i < K; ++i) {
+        const float v = src[i];
+        dst_128b[i] = isfinite(v) ? v : 0.0f;
+    }
+    for (uint32_t i = K; i < k_pad; ++i) {
+        dst_128b[i] = 0.0f;
+    }
+    const uint32_t n_blk = k_pad >> 6;
+#endif
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        float *p = dst_128b + (size_t)b * 64u;
+        for (uint32_t len = 1u; len < 64u; len <<= 1) {
+            const uint32_t step = len << 1;
+            for (uint32_t i = 0u; i < 64u; i += step) {
+                for (uint32_t j = 0u; j < len; ++j) {
+                    const float u = p[i + j];
+                    const float w = p[i + j + len];
+                    p[i + j]       = u + w;
+                    p[i + j + len] = u - w;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < 64u; ++i) p[i] *= 0.125f;
+    }
 }
 
 float q4_audio_f16_to_f32(uint16_t h) {
@@ -450,6 +529,93 @@ int q4_audio_hmx_pack_q4_0_g32(const uint8_t *src_q4,
                                 crot_buf, bias_buf, sc_buf, out_wgt);
 }
 
+int q4_audio_hmx_pack_i8_per_row(const uint8_t *src_i8_pr,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t k_chunk,
+                                 uint8_t *crot_buf,
+                                 uint32_t *bias_buf,
+                                 float *sc_buf,
+                                 q4_audio_hmx_wgt_t *out_wgt) {
+    if (!src_i8_pr || !crot_buf || !bias_buf || !sc_buf || !out_wgt) return Q4_HYP_ERR_ARG;
+    if (N == 0u || (N & 63u) != 0u || !aud_valid_kchunk(k_chunk, K)) return Q4_HYP_ERR_ARG;
+    const size_t crot_bytes = q4_audio_hmx_wgt_crot_bytes(N, K);
+    const size_t bias_bytes = q4_audio_hmx_wgt_bias_bytes(N, K, k_chunk);
+    const size_t sc_bytes   = q4_audio_hmx_wgt_sc_bytes(N, K, k_chunk);
+    if (crot_bytes == 0u || bias_bytes == 0u || sc_bytes == 0u) return Q4_HYP_ERR_ARG;
+    if ((((uintptr_t)crot_buf) & (Q4_HYP_ALIGN_HMX_CROUTON - 1u)) != 0u ||
+        (((uintptr_t)bias_buf) & (Q4_HYP_ALIGN_HMX_BIAS - 1u)) != 0u ||
+        (((uintptr_t)sc_buf)   & (Q4_HYP_ALIGN_HVX - 1u)) != 0u) {
+        return Q4_HYP_ERR_ALIGN;
+    }
+
+    const size_t rstride = (size_t)(4u + ((K + 3u) & ~3u));
+    const uint32_t n_tiles       = N >> 6;
+    const uint32_t n_chunks      = K / k_chunk;
+    const uint32_t g64_per_chunk = k_chunk >> 6;
+
+    int8_t   blk32x64[32u * 64u] __attribute__((aligned(128)));
+    int32_t  sum_32[32]          __attribute__((aligned(128)));
+    uint32_t l1_32[32]           __attribute__((aligned(128)));
+    float    row_sc[32]          __attribute__((aligned(128)));
+
+    for (uint32_t t = 0u; t < n_tiles; ++t) {
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            const uint32_t k0 = ch * k_chunk;
+            const size_t tile_chunk_idx = (size_t)t * n_chunks + ch;
+            uint8_t  *tile_crot = crot_buf + tile_chunk_idx * ((size_t)k_chunk * 64u);
+            uint32_t *tile_bias = bias_buf + tile_chunk_idx * 128u;
+            float    *tile_sc   = sc_buf   + tile_chunk_idx * 64u;
+
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint32_t r0 = t * 64u + half * 32u;
+                uint8_t *half_crot = tile_crot + (size_t)half * ((size_t)k_chunk * 32u);
+                for (uint32_t r = 0u; r < 32u; ++r) {
+                    float sc = aud_rd_f32(src_i8_pr + (size_t)(r0 + r) * rstride);
+                    row_sc[r] = isfinite(sc) ? sc : 0.0f;
+                }
+                memset(sum_32, 0, sizeof(sum_32));
+                memset(l1_32,  0, sizeof(l1_32));
+                for (uint32_t g = 0u; g < g64_per_chunk; ++g) {
+                    const uint32_t kg = k0 + g * 64u;
+                    for (uint32_t r = 0u; r < 32u; ++r) {
+                        const uint8_t *rp = src_i8_pr + (size_t)(r0 + r) * rstride + 4u + kg;
+                        memcpy(blk32x64 + r * 64u, rp, 64u);
+                    }
+#ifdef __hexagon__
+                    q4_hmx_pack_wgt_32x64_s8_acc_v81(blk32x64, half_crot + (size_t)g * 2048u,
+                                                     sum_32, l1_32);
+#else
+                    aud_pack_wgt_32x64_s8_acc_portable(blk32x64, half_crot + (size_t)g * 2048u,
+                                                       sum_32, l1_32);
+#endif
+                }
+#ifdef __hexagon__
+                q4_hmx_fill_i8_bias_f32sc_v81(tile_bias + half * 64u, sum_32, l1_32,
+                                              tile_sc + half * 32u, row_sc);
+#else
+                aud_fill_i8_bias_f32sc_portable(tile_bias + half * 64u, sum_32, l1_32,
+                                                tile_sc + half * 32u, row_sc);
+#endif
+            }
+        }
+    }
+
+    out_wgt->N          = N;
+    out_wgt->K          = K;
+    out_wgt->k_chunk    = k_chunk;
+    out_wgt->n_tiles    = n_tiles;
+    out_wgt->n_chunks   = n_chunks;
+    out_wgt->src_qtype  = Q4_AUD_HMX_QT_I8_PER_ROW;
+    out_wgt->crot_s8    = crot_buf;
+    out_wgt->bias_hmx   = bias_buf;
+    out_wgt->sc_eff     = sc_buf;
+    out_wgt->crot_bytes = crot_bytes;
+    out_wgt->bias_bytes = bias_bytes;
+    out_wgt->sc_bytes   = sc_bytes;
+    return Q4_HYP_OK;
+}
+
 /* =========================================================================
  * 3. Pre-Croutonized W8A16 Deep-HMX GEMM Inside Hypervisor VTCM Lease
  * ========================================================================= */
@@ -599,10 +765,8 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
 
     int ret_rc = Q4_HYP_OK;
     for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
-        if (h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            ret_rc = Q4_HYP_ERR_PREEMPTED;
-            break;
-        }
+        ret_rc = aud_poll_stop(h, lease);
+        if (ret_rc != Q4_HYP_OK) break;
         const uint32_t mb = (M - m0 >= 32u) ? 32u : (M - m0);
 
         /* Stage 1 (HVX): Quantize 32-row activation block -> u16 + pack to HMX crotons */
@@ -616,10 +780,8 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
 
         /* Stage 2 (HMX) + Stage 3 (HVX Epilogue): Sweep 64-col pre-croutonized tiles */
         for (uint32_t t = 0u; t < n_tiles; ++t) {
-            if (h && q4_hyp_should_yield(h, lease, 0ULL)) {
-                ret_rc = Q4_HYP_ERR_PREEMPTED;
-                break;
-            }
+            ret_rc = aud_poll_stop(h, lease);
+            if (ret_rc != Q4_HYP_OK) break;
             const uint8_t  *src_w = W->crot_s8  + (size_t)t * tile_wgt_bytes;
             const uint32_t *src_b = W->bias_hmx + (size_t)t * (n_chunks * 128u);
             const float    *src_s = W->sc_eff   + (size_t)t * (n_chunks * 64u);
@@ -688,16 +850,12 @@ int q4_audio_hmx_linear_precrouton(q4_cdsp_hypervisor_t *h,
     (void)use_nop;
     int ret_rc = Q4_HYP_OK;
     for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
-        if (h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            ret_rc = Q4_HYP_ERR_PREEMPTED;
-            break;
-        }
+        ret_rc = aud_poll_stop(h, lease);
+        if (ret_rc != Q4_HYP_OK) break;
         const uint32_t mb = (M - m0 >= 32u) ? 32u : (M - m0);
         for (uint32_t t = 0u; t < W->n_tiles; ++t) {
-            if (h && q4_hyp_should_yield(h, lease, 0ULL)) {
-                ret_rc = Q4_HYP_ERR_PREEMPTED;
-                break;
-            }
+            ret_rc = aud_poll_stop(h, lease);
+            if (ret_rc != Q4_HYP_OK) break;
             aud_hmx_emulate_tile_portable(W, t, X + (size_t)m0 * W->K, mb,
                                           bias_opt, Y + (size_t)m0 * W->N);
         }
@@ -798,8 +956,9 @@ static int aud_gemv_q8_core(q4_cdsp_hypervisor_t *h,
                                 ((((uintptr_t)qs_planar) & 127u) == 0u);
 
     for (uint32_t row = 0u; row < N; ++row) {
-        if ((row & 63u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((row & 63u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
         const int8_t *w_use = w_row;
         if (qs_planar) {
@@ -935,8 +1094,9 @@ static int aud_gemv_q4_core(q4_cdsp_hypervisor_t *h,
     }
 
     for (uint32_t row = 0u; row < N; ++row) {
-        if ((row & 63u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((row & 63u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
 #ifdef __hexagon__
         const uint8_t *q_use = qs_tmp;
@@ -1139,46 +1299,56 @@ __attribute__((noinline)) void q4_audio_hvx_conv1d_taps_v81(
 }
 #endif
 
-int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
-                           const q4_hyp_lease_t *lease,
-                           const float *X,
-                           const float *W_kd,
-                           const float *bias_opt,
-                           uint32_t T,
-                           uint32_t D,
-                           uint32_t K_tap,
-                           int causal,
-                           float *Y) {
-    if (!X || !W_kd || !Y || T == 0u || D == 0u || K_tap == 0u || K_tap > 63u) {
+int q4_audio_dwconv1d_dilated_exec(q4_cdsp_hypervisor_t *h,
+                                   const q4_hyp_lease_t *lease,
+                                   const float *X,
+                                   const float *W_kd,
+                                   const float *bias_opt,
+                                   uint32_t T,
+                                   uint32_t D,
+                                   uint32_t K_tap,
+                                   uint32_t dilation,
+                                   int causal,
+                                   int edge_pad,
+                                   float *Y) {
+    if (!X || !W_kd || !Y || T == 0u || D == 0u || K_tap == 0u || K_tap > 63u ||
+        dilation == 0u || dilation > 64u) {
         return Q4_HYP_ERR_ARG;
     }
-    if ((D & 31u) != 0u) return Q4_HYP_ERR_ARG;
 
     q4_hyp_audio_vtcm_t av;
     int rc = aud_validate_lease(lease, &av);
     if (rc != Q4_HYP_OK) return rc;
 
-    const int32_t pad_left = causal ? (int32_t)(K_tap - 1u) : (int32_t)(K_tap >> 1);
+    const int64_t span     = (int64_t)(K_tap - 1u) * (int64_t)dilation;
+    const int64_t pad_left = causal ? span : (span / 2);
+    const int64_t t_max    = (int64_t)T - 1;
 #ifdef __hexagon__
-    const bool aligned_128 = ((((uintptr_t)X | (uintptr_t)W_kd | (uintptr_t)Y) & 127u) == 0u) &&
+    const bool aligned_128 = ((D & 31u) == 0u) &&
+                             ((((uintptr_t)X | (uintptr_t)W_kd | (uintptr_t)Y) & 127u) == 0u) &&
                              (!bias_opt || (((uintptr_t)bias_opt & 127u) == 0u));
     const float *x_taps[68];
     const float *w_taps[68];
-    const uint32_t n_pairs = D >> 6;
+    const uint32_t n_pairs    = D >> 6;
     const uint32_t d_pair_end = n_pairs << 6;
 
     for (uint32_t t = 0u; t < T; ++t) {
-        if ((t & 15u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((t & 15u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
         uint32_t n_valid = 0u;
         for (uint32_t k = 0u; k < K_tap; ++k) {
-            const int32_t ts = (int32_t)t + (int32_t)k - pad_left;
-            if (ts >= 0 && (uint32_t)ts < T) {
-                x_taps[n_valid] = X + (size_t)(uint32_t)ts * D;
-                w_taps[n_valid] = W_kd + (size_t)k * D;
-                n_valid++;
+            int64_t ts = (int64_t)t + (int64_t)k * (int64_t)dilation - pad_left;
+            if (edge_pad) {
+                if (ts < 0)     ts = 0;
+                if (ts > t_max) ts = t_max;
+            } else if (ts < 0 || ts > t_max) {
+                continue;
             }
+            x_taps[n_valid] = X + (size_t)(uint64_t)ts * D;
+            w_taps[n_valid] = W_kd + (size_t)k * D;
+            n_valid++;
         }
         float *y_row = Y + (size_t)t * D;
         if (aligned_128 && n_valid > 0u && n_pairs > 0u) {
@@ -1222,8 +1392,9 @@ int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
     return Q4_HYP_OK;
 #else
     for (uint32_t t = 0u; t < T; ++t) {
-        if ((t & 15u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((t & 15u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
         float *y_row = Y + (size_t)t * D;
         if (bias_opt) {
@@ -1232,9 +1403,14 @@ int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
             memset(y_row, 0, (size_t)D * sizeof(float));
         }
         for (uint32_t k = 0u; k < K_tap; ++k) {
-            const int32_t ts = (int32_t)t + (int32_t)k - pad_left;
-            if (ts < 0 || (uint32_t)ts >= T) continue;
-            const float *xt = X + (size_t)(uint32_t)ts * D;
+            int64_t ts = (int64_t)t + (int64_t)k * (int64_t)dilation - pad_left;
+            if (edge_pad) {
+                if (ts < 0)     ts = 0;
+                if (ts > t_max) ts = t_max;
+            } else if (ts < 0 || ts > t_max) {
+                continue;
+            }
+            const float *xt = X + (size_t)(uint64_t)ts * D;
             const float *wt = W_kd + (size_t)k * D;
             for (uint32_t d = 0u; d < D; ++d) {
                 y_row[d] += xt[d] * wt[d];
@@ -1243,6 +1419,20 @@ int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
     }
     return Q4_HYP_OK;
 #endif
+}
+
+int q4_audio_dwconv1d_exec(q4_cdsp_hypervisor_t *h,
+                           const q4_hyp_lease_t *lease,
+                           const float *X,
+                           const float *W_kd,
+                           const float *bias_opt,
+                           uint32_t T,
+                           uint32_t D,
+                           uint32_t K_tap,
+                           int causal,
+                           float *Y) {
+    if ((D & 31u) != 0u) return Q4_HYP_ERR_ARG;
+    return q4_audio_dwconv1d_dilated_exec(h, lease, X, W_kd, bias_opt, T, D, K_tap, 1u, causal, 0, Y);
 }
 
 /* =========================================================================
@@ -1339,10 +1529,8 @@ int q4_audio_hmx_roformer_attn(q4_cdsp_hypervisor_t *h,
 
     int ret_rc = Q4_HYP_OK;
     for (uint32_t head = 0u; head < n_heads; ++head) {
-        if (h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            ret_rc = Q4_HYP_ERR_PREEMPTED;
-            break;
-        }
+        ret_rc = aud_poll_stop(h, lease);
+        if (ret_rc != Q4_HYP_OK) break;
         const uint32_t h_off = head * head_dim;
 
         /* Extract per-head Q_h, K_h, V_h into 128B-aligned VTCM attn_tile (stride = hd_pad) */
@@ -1653,7 +1841,8 @@ int q4_audio_swiglu_exec(q4_cdsp_hypervisor_t *h,
     q4_hyp_audio_vtcm_t av;
     int rc = aud_validate_lease(lease, &av);
     if (rc != Q4_HYP_OK) return rc;
-    if (h && q4_hyp_should_yield(h, lease, 0ULL)) return Q4_HYP_ERR_PREEMPTED;
+    rc = aud_poll_stop(h, lease);
+    if (rc != Q4_HYP_OK) return rc;
 
 #ifdef __hexagon__
     const uint32_t n32 = n_elems & ~31u;
@@ -1703,8 +1892,9 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
     }
     const bool use_hvx = ((D & 31u) == 0u) && (b_use != NULL);
     for (uint32_t r = 0u; r < n_rows; ++r) {
-        if ((r & 31u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((r & 31u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
         if (use_hvx) {
             q4_hvx_layernorm_f32_v81(Y + (size_t)r * D, X + (size_t)r * D,
@@ -1732,8 +1922,9 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
     return Q4_HYP_OK;
 #else
     for (uint32_t r = 0u; r < n_rows; ++r) {
-        if ((r & 31u) == 0u && h && q4_hyp_should_yield(h, lease, 0ULL)) {
-            return Q4_HYP_ERR_PREEMPTED;
+        if ((r & 31u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
         }
         const float *xr = X + (size_t)r * D;
         float *yr = Y + (size_t)r * D;
@@ -1755,4 +1946,674 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
     }
     return Q4_HYP_OK;
 #endif
+}
+
+/* =========================================================================
+ * 8. Extended Live HMX/HVX Kernels for Cohere 2.0 (FITQ4_FWHT64),
+ *    Supertonic-3 (Q8_0/Q4_0/F16/F32), and Smart Turn v3.2 (I8_PER_ROW)
+ * ========================================================================= */
+
+static inline size_t aud_checked_size64(uint64_t b64) {
+#if SIZE_MAX < UINT64_MAX
+    if (b64 > (uint64_t)SIZE_MAX) return 0u;
+#endif
+    return (size_t)b64;
+}
+
+static size_t aud_row_stride_bytes(uint32_t qtype, uint32_t K) {
+    if (K == 0u) return 0u;
+    switch (qtype) {
+        case Q4_AUD_HMX_QT_F32:
+            return aud_checked_size64((uint64_t)K * 4ULL);
+        case Q4_AUD_HMX_QT_F16:
+        case Q4_AUD_HMX_QT_BF16:
+            return aud_checked_size64((uint64_t)K * 2ULL);
+        case Q4_AUD_HMX_QT_Q8_0_G32:
+            return aud_checked_size64((((uint64_t)K + 31ULL) >> 5) * (uint64_t)Q4_AUD_HMX_Q8_BLK_BYTES);
+        case Q4_AUD_HMX_QT_Q4_0_G32:
+            return aud_checked_size64((((uint64_t)K + 31ULL) >> 5) * (uint64_t)Q4_AUD_HMX_Q4_BLK_BYTES);
+        case Q4_AUD_HMX_QT_FITQ4_FWHT64:
+            return aud_checked_size64((((uint64_t)K + 63ULL) >> 6) * (uint64_t)Q4_AUD_HMX_FITQ4_BLK_BYTES);
+        case Q4_AUD_HMX_QT_I8_PER_ROW:
+            return aud_checked_size64(4ULL + (((uint64_t)K + 3ULL) & ~3ULL));
+        default:
+            return 0u;
+    }
+}
+
+int q4_audio_gemv_i8_per_row(q4_cdsp_hypervisor_t *h,
+                             const q4_hyp_lease_t *lease,
+                             const uint8_t *w_i8_pr,
+                             uint32_t N,
+                             uint32_t K,
+                             const float *bias_opt,
+                             const float *x,
+                             float *y) {
+    if (!w_i8_pr || !x || !y || N == 0u || K == 0u) return Q4_HYP_ERR_ARG;
+
+    q4_hyp_audio_vtcm_t av;
+    int rc = aud_validate_lease(lease, &av);
+    if (rc != Q4_HYP_OK) return rc;
+
+    const size_t rstride = aud_row_stride_bytes(Q4_AUD_HMX_QT_I8_PER_ROW, K);
+    if (rstride == 0u) return Q4_HYP_ERR_ARG;
+
+    /* HVX 15-bit Hi/Lo vrmpy fast path for K % 128 == 0 (Whisper-tiny D=384, FFN=1536!). */
+    const uint32_t nb = K >> 5;
+    const uint64_t x_hi_b   = (uint64_t)K;
+    const uint64_t x_lo_b   = (uint64_t)K;
+    const uint64_t dx_b     = ((uint64_t)nb * sizeof(float) + 127ULL) & ~127ULL;
+    const uint64_t d_hi_b   = ((uint64_t)nb * sizeof(int32_t) + 127ULL) & ~127ULL;
+    const uint64_t need64   = x_hi_b + x_lo_b + dx_b + 2ULL * d_hi_b + (uint64_t)K;
+
+    if ((K & 127u) == 0u && need64 <= (uint64_t)av.conv_scratch_bytes) {
+        int8_t  *x_hi   = (int8_t *)av.conv_scratch;
+        int8_t  *x_lo   = x_hi + (size_t)x_hi_b;
+        float   *dx     = (float *)(void *)(x_lo + (size_t)x_lo_b);
+        int32_t *dots_h = (int32_t *)(void *)((uint8_t *)(void *)dx + (size_t)dx_b);
+        int32_t *dots_l = (int32_t *)(void *)((uint8_t *)(void *)dots_h + (size_t)d_hi_b);
+        int8_t  *w_row  = (int8_t *)((uint8_t *)(void *)dots_l + (size_t)d_hi_b);
+        const uint32_t n_vecs = K >> 7;
+
+        aud_quant_x_hilo_g32(x, K, x_hi, x_lo, dx);
+
+        for (uint32_t row = 0u; row < N; ++row) {
+            if ((row & 63u) == 0u) {
+                const int stop_rc = aud_poll_stop(h, lease);
+                if (stop_rc != Q4_HYP_OK) return stop_rc;
+            }
+            const uint8_t *rp = w_i8_pr + (size_t)row * rstride;
+            const float dw = aud_rd_f32(rp);
+            memcpy(w_row, rp + 4u, K);
+#ifdef __hexagon__
+            q4_hvx_dot_i8_g32_quads_v81(w_row, x_hi, n_vecs, dots_h);
+            q4_hvx_dot_i8_g32_quads_v81(w_row, x_lo, n_vecs, dots_l);
+#else
+            (void)n_vecs;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                int32_t sh = 0, sl = 0;
+                const int8_t *wb = w_row + (size_t)b * 32u;
+                const int8_t *hb = x_hi  + (size_t)b * 32u;
+                const int8_t *lb = x_lo  + (size_t)b * 32u;
+                for (uint32_t j = 0u; j < 32u; ++j) {
+                    sh += (int32_t)wb[j] * (int32_t)hb[j];
+                    sl += (int32_t)wb[j] * (int32_t)lb[j];
+                }
+                dots_h[b] = sh;
+                dots_l[b] = sl;
+            }
+#endif
+            float acc = bias_opt ? bias_opt[row] : 0.0f;
+            if (isfinite(dw) && dw != 0.0f) {
+                float sum = 0.0f;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    sum += dx[b] * (float)(dots_h[b] * 128 + dots_l[b]);
+                }
+                acc += dw * sum;
+            }
+            y[row] = acc;
+        }
+        return Q4_HYP_OK;
+    }
+
+    /* Exact fallback for small / non-128-aligned K (e.g., Smart Turn MLP K=64). */
+    for (uint32_t row = 0u; row < N; ++row) {
+        if ((row & 63u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
+        }
+        const uint8_t *rp = w_i8_pr + (size_t)row * rstride;
+        const float dw = aud_rd_f32(rp);
+        const int8_t *qs = (const int8_t *)(rp + 4u);
+        float acc = bias_opt ? bias_opt[row] : 0.0f;
+        if (isfinite(dw) && dw != 0.0f) {
+            float dot = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) dot += (float)qs[k] * x[k];
+            acc += dw * dot;
+        }
+        y[row] = acc;
+    }
+    return Q4_HYP_OK;
+}
+
+int q4_audio_gemv_fitq4_fwht64(q4_cdsp_hypervisor_t *h,
+                               const q4_hyp_lease_t *lease,
+                               const uint8_t *w_fitq4,
+                               uint32_t N,
+                               uint32_t K,
+                               const float *bias_opt,
+                               const float *x,
+                               float *y) {
+    if (!w_fitq4 || !x || !y || N == 0u || K == 0u) return Q4_HYP_ERR_ARG;
+
+    q4_hyp_audio_vtcm_t av;
+    int rc = aud_validate_lease(lease, &av);
+    if (rc != Q4_HYP_OK) return rc;
+
+    const uint32_t k_pad64 = (K + 63u) & ~63u;
+    const uint32_t nb      = k_pad64 >> 6;
+    const size_t   rstride = aud_row_stride_bytes(Q4_AUD_HMX_QT_FITQ4_FWHT64, K);
+    const uint64_t vec_b64 = ((uint64_t)k_pad64 * sizeof(float) + 127ULL) & ~127ULL;
+    if (rstride == 0u || 2ULL * vec_b64 > (uint64_t)av.conv_scratch_bytes) {
+        return Q4_HYP_ERR_VTCM;
+    }
+
+    float *x_h = (float *)(void *)av.conv_scratch;
+    float *w_h = (float *)(void *)(av.conv_scratch + (size_t)vec_b64);
+
+    /* Orthonormal FWHT-64 activation transform ONCE per row (<H(w), H(x)> == <w, x>). */
+    aud_fwht64_blocks_f32(x, x_h, K);
+
+    for (uint32_t row = 0u; row < N; ++row) {
+        if ((row & 31u) == 0u) {
+            const int stop_rc = aud_poll_stop(h, lease);
+            if (stop_rc != Q4_HYP_OK) return stop_rc;
+        }
+        const uint8_t *rp = w_fitq4 + (size_t)row * rstride;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t *blk = rp + (size_t)b * Q4_AUD_HMX_FITQ4_BLK_BYTES;
+            float d = aud_f16_to_f32_fast(aud_rd_u16(blk));
+            if (!isfinite(d)) d = 0.0f;
+            const uint8_t *qs = blk + 2u;
+            float *dst = w_h + (size_t)b * 64u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const uint8_t bv = qs[j];
+                dst[j]       = d * k_aud_fitq4_centroids[bv & 0x0Fu];
+                dst[j + 32u] = d * k_aud_fitq4_centroids[bv >> 4];
+            }
+        }
+#ifdef __hexagon__
+        const float dot = q4_hvx_dot_f32_f32_v81(w_h, x_h, k_pad64);
+#else
+        float dot = 0.0f;
+        for (uint32_t k = 0u; k < k_pad64; ++k) dot += w_h[k] * x_h[k];
+#endif
+        y[row] = (bias_opt ? bias_opt[row] : 0.0f) + dot;
+    }
+    return Q4_HYP_OK;
+}
+
+static float aud_dot_row_generic_scalar(const uint8_t *w_row,
+                                        uint32_t qtype,
+                                        uint32_t K,
+                                        const float *x) {
+    switch (qtype) {
+        case Q4_AUD_HMX_QT_F32: {
+#ifdef __hexagon__
+            if ((K & 31u) == 0u && ((((uintptr_t)w_row | (uintptr_t)x) & 127u) == 0u)) {
+                return q4_hvx_dot_f32_f32_v81((const float *)(const void *)w_row, x, K);
+            }
+#endif
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += aud_rd_f32(w_row + (size_t)k * 4u) * x[k];
+            }
+            return acc;
+        }
+        case Q4_AUD_HMX_QT_F16: {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += aud_f16_to_f32_fast(aud_rd_u16(w_row + (size_t)k * 2u)) * x[k];
+            }
+            return acc;
+        }
+        case Q4_AUD_HMX_QT_BF16: {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += aud_bf16_to_f32(aud_rd_u16(w_row + (size_t)k * 2u)) * x[k];
+            }
+            return acc;
+        }
+        case Q4_AUD_HMX_QT_Q8_0_G32: {
+            const uint32_t nb = (K + 31u) >> 5;
+            float acc = 0.0f;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t *blk = w_row + (size_t)b * Q4_AUD_HMX_Q8_BLK_BYTES;
+                const float d = aud_f16_to_f32_fast(aud_rd_u16(blk));
+                const int8_t *qs = (const int8_t *)(blk + 2u);
+                const uint32_t base = b * 32u;
+                const uint32_t lim  = (base + 32u <= K) ? 32u : (K - base);
+                float bsum = 0.0f;
+                for (uint32_t j = 0u; j < lim; ++j) bsum += (float)qs[j] * x[base + j];
+                acc += d * bsum;
+            }
+            return acc;
+        }
+        case Q4_AUD_HMX_QT_Q4_0_G32: {
+            const uint32_t nb = (K + 31u) >> 5;
+            float acc = 0.0f;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t *blk = w_row + (size_t)b * Q4_AUD_HMX_Q4_BLK_BYTES;
+                const float d = aud_f16_to_f32_fast(aud_rd_u16(blk));
+                const uint8_t *qs = blk + 2u;
+                const uint32_t base = b * 32u;
+                float bsum = 0.0f;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const int32_t q0 = (int32_t)(qs[j] & 0x0Fu) - 8;
+                    const int32_t q1 = (int32_t)(qs[j] >> 4) - 8;
+                    if (base + j < K)       bsum += (float)q0 * x[base + j];
+                    if (base + j + 16u < K) bsum += (float)q1 * x[base + j + 16u];
+                }
+                acc += d * bsum;
+            }
+            return acc;
+        }
+        case Q4_AUD_HMX_QT_I8_PER_ROW: {
+            const float dw = aud_rd_f32(w_row);
+            if (!isfinite(dw) || dw == 0.0f) return 0.0f;
+            const int8_t *qs = (const int8_t *)(w_row + 4u);
+            float dot = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) dot += (float)qs[k] * x[k];
+            return dw * dot;
+        }
+        default:
+            return 0.0f;
+    }
+}
+
+/* Streaming VTCM-tiled W8A16 Deep-HMX linear GEMM for N_main = N & ~63u.
+ * Zero large stack allocations: blk32x64 + bias accumulators live in av.conv_scratch! */
+static __attribute__((noinline)) int aud_gemm_streaming_hmx_main(
+    q4_cdsp_hypervisor_t *h,
+    const q4_hyp_lease_t *lease,
+    const q4_hyp_audio_vtcm_t *av,
+    const uint8_t *w_data,
+    uint32_t qtype,
+    uint32_t M,
+    uint32_t N_full,
+    uint32_t N_main,
+    uint32_t K,
+    const float *bias_opt,
+    const float *X,
+    float *Y,
+    int use_nop) {
+    /* Pick optimal k_chunk fitting all VTCM banks:
+     *   - FITQ4_FWHT64: k_chunk = 64 (exact 1:1 per-64-block RMS scale, 0 rescaling!)
+     *   - Q8_0/Q4_0:    small k_chunk (64) for highest g32 fidelity
+     *   - I8_PER_ROW:   largest k_chunk fitting VTCM (single per-row scale) */
+    static const uint32_t k_cands_g32[5] = { 64u, 128u, 256u, 512u, 1024u };
+    static const uint32_t k_cands_i8[5]  = { 1024u, 512u, 256u, 128u, 64u };
+    static const uint32_t k_cands_fq[1]  = { 64u };
+    const uint32_t *cands  = (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) ? k_cands_fq :
+                             (qtype == Q4_AUD_HMX_QT_I8_PER_ROW)   ? k_cands_i8 : k_cands_g32;
+    const uint32_t n_cands = (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) ? 1u : 5u;
+
+    uint32_t k_chunk = 0u;
+    for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+        const uint32_t kc = cands[ci];
+        if (kc > K || (K % kc) != 0u) continue;
+        const uint32_t nc = K / kc;
+        if (32ULL * (uint64_t)K * sizeof(uint16_t) > (uint64_t)av->act_u16_rm_bytes) continue;
+        if (32ULL * (uint64_t)K * sizeof(uint16_t) > (uint64_t)av->act_crot_bytes)   continue;
+        if ((uint64_t)nc * (uint64_t)kc * 64ULL > (uint64_t)av->wgt_crot_bytes)      continue;
+        if ((uint64_t)nc * (512ULL + 256ULL) > (uint64_t)av->bias_banks_bytes)       continue;
+        if ((uint64_t)nc * 4096ULL > (uint64_t)av->out_crot_bytes)                   continue;
+        if (32ULL * (uint64_t)nc * sizeof(float) > (uint64_t)av->worker_scratch_bytes) continue;
+        const uint64_t need_conv = (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) ?
+                                   (4096ULL + (((uint64_t)K * sizeof(float) + 127ULL) & ~127ULL)) : 4096ULL;
+        if (need_conv > (uint64_t)av->conv_scratch_bytes)                            continue;
+        k_chunk = kc;
+        break;
+    }
+    if (k_chunk == 0u) return Q4_HYP_ERR_VTCM;
+
+    const uint32_t n_tiles  = N_main >> 6;
+    const uint32_t n_chunks = K / k_chunk;
+    const uint32_t g64_pc   = k_chunk >> 6;
+    const size_t   rstride  = aud_row_stride_bytes(qtype, K);
+    const uint32_t blk_b    = (qtype == Q4_AUD_HMX_QT_Q8_0_G32) ?
+                              Q4_AUD_HMX_Q8_BLK_BYTES : Q4_AUD_HMX_Q4_BLK_BYTES;
+    if (rstride == 0u) return Q4_HYP_ERR_ARG;
+
+    /* Zero stack bloat: stage 32x64 weight pack workspace + optional FWHT-64 row in VTCM. */
+    int8_t   *blk32x64 = (int8_t *)av->conv_scratch;
+    int32_t  *sum_32   = (int32_t *)(void *)(av->conv_scratch + 2048u);
+    uint32_t *l1_32    = (uint32_t *)(void *)(av->conv_scratch + 2176u);
+    float    *row_sc   = (float *)(void *)(av->conv_scratch + 2304u);
+    float    *xh_row   = (float *)(void *)(av->conv_scratch + 4096u);
+
+    uint8_t  *tile_crot = av->wgt_crot[0];
+    uint32_t *tile_bias = av->bias_banks;
+    float    *tile_sc   = (float *)(void *)((uint8_t *)(void *)av->bias_banks + (size_t)n_chunks * 512u);
+
+    int rc = Q4_HYP_OK;
+    if (h) {
+        rc = q4_hyp_hmx_lock_enter(h, lease);
+        if (rc != Q4_HYP_OK) return rc;
+    }
+
+#ifdef __hexagon__
+    float *sx_vtcm = (float *)(void *)av->worker_scratch;
+    const bool act_single_blk = (M <= 32u);
+    if (act_single_blk) {
+        for (uint32_t r = 0u; r < 32u; ++r) {
+            const float *xr = (r < M) ? (X + (size_t)r * K) : NULL;
+            if (xr && qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                aud_fwht64_blocks_f32(xr, xh_row, K);
+                xr = xh_row;
+            }
+            q4_hmx_quant_act_i8_chunk_v81(xr, k_chunk, n_chunks,
+                                          av->act_u16_rm + (size_t)r * K,
+                                          sx_vtcm + (size_t)r * n_chunks);
+        }
+        q4_hmx_pack_row_32xK_hf_v81(av->act_u16_rm, av->act_crot[0], K);
+    }
+#endif
+
+    int ret_rc = Q4_HYP_OK;
+    for (uint32_t t = 0u; t < n_tiles; ++t) {
+        ret_rc = aud_poll_stop(h, lease);
+        if (ret_rc != Q4_HYP_OK) break;
+
+        /* Pack 64-col tile ONCE in VTCM across all n_chunks */
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            const uint32_t k0 = ch * k_chunk;
+            uint8_t  *ch_crot = tile_crot + (size_t)ch * ((size_t)k_chunk * 64u);
+            uint32_t *ch_bias = tile_bias + (size_t)ch * 128u;
+            float    *ch_sc   = tile_sc   + (size_t)ch * 64u;
+
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint32_t r0 = t * 64u + half * 32u;
+                uint8_t *half_crot = ch_crot + (size_t)half * ((size_t)k_chunk * 32u);
+
+                if (qtype == Q4_AUD_HMX_QT_I8_PER_ROW) {
+                    for (uint32_t r = 0u; r < 32u; ++r) {
+                        float sc = aud_rd_f32(w_data + (size_t)(r0 + r) * rstride);
+                        row_sc[r] = isfinite(sc) ? sc : 0.0f;
+                    }
+                } else if (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                    const uint32_t b64 = k0 >> 6;
+                    for (uint32_t r = 0u; r < 32u; ++r) {
+                        const uint8_t *bp = w_data + (size_t)(r0 + r) * rstride +
+                                            (size_t)b64 * Q4_AUD_HMX_FITQ4_BLK_BYTES;
+                        float d = aud_f16_to_f32_fast(aud_rd_u16(bp));
+                        row_sc[r] = isfinite(d) ? (d * Q4_AUD_FITQ4_I8_SCALE) : 0.0f;
+                    }
+                } else {
+                    const uint32_t b_start = k0 >> 5;
+                    const uint32_t b_end   = (k0 + k_chunk) >> 5;
+                    for (uint32_t r = 0u; r < 32u; ++r) {
+                        const uint8_t *rp = w_data + (size_t)(r0 + r) * rstride;
+                        float dmax = 0.0f;
+                        for (uint32_t b = b_start; b < b_end; ++b) {
+                            float d = fabsf(aud_f16_to_f32_fast(aud_rd_u16(rp + (size_t)b * blk_b)));
+                            if (d > dmax) dmax = d;
+                        }
+                        row_sc[r] = (qtype == Q4_AUD_HMX_QT_Q4_0_G32) ? (dmax / 15.0f) : dmax;
+                    }
+                }
+
+                memset(sum_32, 0, 32u * sizeof(int32_t));
+                memset(l1_32,  0, 32u * sizeof(uint32_t));
+
+                for (uint32_t g = 0u; g < g64_pc; ++g) {
+                    const uint32_t kg = k0 + g * 64u;
+                    if (qtype == Q4_AUD_HMX_QT_I8_PER_ROW) {
+                        for (uint32_t r = 0u; r < 32u; ++r) {
+                            const uint8_t *rp = w_data + (size_t)(r0 + r) * rstride + 4u + kg;
+                            memcpy(blk32x64 + r * 64u, rp, 64u);
+                        }
+                    } else if (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                        const uint32_t b64 = kg >> 6;
+                        for (uint32_t r = 0u; r < 32u; ++r) {
+                            const uint8_t *qs = w_data + (size_t)(r0 + r) * rstride +
+                                                (size_t)b64 * Q4_AUD_HMX_FITQ4_BLK_BYTES + 2u;
+                            int8_t *dst_r = blk32x64 + r * 64u;
+                            for (uint32_t j = 0u; j < 32u; j += 4u) {
+                                const uint8_t b0 = qs[j + 0u], b1 = qs[j + 1u];
+                                const uint8_t b2 = qs[j + 2u], b3 = qs[j + 3u];
+                                dst_r[j + 0u]  = k_aud_fitq4_i8[b0 & 0x0Fu];
+                                dst_r[j + 1u]  = k_aud_fitq4_i8[b1 & 0x0Fu];
+                                dst_r[j + 2u]  = k_aud_fitq4_i8[b2 & 0x0Fu];
+                                dst_r[j + 3u]  = k_aud_fitq4_i8[b3 & 0x0Fu];
+                                dst_r[j + 32u] = k_aud_fitq4_i8[b0 >> 4];
+                                dst_r[j + 33u] = k_aud_fitq4_i8[b1 >> 4];
+                                dst_r[j + 34u] = k_aud_fitq4_i8[b2 >> 4];
+                                dst_r[j + 35u] = k_aud_fitq4_i8[b3 >> 4];
+                            }
+                        }
+                    } else {
+                        const uint32_t kb = kg >> 5;
+                        for (uint32_t r = 0u; r < 32u; ++r) {
+                            const uint8_t *rp = w_data + (size_t)(r0 + r) * rstride;
+                            const float inv_sc = (isfinite(row_sc[r]) && row_sc[r] >= Q4_AUD_SAFE_SCALE_MIN) ?
+                                                 (1.0f / row_sc[r]) : 0.0f;
+                            int8_t *dst_r = blk32x64 + r * 64u;
+                            for (uint32_t sb = 0u; sb < 2u; ++sb) {
+                                const uint8_t *bp = rp + (size_t)(kb + sb) * blk_b;
+                                const float d = aud_f16_to_f32_fast(aud_rd_u16(bp));
+                                const float ratio = d * inv_sc;
+                                int8_t *dst_sb = dst_r + sb * 32u;
+                                if (qtype == Q4_AUD_HMX_QT_Q8_0_G32) {
+                                    const int8_t *qs = (const int8_t *)(bp + 2u);
+                                    if (fabsf(ratio - 1.0f) < 1e-6f) {
+                                        memcpy(dst_sb, qs, 32u);
+                                    } else {
+                                        for (uint32_t j = 0u; j < 32u; ++j) {
+                                            dst_sb[j] = aud_round_clamp_i8((float)qs[j] * ratio);
+                                        }
+                                    }
+                                } else {
+                                    const uint8_t *qs = bp + 2u;
+                                    for (uint32_t j = 0u; j < 16u; ++j) {
+                                        const int32_t q_lo = (int32_t)(qs[j] & 0x0Fu) - 8;
+                                        const int32_t q_hi = (int32_t)(qs[j] >> 4) - 8;
+                                        dst_sb[j]       = aud_round_clamp_i8((float)q_lo * ratio);
+                                        dst_sb[j + 16u] = aud_round_clamp_i8((float)q_hi * ratio);
+                                    }
+                                }
+                            }
+                        }
+                    }
+#ifdef __hexagon__
+                    q4_hmx_pack_wgt_32x64_s8_acc_v81(blk32x64, half_crot + (size_t)g * 2048u,
+                                                     sum_32, l1_32);
+#else
+                    aud_pack_wgt_32x64_s8_acc_portable(blk32x64, half_crot + (size_t)g * 2048u,
+                                                       sum_32, l1_32);
+#endif
+                }
+#ifdef __hexagon__
+                q4_hmx_fill_i8_bias_f32sc_v81(ch_bias + half * 64u, sum_32, l1_32,
+                                              ch_sc + half * 32u, row_sc);
+#else
+                aud_fill_i8_bias_f32sc_portable(ch_bias + half * 64u, sum_32, l1_32,
+                                                ch_sc + half * 32u, row_sc);
+#endif
+            }
+        }
+
+        /* Sweep all M activation rows in 32-row blocks against packed VTCM tile t. */
+        const uint32_t n0 = t * 64u;
+#ifdef __hexagon__
+        for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
+            ret_rc = aud_poll_stop(h, lease);
+            if (ret_rc != Q4_HYP_OK) break;
+            const uint32_t mb = (M - m0 >= 32u) ? 32u : (M - m0);
+            if (!act_single_blk) {
+                for (uint32_t r = 0u; r < 32u; ++r) {
+                    const float *xr = (r < mb) ? (X + (size_t)(m0 + r) * K) : NULL;
+                    if (xr && qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                        aud_fwht64_blocks_f32(xr, xh_row, K);
+                        xr = xh_row;
+                    }
+                    q4_hmx_quant_act_i8_chunk_v81(xr, k_chunk, n_chunks,
+                                                  av->act_u16_rm + (size_t)r * K,
+                                                  sx_vtcm + (size_t)r * n_chunks);
+                }
+                q4_hmx_pack_row_32xK_hf_v81(av->act_u16_rm, av->act_crot[0], K);
+            }
+
+            q4_hyp_vtcm_fence(h);
+            if (use_nop) {
+                q4_hmx_gemm_32xK_dual_w8a16_nop_v81(av->act_crot[0], tile_crot,
+                                                    av->out_crot[0], tile_bias,
+                                                    n_chunks, k_chunk);
+            } else {
+                q4_hmx_gemm_32xK_dual_w8a16_v81(av->act_crot[0], tile_crot,
+                                                av->out_crot[0], tile_bias,
+                                                n_chunks, k_chunk);
+            }
+            q4_hyp_vtcm_fence(h);
+
+            const uint32_t nrp = (mb + 1u) >> 1;
+            for (uint32_t rp = 0u; rp < nrp; ++rp) {
+                const uint32_t ra = rp * 2u;
+                const uint32_t rb = ra + 1u;
+                float *ya = Y + (size_t)(m0 + ra) * N_full + n0;
+                float *yb = (rb < mb) ? (Y + (size_t)(m0 + rb) * N_full + n0) : NULL;
+                q4_hmx_epilogue_rowpair_f32_v81(
+                    (const uint16_t *)(const void *)av->out_crot[0] + rp * 64u,
+                    tile_sc,
+                    sx_vtcm + (size_t)ra * n_chunks,
+                    (rb < mb) ? (sx_vtcm + (size_t)rb * n_chunks) : (sx_vtcm + (size_t)ra * n_chunks),
+                    n_chunks, ya, yb);
+                if (bias_opt) {
+                    const float *bn = bias_opt + n0;
+                    if ((((uintptr_t)ya | (uintptr_t)bn) & 127u) == 0u) {
+                        q4_hvx_vec_add_f32_v81(ya, ya, bn, 64u);
+                    } else {
+                        for (uint32_t c = 0u; c < 64u; ++c) ya[c] += bn[c];
+                    }
+                    if (yb) {
+                        if ((((uintptr_t)yb | (uintptr_t)bn) & 127u) == 0u) {
+                            q4_hvx_vec_add_f32_v81(yb, yb, bn, 64u);
+                        } else {
+                            for (uint32_t c = 0u; c < 64u; ++c) yb[c] += bn[c];
+                        }
+                    }
+                }
+            }
+        }
+#else
+        (void)use_nop;
+        q4_audio_hmx_wgt_t tmp_w;
+        memset(&tmp_w, 0, sizeof(tmp_w));
+        tmp_w.N          = 64u;
+        tmp_w.K          = K;
+        tmp_w.k_chunk    = k_chunk;
+        tmp_w.n_tiles    = 1u;
+        tmp_w.n_chunks   = n_chunks;
+        tmp_w.src_qtype  = qtype;
+        tmp_w.crot_s8    = tile_crot;
+        tmp_w.bias_hmx   = tile_bias;
+        tmp_w.sc_eff     = tile_sc;
+        tmp_w.crot_bytes = (size_t)n_chunks * (size_t)k_chunk * 64u;
+        tmp_w.bias_bytes = (size_t)n_chunks * 512u;
+        tmp_w.sc_bytes   = (size_t)n_chunks * 64u * sizeof(float);
+
+        float *y_tmp64 = av->epilogue_f32;
+        if (32ULL * 64ULL * sizeof(float) > (uint64_t)av->epilogue_f32_bytes) {
+            ret_rc = Q4_HYP_ERR_VTCM;
+            break;
+        }
+        for (uint32_t m0 = 0u; m0 < M; m0 += 32u) {
+            ret_rc = aud_poll_stop(h, lease);
+            if (ret_rc != Q4_HYP_OK) break;
+            const uint32_t mb = (M - m0 >= 32u) ? 32u : (M - m0);
+            if (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                for (uint32_t r = 0u; r < mb; ++r) {
+                    aud_fwht64_blocks_f32(X + (size_t)(m0 + r) * K, xh_row, K);
+                    aud_hmx_emulate_tile_portable(&tmp_w, 0u, xh_row, 1u,
+                                                  bias_opt ? (bias_opt + n0) : NULL, y_tmp64);
+                    memcpy(Y + (size_t)(m0 + r) * N_full + n0, y_tmp64, 64u * sizeof(float));
+                }
+            } else {
+                aud_hmx_emulate_tile_portable(&tmp_w, 0u, X + (size_t)m0 * K, mb,
+                                              bias_opt ? (bias_opt + n0) : NULL, y_tmp64);
+                for (uint32_t r = 0u; r < mb; ++r) {
+                    memcpy(Y + (size_t)(m0 + r) * N_full + n0, y_tmp64 + (size_t)r * 64u,
+                           64u * sizeof(float));
+                }
+            }
+        }
+#endif
+        if (ret_rc != Q4_HYP_OK) break;
+    }
+
+    if (h) (void)q4_hyp_hmx_lock_exit(h, lease);
+    return ret_rc;
+}
+
+int q4_audio_hmx_linear_stream(q4_cdsp_hypervisor_t *h,
+                             const q4_hyp_lease_t *lease,
+                             const uint8_t *w_data,
+                             uint32_t qtype,
+                             uint32_t M,
+                             uint32_t N,
+                             uint32_t K,
+                             const float *bias_opt,
+                             const float *X,
+                             float *Y,
+                             int use_nop) {
+    if (!w_data || !X || !Y || M == 0u || N == 0u || K == 0u) return Q4_HYP_ERR_ARG;
+
+    const size_t rstride = aud_row_stride_bytes(qtype, K);
+    if (rstride == 0u) return Q4_HYP_ERR_ARG;
+
+    q4_hyp_audio_vtcm_t av;
+    int rc = aud_validate_lease(lease, &av);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = aud_poll_stop(h, lease);
+    if (rc != Q4_HYP_OK) return rc;
+
+    uint32_t n_done = 0u;
+    const bool hmx_qt_ok = (qtype == Q4_AUD_HMX_QT_Q8_0_G32 ||
+                            qtype == Q4_AUD_HMX_QT_Q4_0_G32 ||
+                            qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64 ||
+                            qtype == Q4_AUD_HMX_QT_I8_PER_ROW);
+    if (hmx_qt_ok && M >= 4u && N >= 64u && K >= 64u && (K & 63u) == 0u) {
+        const uint32_t n_main = N & ~63u;
+        rc = aud_gemm_streaming_hmx_main(h, lease, &av, w_data, qtype, M, N, n_main, K,
+                                         bias_opt, X, Y, use_nop);
+        if (rc == Q4_HYP_OK) {
+            n_done = n_main;
+        } else if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) {
+            return rc;
+        }
+        /* Q4_HYP_ERR_VTCM falls through seamlessly to HVX GEMV row loop! */
+    }
+
+    if (n_done < N) {
+        const uint32_t n_rem   = N - n_done;
+        const uint8_t *w_rem   = w_data + (size_t)n_done * rstride;
+        const float   *b_rem   = bias_opt ? (bias_opt + n_done) : NULL;
+
+        for (uint32_t m = 0u; m < M; ++m) {
+            rc = aud_poll_stop(h, lease);
+            if (rc != Q4_HYP_OK) return rc;
+            const float *xm = X + (size_t)m * K;
+            float       *ym = Y + (size_t)m * N + n_done;
+
+            if (qtype == Q4_AUD_HMX_QT_Q8_0_G32 && (K & 127u) == 0u) {
+                rc = q4_audio_gemv_q8_0_g32(h, lease, w_rem, n_rem, K, b_rem, xm, ym);
+                if (rc == Q4_HYP_OK) continue;
+                if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) return rc;
+            } else if (qtype == Q4_AUD_HMX_QT_Q4_0_G32 && (K & 127u) == 0u) {
+                rc = q4_audio_gemv_q4_0_g32(h, lease, w_rem, n_rem, K, b_rem, xm, ym);
+                if (rc == Q4_HYP_OK) continue;
+                if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) return rc;
+            } else if (qtype == Q4_AUD_HMX_QT_I8_PER_ROW) {
+                rc = q4_audio_gemv_i8_per_row(h, lease, w_rem, n_rem, K, b_rem, xm, ym);
+                if (rc == Q4_HYP_OK) continue;
+                if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) return rc;
+            } else if (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
+                rc = q4_audio_gemv_fitq4_fwht64(h, lease, w_rem, n_rem, K, b_rem, xm, ym);
+                if (rc == Q4_HYP_OK) continue;
+                if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) return rc;
+            }
+
+            /* Exact HVX/scalar fallback for F32/F16/BF16 and non-128-aligned Q8/Q4 K. */
+            for (uint32_t r = 0u; r < n_rem; ++r) {
+                if ((r & 63u) == 0u) {
+                    const int stop_rc = aud_poll_stop(h, lease);
+                    if (stop_rc != Q4_HYP_OK) return stop_rc;
+                }
+                const uint8_t *wr = w_rem + (size_t)r * rstride;
+                ym[r] = (b_rem ? b_rem[r] : 0.0f) + aud_dot_row_generic_scalar(wr, qtype, K, xm);
+            }
+        }
+    }
+    return Q4_HYP_OK;
 }

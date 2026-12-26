@@ -92,6 +92,8 @@ if [[ "${MODE}" == "host-ref" ]]; then
         "${SCRIPT_DIR}/spec_draft.c"
         "${SCRIPT_DIR}/spec_dfly2.c"
         "${SCRIPT_DIR}/vision_vit.c"
+        "${SCRIPT_DIR}/q4_cdsp_hypervisor.c"
+        "${SCRIPT_DIR}/q4_audio_hmx.c"
     )
     "${HOST_CC}" -O3 -std=gnu11 -fPIC -shared -pthread \
         -DQ4_TREEWY_LINKED=1 -DQ4_SPEC_WAVE_LINKED=1 -DQ4_TURBOQUANT_LINKED=1 \
@@ -188,6 +190,8 @@ C_SRCS=(
     "${SCRIPT_DIR}/spec_draft.c"
     "${SCRIPT_DIR}/spec_dfly2.c"
     "${SCRIPT_DIR}/vision_vit.c"
+    "${SCRIPT_DIR}/q4_cdsp_hypervisor.c"
+    "${SCRIPT_DIR}/q4_audio_hmx.c"
 )
 
 ASM_SRCS=(

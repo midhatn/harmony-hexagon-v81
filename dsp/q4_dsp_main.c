@@ -14,6 +14,8 @@
 #include "q4_dsp.h"
 #include "q4_treewy_gdn.h"
 #include "q4_spec_wave.h"
+#include "q4_cdsp_hypervisor.h"
+#include "q4_audio_hmx.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -149,6 +151,11 @@ struct q4_dsp_session {
     _Atomic uint32_t ring_stop;
     _Atomic uint32_t ring_closing;
     _Atomic uint32_t ring_active;
+
+    /* v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor + HMX Audio Offload */
+    q4_cdsp_hypervisor_t audio_hyp;
+    q4_hyp_lease_t       audio_lease;
+    int                  audio_hyp_ready;
 };
 
 static void q4_wait_ring_exit(q4_dsp_session_t *s) {
@@ -452,6 +459,8 @@ static int q4_session_cmd_needs_active_power(const q4_cmd_t *cmd) {
         case Q4_OP_SET_POWER_MODE:
         case Q4_OP_SHUTDOWN:
             return 0;
+        case Q4_OP_AUDIO_HYP_CTRL:
+            return (cmd->arg[0] == (uint64_t)Q4_AUD_HYP_ACT_ACQUIRE) ? 1 : 0;
         default:
             return 1;
     }
@@ -1913,6 +1922,460 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_spec_wave(
 }
 
 /* ---- Atomic command dispatcher for q4_ipc_ring_t (caller holds HVX 128B lock!) ---- */
+/* =========================================================================
+ * v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor + Audio HMX Dispatch
+ * ========================================================================= */
+
+static int32_t q4_audio_hyp_nop_cb(void *ctx) {
+    (void)ctx;
+    return 0;
+}
+
+static int32_t q4_audio_hyp_nop_lat_cb(void *ctx, uint32_t latency_us) {
+    (void)ctx;
+    (void)latency_us;
+    return 0;
+}
+
+static void q4_audio_hyp_dcache_clean_cb(void *ctx, const void *ptr, size_t bytes) {
+    (void)ctx;
+    q4_dcache_clean(ptr, bytes);
+}
+
+static void q4_audio_hyp_dcache_inv_cb(void *ctx, const void *ptr, size_t bytes) {
+    (void)ctx;
+    q4_dcache_invalidate(ptr, bytes);
+}
+
+static void q4_audio_hyp_dcache_flush_cb(void *ctx, const void *ptr, size_t bytes) {
+    (void)ctx;
+    q4_dcache_flush_inv(ptr, bytes);
+}
+
+static void q4_audio_hyp_vtcm_fence_cb(void *ctx) {
+    (void)ctx;
+    __asm__ volatile("syncht" ::: "memory");
+}
+
+static uint64_t q4_audio_hyp_read_pcycles_cb(void *ctx) {
+    (void)ctx;
+    return HAP_perf_get_pcycles();
+}
+
+static uint32_t q4_audio_hyp_poll_ext_abort_cb(void *ctx) {
+    q4_dsp_session_t *s = (q4_dsp_session_t *)ctx;
+    if (!s || !s->audio_hyp_ready) return 0u;
+    const uintptr_t va = atomic_load_explicit(&s->audio_hyp.ext_abort_flag_addr, memory_order_acquire);
+    if (va == (uintptr_t)0u) return 0u;
+    const uintptr_t v0 = s->audio_hyp.vtcm_base;
+    const uintptr_t v1 = v0 + (uintptr_t)s->audio_hyp.vtcm_bytes;
+    if ((va & 127u) == 0u && !(va >= v0 && va < v1)) {
+        q4_dcache_invalidate((const void *)va, 128u);
+    }
+    return __atomic_load_n((const uint32_t *)va, __ATOMIC_ACQUIRE);
+}
+
+static const q4_hyp_power_ops_t k_q4_audio_hyp_ops = {
+    .power_up_hvx_hmx_once    = q4_audio_hyp_nop_cb,
+    .power_down_hvx_hmx_final = q4_audio_hyp_nop_cb,
+    .set_dcvs_turbo           = q4_audio_hyp_nop_cb,
+    .set_dcvs_idle_min        = q4_audio_hyp_nop_cb,
+    .set_ceng_turbo           = q4_audio_hyp_nop_cb,
+    .set_ceng_idle_min        = q4_audio_hyp_nop_cb,
+    .set_hmx_clock_turbo      = q4_audio_hyp_nop_cb,
+    .set_hmx_clock_idle_gate  = q4_audio_hyp_nop_cb,
+    .set_sleep_latency        = q4_audio_hyp_nop_lat_cb,
+    .dcache_clean             = q4_audio_hyp_dcache_clean_cb,
+    .dcache_invalidate        = q4_audio_hyp_dcache_inv_cb,
+    .dcache_flush_inv         = q4_audio_hyp_dcache_flush_cb,
+    .vtcm_fence               = q4_audio_hyp_vtcm_fence_cb,
+    .read_pcycles             = q4_audio_hyp_read_pcycles_cb,
+    .poll_ext_abort           = q4_audio_hyp_poll_ext_abort_cb,
+};
+
+static int32_t q4_audio_hyp_rc_to_status(int hyp_rc) {
+    switch (hyp_rc) {
+        case Q4_HYP_OK:            return Q4_OK;
+        case Q4_HYP_ERR_PREEMPTED: return Q4_ERR_AUDIO_PREEMPTED;
+        case Q4_HYP_ERR_ABORTED:   return Q4_ERR_AUDIO_ABORTED;
+        case Q4_HYP_ERR_VTCM:      return Q4_ERR_OOM_VTCM;
+        case Q4_HYP_ERR_TIMEOUT:   return Q4_ERR_TIMEOUT;
+        case Q4_HYP_ERR_BUSY:      return Q4_ERR_HMX_LOCK;
+        case Q4_HYP_ERR_ARG:
+        case Q4_HYP_ERR_ALIGN:
+        case Q4_HYP_ERR_DCACHE_VTCM:
+            return Q4_ERR_INVALID_ARG;
+        default:
+            return Q4_ERR_INTERNAL;
+    }
+}
+
+static inline int q4_audio_b64_ok(uint64_t b64) {
+#if SIZE_MAX < UINT64_MAX
+    return (b64 <= (uint64_t)SIZE_MAX) ? 1 : 0;
+#else
+    (void)b64;
+    return 1;
+#endif
+}
+
+static size_t q4_audio_wgt_row_bytes(uint32_t qtype, uint32_t K) {
+    if (K == 0u) return 0u;
+    uint64_t b64 = 0ULL;
+    switch (qtype) {
+        case Q4_AUD_HMX_QT_F32:          b64 = (uint64_t)K * 4ULL; break;
+        case Q4_AUD_HMX_QT_F16:
+        case Q4_AUD_HMX_QT_BF16:         b64 = (uint64_t)K * 2ULL; break;
+        case Q4_AUD_HMX_QT_Q8_0_G32:     b64 = (((uint64_t)K + 31ULL) >> 5) * (uint64_t)Q4_AUD_HMX_Q8_BLK_BYTES; break;
+        case Q4_AUD_HMX_QT_Q4_0_G32:     b64 = (((uint64_t)K + 31ULL) >> 5) * (uint64_t)Q4_AUD_HMX_Q4_BLK_BYTES; break;
+        case Q4_AUD_HMX_QT_FITQ4_FWHT64: b64 = (((uint64_t)K + 63ULL) >> 6) * (uint64_t)Q4_AUD_HMX_FITQ4_BLK_BYTES; break;
+        case Q4_AUD_HMX_QT_I8_PER_ROW:   b64 = 4ULL + (((uint64_t)K + 3ULL) & ~3ULL); break;
+        default:                         return 0u;
+    }
+    return q4_audio_b64_ok(b64) ? (size_t)b64 : 0u;
+}
+
+static inline int q4_audio_va32_ok(uint64_t va) {
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    return ((va >> 32) == 0ULL) ? 1 : 0;
+#else
+    (void)va;
+    return 1;
+#endif
+}
+
+static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hyp_ctrl(
+    q4_dsp_session_t *s,
+    const q4_cmd_t *cmd,
+    q4_cpl_t *cpl) {
+    if (!s || !cmd || !cpl) return Q4_ERR_INVALID_ARG;
+    if (!s->audio_hyp_ready) return Q4_ERR_NOT_INIT;
+
+    const uint32_t action = (uint32_t)cmd->arg[0];
+    const uint64_t now_us = HAP_perf_get_time_us();
+    int hyp_rc = Q4_HYP_OK;
+
+    switch (action) {
+        case Q4_AUD_HYP_ACT_STATUS:
+            hyp_rc = Q4_HYP_OK;
+            break;
+        case Q4_AUD_HYP_ACT_ACQUIRE: {
+            const q4_hyp_modality_t mod = (q4_hyp_modality_t)(uint32_t)cmd->arg[1];
+            const uint32_t owner_id     = (cmd->arg[2] != 0ULL) ? (uint32_t)cmd->arg[2] : 1u;
+            const uint32_t prio         = (uint32_t)cmd->arg[3];
+            q4_hyp_lease_t lease;
+            memset(&lease, 0, sizeof(lease));
+            hyp_rc = q4_hyp_acquire_lease(&s->audio_hyp, mod, owner_id, prio, now_us, &lease);
+            if (hyp_rc == Q4_HYP_OK) {
+                s->audio_lease = lease;
+            }
+            break;
+        }
+        case Q4_AUD_HYP_ACT_RELEASE: {
+            if (s->audio_lease.active) {
+                hyp_rc = q4_hyp_release_lease(&s->audio_hyp, &s->audio_lease, now_us);
+            } else {
+                hyp_rc = Q4_HYP_ERR_STALE_LEASE;
+            }
+            break;
+        }
+        case Q4_AUD_HYP_ACT_REQUEST_PREEMPT: {
+            const q4_hyp_modality_t tmod = (q4_hyp_modality_t)(uint32_t)cmd->arg[1];
+            const uint32_t req_id        = (cmd->arg[2] != 0ULL) ? (uint32_t)cmd->arg[2] : 99u;
+            const uint64_t budget_us     = (cmd->arg[4] != 0ULL) ? cmd->arg[4] : Q4_HYP_DEFAULT_PREEMPT_BUDGET_US;
+            hyp_rc = q4_hyp_request_preempt(&s->audio_hyp, tmod, req_id, budget_us, now_us);
+            break;
+        }
+        case Q4_AUD_HYP_ACT_CLEAR_PREEMPT:
+            q4_hyp_clear_preempt(&s->audio_hyp);
+            hyp_rc = Q4_HYP_OK;
+            break;
+        case Q4_AUD_HYP_ACT_IDLE_MIN:
+            hyp_rc = q4_hyp_enter_idle_power(&s->audio_hyp, now_us);
+            break;
+        case Q4_AUD_HYP_ACT_TRIGGER_ABORT:
+            q4_hyp_trigger_abort(&s->audio_hyp);
+            hyp_rc = Q4_HYP_OK;
+            break;
+        case Q4_AUD_HYP_ACT_CLEAR_ABORT:
+            q4_hyp_clear_abort(&s->audio_hyp);
+            hyp_rc = Q4_HYP_OK;
+            break;
+        default:
+            return Q4_ERR_INVALID_ARG;
+    }
+
+    q4_hyp_shm_ctrl_t snap;
+    (void)q4_hyp_snapshot_ctrl(&s->audio_hyp, &snap);
+    cpl->out_val[0] = ((uint64_t)snap.lease_gen << 32) | (uint64_t)snap.active_mod;
+    cpl->out_val[1] = ((uint64_t)snap.vtcm_bytes << 32) | (uint64_t)snap.power_state;
+    cpl->out_val[2] = ((uint64_t)snap.preempt_yields << 32) | (uint64_t)snap.mod_switches;
+    cpl->out_val[3] = ((uint64_t)snap.hmx_power_off_calls << 32) |
+                      (uint64_t)atomic_load_explicit(&s->audio_hyp.barge_in_aborts, memory_order_relaxed);
+
+    if (cmd->aux_vaddr != 0ULL && action == Q4_AUD_HYP_ACT_STATUS) {
+        if (!q4_audio_va32_ok(cmd->aux_vaddr)) return Q4_ERR_INVALID_ARG;
+        q4_hyp_shm_ctrl_t *dst = (q4_hyp_shm_ctrl_t *)(uintptr_t)cmd->aux_vaddr;
+        memcpy(dst, &snap, sizeof(snap));
+        (void)q4_hyp_dcache_clean(&s->audio_hyp, dst, sizeof(snap));
+    }
+    return q4_audio_hyp_rc_to_status(hyp_rc);
+}
+
+static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
+    q4_dsp_session_t *s,
+    const q4_cmd_t *cmd,
+    q4_cpl_t *cpl) {
+    if (!s || !cmd || !cpl) return Q4_ERR_INVALID_ARG;
+    if (!s->audio_hyp_ready) return Q4_ERR_NOT_INIT;
+    if (cmd->aux_vaddr == 0ULL || !q4_audio_va32_ok(cmd->aux_vaddr)) return Q4_ERR_INVALID_ARG;
+
+    q4_audio_hmx_op_desc_t desc;
+    const void *desc_ptr = (const void *)(uintptr_t)cmd->aux_vaddr;
+    (void)q4_hyp_dcache_invalidate(&s->audio_hyp, desc_ptr, sizeof(desc));
+    memcpy(&desc, desc_ptr, sizeof(desc));
+
+    if (desc.magic != Q4_AUD_HMX_DESC_MAGIC || desc.version != Q4_AUD_HMX_DESC_VERSION) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    if (desc.a_vaddr == 0ULL || desc.out_vaddr == 0ULL ||
+        !q4_audio_va32_ok(desc.a_vaddr) || !q4_audio_va32_ok(desc.b_vaddr) ||
+        !q4_audio_va32_ok(desc.c_vaddr) || !q4_audio_va32_ok(desc.out_vaddr) ||
+        !q4_audio_va32_ok(desc.abort_flag_vaddr)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const uint64_t now_us = HAP_perf_get_time_us();
+    q4_hyp_lease_t temp_lease;
+    memset(&temp_lease, 0, sizeof(temp_lease));
+    q4_hyp_lease_t *lease = NULL;
+    int acquired_temp = 0;
+
+    if (s->audio_lease.active) {
+        const uint32_t tok_gen = (uint32_t)(desc.lease_token >> 32);
+        const uint32_t tok_own = (uint32_t)(desc.lease_token & 0xFFFFFFFFULL);
+        if (desc.lease_token != 0ULL &&
+            (tok_gen != s->audio_lease.lease_gen || tok_own != s->audio_lease.owner_id)) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        lease = &s->audio_lease;
+    } else if ((desc.flags & Q4_AUD_HMX_FLAG_AUTO_LEASE) != 0u) {
+        q4_hyp_modality_t mod = (q4_hyp_modality_t)desc.modality;
+        if (mod != Q4_HYP_MOD_AUDIO_ASR && mod != Q4_HYP_MOD_AUDIO_TTS) {
+            mod = Q4_HYP_MOD_AUDIO_ASR;
+        }
+        const uint32_t own = (desc.lease_token != 0ULL) ? (uint32_t)(desc.lease_token & 0xFFFFFFFFULL) : 1u;
+        const int lrc = q4_hyp_acquire_lease(&s->audio_hyp, mod, own ? own : 1u,
+                                             desc.priority, now_us, &temp_lease);
+        if (lrc != Q4_HYP_OK) {
+            return q4_audio_hyp_rc_to_status(lrc);
+        }
+        lease = &temp_lease;
+        acquired_temp = 1;
+    } else {
+        return Q4_ERR_NOT_INIT;
+    }
+
+    /* Bind optional < 1 ms external barge-in abort flag for this invocation. */
+    const uint32_t *ext_abort = (desc.abort_flag_vaddr != 0ULL) ?
+                                (const uint32_t *)(uintptr_t)desc.abort_flag_vaddr : NULL;
+    if (ext_abort) {
+        (void)q4_hyp_dcache_invalidate(&s->audio_hyp, ext_abort, sizeof(uint32_t));
+    }
+    q4_hyp_bind_abort_flag(&s->audio_hyp, ext_abort);
+
+    int hmx_hw_locked = 0;
+    const int needs_hmx = (desc.op == Q4_AUD_HMX_OP_GEMM || desc.op == Q4_AUD_HMX_OP_MHSA);
+    if (needs_hmx && s->hmx_available) {
+        if (q4_session_lock_hmx(s) == Q4_OK) {
+            hmx_hw_locked = 1;
+        }
+    }
+
+    const uint64_t c0 = HAP_perf_get_pcycles();
+    int hyp_rc = Q4_HYP_ERR_ARG;
+
+    switch (desc.op) {
+        case Q4_AUD_HMX_OP_GEMM:
+        case Q4_AUD_HMX_OP_GEMV: {
+            const uint32_t M = (desc.op == Q4_AUD_HMX_OP_GEMV) ? 1u : desc.m;
+            const uint32_t N = desc.n;
+            const uint32_t K = desc.k;
+            const size_t rstride = q4_audio_wgt_row_bytes(desc.qtype, K);
+            if (M == 0u || N == 0u || K == 0u || rstride == 0u || desc.b_vaddr == 0ULL) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const uint64_t x_b64 = (uint64_t)M * (uint64_t)K * sizeof(float);
+            const uint64_t w_b64 = (uint64_t)N * (uint64_t)rstride;
+            const uint64_t y_b64 = (uint64_t)M * (uint64_t)N * sizeof(float);
+            const uint64_t b_b64 = (uint64_t)N * sizeof(float);
+            if (!q4_audio_b64_ok(x_b64) || !q4_audio_b64_ok(w_b64) ||
+                !q4_audio_b64_ok(y_b64) || !q4_audio_b64_ok(b_b64)) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const float   *X = (const float *)(uintptr_t)desc.a_vaddr;
+            const uint8_t *W = (const uint8_t *)(uintptr_t)desc.b_vaddr;
+            const float   *B = desc.c_vaddr ? (const float *)(uintptr_t)desc.c_vaddr : NULL;
+            float         *Y = (float *)(uintptr_t)desc.out_vaddr;
+
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, X, (size_t)x_b64);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, W, (size_t)w_b64);
+            if (B) (void)q4_hyp_dcache_invalidate(&s->audio_hyp, B, (size_t)N * sizeof(float));
+
+            hyp_rc = q4_audio_hmx_linear_stream(&s->audio_hyp, lease, W, desc.qtype,
+                                              M, N, K, B, X, Y,
+                                              (desc.flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0);
+            if (hyp_rc == Q4_HYP_OK) {
+                (void)q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)y_b64);
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_DWCONV1D: {
+            const uint32_t T   = desc.m;
+            const uint32_t D   = desc.n;
+            const uint32_t K   = desc.k;
+            const uint32_t dil = (desc.param0 > 0u) ? desc.param0 : 1u;
+            if (T == 0u || D == 0u || K == 0u || desc.b_vaddr == 0ULL) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const uint64_t xy_b64 = (uint64_t)T * (uint64_t)D * sizeof(float);
+            const uint64_t w_b64  = (uint64_t)K * (uint64_t)D * sizeof(float);
+            if (!q4_audio_b64_ok(xy_b64) || !q4_audio_b64_ok(w_b64)) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const float *X = (const float *)(uintptr_t)desc.a_vaddr;
+            const float *W = (const float *)(uintptr_t)desc.b_vaddr;
+            const float *B = desc.c_vaddr ? (const float *)(uintptr_t)desc.c_vaddr : NULL;
+            float       *Y = (float *)(uintptr_t)desc.out_vaddr;
+
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, X, (size_t)xy_b64);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, W, (size_t)w_b64);
+            if (B) (void)q4_hyp_dcache_invalidate(&s->audio_hyp, B, (size_t)D * sizeof(float));
+
+            hyp_rc = q4_audio_dwconv1d_dilated_exec(
+                &s->audio_hyp, lease, X, W, B, T, D, K, dil,
+                (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0,
+                (desc.flags & Q4_AUD_HMX_FLAG_EDGE_PAD) ? 1 : 0, Y);
+            if (hyp_rc == Q4_HYP_OK) {
+                (void)q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_MHSA: {
+            const uint32_t T  = desc.m;
+            const uint32_t H  = desc.n;
+            const uint32_t HD = desc.k;
+            if (T == 0u || H == 0u || HD == 0u || desc.b_vaddr == 0ULL || desc.c_vaddr == 0ULL) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const uint64_t qkv_b64 = (uint64_t)T * (uint64_t)H * (uint64_t)HD * sizeof(float);
+            if (!q4_audio_b64_ok(qkv_b64)) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const float *Q = (const float *)(uintptr_t)desc.a_vaddr;
+            const float *K = (const float *)(uintptr_t)desc.b_vaddr;
+            const float *V = (const float *)(uintptr_t)desc.c_vaddr;
+            float       *O = (float *)(uintptr_t)desc.out_vaddr;
+
+            const uint64_t extra_va = ((uint64_t)desc.extra_vaddr_hi << 32) | (uint64_t)desc.extra_vaddr_lo;
+            const float *cos_t = NULL;
+            const float *sin_t = NULL;
+            if ((desc.flags & Q4_AUD_HMX_FLAG_ROPE_NEOX) != 0u && extra_va != 0ULL) {
+                if (!q4_audio_va32_ok(extra_va)) {
+                    hyp_rc = Q4_HYP_ERR_ARG;
+                    break;
+                }
+                const uint64_t half_b64 = (uint64_t)T * (uint64_t)(HD >> 1) * sizeof(float);
+                if (half_b64 <= (uint64_t)SIZE_MAX / 2ULL && q4_audio_va32_ok(extra_va + half_b64)) {
+                    cos_t = (const float *)(uintptr_t)extra_va;
+                    sin_t = (const float *)(uintptr_t)(extra_va + half_b64);
+                    (void)q4_hyp_dcache_invalidate(&s->audio_hyp, cos_t, (size_t)(2ULL * half_b64));
+                }
+            }
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, Q, (size_t)qkv_b64);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, K, (size_t)qkv_b64);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, V, (size_t)qkv_b64);
+
+            hyp_rc = q4_audio_hmx_roformer_attn(
+                &s->audio_hyp, lease, Q, K, V, T, H, HD, desc.fparam0,
+                (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0, cos_t, sin_t, O);
+            if (hyp_rc == Q4_HYP_OK) {
+                (void)q4_hyp_dcache_clean(&s->audio_hyp, O, (size_t)qkv_b64);
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_SWIGLU: {
+            const uint32_t ne = desc.m;
+            const uint64_t nb64 = (uint64_t)ne * sizeof(float);
+            if (ne == 0u || desc.b_vaddr == 0ULL || !q4_audio_b64_ok(nb64)) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const size_t nb = (size_t)nb64;
+            const float *G = (const float *)(uintptr_t)desc.a_vaddr;
+            const float *U = (const float *)(uintptr_t)desc.b_vaddr;
+            float       *O = (float *)(uintptr_t)desc.out_vaddr;
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, G, nb);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, U, nb);
+            hyp_rc = q4_audio_swiglu_exec(&s->audio_hyp, lease, G, U, ne, O);
+            if (hyp_rc == Q4_HYP_OK) {
+                (void)q4_hyp_dcache_clean(&s->audio_hyp, O, nb);
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_LAYERNORM: {
+            const uint32_t R = desc.m;
+            const uint32_t D = desc.n;
+            const float eps  = (desc.fparam0 > 0.0f) ? desc.fparam0 : 1e-6f;
+            if (R == 0u || D == 0u || desc.b_vaddr == 0ULL) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const uint64_t xy_b64 = (uint64_t)R * (uint64_t)D * sizeof(float);
+            const uint64_t wb_b64 = (uint64_t)D * sizeof(float);
+            if (!q4_audio_b64_ok(xy_b64) || !q4_audio_b64_ok(wb_b64)) {
+                hyp_rc = Q4_HYP_ERR_ARG;
+                break;
+            }
+            const float *X = (const float *)(uintptr_t)desc.a_vaddr;
+            const float *W = (const float *)(uintptr_t)desc.b_vaddr;
+            const float *B = desc.c_vaddr ? (const float *)(uintptr_t)desc.c_vaddr : NULL;
+            float       *Y = (float *)(uintptr_t)desc.out_vaddr;
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, X, (size_t)xy_b64);
+            (void)q4_hyp_dcache_invalidate(&s->audio_hyp, W, (size_t)D * sizeof(float));
+            if (B) (void)q4_hyp_dcache_invalidate(&s->audio_hyp, B, (size_t)D * sizeof(float));
+            hyp_rc = q4_audio_layernorm_exec(&s->audio_hyp, lease, X, W, B, R, D, eps, Y);
+            if (hyp_rc == Q4_HYP_OK) {
+                (void)q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
+            }
+            break;
+        }
+        default:
+            hyp_rc = Q4_HYP_ERR_ARG;
+            break;
+    }
+
+    cpl->out_val[0] = HAP_perf_get_pcycles() - c0;
+    cpl->out_val[1] = (uint64_t)desc.op;
+    cpl->out_val[2] = (uint64_t)lease->lease_gen;
+    cpl->out_val[3] = (uint64_t)atomic_load_explicit(&s->audio_hyp.barge_in_aborts, memory_order_relaxed);
+
+    if (hmx_hw_locked) {
+        q4_session_unlock_hmx(s);
+    }
+    q4_hyp_bind_abort_flag(&s->audio_hyp, NULL);
+    if (acquired_temp) {
+        (void)q4_hyp_release_lease(&s->audio_hyp, &temp_lease, HAP_perf_get_time_us());
+    }
+    return q4_audio_hyp_rc_to_status(hyp_rc);
+}
+
 static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                             const q4_cmd_t *cmd, q4_cpl_t *cpl, int have_hvx_lock) {
     memset(cpl, 0, sizeof(*cpl));
@@ -1972,6 +2435,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                               Q4_DSP_CAP_TREEWY_GDN |
                               Q4_DSP_CAP_SPEC_WAVE_MFD |
                               Q4_DSP_CAP_DF2_FRSPEC |
+                              (s->audio_hyp_ready ? Q4_DSP_CAP_AUDIO_HMX_HYP : 0u) |
                               (s->vtcm.is_v85_12mb ? Q4_DSP_CAP_V85_12MB_VTCM : 0u);
             break;
         case Q4_OP_INIT: {
@@ -3023,6 +3487,12 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             break;
         }
+        case Q4_OP_AUDIO_HYP_CTRL:
+            st = q4_dsp_exec_audio_hyp_ctrl(s, cmd, cpl);
+            break;
+        case Q4_OP_AUDIO_HMX_EXEC:
+            st = q4_dsp_exec_audio_hmx(s, cmd, cpl);
+            break;
         case Q4_OP_SET_POWER_MODE: {
             uint64_t now_us = HAP_perf_get_time_us();
             q4_futex_lock(&s->pwr_lock);
@@ -3338,6 +3808,20 @@ int q4_dsp_open(const char *uri, remote_handle64 *h) {
         }
     }
 
+    /* v4.1 Track 5C-Audio: Initialize Single-PD CDSP Hypervisor over acquired VTCM arena. */
+    if (s->vtcm.base && s->vtcm.usable_size >= Q4_HYP_VTCM_MIN_BYTES) {
+        if (q4_hyp_init(&s->audio_hyp,
+                        (uintptr_t)s->vtcm.base,
+                        s->vtcm.usable_size,
+                        &k_q4_audio_hyp_ops,
+                        s,
+                        NULL,
+                        Q4_DCVS_DEFAULT_IDLE_TIMEOUT_MS,
+                        HAP_perf_get_time_us()) == Q4_HYP_OK) {
+            s->audio_hyp_ready = 1;
+        }
+    }
+
     /* Do NOT start q4_idle_watch here: host model loading takes 2.5-6.0 s before
      * q4_dsp_init_session() completes; arming the idle watcher at the end of
      * q4_dsp_init_session() prevents premature deep-sleep before the first op! */
@@ -3358,6 +3842,13 @@ int q4_dsp_close(remote_handle64 h) {
     q4_pool_stop(s);
     q4_futex_unlock(&s->pwr_lock);
     q4_engine_destroy(&s->engine);
+    if (s->audio_hyp_ready) {
+        if (s->audio_lease.active) {
+            (void)q4_hyp_release_lease(&s->audio_hyp, &s->audio_lease, HAP_perf_get_time_us());
+        }
+        (void)q4_hyp_shutdown(&s->audio_hyp);
+        s->audio_hyp_ready = 0;
+    }
     q4_ext_unmap_all(s);
     q4_dma_destroy(&s->dma);
     q4_vtcm_release(&s->vtcm);

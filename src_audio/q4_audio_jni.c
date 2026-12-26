@@ -632,6 +632,17 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeGetCapabilities(
     if (rc != Q4_AUD_OK) {
         return new_jstr_from_utf8(env, "{\"engine\":\"harmony-audio\",\"ok\":false}");
     }
+    /* Append live Hexagon NPU HMX audio status cleanly without touching frozen JNI exports. */
+    const size_t blen = strlen(buf);
+    if (blen >= 2u && buf[blen - 1u] == '}' && strstr(buf, "\"npu_audio_hmx\"") == NULL) {
+        const char *tag = q4_aud_npu_dispatch_available()
+                        ? ",\"npu_audio_hmx\":true}"
+                        : ",\"npu_audio_hmx\":false}";
+        const size_t tlen = strlen(tag);
+        if (blen - 1u + tlen < sizeof(buf)) {
+            memcpy(buf + blen - 1u, tag, tlen + 1u);
+        }
+    }
     return new_jstr_from_utf8(env, buf);
 }
 
@@ -1001,6 +1012,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     (void)env;
     (void)clazz;
     q4_audio_engine_t *eng = aud_jni_acquire(handle);
+    q4_aud_npu_dispatch_barge_in();
     if (!eng) return;
     q4_audio_engine_tts_abort(eng);
     aud_jni_release(handle);

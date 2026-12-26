@@ -166,6 +166,113 @@ static void ref_dwconv1d_scalar(const float *X, const float *W, const float *bia
 }
 
 __attribute__((noinline))
+static void ref_dwconv1d_dilated_scalar(const float *X, const float *W, const float *bias,
+                                        uint32_t T, uint32_t D, uint32_t K_tap,
+                                        uint32_t dilation, int causal, int edge_pad, float *Y) {
+    const int32_t span = (int32_t)(K_tap - 1u) * (int32_t)dilation;
+    const int32_t pad  = causal ? span : (span / 2);
+    const int32_t tmax = (int32_t)T - 1;
+    for (uint32_t t = 0u; t < T; ++t) {
+        float *yr = Y + (size_t)t * D;
+        for (uint32_t d = 0u; d < D; ++d) yr[d] = bias ? bias[d] : 0.0f;
+        for (uint32_t k = 0u; k < K_tap; ++k) {
+            int32_t ts = (int32_t)t + (int32_t)k * (int32_t)dilation - pad;
+            if (edge_pad) {
+                if (ts < 0) ts = 0;
+                if (ts > tmax) ts = tmax;
+            } else if (ts < 0 || ts > tmax) {
+                continue;
+            }
+            const float *xt = X + (size_t)(uint32_t)ts * D;
+            const float *wt = W + (size_t)k * D;
+            for (uint32_t d = 0u; d < D; ++d) yr[d] += xt[d] * wt[d];
+        }
+    }
+}
+
+static const float k_sim_fitq4_centroids[16] = {
+    -2.73258957f, -2.06901723f, -1.61804639f, -1.25623120f,
+    -0.94234046f, -0.65675912f, -0.38804830f, -0.12839503f,
+     0.12839503f,  0.38804830f,  0.65675912f,  0.94234046f,
+     1.25623120f,  1.61804639f,  2.06901723f,  2.73258957f
+};
+
+static void sim_fwht64_inplace(float *p) {
+    for (uint32_t len = 1u; len < 64u; len <<= 1) {
+        const uint32_t step = len << 1;
+        for (uint32_t i = 0u; i < 64u; i += step) {
+            for (uint32_t j = 0u; j < len; ++j) {
+                float u = p[i + j], w = p[i + j + len];
+                p[i + j]       = u + w;
+                p[i + j + len] = u - w;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 64u; ++i) p[i] *= 0.125f;
+}
+
+static void quant_i8_per_row(const float *src, uint32_t N, uint32_t K,
+                             uint8_t *dst_raw, float *deq_ref) {
+    const size_t rstride = (size_t)(4u + ((K + 3u) & ~3u));
+    for (uint32_t r = 0u; r < N; ++r) {
+        const float *sr = src + (size_t)r * K;
+        float am = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) { float a = fabsf(sr[k]); if (a > am) am = a; }
+        float sc  = (am > 0.0f) ? (am / 127.0f) : 0.0f;
+        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        uint8_t *dp = dst_raw + (size_t)r * rstride;
+        memset(dp, 0, rstride);
+        memcpy(dp, &sc, sizeof(float));
+        int8_t *qs = (int8_t *)(dp + 4u);
+        for (uint32_t k = 0u; k < K; ++k) {
+            int32_t q = (int32_t)lrintf(sr[k] * inv);
+            if (q >  127) q =  127;
+            if (q < -127) q = -127;
+            qs[k] = (int8_t)q;
+            deq_ref[(size_t)r * K + k] = sc * (float)q;
+        }
+    }
+}
+
+static void quant_fitq4_fwht64(const float *src, uint32_t N, uint32_t K,
+                               uint8_t *dst_raw, float *deq_ref) {
+    const uint32_t nb = K >> 6;
+    float blk[64];
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            memcpy(blk, src + (size_t)r * K + (size_t)b * 64u, 64u * sizeof(float));
+            sim_fwht64_inplace(blk);
+            float ss = 0.0f;
+            for (uint32_t j = 0u; j < 64u; ++j) ss += blk[j] * blk[j];
+            float rms = sqrtf(ss / 64.0f);
+            uint16_t d16 = q4_audio_f32_to_f16(rms);
+            float d = q4_audio_f16_to_f32(d16);
+            float inv = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+            uint8_t *bp = dst_raw + ((size_t)r * nb + b) * Q4_AUD_HMX_FITQ4_BLK_BYTES;
+            bp[0] = (uint8_t)(d16 & 0xFFu);
+            bp[1] = (uint8_t)(d16 >> 8);
+            uint8_t *qs = bp + 2u;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                uint8_t c0 = 0u, c1 = 0u;
+                float best0 = FLT_MAX, best1 = FLT_MAX;
+                float z0 = blk[j] * inv, z1 = blk[j + 32u] * inv;
+                for (uint8_t c = 0u; c < 16u; ++c) {
+                    float e0 = fabsf(z0 - k_sim_fitq4_centroids[c]);
+                    float e1 = fabsf(z1 - k_sim_fitq4_centroids[c]);
+                    if (e0 < best0) { best0 = e0; c0 = c; }
+                    if (e1 < best1) { best1 = e1; c1 = c; }
+                }
+                qs[j] = (uint8_t)(c0 | (c1 << 4));
+                blk[j]       = d * k_sim_fitq4_centroids[c0];
+                blk[j + 32u] = d * k_sim_fitq4_centroids[c1];
+            }
+            sim_fwht64_inplace(blk);
+            memcpy(deq_ref + (size_t)r * K + (size_t)b * 64u, blk, 64u * sizeof(float));
+        }
+    }
+}
+
+__attribute__((noinline))
 static void ref_roformer_attn_scalar(const float *Q, const float *K, const float *V,
                                      uint32_t T, uint32_t H, uint32_t HD, float scale,
                                      const float *rcos, const float *rsin, float *O) {
@@ -766,6 +873,133 @@ int main(void) {
                   "#206-3 higher-prio acquire while AUDIO_TTS active returns BUSY");
         SIM_CHECK(!q4_hyp_should_yield(&hyp, &lease, 200010100ULL),
                   "#206-3 BUSY acquire_lease leaves preempt_req==0 (no sticky livelock!)");
+    }
+
+    /* ---------------------------------------------------------------------
+     * 8. v4.1 Track 5C-Audio: Live Supertonic-3 Dilated Edge-Pad DWConv1d,
+     *    Smart Turn v3.2 I8_PER_ROW HMX/HVX, Cohere 2.0 FITQ4_FWHT64 HVX,
+     *    Cooperative Preemption & < 1 ms External Barge-In Abort
+     * --------------------------------------------------------------------- */
+    {
+        /* 8a. Supertonic-3 dilated edge-padded DWConv1d (T=32, D=128, K=5, dil=2, causal+edge) */
+        const uint32_t T_st = 32u, D_st = 128u, K_st = 5u, dil_st = 2u;
+        for (uint32_t i = 0u; i < T_st * D_st; ++i) g_X[i]    = sim_rand_f32(&rng, 1.0f);
+        for (uint32_t i = 0u; i < K_st * D_st; ++i) g_dw_w[i] = sim_rand_f32(&rng, 0.3f);
+        for (uint32_t i = 0u; i < D_st; ++i)        g_bias[i] = sim_rand_f32(&rng, 0.1f);
+
+        unsigned long long c0 = hexagon_sim_read_pcycles();
+        ref_dwconv1d_dilated_scalar(g_X, g_dw_w, g_bias, T_st, D_st, K_st, dil_st, 1, 1, g_Y_ref);
+        unsigned long long c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_ref = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        int rc = q4_audio_dwconv1d_dilated_exec(&hyp, &lease, g_X, g_dw_w, g_bias,
+                                                T_st, D_st, K_st, dil_st, 1, 1, g_Y_got);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_hvx = c1 - c0;
+        double cs_dw = sim_cos_f32(g_Y_got, g_Y_ref, (size_t)T_st * D_st);
+        double sp_dw = (double)cyc_ref / (double)(cyc_hvx ? cyc_hvx : 1ULL);
+        printf("[AB] Supertonic-3 DilDWConv (d=2 edge) : ref=%9llu  hvx=%7llu  speedup=%6.2fx  cos=%.8f\n",
+               cyc_ref, cyc_hvx, sp_dw, cs_dw);
+        fflush(stdout);
+        SIM_CHECK(rc == Q4_HYP_OK && cs_dw >= 0.999999,
+                  "v4.1 Supertonic-3 dilated edge-padded DWConv1d cos >= 0.999999");
+
+        /* 8b. Smart Turn v3.2 I8_PER_ROW streaming HMX GEMM + HVX GEMV + pre-crouton pack */
+        const uint32_t M_i8 = 16u, N_i8 = 128u, K_i8 = 128u;
+        for (uint32_t i = 0u; i < M_i8 * K_i8; ++i) g_X[i]     = sim_rand_f32(&rng, 1.0f);
+        for (uint32_t i = 0u; i < N_i8 * K_i8; ++i) g_W_src[i] = sim_rand_f32(&rng, 0.5f);
+        for (uint32_t i = 0u; i < N_i8; ++i)        g_bias[i]  = sim_rand_f32(&rng, 0.1f);
+        quant_i8_per_row(g_W_src, N_i8, K_i8, g_w_q8, g_W_deq);
+
+        c0 = hexagon_sim_read_pcycles();
+        ref_gemm_f32(g_X, g_W_deq, g_bias, M_i8, N_i8, K_i8, g_Y_ref);
+        c1 = hexagon_sim_read_pcycles();
+        cyc_ref = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        rc = q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
+                                        M_i8, N_i8, K_i8, g_bias, g_X, g_Y_got, 0);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_i8 = c1 - c0;
+        SIM_CHECK(rc == Q4_HYP_OK, "v4.1 Smart Turn I8_PER_ROW linear_stream ok");
+        SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
+                                             M_i8, N_i8, K_i8, g_bias, g_X, g_Y_nop, 1) == Q4_HYP_OK &&
+                  memcmp(g_Y_got, g_Y_nop, (size_t)M_i8 * N_i8 * sizeof(float)) == 0,
+                  "v4.1 Smart Turn I8_PER_ROW linear_stream vs NOP_PERTURB bit-exact");
+        double cs_i8 = sim_cos_f32(g_Y_got, g_Y_ref, (size_t)M_i8 * N_i8);
+        printf("[AB] SmartTurn I8_PER_ROW (16x128x128) : ref=%9llu  hmx=%7llu  speedup=%6.2fx  cos=%.8f\n",
+               cyc_ref, cyc_i8, (double)cyc_ref / (double)(cyc_i8 ? cyc_i8 : 1ULL), cs_i8);
+        fflush(stdout);
+        SIM_CHECK(cs_i8 >= 0.99999, "v4.1 Smart Turn I8_PER_ROW HMX GEMM cos >= 0.99999");
+
+        rc = q4_audio_gemv_i8_per_row(&hyp, &lease, g_w_q8, N_i8, K_i8, g_bias, g_X, g_Y_got);
+        double cs_i8v = sim_cos_f32(g_Y_got, g_Y_ref, N_i8);
+        SIM_CHECK(rc == Q4_HYP_OK && cs_i8v >= 0.999999,
+                  "v4.1 Smart Turn I8_PER_ROW HVX GEMV cos >= 0.999999");
+
+        /* 8c. Cohere 2.0 FITQ4_FWHT64 Deep-HMX W8A16 streaming (M=32, N=128, K=256) + M=1 HVX GEMV */
+        const uint32_t M_fq = 32u, N_fq = 128u, K_fq = 256u;
+        for (uint32_t i = 0u; i < M_fq * K_fq; ++i) g_X[i]     = sim_rand_f32(&rng, 1.0f);
+        for (uint32_t i = 0u; i < N_fq * K_fq; ++i) g_W_src[i] = sim_rand_f32(&rng, 0.5f);
+        for (uint32_t i = 0u; i < N_fq; ++i)        g_bias[i]  = sim_rand_f32(&rng, 0.1f);
+        quant_fitq4_fwht64(g_W_src, N_fq, K_fq, g_w_q4, g_W_deq);
+
+        c0 = hexagon_sim_read_pcycles();
+        ref_gemm_f32(g_X, g_W_deq, g_bias, M_fq, N_fq, K_fq, g_Y_ref);
+        c1 = hexagon_sim_read_pcycles();
+        cyc_ref = c1 - c0;
+
+        c0 = hexagon_sim_read_pcycles();
+        rc = q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q4, Q4_AUD_HMX_QT_FITQ4_FWHT64,
+                                        M_fq, N_fq, K_fq, g_bias, g_X, g_Y_got, 0);
+        c1 = hexagon_sim_read_pcycles();
+        unsigned long long cyc_fq = c1 - c0;
+        SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q4, Q4_AUD_HMX_QT_FITQ4_FWHT64,
+                                             M_fq, N_fq, K_fq, g_bias, g_X, g_Y_nop, 1) == Q4_HYP_OK &&
+                  memcmp(g_Y_got, g_Y_nop, (size_t)M_fq * N_fq * sizeof(float)) == 0,
+                  "v4.1 Cohere 2.0 FITQ4_FWHT64 HMX vs NOP_PERTURB bit-exact");
+        double cs_fq = sim_cos_f32(g_Y_got, g_Y_ref, (size_t)M_fq * N_fq);
+        double sp_fq = (double)cyc_ref / (double)(cyc_fq ? cyc_fq : 1ULL);
+        printf("[AB] Cohere2 FITQ4_FWHT64 (32x128x256) : ref=%9llu  hmx=%7llu  speedup=%6.2fx  cos=%.8f\n",
+               cyc_ref, cyc_fq, sp_fq, cs_fq);
+        fflush(stdout);
+        SIM_CHECK(rc == Q4_HYP_OK && cs_fq >= 0.99999 && sp_fq >= 5.0,
+                  "v4.1 Cohere 2.0 FITQ4_FWHT64 Deep-HMX GEMM cos >= 0.99999 & speedup >= 5x");
+
+        rc = q4_audio_gemv_fitq4_fwht64(&hyp, &lease, g_w_q4, N_fq, K_fq, g_bias, g_X, g_Y_got);
+        double cs_fqv = sim_cos_f32(g_Y_got, g_Y_ref, N_fq);
+        SIM_CHECK(rc == Q4_HYP_OK && cs_fqv >= 0.999999,
+                  "v4.1 Cohere 2.0 FITQ4_FWHT64 M=1 HVX GEMV cos >= 0.999999");
+
+        /* 8d. Cooperative <= 20 ms preemption + < 1 ms external barge-in abort */
+        SIM_CHECK(q4_hyp_request_preempt(&hyp, Q4_HYP_MOD_LLM, 900u,
+                                         Q4_HYP_DEFAULT_PREEMPT_BUDGET_US, 200010500ULL) == Q4_HYP_OK,
+                  "v4.1 request cooperative preemption");
+        SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
+                                             M_i8, N_i8, K_i8, g_bias, g_X, g_Y_got, 0) == Q4_HYP_ERR_PREEMPTED,
+                  "v4.1 linear_stream yields cleanly with Q4_HYP_ERR_PREEMPTED");
+        SIM_CHECK(hyp.hmx_lock_depth == 0u, "v4.1 preemption leaves hmx_lock_depth == 0");
+        q4_hyp_clear_preempt(&hyp);
+
+        uint32_t ext_abort = 0u;
+        q4_hyp_bind_abort_flag(&hyp, &ext_abort);
+        ext_abort = 1u;
+        SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
+                                             M_i8, N_i8, K_i8, g_bias, g_X, g_Y_got, 0) == Q4_HYP_ERR_ABORTED,
+                  "v4.1 external barge-in abort stops linear_stream with Q4_HYP_ERR_ABORTED");
+        SIM_CHECK(q4_audio_dwconv1d_dilated_exec(&hyp, &lease, g_X, g_dw_w, g_bias,
+                                                 T_st, D_st, K_st, dil_st, 1, 1, g_Y_got) == Q4_HYP_ERR_ABORTED,
+                  "v4.1 external barge-in abort stops dwconv1d_dilated with Q4_HYP_ERR_ABORTED");
+        SIM_CHECK(hyp.hmx_lock_depth == 0u, "v4.1 barge-in abort leaves hmx_lock_depth == 0");
+        ext_abort = 0u;
+        q4_hyp_bind_abort_flag(&hyp, NULL);
+        SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
+                                             M_i8, N_i8, K_i8, g_bias, g_X, g_Y_got, 0) == Q4_HYP_OK,
+                  "v4.1 linear_stream resumes cleanly after clearing barge-in abort");
+        printf("[V41] Cooperative preemption & <1ms external barge-in abort verified (hmx_lock_depth=%lu)\n",
+               (unsigned long)hyp.hmx_lock_depth);
+        fflush(stdout);
     }
 
     SIM_CHECK(q4_hyp_release_lease(&hyp, &lease, 200020000ULL) == Q4_HYP_OK, "release AUDIO_TTS");
