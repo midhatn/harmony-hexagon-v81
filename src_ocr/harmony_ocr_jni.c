@@ -42,8 +42,10 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#define OCR_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "HarmonyOCR", __VA_ARGS__)
 #define OCR_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HarmonyOCR", __VA_ARGS__)
 #else
+#define OCR_LOGI(...) ((void)0)
 #define OCR_LOGE(...) ((void)0)
 #endif
 
@@ -440,6 +442,13 @@ static jlong jni_open_auto_dispatch(const char *path,
             q4_vlocr_close(veng);
             return (jlong)0;
         }
+#if defined(__ANDROID__)
+        q4_vlocr_stats_t vstats;
+        q4_vlocr_get_stats(veng, &vstats);
+        OCR_LOGI("Q4VLOCR opened '%s' in %.2f ms (threads=%u, sha256_verified=%d, verify_crc32=%d)",
+                 path, vstats.load_ms, (unsigned int)vopts.num_threads,
+                 vstats.sha256_verified ? 1 : 0, verify_crc32 ? 1 : 0);
+#endif
         return hid;
     }
 

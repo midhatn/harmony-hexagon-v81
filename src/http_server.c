@@ -2007,7 +2007,129 @@ struct q4_http_server {
     _Atomic uint64_t pw_skipped_mem;
     _Atomic uint64_t pw_cancelled;
     _Atomic uint64_t pw_warmed_tokens;
+    /* v4.1 [P0-5]: Lock-free cooperative mid-stream elastic shrink state */
+    _Atomic uint64_t deferred_shrink_target_bytes;
+    _Atomic uint32_t deferred_shrink_min_chunks;
+    _Atomic uint32_t deferred_shrink_gen;
+    _Atomic uint32_t deferred_shrink_done_gen;
+    _Atomic bool     deferred_shrink_v8_reset;
+    _Atomic uint64_t deferred_shrink_executions;
+    _Atomic uint64_t deferred_shrink_last_bytes;
+    _Atomic uint32_t deferred_shrink_last_chunks;
 };
+
+/* Execute elastic shrink while caller holds srv->gen_mu (strict order: gen_mu -> eng_rwlock). */
+static int http_exec_elastic_shrink_locked(q4_http_server_t *srv,
+                                           uint64_t target_bytes,
+                                           uint32_t min_base_chunks,
+                                           bool mid_stream,
+                                           q4_elastic_result_t *out) {
+    q4_elastic_result_t er;
+    memset(&er, 0, sizeof(er));
+    const uint64_t t0 = q4_now_ns();
+    int erc = 0;
+
+    /* Mid-stream safety: retain at least 1 base T2 chunk while actively decoding so
+     * subsequent tokens proceed cleanly while all growth chunks and caches are freed. */
+    const uint32_t eff_min_chunks = (mid_stream && min_base_chunks == 0u) ? 1u : min_base_chunks;
+
+    pthread_rwlock_rdlock(&srv->eng_rwlock);
+    if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+        if (mid_stream) {
+            q4_engine_ple_prefetch_clear(srv->eng);
+        }
+        if (target_bytes > 0ULL || eff_min_chunks != 1u) {
+            erc = q4_engine_elastic_shrink_ex(srv->eng, target_bytes, eff_min_chunks, &er);
+        } else {
+            erc = q4_engine_elastic_shrink(srv->eng, &er);
+        }
+    }
+    pthread_rwlock_unlock(&srv->eng_rwlock);
+
+    if (srv->vis_cache) {
+        q4_visual_cache_stats_t vcs;
+        q4_visual_cache_get_stats(srv->vis_cache, &vcs);
+        er.visual_cache_freed = (uint64_t)vcs.bytes_used;
+        q4_visual_cache_clear(srv->vis_cache);
+        er.bytes_reclaimed += er.visual_cache_freed;
+    }
+    if (!mid_stream && srv->v8_orch) {
+        q4_v8_orchestrator_reset_session(srv->v8_orch);
+    }
+    er.elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
+    if (out) *out = er;
+    return erc;
+}
+
+/* Lock-free producer: enqueue (or strengthen) a pending mid-stream elastic shrink request. */
+static uint32_t http_queue_deferred_shrink(q4_http_server_t *srv,
+                                           uint64_t target_bytes,
+                                           uint32_t min_base_chunks) {
+    const uint32_t cur_gen  = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+    const uint32_t cur_done = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_acquire);
+    if (cur_gen == cur_done) {
+        atomic_store_explicit(&srv->deferred_shrink_target_bytes, target_bytes, memory_order_release);
+        atomic_store_explicit(&srv->deferred_shrink_min_chunks, min_base_chunks, memory_order_release);
+    } else {
+        /* Coalesce concurrent mid-stream requests: 0ULL (full shrink) dominates, else max(). */
+        uint64_t prev_t = atomic_load_explicit(&srv->deferred_shrink_target_bytes, memory_order_acquire);
+        for (;;) {
+            const uint64_t want_t = (prev_t == 0ULL || target_bytes == 0ULL)
+                                  ? 0ULL
+                                  : ((target_bytes > prev_t) ? target_bytes : prev_t);
+            if (want_t == prev_t) break;
+            if (atomic_compare_exchange_weak_explicit(
+                    &srv->deferred_shrink_target_bytes, &prev_t, want_t,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+        uint32_t prev_m = atomic_load_explicit(&srv->deferred_shrink_min_chunks, memory_order_acquire);
+        for (;;) {
+            const uint32_t want_m = (min_base_chunks < prev_m) ? min_base_chunks : prev_m;
+            if (want_m == prev_m) break;
+            if (atomic_compare_exchange_weak_explicit(
+                    &srv->deferred_shrink_min_chunks, &prev_m, want_m,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+    }
+    return atomic_fetch_add_explicit(&srv->deferred_shrink_gen, 1u, memory_order_acq_rel) + 1u;
+}
+
+/* Cooperative consumer polled at token/turn safe-points while holding srv->gen_mu (~1 ns fast path). */
+static bool http_poll_deferred_shrink_locked(q4_http_server_t *srv, bool mid_stream) {
+    if (!srv) return false;
+    const uint32_t req_gen  = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+    const uint32_t done_gen = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_relaxed);
+    if (req_gen == done_gen) return false;
+
+    const uint64_t target_b = atomic_load_explicit(&srv->deferred_shrink_target_bytes, memory_order_acquire);
+    const uint32_t min_ch   = atomic_load_explicit(&srv->deferred_shrink_min_chunks, memory_order_acquire);
+
+    q4_elastic_result_t er;
+    (void)http_exec_elastic_shrink_locked(srv, target_b, min_ch, mid_stream, &er);
+    if (mid_stream && srv->v8_orch) {
+        atomic_store_explicit(&srv->deferred_shrink_v8_reset, true, memory_order_release);
+    } else {
+        atomic_store_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_release);
+    }
+    atomic_store_explicit(&srv->deferred_shrink_last_bytes, er.bytes_reclaimed, memory_order_release);
+    atomic_store_explicit(&srv->deferred_shrink_last_chunks, er.t2_chunks_shrunk, memory_order_release);
+    atomic_fetch_add_explicit(&srv->deferred_shrink_executions, 1ULL, memory_order_acq_rel);
+    atomic_store_explicit(&srv->deferred_shrink_done_gen, req_gen, memory_order_release);
+    return true;
+}
+
+static void http_finish_turn_deferred_shrink_locked(q4_http_server_t *srv) {
+    if (!srv) return;
+    (void)http_poll_deferred_shrink_locked(srv, false);
+    if (atomic_exchange_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_acq_rel) &&
+        srv->v8_orch) {
+        q4_v8_orchestrator_reset_session(srv->v8_orch);
+    }
+}
 
 static void http_wake_select(q4_http_server_t *srv) {
     if (!srv || srv->wake_pipe[1] < 0) return;
@@ -2092,6 +2214,7 @@ void q4_http_get_prewarm_stats(const q4_http_server_t *srv, q4_http_prewarm_stat
 typedef struct sse_cb_ctx {
     int                   fd;
     http_api_proto_t      proto;
+    q4_http_server_t     *srv;
     q4_engine_t          *eng;
     const char           *model;
     char                  backend[64];
@@ -2726,6 +2849,8 @@ static bool chat_token_cb(void *user, int32_t token_id, int kind,
                           const q4_turn_timings_t *tm) {
     sse_cb_ctx_t *sc = (sse_cb_ctx_t *)user;
     if (sc->adpf) q4_adpf_hint_report_work(sc->adpf, 0);
+    /* v4.1 [P0-5]: Cooperative lock-free mid-stream elastic shrink safe-point between decode steps. */
+    if (sc->srv) (void)http_poll_deferred_shrink_locked(sc->srv, true);
     /* #85: Live prefill progress (kind == 3): emit SSE chunk with partial timings, no delta. */
     if (kind == 3) {
         if (sc->stream && sc->proto == PROTO_OPENAI_CHAT && tm) {
@@ -3531,6 +3656,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             img_descs[k].frame_seqlen = img_embs[k].n_tokens;
             total_spans += 1u;
             n_enc_img++;
+            (void)http_poll_deferred_shrink_locked(srv, true);
         }
         for (uint32_t k = 0u; k < n_dec_vid && enc_ok; k++) {
             int erc = q4_engine_encode_video_frames(srv->eng, vp, dec_vids[k].frames,
@@ -3547,11 +3673,13 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             vid_descs[k].timestamps   = vid_ts[k];
             total_spans += vid_embs[k].grid_t;
             n_enc_vid++;
+            (void)http_poll_deferred_shrink_locked(srv, true);
         }
 
         if (!enc_ok || total_spans > Q4_VIS_MAX_TOTAL_SPANS) {
             q4_engine_ple_prefetch_clear(srv->eng);
             q4_adpf_hint_end_work(srv->adpf);
+            http_finish_turn_deferred_shrink_locked(srv);
             pthread_mutex_unlock(&srv->gen_mu);
             if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
             for (uint32_t r = 0u; r < n_dec_img; r++) q4_vis_image_free(&dec_imgs[r]);
@@ -3610,6 +3738,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         if (gen_locked) {
             q4_engine_ple_prefetch_clear(srv->eng);
             q4_adpf_hint_end_work(srv->adpf);
+            http_finish_turn_deferred_shrink_locked(srv);
             pthread_mutex_unlock(&srv->gen_mu);
         }
         if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
@@ -3725,6 +3854,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     memset(&sc, 0, sizeof(sc));
     sc.fd                   = fd;
     sc.proto                = proto;
+    sc.srv                  = srv;
     sc.eng                  = srv->eng;
     sc.model                = srv->model_copy;
     snprintf(sc.backend, sizeof(sc.backend), "%s",
@@ -3871,6 +4001,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                                            have_snap ? &pre_snap : NULL);
         turn_held = false;
         q4_adpf_hint_end_work(srv->adpf);
+        (void)http_poll_deferred_shrink_locked(srv, true);
         pthread_mutex_unlock(&srv->gen_mu);
         gen_still_locked = false;
 
@@ -3929,7 +4060,8 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     if (is_engine_fault) {
         atomic_store_explicit(&srv->engine_fault, true, memory_order_release);
     } else if (srv->v8_orch && prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
-               !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT) {
+               !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT &&
+               !atomic_load_explicit(&srv->deferred_shrink_v8_reset, memory_order_acquire)) {
         (void)q4_v8_orchestrator_radix_insert(srv->v8_orch, prompt_ids, NULL,
                                               cur_n_prompt, 0ULL, NULL);
     }
@@ -4163,6 +4295,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         }
         if (srv->eng) q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);
+        http_finish_turn_deferred_shrink_locked(srv);
         pthread_mutex_unlock(&srv->gen_mu);
     } else if (turn_held && have_slot && srv->agent_pool) {
         (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
@@ -4384,6 +4517,7 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
 
     if (atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire) != my_cancel ||
         atomic_load_explicit(&srv->stop, memory_order_acquire)) {
+        http_finish_turn_deferred_shrink_locked(srv);
         pthread_mutex_unlock(&srv->gen_mu);
         atomic_fetch_add_explicit(&srv->pw_cancelled, 1ULL, memory_order_relaxed);
         const char *cj = "{\"status\":\"cancelled\",\"warmed_tokens\":0,\"disk_bytes_written\":0}";
@@ -4505,7 +4639,9 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                 while (!cancelled && pos < target_len) {
                     if (atomic_load_explicit(&srv->prewarm_cancel_seq, memory_order_acquire) != my_cancel ||
                         atomic_load_explicit(&srv->stop, memory_order_acquire) ||
-                        q4_engine_abort_requested(srv->eng)) {
+                        q4_engine_abort_requested(srv->eng) ||
+                        atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire) !=
+                        atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_relaxed)) {
                         cancelled = true;
                         break;
                     }
@@ -4551,6 +4687,7 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
     atomic_store_explicit(&srv->prewarm_active, false, memory_order_release);
     http_touch_activity(srv);
     q4_engine_clear_abort(srv->eng);
+    http_finish_turn_deferred_shrink_locked(srv);
     pthread_mutex_unlock(&srv->gen_mu);
     if (srv->cfg.idle_power_ms > 0u) http_wake_select(srv);
 
@@ -5413,16 +5550,28 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             b.len--;
             b.data[b.len] = '\0';
             const bool efault = atomic_load_explicit(&srv->engine_fault, memory_order_acquire);
-            char tail_act[256];
+            const uint32_t dsh_gen  = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+            const uint32_t dsh_done = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_acquire);
+            const uint64_t dsh_exec = atomic_load_explicit(&srv->deferred_shrink_executions, memory_order_acquire);
+            const uint64_t dsh_last = atomic_load_explicit(&srv->deferred_shrink_last_bytes, memory_order_acquire);
+            char tail_act[512];
             snprintf(tail_act, sizeof(tail_act),
                      ",\"status\":\"%s\",\"suspended\":%s,\"engine_fault\":%s,"
-                     "\"active_requests\":%u,\"last_activity_ms\":%llu,\"idle_ms\":%llu}",
+                     "\"active_requests\":%u,\"last_activity_ms\":%llu,\"idle_ms\":%llu,"
+                     "\"deferred_shrink_pending\":%s,\"deferred_shrink_gen\":%u,"
+                     "\"deferred_shrink_done_gen\":%u,\"deferred_shrink_executions\":%llu,"
+                     "\"deferred_shrink_last_bytes\":%llu}",
                      is_susp ? "suspended" : (efault ? "error" : "ok"),
                      is_susp ? "true" : "false",
                      efault ? "true" : "false",
                      sls.active_requests,
                      (unsigned long long)sls.last_activity_ms,
-                     (unsigned long long)sls.idle_ms);
+                     (unsigned long long)sls.idle_ms,
+                     (dsh_gen != dsh_done) ? "true" : "false",
+                     dsh_gen,
+                     dsh_done,
+                     (unsigned long long)dsh_exec,
+                     (unsigned long long)dsh_last);
             sbuf_puts(&b, tail_act);
         }
         send_http_resp(fd, 200, "OK", "application/json", b.data, b.len);
@@ -5528,6 +5677,8 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/harmony/shrink") == 0 || strcmp(path, "/v1/harmony/reclaim") == 0)) {
         bool is_reclaim = (strcmp(path, "/v1/harmony/reclaim") == 0);
+        uint64_t req_target_bytes = 0ULL;
+        uint32_t req_min_chunks = 1u;
         bool sh_bad_json = false;
         if (body && have_body > 0u) {
             jcur_t sc_j = { body, body + have_body };
@@ -5535,7 +5686,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             if (sc_j.p < sc_j.end) {
                 if (!j_validate_json_doc(body, have_body) || *sc_j.p != '{') {
                     sh_bad_json = true;
-                } else if (!is_reclaim) {
+                } else {
                     sc_j.p++;
                     while (sc_j.p < sc_j.end) {
                         j_ws(&sc_j);
@@ -5545,13 +5696,28 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                         j_ws(&sc_j);
                         if (sc_j.p < sc_j.end && *sc_j.p == ':') sc_j.p++;
                         j_ws(&sc_j);
-                        if (strcmp(sk, "action") == 0) {
+                        if (!is_reclaim && strcmp(sk, "action") == 0) {
                             char *sv = j_parse_string(&sc_j);
                             if (sv) {
                                 if (strcasecmp(sv, "reclaim") == 0 || strcasecmp(sv, "restore") == 0) {
                                     is_reclaim = true;
                                 }
                                 free(sv);
+                            } else {
+                                j_skip_value(&sc_j, 1);
+                            }
+                        } else if (strcmp(sk, "target_bytes") == 0 ||
+                                   strcmp(sk, "target_reclaim_bytes") == 0) {
+                            double dv = 0.0;
+                            if (j_parse_number(&sc_j, &dv) && isfinite(dv) && dv >= 0.0) {
+                                req_target_bytes = (dv >= 1e18) ? 0ULL : (uint64_t)dv;
+                            } else {
+                                j_skip_value(&sc_j, 1);
+                            }
+                        } else if (strcmp(sk, "min_base_chunks") == 0) {
+                            double dv = 0.0;
+                            if (j_parse_number(&sc_j, &dv) && isfinite(dv) && dv >= 0.0) {
+                                req_min_chunks = (dv >= 64.0) ? 64u : (uint32_t)dv;
                             } else {
                                 j_skip_value(&sc_j, 1);
                             }
@@ -5573,34 +5739,94 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         q4_elastic_result_t er;
         memset(&er, 0, sizeof(er));
         int erc = 0;
-        /* Strict lock order (gen_mu -> eng_rwlock): fail closed with 409 if active inference
-         * holds gen_mu so elastic shrink/reclaim never tears down Vulkan/DMA-BUF arenas mid-turn. */
-        if (pthread_mutex_trylock(&srv->gen_mu) != 0) {
-            send_http_err_json(fd, 409, "Conflict", "engine_busy",
-                               "Engine is actively generating; retry elastic shrink/reclaim when idle");
-            g_tls_cors_origin = NULL; free(chunked_decoded); free(buf); close(fd); return;
+        bool deferred = false;
+        uint32_t deferred_gen = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+
+        if (is_reclaim) {
+            /* Strict lock order (gen_mu -> eng_rwlock): reclaim/regrow waits until engine is idle. */
+            if (pthread_mutex_trylock(&srv->gen_mu) != 0) {
+                send_http_err_json(fd, 409, "Conflict", "engine_busy",
+                                   "Engine is actively generating; retry elastic reclaim when idle");
+                g_tls_cors_origin = NULL; free(chunked_decoded); free(buf); close(fd); return;
+            }
+            pthread_rwlock_rdlock(&srv->eng_rwlock);
+            if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+                erc = q4_engine_elastic_reclaim(srv->eng, &er);
+            }
+            pthread_rwlock_unlock(&srv->eng_rwlock);
+            /* Explicit reclaim supersedes any stale deferred shrink generation. */
+            const uint32_t cg = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+            atomic_store_explicit(&srv->deferred_shrink_done_gen, cg, memory_order_release);
+            atomic_store_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_release);
+            pthread_mutex_unlock(&srv->gen_mu);
+            er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
+        } else if (pthread_mutex_trylock(&srv->gen_mu) == 0) {
+            /* Idle fast path: execute elastic shrink synchronously under gen_mu -> eng_rwlock. */
+            erc = http_exec_elastic_shrink_locked(srv, req_target_bytes, req_min_chunks, false, &er);
+            const uint32_t cg = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+            atomic_store_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_release);
+            atomic_store_explicit(&srv->deferred_shrink_last_bytes, er.bytes_reclaimed, memory_order_release);
+            atomic_store_explicit(&srv->deferred_shrink_last_chunks, er.t2_chunks_shrunk, memory_order_release);
+            atomic_store_explicit(&srv->deferred_shrink_done_gen, cg, memory_order_release);
+            deferred_gen = cg;
+            pthread_mutex_unlock(&srv->gen_mu);
+        } else {
+            /* v4.1 [P0-5]: Active generation or prewarm owns gen_mu — NEVER fail with 409!
+             * Cancel background prewarm if active, immediately drop thread-safe visual cache,
+             * and publish a lock-free atomic pending-shrink request polled cooperatively at the
+             * next token callback safe-point (with double-check trylock defeating unlock races). */
+            if (atomic_load_explicit(&srv->prewarm_active, memory_order_acquire)) {
+                q4_http_cancel_prewarm(srv);
+            }
+            uint64_t imm_vis_freed = 0ULL;
+            if (srv->vis_cache) {
+                q4_visual_cache_stats_t vcs;
+                q4_visual_cache_get_stats(srv->vis_cache, &vcs);
+                imm_vis_freed = (uint64_t)vcs.bytes_used;
+                q4_visual_cache_clear(srv->vis_cache);
+            }
+            deferred_gen = http_queue_deferred_shrink(srv, req_target_bytes, req_min_chunks);
+
+            /* Double-check trylock after publishing deferred_shrink_gen so a concurrent
+             * gen_mu unlock can NEVER miss our request (zero lost-wakeup guarantee!). */
+            if (pthread_mutex_trylock(&srv->gen_mu) == 0) {
+                const uint32_t cg = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+                const uint32_t cd = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_acquire);
+                if (cg != cd) {
+                    const uint64_t tb = atomic_load_explicit(&srv->deferred_shrink_target_bytes, memory_order_acquire);
+                    const uint32_t mc = atomic_load_explicit(&srv->deferred_shrink_min_chunks, memory_order_acquire);
+                    erc = http_exec_elastic_shrink_locked(srv, tb, mc, false, &er);
+                    er.visual_cache_freed += imm_vis_freed;
+                    er.bytes_reclaimed    += imm_vis_freed;
+                    atomic_store_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_release);
+                    atomic_store_explicit(&srv->deferred_shrink_last_bytes, er.bytes_reclaimed, memory_order_release);
+                    atomic_store_explicit(&srv->deferred_shrink_last_chunks, er.t2_chunks_shrunk, memory_order_release);
+                    atomic_fetch_add_explicit(&srv->deferred_shrink_executions, 1ULL, memory_order_acq_rel);
+                    atomic_store_explicit(&srv->deferred_shrink_done_gen, cg, memory_order_release);
+                } else {
+                    er.shrunk             = true;
+                    er.visual_cache_freed = imm_vis_freed;
+                    er.bytes_reclaimed    = atomic_load_explicit(&srv->deferred_shrink_last_bytes, memory_order_acquire)
+                                          + imm_vis_freed;
+                    er.t2_chunks_shrunk   = atomic_load_explicit(&srv->deferred_shrink_last_chunks, memory_order_acquire);
+                }
+                pthread_mutex_unlock(&srv->gen_mu);
+                er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
+                deferred = false;
+            } else {
+                deferred              = true;
+                er.shrunk             = false;
+                er.visual_cache_freed = imm_vis_freed;
+                er.bytes_reclaimed    = imm_vis_freed;
+                er.elapsed_ms         = (double)(q4_now_ns() - t0_el) * 1e-6;
+            }
         }
-        pthread_rwlock_rdlock(&srv->eng_rwlock);
-        if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
-            if (is_reclaim) erc = q4_engine_elastic_reclaim(srv->eng, &er);
-            else            erc = q4_engine_elastic_shrink(srv->eng, &er);
-        }
-        pthread_rwlock_unlock(&srv->eng_rwlock);
-        pthread_mutex_unlock(&srv->gen_mu);
-        if (!is_reclaim && srv->vis_cache) {
-            q4_visual_cache_stats_t vcs;
-            q4_visual_cache_get_stats(srv->vis_cache, &vcs);
-            er.visual_cache_freed = (uint64_t)vcs.bytes_used;
-            q4_visual_cache_clear(srv->vis_cache);
-            er.bytes_reclaimed += er.visual_cache_freed;
-        }
-        if (!is_reclaim && srv->v8_orch) {
-            q4_v8_orchestrator_reset_session(srv->v8_orch);
-        }
-        er.elapsed_ms = (double)(q4_now_ns() - t0_el) * 1e-6;
-        char ejson[1024];
+        const uint64_t def_execs = atomic_load_explicit(&srv->deferred_shrink_executions, memory_order_acquire);
+        char ejson[1280];
         int en = snprintf(ejson, sizeof(ejson),
-                          "{\"ok\":%s,\"action\":\"%s\",\"shrunk\":%s,"
+                          "{\"ok\":%s,\"action\":\"%s\",\"deferred\":%s,"
+                          "\"deferred_gen\":%u,\"deferred_executions\":%llu,"
+                          "\"target_bytes\":%llu,\"shrunk\":%s,"
                           "\"bytes_reclaimed\":%llu,\"t2_madvise_bytes\":%llu,"
                           "\"t2_dmabuf_reclaimed_bytes\":%llu,\"two_pass_dmabuf_freed\":%llu,"
                           "\"kv_spill_madvise_bytes\":%llu,\"prefix_ram_freed\":%llu,"
@@ -5612,6 +5838,10 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           "\"pressure_level\":%d,\"elapsed_ms\":%.3f}",
                           (erc == 0) ? "true" : "false",
                           is_reclaim ? "reclaim" : "shrink",
+                          deferred ? "true" : "false",
+                          deferred_gen,
+                          (unsigned long long)def_execs,
+                          (unsigned long long)req_target_bytes,
                           er.shrunk ? "true" : "false",
                           (unsigned long long)er.bytes_reclaimed,
                           (unsigned long long)er.t2_madvise_bytes,
@@ -5631,7 +5861,10 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           er.regrow_blocked_churn_guard ? "true" : "false",
                           er.pressure_level,
                           er.elapsed_ms);
-        send_http_resp(fd, (erc == 0) ? 200 : 500, (erc == 0) ? "OK" : "Internal Server Error",
+        const int http_code = (erc != 0) ? 500 : (deferred ? 202 : 200);
+        const char *http_st = (erc != 0) ? "Internal Server Error"
+                            : (deferred ? "Accepted" : "OK");
+        send_http_resp(fd, http_code, http_st,
                        "application/json", ejson, (en > 0) ? (size_t)en : 0u);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/harmony/v8-status") == 0) {
         char base_v8[4096];
@@ -6007,6 +6240,14 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     atomic_init(&srv->pw_skipped_mem, 0ULL);
     atomic_init(&srv->pw_cancelled, 0ULL);
     atomic_init(&srv->pw_warmed_tokens, 0ULL);
+    atomic_init(&srv->deferred_shrink_target_bytes, 0ULL);
+    atomic_init(&srv->deferred_shrink_min_chunks, 1u);
+    atomic_init(&srv->deferred_shrink_gen, 0u);
+    atomic_init(&srv->deferred_shrink_done_gen, 0u);
+    atomic_init(&srv->deferred_shrink_v8_reset, false);
+    atomic_init(&srv->deferred_shrink_executions, 0ULL);
+    atomic_init(&srv->deferred_shrink_last_bytes, 0ULL);
+    atomic_init(&srv->deferred_shrink_last_chunks, 0u);
 
     if (cfg) srv->cfg = *cfg;
     snprintf(srv->host_copy, sizeof(srv->host_copy), "%s",
@@ -6222,6 +6463,7 @@ int q4_http_serve_blocking(q4_http_server_t *srv) {
                         }
                         q4_prefix_cache_t *pc_idle = q4_engine_prefix_cache(srv->eng);
                         if (pc_idle) (void)q4_prefix_cache_check_mem_pressure(pc_idle, -1.0);
+                        http_finish_turn_deferred_shrink_locked(srv);
                     }
                     pthread_mutex_unlock(&srv->gen_mu);
                 }
@@ -6392,6 +6634,9 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
         atomic_store_explicit(&srv->release_proof_bits, 0u, memory_order_release);
         atomic_store_explicit(&srv->release_proof_epoch, 0ULL, memory_order_release);
     }
+    const uint32_t cg_rebind = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_acquire);
+    atomic_store_explicit(&srv->deferred_shrink_done_gen, cg_rebind, memory_order_release);
+    atomic_store_explicit(&srv->deferred_shrink_v8_reset, false, memory_order_release);
     pthread_rwlock_unlock(&srv->eng_rwlock);
     if (srv->v8_orch) {
         q4_v8_orchestrator_reset_session(srv->v8_orch);

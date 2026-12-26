@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -354,6 +355,255 @@ static int vl_pread_exact(int fd, void *buf, size_t len, uint64_t off) {
         got += (size_t)n;
     }
     return Q4_VLOCR_OK;
+}
+
+/* =========================================================================
+ * 1b. Fail-Closed App-Private Verified-Pack Stamp Cache (v4.1 [P0-4])
+ *     Ports the exact .q4aud_verify_cache fail-closed security contract to
+ *     Q4VLOCR v1 ("Q4VO"): skips redundant ~500 MiB SHA-256 re-hashing ONLY
+ *     when (dev, ino, size, mtime, ctime, 4KB-header-SHA256, payload-SHA256,
+ *     self-SHA256) match a 0600 uid-owned stamp in a verified private dir
+ *     (never /tmp, /var/tmp, or /data/local/tmp; atomic O_CREAT|O_EXCL|
+ *     O_NOFOLLOW + fchmod(0600) + write + fsync + close + rename).
+ * ========================================================================= */
+
+#define Q4_VLOCR_VSTAMP_MAGIC   0x53563451u /* "Q4VS" little-endian */
+#define Q4_VLOCR_VSTAMP_VERSION 1u
+
+typedef struct vl_verify_stamp {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_size;
+    int64_t  mtim_sec;
+    int64_t  mtim_nsec;
+    int64_t  ctim_sec;
+    int64_t  ctim_nsec;
+    uint8_t  hdr_sha256[32];
+    uint8_t  payload_sha256[32];
+    uint8_t  stamp_sha256[32];
+} vl_verify_stamp_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(vl_verify_stamp_t, stamp_sha256) == 128u,
+               "vl_verify_stamp_t stamp_sha256 offset must be 128");
+_Static_assert(sizeof(vl_verify_stamp_t) == 160u,
+               "vl_verify_stamp_t must be 160 bytes with zero padding holes");
+#endif
+
+static _Atomic uint32_t g_vl_vstamp_seq = 0u;
+
+static void vl_sha256_bytes(const void *data, size_t len, uint8_t out[32]) {
+    vl_sha256_ctx_t ctx;
+    vl_sha256_init(&ctx);
+    if (data && len > 0u) {
+        vl_sha256_update(&ctx, (const uint8_t *)data, len);
+    }
+    vl_sha256_final(&ctx, out);
+}
+
+static bool vl_vcache_path_is_forbidden_tmp(const char *path) {
+    if (!path || !path[0]) return true;
+    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+        const size_t n = strlen(k_bad[i]);
+        if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
+            return true;
+        }
+    }
+    if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
+    const size_t plen = strlen(path);
+    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;
+    if (plen >= 3u && strncmp(path, "../", 3u) == 0) return true;
+    return false;
+}
+
+static bool vl_vcache_verify_private_dir(const char *dir,
+                                         bool create_if_missing,
+                                         bool need_write) {
+    if (vl_vcache_path_is_forbidden_tmp(dir)) return false;
+    if (create_if_missing) {
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
+    struct stat st;
+    if (lstat(dir, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid != getuid()) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    const int req_mode = need_write ? (R_OK | W_OK | X_OK) : (R_OK | X_OK);
+    if (access(dir, req_mode) != 0) return false;
+    return true;
+}
+
+static bool vl_vcache_resolve_dir(const char *pack_path,
+                                  char *out_dir,
+                                  size_t out_cap,
+                                  bool create_if_missing,
+                                  bool need_write) {
+    if (!out_dir || out_cap < 8u) return false;
+    out_dir[0] = '\0';
+
+    const char *env_dir = getenv("HARMONY_OCR_VERIFY_CACHE_DIR");
+    if (env_dir && env_dir[0]) {
+        if (!vl_vcache_verify_private_dir(env_dir, create_if_missing, need_write)) {
+            return false;
+        }
+        int n = snprintf(out_dir, out_cap, "%s", env_dir);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+
+    if (pack_path && pack_path[0]) {
+        const char *slash = strrchr(pack_path, '/');
+        if (slash && slash > pack_path) {
+            const size_t plen = (size_t)(slash - pack_path);
+            if (plen < 448u) {
+                char parent[448];
+                memcpy(parent, pack_path, plen);
+                parent[plen] = '\0';
+                if (vl_vcache_verify_private_dir(parent, false, false)) {
+                    char cand[512];
+                    int n = snprintf(cand, sizeof(cand), "%s/.q4vlocr_verify_cache", parent);
+                    if (n > 0 && (size_t)n < sizeof(cand) &&
+                        vl_vcache_verify_private_dir(cand, create_if_missing, need_write)) {
+                        int m = snprintf(out_dir, out_cap, "%s", cand);
+                        return (m > 0 && (size_t)m < out_cap);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool vl_vcache_stamp_path(const char *cache_dir,
+                                 const char *pack_path,
+                                 char *out_path,
+                                 size_t out_cap) {
+    if (!cache_dir || !pack_path || !out_path || out_cap < 64u) return false;
+    uint8_t digest[32];
+    vl_sha256_bytes(pack_path, strlen(pack_path), digest);
+    char hex[33];
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 16u; i++) {
+        hex[i * 2u + 0u] = k_hex[(digest[i] >> 4u) & 0x0Fu];
+        hex[i * 2u + 1u] = k_hex[digest[i] & 0x0Fu];
+    }
+    hex[32] = '\0';
+    int n = snprintf(out_path, out_cap, "%s/v%u_%s.stamp",
+                     cache_dir, (unsigned int)Q4_VLOCR_VSTAMP_VERSION, hex);
+    return (n > 0 && (size_t)n < out_cap);
+}
+
+static void vl_vcache_build_stamp(const struct stat *st,
+                                  const q4_vlocr_header_t *hdr,
+                                  vl_verify_stamp_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->magic     = Q4_VLOCR_VSTAMP_MAGIC;
+    out->version   = Q4_VLOCR_VSTAMP_VERSION;
+    out->st_dev    = (uint64_t)st->st_dev;
+    out->st_ino    = (uint64_t)st->st_ino;
+    out->st_size   = (uint64_t)st->st_size;
+    out->mtim_sec  = (int64_t)st->st_mtim.tv_sec;
+    out->mtim_nsec = (int64_t)st->st_mtim.tv_nsec;
+    out->ctim_sec  = (int64_t)st->st_ctim.tv_sec;
+    out->ctim_nsec = (int64_t)st->st_ctim.tv_nsec;
+    vl_sha256_bytes(hdr, sizeof(*hdr), out->hdr_sha256);
+    memcpy(out->payload_sha256, hdr->payload_sha256, 32u);
+    vl_sha256_bytes(out, offsetof(vl_verify_stamp_t, stamp_sha256), out->stamp_sha256);
+}
+
+static bool vl_vcache_check_stamp(const char *cache_dir,
+                                  const char *pack_path,
+                                  const vl_verify_stamp_t *want) {
+    if (!cache_dir || !pack_path || !want) return false;
+    if (!vl_vcache_verify_private_dir(cache_dir, false, false)) return false;
+
+    char spath[640];
+    if (!vl_vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    int sfd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (sfd < 0) return false;
+
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 ||
+        !S_ISREG(sst.st_mode) ||
+        sst.st_uid != getuid() ||
+        (sst.st_mode & 0777) != 0600 ||
+        sst.st_size != (off_t)sizeof(vl_verify_stamp_t)) {
+        close(sfd);
+        return false;
+    }
+
+    vl_verify_stamp_t got;
+    const int rc = vl_pread_exact(sfd, &got, sizeof(got), 0ULL);
+    close(sfd);
+    if (rc != Q4_VLOCR_OK) return false;
+
+    if (got.magic != Q4_VLOCR_VSTAMP_MAGIC || got.version != Q4_VLOCR_VSTAMP_VERSION) {
+        return false;
+    }
+
+    uint8_t expect_self[32];
+    vl_sha256_bytes(&got, offsetof(vl_verify_stamp_t, stamp_sha256), expect_self);
+    if (!vl_ct_memeq(got.stamp_sha256, expect_self, 32u) ||
+        !vl_ct_memeq(got.hdr_sha256, want->hdr_sha256, 32u) ||
+        !vl_ct_memeq(got.payload_sha256, want->payload_sha256, 32u)) {
+        return false;
+    }
+
+    return (got.st_dev    == want->st_dev &&
+            got.st_ino    == want->st_ino &&
+            got.st_size   == want->st_size &&
+            got.mtim_sec  == want->mtim_sec &&
+            got.mtim_nsec == want->mtim_nsec &&
+            got.ctim_sec  == want->ctim_sec &&
+            got.ctim_nsec == want->ctim_nsec);
+}
+
+static bool vl_vcache_record_stamp(const char *cache_dir,
+                                   const char *pack_path,
+                                   const vl_verify_stamp_t *stamp) {
+    if (!cache_dir || !pack_path || !stamp) return false;
+    if (!vl_vcache_verify_private_dir(cache_dir, true, true)) return false;
+
+    char spath[640];
+    if (!vl_vcache_stamp_path(cache_dir, pack_path, spath, sizeof(spath))) return false;
+
+    const uint32_t seq = atomic_fetch_add_explicit(&g_vl_vstamp_seq, 1u, memory_order_relaxed);
+    char tpath[704];
+    int n = snprintf(tpath, sizeof(tpath), "%s.tmp.%ld.%u",
+                     spath, (long)getpid(), (unsigned int)seq);
+    if (n <= 0 || (size_t)n >= sizeof(tpath)) return false;
+
+    int sfd = open(tpath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (sfd < 0) return false;
+
+    bool ok = (fchmod(sfd, 0600) == 0);
+    const uint8_t *p = (const uint8_t *)stamp;
+    size_t written = 0u;
+    while (ok && written < sizeof(*stamp)) {
+        ssize_t w = write(sfd, p + written, sizeof(*stamp) - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        written += (size_t)w;
+    }
+    if (ok && fsync(sfd) != 0) ok = false;
+    if (close(sfd) != 0) ok = false;
+    if (!ok || rename(tpath, spath) != 0) {
+        (void)unlink(tpath);
+        return false;
+    }
+    return true;
 }
 
 /* Page-aligned mmap helper safe on BOTH 4KB and Android 16KB page kernels */
@@ -2638,6 +2888,7 @@ struct q4_vlocr_engine {
     uint8_t                mrope_axis[512];
 
     /* Telemetry */
+    bool                   sha256_stamp_hit;
     q4_vlocr_stats_t       stats;
 };
 
@@ -2986,33 +3237,63 @@ int q4_vlocr_open(const char *q4vo_path,
         eng->tok_blob_len = blob_len;
     }
 
-    /* 6. Streaming FIPS 180-4 SHA-256 verification (fail-closed; 0 B ViT mmap retained!) */
+    /* 6. Streaming FIPS 180-4 SHA-256 verification (fail-closed; 0 B ViT mmap retained!)
+     *    v4.1 [P0-4]: Check fail-closed verified-pack stamp cache first; on ANY miss,
+     *    1-byte tamper, size/mtime/ctime/inode change, or read-only/tmp dir, run full SHA-256. */
     if (eng->opts.verify_sha256) {
         if ((eng->hdr.flags & Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256) == 0u) {
             q4_vlocr_close(eng);
             return Q4_VLOCR_ERR_INTEGRITY;
         }
-        const size_t chunk_sz = 256u * 1024u;
-        uint8_t *io_buf = (uint8_t *)malloc(chunk_sz);
-        if (!io_buf) { q4_vlocr_close(eng); return Q4_VLOCR_ERR_OOM; }
-        vl_sha256_ctx_t sctx;
-        vl_sha256_init(&sctx);
-        uint64_t off = eng->hdr.vit_data_off;
-        while (off < file_size) {
-            const uint64_t rem = file_size - off;
-            const size_t take = (rem < (uint64_t)chunk_sz) ? (size_t)rem : chunk_sz;
-            rc = vl_pread_exact(fd, io_buf, take, off);
-            if (rc != Q4_VLOCR_OK) { free(io_buf); q4_vlocr_close(eng); return rc; }
-            vl_sha256_update(&sctx, io_buf, take);
-            off += (uint64_t)take;
+        vl_verify_stamp_t want_stamp;
+        vl_vcache_build_stamp(&st, &eng->hdr, &want_stamp);
+
+        char vcache_dir[512];
+        bool stamp_hit = false;
+        if (vl_vcache_resolve_dir(q4vo_path, vcache_dir, sizeof(vcache_dir), false, false)) {
+            stamp_hit = vl_vcache_check_stamp(vcache_dir, q4vo_path, &want_stamp);
         }
-        free(io_buf);
-        uint8_t digest[32];
-        vl_sha256_final(&sctx, digest);
-        if (!vl_ct_memeq(digest, eng->hdr.payload_sha256, 32u)) {
-            q4_vlocr_close(eng);
-            return Q4_VLOCR_ERR_INTEGRITY;
+
+        if (!stamp_hit) {
+            const size_t chunk_sz = 256u * 1024u;
+            uint8_t *io_buf = (uint8_t *)malloc(chunk_sz);
+            if (!io_buf) { q4_vlocr_close(eng); return Q4_VLOCR_ERR_OOM; }
+            vl_sha256_ctx_t sctx;
+            vl_sha256_init(&sctx);
+            uint64_t off = eng->hdr.vit_data_off;
+            while (off < file_size) {
+                const uint64_t rem = file_size - off;
+                const size_t take = (rem < (uint64_t)chunk_sz) ? (size_t)rem : chunk_sz;
+                rc = vl_pread_exact(fd, io_buf, take, off);
+                if (rc != Q4_VLOCR_OK) { free(io_buf); q4_vlocr_close(eng); return rc; }
+                vl_sha256_update(&sctx, io_buf, take);
+                off += (uint64_t)take;
+            }
+            free(io_buf);
+            uint8_t digest[32];
+            vl_sha256_final(&sctx, digest);
+            if (!vl_ct_memeq(digest, eng->hdr.payload_sha256, 32u)) {
+                q4_vlocr_close(eng);
+                return Q4_VLOCR_ERR_INTEGRITY;
+            }
+            /* Guard against concurrent file mutation during SHA-256 before writing stamp;
+             * read-only directories degrade gracefully to full SHA-256 without error. */
+            struct stat st_after;
+            if (fstat(fd, &st_after) == 0 &&
+                st_after.st_dev == st.st_dev &&
+                st_after.st_ino == st.st_ino &&
+                st_after.st_size == st.st_size &&
+                st_after.st_mtim.tv_sec == st.st_mtim.tv_sec &&
+                st_after.st_mtim.tv_nsec == st.st_mtim.tv_nsec &&
+                st_after.st_ctim.tv_sec == st.st_ctim.tv_sec &&
+                st_after.st_ctim.tv_nsec == st.st_ctim.tv_nsec) {
+                char rec_dir[512];
+                if (vl_vcache_resolve_dir(q4vo_path, rec_dir, sizeof(rec_dir), true, true)) {
+                    (void)vl_vcache_record_stamp(rec_dir, q4vo_path, &want_stamp);
+                }
+            }
         }
+        eng->sha256_stamp_hit      = stamp_hit;
         eng->stats.sha256_verified = true;
     }
 
@@ -9359,7 +9640,8 @@ char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt) {
         "\"mushaf_strip_tiling\":true,\"mushaf_anchored_stitcher\":true,"
         "\"mushaf_deskew_illum_crop\":true,\"auto_tile_aspect_ratio\":1.35,"
         "\"uthmani_nfc_preserve\":true,\"searchable_pdf_export\":true,"
-        "\"verify_sha256\":true,\"verify_tensor_crc32\":true,\"cpu_backend\":");
+        "\"verify_sha256\":true,\"verify_stamp_cache\":true,"
+        "\"verify_tensor_crc32\":true,\"cpu_backend\":");
     ok = ok && vl_sb_append_json_str(&sb, cpu_be ? cpu_be : "cpu_scalar");
 
     if (eng_opt) {
@@ -9376,7 +9658,8 @@ char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt) {
                  "\"vocab_size\":%u,\"pruned_vocab_size\":%u,\"max_context_len\":%u,"
                  "\"img_min_pixels\":%u,\"img_max_pixels\":%u,"
                  "\"vit_mapped_bytes\":%llu,\"llm_mapped_bytes\":%llu,"
-                 "\"state_alloc_bytes\":%llu,\"sha256_verified\":%s,\"rss_bytes\":%llu}",
+                 "\"state_alloc_bytes\":%llu,\"sha256_verified\":%s,"
+                 "\"sha256_stamp_hit\":%s,\"load_ms\":%.3f,\"rss_bytes\":%llu}",
                  (unsigned int)eng_opt->hdr.llm_num_layers,
                  (unsigned int)eng_opt->stats.gdn_layers,
                  (unsigned int)eng_opt->stats.gqa_layers,
@@ -9390,6 +9673,8 @@ char *q4_vlocr_format_capabilities_json(const q4_vlocr_engine_t *eng_opt) {
                  (unsigned long long)eng_opt->stats.llm_mapped_bytes,
                  (unsigned long long)eng_opt->stats.state_alloc_bytes,
                  eng_opt->stats.sha256_verified ? "true" : "false",
+                 eng_opt->sha256_stamp_hit ? "true" : "false",
+                 eng_opt->stats.load_ms,
                  (unsigned long long)rss_bytes);
         ok = ok && vl_sb_append_str(&sb, num);
     } else {
