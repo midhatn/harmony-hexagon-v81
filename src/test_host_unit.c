@@ -36995,6 +36995,30 @@ static size_t v41_hu_tok_decode(void *user, int32_t token_id, char *out_buf, siz
     return n;
 }
 
+static int v41_hu_p1_encode(void *user, const char *utf8, size_t len,
+                            int32_t *out_tokens, uint32_t max_tokens) {
+    const int32_t *toks = (const int32_t *)user;
+    if (!toks || !utf8 || len == 0u || !out_tokens || max_tokens == 0u) return 0;
+    if (utf8[0] == '{') { out_tokens[0] = toks[0]; return 1; }
+    if (utf8[0] == 'A') { out_tokens[0] = toks[1]; return 1; }
+    if (utf8[0] == 'B') { out_tokens[0] = toks[2]; return 1; }
+    if (utf8[0] == 'C') { out_tokens[0] = toks[3]; return 1; }
+    return 0;
+}
+
+static size_t v41_hu_p1_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
+    const int32_t *toks = (const int32_t *)user;
+    if (!toks || !out_buf || out_cap == 0u) return 0u;
+    if (token_id == toks[4]) {
+        static const char k_hdr[] = "{\"name\": \"t";
+        size_t n = sizeof(k_hdr) - 1u;
+        if (n > out_cap) n = out_cap;
+        memcpy(out_buf, k_hdr, n);
+        return n;
+    }
+    return 0u;
+}
+
 static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
     printf("[test] v4.1 8 GB EG-B4/D0.5 T1 staging, live q4_spec_turbo + SAM-skip-DF2 & all-path PLE prefetch\n");
 
@@ -37123,6 +37147,138 @@ static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
                       "v4.1 Fix 2 live spec_decode invokes v8_orch q4_spec_turbo PLD+ ring");
                 q4_engine_set_v8_orchestrator(eng, NULL);
                 q4_v8_orchestrator_destroy(orch);
+            }
+
+            /* P1-1: Non-Astra (!astra_cap_ok / --no-astra-tree / --draft-tree-mode spine) 3-way Grammar tree
+             * falls back cleanly to linear spine (0 Q4_FINISH_ERROR) while astra_cap_ok verifies 3-way Astra */
+            {
+                const int32_t p3[8] = { 301, 302, 303, 304, 305, 306, 307, 308 };
+                int32_t ref3[8], o_leg[8], o_ast[8];
+                uint32_t nr3 = 0u, nl3 = 0u, na3 = 0u;
+                q4_gen_params_t gp_r3 = gp_off;
+                gp_r3.max_tokens = 6;
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, p3, 8u, &gp_r3, NULL, NULL, ref3, &nr3, NULL) == Q4_FINISH_LENGTH &&
+                      nr3 == 6u,
+                      "v4.1 P1-1 baseline");
+
+                int32_t g3_toks[5];
+                g3_toks[0] = (ref3[1] == 500) ? 501 : 500;
+                g3_toks[1] = (ref3[2] == 510) ? 511 : 510;
+                g3_toks[2] = (ref3[2] == 520) ? 521 : 520;
+                g3_toks[3] = ref3[2];
+                g3_toks[4] = ref3[1];
+
+                q4_spec_turbo_cfg_t tcfg3;
+                q4_spec_turbo_cfg_default(&tcfg3);
+                tcfg3.enable_radix            = false;
+                tcfg3.enable_pld              = false;
+                tcfg3.enable_grammar          = true;
+                tcfg3.grammar.mode            = Q4_SPEC_TURBO_GRAM_JSON_TOOL;
+                tcfg3.grammar.load_harmony_34 = false;
+                tcfg3.grammar.tok_tool_open   = ref3[0];
+                tcfg3.grammar.tok_tool_close  = 999999;
+                tcfg3.grammar.encode_fn       = v41_hu_p1_encode;
+                tcfg3.grammar.decode_fn       = v41_hu_p1_decode;
+                tcfg3.grammar.tok_user        = g3_toks;
+                q4_spec_turbo_t *st3 = q4_spec_turbo_create(&tcfg3);
+                CHECK(st3 != NULL, "v4.1 P1-1 created 3-way Grammar spec_turbo");
+                if (st3) {
+                    q4_spec_turbo_grammar_t *g3 = q4_spec_turbo_get_grammar(st3);
+                    const q4_spec_turbo_param_spec_t pspec = { "x", Q4_SPEC_TURBO_PTYPE_STRING, true };
+                    const q4_spec_turbo_schema_desc_t sd_a = { "tA", &pspec, 1u };
+                    const q4_spec_turbo_schema_desc_t sd_b = { "tB", &pspec, 1u };
+                    const q4_spec_turbo_schema_desc_t sd_c = { "tC", &pspec, 1u };
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_a);
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_b);
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_c);
+                    q4_engine_set_spec_turbo(eng, st3);
+
+                    q4_gen_params_t gp_t3 = gp_df2;
+                    gp_t3.max_tokens = 6;
+                    gp_t3.draft_n    = 7;
+                    gp_t3.draft_tree = true;
+
+                    q4_engine_set_mock_tree_verify(eng, true, false);
+                    q4_engine_set_mock_astra_tree(eng, false);
+                    q4_turn_timings_t tm_leg, tm_ast;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_leg, &nl3, &tm_leg) == Q4_FINISH_LENGTH &&
+                          nl3 == 6u && memcmp(ref3, o_leg, 6u * sizeof(int32_t)) == 0 &&
+                          tm_leg.tree_fork_hits == 0ULL && tm_leg.sam_df2_skips > 0ULL,
+                          "v4.1 P1-1 legacy tree_verify=1 astra=0 falls back cleanly to linear spine (0 error)");
+
+                    q4_engine_set_mock_astra_tree(eng, true);
+                    gp_t3.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_ast, &na3, &tm_ast) == Q4_FINISH_LENGTH &&
+                          na3 == 6u && memcmp(ref3, o_ast, 6u * sizeof(int32_t)) == 0 &&
+                          tm_ast.tree_cycles > 0ULL && tm_ast.tree_fork_hits >= 1ULL,
+                          "v4.1 P1-1 astra_cap_ok=true verifies 3-way Q4_TREE_KIND_ASTRA tree and rescues fork");
+
+                    q4_engine_set_spec_turbo(eng, NULL);
+                    q4_engine_set_mock_astra_tree(eng, false);
+                    q4_engine_set_mock_tree_verify(eng, false, false);
+                    q4_spec_turbo_destroy(st3);
+                }
+            }
+
+            /* P1-2: ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2 */
+            {
+                const int32_t cdp[8] = { 411, 412, 413, 414, 415, 416, 417, 418 };
+                int32_t cdb[48], cdo[48];
+                uint32_t ncdb = 0u, ncdo = 0u;
+                q4_gen_params_t gp_cdb = gp_off;
+                gp_cdb.max_tokens = 48;
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, cdp, 8u, &gp_cdb, NULL, NULL, cdb, &ncdb, NULL) == Q4_FINISH_LENGTH &&
+                      ncdb == 48u,
+                      "v4.1 P1-2 cooldown baseline");
+                int32_t seq[56];
+                memcpy(seq, cdp, 8u * sizeof(int32_t));
+                memcpy(seq + 8, cdb, 48u * sizeof(int32_t));
+
+                q4_spec_turbo_cfg_t cdcfg;
+                q4_spec_turbo_cfg_default(&cdcfg);
+                cdcfg.enable_radix         = false;
+                cdcfg.enable_grammar       = false;
+                cdcfg.pld.ring_cap         = 8192u;
+                cdcfg.pld.enable_rest_tree = false;
+                cdcfg.pld.respect_doc_id   = true;
+                q4_spec_turbo_t *stcd = q4_spec_turbo_create(&cdcfg);
+                CHECK(stcd != NULL, "v4.1 P1-2 created cooldown spec_turbo");
+                if (stcd) {
+                    int32_t bad0[7] = { 91001, seq[4], seq[5], seq[6], seq[7], seq[8], (seq[9]  == 990) ? 991 : 990 };
+                    int32_t bad1[7] = { 91002, seq[5], seq[6], seq[7], seq[8], seq[9], (seq[10] == 992) ? 993 : 992 };
+                    (void)q4_spec_turbo_ingest_context(stcd, bad0, 7u, Q4_SPEC_TURBO_SRC_RAG, 1u);
+                    (void)q4_spec_turbo_ingest_context(stcd, bad1, 7u, Q4_SPEC_TURBO_SRC_RAG, 2u);
+                    for (uint32_t k = 36u; k <= 52u; k++) {
+                        int32_t probe[8] = {
+                            (int32_t)(92000u + k),
+                            seq[k - 4u], seq[k - 3u], seq[k - 2u], seq[k - 1u], seq[k],
+                            seq[k + 1u], seq[k + 2u]
+                        };
+                        (void)q4_spec_turbo_ingest_context(stcd, probe, 8u, Q4_SPEC_TURBO_SRC_RAG, 100u + k);
+                    }
+                    q4_engine_set_mock_fused_spec(eng, true);
+                    q4_engine_set_spec_turbo(eng, stcd);
+                    q4_gen_params_t gp_cd = gp_df2;
+                    gp_cd.draft_n               = 1;
+                    gp_cd.max_tokens            = 48;
+                    gp_cd.ngram_first           = false;
+                    gp_cd.sam_skip_df2_explicit = false;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, cdp, 8u, &gp_cd, NULL, NULL, cdo, &ncdo, NULL) == Q4_FINISH_LENGTH &&
+                          ncdo == 48u && memcmp(cdb, cdo, 48u * sizeof(int32_t)) == 0,
+                          "v4.1 P1-2 default eff_sam_skip_df2 cooldown parity");
+                    uint64_t f_cd = 0ULL, z_cd = 0ULL, fb_cd = 0ULL;
+                    q4_engine_get_spec_fused_stats(eng, &f_cd, &z_cd, &fb_cd);
+                    CHECK(z_cd >= 5ULL && fb_cd == 0ULL,
+                          "v4.1 P1-2 ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2");
+                    q4_engine_set_spec_turbo(eng, NULL);
+                    q4_engine_set_mock_fused_spec(eng, false);
+                    q4_spec_turbo_destroy(stcd);
+                }
             }
             q4_engine_close(eng);
         }

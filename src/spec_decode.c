@@ -4204,6 +4204,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 || cur_mode == Q4_SPEC_DMTP)) {
             /* v4.1: Stage-1/2 zero-FLOP q4_spec_turbo cascade (Grammar/Tool-Call -> Multi-Source PLD+)
              * ahead of SAM & DFlash2 (100% lossless target verification; falls through cleanly on miss!) */
+            uint32_t min_pld_ml = 4u;
+            if (ngram_cooldown > 0u) {
+                ngram_cooldown--;
+                min_pld_ml = 8u; /* #281: expire 12-step cooldown once per step under eff_sam_skip_df2 */
+            }
             uint32_t ng_cap = (dn < sam_cap) ? dn : sam_cap;
             uint32_t reb_w  = q4_sam_rebound_width(&sam_rebound);
             if (reb_w < ng_cap) ng_cap = reb_w;
@@ -4236,7 +4241,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (st_rc == Q4_SPEC_TURBO_OK && st_draft.n_draft > 0u) {
                     const bool is_gram = (st_draft.stage == Q4_SPEC_TURBO_CASCADE_GRAMMAR ||
                                           st_draft.stage == Q4_SPEC_TURBO_CASCADE_HYBRID);
-                    const uint32_t min_pld_ml = (ngram_cooldown > 0u) ? 8u : 4u;
                     bool admit = is_gram;
                     if (!admit && st_draft.stage == Q4_SPEC_TURBO_CASCADE_PLD &&
                         st_draft.pld_match_len >= min_pld_ml) {
@@ -4264,7 +4268,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                              st_tree.tokens, st_tree.parent_idx,
                                                              st_tree.depth, Q4_TREE_MAX_NODES, &tk) == Q4_SPEC_TURBO_OK &&
                                 tk >= 2u) {
-                                st_tree.k_nodes = tk;
+                                st_tree.k_nodes     = tk;
+                                st_tree.tree_kind   = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
                                 st_tree.slot_idx[0] = 0xFFu;
                                 uint32_t n_forks = 0u;
                                 for (uint32_t ti = 1u; ti < tk; ti++) {
@@ -4283,12 +4288,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                                  gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
                                                                  (void *)tok, &st_tree) == 0 &&
                                     st_tree.k_nodes >= 2u) {
-                                    step_tree        = st_tree;
-                                    used_tree_verify = true;
-                                    had_fork_opp     = (st_tree.n_forks > 0u);
-                                    actual_dn        = st_tree.k_nodes - 1u;
-                                    for (uint32_t d = 0u; d < actual_dn; d++) {
-                                        drafts[d] = st_tree.tokens[1u + d];
+                                    st_tree.tree_kind = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                                    const bool st_tree_ok = astra_cap_ok
+                                                          ? q4_tree_validate_general(&st_tree)
+                                                          : q4_tree_validate(&st_tree);
+                                    if (st_tree_ok) {
+                                        step_tree        = st_tree;
+                                        used_tree_verify = true;
+                                        had_fork_opp     = (st_tree.n_forks > 0u);
+                                        actual_dn        = st_tree.k_nodes - 1u;
+                                        for (uint32_t d = 0u; d < actual_dn; d++) {
+                                            drafts[d] = st_tree.tokens[1u + d];
+                                        }
                                     }
                                 }
                             }

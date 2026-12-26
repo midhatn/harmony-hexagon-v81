@@ -406,6 +406,30 @@ static size_t v41_tok_decode_cb(void *user, int32_t token_id, char *out_buf, siz
     return n;
 }
 
+static int v41_p1_3way_encode(void *user, const char *utf8, size_t len,
+                              int32_t *out_tokens, uint32_t max_tokens) {
+    const int32_t *toks = (const int32_t *)user; /* [0]=open_miss, [1]=alt_a, [2]=alt_b, [3]=true_sib3 */
+    if (!toks || !utf8 || len == 0u || !out_tokens || max_tokens == 0u) return 0;
+    if (utf8[0] == '{') { out_tokens[0] = toks[0]; return 1; }
+    if (utf8[0] == 'A') { out_tokens[0] = toks[1]; return 1; }
+    if (utf8[0] == 'B') { out_tokens[0] = toks[2]; return 1; }
+    if (utf8[0] == 'C') { out_tokens[0] = toks[3]; return 1; }
+    return 0;
+}
+
+static size_t v41_p1_3way_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
+    const int32_t *toks = (const int32_t *)user; /* [4]=ref3[1] -> feeds '{"name": "t' */
+    if (!toks || !out_buf || out_cap == 0u) return 0u;
+    if (token_id == toks[4]) {
+        static const char k_hdr[] = "{\"name\": \"t";
+        size_t n = sizeof(k_hdr) - 1u;
+        if (n > out_cap) n = out_cap;
+        memcpy(out_buf, k_hdr, n);
+        return n;
+    }
+    return 0u;
+}
+
 /* =========================================================================
  * Test 2: Wire Live q4_spec_turbo Zero-FLOP Cascade + SAM-Skip-DFlash2
  * ========================================================================= */
@@ -629,6 +653,248 @@ static void test_fix2_spec_turbo_cascade_and_sam_skip_df2(void) {
               "standalone q4_spec_turbo_t records zero-FLOP PLD hits & drafted tokens");
         q4_engine_set_spec_turbo(eng, NULL);
         q4_spec_turbo_destroy(st_direct);
+    }
+
+    /* 2d-2. [P1-1] Non-Astra (!astra_cap_ok / --no-astra-tree / --draft-tree-mode spine)
+     * 3-way sibling & non-LIFO Spec-Turbo trees fall back cleanly to linear spine (0 Q4_FINISH_ERROR!) */
+    {
+        /* Direct topology check: 3-way sibling & non-LIFO pass general validate, fail strict spine validate */
+        q4_spec_turbo_draft_t d3;
+        memset(&d3, 0, sizeof(d3));
+        d3.stage      = Q4_SPEC_TURBO_CASCADE_PLD;
+        d3.is_tree    = true;
+        d3.n_draft    = 3u;
+        d3.n_branches = 3u;
+        d3.tokens[0] = 101; d3.parent[0] = -1; d3.depth[0] = 1u;
+        d3.tokens[1] = 102; d3.parent[1] = -1; d3.depth[1] = 1u;
+        d3.tokens[2] = 103; d3.parent[2] = -1; d3.depth[2] = 1u;
+        q4_spec_tree_t t3;
+        memset(&t3, 0, sizeof(t3));
+        uint32_t tk3 = 0u;
+        CHECK(q4_spec_turbo_to_astra_nodes(50, &d3, t3.tokens, t3.parent_idx, t3.depth,
+                                           Q4_TREE_MAX_NODES, &tk3) == Q4_SPEC_TURBO_OK && tk3 == 4u,
+              "[P1-1] 3-way sibling spec_turbo draft converts to 4-node tree");
+        t3.k_nodes = tk3;
+        t3.slot_idx[0] = 0xFFu;
+        t3.is_fork_child[2] = 1u; t3.is_fork_child[3] = 1u;
+        t3.n_forks = 2u;
+        CHECK(q4_tree_validate_general(&t3) && !q4_tree_validate(&t3),
+              "[P1-1] 3-way sibling tree passes Astra general validate and fails strict spine validate");
+
+        q4_spec_tree_t t_nl;
+        memset(&t_nl, 0, sizeof(t_nl));
+        t_nl.k_nodes = 5u;
+        t_nl.tokens[0] = 50;  t_nl.parent_idx[0] = 0xFFu; t_nl.depth[0] = 0u; t_nl.slot_idx[0] = 0xFFu;
+        t_nl.tokens[1] = 101; t_nl.parent_idx[1] = 0u;    t_nl.depth[1] = 1u; t_nl.slot_idx[1] = 0u;
+        t_nl.tokens[2] = 102; t_nl.parent_idx[2] = 0u;    t_nl.depth[2] = 1u; t_nl.slot_idx[2] = 0u; t_nl.is_fork_child[2] = 1u;
+        t_nl.tokens[3] = 103; t_nl.parent_idx[3] = 1u;    t_nl.depth[3] = 2u; t_nl.slot_idx[3] = 1u;
+        t_nl.tokens[4] = 104; t_nl.parent_idx[4] = 2u;    t_nl.depth[4] = 2u; t_nl.slot_idx[4] = 1u;
+        t_nl.n_forks = 1u;
+        CHECK(q4_tree_validate_general(&t_nl) && !q4_tree_validate(&t_nl),
+              "[P1-1] non-LIFO merged tree passes Astra general validate and fails strict spine validate");
+
+        /* E2E live q4_generate() with a genuine 3-way Grammar tool sibling tree (sibling #3 = ref3[2]!) */
+        const int32_t pfx3[8] = { 301, 302, 303, 304, 305, 306, 307, 308 };
+        int32_t ref3[8];
+        uint32_t n_ref3 = 0u;
+        q4_gen_params_t gp_r3 = gp_base;
+        gp_r3.max_tokens = 6;
+        q4_engine_reset_kv(eng);
+        CHECK(q4_generate(eng, pfx3, 8u, &gp_r3, NULL, NULL, ref3, &n_ref3, NULL) == Q4_FINISH_LENGTH &&
+              n_ref3 == 6u,
+              "[P1-1] captured 6-tok K=1 baseline for 3-way Grammar tree test");
+
+        int32_t g3_toks[5];
+        g3_toks[0] = (ref3[1] == 500) ? 501 : 500; /* step 0 GTOOL_OPEN wrong draft -> commits bonus ref3[1] */
+        g3_toks[1] = (ref3[2] == 510) ? 511 : 510; /* sibling #1 (primary linear spine, wrong) */
+        g3_toks[2] = (ref3[2] == 520) ? 521 : 520; /* sibling #2 (wrong) */
+        g3_toks[3] = ref3[2];                      /* sibling #3 (TRUE token, rescued ONLY by 3-way Astra tree!) */
+        g3_toks[4] = ref3[1];                      /* decoded as '{"name": "t' -> enters GTOOL_NAME w/ 3 matches */
+
+        q4_spec_turbo_cfg_t tcfg3;
+        q4_spec_turbo_cfg_default(&tcfg3);
+        tcfg3.enable_radix            = false;
+        tcfg3.enable_pld              = false;
+        tcfg3.enable_grammar          = true;
+        tcfg3.grammar.mode            = Q4_SPEC_TURBO_GRAM_JSON_TOOL;
+        tcfg3.grammar.load_harmony_34 = false;
+        tcfg3.grammar.tok_tool_open   = ref3[0];
+        tcfg3.grammar.tok_tool_close  = 999999;
+        tcfg3.grammar.encode_fn       = v41_p1_3way_encode;
+        tcfg3.grammar.decode_fn       = v41_p1_3way_decode;
+        tcfg3.grammar.tok_user        = g3_toks;
+        q4_spec_turbo_t *st3 = q4_spec_turbo_create(&tcfg3);
+        CHECK(st3 != NULL, "[P1-1] created 3-way Grammar tool spec_turbo instance");
+        if (st3) {
+            q4_spec_turbo_grammar_t *g3 = q4_spec_turbo_get_grammar(st3);
+            const q4_spec_turbo_param_spec_t pspec = { "x", Q4_SPEC_TURBO_PTYPE_STRING, true };
+            const q4_spec_turbo_schema_desc_t sd_a = { "tA", &pspec, 1u };
+            const q4_spec_turbo_schema_desc_t sd_b = { "tB", &pspec, 1u };
+            const q4_spec_turbo_schema_desc_t sd_c = { "tC", &pspec, 1u };
+            CHECK(q4_spec_turbo_grammar_register_schema(g3, &sd_a) == Q4_SPEC_TURBO_OK &&
+                  q4_spec_turbo_grammar_register_schema(g3, &sd_b) == Q4_SPEC_TURBO_OK &&
+                  q4_spec_turbo_grammar_register_schema(g3, &sd_c) == Q4_SPEC_TURBO_OK,
+                  "[P1-1] registered 3 prefix-sharing tools (tA, tB, tC)");
+
+            /* Direct check: after ref3[0] (open) + ref3[1] ('{"name": "t'), draft is a 3-way sibling tree */
+            q4_spec_turbo_grammar_feed_token(g3, ref3[0]);
+            q4_spec_turbo_grammar_feed_token(g3, ref3[1]);
+            q4_spec_turbo_draft_t chk3;
+            CHECK(q4_spec_turbo_draft(st3, ref3[1], NULL, 0u, 0.0f, -1.0f, &chk3) == Q4_SPEC_TURBO_OK &&
+                  chk3.is_tree && chk3.n_branches == 3u && chk3.n_draft == 3u,
+                  "[P1-1] verified spec_turbo emits genuine 3-way sibling tree (n_branches=3, n_draft=3)");
+
+            q4_engine_set_spec_turbo(eng, st3);
+            q4_gen_params_t gp_t3 = gp_df2;
+            gp_t3.max_tokens = 6;
+            gp_t3.draft_n    = 7;
+            gp_t3.draft_tree = true;
+
+            /* (a) Legacy tree_verify=1, astra_tree=0 -> MUST NOT fail or emit 3-way tree; falls back to linear spine */
+            q4_engine_set_mock_tree_verify(eng, true, false);
+            q4_engine_set_mock_astra_tree(eng, false);
+            int32_t o_leg[8]; uint32_t n_leg = 0u;
+            q4_turn_timings_t tm_leg;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, pfx3, 8u, &gp_t3, NULL, NULL, o_leg, &n_leg, &tm_leg) == Q4_FINISH_LENGTH &&
+                  n_leg == 6u && memcmp(ref3, o_leg, 6u * sizeof(int32_t)) == 0 &&
+                  tm_leg.tree_fork_hits == 0ULL && tm_leg.sam_df2_skips > 0ULL,
+                  "[P1-1a] legacy tree_verify=1 astra_tree=0 falls back cleanly to linear spine (0 Q4_FINISH_ERROR, 0 illegal 3-way tree)");
+
+            /* (b) astra_tree=1 with --no-astra-tree AND --draft-tree-mode spine -> both respected cleanly */
+            q4_engine_set_mock_astra_tree(eng, true);
+            gp_t3.no_astra_tree = true;
+            int32_t o_noa[8]; uint32_t n_noa = 0u;
+            q4_turn_timings_t tm_noa;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, pfx3, 8u, &gp_t3, NULL, NULL, o_noa, &n_noa, &tm_noa) == Q4_FINISH_LENGTH &&
+                  n_noa == 6u && memcmp(ref3, o_noa, 6u * sizeof(int32_t)) == 0 &&
+                  tm_noa.tree_fork_hits == 0ULL,
+                  "[P1-1b] --no-astra-tree falls back cleanly to linear spine on 3-way spec_turbo tree");
+
+            gp_t3.no_astra_tree   = false;
+            gp_t3.draft_tree_mode = Q4_DRAFT_TREE_SPINE;
+            int32_t o_spn[8]; uint32_t n_spn = 0u;
+            q4_turn_timings_t tm_spn;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, pfx3, 8u, &gp_t3, NULL, NULL, o_spn, &n_spn, &tm_spn) == Q4_FINISH_LENGTH &&
+                  n_spn == 6u && memcmp(ref3, o_spn, 6u * sizeof(int32_t)) == 0 &&
+                  tm_spn.tree_fork_hits == 0ULL,
+                  "[P1-1c] --draft-tree-mode spine falls back cleanly to linear spine on 3-way spec_turbo tree");
+
+            /* (c) astra_tree=1 + Q4_DRAFT_TREE_ASTRA -> admits 3-way Q4_TREE_KIND_ASTRA tree and rescues sibling #3! */
+            gp_t3.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+            int32_t o_ast[8]; uint32_t n_ast = 0u;
+            q4_turn_timings_t tm_ast;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, pfx3, 8u, &gp_t3, NULL, NULL, o_ast, &n_ast, &tm_ast) == Q4_FINISH_LENGTH &&
+                  n_ast == 6u && memcmp(ref3, o_ast, 6u * sizeof(int32_t)) == 0 &&
+                  tm_ast.tree_cycles > 0ULL && tm_ast.tree_fork_hits >= 1ULL,
+                  "[P1-1d] astra_cap_ok=true verifies 3-way Q4_TREE_KIND_ASTRA tree and rescues sibling #3");
+
+            q4_engine_set_spec_turbo(eng, NULL);
+            q4_engine_set_mock_astra_tree(eng, false);
+            q4_engine_set_mock_tree_verify(eng, false, false);
+            q4_spec_turbo_destroy(st3);
+        }
+    }
+
+    /* 2d-3. [P1-2] ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2 (ngram_first=false) */
+    {
+        q4_engine_config_t cd_ecfg;
+        q4_engine_config_default(&cd_ecfg);
+        cd_ecfg.cpu_ref_mode = true;
+        q4_engine_t *cd_eng = q4_engine_open(&cd_ecfg);
+        CHECK(cd_eng != NULL, "[P1-2] opened fresh cpu-ref engine for cooldown expiration test");
+        if (cd_eng) {
+            const int32_t cd_p[8] = { 411, 412, 413, 414, 415, 416, 417, 418 };
+            int32_t cd_base[48];
+            uint32_t n_cdb = 0u;
+            q4_gen_params_t gp_cdb = gp_base;
+            gp_cdb.max_tokens = 48;
+            CHECK(q4_generate(cd_eng, cd_p, 8u, &gp_cdb, NULL, NULL, cd_base, &n_cdb, NULL) == Q4_FINISH_LENGTH &&
+                  n_cdb == 48u,
+                  "[P1-2] captured 48-tok baseline for cooldown test");
+
+            int32_t seq[56];
+            memcpy(seq, cd_p, 8u * sizeof(int32_t));
+            memcpy(seq + 8, cd_base, 48u * sizeof(int32_t));
+
+            q4_spec_turbo_cfg_t cd_scfg;
+            q4_spec_turbo_cfg_default(&cd_scfg);
+            cd_scfg.enable_radix         = false;
+            cd_scfg.enable_grammar       = false;
+            cd_scfg.pld.ring_cap         = 8192u;
+            cd_scfg.pld.enable_rest_tree = false;
+            cd_scfg.pld.respect_doc_id   = true;
+            q4_spec_turbo_t *st_cd = q4_spec_turbo_create(&cd_scfg);
+            CHECK(st_cd != NULL, "[P1-2] created cooldown PLD+ spec_turbo instance");
+            if (st_cd) {
+                /* 2 consecutive 0-accept length-5 PLD+ hits at steps 0 & 1 latch ngram_cooldown = 12u */
+                int32_t bad0[7] = { 91001, seq[4], seq[5], seq[6], seq[7], seq[8], (seq[9]  == 990) ? 991 : 990 };
+                int32_t bad1[7] = { 91002, seq[5], seq[6], seq[7], seq[8], seq[9], (seq[10] == 992) ? 993 : 992 };
+                (void)q4_spec_turbo_ingest_context(st_cd, bad0, 7u, Q4_SPEC_TURBO_SRC_RAG, 1u);
+                (void)q4_spec_turbo_ingest_context(st_cd, bad1, 7u, Q4_SPEC_TURBO_SRC_RAG, 2u);
+
+                /* Tail probes (indices 36..52): exact length-5 (< 8!) matches with 2 true continuation toks.
+                 * If ngram_cooldown stayed latched at 12u, min_ml=8u would block ALL of them forever! */
+                for (uint32_t k = 36u; k <= 52u; k++) {
+                    int32_t probe[8] = {
+                        (int32_t)(92000u + k),
+                        seq[k - 4u], seq[k - 3u], seq[k - 2u], seq[k - 1u], seq[k],
+                        seq[k + 1u], seq[k + 2u]
+                    };
+                    (void)q4_spec_turbo_ingest_context(st_cd, probe, 8u, Q4_SPEC_TURBO_SRC_RAG, 100u + k);
+                }
+
+                /* (a) Default Q4_SPEC_DFLASH2 (sam_skip_df2_explicit=false, ngram_first=false) + fused OP=19:
+                 * once 12-step cooldown expires, OP=19 peek sees min_ml=4u and skips neural draft (z_calls >= 5)! */
+                q4_engine_set_mock_fused_spec(cd_eng, true);
+                q4_engine_set_spec_turbo(cd_eng, st_cd);
+                q4_gen_params_t gp_cd = gp_df2;
+                gp_cd.spec_mode             = Q4_SPEC_DFLASH2;
+                gp_cd.draft_n               = 1; /* <=2 toks/step -> 12 steps complete well before index 36 */
+                gp_cd.max_tokens            = 48;
+                gp_cd.ngram_first           = false;
+                gp_cd.sam_skip_df2_explicit = false;
+                int32_t cd_out[48];
+                uint32_t n_cdo = 0u;
+                q4_engine_reset_kv(cd_eng);
+                CHECK(q4_generate(cd_eng, cd_p, 8u, &gp_cd, NULL, NULL, cd_out, &n_cdo, NULL) == Q4_FINISH_LENGTH &&
+                      n_cdo == 48u && memcmp(cd_base, cd_out, 48u * sizeof(int32_t)) == 0,
+                      "[P1-2a] default eff_sam_skip_df2 cooldown run preserves 0-tok-diff parity");
+                uint64_t f_cd = 0ULL, z_cd = 0ULL, fb_cd = 0ULL;
+                q4_engine_get_spec_fused_stats(cd_eng, &f_cd, &z_cd, &fb_cd);
+                CHECK(z_cd >= 5ULL && fb_cd == 0ULL,
+                      "[P1-2b] ngram_cooldown expires after 12 steps under default eff_sam_skip_df2 (OP=19 resumes length-5 skips)");
+
+                /* (b) Timing-independent DMTP + eff_sam_skip_df2: verify post-cooldown length-5 PLD+ is directly admitted */
+                q4_engine_set_mock_fused_spec(cd_eng, false);
+                q4_gen_params_t gp_dmtp = gp_cd;
+                gp_dmtp.spec_mode             = Q4_SPEC_DMTP;
+                gp_dmtp.draft_n               = 1;
+                gp_dmtp.sam_skip_df2          = true;
+                gp_dmtp.sam_skip_df2_explicit = true;
+                int32_t dmtp_ctrl[48], dmtp_cd[48];
+                uint32_t n_dc = 0u, n_dd = 0u;
+                q4_turn_timings_t tm_dc, tm_dd;
+                q4_engine_set_spec_turbo(cd_eng, NULL);
+                q4_engine_reset_kv(cd_eng);
+                CHECK(q4_generate(cd_eng, cd_p, 8u, &gp_dmtp, NULL, NULL, dmtp_ctrl, &n_dc, &tm_dc) == Q4_FINISH_LENGTH &&
+                      n_dc == 48u,
+                      "[P1-2c] captured DMTP control steps without spec_turbo");
+                q4_engine_set_spec_turbo(cd_eng, st_cd);
+                q4_engine_reset_kv(cd_eng);
+                CHECK(q4_generate(cd_eng, cd_p, 8u, &gp_dmtp, NULL, NULL, dmtp_cd, &n_dd, &tm_dd) == Q4_FINISH_LENGTH &&
+                      n_dd == 48u && memcmp(cd_base, dmtp_cd, 48u * sizeof(int32_t)) == 0 &&
+                      tm_dd.spec_accepted > tm_dc.spec_accepted,
+                      "[P1-2d] post-cooldown length-5 PLD+ drafts are re-admitted and accepted after 12-step cooldown expires");
+
+                q4_engine_set_spec_turbo(cd_eng, NULL);
+                q4_spec_turbo_destroy(st_cd);
+            }
+            q4_engine_close(cd_eng);
+        }
     }
 
     /* 2e. Live HTTP server start/destroy binds & detaches v8_orch cleanly (0 dangling ptrs) */
