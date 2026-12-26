@@ -1179,23 +1179,27 @@ struct __attribute__((aligned(128))) moe_fitq_layer_pipe_s {
 };
 
 static inline uint32_t moe_pipe_grp_nt(const moe_fitq_layer_pipe_t *p, const moe_group_t *grp) {
-    return p->csr_mode
-         ? (p->csr_off[grp->expert_id + 1u] - p->csr_off[grp->expert_id])
-         : (uint32_t)grp->n_toks;
+    if (p->csr_mode) {
+        return p->csr_off[grp->expert_id + 1u] - p->csr_off[grp->expert_id];
+    }
+    const uint32_t nt = (uint32_t)grp->n_toks;
+    return (nt <= Q4_MAX_BATCH_K) ? nt : Q4_MAX_BATCH_K;
 }
 
 static inline uint32_t moe_pipe_grp_tok(const moe_fitq_layer_pipe_t *p,
                                         const moe_group_t *grp, uint32_t idx) {
-    return p->csr_mode
-         ? (uint32_t)p->csr_tok_idx[p->csr_off[grp->expert_id] + idx]
-         : (uint32_t)grp->tok_idx[idx];
+    if (p->csr_mode) {
+        return (uint32_t)p->csr_tok_idx[p->csr_off[grp->expert_id] + idx];
+    }
+    return (idx < Q4_MAX_BATCH_K) ? (uint32_t)grp->tok_idx[idx] : 0u;
 }
 
 static inline float moe_pipe_grp_w(const moe_fitq_layer_pipe_t *p,
                                    const moe_group_t *grp, uint32_t idx) {
-    return p->csr_mode
-         ? p->csr_w[p->csr_off[grp->expert_id] + idx]
-         : grp->tok_w[idx];
+    if (p->csr_mode) {
+        return p->csr_w[p->csr_off[grp->expert_id] + idx];
+    }
+    return (idx < Q4_MAX_BATCH_K) ? grp->tok_w[idx] : 0.0f;
 }
 
 typedef struct __attribute__((aligned(128))) moe_fitq_pipe_ws_s {
@@ -2411,7 +2415,8 @@ static inline void moe_fitq_hmx_epi_down4_fused(const moe_fitq_layer_pipe_t *p,
             const float *l1_ys = l1_y4 + (size_t)s * 512u;
             const uint32_t tok = moe_pipe_grp_tok(p, grp, m0 + t);
             const float    w   = moe_pipe_grp_w(p, grp, m0 + t);
-            if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[m0 + t] < p->top_k &&
+            if (!p->csr_mode && p->y_slots && p->slot_mask &&
+                (m0 + t) < Q4_MAX_BATCH_K && grp->tok_slot[m0 + t] < p->top_k &&
                 p->top_k <= Q4_MOE_MAX_TOP_K) {
                 const uint32_t sl = grp->tok_slot[m0 + t];
                 float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)band * 512u;
@@ -3173,7 +3178,8 @@ static inline void moe_fitq_stage4_finish_band(
     }
     const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
     const float    w   = moe_pipe_grp_w(p, grp, t0 + s);
-    if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[t0 + s] < p->top_k &&
+    if (!p->csr_mode && p->y_slots && p->slot_mask &&
+        (t0 + s) < Q4_MAX_BATCH_K && grp->tok_slot[t0 + s] < p->top_k &&
         p->top_k <= Q4_MOE_MAX_TOP_K) {
         const uint32_t sl = grp->tok_slot[t0 + s];
         float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)b * 512u;

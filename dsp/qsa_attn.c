@@ -11130,8 +11130,8 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
 
         float m_fp = -FLT_MAX;
         float l_fp = 0.0f;
+        for (uint32_t d = 0u; d < 256u; d++) scratch.o_fp[d] = 0.0f;
         if (n_sidecar_toks > 0u) {
-            memset(scratch.o_fp, 0, sizeof(scratch.o_fp));
             for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
                 if (sidecar_pos[si] >= max_visible_tok) continue;
                 const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
