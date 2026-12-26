@@ -2,9 +2,12 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * q4_kv_snapshot.c - Crash-safe bounded LRU disk KV+GDN snapshot store (Q4KS)
+ *                    with Harmony v4.1 LivingCache FIPS 180-4 SHA-256 durability
  */
 #define _GNU_SOURCE
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
+#endif
 #include "q4_kv_snapshot.h"
 
 #include <dirent.h>
@@ -18,39 +21,42 @@
 #include <unistd.h>
 
 typedef struct q4_ks_hdr {
-    uint32_t magic;                 /* Q4_MAGIC_KV_SNAPSHOT ("Q4KS") */
-    uint32_t version;               /* Q4_KV_SNAPSHOT_VER (1) */
-    uint32_t header_bytes;          /* 4096 */
-    uint32_t anchor_kind;           /* q4_pc_anchor_kind_t */
-    uint32_t n_tokens;
-    uint32_t kv_format;
-    uint32_t gdn_state_dtype;
-    uint32_t seq_len;
-    uint32_t mtp_seq_len;
-    uint32_t df_ctx_len;
-    uint32_t df_epoch;
-    uint32_t has_rng;
-    int32_t  ngram_window[3];
-    uint32_t payload_crc32;         /* IEEE 802.3 CRC32 over full payload bytes */
-    uint32_t header_crc32;          /* IEEE 802.3 CRC32 over header with this field = 0 */
-    uint32_t reserved0;
-    uint64_t kv_bytes;
-    uint64_t gdn_s_bytes;
-    uint64_t gdn_conv_bytes;
-    uint64_t ple_conv_bytes;
-    uint64_t aux_bytes;
-    uint64_t payload_bytes;         /* exact sum: n_tokens*4 + kv + gdn_s + gdn_conv + ple + aux */
-    uint64_t created_ns;
-    uint64_t rng_state[4];
-    uint8_t  model_fp_sha256[32];
-    uint8_t  prompt_sha256[32];     /* SHA-256(model_fp_sha256 || tokens[0..n_tokens-1]) */
-    uint8_t  moe_top_k;
-    uint8_t  moe_k_train;
-    uint8_t  moe_norm_cal;
-    uint8_t  reserved[Q4_KV_SNAPSHOT_HDR_BYTES - 227u];
+    uint32_t       magic;                 /* Q4_MAGIC_KV_SNAPSHOT ("Q4KS") */
+    uint32_t       version;               /* Q4_KV_SNAPSHOT_VER (1) */
+    uint32_t       header_bytes;          /* 4096 */
+    uint32_t       anchor_kind;           /* q4_pc_anchor_kind_t */
+    uint32_t       n_tokens;
+    uint32_t       kv_format;
+    uint32_t       gdn_state_dtype;
+    uint32_t       seq_len;
+    uint32_t       mtp_seq_len;
+    uint32_t       df_ctx_len;
+    uint32_t       df_epoch;
+    uint32_t       has_rng;
+    int32_t        ngram_window[3];
+    uint32_t       payload_crc32;         /* IEEE 802.3 CRC32 over full payload bytes */
+    uint32_t       header_crc32;          /* IEEE 802.3 CRC32 over header with this field = 0 */
+    uint32_t       reserved0;
+    uint64_t       kv_bytes;
+    uint64_t       gdn_s_bytes;
+    uint64_t       gdn_conv_bytes;
+    uint64_t       ple_conv_bytes;
+    uint64_t       aux_bytes;
+    uint64_t       payload_bytes;         /* exact sum: n_tokens*4 + kv + gdn_s + gdn_conv + ple + aux */
+    uint64_t       created_ns;
+    uint64_t       rng_state[4];
+    uint8_t        model_fp_sha256[32];
+    uint8_t        prompt_sha256[32];     /* SHA-256(model_fp_sha256 || tokens[0..n_tokens-1]) */
+    uint8_t        moe_top_k;
+    uint8_t        moe_k_train;
+    uint8_t        moe_norm_cal;
+    uint8_t        pad_to_lc_ext[Q4_LC_EXT_HDR_OFFSET - 227u];
+    q4_lc_ext_v1_t lc_ext;                /* @256..511: FIPS 180-4 SHA-256 header+payload + v4.1 identity */
+    uint8_t        reserved_tail[Q4_KV_SNAPSHOT_HDR_BYTES - Q4_LC_EXT_HDR_OFFSET - Q4_LC_EXT_BYTES];
 } q4_ks_hdr_t;
 
 _Static_assert(sizeof(q4_ks_hdr_t) == Q4_KV_SNAPSHOT_HDR_BYTES, "q4_ks_hdr_t must be 4096 bytes");
+_Static_assert(offsetof(q4_ks_hdr_t, lc_ext) == Q4_LC_EXT_HDR_OFFSET, "q4_ks_hdr_t lc_ext offset must be 256");
 
 typedef struct kvs_entry {
     char     path[800];
@@ -62,23 +68,34 @@ typedef struct kvs_entry {
 } kvs_entry_t;
 
 struct q4_kv_snapshot_store {
-    char             dir[512];
-    uint8_t          model_fp[32];
-    uint64_t         max_disk_bytes;
-    uint64_t         total_disk_bytes;
-    kvs_entry_t     *entries;
-    uint32_t         n_entries;
-    uint32_t         cap_entries;
-    uint64_t         last_ts_ns;
-    _Atomic uint64_t tmp_seq;
-    uint64_t         stat_saves;
-    uint64_t         stat_lookups;
-    uint64_t         stat_hits;
-    uint64_t         stat_pre_think_hits;
-    uint64_t         stat_evictions;
-    uint64_t         stat_corrupt_rejected;
-    pthread_mutex_t  mu;
+    char                dir[512];
+    uint8_t             model_fp[32];
+    bool                has_identity;
+    q4_cache_identity_t identity;
+    uint64_t            max_disk_bytes;
+    uint64_t            total_disk_bytes;
+    kvs_entry_t        *entries;
+    uint32_t            n_entries;
+    uint32_t            cap_entries;
+    uint64_t            last_ts_ns;
+    _Atomic uint64_t    tmp_seq;
+    uint64_t            stat_saves;
+    uint64_t            stat_lookups;
+    uint64_t            stat_hits;
+    uint64_t            stat_pre_think_hits;
+    uint64_t            stat_evictions;
+    uint64_t            stat_corrupt_rejected;
+    pthread_mutex_t     mu;
 };
+
+static inline bool kvs_u64_fits_size(uint64_t v) {
+#if SIZE_MAX < UINT64_MAX
+    return v <= (uint64_t)SIZE_MAX;
+#else
+    (void)v;
+    return true;
+#endif
+}
 
 /* ---- Thread-safe IEEE 802.3 CRC32 table ---- */
 static uint32_t       g_kvs_crc_tab[256];
@@ -120,7 +137,10 @@ void q4_kv_snapshot_fingerprint(const uint8_t model_fp_sha256[32],
     memset(zero_fp, 0, sizeof(zero_fp));
     q4_sha256_update(&ctx, model_fp_sha256 ? model_fp_sha256 : zero_fp, 32u);
     if (tokens && n_tokens > 0u) {
-        q4_sha256_update(&ctx, tokens, (size_t)n_tokens * sizeof(int32_t));
+        const uint64_t tok_b = (uint64_t)n_tokens * (uint64_t)sizeof(int32_t);
+        if (kvs_u64_fits_size(tok_b)) {
+            q4_sha256_update(&ctx, tokens, (size_t)tok_b);
+        }
     }
     q4_sha256_final(&ctx, out_sha256);
 }
@@ -140,11 +160,11 @@ static int kvs_ensure_dir(const char *path) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 
@@ -191,7 +211,11 @@ static uint64_t kvs_next_ts_locked(q4_kv_snapshot_store_t *s) {
     return ts;
 }
 
-static bool kvs_validate_hdr(const q4_ks_hdr_t *h, uint64_t file_size, const uint8_t model_fp[32]) {
+static bool kvs_validate_hdr(const q4_ks_hdr_t *h,
+                             uint64_t file_size,
+                             const uint8_t model_fp[32],
+                             const q4_cache_identity_t *expected_identity,
+                             uint8_t out_payload_sha256[32]) {
     if (!h) return false;
     if (h->magic != Q4_MAGIC_KV_SNAPSHOT ||
         h->version != Q4_KV_SNAPSHOT_VER ||
@@ -199,10 +223,23 @@ static bool kvs_validate_hdr(const q4_ks_hdr_t *h, uint64_t file_size, const uin
         return false;
     }
     if (kvs_compute_hdr_crc(h) != h->header_crc32) return false;
-    if (memcmp(h->model_fp_sha256, model_fp, 32u) != 0) return false;
+    if (!q4_lc_verify_hdr_4096(h, offsetof(q4_ks_hdr_t, header_crc32),
+                               expected_identity, out_payload_sha256)) {
+        return false;
+    }
+    if (!q4_lc_ct_memeq(h->model_fp_sha256, model_fp, 32u)) return false;
     if (h->n_tokens == 0u || h->n_tokens > Q4_MAX_CONTEXT_TOKS) return false;
 
-    uint64_t tok_b = (uint64_t)h->n_tokens * sizeof(int32_t);
+    const uint64_t tok_b = (uint64_t)h->n_tokens * (uint64_t)sizeof(int32_t);
+    if (!kvs_u64_fits_size(tok_b) ||
+        !kvs_u64_fits_size(h->kv_bytes) ||
+        !kvs_u64_fits_size(h->gdn_s_bytes) ||
+        !kvs_u64_fits_size(h->gdn_conv_bytes) ||
+        !kvs_u64_fits_size(h->ple_conv_bytes) ||
+        !kvs_u64_fits_size(h->aux_bytes)) {
+        return false;
+    }
+
     uint64_t sum = tok_b;
     if (h->kv_bytes > UINT64_MAX - sum) return false;
     sum += h->kv_bytes;
@@ -216,6 +253,7 @@ static bool kvs_validate_hdr(const q4_ks_hdr_t *h, uint64_t file_size, const uin
     sum += h->aux_bytes;
 
     if (sum != h->payload_bytes) return false;
+    if (h->payload_bytes > UINT64_MAX - (uint64_t)sizeof(q4_ks_hdr_t)) return false;
     if (file_size != (uint64_t)sizeof(q4_ks_hdr_t) + h->payload_bytes) return false;
     return true;
 }
@@ -251,6 +289,25 @@ static void kvs_evict_locked(q4_kv_snapshot_store_t *s) {
     }
 }
 
+static void kvs_remove_entry_locked(q4_kv_snapshot_store_t *s,
+                                    uint32_t n_tokens,
+                                    const uint8_t prompt_sha256[32],
+                                    const char *path) {
+    for (uint32_t i = 0u; i < s->n_entries; i++) {
+        if (s->entries[i].n_tokens == n_tokens &&
+            memcmp(s->entries[i].prompt_sha256, prompt_sha256, 32u) == 0 &&
+            strcmp(s->entries[i].path, path) == 0) {
+            if (s->total_disk_bytes >= s->entries[i].file_bytes) {
+                s->total_disk_bytes -= s->entries[i].file_bytes;
+            } else {
+                s->total_disk_bytes = 0ULL;
+            }
+            s->entries[i] = s->entries[--s->n_entries];
+            return;
+        }
+    }
+}
+
 static int kvs_index_upsert_locked(q4_kv_snapshot_store_t *s, const kvs_entry_t *ne) {
     for (uint32_t i = 0u; i < s->n_entries; i++) {
         if (s->entries[i].n_tokens == ne->n_tokens &&
@@ -271,6 +328,9 @@ static int kvs_index_upsert_locked(q4_kv_snapshot_store_t *s, const kvs_entry_t 
     }
     if (s->n_entries >= s->cap_entries) {
         uint32_t nc = s->cap_entries ? (s->cap_entries * 2u) : 16u;
+        if (nc < s->cap_entries || !kvs_u64_fits_size((uint64_t)nc * (uint64_t)sizeof(*s->entries))) {
+            return -1;
+        }
         kvs_entry_t *arr = (kvs_entry_t *)realloc(s->entries, (size_t)nc * sizeof(*arr));
         if (!arr) return -1;
         s->entries = arr;
@@ -287,16 +347,31 @@ static bool str_ends_with(const char *s, const char *suf) {
     return ls >= lf && strcmp(s + ls - lf, suf) == 0;
 }
 
-q4_kv_snapshot_store_t *q4_kv_snapshot_open(const char *dir_path,
-                                            const uint8_t model_fp_sha256[32],
-                                            uint64_t max_disk_bytes) {
+static q4_kv_snapshot_store_t *kvs_open_common(const char *dir_path,
+                                               const uint8_t model_fp_sha256[32],
+                                               const q4_cache_identity_t *identity,
+                                               uint64_t max_disk_bytes) {
     if (!dir_path || !dir_path[0]) return NULL;
+    if (identity && !q4_cache_identity_validate(identity)) return NULL;
     if (kvs_ensure_dir(dir_path) != 0) return NULL;
 
     q4_kv_snapshot_store_t *s = (q4_kv_snapshot_store_t *)calloc(1u, sizeof(*s));
     if (!s) return NULL;
-    snprintf(s->dir, sizeof(s->dir), "%s", dir_path);
-    if (model_fp_sha256) memcpy(s->model_fp, model_fp_sha256, 32u);
+    int dn = snprintf(s->dir, sizeof(s->dir), "%s", dir_path);
+    if (dn <= 0 || (size_t)dn >= sizeof(s->dir)) {
+        free(s);
+        return NULL;
+    }
+    if (identity) {
+        s->has_identity = true;
+        s->identity     = *identity;
+        if (q4_cache_identity_derive_fp(identity, s->model_fp) != 0) {
+            free(s);
+            return NULL;
+        }
+    } else if (model_fp_sha256) {
+        memcpy(s->model_fp, model_fp_sha256, 32u);
+    }
     s->max_disk_bytes = (max_disk_bytes > 0ULL) ? max_disk_bytes : Q4_KVS_DEFAULT_MAX_BYTES;
     atomic_init(&s->tmp_seq, 0ULL);
     pthread_mutex_init(&s->mu, NULL);
@@ -306,28 +381,40 @@ q4_kv_snapshot_store_t *q4_kv_snapshot_open(const char *dir_path,
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             if (de->d_name[0] == '.') {
-                /* Clean up any orphan crash-interrupted .q4ks.tmp.* files */
+                /* Clean up any orphan crash-interrupted .q4ks.tmp.* regular files */
                 if (strstr(de->d_name, ".q4ks.tmp.") != NULL) {
                     char orphan[800];
-                    snprintf(orphan, sizeof(orphan), "%s/%s", s->dir, de->d_name);
-                    (void)unlink(orphan);
+                    int on = snprintf(orphan, sizeof(orphan), "%s/%s", s->dir, de->d_name);
+                    if (on > 0 && (size_t)on < sizeof(orphan)) {
+                        struct stat ost;
+                        if (lstat(orphan, &ost) == 0 && S_ISREG(ost.st_mode)) {
+                            (void)unlink(orphan);
+                        }
+                    }
                 }
                 continue;
             }
             if (!str_ends_with(de->d_name, ".q4ks")) continue;
 
             char full[800];
-            snprintf(full, sizeof(full), "%s/%s", s->dir, de->d_name);
+            int fn = snprintf(full, sizeof(full), "%s/%s", s->dir, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
             int fd = open(full, O_RDONLY | O_NOFOLLOW);
-            if (fd < 0) continue;
+            if (fd < 0) {
+                if (errno == ELOOP) s->stat_corrupt_rejected++;
+                continue;
+            }
             struct stat st;
-            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(q4_ks_hdr_t)) {
                 close(fd);
+                s->stat_corrupt_rejected++;
                 continue;
             }
             q4_ks_hdr_t h;
             bool ok = (kvs_read_all(fd, &h, sizeof(h)) == 0) &&
-                      kvs_validate_hdr(&h, (uint64_t)st.st_size, s->model_fp);
+                      kvs_validate_hdr(&h, (uint64_t)st.st_size, s->model_fp,
+                                       s->has_identity ? &s->identity : NULL,
+                                       NULL);
             close(fd);
             if (!ok) {
                 s->stat_corrupt_rejected++;
@@ -349,6 +436,19 @@ q4_kv_snapshot_store_t *q4_kv_snapshot_open(const char *dir_path,
     return s;
 }
 
+q4_kv_snapshot_store_t *q4_kv_snapshot_open(const char *dir_path,
+                                            const uint8_t model_fp_sha256[32],
+                                            uint64_t max_disk_bytes) {
+    return kvs_open_common(dir_path, model_fp_sha256, NULL, max_disk_bytes);
+}
+
+q4_kv_snapshot_store_t *q4_kv_snapshot_open_v41(const char *dir_path,
+                                                const q4_cache_identity_t *identity,
+                                                uint64_t max_disk_bytes) {
+    if (!identity || !q4_cache_identity_validate(identity)) return NULL;
+    return kvs_open_common(dir_path, NULL, identity, max_disk_bytes);
+}
+
 void q4_kv_snapshot_close(q4_kv_snapshot_store_t *store) {
     if (!store) return;
     pthread_mutex_destroy(&store->mu);
@@ -363,6 +463,17 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
                         const q4_prefix_state_t *state) {
     if (!store || !tokens || n_tokens == 0u || !state) return -1;
     if (q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) return 0;
+
+    if (n_tokens > Q4_MAX_CONTEXT_TOKS) return -1;
+    const uint64_t tok_bytes = (uint64_t)n_tokens * (uint64_t)sizeof(int32_t);
+    if (!kvs_u64_fits_size(tok_bytes) ||
+        !kvs_u64_fits_size(state->kv_bytes) ||
+        !kvs_u64_fits_size(state->gdn_s_bytes) ||
+        !kvs_u64_fits_size(state->gdn_conv_bytes) ||
+        !kvs_u64_fits_size(state->ple_conv_bytes) ||
+        !kvs_u64_fits_size(state->aux_bytes)) {
+        return -1;
+    }
 
     q4_ks_hdr_t h;
     memset(&h, 0, sizeof(h));
@@ -391,8 +502,6 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     memcpy(h.model_fp_sha256, store->model_fp, 32u);
     q4_kv_snapshot_fingerprint(store->model_fp, tokens, n_tokens, h.prompt_sha256);
 
-    if (n_tokens > Q4_MAX_CONTEXT_TOKS) return -1;
-    const uint64_t tok_bytes = (uint64_t)n_tokens * sizeof(int32_t);
     uint64_t payload_sum = tok_bytes;
     if (h.kv_bytes       > UINT64_MAX - payload_sum) return -1;
     payload_sum += h.kv_bytes;
@@ -422,19 +531,49 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
         return -1;
     }
 
+    /* Dual integrity: IEEE 802.3 CRC32 + FIPS 180-4 SHA-256 over full payload stream */
     uint32_t pcrc = 0u;
+    q4_sha256_ctx_t psha;
+    q4_lc_payload_hash_init(&psha, n_tokens,
+                            h.kv_bytes, h.gdn_s_bytes, h.gdn_conv_bytes,
+                            h.ple_conv_bytes, h.aux_bytes);
+
     pcrc = q4_kv_snapshot_crc32_update(pcrc, tokens, (size_t)tok_bytes);
-    if (h.kv_bytes)       pcrc = q4_kv_snapshot_crc32_update(pcrc, state->kv_data, (size_t)h.kv_bytes);
-    if (h.gdn_s_bytes)    pcrc = q4_kv_snapshot_crc32_update(pcrc, state->gdn_s_data, (size_t)h.gdn_s_bytes);
-    if (h.gdn_conv_bytes) pcrc = q4_kv_snapshot_crc32_update(pcrc, state->gdn_conv_data, (size_t)h.gdn_conv_bytes);
-    if (h.ple_conv_bytes) pcrc = q4_kv_snapshot_crc32_update(pcrc, state->ple_conv_data, (size_t)h.ple_conv_bytes);
-    if (h.aux_bytes)      pcrc = q4_kv_snapshot_crc32_update(pcrc, state->aux_data, (size_t)h.aux_bytes);
+    q4_sha256_update(&psha, tokens, (size_t)tok_bytes);
+    if (h.kv_bytes) {
+        pcrc = q4_kv_snapshot_crc32_update(pcrc, state->kv_data, (size_t)h.kv_bytes);
+        q4_sha256_update(&psha, state->kv_data, (size_t)h.kv_bytes);
+    }
+    if (h.gdn_s_bytes) {
+        pcrc = q4_kv_snapshot_crc32_update(pcrc, state->gdn_s_data, (size_t)h.gdn_s_bytes);
+        q4_sha256_update(&psha, state->gdn_s_data, (size_t)h.gdn_s_bytes);
+    }
+    if (h.gdn_conv_bytes) {
+        pcrc = q4_kv_snapshot_crc32_update(pcrc, state->gdn_conv_data, (size_t)h.gdn_conv_bytes);
+        q4_sha256_update(&psha, state->gdn_conv_data, (size_t)h.gdn_conv_bytes);
+    }
+    if (h.ple_conv_bytes) {
+        pcrc = q4_kv_snapshot_crc32_update(pcrc, state->ple_conv_data, (size_t)h.ple_conv_bytes);
+        q4_sha256_update(&psha, state->ple_conv_data, (size_t)h.ple_conv_bytes);
+    }
+    if (h.aux_bytes) {
+        pcrc = q4_kv_snapshot_crc32_update(pcrc, state->aux_data, (size_t)h.aux_bytes);
+        q4_sha256_update(&psha, state->aux_data, (size_t)h.aux_bytes);
+    }
     h.payload_crc32 = pcrc;
+
+    uint8_t payload_sha[32];
+    q4_sha256_final(&psha, payload_sha);
 
     pthread_mutex_lock(&store->mu);
     h.created_ns = kvs_next_ts_locked(store);
     pthread_mutex_unlock(&store->mu);
 
+    if (q4_lc_seal_hdr_4096(&h, offsetof(q4_ks_hdr_t, header_crc32),
+                            store->has_identity ? &store->identity : NULL,
+                            payload_sha) != 0) {
+        return -1;
+    }
     h.header_crc32 = kvs_compute_hdr_crc(&h);
 
     char hex16[17];
@@ -447,15 +586,19 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
 
     const uint64_t seq = atomic_fetch_add_explicit(&store->tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
     char final_path[800], tmp_path[800];
-    snprintf(final_path, sizeof(final_path), "%s/ks_%s_%u_%s.q4ks",
-             store->dir, hex16, n_tokens, q4_pc_anchor_kind_to_str(anchor_kind));
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.ks_%s_%u.q4ks.tmp.%d.%llu",
-             store->dir, hex16, n_tokens, (int)getpid(), (unsigned long long)seq);
+    int fn = snprintf(final_path, sizeof(final_path), "%s/ks_%s_%u_%s.q4ks",
+                      store->dir, hex16, n_tokens, q4_pc_anchor_kind_to_str(anchor_kind));
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/.ks_%s_%u.q4ks.tmp.%d.%llu",
+                      store->dir, hex16, n_tokens, (int)getpid(), (unsigned long long)seq);
+    if (fn <= 0 || (size_t)fn >= sizeof(final_path) || tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        return -1;
+    }
 
     int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
 
-    int rc = kvs_write_all(fd, &h, sizeof(h));
+    int rc = fchmod(fd, 0600);
+    if (rc == 0) rc = kvs_write_all(fd, &h, sizeof(h));
     if (rc == 0) rc = kvs_write_all(fd, tokens, (size_t)tok_bytes);
     if (rc == 0 && h.kv_bytes)       rc = kvs_write_all(fd, state->kv_data, (size_t)h.kv_bytes);
     if (rc == 0 && h.gdn_s_bytes)    rc = kvs_write_all(fd, state->gdn_s_data, (size_t)h.gdn_s_bytes);
@@ -467,6 +610,12 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     (void)q4_fadvise_dontneed(fd, 0, 0);
     if (close(fd) != 0) rc = -1;
 
+    if (rc == 0) {
+        struct stat dst_st;
+        if (lstat(final_path, &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
+            rc = -1;
+        }
+    }
     if (rc != 0 || rename(tmp_path, final_path) != 0) {
         (void)unlink(tmp_path);
         return -1;
@@ -488,8 +637,9 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     return irc;
 }
 
-static uint8_t *kvs_read_alloc(int fd, uint64_t bytes, uint32_t *io_crc) {
+static uint8_t *kvs_read_alloc(int fd, uint64_t bytes, uint32_t *io_crc, q4_sha256_ctx_t *io_sha) {
     if (bytes == 0ULL) return NULL;
+    if (!kvs_u64_fits_size(bytes)) return NULL;
     uint8_t *buf = (uint8_t *)malloc((size_t)bytes);
     if (!buf) return NULL;
     if (kvs_read_all(fd, buf, (size_t)bytes) != 0) {
@@ -497,6 +647,7 @@ static uint8_t *kvs_read_alloc(int fd, uint64_t bytes, uint32_t *io_crc) {
         return NULL;
     }
     *io_crc = q4_kv_snapshot_crc32_update(*io_crc, buf, (size_t)bytes);
+    q4_sha256_update(io_sha, buf, (size_t)bytes);
     return buf;
 }
 
@@ -506,20 +657,28 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
                                   uint32_t expected_n_tokens,
                                   const uint8_t expected_sha[32],
                                   q4_prefix_state_t *out_state,
-                                  uint8_t *out_anchor_kind) {
+                                  uint8_t *out_anchor_kind,
+                                  bool *out_missing) {
+    if (out_missing) *out_missing = false;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        if (errno == ENOENT && out_missing) *out_missing = true;
+        return -1;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(q4_ks_hdr_t)) {
         close(fd);
         return -1;
     }
 
     q4_ks_hdr_t h;
+    uint8_t want_payload_sha[32];
     if (kvs_read_all(fd, &h, sizeof(h)) != 0 ||
-        !kvs_validate_hdr(&h, (uint64_t)st.st_size, store->model_fp) ||
+        !kvs_validate_hdr(&h, (uint64_t)st.st_size, store->model_fp,
+                          store->has_identity ? &store->identity : NULL,
+                          want_payload_sha) ||
         h.n_tokens != expected_n_tokens ||
-        memcmp(h.prompt_sha256, expected_sha, 32u) != 0) {
+        !q4_lc_ct_memeq(h.prompt_sha256, expected_sha, 32u)) {
         close(fd);
         return -1;
     }
@@ -536,6 +695,12 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
         close(fd);
         return -1;
     }
+
+    q4_sha256_ctx_t psha;
+    q4_lc_payload_hash_init(&psha, h.n_tokens,
+                            h.kv_bytes, h.gdn_s_bytes, h.gdn_conv_bytes,
+                            h.ple_conv_bytes, h.aux_bytes);
+    q4_sha256_update(&psha, disk_toks, tok_bytes);
     uint32_t calc_crc = q4_kv_snapshot_crc32_update(0u, disk_toks, tok_bytes);
     free(disk_toks);
 
@@ -560,16 +725,21 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
     tmp.aux_bytes       = h.aux_bytes;
 
     bool read_ok = true;
-    if (h.kv_bytes)       { tmp.kv_data       = kvs_read_alloc(fd, h.kv_bytes, &calc_crc);       if (!tmp.kv_data) read_ok = false; }
-    if (read_ok && h.gdn_s_bytes)    { tmp.gdn_s_data    = kvs_read_alloc(fd, h.gdn_s_bytes, &calc_crc);    if (!tmp.gdn_s_data) read_ok = false; }
-    if (read_ok && h.gdn_conv_bytes) { tmp.gdn_conv_data = kvs_read_alloc(fd, h.gdn_conv_bytes, &calc_crc); if (!tmp.gdn_conv_data) read_ok = false; }
-    if (read_ok && h.ple_conv_bytes) { tmp.ple_conv_data = kvs_read_alloc(fd, h.ple_conv_bytes, &calc_crc); if (!tmp.ple_conv_data) read_ok = false; }
-    if (read_ok && h.aux_bytes)      { tmp.aux_data      = kvs_read_alloc(fd, h.aux_bytes, &calc_crc);      if (!tmp.aux_data) read_ok = false; }
+    if (h.kv_bytes)                  { tmp.kv_data       = kvs_read_alloc(fd, h.kv_bytes, &calc_crc, &psha);       if (!tmp.kv_data) read_ok = false; }
+    if (read_ok && h.gdn_s_bytes)    { tmp.gdn_s_data    = kvs_read_alloc(fd, h.gdn_s_bytes, &calc_crc, &psha);    if (!tmp.gdn_s_data) read_ok = false; }
+    if (read_ok && h.gdn_conv_bytes) { tmp.gdn_conv_data = kvs_read_alloc(fd, h.gdn_conv_bytes, &calc_crc, &psha); if (!tmp.gdn_conv_data) read_ok = false; }
+    if (read_ok && h.ple_conv_bytes) { tmp.ple_conv_data = kvs_read_alloc(fd, h.ple_conv_bytes, &calc_crc, &psha); if (!tmp.ple_conv_data) read_ok = false; }
+    if (read_ok && h.aux_bytes)      { tmp.aux_data      = kvs_read_alloc(fd, h.aux_bytes, &calc_crc, &psha);      if (!tmp.aux_data) read_ok = false; }
 
     (void)q4_fadvise_dontneed(fd, 0, 0);
     close(fd);
 
-    if (!read_ok || calc_crc != h.payload_crc32) {
+    uint8_t got_payload_sha[32];
+    q4_sha256_final(&psha, got_payload_sha);
+
+    if (!read_ok ||
+        calc_crc != h.payload_crc32 ||
+        !q4_lc_ct_memeq(got_payload_sha, want_payload_sha, 32u)) {
         q4_prefix_state_free(&tmp);
         return -1;
     }
@@ -617,8 +787,15 @@ int q4_kv_snapshot_load_exact(q4_kv_snapshot_store_t *store,
     if (!path[0]) return 0;
 
     uint8_t ak = 0u;
-    if (kvs_load_file_verified(store, path, tokens, n_tokens, want_sha, out_state, &ak) != 0) {
+    bool missing = false;
+    if (kvs_load_file_verified(store, path, tokens, n_tokens, want_sha,
+                               out_state, &ak, &missing) != 0) {
         pthread_mutex_lock(&store->mu);
+        if (missing) {
+            kvs_remove_entry_locked(store, n_tokens, want_sha, path);
+            pthread_mutex_unlock(&store->mu);
+            return 0;
+        }
         store->stat_corrupt_rejected++;
         pthread_mutex_unlock(&store->mu);
         return -1;
@@ -737,8 +914,9 @@ int q4_kv_snapshot_load_best(q4_kv_snapshot_store_t *store,
     for (uint32_t m = nm; m > 0u; m--) {
         const kvs_match_cand_t *mc = &cands[matched_idxs[m - 1u]];
         uint8_t ak = 0u;
+        bool missing = false;
         if (kvs_load_file_verified(store, mc->path, tokens, mc->n_tokens,
-                                   mc->prompt_sha256, out_state, &ak) == 0) {
+                                   mc->prompt_sha256, out_state, &ak, &missing) == 0) {
             pthread_mutex_lock(&store->mu);
             uint64_t now = kvs_next_ts_locked(store);
             for (uint32_t i = 0u; i < store->n_entries; i++) {
@@ -758,7 +936,11 @@ int q4_kv_snapshot_load_best(q4_kv_snapshot_store_t *store,
             break;
         } else {
             pthread_mutex_lock(&store->mu);
-            store->stat_corrupt_rejected++;
+            if (missing) {
+                kvs_remove_entry_locked(store, mc->n_tokens, mc->prompt_sha256, mc->path);
+            } else {
+                store->stat_corrupt_rejected++;
+            }
             pthread_mutex_unlock(&store->mu);
         }
     }
