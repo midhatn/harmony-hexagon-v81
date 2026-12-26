@@ -502,10 +502,77 @@ class TestEagle3DFlashV8(unittest.TestCase):
 
     def test_09_cli_selftest_and_train_codistill_v5_unbroken(self) -> None:
         self.assertEqual(e3v8.main(["--self-test"]), 0)
+        self.assertEqual(e3v8.main(["--self-test", "--interleave-gate-up-64"]), 0)
         # Verify train_codistill_v5 existing CLI / Config stays 100% untouched
         c5 = tc.CodistillConfig()
         self.assertEqual(tc.TAP_LAYERS_0BASED, (20, 24, 28, 32, 36))
         self.assertEqual(c5.steps, 400)
+
+    def test_10_gate_up_interleaved_64_pack_parity_and_fail_closed(self) -> None:
+        cfg = _make_mini_cfg(block_size=16)
+        net = _init_realistic_mini_net(cfg, seed=1010)
+        td = Path(tempfile.mkdtemp(prefix="test_eagle3_v8_gu64_"))
+        try:
+            q4d_std = td / "v8_std.q4d"
+            q4d_il = td / "v8_gu64.q4d"
+            man_std = e3v8.export_q4d_v8_bundle(net, q4d_std, interleave_gate_up_64=False, verify_readback=True)
+            man_il = e3v8.export_q4d_v8_bundle(net, q4d_il, interleave_gate_up_64=True, verify_readback=True)
+
+            # Default export stays 100% backward-compatible (flag cleared, separate gate & up tensors)
+            self.assertEqual(man_std["header_flags"] & e3v8.Q4_DF_FLAG_GATE_UP_INTERLEAVED_64, 0)
+            self.assertFalse(man_std["quantization"]["gate_up_interleaved_64"])
+            self.assertFalse(man_std["readback_verification"]["gate_up_interleaved_64"])
+
+            # Interleaved export sets additive header & tensor flags, omits separate up_proj, zero extra weight bytes
+            self.assertNotEqual(man_il["header_flags"] & e3v8.Q4_DF_FLAG_GATE_UP_INTERLEAVED_64, 0)
+            self.assertTrue(man_il["quantization"]["gate_up_interleaved_64"])
+            self.assertTrue(man_il["readback_verification"]["gate_up_interleaved_64"])
+            self.assertEqual(man_il["tensor_count"], man_std["tensor_count"] - cfg.num_hidden_layers)
+
+            tid_lid_pairs = [(t["tensor_id"], t["layer_id"]) for t in man_il["tensors"]]
+            self.assertEqual(len(tid_lid_pairs), len(set(tid_lid_pairs)))
+
+            std_by_name = {t["name"]: t for t in man_std["tensors"]}
+            il_by_name = {t["name"]: t for t in man_il["tensors"]}
+            raw_std = q4d_std.read_bytes()
+            raw_il = q4d_il.read_bytes()
+
+            for l_idx in range(cfg.num_hidden_layers):
+                g_key = f"layers.{l_idx}.mlp.gate_proj.weight"
+                u_key = f"layers.{l_idx}.mlp.up_proj.weight"
+                self.assertIn(g_key, il_by_name)
+                self.assertNotIn(u_key, il_by_name)
+                tg = std_by_name[g_key]
+                tu = std_by_name[u_key]
+                tf = il_by_name[g_key]
+                self.assertEqual(tf["tensor_id"], 111)
+                self.assertEqual(tf["shape"], [2 * cfg.intermediate_size, cfg.hidden_size])
+                self.assertEqual(tf["nbytes"], tg["nbytes"] + tu["nbytes"])
+                self.assertNotEqual(tf["flags"] & e3v8.Q4_TFLAG_GATE_UP_INTERLEAVED_64, 0)
+
+                # Byte-exact TILE32 block equivalence: 2 tiles (64 rows) Gate then 2 tiles (64 rows) Up!
+                tile_bytes = tg["nbytes"] // (cfg.intermediate_size // 32)
+                g_blob = raw_std[tg["offset"] : tg["offset"] + tg["nbytes"]]
+                u_blob = raw_std[tu["offset"] : tu["offset"] + tu["nbytes"]]
+                f_blob = raw_il[tf["offset"] : tf["offset"] + tf["nbytes"]]
+                blk2 = 2 * tile_bytes
+                for b in range(cfg.intermediate_size // 64):
+                    self.assertEqual(f_blob[b * 2 * blk2 : b * 2 * blk2 + blk2], g_blob[b * blk2 : (b + 1) * blk2])
+                    self.assertEqual(
+                        f_blob[b * 2 * blk2 + blk2 : (b + 1) * 2 * blk2], u_blob[b * blk2 : (b + 1) * blk2]
+                    )
+
+            # Fail-closed check: mismatched manifest flag must fail verification
+            man_il_p = Path(str(q4d_il) + ".v8_manifest.json")
+            bad_man_p = td / "bad_manifest.json"
+            bad_man = dict(man_il)
+            bad_man["quantization"] = dict(man_il["quantization"], gate_up_interleaved_64=False)
+            bad_man_p.write_text(json.dumps(bad_man), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                e3v8.verify_q4d_v8_bundle(q4d_il, bad_man_p)
+            self.assertEqual(e3v8.verify_q4d_v8_bundle(q4d_il, man_il_p)["status"], "PASS")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 
 
 if __name__ == "__main__":

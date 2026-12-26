@@ -4672,20 +4672,16 @@ q4_hvx_fitq_t4_unpack_crot_sym_v81:
     p1 = cmp.eq(r7, #0)
 }
 {
-    allocframe(#40)
+    allocframe(#24)
     r7 = mux(p1, r6, r7)        /* effective n_kt_tot */
     r5 = #16
 }
 {
-    memd(r29+#0)  = r17:16
-    memd(r29+#8)  = r19:18
+    memd(r29+#0)  = r19:18
+    memd(r29+#8)  = r21:20
 }
 {
-    memd(r29+#16) = r21:20
-    memd(r29+#24) = r23:22
-}
-{
-    memd(r29+#32) = r25:24
+    memd(r29+#16) = r23:22
     r18 = r0                    /* tiles base */
     r20 = r1                    /* wgt_crot base */
 }
@@ -4693,7 +4689,7 @@ q4_hvx_fitq_t4_unpack_crot_sym_v81:
     r21 = asl(r7, #9)           /* tile_stride = n_kt_tot * 512 B = K_in * 32 B */
     r22 = r3                    /* sum_w_512 */
     r23 = r4                    /* l2_w_512 */
-    r24 = r6                    /* n_kt_slice loop counter */
+    r15 = r6                    /* n_kt_slice loop counter */
 }
 {
     v0 = vxor(v0, v0)
@@ -4727,26 +4723,13 @@ q4_hvx_fitq_t4_unpack_crot_sym_v81:
 {
     r11 = #4
     r12 = #2
-    r17 = #4096
-}
-{
-    r16 = ##0x10000001          /* l2fetch 1 x 4096 B */
-    loop0(.Lv5a_kt_t4_sym, r24)
+    loop0(.Lv5a_kt_t4_sym, r15)
 }
     .falign
 .Lv5a_kt_t4_sym:
 {
     r13 = add(r18, #1920)       /* &coarse[15] */
     r19 = add(r18, #2048)       /* &fine[0] */
-    r24 = add(r24, #-1)
-    p1  = cmp.gtu(r24, #1)
-}
-{
-    if (p1) r15 = add(r18, #4096)
-    if (!p1) r15 = r18
-}
-{
-    l2fetch(r15, r17:16)
 }
     Q4_V5A_T4_UNPACK_PHASE_SYM 0, 0xA4B0A0D3, 0xCA260199, 0
     Q4_V5A_T4_UNPACK_PHASE_SYM 1, 0x56A38BFB, 0xE0A3BAE7, 128
@@ -4757,15 +4740,11 @@ q4_hvx_fitq_t4_unpack_crot_sym_v81:
     r20 = add(r20, #512)
 }:endloop0
 {
-    r25:24 = memd(r29+#32)
-    r23:22 = memd(r29+#24)
+    r23:22 = memd(r29+#16)
+    r21:20 = memd(r29+#8)
 }
 {
-    r21:20 = memd(r29+#16)
-    r19:18 = memd(r29+#8)
-}
-{
-    r17:16 = memd(r29+#0)
+    r19:18 = memd(r29+#0)
 }
 {
     dealloc_return
@@ -5409,7 +5388,6 @@ q4_hvx_fitq_t2_unpack_crot_s8_v81:
 }
 {
     r19 = r4                        /* l2_w base */
-    r23 = r6                        /* kt remaining */
     r2  = r6                        /* loop count */
     r6  = r4                        /* zero cursor */
 }
@@ -5430,31 +5408,24 @@ q4_hvx_fitq_t2_unpack_crot_s8_v81:
 { v2 = vsplat(r6); v3 = vsplat(r7); r9 = ##0x80808080 }
 { v4 = vsplat(r8); v16 = vsplat(r9); r10 = ##0x01010101 }
 { v17 = vsplat(r10); r8 = #8; r9 = #16; r10 = #24 }
-{ r11 = #4; r13 = #2048; r12 = ##0x08000001 }
 {
+    r11 = #4
     loop0(.Lv5b_t2_kt, r2)
 }
     .falign
 .Lv5b_t2_kt:
 {
     r14 = add(r0, #1920)            /* &words[15] tail-bite */
-    r23 = add(r23, #-1)
-    p1  = cmp.gtu(r23, #1)
-}
-{
-    v5 = vmem(r14+#0)               /* wp = words[15] */
-    if (p1) r15 = add(r0, #2048)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)               /* wc = words[0] */
     r20 = r17                       /* dst_r = dst_base */
     r21 = r18                       /* sum_w[0] */
     r22 = r19                       /* l2_w[0] */
 }
 {
-    l2fetch(r15, r13:12)
+    v5 = vmem(r14+#0)               /* wp = words[15] */
     r17 = add(r17, #512)            /* next kt offset */
+}
+{
+    v6 = vmem(r0++#1)               /* wc = words[0] */
 }
     Q4_V5B_T2_CROT_ROW v5, v6, 1
     Q4_V5B_T2_CROT_ROW v6, v5, 1
@@ -5683,7 +5654,6 @@ q4_hvx_fitq_t2p5_unpack_crot_s8_v81:
 }
 {
     r19 = r4                        /* l2_w base */
-    r23 = r6                        /* kt remaining */
     r2  = r6                        /* loop count */
     r6  = r4                        /* zero cursor */
 }
@@ -5703,32 +5673,25 @@ q4_hvx_fitq_t2p5_unpack_crot_s8_v81:
 { v0 = vsplat(r4); v1 = vsplat(r5); r8 = ##0x87878787 }
 { v2 = vsplat(r6); v3 = vsplat(r7); r9 = ##0x80808080 }
 { v4 = vsplat(r8); v16 = vsplat(r9); r10 = ##0x01010101 }
-{ v17 = vsplat(r10); r11 = #4 }
-{ r13 = #2560; r12 = ##0x0A000001 }
 {
+    v17 = vsplat(r10)
+    r11 = #4
     loop0(.Lv5b_t2p5_kt, r2)
 }
     .falign
 .Lv5b_t2p5_kt:
 {
     r14 = add(r0, #2432)            /* &words[19] tail-bite (19*128) */
-    r23 = add(r23, #-1)
-    p1  = cmp.gtu(r23, #1)
-}
-{
-    v5 = vmem(r14+#0)               /* words[19] */
-    if (p1) r15 = add(r0, #2560)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)               /* words[0] */
     r20 = r17                       /* dst_r = dst_base */
     r21 = r18                       /* sum_w[0] */
     r22 = r19                       /* l2_w[0] */
 }
 {
-    l2fetch(r15, r13:12)
+    v5 = vmem(r14+#0)               /* words[19] */
     r17 = add(r17, #512)            /* next kt offset */
+}
+{
+    v6 = vmem(r0++#1)               /* words[0] */
 }
     /* Group 0 (rows 0..3): start (v5, v6) -> exit (v6, v5) */
     Q4_V5B_SYA_CROT_ROW v5, v6, 3, 10, 22, 20, 12, 30,  2,  8, 24, 0
@@ -5799,7 +5762,6 @@ q4_hvx_fitq_t3_unpack_crot_s8_v81:
 }
 {
     r19 = r4                        /* l2_w base */
-    r23 = r6                        /* kt remaining */
     r2  = r6                        /* loop count */
     r6  = r4                        /* zero cursor */
 }
@@ -5819,32 +5781,25 @@ q4_hvx_fitq_t3_unpack_crot_s8_v81:
 { v0 = vsplat(r4); v1 = vsplat(r5); r8 = ##0x87878787 }
 { v2 = vsplat(r6); v3 = vsplat(r7); r9 = ##0x80808080 }
 { v4 = vsplat(r8); v16 = vsplat(r9); r10 = ##0x01010101 }
-{ v17 = vsplat(r10); r11 = #4 }
-{ r13 = #3072; r12 = ##0x0C000001 }
 {
+    v17 = vsplat(r10)
+    r11 = #4
     loop0(.Lv5b_t3_kt, r2)
 }
     .falign
 .Lv5b_t3_kt:
 {
     r14 = add(r0, #2944)            /* &words[23] tail-bite (23*128) */
-    r23 = add(r23, #-1)
-    p1  = cmp.gtu(r23, #1)
-}
-{
-    v5 = vmem(r14+#0)               /* words[23] */
-    if (p1) r15 = add(r0, #3072)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)               /* words[0] */
     r20 = r17                       /* dst_r = dst_base */
     r21 = r18                       /* sum_w[0] */
     r22 = r19                       /* l2_w[0] */
 }
 {
-    l2fetch(r15, r13:12)
+    v5 = vmem(r14+#0)               /* words[23] */
     r17 = add(r17, #512)            /* next kt offset */
+}
+{
+    v6 = vmem(r0++#1)               /* words[0] */
 }
     /* 8 Even/Odd pairs (rows 0..15): pair m swaps (v5,v6) <-> (v6,v5) */
     Q4_V5B_SYA_CROT_ROW v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 0

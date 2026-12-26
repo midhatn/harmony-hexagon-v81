@@ -13203,15 +13203,11 @@ q4_hvx_layernorm_f32_4row_v81:
     p0  = cmp.gtu(r4, #31)
     if (!p0.new) jumpr:nt r31
 }
-    /* Prefetch 4 rows of x into L2 while computing exact 1.0f / (float)d via sfrecipa */
+    /* Compute exact 1.0f / (float)d via sfrecipa (zero l2fetch, NG-HW-08) */
 {
     r12 = asl(r4, #2)           /* row_bytes = d * 4 */
-    r7  = ##65535
-    r9  = convert_uw2sf(r4)     /* (float)d */
-}
-{
     r8  = ##0x3F800000          /* 1.0f */
-    r7  = minu(r12, r7)         /* clamped l2fetch width/stride <= 65535 */
+    r9  = convert_uw2sf(r4)     /* (float)d */
 }
 {
     r10 = r8                    /* 1.0f */
@@ -13220,18 +13216,11 @@ q4_hvx_layernorm_f32_4row_v81:
     r15, p0 = sfrecipa(r8, r9)
 }
 {
-    r6  = asl(r7, #16)
     r8  = sffixupd(r8, r9)      /* den */
     r9  = and(r14, ##0x80000000)
-}
-{
-    r6  = or(r6, #4)            /* lo32 = (width << 16) | height(4) */
-}
-{
-    l2fetch(r1, r7:6)           /* in-bounds 4-row prefetch of x */
-}
-{
     r7  = r14                   /* num copy */
+}
+{
     r10 -= sfmpy(r8, r15):lib
 }
 { r15 += sfmpy(r10, r15):lib }

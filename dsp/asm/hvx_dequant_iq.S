@@ -13,7 +13,7 @@
 /* ---------------------------------------------------------------------------
  * uint32_t q4_hvx_stream_read_v81(const void *ptr, uint32_t n_bytes);
  *   r0 = 128B-aligned pointer, r1 = byte count (multiple of 512)
- *   Streaming read with l2fetch 4 KB ahead. Zero stack spills.
+ *   Streaming read (zero l2fetch, NG-HW-08). Zero stack spills.
  * --------------------------------------------------------------------------- */
     .p2align 5
     .globl q4_hvx_stream_read_v81
@@ -30,11 +30,6 @@ q4_hvx_stream_read_v81:
     if (!p0) r0 = #0
     v2 = #0
     v3 = #0
-}
-{
-    r3 = add(r0, #4096)
-    r4 = ##0x02000001          /* width=512 (bits 31:16), height=1 (bits 15:0) */
-    r5 = #512                  /* stride=512 */
 }
 {
     loop0(.Lstream_loop, r2)
@@ -58,10 +53,6 @@ q4_hvx_stream_read_v81:
 }
 {
     r0 = add(r0, #512)
-    l2fetch(r3, r5:4)
-}
-{
-    r3 = add(r3, #512)
     v3 = vxor(v3, v7)
 }:endloop0
 {
