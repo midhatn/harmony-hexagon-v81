@@ -1858,7 +1858,7 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->hmx_dense_low_m_explicit = false;
     cfg->gpu_pass_b        = false;              /* #916: Engine v1.2.0 Pass B NPU||Adreno CoopMat FP16 (opt-in, def OFF) */
     cfg->gpu_pass_b_frac   = Q4_GPU_PASS_B_FRAC_DEFAULT; /* #944: 34% GPU / 66% NPU balanced split */
-    cfg->prefetch_d05      = Q4_D05_OFF;         /* #965: Engine v1.3.0 D0.5 adaptive UFS prefetch (def OFF until silicon gate) */
+    cfg->prefetch_d05      = Q4_D05_AUTO;        /* v4.1: EG-B4/D0.5 zero-shot prefetch default AUTO (0% tax when full-RAM; active on T1/T2 UFS spill!) */
     cfg->gdn_state_q8_mode = Q4_GDN_Q8_AUTO;     /* #1669 EG-B8: B=1 strictly FP32; B>=4 multi-slot auto q8_0 compaction */
     cfg->gdn_state_q8_explicit = false;
     cfg->kv_grow_hot_reserve_frac = 0.35;        /* #1693 (Strata#8399): --kv-grow hot MoE Zipf retention floor (35%) */
@@ -7260,7 +7260,7 @@ typedef struct q4_slab {
     bool     dsp_va_mapped;
 } q4_slab_t;
 
-/* #401 Wave-4 §4.2: Double-buffered chunk & ViT-overlapped prompt PLE prefetch slot */
+/* #401 Wave-4 §4.2 + v4.1: Double-buffered chunk, tree-verify & ViT-overlapped prompt PLE prefetch slot */
 typedef struct q4_ple_prefill_slot {
     float    *buf;          /* [cap_tok * Q4_PLE_TOTAL_DIM], freed on clear/close (0 B decode RAM!) */
     uint32_t  cap_tok;
@@ -7269,11 +7269,14 @@ typedef struct q4_ple_prefill_slot {
     int       job_id;       /* >= 0 while async job in-flight, -1 otherwise */
     bool      valid;        /* true while slot holds active/ready PLE */
     bool      waited;       /* true once q4_engram_wait_ex has completed */
+    bool      in_use;       /* true while borrowed by an active forward_impl call */
     uint64_t  tok_hash;     /* mix64 prefix hash for 100% safety */
-    /* #811: 0-collision prefix match for K<=8 DFlash2/MTP verify prefetch (supports DSpark trimming!) */
+    /* #811 + v4.1: 0-collision prefix & tree-topology match for K<=16 speculative verify prefetch */
     bool      has_small_toks;
+    bool      is_tree;
     int32_t   small_ctx[2];                /* [t_{start_pos-2}, t_{start_pos-1}] (-1 if OOB) */
     int32_t   small_toks[Q4_MAX_VERIFY_K]; /* exact prefetched token IDs [0..n_tok-1] */
+    uint8_t   small_parent[Q4_TREE_MAX_NODES]; /* exact tree parent_idx when is_tree == true */
 } q4_ple_prefill_slot_t;
 
 static _Atomic uint64_t g_q4_engine_owner_epoch_seq = 0ULL;
@@ -7510,8 +7513,9 @@ struct q4_engine {
     uint64_t            cum_prof_steps;
     uint64_t            ple_wait_ns;     /* #150/#154: cumulative wall ns blocked in q4_engram_wait */
     uint64_t            ple_wait_calls;
-    /* #401 Wave-4 §4.2: Disjoint-bus 2T Q4E2 Engram overlap state & telemetry */
-    q4_ple_prefill_slot_t ple_slots[2];  /* double-buffered eng_buf[2] for multi-chunk prefill */
+    /* #401 Wave-4 §4.2 + v4.1: Thread-safe disjoint-bus 2T Q4E2 Engram overlap state & telemetry */
+    pthread_mutex_t       ple_pf_mu;     /* Leaf mutex guarding ple_slots/ple_prompt/ple_next_slot (TSan-clean) */
+    q4_ple_prefill_slot_t ple_slots[2];  /* double-buffered eng_buf[2] for multi-chunk & tree/spec verify */
     q4_ple_prefill_slot_t ple_prompt;    /* full-prompt slot overlapped behind 27L ViT */
     int32_t            *ple_prompt_ids;  /* exact prompt token copy for 0-collision verification */
     uint32_t            ple_next_slot;
@@ -7522,8 +7526,8 @@ struct q4_engine {
     uint64_t            ple_verify_samples;
     uint64_t            ple_verify_ovl_triggers;
     float              *ple_small_buf;     /* #811: reusable 64 KiB [K<=8, 2048] PLE buffer (0 malloc/step!) */
-    uint64_t            ple_ovl_saved_ns;/* cumulative wall ns hidden via async Q4E2 overlap */
-    uint64_t            ple_ovl_hits;
+    _Atomic uint64_t    ple_ovl_saved_ns;/* cumulative wall ns hidden via async Q4E2 overlap */
+    _Atomic uint64_t    ple_ovl_hits;
     uint8_t             moe_top_k;       /* #379 Pillar 1: resolved active r (1..16, def 8) */
     uint8_t             moe_k_train;     /* #379 Pillar 1: resolved training k_train (def 8) */
     uint8_t             moe_norm_cal;    /* #379 Pillar 1: Q4_MOE_CAL_OFF | TOKEN_ALPHA */
@@ -7560,11 +7564,12 @@ struct q4_engine {
     int32_t             gpu_pass_b_frac_gdn; /* v2.0 M3 (#1300): -1=inherit default, 0..85 override */
     int32_t             gpu_pass_b_frac_qsa; /* v2.0 M3 (#1300): -1=inherit default, 0..85 override */
 
-    /* Engine v1.3.0 (#963/#965) + EG-B4 (#1655): Harmony D0.5 Adaptive & Zero-Shot hc_ffn Prefetch (+0 B when OFF/full-RAM!) */
+    /* Engine v1.3.0 (#963/#965) + EG-B4 (#1655) + v4.1: Harmony D0.5 Adaptive & Zero-Shot hc_ffn Prefetch (+0 B when OFF/full-RAM!) */
     q4_d05_predictor_t *d05_pred;
     q4_d05_mailbox_t   *d05_mb;
     bool                d05_active;
     bool                d05_zeroshot_active;
+    bool                d05_stg_from_t1; /* true when 6-slot D0.5 staging was carved from T1 (8 GB T2=0 mode) */
 
     /* v2.1 W4D-2 (#1408): FR-Spec 60K+V_p Q4VP vocab perm + DynamicPromptVocabUnion (+0 B when OFF!) */
     bool                frspec_active;
@@ -7596,6 +7601,9 @@ struct q4_engine {
     } dsp_ckpt_slots[2];
     q4_spec_tier0_proposer_t tier0_proposer;
     bool                     has_tier0_proposer;
+    /* v4.1: Non-owning live bindings for V8 Server Orchestrator / Spec-Turbo zero-FLOP cascade */
+    _Atomic uintptr_t        v8_orch_ptr;
+    _Atomic uintptr_t        spec_turbo_ptr;
     /* #1689 D5: Session-persistent bounded 2-4 MiB cross-turn SAM (lazy-init) */
     q4_sam_session_t        *sam_session;
 
@@ -11385,6 +11393,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
     if (!local.prefetch_d05_explicit) {
         const char *env_d05 = getenv("Q4_PREFETCH_D05");
+        if (!env_d05 || !env_d05[0]) env_d05 = getenv("HARMONY_PREFETCH_D05");
         if (env_d05 && env_d05[0]) {
             local.prefetch_d05 = q4_parse_prefetch_d05_mode(env_d05, local.prefetch_d05);
         }
@@ -11457,6 +11466,11 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->df_gmask_fd = -1;
     eng->dfly2_fd    = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
+    pthread_mutex_init(&eng->ple_pf_mu, NULL);
+    atomic_init(&eng->ple_ovl_saved_ns, 0ULL);
+    atomic_init(&eng->ple_ovl_hits, 0ULL);
+    atomic_init(&eng->v8_orch_ptr, (uintptr_t)0u);
+    atomic_init(&eng->spec_turbo_ptr, (uintptr_t)0u);
     atomic_init(&eng->abort_flag, false);
     atomic_init(&eng->power_mode, 1u);
     atomic_init(&eng->power_transitions, 0ULL);
@@ -11932,20 +11946,58 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     if (eng->has_rm && eng->rm_experts && (eng->n_t1_chunks > 0 || eng->has_t1_staging)) {
         uint32_t total_exp = (uint32_t)eng->rm_hdr.expert_count;
         uint32_t n_exp_layers = total_exp / eng->hw.n_experts;
+        uint32_t max_exp_al = 4096u;
         q4_expert_loc_t *locs = (q4_expert_loc_t *)malloc(total_exp * sizeof(q4_expert_loc_t));
         if (locs) {
             for (uint32_t i = 0; i < total_exp; i++) {
                 locs[i].file_offset  = eng->rm_experts[i].file_offset;
                 locs[i].byte_size    = eng->rm_experts[i].payload_bytes;
                 locs[i].aligned_size = eng->rm_experts[i].total_bytes;
+                if (eng->rm_experts[i].total_bytes > max_exp_al) {
+                    max_exp_al = eng->rm_experts[i].total_bytes;
+                }
             }
-            const q4_rpc_chunk_desc_t *init_ch = (eng->n_t1_chunks > 0) ? eng->t1_chunks : &eng->t1_staging_chunk;
-            uint32_t init_n = (eng->n_t1_chunks > 0) ? eng->n_t1_chunks : 1u;
+            /* v4.1: When T2=0 MiB (8 GB phones) and T1 alone does NOT fit all experts, tail-carve
+             * exact 6-slot D0.5 staging (~3.55 MiB on V7 fq1p5, equal-RAM 0 B extra alloc!) from
+             * the largest T1 chunk BEFORE q4_ecache_create() slices T1 slots! Strictly 0 B carved
+             * when OFF or when T1 alone fits 100% of experts! */
+            q4_rpc_chunk_desc_t t1_attach[Q4_MAX_MEM_REGIONS];
+            q4_rpc_chunk_desc_t d05_t1_stg_desc;
+            memset(&d05_t1_stg_desc, 0, sizeof(d05_t1_stg_desc));
+            bool carved_d05_t1_stg = false;
+            uint32_t carved_t1_idx = 0u;
+            const q4_rpc_chunk_desc_t *init_ch = &eng->t1_staging_chunk;
+            uint32_t init_n = 1u;
+            if (eng->n_t1_chunks > 0u) {
+                memcpy(t1_attach, eng->t1_chunks, (size_t)eng->n_t1_chunks * sizeof(q4_rpc_chunk_desc_t));
+                init_ch = t1_attach;
+                init_n  = eng->n_t1_chunks;
+                if (eng->n_t2_chunks == 0u && eng->cfg.prefetch_d05 != Q4_D05_OFF &&
+                    !q4_d05_chunks_fit_all_experts(eng->rm_experts, total_exp,
+                                                   eng->t1_chunks, eng->n_t1_chunks)) {
+                    carved_d05_t1_stg = q4_d05_carve_staging_chunk(
+                        t1_attach, eng->n_t1_chunks, false /* require_ext40 */,
+                        max_exp_al, &d05_t1_stg_desc, &carved_t1_idx);
+                }
+            }
             eng->ecache = q4_ecache_create(local.model_path, n_exp_layers, eng->hw.n_experts,
                                            locs, 0, init_ch, init_n, local.io_threads, NULL);
             free(locs);
             if (eng->ecache && eng->n_t1_chunks > 0 && eng->has_t1_staging) {
                 (void)q4_ecache_attach_staging_ring(eng->ecache, &eng->t1_staging_chunk);
+            }
+            if (eng->ecache && carved_d05_t1_stg) {
+                uint32_t n_t1_stg = q4_ecache_attach_d05_staging(eng->ecache, &d05_t1_stg_desc);
+                if (n_t1_stg > 0u) {
+                    eng->d05_stg_from_t1 = true;
+                    eng->d05_pred        = q4_d05_predictor_create(eng->hw.n_layers);
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] d05_pf: carved %u staging slots (%.2f MiB) from T1 chunk %u (8 GB T2=0 mode, 0 B extra RAM)\n",
+                                n_t1_stg, (double)d05_t1_stg_desc.size_bytes / (1024.0 * 1024.0),
+                                carved_t1_idx);
+                    }
+                }
             }
             if (eng->ecache && eng->n_t2_chunks > 0) {
                 /* Seed key_freq before slicing Tier-2 chunks for Zipf-demand-aware class budgeting (v3.6). */
@@ -11958,29 +12010,15 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 q4_rpc_chunk_desc_t t2_attach[Q4_MAX_MEM_REGIONS];
                 memcpy(t2_attach, eng->t2_chunks, (size_t)eng->n_t2_chunks * sizeof(q4_rpc_chunk_desc_t));
                 q4_rpc_chunk_desc_t d05_stg_desc;
+                memset(&d05_stg_desc, 0, sizeof(d05_stg_desc));
                 bool carved_d05_stg = false;
                 /* EG-B4 (#1655): Guarantee 100% dormancy (0 B carved, 0 B d05_mb, 0 DSP flag)
                  * whenever uncarved T1+T2 already holds 100% of experts (e.g. V6-B 16 GB full-RAM)! */
                 const bool t2_fits_all = q4_ecache_would_fit_all(eng->ecache, eng->t2_chunks, eng->n_t2_chunks);
                 if (!t2_fits_all && eng->cfg.prefetch_d05 != Q4_D05_OFF && eng->cfg.tier2_mode == Q4_T2_DMA40) {
-                    uint32_t max_exp_al = 4096u;
-                    for (uint32_t ei = 0u; ei < total_exp; ei++) {
-                        if (eng->rm_experts[ei].total_bytes > max_exp_al) {
-                            max_exp_al = eng->rm_experts[ei].total_bytes;
-                        }
-                    }
-                    const size_t stg_stride = (size_t)q4_align_up_u64(max_exp_al, 4096u);
-                    const size_t stg_bytes  = (size_t)Q4_D05_STAGING_SLOTS * stg_stride;
-                    q4_rpc_chunk_desc_t *cbase = &t2_attach[0];
-                    if (q4_va_is_ext40(cbase->dsp_addr) && cbase->size_bytes >= stg_bytes + (4u << 20)) {
-                        const size_t keep_b = (cbase->size_bytes - stg_bytes) & ~((size_t)4095u);
-                        d05_stg_desc            = *cbase;
-                        d05_stg_desc.host_ptr   = cbase->host_ptr + keep_b;
-                        d05_stg_desc.dsp_addr   = cbase->dsp_addr + (uint64_t)keep_b;
-                        d05_stg_desc.size_bytes = cbase->size_bytes - keep_b;
-                        cbase->size_bytes       = keep_b;
-                        carved_d05_stg          = true;
-                    }
+                    carved_d05_stg = q4_d05_carve_staging_chunk(
+                        t2_attach, eng->n_t2_chunks, true /* require_ext40 */,
+                        max_exp_al, &d05_stg_desc, NULL);
                 }
                 (void)q4_ecache_attach_tier2(eng->ecache, t2_attach, eng->n_t2_chunks);
                 if (carved_d05_stg) {
@@ -11989,7 +12027,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     q4_ecache_set_t2_chunk_backing_size(eng->ecache, 0u, eng->t2_chunks[0].size_bytes);
                 }
                 if (carved_d05_stg && q4_ecache_attach_d05_staging(eng->ecache, &d05_stg_desc) > 0u) {
-                    eng->d05_pred = q4_d05_predictor_create(eng->hw.n_layers);
+                    eng->d05_stg_from_t1 = false;
+                    eng->d05_pred        = q4_d05_predictor_create(eng->hw.n_layers);
                 }
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
                 if (eng->t2_is_rpcmem && eng->n_t2_chunks > 0u) {
@@ -12923,8 +12962,8 @@ int q4_engine_elastic_shrink_ex(q4_engine_t *eng,
         if (eng->ecache) {
             /* Detach any Vulkan/OpenCL imported T2 DMA-BUF handles before unmap/free */
             q4_ecache_detach_gpu(eng->ecache);
-            if (min_base_chunks == 0u) {
-                /* Emergency full-T2 collapse: cancel D0.5 staging carved from chunk 0 first */
+            if (min_base_chunks == 0u && !eng->d05_stg_from_t1) {
+                /* Emergency full-T2 collapse: cancel D0.5 staging carved from T2 chunk 0 first */
                 q4_ecache_d05_cancel_all(eng->ecache);
                 q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
                 eng->d05_active          = false;
@@ -13302,14 +13341,16 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
                 "unified=%.1f MB MemAvail=%.1f MB\n",
                 si_pre_close.vm_rss_mb, db_tot, db_t1, db_t2,
                 si_pre_close.vm_rss_mb + db_tot, si_pre_close.mem_avail_mb);
-        if (eng->ple_wait_calls > 0 || eng->ple_ovl_hits > 0 || eng->cfg.diag_noplewait) {
+        const uint64_t ple_hits_now = atomic_load_explicit(&eng->ple_ovl_hits, memory_order_relaxed);
+        const uint64_t ple_saved_now = atomic_load_explicit(&eng->ple_ovl_saved_ns, memory_order_relaxed);
+        if (eng->ple_wait_calls > 0 || ple_hits_now > 0 || eng->cfg.diag_noplewait) {
             fprintf(stderr,
                     "[q4-npu] ple_wait: calls=%llu wait=%.2f ms eng_ovl_saved_ms=%.2f "
                     "(ovl_hits=%llu k1_ovl=%llu k1_ema_us=%.1f ver_ovl=%llu ver_ema_us=%.1f diag_noplewait=%s)\n",
                     (unsigned long long)eng->ple_wait_calls,
                     (double)eng->ple_wait_ns * 1e-6,
-                    (double)eng->ple_ovl_saved_ns * 1e-6,
-                    (unsigned long long)eng->ple_ovl_hits,
+                    (double)ple_saved_now * 1e-6,
+                    (unsigned long long)ple_hits_now,
                     (unsigned long long)eng->ple_k1_ovl_triggers,
                     eng->ple_k1_ema_us,
                     (unsigned long long)eng->ple_verify_ovl_triggers,
@@ -13674,6 +13715,7 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     free(eng->rm_tensors);
     free(eng->rm_experts);
     free(eng->df_tensors);
+    pthread_mutex_destroy(&eng->ple_pf_mu);
     pthread_mutex_destroy(&eng->stat_mu);
     free(eng);
     q4_purge_allocator_memory();
@@ -16788,18 +16830,106 @@ static uint64_t ple_hash_prefix(const int32_t *tokens, size_t n) {
     return h;
 }
 
-static void ple_slot_drain(q4_engine_t *eng, q4_ple_prefill_slot_t *s, bool free_buf) {
+bool q4_d05_chunks_fit_all_experts(const q4_expert_desc_t *experts,
+                                   uint32_t n_experts,
+                                   const q4_rpc_chunk_desc_t *chunks,
+                                   uint32_t n_chunks) {
+    if (n_experts == 0u) return true;
+    if (!experts || !chunks || n_chunks == 0u) return false;
+    uint64_t need_bytes = 0ULL;
+    for (uint32_t i = 0u; i < n_experts; i++) {
+        uint64_t al = q4_align_up_u64(experts[i].total_bytes ? experts[i].total_bytes : 4096u, 4096u);
+        if (need_bytes > UINT64_MAX - al) return false;
+        need_bytes += al;
+    }
+    uint64_t have_bytes = 0ULL;
+    for (uint32_t ch = 0u; ch < n_chunks; ch++) {
+        if (!chunks[ch].host_ptr || chunks[ch].dsp_addr == 0ULL || chunks[ch].size_bytes < 4096u) {
+            continue;
+        }
+        size_t mis = (size_t)((uintptr_t)chunks[ch].host_ptr & 4095u);
+        size_t off = mis ? (4096u - mis) : 0u;
+        if (off >= chunks[ch].size_bytes) continue;
+        uint64_t usable = (uint64_t)((chunks[ch].size_bytes - off) & ~((size_t)4095u));
+        if (have_bytes > UINT64_MAX - usable) return true;
+        have_bytes += usable;
+    }
+    return (have_bytes >= need_bytes);
+}
+
+bool q4_d05_carve_staging_chunk(q4_rpc_chunk_desc_t *chunks,
+                                uint32_t n_chunks,
+                                bool require_ext40,
+                                uint32_t max_exp_aligned_bytes,
+                                q4_rpc_chunk_desc_t *out_stg_desc,
+                                uint32_t *out_chunk_idx) {
+    if (out_stg_desc) memset(out_stg_desc, 0, sizeof(*out_stg_desc));
+    if (out_chunk_idx) *out_chunk_idx = 0u;
+    if (!chunks || n_chunks == 0u || !out_stg_desc) return false;
+
+    const uint32_t exp_al   = (max_exp_aligned_bytes > 4096u) ? max_exp_aligned_bytes : 4096u;
+    const size_t stg_stride = (size_t)q4_align_up_u64(exp_al, 4096u);
+    const size_t stg_bytes  = (size_t)Q4_D05_STAGING_SLOTS * stg_stride;
+    const size_t min_keep   = 4u << 20; /* Keep >= 4 MiB in source chunk (8 GB memory cap safety) */
+    if (stg_bytes == 0u || stg_bytes > SIZE_MAX - min_keep) return false;
+
+    uint32_t best_idx = UINT32_MAX;
+    if (require_ext40) {
+        /* Preserve P0-1 backing-size contract on T2 base chunk 0 */
+        q4_rpc_chunk_desc_t *c0 = &chunks[0];
+        if (c0->host_ptr && q4_va_is_ext40(c0->dsp_addr) && c0->size_bytes >= stg_bytes + min_keep) {
+            best_idx = 0u;
+        }
+    } else {
+        /* T1 8 GB (T2=0) mode: tail-carve from the largest eligible T1 chunk (0 B extra RAM!) */
+        size_t best_sz = 0u;
+        for (uint32_t i = 0u; i < n_chunks; i++) {
+            const q4_rpc_chunk_desc_t *ci = &chunks[i];
+            if (!ci->host_ptr || ci->dsp_addr == 0ULL) continue;
+            if (ci->size_bytes < stg_bytes + min_keep) continue;
+            if (ci->size_bytes > best_sz) {
+                best_sz  = ci->size_bytes;
+                best_idx = i;
+            }
+        }
+    }
+    if (best_idx == UINT32_MAX) return false;
+
+    q4_rpc_chunk_desc_t *cbase = &chunks[best_idx];
+    const size_t keep_b = (cbase->size_bytes - stg_bytes) & ~((size_t)4095u);
+    if (keep_b < min_keep || cbase->size_bytes - keep_b < stg_bytes) return false;
+
+    *out_stg_desc            = *cbase;
+    out_stg_desc->host_ptr   = cbase->host_ptr + keep_b;
+    out_stg_desc->dsp_addr   = cbase->dsp_addr + (uint64_t)keep_b;
+    out_stg_desc->size_bytes = cbase->size_bytes - keep_b;
+    cbase->size_bytes        = keep_b;
+    if (out_chunk_idx) *out_chunk_idx = best_idx;
+    return true;
+}
+
+static bool ple_parent_is_linear_prefix(const uint8_t *parent_idx, uint32_t n_tok) {
+    if (!parent_idx || n_tok == 0u || parent_idx[0] != 0xFFu) return false;
+    for (uint32_t i = 1u; i < n_tok; i++) {
+        if (parent_idx[i] != (uint8_t)(i - 1u)) return false;
+    }
+    return true;
+}
+
+static void ple_slot_drain_locked(q4_engine_t *eng, q4_ple_prefill_slot_t *s, bool free_buf) {
     if (!s) return;
     if (eng && eng->engram && s->valid && !s->waited && s->job_id >= 0) {
         (void)q4_engram_wait(eng->engram, s->job_id);
     }
-    s->job_id    = -1;
-    s->valid     = false;
-    s->waited    = false;
+    s->job_id         = -1;
+    s->valid          = false;
+    s->waited         = false;
+    s->in_use         = false;
     s->start_pos      = 0u;
     s->n_tok          = 0u;
     s->tok_hash       = 0ULL;
     s->has_small_toks = false;
+    s->is_tree        = false;
     if (free_buf) {
         free(s->buf);
         s->buf     = NULL;
@@ -16809,13 +16939,15 @@ static void ple_slot_drain(q4_engine_t *eng, q4_ple_prefill_slot_t *s, bool free
 
 void q4_engine_ple_prefetch_clear(q4_engine_t *eng) {
     if (!eng) return;
-    ple_slot_drain(eng, &eng->ple_prompt, true);
+    pthread_mutex_lock(&eng->ple_pf_mu);
+    ple_slot_drain_locked(eng, &eng->ple_prompt, true);
     free(eng->ple_prompt_ids);
     eng->ple_prompt_ids = NULL;
     for (int i = 0; i < 2; i++) {
-        ple_slot_drain(eng, &eng->ple_slots[i], true);
+        ple_slot_drain_locked(eng, &eng->ple_slots[i], true);
     }
     eng->ple_next_slot = 0u;
+    pthread_mutex_unlock(&eng->ple_pf_mu);
 }
 
 int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
@@ -16823,7 +16955,8 @@ int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
     if (!eng || !prompt_ids || n_prompt == 0u) return -1;
     if (eng->cfg.diag_noplewait || !eng->engram || !q4_engram_header(eng->engram)) return 0;
 
-    ple_slot_drain(eng, &eng->ple_prompt, true);
+    pthread_mutex_lock(&eng->ple_pf_mu);
+    ple_slot_drain_locked(eng, &eng->ple_prompt, true);
     free(eng->ple_prompt_ids);
     eng->ple_prompt_ids = NULL;
 
@@ -16831,6 +16964,7 @@ int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
     float   *pbuf   = (float *)malloc((size_t)n_prompt * Q4_PLE_TOTAL_DIM * sizeof(float));
     if (!ids_cp || !pbuf) {
         free(ids_cp); free(pbuf);
+        pthread_mutex_unlock(&eng->ple_pf_mu);
         return -1;
     }
     memcpy(ids_cp, prompt_ids, (size_t)n_prompt * sizeof(int32_t));
@@ -16839,6 +16973,7 @@ int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
                                           0u, (size_t)n_prompt, pbuf, NULL, nw);
     if (jid < 0) {
         free(ids_cp); free(pbuf);
+        pthread_mutex_unlock(&eng->ple_pf_mu);
         return -1;
     }
     eng->ple_prompt_ids        = ids_cp;
@@ -16849,7 +16984,10 @@ int q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prompt_ids,
     eng->ple_prompt.job_id     = jid;
     eng->ple_prompt.valid      = true;
     eng->ple_prompt.waited     = false;
+    eng->ple_prompt.in_use     = false;
+    eng->ple_prompt.is_tree    = false;
     eng->ple_prompt.tok_hash   = ple_hash_prefix(ids_cp, (size_t)n_prompt);
+    pthread_mutex_unlock(&eng->ple_pf_mu);
     return 0;
 }
 
@@ -16859,10 +16997,12 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
     if (!eng || !hist_tokens || n_tok == 0u || hist_len < (size_t)(start_pos + n_tok)) return -1;
     if (eng->cfg.diag_noplewait || !eng->engram || !q4_engram_header(eng->engram)) return 0;
 
+    pthread_mutex_lock(&eng->ple_pf_mu);
     /* Skip if full-prompt ViT prefetch already covers [start_pos, start_pos + n_tok) */
     if (eng->ple_prompt.valid && eng->ple_prompt_ids &&
         start_pos + n_tok <= eng->ple_prompt.n_tok &&
         memcmp(eng->ple_prompt_ids, hist_tokens, (size_t)(start_pos + n_tok) * sizeof(int32_t)) == 0) {
+        pthread_mutex_unlock(&eng->ple_pf_mu);
         return 0;
     }
     const uint64_t h = ple_hash_prefix(hist_tokens, (size_t)(start_pos + n_tok));
@@ -16871,13 +17011,16 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
     const int32_t sctx1 = (start_pos >= 1u) ? hist_tokens[start_pos - 1u] : -1;
     for (int i = 0; i < 2; i++) {
         q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
-        if (!s->valid || s->start_pos != start_pos) continue;
+        if (!s->valid || s->in_use || s->start_pos != start_pos) continue;
         if (store_small && s->has_small_toks && n_tok <= s->n_tok &&
+            (!s->is_tree || (n_tok <= Q4_TREE_MAX_NODES && ple_parent_is_linear_prefix(s->small_parent, n_tok))) &&
             s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
             memcmp(s->small_toks, hist_tokens + start_pos, (size_t)n_tok * sizeof(int32_t)) == 0) {
+            pthread_mutex_unlock(&eng->ple_pf_mu);
             return 0; /* exact small prefix already queued/ready */
         }
-        if (s->n_tok == n_tok && s->tok_hash == h) {
+        if (!s->is_tree && s->n_tok == n_tok && s->tok_hash == h) {
+            pthread_mutex_unlock(&eng->ple_pf_mu);
             return 0; /* already queued/ready */
         }
     }
@@ -16885,17 +17028,30 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
     int pick = -1;
     for (int k = 0; k < 2; k++) {
         int idx = (int)((eng->ple_next_slot + (uint32_t)k) & 1u);
-        if (!eng->ple_slots[idx].valid) { pick = idx; break; }
+        if (!eng->ple_slots[idx].valid && !eng->ple_slots[idx].in_use) { pick = idx; break; }
     }
     if (pick < 0) {
-        pick = (int)(eng->ple_next_slot & 1u);
-        ple_slot_drain(eng, &eng->ple_slots[pick], false);
+        for (int k = 0; k < 2; k++) {
+            int idx = (int)((eng->ple_next_slot + (uint32_t)k) & 1u);
+            if (!eng->ple_slots[idx].in_use) {
+                pick = idx;
+                ple_slot_drain_locked(eng, &eng->ple_slots[pick], false);
+                break;
+            }
+        }
+    }
+    if (pick < 0) {
+        pthread_mutex_unlock(&eng->ple_pf_mu);
+        return 0; /* Both slots actively borrowed; skip safely with 0 corruption */
     }
     eng->ple_next_slot = (uint32_t)((pick + 1) & 1);
     q4_ple_prefill_slot_t *s = &eng->ple_slots[pick];
     if (s->cap_tok < n_tok || !s->buf) {
         float *nb = (float *)realloc(s->buf, (size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
-        if (!nb) return -1;
+        if (!nb) {
+            pthread_mutex_unlock(&eng->ple_pf_mu);
+            return -1;
+        }
         s->buf     = nb;
         s->cap_tok = n_tok;
     }
@@ -16903,45 +17059,149 @@ int q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
     int jid = q4_engram_prefetch_async_ex(eng->engram, hist_tokens, hist_len,
                                           (size_t)start_pos, (size_t)n_tok,
                                           s->buf, NULL, nw);
-    if (jid < 0) return -1;
+    if (jid < 0) {
+        pthread_mutex_unlock(&eng->ple_pf_mu);
+        return -1;
+    }
     s->start_pos      = start_pos;
     s->n_tok          = n_tok;
     s->job_id         = jid;
     s->valid          = true;
     s->waited         = false;
+    s->in_use         = false;
     s->tok_hash       = h;
     s->has_small_toks = store_small;
+    s->is_tree        = false;
     if (store_small) {
         s->small_ctx[0] = sctx0;
         s->small_ctx[1] = sctx1;
         memcpy(s->small_toks, hist_tokens + start_pos, (size_t)n_tok * sizeof(int32_t));
     }
+    pthread_mutex_unlock(&eng->ple_pf_mu);
+    return 0;
+}
+
+int q4_engine_prefetch_ple_tree(q4_engine_t *eng, const q4_spec_tree_t *tree,
+                                const int32_t *hist_tokens, size_t hist_len,
+                                uint32_t start_pos, uint32_t max_workers) {
+    (void)max_workers;
+    if (!eng || !tree || !hist_tokens || hist_len < 1u) return -1;
+    if (!q4_tree_validate_general(tree) || tree->k_nodes == 0u || tree->k_nodes > Q4_TREE_MAX_NODES) {
+        return -1;
+    }
+    if (eng->cfg.diag_noplewait || !eng->engram || !q4_engram_header(eng->engram)) return 0;
+
+    const uint32_t n_tok = tree->k_nodes;
+    const int32_t sctx1 = (hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1;
+    const int32_t sctx0 = (hist_len >= 3u) ? hist_tokens[hist_len - 3u] : -1;
+    const bool tree_lin = q4_tree_is_linear(tree);
+
+    uint64_t rows[Q4_TREE_MAX_NODES * Q4_PLE_TOTAL_HEADS];
+    for (uint32_t t = 0u; t < n_tok; t++) {
+        const int32_t t0 = tree->tokens[t];
+        const uint8_t p1 = tree->parent_idx[t];
+        const uint8_t p2 = (p1 != 0xFFu) ? tree->parent_idx[p1] : 0xFFu;
+        const int32_t tm1 = (p1 != 0xFFu) ? tree->tokens[p1] : sctx1;
+        const int32_t tm2 = (p2 != 0xFFu)
+                          ? tree->tokens[p2]
+                          : ((p1 != 0xFFu) ? sctx1 : sctx0);
+        q4_engram_hash_token(eng->engram, tm2, tm1, t0, rows + (size_t)t * Q4_PLE_TOTAL_HEADS);
+    }
+
+    pthread_mutex_lock(&eng->ple_pf_mu);
+    for (int i = 0; i < 2; i++) {
+        q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
+        if (!s->valid || s->in_use || !s->has_small_toks || s->start_pos != start_pos) continue;
+        if (n_tok > s->n_tok || s->small_ctx[0] != sctx0 || s->small_ctx[1] != sctx1) continue;
+        if (memcmp(s->small_toks, tree->tokens, (size_t)n_tok * sizeof(int32_t)) != 0) continue;
+        if ((s->is_tree && memcmp(s->small_parent, tree->parent_idx, (size_t)n_tok * sizeof(uint8_t)) == 0) ||
+            (!s->is_tree && tree_lin)) {
+            pthread_mutex_unlock(&eng->ple_pf_mu);
+            return 0; /* exact tree topology already queued/ready */
+        }
+    }
+
+    int pick = -1;
+    for (int k = 0; k < 2; k++) {
+        int idx = (int)((eng->ple_next_slot + (uint32_t)k) & 1u);
+        if (!eng->ple_slots[idx].valid && !eng->ple_slots[idx].in_use) { pick = idx; break; }
+    }
+    if (pick < 0) {
+        for (int k = 0; k < 2; k++) {
+            int idx = (int)((eng->ple_next_slot + (uint32_t)k) & 1u);
+            if (!eng->ple_slots[idx].in_use) {
+                pick = idx;
+                ple_slot_drain_locked(eng, &eng->ple_slots[pick], false);
+                break;
+            }
+        }
+    }
+    if (pick < 0) {
+        pthread_mutex_unlock(&eng->ple_pf_mu);
+        return 0;
+    }
+    eng->ple_next_slot = (uint32_t)((pick + 1) & 1);
+    q4_ple_prefill_slot_t *s = &eng->ple_slots[pick];
+    if (s->cap_tok < n_tok || !s->buf) {
+        float *nb = (float *)realloc(s->buf, (size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
+        if (!nb) {
+            pthread_mutex_unlock(&eng->ple_pf_mu);
+            return -1;
+        }
+        s->buf     = nb;
+        s->cap_tok = n_tok;
+    }
+    int jid = q4_engram_prefetch_rows_async(eng->engram, rows,
+                                            (size_t)n_tok * Q4_PLE_TOTAL_HEADS,
+                                            s->buf, NULL);
+    if (jid < 0) {
+        pthread_mutex_unlock(&eng->ple_pf_mu);
+        return -1;
+    }
+    s->start_pos      = start_pos;
+    s->n_tok          = n_tok;
+    s->job_id         = jid;
+    s->valid          = true;
+    s->waited         = false;
+    s->in_use         = false;
+    s->tok_hash       = 0ULL;
+    s->has_small_toks = true;
+    s->is_tree        = true;
+    s->small_ctx[0]   = sctx0;
+    s->small_ctx[1]   = sctx1;
+    memcpy(s->small_toks, tree->tokens, (size_t)n_tok * sizeof(int32_t));
+    memcpy(s->small_parent, tree->parent_idx, (size_t)n_tok * sizeof(uint8_t));
+    pthread_mutex_unlock(&eng->ple_pf_mu);
     return 0;
 }
 
 double q4_engine_ple_ovl_saved_ms(const q4_engine_t *eng) {
-    return eng ? ((double)eng->ple_ovl_saved_ns * 1e-6) : 0.0;
+    return eng ? ((double)atomic_load_explicit(&eng->ple_ovl_saved_ns, memory_order_relaxed) * 1e-6) : 0.0;
 }
 
 uint64_t q4_engine_ple_ovl_hits(const q4_engine_t *eng) {
-    return eng ? eng->ple_ovl_hits : 0ULL;
+    return eng ? atomic_load_explicit(&eng->ple_ovl_hits, memory_order_relaxed) : 0ULL;
 }
 
-/* Consume a matching pre-fetched PLE buffer (full-prompt ViT slot or double-buffered chunk slot).
+/* Consume a matching pre-fetched PLE buffer (full-prompt ViT slot or double-buffered linear/tree slot).
  * Returns borrowed float* (do NOT free) and sets *out_slot_kind (1=prompt, 2=chunk0, 3=chunk1).
- * #811: When out_pending_job != NULL and a chunk slot's UFS job is still in-flight, hands off
- * ownership of job_id so caller can overlap remaining UFS latency behind token_embd & Layer 0! */
+ * #811 + v4.1: Supports BOTH linear prefix & general non-linear tree-topology 0-collision matching,
+ * marks the consumed slot `in_use = true` under `ple_pf_mu` (TSan-clean, zero stale/corrupt reuse!),
+ * and hands off pending job_id so caller overlaps remaining UFS latency behind token_embd & Layer 0! */
 static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, uint32_t n_tok,
                                          const int32_t *hist_tokens, size_t hist_len,
-                                         const int32_t *small_override_toks,
+                                         const q4_spec_tree_t *tree,
                                          int *out_slot_kind, int *out_pending_job) {
     if (out_slot_kind) *out_slot_kind = 0;
     if (out_pending_job) *out_pending_job = -1;
     if (!eng || !hist_tokens || n_tok == 0u) return NULL;
 
-    /* 1. Check full-prompt multimodal ViT-overlapped slot */
-    if (!small_override_toks && hist_len == (size_t)(start_pos + n_tok) &&
-        eng->ple_prompt.valid && eng->ple_prompt.buf && eng->ple_prompt_ids &&
+    pthread_mutex_lock(&eng->ple_pf_mu);
+
+    /* 1. Check full-prompt multimodal ViT-overlapped slot (linear prefill only) */
+    if (!tree && hist_len == (size_t)(start_pos + n_tok) &&
+        eng->ple_prompt.valid && !eng->ple_prompt.in_use &&
+        eng->ple_prompt.buf && eng->ple_prompt_ids &&
         start_pos + n_tok <= eng->ple_prompt.n_tok &&
         memcmp(eng->ple_prompt_ids, hist_tokens, hist_len * sizeof(int32_t)) == 0) {
         if (!eng->ple_prompt.waited && eng->ple_prompt.job_id >= 0) {
@@ -16949,35 +17209,62 @@ static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, u
             (void)q4_engram_wait_ex(eng->engram, eng->ple_prompt.job_id, &work_ns, &wait_ns);
             eng->ple_wait_ns += wait_ns;
             eng->ple_wait_calls++;
-            if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+            if (work_ns > wait_ns) {
+                atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+            }
             eng->ple_prompt.job_id = -1;
             eng->ple_prompt.waited = true;
         }
-        eng->ple_ovl_hits++;
+        eng->ple_prompt.in_use = true;
+        atomic_fetch_add_explicit(&eng->ple_ovl_hits, 1ULL, memory_order_relaxed);
         if (out_slot_kind) *out_slot_kind = 1;
-        return eng->ple_prompt.buf + (size_t)start_pos * Q4_PLE_TOTAL_DIM;
+        float *p_ret = eng->ple_prompt.buf + (size_t)start_pos * Q4_PLE_TOTAL_DIM;
+        pthread_mutex_unlock(&eng->ple_pf_mu);
+        return p_ret;
     }
 
-    /* 2. Check double-buffered chunk slots ple_slots[0..1] */
+    /* 2. Check double-buffered chunk/tree slots ple_slots[0..1] */
     if (eng->ple_slots[0].valid || eng->ple_slots[1].valid) {
-        const bool can_small = (n_tok <= Q4_MAX_VERIFY_K) &&
-                               (small_override_toks ? (hist_len >= (size_t)start_pos)
-                                                    : (hist_len >= (size_t)(start_pos + n_tok)));
-        const int32_t sctx0 = (can_small && start_pos >= 2u) ? hist_tokens[start_pos - 2u] : -1;
-        const int32_t sctx1 = (can_small && start_pos >= 1u) ? hist_tokens[start_pos - 1u] : -1;
-        const int32_t *stoks = small_override_toks ? small_override_toks : (hist_tokens + start_pos);
-        const bool can_hash = (!small_override_toks && hist_len == (size_t)(start_pos + n_tok));
-        const uint64_t h = can_hash ? ple_hash_prefix(hist_tokens, hist_len) : 0ULL;
+        const bool can_small = (tree != NULL)
+                             ? (n_tok <= Q4_TREE_MAX_NODES && hist_len >= 1u)
+                             : (n_tok <= Q4_MAX_VERIFY_K && hist_len >= (size_t)(start_pos + n_tok));
+        const int32_t sctx0 = !can_small ? -1
+                            : ((tree != NULL)
+                               ? ((hist_len >= 3u) ? hist_tokens[hist_len - 3u] : -1)
+                               : ((start_pos >= 2u) ? hist_tokens[start_pos - 2u] : -1));
+        const int32_t sctx1 = !can_small ? -1
+                            : ((tree != NULL)
+                               ? ((hist_len >= 2u) ? hist_tokens[hist_len - 2u] : -1)
+                               : ((start_pos >= 1u) ? hist_tokens[start_pos - 1u] : -1));
+        const int32_t *stoks = (tree != NULL) ? tree->tokens : (hist_tokens + start_pos);
+        const bool tree_lin  = (tree != NULL) ? q4_tree_is_linear(tree) : false;
+        const bool can_hash  = (tree == NULL && hist_len == (size_t)(start_pos + n_tok));
+        const uint64_t h     = can_hash ? ple_hash_prefix(hist_tokens, hist_len) : 0ULL;
+
         for (int i = 0; i < 2; i++) {
             q4_ple_prefill_slot_t *s = &eng->ple_slots[i];
-            if (!s->valid || !s->buf || s->start_pos != start_pos) continue;
+            if (!s->valid || s->in_use || !s->buf || s->start_pos != start_pos) continue;
             bool match = false;
-            if (can_small && s->has_small_toks && n_tok <= s->n_tok &&
-                s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
-                memcmp(s->small_toks, stoks, (size_t)n_tok * sizeof(int32_t)) == 0) {
-                match = true;
-            } else if (can_hash && s->n_tok == n_tok && s->tok_hash == h) {
-                match = true;
+            if (tree != NULL) {
+                if (can_small && s->has_small_toks && n_tok <= s->n_tok &&
+                    s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
+                    memcmp(s->small_toks, stoks, (size_t)n_tok * sizeof(int32_t)) == 0) {
+                    if (s->is_tree) {
+                        match = (memcmp(s->small_parent, tree->parent_idx, (size_t)n_tok * sizeof(uint8_t)) == 0);
+                    } else if (tree_lin) {
+                        match = true;
+                    }
+                }
+            } else {
+                if (can_small && s->has_small_toks && n_tok <= s->n_tok &&
+                    (!s->is_tree || (n_tok <= Q4_TREE_MAX_NODES &&
+                                     ple_parent_is_linear_prefix(s->small_parent, n_tok))) &&
+                    s->small_ctx[0] == sctx0 && s->small_ctx[1] == sctx1 &&
+                    memcmp(s->small_toks, stoks, (size_t)n_tok * sizeof(int32_t)) == 0) {
+                    match = true;
+                } else if (!s->is_tree && can_hash && s->n_tok == n_tok && s->tok_hash == h) {
+                    match = true;
+                }
             }
             if (!match) continue;
             if (!s->waited && s->job_id >= 0) {
@@ -16990,7 +17277,9 @@ static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, u
                     (void)q4_engram_wait_ex(eng->engram, s->job_id, &work_ns, &wait_ns);
                     eng->ple_wait_ns += wait_ns;
                     eng->ple_wait_calls++;
-                    if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                    if (work_ns > wait_ns) {
+                        atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+                    }
                     if (n_tok >= 2u && n_tok <= Q4_MAX_VERIFY_K) {
                         const double s_us = (double)work_ns * 1e-3;
                         eng->ple_verify_ema_us = (eng->ple_verify_samples == 0u)
@@ -17001,25 +17290,32 @@ static float *ple_try_consume_prefetched(q4_engine_t *eng, uint32_t start_pos, u
                     s->waited = true;
                 }
             }
-            eng->ple_ovl_hits++;
+            s->in_use = true;
+            atomic_fetch_add_explicit(&eng->ple_ovl_hits, 1ULL, memory_order_relaxed);
             if (out_slot_kind) *out_slot_kind = 2 + i;
-            return s->buf;
+            float *s_ret = s->buf;
+            pthread_mutex_unlock(&eng->ple_pf_mu);
+            return s_ret;
         }
     }
+    pthread_mutex_unlock(&eng->ple_pf_mu);
     return NULL;
 }
 
 static void ple_finish_consumed_slot(q4_engine_t *eng, int slot_kind, uint32_t end_pos) {
     if (!eng || slot_kind == 0) return;
+    pthread_mutex_lock(&eng->ple_pf_mu);
     if (slot_kind == 1) {
+        eng->ple_prompt.in_use = false;
         if (end_pos >= eng->ple_prompt.n_tok) {
-            ple_slot_drain(eng, &eng->ple_prompt, true);
+            ple_slot_drain_locked(eng, &eng->ple_prompt, true);
             free(eng->ple_prompt_ids);
             eng->ple_prompt_ids = NULL;
         }
     } else if (slot_kind == 2 || slot_kind == 3) {
-        ple_slot_drain(eng, &eng->ple_slots[slot_kind - 2], false);
+        ple_slot_drain_locked(eng, &eng->ple_slots[slot_kind - 2], false);
     }
+    pthread_mutex_unlock(&eng->ple_pf_mu);
 }
 
 int q4_engine_reset_kv(q4_engine_t *eng) {
@@ -17040,10 +17336,12 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
         q4_arm64_dsb_osh();
     }
     /* Drain transient chunk/decode PLE prefetch slots while preserving full-prompt ViT prefetch! */
+    pthread_mutex_lock(&eng->ple_pf_mu);
     for (int i = 0; i < 2; i++) {
-        ple_slot_drain(eng, &eng->ple_slots[i], false);
+        ple_slot_drain_locked(eng, &eng->ple_slots[i], false);
     }
     eng->ple_next_slot = 0u;
+    pthread_mutex_unlock(&eng->ple_pf_mu);
     eng->kv_pos = eng->dflash2_kv_pos = eng->ckpt_pos = eng->r_trunk_last_idx = 0;
     eng->mtp_live_pos    = 0u;
     eng->hist_has_visual = false;
@@ -17102,10 +17400,12 @@ uint32_t q4_engine_try_reuse_live_prefix(q4_engine_t *eng,
         return 0u;
     }
     /* Drain transient PLE prefetch slots cleanly without touching live GDN/QSA state */
+    pthread_mutex_lock(&eng->ple_pf_mu);
     for (int i = 0; i < 2; i++) {
-        ple_slot_drain(eng, &eng->ple_slots[i], false);
+        ple_slot_drain_locked(eng, &eng->ple_slots[i], false);
     }
     eng->ple_next_slot = 0u;
+    pthread_mutex_unlock(&eng->ple_pf_mu);
     eng->live_tape_hits++;
     eng->live_tape_saved_tokens += (uint64_t)eng->kv_pos;
     return eng->kv_pos;
@@ -17352,6 +17652,26 @@ bool q4_engine_get_tier0_proposer(const q4_engine_t *eng, q4_spec_tier0_proposer
     if (!eng || !eng->has_tier0_proposer || !eng->tier0_proposer.draft_fn) return false;
     if (out) *out = eng->tier0_proposer;
     return true;
+}
+
+void q4_engine_set_v8_orchestrator(q4_engine_t *eng, struct q4_v8_orchestrator *orch) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->v8_orch_ptr, (uintptr_t)orch, memory_order_release);
+}
+
+struct q4_v8_orchestrator *q4_engine_v8_orchestrator(const q4_engine_t *eng) {
+    if (!eng) return NULL;
+    return (struct q4_v8_orchestrator *)atomic_load_explicit(&eng->v8_orch_ptr, memory_order_acquire);
+}
+
+void q4_engine_set_spec_turbo(q4_engine_t *eng, struct q4_spec_turbo *st) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->spec_turbo_ptr, (uintptr_t)st, memory_order_release);
+}
+
+struct q4_spec_turbo *q4_engine_spec_turbo(const q4_engine_t *eng) {
+    if (!eng) return NULL;
+    return (struct q4_spec_turbo *)atomic_load_explicit(&eng->spec_turbo_ptr, memory_order_acquire);
 }
 
 bool q4_engine_supports_nomut_verify(const q4_engine_t *eng) {
@@ -17728,14 +18048,13 @@ static int engine_forward_impl(q4_engine_t *eng,
     int ple_slot_kind = 0;
     bool eng_buf_owned = false;
     if (tree != NULL) {
-        /* Wave-14C-2 + #811: Exact tree-ancestor 3-gram PLE hashing with 0-fork prefetch reuse,
-         * 100%-hit calling-thread CLOCK fast-path, reusable 64 KiB buffer, and async overlap! */
+        /* Wave-14C-2 + #811 + v4.1: Exact tree-ancestor 3-gram PLE hashing with BOTH linear &
+         * non-linear tree-topology prefetch reuse, 100%-hit CLOCK fast-path, reusable 64 KiB buffer,
+         * and async overlap across ALL Astra/Spine/REST speculative trees! */
         if (!eng->cfg.diag_noplewait && eng->engram && q4_engram_header(eng->engram) &&
             hist_tokens && hist_len >= 1u) {
-            if (q4_tree_is_linear(tree) && hist_len == (size_t)start_pos + 1u) {
-                eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len,
-                                                     tree->tokens, &ple_slot_kind, &eng_job);
-            }
+            eng_buf = ple_try_consume_prefetched(eng, start_pos, n_tok, hist_tokens, hist_len,
+                                                 tree, &ple_slot_kind, &eng_job);
             if (!eng_buf) {
                 if (!eng->ple_small_buf) {
                     eng->ple_small_buf = (float *)malloc((size_t)Q4_MAX_VERIFY_K * Q4_PLE_TOTAL_DIM * sizeof(float));
@@ -17951,7 +18270,9 @@ static int engine_forward_impl(q4_engine_t *eng,
                 (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
                 eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
-                if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                if (work_ns > wait_ns) {
+                    atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+                }
                 if (n_tok == 1u) {
                     const double s_us = (double)work_ns * 1e-3;
                     eng->ple_k1_ema_us = (eng->ple_k1_samples == 0u)
@@ -18012,7 +18333,9 @@ static int engine_forward_impl(q4_engine_t *eng,
                     (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
                     eng->ple_wait_ns += wait_ns;
                     eng->ple_wait_calls++;
-                    if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                    if (work_ns > wait_ns) {
+                        atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+                    }
                     if (n_tok == 1u) {
                         const double s_us = (double)work_ns * 1e-3;
                         eng->ple_k1_ema_us = (eng->ple_k1_samples == 0u)
@@ -18293,7 +18616,9 @@ static int engine_forward_impl(q4_engine_t *eng,
                 (void)q4_engram_wait_ex(eng->engram, eng_job, &work_ns, &wait_ns);
                 eng->ple_wait_ns += wait_ns;
                 eng->ple_wait_calls++;
-                if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+                if (work_ns > wait_ns) {
+                    atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+                }
                 eng_job = -1;
             }
             q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
@@ -19020,7 +19345,9 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
         (void)q4_engram_wait_ex(eng->engram, c->eng_job, &work_ns, &wait_ns);
         eng->ple_wait_ns += wait_ns;
         eng->ple_wait_calls++;
-        if (work_ns > wait_ns) eng->ple_ovl_saved_ns += (work_ns - wait_ns);
+        if (work_ns > wait_ns) {
+            atomic_fetch_add_explicit(&eng->ple_ovl_saved_ns, work_ns - wait_ns, memory_order_relaxed);
+        }
         c->eng_job = -1;
     }
 

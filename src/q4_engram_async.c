@@ -660,7 +660,9 @@ typedef struct ea_slot {
     int32_t  t_m2;
     int32_t  t_m1;
     uint32_t n_tok;
+    bool     is_tree;
     int32_t  tokens[Q4_ENGRAM_ASYNC_MAX_TOK];
+    uint8_t  parent_idx[Q4_ENGRAM_ASYNC_MAX_TOK];
     uint64_t submit_ns;
 
     /* Pre-allocated output buffer [max_tok * Q4_PLE_TOTAL_HEADS * row_dim] */
@@ -841,12 +843,25 @@ static void ea_execute_slot(q4_engram_async_t *a, ea_slot_t *s, ea_worker_scratc
     uint16_t dedup_ht[EA_DEDUP_HT_CAP];
     memset(dedup_ht, 0xFF, sizeof(dedup_ht));
 
-    /* 1. Compute exact 64-bit Qwen4 PLE n-gram row IDs matching engram_ufs.c 1:1 */
-    for (uint32_t i = 0u; i < n_tok; i++) {
-        int32_t t0  = s->tokens[i];
-        int32_t tm1 = (i >= 1u) ? s->tokens[i - 1u] : s->t_m1;
-        int32_t tm2 = (i >= 2u) ? s->tokens[i - 2u] : ((i == 1u) ? s->t_m1 : s->t_m2);
-        q4_engram_hash_token(a->engram, tm2, tm1, t0, rids + (size_t)i * Q4_PLE_TOTAL_HEADS);
+    /* 1. Compute exact 64-bit Qwen4 PLE n-gram row IDs matching engram_ufs.c & tree-verify 1:1 */
+    if (s->is_tree) {
+        for (uint32_t i = 0u; i < n_tok; i++) {
+            const int32_t t0 = s->tokens[i];
+            const uint8_t p1 = s->parent_idx[i];
+            const uint8_t p2 = (p1 != 0xFFu && p1 < i) ? s->parent_idx[p1] : 0xFFu;
+            const int32_t tm1 = (p1 != 0xFFu && p1 < i) ? s->tokens[p1] : s->t_m1;
+            const int32_t tm2 = (p2 != 0xFFu && p2 < i)
+                              ? s->tokens[p2]
+                              : ((p1 != 0xFFu && p1 < i) ? s->t_m1 : s->t_m2);
+            q4_engram_hash_token(a->engram, tm2, tm1, t0, rids + (size_t)i * Q4_PLE_TOTAL_HEADS);
+        }
+    } else {
+        for (uint32_t i = 0u; i < n_tok; i++) {
+            int32_t t0  = s->tokens[i];
+            int32_t tm1 = (i >= 1u) ? s->tokens[i - 1u] : s->t_m1;
+            int32_t tm2 = (i >= 2u) ? s->tokens[i - 2u] : ((i == 1u) ? s->t_m1 : s->t_m2);
+            q4_engram_hash_token(a->engram, tm2, tm1, t0, rids + (size_t)i * Q4_PLE_TOTAL_HEADS);
+        }
     }
 
     /* 2. Normalize & deduplicate row IDs in O(n_rows) with zero heap allocations */
@@ -1305,12 +1320,35 @@ void q4_engram_async_destroy(q4_engram_async_t *a) {
     free(a);
 }
 
+static bool ea_parent_is_linear(const uint8_t *parent_idx, size_t n_nodes) {
+    if (!parent_idx || n_nodes == 0u) return false;
+    if (parent_idx[0] != 0xFFu) return false;
+    for (size_t i = 1u; i < n_nodes; i++) {
+        if (parent_idx[i] != (uint8_t)(i - 1u)) return false;
+    }
+    return true;
+}
+
+static bool ea_parent_is_valid_tree(const uint8_t *parent_idx, size_t n_nodes) {
+    if (!parent_idx || n_nodes == 0u) return false;
+    if (parent_idx[0] != 0xFFu) return false;
+    for (size_t i = 1u; i < n_nodes; i++) {
+        if (parent_idx[i] >= i) return false;
+    }
+    return true;
+}
+
 static int ea_submit_window(q4_engram_async_t *a,
                             int32_t t_m2, int32_t t_m1,
-                            const int32_t *tokens, size_t n_tok,
+                            const int32_t *tokens,
+                            const uint8_t *parent_idx,
+                            size_t n_tok,
                             uint64_t *out_ticket) {
     if (out_ticket) *out_ticket = 0ULL;
     if (!a || !tokens || n_tok == 0u || n_tok > (size_t)a->max_tok || !out_ticket) {
+        return Q4_ENGRAM_ASYNC_ERR_INVALID;
+    }
+    if (parent_idx != NULL && !ea_parent_is_valid_tree(parent_idx, n_tok)) {
         return Q4_ENGRAM_ASYNC_ERR_INVALID;
     }
 
@@ -1335,7 +1373,11 @@ static int ea_submit_window(q4_engram_async_t *a,
     slot->t_m2      = t_m2;
     slot->t_m1      = t_m1;
     slot->n_tok     = (uint32_t)n_tok;
+    slot->is_tree   = (parent_idx != NULL);
     memcpy(slot->tokens, tokens, n_tok * sizeof(int32_t));
+    if (parent_idx != NULL) {
+        memcpy(slot->parent_idx, parent_idx, n_tok * sizeof(uint8_t));
+    }
     slot->submit_ns = q4_now_ns();
     slot->err       = Q4_ENGRAM_ASYNC_OK;
     slot->work_ns   = 0ULL;
@@ -1374,7 +1416,7 @@ int q4_engram_async_submit_tokens(q4_engram_async_t *a,
         size_t pos = start_idx + i;
         win[i] = (pos < hist_len) ? hist_tokens[pos] : -1;
     }
-    return ea_submit_window(a, tm2, tm1, win, n_tok, out_ticket);
+    return ea_submit_window(a, tm2, tm1, win, NULL, n_tok, out_ticket);
 }
 
 int q4_engram_async_submit_speculative(q4_engram_async_t *a,
@@ -1383,7 +1425,21 @@ int q4_engram_async_submit_speculative(q4_engram_async_t *a,
                                        const int32_t *draft_tokens,
                                        size_t n_draft,
                                        uint64_t *out_ticket) {
-    return ea_submit_window(a, t_m2, t_m1, draft_tokens, n_draft, out_ticket);
+    return ea_submit_window(a, t_m2, t_m1, draft_tokens, NULL, n_draft, out_ticket);
+}
+
+int q4_engram_async_submit_tree(q4_engram_async_t *a,
+                                int32_t t_m2,
+                                int32_t t_m1,
+                                const int32_t *tree_tokens,
+                                const uint8_t *parent_idx,
+                                size_t n_nodes,
+                                uint64_t *out_ticket) {
+    if (!parent_idx) {
+        if (out_ticket) *out_ticket = 0ULL;
+        return Q4_ENGRAM_ASYNC_ERR_INVALID;
+    }
+    return ea_submit_window(a, t_m2, t_m1, tree_tokens, parent_idx, n_nodes, out_ticket);
 }
 
 static int ea_copy_and_release(q4_engram_async_t *a, ea_slot_t *s, uint64_t ticket,
@@ -1524,14 +1580,36 @@ int q4_engram_async_collect(q4_engram_async_t *a,
     }
 }
 
-int q4_engram_async_collect_prefix(q4_engram_async_t *a,
-                                   int32_t t_m2,
-                                   int32_t t_m1,
-                                   const int32_t *tokens,
-                                   size_t n_tok,
-                                   float *out_fp32,
-                                   size_t out_floats) {
+static bool ea_slot_matches_request(const ea_slot_t *s,
+                                    int32_t t_m2, int32_t t_m1,
+                                    const int32_t *tokens,
+                                    const uint8_t *parent_idx,
+                                    size_t n_tok) {
+    if (s->t_m2 != t_m2 || s->t_m1 != t_m1 || (size_t)s->n_tok < n_tok) return false;
+    if (memcmp(s->tokens, tokens, n_tok * sizeof(int32_t)) != 0) return false;
+    if (parent_idx == NULL) {
+        /* Linear request: accept linear slot OR tree slot whose prefix [0..n_tok-1] is strictly linear */
+        return !s->is_tree || ea_parent_is_linear(s->parent_idx, n_tok);
+    }
+    /* Tree request: exact parent topology match (or linear slot for strictly linear tree) */
+    if (s->is_tree) {
+        return memcmp(s->parent_idx, parent_idx, n_tok * sizeof(uint8_t)) == 0;
+    }
+    return ea_parent_is_linear(parent_idx, n_tok);
+}
+
+static int ea_collect_matched(q4_engram_async_t *a,
+                              int32_t t_m2,
+                              int32_t t_m1,
+                              const int32_t *tokens,
+                              const uint8_t *parent_idx,
+                              size_t n_tok,
+                              float *out_fp32,
+                              size_t out_floats) {
     if (!a || !tokens || n_tok == 0u || n_tok > (size_t)a->max_tok || !out_fp32) {
+        return Q4_ENGRAM_ASYNC_ERR_INVALID;
+    }
+    if (parent_idx != NULL && !ea_parent_is_valid_tree(parent_idx, n_tok)) {
         return Q4_ENGRAM_ASYNC_ERR_INVALID;
     }
     const uint64_t want_hint = ea_prefix_hint(t_m2, t_m1, tokens[0]);
@@ -1575,11 +1653,9 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
                     memory_order_acq_rel, memory_order_acquire)) {
                 continue;
             }
-            /* Exclusive transient probe: exact race-free prefix verification without falsely
+            /* Exclusive transient probe: exact race-free prefix/tree verification without falsely
              * exposing terminal COLLECTING to concurrent collect()/cancel()/cancel_all() callers. */
-            if (s->t_m2 == t_m2 && s->t_m1 == t_m1 &&
-                (size_t)s->n_tok >= n_tok &&
-                memcmp(s->tokens, tokens, n_tok * sizeof(int32_t)) == 0) {
+            if (ea_slot_matches_request(s, t_m2, t_m1, tokens, parent_idx, n_tok)) {
                 atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING), memory_order_release);
                 const uint64_t wait_ns = q4_now_ns() - t_wait0;
                 int rc = ea_copy_and_release(a, s, ticket, n_tok, out_fp32, out_floats, wait_ns);
@@ -1589,7 +1665,7 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
                 }
                 return rc;
             }
-            /* Hash collision or shorter slot: restore READY cleanly */
+            /* Hash collision, topology mismatch, or shorter slot: restore READY cleanly */
             atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_READY), memory_order_release);
             pthread_mutex_lock(&a->done_mu);
             pthread_cond_broadcast(&a->done_cv);
@@ -1598,15 +1674,13 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
         }
 
         if (st == EA_STATE_QUEUED) {
-            /* Claim transient PROBING without mutating queued_count unless prefix matches. */
+            /* Claim transient PROBING without mutating queued_count unless prefix/tree matches. */
             if (!atomic_compare_exchange_strong_explicit(
                     &s->ctrl, &c, EA_CTRL_MAKE(ticket, EA_STATE_PROBING),
                     memory_order_acq_rel, memory_order_acquire)) {
                 continue;
             }
-            if (s->t_m2 == t_m2 && s->t_m1 == t_m1 &&
-                (size_t)s->n_tok >= n_tok &&
-                memcmp(s->tokens, tokens, n_tok * sizeof(int32_t)) == 0) {
+            if (ea_slot_matches_request(s, t_m2, t_m1, tokens, parent_idx, n_tok)) {
                 atomic_store_explicit(&s->ctrl, EA_CTRL_MAKE(ticket, EA_STATE_COLLECTING), memory_order_release);
                 atomic_fetch_sub_explicit(&a->queued_count, 1u, memory_order_acq_rel);
                 atomic_fetch_add_explicit(&a->stat_inline_stolen, 1ULL, memory_order_relaxed);
@@ -1633,6 +1707,28 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
 
     atomic_fetch_add_explicit(&a->stat_prefix_misses, 1ULL, memory_order_relaxed);
     return 0;
+}
+
+int q4_engram_async_collect_prefix(q4_engram_async_t *a,
+                                   int32_t t_m2,
+                                   int32_t t_m1,
+                                   const int32_t *tokens,
+                                   size_t n_tok,
+                                   float *out_fp32,
+                                   size_t out_floats) {
+    return ea_collect_matched(a, t_m2, t_m1, tokens, NULL, n_tok, out_fp32, out_floats);
+}
+
+int q4_engram_async_collect_tree(q4_engram_async_t *a,
+                                 int32_t t_m2,
+                                 int32_t t_m1,
+                                 const int32_t *tree_tokens,
+                                 const uint8_t *parent_idx,
+                                 size_t n_nodes,
+                                 float *out_fp32,
+                                 size_t out_floats) {
+    if (!parent_idx) return Q4_ENGRAM_ASYNC_ERR_INVALID;
+    return ea_collect_matched(a, t_m2, t_m1, tree_tokens, parent_idx, n_nodes, out_fp32, out_floats);
 }
 
 int q4_engram_async_cancel(q4_engram_async_t *a, uint64_t ticket) {

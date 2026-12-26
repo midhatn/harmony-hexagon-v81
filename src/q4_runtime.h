@@ -1675,7 +1675,17 @@ uint32_t q4_ecache_compute_flush_thresh(uint32_t n_tasks,
                                         int num_threads,
                                         bool need_sync,
                                         bool no_batch_flush);
-/* #963/#965: Engine v1.3.0 D0.5 6-slot non-evicting dma40 staging ring + 2-lane queue + atomic CAS */
+/* #963/#965: Engine v1.3.0 D0.5 6-slot non-evicting dma40/T1 staging ring + 2-lane queue + atomic CAS */
+bool     q4_d05_chunks_fit_all_experts(const q4_expert_desc_t *experts,
+                                       uint32_t n_experts,
+                                       const q4_rpc_chunk_desc_t *chunks,
+                                       uint32_t n_chunks);
+bool     q4_d05_carve_staging_chunk(q4_rpc_chunk_desc_t *chunks,
+                                    uint32_t n_chunks,
+                                    bool require_ext40,
+                                    uint32_t max_exp_aligned_bytes,
+                                    q4_rpc_chunk_desc_t *out_stg_desc,
+                                    uint32_t *out_chunk_idx);
 uint32_t q4_ecache_attach_d05_staging(q4_expert_cache_t *ec,
                                       const q4_rpc_chunk_desc_t *stg_chunk);
 uint32_t q4_ecache_d05_staging_count(const q4_expert_cache_t *ec);
@@ -3607,6 +3617,13 @@ typedef struct q4_spec_tier0_proposer {
 void         q4_engine_set_tier0_proposer(q4_engine_t *eng, const q4_spec_tier0_proposer_t *prop);
 bool         q4_engine_get_tier0_proposer(const q4_engine_t *eng, q4_spec_tier0_proposer_t *out);
 
+struct q4_v8_orchestrator;
+struct q4_spec_turbo;
+void                       q4_engine_set_v8_orchestrator(q4_engine_t *eng, struct q4_v8_orchestrator *orch);
+struct q4_v8_orchestrator *q4_engine_v8_orchestrator(const q4_engine_t *eng);
+void                       q4_engine_set_spec_turbo(q4_engine_t *eng, struct q4_spec_turbo *st);
+struct q4_spec_turbo      *q4_engine_spec_turbo(const q4_engine_t *eng);
+
 int          q4_engine_state_checkpoint(q4_engine_t *eng, uint32_t pos);
 int          q4_engine_state_rollback(q4_engine_t *eng, uint32_t target_pos);
 int          q4_engine_state_commit(q4_engine_t *eng, uint32_t n_keep, uint32_t total_k);
@@ -4744,6 +4761,9 @@ int          q4_engine_prefetch_prompt_ple(q4_engine_t *eng, const int32_t *prom
 int          q4_engine_prefetch_ple_chunk(q4_engine_t *eng, const int32_t *hist_tokens,
                                           size_t hist_len, uint32_t start_pos,
                                           uint32_t n_tok, uint32_t max_workers);
+int          q4_engine_prefetch_ple_tree(q4_engine_t *eng, const q4_spec_tree_t *tree,
+                                         const int32_t *hist_tokens, size_t hist_len,
+                                         uint32_t start_pos, uint32_t max_workers);
 void         q4_engine_ple_prefetch_clear(q4_engine_t *eng);
 double       q4_engine_ple_ovl_saved_ms(const q4_engine_t *eng);
 uint64_t     q4_engine_ple_ovl_hits(const q4_engine_t *eng);

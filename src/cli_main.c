@@ -133,7 +133,7 @@ static void print_usage(const char *prog) {
         "  --vk-qsa-tile / --no-vk-qsa-tile Opt-in EG-B11 Adreno VK_QCOM_tile_memory_heap QSA FlashAttention (env Q4_VK_QSA_TILE=1, def: off)\n"
         "  --bench-vk-qsa-tile         Standalone EG-B11 live Vulkan QSA tile-heap vs dev-local vs CPU microbench\n"
         "  --kv-grow-reserve <15..85>  Hot MoE Zipf retention floor %% protected during --kv-grow reclaim (def: 35)\n"
-        "  --prefetch-d05 off|on|auto  Engine v1.3.0 Harmony D0.5 adaptive UFS 4.1 MoE prefetch (env Q4_PREFETCH_D05, def: off)\n"
+        "  --prefetch-d05 off|on|auto  Engine v1.3.0 Harmony D0.5/EG-B4 adaptive UFS 4.1 MoE prefetch (env Q4_PREFETCH_D05, def: auto)\n"
         "  --bench-gdn-hmx-pp          Run live DSP kernel_id=12 GDN A/B microbench (K=64 & K=128, HVX bt32 vs HMX PP + cos)\n"
         "  --bench-kernel <id>         Run live DSP bench_kernel <id> (use_ref=1 vs 0; opt --bench-kernel-k <K> --bench-kernel-iters <N>)\n"
         "  --bench                     Run prefill + decode benchmark (table + JSON)\n"

@@ -1058,6 +1058,173 @@ uint32_t q4_v8_orchestrator_pld_draft(q4_v8_orchestrator_t *orch,
     return drafted;
 }
 
+int q4_v8_orchestrator_bind_tokenizer(q4_v8_orchestrator_t *orch,
+                                      q4_spec_turbo_encode_fn enc_fn,
+                                      q4_spec_turbo_decode_fn dec_fn,
+                                      void *tok_user,
+                                      q4_spec_turbo_gram_mode_t gram_mode) {
+    if (!orch) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    int rc = Q4_SPEC_TURBO_OK;
+    pthread_mutex_lock(&orch->spec_mu);
+    if (orch->spec_turbo) {
+        if (!enc_fn || !dec_fn || gram_mode == Q4_SPEC_TURBO_GRAM_OFF) {
+            rc = q4_spec_turbo_bind_grammar(orch->spec_turbo, NULL);
+        } else {
+            q4_spec_turbo_gram_cfg_t gcfg;
+            q4_spec_turbo_gram_cfg_default(&gcfg);
+            gcfg.mode            = gram_mode;
+            gcfg.encode_fn       = enc_fn;
+            gcfg.decode_fn       = dec_fn;
+            gcfg.tok_user        = tok_user;
+            gcfg.load_harmony_34 = true;
+            rc = q4_spec_turbo_bind_grammar(orch->spec_turbo, &gcfg);
+        }
+    }
+    pthread_mutex_unlock(&orch->spec_mu);
+    return rc;
+}
+
+int q4_v8_orchestrator_spec_turbo_draft(q4_v8_orchestrator_t *orch,
+                                        int32_t anchor_tok,
+                                        const int32_t *query_tail,
+                                        size_t query_len,
+                                        uint32_t max_k,
+                                        float ufs_spill_pressure,
+                                        q4_spec_turbo_draft_t *out_draft) {
+    if (out_draft) memset(out_draft, 0, sizeof(*out_draft));
+    if (!orch || !out_draft) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    if (max_k == 0u) return Q4_SPEC_TURBO_OK;
+
+    bool enabled = false;
+    pthread_rwlock_rdlock(&orch->cfg_rwlock);
+    enabled = orch->cfg.enable_pld_turbo;
+    pthread_rwlock_unlock(&orch->cfg_rwlock);
+    if (!enabled) return Q4_SPEC_TURBO_OK;
+
+    int rc = Q4_SPEC_TURBO_OK;
+    bool ran = false;
+    uint32_t drafted = 0u;
+    pthread_mutex_lock(&orch->spec_mu);
+    if (orch->spec_turbo) {
+        ran = true;
+        rc = q4_spec_turbo_draft(orch->spec_turbo, anchor_tok, query_tail, query_len,
+                                 ufs_spill_pressure, -1.0f, out_draft);
+        if (rc == Q4_SPEC_TURBO_OK && out_draft->n_draft > 0u) {
+            if (out_draft->n_draft > max_k) {
+                /* Safe DFS pre-order truncation: parent[i] < i preserves ancestor-closed invariant. */
+                out_draft->n_draft = max_k;
+                if (out_draft->is_tree) {
+                    bool any_branch = false;
+                    for (uint32_t i = 0u; i < out_draft->n_draft; i++) {
+                        for (uint32_t j = i + 1u; j < out_draft->n_draft; j++) {
+                            if (out_draft->parent[j] == out_draft->parent[i]) {
+                                any_branch = true;
+                                break;
+                            }
+                        }
+                        if (any_branch) break;
+                    }
+                    out_draft->is_tree = any_branch;
+                    if (!any_branch) out_draft->n_branches = 1u;
+                }
+            }
+            drafted = out_draft->n_draft;
+        }
+    }
+    pthread_mutex_unlock(&orch->spec_mu);
+
+    if (ran) {
+        atomic_fetch_add_explicit(&orch->pld_draft_calls, 1ULL, memory_order_relaxed);
+        if (drafted > 0u) {
+            atomic_fetch_add_explicit(&orch->pld_draft_hits, 1ULL, memory_order_relaxed);
+            atomic_fetch_add_explicit(&orch->pld_draft_tokens, (uint64_t)drafted, memory_order_relaxed);
+        }
+    }
+    return rc;
+}
+
+bool q4_v8_orchestrator_spec_turbo_can_draft(q4_v8_orchestrator_t *orch,
+                                             const int32_t *query_tail,
+                                             size_t query_len,
+                                             uint32_t min_pld_match_len) {
+    if (!orch) return false;
+    bool enabled = false;
+    pthread_rwlock_rdlock(&orch->cfg_rwlock);
+    enabled = orch->cfg.enable_pld_turbo;
+    pthread_rwlock_unlock(&orch->cfg_rwlock);
+    if (!enabled) return false;
+
+    bool can_hit = false;
+    pthread_mutex_lock(&orch->spec_mu);
+    if (orch->spec_turbo) {
+        q4_spec_turbo_grammar_t *g = q4_spec_turbo_get_grammar(orch->spec_turbo);
+        if (g) {
+            int32_t gtoks[4];
+            int8_t  gpar[4];
+            uint8_t gdep[4];
+            if (q4_spec_turbo_grammar_draft(g, 4u, gtoks, gpar, gdep, NULL) > 0u) {
+                can_hit = true;
+            }
+        }
+        if (!can_hit) {
+            q4_spec_turbo_pld_t *pld = q4_spec_turbo_get_pld(orch->spec_turbo);
+            if (pld && query_tail && query_len >= 2u) {
+                q4_spec_turbo_pld_match_t pm;
+                if (q4_spec_turbo_pld_draft(pld, query_tail, query_len, 4u, &pm) > 0u &&
+                    pm.match_len >= min_pld_match_len) {
+                    can_hit = true;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&orch->spec_mu);
+    return can_hit;
+}
+
+int q4_v8_orchestrator_spec_turbo_commit(q4_v8_orchestrator_t *orch,
+                                         const int32_t *tokens,
+                                         size_t n_tokens) {
+    if (!orch || (!tokens && n_tokens > 0u)) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    if (n_tokens == 0u) return Q4_SPEC_TURBO_OK;
+
+    bool enabled = false;
+    pthread_rwlock_rdlock(&orch->cfg_rwlock);
+    enabled = orch->cfg.enable_pld_turbo;
+    pthread_rwlock_unlock(&orch->cfg_rwlock);
+    if (!enabled) return Q4_SPEC_TURBO_OK;
+
+    int rc = Q4_SPEC_TURBO_OK;
+    pthread_mutex_lock(&orch->spec_mu);
+    if (orch->spec_turbo) {
+        rc = q4_spec_turbo_commit_tokens(orch->spec_turbo, tokens, n_tokens);
+    }
+    pthread_mutex_unlock(&orch->spec_mu);
+    return rc;
+}
+
+void q4_v8_orchestrator_spec_turbo_reset_grammar(q4_v8_orchestrator_t *orch) {
+    if (!orch) return;
+    pthread_mutex_lock(&orch->spec_mu);
+    if (orch->spec_turbo) {
+        q4_spec_turbo_grammar_t *g = q4_spec_turbo_get_grammar(orch->spec_turbo);
+        if (g) q4_spec_turbo_grammar_reset(g);
+    }
+    pthread_mutex_unlock(&orch->spec_mu);
+}
+
+uint64_t q4_v8_orchestrator_pld_total_pushed(const q4_v8_orchestrator_t *orch) {
+    if (!orch) return 0ULL;
+    q4_v8_orchestrator_t *m = (q4_v8_orchestrator_t *)orch;
+    uint64_t pushed = 0ULL;
+    pthread_mutex_lock(&m->spec_mu);
+    if (m->spec_turbo) {
+        q4_spec_turbo_pld_t *pld = q4_spec_turbo_get_pld(m->spec_turbo);
+        if (pld) pushed = q4_spec_turbo_pld_total_pushed(pld);
+    }
+    pthread_mutex_unlock(&m->spec_mu);
+    return pushed;
+}
+
 /* =========================================================================
  * 6. Thread-Safe Telemetry & `GET /v1/harmony/v8-status` JSON Serializer
  * ========================================================================= */

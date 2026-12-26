@@ -2900,6 +2900,25 @@ q4_spec_turbo_radix_t *q4_spec_turbo_get_radix(q4_spec_turbo_t *st) {
     return st ? st->radix : NULL;
 }
 
+int q4_spec_turbo_bind_grammar(q4_spec_turbo_t *st,
+                               const q4_spec_turbo_gram_cfg_t *gcfg) {
+    if (!st) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    if (!gcfg || gcfg->mode == Q4_SPEC_TURBO_GRAM_OFF) {
+        q4_spec_turbo_grammar_destroy(st->grammar);
+        st->grammar            = NULL;
+        st->cfg.enable_grammar = false;
+        st->cfg.grammar.mode   = Q4_SPEC_TURBO_GRAM_OFF;
+        return Q4_SPEC_TURBO_OK;
+    }
+    q4_spec_turbo_grammar_t *ng = q4_spec_turbo_grammar_create(gcfg);
+    if (!ng) return Q4_SPEC_TURBO_ERR_NOMEM;
+    q4_spec_turbo_grammar_destroy(st->grammar);
+    st->grammar            = ng;
+    st->cfg.grammar        = *gcfg;
+    st->cfg.enable_grammar = true;
+    return Q4_SPEC_TURBO_OK;
+}
+
 int q4_spec_turbo_ingest_context(q4_spec_turbo_t *st,
                                  const int32_t *tokens,
                                  size_t n_tokens,

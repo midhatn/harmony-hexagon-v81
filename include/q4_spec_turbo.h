@@ -506,6 +506,11 @@ q4_spec_turbo_pld_t     *q4_spec_turbo_get_pld(q4_spec_turbo_t *st);
 q4_spec_turbo_grammar_t *q4_spec_turbo_get_grammar(q4_spec_turbo_t *st);
 q4_spec_turbo_radix_t   *q4_spec_turbo_get_radix(q4_spec_turbo_t *st);
 
+/* Attach, replace, or detach the zero-entropy Grammar/Tool-Call Auto-Drafter
+ * (pass gcfg == NULL or mode == Q4_SPEC_TURBO_GRAM_OFF to disable & free). */
+int              q4_spec_turbo_bind_grammar(q4_spec_turbo_t *st,
+                                            const q4_spec_turbo_gram_cfg_t *gcfg);
+
 /* Ingest prompt, RAG, Office, or session context into the PLD/SAM ring (0 reallocs). */
 int              q4_spec_turbo_ingest_context(q4_spec_turbo_t *st,
                                               const int32_t *tokens,
