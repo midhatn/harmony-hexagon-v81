@@ -10,6 +10,7 @@ compiled host C11 `libq4_dequant.so` (`dsp/q4_dequant_ref.c` +
 from __future__ import annotations
 
 import ctypes
+import math
 import mmap
 import os
 import struct
@@ -17,7 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional for pure-NumPy .q4rm unit tests
+    torch = None  # type: ignore[assignment]
 
 DEFAULT_LIB_PATH = Path(__file__).resolve().parent / "libq4_dequant.so"
 
@@ -38,6 +43,14 @@ Q4_EFLAG_FWHT_RUDIN_SHAPIRO = 1 << 9
 
 Q4_MODEL_FLAG_NORM_PLUS_ONE = 1 << 3
 Q4_MODEL_FLAG_SSM_A_NEGATED = 1 << 4
+
+# Canonical 2-plane int8row embed_tokens ABI constants (include/q4_format.h)
+Q4_QT_Q8_0 = 11
+Q4_QT_HVX_Q8_G64 = 40
+Q4_LAYOUT_ROW_MAJOR = 3
+Q4_SCALE_FP16 = 0
+Q4_SCALE_BF16 = 1
+Q4_SCALE_FP32 = 2
 
 
 class BridgeExpertSpec(ctypes.Structure):
@@ -248,10 +261,17 @@ class Q4RMReader:
 
     def __init__(self, path: str | Path, lib_path: str | Path | None = None):
         self.path = Path(path)
-        self._lib = _get_lib(lib_path)
+        self._lib_path = lib_path
+        resolved_lib = Path(lib_path or os.environ.get("HARMONY_DEQUANT_LIB", str(DEFAULT_LIB_PATH)))
+        # Load eagerly when explicitly requested or already built; defer when only pure-NumPy
+        # 2-plane int8row decode is exercised without a precompiled shared library.
+        if lib_path is not None or resolved_lib.is_file():
+            self._lib = _get_lib(lib_path)
+        else:
+            self._lib = None
         self._fd = os.open(str(self.path), os.O_RDONLY)
         self._size = os.fstat(self._fd).st_size
-        self._mm = mmap.mmap(self._fd, self._size, prot=mmap.PROT_READ)
+        self._mm = mmap.mmap(self._fd, self._size, access=mmap.ACCESS_READ)
         self._arr = np.frombuffer(self._mm, dtype=np.uint8)
         self._base_ptr = int(self._arr.ctypes.data)
 
@@ -272,23 +292,29 @@ class Q4RMReader:
             foff, bsz = rec[0], rec[1]
             dims = rec[2:6]
             plane_off = rec[6:12]
-            tflags, fseed, _tcrc, _rhint = rec[18:22]
+            plane_size = rec[12:18]
+            tflags, fseed, _tcrc, rhint = rec[18:22]
             tid, lid, qt, fwht = rec[22:26]
-            lm, nd, _npl, _sdtype = rec[26:30]
-            _grp, seb, _swz = rec[30:33]
+            lm, nd, npl, sdtype = rec[26:30]
+            grp, seb, _swz = rec[30:33]
             self.tensors[(lid, tid)] = {
                 "file_offset": foff,
                 "byte_size": bsz,
                 "dims": dims,
                 "plane_off": plane_off,
+                "plane_size": plane_size,
                 "flags": tflags,
                 "fwht_seed": fseed,
+                "region_hint": rhint,
                 "tid": tid,
                 "lid": lid,
                 "qtype": qt,
                 "fwht_block_size": fwht,
                 "layout_mode": lm,
                 "n_dims": nd,
+                "n_planes": npl,
+                "scale_dtype": sdtype,
+                "group_size": grp,
                 "scale_exp_bias": seb,
             }
 
@@ -319,8 +345,93 @@ class Q4RMReader:
                 "fwht_seed": rec[32],
             })
 
+    @staticmethod
+    def _is_two_plane_int8row(t: dict[str, Any]) -> bool:
+        return (
+            int(t.get("n_planes", 1)) == 2
+            and int(t["layout_mode"]) == Q4_LAYOUT_ROW_MAJOR
+            and int(t["qtype"]) in (Q4_QT_HVX_Q8_G64, Q4_QT_Q8_0)
+        )
+
+    def _ensure_lib(self):
+        if self._lib is None:
+            self._lib = _get_lib(self._lib_path)
+        return self._lib
+
+    def _dequant_two_plane_int8row(self, t: dict[str, Any], lid: int, tid: int) -> np.ndarray:
+        """Exact 0-ULP decode of V7 FITQ 2.0 2-plane int8row tensors (matches src/engram_ufs.c).
+
+        Plane 0: int8[n_rows, n_cols] (signed codes, bit-exact (u8 ^ 0x80).view(int8))
+        Plane 1: per-row scale[n_rows] in FP16 (scale_dtype=0), BF16 (1), or FP32 (2).
+        """
+        dims = t["dims"]
+        n_cols = int(dims[0])
+        n_rows = int(dims[1]) if dims[1] > 0 else 1
+        if n_rows <= 0 or n_cols <= 0:
+            raise RuntimeError(f"Invalid int8row dims={dims} for lid={lid} tid={tid}")
+
+        foff = int(t["file_offset"])
+        bsz = int(t["byte_size"])
+        if foff < 0 or bsz <= 0 or foff + bsz > self._size:
+            raise RuntimeError(
+                f"Tensor bounds out of file range for lid={lid} tid={tid}: off={foff} size={bsz} file={self._size}"
+            )
+
+        p0_off = int(t["plane_off"][0])
+        p1_off = int(t["plane_off"][1])
+        p0_sz = int(t["plane_size"][0])
+        p1_sz = int(t["plane_size"][1])
+        sdtype = int(t.get("scale_dtype", Q4_SCALE_FP16))
+        if sdtype == Q4_SCALE_FP16:
+            sc_elem = 2
+        elif sdtype == Q4_SCALE_FP32:
+            sc_elem = 4
+        elif sdtype == Q4_SCALE_BF16:
+            sc_elem = 2
+        else:
+            raise RuntimeError(f"Unsupported int8row scale_dtype={sdtype} for lid={lid} tid={tid}")
+
+        need_p0 = n_rows * n_cols
+        need_p1 = n_rows * sc_elem
+        if (
+            p0_off < 0
+            or p1_off < 0
+            or p0_sz < need_p0
+            or p1_sz < need_p1
+            or p0_off + need_p0 > bsz
+            or p1_off + need_p1 > bsz
+        ):
+            raise RuntimeError(
+                f"2-plane int8row bounds invalid for lid={lid} tid={tid}: "
+                f"p0=({p0_off},{p0_sz}/{need_p0}) p1=({p1_off},{p1_sz}/{need_p1}) byte_size={bsz}"
+            )
+
+        q_i8 = np.frombuffer(self._mm, dtype=np.int8, count=need_p0, offset=foff + p0_off).reshape(n_rows, n_cols)
+        if sdtype == Q4_SCALE_FP16:
+            scales = np.frombuffer(self._mm, dtype="<f2", count=n_rows, offset=foff + p1_off).astype(np.float32)
+        elif sdtype == Q4_SCALE_FP32:
+            scales = np.frombuffer(self._mm, dtype="<f4", count=n_rows, offset=foff + p1_off).astype(
+                np.float32, copy=True
+            )
+        else:
+            u16 = np.frombuffer(self._mm, dtype="<u2", count=n_rows, offset=foff + p1_off)
+            scales = (u16.astype(np.uint32) << np.uint32(16)).view("<f4")
+
+        if not np.all(np.isfinite(scales)):
+            raise RuntimeError(f"Non-finite int8row row scale detected for lid={lid} tid={tid}")
+
+        seb = int(t.get("scale_exp_bias", 0))
+        if seb != 0:
+            scales = (scales * np.float32(math.ldexp(1.0, -seb))).astype(np.float32, copy=False)
+
+        out = (q_i8.astype(np.float32) * scales[:, None]).astype(np.float32, copy=False)
+        return out[0] if dims[1] == 0 else out
+
     def dequant_tensor(self, lid: int, tid: int) -> np.ndarray:
         t = self.tensors[(lid, tid)]
+        if self._is_two_plane_int8row(t):
+            return self._dequant_two_plane_int8row(t, lid, tid)
+        lib = self._ensure_lib()
         dims = t["dims"]
         n_cols = int(dims[0])
         n_rows = int(dims[1]) if dims[1] > 0 else 1
@@ -337,8 +448,8 @@ class Q4RMReader:
             raise RuntimeError(
                 f"Tensor bounds out of file range for lid={lid} tid={tid}: off={foff} size={bsz} file={self._size}"
             )
-        if hasattr(self._lib, "q4_bridge_dequant_matrix_bounded"):
-            rc = self._lib.q4_bridge_dequant_matrix_bounded(
+        if hasattr(lib, "q4_bridge_dequant_matrix_bounded"):
+            rc = lib.q4_bridge_dequant_matrix_bounded(
                 t["qtype"],
                 t["layout_mode"],
                 t["flags"] & Q4_QMODE_MASK,
@@ -354,7 +465,7 @@ class Q4RMReader:
                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             )
         else:
-            rc = self._lib.q4_bridge_dequant_matrix(
+            rc = lib.q4_bridge_dequant_matrix(
                 t["qtype"],
                 t["layout_mode"],
                 t["flags"] & Q4_QMODE_MASK,
@@ -374,6 +485,7 @@ class Q4RMReader:
 
     def dequant_layer_experts(self, layer_idx: int) -> tuple[np.ndarray, np.ndarray]:
         """Return (gate_up_proj [256, 1024, 2048] fp32, down_proj [256, 2048, 512] fp32)."""
+        lib = self._ensure_lib()
         n_exp = self.n_experts
         gate_up = np.empty((n_exp, 1024, 2048), dtype=np.float32)
         down = np.empty((n_exp, 2048, 512), dtype=np.float32)
@@ -399,7 +511,7 @@ class Q4RMReader:
             sp.layout_mode = ed["layout_mode"]
             sp.scale_exp_bias = ed["scale_exp_bias"]
 
-        rc = self._lib.q4_bridge_dequant_layer_experts(
+        rc = lib.q4_bridge_dequant_layer_experts(
             ctypes.c_void_p(self._base_ptr),
             specs,
             n_exp,
@@ -411,6 +523,12 @@ class Q4RMReader:
         if rc != 0:
             raise RuntimeError(f"dequant_layer_experts failed rc={rc} L{layer_idx}")
         return gate_up, down
+
+    def __enter__(self) -> Q4RMReader:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def close(self):
         self._arr = None
