@@ -668,6 +668,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                     st[(size_t)t * 64u + i] = (float)sin(ang);
                 }
             }
+            q4_img_fastrpc_sync_dmabuf_write(t1_fd);
         } else {
             if (t1_buf) q4_img_fastrpc_free_buf(rpc, t1_buf, t1_fd, tot, t1_va40);
             t1_buf = NULL;
@@ -774,6 +775,15 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                 /* Leave x_dsp_resident intact for post-loop flush in case host short-circuited! */
                 rc = trc;
                 layer_done_dsp = true;
+            } else {
+                int32_t err_aee = 0, err_st = 0;
+                q4_img_fastrpc_get_last_error(rpc, &err_aee, &err_st);
+                fprintf(stderr,
+                        "[q4-img][WARN] q4_img_fastrpc_te_layer failed: layer=%u rc=%d aee=%d dsp_status=%d "
+                        "n_tok=%u n_valid=%u H=%u M=%u fused_etn2=%d va40=%d scr_bytes=%zu (falling back)\n",
+                        l, trc, (int)err_aee, (int)err_st,
+                        n_tok, n_valid, QWEN3_TE_DIM, QWEN3_TE_MLP_DIM,
+                        ly->has_fused_gate_up ? 1 : 0, s_va40 ? 1 : 0, scr_bytes);
             }
         }
 
@@ -862,13 +872,9 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             if (rc == Q4_IMG_OK) {
                 q4_img_rmsnorm_rows(X, post_n, h_buf, n_tok, QWEN3_TE_DIM, norm_eps);
                 if (ly->has_fused_gate_up) {
-                    if (tg->byte_size > (uint64_t)SIZE_MAX ||
-                        q4_img_flux2k_v8_swiglu_cv2_ref(s_host + off_g, (size_t)tg->byte_size,
-                                                        h_buf, n_tok, Q4_IMG_ETN2_OUT_F32,
-                                                        G, QWEN3_TE_MLP_DIM,
-                                                        NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
-                        rc = Q4_IMG_ERR_FORMAT;
-                    }
+                    rc = q4_img_cv2_etn2_swiglu_f32(lrpc, tg, s_host + off_g,
+                                                    s_va ? (s_va + off_g) : 0ULL, s_va40,
+                                                    h_buf, G, n_tok, QWEN3_TE_MLP_DIM, io_pcycles);
                 } else {
                     rc = q4_img_linear_q(lrpc, tg, s_host + off_g, s_va ? (s_va + off_g) : 0ULL, s_va40,
                                          NULL, h_buf, G, n_tok, QWEN3_TE_MLP_DIM, false, io_pcycles);

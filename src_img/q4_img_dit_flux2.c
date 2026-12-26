@@ -3097,16 +3097,19 @@ static int f2_run_double_block_t1_svd(q4_img_flux2_dit_t *d, const flux2_dbl_idx
                     } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
                         rc = drc;
                         break;
+                    } else {
+                        int32_t err_aee = 0, err_st = 0;
+                        q4_img_fastrpc_get_last_error(d->rpc, &err_aee, &err_st);
+                        fprintf(stderr,
+                                "[q4-img][WARN] f2_t1_svd ETN2 FastRPC failed: rc=%d aee=%d dsp_status=%d "
+                                "M=%u N=%u K=%u va40=%d (streaming CPU fallback)\n",
+                                drc, (int)err_aee, (int)err_st, cnt, td->dims[0], td->dims[1], s_va40 ? 1 : 0);
                     }
                 }
                 if (!done_dsp) {
-                    if (td->byte_size > (uint64_t)SIZE_MAX ||
-                        q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td->byte_size, mod_b, cnt,
-                                                        Q4_IMG_ETN2_OUT_F32, mlp_g, M,
-                                                        NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
-                        rc = Q4_IMG_ERR_FORMAT;
-                        break;
-                    }
+                    rc = q4_img_cv2_etn2_swiglu_f32(NULL, td, w_h, 0ULL, false,
+                                                    mod_b, mlp_g, cnt, M, io_pc);
+                    if (rc != Q4_IMG_OK) break;
                 }
             } else if (f2_make_rowslice_td(td, 0u, M, &td_g, &off_g) &&
                 f2_make_rowslice_td(td, M,  M, &td_u, &off_u)) {
@@ -3496,13 +3499,10 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
         f2_adaln_mod_mt(txt, mod_txt + 3u * H, mod_txt + 4u * H, mod_buf, n_txt, H, norm_eps);
         const q4_img_tensor_desc_t *td_tu = &d->file->tensors[db->txt_mlp_up.idx];
         if (f2_td_is_cv2_etn2(td_tu, M)) {
-            const uint8_t *w_h = s_host + (size_t)(td_tu->file_offset - db->span_off);
-            if (td_tu->byte_size > (uint64_t)SIZE_MAX ||
-                q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td_tu->byte_size, mod_buf, n_txt,
-                                                Q4_IMG_ETN2_OUT_F32, mlp_act, M,
-                                                NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
-                rc = Q4_IMG_ERR_FORMAT;
-            }
+            const uint64_t rel_tu = td_tu->file_offset - db->span_off;
+            rc = q4_img_cv2_etn2_swiglu_f32(d->rpc, td_tu, s_host + (size_t)rel_tu,
+                                            s_va ? (s_va + rel_tu) : 0ULL, s_va40,
+                                            mod_buf, mlp_act, n_txt, M, io_pc);
         } else {
             rc = f2_linear_chunked(d, &db->txt_mlp_up, db->span_off, s_host, s_va, s_va40,
                                    mod_buf, mlp_up, n_txt, 2u * M, io_pc);
@@ -3529,13 +3529,10 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
         f2_adaln_mod_mt(img, mod_img + 3u * H, mod_img + 4u * H, mod_buf, n_img, H, norm_eps);
         const q4_img_tensor_desc_t *td_iu = &d->file->tensors[db->img_mlp_up.idx];
         if (f2_td_is_cv2_etn2(td_iu, M)) {
-            const uint8_t *w_h = s_host + (size_t)(td_iu->file_offset - db->span_off);
-            if (td_iu->byte_size > (uint64_t)SIZE_MAX ||
-                q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td_iu->byte_size, mod_buf, n_img,
-                                                Q4_IMG_ETN2_OUT_F32, mlp_act, M,
-                                                NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
-                rc = Q4_IMG_ERR_FORMAT;
-            }
+            const uint64_t rel_iu = td_iu->file_offset - db->span_off;
+            rc = q4_img_cv2_etn2_swiglu_f32(d->rpc, td_iu, s_host + (size_t)rel_iu,
+                                            s_va ? (s_va + rel_iu) : 0ULL, s_va40,
+                                            mod_buf, mlp_act, n_img, M, io_pc);
         } else {
             rc = f2_linear_chunked(d, &db->img_mlp_up, db->span_off, s_host, s_va, s_va40,
                                    mod_buf, mlp_up, n_img, 2u * M, io_pc);
@@ -4207,6 +4204,13 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     rc = drc;
                     blk_done_fused = true;
                 } else {
+                    int32_t err_aee = 0, err_st = 0;
+                    q4_img_fastrpc_get_last_error(d->rpc, &err_aee, &err_st);
+                    fprintf(stderr,
+                            "[q4-img][WARN] q4_img_fastrpc_double_block failed: blk=%u rc=%d aee=%d dsp_status=%d "
+                            "n_txt=%u n_img=%u H=%u M=%u va40=%d scr_bytes=%zu (falling back)\n",
+                            idx, drc, (int)err_aee, (int)err_st,
+                            n_txt, n_img_all, H, M, s_va40 ? 1 : 0, scr_bytes);
                     dsp_fused_ok      = false;
                     rope_dsp_resident = false;
                 }
@@ -4314,6 +4318,13 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     rc = src_rc;
                     blk_done_fused = true;
                 } else {
+                    int32_t err_aee = 0, err_st = 0;
+                    q4_img_fastrpc_get_last_error(d->rpc, &err_aee, &err_st);
+                    fprintf(stderr,
+                            "[q4-img][WARN] q4_img_fastrpc_single_block failed: sgl_blk=%u rc=%d aee=%d dsp_status=%d "
+                            "n_tot=%u H=%u M=%u va40=%d scr_bytes=%zu (falling back)\n",
+                            idx - FLUX2_DIT_N_DOUBLE, src_rc, (int)err_aee, (int)err_st,
+                            n_tot, H, M, s_va40 ? 1 : 0, scr_bytes);
                     dsp_fused_ok      = false;
                     rope_dsp_resident = false;
                 }

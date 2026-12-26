@@ -182,6 +182,15 @@ int q4_img_flux2k_v8_dequant_cv2(const uint8_t *blob,
                                  float *w_out_f32,
                                  size_t w_out_elems);
 
+/* Streaming single-row Q4C2 quantized-weight dequantizer (0 malloc; applies inverse
+ * FWHT-64 if flagged, excludes companion SVD A@B so callers can stream Z=X@B^T once).
+ * Caller supplies w_row_out[h->k_cols] and optional tmp_k[h->k_cols] (required if FWHT64). */
+int q4_img_flux2k_v8_dequant_cv2_row(const q4_hmx_cv2_hdr_t *h,
+                                     const uint8_t *blob,
+                                     uint32_t row,
+                                     float *w_row_out,
+                                     float *tmp_k_opt);
+
 /* Exact FP64-accumulated portable C11 reference GEMM:
  *   Y[M, N] = epi_mul * (X[M, K] @ W_cv2[N, K]^T) + bias[N] (or += if accum != 0). */
 int q4_img_flux2k_v8_gemm_cv2_ref(const uint8_t *blob,

@@ -6896,6 +6896,201 @@ static void test_v41_flux2_speedup_parity_cv2_and_ocl_cache(void) {
         CHECK(q8_ok && bf_ok && fc_ok,
               "[v41-17h] Qwen3-4B TE decodes Q8_G64 (bias=7) & BF16 embed_tokens bit-exact & rejects corrupt/NaN");
     }
+
+    /* 17i. v4.1 Silicon Fixes: streaming Q4C2 linear_q (+SVD-r32, accum, bias, <8 MiB scratch!),
+     *      streaming MT ET_N/2 SwiGLU parity vs ref, and FastRPC last-error accessor */
+    {
+        const uint32_t M = 7u, N = 256u, N_out = 128u, K = 256u, R = 32u;
+        const uint32_t n_blk = N >> 6, ng = K >> 6, n_u = n_blk * ng;
+        const uint32_t w_off = 128u, w_b = n_u * 2048u;
+        const uint32_t s_off = (w_off + w_b + 127u) & ~127u;
+        const uint32_t s_b   = n_u * Q4_HMX_CV2_W4_META_BYTES;
+        const uint32_t a_off = (s_off + s_b + 127u) & ~127u;
+        const uint32_t a_b   = N * R * 2u;
+        const uint32_t b_off = (a_off + a_b + 127u) & ~127u;
+        const uint32_t b_b   = R * K * 2u;
+        const uint32_t tot   = (b_off + b_b + 127u) & ~127u;
+
+        uint8_t *blob   = (uint8_t *)calloc(1u, tot);
+        uint8_t *etn2   = (uint8_t *)calloc(1u, tot);
+        float   *X      = (float   *)malloc((size_t)M * K * sizeof(float));
+        float   *bias   = (float   *)malloc((size_t)N * sizeof(float));
+        float   *Y_lin  = (float   *)calloc((size_t)M * N, sizeof(float));
+        float   *Y_ref  = (float   *)calloc((size_t)M * N, sizeof(float));
+        float   *Y_acc  = (float   *)malloc((size_t)M * N * sizeof(float));
+        float   *Y_sw   = (float   *)calloc((size_t)M * N_out, sizeof(float));
+        float   *Y_swr  = (float   *)calloc((size_t)M * N_out, sizeof(float));
+        bool ok = (blob && etn2 && X && bias && Y_lin && Y_ref && Y_acc && Y_sw && Y_swr);
+        float lin_err = 0.0f, acc_err = 0.0f, sw_err = 0.0f;
+        bool fc_etn2 = false;
+        bool large_scratch_ok = false;
+
+        if (ok) {
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = 0.35f * sinf((float)i * 0.07f);
+            for (uint32_t i = 0u; i < N; i++) bias[i] = 0.1f * cosf((float)i * 0.11f);
+            for (size_t i = 0u; i < (size_t)M * N; i++) Y_acc[i] = 0.25f;
+            for (uint32_t u = 0u; u < n_u; u++) {
+                uint8_t *wd = blob + w_off + (size_t)u * 2048u;
+                for (size_t i = 0u; i < 2048u; i++) wd[i] = (uint8_t)((u * 41u + i * 17u + 3u) & 0xFFu);
+                uint16_t *meta = (uint16_t *)(blob + s_off + (size_t)u * Q4_HMX_CV2_W4_META_BYTES);
+                for (uint32_t c = 0u; c < 64u; c++) {
+                    meta[c]       = q4_img_flux2k_v8_f32_to_f16(0.25f + 0.03125f * (float)(c & 7u));
+                    meta[64u + c] = q4_hmx_cv2_pack_w4_meta(0u, 0);
+                }
+            }
+            uint16_t *A = (uint16_t *)(blob + a_off);
+            uint16_t *B = (uint16_t *)(blob + b_off);
+            for (uint32_t i = 0u; i < N * R; i++) A[i] = q4_img_flux2k_v8_f32_to_f16(0.05f * sinf((float)i * 0.19f));
+            for (uint32_t i = 0u; i < R * K; i++) B[i] = q4_img_flux2k_v8_f32_to_f16(0.05f * cosf((float)i * 0.13f));
+
+            q4_hmx_cv2_hdr_t hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic          = Q4_HMX_CV2_MAGIC;
+            hdr.version        = Q4_HMX_CV2_VERSION;
+            hdr.fmt            = (uint16_t)Q4_HMX_CV2_FMT_W4_G64_CROT;
+            hdr.flags          = Q4_HMX_CV2_FLAG_HAS_W4_COMPACT | Q4_HMX_CV2_FLAG_HAS_SVD |
+                                 Q4_HMX_CV2_FLAG_HAS_CRC32 | Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT |
+                                 Q4_HMX_CV2_FLAG_FWHT64;
+            hdr.n_rows         = N;
+            hdr.k_cols         = K;
+            hdr.k_tile         = 64u;
+            hdr.n_blk64        = n_blk;
+            hdr.n_k_chunks     = ng;
+            hdr.wgt_off        = w_off;
+            hdr.wgt_bytes      = w_b;
+            hdr.sceff_off      = s_off;
+            hdr.sceff_bytes    = s_b;
+            hdr.svd_a_off      = a_off;
+            hdr.svd_b_off      = b_off;
+            hdr.svd_rank       = (uint16_t)R;
+            hdr.svd_qtype      = (uint16_t)Q4_QT_F16;
+            hdr.scale_exp_bias = 7;
+            hdr.group_size     = 64u;
+            hdr.fwht_seed      = Q4_FWHT_SEED_CANONICAL;
+            hdr.total_bytes    = tot;
+            hdr.blk_wgt_stride = 2048u;
+            hdr.crc32_payload  = q4_img_flux2k_v8_crc32(blob + Q4_HMX_CV2_HDR_BYTES, tot - Q4_HMX_CV2_HDR_BYTES);
+            memcpy(blob, &hdr, sizeof(hdr));
+
+            q4_img_tensor_desc_t td;
+            memset(&td, 0, sizeof(td));
+            td.qtype       = (uint16_t)Q4_QT_HVX_W4_G64;
+            td.layout_mode = (uint8_t)Q4_LAYOUT_HMX_CROTON_V2;
+            td.swizzle_id  = (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4;
+            td.dims[0]     = N;
+            td.dims[1]     = K;
+            td.byte_size   = (uint64_t)tot;
+
+            if (q4_img_linear_q(NULL, &td, blob, 0ULL, false, bias, X, Y_lin, M, N, false, NULL) != Q4_IMG_OK ||
+                q4_img_flux2k_v8_gemm_cv2_ref(blob, tot, X, Y_ref, bias, M, N, 0, 1.0f) != Q4_OK ||
+                q4_img_linear_q(NULL, &td, blob, 0ULL, false, bias, X, Y_acc, M, N, true, NULL) != Q4_IMG_OK) {
+                ok = false;
+            }
+            for (size_t i = 0u; i < (size_t)M * N && ok; i++) {
+                float e1 = fabsf(Y_lin[i] - Y_ref[i]);
+                float e2 = fabsf(Y_acc[i] - (Y_ref[i] + 0.25f));
+                if (e1 > lin_err) lin_err = e1;
+                if (e2 > acc_err) acc_err = e2;
+            }
+
+            size_t out_b = 0u;
+            if (ok && q4_img_flux2k_v8_repack_cv2_to_etn2(blob, tot, etn2, tot, &out_b) == Q4_OK && out_b == tot) {
+                td.swizzle_id = (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4_ETN2;
+                if (q4_img_cv2_etn2_swiglu_f32(NULL, &td, etn2, 0ULL, false, X, Y_sw, M, N_out, NULL) != Q4_IMG_OK ||
+                    q4_img_flux2k_v8_swiglu_cv2_ref(etn2, tot, X, M, Q4_IMG_ETN2_OUT_F32,
+                                                    Y_swr, N_out, NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
+                    ok = false;
+                }
+                for (size_t i = 0u; i < (size_t)M * N_out && ok; i++) {
+                    float e = fabsf(Y_sw[i] - Y_swr[i]);
+                    if (e > sw_err) sw_err = e;
+                }
+                /* Non-ETN2 blob rejected fail-closed */
+                fc_etn2 = (q4_img_cv2_etn2_swiglu_f32(NULL, &td, blob, 0ULL, false,
+                                                      X, Y_sw, M, N_out, NULL) == Q4_IMG_ERR_FORMAT);
+            } else {
+                ok = false;
+            }
+
+            /* Real linear1 width (N=27648, K=3072, M=1): proves q4_img_linear_q NEVER mallocs
+             * a 340 MiB full FP32 weight matrix (streaming scratch < 8 MiB)! */
+            {
+                const uint32_t NL = 27648u, KL = 3072u, ML = 1u;
+                const uint32_t nbL = NL >> 6, ngL = KL >> 6, nuL = nbL * ngL;
+                const uint32_t woL = 128u, wbL = nuL * 2048u;
+                const uint32_t soL = (woL + wbL + 127u) & ~127u, sbL = nuL * Q4_HMX_CV2_W4_META_BYTES;
+                const uint32_t totL = (soL + sbL + 127u) & ~127u;
+                uint8_t *blobL = (uint8_t *)calloc(1u, totL);
+                float   *XL    = (float   *)calloc((size_t)ML * KL, sizeof(float));
+                float   *YL    = (float   *)calloc((size_t)ML * NL, sizeof(float));
+                if (blobL && XL && YL) {
+                    q4_hmx_cv2_hdr_t hL;
+                    memset(&hL, 0, sizeof(hL));
+                    hL.magic = Q4_HMX_CV2_MAGIC; hL.version = Q4_HMX_CV2_VERSION;
+                    hL.fmt = (uint16_t)Q4_HMX_CV2_FMT_W4_G64_CROT;
+                    hL.flags = Q4_HMX_CV2_FLAG_HAS_W4_COMPACT | Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT;
+                    hL.n_rows = NL; hL.k_cols = KL; hL.k_tile = 64u;
+                    hL.n_blk64 = nbL; hL.n_k_chunks = ngL;
+                    hL.wgt_off = woL; hL.wgt_bytes = wbL;
+                    hL.sceff_off = soL; hL.sceff_bytes = sbL;
+                    hL.scale_exp_bias = 7; hL.group_size = 64u;
+                    hL.total_bytes = totL; hL.blk_wgt_stride = 2048u;
+                    memcpy(blobL, &hL, sizeof(hL));
+                    /* Fill 1st row scale = 1.0 (0x3C00) and non-zero X so output is finite */
+                    uint16_t *m0 = (uint16_t *)(blobL + soL);
+                    m0[0] = 0x3C00u;
+                    XL[0] = 1.0f;
+
+                    q4_img_tensor_desc_t tdL;
+                    memset(&tdL, 0, sizeof(tdL));
+                    tdL.qtype = (uint16_t)Q4_QT_HVX_W4_G64;
+                    tdL.layout_mode = (uint8_t)Q4_LAYOUT_HMX_CROTON_V2;
+                    tdL.swizzle_id = (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4;
+                    tdL.dims[0] = NL; tdL.dims[1] = KL; tdL.byte_size = (uint64_t)totL;
+
+                    /* Measure /proc/self/status VmHWM (peak RSS) delta across q4_img_linear_q
+                     * (must be < 8 MiB, NOT 340 MiB full-matrix FP32 malloc!). */
+                    long hwm_before_kb = -1, hwm_after_kb = -1;
+                    FILE *sf = fopen("/proc/self/status", "r");
+                    if (sf) {
+                        char ln[128];
+                        while (fgets(ln, sizeof(ln), sf)) {
+                            if (strncmp(ln, "VmHWM:", 6) == 0) {
+                                hwm_before_kb = strtol(ln + 6, NULL, 10);
+                                break;
+                            }
+                        }
+                        fclose(sf);
+                    }
+                    int rcL = q4_img_linear_q(NULL, &tdL, blobL, 0ULL, false, NULL, XL, YL, ML, NL, false, NULL);
+                    sf = fopen("/proc/self/status", "r");
+                    if (sf) {
+                        char ln[128];
+                        while (fgets(ln, sizeof(ln), sf)) {
+                            if (strncmp(ln, "VmHWM:", 6) == 0) {
+                                hwm_after_kb = strtol(ln + 6, NULL, 10);
+                                break;
+                            }
+                        }
+                        fclose(sf);
+                    }
+                    const long delta_kb = (hwm_before_kb >= 0 && hwm_after_kb >= 0)
+                                        ? (hwm_after_kb - hwm_before_kb) : 0L;
+                    large_scratch_ok = (rcL == Q4_IMG_OK && isfinite(YL[0]) && delta_kb < 8192L);
+                }
+                free(YL); free(XL); free(blobL);
+            }
+        }
+        int32_t e_aee = 7, e_st = 9;
+        q4_img_fastrpc_get_last_error(NULL, &e_aee, &e_st);
+        const bool rpc_err_ok = (e_aee == 0 && e_st == 0);
+
+        free(Y_swr); free(Y_sw); free(Y_acc); free(Y_ref); free(Y_lin);
+        free(bias); free(X); free(etn2); free(blob);
+        CHECK(ok && lin_err < 1e-4f && acc_err < 1e-4f && sw_err < 1e-4f &&
+              fc_etn2 && large_scratch_ok && rpc_err_ok,
+              "[v41-17i] Streaming Q4C2 linear_q (+SVD-r32/FWHT64/accum, <8 MiB @ 27648x3072) & MT ETN2 SwiGLU parity");
+    }
 }
 
 int main(void) {

@@ -455,6 +455,36 @@ typedef struct q4_img_etn2_f32_quad128_arg_s {
 
 void q4_img_hmx_epi_etn2_swiglu_quad128_v81(const q4_img_etn2_quad128_arg_t *arg);
 void q4_img_hvx_etn2_f32_swiglu_quad128_v81(const q4_img_etn2_f32_quad128_arg_t *arg);
+
+/* v4.1 Bare-metal HVX v79/v81/v85 SVD low-rank branch kernels (0 spills, 0 banned .sf) */
+#define Q4_IMG_SVD_PROJB_FLAG_ACCUM     (1u << 3)
+#define Q4_IMG_SVD_PROJB_FLAG_APPLY_EPI (1u << 4)
+#define Q4_IMG_SVD_PROJB_FLAG_IS_BF16   (1u << 5)
+
+typedef struct q4_img_svd_proj_b_4x4_arg_s {
+    const float    *x_r0;       /* +0:  row 0 of X at k0 (FP32) */
+    uint32_t        x_stride_b; /* +4:  byte stride between rows of X (K * 4) */
+    const uint16_t *b_r0;       /* +8:  row 0 of B at k0 (F16 or BF16) */
+    uint32_t        b_stride_b; /* +12: byte stride between rows of B (K_tile * 2) */
+    float          *z_r0;       /* +16: row 0 of Z at r0 (FP32) */
+    uint32_t        z_stride_b; /* +20: byte stride between rows of Z (R * 4) */
+    uint32_t        k_chunk;    /* +24: K elements to dot (multiple of 64, >= 64) */
+    uint32_t        flags;      /* +28: bits[2:0]=n_rows(1..4) | Q4_IMG_SVD_PROJB_FLAG_* */
+    float           epi_mul;    /* +32: scale applied when APPLY_EPI bit is set */
+} q4_img_svd_proj_b_4x4_arg_t;
+
+typedef struct q4_img_svd_accum_a_4x64_arg_s {
+    const float *z_r0;       /* +0:  row 0 of Z [m_cur, R] (FP32) */
+    uint32_t     z_stride_b; /* +4:  byte stride between rows of Z (R * 4) */
+    const float *a_pack;     /* +8:  pre-transposed [R, 64] FP32 (128B aligned) */
+    float       *y_r0;       /* +12: row 0 of Y at n0 (FP32) */
+    uint32_t     y_stride_b; /* +16: byte stride between rows of Y (y_stride * 4) */
+    uint32_t     rank;       /* +20: SVD rank R (>= 1) */
+    uint32_t     n_rows;     /* +24: 1..4 active rows */
+} q4_img_svd_accum_a_4x64_arg_t;
+
+void q4_img_hvx_svd_proj_b_4x4_v81(const q4_img_svd_proj_b_4x4_arg_t *arg);
+void q4_img_hvx_svd_accum_a_4x64_v81(const q4_img_svd_accum_a_4x64_arg_t *arg);
 void q4_img_hvx_qk_rmsnorm_hd128_f32_v81(float *x_inout, const float *w_128,
                                          uint32_t n_heads, float eps, uint32_t plus_one);
 void q4_img_hvx_kblk_center_quant_s8_v81(const float *k_base, uint32_t k_stride_b,

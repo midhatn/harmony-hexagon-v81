@@ -67,6 +67,8 @@ struct q4_img_fastrpc {
     size_t             preempt_buf_cap;
     bool               preempt_buf_va40;
     _Atomic uint32_t  *preempt_ctrl_host_ptr;
+    _Atomic int32_t    last_aee;
+    _Atomic int32_t    last_dsp_status;
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
     remote_handle64    handle;
     bool               handle_open;
@@ -212,6 +214,8 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
     rpc->preempt_buf_fd = -1;
     atomic_init(&rpc->vtcm_yielded, false);
     atomic_init(&rpc->preempt_flags, 0u);
+    atomic_init(&rpc->last_aee, 0);
+    atomic_init(&rpc->last_dsp_status, 0);
     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name), "cpu-ref");
 
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
@@ -872,6 +876,10 @@ static int dispatch_dsp_rc(q4_img_fastrpc_t *rpc,
                            uint64 pc,
                            uint64_t *out_pc) {
     if (out_pc) *out_pc = (uint64_t)pc;
+    if (rpc) {
+        atomic_store_explicit(&rpc->last_aee, (int32_t)aee, memory_order_release);
+        atomic_store_explicit(&rpc->last_dsp_status, (int32_t)status, memory_order_release);
+    }
     if (aee == 0 && status == 0) return Q4_IMG_OK;
     if (aee == 0 && status == Q4_IMG_ERR_PREEMPTED) {
         if (rpc && q4_img_fastrpc_auto_yield_requested(rpc)) {
@@ -1066,6 +1074,13 @@ int q4_img_fastrpc_flush_dsp_l2_f32(q4_img_fastrpc_t *rpc,
     return rpc->caps.dsp_active ? Q4_IMG_ERR_DSP : Q4_IMG_OK;
 }
 #endif
+
+void q4_img_fastrpc_get_last_error(const q4_img_fastrpc_t *rpc,
+                                   int32_t *out_aee,
+                                   int32_t *out_dsp_status) {
+    if (out_aee)        *out_aee        = rpc ? atomic_load_explicit(&rpc->last_aee, memory_order_acquire) : 0;
+    if (out_dsp_status) *out_dsp_status = rpc ? atomic_load_explicit(&rpc->last_dsp_status, memory_order_acquire) : 0;
+}
 
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute pop

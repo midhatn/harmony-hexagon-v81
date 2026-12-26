@@ -30,11 +30,13 @@ typedef struct q4_img_cv2_vtcm_layout_s {
     size_t   off_out[2];                         /* ping-pong HMX out_crot (n_m64 * ng * 8 KiB) */
     size_t   off_bias[2];                        /* ping-pong HMX bias_buf (direct uDMA target!) */
     size_t   off_w4_raw[2];                      /* optional W4_G64_CROT 2 KiB/group nibble buffer */
+    size_t   off_sc_raw[2];                      /* ping-pong va40 sidecar staging (<= 4 KiB/slot) */
     size_t   act_slot_bytes;
     size_t   wgt_slot_bytes;
     size_t   out_slot_bytes;
     size_t   bias_slot_bytes;
     size_t   w4_raw_slot_bytes;
+    size_t   sc_raw_slot_bytes;
     uint32_t n_m64_slots;                        /* 1..48 (each slot = 64 rows; M_tile = n_m64 * 64) */
     uint32_t n_k_tiles;                          /* 1..16 */
     uint32_t k_tile;                             /* 128..6144 (S8_CHAINED) or 256..1024 (G64/W4) */
@@ -122,6 +124,18 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
 int q4_img_crouton_v2_swiglu_run(q4_img_session_t *sess,
                                  const q4_img_cv2_swiglu_params_t *p,
                                  q4_img_cv2_stats_t *out_stats);
+
+/* Direct SVD low-rank branch entrypoint (multi-threaded HVX tiled streaming,
+ * zero large CDSP heap malloc): Y += epi_mul * ((X @ B^T) @ A^T). */
+int q4_img_crouton_v2_svd_branch_run(q4_img_session_t *sess,
+                                     const q4_hmx_cv2_hdr_t *hdr,
+                                     uint64_t blob_va64,
+                                     int is_va40,
+                                     const float *X,
+                                     float *Y,
+                                     uint32_t M,
+                                     uint32_t y_stride,
+                                     float epi_mul);
 
 #ifdef __cplusplus
 }
