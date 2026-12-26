@@ -6447,6 +6447,7 @@ int q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2) {
         if (use_tier == 0) continue;
 
         if (use_tier == 1) {
+            if (!tasks || n_tasks >= to_load) break;
             uint32_t sid = t1l_pop_front(ec->t1_slots, &ec->t1_cls[tc].free_list);
             ec_slot_t *s = &ec->t1_slots[sid];
             s->expert_key  = key;
@@ -6471,8 +6472,11 @@ int q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2) {
             tk->dst_ptr           = s->host_ptr;
             tk->dmabuf_fd         = s->dmabuf_fd;
         } else {
-            if (async_t2 && (!t2_async_tasks || !ec_ensure_deferred_cap_locked(ec, 1u))) {
+            if (async_t2 && (!t2_async_tasks || n_t2_async >= to_load || !ec_ensure_deferred_cap_locked(ec, 1u))) {
                 continue;
+            }
+            if (!async_t2 && (!tasks || n_tasks >= to_load)) {
+                break;
             }
             /* #122: Pick a T2 free slot that actually has dsp_addr != 0ULL (matching ec_can_fit_all_locked). */
             uint32_t tid = EC_INVALID_SLOT;
