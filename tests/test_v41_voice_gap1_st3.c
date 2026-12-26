@@ -684,15 +684,20 @@ static void test_gap1_env_parsing(void) {
     if (had_orig) snprintf(saved, sizeof(saved), "%s", orig);
 
     unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
-    CHECK(q4_audio_npu_env_enabled() == true, "env unset => enabled");
+    CHECK(q4_audio_npu_env_enabled() == false, "env unset => disabled (opt-in production default)");
 
-    const char *enable_vals[] = { "", "   ", "auto", "AUTO", "1", "on", "ON", "true", "yes" };
+    const char *enable_vals[] = {
+        "1", " 1 ", "on", "ON", "On", "true", "TRUE", "True", "yes", "YES", " yes\t"
+    };
     for (size_t i = 0u; i < sizeof(enable_vals) / sizeof(enable_vals[0]); ++i) {
         setenv("HARMONY_VOICE_NPU_OFFLOAD", enable_vals[i], 1);
-        CHECK(q4_audio_npu_env_enabled() == true, "env='%s' => enabled", enable_vals[i]);
+        CHECK(q4_audio_npu_env_enabled() == true, "env='%s' => enabled (opt-in)", enable_vals[i]);
     }
 
-    const char *disable_vals[] = { "0", "off", "OFF", "false", "no", "disabled", "cpu", "unknown_mode" };
+    const char *disable_vals[] = {
+        "", "   ", "\t\n", "0", "off", "OFF", "false", "FALSE",
+        "no", "NO", "disabled", "cpu", "auto", "AUTO", "2", "10", "true1", "unknown_mode"
+    };
     for (size_t i = 0u; i < sizeof(disable_vals) / sizeof(disable_vals[0]); ++i) {
         setenv("HARMONY_VOICE_NPU_OFFLOAD", disable_vals[i], 1);
         CHECK(q4_audio_npu_env_enabled() == false, "env='%s' => disabled", disable_vals[i]);
@@ -703,14 +708,21 @@ static void test_gap1_env_parsing(void) {
 }
 
 static void test_gap1_graceful_fallback_and_autowire(const char *st3_path) {
-    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
     q4_hyp_host_audio_runtime_set_test_transport(NULL, NULL, 0u);
     q4_audio_npu_unregister_backend();
 
-    /* 1. Absent CDSP / non-Qualcomm host => graceful CPU fallback, ZERO crash */
-    CHECK(q4_audio_npu_auto_acquire() == false, "Absent CDSP => auto_acquire returns false");
-    CHECK(q4_audio_npu_is_available() == false, "Absent CDSP => npu_audio_hmx == false");
-    CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Absent CDSP => runtime inactive");
+    /* 1a. Opted-in HARMONY_VOICE_NPU_OFFLOAD=1 with absent CDSP => graceful CPU fallback, ZERO crash */
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
+    CHECK(q4_audio_npu_auto_acquire() == false, "Opt-in + absent CDSP => auto_acquire returns false");
+    CHECK(q4_audio_npu_is_available() == false, "Opt-in + absent CDSP => npu_audio_hmx == false");
+    CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Opt-in + absent CDSP => runtime inactive");
+    q4_audio_npu_auto_release();
+
+    /* 1b. Production default (unset env) with absent CDSP => fast CPU NEON, ZERO crash */
+    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
+    CHECK(q4_audio_npu_auto_acquire() == false, "Unset env + absent CDSP => auto_acquire returns false");
+    CHECK(q4_audio_npu_is_available() == false, "Unset env + absent CDSP => npu_audio_hmx == false");
+    CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Unset env + absent CDSP => runtime inactive");
 
     char err[256] = {0};
     q4_tts_st3_ctx_t *st3 = NULL;
@@ -740,7 +752,22 @@ static void test_gap1_graceful_fallback_and_autowire(const char *st3_path) {
     q4_hyp_host_audio_runtime_set_test_transport(inproc_cdsp_submit_cmd, &cdsp,
                                                  Q4_HYP_VTCM_8MB_BYTES);
 
-    /* 2a. Explicit opt-out HARMONY_VOICE_NPU_OFFLOAD=0 keeps npu_audio_hmx == false,
+    /* 2a. Production default (HARMONY_VOICE_NPU_OFFLOAD unset or "auto") stays on fast CPU NEON
+     *     even when live CDSP transport is present (zero CDSP probes, npu_audio_hmx == false). */
+    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
+    CHECK(q4_audio_npu_auto_acquire() == false, "Production default (unset) stays on CPU NEON");
+    CHECK(q4_audio_npu_is_available() == false, "Production default (unset) => npu_audio_hmx == false");
+    CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Production default (unset) => CDSP runtime not opened");
+    CHECK(atomic_load(&cdsp.ping_ops) == 0ULL, "Production default (unset) => zero CDSP ping probes");
+    q4_audio_npu_auto_release();
+
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "auto", 1);
+    CHECK(q4_audio_npu_auto_acquire() == false, "OFFLOAD=auto stays on CPU NEON (opt-in only)");
+    CHECK(q4_audio_npu_is_available() == false, "OFFLOAD=auto => npu_audio_hmx == false");
+    CHECK(atomic_load(&cdsp.ping_ops) == 0ULL, "OFFLOAD=auto => zero CDSP ping probes");
+    q4_audio_npu_auto_release();
+
+    /* 2b. Explicit opt-out HARMONY_VOICE_NPU_OFFLOAD=0 keeps npu_audio_hmx == false,
      *     AND flipping to OFFLOAD=1 on a subsequent handle while ref==1 wires live cleanly ([P2-1])! */
     setenv("HARMONY_VOICE_NPU_OFFLOAD", "0", 1);
     CHECK(q4_audio_npu_auto_acquire() == false, "OFFLOAD=0 => auto_acquire returns false");
@@ -755,11 +782,21 @@ static void test_gap1_graceful_fallback_and_autowire(const char *st3_path) {
     CHECK(q4_audio_npu_is_available() == false, "Final release 1->0 after runtime flip tears down cleanly");
     CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Final release 1->0 closes CDSP runtime");
 
-    /* 2b. Default/auto enables live CDSP HMX + refcounted lifecycle */
-    setenv("HARMONY_VOICE_NPU_OFFLOAD", "auto", 1);
-    CHECK(q4_audio_npu_auto_acquire() == true, "OFFLOAD=auto => auto_acquire returns true");
-    CHECK(q4_audio_npu_is_available() == true, "OFFLOAD=auto => npu_audio_hmx == true");
-    CHECK(q4_hyp_host_audio_runtime_is_active() == true, "OFFLOAD=auto => CDSP runtime active");
+    /* 2c. Explicit opt-in values ("true", "on", "yes", "1") enable live CDSP HMX + refcounted lifecycle */
+    const char *optin_modes[] = { "true", "on", "yes" };
+    for (size_t i = 0u; i < sizeof(optin_modes) / sizeof(optin_modes[0]); ++i) {
+        setenv("HARMONY_VOICE_NPU_OFFLOAD", optin_modes[i], 1);
+        CHECK(q4_audio_npu_auto_acquire() == true, "OFFLOAD=%s => auto_acquire returns true", optin_modes[i]);
+        CHECK(q4_audio_npu_is_available() == true, "OFFLOAD=%s => npu_audio_hmx == true", optin_modes[i]);
+        CHECK(q4_hyp_host_audio_runtime_is_active() == true, "OFFLOAD=%s => CDSP runtime active", optin_modes[i]);
+        q4_audio_npu_auto_release();
+        CHECK(q4_audio_npu_is_available() == false, "OFFLOAD=%s release => npu_audio_hmx == false", optin_modes[i]);
+    }
+
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
+    CHECK(q4_audio_npu_auto_acquire() == true, "OFFLOAD=1 => auto_acquire returns true");
+    CHECK(q4_audio_npu_is_available() == true, "OFFLOAD=1 => npu_audio_hmx == true");
+    CHECK(q4_hyp_host_audio_runtime_is_active() == true, "OFFLOAD=1 => CDSP runtime active");
     CHECK(atomic_load(&cdsp.ping_ops) >= 1ULL, "Runtime probed CDSP via Q4_OP_PING");
 
     /* Nested refcount = 2 */
@@ -797,11 +834,17 @@ static void test_gap1_graceful_fallback_and_autowire(const char *st3_path) {
     CHECK(q4_audio_npu_is_available() == false, "After final release 1->0, npu_audio_hmx == false");
     CHECK(q4_hyp_host_audio_runtime_is_active() == false, "After final release 1->0, CDSP runtime closed");
 
-    /* Re-acquire cycle proves clean re-init with zero stale state */
-    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
-    CHECK(q4_audio_npu_auto_acquire() == true, "Re-acquire with unset env succeeds");
+    /* Re-acquire cycle with explicit opt-in proves clean re-init with zero stale state */
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
+    CHECK(q4_audio_npu_auto_acquire() == true, "Re-acquire with OFFLOAD=1 succeeds");
     q4_audio_npu_auto_release();
     CHECK(q4_audio_npu_is_available() == false, "Second teardown leaves npu_audio_hmx == false");
+
+    /* Unsetting env returns cleanly to CPU-only default */
+    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
+    CHECK(q4_audio_npu_auto_acquire() == false, "Re-acquire after unsetenv stays on CPU NEON");
+    CHECK(q4_audio_npu_is_available() == false, "Unset env keeps npu_audio_hmx == false");
+    q4_audio_npu_auto_release();
 
     /* Fail-closed explicit register_backend(NULL) */
     CHECK(q4_audio_npu_register_backend(NULL) == Q4_AUD_ERR_ARG,
@@ -1372,7 +1415,7 @@ static void *tsan_worker(void *arg) {
 static void test_tsan_concurrent_autowire_and_streaming(const char *st3_path) {
     inproc_cdsp_t cdsp;
     CHECK(inproc_cdsp_init(&cdsp) == 0, "Init CDSP for TSan stress");
-    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
     q4_hyp_host_audio_runtime_set_test_transport(inproc_cdsp_submit_cmd, &cdsp,
                                                  Q4_HYP_VTCM_8MB_BYTES);
 
@@ -1390,9 +1433,13 @@ static void test_tsan_concurrent_autowire_and_streaming(const char *st3_path) {
         CHECK(args[i].ok == true, "TSan worker %u completed cleanly", i);
     }
 
+    CHECK(atomic_load(&cdsp.exec_ops) > 0ULL,
+          "TSan stress exercised live CDSP ops (exec_ops=%llu > 0)",
+          (unsigned long long)atomic_load(&cdsp.exec_ops));
     CHECK(q4_audio_npu_is_available() == false, "Post-TSan NPU backend cleanly unregistered");
     CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Post-TSan CDSP runtime cleanly closed");
 
+    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
     q4_hyp_host_audio_runtime_set_test_transport(NULL, NULL, 0u);
     inproc_cdsp_destroy(&cdsp);
 }

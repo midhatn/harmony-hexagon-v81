@@ -1302,14 +1302,13 @@ static void aud_pipe_hyp_thunk_clr_barge(void *ctx) {
     }
 }
 
-static bool aud_str_ieq(const char *a, const char *b) {
+static bool aud_str_ieq_n(const char *a, size_t a_len, const char *b) {
     if (!a || !b) return false;
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
-        a++;
-        b++;
+    size_t i = 0u;
+    for (; i < a_len && b[i] != '\0'; ++i) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
     }
-    return (*a == '\0' && *b == '\0');
+    return (i == a_len && b[i] == '\0');
 }
 
 int q4_audio_npu_register_backend(const q4_audio_npu_backend_t *backend) {
@@ -1323,20 +1322,20 @@ void q4_audio_npu_unregister_backend(void) {
 
 bool q4_audio_npu_env_enabled(void) {
     const char *v = getenv("HARMONY_VOICE_NPU_OFFLOAD");
-    if (!v || !v[0]) return true; /* Unset or empty => "auto" (enabled) */
-    while (*v == ' ' || *v == '\t') v++;
-    if (!*v) return true;
-    if (aud_str_ieq(v, "0") || aud_str_ieq(v, "off") ||
-        aud_str_ieq(v, "false") || aud_str_ieq(v, "no") ||
-        aud_str_ieq(v, "disabled") || aud_str_ieq(v, "cpu")) {
-        return false;
+    if (!v || !v[0]) return false; /* Production default: opt-in only (fast CPU NEON) */
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    size_t len = strlen(v);
+    while (len > 0u && (v[len - 1u] == ' ' || v[len - 1u] == '\t' ||
+                        v[len - 1u] == '\r' || v[len - 1u] == '\n')) {
+        len--;
     }
-    if (aud_str_ieq(v, "1") || aud_str_ieq(v, "on") ||
-        aud_str_ieq(v, "true") || aud_str_ieq(v, "yes") ||
-        aud_str_ieq(v, "auto")) {
+    if (len == 0u) return false;
+    /* Opt-in ONLY for explicit developer / silicon benchmarking values */
+    if (aud_str_ieq_n(v, len, "1") || aud_str_ieq_n(v, len, "true") ||
+        aud_str_ieq_n(v, len, "yes") || aud_str_ieq_n(v, len, "on")) {
         return true;
     }
-    /* Unknown value: fail closed to disabled rather than crashing */
+    /* Unset, empty, "0"/"off"/"false"/"no"/"disabled"/"cpu"/"auto", or unknown: stay on CPU */
     return false;
 }
 
