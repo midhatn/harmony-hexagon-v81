@@ -73,6 +73,10 @@ static inline HVX_Vector tw_vload_unaligned(const float *p) {
     return v;
 }
 
+static inline void tw_vstore_unaligned(float *p, HVX_Vector v) {
+    memcpy(p, &v, sizeof(v));
+}
+
 static inline HVX_Vector tw_vmul_sf(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
 }
@@ -123,93 +127,460 @@ static __attribute__((noinline)) void tw_axpy128_aligned(float *dst, const float
     tw_vstore_aligned(dst + 96u, tw_vfma_sf(tw_vload_aligned(dst + 96u), tw_vload_aligned(src + 96u), va));
 }
 
-/* Single-row read of S0[r][0..127] updating BOTH V_tilde[0..K-1] and O[0..K-1]
- * in ONE flat hardware loop0 (0 conditional branches after .qf32, 0 HVX spills!). */
-static __attribute__((noinline)) void tw_s0_row_vo_hvx(
-        const float *sr,
-        uint32_t r,
-        uint32_t K,
-        const float *w_mat,
-        const float *q_scaled,
-        float *v_tilde,
-        float *o_buf) {
-    if (K == 0u) return;
-    const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
-    const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
-    const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
-    const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
-    for (uint32_t i = 0u; i < K; ++i) {
-        const size_t row_off = (size_t)i * Q4_TREEWY_HEAD_DIM;
-        const HVX_Vector nw = tw_vsplat_f32(-w_mat[row_off + r]);
-        const HVX_Vector qv = tw_vsplat_f32(q_scaled[row_off + r]);
-        float *vt = v_tilde + row_off;
-        float *ob = o_buf + row_off;
-        tw_vstore_aligned(vt + 0u,  tw_vfma_sf(tw_vload_aligned(vt + 0u),  s0, nw));
-        tw_vstore_aligned(vt + 32u, tw_vfma_sf(tw_vload_aligned(vt + 32u), s1, nw));
-        tw_vstore_aligned(vt + 64u, tw_vfma_sf(tw_vload_aligned(vt + 64u), s2, nw));
-        tw_vstore_aligned(vt + 96u, tw_vfma_sf(tw_vload_aligned(vt + 96u), s3, nw));
-        tw_vstore_aligned(ob + 0u,  tw_vfma_sf(tw_vload_aligned(ob + 0u),  s0, qv));
-        tw_vstore_aligned(ob + 32u, tw_vfma_sf(tw_vload_aligned(ob + 32u), s1, qv));
-        tw_vstore_aligned(ob + 64u, tw_vfma_sf(tw_vload_aligned(ob + 64u), s2, qv));
-        tw_vstore_aligned(ob + 96u, tw_vfma_sf(tw_vload_aligned(ob + 96u), s3, qv));
+/* Harmony v4.1 Track 5B-GDN: Register-resident 2-token S0 sweep updating BOTH
+ * V_tilde[i0, i1] and O[i0, i1] across all 128 rows in ONE flat hardware loop0.
+ * Eliminates 128 function calls + 8x redundant L1D v_tilde/o_buf load/store traffic
+ * (16 acc + 4 S0 + 2 tmp = 22 HVX regs < 32 -> 0 spills, 0 live .qf32 across branches!). */
+static __attribute__((noinline)) void tw_s0_sweep_vo_pair_hvx(
+        const float * restrict S0,
+        const float * restrict w0,
+        const float * restrict w1,
+        const float * restrict q0,
+        const float * restrict q1,
+        float * restrict vt0,
+        float * restrict vt1,
+        float * restrict ob0,
+        float * restrict ob1) {
+    HVX_Vector a0 = tw_vload_aligned(vt0 + 0u);
+    HVX_Vector a1 = tw_vload_aligned(vt0 + 32u);
+    HVX_Vector a2 = tw_vload_aligned(vt0 + 64u);
+    HVX_Vector a3 = tw_vload_aligned(vt0 + 96u);
+    HVX_Vector b0 = Q6_V_vzero();
+    HVX_Vector b1 = Q6_V_vzero();
+    HVX_Vector b2 = Q6_V_vzero();
+    HVX_Vector b3 = Q6_V_vzero();
+    HVX_Vector c0 = tw_vload_aligned(vt1 + 0u);
+    HVX_Vector c1 = tw_vload_aligned(vt1 + 32u);
+    HVX_Vector c2 = tw_vload_aligned(vt1 + 64u);
+    HVX_Vector c3 = tw_vload_aligned(vt1 + 96u);
+    HVX_Vector d0 = Q6_V_vzero();
+    HVX_Vector d1 = Q6_V_vzero();
+    HVX_Vector d2 = Q6_V_vzero();
+    HVX_Vector d3 = Q6_V_vzero();
+
+    #pragma nounroll
+    for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+        const float *sr = S0 + (size_t)r * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+        const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+        const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
+        const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
+
+        const HVX_Vector nw0 = tw_vsplat_f32(-w0[r]);
+        a0 = tw_vfma_sf(a0, s0, nw0);
+        a1 = tw_vfma_sf(a1, s1, nw0);
+        a2 = tw_vfma_sf(a2, s2, nw0);
+        a3 = tw_vfma_sf(a3, s3, nw0);
+
+        const HVX_Vector qv0 = tw_vsplat_f32(q0[r]);
+        b0 = tw_vfma_sf(b0, s0, qv0);
+        b1 = tw_vfma_sf(b1, s1, qv0);
+        b2 = tw_vfma_sf(b2, s2, qv0);
+        b3 = tw_vfma_sf(b3, s3, qv0);
+
+        const HVX_Vector nw1 = tw_vsplat_f32(-w1[r]);
+        c0 = tw_vfma_sf(c0, s0, nw1);
+        c1 = tw_vfma_sf(c1, s1, nw1);
+        c2 = tw_vfma_sf(c2, s2, nw1);
+        c3 = tw_vfma_sf(c3, s3, nw1);
+
+        const HVX_Vector qv1 = tw_vsplat_f32(q1[r]);
+        d0 = tw_vfma_sf(d0, s0, qv1);
+        d1 = tw_vfma_sf(d1, s1, qv1);
+        d2 = tw_vfma_sf(d2, s2, qv1);
+        d3 = tw_vfma_sf(d3, s3, qv1);
+    }
+
+    tw_vstore_aligned(vt0 + 0u,  a0);
+    tw_vstore_aligned(vt0 + 32u, a1);
+    tw_vstore_aligned(vt0 + 64u, a2);
+    tw_vstore_aligned(vt0 + 96u, a3);
+    tw_vstore_aligned(ob0 + 0u,  b0);
+    tw_vstore_aligned(ob0 + 32u, b1);
+    tw_vstore_aligned(ob0 + 64u, b2);
+    tw_vstore_aligned(ob0 + 96u, b3);
+    tw_vstore_aligned(vt1 + 0u,  c0);
+    tw_vstore_aligned(vt1 + 32u, c1);
+    tw_vstore_aligned(vt1 + 64u, c2);
+    tw_vstore_aligned(vt1 + 96u, c3);
+    tw_vstore_aligned(ob1 + 0u,  d0);
+    tw_vstore_aligned(ob1 + 32u, d1);
+    tw_vstore_aligned(ob1 + 64u, d2);
+    tw_vstore_aligned(ob1 + 96u, d3);
+}
+
+/* Single-token odd-tail S0 sweep for V_tilde + O (12 HVX regs live, 0 spills!). */
+static __attribute__((noinline)) void tw_s0_sweep_vo_single_hvx(
+        const float * restrict S0,
+        const float * restrict w0,
+        const float * restrict q0,
+        float * restrict vt0,
+        float * restrict ob0) {
+    HVX_Vector a0 = tw_vload_aligned(vt0 + 0u);
+    HVX_Vector a1 = tw_vload_aligned(vt0 + 32u);
+    HVX_Vector a2 = tw_vload_aligned(vt0 + 64u);
+    HVX_Vector a3 = tw_vload_aligned(vt0 + 96u);
+    HVX_Vector b0 = Q6_V_vzero();
+    HVX_Vector b1 = Q6_V_vzero();
+    HVX_Vector b2 = Q6_V_vzero();
+    HVX_Vector b3 = Q6_V_vzero();
+
+    #pragma nounroll
+    for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+        const float *sr = S0 + (size_t)r * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+        const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+        const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
+        const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
+
+        const HVX_Vector nw0 = tw_vsplat_f32(-w0[r]);
+        a0 = tw_vfma_sf(a0, s0, nw0);
+        a1 = tw_vfma_sf(a1, s1, nw0);
+        a2 = tw_vfma_sf(a2, s2, nw0);
+        a3 = tw_vfma_sf(a3, s3, nw0);
+
+        const HVX_Vector qv0 = tw_vsplat_f32(q0[r]);
+        b0 = tw_vfma_sf(b0, s0, qv0);
+        b1 = tw_vfma_sf(b1, s1, qv0);
+        b2 = tw_vfma_sf(b2, s2, qv0);
+        b3 = tw_vfma_sf(b3, s3, qv0);
+    }
+
+    tw_vstore_aligned(vt0 + 0u,  a0);
+    tw_vstore_aligned(vt0 + 32u, a1);
+    tw_vstore_aligned(vt0 + 64u, a2);
+    tw_vstore_aligned(vt0 + 96u, a3);
+    tw_vstore_aligned(ob0 + 0u,  b0);
+    tw_vstore_aligned(ob0 + 32u, b1);
+    tw_vstore_aligned(ob0 + 64u, b2);
+    tw_vstore_aligned(ob0 + 96u, b3);
+}
+
+/* Register-resident 3-token S0 sweep updating V_tilde only (o_out == NULL).
+ * 12 acc + 4 S0 + 1 splat = 17 HVX regs < 32 -> 0 spills on v79/v81/v85! */
+static __attribute__((noinline)) void tw_s0_sweep_vonly_triple_hvx(
+        const float * restrict S0,
+        const float * restrict w0,
+        const float * restrict w1,
+        const float * restrict w2,
+        float * restrict vt0,
+        float * restrict vt1,
+        float * restrict vt2) {
+    HVX_Vector a0 = tw_vload_aligned(vt0 + 0u);
+    HVX_Vector a1 = tw_vload_aligned(vt0 + 32u);
+    HVX_Vector a2 = tw_vload_aligned(vt0 + 64u);
+    HVX_Vector a3 = tw_vload_aligned(vt0 + 96u);
+    HVX_Vector b0 = tw_vload_aligned(vt1 + 0u);
+    HVX_Vector b1 = tw_vload_aligned(vt1 + 32u);
+    HVX_Vector b2 = tw_vload_aligned(vt1 + 64u);
+    HVX_Vector b3 = tw_vload_aligned(vt1 + 96u);
+    HVX_Vector c0 = tw_vload_aligned(vt2 + 0u);
+    HVX_Vector c1 = tw_vload_aligned(vt2 + 32u);
+    HVX_Vector c2 = tw_vload_aligned(vt2 + 64u);
+    HVX_Vector c3 = tw_vload_aligned(vt2 + 96u);
+
+    #pragma nounroll
+    for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+        const float *sr = S0 + (size_t)r * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+        const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+        const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
+        const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
+
+        const HVX_Vector nw0 = tw_vsplat_f32(-w0[r]);
+        a0 = tw_vfma_sf(a0, s0, nw0);
+        a1 = tw_vfma_sf(a1, s1, nw0);
+        a2 = tw_vfma_sf(a2, s2, nw0);
+        a3 = tw_vfma_sf(a3, s3, nw0);
+
+        const HVX_Vector nw1 = tw_vsplat_f32(-w1[r]);
+        b0 = tw_vfma_sf(b0, s0, nw1);
+        b1 = tw_vfma_sf(b1, s1, nw1);
+        b2 = tw_vfma_sf(b2, s2, nw1);
+        b3 = tw_vfma_sf(b3, s3, nw1);
+
+        const HVX_Vector nw2 = tw_vsplat_f32(-w2[r]);
+        c0 = tw_vfma_sf(c0, s0, nw2);
+        c1 = tw_vfma_sf(c1, s1, nw2);
+        c2 = tw_vfma_sf(c2, s2, nw2);
+        c3 = tw_vfma_sf(c3, s3, nw2);
+    }
+
+    tw_vstore_aligned(vt0 + 0u,  a0);
+    tw_vstore_aligned(vt0 + 32u, a1);
+    tw_vstore_aligned(vt0 + 64u, a2);
+    tw_vstore_aligned(vt0 + 96u, a3);
+    tw_vstore_aligned(vt1 + 0u,  b0);
+    tw_vstore_aligned(vt1 + 32u, b1);
+    tw_vstore_aligned(vt1 + 64u, b2);
+    tw_vstore_aligned(vt1 + 96u, b3);
+    tw_vstore_aligned(vt2 + 0u,  c0);
+    tw_vstore_aligned(vt2 + 32u, c1);
+    tw_vstore_aligned(vt2 + 64u, c2);
+    tw_vstore_aligned(vt2 + 96u, c3);
+}
+
+static __attribute__((noinline)) void tw_s0_sweep_vonly_single_hvx(
+        const float * restrict S0,
+        const float * restrict w0,
+        float * restrict vt0) {
+    HVX_Vector a0 = tw_vload_aligned(vt0 + 0u);
+    HVX_Vector a1 = tw_vload_aligned(vt0 + 32u);
+    HVX_Vector a2 = tw_vload_aligned(vt0 + 64u);
+    HVX_Vector a3 = tw_vload_aligned(vt0 + 96u);
+
+    #pragma nounroll
+    for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+        const float *sr = S0 + (size_t)r * Q4_TREEWY_HEAD_DIM;
+        const HVX_Vector nw0 = tw_vsplat_f32(-w0[r]);
+        a0 = tw_vfma_sf(a0, tw_vload_unaligned(sr + 0u),  nw0);
+        a1 = tw_vfma_sf(a1, tw_vload_unaligned(sr + 32u), nw0);
+        a2 = tw_vfma_sf(a2, tw_vload_unaligned(sr + 64u), nw0);
+        a3 = tw_vfma_sf(a3, tw_vload_unaligned(sr + 96u), nw0);
+    }
+
+    tw_vstore_aligned(vt0 + 0u,  a0);
+    tw_vstore_aligned(vt0 + 32u, a1);
+    tw_vstore_aligned(vt0 + 64u, a2);
+    tw_vstore_aligned(vt0 + 96u, a3);
+}
+
+/* Single-call flat hardware loop0 rank-1..4 commit helpers with V_tilde resident in HVX
+ * registers across all 128 rows (0 v_tilde loads inside r=0..127, 0 nested loops, 0 spills!).
+ * Rank-4 processes two 64-column halves (8 V_tilde regs live per loop vs 16) so peak HVX
+ * pressure stays <= 19/32 regs with 0 vector stack spills across Hexagon v79, v81, and v85. */
+static __attribute__((noinline)) void tw_commit_rank4_half_hvx(
+        float * restrict S_half,
+        float scale_s,
+        int do_scale,
+        const float * restrict k0, float d0, const float * restrict vt0_half,
+        const float * restrict k1, float d1, const float * restrict vt1_half,
+        const float * restrict k2, float d2, const float * restrict vt2_half,
+        const float * restrict k3, float d3, const float * restrict vt3_half) {
+    const HVX_Vector vdec = tw_vsplat_f32(scale_s);
+    const HVX_Vector u0_0 = tw_vload_unaligned(vt0_half + 0u);
+    const HVX_Vector u0_1 = tw_vload_unaligned(vt0_half + 32u);
+    const HVX_Vector u1_0 = tw_vload_unaligned(vt1_half + 0u);
+    const HVX_Vector u1_1 = tw_vload_unaligned(vt1_half + 32u);
+    const HVX_Vector u2_0 = tw_vload_unaligned(vt2_half + 0u);
+    const HVX_Vector u2_1 = tw_vload_unaligned(vt2_half + 32u);
+    const HVX_Vector u3_0 = tw_vload_unaligned(vt3_half + 0u);
+    const HVX_Vector u3_1 = tw_vload_unaligned(vt3_half + 32u);
+
+    if (do_scale) {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S_half + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vmul_sf(tw_vload_unaligned(sr + 0u),  vdec);
+            HVX_Vector s1 = tw_vmul_sf(tw_vload_unaligned(sr + 32u), vdec);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            const HVX_Vector kv2 = tw_vsplat_f32(d2 * k2[r]);
+            s0 = tw_vfma_sf(s0, u2_0, kv2); s1 = tw_vfma_sf(s1, u2_1, kv2);
+            const HVX_Vector kv3 = tw_vsplat_f32(d3 * k3[r]);
+            s0 = tw_vfma_sf(s0, u3_0, kv3); s1 = tw_vfma_sf(s1, u3_1, kv3);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S_half + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+            HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            const HVX_Vector kv2 = tw_vsplat_f32(d2 * k2[r]);
+            s0 = tw_vfma_sf(s0, u2_0, kv2); s1 = tw_vfma_sf(s1, u2_1, kv2);
+            const HVX_Vector kv3 = tw_vsplat_f32(d3 * k3[r]);
+            s0 = tw_vfma_sf(s0, u3_0, kv3); s1 = tw_vfma_sf(s1, u3_1, kv3);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+        }
     }
 }
 
-/* Single-row read of S0[r][0..127] updating V_tilde[0..K-1] only (o_out == NULL). */
-static __attribute__((noinline)) void tw_s0_row_vonly_hvx(
-        const float *sr,
-        uint32_t r,
-        uint32_t K,
-        const float *w_mat,
-        float *v_tilde) {
-    if (K == 0u) return;
-    const HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
-    const HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
-    const HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
-    const HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
-    for (uint32_t i = 0u; i < K; ++i) {
-        const size_t row_off = (size_t)i * Q4_TREEWY_HEAD_DIM;
-        const HVX_Vector nw = tw_vsplat_f32(-w_mat[row_off + r]);
-        float *vt = v_tilde + row_off;
-        tw_vstore_aligned(vt + 0u,  tw_vfma_sf(tw_vload_aligned(vt + 0u),  s0, nw));
-        tw_vstore_aligned(vt + 32u, tw_vfma_sf(tw_vload_aligned(vt + 32u), s1, nw));
-        tw_vstore_aligned(vt + 64u, tw_vfma_sf(tw_vload_aligned(vt + 64u), s2, nw));
-        tw_vstore_aligned(vt + 96u, tw_vfma_sf(tw_vload_aligned(vt + 96u), s3, nw));
+static inline void tw_commit_rank4_hvx(
+        float * restrict S,
+        float scale_s,
+        int do_scale,
+        const float * restrict k0, float d0, const float * restrict vt0,
+        const float * restrict k1, float d1, const float * restrict vt1,
+        const float * restrict k2, float d2, const float * restrict vt2,
+        const float * restrict k3, float d3, const float * restrict vt3) {
+    tw_commit_rank4_half_hvx(S + 0u, scale_s, do_scale,
+                             k0, d0, vt0 + 0u,
+                             k1, d1, vt1 + 0u,
+                             k2, d2, vt2 + 0u,
+                             k3, d3, vt3 + 0u);
+    tw_commit_rank4_half_hvx(S + 64u, scale_s, do_scale,
+                             k0, d0, vt0 + 64u,
+                             k1, d1, vt1 + 64u,
+                             k2, d2, vt2 + 64u,
+                             k3, d3, vt3 + 64u);
+}
+
+static __attribute__((noinline)) void tw_commit_rank3_hvx(
+        float * restrict S,
+        float scale_s,
+        int do_scale,
+        const float * restrict k0, float d0, const float * restrict vt0,
+        const float * restrict k1, float d1, const float * restrict vt1,
+        const float * restrict k2, float d2, const float * restrict vt2) {
+    const HVX_Vector vdec = tw_vsplat_f32(scale_s);
+    const HVX_Vector u0_0 = tw_vload_unaligned(vt0 + 0u);
+    const HVX_Vector u0_1 = tw_vload_unaligned(vt0 + 32u);
+    const HVX_Vector u0_2 = tw_vload_unaligned(vt0 + 64u);
+    const HVX_Vector u0_3 = tw_vload_unaligned(vt0 + 96u);
+    const HVX_Vector u1_0 = tw_vload_unaligned(vt1 + 0u);
+    const HVX_Vector u1_1 = tw_vload_unaligned(vt1 + 32u);
+    const HVX_Vector u1_2 = tw_vload_unaligned(vt1 + 64u);
+    const HVX_Vector u1_3 = tw_vload_unaligned(vt1 + 96u);
+    const HVX_Vector u2_0 = tw_vload_unaligned(vt2 + 0u);
+    const HVX_Vector u2_1 = tw_vload_unaligned(vt2 + 32u);
+    const HVX_Vector u2_2 = tw_vload_unaligned(vt2 + 64u);
+    const HVX_Vector u2_3 = tw_vload_unaligned(vt2 + 96u);
+
+    if (do_scale) {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vmul_sf(tw_vload_unaligned(sr + 0u),  vdec);
+            HVX_Vector s1 = tw_vmul_sf(tw_vload_unaligned(sr + 32u), vdec);
+            HVX_Vector s2 = tw_vmul_sf(tw_vload_unaligned(sr + 64u), vdec);
+            HVX_Vector s3 = tw_vmul_sf(tw_vload_unaligned(sr + 96u), vdec);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            s2 = tw_vfma_sf(s2, u0_2, kv0); s3 = tw_vfma_sf(s3, u0_3, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            s2 = tw_vfma_sf(s2, u1_2, kv1); s3 = tw_vfma_sf(s3, u1_3, kv1);
+            const HVX_Vector kv2 = tw_vsplat_f32(d2 * k2[r]);
+            s0 = tw_vfma_sf(s0, u2_0, kv2); s1 = tw_vfma_sf(s1, u2_1, kv2);
+            s2 = tw_vfma_sf(s2, u2_2, kv2); s3 = tw_vfma_sf(s3, u2_3, kv2);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+            tw_vstore_unaligned(sr + 64u, s2);
+            tw_vstore_unaligned(sr + 96u, s3);
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+            HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+            HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
+            HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            s2 = tw_vfma_sf(s2, u0_2, kv0); s3 = tw_vfma_sf(s3, u0_3, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            s2 = tw_vfma_sf(s2, u1_2, kv1); s3 = tw_vfma_sf(s3, u1_3, kv1);
+            const HVX_Vector kv2 = tw_vsplat_f32(d2 * k2[r]);
+            s0 = tw_vfma_sf(s0, u2_0, kv2); s1 = tw_vfma_sf(s1, u2_1, kv2);
+            s2 = tw_vfma_sf(s2, u2_2, kv2); s3 = tw_vfma_sf(s3, u2_3, kv2);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+            tw_vstore_unaligned(sr + 64u, s2);
+            tw_vstore_unaligned(sr + 96u, s3);
+        }
     }
 }
 
-/* Single-row rank-L_acc commit into S[r][0..127] in ONE flat hardware loop0
- * (0 conditional branches after .qf32, 0 HVX spills, 1 read + 1 write of S!). */
-static __attribute__((noinline)) void tw_commit_row_hvx(
-        float *sr,
-        float dec_root_a,
-        uint32_t r,
-        uint32_t L,
-        const uint8_t *accept_path,
-        const float *dec_s_f32,
-        const float *k,
-        uint32_t ks,
-        const float *v_tilde) {
-    if (L == 0u) return;
-    const HVX_Vector vdec = tw_vsplat_f32(dec_root_a);
-    HVX_Vector s0 = tw_vmul_sf(tw_vload_unaligned(sr + 0u),  vdec);
-    HVX_Vector s1 = tw_vmul_sf(tw_vload_unaligned(sr + 32u), vdec);
-    HVX_Vector s2 = tw_vmul_sf(tw_vload_unaligned(sr + 64u), vdec);
-    HVX_Vector s3 = tw_vmul_sf(tw_vload_unaligned(sr + 96u), vdec);
-    for (uint32_t s = 0u; s < L; ++s) {
-        const uint32_t ps = (uint32_t)accept_path[s];
-        const float kr = dec_s_f32[s] * k[(size_t)ps * ks + r];
-        const HVX_Vector kv = tw_vsplat_f32(kr);
-        const float *vp = v_tilde + (size_t)ps * Q4_TREEWY_HEAD_DIM;
-        s0 = tw_vfma_sf(s0, tw_vload_unaligned(vp + 0u),  kv);
-        s1 = tw_vfma_sf(s1, tw_vload_unaligned(vp + 32u), kv);
-        s2 = tw_vfma_sf(s2, tw_vload_unaligned(vp + 64u), kv);
-        s3 = tw_vfma_sf(s3, tw_vload_unaligned(vp + 96u), kv);
+static __attribute__((noinline)) void tw_commit_rank2_hvx(
+        float * restrict S,
+        float scale_s,
+        int do_scale,
+        const float * restrict k0, float d0, const float * restrict vt0,
+        const float * restrict k1, float d1, const float * restrict vt1) {
+    const HVX_Vector vdec = tw_vsplat_f32(scale_s);
+    const HVX_Vector u0_0 = tw_vload_unaligned(vt0 + 0u);
+    const HVX_Vector u0_1 = tw_vload_unaligned(vt0 + 32u);
+    const HVX_Vector u0_2 = tw_vload_unaligned(vt0 + 64u);
+    const HVX_Vector u0_3 = tw_vload_unaligned(vt0 + 96u);
+    const HVX_Vector u1_0 = tw_vload_unaligned(vt1 + 0u);
+    const HVX_Vector u1_1 = tw_vload_unaligned(vt1 + 32u);
+    const HVX_Vector u1_2 = tw_vload_unaligned(vt1 + 64u);
+    const HVX_Vector u1_3 = tw_vload_unaligned(vt1 + 96u);
+
+    if (do_scale) {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vmul_sf(tw_vload_unaligned(sr + 0u),  vdec);
+            HVX_Vector s1 = tw_vmul_sf(tw_vload_unaligned(sr + 32u), vdec);
+            HVX_Vector s2 = tw_vmul_sf(tw_vload_unaligned(sr + 64u), vdec);
+            HVX_Vector s3 = tw_vmul_sf(tw_vload_unaligned(sr + 96u), vdec);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            s2 = tw_vfma_sf(s2, u0_2, kv0); s3 = tw_vfma_sf(s3, u0_3, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            s2 = tw_vfma_sf(s2, u1_2, kv1); s3 = tw_vfma_sf(s3, u1_3, kv1);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+            tw_vstore_unaligned(sr + 64u, s2);
+            tw_vstore_unaligned(sr + 96u, s3);
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            HVX_Vector s0 = tw_vload_unaligned(sr + 0u);
+            HVX_Vector s1 = tw_vload_unaligned(sr + 32u);
+            HVX_Vector s2 = tw_vload_unaligned(sr + 64u);
+            HVX_Vector s3 = tw_vload_unaligned(sr + 96u);
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            s0 = tw_vfma_sf(s0, u0_0, kv0); s1 = tw_vfma_sf(s1, u0_1, kv0);
+            s2 = tw_vfma_sf(s2, u0_2, kv0); s3 = tw_vfma_sf(s3, u0_3, kv0);
+            const HVX_Vector kv1 = tw_vsplat_f32(d1 * k1[r]);
+            s0 = tw_vfma_sf(s0, u1_0, kv1); s1 = tw_vfma_sf(s1, u1_1, kv1);
+            s2 = tw_vfma_sf(s2, u1_2, kv1); s3 = tw_vfma_sf(s3, u1_3, kv1);
+            tw_vstore_unaligned(sr + 0u,  s0);
+            tw_vstore_unaligned(sr + 32u, s1);
+            tw_vstore_unaligned(sr + 64u, s2);
+            tw_vstore_unaligned(sr + 96u, s3);
+        }
     }
-    memcpy(sr + 0u,  &s0, sizeof(s0));
-    memcpy(sr + 32u, &s1, sizeof(s1));
-    memcpy(sr + 64u, &s2, sizeof(s2));
-    memcpy(sr + 96u, &s3, sizeof(s3));
+}
+
+static __attribute__((noinline)) void tw_commit_rank1_hvx(
+        float * restrict S,
+        float scale_s,
+        int do_scale,
+        const float * restrict k0, float d0, const float * restrict vt0) {
+    const HVX_Vector vdec = tw_vsplat_f32(scale_s);
+    const HVX_Vector u0_0 = tw_vload_unaligned(vt0 + 0u);
+    const HVX_Vector u0_1 = tw_vload_unaligned(vt0 + 32u);
+    const HVX_Vector u0_2 = tw_vload_unaligned(vt0 + 64u);
+    const HVX_Vector u0_3 = tw_vload_unaligned(vt0 + 96u);
+
+    if (do_scale) {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            tw_vstore_unaligned(sr + 0u,  tw_vfma_sf(tw_vmul_sf(tw_vload_unaligned(sr + 0u),  vdec), u0_0, kv0));
+            tw_vstore_unaligned(sr + 32u, tw_vfma_sf(tw_vmul_sf(tw_vload_unaligned(sr + 32u), vdec), u0_1, kv0));
+            tw_vstore_unaligned(sr + 64u, tw_vfma_sf(tw_vmul_sf(tw_vload_unaligned(sr + 64u), vdec), u0_2, kv0));
+            tw_vstore_unaligned(sr + 96u, tw_vfma_sf(tw_vmul_sf(tw_vload_unaligned(sr + 96u), vdec), u0_3, kv0));
+        }
+    } else {
+        #pragma nounroll
+        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
+            float *sr = S + (size_t)r * Q4_TREEWY_HEAD_DIM;
+            const HVX_Vector kv0 = tw_vsplat_f32(d0 * k0[r]);
+            tw_vstore_unaligned(sr + 0u,  tw_vfma_sf(tw_vload_unaligned(sr + 0u),  u0_0, kv0));
+            tw_vstore_unaligned(sr + 32u, tw_vfma_sf(tw_vload_unaligned(sr + 32u), u0_1, kv0));
+            tw_vstore_unaligned(sr + 64u, tw_vfma_sf(tw_vload_unaligned(sr + 64u), u0_2, kv0));
+            tw_vstore_unaligned(sr + 96u, tw_vfma_sf(tw_vload_unaligned(sr + 96u), u0_3, kv0));
+        }
+    }
 }
 
 #else /* Portable ISO C11 (ARM64 base-v8 / x86-64 / non-HVX) */
@@ -494,27 +865,38 @@ int q4_treewy_verify_head_f32(const float *S0,
      *      V_tilde[i] <- U[i] - W[i] @ S_0
      *      o_buf[i]   <- (dec_root[i] * scale * q[i]) @ S_0 */
     const int compute_o = (o_out != NULL) ? 1 : 0;
-    if (compute_o) {
-        memset(scratch->o_buf, 0, (size_t)K * Q4_TREEWY_HEAD_DIM * sizeof(float));
-    }
 
 #if Q4_TREEWY_USE_HVX
     if (compute_o) {
-        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
-            tw_s0_row_vo_hvx(S0 + (size_t)r * Q4_TREEWY_HEAD_DIM, r, K,
-                             &scratch->w_mat[0][0],
-                             &scratch->q_scaled[0][0],
-                             &scratch->v_tilde[0][0],
-                             &scratch->o_buf[0][0]);
+        uint32_t i = 0u;
+        for (; i + 1u < K; i += 2u) {
+            tw_s0_sweep_vo_pair_hvx(S0,
+                                    scratch->w_mat[i],      scratch->w_mat[i + 1u],
+                                    scratch->q_scaled[i],   scratch->q_scaled[i + 1u],
+                                    scratch->v_tilde[i],    scratch->v_tilde[i + 1u],
+                                    scratch->o_buf[i],      scratch->o_buf[i + 1u]);
+        }
+        if (i < K) {
+            tw_s0_sweep_vo_single_hvx(S0, scratch->w_mat[i], scratch->q_scaled[i],
+                                      scratch->v_tilde[i], scratch->o_buf[i]);
         }
     } else {
-        for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
-            tw_s0_row_vonly_hvx(S0 + (size_t)r * Q4_TREEWY_HEAD_DIM, r, K,
-                                &scratch->w_mat[0][0],
-                                &scratch->v_tilde[0][0]);
+        uint32_t i = 0u;
+        for (; i + 2u < K; i += 3u) {
+            tw_s0_sweep_vonly_triple_hvx(S0,
+                                         scratch->w_mat[i],      scratch->w_mat[i + 1u],
+                                         scratch->w_mat[i + 2u],
+                                         scratch->v_tilde[i],    scratch->v_tilde[i + 1u],
+                                         scratch->v_tilde[i + 2u]);
+        }
+        for (; i < K; ++i) {
+            tw_s0_sweep_vonly_single_hvx(S0, scratch->w_mat[i], scratch->v_tilde[i]);
         }
     }
 #else
+    if (compute_o) {
+        memset(scratch->o_buf, 0, (size_t)K * Q4_TREEWY_HEAD_DIM * sizeof(float));
+    }
     for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
         const float *sr = S0 + (size_t)r * Q4_TREEWY_HEAD_DIM;
         for (uint32_t i = 0u; i < K; ++i) {
@@ -659,9 +1041,44 @@ int q4_treewy_commit_path_f32(float *S,
     for (uint32_t s = 0u; s < accept_len; ++s) {
         dec_s_f32[s] = (float)dec_to_end64[s];
     }
-    for (uint32_t r = 0u; r < Q4_TREEWY_HEAD_DIM; ++r) {
-        tw_commit_row_hvx(S + (size_t)r * Q4_TREEWY_HEAD_DIM, dec_root_a, r, accept_len,
-                          accept_path, dec_s_f32, k, ks, v_tilde);
+    uint32_t s = 0u;
+    while (s < accept_len) {
+        const uint32_t rem = accept_len - s;
+        const int do_sc = (s == 0u) ? 1 : 0;
+        const float sc  = do_sc ? dec_root_a : 1.0f;
+        if (rem >= 4u) {
+            const uint32_t p0 = (uint32_t)accept_path[s + 0u];
+            const uint32_t p1 = (uint32_t)accept_path[s + 1u];
+            const uint32_t p2 = (uint32_t)accept_path[s + 2u];
+            const uint32_t p3 = (uint32_t)accept_path[s + 3u];
+            tw_commit_rank4_hvx(S, sc, do_sc,
+                                k + (size_t)p0 * ks, dec_s_f32[s + 0u], v_tilde + (size_t)p0 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p1 * ks, dec_s_f32[s + 1u], v_tilde + (size_t)p1 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p2 * ks, dec_s_f32[s + 2u], v_tilde + (size_t)p2 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p3 * ks, dec_s_f32[s + 3u], v_tilde + (size_t)p3 * Q4_TREEWY_HEAD_DIM);
+            s += 4u;
+        } else if (rem == 3u) {
+            const uint32_t p0 = (uint32_t)accept_path[s + 0u];
+            const uint32_t p1 = (uint32_t)accept_path[s + 1u];
+            const uint32_t p2 = (uint32_t)accept_path[s + 2u];
+            tw_commit_rank3_hvx(S, sc, do_sc,
+                                k + (size_t)p0 * ks, dec_s_f32[s + 0u], v_tilde + (size_t)p0 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p1 * ks, dec_s_f32[s + 1u], v_tilde + (size_t)p1 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p2 * ks, dec_s_f32[s + 2u], v_tilde + (size_t)p2 * Q4_TREEWY_HEAD_DIM);
+            s += 3u;
+        } else if (rem == 2u) {
+            const uint32_t p0 = (uint32_t)accept_path[s + 0u];
+            const uint32_t p1 = (uint32_t)accept_path[s + 1u];
+            tw_commit_rank2_hvx(S, sc, do_sc,
+                                k + (size_t)p0 * ks, dec_s_f32[s + 0u], v_tilde + (size_t)p0 * Q4_TREEWY_HEAD_DIM,
+                                k + (size_t)p1 * ks, dec_s_f32[s + 1u], v_tilde + (size_t)p1 * Q4_TREEWY_HEAD_DIM);
+            s += 2u;
+        } else {
+            const uint32_t p0 = (uint32_t)accept_path[s + 0u];
+            tw_commit_rank1_hvx(S, sc, do_sc,
+                                k + (size_t)p0 * ks, dec_s_f32[s + 0u], v_tilde + (size_t)p0 * Q4_TREEWY_HEAD_DIM);
+            s += 1u;
+        }
     }
 #else
     float dec_s_f32[Q4_TREEWY_MAX_K];
