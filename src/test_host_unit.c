@@ -19594,6 +19594,7 @@ static void test_live_sm8850_1114_fixes(void) {
         q4_engine_config_t ecfg;
         q4_engine_config_default(&ecfg);
         ecfg.cpu_ref_mode = true;
+        ecfg.max_context  = 131072u; /* #1114 sends >=65536 tokens; requires >=128K window */
         q4_engine_t *eng = q4_engine_open(&ecfg);
         q4_http_config_t hcfg = { "127.0.0.1", 0, Q4_THINK_OFF, Q4_SPEC_OFF, 0,
                                   "qwen4-35b-a3b-v5a", 0u, 4096u, NULL, false, false };
