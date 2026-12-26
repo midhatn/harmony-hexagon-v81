@@ -813,6 +813,7 @@ static void run_suite2_lmhead_udma(q4_dsp_session_t *sess) {
     const uint32_t nrows_list[6] = { 1u, 3u, 4u, 5u, 7u, 12u };
 
     for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        const int fails_before = g_fail;
         const lm_cfg_t *cfg = &cfgs[ci];
         const uint32_t V = cfg->V;
         const uint32_t n_bands = (V + 511u) >> 9;
@@ -1049,7 +1050,8 @@ static void run_suite2_lmhead_udma(q4_dsp_session_t *sess) {
         }
 #endif
 
-        printf("  [PASS] LM-head %s (V=%u K=%u bands=%u band_bytes=%lu max_ulp=%u)\n",
+        printf("  [%s] LM-head %s (V=%u K=%u bands=%u band_bytes=%lu max_ulp=%u)\n",
+               (g_fail == fails_before) ? "PASS" : "FAIL",
                cfg->tag, (unsigned)V, (unsigned)K, (unsigned)n_bands,
                (unsigned long)band_bytes, (unsigned)max_seen_ulp);
         fflush(stdout);

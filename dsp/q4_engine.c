@@ -4337,7 +4337,7 @@ static void q4_lm_head_fitq2_stream_worker(void *arg, uint32_t wid, uint32_t nw)
                     }
                 }
             }
-            if (j->use_udma && (ci + 1u < j->n_chunks) && n_other > 0u) {
+            if ((ci + 1u < j->n_chunks) && n_other > 0u) {
                 if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
             }
             continue;
