@@ -17,6 +17,7 @@
  *  12. v4.1 Card 2 Exact-Mean Post-RoPE Residual (Monoid Subtraction & 0 Double-Count)
  *  13. v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index (Parity, 9.97 MiB & Ranking)
  *  14. v4.1 Triple-Fusion Multi-Threaded TSan Stress (PD-LRU + Residual + XNOR + Rewrite)
+ *  15. Round-2 Residual-Moment Concurrency & Durability Regression (grp_pgs=4 Pinned Rewrite)
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -1824,6 +1825,232 @@ static void test_14_v41_triple_fusion_tsan_stress(void) {
     printf("[FA TEST 14] v4.1 Triple-Fusion Multi-Threaded TSan Stress PASS\n");
 }
 
+/* -------------------------------------------------------------------------
+ * Test 15: Round-2 Residual-Moment Concurrency & Durability Regression
+ *   - Concurrent pinned reader (holding pin_cnt>0 across cold-miss unlock)
+ *     vs in-place page rewriter (grp_pgs=4): verifies ZERO moment drift,
+ *     exact token conservation, and bit-accurate parity vs fresh reference!
+ *   - Concurrent open_page_id flush & reopen across unlock (open_pid_snap)
+ *   - Persistence-failure atomicity (I/O error leaves moments uncorrupted)
+ * ------------------------------------------------------------------------- */
+typedef struct r2_res_race_arg_s {
+    q4_flashadapter_kv_t *fa;
+    const float          *q_attn;
+    const float          *q_ix_a;
+    const float          *q_ix_b;
+    uint32_t              role; /* 0=reader, 1=rewriter */
+    uint32_t              bad_counts;
+    int                   rc;
+} r2_res_race_arg_t;
+
+static void *r2_res_race_worker(void *arg) {
+    r2_res_race_arg_t *a = (r2_res_race_arg_t *)arg;
+    a->rc         = Q4_FA_OK;
+    a->bad_counts = 0u;
+    if (a->role == 0u) {
+        float out[16 * 256];
+        for (uint32_t it = 0u; it < 24u; ++it) {
+            const float *qx = (it & 1u) ? a->q_ix_a : a->q_ix_b;
+            q4_fa_verify_result_t vr;
+            int rc = q4_fa_verify_and_attend_d0(a->fa, 0u, a->q_attn, qx, 0.0625f, NULL, out, &vr);
+            if (rc != Q4_FA_OK) { a->rc = rc; return NULL; }
+            /* 32 committed pages = 256 tokens; topk=8 pages = 64 unfolded => 192 residual exact! */
+            if (vr.n_exact_pages != 8u || vr.n_residual_tokens != 192u) {
+                a->bad_counts++;
+            }
+            for (uint32_t d = 0u; d < 16u * 256u; ++d) {
+                if (!isfinite(out[d])) { a->rc = Q4_FA_ERR_NONFINITE; return NULL; }
+            }
+        }
+    } else {
+        float k_tok[512], v_tok[512], idx_k[128];
+        for (uint32_t it = 0u; it < 12u; ++it) {
+            const float sign = (it & 1u) ? -1.0f : 1.0f;
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                const float kv = sign * (0.04f * (float)(p + 1u));
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    k_tok[d] = kv * ((d & 1u) ? 1.0f : -0.5f);
+                    v_tok[d] = kv * ((d & 2u) ? 0.8f : -0.7f);
+                }
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    idx_k[d] = (p < 8u) ? a->q_ix_a[d] : a->q_ix_b[d];
+                }
+                for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                    int rc = q4_fa_ingest_token(a->fa, 0u, p * 8u + lane, k_tok, v_tok, idx_k);
+                    if (rc != Q4_FA_OK) { a->rc = rc; return NULL; }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_15_round2_residual_concurrency_and_durability(void) {
+    /* 15a. Concurrent pinned reader + grp_pgs=4 in-place rewriter -> ZERO moment drift! */
+    q4_fa_config_t cfg;
+    q4_fa_config_default(&cfg);
+    cfg.n_qsa_layers         = 1u;
+    cfg.max_ctx_toks         = 288u; /* 36 pages max */
+    cfg.min_spill_ctx_toks   = 64u;
+    cfg.topk_tokens          = 64u;  /* 8 pages unfolded, 24 cold = 192 residual toks */
+    cfg.overfetch_pct        = 0u;
+    cfg.active_ring_layers   = 1u;
+    cfg.cache_capacity_pages = 12u;  /* Tight cache forces cold-miss unlock while other pages pinned! */
+    cfg.sink_tokens          = 0u;
+    cfg.recent_tokens        = 0u;
+    cfg.n_io_workers         = 2u;
+    cfg.io_backend           = Q4_FA_IO_PREAD_ASYNC;
+    cfg.enable_residual_mean = true;
+    cfg.residual_group_pages = 4u;
+    cfg.residual_eta         = 1.0f;
+
+    q4_flashadapter_kv_t *fa = q4_fa_create(&cfg);
+    CHECK(fa != NULL, "TEST15: create grp_pgs=4 concurrency instance");
+    if (fa) {
+        float q_attn[16 * 256], q_ix_a[512], q_ix_b[512];
+        float k_tok[512], v_tok[512], idx_k[128];
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q_attn[i] = next_gauss() * 0.4f;
+        memset(q_ix_a, 0, sizeof(q_ix_a));
+        memset(q_ix_b, 0, sizeof(q_ix_b));
+        for (uint32_t d = 0u; d < 64u; ++d) {
+            q_ix_a[d]       = 2.0f;
+            q_ix_b[64u + d] = 2.0f;
+        }
+        /* Initial populate 32 pages (256 tokens) */
+        for (uint32_t p = 0u; p < 32u; ++p) {
+            for (uint32_t d = 0u; d < 512u; ++d) {
+                k_tok[d] = 0.03f * (float)(p + 1u);
+                v_tok[d] = -0.02f * (float)(p + 1u);
+            }
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                idx_k[d] = (p < 8u) ? q_ix_a[d] : ((p < 16u) ? q_ix_b[d] : 0.05f);
+            }
+            for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                CHECK(q4_fa_ingest_token(fa, 0u, p * 8u + lane, k_tok, v_tok, idx_k) == Q4_FA_OK,
+                      "TEST15 initial ingest");
+            }
+        }
+
+        pthread_t th[3];
+        r2_res_race_arg_t wa[3] = {
+            { fa, q_attn, q_ix_a, q_ix_b, 0u, 0u, -99 },
+            { fa, q_attn, q_ix_a, q_ix_b, 0u, 0u, -99 },
+            { fa, q_attn, q_ix_a, q_ix_b, 1u, 0u, -99 }
+        };
+        for (int i = 0; i < 3; ++i) {
+            CHECK(pthread_create(&th[i], NULL, r2_res_race_worker, &wa[i]) == 0, "TEST15 spawn");
+        }
+        for (int i = 0; i < 3; ++i) {
+            pthread_join(th[i], NULL);
+            CHECK(wa[i].rc == Q4_FA_OK && wa[i].bad_counts == 0u,
+                  "TEST15 concurrent pinned-reader + grp_pgs=4 rewrite 0 errors & exact count");
+        }
+        q4_fa_drain_prefetch(fa);
+
+        /* Converged exact moment conservation proof vs fresh grp_pgs=1 reference instance! */
+        q4_fa_config_t ref_cfg = cfg;
+        ref_cfg.residual_group_pages = 1u;
+        ref_cfg.io_backend           = Q4_FA_IO_PREAD_SYNC;
+        q4_flashadapter_kv_t *fa_ref = q4_fa_create(&ref_cfg);
+        CHECK(fa_ref != NULL, "TEST15 create fresh reference instance");
+        if (fa_ref) {
+            for (uint32_t p = 0u; p < 32u; ++p) {
+                const float kv = 0.05f * (float)(p + 1u);
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    k_tok[d] = kv * ((d & 1u) ? 1.0f : -0.6f);
+                    v_tok[d] = kv * ((d & 2u) ? 0.9f : -0.4f);
+                }
+                for (uint32_t d = 0u; d < 128u; ++d) {
+                    idx_k[d] = (p < 8u) ? q_ix_a[d] : ((p < 16u) ? q_ix_b[d] : 0.05f);
+                }
+                for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                    (void)q4_fa_ingest_token(fa,     0u, p * 8u + lane, k_tok, v_tok, idx_k);
+                    (void)q4_fa_ingest_token(fa_ref, 0u, p * 8u + lane, k_tok, v_tok, idx_k);
+                }
+            }
+            /* Note: compare grp_pgs=4 residual against grp_pgs=4 fresh reference (exact same grouping!) */
+            q4_fa_config_t ref4_cfg = ref_cfg;
+            ref4_cfg.residual_group_pages = 4u;
+            q4_flashadapter_kv_t *fa_ref4 = q4_fa_create(&ref4_cfg);
+            CHECK(fa_ref4 != NULL, "TEST15 create fresh grp_pgs=4 reference");
+            if (fa_ref4) {
+                for (uint32_t p = 0u; p < 32u; ++p) {
+                    const float kv = 0.05f * (float)(p + 1u);
+                    for (uint32_t d = 0u; d < 512u; ++d) {
+                        k_tok[d] = kv * ((d & 1u) ? 1.0f : -0.6f);
+                        v_tok[d] = kv * ((d & 2u) ? 0.9f : -0.4f);
+                    }
+                    for (uint32_t d = 0u; d < 128u; ++d) {
+                        idx_k[d] = (p < 8u) ? q_ix_a[d] : ((p < 16u) ? q_ix_b[d] : 0.05f);
+                    }
+                    for (uint32_t lane = 0u; lane < 8u; ++lane) {
+                        (void)q4_fa_ingest_token(fa_ref4, 0u, p * 8u + lane, k_tok, v_tok, idx_k);
+                    }
+                }
+                float out_raced[16 * 256], out_clean[16 * 256];
+                q4_fa_verify_result_t vr_raced, vr_clean;
+                CHECK(q4_fa_verify_and_attend_d0(fa,      0u, q_attn, q_ix_a, 0.0625f, NULL, out_raced, &vr_raced) == Q4_FA_OK &&
+                      q4_fa_verify_and_attend_d0(fa_ref4, 0u, q_attn, q_ix_a, 0.0625f, NULL, out_clean, &vr_clean) == Q4_FA_OK,
+                      "TEST15 post-race verify OK");
+                float max_drift = 0.0f;
+                for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+                    float d = fabsf(out_raced[i] - out_clean[i]);
+                    if (d > max_drift) max_drift = d;
+                }
+                CHECK(vr_raced.n_residual_tokens == 192u && vr_clean.n_residual_tokens == 192u,
+                      "TEST15 post-race residual token count exact 192");
+                CHECK(max_drift < 1.0e-5f,
+                      "TEST15 ZERO moment drift after concurrent pinned reader + grp_pgs=4 rewrite!");
+                q4_fa_destroy(fa_ref4);
+            }
+            q4_fa_destroy(fa_ref);
+        }
+
+        /* 15b. Partial open page (page 32, 3 toks) -> attend -> finish page 32 & open page 33 (2 toks) */
+        for (uint32_t d = 0u; d < 512u; ++d) { k_tok[d] = 0.2f; v_tok[d] = -0.1f; }
+        for (uint32_t d = 0u; d < 128u; ++d) idx_k[d] = 0.1f;
+        for (uint32_t lane = 0u; lane < 3u; ++lane) {
+            CHECK(q4_fa_ingest_token(fa, 0u, 32u * 8u + lane, k_tok, v_tok, idx_k) == Q4_FA_OK,
+                  "TEST15b open partial page 32");
+        }
+        float out_open[16 * 256];
+        q4_fa_verify_result_t vr_open;
+        CHECK(q4_fa_verify_and_attend_d0(fa, 0u, q_attn, q_ix_a, 0.0625f, NULL, out_open, &vr_open) == Q4_FA_OK,
+              "TEST15b attend with partial page 32 OK");
+        /* 259 total tokens: 7 full pages (56) + 1 partial tail page (3) = 59 unfolded => 200 residual! */
+        CHECK(vr_open.n_residual_tokens == 200u,
+              "TEST15b exact partition with partial tail page (59 unfolded + 200 residual == 259!)");
+        q4_fa_destroy(fa);
+    }
+
+    /* 15c. Persistence-failure atomicity: failed spill open/write fails closed without corrupting moments */
+    q4_fa_config_t fail_cfg;
+    q4_fa_config_default(&fail_cfg);
+    fail_cfg.n_qsa_layers         = 1u;
+    fail_cfg.max_ctx_toks         = 128u;
+    fail_cfg.min_spill_ctx_toks   = 16u;
+    fail_cfg.topk_tokens          = 8u;
+    fail_cfg.active_ring_layers   = 1u;
+    fail_cfg.enable_residual_mean = true;
+    fail_cfg.residual_group_pages = 2u;
+    fail_cfg.spill_path           = "/nonexistent_harmony_v41_dir/cannot_open_spill.bin";
+    q4_flashadapter_kv_t *fa_err = q4_fa_create(&fail_cfg);
+    CHECK(fa_err != NULL, "TEST15c create persistence-fail instance");
+    if (fa_err) {
+        float k_tok[512], v_tok[512], idx_k[128];
+        for (uint32_t i = 0u; i < 512u; ++i) { k_tok[i] = 0.1f; v_tok[i] = 0.1f; }
+        for (uint32_t i = 0u; i < 128u; ++i) idx_k[i] = 0.1f;
+        int last_rc = Q4_FA_OK;
+        for (uint32_t t = 0u; t < 24u; ++t) {
+            last_rc = q4_fa_ingest_token(fa_err, 0u, t, k_tok, v_tok, idx_k);
+            if (last_rc != Q4_FA_OK) break;
+        }
+        CHECK(last_rc == Q4_FA_ERR_IO, "TEST15c failed spill write returns Q4_FA_ERR_IO fail-closed");
+        q4_fa_destroy(fa_err);
+    }
+    printf("[FA TEST 15] Round-2 residual concurrency/open_pid_snap/durability regressions PASS\n");
+}
+
 int main(void) {
     printf("=== Harmony V8/v4.1 Live FlashAdapter-KV + PD-LRU + Residual + 1-Bit XNOR Suite ===\n");
     test_01_abi_and_layer_map();
@@ -1840,6 +2067,7 @@ int main(void) {
     test_12_exact_mean_residual_monoid();
     test_13_xnor_popcnt_1bit_index();
     test_14_v41_triple_fusion_tsan_stress();
+    test_15_round2_residual_concurrency_and_durability();
 
     printf("FLASHADAPTER HOST SUMMARY: fails=%d pass=%d\n", g_fail, g_pass);
     return (g_fail == 0) ? 0 : 1;

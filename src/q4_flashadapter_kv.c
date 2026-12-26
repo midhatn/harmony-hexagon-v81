@@ -2745,6 +2745,16 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
     if (fa_ensure_spill_file_locked(fa) != Q4_FA_OK) return Q4_FA_ERR_IO;
 
+    /* Wait BEFORE overwriting disk or cache so no active prefetch load or
+     * unlocked attention reader pin observes a torn/mismatched page or moment! */
+    const uint64_t key = fa_make_key(qsa_slot, page_id);
+    uint32_t s = fa_ht_find(fa, key);
+    while (s != Q4_FA_INVALID_U32 &&
+           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+        pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        s = fa_ht_find(fa, key);
+    }
+
     uint64_t off = ls->page_disk_off[page_id];
     const bool is_new = (off == UINT64_MAX);
     if (is_new) {
@@ -2766,16 +2776,8 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa->stats.pages_spilled++;
     fa->stats.ufs_bytes_written += Q4_FA_PAGE_BYTES;
 
-    /* Keep Hit-Priority LRU coherent if this page is already cached.
-     * Wait for any active load or unlocked attention reader pin before mutating
-     * cache_slab[s], and recover FA_SLOT_ERROR slots cleanly on valid rewrite! */
-    const uint64_t key = fa_make_key(qsa_slot, page_id);
-    uint32_t s = fa_ht_find(fa, key);
-    while (s != Q4_FA_INVALID_U32 &&
-           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
-        pthread_cond_wait(&fa->cv_slot, &fa->mu);
-        s = fa_ht_find(fa, key);
-    }
+    /* Keep Hit-Priority LRU coherent if cached (fa->mu stayed locked since wait). */
+    s = fa_ht_find(fa, key);
     if (s != Q4_FA_INVALID_U32 &&
         (fa->slots[s].state == FA_SLOT_READY || fa->slots[s].state == FA_SLOT_ERROR)) {
         memcpy(&fa->cache_slab[s], packed_page, sizeof(q4_fa_ufs_page_t));
@@ -2828,59 +2830,103 @@ static void fa_sidecar_store_locked(q4_flashadapter_kv_t *fa,
     ls->sidecar_pos[slot] = pos;
 }
 
-static int fa_res_commit_page_locked(q4_flashadapter_kv_t *fa,
-                                     uint32_t qsa_slot,
-                                     uint32_t page_id,
-                                     const q4_fa_ufs_page_t *packed_page) {
+/* Atomically persist packed_page (spill or in-RAM) and commit exact residual moments:
+ *   1. Promote prior in-RAM pages to spill if spill_mode.
+ *   2. Wait for any active FA_SLOT_LOADING or reader pin_cnt > 0 on (qsa_slot, page_id)
+ *      BEFORE reading mu_old, overwriting disk/cache, or mutating ls->res_moments!
+ *   3. Holding fa->mu uninterrupted: capture mu_new & mu_old, persist page, and commit
+ *      ls->res_moments[grp] + res_page_in_moments ONLY after persistence returns Q4_FA_OK. */
+static int fa_persist_and_commit_page_locked(q4_flashadapter_kv_t *fa,
+                                             uint32_t qsa_slot,
+                                             uint32_t page_id,
+                                             bool spill_mode,
+                                             const q4_fa_ufs_page_t *packed_page) {
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
-    if (!ls->res_moments || !ls->res_page_in_moments || !fa->res_scratch_a || !fa->res_scratch_b) {
-        return Q4_FA_OK;
-    }
     if (page_id >= ls->pages_cap) return Q4_FA_ERR_CTX_OVERFLOW;
 
-    q4_fa_res_moment_t *mu_new = fa->res_scratch_a;
-    int rc = q4_fa_res_moment_from_page4k(packed_page, UINT32_MAX, mu_new);
-    if (rc != Q4_FA_OK) return rc;
-
-    const uint32_t grp = page_id / ls->res_group_pages;
-    if (grp >= ls->res_n_groups) return Q4_FA_ERR_CTX_OVERFLOW;
-
-    if (ls->res_group_pages == 1u) {
-        ls->res_moments[grp] = *mu_new;
-        fa_bitmap_set(ls->res_page_in_moments, page_id);
-        return Q4_FA_OK;
+    int rc = Q4_FA_OK;
+    if (spill_mode && ls->inram_pages != NULL) {
+        rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
+        if (rc != Q4_FA_OK) return rc;
     }
 
-    /* Group > 1: if overwriting an already-committed page, subtract its old moment first! */
-    if (fa_bitmap_get(ls->res_page_in_moments, page_id)) {
-        const q4_fa_ufs_page_t *old_pg = NULL;
-        if (ls->inram_pages && ls->inram_valid &&
-            page_id < ls->inram_cap_pages && ls->inram_valid[page_id]) {
-            old_pg = &ls->inram_pages[page_id];
-        } else {
-            uint32_t s = fa_ht_find(fa, fa_make_key(qsa_slot, page_id));
-            if (s != Q4_FA_INVALID_U32 && fa->slots[s].state == FA_SLOT_READY) {
-                old_pg = &fa->cache_slab[s];
-            } else if (ls->page_disk_off[page_id] != UINT64_MAX && fa->spill_fd >= 0) {
-                if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
-                                    ls->page_disk_off[page_id], fa->sync_io_buf) == Q4_FA_OK &&
-                    q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, page_id) == Q4_FA_OK) {
-                    old_pg = fa->sync_io_buf;
+    /* Wait for any active load or unlocked attention reader pin on this page BEFORE
+     * touching scratch buffers, disk, cache, or residual moments. */
+    const uint64_t key = fa_make_key(qsa_slot, page_id);
+    uint32_t s = fa_ht_find(fa, key);
+    while (s != Q4_FA_INVALID_U32 &&
+           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+        pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        s = fa_ht_find(fa, key);
+    }
+
+    /* From here until return, fa->mu is held uninterrupted (no cond_wait!). */
+    const bool track_res = (ls->res_moments != NULL && ls->res_page_in_moments != NULL &&
+                            fa->res_scratch_a != NULL && fa->res_scratch_b != NULL &&
+                            ls->res_group_pages > 0u && ls->res_n_groups > 0u);
+    uint32_t res_grp = 0u;
+    bool has_mu_old  = false;
+
+    if (track_res) {
+        res_grp = page_id / ls->res_group_pages;
+        if (res_grp >= ls->res_n_groups) return Q4_FA_ERR_CTX_OVERFLOW;
+        rc = q4_fa_res_moment_from_page4k(packed_page, UINT32_MAX, fa->res_scratch_a);
+        if (rc != Q4_FA_OK) return rc;
+
+        if (ls->res_group_pages > 1u && fa_bitmap_get(ls->res_page_in_moments, page_id)) {
+            const q4_fa_ufs_page_t *old_pg = NULL;
+            if (ls->inram_pages && ls->inram_valid &&
+                page_id < ls->inram_cap_pages && ls->inram_valid[page_id]) {
+                old_pg = &ls->inram_pages[page_id];
+            } else {
+                uint32_t cs = fa_ht_find(fa, key);
+                if (cs != Q4_FA_INVALID_U32 && fa->slots[cs].state == FA_SLOT_READY) {
+                    old_pg = &fa->cache_slab[cs];
+                } else if (ls->page_disk_off[page_id] != UINT64_MAX && fa->spill_fd >= 0) {
+                    if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
+                                        ls->page_disk_off[page_id], fa->sync_io_buf) == Q4_FA_OK &&
+                        q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, page_id) == Q4_FA_OK) {
+                        old_pg = fa->sync_io_buf;
+                    }
                 }
             }
-        }
-        if (old_pg) {
-            q4_fa_res_moment_t *mu_old = fa->res_scratch_b;
-            if (q4_fa_res_moment_from_page4k(old_pg, UINT32_MAX, mu_old) == Q4_FA_OK &&
-                mu_old->count <= ls->res_moments[grp].count) {
-                (void)q4_fa_res_moment_subtract(&ls->res_moments[grp], &ls->res_moments[grp], mu_old);
+            if (old_pg && q4_fa_res_moment_from_page4k(old_pg, UINT32_MAX, fa->res_scratch_b) == Q4_FA_OK) {
+                has_mu_old = true;
             }
         }
     }
 
-    rc = q4_fa_res_moment_merge(&ls->res_moments[grp], &ls->res_moments[grp], mu_new);
-    if (rc == Q4_FA_OK) {
-        fa_bitmap_set(ls->res_page_in_moments, page_id);
+    /* Persist page to spill or in-RAM storage BEFORE mutating ls->res_moments! */
+    if (spill_mode) {
+        rc = fa_flush_page_to_spill_locked(fa, qsa_slot, page_id, packed_page);
+    } else {
+        rc = fa_ensure_inram_cap_locked(ls, page_id + 1u);
+        if (rc == Q4_FA_OK && page_id < ls->inram_cap_pages &&
+            ls->inram_pages && ls->inram_valid) {
+            memcpy(&ls->inram_pages[page_id], packed_page, sizeof(*packed_page));
+            ls->inram_valid[page_id] = 1u;
+        }
+    }
+    if (rc != Q4_FA_OK) return rc;
+
+    /* Persistence succeeded: commit residual moments atomically! */
+    if (track_res) {
+        if (ls->res_group_pages == 1u) {
+            ls->res_moments[res_grp] = *fa->res_scratch_a;
+            fa_bitmap_set(ls->res_page_in_moments, page_id);
+        } else {
+            if (has_mu_old && fa->res_scratch_b->count <= ls->res_moments[res_grp].count) {
+                (void)q4_fa_res_moment_subtract(&ls->res_moments[res_grp],
+                                                &ls->res_moments[res_grp],
+                                                fa->res_scratch_b);
+            }
+            rc = q4_fa_res_moment_merge(&ls->res_moments[res_grp],
+                                        &ls->res_moments[res_grp],
+                                        fa->res_scratch_a);
+            if (rc == Q4_FA_OK) {
+                fa_bitmap_set(ls->res_page_in_moments, page_id);
+            }
+        }
     }
     return rc;
 }
@@ -2984,30 +3030,17 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
     const bool spill_mode = fa->cfg.enable_spill && (new_seq_len >= fa->cfg.min_spill_ctx_toks);
 
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_page_id != page_id && ls->open_valid_toks > 0u) {
+        const uint32_t prev_pid = ls->open_page_id;
         q4_fa_ufs_page_t packed;
-        rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, ls->open_page_id,
+        rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, prev_pid,
                                        fa->next_write_seq++,
                                        ls->open_k, ls->open_v, ls->open_valid_toks,
                                        &packed);
-        if (rc == Q4_FA_OK) {
-            rc = fa_res_commit_page_locked(fa, qsa_slot, ls->open_page_id, &packed);
-        }
-        if (rc == Q4_FA_OK) {
-            if (spill_mode) {
-                rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
-                if (rc == Q4_FA_OK) {
-                    rc = fa_flush_page_to_spill_locked(fa, qsa_slot, ls->open_page_id, &packed);
-                }
-            } else if (ls->open_page_id < ls->pages_cap) {
-                rc = fa_ensure_inram_cap_locked(ls, ls->open_page_id + 1u);
-                if (rc == Q4_FA_OK && ls->open_page_id < ls->inram_cap_pages &&
-                    ls->inram_pages && ls->inram_valid) {
-                    memcpy(&ls->inram_pages[ls->open_page_id], &packed, sizeof(packed));
-                    ls->inram_valid[ls->open_page_id] = 1u;
-                }
-            }
-        }
+        ls->open_page_id    = Q4_FA_INVALID_U32;
         ls->open_valid_toks = 0u;
+        if (rc == Q4_FA_OK) {
+            rc = fa_persist_and_commit_page_locked(fa, qsa_slot, prev_pid, spill_mode, &packed);
+        }
     }
 
     if (rc != Q4_FA_OK) {
@@ -3031,33 +3064,18 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
 
     ls->seq_len = new_seq_len;
 
-    /* When an 8-token page completes (lane == 7), pack & persist immediately */
+    /* When an 8-token page completes (lane == 7), pack, persist & commit atomically */
     if (lane == Q4_FA_TOKENS_PER_PAGE - 1u) {
         q4_fa_ufs_page_t packed;
         rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, page_id,
                                        fa->next_write_seq++,
                                        ls->open_k, ls->open_v, Q4_FA_TOKENS_PER_PAGE,
                                        &packed);
-        if (rc == Q4_FA_OK) {
-            rc = fa_res_commit_page_locked(fa, qsa_slot, page_id, &packed);
-        }
-        if (rc == Q4_FA_OK) {
-            if (spill_mode) {
-                rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
-                if (rc == Q4_FA_OK) {
-                    rc = fa_flush_page_to_spill_locked(fa, qsa_slot, page_id, &packed);
-                }
-            } else if (page_id < ls->pages_cap) {
-                rc = fa_ensure_inram_cap_locked(ls, page_id + 1u);
-                if (rc == Q4_FA_OK && page_id < ls->inram_cap_pages &&
-                    ls->inram_pages && ls->inram_valid) {
-                    memcpy(&ls->inram_pages[page_id], &packed, sizeof(packed));
-                    ls->inram_valid[page_id] = 1u;
-                }
-            }
-        }
         ls->open_page_id    = Q4_FA_INVALID_U32;
         ls->open_valid_toks = 0u;
+        if (rc == Q4_FA_OK) {
+            rc = fa_persist_and_commit_page_locked(fa, qsa_slot, page_id, spill_mode, &packed);
+        }
     } else if (spill_mode && ls->inram_pages != NULL) {
         rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
     }
@@ -3397,15 +3415,18 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         }
     }
 
-    /* Pack currently open partial page if present */
+    /* Pack currently open partial page if present and freeze its snapshotted page_id
+     * across subsequent fa->mu unlocks (cv_slot wait / cold-miss pread). */
     q4_fa_ufs_page_t open_packed;
     bool has_open = false;
+    uint32_t open_pid_snap = Q4_FA_INVALID_U32;
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_valid_toks > 0u) {
         if (q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, ls->open_page_id,
                                       fa->next_write_seq,
                                       ls->open_k, ls->open_v, ls->open_valid_toks,
                                       &open_packed) == Q4_FA_OK) {
-            has_open = true;
+            has_open      = true;
+            open_pid_snap = open_packed.hdr.page_id;
         }
     }
 
@@ -3426,7 +3447,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         fa->stats.inram_fallback_calls++;
         for (uint32_t i = 0u; i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
-            if (has_open && pid == ls->open_page_id) {
+            if (has_open && pid == open_pid_snap) {
                 page_ptrs[n_ptrs++] = &open_packed;
                 vr.n_inram_fallback_tokens += open_packed.hdr.valid_tokens;
             } else if (ls->inram_pages && ls->inram_valid &&
@@ -3448,7 +3469,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
         for (uint32_t i = 0u; rc == Q4_FA_OK && i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
-            if (has_open && pid == ls->open_page_id) {
+            if (has_open && pid == open_pid_snap) {
                 page_ptrs[n_ptrs++] = &open_packed;
                 vr.n_prefetch_hits++;
                 fa->stats.d0_prefetch_hits++;
@@ -3647,8 +3668,9 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                             if (pid >= ls->pages_cap || (pid / grp_pgs) != g) continue;
                             if (!fa_bitmap_get(ls->res_page_in_moments, pid)) continue;
                             const q4_fa_ufs_page_t *sub_pg = pg;
-                            if (has_open && pid == ls->open_page_id) {
-                                /* Mid-rewrite partial open page: subtract previously committed page! */
+                            if (pg == &open_packed) {
+                                /* Open partial page (mid-rewrite or concurrently flushed while
+                                 * unlocked): subtract the exact committed page from moments! */
                                 sub_pg = NULL;
                                 if (ls->inram_pages && ls->inram_valid &&
                                     pid < ls->inram_cap_pages && ls->inram_valid[pid]) {
@@ -3667,7 +3689,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                                 }
                             }
                             if (sub_pg && fa->res_scratch_b) {
-                                if (q4_fa_res_moment_from_page4k(sub_pg, n_kv, fa->res_scratch_b) == Q4_FA_OK &&
+                                if (q4_fa_res_moment_from_page4k(sub_pg, UINT32_MAX, fa->res_scratch_b) == Q4_FA_OK &&
                                     fa->res_scratch_b->count <= dst->count) {
                                     (void)q4_fa_res_moment_subtract(dst, dst, fa->res_scratch_b);
                                 }
@@ -3677,9 +3699,9 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                     }
                 }
                 /* If an uncommitted open partial page was not selected, include it in residual! */
-                if (has_open && ls->open_page_id < cur_n_pages &&
-                    !fa_bitmap_get(unf_bm, ls->open_page_id) &&
-                    !fa_bitmap_get(ls->res_page_in_moments, ls->open_page_id) &&
+                if (has_open && open_pid_snap < cur_n_pages &&
+                    !fa_bitmap_get(unf_bm, open_pid_snap) &&
+                    !fa_bitmap_get(ls->res_page_in_moments, open_pid_snap) &&
                     (size_t)n_res_snap < snap_cap) {
                     if (q4_fa_res_moment_from_page4k(&open_packed, n_kv, &res_snap[n_res_snap]) == Q4_FA_OK &&
                         res_snap[n_res_snap].count > 0u) {
