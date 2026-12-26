@@ -280,20 +280,20 @@ struct q4_fitq2_mat_hdr_s;
 typedef struct __attribute__((aligned(128))) q4_fitq2_scratch_s {
     int32_t acc[12u * 8u * 512u];         /* 196,608 B: up to 12 tasks x k=8 x 512 (i32 or f32 y_swz) */
     int32_t blk_acc_tmp[12u * 4u * 512u]; /*  98,304 B: per-worker fused blk128 k2/k4 acc_tmp (12x8 KiB) */
-    float   xrot[2048u];                  /*   8,192 B: FWHT rotation buffer */
-    float   srow_f32[2048u];              /*   8,192 B: aligned FP32 s_row copy */
+    float   xrot[8192u];                  /*  32,768 B: FWHT rotation buffer (up to K=8192, 0 malloc!) */
+    float   srow_f32[8192u];              /*  32,768 B: aligned FP32 s_row copy (up to N=8192, 0 malloc!) */
     float   srow_pad[512u];               /*   2,048 B: zero-padded s_row for partial (<512) final band */
     float   y_pad[512u];                  /*   2,048 B: aligned epilogue staging for partial/unaligned band */
-    int8_t  xq[8u * 2048u];               /*  16,384 B: quantized activations up to k=8 x K=2048 */
+    int8_t  xq[8u * 8192u];               /*  65,536 B: quantized activations up to k=8 x K=8192 */
     float   sc_blk[8u * 128u];            /*   4,096 B: block A8 scales up to k=8 x 128 blocks */
     int32_t sum_blk[8u * 128u];           /*   4,096 B: block A8 sum_a up to k=8 x 128 blocks */
     uint8_t hdr0[128u];                   /*     128 B: aligned FTQ2 header 0 */
     uint8_t hdr1[128u];                   /*     128 B: aligned FTQ2 header 1 */
-    uint8_t insign0[512u];                /*     512 B: aligned in_signs copy 0 (up to K=4096) */
-    uint8_t insign1[512u];                /*     512 B: aligned in_signs copy 1 (up to K=4096) */
-    uint8_t outsign0[512u];               /*     512 B: aligned out_signs copy 0 (up to N=4096) */
-    uint8_t outsign1[512u];               /*     512 B: aligned out_signs copy 1 (up to N=4096) */
-} q4_fitq2_scratch_t;
+    uint8_t insign0[1024u];               /*   1,024 B: aligned in_signs copy 0 (up to K=8192) */
+    uint8_t insign1[1024u];               /*   1,024 B: aligned in_signs copy 1 (up to K=8192) */
+    uint8_t outsign0[1024u];              /*   1,024 B: aligned out_signs copy 0 (up to N=8192) */
+    uint8_t outsign1[1024u];              /*   1,024 B: aligned out_signs copy 1 (up to N=8192) */
+} q4_fitq2_scratch_t;                     /* 442,624 B (<= 576 KiB ctx->worker_dq!) */
 
 int      q4_fitq2_is_fast_barbell_code(uint32_t code_id);
 int32_t  q4_fitq2_code_c256(uint32_t code_id);

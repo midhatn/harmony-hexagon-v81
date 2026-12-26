@@ -36,12 +36,26 @@ extern "C" {
  * Normative FITQ 2.0.0 Barbell Geometry & Mathematical Constants
  * ========================================================================= */
 #define Q4_FITQ2_FQ1P5_TILE_BYTES   48u    /* 12 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ2_TILE_BYTES     64u    /* 16 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ2P5_TILE_BYTES   80u    /* 20 u32 words / 16x16 tile */
 #define Q4_FITQ2_FQ3_TILE_BYTES     96u    /* 24 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ3P5_TILE_BYTES   112u   /* 28 u32 words / 16x16 tile */
 #define Q4_FITQ2_FQ4_TILE_BYTES     128u   /* 32 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ4P5_TILE_BYTES   144u   /* 36 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ5_TILE_BYTES     160u   /* 40 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ5P5_TILE_BYTES   176u   /* 44 u32 words / 16x16 tile */
+#define Q4_FITQ2_FQ6_TILE_BYTES     192u   /* 48 u32 words / 16x16 tile */
 
 #define Q4_FITQ2_FQ1P5_KTILE_BYTES  1536u  /* 12 u32[32] HVX vectors */
+#define Q4_FITQ2_FQ2_KTILE_BYTES    2048u  /* 16 coarse u32[32] */
+#define Q4_FITQ2_FQ2P5_KTILE_BYTES  2560u  /* 20 coarse u32[32] */
 #define Q4_FITQ2_FQ3_KTILE_BYTES    3072u  /* 16 coarse + 8 fine u32[32] */
+#define Q4_FITQ2_FQ3P5_KTILE_BYTES  3584u  /* 12 coarse + 16 fine u32[32] */
 #define Q4_FITQ2_FQ4_KTILE_BYTES    4096u  /* 16 coarse + 16 fine u32[32] */
+#define Q4_FITQ2_FQ4P5_KTILE_BYTES  4608u  /* 20 coarse + 16 fine u32[32] */
+#define Q4_FITQ2_FQ5_KTILE_BYTES    5120u  /* 16 coarse + 24 fine u32[32] */
+#define Q4_FITQ2_FQ5P5_KTILE_BYTES  5632u  /* 12 coarse + 32 fine u32[32] */
+#define Q4_FITQ2_FQ6_KTILE_BYTES    6144u  /* 16 coarse + 32 fine u32[32] */
 
 #define Q4_FITQ2_TILE32_ROWS        512u   /* 32 vertical 16x16 tiles */
 #define Q4_FITQ2_TILE32_KSTEP       16u    /* 16 input cols / k-tile */
@@ -49,16 +63,37 @@ extern "C" {
 #define Q4_FITQ2_BLK128_ELEMS       128u
 
 #define Q4_FITQ2_FQ1P5_CENTRE_F32   15.0f  /* exact binary32 (c256 = 3840) */
+#define Q4_FITQ2_FQ2_CENTRE_F32     22.5f  /* exact binary32 (c256 = 5760) */
+#define Q4_FITQ2_FQ2P5_CENTRE_F32   22.5f  /* exact binary32 (c256 = 5760) */
 #define Q4_FITQ2_FQ3_CENTRE_F32     19.0f  /* exact binary32 (c256 = 4864) */
+#define Q4_FITQ2_FQ3P5_CENTRE_F32   21.0f  /* exact binary32 (c256 = 5376) */
 #define Q4_FITQ2_FQ4_CENTRE_F32     28.5f  /* exact binary32 (c256 = 7296) */
+#define Q4_FITQ2_FQ4P5_CENTRE_F32   28.5f  /* exact binary32 (c256 = 7296) */
+#define Q4_FITQ2_FQ5_CENTRE_F32     114.5f /* exact binary32 (c256 = 29312) */
+#define Q4_FITQ2_FQ5P5_CENTRE_F32   97.5f  /* exact binary32 (c256 = 24960) */
+#define Q4_FITQ2_FQ6_CENTRE_F32     120.0f /* exact binary32 (c256 = 30720) */
 
 #define Q4_FITQ2_FQ1P5_C256         3840
+#define Q4_FITQ2_FQ2_C256           5760
+#define Q4_FITQ2_FQ2P5_C256         5760
 #define Q4_FITQ2_FQ3_C256           4864
+#define Q4_FITQ2_FQ3P5_C256         5376
 #define Q4_FITQ2_FQ4_C256           7296
+#define Q4_FITQ2_FQ4P5_C256         7296
+#define Q4_FITQ2_FQ5_C256           29312
+#define Q4_FITQ2_FQ5P5_C256         24960
+#define Q4_FITQ2_FQ6_C256           30720
 
 #define Q4_FITQ2_UNIT_FQ1P5_U32     0x3E19EED5u
+#define Q4_FITQ2_UNIT_FQ2_U32       0x3E004030u
+#define Q4_FITQ2_UNIT_FQ2P5_U32     0x3E05617Au
 #define Q4_FITQ2_UNIT_FQ3_U32       0x3E18A01Cu
+#define Q4_FITQ2_UNIT_FQ3P5_U32     0x3E14F4B8u
 #define Q4_FITQ2_UNIT_FQ4_U32       0x3DF62ACFu
+#define Q4_FITQ2_UNIT_FQ4P5_U32     0x3DFCE181u
+#define Q4_FITQ2_UNIT_FQ5_U32       0x3D073D59u
+#define Q4_FITQ2_UNIT_FQ5P5_U32     0x3D1DDC2Bu
+#define Q4_FITQ2_UNIT_FQ6_U32       0x3D116618u
 
 /* =========================================================================
  * Batch Descriptor for Fused Block-128 Multi-Token Kernels (k=2, 4)
@@ -280,6 +315,59 @@ void q4_hvx_fitq2_quant_blk128_i8_sum_v81(const float *x,
                                           int8_t *q_out,
                                           float *scale_out,
                                           int32_t *sum_a_out);
+
+/* =========================================================================
+ * 6. Extended FITQ 2.0.0 Dense & High-Bit HVX Kernels (0 scalar fallbacks!)
+ *    Covers fq2 (Q3), fq2p5 (Q3, kS_c=10), fq3p5 (Q2+2f, L=24),
+ *    fq4p5 (Q3+2f, kS_c=10, lm_head!), fq5 (Q3+3f, sc=4, delta=7),
+ *    fq5p5 (Q3+4f, L=24), and fq6 (Q4+4f, sc=3, delta=4) across BOTH
+ *    whole-token (k=1,2,4) AND fused block-128 dynamic A8 (k=1,2,4).
+ * ========================================================================= */
+#define Q4_HVX_FITQ2_DECL_EXT_CODE(cname)                                                   \
+    void q4_hvx_fitq2_##cname##_tile32_k1_v81(const uint32_t *tiles,                        \
+                                              const int8_t *a_s8,                           \
+                                              int32_t *acc_out,                             \
+                                              uint32_t n_ktiles);                           \
+    void q4_hvx_fitq2_##cname##_tile32_k2_v81(const uint32_t *tiles,                        \
+                                              const int8_t *a_s8_2,                         \
+                                              uint32_t a_stride,                            \
+                                              int32_t *acc_out_2,                           \
+                                              uint32_t n_ktiles);                           \
+    void q4_hvx_fitq2_##cname##_tile32_k4_v81(const uint32_t *tiles,                        \
+                                              const int8_t *a_s8_4,                         \
+                                              uint32_t a_stride,                            \
+                                              int32_t *acc_out_4,                           \
+                                              uint32_t n_ktiles);                           \
+    void q4_hvx_fitq2_##cname##_tile32_blk128_k1_v81(const uint32_t *tiles,                 \
+                                                     const int8_t *a_s8,                    \
+                                                     const float *s_a_blk,                  \
+                                                     const int32_t *sum_a_blk,              \
+                                                     float *y_swz_out,                      \
+                                                     uint32_t n_blocks);                    \
+    void q4_hvx_fitq2_##cname##_tile32_blk128_k2_v81(const uint32_t *tiles,                 \
+                                                     const int8_t *a_s8_2,                  \
+                                                     const q4_fitq2_blk128_batch_t *batch,  \
+                                                     float *y_swz_2,                        \
+                                                     uint32_t n_blocks);                    \
+    void q4_hvx_fitq2_##cname##_tile32_blk128_k4_v81(const uint32_t *tiles,                 \
+                                                     const int8_t *a_s8_4,                  \
+                                                     const q4_fitq2_blk128_batch_t *batch,  \
+                                                     float *y_swz_4,                        \
+                                                     uint32_t n_blocks)
+
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq2);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq2p5);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq3p5);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq4p5);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq5);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq5p5);
+Q4_HVX_FITQ2_DECL_EXT_CODE(fq6);
+
+#undef Q4_HVX_FITQ2_DECL_EXT_CODE
+
+/* Bare-metal HVX FWHT outer butterfly stage: (a[i], b[i]) = ((a+b)*inv, (a-b)*inv)
+ * across n_vecs 128B FP32 HVX vectors (0 spills, 0 qf32-phi hazards on v79/v81/v85). */
+void q4_hvx_fwht_outer_f32_v81(float *a, float *b, uint32_t n_vecs, uint32_t inv_u32);
 
 #ifdef __cplusplus
 }

@@ -9523,10 +9523,24 @@ static __attribute__((noinline)) void q4_linear_fitq2_f32(
         !ctx->worker_dq ||
         K > 12288u || n_blocks == 0u || n_blocks > 256u ||
         n_workers > Q4_DSP_MAX_WORKERS || (preq_x && preq_b_a8 != b_a8)) {
+        /* Reuse engine's 576 KiB 128B-aligned worker_dq as zero-malloc FTQ2 scratch
+         * (432.25 KiB <= 576 KiB) for plain8 (HC_DOWN/UP) & non-512 dense matrices. */
+        q4_fitq2_scratch_t *ws_dq = NULL;
+        if (ctx->worker_dq && ctx->act_q8_buf &&
+            (((uintptr_t)ctx->worker_dq & 127u) == 0u) &&
+            sizeof(q4_fitq2_scratch_t) <= (size_t)Q4_DSP_MAX_WORKERS * 12288u * sizeof(float)) {
+            const uintptr_t dq_lo = (uintptr_t)ctx->worker_dq;
+            const uintptr_t dq_hi = dq_lo + (size_t)Q4_DSP_MAX_WORKERS * 12288u * sizeof(float);
+            const uintptr_t xp = (uintptr_t)X;
+            const uintptr_t yp = (uintptr_t)Y;
+            const int dq_alias = (X && xp >= dq_lo && xp < dq_hi) ||
+                                 (yp >= dq_lo && yp < dq_hi);
+            if (!dq_alias) ws_dq = (q4_fitq2_scratch_t *)ctx->worker_dq;
+        }
         (void)q4_fitq2_mat_forward_slice_f32(ctx->sess, W->data, cap, W->qtype,
                                              W->n_rows, W->k_cols, row_start, row_count,
                                              X, preq_x, preq_sc, preq_sum, preq_b_a8,
-                                             batch_k, use_ref, NULL, Y, y_stride);
+                                             batch_k, use_ref, ws_dq, Y, y_stride);
         return;
     }
 
@@ -15386,6 +15400,36 @@ void q4_linear_col_slice_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
     if (rot_owned) free(x_rot_alloc);
 }
 
+/* Helper: apply exact FTQ2 header rot_in + in_signs if W_full uses Q4_LAYOUT_HVX_FITQ2_32. */
+static inline void q4_lmhead_rot_input(const q4_tensor_view_t *W_full, float *x_rot,
+                                       uint32_t Kf, int use_ref) {
+    if (W_full->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        q4_fitq2_mat_hdr_t hdr __attribute__((aligned(128)));
+        if (q4_fitq2_read_validate_hdr(W_full->data, q4_fitq_max_bytes(W_full),
+                                       W_full->qtype, W_full->n_rows, W_full->k_cols, &hdr) == Q4_OK) {
+            const uint8_t *in_s = (hdr.flags & Q4_FITQ2_FLAG_IN_SIGNS)
+                                ? (W_full->data + hdr.insign_off) : NULL;
+            if (hdr.rot_in > 1u || in_s != NULL) {
+                q4_fitq_rot_in_inplace(x_rot, Kf, hdr.rot_in, in_s);
+            }
+        }
+        return;
+    }
+    if (W_full->fwht_block_size) {
+#ifdef __hexagon__
+        if (!use_ref && W_full->fwht_block_size == 64u && (Kf & 63u) == 0u) {
+            q4_fwht64_apply_hvx(x_rot, Kf, W_full->flags, W_full->fwht_seed);
+        } else
+#else
+        (void)use_ref;
+#endif
+        {
+            (void)q4_fwht_apply_ref(x_rot, Kf, W_full->fwht_block_size,
+                                    W_full->flags, W_full->fwht_seed);
+        }
+    }
+}
+
 /* 1-bit FWHT-64 lm_head shortlist (63.6 MB W1_SIGN + optional 485 KB rnorm) ->
  * top-M exact rerank (default M=1024; 7.7x cheaper draft lm_head read!). */
 typedef struct {
@@ -15661,17 +15705,7 @@ int q4_lm_head_shortlist_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_ful
     float *x_full = x_rot;
     const uint32_t Kf = W_full->k_cols;
     memcpy(x_full, x_row, (size_t)Kf * sizeof(float));
-    if (W_full->fwht_block_size) {
-#ifdef __hexagon__
-        if (!use_ref && W_full->fwht_block_size == 64u && (Kf & 63u) == 0u) {
-            q4_fwht64_apply_hvx(x_full, Kf, W_full->flags, W_full->fwht_seed);
-        } else
-#endif
-        {
-            (void)q4_fwht_apply_ref(x_full, Kf, W_full->fwht_block_size,
-                                    W_full->flags, W_full->fwht_seed);
-        }
-    }
+    q4_lmhead_rot_input(W_full, x_full, Kf, use_ref);
 
 #ifdef __hexagon__
     q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
@@ -17194,17 +17228,7 @@ static int q4_lm_head_shortlist_batch_f32_core(q4_engine_ctx_t *ctx, const q4_te
         const uint32_t hsz = hsz_arr[r];
         float *lr = logits_out ? (logits_out + (size_t)r * V) : NULL;
         memcpy(x_rot, x_rows + (size_t)r * Kf, (size_t)Kf * sizeof(float));
-        if (W_full->fwht_block_size) {
-#ifdef __hexagon__
-            if (!use_ref && W_full->fwht_block_size == 64u && (Kf & 63u) == 0u) {
-                q4_fwht64_apply_hvx(x_rot, Kf, W_full->flags, W_full->fwht_seed);
-            } else
-#endif
-            {
-                (void)q4_fwht_apply_ref(x_rot, Kf, W_full->fwht_block_size,
-                                        W_full->flags, W_full->fwht_seed);
-            }
-        }
+        q4_lmhead_rot_input(W_full, x_rot, Kf, use_ref);
 #ifdef __hexagon__
         if (rr_t32) {
             q4_hvx_quant_q8_g64(x_rot, Kf, ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf);
@@ -17540,17 +17564,7 @@ int q4_lm_head_rerank_rows_f32(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W_f
         x_rot_owned = 1;
     }
     memcpy(x_rot, x_row, (size_t)Kf * sizeof(float));
-    if (W_full->fwht_block_size) {
-#ifdef __hexagon__
-        if (!use_ref && W_full->fwht_block_size == 64u && (Kf & 63u) == 0u) {
-            q4_fwht64_apply_hvx(x_rot, Kf, W_full->flags, W_full->fwht_seed);
-        } else
-#endif
-        {
-            (void)q4_fwht_apply_ref(x_rot, Kf, W_full->fwht_block_size,
-                                    W_full->flags, W_full->fwht_seed);
-        }
-    }
+    q4_lmhead_rot_input(W_full, x_rot, Kf, use_ref);
 
 #ifdef __hexagon__
     q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
