@@ -41,10 +41,16 @@ extern "C" {
 #  define Q4_LAYOUT_HMX_CROTON_V2   11u
 #endif
 #ifndef Q4_SWZ_HMX_CROTON_V2_S8
-#  define Q4_SWZ_HMX_CROTON_V2_S8   6u
+#  define Q4_SWZ_HMX_CROTON_V2_S8      6u
 #endif
 #ifndef Q4_SWZ_HMX_CROTON_V2_W4
-#  define Q4_SWZ_HMX_CROTON_V2_W4   7u
+#  define Q4_SWZ_HMX_CROTON_V2_W4      7u
+#endif
+#ifndef Q4_SWZ_HMX_CROTON_V2_S8_ETN2
+#  define Q4_SWZ_HMX_CROTON_V2_S8_ETN2 8u /* ET_N/2=32 col-interleaved W_gate|W_up S8 */
+#endif
+#ifndef Q4_SWZ_HMX_CROTON_V2_W4_ETN2
+#  define Q4_SWZ_HMX_CROTON_V2_W4_ETN2 9u /* ET_N/2=32 col-interleaved W_gate|W_up W4 */
 #endif
 
 /* Storage format modes stored in q4_hmx_cv2_hdr_t.fmt */
@@ -73,6 +79,20 @@ typedef enum q4_hmx_cv2_fmt_e {
 #define Q4_HMX_CV2_FLAG_HAS_CRC32      (1u << 6) /* IEEE 802.3 CRC32 over [128 .. total_bytes) */
 #define Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT  (1u << 7) /* Audited: 0 NaN, 0 Inf, 0 FP16 subnormals */
 #define Q4_HMX_CV2_FLAG_HAS_W4_COMPACT (1u << 8) /* W4_G64_CROT compact 256 B/group meta at sceff_off */
+#define Q4_HMX_CV2_FLAG_ETN2_SWIGLU    (1u << 9) /* v4.1: ET_N/2=32 interleaved W_gate|W_up (L=gate[32], R=up[32]) */
+#define Q4_HMX_CV2_FLAGS_KNOWN_MASK    ((1u << 10) - 1u)
+
+/* Fail-closed geometry check for ET_N/2=32 interleaved W_gate|W_up (arXiv:2612.40290 Sec 4.2):
+ *   n_rows = 2 * N_out, where N_out is the SwiGLU output width (e.g. 9216 FLUX.2, 9728 Qwen3-4B).
+ *   Rejects odd N_out/32, N_out % 128 != 0 (required for 4-tile blk128 A8/U8 fusion), and N_out == 0. */
+static inline int q4_hmx_cv2_etn2_dims_valid(uint32_t n_rows) {
+    if (n_rows < 256u || (n_rows & 1u) != 0u) return 0;
+    const uint32_t n_out = n_rows >> 1;
+    if ((n_out % 32u) != 0u) return 0;
+    if (((n_out / 32u) & 1u) != 0u) return 0; /* odd N_out/32 rejected */
+    if ((n_out % 128u) != 0u) return 0;       /* N_out % 128 != 0 rejected */
+    return 1;
+}
 
 /* Fixed byte sizes for each HMX 64-col unit */
 #define Q4_HMX_CV2_CROT_32X64_BYTES    2048u /* 1x 32x64 S8 weight.b croton */
@@ -192,7 +212,11 @@ static inline int q4_hmx_cv2_validate_hdr(const q4_hmx_cv2_hdr_t *h, uint64_t av
 #endif
     if (!h) return -1;
     if (h->magic != Q4_HMX_CV2_MAGIC || h->version != Q4_HMX_CV2_VERSION) return -1;
+    if ((h->flags & ~Q4_HMX_CV2_FLAGS_KNOWN_MASK) != 0u) return -1;
     if (h->n_rows == 0u || (h->n_rows & 63u) != 0u) return -1;
+    if ((h->flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0u) {
+        if (!q4_hmx_cv2_etn2_dims_valid(h->n_rows)) return -1;
+    }
     if (h->k_cols == 0u || (h->k_cols & 127u) != 0u) return -1;
     if (h->n_blk64 != (h->n_rows >> 6)) return -1;
     if (h->k_tile == 0u || (h->k_cols % h->k_tile) != 0u) return -1;

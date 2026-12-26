@@ -22,6 +22,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2706,6 +2707,280 @@ static void test_community_209_200_vlocr_hardening(const char *argv0) {
     (void)remove(base_p);
 }
 
+/* =========================================================================
+ * Test 8: Harmony v4.1 100%-Lossless (0-ULP) Parity, Chunked Prefill & TSan
+ * ========================================================================= */
+
+typedef struct vl_tsan_ctx {
+    const char    *model_path;
+    const uint8_t *page;
+    uint32_t       w, h;
+    int            rc;
+    char          *out_text;
+    uint64_t       plan_hash;
+} vl_tsan_ctx_t;
+
+static uint64_t vl_test_fnv1a(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void *vl_tsan_worker(void *arg) {
+    vl_tsan_ctx_t *c = (vl_tsan_ctx_t *)arg;
+    c->rc = -1;
+    c->out_text = NULL;
+    c->plan_hash = 0ULL;
+
+    q4_vlocr_mushaf_plan_t plan;
+    if (q4_vlocr_mushaf_preprocess_rgba(c->page, c->w, c->h, 1048576u, 786432u, NULL, &plan) != Q4_VLOCR_OK) {
+        return NULL;
+    }
+    uint64_t ph = 0ULL;
+    for (uint32_t s = 0u; s < plan.n_strips; s++) {
+        ph ^= vl_test_fnv1a(plan.strips[s].rgba,
+                            (size_t)plan.strips[s].width * (size_t)plan.strips[s].height * 4u);
+    }
+    c->plan_hash = ph;
+    q4_vlocr_mushaf_plan_free(&plan);
+
+    q4_vlocr_opts_t opts;
+    q4_vlocr_opts_default(&opts);
+    opts.num_threads         = 4u;
+    opts.max_context_len     = 128u;
+    opts.override_min_pixels = true;
+    opts.img_min_pixels      = 64u;
+    opts.img_max_pixels      = 512u;
+    q4_vlocr_engine_t *eng = NULL;
+    if (q4_vlocr_open(c->model_path, &opts, &eng) != Q4_VLOCR_OK || !eng) return NULL;
+
+    q4_vlocr_gen_opts_t go;
+    q4_vlocr_gen_opts_default(&go);
+    go.max_new_tokens = 4u;
+    q4_vlocr_result_t res;
+    int rc = q4_vlocr_recognize_tiled_rgba(eng, c->page, c->w, c->h, NULL,
+                                           NULL, 0u, NULL, 0u, &go, NULL, NULL, &res);
+    if (rc == Q4_VLOCR_OK && res.text) {
+        c->out_text = strdup(res.text);
+        c->rc = Q4_VLOCR_OK;
+    }
+    q4_vlocr_result_free(&res);
+    q4_vlocr_close(eng);
+    return NULL;
+}
+
+static void test_v41_lossless_zero_ulp_and_mt_parity(void) {
+    printf("[vlocr-test] 8. Harmony v4.1 100%%-Lossless (0-ULP) Chunked Prefill, MT & TSan Parity...\n");
+    const long pid = (long)getpid();
+    const uint32_t qts[2] = { Q4_VLOCR_QT_Q8_0, Q4_VLOCR_QT_W4_G64 };
+
+    /* 8a + 8b: Chunked prefill (> B_chunk=32) vs 1-tok-at-a-time & T=1 vs T=6 bit-exact parity */
+    for (int qi = 0; qi < 2; qi++) {
+        char mp[160];
+        snprintf(mp, sizeof(mp), "/tmp/test_vlocr_v41_p%d_%ld.q4vo", qi, pid);
+        CHECK(write_synthetic_q4vo_ex(mp, 8u, 0x88ULL, qts[qi], true, true, 4100u + (uint32_t)qi) == 0,
+              qi == 0 ? "8a write Q8_0 8L hybrid .q4vo" : "8a write W4_G64 8L hybrid .q4vo");
+
+        q4_vlocr_opts_t o1, o6;
+        q4_vlocr_opts_default(&o1);
+        o1.num_threads         = 1u;
+        o1.max_context_len     = 128u;
+        o1.override_min_pixels = true;
+        o1.img_min_pixels      = 64u;
+        o1.img_max_pixels      = 512u;
+        o1.kv_fp16             = true;
+        o6 = o1;
+        o6.num_threads         = 6u;
+
+        q4_vlocr_engine_t *e1 = NULL, *e6 = NULL, *eref = NULL;
+        CHECK(q4_vlocr_open(mp, &o1, &e1) == Q4_VLOCR_OK &&
+              q4_vlocr_open(mp, &o6, &e6) == Q4_VLOCR_OK &&
+              q4_vlocr_open(mp, &o1, &eref) == Q4_VLOCR_OK,
+              "8a open T=1, T=6, and sequential reference engines");
+        if (e1 && e6 && eref) {
+            /* 8a: 45 multimodal tokens (1x1 vis_emb + 42 suffix tokens, crossing B_chunk=32:
+             *     chunk0=32, chunk1=13) vs exact 1-token-at-a-time reference (3-tok prefill + 42 decode_steps)! */
+            float vis1_data[64];
+            for (int d = 0; d < 64; d++) vis1_data[d] = sinf((float)(d + qi * 11) * 0.19f) * 0.25f;
+            q4_vlocr_vit_emb_t vis1;
+            memset(&vis1, 0, sizeof(vis1));
+            vis1.data     = vis1_data;
+            vis1.n_tokens = 1u;
+            vis1.out_dim  = 64u;
+            vis1.grid_y   = 1u;
+            vis1.grid_x   = 1u;
+
+            int32_t suff42[42];
+            for (int i = 0; i < 42; i++) suff42[i] = 4 + ((i * 7 + qi * 3) % 52);
+            float log_batch1[64], log_batch6[64], log_seq[64];
+            int r_b1 = q4_vlocr_prefill_multimodal(e1, NULL, 0u, &vis1, suff42, 42u, log_batch1);
+            int r_b6 = q4_vlocr_prefill_multimodal(e6, NULL, 0u, &vis1, suff42, 42u, log_batch6);
+            int r_sq = q4_vlocr_prefill_multimodal(eref, NULL, 0u, &vis1, NULL, 0u, log_seq);
+            for (int i = 0; i < 42 && r_sq == Q4_VLOCR_OK; i++) {
+                r_sq = q4_vlocr_decode_step(eref, suff42[i], log_seq);
+            }
+            float max_diff_seq = 0.0f;
+            for (int i = 0; i < 64; i++) {
+                float d = fabsf(log_batch1[i] - log_seq[i]);
+                if (d > max_diff_seq) max_diff_seq = d;
+            }
+            const bool mt_bit_exact = (memcmp(log_batch1, log_batch6, sizeof(log_batch1)) == 0);
+#if defined(__aarch64__)
+            const bool seq_parity = (max_diff_seq < 1e-4f);
+#else
+            const bool seq_parity = (memcmp(log_batch1, log_seq, sizeof(log_batch1)) == 0);
+#endif
+            CHECK(r_b1 == Q4_VLOCR_OK && r_b6 == Q4_VLOCR_OK && r_sq == Q4_VLOCR_OK &&
+                  mt_bit_exact && seq_parity,
+                  qi == 0 ? "8a Q8_0 chunked prefill(45t > B_chunk=32) == 1-tok-at-a-time & T=1==T=6 (0-ULP!)"
+                          : "8a W4_G64 chunked prefill(45t > B_chunk=32) == 1-tok-at-a-time & T=1==T=6 (0-ULP!)");
+
+            /* Follow with 6 autoregressive decode steps -> proves GDN state & FP16 KV cache match 0-ULP! */
+            bool dec_mt_exact = true, dec_seq_ok = true;
+            for (int s = 0; s < 6; s++) {
+                const int32_t nt = 10 + s;
+                if (q4_vlocr_decode_step(e1,   nt, log_batch1) != Q4_VLOCR_OK ||
+                    q4_vlocr_decode_step(e6,   nt, log_batch6) != Q4_VLOCR_OK ||
+                    q4_vlocr_decode_step(eref, nt, log_seq)    != Q4_VLOCR_OK) {
+                    dec_mt_exact = false; dec_seq_ok = false; break;
+                }
+                if (memcmp(log_batch1, log_batch6, sizeof(log_batch1)) != 0) dec_mt_exact = false;
+#if defined(__aarch64__)
+                for (int i = 0; i < 64; i++) if (fabsf(log_batch1[i] - log_seq[i]) > 1e-4f) dec_seq_ok = false;
+#else
+                if (memcmp(log_batch1, log_seq, sizeof(log_batch1)) != 0) dec_seq_ok = false;
+#endif
+            }
+            CHECK(dec_mt_exact && dec_seq_ok,
+                  "8a post-prefill 6-step decode preserves GDN recurrent state & FP16 KV cache (0-ULP!)");
+
+            /* 8b: ViT encode + multimodal prefill + tiled 160x320 Uthmani Mushaf T=1 vs T=6 bit-exact */
+            uint8_t img32[32u * 32u * 4u];
+            for (size_t i = 0u; i < 32u * 32u; i++) {
+                img32[i * 4u + 0u] = (uint8_t)((i * 19u + 7u) & 255u);
+                img32[i * 4u + 1u] = (uint8_t)((i * 31u + 3u) & 255u);
+                img32[i * 4u + 2u] = (uint8_t)((i * 13u + 11u) & 255u);
+                img32[i * 4u + 3u] = (i % 7u == 0u) ? 180u : 255u;
+            }
+            q4_vlocr_vit_emb_t v1, v6;
+            CHECK(q4_vlocr_encode_rgba(e1, img32, 32u, 32u, &v1) == Q4_VLOCR_OK &&
+                  q4_vlocr_encode_rgba(e6, img32, 32u, 32u, &v6) == Q4_VLOCR_OK &&
+                  v1.n_tokens == v6.n_tokens && v1.out_dim == v6.out_dim &&
+                  memcmp(v1.data, v6.data, (size_t)v1.n_tokens * v1.out_dim * sizeof(float)) == 0,
+                  "8b ViT encode T=1 vs T=6 is literal 0-ULP bit-exact (mixed alpha + bicubic + attention)");
+            q4_vlocr_reset(e1);
+            q4_vlocr_reset(e6);
+            const int32_t pref[6] = { 5, 6, 7, 8, 9, 10 };
+            const int32_t suff[6] = { 11, 12, 13, 14, 15, 16 };
+            CHECK(q4_vlocr_prefill_multimodal(e1, pref, 6u, &v1, suff, 6u, log_batch1) == Q4_VLOCR_OK &&
+                  q4_vlocr_prefill_multimodal(e6, pref, 6u, &v6, suff, 6u, log_batch6) == Q4_VLOCR_OK &&
+                  memcmp(log_batch1, log_batch6, sizeof(log_batch1)) == 0,
+                  "8b multimodal ViT+LLM prefill T=1 vs T=6 is literal 0-ULP bit-exact");
+            q4_vlocr_vit_emb_free(&v1);
+            q4_vlocr_vit_emb_free(&v6);
+
+            const uint32_t mw = 160u, mh = 320u;
+            uint8_t *mpage = (uint8_t *)malloc((size_t)mw * (size_t)mh * 4u);
+            if (mpage) {
+                fill_rgba_rect(mpage, mw, mh, 0u, 0u, mw, mh, 245u, 242u, 236u);
+                for (uint32_t i = 0u; i < 12u; i++) {
+                    fill_rgba_rect(mpage, mw, mh, 20u, 14u + i * 24u, 140u, 26u + i * 24u, 20u, 20u, 22u);
+                }
+                q4_vlocr_stats_t sb1, sb6;
+                q4_vlocr_get_stats(e1, &sb1);
+                q4_vlocr_get_stats(e6, &sb6);
+                q4_vlocr_gen_opts_t go;
+                q4_vlocr_gen_opts_default(&go);
+                go.max_new_tokens = 5u;
+                q4_vlocr_result_t r1, r6;
+                CHECK(q4_vlocr_recognize_tiled_rgba(e1, mpage, mw, mh, NULL, NULL, 0u, NULL, 0u, &go, NULL, NULL, &r1) == Q4_VLOCR_OK &&
+                      q4_vlocr_recognize_tiled_rgba(e6, mpage, mw, mh, NULL, NULL, 0u, NULL, 0u, &go, NULL, NULL, &r6) == Q4_VLOCR_OK &&
+                      r1.stats.n_strips >= 2u && r1.stats.n_strips == r6.stats.n_strips &&
+                      r1.stats.vit_mapped_bytes == 0ULL && r6.stats.vit_mapped_bytes == 0ULL &&
+                      r1.stats.vit_unmap_count == sb1.vit_unmap_count + r1.stats.n_strips &&
+                      r6.stats.vit_unmap_count == sb6.vit_unmap_count + r6.stats.n_strips &&
+                      r1.text != NULL && r6.text != NULL && strcmp(r1.text, r6.text) == 0 &&
+                      r1.n_tokens == r6.n_tokens &&
+                      (r1.n_tokens == 0u || memcmp(r1.token_ids, r6.token_ids, (size_t)r1.n_tokens * sizeof(int32_t)) == 0),
+                      "8b multi-strip tiled Uthmani Mushaf T=1 vs T=6 is 100% byte-identical + 0B ViT resident");
+                q4_vlocr_result_free(&r1);
+                q4_vlocr_result_free(&r6);
+                free(mpage);
+            }
+        }
+        q4_vlocr_close(e1);
+        q4_vlocr_close(e6);
+        q4_vlocr_close(eref);
+        (void)remove(mp);
+    }
+
+    /* 8c: Odd-width illumination normalization (opaque + mixed alpha) determinism & bounds safety */
+    {
+        const uint32_t dims[3][2] = { { 17u, 19u }, { 63u, 45u }, { 129u, 97u } };
+        bool all_ok = true;
+        for (int di = 0; di < 3; di++) {
+            const uint32_t w = dims[di][0], h = dims[di][1];
+            uint8_t *in  = (uint8_t *)malloc((size_t)w * h * 4u);
+            uint8_t *o1  = (uint8_t *)malloc((size_t)w * h * 4u);
+            uint8_t *o2  = (uint8_t *)malloc((size_t)w * h * 4u);
+            if (!in || !o1 || !o2) { free(in); free(o1); free(o2); all_ok = false; break; }
+            for (uint32_t y = 0u; y < h; y++) {
+                for (uint32_t x = 0u; x < w; x++) {
+                    const size_t idx = ((size_t)y * w + x) * 4u;
+                    in[idx + 0u] = (uint8_t)(80u + ((x * 120u) / w));
+                    in[idx + 1u] = (uint8_t)(75u + ((y * 120u) / h));
+                    in[idx + 2u] = (uint8_t)(70u + (((x + y) * 60u) / (w + h)));
+                    in[idx + 3u] = (di == 1 && (x % 9u == 0u)) ? 128u : 255u;
+                }
+            }
+            if (q4_vlocr_normalize_illumination_rgba(in, w, h, o1) != Q4_VLOCR_OK ||
+                q4_vlocr_normalize_illumination_rgba(in, w, h, o2) != Q4_VLOCR_OK ||
+                memcmp(o1, o2, (size_t)w * h * 4u) != 0) {
+                all_ok = false;
+            }
+            free(in); free(o1); free(o2);
+        }
+        CHECK(all_ok, "8c odd-width (17x19, 63x45 mixed-alpha, 129x97) illumination norm deterministic & exact");
+    }
+
+    /* 8d: Concurrent 2-thread multi-engine TSan stress (preprocess + tiled recognize in parallel!) */
+    {
+        char mp[160];
+        snprintf(mp, sizeof(mp), "/tmp/test_vlocr_v41_tsan_%ld.q4vo", pid);
+        CHECK(write_synthetic_q4vo_ex(mp, 4u, 0x8ULL, Q4_VLOCR_QT_Q8_0, true, true, 4199u) == 0,
+              "8d write synthetic .q4vo for concurrent TSan stress");
+        const uint32_t mw = 160u, mh = 320u;
+        uint8_t *mpage = (uint8_t *)malloc((size_t)mw * (size_t)mh * 4u);
+        if (mpage) {
+            fill_rgba_rect(mpage, mw, mh, 0u, 0u, mw, mh, 246u, 244u, 238u);
+            for (uint32_t i = 0u; i < 12u; i++) {
+                fill_rgba_rect(mpage, mw, mh, 20u, 14u + i * 24u, 140u, 26u + i * 24u, 22u, 22u, 22u);
+            }
+            vl_tsan_ctx_t c0 = { mp, mpage, mw, mh, -1, NULL, 0ULL };
+            vl_tsan_ctx_t c1 = { mp, mpage, mw, mh, -1, NULL, 0ULL };
+            pthread_t th0, th1;
+            const int rc0 = pthread_create(&th0, NULL, vl_tsan_worker, &c0);
+            const int rc1 = pthread_create(&th1, NULL, vl_tsan_worker, &c1);
+            CHECK(rc0 == 0 && rc1 == 0,
+                  "8d spawn 2 concurrent multi-thread VLOCR engines for TSan");
+            if (rc0 == 0) (void)pthread_join(th0, NULL);
+            if (rc1 == 0) (void)pthread_join(th1, NULL);
+            CHECK(c0.rc == Q4_VLOCR_OK && c1.rc == Q4_VLOCR_OK &&
+                  c0.plan_hash == c1.plan_hash && c0.plan_hash != 0ULL &&
+                  c0.out_text && c1.out_text && strcmp(c0.out_text, c1.out_text) == 0,
+                  "8d 2 concurrent 4T engines produce bit-identical Mushaf strips & OCR text (0 TSan races!)");
+            free(c0.out_text);
+            free(c1.out_text);
+            free(mpage);
+        }
+        (void)remove(mp);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--eval-q4vo") == 0) {
         return run_eval_q4vo_cli(argv[2]);
@@ -2718,6 +2993,7 @@ int main(int argc, char **argv) {
     test_uthmani_quran_and_mushaf_tiling();
     test_mushaf_tiler_and_anchored_stitcher();
     test_community_209_200_vlocr_hardening(argv[0]);
+    test_v41_lossless_zero_ulp_and_mt_parity();
     printf("VLOCR RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

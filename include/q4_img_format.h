@@ -77,6 +77,7 @@ typedef enum q4_img_component_e {
 #define Q4_IMG_FLAG_HAS_VAE_BN       (1u << 3) /* VAE FP32 running_mean/var present at vae_bn_off */
 #define Q4_IMG_FLAG_FP32_ADALN       (1u << 4) /* Strict FP32/QF32 AdaLN-Zero required */
 #define Q4_IMG_FLAG_HDR_AUTH_SHA256  (1u << 5) /* payload_sha256 authenticates hdr_zeroed[4096] || payload (#126) */
+#define Q4_IMG_FLAG_ETN2_SWIGLU      (1u << 6) /* v4.1: container includes ET_N/2=32 interleaved W_gate|W_up Q4C2 */
 
 /* Per-tensor flags (q4_img_tensor_desc_t.flags, uint8_t) */
 #define Q4_IMG_TFLAG_BF16_PINNED         (1u << 0) /* Pinned full BF16 (global boundary/mod) */
@@ -148,6 +149,7 @@ typedef enum q4_img_role_e {
     Q4_IMG_ROLE_TE_MOE_SHARED      = 75, /* BailingMoeV2 shared dense expert */
     Q4_IMG_ROLE_TE_CONNECTOR       = 76, /* Ming Qwen2-1.5B / Bailing connector */
     Q4_IMG_ROLE_TE_VISION          = 77, /* Optional Ming edit vision tower */
+    Q4_IMG_ROLE_TE_GATE_UP         = 78, /* v4.1: fused ET_N/2=32 interleaved W_gate|W_up [2*mlp_dim, H] */
 
     /* VAE tensors */
     Q4_IMG_ROLE_VAE_GENERIC        = 80,
@@ -287,6 +289,11 @@ Q4_IMG_STATIC_ASSERT(sizeof(q4_img_gemm_params_t) == 104, "104B q4_img_gemm_para
 #define Q4_IMG_OP_FLAG_NORM_P1      (1u << 3) /* (1 + w) RMSNorm */
 #define Q4_IMG_OP_FLAG_SAGE_INT8_QK (1u << 4) /* SageAttention v1: K-centered INT8 QK^T + FP16 PV */
 #define IMG_ATTN_FLAG_SAGE_INT8_QK  Q4_IMG_OP_FLAG_SAGE_INT8_QK
+/* v4.1 Track 5B-FLUX2: ET_N/2=32 interleaved W_gate|W_up fused SwiGLU + blk128 A8/U8 epilogue flags
+ * (bits 6, 7, 10: strictly disjoint from OP_FLAG[0..5], S3_FLAG[8], TE_FLAG[9], BLK_FLAG[12..15], VALID_KV[16..31]). */
+#define Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32 (1u << 6)  /* ET_N/2=32 fused SwiGLU -> FP32 [M, N/2] */
+#define Q4_IMG_OP_FLAG_ETN2_SWIGLU_A8  (1u << 7)  /* ET_N/2=32 fused SwiGLU -> blk128 A8 int8 + scale + sum */
+#define Q4_IMG_OP_FLAG_ETN2_SWIGLU_U8  (1u << 10) /* ET_N/2=32 fused SwiGLU -> blk128/G64 U8 + scale */
 #define Q4_IMG_S3_FLAG_MOD_PREACT    (1u << 8) /* s3_block: mod_va already has (1+s, tanh(g)) applied */
 #define Q4_IMG_TE_FLAG_BIDIRECTIONAL   (1u << 9) /* te_layer: Q4_IMG_ATTN_FULL (Ming 28L connector); default=CAUSAL */
 /* Upper 16 bits of q4_img_te_layer_params_t.flags optionally carry n_kv_valid (0 => all n_tok valid).

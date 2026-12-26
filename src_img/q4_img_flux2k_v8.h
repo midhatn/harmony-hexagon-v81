@@ -195,6 +195,49 @@ int q4_img_flux2k_v8_gemm_cv2_ref(const uint8_t *blob,
                                   float epi_mul);
 
 /* =========================================================================
+ * v4.1 Track 5B-FLUX2: ET_N/2 = 32 Interleaved W_gate|W_up Helpers & Ref
+ * ========================================================================= */
+
+typedef enum q4_img_etn2_quant_mode_e {
+    Q4_IMG_ETN2_OUT_F32       = 0, /* FP32 [M, N_out] SwiGLU output */
+    Q4_IMG_ETN2_OUT_A8_BLK128 = 1, /* blk128 dynamic signed int8 + scale + sum_a */
+    Q4_IMG_ETN2_OUT_U8_BLK128 = 2, /* blk128 dynamic unsigned u8 [1..255] + scale */
+    Q4_IMG_ETN2_OUT_U8_G64    = 3  /* G64 dynamic unsigned u8 [1..255] + 2 scales/128 */
+} q4_img_etn2_quant_mode_t;
+
+/* Fast lossless (0-ULP, +0 B bloat) offline repacker converting an existing non-interleaved
+ * Q4C2 [2*N_out, K] blob (S8_CHAINED, S8_G64, or W4_G64_CROT + optional SVD) into an
+ * ET_N/2=32 interleaved Q4_HMX_CV2_FLAG_ETN2_SWIGLU blob with recomputed CRC32. */
+int q4_img_flux2k_v8_repack_cv2_to_etn2(const uint8_t *src_blob,
+                                        size_t src_bytes,
+                                        uint8_t *dst_blob,
+                                        size_t dst_cap,
+                                        size_t *out_bytes);
+
+/* Dequantize an ET_N/2=32 interleaved Q4C2 blob back to logical [W_gate; W_up] row order
+ * (identical to dequant_cv2 when Q4_HMX_CV2_FLAG_ETN2_SWIGLU is not set). */
+int q4_img_flux2k_v8_dequant_cv2_logical(const uint8_t *blob,
+                                         size_t blob_bytes,
+                                         float *w_out_f32,
+                                         size_t w_out_elems);
+
+/* Exact C11 reference for ET_N/2=32 interleaved Q4C2 SwiGLU + optional blk128 A8/U8 quantizer:
+ *   Computes gate[m, n] and up[m, n] from L/R 32-col halves of each blk64 tile, evaluates
+ *   SiLU(gate)*up -> optionally writes F32 and/or blk128 A8 / blk128 U8 / G64 U8 outputs. */
+int q4_img_flux2k_v8_swiglu_cv2_ref(const uint8_t *blob,
+                                    size_t blob_bytes,
+                                    const float *X,
+                                    uint32_t M,
+                                    q4_img_etn2_quant_mode_t out_mode,
+                                    void *y_out,
+                                    uint32_t y_stride_elems,
+                                    float *scale_out,
+                                    uint32_t scale_stride,
+                                    int32_t *sum_out,
+                                    uint32_t sum_stride,
+                                    float epi_mul);
+
+/* =========================================================================
  * Rule-2 Analytical Cost & FLOP Accounting Helper
  * ========================================================================= */
 

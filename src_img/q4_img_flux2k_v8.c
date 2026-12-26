@@ -654,6 +654,280 @@ int q4_img_flux2k_v8_gemm_cv2_ref(const uint8_t *blob,
 }
 
 /* =========================================================================
+ * 3b. v4.1 Track 5B-FLUX2: ET_N/2 = 32 Interleaved Lossless Repacker & Ref
+ * ========================================================================= */
+
+int q4_img_flux2k_v8_repack_cv2_to_etn2(const uint8_t *src_blob,
+                                        size_t src_bytes,
+                                        uint8_t *dst_blob,
+                                        size_t dst_cap,
+                                        size_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0u;
+    if (!src_blob || !dst_blob || src_blob == dst_blob) return Q4_ERR_INVALID_ARG;
+
+    q4_hmx_cv2_hdr_t h;
+    int vrc = q4_img_flux2k_v8_verify_cv2_blob(src_blob, src_bytes, &h);
+    if (vrc != Q4_OK) return vrc;
+    if (!q4_hmx_cv2_etn2_dims_valid(h.n_rows)) return Q4_ERR_INVALID_ARG;
+    if (dst_cap < (size_t)h.total_bytes) return Q4_ERR_INVALID_ARG;
+
+    /* Copy full container first (+0 B weight bloat!), preserving padding & svd_b */
+    memcpy(dst_blob, src_blob, (size_t)h.total_bytes);
+    if ((h.flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0u) {
+        if (out_bytes) *out_bytes = (size_t)h.total_bytes;
+        return Q4_OK;
+    }
+
+    const uint32_t n_blk64   = h.n_blk64;
+    const uint32_t half_blk  = n_blk64 >> 1; /* blocks in gate half (and up half) */
+    const uint32_t n_kc      = h.n_k_chunks;
+    const size_t   wgt_half  = (size_t)(h.blk_wgt_stride >> 1);
+    const int      has_bias  = ((h.flags & Q4_HMX_CV2_FLAG_HAS_BIAS_HILO) != 0u) ? 1 : 0;
+    const int      has_sceff = ((h.flags & Q4_HMX_CV2_FLAG_HAS_SC_EFF) != 0u) ? 1 : 0;
+    const int      has_w4m   = ((h.flags & Q4_HMX_CV2_FLAG_HAS_W4_COMPACT) != 0u) ? 1 : 0;
+    const int      has_stats = ((h.flags & Q4_HMX_CV2_FLAG_HAS_RAW_STATS) != 0u) ? 1 : 0;
+
+    for (uint32_t b_dst = 0u; b_dst < n_blk64; b_dst++) {
+        const uint32_t b_src[2] = { b_dst >> 1, half_blk + (b_dst >> 1) };
+        const uint32_t h_src[2] = { b_dst & 1u, b_dst & 1u };
+
+        for (uint32_t ki = 0u; ki < n_kc; ki++) {
+            const size_t u_dst = (size_t)b_dst * n_kc + ki;
+            for (uint32_t h_dst = 0u; h_dst < 2u; h_dst++) {
+                const size_t u_src = (size_t)b_src[h_dst] * n_kc + ki;
+                const size_t hs    = (size_t)h_src[h_dst];
+
+                /* 1. Weight crotons (half of blk_wgt_stride per 32-row half) */
+                memcpy(dst_blob + h.wgt_off + u_dst * h.blk_wgt_stride + (size_t)h_dst * wgt_half,
+                       src_blob + h.wgt_off + u_src * h.blk_wgt_stride + hs * wgt_half,
+                       wgt_half);
+
+                /* 2. Bias HI/LO sidecar (512 B per 32-row half) */
+                if (has_bias) {
+                    memcpy(dst_blob + h.bias_off + u_dst * Q4_HMX_CV2_BIAS_HILO_BYTES + (size_t)h_dst * 512u,
+                           src_blob + h.bias_off + u_src * Q4_HMX_CV2_BIAS_HILO_BYTES + hs * 512u,
+                           512u);
+                }
+
+                /* 3. Scale sidecar: FP32 sc_eff (128 B/half) or W4 compact meta (2 x 64 B/half) */
+                if (has_sceff) {
+                    memcpy(dst_blob + h.sceff_off + u_dst * Q4_HMX_CV2_SCEFF_BYTES + (size_t)h_dst * 128u,
+                           src_blob + h.sceff_off + u_src * Q4_HMX_CV2_SCEFF_BYTES + hs * 128u,
+                           128u);
+                } else if (has_w4m) {
+                    const uint8_t *ms = src_blob + h.sceff_off + u_src * Q4_HMX_CV2_W4_META_BYTES;
+                    uint8_t       *md = dst_blob + h.sceff_off + u_dst * Q4_HMX_CV2_W4_META_BYTES;
+                    memcpy(md + (size_t)h_dst * 64u,        ms + hs * 64u,        64u);
+                    memcpy(md + 128u + (size_t)h_dst * 64u, ms + 128u + hs * 64u, 64u);
+                }
+
+                /* 4. Optional raw stats (sum_w + l1_w + s_row: 3 x 128 B/half) */
+                if (has_stats) {
+                    const uint8_t *ss = src_blob + h.stats_off + u_src * Q4_HMX_CV2_STATS_BYTES;
+                    uint8_t       *sd = dst_blob + h.stats_off + u_dst * Q4_HMX_CV2_STATS_BYTES;
+                    memcpy(sd +   0u + (size_t)h_dst * 128u, ss +   0u + hs * 128u, 128u);
+                    memcpy(sd + 256u + (size_t)h_dst * 128u, ss + 256u + hs * 128u, 128u);
+                    memcpy(sd + 512u + (size_t)h_dst * 128u, ss + 512u + hs * 128u, 128u);
+                }
+            }
+        }
+
+        /* 5. Companion SVD factor A[N, r] (interleave matching 32-row chunks; B[r, K] untouched!) */
+        if ((h.flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u && h.svd_rank > 0u) {
+            const size_t blk32_b = (size_t)32u * (size_t)h.svd_rank * 2u;
+            for (uint32_t h_dst = 0u; h_dst < 2u; h_dst++) {
+                const size_t row_dst = (size_t)b_dst * 64u + (size_t)h_dst * 32u;
+                const size_t row_src = (size_t)b_src[h_dst] * 64u + (size_t)h_src[h_dst] * 32u;
+                memcpy(dst_blob + h.svd_a_off + row_dst * (size_t)h.svd_rank * 2u,
+                       src_blob + h.svd_a_off + row_src * (size_t)h.svd_rank * 2u,
+                       blk32_b);
+            }
+        }
+    }
+
+    h.flags |= Q4_HMX_CV2_FLAG_ETN2_SWIGLU;
+    if ((h.flags & Q4_HMX_CV2_FLAG_HAS_CRC32) != 0u) {
+        h.crc32_payload = q4_img_flux2k_v8_crc32(dst_blob + Q4_HMX_CV2_HDR_BYTES,
+                                                 (size_t)h.total_bytes - Q4_HMX_CV2_HDR_BYTES);
+    }
+    memcpy(dst_blob, &h, sizeof(h));
+    if (out_bytes) *out_bytes = (size_t)h.total_bytes;
+    return Q4_OK;
+}
+
+int q4_img_flux2k_v8_dequant_cv2_logical(const uint8_t *blob,
+                                         size_t blob_bytes,
+                                         float *w_out_f32,
+                                         size_t w_out_elems) {
+    if (!w_out_f32) return Q4_ERR_INVALID_ARG;
+    q4_hmx_cv2_hdr_t h;
+    int vrc = q4_img_flux2k_v8_verify_cv2_blob(blob, blob_bytes, &h);
+    if (vrc != Q4_OK) return vrc;
+    if ((h.flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) == 0u) {
+        return q4_img_flux2k_v8_dequant_cv2(blob, blob_bytes, w_out_f32, w_out_elems);
+    }
+
+    const uint64_t elems64 = (uint64_t)h.n_rows * (uint64_t)h.k_cols;
+    if (elems64 > (uint64_t)w_out_elems || elems64 > (uint64_t)SIZE_MAX / sizeof(float)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    float *w_raw = (float *)malloc((size_t)elems64 * sizeof(float));
+    if (!w_raw) return Q4_ERR_INTERNAL;
+    int drc = q4_img_flux2k_v8_dequant_cv2(blob, blob_bytes, w_raw, (size_t)elems64);
+    if (drc != Q4_OK) { free(w_raw); return drc; }
+
+    const uint32_t n_out   = h.n_rows >> 1;
+    const uint32_t K       = h.k_cols;
+    const size_t   blk32_b = (size_t)32u * (size_t)K * sizeof(float);
+    for (uint32_t b = 0u; b < h.n_blk64; b++) {
+        const float *src_g = w_raw + (size_t)(b * 64u +  0u) * K;
+        const float *src_u = w_raw + (size_t)(b * 64u + 32u) * K;
+        float       *dst_g = w_out_f32 + (size_t)(b * 32u) * K;
+        float       *dst_u = w_out_f32 + (size_t)(n_out + b * 32u) * K;
+        memcpy(dst_g, src_g, blk32_b);
+        memcpy(dst_u, src_u, blk32_b);
+    }
+
+    free(w_raw);
+    return Q4_OK;
+}
+
+static inline int8_t v8_quant_sym127(float v, float inv_sc) {
+    float qf = v * inv_sc;
+    if (qf > 127.0f) qf = 127.0f;
+    if (qf < -127.0f) qf = -127.0f;
+    long qi = lrintf(qf);
+    if (qi > 127L) qi = 127L;
+    if (qi < -127L) qi = -127L;
+    return (int8_t)qi;
+}
+
+int q4_img_flux2k_v8_swiglu_cv2_ref(const uint8_t *blob,
+                                    size_t blob_bytes,
+                                    const float *X,
+                                    uint32_t M,
+                                    q4_img_etn2_quant_mode_t out_mode,
+                                    void *y_out,
+                                    uint32_t y_stride_elems,
+                                    float *scale_out,
+                                    uint32_t scale_stride,
+                                    int32_t *sum_out,
+                                    uint32_t sum_stride,
+                                    float epi_mul) {
+    if (!X || !y_out || M == 0u) return Q4_ERR_INVALID_ARG;
+    if ((uint32_t)out_mode > (uint32_t)Q4_IMG_ETN2_OUT_U8_G64) return Q4_ERR_INVALID_ARG;
+
+    q4_hmx_cv2_hdr_t h;
+    int vrc = q4_img_flux2k_v8_verify_cv2_blob(blob, blob_bytes, &h);
+    if (vrc != Q4_OK) return vrc;
+    if ((h.flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) == 0u ||
+        !q4_hmx_cv2_etn2_dims_valid(h.n_rows)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const uint32_t N        = h.n_rows;
+    const uint32_t K        = h.k_cols;
+    const uint32_t N_out    = N >> 1;
+    const uint32_t n_blk128 = N_out >> 7;
+    const uint32_t y_str    = y_stride_elems ? y_stride_elems : N_out;
+    const uint32_t sc_min   = (out_mode == Q4_IMG_ETN2_OUT_F32) ? 0u
+                            : ((out_mode == Q4_IMG_ETN2_OUT_U8_G64) ? (n_blk128 * 2u) : n_blk128);
+    const uint32_t sc_str   = (sc_min > 0u) ? (scale_stride ? scale_stride : sc_min) : 0u;
+    const uint32_t sum_str  = (out_mode == Q4_IMG_ETN2_OUT_A8_BLK128)
+                            ? (sum_stride ? sum_stride : n_blk128) : 0u;
+
+    if (y_str < N_out ||
+        (sc_min > 0u && (!scale_out || sc_str < sc_min)) ||
+        (out_mode == Q4_IMG_ETN2_OUT_A8_BLK128 && (!sum_out || sum_str < n_blk128))) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    const uint64_t w_el64 = (uint64_t)N * (uint64_t)K;
+    if (w_el64 > (uint64_t)SIZE_MAX / sizeof(float)) return Q4_ERR_INVALID_ARG;
+    float *W = (float *)malloc((size_t)w_el64 * sizeof(float));
+    if (!W) return Q4_ERR_INTERNAL;
+    int drc = q4_img_flux2k_v8_dequant_cv2(blob, blob_bytes, W, (size_t)w_el64);
+    if (drc != Q4_OK) { free(W); return drc; }
+
+    const float mul = (epi_mul != 0.0f) ? epi_mul : 1.0f;
+    float sw128[128];
+
+    for (uint32_t m = 0u; m < M; m++) {
+        const float *xm = X + (size_t)m * K;
+        for (uint32_t b128 = 0u; b128 < n_blk128; b128++) {
+            for (uint32_t t = 0u; t < 4u; t++) {
+                const uint32_t row_base = (b128 * 4u + t) * 64u;
+                for (uint32_t c = 0u; c < 32u; c++) {
+                    const float *wg = W + (size_t)(row_base + c) * K;
+                    const float *wu = W + (size_t)(row_base + 32u + c) * K;
+                    double ag = 0.0, au = 0.0;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        double xk = (double)xm[k];
+                        ag += xk * (double)wg[k];
+                        au += xk * (double)wu[k];
+                    }
+                    float g = (float)ag * mul;
+                    float u = (float)au * mul;
+                    sw128[t * 32u + c] = (g / (1.0f + expf(-g))) * u;
+                }
+            }
+
+            if (out_mode == Q4_IMG_ETN2_OUT_F32) {
+                float *dst = (float *)y_out + (size_t)m * y_str + (size_t)b128 * 128u;
+                memcpy(dst, sw128, 128u * sizeof(float));
+            } else if (out_mode == Q4_IMG_ETN2_OUT_U8_G64) {
+                uint8_t *dst = (uint8_t *)y_out + (size_t)m * y_str + (size_t)b128 * 128u;
+                float   *scd = scale_out + (size_t)m * sc_str + (size_t)b128 * 2u;
+                for (uint32_t hg = 0u; hg < 2u; hg++) {
+                    const float *src = sw128 + hg * 64u;
+                    float amax = 0.0f;
+                    for (uint32_t i = 0u; i < 64u; i++) {
+                        float a = fabsf(src[i]);
+                        if (a > amax) amax = a;
+                    }
+                    const float sc     = amax * (1.0f / 127.0f);
+                    const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    scd[hg] = sc;
+                    for (uint32_t i = 0u; i < 64u; i++) {
+                        int8_t q = v8_quant_sym127(src[i], inv_sc);
+                        dst[hg * 64u + i] = (uint8_t)((uint8_t)q ^ 0x80u);
+                    }
+                }
+            } else {
+                float amax = 0.0f;
+                for (uint32_t i = 0u; i < 128u; i++) {
+                    float a = fabsf(sw128[i]);
+                    if (a > amax) amax = a;
+                }
+                const float sc     = amax * (1.0f / 127.0f);
+                const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                scale_out[(size_t)m * sc_str + b128] = sc;
+                if (out_mode == Q4_IMG_ETN2_OUT_A8_BLK128) {
+                    int8_t *dst = (int8_t *)y_out + (size_t)m * y_str + (size_t)b128 * 128u;
+                    int32_t sum_a = 0;
+                    for (uint32_t i = 0u; i < 128u; i++) {
+                        int8_t q = v8_quant_sym127(sw128[i], inv_sc);
+                        dst[i]  = q;
+                        sum_a  += (int32_t)q;
+                    }
+                    sum_out[(size_t)m * sum_str + b128] = sum_a;
+                } else {
+                    uint8_t *dst = (uint8_t *)y_out + (size_t)m * y_str + (size_t)b128 * 128u;
+                    for (uint32_t i = 0u; i < 128u; i++) {
+                        int8_t q = v8_quant_sym127(sw128[i], inv_sc);
+                        dst[i] = (uint8_t)((uint8_t)q ^ 0x80u);
+                    }
+                }
+            }
+        }
+    }
+
+    free(W);
+    return Q4_OK;
+}
+
+/* =========================================================================
  * 4. Rule-2 Analytical Cost & FLOP Accounting
  * ========================================================================= */
 
