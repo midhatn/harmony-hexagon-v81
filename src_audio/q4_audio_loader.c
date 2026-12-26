@@ -828,7 +828,11 @@ int q4_aud_validate_header(const q4_audio_header_t *hdr,
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SILMA_TTS_V1_VOCOS &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_COHERE_ASR2 &&
         hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AUDAR_TTS_NEUCODEC &&
-        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SUPERTONIC3) {
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_SUPERTONIC3 &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_CED_TINY &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_CAMPP &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_YUNET &&
+        hdr->model_kind != (uint32_t)Q4_AUD_MODEL_AV_LRASD) {
         set_err(err_buf, err_cap, "q4_aud_file_open: unknown model_kind");
         return Q4_AUD_ERR_FORMAT;
     }
