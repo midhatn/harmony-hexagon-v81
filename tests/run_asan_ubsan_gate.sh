@@ -189,6 +189,9 @@ DEQ_SRCS=()
 DEQ_FLAGS=""
 if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.c" ]]; then
     DEQ_SRCS=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
+    if [[ -f "${ROOT_DIR}/dsp/q4_turboquant_kv.c" ]]; then
+        DEQ_SRCS+=("${ROOT_DIR}/dsp/q4_turboquant_kv.c")
+    fi
     DEQ_FLAGS="-DQ4_HAVE_DEQUANT_REF -I${ROOT_DIR}/dsp"
 fi
 HOST_CFLAGS="${SAN_FLAGS} -Wall -Wextra -Werror -Wno-unused-function -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"

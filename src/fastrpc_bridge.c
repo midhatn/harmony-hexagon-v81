@@ -35,6 +35,10 @@
 #include "sam_spec.h"
 #include "thermal_guard.h"
 #include "q4_kv_streamer.h"
+#include "q4_flashadapter_kv.h"
+#include "q4_spherical_ivf.h"
+#include "q4_kv_snapshot.h"
+#include "kv_spill.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1872,6 +1876,36 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->dfly2_path = NULL;                      /* #1744 EG-B5: optional Q4DY DFly2 zero-KV QSA drafter */
     cfg->dfly2_shortlist_m = Q4_DFLY2_DEFAULT_SHORTLIST_M; /* 64 (validated 100.00% AL retention) */
     cfg->dfly2_shortlist_m_explicit = false;
+    /* Harmony v4.1 Certified Long-Context KV (32K-1M): strictly +0 B lazy standby by default */
+    cfg->flashkv_enable                   = false;
+    cfg->flashkv_enable_explicit          = false;
+    cfg->flashkv_auto_lazy                = true;
+    cfg->flashkv_auto_lazy_explicit       = false;
+    cfg->flashkv_pd_lru                   = true;
+    cfg->flashkv_pd_lru_explicit          = false;
+    cfg->flashkv_residual_mean            = true;
+    cfg->flashkv_residual_mean_explicit   = false;
+    cfg->flashkv_xnor_1b                  = true;
+    cfg->flashkv_xnor_1b_explicit         = false;
+    cfg->flashkv_hkv_select_m1p4          = true;
+    cfg->flashkv_hkv_select_m1p4_explicit = false;
+    cfg->flashkv_hkv_refresh_interval     = Q4_FA_HKV_REFRESH_DEFAULT;
+    cfg->flashkv_hkv_refresh_explicit     = false;
+    cfg->flashkv_hkv_drift_cos_tau        = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+    cfg->flashkv_hkv_drift_explicit       = false;
+    cfg->flashkv_idx_spill                = false;
+    cfg->flashkv_idx_spill_explicit       = false;
+    cfg->flashkv_idx_ram_cap_blks         = 0u;
+    cfg->flashkv_cache_pages              = 0u;
+    cfg->flashkv_spill_path               = NULL;
+    cfg->flashkv_idx_spill_path           = NULL;
+    cfg->flashkv_persistent_archive       = false;
+    cfg->sivf_enable                      = false;
+    cfg->sivf_enable_explicit             = false;
+    cfg->sivf_clusters                    = 0u;
+    cfg->sivf_nprobe                      = 0u;
+    cfg->kv_snapshot_dir                  = NULL;
+    cfg->kv_snapshot_max_bytes            = 0ULL;
 }
 
 int q4_moe_resolve_routing(uint8_t req_top_k, uint8_t req_cal, bool cal_explicit,
@@ -7838,6 +7872,28 @@ struct q4_engine {
     /* #1492: Cancel-aware dlopen AThermalManager guard + optional 128K 3:1 QSA KV streamer */
     q4_thermal_guard_t *thermal_guard;
     q4_kv_streamer_t   *kv_streamer;
+
+    /* Harmony v4.1 Certified Long-Context KV (32K-1M) + LivingCache Identity Binding:
+     * Strictly +0 B extra DRAM when flashkv == NULL / sivf == NULL (lazy standby!). */
+    pthread_mutex_t          flashkv_mu;
+    bool                     flashkv_mu_init;
+    q4_flashadapter_kv_t    *flashkv;
+    q4_sivf_index_t         *sivf;
+    float                   *sivf_acc_k;          /* Lazy [n_qsa * n_kv_heads * head_dim] iff sivf != NULL */
+    uint32_t                *sivf_acc_cnt;        /* Lazy [n_qsa] iff sivf != NULL */
+    uint32_t                 flashkv_n_qsa_layers;
+    uint32_t                 sivf_n_kv_heads;
+    uint32_t                 sivf_head_dim;
+    uint32_t                 sivf_nprobe_eff;
+    q4_kv_snapshot_store_t  *kv_snapshot;
+    char                     kv_snapshot_dir_buf[512];
+    uint64_t                 kv_snapshot_max_bytes_eff;
+    q4_cache_identity_t      cache_identity;
+    bool                     cache_identity_valid;
+    _Atomic uint64_t         flashkv_lazy_activations;
+    _Atomic uint64_t         sivf_queries_total;
+    _Atomic uint64_t         sivf_blocks_indexed_total;
+    _Atomic uint64_t         sivf_prefetched_pages_total;
 };
 
 static int load_rm_metadata(q4_engine_t *eng, const char *path) {
@@ -11357,6 +11413,134 @@ static void build_engine_model_fp_sha256(const q4_engine_t *eng, uint8_t out_fp_
     q4_prefix_apply_moe_fp(fp_in, eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal, out_fp_sha);
 }
 
+static void eng_hash_tokenizer_identity(const char *tok_path,
+                                        uint32_t vocab_size,
+                                        uint8_t out_sha256[32]) {
+    q4_sha256_ctx_t ctx;
+    q4_sha256_init(&ctx);
+    if (tok_path && tok_path[0]) {
+        FILE *f = fopen(tok_path, "rb");
+        if (f) {
+            static const char dom_file[] = "HARMONY_V41_TOK_FILE_V1";
+            q4_sha256_update(&ctx, dom_file, sizeof(dom_file));
+            if (fseeko(f, 0, SEEK_END) == 0) {
+                off_t fsz = ftello(f);
+                if (fsz >= 0) {
+                    uint64_t fsz_u64 = (uint64_t)fsz;
+                    q4_sha256_update(&ctx, &fsz_u64, sizeof(fsz_u64));
+                    uint8_t buf[16384];
+                    if (fseeko(f, 0, SEEK_SET) == 0) {
+                        uint64_t head_rem = (fsz_u64 <= 262144ULL) ? fsz_u64 : 131072ULL;
+                        bool read_ok = true;
+                        while (head_rem > 0ULL) {
+                            size_t want = (head_rem < sizeof(buf)) ? (size_t)head_rem : sizeof(buf);
+                            size_t got = fread(buf, 1u, want, f);
+                            if (got > 0u) {
+                                q4_sha256_update(&ctx, buf, got);
+                                head_rem -= (uint64_t)got;
+                            }
+                            if (got < want) {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                        if (read_ok && fsz_u64 > 262144ULL &&
+                            fseeko(f, (off_t)(fsz_u64 - 131072ULL), SEEK_SET) == 0) {
+                            uint64_t tail_rem = 131072ULL;
+                            while (tail_rem > 0ULL) {
+                                size_t want = (tail_rem < sizeof(buf)) ? (size_t)tail_rem : sizeof(buf);
+                                size_t got = fread(buf, 1u, want, f);
+                                if (got > 0u) {
+                                    q4_sha256_update(&ctx, buf, got);
+                                    tail_rem -= (uint64_t)got;
+                                }
+                                if (got < want) break;
+                            }
+                        }
+                    }
+                }
+            }
+            fclose(f);
+            q4_sha256_update(&ctx, &vocab_size, sizeof(vocab_size));
+            q4_sha256_final(&ctx, out_sha256);
+            return;
+        }
+    }
+    static const char dom_synth[] = "HARMONY_V41_SYNTH_TOK_V1";
+    q4_sha256_update(&ctx, dom_synth, sizeof(dom_synth));
+    q4_sha256_update(&ctx, &vocab_size, sizeof(vocab_size));
+    q4_sha256_final(&ctx, out_sha256);
+}
+
+static void build_engine_cache_identity(const q4_engine_t *eng, q4_cache_identity_t *out_id) {
+    if (!out_id) return;
+    memset(out_id, 0, sizeof(*out_id));
+    if (!eng) return;
+
+    /* 1. model_sha256: bind model provenance + structural metadata (+ optional dense overlay) */
+    q4_sha256_ctx_t mctx;
+    q4_sha256_init(&mctx);
+    if (eng->has_rm) {
+        static const char dom_rm[] = "HARMONY_V41_MODEL_Q4RM_V1";
+        q4_sha256_update(&mctx, dom_rm, sizeof(dom_rm));
+        q4_sha256_update(&mctx, eng->rm_hdr.source_sha256, 32u);
+        q4_sha256_update(&mctx, eng->rm_hdr.model_name, sizeof(eng->rm_hdr.model_name));
+        q4_sha256_update(&mctx, &eng->rm_hdr.total_file_bytes, sizeof(eng->rm_hdr.total_file_bytes));
+        q4_sha256_update(&mctx, &eng->rm_hdr.tensor_count, sizeof(eng->rm_hdr.tensor_count));
+        q4_sha256_update(&mctx, &eng->rm_hdr.expert_count, sizeof(eng->rm_hdr.expert_count));
+        q4_sha256_update(&mctx, &eng->rm_hdr.dense_data_bytes, sizeof(eng->rm_hdr.dense_data_bytes));
+        q4_sha256_update(&mctx, &eng->rm_hdr.expert_data_bytes, sizeof(eng->rm_hdr.expert_data_bytes));
+        q4_sha256_update(&mctx, &eng->rm_hdr.vocab_size, sizeof(eng->rm_hdr.vocab_size));
+        if (eng->has_dense_overlay) {
+            q4_sha256_update(&mctx, eng->dense_overlay_sha256, 32u);
+        }
+    } else {
+        static const char dom_cpu[] = "HARMONY_V41_MODEL_CPUREF_V1";
+        q4_sha256_update(&mctx, dom_cpu, sizeof(dom_cpu));
+        q4_sha256_update(&mctx, eng->model_fp_sha256, 32u);
+        q4_sha256_update(&mctx, &eng->hw.vocab_size, sizeof(eng->hw.vocab_size));
+        q4_sha256_update(&mctx, &eng->hw.n_layers, sizeof(eng->hw.n_layers));
+    }
+    q4_sha256_final(&mctx, out_id->model_sha256);
+
+    /* 2. tokenizer_sha256: bind loaded .q4t tokenizer artifact (or deterministic synth vocab) */
+    eng_hash_tokenizer_identity(eng->cfg.tokenizer_path, eng->hw.vocab_size, out_id->tokenizer_sha256);
+
+    /* 3. quant_profile_hash: bind quant_profile + avg_expert_bpw (2.58 vs 2.02 bpw!) + KV/MoE/overlay */
+    double avg_bpw = 0.0;
+    if (eng->has_rm && isfinite((double)eng->rm_hdr.avg_expert_bpw) &&
+        eng->rm_hdr.avg_expert_bpw >= 0.0f) {
+        avg_bpw = (double)eng->rm_hdr.avg_expert_bpw;
+    }
+    char qdesc[320];
+    int qlen = snprintf(qdesc, sizeof(qdesc),
+                        "profile=%s|bpw=%.4f|layout=%u|kv=%u|moe=%u:%u:%u|mtp=%u|df2=%u|ovl=%u",
+                        eng->hw.quant_profile[0] ? eng->hw.quant_profile : "cpu-ref",
+                        avg_bpw,
+                        (unsigned)eng->hw.default_layout_mode,
+                        (unsigned)eng->cfg.kv_format,
+                        (unsigned)eng->moe_top_k,
+                        (unsigned)eng->moe_k_train,
+                        (unsigned)eng->moe_norm_cal,
+                        eng->hw.has_mtp ? 1u : 0u,
+                        eng->hw.has_dflash2 ? 1u : 0u,
+                        eng->has_dense_overlay ? 1u : 0u);
+    if (qlen < 0) qlen = 0;
+    if ((size_t)qlen >= sizeof(qdesc)) qlen = (int)(sizeof(qdesc) - 1u);
+    q4_cache_identity_hash_quant_profile(qdesc, (size_t)qlen, out_id->quant_profile_hash);
+
+    /* 4..7. RoPE base & KV geometry */
+    out_id->rope_theta = (eng->has_rm && isfinite(eng->rm_hdr.rope_theta) && eng->rm_hdr.rope_theta > 0.0)
+                       ? eng->rm_hdr.rope_theta : 10000000.0;
+    out_id->n_layers   = (eng->has_rm && eng->rm_hdr.n_layers > 0u)
+                       ? eng->rm_hdr.n_layers
+                       : (eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS);
+    out_id->n_kv_heads = (eng->has_rm && eng->rm_hdr.qsa_heads_kv > 0u)
+                       ? eng->rm_hdr.qsa_heads_kv : Q4_QSA_HEADS_KV;
+    out_id->head_dim   = (eng->has_rm && eng->rm_hdr.qsa_head_dim > 0u)
+                       ? eng->rm_hdr.qsa_head_dim : Q4_QSA_HEAD_DIM;
+}
+
 void q4_purge_allocator_memory(void) {
 #if defined(__ANDROID__) && defined(M_PURGE_ALL)
     (void)mallopt(M_PURGE_ALL, 0);
@@ -11497,40 +11681,202 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
     const bool use_v1 = (!use_v2 && local->prefix_cache_dir && local->prefix_cache_dir[0]);
     if (!use_v2 && !use_v1) return;
 
-    uint8_t fp_sha[32];
-    build_engine_model_fp_sha256(eng, fp_sha);
-    if (use_v2) {
-        uint32_t pc_max = local->prefix_cache_max_entries ? local->prefix_cache_max_entries : 64u;
-        uint32_t max_mb = local->state_cache_max_mb ? local->state_cache_max_mb : Q4_STATE_CACHE_DEF_MB;
-        eng->prefix_cache = q4_prefix_cache_open_v2(local->state_cache_dir, fp_sha, pc_max, max_mb,
-                                                    eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
-        if (eng->prefix_cache) {
-            q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, local->gdn_state_q8_mode);
-            q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
-            if (local->prefix_cache_ram_slots > 0u) {
-                q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
-            }
-        }
-        if (!eng->prefix_cache && local->verbose) {
-            fprintf(stderr, "[q4-npu] WARN: failed to open state cache v2 dir '%s'\n",
-                    local->state_cache_dir);
-        }
+    const char *dir = use_v2 ? local->state_cache_dir : local->prefix_cache_dir;
+    uint32_t pc_max = local->prefix_cache_max_entries ? local->prefix_cache_max_entries : (use_v2 ? 64u : 32u);
+    uint32_t max_mb = use_v2 ? (local->state_cache_max_mb ? local->state_cache_max_mb : Q4_STATE_CACHE_DEF_MB) : 0u;
+
+    /* LivingCache v4.1 (PR #246): strict fail-closed model/tokenizer/quant/rope/geometry binding */
+    if (eng->cache_identity_valid) {
+        eng->prefix_cache = q4_prefix_cache_open_v41(dir, &eng->cache_identity, pc_max, max_mb,
+                                                     use_v2, eng->moe_top_k, eng->moe_k_train,
+                                                     eng->moe_norm_cal);
     } else {
-        uint32_t pc_max = local->prefix_cache_max_entries ? local->prefix_cache_max_entries : 32u;
-        eng->prefix_cache = q4_prefix_cache_open_ex(local->prefix_cache_dir, fp_sha, pc_max,
-                                                    eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
-        if (eng->prefix_cache) {
-            q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, local->gdn_state_q8_mode);
-            q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
-            if (local->prefix_cache_ram_slots > 0u) {
-                q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+        uint8_t fp_sha[32];
+        build_engine_model_fp_sha256(eng, fp_sha);
+        eng->prefix_cache = use_v2
+            ? q4_prefix_cache_open_v2(dir, fp_sha, pc_max, max_mb,
+                                      eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal)
+            : q4_prefix_cache_open_ex(dir, fp_sha, pc_max,
+                                      eng->moe_top_k, eng->moe_k_train, eng->moe_norm_cal);
+    }
+    if (eng->prefix_cache) {
+        q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, local->gdn_state_q8_mode);
+        q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
+        if (local->prefix_cache_ram_slots > 0u) {
+            q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+        }
+    } else if (local->verbose) {
+        fprintf(stderr, "[q4-npu] WARN: failed to open LivingCache %s dir '%s'\n",
+                use_v2 ? "state v2" : "prefix v1", dir);
+    }
+}
+
+static const char *fb_env_first(const char *k1, const char *k2) {
+    const char *v = k1 ? getenv(k1) : NULL;
+    if (v && v[0]) return v;
+    v = k2 ? getenv(k2) : NULL;
+    return (v && v[0]) ? v : NULL;
+}
+
+static bool fb_parse_bool_str(const char *s, bool def_val) {
+    if (!s || !s[0]) return def_val;
+    if (strcmp(s, "1") == 0 || strcasecmp(s, "true") == 0 ||
+        strcasecmp(s, "on") == 0 || strcasecmp(s, "yes") == 0) {
+        return true;
+    }
+    if (strcmp(s, "0") == 0 || strcasecmp(s, "false") == 0 ||
+        strcasecmp(s, "off") == 0 || strcasecmp(s, "no") == 0) {
+        return false;
+    }
+    return def_val;
+}
+
+static int eng_kv_fa_on_premoe_prefetch(void *user,
+                                        uint32_t qsa_slot,
+                                        const uint32_t *page8_ids,
+                                        uint32_t n_pages) {
+    q4_flashadapter_kv_t *fa = (q4_flashadapter_kv_t *)user;
+    return q4_fa_prefetch_page_ids(fa, qsa_slot, page8_ids, n_pages, NULL);
+}
+
+static int eng_kv_fa_on_fetch_page4k(void *user,
+                                     uint32_t qsa_slot,
+                                     uint32_t page8_id,
+                                     void *out_page_4k) {
+    q4_flashadapter_kv_t *fa = (q4_flashadapter_kv_t *)user;
+    return q4_fa_read_page4k_cached(fa, qsa_slot, page8_id, (q4_fa_ufs_page_t *)out_page_4k);
+}
+
+static int eng_flashkv_activate_locked(q4_engine_t *eng) {
+    if (!eng) return -1;
+    if (eng->flashkv != NULL) return 0;
+
+    q4_fa_config_t fac;
+    q4_fa_config_default(&fac);
+
+    uint32_t n_qsa = Q4_FA_QSA_LAYERS + (eng->hw.has_mtp ? 1u : 0u);
+    if (n_qsa > Q4_FA_MAX_QSA_LAYERS) n_qsa = Q4_FA_MAX_QSA_LAYERS;
+    fac.n_qsa_layers = n_qsa;
+
+    uint32_t max_ctx = eng->cfg.max_context ? eng->cfg.max_context : Q4_DEFAULT_MAX_CTX;
+    if (max_ctx < Q4_FA_TOKENS_PER_PAGE) max_ctx = Q4_FA_TOKENS_PER_PAGE;
+    if (max_ctx > Q4_FA_MAX_CTX_TOKENS)  max_ctx = Q4_FA_MAX_CTX_TOKENS;
+    fac.max_ctx_toks = max_ctx;
+
+    uint32_t hot_win = eng->cfg.kv_resident_toks;
+    if (hot_win > 0u && hot_win < Q4_FA_MIN_SPILL_CTX_DEFAULT) {
+        fac.min_spill_ctx_toks = hot_win;
+    } else {
+        fac.min_spill_ctx_toks = Q4_FA_MIN_SPILL_CTX_DEFAULT;
+    }
+    if (max_ctx < Q4_FA_QSA_TOPK_TOKENS) {
+        uint32_t clamped_topk = (max_ctx / Q4_FA_TOKENS_PER_PAGE) * Q4_FA_TOKENS_PER_PAGE;
+        fac.topk_tokens = clamped_topk ? clamped_topk : Q4_FA_TOKENS_PER_PAGE;
+    } else {
+        fac.topk_tokens = Q4_FA_QSA_TOPK_TOKENS;
+    }
+    if (eng->cfg.flashkv_cache_pages > 0u) {
+        fac.cache_capacity_pages = eng->cfg.flashkv_cache_pages;
+    }
+    fac.spill_path             = eng->cfg.flashkv_spill_path;
+    fac.enable_pd_lru          = eng->cfg.flashkv_pd_lru;
+    fac.pd_lru_capacity_pages  = Q4_FA_PD_LRU_CAP_DEFAULT;   /* C = 384 */
+    fac.pd_lru_kappa           = Q4_FA_PD_LRU_KAPPA_DEFAULT; /* kappa = 16 */
+    fac.enable_residual_mean   = eng->cfg.flashkv_residual_mean;
+    fac.residual_group_pages   = 1u;
+    fac.residual_eta           = 1.0f;
+    fac.idx_mode               = eng->cfg.flashkv_xnor_1b ? Q4_FA_IDX_MODE_XNOR1B : Q4_FA_IDX_MODE_TQ4B;
+    fac.hkv_select_m1p4        = eng->cfg.flashkv_hkv_select_m1p4;
+    fac.hkv_refresh_interval   = eng->cfg.flashkv_hkv_refresh_interval;
+    fac.hkv_drift_cos_tau      = eng->cfg.flashkv_hkv_drift_cos_tau;
+    fac.enable_idx_spill       = eng->cfg.flashkv_idx_spill;
+    fac.idx_ram_cap_blks_per_layer = eng->cfg.flashkv_idx_ram_cap_blks;
+    fac.idx_spill_path         = eng->cfg.flashkv_idx_spill_path;
+    fac.persistent_archive     = eng->cfg.flashkv_persistent_archive;
+
+    q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
+    if (!fa) return -1;
+
+    q4_sivf_index_t *sivf = NULL;
+    float           *acc_k = NULL;
+    uint32_t        *acc_c = NULL;
+    uint32_t         sivf_heads = Q4_SIVF_KV_HEADS;
+    uint32_t         sivf_hdim  = Q4_SIVF_HEAD_DIM_DEFAULT;
+    uint32_t         sivf_np    = 0u;
+
+    if (eng->cfg.sivf_enable) {
+        q4_sivf_config_t sc;
+        q4_sivf_config_default(&sc);
+        sc.n_layers = n_qsa;
+        if (eng->cache_identity_valid) {
+            if (eng->cache_identity.n_kv_heads >= 1u &&
+                eng->cache_identity.n_kv_heads <= Q4_SIVF_MAX_KV_HEADS) {
+                sc.n_kv_heads = eng->cache_identity.n_kv_heads;
+            }
+            if (eng->cache_identity.head_dim >= 2u &&
+                eng->cache_identity.head_dim <= Q4_SIVF_MAX_HEAD_DIM &&
+                (eng->cache_identity.head_dim & 1u) == 0u) {
+                sc.head_dim = eng->cache_identity.head_dim;
+            }
+            if (isfinite(eng->cache_identity.rope_theta) && eng->cache_identity.rope_theta > 1.0) {
+                sc.rope_theta = eng->cache_identity.rope_theta;
             }
         }
-        if (!eng->prefix_cache && local->verbose) {
-            fprintf(stderr, "[q4-npu] WARN: failed to open prefix cache dir '%s'\n",
-                    local->prefix_cache_dir);
+        if (eng->has_rm && eng->rm_hdr.qsa_rotary_dim <= sc.head_dim &&
+            (eng->rm_hdr.qsa_rotary_dim & 1u) == 0u) {
+            sc.rotary_dim = eng->rm_hdr.qsa_rotary_dim;
+        }
+        sc.block_tokens = Q4_SIVF_BLOCK_TOKENS_DEFAULT;
+        sc.max_ctx_toks = (max_ctx <= Q4_SIVF_MAX_CTX_TOKENS) ? max_ctx : Q4_SIVF_MAX_CTX_TOKENS;
+        if (sc.max_ctx_toks < sc.block_tokens) sc.max_ctx_toks = sc.block_tokens;
+        sc.max_clusters = eng->cfg.sivf_clusters
+                        ? eng->cfg.sivf_clusters
+                        : q4_sivf_recommended_clusters(sc.max_ctx_toks, sc.block_tokens);
+        if (sc.max_clusters > Q4_SIVF_MAX_CLUSTERS) sc.max_clusters = Q4_SIVF_MAX_CLUSTERS;
+        if (sc.max_clusters < Q4_SIVF_MIN_CLUSTERS) sc.max_clusters = Q4_SIVF_MIN_CLUSTERS;
+
+        sivf = q4_sivf_create(&sc);
+        if (!sivf) {
+            q4_fa_destroy(fa);
+            return -1;
+        }
+        sivf_heads = sc.n_kv_heads;
+        sivf_hdim  = sc.head_dim;
+        sivf_np    = eng->cfg.sivf_nprobe
+                   ? eng->cfg.sivf_nprobe
+                   : q4_sivf_recommended_nprobe(sc.max_clusters);
+        if (sivf_np > sc.max_clusters) sivf_np = sc.max_clusters;
+
+        size_t acc_elems = (size_t)n_qsa * (size_t)sivf_heads * (size_t)sivf_hdim;
+        acc_k = (float *)calloc(acc_elems, sizeof(float));
+        acc_c = (uint32_t *)calloc(n_qsa, sizeof(uint32_t));
+        if (!acc_k || !acc_c) {
+            free(acc_k);
+            free(acc_c);
+            q4_sivf_destroy(sivf);
+            q4_fa_destroy(fa);
+            return -1;
         }
     }
+
+    eng->flashkv              = fa;
+    eng->sivf                 = sivf;
+    eng->sivf_acc_k           = acc_k;
+    eng->sivf_acc_cnt         = acc_c;
+    eng->flashkv_n_qsa_layers = n_qsa;
+    eng->sivf_n_kv_heads      = sivf_heads;
+    eng->sivf_head_dim        = sivf_hdim;
+    eng->sivf_nprobe_eff      = sivf_np;
+    atomic_fetch_add_explicit(&eng->flashkv_lazy_activations, 1ULL, memory_order_relaxed);
+
+    if (eng->kv_spill) {
+        q4_kv_fa_hooks_t hooks;
+        hooks.user               = fa;
+        hooks.on_premoe_prefetch = eng_kv_fa_on_premoe_prefetch;
+        hooks.on_fetch_page4k    = eng_kv_fa_on_fetch_page4k;
+        q4_kv_attach_flashadapter_hooks(eng->kv_spill, &hooks);
+    }
+    return 0;
 }
 
 static _Thread_local char g_last_open_error[256];
@@ -11664,6 +12010,127 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     else if (local.shortlist_k < Q4_SHORTLIST_K_MIN) local.shortlist_k = Q4_SHORTLIST_K_MIN;
     else if (local.shortlist_k > Q4_SHORTLIST_K_MAX) local.shortlist_k = Q4_SHORTLIST_K_MAX;
 
+    /* Harmony v4.1 Certified Long-Context KV (FlashAdapter-KV + HKV + SphericalIVF + LivingCache)
+     * env & config resolution with fail-closed validation on R > 8 or unguarded drift tau < 0.55! */
+    if (!local.flashkv_enable_explicit) {
+        const char *env_fk = fb_env_first("Q4_FLASHKV", "HARMONY_FLASHKV");
+        if (env_fk) {
+            if (strcasecmp(env_fk, "auto") == 0 || strcasecmp(env_fk, "lazy") == 0) {
+                local.flashkv_enable    = false;
+                local.flashkv_auto_lazy = true;
+            } else if (fb_parse_bool_str(env_fk, false)) {
+                local.flashkv_enable    = true;
+                local.flashkv_auto_lazy = true;
+            } else {
+                local.flashkv_enable    = false;
+                local.flashkv_auto_lazy = false;
+            }
+        } else if (!local.flashkv_auto_lazy_explicit) {
+            local.flashkv_auto_lazy = true;
+        }
+    } else if (!local.flashkv_enable && !local.flashkv_auto_lazy_explicit) {
+        local.flashkv_auto_lazy = false;
+    }
+
+    if (!local.flashkv_pd_lru_explicit) {
+        const char *env_pd = fb_env_first("Q4_FLASHKV_PD_LRU", "HARMONY_FLASHKV_PD_LRU");
+        local.flashkv_pd_lru = env_pd ? fb_parse_bool_str(env_pd, true) : true;
+    }
+    if (!local.flashkv_residual_mean_explicit) {
+        const char *env_rm = fb_env_first("Q4_FLASHKV_RESIDUAL", "HARMONY_FLASHKV_RESIDUAL");
+        local.flashkv_residual_mean = env_rm ? fb_parse_bool_str(env_rm, true) : true;
+    }
+    if (!local.flashkv_xnor_1b_explicit) {
+        const char *env_xn = fb_env_first("Q4_FLASHKV_XNOR1B", "HARMONY_FLASHKV_XNOR1B");
+        local.flashkv_xnor_1b = env_xn ? fb_parse_bool_str(env_xn, true) : true;
+    }
+    if (!local.flashkv_hkv_select_m1p4_explicit) {
+        const char *env_m1 = fb_env_first("Q4_FLASHKV_HKV_M1P4", "HARMONY_FLASHKV_HKV_M1P4");
+        local.flashkv_hkv_select_m1p4 = env_m1 ? fb_parse_bool_str(env_m1, true) : true;
+    }
+    if (!local.flashkv_hkv_refresh_explicit) {
+        const char *env_r = fb_env_first("Q4_FLASHKV_HKV_REFRESH", "HARMONY_FLASHKV_HKV_REFRESH");
+        if (env_r) {
+            char *endp = NULL;
+            long rv = strtol(env_r, &endp, 10);
+            if (!endp || endp == env_r || *endp != '\0' || rv < 1L || rv > (long)Q4_FA_HKV_REFRESH_MAX) {
+                fb_set_open_error("invalid Q4_FLASHKV_HKV_REFRESH='%s' (must be in [1..%u])",
+                                  env_r, Q4_FA_HKV_REFRESH_MAX);
+                return NULL;
+            }
+            local.flashkv_hkv_refresh_interval = (uint32_t)rv;
+        } else if (local.flashkv_hkv_refresh_interval == 0u) {
+            local.flashkv_hkv_refresh_interval = Q4_FA_HKV_REFRESH_DEFAULT;
+        }
+    }
+    if (!local.flashkv_hkv_drift_explicit) {
+        const char *env_dt = fb_env_first("Q4_FLASHKV_HKV_DRIFT_TAU", "HARMONY_FLASHKV_HKV_DRIFT_TAU");
+        if (env_dt) {
+            char *endp = NULL;
+            float dv = strtof(env_dt, &endp);
+            if (!endp || endp == env_dt || *endp != '\0' || !isfinite(dv)) {
+                fb_set_open_error("invalid Q4_FLASHKV_HKV_DRIFT_TAU='%s'", env_dt);
+                return NULL;
+            }
+            local.flashkv_hkv_drift_cos_tau = dv;
+        } else if (local.flashkv_hkv_drift_cos_tau == 0.0f) {
+            local.flashkv_hkv_drift_cos_tau = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+        }
+    }
+    {
+        uint32_t san_r = Q4_FA_HKV_REFRESH_MIN;
+        float    san_t = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+        if (q4_fa_hkv_sanitize_refresh_policy(local.flashkv_hkv_refresh_interval,
+                                              local.flashkv_hkv_drift_cos_tau,
+                                              true, &san_r, &san_t) != Q4_FA_OK) {
+            fb_set_open_error("rejected unguarded or out-of-range HKV refresh policy (R=%u, drift_tau=%.3f; requires R in [1..8] and drift_tau in [0.55,1.0))",
+                              local.flashkv_hkv_refresh_interval,
+                              (double)local.flashkv_hkv_drift_cos_tau);
+            return NULL;
+        }
+        local.flashkv_hkv_refresh_interval = san_r;
+        local.flashkv_hkv_drift_cos_tau    = san_t;
+    }
+    if (!local.flashkv_idx_spill_explicit) {
+        const char *env_is = fb_env_first("Q4_FLASHKV_IDX_SPILL", "HARMONY_FLASHKV_IDX_SPILL");
+        if (env_is) {
+            local.flashkv_idx_spill = fb_parse_bool_str(env_is, false);
+        } else {
+            uint32_t eff_ctx = local.max_context ? local.max_context : Q4_DEFAULT_MAX_CTX;
+            local.flashkv_idx_spill = (eff_ctx > Q4_FA_128K_CTX_TOKENS);
+        }
+    }
+    if (!local.sivf_enable_explicit) {
+        const char *env_sv = fb_env_first("Q4_SIVF", "HARMONY_SIVF");
+        if (env_sv) local.sivf_enable = fb_parse_bool_str(env_sv, false);
+    }
+    if (local.sivf_clusters == 0u) {
+        const char *env_sc = fb_env_first("Q4_SIVF_CLUSTERS", "HARMONY_SIVF_CLUSTERS");
+        if (env_sc) {
+            char *endp = NULL;
+            long cv = strtol(env_sc, &endp, 10);
+            if (endp && endp != env_sc && *endp == '\0' &&
+                cv >= (long)Q4_SIVF_MIN_CLUSTERS && cv <= (long)Q4_SIVF_MAX_CLUSTERS) {
+                local.sivf_clusters = (uint32_t)cv;
+            }
+        }
+    }
+    if (local.sivf_nprobe == 0u) {
+        const char *env_np = fb_env_first("Q4_SIVF_NPROBE", "HARMONY_SIVF_NPROBE");
+        if (env_np) {
+            char *endp = NULL;
+            long pv = strtol(env_np, &endp, 10);
+            if (endp && endp != env_np && *endp == '\0' &&
+                pv >= 1L && pv <= (long)Q4_SIVF_MAX_CLUSTERS) {
+                local.sivf_nprobe = (uint32_t)pv;
+            }
+        }
+    }
+    if (!local.kv_snapshot_dir || !local.kv_snapshot_dir[0]) {
+        const char *env_ks = fb_env_first("Q4_KV_SNAPSHOT_DIR", "HARMONY_KV_SNAPSHOT_DIR");
+        if (env_ks) local.kv_snapshot_dir = env_ks;
+    }
+
     q4_engine_t *eng = (q4_engine_t *)calloc(1, sizeof(*eng));
     if (!eng) {
         fb_set_open_error("out of memory allocating engine context");
@@ -11671,6 +12138,12 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     }
     eng->owner_epoch = atomic_fetch_add_explicit(&g_q4_engine_owner_epoch_seq, 1ULL, memory_order_acq_rel) + 1ULL;
     eng->cfg = local;
+    pthread_mutex_init(&eng->flashkv_mu, NULL);
+    eng->flashkv_mu_init = true;
+    atomic_init(&eng->flashkv_lazy_activations, 0ULL);
+    atomic_init(&eng->sivf_queries_total, 0ULL);
+    atomic_init(&eng->sivf_blocks_indexed_total, 0ULL);
+    atomic_init(&eng->sivf_prefetched_pages_total, 0ULL);
     eng->gpu_pass_b_frac_locked = gpu_frac_locked;
     eng->gpu_pass_b_frac_gdn    = q4_parse_gpu_pass_b_layer_frac_env(getenv("Q4_GPU_PASS_B_FRAC_GDN"));
     eng->gpu_pass_b_frac_qsa    = q4_parse_gpu_pass_b_layer_frac_env(getenv("Q4_GPU_PASS_B_FRAC_QSA"));
@@ -12615,8 +13088,29 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->last_ngram[0] = eng->last_ngram[1] = eng->last_ngram[2] = -1;
     build_engine_model_fp_sha256(eng, eng->model_fp_sha256);
     eng->model_fp_valid = true;
+    build_engine_cache_identity(eng, &eng->cache_identity);
+    eng->cache_identity_valid = q4_cache_identity_validate(&eng->cache_identity);
 
     init_engine_prefix_cache(eng, &local);
+
+    /* LivingCache v4.1 (PR #246): Optional crash-safe identity-bound .q4ks KV+GDN snapshot store */
+    if (local.kv_snapshot_dir && local.kv_snapshot_dir[0]) {
+        if (q4_engine_open_kv_snapshot(eng, local.kv_snapshot_dir, local.kv_snapshot_max_bytes) != 0 &&
+            local.verbose) {
+            fprintf(stderr, "[q4-npu] WARN: failed to open LivingCache .q4ks store '%s'\n",
+                    local.kv_snapshot_dir);
+        }
+    }
+
+    /* Harmony v4.1 FlashAdapter-KV + HKV + optional SphericalIVFIndex:
+     * Strictly +0 B standby unless explicitly enabled; otherwise lazy-activates past hot KV window! */
+    if (local.flashkv_enable) {
+        if (q4_engine_flashkv_ensure_active(eng) != 0) {
+            fb_set_open_error("failed to initialize v4.1 FlashAdapter-KV / SphericalIVFIndex");
+            q4_engine_close(eng);
+            return NULL;
+        }
+    }
 
     /* #1718 EG-B11: Opt-in Vulkan VK_QCOM_tile_memory_heap On-Chip GMEM QSA FlashAttention */
     if (local.vk_qsa_tile) {
@@ -12785,6 +13279,12 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
             (eng->moe_norm_cal == Q4_MOE_CAL_TOKEN_ALPHA) ? "token-alpha" : "off",
             (unsigned)eng->moe_k_train,
             eng->cfg.allow_ufs_top_k_expand ? "yes" : "no");
+    {
+        char v41_line[384];
+        if (q4_engine_format_v41_kv_diagnostics_line(eng, v41_line, sizeof(v41_line)) > 0) {
+            fprintf(f, "  v41_kv        : %s\n", v41_line);
+        }
+    }
     if (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS) {
         fprintf(f, "  two_pass      : mode=two-pass k_super=%u dma_buf=%.2f MiB df2_taps=%.2f MiB (rpcmem=%s va32=%s)\n",
                 eng->two_pass_stats.k_super,
@@ -12976,6 +13476,12 @@ uint64_t q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *ou
             eng->kv_streamer, is_critical || (level == Q4_TRIM_UI_HIDDEN));
     }
 
+    /* 2b. Drain any in-flight v4.1 FlashAdapter-KV async prefetch I/O cleanly before allocator purge */
+    {
+        q4_flashadapter_kv_t *fa = q4_engine_flashkv(eng);
+        if (fa) q4_fa_drain_prefetch(fa);
+    }
+
     /* 3. Drop optional Engram CLOCK LRU cache on CRITICAL trim */
     if (is_critical && eng->engram) {
         q4_engram_stats_t egs;
@@ -13003,9 +13509,38 @@ int q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
                                    uint32_t n_kv_tokens,
                                    const uint32_t *r4_blk_ids,
                                    uint32_t n_r4_blocks) {
-    if (!eng || !eng->kv_streamer) return 0;
-    return q4_kv_streamer_hint_gdn_layer(eng->kv_streamer, trunk_layer,
-                                         n_kv_tokens, r4_blk_ids, n_r4_blocks);
+    if (!eng) return 0;
+    int rc = 0;
+    if (eng->kv_streamer) {
+        rc = q4_kv_streamer_hint_gdn_layer(eng->kv_streamer, trunk_layer,
+                                           n_kv_tokens, r4_blk_ids, n_r4_blocks);
+    }
+    /* Harmony v4.1: Also forward precursor GDN (layer % 4 == 2) block hints to FlashAdapter-KV
+     * via attached kv_spill hooks when FlashAdapter-KV is live! */
+    if (q4_engine_flashkv_is_active(eng) && eng->kv_spill && r4_blk_ids && n_r4_blocks > 0u &&
+        (trunk_layer % 4u) == 2u) {
+        const uint32_t qsa_slot = trunk_layer / 4u;
+        pthread_mutex_lock(&eng->flashkv_mu);
+        const uint32_t n_qsa = eng->flashkv_n_qsa_layers;
+        pthread_mutex_unlock(&eng->flashkv_mu);
+        if (qsa_slot < n_qsa) {
+            uint32_t page8_ids[Q4_FA_MAX_PREFETCH_PAGES];
+            uint32_t n_pg = 0u;
+            for (uint32_t i = 0u; i < n_r4_blocks && n_pg < Q4_FA_MAX_PREFETCH_PAGES; ++i) {
+                uint32_t pid = r4_blk_ids[i] >> 1u; /* 2 x R=4 blocks = 1 x 8-tok 4 KiB page */
+                bool dup = false;
+                for (uint32_t j = 0u; j < n_pg; ++j) {
+                    if (page8_ids[j] == pid) { dup = true; break; }
+                }
+                if (!dup) page8_ids[n_pg++] = pid;
+            }
+            if (n_pg > 0u) {
+                (void)q4_kv_dispatch_flashadapter_prefetch(eng->kv_spill, qsa_slot,
+                                                           page8_ids, n_pg);
+            }
+        }
+    }
+    return rc;
 }
 
 /* P0-2: Safely unmap & free idle ephemeral TWO_PASS arena on elastic shrink (0 B when chunked!).
@@ -13879,6 +14414,20 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
 #endif
 
     q4_prefix_cache_close(eng->prefix_cache);
+    q4_kv_snapshot_close(eng->kv_snapshot);
+    eng->kv_snapshot = NULL;
+    /* Detach non-owning FlashAdapter hooks from kv_spill BEFORE destroying flashkv! */
+    if (eng->kv_spill) {
+        q4_kv_attach_flashadapter_hooks(eng->kv_spill, NULL);
+    }
+    q4_fa_destroy(eng->flashkv);
+    eng->flashkv = NULL;
+    q4_sivf_destroy(eng->sivf);
+    eng->sivf = NULL;
+    free(eng->sivf_acc_k);
+    eng->sivf_acc_k = NULL;
+    free(eng->sivf_acc_cnt);
+    eng->sivf_acc_cnt = NULL;
     q4_kv_streamer_destroy(eng->kv_streamer);
     eng->kv_streamer = NULL;
     q4_thermal_guard_destroy(eng->thermal_guard);
@@ -13996,6 +14545,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     free(eng->df_tensors);
     pthread_mutex_destroy(&eng->ple_pf_mu);
     pthread_mutex_destroy(&eng->stat_mu);
+    if (eng->flashkv_mu_init) {
+        pthread_mutex_destroy(&eng->flashkv_mu);
+        eng->flashkv_mu_init = false;
+    }
     free(eng);
     q4_purge_allocator_memory();
 
@@ -14067,6 +14620,8 @@ q4_sam_session_t *q4_engine_sam_session(q4_engine_t *eng) {
 
 q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
     if (!eng) return NULL;
+    q4_cache_identity_t id;
+    const bool has_id = (q4_engine_get_cache_identity(eng, &id) == 0);
     pthread_mutex_lock(&eng->stat_mu);
     if (!eng->prefix_cache) {
         uint8_t fp_sha[32];
@@ -14075,6 +14630,9 @@ q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
                                                           eng->moe_top_k, eng->moe_k_train,
                                                           eng->moe_norm_cal);
         if (eng->prefix_cache) {
+            if (has_id) {
+                (void)q4_prefix_cache_set_identity(eng->prefix_cache, &id);
+            }
             q4_prefix_cache_set_gdn_q8_mode(eng->prefix_cache, eng->cfg.gdn_state_q8_mode);
             q4_prefix_cache_set_coarse_stride(eng->prefix_cache, eng->cfg.prefix_coarse_stride);
         }
@@ -14088,6 +14646,770 @@ q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
     q4_prefix_cache_t *ret = eng->prefix_cache;
     pthread_mutex_unlock(&eng->stat_mu);
     return ret;
+}
+
+/* ============================================================================
+ * Harmony v4.1 Live Bridge APIs:
+ *   - FlashAdapter-KV (PR #238) + Task V41-5 HKV Winners
+ *   - SphericalIVFIndex (PR #244)
+ *   - LivingCache Strict Identity Binding (PR #246)
+ *   - Android PR #173 FlashAdapterKvTelemetry JSON / Diagnostics Formatting
+ * ============================================================================ */
+
+int q4_engine_flashkv_ensure_active(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return -1;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    int rc = eng_flashkv_activate_locked(eng);
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return rc;
+}
+
+bool q4_engine_flashkv_is_active(const q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return false;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    bool act = (m->flashkv != NULL);
+    pthread_mutex_unlock(&m->flashkv_mu);
+    return act;
+}
+
+bool q4_engine_sivf_is_active(const q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return false;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    bool act = (m->sivf != NULL);
+    pthread_mutex_unlock(&m->flashkv_mu);
+    return act;
+}
+
+struct q4_flashadapter_kv *q4_engine_flashkv(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return NULL;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_flashadapter_kv_t *fa = eng->flashkv;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return fa;
+}
+
+struct q4_sivf_index *q4_engine_sivf(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return NULL;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_sivf_index_t *sv = eng->sivf;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return sv;
+}
+
+int q4_engine_flashkv_ingest_token(q4_engine_t *eng,
+                                   uint32_t qsa_slot,
+                                   uint32_t pos,
+                                   const float *k_post_rope_512,
+                                   const float *v_512,
+                                   const float *idx_k_128_opt,
+                                   const float *k_pre_rope_512_opt) {
+    if (!eng || !k_post_rope_512 || !v_512) return Q4_FA_ERR_INVALID_ARG;
+    if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_FA_ERR_OOM;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_flashadapter_kv_t *fa   = eng->flashkv;
+    q4_sivf_index_t      *sivf = eng->sivf;
+    const uint32_t        n_qsa = eng->flashkv_n_qsa_layers;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+
+    if (!fa || qsa_slot >= n_qsa) return Q4_FA_ERR_INVALID_ARG;
+    int rc = q4_fa_ingest_token(fa, qsa_slot, pos, k_post_rope_512, v_512, idx_k_128_opt);
+    if (rc != Q4_FA_OK) return rc;
+
+    /* Feed optional SphericalIVFIndex (B=16 blocks past 32 sink tokens -> 1:1 with FA pages!) */
+    if (sivf != NULL && pos >= Q4_SIVF_SINK_TOKENS_DEFAULT) {
+        const float *k_src = k_pre_rope_512_opt ? k_pre_rope_512_opt : k_post_rope_512;
+        const uint32_t rel = pos - Q4_SIVF_SINK_TOKENS_DEFAULT;
+        const uint32_t rem = rel % Q4_SIVF_BLOCK_TOKENS_DEFAULT;
+        float blk_mean[Q4_FA_KV_HEADS][Q4_SIVF_MAX_HEAD_DIM];
+        bool  commit_blk = false;
+        uint32_t n_kv_h = 0u;
+        uint32_t hdim   = 0u;
+
+        pthread_mutex_lock(&eng->flashkv_mu);
+        if (eng->sivf == sivf && eng->sivf_acc_k && eng->sivf_acc_cnt &&
+            qsa_slot < eng->flashkv_n_qsa_layers) {
+            n_kv_h = eng->sivf_n_kv_heads;
+            hdim   = eng->sivf_head_dim;
+            if (n_kv_h > Q4_FA_KV_HEADS) n_kv_h = Q4_FA_KV_HEADS;
+            if (hdim > Q4_FA_HEAD_DIM)   hdim   = Q4_FA_HEAD_DIM;
+            float *slot_acc = eng->sivf_acc_k +
+                              ((size_t)qsa_slot * (size_t)eng->sivf_n_kv_heads * (size_t)eng->sivf_head_dim);
+            if (rem == 0u) {
+                for (uint32_t h = 0u; h < n_kv_h; ++h) {
+                    memcpy(slot_acc + (size_t)h * (size_t)eng->sivf_head_dim,
+                           k_src + (size_t)h * (size_t)Q4_FA_HEAD_DIM,
+                           (size_t)hdim * sizeof(float));
+                }
+                eng->sivf_acc_cnt[qsa_slot] = 1u;
+            } else {
+                for (uint32_t h = 0u; h < n_kv_h; ++h) {
+                    float *dst = slot_acc + (size_t)h * (size_t)eng->sivf_head_dim;
+                    const float *src = k_src + (size_t)h * (size_t)Q4_FA_HEAD_DIM;
+                    for (uint32_t d = 0u; d < hdim; ++d) dst[d] += src[d];
+                }
+                eng->sivf_acc_cnt[qsa_slot]++;
+            }
+            if (rem == Q4_SIVF_BLOCK_TOKENS_DEFAULT - 1u && eng->sivf_acc_cnt[qsa_slot] > 0u) {
+                const float inv = 1.0f / (float)eng->sivf_acc_cnt[qsa_slot];
+                for (uint32_t h = 0u; h < n_kv_h; ++h) {
+                    const float *src = slot_acc + (size_t)h * (size_t)eng->sivf_head_dim;
+                    for (uint32_t d = 0u; d < hdim; ++d) blk_mean[h][d] = src[d] * inv;
+                }
+                eng->sivf_acc_cnt[qsa_slot] = 0u;
+                commit_blk = true;
+            }
+        }
+        pthread_mutex_unlock(&eng->flashkv_mu);
+
+        if (commit_blk) {
+            for (uint32_t h = 0u; h < n_kv_h; ++h) {
+                if (q4_sivf_add_block(sivf, qsa_slot, h, blk_mean[h], NULL) == Q4_SIVF_OK) {
+                    atomic_fetch_add_explicit(&eng->sivf_blocks_indexed_total, 1ULL,
+                                              memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return Q4_FA_OK;
+}
+
+int q4_engine_flashkv_begin_premoe_prefetch(q4_engine_t *eng,
+                                            uint32_t qsa_slot,
+                                            const float *pred_q_ix_512_opt,
+                                            const struct q4_fa_zero_param_weights_s *weights_opt,
+                                            const float *h_pre_moe_opt,
+                                            uint32_t query_pos,
+                                            const int32_t *pos_3d_opt,
+                                            struct q4_fa_prefetch_ticket_s *out_ticket) {
+    if (!eng || !out_ticket) return Q4_FA_ERR_INVALID_ARG;
+    if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_FA_ERR_OOM;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_flashadapter_kv_t *fa = eng->flashkv;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    if (!fa) return Q4_FA_ERR_OOM;
+
+    return q4_fa_begin_premoe_prefetch(fa, qsa_slot, pred_q_ix_512_opt, weights_opt,
+                                       h_pre_moe_opt, query_pos, pos_3d_opt, out_ticket);
+}
+
+int q4_engine_flashkv_retrieve_and_attend(q4_engine_t *eng,
+                                          uint32_t qsa_slot,
+                                          const float *q_post_rope_16x256,
+                                          const float *exact_q_ix_512,
+                                          const float *q_pre_rope_16x256_opt,
+                                          float attn_scale,
+                                          const struct q4_fa_prefetch_ticket_s *ticket_opt,
+                                          float *out_16x256,
+                                          struct q4_fa_verify_result_s *out_verify_opt,
+                                          struct q4_sivf_query_stats_s *out_sivf_stats_opt) {
+    if (out_sivf_stats_opt) memset(out_sivf_stats_opt, 0, sizeof(*out_sivf_stats_opt));
+    if (!eng || !q_post_rope_16x256 || !exact_q_ix_512 || !out_16x256) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_FA_ERR_OOM;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_flashadapter_kv_t *fa    = eng->flashkv;
+    q4_sivf_index_t      *sivf  = eng->sivf;
+    const uint32_t        n_qsa = eng->flashkv_n_qsa_layers;
+    const uint32_t        s_nkh = eng->sivf_n_kv_heads;
+    const uint32_t        s_np  = eng->sivf_nprobe_eff ? eng->sivf_nprobe_eff : 8u;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+
+    if (!fa || qsa_slot >= n_qsa) return Q4_FA_ERR_INVALID_ARG;
+
+    /* Optional SphericalIVFIndex semantic routing prefetch -> feeds 8-tok FlashAdapter pages! */
+    if (sivf != NULL && q_pre_rope_16x256_opt != NULL) {
+        uint32_t n_heads = (s_nkh > 0u && s_nkh <= Q4_FA_KV_HEADS) ? s_nkh : Q4_FA_KV_HEADS;
+        uint32_t gqa_grp = Q4_FA_Q_HEADS / n_heads;
+        uint32_t union_blks[128];
+        uint32_t n_union = 0u;
+        q4_sivf_query_stats_t agg;
+        memset(&agg, 0, sizeof(agg));
+
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            uint32_t blks_h[64];
+            q4_sivf_query_stats_t qst;
+            memset(&qst, 0, sizeof(qst));
+            const float *q_grp = q_pre_rope_16x256_opt +
+                                 (size_t)h * (size_t)gqa_grp * (size_t)Q4_FA_HEAD_DIM;
+            if (q4_sivf_query_gqa(sivf, qsa_slot, h, q_grp, gqa_grp, s_np, 64u,
+                                  blks_h, NULL, &qst) == Q4_SIVF_OK) {
+                atomic_fetch_add_explicit(&eng->sivf_queries_total, 1ULL, memory_order_relaxed);
+                if (qst.total_blocks > agg.total_blocks) agg.total_blocks = qst.total_blocks;
+                if (qst.active_clusters > agg.active_clusters) agg.active_clusters = qst.active_clusters;
+                if (qst.clusters_probed > agg.clusters_probed) agg.clusters_probed = qst.clusters_probed;
+                agg.scanned_blocks      += qst.scanned_blocks;
+                agg.total_nodes_scanned += qst.total_nodes_scanned;
+                for (uint32_t i = 0u; i < qst.returned_blocks && n_union < 128u; ++i) {
+                    uint32_t b = blks_h[i];
+                    bool dup = false;
+                    for (uint32_t j = 0u; j < n_union; ++j) {
+                        if (union_blks[j] == b) { dup = true; break; }
+                    }
+                    if (!dup) union_blks[n_union++] = b;
+                }
+            }
+        }
+        agg.returned_blocks = n_union;
+        if (agg.total_nodes_scanned > 0u && agg.total_blocks > 0u) {
+            agg.scan_reduction_x = (double)(agg.total_blocks * n_heads) / (double)agg.total_nodes_scanned;
+        }
+        if (n_union > 0u) {
+            uint32_t page_ids[Q4_FA_MAX_PREFETCH_PAGES];
+            uint32_t n_pgs = 0u;
+            q4_fa_stats_t fst;
+            q4_fa_get_stats(fa, &fst);
+            const uint32_t max_pgs = (fst.max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) / Q4_FA_TOKENS_PER_PAGE;
+            if (q4_sivf_blocks_to_fa_pages(union_blks, n_union,
+                                           Q4_SIVF_BLOCK_TOKENS_DEFAULT,
+                                           Q4_SIVF_SINK_TOKENS_DEFAULT,
+                                           max_pgs,
+                                           page_ids, Q4_FA_MAX_PREFETCH_PAGES,
+                                           &n_pgs) == Q4_SIVF_OK && n_pgs > 0u) {
+                uint32_t n_sub = 0u;
+                if (q4_fa_prefetch_page_ids(fa, qsa_slot, page_ids, n_pgs, &n_sub) == Q4_FA_OK &&
+                    n_sub > 0u) {
+                    atomic_fetch_add_explicit(&eng->sivf_prefetched_pages_total,
+                                              (uint64_t)n_sub, memory_order_relaxed);
+                }
+            }
+        }
+        if (out_sivf_stats_opt) *out_sivf_stats_opt = agg;
+    }
+
+    return q4_fa_verify_and_attend_d0(fa, qsa_slot, q_post_rope_16x256, exact_q_ix_512,
+                                      attn_scale, ticket_opt, out_16x256, out_verify_opt);
+}
+
+int q4_engine_flashkv_prefill_select_chunked(q4_engine_t *eng,
+                                             uint32_t qsa_slot,
+                                             const float *q_ix_sx512,
+                                             uint32_t n_queries,
+                                             uint32_t q_chunk,
+                                             uint32_t topk_pages,
+                                             uint32_t *out_page_ids_sxstride,
+                                             uint32_t out_stride_pages,
+                                             uint32_t *out_n_pages_s,
+                                             uint64_t *out_peak_scratch_bytes_opt) {
+    if (out_peak_scratch_bytes_opt) *out_peak_scratch_bytes_opt = 0ULL;
+    if (!eng) return Q4_FA_ERR_INVALID_ARG;
+    if (q4_engine_flashkv_ensure_active(eng) != 0) return Q4_FA_ERR_OOM;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_flashadapter_kv_t *fa = eng->flashkv;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    if (!fa) return Q4_FA_ERR_OOM;
+
+    return q4_fa_select_topk_pages_prefill_chunked(
+        fa, qsa_slot, q_ix_sx512, n_queries,
+        q_chunk ? q_chunk : Q4_FA_QSA_Q_CHUNK_DEFAULT,
+        topk_pages, eng->cfg.flashkv_hkv_select_m1p4,
+        out_page_ids_sxstride, out_stride_pages, out_n_pages_s,
+        out_peak_scratch_bytes_opt);
+}
+
+/* Envelope header embedded inside LivingCache LCV4 .q4state aux_data to bind the
+ * 30 GDN linear SSM states directly to a persistent O_DIRECT FlashAdapter-KV UFS archive. */
+static int engine_export_state_impl(q4_engine_t *eng,
+                                    const int32_t *hist_tokens,
+                                    uint32_t hist_len,
+                                    bool skip_df_ring,
+                                    q4_prefix_state_t *out_state);
+
+#define Q4_LCFA_ENV_MAGIC 0x4146434Cu /* "LCFA" LE */
+typedef struct q4_lcfa_env_hdr_s {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t orig_aux_bytes;
+    uint64_t fa_manifest_bytes;
+} q4_lcfa_env_hdr_t;
+_Static_assert(sizeof(q4_lcfa_env_hdr_t) == 24u, "q4_lcfa_env_hdr_t must be 24 bytes");
+
+int q4_engine_save_cold_session_v41(q4_engine_t *eng,
+                                    const char *state_path,
+                                    q4_suspend_stats_t *out_stats) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!eng || !state_path || !state_path[0]) return -1;
+
+    const uint64_t t0 = q4_now_ns();
+    q4_sys_info_t si_before;
+    q4_read_sys_info(&si_before);
+
+    q4_cache_identity_t id;
+    if (q4_engine_get_cache_identity(eng, &id) != 0) return -1;
+
+    q4_flashadapter_kv_t *fa = q4_engine_flashkv(eng);
+    if (!fa) return -1;
+
+    uint8_t *fa_blob  = NULL;
+    size_t   fa_bytes = 0u;
+    if (q4_fa_export_archive_manifest(fa, &fa_blob, &fa_bytes) != Q4_FA_OK) {
+        free(fa_blob);
+        return -1;
+    }
+
+    q4_prefix_state_t snap;
+    memset(&snap, 0, sizeof(snap));
+    /* Skip transient 10 MiB DFlash2 ring; preserve 30 GDN linear SSM states + conv + PLE! */
+    if (engine_export_state_impl(eng, eng->hist_tokens, eng->hist_len, true, &snap) != 0) {
+        free(fa_blob);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    /* Wrap original aux_data + persistent FlashAdapter-KV archive manifest inside LCV4 .q4state
+     * (0 bytes of UFS KV pages copied; full FIPS 180-4 SHA-256 + q4_cache_identity_t bound!). */
+    const uint64_t orig_aux = snap.aux_bytes;
+    if (orig_aux > (uint64_t)SIZE_MAX - sizeof(q4_lcfa_env_hdr_t) - (uint64_t)fa_bytes) {
+        free(fa_blob);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+    const size_t new_aux_sz = sizeof(q4_lcfa_env_hdr_t) + (size_t)orig_aux + fa_bytes;
+    uint8_t *wrapped_aux = (uint8_t *)malloc(new_aux_sz);
+    if (!wrapped_aux) {
+        free(fa_blob);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+    q4_lcfa_env_hdr_t env;
+    env.magic             = Q4_LCFA_ENV_MAGIC;
+    env.version           = 1u;
+    env.orig_aux_bytes    = orig_aux;
+    env.fa_manifest_bytes = (uint64_t)fa_bytes;
+    memcpy(wrapped_aux, &env, sizeof(env));
+    if (orig_aux > 0ULL && snap.aux_data) {
+        memcpy(wrapped_aux + sizeof(env), snap.aux_data, (size_t)orig_aux);
+    }
+    memcpy(wrapped_aux + sizeof(env) + (size_t)orig_aux, fa_blob, fa_bytes);
+    free(fa_blob);
+
+    free(snap.aux_data);
+    snap.aux_data  = wrapped_aux;
+    snap.aux_bytes = (uint64_t)new_aux_sz;
+
+    uint64_t file_bytes = 0ULL;
+    const uint32_t saved_seq = snap.seq_len;
+    int wrc = q4_state_file_write_atomic_v41(state_path, &id,
+                                             eng->hist_tokens, eng->hist_len,
+                                             &snap, &file_bytes);
+    q4_prefix_state_free(&snap);
+    if (wrc != 0) return -1;
+
+    q4_sys_info_t si_after;
+    q4_read_sys_info(&si_after);
+    if (out_stats) {
+        out_stats->state_bytes_written       = file_bytes;
+        out_stats->suspend_ms                = (q4_now_ns() - t0) / 1000000ULL;
+        out_stats->saved_seq_len             = saved_seq;
+        out_stats->mem_avail_before_mb       = si_before.mem_avail_mb;
+        out_stats->mem_avail_after_mb        = si_after.mem_avail_mb;
+        out_stats->release_proof.owner_epoch = eng->owner_epoch;
+    }
+    return 0;
+}
+
+int q4_engine_resume_cold_session_v41(q4_engine_t *eng,
+                                      const char *state_path,
+                                      double *out_resume_ms_opt) {
+    if (out_resume_ms_opt) *out_resume_ms_opt = 0.0;
+    if (!eng || !state_path || !state_path[0]) return -1;
+
+    const uint64_t t0 = q4_now_ns();
+    q4_cache_identity_t id;
+    if (q4_engine_get_cache_identity(eng, &id) != 0) return -1;
+
+    q4_prefix_state_t snap;
+    memset(&snap, 0, sizeof(snap));
+    int32_t *toks = NULL;
+    uint32_t n_toks = 0u;
+    if (q4_state_file_read_verified_v41(state_path, &id, &snap, &toks, &n_toks) != 0) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    if (!snap.aux_data || snap.aux_bytes < sizeof(q4_lcfa_env_hdr_t)) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+    q4_lcfa_env_hdr_t env;
+    memcpy(&env, snap.aux_data, sizeof(env));
+    if (env.magic != Q4_LCFA_ENV_MAGIC || env.version != 1u ||
+        env.orig_aux_bytes > snap.aux_bytes - sizeof(env) ||
+        env.fa_manifest_bytes != (snap.aux_bytes - sizeof(env) - env.orig_aux_bytes)) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    if (q4_engine_flashkv_ensure_active(eng) != 0) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+    q4_flashadapter_kv_t *fa = q4_engine_flashkv(eng);
+    if (!fa) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    const uint8_t *fa_blob = snap.aux_data + sizeof(env) + (size_t)env.orig_aux_bytes;
+    if (q4_fa_attach_archive_manifest(fa, fa_blob, (size_t)env.fa_manifest_bytes) != Q4_FA_OK) {
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    /* Unwrap original aux_data before restoring 30 GDN linear SSM states! */
+    uint8_t *unwrapped = NULL;
+    if (env.orig_aux_bytes > 0ULL) {
+        unwrapped = (uint8_t *)malloc((size_t)env.orig_aux_bytes);
+        if (!unwrapped) {
+            free(toks);
+            q4_prefix_state_free(&snap);
+            return -1;
+        }
+        memcpy(unwrapped, snap.aux_data + sizeof(env), (size_t)env.orig_aux_bytes);
+    }
+    free(snap.aux_data);
+    snap.aux_data  = unwrapped;
+    snap.aux_bytes = env.orig_aux_bytes;
+
+    int irc = q4_engine_import_state(eng, &snap);
+    if (irc == 0) {
+        if (eng->flashkv_mu_init) {
+            pthread_mutex_lock(&eng->flashkv_mu);
+            if (eng->sivf) q4_sivf_reset(eng->sivf);
+            pthread_mutex_unlock(&eng->flashkv_mu);
+        }
+        for (int si = 0; si < 2; si++) {
+            free(eng->dsp_ckpt_slots[si].tokens);
+            eng->dsp_ckpt_slots[si].tokens = NULL;
+            eng->dsp_ckpt_slots[si].valid  = false;
+        }
+        free(eng->hist_tokens);
+        eng->hist_tokens      = toks;
+        eng->hist_len         = n_toks;
+        eng->hist_cap         = n_toks;
+        eng->verify_pending_k = 0u;
+        memcpy(eng->last_ngram, snap.ngram_window, sizeof(eng->last_ngram));
+        if (n_toks > 0u) eng_hist_refresh_ngram(eng);
+        toks = NULL;
+        if (out_resume_ms_opt) {
+            *out_resume_ms_opt = (double)(q4_now_ns() - t0) * 1e-6;
+        }
+    } else {
+        q4_fa_reset(fa);
+    }
+    free(toks);
+    q4_prefix_state_free(&snap);
+    return irc;
+}
+
+void q4_engine_get_v41_kv_telemetry(const q4_engine_t *eng,
+                                    q4_engine_v41_kv_telemetry_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->idx_mode, sizeof(out->idx_mode), "%s", "tq4b");
+    if (!eng || !eng->flashkv_mu_init) return;
+
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    q4_flashadapter_kv_t   *fa    = m->flashkv;
+    q4_sivf_index_t        *sivf  = m->sivf;
+    q4_kv_snapshot_store_t *ks    = m->kv_snapshot;
+    const uint32_t          n_qsa = m->flashkv_n_qsa_layers;
+    const bool              id_ok = m->cache_identity_valid;
+    pthread_mutex_unlock(&m->flashkv_mu);
+
+    out->livingcache_identity_bound = id_ok;
+    out->lazy_activations = atomic_load_explicit(&m->flashkv_lazy_activations, memory_order_relaxed);
+
+    if (eng->prefix_cache) {
+        uint64_t rej = 0ULL;
+        if (q4_prefix_cache_get_corrupt_rejected(eng->prefix_cache, &rej) == 0) {
+            out->livingcache_corrupt_rejected = rej;
+        }
+    }
+    if (ks) {
+        q4_kv_snapshot_stats_t kss;
+        q4_kv_snapshot_get_stats(ks, &kss);
+        out->kv_snapshot_active           = true;
+        out->kv_snapshot_entries          = kss.entries;
+        out->kv_snapshot_corrupt_rejected = kss.corrupt_rejected;
+    }
+
+    if (fa) {
+        q4_fa_stats_t st;
+        q4_fa_get_stats(fa, &st);
+        out->active                    = true;
+        out->pd_lru_enabled            = st.pd_lru_enabled;
+        out->pd_lru_hits               = st.pd_lru_total_hits;
+        out->pd_lru_misses             = st.pd_lru_total_misses;
+        out->xnor_1b                   = (st.active_idx_mode == Q4_FA_IDX_MODE_XNOR1B);
+        snprintf(out->idx_mode, sizeof(out->idx_mode), "%s",
+                 out->xnor_1b ? "xnor1b" : "tq4b");
+        out->residual_mean_enabled     = st.residual_mean_enabled;
+        out->d0_prefetch_hits          = st.d0_prefetch_hits;
+        out->d0_sync_cold_misses       = st.d0_sync_cold_misses;
+        out->pages_spilled             = st.pages_spilled;
+        out->o_direct_active           = st.o_direct_active;
+        out->index_dram_mb             = (double)st.idx_ram_bytes / (1024.0 * 1024.0);
+        out->hkv_select_m1p4           = st.hkv_select_m1p4_enabled;
+        out->hkv_refresh_interval      = st.hkv_refresh_interval;
+        out->hkv_drift_cos_tau         = isfinite((double)st.hkv_drift_cos_tau)
+                                       ? (double)st.hkv_drift_cos_tau : 0.0;
+        out->hkv_working_set_reuses    = st.hkv_working_set_reuses;
+        out->hkv_refreshes             = st.hkv_refreshes;
+        out->hkv_drift_invalidations   = st.hkv_drift_invalidations;
+        out->hkv_sync_iops_runs        = st.hkv_sync_iops_runs;
+        out->idx_spill_enabled         = st.idx_spill_enabled;
+        out->idx_spill_exact_fp16      = st.idx_spill_exact_fp16;
+        out->idx_spill_o_direct_active = st.idx_spill_o_direct_active;
+        out->persistent_archive        = st.persistent_archive;
+        out->idx_pages_spilled         = st.idx_pages_spilled;
+
+        if (st.pd_lru_enabled && n_qsa > 0u) {
+            double sum_pi = 0.0, sum_lam = 0.0;
+            uint32_t cnt = 0u;
+            for (uint32_t l = 0u; l < n_qsa; ++l) {
+                q4_fa_pd_lru_state_t pds;
+                if (q4_fa_get_pd_lru_state(fa, l, &pds) == Q4_FA_OK) {
+                    if (isfinite((double)pds.pi))          sum_pi  += (double)pds.pi;
+                    if (isfinite((double)pds.last_lambda)) sum_lam += (double)pds.last_lambda;
+                    cnt++;
+                }
+            }
+            if (cnt > 0u) {
+                out->pd_lru_pi     = sum_pi  / (double)cnt;
+                out->pd_lru_lambda = sum_lam / (double)cnt;
+            }
+        }
+    } else {
+        out->active                = false;
+        out->pd_lru_enabled        = eng->cfg.flashkv_pd_lru;
+        out->xnor_1b               = eng->cfg.flashkv_xnor_1b;
+        snprintf(out->idx_mode, sizeof(out->idx_mode), "%s",
+                 eng->cfg.flashkv_xnor_1b ? "xnor1b" : "tq4b");
+        out->residual_mean_enabled = eng->cfg.flashkv_residual_mean;
+        out->hkv_select_m1p4       = eng->cfg.flashkv_hkv_select_m1p4;
+        out->hkv_refresh_interval  = eng->cfg.flashkv_hkv_refresh_interval;
+        out->hkv_drift_cos_tau     = isfinite((double)eng->cfg.flashkv_hkv_drift_cos_tau)
+                                   ? (double)eng->cfg.flashkv_hkv_drift_cos_tau : 0.0;
+        out->idx_spill_enabled     = eng->cfg.flashkv_idx_spill;
+        out->idx_spill_exact_fp16  = eng->cfg.flashkv_idx_spill;
+        out->persistent_archive    = eng->cfg.flashkv_persistent_archive;
+        out->index_dram_mb         = 0.0;
+    }
+
+    if (sivf) {
+        out->sivf_active           = true;
+        out->sivf_dram_mb          = (double)q4_sivf_allocated_bytes(sivf) / (1024.0 * 1024.0);
+        out->sivf_queries          = atomic_load_explicit(&m->sivf_queries_total, memory_order_relaxed);
+        out->sivf_blocks_indexed   = atomic_load_explicit(&m->sivf_blocks_indexed_total, memory_order_relaxed);
+        out->sivf_prefetched_pages = atomic_load_explicit(&m->sivf_prefetched_pages_total, memory_order_relaxed);
+    } else {
+        out->sivf_active  = false;
+        out->sivf_dram_mb = 0.0;
+    }
+}
+
+int q4_engine_format_v41_kv_diagnostics_json(const q4_engine_t *eng,
+                                             char *out,
+                                             size_t cap) {
+    if (!out || cap == 0u) return -1;
+    q4_engine_v41_kv_telemetry_t t;
+    q4_engine_get_v41_kv_telemetry(eng, &t);
+    int n = snprintf(
+        out, cap,
+        "{\"flashadapter_kv\":{"
+        "\"active\":%s,"
+        "\"pd_lru_enabled\":%s,"
+        "\"pd_lru_hits\":%llu,"
+        "\"pd_lru_misses\":%llu,"
+        "\"pd_lru_pi\":%.6f,"
+        "\"pd_lru_lambda\":%.6f,"
+        "\"xnor_1b\":%s,"
+        "\"idx_mode\":\"%s\","
+        "\"residual_mean_enabled\":%s,"
+        "\"d0_prefetch_hits\":%llu,"
+        "\"d0_sync_cold_misses\":%llu,"
+        "\"pages_spilled\":%llu,"
+        "\"o_direct_active\":%s,"
+        "\"index_dram_mb\":%.3f,"
+        "\"hkv_select_m1p4\":%s,"
+        "\"hkv_refresh_interval\":%u,"
+        "\"hkv_drift_cos_tau\":%.3f,"
+        "\"hkv_working_set_reuses\":%llu,"
+        "\"hkv_refreshes\":%llu,"
+        "\"hkv_drift_invalidations\":%llu,"
+        "\"hkv_sync_iops_runs\":%llu,"
+        "\"idx_spill_enabled\":%s,"
+        "\"idx_spill_exact_fp16\":%s,"
+        "\"idx_spill_o_direct_active\":%s,"
+        "\"persistent_archive\":%s,"
+        "\"idx_pages_spilled\":%llu,"
+        "\"sivf_active\":%s,"
+        "\"sivf_dram_mb\":%.3f,"
+        "\"sivf_queries\":%llu,"
+        "\"sivf_blocks_indexed\":%llu,"
+        "\"sivf_prefetched_pages\":%llu,"
+        "\"livingcache_identity_bound\":%s,"
+        "\"livingcache_corrupt_rejected\":%llu,"
+        "\"kv_snapshot_active\":%s,"
+        "\"kv_snapshot_entries\":%u,"
+        "\"kv_snapshot_corrupt_rejected\":%llu"
+        "}}",
+        t.active ? "true" : "false",
+        t.pd_lru_enabled ? "true" : "false",
+        (unsigned long long)t.pd_lru_hits,
+        (unsigned long long)t.pd_lru_misses,
+        t.pd_lru_pi,
+        t.pd_lru_lambda,
+        t.xnor_1b ? "true" : "false",
+        t.idx_mode,
+        t.residual_mean_enabled ? "true" : "false",
+        (unsigned long long)t.d0_prefetch_hits,
+        (unsigned long long)t.d0_sync_cold_misses,
+        (unsigned long long)t.pages_spilled,
+        t.o_direct_active ? "true" : "false",
+        t.index_dram_mb,
+        t.hkv_select_m1p4 ? "true" : "false",
+        t.hkv_refresh_interval,
+        t.hkv_drift_cos_tau,
+        (unsigned long long)t.hkv_working_set_reuses,
+        (unsigned long long)t.hkv_refreshes,
+        (unsigned long long)t.hkv_drift_invalidations,
+        (unsigned long long)t.hkv_sync_iops_runs,
+        t.idx_spill_enabled ? "true" : "false",
+        t.idx_spill_exact_fp16 ? "true" : "false",
+        t.idx_spill_o_direct_active ? "true" : "false",
+        t.persistent_archive ? "true" : "false",
+        (unsigned long long)t.idx_pages_spilled,
+        t.sivf_active ? "true" : "false",
+        t.sivf_dram_mb,
+        (unsigned long long)t.sivf_queries,
+        (unsigned long long)t.sivf_blocks_indexed,
+        (unsigned long long)t.sivf_prefetched_pages,
+        t.livingcache_identity_bound ? "true" : "false",
+        (unsigned long long)t.livingcache_corrupt_rejected,
+        t.kv_snapshot_active ? "true" : "false",
+        t.kv_snapshot_entries,
+        (unsigned long long)t.kv_snapshot_corrupt_rejected);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+int q4_engine_format_v41_kv_diagnostics_line(const q4_engine_t *eng,
+                                             char *out,
+                                             size_t cap) {
+    if (!out || cap == 0u) return -1;
+    q4_engine_v41_kv_telemetry_t t;
+    q4_engine_get_v41_kv_telemetry(eng, &t);
+    int n = snprintf(
+        out, cap,
+        "flashkv=%s idx=%s(%.2fMiB) pd_lru=%s(pi=%.3f) res=%s "
+        "hkv_m1p4=%s hkv_R=%u(tau=%.2f,reuse=%llu,drift=%llu) "
+        "idx_spill=%s(pg=%llu) sivf=%s(%.2fMiB,q=%llu) livingcache=%s(rej=%llu,ks=%s)",
+        t.active ? "active" : "standby(+0B)",
+        t.idx_mode, t.index_dram_mb,
+        t.pd_lru_enabled ? "on" : "off", t.pd_lru_pi,
+        t.residual_mean_enabled ? "on" : "off",
+        t.hkv_select_m1p4 ? "on" : "off",
+        t.hkv_refresh_interval, t.hkv_drift_cos_tau,
+        (unsigned long long)t.hkv_working_set_reuses,
+        (unsigned long long)t.hkv_drift_invalidations,
+        t.idx_spill_enabled ? "on" : "off",
+        (unsigned long long)t.idx_pages_spilled,
+        t.sivf_active ? "on" : "off", t.sivf_dram_mb,
+        (unsigned long long)t.sivf_queries,
+        t.livingcache_identity_bound ? "v41-bound" : "unbound",
+        (unsigned long long)(t.livingcache_corrupt_rejected + t.kv_snapshot_corrupt_rejected),
+        t.kv_snapshot_active ? "on" : "off");
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+int q4_engine_get_cache_identity(const q4_engine_t *eng,
+                                 struct q4_cache_identity *out_id) {
+    if (!eng || !out_id || !eng->flashkv_mu_init) return -1;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    const bool valid = m->cache_identity_valid;
+    if (valid) *out_id = m->cache_identity;
+    pthread_mutex_unlock(&m->flashkv_mu);
+    return valid ? 0 : -1;
+}
+
+int q4_engine_rebind_cache_identity(q4_engine_t *eng,
+                                    const struct q4_cache_identity *new_id) {
+    if (!eng || !new_id || !eng->flashkv_mu_init) return -1;
+    if (!q4_cache_identity_validate(new_id)) return -1;
+
+    char ks_dir[512];
+    uint64_t ks_max = 0ULL;
+    bool had_ks = false;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    eng->cache_identity       = *new_id;
+    eng->cache_identity_valid = true;
+    if (eng->kv_snapshot) {
+        q4_kv_snapshot_close(eng->kv_snapshot);
+        eng->kv_snapshot = NULL;
+        had_ks = (eng->kv_snapshot_dir_buf[0] != '\0');
+        snprintf(ks_dir, sizeof(ks_dir), "%s", eng->kv_snapshot_dir_buf);
+        ks_max = eng->kv_snapshot_max_bytes_eff;
+    }
+    pthread_mutex_unlock(&eng->flashkv_mu);
+
+    if (eng->prefix_cache) {
+        if (q4_prefix_cache_set_identity(eng->prefix_cache, new_id) != 0) {
+            return -1;
+        }
+    }
+    if (had_ks) {
+        q4_kv_snapshot_store_t *nks = q4_kv_snapshot_open_v41(ks_dir, new_id, ks_max);
+        pthread_mutex_lock(&eng->flashkv_mu);
+        eng->kv_snapshot = nks;
+        pthread_mutex_unlock(&eng->flashkv_mu);
+        if (!nks) return -1;
+    }
+    return 0;
+}
+
+struct q4_kv_snapshot_store *q4_engine_kv_snapshot(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return NULL;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_kv_snapshot_store_t *ks = eng->kv_snapshot;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return ks;
+}
+
+int q4_engine_open_kv_snapshot(q4_engine_t *eng,
+                               const char *dir_path,
+                               uint64_t max_disk_bytes) {
+    if (!eng || !dir_path || !dir_path[0] || !eng->flashkv_mu_init) return -1;
+    q4_cache_identity_t id;
+    if (q4_engine_get_cache_identity(eng, &id) != 0) return -1;
+    q4_kv_snapshot_store_t *ks = q4_kv_snapshot_open_v41(dir_path, &id, max_disk_bytes);
+    if (!ks) return -1;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_kv_snapshot_store_t *old_ks = eng->kv_snapshot;
+    eng->kv_snapshot               = ks;
+    snprintf(eng->kv_snapshot_dir_buf, sizeof(eng->kv_snapshot_dir_buf), "%s", dir_path);
+    eng->kv_snapshot_max_bytes_eff = max_disk_bytes;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    if (old_ks) q4_kv_snapshot_close(old_ks);
+    return 0;
 }
 
 uint32_t q4_engine_prefix_coarse_stride(const q4_engine_t *eng) {
@@ -15344,6 +16666,11 @@ static int engine_export_state_impl(q4_engine_t *eng,
         q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         const q4_state_desc_t *st = (eng->href_ext_ctx && eng->href_ext_ctx->state)
                                   ? eng->href_ext_ctx->state : &eng->href_state;
+        const bool href_full_state =
+            (!eng->href_ext_ctx ||
+             (st->gdn_s_vaddr != 0ULL && st->gdn_conv_vaddr != 0ULL &&
+              st->ple_conv_hist_vaddr != 0ULL));
+        if (href_full_state) {
         uint32_t sl  = st->seq_len;
         uint32_t msl = st->mtp_seq_len;
         uint32_t rc  = eng->res_ctx_len ? eng->res_ctx_len : st->max_ctx_len;
@@ -15430,6 +16757,7 @@ static int engine_export_state_impl(q4_engine_t *eng,
         }
         out_state->aux_bytes = aux_b;
         return 0;
+        }
     }
 #endif
 
@@ -15505,6 +16833,11 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         q4_state_desc_t *st = (eng->href_ext_ctx && eng->href_ext_ctx->state)
                             ? eng->href_ext_ctx->state : &eng->href_state;
+        const bool href_full_state =
+            (!eng->href_ext_ctx ||
+             (st->gdn_s_vaddr != 0ULL && st->gdn_conv_vaddr != 0ULL &&
+              st->ple_conv_hist_vaddr != 0ULL));
+        if (href_full_state) {
         uint32_t sl  = state->seq_len;
         uint32_t msl = state->mtp_seq_len;
         uint32_t rc  = eng->res_ctx_len ? eng->res_ctx_len : st->max_ctx_len;
@@ -15625,6 +16958,7 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         memcpy(eng->last_ngram, state->ngram_window, sizeof(eng->last_ngram));
         eng->verify_pending_k = 0u;
         return 0;
+        }
     }
 #endif
 
@@ -15685,14 +17019,21 @@ int q4_engine_export_live_state_file(q4_engine_t *eng,
         return -1;
     }
 
-    uint8_t fp_sha[32];
-    q4_engine_get_model_fp_sha256(eng, fp_sha);
-
     uint64_t file_bytes = 0ULL;
     const uint32_t saved_seq = snap.seq_len;
-    int wrc = q4_state_file_write_atomic_ex(state_path, fp_sha,
+    q4_cache_identity_t id;
+    int wrc = -1;
+    if (q4_engine_get_cache_identity(eng, &id) == 0) {
+        wrc = q4_state_file_write_atomic_v41(state_path, &id,
+                                             eng->hist_tokens, eng->hist_len,
+                                             &snap, &file_bytes);
+    } else {
+        uint8_t fp_sha[32];
+        q4_engine_get_model_fp_sha256(eng, fp_sha);
+        wrc = q4_state_file_write_atomic_ex(state_path, fp_sha,
                                             eng->hist_tokens, eng->hist_len,
                                             &snap, &file_bytes);
+    }
     /* Immediately free whole-state snapshot so 0 B stays pinned in RAM! */
     q4_prefix_state_free(&snap);
     if (wrc != 0) return -1;
@@ -15713,17 +17054,22 @@ int q4_engine_export_live_state_file(q4_engine_t *eng,
 int q4_engine_import_live_state_file(q4_engine_t *eng, const char *state_path) {
     if (!eng || !state_path || !state_path[0]) return -1;
 
-    uint8_t fp_sha[32];
-    q4_engine_get_model_fp_sha256(eng, fp_sha);
-
     q4_prefix_state_t snap;
     memset(&snap, 0, sizeof(snap));
     int32_t *toks = NULL;
     uint32_t n_toks = 0u;
-    int rrc = q4_state_file_read_verified(state_path, fp_sha, &snap, &toks, &n_toks);
+    q4_cache_identity_t id;
+    int rrc = -1;
+    if (q4_engine_get_cache_identity(eng, &id) == 0) {
+        rrc = q4_state_file_read_verified_v41(state_path, &id, &snap, &toks, &n_toks);
+    } else {
+        uint8_t fp_sha[32];
+        q4_engine_get_model_fp_sha256(eng, fp_sha);
+        rrc = q4_state_file_read_verified(state_path, fp_sha, &snap, &toks, &n_toks);
+    }
     if (rrc != 0) {
         fprintf(stderr,
-                "[q4-npu] ERROR: import_live_state_file('%s'): q4_state_file_read_verified failed rc=%d (backend=%s)\n",
+                "[q4-npu] ERROR: import_live_state_file('%s'): LivingCache v4.1 verification failed rc=%d (backend=%s)\n",
                 state_path, rrc, eng->hw.backend);
         free(toks);
         q4_prefix_state_free(&snap);
@@ -17608,6 +18954,17 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
     if (eng->href_active) (void)q4_engine_reset_state(&eng->href_ctx);
 #endif
     if (eng->kv_spill) q4_kv_reset(eng->kv_spill);
+    if (eng->flashkv_mu_init) {
+        pthread_mutex_lock(&eng->flashkv_mu);
+        q4_flashadapter_kv_t *fa   = eng->flashkv;
+        q4_sivf_index_t      *sivf = eng->sivf;
+        if (eng->sivf_acc_cnt && eng->flashkv_n_qsa_layers > 0u) {
+            memset(eng->sivf_acc_cnt, 0, (size_t)eng->flashkv_n_qsa_layers * sizeof(uint32_t));
+        }
+        pthread_mutex_unlock(&eng->flashkv_mu);
+        if (fa)   q4_fa_reset(fa);
+        if (sivf) q4_sivf_reset(sivf);
+    }
     if (eng->d05_pred) q4_d05_predictor_reset(eng->d05_pred);
     if (eng->ecache)   q4_ecache_d05_cancel_all(eng->ecache);
     if (eng->d05_mb) {
@@ -18291,6 +19648,15 @@ static int engine_forward_impl(q4_engine_t *eng,
         }
     }
     const bool want_greedy = (out_greedy_toks != NULL && out_logits == NULL);
+    /* Harmony v4.1 lazy activation: strictly +0 B DRAM while context <= hot KV window,
+     * auto-activating FlashAdapter-KV (+ optional SphericalIVFIndex) once past hot window! */
+    if (eng->cfg.flashkv_auto_lazy) {
+        const uint32_t hot_win = eng->cfg.kv_resident_toks ? eng->cfg.kv_resident_toks : 16384u;
+        if ((uint64_t)start_pos + (uint64_t)n_tok > (uint64_t)hot_win &&
+            !q4_engine_flashkv_is_active(eng)) {
+            (void)q4_engine_flashkv_ensure_active(eng);
+        }
+    }
     if (atomic_load_explicit(&eng->power_mode, memory_order_acquire) == 0u) {
         (void)q4_engine_set_power_mode(eng, 1u);
     } else {
