@@ -1699,19 +1699,21 @@ static void vis_attn_worker(void *arg, uint32_t wid, uint32_t nw) {
  * 5. Portable Scalar/HVX Linear Fallback (ALL 5 dtypes, 32-bit/40-bit VA safe)
  * ========================================================================== */
 typedef struct {
-    const float   *X;
-    const uint8_t *W_raw;        /* Staged DDR strip of rows [0..n_strip-1] */
-    const float   *bias;         /* bias + row0 (or NULL) */
-    float         *Y;            /* Y + row0 */
-    uint32_t       M_rows;
-    uint32_t       n_strip;
-    uint32_t       K;
-    uint32_t       N_out;
-    uint32_t       dtype;
-    uint32_t       rs;
-    int            add_res;
-    float         *row_tmp_base; /* [nw, K_aligned] DDR scratch */
-    uint32_t       row_tmp_stride;
+    const float    *X;
+    const uint16_t *X_f16;        /* Optional FP16 activation matrix [M_rows, X_f16_stride] */
+    uint32_t        X_f16_stride; /* Row stride in uint16_t (>= K) */
+    const uint8_t  *W_raw;        /* Staged DDR strip of rows [0..n_strip-1] */
+    const float    *bias;         /* bias + row0 (or NULL) */
+    float          *Y;            /* Y + row0 */
+    uint32_t        M_rows;
+    uint32_t        n_strip;
+    uint32_t        K;
+    uint32_t        N_out;
+    uint32_t        dtype;
+    uint32_t        rs;
+    int             add_res;
+    float          *row_tmp_base; /* [nw, K_aligned] DDR scratch */
+    uint32_t        row_tmp_stride;
 } vis_lin_ref_job_t;
 
 static void vis_lin_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
@@ -1729,24 +1731,38 @@ static void vis_lin_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
         const float bv = j->bias ? j->bias[r] : 0.0f;
         for (uint32_t m = 0u; m < j->M_rows; m++) {
-            const float *xm = j->X + (size_t)m * K;
             float acc = bv;
-#ifdef __hexagon__
-            if ((K & 31u) == 0u && (((uintptr_t)xm | (uintptr_t)wp) & 127u) == 0u) {
-                acc += q4_hvx_dot_f32_f32_v81(wp, xm, K);
-            } else
-#endif
-            {
+            if (j->X_f16 != NULL) {
+                const uint16_t *xm16 = j->X_f16 + (size_t)m * j->X_f16_stride;
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
                 uint32_t k = 0u;
                 for (; k + 4u <= K; k += 4u) {
-                    s0 += xm[k + 0u] * wp[k + 0u];
-                    s1 += xm[k + 1u] * wp[k + 1u];
-                    s2 += xm[k + 2u] * wp[k + 2u];
-                    s3 += xm[k + 3u] * wp[k + 3u];
+                    s0 += q4_f16_to_f32_bits(xm16[k + 0u]) * wp[k + 0u];
+                    s1 += q4_f16_to_f32_bits(xm16[k + 1u]) * wp[k + 1u];
+                    s2 += q4_f16_to_f32_bits(xm16[k + 2u]) * wp[k + 2u];
+                    s3 += q4_f16_to_f32_bits(xm16[k + 3u]) * wp[k + 3u];
                 }
                 acc += (s0 + s1) + (s2 + s3);
-                for (; k < K; k++) acc += xm[k] * wp[k];
+                for (; k < K; k++) acc += q4_f16_to_f32_bits(xm16[k]) * wp[k];
+            } else if (j->X != NULL) {
+                const float *xm = j->X + (size_t)m * K;
+#ifdef __hexagon__
+                if ((K & 31u) == 0u && (((uintptr_t)xm | (uintptr_t)wp) & 127u) == 0u) {
+                    acc += q4_hvx_dot_f32_f32_v81(wp, xm, K);
+                } else
+#endif
+                {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    uint32_t k = 0u;
+                    for (; k + 4u <= K; k += 4u) {
+                        s0 += xm[k + 0u] * wp[k + 0u];
+                        s1 += xm[k + 1u] * wp[k + 1u];
+                        s2 += xm[k + 2u] * wp[k + 2u];
+                        s3 += xm[k + 3u] * wp[k + 3u];
+                    }
+                    acc += (s0 + s1) + (s2 + s3);
+                    for (; k < K; k++) acc += xm[k] * wp[k];
+                }
             }
             if (j->add_res) j->Y[(size_t)m * j->N_out + r] += acc;
             else            j->Y[(size_t)m * j->N_out + r]  = acc;
@@ -1756,7 +1772,8 @@ static void vis_lin_ref_worker(void *arg, uint32_t wid, uint32_t nw) {
 
 static int vis_linear_strip_ref(q4_dsp_session_t *sess, const q4_vis_src_t *src,
                                 uint64_t w_file_off, uint32_t dtype, uint32_t rs,
-                                const float *X, const float *bias, float *Y,
+                                const float *X, const uint16_t *X_f16, uint32_t X_f16_stride,
+                                const float *bias, float *Y,
                                 uint32_t M_rows, uint32_t row_start, uint32_t row_count,
                                 uint32_t N_out, uint32_t K, int add_res,
                                 uint8_t *w_ddr_buf, size_t w_ddr_cap,
@@ -1776,6 +1793,8 @@ static int vis_linear_strip_ref(q4_dsp_session_t *sess, const q4_vis_src_t *src,
         }
         vis_lin_ref_job_t lj;
         lj.X              = X;
+        lj.X_f16          = X_f16;
+        lj.X_f16_stride   = X_f16_stride;
         lj.W_raw          = w_ptr;
         lj.bias           = bias ? (bias + row_start + r0) : NULL;
         lj.Y              = Y + row_start + r0;
@@ -2000,11 +2019,13 @@ static __attribute__((noinline)) int vis_patch_embed_try_hmx_hf_v81(
 #ifdef __hexagon__
 typedef struct {
     const float    *X;
+    const uint16_t *X_f16;         /* Optional Gate A.3 FP16 activation matrix [M_rows, X_f16_stride] */
+    uint32_t        X_f16_stride;  /* 128B-aligned stride in uint16_t (>= (K_full + 63) & ~63) */
     uint8_t        *act_dst_base;  /* VTCM act_crot or reusable DDR act_ddr_pool */
     uint8_t        *rm_pool_base;  /* per-worker 40 KiB tmp_a_rm in VTCM tail (0 scalar VTCM!) */
     uint32_t        rm_stride;     /* 40,960 B (holds 32 x 576 x 2 = 36,864 B, 128B aligned) */
     float          *sx_ddr;        /* L1D DDR [n_k_chunks, n_m, 32] */
-    float          *pad_ddr;       /* L1D DDR [nw, 1024] zero-pad scratch for FC2 tail */
+    float          *pad_ddr;       /* L1D DDR [nw, 1024] zero-pad / FP16->FP32 L1D scratch */
     uint32_t        m_base;
     uint32_t        m_blk;
     uint32_t        n_m;
@@ -2034,13 +2055,23 @@ static void vis_hmx_act_pack_worker(void *arg, uint32_t wid, uint32_t nw) {
             uint16_t *dst = my_rm + (size_t)r * kc;
             const float *src = NULL;
             if (r < mb) {
-                const float *xr = j->X + (size_t)(m0 + r) * j->K_full + k0;
-                if (kv == kc) {
-                    src = xr;
-                } else {
-                    memcpy(pad, xr, (size_t)kv * sizeof(float));
-                    memset(pad + kv, 0, (size_t)(kc - kv) * sizeof(float));
+                if (j->X_f16 != NULL) {
+                    /* Gate A.3: widen 128B-aligned FP16 row slice directly in L1D (50% DDR read cut!) */
+                    const uint16_t *xr16 = j->X_f16 + (size_t)(m0 + r) * j->X_f16_stride + k0;
+                    q4_hvx_f16_to_f32_v81(xr16, pad, kc);
+                    if (kv < kc) {
+                        memset(pad + kv, 0, (size_t)(kc - kv) * sizeof(float));
+                    }
                     src = pad;
+                } else if (j->X != NULL) {
+                    const float *xr = j->X + (size_t)(m0 + r) * j->K_full + k0;
+                    if (kv == kc) {
+                        src = xr;
+                    } else {
+                        memcpy(pad, xr, (size_t)kv * sizeof(float));
+                        memset(pad + kv, 0, (size_t)(kc - kv) * sizeof(float));
+                        src = pad;
+                    }
                 }
             }
             q4_hmx_quant_act_i8_chunk_v81(src, kc, 1u, dst, &sx_m[r]);
@@ -2086,6 +2117,8 @@ struct __attribute__((aligned(64))) vis_hmx_pipe_s {
     uint8_t          *ddr_work;        /* L1D DDR [nw, 256 KiB] */
     uint32_t          ddr_work_stride;
     float            *Y_mbase;
+    uint16_t         *Y_f16_mbase;     /* Gate A.3: optional 128B-aligned FP16 output [M_blk, Y_f16_stride] */
+    uint32_t          Y_f16_stride;    /* Row stride in uint16_t (mult 64, >= (N_out+63)&~63) */
     const float      *bias_f32;        /* Fused bias (applied on ki==0 if !add_res, final ki if add_res) */
     int               add_res;         /* 0 => overwrite; 1 => accumulate onto Y + bias */
     int               do_gelu_tanh;    /* 1 => fuse gelu_pytorch_tanh on final ki in L1D! */
@@ -2244,9 +2277,27 @@ static void vis_hmx_prep_super_slice(const vis_hmx_pipe_t *p, const uint8_t *raw
     }
 }
 
-/* Drain one 64-col L1D row (yt_64) -> DDR dst_y with optional fused add_res, bias, and gelu_tanh!
- * Uses pure ASM q4_hvx_vec_add_f32_v81 + q4_hvx_gelu_tanh_f32_v81 (0 C qf32 ops!). */
-static inline void vis_hmx_drain_row64(float *yt_64, float *tmp_64, float *dst_y,
+/* Clamp 64 L1D FP32 lanes to finite binary16 range [-65504, +65504] using pure
+ * HVX vcmp.gt.sf + vmux (0 banned IEEE ops, 0 .qf32 PHIs, 0 maxabs reduction). */
+static inline void vis_hvx_clamp_f16_64(float *yt_64) {
+    const HVX_Vector v_hi = Q6_V_vsplat_R((int32_t)0x477FE000u); /* +65504.0f */
+    const HVX_Vector v_lo = Q6_V_vsplat_R((int32_t)0xC77FE000u); /* -65504.0f */
+    HVX_Vector v0 = *((const HVX_Vector *)(yt_64 + 0u));
+    HVX_Vector v1 = *((const HVX_Vector *)(yt_64 + 32u));
+    v0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v0, v_hi), v_hi, v0);
+    v0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v_lo, v0), v_lo, v0);
+    v1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v1, v_hi), v_hi, v1);
+    v1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(v_lo, v1), v_lo, v1);
+    *((HVX_Vector *)(yt_64 + 0u))  = v0;
+    *((HVX_Vector *)(yt_64 + 32u)) = v1;
+}
+
+/* Drain one 64-col L1D row (yt_64) -> DDR dst_y (FP32) or dst_y_f16 (FP16, Gate A.3)
+ * with optional fused add_res, bias, and gelu_tanh!
+ * Uses pure ASM q4_hvx_vec_add_f32_v81 + q4_hvx_gelu_tanh_f32_v81 +
+ * vis_hvx_clamp_f16_64 + 7-packet q4_hvx_f32_to_f16_64_v81 (0 C qf32 ops, 0 NaN/Inf!). */
+static inline void vis_hmx_drain_row64(float *yt_64, float *tmp_64,
+                                       float *dst_y, uint16_t *dst_y_f16,
                                        const float *bias_64_or_null,
                                        uint32_t valid_c, int add_res, int do_gelu_tanh) {
     if (add_res) {
@@ -2271,7 +2322,13 @@ static inline void vis_hmx_drain_row64(float *yt_64, float *tmp_64, float *dst_y
         }
     } else {
         if (do_gelu_tanh) q4_hvx_gelu_tanh_f32_v81(yt_64, 64u);
-        if (valid_c == 64u) {
+        if (dst_y_f16 != NULL) {
+            if (valid_c < 64u) {
+                memset(yt_64 + valid_c, 0, (size_t)(64u - valid_c) * sizeof(float));
+            }
+            vis_hvx_clamp_f16_64(yt_64);
+            q4_hvx_f32_to_f16_64_v81(yt_64, dst_y_f16);
+        } else if (valid_c == 64u) {
             *((vis_hvx_u_t *)(dst_y + 0u))  = *((const HVX_Vector *)(yt_64 + 0u));
             *((vis_hvx_u_t *)(dst_y + 32u)) = *((const HVX_Vector *)(yt_64 + 32u));
         } else {
@@ -2319,6 +2376,13 @@ static void vis_hmx_epi_super_slice(const vis_hmx_pipe_t *p, uint32_t hslot, uin
         float *ym = p->Y_mbase + (size_t)(mi * 32u) * p->N_out + col_base;
         float *ya = ym + (size_t)ra * p->N_out;
         float *yb = (rb < mb) ? (ym + (size_t)rb * p->N_out) : NULL;
+        uint16_t *ya16 = NULL;
+        uint16_t *yb16 = NULL;
+        if (p->Y_f16_mbase != NULL) {
+            uint16_t *ym16 = p->Y_f16_mbase + (size_t)(mi * 32u) * p->Y_f16_stride + col_base;
+            ya16 = ym16 + (size_t)ra * p->Y_f16_stride;
+            yb16 = (rb < mb) ? (ym16 + (size_t)rb * p->Y_f16_stride) : NULL;
+        }
         const uint16_t *oc = (const uint16_t *)(p->out_crot[hslot] + (size_t)sp * out_pair_b + (size_t)mi * 4096u);
         const float    *sc = p->sc_w_eff[sc_slot] + (size_t)sp * 64u;
 
@@ -2343,8 +2407,8 @@ static void vis_hmx_epi_super_slice(const vis_hmx_pipe_t *p, uint32_t hslot, uin
                     q4_hmx_epilogue_rowpair_bias_f32_v81(oc + (size_t)rp * 64u, sc, sxa, sxb,
                                                          bp, yt_a, yb ? yt_b : NULL);
                     const float *b_res = (p->add_res && p->bias_f32) ? (p->bias_f32 + col_base) : NULL;
-                    vis_hmx_drain_row64(yt_a, btmp, ya, b_res, valid_c, p->add_res, p->do_gelu_tanh);
-                    if (yb) vis_hmx_drain_row64(yt_b, btmp, yb, b_res, valid_c, p->add_res, p->do_gelu_tanh);
+                    vis_hmx_drain_row64(yt_a, btmp, ya, ya16, b_res, valid_c, p->add_res, p->do_gelu_tanh);
+                    if (yb) vis_hmx_drain_row64(yt_b, btmp, yb, yb16, b_res, valid_c, p->add_res, p->do_gelu_tanh);
                 } else {
                     q4_hmx_epilogue_rowpair_bias_f32_v81(oc + (size_t)rp * 64u, sc, sxa, sxb,
                                                          bp, aa, ab);
@@ -2353,18 +2417,37 @@ static void vis_hmx_epi_super_slice(const vis_hmx_pipe_t *p, uint32_t hslot, uin
                 q4_hmx_epilogue_rowpair_f32_v81(oc + (size_t)rp * 64u, sc, sxa, sxb,
                                                 ng_word, aa, ab);
                 if (is_last) {
-                    /* Pure 128B HVX vmem VTCM -> L1D copy (0 scalar VTCM!) + fused GELU/residual */
+                    /* Pure 128B HVX vmem VTCM -> L1D copy (0 scalar VTCM!) + fused GELU/residual/f16 */
                     *((HVX_Vector *)(yt_a + 0u))  = *((const HVX_Vector *)(aa + 0u));
                     *((HVX_Vector *)(yt_a + 32u)) = *((const HVX_Vector *)(aa + 32u));
                     const float *b_res = (p->add_res && p->bias_f32) ? (p->bias_f32 + col_base) : NULL;
-                    vis_hmx_drain_row64(yt_a, btmp, ya, b_res, valid_c, p->add_res, p->do_gelu_tanh);
+                    vis_hmx_drain_row64(yt_a, btmp, ya, ya16, b_res, valid_c, p->add_res, p->do_gelu_tanh);
                     if (yb) {
                         *((HVX_Vector *)(yt_b + 0u))  = *((const HVX_Vector *)(ab + 0u));
                         *((HVX_Vector *)(yt_b + 32u)) = *((const HVX_Vector *)(ab + 32u));
-                        vis_hmx_drain_row64(yt_b, btmp, yb, b_res, valid_c, p->add_res, p->do_gelu_tanh);
+                        vis_hmx_drain_row64(yt_b, btmp, yb, yb16, b_res, valid_c, p->add_res, p->do_gelu_tanh);
                     }
                 }
             }
+            continue;
+        }
+
+        /* Single-chunk FP16 direct drain (when out_acc_vtcm == NULL and n_k_chunks == 1) */
+        if (ya16 != NULL && is_first && is_last && !p->add_res) {
+            const float *bp = NULL;
+            if (p->bias_f32) {
+                if (valid_c == 64u) {
+                    bp = p->bias_f32 + col_base;
+                } else {
+                    memcpy(btmp, p->bias_f32 + col_base, (size_t)valid_c * sizeof(float));
+                    memset(btmp + valid_c, 0, (size_t)(64u - valid_c) * sizeof(float));
+                    bp = btmp;
+                }
+            }
+            q4_hmx_epilogue_rowpair_bias_f32_v81(oc + (size_t)rp * 64u, sc, sxa, sxb,
+                                                 bp, yt_a, yb ? yt_b : NULL);
+            vis_hmx_drain_row64(yt_a, btmp, ya, ya16, NULL, valid_c, 0, p->do_gelu_tanh);
+            if (yb) vis_hmx_drain_row64(yt_b, btmp, yb, yb16, NULL, valid_c, 0, p->do_gelu_tanh);
             continue;
         }
 
@@ -2680,23 +2763,34 @@ static int vis_plan_hmx_dyn_vtcm(uint8_t *dyn_base, uint8_t *dyn_end,
     return 0;
 }
 
-/* Mode D HMX Linear wrapper: Y[M_rows, N_out] = [gelu_tanh](X[M_rows, K] @ W^T + bias [+ Y]). */
+/* Mode D HMX Linear wrapper: Y[M_rows, N_out] = [gelu_tanh](X[M_rows, K] @ W^T + bias [+ Y]).
+ * Gate A.3: optional FP16 input (X_f16) and/or fused FP16 output (Y_f16, sets *out_is_f16=1). */
 static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
                                   q4_dma_ctx_t *dma, const q4_vis_src_t *src,
                                   const q4_vis_tensor_desc_t *tw, uint32_t rs,
-                                  const float *X, const float *bias, float *Y,
+                                  const float *X, const uint16_t *X_f16, uint32_t X_f16_stride,
+                                  const float *bias, float *Y,
+                                  uint16_t *Y_f16, uint32_t Y_f16_stride, int *out_is_f16,
                                   uint32_t M_rows, uint32_t N_out, uint32_t K,
                                   int add_res, int do_gelu_tanh, uint32_t step_flags,
                                   uint8_t *ddr_work, uint32_t ddr_work_stride,
                                   float *sx_ddr, float *pad_ddr,
                                   uint8_t **act_ddr_pool_io, size_t *act_ddr_cap_io,
                                   vis_prof_t *prof) {
+    if (out_is_f16) *out_is_f16 = 0;
     if ((step_flags & Q4_STEP_FLAG_REF_C_KERNELS) || !(step_flags & Q4_STEP_FLAG_USE_HMX)) {
         return 1;
     }
     if (!vtcm || !vtcm->vis.ready || !q4_session_hmx_available(sess)) return 1;
     if (M_rows < 16u || N_out == 0u) return 1;
     if (tw->dtype != Q4_VDT_Q8_0 && tw->dtype != Q4_VDT_Q8_ROW) return 1;
+    if (X_f16 != NULL) {
+        const uint32_t k_pad64 = (K + 63u) & ~63u;
+        if ((((uintptr_t)X_f16) & 127u) != 0u || (X_f16_stride & 63u) != 0u ||
+            X_f16_stride < k_pad64) {
+            return 1;
+        }
+    }
 
     const uint32_t base_k_chunk = (K == 1152u) ? 576u : 512u;
     const uint32_t n_k_chunks   = (K + base_k_chunk - 1u) / base_k_chunk;
@@ -2804,6 +2898,13 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
 
     const uint32_t max_m_blk = max_nm * 32u;
     const int use_nop = (step_flags & Q4_STEP_FLAG_NOP_PERTURB) ? 1 : 0;
+    const uint32_t n_out_pad64 = (N_out + 63u) & ~63u;
+    const int use_y_f16 = (Y_f16 != NULL && !add_res &&
+                           (((uintptr_t)Y_f16) & 127u) == 0u &&
+                           (Y_f16_stride & 63u) == 0u &&
+                           Y_f16_stride >= n_out_pad64 &&
+                           (n_k_chunks == 1u || (use_dyn_layout && lay.out_acc_vtcm != NULL)))
+                          ? 1 : 0;
 
     for (uint32_t m_base = 0u; m_base < M_rows; m_base += max_m_blk) {
         const uint32_t m_blk = (m_base + max_m_blk <= M_rows) ? max_m_blk : (M_rows - m_base);
@@ -2850,6 +2951,9 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
             lay.sc2          = (float    *)(vtcm->vis.out_f32 + 710u * 1024u);
             if (rm_total <= (size_t)vtcm->vis.misc_bytes) lay.rm_pool_base = vtcm->vis.misc;
         }
+        if (use_y_f16 && n_k_chunks > 1u && lay.out_acc_vtcm == NULL) {
+            return (m_base == 0u) ? 1 : Q4_ERR_INTERNAL;
+        }
         if (!lay.rm_pool_base) {
             rm_pool_ddr = (uint8_t *)vis_alloc_aligned_uninit(128u, rm_total);
             if (!rm_pool_ddr) return Q4_ERR_INTERNAL;
@@ -2884,6 +2988,8 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         uint64_t t_act0 = vis_now_us();
         vis_hmx_act_pack_job_t apj;
         apj.X            = X;
+        apj.X_f16        = X_f16;
+        apj.X_f16_stride = X_f16_stride;
         apj.act_dst_base = act_dst_base;
         apj.rm_pool_base = lay.rm_pool_base;
         apj.rm_stride    = rm_stride;
@@ -2926,6 +3032,8 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         pipe.ddr_work         = ddr_work;
         pipe.ddr_work_stride  = ddr_work_stride;
         pipe.Y_mbase          = Y + (size_t)m_base * N_out;
+        pipe.Y_f16_mbase      = use_y_f16 ? (Y_f16 + (size_t)m_base * Y_f16_stride) : NULL;
+        pipe.Y_f16_stride     = use_y_f16 ? Y_f16_stride : 0u;
         pipe.bias_f32         = bias;
         pipe.add_res          = add_res;
         pipe.do_gelu_tanh     = do_gelu_tanh;
@@ -2955,13 +3063,16 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
             return pipe.hmx_err;
         }
     }
+    if (out_is_f16) *out_is_f16 = use_y_f16;
     return Q4_OK;
 }
 #endif /* __hexagon__ */
 
 static int vis_linear(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm, q4_dma_ctx_t *dma,
                       const q4_vis_src_t *src, const q4_vis_tensor_desc_t *tw, uint32_t rs,
-                      const float *X, const float *bias, float *Y,
+                      const float *X, const uint16_t *X_f16, uint32_t X_f16_stride,
+                      const float *bias, float *Y,
+                      uint16_t *Y_f16, uint32_t Y_f16_stride, int *out_is_f16,
                       uint32_t M_rows, uint32_t N_out, uint32_t K,
                       int add_res, int do_gelu_tanh, uint32_t step_flags,
                       uint8_t *ddr_work, uint32_t ddr_work_stride,
@@ -2972,9 +3083,12 @@ static int vis_linear(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm, q4_dma_ctx_
                       vis_prof_t *prof) {
     uint64_t t_lin0 = vis_now_us();
     int rc;
+    if (out_is_f16) *out_is_f16 = 0;
 #ifdef __hexagon__
     int hrc = vis_linear_try_hmx_v81(sess, vtcm, dma, src, tw, rs,
-                                     X, bias, Y, M_rows, N_out, K, add_res, do_gelu_tanh,
+                                     X, X_f16, X_f16_stride, bias, Y,
+                                     Y_f16, Y_f16_stride, out_is_f16,
+                                     M_rows, N_out, K, add_res, do_gelu_tanh,
                                      step_flags, ddr_work, ddr_work_stride, sx_ddr, pad_ddr,
                                      act_ddr_pool_io, act_ddr_cap_io, prof);
     if (hrc == Q4_OK) {
@@ -2984,11 +3098,13 @@ static int vis_linear(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm, q4_dma_ctx_
     if (hrc != 1) return hrc; /* Propagate real error (e.g. Q4_ERR_HMX_LOCK / DMA_FAULT) */
 #else
     (void)vtcm; (void)dma; (void)step_flags;
+    (void)Y_f16; (void)Y_f16_stride;
     (void)ddr_work; (void)ddr_work_stride; (void)sx_ddr; (void)pad_ddr;
     (void)act_ddr_pool_io; (void)act_ddr_cap_io;
 #endif
     rc = vis_linear_strip_ref(sess, src, tw->file_offset, tw->dtype, rs,
-                              X, bias, Y, M_rows, 0u, N_out, N_out, K, add_res,
+                              X, X_f16, X_f16_stride, bias, Y,
+                              M_rows, 0u, N_out, N_out, K, add_res,
                               w_ddr_buf, w_ddr_cap, row_tmp_base, row_tmp_stride);
     if (rc == Q4_OK && do_gelu_tanh) {
         const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
@@ -3119,14 +3235,20 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
 
     const uint32_t mlp_blk = (N > 896u) ? 896u : N;
     const uint32_t m_blk   = (M > 512u) ? 512u : M;
+    const uint32_t ffn_stride_h = (FFN + 63u) & ~63u;
+    const uint32_t mh_stride_h  = (MH  + 63u) & ~63u;
     size_t sb_bytes = (size_t)N * 3u * D * sizeof(float);
     {
-        size_t sz_ffn = (size_t)mlp_blk * FFN * sizeof(float);
-        size_t sz_m1  = (size_t)m_blk   * MH  * sizeof(float);
-        size_t sz_pe  = (size_t)D * K_patch   * sizeof(float);
-        if (sz_ffn > sb_bytes) sb_bytes = sz_ffn;
-        if (sz_m1  > sb_bytes) sb_bytes = sz_m1;
-        if (sz_pe  > sb_bytes) sb_bytes = sz_pe;
+        size_t sz_ffn   = (size_t)mlp_blk * FFN          * sizeof(float);
+        size_t sz_ffn_h = (size_t)mlp_blk * ffn_stride_h * sizeof(uint16_t);
+        size_t sz_m1    = (size_t)m_blk   * MH           * sizeof(float);
+        size_t sz_m1_h  = (size_t)m_blk   * mh_stride_h  * sizeof(uint16_t);
+        size_t sz_pe    = (size_t)D * K_patch            * sizeof(float);
+        if (sz_ffn   > sb_bytes) sb_bytes = sz_ffn;
+        if (sz_ffn_h > sb_bytes) sb_bytes = sz_ffn_h;
+        if (sz_m1    > sb_bytes) sb_bytes = sz_m1;
+        if (sz_m1_h  > sb_bytes) sb_bytes = sz_m1_h;
+        if (sz_pe    > sb_bytes) sb_bytes = sz_pe;
     }
 
     float   *x            = (float   *)vis_alloc_aligned_uninit(128u, (size_t)N * D * sizeof(float));
@@ -3263,6 +3385,8 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
         if (!pe_done) {
             vis_lin_ref_job_t pj;
             pj.X              = patches_in;
+            pj.X_f16          = NULL;
+            pj.X_f16_stride   = 0u;
             pj.W_raw          = (const uint8_t *)w_eff;
             pj.bias           = bias_buf;
             pj.Y              = x;
@@ -3479,7 +3603,8 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
 
         rc = vis_load_vec1d(&src, qkvb, 3u * D, raw1d_tmp, raw1d_cap, bias_buf);
         if (rc != Q4_OK) goto cleanup;
-        rc = vis_linear(sess, vtcm, dma, &src, qkvw, rs_qkv, hbuf, bias_buf, qkv,
+        rc = vis_linear(sess, vtcm, dma, &src, qkvw, rs_qkv,
+                        hbuf, NULL, 0u, bias_buf, qkv, NULL, 0u, NULL,
                         N, 3u * D, D, 0, 0, step_flags, ddr_work, ddr_work_stride,
                         sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                         w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
@@ -3532,13 +3657,14 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
         /* 4d. Attn Output Projection + Fused Residual + Bias */
         rc = vis_load_vec1d(&src, prjb, D, raw1d_tmp, raw1d_cap, bias_buf);
         if (rc != Q4_OK) goto cleanup;
-        rc = vis_linear(sess, vtcm, dma, &src, prjw, rs_prj, hbuf, bias_buf, x,
+        rc = vis_linear(sess, vtcm, dma, &src, prjw, rs_prj,
+                        hbuf, NULL, 0u, bias_buf, x, NULL, 0u, NULL,
                         N, D, D, 1, 0, step_flags, ddr_work, ddr_work_stride,
                         sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                         w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
         if (rc != Q4_OK) goto cleanup;
 
-        /* 4e-4f. Norm 2 + Tiled MLP (mlp_blk<=896: FC1+GELU -> FC2+res, 0 extra HMX passes!) */
+        /* 4e-4f. Norm 2 + Tiled MLP (Gate A.3: fused FC1+GELU->f16 -> FC2+res, -50% ffn_buf DDR!) */
         rc = vis_load_vec1d_pair(&src, n2w, n2b, D, raw1d_tmp, raw1d_cap, nw_buf, nb_buf);
         if (rc != Q4_OK) goto cleanup;
         t_lgr0 = vis_now_us();
@@ -3548,10 +3674,12 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
 
         for (uint32_t m0 = 0u; m0 < N; m0 += mlp_blk) {
             const uint32_t mb = (m0 + mlp_blk <= N) ? mlp_blk : (N - m0);
+            int ffn_is_f16 = 0;
             rc = vis_load_vec1d(&src, fc1b, FFN, raw1d_tmp, raw1d_cap, bias_buf);
             if (rc != Q4_OK) goto cleanup;
             rc = vis_linear(sess, vtcm, dma, &src, fc1w, rs_fc1,
-                            hbuf + (size_t)m0 * D, bias_buf, ffn_buf,
+                            hbuf + (size_t)m0 * D, NULL, 0u,
+                            bias_buf, ffn_buf, (uint16_t *)ffn_buf, ffn_stride_h, &ffn_is_f16,
                             mb, FFN, D, 0, 1, step_flags, ddr_work, ddr_work_stride,
                             sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                             w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
@@ -3560,7 +3688,10 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
             rc = vis_load_vec1d(&src, fc2b, D, raw1d_tmp, raw1d_cap, bias_buf);
             if (rc != Q4_OK) goto cleanup;
             rc = vis_linear(sess, vtcm, dma, &src, fc2w, rs_fc2,
-                            ffn_buf, bias_buf, x + (size_t)m0 * D,
+                            ffn_is_f16 ? NULL : ffn_buf,
+                            ffn_is_f16 ? (const uint16_t *)ffn_buf : NULL,
+                            ffn_is_f16 ? ffn_stride_h : 0u,
+                            bias_buf, x + (size_t)m0 * D, NULL, 0u, NULL,
                             mb, D, FFN, 1, 0, step_flags, ddr_work, ddr_work_stride,
                             sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                             w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
@@ -3593,10 +3724,15 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
         const int merger_tanh = (enc_flags & Q4_VIS_ENC_FLAG_GELU_TANH) ? 1 : 0;
         for (uint32_t m0 = 0u; m0 < M; m0 += m_blk) {
             const uint32_t mb = (m0 + m_blk <= M) ? m_blk : (M - m0);
+            int m1_is_f16 = 0;
             rc = vis_load_vec1d(&src, m1b, MH, raw1d_tmp, raw1d_cap, bias_buf);
             if (rc != Q4_OK) goto cleanup;
             rc = vis_linear(sess, vtcm, dma, &src, m1w, rs_m1,
-                            hbuf + (size_t)m0 * MI, bias_buf, m1,
+                            hbuf + (size_t)m0 * MI, NULL, 0u,
+                            bias_buf, m1,
+                            merger_tanh ? (uint16_t *)m1 : NULL,
+                            merger_tanh ? mh_stride_h : 0u,
+                            merger_tanh ? &m1_is_f16 : NULL,
                             mb, MH, MI, 0, merger_tanh, step_flags, ddr_work, ddr_work_stride,
                             sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                             w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
@@ -3612,7 +3748,10 @@ static int q4_vision_vit_run_core(q4_dsp_session_t *sess,
             rc = vis_load_vec1d(&src, m2b, DO, raw1d_tmp, raw1d_cap, bias_buf);
             if (rc != Q4_OK) goto cleanup;
             rc = vis_linear(sess, vtcm, dma, &src, m2w, rs_m2,
-                            m1, bias_buf, emb_out + (size_t)m0 * DO,
+                            m1_is_f16 ? NULL : m1,
+                            m1_is_f16 ? (const uint16_t *)m1 : NULL,
+                            m1_is_f16 ? mh_stride_h : 0u,
+                            bias_buf, emb_out + (size_t)m0 * DO, NULL, 0u, NULL,
                             mb, DO, MH, 0, 0, step_flags, ddr_work, ddr_work_stride,
                             sx_ddr, pad_ddr, &act_ddr_pool, &act_ddr_cap,
                             w_ddr_buf, w_ddr_cap, row_tmp, row_tmp_stride, &prof);
