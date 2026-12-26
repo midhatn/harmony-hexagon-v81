@@ -28,6 +28,13 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define Q4_FA_USE_ARM64_NEON 1
+#else
+#define Q4_FA_USE_ARM64_NEON 0
+#endif
+
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -108,11 +115,73 @@ static inline bool fa_f32_nonfinite(float x) {
     return ((u & 0x7F800000u) == 0x7F800000u);
 }
 
+static inline bool fa_f64_nonfinite(double x) {
+    uint64_t u = 0ULL;
+    memcpy(&u, &x, sizeof(u));
+    return ((u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);
+}
+
 static inline bool fa_buf_has_nonfinite(const float *x, uint32_t n) {
     for (uint32_t i = 0u; i < n; ++i) {
         if (fa_f32_nonfinite(x[i])) return true;
     }
     return false;
+}
+
+static inline bool fa_f64_buf_has_nonfinite(const double *x, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (fa_f64_nonfinite(x[i])) return true;
+    }
+    return false;
+}
+
+static inline bool fa_bitmap_get(const uint8_t *bm, uint32_t idx) {
+    return ((bm[idx >> 3u] >> (idx & 7u)) & 1u) != 0u;
+}
+
+static inline void fa_bitmap_set(uint8_t *bm, uint32_t idx) {
+    bm[idx >> 3u] |= (uint8_t)(1u << (idx & 7u));
+}
+
+#if !Q4_FA_USE_ARM64_NEON
+static inline uint32_t fa_popcnt64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_popcountll(x);
+#else
+    x = x - ((x >> 1u) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2u) & 0x3333333333333333ULL);
+    x = (x + (x >> 4u)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (uint32_t)((x * 0x0101010101010101ULL) >> 56u);
+#endif
+}
+#endif
+
+static inline uint32_t fa_xnor128_popcnt_u64(const uint64_t a[2], const uint64_t b[2]) {
+#if Q4_FA_USE_ARM64_NEON
+    uint8x16_t va    = vld1q_u8((const uint8_t *)a);
+    uint8x16_t vb    = vld1q_u8((const uint8_t *)b);
+    uint8x16_t vxnor = vmvnq_u8(veorq_u8(va, vb));
+    return (uint32_t)vaddlvq_u8(vcntq_u8(vxnor));
+#else
+    return fa_popcnt64(~(a[0] ^ b[0])) + fa_popcnt64(~(a[1] ^ b[1]));
+#endif
+}
+
+static inline uint32_t fa_xnor256_popcnt_u64(const uint64_t a[4], const uint64_t b[4]) {
+#if Q4_FA_USE_ARM64_NEON
+    uint8x16_t va0 = vld1q_u8((const uint8_t *)&a[0]);
+    uint8x16_t vb0 = vld1q_u8((const uint8_t *)&b[0]);
+    uint8x16_t va1 = vld1q_u8((const uint8_t *)&a[2]);
+    uint8x16_t vb1 = vld1q_u8((const uint8_t *)&b[2]);
+    uint8x16_t c0  = vcntq_u8(vmvnq_u8(veorq_u8(va0, vb0)));
+    uint8x16_t c1  = vcntq_u8(vmvnq_u8(veorq_u8(va1, vb1)));
+    return (uint32_t)vaddlvq_u8(vaddq_u8(c0, c1));
+#else
+    return fa_popcnt64(~(a[0] ^ b[0])) +
+           fa_popcnt64(~(a[1] ^ b[1])) +
+           fa_popcnt64(~(a[2] ^ b[2])) +
+           fa_popcnt64(~(a[3] ^ b[3]));
+#endif
 }
 
 uint32_t q4_fa_crc32(const void *data, size_t len) {
@@ -640,10 +709,53 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
                             uint32_t max_visible_tok,
                             float attn_scale,
                             float *out_16x256) {
+    return q4_fa_attend_pages_gqa8_with_residual(q_post_rope_16x256,
+                                                 pages, n_pages,
+                                                 sidecar_k_f16, sidecar_v_f16,
+                                                 sidecar_pos, n_sidecar_toks,
+                                                 NULL, 0u,
+                                                 NULL, 0.0f,
+                                                 max_visible_tok, attn_scale,
+                                                 out_16x256, NULL);
+}
+
+int q4_fa_attend_pages_gqa8_with_residual(const float *q_post_rope_16x256,
+                                          const q4_fa_ufs_page_t *const *pages,
+                                          uint32_t n_pages,
+                                          const uint16_t *sidecar_k_f16,
+                                          const uint16_t *sidecar_v_f16,
+                                          const uint32_t *sidecar_pos,
+                                          uint32_t n_sidecar_toks,
+                                          const q4_fa_res_moment_t *res_regions,
+                                          uint32_t n_res_regions,
+                                          const float *eta_per_head_16_opt,
+                                          float eta_default,
+                                          uint32_t max_visible_tok,
+                                          float attn_scale,
+                                          float *out_16x256,
+                                          float *out_res_mass_16_opt) {
     if (!q_post_rope_16x256 || !out_16x256) return Q4_FA_ERR_INVALID_ARG;
     if (n_pages > 0u && !pages) return Q4_FA_ERR_INVALID_ARG;
     if (n_sidecar_toks > 0u && (!sidecar_k_f16 || !sidecar_v_f16 || !sidecar_pos)) {
         return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (n_res_regions > 0u && !res_regions) return Q4_FA_ERR_INVALID_ARG;
+    if (fa_f32_nonfinite(eta_default) || eta_default < 0.0f || eta_default > 1.0f) {
+        memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (eta_per_head_16_opt) {
+        for (uint32_t h = 0u; h < Q4_FA_Q_HEADS; ++h) {
+            float eh = eta_per_head_16_opt[h];
+            if (fa_f32_nonfinite(eh) || eh < 0.0f || eh > 1.0f) {
+                memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+                return Q4_FA_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (fa_f32_nonfinite(attn_scale)) {
+        memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+        return Q4_FA_ERR_NONFINITE;
     }
     if (fa_buf_has_nonfinite(q_post_rope_16x256, Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM)) {
         memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
@@ -652,6 +764,9 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
     if (attn_scale <= 0.0f) attn_scale = Q4_TQ_DEFAULT_ATTN_SCALE;
 
     memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+    if (out_res_mass_16_opt) {
+        memset(out_res_mass_16_opt, 0, Q4_FA_Q_HEADS * sizeof(float));
+    }
 
     for (uint32_t qh = 0u; qh < Q4_FA_Q_HEADS; ++qh) {
         const uint32_t kh = qh / (Q4_FA_Q_HEADS / Q4_FA_KV_HEADS);
@@ -728,25 +843,33 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
                     return Q4_FA_ERR_NONFINITE;
                 }
                 const float ws[4] = { w * sc0, w * sc0, w * sc1, w * sc1 };
+                uint8_t u128[128];
+                uint8_t w128[128];
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    const uint8_t byte = vh->q[i];
+                    u128[i]       = (uint8_t)(byte & 3u);
+                    u128[i + 64u] = (uint8_t)((byte >> 2u) & 3u);
+                    w128[i]       = (uint8_t)((byte >> 4u) & 3u);
+                    w128[i + 64u] = (uint8_t)((byte >> 6u) & 3u);
+                }
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const uint8_t hb = vh->q[64u + i];
+                    u128[i +  0u] |= (uint8_t)(((hb >> 0u) & 1u) << 2u);
+                    u128[i + 32u] |= (uint8_t)(((hb >> 1u) & 1u) << 2u);
+                    u128[i + 64u] |= (uint8_t)(((hb >> 2u) & 1u) << 2u);
+                    u128[i + 96u] |= (uint8_t)(((hb >> 3u) & 1u) << 2u);
+                    w128[i +  0u] |= (uint8_t)(((hb >> 4u) & 1u) << 2u);
+                    w128[i + 32u] |= (uint8_t)(((hb >> 5u) & 1u) << 2u);
+                    w128[i + 64u] |= (uint8_t)(((hb >> 6u) & 1u) << 2u);
+                    w128[i + 96u] |= (uint8_t)(((hb >> 7u) & 1u) << 2u);
+                }
                 for (uint32_t b = 0u; b < 4u; ++b) {
-                    const uint8_t *lo2 = vh->q + (size_t)b * 16u;
-                    const uint8_t *hi1 = vh->q + 64u + (size_t)b * 8u;
                     const float wsb = ws[b];
+                    if (fabsf(wsb) < Q4_TQ_SUBNORMAL_FLOOR) continue;
                     float *od = o_had + (size_t)b * 64u;
-                    for (uint32_t i = 0u; i < 16u; ++i) {
-                        const uint8_t lb = lo2[i];
-                        const uint8_t hb_lo = hi1[i >> 2u];
-                        const uint8_t hb_hi = hi1[4u + (i >> 2u)];
-                        const uint32_t sh0 = (i & 3u) * 2u;
-                        const uint32_t sh1 = sh0 + 1u;
-                        const uint32_t c00 = (uint32_t)((lb >> 0u) & 3u) | (uint32_t)(((hb_lo >> sh0) & 1u) << 2u);
-                        const uint32_t c01 = (uint32_t)((lb >> 2u) & 3u) | (uint32_t)(((hb_lo >> sh1) & 1u) << 2u);
-                        const uint32_t c10 = (uint32_t)((lb >> 4u) & 3u) | (uint32_t)(((hb_hi >> sh0) & 1u) << 2u);
-                        const uint32_t c11 = (uint32_t)((lb >> 6u) & 3u) | (uint32_t)(((hb_hi >> sh1) & 1u) << 2u);
-                        od[2u * i]          += wsb * c3[c00];
-                        od[2u * i + 1u]     += wsb * c3[c01];
-                        od[32u + 2u * i]    += wsb * c3[c10];
-                        od[32u + 2u * i + 1u] += wsb * c3[c11];
+                    for (uint32_t i = 0u; i < 32u; ++i) {
+                        od[i]       += wsb * c3[u128[b * 32u + i] & 7u];
+                        od[i + 32u] += wsb * c3[w128[b * 32u + i] & 7u];
                     }
                 }
             }
@@ -798,6 +921,105 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
             }
         }
 
+        /* Partition 3 (v4.1 Card 2): Exact-Mean Post-RoPE Residual (Delta_D = 0, eta_g in [0,1]) */
+        const float eta_g = eta_per_head_16_opt ? eta_per_head_16_opt[qh] : eta_default;
+        if (res_regions && n_res_regions > 0u && eta_g > 0.0f) {
+            /* Merge unfolded Partition 1 + Partition 2 in double precision */
+            double m_u = -DBL_MAX;
+            double l_u = 0.0;
+            double o_u[Q4_FA_HEAD_DIM];
+            memset(o_u, 0, sizeof(o_u));
+
+            if (l_tq > 0.0f && l_fp > 0.0f) {
+                m_u = ((double)m_tq > (double)m_fp) ? (double)m_tq : (double)m_fp;
+                const double w_tq = exp((double)m_tq - m_u);
+                const double w_fp = exp((double)m_fp - m_u);
+                l_u = (double)l_tq * w_tq + (double)l_fp * w_fp;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                    o_u[d] = (double)o_tq[d] * w_tq + (double)o_fp[d] * w_fp;
+                }
+            } else if (l_tq > 0.0f) {
+                m_u = (double)m_tq;
+                l_u = (double)l_tq;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) o_u[d] = (double)o_tq[d];
+            } else if (l_fp > 0.0f) {
+                m_u = (double)m_fp;
+                l_u = (double)l_fp;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) o_u[d] = (double)o_fp[d];
+            }
+
+            /* Accumulate exact residual mass |D| * exp(z_bar_gD) * v_bar_D (Delta_D = 0) */
+            double m_r = -DBL_MAX;
+            double l_r = 0.0;
+            double o_r[Q4_FA_HEAD_DIM];
+            memset(o_r, 0, sizeof(o_r));
+
+            for (uint32_t ri = 0u; ri < n_res_regions; ++ri) {
+                const q4_fa_res_moment_t *rm = &res_regions[ri];
+                if (rm->count == 0u) continue;
+                const double inv_cnt = 1.0 / (double)rm->count;
+                const double *sk = rm->sum_k + (size_t)kh * Q4_FA_HEAD_DIM;
+                const double *sv = rm->sum_v + (size_t)kh * Q4_FA_HEAD_DIM;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                    if (fa_f64_nonfinite(sk[d]) || fa_f64_nonfinite(sv[d])) {
+                        memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+                        return Q4_FA_ERR_NONFINITE;
+                    }
+                    dot += (double)q_vec[d] * (sk[d] * inv_cnt);
+                }
+                const double z_bar = dot * (double)attn_scale;
+                const double log_w = log((double)rm->count) + z_bar;
+                if (fa_f64_nonfinite(log_w)) {
+                    memset(out_16x256, 0, (size_t)(Q4_FA_Q_HEADS * Q4_FA_HEAD_DIM) * sizeof(float));
+                    return Q4_FA_ERR_NONFINITE;
+                }
+                if (l_r == 0.0) {
+                    m_r = log_w;
+                    l_r = 1.0;
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                        o_r[d] = sv[d] * inv_cnt;
+                    }
+                } else if (log_w > m_r) {
+                    const double ep = exp(m_r - log_w);
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                        o_r[d] = o_r[d] * ep + (sv[d] * inv_cnt);
+                    }
+                    l_r = l_r * ep + 1.0;
+                    m_r = log_w;
+                } else {
+                    const double w = exp(log_w - m_r);
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                        o_r[d] += w * (sv[d] * inv_cnt);
+                    }
+                    l_r += w;
+                }
+            }
+
+            if (l_u > 0.0 && l_r > 0.0) {
+                const double m_r_eff = m_r + log((double)eta_g);
+                const double m_all   = (m_u > m_r_eff) ? m_u : m_r_eff;
+                const double w_u     = exp(m_u - m_all);
+                const double w_r     = exp(m_r_eff - m_all);
+                const double l_all   = l_u * w_u + l_r * w_r;
+                const double inv     = (l_all > 0.0) ? (1.0 / l_all) : 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                    o_vec[d] = (float)((o_u[d] * w_u + o_r[d] * w_r) * inv);
+                }
+                if (out_res_mass_16_opt) {
+                    out_res_mass_16_opt[qh] = (float)((l_r * w_r) * inv);
+                }
+            } else if (l_r > 0.0) {
+                const double inv = 1.0 / l_r;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) o_vec[d] = (float)(o_r[d] * inv);
+                if (out_res_mass_16_opt) out_res_mass_16_opt[qh] = 1.0f;
+            } else if (l_u > 0.0) {
+                const double inv = 1.0 / l_u;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) o_vec[d] = (float)(o_u[d] * inv);
+            }
+            continue;
+        }
+
         /* Exact Cascade Online-Softmax LSE Merge of Partition 1 (TQ) + Partition 2 (FP16) */
         if (l_tq > 0.0f && l_fp > 0.0f) {
             const float m_g  = (m_tq > m_fp) ? m_tq : m_fp;
@@ -818,6 +1040,767 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
     }
 
     return Q4_FA_OK;
+}
+
+/* =========================================================================
+ * 5B. v4.1 Card 3 Primal-Dual LRU Controller Primitives
+ *     lambda_t = (beta + pi_t) * max(l_bar_t, ell_0)
+ *     pi_{t+1} = [pi_t + eta * (|B_t \ R_t| - kappa)]_+
+ *     R_{t+1}  = LRU_C(R_t U B_t)
+ * ========================================================================= */
+
+typedef struct fa_pd_node_s {
+    uint32_t page_id;
+    uint32_t prev;
+    uint32_t next;
+    uint8_t  in_use;
+} fa_pd_node_t;
+
+struct q4_fa_pd_lru {
+    q4_fa_pd_lru_cfg_t cfg;
+    uint32_t           ht_cap;
+    uint32_t           ht_mask;
+    fa_pd_node_t      *nodes;
+    uint32_t          *ht_keys;
+    uint32_t          *ht_nodes;
+    uint32_t           free_head;
+    uint32_t           lru_head;
+    uint32_t           lru_tail;
+    uint32_t           lru_used;
+    float              pi;
+    float              last_lambda;
+    float              last_l_bar;
+    uint32_t           last_misses;
+    uint32_t           last_hits;
+    uint64_t           steps;
+    uint64_t           total_misses;
+    uint64_t           total_hits;
+};
+
+static inline uint32_t fa_pd_hash_u32(uint32_t x) {
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+static uint32_t fa_pd_ht_find(const q4_fa_pd_lru_t *ctrl, uint32_t page_id) {
+    if (!ctrl || !ctrl->ht_keys || ctrl->ht_cap == 0u || page_id == Q4_FA_INVALID_U32) {
+        return Q4_FA_INVALID_U32;
+    }
+    uint32_t idx = fa_pd_hash_u32(page_id) & ctrl->ht_mask;
+    for (uint32_t step = 0u; step < ctrl->ht_cap; ++step) {
+        uint32_t k = ctrl->ht_keys[idx];
+        if (k == page_id) return ctrl->ht_nodes[idx];
+        if (k == Q4_FA_INVALID_U32) return Q4_FA_INVALID_U32;
+        idx = (idx + 1u) & ctrl->ht_mask;
+    }
+    return Q4_FA_INVALID_U32;
+}
+
+static bool fa_pd_ht_insert(q4_fa_pd_lru_t *ctrl, uint32_t page_id, uint32_t node_idx) {
+    uint32_t idx = fa_pd_hash_u32(page_id) & ctrl->ht_mask;
+    for (uint32_t step = 0u; step < ctrl->ht_cap; ++step) {
+        uint32_t k = ctrl->ht_keys[idx];
+        if (k == Q4_FA_INVALID_U32 || k == page_id) {
+            ctrl->ht_keys[idx]  = page_id;
+            ctrl->ht_nodes[idx] = node_idx;
+            return true;
+        }
+        idx = (idx + 1u) & ctrl->ht_mask;
+    }
+    return false;
+}
+
+static void fa_pd_ht_erase(q4_fa_pd_lru_t *ctrl, uint32_t page_id) {
+    if (page_id == Q4_FA_INVALID_U32) return;
+    uint32_t idx = fa_pd_hash_u32(page_id) & ctrl->ht_mask;
+    uint32_t pos = Q4_FA_INVALID_U32;
+    for (uint32_t step = 0u; step < ctrl->ht_cap; ++step) {
+        uint32_t k = ctrl->ht_keys[idx];
+        if (k == page_id) { pos = idx; break; }
+        if (k == Q4_FA_INVALID_U32) return;
+        idx = (idx + 1u) & ctrl->ht_mask;
+    }
+    if (pos == Q4_FA_INVALID_U32) return;
+
+    uint32_t hole = pos;
+    uint32_t cur  = (hole + 1u) & ctrl->ht_mask;
+    for (;;) {
+        uint32_t ck = ctrl->ht_keys[cur];
+        if (ck == Q4_FA_INVALID_U32) break;
+        uint32_t home      = fa_pd_hash_u32(ck) & ctrl->ht_mask;
+        uint32_t dist_cur  = (cur - home) & ctrl->ht_mask;
+        uint32_t dist_hole = (cur - hole) & ctrl->ht_mask;
+        if (dist_cur >= dist_hole) {
+            ctrl->ht_keys[hole]  = ck;
+            ctrl->ht_nodes[hole] = ctrl->ht_nodes[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & ctrl->ht_mask;
+    }
+    ctrl->ht_keys[hole]  = Q4_FA_INVALID_U32;
+    ctrl->ht_nodes[hole] = Q4_FA_INVALID_U32;
+}
+
+static void fa_pd_list_remove(q4_fa_pd_lru_t *ctrl, uint32_t n) {
+    fa_pd_node_t *nd = &ctrl->nodes[n];
+    if (nd->prev != Q4_FA_INVALID_U32) ctrl->nodes[nd->prev].next = nd->next;
+    else ctrl->lru_head = nd->next;
+    if (nd->next != Q4_FA_INVALID_U32) ctrl->nodes[nd->next].prev = nd->prev;
+    else ctrl->lru_tail = nd->prev;
+    nd->prev = Q4_FA_INVALID_U32;
+    nd->next = Q4_FA_INVALID_U32;
+}
+
+static void fa_pd_list_push_front(q4_fa_pd_lru_t *ctrl, uint32_t n) {
+    fa_pd_node_t *nd = &ctrl->nodes[n];
+    nd->prev = Q4_FA_INVALID_U32;
+    nd->next = ctrl->lru_head;
+    if (ctrl->lru_head != Q4_FA_INVALID_U32) ctrl->nodes[ctrl->lru_head].prev = n;
+    else ctrl->lru_tail = n;
+    ctrl->lru_head = n;
+}
+
+static void fa_pd_lru_touch(q4_fa_pd_lru_t *ctrl, uint32_t page_id) {
+    if (!ctrl || page_id == Q4_FA_INVALID_U32 || ctrl->cfg.lru_capacity_pages == 0u) return;
+    uint32_t n = fa_pd_ht_find(ctrl, page_id);
+    if (n != Q4_FA_INVALID_U32) {
+        if (n != ctrl->lru_head) {
+            fa_pd_list_remove(ctrl, n);
+            fa_pd_list_push_front(ctrl, n);
+        }
+        return;
+    }
+
+    uint32_t slot = Q4_FA_INVALID_U32;
+    if (ctrl->free_head != Q4_FA_INVALID_U32) {
+        slot = ctrl->free_head;
+        ctrl->free_head = ctrl->nodes[slot].next;
+        ctrl->lru_used++;
+    } else if (ctrl->lru_tail != Q4_FA_INVALID_U32) {
+        slot = ctrl->lru_tail;
+        fa_pd_list_remove(ctrl, slot);
+        fa_pd_ht_erase(ctrl, ctrl->nodes[slot].page_id);
+    } else {
+        return;
+    }
+
+    ctrl->nodes[slot].page_id = page_id;
+    ctrl->nodes[slot].in_use  = 1u;
+    if (fa_pd_ht_insert(ctrl, page_id, slot)) {
+        fa_pd_list_push_front(ctrl, slot);
+    } else {
+        ctrl->nodes[slot].page_id = Q4_FA_INVALID_U32;
+        ctrl->nodes[slot].in_use  = 0u;
+        ctrl->nodes[slot].next    = ctrl->free_head;
+        ctrl->free_head           = slot;
+        if (ctrl->lru_used > 0u) ctrl->lru_used--;
+    }
+}
+
+void q4_fa_pd_lru_cfg_default(q4_fa_pd_lru_cfg_t *cfg) {
+    if (!cfg) return;
+    cfg->lru_capacity_pages = Q4_FA_PD_LRU_CAP_DEFAULT;
+    cfg->kappa              = Q4_FA_PD_LRU_KAPPA_DEFAULT;
+    cfg->beta               = Q4_FA_PD_LRU_BETA_DEFAULT;
+    cfg->eta                = Q4_FA_PD_LRU_ETA_DEFAULT;
+    cfg->ell0               = Q4_FA_PD_LRU_ELL0_DEFAULT;
+}
+
+int q4_fa_pd_lru_validate_cfg(const q4_fa_pd_lru_cfg_t *cfg) {
+    if (!cfg) return Q4_FA_ERR_INVALID_ARG;
+    if (cfg->lru_capacity_pages == 0u || cfg->lru_capacity_pages > Q4_FA_PD_LRU_MAX_CAP) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (fa_f32_nonfinite(cfg->kappa) || cfg->kappa < 0.0f ||
+        fa_f32_nonfinite(cfg->beta)  || cfg->beta  < 0.0f ||
+        fa_f32_nonfinite(cfg->eta)   || cfg->eta   < 0.0f ||
+        fa_f32_nonfinite(cfg->ell0)  || cfg->ell0  <= 0.0f) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    return Q4_FA_OK;
+}
+
+q4_fa_pd_lru_t *q4_fa_pd_lru_create(const q4_fa_pd_lru_cfg_t *cfg) {
+    q4_fa_pd_lru_cfg_t local_cfg;
+    if (!cfg) {
+        q4_fa_pd_lru_cfg_default(&local_cfg);
+        cfg = &local_cfg;
+    }
+    if (q4_fa_pd_lru_validate_cfg(cfg) != Q4_FA_OK) return NULL;
+
+    q4_fa_pd_lru_t *ctrl = (q4_fa_pd_lru_t *)calloc(1u, sizeof(*ctrl));
+    if (!ctrl) return NULL;
+    ctrl->cfg    = *cfg;
+    ctrl->ht_cap = fa_next_pow2(cfg->lru_capacity_pages * 2u);
+    if (ctrl->ht_cap < 8u) ctrl->ht_cap = 8u;
+    ctrl->ht_mask = ctrl->ht_cap - 1u;
+
+    size_t nb = 0u, hkb = 0u, hnb = 0u;
+    if (!fa_mul_size((size_t)cfg->lru_capacity_pages, sizeof(fa_pd_node_t), &nb) ||
+        !fa_mul_size((size_t)ctrl->ht_cap, sizeof(uint32_t), &hkb) ||
+        !fa_mul_size((size_t)ctrl->ht_cap, sizeof(uint32_t), &hnb)) {
+        free(ctrl);
+        return NULL;
+    }
+
+    ctrl->nodes    = (fa_pd_node_t *)calloc(cfg->lru_capacity_pages, sizeof(fa_pd_node_t));
+    ctrl->ht_keys  = (uint32_t *)malloc(hkb);
+    ctrl->ht_nodes = (uint32_t *)malloc(hnb);
+    if (!ctrl->nodes || !ctrl->ht_keys || !ctrl->ht_nodes) {
+        q4_fa_pd_lru_destroy(ctrl);
+        return NULL;
+    }
+
+    q4_fa_pd_lru_reset(ctrl);
+    return ctrl;
+}
+
+void q4_fa_pd_lru_destroy(q4_fa_pd_lru_t *ctrl) {
+    if (!ctrl) return;
+    free(ctrl->nodes);
+    free(ctrl->ht_keys);
+    free(ctrl->ht_nodes);
+    free(ctrl);
+}
+
+void q4_fa_pd_lru_reset(q4_fa_pd_lru_t *ctrl) {
+    if (!ctrl) return;
+    for (uint32_t i = 0u; i < ctrl->ht_cap; ++i) {
+        ctrl->ht_keys[i]  = Q4_FA_INVALID_U32;
+        ctrl->ht_nodes[i] = Q4_FA_INVALID_U32;
+    }
+    const uint32_t cap = ctrl->cfg.lru_capacity_pages;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        ctrl->nodes[i].page_id = Q4_FA_INVALID_U32;
+        ctrl->nodes[i].prev    = Q4_FA_INVALID_U32;
+        ctrl->nodes[i].next    = (i + 1u < cap) ? (i + 1u) : Q4_FA_INVALID_U32;
+        ctrl->nodes[i].in_use  = 0u;
+    }
+    ctrl->free_head    = (cap > 0u) ? 0u : Q4_FA_INVALID_U32;
+    ctrl->lru_head     = Q4_FA_INVALID_U32;
+    ctrl->lru_tail     = Q4_FA_INVALID_U32;
+    ctrl->lru_used     = 0u;
+    ctrl->pi           = 0.0f;
+    ctrl->last_lambda  = 0.0f;
+    ctrl->last_l_bar   = 0.0f;
+    ctrl->last_misses  = 0u;
+    ctrl->last_hits    = 0u;
+    ctrl->steps        = 0ULL;
+    ctrl->total_misses = 0ULL;
+    ctrl->total_hits   = 0ULL;
+}
+
+bool q4_fa_pd_lru_contains(const q4_fa_pd_lru_t *ctrl, uint32_t page_id) {
+    return (fa_pd_ht_find(ctrl, page_id) != Q4_FA_INVALID_U32);
+}
+
+void q4_fa_pd_lru_get_state(const q4_fa_pd_lru_t *ctrl, q4_fa_pd_lru_state_t *out_state) {
+    if (!out_state) return;
+    memset(out_state, 0, sizeof(*out_state));
+    if (!ctrl) return;
+    out_state->pi           = ctrl->pi;
+    out_state->last_lambda  = ctrl->last_lambda;
+    out_state->last_l_bar   = ctrl->last_l_bar;
+    out_state->lru_capacity = ctrl->cfg.lru_capacity_pages;
+    out_state->lru_used     = ctrl->lru_used;
+    out_state->last_misses  = ctrl->last_misses;
+    out_state->last_hits    = ctrl->last_hits;
+    out_state->steps        = ctrl->steps;
+    out_state->total_misses = ctrl->total_misses;
+    out_state->total_hits   = ctrl->total_hits;
+}
+
+static inline float fa_raw_page_score_from_r4(const float *r4_scores,
+                                              uint32_t n_r4_blocks,
+                                              uint32_t p) {
+    const uint32_t b0 = p * Q4_FA_IDX_BLKS_PER_PAGE;
+    const uint32_t b1 = b0 + 1u;
+    float sc = -FLT_MAX;
+    if (b0 < n_r4_blocks) {
+        float s0 = r4_scores[b0];
+        if (!fa_f32_nonfinite(s0) && s0 > sc) sc = s0;
+    }
+    if (b1 < n_r4_blocks) {
+        float s1 = r4_scores[b1];
+        if (!fa_f32_nonfinite(s1) && s1 > sc) sc = s1;
+    }
+    return (sc == -FLT_MAX) ? 0.0f : sc;
+}
+
+int q4_fa_select_topk_pages_from_r4_pdlru(const float *r4_scores,
+                                          uint32_t n_r4_blocks,
+                                          uint32_t n_kv_toks,
+                                          uint32_t topk_pages,
+                                          uint32_t overfetch_pct,
+                                          q4_fa_pd_lru_t *ctrl_opt,
+                                          bool commit_update,
+                                          uint32_t *out_page_ids,
+                                          float *out_page_scores_opt,
+                                          uint32_t *out_n_pages,
+                                          uint32_t *out_misses_opt) {
+    if (out_misses_opt) *out_misses_opt = 0u;
+    if (!ctrl_opt) {
+        return q4_fa_select_topk_pages_from_r4(r4_scores, n_r4_blocks, n_kv_toks,
+                                               topk_pages, overfetch_pct,
+                                               out_page_ids, out_page_scores_opt, out_n_pages);
+    }
+    if (!out_page_ids || !out_n_pages) return Q4_FA_ERR_INVALID_ARG;
+    *out_n_pages = 0u;
+    if (topk_pages == 0u || overfetch_pct > Q4_FA_OVERFETCH_MAX_PCT) return Q4_FA_ERR_INVALID_ARG;
+    if (n_kv_toks == 0u) return Q4_FA_OK;
+    if (n_kv_toks > Q4_FA_MAX_CTX_TOKENS) return Q4_FA_ERR_CTX_OVERFLOW;
+    if (n_r4_blocks > 0u && !r4_scores) return Q4_FA_ERR_INVALID_ARG;
+
+    const uint32_t n_pages = ((n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    uint32_t k_base = (topk_pages <= Q4_FA_MAX_PREFETCH_PAGES) ? topk_pages : Q4_FA_MAX_PREFETCH_PAGES;
+    if (k_base > n_pages) k_base = n_pages;
+
+    uint64_t k_want_u64 = (uint64_t)topk_pages +
+                          (((uint64_t)topk_pages * (uint64_t)overfetch_pct) / 100ULL);
+    if (k_want_u64 > Q4_FA_MAX_PREFETCH_PAGES) k_want_u64 = Q4_FA_MAX_PREFETCH_PAGES;
+    uint32_t k_cap = (uint32_t)k_want_u64;
+    if (k_cap > n_pages) k_cap = n_pages;
+
+    /* Pass 1: Compute raw top-k score spread l_bar_t = |s_(1) - s_(k)| on unboosted scores */
+    fa_pscore_t raw_heap[Q4_FA_MAX_PREFETCH_PAGES];
+    uint32_t raw_hsz = 0u;
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        fa_pscore_t cand = { fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p), p };
+        fa_heap_push_or_replace(raw_heap, &raw_hsz, k_base, cand);
+    }
+
+    float l_bar = 0.0f;
+    if (raw_hsz > 1u) {
+        const float s_min = raw_heap[0].score;
+        float s_max = s_min;
+        for (uint32_t i = 1u; i < raw_hsz; ++i) {
+            if (raw_heap[i].score > s_max) s_max = raw_heap[i].score;
+        }
+        l_bar = fabsf(s_max - s_min);
+        if (fa_f32_nonfinite(l_bar)) l_bar = 0.0f;
+    }
+
+    const float scale_l = (l_bar > ctrl_opt->cfg.ell0) ? l_bar : ctrl_opt->cfg.ell0;
+    float lam_t = (ctrl_opt->cfg.beta + ctrl_opt->pi) * scale_l;
+    if (fa_f32_nonfinite(lam_t) || lam_t < 0.0f) lam_t = 0.0f;
+
+    /* Pass 2: Select top-k pages under Primal-Dual bonus score + lambda_t * 1[p in R_t] */
+    fa_pscore_t heap[Q4_FA_MAX_PREFETCH_PAGES];
+    uint32_t hsz = 0u;
+    const uint32_t tail_page = (n_kv_toks - 1u) / Q4_FA_TOKENS_PER_PAGE;
+    const bool has_tail = ((n_kv_toks % Q4_FA_TOKENS_PER_PAGE) != 0u);
+    const bool apply_bonus = (lam_t > 0.0f && ctrl_opt->lru_used > 0u);
+
+    for (uint32_t p = 0u; p < n_pages; ++p) {
+        float sc = fa_raw_page_score_from_r4(r4_scores, n_r4_blocks, p);
+        if (apply_bonus && q4_fa_pd_lru_contains(ctrl_opt, p)) {
+            sc += lam_t;
+        }
+        if (has_tail && p == tail_page) sc += 1.0e9f;
+        fa_pscore_t cand = { sc, p };
+        fa_heap_push_or_replace(heap, &hsz, k_cap, cand);
+    }
+
+    if (hsz > 1u) {
+        qsort(heap, hsz, sizeof(fa_pscore_t), fa_cmp_pscore_desc);
+    }
+
+    uint32_t misses = 0u;
+    uint32_t hits   = 0u;
+    for (uint32_t i = 0u; i < hsz; ++i) {
+        out_page_ids[i] = heap[i].page_id;
+        if (out_page_scores_opt) out_page_scores_opt[i] = heap[i].score;
+        if (q4_fa_pd_lru_contains(ctrl_opt, heap[i].page_id)) hits++;
+        else misses++;
+    }
+    *out_n_pages = hsz;
+    if (out_misses_opt) *out_misses_opt = misses;
+
+    if (commit_update) {
+        /* Skip dual price update on cold-start step 0 when R_0 is empty (Task V41-1 exact) */
+        if (ctrl_opt->steps > 0ULL || ctrl_opt->lru_used > 0u) {
+            float pi_next = ctrl_opt->pi + ctrl_opt->cfg.eta * ((float)misses - ctrl_opt->cfg.kappa);
+            if (fa_f32_nonfinite(pi_next) || pi_next < 0.0f) pi_next = 0.0f;
+            if (pi_next > Q4_FA_PD_LRU_PI_MAX) pi_next = Q4_FA_PD_LRU_PI_MAX;
+            ctrl_opt->pi = pi_next;
+        }
+        /* Touch in reverse rank order so highest-scoring page lands at MRU head */
+        for (uint32_t i = hsz; i > 0u; --i) {
+            fa_pd_lru_touch(ctrl_opt, out_page_ids[i - 1u]);
+        }
+        ctrl_opt->last_lambda  = lam_t;
+        ctrl_opt->last_l_bar   = l_bar;
+        ctrl_opt->last_misses  = misses;
+        ctrl_opt->last_hits    = hits;
+        ctrl_opt->steps++;
+        ctrl_opt->total_misses += (uint64_t)misses;
+        ctrl_opt->total_hits   += (uint64_t)hits;
+    }
+
+    return Q4_FA_OK;
+}
+
+/* =========================================================================
+ * 5C. v4.1 Card 2 Exact-Mean Post-RoPE Residual Monoid Primitives
+ * ========================================================================= */
+
+void q4_fa_res_moment_zero(q4_fa_res_moment_t *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+}
+
+int q4_fa_res_moment_add_token(q4_fa_res_moment_t *m,
+                               const float *k_post_rope_512,
+                               const float *v_512) {
+    if (!m || !k_post_rope_512 || !v_512) return Q4_FA_ERR_INVALID_ARG;
+    if (m->count == UINT32_MAX) return Q4_FA_ERR_OVERFLOW;
+    const uint32_t n = Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM;
+    if (fa_buf_has_nonfinite(k_post_rope_512, n) || fa_buf_has_nonfinite(v_512, n)) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        double sk = m->sum_k[i] + (double)k_post_rope_512[i];
+        double sv = m->sum_v[i] + (double)v_512[i];
+        if (fa_f64_nonfinite(sk) || fa_f64_nonfinite(sv)) return Q4_FA_ERR_NONFINITE;
+        m->sum_k[i] = sk;
+        m->sum_v[i] = sv;
+    }
+    m->count++;
+    m->reserved = 0u;
+    return Q4_FA_OK;
+}
+
+int q4_fa_res_moment_from_page4k(const q4_fa_ufs_page_t *page,
+                                 uint32_t max_visible_tok,
+                                 q4_fa_res_moment_t *out_m) {
+    if (!page || !out_m) return Q4_FA_ERR_INVALID_ARG;
+    memset(out_m, 0, sizeof(*out_m));
+    if (page->hdr.valid_tokens > Q4_FA_TOKENS_PER_PAGE) return Q4_FA_ERR_INVALID_ARG;
+
+    const uint64_t base_pos = (uint64_t)page->hdr.page_id * (uint64_t)Q4_FA_TOKENS_PER_PAGE;
+    const uint32_t nv = page->hdr.valid_tokens;
+    float k256[Q4_FA_HEAD_DIM];
+    float v256[Q4_FA_HEAD_DIM];
+
+    for (uint32_t t = 0u; t < nv; ++t) {
+        if (base_pos + (uint64_t)t >= (uint64_t)max_visible_tok) continue;
+        for (uint32_t kh = 0u; kh < Q4_FA_KV_HEADS; ++kh) {
+            if (q4_tq_dequant_k4_head(&page->tokens[t].k[kh], k256) != Q4_TQ_OK ||
+                q4_tq_dequant_v3_head(&page->tokens[t].v[kh], v256) != Q4_TQ_OK) {
+                memset(out_m, 0, sizeof(*out_m));
+                return Q4_FA_ERR_NONFINITE;
+            }
+            double *sk = out_m->sum_k + (size_t)kh * Q4_FA_HEAD_DIM;
+            double *sv = out_m->sum_v + (size_t)kh * Q4_FA_HEAD_DIM;
+            for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                sk[d] += (double)k256[d];
+                sv[d] += (double)v256[d];
+            }
+        }
+        out_m->count++;
+    }
+    return Q4_FA_OK;
+}
+
+int q4_fa_res_moment_merge(q4_fa_res_moment_t *dst,
+                           const q4_fa_res_moment_t *a,
+                           const q4_fa_res_moment_t *b) {
+    if (!dst || !a || !b) return Q4_FA_ERR_INVALID_ARG;
+    if (a->count > UINT32_MAX - b->count) return Q4_FA_ERR_OVERFLOW;
+    const uint32_t n = Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM;
+    if (fa_f64_buf_has_nonfinite(a->sum_k, n) || fa_f64_buf_has_nonfinite(a->sum_v, n) ||
+        fa_f64_buf_has_nonfinite(b->sum_k, n) || fa_f64_buf_has_nonfinite(b->sum_v, n)) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+    const uint32_t sum_cnt = a->count + b->count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        double sk = a->sum_k[i] + b->sum_k[i];
+        double sv = a->sum_v[i] + b->sum_v[i];
+        if (fa_f64_nonfinite(sk) || fa_f64_nonfinite(sv)) return Q4_FA_ERR_NONFINITE;
+        dst->sum_k[i] = sk;
+        dst->sum_v[i] = sv;
+    }
+    dst->count    = sum_cnt;
+    dst->reserved = 0u;
+    return Q4_FA_OK;
+}
+
+int q4_fa_res_moment_subtract(q4_fa_res_moment_t *dst,
+                              const q4_fa_res_moment_t *parent,
+                              const q4_fa_res_moment_t *unfolded) {
+    if (!dst || !parent || !unfolded) return Q4_FA_ERR_INVALID_ARG;
+    if (unfolded->count > parent->count) return Q4_FA_ERR_INVALID_ARG;
+    const uint32_t n = Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM;
+    if (fa_f64_buf_has_nonfinite(parent->sum_k, n) || fa_f64_buf_has_nonfinite(parent->sum_v, n) ||
+        fa_f64_buf_has_nonfinite(unfolded->sum_k, n) || fa_f64_buf_has_nonfinite(unfolded->sum_v, n)) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+    const uint32_t rem = parent->count - unfolded->count;
+    if (rem == 0u) {
+        memset(dst, 0, sizeof(*dst));
+        return Q4_FA_OK;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        double sk = parent->sum_k[i] - unfolded->sum_k[i];
+        double sv = parent->sum_v[i] - unfolded->sum_v[i];
+        if (fa_f64_nonfinite(sk) || fa_f64_nonfinite(sv)) return Q4_FA_ERR_NONFINITE;
+        dst->sum_k[i] = sk;
+        dst->sum_v[i] = sv;
+    }
+    dst->count    = rem;
+    dst->reserved = 0u;
+    return Q4_FA_OK;
+}
+
+int q4_fa_res_extract_partition(const q4_fa_res_moment_t *leaf_moments,
+                                uint32_t n_leaf_pages,
+                                uint32_t group_pages,
+                                const uint32_t *unfolded_page_ids,
+                                uint32_t n_unfolded,
+                                q4_fa_res_moment_t *out_regions,
+                                uint32_t out_regions_cap,
+                                uint32_t *out_n_regions) {
+    if (!out_n_regions) return Q4_FA_ERR_INVALID_ARG;
+    *out_n_regions = 0u;
+    if (group_pages == 0u || group_pages > Q4_FA_RES_MAX_GROUP_PAGES ||
+        (group_pages & (group_pages - 1u)) != 0u) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (n_leaf_pages == 0u) return Q4_FA_OK;
+    if (!leaf_moments || !out_regions) return Q4_FA_ERR_INVALID_ARG;
+    if (n_unfolded > 0u && !unfolded_page_ids) return Q4_FA_ERR_INVALID_ARG;
+
+    const size_t bm_bytes = ((size_t)n_leaf_pages + 7u) >> 3u;
+    uint8_t *unf_bm = (uint8_t *)calloc(bm_bytes, 1u);
+    if (!unf_bm) return Q4_FA_ERR_OOM;
+
+    for (uint32_t i = 0u; i < n_unfolded; ++i) {
+        uint32_t pid = unfolded_page_ids[i];
+        if (pid < n_leaf_pages) fa_bitmap_set(unf_bm, pid);
+    }
+
+    q4_fa_res_moment_t *parent_m = (q4_fa_res_moment_t *)malloc(sizeof(q4_fa_res_moment_t));
+    q4_fa_res_moment_t *unf_m    = (q4_fa_res_moment_t *)malloc(sizeof(q4_fa_res_moment_t));
+    if (!parent_m || !unf_m) {
+        free(parent_m);
+        free(unf_m);
+        free(unf_bm);
+        return Q4_FA_ERR_OOM;
+    }
+
+    uint32_t emitted = 0u;
+    int rc = Q4_FA_OK;
+    for (uint32_t base = 0u; base < n_leaf_pages; base += group_pages) {
+        const uint32_t end = (n_leaf_pages - base < group_pages) ? n_leaf_pages : (base + group_pages);
+        q4_fa_res_moment_zero(parent_m);
+        q4_fa_res_moment_zero(unf_m);
+        for (uint32_t p = base; p < end; ++p) {
+            if (leaf_moments[p].count == 0u) continue;
+            rc = q4_fa_res_moment_merge(parent_m, parent_m, &leaf_moments[p]);
+            if (rc != Q4_FA_OK) break;
+            if (fa_bitmap_get(unf_bm, p)) {
+                rc = q4_fa_res_moment_merge(unf_m, unf_m, &leaf_moments[p]);
+                if (rc != Q4_FA_OK) break;
+            }
+        }
+        if (rc != Q4_FA_OK) break;
+        if (parent_m->count == 0u) continue;
+
+        /* Exact monoid-inverse subtraction mu(A \ U) = mu(A) - mu(U) */
+        rc = q4_fa_res_moment_subtract(parent_m, parent_m, unf_m);
+        if (rc != Q4_FA_OK) break;
+        if (parent_m->count == 0u) continue;
+        if (emitted >= out_regions_cap) {
+            rc = Q4_FA_ERR_OVERFLOW;
+            break;
+        }
+        out_regions[emitted++] = *parent_m;
+    }
+
+    free(parent_m);
+    free(unf_m);
+    free(unf_bm);
+    if (rc == Q4_FA_OK) *out_n_regions = emitted;
+    return rc;
+}
+
+/* =========================================================================
+ * 5D. v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index Primitives
+ * ========================================================================= */
+
+/* Deterministic non-periodic Rademacher sign words for U = (I x H_64) diag(s). */
+static const uint64_t k_fa_rademacher_256[4] = {
+    0x9E3779B97F4A7C15ULL,
+    0xBF58476D1CE4E5B9ULL,
+    0x94D049BB133111EBULL,
+    0xD6E8FEB86659FD93ULL
+};
+
+static inline float fa_rademacher_sign(uint32_t idx) {
+    return (((k_fa_rademacher_256[idx >> 6u] >> (idx & 63u)) & 1ULL) != 0ULL) ? 1.0f : -1.0f;
+}
+
+int q4_fa_xnor128_quant(const float x_128[Q4_FA_IDX_DIM],
+                        q4_fa_xnor128_blk_t *out_sig) {
+    if (!x_128 || !out_sig) return Q4_FA_ERR_INVALID_ARG;
+    memset(out_sig, 0, sizeof(*out_sig));
+    if (fa_buf_has_nonfinite(x_128, Q4_FA_IDX_DIM)) return Q4_FA_ERR_NONFINITE;
+
+    float sx[Q4_FA_IDX_DIM];
+    float u[Q4_FA_IDX_DIM];
+    for (uint32_t i = 0u; i < Q4_FA_IDX_DIM; ++i) {
+        sx[i] = x_128[i] * fa_rademacher_sign(i);
+    }
+    if (q4_tq_fwht64_f32(u, sx, Q4_TQ_IDX_BLOCKS_PER_VEC) != Q4_TQ_OK) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+
+    uint64_t w0 = 0ULL;
+    uint64_t w1 = 0ULL;
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (u[i] >= 0.0f) w0 |= (1ULL << i);
+        if (u[64u + i] >= 0.0f) w1 |= (1ULL << i);
+    }
+    out_sig->bits[0] = w0;
+    out_sig->bits[1] = w1;
+    return Q4_FA_OK;
+}
+
+int q4_fa_xnor256_quant(const float x_256[Q4_FA_HEAD_DIM],
+                        const uint8_t *ir_mask_256_opt,
+                        q4_fa_xnor256_head_t *out_sig) {
+    if (!x_256 || !out_sig) return Q4_FA_ERR_INVALID_ARG;
+    memset(out_sig, 0, sizeof(*out_sig));
+    if (fa_buf_has_nonfinite(x_256, Q4_FA_HEAD_DIM)) return Q4_FA_ERR_NONFINITE;
+
+    float sx[Q4_FA_HEAD_DIM];
+    float u[Q4_FA_HEAD_DIM];
+    for (uint32_t i = 0u; i < Q4_FA_HEAD_DIM; ++i) {
+        if (ir_mask_256_opt && ir_mask_256_opt[i] == 0u) {
+            sx[i] = 0.0f;
+        } else {
+            sx[i] = x_256[i] * fa_rademacher_sign(i);
+        }
+    }
+    if (q4_tq_fwht64_f32(u, sx, Q4_TQ_BLOCKS_PER_HEAD) != Q4_TQ_OK) {
+        return Q4_FA_ERR_NONFINITE;
+    }
+
+    for (uint32_t w = 0u; w < 4u; ++w) {
+        uint64_t acc = 0ULL;
+        const float *uw = u + (size_t)w * 64u;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            if (uw[i] >= 0.0f) acc |= (1ULL << i);
+        }
+        out_sig->bits[w] = acc;
+    }
+    return Q4_FA_OK;
+}
+
+int32_t q4_fa_xnor128_hamming_dot(const q4_fa_xnor128_blk_t *a,
+                                  const q4_fa_xnor128_blk_t *b) {
+    if (!a || !b) return 0;
+    const uint32_t matches = fa_xnor128_popcnt_u64(a->bits, b->bits);
+    return (int32_t)(2u * matches) - (int32_t)Q4_FA_IDX_DIM;
+}
+
+int32_t q4_fa_xnor256_hamming_dot(const q4_fa_xnor256_head_t *a,
+                                  const q4_fa_xnor256_head_t *b) {
+    if (!a || !b) return 0;
+    const uint32_t matches = fa_xnor256_popcnt_u64(a->bits, b->bits);
+    return (int32_t)(2u * matches) - (int32_t)Q4_FA_HEAD_DIM;
+}
+
+int q4_fa_score_xnor128_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                               const q4_fa_xnor128_blk_t *blocks,
+                               uint32_t n_r4_blocks,
+                               float *out_r4_scores) {
+    if (n_r4_blocks == 0u) return Q4_FA_OK;
+    if (!q_ix_512 || !blocks || !out_r4_scores) return Q4_FA_ERR_INVALID_ARG;
+
+    q4_fa_xnor128_blk_t q_sigs[Q4_FA_IDX_HEADS];
+    for (uint32_t h = 0u; h < Q4_FA_IDX_HEADS; ++h) {
+        int rc = q4_fa_xnor128_quant(q_ix_512 + (size_t)h * Q4_FA_IDX_DIM, &q_sigs[h]);
+        if (rc != Q4_FA_OK) {
+            memset(out_r4_scores, 0, (size_t)n_r4_blocks * sizeof(float));
+            return rc;
+        }
+    }
+
+    const float inv_d = 1.0f / (float)Q4_FA_IDX_DIM;
+    for (uint32_t b = 0u; b < n_r4_blocks; ++b) {
+        int32_t sum_pos = 0;
+        for (uint32_t h = 0u; h < Q4_FA_IDX_HEADS; ++h) {
+            int32_t d = q4_fa_xnor128_hamming_dot(&q_sigs[h], &blocks[b]);
+            if (d > 0) sum_pos += d;
+        }
+        out_r4_scores[b] = (float)sum_pos * inv_d;
+    }
+    return Q4_FA_OK;
+}
+
+int q4_fa_score_xnor256_gqa8_pages(const float *q_pre_ir_16x256,
+                                   const uint8_t *ir_mask_256_opt,
+                                   const q4_fa_xnor256_head_t *page_sigs_nx2,
+                                   uint32_t n_pages,
+                                   float *out_scores_2xn) {
+    if (n_pages == 0u) return Q4_FA_OK;
+    if (!q_pre_ir_16x256 || !page_sigs_nx2 || !out_scores_2xn) return Q4_FA_ERR_INVALID_ARG;
+
+    q4_fa_xnor256_head_t q_sigs[Q4_FA_Q_HEADS];
+    for (uint32_t qh = 0u; qh < Q4_FA_Q_HEADS; ++qh) {
+        int rc = q4_fa_xnor256_quant(q_pre_ir_16x256 + (size_t)qh * Q4_FA_HEAD_DIM,
+                                     ir_mask_256_opt,
+                                     &q_sigs[qh]);
+        if (rc != Q4_FA_OK) {
+            memset(out_scores_2xn, 0, (size_t)(Q4_FA_KV_HEADS * n_pages) * sizeof(float));
+            return rc;
+        }
+    }
+
+    const uint32_t gqa_g = Q4_FA_Q_HEADS / Q4_FA_KV_HEADS;
+    const float inv_d = 1.0f / (float)Q4_FA_HEAD_DIM;
+    for (uint32_t kh = 0u; kh < Q4_FA_KV_HEADS; ++kh) {
+        const uint32_t q_base = kh * gqa_g;
+        float *out_kh = out_scores_2xn + (size_t)kh * n_pages;
+        for (uint32_t p = 0u; p < n_pages; ++p) {
+            const q4_fa_xnor256_head_t *ps = &page_sigs_nx2[(size_t)p * Q4_FA_KV_HEADS + kh];
+            int32_t best = -(int32_t)Q4_FA_HEAD_DIM;
+            for (uint32_t g = 0u; g < gqa_g; ++g) {
+                int32_t d = q4_fa_xnor256_hamming_dot(&q_sigs[q_base + g], ps);
+                if (d > best) best = d;
+            }
+            out_kh[p] = (float)best * inv_d;
+        }
+    }
+    return Q4_FA_OK;
+}
+
+uint64_t q4_fa_xnor_index_dram_bytes(uint32_t n_qsa_layers,
+                                     uint32_t context_len_toks,
+                                     uint32_t kv_heads,
+                                     uint32_t block_tokens,
+                                     uint32_t sig_dim) {
+    if (n_qsa_layers == 0u || n_qsa_layers > Q4_FA_MAX_QSA_LAYERS ||
+        context_len_toks == 0u || context_len_toks > Q4_FA_MAX_CTX_TOKENS ||
+        kv_heads == 0u || kv_heads > Q4_FA_Q_HEADS ||
+        block_tokens == 0u || sig_dim == 0u || (sig_dim % 8u) != 0u) {
+        return 0ULL;
+    }
+    const uint64_t n_blocks = ((uint64_t)context_len_toks + (uint64_t)block_tokens - 1ULL)
+                            / (uint64_t)block_tokens;
+    const uint64_t bytes_per_sig = (uint64_t)(sig_dim / 8u);
+    uint64_t t0 = 0ULL, t1 = 0ULL, total = 0ULL;
+    if (!fa_mul_u64((uint64_t)n_qsa_layers, (uint64_t)kv_heads, &t0) ||
+        !fa_mul_u64(t0, n_blocks, &t1) ||
+        !fa_mul_u64(t1, bytes_per_sig, &total)) {
+        return 0ULL;
+    }
+    return total;
 }
 
 /* =========================================================================
@@ -855,11 +1838,21 @@ typedef struct fa_layer_state_s {
     uint32_t              pages_cap;        /* max_ctx / 8 */
     uint64_t             *page_disk_off;    /* [pages_cap] UINT64_MAX = not spilled yet */
 
-    /* Resident TQ-4b QSA Indexer (68 B per R=4 block -> 21.25 MiB @ 128K across 10L) */
+    /* Resident QSA Indexer: TQ-4b (68 B/blk) OR v4.1 1-bit XNOR (16 B/blk) */
     uint32_t              idx_cap_blocks;
-    q4_tq_idx_tq4b_blk_t *idx_tq4b;         /* [idx_cap_blocks] */
+    q4_tq_idx_tq4b_blk_t *idx_tq4b;         /* [idx_cap_blocks] when idx_mode == TQ4B */
+    q4_fa_xnor128_blk_t  *idx_xnor128;      /* [idx_cap_blocks] when idx_mode == XNOR1B */
     float                 idx_tail_acc[Q4_FA_IDX_DIM];
     uint32_t              idx_tail_cnt;
+
+    /* v4.1 Card 3 Primal-Dual LRU Controller (allocated only when enable_pd_lru) */
+    q4_fa_pd_lru_t       *pd_lru;
+
+    /* v4.1 Card 2 Exact-Mean Post-RoPE Residual Moments (allocated only when enable_residual_mean) */
+    q4_fa_res_moment_t   *res_moments;         /* [res_n_groups] */
+    uint8_t              *res_page_in_moments; /* [(pages_cap + 7) / 8] committed page bitmap */
+    uint32_t              res_group_pages;
+    uint32_t              res_n_groups;
 
     /* Staging buffer for current partially-filled 8-tok page (0..7 tokens) */
     uint32_t              open_page_id;
@@ -919,6 +1912,10 @@ struct q4_flashadapter_kv {
 
     /* Reusable 4 KiB-aligned bounce buffer for sync pwrite / sync cold-miss pread */
     q4_fa_ufs_page_t  *sync_io_buf;
+
+    /* Reusable residual moment scratch (allocated only when enable_residual_mean) */
+    q4_fa_res_moment_t *res_scratch_a;
+    q4_fa_res_moment_t *res_scratch_b;
 
     /* Async Prefetch Worker Pool (TSan-clean bounded ring + condvar) */
     bool               pool_started;
@@ -1300,6 +2297,16 @@ void q4_fa_config_default(q4_fa_config_t *cfg) {
     cfg->unlink_on_open       = true;
     cfg->io_backend           = Q4_FA_IO_AUTO;
     cfg->spill_path           = NULL;
+    cfg->enable_pd_lru        = false;
+    cfg->pd_lru_capacity_pages = Q4_FA_PD_LRU_CAP_DEFAULT;
+    cfg->pd_lru_kappa         = Q4_FA_PD_LRU_KAPPA_DEFAULT;
+    cfg->pd_lru_beta          = Q4_FA_PD_LRU_BETA_DEFAULT;
+    cfg->pd_lru_eta           = Q4_FA_PD_LRU_ETA_DEFAULT;
+    cfg->pd_lru_ell0          = Q4_FA_PD_LRU_ELL0_DEFAULT;
+    cfg->enable_residual_mean = false;
+    cfg->residual_group_pages = 1u;
+    cfg->residual_eta         = 1.0f;
+    cfg->idx_mode             = Q4_FA_IDX_MODE_TQ4B;
 }
 
 int q4_fa_validate_config(const q4_fa_config_t *cfg) {
@@ -1321,6 +2328,29 @@ int q4_fa_validate_config(const q4_fa_config_t *cfg) {
     if (cfg->n_io_workers > Q4_FA_MAX_WORKERS) return Q4_FA_ERR_INVALID_ARG;
     if (cfg->sink_tokens > 1024u || cfg->recent_tokens > 4096u) return Q4_FA_ERR_INVALID_ARG;
     if (cfg->io_backend > Q4_FA_IO_PREAD_SYNC) return Q4_FA_ERR_INVALID_ARG;
+    if (cfg->idx_mode > Q4_FA_IDX_MODE_XNOR1B) return Q4_FA_ERR_INVALID_ARG;
+    if (cfg->enable_pd_lru) {
+        q4_fa_pd_lru_cfg_t pdc;
+        pdc.lru_capacity_pages = (cfg->pd_lru_capacity_pages > 0u)
+                               ? cfg->pd_lru_capacity_pages : Q4_FA_PD_LRU_CAP_DEFAULT;
+        pdc.kappa = cfg->pd_lru_kappa;
+        pdc.beta  = cfg->pd_lru_beta;
+        pdc.eta   = cfg->pd_lru_eta;
+        pdc.ell0  = cfg->pd_lru_ell0;
+        if (q4_fa_pd_lru_validate_cfg(&pdc) != Q4_FA_OK) return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (cfg->enable_residual_mean) {
+        if (fa_f32_nonfinite(cfg->residual_eta) ||
+            cfg->residual_eta < 0.0f || cfg->residual_eta > 1.0f) {
+            return Q4_FA_ERR_INVALID_ARG;
+        }
+        if (cfg->residual_group_pages > 0u) {
+            uint32_t g = cfg->residual_group_pages;
+            if (g > Q4_FA_RES_MAX_GROUP_PAGES || (g & (g - 1u)) != 0u) {
+                return Q4_FA_ERR_INVALID_ARG;
+            }
+        }
+    }
     return Q4_FA_OK;
 }
 
@@ -1328,6 +2358,10 @@ static void fa_layer_free(fa_layer_state_t *ls) {
     if (!ls) return;
     free(ls->page_disk_off);
     free(ls->idx_tq4b);
+    free(ls->idx_xnor128);
+    q4_fa_pd_lru_destroy(ls->pd_lru);
+    free(ls->res_moments);
+    free(ls->res_page_in_moments);
     free(ls->sidecar_k_f16);
     free(ls->sidecar_v_f16);
     free(ls->sidecar_pos);
@@ -1436,6 +2470,16 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     const uint32_t pages_cap   = (cfg->max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) / Q4_FA_TOKENS_PER_PAGE;
     const uint32_t idx_cap     = (cfg->max_ctx_toks + Q4_FA_IDX_R_BLOCK - 1u) / Q4_FA_IDX_R_BLOCK;
     const uint32_t sidecar_cap = cfg->sink_tokens + cfg->recent_tokens;
+    const uint32_t res_grp_pgs = (cfg->residual_group_pages > 0u) ? cfg->residual_group_pages : 1u;
+
+    if (cfg->enable_residual_mean) {
+        fa->res_scratch_a = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+        fa->res_scratch_b = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
+        if (!fa->res_scratch_a || !fa->res_scratch_b) {
+            q4_fa_destroy(fa);
+            return NULL;
+        }
+    }
 
     for (uint32_t l = 0u; l < cfg->n_qsa_layers; ++l) {
         fa_layer_state_t *ls = &fa->layers[l];
@@ -1444,18 +2488,73 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
         ls->sidecar_cap    = sidecar_cap;
         ls->open_page_id   = Q4_FA_INVALID_U32;
 
-        size_t off_b = 0u, idx_b = 0u;
-        if (!fa_mul_size((size_t)pages_cap, sizeof(uint64_t), &off_b) ||
-            !fa_mul_size((size_t)idx_cap, sizeof(q4_tq_idx_tq4b_blk_t), &idx_b)) {
+        size_t off_b = 0u;
+        if (!fa_mul_size((size_t)pages_cap, sizeof(uint64_t), &off_b)) {
             q4_fa_destroy(fa);
             return NULL;
         }
         ls->page_disk_off = (uint64_t *)malloc(off_b);
-        ls->idx_tq4b      = (q4_tq_idx_tq4b_blk_t *)calloc(idx_cap, sizeof(q4_tq_idx_tq4b_blk_t));
-        if (!ls->page_disk_off || !ls->idx_tq4b) {
+        if (!ls->page_disk_off) {
             q4_fa_destroy(fa);
             return NULL;
         }
+        if (cfg->idx_mode == Q4_FA_IDX_MODE_XNOR1B) {
+            size_t xnor_b = 0u;
+            if (!fa_mul_size((size_t)idx_cap, sizeof(q4_fa_xnor128_blk_t), &xnor_b)) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+            ls->idx_xnor128 = (q4_fa_xnor128_blk_t *)calloc(idx_cap, sizeof(q4_fa_xnor128_blk_t));
+            if (!ls->idx_xnor128) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+        } else {
+            size_t idx_b = 0u;
+            if (!fa_mul_size((size_t)idx_cap, sizeof(q4_tq_idx_tq4b_blk_t), &idx_b)) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+            ls->idx_tq4b = (q4_tq_idx_tq4b_blk_t *)calloc(idx_cap, sizeof(q4_tq_idx_tq4b_blk_t));
+            if (!ls->idx_tq4b) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+        }
+
+        if (cfg->enable_pd_lru) {
+            q4_fa_pd_lru_cfg_t pdc;
+            pdc.lru_capacity_pages = (cfg->pd_lru_capacity_pages > 0u)
+                                   ? cfg->pd_lru_capacity_pages : Q4_FA_PD_LRU_CAP_DEFAULT;
+            pdc.kappa = cfg->pd_lru_kappa;
+            pdc.beta  = cfg->pd_lru_beta;
+            pdc.eta   = cfg->pd_lru_eta;
+            pdc.ell0  = cfg->pd_lru_ell0;
+            ls->pd_lru = q4_fa_pd_lru_create(&pdc);
+            if (!ls->pd_lru) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+        }
+
+        if (cfg->enable_residual_mean) {
+            const uint32_t n_groups = (pages_cap + res_grp_pgs - 1u) / res_grp_pgs;
+            const size_t bm_bytes = ((size_t)pages_cap + 7u) >> 3u;
+            size_t rm_bytes = 0u;
+            if (!fa_mul_size((size_t)n_groups, sizeof(q4_fa_res_moment_t), &rm_bytes)) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+            ls->res_moments = (q4_fa_res_moment_t *)calloc(n_groups, sizeof(q4_fa_res_moment_t));
+            ls->res_page_in_moments = (uint8_t *)calloc(bm_bytes ? bm_bytes : 1u, 1u);
+            if (!ls->res_moments || !ls->res_page_in_moments) {
+                q4_fa_destroy(fa);
+                return NULL;
+            }
+            ls->res_group_pages = res_grp_pgs;
+            ls->res_n_groups    = n_groups;
+        }
+
         for (uint32_t p = 0u; p < pages_cap; ++p) ls->page_disk_off[p] = UINT64_MAX;
 
         if (sidecar_cap > 0u) {
@@ -1524,6 +2623,8 @@ void q4_fa_destroy(q4_flashadapter_kv_t *fa) {
     }
     free(fa->cache_slab);
     free(fa->sync_io_buf);
+    free(fa->res_scratch_a);
+    free(fa->res_scratch_b);
     free(fa->slots);
     free(fa->ht_keys);
     free(fa->ht_slots);
@@ -1573,7 +2674,21 @@ void q4_fa_reset(q4_flashadapter_kv_t *fa) {
         ls->open_page_id    = Q4_FA_INVALID_U32;
         ls->open_valid_toks = 0u;
         memset(ls->idx_tail_acc, 0, sizeof(ls->idx_tail_acc));
-        memset(ls->idx_tq4b, 0, (size_t)ls->idx_cap_blocks * sizeof(q4_tq_idx_tq4b_blk_t));
+        if (ls->idx_tq4b) {
+            memset(ls->idx_tq4b, 0, (size_t)ls->idx_cap_blocks * sizeof(q4_tq_idx_tq4b_blk_t));
+        }
+        if (ls->idx_xnor128) {
+            memset(ls->idx_xnor128, 0, (size_t)ls->idx_cap_blocks * sizeof(q4_fa_xnor128_blk_t));
+        }
+        if (ls->pd_lru) {
+            q4_fa_pd_lru_reset(ls->pd_lru);
+        }
+        if (ls->res_moments && ls->res_n_groups > 0u) {
+            memset(ls->res_moments, 0, (size_t)ls->res_n_groups * sizeof(q4_fa_res_moment_t));
+        }
+        if (ls->res_page_in_moments && ls->pages_cap > 0u) {
+            memset(ls->res_page_in_moments, 0, ((size_t)ls->pages_cap + 7u) >> 3u);
+        }
         for (uint32_t p = 0u; p < ls->pages_cap; ++p) ls->page_disk_off[p] = UINT64_MAX;
         for (uint32_t s = 0u; s < ls->sidecar_cap; ++s) ls->sidecar_pos[s] = Q4_FA_INVALID_U32;
         if (ls->inram_valid && ls->inram_cap_pages > 0u) {
@@ -1630,6 +2745,16 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
     if (fa_ensure_spill_file_locked(fa) != Q4_FA_OK) return Q4_FA_ERR_IO;
 
+    /* Wait BEFORE overwriting disk or cache so no active prefetch load or
+     * unlocked attention reader pin observes a torn/mismatched page or moment! */
+    const uint64_t key = fa_make_key(qsa_slot, page_id);
+    uint32_t s = fa_ht_find(fa, key);
+    while (s != Q4_FA_INVALID_U32 &&
+           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+        pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        s = fa_ht_find(fa, key);
+    }
+
     uint64_t off = ls->page_disk_off[page_id];
     const bool is_new = (off == UINT64_MAX);
     if (is_new) {
@@ -1651,16 +2776,8 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
     fa->stats.pages_spilled++;
     fa->stats.ufs_bytes_written += Q4_FA_PAGE_BYTES;
 
-    /* Keep Hit-Priority LRU coherent if this page is already cached.
-     * Wait for any active load or unlocked attention reader pin before mutating
-     * cache_slab[s], and recover FA_SLOT_ERROR slots cleanly on valid rewrite! */
-    const uint64_t key = fa_make_key(qsa_slot, page_id);
-    uint32_t s = fa_ht_find(fa, key);
-    while (s != Q4_FA_INVALID_U32 &&
-           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
-        pthread_cond_wait(&fa->cv_slot, &fa->mu);
-        s = fa_ht_find(fa, key);
-    }
+    /* Keep Hit-Priority LRU coherent if cached (fa->mu stayed locked since wait). */
+    s = fa_ht_find(fa, key);
     if (s != Q4_FA_INVALID_U32 &&
         (fa->slots[s].state == FA_SLOT_READY || fa->slots[s].state == FA_SLOT_ERROR)) {
         memcpy(&fa->cache_slab[s], packed_page, sizeof(q4_fa_ufs_page_t));
@@ -1713,6 +2830,107 @@ static void fa_sidecar_store_locked(q4_flashadapter_kv_t *fa,
     ls->sidecar_pos[slot] = pos;
 }
 
+/* Atomically persist packed_page (spill or in-RAM) and commit exact residual moments:
+ *   1. Promote prior in-RAM pages to spill if spill_mode.
+ *   2. Wait for any active FA_SLOT_LOADING or reader pin_cnt > 0 on (qsa_slot, page_id)
+ *      BEFORE reading mu_old, overwriting disk/cache, or mutating ls->res_moments!
+ *   3. Holding fa->mu uninterrupted: capture mu_new & mu_old, persist page, and commit
+ *      ls->res_moments[grp] + res_page_in_moments ONLY after persistence returns Q4_FA_OK. */
+static int fa_persist_and_commit_page_locked(q4_flashadapter_kv_t *fa,
+                                             uint32_t qsa_slot,
+                                             uint32_t page_id,
+                                             bool spill_mode,
+                                             const q4_fa_ufs_page_t *packed_page) {
+    fa_layer_state_t *ls = &fa->layers[qsa_slot];
+    if (page_id >= ls->pages_cap) return Q4_FA_ERR_CTX_OVERFLOW;
+
+    int rc = Q4_FA_OK;
+    if (spill_mode && ls->inram_pages != NULL) {
+        rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
+        if (rc != Q4_FA_OK) return rc;
+    }
+
+    /* Wait for any active load or unlocked attention reader pin on this page BEFORE
+     * touching scratch buffers, disk, cache, or residual moments. */
+    const uint64_t key = fa_make_key(qsa_slot, page_id);
+    uint32_t s = fa_ht_find(fa, key);
+    while (s != Q4_FA_INVALID_U32 &&
+           (fa->slots[s].state == FA_SLOT_LOADING || fa->slots[s].pin_cnt > 0u)) {
+        pthread_cond_wait(&fa->cv_slot, &fa->mu);
+        s = fa_ht_find(fa, key);
+    }
+
+    /* From here until return, fa->mu is held uninterrupted (no cond_wait!). */
+    const bool track_res = (ls->res_moments != NULL && ls->res_page_in_moments != NULL &&
+                            fa->res_scratch_a != NULL && fa->res_scratch_b != NULL &&
+                            ls->res_group_pages > 0u && ls->res_n_groups > 0u);
+    uint32_t res_grp = 0u;
+    bool has_mu_old  = false;
+
+    if (track_res) {
+        res_grp = page_id / ls->res_group_pages;
+        if (res_grp >= ls->res_n_groups) return Q4_FA_ERR_CTX_OVERFLOW;
+        rc = q4_fa_res_moment_from_page4k(packed_page, UINT32_MAX, fa->res_scratch_a);
+        if (rc != Q4_FA_OK) return rc;
+
+        if (ls->res_group_pages > 1u && fa_bitmap_get(ls->res_page_in_moments, page_id)) {
+            const q4_fa_ufs_page_t *old_pg = NULL;
+            if (ls->inram_pages && ls->inram_valid &&
+                page_id < ls->inram_cap_pages && ls->inram_valid[page_id]) {
+                old_pg = &ls->inram_pages[page_id];
+            } else {
+                uint32_t cs = fa_ht_find(fa, key);
+                if (cs != Q4_FA_INVALID_U32 && fa->slots[cs].state == FA_SLOT_READY) {
+                    old_pg = &fa->cache_slab[cs];
+                } else if (ls->page_disk_off[page_id] != UINT64_MAX && fa->spill_fd >= 0) {
+                    if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
+                                        ls->page_disk_off[page_id], fa->sync_io_buf) == Q4_FA_OK &&
+                        q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, page_id) == Q4_FA_OK) {
+                        old_pg = fa->sync_io_buf;
+                    }
+                }
+            }
+            if (old_pg && q4_fa_res_moment_from_page4k(old_pg, UINT32_MAX, fa->res_scratch_b) == Q4_FA_OK) {
+                has_mu_old = true;
+            }
+        }
+    }
+
+    /* Persist page to spill or in-RAM storage BEFORE mutating ls->res_moments! */
+    if (spill_mode) {
+        rc = fa_flush_page_to_spill_locked(fa, qsa_slot, page_id, packed_page);
+    } else {
+        rc = fa_ensure_inram_cap_locked(ls, page_id + 1u);
+        if (rc == Q4_FA_OK && page_id < ls->inram_cap_pages &&
+            ls->inram_pages && ls->inram_valid) {
+            memcpy(&ls->inram_pages[page_id], packed_page, sizeof(*packed_page));
+            ls->inram_valid[page_id] = 1u;
+        }
+    }
+    if (rc != Q4_FA_OK) return rc;
+
+    /* Persistence succeeded: commit residual moments atomically! */
+    if (track_res) {
+        if (ls->res_group_pages == 1u) {
+            ls->res_moments[res_grp] = *fa->res_scratch_a;
+            fa_bitmap_set(ls->res_page_in_moments, page_id);
+        } else {
+            if (has_mu_old && fa->res_scratch_b->count <= ls->res_moments[res_grp].count) {
+                (void)q4_fa_res_moment_subtract(&ls->res_moments[res_grp],
+                                                &ls->res_moments[res_grp],
+                                                fa->res_scratch_b);
+            }
+            rc = q4_fa_res_moment_merge(&ls->res_moments[res_grp],
+                                        &ls->res_moments[res_grp],
+                                        fa->res_scratch_a);
+            if (rc == Q4_FA_OK) {
+                fa_bitmap_set(ls->res_page_in_moments, page_id);
+            }
+        }
+    }
+    return rc;
+}
+
 int q4_fa_set_tq4b_idx_block(q4_flashadapter_kv_t *fa,
                              uint32_t qsa_slot,
                              uint32_t r4_blk_id,
@@ -1720,6 +2938,10 @@ int q4_fa_set_tq4b_idx_block(q4_flashadapter_kv_t *fa,
     if (!fa || !pooled_128 || qsa_slot >= fa->cfg.n_qsa_layers) return Q4_FA_ERR_INVALID_ARG;
     pthread_mutex_lock(&fa->mu);
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
+    if (fa->cfg.idx_mode != Q4_FA_IDX_MODE_TQ4B || !ls->idx_tq4b) {
+        pthread_mutex_unlock(&fa->mu);
+        return Q4_FA_ERR_INVALID_ARG;
+    }
     if (r4_blk_id >= ls->idx_cap_blocks) {
         pthread_mutex_unlock(&fa->mu);
         return Q4_FA_ERR_CTX_OVERFLOW;
@@ -1728,6 +2950,26 @@ int q4_fa_set_tq4b_idx_block(q4_flashadapter_kv_t *fa,
     pthread_mutex_unlock(&fa->mu);
     if (rc == Q4_TQ_OK) return Q4_FA_OK;
     return (rc == Q4_TQ_ERR_NONFINITE) ? Q4_FA_ERR_NONFINITE : Q4_FA_ERR_INVALID_ARG;
+}
+
+int q4_fa_set_xnor128_idx_block(q4_flashadapter_kv_t *fa,
+                                uint32_t qsa_slot,
+                                uint32_t r4_blk_id,
+                                const float pooled_128[Q4_FA_IDX_DIM]) {
+    if (!fa || !pooled_128 || qsa_slot >= fa->cfg.n_qsa_layers) return Q4_FA_ERR_INVALID_ARG;
+    pthread_mutex_lock(&fa->mu);
+    fa_layer_state_t *ls = &fa->layers[qsa_slot];
+    if (fa->cfg.idx_mode != Q4_FA_IDX_MODE_XNOR1B || !ls->idx_xnor128) {
+        pthread_mutex_unlock(&fa->mu);
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (r4_blk_id >= ls->idx_cap_blocks) {
+        pthread_mutex_unlock(&fa->mu);
+        return Q4_FA_ERR_CTX_OVERFLOW;
+    }
+    int rc = q4_fa_xnor128_quant(pooled_128, &ls->idx_xnor128[r4_blk_id]);
+    pthread_mutex_unlock(&fa->mu);
+    return rc;
 }
 
 int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
@@ -1773,7 +3015,11 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
             float mean128[Q4_FA_IDX_DIM];
             const float inv = 1.0f / (float)ls->idx_tail_cnt;
             for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) mean128[d] = ls->idx_tail_acc[d] * inv;
-            (void)q4_tq_idx_quant_tq4b(mean128, &ls->idx_tq4b[blk4]);
+            if (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B && ls->idx_xnor128) {
+                (void)q4_fa_xnor128_quant(mean128, &ls->idx_xnor128[blk4]);
+            } else if (ls->idx_tq4b) {
+                (void)q4_tq_idx_quant_tq4b(mean128, &ls->idx_tq4b[blk4]);
+            }
             ls->idx_tail_cnt = 0u;
         }
     }
@@ -1784,27 +3030,17 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
     const bool spill_mode = fa->cfg.enable_spill && (new_seq_len >= fa->cfg.min_spill_ctx_toks);
 
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_page_id != page_id && ls->open_valid_toks > 0u) {
+        const uint32_t prev_pid = ls->open_page_id;
         q4_fa_ufs_page_t packed;
-        rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, ls->open_page_id,
+        rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, prev_pid,
                                        fa->next_write_seq++,
                                        ls->open_k, ls->open_v, ls->open_valid_toks,
                                        &packed);
-        if (rc == Q4_FA_OK) {
-            if (spill_mode) {
-                rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
-                if (rc == Q4_FA_OK) {
-                    rc = fa_flush_page_to_spill_locked(fa, qsa_slot, ls->open_page_id, &packed);
-                }
-            } else if (ls->open_page_id < ls->pages_cap) {
-                rc = fa_ensure_inram_cap_locked(ls, ls->open_page_id + 1u);
-                if (rc == Q4_FA_OK && ls->open_page_id < ls->inram_cap_pages &&
-                    ls->inram_pages && ls->inram_valid) {
-                    memcpy(&ls->inram_pages[ls->open_page_id], &packed, sizeof(packed));
-                    ls->inram_valid[ls->open_page_id] = 1u;
-                }
-            }
-        }
+        ls->open_page_id    = Q4_FA_INVALID_U32;
         ls->open_valid_toks = 0u;
+        if (rc == Q4_FA_OK) {
+            rc = fa_persist_and_commit_page_locked(fa, qsa_slot, prev_pid, spill_mode, &packed);
+        }
     }
 
     if (rc != Q4_FA_OK) {
@@ -1828,30 +3064,18 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
 
     ls->seq_len = new_seq_len;
 
-    /* When an 8-token page completes (lane == 7), pack & persist immediately */
+    /* When an 8-token page completes (lane == 7), pack, persist & commit atomically */
     if (lane == Q4_FA_TOKENS_PER_PAGE - 1u) {
         q4_fa_ufs_page_t packed;
         rc = q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, page_id,
                                        fa->next_write_seq++,
                                        ls->open_k, ls->open_v, Q4_FA_TOKENS_PER_PAGE,
                                        &packed);
-        if (rc == Q4_FA_OK) {
-            if (spill_mode) {
-                rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
-                if (rc == Q4_FA_OK) {
-                    rc = fa_flush_page_to_spill_locked(fa, qsa_slot, page_id, &packed);
-                }
-            } else if (page_id < ls->pages_cap) {
-                rc = fa_ensure_inram_cap_locked(ls, page_id + 1u);
-                if (rc == Q4_FA_OK && page_id < ls->inram_cap_pages &&
-                    ls->inram_pages && ls->inram_valid) {
-                    memcpy(&ls->inram_pages[page_id], &packed, sizeof(packed));
-                    ls->inram_valid[page_id] = 1u;
-                }
-            }
-        }
         ls->open_page_id    = Q4_FA_INVALID_U32;
         ls->open_valid_toks = 0u;
+        if (rc == Q4_FA_OK) {
+            rc = fa_persist_and_commit_page_locked(fa, qsa_slot, page_id, spill_mode, &packed);
+        }
     } else if (spill_mode && ls->inram_pages != NULL) {
         rc = fa_promote_inram_to_spill_locked(fa, qsa_slot);
     }
@@ -1919,7 +3143,12 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
             pthread_mutex_unlock(&fa->mu);
             return Q4_FA_ERR_OOM;
         }
-        int src = q4_fa_score_tq4b_idx_4h(q_ix, ls->idx_tq4b, n_r4, r4_sc);
+        int src = Q4_FA_ERR_INVALID_ARG;
+        if (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B && ls->idx_xnor128) {
+            src = q4_fa_score_xnor128_idx_4h(q_ix, ls->idx_xnor128, n_r4, r4_sc);
+        } else if (ls->idx_tq4b) {
+            src = q4_fa_score_tq4b_idx_4h(q_ix, ls->idx_tq4b, n_r4, r4_sc);
+        }
         if (src != Q4_FA_OK) {
             free(r4_sc);
             pthread_mutex_unlock(&fa->mu);
@@ -1928,9 +3157,11 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
     }
 
     uint32_t n_pred = 0u;
-    int trc = q4_fa_select_topk_pages_from_r4(r4_sc, n_r4, n_kv,
-                                              fa->topk_pages, fa->cfg.overfetch_pct,
-                                              out_ticket->predicted_pages, NULL, &n_pred);
+    int trc = q4_fa_select_topk_pages_from_r4_pdlru(r4_sc, n_r4, n_kv,
+                                                    fa->topk_pages, fa->cfg.overfetch_pct,
+                                                    ls->pd_lru, false,
+                                                    out_ticket->predicted_pages, NULL,
+                                                    &n_pred, NULL);
     free(r4_sc);
     if (trc != Q4_FA_OK) {
         pthread_mutex_unlock(&fa->mu);
@@ -2119,7 +3350,12 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             free(side_v_snap);
             return Q4_FA_ERR_OOM;
         }
-        int src = q4_fa_score_tq4b_idx_4h(exact_q_ix_512, ls->idx_tq4b, n_r4, r4_sc);
+        int src = Q4_FA_ERR_INVALID_ARG;
+        if (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B && ls->idx_xnor128) {
+            src = q4_fa_score_xnor128_idx_4h(exact_q_ix_512, ls->idx_xnor128, n_r4, r4_sc);
+        } else if (ls->idx_tq4b) {
+            src = q4_fa_score_tq4b_idx_4h(exact_q_ix_512, ls->idx_tq4b, n_r4, r4_sc);
+        }
         if (src != Q4_FA_OK) {
             free(r4_sc);
             pthread_mutex_unlock(&fa->mu);
@@ -2133,9 +3369,11 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
     uint32_t exact_pages[Q4_FA_MAX_PREFETCH_PAGES];
     uint32_t n_exact = 0u;
-    int trc = q4_fa_select_topk_pages_from_r4(r4_sc, n_r4, n_kv,
-                                              fa->topk_pages, 0u,
-                                              exact_pages, NULL, &n_exact);
+    uint32_t pd_misses = 0u;
+    int trc = q4_fa_select_topk_pages_from_r4_pdlru(r4_sc, n_r4, n_kv,
+                                                    fa->topk_pages, 0u,
+                                                    ls->pd_lru, (ls->pd_lru != NULL),
+                                                    exact_pages, NULL, &n_exact, &pd_misses);
     free(r4_sc);
     if (trc != Q4_FA_OK) {
         pthread_mutex_unlock(&fa->mu);
@@ -2144,6 +3382,15 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         free(side_k_snap);
         free(side_v_snap);
         return trc;
+    }
+    if (ls->pd_lru != NULL) {
+        q4_fa_pd_lru_state_t pds;
+        q4_fa_pd_lru_get_state(ls->pd_lru, &pds);
+        vr.pd_lru_misses   = pd_misses;
+        vr.pd_lru_pi_after = pds.pi;
+        vr.pd_lru_lambda   = pds.last_lambda;
+        fa->stats.pd_lru_total_misses += (uint64_t)pds.last_misses;
+        fa->stats.pd_lru_total_hits   += (uint64_t)pds.last_hits;
     }
 
     /* Snapshot Allotrope 32+128 FP16 sidecar tokens intersecting exact_pages */
@@ -2168,20 +3415,24 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         }
     }
 
-    /* Pack currently open partial page if present */
+    /* Pack currently open partial page if present and freeze its snapshotted page_id
+     * across subsequent fa->mu unlocks (cv_slot wait / cold-miss pread). */
     q4_fa_ufs_page_t open_packed;
     bool has_open = false;
+    uint32_t open_pid_snap = Q4_FA_INVALID_U32;
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_valid_toks > 0u) {
         if (q4_fa_pack_page4k_tq_k4v3((uint16_t)qsa_slot, ls->open_page_id,
                                       fa->next_write_seq,
                                       ls->open_k, ls->open_v, ls->open_valid_toks,
                                       &open_packed) == Q4_FA_OK) {
-            has_open = true;
+            has_open      = true;
+            open_pid_snap = open_packed.hdr.page_id;
         }
     }
 
     const bool use_inram_fb = (!fa->cfg.enable_spill || n_kv < fa->cfg.min_spill_ctx_toks);
     const q4_fa_ufs_page_t *page_ptrs[Q4_FA_MAX_PREFETCH_PAGES];
+    memset(page_ptrs, 0, sizeof(page_ptrs));
     uint32_t pinned_slots[Q4_FA_MAX_PREFETCH_PAGES];
     uint32_t n_pinned = 0u;
     uint32_t n_temp_sync = 0u;
@@ -2196,7 +3447,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         fa->stats.inram_fallback_calls++;
         for (uint32_t i = 0u; i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
-            if (has_open && pid == ls->open_page_id) {
+            if (has_open && pid == open_pid_snap) {
                 page_ptrs[n_ptrs++] = &open_packed;
                 vr.n_inram_fallback_tokens += open_packed.hdr.valid_tokens;
             } else if (ls->inram_pages && ls->inram_valid &&
@@ -2218,7 +3469,7 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
         for (uint32_t i = 0u; rc == Q4_FA_OK && i < n_exact; ++i) {
             const uint32_t pid = exact_pages[i];
-            if (has_open && pid == ls->open_page_id) {
+            if (has_open && pid == open_pid_snap) {
                 page_ptrs[n_ptrs++] = &open_packed;
                 vr.n_prefetch_hits++;
                 fa->stats.d0_prefetch_hits++;
@@ -2374,16 +3625,123 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         }
     }
 
+    /* Build thread-local exact-mean residual snapshot R = {A \ U} under fa->mu before unlocking! */
+    q4_fa_res_moment_t *res_snap = NULL;
+    uint32_t n_res_snap = 0u;
+    if (rc == Q4_FA_OK && fa->cfg.enable_residual_mean &&
+        ls->res_moments && ls->res_page_in_moments &&
+        ls->res_group_pages > 0u && ls->res_n_groups > 0u) {
+        const uint32_t cur_n_pages = ((n_kv - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+        const uint32_t grp_pgs     = ls->res_group_pages;
+        uint32_t active_grps       = ((cur_n_pages - 1u) / grp_pgs) + 1u;
+        if (active_grps > ls->res_n_groups) active_grps = ls->res_n_groups;
+        const size_t   snap_cap    = (size_t)active_grps + 1u;
+        const size_t   unf_bm_b    = ((size_t)cur_n_pages + 7u) >> 3u;
+        uint8_t       *unf_bm      = (uint8_t *)calloc(unf_bm_b ? unf_bm_b : 1u, 1u);
+        size_t         snap_bytes  = 0u;
+        if (!unf_bm || !fa_mul_size(snap_cap, sizeof(q4_fa_res_moment_t), &snap_bytes)) {
+            free(unf_bm);
+            rc = Q4_FA_ERR_OOM;
+        } else {
+            res_snap = (q4_fa_res_moment_t *)malloc(snap_bytes);
+            if (!res_snap) {
+                free(unf_bm);
+                rc = Q4_FA_ERR_OOM;
+            } else {
+                for (uint32_t i = 0u; i < n_ptrs; ++i) {
+                    if (page_ptrs[i] && page_ptrs[i]->hdr.page_id < cur_n_pages) {
+                        fa_bitmap_set(unf_bm, page_ptrs[i]->hdr.page_id);
+                    }
+                }
+                for (uint32_t g = 0u; g < active_grps && (size_t)n_res_snap < snap_cap; ++g) {
+                    if (ls->res_moments[g].count == 0u) continue;
+                    if (grp_pgs == 1u) {
+                        if (g < cur_n_pages && fa_bitmap_get(unf_bm, g)) continue;
+                        res_snap[n_res_snap++] = ls->res_moments[g];
+                    } else {
+                        q4_fa_res_moment_t *dst = &res_snap[n_res_snap];
+                        *dst = ls->res_moments[g];
+                        for (uint32_t i = 0u; i < n_ptrs; ++i) {
+                            const q4_fa_ufs_page_t *pg = page_ptrs[i];
+                            if (!pg) continue;
+                            const uint32_t pid = pg->hdr.page_id;
+                            if (pid >= ls->pages_cap || (pid / grp_pgs) != g) continue;
+                            if (!fa_bitmap_get(ls->res_page_in_moments, pid)) continue;
+                            const q4_fa_ufs_page_t *sub_pg = pg;
+                            if (pg == &open_packed) {
+                                /* Open partial page (mid-rewrite or concurrently flushed while
+                                 * unlocked): subtract the exact committed page from moments! */
+                                sub_pg = NULL;
+                                if (ls->inram_pages && ls->inram_valid &&
+                                    pid < ls->inram_cap_pages && ls->inram_valid[pid]) {
+                                    sub_pg = &ls->inram_pages[pid];
+                                } else {
+                                    uint32_t cs = fa_ht_find(fa, fa_make_key(qsa_slot, pid));
+                                    if (cs != Q4_FA_INVALID_U32 && fa->slots[cs].state == FA_SLOT_READY) {
+                                        sub_pg = &fa->cache_slab[cs];
+                                    } else if (ls->page_disk_off[pid] != UINT64_MAX && fa->spill_fd >= 0) {
+                                        if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
+                                                            ls->page_disk_off[pid], fa->sync_io_buf) == Q4_FA_OK &&
+                                            q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, pid) == Q4_FA_OK) {
+                                            sub_pg = fa->sync_io_buf;
+                                        }
+                                    }
+                                }
+                            }
+                            if (sub_pg && fa->res_scratch_b) {
+                                if (q4_fa_res_moment_from_page4k(sub_pg, UINT32_MAX, fa->res_scratch_b) == Q4_FA_OK &&
+                                    fa->res_scratch_b->count <= dst->count) {
+                                    (void)q4_fa_res_moment_subtract(dst, dst, fa->res_scratch_b);
+                                }
+                            }
+                        }
+                        if (dst->count > 0u) n_res_snap++;
+                    }
+                }
+                /* If an uncommitted open partial page was not selected, include it in residual! */
+                if (has_open && open_pid_snap < cur_n_pages &&
+                    !fa_bitmap_get(unf_bm, open_pid_snap) &&
+                    !fa_bitmap_get(ls->res_page_in_moments, open_pid_snap) &&
+                    (size_t)n_res_snap < snap_cap) {
+                    if (q4_fa_res_moment_from_page4k(&open_packed, n_kv, &res_snap[n_res_snap]) == Q4_FA_OK &&
+                        res_snap[n_res_snap].count > 0u) {
+                        n_res_snap++;
+                    }
+                }
+                uint32_t res_toks = 0u;
+                for (uint32_t ri = 0u; ri < n_res_snap; ++ri) res_toks += res_snap[ri].count;
+                vr.n_residual_regions = n_res_snap;
+                vr.n_residual_tokens  = res_toks;
+                fa->stats.residual_evals++;
+                free(unf_bm);
+            }
+        }
+    }
+
     /* Unlock fa->mu BEFORE GQA 8:1 attention so async prefetch workers and
      * concurrent layers' pre-MoE lookaheads overlap with zero mutex stall! */
     pthread_mutex_unlock(&fa->mu);
 
+    float res_mass_16[Q4_FA_Q_HEADS];
+    memset(res_mass_16, 0, sizeof(res_mass_16));
     if (rc == Q4_FA_OK) {
-        rc = q4_fa_attend_pages_gqa8(q_post_rope_16x256,
-                                     page_ptrs, n_ptrs,
-                                     side_k_snap, side_v_snap, side_pos_snap, side_n,
-                                     n_kv, attn_scale, out_16x256);
+        rc = q4_fa_attend_pages_gqa8_with_residual(
+            q_post_rope_16x256,
+            page_ptrs, n_ptrs,
+            side_k_snap, side_v_snap, side_pos_snap, side_n,
+            res_snap, n_res_snap,
+            NULL, fa->cfg.enable_residual_mean ? fa->cfg.residual_eta : 0.0f,
+            n_kv, attn_scale, out_16x256,
+            fa->cfg.enable_residual_mean ? res_mass_16 : NULL);
+        if (rc == Q4_FA_OK && fa->cfg.enable_residual_mean) {
+            float mmax = 0.0f;
+            for (uint32_t h = 0u; h < Q4_FA_Q_HEADS; ++h) {
+                if (res_mass_16[h] > mmax) mmax = res_mass_16[h];
+            }
+            vr.max_residual_mass = mmax;
+        }
     }
+    free(res_snap);
 
     /* Release pins on Hit-Priority LRU cache slots & wake any writers waiting on pin_cnt */
     if (n_pinned > 0u) {
@@ -2477,5 +3835,25 @@ void q4_fa_get_stats(const q4_flashadapter_kv_t *fa, q4_fa_stats_t *out_stats) {
     out_stats->spill_file_open       = (m->spill_fd >= 0);
     out_stats->unlinked_on_open      = m->unlinked_on_open;
     out_stats->active_backend        = m->active_backend;
+    out_stats->active_idx_mode       = m->cfg.idx_mode;
+    out_stats->pd_lru_enabled        = m->cfg.enable_pd_lru;
+    out_stats->residual_mean_enabled = m->cfg.enable_residual_mean;
     pthread_mutex_unlock(&m->mu);
+}
+
+int q4_fa_get_pd_lru_state(const q4_flashadapter_kv_t *fa,
+                           uint32_t qsa_slot,
+                           q4_fa_pd_lru_state_t *out_state) {
+    if (!fa || !out_state || qsa_slot >= fa->cfg.n_qsa_layers) return Q4_FA_ERR_INVALID_ARG;
+    q4_flashadapter_kv_t *m = (q4_flashadapter_kv_t *)fa;
+    pthread_mutex_lock(&m->mu);
+    fa_layer_state_t *ls = &m->layers[qsa_slot];
+    if (!ls->pd_lru) {
+        memset(out_state, 0, sizeof(*out_state));
+        pthread_mutex_unlock(&m->mu);
+        return Q4_FA_ERR_NOT_FOUND;
+    }
+    q4_fa_pd_lru_get_state(ls->pd_lru, out_state);
+    pthread_mutex_unlock(&m->mu);
+    return Q4_FA_OK;
 }

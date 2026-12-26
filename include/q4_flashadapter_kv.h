@@ -36,6 +36,18 @@
  *      Probation (unhit prefetch) pages evict strictly before hit-confirmed
  *      protected pages; small contexts (< 4K) or disabled spill fall back cleanly
  *      to standard in-RAM KV leaving V6/V7 defaults 100% untouched.
+ *   6. Harmony v4.1 Long-Context Extensions (Task V41-1 Real-Data Verified):
+ *      - Card 3 Primal-Dual LRU Flash-Miss Controller:
+ *          lambda_t = (beta + pi_t) * max(l_bar_t, ell_0),
+ *          pi_{t+1} = [pi_t + eta * (|B_t \ R_t| - kappa)]_+,
+ *          R_{t+1}  = LRU_C(R_t U B_t) (+0 B extra index DRAM).
+ *      - Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta_g in {0, 1}):
+ *          Additive monoid moments mu(A) = (m_A, sum K_j, sum v_hat_j) with
+ *          exact monoid-inverse subtraction on unfolded pages (R = {A \ U})
+ *          and exact residual mass |D| * exp(z_bar_gD) * v_bar_D (0 double-count).
+ *      - Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index:
+ *          Compact 16 B/block (d=128) and 32 B/head (d=256) packed sign codes
+ *          with fast __builtin_popcountll / ARM64 NEON vcntq_u8 Hamming scorer.
  */
 #ifndef Q4_FLASHADAPTER_KV_H
 #define Q4_FLASHADAPTER_KV_H
@@ -112,6 +124,24 @@ extern "C" {
 #define Q4_FA_128K_CTX_TOKENS           131072u
 #define Q4_FA_MAX_CTX_TOKENS            1048576u
 #define Q4_FA_128K_DRAM_BUDGET_CAP_B    (28ULL * 1024ULL * 1024ULL) /* <= 28 MiB hard assertion */
+
+/* v4.1 Card 3 Primal-Dual LRU Flash-Miss Controller Defaults (Task V41-1 Verified) */
+#define Q4_FA_PD_LRU_CAP_DEFAULT        384u    /* C = 384 pages/layer */
+#define Q4_FA_PD_LRU_MAX_CAP            65536u
+#define Q4_FA_PD_LRU_KAPPA_DEFAULT      16.0f   /* Target miss budget kappa = 16 misses/step */
+#define Q4_FA_PD_LRU_BETA_DEFAULT       0.02f   /* Base hit-bonus coefficient beta */
+#define Q4_FA_PD_LRU_ETA_DEFAULT        0.004f  /* Dual step size eta */
+#define Q4_FA_PD_LRU_ELL0_DEFAULT       0.05f   /* Score-scale floor ell_0 */
+#define Q4_FA_PD_LRU_PI_MAX             1.0e6f  /* Finite upper clamp for pi_t */
+
+/* v4.1 Card 2 Exact-Mean Post-RoPE Residual Constants */
+#define Q4_FA_RES_MOMENT_BYTES          8200u   /* 4 B count + 4 B pad + 2*512*8 B f64 sums */
+#define Q4_FA_RES_MAX_GROUP_PAGES       64u
+
+/* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index Constants */
+#define Q4_FA_XNOR128_BLK_BYTES         16u     /* 128 bits = 16 B / block (d=128) */
+#define Q4_FA_XNOR256_HEAD_BYTES        32u     /* 256 bits = 32 B / KV head (d=256) */
+#define Q4_FA_XNOR256_PAGE_BYTES        (Q4_FA_KV_HEADS * Q4_FA_XNOR256_HEAD_BYTES) /* 64 B / 8-tok page */
 
 /* Status codes */
 #define Q4_FA_OK                        0
@@ -195,8 +225,67 @@ Q4_FA_STATIC_ASSERT(sizeof(q4_fa_ufs_page_t) == Q4_FA_PAGE_BYTES,
                     "q4_fa_ufs_page_t must be exact 4096 bytes");
 
 /* =========================================================================
+ * 3B. v4.1 ABI-Fixed Exact-Mean Residual Moment & 1-Bit XNOR Sign Types
+ * ========================================================================= */
+
+/* Exact additive post-RoPE block moment mu(A) = (m_A, sum K_j, sum v_hat_j).
+ * Uses IEEE-754 double accumulators so monoid-inverse subtraction mu(A \ U) =
+ * mu(A) - mu(U) has zero catastrophic cancellation across long dyadic spans. */
+typedef struct q4_fa_res_moment_s {
+    uint32_t count;                                    /* @0    Exact token count |A| */
+    uint32_t reserved;                                 /* @4    Zero-padded for ILP32==LP64 */
+    double   sum_k[Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM];   /* @8    sum_{j in A} K_j [2, 256] */
+    double   sum_v[Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM];   /* @4104 sum_{j in A} v_hat_j [2, 256] */
+} q4_fa_res_moment_t;
+
+/* Compact 1-bit packed Hadamard sign signature for d=128 block (exact 16 B). */
+typedef struct q4_fa_xnor128_blk_s {
+    uint64_t bits[2]; /* bit i == 1 iff (U * x)[i] >= 0.0f, i in [0..127] */
+} q4_fa_xnor128_blk_t;
+
+/* Compact 1-bit packed Hadamard sign signature for d=256 KV head (exact 32 B). */
+typedef struct q4_fa_xnor256_head_s {
+    uint64_t bits[4]; /* bit i == 1 iff (U * x)[i] >= 0.0f, i in [0..255] */
+} q4_fa_xnor256_head_t;
+
+Q4_FA_STATIC_ASSERT(sizeof(q4_fa_res_moment_t) == Q4_FA_RES_MOMENT_BYTES,
+                    "q4_fa_res_moment_t must be exact 8200 bytes");
+Q4_FA_STATIC_ASSERT(sizeof(q4_fa_xnor128_blk_t) == Q4_FA_XNOR128_BLK_BYTES,
+                    "q4_fa_xnor128_blk_t must be exact 16 bytes");
+Q4_FA_STATIC_ASSERT(sizeof(q4_fa_xnor256_head_t) == Q4_FA_XNOR256_HEAD_BYTES,
+                    "q4_fa_xnor256_head_t must be exact 32 bytes");
+
+/* =========================================================================
  * 4. Configuration, Budget Planner, Zero-Param Weights & Telemetry Types
  * ========================================================================= */
+
+typedef enum q4_fa_idx_mode_e {
+    Q4_FA_IDX_MODE_TQ4B   = 0, /* v4.0.0 default: 68 B / R=4 blk (21.25 MiB @ 128K, 10L) */
+    Q4_FA_IDX_MODE_XNOR1B = 1  /* v4.1 Card 3 1-bit XNOR+POPCNT: 16 B / d=128 blk (5.00 MiB @ 128K) */
+} q4_fa_idx_mode_t;
+
+typedef struct q4_fa_pd_lru_cfg_s {
+    uint32_t lru_capacity_pages; /* C: max resident pages tracked (default 384) */
+    float    kappa;              /* Target miss budget per step (default 16.0f) */
+    float    beta;               /* Base hit-bonus coefficient (default 0.02f) */
+    float    eta;                /* Dual step size (default 0.004f) */
+    float    ell0;               /* Score-scale floor > 0 (default 0.05f) */
+} q4_fa_pd_lru_cfg_t;
+
+typedef struct q4_fa_pd_lru_state_s {
+    float    pi;                 /* Current dual multiplier pi_t >= 0 */
+    float    last_lambda;        /* Most recent lambda_t = (beta + pi_t) * max(l_bar_t, ell_0) */
+    float    last_l_bar;         /* Most recent raw top-k spread |s_(1) - s_(k)| */
+    uint32_t lru_capacity;       /* C */
+    uint32_t lru_used;           /* Current |R_t| <= C */
+    uint32_t last_misses;        /* Most recent |B_t \ R_t| */
+    uint32_t last_hits;          /* Most recent |B_t cap R_t| */
+    uint64_t steps;              /* Total committed steps */
+    uint64_t total_misses;       /* Cumulative misses */
+    uint64_t total_hits;         /* Cumulative hits */
+} q4_fa_pd_lru_state_t;
+
+typedef struct q4_fa_pd_lru q4_fa_pd_lru_t;
 
 typedef enum q4_fa_io_backend_e {
     Q4_FA_IO_AUTO        = 0, /* Probe Linux io_uring O_DIRECT; clean fallback to async pthread pread */
@@ -264,6 +353,22 @@ typedef struct q4_fa_config_s {
     bool               unlink_on_open;          /* Default true (0 B crash orphans on SIGKILL) */
     q4_fa_io_backend_t io_backend;              /* Default Q4_FA_IO_AUTO */
     const char        *spill_path;              /* Optional backing file path (NULL => /tmp/...) */
+
+    /* v4.1 Card 3 Primal-Dual LRU Flash-Miss Controller (default false => exact v4.0.0 parity) */
+    bool               enable_pd_lru;           /* Default false */
+    uint32_t           pd_lru_capacity_pages;   /* C: default 384 (0 => 384 when enabled) */
+    float              pd_lru_kappa;            /* Target miss budget kappa (default 16.0f) */
+    float              pd_lru_beta;             /* Base hit-bonus beta (default 0.02f) */
+    float              pd_lru_eta;              /* Dual step eta (default 0.004f) */
+    float              pd_lru_ell0;             /* Score-scale floor ell_0 (default 0.05f) */
+
+    /* v4.1 Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta in [0,1]; default false) */
+    bool               enable_residual_mean;    /* Default false */
+    uint32_t           residual_group_pages;    /* Pow2 pages/region in [1..64] (0 => 1) */
+    float              residual_eta;            /* Residual weight eta in [0,1] (default 1.0f) */
+
+    /* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index (default TQ4B for v4.0.0 parity) */
+    q4_fa_idx_mode_t   idx_mode;                /* Default Q4_FA_IDX_MODE_TQ4B (0) */
 } q4_fa_config_t;
 
 /* Per-layer async prefetch handle returned at precursor layer l-1 and consumed at QSA layer l. */
@@ -288,6 +393,12 @@ typedef struct q4_fa_verify_result_s {
     uint32_t n_inram_fallback_tokens; /* Tokens served from in-RAM fallback (<4K or spill disabled) */
     double   prefetch_hit_rate;       /* n_prefetch_hits / max(1, n_exact_pages) */
     bool     used_inram_fallback;
+    uint32_t pd_lru_misses;           /* |B_t \ R_t| when enable_pd_lru == true */
+    float    pd_lru_pi_after;         /* pi_{t+1} after step */
+    float    pd_lru_lambda;           /* lambda_t applied during selection */
+    uint32_t n_residual_regions;      /* Non-empty cold/partial regions D in R */
+    uint32_t n_residual_tokens;       /* Total cold tokens sum_{D in R} |D| */
+    float    max_residual_mass;       /* Max across 16 Q heads of residual softmax share */
 } q4_fa_verify_result_t;
 
 typedef struct q4_fa_stats_s {
@@ -319,6 +430,12 @@ typedef struct q4_fa_stats_s {
     bool               spill_file_open;
     bool               unlinked_on_open;
     q4_fa_io_backend_t active_backend;
+    q4_fa_idx_mode_t   active_idx_mode;
+    bool               pd_lru_enabled;
+    bool               residual_mean_enabled;
+    uint64_t           pd_lru_total_misses;
+    uint64_t           pd_lru_total_hits;
+    uint64_t           residual_evals;
 } q4_fa_stats_t;
 
 typedef struct q4_flashadapter_kv q4_flashadapter_kv_t;
@@ -401,6 +518,142 @@ int q4_fa_attend_pages_gqa8(const float *q_post_rope_16x256,
                             float *out_16x256);
 
 /* =========================================================================
+ * 5B. v4.1 Card 3 Primal-Dual LRU Controller Primitives
+ * ========================================================================= */
+
+void            q4_fa_pd_lru_cfg_default(q4_fa_pd_lru_cfg_t *cfg);
+int             q4_fa_pd_lru_validate_cfg(const q4_fa_pd_lru_cfg_t *cfg);
+q4_fa_pd_lru_t *q4_fa_pd_lru_create(const q4_fa_pd_lru_cfg_t *cfg);
+void            q4_fa_pd_lru_destroy(q4_fa_pd_lru_t *ctrl);
+void            q4_fa_pd_lru_reset(q4_fa_pd_lru_t *ctrl);
+bool            q4_fa_pd_lru_contains(const q4_fa_pd_lru_t *ctrl, uint32_t page_id);
+void            q4_fa_pd_lru_get_state(const q4_fa_pd_lru_t *ctrl,
+                                       q4_fa_pd_lru_state_t *out_state);
+
+/* Primal-Dual LRU biased top-k page selection over R=4 block scores:
+ *   lambda_t = (beta + pi_t) * max(l_bar_t, ell_0),
+ *   score_adj[p] = raw_score[p] + lambda_t * 1[p in R_t].
+ * When commit_update == true, updates pi_{t+1} = [pi_t + eta*(misses - kappa)]_+
+ * and R_{t+1} = LRU_C(R_t U B_t). When ctrl_opt == NULL, matches baseline
+ * q4_fa_select_topk_pages_from_r4 bit-for-bit. */
+int q4_fa_select_topk_pages_from_r4_pdlru(const float *r4_scores,
+                                          uint32_t n_r4_blocks,
+                                          uint32_t n_kv_toks,
+                                          uint32_t topk_pages,
+                                          uint32_t overfetch_pct,
+                                          q4_fa_pd_lru_t *ctrl_opt,
+                                          bool commit_update,
+                                          uint32_t *out_page_ids,
+                                          float *out_page_scores_opt,
+                                          uint32_t *out_n_pages,
+                                          uint32_t *out_misses_opt);
+
+/* =========================================================================
+ * 5C. v4.1 Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta_g in {0, 1})
+ * ========================================================================= */
+
+void q4_fa_res_moment_zero(q4_fa_res_moment_t *m);
+
+/* Add one post-RoPE KV token (k[2,256], v[2,256]) to additive moment mu(A). */
+int q4_fa_res_moment_add_token(q4_fa_res_moment_t *m,
+                               const float *k_post_rope_512,
+                               const float *v_512);
+
+/* Compute exact additive post-RoPE moment mu(p) from a packed 4 KiB TQ-K4V3 page
+ * over valid tokens with pos < max_visible_tok. */
+int q4_fa_res_moment_from_page4k(const q4_fa_ufs_page_t *page,
+                                 uint32_t max_visible_tok,
+                                 q4_fa_res_moment_t *out_m);
+
+/* Monoid addition: dst = a + b = mu(A U B). Aliasing dst == a or dst == b is safe. */
+int q4_fa_res_moment_merge(q4_fa_res_moment_t *dst,
+                           const q4_fa_res_moment_t *a,
+                           const q4_fa_res_moment_t *b);
+
+/* Exact monoid-inverse subtraction: dst = parent - unfolded = mu(A \ U).
+ * Fails closed with Q4_FA_ERR_INVALID_ARG if unfolded->count > parent->count.
+ * Zeroes sum_k/sum_v cleanly when resulting count == 0. Aliasing is safe. */
+int q4_fa_res_moment_subtract(q4_fa_res_moment_t *dst,
+                              const q4_fa_res_moment_t *parent,
+                              const q4_fa_res_moment_t *unfolded);
+
+/* Extract exact non-overlapping residual partition R = {A \ U} from n_leaf_pages
+ * page moments grouped into blocks of group_pages (pow2 in [1..64]), subtracting
+ * every unique unfolded page ID in unfolded_page_ids[0..n_unfolded-1].
+ * Guarantees sum_{D in R} |D| + sum_{p in U} |p| == sum_{all p} |p| (0 double-count). */
+int q4_fa_res_extract_partition(const q4_fa_res_moment_t *leaf_moments,
+                                uint32_t n_leaf_pages,
+                                uint32_t group_pages,
+                                const uint32_t *unfolded_page_ids,
+                                uint32_t n_unfolded,
+                                q4_fa_res_moment_t *out_regions,
+                                uint32_t out_regions_cap,
+                                uint32_t *out_n_regions);
+
+/* Exact GQA 8:1 attention over unfolded TQ-K4V3 pages + FP16 sidecar + Card 2
+ * exact-mean post-RoPE residual regions D in R:
+ *   mass_gD = |D| * exp(attn_scale * <q_g, mean_K_D>)   (Delta_D = 0!)
+ *   weighted by per-head eta_per_head_16_opt[g] (or eta_default when NULL).
+ * When n_res_regions == 0 or all eta_g == 0, matches q4_fa_attend_pages_gqa8 identically. */
+int q4_fa_attend_pages_gqa8_with_residual(const float *q_post_rope_16x256,
+                                          const q4_fa_ufs_page_t *const *pages,
+                                          uint32_t n_pages,
+                                          const uint16_t *sidecar_k_f16,
+                                          const uint16_t *sidecar_v_f16,
+                                          const uint32_t *sidecar_pos,
+                                          uint32_t n_sidecar_toks,
+                                          const q4_fa_res_moment_t *res_regions,
+                                          uint32_t n_res_regions,
+                                          const float *eta_per_head_16_opt,
+                                          float eta_default,
+                                          uint32_t max_visible_tok,
+                                          float attn_scale,
+                                          float *out_16x256,
+                                          float *out_res_mass_16_opt);
+
+/* =========================================================================
+ * 5D. v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index Primitives
+ * ========================================================================= */
+
+/* Quantize 128-dim block vector into 16 B 1-bit Hadamard sign signature sgn(U x). */
+int q4_fa_xnor128_quant(const float x_128[Q4_FA_IDX_DIM],
+                        q4_fa_xnor128_blk_t *out_sig);
+
+/* Quantize 256-dim KV head vector (with optional byte IR mask) into 32 B 1-bit sign code. */
+int q4_fa_xnor256_quant(const float x_256[Q4_FA_HEAD_DIM],
+                        const uint8_t *ir_mask_256_opt,
+                        q4_fa_xnor256_head_t *out_sig);
+
+/* Exact Hamming signed dot product: 2 * POPCNT(XNOR(a, b)) - d in [-d, +d].
+ * Uses ARM64 NEON vcntq_u8 on AArch64 and __builtin_popcountll elsewhere. */
+int32_t q4_fa_xnor128_hamming_dot(const q4_fa_xnor128_blk_t *a,
+                                  const q4_fa_xnor128_blk_t *b);
+int32_t q4_fa_xnor256_hamming_dot(const q4_fa_xnor256_head_t *a,
+                                  const q4_fa_xnor256_head_t *b);
+
+/* Score 4-head indexer query q_ix[4, 128] against n_r4_blocks 1-bit XNOR signatures
+ * (16 B/blk) with exact ReLU summation across heads. */
+int q4_fa_score_xnor128_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                               const q4_fa_xnor128_blk_t *blocks,
+                               uint32_t n_r4_blocks,
+                               float *out_r4_scores);
+
+/* Score 16-head GQA-8 query [16, 256] against n_pages 2-KV-head 1-bit page signatures
+ * [n_pages, 2] (64 B/page => 9.97 MiB @ 128K across 10L), taking max over 8 Q heads per KV head. */
+int q4_fa_score_xnor256_gqa8_pages(const float *q_pre_ir_16x256,
+                                   const uint8_t *ir_mask_256_opt,
+                                   const q4_fa_xnor256_head_t *page_sigs_nx2,
+                                   uint32_t n_pages,
+                                   float *out_scores_2xn);
+
+/* Overflow-safe DRAM footprint calculator for 1-bit XNOR sign index (returns 0 on invalid/overflow). */
+uint64_t q4_fa_xnor_index_dram_bytes(uint32_t n_qsa_layers,
+                                     uint32_t context_len_toks,
+                                     uint32_t kv_heads,
+                                     uint32_t block_tokens,
+                                     uint32_t sig_dim);
+
+/* =========================================================================
  * 6. Live Host Runtime Engine (Hit-Priority LRU + Async O_DIRECT Spill +
  *    Allotrope 32+128 FP16 Sidecar + Exact d=0 Fallback Verification)
  * ========================================================================= */
@@ -427,6 +680,12 @@ int q4_fa_set_tq4b_idx_block(q4_flashadapter_kv_t *fa,
                              uint32_t qsa_slot,
                              uint32_t r4_blk_id,
                              const float pooled_128[Q4_FA_IDX_DIM]);
+
+/* Directly store a pre-pooled R=4 indexer block vector [128] in 1-bit XNOR format (16 B/blk). */
+int q4_fa_set_xnor128_idx_block(q4_flashadapter_kv_t *fa,
+                                uint32_t qsa_slot,
+                                uint32_t r4_blk_id,
+                                const float pooled_128[Q4_FA_IDX_DIM]);
 
 /* Precursor Layer (l-1) Hook: launch non-blocking async 4 KiB O_DIRECT prefetch
  * of predicted top-k*(1+overfetch) pages into the Hit-Priority LRU cache BEFORE MoE_{l-1}!
@@ -477,6 +736,11 @@ int q4_fa_get_page_disk_offset(q4_flashadapter_kv_t *fa,
 int q4_fa_get_spill_fd(const q4_flashadapter_kv_t *fa);
 
 void q4_fa_get_stats(const q4_flashadapter_kv_t *fa, q4_fa_stats_t *out_stats);
+
+/* Query per-layer Primal-Dual LRU controller telemetry on a live FlashAdapter instance. */
+int q4_fa_get_pd_lru_state(const q4_flashadapter_kv_t *fa,
+                           uint32_t qsa_slot,
+                           q4_fa_pd_lru_state_t *out_state);
 
 #ifdef __cplusplus
 }
