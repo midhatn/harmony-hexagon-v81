@@ -16,6 +16,7 @@
  */
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
+#include "../hw_quant/v4/fitq2_ref.h"
 #ifndef __hexagon__
 #include "../hw_quant/v4/fitq_ref.h"
 #endif
@@ -539,6 +540,63 @@ static void moe_eval_expert(q4_engine_ctx_t *ctx, const q4_expert_desc_t *ed,
                 }
             }
         }
+    } else if (is_fitq2 && !use_ref && inter == 512u && nt > 0u &&
+               fxc && fxc->is_fitq2 && fxc->fq2_ws &&
+               (((uintptr_t)g_buf | (uintptr_t)u_buf) & 127u) == 0u) {
+        const uint32_t d_cap = (ed->down_off < ed->total_bytes) ? (ed->total_bytes - ed->down_off) : 0u;
+        if (d_cap >= 128u) {
+            q4_fitq2_scratch_t *ws2 = fxc->fq2_ws;
+            const uint8_t *dn_base = ebase + ed->down_off;
+            q4_fitq2_mat_hdr_t *hd2 = (q4_fitq2_mat_hdr_t *)ws2->hdr0;
+            if (q4_fitq2_read_validate_hdr(dn_base, d_cap, ed->down_qtype, dim, inter, hd2) == Q4_OK &&
+                hd2->rot_in == 512u && hd2->code_id < FITQ2_CODE_PLAIN8 &&
+                (hd2->flags & Q4_FITQ2_FLAG_TILE_INMAJOR) == 0u) {
+                const uint32_t b_a8 = q4_fitq2_eff_a8_block(inter, hd2->a8_block_size);
+                if (b_a8 == 512u || b_a8 == 128u) {
+                    const uint8_t *dn_insign = NULL;
+                    int ok_sgn = 1;
+                    if (hd2->flags & Q4_FITQ2_FLAG_IN_SIGNS) {
+                        if (hd2->insign_off >= 128u && hd2->insign_off + 64u <= d_cap) {
+                            q4_fitq_copy_section_safe(ws2->insign0, dn_base, hd2->insign_off, 64u, d_cap);
+                            dn_insign = ws2->insign0;
+                        } else {
+                            ok_sgn = 0;
+                        }
+                    }
+                    if (ok_sgn) {
+                        const uint32_t n_blk = inter / b_a8; /* 1 or 4 */
+                        for (uint32_t t0 = 0u; t0 < nt; ) {
+                            const uint32_t rem  = nt - t0;
+                            const uint32_t step = (rem >= 4u) ? 4u : ((rem == 3u) ? 3u : ((rem >= 2u) ? 2u : 1u));
+                            for (uint32_t s = 0u; s < step; ++s) {
+                                float *gt = g_buf + (size_t)(t0 + s) * 512u;
+                                const float *ut = u_buf + (size_t)(t0 + s) * 512u;
+                                int8_t *dq = ws2->xq + (size_t)s * 512u;
+                                /* L1D-hot compact 3-kernel loop (avoids 19 KiB unrolled L1I thrash;
+                                 * PMU-verified -35.6% timing pcycles AND 0-ULP bit-exact!). */
+                                q4_hvx_silu_mul_f32_v81(gt, ut, 512u);
+                                q4_hvx_fwht512_presign_f32_v81(gt, dn_insign, 1u);
+                                if (b_a8 == 512u) {
+                                    q4_fitq2_quant_a8_blocks(gt, 512u, 512u, dq,
+                                                             &ws2->sc_blk[s], &ws2->sum_blk[s], 1);
+                                } else {
+                                    q4_fitq2_quant_blk128_i8_sum(gt, 4u, dq,
+                                                                 ws2->sc_blk + (size_t)s * n_blk,
+                                                                 ws2->sum_blk + (size_t)s * n_blk);
+                                }
+                            }
+                            (void)q4_fitq2_mat_forward_f32(ctx->sess, dn_base, d_cap, ed->down_qtype,
+                                                           dim, inter, NULL,
+                                                           ws2->xq, ws2->sc_blk, ws2->sum_blk,
+                                                           b_a8, step, use_ref, ws2,
+                                                           y_buf + (size_t)t0 * dim);
+                            t0 += step;
+                        }
+                        did_fused_fitq_dn = 1;
+                    }
+                }
+            }
+        }
     }
 #endif
 
@@ -982,9 +1040,9 @@ typedef struct __attribute__((aligned(128))) moe_fitq_meta_s {
     q4_fitq_mat_hdr_t hg;                      /* 128 B */
     q4_fitq_mat_hdr_t hu;                      /* 128 B */
     q4_fitq_mat_hdr_t hd;                      /* 128 B */
-    uint16_t          gsrow[512];              /* 1,024 B (128B aligned) */
-    uint16_t          usrow[512];              /* 1,024 B (128B aligned) */
-    uint16_t          dsrow[2048];             /* 4,096 B (128B aligned) */
+    union { uint16_t gsrow[512];  float gsrow_f32[512];  }; /* 2,048 B (128B aligned) */
+    union { uint16_t usrow[512];  float usrow_f32[512];  }; /* 2,048 B (128B aligned) */
+    union { uint16_t dsrow[2048]; float dsrow_f32[2048]; }; /* 8,192 B (128B aligned) */
     uint8_t           g_insign[256];           /* 256 B (128B aligned) */
     uint8_t           u_insign[256];           /* 256 B (128B aligned) */
     uint8_t           gos[128];                /* 128 B (64 B payload, 128B aligned) */
@@ -992,9 +1050,10 @@ typedef struct __attribute__((aligned(128))) moe_fitq_meta_s {
     uint8_t           d_insign[128];           /* 128 B (64 B payload, 128B aligned) */
     uint8_t           d_outsign[256];          /* 256 B (128B aligned) */
     uint32_t          g_nw, u_nw, d_nw;
+    uint16_t          g_b_a8, d_b_a8;          /* FTQ2 effective A8 block size (128 or K; 0 for FTQ1) */
+    uint8_t           is_fitq2, g_blk128, d_blk128;
     uint8_t           has_g_in, has_gos, has_uos, has_d_in, has_d_out;
     uint8_t           gu_ok, dn_ok, gu_cache_match, u8_cache_match;
-    uint8_t           pad_m[107];
 } moe_fitq_meta_t;
 
 /* Wave 3B (M1 + M2): 1x/layer pre-FWHT-512 + U8 activation cache in idle ctx->buf_qkvz
@@ -1055,6 +1114,10 @@ struct __attribute__((aligned(128))) moe_fitq_layer_pipe_s {
     float                  *gu_sc_all;         /* [Q4_MAX_BATCH_K] f32 */
     int32_t                *gu_sum_all;        /* [Q4_MAX_BATCH_K] i32 */
     int8_t                 *gu_xq_strip;       /* [4, 2048] i8 */
+    float                  *f32_acc_pool;      /* [12 * 4 * 512] f32 (FTQ2 blk128 partials) */
+    int32_t                *blk_acc_tmp;       /* [8 * 4 * 512] i32 (FTQ2 blk128 worker tmp) */
+    float                  *gu_sc_blk_all;     /* [Q4_MAX_BATCH_K * 16] f32 (FTQ2 blk128) */
+    int32_t                *gu_sum_blk_all;    /* [Q4_MAX_BATCH_K * 16] i32 (FTQ2 blk128) */
     uint8_t                *cached_gu_signs;   /* [256] */
     uint8_t                *fallback_mask;     /* [Q4_NUM_EXPERTS] */
     float                  *g_buf;             /* ctx->buf_moe_g */
@@ -1066,8 +1129,14 @@ struct __attribute__((aligned(128))) moe_fitq_layer_pipe_s {
     int32_t                 gu_sum_strip[4];
     float                   dn_sc_strip[4];
     int32_t                 dn_sum_strip[4];
+    float                   gu_sc_blk_strip[4u * 16u];
+    int32_t                 gu_sum_blk_strip[4u * 16u];
+    float                   dn_sc_blk_strip[4u * 4u];
+    int32_t                 dn_sum_blk_strip[4u * 4u];
     uint16_t                cached_rot_in;
     uint16_t                cached_has_signs;
+    uint16_t                cached_b_a8;       /* 0=FTQ1, 128=FTQ2 blk128, 2048=FTQ2 whole */
+    uint16_t                pad_cb;
     int                     cached_valid;
     int                     need_layer_quant;
     int                     cur_in_vtcm[2];
@@ -1141,19 +1210,102 @@ typedef struct __attribute__((aligned(128))) moe_fitq_pipe_ws_s {
     int8_t                gu_xq_all[Q4_MAX_BATCH_K * 2048u];
     float                 gu_sc_all[Q4_MAX_BATCH_K];
     int32_t               gu_sum_all[Q4_MAX_BATCH_K];
+    /* v4.1: FTQ2 (Q4_LAYOUT_HVX_FITQ2_32) dedicated aligned buffers (0 VTCM, 0 stack!) */
+    float                 f32_acc_pool[12u * 4u * 512u];
+    int32_t               blk_acc_tmp[8u * 4u * 512u];
+    float                 gu_sc_blk_all[Q4_MAX_BATCH_K * 16u];
+    int32_t               gu_sum_blk_all[Q4_MAX_BATCH_K * 16u];
 } moe_fitq_pipe_ws_t;
+
+static inline int moe_is_pipe_fitq_layout(uint8_t lm) {
+    return (lm == Q4_LAYOUT_HVX_FITQ32 || lm == Q4_LAYOUT_HVX_FITQ2_32) ? 1 : 0;
+}
+
+static inline void moe_fitq2_copy_hdr_to_meta(const q4_fitq2_mat_hdr_t *src,
+                                              q4_fitq_mat_hdr_t *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->magic       = src->magic;
+    dst->code_id     = src->code_id;
+    dst->flags       = src->flags;
+    dst->n_rows      = src->n_rows;
+    dst->n_cols      = src->n_cols;
+    dst->rot_in      = src->rot_in;
+    dst->rot_out     = src->rot_out;
+    dst->unit_f32    = src->unit_f32;
+    dst->c256        = q4_fitq2_code_c256(src->code_id);
+    dst->tiles_off   = src->tiles_off;
+    dst->srow_off    = src->srow_off;
+    dst->insign_off  = src->insign_off;
+    dst->outsign_off = src->outsign_off;
+}
 
 static void moe_fitq_load_gu_meta(const uint8_t *ebase, const q4_expert_desc_t *ed,
                                   const moe_fitq_layer_pipe_t *p, moe_fitq_meta_t *m) {
-    m->gu_ok = 0u;
-    m->dn_ok = 0u;
+    m->gu_ok          = 0u;
+    m->dn_ok          = 0u;
     m->gu_cache_match = 0u;
     m->u8_cache_match = 0u;
+    m->is_fitq2       = 0u;
+    m->g_blk128       = 0u;
+    m->d_blk128       = 0u;
+    m->g_b_a8         = 0u;
+    m->d_b_a8         = 0u;
     if (!ebase || !ed || ed->gate_off >= ed->total_bytes || ed->up_off >= ed->total_bytes) return;
     const uint32_t g_cap = ed->total_bytes - ed->gate_off;
     const uint32_t u_cap = ed->total_bytes - ed->up_off;
     const uint8_t *g_base = ebase + ed->gate_off;
     const uint8_t *u_base = ebase + ed->up_off;
+
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        q4_fitq2_mat_hdr_t hg2, hu2;
+        if (q4_fitq2_read_validate_hdr(g_base, g_cap, ed->gate_qtype, 512u, 2048u, &hg2) != Q4_OK) return;
+        if (q4_fitq2_read_validate_hdr(u_base, u_cap, ed->up_qtype,   512u, 2048u, &hu2) != Q4_OK) return;
+        if (hg2.code_id >= FITQ2_CODE_PLAIN8 || hu2.code_id >= FITQ2_CODE_PLAIN8) return;
+        if ((hg2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u ||
+            (hu2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return;
+        if (hg2.rot_in != hu2.rot_in ||
+            (hg2.rot_in != 512u && hg2.rot_in != 128u && hg2.rot_in != 1u)) return;
+        const uint32_t bg = q4_fitq2_eff_a8_block(2048u, hg2.a8_block_size);
+        const uint32_t bu = q4_fitq2_eff_a8_block(2048u, hu2.a8_block_size);
+        if (bg != bu || (bg != 128u && bg != 2048u)) return;
+        const uint8_t hsg = (hg2.flags & Q4_FITQ2_FLAG_IN_SIGNS) ? 1u : 0u;
+        const uint8_t hsu = (hu2.flags & Q4_FITQ2_FLAG_IN_SIGNS) ? 1u : 0u;
+        if (hsg != hsu) return;
+        m->has_g_in = hsg;
+        if (hsg) {
+            q4_fitq_copy_section_safe(m->g_insign, g_base, hg2.insign_off, 256u, g_cap);
+            q4_fitq_copy_section_safe(m->u_insign, u_base, hu2.insign_off, 256u, u_cap);
+            if (memcmp(m->g_insign, m->u_insign, 256u) != 0) return;
+        }
+        q4_fitq_copy_section_safe(m->gsrow_f32, g_base, hg2.srow_off, 2048u, g_cap);
+        q4_fitq_copy_section_safe(m->usrow_f32, u_base, hu2.srow_off, 2048u, u_cap);
+        m->has_gos = (hg2.flags & Q4_FITQ2_FLAG_OUT_SIGNS) ? 1u : 0u;
+        m->has_uos = (hu2.flags & Q4_FITQ2_FLAG_OUT_SIGNS) ? 1u : 0u;
+        if (m->has_gos) q4_fitq_copy_section_safe(m->gos, g_base, hg2.outsign_off, 64u, g_cap);
+        if (m->has_uos) q4_fitq_copy_section_safe(m->uos, u_base, hu2.outsign_off, 64u, u_cap);
+        moe_fitq2_copy_hdr_to_meta(&hg2, &m->hg);
+        moe_fitq2_copy_hdr_to_meta(&hu2, &m->hu);
+        m->g_nw     = hg2.tile_words;
+        m->u_nw     = hu2.tile_words;
+        m->is_fitq2 = 1u;
+        m->g_b_a8   = (uint16_t)bg;
+        m->g_blk128 = (bg == 128u) ? 1u : 0u;
+        if (m->g_nw == 0u || m->u_nw == 0u) return;
+        m->gu_ok = 1u;
+        if (p->cached_valid && p->cached_rot_in == m->hg.rot_in &&
+            p->cached_b_a8 == m->g_b_a8 &&
+            p->cached_has_signs == (uint16_t)hsg &&
+            (!hsg || memcmp(p->cached_gu_signs, m->g_insign, 256u) == 0)) {
+            m->gu_cache_match = 1u;
+        }
+        if (p->u8c && p->u8c->valid && p->u8c->rot_in == m->hg.rot_in &&
+            p->u8c->has_signs == (uint16_t)hsg &&
+            (!hsg || memcmp(p->u8c->in_signs, m->g_insign, 256u) == 0)) {
+            m->u8_cache_match = 1u;
+        }
+        return;
+    }
+
     if (q4_fitq_read_validate_hdr(g_base, g_cap, 512u, 2048u, &m->hg) != Q4_OK) return;
     if (q4_fitq_read_validate_hdr(u_base, u_cap, 512u, 2048u, &m->hu) != Q4_OK) return;
     if (m->hg.rot_in != m->hu.rot_in || (m->hg.rot_in != 512u && m->hg.rot_in != 128u)) return;
@@ -1177,6 +1329,7 @@ static void moe_fitq_load_gu_meta(const uint8_t *ebase, const q4_expert_desc_t *
     if (m->g_nw == 0u || m->u_nw == 0u) return;
     m->gu_ok = 1u;
     if (p->cached_valid && p->cached_rot_in == m->hg.rot_in &&
+        p->cached_b_a8 == 0u &&
         p->cached_has_signs == (uint16_t)hsg &&
         (!hsg || memcmp(p->cached_gu_signs, m->g_insign, 256u) == 0)) {
         m->gu_cache_match = 1u;
@@ -1191,10 +1344,34 @@ static void moe_fitq_load_gu_meta(const uint8_t *ebase, const q4_expert_desc_t *
 
 static void moe_fitq_load_dn_meta(const uint8_t *ebase, const q4_expert_desc_t *ed,
                                   moe_fitq_meta_t *m) {
-    m->dn_ok = 0u;
+    m->dn_ok    = 0u;
+    m->d_blk128 = 0u;
+    m->d_b_a8   = 0u;
     if (!ebase || !ed || ed->down_off >= ed->total_bytes) return;
     const uint32_t d_cap = ed->total_bytes - ed->down_off;
     const uint8_t *d_base = ebase + ed->down_off;
+
+    if (m->is_fitq2) {
+        q4_fitq2_mat_hdr_t hd2;
+        if (q4_fitq2_read_validate_hdr(d_base, d_cap, ed->down_qtype, 2048u, 512u, &hd2) != Q4_OK) return;
+        if (hd2.code_id >= FITQ2_CODE_PLAIN8 || (hd2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return;
+        if (hd2.rot_out > 512u) return;
+        const uint32_t bd = q4_fitq2_eff_a8_block(512u, hd2.a8_block_size);
+        if (bd != 128u && bd != 512u) return;
+        m->d_nw = hd2.tile_words;
+        if (m->d_nw == 0u) return;
+        q4_fitq_copy_section_safe(m->dsrow_f32, d_base, hd2.srow_off, 8192u, d_cap);
+        m->has_d_in  = (hd2.flags & Q4_FITQ2_FLAG_IN_SIGNS)  ? 1u : 0u;
+        m->has_d_out = (hd2.flags & Q4_FITQ2_FLAG_OUT_SIGNS) ? 1u : 0u;
+        if (m->has_d_in)  q4_fitq_copy_section_safe(m->d_insign,  d_base, hd2.insign_off,   64u, d_cap);
+        if (m->has_d_out) q4_fitq_copy_section_safe(m->d_outsign, d_base, hd2.outsign_off, 256u, d_cap);
+        moe_fitq2_copy_hdr_to_meta(&hd2, &m->hd);
+        m->d_b_a8   = (uint16_t)bd;
+        m->d_blk128 = (bd == 128u) ? 1u : 0u;
+        m->dn_ok    = 1u;
+        return;
+    }
+
     if (q4_fitq_read_validate_hdr(d_base, d_cap, 2048u, 512u, &m->hd) != Q4_OK) return;
     /* Band-local rot_out requires rot_out <= 512 (Q4 FITQ uses 128 or 1). */
     if (m->hd.rot_out > 512u) return;
@@ -1206,6 +1383,29 @@ static void moe_fitq_load_dn_meta(const uint8_t *ebase, const q4_expert_desc_t *
     if (m->has_d_in)  q4_fitq_copy_section_safe(m->d_insign,  d_base, m->hd.insign_off,   64u, d_cap);
     if (m->has_d_out) q4_fitq_copy_section_safe(m->d_outsign, d_base, m->hd.outsign_off, 256u, d_cap);
     m->dn_ok = 1u;
+}
+
+static inline void moe_fitq2_quant_one_tok(const float *xt, uint16_t rot_in,
+                                           const uint8_t *in_signs, int is_blk128,
+                                           float *xrot_tmp, int8_t *xq_dst,
+                                           float *sc_dst, int32_t *sum_dst,
+                                           int use_hvx) {
+    if (is_blk128) {
+        memcpy(xrot_tmp, xt, 2048u * sizeof(float));
+        q4_fitq_rot_in_inplace(xrot_tmp, 2048u, rot_in, in_signs);
+        q4_fitq2_quant_blk128_i8_sum(xrot_tmp, 16u, xq_dst, sc_dst, sum_dst);
+        return;
+    }
+#ifdef __hexagon__
+    if (use_hvx && rot_in == 512u &&
+        (((uintptr_t)xt | (uintptr_t)xrot_tmp | (uintptr_t)xq_dst) & 127u) == 0u) {
+        q4_hvx_fwht512_quant_i8_sum_v81(xt, in_signs, 4u, xrot_tmp, xq_dst, sc_dst, sum_dst);
+        return;
+    }
+#endif
+    memcpy(xrot_tmp, xt, 2048u * sizeof(float));
+    q4_fitq_rot_in_inplace(xrot_tmp, 2048u, rot_in, in_signs);
+    q4_fitq2_quant_a8_blocks(xrot_tmp, 2048u, 2048u, xq_dst, sc_dst, sum_dst, use_hvx);
 }
 
 static inline void moe_fitq_quant_one_tok(const float *xt, uint16_t rot_in,
@@ -1279,12 +1479,123 @@ static inline void moe_fitq_handoff_next(moe_fitq_layer_pipe_t *p, uint32_t hi,
  *   - DDR: 192 KiB inside existing ctx->buf_fwht_rot (>= 512 KiB @ K >= 16),
  *     plus ctx->buf_moe_g and ctx->worker_dq (0 extra CDSP heap, 0 per-layer malloc!).
  * ============================================================================ */
-static inline float moe_fitq_hmx_dc_coeff(const q4_fitq_mat_hdr_t *h) {
+static inline int moe_fitq_hmx_code_supported(int is_fitq2, uint8_t code_id) {
+    if (!is_fitq2) return (code_id <= 3u) ? 1 : 0;
+    return (code_id == FITQ2_CODE_FQ1P5 ||
+            code_id == FITQ2_CODE_FQ3   ||
+            code_id == FITQ2_CODE_FQ4) ? 1 : 0;
+}
+
+static inline float moe_fitq_hmx_dc_coeff_ex(int is_fitq2, const q4_fitq_mat_hdr_t *h) {
+    if (is_fitq2) {
+        if (h->code_id == FITQ2_CODE_FQ4) {
+            return (29.0f - 28.5f) * (1.0f / 256.0f);
+        }
+        /* fq1p5 (q_center=15, centre=15.0) & fq3 (q_center=19, centre=19.0): exact zero DC! */
+        return 0.0f;
+    }
     const float q_center = (h->code_id == 3u) ? 29.0f : 128.0f;
     return (q_center - (float)h->c256 * (1.0f / 256.0f)) * (1.0f / 256.0f);
 }
 
 #ifndef __hexagon__
+static void moe_fitq2_hmx_unpack_crot_host(const uint32_t *tiles_slice,
+                                           uint8_t code_id, uint32_t nw_tile,
+                                           int8_t *wgt_base,
+                                           uint32_t kt0, uint32_t kt_cnt, uint32_t n_kt_tot,
+                                           int32_t *sum_w_512, uint32_t *l2_w_512) {
+    const uint32_t k_cols = n_kt_tot << 4;
+    const int32_t q_center = (code_id == FITQ2_CODE_FQ4) ? 29
+                           : ((code_id == FITQ2_CODE_FQ3) ? 19 : 15);
+    const fitq2_code_t *code = fitq2_code_by_id((int)code_id);
+    const size_t kt_u32 = (size_t)nw_tile * 32u;
+    memset(sum_w_512, 0, 512u * sizeof(int32_t));
+    memset(l2_w_512, 0, 512u * sizeof(uint32_t));
+    if (!code) return;
+    uint32_t tmp_w[FITQ2_MAX_TILE_WORDS];
+    uint8_t tile_u8[256] = {0};
+    for (uint32_t kt = 0u; kt < kt_cnt; ++kt) {
+        const uint32_t *tk = tiles_slice + (size_t)kt * kt_u32;
+        const uint32_t c0  = (kt0 + kt) << 4;
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            for (uint32_t w = 0u; w < nw_tile; ++w) {
+                tmp_w[w] = tk[(size_t)w * 32u + lane];
+            }
+            if (fitq2_decode_ring_s8(code, tmp_w, 256u, tile_u8, NULL) != FITQ2_OK) {
+                memset(tile_u8, 0, sizeof(tile_u8));
+            }
+            for (uint32_t tr = 0u; tr < 16u; ++tr) {
+                int8_t *dst = wgt_base + ((size_t)tr * 32u + lane) * k_cols + c0;
+                int32_t sw = 0;
+                uint32_t l2 = 0u;
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    int32_t qs = (int32_t)tile_u8[tr * 16u + c] - q_center;
+                    dst[c] = (int8_t)qs;
+                    sw += qs;
+                    l2 += (uint32_t)(qs * qs);
+                }
+                sum_w_512[tr * 32u + lane] += sw;
+                l2_w_512[tr * 32u + lane]  += l2;
+            }
+        }
+    }
+}
+
+static void moe_fitq2_hmx_build_bias_w8a16_f32_host(uint32_t *bias_64,
+                                                    const int32_t *sum_w_32,
+                                                    const uint32_t *l2_w_32,
+                                                    const float *srow_f32_32,
+                                                    float *sc_dc_64,
+                                                    const float *params_2) {
+    const float c_norm = params_2[0];
+    const float unit   = params_2[1];
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        float sqrt_l2 = (l2_w_32[c] > 0u) ? sqrtf((float)l2_w_32[c]) : 0.0f;
+        float f = c_norm * sqrt_l2 + 6.0f;
+        uint32_t fb;
+        memcpy(&fb, &f, 4);
+        int32_t p = (int32_t)(fb >> 23) - 141;
+        if (p < 0)  p = 0;
+        if (p > 15) p = 15;
+        uint32_t pu = (uint32_t)p;
+        bias_64[c] = (16u - pu) << 10;
+        int32_t half_r = (int32_t)((1u << pu) >> 1);
+        uint32_t ub = (32768u << pu) + (uint32_t)half_r - ((uint32_t)sum_w_32[c] << 7);
+        bias_64[32u + c] = ub;
+        float dc_eff = srow_f32_32[c] * unit;
+        sc_dc_64[c]       = dc_eff * (float)(1u << pu);
+        sc_dc_64[32u + c] = dc_eff;
+    }
+}
+
+static void moe_fitq2_hmx_build_bias_w8a8_f32_host(uint32_t *bias_512b,
+                                                   const int32_t *sum_w_32,
+                                                   const uint32_t *l2_w_32,
+                                                   const float *srow_f32_32,
+                                                   float *sc_dc_64,
+                                                   const float *params_2) {
+    const float c_norm = params_2[0];
+    const float unit   = params_2[1];
+    for (uint32_t c = 0u; c < 32u; ++c) {
+        float sqrt_l2 = (l2_w_32[c] > 0u) ? sqrtf((float)l2_w_32[c]) : 0.0f;
+        float f = c_norm * sqrt_l2 + 6.0f;
+        uint32_t fb;
+        memcpy(&fb, &f, 4);
+        int32_t p = (int32_t)(fb >> 23) - 141;
+        if (p < 0)  p = 0;
+        if (p > 15) p = 15;
+        uint32_t pu = (uint32_t)p;
+        uint32_t half_r = (1u << pu) >> 1;
+        uint32_t ub = (32768u << pu) + half_r - ((uint32_t)sum_w_32[c] << 7);
+        bias_512b[0u  + c] = (16u - pu) << 10;
+        bias_512b[32u + c] = ub;
+        bias_512b[64u + c] = (24u - pu) << 10;
+        bias_512b[96u + c] = ub;
+        float dc_eff = srow_f32_32[c] * unit;
+        sc_dc_64[c]       = dc_eff * (float)(1u << pu);
+        sc_dc_64[32u + c] = dc_eff;
+    }
+}
 static void moe_fitq_hmx_quant_act_u16_host(const float *src_f32, uint32_t k_cols,
                                             uint16_t *dst_u16, float *sx_out,
                                             int32_t *sum_a16_out, float *l2_a_out) {
@@ -1674,7 +1985,7 @@ static inline void moe_fitq_hmx_wait(moe_fitq_layer_pipe_t *p, int sub_rc) {
 }
 
 static inline void moe_fitq_hmx_prep1_slot(const moe_fitq_layer_pipe_t *p,
-                                           const uint32_t *tiles, uint8_t code_id,
+                                           const uint32_t *tiles, int is_fitq2, uint8_t code_id,
                                            uint32_t nw_tile, uint32_t n_kt,
                                            uint32_t wgt_slot, uint32_t part_slot,
                                            uint32_t wid, uint32_t unpack_nw) {
@@ -1688,29 +1999,46 @@ static inline void moe_fitq_hmx_prep1_slot(const moe_fitq_layer_pipe_t *p,
 #ifdef __hexagon__
     const uint32_t n_kt_packed = kt_cnt | (n_kt << 16);
     uint8_t *wgt_dst = p->hmx_wgt_crot[wgt_slot] + (size_t)kt0 * 512u;
-    switch (code_id) {
-    case 0u:
-        q4_hvx_fitq_t2_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-        break;
-    case 1u:
-        q4_hvx_fitq_t2p5_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-        break;
-    case 2u:
-        q4_hvx_fitq_t3_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-        break;
-    default: /* 3u = FITQ-t4 */
-        q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-        break;
+    if (is_fitq2) {
+        if (code_id == FITQ2_CODE_FQ1P5) {
+            q4_hvx_fitq2_fq1p5_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+        } else if (code_id == FITQ2_CODE_FQ3) {
+            q4_hvx_fitq2_fq3_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+        } else { /* FITQ2_CODE_FQ4 == FITQ-t4 bit-exact! */
+            q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+        }
+    } else {
+        switch (code_id) {
+        case 0u:
+            q4_hvx_fitq_t2_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            break;
+        case 1u:
+            q4_hvx_fitq_t2p5_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            break;
+        case 2u:
+            q4_hvx_fitq_t3_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            break;
+        default: /* 3u = FITQ-t4 */
+            q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            break;
+        }
     }
 #else
-    moe_fitq_hmx_unpack_crot_host(src_slice, code_id, nw_tile,
-                                  (int8_t *)p->hmx_wgt_crot[wgt_slot],
-                                  kt0, kt_cnt, n_kt, sw_dst, l2_dst);
+    if (is_fitq2) {
+        moe_fitq2_hmx_unpack_crot_host(src_slice, code_id, nw_tile,
+                                       (int8_t *)p->hmx_wgt_crot[wgt_slot],
+                                       kt0, kt_cnt, n_kt, sw_dst, l2_dst);
+    } else {
+        moe_fitq_hmx_unpack_crot_host(src_slice, code_id, nw_tile,
+                                      (int8_t *)p->hmx_wgt_crot[wgt_slot],
+                                      kt0, kt_cnt, n_kt, sw_dst, l2_dst);
+    }
 #endif
 }
 
 static inline void moe_fitq_hmx_prep2_slot(const moe_fitq_layer_pipe_t *p,
-                                           const uint16_t *srow_512,
+                                           int is_fitq2, const uint16_t *srow_512,
+                                           const float *srow_f32_512,
                                            uint32_t wgt_slot, uint32_t part_slot,
                                            uint32_t sc_slot, const float *bias_params,
                                            int use_w8a8, uint32_t wid, uint32_t nw,
@@ -1741,6 +2069,38 @@ static inline void moe_fitq_hmx_prep2_slot(const moe_fitq_layer_pipe_t *p,
                 }
             }
 #endif
+        }
+        if (is_fitq2) {
+            float *srow_f32_32 = (float *)srow_h32;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                srow_f32_32[lane] = srow_f32_512[lane * 16u + tr];
+            }
+            if (use_w8a8) {
+#ifdef __hexagon__
+                q4_hmx_build_fitq2_bias_w8a8_f32_v81(p->hmx_bias_buf[wgt_slot] + (size_t)tr * 128u,
+                                                     sw0, l20, srow_f32_32,
+                                                     p->hmx_sc_dc[sc_slot] + (size_t)tr * 64u,
+                                                     bias_params);
+#else
+                moe_fitq2_hmx_build_bias_w8a8_f32_host(p->hmx_bias_buf[wgt_slot] + (size_t)tr * 128u,
+                                                       sw0, l20, srow_f32_32,
+                                                       p->hmx_sc_dc[sc_slot] + (size_t)tr * 64u,
+                                                       bias_params);
+#endif
+            } else {
+#ifdef __hexagon__
+                q4_hmx_build_fitq2_bias_w8a16_f32_v81(p->hmx_bias_buf[wgt_slot] + (size_t)tr * 64u,
+                                                      sw0, l20, srow_f32_32,
+                                                      p->hmx_sc_dc[sc_slot] + (size_t)tr * 64u,
+                                                      bias_params);
+#else
+                moe_fitq2_hmx_build_bias_w8a16_f32_host(p->hmx_bias_buf[wgt_slot] + (size_t)tr * 64u,
+                                                        sw0, l20, srow_f32_32,
+                                                        p->hmx_sc_dc[sc_slot] + (size_t)tr * 64u,
+                                                        bias_params);
+#endif
+            }
+            continue;
         }
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
             srow_h32[lane] = (uint32_t)srow_512[lane * 16u + tr];
@@ -1790,23 +2150,38 @@ static inline void moe_fitq_hmx_prep1_dn4(const moe_fitq_layer_pipe_t *p,
 #ifdef __hexagon__
         const uint32_t n_kt_packed = 16u | (32u << 16);
         uint8_t *wgt_dst = w_band + (size_t)kt0 * 512u;
-        switch (m->hd.code_id) {
-        case 0u:
-            q4_hvx_fitq_t2_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-            break;
-        case 1u:
-            q4_hvx_fitq_t2p5_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-            break;
-        case 2u:
-            q4_hvx_fitq_t3_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-            break;
-        default:
-            q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
-            break;
+        if (m->is_fitq2) {
+            if (m->hd.code_id == FITQ2_CODE_FQ1P5) {
+                q4_hvx_fitq2_fq1p5_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            } else if (m->hd.code_id == FITQ2_CODE_FQ3) {
+                q4_hvx_fitq2_fq3_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            } else {
+                q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+            }
+        } else {
+            switch (m->hd.code_id) {
+            case 0u:
+                q4_hvx_fitq_t2_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+                break;
+            case 1u:
+                q4_hvx_fitq_t2p5_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+                break;
+            case 2u:
+                q4_hvx_fitq_t3_unpack_crot_s8_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+                break;
+            default:
+                q4_hvx_fitq_t4_unpack_crot_sym_v81(src_slice, wgt_dst, n_kt_packed, sw_dst, l2_dst);
+                break;
+            }
         }
 #else
-        moe_fitq_hmx_unpack_crot_host(src_slice, m->hd.code_id, m->d_nw,
-                                      (int8_t *)w_band, kt0, 16u, 32u, sw_dst, l2_dst);
+        if (m->is_fitq2) {
+            moe_fitq2_hmx_unpack_crot_host(src_slice, m->hd.code_id, m->d_nw,
+                                           (int8_t *)w_band, kt0, 16u, 32u, sw_dst, l2_dst);
+        } else {
+            moe_fitq_hmx_unpack_crot_host(src_slice, m->hd.code_id, m->d_nw,
+                                          (int8_t *)w_band, kt0, 16u, 32u, sw_dst, l2_dst);
+        }
 #endif
     }
 }
@@ -1836,11 +2211,44 @@ static inline void moe_fitq_hmx_prep2_dn4(const moe_fitq_layer_pipe_t *p,
             l20[c] += l21[c];
         }
 #endif
+        uint32_t *bias_b = bias_dn_b0 + (size_t)b * 2048u; /* 8 KiB stride */
+        if (m->is_fitq2) {
+            const float *srow_fb = m->dsrow_f32 + (size_t)b * 512u;
+            float *srow_f32_32 = (float *)srow_h32;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                srow_f32_32[lane] = srow_fb[lane * 16u + tr];
+            }
+            if (use_w8a8) {
+#ifdef __hexagon__
+                q4_hmx_build_fitq2_bias_w8a8_f32_v81(bias_b + (size_t)tr * 128u,
+                                                     sw0, l20, srow_f32_32,
+                                                     p->hmx_sc_dc[b] + (size_t)tr * 64u,
+                                                     bias_params_d);
+#else
+                moe_fitq2_hmx_build_bias_w8a8_f32_host(bias_b + (size_t)tr * 128u,
+                                                       sw0, l20, srow_f32_32,
+                                                       p->hmx_sc_dc[b] + (size_t)tr * 64u,
+                                                       bias_params_d);
+#endif
+            } else {
+#ifdef __hexagon__
+                q4_hmx_build_fitq2_bias_w8a16_f32_v81(bias_b + (size_t)tr * 64u,
+                                                      sw0, l20, srow_f32_32,
+                                                      p->hmx_sc_dc[b] + (size_t)tr * 64u,
+                                                      bias_params_d);
+#else
+                moe_fitq2_hmx_build_bias_w8a16_f32_host(bias_b + (size_t)tr * 64u,
+                                                        sw0, l20, srow_f32_32,
+                                                        p->hmx_sc_dc[b] + (size_t)tr * 64u,
+                                                        bias_params_d);
+#endif
+            }
+            continue;
+        }
         const uint16_t *srow_b = m->dsrow + (size_t)b * 512u;
         for (uint32_t lane = 0u; lane < 32u; ++lane) {
             srow_h32[lane] = (uint32_t)srow_b[lane * 16u + tr];
         }
-        uint32_t *bias_b = bias_dn_b0 + (size_t)b * 2048u; /* 8 KiB stride */
         if (use_w8a8) {
 #ifdef __hexagon__
             q4_hmx_build_fitq_bias_w8a8_v81(bias_b + (size_t)tr * 128u,
@@ -2044,8 +2452,8 @@ static inline float moe_fitq_hmx_pack_gu_act_chunk(const moe_fitq_layer_pipe_t *
     float *dc_g_arr   = p->hmx_dc_g[act_slot];
     float *dc_u_arr   = p->hmx_dc_u[act_slot];
     const float dc_mul = use_w8a8 ? 256.0f : 1.0f;
-    const float dc_g   = moe_fitq_hmx_dc_coeff(&m->hg) * dc_mul;
-    const float dc_u   = moe_fitq_hmx_dc_coeff(&m->hu) * dc_mul;
+    const float dc_g   = moe_fitq_hmx_dc_coeff_ex(m->is_fitq2, &m->hg) * dc_mul;
+    const float dc_u   = moe_fitq_hmx_dc_coeff_ex(m->is_fitq2, &m->hu) * dc_mul;
     float local_max_l2 = 0.0f;
 
     if (use_w8a8) {
@@ -2149,7 +2557,7 @@ static inline float moe_fitq_hmx_h4_store_chunk(const moe_fitq_layer_pipe_t *p,
     const int has_urot = (m->hu.rot_out > 1u || m->has_uos) ? 1 : 0;
     const uint8_t *uos = m->has_uos ? m->uos : NULL;
     const uint8_t *dsg = m->has_d_in ? m->d_insign : NULL;
-    const float dc_d   = moe_fitq_hmx_dc_coeff(&m->hd) * 256.0f;
+    const float dc_d   = moe_fitq_hmx_dc_coeff_ex(m->is_fitq2, &m->hd) * 256.0f;
     const float *sc_u  = p->hmx_sc_dc[1];
     const float *sx_u  = p->hmx_sx_m[act_slot];
     const float *dc_u  = p->hmx_dc_u[act_slot];
@@ -2264,8 +2672,8 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert_stationary(
     const float bp_u[2] = { c_norm_gu, m->hu.unit_f32 };
 
     /* Work A0: Unpack gate(wgt[0], part[0]) + up(wgt[1], part[1]) + pack chunk 0 act + dn_meta */
-    moe_fitq_hmx_prep1_slot(p, g_tiles, m->hg.code_id, m->g_nw, 128u, 0u, 0u, wid, unpack_nw_gu);
-    moe_fitq_hmx_prep1_slot(p, u_tiles, m->hu.code_id, m->u_nw, 128u, 1u, 1u, wid, unpack_nw_gu);
+    moe_fitq_hmx_prep1_slot(p, g_tiles, m->is_fitq2, m->hg.code_id, m->g_nw, 128u, 0u, 0u, wid, unpack_nw_gu);
+    moe_fitq_hmx_prep1_slot(p, u_tiles, m->is_fitq2, m->hu.code_id, m->u_nw, 128u, 1u, 1u, wid, unpack_nw_gu);
     (void)moe_fitq_hmx_pack_gu_act_chunk(p, grp, m, 0u, 64u, 0u, 1, wid, nw);
     if (wid == 0u) {
         moe_fitq_load_dn_meta(ebase, ed, m);
@@ -2274,7 +2682,8 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert_stationary(
     if (q4_submk_barrier(&p->bar, wid, n_other, seq) != Q4_OK) return -1;
 
     const uint32_t *d_tiles = m->dn_ok ? (const uint32_t *)(d_base + m->hd.tiles_off) : NULL;
-    int dn_hmx_ok = (m->dn_ok && m->hd.code_id <= 3u && m->hd.rot_out <= 512u && d_tiles != NULL) ? 1 : 0;
+    int dn_hmx_ok = (m->dn_ok && moe_fitq_hmx_code_supported(m->is_fitq2, m->hd.code_id) &&
+                     m->hd.rot_out <= 512u && d_tiles != NULL) ? 1 : 0;
 #ifdef __hexagon__
     if (dn_hmx_ok && (((uintptr_t)d_tiles & 127u) != 0u)) dn_hmx_ok = 0;
 #endif
@@ -2289,8 +2698,8 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert_stationary(
     if (wid == 0u) p->ctx->moe_hmx_experts_run++;
 
     /* Work A1: Build BOTH gate & up biases ONCE for all chunks! */
-    moe_fitq_hmx_prep2_slot(p, m->gsrow, 0u, 0u, 0u, bp_g, 1, wid, nw, unpack_nw_gu);
-    moe_fitq_hmx_prep2_slot(p, m->usrow, 1u, 1u, 1u, bp_u, 1, wid, nw, unpack_nw_gu);
+    moe_fitq_hmx_prep2_slot(p, m->is_fitq2, m->gsrow, m->gsrow_f32, 0u, 0u, 0u, bp_g, 1, wid, nw, unpack_nw_gu);
+    moe_fitq_hmx_prep2_slot(p, m->is_fitq2, m->usrow, m->usrow_f32, 1u, 1u, 1u, bp_u, 1, wid, nw, unpack_nw_gu);
     if (wid == 0u) {
         __atomic_store_n(&p->dyn_gate[0].v, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&p->dyn_gate[1].v, 0u, __ATOMIC_RELAXED);
@@ -2452,7 +2861,7 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
 
         /* Work 0: Fused H0 (M1 U8 cache hit or quant -> act_crot[0]) + gate prep1(wgt[0], part[0]) + dn_meta */
         p->hmx_w_max_l2[wid] = moe_fitq_hmx_pack_gu_act_chunk(p, grp, m, m0, cm, 0u, use_w8a8, wid, nw);
-        moe_fitq_hmx_prep1_slot(p, g_tiles, m->hg.code_id, m->g_nw, 128u, 0u, 0u, wid, unpack_nw_gu);
+        moe_fitq_hmx_prep1_slot(p, g_tiles, m->is_fitq2, m->hg.code_id, m->g_nw, 128u, 0u, 0u, wid, unpack_nw_gu);
         if (wid == 0u) {
             if (m0 == 0u) moe_fitq_load_dn_meta(ebase, ed, m);
             p->hmx_err = Q4_OK;
@@ -2463,7 +2872,8 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
         if (q4_submk_barrier(&p->bar, wid, n_other, seq) != Q4_OK) return -1; /* BARRIER 1 */
 
         const uint32_t *d_tiles = m->dn_ok ? (const uint32_t *)(d_base + m->hd.tiles_off) : NULL;
-        int dn_hmx_ok = (m->dn_ok && m->hd.code_id <= 3u && m->hd.rot_out <= 512u && d_tiles != NULL) ? 1 : 0;
+        int dn_hmx_ok = (m->dn_ok && moe_fitq_hmx_code_supported(m->is_fitq2, m->hd.code_id) &&
+                         m->hd.rot_out <= 512u && d_tiles != NULL) ? 1 : 0;
 #ifdef __hexagon__
         if (dn_hmx_ok && (((uintptr_t)d_tiles & 127u) != 0u)) dn_hmx_ok = 0;
 #endif
@@ -2486,8 +2896,8 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
         const float bp_u[2] = { c_norm_gu, m->hu.unit_f32 };
 
         /* Work 1: gate prep2(part[0] -> bias[0], sc_dc[0]) + up prep1(wgt[1], part[1]) */
-        moe_fitq_hmx_prep2_slot(p, m->gsrow, 0u, 0u, 0u, bp_g, use_w8a8, wid, nw, unpack_nw_gu);
-        moe_fitq_hmx_prep1_slot(p, u_tiles, m->hu.code_id, m->u_nw, 128u, 1u, 1u, wid, unpack_nw_gu);
+        moe_fitq_hmx_prep2_slot(p, m->is_fitq2, m->gsrow, m->gsrow_f32, 0u, 0u, 0u, bp_g, use_w8a8, wid, nw, unpack_nw_gu);
+        moe_fitq_hmx_prep1_slot(p, u_tiles, m->is_fitq2, m->hu.code_id, m->u_nw, 128u, 1u, 1u, wid, unpack_nw_gu);
         if (q4_submk_barrier(&p->bar, wid, n_other, seq) != Q4_OK) return -1; /* BARRIER 2 */
 
         /* Work 2: Thread-9 HMX(gate -> out_crot[0]) || 8T up prep2(part[1] -> bias[1], sc_dc[1]) */
@@ -2498,7 +2908,7 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
                                                 p->hmx_out_crot[0], p->hmx_bias_buf[0],
                                                 n_m32, 2048u, 1u, use_w8a8);
             }
-            moe_fitq_hmx_prep2_slot(p, m->usrow, 1u, 1u, 1u, bp_u, use_w8a8, wid, nw, unpack_nw_gu);
+            moe_fitq_hmx_prep2_slot(p, m->is_fitq2, m->usrow, m->usrow_f32, 1u, 1u, 1u, bp_u, use_w8a8, wid, nw, unpack_nw_gu);
             if (wid == 0u) moe_fitq_hmx_wait(p, sub_rc);
             if (q4_submk_barrier(&p->bar, wid, n_other, seq) != Q4_OK) return -1; /* BARRIER 3 */
             if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return -1;
@@ -2527,7 +2937,7 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
             const int has_urot = (m->hu.rot_out > 1u || m->has_uos) ? 1 : 0;
             const uint8_t *uos = m->has_uos ? m->uos : NULL;
             const uint8_t *dsg = m->has_d_in ? m->d_insign : NULL;
-            const float dc_d   = moe_fitq_hmx_dc_coeff(&m->hd) * (use_w8a8 ? 256.0f : 1.0f);
+            const float dc_d   = moe_fitq_hmx_dc_coeff_ex(m->is_fitq2, &m->hd) * (use_w8a8 ? 256.0f : 1.0f);
             const float *sc_u  = p->hmx_sc_dc[1];
             const float *sx_u  = p->hmx_sx_m[0];
             const float *dc_u  = p->hmx_dc_u[0];
@@ -2697,6 +3107,102 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
     return Q4_OK;
 }
 
+/* v4.1: Unified Stage 2A (gate/up reduce + FTQ1/FTQ2 epilogue + rot_out) helper. */
+static inline void moe_fitq_stage2a_finish_one(
+        const moe_fitq_layer_pipe_t *p, const moe_fitq_meta_t *m,
+        int is_up, uint32_t base_slot, uint32_t n_sp, uint32_t step, uint32_t s,
+        float sc_s, int32_t sm_s, float *out_512) {
+    const q4_fitq_mat_hdr_t *h = is_up ? &m->hu : &m->hg;
+    const uint8_t *os = is_up ? (m->has_uos ? m->uos : NULL)
+                              : (m->has_gos ? m->gos : NULL);
+    if (m->is_fitq2 && m->g_blk128) {
+        float *fa = p->f32_acc_pool + ((size_t)base_slot * step + s) * 512u;
+        for (uint32_t sp = 1u; sp < n_sp; ++sp) {
+            q4_fitq2_f32_acc_add_512(fa, p->f32_acc_pool + ((size_t)(base_slot + sp) * step + s) * 512u);
+        }
+        q4_fitq2_blk128_finish_f32_512(fa, is_up ? m->usrow_f32 : m->gsrow_f32,
+                                       h->unit_f32, out_512, p->use_hvx_base);
+    } else {
+        int32_t *ia = p->fq_ws->acc + ((size_t)base_slot * step + s) * 512u;
+        for (uint32_t sp = 1u; sp < n_sp; ++sp) {
+            q4_fitq_acc_add_512(ia, p->fq_ws->acc + ((size_t)(base_slot + sp) * step + s) * 512u);
+        }
+        if (m->is_fitq2) {
+            q4_fitq2_epilogue_f32_512(ia, is_up ? m->usrow_f32 : m->gsrow_f32,
+                                      sc_s * h->unit_f32, sm_s, h->c256, out_512, p->use_hvx_base);
+        } else {
+            q4_hvx_fitq_epilogue_512_v81(ia, is_up ? m->usrow : m->gsrow,
+                                         sc_s * h->unit_f32, sm_s, h->c256, out_512);
+        }
+    }
+    if (h->rot_out > 1u || os != NULL) {
+        q4_fitq_rot_out_inplace(out_512, 512u, h->rot_out, os);
+    }
+}
+
+/* v4.1: Unified Stage 4 (down band reduce + FTQ1/FTQ2 epilogue + rot_out + scatter) helper. */
+static inline void moe_fitq_stage4_finish_band(
+        const moe_fitq_layer_pipe_t *p, const moe_fitq_meta_t *m,
+        const moe_group_t *grp, uint32_t b, uint32_t base_slot, uint32_t n_sp,
+        uint32_t step, uint32_t t0, uint32_t s, float *tmp_b, int allow_hvx_scatter) {
+    if (m->is_fitq2 && m->d_blk128) {
+        float *fa = p->f32_acc_pool + ((size_t)base_slot * step + s) * 512u;
+        for (uint32_t sp = 1u; sp < n_sp; ++sp) {
+            q4_fitq2_f32_acc_add_512(fa, p->f32_acc_pool + ((size_t)(base_slot + sp) * step + s) * 512u);
+        }
+        q4_fitq2_blk128_finish_f32_512(fa, m->dsrow_f32 + (size_t)b * 512u,
+                                       m->hd.unit_f32, tmp_b, p->use_hvx_base);
+    } else {
+        int32_t *ia = p->fq_ws->acc + ((size_t)base_slot * step + s) * 512u;
+        for (uint32_t sp = 1u; sp < n_sp; ++sp) {
+            q4_fitq_acc_add_512(ia, p->fq_ws->acc + ((size_t)(base_slot + sp) * step + s) * 512u);
+        }
+        if (m->is_fitq2) {
+            q4_fitq2_epilogue_f32_512(ia, m->dsrow_f32 + (size_t)b * 512u,
+                                      p->dn_sc_strip[s] * m->hd.unit_f32,
+                                      p->dn_sum_strip[s], m->hd.c256, tmp_b, p->use_hvx_base);
+        } else {
+            q4_hvx_fitq_epilogue_512_v81(ia, m->dsrow + (size_t)b * 512u,
+                                         p->dn_sc_strip[s] * m->hd.unit_f32,
+                                         p->dn_sum_strip[s], m->hd.c256, tmp_b);
+        }
+    }
+    if (m->hd.rot_out > 1u || m->has_d_out) {
+        q4_fitq_rot_out_inplace(tmp_b, 512u, m->hd.rot_out,
+                                m->has_d_out ? (m->d_outsign + (size_t)b * 64u) : NULL);
+    }
+    const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
+    const float    w   = moe_pipe_grp_w(p, grp, t0 + s);
+    if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[t0 + s] < p->top_k &&
+        p->top_k <= Q4_MOE_MAX_TOP_K) {
+        const uint32_t sl = grp->tok_slot[t0 + s];
+        float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)b * 512u;
+#ifdef __hexagon__
+        if (allow_hvx_scatter) {
+            q4_hvx_scale_copy_f32(dst, tmp_b, w, 512u);
+        } else
+#else
+        (void)allow_hvx_scatter;
+#endif
+        {
+            for (uint32_t d = 0u; d < 512u; d++) dst[d] = w * tmp_b[d];
+        }
+        if (b == 0u) {
+            __atomic_fetch_or(&p->slot_mask[tok], (uint16_t)(1u << sl), __ATOMIC_RELAXED);
+        }
+    } else {
+        float *dst = p->y_routed + (size_t)tok * 2048u + (size_t)b * 512u;
+#ifdef __hexagon__
+        if (allow_hvx_scatter && (((uintptr_t)dst | (uintptr_t)tmp_b) & 127u) == 0u) {
+            q4_hvx_vec_axpy_f32_v81(dst, tmp_b, w, 512u);
+        } else
+#endif
+        {
+            for (uint32_t d = 0u; d < 512u; d++) dst[d] += w * tmp_b[d];
+        }
+    }
+}
+
 static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     moe_fitq_layer_pipe_t *p = (moe_fitq_layer_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
@@ -2753,20 +3259,29 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
     if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
-    /* Parallel layer-shared x_in[0..batch_k-1] FWHT+quant ONCE for all hit FITQ experts!
-     * Note: read need_layer_quant / need_u8_layer_quant as immutable barrier-guarded flags. */
+    /* Parallel layer-shared x_in[0..batch_k-1] FWHT+quant ONCE for all hit FITQ1/FITQ2 experts! */
     if (p->need_layer_quant || p->need_u8_layer_quant) {
         const moe_fitq_meta_t *m0 = &p->meta[0];
         const uint8_t *sg0 = m0->has_g_in ? m0->g_insign : NULL;
         if (p->need_layer_quant) {
             for (uint32_t t = wid; t < p->batch_k; t += nw) {
-                moe_fitq_quant_one_tok(p->x_in + (size_t)t * 2048u, m0->hg.rot_in, sg0,
-                                       my_xrot, p->gu_xq_all + (size_t)t * 2048u,
-                                       &p->gu_sc_all[t], &p->gu_sum_all[t], p->use_hvx_base);
+                if (m0->is_fitq2) {
+                    moe_fitq2_quant_one_tok(p->x_in + (size_t)t * 2048u, m0->hg.rot_in, sg0,
+                                            m0->g_blk128, my_xrot,
+                                            p->gu_xq_all + (size_t)t * 2048u,
+                                            m0->g_blk128 ? (p->gu_sc_blk_all + (size_t)t * 16u) : &p->gu_sc_all[t],
+                                            m0->g_blk128 ? (p->gu_sum_blk_all + (size_t)t * 16u) : &p->gu_sum_all[t],
+                                            p->use_hvx_base);
+                } else {
+                    moe_fitq_quant_one_tok(p->x_in + (size_t)t * 2048u, m0->hg.rot_in, sg0,
+                                           my_xrot, p->gu_xq_all + (size_t)t * 2048u,
+                                           &p->gu_sc_all[t], &p->gu_sum_all[t], p->use_hvx_base);
+                }
             }
             if (wid == 0u) {
                 p->cached_rot_in    = m0->hg.rot_in;
                 p->cached_has_signs = (uint16_t)m0->has_g_in;
+                p->cached_b_a8      = m0->is_fitq2 ? m0->g_b_a8 : 0u;
                 if (m0->has_g_in) memcpy(p->cached_gu_signs, m0->g_insign, 256u);
                 p->cached_valid     = 1;
             }
@@ -2820,9 +3335,10 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
         const int use_hvx_gu = (p->use_hvx_base &&
                                 ((((uintptr_t)g_tiles | (uintptr_t)u_tiles) & 127u) == 0u));
 
-        /* Wave 3A (P3): Raise HMX gate M >= 6 so DFlash2 B=8 verify cold experts (M=1..5) stay on HVX! */
+        /* Wave 3A (P3) + v4.1 FTQ2: Deep-HMX gate M >= 6 for FITQ1 (t2/t2p5/t3/t4) AND FTQ2 (fq1p5/fq3/fq4)! */
         if (p->use_hmx_moe && nt >= 6u &&
-            m->hg.code_id <= 3u && m->hu.code_id <= 3u &&
+            moe_fitq_hmx_code_supported(m->is_fitq2, m->hg.code_id) &&
+            moe_fitq_hmx_code_supported(m->is_fitq2, m->hu.code_id) &&
             m->hg.rot_out <= 512u && m->hu.rot_out <= 512u
 #ifdef __hexagon__
             && use_hvx_gu
@@ -2843,47 +3359,127 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             const int is_last_strip  = (t0 + step_real >= nt) ? 1 : 0;
 
             /* Activation strip gather or per-expert fallback quant (0 copy when step==1 & hit!) */
-            const int8_t *cur_xq;
+            const int8_t  *cur_xq;
+            const float   *cur_sc_blk  = p->gu_sc_blk_strip;
+            const int32_t *cur_sum_blk = p->gu_sum_blk_strip;
             if (step == 1u && m->gu_cache_match) {
-                cur_xq = p->gu_xq_all + (size_t)moe_pipe_grp_tok(p, grp, t0) * 2048u;
+                const uint32_t tok0 = moe_pipe_grp_tok(p, grp, t0);
+                cur_xq = p->gu_xq_all + (size_t)tok0 * 2048u;
+                if (m->is_fitq2 && m->g_blk128) {
+                    cur_sc_blk  = p->gu_sc_blk_all  + (size_t)tok0 * 16u;
+                    cur_sum_blk = p->gu_sum_blk_all + (size_t)tok0 * 16u;
+                }
             } else {
                 if (m->gu_cache_match) {
                     for (uint32_t s = wid; s < step_real; s += nw) {
                         uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
                         memcpy(p->gu_xq_strip + (size_t)s * 2048u,
                                p->gu_xq_all + (size_t)tok * 2048u, 2048u);
-                        p->gu_sc_strip[s]  = p->gu_sc_all[tok];
-                        p->gu_sum_strip[s] = p->gu_sum_all[tok];
+                        if (m->is_fitq2 && m->g_blk128) {
+                            memcpy(p->gu_sc_blk_strip + (size_t)s * 16u,
+                                   p->gu_sc_blk_all + (size_t)tok * 16u, 16u * sizeof(float));
+                            memcpy(p->gu_sum_blk_strip + (size_t)s * 16u,
+                                   p->gu_sum_blk_all + (size_t)tok * 16u, 16u * sizeof(int32_t));
+                        } else {
+                            p->gu_sc_strip[s]  = p->gu_sc_all[tok];
+                            p->gu_sum_strip[s] = p->gu_sum_all[tok];
+                        }
                     }
                 } else {
                     const uint8_t *sg = m->has_g_in ? m->g_insign : NULL;
                     for (uint32_t s = wid; s < step_real; s += nw) {
                         uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
-                        moe_fitq_quant_one_tok(p->x_in + (size_t)tok * 2048u, m->hg.rot_in, sg,
-                                               my_xrot, p->gu_xq_strip + (size_t)s * 2048u,
-                                               &p->gu_sc_strip[s], &p->gu_sum_strip[s],
-                                               p->use_hvx_base);
+                        if (m->is_fitq2) {
+                            moe_fitq2_quant_one_tok(p->x_in + (size_t)tok * 2048u, m->hg.rot_in, sg,
+                                                    m->g_blk128, my_xrot,
+                                                    p->gu_xq_strip + (size_t)s * 2048u,
+                                                    m->g_blk128 ? (p->gu_sc_blk_strip + (size_t)s * 16u) : &p->gu_sc_strip[s],
+                                                    m->g_blk128 ? (p->gu_sum_blk_strip + (size_t)s * 16u) : &p->gu_sum_strip[s],
+                                                    p->use_hvx_base);
+                        } else {
+                            moe_fitq_quant_one_tok(p->x_in + (size_t)tok * 2048u, m->hg.rot_in, sg,
+                                                   my_xrot, p->gu_xq_strip + (size_t)s * 2048u,
+                                                   &p->gu_sc_strip[s], &p->gu_sum_strip[s],
+                                                   p->use_hvx_base);
+                        }
                     }
                 }
                 if (step_real == 3u && wid == ((nw > 3u) ? 3u : 0u)) {
                     memset(p->gu_xq_strip + 3u * 2048u, 0, 2048u);
-                    p->gu_sc_strip[3]  = 0.0f;
-                    p->gu_sum_strip[3] = 0;
+                    if (m->is_fitq2 && m->g_blk128) {
+                        memset(p->gu_sc_blk_strip + 3u * 16u, 0, 16u * sizeof(float));
+                        memset(p->gu_sum_blk_strip + 3u * 16u, 0, 16u * sizeof(int32_t));
+                    } else {
+                        p->gu_sc_strip[3]  = 0.0f;
+                        p->gu_sum_strip[3] = 0;
+                    }
                 }
                 if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
                 cur_xq = p->gu_xq_strip;
             }
 
             /* STAGE 1: Gate + Up GEMV (all 8 HVX workers on v81, all 6 HVX workers on v79; 0 scalar VTCM) */
-            if (nw == 8u) {
+            if (m->is_fitq2 && m->g_blk128) {
+                if (nw == 8u) {
+                    const int is_u     = (wid >= 4u) ? 1 : 0;
+                    const uint32_t sp  = is_u ? (wid - 4u) : wid;
+                    const uint32_t b0  = sp * 4u;
+                    const uint32_t kt0 = b0 * 8u;
+                    const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
+                    const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
+                    q4_fitq2_run_blk128_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                              cur_xq + (size_t)b0 * 128u, 2048u,
+                                              cur_sc_blk + b0, cur_sum_blk + b0, 16u,
+                                              p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                              p->f32_acc_pool + (size_t)wid * step * 512u,
+                                              4u, step, use_hvx_gu, 0u);
+                } else if (nw == 6u) {
+                    static const uint32_t b6_off[3] = { 0u, 6u, 11u };
+                    static const uint32_t b6_cnt[3] = { 6u, 5u, 5u };
+                    const int is_u     = (wid >= 3u) ? 1 : 0;
+                    const uint32_t sp  = is_u ? (wid - 3u) : wid;
+                    const uint32_t b0  = b6_off[sp];
+                    const uint32_t nb  = b6_cnt[sp];
+                    const uint32_t kt0 = b0 * 8u;
+                    const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
+                    const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
+                    q4_fitq2_run_blk128_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                              cur_xq + (size_t)b0 * 128u, 2048u,
+                                              cur_sc_blk + b0, cur_sum_blk + b0, 16u,
+                                              p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                              p->f32_acc_pool + (size_t)wid * step * 512u,
+                                              nb, step, use_hvx_gu, 0u);
+                } else {
+                    for (uint32_t tid = 0u; tid < 8u; tid++) {
+                        const int is_u     = (tid >= 4u) ? 1 : 0;
+                        const uint32_t sp  = is_u ? (tid - 4u) : tid;
+                        const uint32_t b0  = sp * 4u;
+                        const uint32_t kt0 = b0 * 8u;
+                        const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
+                        const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
+                        q4_fitq2_run_blk128_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                                  cur_xq + (size_t)b0 * 128u, 2048u,
+                                                  cur_sc_blk + b0, cur_sum_blk + b0, 16u,
+                                                  p->blk_acc_tmp,
+                                                  p->f32_acc_pool + (size_t)tid * step * 512u,
+                                                  4u, step, use_hvx_gu, 0u);
+                    }
+                }
+            } else if (nw == 8u) {
                 const int is_u     = (wid >= 4u) ? 1 : 0;
                 const uint32_t sp  = is_u ? (wid - 4u) : wid;
                 const uint32_t kt0 = sp * 32u;
                 const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
                 const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
-                q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
-                                  cur_xq + (size_t)kt0 * 16u, 2048u,
-                                  acc_pool + (size_t)wid * step * 512u, 32u, step, use_hvx_gu);
+                if (m->is_fitq2) {
+                    q4_fitq2_run_whole_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                             cur_xq + (size_t)kt0 * 16u, 2048u,
+                                             acc_pool + (size_t)wid * step * 512u, 32u, step, use_hvx_gu, 0u);
+                } else {
+                    q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                      cur_xq + (size_t)kt0 * 16u, 2048u,
+                                      acc_pool + (size_t)wid * step * 512u, 32u, step, use_hvx_gu);
+                }
             } else if (nw == 6u) {
                 static const uint32_t k6_off[3] = { 0u, 44u, 86u };
                 static const uint32_t k6_cnt[3] = { 44u, 42u, 42u };
@@ -2893,9 +3489,15 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint32_t ktc = k6_cnt[sp];
                 const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
                 const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
-                q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
-                                  cur_xq + (size_t)kt0 * 16u, 2048u,
-                                  acc_pool + (size_t)wid * step * 512u, ktc, step, use_hvx_gu);
+                if (m->is_fitq2) {
+                    q4_fitq2_run_whole_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                             cur_xq + (size_t)kt0 * 16u, 2048u,
+                                             acc_pool + (size_t)wid * step * 512u, ktc, step, use_hvx_gu, 0u);
+                } else {
+                    q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                      cur_xq + (size_t)kt0 * 16u, 2048u,
+                                      acc_pool + (size_t)wid * step * 512u, ktc, step, use_hvx_gu);
+                }
             } else {
                 for (uint32_t tid = 0u; tid < 8u; tid++) {
                     const int is_u     = (tid >= 4u) ? 1 : 0;
@@ -2903,9 +3505,15 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const uint32_t kt0 = sp * 32u;
                     const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
                     const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
-                    q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
-                                      cur_xq + (size_t)kt0 * 16u, 2048u,
-                                      acc_pool + (size_t)tid * step * 512u, 32u, step, use_hvx_gu);
+                    if (m->is_fitq2) {
+                        q4_fitq2_run_whole_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                                 cur_xq + (size_t)kt0 * 16u, 2048u,
+                                                 acc_pool + (size_t)tid * step * 512u, 32u, step, use_hvx_gu, 0u);
+                    } else {
+                        q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                          cur_xq + (size_t)kt0 * 16u, 2048u,
+                                          acc_pool + (size_t)tid * step * 512u, 32u, step, use_hvx_gu);
+                    }
                 }
             }
             if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
@@ -2917,60 +3525,26 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const float sc0   = m->gu_cache_match ? p->gu_sc_all[tok]  : p->gu_sc_strip[0];
                     const int32_t sm0 = m->gu_cache_match ? p->gu_sum_all[tok] : p->gu_sum_strip[0];
                     if (wid == 0u) {
-                        int32_t *ga = acc_pool;
-                        q4_fitq_acc_add_512(ga, acc_pool + 512u);
-                        q4_fitq_acc_add_512(ga, acc_pool + 1024u);
-                        q4_fitq_acc_add_512(ga, acc_pool + 1536u);
-                        q4_hvx_fitq_epilogue_512_v81(ga, m->gsrow, sc0 * m->hg.unit_f32, sm0,
-                                                     m->hg.c256, p->g_buf);
-                        if (m->hg.rot_out > 1u || m->has_gos) {
-                            q4_fitq_rot_out_inplace(p->g_buf, 512u, m->hg.rot_out,
-                                                    m->has_gos ? m->gos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 0, 0u, 4u, 1u, 0u, sc0, sm0, p->g_buf);
                     } else if (wid == 1u) {
-                        int32_t *ua = acc_pool + 4u * 512u;
-                        q4_fitq_acc_add_512(ua, acc_pool + 5u * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + 6u * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + 7u * 512u);
-                        q4_hvx_fitq_epilogue_512_v81(ua, m->usrow, sc0 * m->hu.unit_f32, sm0,
-                                                     m->hu.c256, p->u_buf);
-                        if (m->hu.rot_out > 1u || m->has_uos) {
-                            q4_fitq_rot_out_inplace(p->u_buf, 512u, m->hu.rot_out,
-                                                    m->has_uos ? m->uos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 1, 4u, 4u, 1u, 0u, sc0, sm0, p->u_buf);
                     } else if (wid == 2u && t0 == 0u) {
                         moe_fitq_load_dn_meta(ebase, ed, m);
                     }
                 } else { /* step == 2 or 4 (step_real in {2, 3, 4}) */
                     if (wid < step_real) {
                         const uint32_t s = wid;
-                        int32_t *ga = acc_pool + (size_t)s * 512u;
-                        q4_fitq_acc_add_512(ga, acc_pool + ((size_t)1u * step + s) * 512u);
-                        q4_fitq_acc_add_512(ga, acc_pool + ((size_t)2u * step + s) * 512u);
-                        q4_fitq_acc_add_512(ga, acc_pool + ((size_t)3u * step + s) * 512u);
-                        float *gy = p->g_buf + (size_t)s * 512u;
-                        q4_hvx_fitq_epilogue_512_v81(ga, m->gsrow, p->gu_sc_strip[s] * m->hg.unit_f32,
-                                                     p->gu_sum_strip[s], m->hg.c256, gy);
-                        if (m->hg.rot_out > 1u || m->has_gos) {
-                            q4_fitq_rot_out_inplace(gy, 512u, m->hg.rot_out,
-                                                    m->has_gos ? m->gos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 0, 0u, 4u, step, s,
+                                                    p->gu_sc_strip[s], p->gu_sum_strip[s],
+                                                    p->g_buf + (size_t)s * 512u);
                         if (step_real == 4u && wid == 0u && t0 == 0u) {
                             moe_fitq_load_dn_meta(ebase, ed, m);
                         }
                     } else if (wid >= 4u && (wid - 4u) < step_real) {
                         const uint32_t s = wid - 4u;
-                        int32_t *ua = acc_pool + ((size_t)4u * step + s) * 512u;
-                        q4_fitq_acc_add_512(ua, acc_pool + ((size_t)5u * step + s) * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + ((size_t)6u * step + s) * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + ((size_t)7u * step + s) * 512u);
-                        float *uy = p->u_buf + (size_t)s * 512u;
-                        q4_hvx_fitq_epilogue_512_v81(ua, m->usrow, p->gu_sc_strip[s] * m->hu.unit_f32,
-                                                     p->gu_sum_strip[s], m->hu.c256, uy);
-                        if (m->hu.rot_out > 1u || m->has_uos) {
-                            q4_fitq_rot_out_inplace(uy, 512u, m->hu.rot_out,
-                                                    m->has_uos ? m->uos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 1, 4u, 4u, step, s,
+                                                    p->gu_sc_strip[s], p->gu_sum_strip[s],
+                                                    p->u_buf + (size_t)s * 512u);
                     } else if (t0 == 0u && ((step_real == 2u && wid == 2u) || (step_real == 3u && wid == 3u))) {
                         moe_fitq_load_dn_meta(ebase, ed, m);
                     }
@@ -2981,25 +3555,9 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const float sc0   = m->gu_cache_match ? p->gu_sc_all[tok]  : p->gu_sc_strip[0];
                     const int32_t sm0 = m->gu_cache_match ? p->gu_sum_all[tok] : p->gu_sum_strip[0];
                     if (wid == 0u) {
-                        int32_t *ga = acc_pool;
-                        q4_fitq_acc_add_512(ga, acc_pool + 512u);
-                        q4_fitq_acc_add_512(ga, acc_pool + 1024u);
-                        q4_hvx_fitq_epilogue_512_v81(ga, m->gsrow, sc0 * m->hg.unit_f32, sm0,
-                                                     m->hg.c256, p->g_buf);
-                        if (m->hg.rot_out > 1u || m->has_gos) {
-                            q4_fitq_rot_out_inplace(p->g_buf, 512u, m->hg.rot_out,
-                                                    m->has_gos ? m->gos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 0, 0u, 3u, 1u, 0u, sc0, sm0, p->g_buf);
                     } else if (wid == 1u) {
-                        int32_t *ua = acc_pool + 3u * 512u;
-                        q4_fitq_acc_add_512(ua, acc_pool + 4u * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + 5u * 512u);
-                        q4_hvx_fitq_epilogue_512_v81(ua, m->usrow, sc0 * m->hu.unit_f32, sm0,
-                                                     m->hu.c256, p->u_buf);
-                        if (m->hu.rot_out > 1u || m->has_uos) {
-                            q4_fitq_rot_out_inplace(p->u_buf, 512u, m->hu.rot_out,
-                                                    m->has_uos ? m->uos : NULL);
-                        }
+                        moe_fitq_stage2a_finish_one(p, m, 1, 3u, 3u, 1u, 0u, sc0, sm0, p->u_buf);
                     } else if (wid == 2u && t0 == 0u) {
                         moe_fitq_load_dn_meta(ebase, ed, m);
                     }
@@ -3008,28 +3566,14 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     for (uint32_t ti = wid; ti < total_gu; ti += 6u) {
                         if (ti < step_real) {
                             const uint32_t s = ti;
-                            int32_t *ga = acc_pool + (size_t)s * 512u;
-                            q4_fitq_acc_add_512(ga, acc_pool + ((size_t)1u * step + s) * 512u);
-                            q4_fitq_acc_add_512(ga, acc_pool + ((size_t)2u * step + s) * 512u);
-                            float *gy = p->g_buf + (size_t)s * 512u;
-                            q4_hvx_fitq_epilogue_512_v81(ga, m->gsrow, p->gu_sc_strip[s] * m->hg.unit_f32,
-                                                         p->gu_sum_strip[s], m->hg.c256, gy);
-                            if (m->hg.rot_out > 1u || m->has_gos) {
-                                q4_fitq_rot_out_inplace(gy, 512u, m->hg.rot_out,
-                                                        m->has_gos ? m->gos : NULL);
-                            }
+                            moe_fitq_stage2a_finish_one(p, m, 0, 0u, 3u, step, s,
+                                                        p->gu_sc_strip[s], p->gu_sum_strip[s],
+                                                        p->g_buf + (size_t)s * 512u);
                         } else {
                             const uint32_t s = ti - step_real;
-                            int32_t *ua = acc_pool + ((size_t)3u * step + s) * 512u;
-                            q4_fitq_acc_add_512(ua, acc_pool + ((size_t)4u * step + s) * 512u);
-                            q4_fitq_acc_add_512(ua, acc_pool + ((size_t)5u * step + s) * 512u);
-                            float *uy = p->u_buf + (size_t)s * 512u;
-                            q4_hvx_fitq_epilogue_512_v81(ua, m->usrow, p->gu_sc_strip[s] * m->hu.unit_f32,
-                                                         p->gu_sum_strip[s], m->hu.c256, uy);
-                            if (m->hu.rot_out > 1u || m->has_uos) {
-                                q4_fitq_rot_out_inplace(uy, 512u, m->hu.rot_out,
-                                                        m->has_uos ? m->uos : NULL);
-                            }
+                            moe_fitq_stage2a_finish_one(p, m, 1, 3u, 3u, step, s,
+                                                        p->gu_sc_strip[s], p->gu_sum_strip[s],
+                                                        p->u_buf + (size_t)s * 512u);
                         }
                     }
                     /* wid==4 (step==2) or wid==2 (step==4, 1 epilogue vs 2 on wid 0..1) loads dn_meta */
@@ -3042,18 +3586,8 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
                     const float sc_s   = (step == 1u && m->gu_cache_match) ? p->gu_sc_all[tok]  : p->gu_sc_strip[s];
                     const int32_t sm_s = (step == 1u && m->gu_cache_match) ? p->gu_sum_all[tok] : p->gu_sum_strip[s];
-                    int32_t *ga = acc_pool + (size_t)s * 512u;
-                    int32_t *ua = acc_pool + ((size_t)4u * step + s) * 512u;
-                    for (uint32_t sp = 1u; sp < 4u; sp++) {
-                        q4_fitq_acc_add_512(ga, acc_pool + ((size_t)sp * step + s) * 512u);
-                        q4_fitq_acc_add_512(ua, acc_pool + ((size_t)(4u + sp) * step + s) * 512u);
-                    }
-                    float *gy = p->g_buf + (size_t)s * 512u;
-                    float *uy = p->u_buf + (size_t)s * 512u;
-                    q4_hvx_fitq_epilogue_512_v81(ga, m->gsrow, sc_s * m->hg.unit_f32, sm_s, m->hg.c256, gy);
-                    q4_hvx_fitq_epilogue_512_v81(ua, m->usrow, sc_s * m->hu.unit_f32, sm_s, m->hu.c256, uy);
-                    if (m->hg.rot_out > 1u || m->has_gos) q4_fitq_rot_out_inplace(gy, 512u, m->hg.rot_out, m->has_gos ? m->gos : NULL);
-                    if (m->hu.rot_out > 1u || m->has_uos) q4_fitq_rot_out_inplace(uy, 512u, m->hu.rot_out, m->has_uos ? m->uos : NULL);
+                    moe_fitq_stage2a_finish_one(p, m, 0, 0u, 4u, step, s, sc_s, sm_s, p->g_buf + (size_t)s * 512u);
+                    moe_fitq_stage2a_finish_one(p, m, 1, 4u, 4u, step, s, sc_s, sm_s, p->u_buf + (size_t)s * 512u);
                 }
                 if (t0 == 0u) moe_fitq_load_dn_meta(ebase, ed, m);
             }
@@ -3074,6 +3608,29 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 float *us = p->u_buf + (size_t)s * 512u;
                 int8_t *dq = p->fq_ws->xq + (size_t)s * 512u;
                 const uint8_t *dsg = m->has_d_in ? m->d_insign : NULL;
+                if (m->is_fitq2) {
+                    /* Compact L1D-hot 3-kernel loop (PMU-verified faster than 19 KiB unrolled
+                     * SwiGLU+FWHT512 and 0-ULP bit-exact across both blk128 & whole A8!). */
+#ifdef __hexagon__
+                    if (p->use_hvx_base && (((uintptr_t)gs | (uintptr_t)us) & 127u) == 0u) {
+                        q4_hvx_silu_mul_f32_v81(gs, us, 512u);
+                    } else
+#endif
+                    {
+                        for (uint32_t i = 0u; i < 512u; i++) gs[i] = moe_silu(gs[i]) * us[i];
+                    }
+                    q4_fitq_rot_in_inplace(gs, 512u, m->hd.rot_in, dsg);
+                    if (m->d_blk128) {
+                        q4_fitq2_quant_blk128_i8_sum(gs, 4u, dq,
+                                                     p->dn_sc_blk_strip + (size_t)s * 4u,
+                                                     p->dn_sum_blk_strip + (size_t)s * 4u);
+                    } else {
+                        q4_fitq2_quant_a8_blocks(gs, 512u, 512u, dq,
+                                                 &p->dn_sc_strip[s], &p->dn_sum_strip[s],
+                                                 p->use_hvx_base);
+                    }
+                    continue;
+                }
 #ifdef __hexagon__
                 if (p->use_hvx_base && m->hd.rot_in == 512u &&
                     (((uintptr_t)gs | (uintptr_t)us | (uintptr_t)dq) & 127u) == 0u) {
@@ -3093,21 +3650,79 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             if (step_real == 3u && wid == ((nw > 3u) ? 3u : 0u)) {
                 memset(p->fq_ws->xq + 3u * 512u, 0, 512u);
-                p->dn_sc_strip[3]  = 0.0f;
-                p->dn_sum_strip[3] = 0;
+                if (m->is_fitq2 && m->d_blk128) {
+                    memset(p->dn_sc_blk_strip + 3u * 4u, 0, 4u * sizeof(float));
+                    memset(p->dn_sum_blk_strip + 3u * 4u, 0, 4u * sizeof(int32_t));
+                } else {
+                    p->dn_sc_strip[3]  = 0.0f;
+                    p->dn_sum_strip[3] = 0;
+                }
             }
             if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
             /* STAGE 3: Down GEMV [2048, 512] (all 8 HVX workers: band=wid>>1, split=wid&1) */
             const uint32_t *d_tiles = (const uint32_t *)(d_base + m->hd.tiles_off);
             const int use_hvx_dn = (p->use_hvx_base && (((uintptr_t)d_tiles & 127u) == 0u));
-            if (nw == 8u) {
+            if (m->is_fitq2 && m->d_blk128) {
+                if (nw == 8u) {
+                    const uint32_t band = wid >> 1u;
+                    const uint32_t sp   = wid & 1u;
+                    const uint32_t b0   = sp * 2u;
+                    const uint32_t kt0  = b0 * 8u;
+                    const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
+                    q4_fitq2_run_blk128_slice(tp, m->hd.code_id,
+                                              p->fq_ws->xq + (size_t)b0 * 128u, 512u,
+                                              p->dn_sc_blk_strip + b0, p->dn_sum_blk_strip + b0, 4u,
+                                              p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                              p->f32_acc_pool + (size_t)wid * step * 512u,
+                                              2u, step, use_hvx_dn, 0u);
+                } else if (nw == 6u) {
+                    /* SM8750 (v79) 6-HVX: 4 bands x 3 splits (2+1+1 blocks) = 12 tasks;
+                     * task = sp*4 + band balances every worker to <= 3 blocks total! */
+                    static const uint32_t d6_off[3] = { 0u, 2u, 3u };
+                    static const uint32_t d6_cnt[3] = { 2u, 1u, 1u };
+                    for (uint32_t task = wid; task < 12u; task += 6u) {
+                        const uint32_t sp   = task >> 2u;
+                        const uint32_t band = task & 3u;
+                        const uint32_t slot = 3u * band + sp;
+                        const uint32_t b0   = d6_off[sp];
+                        const uint32_t nb   = d6_cnt[sp];
+                        const uint32_t kt0  = b0 * 8u;
+                        const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
+                        q4_fitq2_run_blk128_slice(tp, m->hd.code_id,
+                                                  p->fq_ws->xq + (size_t)b0 * 128u, 512u,
+                                                  p->dn_sc_blk_strip + b0, p->dn_sum_blk_strip + b0, 4u,
+                                                  p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                                  p->f32_acc_pool + (size_t)slot * step * 512u,
+                                                  nb, step, use_hvx_dn, 0u);
+                    }
+                } else {
+                    for (uint32_t tid = 0u; tid < 8u; tid++) {
+                        const uint32_t band = tid >> 1u;
+                        const uint32_t sp   = tid & 1u;
+                        const uint32_t b0   = sp * 2u;
+                        const uint32_t kt0  = b0 * 8u;
+                        const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
+                        q4_fitq2_run_blk128_slice(tp, m->hd.code_id,
+                                                  p->fq_ws->xq + (size_t)b0 * 128u, 512u,
+                                                  p->dn_sc_blk_strip + b0, p->dn_sum_blk_strip + b0, 4u,
+                                                  p->blk_acc_tmp,
+                                                  p->f32_acc_pool + (size_t)tid * step * 512u,
+                                                  2u, step, use_hvx_dn, 0u);
+                    }
+                }
+            } else if (nw == 8u) {
                 const uint32_t band = wid >> 1u;
                 const uint32_t sp   = wid & 1u;
                 const uint32_t kt0  = sp * 16u;
                 const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
-                q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
-                                  acc_pool + (size_t)wid * step * 512u, 16u, step, use_hvx_dn);
+                if (m->is_fitq2) {
+                    q4_fitq2_run_whole_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                             acc_pool + (size_t)wid * step * 512u, 16u, step, use_hvx_dn, 0u);
+                } else {
+                    q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                      acc_pool + (size_t)wid * step * 512u, 16u, step, use_hvx_dn);
+                }
             } else if (nw == 6u) {
                 /* SM8750 (v79) 6-HVX: 4 bands x 3 splits = 12 tasks -> exact 2 tasks/worker! */
                 static const uint32_t d6_off[3] = { 0u, 11u, 22u };
@@ -3118,8 +3733,13 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const uint32_t kt0  = d6_off[sp];
                     const uint32_t ktc  = d6_cnt[sp];
                     const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
-                    q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
-                                      acc_pool + (size_t)task * step * 512u, ktc, step, use_hvx_dn);
+                    if (m->is_fitq2) {
+                        q4_fitq2_run_whole_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                                 acc_pool + (size_t)task * step * 512u, ktc, step, use_hvx_dn, 0u);
+                    } else {
+                        q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                          acc_pool + (size_t)task * step * 512u, ktc, step, use_hvx_dn);
+                    }
                 }
             } else {
                 for (uint32_t tid = 0u; tid < 8u; tid++) {
@@ -3127,17 +3747,21 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     const uint32_t sp   = tid & 1u;
                     const uint32_t kt0  = sp * 16u;
                     const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
-                    q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
-                                      acc_pool + (size_t)tid * step * 512u, 16u, step, use_hvx_dn);
+                    if (m->is_fitq2) {
+                        q4_fitq2_run_whole_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                                 acc_pool + (size_t)tid * step * 512u, 16u, step, use_hvx_dn, 0u);
+                    } else {
+                        q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                          acc_pool + (size_t)tid * step * 512u, 16u, step, use_hvx_dn);
+                    }
                 }
             }
             /* BARRIER D: vslot[cur] is 100% DEAD from this point onward on the final strip! */
             if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
-            /* STAGE 4 (Wave 2A-2b): 7-worker (v81) / 5-worker (v79) parallel (band, s)
-             * epilogue + band-local rot_out-128 + direct y_slots/y_routed store OVERLAPPED
-             * with wid==0 early hi+2 dmlink handoff & hi+1 meta! Uses per-worker my_xrot
-             * (128B aligned, dead in Stage 4) as tmp_b for zero extra RAM. */
+            /* STAGE 4 (Wave 2A-2b + v4.1 FTQ2): 7-worker (v81) / 5-worker (v79) parallel (band, s)
+             * epilogue + band-local rot_out + direct y_slots/y_routed store OVERLAPPED
+             * with wid==0 early hi+2 dmlink handoff & hi+1 meta! */
             if (nw == 8u) {
                 if (wid >= 1u) {
                     const uint32_t total_dn = 4u * step_real;
@@ -3145,41 +3769,7 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     for (uint32_t ti = wid - 1u; ti < total_dn; ti += 7u) {
                         const uint32_t b = ti & 3u;
                         const uint32_t s = ti >> 2u;
-                        int32_t *acc0 = acc_pool + ((size_t)(2u * b) * step + s) * 512u;
-                        int32_t *acc1 = acc_pool + ((size_t)(2u * b + 1u) * step + s) * 512u;
-                        q4_fitq_acc_add_512(acc0, acc1);
-                        q4_hvx_fitq_epilogue_512_v81(acc0, m->dsrow + (size_t)b * 512u,
-                                                     p->dn_sc_strip[s] * m->hd.unit_f32,
-                                                     p->dn_sum_strip[s], m->hd.c256, tmp_b);
-                        if (m->hd.rot_out > 1u || m->has_d_out) {
-                            q4_fitq_rot_out_inplace(tmp_b, 512u, m->hd.rot_out,
-                                                    m->has_d_out ? (m->d_outsign + (size_t)b * 64u) : NULL);
-                        }
-                        const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
-                        const float    w   = moe_pipe_grp_w(p, grp, t0 + s);
-                        if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[t0 + s] < p->top_k &&
-                            p->top_k <= Q4_MOE_MAX_TOP_K) {
-                            const uint32_t sl = grp->tok_slot[t0 + s];
-                            float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)b * 512u;
-#ifdef __hexagon__
-                            q4_hvx_scale_copy_f32(dst, tmp_b, w, 512u);
-#else
-                            for (uint32_t d = 0u; d < 512u; d++) dst[d] = w * tmp_b[d];
-#endif
-                            if (b == 0u) {
-                                __atomic_fetch_or(&p->slot_mask[tok], (uint16_t)(1u << sl), __ATOMIC_RELAXED);
-                            }
-                        } else {
-                            float *dst = p->y_routed + (size_t)tok * 2048u + (size_t)b * 512u;
-#ifdef __hexagon__
-                            if ((((uintptr_t)dst | (uintptr_t)tmp_b) & 127u) == 0u) {
-                                q4_hvx_vec_axpy_f32_v81(dst, tmp_b, w, 512u);
-                            } else
-#endif
-                            {
-                                for (uint32_t d = 0u; d < 512u; d++) dst[d] += w * tmp_b[d];
-                            }
-                        }
+                        moe_fitq_stage4_finish_band(p, m, grp, b, 2u * b, 2u, step, t0, s, tmp_b, 1);
                     }
                 } else if (wid == 0u && is_last_strip) {
                     p->ddr_bytes += ed->total_bytes;
@@ -3192,43 +3782,7 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     for (uint32_t ti = wid - 1u; ti < total_dn; ti += 5u) {
                         const uint32_t b = ti & 3u;
                         const uint32_t s = ti >> 2u;
-                        int32_t *acc0 = acc_pool + ((size_t)(3u * b + 0u) * step + s) * 512u;
-                        int32_t *acc1 = acc_pool + ((size_t)(3u * b + 1u) * step + s) * 512u;
-                        int32_t *acc2 = acc_pool + ((size_t)(3u * b + 2u) * step + s) * 512u;
-                        q4_fitq_acc_add_512(acc0, acc1);
-                        q4_fitq_acc_add_512(acc0, acc2);
-                        q4_hvx_fitq_epilogue_512_v81(acc0, m->dsrow + (size_t)b * 512u,
-                                                     p->dn_sc_strip[s] * m->hd.unit_f32,
-                                                     p->dn_sum_strip[s], m->hd.c256, tmp_b);
-                        if (m->hd.rot_out > 1u || m->has_d_out) {
-                            q4_fitq_rot_out_inplace(tmp_b, 512u, m->hd.rot_out,
-                                                    m->has_d_out ? (m->d_outsign + (size_t)b * 64u) : NULL);
-                        }
-                        const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
-                        const float    w   = moe_pipe_grp_w(p, grp, t0 + s);
-                        if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[t0 + s] < p->top_k &&
-                            p->top_k <= Q4_MOE_MAX_TOP_K) {
-                            const uint32_t sl = grp->tok_slot[t0 + s];
-                            float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)b * 512u;
-#ifdef __hexagon__
-                            q4_hvx_scale_copy_f32(dst, tmp_b, w, 512u);
-#else
-                            for (uint32_t d = 0u; d < 512u; d++) dst[d] = w * tmp_b[d];
-#endif
-                            if (b == 0u) {
-                                __atomic_fetch_or(&p->slot_mask[tok], (uint16_t)(1u << sl), __ATOMIC_RELAXED);
-                            }
-                        } else {
-                            float *dst = p->y_routed + (size_t)tok * 2048u + (size_t)b * 512u;
-#ifdef __hexagon__
-                            if ((((uintptr_t)dst | (uintptr_t)tmp_b) & 127u) == 0u) {
-                                q4_hvx_vec_axpy_f32_v81(dst, tmp_b, w, 512u);
-                            } else
-#endif
-                            {
-                                for (uint32_t d = 0u; d < 512u; d++) dst[d] += w * tmp_b[d];
-                            }
-                        }
+                        moe_fitq_stage4_finish_band(p, m, grp, b, 3u * b, 3u, step, t0, s, tmp_b, 1);
                     }
                 } else if (wid == 0u && is_last_strip) {
                     p->ddr_bytes += ed->total_bytes;
@@ -3238,28 +3792,7 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 for (uint32_t b = 0u; b < 4u; b++) {
                     float *tmp_b = p->tmp_band + (size_t)b * 512u;
                     for (uint32_t s = 0u; s < step_real; s++) {
-                        int32_t *acc0 = acc_pool + ((size_t)(2u * b) * step + s) * 512u;
-                        int32_t *acc1 = acc_pool + ((size_t)(2u * b + 1u) * step + s) * 512u;
-                        q4_fitq_acc_add_512(acc0, acc1);
-                        q4_hvx_fitq_epilogue_512_v81(acc0, m->dsrow + (size_t)b * 512u,
-                                                     p->dn_sc_strip[s] * m->hd.unit_f32,
-                                                     p->dn_sum_strip[s], m->hd.c256, tmp_b);
-                        if (m->hd.rot_out > 1u || m->has_d_out) {
-                            q4_fitq_rot_out_inplace(tmp_b, 512u, m->hd.rot_out,
-                                                    m->has_d_out ? (m->d_outsign + (size_t)b * 64u) : NULL);
-                        }
-                        const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
-                        const float    w   = moe_pipe_grp_w(p, grp, t0 + s);
-                        if (!p->csr_mode && p->y_slots && p->slot_mask && grp->tok_slot[t0 + s] < p->top_k &&
-                            p->top_k <= Q4_MOE_MAX_TOP_K) {
-                            const uint32_t sl = grp->tok_slot[t0 + s];
-                            float *dst = p->y_slots + ((size_t)tok * p->top_k + sl) * 2048u + (size_t)b * 512u;
-                            for (uint32_t d = 0u; d < 512u; d++) dst[d] = w * tmp_b[d];
-                            if (b == 0u) p->slot_mask[tok] |= (uint16_t)(1u << sl);
-                        } else {
-                            float *dst = p->y_routed + (size_t)tok * 2048u + (size_t)b * 512u;
-                            for (uint32_t d = 0u; d < 512u; d++) dst[d] += w * tmp_b[d];
-                        }
+                        moe_fitq_stage4_finish_band(p, m, grp, b, 2u * b, 2u, step, t0, s, tmp_b, 0);
                     }
                 }
                 if (is_last_strip) {
@@ -3393,6 +3926,10 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     p->gu_sc_all       = ws->gu_sc_all;
     p->gu_sum_all      = ws->gu_sum_all;
     p->gu_xq_strip     = ws->gu_xq_strip;
+    p->f32_acc_pool    = ws->f32_acc_pool;
+    p->blk_acc_tmp     = ws->blk_acc_tmp;
+    p->gu_sc_blk_all   = ws->gu_sc_blk_all;
+    p->gu_sum_blk_all  = ws->gu_sum_blk_all;
     p->cached_gu_signs = ws->cached_gu_signs;
     p->fallback_mask   = ws->fallback_mask;
     p->g_buf           = ctx->buf_moe_g;
@@ -3875,7 +4412,7 @@ static __attribute__((noinline)) int moe_exec_ready_misses_chunked(
         gm->ddr_ptr = (const uint8_t *)(uintptr_t)mva;
 #endif
         int is_fitq = (can_fitq_pipe &&
-                       edm->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
+                       moe_is_pipe_fitq_layout(edm->layout_mode) &&
                        edm->gate_off < edm->total_bytes &&
                        edm->up_off   < edm->total_bytes &&
                        edm->down_off < edm->total_bytes);
@@ -4456,7 +4993,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         for (uint32_t hi = 0u; hi < n_hits; hi++) {
             const moe_group_t *gc = &groups[hit_list[hi]];
             const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
-            if (edc->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
+            if (moe_is_pipe_fitq_layout(edc->layout_mode) &&
                 gc->ddr_va != 0ULL && edc->total_bytes <= vtcm->moe.expert_buf_bytes &&
                 edc->gate_off < edc->total_bytes && edc->up_off < edc->total_bytes &&
                 edc->down_off < edc->total_bytes) {
@@ -4590,7 +5127,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             for (uint32_t hi = hit_start; hi < n_hits; hi++) {
                 const moe_group_t *gc = &groups[hit_list[hi]];
                 const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
-                if (edc->layout_mode == Q4_LAYOUT_HVX_FITQ32 && gc->ddr_ptr != NULL &&
+                if (moe_is_pipe_fitq_layout(edc->layout_mode) && gc->ddr_ptr != NULL &&
                     edc->gate_off < edc->total_bytes && edc->up_off < edc->total_bytes &&
                     edc->down_off < edc->total_bytes) {
                     uint16_t tmp = hit_list[hit_start + n_fitq];
@@ -5097,7 +5634,7 @@ static __attribute__((noinline)) int moe_exec_ready_misses_csr(
         gm->ddr_ptr = (const uint8_t *)(uintptr_t)mva;
 #endif
         int is_fitq = (can_fitq_pipe &&
-                       edm->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
+                       moe_is_pipe_fitq_layout(edm->layout_mode) &&
                        edm->gate_off < edm->total_bytes &&
                        edm->up_off   < edm->total_bytes &&
                        edm->down_off < edm->total_bytes);
@@ -5981,7 +6518,7 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
         for (uint32_t hi = 0u; hi < n_hits; ++hi) {
             const moe_group_t *gc = &groups[hit_list[hi]];
             const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
-            if (edc->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
+            if (moe_is_pipe_fitq_layout(edc->layout_mode) &&
                 gc->ddr_va != 0ULL && edc->total_bytes <= vtcm->moe.expert_buf_bytes &&
                 edc->gate_off < edc->total_bytes && edc->up_off < edc->total_bytes &&
                 edc->down_off < edc->total_bytes) {
@@ -6109,7 +6646,7 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             for (uint32_t hi = hit_start; hi < n_hits; ++hi) {
                 const moe_group_t *gc = &groups[hit_list[hi]];
                 const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
-                if (edc->layout_mode == Q4_LAYOUT_HVX_FITQ32 && gc->ddr_ptr != NULL &&
+                if (moe_is_pipe_fitq_layout(edc->layout_mode) && gc->ddr_ptr != NULL &&
                     edc->gate_off < edc->total_bytes && edc->up_off < edc->total_bytes &&
                     edc->down_off < edc->total_bytes) {
                     uint16_t val = hit_list[hi];

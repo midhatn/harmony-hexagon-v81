@@ -11029,8 +11029,14 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
 
         float m_tq = -FLT_MAX;
         float l_tq = 0.0f;
-        float o_had[256] __attribute__((aligned(128)));
-        memset(o_had, 0, sizeof(o_had));
+        /* v4.1: Accumulate Hadamard-domain TQ output directly in zeroed caller o_vec[256]
+         * (-1024 B stack) and share disjoint-lifetime k_batch[8] / o_fp[256] in one union
+         * (-1024 B stack), cutting allocframe from 6144 B -> 3328 B across v79/v81/v85 (0-ULP!). */
+        float *restrict const o_had = o_vec;
+        union {
+            q4_tq_k4_head_t k_batch[Q4_FA_TOKENS_PER_PAGE];
+            float           o_fp[256];
+        } scratch __attribute__((aligned(128)));
 
         for (uint32_t pi = 0u; pi < n_pages; pi++) {
             const q4_fa_ufs_page_t *pg = pages[pi];
@@ -11038,8 +11044,7 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
             const uint32_t base_pos = pg->hdr.page_id * Q4_FA_TOKENS_PER_PAGE;
             const uint32_t nv = (pg->hdr.valid_tokens <= Q4_FA_TOKENS_PER_PAGE)
                               ? pg->hdr.valid_tokens : Q4_FA_TOKENS_PER_PAGE;
-            q4_tq_k4_head_t k_batch[Q4_FA_TOKENS_PER_PAGE];
-            q4_tq_v3_head_t v_batch[Q4_FA_TOKENS_PER_PAGE];
+            uint8_t tok_idx[Q4_FA_TOKENS_PER_PAGE];
             uint32_t cnt = 0u;
             for (uint32_t t = 0u; t < nv; t++) {
                 const uint32_t pos = base_pos + t;
@@ -11049,14 +11054,14 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
                     if (sidecar_pos[si] == pos) { in_sc = 1; break; }
                 }
                 if (in_sc) continue;
-                k_batch[cnt] = pg->tokens[t].k[kh];
-                v_batch[cnt] = pg->tokens[t].v[kh];
+                scratch.k_batch[cnt] = pg->tokens[t].k[kh];
+                tok_idx[cnt] = (uint8_t)t;
                 cnt++;
             }
             if (cnt == 0u) continue;
 
             float scores[Q4_FA_TOKENS_PER_PAGE];
-            if (q4_tq_score_k4_batch(&q_prep, k_batch, NULL, cnt, cnt, attn_scale, scores) != Q4_TQ_OK) {
+            if (q4_tq_score_k4_batch(&q_prep, scratch.k_batch, NULL, cnt, cnt, attn_scale, scores) != Q4_TQ_OK) {
                 memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
                 return Q4_ERR_INVALID_ARG;
             }
@@ -11079,76 +11084,76 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
             for (uint32_t j = 0u; j < cnt; j++) {
                 const float w = wts[j];
                 if (w == 0.0f) continue;
-                const q4_tq_v3_head_t *vh = &v_batch[j];
+                const q4_tq_v3_head_t *vh = &pg->tokens[tok_idx[j]].v[kh];
                 const float sc0 = q4_tq_f16_to_f32(vh->scale_f16[0]);
                 const float sc1 = q4_tq_f16_to_f32(vh->scale_f16[1]);
                 if (!isfinite(sc0) || !isfinite(sc1)) {
                     memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
                     return Q4_ERR_INVALID_ARG;
                 }
-                const float ws[4] = { w * sc0, w * sc0, w * sc1, w * sc1 };
-                for (uint32_t b = 0u; b < 4u; b++) {
-                    const uint8_t *lo2 = vh->q + (size_t)b * 16u;
-                    const uint8_t *hi1 = vh->q + 64u + (size_t)b * 8u;
-                    const float wsb = ws[b];
-                    float *od = o_had + (size_t)b * 64u;
-                    for (uint32_t i = 0u; i < 16u; i++) {
-                        const uint8_t lb    = lo2[i];
-                        const uint8_t hb_lo = hi1[i >> 2u];
-                        const uint8_t hb_hi = hi1[4u + (i >> 2u)];
-                        const uint32_t sh0  = (i & 3u) * 2u;
-                        const uint32_t sh1  = sh0 + 1u;
-                        const uint32_t c00  = (uint32_t)((lb >> 0u) & 3u) | (uint32_t)(((hb_lo >> sh0) & 1u) << 2u);
-                        const uint32_t c01  = (uint32_t)((lb >> 2u) & 3u) | (uint32_t)(((hb_lo >> sh1) & 1u) << 2u);
-                        const uint32_t c10  = (uint32_t)((lb >> 4u) & 3u) | (uint32_t)(((hb_hi >> sh0) & 1u) << 2u);
-                        const uint32_t c11  = (uint32_t)((lb >> 6u) & 3u) | (uint32_t)(((hb_hi >> sh1) & 1u) << 2u);
-                        od[2u * i]           += wsb * c3[c00];
-                        od[2u * i + 1u]      += wsb * c3[c01];
-                        od[32u + 2u * i]     += wsb * c3[c10];
-                        od[32u + 2u * i + 1u] += wsb * c3[c11];
-                    }
+                const float ws0 = w * sc0;
+                const float ws1 = w * sc1;
+                const uint8_t *q96 = vh->q;
+                /* Exact 2+1 bitplane unpack matching tq_pack_3b_head256() in dsp/q4_turboquant_kv.c */
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    const uint8_t b0 = q96[i];
+                    const uint8_t b1 = q96[32u + i];
+                    const uint8_t hb = q96[64u + i];
+                    const uint32_t u0 = (uint32_t)((b0 >> 0u) & 3u) | (uint32_t)(((hb >> 0u) & 1u) << 2u);
+                    const uint32_t u1 = (uint32_t)((b1 >> 0u) & 3u) | (uint32_t)(((hb >> 1u) & 1u) << 2u);
+                    const uint32_t u2 = (uint32_t)((b0 >> 2u) & 3u) | (uint32_t)(((hb >> 2u) & 1u) << 2u);
+                    const uint32_t u3 = (uint32_t)((b1 >> 2u) & 3u) | (uint32_t)(((hb >> 3u) & 1u) << 2u);
+                    const uint32_t w0 = (uint32_t)((b0 >> 4u) & 3u) | (uint32_t)(((hb >> 4u) & 1u) << 2u);
+                    const uint32_t w1 = (uint32_t)((b1 >> 4u) & 3u) | (uint32_t)(((hb >> 5u) & 1u) << 2u);
+                    const uint32_t w2 = (uint32_t)((b0 >> 6u) & 3u) | (uint32_t)(((hb >> 6u) & 1u) << 2u);
+                    const uint32_t w3 = (uint32_t)((b1 >> 6u) & 3u) | (uint32_t)(((hb >> 7u) & 1u) << 2u);
+                    o_had[  0u + i] += ws0 * c3[u0];
+                    o_had[ 32u + i] += ws0 * c3[w0];
+                    o_had[ 64u + i] += ws0 * c3[u1];
+                    o_had[ 96u + i] += ws0 * c3[w1];
+                    o_had[128u + i] += ws1 * c3[u2];
+                    o_had[160u + i] += ws1 * c3[w2];
+                    o_had[192u + i] += ws1 * c3[u3];
+                    o_had[224u + i] += ws1 * c3[w3];
                 }
             }
             l_tq = l_tq * alpha + blk_l;
             m_tq = new_m;
         }
 
-        float o_tq[256] __attribute__((aligned(128)));
         if (l_tq > 0.0f) {
-            if (q4_tq_fwht64_f32(o_tq, o_had, 4u) != Q4_TQ_OK) {
+            if (q4_tq_fwht64_f32(o_had, o_had, 4u) != Q4_TQ_OK) {
                 memset(out_16x256, 0, (size_t)(Q4_QSA_HEADS_Q * Q4_QSA_HEAD_DIM) * sizeof(float));
                 return Q4_ERR_INVALID_ARG;
             }
-        } else {
-            memset(o_tq, 0, sizeof(o_tq));
         }
 
         float m_fp = -FLT_MAX;
         float l_fp = 0.0f;
-        float o_fp[256] __attribute__((aligned(128)));
-        memset(o_fp, 0, sizeof(o_fp));
-
-        for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
-            if (sidecar_pos[si] >= max_visible_tok) continue;
-            const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
-            const uint16_t *vs = sidecar_v_f16 + ((size_t)si * 2u + kh) * 256u;
-            float dot = 0.0f;
-            for (uint32_t d = 0u; d < 256u; d++) dot += q_vec[d] * q4_f16_to_f32_bits(ks[d]);
-            const float sc = dot * attn_scale;
-            if (!isfinite(sc)) continue;
-            if (sc > m_fp) {
-                const float ep = (l_fp > 0.0f) ? expf(m_fp - sc) : 0.0f;
-                for (uint32_t d = 0u; d < 256u; d++) {
-                    o_fp[d] = o_fp[d] * ep + q4_f16_to_f32_bits(vs[d]);
+        if (n_sidecar_toks > 0u) {
+            memset(scratch.o_fp, 0, sizeof(scratch.o_fp));
+            for (uint32_t si = 0u; si < n_sidecar_toks; si++) {
+                if (sidecar_pos[si] >= max_visible_tok) continue;
+                const uint16_t *ks = sidecar_k_f16 + ((size_t)si * 2u + kh) * 256u;
+                const uint16_t *vs = sidecar_v_f16 + ((size_t)si * 2u + kh) * 256u;
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < 256u; d++) dot += q_vec[d] * q4_f16_to_f32_bits(ks[d]);
+                const float sc = dot * attn_scale;
+                if (!isfinite(sc)) continue;
+                if (sc > m_fp) {
+                    const float ep = (l_fp > 0.0f) ? expf(m_fp - sc) : 0.0f;
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        scratch.o_fp[d] = scratch.o_fp[d] * ep + q4_f16_to_f32_bits(vs[d]);
+                    }
+                    l_fp = l_fp * ep + 1.0f;
+                    m_fp = sc;
+                } else {
+                    const float w = expf(sc - m_fp);
+                    for (uint32_t d = 0u; d < 256u; d++) {
+                        scratch.o_fp[d] += w * q4_f16_to_f32_bits(vs[d]);
+                    }
+                    l_fp += w;
                 }
-                l_fp = l_fp * ep + 1.0f;
-                m_fp = sc;
-            } else {
-                const float w = expf(sc - m_fp);
-                for (uint32_t d = 0u; d < 256u; d++) {
-                    o_fp[d] += w * q4_f16_to_f32_bits(vs[d]);
-                }
-                l_fp += w;
             }
         }
 
@@ -11159,14 +11164,14 @@ int q4_qsa_tq_k4v3_attend_pages_gqa8(const float *q_post_rope_16x256,
             const float l_g  = l_tq * w_tq + l_fp * w_fp;
             const float inv  = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
             for (uint32_t d = 0u; d < 256u; d++) {
-                o_vec[d] = (o_tq[d] * w_tq + o_fp[d] * w_fp) * inv;
+                o_vec[d] = (o_had[d] * w_tq + scratch.o_fp[d] * w_fp) * inv;
             }
         } else if (l_tq > 0.0f) {
             const float inv = 1.0f / l_tq;
-            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = o_tq[d] * inv;
+            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = o_had[d] * inv;
         } else if (l_fp > 0.0f) {
             const float inv = 1.0f / l_fp;
-            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = o_fp[d] * inv;
+            for (uint32_t d = 0u; d < 256u; d++) o_vec[d] = scratch.o_fp[d] * inv;
         }
     }
     return Q4_OK;

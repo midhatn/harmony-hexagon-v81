@@ -45,6 +45,13 @@
 #  endif
 #endif
 
+#if defined(__ANDROID__) && defined(__has_include)
+#  if __has_include(<sys/system_properties.h>)
+#    include <sys/system_properties.h>
+#    define Q4_EC_HAVE_SYS_PROP 1
+#  endif
+#endif
+
 #ifndef O_DIRECT
 #define O_DIRECT 0
 #endif
@@ -292,8 +299,9 @@ struct q4_expert_cache {
     /* Path 3 (#62/#64): in-place Oryon CPU 6T [2..7] NEON Tier-2 offload */
     q4_tier2_mode_t         t2_mode;
     uint32_t                dma40_evict_rr; /* #951: proportional T1+T2 tie-break RR on dma40 */
-    bool                    dmabuf_sync;
+    _Atomic bool            dmabuf_sync;
     _Atomic bool            t2_gpu_iocoherent; /* Wave-10D (#578): skip 512 MiB kgsl DMA_BUF_IOCTL_SYNC lock */
+    _Atomic bool            canary_iocoherent; /* v4.1: startup 128B IOCOHERENT DMA-BUF canary -> auto no_dmabuf_sync */
     q4_tier2_engine_t      *t2_eng;
     q4_tier2_gpu_t         *t2_gpu;        /* #196: dynamic Adreno 840v2 OpenCL backend (trio) */
     uint32_t                gpu_share_pct; /* #196: % of eligible Tier-2 experts -> GPU (def 35) */
@@ -432,13 +440,15 @@ DECL_LIST_OPS(t1l, ec_slot_t)
 DECL_LIST_OPS(t2l, ec_t2_slot_t)
 
 static inline bool ec_need_dmabuf_sync(const q4_expert_cache_t *ec) {
-    if (!ec || !ec->dmabuf_sync) return false;
+    if (!ec || !atomic_load_explicit(&ec->dmabuf_sync, memory_order_acquire)) return false;
     /* Wave-10D (#578): when Adreno GPU binds the 512 MiB Tier-2 slabs via
      * CL_MEM_ION_HOST_PTR_QCOM + CL_MEM_HOST_IOCOHERENT_QCOM, DMA_BUF_IOCTL_SYNC
      * acquires kgsl-3d0's dma_resv lock / active GPU fence and flushes 512 MiB
      * per miss (+12 s stall!). Under SM8850 hardware IOCOHERENT LLC, outer-shareable
      * ec_arm64_dsb_osh() suffices (live-verified bit-exact!). */
     if (atomic_load_explicit(&ec->t2_gpu_iocoherent, memory_order_acquire)) return false;
+    /* v4.1: Startup 128 B IOCOHERENT DMA-BUF canary passed (fail-closed on non-coherent SoCs!). */
+    if (atomic_load_explicit(&ec->canary_iocoherent, memory_order_acquire)) return false;
     return true;
 }
 
@@ -516,7 +526,182 @@ static inline uint32_t ec_sh_t2_slots_locked(const q4_expert_cache_t *ec) {
 static inline void ec_arm64_dsb_osh(void) {
 #if defined(__aarch64__) && !defined(Q4_NO_ASM)
     __asm__ volatile("dsb osh" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_seq_cst);
 #endif
+}
+
+/* v4.1 (P0 #3): Fail-closed startup 128 B IOCOHERENT DMA-BUF coherence canary.
+ *   - Env overrides (highest priority):
+ *       Q4_FORCE_DMABUF_SYNC=1 or Q4_IOCOHERENT_CANARY=0 -> force sync ON (fail-closed).
+ *       Q4_NO_DMABUF_SYNC=1                              -> auto no_dmabuf_sync ON.
+ *   - Autonomous probe (echo_fn == NULL): runs ONLY on Android ARM64 against a genuine
+ *     kernel DMA-BUF fd (DMA_BUF_IOCTL_SYNC == 0) on hardware-coherent CDSP silicon
+ *     (ro.soc.model SM8850/SM8950 or DT CDSP dma-coherent), executing a 2-pass 128 B
+ *     multi-pattern alias-mmap + dsb osh roundtrip without DMA_BUF_IOCTL_SYNC and
+ *     restoring the original 128 B on both success and failure.
+ *   - Explicit echo probe (echo_fn != NULL): writes 2 distinct 128 B patterns, issues
+ *     dsb osh (0 DMA_BUF_IOCTL_SYNC calls), verifies bit-exact 128 B readback from
+ *     echo_fn, restores original 128 B, and updates canary_iocoherent fail-closed. */
+typedef int (*q4_ecache_canary_echo_fn_t)(void *user, const uint8_t *host_128b,
+                                          uint8_t *dsp_readback_128b, uint32_t len);
+
+static bool ec_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0' && strcmp(v, "0") != 0 &&
+            strcmp(v, "false") != 0 && strcmp(v, "off") != 0);
+}
+
+static bool ec_env_falsy(const char *name) {
+    const char *v = getenv(name);
+    return (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0));
+}
+
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(Q4_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+static bool ec_soc_has_cdsp_iocoherent(void) {
+#ifdef Q4_EC_HAVE_SYS_PROP
+    char soc[PROP_VALUE_MAX];
+    memset(soc, 0, sizeof(soc));
+    if (__system_property_get("ro.soc.model", soc) > 0) {
+        if (strncmp(soc, "SM8850", 6) == 0 || strncmp(soc, "SM8950", 6) == 0 ||
+            strstr(soc, "Kaanapali") != NULL || strstr(soc, "KAANAPALI") != NULL) {
+            return true;
+        }
+    }
+#endif
+    static const char *const dt_paths[] = {
+        "/proc/device-tree/soc/qcom,cdsp/dma-coherent",
+        "/proc/device-tree/soc/cdsp-iommu/dma-coherent",
+        "/sys/firmware/devicetree/base/soc/qcom,cdsp/dma-coherent"
+    };
+    for (size_t i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); ++i) {
+        if (access(dt_paths[i], F_OK) == 0) return true;
+    }
+    return false;
+}
+
+static bool ec_probe_dmabuf_alias_128b(const q4_rpc_chunk_desc_t *chunk) {
+    if (!chunk || chunk->dmabuf_fd < 0 || !chunk->host_ptr || chunk->size_bytes < 128u) {
+        return false;
+    }
+    /* Verify fd is a genuine kernel DMA-BUF (regular/temp files return ENOTTY -> fail-closed). */
+    struct dma_buf_sync chk;
+    chk.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+    if (ioctl(chunk->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &chk) != 0) return false;
+    chk.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    if (ioctl(chunk->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &chk) != 0) return false;
+
+    if (!ec_soc_has_cdsp_iocoherent()) return false;
+
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t map_len = (pg > 0) ? (size_t)pg : 4096u;
+    if (map_len > chunk->size_bytes) map_len = chunk->size_bytes;
+    if (map_len < 128u) return false;
+
+    void *alias = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, chunk->dmabuf_fd, 0);
+    if (alias == MAP_FAILED) return false;
+
+    uint8_t saved[128];
+    uint8_t pat[128];
+    uint8_t obs[128];
+    memcpy(saved, chunk->host_ptr, 128u);
+
+    bool ok = true;
+    for (uint32_t pass = 0u; pass < 2u && ok; ++pass) {
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            pat[i] = (pass == 0u) ? (uint8_t)(0xA5u ^ i) : (uint8_t)(0x5Au ^ (i * 13u));
+        }
+        memcpy(chunk->host_ptr, pat, 128u);
+        ec_arm64_dsb_osh();
+        memcpy(obs, alias, 128u);
+        if (memcmp(obs, pat, 128u) != 0) ok = false;
+    }
+
+    memcpy(chunk->host_ptr, saved, 128u);
+    ec_arm64_dsb_osh();
+    munmap(alias, map_len);
+    return ok;
+}
+#endif
+
+bool q4_ecache_probe_iocoherent_canary_128b(q4_expert_cache_t *ec,
+                                            const q4_rpc_chunk_desc_t *chunk,
+                                            q4_ecache_canary_echo_fn_t echo_fn,
+                                            void *echo_user) {
+    if (!ec) return false;
+    if (ec_env_truthy("Q4_FORCE_DMABUF_SYNC") || ec_env_falsy("Q4_IOCOHERENT_CANARY")) {
+        atomic_store_explicit(&ec->canary_iocoherent, false, memory_order_release);
+        return false;
+    }
+    if (ec_env_truthy("Q4_NO_DMABUF_SYNC")) {
+        atomic_store_explicit(&ec->canary_iocoherent, true, memory_order_release);
+        return true;
+    }
+    if (!chunk || !chunk->host_ptr || chunk->size_bytes < 128u) {
+        atomic_store_explicit(&ec->canary_iocoherent, false, memory_order_release);
+        return false;
+    }
+
+    bool coherent = false;
+    if (echo_fn != NULL) {
+        uint8_t saved[128];
+        uint8_t pat[128];
+        uint8_t obs[128];
+        memcpy(saved, chunk->host_ptr, 128u);
+        coherent = true;
+        for (uint32_t pass = 0u; pass < 2u && coherent; ++pass) {
+            for (uint32_t i = 0u; i < 128u; ++i) {
+                pat[i] = (pass == 0u) ? (uint8_t)(0xA5u ^ i) : (uint8_t)(0x5Au ^ (i * 13u));
+            }
+            memset(obs, 0, sizeof(obs));
+            memcpy(chunk->host_ptr, pat, 128u);
+            ec_arm64_dsb_osh();
+            if (echo_fn(echo_user, chunk->host_ptr, obs, 128u) != 0 ||
+                memcmp(obs, pat, 128u) != 0) {
+                coherent = false;
+            }
+        }
+        memcpy(chunk->host_ptr, saved, 128u);
+        ec_arm64_dsb_osh();
+    } else {
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(Q4_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+        coherent = ec_probe_dmabuf_alias_128b(chunk);
+#else
+        coherent = false;
+#endif
+    }
+
+    atomic_store_explicit(&ec->canary_iocoherent, coherent, memory_order_release);
+    return coherent;
+}
+
+bool q4_ecache_is_dmabuf_sync_enabled(const q4_expert_cache_t *ec) {
+    return ec_need_dmabuf_sync(ec);
+}
+
+static void ec_run_startup_iocoherent_canary(q4_expert_cache_t *ec,
+                                             const q4_rpc_chunk_desc_t *chunks,
+                                             uint32_t num_chunks) {
+    if (!ec) return;
+    if (ec_env_truthy("Q4_FORCE_DMABUF_SYNC") || ec_env_falsy("Q4_IOCOHERENT_CANARY")) {
+        atomic_store_explicit(&ec->canary_iocoherent, false, memory_order_release);
+        return;
+    }
+    if (ec_env_truthy("Q4_NO_DMABUF_SYNC")) {
+        atomic_store_explicit(&ec->canary_iocoherent, true, memory_order_release);
+        return;
+    }
+    if (!chunks || num_chunks == 0u) return;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        if (chunks[i].dmabuf_fd >= 0 && chunks[i].host_ptr != NULL &&
+            chunks[i].size_bytes >= 128u) {
+            if (q4_ecache_probe_iocoherent_canary_128b(ec, &chunks[i], NULL, NULL)) {
+                fprintf(stderr,
+                        "[ecache] startup 128B IOCOHERENT DMA-BUF canary PASS -> auto no_dmabuf_sync\n");
+            }
+            return;
+        }
+    }
 }
 
 static inline void sync_shared_lookup(q4_expert_cache_t *ec, uint32_t key, uint32_t slot_val) {
@@ -1358,8 +1543,9 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     ec->num_experts_total = num_layers * experts_per_layer;
     ec->num_threads = num_io_threads;
     ec->t2_mode            = Q4_T2_HYBRID_CPU;
-    ec->dmabuf_sync        = true;
+    atomic_init(&ec->dmabuf_sync, true);
     atomic_init(&ec->t2_gpu_iocoherent, false);
+    atomic_init(&ec->canary_iocoherent, false);
     atomic_init(&ec->all_pinned_atomic, 0u);
     ec->io_dmabuf_fd       = -1;
     ec->cur_freq_weight    = 1.0;
@@ -1613,6 +1799,8 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     atomic_init(&ec->d05_active_slots, 0u);
     atomic_init(&ec->d05_tasks_in_flight, 0u);
     if (!ec->queue || !ec->deferred_slots || !ec->pending_sh_pub) { q4_ecache_destroy(ec); return NULL; }
+
+    ec_run_startup_iocoherent_canary(ec, chunks, num_chunks);
 
     for (int t = 0; t < ec->num_threads; t++) {
         if (pthread_create(&ec->threads[t], NULL, ec_io_worker, ec) != 0) {
@@ -2143,7 +2331,7 @@ void q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads
 
 void q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable) {
     if (!ec) return;
-    ec->dmabuf_sync = enable;
+    atomic_store_explicit(&ec->dmabuf_sync, enable, memory_order_release);
 }
 
 void q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable) {
