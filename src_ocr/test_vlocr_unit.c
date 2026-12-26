@@ -2981,6 +2981,461 @@ static void test_v41_lossless_zero_ulp_and_mt_parity(void) {
     }
 }
 
+/* =========================================================================
+ * Test 9: GAP-7 Nuqta-0.8B ViT Geometry (HD=64, FFN>=3D, Multi-KV-Tile,
+ *         Zero-Extra-RAM ffn_buf Aliasing, ARM64 Split-23b ASM & Timing)
+ * ========================================================================= */
+
+static int write_nuqta_vit_hd64_q4vo(const char *path, uint32_t seed) {
+    /* Exact Nuqta-0.8B ViT head geometry: HD=64, FFN=4*D >= 3*D (zero-RAM ffn_buf alias!),
+     * Q8_0 ViT weights, P=8, merge=2 -> align=16 so 96x80 yields N=120 (2 KV tiles + odd M=30)! */
+    const uint32_t VD = 2u, VH = 128u, VNH = 2u, VHD = 64u, VFFN = 512u;
+    const uint32_t VP = 8u, VG = 6u, VMI = VH * 4u, VMH = 256u;
+    const uint32_t H = 64u, I = 128u, V = 64u;
+    const uint32_t HK = 4u, HV = 4u, DK = 16u, DV = 16u, CK = 4u;
+    const uint32_t C_ssm = 2u * HK * DK + HV * DV;
+    const uint32_t V_dim = HV * DV;
+    const uint32_t NQ = 4u, NKV = 2u, HD = 32u;
+    const uint32_t llm_layers = 2u;
+    const uint64_t gqa_mask   = 0x2ULL;
+    const uint32_t head_qtype = Q4_VLOCR_QT_Q8_0;
+    uint32_t rng = seed ? seed : 0x51A7F00Du;
+
+    syn_tentry_t vit_e[64], llm_e[96];
+    memset(vit_e, 0, sizeof(vit_e));
+    memset(llm_e, 0, sizeof(llm_e));
+    uint32_t nv = 0u, nl = 0u;
+    size_t b = 0u;
+    syn_buf_t tok_tbl = { NULL, 0u, 0u };
+    syn_buf_t fbuf    = { NULL, 0u, 0u };
+    q4_vlocr_tensor_desc_t *vdescs = NULL;
+    q4_vlocr_tensor_desc_t *ldescs = NULL;
+    int wrc = -1;
+
+#define ADD_V(role, lid, qt, r, c, amp, ones) do { \
+    vit_e[nv].role_id = (role); vit_e[nv].layer_id = (lid); vit_e[nv].qtype = (qt); \
+    vit_e[nv].rows = (r); vit_e[nv].cols = (c); \
+    vit_e[nv].payload = make_tensor_payload((qt), (r), (c), (amp), (ones), &rng, &b); \
+    vit_e[nv].bytes = b; if (!vit_e[nv].payload) goto cleanup; nv++; \
+} while (0)
+#define ADD_L(role, lid, qt, r, c, amp, ones) do { \
+    llm_e[nl].role_id = (role); llm_e[nl].layer_id = (lid); llm_e[nl].qtype = (qt); \
+    llm_e[nl].rows = (r); llm_e[nl].cols = (c); \
+    llm_e[nl].payload = make_tensor_payload((qt), (r), (c), (amp), (ones), &rng, &b); \
+    llm_e[nl].bytes = b; if (!llm_e[nl].payload) goto cleanup; nl++; \
+} while (0)
+
+    ADD_V(Q4_VLOCR_ROLE_VIT_PATCH_W,  -1, Q4_VLOCR_QT_F32,  VH, 3u * VP * VP, 0.08f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_PATCH_B,  -1, Q4_VLOCR_QT_F32,  VH, 1u, 0.02f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_POS_W,    -1, Q4_VLOCR_QT_F16,  VG * VG, VH, 0.05f, false);
+    for (uint32_t L = 0u; L < VD; L++) {
+        ADD_V(Q4_VLOCR_ROLE_VIT_NORM1_W, (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 1.0f, true);
+        ADD_V(Q4_VLOCR_ROLE_VIT_NORM1_B, (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 0.01f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_QKV_W,   (int32_t)L, Q4_VLOCR_QT_Q8_0, 3u * VH, VH, 0.06f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_QKV_B,   (int32_t)L, Q4_VLOCR_QT_F32,  3u * VH, 1u, 0.02f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_PROJ_W,  (int32_t)L, Q4_VLOCR_QT_Q8_0, VH, VH, 0.06f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_PROJ_B,  (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 0.02f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_NORM2_W, (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 1.0f, true);
+        ADD_V(Q4_VLOCR_ROLE_VIT_NORM2_B, (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 0.01f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_FC1_W,   (int32_t)L, Q4_VLOCR_QT_Q8_0, VFFN, VH, 0.06f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_FC1_B,   (int32_t)L, Q4_VLOCR_QT_F32,  VFFN, 1u, 0.02f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_FC2_W,   (int32_t)L, Q4_VLOCR_QT_Q8_0, VH, VFFN, 0.05f, false);
+        ADD_V(Q4_VLOCR_ROLE_VIT_FC2_B,   (int32_t)L, Q4_VLOCR_QT_F32,  VH, 1u, 0.01f, false);
+    }
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_NORM_W, -1, Q4_VLOCR_QT_F32,  VH, 1u, 1.0f, true);
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_NORM_B, -1, Q4_VLOCR_QT_F32,  VH, 1u, 0.01f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_FC1_W,  -1, Q4_VLOCR_QT_Q8_0, VMH, VMI, 0.05f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_FC1_B,  -1, Q4_VLOCR_QT_F32,  VMH, 1u, 0.01f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_FC2_W,  -1, Q4_VLOCR_QT_Q8_0, H, VMH, 0.05f, false);
+    ADD_V(Q4_VLOCR_ROLE_VIT_M_FC2_B,  -1, Q4_VLOCR_QT_F32,  H, 1u, 0.01f, false);
+
+    ADD_L(Q4_VLOCR_ROLE_LLM_TOKEN_EMBD,  -1, head_qtype,      V, H, 0.08f, false);
+    ADD_L(Q4_VLOCR_ROLE_LLM_OUTPUT_NORM, -1, Q4_VLOCR_QT_F32, H, 1u, 0.02f, false);
+    ADD_L(Q4_VLOCR_ROLE_LLM_LM_HEAD,     -1, head_qtype,      V, H, 0.08f, false);
+    for (uint32_t L = 0u; L < llm_layers; L++) {
+        ADD_L(Q4_VLOCR_ROLE_LLM_ATTN_NORM, (int32_t)L, Q4_VLOCR_QT_F32, H, 1u, 0.02f, false);
+        ADD_L(Q4_VLOCR_ROLE_LLM_FFN_NORM,  (int32_t)L, Q4_VLOCR_QT_F32, H, 1u, 0.02f, false);
+        ADD_L(Q4_VLOCR_ROLE_LLM_FFN_GATE,  (int32_t)L, head_qtype, I, H, 0.06f, false);
+        ADD_L(Q4_VLOCR_ROLE_LLM_FFN_UP,    (int32_t)L, head_qtype, I, H, 0.06f, false);
+        ADD_L(Q4_VLOCR_ROLE_LLM_FFN_DOWN,  (int32_t)L, head_qtype, H, I, 0.06f, false);
+        if ((gqa_mask & (1ULL << L)) != 0ULL) {
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_Q,      (int32_t)L, head_qtype, NQ * HD * 2u, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_K,      (int32_t)L, head_qtype, NKV * HD, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_V,      (int32_t)L, head_qtype, NKV * HD, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_O,      (int32_t)L, head_qtype, H, NQ * HD, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_Q_NORM, (int32_t)L, Q4_VLOCR_QT_F32, HD, 1u, 0.02f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GQA_K_NORM, (int32_t)L, Q4_VLOCR_QT_F32, HD, 1u, 0.02f, false);
+        } else {
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_QKV,     (int32_t)L, head_qtype, C_ssm, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_GATE,    (int32_t)L, head_qtype, V_dim, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_BETA,    (int32_t)L, head_qtype, HV, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_ALPHA,   (int32_t)L, head_qtype, HV, H, 0.06f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_CONV1D,  (int32_t)L, Q4_VLOCR_QT_F32, C_ssm, CK, 0.08f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_SSM_A,   (int32_t)L, Q4_VLOCR_QT_F32, HV, 1u, 0.1f, false);
+            {
+                float *sa = (float *)llm_e[nl - 1u].payload;
+                for (uint32_t i = 0u; i < HV; i++) sa[i] = -0.35f - 0.05f * (float)i;
+            }
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_DT_BIAS, (int32_t)L, Q4_VLOCR_QT_F32, HV, 1u, 0.1f, false);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_NORM,    (int32_t)L, Q4_VLOCR_QT_F32, DV, 1u, 1.0f, true);
+            ADD_L(Q4_VLOCR_ROLE_LLM_GDN_OUT,     (int32_t)L, head_qtype, H, V_dim, 0.06f, false);
+        }
+    }
+#undef ADD_V
+#undef ADD_L
+
+    {
+        const uint32_t magic_t = Q4_VLOCR_TOK_MAGIC;
+        const uint32_t tcnt    = V;
+        if (!sb_append(&tok_tbl, &magic_t, 4u) || !sb_append(&tok_tbl, &tcnt, 4u)) goto cleanup;
+        syn_buf_t blob = { NULL, 0u, 0u };
+        uint32_t *offs = (uint32_t *)calloc(V + 1u, sizeof(uint32_t));
+        if (!offs) goto cleanup;
+        for (uint32_t i = 0u; i < V; i++) {
+            offs[i] = (uint32_t)blob.len;
+            char tmp[32];
+            snprintf(tmp, sizeof(tmp), "v%u ", (unsigned int)i);
+            if (!sb_append(&blob, tmp, strlen(tmp))) { free(offs); free(blob.data); goto cleanup; }
+        }
+        offs[V] = (uint32_t)blob.len;
+        const bool ok_tok = sb_append(&tok_tbl, offs, (size_t)(V + 1u) * 4u) &&
+                            sb_append(&tok_tbl, blob.data, blob.len);
+        free(offs);
+        free(blob.data);
+        if (!ok_tok) goto cleanup;
+    }
+
+    q4_vlocr_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic        = Q4_VLOCR_MAGIC;
+    hdr.version      = Q4_VLOCR_VERSION;
+    hdr.header_bytes = Q4_VLOCR_HEADER_BYTES;
+    hdr.flags        = Q4_VLOCR_FLAG_HAS_PAYLOAD_SHA256 |
+                       Q4_VLOCR_FLAG_HAS_DIR_CRC32 |
+                       Q4_VLOCR_FLAG_HAS_TENSOR_CRC32 |
+                       Q4_VLOCR_FLAG_HAS_TOK_TABLE |
+                       Q4_VLOCR_FLAG_RMSNORM_PLUS_ONE |
+                       Q4_VLOCR_FLAG_GQA_GATED |
+                       Q4_VLOCR_FLAG_GQA_QK_NORM |
+                       Q4_VLOCR_FLAG_VIT_PATCH_SUMMED;
+    hdr.tensor_align = Q4_VLOCR_TENSOR_ALIGN;
+    hdr.page_align   = Q4_VLOCR_PAGE_ALIGN;
+    hdr.model_family = Q4_VLOCR_FAMILY_NUQTA_ARABIC;
+
+    hdr.vit_depth              = VD;
+    hdr.vit_hidden_size        = VH;
+    hdr.vit_num_heads          = VNH;
+    hdr.vit_head_dim           = VHD;
+    hdr.vit_intermediate_size  = VFFN;
+    hdr.vit_in_channels        = 3u;
+    hdr.vit_patch_size         = VP;
+    hdr.vit_temporal_patch     = 2u;
+    hdr.vit_spatial_merge      = 2u;
+    hdr.vit_pos_grid_size      = VG;
+    hdr.vit_num_pos_embed      = VG * VG;
+    hdr.vit_out_hidden_size    = H;
+    hdr.vit_norm_eps           = 1e-6f;
+    hdr.vit_rope_theta         = 10000.0f;
+    hdr.vit_image_mean[0] = hdr.vit_image_mean[1] = hdr.vit_image_mean[2] = 0.5f;
+    hdr.vit_image_std[0]  = hdr.vit_image_std[1]  = hdr.vit_image_std[2]  = 0.5f;
+    hdr.img_min_pixels         = 256u;
+    hdr.img_max_pixels         = 65536u;
+    hdr.vit_merger_hidden_size = VMH;
+
+    hdr.llm_num_layers        = llm_layers;
+    hdr.llm_hidden_size       = H;
+    hdr.llm_intermediate_size = I;
+    hdr.vocab_size            = V;
+    hdr.pruned_vocab_size     = V;
+    hdr.max_context_len       = 256u;
+    hdr.gqa_q_heads           = NQ;
+    hdr.gqa_kv_heads          = NKV;
+    hdr.gqa_head_dim          = HD;
+    hdr.rope_rot_dim          = 8u;
+    hdr.llm_rope_theta        = 10000000.0f;
+    hdr.llm_rms_norm_eps      = 1e-6f;
+    hdr.mrope_section[0]      = 2u;
+    hdr.mrope_section[1]      = 1u;
+    hdr.mrope_section[2]      = 1u;
+    hdr.mrope_interleaved     = 1u;
+    hdr.gdn_k_heads           = HK;
+    hdr.gdn_v_heads           = HV;
+    hdr.gdn_k_dim             = DK;
+    hdr.gdn_v_dim             = DV;
+    hdr.gdn_conv_kernel       = CK;
+    hdr.full_attn_interval    = 4u;
+    hdr.gqa_layer_mask        = gqa_mask;
+
+    hdr.bos_token_id          = 58;
+    hdr.eos_token_id          = 59;
+    hdr.pad_token_id          = 59;
+    hdr.vision_start_token_id = 60;
+    hdr.vision_end_token_id   = 61;
+    hdr.image_pad_token_id    = 62;
+    hdr.video_pad_token_id    = 63;
+    hdr.im_start_token_id     = 58;
+
+    hdr.vit_tensor_count = nv;
+    hdr.llm_tensor_count = nl;
+    snprintf(hdr.arch_name, sizeof(hdr.arch_name), "nuqta-vit-hd64-test");
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "Apache-2.0");
+    snprintf(hdr.quant_profile, sizeof(hdr.quant_profile), "vit-q8_0-llm-q8_0");
+
+    vdescs = (q4_vlocr_tensor_desc_t *)calloc(nv, sizeof(*vdescs));
+    ldescs = (q4_vlocr_tensor_desc_t *)calloc(nl, sizeof(*ldescs));
+    if (!vdescs || !ldescs) goto cleanup;
+
+    if (!sb_append(&fbuf, &hdr, sizeof(hdr))) goto cleanup;
+    hdr.vit_dir_off   = (uint64_t)fbuf.len;
+    hdr.vit_dir_bytes = (uint64_t)nv * sizeof(q4_vlocr_tensor_desc_t);
+    if (!sb_append(&fbuf, vdescs, (size_t)hdr.vit_dir_bytes) ||
+        !sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN)) goto cleanup;
+    hdr.llm_dir_off   = (uint64_t)fbuf.len;
+    hdr.llm_dir_bytes = (uint64_t)nl * sizeof(q4_vlocr_tensor_desc_t);
+    if (!sb_append(&fbuf, ldescs, (size_t)hdr.llm_dir_bytes) ||
+        !sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN)) goto cleanup;
+    hdr.tok_table_off   = (uint64_t)fbuf.len;
+    hdr.tok_table_bytes = (uint64_t)tok_tbl.len;
+    if (!sb_append(&fbuf, tok_tbl.data, tok_tbl.len) ||
+        !sb_pad_to(&fbuf, Q4_VLOCR_PAGE_ALIGN)) goto cleanup;
+
+    hdr.vit_data_off = (uint64_t)fbuf.len;
+    for (uint32_t i = 0u; i < nv; i++) {
+        if (!sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN)) goto cleanup;
+        vdescs[i].role_id     = vit_e[i].role_id;
+        vdescs[i].layer_id    = vit_e[i].layer_id;
+        vdescs[i].qtype       = vit_e[i].qtype;
+        vdescs[i].flags       = Q4_VLOCR_TFLAG_HAS_CRC32;
+        vdescs[i].rows        = vit_e[i].rows;
+        vdescs[i].cols        = vit_e[i].cols;
+        vdescs[i].file_offset = (uint64_t)fbuf.len;
+        vdescs[i].byte_size   = (uint64_t)vit_e[i].bytes;
+        vdescs[i].crc32       = q4_vlocr_crc32(vit_e[i].payload, vit_e[i].bytes);
+        if (!sb_append(&fbuf, vit_e[i].payload, vit_e[i].bytes)) goto cleanup;
+    }
+    if (!sb_pad_to(&fbuf, Q4_VLOCR_PAGE_ALIGN)) goto cleanup;
+    hdr.vit_data_bytes = (uint64_t)fbuf.len - hdr.vit_data_off;
+    hdr.llm_data_off   = (uint64_t)fbuf.len;
+    for (uint32_t i = 0u; i < nl; i++) {
+        if (!sb_pad_to(&fbuf, Q4_VLOCR_TENSOR_ALIGN)) goto cleanup;
+        ldescs[i].role_id     = llm_e[i].role_id;
+        ldescs[i].layer_id    = llm_e[i].layer_id;
+        ldescs[i].qtype       = llm_e[i].qtype;
+        ldescs[i].flags       = Q4_VLOCR_TFLAG_HAS_CRC32;
+        ldescs[i].rows        = llm_e[i].rows;
+        ldescs[i].cols        = llm_e[i].cols;
+        ldescs[i].file_offset = (uint64_t)fbuf.len;
+        ldescs[i].byte_size   = (uint64_t)llm_e[i].bytes;
+        ldescs[i].crc32       = q4_vlocr_crc32(llm_e[i].payload, llm_e[i].bytes);
+        if (!sb_append(&fbuf, llm_e[i].payload, llm_e[i].bytes)) goto cleanup;
+    }
+    hdr.llm_data_bytes   = (uint64_t)fbuf.len - hdr.llm_data_off;
+    hdr.total_file_bytes = (uint64_t)fbuf.len;
+
+    memcpy(fbuf.data + (size_t)hdr.vit_dir_off, vdescs, (size_t)hdr.vit_dir_bytes);
+    memcpy(fbuf.data + (size_t)hdr.llm_dir_off, ldescs, (size_t)hdr.llm_dir_bytes);
+    hdr.dir_crc32      = q4_vlocr_crc32(fbuf.data + hdr.vit_dir_off, (size_t)(hdr.vit_data_off - hdr.vit_dir_off));
+    hdr.vit_data_crc32 = q4_vlocr_crc32(fbuf.data + hdr.vit_data_off, (size_t)hdr.vit_data_bytes);
+    q4_ocr_sha256(fbuf.data + hdr.vit_data_off, (size_t)(hdr.total_file_bytes - hdr.vit_data_off), hdr.payload_sha256);
+    hdr.header_crc32 = q4_vlocr_crc32(&hdr, offsetof(q4_vlocr_header_t, header_crc32));
+    memcpy(fbuf.data, &hdr, sizeof(hdr));
+
+    {
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            if (fwrite(fbuf.data, 1u, fbuf.len, fp) == fbuf.len) wrc = 0;
+            if (fclose(fp) != 0) wrc = -1;
+        }
+    }
+
+cleanup:
+    free(vdescs);
+    free(ldescs);
+    free(tok_tbl.data);
+    free(fbuf.data);
+    for (uint32_t i = 0u; i < nv; i++) free(vit_e[i].payload);
+    for (uint32_t i = 0u; i < nl; i++) free(llm_e[i].payload);
+    return wrc;
+}
+
+static void test_v41_nuqta_vit_parity_and_perf(void) {
+    printf("[vlocr-test] 9. GAP-7 Nuqta-0.8B ViT (HD=64, FFN>=3D, Multi-KV-Tile, ASM S23 & Timing)...\n");
+    const long pid = (long)getpid();
+    char mp[160];
+    snprintf(mp, sizeof(mp), "/tmp/test_vlocr_v41_vit_hd64_%ld.q4vo", pid);
+    CHECK(write_nuqta_vit_hd64_q4vo(mp, 9041u) == 0,
+          "9a write Nuqta-geometry (HD=64, FFN=512>=3*D, Q8_0) .q4vo");
+
+    q4_vlocr_opts_t o1, o6;
+    q4_vlocr_opts_default(&o1);
+    o1.num_threads         = 1u;
+    o1.max_context_len     = 128u;
+    o1.override_min_pixels = true;
+    o1.img_min_pixels      = 256u;
+    o1.img_max_pixels      = 65536u;
+    o6 = o1;
+    o6.num_threads = 6u;
+
+    q4_vlocr_engine_t *e1 = NULL, *e6 = NULL;
+    CHECK(q4_vlocr_open(mp, &o1, &e1) == Q4_VLOCR_OK &&
+          q4_vlocr_open(mp, &o6, &e6) == Q4_VLOCR_OK,
+          "9a open T=1 & T=6 Nuqta HD=64 ViT engines");
+
+    if (e1 && e6) {
+        /* 9a: Multi-KV-tile + odd M=30 (96x80, P=8 -> N=120 = 64+56 patches, M=30 merged tokens) */
+        const uint32_t dims[2][2] = { { 96u, 80u }, { 128u, 128u } };
+        for (int di = 0; di < 2; di++) {
+            const uint32_t w = dims[di][0], h = dims[di][1];
+            uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4u);
+            if (!rgba) { CHECK(false, "9a alloc rgba"); continue; }
+            for (uint32_t y = 0u; y < h; y++) {
+                for (uint32_t x = 0u; x < w; x++) {
+                    const size_t idx = ((size_t)y * w + x) * 4u;
+                    rgba[idx + 0u] = (uint8_t)((x * 17u + y * 11u) & 255u);
+                    rgba[idx + 1u] = (uint8_t)((x * 7u  + y * 23u + 41u) & 255u);
+                    rgba[idx + 2u] = (uint8_t)(((x ^ y) * 13u + 99u) & 255u);
+                    rgba[idx + 3u] = 255u;
+                }
+            }
+            q4_vlocr_vit_emb_t v1, v6;
+            const int r1 = q4_vlocr_encode_rgba(e1, rgba, w, h, &v1);
+            const int r6 = q4_vlocr_encode_rgba(e6, rgba, w, h, &v6);
+            q4_vlocr_stats_t s1, s6;
+            q4_vlocr_get_stats(e1, &s1);
+            q4_vlocr_get_stats(e6, &s6);
+
+            bool all_fin = true;
+            double norm2 = 0.0;
+            if (r1 == Q4_VLOCR_OK && v1.data) {
+                for (size_t i = 0u; i < (size_t)v1.n_tokens * v1.out_dim; i++) {
+                    if (!isfinite(v1.data[i])) { all_fin = false; break; }
+                    norm2 += (double)v1.data[i] * (double)v1.data[i];
+                }
+            }
+            const bool exact_mt = (r1 == Q4_VLOCR_OK && r6 == Q4_VLOCR_OK &&
+                                   v1.n_tokens == v6.n_tokens && v1.out_dim == v6.out_dim &&
+                                   memcmp(v1.data, v6.data, (size_t)v1.n_tokens * v1.out_dim * sizeof(float)) == 0);
+            printf("       [9a] %ux%u N=%u M=%u T=1(%.2fms) T=6(%.2fms) vit_mapped=%lluB\n",
+                   w, h, v1.n_tokens * 4u, v1.n_tokens, v1.encode_ms, v6.encode_ms,
+                   (unsigned long long)s6.vit_mapped_bytes);
+            CHECK(exact_mt && all_fin && norm2 > 1e-6 &&
+                  s1.vit_mapped_bytes == 0ULL && s6.vit_mapped_bytes == 0ULL,
+                  di == 0 ? "9a Nuqta HD=64 multi-KV-tile (96x80, N=120, M=30 odd) T=1==T=6 bit-exact + 0B ViT RSS"
+                          : "9a Nuqta HD=64 multi-KV-tile (128x128, N=256, M=64) T=1==T=6 bit-exact + 0B ViT RSS");
+            q4_vlocr_vit_emb_free(&v1);
+            q4_vlocr_vit_emb_free(&v6);
+            free(rgba);
+        }
+    }
+    q4_vlocr_close(e1);
+    q4_vlocr_close(e6);
+    (void)remove(mp);
+
+#if defined(__aarch64__)
+    /* 9b: Direct ARM64 Split-23-bit Q8_0 SMMLA / SDOT microkernel numerical & ABI verification */
+    {
+        const q4_ocr_backend_t hw = q4_ocr_detect_cpu_backend();
+        if (hw == Q4_OCR_BACKEND_ARM64_I8MM || hw == Q4_OCR_BACKEND_ARM64_SDOT) {
+            const uint32_t nblks[3] = { 1u, 3u, 24u };
+            bool all_ok = true;
+            double worst_abs = 0.0, worst_cos = 1.0;
+            for (int bi = 0; bi < 3; bi++) {
+                const uint32_t nblk = nblks[bi];
+                const uint32_t K = nblk * 32u;
+                int8_t w_raw[4][24 * 32];
+                float  w_sc[24 * 4];
+                float  x_raw[4][24 * 32];
+                float  a_sc[24 * 4];
+                int8_t w_pack_sm[24 * 128], a_pack_sm[24 * 384];
+                int8_t w_pack_sd[24 * 128], a_pack_sd[24 * 384];
+
+                uint32_t st = 0x13572468u + (uint32_t)bi * 997u;
+                for (uint32_t blk = 0u; blk < nblk; blk++) {
+                    for (uint32_t r = 0u; r < 4u; r++) {
+                        w_sc[blk * 4u + r] = (blk == 1u && r == 2u) ? 0.0f : (0.01f * (float)(r + 1u));
+                        float mx = 0.0f;
+                        for (uint32_t i = 0u; i < 32u; i++) {
+                            /* Include extreme -128 weights to verify zero saturation */
+                            int8_t wv = (r == 0u && i == 0u) ? (int8_t)-128
+                                      : (int8_t)(((int)(lcg_next(&st) % 256u)) - 128);
+                            w_raw[r][blk * 32u + i] = wv;
+                            float xv = (blk == 0u && r == 3u) ? 0.0f : lcg_f32(&st, 3.5f);
+                            x_raw[r][blk * 32u + i] = xv;
+                            if (fabsf(xv) > mx) mx = fabsf(xv);
+                        }
+                        a_sc[blk * 4u + r] = (mx < 1e-30f) ? 0.0f : (mx * (1.0f / 8257536.0f));
+                        const float inv = (mx < 1e-30f) ? 0.0f : (8257536.0f / mx);
+                        int8_t p0[32], p1[32], p2[32];
+                        for (uint32_t i = 0u; i < 32u; i++) {
+                            int32_t q23 = (mx < 1e-30f) ? 0 : (int32_t)lrintf(x_raw[r][blk * 32u + i] * inv);
+                            if (q23 >  8257536) q23 =  8257536;
+                            if (q23 < -8257536) q23 = -8257536;
+                            int8_t b2 = (int8_t)(q23 & 0xFF);
+                            int32_t r1 = (q23 - (int32_t)b2) / 256;
+                            int8_t b1 = (int8_t)(r1 & 0xFF);
+                            int8_t b0 = (int8_t)((r1 - (int32_t)b1) / 256);
+                            p0[i] = b0; p1[i] = b1; p2[i] = b2;
+                        }
+                        for (uint32_t k8 = 0u; k8 < 4u; k8++) {
+                            memcpy(w_pack_sm + blk * 128u + k8 * 32u + r * 8u, &w_raw[r][blk * 32u + k8 * 8u], 8u);
+                            memcpy(a_pack_sm + blk * 384u + k8 * 96u +  0u + r * 8u, p0 + k8 * 8u, 8u);
+                            memcpy(a_pack_sm + blk * 384u + k8 * 96u + 32u + r * 8u, p1 + k8 * 8u, 8u);
+                            memcpy(a_pack_sm + blk * 384u + k8 * 96u + 64u + r * 8u, p2 + k8 * 8u, 8u);
+                        }
+                        for (uint32_t k4 = 0u; k4 < 8u; k4++) {
+                            memcpy(w_pack_sd + blk * 128u + k4 * 16u + r * 4u, &w_raw[r][blk * 32u + k4 * 4u], 4u);
+                            memcpy(a_pack_sd + blk * 384u + k4 * 48u +  0u + r * 4u, p0 + k4 * 4u, 4u);
+                            memcpy(a_pack_sd + blk * 384u + k4 * 48u + 16u + r * 4u, p1 + k4 * 4u, 4u);
+                            memcpy(a_pack_sd + blk * 384u + k4 * 48u + 32u + r * 4u, p2 + k4 * 4u, 4u);
+                        }
+                    }
+                }
+
+                double ref[4][4];
+                for (uint32_t r = 0u; r < 4u; r++) {
+                    for (uint32_t t = 0u; t < 4u; t++) {
+                        double acc = 0.0;
+                        for (uint32_t blk = 0u; blk < nblk; blk++) {
+                            double bs = 0.0;
+                            for (uint32_t i = 0u; i < 32u; i++) {
+                                bs += (double)w_raw[r][blk * 32u + i] * (double)x_raw[t][blk * 32u + i];
+                            }
+                            acc += (double)w_sc[blk * 4u + r] * bs;
+                        }
+                        ref[r][t] = acc;
+                    }
+                }
+
+                /* Always test SDOT (available on both I8MM and SDOT), plus SMMLA when I8MM present */
+                const int n_modes = (hw == Q4_OCR_BACKEND_ARM64_I8MM) ? 2 : 1;
+                for (int mode = 0; mode < n_modes; mode++) {
+                    float out4[4][4];
+                    if (mode == 0) q4ocr_q8_0_gemm_s23_sdot_aarch64(w_pack_sd, w_sc, a_pack_sd, a_sc, nblk, &out4[0][0]);
+                    else           q4ocr_q8_0_gemm_s23_smmla_aarch64(w_pack_sm, w_sc, a_pack_sm, a_sc, nblk, &out4[0][0]);
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (uint32_t r = 0u; r < 4u; r++) {
+                        for (uint32_t t = 0u; t < 4u; t++) {
+                            const double df = fabs((double)out4[r][t] - ref[r][t]);
+                            if (df > worst_abs) worst_abs = df;
+                            dot += (double)out4[r][t] * ref[r][t];
+                            na  += (double)out4[r][t] * (double)out4[r][t];
+                            nb  += ref[r][t] * ref[r][t];
+                        }
+                    }
+                    const double cos_v = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 1.0;
+                    if (cos_v < worst_cos) worst_cos = cos_v;
+                    if (worst_abs > 1e-4 || cos_v < 0.9999999) all_ok = false;
+                }
+                (void)K;
+            }
+            printf("       [9b] ARM64 Split-23b ASM (%s): worst_abs=%.3e worst_cos=%.10f\n",
+                   q4_ocr_backend_name(hw), worst_abs, worst_cos);
+            CHECK(all_ok, "9b ARM64 Split-23b Q8_0 SMMLA/SDOT ASM exact FP32-precision vs FP64 ref (cos >= 0.9999999)");
+        }
+    }
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--eval-q4vo") == 0) {
         return run_eval_q4vo_cli(argv[2]);
@@ -2994,6 +3449,7 @@ int main(int argc, char **argv) {
     test_mushaf_tiler_and_anchored_stitcher();
     test_community_209_200_vlocr_hardening(argv[0]);
     test_v41_lossless_zero_ulp_and_mt_parity();
+    test_v41_nuqta_vit_parity_and_perf();
     printf("VLOCR RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -434,6 +434,20 @@ void q4ocr_sha256_blocks_arm64(uint32_t state[8],
                                const uint8_t *data,
                                size_t nblocks,
                                const uint32_t k_tbl[64]);
+
+void q4ocr_q8_0_gemm_s23_smmla_aarch64(const int8_t *w_pack,
+                                       const float *w_sc,
+                                       const int8_t *a_pack,
+                                       const float *a_sc,
+                                       uint32_t nblk,
+                                       float *out_4x4);
+
+void q4ocr_q8_0_gemm_s23_sdot_aarch64(const int8_t *w_pack,
+                                      const float *w_sc,
+                                      const int8_t *a_pack,
+                                      const float *a_sc,
+                                      uint32_t nblk,
+                                      float *out_4x4);
 #endif
 
 /* =========================================================================
