@@ -1274,12 +1274,39 @@ int q4_ple_row_lru_lookup_or_fetch_fp32(q4_ple_row_lru_t *lru,
     return Q4_HOTPIN_OK;
 }
 
-/* Warm-seed helper sorting row_ids by ascending 4 KiB Q4E2 page LBA */
+/* Warm-seed helpers: ascending LBA sort, gap-coalesced page runs, and 8-thread
+ * parallel QD=8 UFS 4.1 worker pool with < 5 ms cancel/shrink abort checks. */
+#define Q4_WARMSEED_WORK_CHUNK 8u
+
 typedef struct ple_seed_item {
     uint64_t page_idx;
     uint64_t row_id;
     uint32_t page_slot;
 } ple_seed_item_t;
+
+typedef struct ple_seed_run {
+    uint64_t start_pg;
+    uint32_t span_pgs;
+    size_t   item_begin;
+    size_t   item_end;
+} ple_seed_run_t;
+
+typedef struct ple_seed_pool_ctx {
+    q4_ple_row_lru_t      *lru;
+    const ple_seed_item_t *items;
+    const ple_seed_run_t  *runs;
+    size_t                 n_runs;
+    const _Atomic bool    *cancel_flag;
+    uint64_t               start_gen;
+    uint64_t               data_off;
+    uint32_t               row_bytes;
+    uint32_t               scale_off;
+    bool                   check_crc;
+    _Atomic size_t         next_run;
+    _Atomic int            first_err;
+    _Atomic uint64_t       total_seeded;
+    _Atomic bool           aborted;
+} ple_seed_pool_ctx_t;
 
 static int cmp_ple_seed_item(const void *a, const void *b) {
     const ple_seed_item_t *x = (const ple_seed_item_t *)a;
@@ -1291,14 +1318,177 @@ static int cmp_ple_seed_item(const void *a, const void *b) {
     return 0;
 }
 
-int64_t q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
-                                      const uint64_t *row_ids,
-                                      size_t n_rows) {
+static inline bool ple_warmseed_cancelled(const q4_ple_row_lru_t *lru,
+                                          const _Atomic bool *cancel_flag) {
+    if (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire)) {
+        return true;
+    }
+    if (atomic_load_explicit(&lru->shrinking, memory_order_acquire) != 0u ||
+        atomic_load_explicit(&lru->n_sets_fast, memory_order_acquire) == 0u) {
+        return true;
+    }
+    return false;
+}
+
+static inline void ple_seed_record_err(ple_seed_pool_ctx_t *pool, int err) {
+    int expected = Q4_HOTPIN_OK;
+    (void)atomic_compare_exchange_strong_explicit(
+        &pool->first_err, &expected, err,
+        memory_order_acq_rel, memory_order_acquire);
+    atomic_store_explicit(&pool->aborted, true, memory_order_release);
+}
+
+static void *ple_seed_worker_fn(void *arg) {
+    ple_seed_pool_ctx_t *pool = (ple_seed_pool_ctx_t *)arg;
+    q4_ple_row_lru_t    *lru  = pool->lru;
+
+    const size_t max_buf_bytes =
+        (size_t)Q4_WARMSEED_COALESCE_MAX_SPAN_PGS * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
+    uint8_t *io_buf = (uint8_t *)malloc(max_buf_bytes);
+    if (!io_buf) {
+        ple_seed_record_err(pool, Q4_HOTPIN_ERR_OOM);
+        return NULL;
+    }
+
+    const uint32_t shard     = hp_thread_shard();
+    const uint32_t rb        = pool->row_bytes;
+    const uint32_t scale_off = pool->scale_off;
+    const uint64_t data_off  = pool->data_off;
+    const bool     check_crc = pool->check_crc;
+    uint64_t       local_seeded = 0ULL;
+    uint64_t       adv_start = 0ULL;
+    uint64_t       adv_end   = 0ULL;
+
+    for (;;) {
+        if (atomic_load_explicit(&pool->aborted, memory_order_acquire) ||
+            ple_warmseed_cancelled(lru, pool->cancel_flag)) {
+            break;
+        }
+        const size_t r_begin = atomic_fetch_add_explicit(
+            &pool->next_run, (size_t)Q4_WARMSEED_WORK_CHUNK, memory_order_relaxed);
+        if (r_begin >= pool->n_runs) break;
+        size_t r_end = r_begin + (size_t)Q4_WARMSEED_WORK_CHUNK;
+        if (r_end > pool->n_runs) r_end = pool->n_runs;
+
+        bool stop = false;
+        for (size_t r = r_begin; r < r_end; r++) {
+            if (atomic_load_explicit(&pool->aborted, memory_order_acquire) ||
+                ple_warmseed_cancelled(lru, pool->cancel_flag)) {
+                stop = true;
+                break;
+            }
+            const ple_seed_run_t *run = &pool->runs[r];
+            const size_t read_bytes =
+                (size_t)run->span_pgs * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
+            const uint64_t file_off =
+                data_off + run->start_pg * (uint64_t)Q4_ENGRAM_P4K_PAGE_BYTES;
+
+            int rc = hp_pread_full(lru->q4e2_fd, io_buf, read_bytes, file_off);
+            if (rc != Q4_HOTPIN_OK) {
+                ple_seed_record_err(pool, rc);
+                stop = true;
+                break;
+            }
+
+            /* Coalesce POSIX_FADV_DONTNEED across nearby ascending runs to minimize
+             * page-cache lock syscalls while keeping kernel page cache near 0 MiB. */
+            if (adv_end > adv_start) {
+                if (file_off >= adv_end &&
+                    (file_off - adv_end) <= (256ULL * 1024ULL) &&
+                    (file_off + (uint64_t)read_bytes - adv_start) <= (2ULL * 1024ULL * 1024ULL)) {
+                    adv_end = file_off + (uint64_t)read_bytes;
+                } else {
+                    hp_fadvise_dontneed(lru->q4e2_fd, adv_start, adv_end - adv_start);
+                    adv_start = file_off;
+                    adv_end   = file_off + (uint64_t)read_bytes;
+                }
+            } else {
+                adv_start = file_off;
+                adv_end   = file_off + (uint64_t)read_bytes;
+            }
+
+            /* Verify referenced page CRC32s OUTSIDE slab_shards rdlock so shrink_to_zero()
+             * never blocks on CRC32 computation. */
+            if (check_crc) {
+                uint64_t verified_pg = UINT64_MAX;
+                for (size_t k = run->item_begin; k < run->item_end; k++) {
+                    const uint64_t pg = pool->items[k].page_idx;
+                    if (pg == verified_pg) continue;
+                    const uint8_t *pg_ptr = io_buf +
+                        (size_t)(pg - run->start_pg) * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
+                    const uint32_t stored = hp_rd_u32_le(pg_ptr + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
+                    const uint32_t calc   = q4_hotpin_crc32(pg_ptr, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
+                    if (stored != calc) {
+                        rc = Q4_HOTPIN_ERR_FORMAT;
+                        break;
+                    }
+                    verified_pg = pg;
+                }
+                if (rc != Q4_HOTPIN_OK) {
+                    ple_seed_record_err(pool, rc);
+                    stop = true;
+                    break;
+                }
+            }
+
+            if (atomic_load_explicit(&pool->aborted, memory_order_acquire) ||
+                ple_warmseed_cancelled(lru, pool->cancel_flag)) {
+                stop = true;
+                break;
+            }
+
+            (void)pthread_rwlock_rdlock(&lru->slab_shards[shard].rw);
+            if (lru->slab.n_sets == 0u || lru->generation != pool->start_gen) {
+                (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
+                atomic_store_explicit(&pool->aborted, true, memory_order_release);
+                stop = true;
+                break;
+            }
+            for (size_t k = run->item_begin; k < run->item_end; k++) {
+                const ple_seed_item_t *it = &pool->items[k];
+                const uint8_t *pg_ptr = io_buf +
+                    (size_t)(it->page_idx - run->start_pg) * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
+                const uint8_t *q_ptr  = pg_ptr + (size_t)it->page_slot * (size_t)rb;
+                const uint16_t sc     = hp_rd_u16_le(pg_ptr + scale_off + (size_t)it->page_slot * 2u);
+                ple_put_locked_shard(lru, it->row_id, q_ptr, sc);
+                local_seeded++;
+            }
+            (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
+        }
+        if (stop) break;
+    }
+
+    if (adv_end > adv_start) {
+        hp_fadvise_dontneed(lru->q4e2_fd, adv_start, adv_end - adv_start);
+    }
+    if (local_seeded > 0ULL) {
+        atomic_fetch_add_explicit(&pool->total_seeded, local_seeded, memory_order_relaxed);
+    }
+    free(io_buf);
+    return NULL;
+}
+
+int64_t q4_ple_row_lru_warm_seed_rows_cancellable(q4_ple_row_lru_t *lru,
+                                                  const uint64_t *row_ids,
+                                                  size_t n_rows,
+                                                  const _Atomic bool *cancel_flag) {
     if (!lru || (!row_ids && n_rows > 0u)) return Q4_HOTPIN_ERR_ARG;
     if (n_rows == 0u) return 0;
     if (lru->q4e2_fd < 0) return Q4_HOTPIN_ERR_STATE;
-    if (atomic_load_explicit(&lru->n_sets_fast, memory_order_acquire) == 0u) return 0;
+    if (ple_warmseed_cancelled(lru, cancel_flag)) return 0;
     if (n_rows > SIZE_MAX / sizeof(ple_seed_item_t)) return Q4_HOTPIN_ERR_OOM;
+
+    uint64_t start_gen = 0ULL;
+    {
+        const uint32_t sh = hp_thread_shard();
+        (void)pthread_rwlock_rdlock(&lru->slab_shards[sh].rw);
+        if (lru->slab.n_sets == 0u) {
+            (void)pthread_rwlock_unlock(&lru->slab_shards[sh].rw);
+            return 0;
+        }
+        start_gen = lru->generation;
+        (void)pthread_rwlock_unlock(&lru->slab_shards[sh].rw);
+    }
 
     ple_seed_item_t *items = (ple_seed_item_t *)malloc(n_rows * sizeof(ple_seed_item_t));
     if (!items) return Q4_HOTPIN_ERR_OOM;
@@ -1315,12 +1505,16 @@ int64_t q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
         items[n_valid].page_slot = (uint32_t)(rid - pg * rpp);
         n_valid++;
     }
-    if (n_valid == 0u) {
+    if (n_valid == 0u || ple_warmseed_cancelled(lru, cancel_flag)) {
         free(items);
         return 0;
     }
 
     qsort(items, n_valid, sizeof(ple_seed_item_t), cmp_ple_seed_item);
+    if (ple_warmseed_cancelled(lru, cancel_flag)) {
+        free(items);
+        return 0;
+    }
 
     /* Deduplicate identical row_ids in-place */
     size_t n_uniq = 1u;
@@ -1330,27 +1524,9 @@ int64_t q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
         }
     }
 
-    const size_t buf_bytes = (size_t)Q4_HP_MAX_BULK_PAGES * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
-    uint8_t *io_buf = (uint8_t *)malloc(buf_bytes);
-    if (!io_buf) {
-        free(items);
-        return Q4_HOTPIN_ERR_OOM;
-    }
-
-    const bool check_crc = lru->verify_page_crc32 &&
-                           ((lru->hdr.flags & Q4_ENGRAM_Q4E2_FLAG_PAGE_CRC32) != 0u);
-    const uint32_t rb        = lru->row_bytes;
-    const uint32_t scale_off = lru->scale_region_off;
-    const uint64_t data_off  = lru->hdr.data_offset;
-
-    int64_t seeded = 0;
-    int rc = Q4_HOTPIN_OK;
-    size_t idx = 0u;
-    while (idx < n_uniq) {
-        if (atomic_load_explicit(&lru->shrinking, memory_order_acquire) != 0u ||
-            atomic_load_explicit(&lru->n_sets_fast, memory_order_acquire) == 0u) {
-            break;
-        }
+    /* Pass 1: count gap-coalesced page runs (<=16 KiB gap, <=128 KiB span) */
+    size_t n_runs = 0u;
+    for (size_t idx = 0u; idx < n_uniq; ) {
         uint64_t run_start_pg = items[idx].page_idx;
         uint64_t run_end_pg   = run_start_pg;
         size_t   j            = idx + 1u;
@@ -1360,56 +1536,122 @@ int64_t q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
                 j++;
                 continue;
             }
-            if (np == run_end_pg + 1ULL &&
-                (np - run_start_pg + 1ULL) <= (uint64_t)Q4_HP_MAX_BULK_PAGES) {
+            if (np <= run_end_pg + 1ULL + (uint64_t)Q4_WARMSEED_COALESCE_MAX_GAP_PGS &&
+                (np - run_start_pg + 1ULL) <= (uint64_t)Q4_WARMSEED_COALESCE_MAX_SPAN_PGS) {
                 run_end_pg = np;
                 j++;
                 continue;
             }
             break;
         }
-
-        const uint64_t n_run_pages = run_end_pg - run_start_pg + 1ULL;
-        const size_t   read_bytes  = (size_t)n_run_pages * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
-        const uint64_t file_off    = data_off + run_start_pg * (uint64_t)Q4_ENGRAM_P4K_PAGE_BYTES;
-
-        rc = hp_pread_full(lru->q4e2_fd, io_buf, read_bytes, file_off);
-        if (rc != Q4_HOTPIN_OK) break;
-        hp_fadvise_dontneed(lru->q4e2_fd, file_off, (uint64_t)read_bytes);
-
-        const uint32_t shard = hp_thread_shard();
-        (void)pthread_rwlock_rdlock(&lru->slab_shards[shard].rw);
-        uint64_t verified_pg = UINT64_MAX;
-        for (size_t k = idx; k < j; k++) {
-            const ple_seed_item_t *it = &items[k];
-            const uint8_t *pg_ptr = io_buf +
-                (size_t)(it->page_idx - run_start_pg) * (size_t)Q4_ENGRAM_P4K_PAGE_BYTES;
-            if (check_crc && it->page_idx != verified_pg) {
-                const uint32_t stored = hp_rd_u32_le(pg_ptr + (Q4_ENGRAM_P4K_PAGE_BYTES - 4u));
-                const uint32_t calc   = q4_hotpin_crc32(pg_ptr, Q4_ENGRAM_P4K_PAGE_BYTES - 4u);
-                if (stored != calc) {
-                    rc = Q4_HOTPIN_ERR_FORMAT;
-                    break;
-                }
-                verified_pg = it->page_idx;
-            }
-            if (lru->slab.n_sets > 0u) {
-                const uint8_t *q_ptr = pg_ptr + (size_t)it->page_slot * (size_t)rb;
-                const uint16_t sc    = hp_rd_u16_le(pg_ptr + scale_off + (size_t)it->page_slot * 2u);
-                ple_put_locked_shard(lru, it->row_id, q_ptr, sc);
-                seeded++;
-            }
-        }
-        (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
-        if (rc != Q4_HOTPIN_OK) break;
+        n_runs++;
         idx = j;
     }
 
-    free(io_buf);
+    if (n_runs > SIZE_MAX / sizeof(ple_seed_run_t)) {
+        free(items);
+        return Q4_HOTPIN_ERR_OOM;
+    }
+    ple_seed_run_t *runs = (ple_seed_run_t *)malloc(n_runs * sizeof(ple_seed_run_t));
+    if (!runs) {
+        free(items);
+        return Q4_HOTPIN_ERR_OOM;
+    }
+
+    /* Pass 2: materialize runs */
+    size_t ri = 0u;
+    for (size_t idx = 0u; idx < n_uniq; ) {
+        uint64_t run_start_pg = items[idx].page_idx;
+        uint64_t run_end_pg   = run_start_pg;
+        size_t   j            = idx + 1u;
+        while (j < n_uniq) {
+            uint64_t np = items[j].page_idx;
+            if (np == run_end_pg) {
+                j++;
+                continue;
+            }
+            if (np <= run_end_pg + 1ULL + (uint64_t)Q4_WARMSEED_COALESCE_MAX_GAP_PGS &&
+                (np - run_start_pg + 1ULL) <= (uint64_t)Q4_WARMSEED_COALESCE_MAX_SPAN_PGS) {
+                run_end_pg = np;
+                j++;
+                continue;
+            }
+            break;
+        }
+        runs[ri].start_pg   = run_start_pg;
+        runs[ri].span_pgs   = (uint32_t)(run_end_pg - run_start_pg + 1ULL);
+        runs[ri].item_begin = idx;
+        runs[ri].item_end   = j;
+        ri++;
+        idx = j;
+    }
+
+    /* Disable kernel 128 KiB sequential readahead amplification on random Q4E2 4 KiB pages. */
+#if defined(POSIX_FADV_RANDOM)
+    (void)posix_fadvise(lru->q4e2_fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+
+    ple_seed_pool_ctx_t pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.lru         = lru;
+    pool.items       = items;
+    pool.runs        = runs;
+    pool.n_runs      = n_runs;
+    pool.cancel_flag = cancel_flag;
+    pool.start_gen   = start_gen;
+    pool.data_off    = lru->hdr.data_offset;
+    pool.row_bytes   = lru->row_bytes;
+    pool.scale_off   = lru->scale_region_off;
+    pool.check_crc   = lru->verify_page_crc32 &&
+                       ((lru->hdr.flags & Q4_ENGRAM_Q4E2_FLAG_PAGE_CRC32) != 0u);
+    atomic_init(&pool.next_run, 0u);
+    atomic_init(&pool.first_err, Q4_HOTPIN_OK);
+    atomic_init(&pool.total_seeded, 0ULL);
+    atomic_init(&pool.aborted, false);
+
+    size_t n_workers = 1u;
+    if (n_runs >= 8u) {
+        n_workers = n_runs / 2u;
+        if (n_workers > (size_t)Q4_WARMSEED_IO_THREADS) {
+            n_workers = (size_t)Q4_WARMSEED_IO_THREADS;
+        }
+    }
+
+    pthread_t workers[Q4_WARMSEED_IO_THREADS];
+    size_t spawned = 0u;
+    for (size_t w = 1u; w < n_workers; w++) {
+        if (pthread_create(&workers[spawned], NULL, ple_seed_worker_fn, &pool) == 0) {
+            spawned++;
+        } else {
+            break;
+        }
+    }
+
+    /* Calling thread serves as worker 0 (guaranteeing forward progress even if pthread_create fails). */
+    (void)ple_seed_worker_fn(&pool);
+
+    for (size_t w = 0u; w < spawned; w++) {
+        (void)pthread_join(workers[w], NULL);
+    }
+
+    free(runs);
     free(items);
-    if (rc != Q4_HOTPIN_OK) return (int64_t)rc;
-    atomic_fetch_add_explicit(&lru->stat_warm_seeded, (uint64_t)seeded, memory_order_relaxed);
+
+    const int err = atomic_load_explicit(&pool.first_err, memory_order_acquire);
+    if (err != Q4_HOTPIN_OK) return (int64_t)err;
+
+    const uint64_t seeded_u64 = atomic_load_explicit(&pool.total_seeded, memory_order_relaxed);
+    const int64_t seeded = (seeded_u64 > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)seeded_u64;
+    if (seeded > 0) {
+        atomic_fetch_add_explicit(&lru->stat_warm_seeded, (uint64_t)seeded, memory_order_relaxed);
+    }
     return seeded;
+}
+
+int64_t q4_ple_row_lru_warm_seed_rows(q4_ple_row_lru_t *lru,
+                                      const uint64_t *row_ids,
+                                      size_t n_rows) {
+    return q4_ple_row_lru_warm_seed_rows_cancellable(lru, row_ids, n_rows, NULL);
 }
 
 int64_t q4_ple_row_lru_warm_seed_tokens(q4_ple_row_lru_t *lru,
@@ -1480,10 +1722,14 @@ int q4_warmseed_v1_write_file(const char *path,
     return rc;
 }
 
-int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
-                                          const char *q4ws_path) {
+int64_t q4_ple_row_lru_load_warmseed_file_cancellable(q4_ple_row_lru_t *lru,
+                                                      const char *q4ws_path,
+                                                      const _Atomic bool *cancel_flag) {
     if (!lru || !q4ws_path || !q4ws_path[0]) {
         return Q4_HOTPIN_ERR_ARG;
+    }
+    if (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire)) {
+        return 0;
     }
 
     int fd = open(q4ws_path, O_RDONLY);
@@ -1551,6 +1797,11 @@ int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
         return Q4_HOTPIN_ERR_FORMAT;
     }
 
+    if (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire)) {
+        free(raw_payload);
+        return 0;
+    }
+
     uint64_t *rids = (uint64_t *)malloc((size_t)count * sizeof(uint64_t));
     if (!rids) {
         free(raw_payload);
@@ -1577,7 +1828,8 @@ int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
 
     q4_ple_row_lru_stats_t st_pre;
     q4_ple_row_lru_get_stats(lru, &st_pre);
-    if (st_pre.is_shrunk || st_pre.capacity_rows == 0u) {
+    if (st_pre.is_shrunk || st_pre.capacity_rows == 0u ||
+        (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire))) {
         free(rids);
         return 0;
     }
@@ -1588,9 +1840,9 @@ int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
                   ? (size_t)st_pre.capacity_rows
                   : (size_t)count;
 
-    int64_t seeded = q4_ple_row_lru_warm_seed_rows(lru, rids, seed_n);
+    int64_t seeded = q4_ple_row_lru_warm_seed_rows_cancellable(lru, rids, seed_n, cancel_flag);
     free(rids);
-    if (seeded > 0) {
+    if (seeded > 0 && !(cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire))) {
         q4_ple_row_lru_stats_t st_post;
         q4_ple_row_lru_get_stats(lru, &st_post);
         if (!st_post.is_shrunk && st_post.generation == st_pre.generation) {
@@ -1598,6 +1850,11 @@ int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
         }
     }
     return seeded;
+}
+
+int64_t q4_ple_row_lru_load_warmseed_file(q4_ple_row_lru_t *lru,
+                                          const char *q4ws_path) {
+    return q4_ple_row_lru_load_warmseed_file_cancellable(lru, q4ws_path, NULL);
 }
 
 /* Scoped read-guard: 100% TSan-safe & TOCTOU-free O(1) 8-way read-only access

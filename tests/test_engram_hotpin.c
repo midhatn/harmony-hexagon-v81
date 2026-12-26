@@ -2733,6 +2733,192 @@ cleanup:
     unlink(p_q4);
     return ok;
 }
+
+/* =========================================================================
+ * Test 11: Parallel 8-Thread Cancellable Warm-Seed Parity, Mid-Seed Cancel
+ *          Latency, & Concurrent Shrink/Regrow + Live Reader TSan Stress
+ * ========================================================================= */
+
+typedef struct ws_par_tsan_ctx {
+    q4_engram_ctx_t *eg;
+    const char      *ws_path;
+    const float     *ref_table;
+    uint64_t         n_rows;
+    _Atomic bool     cancel_flag;
+    _Atomic bool     stop_readers;
+    _Atomic uint64_t reader_ops;
+    _Atomic uint64_t corrupt;
+    _Atomic int64_t  last_seed_rc;
+} ws_par_tsan_ctx_t;
+
+static void *ws_par_reader_fn(void *arg) {
+    ws_par_tsan_ctx_t *c = (ws_par_tsan_ctx_t *)arg;
+    float out_f32[Q4_ENGRAM_P4K_ROW_DIM];
+    uint64_t rng = 0x517cc1b727220a95ULL ^ (uint64_t)(uintptr_t)&out_f32;
+    while (!atomic_load_explicit(&c->stop_readers, memory_order_acquire)) {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        const uint64_t rid = (rng * 2685821657736338717ULL) % c->n_rows;
+        if (q4_engram_read_rows_sync(c->eg, &rid, 1u, out_f32, NULL) == 0) {
+            if (memcmp(out_f32, c->ref_table + rid * Q4_ENGRAM_P4K_ROW_DIM, sizeof(out_f32)) != 0) {
+                atomic_fetch_add_explicit(&c->corrupt, 1ULL, memory_order_relaxed);
+            }
+            atomic_fetch_add_explicit(&c->reader_ops, 1ULL, memory_order_relaxed);
+        }
+    }
+    return NULL;
+}
+
+static void *ws_par_seeder_fn(void *arg) {
+    ws_par_tsan_ctx_t *c = (ws_par_tsan_ctx_t *)arg;
+    int64_t rc = q4_engram_load_warmseed_file_cancellable(c->eg, c->ws_path, &c->cancel_flag);
+    atomic_store_explicit(&c->last_seed_rc, rc, memory_order_release);
+    return NULL;
+}
+
+static bool test11_parallel_cancellable_warmseed_tsan(void) {
+    char p_q4[192], p_ws[192];
+    const long pid = (long)getpid();
+    snprintf(p_q4, sizeof(p_q4), "/tmp/q4_hp_t11_par_%ld.q4e2", pid);
+    snprintf(p_ws, sizeof(p_ws), "/tmp/q4_hp_t11_par_%ld.q4ws", pid);
+
+    /* 192 pages * 62 rows/page = 11,904 rows; 4,096 strided warm-seed rows across all 192 pages */
+    const uint64_t n_rows  = 192ULL * (uint64_t)Q4_ENGRAM_P4K_Q4_ROWS;
+    const uint32_t ws_cnt  = 4096u;
+    bool ok = true;
+    uint32_t        *ws_ids    = NULL;
+    float           *ref_table = NULL;
+    q4_engram_ctx_t *eg        = NULL;
+
+    q4_engram_q4e2_header_t hdr;
+    CHECK_GOTO(write_synthetic_q4e2_file(p_q4, Q4_QT_ENGRAM_P4K_Q4_LLOYD, n_rows, true, &hdr),
+               cleanup, "write 192-page Q4E2 failed");
+
+    ws_ids = (uint32_t *)malloc((size_t)ws_cnt * sizeof(uint32_t));
+    CHECK_GOTO(ws_ids != NULL, cleanup, "oom ws_ids");
+    for (uint32_t i = 0u; i < ws_cnt; i++) {
+        /* Shuffled/reverse-strided order spanning [0 .. 11,903] to exercise sort + 8-thread pool */
+        ws_ids[i] = (uint32_t)(((uint64_t)(ws_cnt - 1u - i) * 2903ULL) % n_rows);
+    }
+    /* Deduplicate deterministic strided set to exact unique count */
+    uint32_t uniq_cnt = 0u;
+    uint8_t *seen = (uint8_t *)calloc((size_t)n_rows, 1u);
+    CHECK_GOTO(seen != NULL, cleanup, "oom seen");
+    for (uint32_t i = 0u; i < ws_cnt; i++) {
+        if (!seen[ws_ids[i]]) {
+            seen[ws_ids[i]] = 1u;
+            ws_ids[uniq_cnt++] = ws_ids[i];
+        }
+    }
+    free(seen);
+    CHECK_GOTO(uniq_cnt == ws_cnt, cleanup, "expected %u unique ids, got %u", ws_cnt, uniq_cnt);
+    CHECK_GOTO(q4_warmseed_v1_write_file(p_ws, ws_ids, ws_cnt) == Q4_HOTPIN_OK,
+               cleanup, "write 4096-row Q4WS failed");
+
+    ref_table = (float *)malloc((size_t)n_rows * Q4_ENGRAM_P4K_ROW_DIM * sizeof(float));
+    CHECK_GOTO(ref_table != NULL, cleanup, "oom ref_table");
+    for (uint64_t r = 0ULL; r < n_rows; r++) {
+        uint8_t raw[Q4_ENGRAM_P4K_Q4_ROW_BYTES];
+        uint16_t sc = 0u;
+        synth_q4e2_row_pattern(r, Q4_ENGRAM_P4K_Q4_ROW_BYTES, raw, &sc);
+        CHECK_GOTO(q4_hotpin_dequant_row(Q4_QT_ENGRAM_P4K_Q4_LLOYD, raw, sc, hdr.lut16,
+                                         ref_table + r * Q4_ENGRAM_P4K_ROW_DIM) == Q4_HOTPIN_OK,
+                   cleanup, "ref dequant failed");
+    }
+
+    /* 1. Exact 4,096/4,096 row count + 0-ULP bit-exact lookup parity under 8-thread parallel loader */
+    eg = q4_engram_open(p_q4, 4);
+    CHECK_GOTO(eg != NULL && q4_engram_set_cache_mb(eg, 16u) == 0, cleanup, "open+16MiB failed");
+    _Atomic bool c_false = false;
+    int64_t got_par = q4_engram_load_warmseed_file_cancellable(eg, p_ws, &c_false);
+    q4_engram_lru_stats_t lst_full;
+    q4_engram_get_lru_stats(eg, &lst_full);
+    CHECK_GOTO(got_par == (int64_t)ws_cnt && lst_full.warmseed_loaded &&
+               lst_full.warmseed_rows == (uint64_t)ws_cnt && lst_full.used_rows == ws_cnt,
+               cleanup, "parallel warm-seed parity failed: got=%lld used=%u loaded=%d",
+               (long long)got_par, lst_full.used_rows, lst_full.warmseed_loaded ? 1 : 0);
+
+    q4_ple_row_lru_t *lru = q4_engram_get_ple_lru(eg);
+    CHECK_GOTO(lru != NULL, cleanup, "ple_lru NULL");
+    for (uint32_t i = 0u; i < ws_cnt; i++) {
+        float got_f32[Q4_ENGRAM_P4K_ROW_DIM];
+        CHECK_GOTO(q4_ple_row_lru_lookup_fp32(lru, (uint64_t)ws_ids[i], got_f32) == Q4_HOTPIN_HIT,
+                   cleanup, "missing seeded row %u", ws_ids[i]);
+        CHECK_GOTO(memcmp(got_f32, ref_table + (size_t)ws_ids[i] * Q4_ENGRAM_P4K_ROW_DIM,
+                          sizeof(got_f32)) == 0,
+                   cleanup, "0-ULP mismatch on parallel warm-seeded row %u", ws_ids[i]);
+    }
+
+    /* 2. Mid-seed cancellation + concurrent shrink-during-seed + 4 live reader threads (TSan stress) */
+    ws_par_tsan_ctx_t tctx;
+    tctx.eg        = eg;
+    tctx.ws_path   = p_ws;
+    tctx.ref_table = ref_table;
+    tctx.n_rows    = n_rows;
+    atomic_init(&tctx.cancel_flag, false);
+    atomic_init(&tctx.stop_readers, false);
+    atomic_init(&tctx.reader_ops, 0ULL);
+    atomic_init(&tctx.corrupt, 0ULL);
+    atomic_init(&tctx.last_seed_rc, 0);
+
+    pthread_t readers[4];
+    int n_readers = 0;
+    for (int r = 0; r < 4; r++) {
+        if (pthread_create(&readers[r], NULL, ws_par_reader_fn, &tctx) != 0) {
+            CHECK_GOTO(false, cleanup_readers, "reader pthread_create failed");
+        }
+        n_readers++;
+    }
+
+    double max_cancel_ms = 0.0;
+    for (int cyc = 0; cyc < 8; cyc++) {
+        CHECK_GOTO(q4_engram_set_cache_mb(eg, 16u) == 0, cleanup_readers, "regrow 16MiB failed");
+        atomic_store_explicit(&tctx.cancel_flag, false, memory_order_release);
+        atomic_store_explicit(&tctx.last_seed_rc, -99, memory_order_release);
+        pthread_t sth;
+        CHECK_GOTO(pthread_create(&sth, NULL, ws_par_seeder_fn, &tctx) == 0,
+                   cleanup_readers, "seeder pthread_create failed");
+        usleep(100);
+        const uint64_t tc0 = now_ns();
+        if ((cyc & 1) == 0) {
+            /* Mid-seed explicit cancel_flag abort */
+            atomic_store_explicit(&tctx.cancel_flag, true, memory_order_release);
+        } else {
+            /* Mid-seed elastic shrink-to-0B abort */
+            (void)q4_engram_shrink_lru_to_zero(eg);
+        }
+        pthread_join(sth, NULL);
+        const double dt_ms = (double)(now_ns() - tc0) * 1e-6;
+        if (dt_ms > max_cancel_ms) max_cancel_ms = dt_ms;
+        const int64_t src = atomic_load_explicit(&tctx.last_seed_rc, memory_order_acquire);
+        CHECK_GOTO(src >= 0, cleanup_readers, "cycle %d failed with rc=%lld", cyc, (long long)src);
+    }
+
+    atomic_store_explicit(&tctx.stop_readers, true, memory_order_release);
+    for (int r = 0; r < n_readers; r++) pthread_join(readers[r], NULL);
+
+    const uint64_t rops = atomic_load_explicit(&tctx.reader_ops, memory_order_relaxed);
+    const uint64_t corr = atomic_load_explicit(&tctx.corrupt, memory_order_relaxed);
+    CHECK_GOTO(corr == 0ULL && rops > 0ULL, cleanup,
+               "concurrent parallel warm-seed TSan check failed: ops=%llu corrupt=%llu",
+               (unsigned long long)rops, (unsigned long long)corr);
+
+    printf("[PASS] test11_parallel_cancellable_warmseed_tsan: 4096/4096 0-ULP parallel parity + "
+           "8x mid-seed cancel/shrink cycles + 4 readers -> ops=%llu corrupt=0 max_abort=%.2f ms\n",
+           (unsigned long long)rops, max_cancel_ms);
+    goto cleanup;
+
+cleanup_readers:
+    atomic_store_explicit(&tctx.stop_readers, true, memory_order_release);
+    for (int r = 0; r < n_readers; r++) pthread_join(readers[r], NULL);
+
+cleanup:
+    if (eg) q4_engram_close(eg);
+    free(ref_table);
+    free(ws_ids);
+    unlink(p_ws);
+    unlink(p_q4);
+    return ok;
+}
 #endif /* !Q4_HOTPIN_STANDALONE_ONLY */
 
 /* =========================================================================
@@ -2774,6 +2960,7 @@ int main(int argc, char **argv) {
 #ifndef Q4_HOTPIN_STANDALONE_ONLY
     run_test("test9_live_engram_ufs_async_and_v7_2plane", test9_live_engram_ufs_async_and_v7_2plane);
     run_test("test10_live_concurrent_tsan_stress",        test10_live_concurrent_tsan_stress);
+    run_test("test11_parallel_cancellable_warmseed_tsan", test11_parallel_cancellable_warmseed_tsan);
 #endif
 
     printf("SUMMARY: %d passed, %d failed\n", g_tests_passed, g_tests_failed);

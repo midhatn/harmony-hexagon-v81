@@ -3271,6 +3271,10 @@ q4_engine_t      *q4_engine_open_with_frspec_fallback(q4_engine_config_t *ecfg,
 int64_t           q4_engine_apply_engram_warmseed(q4_engine_t *eng,
                                                   const char *ws_path,
                                                   struct q4_engram_lru_stats *out_stats);
+int64_t           q4_engine_apply_engram_warmseed_cancellable(q4_engine_t *eng,
+                                                              const char *ws_path,
+                                                              const _Atomic bool *cancel_flag,
+                                                              struct q4_engram_lru_stats *out_stats);
 /* Wave-11A-2: auto layer slice (5 on K>=128 v79/cold-UFS for <0.7s/slice watchdog safety, 8 on K>=8) */
 uint32_t     q4_select_auto_layer_slice(uint32_t n_tok, bool is_v79, bool cold_ufs);
 

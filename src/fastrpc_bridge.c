@@ -3810,12 +3810,14 @@ q4_engine_t *q4_engine_open_with_frspec_fallback(q4_engine_config_t *ecfg,
     return eng;
 }
 
-int64_t q4_engine_apply_engram_warmseed(q4_engine_t *eng,
-                                        const char *ws_path,
-                                        struct q4_engram_lru_stats *out_stats) {
+int64_t q4_engine_apply_engram_warmseed_cancellable(q4_engine_t *eng,
+                                                    const char *ws_path,
+                                                    const _Atomic bool *cancel_flag,
+                                                    struct q4_engram_lru_stats *out_stats) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!ws_path || !ws_path[0]) return 0;
     if (!eng) return Q4_HOTPIN_ERR_ARG;
+    if (cancel_flag && atomic_load_explicit(cancel_flag, memory_order_acquire)) return 0;
     q4_engram_ctx_t *eg = q4_engine_engram(eng);
     if (!eg || !q4_engram_header(eg) || !q4_engram_get_ple_lru(eg)) {
         return Q4_HOTPIN_ERR_STATE;
@@ -3825,11 +3827,17 @@ int64_t q4_engine_apply_engram_warmseed(q4_engine_t *eng,
     if (pre.capacity_rows == 0u) {
         return Q4_HOTPIN_ERR_STATE;
     }
-    int64_t ws_rc = q4_engram_load_warmseed_file(eg, ws_path);
+    int64_t ws_rc = q4_engram_load_warmseed_file_cancellable(eg, ws_path, cancel_flag);
     if (ws_rc >= 0 && out_stats) {
         q4_engram_get_lru_stats(eg, out_stats);
     }
     return ws_rc;
+}
+
+int64_t q4_engine_apply_engram_warmseed(q4_engine_t *eng,
+                                        const char *ws_path,
+                                        struct q4_engram_lru_stats *out_stats) {
+    return q4_engine_apply_engram_warmseed_cancellable(eng, ws_path, NULL, out_stats);
 }
 
 /* ============================================================================
