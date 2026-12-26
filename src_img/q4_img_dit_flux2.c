@@ -22,6 +22,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_hmx_crouton_v2.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -137,6 +138,37 @@ typedef struct flux2_ref_item {
     uint32_t w;
 } flux2_ref_item_t;
 
+typedef struct f2_svd_scratch {
+    float *z_buf;
+    size_t z_cap;
+    float *b_pack;
+    size_t b_cap;
+    float *a_pack;
+    size_t a_cap;
+} f2_svd_scratch_t;
+
+typedef struct f2_cpu_arena {
+    void  *buf;
+    size_t cap;
+} f2_cpu_arena_t;
+
+typedef int (*f2_ovl_fn_t)(void *arg);
+
+typedef struct flux2_cpu_ovl {
+    pthread_mutex_t mu;
+    pthread_cond_t  job_cv;
+    pthread_cond_t  done_cv;
+    pthread_t       th;
+    bool            initialized;
+    bool            running;
+    bool            stop;
+    bool            busy;
+    bool            has_job;
+    f2_ovl_fn_t     job_fn;
+    void           *job_arg;
+    int             last_rc;
+} flux2_cpu_ovl_t;
+
 struct q4_img_flux2_dit {
     const q4_img_file_t *file;
     q4_img_fastrpc_t    *rpc;
@@ -177,6 +209,12 @@ struct q4_img_flux2_dit {
     flux2_dbl_idx_t dbl[FLUX2_DIT_N_DOUBLE];
     flux2_sgl_idx_t sgl[FLUX2_DIT_N_SINGLE];
     size_t          max_span_bytes;
+    bool            has_any_svd_blocks;
+
+    /* Reusable SVD/CPU-fallback scratch + lazy CPU-overlap worker (0 per-block malloc!) */
+    f2_svd_scratch_t svd_scr;
+    f2_cpu_arena_t   cpu_arena;
+    flux2_cpu_ovl_t  ovl;
 
     /* Cached projected text tokens [n_txt, 3072] */
     float   *txt_proj;
@@ -721,13 +759,19 @@ static bool f2_is_bf16_2d(const q4_img_tensor_desc_t *td, uint32_t rows, uint32_
 }
 
 static bool f2_is_qlinear(const q4_img_tensor_desc_t *td, uint32_t rows, uint32_t cols) {
-    return (td->dims[0] == rows && td->dims[1] == cols &&
-            td->dims[2] == 0u && td->dims[3] == 0u &&
-            td->byte_size > 0ULL &&
-            (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
-             td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
-             td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
-             td->qtype == (uint16_t)Q4_QT_BF16));
+    if (td->dims[0] != rows || td->dims[1] != cols ||
+        td->dims[2] != 0u || td->dims[3] != 0u || td->byte_size == 0ULL) {
+        return false;
+    }
+    if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
+        return (td->byte_size >= Q4_HMX_CV2_HDR_BYTES &&
+                (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
+                 td->qtype == (uint16_t)Q4_QT_HVX_W4_G64));
+    }
+    return (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
+            td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
+            td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
+            td->qtype == (uint16_t)Q4_QT_BF16);
 }
 
 typedef struct f2_lin_slot_state {
@@ -1149,6 +1193,7 @@ static int f2_bind_all(const q4_img_file_t *f, q4_img_flux2_dit_t *d) {
         }
         db->span_off   = min_off;
         db->span_bytes = (size_t)span;
+        if (db->has_any_svd) d->has_any_svd_blocks = true;
         if (db->span_bytes > d->max_span_bytes) d->max_span_bytes = db->span_bytes;
     }
 
@@ -1203,6 +1248,7 @@ static int f2_bind_all(const q4_img_file_t *f, q4_img_flux2_dit_t *d) {
         }
         sb->span_off   = min_off;
         sb->span_bytes = (size_t)span;
+        if (sb->has_any_svd) d->has_any_svd_blocks = true;
         if (sb->span_bytes > d->max_span_bytes) d->max_span_bytes = sb->span_bytes;
     }
 
@@ -1261,9 +1307,32 @@ static void f2_clear_refs(q4_img_flux2_dit_t *d) {
     d->rope_t1_synced = false;
 }
 
+static void f2_ovl_destroy(flux2_cpu_ovl_t *ovl) {
+    if (!ovl) return;
+    if (ovl->initialized && ovl->running) {
+        pthread_mutex_lock(&ovl->mu);
+        ovl->stop = true;
+        pthread_cond_broadcast(&ovl->job_cv);
+        pthread_mutex_unlock(&ovl->mu);
+        pthread_join(ovl->th, NULL);
+        ovl->running = false;
+    }
+    if (ovl->initialized) {
+        pthread_cond_destroy(&ovl->job_cv);
+        pthread_cond_destroy(&ovl->done_cv);
+        pthread_mutex_destroy(&ovl->mu);
+        ovl->initialized = false;
+    }
+}
+
 void q4_img_flux2_dit_destroy(q4_img_flux2_dit_t *d) {
     if (!d) return;
+    f2_ovl_destroy(&d->ovl);
     f2_io_destroy(&d->io);
+    free(d->svd_scr.z_buf);
+    free(d->svd_scr.b_pack);
+    free(d->svd_scr.a_pack);
+    free(d->cpu_arena.buf);
     for (uint32_t i = 0u; i < FLUX2_DIT_CACHE_SLOTS; i++) {
         f2_ram_free(&d->ram_cache[i]);
         f2_slab_free(d, &d->dma_cache[i]);
@@ -1625,239 +1694,675 @@ static void f2_unpack_norm(const q4_img_file_t *f, uint64_t span_off,
     for (uint32_t i = 0u; i < FLUX2_DIT_HEAD_DIM; i++) dst128[i] = q4_img_bf16_to_f32(src[i]);
 }
 
+static inline float f2_f16_bits_to_f32_fast(uint16_t h) {
+    const uint32_t exp = (uint32_t)(h >> 10) & 0x1Fu;
+    if (__builtin_expect(exp != 0u && exp != 31u, 1)) {
+        const uint32_t fbits = ((uint32_t)(h & 0x8000u) << 16) |
+                               ((exp + 112u) << 23) |
+                               ((uint32_t)(h & 0x03FFu) << 13);
+        float out = 0.0f;
+        memcpy(&out, &fbits, sizeof(out));
+        return out;
+    }
+    if ((h & 0x7FFFu) == 0u) {
+        const uint32_t fbits = (uint32_t)(h & 0x8000u) << 16;
+        float out = 0.0f;
+        memcpy(&out, &fbits, sizeof(out));
+        return out;
+    }
+    return q4_img_fp16_to_f32(h);
+}
+
 static inline float f2_read_svd_u16(const uint8_t *p, uint16_t svd_qtype) {
     uint16_t bits = 0u;
     memcpy(&bits, p, sizeof(bits));
     return (svd_qtype == (uint16_t)Q4_QT_BF16)
          ? q4_img_bf16_to_f32(bits)
-         : q4_img_fp16_to_f32(bits);
+         : f2_f16_bits_to_f32_fast(bits);
 }
 
-typedef struct f2_svd_b_job {
+#if defined(__aarch64__)
+static inline float32x4_t f2_load4_svd_f32(const uint8_t *p, uint16_t svd_qtype) {
+    uint16_t tmp[4];
+    memcpy(tmp, p, sizeof(tmp));
+    const uint16x4_t u = vld1_u16(tmp);
+    if (svd_qtype == (uint16_t)Q4_QT_BF16) {
+        return vreinterpretq_f32_u32(vshll_n_u16(u, 16));
+    }
+    return vcvt_f32_f16(vreinterpret_f16_u16(u));
+}
+#endif
+
+static int f2_ensure_f32_buf(float **buf, size_t *cap_floats, size_t need_floats) {
+    if (*buf && *cap_floats >= need_floats) return Q4_IMG_OK;
+    if (need_floats > SIZE_MAX / sizeof(float)) return Q4_IMG_ERR_OOM;
+    const size_t al_bytes = f2_align_up(need_floats * sizeof(float), 4096u);
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096u, al_bytes) != 0 || !mem) return Q4_IMG_ERR_OOM;
+    free(*buf);
+    *buf        = (float *)mem;
+    *cap_floats = al_bytes / sizeof(float);
+    return Q4_IMG_OK;
+}
+
+static int f2_ensure_cpu_arena(f2_cpu_arena_t *ar, size_t need_bytes) {
+    const size_t al = f2_align_up(need_bytes, 4096u);
+    if (ar->buf && ar->cap >= al) return Q4_IMG_OK;
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096u, al) != 0 || !mem) return Q4_IMG_ERR_OOM;
+    free(ar->buf);
+    ar->buf = mem;
+    ar->cap = al;
+    return Q4_IMG_OK;
+}
+
+/* =========================================================================
+ * 5a. Cache-Tiled, Vectorized SVDQuant (r<=256) Kernels (1.0x X Read, 0 TLB Thrash)
+ * ========================================================================= */
+
+typedef struct f2_svd_pack_b_job {
+    const uint8_t *B_raw;     /* [R, K] F16/BF16 */
+    float         *B_T;       /* [K, R_pad] FP32 */
+    uint32_t       K;
+    uint32_t       R;
+    uint32_t       R_pad;
+    uint16_t       svd_qtype;
+} f2_svd_pack_b_job_t;
+
+static void f2_svd_pack_b_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_svd_pack_b_job_t *j = (const f2_svd_pack_b_job_t *)arg;
+    const uint32_t K = j->K, R = j->R, Rp = j->R_pad;
+    const uint32_t k0 = (uint32_t)(((uint64_t)K * tid) / nt);
+    const uint32_t k1 = (uint32_t)(((uint64_t)K * (tid + 1u)) / nt);
+    if (k0 >= k1) return;
+
+    uint32_t k = k0;
+    for (; k + 4u <= k1; k += 4u) {
+        float *d0 = j->B_T + (size_t)(k + 0u) * Rp;
+        float *d1 = j->B_T + (size_t)(k + 1u) * Rp;
+        float *d2 = j->B_T + (size_t)(k + 2u) * Rp;
+        float *d3 = j->B_T + (size_t)(k + 3u) * Rp;
+        for (uint32_t ri = 0u; ri < R; ri++) {
+            const uint8_t *bp = j->B_raw + ((size_t)ri * K + k) * sizeof(uint16_t);
+#if defined(__aarch64__)
+            float tmp[4];
+            vst1q_f32(tmp, f2_load4_svd_f32(bp, j->svd_qtype));
+            d0[ri] = tmp[0]; d1[ri] = tmp[1]; d2[ri] = tmp[2]; d3[ri] = tmp[3];
+#else
+            d0[ri] = f2_read_svd_u16(bp + 0u, j->svd_qtype);
+            d1[ri] = f2_read_svd_u16(bp + 2u, j->svd_qtype);
+            d2[ri] = f2_read_svd_u16(bp + 4u, j->svd_qtype);
+            d3[ri] = f2_read_svd_u16(bp + 6u, j->svd_qtype);
+#endif
+        }
+        for (uint32_t ri = R; ri < Rp; ri++) {
+            d0[ri] = 0.0f; d1[ri] = 0.0f; d2[ri] = 0.0f; d3[ri] = 0.0f;
+        }
+    }
+    for (; k < k1; k++) {
+        float *dk = j->B_T + (size_t)k * Rp;
+        for (uint32_t ri = 0u; ri < R; ri++) {
+            dk[ri] = f2_read_svd_u16(j->B_raw + ((size_t)ri * K + k) * sizeof(uint16_t), j->svd_qtype);
+        }
+        for (uint32_t ri = R; ri < Rp; ri++) dk[ri] = 0.0f;
+    }
+}
+
+typedef struct f2_svd_b_tiny_job {
     const float   *X;         /* [M, K] */
-    const uint8_t *B_raw;     /* [r, K] F16/BF16 */
-    float         *Z;         /* [M, r] */
+    const uint8_t *B_raw;     /* [R, K] F16/BF16 */
+    float         *Z;         /* [M, R] */
     uint32_t       M;
     uint32_t       K;
-    uint32_t       r;
+    uint32_t       R;
     uint16_t       svd_qtype;
-    _Atomic int    err;
-} f2_svd_b_job_t;
+} f2_svd_b_tiny_job_t;
 
-static void f2_svd_b_worker(void *arg, uint32_t tid, uint32_t nt) {
-    f2_svd_b_job_t *j = (f2_svd_b_job_t *)arg;
-    const uint32_t r0 = (uint32_t)(((uint64_t)j->r * tid) / nt);
-    const uint32_t r1 = (uint32_t)(((uint64_t)j->r * (tid + 1u)) / nt);
-    if (r0 >= r1) return;
-
-    const uint32_t M = j->M, K = j->K, R = j->r;
-    float *b_row = (float *)malloc((size_t)K * sizeof(float));
-    if (!b_row) {
-        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_relaxed);
-        return;
-    }
-
+static void f2_svd_b_tiny_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_svd_b_tiny_job_t *j = (const f2_svd_b_tiny_job_t *)arg;
+    const uint32_t r0 = (uint32_t)(((uint64_t)j->R * tid) / nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)j->R * (tid + 1u)) / nt);
+    const uint32_t M = j->M, K = j->K, R = j->R;
     for (uint32_t ri = r0; ri < r1; ri++) {
         const uint8_t *bp = j->B_raw + ((size_t)ri * K) * sizeof(uint16_t);
-        for (uint32_t k = 0u; k < K; k++) {
-            b_row[k] = f2_read_svd_u16(bp + (size_t)k * sizeof(uint16_t), j->svd_qtype);
-        }
-
-        uint32_t m = 0u;
-        for (; m + 4u <= M; m += 4u) {
-            const float *x0 = j->X + (size_t)(m + 0u) * K;
-            const float *x1 = j->X + (size_t)(m + 1u) * K;
-            const float *x2 = j->X + (size_t)(m + 2u) * K;
-            const float *x3 = j->X + (size_t)(m + 3u) * K;
-            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-            uint32_t k = 0u;
-#if defined(__aarch64__)
-            float32x4_t v0 = vdupq_n_f32(0.0f), v1 = v0, v2 = v0, v3 = v0;
-            for (; k + 4u <= K; k += 4u) {
-                const float32x4_t vb = vld1q_f32(b_row + k);
-                v0 = vfmaq_f32(v0, vld1q_f32(x0 + k), vb);
-                v1 = vfmaq_f32(v1, vld1q_f32(x1 + k), vb);
-                v2 = vfmaq_f32(v2, vld1q_f32(x2 + k), vb);
-                v3 = vfmaq_f32(v3, vld1q_f32(x3 + k), vb);
-            }
-            c0 += vaddvq_f32(v0);
-            c1 += vaddvq_f32(v1);
-            c2 += vaddvq_f32(v2);
-            c3 += vaddvq_f32(v3);
-#endif
-            for (; k < K; k++) {
-                const float bv = b_row[k];
-                c0 += x0[k] * bv;
-                c1 += x1[k] * bv;
-                c2 += x2[k] * bv;
-                c3 += x3[k] * bv;
-            }
-            j->Z[(size_t)(m + 0u) * R + ri] = c0;
-            j->Z[(size_t)(m + 1u) * R + ri] = c1;
-            j->Z[(size_t)(m + 2u) * R + ri] = c2;
-            j->Z[(size_t)(m + 3u) * R + ri] = c3;
-        }
-        for (; m < M; m++) {
+        for (uint32_t m = 0u; m < M; m++) {
             const float *xm = j->X + (size_t)m * K;
             float acc = 0.0f;
             uint32_t k = 0u;
 #if defined(__aarch64__)
             float32x4_t v = vdupq_n_f32(0.0f);
             for (; k + 4u <= K; k += 4u) {
-                v = vfmaq_f32(v, vld1q_f32(xm + k), vld1q_f32(b_row + k));
+                v = vfmaq_f32(v, vld1q_f32(xm + k), f2_load4_svd_f32(bp + (size_t)k * 2u, j->svd_qtype));
             }
             acc += vaddvq_f32(v);
 #endif
-            for (; k < K; k++) acc += xm[k] * b_row[k];
+            for (; k < K; k++) acc += xm[k] * f2_read_svd_u16(bp + (size_t)k * 2u, j->svd_qtype);
             j->Z[(size_t)m * R + ri] = acc;
         }
     }
-    free(b_row);
 }
 
-typedef struct f2_svd_a_job {
-    const float   *Z;         /* [M, r] */
-    const uint8_t *A_raw;     /* [N, r] F16/BF16 */
-    float         *Y;         /* [M, y_stride] */
-    uint32_t       M;
+typedef struct f2_svd_proj_b_job {
+    const float *X;           /* [M, K] */
+    const float *B_T;         /* [K, R_pad] */
+    float       *Z;           /* [M, R] */
+    uint32_t     M;
+    uint32_t     K;
+    uint32_t     R;
+    uint32_t     R_pad;
+} f2_svd_proj_b_job_t;
+
+/* M-parallel KB=256 L1-blocked 4x8 outer-product GEMM: reads X exactly 1.0x from DRAM! */
+static void f2_svd_proj_b_tiled_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_svd_proj_b_job_t *j = (const f2_svd_proj_b_job_t *)arg;
+    const uint32_t M = j->M, K = j->K, R = j->R, Rp = j->R_pad;
+    const uint32_t m_start = (uint32_t)(((uint64_t)M * tid) / nt);
+    const uint32_t m_end   = (uint32_t)(((uint64_t)M * (tid + 1u)) / nt);
+    if (m_start >= m_end) return;
+
+    const uint32_t KB = 256u;
+    float z_acc[4u * FLUX2_DIT_SVD_MAX_RANK];
+
+    uint32_t m = m_start;
+    for (; m + 4u <= m_end; m += 4u) {
+        const float *x0 = j->X + (size_t)(m + 0u) * K;
+        const float *x1 = j->X + (size_t)(m + 1u) * K;
+        const float *x2 = j->X + (size_t)(m + 2u) * K;
+        const float *x3 = j->X + (size_t)(m + 3u) * K;
+        memset(z_acc, 0, (size_t)4u * Rp * sizeof(float));
+
+        for (uint32_t k0 = 0u; k0 < K; k0 += KB) {
+            const uint32_t k1 = (k0 + KB <= K) ? (k0 + KB) : K;
+            for (uint32_t r0 = 0u; r0 < Rp; r0 += 8u) {
+                float *za0 = z_acc + (size_t)0u * Rp + r0;
+                float *za1 = z_acc + (size_t)1u * Rp + r0;
+                float *za2 = z_acc + (size_t)2u * Rp + r0;
+                float *za3 = z_acc + (size_t)3u * Rp + r0;
+#if defined(__aarch64__)
+                float32x4_t c0a = vld1q_f32(za0), c0b = vld1q_f32(za0 + 4u);
+                float32x4_t c1a = vld1q_f32(za1), c1b = vld1q_f32(za1 + 4u);
+                float32x4_t c2a = vld1q_f32(za2), c2b = vld1q_f32(za2 + 4u);
+                float32x4_t c3a = vld1q_f32(za3), c3b = vld1q_f32(za3 + 4u);
+                uint32_t k = k0;
+                for (; k + 4u <= k1; k += 4u) {
+                    const float32x4_t vx0 = vld1q_f32(x0 + k);
+                    const float32x4_t vx1 = vld1q_f32(x1 + k);
+                    const float32x4_t vx2 = vld1q_f32(x2 + k);
+                    const float32x4_t vx3 = vld1q_f32(x3 + k);
+                    const float *bp0 = j->B_T + (size_t)(k + 0u) * Rp + r0;
+                    const float *bp1 = j->B_T + (size_t)(k + 1u) * Rp + r0;
+                    const float *bp2 = j->B_T + (size_t)(k + 2u) * Rp + r0;
+                    const float *bp3 = j->B_T + (size_t)(k + 3u) * Rp + r0;
+
+                    float32x4_t b0 = vld1q_f32(bp0), b1 = vld1q_f32(bp0 + 4u);
+                    c0a = vfmaq_laneq_f32(c0a, b0, vx0, 0); c0b = vfmaq_laneq_f32(c0b, b1, vx0, 0);
+                    c1a = vfmaq_laneq_f32(c1a, b0, vx1, 0); c1b = vfmaq_laneq_f32(c1b, b1, vx1, 0);
+                    c2a = vfmaq_laneq_f32(c2a, b0, vx2, 0); c2b = vfmaq_laneq_f32(c2b, b1, vx2, 0);
+                    c3a = vfmaq_laneq_f32(c3a, b0, vx3, 0); c3b = vfmaq_laneq_f32(c3b, b1, vx3, 0);
+
+                    b0 = vld1q_f32(bp1); b1 = vld1q_f32(bp1 + 4u);
+                    c0a = vfmaq_laneq_f32(c0a, b0, vx0, 1); c0b = vfmaq_laneq_f32(c0b, b1, vx0, 1);
+                    c1a = vfmaq_laneq_f32(c1a, b0, vx1, 1); c1b = vfmaq_laneq_f32(c1b, b1, vx1, 1);
+                    c2a = vfmaq_laneq_f32(c2a, b0, vx2, 1); c2b = vfmaq_laneq_f32(c2b, b1, vx2, 1);
+                    c3a = vfmaq_laneq_f32(c3a, b0, vx3, 1); c3b = vfmaq_laneq_f32(c3b, b1, vx3, 1);
+
+                    b0 = vld1q_f32(bp2); b1 = vld1q_f32(bp2 + 4u);
+                    c0a = vfmaq_laneq_f32(c0a, b0, vx0, 2); c0b = vfmaq_laneq_f32(c0b, b1, vx0, 2);
+                    c1a = vfmaq_laneq_f32(c1a, b0, vx1, 2); c1b = vfmaq_laneq_f32(c1b, b1, vx1, 2);
+                    c2a = vfmaq_laneq_f32(c2a, b0, vx2, 2); c2b = vfmaq_laneq_f32(c2b, b1, vx2, 2);
+                    c3a = vfmaq_laneq_f32(c3a, b0, vx3, 2); c3b = vfmaq_laneq_f32(c3b, b1, vx3, 2);
+
+                    b0 = vld1q_f32(bp3); b1 = vld1q_f32(bp3 + 4u);
+                    c0a = vfmaq_laneq_f32(c0a, b0, vx0, 3); c0b = vfmaq_laneq_f32(c0b, b1, vx0, 3);
+                    c1a = vfmaq_laneq_f32(c1a, b0, vx1, 3); c1b = vfmaq_laneq_f32(c1b, b1, vx1, 3);
+                    c2a = vfmaq_laneq_f32(c2a, b0, vx2, 3); c2b = vfmaq_laneq_f32(c2b, b1, vx2, 3);
+                    c3a = vfmaq_laneq_f32(c3a, b0, vx3, 3); c3b = vfmaq_laneq_f32(c3b, b1, vx3, 3);
+                }
+                for (; k < k1; k++) {
+                    const float *bp = j->B_T + (size_t)k * Rp + r0;
+                    const float32x4_t b0 = vld1q_f32(bp), b1 = vld1q_f32(bp + 4u);
+                    c0a = vfmaq_n_f32(c0a, b0, x0[k]); c0b = vfmaq_n_f32(c0b, b1, x0[k]);
+                    c1a = vfmaq_n_f32(c1a, b0, x1[k]); c1b = vfmaq_n_f32(c1b, b1, x1[k]);
+                    c2a = vfmaq_n_f32(c2a, b0, x2[k]); c2b = vfmaq_n_f32(c2b, b1, x2[k]);
+                    c3a = vfmaq_n_f32(c3a, b0, x3[k]); c3b = vfmaq_n_f32(c3b, b1, x3[k]);
+                }
+                vst1q_f32(za0, c0a); vst1q_f32(za0 + 4u, c0b);
+                vst1q_f32(za1, c1a); vst1q_f32(za1 + 4u, c1b);
+                vst1q_f32(za2, c2a); vst1q_f32(za2 + 4u, c2b);
+                vst1q_f32(za3, c3a); vst1q_f32(za3 + 4u, c3b);
+#else
+                float c0[8], c1[8], c2[8], c3[8];
+                for (uint32_t t = 0u; t < 8u; t++) {
+                    c0[t] = za0[t]; c1[t] = za1[t]; c2[t] = za2[t]; c3[t] = za3[t];
+                }
+                for (uint32_t k = k0; k < k1; k++) {
+                    const float *bp = j->B_T + (size_t)k * Rp + r0;
+                    const float xv0 = x0[k], xv1 = x1[k], xv2 = x2[k], xv3 = x3[k];
+                    for (uint32_t t = 0u; t < 8u; t++) {
+                        const float bv = bp[t];
+                        c0[t] += xv0 * bv;
+                        c1[t] += xv1 * bv;
+                        c2[t] += xv2 * bv;
+                        c3[t] += xv3 * bv;
+                    }
+                }
+                for (uint32_t t = 0u; t < 8u; t++) {
+                    za0[t] = c0[t]; za1[t] = c1[t]; za2[t] = c2[t]; za3[t] = c3[t];
+                }
+#endif
+            }
+        }
+        memcpy(j->Z + (size_t)(m + 0u) * R, z_acc + (size_t)0u * Rp, (size_t)R * sizeof(float));
+        memcpy(j->Z + (size_t)(m + 1u) * R, z_acc + (size_t)1u * Rp, (size_t)R * sizeof(float));
+        memcpy(j->Z + (size_t)(m + 2u) * R, z_acc + (size_t)2u * Rp, (size_t)R * sizeof(float));
+        memcpy(j->Z + (size_t)(m + 3u) * R, z_acc + (size_t)3u * Rp, (size_t)R * sizeof(float));
+    }
+
+    for (; m < m_end; m++) {
+        const float *xm = j->X + (size_t)m * K;
+        memset(z_acc, 0, (size_t)Rp * sizeof(float));
+        for (uint32_t k0 = 0u; k0 < K; k0 += KB) {
+            const uint32_t k1 = (k0 + KB <= K) ? (k0 + KB) : K;
+            for (uint32_t r0 = 0u; r0 < Rp; r0 += 8u) {
+                float *za = z_acc + r0;
+#if defined(__aarch64__)
+                float32x4_t ca = vld1q_f32(za), cb = vld1q_f32(za + 4u);
+                for (uint32_t k = k0; k < k1; k++) {
+                    const float *bp = j->B_T + (size_t)k * Rp + r0;
+                    ca = vfmaq_n_f32(ca, vld1q_f32(bp), xm[k]);
+                    cb = vfmaq_n_f32(cb, vld1q_f32(bp + 4u), xm[k]);
+                }
+                vst1q_f32(za, ca); vst1q_f32(za + 4u, cb);
+#else
+                float c0[8];
+                for (uint32_t t = 0u; t < 8u; t++) c0[t] = za[t];
+                for (uint32_t k = k0; k < k1; k++) {
+                    const float *bp = j->B_T + (size_t)k * Rp + r0;
+                    const float xv = xm[k];
+                    for (uint32_t t = 0u; t < 8u; t++) c0[t] += xv * bp[t];
+                }
+                for (uint32_t t = 0u; t < 8u; t++) za[t] = c0[t];
+#endif
+            }
+        }
+        memcpy(j->Z + (size_t)m * R, z_acc, (size_t)R * sizeof(float));
+    }
+}
+
+static int f2_svd_proj_b_f32(const float *X,
+                             const uint8_t *B_raw,
+                             float *Z,
+                             float *b_pack_opt,
+                             uint32_t M,
+                             uint32_t K,
+                             uint32_t R,
+                             uint16_t svd_qtype) {
+    if (M <= 4u) {
+        f2_svd_b_tiny_job_t tjob = { X, B_raw, Z, M, K, R, svd_qtype };
+        q4_img_parallel_run(R, f2_svd_b_tiny_worker, &tjob);
+        return Q4_IMG_OK;
+    }
+
+    const uint32_t R_pad = (R + 7u) & ~7u;
+    size_t bt_el = 0u, bt_b = 0u;
+    if (!f2_mul_size((size_t)K, (size_t)R_pad, &bt_el) ||
+        !f2_mul_size(bt_el, sizeof(float), &bt_b)) {
+        return Q4_IMG_ERR_ARG;
+    }
+
+    float *bt_heap = NULL;
+    float *B_T     = b_pack_opt;
+    if (!B_T) {
+        bt_heap = (float *)malloc(bt_b);
+        if (!bt_heap) return Q4_IMG_ERR_OOM;
+        B_T = bt_heap;
+    }
+
+    f2_svd_pack_b_job_t pjob = { B_raw, B_T, K, R, R_pad, svd_qtype };
+    q4_img_parallel_run((K >= 128u) ? 8u : 1u, f2_svd_pack_b_worker, &pjob);
+
+    f2_svd_proj_b_job_t job = { X, B_T, Z, M, K, R, R_pad };
+    const uint32_t m_work = (M >= 16u) ? (M / 4u) : M;
+    q4_img_parallel_run(m_work, f2_svd_proj_b_tiled_worker, &job);
+
+    free(bt_heap);
+    return Q4_IMG_OK;
+}
+
+typedef struct f2_svd_pack_a_job {
+    const uint8_t *A_raw;     /* [N, R] F16/BF16 */
+    float         *A_pack;    /* [n_panels, R, 8] FP32 */
     uint32_t       N;
-    uint32_t       r;
-    uint32_t       y_stride;
+    uint32_t       R;
+    uint32_t       n_panels;
     uint16_t       svd_qtype;
-    _Atomic int    err;
-} f2_svd_a_job_t;
+} f2_svd_pack_a_job_t;
 
-static void f2_svd_a_worker(void *arg, uint32_t tid, uint32_t nt) {
-    f2_svd_a_job_t *j = (f2_svd_a_job_t *)arg;
-    const uint32_t n0 = (uint32_t)(((uint64_t)j->N * tid) / nt);
-    const uint32_t n1 = (uint32_t)(((uint64_t)j->N * (tid + 1u)) / nt);
-    if (n0 >= n1) return;
-
-    const uint32_t M = j->M, R = j->r, ys = j->y_stride;
-    float *a_blk = (float *)malloc((size_t)4u * R * sizeof(float));
-    if (!a_blk) {
-        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_relaxed);
-        return;
-    }
-
-    uint32_t n = n0;
-    for (; n + 4u <= n1; n += 4u) {
-        float *a0 = a_blk + (size_t)0u * R;
-        float *a1 = a_blk + (size_t)1u * R;
-        float *a2 = a_blk + (size_t)2u * R;
-        float *a3 = a_blk + (size_t)3u * R;
-        const uint8_t *p0 = j->A_raw + ((size_t)(n + 0u) * R) * sizeof(uint16_t);
-        const uint8_t *p1 = j->A_raw + ((size_t)(n + 1u) * R) * sizeof(uint16_t);
-        const uint8_t *p2 = j->A_raw + ((size_t)(n + 2u) * R) * sizeof(uint16_t);
-        const uint8_t *p3 = j->A_raw + ((size_t)(n + 3u) * R) * sizeof(uint16_t);
-        for (uint32_t ri = 0u; ri < R; ri++) {
-            const size_t off = (size_t)ri * sizeof(uint16_t);
-            a0[ri] = f2_read_svd_u16(p0 + off, j->svd_qtype);
-            a1[ri] = f2_read_svd_u16(p1 + off, j->svd_qtype);
-            a2[ri] = f2_read_svd_u16(p2 + off, j->svd_qtype);
-            a3[ri] = f2_read_svd_u16(p3 + off, j->svd_qtype);
+static void f2_svd_pack_a_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_svd_pack_a_job_t *j = (const f2_svd_pack_a_job_t *)arg;
+    const uint32_t N = j->N, R = j->R;
+    const uint32_t p0 = (uint32_t)(((uint64_t)j->n_panels * tid) / nt);
+    const uint32_t p1 = (uint32_t)(((uint64_t)j->n_panels * (tid + 1u)) / nt);
+    for (uint32_t p = p0; p < p1; p++) {
+        const uint32_t n0   = p * 8u;
+        const uint32_t ncnt = (n0 + 8u <= N) ? 8u : (N - n0);
+        float *dst = j->A_pack + (size_t)p * R * 8u;
+        if (ncnt < 8u) {
+            memset(dst, 0, (size_t)R * 8u * sizeof(float));
         }
-
-        uint32_t m = 0u;
-        for (; m + 4u <= M; m += 4u) {
-            const float *z0 = j->Z + (size_t)(m + 0u) * R;
-            const float *z1 = j->Z + (size_t)(m + 1u) * R;
-            const float *z2 = j->Z + (size_t)(m + 2u) * R;
-            const float *z3 = j->Z + (size_t)(m + 3u) * R;
-            float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
-            float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
-            float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
-            float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+        /* Read each row of A_raw sequentially (4 F16/BF16 at a time on ARM64 NEON)
+         * and scatter into L1d-hot 1 KiB [R, 8] panel. */
+        for (uint32_t t = 0u; t < ncnt; t++) {
+            const uint8_t *row_p = j->A_raw + ((size_t)(n0 + t) * R) * sizeof(uint16_t);
             uint32_t ri = 0u;
 #if defined(__aarch64__)
-            float32x4_t v00 = vdupq_n_f32(0.0f), v01 = v00, v02 = v00, v03 = v00;
-            float32x4_t v10 = v00, v11 = v00, v12 = v00, v13 = v00;
-            float32x4_t v20 = v00, v21 = v00, v22 = v00, v23 = v00;
-            float32x4_t v30 = v00, v31 = v00, v32 = v00, v33 = v00;
             for (; ri + 4u <= R; ri += 4u) {
-                const float32x4_t vz0 = vld1q_f32(z0 + ri);
-                const float32x4_t vz1 = vld1q_f32(z1 + ri);
-                const float32x4_t vz2 = vld1q_f32(z2 + ri);
-                const float32x4_t vz3 = vld1q_f32(z3 + ri);
-                const float32x4_t va0 = vld1q_f32(a0 + ri);
-                const float32x4_t va1 = vld1q_f32(a1 + ri);
-                const float32x4_t va2 = vld1q_f32(a2 + ri);
-                const float32x4_t va3 = vld1q_f32(a3 + ri);
-                v00 = vfmaq_f32(v00, vz0, va0); v01 = vfmaq_f32(v01, vz0, va1);
-                v02 = vfmaq_f32(v02, vz0, va2); v03 = vfmaq_f32(v03, vz0, va3);
-                v10 = vfmaq_f32(v10, vz1, va0); v11 = vfmaq_f32(v11, vz1, va1);
-                v12 = vfmaq_f32(v12, vz1, va2); v13 = vfmaq_f32(v13, vz1, va3);
-                v20 = vfmaq_f32(v20, vz2, va0); v21 = vfmaq_f32(v21, vz2, va1);
-                v22 = vfmaq_f32(v22, vz2, va2); v23 = vfmaq_f32(v23, vz2, va3);
-                v30 = vfmaq_f32(v30, vz3, va0); v31 = vfmaq_f32(v31, vz3, va1);
-                v32 = vfmaq_f32(v32, vz3, va2); v33 = vfmaq_f32(v33, vz3, va3);
+                float tmp[4];
+                vst1q_f32(tmp, f2_load4_svd_f32(row_p + (size_t)ri * sizeof(uint16_t), j->svd_qtype));
+                dst[(size_t)(ri + 0u) * 8u + t] = tmp[0];
+                dst[(size_t)(ri + 1u) * 8u + t] = tmp[1];
+                dst[(size_t)(ri + 2u) * 8u + t] = tmp[2];
+                dst[(size_t)(ri + 3u) * 8u + t] = tmp[3];
             }
-            c00 += vaddvq_f32(v00); c01 += vaddvq_f32(v01); c02 += vaddvq_f32(v02); c03 += vaddvq_f32(v03);
-            c10 += vaddvq_f32(v10); c11 += vaddvq_f32(v11); c12 += vaddvq_f32(v12); c13 += vaddvq_f32(v13);
-            c20 += vaddvq_f32(v20); c21 += vaddvq_f32(v21); c22 += vaddvq_f32(v22); c23 += vaddvq_f32(v23);
-            c30 += vaddvq_f32(v30); c31 += vaddvq_f32(v31); c32 += vaddvq_f32(v32); c33 += vaddvq_f32(v33);
 #endif
             for (; ri < R; ri++) {
-                const float zz0 = z0[ri], zz1 = z1[ri], zz2 = z2[ri], zz3 = z3[ri];
-                const float aa0 = a0[ri], aa1 = a1[ri], aa2 = a2[ri], aa3 = a3[ri];
-                c00 += zz0 * aa0; c01 += zz0 * aa1; c02 += zz0 * aa2; c03 += zz0 * aa3;
-                c10 += zz1 * aa0; c11 += zz1 * aa1; c12 += zz1 * aa2; c13 += zz1 * aa3;
-                c20 += zz2 * aa0; c21 += zz2 * aa1; c22 += zz2 * aa2; c23 += zz2 * aa3;
-                c30 += zz3 * aa0; c31 += zz3 * aa1; c32 += zz3 * aa2; c33 += zz3 * aa3;
+                dst[(size_t)ri * 8u + t] = f2_read_svd_u16(row_p + (size_t)ri * sizeof(uint16_t), j->svd_qtype);
             }
-            float *y0 = j->Y + (size_t)(m + 0u) * ys + n;
-            float *y1 = j->Y + (size_t)(m + 1u) * ys + n;
-            float *y2 = j->Y + (size_t)(m + 2u) * ys + n;
-            float *y3 = j->Y + (size_t)(m + 3u) * ys + n;
-            y0[0] += c00; y0[1] += c01; y0[2] += c02; y0[3] += c03;
-            y1[0] += c10; y1[1] += c11; y1[2] += c12; y1[3] += c13;
-            y2[0] += c20; y2[1] += c21; y2[2] += c22; y2[3] += c23;
-            y3[0] += c30; y3[1] += c31; y3[2] += c32; y3[3] += c33;
-        }
-        for (; m < M; m++) {
-            const float *zm = j->Z + (size_t)m * R;
-            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-            uint32_t ri = 0u;
-#if defined(__aarch64__)
-            float32x4_t q0 = vdupq_n_f32(0.0f), q1 = q0, q2 = q0, q3 = q0;
-            for (; ri + 4u <= R; ri += 4u) {
-                const float32x4_t vz = vld1q_f32(zm + ri);
-                q0 = vfmaq_f32(q0, vz, vld1q_f32(a0 + ri));
-                q1 = vfmaq_f32(q1, vz, vld1q_f32(a1 + ri));
-                q2 = vfmaq_f32(q2, vz, vld1q_f32(a2 + ri));
-                q3 = vfmaq_f32(q3, vz, vld1q_f32(a3 + ri));
-            }
-            c0 += vaddvq_f32(q0); c1 += vaddvq_f32(q1); c2 += vaddvq_f32(q2); c3 += vaddvq_f32(q3);
-#endif
-            for (; ri < R; ri++) {
-                const float vz = zm[ri];
-                c0 += vz * a0[ri]; c1 += vz * a1[ri]; c2 += vz * a2[ri]; c3 += vz * a3[ri];
-            }
-            float *ym = j->Y + (size_t)m * ys + n;
-            ym[0] += c0; ym[1] += c1; ym[2] += c2; ym[3] += c3;
         }
     }
-    for (; n < n1; n++) {
-        const uint8_t *pn = j->A_raw + ((size_t)n * R) * sizeof(uint16_t);
-        for (uint32_t ri = 0u; ri < R; ri++) {
-            a_blk[ri] = f2_read_svd_u16(pn + (size_t)ri * sizeof(uint16_t), j->svd_qtype);
-        }
-        for (uint32_t m = 0u; m < M; m++) {
-            const float *zm = j->Z + (size_t)m * R;
-            float acc = 0.0f;
-            uint32_t ri = 0u;
+}
+
+typedef struct f2_svd_accum_a_job {
+    const float *Z;           /* [M, R] */
+    const float *A_pack;      /* [n_panels, R, 8] */
+    float       *Y;           /* [M, y_stride] (in/out when gate==NULL, read-only Y_base when gate!=NULL) */
+    const float *gate;        /* optional [N] for fused X_res += gate * (Y_base + Z @ A^T) */
+    float       *X_res;       /* optional [M, x_stride] */
+    uint32_t     M;
+    uint32_t     N;
+    uint32_t     R;
+    uint32_t     n_panels;
+    uint32_t     y_stride;
+    uint32_t     x_stride;
+} f2_svd_accum_a_job_t;
+
+/* M-parallel MB=16 / NB=256 (32 KiB L1d A-tile) sequential 4x8 outer-product accumulation:
+ * 1.0x sequential Y RMW, <=16 active TLB entries, 0 horizontal adds! */
+static void f2_svd_accum_a_tiled_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_svd_accum_a_job_t *j = (const f2_svd_accum_a_job_t *)arg;
+    const uint32_t M = j->M, N = j->N, R = j->R, ys = j->y_stride, xs = j->x_stride;
+    const uint32_t np = j->n_panels;
+    const uint32_t m_start = (uint32_t)(((uint64_t)M * tid) / nt);
+    const uint32_t m_end   = (uint32_t)(((uint64_t)M * (tid + 1u)) / nt);
+    if (m_start >= m_end) return;
+
+    const bool fused_gate = (j->gate != NULL && j->X_res != NULL);
+    const uint32_t MB = 16u;
+    const uint32_t PB = 32u; /* 32 panels * 8 cols = 256 cols -> 32 KiB @ R=32 */
+
+    for (uint32_t mb = m_start; mb < m_end; mb += MB) {
+        const uint32_t m_lim = (mb + MB <= m_end) ? (mb + MB) : m_end;
+        for (uint32_t pb = 0u; pb < np; pb += PB) {
+            const uint32_t p_lim = (pb + PB <= np) ? (pb + PB) : np;
+
+            uint32_t m = mb;
+            for (; m + 4u <= m_lim; m += 4u) {
+                const float *z0 = j->Z + (size_t)(m + 0u) * R;
+                const float *z1 = j->Z + (size_t)(m + 1u) * R;
+                const float *z2 = j->Z + (size_t)(m + 2u) * R;
+                const float *z3 = j->Z + (size_t)(m + 3u) * R;
+                float *y0_row = j->Y + (size_t)(m + 0u) * ys;
+                float *y1_row = j->Y + (size_t)(m + 1u) * ys;
+                float *y2_row = j->Y + (size_t)(m + 2u) * ys;
+                float *y3_row = j->Y + (size_t)(m + 3u) * ys;
+                float *x0_row = fused_gate ? (j->X_res + (size_t)(m + 0u) * xs) : NULL;
+                float *x1_row = fused_gate ? (j->X_res + (size_t)(m + 1u) * xs) : NULL;
+                float *x2_row = fused_gate ? (j->X_res + (size_t)(m + 2u) * xs) : NULL;
+                float *x3_row = fused_gate ? (j->X_res + (size_t)(m + 3u) * xs) : NULL;
+
+                for (uint32_t p = pb; p < p_lim; p++) {
+                    const uint32_t n0 = p * 8u;
+                    const float *ap = j->A_pack + (size_t)p * R * 8u;
 #if defined(__aarch64__)
-            float32x4_t q = vdupq_n_f32(0.0f);
-            for (; ri + 4u <= R; ri += 4u) {
-                q = vfmaq_f32(q, vld1q_f32(zm + ri), vld1q_f32(a_blk + ri));
-            }
-            acc += vaddvq_f32(q);
+                    float32x4_t c0a = vdupq_n_f32(0.0f), c0b = c0a;
+                    float32x4_t c1a = c0a, c1b = c0a;
+                    float32x4_t c2a = c0a, c2b = c0a;
+                    float32x4_t c3a = c0a, c3b = c0a;
+                    uint32_t ri = 0u;
+                    for (; ri + 4u <= R; ri += 4u) {
+                        const float32x4_t vz0 = vld1q_f32(z0 + ri);
+                        const float32x4_t vz1 = vld1q_f32(z1 + ri);
+                        const float32x4_t vz2 = vld1q_f32(z2 + ri);
+                        const float32x4_t vz3 = vld1q_f32(z3 + ri);
+                        const float *ar = ap + (size_t)ri * 8u;
+
+                        float32x4_t a0 = vld1q_f32(ar +  0u), a1 = vld1q_f32(ar +  4u);
+                        c0a = vfmaq_laneq_f32(c0a, a0, vz0, 0); c0b = vfmaq_laneq_f32(c0b, a1, vz0, 0);
+                        c1a = vfmaq_laneq_f32(c1a, a0, vz1, 0); c1b = vfmaq_laneq_f32(c1b, a1, vz1, 0);
+                        c2a = vfmaq_laneq_f32(c2a, a0, vz2, 0); c2b = vfmaq_laneq_f32(c2b, a1, vz2, 0);
+                        c3a = vfmaq_laneq_f32(c3a, a0, vz3, 0); c3b = vfmaq_laneq_f32(c3b, a1, vz3, 0);
+
+                        a0 = vld1q_f32(ar +  8u); a1 = vld1q_f32(ar + 12u);
+                        c0a = vfmaq_laneq_f32(c0a, a0, vz0, 1); c0b = vfmaq_laneq_f32(c0b, a1, vz0, 1);
+                        c1a = vfmaq_laneq_f32(c1a, a0, vz1, 1); c1b = vfmaq_laneq_f32(c1b, a1, vz1, 1);
+                        c2a = vfmaq_laneq_f32(c2a, a0, vz2, 1); c2b = vfmaq_laneq_f32(c2b, a1, vz2, 1);
+                        c3a = vfmaq_laneq_f32(c3a, a0, vz3, 1); c3b = vfmaq_laneq_f32(c3b, a1, vz3, 1);
+
+                        a0 = vld1q_f32(ar + 16u); a1 = vld1q_f32(ar + 20u);
+                        c0a = vfmaq_laneq_f32(c0a, a0, vz0, 2); c0b = vfmaq_laneq_f32(c0b, a1, vz0, 2);
+                        c1a = vfmaq_laneq_f32(c1a, a0, vz1, 2); c1b = vfmaq_laneq_f32(c1b, a1, vz1, 2);
+                        c2a = vfmaq_laneq_f32(c2a, a0, vz2, 2); c2b = vfmaq_laneq_f32(c2b, a1, vz2, 2);
+                        c3a = vfmaq_laneq_f32(c3a, a0, vz3, 2); c3b = vfmaq_laneq_f32(c3b, a1, vz3, 2);
+
+                        a0 = vld1q_f32(ar + 24u); a1 = vld1q_f32(ar + 28u);
+                        c0a = vfmaq_laneq_f32(c0a, a0, vz0, 3); c0b = vfmaq_laneq_f32(c0b, a1, vz0, 3);
+                        c1a = vfmaq_laneq_f32(c1a, a0, vz1, 3); c1b = vfmaq_laneq_f32(c1b, a1, vz1, 3);
+                        c2a = vfmaq_laneq_f32(c2a, a0, vz2, 3); c2b = vfmaq_laneq_f32(c2b, a1, vz2, 3);
+                        c3a = vfmaq_laneq_f32(c3a, a0, vz3, 3); c3b = vfmaq_laneq_f32(c3b, a1, vz3, 3);
+                    }
+                    for (; ri < R; ri++) {
+                        const float *ar = ap + (size_t)ri * 8u;
+                        const float32x4_t a0 = vld1q_f32(ar), a1 = vld1q_f32(ar + 4u);
+                        c0a = vfmaq_n_f32(c0a, a0, z0[ri]); c0b = vfmaq_n_f32(c0b, a1, z0[ri]);
+                        c1a = vfmaq_n_f32(c1a, a0, z1[ri]); c1b = vfmaq_n_f32(c1b, a1, z1[ri]);
+                        c2a = vfmaq_n_f32(c2a, a0, z2[ri]); c2b = vfmaq_n_f32(c2b, a1, z2[ri]);
+                        c3a = vfmaq_n_f32(c3a, a0, z3[ri]); c3b = vfmaq_n_f32(c3b, a1, z3[ri]);
+                    }
+                    if (n0 + 8u <= N) {
+                        if (fused_gate) {
+                            const float32x4_t ga = vld1q_f32(j->gate + n0);
+                            const float32x4_t gb = vld1q_f32(j->gate + n0 + 4u);
+                            vst1q_f32(x0_row + n0,      vfmaq_f32(vld1q_f32(x0_row + n0),      ga, vaddq_f32(vld1q_f32(y0_row + n0),      c0a)));
+                            vst1q_f32(x0_row + n0 + 4u, vfmaq_f32(vld1q_f32(x0_row + n0 + 4u), gb, vaddq_f32(vld1q_f32(y0_row + n0 + 4u), c0b)));
+                            vst1q_f32(x1_row + n0,      vfmaq_f32(vld1q_f32(x1_row + n0),      ga, vaddq_f32(vld1q_f32(y1_row + n0),      c1a)));
+                            vst1q_f32(x1_row + n0 + 4u, vfmaq_f32(vld1q_f32(x1_row + n0 + 4u), gb, vaddq_f32(vld1q_f32(y1_row + n0 + 4u), c1b)));
+                            vst1q_f32(x2_row + n0,      vfmaq_f32(vld1q_f32(x2_row + n0),      ga, vaddq_f32(vld1q_f32(y2_row + n0),      c2a)));
+                            vst1q_f32(x2_row + n0 + 4u, vfmaq_f32(vld1q_f32(x2_row + n0 + 4u), gb, vaddq_f32(vld1q_f32(y2_row + n0 + 4u), c2b)));
+                            vst1q_f32(x3_row + n0,      vfmaq_f32(vld1q_f32(x3_row + n0),      ga, vaddq_f32(vld1q_f32(y3_row + n0),      c3a)));
+                            vst1q_f32(x3_row + n0 + 4u, vfmaq_f32(vld1q_f32(x3_row + n0 + 4u), gb, vaddq_f32(vld1q_f32(y3_row + n0 + 4u), c3b)));
+                        } else {
+                            vst1q_f32(y0_row + n0,      vaddq_f32(vld1q_f32(y0_row + n0),      c0a));
+                            vst1q_f32(y0_row + n0 + 4u, vaddq_f32(vld1q_f32(y0_row + n0 + 4u), c0b));
+                            vst1q_f32(y1_row + n0,      vaddq_f32(vld1q_f32(y1_row + n0),      c1a));
+                            vst1q_f32(y1_row + n0 + 4u, vaddq_f32(vld1q_f32(y1_row + n0 + 4u), c1b));
+                            vst1q_f32(y2_row + n0,      vaddq_f32(vld1q_f32(y2_row + n0),      c2a));
+                            vst1q_f32(y2_row + n0 + 4u, vaddq_f32(vld1q_f32(y2_row + n0 + 4u), c2b));
+                            vst1q_f32(y3_row + n0,      vaddq_f32(vld1q_f32(y3_row + n0),      c3a));
+                            vst1q_f32(y3_row + n0 + 4u, vaddq_f32(vld1q_f32(y3_row + n0 + 4u), c3b));
+                        }
+                    } else {
+                        float t0[8], t1[8], t2[8], t3[8];
+                        vst1q_f32(t0, c0a); vst1q_f32(t0 + 4u, c0b);
+                        vst1q_f32(t1, c1a); vst1q_f32(t1 + 4u, c1b);
+                        vst1q_f32(t2, c2a); vst1q_f32(t2 + 4u, c2b);
+                        vst1q_f32(t3, c3a); vst1q_f32(t3 + 4u, c3b);
+                        const uint32_t rem = N - n0;
+                        if (fused_gate) {
+                            for (uint32_t t = 0u; t < rem; t++) {
+                                const float g = j->gate[n0 + t];
+                                x0_row[n0 + t] += g * (y0_row[n0 + t] + t0[t]);
+                                x1_row[n0 + t] += g * (y1_row[n0 + t] + t1[t]);
+                                x2_row[n0 + t] += g * (y2_row[n0 + t] + t2[t]);
+                                x3_row[n0 + t] += g * (y3_row[n0 + t] + t3[t]);
+                            }
+                        } else {
+                            for (uint32_t t = 0u; t < rem; t++) {
+                                y0_row[n0 + t] += t0[t];
+                                y1_row[n0 + t] += t1[t];
+                                y2_row[n0 + t] += t2[t];
+                                y3_row[n0 + t] += t3[t];
+                            }
+                        }
+                    }
+#else
+                    float c0[8] = {0}, c1[8] = {0}, c2[8] = {0}, c3[8] = {0};
+                    for (uint32_t ri = 0u; ri < R; ri++) {
+                        const float *ar = ap + (size_t)ri * 8u;
+                        const float zv0 = z0[ri], zv1 = z1[ri], zv2 = z2[ri], zv3 = z3[ri];
+                        for (uint32_t t = 0u; t < 8u; t++) {
+                            const float av = ar[t];
+                            c0[t] += zv0 * av;
+                            c1[t] += zv1 * av;
+                            c2[t] += zv2 * av;
+                            c3[t] += zv3 * av;
+                        }
+                    }
+                    const uint32_t rem = (n0 + 8u <= N) ? 8u : (N - n0);
+                    if (fused_gate) {
+                        for (uint32_t t = 0u; t < rem; t++) {
+                            const float g = j->gate[n0 + t];
+                            x0_row[n0 + t] += g * (y0_row[n0 + t] + c0[t]);
+                            x1_row[n0 + t] += g * (y1_row[n0 + t] + c1[t]);
+                            x2_row[n0 + t] += g * (y2_row[n0 + t] + c2[t]);
+                            x3_row[n0 + t] += g * (y3_row[n0 + t] + c3[t]);
+                        }
+                    } else {
+                        for (uint32_t t = 0u; t < rem; t++) {
+                            y0_row[n0 + t] += c0[t];
+                            y1_row[n0 + t] += c1[t];
+                            y2_row[n0 + t] += c2[t];
+                            y3_row[n0 + t] += c3[t];
+                        }
+                    }
 #endif
-            for (; ri < R; ri++) acc += zm[ri] * a_blk[ri];
-            j->Y[(size_t)m * ys + n] += acc;
+                }
+            }
+
+            for (; m < m_lim; m++) {
+                const float *zm = j->Z + (size_t)m * R;
+                float *ym_row   = j->Y + (size_t)m * ys;
+                float *xm_row   = fused_gate ? (j->X_res + (size_t)m * xs) : NULL;
+                for (uint32_t p = pb; p < p_lim; p++) {
+                    const uint32_t n0 = p * 8u;
+                    const float *ap = j->A_pack + (size_t)p * R * 8u;
+                    float c0[8] = {0};
+#if defined(__aarch64__)
+                    float32x4_t ca = vdupq_n_f32(0.0f), cb = ca;
+                    for (uint32_t ri = 0u; ri < R; ri++) {
+                        const float *ar = ap + (size_t)ri * 8u;
+                        ca = vfmaq_n_f32(ca, vld1q_f32(ar),      zm[ri]);
+                        cb = vfmaq_n_f32(cb, vld1q_f32(ar + 4u), zm[ri]);
+                    }
+                    vst1q_f32(c0, ca); vst1q_f32(c0 + 4u, cb);
+#else
+                    for (uint32_t ri = 0u; ri < R; ri++) {
+                        const float *ar = ap + (size_t)ri * 8u;
+                        const float zv  = zm[ri];
+                        for (uint32_t t = 0u; t < 8u; t++) c0[t] += zv * ar[t];
+                    }
+#endif
+                    const uint32_t rem = (n0 + 8u <= N) ? 8u : (N - n0);
+                    if (fused_gate) {
+                        for (uint32_t t = 0u; t < rem; t++) {
+                            xm_row[n0 + t] += j->gate[n0 + t] * (ym_row[n0 + t] + c0[t]);
+                        }
+                    } else {
+                        for (uint32_t t = 0u; t < rem; t++) {
+                            ym_row[n0 + t] += c0[t];
+                        }
+                    }
+                }
+            }
         }
     }
-    free(a_blk);
+}
+
+static int f2_svd_accum_a_ex(const float *Z,
+                             const uint8_t *A_raw,
+                             float *Y,
+                             const float *gate_opt,
+                             float *X_res_opt,
+                             float *a_pack_opt,
+                             uint32_t M,
+                             uint32_t N,
+                             uint32_t R,
+                             uint32_t y_stride,
+                             uint32_t x_stride,
+                             uint16_t svd_qtype) {
+    const uint32_t n_panels = (N + 7u) >> 3;
+    size_t ap_el = 0u, ap_b = 0u;
+    if (!f2_mul_size((size_t)n_panels * 8u, (size_t)R, &ap_el) ||
+        !f2_mul_size(ap_el, sizeof(float), &ap_b)) {
+        return Q4_IMG_ERR_ARG;
+    }
+
+    float *ap_heap = NULL;
+    float *A_pack  = a_pack_opt;
+    if (!A_pack) {
+        ap_heap = (float *)malloc(ap_b);
+        if (!ap_heap) return Q4_IMG_ERR_OOM;
+        A_pack = ap_heap;
+    }
+
+    f2_svd_pack_a_job_t pjob = { A_raw, A_pack, N, R, n_panels, svd_qtype };
+    q4_img_parallel_run((n_panels >= 8u) ? 8u : n_panels, f2_svd_pack_a_worker, &pjob);
+
+    f2_svd_accum_a_job_t ajob = {
+        Z, A_pack, Y, gate_opt, X_res_opt,
+        M, N, R, n_panels, y_stride, x_stride
+    };
+    const uint32_t m_work = (M >= 16u) ? (M / 4u) : M;
+    q4_img_parallel_run(m_work, f2_svd_accum_a_tiled_worker, &ajob);
+
+    free(ap_heap);
+    return Q4_IMG_OK;
+}
+
+static int f2_svd_proj_b_with_scr(f2_svd_scratch_t *scr,
+                                  const float *X,
+                                  const uint8_t *B_raw,
+                                  uint32_t M,
+                                  uint32_t K,
+                                  uint32_t R,
+                                  uint16_t svd_qtype) {
+    const uint32_t R_pad = (R + 7u) & ~7u;
+    int rc = f2_ensure_f32_buf(&scr->z_buf, &scr->z_cap, (size_t)M * R);
+    if (rc != Q4_IMG_OK) return rc;
+    float *b_pack = NULL;
+    if (M > 4u) {
+        rc = f2_ensure_f32_buf(&scr->b_pack, &scr->b_cap, (size_t)K * R_pad);
+        if (rc != Q4_IMG_OK) return rc;
+        b_pack = scr->b_pack;
+    }
+    return f2_svd_proj_b_f32(X, B_raw, scr->z_buf, b_pack, M, K, R, svd_qtype);
+}
+
+static int f2_svd_accum_a_with_scr(f2_svd_scratch_t *scr,
+                                   const uint8_t *A_raw,
+                                   float *Y,
+                                   const float *gate_opt,
+                                   float *X_res_opt,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t R,
+                                   uint32_t y_stride,
+                                   uint32_t x_stride,
+                                   uint16_t svd_qtype) {
+    const uint32_t n_panels = (N + 7u) >> 3;
+    int rc = f2_ensure_f32_buf(&scr->a_pack, &scr->a_cap, (size_t)n_panels * 8u * R);
+    if (rc != Q4_IMG_OK) return rc;
+    return f2_svd_accum_a_ex(scr->z_buf, A_raw, Y, gate_opt, X_res_opt, scr->a_pack,
+                             M, N, R, y_stride, x_stride, svd_qtype);
 }
 
 int q4_img_flux2_svd_add_f32(const float *X,
@@ -1881,55 +2386,939 @@ int q4_img_flux2_svd_add_f32(const float *X,
 
     size_t x_el = 0u, x_b = 0u, y_el = 0u, y_b = 0u;
     size_t z_el = 0u, z_b = 0u, a_el = 0u, a_b = 0u, b_el = 0u, b_b = 0u;
-    size_t k_b = 0u, a4_el = 0u, a4_b = 0u;
     if (!f2_mul_size((size_t)M, (size_t)K, &x_el) || !f2_mul_size(x_el, sizeof(float), &x_b) ||
         !f2_mul_size((size_t)M, (size_t)y_stride, &y_el) || !f2_mul_size(y_el, sizeof(float), &y_b) ||
         !f2_mul_size((size_t)M, (size_t)svd_rank, &z_el) || !f2_mul_size(z_el, sizeof(float), &z_b) ||
         !f2_mul_size((size_t)N, (size_t)svd_rank, &a_el) || !f2_mul_size(a_el, sizeof(uint16_t), &a_b) ||
-        !f2_mul_size((size_t)svd_rank, (size_t)K, &b_el) || !f2_mul_size(b_el, sizeof(uint16_t), &b_b) ||
-        !f2_mul_size((size_t)K, sizeof(float), &k_b) ||
-        !f2_mul_size(4u, (size_t)svd_rank, &a4_el) || !f2_mul_size(a4_el, sizeof(float), &a4_b)) {
+        !f2_mul_size((size_t)svd_rank, (size_t)K, &b_el) || !f2_mul_size(b_el, sizeof(uint16_t), &b_b)) {
         return Q4_IMG_ERR_ARG;
     }
 
     float *Z = (float *)malloc(z_b);
     if (!Z) return Q4_IMG_ERR_OOM;
 
-    f2_svd_b_job_t bjob;
-    bjob.X         = X;
-    bjob.B_raw     = svd_b_raw;
-    bjob.Z         = Z;
-    bjob.M         = M;
-    bjob.K         = K;
-    bjob.r         = svd_rank;
-    bjob.svd_qtype = svd_qtype;
-    atomic_init(&bjob.err, Q4_IMG_OK);
-    q4_img_parallel_run(svd_rank, f2_svd_b_worker, &bjob);
-    int rc = atomic_load_explicit(&bjob.err, memory_order_relaxed);
-    if (rc != Q4_IMG_OK) {
-        free(Z);
-        return rc;
+    int rc = f2_svd_proj_b_f32(X, svd_b_raw, Z, NULL, M, K, svd_rank, svd_qtype);
+    if (rc == Q4_IMG_OK) {
+        rc = f2_svd_accum_a_ex(Z, svd_a_raw, Y, NULL, NULL, NULL,
+                               M, N, svd_rank, y_stride, 0u, svd_qtype);
     }
-
-    f2_svd_a_job_t ajob;
-    ajob.Z         = Z;
-    ajob.A_raw     = svd_a_raw;
-    ajob.Y         = Y;
-    ajob.M         = M;
-    ajob.N         = N;
-    ajob.r         = svd_rank;
-    ajob.y_stride  = y_stride;
-    ajob.svd_qtype = svd_qtype;
-    atomic_init(&ajob.err, Q4_IMG_OK);
-    const uint32_t a_work = (N >= 16u) ? (N / 4u) : 1u;
-    q4_img_parallel_run(a_work, f2_svd_a_worker, &ajob);
-    rc = atomic_load_explicit(&ajob.err, memory_order_relaxed);
     free(Z);
     return rc;
 }
 
-/* Chunked linear_q + optional SVDQuant A*(B*x) add-back keeps T1 scratch <= 64 MiB! */
-static int f2_linear_chunked(const q4_img_flux2_dit_t *d,
+/* =========================================================================
+ * 5b. 8-Thread Parallel NEON Glue Kernels & TILE32 Output-Row Slicing
+ * ========================================================================= */
+
+typedef struct f2_adaln_mt_job {
+    const float *x;
+    const float *shift;
+    const float *scale;
+    float       *y;
+    uint32_t     n_tok;
+    uint32_t     H;
+    float        eps;
+    double       inv_h;
+} f2_adaln_mt_job_t;
+
+static void f2_adaln_mt_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_adaln_mt_job_t *j = (const f2_adaln_mt_job_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    const uint32_t H  = j->H;
+    const float *shift = j->shift;
+    const float *scale = j->scale;
+#if defined(__aarch64__)
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+#endif
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *xr = j->x + (size_t)t * H;
+        float       *yr = j->y + (size_t)t * H;
+        /* Chan-shifted FP64 mean/var prevents catastrophic cancellation at +-1e5! */
+        const double x_ref = (double)xr[0];
+        double sum_d = 0.0;
+        for (uint32_t d = 0u; d < H; d++) sum_d += (double)xr[d] - x_ref;
+        const double mean = x_ref + sum_d * j->inv_h;
+        double var = 0.0;
+        for (uint32_t d = 0u; d < H; d++) {
+            const double diff = (double)xr[d] - mean;
+            var += diff * diff;
+        }
+        const double inv = 1.0 / sqrt(var * j->inv_h + (double)j->eps);
+        uint32_t d = 0u;
+#if defined(__aarch64__)
+        if (fabs(mean) < 1.0e4) {
+            const float32x4_t vm = vdupq_n_f32((float)mean);
+            const float32x4_t vi = vdupq_n_f32((float)inv);
+            for (; d + 4u <= H; d += 4u) {
+                const float32x4_t xn = vmulq_f32(vsubq_f32(vld1q_f32(xr + d), vm), vi);
+                const float32x4_t sc = vaddq_f32(v_one, vld1q_f32(scale + d));
+                vst1q_f32(yr + d, vfmaq_f32(vld1q_f32(shift + d), xn, sc));
+            }
+        }
+#endif
+        for (; d < H; d++) {
+            const float xn = (float)(((double)xr[d] - mean) * inv);
+            yr[d] = xn * (1.0f + scale[d]) + shift[d];
+        }
+    }
+}
+
+static void f2_adaln_mod_mt(const float *x, const float *shift, const float *scale,
+                            float *y, uint32_t n_tok, uint32_t H, float eps) {
+    f2_adaln_mt_job_t job = { x, shift, scale, y, n_tok, H, eps, 1.0 / (double)H };
+    q4_img_parallel_run((n_tok >= 16u) ? 8u : n_tok, f2_adaln_mt_worker, &job);
+}
+
+typedef struct f2_gate_res_job {
+    float       *x;
+    const float *y;
+    const float *gate;
+    uint32_t     n_tok;
+    uint32_t     H;
+} f2_gate_res_job_t;
+
+static void f2_gate_res_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_gate_res_job_t *j = (const f2_gate_res_job_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    const uint32_t H  = j->H;
+    const float *gate = j->gate;
+    for (uint32_t t = t0; t < t1; t++) {
+        float       *xr = j->x + (size_t)t * H;
+        const float *yr = j->y + (size_t)t * H;
+        uint32_t d = 0u;
+#if defined(__aarch64__)
+        for (; d + 4u <= H; d += 4u) {
+            vst1q_f32(xr + d, vfmaq_f32(vld1q_f32(xr + d), vld1q_f32(gate + d), vld1q_f32(yr + d)));
+        }
+#endif
+        for (; d < H; d++) xr[d] += gate[d] * yr[d];
+    }
+}
+
+static void f2_gate_res_add_mt(float *x, const float *y, const float *gate,
+                               uint32_t n_tok, uint32_t H) {
+    f2_gate_res_job_t job = { x, y, gate, n_tok, H };
+    q4_img_parallel_run((n_tok >= 16u) ? 8u : n_tok, f2_gate_res_worker, &job);
+}
+
+typedef struct f2_swiglu_job {
+    const float *gate;
+    const float *up;
+    float       *out;
+    uint32_t     n_tok;
+    uint32_t     mlp_dim;
+    uint32_t     gate_stride;
+    uint32_t     up_stride;
+    uint32_t     out_stride;
+} f2_swiglu_job_t;
+
+static void f2_swiglu_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_swiglu_job_t *j = (const f2_swiglu_job_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    const uint32_t M  = j->mlp_dim;
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *gr = j->gate + (size_t)t * j->gate_stride;
+        const float *ur = j->up   + (size_t)t * j->up_stride;
+        float       *orow = j->out + (size_t)t * j->out_stride;
+        if (orow != gr) memcpy(orow, gr, (size_t)M * sizeof(float));
+        q4_arm64_silu_f32(orow, M);
+        uint32_t i = 0u;
+#if defined(__aarch64__)
+        for (; i + 4u <= M; i += 4u) {
+            vst1q_f32(orow + i, vmulq_f32(vld1q_f32(orow + i), vld1q_f32(ur + i)));
+        }
+#endif
+        for (; i < M; i++) orow[i] *= ur[i];
+    }
+}
+
+static void f2_swiglu_mt(const float *gate, const float *up, float *out,
+                         uint32_t n_tok, uint32_t mlp_dim,
+                         uint32_t gate_stride, uint32_t up_stride, uint32_t out_stride) {
+    f2_swiglu_job_t job = { gate, up, out, n_tok, mlp_dim, gate_stride, up_stride, out_stride };
+    q4_img_parallel_run((n_tok >= 8u) ? 8u : n_tok, f2_swiglu_worker, &job);
+}
+
+typedef struct f2_copy_rows_job {
+    float       *dst;
+    const float *src;
+    uint32_t     dst_stride;
+    uint32_t     src_stride;
+    uint32_t     n_rows;
+    uint32_t     cols;
+} f2_copy_rows_job_t;
+
+static void f2_copy_rows_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const f2_copy_rows_job_t *j = (const f2_copy_rows_job_t *)arg;
+    const uint32_t r0 = (uint32_t)(((uint64_t)j->n_rows * tid) / nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)j->n_rows * (tid + 1u)) / nt);
+    const size_t row_b = (size_t)j->cols * sizeof(float);
+    for (uint32_t r = r0; r < r1; r++) {
+        memcpy(j->dst + (size_t)r * j->dst_stride,
+               j->src + (size_t)r * j->src_stride,
+               row_b);
+    }
+}
+
+static void f2_copy_rows_mt(float *dst, uint32_t dst_stride,
+                            const float *src, uint32_t src_stride,
+                            uint32_t n_rows, uint32_t cols) {
+    f2_copy_rows_job_t job = { dst, src, dst_stride, src_stride, n_rows, cols };
+    q4_img_parallel_run((n_rows >= 32u) ? 8u : 1u, f2_copy_rows_worker, &job);
+}
+
+/* TILE32 / BF16 exact output-row slicing: avoids 2-3x weight re-reads & 170 MiB lin1 temp! */
+static bool f2_make_rowslice_td(const q4_img_tensor_desc_t *td,
+                                uint32_t row_off,
+                                uint32_t n_slice,
+                                q4_img_tensor_desc_t *out_td,
+                                uint64_t *out_byte_off) {
+    if (!td || !out_td || !out_byte_off || n_slice == 0u ||
+        row_off > td->dims[0] || n_slice > td->dims[0] - row_off) {
+        return false;
+    }
+    const uint32_t K = td->dims[1];
+    uint64_t off_b = 0ULL, sz_b = 0ULL;
+    if (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 && td->layout_mode == (uint8_t)Q4_LAYOUT_HVX_TILE32) {
+        if ((row_off & 31u) != 0u || (n_slice & 31u) != 0u || (K & 63u) != 0u) return false;
+        off_b = (uint64_t)(row_off >> 5) * 17ULL * (uint64_t)K;
+        sz_b  = (uint64_t)(n_slice >> 5) * 17ULL * (uint64_t)K;
+    } else if (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 && td->layout_mode == (uint8_t)Q4_LAYOUT_HVX_TILE32) {
+        if ((row_off & 31u) != 0u || (n_slice & 31u) != 0u || (K & 63u) != 0u) return false;
+        off_b = (uint64_t)(row_off >> 5) * 33ULL * (uint64_t)K;
+        sz_b  = (uint64_t)(n_slice >> 5) * 33ULL * (uint64_t)K;
+    } else if (td->qtype == (uint16_t)Q4_QT_BF16 && td->layout_mode == (uint8_t)Q4_LAYOUT_ROW_MAJOR) {
+        off_b = (uint64_t)row_off * (uint64_t)K * 2ULL;
+        sz_b  = (uint64_t)n_slice * (uint64_t)K * 2ULL;
+    } else {
+        return false;
+    }
+    if (off_b > td->byte_size || sz_b > td->byte_size - off_b) return false;
+
+    *out_td           = *td;
+    out_td->dims[0]   = n_slice;
+    out_td->byte_size = sz_b;
+    out_td->flags    &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+    *out_byte_off     = off_b;
+    return true;
+}
+
+/* =========================================================================
+ * 5c. Lightweight Persistent CPU-Overlap Worker (Concurrent With DSP FastRPC)
+ * ========================================================================= */
+
+static void *f2_ovl_thread(void *arg) {
+    flux2_cpu_ovl_t *ovl = (flux2_cpu_ovl_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&ovl->mu);
+        while (!ovl->stop && !ovl->has_job) pthread_cond_wait(&ovl->job_cv, &ovl->mu);
+        if (ovl->stop) { pthread_mutex_unlock(&ovl->mu); break; }
+        f2_ovl_fn_t fn = ovl->job_fn;
+        void       *ja = ovl->job_arg;
+        ovl->has_job   = false;
+        pthread_mutex_unlock(&ovl->mu);
+
+        int rc = fn ? fn(ja) : Q4_IMG_OK;
+
+        pthread_mutex_lock(&ovl->mu);
+        ovl->last_rc = rc;
+        ovl->busy    = false;
+        pthread_cond_broadcast(&ovl->done_cv);
+        pthread_mutex_unlock(&ovl->mu);
+    }
+    return NULL;
+}
+
+static void f2_ovl_ensure(flux2_cpu_ovl_t *ovl) {
+    if (!ovl || ovl->initialized) return;
+    memset(ovl, 0, sizeof(*ovl));
+    if (pthread_mutex_init(&ovl->mu, NULL) != 0) return;
+    if (pthread_cond_init(&ovl->job_cv, NULL) != 0) {
+        pthread_mutex_destroy(&ovl->mu);
+        return;
+    }
+    if (pthread_cond_init(&ovl->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&ovl->job_cv);
+        pthread_mutex_destroy(&ovl->mu);
+        return;
+    }
+    ovl->initialized = true;
+    if (pthread_create(&ovl->th, NULL, f2_ovl_thread, ovl) == 0) {
+        ovl->running = true;
+    }
+}
+
+static void f2_ovl_start(flux2_cpu_ovl_t *ovl, f2_ovl_fn_t fn, void *arg) {
+    if (!ovl || !ovl->running) {
+        int rc = fn ? fn(arg) : Q4_IMG_OK;
+        if (ovl) ovl->last_rc = rc;
+        return;
+    }
+    pthread_mutex_lock(&ovl->mu);
+    while (ovl->busy) pthread_cond_wait(&ovl->done_cv, &ovl->mu);
+    ovl->job_fn  = fn;
+    ovl->job_arg = arg;
+    ovl->last_rc = Q4_IMG_OK;
+    ovl->has_job = true;
+    ovl->busy    = true;
+    pthread_cond_signal(&ovl->job_cv);
+    pthread_mutex_unlock(&ovl->mu);
+}
+
+static int f2_ovl_wait(flux2_cpu_ovl_t *ovl) {
+    if (!ovl) return Q4_IMG_OK;
+    if (!ovl->running) {
+        int rc = ovl->last_rc;
+        ovl->last_rc = Q4_IMG_OK;
+        return rc;
+    }
+    pthread_mutex_lock(&ovl->mu);
+    while (ovl->busy) pthread_cond_wait(&ovl->done_cv, &ovl->mu);
+    int rc = ovl->last_rc;
+    ovl->last_rc = Q4_IMG_OK;
+    pthread_mutex_unlock(&ovl->mu);
+    return rc;
+}
+
+typedef struct f2_ovl_proj_b_args {
+    f2_svd_scratch_t *scr;
+    const float      *X;
+    const uint8_t    *B_raw;
+    uint32_t          M;
+    uint32_t          K;
+    uint32_t          R;
+    uint16_t          svd_qtype;
+} f2_ovl_proj_b_args_t;
+
+static int f2_ovl_proj_b_fn(void *p) {
+    const f2_ovl_proj_b_args_t *a = (const f2_ovl_proj_b_args_t *)p;
+    return f2_svd_proj_b_with_scr(a->scr, a->X, a->B_raw, a->M, a->K, a->R, a->svd_qtype);
+}
+
+typedef struct f2_ovl_acc_a_args {
+    f2_svd_scratch_t *scr;
+    const uint8_t    *A_raw;
+    float            *Y;
+    uint32_t          M;
+    uint32_t          N;
+    uint32_t          R;
+    uint32_t          y_stride;
+    uint16_t          svd_qtype;
+} f2_ovl_acc_a_args_t;
+
+static int f2_ovl_acc_a_fn(void *p) {
+    const f2_ovl_acc_a_args_t *a = (const f2_ovl_acc_a_args_t *)p;
+    return f2_svd_accum_a_with_scr(a->scr, a->A_raw, a->Y, NULL, NULL,
+                                   a->M, a->N, a->R, a->y_stride, 0u, a->svd_qtype);
+}
+
+typedef struct f2_ovl_qk_post_args {
+    f2_svd_scratch_t *scr;
+    const uint8_t    *A_raw;      /* NULL if !has_svd */
+    float            *qk_buf;
+    const float      *norm_w;
+    const float      *cos_tab;
+    const float      *sin_tab;
+    uint32_t          M;
+    uint32_t          H;
+    uint32_t          R;
+    uint16_t          svd_qtype;
+    float             eps;
+} f2_ovl_qk_post_args_t;
+
+static int f2_ovl_qk_post_fn(void *p) {
+    const f2_ovl_qk_post_args_t *a = (const f2_ovl_qk_post_args_t *)p;
+    if (a->A_raw) {
+        int rc = f2_svd_accum_a_with_scr(a->scr, a->A_raw, a->qk_buf, NULL, NULL,
+                                         a->M, a->H, a->R, a->H, 0u, a->svd_qtype);
+        if (rc != Q4_IMG_OK) return rc;
+    }
+    q4_img_rmsnorm_rows(a->qk_buf, a->norm_w, a->qk_buf,
+                        a->M * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, a->eps);
+    q4_img_apply_rope_interleaved(a->qk_buf, a->cos_tab, a->sin_tab,
+                                  a->M, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
+    return Q4_IMG_OK;
+}
+
+typedef struct f2_ovl_up_swiglu_args {
+    f2_svd_scratch_t *scr;
+    const uint8_t    *A_up_raw;   /* NULL if !has_svd */
+    float            *mlp_u;
+    float            *gate_io;    /* in/out: SwiGLU(gate_io, mlp_u) -> gate_io */
+    uint32_t          M;
+    uint32_t          mlp_dim;
+    uint32_t          gate_stride;
+    uint32_t          R;
+    uint16_t          svd_qtype;
+} f2_ovl_up_swiglu_args_t;
+
+static int f2_ovl_up_swiglu_fn(void *p) {
+    const f2_ovl_up_swiglu_args_t *a = (const f2_ovl_up_swiglu_args_t *)p;
+    if (a->A_up_raw) {
+        int rc = f2_svd_accum_a_with_scr(a->scr, a->A_up_raw, a->mlp_u, NULL, NULL,
+                                         a->M, a->mlp_dim, a->R, a->mlp_dim, 0u, a->svd_qtype);
+        if (rc != Q4_IMG_OK) return rc;
+    }
+    f2_swiglu_mt(a->gate_io, a->mlp_u, a->gate_io,
+                 a->M, a->mlp_dim, a->gate_stride, a->mlp_dim, a->gate_stride);
+    return Q4_IMG_OK;
+}
+
+/* Direct T1-resident DSP GEMM (has_svd=0 -> full 54.8 TOPS W4A8/Q8A8 HMX, 0 memcpy!) */
+static int f2_t1_gemm_dispatch(q4_img_flux2_dit_t *d,
+                               const q4_img_tensor_desc_t *td,
+                               const uint8_t *w_host,
+                               uint64_t w_va,
+                               bool w_va40,
+                               const float *x_host,
+                               uint64_t x_va,
+                               float *y_host,
+                               uint64_t y_va,
+                               uint32_t M,
+                               uint32_t y_stride,
+                               uint64_t *io_pc) {
+    const uint32_t N = td->dims[0], K = td->dims[1];
+    const bool k_ok = (td->qtype == (uint16_t)Q4_QT_BF16) ? ((K & 31u) == 0u) : ((K & 63u) == 0u);
+    const bool qt_ok = (td->layout_mode != (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) &&
+                       (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
+                        td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
+                        td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
+                        td->qtype == (uint16_t)Q4_QT_BF16);
+    if (d->rpc && w_va != 0ULL && x_va != 0ULL && y_va != 0ULL && qt_ok && k_ok && (N & 31u) == 0u) {
+        q4_img_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        f2_fill_wref(td, w_va, w_va40, &gp.w);
+        gp.w.flags  &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+        gp.x_va      = x_va;
+        gp.y_va      = y_va;
+        gp.m_tokens  = M;
+        gp.y_stride  = y_stride;
+        gp.flags     = 0u;
+        uint64_t pc  = 0ULL;
+        int drc = q4_img_fastrpc_gemm(d->rpc, &gp, &pc);
+        if (drc == Q4_IMG_OK) {
+            if (io_pc) *io_pc += pc;
+            return Q4_IMG_OK;
+        }
+        if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) return drc;
+    }
+    return q4_img_linear_q(NULL, td, w_host, 0ULL, false, NULL,
+                           x_host, y_host, M, y_stride, false, NULL);
+}
+
+/* Direct T1-resident DSP SageAttention INT8 (IMG_ATTN_FLAG_SAGE_INT8_QK, 0 memcpy!) */
+static int f2_t1_attn_dispatch(q4_img_flux2_dit_t *d,
+                               const float *q_h, uint64_t q_va,
+                               const float *k_h, uint64_t k_va,
+                               const float *v_h, uint64_t v_va,
+                               float *o_h, uint64_t o_va,
+                               uint32_t n_tot,
+                               uint64_t *io_pc) {
+    if (d->rpc && q_va != 0ULL && k_va != 0ULL && v_va != 0ULL && o_va != 0ULL) {
+        q4_img_attn_params_t ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.q_va       = q_va;
+        ap.k_va       = k_va;
+        ap.v_va       = v_va;
+        ap.o_va       = o_va;
+        ap.n_q        = n_tot;
+        ap.n_kv       = n_tot;
+        ap.n_heads    = FLUX2_DIT_HEADS;
+        ap.n_kv_heads = FLUX2_DIT_HEADS;
+        ap.head_dim   = FLUX2_DIT_HEAD_DIM;
+        ap.mode       = (uint32_t)Q4_IMG_ATTN_FULL;
+        ap.attn_scale = 1.0f / sqrtf((float)FLUX2_DIT_HEAD_DIM);
+        ap.flags      = IMG_ATTN_FLAG_SAGE_INT8_QK;
+        uint64_t pc   = 0ULL;
+        int arc = q4_img_fastrpc_attn(d->rpc, &ap, &pc);
+        if (arc == Q4_IMG_OK) {
+            if (io_pc) *io_pc += pc;
+            return Q4_IMG_OK;
+        }
+        if (arc == Q4_IMG_ERR_PREEMPTED || arc == Q4_IMG_ERR_YIELDED) return arc;
+    }
+    return q4_img_gqa_attention(NULL, q_h, k_h, v_h, o_h, NULL,
+                                n_tot, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEADS,
+                                FLUX2_DIT_HEAD_DIM, false, true, NULL);
+}
+
+/* =========================================================================
+ * 5d. T1-Resident Overlapped SVD Double & Single Blocks (0 malloc, 1.0x Weight DMA)
+ * ========================================================================= */
+
+static int f2_run_double_block_t1_svd(q4_img_flux2_dit_t *d, const flux2_dbl_idx_t *db,
+                                      const uint8_t *s_host, uint64_t s_va, bool s_va40,
+                                      uint8_t *t1_base, uint64_t t1_va,
+                                      size_t off_x, size_t off_scr,
+                                      uint32_t n_txt, uint32_t n_img,
+                                      const float *mod_txt, const float *mod_img,
+                                      const float *cos_tab, const float *sin_tab,
+                                      float norm_eps, uint64_t *io_pc) {
+    const uint32_t H = FLUX2_DIT_DIM, M = FLUX2_DIT_MLP_DIM;
+    const uint32_t n_tot = n_txt + n_img;
+    const uint32_t max_t = (n_img > n_txt) ? n_img : n_txt;
+
+    /* Disjoint 4096B-aligned T1 sub-buffers inside off_scr (156 MiB @ 512^2 <= 228 MiB) */
+    const size_t sz_nh = f2_align_up((size_t)n_tot * H * sizeof(float), 4096u);
+    const size_t sz_mh = f2_align_up((size_t)max_t * H * sizeof(float), 4096u);
+    const size_t sz_mm = f2_align_up((size_t)max_t * M * sizeof(float), 4096u);
+
+    const size_t o_q    = off_scr;
+    const size_t o_k    = o_q    + sz_nh;
+    const size_t o_v    = o_k    + sz_nh;
+    const size_t o_o    = o_v    + sz_nh;
+    const size_t o_modb = o_o    + sz_nh;
+    const size_t o_mlpg = o_modb + sz_mh;
+    const size_t o_mlpu = o_mlpg + sz_mm;
+
+    float *txt    = (float *)(t1_base + off_x);
+    float *img    = txt + (size_t)n_txt * H;
+    float *q_all  = (float *)(t1_base + o_q);
+    float *k_all  = (float *)(t1_base + o_k);
+    float *v_all  = (float *)(t1_base + o_v);
+    float *o_all  = (float *)(t1_base + o_o);
+    float *mod_b  = (float *)(t1_base + o_modb);
+    float *mlp_g  = (float *)(t1_base + o_mlpg);
+    float *mlp_u  = (float *)(t1_base + o_mlpu);
+
+    const uint64_t va_q    = t1_va + o_q;
+    const uint64_t va_k    = t1_va + o_k;
+    const uint64_t va_v    = t1_va + o_v;
+    const uint64_t va_o    = t1_va + o_o;
+    const uint64_t va_modb = t1_va + o_modb;
+    const uint64_t va_mlpg = t1_va + o_mlpg;
+    const uint64_t va_mlpu = t1_va + o_mlpu;
+
+    float tqn[128], tkn[128], iqn[128], ikn[128];
+    f2_unpack_norm(d->file, db->span_off, s_host, db->txt_q_norm, tqn);
+    f2_unpack_norm(d->file, db->span_off, s_host, db->txt_k_norm, tkn);
+    f2_unpack_norm(d->file, db->span_off, s_host, db->img_q_norm, iqn);
+    f2_unpack_norm(d->file, db->span_off, s_host, db->img_k_norm, ikn);
+
+    f2_ovl_ensure(&d->ovl);
+    int rc = Q4_IMG_OK;
+
+    /* Helper loop over stream 0=txt (tok_off=0, cnt=n_txt) and stream 1=img (tok_off=n_txt, cnt=n_img) */
+    for (int st = 0; st < 2 && rc == Q4_IMG_OK; st++) {
+        const uint32_t tok_off = (st == 0) ? 0u : n_txt;
+        const uint32_t cnt     = (st == 0) ? n_txt : n_img;
+        const float   *x_in    = (st == 0) ? txt : img;
+        const float   *mod_s   = (st == 0) ? mod_txt : mod_img;
+        const float   *qn_w    = (st == 0) ? tqn : iqn;
+        const float   *kn_w    = (st == 0) ? tkn : ikn;
+        const flux2_lin_ref_t *qkv_lr = (st == 0) ? &db->txt_qkv : &db->img_qkv;
+        const q4_img_tensor_desc_t *td = &d->file->tensors[qkv_lr->idx];
+        const uint64_t rel_w  = td->file_offset - db->span_off;
+        const uint8_t *w_h    = s_host + (size_t)rel_w;
+        const uint64_t w_va   = s_va + rel_w;
+        const bool     has_svd = qkv_lr->has_svd;
+        const uint8_t *a_h     = has_svd ? (s_host + (size_t)(d->file->tensors[qkv_lr->svd_a_idx].file_offset - db->span_off)) : NULL;
+        const uint8_t *b_h     = has_svd ? (s_host + (size_t)(d->file->tensors[qkv_lr->svd_b_idx].file_offset - db->span_off)) : NULL;
+
+        float *qs = q_all + (size_t)tok_off * H;
+        float *ks = k_all + (size_t)tok_off * H;
+        float *vs = v_all + (size_t)tok_off * H;
+        const uint64_t va_qs = va_q + (uint64_t)((size_t)tok_off * H * sizeof(float));
+        const uint64_t va_ks = va_k + (uint64_t)((size_t)tok_off * H * sizeof(float));
+        const uint64_t va_vs = va_v + (uint64_t)((size_t)tok_off * H * sizeof(float));
+        const float *ct_s = cos_tab + (size_t)tok_off * 64u;
+        const float *st_s = sin_tab + (size_t)tok_off * 64u;
+
+        f2_adaln_mod_mt(x_in, mod_s + 0u * H, mod_s + 1u * H, mod_b, cnt, H, norm_eps);
+        q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+
+        q4_img_tensor_desc_t td_q, td_k, td_v;
+        uint64_t off_q = 0ULL, off_k = 0ULL, off_v = 0ULL;
+        if (f2_make_rowslice_td(td, 0u * H, H, &td_q, &off_q) &&
+            f2_make_rowslice_td(td, 1u * H, H, &td_k, &off_k) &&
+            f2_make_rowslice_td(td, 2u * H, H, &td_v, &off_v)) {
+            const size_t a_row_b = (size_t)H * qkv_lr->svd_rank * sizeof(uint16_t);
+            /* Q GEMM || Z = mod_b @ B^T (if SVD) */
+            f2_ovl_proj_b_args_t pb = { &d->svd_scr, mod_b, b_h, cnt, H, qkv_lr->svd_rank, qkv_lr->svd_qtype };
+            if (has_svd && b_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb);
+            rc = f2_t1_gemm_dispatch(d, &td_q, w_h + (size_t)off_q, w_va + off_q, s_va40,
+                                     mod_b, va_modb, qs, va_qs, cnt, H, io_pc);
+            int orc = (has_svd && b_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+            if (rc == Q4_IMG_OK) rc = orc;
+            if (rc != Q4_IMG_OK) break;
+
+            /* K GEMM || Q post (SVD A_q + QK-RMSNorm + mRoPE) */
+            f2_ovl_qk_post_args_t qp = {
+                &d->svd_scr, (has_svd && a_h) ? a_h : NULL, qs, qn_w, ct_s, st_s,
+                cnt, H, qkv_lr->svd_rank, qkv_lr->svd_qtype, norm_eps
+            };
+            f2_ovl_start(&d->ovl, f2_ovl_qk_post_fn, &qp);
+            rc = f2_t1_gemm_dispatch(d, &td_k, w_h + (size_t)off_k, w_va + off_k, s_va40,
+                                     mod_b, va_modb, ks, va_ks, cnt, H, io_pc);
+            orc = f2_ovl_wait(&d->ovl);
+            if (rc == Q4_IMG_OK) rc = orc;
+            if (rc != Q4_IMG_OK) break;
+
+            /* V GEMM || K post (SVD A_k + QK-RMSNorm + mRoPE) */
+            f2_ovl_qk_post_args_t kp = {
+                &d->svd_scr, (has_svd && a_h) ? (a_h + a_row_b) : NULL, ks, kn_w, ct_s, st_s,
+                cnt, H, qkv_lr->svd_rank, qkv_lr->svd_qtype, norm_eps
+            };
+            f2_ovl_start(&d->ovl, f2_ovl_qk_post_fn, &kp);
+            rc = f2_t1_gemm_dispatch(d, &td_v, w_h + (size_t)off_v, w_va + off_v, s_va40,
+                                     mod_b, va_modb, vs, va_vs, cnt, H, io_pc);
+            orc = f2_ovl_wait(&d->ovl);
+            if (rc == Q4_IMG_OK) rc = orc;
+            if (rc != Q4_IMG_OK) break;
+
+            if (has_svd && a_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h + 2u * a_row_b, vs, NULL, NULL,
+                                             cnt, H, qkv_lr->svd_rank, H, 0u, qkv_lr->svd_qtype);
+            }
+        } else {
+            /* Non-row-sliceable fallback into mlp_g (max_t * 3H <= max_t * M = 36 MiB!) */
+            q4_img_tensor_desc_t btd = *td;
+            btd.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            rc = f2_t1_gemm_dispatch(d, &btd, w_h, w_va, s_va40,
+                                     mod_b, va_modb, mlp_g, va_mlpg, cnt, 3u * H, io_pc);
+            if (rc == Q4_IMG_OK && has_svd && a_h && b_h) {
+                rc = f2_svd_proj_b_with_scr(&d->svd_scr, mod_b, b_h, cnt, H, qkv_lr->svd_rank, qkv_lr->svd_qtype);
+                if (rc == Q4_IMG_OK) {
+                    rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h, mlp_g, NULL, NULL,
+                                                 cnt, 3u * H, qkv_lr->svd_rank, 3u * H, 0u, qkv_lr->svd_qtype);
+                }
+            }
+            if (rc == Q4_IMG_OK) {
+                f2_copy_rows_mt(qs, H, mlp_g + 0u * H, 3u * H, cnt, H);
+                f2_copy_rows_mt(ks, H, mlp_g + 1u * H, 3u * H, cnt, H);
+                f2_copy_rows_mt(vs, H, mlp_g + 2u * H, 3u * H, cnt, H);
+                q4_img_rmsnorm_rows(qs, qn_w, qs, cnt * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
+                q4_img_rmsnorm_rows(ks, kn_w, ks, cnt * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
+                q4_img_apply_rope_interleaved(qs, ct_s, st_s, cnt, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
+                q4_img_apply_rope_interleaved(ks, ct_s, st_s, cnt, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
+            }
+        }
+    }
+
+    /* Joint Bidirectional SageAttention INT8 directly in T1 (0 memcpy!) */
+    if (rc == Q4_IMG_OK) {
+        q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+        rc = f2_t1_attn_dispatch(d, q_all, va_q, k_all, va_k, v_all, va_v, o_all, va_o, n_tot, io_pc);
+    }
+
+    /* Output proj + gate1 + SwiGLU MLP + gate2 for txt (st=0) & img (st=1) */
+    for (int st = 0; st < 2 && rc == Q4_IMG_OK; st++) {
+        const uint32_t tok_off = (st == 0) ? 0u : n_txt;
+        const uint32_t cnt     = (st == 0) ? n_txt : n_img;
+        float       *x_io      = (st == 0) ? txt : img;
+        const float *mod_s     = (st == 0) ? mod_txt : mod_img;
+        const float *o_s       = o_all + (size_t)tok_off * H;
+        const uint64_t va_os   = va_o + (uint64_t)((size_t)tok_off * H * sizeof(float));
+
+        const flux2_lin_ref_t *proj_lr = (st == 0) ? &db->txt_proj     : &db->img_proj;
+        const flux2_lin_ref_t *up_lr   = (st == 0) ? &db->txt_mlp_up   : &db->img_mlp_up;
+        const flux2_lin_ref_t *dn_lr   = (st == 0) ? &db->txt_mlp_down : &db->img_mlp_down;
+
+        /* 1. Output projection: mod_b = W_proj @ o_s (+ SVD), x_io += gate1 * mod_b */
+        {
+            const q4_img_tensor_desc_t *td = &d->file->tensors[proj_lr->idx];
+            q4_img_tensor_desc_t btd = *td;
+            btd.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            const uint64_t rel_w = td->file_offset - db->span_off;
+            const bool     has_svd = proj_lr->has_svd;
+            const uint8_t *a_h   = has_svd ? (s_host + (size_t)(d->file->tensors[proj_lr->svd_a_idx].file_offset - db->span_off)) : NULL;
+            const uint8_t *b_h   = has_svd ? (s_host + (size_t)(d->file->tensors[proj_lr->svd_b_idx].file_offset - db->span_off)) : NULL;
+            f2_ovl_proj_b_args_t pb = { &d->svd_scr, o_s, b_h, cnt, H, proj_lr->svd_rank, proj_lr->svd_qtype };
+            if (has_svd && b_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb);
+            rc = f2_t1_gemm_dispatch(d, &btd, s_host + (size_t)rel_w, s_va + rel_w, s_va40,
+                                     o_s, va_os, mod_b, va_modb, cnt, H, io_pc);
+            int orc = (has_svd && b_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+            if (rc == Q4_IMG_OK) rc = orc;
+            if (rc != Q4_IMG_OK) break;
+
+            if (has_svd && a_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h, mod_b, mod_s + 2u * H, x_io,
+                                             cnt, H, proj_lr->svd_rank, H, H, proj_lr->svd_qtype);
+            } else {
+                f2_gate_res_add_mt(x_io, mod_b, mod_s + 2u * H, cnt, H);
+            }
+            if (rc != Q4_IMG_OK) break;
+        }
+
+        /* 2. MLP AdaLN + row-sliced gate/up GEMM overlapped with SVD + SwiGLU */
+        f2_adaln_mod_mt(x_io, mod_s + 3u * H, mod_s + 4u * H, mod_b, cnt, H, norm_eps);
+        q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+
+        {
+            const q4_img_tensor_desc_t *td = &d->file->tensors[up_lr->idx];
+            const uint64_t rel_w = td->file_offset - db->span_off;
+            const uint8_t *w_h   = s_host + (size_t)rel_w;
+            const uint64_t w_va  = s_va + rel_w;
+            const bool     has_svd = up_lr->has_svd;
+            const uint8_t *a_h   = has_svd ? (s_host + (size_t)(d->file->tensors[up_lr->svd_a_idx].file_offset - db->span_off)) : NULL;
+            const uint8_t *b_h   = has_svd ? (s_host + (size_t)(d->file->tensors[up_lr->svd_b_idx].file_offset - db->span_off)) : NULL;
+            q4_img_tensor_desc_t td_g, td_u;
+            uint64_t off_g = 0ULL, off_u = 0ULL;
+            if (f2_make_rowslice_td(td, 0u, M, &td_g, &off_g) &&
+                f2_make_rowslice_td(td, M,  M, &td_u, &off_u)) {
+                const size_t a_half_b = (size_t)M * up_lr->svd_rank * sizeof(uint16_t);
+                /* DSP gate || CPU Z = mod_b @ B_up^T */
+                f2_ovl_proj_b_args_t pb = { &d->svd_scr, mod_b, b_h, cnt, H, up_lr->svd_rank, up_lr->svd_qtype };
+                if (has_svd && b_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb);
+                rc = f2_t1_gemm_dispatch(d, &td_g, w_h + (size_t)off_g, w_va + off_g, s_va40,
+                                         mod_b, va_modb, mlp_g, va_mlpg, cnt, M, io_pc);
+                int orc = (has_svd && b_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+                if (rc == Q4_IMG_OK) rc = orc;
+                if (rc != Q4_IMG_OK) break;
+
+                /* DSP up || CPU mlp_g += Z @ A_gate^T */
+                f2_ovl_acc_a_args_t aa = {
+                    &d->svd_scr, a_h, mlp_g, cnt, M, up_lr->svd_rank, M, up_lr->svd_qtype
+                };
+                if (has_svd && a_h) f2_ovl_start(&d->ovl, f2_ovl_acc_a_fn, &aa);
+                rc = f2_t1_gemm_dispatch(d, &td_u, w_h + (size_t)off_u, w_va + off_u, s_va40,
+                                         mod_b, va_modb, mlp_u, va_mlpu, cnt, M, io_pc);
+                orc = (has_svd && a_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+                if (rc == Q4_IMG_OK) rc = orc;
+                if (rc != Q4_IMG_OK) break;
+
+                if (has_svd && a_h) {
+                    rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h + a_half_b, mlp_u, NULL, NULL,
+                                                 cnt, M, up_lr->svd_rank, M, 0u, up_lr->svd_qtype);
+                    if (rc != Q4_IMG_OK) break;
+                }
+                f2_swiglu_mt(mlp_g, mlp_u, mlp_g, cnt, M, M, M, M);
+            } else {
+                /* Non-row-sliceable fallback: mlp_g + mlp_u form contiguous [cnt, 2M] */
+                q4_img_tensor_desc_t btd = *td;
+                btd.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+                rc = f2_t1_gemm_dispatch(d, &btd, w_h, w_va, s_va40,
+                                         mod_b, va_modb, mlp_g, va_mlpg, cnt, 2u * M, io_pc);
+                if (rc == Q4_IMG_OK && has_svd && a_h && b_h) {
+                    rc = f2_svd_proj_b_with_scr(&d->svd_scr, mod_b, b_h, cnt, H, up_lr->svd_rank, up_lr->svd_qtype);
+                    if (rc == Q4_IMG_OK) {
+                        rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h, mlp_g, NULL, NULL,
+                                                     cnt, 2u * M, up_lr->svd_rank, 2u * M, 0u, up_lr->svd_qtype);
+                    }
+                }
+                if (rc != Q4_IMG_OK) break;
+                /* Use q_all (free after attention!) or sequential non-overlapping SwiGLU into mlp_g:
+                 * Since row t's output [t*M .. (t+1)*M) precedes row t's input [t*2M .. (t+1)*2M) for t>=1,
+                 * run 1T sequential in-place or write via q_all? q_all is 18 MiB < 36 MiB; write
+                 * sequentially across t (non-row-sliceable is rare fallback only!). */
+                for (uint32_t t = 0u; t < cnt; t++) {
+                    const float *gr = mlp_g + (size_t)t * 2u * M;
+                    const float *ur = gr + M;
+                    float       *orow = mlp_g + (size_t)t * M;
+                    if (orow != gr) memmove(orow, gr, (size_t)M * sizeof(float));
+                    q4_arm64_silu_f32(orow, M);
+                    for (uint32_t i = 0u; i < M; i++) orow[i] *= ur[i];
+                }
+            }
+        }
+
+        /* 3. MLP down GEMM || Z = mlp_g @ B_dn^T, then fused x_io += gate2 * (mod_b + Z @ A_dn^T) */
+        q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+        {
+            const q4_img_tensor_desc_t *td = &d->file->tensors[dn_lr->idx];
+            q4_img_tensor_desc_t btd = *td;
+            btd.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            const uint64_t rel_w = td->file_offset - db->span_off;
+            const bool     has_svd = dn_lr->has_svd;
+            const uint8_t *a_h   = has_svd ? (s_host + (size_t)(d->file->tensors[dn_lr->svd_a_idx].file_offset - db->span_off)) : NULL;
+            const uint8_t *b_h   = has_svd ? (s_host + (size_t)(d->file->tensors[dn_lr->svd_b_idx].file_offset - db->span_off)) : NULL;
+            f2_ovl_proj_b_args_t pb = { &d->svd_scr, mlp_g, b_h, cnt, M, dn_lr->svd_rank, dn_lr->svd_qtype };
+            if (has_svd && b_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb);
+            rc = f2_t1_gemm_dispatch(d, &btd, s_host + (size_t)rel_w, s_va + rel_w, s_va40,
+                                     mlp_g, va_mlpg, mod_b, va_modb, cnt, H, io_pc);
+            int orc = (has_svd && b_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+            if (rc == Q4_IMG_OK) rc = orc;
+            if (rc != Q4_IMG_OK) break;
+
+            if (has_svd && a_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_h, mod_b, mod_s + 5u * H, x_io,
+                                             cnt, H, dn_lr->svd_rank, H, H, dn_lr->svd_qtype);
+            } else {
+                f2_gate_res_add_mt(x_io, mod_b, mod_s + 5u * H, cnt, H);
+            }
+        }
+    }
+
+    return rc;
+}
+
+static int f2_run_single_block_t1_svd(q4_img_flux2_dit_t *d, const flux2_sgl_idx_t *sb,
+                                      const uint8_t *s_host, uint64_t s_va, bool s_va40,
+                                      uint8_t *t1_base, uint64_t t1_va,
+                                      size_t off_x, size_t off_scr,
+                                      uint32_t n_tot,
+                                      const float *mod_sgl,
+                                      const float *cos_tab, const float *sin_tab,
+                                      float norm_eps, uint64_t *io_pc) {
+    const uint32_t H = FLUX2_DIT_DIM, M = FLUX2_DIT_MLP_DIM;
+    const uint32_t lin2_k = H + M;
+
+    const q4_img_tensor_desc_t *td1 = &d->file->tensors[sb->linear1.idx];
+    const q4_img_tensor_desc_t *td2 = &d->file->tensors[sb->linear2.idx];
+    q4_img_tensor_desc_t td_q, td_k, td_v, td_g, td_u;
+    uint64_t off_q = 0ULL, off_k = 0ULL, off_v = 0ULL, off_g = 0ULL, off_u = 0ULL;
+    if (!f2_make_rowslice_td(td1, 0u * H,           H, &td_q, &off_q) ||
+        !f2_make_rowslice_td(td1, 1u * H,           H, &td_k, &off_k) ||
+        !f2_make_rowslice_td(td1, 2u * H,           H, &td_v, &off_v) ||
+        !f2_make_rowslice_td(td1, 3u * H,           M, &td_g, &off_g) ||
+        !f2_make_rowslice_td(td1, 3u * H + M,       M, &td_u, &off_u)) {
+        return Q4_IMG_ERR_DSP; /* caller routes to host fallback */
+    }
+
+    /* Disjoint 4096B-aligned T1 sub-buffers inside off_scr (198.02 MiB @ 512^2 <= 228 MiB):
+     *   cat_in carries +H float tail pad so DSP clean(cat_in+H, n_tot*lin2_k*4) stays in bounds! */
+    const size_t sz_nh   = f2_align_up((size_t)n_tot * H * sizeof(float), 4096u);
+    const size_t sz_cat  = f2_align_up(((size_t)n_tot * lin2_k + H) * sizeof(float), 4096u);
+    const size_t o_q     = off_scr;
+    const size_t o_k     = o_q   + sz_nh;
+    const size_t o_v     = o_k   + sz_nh;
+    const size_t o_o     = o_v   + sz_nh; /* holds x_mod (Steps 0..5), o_buf (Step 6..7), lin2_out (Step 8) */
+    const size_t o_cat   = o_o   + sz_nh;
+    const size_t o_mlpu  = o_cat + sz_cat;
+
+    float *x_all  = (float *)(t1_base + off_x);
+    float *q_buf  = (float *)(t1_base + o_q);
+    float *k_buf  = (float *)(t1_base + o_k);
+    float *v_buf  = (float *)(t1_base + o_v);
+    float *o_buf  = (float *)(t1_base + o_o);
+    float *cat_in = (float *)(t1_base + o_cat);
+    float *mlp_u  = (float *)(t1_base + o_mlpu);
+
+    const uint64_t va_q    = t1_va + o_q;
+    const uint64_t va_k    = t1_va + o_k;
+    const uint64_t va_v    = t1_va + o_v;
+    const uint64_t va_o    = t1_va + o_o;
+    const uint64_t va_cat  = t1_va + o_cat;
+    const uint64_t va_gate = va_cat + (uint64_t)((size_t)H * sizeof(float));
+    const uint64_t va_mlpu = t1_va + o_mlpu;
+
+    float qn[128], kn[128];
+    f2_unpack_norm(d->file, sb->span_off, s_host, sb->q_norm, qn);
+    f2_unpack_norm(d->file, sb->span_off, s_host, sb->k_norm, kn);
+
+    const uint64_t rel_w1 = td1->file_offset - sb->span_off;
+    const uint8_t *w1_h   = s_host + (size_t)rel_w1;
+    const uint64_t w1_va  = s_va + rel_w1;
+    const bool     has_svd1 = sb->linear1.has_svd;
+    const uint8_t *a1_h     = has_svd1 ? (s_host + (size_t)(d->file->tensors[sb->linear1.svd_a_idx].file_offset - sb->span_off)) : NULL;
+    const uint8_t *b1_h     = has_svd1 ? (s_host + (size_t)(d->file->tensors[sb->linear1.svd_b_idx].file_offset - sb->span_off)) : NULL;
+    const uint32_t r1       = sb->linear1.svd_rank;
+    const uint16_t qt1      = sb->linear1.svd_qtype;
+    const size_t   a1_hb    = (size_t)H * r1 * sizeof(uint16_t);
+    const size_t   a1_mb    = (size_t)M * r1 * sizeof(uint16_t);
+
+    f2_ovl_ensure(&d->ovl);
+
+    /* Step 0: 8T NEON AdaLN into o_buf (x_mod), sync T1 write */
+    f2_adaln_mod_mt(x_all, mod_sgl + 0u * H, mod_sgl + 1u * H, o_buf, n_tot, H, norm_eps);
+    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+
+    /* Step 1: DSP q_buf = W_q @ x_mod || CPU Z1 = x_mod @ B_lin1^T */
+    f2_ovl_proj_b_args_t pb1 = { &d->svd_scr, o_buf, b1_h, n_tot, H, r1, qt1 };
+    if (has_svd1 && b1_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb1);
+    int rc = f2_t1_gemm_dispatch(d, &td_q, w1_h + (size_t)off_q, w1_va + off_q, s_va40,
+                                 o_buf, va_o, q_buf, va_q, n_tot, H, io_pc);
+    int orc = (has_svd1 && b1_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 2: DSP k_buf = W_k @ x_mod || CPU q_buf += Z1 @ A_q^T + QK-RMSNorm + mRoPE */
+    f2_ovl_qk_post_args_t qp = {
+        &d->svd_scr, (has_svd1 && a1_h) ? a1_h : NULL, q_buf, qn, cos_tab, sin_tab,
+        n_tot, H, r1, qt1, norm_eps
+    };
+    f2_ovl_start(&d->ovl, f2_ovl_qk_post_fn, &qp);
+    rc = f2_t1_gemm_dispatch(d, &td_k, w1_h + (size_t)off_k, w1_va + off_k, s_va40,
+                             o_buf, va_o, k_buf, va_k, n_tot, H, io_pc);
+    orc = f2_ovl_wait(&d->ovl);
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 3: DSP v_buf = W_v @ x_mod || CPU k_buf += Z1 @ A_k^T + QK-RMSNorm + mRoPE */
+    f2_ovl_qk_post_args_t kp = {
+        &d->svd_scr, (has_svd1 && a1_h) ? (a1_h + a1_hb) : NULL, k_buf, kn, cos_tab, sin_tab,
+        n_tot, H, r1, qt1, norm_eps
+    };
+    f2_ovl_start(&d->ovl, f2_ovl_qk_post_fn, &kp);
+    rc = f2_t1_gemm_dispatch(d, &td_v, w1_h + (size_t)off_v, w1_va + off_v, s_va40,
+                             o_buf, va_o, v_buf, va_v, n_tot, H, io_pc);
+    orc = f2_ovl_wait(&d->ovl);
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 4: DSP cat_in[:, H:] = W_gate @ x_mod (y_stride=H+M) || CPU v_buf += Z1 @ A_v^T */
+    f2_ovl_acc_a_args_t av = {
+        &d->svd_scr, (has_svd1 && a1_h) ? (a1_h + 2u * a1_hb) : NULL, v_buf, n_tot, H, r1, H, qt1
+    };
+    if (has_svd1 && a1_h) f2_ovl_start(&d->ovl, f2_ovl_acc_a_fn, &av);
+    rc = f2_t1_gemm_dispatch(d, &td_g, w1_h + (size_t)off_g, w1_va + off_g, s_va40,
+                             o_buf, va_o, cat_in + H, va_gate, n_tot, lin2_k, io_pc);
+    orc = (has_svd1 && a1_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 5: DSP mlp_u = W_up @ x_mod || CPU cat_in[:, H:] += Z1 @ A_gate^T */
+    f2_ovl_acc_a_args_t ag = {
+        &d->svd_scr, (has_svd1 && a1_h) ? (a1_h + 3u * a1_hb) : NULL, cat_in + H, n_tot, M, r1, lin2_k, qt1
+    };
+    if (has_svd1 && a1_h) f2_ovl_start(&d->ovl, f2_ovl_acc_a_fn, &ag);
+    rc = f2_t1_gemm_dispatch(d, &td_u, w1_h + (size_t)off_u, w1_va + off_u, s_va40,
+                             o_buf, va_o, mlp_u, va_mlpu, n_tot, M, io_pc);
+    orc = (has_svd1 && a1_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Quiet barrier: flush CPU-updated q_buf, k_buf, v_buf before DSP Attention */
+    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+
+    /* Step 6: DSP o_buf = SageInt8Attn(q, k, v) || CPU (mlp_u += Z1 @ A_up^T) + SwiGLU(cat_in[:, H:], mlp_u) */
+    f2_ovl_up_swiglu_args_t us = {
+        &d->svd_scr, (has_svd1 && a1_h) ? (a1_h + 3u * a1_hb + a1_mb) : NULL, mlp_u, cat_in + H,
+        n_tot, M, lin2_k, r1, qt1
+    };
+    f2_ovl_start(&d->ovl, f2_ovl_up_swiglu_fn, &us);
+    rc = f2_t1_attn_dispatch(d, q_buf, va_q, k_buf, va_k, v_buf, va_v, o_buf, va_o, n_tot, io_pc);
+    orc = f2_ovl_wait(&d->ovl);
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 7: 8T copy o_buf -> cat_in[:, 0:H], sync T1 write */
+    f2_copy_rows_mt(cat_in, lin2_k, o_buf, H, n_tot, H);
+    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+
+    /* Step 8: DSP o_buf = W_lin2 @ cat_in (full M=n_tot, 1.0x weight read!) || CPU Z2 = cat_in @ B_lin2^T */
+    q4_img_tensor_desc_t btd2 = *td2;
+    btd2.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+    const uint64_t rel_w2   = td2->file_offset - sb->span_off;
+    const bool     has_svd2 = sb->linear2.has_svd;
+    const uint8_t *a2_h     = has_svd2 ? (s_host + (size_t)(d->file->tensors[sb->linear2.svd_a_idx].file_offset - sb->span_off)) : NULL;
+    const uint8_t *b2_h     = has_svd2 ? (s_host + (size_t)(d->file->tensors[sb->linear2.svd_b_idx].file_offset - sb->span_off)) : NULL;
+    f2_ovl_proj_b_args_t pb2 = { &d->svd_scr, cat_in, b2_h, n_tot, lin2_k, sb->linear2.svd_rank, sb->linear2.svd_qtype };
+    if (has_svd2 && b2_h) f2_ovl_start(&d->ovl, f2_ovl_proj_b_fn, &pb2);
+    rc = f2_t1_gemm_dispatch(d, &btd2, s_host + (size_t)rel_w2, s_va + rel_w2, s_va40,
+                             cat_in, va_cat, o_buf, va_o, n_tot, H, io_pc);
+    orc = (has_svd2 && b2_h) ? f2_ovl_wait(&d->ovl) : Q4_IMG_OK;
+    if (rc == Q4_IMG_OK) rc = orc;
+    if (rc != Q4_IMG_OK) return rc;
+
+    /* Step 9: Fused single-pass x_all += gate * (o_buf + Z2 @ A_lin2^T) (-37.7 MiB DRAM!) */
+    if (has_svd2 && a2_h) {
+        rc = f2_svd_accum_a_with_scr(&d->svd_scr, a2_h, o_buf, mod_sgl + 2u * H, x_all,
+                                     n_tot, H, sb->linear2.svd_rank, H, H, sb->linear2.svd_qtype);
+    } else {
+        f2_gate_res_add_mt(x_all, o_buf, mod_sgl + 2u * H, n_tot, H);
+    }
+    return rc;
+}
+
+/* =========================================================================
+ * 5e. Host/CPU-Fallback Blocks (Persistent Arena, Row-Sliced, 8T NEON, Sage INT8)
+ * ========================================================================= */
+
+static int f2_linear_chunked(q4_img_flux2_dit_t *d,
                              const flux2_lin_ref_t *lr,
                              uint64_t span_off,
                              const uint8_t *s_host,
@@ -1938,13 +3327,14 @@ static int f2_linear_chunked(const q4_img_flux2_dit_t *d,
                              const float *X,
                              float *Y,
                              uint32_t M,
+                             uint32_t y_stride,
                              uint64_t *io_pc) {
     const q4_img_tensor_desc_t *td = &d->file->tensors[lr->idx];
     const uint64_t rel_w  = td->file_offset - span_off;
     const uint8_t *w_host = s_host + (size_t)rel_w;
     const uint64_t w_va   = s_va ? (s_va + rel_w) : 0ULL;
     const uint32_t N = td->dims[0], K = td->dims[1];
-    const uint32_t chunk = (N >= 18432u) ? 512u : 1024u;
+    const uint32_t chunk = (d->rpc && w_va != 0ULL) ? ((N >= 18432u) ? 512u : 1024u) : M;
 
     q4_img_tensor_desc_t base_td = *td;
     const uint8_t *a_host = NULL;
@@ -1960,35 +3350,20 @@ static int f2_linear_chunked(const q4_img_flux2_dit_t *d,
     for (uint32_t m0 = 0u; m0 < M; m0 += chunk) {
         const uint32_t mc = (m0 + chunk <= M) ? chunk : (M - m0);
         const float *xc = X + (size_t)m0 * K;
-        float       *yc = Y + (size_t)m0 * N;
+        float       *yc = Y + (size_t)m0 * y_stride;
         int rc = q4_img_linear_q(d->rpc, &base_td, w_host, w_va, s_va40, NULL,
-                                 xc, yc, mc, N, false, io_pc);
+                                 xc, yc, mc, y_stride, false, io_pc);
         if (rc != Q4_IMG_OK) return rc;
         if (lr->has_svd) {
-            rc = q4_img_flux2_svd_add_f32(xc, a_host, b_host, yc,
-                                          mc, N, K, N, lr->svd_rank, lr->svd_qtype);
+            rc = f2_svd_proj_b_with_scr(&d->svd_scr, xc, b_host, mc, K, lr->svd_rank, lr->svd_qtype);
+            if (rc == Q4_IMG_OK) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a_host, yc, NULL, NULL,
+                                             mc, N, lr->svd_rank, y_stride, 0u, lr->svd_qtype);
+            }
             if (rc != Q4_IMG_OK) return rc;
         }
     }
     return Q4_IMG_OK;
-}
-
-static void f2_adaln_mod_cpu(const float *x, const float *shift, const float *scale,
-                             float *y, uint32_t n_tok, uint32_t H, float eps) {
-    q4_img_layernorm_noaffine_rows(x, y, n_tok, H, eps);
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        float *yr = y + (size_t)t * H;
-        for (uint32_t d = 0u; d < H; d++) yr[d] = yr[d] * (1.0f + scale[d]) + shift[d];
-    }
-}
-
-static void f2_gate_res_add_cpu(float *x, const float *y, const float *gate,
-                                uint32_t n_tok, uint32_t H) {
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        float       *xr = x + (size_t)t * H;
-        const float *yr = y + (size_t)t * H;
-        for (uint32_t d = 0u; d < H; d++) xr[d] += gate[d] * yr[d];
-    }
 }
 
 static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_idx_t *db,
@@ -2002,19 +3377,21 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
     const uint32_t n_tot = n_txt + n_img;
     const uint32_t max_t = (n_img > n_txt) ? n_img : n_txt;
 
-    float *q_all   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *k_all   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *v_all   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *o_all   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *mod_buf = (float *)malloc((size_t)max_t * H * sizeof(float));
-    float *qkv_tmp = (float *)malloc((size_t)max_t * 3u * H * sizeof(float));
-    float *mlp_up  = (float *)malloc((size_t)max_t * 2u * M * sizeof(float));
-    float *mlp_act = (float *)malloc((size_t)max_t * M * sizeof(float));
-    if (!q_all || !k_all || !v_all || !o_all || !mod_buf || !qkv_tmp || !mlp_up || !mlp_act) {
-        free(q_all); free(k_all); free(v_all); free(o_all);
-        free(mod_buf); free(qkv_tmp); free(mlp_up); free(mlp_act);
-        return Q4_IMG_ERR_OOM;
-    }
+    const size_t sz_nh = f2_align_up((size_t)n_tot * H * sizeof(float), 4096u);
+    const size_t sz_mh = f2_align_up((size_t)max_t * H * sizeof(float), 4096u);
+    const size_t sz_mm = f2_align_up((size_t)max_t * M * sizeof(float), 4096u);
+    const size_t need  = 4u * sz_nh + sz_mh + 3u * sz_mm; /* q,k,v,o + mod_b + mlp_up(2M) + mlp_act(M) */
+    int rc = f2_ensure_cpu_arena(&d->cpu_arena, need);
+    if (rc != Q4_IMG_OK) return rc;
+
+    uint8_t *ab    = (uint8_t *)d->cpu_arena.buf;
+    float *q_all   = (float *)(ab + 0u * sz_nh);
+    float *k_all   = (float *)(ab + 1u * sz_nh);
+    float *v_all   = (float *)(ab + 2u * sz_nh);
+    float *o_all   = (float *)(ab + 3u * sz_nh);
+    float *mod_buf = (float *)(ab + 4u * sz_nh);
+    float *mlp_up  = (float *)(ab + 4u * sz_nh + sz_mh); /* also reused as qkv_tmp (3H <= 2M)! */
+    float *mlp_act = (float *)(ab + 4u * sz_nh + sz_mh + 2u * sz_mm);
 
     float tqn[128], tkn[128], iqn[128], ikn[128];
     f2_unpack_norm(d->file, db->span_off, s_host, db->txt_q_norm, tqn);
@@ -2022,97 +3399,82 @@ static int f2_run_double_block_fallback(q4_img_flux2_dit_t *d, const flux2_dbl_i
     f2_unpack_norm(d->file, db->span_off, s_host, db->img_q_norm, iqn);
     f2_unpack_norm(d->file, db->span_off, s_host, db->img_k_norm, ikn);
 
-    int rc = Q4_IMG_OK;
-
     /* 1. Text stream QKV -> [0..n_txt-1] */
-    f2_adaln_mod_cpu(txt, mod_txt + 0u * H, mod_txt + 1u * H, mod_buf, n_txt, H, norm_eps);
-    rc = f2_linear_chunked(d, &db->txt_qkv, db->span_off, s_host, s_va, s_va40, mod_buf, qkv_tmp, n_txt, io_pc);
+    f2_adaln_mod_mt(txt, mod_txt + 0u * H, mod_txt + 1u * H, mod_buf, n_txt, H, norm_eps);
+    rc = f2_linear_chunked(d, &db->txt_qkv, db->span_off, s_host, s_va, s_va40,
+                           mod_buf, mlp_up, n_txt, 3u * H, io_pc);
     if (rc == Q4_IMG_OK) {
-        for (uint32_t t = 0u; t < n_txt; t++) {
-            memcpy(q_all + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 0u * H, H * sizeof(float));
-            memcpy(k_all + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 1u * H, H * sizeof(float));
-            memcpy(v_all + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 2u * H, H * sizeof(float));
-        }
+        f2_copy_rows_mt(q_all, H, mlp_up + 0u * H, 3u * H, n_txt, H);
+        f2_copy_rows_mt(k_all, H, mlp_up + 1u * H, 3u * H, n_txt, H);
+        f2_copy_rows_mt(v_all, H, mlp_up + 2u * H, 3u * H, n_txt, H);
         q4_img_rmsnorm_rows(q_all, tqn, q_all, n_txt * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
         q4_img_rmsnorm_rows(k_all, tkn, k_all, n_txt * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
     }
 
     /* 2. Image stream QKV -> [n_txt..n_tot-1] */
     if (rc == Q4_IMG_OK) {
-        f2_adaln_mod_cpu(img, mod_img + 0u * H, mod_img + 1u * H, mod_buf, n_img, H, norm_eps);
-        rc = f2_linear_chunked(d, &db->img_qkv, db->span_off, s_host, s_va, s_va40, mod_buf, qkv_tmp, n_img, io_pc);
+        f2_adaln_mod_mt(img, mod_img + 0u * H, mod_img + 1u * H, mod_buf, n_img, H, norm_eps);
+        rc = f2_linear_chunked(d, &db->img_qkv, db->span_off, s_host, s_va, s_va40,
+                               mod_buf, mlp_up, n_img, 3u * H, io_pc);
     }
     if (rc == Q4_IMG_OK) {
         float *qi = q_all + (size_t)n_txt * H;
         float *ki = k_all + (size_t)n_txt * H;
         float *vi = v_all + (size_t)n_txt * H;
-        for (uint32_t t = 0u; t < n_img; t++) {
-            memcpy(qi + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 0u * H, H * sizeof(float));
-            memcpy(ki + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 1u * H, H * sizeof(float));
-            memcpy(vi + (size_t)t * H, qkv_tmp + (size_t)t * 3u * H + 2u * H, H * sizeof(float));
-        }
+        f2_copy_rows_mt(qi, H, mlp_up + 0u * H, 3u * H, n_img, H);
+        f2_copy_rows_mt(ki, H, mlp_up + 1u * H, 3u * H, n_img, H);
+        f2_copy_rows_mt(vi, H, mlp_up + 2u * H, 3u * H, n_img, H);
         q4_img_rmsnorm_rows(qi, iqn, qi, n_img * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
         q4_img_rmsnorm_rows(ki, ikn, ki, n_img * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
 
-        /* 3. Joint 4D interleaved mRoPE + Joint Bidirectional Attention */
+        /* 3. Joint 4D interleaved mRoPE (8T NEON) + Joint Bidirectional Sage INT8 Attention */
         q4_img_apply_rope_interleaved(q_all, cos_tab, sin_tab, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
         q4_img_apply_rope_interleaved(k_all, cos_tab, sin_tab, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
         rc = q4_img_gqa_attention(d->rpc, q_all, k_all, v_all, o_all, NULL,
                                   n_tot, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEADS,
-                                  FLUX2_DIT_HEAD_DIM, false, false, io_pc);
+                                  FLUX2_DIT_HEAD_DIM, false, true, io_pc);
     }
 
     /* 4. Text output proj + gate1 + SwiGLU MLP + gate2 */
     if (rc == Q4_IMG_OK) {
-        rc = f2_linear_chunked(d, &db->txt_proj, db->span_off, s_host, s_va, s_va40, o_all, mod_buf, n_txt, io_pc);
+        rc = f2_linear_chunked(d, &db->txt_proj, db->span_off, s_host, s_va, s_va40,
+                               o_all, mod_buf, n_txt, H, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        f2_gate_res_add_cpu(txt, mod_buf, mod_txt + 2u * H, n_txt, H);
-        f2_adaln_mod_cpu(txt, mod_txt + 3u * H, mod_txt + 4u * H, mod_buf, n_txt, H, norm_eps);
-        rc = f2_linear_chunked(d, &db->txt_mlp_up, db->span_off, s_host, s_va, s_va40, mod_buf, mlp_up, n_txt, io_pc);
+        f2_gate_res_add_mt(txt, mod_buf, mod_txt + 2u * H, n_txt, H);
+        f2_adaln_mod_mt(txt, mod_txt + 3u * H, mod_txt + 4u * H, mod_buf, n_txt, H, norm_eps);
+        rc = f2_linear_chunked(d, &db->txt_mlp_up, db->span_off, s_host, s_va, s_va40,
+                               mod_buf, mlp_up, n_txt, 2u * M, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        for (uint32_t t = 0u; t < n_txt; t++) {
-            const float *g = mlp_up + (size_t)t * 2u * M;
-            const float *u = g + M;
-            float       *o = mlp_act + (size_t)t * M;
-            memcpy(o, g, M * sizeof(float));
-            q4_arm64_silu_f32(o, M);
-            for (uint32_t i = 0u; i < M; i++) o[i] *= u[i];
-        }
-        rc = f2_linear_chunked(d, &db->txt_mlp_down, db->span_off, s_host, s_va, s_va40, mlp_act, mod_buf, n_txt, io_pc);
+        f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_txt, M, 2u * M, 2u * M, M);
+        rc = f2_linear_chunked(d, &db->txt_mlp_down, db->span_off, s_host, s_va, s_va40,
+                               mlp_act, mod_buf, n_txt, H, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        f2_gate_res_add_cpu(txt, mod_buf, mod_txt + 5u * H, n_txt, H);
+        f2_gate_res_add_mt(txt, mod_buf, mod_txt + 5u * H, n_txt, H);
     }
 
     /* 5. Image output proj + gate1 + SwiGLU MLP + gate2 */
     if (rc == Q4_IMG_OK) {
         rc = f2_linear_chunked(d, &db->img_proj, db->span_off, s_host, s_va, s_va40,
-                               o_all + (size_t)n_txt * H, mod_buf, n_img, io_pc);
+                               o_all + (size_t)n_txt * H, mod_buf, n_img, H, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        f2_gate_res_add_cpu(img, mod_buf, mod_img + 2u * H, n_img, H);
-        f2_adaln_mod_cpu(img, mod_img + 3u * H, mod_img + 4u * H, mod_buf, n_img, H, norm_eps);
-        rc = f2_linear_chunked(d, &db->img_mlp_up, db->span_off, s_host, s_va, s_va40, mod_buf, mlp_up, n_img, io_pc);
+        f2_gate_res_add_mt(img, mod_buf, mod_img + 2u * H, n_img, H);
+        f2_adaln_mod_mt(img, mod_img + 3u * H, mod_img + 4u * H, mod_buf, n_img, H, norm_eps);
+        rc = f2_linear_chunked(d, &db->img_mlp_up, db->span_off, s_host, s_va, s_va40,
+                               mod_buf, mlp_up, n_img, 2u * M, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        for (uint32_t t = 0u; t < n_img; t++) {
-            const float *g = mlp_up + (size_t)t * 2u * M;
-            const float *u = g + M;
-            float       *o = mlp_act + (size_t)t * M;
-            memcpy(o, g, M * sizeof(float));
-            q4_arm64_silu_f32(o, M);
-            for (uint32_t i = 0u; i < M; i++) o[i] *= u[i];
-        }
-        rc = f2_linear_chunked(d, &db->img_mlp_down, db->span_off, s_host, s_va, s_va40, mlp_act, mod_buf, n_img, io_pc);
+        f2_swiglu_mt(mlp_up, mlp_up + M, mlp_act, n_img, M, 2u * M, 2u * M, M);
+        rc = f2_linear_chunked(d, &db->img_mlp_down, db->span_off, s_host, s_va, s_va40,
+                               mlp_act, mod_buf, n_img, H, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        f2_gate_res_add_cpu(img, mod_buf, mod_img + 5u * H, n_img, H);
+        f2_gate_res_add_mt(img, mod_buf, mod_img + 5u * H, n_img, H);
     }
 
-    free(q_all); free(k_all); free(v_all); free(o_all);
-    free(mod_buf); free(qkv_tmp); free(mlp_up); free(mlp_act);
     return rc;
 }
 
@@ -2126,60 +3488,145 @@ static int f2_run_single_block_fallback(q4_img_flux2_dit_t *d, const flux2_sgl_i
     const uint32_t lin1_n = 3u * H + 2u * M;
     const uint32_t lin2_k = H + M;
 
-    float *x_mod   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *lin1    = (float *)malloc((size_t)n_tot * lin1_n * sizeof(float));
-    float *q_buf   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *k_buf   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *v_buf   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *o_buf   = (float *)malloc((size_t)n_tot * H * sizeof(float));
-    float *cat_in  = (float *)malloc((size_t)n_tot * lin2_k * sizeof(float));
-    if (!x_mod || !lin1 || !q_buf || !k_buf || !v_buf || !o_buf || !cat_in) {
-        free(x_mod); free(lin1); free(q_buf); free(k_buf); free(v_buf); free(o_buf); free(cat_in);
-        return Q4_IMG_ERR_OOM;
-    }
+    const q4_img_tensor_desc_t *td1 = &d->file->tensors[sb->linear1.idx];
+    q4_img_tensor_desc_t td_q, td_k, td_v, td_g, td_u;
+    uint64_t off_q = 0ULL, off_k = 0ULL, off_v = 0ULL, off_g = 0ULL, off_u = 0ULL;
+    const bool can_slice = f2_make_rowslice_td(td1, 0u * H,     H, &td_q, &off_q) &&
+                           f2_make_rowslice_td(td1, 1u * H,     H, &td_k, &off_k) &&
+                           f2_make_rowslice_td(td1, 2u * H,     H, &td_v, &off_v) &&
+                           f2_make_rowslice_td(td1, 3u * H,     M, &td_g, &off_g) &&
+                           f2_make_rowslice_td(td1, 3u * H + M, M, &td_u, &off_u);
+
+    const size_t sz_nh   = f2_align_up((size_t)n_tot * H * sizeof(float), 4096u);
+    const size_t sz_cat  = f2_align_up((size_t)n_tot * lin2_k * sizeof(float), 4096u);
+    const size_t sz_last = can_slice
+                         ? f2_align_up((size_t)n_tot * M * sizeof(float), 4096u)
+                         : f2_align_up((size_t)n_tot * lin1_n * sizeof(float), 4096u);
+    const size_t need    = 4u * sz_nh + sz_cat + sz_last;
+    int rc = f2_ensure_cpu_arena(&d->cpu_arena, need);
+    if (rc != Q4_IMG_OK) return rc;
+
+    uint8_t *ab   = (uint8_t *)d->cpu_arena.buf;
+    float *q_buf  = (float *)(ab + 0u * sz_nh);
+    float *k_buf  = (float *)(ab + 1u * sz_nh);
+    float *v_buf  = (float *)(ab + 2u * sz_nh);
+    float *o_buf  = (float *)(ab + 3u * sz_nh); /* holds x_mod, then attn o, then lin2_out */
+    float *cat_in = (float *)(ab + 4u * sz_nh);
+    float *aux    = (float *)(ab + 4u * sz_nh + sz_cat);
 
     float qn[128], kn[128];
     f2_unpack_norm(d->file, sb->span_off, s_host, sb->q_norm, qn);
     f2_unpack_norm(d->file, sb->span_off, s_host, sb->k_norm, kn);
 
-    f2_adaln_mod_cpu(x_all, mod_sgl + 0u * H, mod_sgl + 1u * H, x_mod, n_tot, H, norm_eps);
+    f2_adaln_mod_mt(x_all, mod_sgl + 0u * H, mod_sgl + 1u * H, o_buf, n_tot, H, norm_eps);
 
-    int rc = f2_linear_chunked(d, &sb->linear1, sb->span_off, s_host, s_va, s_va40,
-                               x_mod, lin1, n_tot, io_pc);
-    if (rc == Q4_IMG_OK) {
-        for (uint32_t t = 0u; t < n_tot; t++) {
-            const float *src = lin1 + (size_t)t * lin1_n;
-            memcpy(q_buf + (size_t)t * H, src + 0u * H, H * sizeof(float));
-            memcpy(k_buf + (size_t)t * H, src + 1u * H, H * sizeof(float));
-            memcpy(v_buf + (size_t)t * H, src + 2u * H, H * sizeof(float));
+    if (can_slice) {
+        const uint64_t rel_w1 = td1->file_offset - sb->span_off;
+        const uint8_t *w1_h   = s_host + (size_t)rel_w1;
+        const uint64_t w1_va  = s_va ? (s_va + rel_w1) : 0ULL;
+        const bool     has_svd1 = sb->linear1.has_svd;
+        const uint8_t *a1_h     = has_svd1 ? (s_host + (size_t)(d->file->tensors[sb->linear1.svd_a_idx].file_offset - sb->span_off)) : NULL;
+        const uint8_t *b1_h     = has_svd1 ? (s_host + (size_t)(d->file->tensors[sb->linear1.svd_b_idx].file_offset - sb->span_off)) : NULL;
+        const uint32_t r1       = sb->linear1.svd_rank;
+        const uint16_t qt1      = sb->linear1.svd_qtype;
+        const size_t   a1_hb    = (size_t)H * r1 * sizeof(uint16_t);
+        const size_t   a1_mb    = (size_t)M * r1 * sizeof(uint16_t);
+
+        if (has_svd1 && b1_h) {
+            rc = f2_svd_proj_b_with_scr(&d->svd_scr, o_buf, b1_h, n_tot, H, r1, qt1);
         }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_linear_q(d->rpc, &td_q, w1_h + (size_t)off_q, w1_va ? (w1_va + off_q) : 0ULL, s_va40,
+                                 NULL, o_buf, q_buf, n_tot, H, false, io_pc);
+            if (rc == Q4_IMG_OK && has_svd1 && a1_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a1_h, q_buf, NULL, NULL,
+                                             n_tot, H, r1, H, 0u, qt1);
+            }
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_linear_q(d->rpc, &td_k, w1_h + (size_t)off_k, w1_va ? (w1_va + off_k) : 0ULL, s_va40,
+                                 NULL, o_buf, k_buf, n_tot, H, false, io_pc);
+            if (rc == Q4_IMG_OK && has_svd1 && a1_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a1_h + a1_hb, k_buf, NULL, NULL,
+                                             n_tot, H, r1, H, 0u, qt1);
+            }
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_linear_q(d->rpc, &td_v, w1_h + (size_t)off_v, w1_va ? (w1_va + off_v) : 0ULL, s_va40,
+                                 NULL, o_buf, v_buf, n_tot, H, false, io_pc);
+            if (rc == Q4_IMG_OK && has_svd1 && a1_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a1_h + 2u * a1_hb, v_buf, NULL, NULL,
+                                             n_tot, H, r1, H, 0u, qt1);
+            }
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_linear_q(d->rpc, &td_g, w1_h + (size_t)off_g, w1_va ? (w1_va + off_g) : 0ULL, s_va40,
+                                 NULL, o_buf, cat_in + H, n_tot, lin2_k, false, io_pc);
+            if (rc == Q4_IMG_OK && has_svd1 && a1_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a1_h + 3u * a1_hb, cat_in + H, NULL, NULL,
+                                             n_tot, M, r1, lin2_k, 0u, qt1);
+            }
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_linear_q(d->rpc, &td_u, w1_h + (size_t)off_u, w1_va ? (w1_va + off_u) : 0ULL, s_va40,
+                                 NULL, o_buf, aux, n_tot, M, false, io_pc);
+            if (rc == Q4_IMG_OK && has_svd1 && a1_h) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a1_h + 3u * a1_hb + a1_mb, aux, NULL, NULL,
+                                             n_tot, M, r1, M, 0u, qt1);
+            }
+        }
+        if (rc == Q4_IMG_OK) {
+            f2_swiglu_mt(cat_in + H, aux, cat_in + H, n_tot, M, lin2_k, M, lin2_k);
+        }
+    } else {
+        rc = f2_linear_chunked(d, &sb->linear1, sb->span_off, s_host, s_va, s_va40,
+                               o_buf, aux, n_tot, lin1_n, io_pc);
+        if (rc == Q4_IMG_OK) {
+            f2_copy_rows_mt(q_buf, H, aux + 0u * H, lin1_n, n_tot, H);
+            f2_copy_rows_mt(k_buf, H, aux + 1u * H, lin1_n, n_tot, H);
+            f2_copy_rows_mt(v_buf, H, aux + 2u * H, lin1_n, n_tot, H);
+            f2_swiglu_mt(aux + 3u * H, aux + 3u * H + M, cat_in + H, n_tot, M, lin1_n, lin1_n, lin2_k);
+        }
+    }
+
+    if (rc == Q4_IMG_OK) {
         q4_img_rmsnorm_rows(q_buf, qn, q_buf, n_tot * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
         q4_img_rmsnorm_rows(k_buf, kn, k_buf, n_tot * FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM, norm_eps);
         q4_img_apply_rope_interleaved(q_buf, cos_tab, sin_tab, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
         q4_img_apply_rope_interleaved(k_buf, cos_tab, sin_tab, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEAD_DIM);
         rc = q4_img_gqa_attention(d->rpc, q_buf, k_buf, v_buf, o_buf, NULL,
                                   n_tot, n_tot, FLUX2_DIT_HEADS, FLUX2_DIT_HEADS,
-                                  FLUX2_DIT_HEAD_DIM, false, false, io_pc);
+                                  FLUX2_DIT_HEAD_DIM, false, true, io_pc);
     }
     if (rc == Q4_IMG_OK) {
-        for (uint32_t t = 0u; t < n_tot; t++) {
-            const float *g = lin1 + (size_t)t * lin1_n + 3u * H;
-            const float *u = g + M;
-            float *dst = cat_in + (size_t)t * lin2_k;
-            memcpy(dst, o_buf + (size_t)t * H, H * sizeof(float));
-            float *m_dst = dst + H;
-            memcpy(m_dst, g, M * sizeof(float));
-            q4_arm64_silu_f32(m_dst, M);
-            for (uint32_t i = 0u; i < M; i++) m_dst[i] *= u[i];
+        f2_copy_rows_mt(cat_in, lin2_k, o_buf, H, n_tot, H);
+        if (sb->linear2.has_svd) {
+            const q4_img_tensor_desc_t *td2 = &d->file->tensors[sb->linear2.idx];
+            q4_img_tensor_desc_t btd2 = *td2;
+            btd2.flags &= (uint8_t)~Q4_IMG_TFLAG_HAS_SVD_LOWRANK;
+            const uint64_t rel_w2 = td2->file_offset - sb->span_off;
+            const uint8_t *a2_h = s_host + (size_t)(d->file->tensors[sb->linear2.svd_a_idx].file_offset - sb->span_off);
+            const uint8_t *b2_h = s_host + (size_t)(d->file->tensors[sb->linear2.svd_b_idx].file_offset - sb->span_off);
+            rc = q4_img_linear_q(d->rpc, &btd2, s_host + (size_t)rel_w2,
+                                 s_va ? (s_va + rel_w2) : 0ULL, s_va40,
+                                 NULL, cat_in, o_buf, n_tot, H, false, io_pc);
+            if (rc == Q4_IMG_OK) {
+                rc = f2_svd_proj_b_with_scr(&d->svd_scr, cat_in, b2_h, n_tot, lin2_k,
+                                            sb->linear2.svd_rank, sb->linear2.svd_qtype);
+            }
+            if (rc == Q4_IMG_OK) {
+                rc = f2_svd_accum_a_with_scr(&d->svd_scr, a2_h, o_buf, mod_sgl + 2u * H, x_all,
+                                             n_tot, H, sb->linear2.svd_rank, H, H, sb->linear2.svd_qtype);
+            }
+        } else {
+            rc = f2_linear_chunked(d, &sb->linear2, sb->span_off, s_host, s_va, s_va40,
+                                   cat_in, o_buf, n_tot, H, io_pc);
+            if (rc == Q4_IMG_OK) {
+                f2_gate_res_add_mt(x_all, o_buf, mod_sgl + 2u * H, n_tot, H);
+            }
         }
-        rc = f2_linear_chunked(d, &sb->linear2, sb->span_off, s_host, s_va, s_va40,
-                               cat_in, x_mod, n_tot, io_pc);
-    }
-    if (rc == Q4_IMG_OK) {
-        f2_gate_res_add_cpu(x_all, x_mod, mod_sgl + 2u * H, n_tot, H);
     }
 
-    free(x_mod); free(lin1); free(q_buf); free(k_buf); free(v_buf); free(o_buf); free(cat_in);
     return rc;
 }
 
@@ -2359,7 +3806,19 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
         const size_t sgl_scr = 4u * f2_align_up((size_t)n_tot * H * sizeof(float), 128u) +
                                f2_align_up((size_t)n_tot * (H + M) * sizeof(float), 128u) +
                                f2_align_up((size_t)64u * (4u * H + 2u * M) * sizeof(float), 128u) + 4096u;
+        /* T1-resident overlapped SVD single/double arenas (4096B-aligned disjoint sub-buffers;
+         * @ 512^2: svd_sgl=198.02 MiB <= dbl_scr=228.00 MiB -> +0 B extra DMA-BUF!). */
+        const size_t svd_sgl_scr = 4u * f2_align_up((size_t)n_tot * H * sizeof(float), 4096u) +
+                                   f2_align_up(((size_t)n_tot * (H + M) + H) * sizeof(float), 4096u) +
+                                   f2_align_up((size_t)n_tot * M * sizeof(float), 4096u);
+        const size_t svd_dbl_scr = 4u * f2_align_up((size_t)n_tot * H * sizeof(float), 4096u) +
+                                   f2_align_up((size_t)max_t * H * sizeof(float), 4096u) +
+                                   2u * f2_align_up((size_t)max_t * M * sizeof(float), 4096u);
         scr_bytes = (sgl_scr > dbl_scr) ? sgl_scr : dbl_scr;
+        if (d->has_any_svd_blocks) {
+            if (svd_sgl_scr > scr_bytes) scr_bytes = svd_sgl_scr;
+            if (svd_dbl_scr > scr_bytes) scr_bytes = svd_dbl_scr;
+        }
 
         off_x   = 0u;
         off_mi  = off_x   + f2_align_up((size_t)n_tot * H * sizeof(float), 128u);
@@ -2371,7 +3830,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
         off_ikn = off_iqn + f2_align_up(128u * sizeof(float), 128u);
         off_tqn = off_ikn + f2_align_up(128u * sizeof(float), 128u);
         off_tkn = off_tqn + f2_align_up(128u * sizeof(float), 128u);
-        off_scr = off_tkn + f2_align_up(128u * sizeof(float), 128u);
+        off_scr = f2_align_up(off_tkn + f2_align_up(128u * sizeof(float), 128u), 4096u);
         const size_t need_t1 = f2_align_up(off_scr + scr_bytes, 4096u);
 
         if (need_t1 <= 512u * 1024u * 1024u) {
@@ -2460,6 +3919,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
     const uint32_t total_blks = FLUX2_DIT_N_DOUBLE + FLUX2_DIT_N_SINGLE;
     bool dsp_fused_ok      = use_fused_dsp;
     bool x_in_t1           = use_fused_dsp;
+    bool x_t1_cpu_dirty    = use_fused_dsp;
     bool x_dsp_resident    = false;
     bool rope_dsp_resident = false;
 
@@ -2605,13 +4065,12 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
         bool blk_done_fused = false;
         if (is_dbl) {
             const flux2_dbl_idx_t *db = &d->dbl[idx];
-            /* Fused DSP double_block params lack SVD A/B VAs: route SVD blocks to per-op HMX/CPU! */
             if (dsp_fused_ok && !db->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
                 uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
                 if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
-                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
                     x_in_t1           = true;
+                    x_t1_cpu_dirty    = true;
                     x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
@@ -2619,6 +4078,10 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 f2_unpack_norm(d->file, db->span_off, s_host, db->img_k_norm, (float *)(t1 + off_ikn));
                 f2_unpack_norm(d->file, db->span_off, s_host, db->txt_q_norm, (float *)(t1 + off_tqn));
                 f2_unpack_norm(d->file, db->span_off, s_host, db->txt_k_norm, (float *)(t1 + off_tkn));
+                if (x_t1_cpu_dirty && !x_dsp_resident) {
+                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+                    x_t1_cpu_dirty = false;
+                }
 
                 q4_img_double_block_params_t dp;
                 memset(&dp, 0, sizeof(dp));
@@ -2670,6 +4133,30 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     dsp_fused_ok      = false;
                     rope_dsp_resident = false;
                 }
+            } else if (dsp_fused_ok && db->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
+                /* T1-resident row-sliced + overlapped Hexagon HMX + ARM64 NEON SVD double block! */
+                uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
+                if (x_in_t1 && x_dsp_resident) {
+                    if (q4_img_fastrpc_flush_dsp_l2_f32(d->rpc, d->dsp_t1_va + off_x, n_tot, H) != Q4_IMG_OK) {
+                        d->dsp_t1_dirty_poison = true;
+                        x_dsp_resident = false;
+                        rc = Q4_IMG_ERR_DSP;
+                        d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                        break;
+                    }
+                } else if (!x_in_t1 && x_all) {
+                    memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
+                    x_in_t1 = true;
+                }
+                int trc = f2_run_double_block_t1_svd(d, db, s_host, s_va, s_va40,
+                                                     t1, d->dsp_t1_va, off_x, off_scr,
+                                                     n_txt, n_img_all, mod_txt, mod_img,
+                                                     cos_tab, sin_tab, eps, io_pcycles);
+                x_t1_cpu_dirty    = true;
+                x_dsp_resident    = false;
+                rope_dsp_resident = false;
+                rc                = trc;
+                blk_done_fused    = true;
             }
             if (!blk_done_fused) {
                 if (x_in_t1) {
@@ -2687,6 +4174,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = false;
+                    x_t1_cpu_dirty    = false;
                     rope_dsp_resident = false;
                 }
                 rc = f2_run_double_block_fallback(d, db, s_host, s_va, s_va40,
@@ -2696,18 +4184,21 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
             }
         } else {
             const flux2_sgl_idx_t *sb = &d->sgl[idx - FLUX2_DIT_N_DOUBLE];
-            /* Fused DSP single_block params lack SVD A/B VAs: route SVD blocks to per-op HMX/CPU! */
             if (dsp_fused_ok && !sb->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
                 uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
                 if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
-                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
                     x_in_t1           = true;
+                    x_t1_cpu_dirty    = true;
                     x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
                 f2_unpack_norm(d->file, sb->span_off, s_host, sb->q_norm, (float *)(t1 + off_iqn));
                 f2_unpack_norm(d->file, sb->span_off, s_host, sb->k_norm, (float *)(t1 + off_ikn));
+                if (x_t1_cpu_dirty && !x_dsp_resident) {
+                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+                    x_t1_cpu_dirty = false;
+                }
 
                 q4_img_single_block_params_t sp;
                 memset(&sp, 0, sizeof(sp));
@@ -2749,6 +4240,32 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     dsp_fused_ok      = false;
                     rope_dsp_resident = false;
                 }
+            } else if (dsp_fused_ok && sb->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
+                /* T1-resident row-sliced + overlapped Hexagon HMX + ARM64 NEON SVD single block! */
+                uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
+                if (x_in_t1 && x_dsp_resident) {
+                    if (q4_img_fastrpc_flush_dsp_l2_f32(d->rpc, d->dsp_t1_va + off_x, n_tot, H) != Q4_IMG_OK) {
+                        d->dsp_t1_dirty_poison = true;
+                        x_dsp_resident = false;
+                        rc = Q4_IMG_ERR_DSP;
+                        d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
+                        break;
+                    }
+                } else if (!x_in_t1 && x_all) {
+                    memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
+                    x_in_t1 = true;
+                }
+                int trc = f2_run_single_block_t1_svd(d, sb, s_host, s_va, s_va40,
+                                                     t1, d->dsp_t1_va, off_x, off_scr,
+                                                     n_tot, mod_sgl, cos_tab, sin_tab, eps, io_pcycles);
+                x_dsp_resident = false;
+                if (trc == Q4_IMG_OK || trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
+                    x_t1_cpu_dirty    = true;
+                    rope_dsp_resident = false;
+                    rc                = trc;
+                    blk_done_fused    = true;
+                }
+                /* If trc == Q4_IMG_ERR_DSP (e.g. non-row-sliceable layout), fall through to host fallback! */
             }
             if (!blk_done_fused) {
                 if (x_in_t1) {
@@ -2766,6 +4283,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = false;
+                    x_t1_cpu_dirty    = false;
                     rope_dsp_resident = false;
                 }
                 rc = f2_run_single_block_fallback(d, sb, s_host, s_va, s_va40,

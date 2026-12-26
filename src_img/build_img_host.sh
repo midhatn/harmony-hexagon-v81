@@ -37,6 +37,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_tokcache.c"
     "${SCRIPT_DIR}/q4_img_dit_ming.c"
     "${SCRIPT_DIR}/q4_img_te_ming.c"
+    "${SCRIPT_DIR}/q4_img_flux2k_v8.c"
     "${SCRIPT_DIR}/q4_img_dit_flux2.c"
     "${SCRIPT_DIR}/q4_img_te_qwen3.c"
     "${SCRIPT_DIR}/q4_img_fastrpc_dl.c"
