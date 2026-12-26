@@ -533,8 +533,13 @@ void     q4_cecar_cfg_default(q4_cecar_cfg_t *cfg);
 void     q4_cecar_cfg_fixed(q4_cecar_cfg_t *cfg, float beta);
 void     q4_cecar_cfg_pdlru(q4_cecar_cfg_t *cfg, float kappa);
 /* Parse optional opt-in env (Q4_CECAR_MODE, Q4_CECAR_BETA, Q4_CECAR_KAPPA).
+ * Accepts fixed/cecar and 1/on/auto/pdlru/pdlru25/pdlru35.
  * Returns true iff opt-in CECAR/PD-LRU was explicitly requested; else leaves OFF. */
 bool     q4_cecar_cfg_from_env(q4_cecar_cfg_t *cfg);
+/* Returns true iff Q4_CECAR_MODE is explicitly set to 0/off/false (blocks GSP auto-enable). */
+bool     q4_cecar_env_explicitly_disabled(void);
+/* Parse Q4_ACE_SKIP env: returns 1 (explicitly enabled), 0 (explicitly disabled), -1 (unset/auto). */
+int      q4_ace_skip_env_mode(void);
 
 void     q4_cecar_ctx_init(q4_cecar_ctx_t *ctx, const q4_cecar_cfg_t *cfg, uint32_t num_layers);
 void     q4_cecar_ctx_reset(q4_cecar_ctx_t *ctx);

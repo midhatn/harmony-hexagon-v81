@@ -285,6 +285,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" "${BUILD_DIR}/test_v41_flashkv_live_bridge"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" "${CFLAGS[@]}"
+            GAP6_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v41_gap6_live_cecar_ace" "${CORE_OBJS[@]}" "${GAP6_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${GAP6_TEST_OBJ}" -o "${BUILD_DIR}/test_v41_gap6_live_cecar_ace.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v41_gap6_live_cecar_ace.tmp.$$" "${BUILD_DIR}/test_v41_gap6_live_cecar_ace"
+            fi
+        fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
         ;;
 
@@ -453,6 +461,14 @@ case "${MODE}" in
         if link_needs_rebuild "${BUILD_DIR}/test_host_unit_href" "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}"; then
             "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_host_unit_href.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit_href.tmp.$$" "${BUILD_DIR}/test_host_unit_href"
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" "${CFLAGS[@]}"
+            GAP6_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v41_gap6_live_cecar_ace_href" "${CORE_OBJS[@]}" "${GAP6_TEST_OBJ}" "${DSP_REF_LIB}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${GAP6_TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_v41_gap6_live_cecar_ace_href.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v41_gap6_live_cecar_ace_href.tmp.$$" "${BUILD_DIR}/test_v41_gap6_live_cecar_ace_href"
+            fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-host-ref" "${BUILD_DIR}/test_host_unit_href"
         ;;

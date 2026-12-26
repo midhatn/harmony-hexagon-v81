@@ -2622,6 +2622,16 @@ static void populate_timings(q4_engine_t *eng,
         tm->zero_miss_tok_s = tm->write_tok_s;
     }
 
+    {
+        q4_engine_moe_policy_telemetry_t mt;
+        q4_engine_get_moe_policy_telemetry(eng, &mt);
+        tm->cecar_hits            = mt.cecar_hits;
+        tm->cecar_evictions_saved = mt.cecar_evictions_saved;
+        tm->pdlru_promotions      = mt.pdlru_promotions;
+        tm->ace_experts_skipped   = mt.ace_experts_skipped;
+        tm->ace_ufs_bytes_saved   = mt.ace_ufs_bytes_saved;
+    }
+
     q4_engram_ctx_t *eg = q4_engine_engram(eng);
     if (eg) {
         q4_engram_stats_t egs;

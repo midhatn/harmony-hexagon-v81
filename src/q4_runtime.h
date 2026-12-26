@@ -2302,6 +2302,8 @@ double   q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t 
 typedef struct q4_ecache_v41_policy_stats {
     bool     flashmoe_enabled;
     bool     adapmoe_enabled;
+    bool     cecar_evict_active;
+    bool     ace_gsp_bound;
     size_t   l1d_state_bytes;
     uint32_t num_layers;
     uint32_t experts_per_layer;
@@ -2317,6 +2319,17 @@ typedef struct q4_ecache_v41_policy_stats {
     uint64_t preadv_runs;
     uint64_t preadv_syscalls_saved;
     uint64_t preadv_reqs_coalesced;
+    /* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 host & DSP counters */
+    uint64_t cecar_hits;
+    uint64_t cecar_evictions_saved;
+    uint64_t pdlru_promotions;
+    uint64_t turn_cecar_hits;
+    uint64_t turn_cecar_evictions_saved;
+    uint64_t turn_pdlru_promotions;
+    uint64_t dsp_cecar_hits;
+    uint64_t dsp_cecar_rerouted;
+    uint64_t dsp_ace_experts_skipped;
+    uint64_t dsp_ace_ufs_bytes_saved;
     q4_cecar_stats_t cecar;
 } q4_ecache_v41_policy_stats_t;
 
@@ -2337,6 +2350,8 @@ void     q4_ecache_get_v41_policy_stats(const q4_expert_cache_t *ec,
 void     q4_ecache_set_cecar_cfg(q4_expert_cache_t *ec, const q4_cecar_cfg_t *cfg);
 void     q4_ecache_get_cecar_cfg(const q4_expert_cache_t *ec, q4_cecar_cfg_t *out_cfg);
 void     q4_ecache_get_cecar_stats(const q4_expert_cache_t *ec, q4_cecar_stats_t *out_stats);
+int      q4_ecache_bind_ace_gsp(q4_expert_cache_t *ec, const q4_ace_ctx_t *ace_ctx);
+bool     q4_ecache_has_ace_gsp(const q4_expert_cache_t *ec);
 int      q4_ecache_cecar_route(q4_expert_cache_t *ec,
                                uint32_t layer_id,
                                const float *router_logits,
@@ -3363,6 +3378,12 @@ typedef struct q4_turn_timings {
     uint8_t  prefix_hit_kind;
     /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA draft steps in turn */
     uint64_t dfly2_steps;
+    /* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 MoE cache & routing counters */
+    uint64_t cecar_hits;
+    uint64_t cecar_evictions_saved;
+    uint64_t pdlru_promotions;
+    uint64_t ace_experts_skipped;
+    uint64_t ace_ufs_bytes_saved;
 } q4_turn_timings_t;
 
 void         q4_install_signal_handlers(void);
@@ -5827,6 +5848,50 @@ int      q4_engine_attach_ace_gsp(q4_engine_t *eng,
                                   const char *expected_sha256_opt,
                                   const q4_ace_cfg_t *cfg_override);
 q4_ace_ctx_t *q4_engine_ace_ctx(q4_engine_t *eng);
+
+/* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 DSP/Host Bridge Control & Telemetry */
+typedef struct q4_engine_moe_policy_telemetry {
+    uint32_t cecar_mode;
+    bool     cecar_active;
+    bool     ace_skip_enabled;
+    bool     ace_gsp_loaded;
+    bool     dsp_synced;
+    bool     ram_resident_bypass;
+    uint64_t cecar_hits;
+    uint64_t cecar_evictions_saved;
+    uint64_t pdlru_promotions;
+    uint64_t ace_experts_skipped;
+    uint64_t ace_ufs_bytes_saved;
+    uint64_t cecar_evals;
+    uint64_t cecar_rerouted_slots;
+    uint64_t cecar_misses_unbiased;
+    uint64_t cecar_misses_selected;
+    uint64_t ace_evals;
+    uint64_t ace_guard_overrides;
+    double   pdlru_pi_mean;
+    double   pdlru_pi_max;
+    uint64_t flashmoe_evict_evals;
+    uint64_t flashmoe_ghost_hits;
+    uint64_t adapmoe_floor_protections;
+    uint64_t dsp_rpc_calls;
+} q4_engine_moe_policy_telemetry_t;
+
+bool     q4_engine_supports_moe_policy(const q4_engine_t *eng);
+int      q4_moe_policy_build_dsp_cmd(uint32_t action,
+                                     uint64_t aux_va,
+                                     q4_cmd_t *out_cmd);
+int      q4_engine_set_cecar_cfg(q4_engine_t *eng, const q4_cecar_cfg_t *cfg);
+int      q4_engine_set_ace_skip(q4_engine_t *eng, bool enable);
+void     q4_engine_set_ace_token_flags(q4_engine_t *eng, uint32_t token_flags);
+int      q4_engine_sync_moe_policy_dsp(q4_engine_t *eng);
+void     q4_engine_get_moe_policy_telemetry(const q4_engine_t *eng,
+                                            q4_engine_moe_policy_telemetry_t *out);
+int      q4_engine_format_v41_moe_diagnostics_json(const q4_engine_t *eng,
+                                                   char *out,
+                                                   size_t cap);
+int      q4_engine_format_v41_moe_diagnostics_line(const q4_engine_t *eng,
+                                                   char *out,
+                                                   size_t cap);
 
 /* Harmony V7 8 GB UFS Streaming & Arabic-Pinned 64K FR-Spec Hot lm_head helpers */
 uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng);

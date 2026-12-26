@@ -145,6 +145,11 @@ typedef enum q4_op_e {
                                    * MHSA/SwiGLU/LayerNorm inside CDSP VTCM lease with <=20ms
                                    * cooperative preemption + <1ms external barge-in abort). */
 
+    /* v4.1 GAP-6: Live On-DSP CECAR + Card-3 Primal-Dual LRU + ACE Eq. 4 MoE Routing Policy:
+     *   arg[0] = Q4_MOE_POLICY_ACT_{DISABLE(0), CONFIGURE(1), GET_STATS(2), RESET(3)}
+     *   aux_vaddr = 128 B q4_moe_policy_desc_t* (CONFIGURE) or q4_moe_policy_stats_t* (GET_STATS) */
+    Q4_OP_SET_MOE_POLICY    = 38,
+
     Q4_OP_SHUTDOWN          = 255 /* Cleanly unlock HMX/VTCM, exit persistent loop */
 } q4_op_t;
 
@@ -155,6 +160,7 @@ typedef enum q4_op_e {
 #define Q4_OP_SET_DF2_FRSPEC Q4_OP_SET_DF2_FRSPEC
 #define Q4_OP_AUDIO_HYP_CTRL Q4_OP_AUDIO_HYP_CTRL
 #define Q4_OP_AUDIO_HMX_EXEC Q4_OP_AUDIO_HMX_EXEC
+#define Q4_OP_SET_MOE_POLICY Q4_OP_SET_MOE_POLICY
 
 /* Q4_OP_SET_DF2_FRSPEC arg[0] actions */
 #define Q4_FRSPEC_OP_DISABLE 0u
@@ -466,6 +472,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 /* bits 26..28: IDLE_DEEP_SLEEP (26), TREEWY_GDN (27), SPEC_WAVE_MFD (28) */
 #define Q4_DSP_CAP_DF2_FRSPEC        (1u << 29) /* v4.1: Live DSP Q4_OP_SET_DF2_FRSPEC (35) + B=16 DFlash2 + Spec-Wave PLE sync */
 #define Q4_DSP_CAP_AUDIO_HMX_HYP     (1u << 30) /* v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor + HMX/HVX Audio Offload */
+#define Q4_DSP_CAP_MOE_CECAR_ACE     (1u << 31) /* v4.1 GAP-6: Live DSP Q4_OP_SET_MOE_POLICY (38) CECAR + PD-LRU + ACE Eq. 4 */
 
 /* =========================================================================
  * v4.1 Track 5C-Audio: Live Single-PD CDSP Hypervisor & HMX Audio ABI (128 B)
@@ -528,6 +535,94 @@ typedef struct q4_audio_hmx_op_desc_s {
 } q4_audio_hmx_op_desc_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_hmx_op_desc_t) == 128, "q4_audio_hmx_op_desc_t must be 128 bytes");
+
+/* =========================================================================
+ * v4.1 GAP-6: Live On-DSP CECAR + PD-LRU + ACE Eq. 4 MoE Policy ABI (128 B)
+ * Binary-identical across LP64 ARM64 host & ILP32 Hexagon DSP.
+ * ========================================================================= */
+
+#define Q4_MOE_POLICY_MAGIC            0x504D3451u /* "Q4MP" LE */
+#define Q4_MOE_POLICY_VERSION          1u
+
+/* Q4_OP_SET_MOE_POLICY (38) arg[0] actions */
+#define Q4_MOE_POLICY_ACT_DISABLE      0u /* Disable CECAR/PD-LRU & ACE on DSP (0-ULP baseline) */
+#define Q4_MOE_POLICY_ACT_CONFIGURE    1u /* Apply 128 B q4_moe_policy_desc_t + optional Q4AC blob */
+#define Q4_MOE_POLICY_ACT_GET_STATS    2u /* Read live 128 B q4_moe_policy_stats_t + out_val[0..3] */
+#define Q4_MOE_POLICY_ACT_RESET        3u /* Reset PD-LRU dual prices pi[40] & live counters */
+
+/* q4_moe_policy_desc_t.flags bitmask */
+#define Q4_MOE_POLICY_FLAG_ACE_ENABLE   (1u << 0) /* Enable cold-miss-only ACE Eq. 4 tail pruning */
+#define Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR  (1u << 1) /* Use Watch-Your-Norms Eq. 4 L2 variance rescale */
+#define Q4_MOE_POLICY_FLAG_ACE_AR_HARD  (1u << 2) /* Hard-disable ACE when ARABIC_PROTECT flag set */
+#define Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC (1u << 3) /* ace_q4ac_vaddr carries 20,736 B Q4AC v1 blob */
+#define Q4_MOE_POLICY_FLAG_RAM_RESIDENT (1u << 4) /* 16 GB full-resident invariant: 0 skips / 0 reroutes */
+
+/* q4_moe_policy_desc_t.cecar_mode values (matches q4_cecar_mode_t) */
+#define Q4_MOE_POLICY_CECAR_OFF        0u
+#define Q4_MOE_POLICY_CECAR_FIXED      1u
+#define Q4_MOE_POLICY_CECAR_PD_LRU     2u
+
+typedef struct q4_moe_policy_desc_s {
+    uint32_t magic;                  /* @0   Q4_MOE_POLICY_MAGIC ("Q4MP") */
+    uint32_t version;                /* @4   Q4_MOE_POLICY_VERSION (1) */
+    uint32_t flags;                  /* @8   Q4_MOE_POLICY_FLAG_* */
+    uint32_t cecar_mode;             /* @12  Q4_MOE_POLICY_CECAR_* */
+    float    cecar_beta;             /* @16  Fixed bonus (0.10) or PD-LRU beta0 (0.05) */
+    float    cecar_kappa;            /* @20  PD-LRU target cold misses/layer (def 2.5) */
+    float    cecar_eta;              /* @24  PD-LRU dual step size (def 0.015) */
+    float    cecar_ell0;             /* @28  PD-LRU logit gap floor (def 0.25) */
+    float    cecar_pi_max;           /* @32  PD-LRU dual price clamp ceiling (def 4.0) */
+    uint32_t ace_protected_top_r;    /* @36  Hard floor >= 4 (ranks 0..r-1 NEVER skipped) */
+    uint32_t ace_max_skips;          /* @40  0..4 (default 3 -> k_eff >= 5/8) */
+    uint32_t ace_token_flags;        /* @44  Q4_ACE_TOK_FLAG_* */
+    float    ace_default_thresh;     /* @48  Fallback score threshold w_i * gsp[l][e] */
+    float    ace_entropy_guard;      /* @52  Entropy ceiling in nats */
+    float    ace_entropy_tight;      /* @56  Linear tightening band start in nats */
+    float    ace_top4_mass_min;      /* @60  Top-4 cumulative mass guard floor */
+    float    ace_min_kept_mass;      /* @64  Minimum Eq. 4 kept mass [0.5 .. 1.0] */
+    float    ace_arabic_ent_scale;   /* @68  Soft-mode Arabic entropy multiplier */
+    uint64_t ace_q4ac_vaddr;         /* @72  Optional DSP VA of 20,736 B Q4AC v1 blob */
+    uint32_t ace_q4ac_bytes;         /* @80  0 or 20,736 (Q4_ACE_FILE_BYTES) */
+    uint32_t reserved[11];           /* @84..127 Zero-padded to 128 B */
+} q4_moe_policy_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_moe_policy_desc_t) == 128, "q4_moe_policy_desc_t must be 128 bytes");
+
+typedef struct q4_moe_policy_stats_s {
+    uint32_t magic;                  /* @0   Q4_MOE_POLICY_MAGIC */
+    uint32_t version;                /* @4   Q4_MOE_POLICY_VERSION */
+    uint32_t cecar_mode;             /* @8   Active DSP CECAR mode */
+    uint32_t flags;                  /* @12  Active Q4_MOE_POLICY_FLAG_* */
+    uint64_t cecar_evals;            /* @16  Token-layer CECAR evaluations on DSP */
+    uint64_t cecar_hits;             /* @24  Cold misses converted to RAM hits by CECAR/PD-LRU */
+    uint64_t cecar_rerouted_slots;   /* @32  Total routed slots altered from unbiased top-k */
+    uint64_t cecar_misses_unbiased;  /* @40  Cold misses unbiased top-k would have incurred */
+    uint64_t cecar_misses_selected;  /* @48  Cold misses incurred after CECAR/PD-LRU */
+    uint64_t ace_evals;              /* @56  Token-layer ACE evaluations on DSP */
+    uint64_t ace_experts_skipped;    /* @64  Cold-miss tail experts pruned by ACE Eq. 4 */
+    uint64_t ace_ufs_bytes_saved;    /* @72  Exact cold expert UFS bytes avoided by ACE */
+    uint64_t ace_guard_overrides;    /* @80  Evals tightened/disabled by entropy/mass/Arabic guard */
+    float    pdlru_pi_mean;          /* @88  Mean per-layer PD-LRU dual price pi_t */
+    float    pdlru_pi_max;           /* @92  Max PD-LRU dual price observed */
+    uint32_t reserved[8];            /* @96..127 Zero-padded to 128 B */
+} q4_moe_policy_stats_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_moe_policy_stats_t) == 128, "q4_moe_policy_stats_t must be 128 bytes");
+
+/* Lock-free live DSP telemetry mirror placed at q4_exp_cache_hdr_t.reserved[16..55]
+ * (byte offsets 88..127 of q4_exp_cache_hdr_t, disjoint from q4_d05_hdr_ext_t at [0..15]). */
+#define Q4_EXP_CACHE_POLICY_SHM_OFF    16u /* Byte offset inside q4_exp_cache_hdr_t.reserved[] */
+
+typedef struct q4_exp_cache_policy_shm_s {
+    uint64_t dsp_cecar_hits;         /* @0  (chdr @88)  Live DSP CECAR/PD-LRU hits gained */
+    uint64_t dsp_cecar_rerouted;     /* @8  (chdr @96)  Live DSP CECAR/PD-LRU rerouted slots */
+    uint64_t dsp_ace_skipped;        /* @16 (chdr @104) Live DSP ACE Eq. 4 tail experts skipped */
+    uint64_t dsp_ace_bytes_saved;    /* @24 (chdr @112) Live DSP ACE Eq. 4 UFS bytes saved */
+    uint32_t magic;                  /* @32 (chdr @120) Q4_MOE_POLICY_MAGIC when active */
+    uint32_t meta;                   /* @36 (chdr @124) (pi_mean_q12 << 16) | (flags & 0xFFFF) */
+} q4_exp_cache_policy_shm_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_exp_cache_policy_shm_t) == 40, "q4_exp_cache_policy_shm_t must be 40 bytes");
 
 /* EG-B5 DFly2 Q4_OP_DFLY2_LOAD (arg[1]) & Q4_OP_DFLY2_DRAFT (arg[0], arg[3]) constants */
 #define Q4_DFLY2_LOAD_VERIFY_CRC     (1ULL << 0) /* Verify full Q4DY payload CRC32 at load time (header CRC always verified) */

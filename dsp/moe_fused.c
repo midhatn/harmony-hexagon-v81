@@ -4525,6 +4525,416 @@ static __attribute__((noinline)) int moe_exec_ready_misses_chunked(
     return Q4_OK;
 }
 
+/* =========================================================================
+ * v4.1 GAP-6: Out-of-line Live On-DSP CECAR + Card-3 Primal-Dual LRU +
+ *             Cold-Miss-Only ACE Eq. 4 Router Kernel (zero stack bloat on
+ *             q4_moe_layer_forward; strictly bypassed when OFF or 16 GB pinned!)
+ * ========================================================================= */
+typedef struct moe_ace_cand_s {
+    uint32_t slot_idx;
+    uint32_t rank;
+    uint16_t eid;
+    float    prob_norm;
+    float    score;
+    uint32_t bytes;
+} moe_ace_cand_t;
+
+static inline float moe_policy_get_gsp(const q4_engine_ctx_t *ctx,
+                                       uint32_t layer_id, uint32_t eid) {
+    if (!ctx->moe_policy.ace_gsp_raw ||
+        layer_id >= Q4_ACE_NUM_LAYERS || eid >= Q4_ACE_NUM_EXPERTS) {
+        return 1.0f;
+    }
+    const uint16_t raw = ctx->moe_policy.ace_gsp_raw[layer_id * Q4_ACE_NUM_EXPERTS + eid];
+    if (ctx->moe_policy.ace_gsp_encoding == (uint8_t)Q4_ACE_ENC_UQ16) {
+        return ((float)raw / 65535.0f) * ctx->moe_policy.ace_gsp_q16_scale;
+    }
+    return q4_f16_to_f32_bits(raw);
+}
+
+static __attribute__((noinline)) void moe_policy_select_topk(const float *scores,
+                                                             uint32_t n_exp,
+                                                             uint32_t k_sel,
+                                                             int32_t forced_first,
+                                                             uint32_t *out_ids,
+                                                             float *out_vals) {
+    if (k_sel == 0u || k_sel > Q4_MOE_MAX_TOP_K || !scores || !out_ids || !out_vals) return;
+    for (uint32_t k = 0u; k < k_sel; ++k) {
+        out_ids[k]  = 0xFFFFFFFFu;
+        out_vals[k] = -1.0e30f;
+    }
+    uint32_t filled = 0u;
+    if (forced_first >= 0 && (uint32_t)forced_first < n_exp) {
+        float fs = scores[(uint32_t)forced_first];
+        out_ids[0]  = (uint32_t)forced_first;
+        out_vals[0] = isfinite(fs) ? fs : -1.0e30f;
+        if (k_sel <= 1u) return;
+        filled = 1u;
+    }
+    const uint32_t start = filled;
+    for (uint32_t e = 0u; e < n_exp; ++e) {
+        if (filled >= 1u && (int32_t)e == forced_first) continue;
+        float sc = scores[e];
+        if (!isfinite(sc)) sc = -1.0e30f;
+        uint32_t pos = filled;
+        if (filled < k_sel) {
+            filled++;
+        } else {
+            const float lv = out_vals[k_sel - 1u];
+            const uint32_t lid = out_ids[k_sel - 1u];
+            if (sc < lv || (sc == lv && e > lid)) continue;
+            pos = k_sel - 1u;
+        }
+        while (pos > start) {
+            const float pv = out_vals[pos - 1u];
+            const uint32_t pid = out_ids[pos - 1u];
+            if (sc > pv || (sc == pv && e < pid)) {
+                out_vals[pos] = pv;
+                out_ids[pos]  = pid;
+                pos--;
+            } else {
+                break;
+            }
+        }
+        out_vals[pos] = sc;
+        out_ids[pos]  = e;
+    }
+}
+
+static __attribute__((noinline)) uint32_t moe_route_token_cecar_ace(
+    q4_engine_ctx_t *ctx,
+    uint32_t layer_id,
+    const float *rl,
+    float *probs,
+    float *adj_buf,
+    const uint8_t *res_mask,
+    uint32_t n_exp,
+    uint32_t top_k,
+    uint32_t k_train,
+    uint32_t k_sel,
+    int use_eq4_cal,
+    float r_scale,
+    uint32_t step_flags,
+    const q4_expert_desc_t *layer_ed,
+    uint32_t *out_ids,
+    float *out_w) {
+
+    if (n_exp == 0u || top_k == 0u || k_sel == 0u ||
+        top_k > Q4_MOE_MAX_TOP_K || k_sel > Q4_MOE_MAX_TOP_K ||
+        k_train > Q4_MOE_MAX_TOP_K || k_sel < top_k) {
+        return 0u;
+    }
+
+    /* 1. Exact NaN/Inf-safe softmax over all n_exp router logits (matches baseline 1:1) */
+#ifdef __hexagon__
+    if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_exp & 31u) == 0u && n_exp >= 32u) {
+        q4_hvx_softmax_f32_v81(rl, probs, n_exp);
+    } else
+#else
+    (void)step_flags;
+#endif
+    {
+        float rmax = -FLT_MAX;
+        for (uint32_t e = 0u; e < n_exp; ++e) {
+            float v = isfinite(rl[e]) ? rl[e] : -FLT_MAX;
+            probs[e] = v;
+            if (v > rmax) rmax = v;
+        }
+        float psum = 0.0f;
+        for (uint32_t e = 0u; e < n_exp; ++e) {
+            float pe = (probs[e] == -FLT_MAX) ? 0.0f : expf(probs[e] - rmax);
+            probs[e] = pe;
+            psum += pe;
+        }
+        const float inv_z = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+        for (uint32_t e = 0u; e < n_exp; ++e) probs[e] *= inv_z;
+    }
+
+    /* 2. Exact unbiased top-k_sel selection (lower expert_id breaks ties) */
+    uint32_t unb_id[Q4_MOE_MAX_TOP_K];
+    float    unb_p[Q4_MOE_MAX_TOP_K];
+    for (uint32_t k = 0u; k < Q4_MOE_MAX_TOP_K; ++k) { unb_id[k] = 0xFFFFFFFFu; unb_p[k] = -1.0f; }
+    for (uint32_t e = 0u; e < n_exp; ++e) {
+        const float pe = probs[e];
+        if (pe > unb_p[k_sel - 1u] || (pe == unb_p[k_sel - 1u] && e < unb_id[k_sel - 1u])) {
+            uint32_t pos = k_sel - 1u;
+            while (pos > 0u &&
+                   (pe > unb_p[pos - 1u] || (pe == unb_p[pos - 1u] && e < unb_id[pos - 1u]))) {
+                unb_p[pos]  = unb_p[pos - 1u];
+                unb_id[pos] = unb_id[pos - 1u];
+                pos--;
+            }
+            unb_p[pos]  = pe;
+            unb_id[pos] = e;
+        }
+    }
+
+    uint32_t sel_id[Q4_MOE_MAX_TOP_K];
+    float    sel_p[Q4_MOE_MAX_TOP_K];
+    for (uint32_t k = 0u; k < Q4_MOE_MAX_TOP_K; ++k) { sel_id[k] = 0xFFFFFFFFu; sel_p[k] = 0.0f; }
+    int      cecar_rerouted = 0;
+
+    /* 3. Phase A — Live CECAR / Card-3 Primal-Dual LRU cache-biased routing (top-1 protected!) */
+    if (ctx->moe_policy.cecar_mode != Q4_MOE_POLICY_CECAR_OFF &&
+        !ctx->moe_policy.ace_ram_resident &&
+        layer_id < Q4_ACE_NUM_LAYERS && res_mask != NULL) {
+        uint32_t unb_misses = 0u;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            if (unb_id[k] < n_exp && res_mask[unb_id[k]] == 0u) unb_misses++;
+        }
+
+        float lambda_t = ctx->moe_policy.cecar_beta;
+        if (ctx->moe_policy.cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU) {
+            const float l0 = (unb_id[0] < n_exp && isfinite(rl[unb_id[0]])) ? rl[unb_id[0]] : 0.0f;
+            const float lk = (unb_id[top_k - 1u] < n_exp && isfinite(rl[unb_id[top_k - 1u]]))
+                           ? rl[unb_id[top_k - 1u]] : 0.0f;
+            float l_bar = fabsf(l0 - lk);
+            if (!isfinite(l_bar) || l_bar < ctx->moe_policy.cecar_ell0) {
+                l_bar = ctx->moe_policy.cecar_ell0;
+            }
+            lambda_t = (ctx->moe_policy.cecar_beta + ctx->moe_policy.pdlru_pi[layer_id]) * l_bar;
+        }
+
+        for (uint32_t e = 0u; e < n_exp; ++e) {
+            float v = isfinite(rl[e]) ? rl[e] : -1.0e30f;
+            if (res_mask[e] != 0u) v += lambda_t;
+            adj_buf[e] = v;
+        }
+        float sel_scores[Q4_MOE_MAX_TOP_K] = {0};
+        /* HARD INVARIANT: unbiased top-1 ALWAYS remains at slot 0 (never displaced!) */
+        const int32_t forced_top1 = (unb_id[0] < n_exp) ? (int32_t)unb_id[0] : -1;
+        moe_policy_select_topk(adj_buf, n_exp, top_k, forced_top1, sel_id, sel_scores);
+
+        uint32_t sel_misses = 0u;
+        uint32_t n_rerouted = 0u;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            sel_p[k] = (sel_id[k] < n_exp) ? probs[sel_id[k]] : 0.0f;
+            if (sel_id[k] < n_exp && res_mask[sel_id[k]] == 0u) sel_misses++;
+            int in_unb = 0;
+            for (uint32_t j = 0u; j < top_k; ++j) {
+                if (sel_id[k] == unb_id[j]) { in_unb = 1; break; }
+            }
+            if (!in_unb) n_rerouted++;
+        }
+        if (n_rerouted > 0u) cecar_rerouted = 1;
+
+        ctx->moe_policy.cecar_evals++;
+        ctx->moe_policy.cecar_misses_unbiased += (uint64_t)unb_misses;
+        ctx->moe_policy.cecar_misses_selected += (uint64_t)sel_misses;
+        ctx->moe_policy.cecar_rerouted_slots  += (uint64_t)n_rerouted;
+        if (unb_misses > sel_misses) {
+            ctx->moe_policy.cecar_hits += (uint64_t)(unb_misses - sel_misses);
+        }
+        if (ctx->moe_policy.cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU) {
+            float pi_next = ctx->moe_policy.pdlru_pi[layer_id]
+                          + ctx->moe_policy.cecar_eta * ((float)sel_misses - ctx->moe_policy.cecar_kappa);
+            if (!isfinite(pi_next) || pi_next < 0.0f) pi_next = 0.0f;
+            if (pi_next > ctx->moe_policy.cecar_pi_max) pi_next = ctx->moe_policy.cecar_pi_max;
+            ctx->moe_policy.pdlru_pi[layer_id] = pi_next;
+            if (pi_next > ctx->moe_policy.pdlru_pi_max_seen) {
+                ctx->moe_policy.pdlru_pi_max_seen = pi_next;
+            }
+        }
+    } else {
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            sel_id[k] = unb_id[k];
+            sel_p[k]  = unb_p[k];
+        }
+    }
+
+    /* 4. Phase B — Cold-Miss-Only ACE Eq. 4 Tail Pruning (ranks 0..prot_r-1 & RAM hits NEVER skipped!) */
+    if (ctx->moe_policy.ace_enabled && !ctx->moe_policy.ace_ram_resident &&
+        layer_id < Q4_ACE_NUM_LAYERS && res_mask != NULL && top_k > 0u) {
+        /* Sort selected experts descending by unbiased probability (tie-break lower eid) */
+        uint32_t order[Q4_MOE_MAX_TOP_K];
+        for (uint32_t k = 0u; k < top_k; ++k) order[k] = k;
+        for (uint32_t i = 1u; i < top_k; ++i) {
+            uint32_t cur = order[i];
+            float p_cur  = sel_p[cur];
+            uint32_t idc = sel_id[cur];
+            uint32_t pos = i;
+            while (pos > 0u) {
+                uint32_t prev = order[pos - 1u];
+                if (p_cur > sel_p[prev] || (p_cur == sel_p[prev] && idc < sel_id[prev])) {
+                    order[pos] = prev;
+                    pos--;
+                } else {
+                    break;
+                }
+            }
+            order[pos] = cur;
+        }
+
+        float sum_all = 0.0f;
+        uint32_t n_cold = 0u;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            if (isfinite(sel_p[k]) && sel_p[k] > 0.0f) sum_all += sel_p[k];
+            if (sel_id[k] < n_exp && res_mask[sel_id[k]] == 0u) n_cold++;
+        }
+
+        ctx->moe_policy.ace_evals++;
+        uint32_t keep_mask = (top_k == 32u) ? 0xFFFFFFFFu : ((1u << top_k) - 1u);
+        uint32_t n_skipped = 0u;
+        uint64_t bytes_saved = 0ULL;
+
+        const uint32_t prot_r = (ctx->moe_policy.ace_protected_top_r >= Q4_ACE_PROTECTED_TOP_R)
+                              ? (uint32_t)ctx->moe_policy.ace_protected_top_r
+                              : Q4_ACE_PROTECTED_TOP_R;
+        if (sum_all > 1.0e-30f && n_cold > 0u && top_k > prot_r) {
+            float q_norm[Q4_MOE_MAX_TOP_K];
+            const float inv_sum = 1.0f / sum_all;
+            float entropy_nats = 0.0f;
+            float top4_mass    = 0.0f;
+            for (uint32_t r = 0u; r < top_k; ++r) {
+                uint32_t idx = order[r];
+                float qr = (sel_p[idx] > 0.0f) ? (sel_p[idx] * inv_sum) : 0.0f;
+                q_norm[idx] = qr;
+                if (qr > 0.0f) entropy_nats -= qr * logf(qr);
+                if (r < prot_r) top4_mass += qr;
+            }
+            if (entropy_nats < 0.0f) entropy_nats = 0.0f;
+
+            float eff_thresh = (ctx->moe_policy.ace_has_layer_thresh && ctx->moe_policy.ace_layer_thresh)
+                             ? ctx->moe_policy.ace_layer_thresh[layer_id]
+                             : ctx->moe_policy.ace_default_thresh;
+            uint32_t max_sk = (uint32_t)ctx->moe_policy.ace_max_skips;
+            if (max_sk > Q4_ACE_MAX_ALLOWED_SKIPS) max_sk = Q4_ACE_MAX_ALLOWED_SKIPS;
+
+            int skip_allowed = 1;
+            const uint32_t tflags = ctx->moe_policy.ace_token_flags;
+            if ((tflags & Q4_ACE_TOK_FLAG_NO_SKIP) != 0u ||
+                (((tflags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) && ctx->moe_policy.ace_ar_hard)) {
+                skip_allowed = 0;
+                ctx->moe_policy.ace_guard_overrides++;
+            } else {
+                float ent_g = ctx->moe_policy.ace_entropy_guard;
+                float ent_t = ctx->moe_policy.ace_entropy_tight;
+                const int ar_soft = ((tflags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) &&
+                                    !ctx->moe_policy.ace_ar_hard;
+                if (ar_soft) {
+                    ent_g *= ctx->moe_policy.ace_arabic_ent_scale;
+                    ent_t *= ctx->moe_policy.ace_arabic_ent_scale;
+                    eff_thresh *= 0.5f;
+                    if (max_sk > 1u) max_sk = 1u;
+                }
+                if (entropy_nats > ent_g || top4_mass < ctx->moe_policy.ace_top4_mass_min) {
+                    skip_allowed = 0;
+                    ctx->moe_policy.ace_guard_overrides++;
+                } else if (ent_t > 0.0f && ent_t < ent_g && entropy_nats > ent_t) {
+                    float frac = (ent_g - entropy_nats) / (ent_g - ent_t);
+                    if (frac < 0.0f) frac = 0.0f;
+                    if (frac > 1.0f) frac = 1.0f;
+                    eff_thresh *= frac;
+                    if (max_sk > 1u) max_sk = 1u;
+                    ctx->moe_policy.ace_guard_overrides++;
+                } else if (ar_soft) {
+                    ctx->moe_policy.ace_guard_overrides++;
+                }
+            }
+
+            if (skip_allowed && max_sk > 0u && eff_thresh > 0.0f) {
+                moe_ace_cand_t cands[Q4_MOE_MAX_TOP_K];
+                uint32_t n_cands = 0u;
+                for (uint32_t r = prot_r; r < top_k; ++r) {
+                    uint32_t idx = order[r];
+                    uint32_t eid = sel_id[idx];
+                    if (eid >= n_exp || res_mask[eid] != 0u) continue; /* NEVER skip RAM hits! */
+                    float gsp = moe_policy_get_gsp(ctx, layer_id, eid);
+                    cands[n_cands].slot_idx  = idx;
+                    cands[n_cands].rank      = r;
+                    cands[n_cands].eid       = (uint16_t)eid;
+                    cands[n_cands].prob_norm = q_norm[idx];
+                    cands[n_cands].score     = q_norm[idx] * gsp;
+                    cands[n_cands].bytes     = (layer_ed && layer_ed[eid].total_bytes > 0u)
+                                             ? layer_ed[eid].total_bytes
+                                             : Q4_ACE_DEFAULT_COLD_EXPERT_BYTES;
+                    n_cands++;
+                }
+                for (uint32_t i = 1u; i < n_cands; ++i) {
+                    moe_ace_cand_t key = cands[i];
+                    uint32_t pos = i;
+                    while (pos > 0u) {
+                        const moe_ace_cand_t *pr = &cands[pos - 1u];
+                        if (key.score < pr->score ||
+                            (key.score == pr->score && key.rank > pr->rank) ||
+                            (key.score == pr->score && key.rank == pr->rank && key.eid > pr->eid)) {
+                            cands[pos] = *pr;
+                            pos--;
+                        } else {
+                            break;
+                        }
+                    }
+                    cands[pos] = key;
+                }
+                float kept_mass = 1.0f;
+                for (uint32_t c = 0u; c < n_cands && n_skipped < max_sk; ++c) {
+                    if (cands[c].score >= eff_thresh) break;
+                    float next_mass = kept_mass - cands[c].prob_norm;
+                    if (next_mass + 1.0e-6f < ctx->moe_policy.ace_min_kept_mass) continue;
+                    keep_mask &= ~(1u << cands[c].slot_idx);
+                    kept_mass = next_mass;
+                    n_skipped++;
+                    bytes_saved += (uint64_t)cands[c].bytes;
+                }
+            }
+        }
+
+        if (n_skipped > 0u) {
+            float denom = sum_all;
+            if (denom < Q4_ACE_EQ4_DENOM_FLOOR) denom = Q4_ACE_EQ4_DENOM_FLOOR;
+            const float inv_w = r_scale / denom;
+            float eq4_scale = 1.0f;
+            if (ctx->moe_policy.ace_eq4_var) {
+                double sq_all = 0.0, sq_kept = 0.0;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    double w = (double)(sel_p[k] * inv_w);
+                    sq_all += w * w;
+                    if ((keep_mask & (1u << k)) != 0u) sq_kept += w * w;
+                }
+                if (sq_all > (double)Q4_ACE_EQ4_VAR_SQ_FLOOR &&
+                    sq_kept > (double)Q4_ACE_EQ4_VAR_SQ_FLOOR) {
+                    eq4_scale = (float)sqrt(sq_all / sq_kept);
+                    if (!isfinite(eq4_scale) || eq4_scale < 1.0f) eq4_scale = 1.0f;
+                }
+            }
+            uint32_t n_kept = 0u;
+            for (uint32_t r = 0u; r < top_k; ++r) {
+                uint32_t idx = order[r];
+                if ((keep_mask & (1u << idx)) != 0u) {
+                    out_ids[n_kept] = sel_id[idx];
+                    out_w[n_kept]   = (sel_p[idx] * inv_w) * eq4_scale;
+                    n_kept++;
+                }
+            }
+            ctx->moe_policy.ace_experts_skipped += (uint64_t)n_skipped;
+            ctx->moe_policy.ace_ufs_bytes_saved += bytes_saved;
+            return n_kept;
+        }
+    }
+
+    /* 5. Exact weight normalization (0-ULP identical to baseline when !cecar_rerouted!) */
+    float wsum = 0.0f;
+    if (use_eq4_cal && !cecar_rerouted) {
+        const uint32_t k_tr = (k_train <= k_sel) ? k_train : k_sel;
+        for (uint32_t k = 0u; k < k_tr; ++k) {
+            if (unb_p[k] > 0.0f) wsum += unb_p[k];
+        }
+        if (wsum < 1.0e-8f) wsum = 1.0e-8f;
+    } else if (cecar_rerouted) {
+        for (uint32_t k = 0u; k < top_k; ++k) wsum += sel_p[k];
+        if (wsum < Q4_ACE_EQ4_DENOM_FLOOR) wsum = Q4_ACE_EQ4_DENOM_FLOOR;
+    } else {
+        for (uint32_t k = 0u; k < top_k; ++k) wsum += sel_p[k];
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    }
+    const float inv_w = r_scale / wsum;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        out_ids[k] = sel_id[k];
+        out_w[k]   = sel_p[k] * inv_w;
+    }
+    return top_k;
+}
+
 int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                          const float *x_in, uint32_t batch_k,
                          uint32_t step_flags, float *y_out, q4_prof_t *prof) {
@@ -4607,11 +5017,76 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 
     int32_t last_ids[Q4_MOE_MAX_TOP_K];
     float   last_w[Q4_MOE_MAX_TOP_K];
+    const q4_expert_desc_t *layer_ed = ctx->expert_dir + (size_t)layer_id * n_exp;
+
+    /* v4.1 GAP-6: Pre-resolve expert-cache residency table ONLY when live CECAR/PD-LRU or
+     * ACE Eq. 4 policy is enabled (0 extra cycles & 0-ULP untouched path when disabled/pinned!). */
+    const uint32_t n_layers_tot = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
+    const int moe_policy_req = (ctx->moe_policy.cecar_mode != Q4_MOE_POLICY_CECAR_OFF ||
+                                ctx->moe_policy.ace_enabled != 0u) ? 1 : 0;
+    q4_exp_cache_hdr_t *chdr = NULL;
+    uint32_t  max_slots        = 0u;
+    uint32_t *lookup           = NULL;
+    q4_exp_slot_t *slots       = NULL;
+    int       all_slots_pinned = 0;
+    int       chdr_preloaded   = 0;
+    int       moe_policy_live  = 0;
+    float    *cecar_adj_buf    = probs + 256u;
+    uint8_t  *cecar_res_mask   = (uint8_t *)(probs + 512u);
+
+    if (__builtin_expect(moe_policy_req, 0) && layer_id < Q4_ACE_NUM_LAYERS && n_exp <= Q4_NUM_EXPERTS) {
+        chdr = ctx->state->exp_cache_hdr_vaddr
+             ? (q4_exp_cache_hdr_t *)(uintptr_t)ctx->state->exp_cache_hdr_vaddr : NULL;
+        if (chdr) q4_dcache_invalidate(chdr, sizeof(*chdr));
+        max_slots = (chdr && chdr->magic == 0x43584534u) ? chdr->max_slots : 0u;
+        lookup    = (chdr && chdr->magic == 0x43584534u &&
+                     chdr->lookup_table_off >= (uint64_t)sizeof(*chdr) &&
+                     layer_id < chdr->n_layers_indexed &&
+                     n_exp <= chdr->n_experts_per_layer)
+                  ? (uint32_t *)((uint8_t *)chdr + chdr->lookup_table_off) : NULL;
+        slots     = (chdr && chdr->magic == 0x43584534u &&
+                     chdr->slots_off >= (uint64_t)sizeof(*chdr))
+                  ? (q4_exp_slot_t *)((uint8_t *)chdr + chdr->slots_off) : NULL;
+        all_slots_pinned = (lookup && slots && !ctx->host_exp_fn &&
+                            max_slots > 0u &&
+                            chdr->n_pinned_slots >= max_slots &&
+                            max_slots >= n_layers_tot * n_exp) ? 1 : 0;
+        const int policy_ram_pinned = (chdr && chdr->magic == 0x43584534u &&
+                                       chdr->n_pinned_slots >= n_layers_tot * n_exp) ? 1 : 0;
+        if (all_slots_pinned) {
+            if (ctx->exp_cache_pinned_chdr != (const void *)chdr ||
+                ctx->exp_cache_pinned_slots != max_slots) {
+                q4_dcache_invalidate(lookup, (size_t)n_layers_tot * n_exp * sizeof(uint32_t));
+                q4_dcache_invalidate(slots,  (size_t)max_slots * sizeof(q4_exp_slot_t));
+                ctx->exp_cache_pinned_chdr  = (const void *)chdr;
+                ctx->exp_cache_pinned_slots = max_slots;
+            }
+        } else if (!policy_ram_pinned && lookup && max_slots > 0u) {
+            if (!ctx->host_exp_fn) {
+                q4_dcache_invalidate(&lookup[layer_id * n_exp], (size_t)n_exp * sizeof(uint32_t));
+            }
+            if (!ctx->moe_policy.ace_ram_resident) {
+                for (uint32_t e = 0u; e < n_exp; ++e) {
+                    uint32_t sidx = __atomic_load_n(&lookup[layer_id * n_exp + e], __ATOMIC_ACQUIRE);
+                    cecar_res_mask[e] = (sidx < max_slots) ? 1u : 0u;
+                }
+                moe_policy_live = 1;
+            }
+        }
+        chdr_preloaded = 1;
+    }
 
     for (uint32_t t = 0u; t < batch_k; t++) {
         const float *rl = r_logits + (size_t)t * n_exp;
         uint32_t best_id[Q4_MOE_MAX_TOP_K];
         float    best_w[Q4_MOE_MAX_TOP_K];
+        uint32_t tok_k = top_k;
+        if (__builtin_expect(moe_policy_live, 0)) {
+            tok_k = moe_route_token_cecar_ace(ctx, layer_id, rl, probs, cecar_adj_buf,
+                                              cecar_res_mask, n_exp, top_k, k_train, k_sel,
+                                              use_eq4_cal, r_scale, step_flags, layer_ed,
+                                              best_id, best_w);
+        } else {
 #ifdef __hexagon__
         if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && n_exp == 256u &&
             ((uintptr_t)rl & 127u) == 0u) {
@@ -4673,17 +5148,20 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             float inv_w = r_scale / wsum;
             for (uint32_t k = 0u; k < top_k; k++) best_w[k] = best_p[k] * inv_w;
         }
+        }
 
-        for (uint32_t k = 0u; k < top_k; k++) {
+        if (t + 1u == batch_k) {
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                last_ids[k] = (k < tok_k) ? (int32_t)best_id[k] : -1;
+                last_w[k]   = (k < tok_k) ? best_w[k] : 0.0f;
+            }
+        }
+        for (uint32_t k = 0u; k < tok_k; k++) {
             uint32_t eid = best_id[k];
             float    wt  = best_w[k];
-            if (t + 1u == batch_k) {
-                last_ids[k] = (int32_t)eid;
-                last_w[k]   = wt;
-            }
-            /* Canonical rank 0..top_k-1 sorted by expert_id ascending (#133 #3). */
+            /* Canonical rank 0..tok_k-1 sorted by expert_id ascending (#133 #3). */
             uint8_t canon_rank = 0u;
-            for (uint32_t j = 0u; j < top_k; j++) {
+            for (uint32_t j = 0u; j < tok_k; j++) {
                 if (best_id[j] < eid) canon_rank++;
             }
             int16_t gi = exp_to_grp[eid];
@@ -4713,7 +5191,6 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     q4_dbg_emit(ctx, 0u, layer_id, "moe_topk_weights",
                 last_w, top_k * sizeof(float));
 
-    const q4_expert_desc_t *layer_ed = ctx->expert_dir + (size_t)layer_id * n_exp;
     float *y_routed = ctx->buf_tmp_b; /* [batch_k, 2048] */
     float *y_shared = ctx->buf_tmp_c; /* [batch_k, 2048] */
     memset(y_routed, 0, (size_t)batch_k * dim * sizeof(float));
@@ -4752,48 +5229,49 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     uint32_t unpin_slots[Q4_NUM_EXPERTS];
     uint32_t n_hits = 0u, n_hits_dyn = 0u, n_misses = 0u, n_unpin = 0u;
 
-    q4_exp_cache_hdr_t *chdr = ctx->state->exp_cache_hdr_vaddr
-                             ? (q4_exp_cache_hdr_t *)(uintptr_t)ctx->state->exp_cache_hdr_vaddr : NULL;
-    if (chdr) q4_dcache_invalidate(chdr, sizeof(*chdr));
-    const uint32_t max_slots = (chdr && chdr->magic == 0x43584534u) ? chdr->max_slots : 0u;
-    uint32_t *lookup = (chdr && chdr->magic == 0x43584534u)
-                     ? (uint32_t *)((uint8_t *)chdr + chdr->lookup_table_off) : NULL;
-    q4_exp_slot_t *slots = (chdr && chdr->magic == 0x43584534u)
-                         ? (q4_exp_slot_t *)((uint8_t *)chdr + chdr->slots_off) : NULL;
+    if (!chdr_preloaded) {
+        chdr = ctx->state->exp_cache_hdr_vaddr
+             ? (q4_exp_cache_hdr_t *)(uintptr_t)ctx->state->exp_cache_hdr_vaddr : NULL;
+        if (chdr) q4_dcache_invalidate(chdr, sizeof(*chdr));
+        max_slots = (chdr && chdr->magic == 0x43584534u) ? chdr->max_slots : 0u;
+        lookup    = (chdr && chdr->magic == 0x43584534u &&
+                     chdr->lookup_table_off >= (uint64_t)sizeof(*chdr) &&
+                     layer_id < chdr->n_layers_indexed &&
+                     n_exp <= chdr->n_experts_per_layer)
+                  ? (uint32_t *)((uint8_t *)chdr + chdr->lookup_table_off) : NULL;
+        slots     = (chdr && chdr->magic == 0x43584534u &&
+                     chdr->slots_off >= (uint64_t)sizeof(*chdr))
+                  ? (q4_exp_slot_t *)((uint8_t *)chdr + chdr->slots_off) : NULL;
 
-    /* Arm 21a (§1.4): Static/pinned-slot fast-path (V4_fitq_ram10g: 0 eviction possible!).
-     * Kills 1,280 (K=1) / ~7,680 (K=8) redundant q4_dcache_flush_inv(sl) + ref_count RMWs! */
-    const uint32_t n_layers_tot = ctx->rm_hdr ? ctx->rm_hdr->n_layers : Q4_TRUNK_LAYERS;
-    const int all_slots_pinned = (lookup && slots && !ctx->host_exp_fn &&
-                                  max_slots > 0u &&
-                                  chdr->n_pinned_slots >= max_slots &&
-                                  max_slots >= n_layers_tot * n_exp) ? 1 : 0;
-    if (all_slots_pinned) {
-        if (ctx->exp_cache_pinned_chdr != (const void *)chdr ||
-            ctx->exp_cache_pinned_slots != max_slots) {
-            q4_dcache_invalidate(lookup, (size_t)n_layers_tot * n_exp * sizeof(uint32_t));
-            q4_dcache_invalidate(slots,  (size_t)max_slots * sizeof(q4_exp_slot_t));
-            ctx->exp_cache_pinned_chdr  = (const void *)chdr;
-            ctx->exp_cache_pinned_slots = max_slots;
+        /* Arm 21a (§1.4): Static/pinned-slot fast-path (V4_fitq_ram10g: 0 eviction possible!).
+         * Kills 1,280 (K=1) / ~7,680 (K=8) redundant q4_dcache_flush_inv(sl) + ref_count RMWs! */
+        all_slots_pinned = (lookup && slots && !ctx->host_exp_fn &&
+                            max_slots > 0u &&
+                            chdr->n_pinned_slots >= max_slots &&
+                            max_slots >= n_layers_tot * n_exp) ? 1 : 0;
+        if (all_slots_pinned) {
+            if (ctx->exp_cache_pinned_chdr != (const void *)chdr ||
+                ctx->exp_cache_pinned_slots != max_slots) {
+                q4_dcache_invalidate(lookup, (size_t)n_layers_tot * n_exp * sizeof(uint32_t));
+                q4_dcache_invalidate(slots,  (size_t)max_slots * sizeof(q4_exp_slot_t));
+                ctx->exp_cache_pinned_chdr  = (const void *)chdr;
+                ctx->exp_cache_pinned_slots = max_slots;
+            }
+        } else if (lookup && slots && !ctx->host_exp_fn) {
+            /* Host-only lookup row [layer_id * n_exp .. +n_exp-1] (1024 B, 128B-aligned). */
+            q4_dcache_invalidate(&lookup[layer_id * n_exp], (size_t)n_exp * sizeof(uint32_t));
         }
-    } else if (lookup && slots && !ctx->host_exp_fn) {
-        /* Host-only lookup row [layer_id * n_exp .. +n_exp-1] (1024 B, 128B-aligned). */
-        q4_dcache_invalidate(&lookup[layer_id * n_exp], (size_t)n_exp * sizeof(uint32_t));
     }
 
     for (uint32_t g = 0u; g < n_uniq; g++) {
         uint32_t eid = groups[g].expert_id;
         const q4_expert_desc_t *ed = &layer_ed[eid];
 
-        if (ctx->host_exp_fn) {
-            hit_list[n_hits++] = (uint16_t)g;
-            continue;
-        }
         if (lookup && slots) {
             uint32_t sidx = __atomic_load_n(&lookup[layer_id * n_exp + eid], __ATOMIC_ACQUIRE);
             if (sidx < max_slots) {
                 q4_exp_slot_t *sl = &slots[sidx];
-                if (!all_slots_pinned) {
+                if (!all_slots_pinned && !ctx->host_exp_fn) {
                     q4_dcache_invalidate(sl, sizeof(*sl));
                 }
                 uint32_t st = __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE);
@@ -4835,7 +5313,16 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                     }
                 }
             }
+            if (ctx->host_exp_fn) {
+                /* Cold miss served via synchronous host_exp_fn callback (host-ref / sim tests) */
+                hit_list[n_hits++] = (uint16_t)g;
+                continue;
+            }
             miss_list[n_misses++] = (uint16_t)g;
+            continue;
+        }
+        if (ctx->host_exp_fn) {
+            hit_list[n_hits++] = (uint16_t)g;
             continue;
         }
         uint64_t sva = moe_find_static_region_va(ctx->regions, ed->file_offset, ed->total_bytes);
@@ -4880,6 +5367,25 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
     if (chdr) {
         __atomic_fetch_add(&chdr->total_hits,   n_hits,        __ATOMIC_RELAXED);
         __atomic_fetch_add(&chdr->total_misses, n_real_misses, __ATOMIC_RELAXED);
+        if (__builtin_expect(moe_policy_live, 0)) {
+            float sum_pi = 0.0f;
+            for (uint32_t l = 0u; l < Q4_ACE_NUM_LAYERS; ++l) sum_pi += ctx->moe_policy.pdlru_pi[l];
+            float pi_mean = sum_pi * (1.0f / (float)Q4_ACE_NUM_LAYERS);
+            uint32_t pi_q12 = (pi_mean > 0.0f && pi_mean < 15.99f)
+                            ? (uint32_t)(pi_mean * 4096.0f + 0.5f) : 0u;
+            if (pi_q12 > 0xFFFFu) pi_q12 = 0xFFFFu;
+            uint32_t fl = (uint32_t)(ctx->moe_policy.cecar_mode & 0x3u) |
+                          (ctx->moe_policy.ace_enabled ? (1u << 2) : 0u);
+            q4_exp_cache_policy_shm_t *pshm =
+                (q4_exp_cache_policy_shm_t *)(void *)(chdr->reserved +
+                                                      Q4_EXP_CACHE_POLICY_SHM_OFF);
+            __atomic_store_n(&pshm->dsp_cecar_hits,      ctx->moe_policy.cecar_hits,          __ATOMIC_RELAXED);
+            __atomic_store_n(&pshm->dsp_cecar_rerouted,  ctx->moe_policy.cecar_rerouted_slots, __ATOMIC_RELAXED);
+            __atomic_store_n(&pshm->dsp_ace_skipped,     ctx->moe_policy.ace_experts_skipped, __ATOMIC_RELAXED);
+            __atomic_store_n(&pshm->dsp_ace_bytes_saved, ctx->moe_policy.ace_ufs_bytes_saved, __ATOMIC_RELAXED);
+            __atomic_store_n(&pshm->meta, (pi_q12 << 16) | (fl & 0xFFFFu), __ATOMIC_RELAXED);
+            __atomic_store_n(&pshm->magic, Q4_MOE_POLICY_MAGIC, __ATOMIC_RELEASE);
+        }
         q4_dcache_flush_inv(chdr, sizeof(*chdr));
     }
 
@@ -5179,7 +5685,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const moe_group_t *gc = &groups[hit_list[hi]];
             const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
             const uint8_t *ebase = gc->ddr_ptr;
-            if (ctx->host_exp_fn) {
+            if (!ebase && ctx->host_exp_fn) {
                 if (ctx->host_exp_cap < edc->total_bytes) {
                     size_t ncap = edc->total_bytes;
                     if (ncap < 2304u * 1024u) ncap = 2304u * 1024u;
@@ -6699,7 +7205,7 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             const moe_group_t *gc = &groups[hit_list[hi]];
             const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
             const uint8_t *ebase = gc->ddr_ptr;
-            if (ctx->host_exp_fn) {
+            if (!ebase && ctx->host_exp_fn) {
                 if (ctx->host_exp_cap < edc->total_bytes) {
                     size_t ncap = edc->total_bytes;
                     if (ncap < 2304u * 1024u) ncap = 2304u * 1024u;

@@ -7805,6 +7805,13 @@ struct q4_engine {
     int32_t             wave_last_ple_prev2[2];
     q4_moe_lookahead_t *moe_lookahead;
     q4_ace_ctx_t       *ace_ctx;
+    /* v4.1 GAP-6: Live CECAR + PD-LRU + ACE Eq. 4 DSP/Host sync & telemetry */
+    _Atomic bool        moe_policy_dsp_synced;
+    _Atomic bool        moe_policy_dsp_unsupported;
+    _Atomic uint64_t    moe_policy_dsp_rpc_calls;
+    _Atomic bool        ace_skip_enabled;
+    _Atomic uint32_t    ace_token_flags;
+    q4_cecar_cfg_t      cecar_cfg;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
     bool                     hist_has_visual;
@@ -8780,7 +8787,8 @@ static int init_host_ref_session(q4_engine_t *eng) {
                      Q4_DSP_CAP_HC_FFN_PREFETCH |
                      Q4_DSP_CAP_DFLY2 |
                      Q4_DSP_CAP_SPEC_WAVE_MFD |
-                     Q4_DSP_CAP_DF2_FRSPEC;
+                     Q4_DSP_CAP_DF2_FRSPEC |
+                     Q4_DSP_CAP_MOE_CECAR_ACE;
     if (q4_engine_two_pass_dense_pre != NULL && q4_engine_two_pass_dense_post != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_TWO_PASS_DENSE;
     }
@@ -10511,7 +10519,7 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     }
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s spec_wave=%s df2_frspec=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s spec_wave=%s df2_frspec=%s moe_cecar_ace=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
@@ -10525,7 +10533,8 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
                 (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_WAVE_MFD)     ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC)        ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC)        ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_MOE_CECAR_ACE)     ? "yes" : "no");
     }
     if (eng->cfg.verbose && eng->cfg.prefetch_d05 != Q4_D05_OFF) {
         fprintf(stderr,
@@ -12832,9 +12841,11 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     q4_ecache_bind_lookahead(eng->ecache, eng->moe_lookahead);
                 }
             }
-            if (eng->ecache) {
+            if (eng->ecache && !q4_ecache_can_fit_all(eng->ecache) &&
+                !q4_ecache_is_all_pinned(eng->ecache)) {
                 q4_cecar_cfg_t cecar_cfg;
                 if (q4_cecar_cfg_from_env(&cecar_cfg)) {
+                    eng->cecar_cfg = cecar_cfg;
                     q4_ecache_set_cecar_cfg(eng->ecache, &cecar_cfg);
                     if (local.verbose) {
                         fprintf(stderr,
@@ -13183,8 +13194,12 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         }
     }
 
-    /* v4.1: Optional fail-closed Q4AC 20 KiB ACE GSP loader via Q4_ACE_GSP_PATH (+0 B when unset!) */
+    /* v4.1 GAP-6: Optional fail-closed Q4AC 20 KiB ACE GSP loader via Q4_ACE_GSP_PATH
+     * plus live CECAR + PD-LRU + ACE Eq. 4 DSP/host policy sync (+0 B when OFF or 16 GB resident!) */
     {
+        const bool full_res = (eng->ecache &&
+                               (q4_ecache_can_fit_all(eng->ecache) ||
+                                q4_ecache_is_all_pinned(eng->ecache)));
         const char *ace_path = getenv("Q4_ACE_GSP_PATH");
         if (ace_path && ace_path[0]) {
             const char *ace_sha = getenv("Q4_ACE_GSP_SHA256");
@@ -13201,6 +13216,36 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                         (unsigned)eng->ace_ctx->cfg.protected_top_r,
                         eng->ace_ctx->cfg.use_eq4_var_preserve ? "yes" : "no");
             }
+        }
+        const int ace_env = q4_ace_skip_env_mode();
+        if (!full_res) {
+            if (ace_env == 1) {
+                if (!eng->ace_ctx) {
+                    q4_ace_ctx_t *uctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
+                    if (uctx) {
+                        q4_ace_cfg_t preset;
+                        q4_ace_cfg_real_qwen4_preset(&preset, false);
+                        if (q4_ace_ctx_init_uniform(uctx, &preset) == Q4_ACE_OK) {
+                            eng->ace_ctx = uctx;
+                            if (eng->ecache) (void)q4_ecache_bind_ace_gsp(eng->ecache, uctx);
+                        } else {
+                            free(uctx);
+                        }
+                    }
+                }
+                atomic_store_explicit(&eng->ace_skip_enabled, true, memory_order_release);
+            } else if (ace_env == 0) {
+                atomic_store_explicit(&eng->ace_skip_enabled, false, memory_order_release);
+            }
+            if (eng->cecar_cfg.mode != Q4_CECAR_OFF ||
+                atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) {
+                (void)q4_engine_sync_moe_policy_dsp(eng);
+            }
+        } else {
+            /* 16 GB full-resident invariant: strict 0 overhead / 0-ULP bypass */
+            q4_cecar_cfg_default(&eng->cecar_cfg);
+            if (eng->ecache) q4_ecache_set_cecar_cfg(eng->ecache, &eng->cecar_cfg);
+            atomic_store_explicit(&eng->ace_skip_enabled, false, memory_order_release);
         }
     }
 
@@ -13286,6 +13331,10 @@ void q4_engine_print_model_info(const q4_engine_t *eng, void *file_stream) {
         char v41_line[384];
         if (q4_engine_format_v41_kv_diagnostics_line(eng, v41_line, sizeof(v41_line)) > 0) {
             fprintf(f, "  v41_kv        : %s\n", v41_line);
+        }
+        char v41_moe_line[384];
+        if (q4_engine_format_v41_moe_diagnostics_line(eng, v41_moe_line, sizeof(v41_moe_line)) > 0) {
+            fprintf(f, "  v41_moe       : %s\n", v41_moe_line);
         }
     }
     if (eng->cfg.prefill_mode == Q4_PREFILL_TWO_PASS) {
@@ -25715,11 +25764,14 @@ int q4_engine_attach_ace_gsp(q4_engine_t *eng,
     if (!eng || !path || !path[0]) return -1;
     q4_ace_ctx_t *ctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
     if (!ctx) return -1;
+    const bool full_res = (eng->ecache &&
+                           (q4_ecache_can_fit_all(eng->ecache) ||
+                            q4_ecache_is_all_pinned(eng->ecache)));
     q4_ace_cfg_t preset;
     const q4_ace_cfg_t *use_cfg = cfg_override;
     if (!use_cfg) {
         q4_ace_cfg_real_qwen4_preset(&preset, false);
-        if (eng->ecache && (q4_ecache_can_fit_all(eng->ecache) || q4_ecache_is_all_pinned(eng->ecache))) {
+        if (full_res) {
             preset.ram_resident_mode = true;
         }
         use_cfg = &preset;
@@ -25731,11 +25783,472 @@ int q4_engine_attach_ace_gsp(q4_engine_t *eng,
     }
     free(eng->ace_ctx);
     eng->ace_ctx = ctx;
+
+    /* Wire live GSP priors into expert_cache eviction/prefetch & auto-enable PD-LRU
+     * on 8 GB UFS spill mode unless explicitly disabled via Q4_CECAR_MODE=0 / Q4_ACE_SKIP=0! */
+    if (eng->ecache) {
+        (void)q4_ecache_bind_ace_gsp(eng->ecache, ctx);
+    }
+    if (!full_res) {
+        if (!q4_cecar_env_explicitly_disabled() && eng->cecar_cfg.mode == Q4_CECAR_OFF) {
+            q4_cecar_cfg_pdlru(&eng->cecar_cfg, Q4_CECAR_PDLRU_KAPPA25);
+            if (eng->ecache) {
+                q4_ecache_set_cecar_cfg(eng->ecache, &eng->cecar_cfg);
+            }
+        }
+        const int ace_env = q4_ace_skip_env_mode();
+        const bool want_ace = (ace_env != 0) && !ctx->cfg.ram_resident_mode;
+        atomic_store_explicit(&eng->ace_skip_enabled, want_ace, memory_order_release);
+        (void)q4_engine_sync_moe_policy_dsp(eng);
+    } else {
+        atomic_store_explicit(&eng->ace_skip_enabled, false, memory_order_release);
+    }
     return 0;
 }
 
 q4_ace_ctx_t *q4_engine_ace_ctx(q4_engine_t *eng) {
     return eng ? eng->ace_ctx : NULL;
+}
+
+bool q4_engine_supports_moe_policy(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_MOE_CECAR_ACE) != 0u);
+}
+
+int q4_moe_policy_build_dsp_cmd(uint32_t action,
+                                uint64_t aux_va,
+                                q4_cmd_t *out_cmd) {
+    if (!out_cmd || action > Q4_MOE_POLICY_ACT_RESET) return -1;
+    if (action == Q4_MOE_POLICY_ACT_CONFIGURE && aux_va == 0ULL) return -1;
+    memset(out_cmd, 0, sizeof(*out_cmd));
+    out_cmd->opcode    = Q4_OP_SET_MOE_POLICY;
+    out_cmd->arg[0]    = (uint64_t)action;
+    out_cmd->aux_vaddr = aux_va;
+    return 0;
+}
+
+static bool eng_moe_is_full_resident(const q4_engine_t *eng) {
+    if (!eng || !eng->ecache) return false;
+    return (q4_ecache_can_fit_all(eng->ecache) || q4_ecache_is_all_pinned(eng->ecache));
+}
+
+static void eng_moe_fill_policy_desc(const q4_engine_t *eng,
+                                     q4_moe_policy_desc_t *desc,
+                                     uint64_t q4ac_va,
+                                     uint32_t q4ac_bytes) {
+    memset(desc, 0, sizeof(*desc));
+    desc->magic   = Q4_MOE_POLICY_MAGIC;
+    desc->version = Q4_MOE_POLICY_VERSION;
+
+    const bool full_res = eng_moe_is_full_resident(eng);
+    q4_cecar_cfg_t ccfg = eng->cecar_cfg;
+    if (eng->ecache) {
+        q4_cecar_cfg_t ec_cfg;
+        q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
+        if (ec_cfg.mode != Q4_CECAR_OFF || ccfg.mode == Q4_CECAR_OFF) {
+            ccfg = ec_cfg;
+        }
+    }
+    if (full_res) {
+        desc->flags |= Q4_MOE_POLICY_FLAG_RAM_RESIDENT;
+        ccfg.mode    = Q4_CECAR_OFF;
+    }
+
+    desc->cecar_mode   = (uint32_t)ccfg.mode;
+    desc->cecar_beta   = ccfg.beta;
+    desc->cecar_kappa  = ccfg.kappa;
+    desc->cecar_eta    = ccfg.eta;
+    desc->cecar_ell0   = ccfg.ell0;
+    desc->cecar_pi_max = ccfg.pi_max;
+
+    q4_ace_cfg_t acfg;
+    if (eng->ace_ctx && eng->ace_ctx->initialized) {
+        acfg = eng->ace_ctx->cfg;
+    } else {
+        q4_ace_cfg_real_qwen4_preset(&acfg, false);
+    }
+    const bool ace_on = (!full_res) &&
+                        atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire) &&
+                        !acfg.ram_resident_mode;
+    if (ace_on) {
+        desc->flags |= Q4_MOE_POLICY_FLAG_ACE_ENABLE;
+    }
+    if (acfg.use_eq4_var_preserve) {
+        desc->flags |= Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR;
+    }
+    if (acfg.arabic_hard_disable) {
+        desc->flags |= Q4_MOE_POLICY_FLAG_ACE_AR_HARD;
+    }
+    desc->ace_protected_top_r  = (acfg.protected_top_r < Q4_ACE_PROTECTED_TOP_R)
+                               ? Q4_ACE_PROTECTED_TOP_R : acfg.protected_top_r;
+    desc->ace_max_skips        = (acfg.max_skips_per_layer > Q4_ACE_MAX_ALLOWED_SKIPS)
+                               ? Q4_ACE_MAX_ALLOWED_SKIPS : acfg.max_skips_per_layer;
+    desc->ace_token_flags      = atomic_load_explicit(&eng->ace_token_flags, memory_order_acquire);
+    desc->ace_default_thresh   = acfg.default_score_thresh;
+    desc->ace_entropy_guard    = acfg.entropy_guard_thresh;
+    desc->ace_entropy_tight    = acfg.entropy_tighten_nats;
+    desc->ace_top4_mass_min    = acfg.top4_mass_guard_min;
+    desc->ace_min_kept_mass    = acfg.min_kept_mass_ratio;
+    desc->ace_arabic_ent_scale = acfg.arabic_entropy_scale;
+    if (q4ac_va != 0ULL && q4ac_bytes == Q4_ACE_FILE_BYTES) {
+        desc->flags          |= Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC;
+        desc->ace_q4ac_vaddr  = q4ac_va;
+        desc->ace_q4ac_bytes  = q4ac_bytes;
+    }
+}
+
+int q4_engine_sync_moe_policy_dsp(q4_engine_t *eng) {
+    if (!eng) return -1;
+    const bool full_res = eng_moe_is_full_resident(eng);
+    q4_cecar_cfg_t ccfg = eng->cecar_cfg;
+    if (eng->ecache) {
+        q4_cecar_cfg_t ec_cfg;
+        q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
+        if (ec_cfg.mode != Q4_CECAR_OFF || ccfg.mode == Q4_CECAR_OFF) {
+            ccfg = ec_cfg;
+        }
+    }
+    const bool ace_on = (!full_res) &&
+                        atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire);
+    const bool want_active = (!full_res) && ((ccfg.mode != Q4_CECAR_OFF) || ace_on);
+
+    /* Live Hexagon DSP path: capability-gated on Q4_DSP_CAP_MOE_CECAR_ACE (1<<31) */
+    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
+        if (!q4_engine_supports_moe_policy(eng) ||
+            atomic_load_explicit(&eng->moe_policy_dsp_unsupported, memory_order_acquire)) {
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            atomic_store_explicit(&eng->moe_policy_dsp_unsupported, true, memory_order_release);
+            return 0;
+        }
+        q4_cmd_t cmd;
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        if (!want_active) {
+            if (!atomic_load_explicit(&eng->moe_policy_dsp_synced, memory_order_acquire)) {
+                return 0;
+            }
+            if (q4_moe_policy_build_dsp_cmd(Q4_MOE_POLICY_ACT_DISABLE, 0ULL, &cmd) != 0) return -1;
+            int prc = eng_ring_submit(eng, &cmd, &cpl, 10000u);
+            atomic_fetch_add_explicit(&eng->moe_policy_dsp_rpc_calls, 1ULL, memory_order_relaxed);
+            if (prc == Q4_ERR_BAD_OPCODE || cpl.status == Q4_ERR_BAD_OPCODE) {
+                atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+                atomic_store_explicit(&eng->moe_policy_dsp_unsupported, true, memory_order_release);
+                return 0;
+            }
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            return (prc == Q4_OK) ? 0 : -1;
+        }
+        /* Stage 128 B descriptor @ dump_off + 0 and optional 20,736 B Q4AC @ dump_off + 128 */
+        const size_t q4ac_off = 128u;
+        uint64_t q4ac_va = 0ULL;
+        uint32_t q4ac_b  = 0u;
+        if (eng->ace_ctx && eng->ace_ctx->initialized) {
+            if (q4_ace_ctx_serialize_buf(eng->ace_ctx,
+                                         eng->io_scratch_host + eng->io_lo.dump_off + q4ac_off,
+                                         Q4_ACE_FILE_BYTES) == Q4_ACE_OK) {
+                q4ac_va = eng->io_scratch_dsp + eng->io_lo.dump_off + q4ac_off;
+                q4ac_b  = Q4_ACE_FILE_BYTES;
+            }
+        }
+        q4_moe_policy_desc_t desc;
+        eng_moe_fill_policy_desc(eng, &desc, q4ac_va, q4ac_b);
+        memcpy(eng->io_scratch_host + eng->io_lo.dump_off, &desc, sizeof(desc));
+        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        q4_arm64_dsb_osh();
+
+        const uint64_t desc_va = eng->io_scratch_dsp + eng->io_lo.dump_off;
+        if (q4_moe_policy_build_dsp_cmd(Q4_MOE_POLICY_ACT_CONFIGURE, desc_va, &cmd) != 0) return -1;
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 10000u);
+        atomic_fetch_add_explicit(&eng->moe_policy_dsp_rpc_calls, 1ULL, memory_order_relaxed);
+        if (prc == Q4_ERR_BAD_OPCODE || cpl.status == Q4_ERR_BAD_OPCODE) {
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            atomic_store_explicit(&eng->moe_policy_dsp_unsupported, true, memory_order_release);
+            return 0;
+        }
+        if (prc != Q4_OK) {
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            log_dsp_cmd_fail(eng, "Q4_OP_SET_MOE_POLICY", &cmd, prc, &cpl);
+            return -1;
+        }
+        atomic_store_explicit(&eng->moe_policy_dsp_synced, true, memory_order_release);
+        return 0;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (!q4_engine_supports_moe_policy(eng)) {
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            atomic_store_explicit(&eng->moe_policy_dsp_unsupported, true, memory_order_release);
+            return 0;
+        }
+        if (!want_active) {
+            q4_engine_disable_moe_policy(hctx);
+            atomic_fetch_add_explicit(&eng->moe_policy_dsp_rpc_calls, 1ULL, memory_order_relaxed);
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            return 0;
+        }
+        uint8_t *q4ac_buf = NULL;
+        size_t   q4ac_len = 0u;
+        if (eng->ace_ctx && eng->ace_ctx->initialized) {
+            q4ac_buf = (uint8_t *)malloc(Q4_ACE_FILE_BYTES);
+            if (!q4ac_buf) return -1;
+            if (q4_ace_ctx_serialize_buf(eng->ace_ctx, q4ac_buf, Q4_ACE_FILE_BYTES) == Q4_ACE_OK) {
+                q4ac_len = Q4_ACE_FILE_BYTES;
+            } else {
+                free(q4ac_buf);
+                q4ac_buf = NULL;
+            }
+        }
+        q4_moe_policy_desc_t desc;
+        eng_moe_fill_policy_desc(eng, &desc,
+                                 q4ac_buf ? (uint64_t)(uintptr_t)q4ac_buf : 0ULL,
+                                 (uint32_t)q4ac_len);
+        int st = q4_engine_set_moe_policy(hctx, &desc, q4ac_buf, q4ac_len);
+        free(q4ac_buf);
+        atomic_fetch_add_explicit(&eng->moe_policy_dsp_rpc_calls, 1ULL, memory_order_relaxed);
+        if (st != Q4_OK) {
+            atomic_store_explicit(&eng->moe_policy_dsp_synced, false, memory_order_release);
+            return -1;
+        }
+        atomic_store_explicit(&eng->moe_policy_dsp_synced, true, memory_order_release);
+        return 0;
+    }
+#endif
+
+    /* CPU-ref fallback: mark synced when policy active & capability mock present */
+    atomic_store_explicit(&eng->moe_policy_dsp_synced,
+                          want_active && q4_engine_supports_moe_policy(eng),
+                          memory_order_release);
+    return 0;
+}
+
+int q4_engine_set_cecar_cfg(q4_engine_t *eng, const q4_cecar_cfg_t *cfg) {
+    if (!eng) return -1;
+    q4_cecar_cfg_t next;
+    if (cfg) {
+        next = *cfg;
+    } else {
+        q4_cecar_cfg_default(&next);
+    }
+    if (eng_moe_is_full_resident(eng)) {
+        q4_cecar_cfg_default(&next);
+    }
+    eng->cecar_cfg = next;
+    if (eng->ecache) {
+        q4_ecache_set_cecar_cfg(eng->ecache, &next);
+    }
+    return q4_engine_sync_moe_policy_dsp(eng);
+}
+
+int q4_engine_set_ace_skip(q4_engine_t *eng, bool enable) {
+    if (!eng) return -1;
+    const bool full_res = eng_moe_is_full_resident(eng);
+    const bool eff_en   = enable && !full_res;
+    if (eff_en && !eng->ace_ctx) {
+        q4_ace_ctx_t *uctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
+        if (!uctx) return -1;
+        q4_ace_cfg_t preset;
+        q4_ace_cfg_real_qwen4_preset(&preset, false);
+        if (q4_ace_ctx_init_uniform(uctx, &preset) != Q4_ACE_OK) {
+            free(uctx);
+            return -1;
+        }
+        eng->ace_ctx = uctx;
+        if (eng->ecache) (void)q4_ecache_bind_ace_gsp(eng->ecache, uctx);
+    }
+    atomic_store_explicit(&eng->ace_skip_enabled, eff_en, memory_order_release);
+    return q4_engine_sync_moe_policy_dsp(eng);
+}
+
+void q4_engine_set_ace_token_flags(q4_engine_t *eng, uint32_t token_flags) {
+    if (!eng) return;
+    const uint32_t prev = atomic_exchange_explicit(&eng->ace_token_flags, token_flags,
+                                                   memory_order_acq_rel);
+    if (prev != token_flags &&
+        atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) {
+        (void)q4_engine_sync_moe_policy_dsp(eng);
+    }
+}
+
+void q4_engine_get_moe_policy_telemetry(const q4_engine_t *eng,
+                                        q4_engine_moe_policy_telemetry_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!eng) return;
+
+    const bool full_res = eng_moe_is_full_resident(eng);
+    out->ram_resident_bypass = full_res;
+    out->ace_gsp_loaded      = (eng->ace_ctx != NULL && eng->ace_ctx->initialized);
+    out->ace_skip_enabled    = (!full_res) &&
+                               atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire);
+    out->dsp_synced          = atomic_load_explicit(&eng->moe_policy_dsp_synced, memory_order_acquire);
+    out->dsp_rpc_calls       = atomic_load_explicit(&eng->moe_policy_dsp_rpc_calls, memory_order_relaxed);
+    out->cecar_mode          = full_res ? (uint32_t)Q4_CECAR_OFF : (uint32_t)eng->cecar_cfg.mode;
+
+    uint64_t host_cecar_hits = 0ULL;
+    uint64_t dsp_cecar_hits  = 0ULL;
+    uint64_t dsp_rerouted    = 0ULL;
+    uint64_t dsp_ace_skip    = 0ULL;
+    uint64_t dsp_ace_bytes   = 0ULL;
+
+    if (eng->ecache) {
+        q4_ecache_v41_policy_stats_t vps;
+        q4_ecache_get_v41_policy_stats(eng->ecache, &vps);
+        q4_cecar_cfg_t ec_cfg;
+        q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
+        if (!full_res && ec_cfg.mode != Q4_CECAR_OFF) {
+            out->cecar_mode = (uint32_t)ec_cfg.mode;
+        }
+        host_cecar_hits = (vps.cecar_hits >= vps.dsp_cecar_hits)
+                        ? (vps.cecar_hits - vps.dsp_cecar_hits) : 0ULL;
+        host_cecar_hits += vps.cecar.misses_avoided;
+        out->cecar_evictions_saved     = vps.cecar_evictions_saved;
+        out->pdlru_promotions          = vps.pdlru_promotions;
+        out->cecar_evals              += vps.cecar.total_evals;
+        out->cecar_rerouted_slots     += vps.cecar.rerouted_slots;
+        out->cecar_misses_unbiased    += vps.cecar.misses_unbiased;
+        out->cecar_misses_selected    += vps.cecar.misses_selected;
+        out->pdlru_pi_mean             = (double)vps.cecar.pi_mean;
+        out->pdlru_pi_max              = (double)vps.cecar.pi_max_seen;
+        out->flashmoe_evict_evals      = vps.flashmoe_evict_evals;
+        out->flashmoe_ghost_hits       = vps.flashmoe_ghost_hits;
+        out->adapmoe_floor_protections = vps.adapmoe_floor_protections;
+        dsp_cecar_hits                 = vps.dsp_cecar_hits;
+        dsp_rerouted                   = vps.dsp_cecar_rerouted;
+        dsp_ace_skip                   = vps.dsp_ace_experts_skipped;
+        dsp_ace_bytes                  = vps.dsp_ace_ufs_bytes_saved;
+    }
+
+    if (eng->ace_ctx && eng->ace_ctx->initialized) {
+        q4_ace_stats_t ast;
+        q4_ace_get_stats(eng->ace_ctx, &ast);
+        out->ace_evals           += ast.total_evals;
+        out->ace_experts_skipped += ast.cold_skipped;
+        out->ace_ufs_bytes_saved += ast.ufs_bytes_saved;
+        out->ace_guard_overrides += ast.entropy_guard_overrides +
+                                    ast.top4_mass_guard_overrides +
+                                    ast.arabic_guard_overrides;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        const q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        q4_moe_policy_stats_t mpst;
+        q4_engine_get_moe_policy_stats(hctx, &mpst);
+        if (mpst.cecar_hits > dsp_cecar_hits)          dsp_cecar_hits = mpst.cecar_hits;
+        if (mpst.cecar_rerouted_slots > dsp_rerouted)  dsp_rerouted   = mpst.cecar_rerouted_slots;
+        if (mpst.ace_experts_skipped > dsp_ace_skip)   dsp_ace_skip   = mpst.ace_experts_skipped;
+        if (mpst.ace_ufs_bytes_saved > dsp_ace_bytes)  dsp_ace_bytes  = mpst.ace_ufs_bytes_saved;
+        out->cecar_evals           += mpst.cecar_evals;
+        out->cecar_misses_unbiased += mpst.cecar_misses_unbiased;
+        out->cecar_misses_selected += mpst.cecar_misses_selected;
+        out->ace_evals             += mpst.ace_evals;
+        out->ace_guard_overrides   += mpst.ace_guard_overrides;
+        if (mpst.pdlru_pi_mean > out->pdlru_pi_mean)   out->pdlru_pi_mean = (double)mpst.pdlru_pi_mean;
+        if (mpst.pdlru_pi_max  > out->pdlru_pi_max)    out->pdlru_pi_max  = (double)mpst.pdlru_pi_max;
+    }
+#endif
+
+    out->cecar_hits           = host_cecar_hits + dsp_cecar_hits;
+    out->cecar_rerouted_slots += dsp_rerouted;
+    out->ace_experts_skipped  += dsp_ace_skip;
+    out->ace_ufs_bytes_saved  += dsp_ace_bytes;
+    out->cecar_active          = (!full_res) && (out->cecar_mode != (uint32_t)Q4_CECAR_OFF);
+}
+
+static const char *eng_cecar_mode_str(uint32_t mode) {
+    switch (mode) {
+        case Q4_MOE_POLICY_CECAR_FIXED:  return "fixed";
+        case Q4_MOE_POLICY_CECAR_PD_LRU: return "pdlru";
+        default:                         return "off";
+    }
+}
+
+int q4_engine_format_v41_moe_diagnostics_json(const q4_engine_t *eng,
+                                              char *out,
+                                              size_t cap) {
+    if (!out || cap == 0u) return -1;
+    q4_engine_moe_policy_telemetry_t t;
+    q4_engine_get_moe_policy_telemetry(eng, &t);
+    int n = snprintf(
+        out, cap,
+        "{"
+        "\"cecar_mode\":\"%s\","
+        "\"cecar_active\":%s,"
+        "\"ace_skip_enabled\":%s,"
+        "\"ace_gsp_loaded\":%s,"
+        "\"dsp_synced\":%s,"
+        "\"ram_resident_bypass\":%s,"
+        "\"cecar_hits\":%llu,"
+        "\"cecar_evictions_saved\":%llu,"
+        "\"pdlru_promotions\":%llu,"
+        "\"ace_experts_skipped\":%llu,"
+        "\"ace_ufs_bytes_saved\":%llu,"
+        "\"cecar_evals\":%llu,"
+        "\"cecar_rerouted_slots\":%llu,"
+        "\"cecar_misses_unbiased\":%llu,"
+        "\"cecar_misses_selected\":%llu,"
+        "\"ace_evals\":%llu,"
+        "\"ace_guard_overrides\":%llu,"
+        "\"pdlru_pi_mean\":%.6f,"
+        "\"pdlru_pi_max\":%.6f,"
+        "\"flashmoe_evict_evals\":%llu,"
+        "\"flashmoe_ghost_hits\":%llu,"
+        "\"adapmoe_floor_protections\":%llu,"
+        "\"dsp_rpc_calls\":%llu"
+        "}",
+        eng_cecar_mode_str(t.cecar_mode),
+        t.cecar_active ? "true" : "false",
+        t.ace_skip_enabled ? "true" : "false",
+        t.ace_gsp_loaded ? "true" : "false",
+        t.dsp_synced ? "true" : "false",
+        t.ram_resident_bypass ? "true" : "false",
+        (unsigned long long)t.cecar_hits,
+        (unsigned long long)t.cecar_evictions_saved,
+        (unsigned long long)t.pdlru_promotions,
+        (unsigned long long)t.ace_experts_skipped,
+        (unsigned long long)t.ace_ufs_bytes_saved,
+        (unsigned long long)t.cecar_evals,
+        (unsigned long long)t.cecar_rerouted_slots,
+        (unsigned long long)t.cecar_misses_unbiased,
+        (unsigned long long)t.cecar_misses_selected,
+        (unsigned long long)t.ace_evals,
+        (unsigned long long)t.ace_guard_overrides,
+        t.pdlru_pi_mean,
+        t.pdlru_pi_max,
+        (unsigned long long)t.flashmoe_evict_evals,
+        (unsigned long long)t.flashmoe_ghost_hits,
+        (unsigned long long)t.adapmoe_floor_protections,
+        (unsigned long long)t.dsp_rpc_calls);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+int q4_engine_format_v41_moe_diagnostics_line(const q4_engine_t *eng,
+                                              char *out,
+                                              size_t cap) {
+    if (!out || cap == 0u) return -1;
+    q4_engine_moe_policy_telemetry_t t;
+    q4_engine_get_moe_policy_telemetry(eng, &t);
+    int n = snprintf(
+        out, cap,
+        "cecar=%s(%s) ace_eq4=%s(gsp=%s) dsp_sync=%s bypass_16gb=%s "
+        "hits=%llu evict_saved=%llu pdlru_prom=%llu ace_skip=%llu(%.2fMiB) pi=%.3f",
+        eng_cecar_mode_str(t.cecar_mode),
+        t.cecar_active ? "live" : "off",
+        t.ace_skip_enabled ? "on" : "off",
+        t.ace_gsp_loaded ? "q4ac" : "none",
+        t.dsp_synced ? "yes" : "no",
+        t.ram_resident_bypass ? "yes" : "no",
+        (unsigned long long)t.cecar_hits,
+        (unsigned long long)t.cecar_evictions_saved,
+        (unsigned long long)t.pdlru_promotions,
+        (unsigned long long)t.ace_experts_skipped,
+        (double)t.ace_ufs_bytes_saved / (1024.0 * 1024.0),
+        t.pdlru_pi_mean);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
 }
 
 uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng) {
@@ -25854,7 +26367,8 @@ int q4_engine_href_attach_external_ctx(q4_engine_t *eng,
                         Q4_DSP_CAP_TREE_VERIFY_K8 |
                         Q4_DSP_CAP_ASTRA_TREE_K8 |
                         Q4_DSP_CAP_HC_FFN_PREFETCH |
-                        Q4_DSP_CAP_DFLY2;
+                        Q4_DSP_CAP_DFLY2 |
+                        Q4_DSP_CAP_MOE_CECAR_ACE;
     if (q4_engine_spec_commit_and_draft != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
     }
