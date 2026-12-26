@@ -1422,11 +1422,37 @@ static bool cecar_parse_float_str(const char *s, float *out) {
     return true;
 }
 
+bool q4_cecar_env_explicitly_disabled(void) {
+    const char *m = getenv("Q4_CECAR_MODE");
+    if (!m || !m[0]) return false;
+    return (strcmp(m, "0") == 0 || strcmp(m, "off") == 0 ||
+            strcmp(m, "OFF") == 0 || strcmp(m, "false") == 0 ||
+            strcmp(m, "FALSE") == 0);
+}
+
+int q4_ace_skip_env_mode(void) {
+    const char *v = getenv("Q4_ACE_SKIP");
+    if (!v || !v[0]) return -1;
+    if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 ||
+        strcmp(v, "OFF") == 0 || strcmp(v, "false") == 0 ||
+        strcmp(v, "FALSE") == 0) {
+        return 0;
+    }
+    if (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 ||
+        strcmp(v, "ON") == 0 || strcmp(v, "true") == 0 ||
+        strcmp(v, "TRUE") == 0 || strcmp(v, "yes") == 0 ||
+        strcmp(v, "YES") == 0) {
+        return 1;
+    }
+    return -1;
+}
+
 bool q4_cecar_cfg_from_env(q4_cecar_cfg_t *cfg) {
     if (!cfg) return false;
     q4_cecar_cfg_default(cfg);
     const char *m = getenv("Q4_CECAR_MODE");
-    if (!m || !m[0] || strcmp(m, "0") == 0 || strcmp(m, "off") == 0 || strcmp(m, "OFF") == 0) {
+    if (!m || !m[0] || strcmp(m, "0") == 0 || strcmp(m, "off") == 0 ||
+        strcmp(m, "OFF") == 0 || strcmp(m, "false") == 0 || strcmp(m, "FALSE") == 0) {
         return false;
     }
     if (strcmp(m, "fixed") == 0 || strcmp(m, "FIXED") == 0 || strcmp(m, "cecar") == 0) {
@@ -1436,7 +1462,10 @@ bool q4_cecar_cfg_from_env(q4_cecar_cfg_t *cfg) {
         q4_cecar_cfg_fixed(cfg, beta);
         return true;
     }
-    if (strcmp(m, "pdlru") == 0 || strcmp(m, "PDLRU") == 0 ||
+    if (strcmp(m, "1") == 0 || strcmp(m, "on") == 0 || strcmp(m, "ON") == 0 ||
+        strcmp(m, "true") == 0 || strcmp(m, "TRUE") == 0 ||
+        strcmp(m, "auto") == 0 || strcmp(m, "AUTO") == 0 ||
+        strcmp(m, "pdlru") == 0 || strcmp(m, "PDLRU") == 0 ||
         strcmp(m, "pdlru25") == 0 || strcmp(m, "pd_lru") == 0) {
         float kappa = Q4_CECAR_PDLRU_KAPPA25;
         float ktmp = 0.0f;

@@ -13,6 +13,7 @@
 
 #include "q4_format.h"
 #include "q4_ipc.h"
+#include "q4_8gb_ace_skip.h"
 #include "q4_agent_pool.h"
 #include "q4_iq_tables.h"
 #include "q4_dma_pace.h"
@@ -1097,6 +1098,45 @@ typedef struct q4_engine_ctx_s {
     } agent_rt;
     /* EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter runtime (0 B heap when unloaded!). */
     q4_dfly2_rt_t           dfly2;
+    /* v4.1 GAP-6: Live On-DSP CECAR + Card-3 Primal-Dual LRU + ACE Eq. 4 MoE policy
+     * (+0 B heap unless Q4AC 20 KiB GSP table is configured; 0-ULP bypass when OFF/pinned!). */
+    struct {
+        uint8_t   cecar_mode;          /* Q4_MOE_POLICY_CECAR_{OFF,FIXED,PD_LRU} */
+        uint8_t   ace_enabled;         /* 1 = cold-miss-only ACE Eq. 4 active */
+        uint8_t   ace_eq4_var;         /* 1 = Eq. 4 L2 variance-preserving rescale */
+        uint8_t   ace_ar_hard;         /* 1 = hard-disable on ARABIC_PROTECT flag */
+        uint8_t   ace_ram_resident;    /* 1 = 16 GB full-resident invariant (0 skips/reroutes) */
+        uint8_t   ace_protected_top_r; /* Hard floor >= 4 */
+        uint8_t   ace_max_skips;       /* 0..4 */
+        uint8_t   ace_gsp_encoding;    /* Q4_ACE_ENC_FP16 (1) or UQ16 (2) */
+        uint8_t   ace_has_layer_thresh;
+        uint32_t  ace_token_flags;
+        float     cecar_beta;
+        float     cecar_kappa;
+        float     cecar_eta;
+        float     cecar_ell0;
+        float     cecar_pi_max;
+        float     ace_default_thresh;
+        float     ace_entropy_guard;
+        float     ace_entropy_tight;
+        float     ace_top4_mass_min;
+        float     ace_min_kept_mass;
+        float     ace_arabic_ent_scale;
+        float     ace_gsp_q16_scale;
+        float     pdlru_pi[Q4_ACE_NUM_LAYERS]; /* Per-layer PD-LRU dual price pi_t (160 B) */
+        uint16_t *ace_gsp_raw;         /* Lazy 20 KiB [40][256] Q4AC GSP table (NULL -> uniform 1.0f) */
+        float    *ace_layer_thresh;    /* Lazy 160 B [40] per-layer thresholds (NULL -> default) */
+        uint64_t  cecar_evals;
+        uint64_t  cecar_hits;
+        uint64_t  cecar_rerouted_slots;
+        uint64_t  cecar_misses_unbiased;
+        uint64_t  cecar_misses_selected;
+        uint64_t  ace_evals;
+        uint64_t  ace_experts_skipped;
+        uint64_t  ace_ufs_bytes_saved;
+        uint64_t  ace_guard_overrides;
+        float     pdlru_pi_max_seen;
+    } moe_policy;
     int                     ready;
 } q4_engine_ctx_t;
 
@@ -1209,6 +1249,16 @@ void q4_engine_frspec_observe_tokens(q4_engine_ctx_t *ctx, const uint32_t *toks,
 int  q4_engine_set_df2_frspec(q4_engine_ctx_t *ctx, int enabled,
                               uint32_t static_prefix_end, uint32_t tail_hi_start,
                               const uint32_t *extra_prompt_ids, uint32_t n_extra);
+
+/* v4.1 GAP-6: Live On-DSP CECAR + PD-LRU + ACE Eq. 4 MoE routing policy control */
+int  q4_engine_set_moe_policy(q4_engine_ctx_t *ctx,
+                              const q4_moe_policy_desc_t *desc,
+                              const uint8_t *q4ac_blob,
+                              size_t q4ac_len);
+void q4_engine_disable_moe_policy(q4_engine_ctx_t *ctx);
+void q4_engine_reset_moe_policy(q4_engine_ctx_t *ctx);
+void q4_engine_get_moe_policy_stats(const q4_engine_ctx_t *ctx,
+                                    q4_moe_policy_stats_t *out);
 
 static inline int q4_tok_in_df2_mid_band(uint32_t tok) {
     return (tok >= Q4_DF2_VBAND_LO_END && tok < Q4_DF2_VBAND_HI_START);

@@ -1901,7 +1901,7 @@ static void send_http_resp(int fd, int status, const char *status_txt,
 
 static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
                                 const char *backend, bool busy, uint32_t power_mode) {
-    char tmp[2048];
+    char tmp[2560];
     snprintf(tmp, sizeof(tmp),
              "{\"read_tok_s\":%.2f,\"prompt_tokens\":%u,\"prompt_s\":%.4f,"
              "\"write_tok_s\":%.2f,\"zero_miss_tok_s\":%.2f,\"miss_stall_s\":%.4f,"
@@ -1915,6 +1915,9 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              "\"cache_hits\":%llu,\"t1_hits\":%llu,\"t2_hits\":%llu,\"cache_misses\":%llu,"
              "\"cache_slots_used\":%u,\"cache_slots_total\":%u,"
              "\"t2_slots_used\":%u,\"t2_slots_total\":%u,"
+             "\"cecar_hits\":%llu,\"cecar_evictions_saved\":%llu,"
+             "\"pdlru_promotions\":%llu,\"ace_experts_skipped\":%llu,"
+             "\"ace_ufs_bytes_saved\":%llu,"
              "\"engram_ram_mb\":%.2f,\"engram_o_direct\":%s,\"engram_ufs_mb\":%.2f,"
              "\"expert_ufs_mb\":%.2f,\"vm_rss_mb\":%.1f,\"dma_buf_mb\":%.1f,"
              "\"dma_buf_t1_mb\":%.1f,\"dma_buf_t2_mb\":%.1f,\"mem_avail_mb\":%.1f,"
@@ -1946,6 +1949,11 @@ static void format_timings_json(sbuf_t *b, const q4_turn_timings_t *t,
              (unsigned long long)t->cache_misses,
              t->cache_slots_used, t->cache_slots_total,
              t->t2_slots_used, t->t2_slots_total,
+             (unsigned long long)t->cecar_hits,
+             (unsigned long long)t->cecar_evictions_saved,
+             (unsigned long long)t->pdlru_promotions,
+             (unsigned long long)t->ace_experts_skipped,
+             (unsigned long long)t->ace_ufs_bytes_saved,
              t->engram_ram_mb, t->engram_o_direct ? "true" : "false", t->engram_ufs_mb,
              t->expert_ufs_mb, t->vm_rss_mb, t->dma_buf_mb,
              t->dma_buf_t1_mb, t->dma_buf_t2_mb, t->mem_avail_mb,
@@ -5619,6 +5627,15 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                 snprintf(t.loop_mode, sizeof(t.loop_mode), "%s",
                          q4_loop_mode_to_str(q4_engine_get_loop_mode(seng)));
             }
+            {
+                q4_engine_moe_policy_telemetry_t mt;
+                q4_engine_get_moe_policy_telemetry(seng, &mt);
+                t.cecar_hits            = mt.cecar_hits;
+                t.cecar_evictions_saved = mt.cecar_evictions_saved;
+                t.pdlru_promotions      = mt.pdlru_promotions;
+                t.ace_experts_skipped   = mt.ace_experts_skipped;
+                t.ace_ufs_bytes_saved   = mt.ace_ufs_bytes_saved;
+            }
             pmode = q4_engine_get_power_mode(seng);
         } else {
             t.engram_o_direct = true;
@@ -5976,6 +5993,116 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                             : (deferred ? "Accepted" : "OK");
         send_http_resp(fd, http_code, http_st,
                        "application/json", ejson, (en > 0) ? (size_t)en : 0u);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/harmony/diagnostics") == 0) {
+        char moe_json[1536];
+        char kv_json[2048];
+        char backend_buf[64];
+        q4_engine_moe_policy_telemetry_t mt;
+        q4_expert_cache_stats_t ecs;
+        memset(&mt, 0, sizeof(mt));
+        memset(&ecs, 0, sizeof(ecs));
+        bool have_ecs = false;
+        bool busy = false;
+        snprintf(backend_buf, sizeof(backend_buf), "cpu-ref");
+        snprintf(moe_json, sizeof(moe_json), "{}");
+        snprintf(kv_json, sizeof(kv_json), "{\"flashadapter_kv\":{\"active\":false}}");
+
+        pthread_rwlock_rdlock(&srv->eng_rwlock);
+        const bool is_susp = atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng;
+        q4_engine_t *seng = is_susp ? NULL : srv->eng;
+        if (seng) {
+            q4_turn_timings_t t_tmp;
+            memset(&t_tmp, 0, sizeof(t_tmp));
+            q4_engine_get_live_timings(seng, &t_tmp, &busy);
+            const q4_hw_info_t *hw = q4_engine_hw_info(seng);
+            if (hw && hw->backend[0]) {
+                snprintf(backend_buf, sizeof(backend_buf), "%s", hw->backend);
+            }
+            q4_engine_get_moe_policy_telemetry(seng, &mt);
+            (void)q4_engine_format_v41_moe_diagnostics_json(seng, moe_json, sizeof(moe_json));
+            (void)q4_engine_format_v41_kv_diagnostics_json(seng, kv_json, sizeof(kv_json));
+            q4_expert_cache_t *ec = q4_engine_ecache(seng);
+            if (ec) {
+                q4_ecache_get_stats(ec, &ecs);
+                have_ecs = true;
+            }
+        } else {
+            snprintf(backend_buf, sizeof(backend_buf), "suspended");
+        }
+        pthread_rwlock_unlock(&srv->eng_rwlock);
+
+        /* Strip outer {"flashadapter_kv": ...} wrapper so diagnostics JSON stays flat & valid */
+        const char *kv_inner = "{\"active\":false}";
+        size_t kv_inner_len = strlen(kv_inner);
+        static const char kKvPrefix[] = "{\"flashadapter_kv\":";
+        const size_t kKvPrefixLen = sizeof(kKvPrefix) - 1u;
+        const size_t kv_len = strlen(kv_json);
+        if (kv_len > kKvPrefixLen + 1u &&
+            memcmp(kv_json, kKvPrefix, kKvPrefixLen) == 0 &&
+            kv_json[kv_len - 1u] == '}') {
+            kv_inner     = kv_json + kKvPrefixLen;
+            kv_inner_len = kv_len - kKvPrefixLen - 1u;
+        }
+
+        const bool efault = atomic_load_explicit(&srv->engine_fault, memory_order_acquire);
+        char djson[6144];
+        int dn = snprintf(
+            djson, sizeof(djson),
+            "{"
+            "\"status\":\"%s\","
+            "\"backend\":\"%s\","
+            "\"suspended\":%s,"
+            "\"busy\":%s,"
+            "\"cecar_hits\":%llu,"
+            "\"cecar_evictions_saved\":%llu,"
+            "\"pdlru_promotions\":%llu,"
+            "\"ace_experts_skipped\":%llu,"
+            "\"ace_ufs_bytes_saved\":%llu,"
+            "\"moe_policy\":%s,"
+            "\"cache\":{"
+            "\"hit_pct\":%.2f,"
+            "\"t1_hit_pct\":%.2f,"
+            "\"t2_hit_pct\":%.2f,"
+            "\"hits\":%llu,"
+            "\"misses\":%llu,"
+            "\"evictions\":%llu,"
+            "\"slots_used\":%u,"
+            "\"slots_total\":%u,"
+            "\"t2_slots_used\":%u,"
+            "\"t2_slots_total\":%u,"
+            "\"ufs_mb\":%.3f"
+            "},"
+            "\"flashadapter_kv\":%.*s"
+            "}",
+            is_susp ? "suspended" : (efault ? "error" : "ok"),
+            backend_buf,
+            is_susp ? "true" : "false",
+            busy ? "true" : "false",
+            (unsigned long long)mt.cecar_hits,
+            (unsigned long long)mt.cecar_evictions_saved,
+            (unsigned long long)mt.pdlru_promotions,
+            (unsigned long long)mt.ace_experts_skipped,
+            (unsigned long long)mt.ace_ufs_bytes_saved,
+            moe_json,
+            have_ecs ? ecs.hit_rate_pct : 100.0,
+            have_ecs ? ecs.t1_hit_rate_pct : 100.0,
+            have_ecs ? ecs.t2_hit_rate_pct : 0.0,
+            (unsigned long long)(have_ecs ? ecs.total_hits : 0ULL),
+            (unsigned long long)(have_ecs ? ecs.total_misses : 0ULL),
+            (unsigned long long)(have_ecs ? ecs.evictions : 0ULL),
+            have_ecs ? ecs.used_slots : 0u,
+            have_ecs ? ecs.total_slots : 0u,
+            have_ecs ? ecs.t2_used_slots : 0u,
+            have_ecs ? ecs.t2_total_slots : 0u,
+            have_ecs ? ((double)ecs.ufs_bytes_read / (1024.0 * 1024.0)) : 0.0,
+            (int)kv_inner_len, kv_inner);
+        if (dn > 0 && (size_t)dn < sizeof(djson)) {
+            send_http_resp(fd, 200, "OK", "application/json; charset=utf-8", djson, (size_t)dn);
+        } else {
+            const char *fb = "{\"status\":\"error\",\"error\":\"diagnostics_format_overflow\"}";
+            send_http_resp(fd, 500, "Internal Server Error", "application/json; charset=utf-8",
+                           fb, strlen(fb));
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/harmony/v8-status") == 0) {
         char base_v8[4096];
         char v8json[6144];

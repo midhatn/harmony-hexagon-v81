@@ -326,6 +326,13 @@ static void print_timings_line(const q4_turn_timings_t *t, bool color) {
                 (unsigned long long)t->tree_fork_hits,
                 t->tree_mean_forks);
     }
+    if ((t->cecar_hits | t->cecar_evictions_saved | t->pdlru_promotions | t->ace_experts_skipped) > 0ULL) {
+        fprintf(stderr, " | cecar: hits=%llu evict_saved=%llu pdlru_prom=%llu ace_skip=%llu",
+                (unsigned long long)t->cecar_hits,
+                (unsigned long long)t->cecar_evictions_saved,
+                (unsigned long long)t->pdlru_promotions,
+                (unsigned long long)t->ace_experts_skipped);
+    }
     if (t->thermal_c > 0.0) fprintf(stderr, " | %.1fC", t->thermal_c);
     fputs("]", stderr);
     if (color) fputs("\033[0m", stderr);
@@ -427,7 +434,9 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 "\"ufs_mb\":%.2f,\"engram_ram_mb\":%.2f,\"engram_o_direct\":%s,\"thermal_c\":%.1f,"
                 "\"two_pass_super_chunks\":%llu,\"two_pass_dma_buf_mib\":%.2f,\"moe_avg_m_per_expert\":%.2f,"
                 "\"adaptive_k4_cycles\":%llu,\"adaptive_k6_cycles\":%llu,\"adaptive_k8_cycles\":%llu,"
-                "\"ema_p_hat\":%.4f,\"tree_cycles\":%llu,\"tree_fork_hits\":%llu,\"tree_mean_forks\":%.3f}%s\n",
+                "\"ema_p_hat\":%.4f,\"tree_cycles\":%llu,\"tree_fork_hits\":%llu,\"tree_mean_forks\":%.3f,"
+                "\"cecar_hits\":%llu,\"cecar_evictions_saved\":%llu,\"pdlru_promotions\":%llu,"
+                "\"ace_experts_skipped\":%llu,\"ace_ufs_bytes_saved\":%llu}%s\n",
                 tm.prompt_tokens, tm.gen_tokens, tm.prompt_s, tm.gen_s,
                 tm.read_tok_s, tm.write_tok_s, tm.zero_miss_tok_s,
                 tm.spec_mode, tm.spec_al, tm.spec_accept_pct,
@@ -445,6 +454,11 @@ static int run_bench(q4_engine_t *eng, const q4_gen_params_t *base_gp,
                 (unsigned long long)tm.tree_cycles,
                 (unsigned long long)tm.tree_fork_hits,
                 tm.tree_mean_forks,
+                (unsigned long long)tm.cecar_hits,
+                (unsigned long long)tm.cecar_evictions_saved,
+                (unsigned long long)tm.pdlru_promotions,
+                (unsigned long long)tm.ace_experts_skipped,
+                (unsigned long long)tm.ace_ufs_bytes_saved,
                 (i + 1 < np) ? "," : "");
             if (wn > 0) {
                 size_t avail = sizeof(jbuf) - 1u - jpos;

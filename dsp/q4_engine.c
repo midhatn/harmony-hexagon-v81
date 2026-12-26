@@ -2466,6 +2466,8 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx) {
     free(ctx->df_mask_embd_f32);
     free(ctx->df2_frspec.prompt_ids);
     free(ctx->df2_frspec.prompt_seen_bits);
+    free(ctx->moe_policy.ace_gsp_raw);
+    free(ctx->moe_policy.ace_layer_thresh);
     free(ctx->loop_rt.ws_buf);
     if (ctx->loop_rt.owns_snap) {
         free(ctx->loop_rt.snap_s);
@@ -2575,6 +2577,7 @@ int q4_engine_reset_state(q4_engine_ctx_t *ctx) {
     ctx->df2_mid_vocab_seen = 0u;
     ctx->df2_hi32k_seen     = 0u;
     q4_engine_frspec_reset_prompt(ctx);
+    memset(ctx->moe_policy.pdlru_pi, 0, sizeof(ctx->moe_policy.pdlru_pi));
     ctx->hc_pend_write      = 0u;
     ctx->d05_ema            = 4.0f;
     ctx->d05_active         = 1u;
@@ -4074,6 +4077,299 @@ int q4_engine_set_df2_frspec(q4_engine_ctx_t *ctx, int enabled,
         q4_engine_frspec_observe_tokens(ctx, extra_prompt_ids, n_extra);
     }
     return Q4_OK;
+}
+
+/* =========================================================================
+ * v4.1 GAP-6: Live On-DSP CECAR + Card-3 Primal-Dual LRU + ACE Eq. 4 Policy
+ * Fail-closed configuration, CRC32 Q4AC 20 KiB GSP loader, and stats export.
+ * ========================================================================= */
+
+static uint32_t q4_mp_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            uint32_t m = (c & 1u) ? 0xFFFFFFFFu : 0u;
+            c = (c >> 1) ^ (0xEDB88320u & m);
+        }
+    }
+    return ~c;
+}
+
+static inline uint16_t q4_mp_rd_u16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t q4_mp_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline float q4_mp_rd_f32(const uint8_t *p) {
+    uint32_t u = q4_mp_rd_u32(p);
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void q4_engine_disable_moe_policy(q4_engine_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->moe_policy.cecar_mode   = Q4_MOE_POLICY_CECAR_OFF;
+    ctx->moe_policy.ace_enabled  = 0u;
+}
+
+void q4_engine_reset_moe_policy(q4_engine_ctx_t *ctx) {
+    if (!ctx) return;
+    memset(ctx->moe_policy.pdlru_pi, 0, sizeof(ctx->moe_policy.pdlru_pi));
+    ctx->moe_policy.cecar_evals           = 0ULL;
+    ctx->moe_policy.cecar_hits            = 0ULL;
+    ctx->moe_policy.cecar_rerouted_slots  = 0ULL;
+    ctx->moe_policy.cecar_misses_unbiased = 0ULL;
+    ctx->moe_policy.cecar_misses_selected = 0ULL;
+    ctx->moe_policy.ace_evals             = 0ULL;
+    ctx->moe_policy.ace_experts_skipped   = 0ULL;
+    ctx->moe_policy.ace_ufs_bytes_saved   = 0ULL;
+    ctx->moe_policy.ace_guard_overrides   = 0ULL;
+    ctx->moe_policy.pdlru_pi_max_seen     = 0.0f;
+}
+
+int q4_engine_set_moe_policy(q4_engine_ctx_t *ctx,
+                             const q4_moe_policy_desc_t *desc,
+                             const uint8_t *q4ac_blob,
+                             size_t q4ac_len) {
+    if (!ctx || !desc) return Q4_ERR_INVALID_ARG;
+    if (desc->magic != Q4_MOE_POLICY_MAGIC || desc->version != Q4_MOE_POLICY_VERSION) {
+        return Q4_ERR_BAD_MAGIC;
+    }
+    if (desc->cecar_mode > Q4_MOE_POLICY_CECAR_PD_LRU) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        if (desc->reserved[i] != 0u) return Q4_ERR_INVALID_ARG;
+    }
+    if (desc->ace_protected_top_r != 0u &&
+        (desc->ace_protected_top_r < Q4_ACE_PROTECTED_TOP_R ||
+         desc->ace_protected_top_r > Q4_ACE_DEFAULT_TOP_K)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    if (desc->ace_max_skips > Q4_ACE_MAX_ALLOWED_SKIPS) {
+        return Q4_ERR_INVALID_ARG;
+    }
+    const int want_ace  = ((desc->flags & Q4_MOE_POLICY_FLAG_ACE_ENABLE) != 0u) ? 1 : 0;
+    const int has_q4ac  = ((desc->flags & Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC) != 0u) ? 1 : 0;
+    const int ram_res   = ((desc->flags & Q4_MOE_POLICY_FLAG_RAM_RESIDENT) != 0u) ? 1 : 0;
+
+    /* Validate CECAR / PD-LRU parameters fail-closed */
+    float beta   = isfinite(desc->cecar_beta)   ? desc->cecar_beta   : -1.0f;
+    float kappa  = isfinite(desc->cecar_kappa)  ? desc->cecar_kappa  : -1.0f;
+    float eta    = isfinite(desc->cecar_eta)    ? desc->cecar_eta    : -1.0f;
+    float ell0   = isfinite(desc->cecar_ell0)   ? desc->cecar_ell0   : -1.0f;
+    float pi_max = isfinite(desc->cecar_pi_max) ? desc->cecar_pi_max : -1.0f;
+    if (desc->cecar_mode != Q4_MOE_POLICY_CECAR_OFF) {
+        if (beta < 0.0f || beta > 4.0f) return Q4_ERR_INVALID_ARG;
+        if (desc->cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU) {
+            if (kappa < 0.25f || kappa > 8.0f)  return Q4_ERR_INVALID_ARG;
+            if (eta <= 0.0f   || eta > 1.0f)    return Q4_ERR_INVALID_ARG;
+            if (ell0 <= 0.0f  || ell0 > 16.0f)  return Q4_ERR_INVALID_ARG;
+            if (pi_max <= 0.0f || pi_max > 16.0f) return Q4_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Validate ACE Eq. 4 guardrails fail-closed (hard top-4 & max_skips<=4 floor!) */
+    uint32_t prot_r  = desc->ace_protected_top_r ? desc->ace_protected_top_r : Q4_ACE_PROTECTED_TOP_R;
+    uint32_t max_sk  = desc->ace_max_skips;
+    float def_th     = desc->ace_default_thresh;
+    float ent_guard  = desc->ace_entropy_guard;
+    float ent_tight  = desc->ace_entropy_tight;
+    float top4_min   = desc->ace_top4_mass_min;
+    float min_mass   = desc->ace_min_kept_mass;
+    float ar_scale   = (desc->ace_arabic_ent_scale > 0.0f)
+                     ? desc->ace_arabic_ent_scale : Q4_ACE_DEFAULT_ARABIC_ENT_SCALE;
+    if (want_ace) {
+        if (prot_r < Q4_ACE_PROTECTED_TOP_R || prot_r > Q4_ACE_DEFAULT_TOP_K) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (max_sk > Q4_ACE_MAX_ALLOWED_SKIPS) {
+            return Q4_ERR_INVALID_ARG;
+        }
+        if (!isfinite(def_th) || def_th < 0.0f ||
+            !isfinite(ent_guard) || ent_guard <= 0.0f ||
+            !isfinite(ent_tight) || ent_tight < 0.0f ||
+            !isfinite(top4_min) || top4_min < 0.0f || top4_min > 1.0f ||
+            !isfinite(min_mass) || min_mass < 0.5f || min_mass > 1.0f ||
+            !isfinite(ar_scale) || ar_scale <= 0.0f || ar_scale > 1.0f) {
+            return Q4_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Validate optional 20,736 B Q4AC v1 GSP table BEFORE mutating ctx->moe_policy! */
+    uint16_t *new_gsp = NULL;
+    float    *new_lth = NULL;
+    uint8_t   new_enc = (uint8_t)Q4_ACE_ENC_FP16;
+    uint8_t   new_hlt = 0u;
+    float     new_q16 = 1.0f;
+
+    if (has_q4ac) {
+        if (!q4ac_blob || q4ac_len != (size_t)Q4_ACE_FILE_BYTES) {
+            return Q4_ERR_BAD_MAGIC;
+        }
+        const uint32_t magic    = q4_mp_rd_u32(q4ac_blob + 0u);
+        const uint32_t ver      = q4_mp_rd_u32(q4ac_blob + 4u);
+        const uint32_t hbytes   = q4_mp_rd_u32(q4ac_blob + 8u);
+        const uint32_t qflags   = q4_mp_rd_u32(q4ac_blob + 12u);
+        const uint16_t nl       = q4_mp_rd_u16(q4ac_blob + 16u);
+        const uint16_t ne       = q4_mp_rd_u16(q4ac_blob + 18u);
+        const uint16_t enc      = q4_mp_rd_u16(q4ac_blob + 20u);
+        const uint8_t  h_protr  = q4ac_blob[22u];
+        const uint8_t  h_maxsk  = q4ac_blob[23u];
+        const uint32_t h_crc    = q4_mp_rd_u32(q4ac_blob + 24u);
+        const uint32_t p_crc    = q4_mp_rd_u32(q4ac_blob + 28u);
+        const uint32_t p_bytes  = q4_mp_rd_u32(q4ac_blob + 32u);
+        const float    h_dth    = q4_mp_rd_f32(q4ac_blob + 36u);
+        const float    h_q16s   = q4_mp_rd_f32(q4ac_blob + 52u);
+
+        if (magic != Q4_MAGIC_ACE || ver != Q4_ACE_VERSION_V1 ||
+            hbytes != Q4_ACE_HEADER_BYTES ||
+            (qflags & ~Q4_ACE_KNOWN_FLAGS) != 0u ||
+            (qflags & Q4_ACE_FLAG_HAS_CRC32) == 0u ||
+            nl != Q4_ACE_NUM_LAYERS || ne != Q4_ACE_NUM_EXPERTS ||
+            p_bytes != Q4_ACE_GSP_PAYLOAD_BYTES ||
+            h_protr < Q4_ACE_PROTECTED_TOP_R || h_protr > Q4_ACE_DEFAULT_TOP_K ||
+            h_maxsk > Q4_ACE_MAX_ALLOWED_SKIPS ||
+            !isfinite(h_dth) || h_dth < 0.0f ||
+            !isfinite(h_q16s) || h_q16s <= 0.0f) {
+            return Q4_ERR_BAD_MAGIC;
+        }
+        if (enc == Q4_ACE_ENC_FP16) {
+            if ((qflags & Q4_ACE_FLAG_GSP_FP16) == 0u || (qflags & Q4_ACE_FLAG_GSP_UQ16) != 0u) {
+                return Q4_ERR_BAD_MAGIC;
+            }
+        } else if (enc == Q4_ACE_ENC_UQ16) {
+            if ((qflags & Q4_ACE_FLAG_GSP_UQ16) == 0u || (qflags & Q4_ACE_FLAG_GSP_FP16) != 0u) {
+                return Q4_ERR_BAD_MAGIC;
+            }
+        } else {
+            return Q4_ERR_BAD_MAGIC;
+        }
+        for (uint32_t r = 0u; r < 9u; ++r) {
+            if (q4_mp_rd_u32(q4ac_blob + 60u + r * 4u) != 0u) return Q4_ERR_BAD_MAGIC;
+        }
+        uint8_t htmp[Q4_ACE_HEADER_BYTES];
+        memcpy(htmp, q4ac_blob, Q4_ACE_HEADER_BYTES);
+        htmp[24] = 0u; htmp[25] = 0u; htmp[26] = 0u; htmp[27] = 0u;
+        if (q4_mp_crc32_ieee(htmp, Q4_ACE_HEADER_BYTES) != h_crc) {
+            return Q4_ERR_BAD_MAGIC;
+        }
+        const uint8_t *payload = q4ac_blob + Q4_ACE_HEADER_BYTES;
+        if (q4_mp_crc32_ieee(payload, Q4_ACE_GSP_PAYLOAD_BYTES) != p_crc) {
+            return Q4_ERR_BAD_MAGIC;
+        }
+
+        new_gsp = (uint16_t *)malloc(Q4_ACE_GSP_PAYLOAD_BYTES);
+        new_lth = (float *)malloc(Q4_ACE_NUM_LAYERS * sizeof(float));
+        if (!new_gsp || !new_lth) {
+            free(new_gsp);
+            free(new_lth);
+            return Q4_ERR_INTERNAL;
+        }
+        new_hlt = ((qflags & Q4_ACE_FLAG_HAS_LAYER_THRESH) != 0u) ? 1u : 0u;
+        for (uint32_t l = 0u; l < Q4_ACE_NUM_LAYERS; ++l) {
+            float th = q4_mp_rd_f32(q4ac_blob + 96u + l * 4u);
+            if (!isfinite(th) || th < 0.0f) {
+                free(new_gsp);
+                free(new_lth);
+                return Q4_ERR_BAD_MAGIC;
+            }
+            new_lth[l] = new_hlt ? th : h_dth;
+        }
+        for (uint32_t i = 0u; i < Q4_ACE_GSP_ENTRIES; ++i) {
+            uint16_t raw = q4_mp_rd_u16(payload + (size_t)i * 2u);
+            if (enc == Q4_ACE_ENC_FP16 && ((raw & 0x8000u) != 0u || (raw & 0x7C00u) == 0x7C00u)) {
+                free(new_gsp);
+                free(new_lth);
+                return Q4_ERR_BAD_MAGIC;
+            }
+            new_gsp[i] = raw;
+        }
+        new_enc = (uint8_t)enc;
+        new_q16 = h_q16s;
+    }
+
+    /* All checks passed: atomically commit configuration into ctx->moe_policy */
+    if (has_q4ac) {
+        free(ctx->moe_policy.ace_gsp_raw);
+        free(ctx->moe_policy.ace_layer_thresh);
+        ctx->moe_policy.ace_gsp_raw          = new_gsp;
+        ctx->moe_policy.ace_layer_thresh     = new_lth;
+        ctx->moe_policy.ace_gsp_encoding     = new_enc;
+        ctx->moe_policy.ace_has_layer_thresh = new_hlt;
+        ctx->moe_policy.ace_gsp_q16_scale    = new_q16;
+    }
+
+    ctx->moe_policy.cecar_mode           = (uint8_t)desc->cecar_mode;
+    ctx->moe_policy.cecar_beta           = (beta >= 0.0f)   ? beta   : 0.10f;
+    ctx->moe_policy.cecar_kappa          = (kappa >= 0.25f) ? kappa  : 2.5f;
+    ctx->moe_policy.cecar_eta            = (eta > 0.0f)     ? eta    : 0.015f;
+    ctx->moe_policy.cecar_ell0           = (ell0 > 0.0f)    ? ell0   : 0.25f;
+    ctx->moe_policy.cecar_pi_max         = (pi_max > 0.0f)  ? pi_max : 4.0f;
+
+    ctx->moe_policy.ace_enabled          = (uint8_t)(want_ace && !ram_res);
+    ctx->moe_policy.ace_eq4_var          = ((desc->flags & Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR) != 0u) ? 1u : 0u;
+    ctx->moe_policy.ace_ar_hard          = ((desc->flags & Q4_MOE_POLICY_FLAG_ACE_AR_HARD) != 0u) ? 1u : 0u;
+    ctx->moe_policy.ace_ram_resident     = (uint8_t)ram_res;
+    ctx->moe_policy.ace_protected_top_r  = (uint8_t)prot_r;
+    ctx->moe_policy.ace_max_skips        = (uint8_t)max_sk;
+    ctx->moe_policy.ace_token_flags      = desc->ace_token_flags;
+    ctx->moe_policy.ace_default_thresh   = isfinite(def_th) && def_th >= 0.0f
+                                         ? def_th : Q4_ACE_DEFAULT_SCORE_THRESH;
+    ctx->moe_policy.ace_entropy_guard    = isfinite(ent_guard) && ent_guard > 0.0f
+                                         ? ent_guard : Q4_ACE_REAL_QWEN4_ENTROPY_GUARD;
+    ctx->moe_policy.ace_entropy_tight    = isfinite(ent_tight) && ent_tight >= 0.0f
+                                         ? ent_tight : Q4_ACE_REAL_QWEN4_ENTROPY_TIGHT;
+    ctx->moe_policy.ace_top4_mass_min    = isfinite(top4_min) && top4_min >= 0.0f && top4_min <= 1.0f
+                                         ? top4_min : Q4_ACE_REAL_QWEN4_TOP4_MASS_MIN;
+    ctx->moe_policy.ace_min_kept_mass    = isfinite(min_mass) && min_mass >= 0.5f && min_mass <= 1.0f
+                                         ? min_mass : Q4_ACE_DEFAULT_MIN_KEPT_MASS;
+    ctx->moe_policy.ace_arabic_ent_scale = ar_scale;
+    if (ram_res) {
+        ctx->moe_policy.cecar_mode  = Q4_MOE_POLICY_CECAR_OFF;
+        ctx->moe_policy.ace_enabled = 0u;
+    }
+    return Q4_OK;
+}
+
+void q4_engine_get_moe_policy_stats(const q4_engine_ctx_t *ctx,
+                                    q4_moe_policy_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->magic   = Q4_MOE_POLICY_MAGIC;
+    out->version = Q4_MOE_POLICY_VERSION;
+    if (!ctx) return;
+
+    uint32_t fl = 0u;
+    if (ctx->moe_policy.ace_enabled)      fl |= Q4_MOE_POLICY_FLAG_ACE_ENABLE;
+    if (ctx->moe_policy.ace_eq4_var)      fl |= Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR;
+    if (ctx->moe_policy.ace_ar_hard)      fl |= Q4_MOE_POLICY_FLAG_ACE_AR_HARD;
+    if (ctx->moe_policy.ace_gsp_raw)      fl |= Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC;
+    if (ctx->moe_policy.ace_ram_resident) fl |= Q4_MOE_POLICY_FLAG_RAM_RESIDENT;
+
+    out->cecar_mode            = (uint32_t)ctx->moe_policy.cecar_mode;
+    out->flags                 = fl;
+    out->cecar_evals           = ctx->moe_policy.cecar_evals;
+    out->cecar_hits            = ctx->moe_policy.cecar_hits;
+    out->cecar_rerouted_slots  = ctx->moe_policy.cecar_rerouted_slots;
+    out->cecar_misses_unbiased = ctx->moe_policy.cecar_misses_unbiased;
+    out->cecar_misses_selected = ctx->moe_policy.cecar_misses_selected;
+    out->ace_evals             = ctx->moe_policy.ace_evals;
+    out->ace_experts_skipped   = ctx->moe_policy.ace_experts_skipped;
+    out->ace_ufs_bytes_saved   = ctx->moe_policy.ace_ufs_bytes_saved;
+    out->ace_guard_overrides   = ctx->moe_policy.ace_guard_overrides;
+    double sum_pi = 0.0;
+    for (uint32_t l = 0u; l < Q4_ACE_NUM_LAYERS; ++l) {
+        sum_pi += (double)ctx->moe_policy.pdlru_pi[l];
+    }
+    out->pdlru_pi_mean = (float)(sum_pi / (double)Q4_ACE_NUM_LAYERS);
+    out->pdlru_pi_max  = ctx->moe_policy.pdlru_pi_max_seen;
 }
 
 /* v4.1 (P0-C + v4.0.1 live-silicon 2-slot VTCM async uDMA fix):

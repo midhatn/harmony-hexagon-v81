@@ -593,3 +593,39 @@ if [[ "${MODE}" == "sim" && -f "${ROOT_DIR}/tests/test_flashadapter_sim.c" ]]; t
     echo "${FA_OUT}"
     echo "${FA_OUT}" | grep -q "FLASHADAPTER SIM SUMMARY: fails=0"
 fi
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c" ]]; then
+    echo "[sim-gap6-moe] Building & running Hexagon ${SIM_MFLAG} GAP-6 live CECAR + PD-LRU + ACE Eq. 4 suite..."
+    G6_ELF="${BUILD_DIR}/test_v41_gap6_moe_sim_${HEXAGON_ARCH}.elf"
+    G6_OBJS=(
+        "${OBJ_DIR}/q4_iq_tables.o"
+        "${OBJ_DIR}/q4_dequant_ref.o"
+        "${OBJ_DIR}/q4_fitq_ops.o"
+        "${OBJ_DIR}/q4_matmul.o"
+        "${OBJ_DIR}/q4_engine.o"
+        "${OBJ_DIR}/moe_fused.o"
+        "${OBJ_DIR}/deltanet_hmx.o"
+        "${OBJ_DIR}/q4_treewy_gdn.o"
+        "${OBJ_DIR}/q4_spec_wave.o"
+        "${OBJ_DIR}/q4_turboquant_kv.o"
+        "${OBJ_DIR}/qsa_attn.o"
+        "${OBJ_DIR}/spec_draft.o"
+        "${OBJ_DIR}/spec_dfly2.o"
+        "${OBJ_DIR}/vision_vit.o"
+        "${OBJ_DIR}/hvx_dequant_iq.o"
+        "${OBJ_DIR}/hmx_gemm_v81.o"
+        "${OBJ_DIR}/hvx_elem_v81.o"
+        "${OBJ_DIR}/hvx_fitq_v81.o"
+        "${OBJ_DIR}/hvx_fitq2_v81.o"
+        "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
+    )
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "${INC_FLAGS[@]}" \
+        "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c" \
+        "${G6_OBJS[@]}" \
+        -lhexagon -lm -o "${G6_ELF}"
+    G6_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${G6_ELF}" 2>&1)"
+    echo "${G6_OUT}"
+    echo "${G6_OUT}" | grep -q "GAP6 MOE SIM SUMMARY:.*fails=0"
+fi

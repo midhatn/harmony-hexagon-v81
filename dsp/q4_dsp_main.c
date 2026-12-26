@@ -461,6 +461,8 @@ static int q4_session_cmd_needs_active_power(const q4_cmd_t *cmd) {
             return 0;
         case Q4_OP_AUDIO_HYP_CTRL:
             return (cmd->arg[0] == (uint64_t)Q4_AUD_HYP_ACT_ACQUIRE) ? 1 : 0;
+        case Q4_OP_SET_MOE_POLICY:
+            return (cmd->arg[0] == (uint64_t)Q4_MOE_POLICY_ACT_CONFIGURE) ? 1 : 0;
         default:
             return 1;
     }
@@ -2552,6 +2554,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                               Q4_DSP_CAP_TREEWY_GDN |
                               Q4_DSP_CAP_SPEC_WAVE_MFD |
                               Q4_DSP_CAP_DF2_FRSPEC |
+                              Q4_DSP_CAP_MOE_CECAR_ACE |
                               (s->audio_hyp_ready ? Q4_DSP_CAP_AUDIO_HMX_HYP : 0u) |
                               (s->vtcm.is_v85_12mb ? Q4_DSP_CAP_V85_12MB_VTCM : 0u);
             break;
@@ -3610,6 +3613,66 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
         case Q4_OP_AUDIO_HMX_EXEC:
             st = q4_dsp_exec_audio_hmx(s, cmd, cpl, have_hvx_lock);
             break;
+        case Q4_OP_SET_MOE_POLICY: {
+            if (!s->initialized || !s->engine.ready) {
+                st = Q4_ERR_NOT_INIT;
+            } else if (cmd->arg[0] > (uint64_t)Q4_MOE_POLICY_ACT_RESET) {
+                st = Q4_ERR_INVALID_ARG;
+            } else {
+                const uint32_t act = (uint32_t)cmd->arg[0];
+                if (act == Q4_MOE_POLICY_ACT_DISABLE) {
+                    q4_engine_disable_moe_policy(&s->engine);
+                    st = Q4_OK;
+                } else if (act == Q4_MOE_POLICY_ACT_RESET) {
+                    q4_engine_reset_moe_policy(&s->engine);
+                    st = Q4_OK;
+                } else if (act == Q4_MOE_POLICY_ACT_CONFIGURE) {
+                    if (cmd->aux_vaddr == 0ULL) {
+                        st = Q4_ERR_INVALID_ARG;
+                    } else {
+                        const q4_moe_policy_desc_t *desc =
+                            (const q4_moe_policy_desc_t *)(uintptr_t)cmd->aux_vaddr;
+                        q4_dcache_invalidate(desc, sizeof(*desc));
+                        const uint8_t *q4ac = NULL;
+                        size_t q4ac_len = 0u;
+                        if ((desc->flags & Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC) != 0u) {
+                            if (desc->ace_q4ac_vaddr == 0ULL ||
+                                desc->ace_q4ac_bytes != Q4_ACE_FILE_BYTES) {
+                                st = Q4_ERR_BAD_MAGIC;
+                            } else {
+                                q4ac     = (const uint8_t *)(uintptr_t)desc->ace_q4ac_vaddr;
+                                q4ac_len = (size_t)desc->ace_q4ac_bytes;
+                                q4_dcache_invalidate(q4ac, q4ac_len);
+                                st = q4_engine_set_moe_policy(&s->engine, desc, q4ac, q4ac_len);
+                            }
+                        } else {
+                            st = q4_engine_set_moe_policy(&s->engine, desc, NULL, 0u);
+                        }
+                    }
+                } else if (act == Q4_MOE_POLICY_ACT_GET_STATS) {
+                    q4_moe_policy_stats_t mpst;
+                    q4_engine_get_moe_policy_stats(&s->engine, &mpst);
+                    if (cmd->aux_vaddr != 0ULL) {
+                        q4_moe_policy_stats_t *dst =
+                            (q4_moe_policy_stats_t *)(uintptr_t)cmd->aux_vaddr;
+                        memcpy(dst, &mpst, sizeof(mpst));
+                        q4_dcache_clean(dst, sizeof(mpst));
+                    }
+                    cpl->out_val[0] = mpst.cecar_hits;
+                    cpl->out_val[1] = mpst.cecar_rerouted_slots;
+                    cpl->out_val[2] = mpst.ace_experts_skipped;
+                    cpl->out_val[3] = mpst.ace_ufs_bytes_saved;
+                    st = Q4_OK;
+                }
+                if (st == Q4_OK && act != Q4_MOE_POLICY_ACT_GET_STATS) {
+                    cpl->out_val[0] = (uint64_t)s->engine.moe_policy.cecar_mode;
+                    cpl->out_val[1] = (uint64_t)s->engine.moe_policy.ace_enabled;
+                    cpl->out_val[2] = (uint64_t)(s->engine.moe_policy.ace_gsp_raw != NULL ? 1u : 0u);
+                    cpl->out_val[3] = (uint64_t)s->engine.moe_policy.ace_protected_top_r;
+                }
+            }
+            break;
+        }
         case Q4_OP_SET_POWER_MODE: {
             uint64_t now_us = HAP_perf_get_time_us();
             q4_futex_lock(&s->pwr_lock);
