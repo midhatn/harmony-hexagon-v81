@@ -2397,6 +2397,7 @@ static void q4_free_shadow(q4_verify_shadow_t *sh) {
 void q4_engine_destroy(q4_engine_ctx_t *ctx) {
     if (!ctx) return;
     q4_vtcm_preload_drain(ctx);
+    q4_deltanet_flush_deferred_and_drop(ctx);
     free(ctx->buf_R);
     free(ctx->buf_hn);
     free(ctx->buf_hc_lo);
@@ -2477,6 +2478,7 @@ void q4_engine_destroy(q4_engine_ctx_t *ctx) {
 
 static int q4_ensure_shadow(q4_engine_ctx_t *ctx, uint32_t batch_k) {
     if (ctx->shadow.max_k >= batch_k) return Q4_OK;
+    (void)q4_deltanet_flush_deferred(ctx);
     uint32_t cap = (batch_k < 8u) ? 8u : batch_k;
     free(ctx->shadow.gdn_qkv);
     free(ctx->shadow.gdn_kv_norm);
@@ -2521,6 +2523,7 @@ int q4_engine_reset_state(q4_engine_ctx_t *ctx) {
         memset((void *)(uintptr_t)st->gdn_s_vaddr, 0,
                (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * el);
     }
+    q4_deltanet_drop_deferred(ctx);
     ctx->gdn_s_l2_dirty     = (1u << Q4_GDN_LAYERS) - 1u;
     ctx->gdn_s_dma_written  = 0u;
     /* Wave 3E (W3E-3): Keep D1a transparent FP16 GDN state OFF for dtype==0u (pure FP32)! */
@@ -2697,6 +2700,11 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
         }
         if (st->gdn_s_vaddr) {
             q4_deltanet_materialize_s_f32(ctx, 0x3FFFFFFFu);
+            if (st->gdn_state_dtype == 1u &&
+                (ctx->gdn_s_f16_banned & ((1u << Q4_GDN_LAYERS) - 1u)) != 0u) {
+                /* Fail closed: host q4_prefix_state_t dtype==1 carries no BF16 layer bitmask. */
+                return Q4_ERR_INVALID_ARG;
+            }
             const uint8_t *gs = (const uint8_t *)(uintptr_t)st->gdn_s_vaddr;
             for (uint32_t g = 0u; g < Q4_GDN_LAYERS; g++) {
                 const uint32_t gbit = 1u << g;
@@ -2745,6 +2753,7 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
     ctx->df2_hi32k_seen     = 0u;
     q4_engine_frspec_reset_prompt(ctx);
     q4_dfly2_reset_state(ctx);
+    q4_deltanet_drop_deferred(ctx);
     ctx->gdn_s_l2_dirty     = 0u;
     ctx->gdn_s_dma_written  = 0u;
     ctx->gdn_s_f16_packed   = 0u;
@@ -3030,6 +3039,8 @@ int q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *
         hdr.total_b     = (uint32_t)total_b64;
         hdr.flags       = ((st->gdn_state_dtype == 1u) ? Q4_PC_SLOT_FLAG_GDN_F16 : 0u)
                         | ((df_kv_b > 0u) ? Q4_PC_SLOT_FLAG_HAS_DF : 0u);
+        hdr.rsv[0]      = (st->gdn_state_dtype == 1u)
+                        ? (ctx->gdn_s_f16_banned & ((1u << Q4_GDN_LAYERS) - 1u)) : 0u;
         rc = q4_pc_slot_save_chunk(ctx, slot_va, &hdr, sizeof(hdr), 1);
         if (rc != Q4_OK) return rc;
 
@@ -3077,9 +3088,11 @@ int q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *
         rc = q4_pc_slot_restore_chunk(ctx, gs, slot_va + off_gdn_s, hdr.gdn_s_b,
                                       0, 0);
         if (rc != Q4_OK) return rc;
+        q4_deltanet_drop_deferred(ctx);
         ctx->gdn_s_l2_dirty    = 0u;
         ctx->gdn_s_f16_packed  = 0u;
-        ctx->gdn_s_f16_banned  = 0u;
+        ctx->gdn_s_f16_banned  = (st->gdn_state_dtype == 1u)
+                               ? (hdr.rsv[0] & ((1u << Q4_GDN_LAYERS) - 1u)) : 0u;
 #ifdef __hexagon__
         ctx->gdn_s_dma_written = (st->gdn_state_dtype <= 1u) ? ((1u << Q4_GDN_LAYERS) - 1u) : 0u;
 #else
@@ -5685,12 +5698,23 @@ static __attribute__((noinline)) void q4_loop_snapshot_core_gdn(q4_engine_ctx_t 
                     q4_dcache_invalidate(src16, s_el * sizeof(uint16_t));
                     ctx->gdn_s_dma_written &= ~gbit;
                 }
+                if ((ctx->gdn_s_f16_banned & gbit) != 0u) {
 #ifdef __hexagon__
-                if ((((uintptr_t)src16 | (uintptr_t)dst_s) & 127u) == 0u) {
-                    q4_hvx_f16_to_f32_v81(src16, dst_s, (uint32_t)s_el);
-                } else
+                    if ((((uintptr_t)src16 | (uintptr_t)dst_s) & 127u) == 0u) {
+                        for (size_t i = 0u; i < s_el; i += 256u) {
+                            q4_hvx_bf16_to_f32_256_v81(src16 + i, dst_s + i);
+                        }
+                    } else
 #endif
-                for (size_t i = 0u; i < s_el; i++) dst_s[i] = q4_f16_to_f32_bits(src16[i]);
+                    for (size_t i = 0u; i < s_el; i++) dst_s[i] = q4_bf16_to_f32_bits(src16[i]);
+                } else {
+#ifdef __hexagon__
+                    if ((((uintptr_t)src16 | (uintptr_t)dst_s) & 127u) == 0u) {
+                        q4_hvx_f16_to_f32_v81(src16, dst_s, (uint32_t)s_el);
+                    } else
+#endif
+                    for (size_t i = 0u; i < s_el; i++) dst_s[i] = q4_f16_to_f32_bits(src16[i]);
+                }
             } else {
                 const float *src32 = (const float *)(uintptr_t)ctx->state->gdn_s_vaddr
                                      + (size_t)gslot * s_el;
@@ -8541,6 +8565,7 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
 
     q4_tp_flush_pending(ctx, 0, NULL);
     q4_vtcm_preload_drain(ctx);
+    (void)q4_deltanet_flush_deferred(ctx);
     q4_state_desc_t *st = ctx->state;
 
     if (!ctx->agent_rt.slot_qsa_idx) {
@@ -8673,6 +8698,7 @@ static __attribute__((noinline)) int q4_agent_bind_slot_desc(
 
 static __attribute__((noinline)) void q4_agent_unbind_slot(q4_engine_ctx_t *ctx) {
     if (!ctx) return;
+    (void)q4_deltanet_flush_deferred(ctx);
     const uint32_t prev_id = ctx->agent_rt.active_slot_id;
     if (prev_id < Q4_AGENT_MAX_SLOTS && ctx->agent_rt.slot_qsa_idx) {
         memcpy(ctx->agent_rt.slot_qsa_idx[prev_id], ctx->qsa_idx, sizeof(ctx->qsa_idx));

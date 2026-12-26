@@ -1774,6 +1774,12 @@ int      q4_deltanet_layer_causal_batched_ex(q4_engine_ctx_t *ctx, uint32_t laye
                                              float *o_gated_out, q4_prof_t *prof);
 /* Wave 3C-2 (D1a): Materialize any Hexagon-local FP16-packed GDN S layers back to FP32 in-place. */
 void     q4_deltanet_materialize_s_f32(q4_engine_ctx_t *ctx, uint32_t layer_mask);
+/* Harmony v4.1 Track 5B-GDN: Deferred S-state commit lifetime & dtype==1 BF16 checkpoint helpers. */
+int      q4_deltanet_flush_deferred(q4_engine_ctx_t *ctx);
+void     q4_deltanet_flush_deferred_and_drop(q4_engine_ctx_t *ctx);
+void     q4_deltanet_drop_deferred(q4_engine_ctx_t *ctx);
+void     q4_deltanet_ckpt_note_bf16(const q4_state_desc_t *st, const void *ckpt_buf, uint32_t bf16_mask);
+uint32_t q4_deltanet_ckpt_lookup_bf16(const q4_state_desc_t *st, const void *ckpt_buf);
 int      q4_deltanet_proj_ba_ws_f16(q4_engine_ctx_t *ctx,
                                     const q4_tensor_view_t *w_beta,
                                     const q4_tensor_view_t *w_alp,
