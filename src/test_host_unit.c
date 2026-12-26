@@ -22,6 +22,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_engram_hotpin.h"
 #include "q4_fastrpc_va_ledger.h"
 #include "q4_agent_pool.h"
 #include "agent_pool.h"
@@ -36547,6 +36548,263 @@ static void test_wave2_community_170_173_regressions(void) {
     }
 }
 
+/* ============================================================================
+ * [UNIT-v4.0.0] Android JNI Env Wiring: HARMONY_FRSPEC_VOCAB,
+ *               HARMONY_ENGRAM_LRU_MB auto-tier/cap, & HARMONY_ENGRAM_WARMSEED
+ * ============================================================================ */
+static void test_v400_jni_warmseed_and_frspec_env(void) {
+    printf("[test] v4.0.0 JNI env wiring (HARMONY_FRSPEC_VOCAB, HARMONY_ENGRAM_LRU_MB, HARMONY_ENGRAM_WARMSEED)\n");
+
+    const long pid = (long)getpid();
+    char empty_path[128], valid_path[128], missing_path[128];
+    char vp_ok[128], vp_crc[128];
+    char q4e2_path[128], ws_ok[128], ws_crc[128], ws_oob[128];
+    snprintf(empty_path,   sizeof(empty_path),   "/tmp/q4_test_v400_empty_%ld.bin",   pid);
+    snprintf(valid_path,   sizeof(valid_path),   "/tmp/q4_test_v400_valid_%ld.bin",   pid);
+    snprintf(missing_path, sizeof(missing_path), "/tmp/q4_test_v400_missing_%ld.bin", pid);
+    snprintf(vp_ok,        sizeof(vp_ok),        "/tmp/q4_test_v400_frspec_ok_%ld.q4vp",  pid);
+    snprintf(vp_crc,       sizeof(vp_crc),       "/tmp/q4_test_v400_frspec_crc_%ld.q4vp", pid);
+    snprintf(q4e2_path,    sizeof(q4e2_path),    "/tmp/q4_test_v400_ple_%ld.q4e2",    pid);
+    snprintf(ws_ok,        sizeof(ws_ok),        "/tmp/q4_test_v400_ws_ok_%ld.bin",   pid);
+    snprintf(ws_crc,       sizeof(ws_crc),       "/tmp/q4_test_v400_ws_crc_%ld.bin",  pid);
+    snprintf(ws_oob,       sizeof(ws_oob),       "/tmp/q4_test_v400_ws_oob_%ld.bin",  pid);
+
+    /* 1. q4_parse_readable_file_env: NULL/blank/missing/dir/empty rejected, valid trimmed path accepted */
+    {
+        FILE *fe = fopen(empty_path, "wb");
+        if (fe) fclose(fe);
+        FILE *fv = fopen(valid_path, "wb");
+        if (fv) {
+            const char payload[4] = { 'Q', '4', 'W', 'S' };
+            (void)fwrite(payload, 1, sizeof(payload), fv);
+            fclose(fv);
+        }
+        (void)unlink(missing_path);
+
+        bool ws_null = true, ws_blank = true, ws_miss = false, ws_dir = false, ws_empty = false, ws_ok_f = false;
+        char *p_null  = q4_parse_readable_file_env(NULL, &ws_null);
+        char *p_blank = q4_parse_readable_file_env("  \t\r\n ", &ws_blank);
+        char *p_miss  = q4_parse_readable_file_env(missing_path, &ws_miss);
+        char *p_dir   = q4_parse_readable_file_env("/tmp", &ws_dir);
+        char *p_empty = q4_parse_readable_file_env(empty_path, &ws_empty);
+        char padded[160];
+        snprintf(padded, sizeof(padded), "  \t%s \r\n", valid_path);
+        char *p_valid = q4_parse_readable_file_env(padded, &ws_ok_f);
+
+        CHECK(p_null == NULL && !ws_null &&
+              p_blank == NULL && !ws_blank &&
+              p_miss == NULL && ws_miss &&
+              p_dir == NULL && ws_dir &&
+              p_empty == NULL && ws_empty &&
+              p_valid != NULL && ws_ok_f && strcmp(p_valid, valid_path) == 0,
+              "v4.0.0 q4_parse_readable_file_env rejects NULL/blank/missing/dir/0B and trims readable regular file");
+        free(p_null);
+        free(p_blank);
+        free(p_miss);
+        free(p_dir);
+        free(p_empty);
+        free(p_valid);
+    }
+
+    /* 2. q4_resolve_jni_engram_lru_mb: RAM auto-tiering, P0-2 ram_budget clamping, safe env override & cap */
+    {
+        bool exp = false;
+        uint32_t mb_8g_auto  = q4_resolve_jni_engram_lru_mb(NULL, 7600.0, 0u, &exp);
+        bool     exp_8g_auto = exp;
+        uint32_t mb_8g_bgt   = q4_resolve_jni_engram_lru_mb(NULL, 7600.0, 2800u, &exp);
+        bool     exp_8g_bgt  = exp;
+        uint32_t mb_12g_auto = q4_resolve_jni_engram_lru_mb(NULL, 11800.0, 0u, &exp);
+        bool     exp_12g_a   = exp;
+        uint32_t mb_12g_bgt  = q4_resolve_jni_engram_lru_mb(NULL, 11800.0, 5500u, &exp);
+        bool     exp_12g_b   = exp;
+        uint32_t mb_16g_bgt  = q4_resolve_jni_engram_lru_mb(NULL, 15200.0, 8500u, &exp);
+        bool     exp_16g_b   = exp;
+
+        uint32_t eff_8g  = q4_resolve_engram_cache_mb(mb_8g_bgt,  exp_8g_bgt,  2800u, 0ULL, 7600.0);
+        uint32_t eff_12g = q4_resolve_engram_cache_mb(mb_12g_bgt, exp_12g_b,   5500u, 0ULL, 11800.0);
+        uint32_t eff_16g = q4_resolve_engram_cache_mb(mb_16g_bgt, exp_16g_b,   8500u, 0ULL, 15200.0);
+
+        CHECK(mb_8g_auto == Q4_PLE_LRU_DEFAULT_8GB_MB && exp_8g_auto &&
+              mb_8g_bgt  == Q4_PLE_LRU_DEFAULT_8GB_MB && !exp_8g_bgt && eff_8g == 8u &&
+              mb_12g_auto == Q4_PLE_LRU_DEFAULT_12GB_MB && exp_12g_a &&
+              mb_12g_bgt  == Q4_PLE_LRU_DEFAULT_12GB_MB && !exp_12g_b && eff_12g == 16u &&
+              mb_16g_bgt  == Q4_PLE_LRU_DEFAULT_12GB_MB && !exp_16g_b && eff_16g == 64u,
+              "v4.0.0 q4_resolve_jni_engram_lru_mb auto-tiers 8/12/16GB and preserves P0-2 ram_budget clamping");
+
+        bool e0 = false, e32 = false, e128 = false, ecap = false, eovf = false;
+        uint32_t v0   = q4_resolve_jni_engram_lru_mb("0", 15200.0, 8500u, &e0);
+        uint32_t v32  = q4_resolve_jni_engram_lru_mb("32", 7600.0, 2800u, &e32);
+        uint32_t v128 = q4_resolve_jni_engram_lru_mb("  128 \n", 15200.0, 8500u, &e128);
+        uint32_t vcap = q4_resolve_jni_engram_lru_mb("9999", 15200.0, 8500u, &ecap);
+        uint32_t vovf = q4_resolve_jni_engram_lru_mb("99999999999999999999999999", 15200.0, 8500u, &eovf);
+
+        bool e_neg = true, e_plus = true, e_abc = true, e_sfx = true, e_blank = true;
+        uint32_t v_neg   = q4_resolve_jni_engram_lru_mb("-16", 15200.0, 0u, &e_neg);
+        uint32_t v_plus  = q4_resolve_jni_engram_lru_mb("+16", 15200.0, 0u, &e_plus);
+        uint32_t v_abc   = q4_resolve_jni_engram_lru_mb("abc", 7600.0, 0u, &e_abc);
+        uint32_t v_sfx   = q4_resolve_jni_engram_lru_mb("32mb", 7600.0, 2800u, &e_sfx);
+        uint32_t v_blank = q4_resolve_jni_engram_lru_mb("   ", 7600.0, 2800u, &e_blank);
+
+        CHECK(v0 == 0u && e0 &&
+              v32 == 32u && e32 &&
+              v128 == 128u && e128 &&
+              vcap == Q4_PLE_LRU_MAX_BUDGET_MB && ecap &&
+              vovf == Q4_PLE_LRU_MAX_BUDGET_MB && eovf &&
+              v_neg == Q4_PLE_LRU_DEFAULT_12GB_MB && e_neg &&
+              v_plus == Q4_PLE_LRU_DEFAULT_12GB_MB && e_plus &&
+              v_abc == Q4_PLE_LRU_DEFAULT_8GB_MB && e_abc &&
+              v_sfx == Q4_PLE_LRU_DEFAULT_8GB_MB && !e_sfx &&
+              v_blank == Q4_PLE_LRU_DEFAULT_8GB_MB && !e_blank,
+              "v4.0.0 q4_resolve_jni_engram_lru_mb honors 0..256 overrides, caps >256/ERANGE, ignores garbage");
+    }
+
+    /* 3. Fail-safe FR-Spec .q4vp open fallback (valid attaches, corrupt retries cleanly without bricking) */
+    {
+        CHECK(write_test_q4vp_1408(vp_ok,  Q4_VOCAB_SIZE, 65536u, 60000u, 5536u, false, false) &&
+              write_test_q4vp_1408(vp_crc, Q4_VOCAB_SIZE, 65536u, 60000u, 5536u, true,  false),
+              "v4.0.0 synthesize valid + corrupt .q4vp fixtures");
+
+        q4_engine_config_t cfg_ok;
+        q4_engine_config_default(&cfg_ok);
+        cfg_ok.cpu_ref_mode      = true;
+        cfg_ok.frspec_vocab_path = vp_ok;
+        bool dropped_ok = true;
+        q4_engine_t *e_ok = q4_engine_open_with_frspec_fallback(&cfg_ok, &dropped_ok);
+        CHECK(e_ok != NULL && !dropped_ok && cfg_ok.frspec_vocab_path != NULL &&
+              q4_engine_has_frspec(e_ok),
+              "v4.0.0 q4_engine_open_with_frspec_fallback attaches valid .q4vp without dropping");
+        q4_engine_close(e_ok);
+
+        q4_engine_config_t cfg_bad;
+        q4_engine_config_default(&cfg_bad);
+        cfg_bad.cpu_ref_mode      = true;
+        cfg_bad.frspec_vocab_path = vp_crc;
+        bool dropped_bad = false;
+        q4_engine_t *e_bad = q4_engine_open_with_frspec_fallback(&cfg_bad, &dropped_bad);
+        CHECK(e_bad != NULL && dropped_bad && cfg_bad.frspec_vocab_path == NULL &&
+              !q4_engine_has_frspec(e_bad),
+              "v4.0.0 q4_engine_open_with_frspec_fallback recovers cleanly from corrupt .q4vp (0 launch brick)");
+        q4_engine_close(e_bad);
+
+        /* Non-FR-Spec open failure (missing .q4rm) must NOT falsely drop a valid .q4vp */
+        q4_engine_config_t cfg_nomodel;
+        q4_engine_config_default(&cfg_nomodel);
+        cfg_nomodel.cpu_ref_mode      = true;
+        cfg_nomodel.model_path        = missing_path;
+        cfg_nomodel.frspec_vocab_path = vp_ok;
+        bool dropped_nm = true;
+        q4_engine_t *e_nm = q4_engine_open_with_frspec_fallback(&cfg_nomodel, &dropped_nm);
+        CHECK(e_nm == NULL && !dropped_nm && cfg_nomodel.frspec_vocab_path == vp_ok,
+              "v4.0.0 q4_engine_open_with_frspec_fallback does not falsely drop valid .q4vp on non-FR-Spec error");
+    }
+
+    /* 4. E2E Q4E2 Engram LRU + Q4WS v1 warm-seed wiring (valid, corrupt CRC, OOB, resume reopen, LRU=0, no Engram) */
+    {
+        CHECK(write_q4e2_synth_file(q4e2_path, ENGRAM_P4K_QT_Q4_LLOYD, 122ULL,
+                                    ENGRAM_Q4E2_FLAG_PAGE_CRC32, NULL, NULL, NULL) == 0,
+              "v4.0.0 synthesize 2-page (122-row) Q4E2 Q4_LLOYD fixture");
+
+        uint32_t ok_ids[16];
+        for (uint32_t i = 0u; i < 16u; i++) ok_ids[i] = i * 7u; /* 0..105 < 122 */
+        uint32_t oob_ids[4] = { 0u, 1u, 9999u, 2u };
+        CHECK(q4_warmseed_v1_write_file(ws_ok,  ok_ids,  16u) == Q4_HOTPIN_OK &&
+              q4_warmseed_v1_write_file(ws_crc, ok_ids,  16u) == Q4_HOTPIN_OK &&
+              q4_warmseed_v1_write_file(ws_oob, oob_ids,  4u) == Q4_HOTPIN_OK,
+              "v4.0.0 synthesize valid, corrupt-CRC, and OOB Q4WS v1 warm-seed fixtures");
+
+        /* Flip 1 payload byte in ws_crc to corrupt IEEE CRC32 */
+        FILE *fc = fopen(ws_crc, "r+b");
+        if (fc) {
+            if (fseek(fc, (long)Q4_WARMSEED_HEADER_BYTES, SEEK_SET) == 0) {
+                int b = fgetc(fc);
+                if (b != EOF && fseek(fc, (long)Q4_WARMSEED_HEADER_BYTES, SEEK_SET) == 0) {
+                    (void)fputc(b ^ 0x55, fc);
+                }
+            }
+            fclose(fc);
+        }
+
+        /* Start + reopen (simulating nativeStartServer -> nativeSuspendEngine -> nativeResumeEngine) */
+        for (int cycle = 0; cycle < 2; cycle++) {
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode             = true;
+            ecfg.engram_path              = q4e2_path;
+            ecfg.frspec_vocab_path        = vp_ok;
+            bool lru_exp = false;
+            ecfg.engram_cache_mb          = q4_resolve_jni_engram_lru_mb("16", 7600.0, 0u, &lru_exp);
+            ecfg.engram_cache_mb_explicit = lru_exp;
+
+            bool dropped = true;
+            q4_engine_t *eng = q4_engine_open_with_frspec_fallback(&ecfg, &dropped);
+            CHECK(eng != NULL && !dropped && q4_engine_has_frspec(eng),
+                  cycle == 0
+                  ? "v4.0.0 start cycle opens Q4E2 Engram + valid FR-Spec .q4vp"
+                  : "v4.0.0 resume cycle reopens Q4E2 Engram + valid FR-Spec .q4vp cleanly");
+            if (eng) {
+                q4_engram_lru_stats_t lst_bad, lst_oob, lst_ok;
+                int64_t rc_bad = q4_engine_apply_engram_warmseed(eng, ws_crc, &lst_bad);
+                int64_t rc_oob = q4_engine_apply_engram_warmseed(eng, ws_oob, &lst_oob);
+                int64_t rc_ok  = q4_engine_apply_engram_warmseed(eng, ws_ok,  &lst_ok);
+                CHECK(rc_bad < 0 && rc_oob < 0 &&
+                      rc_ok == 16 && lst_ok.warmseed_loaded &&
+                      lst_ok.warmseed_rows == 16ULL &&
+                      lst_ok.used_rows == 16u &&
+                      lst_ok.capacity_rows >= 200000u &&
+                      lst_ok.bytes_resident > 0ULL,
+                      cycle == 0
+                      ? "v4.0.0 start cycle rejects corrupt/OOB Q4WS fail-closed and loads 16 valid warm-seed rows"
+                      : "v4.0.0 resume cycle re-applies 16 valid Q4WS warm-seed rows after cold reopen");
+                q4_engine_close(eng);
+            }
+        }
+
+        /* Explicit HARMONY_ENGRAM_LRU_MB=0 disables PLE LRU -> warm-seed cleanly skipped (ERR_STATE) */
+        {
+            q4_engine_config_t ecfg0;
+            q4_engine_config_default(&ecfg0);
+            ecfg0.cpu_ref_mode             = true;
+            ecfg0.engram_path              = q4e2_path;
+            bool lru_exp0 = false;
+            ecfg0.engram_cache_mb          = q4_resolve_jni_engram_lru_mb("0", 15200.0, 8500u, &lru_exp0);
+            ecfg0.engram_cache_mb_explicit = lru_exp0;
+            q4_engine_t *eng0 = q4_engine_open(&ecfg0);
+            q4_engram_lru_stats_t lst0;
+            int64_t rc0 = eng0 ? q4_engine_apply_engram_warmseed(eng0, ws_ok, &lst0) : -99;
+            CHECK(eng0 != NULL && ecfg0.engram_cache_mb == 0u && ecfg0.engram_cache_mb_explicit &&
+                  rc0 == Q4_HOTPIN_ERR_STATE,
+                  "v4.0.0 HARMONY_ENGRAM_LRU_MB=0 disables PLE LRU and skips warm-seed cleanly");
+            q4_engine_close(eng0);
+        }
+
+        /* No Engram attached -> warm-seed cleanly skipped (ERR_STATE), NULL path -> 0 */
+        {
+            q4_engine_config_t ecfg_no;
+            q4_engine_config_default(&ecfg_no);
+            ecfg_no.cpu_ref_mode    = true;
+            ecfg_no.engram_cache_mb = 0u;
+            q4_engine_t *eng_no = q4_engine_open(&ecfg_no);
+            q4_engram_lru_stats_t lst_no;
+            CHECK(eng_no != NULL &&
+                  q4_engine_apply_engram_warmseed(eng_no, NULL, &lst_no) == 0 &&
+                  q4_engine_apply_engram_warmseed(eng_no, "",   &lst_no) == 0 &&
+                  q4_engine_apply_engram_warmseed(eng_no, ws_ok, &lst_no) == Q4_HOTPIN_ERR_STATE,
+                  "v4.0.0 warm-seed helper no-ops on NULL/empty path and skips cleanly without Engram");
+            q4_engine_close(eng_no);
+        }
+    }
+
+    (void)unlink(empty_path);
+    (void)unlink(valid_path);
+    (void)unlink(missing_path);
+    (void)unlink(vp_ok);
+    (void)unlink(vp_crc);
+    (void)unlink(q4e2_path);
+    (void)unlink(ws_ok);
+    (void)unlink(ws_crc);
+    (void)unlink(ws_oob);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -36658,6 +36916,7 @@ int main(void) {
     test_v7_moonshot_moe_lookahead();
     test_v7_moonshot_hetero_overlap();
     test_wave2_community_170_173_regressions();
+    test_v400_jni_warmseed_and_frspec_env();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

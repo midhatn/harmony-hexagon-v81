@@ -28,6 +28,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_engram_hotpin.h"
 #include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
 #include "sam_spec.h"
@@ -3724,6 +3725,111 @@ void q4_resolve_jni_prefill_env(const char *mode_env,
     if (out_mode)      *out_mode      = mode;
     if (out_k_super)   *out_k_super   = ks;
     if (out_gpu_share) *out_gpu_share = gshare;
+}
+
+/* ---- v4.0.0: Android JNI zero-ABI-break FR-Spec, Engram LRU & Warm-Seed helpers ---- */
+char *q4_parse_readable_file_env(const char *env_val, bool *out_was_set) {
+    if (out_was_set) *out_was_set = false;
+    if (!env_val) return NULL;
+    const char *s = env_val;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t len = strlen(s);
+    while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t' ||
+                        s[len - 1u] == '\r' || s[len - 1u] == '\n')) {
+        len--;
+    }
+    if (len == 0u) return NULL;
+    if (out_was_set) *out_was_set = true;
+    char *path = (char *)malloc(len + 1u);
+    if (!path) return NULL;
+    memcpy(path, s, len);
+    path[len] = '\0';
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        access(path, R_OK) != 0) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+uint32_t q4_resolve_jni_engram_lru_mb(const char *env_val,
+                                      double mem_total_mb,
+                                      uint32_t ram_budget_mb,
+                                      bool *out_explicit) {
+    if (env_val) {
+        const char *s = env_val;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (s[0] >= '0' && s[0] <= '9') {
+            char *endp = NULL;
+            errno = 0;
+            unsigned long v = strtoul(s, &endp, 10);
+            if (endp && endp != s) {
+                while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') endp++;
+                if (*endp == '\0') {
+                    if (errno == ERANGE || v > (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB) {
+                        v = (unsigned long)Q4_PLE_LRU_MAX_BUDGET_MB;
+                    }
+                    if (out_explicit) *out_explicit = true;
+                    return (uint32_t)v;
+                }
+            }
+        }
+    }
+    uint32_t total_ram_mb = 0u;
+    if (mem_total_mb > 0.0) {
+        total_ram_mb = (mem_total_mb >= (double)UINT32_MAX)
+                     ? UINT32_MAX : (uint32_t)mem_total_mb;
+    }
+    if (ram_budget_mb > 0u) {
+        /* Preserve P0-2 low-RAM tier clamping when an explicit RAM budget is passed:
+         * keep explicit=false so q4_resolve_engram_cache_mb() enforces 8 MiB (<=4200 MB),
+         * 16 MiB (<=6500 MB), and 64 MiB (>6500 MB), matching src/cli_main.c. */
+        if (out_explicit) *out_explicit = false;
+        return (ram_budget_mb <= Q4_LOW_RAM_8GB_BUDGET_MB)
+             ? Q4_PLE_LRU_DEFAULT_8GB_MB
+             : q4_engram_lru_default_mb(total_ram_mb);
+    }
+    if (out_explicit) *out_explicit = true;
+    return q4_engram_lru_default_mb(total_ram_mb);
+}
+
+q4_engine_t *q4_engine_open_with_frspec_fallback(q4_engine_config_t *ecfg,
+                                                 bool *out_frspec_dropped) {
+    if (out_frspec_dropped) *out_frspec_dropped = false;
+    if (!ecfg) return NULL;
+    q4_engine_t *eng = q4_engine_open(ecfg);
+    if (!eng && ecfg->frspec_vocab_path && ecfg->frspec_vocab_path[0]) {
+        const char *err = q4_engine_last_open_error();
+        if (err && strstr(err, "FR-Spec") != NULL) {
+            ecfg->frspec_vocab_path = NULL;
+            if (out_frspec_dropped) *out_frspec_dropped = true;
+            eng = q4_engine_open(ecfg);
+        }
+    }
+    return eng;
+}
+
+int64_t q4_engine_apply_engram_warmseed(q4_engine_t *eng,
+                                        const char *ws_path,
+                                        struct q4_engram_lru_stats *out_stats) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ws_path || !ws_path[0]) return 0;
+    if (!eng) return Q4_HOTPIN_ERR_ARG;
+    q4_engram_ctx_t *eg = q4_engine_engram(eng);
+    if (!eg || !q4_engram_header(eg) || !q4_engram_get_ple_lru(eg)) {
+        return Q4_HOTPIN_ERR_STATE;
+    }
+    q4_engram_lru_stats_t pre;
+    q4_engram_get_lru_stats(eg, &pre);
+    if (pre.capacity_rows == 0u) {
+        return Q4_HOTPIN_ERR_STATE;
+    }
+    int64_t ws_rc = q4_engram_load_warmseed_file(eg, ws_path);
+    if (ws_rc >= 0 && out_stats) {
+        q4_engram_get_lru_stats(eg, out_stats);
+    }
+    return ws_rc;
 }
 
 /* ============================================================================
