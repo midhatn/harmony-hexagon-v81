@@ -1364,6 +1364,53 @@ static int run_stem_conv_fused(q4_ocr_engine_t *eng,
                             act, 0.0f, 0.0f, res_add, out, NULL, NULL);
 }
 
+typedef struct ocr_stem_permute_job {
+    const float *src_chw; /* [128, h3, w3] */
+    float       *dst_tc;  /* [w3, 128*h3] */
+    uint32_t     h3;
+    uint32_t     w3;
+    uint32_t     t_blk;
+} ocr_stem_permute_job_t;
+
+static void ocr_stem_permute_worker(void *arg, uint32_t task_idx) {
+    const ocr_stem_permute_job_t *j = (const ocr_stem_permute_job_t *)arg;
+    const uint32_t t0 = task_idx * j->t_blk;
+    uint32_t       t1 = t0 + j->t_blk;
+    if (t1 > j->w3) t1 = j->w3;
+    if (t0 >= t1) return;
+
+    const uint32_t h3   = j->h3;
+    const uint32_t w3   = j->w3;
+    const size_t   fdim = (size_t)128u * h3;
+    const size_t   sp3  = (size_t)h3 * w3;
+
+    /* Cache-line tiled permute: read 16 consecutive w3 elements per row -> 0-ULP bit-exact! */
+    for (uint32_t tb = t0; tb < t1; tb += 16u) {
+        const uint32_t tn = (tb + 16u <= t1) ? 16u : (t1 - tb);
+        for (uint32_t c = 0u; c < 128u; c++) {
+            const float *src_c = j->src_chw + (size_t)c * sp3;
+            const size_t c_off = (size_t)c * h3;
+            if (h3 == 8u && tn >= 4u) {
+                float tile[16][8];
+                for (uint32_t y = 0u; y < 8u; y++) {
+                    const float *sr = src_c + (size_t)y * w3 + tb;
+                    for (uint32_t dt = 0u; dt < tn; dt++) tile[dt][y] = sr[dt];
+                }
+                for (uint32_t dt = 0u; dt < tn; dt++) {
+                    memcpy(j->dst_tc + (size_t)(tb + dt) * fdim + c_off, tile[dt], 8u * sizeof(float));
+                }
+            } else {
+                for (uint32_t y = 0u; y < h3; y++) {
+                    const float *sr = src_c + (size_t)y * w3 + tb;
+                    for (uint32_t dt = 0u; dt < tn; dt++) {
+                        j->dst_tc[(size_t)(tb + dt) * fdim + c_off + y] = sr[dt];
+                    }
+                }
+            }
+        }
+    }
+}
+
 static int run_reader_stem_one(q4_ocr_engine_t *eng,
                                const float *ink_hw, uint32_t H, uint32_t W_pad,
                                float *bA, float *bB,
@@ -1390,15 +1437,13 @@ static int run_reader_stem_one(q4_ocr_engine_t *eng,
 
     if (rc == Q4_OCR_OK) {
         /* Permute [128, h3, w3] -> [w3, 128*h3] exact match to f.permute(0,3,1,2).reshape(b,t,c*h) */
-        const uint32_t fdim = 128u * h3;
-        for (uint32_t t = 0u; t < w3; t++) {
-            float *dst = out_tc1024 + (size_t)t * fdim;
-            for (uint32_t c = 0u; c < 128u; c++) {
-                const float *src_c = bB + (size_t)c * h3 * w3;
-                for (uint32_t y = 0u; y < h3; y++) {
-                    dst[(size_t)c * h3 + y] = src_c[(size_t)y * w3 + t];
-                }
-            }
+        const uint32_t t_blk   = (w3 >= 64u) ? 32u : 16u;
+        const uint32_t n_tasks = (w3 + t_blk - 1u) / t_blk;
+        ocr_stem_permute_job_t pj = { bB, out_tc1024, h3, w3, t_blk };
+        if (eng->pool && n_tasks >= 2u && w3 >= 32u) {
+            q4_ocr_tpool_run_dyn(eng->pool, n_tasks, ocr_stem_permute_worker, &pj);
+        } else {
+            for (uint32_t ti = 0u; ti < n_tasks; ti++) ocr_stem_permute_worker(&pj, ti);
         }
     }
     return rc;

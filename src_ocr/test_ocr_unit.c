@@ -4718,6 +4718,267 @@ static void test_v41_lossless_zero_ulp_perf_parity(void) {
     q4_ocr_tpool_destroy(p4);
 }
 
+/* Independent naive textbook scalar reference for Waraqa stem Conv2d (FP32 & Q8_ROW) */
+static void t_ref_conv2d_f32_3x3(const float *in, uint32_t C_in, uint32_t H_in, uint32_t W_in,
+                                 const float *w, const float *b, const float *res,
+                                 uint32_t C_out, uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                 q4_ocr_act_t act, float *out) {
+    const uint32_t H_out = (H_in + 2u * ph - 3u) / sh + 1u;
+    const uint32_t W_out = (W_in + 2u * pw - 3u) / sw + 1u;
+    const size_t sp_in = (size_t)H_in * W_in, sp_out = (size_t)H_out * W_out;
+    for (uint32_t co = 0u; co < C_out; co++) {
+        for (uint32_t oy = 0u; oy < H_out; oy++) {
+            const int32_t iy0 = (int32_t)(oy * sh) - (int32_t)ph;
+            for (uint32_t ox = 0u; ox < W_out; ox++) {
+                const int32_t ix0 = (int32_t)(ox * sw) - (int32_t)pw;
+                float acc = b ? b[co] : 0.0f;
+                for (uint32_t ci = 0u; ci < C_in; ci++) {
+                    const float *wc = w + ((size_t)co * C_in + ci) * 9u;
+                    for (int ky = 0; ky < 3; ky++) {
+                        const int32_t iy = iy0 + ky;
+                        if (iy < 0 || (uint32_t)iy >= H_in) continue;
+                        for (int kx = 0; kx < 3; kx++) {
+                            const int32_t ix = ix0 + kx;
+                            if (ix < 0 || (uint32_t)ix >= W_in) continue;
+                            acc += in[(size_t)ci * sp_in + (size_t)iy * W_in + (size_t)ix] * wc[ky * 3 + kx];
+                        }
+                    }
+                }
+                const size_t ooff = (size_t)co * sp_out + (size_t)oy * W_out + ox;
+                if (res) acc += res[ooff];
+                out[ooff] = t_ref_act(acc, act, 0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+static void t_ref_conv2d_q8_3x3(const float *in, uint32_t C_in, uint32_t H_in, uint32_t W_in,
+                                const int8_t *wq, const float *ws, const float *b, const float *res,
+                                uint32_t C_out, uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                q4_ocr_act_t act, float *out) {
+    const uint32_t H_out = (H_in + 2u * ph - 3u) / sh + 1u;
+    const uint32_t W_out = (W_in + 2u * pw - 3u) / sw + 1u;
+    const uint32_t K     = C_in * 9u;
+    const size_t sp_in   = (size_t)H_in * W_in, sp_out = (size_t)H_out * W_out;
+    float  *col = (float  *)malloc((size_t)K * sizeof(float));
+    int8_t *qrow = (int8_t *)malloc((size_t)K);
+    if (!col || !qrow) { free(col); free(qrow); return; }
+    for (uint32_t oy = 0u; oy < H_out; oy++) {
+        const int32_t iy0 = (int32_t)(oy * sh) - (int32_t)ph;
+        for (uint32_t ox = 0u; ox < W_out; ox++) {
+            const int32_t ix0 = (int32_t)(ox * sw) - (int32_t)pw;
+            float amax = 0.0f;
+            for (uint32_t ci = 0u; ci < C_in; ci++) {
+                for (int ky = 0; ky < 3; ky++) {
+                    const int32_t iy = iy0 + ky;
+                    for (int kx = 0; kx < 3; kx++) {
+                        const int32_t ix = ix0 + kx;
+                        float v = (iy >= 0 && (uint32_t)iy < H_in && ix >= 0 && (uint32_t)ix < W_in)
+                                ? in[(size_t)ci * sp_in + (size_t)iy * W_in + (size_t)ix] : 0.0f;
+                        col[ci * 9u + (uint32_t)(ky * 3 + kx)] = v;
+                        if (fabsf(v) > amax) amax = fabsf(v);
+                    }
+                }
+            }
+            const float asc = (amax < 1e-12f) ? 0.0f : (amax * (1.0f / 127.0f));
+            const float inv = (amax < 1e-12f) ? 0.0f : (127.0f / amax);
+            for (uint32_t k = 0u; k < K; k++) {
+                int32_t q = (amax < 1e-12f) ? 0 : (int32_t)lrintf(col[k] * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                qrow[k] = (int8_t)q;
+            }
+            const uint32_t p = oy * W_out + ox;
+            for (uint32_t co = 0u; co < C_out; co++) {
+                const int8_t *wc = wq + (size_t)co * K;
+                int32_t s = 0;
+                for (uint32_t k = 0u; k < K; k++) s += (int32_t)qrow[k] * (int32_t)wc[k];
+                float v = (float)s * (asc * ws[co]) + (b ? b[co] : 0.0f);
+                const size_t ooff = (size_t)co * sp_out + p;
+                if (res) v += res[ooff];
+                out[ooff] = t_ref_act(v, act, 0.0f, 0.0f);
+            }
+        }
+    }
+    free(col);
+    free(qrow);
+}
+
+static void test_v41_waraqa_stem_regression_and_parity(void) {
+    printf("[test] 4j. Harmony v4.1 GAP-7 Waraqa v1 Stem Conv2d (stem.0..13.a3) Parity & Timing...\n");
+
+    q4_ocr_tpool_t *p1 = q4_ocr_tpool_create(1u);
+    q4_ocr_tpool_t *p4 = q4_ocr_tpool_create(4u);
+    const q4_ocr_backend_t hw = q4_ocr_detect_cpu_backend();
+    CHECK(p1 != NULL && p4 != NULL, "4j create T=1 & T=4 pools");
+
+    /* 4j-1: stem.0 FP32 3x3 s=(2,2) + GELU (1->32 Waraqa + 3->16 DBNet + odd 1->5 border tail) */
+    {
+        const uint32_t cfgs[3][4] = {
+            { 1u, 32u, 64u, 132u }, /* Exact Waraqa stem.0 */
+            { 3u, 16u, 32u,  66u }, /* DBNet op[0] 3->16 s=(2,2) */
+            { 1u,  5u, 17u,  37u }  /* Odd C_out/H/W border tail */
+        };
+        bool all_ok = true;
+        for (int ci = 0; ci < 3; ci++) {
+            const uint32_t C_in = cfgs[ci][0], C_out = cfgs[ci][1], H = cfgs[ci][2], W = cfgs[ci][3];
+            const uint32_t Ho = (H + 2u - 3u) / 2u + 1u, Wo = (W + 2u - 3u) / 2u + 1u;
+            const size_t n_in = (size_t)C_in * H * W, n_out = (size_t)C_out * Ho * Wo;
+            float *in  = (float *)malloc(n_in * sizeof(float));
+            float *wf  = (float *)malloc((size_t)C_out * C_in * 9u * sizeof(float));
+            float *bi  = (float *)malloc((size_t)C_out * sizeof(float));
+            float *o1  = (float *)malloc(n_out * sizeof(float));
+            float *o4  = (float *)malloc(n_out * sizeof(float));
+            float *ref = (float *)malloc(n_out * sizeof(float));
+            if (!in || !wf || !bi || !o1 || !o4 || !ref) {
+                free(in); free(wf); free(bi); free(o1); free(o4); free(ref);
+                all_ok = false; break;
+            }
+            for (size_t i = 0u; i < n_in; i++) in[i] = sinf((float)(i + (size_t)ci * 13u) * 0.13f);
+            for (size_t i = 0u; i < (size_t)C_out * C_in * 9u; i++) wf[i] = cosf((float)i * 0.29f) * 0.35f;
+            for (uint32_t c = 0u; c < C_out; c++) bi[c] = -0.2f + 0.03f * (float)c;
+
+            int r1 = q4_ocr_conv2d_ex(p1, hw, in, C_in, H, W, wf, false, NULL, NULL, NULL, bi,
+                                      C_out, 3u, 3u, 2u, 2u, 1u, 1u, 1u,
+                                      Q4_OCR_ACT_GELU, 0.0f, 0.0f, NULL, o1, NULL, NULL);
+            int r4 = q4_ocr_conv2d_ex(p4, hw, in, C_in, H, W, wf, false, NULL, NULL, NULL, bi,
+                                      C_out, 3u, 3u, 2u, 2u, 1u, 1u, 1u,
+                                      Q4_OCR_ACT_GELU, 0.0f, 0.0f, NULL, o4, NULL, NULL);
+            t_ref_conv2d_f32_3x3(in, C_in, H, W, wf, bi, NULL, C_out, 2u, 2u, 1u, 1u, Q4_OCR_ACT_GELU, ref);
+            if (r1 != Q4_OCR_OK || r4 != Q4_OCR_OK || memcmp(o1, o4, n_out * sizeof(float)) != 0) {
+                all_ok = false;
+            }
+            for (size_t i = 0u; i < n_out; i++) {
+#if defined(__aarch64__)
+                if (fabsf(o1[i] - ref[i]) > 1e-5f) { all_ok = false; break; }
+#else
+                if (memcmp(&o1[i], &ref[i], 4u) != 0) { all_ok = false; break; }
+#endif
+            }
+            free(in); free(wf); free(bi); free(o1); free(o4); free(ref);
+        }
+        CHECK(all_ok, "4j-1 stem.0/DBNet FP32 3x3 4-ch tiled NEON/AVX2 == textbook ref (0-ULP x86 / <=1e-5 ARM64) & T=1==T=4");
+    }
+
+    /* 4j-2: All Waraqa v1 Q8 3x3 stem topologies (sw=1, sw=2, s=(2,1), res_add, borders, pre-packed vs raw) */
+    {
+        const struct {
+            uint32_t cin, cout, h, w, sh, sw;
+            bool     has_res;
+        } stem_q8[6] = {
+            {  32u,  64u, 32u, 42u, 1u, 1u, false }, /* stem.3  s=(1,1) */
+            {  64u,  96u, 32u, 42u, 2u, 2u, false }, /* stem.6  s=(2,2) */
+            {  96u,  96u, 16u, 21u, 1u, 1u, true  }, /* stem.9  ResBlock + odd W */
+            {  96u, 128u, 16u, 21u, 2u, 1u, false }, /* stem.10 s=(2,1) + odd W */
+            { 128u, 128u,  8u, 21u, 1u, 1u, true  }, /* stem.13 ResBlock (25% top/bot border rows!) */
+            {  12u,  19u,  9u, 25u, 2u, 2u, true  }  /* Odd channels/dims sw=2 + res */
+        };
+        bool all_ok = true;
+        for (int si = 0; si < 6; si++) {
+            const uint32_t C_in = stem_q8[si].cin, C_out = stem_q8[si].cout;
+            const uint32_t H = stem_q8[si].h, W = stem_q8[si].w;
+            const uint32_t sh = stem_q8[si].sh, sw = stem_q8[si].sw;
+            const uint32_t Ho = (H + 2u - 3u) / sh + 1u, Wo = (W + 2u - 3u) / sw + 1u;
+            const uint32_t K = C_in * 9u;
+            const size_t n_in = (size_t)C_in * H * W, n_out = (size_t)C_out * Ho * Wo;
+
+            float  *in  = (float  *)malloc(n_in * sizeof(float));
+            int8_t *wq  = (int8_t *)malloc((size_t)C_out * K);
+            float  *ws  = (float  *)malloc((size_t)C_out * sizeof(float));
+            float  *bi  = (float  *)malloc((size_t)C_out * sizeof(float));
+            float  *res = stem_q8[si].has_res ? (float *)malloc(n_out * sizeof(float)) : NULL;
+            float  *o1  = (float  *)malloc(n_out * sizeof(float));
+            float  *o4  = (float  *)malloc(n_out * sizeof(float));
+            float  *op  = (float  *)malloc(n_out * sizeof(float));
+            float  *ref = (float  *)malloc(n_out * sizeof(float));
+            const size_t pb = q4_ocr_q8_packed_bytes(hw, C_out, K);
+            int8_t *wp = pb ? (int8_t *)malloc(pb) : NULL;
+
+            if (!in || !wq || !ws || !bi || (stem_q8[si].has_res && !res) ||
+                !o1 || !o4 || !op || !ref || (pb && !wp)) {
+                free(in); free(wq); free(ws); free(bi); free(res);
+                free(o1); free(o4); free(op); free(ref); free(wp);
+                all_ok = false; break;
+            }
+            for (size_t i = 0u; i < n_in; i++) {
+                /* Exercise zero blocks too on slice 0 of first row */
+                in[i] = (si == 4 && (i % W) == 3u) ? 0.0f : sinf((float)(i + (size_t)si * 17u) * 0.19f);
+            }
+            for (size_t i = 0u; i < (size_t)C_out * K; i++) wq[i] = (int8_t)(((int)(i * 29u + (size_t)si * 7u) % 255) - 127);
+            for (uint32_t c = 0u; c < C_out; c++) { ws[c] = 0.008f + 0.001f * (float)(c & 3u); bi[c] = -0.15f + 0.01f * (float)(c % 17u); }
+            if (res) {
+                for (size_t i = 0u; i < n_out; i++) res[i] = cosf((float)i * 0.07f) * 0.4f;
+            }
+            if (wp) q4_ocr_q8_pack_weights(hw, wq, C_out, K, wp);
+
+            int r1 = q4_ocr_conv2d_ex(p1, hw, in, C_in, H, W, wq, true, NULL, ws, NULL, bi,
+                                      C_out, 3u, 3u, sh, sw, 1u, 1u, 1u,
+                                      Q4_OCR_ACT_GELU, 0.0f, 0.0f, res, o1, NULL, NULL);
+            int r4 = q4_ocr_conv2d_ex(p4, hw, in, C_in, H, W, wq, true, wp, ws, NULL, bi,
+                                      C_out, 3u, 3u, sh, sw, 1u, 1u, 1u,
+                                      Q4_OCR_ACT_GELU, 0.0f, 0.0f, res, o4, NULL, NULL);
+            int rp = q4_ocr_conv2d_ex(p1, hw, in, C_in, H, W, wq, true, wp, ws, NULL, bi,
+                                      C_out, 3u, 3u, sh, sw, 1u, 1u, 1u,
+                                      Q4_OCR_ACT_GELU, 0.0f, 0.0f, res, op, NULL, NULL);
+            t_ref_conv2d_q8_3x3(in, C_in, H, W, wq, ws, bi, res, C_out, sh, sw, 1u, 1u, Q4_OCR_ACT_GELU, ref);
+
+            if (r1 != Q4_OCR_OK || r4 != Q4_OCR_OK || rp != Q4_OCR_OK ||
+                memcmp(o4, op, n_out * sizeof(float)) != 0 ||
+                memcmp(o1, op, n_out * sizeof(float)) != 0) {
+                all_ok = false;
+            }
+            for (size_t i = 0u; i < n_out; i++) {
+#if defined(__aarch64__)
+                if (fabsf(op[i] - ref[i]) > 1e-4f) { all_ok = false; break; }
+#else
+                if (memcmp(&op[i], &ref[i], 4u) != 0) { all_ok = false; break; }
+#endif
+            }
+            free(in); free(wq); free(ws); free(bi); free(res);
+            free(o1); free(o4); free(op); free(ref); free(wp);
+        }
+        CHECK(all_ok,
+              "4j-2 all Waraqa stem Q8 3x3 layers (sw=1/2, s=(2,1), res_add, borders, packed==raw) == scalar ref (0-ULP!) & T=1==T=4");
+    }
+
+    /* 4j-3: Pre-packed vs unpacked Q8 GEMM parity (ocr_qgemm_asm_packed_worker vs unpacked) & stem host timing */
+    {
+        const uint32_t M = 37u, N = 64u, K = 128u;
+        float  *A  = (float  *)malloc((size_t)M * K * sizeof(float));
+        int8_t *Bq = (int8_t *)malloc((size_t)N * K);
+        float  *bs = (float  *)malloc((size_t)N * sizeof(float));
+        float  *bi = (float  *)malloc((size_t)N * sizeof(float));
+        float  *Y1 = (float  *)malloc((size_t)M * N * sizeof(float));
+        float  *Y2 = (float  *)malloc((size_t)M * N * sizeof(float));
+        const size_t pb = q4_ocr_q8_packed_bytes(hw, N, K);
+        int8_t *Bp = pb ? (int8_t *)malloc(pb) : NULL;
+        bool ok = (A && Bq && bs && bi && Y1 && Y2 && (!pb || Bp));
+        if (ok) {
+            for (size_t i = 0u; i < (size_t)M * K; i++) A[i] = sinf((float)i * 0.11f);
+            for (size_t i = 0u; i < (size_t)N * K; i++) Bq[i] = (int8_t)(((int)(i * 31u) % 255) - 127);
+            for (uint32_t n = 0u; n < N; n++) { bs[n] = 0.01f; bi[n] = 0.05f; }
+            if (Bp) q4_ocr_q8_pack_weights(hw, Bq, N, K, Bp);
+            const uint64_t t0 = q4_ocr_now_ns();
+            int r1 = q4_ocr_gemm_i8_f32_ex(p1, hw, A, Bq, NULL, bs, NULL, bi, Y1, M, N, K, N,
+                                           Q4_OCR_ACT_GELU, false, NULL, 0u, NULL, 0u);
+            const double t1_ms = (double)(q4_ocr_now_ns() - t0) * 1e-6;
+            const uint64_t t2 = q4_ocr_now_ns();
+            int r2 = q4_ocr_gemm_i8_f32_ex(p4, hw, A, Bq, Bp, bs, NULL, bi, Y2, M, N, K, N,
+                                           Q4_OCR_ACT_GELU, false, NULL, 0u, NULL, 0u);
+            const double t4_ms = (double)(q4_ocr_now_ns() - t2) * 1e-6;
+            ok = (r1 == Q4_OCR_OK && r2 == Q4_OCR_OK &&
+                  memcmp(Y1, Y2, (size_t)M * N * sizeof(float)) == 0);
+            printf("       [4j-3] backend=%s packed==raw T=1(%.3fms)==T=4(%.3fms)\n",
+                   q4_ocr_backend_name(hw), t1_ms, t4_ms);
+        }
+        CHECK(ok, "4j-3 Q8 GEMM packed vs unpacked & T=1 vs T=4 bit-exact parity");
+        free(A); free(Bq); free(bs); free(bi); free(Y1); free(Y2); free(Bp);
+    }
+
+    q4_ocr_tpool_destroy(p1);
+    q4_ocr_tpool_destroy(p4);
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -4732,6 +4993,7 @@ int main(void) {
     test_r4_charlm6_trailer_and_beam();
     test_community_209_175_172_hardening();
     test_v41_lossless_zero_ulp_perf_parity();
+    test_v41_waraqa_stem_regression_and_parity();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
