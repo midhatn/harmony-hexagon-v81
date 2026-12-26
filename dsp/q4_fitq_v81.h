@@ -334,6 +334,29 @@ void q4_fitq2_run_blk_generic_slice(const uint32_t *tiles_ptr, uint32_t code_id,
                                     uint32_t kt_per_blk, uint32_t step,
                                     int use_hvx, uint32_t st_stride_u32);
 
+/* Multi-row vertical HVX PLAIN8 (code_id == 15) worker slice (whole & blk128, k=1,2,4,
+ * vectorized FP32 s_row epilogue, optional fused in-worker rot_out + out_signs). */
+void q4_fitq2_plain8_run_rows_f32(const uint8_t *w_rows,
+                                  const float   *srow_slice,
+                                  const uint8_t *out_signs_full,
+                                  const int8_t  *x_q,
+                                  const float   *x_sc,
+                                  const int32_t *x_sum,
+                                  float         *y_slice,
+                                  int32_t       *acc_tmp_512,
+                                  uint32_t       y_stride,
+                                  uint32_t       global_row0,
+                                  uint32_t       n_rows,
+                                  uint32_t       cols,
+                                  uint32_t       b_a8,
+                                  uint32_t       n_blocks,
+                                  uint32_t       step,
+                                  uint16_t       rot_out,
+                                  int            do_rot_out,
+                                  float          unit_f32,
+                                  int            use_hvx,
+                                  int            aligned_blob);
+
 /* Full FTQ2 matrix forward (supports all 16 codes fq0p5..fq6+plain8, block-128 & whole-token
  * A8, arbitrary pow2 rot_in/rot_out + signs, non-512 n_rows, row slices, and y_stride). */
 int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,

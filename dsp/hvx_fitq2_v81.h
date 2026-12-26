@@ -369,6 +369,114 @@ Q4_HVX_FITQ2_DECL_EXT_CODE(fq6);
  * across n_vecs 128B FP32 HVX vectors (0 spills, 0 qf32-phi hazards on v79/v81/v85). */
 void q4_hvx_fwht_outer_f32_v81(float *a, float *b, uint32_t n_vecs, uint32_t inv_u32);
 
+/* =========================================================================
+ * 7. Multi-Row Vertical HVX PLAIN8 (code_id == 15) Kernels & HMX Helpers
+ *    Eliminates per-128B horizontal HVX reductions (v79/v81/v85, 0 spills,
+ *    0 l2fetch, 0 XQF32 hazards):
+ *      - whole k=1 (8-row), k=2 (4-row x 2-tok), k=4 (4-row x 4-tok):
+ *        bit-exact raw int32 dot_u8 = sum_k w_u8[r,k] * a_s8[t,k] (0 int err)
+ *      - blk128 k=1 (8-row), k=2 (4-row x 2-tok), k=4 (4-row x 4-tok):
+ *        vertical vxor(0x80) + signed vrmpy + qf32 accumulation across all
+ *        n_blocks (0 inner horizontal reductions; vdeal(-4) tree at end!).
+ * ========================================================================= */
+typedef struct q4_fitq2_plain8_batch_s {
+    const float *s_a_blk;    /* @0:  [k][blk_stride] block-128 scales (NULL for whole) */
+    uint32_t     a_stride;   /* @4:  byte stride between tokens in a_s8 (>= n_vecs*128) */
+    uint32_t     blk_stride; /* @8:  element stride between tokens in s_a_blk */
+    uint32_t     out_stride; /* @12: element stride between tokens in acc_out / y_out */
+} q4_fitq2_plain8_batch_t;
+
+#ifdef __hexagon__
+_Static_assert(offsetof(q4_fitq2_plain8_batch_t, s_a_blk) == 0u,
+               "q4_fitq2_plain8_batch_t.s_a_blk offset must be 0 on Hexagon ILP32");
+_Static_assert(offsetof(q4_fitq2_plain8_batch_t, a_stride) == 4u,
+               "q4_fitq2_plain8_batch_t.a_stride offset must be 4 on Hexagon ILP32");
+_Static_assert(offsetof(q4_fitq2_plain8_batch_t, blk_stride) == 8u,
+               "q4_fitq2_plain8_batch_t.blk_stride offset must be 8 on Hexagon ILP32");
+_Static_assert(offsetof(q4_fitq2_plain8_batch_t, out_stride) == 12u,
+               "q4_fitq2_plain8_batch_t.out_stride offset must be 12 on Hexagon ILP32");
+#endif
+
+/* Whole-token PLAIN8 vertical HVX vrmpy kernels:
+ *   w_u8 & a_s8 MUST be 128B aligned; K = n_vecs * 128 (n_vecs >= 1);
+ *   k1 requires n_rows % 8 == 0; k2/k4 require n_rows % 4 == 0;
+ *   acc_out MUST be 4B aligned; outputs exact raw int32 sum(w_u8 * a_s8). */
+void q4_hvx_fitq2_plain8_whole_k1_v81(const uint8_t *w_u8,
+                                      const int8_t  *a_s8,
+                                      int32_t       *acc_out,
+                                      uint32_t       n_rows,
+                                      uint32_t       n_vecs);
+
+void q4_hvx_fitq2_plain8_whole_k2_v81(const uint8_t *w_u8,
+                                      const int8_t  *a_s8_2,
+                                      const q4_fitq2_plain8_batch_t *batch,
+                                      int32_t       *acc_out_2,
+                                      uint32_t       n_rows,
+                                      uint32_t       n_vecs);
+
+void q4_hvx_fitq2_plain8_whole_k4_v81(const uint8_t *w_u8,
+                                      const int8_t  *a_s8_4,
+                                      const q4_fitq2_plain8_batch_t *batch,
+                                      int32_t       *acc_out_4,
+                                      uint32_t       n_rows,
+                                      uint32_t       n_vecs);
+
+/* Block-128 dynamic A8 PLAIN8 vertical HVX vrmpy+qf32 kernels:
+ *   Computes y_out[t, r] = sum_{b=0}^{n_blocks-1} s_a_blk[t, b] *
+ *       sum_{j=0}^{127} ((int32_t)w_u8[r, 128b+j] - 128) * (int32_t)a_s8[t, 128b+j].
+ *   w_u8 & a_s8 MUST be 128B aligned; n_blocks >= 1 (K = n_blocks * 128);
+ *   k1 requires n_rows % 8 == 0; k2/k4 require n_rows % 4 == 0; y_out 4B aligned. */
+void q4_hvx_fitq2_plain8_blk128_k1_v81(const uint8_t *w_u8,
+                                       const int8_t  *a_s8,
+                                       const float   *s_a_blk,
+                                       float         *y_out,
+                                       uint32_t       n_rows,
+                                       uint32_t       n_blocks);
+
+void q4_hvx_fitq2_plain8_blk128_k2_v81(const uint8_t *w_u8,
+                                       const int8_t  *a_s8_2,
+                                       const q4_fitq2_plain8_batch_t *batch,
+                                       float         *y_out_2,
+                                       uint32_t       n_rows,
+                                       uint32_t       n_blocks);
+
+void q4_hvx_fitq2_plain8_blk128_k4_v81(const uint8_t *w_u8,
+                                       const int8_t  *a_s8_4,
+                                       const q4_fitq2_plain8_batch_t *batch,
+                                       float         *y_out_4,
+                                       uint32_t       n_rows,
+                                       uint32_t       n_blocks);
+
+/* Vectorized FP32 epilogues for PLAIN8 (n_rows_mult32 multiple of 32, 0 spills):
+ *   whole:  y_out[r] = ((float)(acc[r] - bias_i32) * scale_mul) * srow_f32[r]
+ *   blk128: y_io[r]  = (y_io[r] * unit_f32) * srow_f32[r] */
+void q4_hvx_fitq2_plain8_epilogue_whole_f32_v81(const int32_t *acc,
+                                                const float   *srow_f32,
+                                                float          scale_mul,
+                                                int32_t        bias_i32,
+                                                float         *y_out,
+                                                uint32_t       n_rows_mult32);
+
+void q4_hvx_fitq2_plain8_scale_f32_v81(float       *y_io,
+                                       const float *srow_f32,
+                                       float        unit_f32,
+                                       uint32_t     n_rows_mult32);
+
+/* HMX W8A8 prefill helpers for PLAIN8 (0 spills, 0 scalar VTCM):
+ *   - u8_to_s8_32x128: reads 32 rows x 128B w_u8 (stride row_stride), XORs 0x80
+ *     into exact signed int8, and splits into two [32x64] L1D tiles for
+ *     q4_hmx_pack_wgt_32x64_s8_acc_v81.
+ *   - pack_act_quad_s8: reads 4 rows x K signed int8 ([-127..127]), XORs 0x80
+ *     into u8 [1..255] (NG-ISA-12), and packs directly into HMX 64xK u8 crotons. */
+void q4_hvx_fitq2_plain8_u8_to_s8_32x128_v81(const uint8_t *w_u8_strided,
+                                             uint32_t       row_stride,
+                                             int8_t        *dst_g0_2k,
+                                             int8_t        *dst_g1_2k);
+
+void q4_hvx_fitq2_plain8_pack_act_quad_s8_v81(const int8_t *src_4xK,
+                                              void         *dst_q,
+                                              uint32_t      k_dim_mult128);
+
 #ifdef __cplusplus
 }
 #endif
