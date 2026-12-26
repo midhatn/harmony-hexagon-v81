@@ -1051,6 +1051,13 @@ static inline void q4_aud_npu_dispatch_barge_in(void) {
     q4_audio_npu_signal_barge_in();
 }
 
+static inline void q4_aud_npu_dispatch_clear_barge_in(void) {
+#if !defined(Q4_AUDIO_NPU_IMPL) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (!q4_audio_npu_clear_barge_in) return;
+#endif
+    q4_audio_npu_clear_barge_in();
+}
+
 static inline int q4_aud_npu_dispatch_gemm(q4_audio_npu_domain_t domain,
                                            const uint8_t *w_data,
                                            uint32_t qtype,

@@ -1875,7 +1875,7 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
                             uint32_t D,
                             float eps,
                             float *Y) {
-    if (!X || !weight || !Y || n_rows == 0u || D == 0u || eps <= 0.0f) {
+    if (!X || !weight || !Y || n_rows == 0u || D == 0u || !isfinite(eps) || eps <= 0.0f) {
         return Q4_HYP_ERR_ARG;
     }
 
@@ -2084,7 +2084,7 @@ int q4_audio_gemv_fitq4_fwht64(q4_cdsp_hypervisor_t *h,
                                const float *bias_opt,
                                const float *x,
                                float *y) {
-    if (!w_fitq4 || !x || !y || N == 0u || K == 0u) return Q4_HYP_ERR_ARG;
+    if (!w_fitq4 || !x || !y || N == 0u || K == 0u || K > 0xFFFFFFC0u) return Q4_HYP_ERR_ARG;
 
     q4_hyp_audio_vtcm_t av;
     int rc = aud_validate_lease(lease, &av);
@@ -2601,7 +2601,9 @@ int q4_audio_hmx_linear_stream(q4_cdsp_hypervisor_t *h,
             } else if (qtype == Q4_AUD_HMX_QT_FITQ4_FWHT64) {
                 rc = q4_audio_gemv_fitq4_fwht64(h, lease, w_rem, n_rem, K, b_rem, xm, ym);
                 if (rc == Q4_HYP_OK) continue;
-                if (rc == Q4_HYP_ERR_PREEMPTED || rc == Q4_HYP_ERR_ABORTED) return rc;
+                /* Fail closed: aud_dot_row_generic_scalar does not implement FWHT-64,
+                 * so propagate Q4_HYP_ERR_VTCM / error cleanly for lossless CPU fallback. */
+                return rc;
             }
 
             /* Exact HVX/scalar fallback for F32/F16/BF16 and non-128-aligned Q8/Q4 K. */

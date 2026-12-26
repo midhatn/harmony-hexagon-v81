@@ -2770,6 +2770,7 @@ void q4_duplex_reset(q4_duplex_engine_t *eng) {
     eng->spec_llm_done        = false;
     eng->stats.last_eot_prob  = 0.0f;
     atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
+    q4_aud_npu_dispatch_clear_barge_in();
     eng->stats.aborted = false;
     (void)duplex_bump_gen_locked(eng);
     duplex_set_state_locked(eng, Q4_DUPLEX_STATE_IDLE);
@@ -2845,6 +2846,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
     if (eng->state == Q4_DUPLEX_STATE_IDLE) {
         if (is_speech) {
             atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
+            q4_aud_npu_dispatch_clear_barge_in();
             eng->stats.aborted = false;
             duplex_ring_clear_locked(eng);
             duplex_hold_clear_locked(eng);
@@ -3050,6 +3052,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
                     duplex_hold_clear_locked(eng);
                     duplex_pb_clear_locked(eng);
                     atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
+                    q4_aud_npu_dispatch_clear_barge_in();
                     eng->stats.aborted        = false;
                     eng->spec_elapsed_ms      = 0u;
                     eng->rescore_acc_ms       = 0u;
@@ -3110,6 +3113,7 @@ static int duplex_push_audio_core(q4_duplex_engine_t *eng,
             eng->barge_silence_ms     = 0u;
             eng->stats.commits++;
             atomic_store_explicit(&eng->abort_flag, false, memory_order_release);
+            q4_aud_npu_dispatch_clear_barge_in();
             eng->stats.aborted = false;
 
             duplex_set_state_locked(eng, Q4_DUPLEX_STATE_COMMIT_SPEAK);

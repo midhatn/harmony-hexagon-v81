@@ -1151,6 +1151,67 @@ static void *worker_llm_contender(void *arg) {
     return NULL;
 }
 
+/* Round-2 [P1-2] wrapper backend that injects Q4_AUD_NPU_ABORTED on the Nth
+ * layernorm or dwconv1d call WITHOUT setting ctx->abort_requested. */
+typedef struct r2_abort_wrap_s {
+    q4_audio_npu_backend_t inner;
+    _Atomic uint32_t       ln_calls;
+    _Atomic uint32_t       dw_calls;
+    uint32_t               abort_on_ln; /* 1-based; 0 = disabled */
+    uint32_t               abort_on_dw; /* 1-based; 0 = disabled */
+} r2_abort_wrap_t;
+
+static int r2_wrap_gemm(void *ctx, q4_audio_npu_domain_t dom, const uint8_t *w, uint32_t qt,
+                        uint32_t M, uint32_t N, uint32_t K, const float *b, const float *X,
+                        float *Y, const _Atomic bool *ab) {
+    r2_abort_wrap_t *rw = (r2_abort_wrap_t *)ctx;
+    return rw->inner.gemm(rw->inner.ctx, dom, w, qt, M, N, K, b, X, Y, ab);
+}
+
+static int r2_wrap_dwconv1d(void *ctx, q4_audio_npu_domain_t dom, const float *X, const float *W,
+                            const float *b, uint32_t T, uint32_t D, uint32_t Kt, uint32_t dil,
+                            bool causal, bool edge_pad, float *Y, const _Atomic bool *ab) {
+    r2_abort_wrap_t *rw = (r2_abort_wrap_t *)ctx;
+    const uint32_t c = atomic_fetch_add_explicit(&rw->dw_calls, 1u, memory_order_acq_rel) + 1u;
+    if (rw->abort_on_dw > 0u && c == rw->abort_on_dw) return Q4_AUD_NPU_ABORTED;
+    return rw->inner.dwconv1d(rw->inner.ctx, dom, X, W, b, T, D, Kt, dil, causal, edge_pad, Y, ab);
+}
+
+static int r2_wrap_layernorm(void *ctx, q4_audio_npu_domain_t dom, const float *X, const float *W,
+                             const float *b, uint32_t R, uint32_t D, float eps, float *Y,
+                             const _Atomic bool *ab) {
+    r2_abort_wrap_t *rw = (r2_abort_wrap_t *)ctx;
+    const uint32_t c = atomic_fetch_add_explicit(&rw->ln_calls, 1u, memory_order_acq_rel) + 1u;
+    if (rw->abort_on_ln > 0u && c == rw->abort_on_ln) return Q4_AUD_NPU_ABORTED;
+    return rw->inner.layernorm(rw->inner.ctx, dom, X, W, b, R, D, eps, Y, ab);
+}
+
+static void r2_wrap_sig_barge(void *ctx) {
+    r2_abort_wrap_t *rw = (r2_abort_wrap_t *)ctx;
+    if (rw->inner.signal_barge_in) rw->inner.signal_barge_in(rw->inner.ctx);
+}
+
+static void r2_wrap_clr_barge(void *ctx) {
+    r2_abort_wrap_t *rw = (r2_abort_wrap_t *)ctx;
+    if (rw->inner.clear_barge_in) rw->inner.clear_barge_in(rw->inner.ctx);
+}
+
+/* Round-2 [P2-1] concurrent multi-drainer worker for q4_audio_npu_set_backend */
+typedef struct r2_drain_ctx_s {
+    const q4_audio_npu_backend_t *be;
+    _Atomic uint32_t              done_count;
+} r2_drain_ctx_t;
+
+static void *worker_drain_toggle(void *arg) {
+    r2_drain_ctx_t *dc = (r2_drain_ctx_t *)arg;
+    for (int i = 0; i < 40; ++i) {
+        (void)q4_audio_npu_set_backend((i & 1) ? dc->be : NULL);
+        (void)q4_audio_npu_is_available();
+    }
+    atomic_fetch_add_explicit(&dc->done_count, 1u, memory_order_release);
+    return NULL;
+}
+
 /* =========================================================================
  * 4. Main Verification Suite
  * ========================================================================= */
@@ -1542,6 +1603,171 @@ int main(void) {
               "Test 6 [4-Thread Concurrent TSan]: coh=%d st3=%d st=%d llm=%d (ops_ok=%llu preempt=%llu)",
               (int)tc.ok[0], (int)tc.ok[1], (int)tc.ok[2], (int)tc.ok[3],
               (unsigned long long)bst.ops_ok, (unsigned long long)bst.ops_preempted);
+    }
+
+    /* ---------------------------------------------------------------------
+     * Test 7: Round-2 Adversarial Regressions ([P1-1], [P1-2], [P1-3], [P2-1])
+     * --------------------------------------------------------------------- */
+    {
+        /* 7a [P1-1]: Post-barge-in ASR & SmartTurn stay LIVE on NPU, and next
+         * Supertonic-3 turn auto-clears TTS barge-in & succeeds with ZERO manual clear! */
+        q4_audio_npu_set_backend(&npu_be);
+        q4_audio_npu_clear_barge_in();
+        int16_t *t1_pcm = NULL; size_t t1_n = 0u; uint32_t t1_sr = 0u;
+        int rc_t1 = q4_tts_supertonic3_synthesize_pcm16(st3, "Turn one speech.", &st3_prm,
+                                                        &t1_pcm, &t1_n, &t1_sr, NULL);
+        free(t1_pcm);
+
+        /* Trigger TTS barge-in via production API (NO manual clear_barge_in!) */
+        q4_tts_supertonic3_request_abort(st3);
+        CHECK(rc_t1 == Q4_AUD_OK &&
+              __atomic_load_n(&bridge.dsp_abort_flag, __ATOMIC_ACQUIRE) == 1u &&
+              !q4_hyp_host_is_aborted(&coord),
+              "Test 7a [P1-1]: TTS barge-in sets dsp_abort_flag=1 without tripping global coord abort");
+
+        /* Immediately run Cohere 2.0 ASR + Smart Turn v3.2 during user barge-in speech */
+        q4_audio_npu_reset_stats();
+        q4_asr_result_t post_barge_asr;
+        memset(&post_barge_asr, 0, sizeof(post_barge_asr));
+        int rc_asr_pb = q4_asr_transcribe_pcm16(asr, pcm16_in, 4800u, 16000u, "en", &post_barge_asr);
+        q4_smart_turn_result_t post_barge_st;
+        memset(&post_barge_st, 0, sizeof(post_barge_st));
+        int rc_st_pb = q4_smart_turn_score_pcm16(st_ctx, pcm16_in, 3200u, 0.50f, &post_barge_st);
+        q4_audio_npu_stats_t pb_nst;
+        q4_audio_npu_get_stats(&pb_nst);
+        CHECK(rc_asr_pb == Q4_AUD_OK && post_barge_asr.text &&
+              strcmp(post_barge_asr.text, coh_cpu.text) == 0 &&
+              rc_st_pb == Q4_DUPLEX_OK && fabsf(post_barge_st.eot_prob - st_cpu.eot_prob) < 1e-4f &&
+              pb_nst.npu_calls_ok > 0u && pb_nst.barge_in_aborts == 0u,
+              "Test 7a [P1-1]: Post-barge ASR+SmartTurn stay on NPU (npu_ok=%llu aborts=%llu)",
+              (unsigned long long)pb_nst.npu_calls_ok, (unsigned long long)pb_nst.barge_in_aborts);
+        q4_asr_result_free(&post_barge_asr);
+
+        /* Now run Turn 2 Supertonic-3 WITHOUT any manual clear_barge_in() */
+        q4_audio_npu_reset_stats();
+        int16_t *t2_pcm = NULL; size_t t2_n = 0u; uint32_t t2_sr = 0u;
+        int rc_t2 = q4_tts_supertonic3_synthesize_pcm16(st3, "Harmony voice engine.", &st3_prm,
+                                                        &t2_pcm, &t2_n, &t2_sr, NULL);
+        q4_audio_npu_stats_t t2_nst;
+        q4_audio_npu_get_stats(&t2_nst);
+        CHECK(rc_t2 == Q4_AUD_OK && t2_pcm != NULL && t2_n == st3_i16_n_cpu &&
+              t2_nst.gemm_ok > 0u && t2_nst.barge_in_aborts == 0u &&
+              __atomic_load_n(&bridge.dsp_abort_flag, __ATOMIC_ACQUIRE) == 0u,
+              "Test 7a [P1-1]: Turn2 Supertonic-3 auto-clears barge-in & succeeds on NPU (rc=%d n=%zu gemm=%llu)",
+              rc_t2, t2_n, (unsigned long long)t2_nst.gemm_ok);
+        free(t2_pcm);
+
+        /* 7b [P1-2]: st3_layernorm & st3_dwconv1d_edge propagate Q4_AUD_NPU_ABORTED -> Q4_AUD_ERR_ABORT */
+        r2_abort_wrap_t rw;
+        memset(&rw, 0, sizeof(rw));
+        rw.inner       = npu_be;
+        rw.abort_on_ln = 2u;
+        rw.abort_on_dw = 0u;
+        atomic_init(&rw.ln_calls, 0u);
+        atomic_init(&rw.dw_calls, 0u);
+        q4_audio_npu_backend_t wrap_be;
+        memset(&wrap_be, 0, sizeof(wrap_be));
+        wrap_be.ctx             = &rw;
+        wrap_be.gemm            = r2_wrap_gemm;
+        wrap_be.dwconv1d        = r2_wrap_dwconv1d;
+        wrap_be.layernorm       = r2_wrap_layernorm;
+        wrap_be.signal_barge_in = r2_wrap_sig_barge;
+        wrap_be.clear_barge_in  = r2_wrap_clr_barge;
+        q4_audio_npu_set_backend(&wrap_be);
+
+        float *ab_pcm = NULL; size_t ab_n = 0u; uint32_t ab_sr = 0u;
+        int rc_ln_ab = q4_tts_supertonic3_synthesize_f32(st3, "Harmony voice engine.", &st3_prm,
+                                                         &ab_pcm, &ab_n, &ab_sr, NULL);
+        CHECK(rc_ln_ab == Q4_AUD_ERR_ABORT && ab_pcm == NULL && ab_n == 0u,
+              "Test 7b [P1-2]: st3_layernorm NPU abort propagates Q4_AUD_ERR_ABORT (rc=%d)", rc_ln_ab);
+        free(ab_pcm);
+
+        rw.abort_on_ln = 0u;
+        rw.abort_on_dw = 1u;
+        atomic_store_explicit(&rw.ln_calls, 0u, memory_order_release);
+        atomic_store_explicit(&rw.dw_calls, 0u, memory_order_release);
+        ab_pcm = NULL; ab_n = 0u; ab_sr = 0u;
+        int rc_dw_ab = q4_tts_supertonic3_synthesize_f32(st3, "Harmony voice engine.", &st3_prm,
+                                                         &ab_pcm, &ab_n, &ab_sr, NULL);
+        CHECK(rc_dw_ab == Q4_AUD_ERR_ABORT && ab_pcm == NULL && ab_n == 0u,
+              "Test 7b [P1-2]: st3_dwconv1d_edge NPU abort propagates Q4_AUD_ERR_ABORT (rc=%d)", rc_dw_ab);
+        free(ab_pcm);
+        q4_audio_npu_set_backend(&npu_be);
+
+        /* 7c [P1-3]: FITQ4_FWHT64 fails closed on insufficient VTCM (never returns Q4_HYP_OK w/ zeros!),
+         * rejects K > 0xFFFFFFC0u u32 wrap, and LayerNorm rejects non-finite eps. */
+        {
+            const uint32_t tiny_vtcm_b = Q4_HYP_VTCM_MIN_BYTES; /* 4 MiB minimum tier */
+            void *tiny_mem = NULL;
+            CHECK(posix_memalign(&tiny_mem, Q4_HYP_ALIGN_HMX_CROUTON, tiny_vtcm_b) == 0 && tiny_mem != NULL,
+                  "Test 7c: alloc 4 MiB VTCM for FITQ4_FWHT64 overflow fallback check");
+            if (tiny_mem) {
+                memset(tiny_mem, 0, tiny_vtcm_b);
+                q4_cdsp_hypervisor_t thyp;
+                q4_hyp_lease_t tlease;
+                memset(&thyp, 0, sizeof(thyp));
+                memset(&tlease, 0, sizeof(tlease));
+                CHECK(q4_hyp_init(&thyp, (uintptr_t)tiny_mem, tiny_vtcm_b, NULL, NULL, NULL, 1000u, 100ULL) == Q4_HYP_OK &&
+                      q4_hyp_acquire_lease(&thyp, Q4_HYP_MOD_AUDIO_ASR, 42u,
+                                           (uint32_t)q4_hyp_default_priority(Q4_HYP_MOD_AUDIO_ASR),
+                                           100ULL, &tlease) == Q4_HYP_OK,
+                      "Test 7c: init & lease 4 MiB VTCM hypervisor");
+                /* Pick K large enough that 2 * align128(align64(K) * 4) > av.conv_scratch_bytes */
+                q4_hyp_audio_vtcm_t tav;
+                int av_rc = q4_hyp_vtcm_bind_audio(&tlease.plan, &tav);
+                const uint32_t k_big = (av_rc == Q4_HYP_OK)
+                    ? (((tav.conv_scratch_bytes / 8u) + 128u) & ~63u)
+                    : 65536u;
+                const size_t nb64 = (size_t)(k_big >> 6);
+                uint8_t *w_big = (uint8_t *)calloc(4u * nb64, Q4_AUD_HMX_FITQ4_BLK_BYTES);
+                float   *x_big = (float *)calloc(k_big, sizeof(float));
+                float    y_big[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                CHECK(w_big != NULL && x_big != NULL, "Test 7c: alloc FITQ4_FWHT64 scratch");
+                if (w_big && x_big) {
+                    int frc = q4_audio_hmx_linear_stream(&thyp, &tlease, w_big,
+                                                         Q4_AUD_HMX_QT_FITQ4_FWHT64,
+                                                         1u, 4u, k_big, NULL, x_big, y_big, 0);
+                    CHECK(frc == Q4_HYP_ERR_VTCM,
+                          "Test 7c [P1-3]: FITQ4_FWHT64 oversized K=%u fails closed with Q4_HYP_ERR_VTCM (rc=%d)",
+                          k_big, frc);
+                    int wrc = q4_audio_gemv_fitq4_fwht64(&thyp, &tlease, w_big,
+                                                         1u, 0xFFFFFFE0u, NULL, x_big, y_big);
+                    CHECK(wrc == Q4_HYP_ERR_ARG,
+                          "Test 7c [P1-3]: FITQ4_FWHT64 K=0xFFFFFFE0u wrap rejected (rc=%d)", wrc);
+                    float ln_x[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+                    float ln_w[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                    float ln_y[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    int nrc1 = q4_audio_layernorm_exec(&thyp, &tlease, ln_x, ln_w, NULL, 1u, 4u, NAN, ln_y);
+                    int nrc2 = q4_audio_layernorm_exec(&thyp, &tlease, ln_x, ln_w, NULL, 1u, 4u, INFINITY, ln_y);
+                    CHECK(nrc1 == Q4_HYP_ERR_ARG && nrc2 == Q4_HYP_ERR_ARG,
+                          "Test 7c [P1-3]: LayerNorm rejects NaN/Inf eps (rc=%d,%d)", nrc1, nrc2);
+                }
+                free(w_big);
+                free(x_big);
+                (void)q4_hyp_release_lease(&thyp, &tlease, 200ULL);
+                (void)q4_hyp_shutdown(&thyp);
+                free(tiny_mem);
+            }
+        }
+
+        /* 7d [P2-1]: Multi-drainer concurrent q4_audio_npu_set_backend stress (0 deadlocks, 0 races) */
+        {
+            r2_drain_ctx_t dc;
+            dc.be = &npu_be;
+            atomic_init(&dc.done_count, 0u);
+            pthread_t dt[4];
+            bool dcr[4];
+            for (int i = 0; i < 4; ++i) {
+                dcr[i] = (pthread_create(&dt[i], NULL, worker_drain_toggle, &dc) == 0);
+            }
+            for (int i = 0; i < 4; ++i) {
+                if (dcr[i]) pthread_join(dt[i], NULL);
+            }
+            CHECK(dcr[0] && dcr[1] && dcr[2] && dcr[3] &&
+                  atomic_load_explicit(&dc.done_count, memory_order_acquire) == 4u,
+                  "Test 7d [P2-1]: 4-thread concurrent set_backend drain_waiters completes deadlock-free");
+            q4_audio_npu_set_backend(&npu_be);
+        }
     }
 
     /* Clean teardown */

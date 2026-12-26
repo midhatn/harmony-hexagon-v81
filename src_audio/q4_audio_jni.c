@@ -1012,8 +1012,8 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeTtsAbort(
     (void)env;
     (void)clazz;
     q4_audio_engine_t *eng = aud_jni_acquire(handle);
-    q4_aud_npu_dispatch_barge_in();
     if (!eng) return;
+    q4_aud_npu_dispatch_barge_in();
     q4_audio_engine_tts_abort(eng);
     aud_jni_release(handle);
 }

@@ -961,22 +961,22 @@ typedef struct q4_aud_npu_registry_s {
     pthread_cond_t         cv_idle;
     q4_audio_npu_backend_t backend;
     bool                   active;
-    bool                   draining;
+    uint32_t               drain_waiters;
     uint32_t               inflight;
     q4_audio_npu_stats_t   stats;
 } q4_aud_npu_registry_t;
 
 static q4_aud_npu_registry_t g_aud_npu_reg = {
-    .mu       = PTHREAD_MUTEX_INITIALIZER,
-    .cv_idle  = PTHREAD_COND_INITIALIZER,
-    .active   = false,
-    .draining = false,
-    .inflight = 0u
+    .mu            = PTHREAD_MUTEX_INITIALIZER,
+    .cv_idle       = PTHREAD_COND_INITIALIZER,
+    .active        = false,
+    .drain_waiters = 0u,
+    .inflight      = 0u
 };
 
 static bool aud_npu_acquire(q4_audio_npu_backend_t *out_b) {
     pthread_mutex_lock(&g_aud_npu_reg.mu);
-    if (!g_aud_npu_reg.active || g_aud_npu_reg.draining) {
+    if (!g_aud_npu_reg.active || g_aud_npu_reg.drain_waiters > 0u) {
         pthread_mutex_unlock(&g_aud_npu_reg.mu);
         return false;
     }
@@ -1006,7 +1006,7 @@ static void aud_npu_release(int rc, uint32_t op_kind) {
     if (g_aud_npu_reg.inflight > 0u) {
         g_aud_npu_reg.inflight--;
     }
-    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.draining) {
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
         pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
     }
     pthread_mutex_unlock(&g_aud_npu_reg.mu);
@@ -1014,7 +1014,7 @@ static void aud_npu_release(int rc, uint32_t op_kind) {
 
 int q4_audio_npu_set_backend(const q4_audio_npu_backend_t *backend_opt) {
     pthread_mutex_lock(&g_aud_npu_reg.mu);
-    g_aud_npu_reg.draining = true;
+    g_aud_npu_reg.drain_waiters++;
     while (g_aud_npu_reg.inflight > 0u) {
         pthread_cond_wait(&g_aud_npu_reg.cv_idle, &g_aud_npu_reg.mu);
     }
@@ -1027,14 +1027,14 @@ int q4_audio_npu_set_backend(const q4_audio_npu_backend_t *backend_opt) {
         memset(&g_aud_npu_reg.backend, 0, sizeof(g_aud_npu_reg.backend));
         g_aud_npu_reg.active  = false;
     }
-    g_aud_npu_reg.draining = false;
+    g_aud_npu_reg.drain_waiters--;
     pthread_mutex_unlock(&g_aud_npu_reg.mu);
     return Q4_AUD_OK;
 }
 
 bool q4_audio_npu_is_available(void) {
     pthread_mutex_lock(&g_aud_npu_reg.mu);
-    const bool avail = g_aud_npu_reg.active && !g_aud_npu_reg.draining;
+    const bool avail = g_aud_npu_reg.active && g_aud_npu_reg.drain_waiters == 0u;
     pthread_mutex_unlock(&g_aud_npu_reg.mu);
     return avail;
 }
@@ -1058,7 +1058,7 @@ void q4_audio_npu_signal_barge_in(void) {
     if (b.signal_barge_in) b.signal_barge_in(b.ctx);
     pthread_mutex_lock(&g_aud_npu_reg.mu);
     if (g_aud_npu_reg.inflight > 0u) g_aud_npu_reg.inflight--;
-    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.draining) {
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
         pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
     }
     pthread_mutex_unlock(&g_aud_npu_reg.mu);
@@ -1070,7 +1070,7 @@ void q4_audio_npu_clear_barge_in(void) {
     if (b.clear_barge_in) b.clear_barge_in(b.ctx);
     pthread_mutex_lock(&g_aud_npu_reg.mu);
     if (g_aud_npu_reg.inflight > 0u) g_aud_npu_reg.inflight--;
-    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.draining) {
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
         pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
     }
     pthread_mutex_unlock(&g_aud_npu_reg.mu);

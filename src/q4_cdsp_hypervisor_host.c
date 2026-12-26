@@ -722,19 +722,15 @@ void q4_hyp_host_audio_bridge_get_stats(const q4_hyp_host_audio_bridge_t *br,
 void q4_hyp_host_audio_bridge_signal_barge_in(void *ctx) {
     q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
     if (!br) return;
+    /* Scope audio barge-in strictly to the TTS abort flag so ASR & Smart Turn v3.2
+     * stay live on Hexagon NPU while capturing the user's interrupting speech. */
     __atomic_store_n(&br->dsp_abort_flag, 1u, __ATOMIC_RELEASE);
-    if (br->coord) {
-        q4_hyp_host_trigger_abort(br->coord);
-    }
 }
 
 void q4_hyp_host_audio_bridge_clear_barge_in(void *ctx) {
     q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
     if (!br) return;
     __atomic_store_n(&br->dsp_abort_flag, 0u, __ATOMIC_RELEASE);
-    if (br->coord) {
-        q4_hyp_host_clear_abort(br->coord);
-    }
 }
 
 static int hc_bridge_exec_desc(q4_hyp_host_audio_bridge_t *br,
@@ -748,8 +744,9 @@ static int hc_bridge_exec_desc(q4_hyp_host_audio_bridge_t *br,
         atomic_fetch_add_explicit(&br->ops_fallback, 1ULL, memory_order_relaxed);
         return Q4_HYP_BRIDGE_UNAVAIL;
     }
+    const bool is_tts = (domain == (uint32_t)Q4_HYP_MOD_AUDIO_TTS);
     if ((abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) ||
-        __atomic_load_n(&br->dsp_abort_flag, __ATOMIC_ACQUIRE) != 0u ||
+        (is_tts && __atomic_load_n(&br->dsp_abort_flag, __ATOMIC_ACQUIRE) != 0u) ||
         q4_hyp_host_is_aborted(br->coord)) {
         atomic_fetch_add_explicit(&br->ops_aborted, 1ULL, memory_order_relaxed);
         return Q4_HYP_BRIDGE_ABORTED;
@@ -785,7 +782,7 @@ static int hc_bridge_exec_desc(q4_hyp_host_audio_bridge_t *br,
     desc->priority         = prio;
     desc->deadline_us      = (uint32_t)Q4_HYP_DEFAULT_PREEMPT_BUDGET_US;
     desc->lease_token      = ((uint64_t)lease.lease_gen << 32) | (uint64_t)lease.owner_id;
-    desc->abort_flag_vaddr = (uint64_t)(uintptr_t)&br->dsp_abort_flag;
+    desc->abort_flag_vaddr = is_tts ? (uint64_t)(uintptr_t)&br->dsp_abort_flag : 0ULL;
 
     q4_cmd_t cmd;
     q4_cpl_t cpl;

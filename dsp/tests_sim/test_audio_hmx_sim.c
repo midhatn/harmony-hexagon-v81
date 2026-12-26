@@ -997,6 +997,10 @@ int main(void) {
         SIM_CHECK(q4_audio_hmx_linear_stream(&hyp, &lease, g_w_q8, Q4_AUD_HMX_QT_I8_PER_ROW,
                                              M_i8, N_i8, K_i8, g_bias, g_X, g_Y_got, 0) == Q4_HYP_OK,
                   "v4.1 linear_stream resumes cleanly after clearing barge-in abort");
+        SIM_CHECK(q4_audio_gemv_fitq4_fwht64(&hyp, &lease, g_w_q4, 1u, 0xFFFFFFE0u, NULL, g_X, g_Y_got) == Q4_HYP_ERR_ARG,
+                  "v4.1 FITQ4_FWHT64 rejects K > 0xFFFFFFC0u wrap");
+        SIM_CHECK(q4_audio_layernorm_exec(&hyp, &lease, g_X, g_bias, NULL, 1u, 32u, NAN, g_Y_got) == Q4_HYP_ERR_ARG,
+                  "v4.1 LayerNorm rejects NaN eps");
         printf("[V41] Cooperative preemption & <1ms external barge-in abort verified (hmx_lock_depth=%lu)\n",
                (unsigned long)hyp.hmx_lock_depth);
         fflush(stdout);
