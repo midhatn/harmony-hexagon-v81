@@ -101,6 +101,8 @@ Q4_DF_FLAG_EAGLE3_GATED_FUSION: int = 1 << 4
 Q4_DF_FLAG_DSPARK_CONF_HEAD: int = 1 << 5
 Q4_DF_FLAG_CASCADE_B16: int = 1 << 6
 Q4_DF_FLAG_MFD_TREE_B16: int = 1 << 7
+Q4_DF_FLAG_GATE_UP_INTERLEAVED_64: int = 1 << 8
+Q4_TFLAG_GATE_UP_INTERLEAVED_64: int = 1 << 12
 
 # Additive V8 tensor IDs for `.q4d` v8 directory (strictly disjoint from canonical
 # colab_quantize_qwen4_hvx._map_df_tid core IDs 100..120!)
@@ -1314,6 +1316,7 @@ def export_q4d_v8_bundle(
     *,
     codebook_qtype: str = "q8_g64",
     use_fwht_signs: bool = True,
+    interleave_gate_up_64: bool = False,
     revive_report: Optional[Dict[str, Any]] = None,
     model_name: str = "Qwen4-35B-A3B-EAGLE3-DFlash2-V8-B16",
     verify_readback: bool = True,
@@ -1328,11 +1331,22 @@ def export_q4d_v8_bundle(
       - Non-FTZ zero-subnormal `ScaleAuditStats` (`nan=0, inf=0, overflow=0, subnormal=0`)
       - 128B HVX alignment for all transformer/fusion tensors, 4096B page alignment for codebooks
       - Complete per-tensor CRC32 + header CRC32 + SHA-256 verification
+      - Optional additive `interleave_gate_up_64=True` (Gate A.4): packs each layer's
+        `W_gate` & `W_up` as one `ET_N/2=64` block-interleaved `[2*inter, hidden]` tensor under
+        `layers.{l}.mlp.gate_proj.weight` (`TID=111`, omitting separate `up_proj.weight`) with
+        `Q4_DF_FLAG_GATE_UP_INTERLEAVED_64` + `Q4_TFLAG_GATE_UP_INTERLEAVED_64`. Default `False`
+        preserves 100% backward compatibility with shipped `v4.0.0` / `v8` `.q4d` packs.
     """
     if codebook_qtype not in ("q8_0", "q8_g64", "w4_g64"):
         raise ValueError(f"Unsupported codebook_qtype={codebook_qtype!r}")
     t0 = time.perf_counter()
     cfg = model.cfg
+    if interleave_gate_up_64:
+        if (cfg.intermediate_size % 64) != 0 or (cfg.hidden_size % 256) != 0:
+            raise ValueError(
+                f"interleave_gate_up_64 requires intermediate_size%64==0 and hidden_size%256==0, "
+                f"got inter={cfg.intermediate_size}, hidden={cfg.hidden_size}"
+            )
     out_p = Path(out_q4d_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     hf_sd = model.export_hf_state_dict(dtype=torch.float32)
@@ -1346,7 +1360,14 @@ def export_q4d_v8_bundle(
     packed_entries: List[Dict[str, Any]] = []
     cb_entries: List[Dict[str, Any]] = []
 
+    skip_names = set()
+    if interleave_gate_up_64:
+        for l_idx in range(cfg.num_hidden_layers):
+            skip_names.add(f"layers.{l_idx}.mlp.up_proj.weight")
+
     for name in sorted(hf_sd.keys()):
+        if name in skip_names:
+            continue
         t = hf_sd[name].float()
         tid, lid = _map_core_dflash2_tid_layer(name)
         shape = [int(s) for s in t.shape]
@@ -1368,6 +1389,48 @@ def export_q4d_v8_bundle(
                 "fwht": 0, "ebias": cq.CANONICAL_EXP_BIAS, "flags": 0, "raw": raw, "is_cb": True,
             }
             cb_entries.append(rec)
+            continue
+
+        if interleave_gate_up_64 and name.endswith(".mlp.gate_proj.weight"):
+            up_name = name.replace(".mlp.gate_proj.weight", ".mlp.up_proj.weight")
+            if up_name not in hf_sd:
+                raise ValueError(f"Missing paired {up_name} for interleaved gate_up export")
+            t_up = hf_sd[up_name].float()
+            if list(t_up.shape) != shape or (shape[0] % 64) != 0 or (shape[1] % 256) != 0:
+                raise ValueError(f"Incompatible gate/up shapes for {name}: {shape} vs {list(t_up.shape)}")
+            w_g_rot = cq.apply_fwht(t, 64, apply_sign=use_fwht_signs)
+            _dq_g, q_g_t, s_g_t = v6a.quantize_dequant_w4_g64_exact_no_grad(w_g_rot)
+            q_g = q_g_t.reshape(shape[0], shape[1]).cpu().numpy().copy()
+            s_g = s_g_t.cpu().numpy().copy()
+            w_u_rot = cq.apply_fwht(t_up, 64, apply_sign=use_fwht_signs)
+            _dq_u, q_u_t, s_u_t = v6a.quantize_dequant_w4_g64_exact_no_grad(w_u_rot)
+            q_u = q_u_t.reshape(shape[0], shape[1]).cpu().numpy().copy()
+            s_u = s_u_t.cpu().numpy().copy()
+            sa_g = cq.audit_fp16_scales(s_g, label=name, fail_closed=True, exp_bias=cq.CANONICAL_EXP_BIAS)
+            sa_u = cq.audit_fp16_scales(s_u, label=up_name, fail_closed=True, exp_bias=cq.CANONICAL_EXP_BIAS)
+            if sa_g["subnormal"] != 0 or sa_u["subnormal"] != 0:
+                raise RuntimeError(f"Non-zero FP16 subnormals in interleaved {name}/{up_name}")
+            audit_acc.update(sa_g)
+            audit_acc.update(sa_u)
+            inter_n, hid_k = shape[0], shape[1]
+            n_blk64 = inter_n // 64
+            q_fused = np.empty((2 * inter_n, hid_k), dtype=q_g.dtype)
+            s_fused = np.empty((2 * inter_n, hid_k // 64), dtype=s_g.dtype)
+            for g_blk in range(n_blk64):
+                rs = g_blk * 64
+                rd = g_blk * 128
+                q_fused[rd : rd + 64] = q_g[rs : rs + 64]
+                q_fused[rd + 64 : rd + 128] = q_u[rs : rs + 64]
+                s_fused[rd : rd + 64] = s_g[rs : rs + 64]
+                s_fused[rd + 64 : rd + 128] = s_u[rs : rs + 64]
+            raw = cq.pack_matrix("W4", q_fused, s_fused)
+            tflags = (cq.TFLAG_FWHT_SIGNS if use_fwht_signs else 0) | Q4_TFLAG_GATE_UP_INTERLEAVED_64
+            rec = {
+                "name": name, "tid": tid, "lid": lid, "shape": [2 * inter_n, hid_k],
+                "fmt": "W4", "qtype_id": cq.FMT_META["W4"]["id"], "layout": cq.LAYOUT_HVX_TILE32,
+                "fwht": 64, "ebias": cq.CANONICAL_EXP_BIAS, "flags": tflags, "raw": raw, "is_cb": False,
+            }
+            packed_entries.append(rec)
             continue
 
         quant_w4 = (
@@ -1463,6 +1526,7 @@ def export_q4d_v8_bundle(
             "mode_embed_tid": Q4_TID_DF_V8_MODE_EMBD,
             "mode_embed_fp16_bytes": cfg.mfd_num_modes * cfg.hidden_size * 2,
         },
+        "gate_up_interleaved_64": bool(interleave_gate_up_64),
     }
     meta_bytes = json.dumps(meta_obj, sort_keys=True).encode("utf-8")
     meta_off = _align_up(cur, cq.Q4_ALIGN_HVX)
@@ -1509,6 +1573,7 @@ def export_q4d_v8_bundle(
             "layout_mode": rec["layout"],
             "fwht_block": rec["fwht"],
             "scale_exp_bias": rec["ebias"],
+            "flags": int(rec["flags"]),
             "offset": rec["offset"],
             "nbytes": rec["nbytes"],
             "crc32": rec["crc32"],
@@ -1520,6 +1585,7 @@ def export_q4d_v8_bundle(
         | Q4_DF_FLAG_DSPARK_CONF_HEAD
         | Q4_DF_FLAG_CASCADE_B16
         | Q4_DF_FLAG_MFD_TREE_B16
+        | (Q4_DF_FLAG_GATE_UP_INTERLEAVED_64 if interleave_gate_up_64 else 0)
     )
     tids8 = list(cfg.target_layer_ids) + [0, 0, 0]
     mname_b = model_name.encode("utf-8")[:127].ljust(128, b"\x00")
@@ -1590,6 +1656,7 @@ def export_q4d_v8_bundle(
             "codebook_qtype": codebook_qtype,
             "codebook_qtype_id": cb_qtype_id,
             "fwht_signs": bool(use_fwht_signs),
+            "gate_up_interleaved_64": bool(interleave_gate_up_64),
             "scale_exp_bias": cq.CANONICAL_EXP_BIAS,
             "scale_audit": audit_acc.to_dict(),
         },
@@ -1667,15 +1734,37 @@ def verify_q4d_v8_bundle(q4d_path: Path | str, manifest_path: Path | str) -> Dic
 
         tdir_off = int(fields[46])
         tdir_cnt = int(fields[47])
+        hdr_n_layers = int(fields[7])
+        hdr_inter = int(fields[9])
+        is_interleaved = bool(hflags & Q4_DF_FLAG_GATE_UP_INTERLEAVED_64)
+        man_interleaved = bool(manifest.get("quantization", {}).get("gate_up_interleaved_64", False))
+        if is_interleaved != man_interleaved:
+            raise ValueError(
+                f"Header gate_up_interleaved_64={is_interleaved} != manifest {man_interleaved}"
+            )
         if tdir_cnt != len(manifest["tensors"]):
             raise ValueError(f"Tensor count mismatch: hdr={tdir_cnt} manifest={len(manifest['tensors'])}")
         f.seek(tdir_off)
         traw = f.read(tdir_cnt * 128)
+        interleaved_gate_layers = set()
         for idx, rec in enumerate(manifest["tensors"]):
             td = struct.unpack_from(p_gsq._TDESC_FMT, traw, idx * 128)
-            fo, bs, crc_stored = int(td[0]), int(td[1]), int(td[20])
+            fo, bs, td_flags, crc_stored = int(td[0]), int(td[1]), int(td[18]), int(td[20])
             if fo != int(rec["offset"]) or bs != int(rec["nbytes"]) or crc_stored != int(rec["crc32"]):
                 raise ValueError(f"Descriptor mismatch on {rec['name']}")
+            if is_interleaved:
+                if rec["name"].endswith(".mlp.up_proj.weight"):
+                    raise ValueError(f"Unexpected separate {rec['name']} in gate_up_interleaved_64 pack")
+                if rec["name"].endswith(".mlp.gate_proj.weight"):
+                    if (td_flags & Q4_TFLAG_GATE_UP_INTERLEAVED_64) == 0:
+                        raise ValueError(f"Missing Q4_TFLAG_GATE_UP_INTERLEAVED_64 on {rec['name']}")
+                    if int(rec["n_rows"]) != 2 * hdr_inter:
+                        raise ValueError(
+                            f"Interleaved {rec['name']} n_rows={rec['n_rows']} != 2*inter={2 * hdr_inter}"
+                        )
+                    interleaved_gate_layers.add(int(rec["layer_id"]))
+            elif (td_flags & Q4_TFLAG_GATE_UP_INTERLEAVED_64) != 0:
+                raise ValueError(f"Unexpected Q4_TFLAG_GATE_UP_INTERLEAVED_64 without header flag on {rec['name']}")
             align_req = cq.Q4_ALIGN_PAGE if "codebook" in rec["name"] else cq.Q4_ALIGN_HVX
             if (fo % align_req) != 0 or fo + bs > file_size:
                 raise ValueError(f"Alignment/bounds failure on {rec['name']}")
@@ -1683,6 +1772,10 @@ def verify_q4d_v8_bundle(q4d_path: Path | str, manifest_path: Path | str) -> Dic
             payload = f.read(bs)
             if cq.crc32_u32(payload) != crc_stored:
                 raise ValueError(f"Payload CRC32 mismatch on {rec['name']}")
+        if is_interleaved and interleaved_gate_layers != set(range(hdr_n_layers)):
+            raise ValueError(
+                f"Interleaved gate_proj layers {sorted(interleaved_gate_layers)} != 0..{hdr_n_layers - 1}"
+            )
 
     return {
         "status": "PASS",
@@ -1692,6 +1785,7 @@ def verify_q4d_v8_bundle(q4d_path: Path | str, manifest_path: Path | str) -> Dic
         "block_size": block_size,
         "n_draft_tokens": n_draft,
         "tensors_verified": tdir_cnt,
+        "gate_up_interleaved_64": is_interleaved,
         "scale_audit_clean": True,
     }
 
@@ -1700,7 +1794,7 @@ def verify_q4d_v8_bundle(q4d_path: Path | str, manifest_path: Path | str) -> Dic
 # 8. CLI Entrypoint (`--self-test`)
 # =============================================================================
 
-def run_cli_self_test() -> int:
+def run_cli_self_test(*, interleave_gate_up_64: bool = False) -> int:
     """Fast synthetic end-to-end smoke check (shapes, gradients, QAT, revival, .q4d v8 export)."""
     torch.manual_seed(20261225)
     cfg = Eagle3DFlashV8Config(
@@ -1780,13 +1874,24 @@ def run_cli_self_test() -> int:
 
     with tempfile.TemporaryDirectory(prefix="eagle3_v8_selftest_") as td:
         q4d_p = Path(td) / "eagle3_dflash_v8.q4d"
-        man = export_q4d_v8_bundle(net, q4d_p, revive_report=rev, verify_readback=True)
+        man = export_q4d_v8_bundle(
+            net, q4d_p, revive_report=rev, interleave_gate_up_64=interleave_gate_up_64, verify_readback=True
+        )
         assert man["readback_verification"]["status"] == "PASS"
+        assert man["readback_verification"]["gate_up_interleaved_64"] == bool(interleave_gate_up_64)
         by_name = {t["name"]: t for t in man["tensors"]}
         assert by_name["mode_embed"]["tensor_id"] == Q4_TID_DF_V8_MODE_EMBD == 132
+        if not interleave_gate_up_64:
+            q4d_il = Path(td) / "eagle3_dflash_v8_gu64.q4d"
+            man_il = export_q4d_v8_bundle(
+                net, q4d_il, revive_report=rev, interleave_gate_up_64=True, verify_readback=True
+            )
+            assert man_il["readback_verification"]["status"] == "PASS"
+            assert man_il["readback_verification"]["gate_up_interleaved_64"] is True
         print(
             f"[PASS] eagle3_dflash_v8 --self-test: taps={man['tap_layers_0based']}, "
             f"B={man['block_size']}, MFD=1+3x5 (TID={Q4_TID_DF_V8_MODE_EMBD}), "
+            f"interleave_gu64={bool(interleave_gate_up_64)}, "
             f"tensors={man['tensor_count']}, loss={stats['total']:.4f}, "
             f"mfd_loss={mfd_stats['total']:.4f}, ece={stats['conf_ece']:.4f}"
         )
@@ -1800,9 +1905,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="Run synthetic shape/grad/QAT/revival/.q4d v8 smoke test")
     ap.add_argument("--revive-dead-codebooks", action="store_true", help="Revive zero-scale codebook groups before export")
     ap.add_argument("--w4q8-qat", action="store_true", help="Enable W4Q8 STE-QAT during smoke test")
+    ap.add_argument(
+        "--interleave-gate-up-64",
+        action="store_true",
+        help="Pack DFlash2 W_gate|W_up in Gate A.4 ET_N/2=64 column-interleaved layout (additive opt-in flag)",
+    )
     args = ap.parse_args(argv)
     if args.self_test:
-        return run_cli_self_test()
+        return run_cli_self_test(interleave_gate_up_64=args.interleave_gate_up_64)
     ap.print_help()
     return 0
 

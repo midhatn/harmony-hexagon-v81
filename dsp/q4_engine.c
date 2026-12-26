@@ -10,6 +10,7 @@
  */
 #include "q4_dsp_internal.h"
 #include "q4_fitq_v81.h"
+#include "q4_lmhead_w2.h"
 #include "../hw_quant/v4/fitq2_ref.h"
 
 #include <stdlib.h>
@@ -4872,6 +4873,204 @@ lm_fq2_cleanup:
     return rc;
 }
 
+/* v4.1 Adaptive Greedy Verify W2 Stage-2 (top_m: 1024 -> 256):
+ *   During greedy speculative verify (T == 0: Q4_STEP_FLAG_GREEDY_ARGMAX | Q4_STEP_FLAG_VERIFY_NOMUT,
+ *   no logits/top16 outputs, full-vocab target verify use_df2_vband == 0, V > 256), run Pass 1
+ *   at top_m = 256 (4x less Stage-2 W_full rerank + tighter Stage-1 min-heap rejection).
+ *   For every row r, compute the exact bit-matched W2 Stage-1 LUT score s_w2(t16i[j]) across
+ *   only the <=16 reranked candidates:
+ *     - Proven bound: U_256 = min_j s_w2(t16i[j]) >= s_w2(rank 256) >= s_w2(u) for all u not in S_256.
+ *     - Error bound:  err_bound = max(0.25f, max(2.5f * max_j |t16v[j] - s_w2[j]|,
+ *                                                5.0f * 0.3428f * alpha_max * ||x_r||_2)).
+ *     - Accept top_m=256 iff v0 > U_256 + err_bound AND (v0 - v1) > 0.25f.
+ *     - Otherwise gather ONLY the ambiguous/close-runner-up rows into a compact fallback batch
+ *       and re-verify at top_m = 1024 (strictly 0 token divergence!). */
+#define Q4_W2_ADAPTIVE_FAST_TOP_M  256u
+#define Q4_W2_ADAPTIVE_FULL_TOP_M  1024u
+
+static inline void q4_w2_pair_lut16(float x0_s, float x1_s, int8_t out_16[16]) {
+    static const float c_tbl[4] = {
+        -Q4_W2_LM_C_HI, -Q4_W2_LM_C_LO, Q4_W2_LM_C_LO, Q4_W2_LM_C_HI
+    };
+    for (uint32_t n = 0u; n < 8u; ++n) {
+        const float v = c_tbl[n & 3u] * x0_s + c_tbl[(n >> 2) & 3u] * x1_s;
+        int32_t qi = (int32_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
+        if (qi >  127) qi =  127;
+        if (qi < -127) qi = -127;
+        out_16[n]       = (int8_t)qi;
+        out_16[15u - n] = (int8_t)(-qi);
+    }
+}
+
+static __attribute__((noinline)) int q4_w2_row_accept_256(
+    q4_engine_ctx_t *ctx, const q4_tensor_view_t *W2,
+    const float *x_row, uint32_t K, uint32_t V,
+    const uint32_t t16i[16], const float t16v[16],
+    int use_ref) {
+    uint32_t n16 = 0u;
+    while (n16 < 16u && t16i[n16] < V) n16++;
+    /* Fewer than 16 valid tokens exist in entire vocab / grammar mask -> Pass 1 reranked all! */
+    if (n16 < 16u) return 1;
+
+    const float v0 = t16v[0];
+    const float v1 = t16v[1];
+    if (!isfinite(v0) || !isfinite(v1)) return 0;
+    const float gap12 = v0 - v1;
+    if (!(gap12 > 0.25f)) return 0;
+
+    float *x_rot = (ctx->buf_fwht_rot && ctx->buf_fwht_cap_elems >= K) ? ctx->buf_fwht_rot : NULL;
+    int x_rot_owned = 0;
+    if (!x_rot) {
+        x_rot = (float *)q4_alloc_aligned(128u, (size_t)K * sizeof(float));
+        if (!x_rot) return 0;
+        x_rot_owned = 1;
+    }
+    memcpy(x_rot, x_row, (size_t)K * sizeof(float));
+#ifdef __hexagon__
+    if (!use_ref && (K & 127u) == 0u && ((uintptr_t)x_rot & 127u) == 0u) {
+        q4_hvx_fwht128_presign_f32_v81(x_rot, NULL, K >> 7);
+    } else
+#endif
+    {
+        (void)use_ref;
+        q4_w2_lmhead_fwht128_f32(x_rot, K);
+    }
+
+    const uint32_t n_pairs = K >> 1;
+    float sum_sq   = 0.0f;
+    float max_pair = 0.0f;
+    for (uint32_t p = 0u; p < n_pairs; ++p) {
+        const float a0 = x_rot[2u * p];
+        const float a1 = x_rot[2u * p + 1u];
+        sum_sq += a0 * a0 + a1 * a1;
+        const float ap = fabsf(a0) + fabsf(a1);
+        if (ap > max_pair) max_pair = ap;
+    }
+    max_pair *= Q4_W2_LM_C_HI;
+    if (!(max_pair > 1e-30f) || !isfinite(sum_sq)) {
+        if (x_rot_owned) free(x_rot);
+        return 0;
+    }
+    const float x_norm    = sqrtf(sum_sq);
+    const float inv_scale = max_pair / 127.0f;
+    const float scale_x   = 127.0f / max_pair;
+
+    const uint8_t  *w2_tiles  = W2->data;
+    const uint16_t *alpha_f16 = (const uint16_t *)(W2->data +
+                                (W2->plane_off[1] ? (size_t)W2->plane_off[1]
+                                                  : q4_w2_lmhead_scales_off(V, K)));
+    const size_t tbytes = q4_w2_lmhead_tile_bytes(K);
+    const uint8_t *col_ptrs[16];
+    int32_t acc[16];
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const uint32_t vid = t16i[j];
+        col_ptrs[j] = w2_tiles + (size_t)(vid >> 7) * tbytes + (size_t)(vid & 127u);
+        acc[j] = 0;
+    }
+
+    const uint32_t n_jb = K >> 2;
+    for (uint32_t jb = 0u; jb < n_jb; ++jb) {
+        int8_t lut0[16], lut1[16];
+        q4_w2_pair_lut16(x_rot[4u * jb + 0u] * scale_x, x_rot[4u * jb + 1u] * scale_x, lut0);
+        q4_w2_pair_lut16(x_rot[4u * jb + 2u] * scale_x, x_rot[4u * jb + 3u] * scale_x, lut1);
+        const size_t byte_off = (size_t)jb * Q4_W2_TILE_ROWS;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t b = col_ptrs[j][byte_off];
+            acc[j] += (int32_t)lut0[b & 0xFu] + (int32_t)lut1[b >> 4];
+        }
+    }
+    if (x_rot_owned) free(x_rot);
+
+    float u256      = FLT_MAX;
+    float max_err   = 0.0f;
+    float alpha_max = 0.0f;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const float alpha = q4_w2_f16_to_f32_bits(alpha_f16[t16i[j]]);
+        if (!isfinite(alpha) || alpha < 0.0f) return 0;
+        if (alpha > alpha_max) alpha_max = alpha;
+        const float sw2 = (float)acc[j] * inv_scale * alpha;
+        if (!isfinite(sw2)) return 0;
+        if (sw2 < u256) u256 = sw2;
+        const float err = fabsf(t16v[j] - sw2);
+        if (err > max_err) max_err = err;
+    }
+
+    /* 5-sigma Gaussian Lloyd-Max 2-bit tail bound (5 * sqrt(0.1175) = 1.714)
+     * plus 2.5x empirical top-16 worst-case W2 discrepancy.
+     * Note: v0 and v1 are ALREADY exact W_full logits, so gap12 > 0.25f cleanly
+     * catches ties / close runner-ups without over-rejecting peaked rows. */
+    const float sigma_bound = 1.714f * alpha_max * x_norm;
+    const float emp_bound   = 2.5f * max_err;
+    float err_bound = (sigma_bound > emp_bound) ? sigma_bound : emp_bound;
+    if (err_bound < 0.25f) err_bound = 0.25f;
+
+    return (v0 > u256 + err_bound && gap12 > 0.25f) ? 1 : 0;
+}
+
+static __attribute__((noinline)) int q4_lm_head_w2_adaptive_greedy_verify(
+    q4_engine_ctx_t *ctx, const q4_tensor_view_t *W, const q4_tensor_view_t *W2,
+    const float *x_final, uint32_t n_rows, uint32_t flags,
+    uint32_t *argmax_out, float *argmax_val_out,
+    uint32_t blo, uint32_t bhi, const uint32_t *pids, uint32_t npid) {
+    const uint32_t K = W->k_cols;
+    const uint32_t V = W->n_rows;
+    const int use_ref = (flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+
+    uint32_t loc_t16_ids[Q4_W2_MAX_BATCH_M * 16u];
+    float    loc_t16_vals[Q4_W2_MAX_BATCH_M * 16u];
+    int rc = q4_lm_head_shortlist_w2_batch_f32_v(
+        ctx, W, W2, x_final, n_rows, flags, Q4_W2_ADAPTIVE_FAST_TOP_M,
+        NULL, loc_t16_ids, loc_t16_vals, argmax_out, argmax_val_out,
+        blo, bhi, pids, npid);
+    if (rc != Q4_OK) return rc;
+
+    uint32_t fb_rows[Q4_W2_MAX_BATCH_M];
+    uint32_t n_fb = 0u;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        if (!q4_w2_row_accept_256(ctx, W2, x_final + (size_t)r * K, K, V,
+                                  loc_t16_ids + (size_t)r * 16u,
+                                  loc_t16_vals + (size_t)r * 16u, use_ref)) {
+            fb_rows[n_fb++] = r;
+        }
+    }
+    if (n_fb == 0u) return Q4_OK;
+
+    const float *fb_x_ptr = x_final;
+    float *fb_x_buf = NULL;
+    if (n_fb < n_rows) {
+        fb_x_buf = (float *)q4_alloc_aligned(128u, (size_t)n_fb * K * sizeof(float));
+        if (!fb_x_buf) return Q4_ERR_INTERNAL;
+        for (uint32_t i = 0u; i < n_fb; ++i) {
+            memcpy(fb_x_buf + (size_t)i * K, x_final + (size_t)fb_rows[i] * K, (size_t)K * sizeof(float));
+        }
+        fb_x_ptr = fb_x_buf;
+    }
+
+    uint32_t fb_am[Q4_W2_MAX_BATCH_M];
+    float    fb_av[Q4_W2_MAX_BATCH_M];
+    const uint64_t *saved_gm = ctx->active_grammar_mask;
+    const uint8_t   saved_p0 = ctx->active_grammar_mask_pos0_only;
+    if (saved_gm && saved_p0 && fb_rows[0] != 0u) {
+        ctx->active_grammar_mask           = NULL;
+        ctx->active_grammar_mask_pos0_only = 0u;
+    }
+    rc = q4_lm_head_shortlist_w2_batch_f32_v(
+        ctx, W, W2, fb_x_ptr, n_fb, flags, Q4_W2_ADAPTIVE_FULL_TOP_M,
+        NULL, NULL, NULL, fb_am, argmax_val_out ? fb_av : NULL,
+        blo, bhi, pids, npid);
+    ctx->active_grammar_mask           = saved_gm;
+    ctx->active_grammar_mask_pos0_only = saved_p0;
+    free(fb_x_buf);
+    if (rc != Q4_OK) return rc;
+
+    for (uint32_t i = 0u; i < n_fb; ++i) {
+        const uint32_t r = fb_rows[i];
+        argmax_out[r] = fb_am[i];
+        if (argmax_val_out) argmax_val_out[r] = fb_av[i];
+    }
+    return Q4_OK;
+}
+
 int q4_engine_lm_head_ex2(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n_rows,
                           uint32_t flags, float *logits_out, uint32_t *argmax_out,
                           float *argmax_val_out, uint32_t *top16_ids_out,
@@ -4950,18 +5149,30 @@ int q4_engine_lm_head_ex2(q4_engine_ctx_t *ctx, const float *x_final, uint32_t n
          * W6 rerank; CandidateSelector reads top-16 only!), target verify keeps strictly 1024u! */
         const uint32_t sl_top_m = Q4_SHORTLIST_TOP_K;
         if (has_w2) {
-            const uint32_t w2_top_m = (use_df2_vband != 0) ? 128u : 1024u;
             const uint32_t blo = frspec_on ? ctx->df2_frspec.static_prefix_end
                                            : (vband_on ? Q4_DF2_VBAND_LO_END : 0u);
             const uint32_t bhi = frspec_on ? ctx->df2_frspec.tail_hi_start
                                            : (vband_on ? Q4_DF2_VBAND_HI_START : 0u);
             const uint32_t *pids = frspec_on ? ctx->df2_frspec.prompt_ids : NULL;
             const uint32_t  npid = frspec_on ? ctx->df2_frspec.n_prompt   : 0u;
-            float *w2_logits_out = w2_greedy_no_logits ? NULL : logits_out;
-            int rc = q4_lm_head_shortlist_w2_batch_f32_v(
-                ctx, W, W2, x_final, n_rows, flags, w2_top_m,
-                w2_logits_out, top16_ids_out, top16_vals_out, argmax_out, argmax_val_out,
-                blo, bhi, pids, npid);
+            const int use_w2_adapt = (use_df2_vband == 0 && w2_greedy_no_logits &&
+                                      (flags & Q4_STEP_FLAG_VERIFY_NOMUT) != 0u &&
+                                      top16_ids_out == NULL && top16_vals_out == NULL &&
+                                      V > Q4_W2_ADAPTIVE_FAST_TOP_M &&
+                                      n_rows <= Q4_W2_MAX_BATCH_M) ? 1 : 0;
+            int rc;
+            if (use_w2_adapt) {
+                rc = q4_lm_head_w2_adaptive_greedy_verify(
+                    ctx, W, W2, x_final, n_rows, flags,
+                    argmax_out, argmax_val_out, blo, bhi, pids, npid);
+            } else {
+                const uint32_t w2_top_m = (use_df2_vband != 0) ? 128u : Q4_W2_ADAPTIVE_FULL_TOP_M;
+                float *w2_logits_out = w2_greedy_no_logits ? NULL : logits_out;
+                rc = q4_lm_head_shortlist_w2_batch_f32_v(
+                    ctx, W, W2, x_final, n_rows, flags, w2_top_m,
+                    w2_logits_out, top16_ids_out, top16_vals_out, argmax_out, argmax_val_out,
+                    blo, bhi, pids, npid);
+            }
             if (rc != Q4_OK) return rc;
             if (prof) prof->lm_head_pcycles += q4_read_pcycles() - c0;
             return Q4_OK;

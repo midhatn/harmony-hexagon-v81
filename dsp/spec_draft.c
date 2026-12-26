@@ -15,10 +15,32 @@
  *          (supports both mapped codebooks and 0-RAM O_DIRECT host_row_fn callbacks!)
  */
 #include "q4_dsp_internal.h"
+#include "q4_act_l1d.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <float.h>
+
+/* Gate A.4 (v4.1): Additive ET_N/2=64 column-interleaved W_gate|W_up flags
+ * (100% backward-compatible with shipped v4.0.0 / v8 non-interleaved .q4d packs;
+ * bit 8 of q4_dflash2_header_t.flags & bit 12 of q4_tensor_desc_t.flags are free). */
+#ifndef Q4_DF_FLAG_GATE_UP_INTERLEAVED_64
+#define Q4_DF_FLAG_GATE_UP_INTERLEAVED_64   (1u << 8)
+#endif
+#ifndef Q4_TFLAG_GATE_UP_INTERLEAVED_64
+#define Q4_TFLAG_GATE_UP_INTERLEAVED_64     (1u << 12)
+#endif
+
+static inline int df_is_gate_up_interleaved_64(const q4_engine_ctx_t *ctx,
+                                               const q4_tensor_view_t *w_gate,
+                                               uint32_t inter) {
+    if (!w_gate || !w_gate->data || inter == 0u || (inter & 63u) != 0u) return 0;
+    if (w_gate->n_rows != 2u * inter || w_gate->k_cols != Q4_HIDDEN_SIZE) return 0;
+    const int hdr_flag = (ctx && ctx->df_hdr &&
+                          (ctx->df_hdr->flags & Q4_DF_FLAG_GATE_UP_INTERLEAVED_64) != 0u) ? 1 : 0;
+    const int t_flag   = ((w_gate->flags & Q4_TFLAG_GATE_UP_INTERLEAVED_64) != 0u) ? 1 : 0;
+    return (hdr_flag || t_flag) ? 1 : 0;
+}
 
 #ifdef __hexagon__
 static inline void *sp_alloc128(size_t bytes) {
@@ -967,6 +989,338 @@ static void df_swiglu_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
                                 j->xq + (size_t)b * inter,
                                 j->xd + (size_t)b * ng,
                                 j->xs + (size_t)b * ng);
+    }
+}
+
+/* Gate A.4 (v4.1): Fused ET_N/2=64 column-interleaved W_gate|W_up -> L1D SwiGLU
+ * -> direct FWHT-64 -> Q8_G64 directly into ctx->act_q8_buf/act_d_buf/act_sum_buf!
+ * Eliminates 100% of mg/mu FP32 DDR round-trips (384-768 KiB/layer, 1.92-3.84 MiB/step)
+ * while retaining full 2-slot VTCM async uDMA ping-pong + w_down chain preload. */
+static inline float df_exp2_neg(int8_t bias) {
+    if (bias == 0) return 1.0f;
+    int32_t e = 127 - (int32_t)bias;
+    if (e < 1) e = 1;
+    if (e > 254) e = 254;
+    uint32_t u = (uint32_t)e << 23;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline int df_ptr_is_ddr(const q4_vtcm_arena_t *vtcm, const void *ptr) {
+    if (!vtcm || !vtcm->base || vtcm->usable_size == 0u) return 1;
+    const uintptr_t p  = (uintptr_t)ptr;
+    const uintptr_t lo = (uintptr_t)vtcm->base;
+    const uintptr_t hi = lo + (uintptr_t)vtcm->usable_size;
+    return (p < lo || p >= hi) ? 1 : 0;
+}
+
+typedef struct __attribute__((aligned(64))) {
+    q4_engine_ctx_t *ctx;
+    q4_dma_ctx_t    *dma;
+    const uint8_t   *w_base;         /* 128B aligned interleaved [2*inter, 2048] TILE32 */
+    const float     *xc;             /* [B, 2048] 128B aligned input activations */
+    float           *x_rot;          /* [B, 2048] 128B aligned scratch (ao) for FWHT-64 */
+    uint8_t         *act_l1d;        /* [B, 2304 B] 128B aligned compact L1D slab (o_proj) */
+    int8_t          *xq_out;         /* ctx->act_q8_buf  [B, inter] */
+    float           *xd_out;         /* ctx->act_d_buf   [B, inter/64] */
+    int32_t         *xs_out;         /* ctx->act_sum_buf [B, inter/64] */
+    uint8_t         *vbuf[2];        /* vtcm->moe.expert_buf[0..1] when use_udma != 0 */
+    const uint8_t   *chain_src;      /* optional w_dn chunk-0 preload on last chunk */
+    uint32_t         chain_bytes;
+    uint32_t         chain_vslot_out;
+    uint32_t         B;
+    uint32_t         inter;
+    uint32_t         n_blk64;        /* inter / 64 */
+    uint32_t         tbytes;         /* bytes per TILE32 (32 rows x K=2048) */
+    uint32_t         blk_bytes;      /* 4 * tbytes (64 gate + 64 up rows) */
+    uint32_t         chunk_blks;
+    uint32_t         n_chunks;
+    uint16_t         w_gu_qtype;     /* Q4_QT_HVX_W4_G64 or Q4_QT_HVX_Q8_G64 */
+    uint16_t         w_gu_fwht;      /* 0 or 64 */
+    uint32_t         w_gu_flags;
+    uint32_t         w_gu_fwht_seed;
+    uint16_t         w_dn_fwht;      /* 0 or 64 */
+    uint16_t         use_udma;
+    uint32_t         w_dn_flags;
+    uint32_t         w_dn_fwht_seed;
+    float            inv_sh;
+    q4_submk_barrier_t bar;
+    uint32_t         ready_seq  __attribute__((aligned(64)));
+    uint32_t         done_total __attribute__((aligned(64)));
+} df_gu64_job_t;
+
+static __attribute__((noinline)) void df_gu64_block_exec(const df_gu64_job_t *j,
+                                                         uint32_t wid,
+                                                         uint32_t g,
+                                                         const uint8_t *blk_ptr) {
+    /* All per-worker scratch stays < 10 KiB in L1D (0 large stack arrays, 128B aligned). */
+    float   *wbase = j->ctx->worker_dq + (size_t)wid * 12288u;
+    float   *g_loc = wbase +    0u;                   /* [10][64] = 2,560 B */
+    float   *u_loc = wbase +  640u;                   /* [10][64] = 2,560 B */
+    int32_t *dots4 = (int32_t *)(wbase + 1280u);      /* 8*4*32   = 4,096 B */
+    int8_t  *q_tmp = (int8_t  *)(wbase + 2304u);      /* 10*64    =   640 B */
+    float   *d_tmp = wbase + 2464u;                   /* 32 f32   =   128 B */
+    int32_t *s_tmp = (int32_t *)(wbase + 2496u);      /* 32 i32   =   128 B */
+
+    const int      is_w4  = (j->w_gu_qtype == Q4_QT_HVX_W4_G64) ? 1 : 0;
+    const uint32_t bias_c = is_w4 ? 15u : 0u;
+    const uint32_t tbytes = j->tbytes;
+    const uint32_t xs     = Q4_ACT_L1D_G64_K2048_STRIDE;
+    const uint32_t ng     = j->inter >> 6;
+    const float    inv_sh = j->inv_sh;
+    float          out_m4[Q4_ACT_L1D_MAX_M * 4u];
+
+    for (uint32_t t0 = 0u; t0 < j->B; t0 += 8u) {
+        const uint32_t bm = (j->B - t0 > 8u) ? 8u : (j->B - t0);
+        const uint8_t *slab_base = j->act_l1d + (size_t)t0 * xs;
+
+        for (uint32_t half = 0u; half < 2u; half++) {
+            float *dst_loc = (half == 0u) ? g_loc : u_loc;
+            for (uint32_t ti = 0u; ti < 2u; ti++) {
+                const uint8_t *tile    = blk_ptr + (size_t)(half * 2u + ti) * tbytes;
+                const uint32_t ch_base = ti * 32u;
+                for (uint32_t tr = 0u; tr < 32u; tr += 4u) {
+                    const uint16_t *sr0 = is_w4
+                        ? (const uint16_t *)(tile + (size_t)16u * 2048u + (size_t)tr * 32u * 2u)
+                        : (const uint16_t *)(tile + (size_t)32u * 2048u + (size_t)tr * 32u * 2u);
+                    for (uint32_t s0 = 0u; s0 < bm; ) {
+                        uint32_t step = 1u;
+                        if (is_w4 && s0 + 8u <= bm) step = 8u;
+                        else if (s0 + 6u <= bm)     step = 6u;
+                        else if (s0 + 4u <= bm)     step = 4u;
+                        else if (s0 + 2u <= bm)     step = 2u;
+                        const uint8_t *slab_s0 = slab_base + (size_t)s0 * xs;
+                        if (is_w4) {
+                            const uint8_t *qr0 = tile + (size_t)tr * 1024u;
+                            if (step == 8u) {
+                                q4_hvx_dot_t32_w4_2048_2rows_k8_v81(qr0, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k8_v81(qr0 + 2048u, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4 + 64u);
+                            } else if (step == 6u) {
+                                q4_hvx_dot_t32_w4_2048_2rows_k6_l1d_v81(qr0, 1024u, slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k6_l1d_v81(qr0 + 2048u, 1024u, slab_s0, xs, 1u, dots4 + 64u);
+                            } else if (step == 4u) {
+                                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0 + 2048u, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4 + 64u);
+                            } else if (step == 2u) {
+                                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0 + 2048u, 1024u, (const int8_t *)slab_s0, xs, 1u, dots4 + 64u);
+                            } else {
+                                q4_hvx_dot_t32_w4_2048_4rows_v81(qr0, 1024u, (const int8_t *)slab_s0, 1u, dots4);
+                            }
+                        } else {
+                            const int8_t *qr0 = (const int8_t *)(tile + (size_t)tr * 2048u);
+                            if (step == 6u) {
+                                q4_hvx_dot_t32_q8_2048_2rows_k6_l1d_v81(qr0, 2048u, slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_q8_2048_2rows_k6_l1d_v81(qr0 + 4096u, 2048u, slab_s0, xs, 1u, dots4 + 64u);
+                            } else if (step == 4u) {
+                                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(qr0, 2048u, (const int8_t *)slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_q8_2048_2rows_k4_v81(qr0 + 4096u, 2048u, (const int8_t *)slab_s0, xs, 1u, dots4 + 64u);
+                            } else if (step == 2u) {
+                                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(qr0, 2048u, (const int8_t *)slab_s0, xs, 1u, dots4);
+                                q4_hvx_dot_t32_q8_2048_2rows_k2_v81(qr0 + 4096u, 2048u, (const int8_t *)slab_s0, xs, 1u, dots4 + 64u);
+                            } else {
+                                q4_hvx_dot_t32_q8_2048_4rows_v81(qr0, 2048u, (const int8_t *)slab_s0, 1u, dots4);
+                            }
+                        }
+                        q4_hvx_scale_dot_g64_k2048_4rows_m_l1d_v81(
+                            dots4, slab_s0, sr0, (step << 16) | bias_c, inv_sh, out_m4);
+                        for (uint32_t s = 0u; s < step; s++) {
+                            float *dy = dst_loc + (size_t)(s0 + s) * 64u + ch_base + tr;
+                            const float *o4 = out_m4 + (size_t)s * 4u;
+                            dy[0] = o4[0]; dy[1] = o4[1]; dy[2] = o4[2]; dy[3] = o4[3];
+                        }
+                        s0 += step;
+                    }
+                }
+            }
+        }
+
+        /* Fused L1D SwiGLU -> FWHT-64 -> Q8_G64 directly into act_q8_buf/d_buf/sum_buf! */
+        if (bm & 1u) {
+            memset(g_loc + (size_t)bm * 64u, 0, 64u * sizeof(float));
+            memset(u_loc + (size_t)bm * 64u, 0, 64u * sizeof(float));
+        }
+        const uint32_t bm_pad = (bm + 1u) & ~1u;
+        const uint32_t n_el   = bm_pad * 64u; /* always a multiple of 128! */
+        q4_hvx_silu_mul_f32_v81(g_loc, u_loc, n_el);
+        if (j->w_dn_fwht == 64u) {
+            q4_fwht64_apply_hvx(g_loc, n_el, j->w_dn_flags, j->w_dn_fwht_seed);
+        }
+        q4_hvx_quant_q8_g64_v81(g_loc, n_el, q_tmp, d_tmp, s_tmp);
+        for (uint32_t s = 0u; s < bm; s++) {
+            const uint32_t tb = t0 + s;
+            memcpy(j->xq_out + (size_t)tb * j->inter + (size_t)g * 64u,
+                   q_tmp + (size_t)s * 64u, 64u);
+            j->xd_out[(size_t)tb * ng + g] = d_tmp[s];
+            j->xs_out[(size_t)tb * ng + g] = s_tmp[s];
+        }
+    }
+}
+
+static void df_gu64_swiglu_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
+    df_gu64_job_t *j = (df_gu64_job_t *)arg;
+    uint32_t seq = 0u;
+
+    /* Phase 0: Parallel FWHT-64 (optional) + compact L1D Q8_G64 activation packing (overlaps uDMA chunk 0!). */
+    for (uint32_t b = wid; b < j->B; b += nw) {
+        const float *src_b = j->xc + (size_t)b * Q4_HIDDEN_SIZE;
+        if (j->w_gu_fwht == 64u) {
+            float *rot_b = j->x_rot + (size_t)b * Q4_HIDDEN_SIZE;
+            memcpy(rot_b, src_b, (size_t)Q4_HIDDEN_SIZE * sizeof(float));
+            q4_fwht64_apply_hvx(rot_b, Q4_HIDDEN_SIZE, j->w_gu_flags, j->w_gu_fwht_seed);
+            src_b = rot_b;
+        }
+        q4_hvx_quant_q8_g64_l1d_v81(src_b, 1u, Q4_HIDDEN_SIZE,
+                                    j->act_l1d + (size_t)b * Q4_ACT_L1D_G64_K2048_STRIDE);
+    }
+    if (nw > 1u) {
+        if (q4_submk_barrier(&j->bar, wid, nw - 1u, &seq) != Q4_OK) return;
+    }
+
+    if (!j->use_udma) {
+        for (uint32_t g = wid; g < j->n_blk64; g += nw) {
+            df_gu64_block_exec(j, wid, g, j->w_base + (size_t)g * j->blk_bytes);
+        }
+        return;
+    }
+
+    const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
+    for (uint32_t ci = 0u; ci < j->n_chunks; ci++) {
+        const uint32_t cur      = ci & 1u;
+        const uint32_t nxt      = cur ^ 1u;
+        const uint32_t g0       = ci * j->chunk_blks;
+        const uint32_t rem      = j->n_blk64 - g0;
+        const uint32_t cur_blks = (rem < j->chunk_blks) ? rem : j->chunk_blks;
+
+        if (wid == 0u) {
+            if (ci > 0u && n_other > 0u) {
+                const uint32_t need = ci * n_other;
+                while (__atomic_load_n(&j->done_total, __ATOMIC_ACQUIRE) < need) {
+                    __asm__ volatile("pause(#8)" ::: "memory");
+                }
+            }
+            if (ci + 1u < j->n_chunks) {
+                const uint32_t ng0    = g0 + j->chunk_blks;
+                const uint32_t nrem   = j->n_blk64 - ng0;
+                const uint32_t nblks  = (nrem < j->chunk_blks) ? nrem : j->chunk_blks;
+                const uint32_t nbytes = nblks * j->blk_bytes;
+                const uint8_t *nsrc   = j->w_base + (size_t)ng0 * j->blk_bytes;
+                if (q4_dma_link_1d(j->dma, cur, nxt, j->vbuf[nxt], nsrc, nbytes, 1) != Q4_OK) {
+                    memcpy(j->vbuf[nxt], nsrc, nbytes);
+                }
+            } else if (j->chain_src && j->chain_bytes > 0u) {
+                if (q4_dma_link_1d(j->dma, cur, nxt, j->vbuf[nxt],
+                                   j->chain_src, j->chain_bytes, 1) == Q4_OK) {
+                    j->chain_vslot_out = nxt;
+                }
+            }
+            (void)q4_dma_wait_slot(j->dma, cur);
+            __atomic_store_n(&j->ready_seq, ci + 1u, __ATOMIC_RELEASE);
+            for (uint32_t lg = 0u; lg < cur_blks; lg += nw) {
+                df_gu64_block_exec(j, 0u, g0 + lg, j->vbuf[cur] + (size_t)lg * j->blk_bytes);
+            }
+        } else {
+            const uint32_t want = ci + 1u;
+            while (__atomic_load_n(&j->ready_seq, __ATOMIC_ACQUIRE) < want) {
+                __asm__ volatile("pause(#8)" ::: "memory");
+            }
+            for (uint32_t lg = wid; lg < cur_blks; lg += nw) {
+                df_gu64_block_exec(j, wid, g0 + lg, j->vbuf[cur] + (size_t)lg * j->blk_bytes);
+            }
+            (void)__atomic_fetch_add(&j->done_total, 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static __attribute__((noinline)) void df_gu64_swiglu_q8_run(q4_engine_ctx_t *ctx,
+                                                            const q4_tensor_view_t *w_gu,
+                                                            const q4_tensor_view_t *w_dn,
+                                                            const float *xc,
+                                                            float *x_rot_scratch,
+                                                            uint8_t *act_l1d_scratch,
+                                                            uint32_t B,
+                                                            uint32_t inter,
+                                                            uint32_t step_flags,
+                                                            uint32_t nw) {
+    const uint32_t tbytes    = (uint32_t)q4_tile32_bytes(w_gu->qtype, Q4_HIDDEN_SIZE);
+    const uint32_t blk_bytes = 4u * tbytes;
+    const uint32_t n_blk64   = inter >> 6;
+
+    df_gu64_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.ctx             = ctx;
+    job.w_base          = w_gu->data;
+    job.xc              = xc;
+    job.x_rot           = x_rot_scratch;
+    job.act_l1d         = act_l1d_scratch;
+    job.xq_out          = ctx->act_q8_buf;
+    job.xd_out          = ctx->act_d_buf;
+    job.xs_out          = ctx->act_sum_buf;
+    job.chain_vslot_out = 0xFFFFFFFFu;
+    job.B               = B;
+    job.inter           = inter;
+    job.n_blk64         = n_blk64;
+    job.tbytes          = tbytes;
+    job.blk_bytes       = blk_bytes;
+    job.w_gu_qtype      = w_gu->qtype;
+    job.w_gu_fwht       = w_gu->fwht_block_size;
+    job.w_gu_flags      = w_gu->flags;
+    job.w_gu_fwht_seed  = w_gu->fwht_seed;
+    job.w_dn_fwht       = w_dn->fwht_block_size;
+    job.w_dn_flags      = w_dn->flags;
+    job.w_dn_fwht_seed  = w_dn->fwht_seed;
+    job.inv_sh          = df_exp2_neg(w_gu->scale_exp_bias);
+    q4_submk_barrier_init(&job.bar);
+
+    q4_vtcm_arena_t *vtcm = ctx->sess ? q4_session_vtcm(ctx->sess) : NULL;
+    q4_dma_ctx_t    *dma  = ctx->sess ? q4_session_dma(ctx->sess)  : NULL;
+    if (!ctx->dma_busy_moe && vtcm && dma && dma->udma_enabled &&
+        vtcm->moe.expert_buf[0] && vtcm->moe.expert_buf[1] &&
+        ((uintptr_t)vtcm->moe.expert_buf[0] & 127u) == 0u &&
+        ((uintptr_t)vtcm->moe.expert_buf[1] & 127u) == 0u &&
+        df_ptr_is_ddr(vtcm, w_gu->data)) {
+        const uint32_t slot_cap = (vtcm->moe.expert_buf_bytes < 0x00FFFFFFu)
+                                ? vtcm->moe.expert_buf_bytes : 0x00FFFFFFu;
+        const uint32_t max_blks = slot_cap / blk_bytes;
+        if (n_blk64 >= 2u && max_blks >= 1u) {
+            uint32_t chunk_blks = (nw > 0u) ? nw : 1u;
+            if (chunk_blks > max_blks) chunk_blks = max_blks;
+            if (chunk_blks > (n_blk64 >> 1)) chunk_blks = n_blk64 >> 1;
+            if (chunk_blks == 0u) chunk_blks = 1u;
+            const uint32_t c0_bytes = chunk_blks * blk_bytes;
+            q4_vtcm_preload_drain(ctx);
+            if (q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0],
+                                     w_gu->data, c0_bytes, 1) == Q4_OK) {
+                job.dma        = dma;
+                job.vbuf[0]    = vtcm->moe.expert_buf[0];
+                job.vbuf[1]    = vtcm->moe.expert_buf[1];
+                job.chunk_blks = chunk_blks;
+                job.n_chunks   = (n_blk64 + chunk_blks - 1u) / chunk_blks;
+                job.use_udma   = 1u;
+                if (w_dn->data && ((uintptr_t)w_dn->data & 127u) == 0u &&
+                    df_ptr_is_ddr(vtcm, w_dn->data)) {
+                    const uint32_t cb = q4_udma_first_chunk_bytes(ctx, w_dn, Q4_HIDDEN_SIZE, B, step_flags);
+                    if (cb > 0u && cb <= slot_cap) {
+                        job.chain_src   = w_dn->data;
+                        job.chain_bytes = cb;
+                    }
+                }
+            }
+        }
+    }
+
+    if (nw > 1u) {
+        q4_pool_dispatch(ctx->sess, df_gu64_swiglu_q8_worker, &job);
+    } else {
+        df_gu64_swiglu_q8_worker(&job, 0u, 1u);
+    }
+    if (job.use_udma && job.chain_vslot_out <= 1u) {
+        ctx->vtcm_preload.src_ptr   = job.chain_src;
+        ctx->vtcm_preload.src_va64  = 0ULL;
+        ctx->vtcm_preload.vslot_idx = job.chain_vslot_out;
+        ctx->vtcm_preload.bytes     = job.chain_bytes;
+        ctx->vtcm_preload.inflight  = 1u;
     }
 }
 
@@ -2073,48 +2427,90 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
             df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
         }
 
-        /* 7. SwiGLU MLP (shared FWHT-64 + single Q8 quant across gate+up, + v4.1 fused SwiGLU+FWHT64+Q8_G64 -> down_proj!) */
-        q4_linear_pair_shared_x(ctx,
-                                df_lay(ctx, l, Q4_TID_DF_GATE_PROJ), inter, mg, inter,
-                                df_lay(ctx, l, Q4_TID_DF_UP_PROJ),   inter, mu, inter,
-                                xc, B, step_flags);
+        /* 7. SwiGLU MLP:
+         *    - Gate A.4 (v4.1): When Q4_DF_FLAG_GATE_UP_INTERLEAVED_64 / Q4_TFLAG_GATE_UP_INTERLEAVED_64
+         *      is present (ET_N/2=64 block-interleaved W_gate|W_up in DF_GATE_PROJ), fuse
+         *      [W_gate|W_up -> L1D SwiGLU -> FWHT-64 -> Q8_G64] directly into act_q8_buf with
+         *      ZERO mg/mu DDR traffic (-192..384 KiB/layer per tensor)!
+         *    - Legacy non-interleaved .q4d packs remain 100% untouched & bit-exact. */
         {
-            const q4_tensor_view_t *w_dn = df_lay(ctx, l, Q4_TID_DF_DOWN_PROJ);
+            const q4_tensor_view_t *w_gate = df_lay(ctx, l, Q4_TID_DF_GATE_PROJ);
+            const q4_tensor_view_t *w_up   = df_lay(ctx, l, Q4_TID_DF_UP_PROJ);
+            const q4_tensor_view_t *w_dn   = df_lay(ctx, l, Q4_TID_DF_DOWN_PROJ);
+            const int gu_il64 = df_is_gate_up_interleaved_64(ctx, w_gate, inter);
+            int fused_gu64_done = 0;
+
 #ifdef __hexagon__
-            if (!use_r && !ctx->dma_busy_moe &&
-                ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
-                B <= ctx->act_q8_cap_k &&
+            if (gu_il64 && !use_r && !ctx->dma_busy_moe &&
+                ctx->worker_dq && ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
+                B <= ctx->act_q8_cap_k && inter <= 12288u &&
+                w_gate->scale_exp_bias >= 0 &&
+                (w_gate->qtype == Q4_QT_HVX_W4_G64 || w_gate->qtype == Q4_QT_HVX_Q8_G64) &&
+                df_can_tile32_full(w_gate, Q4_HIDDEN_SIZE) &&
                 df_can_tile32_full(w_dn, inter) &&
-                (w_dn->fwht_block_size == 0u || w_dn->fwht_block_size == 64u) &&
-                (((uintptr_t)mg | (uintptr_t)mu) & 127u) == 0u) {
-                df_swiglu_q8_job_t sj = {
-                    mg, mu, ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
-                    B, inter, w_dn->fwht_block_size, w_dn->flags, w_dn->fwht_seed
-                };
-                if (B >= 2u && nw > 1u) {
-                    q4_pool_dispatch(ctx->sess, df_swiglu_q8_worker, &sj);
-                } else {
-                    df_swiglu_q8_worker(&sj, 0u, 1u);
-                }
+                (w_gate->fwht_block_size == 0u || w_gate->fwht_block_size == 64u) &&
+                (w_dn->fwht_block_size == 0u || w_dn->fwht_block_size == 64u)) {
+                /* ao & o_proj are 128B-aligned and completely dead during Step 7! */
+                df_gu64_swiglu_q8_run(ctx, w_gate, w_dn, xc, ao, (uint8_t *)o_proj,
+                                      B, inter, step_flags, nw);
                 q4_linear_t32_prequant_f32(ctx, w_dn, 0u, 2048u,
                                            ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
                                            B, step_flags, o_proj, 2048u);
-            } else
+                fused_gu64_done = 1;
+            }
 #endif
-            {
+            if (!fused_gu64_done) {
+                if (gu_il64) {
+                    /* Portable C11 / host-ref / non-W4Q8 fallback for ET_N/2=64 interleaved packs. */
+                    const uint32_t n_blk64 = inter >> 6;
+                    for (uint32_t g = 0u; g < n_blk64; g++) {
+                        q4_linear_f32(ctx, w_gate, xc, B, g * 128u,       64u, step_flags,
+                                      mg + (size_t)g * 64u, inter);
+                        q4_linear_f32(ctx, w_gate, xc, B, g * 128u + 64u, 64u, step_flags,
+                                      mu + (size_t)g * 64u, inter);
+                    }
+                } else {
+                    q4_linear_pair_shared_x(ctx,
+                                            w_gate, inter, mg, inter,
+                                            w_up,   inter, mu, inter,
+                                            xc, B, step_flags);
+                }
 #ifdef __hexagon__
-                if (!use_r && nw > 1u) {
-                    df_silu_job_t sj = { mg, mu, B * inter };
-                    q4_pool_dispatch(ctx->sess, df_silu_mul_worker, &sj);
-                } else if (!use_r && ((B * inter) & 31u) == 0u &&
-                           ((uintptr_t)mg & 127u) == 0u && ((uintptr_t)mu & 127u) == 0u) {
-                    q4_hvx_silu_mul_f32_v81(mg, mu, B * inter);
+                if (!use_r && !ctx->dma_busy_moe &&
+                    ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
+                    B <= ctx->act_q8_cap_k &&
+                    df_can_tile32_full(w_dn, inter) &&
+                    (w_dn->fwht_block_size == 0u || w_dn->fwht_block_size == 64u) &&
+                    (((uintptr_t)mg | (uintptr_t)mu) & 127u) == 0u) {
+                    df_swiglu_q8_job_t sj = {
+                        mg, mu, ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
+                        B, inter, w_dn->fwht_block_size, w_dn->flags, w_dn->fwht_seed
+                    };
+                    if (B >= 2u && nw > 1u) {
+                        q4_pool_dispatch(ctx->sess, df_swiglu_q8_worker, &sj);
+                    } else {
+                        df_swiglu_q8_worker(&sj, 0u, 1u);
+                    }
+                    q4_linear_t32_prequant_f32(ctx, w_dn, 0u, 2048u,
+                                               ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
+                                               B, step_flags, o_proj, 2048u);
                 } else
 #endif
                 {
-                    for (size_t i = 0; i < (size_t)B * inter; i++) mg[i] = sp_silu(mg[i]) * mu[i];
+#ifdef __hexagon__
+                    if (!use_r && nw > 1u) {
+                        df_silu_job_t sj = { mg, mu, B * inter };
+                        q4_pool_dispatch(ctx->sess, df_silu_mul_worker, &sj);
+                    } else if (!use_r && ((B * inter) & 31u) == 0u &&
+                               ((uintptr_t)mg & 127u) == 0u && ((uintptr_t)mu & 127u) == 0u) {
+                        q4_hvx_silu_mul_f32_v81(mg, mu, B * inter);
+                    } else
+#endif
+                    {
+                        for (size_t i = 0; i < (size_t)B * inter; i++) mg[i] = sp_silu(mg[i]) * mu[i];
+                    }
+                    q4_linear_f32(ctx, w_dn, mg, B, 0u, 2048u, step_flags, o_proj, 2048u);
                 }
-                q4_linear_f32(ctx, w_dn, mg, B, 0u, 2048u, step_flags, o_proj, 2048u);
             }
         }
         /* Wave 1K/150 D2b: FUSED (mlp_conv finish + residual H + next input_layernorm / final DF_NORM)! */
