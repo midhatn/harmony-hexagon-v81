@@ -128,6 +128,11 @@ static bool mock_q4au_add_tensor(mock_q4au_t *m,
         }
         q4_aud_repack_q5_0_to_4x4(tmp_q5, buf, (uint32_t)outer, inner);
         free(tmp_q5);
+    } else if (qtype == (uint32_t)Q4_AUD_QT_FITQ4_FWHT64) {
+        const size_t rstride = ((size_t)(inner + 63u) / 64u) * Q4_AUD_FITQ4_BLOCK_BYTES;
+        for (size_t r = 0u; r < outer; r++) {
+            q4_aud_quantize_fitq4_fwht64(vals_f32 + r * inner, buf + r * rstride, inner);
+        }
     }
 
     mock_tensor_t *t = &m->tensors[m->n_tensors++];
@@ -5122,6 +5127,610 @@ static void test_community_audio_bugfixes(void) {
     }
 }
 
+/* =========================================================================
+ * Test 15: v4.1 Cohere 2.0 Q4_AUD_QT_FITQ4_FWHT64 & Lossless Draft-Verify
+ * ========================================================================= */
+
+typedef struct fitq4_mt_arg_s {
+    int            pool_idx;
+    const uint8_t *w_fitq4;
+    const float   *x;
+    const float   *bias;
+    const float   *ref_y;
+    uint32_t       M;
+    uint32_t       N;
+    uint32_t       K;
+    int            iters;
+    float          max_err;
+} fitq4_mt_arg_t;
+
+static void *fitq4_mt_stress_worker(void *arg) {
+    fitq4_mt_arg_t *a = (fitq4_mt_arg_t *)arg;
+    q4_aud_thread_set_pool(a->pool_idx);
+    float *y = (float *)malloc((size_t)a->M * a->N * sizeof(float));
+    if (!y) {
+        a->max_err = 999.0f;
+        q4_aud_thread_set_pool(0);
+        return NULL;
+    }
+    float me = 0.0f;
+    for (int it = 0; it < a->iters; it++) {
+        q4_aud_gemm(a->w_fitq4, Q4_AUD_QT_FITQ4_FWHT64, a->M, a->N, a->K, a->bias, a->x, y, 2);
+        for (size_t i = 0u; i < (size_t)a->M * a->N; i++) {
+            const float d = fabsf(y[i] - a->ref_y[i]);
+            if (d > me) me = d;
+        }
+        q4_aud_gemv(a->w_fitq4, Q4_AUD_QT_FITQ4_FWHT64, a->N, a->K, a->bias, a->x, y, 2);
+        for (uint32_t n = 0u; n < a->N; n++) {
+            const float d = fabsf(y[n] - a->ref_y[n]);
+            if (d > me) me = d;
+        }
+    }
+    free(y);
+    q4_aud_thread_set_pool(0);
+    a->max_err = me;
+    return NULL;
+}
+
+static bool build_mini_cohere2_fitq4_q4aud(const char *path) {
+    mock_q4au_t m;
+    memset(&m, 0, sizeof(m));
+    m.model_kind  = Q4_AUD_MODEL_COHERE_ASR2;
+    m.flags       = Q4_AUD_FLAG_BILINGUAL_AR_EN;
+    m.sample_rate = 16000u;
+    m.n_mel_bins  = 128u;
+    m.n_fft       = 512u;
+    m.hop_length  = 160u;
+    m.meta_json   =
+        "{\"arch\":\"cohere_asr_v2\",\"quant\":\"fitq4_fwht64\","
+        "\"subsampling_factor\":8,\"subsampling_conv_ch\":8,"
+        "\"enc_layers\":2,\"enc_dim\":64,\"enc_heads\":4,\"enc_ffn_dim\":128,\"enc_conv_kernel\":9,"
+        "\"dec_layers\":2,\"dec_dim\":64,\"dec_heads\":4,\"dec_kv_heads\":2,\"dec_ca_kv_heads\":4,"
+        "\"dec_head_dim\":16,\"dec_ffn_dim\":128,\"vocab_size\":16,\"max_length\":16,"
+        "\"win_length\":400,\"preemphasis\":0.97,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,"
+        "\"nospeech_id\":1,\"pad_id\":2,\"eos_id\":3,\"bos_id\":4,\"startoftranscript_id\":4,"
+        "\"pnc_id\":5,\"nopnc_id\":6,\"startofcontext_id\":7,\"unklang_id\":8,\"ar_id\":9,\"en_id\":10,"
+        "\"verbatim_id\":12,\"clean_id\":13,\"decoder_start_id\":0,"
+        "\"lang_ids\":{\"ar\":9,\"en\":10,\"fr\":11}}";
+    m.vocab_utf8 =
+        "[\"\xe2\x96\x81\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+        "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+        "\"<|fr|>\",\"\xe2\x96\x81" "Hello\",\"\xe2\x96\x81" "from\",\"\xe2\x96\x81" "FITQ4\",\"\xe2\x96\x81" "ASR!\"]";
+
+    bool ok = true;
+    uint32_t d_win[4] = {400u, 0u, 0u, 0u}, d_fb[4] = {128u, 257u, 0u, 0u};
+    float win[400];
+    for (int i = 0; i < 400; i++) win[i] = 0.5f - 0.5f * cosf((float)(2.0 * M_PI * i / 399.0));
+    ok &= mock_q4au_add_tensor(&m, "featurizer.window", Q4_AUD_QT_F32, 1u, d_win, win);
+    ok &= mock_q4au_add_const(&m,  "featurizer.fb",     Q4_AUD_QT_F32, 2u, d_fb, 0.02f, 0.01f);
+
+    uint32_t d_c8_1[4] = {8u, 1u, 3u, 3u}, d_c8_8[4] = {8u, 8u, 1u, 1u}, d8[4] = {8u, 0u, 0u, 0u};
+    uint32_t d64x128[4] = {64u, 128u, 0u, 0u}, d64[4] = {64u, 0u, 0u, 0u};
+    uint32_t d128x64[4] = {128u, 64u, 0u, 0u}, d128[4] = {128u, 0u, 0u, 0u};
+    uint32_t d64x64[4]  = {64u, 64u, 0u, 0u},  d16[4]  = {16u, 0u, 0u, 0u};
+    uint32_t d64x9[4]   = {64u, 9u, 0u, 0u};
+    uint32_t d32x64[4]  = {32u, 64u, 0u, 0u},  d16x64[4] = {16u, 64u, 0u, 0u};
+
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv0.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv0.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv2.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv2.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv3.w", Q4_AUD_QT_F32, 4u, d_c8_8, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv3.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv5.w", Q4_AUD_QT_F32, 4u, d_c8_1, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv5.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv6.w", Q4_AUD_QT_F32, 4u, d_c8_8, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.conv6.b", Q4_AUD_QT_F32, 1u, d8,     0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.out.w",   Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x128, 0.0f, 0.05f);
+    ok &= mock_q4au_add_const(&m, "enc.pre.out.b",   Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+
+    for (uint32_t l = 0u; l < 2u && ok; l++) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "enc.L%u.norm_ff1", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.gate.w", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.gate.b", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.up.w", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.up.b", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.down.w", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x128, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff1.down.b", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+
+        snprintf(nm, sizeof(nm), "enc.L%u.norm_attn", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.q.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.k.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.v.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.q_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.k_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.o.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.attn.o.b", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+
+        snprintf(nm, sizeof(nm), "enc.L%u.norm_conv", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw1.w", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw1.b", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_dw.w", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 2u, d64x9, 0.05f, 0.02f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_dw.b", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw2.w", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.conv_pw2.b", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+
+        snprintf(nm, sizeof(nm), "enc.L%u.norm_ff2", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.gate.w", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.gate.b", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.up.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.up.b", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d128, 0.0f, 0.01f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.down.w", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x128, 0.0f, 0.04f);
+        snprintf(nm, sizeof(nm), "enc.L%u.ff2.down.b", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 0.0f, 0.01f);
+    }
+    ok &= mock_q4au_add_const(&m, "enc.final_norm", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+
+    /* Decoder: all 2D linears in FITQ4_FWHT64, tied dec.embed kept Q8_0_G32 (Task 5G layout).
+     * Program 4-token chain: 10(en) -> 12("Hello") -> 13("from") -> 14("FITQ4") -> 15("ASR!") -> 3(<eos>) */
+    ok &= mock_q4au_add_const(&m, "dec.bridge",     Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.01f);
+    ok &= mock_q4au_add_const(&m, "dec.final_norm", Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+
+    float emb[16u * 64u];
+    memset(emb, 0, sizeof(emb));
+    for (uint32_t v = 0u; v < 16u; v++) {
+        for (uint32_t k = 0u; k < 4u; k++) emb[v * 64u + v * 4u + k] = 1.0f;
+    }
+    ok &= mock_q4au_add_tensor(&m, "dec.embed", Q4_AUD_QT_Q8_0_G32, 2u, d16x64, emb);
+
+    const uint32_t next_tok[16] = {
+        3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u,
+        12u, /* 8=unklang -> 12 */
+        12u, /* 9=ar      -> 12 */
+        12u, /* 10=en     -> 12 */
+        1u,  /* 11=fr     -> 1(<nospeech>) */
+        13u, /* 12 -> 13 */
+        14u, /* 13 -> 14 */
+        15u, /* 14 -> 15 */
+        3u   /* 15 -> 3(<eos>) */
+    };
+    float ffn_g[128u * 64u], ffn_u[128u * 64u], ffn_d[64u * 128u];
+    memset(ffn_g, 0, sizeof(ffn_g));
+    memset(ffn_u, 0, sizeof(ffn_u));
+    memset(ffn_d, 0, sizeof(ffn_d));
+    for (uint32_t src = 0u; src < 16u; src++) {
+        const uint32_t dst = next_tok[src];
+        for (uint32_t k = 0u; k < 4u; k++) {
+            ffn_g[src * 64u + src * 4u + k] = 1.5f;
+            ffn_u[src * 64u + src * 4u + k] = 1.5f;
+            ffn_d[(dst * 4u + k) * 128u + src] = 6.0f;
+        }
+    }
+
+    for (uint32_t l = 0u; l < 2u && ok; l++) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "dec.L%u.norm_sa", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.q.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.k.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d32x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.v.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d32x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.q_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.k_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.sa.o.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.001f);
+
+        snprintf(nm, sizeof(nm), "dec.L%u.norm_ca", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.q.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.k.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.v.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.002f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.q_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.k_norm", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d16, 1.0f, 0.0f);
+        snprintf(nm, sizeof(nm), "dec.L%u.ca.o.w", l);    ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x64, 0.0f, 0.001f);
+
+        snprintf(nm, sizeof(nm), "dec.L%u.norm_ffn", l);  ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_F32, 1u, d64, 1.0f, 0.0f);
+        if (l == 0u) {
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.gate.w", l); ok &= mock_q4au_add_tensor(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, ffn_g);
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.up.w", l);   ok &= mock_q4au_add_tensor(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, ffn_u);
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.down.w", l); ok &= mock_q4au_add_tensor(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x128, ffn_d);
+        } else {
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.gate.w", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.001f);
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.up.w", l);   ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d128x64, 0.0f, 0.001f);
+            snprintf(nm, sizeof(nm), "dec.L%u.ffn.down.w", l); ok &= mock_q4au_add_const(&m, nm, Q4_AUD_QT_FITQ4_FWHT64, 2u, d64x128, 0.0f, 0.001f);
+        }
+    }
+
+    bool written = ok && mock_q4au_write(&m, path);
+    mock_q4au_free(&m);
+    return written;
+}
+
+static void test_v41_cohere_fitq4_and_spec_verify(void) {
+    printf("\n[TEST 15] v4.1 Cohere 2.0 Q4_AUD_QT_FITQ4_FWHT64 & Lossless Batched Draft-Verify...\n");
+
+    /* 15a. Orthonormal FWHT-64 involution (in-place + out-of-place), Parseval inner product & NaN guard */
+    {
+        float x[64], y[64], hx[64], hy[64], rec[64], inp[64];
+        for (int i = 0; i < 64; i++) {
+            x[i] = sinf((float)(i * 19 + 5) * 0.27f) * 1.7f + ((i == 13) ? 9.5f : 0.0f);
+            y[i] = cosf((float)(i * 11 + 2) * 0.19f) * 1.3f;
+            inp[i] = x[i];
+        }
+        q4_aud_fwht64_f32(x, hx);
+        q4_aud_fwht64_f32(y, hy);
+        q4_aud_fwht64_f32(hx, rec);
+        q4_aud_fwht64_f32(inp, inp);
+        q4_aud_fwht64_f32(inp, inp);
+
+        float max_inv = 0.0f, max_inp = 0.0f;
+        double dot_sp = 0.0, dot_hd = 0.0;
+        for (int i = 0; i < 64; i++) {
+            const float d0 = fabsf(rec[i] - x[i]);
+            const float d1 = fabsf(inp[i] - x[i]);
+            if (d0 > max_inv) max_inv = d0;
+            if (d1 > max_inp) max_inp = d1;
+            dot_sp += (double)x[i] * (double)y[i];
+            dot_hd += (double)hx[i] * (double)hy[i];
+        }
+        const double ip_err = fabs(dot_sp - dot_hd);
+
+        float bad_in[64], bad_out[64];
+        for (int i = 0; i < 64; i++) bad_in[i] = (i == 0) ? NAN : ((i == 7) ? INFINITY : ((i == 63) ? -INFINITY : 0.5f));
+        q4_aud_fwht64_f32(bad_in, bad_out);
+        bool all_fin = true;
+        for (int i = 0; i < 64; i++) if (!isfinite(bad_out[i])) all_fin = false;
+
+        printf("  [FITQ4-FWHT64] inv_err=%.2e inplace_err=%.2e inner_prod_err=%.2e\n", max_inv, max_inp, ip_err);
+        CHECK(max_inv < 1e-6f && max_inp < 1e-6f && ip_err < 1e-5 && all_fin,
+              "T15a FWHT-64 involution (<1e-6), Parseval inner-product invariance (<1e-5) & NaN/Inf sanitization");
+    }
+
+    /* 15b. Expected-byte stride (incl. UINT32_MAX), Gaussian & outlier SQNR, zero-row & corrupted FP16 scale */
+    {
+        const uint32_t d_max[4] = { UINT32_MAX, 0u, 0u, 0u };
+        const uint32_t d_1[4]   = { 1u, 0u, 0u, 0u };
+        const uint32_t d_64[4]  = { 64u, 0u, 0u, 0u };
+        const uint32_t d_65[4]  = { 65u, 0u, 0u, 0u };
+        const uint32_t d_2d[4]  = { 17u, 193u, 0u, 0u };
+        const bool stride_ok =
+            (q4_aud_expected_bytes(Q4_AUD_QT_FITQ4_FWHT64, 1u, d_max) == (size_t)2281701376ULL) &&
+            (q4_aud_expected_bytes(Q4_AUD_QT_FITQ4_FWHT64, 1u, d_1)   == 34u) &&
+            (q4_aud_expected_bytes(Q4_AUD_QT_FITQ4_FWHT64, 1u, d_64)  == 34u) &&
+            (q4_aud_expected_bytes(Q4_AUD_QT_FITQ4_FWHT64, 1u, d_65)  == 68u) &&
+            (q4_aud_expected_bytes(Q4_AUD_QT_FITQ4_FWHT64, 2u, d_2d)  == (size_t)(17u * 4u * 34u));
+
+        /* Box-Muller deterministic Gaussian + heavy-tailed outlier test (4096 elems) */
+        const size_t N_G = 4096u;
+        float *vg = (float *)malloc(N_G * sizeof(float));
+        float *vo = (float *)malloc(N_G * sizeof(float));
+        float *dq_f = (float *)malloc(N_G * sizeof(float));
+        float *dq_4 = (float *)malloc(N_G * sizeof(float));
+        uint8_t *bf = (uint8_t *)malloc((N_G / 64u) * Q4_AUD_FITQ4_BLOCK_BYTES);
+        uint8_t *b4 = (uint8_t *)malloc((N_G / 32u) * Q4_AUD_Q4_BLOCK_BYTES);
+        uint32_t rng = 0x12345678u;
+        for (size_t i = 0u; i < N_G; i += 2u) {
+            rng = rng * 1664525u + 1013904223u;
+            double u1 = ((double)(rng >> 8) + 1.0) / 16777217.0;
+            rng = rng * 1664525u + 1013904223u;
+            double u2 = ((double)(rng >> 8) + 1.0) / 16777217.0;
+            double r = sqrt(-2.0 * log(u1));
+            vg[i]     = (float)(r * cos(2.0 * M_PI * u2)) * 0.15f;
+            vg[i + 1] = (float)(r * sin(2.0 * M_PI * u2)) * 0.15f;
+            vo[i]     = vg[i];
+            vo[i + 1] = vg[i + 1];
+        }
+        /* Inject one 12x outlier per 64-element block (where uniform Q4_0 collapses!) */
+        for (size_t i = 0u; i < N_G; i += 64u) vo[i + 7u] = 2.4f;
+
+        q4_aud_quantize_fitq4_fwht64(vg, bf, N_G);
+        q4_aud_dequantize_fitq4_fwht64(bf, dq_f, N_G);
+        double sg = 0.0, eg = 0.0;
+        for (size_t i = 0u; i < N_G; i++) {
+            const double w = (double)vg[i], e = w - (double)dq_f[i];
+            sg += w * w; eg += e * e;
+        }
+        const double sqnr_gauss = 10.0 * log10(sg / (eg > 1e-20 ? eg : 1e-20));
+
+        q4_aud_quantize_fitq4_fwht64(vo, bf, N_G);
+        q4_aud_dequantize_fitq4_fwht64(bf, dq_f, N_G);
+        q4_aud_quantize_q4_0(vo, b4, N_G);
+        q4_aud_dequantize_q4_0(b4, dq_4, N_G);
+        double so = 0.0, eof = 0.0, eo4 = 0.0;
+        for (size_t i = 0u; i < N_G; i++) {
+            const double w = (double)vo[i];
+            const double ef = w - (double)dq_f[i];
+            const double e4 = w - (double)dq_4[i];
+            so += w * w; eof += ef * ef; eo4 += e4 * e4;
+        }
+        const double sqnr_out_fit = 10.0 * log10(so / (eof > 1e-20 ? eof : 1e-20));
+        const double sqnr_out_q4  = 10.0 * log10(so / (eo4 > 1e-20 ? eo4 : 1e-20));
+
+        /* Zero row + corrupted NaN/Inf FP16 scale fail-closed checks */
+        float z_in[64] = {0}, z_out[64];
+        uint8_t z_blk[Q4_AUD_FITQ4_BLOCK_BYTES];
+        q4_aud_quantize_fitq4_fwht64(z_in, z_blk, 64u);
+        q4_aud_dequantize_fitq4_fwht64(z_blk, z_out, 64u);
+        bool z_ok = true;
+        for (int i = 0; i < 64; i++) if (z_out[i] != 0.0f) z_ok = false;
+
+        uint8_t nan_blk[Q4_AUD_FITQ4_BLOCK_BYTES];
+        memset(nan_blk, 0xA5, sizeof(nan_blk));
+        uint16_t h_nan = 0x7E00u, h_inf = 0x7C00u;
+        float fc_out[64];
+        memcpy(nan_blk, &h_nan, 2u);
+        q4_aud_dequantize_fitq4_fwht64(nan_blk, fc_out, 64u);
+        for (int i = 0; i < 64; i++) if (fc_out[i] != 0.0f) z_ok = false;
+        memcpy(nan_blk, &h_inf, 2u);
+        q4_aud_dequantize_fitq4_fwht64(nan_blk, fc_out, 64u);
+        for (int i = 0; i < 64; i++) if (fc_out[i] != 0.0f) z_ok = false;
+
+        printf("  [FITQ4-SQNR] Gauss=%.2f dB | Outlier: FITQ4=%.2f dB vs Q4_0=%.2f dB\n",
+               sqnr_gauss, sqnr_out_fit, sqnr_out_q4);
+        CHECK(stride_ok && sqnr_gauss > 19.5 && sqnr_out_fit > sqnr_out_q4 + 4.0 && z_ok,
+              "T15b FITQ4_FWHT64 stride/UINT32_MAX exact, Gauss SQNR>19.5 dB, Outlier >Q4_0+4dB & fail-closed NaN/Inf");
+
+        free(vg); free(vo); free(dq_f); free(dq_4); free(bf); free(b4);
+    }
+
+    /* 15c. Exactness (< 1e-5) of FITQ4_FWHT64 GEMV, multi3, SwiGLU, GEMM & gemm_multi vs FP64 dequant(W)@X^T */
+    {
+        const uint32_t shapes[4][3] = {
+            {  1u,  64u,  64u },
+            {  5u,  19u,  37u },
+            {  9u,  67u,  65u },
+            { 17u, 131u, 193u }
+        };
+        float max_gemv = 0.0f, max_m3 = 0.0f, max_swiglu = 0.0f, max_gemm = 0.0f, max_gm = 0.0f;
+
+        for (int si = 0; si < 4; si++) {
+            const uint32_t M = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+            const size_t nb64 = ((size_t)K + 63u) / 64u;
+            const size_t rstride = nb64 * Q4_AUD_FITQ4_BLOCK_BYTES;
+            const size_t q8_rs   = (((size_t)K + 31u) / 32u) * Q4_AUD_Q8_BLOCK_BYTES;
+
+            float   *W1f = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *W2f = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *W3f = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *D1  = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *D2  = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *D3  = (float   *)malloc((size_t)N * K * sizeof(float));
+            float   *Xf  = (float   *)malloc((size_t)M * K * sizeof(float));
+            float   *Bf  = (float   *)malloc((size_t)N * sizeof(float));
+            uint8_t *Q1  = (uint8_t *)malloc((size_t)N * rstride);
+            uint8_t *Q2  = (uint8_t *)malloc((size_t)N * rstride);
+            uint8_t *Q3  = (uint8_t *)malloc((size_t)N * rstride);
+            uint8_t *Q3_8 = (uint8_t *)malloc((size_t)N * q8_rs);
+            float   *Y1  = (float   *)malloc((size_t)M * N * sizeof(float));
+            float   *Y2  = (float   *)malloc((size_t)M * N * sizeof(float));
+            float   *Y3  = (float   *)malloc((size_t)M * N * sizeof(float));
+            float   *Yref1 = (float *)malloc((size_t)M * N * sizeof(float));
+            float   *Yref2 = (float *)malloc((size_t)M * N * sizeof(float));
+            float   *Yref3 = (float *)malloc((size_t)M * N * sizeof(float));
+
+            for (size_t i = 0u; i < (size_t)N * K; i++) {
+                W1f[i] = sinf((float)i * 0.173f) * 0.45f + ((i % 73u == 0u) ? 1.2f : 0.0f);
+                W2f[i] = cosf((float)i * 0.131f) * 0.40f;
+                W3f[i] = sinf((float)i * 0.229f) * 0.35f;
+            }
+            for (size_t i = 0u; i < (size_t)M * K; i++) Xf[i] = cosf((float)i * 0.211f) * 0.65f;
+            for (uint32_t n = 0u; n < N; n++) Bf[n] = 0.05f * sinf((float)n * 0.61f);
+
+            for (uint32_t r = 0u; r < N; r++) {
+                q4_aud_quantize_fitq4_fwht64(W1f + (size_t)r * K, Q1 + (size_t)r * rstride, K);
+                q4_aud_quantize_fitq4_fwht64(W2f + (size_t)r * K, Q2 + (size_t)r * rstride, K);
+                q4_aud_quantize_fitq4_fwht64(W3f + (size_t)r * K, Q3 + (size_t)r * rstride, K);
+                q4_aud_quantize_q8_0(W3f + (size_t)r * K, Q3_8 + (size_t)r * q8_rs, K);
+                q4_aud_dequantize_fitq4_fwht64(Q1 + (size_t)r * rstride, D1 + (size_t)r * K, K);
+                q4_aud_dequantize_fitq4_fwht64(Q2 + (size_t)r * rstride, D2 + (size_t)r * K, K);
+                q4_aud_dequantize_fitq4_fwht64(Q3 + (size_t)r * rstride, D3 + (size_t)r * K, K);
+            }
+
+            /* Exact FP64 reference: bias + dequant(W) @ X^T */
+            for (uint32_t m = 0u; m < M; m++) {
+                const float *xm = Xf + (size_t)m * K;
+                for (uint32_t n = 0u; n < N; n++) {
+                    double s1 = (double)Bf[n], s2 = (double)Bf[n], s3 = (double)Bf[n];
+                    const float *d1r = D1 + (size_t)n * K;
+                    const float *d2r = D2 + (size_t)n * K;
+                    const float *d3r = D3 + (size_t)n * K;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        s1 += (double)d1r[k] * (double)xm[k];
+                        s2 += (double)d2r[k] * (double)xm[k];
+                        s3 += (double)d3r[k] * (double)xm[k];
+                    }
+                    Yref1[(size_t)m * N + n] = (float)s1;
+                    Yref2[(size_t)m * N + n] = (float)s2;
+                    Yref3[(size_t)m * N + n] = (float)s3;
+                }
+            }
+
+            /* GEMV (1T & 6T) */
+            for (int nt = 1; nt <= 6; nt += 5) {
+                q4_aud_gemv(Q1, Q4_AUD_QT_FITQ4_FWHT64, N, K, Bf, Xf, Y1, nt);
+                for (uint32_t n = 0u; n < N; n++) {
+                    const float d = fabsf(Y1[n] - Yref1[n]);
+                    if (d > max_gemv) max_gemv = d;
+                }
+                q4_aud_gemv_multi3(Q1, Q4_AUD_QT_FITQ4_FWHT64, N, Bf, Y1,
+                                   Q2, Q4_AUD_QT_FITQ4_FWHT64, N, Bf, Y2,
+                                   Q3, Q4_AUD_QT_FITQ4_FWHT64, N, Bf, Y3, K, Xf, nt);
+                for (uint32_t n = 0u; n < N; n++) {
+                    const float d1 = fabsf(Y1[n] - Yref1[n]);
+                    const float d2 = fabsf(Y2[n] - Yref2[n]);
+                    const float d3 = fabsf(Y3[n] - Yref3[n]);
+                    if (d1 > max_m3) max_m3 = d1;
+                    if (d2 > max_m3) max_m3 = d2;
+                    if (d3 > max_m3) max_m3 = d3;
+                }
+                q4_aud_gemv_swiglu(Q1, Q4_AUD_QT_FITQ4_FWHT64, Bf,
+                                   Q2, Q4_AUD_QT_FITQ4_FWHT64, Bf, N, K, Xf, Y1, nt);
+                for (uint32_t n = 0u; n < N; n++) {
+                    const double gv = (double)Yref1[n];
+                    const float ref_sg = (float)((gv / (1.0 + exp(-gv))) * (double)Yref2[n]);
+                    const float d = fabsf(Y1[n] - ref_sg);
+                    if (d > max_swiglu) max_swiglu = d;
+                }
+            }
+
+            /* GEMM (1T & 6T) + gemm_multi (all-FITQ4 & mixed FITQ4+Q8_0) */
+            for (int nt = 1; nt <= 6; nt += 5) {
+                q4_aud_gemm(Q1, Q4_AUD_QT_FITQ4_FWHT64, M, N, K, Bf, Xf, Y1, nt);
+                for (size_t i = 0u; i < (size_t)M * N; i++) {
+                    const float d = fabsf(Y1[i] - Yref1[i]);
+                    if (d > max_gemm) max_gemm = d;
+                }
+                const uint8_t *ws[3]  = { Q1, Q2, Q3 };
+                const uint32_t qts[3] = { Q4_AUD_QT_FITQ4_FWHT64, Q4_AUD_QT_FITQ4_FWHT64, Q4_AUD_QT_FITQ4_FWHT64 };
+                const uint32_t ns[3]  = { N, N, N };
+                const float   *bs[3]  = { Bf, Bf, Bf };
+                float         *ys[3]  = { Y1, Y2, Y3 };
+                q4_aud_gemm_multi(3u, ws, qts, ns, bs, ys, M, K, Xf, nt);
+                for (size_t i = 0u; i < (size_t)M * N; i++) {
+                    const float d1 = fabsf(Y1[i] - Yref1[i]);
+                    const float d2 = fabsf(Y2[i] - Yref2[i]);
+                    const float d3 = fabsf(Y3[i] - Yref3[i]);
+                    if (d1 > max_gm) max_gm = d1;
+                    if (d2 > max_gm) max_gm = d2;
+                    if (d3 > max_gm) max_gm = d3;
+                }
+                /* Mixed qtype gemm_multi: FITQ4 + Q8_0 (exercises mixed fallback path cleanly) */
+                const uint8_t *wmix[2]  = { Q1, Q3_8 };
+                const uint32_t qmix[2]  = { Q4_AUD_QT_FITQ4_FWHT64, Q4_AUD_QT_Q8_0_G32 };
+                const uint32_t nmix[2]  = { N, N };
+                const float   *bmix[2]  = { Bf, Bf };
+                float         *ymix[2]  = { Y1, Y3 };
+                q4_aud_gemm_multi(2u, wmix, qmix, nmix, bmix, ymix, M, K, Xf, nt);
+                for (size_t i = 0u; i < (size_t)M * N; i++) {
+                    const float d1 = fabsf(Y1[i] - Yref1[i]);
+                    if (d1 > max_gm) max_gm = d1;
+                }
+            }
+
+            free(W1f); free(W2f); free(W3f); free(D1); free(D2); free(D3);
+            free(Xf); free(Bf); free(Q1); free(Q2); free(Q3); free(Q3_8);
+            free(Y1); free(Y2); free(Y3); free(Yref1); free(Yref2); free(Yref3);
+        }
+        printf("  [FITQ4-MATMUL] max_abs_err: gemv=%.2e multi3=%.2e swiglu=%.2e gemm=%.2e gemm_multi=%.2e\n",
+               max_gemv, max_m3, max_swiglu, max_gemm, max_gm);
+        CHECK(max_gemv < 1e-5f && max_m3 < 1e-5f && max_swiglu < 1e-5f &&
+              max_gemm < 1e-5f && max_gm < 1e-5f,
+              "T15c FITQ4_FWHT64 GEMV/multi3/SwiGLU/GEMM/gemm_multi all < 1e-5 vs FP64 dequant(W)@X^T (1T & 6T)");
+    }
+
+    /* 15d. E2E FITQ4_FWHT64 Cohere2 .q4aud + Capabilities JSON + Lossless Batched Draft-Verify */
+    {
+        char p_fit[256], p_v40[256];
+        snprintf(p_fit, sizeof(p_fit), "/tmp/q4aud_t15_fitq4_%ld.q4aud", (long)getpid());
+        snprintf(p_v40, sizeof(p_v40), "/tmp/q4aud_t15_v40_%ld.q4aud",   (long)getpid());
+        CHECK(build_mini_cohere2_fitq4_q4aud(p_fit) && build_mini_cohere2_q4aud(p_v40),
+              "T15d Build SHA-256-signed synthetic FITQ4_FWHT64 & v4.0 Q4_0/Q8_0 Cohere2 .q4aud packs");
+
+        float pcm_f[4000];
+        int16_t pcm_s[4000];
+        for (int i = 0; i < 4000; i++) {
+            pcm_f[i] = 0.35f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0));
+            pcm_s[i] = (int16_t)lrintf(pcm_f[i] * 32767.0f);
+        }
+
+        /* Engine E2E + Capabilities JSON */
+        q4_audio_engine_t *eng = NULL;
+        char eb[256] = {0};
+        bool e2e_ok = false, caps_ok = false;
+        if (q4_audio_engine_open(p_fit, NULL, true, 4, &eng, eb, sizeof(eb)) == Q4_AUD_OK && eng && eng->asr) {
+            char caps[1024];
+            if (q4_audio_engine_get_capabilities_json(eng, caps, sizeof(caps)) == Q4_AUD_OK &&
+                strstr(caps, "\"fitq4_fwht64\":true") != NULL) {
+                caps_ok = true;
+            }
+            q4_asr_result_t res;
+            memset(&res, 0, sizeof(res));
+            int rc = q4_asr_transcribe_pcm16(eng->asr, pcm_s, 4000u, 16000u, "en", &res);
+            e2e_ok = (rc == Q4_AUD_OK && res.text && strcmp(res.text, "Hello from FITQ4 ASR!") == 0 &&
+                      res.n_tokens == 4u && res.n_segments >= 1u);
+            printf("  [FITQ4-COH2-E2E] rc=%d text='%s' toks=%u segs=%u\n",
+                   rc, res.text ? res.text : "", res.n_tokens, res.n_segments);
+            q4_asr_result_free(&res);
+            q4_audio_engine_close(eng);
+        }
+        CHECK(caps_ok && e2e_ok,
+              "T15d FITQ4_FWHT64 Cohere2 .q4aud opens (SHA-256), advertises fitq4_fwht64 & transcribes exact 4-tok chain");
+
+        /* Lossless batched draft-verify across 5 regimes on FITQ4 pack + backward-compat on v4.0 Q4/Q8 pack */
+        q4_audio_file_t *af = NULL;
+        q4_asr_cohere2_ctx_t *c2 = NULL;
+        bool spec_ok = false;
+        if (q4_aud_file_open(p_fit, true, &af, eb, sizeof(eb)) == Q4_AUD_OK && af &&
+            q4_asr_cohere2_open_from_file(af, 4, &c2, eb, sizeof(eb)) == Q4_AUD_OK && c2) {
+            const uint32_t d_perf[4] = { 12u, 13u, 14u, 15u };
+            const uint32_t d_part[4] = { 12u,  9u, 14u, 15u };
+            const uint32_t d_zero[4] = {  7u,  7u,  7u,  7u };
+            const uint32_t d_oob[4]  = { 12u, 99999u, 14u, 15u };
+
+            q4_asr_cohere2_spec_stats_t s_perf, s_perf2, s_part, s_zero, s_empty, s_oob;
+            int r1 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", d_perf, 4u, 8u, &s_perf);
+            int r2 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", d_perf, 4u, 2u, &s_perf2);
+            int r3 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", d_part, 4u, 4u, &s_part);
+            int r4 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", d_zero, 4u, 4u, &s_zero);
+            int r5 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", NULL,   0u, 8u, &s_empty);
+            int r6 = q4_asr_cohere2_verify_draft_test(c2, pcm_f, 4000u, "en", d_oob,  4u, 4u, &s_oob);
+
+            printf("  [SPEC-VERIFY] perf(K=8): acc=%u/%u bat=%u mism=%u | part: acc=%u/%u mism=%u | zero: acc=%u/%u mism=%u\n",
+                   s_perf.n_draft_accepted, s_perf.n_draft_proposed, s_perf.n_verify_batches, s_perf.token_mismatches,
+                   s_part.n_draft_accepted, s_part.n_draft_proposed, s_part.token_mismatches,
+                   s_zero.n_draft_accepted, s_zero.n_draft_proposed, s_zero.token_mismatches);
+
+            spec_ok = (r1 == Q4_AUD_OK && s_perf.token_mismatches  == 0u && s_perf.n_serial_tokens == 4u &&
+                       s_perf.n_draft_accepted == 4u && s_perf.n_verify_batches == 1u) &&
+                      (r2 == Q4_AUD_OK && s_perf2.token_mismatches == 0u && s_perf2.n_spec_tokens == 4u) &&
+                      (r3 == Q4_AUD_OK && s_part.token_mismatches  == 0u && s_part.n_draft_accepted >= 1u) &&
+                      (r4 == Q4_AUD_OK && s_zero.token_mismatches  == 0u && s_zero.n_draft_accepted == 0u) &&
+                      (r5 == Q4_AUD_OK && s_empty.token_mismatches == 0u && s_empty.n_spec_tokens == 4u) &&
+                      (r6 == Q4_AUD_OK && s_oob.token_mismatches   == 0u && s_oob.n_spec_tokens == 4u);
+            q4_asr_cohere2_close(c2);
+        } else if (af) {
+            q4_aud_file_close(af);
+        }
+
+        /* Backward compatibility on v4.0 Q4_0/Q8_0 pack */
+        bool v40_ok = false;
+        q4_audio_file_t *af0 = NULL;
+        q4_asr_cohere2_ctx_t *c0 = NULL;
+        if (q4_aud_file_open(p_v40, true, &af0, eb, sizeof(eb)) == Q4_AUD_OK && af0 &&
+            q4_asr_cohere2_open_from_file(af0, 4, &c0, eb, sizeof(eb)) == Q4_AUD_OK && c0) {
+            const uint32_t d_v40[2] = { 14u, 15u };
+            q4_asr_cohere2_spec_stats_t s0;
+            int r0 = q4_asr_cohere2_verify_draft_test(c0, pcm_f, 4000u, "auto:ar", d_v40, 2u, 4u, &s0);
+            v40_ok = (r0 == Q4_AUD_OK && s0.token_mismatches == 0u &&
+                      s0.n_serial_tokens == 2u && s0.n_draft_accepted == 2u);
+            q4_asr_cohere2_close(c0);
+        } else if (af0) {
+            q4_aud_file_close(af0);
+        }
+
+        unlink(p_fit);
+        unlink(p_v40);
+        CHECK(spec_ok && v40_ok,
+              "T15d Lossless batched draft-verify achieves 0 token mismatches across 100%/partial/0%/empty/OOB drafts (FITQ4 & v4.0)");
+    }
+
+    /* 15e. Concurrent 2-pool FITQ4_FWHT64 GEMV/GEMM stress (TSan race-freedom) */
+    {
+        const uint32_t M = 9u, N = 71u, K = 128u;
+        const size_t rstride = (K / 64u) * Q4_AUD_FITQ4_BLOCK_BYTES;
+        float   *Wf = (float   *)malloc((size_t)N * K * sizeof(float));
+        float   *Xf = (float   *)malloc((size_t)M * K * sizeof(float));
+        float   *Bf = (float   *)malloc((size_t)N * sizeof(float));
+        float   *Yr = (float   *)malloc((size_t)M * N * sizeof(float));
+        uint8_t *Qf = (uint8_t *)malloc((size_t)N * rstride);
+        for (size_t i = 0u; i < (size_t)N * K; i++) Wf[i] = sinf((float)i * 0.19f) * 0.4f;
+        for (size_t i = 0u; i < (size_t)M * K; i++) Xf[i] = cosf((float)i * 0.17f) * 0.6f;
+        for (uint32_t n = 0u; n < N; n++) Bf[n] = 0.02f * (float)(n & 7u);
+        for (uint32_t r = 0u; r < N; r++) {
+            q4_aud_quantize_fitq4_fwht64(Wf + (size_t)r * K, Qf + (size_t)r * rstride, K);
+        }
+        q4_aud_gemm(Qf, Q4_AUD_QT_FITQ4_FWHT64, M, N, K, Bf, Xf, Yr, 1);
+
+        fitq4_mt_arg_t a0 = { 0, Qf, Xf, Bf, Yr, M, N, K, 12, 999.0f };
+        fitq4_mt_arg_t a1 = { 1, Qf, Xf, Bf, Yr, M, N, K, 12, 999.0f };
+        pthread_t th0, th1;
+        int c0 = pthread_create(&th0, NULL, fitq4_mt_stress_worker, &a0);
+        int c1 = pthread_create(&th1, NULL, fitq4_mt_stress_worker, &a1);
+        if (c0 == 0) pthread_join(th0, NULL);
+        if (c1 == 0) pthread_join(th1, NULL);
+
+        CHECK(c0 == 0 && c1 == 0 && a0.max_err < 1e-5f && a1.max_err < 1e-5f,
+              "T15e Concurrent 2-pool FITQ4_FWHT64 GEMV/GEMM stress (<1e-5, zero TSan races)");
+        free(Wf); free(Xf); free(Bf); free(Yr); free(Qf);
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -5138,6 +5747,7 @@ int main(void) {
     test_v302_perf_roofline_and_disk_kv_cache();
     test_v7_moonshot_audio_svei8mm_q5_async_stream_asr();
     test_community_audio_bugfixes();
+    test_v41_cohere_fitq4_and_spec_verify();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

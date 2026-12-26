@@ -447,6 +447,10 @@ static void fuzz_target_q4aud(const uint8_t *data, size_t size) {
         float dq[32];
         q4_aud_dequantize_q4_0(data, dq, 32u);
     }
+    if (size >= Q4_AUD_FITQ4_BLOCK_BYTES) {
+        float dq[64];
+        q4_aud_dequantize_fitq4_fwht64(data, dq, 64u);
+    }
     if (size >= 4u) {
         q4_aud_vad_state_t vad;
         q4_vad_init(&vad);

@@ -1526,6 +1526,157 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
     return rc;
 }
 
+/* Batched M-token causal decoder step (used for 6-token prompt prefill & batched draft verify).
+ * Mathematically equivalent to calling coh2_dec_step() serially at pos0 .. pos0 + n_tok - 1,
+ * reading all decoder layer weights ONCE per batch via tiled GEMM instead of n_tok times. */
+static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
+                               coh2_dec_caches_t *dc,
+                               float *h_batch, /* [n_tok, dec_dim], updated in-place */
+                               uint32_t pos0,
+                               uint32_t n_tok) {
+    if (n_tok == 0u) return Q4_AUD_OK;
+    const coh2_cfg_t *c = &ctx->cfg;
+    const coh2_cache_t *cc = &ctx->cache;
+    if (!cc->ready || (c->dec_layers > 0u && (!cc->dec_layers || cc->n_dec_layers < c->dec_layers))) {
+        return Q4_AUD_ERR_NOTFOUND;
+    }
+    if (!h_batch || n_tok > dc->max_seq || pos0 > dc->max_seq - n_tok) {
+        return Q4_AUD_ERR_ARG;
+    }
+
+    const uint32_t D      = c->dec_dim;
+    const uint32_t H      = c->dec_heads;
+    const uint32_t KV_SA  = c->dec_kv_heads;
+    const uint32_t KV_CA  = c->dec_ca_kv_heads;
+    const uint32_t HD     = c->dec_head_dim;
+    const uint32_t Q_DIM  = H * HD;
+    const uint32_t SA_DIM = dc->sa_kv_dim;
+    const uint32_t FFN    = c->dec_ffn_dim;
+    const float    eps    = c->rms_norm_eps;
+    const float    scale  = 1.0f / sqrtf((float)HD);
+    const uint32_t seq_end = pos0 + n_tok;
+    const uint32_t max_sc  = (seq_end > dc->T_enc) ? seq_end : ((dc->T_enc > 0u) ? dc->T_enc : 1u);
+
+    float *xn     = (float *)malloc((size_t)n_tok * D * sizeof(float));
+    float *q      = (float *)malloc((size_t)n_tok * Q_DIM * sizeof(float));
+    float *k      = (float *)malloc((size_t)n_tok * SA_DIM * sizeof(float));
+    float *v      = (float *)malloc((size_t)n_tok * SA_DIM * sizeof(float));
+    float *att    = (float *)malloc((size_t)n_tok * Q_DIM * sizeof(float));
+    float *proj   = (float *)malloc((size_t)n_tok * D * sizeof(float));
+    float *scores = (float *)malloc((size_t)8u * max_sc * sizeof(float));
+    float *gate   = (float *)malloc((size_t)n_tok * FFN * sizeof(float));
+    float *up     = (float *)malloc((size_t)n_tok * FFN * sizeof(float));
+    if (!xn || !q || !k || !v || !att || !proj || !scores || !gate || !up) {
+        free(xn); free(q); free(k); free(v); free(att);
+        free(proj); free(scores); free(gate); free(up);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    int rc = Q4_AUD_OK;
+    for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
+        const coh2_dec_layer_t *L = &cc->dec_layers[l];
+
+        /* 1. Batched Causal GQA Self-Attention */
+        q4_aud_rmsnorm(h_batch, L->norm_sa, xn, n_tok, D, eps);
+
+        if (!L->sa_q_w || !L->sa_q_data || !L->sa_k_w || !L->sa_k_data ||
+            !L->sa_v_w || !L->sa_v_data || L->sa_q_w->n_dims < 2u ||
+            L->sa_k_w->n_dims < 2u || L->sa_v_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->sa_q_w->dims[0] != Q_DIM  || L->sa_q_w->dims[1] != D ||
+            L->sa_k_w->dims[0] != SA_DIM || L->sa_k_w->dims[1] != D ||
+            L->sa_v_w->dims[0] != SA_DIM || L->sa_v_w->dims[1] != D) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        {
+            const uint8_t *w_qkv[3]  = { L->sa_q_data, L->sa_k_data, L->sa_v_data };
+            const uint32_t qt_qkv[3] = { L->sa_q_w->qtype, L->sa_k_w->qtype, L->sa_v_w->qtype };
+            const uint32_t n_qkv[3]  = { Q_DIM, SA_DIM, SA_DIM };
+            const float   *b_qkv[3]  = { NULL, NULL, NULL };
+            float         *y_qkv[3]  = { q, k, v };
+            q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, n_tok, D, xn, ctx->n_threads);
+        }
+
+        if (L->sa_q_norm) coh2_rmsnorm_per_head(q, L->sa_q_norm, n_tok, H, HD, eps);
+        if (!L->sa_q_scale_folded) coh2_scale_inplace_f32(q, (size_t)n_tok * Q_DIM, scale);
+        if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, n_tok, KV_SA, HD, eps);
+
+        q4_aud_apply_rope_neox(q, n_tok, pos0, H, HD, c->rope_theta);
+        q4_aud_apply_rope_neox(k, n_tok, pos0, KV_SA, HD, c->rope_theta);
+
+        float *lk_base = dc->sa_k + (size_t)l * dc->max_seq * SA_DIM;
+        float *lv_base = dc->sa_v + (size_t)l * dc->max_seq * SA_DIM;
+        memcpy(lk_base + (size_t)pos0 * SA_DIM, k, (size_t)n_tok * SA_DIM * sizeof(float));
+        memcpy(lv_base + (size_t)pos0 * SA_DIM, v, (size_t)n_tok * SA_DIM * sizeof(float));
+
+        for (uint32_t t = 0u; t < n_tok; t++) {
+            coh2_dec_gqa_attend(q + (size_t)t * Q_DIM, lk_base, lv_base,
+                                pos0 + t + 1u, H, KV_SA, HD, SA_DIM,
+                                scores, att + (size_t)t * Q_DIM);
+        }
+
+        rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, D, Q_DIM, att, proj, n_tok, ctx->n_threads);
+        if (rc != Q4_AUD_OK) break;
+        coh2_add_inplace_f32(h_batch, proj, (size_t)n_tok * D);
+
+        /* 2. Batched Cross-Attention over precomputed encoder K_ca/V_ca */
+        q4_aud_rmsnorm(h_batch, L->norm_ca, xn, n_tok, D, eps);
+
+        rc = coh2_linear_cached(L->ca_q_w, L->ca_q_data, NULL, Q_DIM, D, xn, q, n_tok, ctx->n_threads);
+        if (rc != Q4_AUD_OK) break;
+        if (L->ca_q_norm) coh2_rmsnorm_per_head(q, L->ca_q_norm, n_tok, H, HD, eps);
+        if (!L->ca_q_scale_folded) coh2_scale_inplace_f32(q, (size_t)n_tok * Q_DIM, scale);
+
+        const float *ck_base = dc->ca_k + (size_t)l * dc->T_enc * dc->ca_kv_dim;
+        const float *cv_base = dc->ca_v + (size_t)l * dc->T_enc * dc->ca_kv_dim;
+        for (uint32_t t = 0u; t < n_tok; t++) {
+            coh2_dec_gqa_attend(q + (size_t)t * Q_DIM, ck_base, cv_base,
+                                dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim,
+                                scores, att + (size_t)t * Q_DIM);
+        }
+
+        rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, D, Q_DIM, att, proj, n_tok, ctx->n_threads);
+        if (rc != Q4_AUD_OK) break;
+        coh2_add_inplace_f32(h_batch, proj, (size_t)n_tok * D);
+
+        /* 3. Batched SwiGLU FFN */
+        q4_aud_rmsnorm(h_batch, L->norm_ffn, xn, n_tok, D, eps);
+
+        if (!L->ffn_gate_w || !L->ffn_gate_data || !L->ffn_up_w || !L->ffn_up_data ||
+            L->ffn_gate_w->n_dims < 2u || L->ffn_up_w->n_dims < 2u) {
+            rc = Q4_AUD_ERR_NOTFOUND;
+            break;
+        }
+        if (L->ffn_gate_w->dims[0] != FFN || L->ffn_gate_w->dims[1] != D ||
+            L->ffn_up_w->dims[0]   != FFN || L->ffn_up_w->dims[1]   != D) {
+            rc = Q4_AUD_ERR_FORMAT;
+            break;
+        }
+        {
+            const uint8_t *w_gu[2]  = { L->ffn_gate_data, L->ffn_up_data };
+            const uint32_t qt_gu[2] = { L->ffn_gate_w->qtype, L->ffn_up_w->qtype };
+            const uint32_t n_gu[2]  = { FFN, FFN };
+            const float   *b_gu[2]  = { NULL, NULL };
+            float         *y_gu[2]  = { gate, up };
+            q4_aud_gemm_multi(2u, w_gu, qt_gu, n_gu, b_gu, y_gu, n_tok, D, xn, ctx->n_threads);
+        }
+        const size_t n_inter = (size_t)n_tok * FFN;
+        q4_aud_silu_inplace(gate, n_inter);
+        for (size_t i = 0u; i < n_inter; i++) gate[i] *= up[i];
+
+        rc = coh2_linear_cached(L->ffn_down_w, L->ffn_down_data, NULL, D, FFN, gate, proj, n_tok, ctx->n_threads);
+        if (rc != Q4_AUD_OK) break;
+        coh2_add_inplace_f32(h_batch, proj, (size_t)n_tok * D);
+    }
+
+    free(xn); free(q); free(k); free(v); free(att);
+    free(proj); free(scores); free(gate); free(up);
+    return rc;
+}
+
 /* =========================================================================
  * 5. Duration-Aware Prompt Selection, Single-Chunk Decode & >35s Auto-Chunking
  * ========================================================================= */
@@ -2047,10 +2198,26 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
 
     int rc = Q4_AUD_OK;
     uint32_t pos = 0u;
-    for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
-        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
-        if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+    float *h_prompt6 = (float *)malloc((size_t)6u * c->dec_dim * sizeof(float));
+    if (h_prompt6) {
+        for (uint32_t i = 0u; i < 6u && rc == Q4_AUD_OK; i++) {
+            rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i],
+                                          h_prompt6 + (size_t)i * c->dec_dim, c->dec_dim);
+        }
+        if (rc == Q4_AUD_OK) {
+            rc = coh2_dec_step_batch(ctx, &dc, h_prompt6, 0u, 6u);
+        }
+        if (rc == Q4_AUD_OK) {
+            memcpy(h_cur, h_prompt6 + (size_t)5u * c->dec_dim, (size_t)c->dec_dim * sizeof(float));
+            pos = 6u;
+        }
+        free(h_prompt6);
+    } else {
+        for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
+            rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+        }
     }
 
     uint32_t n_gen = 0u;
@@ -2764,6 +2931,323 @@ bool q4_asr_cohere2_get_geom(const q4_asr_cohere2_ctx_t *ctx, q4_asr_cohere2_geo
     out_geom->subsampling_factor = c->subsampling_factor;
     out_geom->has_aux_ctc        = c->has_aux_ctc;
     return true;
+}
+
+/* =========================================================================
+ * 6b. Lossless Batched Draft-Verify Engine (IBM arXiv:2603.11243 Ready)
+ *
+ * NOTE: Cohere Transcribe 2.0 shipping .q4aud packs omit aux_ctc weights,
+ * and upstream CohereLabs aux_ctc.heads.8 is a forced-alignment-only head
+ * attached to early encoder layer 8 over a separate 14,965-token lowercase
+ * alignment vocab (NOT the 16,384 decoder BPE vocab), while the 4L/8L
+ * decoder accounts for only 7.1% (2B) / 14.7% (Nano) of end-to-end runtime.
+ * Therefore live transcription keeps standard greedy decoding with batched
+ * 6-token prompt prefill, while this lossless chunked draft-verify engine
+ * stays ready and unit-tested for future packs with a full-vocab final-layer
+ * aux_ctc.proj.{w,b} drafter head.
+ * ========================================================================= */
+
+static int coh2_decode_serial_ids(const q4_asr_cohere2_ctx_t *ctx,
+                                  const float *ca_k,
+                                  const float *ca_v,
+                                  uint32_t T_enc,
+                                  const uint32_t prompt[6],
+                                  uint32_t *out_gids,
+                                  uint32_t max_new,
+                                  uint32_t *out_n_gen) {
+    *out_n_gen = 0u;
+    const coh2_cfg_t *c = &ctx->cfg;
+    const coh2_cache_t *cc = &ctx->cache;
+    const q4_audio_file_t *f = ctx->file;
+    const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
+    const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
+    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+
+    const uint32_t max_seq = 6u + max_new;
+    const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+
+    coh2_dec_caches_t dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.n_layers  = c->dec_layers;
+    dc.max_seq   = max_seq;
+    dc.sa_kv_dim = sa_kv_d;
+    dc.T_enc     = T_enc;
+    dc.ca_kv_dim = ca_kv_d;
+    dc.sa_k = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.sa_v = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.ca_k = (float *)(uintptr_t)ca_k;
+    dc.ca_v = (float *)(uintptr_t)ca_v;
+    if (!dc.sa_k || !dc.sa_v) { free(dc.sa_k); free(dc.sa_v); return Q4_AUD_ERR_OOM; }
+
+    coh2_dec_ws_t dec_ws;
+    const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
+    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
+        free(dc.sa_k); free(dc.sa_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    float *h_cur  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
+    float *h_norm = (float *)malloc((size_t)c->dec_dim * sizeof(float));
+    float *logits = (float *)malloc((size_t)c->vocab_size * sizeof(float));
+    if (!h_cur || !h_norm || !logits) {
+        free(h_cur); free(h_norm); free(logits);
+        coh2_dec_ws_free(&dec_ws);
+        free(dc.sa_k); free(dc.sa_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    int rc = Q4_AUD_OK;
+    uint32_t pos = 0u;
+    for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
+        if (rc != Q4_AUD_OK) break;
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+    }
+
+    uint32_t n_gen = 0u;
+    for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
+        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
+        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                    NULL, h_norm, logits, ctx->n_threads);
+        const uint32_t best = coh2_argmax_f32(logits, c->vocab_size);
+        if (best == c->nospeech_id || best == c->eos_id) break;
+        out_gids[n_gen++] = best;
+        if (step + 1u >= max_new) break;
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, best, h_cur, c->dec_dim);
+        if (rc != Q4_AUD_OK) break;
+        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+    }
+
+    free(h_cur); free(h_norm); free(logits);
+    coh2_dec_ws_free(&dec_ws);
+    free(dc.sa_k); free(dc.sa_v);
+    if (rc == Q4_AUD_OK) *out_n_gen = n_gen;
+    return rc;
+}
+
+static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
+                                  const float *ca_k,
+                                  const float *ca_v,
+                                  uint32_t T_enc,
+                                  const uint32_t prompt[6],
+                                  const uint32_t *draft_ids,
+                                  uint32_t n_draft,
+                                  uint32_t verify_chunk_k,
+                                  uint32_t *out_gids,
+                                  uint32_t max_new,
+                                  uint32_t *out_n_gen,
+                                  uint32_t *out_proposed,
+                                  uint32_t *out_accepted,
+                                  uint32_t *out_batches) {
+    *out_n_gen    = 0u;
+    *out_proposed = 0u;
+    *out_accepted = 0u;
+    *out_batches  = 0u;
+
+    const coh2_cfg_t *c = &ctx->cfg;
+    const coh2_cache_t *cc = &ctx->cache;
+    const q4_audio_file_t *f = ctx->file;
+    const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
+    const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
+    if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (max_new == 0u) return Q4_AUD_OK;
+
+    uint32_t K_chk = (verify_chunk_k == 0u) ? 8u : verify_chunk_k;
+    if (K_chk > 32u) K_chk = 32u;
+    const uint32_t max_B   = K_chk + 1u;
+    const uint32_t max_seq = 6u + max_new;
+    const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    const uint32_t D       = c->dec_dim;
+    const uint32_t V       = c->vocab_size;
+
+    coh2_dec_caches_t dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.n_layers  = c->dec_layers;
+    dc.max_seq   = max_seq;
+    dc.sa_kv_dim = sa_kv_d;
+    dc.T_enc     = T_enc;
+    dc.ca_kv_dim = ca_kv_d;
+    dc.sa_k = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.sa_v = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
+    dc.ca_k = (float *)(uintptr_t)ca_k;
+    dc.ca_v = (float *)(uintptr_t)ca_v;
+
+    const uint32_t h_rows = (max_B > 5u) ? max_B : 5u;
+    float *h_batch = (float *)malloc((size_t)h_rows * D * sizeof(float));
+    float *h_norm  = (float *)malloc((size_t)max_B  * D * sizeof(float));
+    float *logits  = (float *)malloc((size_t)max_B  * V * sizeof(float));
+    if (!dc.sa_k || !dc.sa_v || !h_batch || !h_norm || !logits) {
+        free(dc.sa_k); free(dc.sa_v); free(h_batch); free(h_norm); free(logits);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    /* Prefill prompt[0..4] in one batch; prompt[5] becomes the initial anchor token */
+    int rc = Q4_AUD_OK;
+    for (uint32_t i = 0u; i < 5u && rc == Q4_AUD_OK; i++) {
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_batch + (size_t)i * D, D);
+    }
+    if (rc == Q4_AUD_OK) {
+        rc = coh2_dec_step_batch(ctx, &dc, h_batch, 0u, 5u);
+    }
+
+    uint32_t pos        = 5u;
+    uint32_t anchor_tok = prompt[5];
+    uint32_t n_gen      = 0u;
+    uint32_t d_idx      = 0u;
+    uint32_t n_prop     = 0u;
+    uint32_t n_acc      = 0u;
+    uint32_t n_batches  = 0u;
+    bool     done       = false;
+
+    while (!done && n_gen < max_new && rc == Q4_AUD_OK) {
+        uint32_t k = 0u;
+        uint32_t cand[32];
+        if (draft_ids && d_idx < n_draft && max_new - n_gen > 1u) {
+            uint32_t k_lim = K_chk;
+            if (k_lim > n_draft - d_idx)     k_lim = n_draft - d_idx;
+            if (k_lim > max_new - n_gen - 1u) k_lim = max_new - n_gen - 1u;
+            if (pos + 1u + k_lim > max_seq)  k_lim = (pos + 1u < max_seq) ? (max_seq - pos - 1u) : 0u;
+            while (k < k_lim) {
+                const uint32_t tid = draft_ids[d_idx + k];
+                if (tid >= V) break;
+                cand[k++] = tid;
+            }
+        }
+
+        const uint32_t B = 1u + k;
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, anchor_tok, h_batch, D);
+        for (uint32_t j = 0u; j < k && rc == Q4_AUD_OK; j++) {
+            rc = q4_aud_tensor_row_to_f32(f, emb_te, cand[j], h_batch + (size_t)(j + 1u) * D, D);
+        }
+        if (rc != Q4_AUD_OK) break;
+
+        rc = coh2_dec_step_batch(ctx, &dc, h_batch, pos, B);
+        if (rc != Q4_AUD_OK) break;
+
+        q4_aud_rmsnorm(h_batch, cc->dec_final_norm, h_norm, B, D, c->rms_norm_eps);
+        q4_aud_gemm(cc->dec_lm_data, lm_te->qtype, B, V, D, NULL, h_norm, logits, ctx->n_threads);
+        n_batches++;
+        n_prop += k;
+
+        for (uint32_t j = 0u; j <= k; j++) {
+            const uint32_t pred = coh2_argmax_f32(logits + (size_t)j * V, V);
+            if (pred == c->nospeech_id || pred == c->eos_id) {
+                done = true;
+                break;
+            }
+            out_gids[n_gen++] = pred;
+            if (n_gen >= max_new) {
+                done = true;
+                break;
+            }
+            if (j < k) {
+                if (pred == cand[j]) {
+                    n_acc++;
+                    d_idx++;
+                } else {
+                    /* Exact KV rollback: slots [pos .. pos + j] are valid; discard [pos + j + 1 .. pos + k] */
+                    pos        = pos + j + 1u;
+                    anchor_tok = pred;
+                    d_idx++; /* advance past rejected draft slot */
+                    break;
+                }
+            } else {
+                /* Bonus token after all k drafts accepted */
+                pos        = pos + k + 1u;
+                anchor_tok = pred;
+                if (draft_ids && d_idx < n_draft && draft_ids[d_idx] == pred) {
+                    d_idx++;
+                }
+            }
+        }
+    }
+
+    free(dc.sa_k); free(dc.sa_v);
+    free(h_batch); free(h_norm); free(logits);
+    if (rc == Q4_AUD_OK) {
+        *out_n_gen    = n_gen;
+        *out_proposed = n_prop;
+        *out_accepted = n_acc;
+        *out_batches  = n_batches;
+    }
+    return rc;
+}
+
+int q4_asr_cohere2_verify_draft_test(const q4_asr_cohere2_ctx_t *ctx,
+                                     const float *pcm_16k,
+                                     size_t n_samples,
+                                     const char *lang_hint_opt,
+                                     const uint32_t *draft_ids,
+                                     uint32_t n_draft,
+                                     uint32_t verify_chunk_k,
+                                     q4_asr_cohere2_spec_stats_t *out_stats) {
+    if (!ctx || !pcm_16k || n_samples == 0u || !out_stats) return Q4_AUD_ERR_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    const coh2_cfg_t *c = &ctx->cfg;
+    float *mel_tm = NULL;
+    uint32_t T_mel = 0u;
+    int rc = q4_aud_mel_cohere_128(pcm_16k, n_samples, c->sample_rate,
+                                   c->n_fft, c->win_length, c->hop_length,
+                                   c->n_mel_bins, c->preemphasis,
+                                   ctx->fb, ctx->window, &mel_tm, &T_mel);
+    if (rc != Q4_AUD_OK) return rc;
+
+    float *enc_out = NULL;
+    uint32_t T_enc = 0u;
+    rc = coh2_run_encoder_ex(ctx, mel_tm, T_mel, 0u, &enc_out, &T_enc);
+    free(mel_tm);
+    if (rc != Q4_AUD_OK) return rc;
+
+    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    float *ca_k = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+    float *ca_v = (float *)malloc((size_t)c->dec_layers * T_enc * ca_kv_d * sizeof(float));
+    if (!ca_k || !ca_v) {
+        free(enc_out); free(ca_k); free(ca_v);
+        return Q4_AUD_ERR_OOM;
+    }
+    rc = coh2_compute_ca_kv_slice(ctx, enc_out, T_enc, ca_k, ca_v);
+    free(enc_out);
+    if (rc != Q4_AUD_OK) { free(ca_k); free(ca_v); return rc; }
+
+    const uint32_t max_new = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
+    uint32_t *g_ser  = (uint32_t *)calloc(max_new, sizeof(uint32_t));
+    uint32_t *g_spec = (uint32_t *)calloc(max_new, sizeof(uint32_t));
+    if (!g_ser || !g_spec) {
+        free(g_ser); free(g_spec); free(ca_k); free(ca_v);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    const double chunk_sec = (double)n_samples / (double)c->sample_rate;
+    uint32_t prompt[6];
+    coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt, NULL);
+
+    uint32_t n_ser = 0u, n_spec = 0u, n_prop = 0u, n_acc = 0u, n_bat = 0u;
+    rc = coh2_decode_serial_ids(ctx, ca_k, ca_v, T_enc, prompt, g_ser, max_new, &n_ser);
+    if (rc == Q4_AUD_OK) {
+        rc = coh2_decode_with_draft(ctx, ca_k, ca_v, T_enc, prompt,
+                                    draft_ids, n_draft, verify_chunk_k,
+                                    g_spec, max_new, &n_spec, &n_prop, &n_acc, &n_bat);
+    }
+
+    if (rc == Q4_AUD_OK) {
+        uint32_t mism = 0u;
+        const uint32_t lim = (n_ser > n_spec) ? n_ser : n_spec;
+        for (uint32_t i = 0u; i < lim; i++) {
+            if (i >= n_ser || i >= n_spec || g_ser[i] != g_spec[i]) mism++;
+        }
+        out_stats->n_serial_tokens  = n_ser;
+        out_stats->n_spec_tokens    = n_spec;
+        out_stats->n_draft_proposed = n_prop;
+        out_stats->n_draft_accepted = n_acc;
+        out_stats->n_verify_batches = n_bat;
+        out_stats->token_mismatches = mism;
+    }
+
+    free(g_ser); free(g_spec); free(ca_k); free(ca_v);
+    return rc;
 }
 
 int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,

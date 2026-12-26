@@ -1544,7 +1544,7 @@ int q4_audio_engine_get_capabilities_json(const q4_audio_engine_t *eng,
     int n = snprintf(out_json, cap,
                      "{\"engine\":\"harmony-audio\",\"format\":\"Q4AU\",\"version\":%u,"
                      "\"native_loaded\":true,\"backend\":\"%s\",\"abi\":\"%s\","
-                     "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"svei8mm\":%s,\"q5_0_4x4\":true,\"threads\":%d,"
+                     "\"neon\":%s,\"sdot\":%s,\"i8mm\":%s,\"svei8mm\":%s,\"q5_0_4x4\":true,\"fitq4_fwht64\":true,\"threads\":%d,"
                      "\"asr_ready\":%s,\"tts_ready\":%s,"
                      "\"full_duplex_vad\":true,\"sway_sampling\":true,\"jni_exports\":11,"
                      "\"supertonic3\":true,\"smart_turn_v3\":true,\"eager_duplex\":true,\"default_steps_st3\":%u,"
