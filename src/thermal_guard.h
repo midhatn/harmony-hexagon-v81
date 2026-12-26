@@ -41,6 +41,17 @@ extern "C" {
 #define Q4_THERMAL_CRIT_COOLDOWN_MS   200u
 #define Q4_THERMAL_EMERG_COOLDOWN_MS  500u
 
+/* Proactive 10-second predictive thermal headroom pacing (API 31+ AThermal_getThermalHeadroom).
+ * Android rate-limits getThermalHeadroom to ~1 Hz (faster calls may return NaN), so real NDK
+ * headroom polls enforce a >= Q4_THERMAL_HEADROOM_MIN_POLL_MS (1000 ms) cache window. */
+#define Q4_THERMAL_HEADROOM_FORECAST_SEC     10
+#define Q4_THERMAL_HEADROOM_DEFAULT_POLL_MS  1500u
+#define Q4_THERMAL_HEADROOM_MIN_POLL_MS      1000u
+#define Q4_THERMAL_HEADROOM_WARN_THRESH      0.85f
+#define Q4_THERMAL_HEADROOM_CLIFF_THRESH     0.95f
+#define Q4_THERMAL_PROACTIVE_WARN_MS         10u
+#define Q4_THERMAL_PROACTIVE_CLIFF_MS        25u
+
 typedef enum q4_thermal_wait_rc {
     Q4_THERMAL_OK        = 0, /* Below SEVERE (0 ms) or cooldown completed cleanly */
     Q4_THERMAL_COOLED    = 1, /* Slept full cooldown window cleanly */
@@ -52,12 +63,17 @@ typedef bool (*q4_thermal_cancel_cb_t)(void *user);
 typedef struct q4_thermal_guard q4_thermal_guard_t;
 
 typedef struct q4_thermal_guard_stats {
-    bool     ndk_loaded;        /* true iff libandroid.so AThermal_* symbols resolved */
-    int32_t  last_status;       /* Last observed AThermalStatus (0..6) */
-    uint64_t checks;            /* Total check_and_cooldown calls */
-    uint64_t cooldown_events;   /* Number of >= SEVERE cooldown sleeps entered */
-    uint64_t cancel_breaks;     /* Number of cooldowns interrupted by cancellation */
-    uint64_t total_sleep_ms;    /* Cumulative cooldown milliseconds slept */
+    bool     ndk_loaded;          /* true iff libandroid.so AThermal_* status symbols resolved */
+    int32_t  last_status;         /* Last observed AThermalStatus (0..6) */
+    uint64_t checks;              /* Total check_and_cooldown calls */
+    uint64_t cooldown_events;     /* Number of cooldown sleeps entered (reactive or proactive) */
+    uint64_t cancel_breaks;       /* Number of cooldowns interrupted by cancellation */
+    uint64_t total_sleep_ms;      /* Cumulative cooldown milliseconds slept */
+    /* v4.1 additive predictive thermal headroom telemetry (API 31+ AThermal_getThermalHeadroom) */
+    bool     headroom_ndk_loaded; /* true iff AThermal_getThermalHeadroom resolved via dlsym */
+    float    last_headroom_10s;   /* Last observed 10s headroom (>=0.0f), or NAN if unavailable */
+    uint64_t headroom_polls;      /* Number of live/mock 10s headroom queries executed */
+    uint64_t proactive_events;    /* Number of proactive pacing sleeps triggered by headroom alone */
 } q4_thermal_guard_stats_t;
 
 q4_thermal_guard_t *q4_thermal_guard_create(void);
@@ -70,15 +86,47 @@ void q4_thermal_guard_configure(q4_thermal_guard_t *g,
                                 uint32_t critical_ms,
                                 uint32_t emergency_ms);
 
+/* Configure proactive 10-second predictive headroom pacing (API 31+ AThermal_getThermalHeadroom).
+ * - poll_interval_ms: cache window between real NDK headroom queries (0 keeps existing;
+ *   non-zero values are clamped to >= Q4_THERMAL_HEADROOM_MIN_POLL_MS to avoid Android's
+ *   < 1 Hz NaN rate limit).
+ * - warn_thresh / cliff_thresh: headroom thresholds in (0, 1] with warn_thresh < cliff_thresh
+ *   (<= 0 or non-finite keeps existing; inverted pairs are ignored fail-closed).
+ * - warn_ms / cliff_ms: proactive pacing durations in ms (0 keeps existing). */
+void q4_thermal_guard_configure_headroom(q4_thermal_guard_t *g,
+                                         uint32_t poll_interval_ms,
+                                         float warn_thresh,
+                                         float cliff_thresh,
+                                         uint32_t warn_ms,
+                                         uint32_t cliff_ms);
+
 /* Mock/override status for deterministic testing (-1 restores real dlopen NDK polling). */
 void q4_thermal_guard_set_mock_status(q4_thermal_guard_t *g, int32_t mock_status);
+
+/* Mock/override 10s predictive thermal headroom for deterministic testing.
+ * Pass a finite value >= 0.0f to inject mock headroom; pass NAN or a negative value
+ * to disable the mock and restore live dlopen NDK polling (or clean NAN fallback). */
+void q4_thermal_guard_set_mock_headroom(q4_thermal_guard_t *g, float mock_headroom_10s);
 
 /* Query current thermal status (cached within poll_interval_ms; <20 ns fast path). */
 int32_t q4_thermal_guard_status(q4_thermal_guard_t *g);
 
-/* Check thermal state; returns Q4_THERMAL_OK immediately (0 ms) if status < SEVERE.
- * If status >= SEVERE, sleeps in <=5 ms cancel-interruptible slices checking cancel_flag
- * and cancel_cb; returns Q4_THERMAL_CANCELLED immediately upon abort/peer-disconnect. */
+/* Query 10-second predictive thermal headroom via API 31+ AThermal_getThermalHeadroom(mgr, 10).
+ * Cached within headroom_poll_interval_ms (>= 1000 ms for live NDK). Returns a finite value
+ * >= 0.0f (where 1.0f indicates forecasted SEVERE throttling within 10 s), or NAN when
+ * unavailable, unsupported (API < 31 / non-Android), or rate-limited (clean fallback). */
+float q4_thermal_guard_headroom_10s(q4_thermal_guard_t *g);
+
+/* Pure helper: compute recommended proactive cooldown (ms) for a 10s headroom reading
+ * against the guard's configured thresholds. Returns 0 when headroom is NAN, negative,
+ * or below warn_thresh. */
+uint32_t q4_thermal_guard_proactive_cooldown_ms(const q4_thermal_guard_t *g,
+                                                float headroom_10s);
+
+/* Check reactive thermal status AND proactive 10s thermal headroom; returns Q4_THERMAL_OK
+ * immediately (0 ms) if status < SEVERE and headroom is unavailable (NaN) or below warn_thresh.
+ * Otherwise sleeps max(status_cooldown_ms, proactive_cooldown_ms) in <= 5 ms cancel-interruptible
+ * slices checking cancel_flag and cancel_cb; returns Q4_THERMAL_CANCELLED immediately on abort. */
 q4_thermal_wait_rc_t q4_thermal_guard_check_and_cooldown(q4_thermal_guard_t *g,
                                                          const _Atomic bool *cancel_flag,
                                                          q4_thermal_cancel_cb_t cancel_cb,

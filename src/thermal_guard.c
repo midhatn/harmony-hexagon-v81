@@ -26,28 +26,59 @@
 
 typedef void *(*pfn_athermal_acquire_t)(void);
 typedef int32_t (*pfn_athermal_get_status_t)(void *mgr);
+typedef float (*pfn_athermal_get_headroom_t)(void *mgr, int forecast_seconds);
 typedef void (*pfn_athermal_release_t)(void *mgr);
 
+static inline uint32_t tg_f32_to_u32(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline float tg_u32_to_f32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint32_t tg_nan_bits(void) {
+    return tg_f32_to_u32((float)NAN);
+}
+
 struct q4_thermal_guard {
-    void                      *dl_handle;
-    void                      *mgr;
-    pfn_athermal_acquire_t     fn_acquire;
-    pfn_athermal_get_status_t  fn_get_status;
-    pfn_athermal_release_t     fn_release;
-    bool                       ndk_loaded;
+    void                        *dl_handle;
+    void                        *mgr;
+    pfn_athermal_acquire_t       fn_acquire;
+    pfn_athermal_get_status_t    fn_get_status;
+    pfn_athermal_get_headroom_t  fn_get_headroom;
+    pfn_athermal_release_t       fn_release;
+    bool                         ndk_loaded;
+    bool                         headroom_ndk_loaded;
+    pthread_mutex_t              headroom_mu;
 
-    uint32_t                   poll_interval_ms;
-    uint32_t                   severe_ms;
-    uint32_t                   critical_ms;
-    uint32_t                   emergency_ms;
+    _Atomic uint32_t             poll_interval_ms;
+    _Atomic uint32_t             severe_ms;
+    _Atomic uint32_t             critical_ms;
+    _Atomic uint32_t             emergency_ms;
 
-    _Atomic int32_t            mock_status;       /* -1 = disabled */
-    _Atomic int32_t            cached_status;
-    _Atomic uint64_t           last_poll_ns;
-    _Atomic uint64_t           stat_checks;
-    _Atomic uint64_t           stat_cooldowns;
-    _Atomic uint64_t           stat_cancels;
-    _Atomic uint64_t           stat_sleep_ms;
+    _Atomic uint32_t             headroom_poll_ms;
+    _Atomic uint32_t             headroom_warn_bits;
+    _Atomic uint32_t             headroom_cliff_bits;
+    _Atomic uint32_t             proactive_warn_ms;
+    _Atomic uint32_t             proactive_cliff_ms;
+
+    _Atomic int32_t              mock_status;          /* -1 = disabled */
+    _Atomic int32_t              cached_status;
+    _Atomic uint64_t             last_poll_ns;
+    _Atomic uint32_t             mock_headroom_bits;   /* NAN = disabled */
+    _Atomic uint32_t             cached_headroom_bits; /* NAN = unavailable */
+    _Atomic uint64_t             last_headroom_poll_ns;
+    _Atomic uint64_t             stat_checks;
+    _Atomic uint64_t             stat_cooldowns;
+    _Atomic uint64_t             stat_cancels;
+    _Atomic uint64_t             stat_sleep_ms;
+    _Atomic uint64_t             stat_headroom_polls;
+    _Atomic uint64_t             stat_proactive_events;
 };
 
 static void tg_sleep_ms(uint32_t ms) {
@@ -64,25 +95,39 @@ q4_thermal_guard_t *q4_thermal_guard_create(void) {
     q4_thermal_guard_t *g = (q4_thermal_guard_t *)calloc(1u, sizeof(*g));
     if (!g) return NULL;
 
-    g->poll_interval_ms = Q4_THERMAL_DEFAULT_POLL_MS;
-    g->severe_ms        = Q4_THERMAL_SEVERE_COOLDOWN_MS;
-    g->critical_ms      = Q4_THERMAL_CRIT_COOLDOWN_MS;
-    g->emergency_ms     = Q4_THERMAL_EMERG_COOLDOWN_MS;
+    pthread_mutex_init(&g->headroom_mu, NULL);
 
+    atomic_init(&g->poll_interval_ms,    Q4_THERMAL_DEFAULT_POLL_MS);
+    atomic_init(&g->severe_ms,           Q4_THERMAL_SEVERE_COOLDOWN_MS);
+    atomic_init(&g->critical_ms,         Q4_THERMAL_CRIT_COOLDOWN_MS);
+    atomic_init(&g->emergency_ms,        Q4_THERMAL_EMERG_COOLDOWN_MS);
+
+    atomic_init(&g->headroom_poll_ms,    Q4_THERMAL_HEADROOM_DEFAULT_POLL_MS);
+    atomic_init(&g->headroom_warn_bits,  tg_f32_to_u32(Q4_THERMAL_HEADROOM_WARN_THRESH));
+    atomic_init(&g->headroom_cliff_bits, tg_f32_to_u32(Q4_THERMAL_HEADROOM_CLIFF_THRESH));
+    atomic_init(&g->proactive_warn_ms,   Q4_THERMAL_PROACTIVE_WARN_MS);
+    atomic_init(&g->proactive_cliff_ms,  Q4_THERMAL_PROACTIVE_CLIFF_MS);
+
+    const uint32_t nan_u32 = tg_nan_bits();
     atomic_init(&g->mock_status, -1);
     atomic_init(&g->cached_status, Q4_THERMAL_NONE);
     atomic_init(&g->last_poll_ns, 0ULL);
+    atomic_init(&g->mock_headroom_bits, nan_u32);
+    atomic_init(&g->cached_headroom_bits, nan_u32);
+    atomic_init(&g->last_headroom_poll_ns, 0ULL);
     atomic_init(&g->stat_checks, 0ULL);
     atomic_init(&g->stat_cooldowns, 0ULL);
     atomic_init(&g->stat_cancels, 0ULL);
     atomic_init(&g->stat_sleep_ms, 0ULL);
+    atomic_init(&g->stat_headroom_polls, 0ULL);
+    atomic_init(&g->stat_proactive_events, 0ULL);
 
     /* Strictly runtime dlopen("libandroid.so") -> ZERO extra DT_NEEDED on any binary! */
     void *h = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
     if (h) {
-        pfn_athermal_acquire_t    fa = (pfn_athermal_acquire_t)dlsym(h, "AThermal_acquireManager");
-        pfn_athermal_get_status_t fg = (pfn_athermal_get_status_t)dlsym(h, "AThermal_getCurrentThermalStatus");
-        pfn_athermal_release_t    fr = (pfn_athermal_release_t)dlsym(h, "AThermal_releaseManager");
+        pfn_athermal_acquire_t    fa = (pfn_athermal_acquire_t)(uintptr_t)dlsym(h, "AThermal_acquireManager");
+        pfn_athermal_get_status_t fg = (pfn_athermal_get_status_t)(uintptr_t)dlsym(h, "AThermal_getCurrentThermalStatus");
+        pfn_athermal_release_t    fr = (pfn_athermal_release_t)(uintptr_t)dlsym(h, "AThermal_releaseManager");
         if (fa && fg && fr) {
             void *mgr = fa();
             if (mgr) {
@@ -92,6 +137,13 @@ q4_thermal_guard_t *q4_thermal_guard_create(void) {
                 g->fn_get_status = fg;
                 g->fn_release    = fr;
                 g->ndk_loaded    = true;
+                /* Optional API 31+ 10-second predictive thermal headroom symbol */
+                pfn_athermal_get_headroom_t fh =
+                    (pfn_athermal_get_headroom_t)(uintptr_t)dlsym(h, "AThermal_getThermalHeadroom");
+                if (fh) {
+                    g->fn_get_headroom     = fh;
+                    g->headroom_ndk_loaded = true;
+                }
                 return g;
             }
         }
@@ -108,6 +160,7 @@ void q4_thermal_guard_destroy(q4_thermal_guard_t *g) {
     if (g->dl_handle) {
         dlclose(g->dl_handle);
     }
+    pthread_mutex_destroy(&g->headroom_mu);
     free(g);
 }
 
@@ -117,10 +170,39 @@ void q4_thermal_guard_configure(q4_thermal_guard_t *g,
                                 uint32_t critical_ms,
                                 uint32_t emergency_ms) {
     if (!g) return;
-    g->poll_interval_ms = poll_interval_ms;
-    if (severe_ms > 0u)    g->severe_ms    = severe_ms;
-    if (critical_ms > 0u)  g->critical_ms  = critical_ms;
-    if (emergency_ms > 0u) g->emergency_ms = emergency_ms;
+    atomic_store_explicit(&g->poll_interval_ms, poll_interval_ms, memory_order_relaxed);
+    if (severe_ms > 0u)    atomic_store_explicit(&g->severe_ms,    severe_ms,    memory_order_relaxed);
+    if (critical_ms > 0u)  atomic_store_explicit(&g->critical_ms,  critical_ms,  memory_order_relaxed);
+    if (emergency_ms > 0u) atomic_store_explicit(&g->emergency_ms, emergency_ms, memory_order_relaxed);
+}
+
+void q4_thermal_guard_configure_headroom(q4_thermal_guard_t *g,
+                                         uint32_t poll_interval_ms,
+                                         float warn_thresh,
+                                         float cliff_thresh,
+                                         uint32_t warn_ms,
+                                         uint32_t cliff_ms) {
+    if (!g) return;
+    pthread_mutex_lock(&g->headroom_mu);
+    if (poll_interval_ms > 0u) {
+        uint32_t eff = (poll_interval_ms < Q4_THERMAL_HEADROOM_MIN_POLL_MS)
+                       ? Q4_THERMAL_HEADROOM_MIN_POLL_MS
+                       : poll_interval_ms;
+        atomic_store_explicit(&g->headroom_poll_ms, eff, memory_order_relaxed);
+    }
+
+    float cur_w = tg_u32_to_f32(atomic_load_explicit(&g->headroom_warn_bits, memory_order_relaxed));
+    float cur_c = tg_u32_to_f32(atomic_load_explicit(&g->headroom_cliff_bits, memory_order_relaxed));
+    float new_w = (isfinite(warn_thresh)  && warn_thresh  > 0.0f && warn_thresh  <= 1.0f) ? warn_thresh  : cur_w;
+    float new_c = (isfinite(cliff_thresh) && cliff_thresh > 0.0f && cliff_thresh <= 1.0f) ? cliff_thresh : cur_c;
+    if (new_w < new_c) {
+        atomic_store_explicit(&g->headroom_warn_bits,  tg_f32_to_u32(new_w), memory_order_release);
+        atomic_store_explicit(&g->headroom_cliff_bits, tg_f32_to_u32(new_c), memory_order_release);
+    }
+
+    if (warn_ms  > 0u) atomic_store_explicit(&g->proactive_warn_ms,  warn_ms,  memory_order_relaxed);
+    if (cliff_ms > 0u) atomic_store_explicit(&g->proactive_cliff_ms, cliff_ms, memory_order_relaxed);
+    pthread_mutex_unlock(&g->headroom_mu);
 }
 
 void q4_thermal_guard_set_mock_status(q4_thermal_guard_t *g, int32_t mock_status) {
@@ -128,6 +210,20 @@ void q4_thermal_guard_set_mock_status(q4_thermal_guard_t *g, int32_t mock_status
     atomic_store_explicit(&g->mock_status, mock_status, memory_order_release);
     if (mock_status >= 0) {
         atomic_store_explicit(&g->cached_status, mock_status, memory_order_release);
+    }
+}
+
+void q4_thermal_guard_set_mock_headroom(q4_thermal_guard_t *g, float mock_headroom_10s) {
+    if (!g) return;
+    if (isfinite(mock_headroom_10s) && mock_headroom_10s >= 0.0f) {
+        uint32_t bits = tg_f32_to_u32(mock_headroom_10s);
+        atomic_store_explicit(&g->mock_headroom_bits, bits, memory_order_release);
+        atomic_store_explicit(&g->cached_headroom_bits, bits, memory_order_release);
+    } else {
+        uint32_t nan_u32 = tg_nan_bits();
+        atomic_store_explicit(&g->mock_headroom_bits, nan_u32, memory_order_release);
+        atomic_store_explicit(&g->cached_headroom_bits, nan_u32, memory_order_release);
+        atomic_store_explicit(&g->last_headroom_poll_ns, 0ULL, memory_order_release);
     }
 }
 
@@ -143,17 +239,85 @@ int32_t q4_thermal_guard_status(q4_thermal_guard_t *g) {
     }
 
     uint64_t now = q4_now_ns();
-    uint64_t prev = atomic_load_explicit(&g->last_poll_ns, memory_order_relaxed);
-    uint64_t interval_ns = (uint64_t)g->poll_interval_ms * 1000000ULL;
-    if (prev != 0ULL && interval_ns > 0ULL && (now - prev) < interval_ns) {
-        return atomic_load_explicit(&g->cached_status, memory_order_relaxed);
+    uint64_t prev = atomic_load_explicit(&g->last_poll_ns, memory_order_acquire);
+    uint32_t pms = atomic_load_explicit(&g->poll_interval_ms, memory_order_relaxed);
+    uint64_t interval_ns = (uint64_t)pms * 1000000ULL;
+    if (prev != 0ULL && interval_ns > 0ULL && now >= prev && (now - prev) < interval_ns) {
+        return atomic_load_explicit(&g->cached_status, memory_order_acquire);
     }
 
     int32_t st = g->fn_get_status(g->mgr);
     if (st < Q4_THERMAL_NONE) st = Q4_THERMAL_NONE;
     atomic_store_explicit(&g->cached_status, st, memory_order_release);
-    atomic_store_explicit(&g->last_poll_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&g->last_poll_ns, now, memory_order_release);
     return st;
+}
+
+float q4_thermal_guard_headroom_10s(q4_thermal_guard_t *g) {
+    if (!g) return (float)NAN;
+
+    uint32_t mock_bits = atomic_load_explicit(&g->mock_headroom_bits, memory_order_acquire);
+    float mock = tg_u32_to_f32(mock_bits);
+    if (isfinite(mock) && mock >= 0.0f) {
+        atomic_store_explicit(&g->cached_headroom_bits, mock_bits, memory_order_release);
+        atomic_fetch_add_explicit(&g->stat_headroom_polls, 1ULL, memory_order_relaxed);
+        return mock;
+    }
+
+    if (!g->headroom_ndk_loaded || !g->mgr || !g->fn_get_headroom) {
+        return (float)NAN;
+    }
+
+    uint32_t pms = atomic_load_explicit(&g->headroom_poll_ms, memory_order_relaxed);
+    if (pms < Q4_THERMAL_HEADROOM_MIN_POLL_MS) pms = Q4_THERMAL_HEADROOM_MIN_POLL_MS;
+    uint64_t interval_ns = (uint64_t)pms * 1000000ULL;
+    uint64_t now = q4_now_ns();
+    uint64_t prev = atomic_load_explicit(&g->last_headroom_poll_ns, memory_order_acquire);
+    if (prev != 0ULL && now >= prev && (now - prev) < interval_ns) {
+        return tg_u32_to_f32(atomic_load_explicit(&g->cached_headroom_bits, memory_order_acquire));
+    }
+
+    /* Serialize live NDK headroom queries so concurrent threads never violate Android's
+     * ~1 Hz rate limit and trigger spurious NaN returns. */
+    pthread_mutex_lock(&g->headroom_mu);
+    now  = q4_now_ns();
+    prev = atomic_load_explicit(&g->last_headroom_poll_ns, memory_order_acquire);
+    if (prev != 0ULL && now >= prev && (now - prev) < interval_ns) {
+        float cached = tg_u32_to_f32(atomic_load_explicit(&g->cached_headroom_bits, memory_order_acquire));
+        pthread_mutex_unlock(&g->headroom_mu);
+        return cached;
+    }
+
+    float hr = g->fn_get_headroom(g->mgr, Q4_THERMAL_HEADROOM_FORECAST_SEC);
+    atomic_fetch_add_explicit(&g->stat_headroom_polls, 1ULL, memory_order_relaxed);
+    if (!isfinite(hr) || hr < 0.0f) {
+        hr = (float)NAN;
+    }
+    atomic_store_explicit(&g->cached_headroom_bits, tg_f32_to_u32(hr), memory_order_release);
+    atomic_store_explicit(&g->last_headroom_poll_ns, now, memory_order_release);
+    pthread_mutex_unlock(&g->headroom_mu);
+    return hr;
+}
+
+uint32_t q4_thermal_guard_proactive_cooldown_ms(const q4_thermal_guard_t *g,
+                                                float headroom_10s) {
+    if (!g || !isfinite(headroom_10s) || headroom_10s < 0.0f) {
+        return 0u;
+    }
+    const float warn_th  = tg_u32_to_f32(atomic_load_explicit(&g->headroom_warn_bits,  memory_order_acquire));
+    const float cliff_th = tg_u32_to_f32(atomic_load_explicit(&g->headroom_cliff_bits, memory_order_acquire));
+    if (headroom_10s >= 1.0f) {
+        uint32_t sev   = atomic_load_explicit(&g->severe_ms,          memory_order_relaxed);
+        uint32_t cliff = atomic_load_explicit(&g->proactive_cliff_ms, memory_order_relaxed);
+        return (sev >= cliff) ? sev : cliff;
+    }
+    if (headroom_10s >= cliff_th) {
+        return atomic_load_explicit(&g->proactive_cliff_ms, memory_order_relaxed);
+    }
+    if (headroom_10s >= warn_th) {
+        return atomic_load_explicit(&g->proactive_warn_ms, memory_order_relaxed);
+    }
+    return 0u;
 }
 
 static inline bool tg_is_cancelled(const _Atomic bool *cancel_flag,
@@ -174,15 +338,27 @@ q4_thermal_wait_rc_t q4_thermal_guard_check_and_cooldown(q4_thermal_guard_t *g,
     atomic_fetch_add_explicit(&g->stat_checks, 1ULL, memory_order_relaxed);
 
     int32_t st = q4_thermal_guard_status(g);
-    /* Zero overhead below SEVERE (0 ms sleep, fast return!) */
-    if (st < Q4_THERMAL_SEVERE) {
+    uint32_t status_ms = 0u;
+    if (st >= Q4_THERMAL_EMERGENCY) {
+        status_ms = atomic_load_explicit(&g->emergency_ms, memory_order_relaxed);
+    } else if (st >= Q4_THERMAL_CRITICAL) {
+        status_ms = atomic_load_explicit(&g->critical_ms, memory_order_relaxed);
+    } else if (st >= Q4_THERMAL_SEVERE) {
+        status_ms = atomic_load_explicit(&g->severe_ms, memory_order_relaxed);
+    }
+
+    float hr_10s = q4_thermal_guard_headroom_10s(g);
+    uint32_t proactive_ms = q4_thermal_guard_proactive_cooldown_ms(g, hr_10s);
+    uint32_t target_ms = (status_ms >= proactive_ms) ? status_ms : proactive_ms;
+
+    /* Zero overhead below SEVERE when 10s headroom is unavailable (NaN) or healthy! */
+    if (target_ms == 0u) {
         return Q4_THERMAL_OK;
     }
 
-    uint32_t target_ms = g->severe_ms;
-    if (st >= Q4_THERMAL_EMERGENCY) target_ms = g->emergency_ms;
-    else if (st >= Q4_THERMAL_CRITICAL) target_ms = g->critical_ms;
-
+    if (status_ms == 0u && proactive_ms > 0u) {
+        atomic_fetch_add_explicit(&g->stat_proactive_events, 1ULL, memory_order_relaxed);
+    }
     atomic_fetch_add_explicit(&g->stat_cooldowns, 1ULL, memory_order_relaxed);
 
     uint64_t t0_ns = q4_now_ns();
@@ -218,13 +394,18 @@ void q4_thermal_guard_get_stats(const q4_thermal_guard_t *g,
                                 q4_thermal_guard_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    out->last_headroom_10s = (float)NAN;
     if (!g) return;
-    out->ndk_loaded      = g->ndk_loaded;
-    out->last_status     = atomic_load_explicit(&g->cached_status, memory_order_acquire);
-    out->checks          = atomic_load_explicit(&g->stat_checks, memory_order_relaxed);
-    out->cooldown_events = atomic_load_explicit(&g->stat_cooldowns, memory_order_relaxed);
-    out->cancel_breaks   = atomic_load_explicit(&g->stat_cancels, memory_order_relaxed);
-    out->total_sleep_ms  = atomic_load_explicit(&g->stat_sleep_ms, memory_order_relaxed);
+    out->ndk_loaded          = g->ndk_loaded;
+    out->last_status         = atomic_load_explicit(&g->cached_status, memory_order_acquire);
+    out->checks              = atomic_load_explicit(&g->stat_checks, memory_order_relaxed);
+    out->cooldown_events     = atomic_load_explicit(&g->stat_cooldowns, memory_order_relaxed);
+    out->cancel_breaks       = atomic_load_explicit(&g->stat_cancels, memory_order_relaxed);
+    out->total_sleep_ms      = atomic_load_explicit(&g->stat_sleep_ms, memory_order_relaxed);
+    out->headroom_ndk_loaded = g->headroom_ndk_loaded;
+    out->last_headroom_10s   = tg_u32_to_f32(atomic_load_explicit(&g->cached_headroom_bits, memory_order_acquire));
+    out->headroom_polls      = atomic_load_explicit(&g->stat_headroom_polls, memory_order_relaxed);
+    out->proactive_events    = atomic_load_explicit(&g->stat_proactive_events, memory_order_relaxed);
 }
 
 /* ============================================================================
