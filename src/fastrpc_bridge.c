@@ -28,6 +28,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_moe_lookahead.h"
 #include "q4_engram_hotpin.h"
 #include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
@@ -2344,6 +2345,181 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
                 struct timespec ts = { 0, 25000 }; /* 25 us gentle backoff when idle */
                 nanosleep(&ts, NULL);
             }
+        }
+    }
+}
+
+int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
+                                     q4_expert_cache_t *ec,
+                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                     q4_engram_ctx_t *engram,
+                                     q4_wave_host_ctx_t *wave_ctx,
+                                     q4_wave_shm_t *wave_shm,
+                                     q4_wave_ple_fetch_fn ple_fetch_fn,
+                                     void *ple_fetch_user,
+                                     q4_wave_tokens_cb_t on_tokens_cb,
+                                     void *on_tokens_user,
+                                     const q4_cmd_t *cmd,
+                                     q4_cpl_t *out_cpl,
+                                     _Atomic bool *abort_flag,
+                                     const _Atomic bool *loop_exited,
+                                     const _Atomic int *loop_rc,
+                                     uint64_t timeout_ms) {
+    if (!ring || !cmd) return Q4_ERR_INVALID_ARG;
+    if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
+        int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
+        return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
+    }
+    uint64_t head = __atomic_load_n(&ring->cmd_head, __ATOMIC_RELAXED);
+    uint64_t tail = __atomic_load_n(&ring->cmd_tail, __ATOMIC_ACQUIRE);
+    const uint64_t t0_ns = q4_now_ns();
+    const uint64_t limit_ns = (timeout_ms ? timeout_ms : 15000ULL) * 1000000ULL;
+
+    while ((head - tail) >= Q4_IPC_RING_CAP) {
+        if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
+            int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
+            return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
+        }
+        if ((abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) || g_sig_stop) {
+            return Q4_ERR_TIMEOUT;
+        }
+        if (q4_now_ns() - t0_ns > limit_ns) return Q4_ERR_TIMEOUT;
+        sched_yield();
+        tail = __atomic_load_n(&ring->cmd_tail, __ATOMIC_ACQUIRE);
+    }
+
+    q4_cmd_t slot_cmd = *cmd;
+    slot_cmd.seq = head + 1ULL;
+    ring->cmds[head & Q4_IPC_RING_MASK] = slot_cmd;
+    q4_arm64_dsb_osh();
+    __atomic_store_n(&ring->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
+    q4_arm64_dsb_osh();
+
+    bool preempt_sent = false;
+    uint32_t spins = 0u;
+    q4_wave_spsc_entry_t spsc_buf[64];
+
+    for (;;) {
+        bool did_work = false;
+
+        /* 1. Service DSP miss mailbox (MoE cold misses, 1M KV paging, rare embd fetch) */
+        if (ec || kv_mb_ctx || engram) {
+            uint64_t rseq = __atomic_load_n(&ring->miss_mb.dsp_req_seq, __ATOMIC_ACQUIRE);
+            uint64_t aseq = __atomic_load_n(&ring->miss_mb.host_ack_seq, __ATOMIC_RELAXED);
+            if (rseq != aseq) {
+                uint32_t rflags = __atomic_load_n(&ring->miss_mb.req_flags, __ATOMIC_ACQUIRE);
+                if (rflags & Q4_MB_FLAG_EMBD_FETCH) {
+                    (void)q4_mb_serve_embd_fetch(engram, &ring->miss_mb);
+                } else if (rflags & (Q4_MB_FLAG_KV_EVICT | Q4_MB_FLAG_KV_FETCH)) {
+                    (void)q4_kv_serve_mailbox(kv_mb_ctx, &ring->miss_mb);
+                } else if (ec) {
+                    (void)q4_ecache_serve_mailbox(ec, &ring->miss_mb);
+                } else {
+                    __atomic_fetch_add(&ring->miss_mb.host_err_count, 1u, __ATOMIC_RELAXED);
+                    ring->miss_mb.host_last_errno = ENODEV;
+                    q4_arm64_dsb_osh();
+                    __atomic_store_n(&ring->miss_mb.host_ack_seq, rseq, __ATOMIC_RELEASE);
+                    q4_arm64_dsb_osh();
+                }
+                did_work = true;
+                spins = 0u;
+            }
+        }
+
+        /* 2. Service Layer-1 [0,1)/[1,n_layers) PLE sync handshake (shm->ple_mb req_seq -> ack_seq) */
+        if (wave_ctx && wave_shm) {
+            int prc = q4_wave_host_service_ple_mailbox(wave_ctx, wave_shm, ple_fetch_fn, ple_fetch_user);
+            if (prc > 0) {
+                q4_arm64_dsb_osh();
+                did_work = true;
+                spins = 0u;
+            }
+        }
+
+        /* 3. Drain lock-free SPSC token ring live so host streams tokens without stalling DSP */
+        if (wave_shm && on_tokens_cb) {
+            uint32_t got = q4_wave_host_poll_spsc(wave_shm, spsc_buf, 64u);
+            if (got > 0u) {
+                on_tokens_cb(on_tokens_user, spsc_buf, got);
+                did_work = true;
+                spins = 0u;
+            }
+        }
+
+        /* 4. Check for matching DSP completion */
+        uint64_t ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
+        uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
+        if (chead > ctail) {
+            q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+            __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
+            q4_arm64_dsb_osh();
+            if (c.seq == slot_cmd.seq) {
+                if (wave_shm && on_tokens_cb) {
+                    for (;;) {
+                        uint32_t got = q4_wave_host_poll_spsc(wave_shm, spsc_buf, 64u);
+                        if (got == 0u) break;
+                        on_tokens_cb(on_tokens_user, spsc_buf, got);
+                    }
+                }
+                if (ec) q4_ecache_release_dma40_pins(ec);
+                if (out_cpl) *out_cpl = c;
+                return c.status;
+            }
+        }
+
+        if (ec && !did_work) {
+            if (q4_ecache_d05_poll(ec)) spins = 0u;
+        }
+
+        /* 5. Cooperative host preemption: signal wave_shm->ctrl.host_preempt on abort */
+        if ((abort_flag && atomic_load_explicit(abort_flag, memory_order_acquire)) || g_sig_stop) {
+            if (wave_shm && !preempt_sent) {
+                q4_wave_host_request_preempt(wave_shm);
+                q4_arm64_dsb_osh();
+                preempt_sent = true;
+            } else if (!wave_shm) {
+                __atomic_store_n(&ring->abort_miss_wait, 1u, __ATOMIC_RELEASE);
+                q4_arm64_dsb_osh();
+                return Q4_ERR_TIMEOUT;
+            }
+        }
+
+        if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
+            ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
+            chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
+            while (chead > ctail) {
+                q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+                ctail++;
+                __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
+                q4_arm64_dsb_osh();
+                if (c.seq == slot_cmd.seq) {
+                    if (ec) q4_ecache_release_dma40_pins(ec);
+                    if (out_cpl) *out_cpl = c;
+                    return c.status;
+                }
+            }
+            int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
+            return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
+        }
+        if (loop_rc) {
+            int lrc = atomic_load_explicit(loop_rc, memory_order_acquire);
+            if (lrc != 0) {
+                return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
+            }
+        }
+        if (__atomic_load_n(&ring->dsp_state, __ATOMIC_ACQUIRE) == Q4_DSP_FAULT) {
+            return Q4_ERR_INTERNAL;
+        }
+        if (q4_now_ns() - t0_ns > limit_ns) {
+            if (wave_shm) q4_wave_host_request_preempt(wave_shm);
+            __atomic_store_n(&ring->abort_miss_wait, 1u, __ATOMIC_RELEASE);
+            q4_arm64_dsb_osh();
+            return Q4_ERR_WATCHDOG;
+        }
+
+        if (++spins > 500u) {
+            struct timespec ts = { 0, 25000 }; /* 25 us gentle backoff */
+            nanosleep(&ts, NULL);
         }
     }
 }
@@ -7571,10 +7747,29 @@ struct q4_engine {
     bool                d05_zeroshot_active;
     bool                d05_stg_from_t1; /* true when 6-slot D0.5 staging was carved from T1 (8 GB T2=0 mode) */
 
-    /* v2.1 W4D-2 (#1408): FR-Spec 60K+V_p Q4VP vocab perm + DynamicPromptVocabUnion (+0 B when OFF!) */
+    /* v2.1 W4D-2 (#1408) + v4.1 PR #239: FR-Spec 60K+V_p Q4VP vocab perm + live Q4_OP_SET_DF2_FRSPEC (35) */
     bool                frspec_active;
+    bool                frspec_dsp_synced;
+    bool                frspec_dsp_unsupported;
+    uint64_t            frspec_dsp_rpc_calls;
     q4_frspec_vocab_t   frspec_vocab;
     q4_frspec_dyn_t     frspec_dyn;
+
+    /* v4.1 Track 5B Wave-2: Lazy 8 KiB Q4_OP_AUTONOMOUS_SPEC_WAVE SHM (+0 B when unused!)
+     * plus cross-layer MoE lookahead predictor & opt-in ACE GSP table */
+    q4_wave_shm_t      *wave_shm_host;
+    uint64_t            wave_shm_dsp_va;
+    size_t              wave_shm_bytes;
+    int32_t             wave_shm_fd;
+    bool                wave_shm_is_rpcmem;
+    bool                wave_shm_dsp_mapped;
+    bool                wave_shm_va_mapped;
+    bool                wave_shm_alloc_failed;
+    q4_wave_host_ctx_t  wave_host_ctx;
+    bool                wave_host_inited;
+    uint64_t            wave_ple_syncs;
+    q4_moe_lookahead_t *moe_lookahead;
+    q4_ace_ctx_t       *ace_ctx;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
     bool                     hist_has_visual;
@@ -8524,7 +8719,9 @@ static int init_host_ref_session(q4_engine_t *eng) {
                      Q4_DSP_CAP_TREE_VERIFY_K8 |
                      Q4_DSP_CAP_ASTRA_TREE_K8 |
                      Q4_DSP_CAP_HC_FFN_PREFETCH |
-                     Q4_DSP_CAP_DFLY2;
+                     Q4_DSP_CAP_DFLY2 |
+                     Q4_DSP_CAP_SPEC_WAVE_MFD |
+                     Q4_DSP_CAP_DF2_FRSPEC;
     if (q4_engine_two_pass_dense_pre != NULL && q4_engine_two_pass_dense_post != NULL) {
         eng->dsp_caps |= Q4_DSP_CAP_TWO_PASS_DENSE;
     }
@@ -10255,7 +10452,7 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
     }
     if (eng->cfg.verbose && eng->dsp_caps != 0u) {
         fprintf(stderr,
-                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s)\n",
+                "[q4-npu] dsp_caps=0x%08x (spec_commit_draft=%s two_pass_dense=%s tree_verify_k8=%s astra_tree_k8=%s two_pass_k2048=%s gpu_fuse=%s prefetch_d05=%s hc_ffn_pf=%s df2_gmask=%s dfly2=%s qsa_mr3d=%s spec_wave=%s df2_frspec=%s)\n",
                 eng->dsp_caps,
                 (eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_DENSE)    ? "yes" : "no",
@@ -10267,7 +10464,9 @@ static int finalize_hexagon_v81_ring(q4_engine_t *eng) {
                 (eng->dsp_caps & Q4_DSP_CAP_HC_FFN_PREFETCH)   ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK)  ? "yes" : "no",
                 (eng->dsp_caps & Q4_DSP_CAP_DFLY2)             ? "yes" : "no",
-                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) ? "yes" : "no");
+                (eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D) ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_SPEC_WAVE_MFD)     ? "yes" : "no",
+                (eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC)        ? "yes" : "no");
     }
     if (eng->cfg.verbose && eng->cfg.prefetch_d05 != Q4_D05_OFF) {
         fprintf(stderr,
@@ -10523,6 +10722,12 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
                          &eng->df_gmask_va_mapped, &eng->df_gmask_dsp_mapped,
                          &va_cnt, &mm_cnt, &errs);
     }
+    if (eng->wave_shm_host) {
+        dsp_unmap_one_fd(eng, "wave_shm", eng->wave_shm_fd,
+                         eng->wave_shm_host, eng->wave_shm_bytes,
+                         &eng->wave_shm_va_mapped, &eng->wave_shm_dsp_mapped,
+                         &va_cnt, &mm_cnt, &errs);
+    }
     if (eng->dfly2_host) {
         dsp_unmap_one_fd(eng, "dfly2", eng->dfly2_fd,
                          eng->dfly2_host, eng->dfly2_alloc_bytes,
@@ -10733,6 +10938,17 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
         eng->df_gmask_active       = false;
         eng->df_gmask_pos0_only    = false;
         eng->df_gmask_active_va    = 0ULL;
+    }
+    if (eng->wave_shm_host) {
+        if (eng->wave_shm_is_rpcmem) { rpcmem_free(eng->wave_shm_host); free_rpc_cnt++; }
+        else free(eng->wave_shm_host);
+        eng->wave_shm_host       = NULL;
+        eng->wave_shm_dsp_va     = 0ULL;
+        eng->wave_shm_bytes      = 0u;
+        eng->wave_shm_fd         = -1;
+        eng->wave_shm_is_rpcmem  = false;
+        eng->wave_shm_dsp_mapped = false;
+        eng->wave_shm_va_mapped  = false;
     }
     if (eng->dfly2_host) {
         if (eng->dfly2_is_rpcmem) { rpcmem_free(eng->dfly2_host); free_rpc_cnt++; }
@@ -11464,6 +11680,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     eng->dsp_ckpt_slots[0].dmabuf_fd = -1;
     eng->dsp_ckpt_slots[1].dmabuf_fd = -1;
     eng->df_gmask_fd = -1;
+    eng->wave_shm_fd = -1;
     eng->dfly2_fd    = -1;
     pthread_mutex_init(&eng->stat_mu, NULL);
     pthread_mutex_init(&eng->ple_pf_mu, NULL);
@@ -12129,6 +12346,27 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                             q4_ecache_shared_slot_count(eng->ecache));
                 }
             }
+            /* v4.1: Wire cross-layer async MoE lookahead (+0 B on 16 GB full-resident!)
+             * and opt-in CECAR / Card-3 Primal-Dual LRU env (strictly lossless OFF default!). */
+            if (eng->ecache && !q4_ecache_can_fit_all(eng->ecache) &&
+                !q4_ecache_is_all_pinned(eng->ecache)) {
+                eng->moe_lookahead = q4_moe_lookahead_create(NULL);
+                if (eng->moe_lookahead) {
+                    q4_ecache_bind_lookahead(eng->ecache, eng->moe_lookahead);
+                }
+            }
+            if (eng->ecache) {
+                q4_cecar_cfg_t cecar_cfg;
+                if (q4_cecar_cfg_from_env(&cecar_cfg)) {
+                    q4_ecache_set_cecar_cfg(eng->ecache, &cecar_cfg);
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] cecar: opt-in mode=%u beta=%.3f kappa=%.2f\n",
+                                (unsigned)cecar_cfg.mode,
+                                (double)cecar_cfg.beta, (double)cecar_cfg.kappa);
+                    }
+                }
+            }
         }
     }
 
@@ -12191,11 +12429,16 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         if (local.verbose) fprintf(stderr, "[q4-npu] WARN: DSP ring init failed; releasing slabs & falling back to cpu-ref\n");
         stop_dsp_ring_and_session(eng);
         if (eng->ecache) {
+            q4_ecache_bind_lookahead(eng->ecache, NULL);
             q4_ecache_drain_prefetch(eng->ecache);
             q4_ecache_d05_cancel_all(eng->ecache);
             q4_ecache_d05_bind_mailbox(eng->ecache, NULL, NULL);
             q4_ecache_destroy(eng->ecache);
             eng->ecache = NULL;
+        }
+        if (eng->moe_lookahead) {
+            q4_moe_lookahead_destroy(eng->moe_lookahead);
+            eng->moe_lookahead = NULL;
         }
         q4_d05_predictor_destroy(eng->d05_pred);
         eng->d05_pred   = NULL;
@@ -12438,6 +12681,27 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                         ar_audit.bidi_hot, ar_audit.bidi_total,
                         ar_audit.byte_hot, ar_audit.byte_total,
                         (double)ar_audit.saved_vs_full_w6_bytes / (1024.0 * 1024.0));
+            }
+        }
+    }
+
+    /* v4.1: Optional fail-closed Q4AC 20 KiB ACE GSP loader via Q4_ACE_GSP_PATH (+0 B when unset!) */
+    {
+        const char *ace_path = getenv("Q4_ACE_GSP_PATH");
+        if (ace_path && ace_path[0]) {
+            const char *ace_sha = getenv("Q4_ACE_GSP_SHA256");
+            if (q4_engine_attach_ace_gsp(eng, ace_path, ace_sha, NULL) != 0) {
+                fb_set_open_error("invalid or corrupt ACE Q4AC GSP table");
+                fprintf(stderr, "[q4-npu] ERROR: failed to verify/load ACE Q4AC '%s'\n", ace_path);
+                q4_engine_close(eng);
+                return NULL;
+            }
+            if (local.verbose && eng->ace_ctx) {
+                fprintf(stderr, "[q4-npu] ace_gsp: ENABLED (%ux%u prot_r=%u eq4_var=%s)\n",
+                        (unsigned)eng->ace_ctx->n_layers,
+                        (unsigned)eng->ace_ctx->n_experts,
+                        (unsigned)eng->ace_ctx->cfg.protected_top_r,
+                        eng->ace_ctx->cfg.use_eq4_var_preserve ? "yes" : "no");
             }
         }
     }
@@ -13578,8 +13842,15 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
 
     /* #1114: Destroy ecache (and its Vulkan/OpenCL imported dma_buf handles) BEFORE
      * unmapping DSP slabs and freeing rpcmem DMA-BUFs! */
+    if (eng->ecache) q4_ecache_bind_lookahead(eng->ecache, NULL);
     q4_ecache_destroy(eng->ecache);
     eng->ecache = NULL;
+    if (eng->moe_lookahead) {
+        q4_moe_lookahead_destroy(eng->moe_lookahead);
+        eng->moe_lookahead = NULL;
+    }
+    free(eng->ace_ctx);
+    eng->ace_ctx = NULL;
     proof.vulkan_destroyed = 1u;
     q4_d05_predictor_destroy(eng->d05_pred);
     eng->d05_pred   = NULL;
@@ -13668,6 +13939,11 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         else free(eng->df_gmask_host);
         eng->df_gmask_host = NULL;
     }
+    if (eng->wave_shm_host) {
+        if (eng->wave_shm_is_rpcmem) rpcmem_free(eng->wave_shm_host);
+        else free(eng->wave_shm_host);
+        eng->wave_shm_host = NULL;
+    }
     if (eng->dfly2_host) {
         if (eng->dfly2_is_rpcmem) rpcmem_free(eng->dfly2_host);
         else free(eng->dfly2_host);
@@ -13689,6 +13965,8 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     }
     free(eng->df_gmask_host);
     eng->df_gmask_host = NULL;
+    free(eng->wave_shm_host);
+    eng->wave_shm_host = NULL;
     free(eng->dfly2_host);
     eng->dfly2_host = NULL;
 #endif
@@ -20913,6 +21191,45 @@ uint64_t q4_engine_df2_grammar_mask_uploads(const q4_engine_t *eng) {
     return eng ? eng->df_gmask_uploads : 0ULL;
 }
 
+bool q4_engine_supports_df2_frspec(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC) != 0u);
+}
+
+bool q4_engine_supports_spec_wave(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return ((eng->dsp_caps & Q4_DSP_CAP_SPEC_WAVE_MFD) != 0u);
+}
+
+bool q4_engine_supports_df2_b16(const q4_engine_t *eng) {
+    if (!eng) return false;
+    if (eng->df_hdr.block_size != Q4_DF_MAX_BLOCK_SIZE) return false;
+    /* Live DSP requires PR #239 Q4_DSP_CAP_DF2_FRSPEC (1<<29) which landed B=16 DFlash2! */
+    if (eng->dsp_ring_active && (eng->dsp_caps & Q4_DSP_CAP_DF2_FRSPEC) == 0u) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t q4_engine_dflash2_max_draft(const q4_engine_t *eng) {
+    return q4_engine_supports_df2_b16(eng) ? Q4_DF_MAX_DRAFT_B16 : Q4_DF_MAX_DRAFT;
+}
+
+void q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps) {
+    if (!eng) return;
+    eng->dsp_caps = caps;
+    if ((caps & Q4_DSP_CAP_DF2_FRSPEC) != 0u) {
+        eng->frspec_dsp_unsupported = false;
+    }
+}
+
+void q4_engine_set_mock_df2_block_size(q4_engine_t *eng, uint32_t block_size) {
+    if (!eng) return;
+    if (block_size == Q4_DF_BLOCK_SIZE || block_size == Q4_DF_MAX_BLOCK_SIZE) {
+        eng->df_hdr.block_size = block_size;
+    }
+}
+
 int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
                                int32_t anchor_token,
                                uint32_t anchor_pos,
@@ -20921,19 +21238,22 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
                                int32_t *out_sel_tokens,
                                float *out_sel_probs) {
     if (!eng || (!out_logits && !out_sel_tokens) || n_draft == 0) return -1;
-    if (n_draft > Q4_DF_MAX_DRAFT) n_draft = Q4_DF_MAX_DRAFT;
+    const uint32_t max_d = q4_engine_dflash2_max_draft(eng);
+    if (n_draft > max_d) n_draft = max_d;
+    const uint32_t blk_sz = (n_draft + 1u <= Q4_DF_MAX_BLOCK_SIZE)
+                          ? (n_draft + 1u) : Q4_DF_MAX_BLOCK_SIZE;
     uint32_t vocab = eng->hw.vocab_size;
 
     if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
         if (!eng->has_df_mapped || !eng->engram) return -1;
         int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
                                                     : (int32_t)Q4_TOK_DFLASH_MASK;
-        int32_t blk_ids[Q4_DF_BLOCK_SIZE];
+        int32_t blk_ids[Q4_DF_MAX_BLOCK_SIZE];
         blk_ids[0] = anchor_token;
-        for (uint32_t b = 1; b < Q4_DF_BLOCK_SIZE; b++) blk_ids[b] = mask_id;
+        for (uint32_t b = 1; b < blk_sz; b++) blk_ids[b] = mask_id;
         float *e_dst = (float *)(eng->io_scratch_host + eng->io_lo.embd_in_off);
         if (q4_engram_read_token_embd(eng->engram, blk_ids, 2, e_dst, NULL) != 0) return -1;
-        for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
+        for (uint32_t b = 2; b < blk_sz; b++) {
             memcpy(e_dst + (size_t)b * Q4_HIDDEN_SIZE, e_dst + Q4_HIDDEN_SIZE,
                    Q4_HIDDEN_SIZE * sizeof(float));
         }
@@ -20991,22 +21311,22 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
         q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
         const bool href_has_df = (hctx && hctx->df_hdr != NULL);
         if ((!eng->has_df_mapped && !href_has_df) || (!eng->engram && !href_has_df)) return -1;
-        float blk_embd[Q4_DF_BLOCK_SIZE * Q4_HIDDEN_SIZE];
+        float blk_embd[Q4_DF_MAX_BLOCK_SIZE * Q4_HIDDEN_SIZE];
         bool have_host_embd = false;
         if (eng->engram) {
             int32_t mask_id = eng->df_hdr.mask_token_id ? (int32_t)eng->df_hdr.mask_token_id
                                                         : (int32_t)Q4_TOK_DFLASH_MASK;
             int32_t pair[2] = { anchor_token, mask_id };
             if (q4_engram_read_token_embd(eng->engram, pair, 2, blk_embd, NULL) != 0) return -1;
-            for (uint32_t b = 2; b < Q4_DF_BLOCK_SIZE; b++) {
+            for (uint32_t b = 2; b < blk_sz; b++) {
                 memcpy(blk_embd + (size_t)b * Q4_HIDDEN_SIZE, blk_embd + Q4_HIDDEN_SIZE,
                        Q4_HIDDEN_SIZE * sizeof(float));
             }
             have_host_embd = true;
         }
-        uint32_t dtoks[Q4_DF_MAX_DRAFT] = {0};
-        float    dprobs[Q4_DF_MAX_DRAFT];
-        for (uint32_t i = 0; i < Q4_DF_MAX_DRAFT; i++) dprobs[i] = 1.0f;
+        uint32_t dtoks[Q4_DF_MAX_DRAFT_B16] = {0};
+        float    dprobs[Q4_DF_MAX_DRAFT_B16];
+        for (uint32_t i = 0; i < Q4_DF_MAX_DRAFT_B16; i++) dprobs[i] = 1.0f;
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
         cmd.draft_steps      = n_draft;
@@ -23191,6 +23511,149 @@ bool q4_frspec_dyn_contains(const q4_frspec_dyn_t *d,
     return (d->prompt_seen_bits[key >> 5u] & (1u << (key & 31u))) != 0u;
 }
 
+int q4_frspec_build_dsp_cmd(uint32_t action,
+                            uint32_t lo_end,
+                            uint32_t hi_start,
+                            uint64_t extra_ids_va,
+                            uint32_t n_extra,
+                            q4_cmd_t *out_cmd) {
+    if (!out_cmd) return -1;
+    if (action > (uint32_t)Q4_FRSPEC_OP_RESET) return -1;
+    if (n_extra > Q4_FRSPEC_MAX_PROMPT) return -1;
+    if (n_extra > 0u && extra_ids_va == 0ULL) return -1;
+    if (action == (uint32_t)Q4_FRSPEC_OP_ENABLE &&
+        lo_end > 0u && hi_start > 0u && lo_end >= hi_start) {
+        return -1;
+    }
+    memset(out_cmd, 0, sizeof(*out_cmd));
+    out_cmd->opcode    = Q4_OP_SET_DF2_FRSPEC;
+    out_cmd->arg[0]    = (uint64_t)action;
+    out_cmd->arg[1]    = (uint64_t)lo_end;
+    out_cmd->arg[2]    = (uint64_t)hi_start;
+    out_cmd->arg[3]    = (uint64_t)n_extra;
+    out_cmd->aux_vaddr = (n_extra > 0u) ? extra_ids_va : 0ULL;
+    return 0;
+}
+
+int q4_engine_dsp_set_df2_frspec(q4_engine_t *eng,
+                                 uint32_t action,
+                                 uint32_t lo_end,
+                                 uint32_t hi_start,
+                                 const uint32_t *extra_ids,
+                                 uint32_t n_extra,
+                                 q4_cpl_t *out_cpl) {
+    if (out_cpl) memset(out_cpl, 0, sizeof(*out_cpl));
+    if (!eng || action > (uint32_t)Q4_FRSPEC_OP_RESET || n_extra > Q4_FRSPEC_MAX_PROMPT) {
+        return -1;
+    }
+    if (n_extra > 0u && !extra_ids) return -1;
+    if (action == (uint32_t)Q4_FRSPEC_OP_ENABLE &&
+        lo_end > 0u && hi_start > 0u && lo_end >= hi_start) {
+        return -1;
+    }
+
+    /* Live Hexagon DSP path: strictly capability-gated on Q4_DSP_CAP_DF2_FRSPEC (1<<29)
+     * with clean non-fatal fallback on older DSP skeletons! */
+    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
+        if (!q4_engine_supports_df2_frspec(eng) || eng->frspec_dsp_unsupported) {
+            eng->frspec_dsp_synced      = false;
+            eng->frspec_dsp_unsupported = true;
+            return 0;
+        }
+        uint64_t extra_va = 0ULL;
+        if (n_extra > 0u) {
+            const size_t copy_b = (size_t)n_extra * sizeof(uint32_t);
+            if (copy_b > 256u * 1024u) return -1; /* Guaranteed <= 22,144 B for 5536 slots */
+            memcpy(eng->io_scratch_host + eng->io_lo.dump_off, extra_ids, copy_b);
+            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            q4_arm64_dsb_osh();
+            extra_va = eng->io_scratch_dsp + eng->io_lo.dump_off;
+        }
+        q4_cmd_t cmd;
+        if (q4_frspec_build_dsp_cmd(action, lo_end, hi_start, extra_va, n_extra, &cmd) != 0) {
+            return -1;
+        }
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        int prc = eng_ring_submit(eng, &cmd, &cpl, 10000u);
+        eng->frspec_dsp_rpc_calls++;
+        if (prc == Q4_ERR_BAD_OPCODE || cpl.status == Q4_ERR_BAD_OPCODE) {
+            eng->frspec_dsp_synced      = false;
+            eng->frspec_dsp_unsupported = true;
+            return 0; /* Clean legacy skeleton fallback */
+        }
+        if (prc != Q4_OK) {
+            eng->frspec_dsp_synced = false;
+            log_dsp_cmd_fail(eng, "Q4_OP_SET_DF2_FRSPEC", &cmd, prc, &cpl);
+            return -1;
+        }
+        eng->frspec_dsp_synced = (cpl.out_val[0] != 0ULL);
+        if (out_cpl) *out_cpl = cpl;
+        return 0;
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active) {
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        if (!q4_engine_supports_df2_frspec(eng)) {
+            eng->frspec_dsp_synced      = false;
+            eng->frspec_dsp_unsupported = true;
+            return 0;
+        }
+        int st = Q4_OK;
+        if (action == (uint32_t)Q4_FRSPEC_OP_DISABLE) {
+            st = q4_engine_set_df2_frspec(hctx, 0, 0u, 0u, NULL, 0u);
+        } else if (action == (uint32_t)Q4_FRSPEC_OP_ENABLE) {
+            st = q4_engine_set_df2_frspec(hctx, 1, lo_end, hi_start, extra_ids, n_extra);
+        } else if (action == (uint32_t)Q4_FRSPEC_OP_OBSERVE) {
+            if (extra_ids && n_extra > 0u) {
+                q4_engine_frspec_observe_tokens(hctx, extra_ids, n_extra);
+            }
+        } else if (action == (uint32_t)Q4_FRSPEC_OP_RESET) {
+            q4_engine_frspec_reset_prompt(hctx);
+            if (extra_ids && n_extra > 0u) {
+                q4_engine_frspec_observe_tokens(hctx, extra_ids, n_extra);
+            }
+        }
+        eng->frspec_dsp_rpc_calls++;
+        if (st != Q4_OK) return -1;
+        eng->frspec_dsp_synced = (hctx->df2_frspec.enabled != 0u);
+        if (out_cpl) {
+            out_cpl->status     = Q4_OK;
+            out_cpl->out_val[0] = (uint64_t)hctx->df2_frspec.enabled;
+            out_cpl->out_val[1] = (uint64_t)hctx->df2_frspec.static_prefix_end;
+            out_cpl->out_val[2] = (uint64_t)hctx->df2_frspec.tail_hi_start;
+            out_cpl->out_val[3] = ((uint64_t)hctx->df2_frspec.overflow << 32) |
+                                  (uint64_t)hctx->df2_frspec.n_prompt;
+        }
+        return 0;
+    }
+#endif
+
+    /* CPU-ref / mock capability fallback: honor Q4_DSP_CAP_DF2_FRSPEC cleanly */
+    if (!q4_engine_supports_df2_frspec(eng)) {
+        eng->frspec_dsp_synced      = false;
+        eng->frspec_dsp_unsupported = true;
+        return 0;
+    }
+    eng->frspec_dsp_rpc_calls++;
+    eng->frspec_dsp_unsupported = false;
+    if (action == (uint32_t)Q4_FRSPEC_OP_DISABLE) {
+        eng->frspec_dsp_synced = false;
+    } else if (action == (uint32_t)Q4_FRSPEC_OP_ENABLE) {
+        eng->frspec_dsp_synced = true;
+    }
+    if (out_cpl) {
+        out_cpl->status     = Q4_OK;
+        out_cpl->out_val[0] = eng->frspec_dsp_synced ? 1ULL : 0ULL;
+        out_cpl->out_val[1] = (uint64_t)(lo_end ? lo_end : eng->frspec_dyn.m_static);
+        out_cpl->out_val[2] = (uint64_t)(hi_start ? hi_start : eng->frspec_dyn.tail_hi_start);
+        out_cpl->out_val[3] = ((uint64_t)(eng->frspec_dyn.overflow ? 1u : 0u) << 32) |
+                              (uint64_t)eng->frspec_dyn.n_prompt;
+    }
+    return 0;
+}
+
 int q4_engine_frspec_attach_vocab(q4_engine_t *eng, const q4_frspec_vocab_t *vp) {
     if (!eng || !vp || vp->vocab_size == 0u || !vp->new_to_old || !vp->old_to_new) return -1;
     const size_t arr_b = (size_t)vp->vocab_size * sizeof(uint32_t);
@@ -23219,16 +23682,27 @@ int q4_engine_frspec_attach_vocab(q4_engine_t *eng, const q4_frspec_vocab_t *vp)
     eng->frspec_vocab.old_to_new = o2n;
     eng->frspec_dyn              = new_dyn;
     eng->frspec_active           = true;
+    eng->frspec_dsp_synced       = false;
+    eng->frspec_dsp_unsupported  = false;
 
-#if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) {
-        (void)q4_engine_set_df2_frspec(&eng->href_ctx, 1,
-                                       eng->frspec_dyn.m_static,
-                                       eng->frspec_dyn.tail_hi_start,
-                                       NULL, 0u);
+    /* Live PR #239 Q4_OP_SET_DF2_FRSPEC (35) ENABLE when Q4_DSP_CAP_DF2_FRSPEC advertised */
+    if (q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_ENABLE,
+                                     eng->frspec_dyn.m_static,
+                                     eng->frspec_dyn.tail_hi_start,
+                                     NULL, 0u, NULL) != 0) {
+        /* Keep host-side tracking cleanly without crashing if DSP rejected dynamically */
+        eng->frspec_dsp_synced = false;
     }
-#endif
     return 0;
+}
+
+void q4_engine_frspec_disable(q4_engine_t *eng) {
+    if (!eng) return;
+    if (eng->frspec_active || eng->frspec_dsp_synced) {
+        (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_DISABLE, 0u, 0u, NULL, 0u, NULL);
+    }
+    eng->frspec_active     = false;
+    eng->frspec_dsp_synced = false;
 }
 
 bool q4_engine_has_frspec(const q4_engine_t *eng) {
@@ -23238,11 +23712,7 @@ bool q4_engine_has_frspec(const q4_engine_t *eng) {
 void q4_engine_frspec_reset_turn(q4_engine_t *eng) {
     if (!eng || !eng->frspec_active) return;
     q4_frspec_dyn_reset(&eng->frspec_dyn);
-#if defined(Q4_USE_DSP_HOST_REF)
-    if (eng->href_active) {
-        q4_engine_frspec_reset_prompt(&eng->href_ctx);
-    }
-#endif
+    (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_RESET, 0u, 0u, NULL, 0u, NULL);
 }
 
 uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
@@ -23252,22 +23722,24 @@ uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
     if (is_prefill) eng->frspec_dyn.prefill_observed += (uint64_t)n_toks;
     else            eng->frspec_dyn.decode_observed  += (uint64_t)n_toks;
 
-#if defined(Q4_USE_DSP_HOST_REF)
-    uint32_t new_ids[256];
-    uint32_t off = 0u;
-    while (off < n_toks && !eng->frspec_dyn.overflow) {
-        const uint32_t chunk = (n_toks - off > 256u) ? 256u : (n_toks - off);
-        const uint32_t got = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab,
-                                                   toks + off, chunk, new_ids, 256u);
-        if (got > 0u && eng->href_active) {
-            q4_engine_frspec_observe_tokens(&eng->href_ctx, new_ids, got);
+    const bool sync_dsp = q4_engine_supports_df2_frspec(eng) && !eng->frspec_dsp_unsupported;
+    if (sync_dsp) {
+        uint32_t new_ids[256];
+        uint32_t off = 0u;
+        while (off < n_toks && !eng->frspec_dyn.overflow) {
+            const uint32_t chunk = (n_toks - off > 256u) ? 256u : (n_toks - off);
+            const uint32_t got = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab,
+                                                       toks + off, chunk, new_ids, 256u);
+            if (got > 0u) {
+                (void)q4_engine_dsp_set_df2_frspec(eng, Q4_FRSPEC_OP_OBSERVE,
+                                                   0u, 0u, new_ids, got, NULL);
+            }
+            added += got;
+            off += chunk;
         }
-        added += got;
-        off += chunk;
+    } else {
+        added = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab, toks, n_toks, NULL, 0u);
     }
-#else
-    added = q4_frspec_dyn_observe(&eng->frspec_dyn, &eng->frspec_vocab, toks, n_toks, NULL, 0u);
-#endif
     return added;
 }
 
@@ -23284,6 +23756,479 @@ void q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out) 
     out->n_prompt_oov     = eng->frspec_dyn.n_prompt;
     out->prefill_observed = eng->frspec_dyn.prefill_observed;
     out->decode_observed  = eng->frspec_dyn.decode_observed;
+    out->dsp_synced       = eng->frspec_dsp_synced;
+    out->dsp_unsupported  = eng->frspec_dsp_unsupported;
+    out->dsp_rpc_calls    = eng->frspec_dsp_rpc_calls;
+}
+
+/* ============================================================================
+ * v4.1 Track 5B Wave-2: Live Q4_OP_AUTONOMOUS_SPEC_WAVE (34) Host Handshake
+ * ([0,1)/[1,n_layers) Layer-1 PLE sync + lock-free SPSC token stream + B=16)
+ * & Lookahead / ACE GSP accessors
+ * ============================================================================ */
+
+int q4_engine_spec_wave_build_cmd(uint64_t wave_shm_va,
+                                  uint64_t logits_out_va,
+                                  uint32_t max_verify_k,
+                                  uint32_t vocab_size,
+                                  uint64_t ple_emb_va,
+                                  bool want_ple_sync,
+                                  bool ple_bf16,
+                                  uint32_t extra_step_flags,
+                                  q4_cmd_t *out_cmd) {
+    if (!out_cmd || wave_shm_va == 0ULL || logits_out_va == 0ULL) return -1;
+    if (max_verify_k == 0u || max_verify_k > Q4_SPEC_WAVE_MAX_K) return -1;
+    if (vocab_size == 0u || vocab_size > Q4_SPEC_WAVE_MAX_VOCAB) return -1;
+    if (want_ple_sync && ple_emb_va == 0ULL) return -1;
+
+    memset(out_cmd, 0, sizeof(*out_cmd));
+    out_cmd->opcode           = Q4_OP_AUTONOMOUS_SPEC_WAVE;
+    out_cmd->aux_vaddr        = wave_shm_va;
+    out_cmd->logits_out_vaddr = logits_out_va;
+    out_cmd->batch_k          = max_verify_k;
+    out_cmd->arg[0]           = (uint64_t)max_verify_k * (uint64_t)vocab_size * sizeof(float);
+    out_cmd->flags            = Q4_STEP_FLAG_USE_HMX | extra_step_flags;
+    if (want_ple_sync) {
+        out_cmd->flags        |= Q4_STEP_FLAG_HAS_PLE_EMB;
+        out_cmd->ple_emb_vaddr = ple_emb_va;
+        if (ple_bf16) out_cmd->arg[7] |= 2ULL; /* Matches dsp/q4_dsp_main.c:1716 BF16 PLE bit */
+    }
+    return 0;
+}
+
+static int ensure_wave_shm_buf(q4_engine_t *eng) {
+    if (!eng) return -1;
+    const size_t alloc_b = (size_t)q4_align_up_u64((uint64_t)sizeof(q4_wave_shm_t), 4096ULL);
+    if (eng->wave_shm_host && eng->wave_shm_bytes >= alloc_b && eng->wave_shm_dsp_va != 0ULL) {
+        return 0;
+    }
+    if (eng->wave_shm_alloc_failed) return -1;
+
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+    if (eng->dsp_ring_active && eng->dsp_open) {
+        if (eng->va_ledger.initialized) {
+            q4_va_deny_reason_t deny = Q4_VA_ALLOW;
+            if (!q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH,
+                                      (uint64_t)alloc_b, false, -1, &deny)) {
+                eng->va_ledger.map_refused_count++;
+                eng->va_ledger.last_deny_reason = deny;
+                eng->wave_shm_alloc_failed = true;
+                return -1;
+            }
+        }
+        void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, alloc_b);
+        if (!rp) {
+            eng->wave_shm_alloc_failed = true;
+            return -1;
+        }
+        int rfd = rpcmem_to_fd(rp);
+        int fmrc = (rfd < 0) ? -1
+                             : fastrpc_mmap(CDSP_DOMAIN_ID, rfd, rp, 0, alloc_b, FASTRPC_MAP_FD);
+        if (fmrc != 0) {
+            if (rfd >= 0 && eng->va_ledger.initialized) {
+                q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc);
+            }
+            rpcmem_free(rp);
+            eng->wave_shm_alloc_failed = true;
+            return -1;
+        }
+        int32_t mrc = -1;
+        uint64 sva = 0ULL, spa = 0ULL;
+        const bool va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, rfd, &mrc, &sva, &spa) == 0 && mrc == 0);
+        if (!va_mapped || sva == 0ULL || q4_va_is_ext40(sva)) {
+            if (va_mapped) { int32_t urc = 0; (void)q4_dsp_unmap_fd_va(eng->dsp_h, rfd, &urc); }
+            (void)fastrpc_munmap(CDSP_DOMAIN_ID, rfd, rp, alloc_b);
+            rpcmem_free(rp);
+            eng->wave_shm_alloc_failed = true;
+            return -1;
+        }
+        if (eng->va_ledger.initialized) {
+            (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH,
+                                          (uint64_t)alloc_b, false, rfd, sva, NULL);
+        }
+        memset(rp, 0, alloc_b);
+        q4_arm64_dsb_osh();
+        eng->wave_shm_host       = (q4_wave_shm_t *)rp;
+        eng->wave_shm_dsp_va     = (uint64_t)sva;
+        eng->wave_shm_bytes      = alloc_b;
+        eng->wave_shm_fd         = rfd;
+        eng->wave_shm_is_rpcmem  = true;
+        eng->wave_shm_dsp_mapped = true;
+        eng->wave_shm_va_mapped  = true;
+        return 0;
+    }
+#endif
+
+    void *hp = NULL;
+    if (posix_memalign(&hp, Q4_SPEC_WAVE_CACHELINE, alloc_b) != 0 || !hp) {
+        eng->wave_shm_alloc_failed = true;
+        return -1;
+    }
+    memset(hp, 0, alloc_b);
+    eng->wave_shm_host       = (q4_wave_shm_t *)hp;
+    eng->wave_shm_dsp_va     = (uint64_t)(uintptr_t)hp;
+    eng->wave_shm_bytes      = alloc_b;
+    eng->wave_shm_fd         = -1;
+    eng->wave_shm_is_rpcmem  = false;
+    eng->wave_shm_dsp_mapped = false;
+    eng->wave_shm_va_mapped  = false;
+    return 0;
+}
+
+typedef struct eng_wave_ple_bridge {
+    q4_engine_t         *eng;
+    const q4_wave_shm_t *shm;
+    q4_wave_ple_fetch_fn custom_fn;
+    void                *custom_user;
+    q4_wave_tokens_cb_t  user_toks_cb;
+    void                *user_toks_ctx;
+    uint32_t             init_seq_pos;
+    int32_t              seed_prev2[2]; /* Committed tokens at init_seq_pos-2 and init_seq_pos-1 */
+    int32_t              emitted_toks[Q4_SPEC_WAVE_SPSC_CAP];
+    uint32_t             n_emitted;
+} eng_wave_ple_bridge_t;
+
+static void eng_wave_record_emitted(eng_wave_ple_bridge_t *br,
+                                    const q4_wave_spsc_entry_t *entries,
+                                    uint32_t n) {
+    if (!br || !entries || n == 0u) return;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (entries[i].seq_pos >= br->init_seq_pos) {
+            uint32_t off = entries[i].seq_pos - br->init_seq_pos;
+            if (off < Q4_SPEC_WAVE_SPSC_CAP) {
+                br->emitted_toks[off] = entries[i].token_id;
+                if (off + 1u > br->n_emitted) br->n_emitted = off + 1u;
+            }
+        }
+    }
+}
+
+static void eng_wave_tokens_proxy_cb(void *user,
+                                     const q4_wave_spsc_entry_t *entries,
+                                     uint32_t n) {
+    eng_wave_ple_bridge_t *br = (eng_wave_ple_bridge_t *)user;
+    eng_wave_record_emitted(br, entries, n);
+    if (br && br->user_toks_cb) {
+        br->user_toks_cb(br->user_toks_ctx, entries, n);
+    }
+}
+
+static int32_t eng_wave_lookup_prev_tok(const eng_wave_ple_bridge_t *br, uint32_t target_pos) {
+    if (!br) return -1;
+    if (target_pos >= br->init_seq_pos) {
+        uint32_t off = target_pos - br->init_seq_pos;
+        if (off < br->n_emitted) return br->emitted_toks[off];
+        /* Peek unread DSP SPSC entries (host has acquire visibility from req_seq!) */
+        if (br->shm) {
+            uint32_t w = atomic_load_explicit(&br->shm->spsc.write_idx, memory_order_acquire);
+            uint32_t r = atomic_load_explicit(&br->shm->spsc.read_idx, memory_order_relaxed);
+            uint32_t avail = w - r;
+            if (avail > Q4_SPEC_WAVE_SPSC_CAP) avail = Q4_SPEC_WAVE_SPSC_CAP;
+            for (uint32_t i = 0u; i < avail; i++) {
+                const q4_wave_spsc_entry_t *e = &br->shm->spsc.entries[(r + i) & Q4_SPEC_WAVE_SPSC_MASK];
+                if (e->seq_pos == target_pos) return e->token_id;
+            }
+        }
+        return -1;
+    }
+    if (target_pos + 1u == br->init_seq_pos) return br->seed_prev2[1];
+    if (target_pos + 2u == br->init_seq_pos) return br->seed_prev2[0];
+    return -1;
+}
+
+static int eng_wave_ple_fetch_cb(void *user,
+                                 uint32_t seq_pos,
+                                 const int32_t *token_ids,
+                                 uint32_t n_tokens) {
+    eng_wave_ple_bridge_t *br = (eng_wave_ple_bridge_t *)user;
+    if (!br || !br->eng || !token_ids || n_tokens == 0u || n_tokens > Q4_SPEC_WAVE_MAX_K) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
+    q4_engine_t *eng = br->eng;
+    eng->wave_ple_syncs++;
+    if (br->custom_fn) {
+        int rc = br->custom_fn(br->custom_user, seq_pos, token_ids, n_tokens);
+        if (rc == Q4_WAVE_OK && eng->io_scratch_host && eng->io_scratch_fd >= 0 &&
+            !eng->cfg.no_dmabuf_sync) {
+            dmabuf_sync_dir(eng->io_scratch_fd, true);
+        }
+        q4_arm64_dsb_osh();
+        return rc;
+    }
+    if (eng->engram && eng->io_scratch_host) {
+        float *ple_dst = (float *)(eng->io_scratch_host + eng->io_lo.ple_emb_off);
+        /* Exact rolling 2-token history prefix + K candidate tokens across multi-step waves */
+        int32_t hist_win[Q4_SPEC_WAVE_MAX_K + 2u];
+        hist_win[0] = (seq_pos >= 2u) ? eng_wave_lookup_prev_tok(br, seq_pos - 2u) : -1;
+        hist_win[1] = (seq_pos >= 1u) ? eng_wave_lookup_prev_tok(br, seq_pos - 1u) : -1;
+        for (uint32_t i = 0u; i < n_tokens; i++) hist_win[2u + i] = token_ids[i];
+        int job = q4_engram_prefetch_async(eng->engram, hist_win, (size_t)n_tokens + 2u,
+                                           2u, (size_t)n_tokens, ple_dst, NULL);
+        if (job < 0 || q4_engram_wait(eng->engram, job) != 0) {
+            return Q4_WAVE_ERR_INTERNAL;
+        }
+        if (eng->io_scratch_fd >= 0 && !eng->cfg.no_dmabuf_sync) {
+            dmabuf_sync_dir(eng->io_scratch_fd, true);
+        }
+        q4_arm64_dsb_osh();
+        return Q4_WAVE_OK;
+    }
+    return Q4_WAVE_OK;
+}
+
+int q4_engine_run_spec_wave(q4_engine_t *eng,
+                            int32_t anchor_token_id,
+                            uint32_t seq_pos,
+                            uint32_t max_steps,
+                            uint32_t max_new_tokens,
+                            const q4_wave_sample_cfg_t *sample_cfg_opt,
+                            const q4_wave_dspark_cfg_t *dspark_cfg_opt,
+                            bool want_ple_sync,
+                            q4_wave_ple_fetch_fn custom_ple_fn_opt,
+                            void *custom_ple_user_opt,
+                            q4_wave_tokens_cb_t on_tokens_cb_opt,
+                            void *on_tokens_user_opt,
+                            q4_wave_result_t *out_result) {
+    if (out_result) memset(out_result, 0, sizeof(*out_result));
+    if (!eng || !q4_engine_supports_spec_wave(eng)) return -1;
+
+    const uint32_t vocab = eng->hw.vocab_size;
+    if (vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB) return -1;
+    if (ensure_wave_shm_buf(eng) != 0) return -1;
+
+    if (!eng->wave_host_inited || eng->wave_host_ctx.sample_cfg.vocab_size != vocab) {
+        const bool is_16gb = !q4_engine_is_ufs_spill_mode(eng);
+        if (q4_wave_host_init(&eng->wave_host_ctx, vocab, is_16gb, 3.5f) != Q4_WAVE_OK) {
+            return -1;
+        }
+        eng->wave_host_inited = true;
+    }
+    if (sample_cfg_opt && q4_wave_host_set_sampling(&eng->wave_host_ctx, sample_cfg_opt) != Q4_WAVE_OK) {
+        return -1;
+    }
+    if (dspark_cfg_opt && q4_wave_host_set_dspark(&eng->wave_host_ctx, dspark_cfg_opt) != Q4_WAVE_OK) {
+        return -1;
+    }
+
+    q4_wave_shm_t *shm = eng->wave_shm_host;
+    if (q4_wave_host_prepare_wave(&eng->wave_host_ctx, shm, anchor_token_id,
+                                  seq_pos, max_steps, max_new_tokens, 0ULL) != Q4_WAVE_OK) {
+        return -1;
+    }
+
+    eng_wave_ple_bridge_t ple_br;
+    memset(&ple_br, 0, sizeof(ple_br));
+    ple_br.eng           = eng;
+    ple_br.shm           = shm;
+    ple_br.custom_fn     = custom_ple_fn_opt;
+    ple_br.custom_user   = custom_ple_user_opt;
+    ple_br.user_toks_cb  = on_tokens_cb_opt;
+    ple_br.user_toks_ctx = on_tokens_user_opt;
+    ple_br.init_seq_pos  = seq_pos;
+    ple_br.seed_prev2[0] = (eng->hist_len >= 2u) ? eng->hist_tokens[eng->hist_len - 2u] : eng->last_ngram[0];
+    ple_br.seed_prev2[1] = (eng->hist_len >= 1u) ? eng->hist_tokens[eng->hist_len - 1u] : eng->last_ngram[1];
+
+    if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
+        uint32_t eff_k = Q4_SPEC_WAVE_MAX_K;
+        if (eng->dsp_max_batch_k > 0u && eng->dsp_max_batch_k < eff_k) eff_k = eng->dsp_max_batch_k;
+        if (Q4_MAX_VERIFY_K < eff_k) eff_k = Q4_MAX_VERIFY_K;
+        const bool do_ple = want_ple_sync && (eng->engram != NULL || custom_ple_fn_opt != NULL);
+        const uint64_t ple_va = do_ple ? (eng->io_scratch_dsp + eng->io_lo.ple_emb_off) : 0ULL;
+
+        uint32_t extra_flags = 0u;
+        if (eng->cfg.dsp_ref_c_kernels) extra_flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+        if (eng->cfg.nop_perturb)       extra_flags |= Q4_STEP_FLAG_NOP_PERTURB;
+
+        q4_cmd_t cmd;
+        if (q4_engine_spec_wave_build_cmd(eng->wave_shm_dsp_va,
+                                          eng->io_scratch_dsp + eng->io_lo.logits_out_off,
+                                          eff_k, vocab, ple_va, do_ple, false /* FP32 PLE */,
+                                          extra_flags, &cmd) != 0) {
+            return -1;
+        }
+        q4_arm64_dsb_osh();
+
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        const uint64_t timeout_ms = (uint64_t)(shm->ctrl.deadline_us / 1000u) + 5000ULL;
+        const _Atomic bool *loop_exited_ptr = NULL;
+        const _Atomic int  *loop_rc_ptr     = NULL;
+#if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
+        loop_exited_ptr = &eng->ring_loop_exited;
+        loop_rc_ptr     = &eng->ring_loop_rc;
+#endif
+        int prc = q4_ipc_ring_submit_and_pump_wave(
+            eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL,
+            eng->engram, &eng->wave_host_ctx, shm,
+            do_ple ? eng_wave_ple_fetch_cb : NULL, &ple_br,
+            eng_wave_tokens_proxy_cb, &ple_br,
+            &cmd, &cpl, &eng->abort_flag, loop_exited_ptr, loop_rc_ptr, timeout_ms);
+        if (prc != Q4_OK) {
+            log_dsp_cmd_fail(eng, "Q4_OP_AUTONOMOUS_SPEC_WAVE", &cmd, prc, &cpl);
+            return -1;
+        }
+        q4_wave_spsc_entry_t rem_ent[64];
+        uint32_t rem_n = 0u;
+        int rrc = q4_wave_host_reap_wave(&eng->wave_host_ctx, shm, rem_ent, 64u, &rem_n);
+        if (rem_n > 0u) {
+            eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
+        }
+        if (ple_br.n_emitted > 0u) {
+            eng_hist_record(eng, seq_pos, ple_br.emitted_toks, ple_br.n_emitted, NULL, 0u);
+        }
+        if (out_result) *out_result = shm->result;
+        if (shm->result.final_seq_pos > eng->kv_pos) {
+            eng->kv_pos     = shm->result.final_seq_pos;
+            eng->last_token = shm->result.final_anchor_token;
+        }
+        return (rrc == Q4_WAVE_OK) ? 0 : -1;
+    }
+
+    /* Deterministic host/CPU-ref wave execution exercising Layer-1 PLE handshake & SPSC stream */
+    const uint32_t steps = shm->ctrl.max_steps;
+    const uint32_t max_tok = shm->ctrl.max_new_tokens;
+    const uint32_t max_d = q4_engine_dflash2_max_draft(eng);
+    const uint32_t eff_k = (shm->dspark_cfg.max_k <= (max_d + 1u))
+                         ? shm->dspark_cfg.max_k : (max_d + 1u);
+    int32_t cur_anc = anchor_token_id;
+    uint32_t cur_pos = seq_pos;
+    uint32_t tot_emit = 0u, tot_draft = 0u, tot_acc = 0u, steps_done = 0u;
+    uint32_t exit_r = (uint32_t)Q4_WAVE_EXIT_COMPLETED;
+    int status_r = Q4_WAVE_OK;
+    uint32_t ple_seq = 0u;
+
+    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_RUNNING, memory_order_release);
+    for (uint32_t s = 0u; s < steps && tot_emit < max_tok; s++) {
+        if (atomic_load_explicit(&eng->abort_flag, memory_order_acquire) ||
+            atomic_load_explicit(&shm->ctrl.host_preempt, memory_order_acquire) != 0u) {
+            exit_r = (uint32_t)Q4_WAVE_EXIT_PREEMPTED;
+            break;
+        }
+        uint32_t rem = max_tok - tot_emit;
+        uint32_t k = eff_k;
+        if (k > rem) k = rem;
+        if (k == 0u) break;
+        int32_t cand_toks[Q4_SPEC_WAVE_MAX_K];
+        cand_toks[0] = cur_anc;
+        for (uint32_t i = 1u; i < k; i++) {
+            uint64_t h = mix64(eng->cur_state_hash ^ ((uint64_t)(cur_pos + i) << 16) ^ (uint64_t)(uint32_t)cand_toks[i - 1u]);
+            cand_toks[i] = (int32_t)(h % (uint64_t)vocab);
+        }
+        /* Exercise exact Layer-1 [0,1)/[1,n_layers) PLE mailbox req_seq -> ack_seq handshake */
+        if (want_ple_sync) {
+            shm->ple_mb.wave_step = s;
+            shm->ple_mb.seq_pos   = cur_pos;
+            shm->ple_mb.n_tokens  = k;
+            for (uint32_t i = 0u; i < k; i++) shm->ple_mb.token_ids[i] = cand_toks[i];
+            atomic_store_explicit(&shm->ple_mb.req_seq, ++ple_seq, memory_order_release);
+            (void)q4_wave_host_service_ple_mailbox(&eng->wave_host_ctx, shm,
+                                                   eng_wave_ple_fetch_cb, &ple_br);
+            if (atomic_load_explicit(&shm->ple_mb.ack_seq, memory_order_acquire) != ple_seq ||
+                shm->ple_mb.last_status != 0u || shm->ple_mb.last_fetched_count < k) {
+                exit_r   = (uint32_t)Q4_WAVE_EXIT_ERROR;
+                status_r = Q4_WAVE_ERR_INTERNAL;
+                break;
+            }
+        }
+        /* Push drafted+bonus tokens into SPSC ring and drain live */
+        uint32_t w = atomic_load_explicit(&shm->spsc.write_idx, memory_order_relaxed);
+        for (uint32_t i = 0u; i < k; i++) {
+            int32_t emit_tok = (i + 1u < k) ? cand_toks[i + 1u]
+                             : (int32_t)(mix64(eng->cur_state_hash ^ (uint64_t)(cur_pos + k)) % (uint64_t)vocab);
+            q4_wave_spsc_entry_t ent;
+            ent.token_id   = emit_tok;
+            ent.seq_pos    = cur_pos + i;
+            ent.wave_step  = (uint16_t)s;
+            ent.draft_slot = (i + 1u < k) ? (uint16_t)i : 0xFFFFu;
+            ent.flags      = (i + 1u < k) ? Q4_WAVE_TOK_FLAG_ACCEPTED_DRAFT
+                                          : Q4_WAVE_TOK_FLAG_BONUS_OR_RESAMP;
+            shm->spsc.entries[(w + i) & Q4_SPEC_WAVE_SPSC_MASK] = ent;
+            cur_anc = emit_tok;
+        }
+        atomic_store_explicit(&shm->spsc.write_idx, w + k, memory_order_release);
+        {
+            q4_wave_spsc_entry_t drained[Q4_SPEC_WAVE_MAX_K];
+            uint32_t dg = q4_wave_host_poll_spsc(shm, drained, Q4_SPEC_WAVE_MAX_K);
+            if (dg > 0u) eng_wave_tokens_proxy_cb(&ple_br, drained, dg);
+        }
+        shm->result.traces[s].step_idx        = s;
+        shm->result.traces[s].planned_k       = k;
+        shm->result.traces[s].n_drafted       = (k > 1u) ? (k - 1u) : 0u;
+        shm->result.traces[s].n_accepted      = (k > 1u) ? (k - 1u) : 0u;
+        shm->result.traces[s].n_emitted       = k;
+        shm->result.traces[s].next_anchor_tok = cur_anc;
+        shm->result.traces[s].hmx_cliff_hit   = (k >= Q4_SPEC_WAVE_HMX_CLIFF_K) ? 1u : 0u;
+        tot_draft += (k > 1u) ? (k - 1u) : 0u;
+        tot_acc   += (k > 1u) ? (k - 1u) : 0u;
+        tot_emit  += k;
+        cur_pos   += k;
+        steps_done++;
+    }
+    atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_EXITED, memory_order_release);
+
+    shm->result.magic               = Q4_SPEC_WAVE_MAGIC;
+    shm->result.version             = Q4_SPEC_WAVE_ABI_VERSION;
+    shm->result.wave_id             = shm->ctrl.wave_id;
+    shm->result.exit_reason         = exit_r;
+    shm->result.status              = status_r;
+    shm->result.steps_executed      = steps_done;
+    shm->result.total_drafted       = tot_draft;
+    shm->result.total_accepted      = tot_acc;
+    shm->result.total_emitted       = tot_emit;
+    shm->result.final_seq_pos       = cur_pos;
+    shm->result.final_anchor_token  = cur_anc;
+    shm->result.rtt_saved_count     = (steps_done > 1u) ? (steps_done - 1u) : 0u;
+    shm->result.mean_accepted_len   = steps_done ? ((float)tot_emit / (float)steps_done) : 0.0f;
+    shm->result.updated_accept_ema  = eng->wave_host_ctx.dspark_cfg.accept_rate_ema;
+    shm->result.updated_hit_rate_ema = eng->wave_host_ctx.dspark_cfg.ram_hit_rate_ema;
+
+    q4_wave_spsc_entry_t rem_ent[64];
+    uint32_t rem_n = 0u;
+    int rrc = q4_wave_host_reap_wave(&eng->wave_host_ctx, shm, rem_ent, 64u, &rem_n);
+    if (rem_n > 0u) {
+        eng_wave_tokens_proxy_cb(&ple_br, rem_ent, rem_n);
+    }
+    if (ple_br.n_emitted > 0u) {
+        eng_hist_record(eng, seq_pos, ple_br.emitted_toks, ple_br.n_emitted, NULL, 0u);
+    }
+    if (out_result) *out_result = shm->result;
+    eng->kv_pos     = cur_pos;
+    eng->last_token = cur_anc;
+    return (rrc == Q4_WAVE_OK) ? 0 : -1;
+}
+
+q4_moe_lookahead_t *q4_engine_moe_lookahead(q4_engine_t *eng) {
+    return eng ? eng->moe_lookahead : NULL;
+}
+
+int q4_engine_attach_ace_gsp(q4_engine_t *eng,
+                             const char *path,
+                             const char *expected_sha256_opt,
+                             const q4_ace_cfg_t *cfg_override) {
+    if (!eng || !path || !path[0]) return -1;
+    q4_ace_ctx_t *ctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
+    if (!ctx) return -1;
+    q4_ace_cfg_t preset;
+    const q4_ace_cfg_t *use_cfg = cfg_override;
+    if (!use_cfg) {
+        q4_ace_cfg_real_qwen4_preset(&preset, false);
+        if (eng->ecache && (q4_ecache_can_fit_all(eng->ecache) || q4_ecache_is_all_pinned(eng->ecache))) {
+            preset.ram_resident_mode = true;
+        }
+        use_cfg = &preset;
+    }
+    int rc = q4_ace_ctx_load_file_verified(ctx, path, expected_sha256_opt, use_cfg);
+    if (rc != Q4_ACE_OK) {
+        free(ctx);
+        return -1;
+    }
+    free(eng->ace_ctx);
+    eng->ace_ctx = ctx;
+    return 0;
+}
+
+q4_ace_ctx_t *q4_engine_ace_ctx(q4_engine_t *eng) {
+    return eng ? eng->ace_ctx : NULL;
 }
 
 uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng) {

@@ -145,7 +145,8 @@ static void adapt_k_update_miss(q4_8gb_adapt_k_t *c, double cache_hit_pct) {
 static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c,
                                      double eff_al,
                                      double p_hat,
-                                     bool step_saturated) {
+                                     bool step_saturated,
+                                     bool from_step) {
     const double miss = c->ema_miss_rate;
     const double amp  = q4_8gb_ufs_amp_ratio(c->current_k, eff_al, c->temp_corr);
     c->last_ufs_amp_ratio = amp;
@@ -159,6 +160,7 @@ static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c,
 
     bool want_down = false;
     bool want_up   = false;
+    double promoted_al_floor = eff_al;
 
     if (!heavy_spill) {
         want_up = (c->current_k < 8u);
@@ -172,24 +174,44 @@ static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c,
         const bool high_al_hold_k4 = step_saturated ||
                                      (p_hat >= Q4_8GB_K4_HOLD_P_HAT_MIN) ||
                                      (eff_al >= Q4_8GB_K4_HOLD_AL_MIN);
+        /* v4.1 fix (K=4->8 p_hat catch-22): when running capped at K=4 (dn=3), raw step_al
+         * is upper-bounded by 4.0 and dragged down on any non-saturated step (acc < 3), even
+         * when unbiased truncated-geometric p_hat predicts AL_8 >= 4.20 with amp(8) <= 1.15!
+         * Evaluate K=4 -> K=8 promotion using max(eff_al, al_proj8(p_hat)) on live step updates. */
+        double al_up = eff_al;
+        if (from_step) {
+            const double al_proj8 = (p_hat >= 0.998)
+                                  ? 8.0
+                                  : ((1.0 - pow(p_hat, 8.0)) / (1.0 - p_hat));
+            if (al_proj8 > al_up) al_up = al_proj8;
+        }
         if (!high_al_hold_k4 &&
             (eff_al < Q4_8GB_AL_DOWN_K4_TO_K2 ||
              (severe_ufs && amp > Q4_8GB_UFS_AMP_CLIFF_RATIO))) {
             want_down = true;
-        } else if (eff_al >= Q4_8GB_AL_UP_K4_TO_K8 &&
-                   q4_8gb_ufs_amp_ratio(8u, eff_al, c->temp_corr) <= Q4_8GB_UFS_AMP_CLIFF_RATIO) {
+        } else if (al_up >= Q4_8GB_AL_UP_K4_TO_K8 &&
+                   q4_8gb_ufs_amp_ratio(8u, al_up, c->temp_corr) <= Q4_8GB_UFS_AMP_CLIFF_RATIO) {
             want_up = true;
+            promoted_al_floor = al_up;
         }
     } else if (c->current_k == 2u) {
         const bool high_p_hat  = (p_hat >= Q4_8GB_K4_HOLD_P_HAT_MIN);
         const bool high_acc_k2 = step_saturated || high_p_hat;
+        double al_up2 = eff_al;
+        if (from_step) {
+            const double al_proj4 = (p_hat >= 0.998)
+                                  ? 4.0
+                                  : ((1.0 - pow(p_hat, 4.0)) / (1.0 - p_hat));
+            if (al_proj4 > al_up2) al_up2 = al_proj4;
+        }
         if (!high_acc_k2 &&
             (eff_al <= Q4_8GB_AL_DOWN_K2_TO_K1 ||
              (severe_ufs && eff_al < 2.30))) {
             want_down = true;
-        } else if (eff_al >= Q4_8GB_AL_UP_K2_TO_K4 ||
-                   (high_p_hat && eff_al >= Q4_8GB_AL_DOWN_K4_TO_K2)) {
+        } else if (al_up2 >= Q4_8GB_AL_UP_K2_TO_K4 ||
+                   (high_p_hat && al_up2 >= Q4_8GB_AL_DOWN_K4_TO_K2)) {
             want_up = true;
+            promoted_al_floor = al_up2;
         }
     } else {
         /* current_k == 1u */
@@ -217,6 +239,11 @@ static void adapt_k_eval_transitions(q4_8gb_adapt_k_t *c,
             c->ar_steps_since_probe = 0u;
             c->pending_reprobe      = false;
             c->step_ups++;
+            /* Seed ema_al to the unbiased projected AL on step-up so the newly unlocked
+             * rung does not immediately whiplash back down due to stale truncated ema_al. */
+            if (from_step && promoted_al_floor > c->ema_al) {
+                c->ema_al = promoted_al_floor;
+            }
         }
     } else {
         /* Inside hysteresis deadband: hold current rung steady without oscillation */
@@ -265,7 +292,7 @@ uint32_t q4_8gb_adapt_k_observe_al(q4_8gb_adapt_k_t *c,
     c->pending_reprobe = false;
     c->total_updates++;
     const double implied_p_hat = (c->ema_al > 1.0) ? ((c->ema_al - 1.0) / c->ema_al) : 0.0;
-    adapt_k_eval_transitions(c, c->ema_al, implied_p_hat, false);
+    adapt_k_eval_transitions(c, c->ema_al, implied_p_hat, false, false);
     adapt_k_count_cycle(c, c->current_k);
     return c->current_k;
 }
@@ -317,7 +344,7 @@ uint32_t q4_8gb_adapt_k_observe_step(q4_8gb_adapt_k_t *c,
 
     c->pending_reprobe = false;
     c->total_updates++;
-    adapt_k_eval_transitions(c, c->ema_al, p_hat, accepted == actual_dn);
+    adapt_k_eval_transitions(c, c->ema_al, p_hat, accepted == actual_dn, true);
     adapt_k_count_cycle(c, c->current_k);
     return c->current_k;
 }
@@ -1346,4 +1373,328 @@ int q4_8gb_frspec_build_pinned_perm(uint32_t vocab_size,
 
     free(used);
     return (cursor == vocab_size) ? 0 : -1;
+}
+
+/* =========================================================================
+ * 6. v4.1 8 GB MoE Pareto Winner #1: Opt-In CECAR + Card-3 Primal-Dual LRU
+ *    pi_{t+1} Cache-Biased Expert Routing (+0 B disk/RAM, top-1 protected!)
+ * ========================================================================= */
+
+void q4_cecar_cfg_default(q4_cecar_cfg_t *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode         = Q4_CECAR_OFF; /* Strictly lossless default (0.000 KLD) */
+    cfg->beta         = Q4_CECAR_BETA_DEFAULT;
+    cfg->kappa        = Q4_CECAR_PDLRU_KAPPA25;
+    cfg->eta          = Q4_CECAR_PDLRU_ETA_DEFAULT;
+    cfg->ell0         = Q4_CECAR_PDLRU_ELL0_DEFAULT;
+    cfg->pi_max       = Q4_CECAR_PDLRU_PI_MAX_DEFAULT;
+    cfg->protect_top1 = true;
+}
+
+void q4_cecar_cfg_fixed(q4_cecar_cfg_t *cfg, float beta) {
+    if (!cfg) return;
+    q4_cecar_cfg_default(cfg);
+    cfg->mode = Q4_CECAR_FIXED;
+    cfg->beta = (isfinite(beta) && beta >= 0.0f && beta <= 4.0f) ? beta : Q4_CECAR_BETA_DEFAULT;
+}
+
+void q4_cecar_cfg_pdlru(q4_cecar_cfg_t *cfg, float kappa) {
+    if (!cfg) return;
+    q4_cecar_cfg_default(cfg);
+    cfg->mode  = Q4_CECAR_PD_LRU;
+    cfg->beta  = Q4_CECAR_PDLRU_BETA0_DEFAULT;
+    /* Accept direct misses/layer (e.g. 2.5 or 3.5) or x10 shorthand (e.g. 25 -> 2.5) */
+    float k_eff = kappa;
+    if (isfinite(k_eff) && k_eff > 8.0f && k_eff <= 80.0f) {
+        k_eff *= 0.1f;
+    }
+    cfg->kappa = (isfinite(k_eff) && k_eff >= 0.25f && k_eff <= 8.0f)
+               ? k_eff : Q4_CECAR_PDLRU_KAPPA25;
+}
+
+static bool cecar_parse_float_str(const char *s, float *out) {
+    if (!s || !s[0] || !out) return false;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || !end || *end != '\0' || !isfinite(v)) return false;
+    *out = (float)v;
+    return true;
+}
+
+bool q4_cecar_cfg_from_env(q4_cecar_cfg_t *cfg) {
+    if (!cfg) return false;
+    q4_cecar_cfg_default(cfg);
+    const char *m = getenv("Q4_CECAR_MODE");
+    if (!m || !m[0] || strcmp(m, "0") == 0 || strcmp(m, "off") == 0 || strcmp(m, "OFF") == 0) {
+        return false;
+    }
+    if (strcmp(m, "fixed") == 0 || strcmp(m, "FIXED") == 0 || strcmp(m, "cecar") == 0) {
+        float beta = Q4_CECAR_BETA_DEFAULT;
+        float btmp = 0.0f;
+        if (cecar_parse_float_str(getenv("Q4_CECAR_BETA"), &btmp)) beta = btmp;
+        q4_cecar_cfg_fixed(cfg, beta);
+        return true;
+    }
+    if (strcmp(m, "pdlru") == 0 || strcmp(m, "PDLRU") == 0 ||
+        strcmp(m, "pdlru25") == 0 || strcmp(m, "pd_lru") == 0) {
+        float kappa = Q4_CECAR_PDLRU_KAPPA25;
+        float ktmp = 0.0f;
+        if (cecar_parse_float_str(getenv("Q4_CECAR_KAPPA"), &ktmp)) kappa = ktmp;
+        q4_cecar_cfg_pdlru(cfg, kappa);
+        float btmp = 0.0f;
+        if (cecar_parse_float_str(getenv("Q4_CECAR_BETA"), &btmp) &&
+            isfinite(btmp) && btmp >= 0.0f && btmp <= 4.0f) {
+            cfg->beta = btmp;
+        }
+        return true;
+    }
+    if (strcmp(m, "pdlru35") == 0) {
+        q4_cecar_cfg_pdlru(cfg, Q4_CECAR_PDLRU_KAPPA35);
+        return true;
+    }
+    /* Unknown mode fails closed to lossless OFF */
+    q4_cecar_cfg_default(cfg);
+    return false;
+}
+
+void q4_cecar_ctx_init(q4_cecar_ctx_t *ctx, const q4_cecar_cfg_t *cfg, uint32_t num_layers) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    if (cfg) {
+        ctx->cfg = *cfg;
+    } else {
+        q4_cecar_cfg_default(&ctx->cfg);
+    }
+    ctx->cfg.protect_top1 = true;
+    if (!isfinite(ctx->cfg.beta) || ctx->cfg.beta < 0.0f) ctx->cfg.beta = 0.0f;
+    if (ctx->cfg.beta > 4.0f) ctx->cfg.beta = 4.0f;
+    if (!isfinite(ctx->cfg.kappa) || ctx->cfg.kappa < 0.25f) ctx->cfg.kappa = Q4_CECAR_PDLRU_KAPPA25;
+    if (ctx->cfg.kappa > 8.0f) ctx->cfg.kappa = 8.0f;
+    if (!isfinite(ctx->cfg.eta) || ctx->cfg.eta <= 0.0f) ctx->cfg.eta = Q4_CECAR_PDLRU_ETA_DEFAULT;
+    if (ctx->cfg.eta > 1.0f) ctx->cfg.eta = 1.0f;
+    if (!isfinite(ctx->cfg.ell0) || ctx->cfg.ell0 <= 0.0f) ctx->cfg.ell0 = Q4_CECAR_PDLRU_ELL0_DEFAULT;
+    if (!isfinite(ctx->cfg.pi_max) || ctx->cfg.pi_max <= 0.0f) ctx->cfg.pi_max = Q4_CECAR_PDLRU_PI_MAX_DEFAULT;
+    if (ctx->cfg.pi_max > 16.0f) ctx->cfg.pi_max = 16.0f;
+
+    ctx->num_layers = (num_layers > 0u && num_layers <= Q4_CECAR_MAX_LAYERS)
+                    ? num_layers : Q4_CECAR_MAX_LAYERS;
+}
+
+void q4_cecar_ctx_reset(q4_cecar_ctx_t *ctx) {
+    if (!ctx) return;
+    q4_cecar_cfg_t saved_cfg = ctx->cfg;
+    uint32_t saved_nl = ctx->num_layers;
+    q4_cecar_ctx_init(ctx, &saved_cfg, saved_nl);
+}
+
+float q4_cecar_get_layer_pi(const q4_cecar_ctx_t *ctx, uint32_t layer_id) {
+    if (!ctx || layer_id >= Q4_CECAR_MAX_LAYERS) return 0.0f;
+    return ctx->pi[layer_id];
+}
+
+void q4_cecar_get_stats(const q4_cecar_ctx_t *ctx, q4_cecar_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ctx) return;
+    out->total_evals          = ctx->stat_total_evals;
+    out->active_evals         = ctx->stat_active_evals;
+    out->top1_protected_evals = ctx->stat_top1_protected;
+    out->rerouted_slots       = ctx->stat_rerouted_slots;
+    out->misses_unbiased      = ctx->stat_misses_unbiased;
+    out->misses_selected      = ctx->stat_misses_selected;
+    out->misses_avoided       = (ctx->stat_misses_unbiased > ctx->stat_misses_selected)
+                              ? (ctx->stat_misses_unbiased - ctx->stat_misses_selected) : 0ULL;
+    const uint32_t nl = (ctx->num_layers > 0u && ctx->num_layers <= Q4_CECAR_MAX_LAYERS)
+                      ? ctx->num_layers : Q4_CECAR_MAX_LAYERS;
+    double sum_pi = 0.0;
+    for (uint32_t l = 0u; l < nl; l++) sum_pi += (double)ctx->pi[l];
+    out->pi_mean     = (float)(sum_pi / (double)nl);
+    out->pi_max_seen = ctx->stat_pi_max_seen;
+}
+
+static void cecar_select_topk(const float *scores,
+                              uint32_t n_experts,
+                              uint32_t top_k,
+                              int32_t forced_first_id,
+                              uint16_t *out_ids,
+                              float *out_vals) {
+    uint32_t filled = 0u;
+    if (forced_first_id >= 0 && (uint32_t)forced_first_id < n_experts) {
+        out_ids[0]  = (uint16_t)forced_first_id;
+        out_vals[0] = scores[(uint32_t)forced_first_id];
+        filled = 1u;
+    }
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        if ((int32_t)e == forced_first_id) continue;
+        float sc = scores[e];
+        if (!isfinite(sc)) sc = -1.0e30f;
+        /* Insert into descending [start..filled) maintaining deterministic tie-break (lower e wins) */
+        const uint32_t start = (forced_first_id >= 0) ? 1u : 0u;
+        uint32_t pos = filled;
+        if (filled < top_k) {
+            filled++;
+        } else {
+            const float last_v = out_vals[top_k - 1u];
+            const uint16_t last_id = out_ids[top_k - 1u];
+            if (sc < last_v || (sc == last_v && e > (uint32_t)last_id)) {
+                continue;
+            }
+            pos = top_k - 1u;
+        }
+        while (pos > start) {
+            const float pv = out_vals[pos - 1u];
+            const uint16_t pid = out_ids[pos - 1u];
+            if (sc > pv || (sc == pv && e < (uint32_t)pid)) {
+                out_vals[pos] = pv;
+                out_ids[pos]  = pid;
+                pos--;
+            } else {
+                break;
+            }
+        }
+        out_vals[pos] = sc;
+        out_ids[pos]  = (uint16_t)e;
+    }
+}
+
+int q4_cecar_route_layer(q4_cecar_ctx_t *ctx,
+                         uint32_t layer_id,
+                         const float *router_logits,
+                         uint32_t n_experts,
+                         uint32_t top_k,
+                         const uint8_t *l1d_state_row,
+                         uint16_t *out_eids,
+                         float *out_weights,
+                         q4_cecar_decision_t *out_dec) {
+    if (!router_logits || !out_eids || !out_weights ||
+        n_experts == 0u || n_experts > Q4_CECAR_MAX_EXPERTS ||
+        top_k == 0u || top_k > Q4_CECAR_MAX_TOP_K || top_k > n_experts ||
+        layer_id >= Q4_CECAR_MAX_LAYERS) {
+        return -1;
+    }
+    if (out_dec) memset(out_dec, 0, sizeof(*out_dec));
+
+    /* 1. Compute numerically stable unbiased softmax probabilities over all n_experts */
+    float max_l = -1.0e30f;
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        float v = router_logits[e];
+        if (isfinite(v) && v > max_l) max_l = v;
+    }
+    if (max_l <= -1.0e29f) max_l = 0.0f;
+
+    float probs_orig[Q4_CECAR_MAX_EXPERTS];
+    double sum_exp = 0.0;
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        float v = router_logits[e];
+        double ex = isfinite(v) ? exp((double)(v - max_l)) : 0.0;
+        probs_orig[e] = (float)ex;
+        sum_exp += ex;
+    }
+    const double inv_exp = (sum_exp > 1.0e-30) ? (1.0 / sum_exp) : (1.0 / (double)n_experts);
+    for (uint32_t e = 0u; e < n_experts; e++) {
+        probs_orig[e] = (sum_exp > 1.0e-30) ? (float)((double)probs_orig[e] * inv_exp)
+                                            : (float)inv_exp;
+    }
+
+    /* 2. Compute exact unbiased top-k (determines top-1 & logit gap l_bar) */
+    uint16_t unb_ids[Q4_CECAR_MAX_TOP_K];
+    float    unb_vals[Q4_CECAR_MAX_TOP_K];
+    cecar_select_topk(router_logits, n_experts, top_k, -1, unb_ids, unb_vals);
+    const uint16_t top1_id = unb_ids[0];
+
+    uint32_t unb_misses = 0u;
+    if (l1d_state_row) {
+        for (uint32_t i = 0u; i < top_k; i++) {
+            if ((l1d_state_row[unb_ids[i]] & Q4_EC_L1D_TIER_MASK) == Q4_EC_L1D_TIER_COLD) {
+                unb_misses++;
+            }
+        }
+    }
+
+    const bool active = (ctx != NULL && ctx->cfg.mode != Q4_CECAR_OFF && l1d_state_row != NULL);
+    float lambda_t = 0.0f;
+    uint16_t sel_ids[Q4_CECAR_MAX_TOP_K];
+    float    sel_vals[Q4_CECAR_MAX_TOP_K];
+
+    if (!active) {
+        memcpy(sel_ids, unb_ids, (size_t)top_k * sizeof(uint16_t));
+    } else {
+        if (ctx->cfg.mode == Q4_CECAR_PD_LRU) {
+            float l_bar = fabsf(unb_vals[0] - unb_vals[top_k - 1u]);
+            if (!isfinite(l_bar) || l_bar < ctx->cfg.ell0) l_bar = ctx->cfg.ell0;
+            lambda_t = (ctx->cfg.beta + ctx->pi[layer_id]) * l_bar;
+        } else {
+            lambda_t = ctx->cfg.beta;
+        }
+
+        float adj[Q4_CECAR_MAX_EXPERTS];
+        for (uint32_t e = 0u; e < n_experts; e++) {
+            float v = isfinite(router_logits[e]) ? router_logits[e] : -1.0e30f;
+            if ((l1d_state_row[e] & Q4_EC_L1D_TIER_MASK) != Q4_EC_L1D_TIER_COLD) {
+                v += lambda_t;
+            }
+            adj[e] = v;
+        }
+        /* HARD INVARIANT: top-1 unbiased expert ALWAYS stays at slot 0 (never displaced!) */
+        cecar_select_topk(adj, n_experts, top_k, (int32_t)top1_id, sel_ids, sel_vals);
+    }
+
+    /* 3. Compute weights strictly from UNBIASED original softmax probabilities! */
+    float w_sum = 0.0f;
+    for (uint32_t i = 0u; i < top_k; i++) {
+        out_eids[i]    = sel_ids[i];
+        out_weights[i] = probs_orig[sel_ids[i]];
+        w_sum         += out_weights[i];
+    }
+    const float w_denom = (w_sum > 1.0e-8f) ? w_sum : 1.0e-8f;
+    for (uint32_t i = 0u; i < top_k; i++) {
+        out_weights[i] /= w_denom;
+    }
+
+    /* 4. Count misses, rerouted slots & update Card-3 Primal-Dual LRU pi_{t+1}[layer] */
+    uint32_t sel_misses = 0u;
+    uint32_t n_rerouted = 0u;
+    for (uint32_t i = 0u; i < top_k; i++) {
+        if (l1d_state_row &&
+            (l1d_state_row[sel_ids[i]] & Q4_EC_L1D_TIER_MASK) == Q4_EC_L1D_TIER_COLD) {
+            sel_misses++;
+        }
+        bool in_unb = false;
+        for (uint32_t j = 0u; j < top_k; j++) {
+            if (sel_ids[i] == unb_ids[j]) { in_unb = true; break; }
+        }
+        if (!in_unb) n_rerouted++;
+    }
+
+    float pi_after = ctx ? ctx->pi[layer_id] : 0.0f;
+    if (ctx) {
+        ctx->stat_total_evals++;
+        ctx->stat_top1_protected++;
+        ctx->stat_misses_unbiased += (uint64_t)unb_misses;
+        ctx->stat_misses_selected += (uint64_t)sel_misses;
+        if (active) {
+            ctx->stat_active_evals++;
+            ctx->stat_rerouted_slots += (uint64_t)n_rerouted;
+            if (ctx->cfg.mode == Q4_CECAR_PD_LRU) {
+                float pi_next = ctx->pi[layer_id] + ctx->cfg.eta * ((float)sel_misses - ctx->cfg.kappa);
+                if (!isfinite(pi_next) || pi_next < 0.0f) pi_next = 0.0f;
+                if (pi_next > ctx->cfg.pi_max) pi_next = ctx->cfg.pi_max;
+                ctx->pi[layer_id] = pi_next;
+                pi_after = pi_next;
+                if (pi_next > ctx->stat_pi_max_seen) ctx->stat_pi_max_seen = pi_next;
+            }
+        }
+    }
+
+    if (out_dec) {
+        out_dec->top_k             = top_k;
+        out_dec->top1_unbiased_eid = top1_id;
+        out_dec->n_misses_unbiased = unb_misses;
+        out_dec->n_misses_selected = sel_misses;
+        out_dec->n_rerouted        = n_rerouted;
+        out_dec->lambda_applied    = lambda_t;
+        out_dec->pi_after          = pi_after;
+    }
+    return 0;
 }

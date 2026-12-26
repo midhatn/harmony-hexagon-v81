@@ -230,6 +230,119 @@ uint32_t              q4_spec_turbo_pld_draft(const q4_spec_turbo_pld_t *pld,
                                               q4_spec_turbo_pld_match_t *out);
 
 /* =========================================================================
+ * 3b. Tier-0 Lossless L1d 16 KiB CodePLD-N6 Suffix Drafter (n = {5,4,3,2})
+ *
+ * Inspired by Apache-2.0 CodePLD-N6:
+ *   - Strictly <= 16 KiB L1d-resident embedded struct (0 extra heap/VRAM!).
+ *   - 4 dedicated per-order 2-way associative tables for n = {5, 4, 3, 2}
+ *     (256 buckets x 2 ways x 4 B each = 8 KiB) + 1024-token ring (4 KiB) +
+ *     1024-entry doc_id boundary ring (2 KiB) + Q12 EWMA & cooldown state.
+ *   - Exact prefix match verification against ring[] (0 hash false hits).
+ *   - Order-gated 2-gram suppression (n=2 gated on Q12 acceptance EWMA &
+ *     consecutive 2-gram reject streak while n={5,4,3} stay responsive).
+ *   - Fixed-point Q12 EWMA (0..4096) K=0 high-entropy cooldown (0 FLOP skip).
+ *   - 100% strictly lossless: target verifies every drafted token!
+ * ========================================================================= */
+
+#define Q4_CODEPLD_N6_MAX_BYTES         16384u  /* Hard <= 16 KiB L1d footprint */
+#define Q4_CODEPLD_N6_RING_CAP          1024u   /* Power of 2 ring window */
+#define Q4_CODEPLD_N6_RING_MASK         (Q4_CODEPLD_N6_RING_CAP - 1u)
+#define Q4_CODEPLD_N6_BUCKETS           256u    /* Per-order power-of-2 buckets */
+#define Q4_CODEPLD_N6_BUCKET_MASK       (Q4_CODEPLD_N6_BUCKETS - 1u)
+#define Q4_CODEPLD_N6_NUM_ORDERS        4u      /* n in {2, 3, 4, 5} */
+#define Q4_CODEPLD_N6_MIN_N             2u
+#define Q4_CODEPLD_N6_MAX_N             5u
+#define Q4_CODEPLD_N6_DEFAULT_K         6u      /* Canonical N6 draft horizon */
+
+/* Fixed-point Q12 EWMA constants (4096 == 1.000) */
+#define Q4_CODEPLD_Q12_ONE              4096u
+#define Q4_CODEPLD_Q12_INIT             2560u   /* 0.625 initial prior */
+#define Q4_CODEPLD_2GRAM_GATE_Q12       2048u   /* 0.500 min Q12 EWMA to admit n=2 */
+#define Q4_CODEPLD_COOLDOWN_THRESH_Q12  1024u   /* 0.250 Q12 EWMA triggers K=0 cooldown */
+#define Q4_CODEPLD_COOLDOWN_STEPS       8u      /* K=0 steps per high-entropy cooldown */
+#define Q4_CODEPLD_2GRAM_MAX_REJ        2u      /* Consecutive 2-gram rejects -> suppress n=2 */
+
+typedef struct q4_codepld_slot {
+    uint16_t sig16;   /* 0 = empty; non-zero 16-bit signature */
+    uint16_t pos16;   /* 1-based logical ring position (modulo 65536, rebased safely) */
+} q4_codepld_slot_t;
+
+typedef struct q4_codepld_bucket {
+    q4_codepld_slot_t way[2];
+} q4_codepld_bucket_t;
+
+typedef struct q4_codepld_n6 {
+    /* 1,024-token exact ring + doc_id boundary ring (6,144 B) */
+    int32_t             ring[Q4_CODEPLD_N6_RING_CAP];
+    uint16_t            doc_ring[Q4_CODEPLD_N6_RING_CAP];
+    /* 4 per-order 2-way tables: idx 0->n=2, 1->n=3, 2->n=4, 3->n=5 (8,192 B) */
+    q4_codepld_bucket_t tables[Q4_CODEPLD_N6_NUM_ORDERS][Q4_CODEPLD_N6_BUCKETS];
+
+    /* Compact control, Q12 EWMA & telemetry (<= 96 B; total struct <= 16 KiB!) */
+    uint32_t            epoch_pos;        /* 1-based monotonic position in [0..60000] */
+    uint16_t            ewma_q12;         /* Q12 [0..4096] acceptance rate EWMA */
+    uint16_t            cooldown_rem;     /* Remaining K=0 high-entropy cooldown steps */
+    uint8_t             consec_zero_acc;  /* Consecutive 0-accept verify streak */
+    uint8_t             consec_2g_rej;    /* Consecutive rejected n=2 drafts */
+    uint8_t             respect_doc_id;   /* 1 = stop continuation across doc_id boundary */
+    uint8_t             pad0;
+    uint32_t            stat_hits;
+    uint32_t            stat_tokens;
+    uint32_t            stat_2gram_suppressed;
+    uint32_t            stat_cooldown_skips;
+    uint32_t            stat_collision_rejects;
+    uint32_t            stat_verifies;
+} q4_codepld_n6_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(q4_codepld_n6_t) <= Q4_CODEPLD_N6_MAX_BYTES,
+              "q4_codepld_n6_t must fit strictly within 16 KiB L1d");
+#else
+_Static_assert(sizeof(q4_codepld_n6_t) <= Q4_CODEPLD_N6_MAX_BYTES,
+               "q4_codepld_n6_t must fit strictly within 16 KiB L1d");
+#endif
+
+typedef struct q4_codepld_n6_stats {
+    size_t   struct_bytes;
+    uint16_t ewma_q12;
+    uint16_t cooldown_rem;
+    uint8_t  consec_2g_rej;
+    uint8_t  consec_zero_acc;
+    uint32_t hits;
+    uint32_t tokens_drafted;
+    uint32_t twogram_suppressed;
+    uint32_t cooldown_skips;
+    uint32_t collision_rejects;
+    uint32_t verifies;
+} q4_codepld_n6_stats_t;
+
+void     q4_codepld_n6_init(q4_codepld_n6_t *c, bool respect_doc_id);
+void     q4_codepld_n6_reset(q4_codepld_n6_t *c);
+void     q4_codepld_n6_push_one(q4_codepld_n6_t *c, int32_t token, uint16_t doc_id);
+void     q4_codepld_n6_ingest(q4_codepld_n6_t *c, const int32_t *tokens,
+                              size_t n_tokens, uint16_t doc_id);
+
+/* L1d Tier-0 suffix probe over n in {5, 4, 3, 2} with exact prefix verification,
+ * order-gated 2-gram suppression, and Q12 EWMA K=0 high-entropy cooldown.
+ * If `min_order` > 2 (e.g. 3), suppresses orders < min_order cleanly.
+ * Returns drafted token count (0 on miss / suppressed / cooldown). */
+uint32_t q4_codepld_n6_draft(q4_codepld_n6_t *c,
+                             const int32_t *query_tail,
+                             size_t query_len,
+                             uint32_t max_k,
+                             uint32_t min_order,
+                             int32_t *out_tokens,
+                             uint32_t *out_match_order);
+
+/* Feed exact target verification outcome to update Q12 EWMA, 2-gram gate, and K=0 cooldown. */
+void     q4_codepld_n6_observe_verify(q4_codepld_n6_t *c,
+                                      uint32_t match_order,
+                                      uint32_t n_drafted,
+                                      uint32_t n_accepted);
+
+void     q4_codepld_n6_get_stats(const q4_codepld_n6_t *c, q4_codepld_n6_stats_t *out);
+
+/* =========================================================================
  * 4. Subsystem 2: Deterministic Zero-Entropy Grammar / JSON / Tool Auto-Drafter
  * ========================================================================= */
 
@@ -301,6 +414,8 @@ typedef struct q4_spec_turbo_draft {
     uint32_t                      n_branches;                        /* Leaf branches in tree */
     uint32_t                      pld_match_len;                     /* >0 when PLD contributed */
     bool                          is_tree;                           /* True if non-linear tree */
+    bool                          codepld_n6_hit;                    /* v4.1: Draft served by 16 KiB L1d CodePLD-N6 */
+    uint8_t                       codepld_order;                     /* v4.1: Matched order in {2,3,4,5} */
     int32_t                       tokens[Q4_SPEC_TURBO_MAX_DRAFT];   /* Node token IDs */
     int8_t                        parent[Q4_SPEC_TURBO_MAX_DRAFT];   /* -1=anchor, else 0..i-1 */
     uint8_t                       depth[Q4_SPEC_TURBO_MAX_DRAFT];    /* 1-based depth */
@@ -462,6 +577,7 @@ typedef struct q4_spec_turbo_cfg {
     q4_spec_turbo_radix_cfg_t     radix;
     bool                          enable_grammar;
     bool                          enable_pld;
+    bool                          enable_codepld_n6;   /* v4.1: Tier-0 16 KiB L1d CodePLD-N6 fast path (0 extra heap!) */
     bool                          enable_radix;
     bool                          enable_hybrid_chain; /* Chain PLD behind short Grammar drafts */
     uint32_t                      verify_work_vocab;   /* Optional pre-alloc double[V] for full-q trees */
@@ -492,6 +608,14 @@ typedef struct q4_spec_turbo_stats {
     size_t   pld_mem_bytes;
     size_t   radix_mem_bytes;
     size_t   total_mem_bytes;
+    /* v4.1: Tier-0 16 KiB L1d CodePLD-N6 telemetry (0 extra heap/VRAM!) */
+    uint64_t codepld_hits;
+    uint64_t codepld_tokens_drafted;
+    uint64_t codepld_2gram_suppressed;
+    uint64_t codepld_cooldown_skips;
+    uint16_t codepld_ewma_q12;
+    uint16_t codepld_cooldown_rem;
+    size_t   codepld_mem_bytes;
 } q4_spec_turbo_stats_t;
 
 typedef struct q4_spec_turbo q4_spec_turbo_t;
@@ -503,6 +627,7 @@ void             q4_spec_turbo_reset_session(q4_spec_turbo_t *st);
 
 /* Access sub-engines directly when needed. */
 q4_spec_turbo_pld_t     *q4_spec_turbo_get_pld(q4_spec_turbo_t *st);
+q4_codepld_n6_t         *q4_spec_turbo_get_codepld(q4_spec_turbo_t *st);
 q4_spec_turbo_grammar_t *q4_spec_turbo_get_grammar(q4_spec_turbo_t *st);
 q4_spec_turbo_radix_t   *q4_spec_turbo_get_radix(q4_spec_turbo_t *st);
 

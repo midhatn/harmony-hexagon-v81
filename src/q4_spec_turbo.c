@@ -724,6 +724,293 @@ uint32_t q4_spec_turbo_pld_draft(const q4_spec_turbo_pld_t *pld,
 }
 
 /* =========================================================================
+ * 1b. Tier-0 Lossless L1d 16 KiB CodePLD-N6 Suffix Drafter (n = {5,4,3,2})
+ * ========================================================================= */
+
+static inline bool codepld_pos_alive(const q4_codepld_n6_t *c, uint16_t pos16) {
+    if (pos16 == 0u || (uint32_t)pos16 > c->epoch_pos) return false;
+    return (c->epoch_pos - (uint32_t)pos16) < Q4_CODEPLD_N6_RING_CAP;
+}
+
+static inline uint32_t codepld_ring_idx(uint32_t pos_1b) {
+    return (pos_1b - 1u) & Q4_CODEPLD_N6_RING_MASK;
+}
+
+static inline void codepld_hash_key(uint64_t rolling_h, uint32_t n,
+                                    uint32_t *out_bucket, uint16_t *out_sig16) {
+    uint64_t hk = st_mix64(rolling_h ^ ((uint64_t)n << 56) ^ 0x243F6A8885A308D3ULL);
+    uint16_t sig = (uint16_t)((hk >> 32) & 0xFFFFu);
+    if (sig == 0u) sig = 1u;
+    *out_bucket = (uint32_t)(hk & (uint64_t)Q4_CODEPLD_N6_BUCKET_MASK);
+    *out_sig16  = sig;
+}
+
+void q4_codepld_n6_init(q4_codepld_n6_t *c, bool respect_doc_id) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->ewma_q12       = Q4_CODEPLD_Q12_INIT;
+    c->respect_doc_id = respect_doc_id ? 1u : 0u;
+}
+
+void q4_codepld_n6_reset(q4_codepld_n6_t *c) {
+    if (!c) return;
+    const uint8_t rdoc = c->respect_doc_id;
+    memset(c, 0, sizeof(*c));
+    c->ewma_q12       = Q4_CODEPLD_Q12_INIT;
+    c->respect_doc_id = rdoc;
+}
+
+static void codepld_maybe_rebase(q4_codepld_n6_t *c) {
+    if (c->epoch_pos < 60000u) return;
+    /* Rebase cleanly before 16-bit pos16 approaches 65535 (preserve stats & EWMA) */
+    memset(c->tables, 0, sizeof(c->tables));
+    c->epoch_pos = 0u;
+}
+
+void q4_codepld_n6_push_one(q4_codepld_n6_t *c, int32_t token, uint16_t doc_id) {
+    if (!c) return;
+    codepld_maybe_rebase(c);
+
+    const uint32_t pos_1b = c->epoch_pos + 1u;
+    const uint32_t ridx   = codepld_ring_idx(pos_1b);
+    c->ring[ridx]         = token;
+    c->doc_ring[ridx]     = doc_id;
+    c->epoch_pos          = pos_1b;
+
+    if (pos_1b < Q4_CODEPLD_N6_MIN_N) return;
+
+    const uint32_t max_n = (pos_1b < Q4_CODEPLD_N6_MAX_N) ? pos_1b : Q4_CODEPLD_N6_MAX_N;
+    uint64_t h = 0x9E3779B97F4A7C15ULL;
+    for (uint32_t k = 0u; k < max_n; k++) {
+        const uint32_t p = pos_1b - k;
+        if (p == 0u || (pos_1b - p) >= Q4_CODEPLD_N6_RING_CAP) break;
+        const uint32_t idx = codepld_ring_idx(p);
+        if (k > 0u && c->respect_doc_id && c->doc_ring[idx] != doc_id) break;
+        h = st_mix64(h ^ ((uint64_t)(uint32_t)c->ring[idx] +
+                          0x517CC1B727220A95ULL * (uint64_t)(k + 1u)));
+        const uint32_t n = k + 1u;
+        if (n >= Q4_CODEPLD_N6_MIN_N) {
+            const uint32_t ord_idx = n - Q4_CODEPLD_N6_MIN_N;
+            uint32_t bkt = 0u;
+            uint16_t sig = 0u;
+            codepld_hash_key(h, n, &bkt, &sig);
+            q4_codepld_bucket_t *bk = &c->tables[ord_idx][bkt];
+            const uint16_t p16 = (uint16_t)pos_1b;
+            /* Preserve prior distinct occurrence in way[1] so live tail queries hit earlier match */
+            if (bk->way[0].sig16 != 0u && bk->way[0].pos16 != p16 &&
+                codepld_pos_alive(c, bk->way[0].pos16)) {
+                if (bk->way[0].sig16 == sig ||
+                    !(bk->way[1].sig16 == sig && bk->way[1].pos16 != p16 &&
+                      codepld_pos_alive(c, bk->way[1].pos16))) {
+                    bk->way[1] = bk->way[0];
+                }
+            }
+            bk->way[0].sig16 = sig;
+            bk->way[0].pos16 = p16;
+        }
+    }
+}
+
+void q4_codepld_n6_ingest(q4_codepld_n6_t *c, const int32_t *tokens,
+                          size_t n_tokens, uint16_t doc_id) {
+    if (!c || (!tokens && n_tokens > 0u)) return;
+    for (size_t i = 0u; i < n_tokens; i++) {
+        q4_codepld_n6_push_one(c, tokens[i], doc_id);
+    }
+}
+
+static bool codepld_verify_exact_prefix(const q4_codepld_n6_t *c,
+                                        uint32_t cand_1b,
+                                        uint32_t exclude_1b,
+                                        const int32_t *qbuf,
+                                        uint32_t qlen,
+                                        uint32_t order_n) {
+    if (cand_1b == 0u || cand_1b == exclude_1b || cand_1b < order_n) return false;
+    if (cand_1b >= c->epoch_pos) return false;
+    if (!codepld_pos_alive(c, (uint16_t)cand_1b)) return false;
+    if (!codepld_pos_alive(c, (uint16_t)(cand_1b + 1u))) return false;
+
+    const uint16_t cand_doc = c->doc_ring[codepld_ring_idx(cand_1b)];
+    if (c->respect_doc_id && c->doc_ring[codepld_ring_idx(cand_1b + 1u)] != cand_doc) {
+        return false;
+    }
+
+    for (uint32_t k = 0u; k < order_n; k++) {
+        const uint32_t p = cand_1b - k;
+        if (p == 0u || !codepld_pos_alive(c, (uint16_t)p)) return false;
+        const uint32_t ridx = codepld_ring_idx(p);
+        if (k > 0u && c->respect_doc_id && c->doc_ring[ridx] != cand_doc) return false;
+        if (c->ring[ridx] != qbuf[qlen - 1u - k]) return false;
+    }
+    return true;
+}
+
+uint32_t q4_codepld_n6_draft(q4_codepld_n6_t *c,
+                             const int32_t *query_tail,
+                             size_t query_len,
+                             uint32_t max_k,
+                             uint32_t min_order,
+                             int32_t *out_tokens,
+                             uint32_t *out_match_order) {
+    if (out_match_order) *out_match_order = 0u;
+    if (!c || !out_tokens || c->epoch_pos < Q4_CODEPLD_N6_MIN_N) return 0u;
+
+    /* Q12 EWMA K=0 high-entropy cooldown: zero-cost skip while cooling down */
+    if (c->cooldown_rem > 0u) {
+        c->cooldown_rem--;
+        c->stat_cooldown_skips++;
+        if (c->cooldown_rem == 0u && c->ewma_q12 < Q4_CODEPLD_COOLDOWN_THRESH_Q12) {
+            /* Gentle re-probe lift after full cooldown so regime shifts can recover */
+            c->ewma_q12 = (uint16_t)(Q4_CODEPLD_COOLDOWN_THRESH_Q12 + 512u);
+            c->consec_zero_acc = 0u;
+        }
+        return 0u;
+    }
+
+    uint32_t eff_k = (max_k > 0u) ? max_k : Q4_CODEPLD_N6_DEFAULT_K;
+    if (eff_k > Q4_SPEC_TURBO_MAX_DRAFT) eff_k = Q4_SPEC_TURBO_MAX_DRAFT;
+
+    uint32_t eff_min_n = (min_order >= Q4_CODEPLD_N6_MIN_N) ? min_order : Q4_CODEPLD_N6_MIN_N;
+    if (eff_min_n > Q4_CODEPLD_N6_MAX_N) return 0u;
+
+    int32_t  qbuf[Q4_CODEPLD_N6_MAX_N];
+    uint32_t qlen = 0u;
+    uint32_t exclude_1b = 0u;
+
+    if (query_tail != NULL) {
+        if (query_len < (size_t)eff_min_n) return 0u;
+        qlen = (query_len > (size_t)Q4_CODEPLD_N6_MAX_N)
+             ? Q4_CODEPLD_N6_MAX_N : (uint32_t)query_len;
+        memcpy(qbuf, query_tail + (query_len - (size_t)qlen), (size_t)qlen * sizeof(int32_t));
+        if (c->ring[codepld_ring_idx(c->epoch_pos)] == qbuf[qlen - 1u]) {
+            exclude_1b = c->epoch_pos;
+        }
+    } else {
+        uint32_t avail = (c->epoch_pos < Q4_CODEPLD_N6_RING_CAP)
+                       ? c->epoch_pos : Q4_CODEPLD_N6_RING_CAP;
+        if (avail < eff_min_n) return 0u;
+        qlen = (avail > Q4_CODEPLD_N6_MAX_N) ? Q4_CODEPLD_N6_MAX_N : avail;
+        const uint32_t start_1b = c->epoch_pos - qlen + 1u;
+        for (uint32_t i = 0u; i < qlen; i++) {
+            qbuf[i] = c->ring[codepld_ring_idx(start_1b + i)];
+        }
+        exclude_1b = c->epoch_pos;
+    }
+
+    uint64_t hashes[Q4_CODEPLD_N6_MAX_N + 1u];
+    memset(hashes, 0, sizeof(hashes));
+    uint64_t h = 0x9E3779B97F4A7C15ULL;
+    for (uint32_t k = 0u; k < qlen; k++) {
+        h = st_mix64(h ^ ((uint64_t)(uint32_t)qbuf[qlen - 1u - k] +
+                          0x517CC1B727220A95ULL * (uint64_t)(k + 1u)));
+        hashes[k + 1u] = h;
+    }
+
+    /* Longest-first n in {5, 4, 3, 2} 2-way L1d probe with exact prefix verification */
+    for (uint32_t n = qlen; n >= eff_min_n; n--) {
+        if (n == 2u) {
+            /* Order-gated 2-gram suppression: avoid noisy 2-gram misfires in high entropy */
+            if (c->ewma_q12 < Q4_CODEPLD_2GRAM_GATE_Q12 ||
+                c->consec_2g_rej >= Q4_CODEPLD_2GRAM_MAX_REJ) {
+                c->stat_2gram_suppressed++;
+                break;
+            }
+        }
+        const uint32_t ord_idx = n - Q4_CODEPLD_N6_MIN_N;
+        uint32_t bkt = 0u;
+        uint16_t sig = 0u;
+        codepld_hash_key(hashes[n], n, &bkt, &sig);
+        const q4_codepld_bucket_t *bk = &c->tables[ord_idx][bkt];
+
+        uint32_t best_pos = 0u;
+        for (uint32_t w = 0u; w < 2u; w++) {
+            if (bk->way[w].sig16 != sig) continue;
+            const uint32_t pos = (uint32_t)bk->way[w].pos16;
+            if (pos == exclude_1b) continue;
+            if (codepld_verify_exact_prefix(c, pos, exclude_1b, qbuf, qlen, n)) {
+                if (pos > best_pos) best_pos = pos;
+            } else if (pos != 0u && pos < c->epoch_pos && codepld_pos_alive(c, (uint16_t)pos)) {
+                c->stat_collision_rejects++;
+            }
+        }
+
+        if (best_pos > 0u) {
+            const uint16_t cand_doc = c->doc_ring[codepld_ring_idx(best_pos)];
+            uint32_t take = 0u;
+            while (take < eff_k) {
+                const uint32_t p = best_pos + 1u + take;
+                if (p > c->epoch_pos || !codepld_pos_alive(c, (uint16_t)p)) break;
+                const uint32_t ridx = codepld_ring_idx(p);
+                if (c->respect_doc_id && c->doc_ring[ridx] != cand_doc) break;
+                out_tokens[take++] = c->ring[ridx];
+            }
+            if (take > 0u) {
+                c->stat_hits++;
+                c->stat_tokens += take;
+                if (out_match_order) *out_match_order = n;
+                return take;
+            }
+        }
+        if (n == eff_min_n) break;
+    }
+
+    return 0u;
+}
+
+void q4_codepld_n6_observe_verify(q4_codepld_n6_t *c,
+                                  uint32_t match_order,
+                                  uint32_t n_drafted,
+                                  uint32_t n_accepted) {
+    if (!c || n_drafted == 0u) return;
+    if (n_accepted > n_drafted) n_accepted = n_drafted;
+    c->stat_verifies++;
+
+    /* Pure fixed-point Q12 EWMA update (alpha = 0.25 = 1/4) */
+    const uint32_t step_q12 = (n_accepted * Q4_CODEPLD_Q12_ONE) / n_drafted;
+    c->ewma_q12 = (uint16_t)(((uint32_t)c->ewma_q12 * 3u + step_q12 + 2u) >> 2);
+    if (c->ewma_q12 > Q4_CODEPLD_Q12_ONE) c->ewma_q12 = Q4_CODEPLD_Q12_ONE;
+
+    if (match_order == 2u) {
+        if (n_accepted == 0u) {
+            if (c->consec_2g_rej < 255u) c->consec_2g_rej++;
+        } else {
+            c->consec_2g_rej = 0u;
+        }
+    } else if (match_order >= 3u && n_accepted >= 2u && c->consec_2g_rej > 0u) {
+        /* Strong higher-order hits gradually lift 2-gram suppression */
+        c->consec_2g_rej--;
+    }
+
+    if (n_accepted == 0u) {
+        if (c->consec_zero_acc < 255u) c->consec_zero_acc++;
+    } else {
+        c->consec_zero_acc = 0u;
+    }
+
+    /* Enter Q12 EWMA K=0 high-entropy cooldown on poor acceptance */
+    if (c->ewma_q12 < Q4_CODEPLD_COOLDOWN_THRESH_Q12 || c->consec_zero_acc >= 2u) {
+        c->cooldown_rem = Q4_CODEPLD_COOLDOWN_STEPS;
+    }
+}
+
+void q4_codepld_n6_get_stats(const q4_codepld_n6_t *c, q4_codepld_n6_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->struct_bytes = sizeof(q4_codepld_n6_t);
+    if (!c) return;
+    out->ewma_q12           = c->ewma_q12;
+    out->cooldown_rem       = c->cooldown_rem;
+    out->consec_2g_rej      = c->consec_2g_rej;
+    out->consec_zero_acc    = c->consec_zero_acc;
+    out->hits               = c->stat_hits;
+    out->tokens_drafted     = c->stat_tokens;
+    out->twogram_suppressed = c->stat_2gram_suppressed;
+    out->cooldown_skips     = c->stat_cooldown_skips;
+    out->collision_rejects  = c->stat_collision_rejects;
+    out->verifies           = c->stat_verifies;
+}
+
+/* =========================================================================
  * 2. Subsystem 2: Deterministic Zero-Entropy Grammar / JSON / Tool Auto-Drafter
  * ========================================================================= */
 
@@ -2794,6 +3081,8 @@ struct q4_spec_turbo {
     q4_spec_turbo_pld_t     *pld;
     q4_spec_turbo_grammar_t *grammar;
     q4_spec_turbo_radix_t   *radix;
+    /* v4.1: Embedded <= 16 KiB L1d Tier-0 CodePLD-N6 (0 extra heap/VRAM!) */
+    q4_codepld_n6_t          codepld;
 
     double                  *verify_work_p;
     uint32_t                 verify_work_vocab;
@@ -2829,6 +3118,7 @@ void q4_spec_turbo_cfg_default(q4_spec_turbo_cfg_t *cfg) {
     q4_spec_turbo_radix_cfg_default(&cfg->radix);
     cfg->enable_grammar      = true;
     cfg->enable_pld          = true;
+    cfg->enable_codepld_n6   = true;
     cfg->enable_radix        = true;
     cfg->enable_hybrid_chain = true;
     cfg->verify_work_vocab   = 0u;
@@ -2839,6 +3129,8 @@ q4_spec_turbo_t *q4_spec_turbo_create(const q4_spec_turbo_cfg_t *cfg_in) {
     if (!st) return NULL;
     if (cfg_in) st->cfg = *cfg_in;
     else q4_spec_turbo_cfg_default(&st->cfg);
+
+    q4_codepld_n6_init(&st->codepld, st->cfg.pld.respect_doc_id);
 
     if (st->cfg.enable_pld) {
         st->pld = q4_spec_turbo_pld_create(&st->cfg.pld);
@@ -2878,6 +3170,7 @@ void q4_spec_turbo_destroy(q4_spec_turbo_t *st) {
 void q4_spec_turbo_reset_session(q4_spec_turbo_t *st) {
     if (!st) return;
     if (st->pld) q4_spec_turbo_pld_reset(st->pld);
+    q4_codepld_n6_reset(&st->codepld);
     if (st->grammar) q4_spec_turbo_grammar_reset(st->grammar);
     if (st->radix) q4_spec_turbo_radix_reset(st->radix);
     st->accept_ewma        = 0.50f;
@@ -2890,6 +3183,10 @@ void q4_spec_turbo_reset_session(q4_spec_turbo_t *st) {
 
 q4_spec_turbo_pld_t *q4_spec_turbo_get_pld(q4_spec_turbo_t *st) {
     return st ? st->pld : NULL;
+}
+
+q4_codepld_n6_t *q4_spec_turbo_get_codepld(q4_spec_turbo_t *st) {
+    return st ? &st->codepld : NULL;
 }
 
 q4_spec_turbo_grammar_t *q4_spec_turbo_get_grammar(q4_spec_turbo_t *st) {
@@ -2924,7 +3221,10 @@ int q4_spec_turbo_ingest_context(q4_spec_turbo_t *st,
                                  size_t n_tokens,
                                  q4_spec_turbo_src_tag_t src_tag,
                                  uint16_t doc_id) {
-    if (!st) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    if (!st || (!tokens && n_tokens > 0u)) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
+    if (st->cfg.enable_codepld_n6) {
+        q4_codepld_n6_ingest(&st->codepld, tokens, n_tokens, doc_id);
+    }
     if (!st->pld) return Q4_SPEC_TURBO_OK;
     return q4_spec_turbo_pld_ingest(st->pld, tokens, n_tokens, src_tag, doc_id);
 }
@@ -2935,6 +3235,9 @@ int q4_spec_turbo_commit_tokens(q4_spec_turbo_t *st,
     if (!st || (!tokens && n_tokens > 0u)) return Q4_SPEC_TURBO_ERR_INVALID_ARG;
     for (size_t i = 0u; i < n_tokens; i++) {
         if (st->grammar) q4_spec_turbo_grammar_feed_token(st->grammar, tokens[i]);
+        if (st->cfg.enable_codepld_n6) {
+            q4_codepld_n6_push_one(&st->codepld, tokens[i], 0u);
+        }
         if (st->pld) {
             int rc = q4_spec_turbo_pld_push_one(st->pld, tokens[i], Q4_SPEC_TURBO_SRC_GEN, 0u);
             if (rc != Q4_SPEC_TURBO_OK) return rc;
@@ -3036,8 +3339,46 @@ int q4_spec_turbo_draft(q4_spec_turbo_t *st,
         }
     }
 
-    /* ---- Stage 2: O(1) Prompt & Multi-Turn Session Suffix Automaton (PLD+ / REST) ---- */
-    if (st->cfg.enable_pld && st->pld) {
+    /* ---- Stage 2A (Tier-0 Fast Path): 16 KiB L1d CodePLD-N6 (n={5,4,3,2}, 0 heap!) ---- */
+    bool codepld_cooled = false;
+    if (st->cfg.enable_codepld_n6) {
+        const uint32_t c_min_n = st->cfg.enable_pld
+                               ? ((st->cfg.pld.min_match_len >= Q4_CODEPLD_N6_MIN_N &&
+                                   st->cfg.pld.min_match_len <= Q4_CODEPLD_N6_MAX_N)
+                                  ? st->cfg.pld.min_match_len : Q4_CODEPLD_N6_MIN_N)
+                               : Q4_CODEPLD_N6_MIN_N;
+        const bool was_cooling = (st->codepld.cooldown_rem > 0u);
+        uint32_t c_ord = 0u;
+        int32_t  c_toks[Q4_SPEC_TURBO_MAX_DRAFT];
+        uint32_t n_c = q4_codepld_n6_draft(&st->codepld, query_tail, query_len,
+                                           zero_flop_cap, c_min_n, c_toks, &c_ord);
+        if (was_cooling && n_c == 0u) {
+            codepld_cooled = true;
+        }
+        if (n_c > 0u) {
+            out_draft->stage          = Q4_SPEC_TURBO_CASCADE_PLD;
+            out_draft->n_draft        = n_c;
+            out_draft->n_branches     = 1u;
+            out_draft->pld_match_len  = c_ord;
+            out_draft->is_tree        = false;
+            out_draft->codepld_n6_hit = true;
+            out_draft->codepld_order  = (uint8_t)c_ord;
+            out_draft->neural_flops   = 0ULL;
+            for (uint32_t i = 0u; i < n_c; i++) {
+                out_draft->tokens[i]      = c_toks[i];
+                out_draft->parent[i]      = (i == 0u) ? (int8_t)-1 : (int8_t)(i - 1u);
+                out_draft->depth[i]       = (uint8_t)(i + 1u);
+                out_draft->draft_probs[i] = 1.0f;
+            }
+            st->stat_pld_hits++;
+            st->stat_zero_flop_toks += (uint64_t)n_c;
+            out_draft->draft_us = st_now_us() - t0;
+            return Q4_SPEC_TURBO_OK;
+        }
+    }
+
+    /* ---- Stage 2B: O(1) Prompt & Multi-Turn Session Suffix Automaton (PLD+ / REST) ---- */
+    if (st->cfg.enable_pld && st->pld && !codepld_cooled) {
         q4_spec_turbo_pld_match_t pm;
         uint32_t n_p = q4_spec_turbo_pld_draft(st->pld, query_tail, query_len, zero_flop_cap, &pm);
         if (n_p > 0u) {
@@ -3477,6 +3818,12 @@ int q4_spec_turbo_verify_exact(q4_spec_turbo_t *st,
         if (took_fork) st->stat_fork_accepts++;
 
         if (draft->n_draft > 0u) {
+            if (draft->codepld_n6_hit && st->cfg.enable_codepld_n6) {
+                q4_codepld_n6_observe_verify(&st->codepld,
+                                             (uint32_t)draft->codepld_order,
+                                             draft->n_draft,
+                                             n_acc);
+            }
             float alpha = st->cfg.adapt.ewma_alpha;
             if (!isfinite(alpha) || alpha <= 0.0f || alpha > 1.0f) alpha = 0.25f;
 
@@ -3539,4 +3886,11 @@ void q4_spec_turbo_get_stats(const q4_spec_turbo_t *st, q4_spec_turbo_stats_t *o
                          + (st->grammar ? sizeof(q4_spec_turbo_grammar_t) : 0u)
                          + out->radix_mem_bytes
                          + (size_t)st->verify_work_vocab * sizeof(double);
+    out->codepld_hits             = (uint64_t)st->codepld.stat_hits;
+    out->codepld_tokens_drafted   = (uint64_t)st->codepld.stat_tokens;
+    out->codepld_2gram_suppressed = (uint64_t)st->codepld.stat_2gram_suppressed;
+    out->codepld_cooldown_skips   = (uint64_t)st->codepld.stat_cooldown_skips;
+    out->codepld_ewma_q12         = st->codepld.ewma_q12;
+    out->codepld_cooldown_rem     = st->codepld.cooldown_rem;
+    out->codepld_mem_bytes        = sizeof(q4_codepld_n6_t);
 }

@@ -37372,6 +37372,210 @@ static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
     }
 }
 
+/* ---- v4.1 Track 5B Wave-2: PR #239 DSP Opcodes + CECAR/PD-LRU + FlashMoE/AdapMoE + ACE Eq.4 + CodePLD-N6 ---- */
+static void test_v41_host_cecar_ace_frspec(void) {
+    /* 1. PR #239 Q4_OP_SET_DF2_FRSPEC (35) & Q4_OP_AUTONOMOUS_SPEC_WAVE (34) wire encoding & caps */
+    q4_cmd_t cmd;
+    CHECK(q4_frspec_build_dsp_cmd(Q4_FRSPEC_OP_ENABLE, 60000u, 248044u, 0ULL, 0u, &cmd) == 0 &&
+          cmd.opcode == Q4_OP_SET_DF2_FRSPEC && cmd.arg[0] == Q4_FRSPEC_OP_ENABLE &&
+          cmd.arg[1] == 60000ULL && cmd.arg[2] == 248044ULL,
+          "v4.1 Q4_OP_SET_DF2_FRSPEC ENABLE cmd matches PR #239 ABI");
+    CHECK(q4_frspec_build_dsp_cmd(4u, 0u, 0u, 0ULL, 0u, &cmd) == -1 &&
+          q4_frspec_build_dsp_cmd(Q4_FRSPEC_OP_OBSERVE, 0u, 0u, 0ULL, 1u, &cmd) == -1 &&
+          q4_frspec_build_dsp_cmd(Q4_FRSPEC_OP_OBSERVE, 0u, 0u, 0x1000ULL, Q4_FRSPEC_MAX_PROMPT + 1u, &cmd) == -1,
+          "v4.1 Q4_OP_SET_DF2_FRSPEC fails closed on bad action/NULL va/overflow");
+    CHECK(q4_engine_spec_wave_build_cmd(0x200000ULL, 0x300000ULL, 16u, 248320u,
+                                        0x400000ULL, true, true, 0u, &cmd) == 0 &&
+          cmd.opcode == Q4_OP_AUTONOMOUS_SPEC_WAVE && cmd.batch_k == 16u &&
+          (cmd.flags & Q4_STEP_FLAG_HAS_PLE_EMB) != 0u && (cmd.arg[7] & 2ULL) == 2ULL,
+          "v4.1 Q4_OP_AUTONOMOUS_SPEC_WAVE cmd encodes Layer-1 PLE sync + BF16 + B=16");
+
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "v4.1 cpu-ref engine opens cleanly");
+    if (eng) {
+        const uint32_t V = q4_engine_hw_info(eng)->vocab_size;
+        const uint32_t m_static = (V > 64u) ? (V / 2u) : 32u;
+        uint32_t *n2o = (uint32_t *)malloc((size_t)V * sizeof(uint32_t));
+        uint32_t *o2n = (uint32_t *)malloc((size_t)V * sizeof(uint32_t));
+        if (n2o && o2n) {
+            for (uint32_t i = 0u; i < V; i++) { n2o[i] = i; o2n[i] = i; }
+            q4_frspec_vocab_t vp;
+            memset(&vp, 0, sizeof(vp));
+            vp.vocab_size = V;
+            vp.v_eff = (m_static + 16u <= V) ? (m_static + 16u) : V;
+            vp.m_static = m_static;
+            vp.p3_max_slots = (vp.v_eff > m_static) ? (vp.v_eff - m_static) : 16u;
+            vp.p1_ctrl = 1u;
+            vp.new_to_old = n2o;
+            vp.old_to_new = o2n;
+
+            /* Legacy DSP without Q4_DSP_CAP_DF2_FRSPEC falls back cleanly */
+            q4_engine_set_mock_dsp_caps(eng, 0u);
+            CHECK(q4_engine_frspec_attach_vocab(eng, &vp) == 0, "v4.1 legacy DSP FR-Spec fallback attach");
+            q4_frspec_stats_t fst;
+            q4_engine_frspec_get_stats(eng, &fst);
+            CHECK(fst.enabled && !fst.dsp_synced && fst.dsp_unsupported && fst.dsp_rpc_calls == 0ULL,
+                  "v4.1 legacy DSP skips unsupported Q4_OP_SET_DF2_FRSPEC cleanly");
+
+            /* PR #239 DSP with Q4_DSP_CAP_DF2_FRSPEC syncs live + unlocks B=16 DFlash2 */
+            q4_engine_set_mock_dsp_caps(eng, Q4_DSP_CAP_DF2_FRSPEC | Q4_DSP_CAP_SPEC_WAVE_MFD);
+            CHECK(q4_engine_frspec_attach_vocab(eng, &vp) == 0, "v4.1 cap-enabled FR-Spec attach");
+            int32_t oov[3] = { (int32_t)m_static, (int32_t)(m_static + 1u), (int32_t)m_static };
+            CHECK(q4_engine_frspec_observe(eng, oov, 3u, true) == 2u, "v4.1 FR-Spec observe dedups OOV");
+            q4_engine_frspec_get_stats(eng, &fst);
+            CHECK(fst.dsp_synced && fst.dsp_rpc_calls >= 2ULL && fst.n_prompt_oov == 2u,
+                  "v4.1 PR #239 FR-Spec live ENABLE + OBSERVE synced");
+            q4_engine_frspec_disable(eng);
+
+            q4_engine_set_mock_df2_block_size(eng, Q4_DF_MAX_BLOCK_SIZE);
+            int32_t b16_t[Q4_DF_MAX_DRAFT_B16];
+            float   b16_p[Q4_DF_MAX_DRAFT_B16];
+            CHECK(q4_engine_supports_df2_b16(eng) &&
+                  q4_engine_dflash2_max_draft(eng) == Q4_DF_MAX_DRAFT_B16 &&
+                  q4_engine_dflash2_draft_ex(eng, 1, 0u, Q4_DF_MAX_DRAFT_B16, NULL, b16_t, b16_p) == 0,
+                  "v4.1 B=16 DFlash2 drafts full 15-token batch cleanly");
+
+            q4_wave_result_t wres;
+            CHECK(q4_engine_run_spec_wave(eng, 1, 0u, 2u, 32u, NULL, NULL, true,
+                                          NULL, NULL, NULL, NULL, &wres) == 0 &&
+                  wres.steps_executed == 2u && wres.total_emitted == 32u,
+                  "v4.1 Q4_OP_AUTONOMOUS_SPEC_WAVE host runner executes 2x B=16 wave");
+        }
+        free(n2o);
+        free(o2n);
+        q4_engine_close(eng);
+    }
+
+    /* 2. K=4->8 p_hat catch-22 fix */
+    {
+        q4_8gb_adapt_k_cfg_t acfg;
+        q4_8gb_adapt_k_cfg_default(&acfg);
+        acfg.ram_budget_mb = 4096u;
+        acfg.has_expert_spill = true;
+        q4_8gb_adapt_k_t ak;
+        q4_8gb_adapt_k_init(&ak, &acfg);
+        for (int i = 0; i < 4; i++) (void)q4_8gb_adapt_k_observe_al(&ak, 3.10, 60.0);
+        CHECK(q4_8gb_adapt_k_choose_k(&ak) == 4u, "v4.1 adapt-K drops to K=4 on AL=3.10");
+        const uint32_t pat[6] = { 3u, 3u, 2u, 3u, 3u, 2u };
+        for (int i = 0; i < 12; i++) (void)q4_8gb_adapt_k_observe_step(&ak, 3u, pat[i % 6], 75.0);
+        CHECK(q4_8gb_adapt_k_choose_k(&ak) == 8u && ak.step_ups >= 1ULL,
+              "v4.1 K=4->8 p_hat catch-22 fixed cleanly");
+    }
+
+    /* 3. 1 B/expert L1d state table (10,240 B) + FlashMoE + AdapMoE + CECAR / Card-3 PD-LRU */
+    {
+        char fpath[160];
+        snprintf(fpath, sizeof(fpath), "/tmp/q4_thu_v41_%ld.bin", (long)getpid());
+        const uint32_t nl = 40u, epl = 256u, exp_sz = 4096u;
+        q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc((size_t)nl * epl, sizeof(q4_expert_loc_t));
+        int fd = open(fpath, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        uint8_t page[4096];
+        memset(page, 0x3Cu, sizeof(page));
+        bool f_ok = (fd >= 0 && pwrite(fd, page, sizeof(page), 0) == (ssize_t)sizeof(page));
+        if (fd >= 0) close(fd);
+        void *t1 = test_aligned_calloc(4096u, 64u * exp_sz);
+        CHECK(locs != NULL && f_ok && t1 != NULL, "v4.1 alloc 40x256 expert cache fixture");
+        if (locs && f_ok && t1) {
+            for (uint32_t k = 0u; k < nl * epl; k++) {
+                locs[k].file_offset = 0ULL;
+                locs[k].byte_size = exp_sz;
+                locs[k].aligned_size = exp_sz;
+            }
+            q4_rpc_chunk_desc_t ch;
+            memset(&ch, 0, sizeof(ch));
+            ch.host_ptr = (uint8_t *)t1;
+            ch.dsp_addr = 0x30000000ULL;
+            ch.dmabuf_fd = -1;
+            ch.size_bytes = 64u * exp_sz;
+            q4_expert_cache_t *ec = q4_ecache_create(fpath, nl, epl, locs, exp_sz, &ch, 1u, 2, NULL);
+            CHECK(ec != NULL && q4_ecache_l1d_state_bytes(ec) == 10240u,
+                  "v4.1 L1d state table is exact 10,240 B (1 B/expert for 40x256 Qwen4)");
+            if (ec) {
+                q4_cecar_cfg_t cdef;
+                q4_ecache_get_cecar_cfg(ec, &cdef);
+                CHECK(cdef.mode == Q4_CECAR_OFF && cdef.protect_top1,
+                      "v4.1 CECAR defaults strictly to lossless Q4_CECAR_OFF");
+
+                q4_expert_dispatch_entry_t ent[8];
+                const uint16_t res5[8] = { 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u };
+                CHECK(q4_ecache_prepare_layer(ec, 5u, res5, 8u, ent) >= 0 &&
+                      q4_ecache_wait_layer(ec, ent, 8u) == 0, "v4.1 stage Layer 5 experts");
+                q4_ecache_release_layer(ec, ent, 8u);
+
+                float logits[256];
+                for (uint32_t e = 0u; e < 256u; e++) logits[e] = -5.0f;
+                logits[0] = 2.00f; /* COLD top-1: MUST remain slot 0 */
+                for (uint32_t i = 1u; i <= 7u; i++) logits[i] = 1.05f - 0.01f * (float)i;
+                for (uint32_t i = 0u; i < 8u; i++)  logits[10u + i] = 0.96f - 0.005f * (float)i;
+
+                q4_cecar_cfg_t cfix;
+                q4_cecar_cfg_fixed(&cfix, Q4_CECAR_BETA_DEFAULT);
+                q4_ecache_set_cecar_cfg(ec, &cfix);
+                uint16_t eids[8]; float w[8]; q4_cecar_decision_t dec;
+                CHECK(q4_ecache_cecar_route(ec, 5u, logits, 256u, 8u, eids, w, &dec) == 0 &&
+                      eids[0] == 0u && dec.n_misses_selected < dec.n_misses_unbiased,
+                      "v4.1 opt-in CECAR beta=0.10 cuts misses while protecting COLD top-1");
+
+                q4_cecar_cfg_t cpd;
+                q4_cecar_cfg_pdlru(&cpd, Q4_CECAR_PDLRU_KAPPA25);
+                q4_ecache_set_cecar_cfg(ec, &cpd);
+                for (int t = 0; t < 15; t++) {
+                    (void)q4_ecache_cecar_route(ec, 5u, logits, 256u, 8u, eids, w, &dec);
+                }
+                CHECK(eids[0] == 0u && dec.n_rerouted > 0u && dec.pi_after >= 0.0f,
+                      "v4.1 opt-in Card-3 Primal-Dual LRU pi_{t+1} cuts misses while protecting COLD top-1");
+
+                q4_ecache_destroy(ec);
+            }
+        }
+        free(t1);
+        free(locs);
+        (void)unlink(fpath);
+    }
+
+    /* 4. ACE SHA-256 + Watch-Your-Norms Eq. 4 variance-preserving rescale */
+    {
+        char hex[65];
+        q4_ace_sha256_hex((const uint8_t *)"abc", 3u, hex);
+        CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+              "v4.1 ACE FIPS 180-4 SHA-256 matches NIST 'abc' vector");
+        const float p8[8] = { 0.30f, 0.22f, 0.15f, 0.11f, 0.08f, 0.06f, 0.05f, 0.03f };
+        float w_full[8], w_eq4[8];
+        float r0 = 0.0f, r1 = 0.0f;
+        CHECK(q4_ace_apply_eq4_var_preserve(p8, 8u, 0xFFu, 1.0f, w_full, &r0) == 1.0f && r0 == 1.0f,
+              "v4.1 Watch-Your-Norms Eq. 4 is 0-ULP identity at 0 skips");
+        (void)q4_ace_apply_eq4_var_preserve(p8, 8u, 0x1Fu, 1.0f, w_eq4, &r1);
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int i = 0; i < 8; i++) { s0 += w_full[i] * w_full[i]; s1 += w_eq4[i] * w_eq4[i]; }
+        CHECK(fabsf(s1 - s0) < 1e-6f && r1 > 1.0f,
+              "v4.1 Watch-Your-Norms Eq. 4 preserves exact L2 variance when skipping tail cold misses");
+    }
+
+    /* 5. Tier-0 Lossless CodePLD-N6 (<= 16 KiB L1d, 0 extra heap) inside q4_spec_turbo */
+    {
+        CHECK(sizeof(q4_codepld_n6_t) <= Q4_CODEPLD_N6_MAX_BYTES,
+              "v4.1 CodePLD-N6 fits strictly within 16 KiB L1d");
+        q4_spec_turbo_cfg_t scfg;
+        q4_spec_turbo_cfg_default(&scfg);
+        q4_spec_turbo_t *st = q4_spec_turbo_create(&scfg);
+        CHECK(st != NULL, "v4.1 q4_spec_turbo creates w/ embedded CodePLD-N6");
+        if (st) {
+            const int32_t seq[16] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 };
+            CHECK(q4_spec_turbo_ingest_context(st, seq, 16u, Q4_SPEC_TURBO_SRC_PROMPT, 0u) == Q4_SPEC_TURBO_OK,
+                  "v4.1 CodePLD-N6 context ingest");
+            q4_spec_turbo_draft_t dr;
+            CHECK(q4_spec_turbo_draft(st, 50, seq, 5u, 0.0f, 0.9f, &dr) == Q4_SPEC_TURBO_OK &&
+                  dr.stage == Q4_SPEC_TURBO_CASCADE_PLD && dr.codepld_n6_hit &&
+                  dr.codepld_order == 5u && dr.tokens[0] == 60,
+                  "v4.1 Tier-0 CodePLD-N6 matches 5-gram suffix & drafts lossless continuation");
+            q4_spec_turbo_destroy(st);
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -37485,6 +37689,7 @@ int main(void) {
     test_wave2_community_170_173_regressions();
     test_v400_jni_warmseed_and_frspec_env();
     test_v41_8gb_prefetch_spec_turbo_ple();
+    test_v41_host_cecar_ace_frspec();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

@@ -17,8 +17,119 @@
 #include <string.h>
 
 /* =========================================================================
- * 1. IEEE 802.3 CRC32 & Little-Endian Serialization Helpers
+ * 1. IEEE 802.3 CRC32, Self-Contained FIPS 180-4 SHA-256 & LE Helpers
  * ========================================================================= */
+
+static inline uint32_t ace_rotr32(uint32_t x, unsigned int n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void ace_sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; i++) {
+        w[i] = ((uint32_t)blk[i * 4u] << 24)
+             | ((uint32_t)blk[i * 4u + 1u] << 16)
+             | ((uint32_t)blk[i * 4u + 2u] << 8)
+             | (uint32_t)blk[i * 4u + 3u];
+    }
+    for (uint32_t i = 16u; i < 64u; i++) {
+        uint32_t s0 = ace_rotr32(w[i - 15u], 7u) ^ ace_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = ace_rotr32(w[i - 2u], 17u) ^ ace_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (uint32_t i = 0u; i < 64u; i++) {
+        uint32_t S1  = ace_rotr32(e, 6u) ^ ace_rotr32(e, 11u) ^ ace_rotr32(e, 25u);
+        uint32_t ch  = (e & f) ^ ((~e) & g);
+        uint32_t t1  = h + S1 + ch + k[i] + w[i];
+        uint32_t S0  = ace_rotr32(a, 2u) ^ ace_rotr32(a, 13u) ^ ace_rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2  = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+static void ace_sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t blk[64];
+    size_t off = 0u;
+    while (data && len - off >= 64u) {
+        ace_sha256_compress(st, data + off);
+        off += 64u;
+    }
+    size_t rem = data ? (len - off) : 0u;
+    memset(blk, 0, sizeof(blk));
+    if (rem > 0u) memcpy(blk, data + off, rem);
+    blk[rem] = 0x80u;
+    if (rem >= 56u) {
+        ace_sha256_compress(st, blk);
+        memset(blk, 0, sizeof(blk));
+    }
+    uint64_t bit_len = (uint64_t)len * 8ULL;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        blk[56u + i] = (uint8_t)((bit_len >> (56u - i * 8u)) & 0xFFu);
+    }
+    ace_sha256_compress(st, blk);
+    for (uint32_t i = 0u; i < 8u; i++) {
+        out[i * 4u + 0u] = (uint8_t)((st[i] >> 24) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((st[i] >> 16) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((st[i] >> 8) & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(st[i] & 0xFFu);
+    }
+}
+
+void q4_ace_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    if (!out_hex) return;
+    static const char hex[] = "0123456789abcdef";
+    uint8_t dig[32];
+    ace_sha256_raw(data, len, dig);
+    for (uint32_t i = 0u; i < 32u; i++) {
+        out_hex[i * 2u]      = hex[(dig[i] >> 4) & 0xFu];
+        out_hex[i * 2u + 1u] = hex[dig[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+}
+
+static bool ace_parse_sha256_hex(const char *hex, uint8_t out[32]) {
+    if (!hex || !out) return false;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        uint8_t nib[2];
+        for (uint32_t j = 0u; j < 2u; j++) {
+            char c = hex[i * 2u + j];
+            if (c >= '0' && c <= '9')      nib[j] = (uint8_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') nib[j] = (uint8_t)(10 + (c - 'a'));
+            else if (c >= 'A' && c <= 'F') nib[j] = (uint8_t)(10 + (c - 'A'));
+            else return false;
+        }
+        out[i] = (uint8_t)((nib[0] << 4) | nib[1]);
+    }
+    return (hex[64] == '\0');
+}
 
 uint32_t q4_ace_crc32_ieee(const uint8_t *data, size_t len) {
     if (!data && len > 0u) return 0u;
@@ -185,6 +296,18 @@ void q4_ace_cfg_default(q4_ace_cfg_t *cfg) {
     cfg->top4_mass_guard_min       = Q4_ACE_DEFAULT_TOP4_MASS_MIN;
     cfg->min_kept_mass_ratio       = Q4_ACE_DEFAULT_MIN_KEPT_MASS;
     cfg->arabic_entropy_scale      = Q4_ACE_DEFAULT_ARABIC_ENT_SCALE;
+    cfg->use_eq4_var_preserve      = false;
+}
+
+void q4_ace_cfg_real_qwen4_preset(q4_ace_cfg_t *cfg, bool arabic_hard_disable) {
+    if (!cfg) return;
+    q4_ace_cfg_default(cfg);
+    cfg->arabic_hard_disable  = arabic_hard_disable;
+    cfg->entropy_guard_thresh = Q4_ACE_REAL_QWEN4_ENTROPY_GUARD;
+    cfg->entropy_tighten_nats = Q4_ACE_REAL_QWEN4_ENTROPY_TIGHT;
+    cfg->top4_mass_guard_min  = Q4_ACE_REAL_QWEN4_TOP4_MASS_MIN;
+    cfg->min_kept_mass_ratio  = Q4_ACE_DEFAULT_MIN_KEPT_MASS;
+    cfg->use_eq4_var_preserve = true;
 }
 
 static bool ace_cfg_valid(const q4_ace_cfg_t *cfg) {
@@ -290,13 +413,31 @@ int q4_ace_ctx_init_uniform(q4_ace_ctx_t *ctx, const q4_ace_cfg_t *cfg) {
     return Q4_ACE_OK;
 }
 
-int q4_ace_ctx_load_buf(q4_ace_ctx_t *ctx,
-                        const uint8_t *buf, size_t len,
-                        const q4_ace_cfg_t *cfg_override) {
+int q4_ace_ctx_load_buf_verified(q4_ace_ctx_t *ctx,
+                                 const uint8_t *buf, size_t len,
+                                 const char *expected_sha256_hex_opt,
+                                 const q4_ace_cfg_t *cfg_override) {
     if (!ctx || !buf) return Q4_ACE_ERR_INVALID_ARG;
     /* Fail-closed exact size check: reject truncated OR oversized blobs */
     if (len != (size_t)Q4_ACE_FILE_BYTES) {
         return Q4_ACE_ERR_BAD_MAGIC;
+    }
+
+    /* Optional exact SHA-256 verification before committing anything */
+    uint8_t got_sha[32];
+    ace_sha256_raw(buf, len, got_sha);
+    if (expected_sha256_hex_opt && expected_sha256_hex_opt[0] != '\0') {
+        uint8_t exp_sha[32];
+        if (!ace_parse_sha256_hex(expected_sha256_hex_opt, exp_sha)) {
+            return Q4_ACE_ERR_INVALID_ARG;
+        }
+        uint8_t diff = 0u;
+        for (uint32_t i = 0u; i < 32u; i++) {
+            diff |= (uint8_t)(got_sha[i] ^ exp_sha[i]);
+        }
+        if (diff != 0u) {
+            return Q4_ACE_ERR_BAD_MAGIC;
+        }
     }
 
     /* Validate optional override config before mutating ctx */
@@ -438,13 +579,22 @@ int q4_ace_ctx_load_buf(q4_ace_ctx_t *ctx,
             ctx->gsp_raw[l][e] = ace_rd_u16_le(payload + idx * 2u);
         }
     }
+    memcpy(ctx->file_sha256, got_sha, sizeof(ctx->file_sha256));
+    ctx->has_file_sha256 = true;
     ace_zero_stats_internal(ctx);
     return Q4_ACE_OK;
 }
 
-int q4_ace_ctx_load_file(q4_ace_ctx_t *ctx,
-                         const char *path,
-                         const q4_ace_cfg_t *cfg_override) {
+int q4_ace_ctx_load_buf(q4_ace_ctx_t *ctx,
+                        const uint8_t *buf, size_t len,
+                        const q4_ace_cfg_t *cfg_override) {
+    return q4_ace_ctx_load_buf_verified(ctx, buf, len, NULL, cfg_override);
+}
+
+int q4_ace_ctx_load_file_verified(q4_ace_ctx_t *ctx,
+                                  const char *path,
+                                  const char *expected_sha256_hex_opt,
+                                  const q4_ace_cfg_t *cfg_override) {
     if (!ctx || !path || path[0] == '\0') return Q4_ACE_ERR_INVALID_ARG;
     FILE *fp = fopen(path, "rb");
     if (!fp) return Q4_ACE_ERR_IO;
@@ -461,10 +611,16 @@ int q4_ace_ctx_load_file(q4_ace_ctx_t *ctx,
 
     int rc = Q4_ACE_ERR_IO;
     if (!ferr) {
-        rc = q4_ace_ctx_load_buf(ctx, buf, nread, cfg_override);
+        rc = q4_ace_ctx_load_buf_verified(ctx, buf, nread, expected_sha256_hex_opt, cfg_override);
     }
     free(buf);
     return rc;
+}
+
+int q4_ace_ctx_load_file(q4_ace_ctx_t *ctx,
+                         const char *path,
+                         const q4_ace_cfg_t *cfg_override) {
+    return q4_ace_ctx_load_file_verified(ctx, path, NULL, cfg_override);
 }
 
 int q4_ace_ctx_serialize_buf(const q4_ace_ctx_t *ctx,
@@ -639,6 +795,76 @@ float q4_ace_apply_token_alpha(const float *router_probs,
     return alpha;
 }
 
+float q4_ace_apply_eq4_var_preserve(const float *router_probs,
+                                    uint32_t top_k,
+                                    uint32_t keep_mask,
+                                    float r_scale,
+                                    float *out_weights,
+                                    float *out_eq4_scale) {
+    if (out_eq4_scale) *out_eq4_scale = 1.0f;
+    if (!router_probs || !out_weights || top_k == 0u || top_k > Q4_ACE_MAX_TOP_K) {
+        return 0.0f;
+    }
+    const float scale = (isfinite(r_scale) && r_scale > 0.0f) ? r_scale : 1.0f;
+    const uint32_t full_mask = (top_k == 32u) ? 0xFFFFFFFFu : ((1u << top_k) - 1u);
+    const uint32_t eff_mask = keep_mask & full_mask;
+
+    float sum_all = 0.0f;
+    float sum_kept = 0.0f;
+    for (uint32_t i = 0u; i < top_k; i++) {
+        float p = (isfinite(router_probs[i]) && router_probs[i] > 0.0f) ? router_probs[i] : 0.0f;
+        sum_all += p;
+        if ((eff_mask & (1u << i)) != 0u) {
+            sum_kept += p;
+        }
+    }
+
+    float denom = sum_all;
+    if (denom < Q4_ACE_EQ4_DENOM_FLOOR) denom = Q4_ACE_EQ4_DENOM_FLOOR;
+    const float inv_w = scale / denom;
+
+    if (eff_mask == full_mask) {
+        /* Exact 0-ULP identity when 0 experts are skipped */
+        for (uint32_t i = 0u; i < top_k; i++) {
+            float p = (isfinite(router_probs[i]) && router_probs[i] > 0.0f) ? router_probs[i] : 0.0f;
+            out_weights[i] = p * inv_w;
+        }
+        return 1.0f;
+    }
+
+    double sq_all = 0.0;
+    double sq_kept = 0.0;
+    for (uint32_t i = 0u; i < top_k; i++) {
+        float p = (isfinite(router_probs[i]) && router_probs[i] > 0.0f) ? router_probs[i] : 0.0f;
+        double w = (double)(p * inv_w);
+        sq_all += w * w;
+        if ((eff_mask & (1u << i)) != 0u) {
+            sq_kept += w * w;
+        }
+    }
+
+    float eq4_scale = 1.0f;
+    if (sq_all > (double)Q4_ACE_EQ4_VAR_SQ_FLOOR && sq_kept > (double)Q4_ACE_EQ4_VAR_SQ_FLOOR) {
+        eq4_scale = (float)sqrt(sq_all / sq_kept);
+        if (!isfinite(eq4_scale) || eq4_scale < 1.0f) eq4_scale = 1.0f;
+    }
+    if (out_eq4_scale) *out_eq4_scale = eq4_scale;
+
+    for (uint32_t i = 0u; i < top_k; i++) {
+        if ((eff_mask & (1u << i)) != 0u) {
+            float p = (isfinite(router_probs[i]) && router_probs[i] > 0.0f) ? router_probs[i] : 0.0f;
+            out_weights[i] = (p * inv_w) * eq4_scale;
+        } else {
+            out_weights[i] = 0.0f;
+        }
+    }
+
+    float alpha = sum_kept / denom;
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    return alpha;
+}
+
 /* =========================================================================
  * 6. Cold-Miss-Only ACE Selection Kernel
  * ========================================================================= */
@@ -742,8 +968,9 @@ int q4_ace_select_cold_misses(q4_ace_ctx_t *ctx,
         out->n_ram_hits   = n_ram_hits;
         out->n_cold_kept  = n_cold_total;
         out->guard_reason = (uint32_t)Q4_ACE_GUARD_INVALID_PROBS;
-        out->token_alpha  = 1.0f;
+        out->token_alpha   = 1.0f;
         out->l2_norm_ratio = 1.0f;
+        out->eq4_var_scale = 1.0f;
         const float w_uni = scale / (float)top_k;
         for (uint32_t i = 0u; i < top_k; i++) {
             out->calibrated_weights[i] = w_uni;
@@ -918,9 +1145,13 @@ int q4_ace_select_cold_misses(q4_ace_ctx_t *ctx,
         }
     }
 
-    /* Compute exact Watch-Your-Norms Eq. 4 calibrated weights (dsp/moe_fused.c:3972-3982) */
-    const float token_alpha = q4_ace_apply_token_alpha(router_probs, top_k, keep_mask,
-                                                       scale, out->calibrated_weights);
+    /* Compute Watch-Your-Norms Eq. 4 calibrated weights (variance-preserving or token_alpha) */
+    float eq4_var_scale = 1.0f;
+    const float token_alpha = ctx->cfg.use_eq4_var_preserve
+        ? q4_ace_apply_eq4_var_preserve(router_probs, top_k, keep_mask,
+                                        scale, out->calibrated_weights, &eq4_var_scale)
+        : q4_ace_apply_token_alpha(router_probs, top_k, keep_mask,
+                                   scale, out->calibrated_weights);
 
     /* Diagnostic L2 norm ratio + compacted kept_expert_ids / kept_weights */
     float denom = sum_all;
@@ -953,6 +1184,7 @@ int q4_ace_select_cold_misses(q4_ace_ctx_t *ctx,
     out->guard_reason     = guard_reason;
     out->token_alpha      = token_alpha;
     out->effective_thresh = effective_thresh;
+    out->eq4_var_scale    = eq4_var_scale;
     out->l2_norm_ratio    = (sum_w_all_sq > 0.0f) ? sqrtf(sum_w_kept_sq / sum_w_all_sq) : 1.0f;
 
     atomic_fetch_add_explicit(&ctx->st_cold_kept, (uint64_t)n_cold_kept, memory_order_relaxed);

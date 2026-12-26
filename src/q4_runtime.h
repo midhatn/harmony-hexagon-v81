@@ -20,6 +20,8 @@
 #include "q4_ipc.h"
 #include "q4_agent_pool.h"
 #include "q4_8gb_stream.h"
+#include "q4_8gb_ace_skip.h"
+#include "q4_spec_wave_host.h"
 #include "vision_enc.h"
 
 #ifdef __cplusplus
@@ -2263,6 +2265,69 @@ int      q4_ecache_guard_kv_growth(q4_expert_cache_t *ec,
                                    double hot_zipf_reserve_frac,
                                    q4_ecache_kv_guard_result_t *out);
 double   q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t miss_wait_ns);
+
+/* ============================================================================
+ * 4a-v41. v4.1 8 GB Real-Weight MoE Pareto Winners:
+ *   - Compact 1 B/expert L1d residency state table (10,240 B for 40x256 Qwen4)
+ *   - Lossless FlashMoE 8-feature ML replacement + AdapMoE non-uniform layer
+ *     residency floors (0.000 KLD default ON)
+ *   - Opt-in CECAR (beta=0.10) + Card-3 Primal-Dual LRU pi_{t+1} (kappa=2.5)
+ *     binding (strictly Q4_CECAR_OFF lossless default!)
+ *   - Clustered preadv run-merger integration (q4_8gb_plan_preadv_runs)
+ * ============================================================================ */
+#define Q4_EC_ADAPMOE_MAX_LAYERS 64u
+
+typedef struct q4_ecache_v41_policy_stats {
+    bool     flashmoe_enabled;
+    bool     adapmoe_enabled;
+    size_t   l1d_state_bytes;
+    uint32_t num_layers;
+    uint32_t experts_per_layer;
+    uint64_t flashmoe_evict_evals;
+    uint64_t flashmoe_ghost_hits;
+    uint64_t flashmoe_weight_updates;
+    float    flashmoe_weights[8];
+    uint64_t adapmoe_floor_protections;
+    uint64_t adapmoe_floor_recomputes;
+    uint32_t adapmoe_layer_resident[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint32_t adapmoe_layer_floor[Q4_EC_ADAPMOE_MAX_LAYERS];
+    float    adapmoe_layer_miss_ema[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint64_t preadv_runs;
+    uint64_t preadv_syscalls_saved;
+    uint64_t preadv_reqs_coalesced;
+    q4_cecar_stats_t cecar;
+} q4_ecache_v41_policy_stats_t;
+
+size_t   q4_ecache_l1d_state_bytes(const q4_expert_cache_t *ec);
+uint8_t  q4_ecache_l1d_probe_fast(const q4_expert_cache_t *ec,
+                                  uint32_t layer_id,
+                                  uint32_t expert_id);
+uint32_t q4_ecache_snapshot_l1d_layer(const q4_expert_cache_t *ec,
+                                      uint32_t layer_id,
+                                      uint8_t *out_row,
+                                      uint32_t cap);
+void     q4_ecache_set_flashmoe_enabled(q4_expert_cache_t *ec, bool enable);
+void     q4_ecache_set_adapmoe_enabled(q4_expert_cache_t *ec, bool enable);
+void     q4_ecache_adapmoe_recompute_floors(q4_expert_cache_t *ec);
+void     q4_ecache_get_v41_policy_stats(const q4_expert_cache_t *ec,
+                                        q4_ecache_v41_policy_stats_t *out);
+
+void     q4_ecache_set_cecar_cfg(q4_expert_cache_t *ec, const q4_cecar_cfg_t *cfg);
+void     q4_ecache_get_cecar_cfg(const q4_expert_cache_t *ec, q4_cecar_cfg_t *out_cfg);
+void     q4_ecache_get_cecar_stats(const q4_expert_cache_t *ec, q4_cecar_stats_t *out_stats);
+int      q4_ecache_cecar_route(q4_expert_cache_t *ec,
+                               uint32_t layer_id,
+                               const float *router_logits,
+                               uint32_t n_experts,
+                               uint32_t top_k,
+                               uint16_t *out_eids,
+                               float *out_weights,
+                               q4_cecar_decision_t *out_dec);
+
+int      q4_ecache_read_batch_coalesced(q4_expert_cache_t *ec,
+                                        const q4_8gb_io_req_t *reqs,
+                                        uint32_t n_reqs,
+                                        q4_8gb_preadv_stats_t *out_stats);
 
 /* ============================================================================
  * 4b. Lazy Paged KV Cache w/ 64-Bit UFS O_DIRECT Spill — Native 1M Context!
@@ -5477,6 +5542,10 @@ typedef struct q4_frspec_stats {
     uint32_t n_prompt_oov;
     uint64_t prefill_observed;
     uint64_t decode_observed;
+    /* v4.1 PR #239 live Q4_OP_SET_DF2_FRSPEC (35) host wiring telemetry */
+    bool     dsp_synced;
+    bool     dsp_unsupported;
+    uint64_t dsp_rpc_calls;
 } q4_frspec_stats_t;
 
 int      q4_frspec_load_q4vp(const char *path, q4_frspec_vocab_t *out);
@@ -5495,11 +5564,86 @@ bool     q4_frspec_dyn_contains(const q4_frspec_dyn_t *d,
                                 int32_t tok_id);
 
 int      q4_engine_frspec_attach_vocab(q4_engine_t *eng, const q4_frspec_vocab_t *vp);
+void     q4_engine_frspec_disable(q4_engine_t *eng);
 bool     q4_engine_has_frspec(const q4_engine_t *eng);
 void     q4_engine_frspec_reset_turn(q4_engine_t *eng);
 uint32_t q4_engine_frspec_observe(q4_engine_t *eng, const int32_t *toks,
                                   uint32_t n_toks, bool is_prefill);
 void     q4_engine_frspec_get_stats(const q4_engine_t *eng, q4_frspec_stats_t *out);
+/* v4.1 Track 5B Wave-2: Live PR #239 DSP Opcode Callers (Q4_OP_SET_DF2_FRSPEC=35,
+ * Q4_OP_AUTONOMOUS_SPEC_WAVE=34 w/ Layer-1 [0,1)/[1,n_layers) PLE sync, B=16 DFlash2,
+ * plus Lookahead & ACE GSP host bindings). */
+int      q4_frspec_build_dsp_cmd(uint32_t action,
+                                 uint32_t lo_end,
+                                 uint32_t hi_start,
+                                 uint64_t extra_ids_va,
+                                 uint32_t n_extra,
+                                 q4_cmd_t *out_cmd);
+bool     q4_engine_supports_df2_frspec(const q4_engine_t *eng);
+bool     q4_engine_supports_spec_wave(const q4_engine_t *eng);
+bool     q4_engine_supports_df2_b16(const q4_engine_t *eng);
+uint32_t q4_engine_dflash2_max_draft(const q4_engine_t *eng);
+int      q4_engine_dsp_set_df2_frspec(q4_engine_t *eng,
+                                      uint32_t action,
+                                      uint32_t lo_end,
+                                      uint32_t hi_start,
+                                      const uint32_t *extra_ids,
+                                      uint32_t n_extra,
+                                      q4_cpl_t *out_cpl);
+
+typedef void (*q4_wave_tokens_cb_t)(void *user,
+                                    const q4_wave_spsc_entry_t *entries,
+                                    uint32_t n_entries);
+
+int      q4_engine_spec_wave_build_cmd(uint64_t wave_shm_va,
+                                       uint64_t logits_out_va,
+                                       uint32_t max_verify_k,
+                                       uint32_t vocab_size,
+                                       uint64_t ple_emb_va,
+                                       bool want_ple_sync,
+                                       bool ple_bf16,
+                                       uint32_t extra_step_flags,
+                                       q4_cmd_t *out_cmd);
+int      q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
+                                          q4_expert_cache_t *ec,
+                                          q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                          q4_engram_ctx_t *engram,
+                                          q4_wave_host_ctx_t *wave_ctx,
+                                          q4_wave_shm_t *wave_shm,
+                                          q4_wave_ple_fetch_fn ple_fetch_fn,
+                                          void *ple_fetch_user,
+                                          q4_wave_tokens_cb_t on_tokens_cb,
+                                          void *on_tokens_user,
+                                          const q4_cmd_t *cmd,
+                                          q4_cpl_t *out_cpl,
+                                          _Atomic bool *abort_flag,
+                                          const _Atomic bool *loop_exited,
+                                          const _Atomic int *loop_rc,
+                                          uint64_t timeout_ms);
+int      q4_engine_run_spec_wave(q4_engine_t *eng,
+                                 int32_t anchor_token_id,
+                                 uint32_t seq_pos,
+                                 uint32_t max_steps,
+                                 uint32_t max_new_tokens,
+                                 const q4_wave_sample_cfg_t *sample_cfg_opt,
+                                 const q4_wave_dspark_cfg_t *dspark_cfg_opt,
+                                 bool want_ple_sync,
+                                 q4_wave_ple_fetch_fn custom_ple_fn_opt,
+                                 void *custom_ple_user_opt,
+                                 q4_wave_tokens_cb_t on_tokens_cb_opt,
+                                 void *on_tokens_user_opt,
+                                 q4_wave_result_t *out_result);
+void     q4_engine_set_mock_dsp_caps(q4_engine_t *eng, uint32_t caps);
+void     q4_engine_set_mock_df2_block_size(q4_engine_t *eng, uint32_t block_size);
+
+struct q4_moe_lookahead;
+struct q4_moe_lookahead *q4_engine_moe_lookahead(q4_engine_t *eng);
+int      q4_engine_attach_ace_gsp(q4_engine_t *eng,
+                                  const char *path,
+                                  const char *expected_sha256_opt,
+                                  const q4_ace_cfg_t *cfg_override);
+q4_ace_ctx_t *q4_engine_ace_ctx(q4_engine_t *eng);
+
 /* Harmony V7 8 GB UFS Streaming & Arabic-Pinned 64K FR-Spec Hot lm_head helpers */
 uint32_t q4_engine_ram_budget_mb(const q4_engine_t *eng);
 bool     q4_engine_is_ufs_spill_mode(const q4_engine_t *eng);
