@@ -72,8 +72,9 @@ typedef enum q4_audio_qtype_e {
     Q4_AUD_QT_Q8_0_G32 = 2, /* 34 B/block: fp16 scale d + int8_t qs[32] */
     Q4_AUD_QT_Q4_0_G32 = 3, /* 18 B/block: fp16 scale d + uint8_t qs[16] (lo4=0..15, hi4=16..31, zp=8) */
     Q4_AUD_QT_BF16     = 4, /* bfloat16 (2 B/elem) */
-    Q4_AUD_QT_Q5_0_G32 = 5, /* 22 B/block: fp16 scale d + uint8_t qh[4] + uint8_t qs[16] (5-bit sym [-16..+15]) */
-    Q4_AUD_QT_Q5_0_4X4 = 6  /* 88 B/4-row x 32-elem superblock: fp16 d[4] + uint8_t qh[16] + uint8_t qs[64] */
+    Q4_AUD_QT_Q5_0_G32     = 5, /* 22 B/block: fp16 scale d + uint8_t qh[4] + uint8_t qs[16] (5-bit sym [-16..+15]) */
+    Q4_AUD_QT_Q5_0_4X4     = 6, /* 88 B/4-row x 32-elem superblock: fp16 d[4] + uint8_t qh[16] + uint8_t qs[64] */
+    Q4_AUD_QT_FITQ4_FWHT64 = 7  /* 34 B/64-elem block: fp16 RMS scale d + uint8_t qs[32] (FWHT-64 Lloyd-Max 4b) */
 } q4_audio_qtype_t;
 
 /* Header flags bitmask */
@@ -106,7 +107,7 @@ typedef struct q4_audio_header_s {
 /* Exact 128-byte little-endian tensor table entry (Python struct: "<64s6I2Q24s") */
 typedef struct q4_audio_tensor_entry_s {
     char     name[64];          /* [0..63]  NUL-terminated canonical UTF-8 tensor name */
-    uint32_t qtype;             /* [64..67] q4_audio_qtype_t (0..4) */
+    uint32_t qtype;             /* [64..67] q4_audio_qtype_t (0..7) */
     uint32_t n_dims;            /* [68..71] 1..4 */
     uint32_t dims[4];           /* [72..87] shape [d0, d1, d2, d3] (unused dims = 0 or 1) */
     uint64_t data_off;          /* [88..95] 64-byte aligned payload offset in file */
@@ -134,6 +135,8 @@ _Static_assert(offsetof(q4_audio_tensor_entry_t, reserved) == 104u, "reserved at
 #define Q4_AUD_Q5_BLOCK_BYTES     22u
 #define Q4_AUD_Q5_4X4_ROWS         4u
 #define Q4_AUD_Q5_4X4_BLOCK_BYTES 88u
+#define Q4_AUD_FITQ4_BLOCK_ELEMS  64u
+#define Q4_AUD_FITQ4_BLOCK_BYTES  34u
 
 /* =========================================================================
  * 3. Loader, SHA-256, Quantization & NEON Math Primitives (q4_audio_loader.c)
@@ -214,6 +217,11 @@ void     q4_aud_dequantize_q5_0_4x4_row(const uint8_t *src_4x4,
                                         uint32_t row,
                                         uint32_t K,
                                         float *dst);
+/* Canonical N(0,1) Gaussian Lloyd-Max 4-bit centroids & orthonormal FWHT-64 helpers */
+extern const float q4_aud_fitq4_centroids[16];
+void     q4_aud_fwht64_f32(const float *src, float *dst);
+void     q4_aud_quantize_fitq4_fwht64(const float *src, uint8_t *dst, size_t n_elems);
+void     q4_aud_dequantize_fitq4_fwht64(const uint8_t *src, float *dst, size_t n_elems);
 int      q4_aud_tensor_to_f32(const q4_audio_file_t *f,
                               const q4_audio_tensor_entry_t *te,
                               float *out_f32,
@@ -292,6 +300,14 @@ void     q4_aud_gemm_q5_0_4x4(const uint8_t *w_data,
                               const float *X,
                               float *Y,
                               int n_threads);
+void     q4_aud_gemm_fitq4_fwht64(const uint8_t *w_data,
+                                  uint32_t M,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  const float *bias_opt,
+                                  const float *X,
+                                  float *Y,
+                                  int n_threads);
 void     q4_aud_gemm(const uint8_t *w_data,
                      uint32_t qtype,
                      uint32_t M,
@@ -689,6 +705,25 @@ int  q4_asr_cohere2_stream_finish(q4_asr_cohere2_stream_t *st,
 void q4_asr_cohere2_stream_destroy(q4_asr_cohere2_stream_t *st);
 const char *q4_asr_cohere2_model_name(const q4_asr_cohere2_ctx_t *ctx);
 bool q4_asr_cohere2_get_geom(const q4_asr_cohere2_ctx_t *ctx, q4_asr_cohere2_geom_t *out_geom);
+
+/* Lossless batched draft-verify diagnostics & test hook (arXiv:2603.11243 ready) */
+typedef struct q4_asr_cohere2_spec_stats_s {
+    uint32_t n_serial_tokens;
+    uint32_t n_spec_tokens;
+    uint32_t n_draft_proposed;
+    uint32_t n_draft_accepted;
+    uint32_t n_verify_batches;
+    uint32_t token_mismatches; /* 0 guarantees 100% lossless exact greedy parity */
+} q4_asr_cohere2_spec_stats_t;
+
+int  q4_asr_cohere2_verify_draft_test(const q4_asr_cohere2_ctx_t *ctx,
+                                      const float *pcm_16k,
+                                      size_t n_samples,
+                                      const char *lang_hint_opt,
+                                      const uint32_t *draft_ids,
+                                      uint32_t n_draft,
+                                      uint32_t verify_chunk_k,
+                                      q4_asr_cohere2_spec_stats_t *out_stats);
 
 /* F5-TTS Sway Sampling ODE time warping (default sway_coef = -1.0f, monotone 0 -> 1) */
 #define Q4_AUD_TTS_CONV_DEFAULT_STEPS 10u
