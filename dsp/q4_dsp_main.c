@@ -2977,6 +2977,8 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             if (!s->initialized || !s->engine.ready) {
                 st = Q4_ERR_NOT_INIT;
             } else if (cmd->arg[0] > (uint64_t)Q4_FRSPEC_OP_RESET ||
+                       cmd->arg[1] > 0xFFFFFFFFULL ||
+                       cmd->arg[2] > 0xFFFFFFFFULL ||
                        cmd->arg[3] > (uint64_t)Q4_FRSPEC_MAX_PROMPT ||
                        (cmd->arg[3] > 0ULL && cmd->aux_vaddr == 0ULL)) {
                 st = Q4_ERR_INVALID_ARG;

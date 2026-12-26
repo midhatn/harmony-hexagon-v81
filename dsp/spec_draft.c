@@ -890,6 +890,23 @@ static void df_conv2_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+#ifdef __hexagon__
+/* Exact mirror of q4_can_tile32_slice() in q4_matmul.c so pre-quantized TILE32 fast
+ * paths NEVER invoke q4_linear_t32_prequant_f32(..., X=NULL) when want_t32 would be 0. */
+static inline int df_can_tile32_full(const q4_tensor_view_t *w, uint32_t expected_k) {
+    if (!w || w->layout_mode != Q4_LAYOUT_HVX_TILE32 || !w->data || expected_k == 0u ||
+        w->k_cols != expected_k || expected_k > 12288u) {
+        return 0;
+    }
+    if (((uintptr_t)w->data & 127u) != 0u) return 0;
+    if (q4_tile32_bytes(w->qtype, expected_k) == 0u) return 0;
+    if (w->qtype == Q4_QT_HVX_Q8_G64 || w->qtype == Q4_QT_HVX_W4_G64) {
+        return ((expected_k & 255u) == 0u) ? 1 : 0;
+    }
+    return ((expected_k & 511u) == 0u) ? 1 : 0;
+}
+#endif
+
 typedef struct {
     float       *mg;
     const float *mu;
@@ -1907,11 +1924,11 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
         const q4_tensor_view_t *w_k = df_lay(ctx, l, Q4_TID_DF_K_PROJ);
         const q4_tensor_view_t *w_v = df_lay(ctx, l, Q4_TID_DF_V_PROJ);
 #ifdef __hexagon__
-        if (!use_r && !ctx->dma_busy_moe && B <= ctx->act_q8_cap_k && ctx->act_q8_buf &&
-            w_q->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
-            w_k->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
-            w_v->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
-            w_q->k_cols == 2048u && w_k->k_cols == 2048u && w_v->k_cols == 2048u &&
+        if (!use_r && !ctx->dma_busy_moe && B <= ctx->act_q8_cap_k &&
+            ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
+            df_can_tile32_full(w_q, 2048u) &&
+            df_can_tile32_full(w_k, 2048u) &&
+            df_can_tile32_full(w_v, 2048u) &&
             w_q->fwht_block_size == w_k->fwht_block_size &&
             w_q->fwht_block_size == w_v->fwht_block_size &&
             w_q->fwht_seed == w_k->fwht_seed && w_q->fwht_seed == w_v->fwht_seed &&
@@ -1921,9 +1938,17 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
                 (w_v->flags & (Q4_TFLAG_FWHT_SIGNS | Q4_TFLAG_FWHT_RUDIN_SHAPIRO))) {
             const int8_t *xq = NULL; const float *xd = NULL; const int32_t *xs = NULL;
             q4_prepare_act_t32_g64(ctx, w_q, xc, B, step_flags, &xq, &xd, &xs, 0);
-            q4_linear_t32_prequant_f32(ctx, w_q, 0u, 2048u, xq, xd, xs, B, step_flags, q_blk, 2048u);
-            q4_linear_t32_prequant_f32(ctx, w_k, 0u, 256u,  xq, xd, xs, B, step_flags, k_blk, 256u);
-            q4_linear_t32_prequant_f32(ctx, w_v, 0u, 256u,  xq, xd, xs, B, step_flags, v_blk, 256u);
+            if (xq && xd && xs) {
+                q4_linear_t32_prequant_f32(ctx, w_q, 0u, 2048u, xq, xd, xs, B, step_flags, q_blk, 2048u);
+                q4_linear_t32_prequant_f32(ctx, w_k, 0u, 256u,  xq, xd, xs, B, step_flags, k_blk, 256u);
+                q4_linear_t32_prequant_f32(ctx, w_v, 0u, 256u,  xq, xd, xs, B, step_flags, v_blk, 256u);
+            } else {
+                q4_linear_f32(ctx, w_q, xc, B, 0u, 2048u, step_flags, q_blk, 2048u);
+                q4_linear_pair_shared_x(ctx,
+                                        w_k, 256u, k_blk, 256u,
+                                        w_v, 256u, v_blk, 256u,
+                                        xc, B, step_flags);
+            }
         } else
 #endif
         {
@@ -2059,10 +2084,7 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
             if (!use_r && !ctx->dma_busy_moe &&
                 ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
                 B <= ctx->act_q8_cap_k &&
-                w_dn->layout_mode == Q4_LAYOUT_HVX_TILE32 &&
-                w_dn->k_cols == inter &&
-                inter <= 12288u &&
-                (inter & 127u) == 0u &&
+                df_can_tile32_full(w_dn, inter) &&
                 (w_dn->fwht_block_size == 0u || w_dn->fwht_block_size == 64u) &&
                 (((uintptr_t)mg | (uintptr_t)mu) & 127u) == 0u) {
                 df_swiglu_q8_job_t sj = {

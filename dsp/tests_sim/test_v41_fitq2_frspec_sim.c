@@ -1182,6 +1182,8 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         float   *w_cin_w     = (float   *)xalloc128(256u * D * sizeof(float));
         float   *w_cin_b     = (float   *)xalloc128(256u * sizeof(float));
         float   *w_cout_w    = (float   *)xalloc128(256u * sizeof(float));
+        float   *w_attn_cb   = (float   *)xalloc128(8192u * sizeof(float));
+        float   *w_mlp_cb    = (float   *)xalloc128(8192u * sizeof(float));
         float    w_cout_b[1] = { -0.15f };
         float    w_ctemp[1]  = { 1.25f };
         float    w_cbias[1]  = { 0.08f };
@@ -1191,6 +1193,10 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         for (uint32_t i = 0u; i < 5u; ++i) w_tap_gb[i] = 0.05f * (float)i - 0.1f;
         for (uint32_t i = 0u; i < D; ++i) {
             w_hnorm[i] = w_fnorm[i] = w_in_ln[i] = w_post_ln[i] = w_cnorm[i] = 1.0f;
+            w_attn_cb[i] = 1.0f; w_attn_cb[2048u + i] = 0.15f;
+            w_attn_cb[4096u + i] = 1.0f; w_attn_cb[6144u + i] = 0.15f;
+            w_mlp_cb[i]  = 1.0f; w_mlp_cb[2048u + i]  = 0.15f;
+            w_mlp_cb[4096u + i]  = 1.0f; w_mlp_cb[6144u + i]  = 0.15f;
         }
         for (uint32_t i = 0u; i < HD; ++i) { w_qn[i] = 1.0f; w_kn[i] = 1.0f; }
         for (uint32_t i = 0u; i < 256u * D; ++i) {
@@ -1218,7 +1224,7 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         V41_CHECK(q4_engine_init(&ctx, sess, rgns, &st, NULL, 16u) == Q4_OK,
                   "q4_engine_init B=16 DFlash2 ctx");
 
-        q4_tensor_desc_t td_arr[24];
+        q4_tensor_desc_t td_arr[28];
         memset(td_arr, 0, sizeof(td_arr));
         int tdi = 0;
 #define BIND_DFG_QT(tid, ptr, nr, nc, qt, lm) do {                                          \
@@ -1265,6 +1271,8 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         BIND_DFL_QT(Q4_TID_DF_K_NORM,           w_kn,        1u, HD,    Q4_QT_F32,  Q4_LAYOUT_ROW_MAJOR);
         BIND_DFL_QT(Q4_TID_DF_GATE_PROJ,        w_gate,      I, D,      Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32);
         BIND_DFL_QT(Q4_TID_DF_UP_PROJ,          w_up,        I, D,      Q4_QT_HVX_W4_G64, Q4_LAYOUT_HVX_TILE32);
+        BIND_DFL_QT(Q4_TID_DF_ATTN_CONV_BASE,   w_attn_cb,   1u, 8192u, Q4_QT_F32,        Q4_LAYOUT_ROW_MAJOR);
+        BIND_DFL_QT(Q4_TID_DF_MLP_CONV_BASE,    w_mlp_cb,    1u, 8192u, Q4_QT_F32,        Q4_LAYOUT_ROW_MAJOR);
         /* Attach w_down as TILE32 Q8_G64 + FWHT64 to directly verify fused df_swiglu_q8_worker! */
         q4_tensor_desc_t td_down;
         memset(&td_down, 0, sizeof(td_down));
@@ -1272,8 +1280,8 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         td_down.qtype = Q4_QT_HVX_Q8_G64; td_down.layout_mode = Q4_LAYOUT_HVX_TILE32;
         td_down.fwht_block_size = 64u;
         ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u] = (q4_tensor_view_t){
-            (const uint8_t *)w_down, &td_down, {0}, I, D, 64u, 0,
-            Q4_QT_HVX_Q8_G64, 0, Q4_LAYOUT_HVX_TILE32, 0
+            (const uint8_t *)w_down, &td_down, {0}, I, D, 0u, 0u,
+            Q4_QT_HVX_Q8_G64, 64u, Q4_LAYOUT_HVX_TILE32, 0
         };
 #undef BIND_DFG_QT
 #undef BIND_DFL_QT
@@ -1384,14 +1392,15 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
                                                 fn_fast, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
                   "B=16 (ndraft=15) DFlash2 block forward fast path");
 #ifdef __hexagon__
-        /* Compare fused df_swiglu_q8_worker (act_q8_buf != NULL) vs unfused baseline (act_q8_buf == NULL)
-         * across all B=16 tokens on hexagon-sim (Host compares directly against full REF_C_KERNELS). */
-        int8_t *saved_act_q8 = ctx.act_q8_buf;
-        ctx.act_q8_buf = NULL;
+        /* Compare fused df_swiglu_q8_worker + shared QKV prequant (dma_busy_moe=0) vs unfused HVX
+         * TILE32 q4_linear_f32 baseline (dma_busy_moe=1) across all B=16 tokens (0-ULP exact!).
+         * Host compares directly against full scalar REF_C_KERNELS. */
+        int saved_dma_busy = ctx.dma_busy_moe;
+        ctx.dma_busy_moe = 1;
         V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, NDRAFT, 0u,
                                                 fn_ref, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
-                  "B=16 (ndraft=15) DFlash2 block forward unfused baseline");
-        ctx.act_q8_buf = saved_act_q8;
+                  "B=16 (ndraft=15) DFlash2 block forward unfused HVX baseline");
+        ctx.dma_busy_moe = saved_dma_busy;
 #else
         V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, NDRAFT,
                                                 Q4_STEP_FLAG_REF_C_KERNELS,
@@ -1402,6 +1411,61 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         calc_err(fn_fast, fn_ref, B * D, &ma_b, &rl_b, &cs_b);
         V41_CHECK(cs_b >= 0.99999 && rl_b < 1e-4, "B=16 DFlash2 block fast vs ref exact");
         printf("  [PASS] B=16 (ndraft=15) DFlash2 block forward: cos=%.7f rel=%.2e\n", cs_b, rl_b);
+
+        /* Regression: non-128B-aligned (+64 B) TILE32 w_down and w_q MUST bypass prequant
+         * fast path and match aligned reference cleanly (never silently zero down_proj/q_proj!). */
+        {
+            const size_t dn_sz = (size_t)(D >> 5) * q4_tile32_bytes(Q4_QT_HVX_Q8_G64, I);
+            const size_t q_sz  = (size_t)(D >> 5) * q4_tile32_bytes(Q4_QT_HVX_W4_G64, D);
+            uint8_t *dn_shift = (uint8_t *)xalloc128(dn_sz + 128u);
+            uint8_t *q_shift  = (uint8_t *)xalloc128(q_sz  + 128u);
+            uint8_t *dn_zero  = (uint8_t *)xalloc128(dn_sz);
+            memcpy(dn_shift + 64u, w_down, dn_sz);
+            memcpy(q_shift  + 64u, w_q,    q_sz);
+            const uint32_t B_reg = Q4_DF_BLOCK_SIZE; /* ndraft=1 -> B = Q4_DF_BLOCK_SIZE (8) */
+            float *fn_b2_al  = (float *)xalloc128((size_t)B_reg * D * sizeof(float));
+            float *fn_b2_dn  = (float *)xalloc128((size_t)B_reg * D * sizeof(float));
+            float *fn_b2_q   = (float *)xalloc128((size_t)B_reg * D * sizeof(float));
+            float *fn_b2_zdn = (float *)xalloc128((size_t)B_reg * D * sizeof(float));
+
+            V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, 1u, 0u,
+                                                    fn_b2_al, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
+                      "B=8 aligned TILE32 baseline");
+
+            ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u].data = dn_shift + 64u;
+            V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, 1u, 0u,
+                                                    fn_b2_dn, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
+                      "B=8 misaligned (+64B) TILE32 w_down fallback");
+
+            ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u].data = dn_zero;
+            V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, 1u, 0u,
+                                                    fn_b2_zdn, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
+                      "B=8 zeroed w_down control");
+            ctx.df_layer_t[0][Q4_TID_DF_DOWN_PROJ - 100u].data = w_down;
+
+            ctx.df_layer_t[0][Q4_TID_DF_Q_PROJ - 100u].data = q_shift + 64u;
+            V41_CHECK(q4_spec_dflash2_block_ref_ex2(&ctx, blk_embd, n_ing, 7u, 1u, 0u,
+                                                    fn_b2_q, NULL, NULL, NULL, NULL, NULL) == Q4_OK,
+                      "B=8 misaligned (+64B) TILE32 w_q fallback");
+            ctx.df_layer_t[0][Q4_TID_DF_Q_PROJ - 100u].data = w_q;
+
+            double ma_dn = 0.0, rl_dn = 0.0, cs_dn = 0.0;
+            double ma_zd = 0.0, rl_zd = 0.0, cs_zd = 0.0;
+            double ma_q  = 0.0, rl_q  = 0.0, cs_q  = 0.0;
+            calc_err(fn_b2_dn, fn_b2_al,  B_reg * D, &ma_dn, &rl_dn, &cs_dn);
+            calc_err(fn_b2_dn, fn_b2_zdn, B_reg * D, &ma_zd, &rl_zd, &cs_zd);
+            calc_err(fn_b2_q,  fn_b2_al,  B_reg * D, &ma_q,  &rl_q,  &cs_q);
+            /* Misaligned w_down/w_q fall back to FP32 q4_linear_f32 while aligned uses Q8_G64 ->
+             * cos >= 0.999 & rel < 0.025 on Hexagon (exact 1.0 on Host) AND clearly != zeroed w_down! */
+            V41_CHECK(cs_dn >= 0.999 && rl_dn < 0.025 && ma_zd > 1e-2,
+                      "Misaligned (+64B) TILE32 w_down matches aligned ref (non-zero down_proj)");
+            V41_CHECK(cs_q  >= 0.999 && rl_q  < 0.025,
+                      "Misaligned (+64B) TILE32 w_q matches aligned ref");
+            printf("  [PASS] Misaligned (+64B) TILE32 fallback: w_down cos=%.7f rel=%.2e (vs_zero=%.2e) | w_q cos=%.7f rel=%.2e\n",
+                   cs_dn, rl_dn, ma_zd, cs_q, rl_q);
+            free(dn_shift); free(q_shift); free(dn_zero);
+            free(fn_b2_al); free(fn_b2_dn); free(fn_b2_q); free(fn_b2_zdn);
+        }
         fflush(stdout);
 
         /* DSpark confidence head fast vs independent scalar reference (takes draft rows fn_fast + D) */
@@ -1451,6 +1515,7 @@ static void run_suite3_frspec_and_v8_spec_draft(q4_dsp_session_t *sess) {
         free(w_q); free(w_k); free(w_v); free(w_o); free(w_qn); free(w_kn);
         free(w_gate); free(w_up); free(w_down);
         free(w_cnorm); free(w_cin_w); free(w_cin_b); free(w_cout_w);
+        free(w_attn_cb); free(w_mlp_cb);
         free(kv_ring); free(kv_fast_f); free(kv_ref_f); free(taps); free(blk_embd); free(fn_fast); free(fn_ref);
     }
 }
