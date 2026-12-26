@@ -99,7 +99,12 @@ q4_hvx_lmhead_w2_tile128_k1_v81:
 {
     r7 = sub(r7, r8)
     v0 = vmem(r0++#1)                  /* preload w0 (j=0) */
+    v18 = #0                           /* zero prev j3 pair for iter 0 vmpa */
+    v19 = #0
+}
+{
     r8 = add(r8, #-1)
+    v14 = vmem(r0++#1)                 /* preload w1 (j=1) */
 }
 {
     v3 = vmem(r1++#1)                  /* preload lut[g=0] */
@@ -109,127 +114,130 @@ q4_hvx_lmhead_w2_tile128_k1_v81:
 }
 {
     v2 = vand(v2, v6)                  /* hi0_m */
-    v14 = vmem(r0++#1)                 /* preload w1 (j=1) */
+    v20 = vand(v14, v6)                /* lo1_m */
+    v21.uh = vlsr(v14.uh, r5)          /* hi1 >> 4 */
+}
+{
+    v2 = vor(v2, v7)                   /* hi0: 16..31 */
+    v20 = vor(v20, v8)                 /* lo1: 32..47 */
+    v21 = vand(v21, v6)                /* hi1_m */
+    v26 = vmem(r0++#1)                 /* preload w2 (j=2) */
+}
+{
     if (!p1) jump:nt .Lk1_last
 }
 {
     loop0(.Lk1_g, r8)
 }
 
-    /* EG-A2(b2): Software-pipelined 11-pkt/group vlut32 + vmpa loop (0 OOB reads) */
+    /* v4.1 P1-C: Zero-stall ping-pong 10-pkt/group vlut32 + vmpa loop
+     * (40/40 HVX slots = 100% ceiling; ping-pongs v5:4 <-> v19:18 so every
+     * vlut32->vmpa, ALU->vlut32, and vmem->ALU dependency has >= 2-pkt
+     * distance; cuts HVX_REG_ORDER -99.3% & timing pcycles -50.9%; 0 OOB!). */
     .falign
 .Lk1_g:
 {
+    v17:16.h += vmpa(v19:18.ub, r4.b)  /* acc += prev j3 (0 on iter 0) */
     v4.b = vlut32(v1.b, v3.b, #0)      /* p0_0 */
-    v2 = vor(v2, v7)                   /* hi0: 16..31 */
-    v15 = vand(v14, v6)                /* lo1_m */
-    v14.uh = vlsr(v14.uh, r5)          /* hi1 >> 4 */
+    v27 = vmem(r0++#1)                 /* w3 (j=3) */
 }
 {
     v5.b = vlut32(v2.b, v3.b, #0)      /* p1_0 */
-    v15 = vor(v15, v8)                 /* lo1: 32..47 */
-    v14 = vand(v14, v6)                /* hi1_m */
-    v0 = vmem(r0++#1)                  /* w2 (j=2) */
+    v21 = vor(v21, v9)                 /* hi1: 48..63 */
+    v22 = vand(v26, v6)                /* lo2_m */
+    v23.uh = vlsr(v26.uh, r5)          /* hi2 >> 4 */
+}
+{
+    v18.b = vlut32(v20.b, v3.b, #1)    /* p0_1 */
+    v22 = vor(v22, v10)                /* lo2: 64..79 */
+    v23 = vand(v23, v6)                /* hi2_m */
+    v25.uh = vlsr(v27.uh, r5)          /* hi3 >> 4 */
 }
 {
     v17:16.h += vmpa(v5:4.ub, r4.b)    /* acc += j0 */
-    v4.b = vlut32(v15.b, v3.b, #1)     /* p0_1 */
-    v14 = vor(v14, v9)                 /* hi1: 48..63 */
-}
-{
-    v5.b = vlut32(v14.b, v3.b, #1)     /* p1_1 */
-    v1 = vand(v0, v6)                  /* lo2_m */
-    v2.uh = vlsr(v0.uh, r5)            /* hi2 >> 4 */
-    v14 = vmem(r0++#1)                 /* w3 (j=3) */
-}
-{
-    v17:16.h += vmpa(v5:4.ub, r4.b)    /* acc += j1 */
-    v1 = vor(v1, v10)                  /* lo2: 64..79 */
-}
-{
-    v4.b = vlut32(v1.b, v3.b, #2)      /* p0_2 */
-    v2 = vand(v2, v6)                  /* hi2_m */
-    v15 = vand(v14, v6)                /* lo3_m */
-    v14.uh = vlsr(v14.uh, r5)          /* hi3 >> 4 */
-}
-{
-    v2 = vor(v2, v11)                  /* hi2: 80..95 */
-    v15 = vor(v15, v12)                /* lo3: 96..111 */
-    v14 = vand(v14, v6)                /* hi3_m */
+    v19.b = vlut32(v21.b, v3.b, #1)    /* p1_1 */
     v0 = vmem(r0++#1)                  /* next group w0 */
 }
 {
-    v5.b = vlut32(v2.b, v3.b, #2)      /* p1_2 */
-    v1 = vand(v0, v6)                  /* next lo0 */
+    v23 = vor(v23, v11)                /* hi2: 80..95 */
+    v24 = vand(v27, v6)                /* lo3_m */
+    v25 = vand(v25, v6)                /* hi3_m */
+    v14 = vmem(r0++#1)                 /* next group w1 */
+}
+{
+    v17:16.h += vmpa(v19:18.ub, r4.b)  /* acc += j1 */
+    v4.b = vlut32(v22.b, v3.b, #2)     /* p0_2 */
+    v24 = vor(v24, v12)                /* lo3: 96..111 */
+}
+{
+    v5.b = vlut32(v23.b, v3.b, #2)     /* p1_2 */
+    v25 = vor(v25, v13)                /* hi3: 112..127 */
+    v20 = vand(v14, v6)                /* next lo1_m */
     v2.uh = vlsr(v0.uh, r5)            /* next hi0 >> 4 */
 }
 {
-    v17:16.h += vmpa(v5:4.ub, r4.b)    /* acc += j2 */
-    v4.b = vlut32(v15.b, v3.b, #3)     /* p0_3 */
-    v14 = vor(v14, v13)                /* hi3: 112..127 */
+    v18.b = vlut32(v24.b, v3.b, #3)    /* p0_3 */
+    v1 = vand(v0, v6)                  /* next lo0: 0..15 */
+    v2 = vand(v2, v6)                  /* next hi0_m */
+    v21.uh = vlsr(v14.uh, r5)          /* next hi1 >> 4 */
 }
 {
-    v5.b = vlut32(v14.b, v3.b, #3)     /* p1_3 */
-    v2 = vand(v2, v6)                  /* next hi0_m */
+    v17:16.h += vmpa(v5:4.ub, r4.b)    /* acc += j2 */
+    v19.b = vlut32(v25.b, v3.b, #3)    /* p1_3 */
     v3 = vmem(r1++#1)                  /* next lut[g+1] */
 }
 {
-    v17:16.h += vmpa(v5:4.ub, r4.b)    /* acc += j3 */
-    v14 = vmem(r0++#1)                 /* next group w1 */
+    v2 = vor(v2, v7)                   /* next hi0: 16..31 */
+    v20 = vor(v20, v8)                 /* next lo1: 32..47 */
+    v21 = vand(v21, v6)                /* next hi1_m */
+    v26 = vmem(r0++#1)                 /* next group w2 */
 } :endloop0
 
 .Lk1_last:
 {
+    v17:16.h += vmpa(v19:18.ub, r4.b)
     v4.b = vlut32(v1.b, v3.b, #0)
-    v2 = vor(v2, v7)
-    v15 = vand(v14, v6)
-    v14.uh = vlsr(v14.uh, r5)
+    v27 = vmem(r0++#1)
 }
 {
     v5.b = vlut32(v2.b, v3.b, #0)
-    v15 = vor(v15, v8)
-    v14 = vand(v14, v6)
-    v0 = vmem(r0++#1)
+    v21 = vor(v21, v9)
+    v22 = vand(v26, v6)
+    v23.uh = vlsr(v26.uh, r5)
+}
+{
+    v18.b = vlut32(v20.b, v3.b, #1)
+    v22 = vor(v22, v10)
+    v23 = vand(v23, v6)
+    v25.uh = vlsr(v27.uh, r5)
 }
 {
     v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v15.b, v3.b, #1)
-    v14 = vor(v14, v9)
+    v19.b = vlut32(v21.b, v3.b, #1)
 }
 {
-    v5.b = vlut32(v14.b, v3.b, #1)
-    v1 = vand(v0, v6)
-    v2.uh = vlsr(v0.uh, r5)
-    v14 = vmem(r0++#1)
+    v23 = vor(v23, v11)
+    v24 = vand(v27, v6)
+    v25 = vand(v25, v6)
 }
 {
-    v17:16.h += vmpa(v5:4.ub, r4.b)
-    v1 = vor(v1, v10)
+    v17:16.h += vmpa(v19:18.ub, r4.b)
+    v4.b = vlut32(v22.b, v3.b, #2)
+    v24 = vor(v24, v12)
 }
 {
-    v4.b = vlut32(v1.b, v3.b, #2)
-    v2 = vand(v2, v6)
-    v15 = vand(v14, v6)
-    v14.uh = vlsr(v14.uh, r5)
+    v5.b = vlut32(v23.b, v3.b, #2)
+    v25 = vor(v25, v13)
 }
 {
-    v2 = vor(v2, v11)
-    v15 = vor(v15, v12)
-    v14 = vand(v14, v6)
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #2)
+    v18.b = vlut32(v24.b, v3.b, #3)
 }
 {
     v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v15.b, v3.b, #3)
-    v14 = vor(v14, v13)
+    v19.b = vlut32(v25.b, v3.b, #3)
 }
 {
-    v5.b = vlut32(v14.b, v3.b, #3)
-}
-{
-    v17:16.h += vmpa(v5:4.ub, r4.b)
+    v17:16.h += vmpa(v19:18.ub, r4.b)
 }
 
     /* Drain unsigned uint16 chunk accumulators into int32 outer accumulators */

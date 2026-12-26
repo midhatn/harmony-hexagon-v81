@@ -11,7 +11,7 @@
  *   - 32x32 mod 2^32 multiply via vmpyieo(Vh, Vh) + vmpyieacc(Vw, Vuh) (2 MPY).
  *   - SyAv nonlinear mix via vand + vaslacc(#4) + vadd (0 extra MPY).
  *   - Dual-issue vrmpy(Vu.ub, Rt.b) on (mpy0) + (mpy1).
- *   - Guarded 64-bit l2fetch prefetching the next k-tile inside loop0.
+ *   - 0 l2fetch (NG-HW-08 safe: avoids L2 pipe conflict stalls & DDR BW loss).
  *   - Non-FTZ exact IEEE-754 binary16 epilogue with int64-split DC cancellation.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -114,9 +114,8 @@ q4_hvx_fitq_t2_tile32_k1_v81:
 { v4 = vsplat(r8); v22 = #0; v23 = #0; v24 = #0 }
 { v25 = #0; v26 = #0; v27 = #0; v28 = #0 }
 { v29 = #0; v30 = #0; v31 = #0; r8 = #8 }
-{ r9 = #16; r10 = #24; r11 = #4; r13 = #2048 }
+{ r9 = #16; r10 = #24; r11 = #4 }
 {
-    r12 = ##0x08000001
     p0 = cmp.gtu(r3, #0)
     if (!p0.new) jump:nt .Lt2_k1_store
 }
@@ -127,26 +126,15 @@ q4_hvx_fitq_t2_tile32_k1_v81:
 .Lt2_k1_loop:
 {
     r14 = add(r0, #1920)       /* &words[15] for circular tail-bite */
-    r3 = add(r3, #-1)
-    p1 = cmp.gtu(r3, #1)
-}
-{
-    v5 = vmem(r14+#0)          /* w_prev = words[15] */
-    if (p1) r15 = add(r0, #2048)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)          /* w_cur = words[0] */
-}
-{
-    l2fetch(r15, r13:12)
-}
-{
     r4 = memw(r1+#0)           /* a0 */
     r5 = memw(r1+#4)           /* a1 */
 }
 {
+    v5 = vmem(r14+#0)          /* w_prev = words[15] */
     r6 = memw(r1+#8)           /* a2 */
+}
+{
+    v6 = vmem(r0++#1)          /* w_cur = words[0] */
     r7 = memw(r1+#12)          /* a3 */
     r1 = add(r1, #16)
 }
@@ -354,40 +342,25 @@ q4_hvx_fitq_t2_tile32_k2_v81:
 {
     r10 = #24
     r11 = #4
-    r13 = #2048
-}
-{
-    r12 = ##0x08000001
     loop0(.Lt2_k2_loop, r1)
 }
     .falign
 .Lt2_k2_loop:
 {
     r14 = add(r0, #1920)
-    r1 = add(r1, #-1)
-    p1 = cmp.gtu(r1, #1)
-}
-{
-    v5 = vmem(r14+#0)
-    if (p1) r15 = add(r0, #2048)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)
-    r2 = r18
-    r3 = r19
-}
-{
-    l2fetch(r15, r13:12)
-    r24 = r18
-    r25 = r19
-}
-{
+    r2  = r18
     r4  = memw(r16+#0)         /* a0[0] */
     r5  = memw(r16+#4)         /* a0[1] */
 }
 {
+    v5  = vmem(r14+#0)
+    r3  = r19
+    r24 = r18
     r6  = memw(r16+#8)         /* a0[2] */
+}
+{
+    v6  = vmem(r0++#1)
+    r25 = r19
     r7  = memw(r16+#12)        /* a0[3] */
     r16 = add(r16, #16)
 }
@@ -1117,7 +1090,7 @@ q4_hvx_fitq_t2_tile32_k4_v81:
  *                                   const int8_t *a_s8,
  *                                   int32_t *acc_out,
  *                                   uint32_t n_ktiles)
- *   16 B stack frame (r17:16, r19:18 saved once), 0 inner spills,
+ *   8 B stack frame (r19:18 saved once), 0 inner spills, 0 l2fetch (NG-HW-08),
  *   all 16 accumulators (v16..v31) resident across n_ktiles.
  * ========================================================================= */
     .p2align 5
@@ -1125,13 +1098,12 @@ q4_hvx_fitq_t2_tile32_k4_v81:
     .type  q4_hvx_fitq_t4_tile32_k1_v81, @function
 q4_hvx_fitq_t4_tile32_k1_v81:
 {
-    allocframe(#16)
+    allocframe(#8)
     v16 = #0
     v17 = #0
 }
 {
-    memd(r29+#0) = r17:16
-    memd(r29+#8) = r19:18
+    memd(r29+#0) = r19:18
     r4 = ##0x0F0F0F0F
     v18 = #0
 }
@@ -1139,10 +1111,8 @@ q4_hvx_fitq_t4_tile32_k1_v81:
 { v22 = #0; v23 = #0; v24 = #0; v25 = #0 }
 { v26 = #0; v27 = #0; v28 = #0; v29 = #0 }
 { v30 = #0; v31 = #0; r8 = #8; r9 = #16 }
-{ r10 = #24; r11 = #4; r12 = #2; r17 = #4096 }
+{ r10 = #24; r11 = #4; r12 = #2; r18 = r0 }
 {
-    r16 = ##0x10000001
-    r18 = r0                   /* current k-tile base */
     p0 = cmp.gtu(r3, #0)
     if (!p0.new) jump:nt .Lt4_k1_store
 }
@@ -1154,15 +1124,6 @@ q4_hvx_fitq_t4_tile32_k1_v81:
 {
     r13 = add(r18, #1920)      /* &coarse[15] */
     r19 = add(r18, #2048)      /* &fine[0] */
-    r3 = add(r3, #-1)
-    p1 = cmp.gtu(r3, #1)
-}
-{
-    if (p1) r15 = add(r18, #4096)
-    if (!p1) r15 = r18
-}
-{
-    l2fetch(r15, r17:16)
 }
     FITQ_T4_K1_PHASE 0, 0xA4B0A0D3, 0xCA260199, 0
     FITQ_T4_K1_PHASE 1, 0x56A38BFB, 0xE0A3BAE7, 4
@@ -1188,8 +1149,8 @@ q4_hvx_fitq_t4_tile32_k1_v81:
 { vmem(r2++#1) = v27 }
 { vmem(r2++#1) = v28 }
 { vmem(r2++#1) = v29 }
-{ vmem(r2++#1) = v30; r17:16 = memd(r29+#0) }
-{ vmem(r2++#1) = v31; r19:18 = memd(r29+#8) }
+{ vmem(r2++#1) = v30 }
+{ vmem(r2++#1) = v31; r19:18 = memd(r29+#0) }
 { dealloc_return }
     .size q4_hvx_fitq_t4_tile32_k1_v81, .-q4_hvx_fitq_t4_tile32_k1_v81
 
@@ -1349,7 +1310,7 @@ q4_hvx_fitq_t4_tile32_k1_v81:
     .type  q4_hvx_fitq_t4_tile32_k2_v81, @function
 q4_hvx_fitq_t4_tile32_k2_v81:
 {
-    allocframe(#32)
+    allocframe(#16)
     r6 = r3
     v0 = #0
 }
@@ -1366,15 +1327,10 @@ q4_hvx_fitq_t4_tile32_k2_v81:
     vmem(r6++#1) = v0
 }:endloop0
 {
-    memd(r29+#16) = r21:20
     r16 = r1                   /* a_tok0 */
     r17 = add(r1, r2)          /* a_tok1 */
-}
-{
     r18 = r3                   /* acc_tok0 base */
     r19 = add(r3, #2048)       /* acc_tok1 base */
-    r20 = ##0x10000001         /* l2fetch lo */
-    r21 = #4096                /* l2fetch hi */
 }
 {
     p0 = cmp.gtu(r4, #0)
@@ -1402,21 +1358,14 @@ q4_hvx_fitq_t4_tile32_k2_v81:
 {
     r13 = add(r0, #1920)       /* &coarse[15] */
     r14 = add(r0, #2048)       /* &fine[0] */
-    r1 = add(r1, #-1)
-    p1 = cmp.gtu(r1, #1)
+    r2  = r18
+    r3  = r19
 }
 {
     v2 = vmem(r13+#0)          /* w_prev = coarse[15] */
-    if (p1) r15 = add(r0, #4096)
-    if (!p1) r15 = r0
 }
 {
     v3 = vmem(r0++#1)          /* w_cur = coarse[0] */
-    r2 = r18
-    r3 = r19
-}
-{
-    l2fetch(r15, r21:20)
 }
     FITQ_T4_K2_ROW v2, v3, v16, v17, v18, v19, 0, 1
     FITQ_T4_K2_ROW v3, v2, v18, v19, v16, v17, 1, 1
@@ -1448,9 +1397,6 @@ q4_hvx_fitq_t4_tile32_k2_v81:
 {
     r17:16 = memd(r29+#0)
     r19:18 = memd(r29+#8)
-}
-{
-    r21:20 = memd(r29+#16)
 }
 {
     dealloc_return
@@ -1647,7 +1593,7 @@ q4_hvx_fitq_t4_tile32_k2_v81:
     .type  q4_hvx_fitq_t4_tile32_k4_v81, @function
 q4_hvx_fitq_t4_tile32_k4_v81:
 {
-    allocframe(#48)
+    allocframe(#40)
     r6 = r3
     v0 = #0
 }
@@ -1669,27 +1615,20 @@ q4_hvx_fitq_t4_tile32_k4_v81:
 }
 {
     memd(r29+#32) = r25:24
-    memd(r29+#40) = r27:26
-}
-{
     r16 = r1                   /* a_tok0 */
     r17 = add(r1, r2)          /* a_tok1 */
+}
+{
     r20 = r3                   /* acc_tok0 base */
     r21 = add(r3, #2048)       /* acc_tok1 base */
-}
-{
     r18 = add(r17, r2)         /* a_tok2 */
+}
+{
     r22 = add(r21, #2048)      /* acc_tok2 base */
-}
-{
     r19 = add(r18, r2)         /* a_tok3 */
+}
+{
     r23 = add(r22, #2048)      /* acc_tok3 base */
-}
-{
-    r26 = ##0x10000001         /* l2fetch lo */
-    r27 = #4096                /* l2fetch hi */
-}
-{
     p0 = cmp.gtu(r4, #0)
     if (!p0.new) jump:nt .Lt4_k4_done
     r1 = r4                    /* remaining k-tiles */
@@ -1715,25 +1654,16 @@ q4_hvx_fitq_t4_tile32_k4_v81:
 {
     r13 = add(r0, #1920)       /* &coarse[15] */
     r25 = add(r0, #2048)       /* &fine[0] */
-    r1 = add(r1, #-1)
-    p1 = cmp.gtu(r1, #1)
+    r2  = r20
+    r3  = r21
 }
 {
-    v2 = vmem(r13+#0)          /* w_prev = coarse[15] */
-    if (p1) r24 = add(r0, #4096)
-    if (!p1) r24 = r0
-}
-{
-    v3 = vmem(r0++#1)          /* w_cur = coarse[0] */
-    r2 = r20
-    r3 = r21
-}
-{
-    l2fetch(r24, r27:26)
-}
-{
+    v2  = vmem(r13+#0)         /* w_prev = coarse[15] */
     r14 = r22
     r15 = r23
+}
+{
+    v3  = vmem(r0++#1)         /* w_cur = coarse[0] */
 }
     FITQ_T4_K4_ROW v2, v3, v17, v18, v19, v13, v14, v31, 0, 1
     FITQ_T4_K4_ROW v3, v2, v13, v14, v31, v17, v18, v19, 1, 1
@@ -1777,7 +1707,6 @@ q4_hvx_fitq_t4_tile32_k4_v81:
 }
 {
     r25:24 = memd(r29+#32)
-    r27:26 = memd(r29+#40)
 }
 {
     dealloc_return
@@ -3047,7 +2976,6 @@ q4_hvx_fitq_t2p5_tile32_k1_v81:
 { v4 = vsplat(r8); v22 = #0; v23 = #0; v24 = #0 }
 { v25 = #0; v26 = #0; v27 = #0; v28 = #0 }
 { v29 = #0; v30 = #0; v31 = #0; r11 = #4 }
-{ r13 = #2560; r12 = ##0x0A000001 }
 {
     p0 = cmp.gtu(r3, #0)
     if (!p0.new) jump:nt .Lt2p5_k1_store
@@ -3059,28 +2987,17 @@ q4_hvx_fitq_t2p5_tile32_k1_v81:
 .Lt2p5_k1_loop:
 {
     r14 = add(r0, #2432)       /* &words[19] for circular tail-bite */
-    r3 = add(r3, #-1)
-    p1 = cmp.gtu(r3, #1)
+    r4  = memw(r1+#0)
+    r5  = memw(r1+#4)
 }
 {
-    v5 = vmem(r14+#0)          /* words[19] */
-    if (p1) r15 = add(r0, #2560)
-    if (!p1) r15 = r0
+    v5  = vmem(r14+#0)         /* words[19] */
+    r6  = memw(r1+#8)
 }
 {
-    v6 = vmem(r0++#1)          /* words[0] */
-}
-{
-    l2fetch(r15, r13:12)
-}
-{
-    r4 = memw(r1+#0)
-    r5 = memw(r1+#4)
-}
-{
-    r6 = memw(r1+#8)
-    r7 = memw(r1+#12)
-    r1 = add(r1, #16)
+    v6  = vmem(r0++#1)         /* words[0] */
+    r7  = memw(r1+#12)
+    r1  = add(r1, #16)
 }
     /* Group 0 (rows 0..3): start (v5, v6) -> exit (v6, v5) */
     FITQ_SYA_K1_ROW v16, v5, v6, 3, 10, 22, 20, 12, 30,  2,  8, 24, 0, 0
@@ -3200,40 +3117,25 @@ q4_hvx_fitq_t2p5_tile32_k2_v81:
 {
     v4 = vsplat(r8)
     r11 = #4
-    r13 = #2560
-}
-{
-    r12 = ##0x0A000001
     loop0(.Lt2p5_k2_loop, r1)
 }
     .falign
 .Lt2p5_k2_loop:
 {
     r14 = add(r0, #2432)
-    r1 = add(r1, #-1)
-    p1 = cmp.gtu(r1, #1)
-}
-{
-    v5 = vmem(r14+#0)
-    if (p1) r15 = add(r0, #2560)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)
-    r2 = r18
-    r3 = r19
-}
-{
-    l2fetch(r15, r13:12)
-    r24 = r18
-    r25 = r19
-}
-{
+    r2  = r18
     r4  = memw(r16+#0)
     r5  = memw(r16+#4)
 }
 {
+    v5  = vmem(r14+#0)
+    r3  = r19
+    r24 = r18
     r6  = memw(r16+#8)
+}
+{
+    v6  = vmem(r0++#1)
+    r25 = r19
     r7  = memw(r16+#12)
     r16 = add(r16, #16)
 }
@@ -3482,7 +3384,6 @@ q4_hvx_fitq_t3_tile32_k1_v81:
 { v4 = vsplat(r8); v22 = #0; v23 = #0; v24 = #0 }
 { v25 = #0; v26 = #0; v27 = #0; v28 = #0 }
 { v29 = #0; v30 = #0; v31 = #0; r11 = #4 }
-{ r13 = #3072; r12 = ##0x0C000001 }
 {
     p0 = cmp.gtu(r3, #0)
     if (!p0.new) jump:nt .Lt3_k1_store
@@ -3494,28 +3395,17 @@ q4_hvx_fitq_t3_tile32_k1_v81:
 .Lt3_k1_loop:
 {
     r14 = add(r0, #2944)       /* &words[23] for circular tail-bite (23*128) */
-    r3 = add(r3, #-1)
-    p1 = cmp.gtu(r3, #1)
+    r4  = memw(r1+#0)
+    r5  = memw(r1+#4)
 }
 {
-    v5 = vmem(r14+#0)          /* words[23] */
-    if (p1) r15 = add(r0, #3072)
-    if (!p1) r15 = r0
+    v5  = vmem(r14+#0)         /* words[23] */
+    r6  = memw(r1+#8)
 }
 {
-    v6 = vmem(r0++#1)          /* words[0] */
-}
-{
-    l2fetch(r15, r13:12)
-}
-{
-    r4 = memw(r1+#0)
-    r5 = memw(r1+#4)
-}
-{
-    r6 = memw(r1+#8)
-    r7 = memw(r1+#12)
-    r1 = add(r1, #16)
+    v6  = vmem(r0++#1)         /* words[0] */
+    r7  = memw(r1+#12)
+    r1  = add(r1, #16)
 }
     /* 8 Even/Odd pairs (rows 0..15): pair m swaps (v5,v6) <-> (v6,v5) */
     FITQ_SYA_K1_ROW v16, v5, v6, 2, 12, 20, 24,  8,  4, 28, 16, 16, 0, 0
@@ -3639,40 +3529,25 @@ q4_hvx_fitq_t3_tile32_k2_v81:
 {
     v4 = vsplat(r8)
     r11 = #4
-    r13 = #3072
-}
-{
-    r12 = ##0x0C000001
     loop0(.Lt3_k2_loop, r1)
 }
     .falign
 .Lt3_k2_loop:
 {
     r14 = add(r0, #2944)
-    r1 = add(r1, #-1)
-    p1 = cmp.gtu(r1, #1)
-}
-{
-    v5 = vmem(r14+#0)
-    if (p1) r15 = add(r0, #3072)
-    if (!p1) r15 = r0
-}
-{
-    v6 = vmem(r0++#1)
-    r2 = r18
-    r3 = r19
-}
-{
-    l2fetch(r15, r13:12)
-    r24 = r18
-    r25 = r19
-}
-{
+    r2  = r18
     r4  = memw(r16+#0)
     r5  = memw(r16+#4)
 }
 {
+    v5  = vmem(r14+#0)
+    r3  = r19
+    r24 = r18
     r6  = memw(r16+#8)
+}
+{
+    v6  = vmem(r0++#1)
+    r25 = r19
     r7  = memw(r16+#12)
     r16 = add(r16, #16)
 }
