@@ -136,7 +136,8 @@ extern "C" {
 
 /* v4.1 Card 2 Exact-Mean Post-RoPE Residual Constants */
 #define Q4_FA_RES_MOMENT_BYTES          8200u   /* 4 B count + 4 B pad + 2*512*8 B f64 sums */
-#define Q4_FA_RES_MAX_GROUP_PAGES       64u
+#define Q4_FA_RES_MAX_GROUP_PAGES       4096u   /* Pow2 up to 4096 pages (32 groups/layer @ 1M = 2.50 MiB!) */
+#define Q4_FA_RES_DEFAULT_DRAM_CAP_B    (4ULL * 1024ULL * 1024ULL) /* <= 4 MiB total residual DRAM cap */
 
 /* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index Constants */
 #define Q4_FA_XNOR128_BLK_BYTES         16u     /* 128 bits = 16 B / block (d=128) */
@@ -423,7 +424,7 @@ typedef struct q4_fa_config_s {
 
     /* v4.1 Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta in [0,1]; default false) */
     bool               enable_residual_mean;    /* Default false */
-    uint32_t           residual_group_pages;    /* Pow2 pages/region in [1..64] (0 => 1) */
+    uint32_t           residual_group_pages;    /* Pow2 pages/region in [1..4096] (0 => auto <= 4 MiB cap) */
     float              residual_eta;            /* Residual weight eta in [0,1] (default 1.0f) */
 
     /* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index (default TQ4B for v4.0.0 parity) */
@@ -528,6 +529,7 @@ typedef struct q4_fa_stats_s {
     bool               persistent_archive;
     uint32_t           idx_ram_cap_blks_per_layer;
     uint64_t           idx_ram_bytes;
+    uint64_t           res_ram_bytes;          /* Truthful total Card-2 residual-moment DRAM bytes */
     uint64_t           idx_pages_spilled;
     uint64_t           idx_bytes_written;
     uint64_t           idx_bytes_read;
@@ -804,12 +806,26 @@ int q4_fa_validate_idx_page4k(const q4_fa_idx_spill_page_t *page,
                               uint32_t expected_cold_page_idx,
                               uint16_t expected_fmt);
 
+/* Select smallest pow2 residual_group_pages in [1..Q4_FA_RES_MAX_GROUP_PAGES] keeping
+ * total Card-2 residual-moment DRAM <= max_res_bytes (0 => Q4_FA_RES_DEFAULT_DRAM_CAP_B = 4 MiB). */
+uint32_t q4_fa_recommended_residual_group_pages(uint32_t n_qsa_layers,
+                                                uint32_t max_ctx_toks,
+                                                uint64_t max_res_bytes);
+
 /* Score 4-head indexer query q_ix[4, 128] against n_r4_blocks exact IEEE-754 FP16
  * block keys bk_f16[n_r4_blocks, 128] (HKV v0.2.0: 0 rank drift across 262K blocks @ 1M!). */
 int q4_fa_score_fp16_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
                             const uint16_t *bk_f16_nx128,
                             uint32_t n_r4_blocks,
                             float *out_r4_scores);
+
+/* Score 4-head indexer query q_ix[4, 128] against exact IEEE-754 FP16 block keys on the
+ * exact XNOR1B angular expectation scale E[XNOR1B] = sum_h max(0, (2/pi)*arcsin(cos)) in [0, 4],
+ * preserving 0 rank drift among cold blocks AND 0 scale bias vs hot XNOR1B blocks (>128K!). */
+int q4_fa_score_fp16_idx_4h_xnor_scale(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                                       const uint16_t *bk_f16_nx128,
+                                       uint32_t n_r4_blocks,
+                                       float *out_r4_scores);
 
 /* HKV v0.2.0 O(1) transient-scratch prefill scoring chunker (q_chunk = 128):
  * Scores n_queries (S > 64..4096+) in chunks <= q_chunk across hot RAM + optional exact-FP16

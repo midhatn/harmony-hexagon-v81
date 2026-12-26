@@ -11783,7 +11783,8 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
     fac.pd_lru_capacity_pages  = Q4_FA_PD_LRU_CAP_DEFAULT;   /* C = 384 */
     fac.pd_lru_kappa           = Q4_FA_PD_LRU_KAPPA_DEFAULT; /* kappa = 16 */
     fac.enable_residual_mean   = eng->cfg.flashkv_residual_mean;
-    fac.residual_group_pages   = 1u;
+    fac.residual_group_pages   = q4_fa_recommended_residual_group_pages(
+        n_qsa, max_ctx, Q4_FA_RES_DEFAULT_DRAM_CAP_B);
     fac.residual_eta           = 1.0f;
     fac.idx_mode               = eng->cfg.flashkv_xnor_1b ? Q4_FA_IDX_MODE_XNOR1B : Q4_FA_IDX_MODE_TQ4B;
     fac.hkv_select_m1p4        = eng->cfg.flashkv_hkv_select_m1p4;
@@ -15061,16 +15062,14 @@ int q4_engine_resume_cold_session_v41(q4_engine_t *eng,
         return -1;
     }
 
-    const uint8_t *fa_blob = snap.aux_data + sizeof(env) + (size_t)env.orig_aux_bytes;
-    if (q4_fa_attach_archive_manifest(fa, fa_blob, (size_t)env.fa_manifest_bytes) != Q4_FA_OK) {
-        free(toks);
-        q4_prefix_state_free(&snap);
-        return -1;
-    }
-
-    /* Unwrap original aux_data before restoring 30 GDN linear SSM states! */
+    /* [P2-2] Pre-allocate unwrapped orig_aux BEFORE mutating live fa on attach! */
     uint8_t *unwrapped = NULL;
     if (env.orig_aux_bytes > 0ULL) {
+        if (env.orig_aux_bytes > (uint64_t)SIZE_MAX) {
+            free(toks);
+            q4_prefix_state_free(&snap);
+            return -1;
+        }
         unwrapped = (uint8_t *)malloc((size_t)env.orig_aux_bytes);
         if (!unwrapped) {
             free(toks);
@@ -15079,6 +15078,16 @@ int q4_engine_resume_cold_session_v41(q4_engine_t *eng,
         }
         memcpy(unwrapped, snap.aux_data + sizeof(env), (size_t)env.orig_aux_bytes);
     }
+
+    const uint8_t *fa_blob = snap.aux_data + sizeof(env) + (size_t)env.orig_aux_bytes;
+    if (q4_fa_attach_archive_manifest(fa, fa_blob, (size_t)env.fa_manifest_bytes) != Q4_FA_OK) {
+        free(unwrapped);
+        free(toks);
+        q4_prefix_state_free(&snap);
+        return -1;
+    }
+
+    /* Swap in pre-allocated unwrapped aux_data before restoring 30 GDN linear SSM states! */
     free(snap.aux_data);
     snap.aux_data  = unwrapped;
     snap.aux_bytes = env.orig_aux_bytes;
@@ -15162,7 +15171,7 @@ void q4_engine_get_v41_kv_telemetry(const q4_engine_t *eng,
         out->d0_sync_cold_misses       = st.d0_sync_cold_misses;
         out->pages_spilled             = st.pages_spilled;
         out->o_direct_active           = st.o_direct_active;
-        out->index_dram_mb             = (double)st.idx_ram_bytes / (1024.0 * 1024.0);
+        out->index_dram_mb             = (double)(st.idx_ram_bytes + st.res_ram_bytes) / (1024.0 * 1024.0);
         out->hkv_select_m1p4           = st.hkv_select_m1p4_enabled;
         out->hkv_refresh_interval      = st.hkv_refresh_interval;
         out->hkv_drift_cos_tau         = isfinite((double)st.hkv_drift_cos_tau)

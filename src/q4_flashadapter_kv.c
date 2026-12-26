@@ -89,6 +89,12 @@ static inline bool fa_mul_size(size_t a, size_t b, size_t *out) {
     return true;
 }
 
+static inline bool fa_add_size(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
 static inline uint64_t fa_make_key(uint32_t layer_slot, uint32_t page_id) {
     return (((uint64_t)layer_slot) << 32u) | (uint64_t)page_id;
 }
@@ -2094,6 +2100,25 @@ int q4_fa_select_topk_pages_from_r4_hkv(const float *r4_scores,
     return Q4_FA_OK;
 }
 
+uint32_t q4_fa_recommended_residual_group_pages(uint32_t n_qsa_layers,
+                                                uint32_t max_ctx_toks,
+                                                uint64_t max_res_bytes) {
+    if (n_qsa_layers == 0u) n_qsa_layers = 1u;
+    if (max_ctx_toks < Q4_FA_TOKENS_PER_PAGE) max_ctx_toks = Q4_FA_TOKENS_PER_PAGE;
+    if (max_res_bytes == 0ULL) max_res_bytes = Q4_FA_RES_DEFAULT_DRAM_CAP_B;
+    const uint32_t pages_cap = ((max_ctx_toks - 1u) / Q4_FA_TOKENS_PER_PAGE) + 1u;
+    const uint64_t per_layer_per_grp = (uint64_t)n_qsa_layers * (uint64_t)sizeof(q4_fa_res_moment_t);
+    uint64_t max_grps = (per_layer_per_grp > 0ULL) ? (max_res_bytes / per_layer_per_grp) : 1ULL;
+    if (max_grps == 0ULL) max_grps = 1ULL;
+    uint32_t grp = 1u;
+    while (grp < Q4_FA_RES_MAX_GROUP_PAGES) {
+        const uint64_t n_grps = ((uint64_t)pages_cap + (uint64_t)grp - 1ULL) / (uint64_t)grp;
+        if (n_grps <= max_grps) break;
+        grp <<= 1u;
+    }
+    return grp;
+}
+
 int q4_fa_score_fp16_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
                             const uint16_t *bk_f16_nx128,
                             uint32_t n_r4_blocks,
@@ -2116,6 +2141,58 @@ int q4_fa_score_fp16_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
                 dot += qh[d] * k_f32[d];
             }
             if (dot > 0.0f) total += dot;
+        }
+        out_r4_scores[b] = total;
+    }
+    return Q4_FA_OK;
+}
+
+int q4_fa_score_fp16_idx_4h_xnor_scale(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                                       const uint16_t *bk_f16_nx128,
+                                       uint32_t n_r4_blocks,
+                                       float *out_r4_scores) {
+    if (!q_ix_512 || (n_r4_blocks > 0u && (!bk_f16_nx128 || !out_r4_scores))) {
+        return Q4_FA_ERR_INVALID_ARG;
+    }
+    if (fa_buf_has_nonfinite(q_ix_512, Q4_FA_IDX_Q_FLOATS)) return Q4_FA_ERR_NONFINITE;
+    static const float TWO_OVER_PI = 0.63661977236758134308f;
+    float q_inv_norm[Q4_FA_IDX_HEADS];
+    for (uint32_t h = 0u; h < Q4_FA_IDX_HEADS; ++h) {
+        const float *qh = q_ix_512 + (size_t)h * (size_t)Q4_FA_IDX_DIM;
+        double qn2 = 0.0;
+        for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) {
+            qn2 += (double)qh[d] * (double)qh[d];
+        }
+        q_inv_norm[h] = (qn2 > 1e-24) ? (float)(1.0 / sqrt(qn2)) : 0.0f;
+    }
+    for (uint32_t b = 0u; b < n_r4_blocks; ++b) {
+        const uint16_t *bk = bk_f16_nx128 + (size_t)b * (size_t)Q4_FA_IDX_DIM;
+        float k_f32[Q4_FA_IDX_DIM];
+        double kn2 = 0.0;
+        for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) {
+            float kv = q4_tq_f16_to_f32(bk[d]);
+            k_f32[d] = kv;
+            kn2 += (double)kv * (double)kv;
+        }
+        if (kn2 <= 1e-24) {
+            out_r4_scores[b] = 0.0f;
+            continue;
+        }
+        const float k_inv = (float)(1.0 / sqrt(kn2));
+        float total = 0.0f;
+        for (uint32_t h = 0u; h < Q4_FA_IDX_HEADS; ++h) {
+            if (q_inv_norm[h] == 0.0f) continue;
+            const float *qh = q_ix_512 + (size_t)h * (size_t)Q4_FA_IDX_DIM;
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) {
+                dot += (double)qh[d] * (double)k_f32[d];
+            }
+            if (dot <= 0.0) continue;
+            float c = (float)(dot * (double)q_inv_norm[h] * (double)k_inv);
+            if (c > 1.0f) c = 1.0f;
+            else if (c < -1.0f) c = -1.0f;
+            float ang = TWO_OVER_PI * asinf(c);
+            if (ang > 0.0f) total += ang;
         }
         out_r4_scores[b] = total;
     }
@@ -2267,6 +2344,7 @@ struct q4_flashadapter_kv {
     char               spill_path[512];
     bool               owns_spill_file;
     bool               unlinked_on_open;
+    bool               archive_exported;
     int                spill_fd;
     bool               spill_o_direct;
     bool               io_uring_probed;
@@ -2275,6 +2353,8 @@ struct q4_flashadapter_kv {
     uint64_t           next_disk_off;
     uint64_t           next_write_seq;
     uint64_t           next_ticket_id;
+    uint64_t           spill_file_gen;
+    uint64_t           idx_spill_file_gen;
 
     /* Reusable 4 KiB-aligned bounce buffer for sync pwrite / sync cold-miss pread */
     q4_fa_ufs_page_t       *sync_io_buf;
@@ -2506,7 +2586,9 @@ static int fa_ensure_spill_file_locked(q4_flashadapter_kv_t *fa) {
         const char *tmp_dir = getenv("TMPDIR");
         if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
         snprintf(fa->spill_path, sizeof(fa->spill_path),
-                 "%s/q4_fa_kv_spill_%d_%p.bin", tmp_dir, (int)getpid(), (void *)fa);
+                 "%s/q4_fa_kv_spill_%d_%p_%llu.bin",
+                 tmp_dir, (int)getpid(), (void *)fa,
+                 (unsigned long long)fa->spill_file_gen);
         fa->owns_spill_file = true;
     }
     (void)unlink(fa->spill_path);
@@ -2628,7 +2710,9 @@ static int fa_ensure_idx_spill_file_locked(q4_flashadapter_kv_t *fa) {
         const char *tmp_dir = getenv("TMPDIR");
         if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
         snprintf(fa->idx_spill_path, sizeof(fa->idx_spill_path),
-                 "%s/q4_fa_idx_spill_%d_%p.bin", tmp_dir, (int)getpid(), (void *)fa);
+                 "%s/q4_fa_idx_spill_%d_%p_%llu.bin",
+                 tmp_dir, (int)getpid(), (void *)fa,
+                 (unsigned long long)fa->idx_spill_file_gen);
         fa->owns_idx_spill_file = true;
     }
     (void)unlink(fa->idx_spill_path);
@@ -2818,6 +2902,7 @@ static int fa_idx_store_cold_fp16_locked(q4_flashadapter_kv_t *fa,
 
 static int fa_idx_score_payload_chunk(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
                                       uint16_t fmt,
+                                      bool xnor_scale,
                                       const uint8_t *payload,
                                       uint32_t n_blks,
                                       float *out_scores) {
@@ -2826,7 +2911,9 @@ static int fa_idx_score_payload_chunk(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
         if (n_blks > Q4_FA_IDX_SPILL_FP16_PER_PAGE) return Q4_FA_ERR_INVALID_ARG;
         uint16_t tmp[Q4_FA_IDX_SPILL_FP16_PER_PAGE * Q4_FA_IDX_DIM];
         memcpy(tmp, payload, (size_t)n_blks * (size_t)Q4_FA_IDX_SPILL_FP16_BYTES);
-        return q4_fa_score_fp16_idx_4h(q_ix_512, tmp, n_blks, out_scores);
+        return xnor_scale
+             ? q4_fa_score_fp16_idx_4h_xnor_scale(q_ix_512, tmp, n_blks, out_scores)
+             : q4_fa_score_fp16_idx_4h(q_ix_512, tmp, n_blks, out_scores);
     }
     if (fmt == (uint16_t)Q4_FA_IDX_MODE_XNOR1B) {
         if (n_blks > Q4_FA_IDX_SPILL_XNOR_PER_PAGE) return Q4_FA_ERR_INVALID_ARG;
@@ -2871,6 +2958,7 @@ static int fa_score_layer_idx_locked(q4_flashadapter_kv_t *fa,
     const uint32_t bpp       = Q4_FA_IDX_SPILL_FP16_PER_PAGE;
     const uint32_t n_cold    = n_r4 - ls->idx_ram_cap;
     const uint32_t n_cold_pg = (n_cold + bpp - 1u) / bpp;
+    const bool     use_xnor_scale = (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B);
 
     for (uint32_t cpg = 0u; cpg < n_cold_pg; ++cpg) {
         const uint32_t base_blk = ls->idx_ram_cap + cpg * bpp;
@@ -2881,6 +2969,7 @@ static int fa_score_layer_idx_locked(q4_flashadapter_kv_t *fa,
             const uint32_t avail = (want < (uint32_t)ls->idx_spill_open_n)
                                  ? want : (uint32_t)ls->idx_spill_open_n;
             int crc = fa_idx_score_payload_chunk(q_ix_512, Q4_FA_IDX_SPILL_FMT_FP16,
+                                                 use_xnor_scale,
                                                  ls->idx_spill_open_pg->payload,
                                                  avail, out_r4_scores + base_blk);
             if (crc != Q4_FA_OK) return crc;
@@ -2905,6 +2994,7 @@ static int fa_score_layer_idx_locked(q4_flashadapter_kv_t *fa,
             const uint32_t avail = (want < (uint32_t)fa->idx_sync_io_buf->hdr.n_blocks)
                                  ? want : (uint32_t)fa->idx_sync_io_buf->hdr.n_blocks;
             int crc = fa_idx_score_payload_chunk(q_ix_512, Q4_FA_IDX_SPILL_FMT_FP16,
+                                                 use_xnor_scale,
                                                  fa->idx_sync_io_buf->payload,
                                                  avail, out_r4_scores + base_blk);
             if (crc != Q4_FA_OK) return crc;
@@ -3217,7 +3307,12 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     const uint32_t pages_cap   = (cfg->max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) / Q4_FA_TOKENS_PER_PAGE;
     const uint32_t idx_cap     = (cfg->max_ctx_toks + Q4_FA_IDX_R_BLOCK - 1u) / Q4_FA_IDX_R_BLOCK;
     const uint32_t sidecar_cap = cfg->sink_tokens + cfg->recent_tokens;
-    const uint32_t res_grp_pgs = (cfg->residual_group_pages > 0u) ? cfg->residual_group_pages : 1u;
+    const uint32_t res_grp_pgs = (cfg->residual_group_pages > 0u)
+                               ? cfg->residual_group_pages
+                               : q4_fa_recommended_residual_group_pages(cfg->n_qsa_layers,
+                                                                        cfg->max_ctx_toks,
+                                                                        Q4_FA_RES_DEFAULT_DRAM_CAP_B);
+    fa->cfg.residual_group_pages = res_grp_pgs;
 
     uint32_t idx_ram_cap = idx_cap;
     if (cfg->enable_idx_spill) {
@@ -3237,6 +3332,7 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     const uint32_t idx_bpp       = fa_idx_blks_per_spill_page(cfg->idx_mode);
     const uint32_t idx_cold_pgs  = (idx_cold_blks > 0u) ? ((idx_cold_blks + idx_bpp - 1u) / idx_bpp) : 0u;
     uint64_t total_idx_ram_bytes = 0ULL;
+    uint64_t total_res_ram_bytes = 0ULL;
 
     if (cfg->enable_residual_mean) {
         fa->res_scratch_a = (q4_fa_res_moment_t *)calloc(1u, sizeof(q4_fa_res_moment_t));
@@ -3342,6 +3438,7 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
             }
             ls->res_group_pages = res_grp_pgs;
             ls->res_n_groups    = n_groups;
+            total_res_ram_bytes += (uint64_t)rm_bytes + (uint64_t)(bm_bytes ? bm_bytes : 1u);
         }
 
         for (uint32_t p = 0u; p < pages_cap; ++p) ls->page_disk_off[p] = UINT64_MAX;
@@ -3367,6 +3464,9 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
 
     fa->stats.idx_ram_bytes = total_idx_ram_bytes +
         (fa->idx_sync_io_buf ? (uint64_t)sizeof(q4_fa_idx_spill_page_t) : 0ULL);
+    fa->stats.res_ram_bytes = total_res_ram_bytes +
+        (fa->res_scratch_a ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL) +
+        (fa->res_scratch_b ? (uint64_t)sizeof(q4_fa_res_moment_t) : 0ULL);
 
     /* Probe backend honestly (Rule 0: never claim io_uring if kernel/seccomp rejects it). */
     fa->io_uring_probed = true;
@@ -3422,11 +3522,13 @@ void q4_fa_destroy(q4_flashadapter_kv_t *fa) {
     free(fa->ht_keys);
     free(fa->ht_slots);
     if (fa->spill_fd >= 0) close(fa->spill_fd);
-    if (!fa->cfg.persistent_archive && fa->owns_spill_file && !fa->unlinked_on_open && fa->spill_path[0]) {
+    if ((!fa->cfg.persistent_archive || !fa->archive_exported) &&
+        fa->owns_spill_file && !fa->unlinked_on_open && fa->spill_path[0]) {
         (void)unlink(fa->spill_path);
     }
     if (fa->idx_spill_fd >= 0) close(fa->idx_spill_fd);
-    if (!fa->cfg.persistent_archive && fa->owns_idx_spill_file && !fa->idx_unlinked_on_open && fa->idx_spill_path[0]) {
+    if ((!fa->cfg.persistent_archive || !fa->archive_exported) &&
+        fa->owns_idx_spill_file && !fa->idx_unlinked_on_open && fa->idx_spill_path[0]) {
         (void)unlink(fa->idx_spill_path);
     }
     if (fa->sync_init) {
@@ -3462,6 +3564,36 @@ void q4_fa_reset(q4_flashadapter_kv_t *fa) {
     fa->used_pages        = 0u;
     fa->prob_count        = 0u;
     fa->prot_count        = 0u;
+    /* [P1-3] Never clobber attached/persisted cold-session UFS archive files on reset ("New Chat"):
+     * detach cleanly (without unlinking!) and bump spill_file_gen so the next session opens a
+     * fresh backing file instead of overwriting persisted archive bytes from offset 0! */
+    if (fa->spill_fd >= 0 && (fa->cfg.persistent_archive || !fa->owns_spill_file)) {
+        close(fa->spill_fd);
+        fa->spill_fd         = -1;
+        fa->spill_o_direct   = false;
+        if (fa->owns_spill_file && !fa->archive_exported && !fa->unlinked_on_open && fa->spill_path[0]) {
+            (void)unlink(fa->spill_path);
+        }
+        fa->spill_path[0]    = '\0';
+        fa->cfg.spill_path   = NULL;
+        fa->owns_spill_file  = false;
+        fa->unlinked_on_open = false;
+        fa->spill_file_gen++;
+    }
+    if (fa->idx_spill_fd >= 0 && (fa->cfg.persistent_archive || !fa->owns_idx_spill_file)) {
+        close(fa->idx_spill_fd);
+        fa->idx_spill_fd         = -1;
+        fa->idx_spill_o_direct   = false;
+        if (fa->owns_idx_spill_file && !fa->archive_exported && !fa->idx_unlinked_on_open && fa->idx_spill_path[0]) {
+            (void)unlink(fa->idx_spill_path);
+        }
+        fa->idx_spill_path[0]    = '\0';
+        fa->cfg.idx_spill_path   = NULL;
+        fa->owns_idx_spill_file  = false;
+        fa->idx_unlinked_on_open = false;
+        fa->idx_spill_file_gen++;
+    }
+    fa->archive_exported  = false;
     fa->next_disk_off     = 0ULL;
     fa->idx_next_disk_off = 0ULL;
 
@@ -3874,9 +4006,12 @@ int q4_fa_ingest_token(q4_flashadapter_kv_t *fa,
         return rc;
     }
 
-    /* 3. Stage token into open 8-token page buffer; flush previous open page if page_id changed */
+    /* 3. Stage token into open 8-token page buffer; flush previous open page if page_id changed.
+     * Keep already-spilled sessions (e.g. promoted/resumed sub-4K cold archives) on UFS spill! */
     const uint32_t new_seq_len = (pos + 1u > ls->seq_len) ? (pos + 1u) : ls->seq_len;
-    const bool spill_mode = fa->cfg.enable_spill && (new_seq_len >= fa->cfg.min_spill_ctx_toks);
+    const bool already_spilled = (fa->spill_fd >= 0 && fa->next_disk_off > 0ULL && ls->inram_pages == NULL);
+    const bool spill_mode = fa->cfg.enable_spill &&
+                            (new_seq_len >= fa->cfg.min_spill_ctx_toks || already_spilled);
 
     if (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_page_id != page_id && ls->open_valid_toks > 0u) {
         const uint32_t prev_pid = ls->open_page_id;
@@ -4053,7 +4188,8 @@ int q4_fa_prefetch_page_ids(q4_flashadapter_kv_t *fa,
 
     pthread_mutex_lock(&fa->mu);
     fa_layer_state_t *ls = &fa->layers[qsa_slot];
-    if (!fa->cfg.enable_spill || ls->seq_len < fa->cfg.min_spill_ctx_toks) {
+    const bool has_spilled = (fa->spill_fd >= 0 && fa->next_disk_off > 0ULL && ls->inram_pages == NULL);
+    if (!fa->cfg.enable_spill || (ls->seq_len < fa->cfg.min_spill_ctx_toks && !has_spilled)) {
         pthread_mutex_unlock(&fa->mu);
         return Q4_FA_OK;
     }
@@ -4216,8 +4352,9 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
     out_ticket->n_kv_toks_at_submit = n_kv;
     out_ticket->ticket_id           = fa->next_ticket_id++;
 
-    /* Small context (< 4K) or spill disabled: bypass async UFS prefetch (0 overhead!) */
-    if (!fa->cfg.enable_spill || n_kv < fa->cfg.min_spill_ctx_toks) {
+    /* Small context (< 4K, not yet spilled/attached) or spill disabled: bypass async UFS prefetch */
+    const bool has_spilled = (fa->spill_fd >= 0 && fa->next_disk_off > 0ULL && ls->inram_pages == NULL);
+    if (!fa->cfg.enable_spill || (n_kv < fa->cfg.min_spill_ctx_toks && !has_spilled)) {
         out_ticket->spill_bypassed = true;
         out_ticket->active         = false;
         pthread_mutex_unlock(&fa->mu);
@@ -4521,7 +4658,9 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
         }
     }
 
-    const bool use_inram_fb = (!fa->cfg.enable_spill || n_kv < fa->cfg.min_spill_ctx_toks);
+    const bool has_spilled = (fa->spill_fd >= 0 && fa->next_disk_off > 0ULL && ls->inram_pages == NULL);
+    const bool use_inram_fb = (!fa->cfg.enable_spill ||
+                               (n_kv < fa->cfg.min_spill_ctx_toks && !has_spilled));
     const q4_fa_ufs_page_t *page_ptrs[Q4_FA_MAX_PREFETCH_PAGES];
     memset(page_ptrs, 0, sizeof(page_ptrs));
     uint32_t pinned_slots[Q4_FA_MAX_PREFETCH_PAGES];
@@ -5153,10 +5292,13 @@ int q4_fa_select_topk_pages_prefill_chunked(q4_flashadapter_kv_t *fa,
                         memcpy(tmp_bk,
                                pg_payload + (size_t)in_pg * (size_t)Q4_FA_IDX_SPILL_FP16_BYTES,
                                (size_t)avail * (size_t)Q4_FA_IDX_SPILL_FP16_BYTES);
+                        const bool use_xnor_scale = (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B);
                         for (uint32_t qi = 0u; rc == Q4_FA_OK && qi < qc; ++qi) {
                             const float *qv = q_ix_sx512 + (size_t)(q0 + qi) * (size_t)Q4_FA_IDX_Q_FLOATS;
                             float *dst_sc   = tile_sc + (size_t)qi * (size_t)Q4_FA_SCORE_BLK_TILE + (cur_blk - b0);
-                            rc = q4_fa_score_fp16_idx_4h(qv, tmp_bk, avail, dst_sc);
+                            rc = use_xnor_scale
+                               ? q4_fa_score_fp16_idx_4h_xnor_scale(qv, tmp_bk, avail, dst_sc)
+                               : q4_fa_score_fp16_idx_4h(qv, tmp_bk, avail, dst_sc);
                         }
                     }
                     cur_blk += take;
@@ -5265,12 +5407,27 @@ typedef struct fa_archive_layer_hdr_s {
 } fa_archive_layer_hdr_t;
 _Static_assert(sizeof(fa_archive_layer_hdr_t) == 28u, "fa_archive_layer_hdr_t must be 28 bytes");
 
+static bool fa_path_has_dotdot(const char *path) {
+    if (!path || !path[0]) return true;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/' && *p != '\\') p++;
+        const size_t len = (size_t)(p - seg);
+        if (len == 2u && seg[0] == '.' && seg[1] == '.') return true;
+    }
+    return false;
+}
+
 static int fa_open_existing_archive_fd(const char *path,
                                        bool want_o_direct,
                                        uint64_t min_bytes,
                                        int *out_fd,
                                        bool *out_o_direct) {
     if (!path || !path[0] || !out_fd || !out_o_direct) return Q4_FA_ERR_INVALID_ARG;
+    if (fa_path_has_dotdot(path)) return Q4_FA_ERR_TORN_PAGE;
     int fd = -1;
     bool od = false;
 #if O_DIRECT != 0
@@ -5341,8 +5498,12 @@ int q4_fa_export_archive_manifest(q4_flashadapter_kv_t *fa,
     const size_t hot_blk_sz = (fa->cfg.idx_mode == Q4_FA_IDX_MODE_XNOR1B)
                             ? sizeof(q4_fa_xnor128_blk_t) : sizeof(q4_tq_idx_tq4b_blk_t);
 
-    /* Compute exact manifest payload size (directory metadata ONLY — 0 KV page bytes copied!) */
-    size_t payload_sz = kv_plen + idx_plen;
+    /* Compute exact manifest payload size with overflow-checked arithmetic (0 KV page bytes copied!) */
+    size_t payload_sz = 0u;
+    if (!fa_add_size(kv_plen, idx_plen, &payload_sz)) {
+        pthread_mutex_unlock(&fa->mu);
+        return Q4_FA_ERR_OVERFLOW;
+    }
     for (uint32_t l = 0u; l < fa->cfg.n_qsa_layers; ++l) {
         const fa_layer_state_t *ls = &fa->layers[l];
         const uint32_t n_pg = (ls->seq_len > 0u)
@@ -5356,23 +5517,36 @@ int q4_fa_export_archive_manifest(q4_flashadapter_kv_t *fa,
         const uint32_t n_rg  = (fa->cfg.enable_residual_mean && ls->res_moments && n_pg > 0u && ls->res_group_pages > 0u)
                              ? (((n_pg - 1u) / ls->res_group_pages) + 1u) : 0u;
         const size_t bm_b    = (n_rg > 0u) ? (((size_t)n_pg + 7u) >> 3u) : 0u;
-        const size_t open_b  = (ls->open_page_id != Q4_FA_INVALID_U32 && ls->open_valid_toks > 0u)
-                             ? ((size_t)ls->open_valid_toks * 2u * (size_t)(Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM) * sizeof(float))
-                             : 0u;
+        size_t pg_b = 0u, cpg_b = 0u, hot_b = 0u, side_b = 0u, open_b = 0u, rg_b = 0u;
         const size_t tail_b  = (ls->idx_tail_cnt > 0u) ? (Q4_FA_IDX_DIM * sizeof(float)) : 0u;
-        const size_t side_b  = (ls->sidecar_cap > 0u)
-                             ? ((size_t)ls->sidecar_cap * (sizeof(uint32_t) + 2u * 512u * sizeof(uint16_t)))
-                             : 0u;
-
-        payload_sz += sizeof(fa_archive_layer_hdr_t)
-                    + (size_t)n_pg * sizeof(uint64_t)
-                    + (size_t)n_cpg * sizeof(uint64_t)
-                    + (size_t)n_hot * hot_blk_sz
-                    + side_b + open_b + tail_b
-                    + (size_t)n_rg * sizeof(q4_fa_res_moment_t) + bm_b;
+        const size_t side_stride = sizeof(uint32_t) + 2u * 512u * sizeof(uint16_t);
+        const size_t open_stride = 2u * (size_t)(Q4_FA_KV_HEADS * Q4_FA_HEAD_DIM) * sizeof(float);
+        const uint16_t open_toks = (ls->open_page_id != Q4_FA_INVALID_U32) ? ls->open_valid_toks : 0u;
+        if (!fa_mul_size((size_t)n_pg, sizeof(uint64_t), &pg_b) ||
+            !fa_mul_size((size_t)n_cpg, sizeof(uint64_t), &cpg_b) ||
+            !fa_mul_size((size_t)n_hot, hot_blk_sz, &hot_b) ||
+            !fa_mul_size((size_t)ls->sidecar_cap, side_stride, &side_b) ||
+            !fa_mul_size((size_t)open_toks, open_stride, &open_b) ||
+            !fa_mul_size((size_t)n_rg, sizeof(q4_fa_res_moment_t), &rg_b) ||
+            !fa_add_size(payload_sz, sizeof(fa_archive_layer_hdr_t), &payload_sz) ||
+            !fa_add_size(payload_sz, pg_b, &payload_sz) ||
+            !fa_add_size(payload_sz, cpg_b, &payload_sz) ||
+            !fa_add_size(payload_sz, hot_b, &payload_sz) ||
+            !fa_add_size(payload_sz, side_b, &payload_sz) ||
+            !fa_add_size(payload_sz, open_b, &payload_sz) ||
+            !fa_add_size(payload_sz, tail_b, &payload_sz) ||
+            !fa_add_size(payload_sz, rg_b, &payload_sz) ||
+            !fa_add_size(payload_sz, bm_b, &payload_sz)) {
+            pthread_mutex_unlock(&fa->mu);
+            return Q4_FA_ERR_OVERFLOW;
+        }
     }
 
-    const size_t total_sz = sizeof(fa_archive_hdr_t) + payload_sz;
+    size_t total_sz = 0u;
+    if (!fa_add_size(sizeof(fa_archive_hdr_t), payload_sz, &total_sz)) {
+        pthread_mutex_unlock(&fa->mu);
+        return Q4_FA_ERR_OVERFLOW;
+    }
     uint8_t *buf = (uint8_t *)malloc(total_sz);
     if (!buf) {
         pthread_mutex_unlock(&fa->mu);
@@ -5472,6 +5646,7 @@ int q4_fa_export_archive_manifest(q4_flashadapter_kv_t *fa,
     hdr.header_crc32       = q4_fa_crc32(&hdr, offsetof(fa_archive_hdr_t, header_crc32));
     memcpy(buf, &hdr, sizeof(hdr));
 
+    fa->archive_exported = true;
     pthread_mutex_unlock(&fa->mu);
     *out_blob  = buf;
     *out_bytes = total_sz;
@@ -5672,11 +5847,13 @@ int q4_fa_attach_archive_manifest(q4_flashadapter_kv_t *fa,
     pthread_mutex_lock(&fa->mu);
 
     if (fa->spill_fd >= 0) close(fa->spill_fd);
-    if (!fa->cfg.persistent_archive && fa->owns_spill_file && !fa->unlinked_on_open && fa->spill_path[0]) {
+    if ((!fa->cfg.persistent_archive || !fa->archive_exported) &&
+        fa->owns_spill_file && !fa->unlinked_on_open && fa->spill_path[0]) {
         (void)unlink(fa->spill_path);
     }
     if (fa->idx_spill_fd >= 0) close(fa->idx_spill_fd);
-    if (!fa->cfg.persistent_archive && fa->owns_idx_spill_file && !fa->idx_unlinked_on_open && fa->idx_spill_path[0]) {
+    if ((!fa->cfg.persistent_archive || !fa->archive_exported) &&
+        fa->owns_idx_spill_file && !fa->idx_unlinked_on_open && fa->idx_spill_path[0]) {
         (void)unlink(fa->idx_spill_path);
     }
 
@@ -5686,6 +5863,7 @@ int q4_fa_attach_archive_manifest(q4_flashadapter_kv_t *fa,
     fa->idx_spill_o_direct     = new_idx_od;
     fa->cfg.persistent_archive = true;
     fa->cfg.unlink_on_open     = false;
+    fa->archive_exported       = true;
     fa->owns_spill_file        = false;
     fa->owns_idx_spill_file    = false;
     fa->unlinked_on_open       = false;

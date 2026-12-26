@@ -173,7 +173,7 @@ static int t_write_synth_q4rm(const char *path,
  * Test 1: +0 B Lazy Standby, Auto-Activation Past Hot Window & Fail-Closed Env
  * ========================================================================= */
 static void test_lazy_standby_zero_overhead(void) {
-    printf("[1/9] +0 B lazy standby, auto-activation past hot window & fail-closed guards...\n");
+    printf("[1/10] +0 B lazy standby, auto-activation past hot window & fail-closed guards...\n");
 
     q4_engine_config_t cfg;
     q4_engine_config_default(&cfg);
@@ -269,7 +269,7 @@ static void test_lazy_standby_zero_overhead(void) {
  * Test 2: Task V41-5 HKV Budget-Neutral [-1..+4] Span Selection (SELECT_M1P4)
  * ========================================================================= */
 static void test_hkv_select_m1p4_budget_neutral(void) {
-    printf("[2/9] Task V41-5 HKV SELECT_M1P4 budget-neutral span selection (0 read amp)...\n");
+    printf("[2/10] Task V41-5 HKV SELECT_M1P4 budget-neutral span selection (0 read amp)...\n");
 
     const uint32_t seeds[6] = { 10u, 30u, 50u, 70u, 90u, 110u };
     uint32_t out_p[12];
@@ -324,7 +324,7 @@ static void test_hkv_select_m1p4_budget_neutral(void) {
  * Test 3: Task V41-5 HKV Guarded Working-Set Reuse (R=8 + cos < 0.55)
  * ========================================================================= */
 static void test_hkv_guarded_working_set_reuse_and_drift(void) {
-    printf("[3/9] Task V41-5 HKV guarded working-set reuse (R=8 + cos<0.55 drift guard)...\n");
+    printf("[3/10] Task V41-5 HKV guarded working-set reuse (R=8 + cos<0.55 drift guard)...\n");
 
     uint32_t out_r = 0u;
     float out_t = 0.0f;
@@ -482,7 +482,7 @@ static void test_hkv_guarded_working_set_reuse_and_drift(void) {
  * Test 4: Optional O_DIRECT Cold QSAIndexer Exact-FP16 Spill & Fault Injection
  * ========================================================================= */
 static void test_cold_indexer_odirect_spill_and_fault_injection(void) {
-    printf("[4/9] Optional O_DIRECT cold QSAIndexer exact-FP16 spill (0 rank drift + CRC32 fault)...\n");
+    printf("[4/10] Optional O_DIRECT cold QSAIndexer exact-FP16 spill (0 rank drift + CRC32 fault)...\n");
 
     const q4_fa_idx_mode_t modes[2] = { Q4_FA_IDX_MODE_TQ4B, Q4_FA_IDX_MODE_XNOR1B };
     for (int mi = 0; mi < 2; ++mi) {
@@ -596,7 +596,7 @@ static void test_cold_indexer_odirect_spill_and_fault_injection(void) {
  * Test 5: Live q4_engine_t E2E Bridge (FlashAdapter-KV + SIVF + kv_spill hooks)
  * ========================================================================= */
 static void test_live_engine_e2e_flashkv_sivf_and_kvspill_hooks(void) {
-    printf("[5/9] Live q4_engine_t E2E bridge (FlashAdapter-KV + PD-LRU + Residual + XNOR + SIVF)...\n");
+    printf("[5/10] Live q4_engine_t E2E bridge (FlashAdapter-KV + PD-LRU + Residual + XNOR + SIVF)...\n");
 
     /* Verify SphericalIVFIndex 128K DRAM budget <= 22 MiB hard cap */
     q4_sivf_config_t splan_cfg;
@@ -714,7 +714,7 @@ static void test_live_engine_e2e_flashkv_sivf_and_kvspill_hooks(void) {
  * Test 6: Android PR #173 Exact FlashAdapterKvTelemetry JSON & Line Format
  * ========================================================================= */
 static void test_android_pr173_diagnostics_json_and_line(void) {
-    printf("[6/9] Android PR #173 exact FlashAdapterKvTelemetry JSON & diagnostics line...\n");
+    printf("[6/10] Android PR #173 exact FlashAdapterKvTelemetry JSON & diagnostics line...\n");
 
     q4_engine_config_t cfg;
     q4_engine_config_default(&cfg);
@@ -794,7 +794,7 @@ static void test_android_pr173_diagnostics_json_and_line(void) {
  * Test 7: LivingCache Strict Identity (2.58 bpw <-> 2.02 bpw Isolation)
  * ========================================================================= */
 static void test_livingcache_live_engine_258bpw_vs_202bpw_isolation(void) {
-    printf("[7/9] LivingCache strict q4_cache_identity_t (2.58 bpw <-> 2.02 bpw fail-closed)...\n");
+    printf("[7/10] LivingCache strict q4_cache_identity_t (2.58 bpw <-> 2.02 bpw fail-closed)...\n");
 
     char root_dir[256];
     CHECK(t_make_temp_dir(root_dir, "lc") == 0, "create temp root dir");
@@ -1009,7 +1009,7 @@ static void *tsan_bridge_worker(void *arg) {
 }
 
 static void test_tsan_concurrent_live_bridge_stress(void) {
-    printf("[8/9] 4-thread concurrent TSan stress on live bridge + SIVF + telemetry...\n");
+    printf("[8/10] 4-thread concurrent TSan stress on live bridge + SIVF + telemetry...\n");
 
     q4_engine_config_t cfg;
     q4_engine_config_default(&cfg);
@@ -1070,7 +1070,7 @@ static void test_tsan_concurrent_live_bridge_stress(void) {
  * Test 9: HKV v0.2.0 q_chunk=128 O(1) Prefill Scoring & Instant Cold Resume
  * ========================================================================= */
 static void test_hkv_v02_qchunk128_prefill_and_instant_cold_resume(void) {
-    printf("[9/9] HKV v0.2.0 q_chunk=128 O(1) prefill scoring & LivingCache instant cold resume...\n");
+    printf("[9/10] HKV v0.2.0 q_chunk=128 O(1) prefill scoring & LivingCache instant cold resume...\n");
 
     char root_dir[256];
     CHECK(t_make_temp_dir(root_dir, "v02") == 0, "create temp dir for HKV v0.2.0 test");
@@ -1261,6 +1261,485 @@ static void test_hkv_v02_qchunk128_prefill_and_instant_cold_resume(void) {
     t_rm_dir_recursive(root_dir);
 }
 
+/* =========================================================================
+ * Helper: read Linux /proc/self/status VmSize / VmRSS in KiB (0 if unavailable)
+ * ========================================================================= */
+static uint64_t t_read_proc_status_kb(const char *key) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0ULL;
+    char line[256];
+    const size_t klen = strlen(key);
+    uint64_t val = 0ULL;
+    while (fgets(line, (int)sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            char *p = line + klen + 1u;
+            while (*p == ' ' || *p == '\t') p++;
+            val = strtoull(p, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+/* =========================================================================
+ * Test 10: Round-2 Audit Regressions ([P0-1] 128K/256K DRAM Cap, [P1-2]
+ *          Hot XNOR1B vs Cold Exact-FP16 Scale Parity, [P1-3] Reset Non-Clobber,
+ *          [P1-4] Sub-4K Cold Save/Resume, [P2-1] .. Traversal Reject)
+ * ========================================================================= */
+static void test_round2_audit_regressions_p0_p1(void) {
+    printf("[10/10] Round-2 audit regressions (128K/256K DRAM cap, XNOR/FP16 parity, reset non-clobber, sub-4K resume)...\n");
+
+    char root_dir[256];
+    if (t_make_temp_dir(root_dir, "r2") != 0) {
+        CHECK(false, "mkdtemp for test 10");
+        return;
+    }
+
+    /* ---- 10A [P0-1]: 128K & 256K default activation DRAM & manifest cap (<= 28 MiB!) ---- */
+    CHECK(q4_fa_recommended_residual_group_pages(10u, 131072u, 0ULL) == 512u,
+          "[P0-1] 128K recommended residual_group_pages == 512 (32 grps/layer = 2.50 MiB!)");
+    CHECK(q4_fa_recommended_residual_group_pages(10u, 262144u, 0ULL) == 1024u,
+          "[P0-1] 256K recommended residual_group_pages == 1024 (32 grps/layer = 2.50 MiB!)");
+    CHECK(q4_fa_recommended_residual_group_pages(10u, 1048576u, 0ULL) == 4096u,
+          "[P0-1] 1M recommended residual_group_pages == 4096 (32 grps/layer = 2.50 MiB!)");
+
+    const uint32_t ctx_list[2] = { 131072u, 262144u };
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        const uint32_t ctx = ctx_list[ci];
+        q4_engine_config_t cfg;
+        q4_engine_config_default(&cfg);
+        cfg.cpu_ref_mode               = true;
+        cfg.max_context                = ctx;
+        cfg.flashkv_enable             = true;
+        cfg.flashkv_enable_explicit    = true;
+        cfg.flashkv_persistent_archive = true;
+        char sp_kv[384], sp_ix[384];
+        snprintf(sp_kv, sizeof(sp_kv), "%s/p01_%u_kv.bin", root_dir, ctx);
+        snprintf(sp_ix, sizeof(sp_ix), "%s/p01_%u_ix.bin", root_dir, ctx);
+        cfg.flashkv_spill_path         = sp_kv;
+        cfg.flashkv_idx_spill_path     = sp_ix;
+
+        const uint64_t vm_before = t_read_proc_status_kb("VmSize");
+        q4_engine_t *eng = q4_engine_open(&cfg);
+        CHECK(eng != NULL, "[P0-1] open default 128K/256K FlashAdapter-KV engine");
+        if (eng) {
+            const uint64_t vm_after = t_read_proc_status_kb("VmSize");
+            (void)vm_before;
+            (void)vm_after;
+            q4_flashadapter_kv_t *fa = q4_engine_flashkv(eng);
+            CHECK(fa != NULL, "[P0-1] engine activated flashkv cleanly");
+            if (fa) {
+                q4_fa_stats_t st;
+                q4_fa_get_stats(fa, &st);
+                q4_engine_v41_kv_telemetry_t tel;
+                q4_engine_get_v41_kv_telemetry(eng, &tel);
+                const double expect_mb = (double)(st.idx_ram_bytes + st.res_ram_bytes) / (1024.0 * 1024.0);
+                CHECK(st.res_ram_bytes > 0ULL && st.res_ram_bytes <= 4ULL * 1024ULL * 1024ULL,
+                      "[P0-1] residual-moment DRAM strictly bounded <= 4.0 MiB (not 1.25-2.50 GiB!)");
+                CHECK(fabs(tel.index_dram_mb - expect_mb) < 0.01 && tel.index_dram_mb < 16.0,
+                      "[P0-1] telemetry index_dram_mb truthfully accounts for idx+residual DRAM (<16 MiB)");
+
+                /* Touch 1,024 tokens across layer 0 and verify archive manifest stays tiny (< 8 MiB!) */
+                uint64_t rng = 0x503031ULL + (uint64_t)ctx;
+                float k[512], v[512], ki[128];
+                for (uint32_t d = 0u; d < 512u; ++d) { k[d] = t_rng_f32(&rng) * 0.1f; v[d] = t_rng_f32(&rng) * 0.1f; }
+                for (uint32_t d = 0u; d < 128u; ++d) ki[d] = t_rng_f32(&rng) * 0.1f;
+                for (uint32_t pos = 0u; pos < 1024u; ++pos) {
+                    (void)q4_fa_ingest_token(fa, 0u, pos, k, v, ki);
+                }
+                uint8_t *mblob = NULL;
+                size_t mbytes = 0u;
+                CHECK(q4_fa_export_archive_manifest(fa, &mblob, &mbytes) == Q4_FA_OK &&
+                      mblob != NULL && mbytes < 8ULL * 1024ULL * 1024ULL,
+                      "[P0-1] 128K/256K archive manifest strictly < 8 MiB (not 164-1281 MiB!)");
+                free(mblob);
+            }
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if !defined(__has_feature) || (!__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer))
+            if (vm_before > 0ULL && vm_after >= vm_before) {
+                const double vm_delta_mb = (double)(vm_after - vm_before) / 1024.0;
+                CHECK(vm_delta_mb < 64.0,
+                      "[P0-1] actual OS VmSize delta on 128K/256K activation < 64 MiB (not 1433 MiB!)");
+            }
+#endif
+#endif
+            q4_engine_close(eng);
+        }
+    }
+
+    /* ---- 10B [P1-2]: Hot XNOR1B vs Cold Exact-FP16 scale parity at ||q||=||k||=sqrt(128) & 0.1 ---- */
+    {
+        const float scales[2] = { 11.3137085f, 0.1f }; /* sqrt(128) RMSNorm scale AND small 0.1 norm */
+        for (uint32_t si = 0u; si < 2u; ++si) {
+            const float vec_norm = scales[si];
+            q4_fa_config_t fac;
+            q4_fa_config_default(&fac);
+            fac.n_qsa_layers               = 1u;
+            fac.max_ctx_toks               = 2048u;
+            fac.min_spill_ctx_toks         = 64u;
+            fac.topk_tokens                = 64u; /* 8 pages */
+            fac.overfetch_pct              = 0u;
+            fac.active_ring_layers         = 1u;
+            fac.sink_tokens                = 0u;
+            fac.recent_tokens              = 0u;
+            fac.io_backend                 = Q4_FA_IO_PREAD_SYNC;
+            fac.idx_mode                   = Q4_FA_IDX_MODE_XNOR1B;
+            fac.enable_idx_spill           = true;
+            fac.idx_ram_cap_blks_per_layer = 32u; /* pages 0..15 hot XNOR1B, pages 16..127 cold FP16! */
+            fac.enable_pd_lru              = false;
+            fac.enable_residual_mean       = false;
+            fac.hkv_select_m1p4            = false;
+            fac.hkv_refresh_interval       = 1u;
+            char fkv_p[384], fix_p[384];
+            snprintf(fkv_p, sizeof(fkv_p), "%s/p12_%u_kv.bin", root_dir, si);
+            snprintf(fix_p, sizeof(fix_p), "%s/p12_%u_ix.bin", root_dir, si);
+            fac.spill_path     = fkv_p;
+            fac.idx_spill_path = fix_p;
+
+            q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
+            CHECK(fa != NULL, "[P1-2] create mixed XNOR1B-hot + FP16-cold FlashAdapter");
+            if (!fa) continue;
+
+            uint64_t rng = 0x503132ULL + (uint64_t)si * 997ULL;
+            float hot_ki[128], cold_ki[128], hot_k[512], hot_v[512], cold_k[512], cold_v[512];
+            for (uint32_t d = 0u; d < 128u; ++d) { hot_ki[d] = t_rng_f32(&rng); cold_ki[d] = t_rng_f32(&rng); }
+            t_normalize(hot_ki, 128u);
+            /* Orthogonalize cold_ki against hot_ki */
+            double dp = 0.0;
+            for (uint32_t d = 0u; d < 128u; ++d) dp += (double)hot_ki[d] * (double)cold_ki[d];
+            for (uint32_t d = 0u; d < 128u; ++d) cold_ki[d] -= (float)dp * hot_ki[d];
+            t_normalize(cold_ki, 128u);
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                hot_ki[d]  *= vec_norm;
+                cold_ki[d] *= vec_norm;
+            }
+
+            for (uint32_t d = 0u; d < 512u; ++d) {
+                hot_k[d]  = t_rng_f32(&rng);
+                hot_v[d]  = t_rng_f32(&rng);
+                cold_k[d] = t_rng_f32(&rng);
+                cold_v[d] = t_rng_f32(&rng);
+            }
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                t_normalize(hot_k  + h * 256u, 256u);
+                t_normalize(hot_v  + h * 256u, 256u);
+                t_normalize(cold_k + h * 256u, 256u);
+                t_normalize(cold_v + h * 256u, 256u);
+                for (uint32_t d = 0u; d < 256u; ++d) {
+                    hot_k[h * 256u + d]  *= 4.0f;
+                    cold_k[h * 256u + d] *= 4.0f;
+                }
+            }
+
+            /* Ingest 1024 tokens (128 pages): hot needle at pages 4..5, cold needle at pages 80..81 */
+            for (uint32_t pos = 0u; pos < 1024u; ++pos) {
+                const uint32_t pid = pos / 8u;
+                float k_tok[512], v_tok[512], ki[128];
+                if (pid == 4u || pid == 5u) {
+                    memcpy(k_tok, hot_k, sizeof(k_tok));
+                    memcpy(v_tok, hot_v, sizeof(v_tok));
+                    memcpy(ki, hot_ki, sizeof(ki));
+                } else if (pid == 80u || pid == 81u) {
+                    memcpy(k_tok, cold_k, sizeof(k_tok));
+                    memcpy(v_tok, cold_v, sizeof(v_tok));
+                    memcpy(ki, cold_ki, sizeof(ki));
+                } else {
+                    for (uint32_t d = 0u; d < 128u; ++d) ki[d] = t_rng_f32(&rng);
+                    /* Orthogonalize background against both needles so it's pure random distractor */
+                    t_normalize(ki, 128u);
+                    double d1 = 0.0, d2 = 0.0;
+                    for (uint32_t d = 0u; d < 128u; ++d) {
+                        d1 += (double)ki[d] * (double)(hot_ki[d] / vec_norm);
+                        d2 += (double)ki[d] * (double)(cold_ki[d] / vec_norm);
+                    }
+                    for (uint32_t d = 0u; d < 128u; ++d) {
+                        ki[d] -= (float)d1 * (hot_ki[d] / vec_norm) + (float)d2 * (cold_ki[d] / vec_norm);
+                    }
+                    t_normalize(ki, 128u);
+                    for (uint32_t d = 0u; d < 128u; ++d) ki[d] *= vec_norm;
+                    for (uint32_t d = 0u; d < 512u; ++d) {
+                        k_tok[d] = t_rng_f32(&rng) * 0.15f;
+                        v_tok[d] = t_rng_f32(&rng) * 0.15f;
+                    }
+                }
+                CHECK(q4_fa_ingest_token(fa, 0u, pos, k_tok, v_tok, ki) == Q4_FA_OK,
+                      "[P1-2] ingest mixed hot/cold token");
+            }
+
+            float q_ix_pair[2 * 512];
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                memcpy(q_ix_pair + h * 128u,         hot_ki,  128u * sizeof(float));
+                memcpy(q_ix_pair + 512u + h * 128u,  cold_ki, 128u * sizeof(float));
+            }
+            /* Check prefill chunked selection for BOTH hot needle AND cold needle */
+            uint32_t sel_ids[2 * 8], sel_n[2];
+            CHECK(q4_fa_select_topk_pages_prefill_chunked(fa, 0u, q_ix_pair, 2u, 128u, 8u, false,
+                                                          sel_ids, 8u, sel_n, NULL) == Q4_FA_OK,
+                  "[P1-2] prefill chunked select on mixed XNOR1B-hot + FP16-cold succeeds");
+            bool got_p4 = false, got_p5 = false, got_p80 = false, got_p81 = false;
+            for (uint32_t i = 0u; i < sel_n[0]; ++i) {
+                if (sel_ids[i] == 4u) got_p4 = true;
+                if (sel_ids[i] == 5u) got_p5 = true;
+            }
+            for (uint32_t i = 0u; i < sel_n[1]; ++i) {
+                if (sel_ids[8u + i] == 80u) got_p80 = true;
+                if (sel_ids[8u + i] == 81u) got_p81 = true;
+            }
+            CHECK(got_p4 && got_p5,
+                  "[P1-2] hot XNOR1B exact needle pages 4..5 retrieved at ||q||=||k||=sqrt(128)/0.1 (0 cold bias!)");
+            CHECK(got_p80 && got_p81,
+                  "[P1-2] cold exact-FP16 needle pages 80..81 retrieved at ||q||=||k||=sqrt(128)/0.1!");
+
+            /* Also verify live d=0 GQA attention retrieval for BOTH hot and cold needles */
+            float q_att_hot[16 * 256], q_att_cold[16 * 256], out_h[16 * 256], out_c[16 * 256];
+            for (uint32_t qh = 0u; qh < 16u; ++qh) {
+                uint32_t kvh = qh / 8u;
+                memcpy(q_att_hot  + qh * 256u, hot_k  + kvh * 256u, 256u * sizeof(float));
+                memcpy(q_att_cold + qh * 256u, cold_k + kvh * 256u, 256u * sizeof(float));
+            }
+            CHECK(q4_fa_verify_and_attend_d0(fa, 0u, q_att_hot, q_ix_pair, 0.5f, NULL, out_h, NULL) == Q4_FA_OK &&
+                  q4_fa_verify_and_attend_d0(fa, 0u, q_att_cold, q_ix_pair + 512u, 0.5f, NULL, out_c, NULL) == Q4_FA_OK,
+                  "[P1-2] d=0 attend succeeds for both hot and cold needles");
+            CHECK(t_cosine(out_h, hot_v, 256u) > 0.90f && t_cosine(out_c, cold_v, 256u) > 0.90f,
+                  "[P1-2] BOTH hot XNOR1B needle & cold FP16 needle achieve > 0.90 attention cosine!");
+
+            q4_fa_destroy(fa);
+        }
+    }
+
+    /* ---- 10C [P1-3] + [P1-4] + [P2-1]: Sub-4K cold save/resume + Reset Non-Clobber + .. reject ---- */
+    {
+        char m258[384], kv_arch[384], idx_arch[384], cold_st[384];
+        snprintf(m258,    sizeof(m258),    "%s/r2_m258.q4rm", root_dir);
+        snprintf(kv_arch, sizeof(kv_arch), "%s/r2_kv.bin",    root_dir);
+        snprintf(idx_arch,sizeof(idx_arch),"%s/r2_idx.bin",   root_dir);
+        snprintf(cold_st, sizeof(cold_st), "%s/r2_sub4k.q4state", root_dir);
+
+        uint8_t sha[32];
+        memset(sha, 0x5Au, sizeof(sha));
+        CHECK(t_write_synth_q4rm(m258, "Qwen4-35B-A3B", "v4_258bpw", 2.58f, 10000000.0, sha) == 0,
+              "[P1-3/4] write mock .q4rm");
+
+        /* Default min_spill_ctx_toks = 4096 (kv_resident_toks = 4096); ingest only 384 toks (< 4K!) */
+        q4_engine_config_t cfg_a;
+        q4_engine_config_default(&cfg_a);
+        cfg_a.cpu_ref_mode                 = true;
+        cfg_a.model_path                   = m258;
+        cfg_a.tokenizer_path               = NULL;
+        cfg_a.max_context                  = 8192u;
+        cfg_a.kv_resident_toks             = 4096u; /* min_spill_ctx_toks == 4096! */
+        cfg_a.flashkv_enable               = true;
+        cfg_a.flashkv_enable_explicit      = true;
+        cfg_a.flashkv_persistent_archive   = true;
+        cfg_a.flashkv_spill_path           = kv_arch;
+        cfg_a.flashkv_idx_spill_path       = idx_arch;
+        cfg_a.flashkv_hkv_refresh_interval = 1u;
+        cfg_a.flashkv_hkv_refresh_explicit = true;
+
+        uint64_t rng = 0x50313334ULL;
+        float nk[512], nv[512], nki[128], q_ix[512], q_att[16 * 256];
+        for (uint32_t d = 0u; d < 128u; ++d) nki[d] = t_rng_f32(&rng);
+        t_normalize(nki, 128u);
+        for (uint32_t h = 0u; h < 4u; ++h) memcpy(q_ix + h * 128u, nki, 128u * sizeof(float));
+        for (uint32_t d = 0u; d < 512u; ++d) { nk[d] = t_rng_f32(&rng); nv[d] = t_rng_f32(&rng); }
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            t_normalize(nk + h * 256u, 256u);
+            t_normalize(nv + h * 256u, 256u);
+            for (uint32_t d = 0u; d < 256u; ++d) nk[h * 256u + d] *= 4.0f;
+        }
+        for (uint32_t qh = 0u; qh < 16u; ++qh) {
+            memcpy(q_att + qh * 256u, nk + (qh / 8u) * 256u, 256u * sizeof(float));
+        }
+
+        float out_before[16 * 256], out_post_save[16 * 256], out_post_append[16 * 256];
+        float out_resumed1[16 * 256], out_resumed2[16 * 256];
+
+        q4_engine_t *eng_a = q4_engine_open(&cfg_a);
+        CHECK(eng_a != NULL, "[P1-4] open sub-4K persistent engine A");
+        if (eng_a) {
+            /* Ingest 384 tokens (< 4096 min_spill_ctx_toks!), needle at pos 96..111 (outside sidecar!) */
+            for (uint32_t pos = 0u; pos < 384u; ++pos) {
+                float kt[512], vt[512], ki[128];
+                if (pos >= 96u && pos < 112u) {
+                    memcpy(kt, nk, sizeof(kt));
+                    memcpy(vt, nv, sizeof(vt));
+                    memcpy(ki, nki, sizeof(ki));
+                } else {
+                    for (uint32_t d = 0u; d < 128u; ++d) ki[d] = t_rng_f32(&rng);
+                    t_normalize(ki, 128u);
+                    double dp = 0.0;
+                    for (uint32_t d = 0u; d < 128u; ++d) dp += (double)ki[d] * (double)nki[d];
+                    for (uint32_t d = 0u; d < 128u; ++d) ki[d] -= (float)dp * nki[d];
+                    t_normalize(ki, 128u);
+                    for (uint32_t d = 0u; d < 512u; ++d) {
+                        kt[d] = t_rng_f32(&rng) * 0.1f;
+                        vt[d] = t_rng_f32(&rng) * 0.1f;
+                    }
+                }
+                CHECK(q4_engine_flashkv_ingest_token(eng_a, 0u, pos, kt, vt, ki, NULL) == Q4_FA_OK,
+                      "[P1-4] ingest sub-4K token");
+            }
+
+            q4_fa_verify_result_t vr0, vr1;
+            CHECK(q4_engine_flashkv_retrieve_and_attend(eng_a, 0u, q_att, q_ix, NULL, 0.5f,
+                                                        NULL, out_before, &vr0, NULL) == Q4_FA_OK,
+                  "[P1-4] pre-save sub-4K retrieve OK");
+            const float cos_before = t_cosine(out_before, nv, 256u);
+            CHECK(cos_before > 0.90f, "[P1-4] pre-save sub-4K needle cosine > 0.90");
+
+            /* Save cold session (promotes 384 in-RAM tokens to UFS archive!) */
+            q4_suspend_stats_t sst;
+            CHECK(q4_engine_save_cold_session_v41(eng_a, cold_st, &sst) == 0,
+                  "[P1-4] sub-4K cold session save succeeds");
+
+            /* Immediately retrieve on SAME engine after save (MUST NOT return 0.0000!) */
+            CHECK(q4_engine_flashkv_retrieve_and_attend(eng_a, 0u, q_att, q_ix, NULL, 0.5f,
+                                                        NULL, out_post_save, &vr1, NULL) == Q4_FA_OK,
+                  "[P1-4] post-save sub-4K retrieve on same engine OK");
+            float diff_post_save = 0.0f;
+            for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+                float d = fabsf(out_before[i] - out_post_save[i]);
+                if (d > diff_post_save) diff_post_save = d;
+            }
+            CHECK(!vr1.used_inram_fallback && diff_post_save < 1e-5f &&
+                  t_cosine(out_post_save, nv, 256u) > 0.90f,
+                  "[P1-4] post-save sub-4K retrieve preserves exact non-zero needle parity (not 0.0000!)");
+
+            /* Append 16 MORE tokens (< 4096) after save -> MUST stay spilled & preserve pages 0..47! */
+            for (uint32_t pos = 384u; pos < 400u; ++pos) {
+                float kt[512], vt[512], ki[128];
+                for (uint32_t d = 0u; d < 128u; ++d) ki[d] = t_rng_f32(&rng) * 0.1f;
+                for (uint32_t d = 0u; d < 512u; ++d) { kt[d] = 0.01f; vt[d] = 0.01f; }
+                CHECK(q4_engine_flashkv_ingest_token(eng_a, 0u, pos, kt, vt, ki, NULL) == Q4_FA_OK,
+                      "[P1-4] append extra sub-4K tokens post-save");
+            }
+            CHECK(q4_engine_flashkv_retrieve_and_attend(eng_a, 0u, q_att, q_ix, NULL, 0.5f,
+                                                        NULL, out_post_append, NULL, NULL) == Q4_FA_OK &&
+                  t_cosine(out_post_append, nv, 256u) > 0.90f,
+                  "[P1-4] sub-4K original needle remains retrievable after post-save token appends!");
+
+            q4_engine_close(eng_a);
+        }
+
+        /* Open fresh engine B: resume -> verify bit-exact -> reset_kv ("New Chat") -> opposite-sign ingest -> re-resume! */
+        q4_engine_config_t cfg_b = cfg_a;
+        cfg_b.flashkv_spill_path     = NULL;
+        cfg_b.flashkv_idx_spill_path = NULL;
+        q4_engine_t *eng_b = q4_engine_open(&cfg_b);
+        CHECK(eng_b != NULL, "[P1-3/4] open fresh engine B");
+        if (eng_b) {
+            double r_ms = 0.0;
+            q4_fa_verify_result_t vr_res1, vr_res2;
+            CHECK(q4_engine_resume_cold_session_v41(eng_b, cold_st, &r_ms) == 0,
+                  "[P1-4] sub-4K cold session resumes cleanly on fresh engine B");
+            CHECK(q4_engine_flashkv_retrieve_and_attend(eng_b, 0u, q_att, q_ix, NULL, 0.5f,
+                                                        NULL, out_resumed1, &vr_res1, NULL) == Q4_FA_OK,
+                  "[P1-4] post-resume sub-4K retrieve OK");
+            float diff_res1 = 0.0f;
+            for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+                float d = fabsf(out_before[i] - out_resumed1[i]);
+                if (d > diff_res1) diff_res1 = d;
+            }
+            CHECK(!vr_res1.used_inram_fallback && diff_res1 < 1e-5f &&
+                  t_cosine(out_resumed1, nv, 256u) > 0.90f,
+                  "[P1-4] sub-4K cold resume achieves exact needle parity (not 0.0000!)");
+
+            /* [P1-3] Call q4_engine_reset_kv ("New Chat") & ingest opposite-sign (-nv) KV! */
+            q4_engine_reset_kv(eng_b);
+            float neg_nv[512];
+            for (uint32_t d = 0u; d < 512u; ++d) neg_nv[d] = -nv[d];
+            for (uint32_t pos = 0u; pos < 416u; ++pos) {
+                CHECK(q4_engine_flashkv_ingest_token(eng_b, 0u, pos, nk, neg_nv, nki, NULL) == Q4_FA_OK,
+                      "[P1-3] ingest opposite-sign new chat after reset_kv");
+            }
+            /* Re-resume original cold session: persisted UFS archive MUST NOT have been clobbered! */
+            CHECK(q4_engine_resume_cold_session_v41(eng_b, cold_st, &r_ms) == 0,
+                  "[P1-3] re-resume original cold session after New Chat succeeds");
+            CHECK(q4_engine_flashkv_retrieve_and_attend(eng_b, 0u, q_att, q_ix, NULL, 0.5f,
+                                                        NULL, out_resumed2, &vr_res2, NULL) == Q4_FA_OK,
+                  "[P1-3] retrieve after re-resume OK");
+            float diff_res2 = 0.0f;
+            for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+                float d = fabsf(out_resumed1[i] - out_resumed2[i]);
+                if (d > diff_res2) diff_res2 = d;
+            }
+            CHECK(diff_res2 == 0.0f && t_cosine(out_resumed2, nv, 256u) > 0.90f,
+                  "[P1-3] New Chat reset_kv NEVER clobbers attached persistent UFS archive (0.0f bit-exact!)");
+
+            /* Also verify [P1-3] when New Chat actively spills to UFS (min_spill_ctx_toks = 64u)! */
+            {
+                char kv_arch2[384], idx_arch2[384], cold_st2[384];
+                snprintf(kv_arch2,  sizeof(kv_arch2),  "%s/r2_p13_kv.bin", root_dir);
+                snprintf(idx_arch2, sizeof(idx_arch2), "%s/r2_p13_idx.bin", root_dir);
+                snprintf(cold_st2,  sizeof(cold_st2),  "%s/r2_p13.q4state", root_dir);
+                q4_engine_config_t cfg_c = cfg_a;
+                cfg_c.kv_resident_toks       = 64u; /* forces active UFS spill at pos >= 64! */
+                cfg_c.flashkv_spill_path     = kv_arch2;
+                cfg_c.flashkv_idx_spill_path = idx_arch2;
+                q4_engine_t *eng_c = q4_engine_open(&cfg_c);
+                CHECK(eng_c != NULL, "[P1-3b] open active-spill persistent engine C");
+                if (eng_c) {
+                    for (uint32_t pos = 0u; pos < 256u; ++pos) {
+                        (void)q4_engine_flashkv_ingest_token(eng_c, 0u, pos, nk, nv, nki, NULL);
+                    }
+                    float out_c0[16 * 256], out_c1[16 * 256];
+                    CHECK(q4_engine_flashkv_retrieve_and_attend(eng_c, 0u, q_att, q_ix, NULL, 0.5f,
+                                                                NULL, out_c0, NULL, NULL) == Q4_FA_OK,
+                          "[P1-3b] pre-save active-spill retrieve OK");
+                    CHECK(q4_engine_save_cold_session_v41(eng_c, cold_st2, NULL) == 0,
+                          "[P1-3b] save active-spill persistent cold session");
+                    /* Same engine: resume -> reset_kv -> spill opposite-sign KV to disk -> re-resume! */
+                    CHECK(q4_engine_resume_cold_session_v41(eng_c, cold_st2, &r_ms) == 0,
+                          "[P1-3b] resume active-spill cold session");
+                    q4_engine_reset_kv(eng_c);
+                    for (uint32_t pos = 0u; pos < 256u; ++pos) {
+                        (void)q4_engine_flashkv_ingest_token(eng_c, 0u, pos, nk, neg_nv, nki, NULL);
+                    }
+                    CHECK(q4_engine_resume_cold_session_v41(eng_c, cold_st2, &r_ms) == 0,
+                          "[P1-3b] re-resume after active-spill New Chat succeeds");
+                    CHECK(q4_engine_flashkv_retrieve_and_attend(eng_c, 0u, q_att, q_ix, NULL, 0.5f,
+                                                                NULL, out_c1, NULL, NULL) == Q4_FA_OK,
+                          "[P1-3b] retrieve after active-spill New Chat re-resume OK");
+                    float max_d = 0.0f;
+                    for (uint32_t i = 0u; i < 16u * 256u; ++i) {
+                        float d = fabsf(out_c0[i] - out_c1[i]);
+                        if (d > max_d) max_d = d;
+                    }
+                    CHECK(max_d == 0.0f && t_cosine(out_c1, nv, 256u) > 0.90f,
+                          "[P1-3b] active UFS spill after reset_kv NEVER clobbers saved archive (0.0f bit-exact!)");
+                    q4_engine_close(eng_c);
+                }
+            }
+
+            /* [P2-1] Crafted archive manifest with '..' path traversal MUST be rejected fail-closed! */
+            q4_flashadapter_kv_t *fa_b = q4_engine_flashkv(eng_b);
+            if (fa_b) {
+                uint8_t *eblob = NULL;
+                size_t ebytes = 0u;
+                if (q4_fa_export_archive_manifest(fa_b, &eblob, &ebytes) == Q4_FA_OK && eblob) {
+                    /* Tamper kv_path inside payload to contain "/../" and recompute CRCs */
+                    uint32_t kv_plen = 0u;
+                    memcpy(&kv_plen, eblob + 36u, sizeof(kv_plen));
+                    if (kv_plen >= 5u && ebytes >= 128u + kv_plen) {
+                        memcpy(eblob + 128u, "/../x", 5u);
+                        uint32_t new_pcrc = q4_fa_crc32(eblob + 128u, ebytes - 128u);
+                        memcpy(eblob + 44u, &new_pcrc, sizeof(new_pcrc));
+                        uint32_t new_hcrc = q4_fa_crc32(eblob, 88u);
+                        memcpy(eblob + 88u, &new_hcrc, sizeof(new_hcrc));
+                        CHECK(q4_fa_attach_archive_manifest(fa_b, eblob, ebytes) == Q4_FA_ERR_TORN_PAGE,
+                              "[P2-1] archive manifest containing '..' traversal component rejected fail-closed");
+                    }
+                    free(eblob);
+                }
+            }
+            q4_engine_close(eng_b);
+        }
+    }
+
+    t_rm_dir_recursive(root_dir);
+}
+
 int main(void) {
     printf("=== Harmony v4.1 Live FlashAdapter-KV + HKV + SphericalIVF + LivingCache Bridge Suite ===\n");
     test_lazy_standby_zero_overhead();
@@ -1272,6 +1751,7 @@ int main(void) {
     test_livingcache_live_engine_258bpw_vs_202bpw_isolation();
     test_tsan_concurrent_live_bridge_stress();
     test_hkv_v02_qchunk128_prefill_and_instant_cold_resume();
+    test_round2_audit_regressions_p0_p1();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
