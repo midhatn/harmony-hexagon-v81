@@ -10,8 +10,11 @@
  *   - Runtime guarded via AT_HWCAP2 (HWCAP2_I8MM) and AT_HWCAP (HWCAP_ASIMDDP).
  *
  * Exports:
- *   1. q4ocr_gemm_i8_smmla_aarch64 — ARMv8.6-A +i8mm 8x8x8 SMMLA (512 MACs/iter)
- *   2. q4ocr_gemm_i8_sdot_aarch64  — ARMv8.2-A +dotprod 8x8x4 SDOT (256 MACs/iter)
+ *   1. q4ocr_gemm_i8_smmla_aarch64      — ARMv8.6-A +i8mm 8x8x8 SMMLA (512 MACs/iter)
+ *   2. q4ocr_gemm_i8_sdot_aarch64       — ARMv8.2-A +dotprod 8x8x4 SDOT (256 MACs/iter)
+ *   3. q4ocr_sha256_blocks_arm64        — ARMv8.2-A +crypto HW SHA-256
+ *   4. q4ocr_q8_0_gemm_s23_smmla_aarch64 — ARMv8.6-A +i8mm 4x4 Split-23b Q8_0 SMMLA (FP32-exact)
+ *   5. q4ocr_q8_0_gemm_s23_sdot_aarch64  — ARMv8.2-A +dotprod 4x4 Split-23b Q8_0 SDOT (FP32-exact)
  */
 #if defined(__aarch64__)
 
@@ -52,16 +55,14 @@ q4ocr_gemm_i8_smmla_aarch64:
 
     cbz     w3, .Lsmmla_epilogue
 
-    /* 2x K-unrolled load-interleaved SMMLA main loop (1024 MACs/iter; hides L1D load latency) */
-    cmp     w3, #2
-    b.lo    .Lsmmla_k1
-
+    /* Tight load-interleaved SMMLA main loop (512 MACs/iter, per-64B-line prefetch, 1.5 I-cache lines).
+     * Issuing prfm on EVERY 64B K-block prevents odd-line L2->L1D misses on L2-resident B panels
+     * (Waraqa stem.9/10/13 = 83..147 KiB) while hiding L1D load latency behind first 4 SMMLAs. */
     .p2align 4
-.Lsmmla_kloop2:
-    prfm    pldl1keep, [x0, #384]
-    prfm    pldl1keep, [x1, #384]
+.Lsmmla_kloop:
+    prfm    pldl1keep, [x0, #256]
+    prfm    pldl1keep, [x1, #256]
 
-    /* --- K-block 0: interleave second-half loads behind first 4 SMMLAs --- */
     ldp     q0, q1, [x0], #32
     ldp     q4, q5, [x1], #32
     smmla   v16.4s, v0.16b, v4.16b
@@ -86,60 +87,8 @@ q4ocr_gemm_i8_smmla_aarch64:
     smmla   v30.4s, v3.16b, v6.16b
     smmla   v31.4s, v3.16b, v7.16b
 
-    /* --- K-block 1 --- */
-    ldp     q0, q1, [x0], #32
-    ldp     q4, q5, [x1], #32
-    smmla   v16.4s, v0.16b, v4.16b
-    smmla   v17.4s, v0.16b, v5.16b
-    ldp     q2, q3, [x0], #32
-    smmla   v20.4s, v1.16b, v4.16b
-    smmla   v21.4s, v1.16b, v5.16b
-    ldp     q6, q7, [x1], #32
-
-    smmla   v24.4s, v2.16b, v4.16b
-    smmla   v25.4s, v2.16b, v5.16b
-    smmla   v28.4s, v3.16b, v4.16b
-    smmla   v29.4s, v3.16b, v5.16b
-
-    smmla   v18.4s, v0.16b, v6.16b
-    smmla   v19.4s, v0.16b, v7.16b
-    smmla   v22.4s, v1.16b, v6.16b
-    smmla   v23.4s, v1.16b, v7.16b
-
-    smmla   v26.4s, v2.16b, v6.16b
-    smmla   v27.4s, v2.16b, v7.16b
-    smmla   v30.4s, v3.16b, v6.16b
-    smmla   v31.4s, v3.16b, v7.16b
-
-    subs    w3, w3, #2
-    cmp     w3, #2
-    b.hs    .Lsmmla_kloop2
-    cbz     w3, .Lsmmla_epilogue
-
-.Lsmmla_k1:
-    ldp     q0, q1, [x0], #32
-    ldp     q4, q5, [x1], #32
-    smmla   v16.4s, v0.16b, v4.16b
-    smmla   v17.4s, v0.16b, v5.16b
-    ldp     q2, q3, [x0], #32
-    smmla   v20.4s, v1.16b, v4.16b
-    smmla   v21.4s, v1.16b, v5.16b
-    ldp     q6, q7, [x1], #32
-
-    smmla   v24.4s, v2.16b, v4.16b
-    smmla   v25.4s, v2.16b, v5.16b
-    smmla   v28.4s, v3.16b, v4.16b
-    smmla   v29.4s, v3.16b, v5.16b
-
-    smmla   v18.4s, v0.16b, v6.16b
-    smmla   v19.4s, v0.16b, v7.16b
-    smmla   v22.4s, v1.16b, v6.16b
-    smmla   v23.4s, v1.16b, v7.16b
-
-    smmla   v26.4s, v2.16b, v6.16b
-    smmla   v27.4s, v2.16b, v7.16b
-    smmla   v30.4s, v3.16b, v6.16b
-    smmla   v31.4s, v3.16b, v7.16b
+    subs    w3, w3, #1
+    b.ne    .Lsmmla_kloop
 
 .Lsmmla_epilogue:
     lsl     x9, x4, #2                  /* x9 = ldc * sizeof(float) */
@@ -604,5 +553,245 @@ q4ocr_sha256_blocks_arm64:
 .Lsha_done:
     ret
     .size q4ocr_sha256_blocks_arm64, . - q4ocr_sha256_blocks_arm64
+
+/* =========================================================================
+ * 4. void q4ocr_q8_0_gemm_s23_smmla_aarch64(
+ *        const int8_t *w_pack  [x0],  // [nblk][4 k8][2 row-pairs][16B] = nblk*128B
+ *        const float  *w_sc    [x1],  // [nblk][4] FP32 block scales [dw0..dw3]
+ *        const int8_t *a_pack  [x2],  // [nblk][4 k8][3 passes][2 tok-pairs][16B] = nblk*384B
+ *        const float  *a_sc    [x3],  // [nblk][4] FP32 block scales [dx0..dx3]
+ *        uint32_t      nblk    [w4],  // number of 32-elem Q8_0 blocks
+ *        float        *out_4x4 [x5])  // [4 rows][4 tokens] row-major FP32
+ *
+ * Full 23-bit IEEE-754 mantissa precision via 3-pass Split-INT8 SMMLA:
+ *   q23 = 65536*q0 + 256*q1 + q2 (exact integer split; s12 = (s1<<8)+s2 <= 134.7M << INT32_MAX).
+ * Strictly AAPCS64 leaf: ZERO stack frame, ZERO callee-saved clobbers, ZERO .rodata relocs.
+ * ========================================================================= */
+.macro S23_SMMLA_K8
+    ldp     q0, q1, [x0], #32
+    ldp     q2, q3, [x2], #32
+    smmla   v16.4s, v0.16b, v2.16b
+    smmla   v17.4s, v0.16b, v3.16b
+    smmla   v18.4s, v1.16b, v2.16b
+    smmla   v19.4s, v1.16b, v3.16b
+    ldp     q2, q3, [x2], #32
+    smmla   v20.4s, v0.16b, v2.16b
+    smmla   v21.4s, v0.16b, v3.16b
+    smmla   v22.4s, v1.16b, v2.16b
+    smmla   v23.4s, v1.16b, v3.16b
+    ldp     q2, q3, [x2], #32
+    smmla   v24.4s, v0.16b, v2.16b
+    smmla   v25.4s, v0.16b, v3.16b
+    smmla   v26.4s, v1.16b, v2.16b
+    smmla   v27.4s, v1.16b, v3.16b
+.endm
+
+    .arch armv8.2-a+dotprod+i8mm
+    .align 4
+    .global q4ocr_q8_0_gemm_s23_smmla_aarch64
+    .type   q4ocr_q8_0_gemm_s23_smmla_aarch64, %function
+q4ocr_q8_0_gemm_s23_smmla_aarch64:
+    movi    v28.4s, #0
+    movi    v29.4s, #0
+    movi    v30.4s, #0
+    movi    v31.4s, #0
+    cbz     w4, .Ls23_smmla_store
+
+    movz    w6, #0x4780, lsl #16        /* 65536.0f (0x47800000), ZERO .rodata reloc */
+    dup     v7.4s, w6
+
+    .p2align 4
+.Ls23_smmla_blk:
+    prfm    pldl1keep, [x0, #256]
+    prfm    pldl1keep, [x2, #384]
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+    movi    v20.4s, #0
+    movi    v21.4s, #0
+    movi    v22.4s, #0
+    movi    v23.4s, #0
+    movi    v24.4s, #0
+    movi    v25.4s, #0
+    movi    v26.4s, #0
+    movi    v27.4s, #0
+
+    S23_SMMLA_K8
+    S23_SMMLA_K8
+    S23_SMMLA_K8
+    S23_SMMLA_K8
+
+    shl     v20.4s, v20.4s, #8
+    shl     v21.4s, v21.4s, #8
+    shl     v22.4s, v22.4s, #8
+    shl     v23.4s, v23.4s, #8
+    add     v24.4s, v24.4s, v20.4s
+    add     v25.4s, v25.4s, v21.4s
+    add     v26.4s, v26.4s, v22.4s
+    add     v27.4s, v27.4s, v23.4s
+
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    scvtf   v24.4s, v24.4s
+    scvtf   v25.4s, v25.4s
+    scvtf   v26.4s, v26.4s
+    scvtf   v27.4s, v27.4s
+    fmla    v24.4s, v16.4s, v7.4s
+    fmla    v25.4s, v17.4s, v7.4s
+    fmla    v26.4s, v18.4s, v7.4s
+    fmla    v27.4s, v19.4s, v7.4s
+
+    ldr     q0, [x1], #16               /* [dw0, dw1, dw2, dw3] */
+    ldr     q1, [x3], #16               /* [dx0, dx1, dx2, dx3] */
+    zip1    v2.4s, v0.4s, v0.4s         /* [dw0, dw0, dw1, dw1] */
+    zip2    v3.4s, v0.4s, v0.4s         /* [dw2, dw2, dw3, dw3] */
+    trn1    v4.2d, v1.2d, v1.2d         /* [dx0, dx1, dx0, dx1] */
+    trn2    v5.2d, v1.2d, v1.2d         /* [dx2, dx3, dx2, dx3] */
+    fmul    v0.4s, v2.4s, v4.4s
+    fmul    v1.4s, v2.4s, v5.4s
+    fmul    v2.4s, v3.4s, v4.4s
+    fmul    v3.4s, v3.4s, v5.4s
+
+    fmla    v28.4s, v24.4s, v0.4s
+    fmla    v29.4s, v25.4s, v1.4s
+    fmla    v30.4s, v26.4s, v2.4s
+    fmla    v31.4s, v27.4s, v3.4s
+
+    subs    w4, w4, #1
+    b.ne    .Ls23_smmla_blk
+
+.Ls23_smmla_store:
+    trn1    v0.2d, v28.2d, v29.2d       /* row 0: [r0t0, r0t1, r0t2, r0t3] */
+    trn2    v1.2d, v28.2d, v29.2d       /* row 1: [r1t0, r1t1, r1t2, r1t3] */
+    trn1    v2.2d, v30.2d, v31.2d       /* row 2: [r2t0, r2t1, r2t2, r2t3] */
+    trn2    v3.2d, v30.2d, v31.2d       /* row 3: [r3t0, r3t1, r3t2, r3t3] */
+    stp     q0, q1, [x5]
+    stp     q2, q3, [x5, #32]
+    ret
+    .size q4ocr_q8_0_gemm_s23_smmla_aarch64, . - q4ocr_q8_0_gemm_s23_smmla_aarch64
+
+/* =========================================================================
+ * 5. void q4ocr_q8_0_gemm_s23_sdot_aarch64(
+ *        const int8_t *w_pack  [x0],  // [nblk][8 k4][4 rows x 4B] = nblk*128B
+ *        const float  *w_sc    [x1],  // [nblk][4] FP32 block scales [dw0..dw3]
+ *        const int8_t *a_pack  [x2],  // [nblk][8 k4][3 passes][4 toks x 4B] = nblk*384B
+ *        const float  *a_sc    [x3],  // [nblk][4] FP32 block scales [dx0..dx3]
+ *        uint32_t      nblk    [w4],  // number of 32-elem Q8_0 blocks
+ *        float        *out_4x4 [x5])  // [4 rows][4 tokens] row-major FP32
+ *
+ * Strictly AAPCS64 leaf: ZERO stack frame, ZERO callee-saved clobbers, ZERO .rodata relocs.
+ * ========================================================================= */
+.macro S23_SDOT_K4
+    ldr     q0, [x0], #16
+    ldr     q1, [x2], #16
+    sdot    v16.4s, v0.16b, v1.4b[0]
+    sdot    v17.4s, v0.16b, v1.4b[1]
+    sdot    v18.4s, v0.16b, v1.4b[2]
+    sdot    v19.4s, v0.16b, v1.4b[3]
+    ldr     q1, [x2], #16
+    sdot    v20.4s, v0.16b, v1.4b[0]
+    sdot    v21.4s, v0.16b, v1.4b[1]
+    sdot    v22.4s, v0.16b, v1.4b[2]
+    sdot    v23.4s, v0.16b, v1.4b[3]
+    ldr     q1, [x2], #16
+    sdot    v24.4s, v0.16b, v1.4b[0]
+    sdot    v25.4s, v0.16b, v1.4b[1]
+    sdot    v26.4s, v0.16b, v1.4b[2]
+    sdot    v27.4s, v0.16b, v1.4b[3]
+.endm
+
+    .arch armv8.2-a+dotprod
+    .align 4
+    .global q4ocr_q8_0_gemm_s23_sdot_aarch64
+    .type   q4ocr_q8_0_gemm_s23_sdot_aarch64, %function
+q4ocr_q8_0_gemm_s23_sdot_aarch64:
+    movi    v28.4s, #0
+    movi    v29.4s, #0
+    movi    v30.4s, #0
+    movi    v31.4s, #0
+    cbz     w4, .Ls23_sdot_store
+
+    movz    w6, #0x4780, lsl #16        /* 65536.0f */
+    dup     v7.4s, w6
+
+    .p2align 4
+.Ls23_sdot_blk:
+    prfm    pldl1keep, [x0, #256]
+    prfm    pldl1keep, [x2, #384]
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+    movi    v20.4s, #0
+    movi    v21.4s, #0
+    movi    v22.4s, #0
+    movi    v23.4s, #0
+    movi    v24.4s, #0
+    movi    v25.4s, #0
+    movi    v26.4s, #0
+    movi    v27.4s, #0
+
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+    S23_SDOT_K4
+
+    shl     v20.4s, v20.4s, #8
+    shl     v21.4s, v21.4s, #8
+    shl     v22.4s, v22.4s, #8
+    shl     v23.4s, v23.4s, #8
+    add     v24.4s, v24.4s, v20.4s
+    add     v25.4s, v25.4s, v21.4s
+    add     v26.4s, v26.4s, v22.4s
+    add     v27.4s, v27.4s, v23.4s
+
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    scvtf   v24.4s, v24.4s
+    scvtf   v25.4s, v25.4s
+    scvtf   v26.4s, v26.4s
+    scvtf   v27.4s, v27.4s
+    fmla    v24.4s, v16.4s, v7.4s
+    fmla    v25.4s, v17.4s, v7.4s
+    fmla    v26.4s, v18.4s, v7.4s
+    fmla    v27.4s, v19.4s, v7.4s
+
+    ldr     q0, [x1], #16               /* [dw0, dw1, dw2, dw3] */
+    ldr     q1, [x3], #16               /* [dx0, dx1, dx2, dx3] */
+    fmul    v2.4s, v0.4s, v1.s[0]
+    fmul    v3.4s, v0.4s, v1.s[1]
+    fmul    v4.4s, v0.4s, v1.s[2]
+    fmul    v5.4s, v0.4s, v1.s[3]
+
+    fmla    v28.4s, v24.4s, v2.4s
+    fmla    v29.4s, v25.4s, v3.4s
+    fmla    v30.4s, v26.4s, v4.4s
+    fmla    v31.4s, v27.4s, v5.4s
+
+    subs    w4, w4, #1
+    b.ne    .Ls23_sdot_blk
+
+.Ls23_sdot_store:
+    trn1    v4.4s, v28.4s, v29.4s
+    trn2    v5.4s, v28.4s, v29.4s
+    trn1    v6.4s, v30.4s, v31.4s
+    trn2    v7.4s, v30.4s, v31.4s
+    trn1    v0.2d, v4.2d, v6.2d
+    trn1    v1.2d, v5.2d, v7.2d
+    trn2    v2.2d, v4.2d, v6.2d
+    trn2    v3.2d, v5.2d, v7.2d
+    stp     q0, q1, [x5]
+    stp     q2, q3, [x5, #32]
+    ret
+    .size q4ocr_q8_0_gemm_s23_sdot_aarch64, . - q4ocr_q8_0_gemm_s23_sdot_aarch64
 
 #endif /* __aarch64__ */

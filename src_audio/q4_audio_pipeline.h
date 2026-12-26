@@ -153,12 +153,15 @@ void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe);
 int  q4_audio_npu_register_backend(const q4_audio_npu_backend_t *backend);
 void q4_audio_npu_unregister_backend(void);
 
-/* Returns true unless HARMONY_VOICE_NPU_OFFLOAD is explicitly disabled ("0"/"off"/"false"/"no"). */
+/* Opt-in only: returns true ONLY when HARMONY_VOICE_NPU_OFFLOAD is explicitly set to
+ * "1"/"true"/"yes"/"on" (case-insensitive); unset/empty/all other values return false
+ * so production voice defaults to fast CPU NEON. */
 bool q4_audio_npu_env_enabled(void);
 
 /* Process-wide refcounted live CDSP Hypervisor HMX auto-wiring for libharmony_audio_engine.so
- * and q4-audio. Gracefully falls back to CPU NEON (returns false, zero crashes) when
- * HARMONY_VOICE_NPU_OFFLOAD=0 or CDSP FastRPC (/dev/adsprpc-smd, libcdsprpc.so) is absent. */
+ * and q4-audio. Stays on fast CPU NEON (returns false, zero crashes) by default unless
+ * HARMONY_VOICE_NPU_OFFLOAD is explicitly opted in ("1"/"true"/"yes"/"on") AND CDSP
+ * FastRPC (/dev/adsprpc-smd, libcdsprpc.so) is available. */
 bool q4_audio_npu_auto_acquire(void);
 void q4_audio_npu_auto_release(void);
 
