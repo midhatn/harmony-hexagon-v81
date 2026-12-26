@@ -586,6 +586,10 @@ static inline int coh2_linear_cached(const q4_audio_tensor_entry_t *w_te,
     if (w_te->n_dims != 2u || w_te->dims[0] != exp_out || w_te->dims[1] != exp_in) {
         return Q4_AUD_ERR_FORMAT;
     }
+    if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, w_data, w_te->qtype,
+                                 M, exp_out, exp_in, bias_opt, X, Y, NULL) == Q4_AUD_NPU_OK) {
+        return Q4_AUD_OK;
+    }
     q4_aud_gemm(w_data, w_te->qtype, M, exp_out, exp_in, bias_opt, X, Y, n_threads);
     return Q4_AUD_OK;
 }
@@ -979,7 +983,16 @@ static int coh2_run_encoder_swiglu_cached(const q4_audio_tensor_entry_t *gate_w,
         down_w->dims[0] != D   || down_w->dims[1] != FFN) {
         return Q4_AUD_ERR_FORMAT;
     }
-    {
+    bool npu_gu_done = false;
+    if (q4_aud_npu_dispatch_available()) {
+        if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, gate_data, gate_w->qtype,
+                                     T, FFN, D, gate_b, x_norm, gate_buf, NULL) == Q4_AUD_NPU_OK &&
+            q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, up_data, up_w->qtype,
+                                     T, FFN, D, up_b, x_norm, up_buf, NULL) == Q4_AUD_NPU_OK) {
+            npu_gu_done = true;
+        }
+    }
+    if (!npu_gu_done) {
         const uint8_t *w_gu[2]  = { gate_data, up_data };
         const uint32_t qt_gu[2] = { gate_w->qtype, up_w->qtype };
         const uint32_t n_gu[2]  = { gate_w->dims[0], up_w->dims[0] };
@@ -989,22 +1002,26 @@ static int coh2_run_encoder_swiglu_cached(const q4_audio_tensor_entry_t *gate_w,
     }
 
     const size_t n_inter = (size_t)T * FFN;
-    q4_aud_silu_inplace(gate_buf, n_inter);
+    if (n_inter > (size_t)UINT32_MAX ||
+        q4_aud_npu_dispatch_swiglu(Q4_AUD_NPU_DOMAIN_ASR, gate_buf, up_buf,
+                                   (uint32_t)n_inter, gate_buf, NULL) != Q4_AUD_NPU_OK) {
+        q4_aud_silu_inplace(gate_buf, n_inter);
 #if defined(__aarch64__)
-    size_t i = 0u;
-    for (; i + 16u <= n_inter; i += 16u) {
-        vst1q_f32(gate_buf + i +  0u, vmulq_f32(vld1q_f32(gate_buf + i +  0u), vld1q_f32(up_buf + i +  0u)));
-        vst1q_f32(gate_buf + i +  4u, vmulq_f32(vld1q_f32(gate_buf + i +  4u), vld1q_f32(up_buf + i +  4u)));
-        vst1q_f32(gate_buf + i +  8u, vmulq_f32(vld1q_f32(gate_buf + i +  8u), vld1q_f32(up_buf + i +  8u)));
-        vst1q_f32(gate_buf + i + 12u, vmulq_f32(vld1q_f32(gate_buf + i + 12u), vld1q_f32(up_buf + i + 12u)));
-    }
-    for (; i + 4u <= n_inter; i += 4u) {
-        vst1q_f32(gate_buf + i, vmulq_f32(vld1q_f32(gate_buf + i), vld1q_f32(up_buf + i)));
-    }
-    for (; i < n_inter; i++) gate_buf[i] *= up_buf[i];
+        size_t i = 0u;
+        for (; i + 16u <= n_inter; i += 16u) {
+            vst1q_f32(gate_buf + i +  0u, vmulq_f32(vld1q_f32(gate_buf + i +  0u), vld1q_f32(up_buf + i +  0u)));
+            vst1q_f32(gate_buf + i +  4u, vmulq_f32(vld1q_f32(gate_buf + i +  4u), vld1q_f32(up_buf + i +  4u)));
+            vst1q_f32(gate_buf + i +  8u, vmulq_f32(vld1q_f32(gate_buf + i +  8u), vld1q_f32(up_buf + i +  8u)));
+            vst1q_f32(gate_buf + i + 12u, vmulq_f32(vld1q_f32(gate_buf + i + 12u), vld1q_f32(up_buf + i + 12u)));
+        }
+        for (; i + 4u <= n_inter; i += 4u) {
+            vst1q_f32(gate_buf + i, vmulq_f32(vld1q_f32(gate_buf + i), vld1q_f32(up_buf + i)));
+        }
+        for (; i < n_inter; i++) gate_buf[i] *= up_buf[i];
 #else
-    for (size_t i = 0u; i < n_inter; i++) gate_buf[i] *= up_buf[i];
+        for (size_t i = 0u; i < n_inter; i++) gate_buf[i] *= up_buf[i];
 #endif
+    }
 
     return coh2_linear_cached(down_w, down_data, down_b, D, FFN, gate_buf, out_buf, T, n_threads);
 }
@@ -1201,12 +1218,25 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
             break;
         }
         {
-            const uint8_t *w_qkv[3]  = { L->attn_q_data, L->attn_k_data, L->attn_v_data };
-            const uint32_t qt_qkv[3] = { L->attn_q_w->qtype, L->attn_k_w->qtype, L->attn_v_w->qtype };
-            const uint32_t n_qkv[3]  = { L->attn_q_w->dims[0], L->attn_k_w->dims[0], L->attn_v_w->dims[0] };
-            const float   *b_qkv[3]  = { NULL, NULL, NULL };
-            float         *y_qkv[3]  = { q_buf, k_buf, v_buf };
-            q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, T, D, xn, ctx->n_threads);
+            bool npu_qkv_done = false;
+            if (q4_aud_npu_dispatch_available()) {
+                if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->attn_q_data, L->attn_q_w->qtype,
+                                             T, D, D, NULL, xn, q_buf, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->attn_k_data, L->attn_k_w->qtype,
+                                             T, D, D, NULL, xn, k_buf, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->attn_v_data, L->attn_v_w->qtype,
+                                             T, D, D, NULL, xn, v_buf, NULL) == Q4_AUD_NPU_OK) {
+                    npu_qkv_done = true;
+                }
+            }
+            if (!npu_qkv_done) {
+                const uint8_t *w_qkv[3]  = { L->attn_q_data, L->attn_k_data, L->attn_v_data };
+                const uint32_t qt_qkv[3] = { L->attn_q_w->qtype, L->attn_k_w->qtype, L->attn_v_w->qtype };
+                const uint32_t n_qkv[3]  = { L->attn_q_w->dims[0], L->attn_k_w->dims[0], L->attn_v_w->dims[0] };
+                const float   *b_qkv[3]  = { NULL, NULL, NULL };
+                float         *y_qkv[3]  = { q_buf, k_buf, v_buf };
+                q4_aud_gemm_multi(3u, w_qkv, qt_qkv, n_qkv, b_qkv, y_qkv, T, D, xn, ctx->n_threads);
+            }
         }
 
         if (L->attn_q_norm) coh2_rmsnorm_per_head(q_buf, L->attn_q_norm, T, H, HD, eps);
@@ -1216,13 +1246,18 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
         q4_aud_apply_rope_neox(q_buf, T, enc_pos_offset, H, HD, c->rope_theta);
         q4_aud_apply_rope_neox(k_buf, T, enc_pos_offset, H, HD, c->rope_theta);
 
-        coh2_enc_mhsa_ctx_t mc = {
-            q_buf, k_buf, v_buf, ctx_b, scores_all, T, D, H, HD, td
-        };
-        if (nt_mhsa > 1 && T >= 8u) {
-            q4_aud_parallel_for(coh2_enc_mhsa_worker, &mc, nt_mhsa);
-        } else {
-            coh2_enc_mhsa_worker(&mc, 0, 1);
+        /* q_buf already has 1/sqrt(HD) folded -> pass scale=1.0f to NPU MHSA */
+        if (H * HD != D ||
+            q4_aud_npu_dispatch_mhsa(Q4_AUD_NPU_DOMAIN_ASR, q_buf, k_buf, v_buf,
+                                     T, H, HD, 1.0f, false, NULL, NULL, ctx_b, NULL) != Q4_AUD_NPU_OK) {
+            coh2_enc_mhsa_ctx_t mc = {
+                q_buf, k_buf, v_buf, ctx_b, scores_all, T, D, H, HD, td
+            };
+            if (nt_mhsa > 1 && T >= 8u) {
+                q4_aud_parallel_for(coh2_enc_mhsa_worker, &mc, nt_mhsa);
+            } else {
+                coh2_enc_mhsa_worker(&mc, 0, 1);
+            }
         }
 
         rc = coh2_linear_cached(L->attn_o_w, L->attn_o_data, L->attn_o_b, D, D, ctx_b, tmp_d, T, ctx->n_threads);
@@ -1243,11 +1278,14 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
         }
 
         if (!L->conv_dw_wt) { rc = Q4_AUD_ERR_NOTFOUND; break; }
-        coh2_dw1d_ctx_t dc_ctx = { tmp_d, L->conv_dw_wt, L->conv_dw_b, dw_b, T, D, K, pad_k, td };
-        if (ctx->n_threads > 1 && T >= 8u && td >= 8192u) {
-            q4_aud_parallel_for(coh2_dw1d_worker, &dc_ctx, ctx->n_threads);
-        } else {
-            coh2_dw1d_worker(&dc_ctx, 0, 1);
+        if (q4_aud_npu_dispatch_dwconv1d(Q4_AUD_NPU_DOMAIN_ASR, tmp_d, L->conv_dw_wt, L->conv_dw_b,
+                                         T, D, K, 1u, false, false, dw_b, NULL) != Q4_AUD_NPU_OK) {
+            coh2_dw1d_ctx_t dc_ctx = { tmp_d, L->conv_dw_wt, L->conv_dw_b, dw_b, T, D, K, pad_k, td };
+            if (ctx->n_threads > 1 && T >= 8u && td >= 8192u) {
+                q4_aud_parallel_for(coh2_dw1d_worker, &dc_ctx, ctx->n_threads);
+            } else {
+                coh2_dw1d_worker(&dc_ctx, 0, 1);
+            }
         }
         q4_aud_silu_inplace(dw_b, td);
 
@@ -1457,10 +1495,25 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
             rc = Q4_AUD_ERR_FORMAT;
             break;
         }
-        q4_aud_gemv_multi3(L->sa_q_data, L->sa_q_w->qtype, L->sa_q_w->dims[0], NULL, q,
-                           L->sa_k_data, L->sa_k_w->qtype, L->sa_k_w->dims[0], NULL, k,
-                           L->sa_v_data, L->sa_v_w->qtype, L->sa_v_w->dims[0], NULL, v,
-                           D, xn, ctx->n_threads);
+        {
+            bool npu_dec_qkv = false;
+            if (q4_aud_npu_dispatch_available()) {
+                if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->sa_q_data, L->sa_q_w->qtype,
+                                             1u, L->sa_q_w->dims[0], D, NULL, xn, q, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->sa_k_data, L->sa_k_w->qtype,
+                                             1u, L->sa_k_w->dims[0], D, NULL, xn, k, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->sa_v_data, L->sa_v_w->qtype,
+                                             1u, L->sa_v_w->dims[0], D, NULL, xn, v, NULL) == Q4_AUD_NPU_OK) {
+                    npu_dec_qkv = true;
+                }
+            }
+            if (!npu_dec_qkv) {
+                q4_aud_gemv_multi3(L->sa_q_data, L->sa_q_w->qtype, L->sa_q_w->dims[0], NULL, q,
+                                   L->sa_k_data, L->sa_k_w->qtype, L->sa_k_w->dims[0], NULL, k,
+                                   L->sa_v_data, L->sa_v_w->qtype, L->sa_v_w->dims[0], NULL, v,
+                                   D, xn, ctx->n_threads);
+            }
+        }
 
         if (L->sa_q_norm) coh2_rmsnorm_per_head(q, L->sa_q_norm, 1u, H, HD, eps);
         if (!L->sa_q_scale_folded) coh2_scale_inplace_f32(q, Q_DIM, scale);
@@ -1506,9 +1559,24 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         }
         if (L->ffn_gate_w->dims[0] == FFN && L->ffn_up_w->dims[0] == FFN &&
             L->ffn_gate_w->dims[1] == D   && L->ffn_up_w->dims[1] == D) {
-            q4_aud_gemv_swiglu(L->ffn_gate_data, L->ffn_gate_w->qtype, NULL,
-                               L->ffn_up_data,   L->ffn_up_w->qtype,   NULL,
-                               FFN, D, xn, gate, ctx->n_threads);
+            bool npu_ffn_done = false;
+            if (q4_aud_npu_dispatch_available()) {
+                if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->ffn_gate_data, L->ffn_gate_w->qtype,
+                                             1u, FFN, D, NULL, xn, gate, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->ffn_up_data, L->ffn_up_w->qtype,
+                                             1u, FFN, D, NULL, xn, up, NULL) == Q4_AUD_NPU_OK) {
+                    if (q4_aud_npu_dispatch_swiglu(Q4_AUD_NPU_DOMAIN_ASR, gate, up, FFN, gate, NULL) != Q4_AUD_NPU_OK) {
+                        q4_aud_silu_inplace(gate, FFN);
+                        for (uint32_t i = 0u; i < FFN; i++) gate[i] *= up[i];
+                    }
+                    npu_ffn_done = true;
+                }
+            }
+            if (!npu_ffn_done) {
+                q4_aud_gemv_swiglu(L->ffn_gate_data, L->ffn_gate_w->qtype, NULL,
+                                   L->ffn_up_data,   L->ffn_up_w->qtype,   NULL,
+                                   FFN, D, xn, gate, ctx->n_threads);
+            }
         } else {
             rc = coh2_linear_cached(L->ffn_gate_w, L->ffn_gate_data, NULL, FFN, D, xn, gate, 1u, ctx->n_threads);
             if (rc != Q4_AUD_OK) break;
@@ -2108,12 +2176,23 @@ static int coh2_compute_ca_kv_slice(const q4_asr_cohere2_ctx_t *ctx,
             break;
         }
         {
-            const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
-            const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
-            const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
-            const float   *b_kv[2]  = { NULL, NULL };
-            float         *y_kv[2]  = { ck, cv };
-            q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_slice, c->dec_dim, enc_proj, ctx->n_threads);
+            bool npu_kv_done = false;
+            if (q4_aud_npu_dispatch_available()) {
+                if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->ca_k_data, L->ca_k_w->qtype,
+                                             T_slice, L->ca_k_w->dims[0], c->dec_dim, NULL, enc_proj, ck, NULL) == Q4_AUD_NPU_OK &&
+                    q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, L->ca_v_data, L->ca_v_w->qtype,
+                                             T_slice, L->ca_v_w->dims[0], c->dec_dim, NULL, enc_proj, cv, NULL) == Q4_AUD_NPU_OK) {
+                    npu_kv_done = true;
+                }
+            }
+            if (!npu_kv_done) {
+                const uint8_t *w_kv[2]  = { L->ca_k_data, L->ca_v_data };
+                const uint32_t qt_kv[2] = { L->ca_k_w->qtype, L->ca_v_w->qtype };
+                const uint32_t n_kv[2]  = { L->ca_k_w->dims[0], L->ca_v_w->dims[0] };
+                const float   *b_kv[2]  = { NULL, NULL };
+                float         *y_kv[2]  = { ck, cv };
+                q4_aud_gemm_multi(2u, w_kv, qt_kv, n_kv, b_kv, y_kv, T_slice, c->dec_dim, enc_proj, ctx->n_threads);
+            }
         }
         if (L->ca_k_norm) {
             coh2_rmsnorm_per_head(ck, L->ca_k_norm, T_slice, c->dec_ca_kv_heads, c->dec_head_dim, c->rms_norm_eps);
@@ -2225,8 +2304,12 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
     bool hit_nospeech = false;
     for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
         q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
-        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
-                    NULL, h_norm, logits, ctx->n_threads);
+        if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, cc->dec_lm_data, lm_te->qtype,
+                                     1u, lm_te->dims[0], lm_te->dims[1],
+                                     NULL, h_norm, logits, NULL) != Q4_AUD_NPU_OK) {
+            q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                        NULL, h_norm, logits, ctx->n_threads);
+        }
 
         const uint32_t best = coh2_argmax_f32(logits, c->vocab_size);
         if (best == c->nospeech_id) {
@@ -3013,8 +3096,12 @@ static int coh2_decode_serial_ids(const q4_asr_cohere2_ctx_t *ctx,
     uint32_t n_gen = 0u;
     for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
         q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
-        q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
-                    NULL, h_norm, logits, ctx->n_threads);
+        if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, cc->dec_lm_data, lm_te->qtype,
+                                     1u, lm_te->dims[0], lm_te->dims[1],
+                                     NULL, h_norm, logits, NULL) != Q4_AUD_NPU_OK) {
+            q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                        NULL, h_norm, logits, ctx->n_threads);
+        }
         const uint32_t best = coh2_argmax_f32(logits, c->vocab_size);
         if (best == c->nospeech_id || best == c->eos_id) break;
         out_gids[n_gen++] = best;

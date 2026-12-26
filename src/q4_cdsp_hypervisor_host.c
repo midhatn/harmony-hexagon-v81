@@ -229,6 +229,9 @@ int q4_hyp_host_init(q4_hyp_host_coord_t *hc,
     atomic_init(&hc->preempt_requester_id, 0u);
     atomic_init(&hc->preempt_requested_us, 0ULL);
     atomic_init(&hc->preempt_deadline_us, 0ULL);
+    atomic_init(&hc->ext_abort_flag_addr, (uintptr_t)0u);
+    atomic_init(&hc->local_abort_flag, 0u);
+    atomic_init(&hc->barge_in_aborts, 0ULL);
 
     hc->vtcm_base    = vtcm_base;
     hc->vtcm_bytes   = vtcm_bytes;
@@ -622,6 +625,350 @@ int q4_hyp_host_get_stats(q4_hyp_host_coord_t *hc,
     out_stats->max_switch_us        = hc->max_switch_us;
     out_stats->last_preempt_us      = hc->last_preempt_us;
     out_stats->max_preempt_us       = hc->max_preempt_us;
+    out_stats->barge_in_aborts      = atomic_load_explicit(&hc->barge_in_aborts, memory_order_relaxed);
     (void)pthread_mutex_unlock(&hc->mu);
     return Q4_HYP_OK;
+}
+
+void q4_hyp_host_bind_abort_flag(q4_hyp_host_coord_t *hc, const uint32_t *ext_abort_flag_opt) {
+    if (!hc) return;
+    atomic_store_explicit(&hc->ext_abort_flag_addr, (uintptr_t)ext_abort_flag_opt, memory_order_release);
+}
+
+void q4_hyp_host_trigger_abort(q4_hyp_host_coord_t *hc) {
+    if (!hc) return;
+    atomic_store_explicit(&hc->local_abort_flag, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&hc->barge_in_aborts, 1ULL, memory_order_relaxed);
+}
+
+void q4_hyp_host_clear_abort(q4_hyp_host_coord_t *hc) {
+    if (!hc) return;
+    atomic_store_explicit(&hc->local_abort_flag, 0u, memory_order_release);
+}
+
+bool q4_hyp_host_is_aborted(const q4_hyp_host_coord_t *hc) {
+    if (!hc) return false;
+    if (atomic_load_explicit(&hc->local_abort_flag, memory_order_acquire) != 0u) {
+        return true;
+    }
+    const uintptr_t va = atomic_load_explicit(&hc->ext_abort_flag_addr, memory_order_acquire);
+    if (va != (uintptr_t)0u) {
+        const uint32_t *flag = (const uint32_t *)va;
+        if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* =========================================================================
+ * v4.1 Track 5C-Audio: Injectable Host Audio HMX Transport Bridge
+ * ========================================================================= */
+
+#define Q4_HYP_BRIDGE_OK         0
+#define Q4_HYP_BRIDGE_UNAVAIL   -1
+#define Q4_HYP_BRIDGE_PREEMPTED -14
+#define Q4_HYP_BRIDGE_ABORTED   -15
+
+static q4_hyp_modality_t hc_audio_domain_to_mod(uint32_t domain) {
+    if (domain == (uint32_t)Q4_HYP_MOD_AUDIO_TTS) return Q4_HYP_MOD_AUDIO_TTS;
+    return Q4_HYP_MOD_AUDIO_ASR;
+}
+
+int q4_hyp_host_audio_bridge_init(q4_hyp_host_audio_bridge_t *br,
+                                  q4_hyp_host_coord_t *coord,
+                                  q4_hyp_host_submit_cmd_fn_t submit_cmd,
+                                  void *transport_ctx,
+                                  uint32_t owner_id_base,
+                                  uint32_t acquire_timeout_ms) {
+    if (!br || !coord || !submit_cmd) return Q4_HYP_ERR_ARG;
+    memset(br, 0, sizeof(*br));
+    br->coord              = coord;
+    br->submit_cmd         = submit_cmd;
+    br->transport_ctx      = transport_ctx;
+    br->owner_id_base      = (owner_id_base != 0u) ? owner_id_base : 0x564F4900u; /* "VOI\0" */
+    br->acquire_timeout_ms = acquire_timeout_ms;
+    br->default_flags      = Q4_AUD_HMX_FLAG_AUTO_LEASE;
+    atomic_init(&br->enabled, 1u);
+    atomic_init(&br->cmd_seq, 1ULL);
+    __atomic_store_n(&br->dsp_abort_flag, 0u, __ATOMIC_RELEASE);
+    atomic_init(&br->ops_submitted, 0ULL);
+    atomic_init(&br->ops_ok, 0ULL);
+    atomic_init(&br->ops_preempted, 0ULL);
+    atomic_init(&br->ops_aborted, 0ULL);
+    atomic_init(&br->ops_fallback, 0ULL);
+    atomic_init(&br->total_dsp_pcycles, 0ULL);
+    return Q4_HYP_OK;
+}
+
+void q4_hyp_host_audio_bridge_set_enabled(q4_hyp_host_audio_bridge_t *br, bool enabled) {
+    if (!br) return;
+    atomic_store_explicit(&br->enabled, enabled ? 1u : 0u, memory_order_release);
+}
+
+void q4_hyp_host_audio_bridge_get_stats(const q4_hyp_host_audio_bridge_t *br,
+                                        q4_hyp_host_audio_bridge_stats_t *out_stats) {
+    if (!out_stats) return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (!br) return;
+    out_stats->ops_submitted     = atomic_load_explicit(&br->ops_submitted, memory_order_relaxed);
+    out_stats->ops_ok            = atomic_load_explicit(&br->ops_ok, memory_order_relaxed);
+    out_stats->ops_preempted     = atomic_load_explicit(&br->ops_preempted, memory_order_relaxed);
+    out_stats->ops_aborted       = atomic_load_explicit(&br->ops_aborted, memory_order_relaxed);
+    out_stats->ops_fallback      = atomic_load_explicit(&br->ops_fallback, memory_order_relaxed);
+    out_stats->total_dsp_pcycles = atomic_load_explicit(&br->total_dsp_pcycles, memory_order_relaxed);
+}
+
+void q4_hyp_host_audio_bridge_signal_barge_in(void *ctx) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!br) return;
+    /* Scope audio barge-in strictly to the TTS abort flag so ASR & Smart Turn v3.2
+     * stay live on Hexagon NPU while capturing the user's interrupting speech. */
+    __atomic_store_n(&br->dsp_abort_flag, 1u, __ATOMIC_RELEASE);
+}
+
+void q4_hyp_host_audio_bridge_clear_barge_in(void *ctx) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!br) return;
+    __atomic_store_n(&br->dsp_abort_flag, 0u, __ATOMIC_RELEASE);
+}
+
+static int hc_bridge_exec_desc(q4_hyp_host_audio_bridge_t *br,
+                               uint32_t domain,
+                               q4_audio_hmx_op_desc_t *desc,
+                               const _Atomic bool *abort_opt) {
+    if (!br || !br->coord || !br->submit_cmd || !desc) {
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+    if (atomic_load_explicit(&br->enabled, memory_order_acquire) == 0u) {
+        atomic_fetch_add_explicit(&br->ops_fallback, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+    const bool is_tts = (domain == (uint32_t)Q4_HYP_MOD_AUDIO_TTS);
+    if ((abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) ||
+        (is_tts && __atomic_load_n(&br->dsp_abort_flag, __ATOMIC_ACQUIRE) != 0u) ||
+        q4_hyp_host_is_aborted(br->coord)) {
+        atomic_fetch_add_explicit(&br->ops_aborted, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_ABORTED;
+    }
+
+    const q4_hyp_modality_t mod = hc_audio_domain_to_mod(domain);
+    const uint32_t owner_id     = br->owner_id_base | (domain & 0xFFu);
+    const uint32_t prio         = (uint32_t)q4_hyp_default_priority(mod);
+
+    q4_hyp_lease_t lease;
+    memset(&lease, 0, sizeof(lease));
+    const int lrc = q4_hyp_host_acquire_lease(br->coord, mod, owner_id, prio,
+                                              br->acquire_timeout_ms, &lease);
+    if (lrc != Q4_HYP_OK) {
+        if (lrc == Q4_HYP_ERR_BUSY || lrc == Q4_HYP_ERR_TIMEOUT || lrc == Q4_HYP_ERR_PREEMPTED) {
+            atomic_fetch_add_explicit(&br->ops_preempted, 1ULL, memory_order_relaxed);
+            return Q4_HYP_BRIDGE_PREEMPTED;
+        }
+        atomic_fetch_add_explicit(&br->ops_fallback, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+
+    if (q4_hyp_host_poll_preempt(br->coord, &lease)) {
+        (void)q4_hyp_host_release_lease(br->coord, &lease);
+        atomic_fetch_add_explicit(&br->ops_preempted, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_PREEMPTED;
+    }
+
+    desc->magic            = Q4_AUD_HMX_DESC_MAGIC;
+    desc->version          = Q4_AUD_HMX_DESC_VERSION;
+    desc->flags           |= br->default_flags;
+    desc->modality         = (uint32_t)mod;
+    desc->priority         = prio;
+    desc->deadline_us      = (uint32_t)Q4_HYP_DEFAULT_PREEMPT_BUDGET_US;
+    desc->lease_token      = ((uint64_t)lease.lease_gen << 32) | (uint64_t)lease.owner_id;
+    desc->abort_flag_vaddr = is_tts ? (uint64_t)(uintptr_t)&br->dsp_abort_flag : 0ULL;
+
+    q4_cmd_t cmd;
+    q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.seq       = atomic_fetch_add_explicit(&br->cmd_seq, 1ULL, memory_order_relaxed);
+    cmd.opcode    = Q4_OP_AUDIO_HMX_EXEC;
+    cmd.aux_vaddr = (uint64_t)(uintptr_t)desc;
+
+    atomic_fetch_add_explicit(&br->ops_submitted, 1ULL, memory_order_relaxed);
+    const int trc = br->submit_cmd(br->transport_ctx, &cmd, &cpl);
+    (void)q4_hyp_host_release_lease(br->coord, &lease);
+
+    if (trc != 0 && trc != Q4_ERR_AUDIO_PREEMPTED && trc != Q4_ERR_AUDIO_ABORTED) {
+        atomic_fetch_add_explicit(&br->ops_fallback, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+    atomic_fetch_add_explicit(&br->total_dsp_pcycles, cpl.out_val[0], memory_order_relaxed);
+
+    const int32_t st = (cpl.status != Q4_OK) ? cpl.status : (int32_t)trc;
+    if (st == Q4_OK) {
+        atomic_fetch_add_explicit(&br->ops_ok, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_OK;
+    }
+    if (st == Q4_ERR_AUDIO_ABORTED) {
+        atomic_fetch_add_explicit(&br->ops_aborted, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_ABORTED;
+    }
+    if (st == Q4_ERR_AUDIO_PREEMPTED) {
+        atomic_fetch_add_explicit(&br->ops_preempted, 1ULL, memory_order_relaxed);
+        return Q4_HYP_BRIDGE_PREEMPTED;
+    }
+    atomic_fetch_add_explicit(&br->ops_fallback, 1ULL, memory_order_relaxed);
+    return Q4_HYP_BRIDGE_UNAVAIL;
+}
+
+int q4_hyp_host_audio_bridge_gemm(void *ctx,
+                                  uint32_t domain,
+                                  const uint8_t *w_data,
+                                  uint32_t qtype,
+                                  uint32_t M,
+                                  uint32_t N,
+                                  uint32_t K,
+                                  const float *bias_opt,
+                                  const float *X,
+                                  float *Y,
+                                  const _Atomic bool *abort_opt) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!w_data || !X || !Y || M == 0u || N == 0u || K == 0u) return Q4_HYP_BRIDGE_UNAVAIL;
+    q4_audio_hmx_op_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.op         = (M == 1u) ? Q4_AUD_HMX_OP_GEMV : Q4_AUD_HMX_OP_GEMM;
+    desc.model_kind = domain;
+    desc.qtype      = qtype;
+    desc.m          = M;
+    desc.n          = N;
+    desc.k          = K;
+    desc.a_vaddr    = (uint64_t)(uintptr_t)X;
+    desc.b_vaddr    = (uint64_t)(uintptr_t)w_data;
+    desc.c_vaddr    = (uint64_t)(uintptr_t)bias_opt;
+    desc.out_vaddr  = (uint64_t)(uintptr_t)Y;
+    return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
+}
+
+int q4_hyp_host_audio_bridge_dwconv1d(void *ctx,
+                                      uint32_t domain,
+                                      const float *X,
+                                      const float *W_kd,
+                                      const float *bias_opt,
+                                      uint32_t T,
+                                      uint32_t D,
+                                      uint32_t K_tap,
+                                      uint32_t dilation,
+                                      bool causal,
+                                      bool edge_pad,
+                                      float *Y,
+                                      const _Atomic bool *abort_opt) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!X || !W_kd || !Y || T == 0u || D == 0u || K_tap == 0u) return Q4_HYP_BRIDGE_UNAVAIL;
+    q4_audio_hmx_op_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.op         = Q4_AUD_HMX_OP_DWCONV1D;
+    desc.flags      = (causal ? Q4_AUD_HMX_FLAG_CAUSAL : 0u) |
+                      (edge_pad ? Q4_AUD_HMX_FLAG_EDGE_PAD : 0u);
+    desc.model_kind = domain;
+    desc.m          = T;
+    desc.n          = D;
+    desc.k          = K_tap;
+    desc.param0     = (dilation > 0u) ? dilation : 1u;
+    desc.a_vaddr    = (uint64_t)(uintptr_t)X;
+    desc.b_vaddr    = (uint64_t)(uintptr_t)W_kd;
+    desc.c_vaddr    = (uint64_t)(uintptr_t)bias_opt;
+    desc.out_vaddr  = (uint64_t)(uintptr_t)Y;
+    return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
+}
+
+int q4_hyp_host_audio_bridge_mhsa(void *ctx,
+                                  uint32_t domain,
+                                  const float *Q,
+                                  const float *K,
+                                  const float *V,
+                                  uint32_t T,
+                                  uint32_t n_heads,
+                                  uint32_t head_dim,
+                                  float scale,
+                                  bool causal,
+                                  const float *rope_cos_opt,
+                                  const float *rope_sin_opt,
+                                  float *O,
+                                  const _Atomic bool *abort_opt) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!Q || !K || !V || !O || T == 0u || n_heads == 0u || head_dim == 0u) {
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+    /* Note: if caller supplied separate non-contiguous RoPE cos/sin pointers, fall back cleanly. */
+    if ((rope_cos_opt != NULL) != (rope_sin_opt != NULL)) {
+        return Q4_HYP_BRIDGE_UNAVAIL;
+    }
+    q4_audio_hmx_op_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.op         = Q4_AUD_HMX_OP_MHSA;
+    desc.flags      = (causal ? Q4_AUD_HMX_FLAG_CAUSAL : 0u);
+    desc.model_kind = domain;
+    desc.m          = T;
+    desc.n          = n_heads;
+    desc.k          = head_dim;
+    desc.fparam0    = scale;
+    desc.a_vaddr    = (uint64_t)(uintptr_t)Q;
+    desc.b_vaddr    = (uint64_t)(uintptr_t)K;
+    desc.c_vaddr    = (uint64_t)(uintptr_t)V;
+    desc.out_vaddr  = (uint64_t)(uintptr_t)O;
+    if (rope_cos_opt && rope_sin_opt) {
+        const size_t half_elems = (size_t)T * (size_t)(head_dim >> 1);
+        if (rope_sin_opt != rope_cos_opt + half_elems) {
+            return Q4_HYP_BRIDGE_UNAVAIL;
+        }
+        const uint64_t eva = (uint64_t)(uintptr_t)rope_cos_opt;
+        desc.flags         |= Q4_AUD_HMX_FLAG_ROPE_NEOX;
+        desc.extra_vaddr_lo = (uint32_t)(eva & 0xFFFFFFFFULL);
+        desc.extra_vaddr_hi = (uint32_t)(eva >> 32);
+    }
+    return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
+}
+
+int q4_hyp_host_audio_bridge_swiglu(void *ctx,
+                                    uint32_t domain,
+                                    const float *gate,
+                                    const float *up,
+                                    uint32_t n_elems,
+                                    float *out,
+                                    const _Atomic bool *abort_opt) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!gate || !up || !out || n_elems == 0u) return Q4_HYP_BRIDGE_UNAVAIL;
+    q4_audio_hmx_op_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.op         = Q4_AUD_HMX_OP_SWIGLU;
+    desc.model_kind = domain;
+    desc.m          = n_elems;
+    desc.a_vaddr    = (uint64_t)(uintptr_t)gate;
+    desc.b_vaddr    = (uint64_t)(uintptr_t)up;
+    desc.out_vaddr  = (uint64_t)(uintptr_t)out;
+    return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
+}
+
+int q4_hyp_host_audio_bridge_layernorm(void *ctx,
+                                       uint32_t domain,
+                                       const float *X,
+                                       const float *weight,
+                                       const float *bias_opt,
+                                       uint32_t n_rows,
+                                       uint32_t D,
+                                       float eps,
+                                       float *Y,
+                                       const _Atomic bool *abort_opt) {
+    q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
+    if (!X || !weight || !Y || n_rows == 0u || D == 0u) return Q4_HYP_BRIDGE_UNAVAIL;
+    q4_audio_hmx_op_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.op         = Q4_AUD_HMX_OP_LAYERNORM;
+    desc.model_kind = domain;
+    desc.m          = n_rows;
+    desc.n          = D;
+    desc.fparam0    = eps;
+    desc.a_vaddr    = (uint64_t)(uintptr_t)X;
+    desc.b_vaddr    = (uint64_t)(uintptr_t)weight;
+    desc.c_vaddr    = (uint64_t)(uintptr_t)bias_opt;
+    desc.out_vaddr  = (uint64_t)(uintptr_t)Y;
+    return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
 }

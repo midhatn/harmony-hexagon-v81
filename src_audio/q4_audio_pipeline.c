@@ -8,6 +8,7 @@
  */
 
 #define _GNU_SOURCE
+#define Q4_AUDIO_NPU_IMPL 1
 #include "q4_audio_pipeline.h"
 
 #include <errno.h>
@@ -173,6 +174,9 @@ static void pipe_trigger_abort_internal(q4_audio_pipeline_t *p) {
     (void)atomic_compare_exchange_strong_explicit(
         &p->abort_req_ns, &zero, now, memory_order_acq_rel, memory_order_acquire);
     atomic_store_explicit(&p->abort_flag, true, memory_order_release);
+    if (p->cfg.backend == Q4_AUD_PIPE_BACKEND_HEXAGON_HTP) {
+        q4_audio_npu_signal_barge_in();
+    }
     if (p->mu_init) {
         pthread_mutex_lock(&p->mu);
         if (p->cv_ne_init)      pthread_cond_broadcast(&p->cv_not_empty);
@@ -946,6 +950,247 @@ void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe) {
     if (pipe->cv_ne_init) pthread_cond_destroy(&pipe->cv_not_empty);
     if (pipe->mu_init)    pthread_mutex_destroy(&pipe->mu);
     free(pipe);
+}
+
+/* =========================================================================
+ * v4.1 Track 5C-Audio: Thread-Safe Pluggable Hexagon NPU Audio Backend
+ * ========================================================================= */
+
+typedef struct q4_aud_npu_registry_s {
+    pthread_mutex_t        mu;
+    pthread_cond_t         cv_idle;
+    q4_audio_npu_backend_t backend;
+    bool                   active;
+    uint32_t               drain_waiters;
+    uint32_t               inflight;
+    q4_audio_npu_stats_t   stats;
+} q4_aud_npu_registry_t;
+
+static q4_aud_npu_registry_t g_aud_npu_reg = {
+    .mu            = PTHREAD_MUTEX_INITIALIZER,
+    .cv_idle       = PTHREAD_COND_INITIALIZER,
+    .active        = false,
+    .drain_waiters = 0u,
+    .inflight      = 0u
+};
+
+static bool aud_npu_acquire(q4_audio_npu_backend_t *out_b) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    if (!g_aud_npu_reg.active || g_aud_npu_reg.drain_waiters > 0u) {
+        pthread_mutex_unlock(&g_aud_npu_reg.mu);
+        return false;
+    }
+    *out_b = g_aud_npu_reg.backend;
+    g_aud_npu_reg.inflight++;
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+    return true;
+}
+
+static void aud_npu_release(int rc, uint32_t op_kind) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    if (rc == Q4_AUD_NPU_OK) {
+        g_aud_npu_reg.stats.npu_calls_ok++;
+        if (op_kind == 1u)      g_aud_npu_reg.stats.gemm_ok++;
+        else if (op_kind == 2u) g_aud_npu_reg.stats.dwconv_ok++;
+        else if (op_kind == 3u) g_aud_npu_reg.stats.mhsa_ok++;
+        else if (op_kind == 4u) g_aud_npu_reg.stats.swiglu_ok++;
+        else if (op_kind == 5u) g_aud_npu_reg.stats.layernorm_ok++;
+    } else if (rc == Q4_AUD_NPU_PREEMPTED) {
+        g_aud_npu_reg.stats.preempt_fallbacks++;
+        g_aud_npu_reg.stats.cpu_fallbacks++;
+    } else if (rc == Q4_AUD_NPU_ABORTED) {
+        g_aud_npu_reg.stats.barge_in_aborts++;
+    } else {
+        g_aud_npu_reg.stats.cpu_fallbacks++;
+    }
+    if (g_aud_npu_reg.inflight > 0u) {
+        g_aud_npu_reg.inflight--;
+    }
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
+        pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
+    }
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+}
+
+int q4_audio_npu_set_backend(const q4_audio_npu_backend_t *backend_opt) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    g_aud_npu_reg.drain_waiters++;
+    while (g_aud_npu_reg.inflight > 0u) {
+        pthread_cond_wait(&g_aud_npu_reg.cv_idle, &g_aud_npu_reg.mu);
+    }
+    if (backend_opt &&
+        (backend_opt->gemm || backend_opt->dwconv1d || backend_opt->mhsa ||
+         backend_opt->swiglu || backend_opt->layernorm)) {
+        g_aud_npu_reg.backend = *backend_opt;
+        g_aud_npu_reg.active  = true;
+    } else {
+        memset(&g_aud_npu_reg.backend, 0, sizeof(g_aud_npu_reg.backend));
+        g_aud_npu_reg.active  = false;
+    }
+    g_aud_npu_reg.drain_waiters--;
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+    return Q4_AUD_OK;
+}
+
+bool q4_audio_npu_is_available(void) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    const bool avail = g_aud_npu_reg.active && g_aud_npu_reg.drain_waiters == 0u;
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+    return avail;
+}
+
+void q4_audio_npu_get_stats(q4_audio_npu_stats_t *out_stats) {
+    if (!out_stats) return;
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    *out_stats = g_aud_npu_reg.stats;
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+}
+
+void q4_audio_npu_reset_stats(void) {
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    memset(&g_aud_npu_reg.stats, 0, sizeof(g_aud_npu_reg.stats));
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+}
+
+void q4_audio_npu_signal_barge_in(void) {
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return;
+    if (b.signal_barge_in) b.signal_barge_in(b.ctx);
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    if (g_aud_npu_reg.inflight > 0u) g_aud_npu_reg.inflight--;
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
+        pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
+    }
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+}
+
+void q4_audio_npu_clear_barge_in(void) {
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return;
+    if (b.clear_barge_in) b.clear_barge_in(b.ctx);
+    pthread_mutex_lock(&g_aud_npu_reg.mu);
+    if (g_aud_npu_reg.inflight > 0u) g_aud_npu_reg.inflight--;
+    if (g_aud_npu_reg.inflight == 0u && g_aud_npu_reg.drain_waiters > 0u) {
+        pthread_cond_broadcast(&g_aud_npu_reg.cv_idle);
+    }
+    pthread_mutex_unlock(&g_aud_npu_reg.mu);
+}
+
+int q4_audio_npu_try_gemm(q4_audio_npu_domain_t domain,
+                          const uint8_t *w_data,
+                          uint32_t qtype,
+                          uint32_t M,
+                          uint32_t N,
+                          uint32_t K,
+                          const float *bias_opt,
+                          const float *X,
+                          float *Y,
+                          const _Atomic bool *abort_opt) {
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return Q4_AUD_NPU_UNAVAIL;
+    int rc = Q4_AUD_NPU_UNAVAIL;
+    if (b.gemm) {
+        rc = b.gemm(b.ctx, domain, w_data, qtype, M, N, K, bias_opt, X, Y, abort_opt);
+    }
+    aud_npu_release(rc, 1u);
+    return rc;
+}
+
+int q4_audio_npu_try_dwconv1d(q4_audio_npu_domain_t domain,
+                              const float *X,
+                              const float *W_kd,
+                              const float *bias_opt,
+                              uint32_t T,
+                              uint32_t D,
+                              uint32_t K_tap,
+                              uint32_t dilation,
+                              bool causal,
+                              bool edge_pad,
+                              float *Y,
+                              const _Atomic bool *abort_opt) {
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return Q4_AUD_NPU_UNAVAIL;
+    int rc = Q4_AUD_NPU_UNAVAIL;
+    if (b.dwconv1d) {
+        rc = b.dwconv1d(b.ctx, domain, X, W_kd, bias_opt, T, D, K_tap, dilation,
+                        causal, edge_pad, Y, abort_opt);
+    }
+    aud_npu_release(rc, 2u);
+    return rc;
+}
+
+int q4_audio_npu_try_mhsa(q4_audio_npu_domain_t domain,
+                          const float *Q,
+                          const float *K,
+                          const float *V,
+                          uint32_t T,
+                          uint32_t n_heads,
+                          uint32_t head_dim,
+                          float scale,
+                          bool causal,
+                          const float *rope_cos_opt,
+                          const float *rope_sin_opt,
+                          float *O,
+                          const _Atomic bool *abort_opt) {
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return Q4_AUD_NPU_UNAVAIL;
+    int rc = Q4_AUD_NPU_UNAVAIL;
+    if (b.mhsa) {
+        rc = b.mhsa(b.ctx, domain, Q, K, V, T, n_heads, head_dim, scale, causal,
+                    rope_cos_opt, rope_sin_opt, O, abort_opt);
+    }
+    aud_npu_release(rc, 3u);
+    return rc;
+}
+
+int q4_audio_npu_try_swiglu(q4_audio_npu_domain_t domain,
+                            const float *gate,
+                            const float *up,
+                            uint32_t n_elems,
+                            float *out,
+                            const _Atomic bool *abort_opt) {
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return Q4_AUD_NPU_UNAVAIL;
+    int rc = Q4_AUD_NPU_UNAVAIL;
+    if (b.swiglu) {
+        rc = b.swiglu(b.ctx, domain, gate, up, n_elems, out, abort_opt);
+    }
+    aud_npu_release(rc, 4u);
+    return rc;
+}
+
+int q4_audio_npu_try_layernorm(q4_audio_npu_domain_t domain,
+                               const float *X,
+                               const float *weight,
+                               const float *bias_opt,
+                               uint32_t n_rows,
+                               uint32_t D,
+                               float eps,
+                               float *Y,
+                               const _Atomic bool *abort_opt) {
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    q4_audio_npu_backend_t b;
+    if (!aud_npu_acquire(&b)) return Q4_AUD_NPU_UNAVAIL;
+    int rc = Q4_AUD_NPU_UNAVAIL;
+    if (b.layernorm) {
+        rc = b.layernorm(b.ctx, domain, X, weight, bias_opt, n_rows, D, eps, Y, abort_opt);
+    }
+    aud_npu_release(rc, 5u);
+    return rc;
 }
 
 #if defined(__aarch64__) && defined(__clang__)

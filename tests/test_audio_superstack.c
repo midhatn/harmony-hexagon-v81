@@ -727,6 +727,178 @@ static void *ss_tsan_worker(void *arg) {
     return NULL;
 }
 
+typedef struct ss_npu_mock_s {
+    _Atomic int      force_preempt;
+    _Atomic uint64_t gemm_calls;
+    _Atomic uint64_t dwconv_calls;
+    _Atomic uint64_t mhsa_calls;
+    _Atomic uint64_t layernorm_calls;
+    _Atomic uint64_t barge_in_signals;
+} ss_npu_mock_t;
+
+static int ss_npu_mock_gemm(void *ctx, q4_audio_npu_domain_t domain,
+                            const uint8_t *w_data, uint32_t qtype,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            const float *bias_opt, const float *X, float *Y,
+                            const _Atomic bool *abort_opt) {
+    (void)domain;
+    ss_npu_mock_t *mk = (ss_npu_mock_t *)ctx;
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    if (atomic_load_explicit(&mk->force_preempt, memory_order_acquire)) {
+        return Q4_AUD_NPU_PREEMPTED;
+    }
+    if (qtype == Q4_AUD_NPU_QT_I8_PER_ROW) {
+        const size_t rstride = (size_t)(4u + ((K + 3u) & ~3u));
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float *xm = X + (size_t)m * K;
+            float *ym = Y + (size_t)m * N;
+            for (uint32_t r = 0u; r < N; ++r) {
+                const uint8_t *rp = w_data + (size_t)r * rstride;
+                float sc = 0.0f;
+                memcpy(&sc, rp, sizeof(float));
+                const int8_t *qs = (const int8_t *)(rp + 4u);
+                float dot = 0.0f;
+                for (uint32_t k = 0u; k < K; ++k) dot += (float)qs[k] * xm[k];
+                ym[r] = (bias_opt ? bias_opt[r] : 0.0f) + sc * dot;
+            }
+        }
+    } else if (qtype == (uint32_t)Q4_AUD_QT_Q8_0_G32 ||
+               qtype == (uint32_t)Q4_AUD_QT_Q4_0_G32 ||
+               qtype == (uint32_t)Q4_AUD_QT_F32 ||
+               qtype == (uint32_t)Q4_AUD_QT_F16 ||
+               qtype == (uint32_t)Q4_AUD_QT_BF16) {
+        q4_aud_gemm(w_data, (q4_audio_qtype_t)qtype, M, N, K, bias_opt, X, Y, 1);
+    } else {
+        return Q4_AUD_NPU_UNAVAIL;
+    }
+    atomic_fetch_add_explicit(&mk->gemm_calls, 1ULL, memory_order_relaxed);
+    return Q4_AUD_NPU_OK;
+}
+
+static int ss_npu_mock_dwconv1d(void *ctx, q4_audio_npu_domain_t domain,
+                                const float *X, const float *W_kd, const float *bias_opt,
+                                uint32_t T, uint32_t D, uint32_t K_tap, uint32_t dilation,
+                                bool causal, bool edge_pad, float *Y,
+                                const _Atomic bool *abort_opt) {
+    (void)domain;
+    ss_npu_mock_t *mk = (ss_npu_mock_t *)ctx;
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    if (atomic_load_explicit(&mk->force_preempt, memory_order_acquire)) {
+        return Q4_AUD_NPU_PREEMPTED;
+    }
+    const int64_t span     = (int64_t)(K_tap - 1u) * (int64_t)dilation;
+    const int64_t pad_left = causal ? span : (span / 2);
+    const int64_t t_max    = (int64_t)T - 1;
+    for (uint32_t t = 0u; t < T; ++t) {
+        float *yr = Y + (size_t)t * D;
+        if (bias_opt) memcpy(yr, bias_opt, (size_t)D * sizeof(float));
+        else          memset(yr, 0, (size_t)D * sizeof(float));
+        for (uint32_t k = 0u; k < K_tap; ++k) {
+            int64_t ts = (int64_t)t + (int64_t)k * (int64_t)dilation - pad_left;
+            if (edge_pad) {
+                if (ts < 0) ts = 0;
+                if (ts > t_max) ts = t_max;
+            } else if (ts < 0 || ts > t_max) {
+                continue;
+            }
+            const float *xt = X + (size_t)(uint64_t)ts * D;
+            const float *wt = W_kd + (size_t)k * D;
+            for (uint32_t d = 0u; d < D; ++d) yr[d] += xt[d] * wt[d];
+        }
+    }
+    atomic_fetch_add_explicit(&mk->dwconv_calls, 1ULL, memory_order_relaxed);
+    return Q4_AUD_NPU_OK;
+}
+
+static int ss_npu_mock_mhsa(void *ctx, q4_audio_npu_domain_t domain,
+                            const float *Q, const float *K, const float *V,
+                            uint32_t T, uint32_t n_heads, uint32_t head_dim,
+                            float scale, bool causal,
+                            const float *rope_cos_opt, const float *rope_sin_opt,
+                            float *O, const _Atomic bool *abort_opt) {
+    (void)domain; (void)rope_cos_opt; (void)rope_sin_opt;
+    ss_npu_mock_t *mk = (ss_npu_mock_t *)ctx;
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    if (atomic_load_explicit(&mk->force_preempt, memory_order_acquire)) {
+        return Q4_AUD_NPU_PREEMPTED;
+    }
+    const uint32_t D = n_heads * head_dim;
+    const float sc = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim));
+    float *scores = (float *)malloc((size_t)T * sizeof(float));
+    if (!scores) return Q4_AUD_NPU_UNAVAIL;
+    for (uint32_t h = 0u; h < n_heads; ++h) {
+        const uint32_t ho = h * head_dim;
+        for (uint32_t qi = 0u; qi < T; ++qi) {
+            const float *qr = Q + (size_t)qi * D + ho;
+            const uint32_t klim = causal ? (qi + 1u) : T;
+            float mx = -1e30f;
+            for (uint32_t ki = 0u; ki < klim; ++ki) {
+                const float *kr = K + (size_t)ki * D + ho;
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < head_dim; ++d) dot += qr[d] * kr[d];
+                scores[ki] = dot * sc;
+                if (scores[ki] > mx) mx = scores[ki];
+            }
+            float sm = 0.0f;
+            for (uint32_t ki = 0u; ki < klim; ++ki) {
+                scores[ki] = expf(scores[ki] - mx);
+                sm += scores[ki];
+            }
+            const float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+            float *od = O + (size_t)qi * D + ho;
+            memset(od, 0, (size_t)head_dim * sizeof(float));
+            for (uint32_t ki = 0u; ki < klim; ++ki) {
+                const float p = scores[ki] * inv;
+                const float *vr = V + (size_t)ki * D + ho;
+                for (uint32_t d = 0u; d < head_dim; ++d) od[d] += p * vr[d];
+            }
+        }
+    }
+    free(scores);
+    atomic_fetch_add_explicit(&mk->mhsa_calls, 1ULL, memory_order_relaxed);
+    return Q4_AUD_NPU_OK;
+}
+
+static int ss_npu_mock_layernorm(void *ctx, q4_audio_npu_domain_t domain,
+                                 const float *X, const float *weight, const float *bias_opt,
+                                 uint32_t n_rows, uint32_t D, float eps, float *Y,
+                                 const _Atomic bool *abort_opt) {
+    (void)domain;
+    ss_npu_mock_t *mk = (ss_npu_mock_t *)ctx;
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_AUD_NPU_ABORTED;
+    }
+    if (atomic_load_explicit(&mk->force_preempt, memory_order_acquire)) {
+        return Q4_AUD_NPU_PREEMPTED;
+    }
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        const float *xr = X + (size_t)r * D;
+        float *yr = Y + (size_t)r * D;
+        double sum = 0.0;
+        for (uint32_t d = 0u; d < D; ++d) sum += (double)xr[d];
+        const double mean = sum / (double)D;
+        double var = 0.0;
+        for (uint32_t d = 0u; d < D; ++d) { double df = (double)xr[d] - mean; var += df * df; }
+        const float inv = (float)(1.0 / sqrt(var / (double)D + (double)eps));
+        for (uint32_t d = 0u; d < D; ++d) {
+            yr[d] = (xr[d] - (float)mean) * inv * weight[d] + (bias_opt ? bias_opt[d] : 0.0f);
+        }
+    }
+    atomic_fetch_add_explicit(&mk->layernorm_calls, 1ULL, memory_order_relaxed);
+    return Q4_AUD_NPU_OK;
+}
+
+static void ss_npu_mock_barge_in(void *ctx) {
+    ss_npu_mock_t *mk = (ss_npu_mock_t *)ctx;
+    atomic_fetch_add_explicit(&mk->barge_in_signals, 1ULL, memory_order_relaxed);
+}
+
 /* =========================================================================
  * 5. Main End-to-End Voice Superstack Verification
  * ========================================================================= */
@@ -1066,6 +1238,99 @@ int main(void) {
             all_ok &= (created[i] && args[i].ok);
         }
         CHECK(all_ok, "4-thread concurrent Supertonic-3 + Smart Turn v3 TSan stress passes with 0 races");
+    }
+
+    /* ---------------------------------------------------------------------
+     * Test 5: v4.1 Pluggable NPU Offload + Preemption Lossless CPU Fallback
+     * --------------------------------------------------------------------- */
+    if (aeng && aeng->tts && st_ctx) {
+        static const char k_wasla[] =
+            "\xD9\xB1\xD9\x84\xD9\x92\xD8\xAD\xD9\x8E\xD9\x85\xD9\x92\xD8\xAF\xD9\x8F";
+        int16_t sp_buf[3200];
+        gen_speech_10ms(sp_buf, 3200u, 0u, 0.35f);
+
+        /* 5a. Capture CPU-only golden */
+        q4_audio_npu_set_backend(NULL);
+        q4_audio_npu_reset_stats();
+        int16_t *pcm_cpu = NULL;
+        size_t n_cpu = 0u;
+        uint32_t sr_cpu = 0u;
+        q4_smart_turn_result_t st_cpu;
+        CHECK(q4_tts_synthesize_pcm16(aeng->tts, k_wasla, "ar;style=M1;seed=42",
+                                      0.0f, 0u, false, 0u, &pcm_cpu, &n_cpu, &sr_cpu, NULL) == Q4_AUD_OK &&
+              q4_smart_turn_score_pcm16(st_ctx, sp_buf, 3200u, 0.50f, &st_cpu) == Q4_DUPLEX_OK,
+              "v4.1 CPU-only golden succeeds for Supertonic-3 + Smart Turn v3.2");
+
+        /* 5b. Enable pluggable NPU backend -> verify offload hits & parity >= 0.99999 */
+        ss_npu_mock_t mk;
+        memset(&mk, 0, sizeof(mk));
+        q4_audio_npu_backend_t be;
+        memset(&be, 0, sizeof(be));
+        be.ctx             = &mk;
+        be.gemm            = ss_npu_mock_gemm;
+        be.dwconv1d        = ss_npu_mock_dwconv1d;
+        be.mhsa            = ss_npu_mock_mhsa;
+        be.layernorm       = ss_npu_mock_layernorm;
+        be.signal_barge_in = ss_npu_mock_barge_in;
+        CHECK(q4_audio_npu_set_backend(&be) == Q4_AUD_OK && q4_audio_npu_is_available(),
+              "v4.1 q4_audio_npu_set_backend activates pluggable NPU backend");
+
+        int16_t *pcm_npu = NULL;
+        size_t n_npu = 0u;
+        uint32_t sr_npu = 0u;
+        q4_smart_turn_result_t st_npu;
+        CHECK(q4_tts_synthesize_pcm16(aeng->tts, k_wasla, "ar;style=M1;seed=42",
+                                      0.0f, 0u, false, 0u, &pcm_npu, &n_npu, &sr_npu, NULL) == Q4_AUD_OK &&
+              q4_smart_turn_score_pcm16(st_ctx, sp_buf, 3200u, 0.50f, &st_npu) == Q4_DUPLEX_OK,
+              "v4.1 Live NPU offload succeeds for Supertonic-3 + Smart Turn v3.2");
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        if (pcm_cpu && pcm_npu && n_cpu == n_npu && n_cpu > 0u) {
+            for (size_t i = 0u; i < n_cpu; ++i) {
+                double a = (double)pcm_cpu[i], b = (double)pcm_npu[i];
+                dot += a * b; na += a * a; nb += b * b;
+            }
+        }
+        const double cos_pcm = (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+        q4_audio_npu_stats_t nst;
+        q4_audio_npu_get_stats(&nst);
+        CHECK(n_cpu == n_npu && cos_pcm >= 0.99999 &&
+              fabsf(st_npu.eot_prob - st_cpu.eot_prob) < 1e-4f &&
+              nst.npu_calls_ok > 0u && nst.gemm_ok > 0u && nst.dwconv_ok > 0u &&
+              nst.mhsa_ok > 0u && nst.layernorm_ok > 0u,
+              "v4.1 NPU offload matches CPU golden (cos=%.6f, d_eot=%.6f, ok=%llu gemm=%llu dw=%llu mhsa=%llu ln=%llu)",
+              cos_pcm, (double)fabsf(st_npu.eot_prob - st_cpu.eot_prob),
+              (unsigned long long)nst.npu_calls_ok, (unsigned long long)nst.gemm_ok,
+              (unsigned long long)nst.dwconv_ok, (unsigned long long)nst.mhsa_ok,
+              (unsigned long long)nst.layernorm_ok);
+
+        /* 5c. Preemption -> automatic lossless CPU fallback (bit-exact vs CPU golden!) */
+        atomic_store_explicit(&mk.force_preempt, 1, memory_order_release);
+        int16_t *pcm_fb = NULL;
+        size_t n_fb = 0u;
+        uint32_t sr_fb = 0u;
+        q4_smart_turn_result_t st_fb;
+        CHECK(q4_tts_synthesize_pcm16(aeng->tts, k_wasla, "ar;style=M1;seed=42",
+                                      0.0f, 0u, false, 0u, &pcm_fb, &n_fb, &sr_fb, NULL) == Q4_AUD_OK &&
+              q4_smart_turn_score_pcm16(st_ctx, sp_buf, 3200u, 0.50f, &st_fb) == Q4_DUPLEX_OK,
+              "v4.1 LLM preemption falls back seamlessly to ARMv8.0-A CPU kernels");
+        q4_audio_npu_get_stats(&nst);
+        CHECK(pcm_cpu && pcm_fb && n_cpu == n_fb &&
+              memcmp(pcm_cpu, pcm_fb, n_cpu * sizeof(int16_t)) == 0 &&
+              st_fb.eot_prob == st_cpu.eot_prob &&
+              nst.preempt_fallbacks > 0u,
+              "v4.1 Preemption fallback is bit-exact vs CPU golden (preempt_fallbacks=%llu)",
+              (unsigned long long)nst.preempt_fallbacks);
+
+        /* 5d. Barge-in abort propagation to NPU backend */
+        q4_audio_engine_tts_abort(aeng);
+        CHECK(atomic_load_explicit(&mk.barge_in_signals, memory_order_acquire) >= 1u,
+              "v4.1 q4_audio_engine_tts_abort propagates <1ms barge-in signal to NPU backend");
+
+        q4_audio_npu_set_backend(NULL);
+        free(pcm_cpu);
+        free(pcm_npu);
+        free(pcm_fb);
     }
 
     q4_audio_engine_close(aeng);

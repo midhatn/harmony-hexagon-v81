@@ -16,10 +16,12 @@
 #define Q4_CDSP_HYPERVISOR_HOST_H
 
 #include "q4_cdsp_hypervisor.h"
+#include "q4_ipc.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -84,6 +86,7 @@ typedef struct q4_hyp_host_stats_s {
     uint64_t             max_switch_us;
     uint64_t             last_preempt_us;
     uint64_t             max_preempt_us;
+    uint64_t             barge_in_aborts;
 } q4_hyp_host_stats_t;
 
 typedef struct q4_hyp_host_coord_s {
@@ -121,6 +124,11 @@ typedef struct q4_hyp_host_coord_s {
     _Atomic uint32_t      preempt_requester_id;
     _Atomic uint64_t      preempt_requested_us;
     _Atomic uint64_t      preempt_deadline_us;
+
+    /* Lock-free < 1 ms external/local barge-in abort state */
+    _Atomic uintptr_t     ext_abort_flag_addr;
+    _Atomic uint32_t      local_abort_flag;
+    _Atomic uint64_t      barge_in_aborts;
 
     /* Idle power & vote accounting (protected by mu) */
     uint32_t              idle_timeout_ms;
@@ -194,6 +202,186 @@ int  q4_hyp_host_get_stats(q4_hyp_host_coord_t *hc,
 
 /* Monotonic host timestamp helper in microseconds. */
 uint64_t q4_hyp_host_monotonic_us(void);
+
+/* Lock-free < 1 ms external/local barge-in abort flag controls. */
+void q4_hyp_host_bind_abort_flag(q4_hyp_host_coord_t *hc, const uint32_t *ext_abort_flag_opt);
+void q4_hyp_host_trigger_abort(q4_hyp_host_coord_t *hc);
+void q4_hyp_host_clear_abort(q4_hyp_host_coord_t *hc);
+bool q4_hyp_host_is_aborted(const q4_hyp_host_coord_t *hc);
+
+/* =========================================================================
+ * v4.1 Track 5C-Audio: Injectable Host Audio HMX Transport Bridge
+ *
+ * Connects q4_hyp_host_coord_t + any pluggable q4_cmd_t/q4_cpl_t transport
+ * (FastRPC ring, in-process DSP emulator, or simulator harness) to src_audio/
+ * with ZERO hard dependency on src/fastrpc_bridge.c or extra DT_NEEDED!
+ * ========================================================================= */
+
+typedef int (*q4_hyp_host_submit_cmd_fn_t)(void *transport_ctx,
+                                           const q4_cmd_t *cmd,
+                                           q4_cpl_t *out_cpl);
+
+typedef struct q4_hyp_host_audio_bridge_stats_s {
+    uint64_t ops_submitted;
+    uint64_t ops_ok;
+    uint64_t ops_preempted;
+    uint64_t ops_aborted;
+    uint64_t ops_fallback;
+    uint64_t total_dsp_pcycles;
+} q4_hyp_host_audio_bridge_stats_t;
+
+typedef struct q4_hyp_host_audio_bridge_s {
+    q4_hyp_host_coord_t        *coord;
+    q4_hyp_host_submit_cmd_fn_t submit_cmd;
+    void                       *transport_ctx;
+    uint32_t                    owner_id_base;
+    uint32_t                    acquire_timeout_ms;
+    uint32_t                    default_flags; /* e.g. Q4_AUD_HMX_FLAG_AUTO_LEASE | NOP */
+    _Atomic uint32_t            enabled;
+    _Atomic uint64_t            cmd_seq;
+
+    /* Dedicated 128B cacheline for < 1 ms host -> cDSP external barge-in abort flag */
+#ifdef __cplusplus
+    alignas(128) uint32_t       dsp_abort_flag;
+#else
+    _Alignas(128) uint32_t      dsp_abort_flag;
+#endif
+    uint8_t                     pad_abort[128 - sizeof(uint32_t)];
+
+    /* TSan-clean lock-free telemetry */
+    _Atomic uint64_t            ops_submitted;
+    _Atomic uint64_t            ops_ok;
+    _Atomic uint64_t            ops_preempted;
+    _Atomic uint64_t            ops_aborted;
+    _Atomic uint64_t            ops_fallback;
+    _Atomic uint64_t            total_dsp_pcycles;
+} q4_hyp_host_audio_bridge_t;
+
+int  q4_hyp_host_audio_bridge_init(q4_hyp_host_audio_bridge_t *br,
+                                   q4_hyp_host_coord_t *coord,
+                                   q4_hyp_host_submit_cmd_fn_t submit_cmd,
+                                   void *transport_ctx,
+                                   uint32_t owner_id_base,
+                                   uint32_t acquire_timeout_ms);
+void q4_hyp_host_audio_bridge_set_enabled(q4_hyp_host_audio_bridge_t *br, bool enabled);
+void q4_hyp_host_audio_bridge_get_stats(const q4_hyp_host_audio_bridge_t *br,
+                                        q4_hyp_host_audio_bridge_stats_t *out_stats);
+void q4_hyp_host_audio_bridge_signal_barge_in(void *ctx);
+void q4_hyp_host_audio_bridge_clear_barge_in(void *ctx);
+
+/* Direct op entrypoints matching src_audio/q4_audio_format.h q4_audio_npu_backend_t */
+int  q4_hyp_host_audio_bridge_gemm(void *ctx,
+                                   uint32_t domain,
+                                   const uint8_t *w_data,
+                                   uint32_t qtype,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t K,
+                                   const float *bias_opt,
+                                   const float *X,
+                                   float *Y,
+                                   const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_dwconv1d(void *ctx,
+                                       uint32_t domain,
+                                       const float *X,
+                                       const float *W_kd,
+                                       const float *bias_opt,
+                                       uint32_t T,
+                                       uint32_t D,
+                                       uint32_t K_tap,
+                                       uint32_t dilation,
+                                       bool causal,
+                                       bool edge_pad,
+                                       float *Y,
+                                       const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_mhsa(void *ctx,
+                                   uint32_t domain,
+                                   const float *Q,
+                                   const float *K,
+                                   const float *V,
+                                   uint32_t T,
+                                   uint32_t n_heads,
+                                   uint32_t head_dim,
+                                   float scale,
+                                   bool causal,
+                                   const float *rope_cos_opt,
+                                   const float *rope_sin_opt,
+                                   float *O,
+                                   const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_swiglu(void *ctx,
+                                     uint32_t domain,
+                                     const float *gate,
+                                     const float *up,
+                                     uint32_t n_elems,
+                                     float *out,
+                                     const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_layernorm(void *ctx,
+                                        uint32_t domain,
+                                        const float *X,
+                                        const float *weight,
+                                        const float *bias_opt,
+                                        uint32_t n_rows,
+                                        uint32_t D,
+                                        float eps,
+                                        float *Y,
+                                        const _Atomic bool *abort_opt);
+
+#ifdef Q4_AUDIO_FORMAT_H
+static inline int q4_hyp_host_audio_thunk_gemm(void *ctx, q4_audio_npu_domain_t domain,
+                                               const uint8_t *w_data, uint32_t qtype,
+                                               uint32_t M, uint32_t N, uint32_t K,
+                                               const float *bias_opt, const float *X, float *Y,
+                                               const _Atomic bool *abort_opt) {
+    return q4_hyp_host_audio_bridge_gemm(ctx, (uint32_t)domain, w_data, qtype,
+                                         M, N, K, bias_opt, X, Y, abort_opt);
+}
+static inline int q4_hyp_host_audio_thunk_dwconv1d(void *ctx, q4_audio_npu_domain_t domain,
+                                                   const float *X, const float *W_kd,
+                                                   const float *bias_opt,
+                                                   uint32_t T, uint32_t D, uint32_t K_tap,
+                                                   uint32_t dilation, bool causal, bool edge_pad,
+                                                   float *Y, const _Atomic bool *abort_opt) {
+    return q4_hyp_host_audio_bridge_dwconv1d(ctx, (uint32_t)domain, X, W_kd, bias_opt,
+                                             T, D, K_tap, dilation, causal, edge_pad, Y, abort_opt);
+}
+static inline int q4_hyp_host_audio_thunk_mhsa(void *ctx, q4_audio_npu_domain_t domain,
+                                               const float *Q, const float *K, const float *V,
+                                               uint32_t T, uint32_t n_heads, uint32_t head_dim,
+                                               float scale, bool causal,
+                                               const float *rope_cos_opt, const float *rope_sin_opt,
+                                               float *O, const _Atomic bool *abort_opt) {
+    return q4_hyp_host_audio_bridge_mhsa(ctx, (uint32_t)domain, Q, K, V,
+                                         T, n_heads, head_dim, scale, causal,
+                                         rope_cos_opt, rope_sin_opt, O, abort_opt);
+}
+static inline int q4_hyp_host_audio_thunk_swiglu(void *ctx, q4_audio_npu_domain_t domain,
+                                                 const float *gate, const float *up,
+                                                 uint32_t n_elems, float *out,
+                                                 const _Atomic bool *abort_opt) {
+    return q4_hyp_host_audio_bridge_swiglu(ctx, (uint32_t)domain, gate, up,
+                                           n_elems, out, abort_opt);
+}
+static inline int q4_hyp_host_audio_thunk_layernorm(void *ctx, q4_audio_npu_domain_t domain,
+                                                    const float *X, const float *weight,
+                                                    const float *bias_opt,
+                                                    uint32_t n_rows, uint32_t D, float eps,
+                                                    float *Y, const _Atomic bool *abort_opt) {
+    return q4_hyp_host_audio_bridge_layernorm(ctx, (uint32_t)domain, X, weight, bias_opt,
+                                              n_rows, D, eps, Y, abort_opt);
+}
+static inline void q4_hyp_host_audio_bind_backend(q4_hyp_host_audio_bridge_t *br,
+                                                  q4_audio_npu_backend_t *out_b) {
+    if (!out_b) return;
+    out_b->ctx             = br;
+    out_b->gemm            = q4_hyp_host_audio_thunk_gemm;
+    out_b->dwconv1d        = q4_hyp_host_audio_thunk_dwconv1d;
+    out_b->mhsa            = q4_hyp_host_audio_thunk_mhsa;
+    out_b->swiglu          = q4_hyp_host_audio_thunk_swiglu;
+    out_b->layernorm       = q4_hyp_host_audio_thunk_layernorm;
+    out_b->signal_barge_in = q4_hyp_host_audio_bridge_signal_barge_in;
+    out_b->clear_barge_in  = q4_hyp_host_audio_bridge_clear_barge_in;
+}
+#endif /* Q4_AUDIO_FORMAT_H */
 
 #ifdef __cplusplus
 }

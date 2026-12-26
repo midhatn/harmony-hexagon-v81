@@ -960,10 +960,19 @@ int q4_hyp_vtcm_plan_modality(uintptr_t vtcm_base,
     return rc;
 }
 
+static inline int hyp_streq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && (*a == *b)) {
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
 static const q4_hyp_vtcm_region_t *hyp_find_region(const q4_hyp_vtcm_plan_t *plan,
                                                    const char *name) {
     for (uint32_t i = 0u; i < plan->region_count; ++i) {
-        if (plan->regions[i].name && strcmp(plan->regions[i].name, name) == 0) {
+        if (plan->regions[i].name && hyp_streq(plan->regions[i].name, name)) {
             return &plan->regions[i];
         }
     }
@@ -1513,6 +1522,42 @@ bool q4_hyp_should_yield(const q4_cdsp_hypervisor_t *h,
         return (req_id != lease->owner_id);
     }
     return true;
+}
+
+void q4_hyp_bind_abort_flag(q4_cdsp_hypervisor_t *h, const uint32_t *ext_abort_flag_opt) {
+    if (!h) return;
+    atomic_store_explicit(&h->ext_abort_flag_addr, (uintptr_t)ext_abort_flag_opt, memory_order_release);
+}
+
+void q4_hyp_trigger_abort(q4_cdsp_hypervisor_t *h) {
+    if (!h) return;
+    atomic_store_explicit(&h->local_abort_flag, 1u, memory_order_release);
+}
+
+void q4_hyp_clear_abort(q4_cdsp_hypervisor_t *h) {
+    if (!h) return;
+    atomic_store_explicit(&h->local_abort_flag, 0u, memory_order_release);
+}
+
+bool q4_hyp_should_abort(q4_cdsp_hypervisor_t *h) {
+    if (!h) return false;
+    if (atomic_load_explicit(&h->local_abort_flag, memory_order_acquire) != 0u) {
+        atomic_fetch_add_explicit(&h->barge_in_aborts, 1u, memory_order_relaxed);
+        return true;
+    }
+    const uintptr_t ext_va = atomic_load_explicit(&h->ext_abort_flag_addr, memory_order_acquire);
+    if (ext_va != (uintptr_t)0u) {
+        const uint32_t *flag_ptr = (const uint32_t *)ext_va;
+        if (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) != 0u) {
+            atomic_fetch_add_explicit(&h->barge_in_aborts, 1u, memory_order_relaxed);
+            return true;
+        }
+    }
+    if (h->ops.poll_ext_abort && h->ops.poll_ext_abort(h->ops_ctx) != 0u) {
+        atomic_fetch_add_explicit(&h->barge_in_aborts, 1u, memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 int q4_hyp_enter_idle_power(q4_cdsp_hypervisor_t *h, uint64_t now_us) {
