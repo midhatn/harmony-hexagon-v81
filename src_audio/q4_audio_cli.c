@@ -7,6 +7,7 @@
 
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
+#include "q4_audio_pipeline.h"
 #include "q4_tts_supertonic3.h"
 #include "q4_eager_duplex.h"
 
@@ -270,7 +271,38 @@ static int cli_run_duplex_sim(q4_smart_turn_ctx_t *st_ctx,
     return 0;
 }
 
+#if defined(__ANDROID__)
+/* Standalone CLI single-threaded startup only (before any worker threads exist):
+ * populate default read-only system/vendor FastRPC library search paths if unset. */
+static void cli_configure_cdsp_env_single_threaded(void) {
+    static const char *const k_sys = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+    const char *dir = getenv("HARMONY_AUDIO_DSP_LIB_DIR");
+    if (!dir || !dir[0]) dir = getenv("HARMONY_DSP_LIB_DIR");
+    const char *cur_c = getenv("CDSP_LIBRARY_PATH");
+    const char *cur_a = getenv("ADSP_LIBRARY_PATH");
+    char buf[1024];
+    if (dir && dir[0]) {
+        if (!cur_c || !cur_c[0]) {
+            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
+                (void)setenv("CDSP_LIBRARY_PATH", buf, 0);
+            }
+        }
+        if (!cur_a || !cur_a[0]) {
+            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
+                (void)setenv("ADSP_LIBRARY_PATH", buf, 0);
+            }
+        }
+    } else {
+        if (!cur_c || !cur_c[0]) (void)setenv("CDSP_LIBRARY_PATH", k_sys, 0);
+        if (!cur_a || !cur_a[0]) (void)setenv("ADSP_LIBRARY_PATH", k_sys, 0);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
+#if defined(__ANDROID__)
+    cli_configure_cdsp_env_single_threaded();
+#endif
     const char *asr_path        = NULL;
     const char *tts_path        = NULL;
     const char *smart_turn_path = NULL;
@@ -355,12 +387,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* v4.1 GAP-1: Auto-wire live Hexagon CDSP HMX audio offload (respects
+     * HARMONY_VOICE_NPU_OFFLOAD; falls back gracefully to CPU NEON if absent). */
+    (void)q4_audio_npu_auto_acquire();
+
     q4_smart_turn_ctx_t *st_ctx = NULL;
     char err[256] = {0};
     if (smart_turn_path && smart_turn_path[0]) {
         int strc = q4_smart_turn_open(smart_turn_path, verify, threads, &st_ctx, err, sizeof(err));
         if (strc != Q4_DUPLEX_OK || !st_ctx) {
             fprintf(stderr, "[q4-audio] smart-turn open failed (rc=%d): %s\n", strc, err);
+            q4_audio_npu_auto_release();
             return 1;
         }
     }
@@ -371,6 +408,7 @@ int main(int argc, char **argv) {
         if (rc != Q4_AUD_OK) {
             fprintf(stderr, "[q4-audio] open failed (rc=%d): %s\n", rc, err);
             q4_smart_turn_close(st_ctx);
+            q4_audio_npu_auto_release();
             return 1;
         }
     }
@@ -378,6 +416,16 @@ int main(int argc, char **argv) {
     if (show_caps && eng) {
         char caps[1536];
         if (q4_audio_engine_get_capabilities_json(eng, caps, sizeof(caps)) == Q4_AUD_OK) {
+            const size_t blen = strlen(caps);
+            if (blen >= 2u && caps[blen - 1u] == '}' && strstr(caps, "\"npu_audio_hmx\"") == NULL) {
+                const char *tag = q4_aud_npu_dispatch_available()
+                                ? ",\"npu_audio_hmx\":true}"
+                                : ",\"npu_audio_hmx\":false}";
+                const size_t tlen = strlen(tag);
+                if (blen - 1u + tlen < sizeof(caps)) {
+                    memcpy(caps + blen - 1u, tag, tlen + 1u);
+                }
+            }
             printf("%s\n", caps);
         }
         if (st_ctx) {
@@ -390,14 +438,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    int exit_rc = 0;
+
     if (asr_path && wav_in && eng) {
         q4_asr_result_t res;
         int rc = q4_asr_transcribe_wav(eng->asr, wav_in, lang_hint, &res);
         if (rc != Q4_AUD_OK) {
             fprintf(stderr, "[q4-audio] transcribe failed (rc=%d)\n", rc);
-            q4_audio_engine_close(eng);
-            q4_smart_turn_close(st_ctx);
-            return 1;
+            exit_rc = 1;
+            goto cli_cleanup;
         }
         printf("language=%s audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f tokens=%u segments=%u\n%s\n",
                res.language, res.audio_sec, res.elapsed_ms, res.rtf, res.n_tokens,
@@ -427,9 +476,8 @@ int main(int argc, char **argv) {
             if (rc != Q4_AUD_OK) {
                 free(acc.pcm);
                 fprintf(stderr, "[q4-audio] stream synthesize failed (rc=%d)\n", rc);
-                q4_audio_engine_close(eng);
-                q4_smart_turn_close(st_ctx);
-                return 1;
+                exit_rc = 1;
+                goto cli_cleanup;
             }
             printf("ok_stream model=%s out=%s sr=%u chunks=%u samples=%zu steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
                    q4_tts_model_name(eng->tts), wav_out ? wav_out : "(none)",
@@ -449,9 +497,8 @@ int main(int argc, char **argv) {
             free(pcm16);
             if (rc != Q4_AUD_OK) {
                 fprintf(stderr, "[q4-audio] synthesize failed (rc=%d)\n", rc);
-                q4_audio_engine_close(eng);
-                q4_smart_turn_close(st_ctx);
-                return 1;
+                exit_rc = 1;
+                goto cli_cleanup;
             }
             printf("ok out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
                    wav_out, q4_tts_model_name(eng->tts), st.sample_rate, st.n_frames, st.n_steps,
@@ -461,9 +508,8 @@ int main(int argc, char **argv) {
                                           eff_speed, eff_steps, midpoint, &st);
             if (rc != Q4_AUD_OK) {
                 fprintf(stderr, "[q4-audio] synthesize failed (rc=%d)\n", rc);
-                q4_audio_engine_close(eng);
-                q4_smart_turn_close(st_ctx);
-                return 1;
+                exit_rc = 1;
+                goto cli_cleanup;
             }
             printf("ok out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
                    wav_out, q4_tts_model_name(eng->tts), st.sample_rate, st.n_frames, st.n_steps,
@@ -482,9 +528,8 @@ int main(int argc, char **argv) {
                                           eff_speed, eff_steps, midpoint, &st2);
         if (rc != Q4_AUD_OK) {
             fprintf(stderr, "[q4-audio] synthesize2 failed (rc=%d)\n", rc);
-            q4_audio_engine_close(eng);
-            q4_smart_turn_close(st_ctx);
-            return 1;
+            exit_rc = 1;
+            goto cli_cleanup;
         }
         printf("ok2 out=%s model=%s sr=%u frames=%u steps=%u audio_sec=%.3f elapsed_ms=%.2f rtf=%.4f\n",
                wav_out2, q4_tts_model_name(eng->tts), st2.sample_rate, st2.n_frames, st2.n_steps,
@@ -496,9 +541,8 @@ int main(int argc, char **argv) {
         int wrc = q4_aud_wav_read_mono(wav_in, &wav);
         if (wrc != Q4_AUD_OK || !wav.samples) {
             fprintf(stderr, "[q4-audio] smart-turn read wav failed (rc=%d)\n", wrc);
-            q4_audio_engine_close(eng);
-            q4_smart_turn_close(st_ctx);
-            return 1;
+            exit_rc = 1;
+            goto cli_cleanup;
         }
         float *pcm16k = wav.samples;
         size_t n16k   = wav.n_samples;
@@ -509,9 +553,8 @@ int main(int argc, char **argv) {
             free(wav.samples);
             if (rrc != Q4_AUD_OK || !rs) {
                 fprintf(stderr, "[q4-audio] smart-turn resample failed (rc=%d)\n", rrc);
-                q4_audio_engine_close(eng);
-                q4_smart_turn_close(st_ctx);
-                return 1;
+                exit_rc = 1;
+                goto cli_cleanup;
             }
             pcm16k = rs;
             n16k   = rn;
@@ -521,22 +564,22 @@ int main(int argc, char **argv) {
         free(pcm16k);
         if (src != Q4_DUPLEX_OK) {
             fprintf(stderr, "[q4-audio] smart-turn predict failed (rc=%d)\n", src);
-            q4_audio_engine_close(eng);
-            q4_smart_turn_close(st_ctx);
-            return 1;
+            exit_rc = 1;
+            goto cli_cleanup;
         }
         printf("smart_turn eot_prob=%.6f is_complete=%d thresh=%.2f frames=%u mel_ms=%.2f infer_ms=%.2f total_ms=%.2f\n",
                sres.eot_prob, sres.is_complete ? 1 : 0, eot_thresh,
                sres.frames_used, sres.mel_ms, sres.infer_ms, sres.total_ms);
     }
 
-    int exit_rc = 0;
     if (duplex_sim) {
         exit_rc = cli_run_duplex_sim(st_ctx, wav_in, lang_hint);
     }
 
+cli_cleanup:
     q4_audio_engine_close(eng);
     q4_smart_turn_close(st_ctx);
+    q4_audio_npu_auto_release();
     return exit_rc;
 }
 

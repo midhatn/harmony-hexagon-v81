@@ -53,6 +53,10 @@
 #pragma GCC target("arch=armv8-a")
 #endif
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /* =========================================================================
  * 1. Safety Limits & Static Lookup Tables
  * ========================================================================= */
@@ -68,6 +72,12 @@
 #define ST3_MAX_THREADS       8
 #define ST3_INDEXER_LEN       65536u
 #define ST3_DEFAULT_SEED      0x53543332303236ULL
+#define ST3_VOC_FIRST_CHUNK   16u   /* 186 ms @ 44.1 kHz (multiple of 4 for 4-row Q8 GEMM) */
+#define ST3_VOC_STEADY_CHUNK  64u   /* 743 ms @ 44.1 kHz (low dispatch overhead, fast steady RTF) */
+#define ST3_RS_PHASES         256u
+#define ST3_RS_TAPS           24u   /* 6x ARMv8.0-A NEON float32x4 vectors (0 ISA leaks) */
+#define ST3_RS_LEFT           11
+#define ST3_RS_RIGHT          12
 
 static const char *const k_st3_langs[32] = {
     "en", "ko", "ja", "ar", "bg", "cs", "da", "de",
@@ -488,6 +498,33 @@ typedef struct st3_tensor_idx_s {
     const q4_audio_tensor_entry_t *te;
 } st3_tensor_idx_t;
 
+typedef struct st3_gemm_task_s st3_gemm_task_t;
+
+typedef struct st3_pool_s {
+    pthread_mutex_t        mu;
+    pthread_cond_t         cv_work;
+    pthread_cond_t         cv_done;
+    pthread_t              threads[ST3_MAX_THREADS];
+    int                    n_workers;
+    int                    active_workers;
+    bool                   sync_init;
+    bool                   stop;
+    uint64_t               epoch;
+    uint32_t               pending;
+    const st3_gemm_task_t *tasks;
+    _Atomic bool           busy;
+    /* Reusable activation quantization scratch (0 B leaked on close / dontneed) */
+    int8_t                *xq_buf;
+    size_t                 xq_cap;
+    float                 *xs_buf;
+    size_t                 xs_cap;
+} st3_pool_t;
+
+typedef struct st3_pool_warg_s {
+    st3_pool_t *pool;
+    int         wid;
+} st3_pool_warg_t;
+
 struct q4_tts_st3_ctx_s {
     /* mmap / file backing */
     int                      fd;
@@ -594,6 +631,16 @@ struct q4_tts_st3_ctx_s {
 
     /* Lock-free atomic abort flag */
     _Atomic bool abort_requested;
+
+    /* Per-context persistent GEMM worker pool & reusable scratch (zero global mutable state) */
+    st3_pool_t      pool;
+    st3_pool_warg_t pool_wargs[ST3_MAX_THREADS];
+
+    /* Last streaming utterance telemetry (TTFA, vocoder chunks, native 44.1 kHz bypass) */
+    _Atomic uint64_t last_stream_ttfa_ns;
+    _Atomic uint32_t last_stream_voc_chunks;
+    _Atomic bool     last_stream_native_bypass;
+    _Atomic bool     has_stream_stats;
 };
 
 /* =========================================================================
@@ -621,7 +668,8 @@ static inline float st3_dot_f32(const float *a, const float *b, uint32_t n) {
 }
 
 static void st3_quantize_act_q8(const float *x, uint32_t K, int8_t *xq, float *xs) {
-    const uint32_t nb = (K + 31u) >> 5;
+    if (K == 0u || !x || !xq || !xs) return;
+    const uint32_t nb = ((K - 1u) >> 5) + 1u;
     for (uint32_t b = 0u; b < nb; b++) {
         const uint32_t base = b * 32u;
         const uint32_t lim = (base + 32u <= K) ? 32u : (K - base);
@@ -750,7 +798,7 @@ static inline float st3_dot_row_generic(const uint8_t *w_row,
     return 0.0f;
 }
 
-typedef struct st3_gemm_task_s {
+struct st3_gemm_task_s {
     const st3_mat_t *W;
     const float     *bias;
     const float     *X;
@@ -762,7 +810,7 @@ typedef struct st3_gemm_task_s {
     uint32_t         n_end;
     size_t           w_stride;
     uint32_t         nb;
-} st3_gemm_task_t;
+};
 
 static void st3_gemm_q8_worker_rows(const st3_gemm_task_t *t) {
     const uint32_t N = t->W->rows;
@@ -903,6 +951,112 @@ static void *st3_gemm_worker(void *arg) {
 }
 
 static _Thread_local const _Atomic bool *t_st3_abort_flag = NULL;
+static _Thread_local q4_tts_st3_ctx_t   *t_st3_active_ctx = NULL;
+
+static void *st3_pool_worker_main(void *arg) {
+    const st3_pool_warg_t *wa = (const st3_pool_warg_t *)arg;
+    st3_pool_t *p = wa->pool;
+    const int wid = wa->wid;
+    uint64_t my_epoch = 0ULL;
+
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->stop && p->epoch == my_epoch) {
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->stop) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        my_epoch = p->epoch;
+        const bool do_work = (wid < p->active_workers);
+        st3_gemm_task_t task;
+        if (do_work) {
+            task = p->tasks[wid];
+        }
+        pthread_mutex_unlock(&p->mu);
+
+        if (!do_work) continue;
+
+        st3_gemm_worker((void *)&task);
+
+        pthread_mutex_lock(&p->mu);
+        if (p->pending > 0u) {
+            p->pending--;
+            if (p->pending == 0u) {
+                pthread_cond_signal(&p->cv_done);
+            }
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+/* Stop and join worker threads only; NEVER frees reusable xq_buf/xs_buf scratch
+ * (which may currently be live in st3_gemm() if growing/rebuilding workers). */
+static void st3_pool_stop_workers(st3_pool_t *p) {
+    if (!p || !p->sync_init) return;
+    if (p->n_workers > 0) {
+        pthread_mutex_lock(&p->mu);
+        p->stop = true;
+        p->active_workers = 0;
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+        for (int i = 0; i < p->n_workers; i++) {
+            pthread_join(p->threads[i], NULL);
+        }
+        p->n_workers = 0;
+    }
+    pthread_cond_destroy(&p->cv_done);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_mutex_destroy(&p->mu);
+    p->sync_init = false;
+    p->active_workers = 0;
+}
+
+static void st3_pool_destroy(st3_pool_t *p) {
+    if (!p) return;
+    st3_pool_stop_workers(p);
+    free(p->xq_buf); p->xq_buf = NULL; p->xq_cap = 0u;
+    free(p->xs_buf); p->xs_buf = NULL; p->xs_cap = 0u;
+}
+
+static bool st3_pool_ensure_workers(q4_tts_st3_ctx_t *ctx, int want_workers) {
+    st3_pool_t *p = &ctx->pool;
+    if (want_workers <= 0) return true;
+    if (want_workers >= ST3_MAX_THREADS) want_workers = ST3_MAX_THREADS - 1;
+    /* Reuse existing persistent workers without teardown when pool >= want_workers */
+    if (p->sync_init && p->n_workers >= want_workers) return true;
+    if (p->sync_init) {
+        st3_pool_stop_workers(p);
+    }
+    if (pthread_mutex_init(&p->mu, NULL) != 0) return false;
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        pthread_mutex_destroy(&p->mu);
+        return false;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+        return false;
+    }
+    p->sync_init      = true;
+    p->stop           = false;
+    p->epoch          = 0ULL;
+    p->pending        = 0u;
+    p->n_workers      = 0;
+    p->active_workers = 0;
+    for (int i = 0; i < want_workers; i++) {
+        ctx->pool_wargs[i].pool = p;
+        ctx->pool_wargs[i].wid  = i;
+        if (pthread_create(&p->threads[i], NULL, st3_pool_worker_main, &ctx->pool_wargs[i]) != 0) {
+            st3_pool_stop_workers(p);
+            return false;
+        }
+        p->n_workers = i + 1;
+    }
+    return true;
+}
 
 /* Y[M, N] = bias[N] + X[M, K] @ W[N, K]^T */
 static int st3_gemm(const st3_mat_t *W,
@@ -923,17 +1077,56 @@ static int st3_gemm(const st3_mat_t *W,
         if (nrc == Q4_AUD_NPU_ABORTED) return Q4_AUD_ERR_ABORT;
     }
     const size_t w_stride = st3_row_stride(W->qtype, K);
-    const uint32_t nb = (K + 31u) >> 5;
+    const uint32_t nb = ((K - 1u) >> 5) + 1u;
+
+    q4_tts_st3_ctx_t *pctx = t_st3_active_ctx;
+    bool own_pool = false;
+    if (pctx != NULL && !atomic_exchange_explicit(&pctx->pool.busy, true, memory_order_acq_rel)) {
+        own_pool = true;
+    }
 
     int8_t *Xq = NULL;
     float  *Xs = NULL;
+    bool    heap_act = false;
     if (W->qtype == Q4_AUD_QT_Q8_0_G32) {
-        Xq = (int8_t *)st3_calloc_checked((size_t)M * (size_t)nb, 32u);
-        Xs = (float *)st3_calloc_checked((size_t)M * (size_t)nb, sizeof(float));
-        if (!Xq || !Xs) {
-            free(Xq);
-            free(Xs);
+        size_t m_nb = 0u, need_xq = 0u, need_xs = 0u;
+        if (!st3_mul_size((size_t)M, (size_t)nb, &m_nb) || m_nb == 0u ||
+            !st3_mul_size(m_nb, 32u, &need_xq) ||
+            !st3_mul_size(m_nb, sizeof(float), &need_xs)) {
+            if (own_pool) atomic_store_explicit(&pctx->pool.busy, false, memory_order_release);
             return Q4_AUD_ERR_OOM;
+        }
+        if (own_pool) {
+            st3_pool_t *pl = &pctx->pool;
+            if (!pl->xq_buf || need_xq > pl->xq_cap) {
+                int8_t *nbuf = (int8_t *)realloc(pl->xq_buf, need_xq);
+                if (!nbuf) {
+                    atomic_store_explicit(&pl->busy, false, memory_order_release);
+                    return Q4_AUD_ERR_OOM;
+                }
+                pl->xq_buf = nbuf;
+                pl->xq_cap = need_xq;
+            }
+            if (!pl->xs_buf || need_xs > pl->xs_cap) {
+                float *nbuf = (float *)realloc(pl->xs_buf, need_xs);
+                if (!nbuf) {
+                    atomic_store_explicit(&pl->busy, false, memory_order_release);
+                    return Q4_AUD_ERR_OOM;
+                }
+                pl->xs_buf = nbuf;
+                pl->xs_cap = need_xs;
+            }
+            Xq = pl->xq_buf;
+            Xs = pl->xs_buf;
+        } else {
+            Xq = (int8_t *)malloc(need_xq);
+            Xs = (float *)malloc(need_xs);
+            if (!Xq || !Xs) {
+                free(Xq);
+                free(Xs);
+                return Q4_AUD_ERR_OOM;
+            }
+            heap_act = true;
         }
         for (uint32_t m = 0u; m < M; m++) {
             st3_quantize_act_q8(X + (size_t)m * K, K,
@@ -951,6 +1144,32 @@ static int st3_gemm(const st3_mat_t *W,
     if (nt <= 1) {
         st3_gemm_task_t task = { W, bias_opt, X, Xq, Xs, Y, M, 0u, N, w_stride, nb };
         st3_gemm_worker(&task);
+    } else if (own_pool && st3_pool_ensure_workers(pctx, nt - 1)) {
+        st3_pool_t *pl = &pctx->pool;
+        st3_gemm_task_t tasks[ST3_MAX_THREADS];
+        for (int i = 0; i < nt; i++) {
+            const uint32_t n0 = (uint32_t)(((uint64_t)N * (uint64_t)i) / (uint64_t)nt);
+            const uint32_t n1 = (uint32_t)(((uint64_t)N * (uint64_t)(i + 1)) / (uint64_t)nt);
+            tasks[i] = (st3_gemm_task_t){ W, bias_opt, X, Xq, Xs, Y, M, n0, n1, w_stride, nb };
+        }
+        pthread_mutex_lock(&pl->mu);
+        pl->tasks          = tasks;
+        pl->active_workers = nt - 1;
+        pl->pending        = (uint32_t)(nt - 1);
+        pl->epoch++;
+        pthread_cond_broadcast(&pl->cv_work);
+        pthread_mutex_unlock(&pl->mu);
+
+        /* Run last slice on caller thread */
+        st3_gemm_worker(&tasks[nt - 1]);
+
+        pthread_mutex_lock(&pl->mu);
+        while (pl->pending > 0u) {
+            pthread_cond_wait(&pl->cv_done, &pl->mu);
+        }
+        pl->tasks          = NULL;
+        pl->active_workers = 0;
+        pthread_mutex_unlock(&pl->mu);
     } else {
         pthread_t threads[ST3_MAX_THREADS];
         bool created[ST3_MAX_THREADS] = { false };
@@ -976,8 +1195,13 @@ static int st3_gemm(const st3_mat_t *W,
         }
     }
 
-    free(Xq);
-    free(Xs);
+    if (heap_act) {
+        free(Xq);
+        free(Xs);
+    }
+    if (own_pool) {
+        atomic_store_explicit(&pctx->pool.busy, false, memory_order_release);
+    }
     return Q4_AUD_OK;
 }
 
@@ -1201,10 +1425,17 @@ static int st3_style_cross_attn_precomp(const float *q_in,
                                         uint32_t units,
                                         float *out_tq_d,
                                         int n_threads) {
+    if (!q_in || !k_tanh || !v_pre || !ca || !out_tq_d ||
+        Tq == 0u || Tk == 0u || n_heads == 0u || units == 0u ||
+        (units % n_heads) != 0u || ca->q_w.rows != units || ca->o_w.cols != units) {
+        return Q4_AUD_ERR_INTERNAL;
+    }
     const uint32_t dh = units / n_heads;
+    if (dh == 0u || dh > units) return Q4_AUD_ERR_INTERNAL;
     const float inv_scale = 1.0f / 16.0f; /* verbatim Constant_51 / Constant_9 = 16.0 */
-    float *Q = (float *)st3_calloc_checked((size_t)Tq * units, sizeof(float));
-    float *ctx = (float *)st3_calloc_checked((size_t)Tq * units, sizeof(float));
+    const size_t n_qu = (size_t)Tq * (size_t)units;
+    float *Q = (float *)st3_calloc_checked(n_qu, sizeof(float));
+    float *ctx = (float *)st3_calloc_checked(n_qu, sizeof(float));
     float *scores = (float *)st3_calloc_checked(Tk, sizeof(float));
     if (!Q || !ctx || !scores) {
         free(Q); free(ctx); free(scores);
@@ -1214,18 +1445,20 @@ static int st3_style_cross_attn_precomp(const float *q_in,
     if (rc == Q4_AUD_OK) {
         for (uint32_t h = 0u; h < n_heads; h++) {
             const uint32_t hoff = h * dh;
+            if (hoff >= units) break;
+            const uint32_t d_lim = (dh <= units - hoff) ? dh : (units - hoff);
             for (uint32_t i = 0u; i < Tq; i++) {
                 const float *qi = Q + (size_t)i * units + hoff;
                 for (uint32_t j = 0u; j < Tk; j++) {
-                    scores[j] = st3_dot_f32(qi, k_tanh + (size_t)j * units + hoff, dh) * inv_scale;
+                    scores[j] = st3_dot_f32(qi, k_tanh + (size_t)j * units + hoff, d_lim) * inv_scale;
                 }
                 st3_softmax_inplace(scores, Tk);
                 float *dst = ctx + (size_t)i * units + hoff;
-                memset(dst, 0, (size_t)dh * sizeof(float));
+                memset(dst, 0, (size_t)d_lim * sizeof(float));
                 for (uint32_t j = 0u; j < Tk; j++) {
                     const float pj = scores[j];
                     const float *vj = v_pre + (size_t)j * units + hoff;
-                    for (uint32_t d = 0u; d < dh; d++) dst[d] += pj * vj[d];
+                    for (uint32_t d = 0u; d < d_lim; d++) dst[d] += pj * vj[d];
                 }
             }
         }
@@ -3443,6 +3676,8 @@ void q4_tts_supertonic3_close(q4_tts_st3_ctx_t *ctx) {
         free(ctx->voices[i].dp);
     }
 
+    st3_pool_destroy(&ctx->pool);
+
     free(ctx->unicode_indexer);
     free(ctx->meta_json);
     free(ctx->sorted_idx);
@@ -3456,7 +3691,13 @@ void q4_tts_supertonic3_close(q4_tts_st3_ctx_t *ctx) {
 }
 
 void q4_tts_supertonic3_advise_dontneed(q4_tts_st3_ctx_t *ctx) {
-    if (!ctx || !ctx->is_mmap || !ctx->map_base || ctx->file_size == 0u) return;
+    if (!ctx) return;
+    if (!atomic_exchange_explicit(&ctx->pool.busy, true, memory_order_acq_rel)) {
+        free(ctx->pool.xq_buf); ctx->pool.xq_buf = NULL; ctx->pool.xq_cap = 0u;
+        free(ctx->pool.xs_buf); ctx->pool.xs_buf = NULL; ctx->pool.xs_cap = 0u;
+        atomic_store_explicit(&ctx->pool.busy, false, memory_order_release);
+    }
+    if (!ctx->is_mmap || !ctx->map_base || ctx->file_size == 0u) return;
 #if defined(MADV_DONTNEED)
     (void)madvise(ctx->map_base, ctx->file_size, MADV_DONTNEED);
 #endif
@@ -3690,6 +3931,11 @@ int q4_tts_supertonic3_open(const char *q4aud_path,
     ctx->hdr = hdr;
     ctx->n_threads = (n_threads > 0) ? (n_threads > ST3_MAX_THREADS ? ST3_MAX_THREADS : n_threads) : 1;
     atomic_init(&ctx->abort_requested, false);
+    atomic_init(&ctx->pool.busy, false);
+    atomic_init(&ctx->last_stream_ttfa_ns, 0ULL);
+    atomic_init(&ctx->last_stream_voc_chunks, 0u);
+    atomic_init(&ctx->last_stream_native_bypass, false);
+    atomic_init(&ctx->has_stream_stats, false);
 
     ctx->tensors = (q4_audio_tensor_entry_t *)calloc(hdr.n_tensors, sizeof(*ctx->tensors));
     ctx->sorted_idx = (st3_tensor_idx_t *)calloc(hdr.n_tensors, sizeof(*ctx->sorted_idx));
@@ -4167,7 +4413,14 @@ static int st3_run_duration_predictor(const q4_tts_st3_ctx_t *ctx,
             rc = Q4_AUD_ERR_OOM;
         } else {
             for (uint32_t d = 0u; d < D; d++) s0_in[d] = x_attn[d] + x_conv[d];
-            rc = st3_gemm(&ctx->dp_proj_out, NULL, s0_in, cat_in, 1u, 1);
+            if (ctx->dp_proj_out.rows != D ||
+                ctx->dp_pred_fc0.rows != ctx->dp_pred_hdim ||
+                ctx->dp_pred_fc1.rows != 1u) {
+                rc = Q4_AUD_ERR_INTERNAL;
+            }
+            if (rc == Q4_AUD_OK) {
+                rc = st3_gemm(&ctx->dp_proj_out, NULL, s0_in, cat_in, 1u, 1);
+            }
             if (rc == Q4_AUD_OK) {
                 memcpy(cat_in + D, voice->dp, (size_t)st_flat * sizeof(float));
                 rc = st3_gemm(&ctx->dp_pred_fc0, ctx->dp_pred_fc0_b, cat_in, h_mid, 1u, 1);
@@ -4202,14 +4455,22 @@ static int st3_run_text_encoder(const q4_tts_st3_ctx_t *ctx,
     const uint32_t D = ctx->te_dim;
     const uint32_t Tk = ctx->n_style_ttl;
     const uint32_t U = ctx->te_spte_units;
+    if (T == 0u || D == 0u || Tk == 0u || U == 0u ||
+        Tk > ST3_MAX_STYLE_TOKENS || U > ST3_MAX_DIM || D > ST3_MAX_DIM ||
+        ctx->te_spte_a1.k_w.rows != U || ctx->te_spte_a1.v_w.rows != U ||
+        ctx->te_spte_a2.k_w.rows != U || ctx->te_spte_a2.v_w.rows != U) {
+        return Q4_AUD_ERR_INTERNAL;
+    }
+    const size_t n_td = (size_t)T * (size_t)D;
+    const size_t n_ku = (size_t)Tk * (size_t)U;
 
-    float *x_conv = (float *)st3_calloc_checked((size_t)T * D, sizeof(float));
-    float *x_attn = (float *)st3_calloc_checked((size_t)T * D, sizeof(float));
-    float *tmp_c  = (float *)st3_calloc_checked((size_t)T * D, sizeof(float));
+    float *x_conv = (float *)st3_calloc_checked(n_td, sizeof(float));
+    float *x_attn = (float *)st3_calloc_checked(n_td, sizeof(float));
+    float *tmp_c  = (float *)st3_calloc_checked(n_td, sizeof(float));
     float *tmp_i  = (float *)st3_calloc_checked((size_t)T * ctx->te_conv_inter, sizeof(float));
-    float *k_buf  = (float *)st3_calloc_checked((size_t)Tk * U, sizeof(float));
-    float *v_buf  = (float *)st3_calloc_checked((size_t)Tk * U, sizeof(float));
-    float *h1     = (float *)st3_calloc_checked((size_t)T * D, sizeof(float));
+    float *k_buf  = (float *)st3_calloc_checked(n_ku, sizeof(float));
+    float *v_buf  = (float *)st3_calloc_checked(n_ku, sizeof(float));
+    float *h1     = (float *)st3_calloc_checked(n_td, sizeof(float));
     if (!x_conv || !x_attn || !tmp_c || !tmp_i || !k_buf || !v_buf || !h1) {
         free(x_conv); free(x_attn); free(tmp_c); free(tmp_i); free(k_buf); free(v_buf); free(h1);
         return Q4_AUD_ERR_OOM;
@@ -4228,12 +4489,19 @@ static int st3_run_text_encoder(const q4_tts_st3_ctx_t *ctx,
     }
     if (rc == Q4_AUD_OK) {
         /* Outer skip: te_base = te_attn + te_conv (stored in x_conv) */
-        for (size_t idx = 0u; idx < (size_t)T * D; idx++) x_conv[idx] += x_attn[idx];
+        for (uint32_t ti = 0u; ti < T; ti++) {
+            float *xc = x_conv + (size_t)ti * D;
+            const float *xa = x_attn + (size_t)ti * D;
+            for (uint32_t di = 0u; di < D; di++) xc[di] += xa[di];
+        }
 
         /* SPTE attention1: Q=te_base, K=tanh(W_k(style_key)), V=W_v(style_ttl) */
         rc = st3_gemm(&ctx->te_spte_a1.k_w, ctx->te_spte_a1.k_b, ctx->te_style_key, k_buf, Tk, ctx->n_threads);
         if (rc == Q4_AUD_OK) {
-            for (size_t idx = 0u; idx < (size_t)Tk * U; idx++) k_buf[idx] = tanhf(k_buf[idx]);
+            for (uint32_t ti = 0u; ti < Tk; ti++) {
+                float *kr = k_buf + (size_t)ti * U;
+                for (uint32_t ui = 0u; ui < U; ui++) kr[ui] = tanhf(kr[ui]);
+            }
             rc = st3_gemm(&ctx->te_spte_a1.v_w, ctx->te_spte_a1.v_b, voice->ttl, v_buf, Tk, ctx->n_threads);
         }
         if (rc == Q4_AUD_OK) {
@@ -4242,12 +4510,20 @@ static int st3_run_text_encoder(const q4_tts_st3_ctx_t *ctx,
                                               tmp_c, ctx->n_threads);
         }
         if (rc == Q4_AUD_OK) {
-            for (size_t idx = 0u; idx < (size_t)T * D; idx++) h1[idx] = x_conv[idx] + tmp_c[idx];
+            for (uint32_t ti = 0u; ti < T; ti++) {
+                const float *xc = x_conv + (size_t)ti * D;
+                const float *tc = tmp_c + (size_t)ti * D;
+                float *hr = h1 + (size_t)ti * D;
+                for (uint32_t di = 0u; di < D; di++) hr[di] = xc[di] + tc[di];
+            }
 
             /* SPTE attention2: Q=h1, residual added to ORIGINAL x_conv (verbatim ONNX node 1930!) */
             rc = st3_gemm(&ctx->te_spte_a2.k_w, ctx->te_spte_a2.k_b, ctx->te_style_key, k_buf, Tk, ctx->n_threads);
             if (rc == Q4_AUD_OK) {
-                for (size_t idx = 0u; idx < (size_t)Tk * U; idx++) k_buf[idx] = tanhf(k_buf[idx]);
+                for (uint32_t ti = 0u; ti < Tk; ti++) {
+                    float *kr = k_buf + (size_t)ti * U;
+                    for (uint32_t ui = 0u; ui < U; ui++) kr[ui] = tanhf(kr[ui]);
+                }
                 rc = st3_gemm(&ctx->te_spte_a2.v_w, ctx->te_spte_a2.v_b, voice->ttl, v_buf, Tk, ctx->n_threads);
             }
             if (rc == Q4_AUD_OK) {
@@ -4256,7 +4532,11 @@ static int st3_run_text_encoder(const q4_tts_st3_ctx_t *ctx,
                                                   out_text_emb, ctx->n_threads);
             }
             if (rc == Q4_AUD_OK) {
-                for (size_t idx = 0u; idx < (size_t)T * D; idx++) out_text_emb[idx] += x_conv[idx];
+                for (uint32_t ti = 0u; ti < T; ti++) {
+                    float *oe = out_text_emb + (size_t)ti * D;
+                    const float *xc = x_conv + (size_t)ti * D;
+                    for (uint32_t di = 0u; di < D; di++) oe[di] += xc[di];
+                }
                 rc = st3_layernorm(out_text_emb, ctx->te_spte_norm_w, ctx->te_spte_norm_b, T, D, 1e-6f);
             }
         }
@@ -4614,9 +4894,196 @@ static int16_t st3_f32_to_pcm16(float v) {
     return (int16_t)q;
 }
 
+static inline float st3_rs_dot24(const float *src, const float *w) {
+#if defined(__aarch64__)
+    /* Base ARMv8.0-A NEON (6x float32x4 FMA, 0 sdot/i8mm/fp16 ISA leaks) */
+    float32x4_t a0 = vmulq_f32(vld1q_f32(src +  0), vld1q_f32(w +  0));
+    float32x4_t a1 = vmulq_f32(vld1q_f32(src +  4), vld1q_f32(w +  4));
+    a0 = vfmaq_f32(a0, vld1q_f32(src +  8), vld1q_f32(w +  8));
+    a1 = vfmaq_f32(a1, vld1q_f32(src + 12), vld1q_f32(w + 12));
+    a0 = vfmaq_f32(a0, vld1q_f32(src + 16), vld1q_f32(w + 16));
+    a1 = vfmaq_f32(a1, vld1q_f32(src + 20), vld1q_f32(w + 20));
+    return vaddvq_f32(vaddq_f32(a0, a1));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t t = 0u; t < ST3_RS_TAPS; t += 4u) {
+        s0 += src[t + 0u] * w[t + 0u];
+        s1 += src[t + 1u] * w[t + 1u];
+        s2 += src[t + 2u] * w[t + 2u];
+        s3 += src[t + 3u] * w[t + 3u];
+    }
+    return (s0 + s1) + (s2 + s3);
+#endif
+}
+
+static void st3_rs_build_table(uint32_t sr_in, uint32_t sr_out, float tbl[ST3_RS_PHASES][ST3_RS_TAPS]) {
+    const double cutoff = (sr_out < sr_in) ? ((double)sr_out / (double)sr_in) : 1.0;
+    const double win_scale = (double)ST3_RS_RIGHT + 0.5; /* 12.5 -> strictly > max |d| = 12.0 */
+    for (uint32_t p = 0u; p < ST3_RS_PHASES; p++) {
+        const double frac = ((double)p + 0.5) / (double)ST3_RS_PHASES;
+        double raw[ST3_RS_TAPS];
+        double wsum = 0.0;
+        for (uint32_t t = 0u; t < ST3_RS_TAPS; t++) {
+            const double d = (double)((int)t - ST3_RS_LEFT) - frac;
+            const double x = d * cutoff;
+            const double s = (fabs(x) < 1e-12) ? 1.0 : (sin(M_PI * x) / (M_PI * x));
+            const double u = d / win_scale;
+            const double win = (fabs(u) < 1.0) ? (0.5 * (1.0 + cos(M_PI * u))) : 0.0;
+            raw[t] = s * win;
+            wsum += raw[t];
+        }
+        const double inv = (fabs(wsum) > 1e-12) ? (1.0 / wsum) : 1.0;
+        for (uint32_t t = 0u; t < ST3_RS_TAPS; t++) {
+            tbl[p][t] = (float)(raw[t] * inv);
+        }
+    }
+}
+
+static pthread_once_t g_st3_rs_once_24k = PTHREAD_ONCE_INIT;
+static pthread_once_t g_st3_rs_once_16k = PTHREAD_ONCE_INIT;
+static float g_st3_rs_tbl_44k_24k[ST3_RS_PHASES][ST3_RS_TAPS];
+static float g_st3_rs_tbl_44k_16k[ST3_RS_PHASES][ST3_RS_TAPS];
+
+static void st3_rs_init_44k_24k(void) {
+    st3_rs_build_table(44100u, 24000u, g_st3_rs_tbl_44k_24k);
+}
+
+static void st3_rs_init_44k_16k(void) {
+    st3_rs_build_table(44100u, 16000u, g_st3_rs_tbl_44k_16k);
+}
+
+typedef struct st3_stream_resampler_s {
+    uint32_t sr_in;
+    uint32_t sr_out;
+    double   ratio;
+    uint64_t n_out_total;
+    uint64_t in_seen;
+    uint64_t out_idx;
+    float    first_sample;
+    bool     have_first;
+    uint32_t hist_len;
+    float    hist[ST3_RS_TAPS];
+    const float (*tbl)[ST3_RS_TAPS];
+    float   (*dyn_tbl)[ST3_RS_TAPS];
+} st3_stream_resampler_t;
+
+static int st3_stream_resampler_init(st3_stream_resampler_t *rs,
+                                     uint32_t sr_in,
+                                     uint32_t sr_out,
+                                     size_t total_in_samples) {
+    if (!rs || sr_in == 0u || sr_out == 0u || total_in_samples == 0u) return Q4_AUD_ERR_ARG;
+    memset(rs, 0, sizeof(*rs));
+    rs->sr_in  = sr_in;
+    rs->sr_out = sr_out;
+    rs->ratio  = (double)sr_in / (double)sr_out;
+    const size_t n_out = (size_t)(((uint64_t)total_in_samples * (uint64_t)sr_out +
+                                   (uint64_t)(sr_in / 2u)) / (uint64_t)sr_in);
+    rs->n_out_total = (uint64_t)((n_out > 0u) ? n_out : 1u);
+
+    if (sr_in == 44100u && sr_out == 24000u) {
+        pthread_once(&g_st3_rs_once_24k, st3_rs_init_44k_24k);
+        rs->tbl = (const float (*)[ST3_RS_TAPS])g_st3_rs_tbl_44k_24k;
+    } else if (sr_in == 44100u && sr_out == 16000u) {
+        pthread_once(&g_st3_rs_once_16k, st3_rs_init_44k_16k);
+        rs->tbl = (const float (*)[ST3_RS_TAPS])g_st3_rs_tbl_44k_16k;
+    } else if (sr_in != sr_out) {
+        rs->dyn_tbl = (float (*)[ST3_RS_TAPS])malloc((size_t)ST3_RS_PHASES * sizeof(*rs->dyn_tbl));
+        if (!rs->dyn_tbl) return Q4_AUD_ERR_OOM;
+        st3_rs_build_table(sr_in, sr_out, rs->dyn_tbl);
+        rs->tbl = (const float (*)[ST3_RS_TAPS])rs->dyn_tbl;
+    }
+    return Q4_AUD_OK;
+}
+
+static void st3_stream_resampler_destroy(st3_stream_resampler_t *rs) {
+    if (!rs) return;
+    free(rs->dyn_tbl);
+    rs->dyn_tbl = NULL;
+    rs->tbl     = NULL;
+}
+
+static size_t st3_stream_resampler_push(st3_stream_resampler_t *rs,
+                                        const float *chunk,
+                                        size_t chunk_n,
+                                        bool is_final,
+                                        float *out_buf,
+                                        size_t out_cap) {
+    if (!rs || !out_buf || out_cap == 0u || (!chunk && chunk_n > 0u)) return 0u;
+    if (!rs->have_first && chunk_n > 0u) {
+        rs->first_sample = chunk[0];
+        rs->have_first   = true;
+    }
+    const uint64_t chunk_base = rs->in_seen;
+    const uint64_t new_seen   = chunk_base + (uint64_t)chunk_n;
+    const float last_sample   = (chunk_n > 0u)
+                              ? chunk[chunk_n - 1u]
+                              : ((rs->hist_len > 0u) ? rs->hist[rs->hist_len - 1u] : 0.0f);
+
+    size_t produced = 0u;
+    while (rs->out_idx < rs->n_out_total && produced < out_cap) {
+        const double pos = (double)rs->out_idx * rs->ratio;
+        const int64_t ic = (int64_t)floor(pos);
+        if (!is_final && (ic + (int64_t)ST3_RS_RIGHT >= (int64_t)new_seen)) {
+            break;
+        }
+        double frac = pos - (double)ic;
+        if (frac < 0.0) frac = 0.0;
+        uint32_t phase = (uint32_t)(frac * (double)ST3_RS_PHASES);
+        if (phase >= ST3_RS_PHASES) phase = ST3_RS_PHASES - 1u;
+        const float *w = rs->tbl[phase];
+
+        if (ic - (int64_t)ST3_RS_LEFT >= (int64_t)chunk_base &&
+            ic + (int64_t)ST3_RS_RIGHT < (int64_t)new_seen) {
+            const size_t local_start = (size_t)((uint64_t)(ic - (int64_t)ST3_RS_LEFT) - chunk_base);
+            out_buf[produced++] = st3_rs_dot24(chunk + local_start, w);
+        } else {
+            float win[ST3_RS_TAPS];
+            for (uint32_t t = 0u; t < ST3_RS_TAPS; t++) {
+                const int64_t k = ic - (int64_t)ST3_RS_LEFT + (int64_t)t;
+                if (k < 0) {
+                    win[t] = rs->first_sample;
+                } else if ((uint64_t)k >= new_seen) {
+                    win[t] = last_sample;
+                } else if ((uint64_t)k < chunk_base) {
+                    const uint64_t delta = chunk_base - (uint64_t)k;
+                    const uint32_t hidx = (delta <= (uint64_t)rs->hist_len)
+                                        ? (rs->hist_len - (uint32_t)delta)
+                                        : 0u;
+                    win[t] = rs->hist[hidx];
+                } else {
+                    win[t] = chunk[(size_t)((uint64_t)k - chunk_base)];
+                }
+            }
+            out_buf[produced++] = st3_rs_dot24(win, w);
+        }
+        rs->out_idx++;
+    }
+
+    if (chunk_n > 0u) {
+        if (chunk_n >= ST3_RS_TAPS) {
+            memcpy(rs->hist, chunk + (chunk_n - ST3_RS_TAPS), ST3_RS_TAPS * sizeof(float));
+            rs->hist_len = ST3_RS_TAPS;
+        } else {
+            const uint32_t take = (uint32_t)chunk_n;
+            const uint32_t keep = (rs->hist_len + take > ST3_RS_TAPS)
+                                ? (ST3_RS_TAPS - take)
+                                : rs->hist_len;
+            if (keep > 0u) {
+                memmove(rs->hist, rs->hist + (rs->hist_len - keep), keep * sizeof(float));
+            }
+            memcpy(rs->hist + keep, chunk, take * sizeof(float));
+            rs->hist_len = keep + take;
+        }
+        rs->in_seen = new_seen;
+    }
+    return produced;
+}
+
 static int st3_resample_f32(const float *in, size_t n_in, uint32_t sr_in,
                             uint32_t sr_out, float **out_p, size_t *out_n) {
-    if (!in || n_in == 0u || sr_in == 0u || sr_out == 0u) return Q4_AUD_ERR_ARG;
+    if (!in || n_in == 0u || sr_in == 0u || sr_out == 0u || !out_p || !out_n) return Q4_AUD_ERR_ARG;
+    *out_p = NULL;
+    *out_n = 0u;
     if (sr_in == sr_out) {
         float *cp = (float *)malloc(n_in * sizeof(float));
         if (!cp) return Q4_AUD_ERR_OOM;
@@ -4625,24 +5092,52 @@ static int st3_resample_f32(const float *in, size_t n_in, uint32_t sr_in,
         *out_n = n_in;
         return Q4_AUD_OK;
     }
-    const size_t n_out = (size_t)(((uint64_t)n_in * (uint64_t)sr_out + (uint64_t)(sr_in / 2u)) / (uint64_t)sr_in);
-    const size_t n_eff = (n_out > 0u) ? n_out : 1u;
+    st3_stream_resampler_t rs;
+    int rc = st3_stream_resampler_init(&rs, sr_in, sr_out, n_in);
+    if (rc != Q4_AUD_OK) return rc;
+    const size_t n_eff = (size_t)rs.n_out_total;
     float *buf = (float *)malloc(n_eff * sizeof(float));
-    if (!buf) return Q4_AUD_ERR_OOM;
-    const double ratio = (double)sr_in / (double)sr_out;
-    for (size_t i = 0u; i < n_eff; i++) {
-        double src = (double)i * ratio;
-        size_t i0 = (size_t)src;
-        if (i0 + 1u >= n_in) {
-            buf[i] = in[n_in - 1u];
-        } else {
-            float frac = (float)(src - (double)i0);
-            buf[i] = in[i0] * (1.0f - frac) + in[i0 + 1u] * frac;
-        }
+    if (!buf) {
+        st3_stream_resampler_destroy(&rs);
+        return Q4_AUD_ERR_OOM;
+    }
+    const size_t got = st3_stream_resampler_push(&rs, in, n_in, true, buf, n_eff);
+    st3_stream_resampler_destroy(&rs);
+    if (got != n_eff) {
+        free(buf);
+        return Q4_AUD_ERR_INTERNAL;
     }
     *out_p = buf;
     *out_n = n_eff;
     return Q4_AUD_OK;
+}
+
+int q4_tts_supertonic3_resample_f32(const float *in,
+                                    size_t n_in,
+                                    uint32_t sr_in,
+                                    uint32_t sr_out,
+                                    float **out_pcm_f32,
+                                    size_t *out_n_samples) {
+    return st3_resample_f32(in, n_in, sr_in, sr_out, out_pcm_f32, out_n_samples);
+}
+
+bool q4_tts_supertonic3_get_last_stream_stats(const q4_tts_st3_ctx_t *ctx,
+                                              double *out_ttfa_ms,
+                                              uint32_t *out_vocoder_chunks,
+                                              bool *out_native_44k_bypass) {
+    if (!ctx || !atomic_load_explicit(&ctx->has_stream_stats, memory_order_acquire)) {
+        return false;
+    }
+    if (out_ttfa_ms) {
+        *out_ttfa_ms = (double)atomic_load_explicit(&ctx->last_stream_ttfa_ns, memory_order_relaxed) * 1e-6;
+    }
+    if (out_vocoder_chunks) {
+        *out_vocoder_chunks = atomic_load_explicit(&ctx->last_stream_voc_chunks, memory_order_relaxed);
+    }
+    if (out_native_44k_bypass) {
+        *out_native_44k_bypass = atomic_load_explicit(&ctx->last_stream_native_bypass, memory_order_relaxed);
+    }
+    return true;
 }
 
 static int st3_write_wav_pcm16(const char *path, const int16_t *pcm, size_t n_samples, uint32_t sr) {
@@ -4713,12 +5208,15 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     }
 
     const _Atomic bool *prev_abort = t_st3_abort_flag;
+    q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
     t_st3_abort_flag = &ctx->abort_requested;
+    t_st3_active_ctx = ctx;
 
     float dur = 0.0f;
     int rc = st3_run_duration_predictor(ctx, text_ids, n_text_ids, voice, speed, &dur);
     if (rc != Q4_AUD_OK) {
         t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
         return rc;
     }
     if (out_duration_sec) *out_duration_sec = dur;
@@ -4729,6 +5227,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     if (!text_emb || !xt) {
         free(text_emb); free(xt);
         t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
         return Q4_AUD_ERR_OOM;
     }
 
@@ -4745,6 +5244,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     free(text_emb);
     free(xt);
     t_st3_abort_flag = prev_abort;
+    t_st3_active_ctx = prev_ctx;
     return rc;
 }
 
@@ -4889,13 +5389,16 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     }
 
     const _Atomic bool *prev_abort = t_st3_abort_flag;
+    q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
     t_st3_abort_flag = &ctx->abort_requested;
+    t_st3_active_ctx = ctx;
 
     float dur_sec = 0.0f;
     rc = st3_run_duration_predictor(ctx, ids, n_ids, voice, speed, &dur_sec);
     if (rc != Q4_AUD_OK) {
         free(ids);
         t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
         return rc;
     }
 
@@ -4912,6 +5415,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
         t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
         return Q4_AUD_ERR_OOM;
     }
 
@@ -4927,6 +5431,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     free(z0);
     free(text_emb);
     t_st3_abort_flag = prev_abort;
+    t_st3_active_ctx = prev_ctx;
     if (rc == Q4_AUD_OK && out_t_lat) *out_t_lat = t_lat;
     return rc;
 }
@@ -5011,10 +5516,11 @@ int q4_tts_supertonic3_synthesize_f32(q4_tts_st3_ctx_t *ctx,
             }
             const size_t new_n = native_n + gap + c_n;
             size_t new_bytes = 0u;
-            if (!st3_mul_size(new_n, sizeof(float), &new_bytes)) {
+            if (new_n == 0u || !st3_mul_size(new_n, sizeof(float), &new_bytes) || new_bytes == 0u) {
                 free(c_pcm);
-                rc = Q4_AUD_ERR_OOM;
-                break;
+                rc = (new_n == 0u) ? Q4_AUD_OK : Q4_AUD_ERR_OOM;
+                if (rc != Q4_AUD_OK) break;
+                continue;
             }
             float *grown = (float *)realloc(native_pcm, new_bytes);
             if (!grown) {
@@ -5110,6 +5616,141 @@ int q4_tts_supertonic3_synthesize_to_wav(q4_tts_st3_ctx_t *ctx,
     return rc;
 }
 
+static void st3_causal_hist_update(float *hist, uint32_t pad_l,
+                                   const float *x_tc, uint32_t T, uint32_t C) {
+    if (!hist || pad_l == 0u || T == 0u) return;
+    if (T >= pad_l) {
+        memcpy(hist, x_tc + (size_t)(T - pad_l) * C, (size_t)pad_l * C * sizeof(float));
+    } else {
+        const uint32_t keep = pad_l - T;
+        memmove(hist, hist + (size_t)T * C, (size_t)keep * C * sizeof(float));
+        memcpy(hist + (size_t)keep * C, x_tc, (size_t)T * C * sizeof(float));
+    }
+}
+
+static int st3_conv1d_causal_im2col_stream(const float *x_tc,
+                                           uint32_t T,
+                                           uint32_t C_in,
+                                           uint32_t k,
+                                           float *hist_pc,
+                                           bool is_first_chunk,
+                                           const st3_mat_t *w_oki,
+                                           const float *b_opt,
+                                           float *y_to,
+                                           float *cols_scratch,
+                                           int n_threads) {
+    const uint32_t pad_l = (k > 1u) ? (k - 1u) : 0u;
+    const uint32_t kc = k * C_in;
+    if (is_first_chunk && pad_l > 0u && hist_pc) {
+        for (uint32_t p = 0u; p < pad_l; p++) {
+            memcpy(hist_pc + (size_t)p * C_in, x_tc, (size_t)C_in * sizeof(float));
+        }
+    }
+    for (uint32_t t = 0u; t < T; t++) {
+        float *row = cols_scratch + (size_t)t * kc;
+        for (uint32_t j = 0u; j < k; j++) {
+            const int64_t idx = (int64_t)t + (int64_t)j - (int64_t)pad_l;
+            const float *src = (idx < 0 && hist_pc)
+                             ? (hist_pc + (size_t)((int64_t)pad_l + idx) * C_in)
+                             : (x_tc + (size_t)(idx < 0 ? 0 : idx) * C_in);
+            memcpy(row + (size_t)j * C_in, src, (size_t)C_in * sizeof(float));
+        }
+    }
+    st3_causal_hist_update(hist_pc, pad_l, x_tc, T, C_in);
+    return st3_gemm(w_oki, b_opt, cols_scratch, y_to, T, n_threads);
+}
+
+static int st3_dwconv1d_causal_stream(const float *x_tc,
+                                      const float *w_kc,
+                                      const float *b_c,
+                                      float *y_tc,
+                                      uint32_t T,
+                                      uint32_t C,
+                                      uint32_t k,
+                                      uint32_t dil,
+                                      float *hist_pc,
+                                      bool is_first_chunk) {
+    if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
+        return Q4_AUD_ERR_ABORT;
+    }
+    const uint32_t pad_l = (k > 1u) ? (k - 1u) * dil : 0u;
+    if (is_first_chunk && pad_l > 0u && hist_pc) {
+        for (uint32_t p = 0u; p < pad_l; p++) {
+            memcpy(hist_pc + (size_t)p * C, x_tc, (size_t)C * sizeof(float));
+        }
+    }
+    /* Chunk 0 matches edge-padding identically so NPU DWConv1d dispatch is 0-ULP exact. */
+    if (is_first_chunk) {
+        const int nrc = q4_aud_npu_dispatch_dwconv1d(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w_kc, b_c,
+                                                     T, C, k, dil, true, true, y_tc,
+                                                     t_st3_abort_flag);
+        if (nrc == Q4_AUD_NPU_OK) {
+            st3_causal_hist_update(hist_pc, pad_l, x_tc, T, C);
+            return Q4_AUD_OK;
+        }
+        if (nrc == Q4_AUD_NPU_ABORTED) return Q4_AUD_ERR_ABORT;
+    }
+    for (uint32_t t = 0u; t < T; t++) {
+        float *out = y_tc + (size_t)t * C;
+        memcpy(out, b_c, (size_t)C * sizeof(float));
+        for (uint32_t j = 0u; j < k; j++) {
+            const int64_t idx = (int64_t)t + (int64_t)j * (int64_t)dil - (int64_t)pad_l;
+            const float *xr = (idx < 0 && hist_pc)
+                            ? (hist_pc + (size_t)((int64_t)pad_l + idx) * C)
+                            : (x_tc + (size_t)(idx < 0 ? 0 : idx) * C);
+            const float *wr = w_kc + (size_t)j * C;
+            uint32_t c = 0u;
+#if defined(__aarch64__)
+            for (; c + 4u <= C; c += 4u) {
+                float32x4_t vo = vld1q_f32(out + c);
+                vo = vfmaq_f32(vo, vld1q_f32(xr + c), vld1q_f32(wr + c));
+                vst1q_f32(out + c, vo);
+            }
+#endif
+            for (; c < C; c++) out[c] += xr[c] * wr[c];
+        }
+    }
+    st3_causal_hist_update(hist_pc, pad_l, x_tc, T, C);
+    return Q4_AUD_OK;
+}
+
+static int st3_run_convnext_causal_stream(float *x_tc,
+                                          const st3_convnext_w_t *cn,
+                                          uint32_t T,
+                                          float *hist_pc,
+                                          bool is_first_chunk,
+                                          int n_threads,
+                                          float *tmp_c,
+                                          float *tmp_inter) {
+    const uint32_t C = cn->dim;
+    const uint32_t inter = cn->inter;
+    int rc = st3_dwconv1d_causal_stream(x_tc, cn->dw_kc, cn->dw_b, tmp_c,
+                                        T, C, cn->kernel_k, cn->dilation,
+                                        hist_pc, is_first_chunk);
+    if (rc != Q4_AUD_OK) return rc;
+    rc = st3_layernorm(tmp_c, cn->norm_w, cn->norm_b, T, C, 1e-6f);
+    if (rc != Q4_AUD_OK) return rc;
+    rc = st3_gemm(&cn->pw1_w, cn->pw1_b, tmp_c, tmp_inter, T, n_threads);
+    if (rc != Q4_AUD_OK) return rc;
+    st3_gelu_exact_inplace(tmp_inter, (size_t)T * inter);
+    rc = st3_gemm(&cn->pw2_w, cn->pw2_b, tmp_inter, tmp_c, T, n_threads);
+    if (rc != Q4_AUD_OK) return rc;
+    for (uint32_t t = 0u; t < T; t++) {
+        float *xr = x_tc + (size_t)t * C;
+        const float *hr = tmp_c + (size_t)t * C;
+        uint32_t c = 0u;
+#if defined(__aarch64__)
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t vx = vld1q_f32(xr + c);
+            vx = vfmaq_f32(vx, vld1q_f32(hr + c), vld1q_f32(cn->gamma + c));
+            vst1q_f32(xr + c, vx);
+        }
+#endif
+        for (; c < C; c++) xr[c] += hr[c] * cn->gamma[c];
+    }
+    return Q4_AUD_OK;
+}
+
 static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
                                  const int16_t *pcm16,
                                  size_t n_samp,
@@ -5120,7 +5761,8 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
                                  bool flush_final,
                                  q4_pcm_chunk_cb_t cb,
                                  void *user,
-                                 size_t *total_emitted) {
+                                 size_t *total_emitted,
+                                 uint64_t *first_emit_ns_io) {
     size_t off = 0u;
     if (*pending_len > 0u && n_samp > 0u) {
         const size_t need = chunk_sz - *pending_len;
@@ -5133,6 +5775,7 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
                 return Q4_AUD_ERR_ABORT;
             }
             const bool is_final = flush_final && (off >= n_samp);
+            if (first_emit_ns_io && *first_emit_ns_io == 0ULL) *first_emit_ns_io = st3_now_ns();
             if (!cb(pending, chunk_sz, sr, is_final, user)) {
                 return Q4_AUD_ERR_ABORT;
             }
@@ -5145,6 +5788,7 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
             return Q4_AUD_ERR_ABORT;
         }
         const bool is_final = flush_final && (off + chunk_sz >= n_samp);
+        if (first_emit_ns_io && *first_emit_ns_io == 0ULL) *first_emit_ns_io = st3_now_ns();
         if (!cb(pcm16 + off, chunk_sz, sr, is_final, user)) {
             return Q4_AUD_ERR_ABORT;
         }
@@ -5160,6 +5804,7 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
         if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
             return Q4_AUD_ERR_ABORT;
         }
+        if (first_emit_ns_io && *first_emit_ns_io == 0ULL) *first_emit_ns_io = st3_now_ns();
         if (!cb(pending, *pending_len, sr, true, user)) {
             return Q4_AUD_ERR_ABORT;
         }
@@ -5167,6 +5812,286 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
         *pending_len = 0u;
     }
     return Q4_AUD_OK;
+}
+
+/* Stateful Causal Chunked Vocoder Streaming:
+ *   - Processes T_voc frames in strictly causal chunks (first=16 frames ~186 ms,
+ *     steady=64 frames ~743 ms) using exact per-layer causal history buffers.
+ *   - 0-ULP bit-identical to monolithic st3_run_vocoder + st3_resample_f32!
+ *   - Native 44.1 kHz zero-copy bypass when target_sr == ctx->sample_rate.
+ *   - Checks atomic barge-in abort between EVERY chunk, ConvNeXt layer, and 20 ms callback! */
+static int st3_run_vocoder_stream(q4_tts_st3_ctx_t *ctx,
+                                  const float *xt_tlat_clat,
+                                  uint32_t T_lat,
+                                  uint32_t target_sr,
+                                  size_t chunk_sz,
+                                  int16_t *pending,
+                                  size_t *pending_len,
+                                  bool is_last_text_chunk,
+                                  q4_pcm_chunk_cb_t cb,
+                                  void *user,
+                                  size_t *total_emitted,
+                                  uint64_t *first_emit_ns_io,
+                                  uint32_t *voc_chunks_io) {
+    const uint32_t cf = ctx->chunk_compress_factor;
+    const uint32_t ldim = ctx->latent_dim;
+    const uint32_t c_lat = ldim * cf;
+    const uint32_t T_voc = T_lat * cf;
+    const uint32_t D = ctx->voc_dim;
+    const float inv_scale = 1.0f / ctx->normalizer_scale;
+    const uint32_t max_tc = (T_voc < ST3_VOC_STEADY_CHUNK) ? T_voc : ST3_VOC_STEADY_CHUNK;
+    const size_t total_native_n = (size_t)T_voc * ctx->base_chunk_size;
+    const bool native_bypass = (target_sr == ctx->sample_rate);
+
+    const uint32_t pad_e = (ctx->voc_embed_k > 1u) ? (ctx->voc_embed_k - 1u) : 0u;
+    const uint32_t pad_h = (ctx->voc_head1_k > 1u) ? (ctx->voc_head1_k - 1u) : 0u;
+    const uint32_t max_kc = (ctx->voc_embed_k * ldim > ctx->voc_head1_k * D)
+                          ? (ctx->voc_embed_k * ldim)
+                          : (ctx->voc_head1_k * D);
+
+    float *u_chunk   = (float *)st3_calloc_checked((size_t)max_tc * ldim, sizeof(float));
+    float *vh        = (float *)st3_calloc_checked((size_t)max_tc * D, sizeof(float));
+    float *tmp_c     = (float *)st3_calloc_checked((size_t)max_tc * D, sizeof(float));
+    float *tmp_i     = (float *)st3_calloc_checked((size_t)max_tc * ctx->voc_conv_inter, sizeof(float));
+    float *head1     = (float *)st3_calloc_checked((size_t)max_tc * ctx->voc_head_hdim, sizeof(float));
+    float *cols_scr  = (float *)st3_calloc_checked((size_t)max_tc * max_kc, sizeof(float));
+    const size_t max_native_chunk = (size_t)max_tc * ctx->base_chunk_size;
+    float *pcm_chunk = (float *)st3_calloc_checked(max_native_chunk, sizeof(float));
+    float *bn_sc     = (float *)st3_calloc_checked(D, sizeof(float));
+    float *bn_sh     = (float *)st3_calloc_checked(D, sizeof(float));
+    float *u_hist    = (pad_e > 0u) ? (float *)st3_calloc_checked((size_t)pad_e * ldim, sizeof(float)) : NULL;
+    float *h1_hist   = (pad_h > 0u) ? (float *)st3_calloc_checked((size_t)pad_h * D, sizeof(float)) : NULL;
+    float *conv_hist[ST3_MAX_LAYERS];
+    memset(conv_hist, 0, sizeof(conv_hist));
+
+    size_t rs_cap = 0u;
+    float *rs_chunk = NULL;
+    size_t pcm16_cap = max_native_chunk;
+    if (!native_bypass) {
+        const uint64_t est_out = ((uint64_t)max_native_chunk * (uint64_t)target_sr +
+                                  (uint64_t)ctx->sample_rate - 1ULL) / (uint64_t)ctx->sample_rate + 64ULL;
+        rs_cap = (size_t)est_out;
+        rs_chunk = (float *)malloc(rs_cap * sizeof(float));
+        pcm16_cap = rs_cap;
+    }
+    int16_t *pcm16_chunk = (int16_t *)malloc(pcm16_cap * sizeof(int16_t));
+
+    bool alloc_ok = (u_chunk && vh && tmp_c && tmp_i && head1 && cols_scr &&
+                     pcm_chunk && bn_sc && bn_sh && pcm16_chunk &&
+                     (pad_e == 0u || u_hist != NULL) &&
+                     (pad_h == 0u || h1_hist != NULL) &&
+                     (native_bypass || rs_chunk != NULL));
+    const uint32_t n_voc_layers = (ctx->voc_conv_layers <= ST3_MAX_LAYERS)
+                                ? ctx->voc_conv_layers : ST3_MAX_LAYERS;
+    for (uint32_t i = 0u; i < n_voc_layers && alloc_ok; i++) {
+        const st3_convnext_w_t *cn = &ctx->voc_conv[i];
+        const uint32_t pad_i = (cn->kernel_k > 1u) ? (cn->kernel_k - 1u) * cn->dilation : 0u;
+        if (pad_i > 0u) {
+            conv_hist[i] = (float *)st3_calloc_checked((size_t)pad_i * D, sizeof(float));
+            if (!conv_hist[i]) alloc_ok = false;
+        }
+    }
+
+    st3_stream_resampler_t rs;
+    bool rs_init = false;
+    int rc = alloc_ok ? Q4_AUD_OK : Q4_AUD_ERR_OOM;
+    if (rc == Q4_AUD_OK && !native_bypass) {
+        rc = st3_stream_resampler_init(&rs, ctx->sample_rate, target_sr, total_native_n);
+        if (rc == Q4_AUD_OK) rs_init = true;
+    }
+
+    if (rc == Q4_AUD_OK) {
+        for (uint32_t c = 0u; c < D; c++) {
+            const float inv = 1.0f / sqrtf(ctx->voc_bn_var[c] + 1e-5f);
+            bn_sc[c] = ctx->voc_bn_w[c] * inv;
+            bn_sh[c] = ctx->voc_bn_b[c] - ctx->voc_bn_mean[c] * bn_sc[c];
+        }
+    }
+
+    uint32_t t0 = 0u;
+    while (t0 < T_voc && rc == Q4_AUD_OK) {
+        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+            rc = Q4_AUD_ERR_ABORT;
+            break;
+        }
+        const bool is_first = (t0 == 0u);
+        const uint32_t want = is_first ? ST3_VOC_FIRST_CHUNK : ST3_VOC_STEADY_CHUNK;
+        const uint32_t tc   = (T_voc - t0 < want) ? (T_voc - t0) : want;
+        const bool is_last_voc = (t0 + tc >= T_voc);
+
+        /* Uncompress & denormalize latent frames [t0 .. t0 + tc) */
+        for (uint32_t lt = 0u; lt < tc; lt++) {
+            const uint32_t gt = t0 + lt;
+            const uint32_t lat_i = gt / cf;
+            const uint32_t s     = gt % cf;
+            const float *xr = xt_tlat_clat + (size_t)lat_i * c_lat;
+            float *ur = u_chunk + (size_t)lt * ldim;
+            for (uint32_t c = 0u; c < ldim; c++) {
+                ur[c] = (xr[c * cf + s] * inv_scale) * ctx->voc_latent_std[c] + ctx->voc_latent_mean[c];
+            }
+        }
+
+        rc = st3_conv1d_causal_im2col_stream(u_chunk, tc, ldim, ctx->voc_embed_k,
+                                             u_hist, is_first,
+                                             &ctx->voc_embed_w, ctx->voc_embed_b,
+                                             vh, cols_scr, ctx->n_threads);
+        for (uint32_t i = 0u; i < n_voc_layers && rc == Q4_AUD_OK; i++) {
+            if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+                rc = Q4_AUD_ERR_ABORT;
+                break;
+            }
+            rc = st3_run_convnext_causal_stream(vh, &ctx->voc_conv[i], tc,
+                                                conv_hist[i], is_first, ctx->n_threads,
+                                                tmp_c, tmp_i);
+        }
+        if (rc == Q4_AUD_OK) {
+            for (uint32_t lt = 0u; lt < tc; lt++) {
+                float *row = vh + (size_t)lt * D;
+                for (uint32_t c = 0u; c < D; c++) {
+                    row[c] = row[c] * bn_sc[c] + bn_sh[c];
+                }
+            }
+            rc = st3_conv1d_causal_im2col_stream(vh, tc, D, ctx->voc_head1_k,
+                                                 h1_hist, is_first,
+                                                 &ctx->voc_head1_w, ctx->voc_head1_b,
+                                                 head1, cols_scr, ctx->n_threads);
+        }
+        if (rc == Q4_AUD_OK) {
+            const size_t nh1 = (size_t)tc * ctx->voc_head_hdim;
+            for (size_t idx = 0u; idx < nh1; idx++) {
+                if (head1[idx] < 0.0f) head1[idx] *= ctx->voc_head_prelu;
+            }
+            rc = st3_gemm(&ctx->voc_head2_w, NULL, head1, pcm_chunk, tc, ctx->n_threads);
+        }
+        if (rc != Q4_AUD_OK) break;
+
+        const size_t chunk_native_n = (size_t)tc * ctx->base_chunk_size;
+        for (size_t i = 0u; i < chunk_native_n; i++) {
+            if (!isfinite(pcm_chunk[i])) {
+                rc = Q4_AUD_ERR_INTERNAL;
+                break;
+            }
+        }
+        if (rc != Q4_AUD_OK) break;
+
+        if (voc_chunks_io) (*voc_chunks_io)++;
+
+        const bool flush_final = is_last_voc && is_last_text_chunk;
+        if (native_bypass) {
+            for (size_t i = 0u; i < chunk_native_n; i++) {
+                pcm16_chunk[i] = st3_f32_to_pcm16(pcm_chunk[i]);
+            }
+            rc = st3_stream_emit_pcm16(ctx, pcm16_chunk, chunk_native_n, target_sr, chunk_sz,
+                                       pending, pending_len, flush_final, cb, user,
+                                       total_emitted, first_emit_ns_io);
+        } else {
+            const size_t n_rs = st3_stream_resampler_push(&rs, pcm_chunk, chunk_native_n,
+                                                          is_last_voc, rs_chunk, rs_cap);
+            for (size_t i = 0u; i < n_rs; i++) {
+                pcm16_chunk[i] = st3_f32_to_pcm16(rs_chunk[i]);
+            }
+            const bool emit_final_now = flush_final && (!is_last_voc || rs.out_idx >= rs.n_out_total);
+            rc = st3_stream_emit_pcm16(ctx, pcm16_chunk, n_rs, target_sr, chunk_sz,
+                                       pending, pending_len, emit_final_now, cb, user,
+                                       total_emitted, first_emit_ns_io);
+            /* If resampler had remaining tail > rs_cap (e.g. heavy upsampling), drain cleanly */
+            while (rc == Q4_AUD_OK && is_last_voc && rs.out_idx < rs.n_out_total) {
+                const size_t more = st3_stream_resampler_push(&rs, NULL, 0u, true, rs_chunk, rs_cap);
+                if (more == 0u) break;
+                for (size_t i = 0u; i < more; i++) pcm16_chunk[i] = st3_f32_to_pcm16(rs_chunk[i]);
+                rc = st3_stream_emit_pcm16(ctx, pcm16_chunk, more, target_sr, chunk_sz,
+                                           pending, pending_len,
+                                           flush_final && (rs.out_idx >= rs.n_out_total),
+                                           cb, user, total_emitted, first_emit_ns_io);
+            }
+        }
+        t0 += tc;
+    }
+
+    if (rs_init) st3_stream_resampler_destroy(&rs);
+    for (uint32_t i = 0u; i < ST3_MAX_LAYERS; i++) free(conv_hist[i]);
+    free(u_hist); free(h1_hist);
+    free(bn_sc); free(bn_sh);
+    free(u_chunk); free(vh); free(tmp_c); free(tmp_i); free(head1); free(cols_scr);
+    free(pcm_chunk); free(rs_chunk); free(pcm16_chunk);
+    return rc;
+}
+
+static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
+                                      const char *chunk_utf8,
+                                      const char *lang,
+                                      const st3_voice_t *voice,
+                                      float speed,
+                                      uint32_t steps,
+                                      uint64_t seed,
+                                      uint32_t target_sr,
+                                      size_t chunk_sz,
+                                      int16_t *pending,
+                                      size_t *pending_len,
+                                      bool is_last_text_chunk,
+                                      q4_pcm_chunk_cb_t cb,
+                                      void *user,
+                                      size_t *total_emitted,
+                                      uint64_t *first_emit_ns_io,
+                                      uint32_t *voc_chunks_io,
+                                      uint32_t *out_t_lat) {
+    uint32_t *ids = (uint32_t *)malloc(ST3_MAX_TEXT_IDS * sizeof(uint32_t));
+    if (!ids) return Q4_AUD_ERR_OOM;
+    size_t n_ids = 0u;
+    int rc = q4_tts_supertonic3_encode_text(ctx, chunk_utf8, lang, ids, ST3_MAX_TEXT_IDS, &n_ids);
+    if (rc != Q4_AUD_OK) {
+        free(ids);
+        return rc;
+    }
+
+    const _Atomic bool *prev_abort = t_st3_abort_flag;
+    q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
+    t_st3_abort_flag = &ctx->abort_requested;
+    t_st3_active_ctx = ctx;
+
+    float dur_sec = 0.0f;
+    rc = st3_run_duration_predictor(ctx, ids, n_ids, voice, speed, &dur_sec);
+    if (rc != Q4_AUD_OK) {
+        free(ids);
+        t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
+        return rc;
+    }
+
+    const uint32_t chunk_size = ctx->base_chunk_size * ctx->chunk_compress_factor;
+    size_t wav_len_est = (size_t)(dur_sec * (float)ctx->sample_rate);
+    if (wav_len_est < 1u) wav_len_est = 1u;
+    uint32_t t_lat = (uint32_t)((wav_len_est + chunk_size - 1u) / chunk_size);
+    if (t_lat < 1u) t_lat = 1u;
+    if (t_lat > ST3_MAX_LATENT_FRAMES) t_lat = ST3_MAX_LATENT_FRAMES;
+
+    const uint32_t c_lat = ctx->latent_dim * ctx->chunk_compress_factor;
+    float *z0 = (float *)st3_calloc_checked((size_t)t_lat * c_lat, sizeof(float));
+    float *text_emb = (float *)st3_calloc_checked(n_ids * ctx->te_dim, sizeof(float));
+    if (!z0 || !text_emb) {
+        free(ids); free(z0); free(text_emb);
+        t_st3_abort_flag = prev_abort;
+        t_st3_active_ctx = prev_ctx;
+        return Q4_AUD_ERR_OOM;
+    }
+
+    st3_fill_randn(z0, (size_t)t_lat * c_lat, seed);
+    rc = st3_run_text_encoder(ctx, ids, n_ids, voice, text_emb);
+    if (rc == Q4_AUD_OK) {
+        rc = st3_run_vector_estimator(ctx, z0, t_lat, text_emb, (uint32_t)n_ids, voice, steps);
+    }
+    if (rc == Q4_AUD_OK) {
+        rc = st3_run_vocoder_stream(ctx, z0, t_lat, target_sr, chunk_sz,
+                                    pending, pending_len, is_last_text_chunk,
+                                    cb, user, total_emitted, first_emit_ns_io, voc_chunks_io);
+    }
+    free(ids);
+    free(z0);
+    free(text_emb);
+    t_st3_abort_flag = prev_abort;
+    t_st3_active_ctx = prev_ctx;
+    if (rc == Q4_AUD_OK && out_t_lat) *out_t_lat = t_lat;
+    return rc;
 }
 
 int q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
@@ -5200,33 +6125,12 @@ int q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
     const size_t n_chunks = st3_split_text_chunks(utf8_text, lang, chunks, ST3_MAX_TEXT_CHUNKS);
     const size_t chunk_sz = (target_sr >= 50u) ? (size_t)(target_sr / 50u) : 1u;
 
-    /* Single-chunk fast path: 0-ULP bit-identical to synthesize_pcm16 + 50 Hz emit */
-    if (n_chunks <= 1u) {
-        int16_t *pcm16 = NULL;
-        size_t n_samp = 0u;
-        uint32_t sr = 0u;
-        int rc = q4_tts_supertonic3_synthesize_pcm16(ctx, utf8_text, params_opt, &pcm16, &n_samp, &sr, out_stats);
-        if (rc != Q4_AUD_OK) return rc;
-        size_t off = 0u;
-        while (off < n_samp) {
-            if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
-                rc = Q4_AUD_ERR_ABORT;
-                break;
-            }
-            const size_t take = (n_samp - off < chunk_sz) ? (n_samp - off) : chunk_sz;
-            const bool is_final = (off + take >= n_samp);
-            if (!cb(pcm16 + off, take, sr, is_final, user)) {
-                rc = Q4_AUD_ERR_ABORT;
-                break;
-            }
-            off += take;
-        }
-        free(pcm16);
-        return rc;
-    }
-
-    /* Multi-chunk low-TTFA streaming: synthesize & stream each text chunk incrementally,
-     * checking lock-free atomic barge-in abort every ODE step, vocoder layer & 20 ms PCM chunk. */
+    /* True low-TTFA streaming for BOTH single-clause AND multi-chunk utterances:
+     *   - Stateful causal chunked vocoder (16-frame first chunk -> 64-frame steady chunks)
+     *     emits audio immediately while preserving 0-ULP parity vs synthesize_pcm16!
+     *   - Zero-copy native 44.1 kHz bypass or 24-tap polyphase sinc streaming resampler.
+     *   - Lock-free atomic barge-in abort checked between EVERY ODE step, vocoder chunk,
+     *     ConvNeXt layer, and 20 ms PCM16 callback. */
     atomic_store_explicit(&ctx->abort_requested, false, memory_order_release);
     q4_aud_npu_dispatch_clear_barge_in();
     const uint64_t t0_ns = st3_now_ns();
@@ -5238,62 +6142,59 @@ int q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
     size_t pending_len = 0u;
     size_t total_emitted = 0u;
     uint32_t total_t_lat = 0u;
+    uint64_t first_emit_ns = 0ULL;
+    uint32_t voc_chunks = 0u;
     int rc = Q4_AUD_OK;
 
-    for (size_t ci = 0u; ci < n_chunks && rc == Q4_AUD_OK; ci++) {
-        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
-            rc = Q4_AUD_ERR_ABORT;
-            break;
+    if (n_chunks <= 1u) {
+        rc = st3_synth_one_chunk_stream(ctx, utf8_text, lang, voice, speed, steps, p.seed,
+                                        target_sr, chunk_sz, pending, &pending_len, true,
+                                        cb, user, &total_emitted, &first_emit_ns,
+                                        &voc_chunks, &total_t_lat);
+    } else {
+        for (size_t ci = 0u; ci < n_chunks && rc == Q4_AUD_OK; ci++) {
+            if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
+                rc = Q4_AUD_ERR_ABORT;
+                break;
+            }
+            if (ci > 0u && silence_samples > 0u) {
+                int16_t *zeros = (int16_t *)calloc(silence_samples, sizeof(int16_t));
+                if (!zeros) { rc = Q4_AUD_ERR_OOM; break; }
+                rc = st3_stream_emit_pcm16(ctx, zeros, silence_samples, target_sr, chunk_sz,
+                                           pending, &pending_len, false, cb, user,
+                                           &total_emitted, &first_emit_ns);
+                free(zeros);
+                if (rc != Q4_AUD_OK) break;
+            }
+            char *chunk_str = (char *)malloc(chunks[ci].len + 1u);
+            if (!chunk_str) { rc = Q4_AUD_ERR_OOM; break; }
+            memcpy(chunk_str, chunks[ci].ptr, chunks[ci].len);
+            chunk_str[chunks[ci].len] = '\0';
+
+            uint32_t c_tlat = 0u;
+            const uint64_t c_seed = (ci == 0u) ? p.seed : (base_seed + (uint64_t)ci * 0x9E3779B97F4A7C15ULL);
+            const bool is_last_text = (ci + 1u == n_chunks);
+            rc = st3_synth_one_chunk_stream(ctx, chunk_str, lang, voice, speed, steps, c_seed,
+                                            target_sr, chunk_sz, pending, &pending_len, is_last_text,
+                                            cb, user, &total_emitted, &first_emit_ns,
+                                            &voc_chunks, &c_tlat);
+            free(chunk_str);
+            if (rc == Q4_AUD_OK) total_t_lat += c_tlat;
         }
-        char *chunk_str = (char *)malloc(chunks[ci].len + 1u);
-        if (!chunk_str) { rc = Q4_AUD_ERR_OOM; break; }
-        memcpy(chunk_str, chunks[ci].ptr, chunks[ci].len);
-        chunk_str[chunks[ci].len] = '\0';
-
-        float *c_pcm = NULL;
-        size_t c_n = 0u;
-        uint32_t c_tlat = 0u;
-        const uint64_t c_seed = (ci == 0u) ? p.seed : (base_seed + (uint64_t)ci * 0x9E3779B97F4A7C15ULL);
-        rc = st3_synth_one_chunk_f32(ctx, chunk_str, lang, voice, speed, steps, c_seed,
-                                     &c_pcm, &c_n, &c_tlat);
-        free(chunk_str);
-        if (rc != Q4_AUD_OK) {
-            free(c_pcm);
-            break;
-        }
-        total_t_lat += c_tlat;
-
-        float *f_emit = c_pcm;
-        size_t n_emit = c_n;
-        if (target_sr != ctx->sample_rate) {
-            rc = st3_resample_f32(c_pcm, c_n, ctx->sample_rate, target_sr, &f_emit, &n_emit);
-            free(c_pcm);
-            if (rc != Q4_AUD_OK) break;
-        }
-
-        if (ci > 0u && silence_samples > 0u) {
-            int16_t *zeros = (int16_t *)calloc(silence_samples, sizeof(int16_t));
-            if (!zeros) { free(f_emit); rc = Q4_AUD_ERR_OOM; break; }
-            rc = st3_stream_emit_pcm16(ctx, zeros, silence_samples, target_sr, chunk_sz,
-                                       pending, &pending_len, false, cb, user, &total_emitted);
-            free(zeros);
-            if (rc != Q4_AUD_OK) { free(f_emit); break; }
-        }
-
-        int16_t *pcm16 = (int16_t *)malloc(n_emit * sizeof(int16_t));
-        if (!pcm16) { free(f_emit); rc = Q4_AUD_ERR_OOM; break; }
-        for (size_t i = 0u; i < n_emit; i++) pcm16[i] = st3_f32_to_pcm16(f_emit[i]);
-        free(f_emit);
-
-        const bool is_last_text = (ci + 1u == n_chunks);
-        rc = st3_stream_emit_pcm16(ctx, pcm16, n_emit, target_sr, chunk_sz,
-                                   pending, &pending_len, is_last_text, cb, user, &total_emitted);
-        free(pcm16);
     }
 
     free(pending);
+    const uint64_t end_ns = st3_now_ns();
+    const uint64_t ttfa_ns = (first_emit_ns >= t0_ns && first_emit_ns > 0ULL)
+                           ? (first_emit_ns - t0_ns)
+                           : (end_ns - t0_ns);
+    atomic_store_explicit(&ctx->last_stream_ttfa_ns, ttfa_ns, memory_order_relaxed);
+    atomic_store_explicit(&ctx->last_stream_voc_chunks, voc_chunks, memory_order_relaxed);
+    atomic_store_explicit(&ctx->last_stream_native_bypass, (target_sr == ctx->sample_rate), memory_order_relaxed);
+    atomic_store_explicit(&ctx->has_stream_stats, true, memory_order_release);
+
     if (out_stats) {
-        const double elapsed_ms = (double)(st3_now_ns() - t0_ns) * 1e-6;
+        const double elapsed_ms = (double)(end_ns - t0_ns) * 1e-6;
         const double audio_sec  = (double)total_emitted / (double)target_sr;
         out_stats->audio_sec    = audio_sec;
         out_stats->elapsed_ms   = elapsed_ms;

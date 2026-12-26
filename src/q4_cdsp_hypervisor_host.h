@@ -234,6 +234,7 @@ typedef struct q4_hyp_host_audio_bridge_s {
     q4_hyp_host_coord_t        *coord;
     q4_hyp_host_submit_cmd_fn_t submit_cmd;
     void                       *transport_ctx;
+    void                      (*on_barge_in_cb)(void *transport_ctx, uint32_t abort_flag);
     uint32_t                    owner_id_base;
     uint32_t                    acquire_timeout_ms;
     uint32_t                    default_flags; /* e.g. Q4_AUD_HMX_FLAG_AUTO_LEASE | NOP */
@@ -325,6 +326,51 @@ int  q4_hyp_host_audio_bridge_layernorm(void *ctx,
                                         float eps,
                                         float *Y,
                                         const _Atomic bool *abort_opt);
+
+/* =========================================================================
+ * v4.1 GAP-1: Portable 32-bit CDSP Staging Layout & Standalone Live Audio
+ *             CDSP FastRPC Runtime (Zero Vendor DT_NEEDED, Graceful Fallback)
+ * ========================================================================= */
+
+typedef struct q4_hyp_audio_stage_plan_s {
+    size_t total_bytes;
+    size_t a_off;
+    size_t a_bytes;
+    size_t b_off;
+    size_t b_bytes;
+    size_t c_off;
+    size_t c_bytes;
+    size_t extra_off;
+    size_t extra_bytes;
+    size_t out_off;
+    size_t out_bytes;
+} q4_hyp_audio_stage_plan_t;
+
+int  q4_hyp_host_audio_stage_plan(const q4_audio_hmx_op_desc_t *host_desc,
+                                  q4_hyp_audio_stage_plan_t *out_plan);
+int  q4_hyp_host_audio_stage_pack(const q4_audio_hmx_op_desc_t *host_desc,
+                                  const q4_hyp_audio_stage_plan_t *plan,
+                                  uint8_t *stage_host_ptr,
+                                  uint64_t stage_dsp_va,
+                                  uint64_t abort_dsp_va,
+                                  q4_audio_hmx_op_desc_t *out_dsp_desc);
+void q4_hyp_host_audio_stage_unpack(const q4_audio_hmx_op_desc_t *host_desc,
+                                    const q4_hyp_audio_stage_plan_t *plan,
+                                    const uint8_t *stage_host_ptr);
+
+/* Process-wide refcounted live CDSP Hypervisor runtime for audio engines
+ * (libharmony_audio_engine.so & q4-audio). Returns Q4_HYP_OK with a valid
+ * q4_hyp_host_audio_bridge_t* in *out_bridge_ctx when CDSP HMX is live, or
+ * a negative Q4_HYP_ERR_* cleanly when unavailable (graceful CPU fallback). */
+int  q4_hyp_host_audio_runtime_acquire(void **out_bridge_ctx);
+void q4_hyp_host_audio_runtime_release(void);
+bool q4_hyp_host_audio_runtime_is_active(void);
+
+/* Optional host test-transport override (pass submit_fn == NULL to restore
+ * default Android FastRPC CDSP probing). Must be called when runtime is idle. */
+void q4_hyp_host_audio_runtime_set_test_transport(q4_hyp_host_submit_cmd_fn_t submit_fn,
+                                                  void *transport_ctx,
+                                                  uint32_t vtcm_bytes);
 
 #ifdef Q4_AUDIO_FORMAT_H
 static inline int q4_hyp_host_audio_thunk_gemm(void *ctx, q4_audio_npu_domain_t domain,

@@ -11,8 +11,39 @@
 #include "q4_cdsp_hypervisor_host.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+#include <dlfcn.h>
+#include <sys/ioctl.h>
+#if defined(__has_include)
+#  if __has_include(<linux/dma-buf.h>)
+#    include <linux/dma-buf.h>
+#    define Q4_HYP_HAVE_DMABUF_IOCTL 1
+#  endif
+#endif
+#include "remote.h"
+#include "rpcmem.h"
+#include "q4_dsp.h"
+#include <android/log.h>
+#define Q4_HYP_AUD_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "HarmonyAudioNPU", __VA_ARGS__)
+#define Q4_HYP_AUD_LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "HarmonyAudioNPU", __VA_ARGS__)
+#else
+#define Q4_HYP_AUD_LOGI(...) ((void)0)
+#define Q4_HYP_AUD_LOGW(...) ((void)0)
+#endif
+
+#if defined(__aarch64__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
+#elif defined(__aarch64__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(__GNUC__) && !defined(__clang__)
+#pragma GCC target("arch=armv8-a")
+#endif
 
 uint64_t q4_hyp_host_monotonic_us(void) {
     struct timespec ts;
@@ -725,12 +756,18 @@ void q4_hyp_host_audio_bridge_signal_barge_in(void *ctx) {
     /* Scope audio barge-in strictly to the TTS abort flag so ASR & Smart Turn v3.2
      * stay live on Hexagon NPU while capturing the user's interrupting speech. */
     __atomic_store_n(&br->dsp_abort_flag, 1u, __ATOMIC_RELEASE);
+    if (br->on_barge_in_cb) {
+        br->on_barge_in_cb(br->transport_ctx, 1u);
+    }
 }
 
 void q4_hyp_host_audio_bridge_clear_barge_in(void *ctx) {
     q4_hyp_host_audio_bridge_t *br = (q4_hyp_host_audio_bridge_t *)ctx;
     if (!br) return;
     __atomic_store_n(&br->dsp_abort_flag, 0u, __ATOMIC_RELEASE);
+    if (br->on_barge_in_cb) {
+        br->on_barge_in_cb(br->transport_ctx, 0u);
+    }
 }
 
 static int hc_bridge_exec_desc(q4_hyp_host_audio_bridge_t *br,
@@ -972,3 +1009,983 @@ int q4_hyp_host_audio_bridge_layernorm(void *ctx,
     desc.out_vaddr  = (uint64_t)(uintptr_t)Y;
     return hc_bridge_exec_desc(br, domain, &desc, abort_opt);
 }
+
+/* =========================================================================
+ * v4.1 GAP-1: Portable 32-bit CDSP Staging Layout & Standalone Live CDSP
+ *             FastRPC Audio Runtime (libharmony_audio_engine.so / q4-audio)
+ * ========================================================================= */
+
+#define Q4_HYP_AUD_RING_BYTES        65536u
+#define Q4_HYP_AUD_RING_DESC_OFF     52224u /* 128B aligned tail slot (> sizeof(q4_ipc_ring_t)=52096) */
+#define Q4_HYP_AUD_RING_ABORT_OFF    52352u /* 128B aligned uncached < 1 ms barge-in abort word */
+#define Q4_HYP_AUD_STAGE_INIT_BYTES  (8u * 1024u * 1024u)
+#define Q4_HYP_AUD_STAGE_MAX_BYTES   (64u * 1024u * 1024u)
+
+static inline bool hc_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a == 0ULL || b == 0ULL) {
+        *out = 0ULL;
+        return true;
+    }
+    if (a > UINT64_MAX / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool hc_align128_u64(uint64_t v, uint64_t *out) {
+    if (v > UINT64_MAX - 127ULL) return false;
+    *out = (v + 127ULL) & ~127ULL;
+    return true;
+}
+
+static size_t hc_audio_wgt_row_bytes(uint32_t qtype, uint32_t K) {
+    if (K == 0u) return 0u;
+    uint64_t b64 = 0ULL;
+    switch (qtype) {
+        case 0u: /* F32 */
+            b64 = (uint64_t)K * 4ULL;
+            break;
+        case 1u: /* F16 */
+        case 4u: /* BF16 */
+            b64 = (uint64_t)K * 2ULL;
+            break;
+        case 2u: /* Q8_0_G32: 34 B / 32 elems */
+            b64 = (((uint64_t)K + 31ULL) >> 5) * 34ULL;
+            break;
+        case 3u: /* Q4_0_G32: 18 B / 32 elems */
+            b64 = (((uint64_t)K + 31ULL) >> 5) * 18ULL;
+            break;
+        case 7u: /* FITQ4_FWHT64: 34 B / 64 elems */
+            b64 = (((uint64_t)K + 63ULL) >> 6) * 34ULL;
+            break;
+        case 8u: /* I8_PER_ROW: 4 B f32 scale + align4(K) int8 */
+            b64 = 4ULL + (((uint64_t)K + 3ULL) & ~3ULL);
+            break;
+        default:
+            return 0u;
+    }
+    if (b64 == 0ULL || b64 > (uint64_t)Q4_HYP_AUD_STAGE_MAX_BYTES) return 0u;
+    return (size_t)b64;
+}
+
+static bool hc_stage_add(uint64_t *cursor, uint64_t bytes, size_t *out_off, size_t *out_bytes) {
+    if (bytes == 0ULL) {
+        *out_off = 0u;
+        *out_bytes = 0u;
+        return true;
+    }
+    uint64_t aligned = 0ULL;
+    if (!hc_align128_u64(bytes, &aligned)) return false;
+    if (*cursor > UINT64_MAX - aligned) return false;
+    const uint64_t next = *cursor + aligned;
+    if (next > (uint64_t)Q4_HYP_AUD_STAGE_MAX_BYTES) return false;
+    *out_off   = (size_t)(*cursor);
+    *out_bytes = (size_t)bytes;
+    *cursor    = next;
+    return true;
+}
+
+int q4_hyp_host_audio_stage_plan(const q4_audio_hmx_op_desc_t *host_desc,
+                                 q4_hyp_audio_stage_plan_t *out_plan) {
+    if (!host_desc || !out_plan) return Q4_HYP_ERR_ARG;
+    memset(out_plan, 0, sizeof(*out_plan));
+    if (host_desc->magic != Q4_AUD_HMX_DESC_MAGIC ||
+        host_desc->version != Q4_AUD_HMX_DESC_VERSION ||
+        host_desc->a_vaddr == 0ULL || host_desc->out_vaddr == 0ULL) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    uint64_t a_b = 0ULL, b_b = 0ULL, c_b = 0ULL, e_b = 0ULL, o_b = 0ULL;
+    switch (host_desc->op) {
+        case Q4_AUD_HMX_OP_GEMM:
+        case Q4_AUD_HMX_OP_GEMV: {
+            const uint32_t M = (host_desc->op == Q4_AUD_HMX_OP_GEMV) ? 1u : host_desc->m;
+            const uint32_t N = host_desc->n;
+            const uint32_t K = host_desc->k;
+            const size_t rstride = hc_audio_wgt_row_bytes(host_desc->qtype, K);
+            if (M == 0u || N == 0u || K == 0u || rstride == 0u || host_desc->b_vaddr == 0ULL) {
+                return Q4_HYP_ERR_ARG;
+            }
+            uint64_t mk = 0ULL, mn = 0ULL;
+            if (!hc_mul_u64((uint64_t)M, (uint64_t)K, &mk) ||
+                !hc_mul_u64(mk, sizeof(float), &a_b) ||
+                !hc_mul_u64((uint64_t)N, (uint64_t)rstride, &b_b) ||
+                !hc_mul_u64((uint64_t)M, (uint64_t)N, &mn) ||
+                !hc_mul_u64(mn, sizeof(float), &o_b)) {
+                return Q4_HYP_ERR_ARG;
+            }
+            if (host_desc->c_vaddr != 0ULL) {
+                if (!hc_mul_u64((uint64_t)N, sizeof(float), &c_b)) return Q4_HYP_ERR_ARG;
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_DWCONV1D: {
+            const uint32_t T = host_desc->m;
+            const uint32_t D = host_desc->n;
+            const uint32_t K = host_desc->k;
+            if (T == 0u || D == 0u || K == 0u || host_desc->b_vaddr == 0ULL) {
+                return Q4_HYP_ERR_ARG;
+            }
+            uint64_t td = 0ULL, kd = 0ULL;
+            if (!hc_mul_u64((uint64_t)T, (uint64_t)D, &td) ||
+                !hc_mul_u64(td, sizeof(float), &a_b) ||
+                !hc_mul_u64((uint64_t)K, (uint64_t)D, &kd) ||
+                !hc_mul_u64(kd, sizeof(float), &b_b)) {
+                return Q4_HYP_ERR_ARG;
+            }
+            o_b = a_b;
+            if (host_desc->c_vaddr != 0ULL) {
+                if (!hc_mul_u64((uint64_t)D, sizeof(float), &c_b)) return Q4_HYP_ERR_ARG;
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_MHSA: {
+            const uint32_t T  = host_desc->m;
+            const uint32_t H  = host_desc->n;
+            const uint32_t HD = host_desc->k;
+            if (T == 0u || H == 0u || HD == 0u || !isfinite(host_desc->fparam0) ||
+                host_desc->b_vaddr == 0ULL || host_desc->c_vaddr == 0ULL) {
+                return Q4_HYP_ERR_ARG;
+            }
+            uint64_t th = 0ULL, thd = 0ULL;
+            if (!hc_mul_u64((uint64_t)T, (uint64_t)H, &th) ||
+                !hc_mul_u64(th, (uint64_t)HD, &thd) ||
+                !hc_mul_u64(thd, sizeof(float), &a_b)) {
+                return Q4_HYP_ERR_ARG;
+            }
+            b_b = a_b;
+            c_b = a_b;
+            o_b = a_b;
+            if ((host_desc->flags & Q4_AUD_HMX_FLAG_ROPE_NEOX) != 0u) {
+                const uint64_t eva = ((uint64_t)host_desc->extra_vaddr_hi << 32) |
+                                     (uint64_t)host_desc->extra_vaddr_lo;
+                if ((HD & 1u) != 0u || eva == 0ULL) return Q4_HYP_ERR_ARG;
+                uint64_t thalf = 0ULL, hb = 0ULL;
+                if (!hc_mul_u64((uint64_t)T, (uint64_t)(HD >> 1), &thalf) ||
+                    !hc_mul_u64(thalf, sizeof(float), &hb) ||
+                    !hc_mul_u64(2ULL, hb, &e_b)) {
+                    return Q4_HYP_ERR_ARG;
+                }
+            }
+            break;
+        }
+        case Q4_AUD_HMX_OP_SWIGLU: {
+            const uint32_t ne = host_desc->m;
+            if (ne == 0u || host_desc->b_vaddr == 0ULL) return Q4_HYP_ERR_ARG;
+            if (!hc_mul_u64((uint64_t)ne, sizeof(float), &a_b)) return Q4_HYP_ERR_ARG;
+            b_b = a_b;
+            o_b = a_b;
+            break;
+        }
+        case Q4_AUD_HMX_OP_LAYERNORM: {
+            const uint32_t R = host_desc->m;
+            const uint32_t D = host_desc->n;
+            if (R == 0u || D == 0u || host_desc->b_vaddr == 0ULL ||
+                !isfinite(host_desc->fparam0) || host_desc->fparam0 < 0.0f) {
+                return Q4_HYP_ERR_ARG;
+            }
+            uint64_t rd = 0ULL;
+            if (!hc_mul_u64((uint64_t)R, (uint64_t)D, &rd) ||
+                !hc_mul_u64(rd, sizeof(float), &a_b) ||
+                !hc_mul_u64((uint64_t)D, sizeof(float), &b_b)) {
+                return Q4_HYP_ERR_ARG;
+            }
+            o_b = a_b;
+            if (host_desc->c_vaddr != 0ULL) c_b = b_b;
+            break;
+        }
+        default:
+            return Q4_HYP_ERR_ARG;
+    }
+
+    uint64_t cursor = 0ULL;
+    if (!hc_stage_add(&cursor, a_b, &out_plan->a_off, &out_plan->a_bytes) ||
+        !hc_stage_add(&cursor, b_b, &out_plan->b_off, &out_plan->b_bytes) ||
+        !hc_stage_add(&cursor, c_b, &out_plan->c_off, &out_plan->c_bytes) ||
+        !hc_stage_add(&cursor, e_b, &out_plan->extra_off, &out_plan->extra_bytes) ||
+        !hc_stage_add(&cursor, o_b, &out_plan->out_off, &out_plan->out_bytes)) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return Q4_HYP_ERR_OOM;
+    }
+    out_plan->total_bytes = (size_t)cursor;
+    return Q4_HYP_OK;
+}
+
+int q4_hyp_host_audio_stage_pack(const q4_audio_hmx_op_desc_t *host_desc,
+                                 const q4_hyp_audio_stage_plan_t *plan,
+                                 uint8_t *stage_host_ptr,
+                                 uint64_t stage_dsp_va,
+                                 uint64_t abort_dsp_va,
+                                 q4_audio_hmx_op_desc_t *out_dsp_desc) {
+    if (!host_desc || !plan || !stage_host_ptr || !out_dsp_desc || plan->total_bytes == 0u) {
+        return Q4_HYP_ERR_ARG;
+    }
+    if (stage_dsp_va == 0ULL ||
+        stage_dsp_va > 0x100000000ULL - (uint64_t)plan->total_bytes) {
+        return Q4_HYP_ERR_ARG;
+    }
+    if (host_desc->abort_flag_vaddr != 0ULL &&
+        (abort_dsp_va == 0ULL || abort_dsp_va > 0x100000000ULL - sizeof(uint32_t))) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    *out_dsp_desc = *host_desc;
+    if (plan->a_bytes > 0u) {
+        memcpy(stage_host_ptr + plan->a_off, (const void *)(uintptr_t)host_desc->a_vaddr, plan->a_bytes);
+        out_dsp_desc->a_vaddr = stage_dsp_va + (uint64_t)plan->a_off;
+    }
+    if (plan->b_bytes > 0u) {
+        memcpy(stage_host_ptr + plan->b_off, (const void *)(uintptr_t)host_desc->b_vaddr, plan->b_bytes);
+        out_dsp_desc->b_vaddr = stage_dsp_va + (uint64_t)plan->b_off;
+    }
+    if (plan->c_bytes > 0u && host_desc->c_vaddr != 0ULL) {
+        memcpy(stage_host_ptr + plan->c_off, (const void *)(uintptr_t)host_desc->c_vaddr, plan->c_bytes);
+        out_dsp_desc->c_vaddr = stage_dsp_va + (uint64_t)plan->c_off;
+    } else {
+        out_dsp_desc->c_vaddr = 0ULL;
+    }
+    if (plan->extra_bytes > 0u) {
+        const uint64_t eva = ((uint64_t)host_desc->extra_vaddr_hi << 32) |
+                             (uint64_t)host_desc->extra_vaddr_lo;
+        memcpy(stage_host_ptr + plan->extra_off, (const void *)(uintptr_t)eva, plan->extra_bytes);
+        const uint64_t dsp_eva = stage_dsp_va + (uint64_t)plan->extra_off;
+        out_dsp_desc->extra_vaddr_lo = (uint32_t)(dsp_eva & 0xFFFFFFFFULL);
+        out_dsp_desc->extra_vaddr_hi = (uint32_t)(dsp_eva >> 32);
+    } else {
+        out_dsp_desc->extra_vaddr_lo = 0u;
+        out_dsp_desc->extra_vaddr_hi = 0u;
+    }
+    out_dsp_desc->out_vaddr        = stage_dsp_va + (uint64_t)plan->out_off;
+    out_dsp_desc->abort_flag_vaddr = (host_desc->abort_flag_vaddr != 0ULL) ? abort_dsp_va : 0ULL;
+    return Q4_HYP_OK;
+}
+
+void q4_hyp_host_audio_stage_unpack(const q4_audio_hmx_op_desc_t *host_desc,
+                                    const q4_hyp_audio_stage_plan_t *plan,
+                                    const uint8_t *stage_host_ptr) {
+    if (!host_desc || !plan || !stage_host_ptr || plan->out_bytes == 0u || host_desc->out_vaddr == 0ULL) {
+        return;
+    }
+    memcpy((void *)(uintptr_t)host_desc->out_vaddr, stage_host_ptr + plan->out_off, plan->out_bytes);
+}
+
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+
+/* Play-Store-compliant runtime dlopen("libcdsprpc.so") FastRPC shim for
+ * libharmony_audio_engine.so & q4-audio (0 vendor DT_NEEDED, 0 RUNPATH). */
+typedef int   (*pfn_aud_h64_open)(const char *, remote_handle64 *);
+typedef int   (*pfn_aud_h64_invoke)(remote_handle64, uint32_t, remote_arg *);
+typedef int   (*pfn_aud_h64_close)(remote_handle64);
+typedef int   (*pfn_aud_h64_control)(remote_handle64, uint32_t, void *, uint32_t);
+typedef int   (*pfn_aud_h_control)(uint32_t, void *, uint32_t);
+typedef int   (*pfn_aud_sess_control)(uint32_t, void *, uint32_t);
+typedef int   (*pfn_aud_fastrpc_mmap)(int, int, void *, int, size_t, enum fastrpc_map_flags);
+typedef int   (*pfn_aud_fastrpc_munmap)(int, int, void *, size_t);
+typedef void *(*pfn_aud_rpcmem_alloc2)(int, uint32, size_t);
+typedef void *(*pfn_aud_rpcmem_alloc)(int, uint32, int);
+typedef void  (*pfn_aud_rpcmem_free)(void *);
+typedef int   (*pfn_aud_rpcmem_to_fd)(void *);
+
+typedef struct aud_fastrpc_dl_s {
+    void                  *dl_handle;
+    bool                   ready;
+    pfn_aud_h64_open       h64_open;
+    pfn_aud_h64_invoke     h64_invoke;
+    pfn_aud_h64_close      h64_close;
+    pfn_aud_h64_control    h64_control;
+    pfn_aud_h_control      h_control;
+    pfn_aud_sess_control   sess_control;
+    pfn_aud_fastrpc_mmap   frpc_mmap;
+    pfn_aud_fastrpc_munmap frpc_munmap;
+    pfn_aud_rpcmem_alloc2  mem_alloc2;
+    pfn_aud_rpcmem_alloc   mem_alloc;
+    pfn_aud_rpcmem_free    mem_free;
+    pfn_aud_rpcmem_to_fd   mem_to_fd;
+} aud_fastrpc_dl_t;
+
+static pthread_once_t   g_aud_frpc_once = PTHREAD_ONCE_INIT;
+static aud_fastrpc_dl_t g_aud_frpc_dl;
+
+static void aud_fastrpc_dl_load_once(void) {
+    static const char *const k_cands[] = {
+        "libcdsprpc.so",
+        "/vendor/lib64/libcdsprpc.so",
+        "/system/lib64/libcdsprpc.so",
+        "/vendor/lib/libcdsprpc.so",
+        "/system/lib/libcdsprpc.so"
+    };
+    for (size_t i = 0u; i < sizeof(k_cands) / sizeof(k_cands[0]); i++) {
+        void *h = dlopen(k_cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h) continue;
+        aud_fastrpc_dl_t t;
+        memset(&t, 0, sizeof(t));
+        t.dl_handle    = h;
+        t.h64_open     = (pfn_aud_h64_open)(uintptr_t)dlsym(h, "remote_handle64_open");
+        t.h64_invoke   = (pfn_aud_h64_invoke)(uintptr_t)dlsym(h, "remote_handle64_invoke");
+        t.h64_close    = (pfn_aud_h64_close)(uintptr_t)dlsym(h, "remote_handle64_close");
+        t.h64_control  = (pfn_aud_h64_control)(uintptr_t)dlsym(h, "remote_handle64_control");
+        t.h_control    = (pfn_aud_h_control)(uintptr_t)dlsym(h, "remote_handle_control");
+        t.sess_control = (pfn_aud_sess_control)(uintptr_t)dlsym(h, "remote_session_control");
+        t.frpc_mmap    = (pfn_aud_fastrpc_mmap)(uintptr_t)dlsym(h, "fastrpc_mmap");
+        t.frpc_munmap  = (pfn_aud_fastrpc_munmap)(uintptr_t)dlsym(h, "fastrpc_munmap");
+        t.mem_alloc2   = (pfn_aud_rpcmem_alloc2)(uintptr_t)dlsym(h, "rpcmem_alloc2");
+        t.mem_alloc    = (pfn_aud_rpcmem_alloc)(uintptr_t)dlsym(h, "rpcmem_alloc");
+        t.mem_free     = (pfn_aud_rpcmem_free)(uintptr_t)dlsym(h, "rpcmem_free");
+        t.mem_to_fd    = (pfn_aud_rpcmem_to_fd)(uintptr_t)dlsym(h, "rpcmem_to_fd");
+        if (t.h64_open && t.h64_invoke && t.h64_close &&
+            t.h64_control && t.h_control && t.sess_control &&
+            t.frpc_mmap && t.frpc_munmap &&
+            (t.mem_alloc2 || t.mem_alloc) && t.mem_free && t.mem_to_fd) {
+            t.ready = true;
+            g_aud_frpc_dl = t;
+            Q4_HYP_AUD_LOGI("Loaded libcdsprpc from %s", k_cands[i]);
+            return;
+        }
+        dlclose(h);
+    }
+    g_aud_frpc_dl.dl_handle = NULL;
+    g_aud_frpc_dl.ready     = false;
+}
+
+static bool aud_fastrpc_dl_available(void) {
+    pthread_once(&g_aud_frpc_once, aud_fastrpc_dl_load_once);
+    return g_aud_frpc_dl.ready;
+}
+
+int remote_handle64_open(const char *name, remote_handle64 *ph) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.h64_open(name, ph);
+}
+int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, remote_arg *pra) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.h64_invoke(h, dwScalars, pra);
+}
+int remote_handle64_close(remote_handle64 h) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.h64_close(h);
+}
+int remote_handle64_control(remote_handle64 h, uint32_t req, void *data, uint32_t datalen) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.h64_control(h, req, data, datalen);
+}
+int remote_handle_control(uint32_t req, void *data, uint32_t datalen) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.h_control(req, data, datalen);
+}
+int remote_session_control(uint32_t req, void *data, uint32_t datalen) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.sess_control(req, data, datalen);
+}
+int fastrpc_mmap(int domain, int fd, void *addr, int offset, size_t length, enum fastrpc_map_flags flags) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.frpc_mmap(domain, fd, addr, offset, length, flags);
+}
+int fastrpc_munmap(int domain, int fd, void *addr, size_t length) {
+    if (!aud_fastrpc_dl_available()) return -1;
+    return g_aud_frpc_dl.frpc_munmap(domain, fd, addr, length);
+}
+void *rpcmem_alloc2(int heapid, uint32 flags, size_t size) {
+    if (!aud_fastrpc_dl_available()) return NULL;
+    if (g_aud_frpc_dl.mem_alloc2) return g_aud_frpc_dl.mem_alloc2(heapid, flags, size);
+    if (g_aud_frpc_dl.mem_alloc && size <= (size_t)INT_MAX) {
+        return g_aud_frpc_dl.mem_alloc(heapid, flags, (int)size);
+    }
+    return NULL;
+}
+void rpcmem_free(void *po) {
+    if (!aud_fastrpc_dl_available() || !po) return;
+    g_aud_frpc_dl.mem_free(po);
+}
+int rpcmem_to_fd(void *po) {
+    if (!aud_fastrpc_dl_available() || !po) return -1;
+    return g_aud_frpc_dl.mem_to_fd(po);
+}
+
+static inline void aud_cdsp_dsb_osh(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dsb osh" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+static void aud_cdsp_dmabuf_sync(int32_t fd, uint64_t flags) {
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    if (fd >= 0) {
+        struct dma_buf_sync s;
+        s.flags = flags;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) != 0 && errno == EINTR) {}
+    }
+#else
+    (void)fd;
+    (void)flags;
+#endif
+}
+
+static uint32_t aud_cdsp_norm_arch_hex(uint32_t raw) {
+    if (raw == 0u) return 0u;
+    if (raw < 96u) return ((raw / 10u) << 4u) | (raw % 10u);
+    return raw & 0xFFu;
+}
+
+typedef struct aud_cdsp_fastrpc_s {
+    pthread_mutex_t mu;
+    bool            mu_init;
+    remote_handle64 dsp_h;
+    bool            dsp_open;
+    bool            sess_init;
+
+    /* 64 KiB uncached RPCMEM ring + tail slots (desc @ 52224, abort_flag @ 52352) */
+    q4_ipc_ring_t  *ring;
+    int32_t         ring_fd;
+    uint64_t        ring_dva;
+    bool            ring_mapped;
+    bool            ring_va_mapped;
+    uint64_t        ring_seq;
+
+    /* Growable 32-bit T1 RPCMEM staging slab for audio op inputs/outputs */
+    uint8_t        *stage_ptr;
+    size_t          stage_cap;
+    int32_t         stage_fd;
+    uint64_t        stage_dva;
+    bool            stage_mapped;
+    bool            stage_va_mapped;
+
+    uint32_t        vtcm_bytes;
+} aud_cdsp_fastrpc_t;
+
+static void aud_cdsp_free_stage_locked(aud_cdsp_fastrpc_t *s) {
+    if (!s) return;
+    if (s->stage_va_mapped && s->dsp_open && s->stage_fd >= 0) {
+        int32_t urc = 0;
+        (void)q4_dsp_unmap_fd_va(s->dsp_h, s->stage_fd, &urc);
+        s->stage_va_mapped = false;
+    }
+    if (s->stage_mapped && s->stage_ptr && s->stage_fd >= 0) {
+        (void)fastrpc_munmap(CDSP_DOMAIN_ID, s->stage_fd, s->stage_ptr, s->stage_cap);
+        s->stage_mapped = false;
+    }
+    if (s->stage_ptr) {
+        rpcmem_free(s->stage_ptr);
+        s->stage_ptr = NULL;
+    }
+    s->stage_fd  = -1;
+    s->stage_cap = 0u;
+    s->stage_dva = 0ULL;
+}
+
+static bool aud_cdsp_ensure_stage_locked(aud_cdsp_fastrpc_t *s, size_t need_bytes) {
+    if (need_bytes > Q4_HYP_AUD_STAGE_MAX_BYTES) return false;
+    if (s->stage_ptr && s->stage_cap >= need_bytes) return true;
+
+    size_t alloc_b = (s->stage_cap > 0u) ? s->stage_cap : Q4_HYP_AUD_STAGE_INIT_BYTES;
+    while (alloc_b < need_bytes) {
+        if (alloc_b >= Q4_HYP_AUD_STAGE_MAX_BYTES / 2u) {
+            alloc_b = Q4_HYP_AUD_STAGE_MAX_BYTES;
+            break;
+        }
+        alloc_b *= 2u;
+    }
+    alloc_b = (alloc_b + 4095u) & ~(size_t)4095u;
+    if (alloc_b > Q4_HYP_AUD_STAGE_MAX_BYTES) alloc_b = Q4_HYP_AUD_STAGE_MAX_BYTES;
+
+    aud_cdsp_free_stage_locked(s);
+
+    void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, alloc_b);
+    if (!p) return false;
+    int32_t fd = rpcmem_to_fd(p);
+    if (fd < 0) {
+        rpcmem_free(p);
+        return false;
+    }
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, alloc_b, FASTRPC_MAP_FD) != 0) {
+        rpcmem_free(p);
+        return false;
+    }
+    int32_t mrc = -1;
+    uint64 dva = 0ULL, dpa = 0ULL;
+    if (q4_dsp_map_fd_va(s->dsp_h, fd, &mrc, &dva, &dpa) != 0 || mrc != 0 ||
+        dva == 0ULL || dva > 0x100000000ULL - (uint64_t)alloc_b) {
+        if (mrc == 0) {
+            int32_t urc = 0;
+            (void)q4_dsp_unmap_fd_va(s->dsp_h, fd, &urc);
+        }
+        (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, alloc_b);
+        rpcmem_free(p);
+        return false;
+    }
+    s->stage_ptr       = (uint8_t *)p;
+    s->stage_cap       = alloc_b;
+    s->stage_fd        = fd;
+    s->stage_dva       = (uint64_t)dva;
+    s->stage_mapped    = true;
+    s->stage_va_mapped = true;
+    return true;
+}
+
+static void aud_cdsp_fastrpc_close(aud_cdsp_fastrpc_t *s) {
+    if (!s) return;
+    if (s->mu_init) (void)pthread_mutex_lock(&s->mu);
+    if (s->sess_init && s->dsp_open) {
+        if (s->ring) {
+            __atomic_store_n(&s->ring->shutdown_req, 1u, __ATOMIC_RELEASE);
+            aud_cdsp_dsb_osh();
+        }
+        (void)q4_dsp_shutdown_session(s->dsp_h);
+        s->sess_init = false;
+    }
+    aud_cdsp_free_stage_locked(s);
+    if (s->ring_va_mapped && s->dsp_open && s->ring_fd >= 0) {
+        int32_t urc = 0;
+        (void)q4_dsp_unmap_fd_va(s->dsp_h, s->ring_fd, &urc);
+        s->ring_va_mapped = false;
+    }
+    if (s->ring_mapped && s->ring && s->ring_fd >= 0) {
+        (void)fastrpc_munmap(CDSP_DOMAIN_ID, s->ring_fd, s->ring, Q4_HYP_AUD_RING_BYTES);
+        s->ring_mapped = false;
+    }
+    if (s->ring) {
+        rpcmem_free(s->ring);
+        s->ring = NULL;
+    }
+    s->ring_fd  = -1;
+    s->ring_dva = 0ULL;
+    if (s->dsp_open) {
+        (void)q4_dsp_close(s->dsp_h);
+        s->dsp_open = false;
+    }
+    if (s->mu_init) {
+        (void)pthread_mutex_unlock(&s->mu);
+        (void)pthread_mutex_destroy(&s->mu);
+        s->mu_init = false;
+    }
+    free(s);
+}
+
+static int aud_cdsp_ring_exec_locked(aud_cdsp_fastrpc_t *s,
+                                     const q4_cmd_t *cmd,
+                                     q4_cpl_t *out_cpl) {
+    if (!s || !s->dsp_open || !s->sess_init || !s->ring || !cmd || !out_cpl) {
+        return Q4_ERR_NOT_INIT;
+    }
+    q4_ipc_ring_t *r = s->ring;
+    const uint64_t head = __atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE);
+    const uint32_t cidx = (uint32_t)(head & Q4_IPC_RING_MASK);
+    q4_cmd_t local = *cmd;
+    local.seq = ++s->ring_seq;
+    r->cmds[cidx] = local;
+    aud_cdsp_dsb_osh();
+    __atomic_store_n(&r->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
+    aud_cdsp_dsb_osh();
+
+    uint64 done = 0ULL, pcyc = 0ULL;
+    const int rpc_rc = q4_dsp_run_ring_loop(s->dsp_h, 0u, 1u, &done, &pcyc);
+    aud_cdsp_dsb_osh();
+
+    const uint64_t cpl_h = __atomic_load_n(&r->cpl_head, __ATOMIC_ACQUIRE);
+    const uint64_t cpl_t = __atomic_load_n(&r->cpl_tail, __ATOMIC_ACQUIRE);
+    if (cpl_h > cpl_t) {
+        q4_cpl_t got = r->cpls[(uint32_t)(cpl_t & Q4_IPC_RING_MASK)];
+        __atomic_store_n(&r->cpl_tail, cpl_t + 1ULL, __ATOMIC_RELEASE);
+        aud_cdsp_dsb_osh();
+        *out_cpl = got;
+        return got.status;
+    }
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->seq    = local.seq;
+    out_cpl->opcode = local.opcode;
+    out_cpl->status = (rpc_rc != 0) ? Q4_ERR_INTERNAL : Q4_ERR_TIMEOUT;
+    return out_cpl->status;
+}
+
+static void aud_cdsp_barge_in_cb(void *transport_ctx, uint32_t flag) {
+    aud_cdsp_fastrpc_t *s = (aud_cdsp_fastrpc_t *)transport_ctx;
+    if (!s || !s->ring) return;
+    /* Lock-free < 1 ms write directly into uncached RPCMEM tail word polled by CDSP */
+    uint32_t *dsp_flag = (uint32_t *)((uint8_t *)s->ring + Q4_HYP_AUD_RING_ABORT_OFF);
+    __atomic_store_n(dsp_flag, flag, __ATOMIC_RELEASE);
+    aud_cdsp_dsb_osh();
+}
+
+static int aud_cdsp_submit_cmd(void *transport_ctx,
+                               const q4_cmd_t *cmd,
+                               q4_cpl_t *out_cpl) {
+    aud_cdsp_fastrpc_t *s = (aud_cdsp_fastrpc_t *)transport_ctx;
+    if (!s || !cmd || !out_cpl) return Q4_ERR_INVALID_ARG;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+
+    if (cmd->opcode != Q4_OP_AUDIO_HMX_EXEC) {
+        (void)pthread_mutex_lock(&s->mu);
+        const int rc = aud_cdsp_ring_exec_locked(s, cmd, out_cpl);
+        (void)pthread_mutex_unlock(&s->mu);
+        return rc;
+    }
+
+    if (cmd->aux_vaddr == 0ULL) return Q4_ERR_INVALID_ARG;
+    const q4_audio_hmx_op_desc_t *hdesc =
+        (const q4_audio_hmx_op_desc_t *)(uintptr_t)cmd->aux_vaddr;
+
+    q4_hyp_audio_stage_plan_t plan;
+    if (q4_hyp_host_audio_stage_plan(hdesc, &plan) != Q4_HYP_OK) {
+        return Q4_ERR_INVALID_ARG;
+    }
+
+    (void)pthread_mutex_lock(&s->mu);
+    if (!aud_cdsp_ensure_stage_locked(s, plan.total_bytes)) {
+        (void)pthread_mutex_unlock(&s->mu);
+        return Q4_ERR_OOM_VTCM;
+    }
+
+    q4_audio_hmx_op_desc_t *ring_desc =
+        (q4_audio_hmx_op_desc_t *)((uint8_t *)s->ring + Q4_HYP_AUD_RING_DESC_OFF);
+    const uint64_t desc_dva  = s->ring_dva + (uint64_t)Q4_HYP_AUD_RING_DESC_OFF;
+    const uint64_t abort_dva = s->ring_dva + (uint64_t)Q4_HYP_AUD_RING_ABORT_OFF;
+
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_START)
+    aud_cdsp_dmabuf_sync(s->stage_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+#endif
+    const int prc = q4_hyp_host_audio_stage_pack(hdesc, &plan, s->stage_ptr,
+                                                 s->stage_dva, abort_dva, ring_desc);
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_END)
+    aud_cdsp_dmabuf_sync(s->stage_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+#endif
+    if (prc != Q4_HYP_OK) {
+        (void)pthread_mutex_unlock(&s->mu);
+        return Q4_ERR_INVALID_ARG;
+    }
+    aud_cdsp_dsb_osh();
+
+    q4_cmd_t dsp_cmd = *cmd;
+    dsp_cmd.aux_vaddr = desc_dva;
+    const int rc = aud_cdsp_ring_exec_locked(s, &dsp_cmd, out_cpl);
+    if (rc == Q4_OK && out_cpl->status == Q4_OK) {
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_START)
+        aud_cdsp_dmabuf_sync(s->stage_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+#endif
+        q4_hyp_host_audio_stage_unpack(hdesc, &plan, s->stage_ptr);
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_END)
+        aud_cdsp_dmabuf_sync(s->stage_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+#endif
+    }
+    (void)pthread_mutex_unlock(&s->mu);
+    return rc;
+}
+
+static aud_cdsp_fastrpc_t *aud_cdsp_fastrpc_open(void) {
+    /* 1. Fast non-crashing device-node preflight (x86_64 emulator / non-Qualcomm fallback) */
+    static const char *const k_devs[4] = {
+        "/dev/fastrpc-cdsp",
+        "/dev/adsprpc-smd",
+        "/dev/fastrpc-cdsp-secure",
+        "/dev/fastrpc-nsp1000"
+    };
+    bool has_dev = false;
+    for (size_t i = 0u; i < 4u; i++) {
+        if (access(k_devs[i], R_OK) == 0) {
+            has_dev = true;
+            break;
+        }
+    }
+    if (!has_dev) return NULL;
+
+    /* 2. Runtime dlopen("libcdsprpc.so") */
+    if (!aud_fastrpc_dl_available()) return NULL;
+
+    /* 3. Probe Hexagon CDSP arch (require v79/v81/v85 >= 0x79) */
+    uint32_t arch_raw = 0u;
+    {
+        fastrpc_capability cap;
+        memset(&cap, 0, sizeof(cap));
+        cap.domain       = CDSP_DOMAIN_ID;
+        cap.attribute_ID = ARCH_VER;
+        if (remote_handle_control(DSPRPC_GET_DSP_INFO, &cap, sizeof(cap)) == 0 && cap.capability != 0u) {
+            arch_raw = cap.capability;
+        }
+    }
+    const uint32_t arch_hex = aud_cdsp_norm_arch_hex(arch_raw);
+    if (arch_hex != 0u && arch_hex < 0x79u) {
+        Q4_HYP_AUD_LOGW("Hexagon CDSP arch 0x%02x < 0x79; falling back to CPU NEON", arch_hex);
+        return NULL;
+    }
+
+    struct remote_rpc_control_unsigned_module um;
+    memset(&um, 0, sizeof(um));
+    um.domain = CDSP_DOMAIN_ID;
+    um.enable = 1;
+    (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &um, sizeof(um));
+
+    aud_cdsp_fastrpc_t *s = (aud_cdsp_fastrpc_t *)calloc(1u, sizeof(*s));
+    if (!s) return NULL;
+    s->ring_fd  = -1;
+    s->stage_fd = -1;
+    if (pthread_mutex_init(&s->mu, NULL) != 0) {
+        free(s);
+        return NULL;
+    }
+    s->mu_init = true;
+
+    const char *uris[4];
+    size_t n_uris = 0u;
+    if (arch_hex >= 0x85u) {
+        uris[n_uris++] = "file:///libq4_dsp_skel_v85.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        uris[n_uris++] = q4_dsp_URI "&_dom=cdsp";
+    } else if (arch_hex == 0x79u) {
+        uris[n_uris++] = "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        uris[n_uris++] = q4_dsp_URI "&_dom=cdsp";
+    } else {
+        uris[n_uris++] = q4_dsp_URI "&_dom=cdsp";
+        uris[n_uris++] = "file:///libq4_dsp_skel_v79.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        uris[n_uris++] = "file:///libq4_dsp_skel_v85.so?q4_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+    }
+
+    int orc = -1;
+    for (size_t i = 0u; i < n_uris; i++) {
+        orc = q4_dsp_open(uris[i], &s->dsp_h);
+        if (orc == 0) break;
+    }
+    if (orc != 0) {
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    s->dsp_open = true;
+
+    uint32_t abi = 0u, hwt = 0u, hvx = 0u, hmx = 0u, vtcm = 0u, clk = 0u;
+    int32_t pwr_rc = -1, hmx_rc = -1;
+    (void)q4_dsp_get_caps(s->dsp_h, &abi, &hwt, &hvx, &hmx, &vtcm, &clk, &pwr_rc, &hmx_rc);
+
+    void *rp = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_FLAG_UNCACHED, Q4_HYP_AUD_RING_BYTES);
+    if (!rp) {
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    memset(rp, 0, Q4_HYP_AUD_RING_BYTES);
+    s->ring    = (q4_ipc_ring_t *)rp;
+    s->ring_fd = rpcmem_to_fd(rp);
+    if (s->ring_fd < 0) {
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    s->ring->magic                   = Q4_IPC_MAGIC;
+    s->ring->abi_version             = Q4_IPC_ABI_VERSION;
+    s->ring->ring_bytes              = (uint32_t)sizeof(q4_ipc_ring_t);
+    s->ring->ring_cap                = Q4_IPC_RING_CAP;
+    s->ring->doorbell_mode           = Q4_DOORBELL_ADAPTIVE;
+    s->ring->spin_iters_before_yield = 50000u;
+    s->ring->requested_threads       = hvx ? hvx : 8u;
+    s->ring->watchdog_max_pcycles    = (clk ? (uint64_t)clk : 2112ULL) * 1000000ULL;
+
+    if (fastrpc_mmap(CDSP_DOMAIN_ID, s->ring_fd, rp, 0, Q4_HYP_AUD_RING_BYTES, FASTRPC_MAP_FD) != 0) {
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    s->ring_mapped = true;
+
+    int32_t mrc = -1;
+    uint64 r_dva = 0ULL, r_dpa = 0ULL;
+    if (q4_dsp_map_fd_va(s->dsp_h, s->ring_fd, &mrc, &r_dva, &r_dpa) != 0 || mrc != 0 ||
+        r_dva == 0ULL || r_dva > 0x100000000ULL - (uint64_t)Q4_HYP_AUD_RING_BYTES) {
+        if (mrc == 0) s->ring_va_mapped = true;
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    s->ring_va_mapped = true;
+    s->ring_dva       = (uint64_t)r_dva;
+    aud_cdsp_dsb_osh();
+
+    uint32_t act_w = 0u;
+    if (q4_dsp_init_session(s->dsp_h, s->ring_dva, Q4_HYP_AUD_RING_BYTES,
+                            s->ring->requested_threads, 0u, &act_w) != 0) {
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+    s->sess_init = true;
+
+    /* 4. Live Q4_OP_PING verifying Q4_DSP_CAP_AUDIO_HMX_HYP + HMX + VTCM */
+    q4_cmd_t pcmd;
+    q4_cpl_t pcpl;
+    memset(&pcmd, 0, sizeof(pcmd));
+    memset(&pcpl, 0, sizeof(pcpl));
+    pcmd.opcode = Q4_OP_PING;
+    (void)pthread_mutex_lock(&s->mu);
+    const int prc = aud_cdsp_ring_exec_locked(s, &pcmd, &pcpl);
+    (void)pthread_mutex_unlock(&s->mu);
+
+    const uint32_t live_vtcm = (pcpl.out_val[1] >= (uint64_t)Q4_HYP_VTCM_MIN_BYTES &&
+                                pcpl.out_val[1] <= 0xFFFFFFFFULL)
+                             ? (uint32_t)pcpl.out_val[1]
+                             : vtcm;
+    const bool has_hyp_cap = ((pcpl.flags & Q4_DSP_CAP_AUDIO_HMX_HYP) != 0u);
+    const bool has_hmx     = (pcpl.out_val[3] != 0ULL || hmx > 0u);
+    if (prc != Q4_OK || pcpl.status != Q4_OK || !has_hyp_cap || !has_hmx ||
+        live_vtcm < Q4_HYP_VTCM_MIN_BYTES) {
+        Q4_HYP_AUD_LOGW("CDSP PING lacks AUDIO_HMX_HYP (rc=%d flags=0x%x vtcm=%u hmx=%d); CPU fallback",
+                        prc, pcpl.flags, live_vtcm, (int)has_hmx);
+        aud_cdsp_fastrpc_close(s);
+        return NULL;
+    }
+
+    s->vtcm_bytes = live_vtcm;
+    Q4_HYP_AUD_LOGI("Live Hexagon CDSP Audio HMX ready (arch=0x%02x vtcm=%.1f MiB workers=%u)",
+                    arch_hex, (double)live_vtcm / (1024.0 * 1024.0), act_w);
+    return s;
+}
+
+#endif /* __ANDROID__ && Q4_AUDIO_FASTRPC_DLOPEN && Q4_AUDIO_HAVE_DSP_STUB */
+
+typedef struct hc_audio_live_rt_s {
+    pthread_mutex_t             mu;
+    uint32_t                    refs;
+    bool                        active;
+    q4_hyp_host_coord_t         coord;
+    q4_hyp_host_audio_bridge_t  bridge;
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+    aud_cdsp_fastrpc_t         *cdsp;
+#endif
+    /* Injectable host test transport (NULL in production) */
+    q4_hyp_host_submit_cmd_fn_t test_submit;
+    void                       *test_ctx;
+    uint32_t                    test_vtcm_bytes;
+} hc_audio_live_rt_t;
+
+static hc_audio_live_rt_t g_hc_audio_rt = {
+    .mu     = PTHREAD_MUTEX_INITIALIZER,
+    .refs   = 0u,
+    .active = false
+};
+
+void q4_hyp_host_audio_runtime_set_test_transport(q4_hyp_host_submit_cmd_fn_t submit_fn,
+                                                  void *transport_ctx,
+                                                  uint32_t vtcm_bytes) {
+    (void)pthread_mutex_lock(&g_hc_audio_rt.mu);
+    g_hc_audio_rt.test_submit     = submit_fn;
+    g_hc_audio_rt.test_ctx        = transport_ctx;
+    g_hc_audio_rt.test_vtcm_bytes = (vtcm_bytes >= Q4_HYP_VTCM_MIN_BYTES)
+                                  ? vtcm_bytes
+                                  : Q4_HYP_VTCM_8MB_BYTES;
+    (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+}
+
+bool q4_hyp_host_audio_runtime_is_active(void) {
+    (void)pthread_mutex_lock(&g_hc_audio_rt.mu);
+    const bool act = g_hc_audio_rt.active;
+    (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+    return act;
+}
+
+int q4_hyp_host_audio_runtime_acquire(void **out_bridge_ctx) {
+    if (out_bridge_ctx) *out_bridge_ctx = NULL;
+    if (!out_bridge_ctx) return Q4_HYP_ERR_ARG;
+
+    (void)pthread_mutex_lock(&g_hc_audio_rt.mu);
+    if (g_hc_audio_rt.active) {
+        g_hc_audio_rt.refs++;
+        *out_bridge_ctx = &g_hc_audio_rt.bridge;
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return Q4_HYP_OK;
+    }
+
+    q4_hyp_host_submit_cmd_fn_t submit_fn = NULL;
+    void                       *tctx      = NULL;
+    uint32_t                    vtcm_b    = 0u;
+    void                      (*barge_cb)(void *, uint32_t) = NULL;
+
+    if (g_hc_audio_rt.test_submit != NULL) {
+        /* Verify live Q4_OP_PING capability handshake on injected transport */
+        q4_cmd_t pcmd;
+        q4_cpl_t pcpl;
+        memset(&pcmd, 0, sizeof(pcmd));
+        memset(&pcpl, 0, sizeof(pcpl));
+        pcmd.opcode = Q4_OP_PING;
+        const int prc = g_hc_audio_rt.test_submit(g_hc_audio_rt.test_ctx, &pcmd, &pcpl);
+        if (prc != Q4_OK || pcpl.status != Q4_OK ||
+            (pcpl.flags & Q4_DSP_CAP_AUDIO_HMX_HYP) == 0u) {
+            (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+            return Q4_HYP_ERR_STATE;
+        }
+        submit_fn = g_hc_audio_rt.test_submit;
+        tctx      = g_hc_audio_rt.test_ctx;
+        vtcm_b    = g_hc_audio_rt.test_vtcm_bytes;
+    }
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+    else {
+        aud_cdsp_fastrpc_t *cdsp = aud_cdsp_fastrpc_open();
+        if (!cdsp) {
+            (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+            return Q4_HYP_ERR_STATE;
+        }
+        g_hc_audio_rt.cdsp = cdsp;
+        submit_fn          = aud_cdsp_submit_cmd;
+        tctx               = cdsp;
+        vtcm_b             = cdsp->vtcm_bytes;
+        barge_cb           = aud_cdsp_barge_in_cb;
+    }
+#endif
+
+    if (!submit_fn) {
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return Q4_HYP_ERR_STATE;
+    }
+
+    const int crc = q4_hyp_host_init(&g_hc_audio_rt.coord,
+                                     (uintptr_t)Q4_HYP_ALIGN_HMX_CROUTON,
+                                     vtcm_b, NULL, NULL, NULL, 2000u);
+    if (crc != Q4_HYP_OK) {
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+        if (g_hc_audio_rt.cdsp) {
+            aud_cdsp_fastrpc_close(g_hc_audio_rt.cdsp);
+            g_hc_audio_rt.cdsp = NULL;
+        }
+#endif
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return crc;
+    }
+
+    const int brc = q4_hyp_host_audio_bridge_init(&g_hc_audio_rt.bridge,
+                                                  &g_hc_audio_rt.coord,
+                                                  submit_fn, tctx,
+                                                  0x564F4900u, 20u);
+    if (brc != Q4_HYP_OK) {
+        (void)q4_hyp_host_destroy(&g_hc_audio_rt.coord);
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+        if (g_hc_audio_rt.cdsp) {
+            aud_cdsp_fastrpc_close(g_hc_audio_rt.cdsp);
+            g_hc_audio_rt.cdsp = NULL;
+        }
+#endif
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return brc;
+    }
+    g_hc_audio_rt.bridge.on_barge_in_cb = barge_cb;
+    g_hc_audio_rt.active = true;
+    g_hc_audio_rt.refs   = 1u;
+    *out_bridge_ctx      = &g_hc_audio_rt.bridge;
+    (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+    return Q4_HYP_OK;
+}
+
+void q4_hyp_host_audio_runtime_release(void) {
+    (void)pthread_mutex_lock(&g_hc_audio_rt.mu);
+    if (!g_hc_audio_rt.active || g_hc_audio_rt.refs == 0u) {
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return;
+    }
+    g_hc_audio_rt.refs--;
+    if (g_hc_audio_rt.refs > 0u) {
+        (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+        return;
+    }
+    g_hc_audio_rt.active = false;
+    g_hc_audio_rt.bridge.on_barge_in_cb = NULL;
+    (void)q4_hyp_host_destroy(&g_hc_audio_rt.coord);
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+    if (g_hc_audio_rt.cdsp) {
+        aud_cdsp_fastrpc_close(g_hc_audio_rt.cdsp);
+        g_hc_audio_rt.cdsp = NULL;
+    }
+#endif
+    memset(&g_hc_audio_rt.bridge, 0, sizeof(g_hc_audio_rt.bridge));
+    (void)pthread_mutex_unlock(&g_hc_audio_rt.mu);
+}
+
+#if defined(__aarch64__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(__clang__)
+#pragma clang attribute pop
+#endif

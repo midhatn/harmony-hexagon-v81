@@ -146,6 +146,21 @@ int  q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
                                           void *user,
                                           q4_tts_stats_t *out_stats);
 
+/* Fast anti-aliased 24-tap polyphase windowed-sinc resampler (with zero-copy
+ * native 44.1 kHz bypass when sr_in == sr_out and Base ARMv8.0-A NEON inner loop). */
+int  q4_tts_supertonic3_resample_f32(const float *in,
+                                     size_t n_in,
+                                     uint32_t sr_in,
+                                     uint32_t sr_out,
+                                     float **out_pcm_f32,
+                                     size_t *out_n_samples);
+
+/* Last streaming utterance telemetry (chunked causal vocoder TTFA & chunk count). */
+bool q4_tts_supertonic3_get_last_stream_stats(const q4_tts_st3_ctx_t *ctx,
+                                              double *out_ttfa_ms,
+                                              uint32_t *out_vocoder_chunks,
+                                              bool *out_native_44k_bypass);
+
 /* Deterministic exact-parity hook: runs DP + TextEnc + VE(from explicit z0) + Vocoder */
 int  q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
                                        const uint32_t *text_ids,
