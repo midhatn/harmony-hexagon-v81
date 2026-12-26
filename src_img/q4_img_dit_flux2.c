@@ -4144,7 +4144,6 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                         d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         break;
                     }
-                    x_dsp_resident = false;
                 } else if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1 = true;
@@ -4252,7 +4251,6 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                         d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         break;
                     }
-                    x_dsp_resident = false;
                 } else if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1 = true;
@@ -4260,9 +4258,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 int trc = f2_run_single_block_t1_svd(d, sb, s_host, s_va, s_va40,
                                                      t1, d->dsp_t1_va, off_x, off_scr,
                                                      n_tot, mod_sgl, cos_tab, sin_tab, eps, io_pcycles);
+                x_dsp_resident = false;
                 if (trc == Q4_IMG_OK || trc == Q4_IMG_ERR_PREEMPTED || trc == Q4_IMG_ERR_YIELDED) {
                     x_t1_cpu_dirty    = true;
-                    x_dsp_resident    = false;
                     rope_dsp_resident = false;
                     rc                = trc;
                     blk_done_fused    = true;
