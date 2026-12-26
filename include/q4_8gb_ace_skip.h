@@ -105,6 +105,12 @@ extern "C" {
 #define Q4_ACE_DEFAULT_TARGET_COLD_SKIP   0.35f       /* Target 35% cold-miss UFS reduction */
 #define Q4_ACE_DEFAULT_ARABIC_ENT_SCALE   0.90f       /* Soft-mode entropy tightening multiplier */
 
+/* v4.1 Task V41-2 real Qwen4-35B-A3B router-geometry guardrails (H_p50=2.0277, top4_p50=0.6235) */
+#define Q4_ACE_REAL_QWEN4_ENTROPY_GUARD   2.075f      /* Real-geometry entropy ceiling (< ln(8)=2.0794) */
+#define Q4_ACE_REAL_QWEN4_ENTROPY_TIGHT   2.040f      /* Real-geometry tightening band */
+#define Q4_ACE_REAL_QWEN4_TOP4_MASS_MIN   0.52f       /* Real-geometry top-4 cumulative mass floor */
+#define Q4_ACE_EQ4_VAR_SQ_FLOOR           1.0e-12f    /* Watch-Your-Norms Eq. 4 variance denominator floor */
+
 /* Per-token protection flags */
 #define Q4_ACE_TOK_FLAG_NONE              0u
 #define Q4_ACE_TOK_FLAG_ARABIC_PROTECT    (1u << 0)   /* Arabic / low-resource script token */
@@ -179,6 +185,7 @@ typedef struct q4_ace_cfg {
     float    top4_mass_guard_min;      /* sum(p[0..3])/sum(p) < min disables skipping */
     float    min_kept_mass_ratio;      /* Minimum Eq. 4 token_alpha retained [0.5 .. 1.0] */
     float    arabic_entropy_scale;     /* Soft-mode entropy multiplier when !arabic_hard_disable */
+    bool     use_eq4_var_preserve;     /* v4.1: Watch-Your-Norms Eq. 4 variance-preserving sqrt(sum w^2 / sum w_kept^2) */
 } q4_ace_cfg_t;
 
 typedef struct q4_ace_stats {
@@ -208,6 +215,7 @@ typedef struct q4_ace_decision {
     float    top4_mass_ratio;                    /* Cumulative probability mass in top-4 ranks */
     float    effective_thresh;                   /* Effective score threshold used on this eval */
     float    l2_norm_ratio;                      /* sqrt(sum_{kept} w^2 / sum_{all} w^2) diagnostic */
+    float    eq4_var_scale;                      /* v4.1: Watch-Your-Norms Eq. 4 variance-preserving scale (>= 1.0f) */
     float    calibrated_weights[Q4_ACE_MAX_TOP_K]; /* Aligned with caller input slots (0 if skipped) */
     uint16_t kept_expert_ids[Q4_ACE_MAX_TOP_K];  /* Compacted kept expert IDs (rank descending) */
     float    kept_weights[Q4_ACE_MAX_TOP_K];     /* Compacted Eq. 4 calibrated weights */
@@ -225,6 +233,9 @@ typedef struct q4_ace_ctx {
     float            layer_thresh[Q4_ACE_NUM_LAYERS];
     /* Exact 20 KiB compact GSP table (40 * 256 * 2 B) kept in FP16/UQ16 */
     uint16_t         gsp_raw[Q4_ACE_NUM_LAYERS][Q4_ACE_NUM_EXPERTS];
+    /* v4.1: Verified FIPS 180-4 SHA-256 of loaded 20,736 B Q4AC container */
+    uint8_t          file_sha256[32];
+    bool             has_file_sha256;
 
     /* Lock-free thread-safe telemetry counters */
     Q4_ACE_ATOMIC_U64 st_total_evals;
@@ -252,6 +263,12 @@ float    q4_ace_fp16_to_f32(uint16_t h);
 /* Populate Arabic-safe 8 GB defaults. */
 void     q4_ace_cfg_default(q4_ace_cfg_t *cfg);
 
+/* v4.1: Populate Task V41-2 real Qwen4-35B-A3B guardrails + Watch-Your-Norms Eq. 4 rescale. */
+void     q4_ace_cfg_real_qwen4_preset(q4_ace_cfg_t *cfg, bool arabic_hard_disable);
+
+/* Self-contained FIPS 180-4 SHA-256 hex digest helper (zero external link dependencies). */
+void     q4_ace_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
+
 /* Initialize context with uniform 1.0 GSP table (no external file needed). */
 int      q4_ace_ctx_init_uniform(q4_ace_ctx_t *ctx, const q4_ace_cfg_t *cfg);
 
@@ -261,10 +278,22 @@ int      q4_ace_ctx_load_buf(q4_ace_ctx_t *ctx,
                              const uint8_t *buf, size_t len,
                              const q4_ace_cfg_t *cfg_override);
 
+/* Fail-closed Q4AC buffer parse with optional exact 64-hex-char SHA-256 verification. */
+int      q4_ace_ctx_load_buf_verified(q4_ace_ctx_t *ctx,
+                                      const uint8_t *buf, size_t len,
+                                      const char *expected_sha256_hex_opt,
+                                      const q4_ace_cfg_t *cfg_override);
+
 /* Bounded fail-closed load of a Q4AC v1 file from disk. */
 int      q4_ace_ctx_load_file(q4_ace_ctx_t *ctx,
                               const char *path,
                               const q4_ace_cfg_t *cfg_override);
+
+/* Bounded fail-closed Q4AC file load with optional exact 64-hex-char SHA-256 verification. */
+int      q4_ace_ctx_load_file_verified(q4_ace_ctx_t *ctx,
+                                       const char *path,
+                                       const char *expected_sha256_hex_opt,
+                                       const q4_ace_cfg_t *cfg_override);
 
 /* Serialize initialized context to a canonical 20,736-byte Q4AC v1 buffer. */
 int      q4_ace_ctx_serialize_buf(const q4_ace_ctx_t *ctx,
@@ -291,6 +320,22 @@ float    q4_ace_apply_token_alpha(const float *router_probs,
                                   uint32_t keep_mask,
                                   float r_scale,
                                   float *out_weights);
+
+/*
+ * v4.1 Watch-Your-Norms Eq. 4 Variance-Preserving Rescale (Task V41-2: -35.1% AR KL
+ * vs naive renorm, exact L2 variance preservation sum(w_eq4^2) == sum(w_full^2)):
+ *   w_base[i] = router_probs[i] * (r_scale / max(sum_all, 1e-8f))
+ *   r_eq4     = sqrt(sum_{j=0..top_k-1} w_base[j]^2 / max(sum_{i in kept} w_base[i]^2, 1e-12f))
+ *   w_eq4[i]  = (keep_mask & (1u << i)) ? w_base[i] * r_eq4 : 0.0f
+ * Exact 0-ULP identity when keep_mask == full_mask (r_eq4 == 1.0f).
+ * Returns token_alpha = sum_{kept} router_probs[i] / denom (1.0f if all kept).
+ */
+float    q4_ace_apply_eq4_var_preserve(const float *router_probs,
+                                       uint32_t top_k,
+                                       uint32_t keep_mask,
+                                       float r_scale,
+                                       float *out_weights,
+                                       float *out_eq4_scale);
 
 /*
  * Cold-Miss-Only ACE decision kernel + Eq. 4 token_alpha weight calibration.

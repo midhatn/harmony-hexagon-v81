@@ -52,41 +52,94 @@ q4ocr_gemm_i8_smmla_aarch64:
 
     cbz     w3, .Lsmmla_epilogue
 
-    .p2align 4
-.Lsmmla_kloop:
-    prfm    pldl1keep, [x0, #256]
-    prfm    pldl1keep, [x1, #256]
-    ldp     q0, q1, [x0], #32
-    ldp     q2, q3, [x0], #32
-    ldp     q4, q5, [x1], #32
-    ldp     q6, q7, [x1], #32
+    /* 2x K-unrolled load-interleaved SMMLA main loop (1024 MACs/iter; hides L1D load latency) */
+    cmp     w3, #2
+    b.lo    .Lsmmla_k1
 
-    /* Row pair 0 (rows 0..1) x Cols 0..7 */
+    .p2align 4
+.Lsmmla_kloop2:
+    prfm    pldl1keep, [x0, #384]
+    prfm    pldl1keep, [x1, #384]
+
+    /* --- K-block 0: interleave second-half loads behind first 4 SMMLAs --- */
+    ldp     q0, q1, [x0], #32
+    ldp     q4, q5, [x1], #32
     smmla   v16.4s, v0.16b, v4.16b
     smmla   v17.4s, v0.16b, v5.16b
-    smmla   v18.4s, v0.16b, v6.16b
-    smmla   v19.4s, v0.16b, v7.16b
-
-    /* Row pair 1 (rows 2..3) x Cols 0..7 */
+    ldp     q2, q3, [x0], #32
     smmla   v20.4s, v1.16b, v4.16b
     smmla   v21.4s, v1.16b, v5.16b
+    ldp     q6, q7, [x1], #32
+
+    smmla   v24.4s, v2.16b, v4.16b
+    smmla   v25.4s, v2.16b, v5.16b
+    smmla   v28.4s, v3.16b, v4.16b
+    smmla   v29.4s, v3.16b, v5.16b
+
+    smmla   v18.4s, v0.16b, v6.16b
+    smmla   v19.4s, v0.16b, v7.16b
     smmla   v22.4s, v1.16b, v6.16b
     smmla   v23.4s, v1.16b, v7.16b
 
-    /* Row pair 2 (rows 4..5) x Cols 0..7 */
-    smmla   v24.4s, v2.16b, v4.16b
-    smmla   v25.4s, v2.16b, v5.16b
     smmla   v26.4s, v2.16b, v6.16b
     smmla   v27.4s, v2.16b, v7.16b
-
-    /* Row pair 3 (rows 6..7) x Cols 0..7 */
-    smmla   v28.4s, v3.16b, v4.16b
-    smmla   v29.4s, v3.16b, v5.16b
     smmla   v30.4s, v3.16b, v6.16b
     smmla   v31.4s, v3.16b, v7.16b
 
-    subs    w3, w3, #1
-    b.ne    .Lsmmla_kloop
+    /* --- K-block 1 --- */
+    ldp     q0, q1, [x0], #32
+    ldp     q4, q5, [x1], #32
+    smmla   v16.4s, v0.16b, v4.16b
+    smmla   v17.4s, v0.16b, v5.16b
+    ldp     q2, q3, [x0], #32
+    smmla   v20.4s, v1.16b, v4.16b
+    smmla   v21.4s, v1.16b, v5.16b
+    ldp     q6, q7, [x1], #32
+
+    smmla   v24.4s, v2.16b, v4.16b
+    smmla   v25.4s, v2.16b, v5.16b
+    smmla   v28.4s, v3.16b, v4.16b
+    smmla   v29.4s, v3.16b, v5.16b
+
+    smmla   v18.4s, v0.16b, v6.16b
+    smmla   v19.4s, v0.16b, v7.16b
+    smmla   v22.4s, v1.16b, v6.16b
+    smmla   v23.4s, v1.16b, v7.16b
+
+    smmla   v26.4s, v2.16b, v6.16b
+    smmla   v27.4s, v2.16b, v7.16b
+    smmla   v30.4s, v3.16b, v6.16b
+    smmla   v31.4s, v3.16b, v7.16b
+
+    subs    w3, w3, #2
+    cmp     w3, #2
+    b.hs    .Lsmmla_kloop2
+    cbz     w3, .Lsmmla_epilogue
+
+.Lsmmla_k1:
+    ldp     q0, q1, [x0], #32
+    ldp     q4, q5, [x1], #32
+    smmla   v16.4s, v0.16b, v4.16b
+    smmla   v17.4s, v0.16b, v5.16b
+    ldp     q2, q3, [x0], #32
+    smmla   v20.4s, v1.16b, v4.16b
+    smmla   v21.4s, v1.16b, v5.16b
+    ldp     q6, q7, [x1], #32
+
+    smmla   v24.4s, v2.16b, v4.16b
+    smmla   v25.4s, v2.16b, v5.16b
+    smmla   v28.4s, v3.16b, v4.16b
+    smmla   v29.4s, v3.16b, v5.16b
+
+    smmla   v18.4s, v0.16b, v6.16b
+    smmla   v19.4s, v0.16b, v7.16b
+    smmla   v22.4s, v1.16b, v6.16b
+    smmla   v23.4s, v1.16b, v7.16b
+
+    smmla   v26.4s, v2.16b, v6.16b
+    smmla   v27.4s, v2.16b, v7.16b
+    smmla   v30.4s, v3.16b, v6.16b
+    smmla   v31.4s, v3.16b, v7.16b
 
 .Lsmmla_epilogue:
     lsl     x9, x4, #2                  /* x9 = ldc * sizeof(float) */
@@ -247,33 +300,104 @@ q4ocr_gemm_i8_sdot_aarch64:
 
     cbz     w3, .Lsdot_epilogue
 
+    /* Double-buffered 2x software-pipelined SDOT loop using caller-saved v0..v7 ONLY
+     * (ZERO over-reads past end of a_pack/b_pack, ZERO callee-saved clobbers!). */
+    ldp     q0, q1, [x0], #32           /* prologue: v0,v1 = rows 0..7 x 4 */
+    ldp     q4, q5, [x1], #32           /* prologue: v4,v5 = cols 0..7 x 4 */
+    cmp     w3, #2
+    b.lo    .Lsdot_tail1
+
     .p2align 4
-.Lsdot_kloop:
-    prfm    pldl1keep, [x0, #128]
-    prfm    pldl1keep, [x1, #128]
-    ldp     q0, q1, [x0], #32           /* v0 = rows 0..3 x 4, v1 = rows 4..7 x 4 */
-    ldp     q4, q5, [x1], #32           /* v4 = cols 0..3 x 4, v5 = cols 4..7 x 4 */
+.Lsdot_kloop2:
+    prfm    pldl1keep, [x0, #256]
+    prfm    pldl1keep, [x1, #256]
+    ldp     q2, q3, [x0], #32           /* prefetch-load next K-block into v2,v3 */
+    ldp     q6, q7, [x1], #32           /* prefetch-load next K-block into v6,v7 */
 
-    sdot    v16.4s, v4.16b, v0.4b[0]    /* row 0, cols 0..3 */
-    sdot    v17.4s, v5.16b, v0.4b[0]    /* row 0, cols 4..7 */
-    sdot    v18.4s, v4.16b, v0.4b[1]    /* row 1, cols 0..3 */
-    sdot    v19.4s, v5.16b, v0.4b[1]    /* row 1, cols 4..7 */
-    sdot    v20.4s, v4.16b, v0.4b[2]    /* row 2, cols 0..3 */
-    sdot    v21.4s, v5.16b, v0.4b[2]    /* row 2, cols 4..7 */
-    sdot    v22.4s, v4.16b, v0.4b[3]    /* row 3, cols 0..3 */
-    sdot    v23.4s, v5.16b, v0.4b[3]    /* row 3, cols 4..7 */
+    sdot    v16.4s, v4.16b, v0.4b[0]
+    sdot    v17.4s, v5.16b, v0.4b[0]
+    sdot    v18.4s, v4.16b, v0.4b[1]
+    sdot    v19.4s, v5.16b, v0.4b[1]
+    sdot    v20.4s, v4.16b, v0.4b[2]
+    sdot    v21.4s, v5.16b, v0.4b[2]
+    sdot    v22.4s, v4.16b, v0.4b[3]
+    sdot    v23.4s, v5.16b, v0.4b[3]
 
-    sdot    v24.4s, v4.16b, v1.4b[0]    /* row 4, cols 0..3 */
-    sdot    v25.4s, v5.16b, v1.4b[0]    /* row 4, cols 4..7 */
-    sdot    v26.4s, v4.16b, v1.4b[1]    /* row 5, cols 0..3 */
-    sdot    v27.4s, v5.16b, v1.4b[1]    /* row 5, cols 4..7 */
-    sdot    v28.4s, v4.16b, v1.4b[2]    /* row 6, cols 0..3 */
-    sdot    v29.4s, v5.16b, v1.4b[2]    /* row 6, cols 4..7 */
-    sdot    v30.4s, v4.16b, v1.4b[3]    /* row 7, cols 0..3 */
-    sdot    v31.4s, v5.16b, v1.4b[3]    /* row 7, cols 4..7 */
+    sdot    v24.4s, v4.16b, v1.4b[0]
+    sdot    v25.4s, v5.16b, v1.4b[0]
+    sdot    v26.4s, v4.16b, v1.4b[1]
+    sdot    v27.4s, v5.16b, v1.4b[1]
+    sdot    v28.4s, v4.16b, v1.4b[2]
+    sdot    v29.4s, v5.16b, v1.4b[2]
+    sdot    v30.4s, v4.16b, v1.4b[3]
+    sdot    v31.4s, v5.16b, v1.4b[3]
 
-    subs    w3, w3, #1
-    b.ne    .Lsdot_kloop
+    subs    w3, w3, #2
+    b.eq    .Lsdot_drain2
+
+    ldp     q0, q1, [x0], #32           /* prefetch-load following K-block into v0,v1 */
+    ldp     q4, q5, [x1], #32           /* prefetch-load following K-block into v4,v5 */
+
+    sdot    v16.4s, v6.16b, v2.4b[0]
+    sdot    v17.4s, v7.16b, v2.4b[0]
+    sdot    v18.4s, v6.16b, v2.4b[1]
+    sdot    v19.4s, v7.16b, v2.4b[1]
+    sdot    v20.4s, v6.16b, v2.4b[2]
+    sdot    v21.4s, v7.16b, v2.4b[2]
+    sdot    v22.4s, v6.16b, v2.4b[3]
+    sdot    v23.4s, v7.16b, v2.4b[3]
+
+    sdot    v24.4s, v6.16b, v3.4b[0]
+    sdot    v25.4s, v7.16b, v3.4b[0]
+    sdot    v26.4s, v6.16b, v3.4b[1]
+    sdot    v27.4s, v7.16b, v3.4b[1]
+    sdot    v28.4s, v6.16b, v3.4b[2]
+    sdot    v29.4s, v7.16b, v3.4b[2]
+    sdot    v30.4s, v6.16b, v3.4b[3]
+    sdot    v31.4s, v7.16b, v3.4b[3]
+
+    cmp     w3, #2
+    b.hs    .Lsdot_kloop2
+    b       .Lsdot_tail1
+
+.Lsdot_drain2:
+    sdot    v16.4s, v6.16b, v2.4b[0]
+    sdot    v17.4s, v7.16b, v2.4b[0]
+    sdot    v18.4s, v6.16b, v2.4b[1]
+    sdot    v19.4s, v7.16b, v2.4b[1]
+    sdot    v20.4s, v6.16b, v2.4b[2]
+    sdot    v21.4s, v7.16b, v2.4b[2]
+    sdot    v22.4s, v6.16b, v2.4b[3]
+    sdot    v23.4s, v7.16b, v2.4b[3]
+
+    sdot    v24.4s, v6.16b, v3.4b[0]
+    sdot    v25.4s, v7.16b, v3.4b[0]
+    sdot    v26.4s, v6.16b, v3.4b[1]
+    sdot    v27.4s, v7.16b, v3.4b[1]
+    sdot    v28.4s, v6.16b, v3.4b[2]
+    sdot    v29.4s, v7.16b, v3.4b[2]
+    sdot    v30.4s, v6.16b, v3.4b[3]
+    sdot    v31.4s, v7.16b, v3.4b[3]
+    b       .Lsdot_epilogue
+
+.Lsdot_tail1:
+    sdot    v16.4s, v4.16b, v0.4b[0]
+    sdot    v17.4s, v5.16b, v0.4b[0]
+    sdot    v18.4s, v4.16b, v0.4b[1]
+    sdot    v19.4s, v5.16b, v0.4b[1]
+    sdot    v20.4s, v4.16b, v0.4b[2]
+    sdot    v21.4s, v5.16b, v0.4b[2]
+    sdot    v22.4s, v4.16b, v0.4b[3]
+    sdot    v23.4s, v5.16b, v0.4b[3]
+
+    sdot    v24.4s, v4.16b, v1.4b[0]
+    sdot    v25.4s, v5.16b, v1.4b[0]
+    sdot    v26.4s, v4.16b, v1.4b[1]
+    sdot    v27.4s, v5.16b, v1.4b[1]
+    sdot    v28.4s, v4.16b, v1.4b[2]
+    sdot    v29.4s, v5.16b, v1.4b[2]
+    sdot    v30.4s, v4.16b, v1.4b[3]
+    sdot    v31.4s, v5.16b, v1.4b[3]
 
 .Lsdot_epilogue:
     lsl     x9, x4, #2

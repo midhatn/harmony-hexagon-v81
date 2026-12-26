@@ -21,6 +21,8 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_hmx_crouton_v2.h"
+#include "q4_img_flux2k_v8.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -134,6 +136,7 @@ typedef struct qwen3_layer_idx {
     uint32_t gate_proj;
     uint32_t up_proj;
     uint32_t down_proj;
+    bool     has_fused_gate_up;
     uint64_t span_off;
     size_t   span_bytes;
 } qwen3_layer_idx_t;
@@ -148,11 +151,16 @@ typedef struct qwen3_te_plan {
 } qwen3_te_plan_t;
 
 static bool qwen3_is_qlinear(const q4_img_tensor_desc_t *td, uint32_t rows, uint32_t cols) {
-    return (td->dims[0] == rows && td->dims[1] == cols &&
-            (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
-             td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
-             td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
-             td->qtype == (uint16_t)Q4_QT_BF16));
+    if (td->dims[0] != rows || td->dims[1] != cols || td->byte_size == 0ULL) return false;
+    if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
+        return (td->byte_size >= Q4_HMX_CV2_HDR_BYTES &&
+                (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
+                 td->qtype == (uint16_t)Q4_QT_HVX_W4_G64));
+    }
+    return (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64 ||
+            td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 ||
+            td->qtype == (uint16_t)Q4_IMG_QT_FP8_E4M3 ||
+            td->qtype == (uint16_t)Q4_QT_BF16);
 }
 
 static bool qwen3_is_bf16_1d(const q4_img_tensor_desc_t *td, uint32_t len) {
@@ -235,11 +243,26 @@ static int build_qwen3_te_plan(const q4_img_file_t *f, qwen3_te_plan_t *p) {
                     if (!qwen3_is_bf16_1d(td, QWEN3_TE_DIM)) return Q4_IMG_ERR_FORMAT;
                     ly->post_norm = i; bit = 1u << 7; break;
                 case Q4_IMG_ROLE_TE_GATE_PROJ:
+                    if (ly->has_fused_gate_up || (found_mask & (1u << 8)) != 0u) return Q4_IMG_ERR_FORMAT;
                     if (!qwen3_is_qlinear(td, QWEN3_TE_MLP_DIM, QWEN3_TE_DIM)) return Q4_IMG_ERR_FORMAT;
                     ly->gate_proj = i; bit = 1u << 8; break;
                 case Q4_IMG_ROLE_TE_UP_PROJ:
+                    if (ly->has_fused_gate_up || (found_mask & (1u << 9)) != 0u) return Q4_IMG_ERR_FORMAT;
                     if (!qwen3_is_qlinear(td, QWEN3_TE_MLP_DIM, QWEN3_TE_DIM)) return Q4_IMG_ERR_FORMAT;
                     ly->up_proj = i; bit = 1u << 9; break;
+                case Q4_IMG_ROLE_TE_GATE_UP:
+                    if ((found_mask & ((1u << 8) | (1u << 9))) != 0u) return Q4_IMG_ERR_FORMAT;
+                    if (!qwen3_is_qlinear(td, 2u * QWEN3_TE_MLP_DIM, QWEN3_TE_DIM) ||
+                        td->layout_mode != (uint8_t)Q4_LAYOUT_HMX_CROTON_V2 ||
+                        (td->swizzle_id != (uint16_t)Q4_SWZ_HMX_CROTON_V2_S8_ETN2 &&
+                         td->swizzle_id != (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4_ETN2)) {
+                        return Q4_IMG_ERR_FORMAT;
+                    }
+                    ly->gate_proj         = i;
+                    ly->up_proj           = UINT32_MAX;
+                    ly->has_fused_gate_up = true;
+                    bit = (1u << 8) | (1u << 9);
+                    break;
                 case Q4_IMG_ROLE_TE_DOWN_PROJ:
                     if (!qwen3_is_qlinear(td, QWEN3_TE_DIM, QWEN3_TE_MLP_DIM)) return Q4_IMG_ERR_FORMAT;
                     ly->down_proj = i; bit = 1u << 10; break;
@@ -421,7 +444,12 @@ static void qwen3_fill_wref(const q4_img_tensor_desc_t *td, uint64_t base_va,
     w->flags          = td->flags;
     w->fwht_seed      = td->fwht_seed;
     w->is_va40        = is_va40 ? 1u : 0u;
-    w->scale_group    = td->plane_off[2];
+    if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
+        w->scale_group = (uint32_t)td->swizzle_id;
+        w->reserved1   = (td->byte_size <= (uint64_t)UINT32_MAX) ? (uint32_t)td->byte_size : 0u;
+    } else {
+        w->scale_group = td->plane_off[2];
+    }
 }
 
 static void qwen3_unpack_bf16_vec(const q4_img_file_t *f, const qwen3_layer_idx_t *ly,
@@ -665,7 +693,9 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             qwen3_fill_wref(&te_file->tensors[ly->v_proj],    s_va + (te_file->tensors[ly->v_proj].file_offset    - ly->span_off), s_va40, &tp.w_v);
             qwen3_fill_wref(&te_file->tensors[ly->o_proj],    s_va + (te_file->tensors[ly->o_proj].file_offset    - ly->span_off), s_va40, &tp.w_o);
             qwen3_fill_wref(&te_file->tensors[ly->gate_proj], s_va + (te_file->tensors[ly->gate_proj].file_offset - ly->span_off), s_va40, &tp.w_gate);
-            qwen3_fill_wref(&te_file->tensors[ly->up_proj],   s_va + (te_file->tensors[ly->up_proj].file_offset   - ly->span_off), s_va40, &tp.w_up);
+            if (!ly->has_fused_gate_up) {
+                qwen3_fill_wref(&te_file->tensors[ly->up_proj], s_va + (te_file->tensors[ly->up_proj].file_offset - ly->span_off), s_va40, &tp.w_up);
+            }
             qwen3_fill_wref(&te_file->tensors[ly->down_proj], s_va + (te_file->tensors[ly->down_proj].file_offset - ly->span_off), s_va40, &tp.w_down);
 
             uint64_t pc = 0ULL;
@@ -727,7 +757,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             const q4_img_tensor_desc_t *tv = &te_file->tensors[ly->v_proj];
             const q4_img_tensor_desc_t *to = &te_file->tensors[ly->o_proj];
             const q4_img_tensor_desc_t *tg = &te_file->tensors[ly->gate_proj];
-            const q4_img_tensor_desc_t *tu = &te_file->tensors[ly->up_proj];
+            const q4_img_tensor_desc_t *tu = ly->has_fused_gate_up ? NULL : &te_file->tensors[ly->up_proj];
             const q4_img_tensor_desc_t *td = &te_file->tensors[ly->down_proj];
 
             const uint64_t off_q = tq->file_offset - ly->span_off;
@@ -735,7 +765,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             const uint64_t off_v = tv->file_offset - ly->span_off;
             const uint64_t off_o = to->file_offset - ly->span_off;
             const uint64_t off_g = tg->file_offset - ly->span_off;
-            const uint64_t off_u = tu->file_offset - ly->span_off;
+            const uint64_t off_u = tu ? (tu->file_offset - ly->span_off) : 0ULL;
             const uint64_t off_d = td->file_offset - ly->span_off;
 
             q4_img_fastrpc_t *lrpc = dsp_active ? rpc : NULL;
@@ -766,17 +796,29 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
             }
             if (rc == Q4_IMG_OK) {
                 q4_img_rmsnorm_rows(X, post_n, h_buf, n_tok, QWEN3_TE_DIM, norm_eps);
-                rc = q4_img_linear_q(lrpc, tg, s_host + off_g, s_va ? (s_va + off_g) : 0ULL, s_va40,
-                                     NULL, h_buf, G, n_tok, QWEN3_TE_MLP_DIM, false, io_pcycles);
+                if (ly->has_fused_gate_up) {
+                    if (tg->byte_size > (uint64_t)SIZE_MAX ||
+                        q4_img_flux2k_v8_swiglu_cv2_ref(s_host + off_g, (size_t)tg->byte_size,
+                                                        h_buf, n_tok, Q4_IMG_ETN2_OUT_F32,
+                                                        G, QWEN3_TE_MLP_DIM,
+                                                        NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
+                        rc = Q4_IMG_ERR_FORMAT;
+                    }
+                } else {
+                    rc = q4_img_linear_q(lrpc, tg, s_host + off_g, s_va ? (s_va + off_g) : 0ULL, s_va40,
+                                         NULL, h_buf, G, n_tok, QWEN3_TE_MLP_DIM, false, io_pcycles);
+                    if (rc == Q4_IMG_OK) {
+                        rc = q4_img_linear_q(lrpc, tu, s_host + off_u, s_va ? (s_va + off_u) : 0ULL, s_va40,
+                                             NULL, h_buf, U, n_tok, QWEN3_TE_MLP_DIM, false, io_pcycles);
+                    }
+                    if (rc == Q4_IMG_OK) {
+                        const size_t nel = (size_t)n_tok * QWEN3_TE_MLP_DIM;
+                        q4_img_silu_inplace(G, nel);
+                        for (size_t i = 0u; i < nel; i++) G[i] *= U[i];
+                    }
+                }
             }
             if (rc == Q4_IMG_OK) {
-                rc = q4_img_linear_q(lrpc, tu, s_host + off_u, s_va ? (s_va + off_u) : 0ULL, s_va40,
-                                     NULL, h_buf, U, n_tok, QWEN3_TE_MLP_DIM, false, io_pcycles);
-            }
-            if (rc == Q4_IMG_OK) {
-                const size_t nel = (size_t)n_tok * QWEN3_TE_MLP_DIM;
-                q4_img_silu_inplace(G, nel);
-                for (size_t i = 0u; i < nel; i++) G[i] *= U[i];
                 rc = q4_img_linear_q(lrpc, td, s_host + off_d, s_va ? (s_va + off_d) : 0ULL, s_va40,
                                      NULL, G, X, n_tok, QWEN3_TE_DIM, true, io_pcycles);
             }

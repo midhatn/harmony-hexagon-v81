@@ -179,6 +179,50 @@ typedef struct ocr_enc_layer_views {
     ocr_tensor_view_t lin2_w, lin2_b;
 } ocr_enc_layer_views_t;
 
+typedef struct ocr_reader_ws {
+    uint32_t *valid_lens; size_t cap_valid_lens;
+    float    *pad_img;    size_t cap_pad_img;
+    float    *stem_bA;    size_t cap_stem_bA;
+    float    *stem_bB;    size_t cap_stem_bB;
+    float    *stem_feat;  size_t cap_stem_feat;
+    float    *z;          size_t cap_z;
+    float    *z_tmp;      size_t cap_z_tmp;
+    float    *qkv;        size_t cap_qkv;
+    float    *kv_pack;    size_t cap_kv_pack;
+    float    *ff;         size_t cap_ff;
+    float    *logits;     size_t cap_logits;
+    int8_t   *a_scr;      size_t cap_a_scr;
+    float    *asc_scr;    size_t cap_asc_scr;
+} ocr_reader_ws_t;
+
+static void ocr_reader_ws_free(ocr_reader_ws_t *ws) {
+    if (!ws) return;
+    free(ws->valid_lens);
+    free(ws->pad_img);
+    free(ws->stem_bA);
+    free(ws->stem_bB);
+    free(ws->stem_feat);
+    free(ws->z);
+    free(ws->z_tmp);
+    free(ws->qkv);
+    free(ws->kv_pack);
+    free(ws->ff);
+    free(ws->logits);
+    free(ws->a_scr);
+    free(ws->asc_scr);
+    memset(ws, 0, sizeof(*ws));
+}
+
+static bool ocr_ws_ensure(void **ptr, size_t *cap, size_t need) {
+    if (need == 0u) return true;
+    if (*ptr && *cap >= need) return true;
+    void *nb = realloc(*ptr, need);
+    if (!nb) return false;
+    *ptr = nb;
+    *cap = need;
+    return true;
+}
+
 struct q4_ocr_engine {
     int                     fd;
     const uint8_t          *map_ptr;
@@ -209,6 +253,9 @@ struct q4_ocr_engine {
     uint32_t                n_layers;
     ocr_tensor_view_t       norm_w, norm_b;
     ocr_tensor_view_t       head_w, head_b;
+
+    /* Pre-allocated reusable Reader scratch arena (eliminates per-batch malloc/free churn) */
+    ocr_reader_ws_t         reader_ws;
 
     q4_ocr_opts_t           opts;
     q4_ocr_dsp_ctx_t       *dsp;
@@ -732,6 +779,7 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
 
 void q4_ocr_destroy(q4_ocr_engine_t *eng) {
     if (!eng) return;
+    ocr_reader_ws_free(&eng->reader_ws);
     q4_ocr_charlm6_free(eng->charlm);
     q4_ocr_dsp_destroy(eng->dsp);
     q4_ocr_tpool_destroy(eng->pool);
@@ -755,8 +803,54 @@ void q4_ocr_destroy(q4_ocr_engine_t *eng) {
 
 typedef struct db_slot {
     float   *data;
+    size_t   cap_floats;
     uint32_t c, h, w;
 } db_slot_t;
+
+typedef struct db_buf_pool {
+    float   *ptrs[32];
+    size_t   caps[32];
+    uint32_t count;
+} db_buf_pool_t;
+
+static float *db_pool_acquire(db_buf_pool_t *pool, size_t need_floats, size_t *out_cap) {
+    /* Best-fit reuse of a freed DBNet slot buffer (avoids ~100 malloc/free calls/page) */
+    int best = -1;
+    size_t best_cap = SIZE_MAX;
+    for (uint32_t i = 0u; i < pool->count; i++) {
+        if (pool->caps[i] >= need_floats && pool->caps[i] < best_cap) {
+            best_cap = pool->caps[i];
+            best = (int)i;
+        }
+    }
+    if (best >= 0) {
+        float *p = pool->ptrs[best];
+        *out_cap = pool->caps[best];
+        pool->count--;
+        pool->ptrs[best] = pool->ptrs[pool->count];
+        pool->caps[best] = pool->caps[pool->count];
+        return p;
+    }
+    float *p = (float *)malloc(need_floats * sizeof(float));
+    *out_cap = p ? need_floats : 0u;
+    return p;
+}
+
+static void db_pool_release(db_buf_pool_t *pool, float *ptr, size_t cap_floats) {
+    if (!ptr) return;
+    if (pool->count < 32u && cap_floats > 0u) {
+        pool->ptrs[pool->count] = ptr;
+        pool->caps[pool->count] = cap_floats;
+        pool->count++;
+    } else {
+        free(ptr);
+    }
+}
+
+static void db_pool_destroy(db_buf_pool_t *pool) {
+    for (uint32_t i = 0u; i < pool->count; i++) free(pool->ptrs[i]);
+    pool->count = 0u;
+}
 
 static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                             const uint8_t *gray, uint32_t w, uint32_t h,
@@ -842,10 +936,13 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
 
     db_slot_t slots[32];
     memset(slots, 0, sizeof(slots));
-    slots[0].data = x0;
-    slots[0].c    = 3u;
-    slots[0].h    = in_h;
-    slots[0].w    = in_w;
+    db_buf_pool_t db_pool;
+    memset(&db_pool, 0, sizeof(db_pool));
+    slots[0].data       = x0;
+    slots[0].cap_floats = (size_t)3u * in_h * in_w;
+    slots[0].c          = 3u;
+    slots[0].h          = in_h;
+    slots[0].w          = in_w;
 
     int rc = Q4_OCR_OK;
     for (uint32_t oi = 0u; oi < eng->n_db_ops && rc == Q4_OCR_OK; oi++) {
@@ -855,7 +952,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
         const db_slot_t *in0 = &slots[op->in_slots[0]];
         if (!in0->data) { rc = Q4_OCR_ERR_FORMAT; break; }
 
-        db_slot_t out = { NULL, 0u, 0u, 0u };
+        db_slot_t out = { NULL, 0u, 0u, 0u, 0u };
         switch (op->opcode) {
             case Q4OCR_DB_CONV2D: {
                 if (op->w_idx < 0 || (uint32_t)op->w_idx >= eng->n_tensors ||
@@ -899,7 +996,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 const uint32_t oh = (uint32_t)oh64;
                 const uint32_t ow = (uint32_t)ow64;
                 out.c = op->out_c; out.h = oh; out.w = ow;
-                out.data = (float *)malloc((size_t)out.c * oh * ow * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, (size_t)out.c * oh * ow, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 rc = q4_ocr_conv2d_ex(eng->pool, eng->backend,
                                       in0->data, in0->c, in0->h, in0->w,
@@ -952,7 +1049,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 const uint32_t oh = (uint32_t)oh64;
                 const uint32_t ow = (uint32_t)ow64;
                 out.c = op->out_c; out.h = oh; out.w = ow;
-                out.data = (float *)malloc((size_t)out.c * oh * ow * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, (size_t)out.c * oh * ow, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 rc = q4_ocr_conv_transpose2d_ex(eng->pool,
                                                 in0->data, in0->c, in0->h, in0->w,
@@ -964,7 +1061,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
             }
             case Q4OCR_DB_GAP: {
                 out.c = in0->c; out.h = 1u; out.w = 1u;
-                out.data = (float *)malloc((size_t)out.c * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, (size_t)out.c, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 q4_ocr_global_avg_pool_nchw(in0->data, out.data, in0->c, in0->h, in0->w);
                 break;
@@ -983,7 +1080,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 }
                 out.c = a->c; out.h = a->h; out.w = a->w;
                 const size_t nel = (size_t)out.c * out.h * out.w;
-                out.data = (float *)malloc(nel * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, nel, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 if (b->h == 1u && b->w == 1u) {
                     const size_t sp = (size_t)out.h * out.w;
@@ -1022,7 +1119,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 }
                 out.c = in0->c; out.h = in0->h; out.w = in0->w;
                 const size_t nel = (size_t)out.c * out.h * out.w;
-                out.data = (float *)malloc(nel * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, nel, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 size_t i = 0u;
 #if defined(__aarch64__)
@@ -1043,7 +1140,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                     rc = Q4_OCR_ERR_FORMAT; break;
                 }
                 out.c = in0->c; out.h = (uint32_t)oh64; out.w = (uint32_t)ow64;
-                out.data = (float *)malloc((size_t)out.c * out.h * out.w * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, (size_t)out.c * out.h * out.w, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 q4_ocr_resize_nearest_2x_nchw(in0->data, out.data, in0->c, in0->h, in0->w, out.h, out.w);
                 break;
@@ -1068,7 +1165,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 const uint32_t tot_c = (uint32_t)tot_c64;
                 out.c = tot_c; out.h = in0->h; out.w = in0->w;
                 const size_t sp = (size_t)out.h * out.w;
-                out.data = (float *)malloc((size_t)tot_c * sp * sizeof(float));
+                out.data = db_pool_acquire(&db_pool, (size_t)tot_c * sp, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
                 size_t coff = 0u;
                 for (uint8_t k = 0u; k < op->n_inputs; k++) {
@@ -1083,15 +1180,16 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 rc = Q4_OCR_ERR_UNSUP;
                 break;
         }
-        if (rc != Q4_OCR_OK) { free(out.data); break; }
+        if (rc != Q4_OCR_OK) { db_pool_release(&db_pool, out.data, out.cap_floats); break; }
 
-        free(slots[op->out_slot].data);
+        db_pool_release(&db_pool, slots[op->out_slot].data, slots[op->out_slot].cap_floats);
         slots[op->out_slot] = out;
 
         for (uint32_t s = 0u; s < hdr->db_num_slots; s++) {
             if (op->free_mask & (1u << s)) {
-                free(slots[s].data);
+                db_pool_release(&db_pool, slots[s].data, slots[s].cap_floats);
                 slots[s].data = NULL;
+                slots[s].cap_floats = 0u;
                 slots[s].c = slots[s].h = slots[s].w = 0u;
             }
         }
@@ -1135,6 +1233,7 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
     eng->prof.db_post_ms += (double)(q4_ocr_now_ns() - t_db1) * 1e-6;
 
     for (uint32_t s = 0u; s < 32u; s++) free(slots[s].data);
+    db_pool_destroy(&db_pool);
     return rc;
 }
 
@@ -1603,6 +1702,44 @@ static int ctc_decode_one(const q4_ocr_engine_t *eng,
     return Q4_OCR_OK;
 }
 
+typedef struct ocr_pos_batch_job {
+    const float *x_btd;
+    const float *w_9c;
+    const float *b_c;
+    float       *y_btd;
+    uint32_t     T;
+    uint32_t     D;
+} ocr_pos_batch_job_t;
+
+static void ocr_pos_batch_worker(void *arg, uint32_t b) {
+    const ocr_pos_batch_job_t *j = (const ocr_pos_batch_job_t *)arg;
+    q4_ocr_dw_conv1d_k9_add_fast(NULL,
+                                 j->x_btd + (size_t)b * j->T * j->D,
+                                 j->w_9c, j->b_c,
+                                 j->y_btd + (size_t)b * j->T * j->D,
+                                 j->T, j->D);
+}
+
+typedef struct ocr_ctc_batch_job {
+    const q4_ocr_engine_t *eng;
+    const float           *logits;
+    const uint32_t        *valid_lens;
+    uint32_t               T;
+    uint32_t               Ccls;
+    q4_ocr_line_result_t  *out_lines;
+    int                   *rcs;
+} ocr_ctc_batch_job_t;
+
+static void ocr_ctc_batch_worker(void *arg, uint32_t b) {
+    const ocr_ctc_batch_job_t *j = (const ocr_ctc_batch_job_t *)arg;
+    j->rcs[b] = ctc_decode_one(j->eng,
+                               j->logits + (size_t)b * j->T * j->Ccls,
+                               j->valid_lens[b],
+                               &j->out_lines[b].text,
+                               &j->out_lines[b].visual,
+                               &j->out_lines[b].conf);
+}
+
 static int run_reader_batch(q4_ocr_engine_t *eng,
                             const float *const *inks,
                             const uint32_t *widths,
@@ -1633,15 +1770,19 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
     const size_t   stem_buf_sz = ((size_t)64u * h1 * w1 > (size_t)96u * h2 * w2)
                                ? ((size_t)64u * h1 * w1) : ((size_t)96u * h2 * w2);
 
-    uint32_t *valid_lens = (uint32_t *)malloc((size_t)B * sizeof(uint32_t));
-    float    *pad_img    = (float *)malloc((size_t)H * W_pad * sizeof(float));
-    float    *stem_bA    = (float *)malloc(stem_buf_sz * sizeof(float));
-    float    *stem_bB    = (float *)malloc(stem_buf_sz * sizeof(float));
-    float    *stem_feat  = (float *)malloc((size_t)BT * fdim * sizeof(float));
-    if (!valid_lens || !pad_img || !stem_bA || !stem_bB || !stem_feat) {
-        free(valid_lens); free(pad_img); free(stem_bA); free(stem_bB); free(stem_feat);
+    ocr_reader_ws_t *ws = &eng->reader_ws;
+    if (!ocr_ws_ensure((void **)&ws->valid_lens, &ws->cap_valid_lens, (size_t)B * sizeof(uint32_t)) ||
+        !ocr_ws_ensure((void **)&ws->pad_img,    &ws->cap_pad_img,    (size_t)H * W_pad * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->stem_bA,    &ws->cap_stem_bA,    stem_buf_sz * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->stem_bB,    &ws->cap_stem_bB,    stem_buf_sz * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->stem_feat,  &ws->cap_stem_feat,  (size_t)BT * fdim * sizeof(float))) {
         return Q4_OCR_ERR_OOM;
     }
+    uint32_t *valid_lens = ws->valid_lens;
+    float    *pad_img    = ws->pad_img;
+    float    *stem_bA    = ws->stem_bA;
+    float    *stem_bB    = ws->stem_bB;
+    float    *stem_feat  = ws->stem_feat;
 
     const uint64_t ts0 = q4_ocr_now_ns();
     int rc = Q4_OCR_OK;
@@ -1660,40 +1801,45 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
                                  stem_feat + (size_t)b * T * fdim);
     }
     eng->prof.stem_ms += (double)(q4_ocr_now_ns() - ts0) * 1e-6;
-    free(pad_img);
-    free(stem_bA);
-    free(stem_bB);
-    if (rc != Q4_OCR_OK) { free(valid_lens); free(stem_feat); return rc; }
+    if (rc != Q4_OCR_OK) return rc;
 
     const uint64_t tx0 = q4_ocr_now_ns();
-    float  *z        = (float *)malloc((size_t)BT * D * sizeof(float));
-    float  *z_tmp    = (float *)malloc((size_t)BT * D * sizeof(float));
-    float  *qkv      = (float *)malloc((size_t)BT * 3u * D * sizeof(float));
-    float  *kv_pack  = (float *)malloc((size_t)2u * BT * D * sizeof(float));
-    float  *ff       = (float *)malloc((size_t)BT * FFN * sizeof(float));
-    float  *logits   = (float *)malloc((size_t)BT * Ccls * sizeof(float));
-    int8_t *a_scr    = (int8_t *)malloc(a_scr_bytes);
-    float  *asc_scr  = (float *)malloc((size_t)BT8 * sizeof(float));
-    if (!z || !z_tmp || !qkv || !kv_pack || !ff || !logits || !a_scr || !asc_scr) {
-        free(valid_lens); free(stem_feat); free(z); free(z_tmp); free(qkv);
-        free(kv_pack); free(ff); free(logits); free(a_scr); free(asc_scr);
+    if (!ocr_ws_ensure((void **)&ws->z,       &ws->cap_z,       (size_t)BT * D * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->z_tmp,   &ws->cap_z_tmp,   (size_t)BT * D * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->qkv,     &ws->cap_qkv,     (size_t)BT * 3u * D * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->kv_pack, &ws->cap_kv_pack, (size_t)2u * BT * D * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->ff,      &ws->cap_ff,      (size_t)BT * FFN * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->logits,  &ws->cap_logits,  (size_t)BT * Ccls * sizeof(float)) ||
+        !ocr_ws_ensure((void **)&ws->a_scr,   &ws->cap_a_scr,   a_scr_bytes) ||
+        !ocr_ws_ensure((void **)&ws->asc_scr, &ws->cap_asc_scr, (size_t)BT8 * sizeof(float))) {
         return Q4_OCR_ERR_OOM;
     }
+    float  *z       = ws->z;
+    float  *z_tmp   = ws->z_tmp;
+    float  *qkv     = ws->qkv;
+    float  *kv_pack = ws->kv_pack;
+    float  *ff      = ws->ff;
+    float  *logits  = ws->logits;
+    int8_t *a_scr   = ws->a_scr;
+    float  *asc_scr = ws->asc_scr;
 
     /* proj: [BT, 1024] -> [BT, D] */
     rc = run_linear_ex(eng, &eng->proj_w, &eng->proj_b, stem_feat, z_tmp, BT,
                        Q4_OCR_ACT_NONE, false, a_scr, a_scr_bytes, asc_scr, BT8);
-    free(stem_feat);
-    stem_feat = NULL;
 
-    /* pos: contiguous NEON depthwise Conv1d(k=9, pad=4) + residual per line b */
+    /* pos: single-dispatch parallel depthwise Conv1d(k=9, pad=4) + residual across all B lines */
     if (rc == Q4_OCR_OK) {
         const float *pb = (const float *)eng->pos_b.data;
-        for (uint32_t b = 0u; b < B; b++) {
-            q4_ocr_dw_conv1d_k9_add_fast(eng->pool,
-                                         z_tmp + (size_t)b * T * D,
-                                         eng->pos_w_9c, pb,
-                                         z + (size_t)b * T * D, T, D);
+        if (eng->pool && B >= 2u) {
+            ocr_pos_batch_job_t pj = { z_tmp, eng->pos_w_9c, pb, z, T, D };
+            q4_ocr_tpool_run_dyn(eng->pool, B, ocr_pos_batch_worker, &pj);
+        } else {
+            for (uint32_t b = 0u; b < B; b++) {
+                q4_ocr_dw_conv1d_k9_add_fast(eng->pool,
+                                             z_tmp + (size_t)b * T * D,
+                                             eng->pos_w_9c, pb,
+                                             z + (size_t)b * T * D, T, D);
+            }
         }
     }
 
@@ -1747,23 +1893,23 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
     }
 
     if (rc == Q4_OCR_OK) {
-        for (uint32_t b = 0u; b < B; b++) {
-            rc = ctc_decode_one(eng, logits + (size_t)b * T * Ccls, valid_lens[b],
-                                &out_lines[b].text, &out_lines[b].visual, &out_lines[b].conf);
-            if (rc != Q4_OCR_OK) break;
+        if (eng->pool && B >= 2u && B <= 16u) {
+            int ctc_rcs[16];
+            for (uint32_t b = 0u; b < B; b++) ctc_rcs[b] = Q4_OCR_OK;
+            ocr_ctc_batch_job_t cj = { eng, logits, valid_lens, T, Ccls, out_lines, ctc_rcs };
+            q4_ocr_tpool_run_dyn(eng->pool, B, ocr_ctc_batch_worker, &cj);
+            for (uint32_t b = 0u; b < B; b++) {
+                if (ctc_rcs[b] != Q4_OCR_OK) { rc = ctc_rcs[b]; break; }
+            }
+        } else {
+            for (uint32_t b = 0u; b < B; b++) {
+                rc = ctc_decode_one(eng, logits + (size_t)b * T * Ccls, valid_lens[b],
+                                    &out_lines[b].text, &out_lines[b].visual, &out_lines[b].conf);
+                if (rc != Q4_OCR_OK) break;
+            }
         }
     }
     eng->prof.xformer_ms += (double)(q4_ocr_now_ns() - tx0) * 1e-6;
-
-    free(valid_lens);
-    free(z);
-    free(z_tmp);
-    free(qkv);
-    free(kv_pack);
-    free(ff);
-    free(logits);
-    free(a_scr);
-    free(asc_scr);
     return rc;
 }
 
@@ -2081,6 +2227,31 @@ static q4_ocr_box_t unrotate_deskew_box(q4_ocr_box_t b,
     return (q4_ocr_box_t){ ox0, oy0, ox1, oy1 };
 }
 
+typedef struct ocr_crop_line_job {
+    const uint8_t            *src_gray;
+    uint32_t                  w, h;
+    const q4_ocr_box_t       *boxes;
+    const uint32_t           *ord;
+    uint32_t                  line_height, max_width;
+    const q4_ocr_page_norm_t *pn_ptr;
+    float                   **inks;
+    uint32_t                 *widths;
+    q4_ocr_box_t             *ob;
+    uint8_t                  *ok;
+} ocr_crop_line_job_t;
+
+static void ocr_crop_line_worker(void *arg, uint32_t i) {
+    const ocr_crop_line_job_t *j = (const ocr_crop_line_job_t *)arg;
+    const q4_ocr_box_t bx = j->boxes[j->ord[i]];
+    if (crop_box_to_ink(j->src_gray, j->w, j->h, bx, j->line_height, j->max_width,
+                        j->pn_ptr, &j->inks[i], &j->widths[i]) == Q4_OCR_OK) {
+        j->ob[i] = bx;
+        j->ok[i] = 1u;
+    } else {
+        j->ok[i] = 0u;
+    }
+}
+
 static int recognize_gray_page_core(q4_ocr_engine_t *eng,
                                     const uint8_t *gray, uint32_t w, uint32_t h,
                                     q4_ocr_box_t *boxes, uint32_t n_boxes,
@@ -2137,12 +2308,45 @@ static int recognize_gray_page_core(q4_ocr_engine_t *eng,
     }
 
     uint32_t nv = 0u;
-    for (uint32_t i = 0u; i < n_use; i++) {
-        const q4_ocr_box_t bx = use_boxes[ord[i]];
-        if (crop_box_to_ink(src_for_crop, w, h, bx, eng->hdr.line_height, eng->hdr.max_width,
-                            pn_ptr, &inks[nv], &widths[nv]) == Q4_OCR_OK) {
-            ob[nv] = bx;
-            nv++;
+    if (eng->pool && n_use >= 4u) {
+        uint8_t *ok_flags = (uint8_t *)calloc((size_t)n_use, sizeof(uint8_t));
+        if (ok_flags) {
+            ocr_crop_line_job_t cj = {
+                src_for_crop, w, h, use_boxes, ord,
+                eng->hdr.line_height, eng->hdr.max_width, pn_ptr,
+                inks, widths, ob, ok_flags
+            };
+            q4_ocr_tpool_run_dyn(eng->pool, n_use, ocr_crop_line_worker, &cj);
+            /* Deterministic visual-order compaction (0 ordering drift!) */
+            for (uint32_t i = 0u; i < n_use; i++) {
+                if (ok_flags[i]) {
+                    if (nv != i) {
+                        inks[nv]   = inks[i];
+                        widths[nv] = widths[i];
+                        ob[nv]     = ob[i];
+                    }
+                    nv++;
+                }
+            }
+            free(ok_flags);
+        } else {
+            for (uint32_t i = 0u; i < n_use; i++) {
+                const q4_ocr_box_t bx = use_boxes[ord[i]];
+                if (crop_box_to_ink(src_for_crop, w, h, bx, eng->hdr.line_height, eng->hdr.max_width,
+                                    pn_ptr, &inks[nv], &widths[nv]) == Q4_OCR_OK) {
+                    ob[nv] = bx;
+                    nv++;
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < n_use; i++) {
+            const q4_ocr_box_t bx = use_boxes[ord[i]];
+            if (crop_box_to_ink(src_for_crop, w, h, bx, eng->hdr.line_height, eng->hdr.max_width,
+                                pn_ptr, &inks[nv], &widths[nv]) == Q4_OCR_OK) {
+                ob[nv] = bx;
+                nv++;
+            }
         }
     }
     free(ord);

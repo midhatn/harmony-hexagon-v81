@@ -18,6 +18,7 @@
 #include "q4_ocr.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -700,11 +701,71 @@ void q4_ocr_rgba_composite_white(uint8_t *rgba, uint32_t w, uint32_t h) {
 
 void q4_ocr_rgba_to_gray(const uint8_t *rgba, uint32_t w, uint32_t h, uint8_t *out_gray) {
     const size_t n = (size_t)w * h;
-    for (size_t i = 0u; i < n; i++) {
-        uint32_t r = rgba[i * 4u + 0u];
-        uint32_t g = rgba[i * 4u + 1u];
-        uint32_t b = rgba[i * 4u + 2u];
-        uint32_t a = rgba[i * 4u + 3u];
+    size_t i = 0u;
+#if defined(__aarch64__)
+    /* Exact Base ARMv8.0-A NEON BT.601 luma for opaque runs (a == 255):
+     * floor((r*299 + g*587 + b*114 + 500) / 1000) == sqdmulh(s, 2147484)
+     * 0-ULP bit-exact for every integer s in [0 .. 255500] (ZERO dotprod/i8mm/fp16!). */
+    const uint16x8_t w_r    = vdupq_n_u16(299u);
+    const uint16x8_t w_g    = vdupq_n_u16(587u);
+    const uint16x8_t w_b    = vdupq_n_u16(114u);
+    const int32x4_t  v_500  = vdupq_n_s32(500);
+    const int32x4_t  v_rec  = vdupq_n_s32(2147484); /* ceil(2^31 / 1000) */
+    for (; i + 16u <= n; i += 16u) {
+        const uint8x16x4_t px = vld4q_u8(rgba + i * 4u);
+        if (vminvq_u8(px.val[3]) == 255u) {
+            const uint16x8_t r_lo = vmovl_u8(vget_low_u8(px.val[0]));
+            const uint16x8_t r_hi = vmovl_u8(vget_high_u8(px.val[0]));
+            const uint16x8_t g_lo = vmovl_u8(vget_low_u8(px.val[1]));
+            const uint16x8_t g_hi = vmovl_u8(vget_high_u8(px.val[1]));
+            const uint16x8_t b_lo = vmovl_u8(vget_low_u8(px.val[2]));
+            const uint16x8_t b_hi = vmovl_u8(vget_high_u8(px.val[2]));
+
+            /* Max 255*299 + 255*587 + 255*114 = 255000 -> widen to u32/s32 before sum */
+            uint32x4_t s0 = vmull_u16(vget_low_u16(r_lo),  vget_low_u16(w_r));
+            s0 = vmlal_u16(s0, vget_low_u16(g_lo),  vget_low_u16(w_g));
+            s0 = vmlal_u16(s0, vget_low_u16(b_lo),  vget_low_u16(w_b));
+            uint32x4_t s1 = vmull_u16(vget_high_u16(r_lo), vget_high_u16(w_r));
+            s1 = vmlal_u16(s1, vget_high_u16(g_lo), vget_high_u16(w_g));
+            s1 = vmlal_u16(s1, vget_high_u16(b_lo), vget_high_u16(w_b));
+            uint32x4_t s2 = vmull_u16(vget_low_u16(r_hi),  vget_low_u16(w_r));
+            s2 = vmlal_u16(s2, vget_low_u16(g_hi),  vget_low_u16(w_g));
+            s2 = vmlal_u16(s2, vget_low_u16(b_hi),  vget_low_u16(w_b));
+            uint32x4_t s3 = vmull_u16(vget_high_u16(r_hi), vget_high_u16(w_r));
+            s3 = vmlal_u16(s3, vget_high_u16(g_hi), vget_high_u16(w_g));
+            s3 = vmlal_u16(s3, vget_high_u16(b_hi), vget_high_u16(w_b));
+
+            const int32x4_t q0 = vqdmulhq_s32(vaddq_s32(vreinterpretq_s32_u32(s0), v_500), v_rec);
+            const int32x4_t q1 = vqdmulhq_s32(vaddq_s32(vreinterpretq_s32_u32(s1), v_500), v_rec);
+            const int32x4_t q2 = vqdmulhq_s32(vaddq_s32(vreinterpretq_s32_u32(s2), v_500), v_rec);
+            const int32x4_t q3 = vqdmulhq_s32(vaddq_s32(vreinterpretq_s32_u32(s3), v_500), v_rec);
+
+            const uint16x8_t p_lo = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(q0)),
+                                                 vmovn_u32(vreinterpretq_u32_s32(q1)));
+            const uint16x8_t p_hi = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(q2)),
+                                                 vmovn_u32(vreinterpretq_u32_s32(q3)));
+            vst1q_u8(out_gray + i, vcombine_u8(vmovn_u16(p_lo), vmovn_u16(p_hi)));
+            continue;
+        }
+        for (size_t k = 0u; k < 16u; k++) {
+            const uint8_t *p = rgba + (i + k) * 4u;
+            uint32_t r = p[0], g = p[1], b = p[2], a = p[3];
+            if (a < 255u) {
+                const uint32_t inv_a = 255u - a;
+                r = (r * a + 255u * inv_a + 127u) / 255u;
+                g = (g * a + 255u * inv_a + 127u) / 255u;
+                b = (b * a + 255u * inv_a + 127u) / 255u;
+            }
+            out_gray[i + k] = (uint8_t)((r * 299u + g * 587u + b * 114u + 500u) / 1000u);
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        const uint8_t *p = rgba + i * 4u;
+        uint32_t r = p[0];
+        uint32_t g = p[1];
+        uint32_t b = p[2];
+        uint32_t a = p[3];
         if (a < 255u) {
             /* Alpha-composite onto white paper (255) matching flatten_alpha() */
             const uint32_t inv_a = 255u - a;
@@ -872,6 +933,31 @@ void q4_ocr_resize_u8_linear(const uint8_t *src, uint32_t sw, uint32_t sh,
     }
     const float sy_scale = (float)sh / (float)dh;
     const float sx_scale = (float)sw / (float)dw;
+
+    /* Hoist horizontal index & weight tables out of dy loop (0-ULP bit-exact!) */
+    int32_t stack_x0[512], stack_x1[512];
+    float   stack_wx0[512], stack_wx1[512];
+    int32_t *hx0 = (dw <= 512u) ? stack_x0  : (int32_t *)malloc((size_t)dw * sizeof(int32_t));
+    int32_t *hx1 = (dw <= 512u) ? stack_x1  : (int32_t *)malloc((size_t)dw * sizeof(int32_t));
+    float   *hw0 = (dw <= 512u) ? stack_wx0 : (float *)malloc((size_t)dw * sizeof(float));
+    float   *hw1 = (dw <= 512u) ? stack_wx1 : (float *)malloc((size_t)dw * sizeof(float));
+    const bool use_lut = (hx0 && hx1 && hw0 && hw1);
+    if (use_lut) {
+        for (uint32_t dx = 0u; dx < dw; dx++) {
+            float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
+            int32_t x0 = (int32_t)floorf(fx);
+            float wx1 = fx - (float)x0;
+            int32_t x1 = x0 + 1;
+            if (x0 < 0) { x0 = 0; wx1 = 0.0f; }
+            if (x1 >= (int32_t)sw) { x1 = (int32_t)sw - 1; }
+            if (x0 >= (int32_t)sw) { x0 = (int32_t)sw - 1; }
+            hx0[dx] = x0;
+            hx1[dx] = x1;
+            hw0[dx] = 1.0f - wx1;
+            hw1[dx] = wx1;
+        }
+    }
+
     for (uint32_t dy = 0u; dy < dh; dy++) {
         float fy = ((float)dy + 0.5f) * sy_scale - 0.5f;
         int32_t y0 = (int32_t)floorf(fy);
@@ -885,20 +971,36 @@ void q4_ocr_resize_u8_linear(const uint8_t *src, uint32_t sw, uint32_t sh,
         const uint8_t *r1 = src + (size_t)y1 * sw;
         uint8_t *dr = dst + (size_t)dy * dw;
 
-        for (uint32_t dx = 0u; dx < dw; dx++) {
-            float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
-            int32_t x0 = (int32_t)floorf(fx);
-            float wx1 = fx - (float)x0;
-            int32_t x1 = x0 + 1;
-            if (x0 < 0) { x0 = 0; wx1 = 0.0f; }
-            if (x1 >= (int32_t)sw) { x1 = (int32_t)sw - 1; }
-            if (x0 >= (int32_t)sw) { x0 = (int32_t)sw - 1; }
-            const float wx0 = 1.0f - wx1;
-            float v = wy0 * (wx0 * (float)r0[x0] + wx1 * (float)r0[x1]) +
-                      wy1 * (wx0 * (float)r1[x0] + wx1 * (float)r1[x1]);
-            dr[dx] = clamp_u8_f(v);
+        if (use_lut) {
+            for (uint32_t dx = 0u; dx < dw; dx++) {
+                const int32_t x0 = hx0[dx];
+                const int32_t x1 = hx1[dx];
+                const float wx0  = hw0[dx];
+                const float wx1  = hw1[dx];
+                float v = wy0 * (wx0 * (float)r0[x0] + wx1 * (float)r0[x1]) +
+                          wy1 * (wx0 * (float)r1[x0] + wx1 * (float)r1[x1]);
+                dr[dx] = clamp_u8_f(v);
+            }
+        } else {
+            for (uint32_t dx = 0u; dx < dw; dx++) {
+                float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
+                int32_t x0 = (int32_t)floorf(fx);
+                float wx1 = fx - (float)x0;
+                int32_t x1 = x0 + 1;
+                if (x0 < 0) { x0 = 0; wx1 = 0.0f; }
+                if (x1 >= (int32_t)sw) { x1 = (int32_t)sw - 1; }
+                if (x0 >= (int32_t)sw) { x0 = (int32_t)sw - 1; }
+                const float wx0 = 1.0f - wx1;
+                float v = wy0 * (wx0 * (float)r0[x0] + wx1 * (float)r0[x1]) +
+                          wy1 * (wx0 * (float)r1[x0] + wx1 * (float)r1[x1]);
+                dr[dx] = clamp_u8_f(v);
+            }
         }
     }
+    if (hx0 != stack_x0)  free(hx0);
+    if (hx1 != stack_x1)  free(hx1);
+    if (hw0 != stack_wx0) free(hw0);
+    if (hw1 != stack_wx1) free(hw1);
 }
 
 static void cubic_weights(float t, float w[4]) {
@@ -918,6 +1020,28 @@ void q4_ocr_resize_u8_cubic(const uint8_t *src, uint32_t sw, uint32_t sh,
     }
     const float sy_scale = (float)sh / (float)dh;
     const float sx_scale = (float)sw / (float)dw;
+
+    /* Hoist horizontal 4-tap cubic indices & weights out of dy loop (0-ULP bit-exact!) */
+    int32_t stack_xs[512u * 4u];
+    float   stack_wx[512u * 4u];
+    int32_t *hxs = (dw <= 512u) ? stack_xs : (int32_t *)malloc((size_t)dw * 4u * sizeof(int32_t));
+    float   *hwx = (dw <= 512u) ? stack_wx : (float *)malloc((size_t)dw * 4u * sizeof(float));
+    const bool use_lut = (hxs && hwx);
+    if (use_lut) {
+        for (uint32_t dx = 0u; dx < dw; dx++) {
+            float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
+            int32_t ix = (int32_t)floorf(fx);
+            cubic_weights(fx - (float)ix, hwx + (size_t)dx * 4u);
+            int32_t *xs = hxs + (size_t)dx * 4u;
+            for (int k = 0; k < 4; k++) {
+                int32_t xx = ix - 1 + k;
+                if (xx < 0) xx = 0;
+                if (xx >= (int32_t)sw) xx = (int32_t)sw - 1;
+                xs[k] = xx;
+            }
+        }
+    }
+
     for (uint32_t dy = 0u; dy < dh; dy++) {
         float fy = ((float)dy + 0.5f) * sy_scale - 0.5f;
         int32_t iy = (int32_t)floorf(fy);
@@ -931,27 +1055,46 @@ void q4_ocr_resize_u8_cubic(const uint8_t *src, uint32_t sw, uint32_t sh,
             rows[k] = src + (size_t)yy * sw;
         }
         uint8_t *dr = dst + (size_t)dy * dw;
-        for (uint32_t dx = 0u; dx < dw; dx++) {
-            float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
-            int32_t ix = (int32_t)floorf(fx);
-            float wx[4];
-            cubic_weights(fx - (float)ix, wx);
-            int32_t xs[4];
-            for (int k = 0; k < 4; k++) {
-                int32_t xx = ix - 1 + k;
-                if (xx < 0) xx = 0;
-                if (xx >= (int32_t)sw) xx = (int32_t)sw - 1;
-                xs[k] = xx;
+        if (use_lut) {
+            const uint8_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[2], *r3 = rows[3];
+            const float wy0 = wy[0], wy1 = wy[1], wy2 = wy[2], wy3 = wy[3];
+            for (uint32_t dx = 0u; dx < dw; dx++) {
+                const int32_t *xs = hxs + (size_t)dx * 4u;
+                const float   *wx = hwx + (size_t)dx * 4u;
+                const int32_t x0 = xs[0], x1 = xs[1], x2 = xs[2], x3 = xs[3];
+                const float w0 = wx[0], w1 = wx[1], w2 = wx[2], w3 = wx[3];
+                float acc = 0.0f;
+                acc += wy0 * (w0 * (float)r0[x0] + w1 * (float)r0[x1] + w2 * (float)r0[x2] + w3 * (float)r0[x3]);
+                acc += wy1 * (w0 * (float)r1[x0] + w1 * (float)r1[x1] + w2 * (float)r1[x2] + w3 * (float)r1[x3]);
+                acc += wy2 * (w0 * (float)r2[x0] + w1 * (float)r2[x1] + w2 * (float)r2[x2] + w3 * (float)r2[x3]);
+                acc += wy3 * (w0 * (float)r3[x0] + w1 * (float)r3[x1] + w2 * (float)r3[x2] + w3 * (float)r3[x3]);
+                dr[dx] = clamp_u8_f(acc);
             }
-            float acc = 0.0f;
-            for (int ky = 0; ky < 4; ky++) {
-                float rsum = wx[0] * (float)rows[ky][xs[0]] + wx[1] * (float)rows[ky][xs[1]] +
-                             wx[2] * (float)rows[ky][xs[2]] + wx[3] * (float)rows[ky][xs[3]];
-                acc += wy[ky] * rsum;
+        } else {
+            for (uint32_t dx = 0u; dx < dw; dx++) {
+                float fx = ((float)dx + 0.5f) * sx_scale - 0.5f;
+                int32_t ix = (int32_t)floorf(fx);
+                float wx[4];
+                cubic_weights(fx - (float)ix, wx);
+                int32_t xs[4];
+                for (int k = 0; k < 4; k++) {
+                    int32_t xx = ix - 1 + k;
+                    if (xx < 0) xx = 0;
+                    if (xx >= (int32_t)sw) xx = (int32_t)sw - 1;
+                    xs[k] = xx;
+                }
+                float acc = 0.0f;
+                for (int ky = 0; ky < 4; ky++) {
+                    float rsum = wx[0] * (float)rows[ky][xs[0]] + wx[1] * (float)rows[ky][xs[1]] +
+                                 wx[2] * (float)rows[ky][xs[2]] + wx[3] * (float)rows[ky][xs[3]];
+                    acc += wy[ky] * rsum;
+                }
+                dr[dx] = clamp_u8_f(acc);
             }
-            dr[dx] = clamp_u8_f(acc);
         }
     }
+    if (hxs != stack_xs) free(hxs);
+    if (hwx != stack_wx) free(hwx);
 }
 
 void q4_ocr_resize_u8_area(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -966,6 +1109,50 @@ void q4_ocr_resize_u8_area(const uint8_t *src, uint32_t sw, uint32_t sh,
     }
     const float sy_scale = (float)sh / (float)dh;
     const float sx_scale = (float)sw / (float)dw;
+
+    /* Precompute exact horizontal area spans & weights ONCE outside dy loop (0-ULP bit-exact!) */
+    uint32_t *hx_off = (uint32_t *)malloc(((size_t)dw + 1u) * sizeof(uint32_t));
+    size_t    total_taps = 0u;
+    if (hx_off) {
+        for (uint32_t dx = 0u; dx < dw; dx++) {
+            hx_off[dx] = (uint32_t)total_taps;
+            const float x0 = (float)dx * sx_scale;
+            const float x1 = (float)(dx + 1u) * sx_scale;
+            const int32_t ix0 = (int32_t)floorf(x0);
+            int32_t ix1 = (int32_t)ceilf(x1);
+            if (ix1 > (int32_t)sw) ix1 = (int32_t)sw;
+            for (int32_t sx = ix0; sx < ix1; sx++) {
+                float wx = fminf((float)(sx + 1), x1) - fmaxf((float)sx, x0);
+                if (wx > 0.0f) total_taps++;
+            }
+        }
+        hx_off[dw] = (uint32_t)total_taps;
+    }
+    int32_t *hx_sx = (hx_off && total_taps > 0u) ? (int32_t *)calloc(total_taps, sizeof(int32_t)) : NULL;
+    float   *hx_wx = (hx_off && total_taps > 0u) ? (float *)calloc(total_taps, sizeof(float)) : NULL;
+    const bool use_lut = (hx_off && (total_taps == 0u || (hx_sx && hx_wx)));
+    if (use_lut && total_taps > 0u) {
+        size_t pos = 0u;
+        for (uint32_t dx = 0u; dx < dw; dx++) {
+            hx_off[dx] = (uint32_t)pos;
+            const float x0 = (float)dx * sx_scale;
+            const float x1 = (float)(dx + 1u) * sx_scale;
+            int32_t ix0 = (int32_t)floorf(x0);
+            if (ix0 < 0) ix0 = 0;
+            int32_t ix1 = (int32_t)ceilf(x1);
+            if (ix1 > (int32_t)sw) ix1 = (int32_t)sw;
+            for (int32_t sx = ix0; sx < ix1; sx++) {
+                float wx = fminf((float)(sx + 1), x1) - fmaxf((float)sx, x0);
+                if (wx > 0.0f && pos < total_taps) {
+                    hx_sx[pos] = sx;
+                    hx_wx[pos] = wx;
+                    pos++;
+                }
+            }
+        }
+        hx_off[dw] = (uint32_t)pos;
+    }
+
     for (uint32_t dy = 0u; dy < dh; dy++) {
         const float y0 = (float)dy * sy_scale;
         const float y1 = (float)(dy + 1u) * sy_scale;
@@ -973,6 +1160,46 @@ void q4_ocr_resize_u8_area(const uint8_t *src, uint32_t sw, uint32_t sh,
         int32_t iy1 = (int32_t)ceilf(y1);
         if (iy1 > (int32_t)sh) iy1 = (int32_t)sh;
         uint8_t *dr = dst + (size_t)dy * dw;
+
+        if (use_lut) {
+            /* Precompute active y rows & weights for this dy */
+            int32_t sy_stack[64];
+            float   wy_stack[64];
+            const uint32_t max_yr = (iy1 > iy0) ? (uint32_t)(iy1 - iy0) : 0u;
+            int32_t *y_idx = (max_yr <= 64u) ? sy_stack : (int32_t *)malloc((size_t)max_yr * sizeof(int32_t));
+            float   *y_wt  = (max_yr <= 64u) ? wy_stack : (float *)malloc((size_t)max_yr * sizeof(float));
+            uint32_t ny = 0u;
+            if (y_idx && y_wt) {
+                for (int32_t sy = iy0; sy < iy1; sy++) {
+                    float wy = fminf((float)(sy + 1), y1) - fmaxf((float)sy, y0);
+                    if (wy > 0.0f) {
+                        y_idx[ny] = sy;
+                        y_wt[ny]  = wy;
+                        ny++;
+                    }
+                }
+                for (uint32_t dx = 0u; dx < dw; dx++) {
+                    const uint32_t t0 = hx_off[dx];
+                    const uint32_t t1 = hx_off[dx + 1u];
+                    float sum = 0.0f, wsum = 0.0f;
+                    for (uint32_t yi = 0u; yi < ny; yi++) {
+                        const float wy = y_wt[yi];
+                        const uint8_t *srow = src + (size_t)y_idx[yi] * sw;
+                        for (uint32_t t = t0; t < t1 && (size_t)t < total_taps; t++) {
+                            const float w = wy * hx_wx[t];
+                            sum  += w * (float)srow[hx_sx[t]];
+                            wsum += w;
+                        }
+                    }
+                    dr[dx] = (wsum > 0.0f) ? clamp_u8_f(sum / wsum) : 0u;
+                }
+                if (y_idx != sy_stack) free(y_idx);
+                if (y_wt  != wy_stack) free(y_wt);
+                continue;
+            }
+            if (y_idx != sy_stack) free(y_idx);
+            if (y_wt  != wy_stack) free(y_wt);
+        }
 
         for (uint32_t dx = 0u; dx < dw; dx++) {
             const float x0 = (float)dx * sx_scale;
@@ -997,6 +1224,9 @@ void q4_ocr_resize_u8_area(const uint8_t *src, uint32_t sw, uint32_t sh,
             dr[dx] = (wsum > 0.0f) ? clamp_u8_f(sum / wsum) : 0u;
         }
     }
+    free(hx_off);
+    free(hx_sx);
+    free(hx_wx);
 }
 
 /* =========================================================================
@@ -1025,7 +1255,7 @@ static float percentile_u8(const uint8_t *img, size_t n, float pct) {
     return (float)((double)lo_v * (1.0 - frac) + (double)hi_v * frac);
 }
 
-/* O(N) Van Herk / Gil-Werman exact 1D sliding min/max (bit-exact with O(N*rad) window, 3 ops/px!) */
+/* O(N) division-free Van Herk / Gil-Werman exact 1D sliding min/max (bit-exact with O(N*rad)!) */
 static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int rad, bool is_max) {
     if (w == 0u || h == 0u) return;
     if (rad <= 0 || w == 1u) { memcpy(dst, src, (size_t)w * h); return; }
@@ -1041,11 +1271,20 @@ static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
         }
         return;
     }
-    const uint64_t k = 2ULL * (uint64_t)r + 1ULL;
-    uint8_t *pfx = (uint8_t *)malloc((size_t)w);
-    uint8_t *sfx = (uint8_t *)malloc((size_t)w);
+    /* Since r < w - 1 <= UINT32_MAX - 1, k = 2*r + 1 fits in uint32_t when 2*r < w;
+     * when k >= w, a single block covers [0..w-1] and pfx/sfx still work with k_blk = w. */
+    const uint64_t k64   = 2ULL * (uint64_t)r + 1ULL;
+    const uint32_t k_blk = (k64 < (uint64_t)w) ? (uint32_t)k64 : w;
+    if (k_blk == 0u) return;
+    const uint32_t last_blk_start = ((w - 1u) / k_blk) * k_blk;
+    const uint32_t mid_end = (w > r) ? (w - r) : 0u;
+
+    uint8_t pfx_stack[2048], sfx_stack[2048];
+    uint8_t *pfx = (w <= sizeof(pfx_stack)) ? pfx_stack : (uint8_t *)malloc((size_t)w);
+    uint8_t *sfx = (w <= sizeof(sfx_stack)) ? sfx_stack : (uint8_t *)malloc((size_t)w);
     if (!pfx || !sfx) {
-        free(pfx); free(sfx);
+        if (pfx != pfx_stack) free(pfx);
+        if (sfx != sfx_stack) free(sfx);
         for (uint32_t y = 0u; y < h; y++) {
             const uint8_t *sr = src + (size_t)y * w;
             uint8_t       *dr = dst + (size_t)y * w;
@@ -1064,55 +1303,89 @@ static void morph_1d_h(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
     for (uint32_t y = 0u; y < h; y++) {
         const uint8_t *sr = src + (size_t)y * w;
         uint8_t       *dr = dst + (size_t)y * w;
-        /* Forward prefix pass in blocks of k */
         if (is_max) {
-            for (uint32_t x = 0u; x < w; x++) {
-                pfx[x] = ((uint64_t)x % k == 0ULL) ? sr[x] : ((sr[x] > pfx[x - 1u]) ? sr[x] : pfx[x - 1u]);
+            for (uint32_t b0 = 0u; b0 < w; b0 += k_blk) {
+                const uint32_t b1 = (w - b0 < k_blk) ? w : (b0 + k_blk);
+                const uint32_t b_last = (b1 > 0u && b1 <= w) ? (b1 - 1u) : (w - 1u);
+                uint8_t mv = sr[b0];
+                pfx[b0] = mv;
+                for (uint32_t x = b0 + 1u; x <= b_last; x++) {
+                    if (sr[x] > mv) mv = sr[x];
+                    pfx[x] = mv;
+                }
+                uint8_t sv = sr[b_last];
+                sfx[b_last] = sv;
+                for (uint32_t x = b_last; x-- > b0; ) {
+                    if (sr[x] > sv) sv = sr[x];
+                    sfx[x] = sv;
+                }
             }
-            for (uint32_t x = w; x-- > 0u; ) {
-                sfx[x] = (x == w - 1u || ((uint64_t)x + 1ULL) % k == 0ULL)
-                       ? sr[x] : ((sr[x] > sfx[x + 1u]) ? sr[x] : sfx[x + 1u]);
+            /* Left border x < r: lo=0, hi=min(x+r, w-1) <= k_blk-1 -> pfx[hi] is exact! */
+            const uint32_t left_end = (r < mid_end) ? r : mid_end;
+            for (uint32_t x = 0u; x < left_end; x++) {
+                dr[x] = pfx[x + r];
             }
-            for (uint32_t x = 0u; x < w; x++) {
+            /* Interior r <= x < w - r: hi - lo = k_blk - 1 -> max(sfx[x-r], pfx[x+r]) is exact! */
+            for (uint32_t x = left_end; x < mid_end; x++) {
+                const uint8_t a = sfx[x - r];
+                const uint8_t b = pfx[x + r];
+                dr[x] = (a > b) ? a : b;
+            }
+            /* Right border x >= w - r: hi = w - 1 */
+            for (uint32_t x = mid_end; x < w; x++) {
                 const uint32_t lo = (x > r) ? (x - r) : 0u;
-                const uint32_t hi = (w - 1u - x > r) ? (x + r) : (w - 1u);
-                /* If lo and hi are in the same k-block, lo==0 or hi==w-1 boundary check */
-                if ((uint64_t)lo / k == (uint64_t)hi / k) {
-                    uint8_t best = sr[lo];
-                    for (uint32_t i = lo; i < hi; i++) if (sr[i + 1u] > best) best = sr[i + 1u];
-                    dr[x] = best;
+                if (lo >= last_blk_start) {
+                    dr[x] = sfx[lo];
                 } else {
-                    const uint8_t a = sfx[lo], b = pfx[hi];
+                    const uint8_t a = sfx[lo];
+                    const uint8_t b = pfx[w - 1u];
                     dr[x] = (a > b) ? a : b;
                 }
             }
         } else {
-            for (uint32_t x = 0u; x < w; x++) {
-                pfx[x] = ((uint64_t)x % k == 0ULL) ? sr[x] : ((sr[x] < pfx[x - 1u]) ? sr[x] : pfx[x - 1u]);
+            for (uint32_t b0 = 0u; b0 < w; b0 += k_blk) {
+                const uint32_t b1 = (w - b0 < k_blk) ? w : (b0 + k_blk);
+                const uint32_t b_last = (b1 > 0u && b1 <= w) ? (b1 - 1u) : (w - 1u);
+                uint8_t mv = sr[b0];
+                pfx[b0] = mv;
+                for (uint32_t x = b0 + 1u; x <= b_last; x++) {
+                    if (sr[x] < mv) mv = sr[x];
+                    pfx[x] = mv;
+                }
+                uint8_t sv = sr[b_last];
+                sfx[b_last] = sv;
+                for (uint32_t x = b_last; x-- > b0; ) {
+                    if (sr[x] < sv) sv = sr[x];
+                    sfx[x] = sv;
+                }
             }
-            for (uint32_t x = w; x-- > 0u; ) {
-                sfx[x] = (x == w - 1u || ((uint64_t)x + 1ULL) % k == 0ULL)
-                       ? sr[x] : ((sr[x] < sfx[x + 1u]) ? sr[x] : sfx[x + 1u]);
+            const uint32_t left_end = (r < mid_end) ? r : mid_end;
+            for (uint32_t x = 0u; x < left_end; x++) {
+                dr[x] = pfx[x + r];
             }
-            for (uint32_t x = 0u; x < w; x++) {
+            for (uint32_t x = left_end; x < mid_end; x++) {
+                const uint8_t a = sfx[x - r];
+                const uint8_t b = pfx[x + r];
+                dr[x] = (a < b) ? a : b;
+            }
+            for (uint32_t x = mid_end; x < w; x++) {
                 const uint32_t lo = (x > r) ? (x - r) : 0u;
-                const uint32_t hi = (w - 1u - x > r) ? (x + r) : (w - 1u);
-                if ((uint64_t)lo / k == (uint64_t)hi / k) {
-                    uint8_t best = sr[lo];
-                    for (uint32_t i = lo; i < hi; i++) if (sr[i + 1u] < best) best = sr[i + 1u];
-                    dr[x] = best;
+                if (lo >= last_blk_start) {
+                    dr[x] = sfx[lo];
                 } else {
-                    const uint8_t a = sfx[lo], b = pfx[hi];
+                    const uint8_t a = sfx[lo];
+                    const uint8_t b = pfx[w - 1u];
                     dr[x] = (a < b) ? a : b;
                 }
             }
         }
     }
-    free(pfx);
-    free(sfx);
+    if (pfx != pfx_stack) free(pfx);
+    if (sfx != sfx_stack) free(sfx);
 }
 
-static inline void row_minmax_u8(const uint8_t *a, const uint8_t *b, uint8_t *out, uint32_t w, bool is_max) {
+static inline void row_minmax_u8(const uint8_t *a, const uint8_t *b,
+                                 uint8_t *out, uint32_t w, bool is_max) {
     uint32_t x = 0u;
 #if defined(__aarch64__)
     if (is_max) {
@@ -1128,7 +1401,7 @@ static inline void row_minmax_u8(const uint8_t *a, const uint8_t *b, uint8_t *ou
     }
 }
 
-/* O(N) NEON Van Herk / Gil-Werman exact vertical sliding min/max (bit-exact, 16 px/insn!) */
+/* O(N) division-free NEON Van Herk / Gil-Werman exact vertical sliding min/max */
 static void morph_1d_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, int rad, bool is_max) {
     if (w == 0u || h == 0u) return;
     if (rad <= 0 || h == 1u) { memcpy(dst, src, (size_t)w * h); return; }
@@ -1143,7 +1416,13 @@ static void morph_1d_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
         }
         return;
     }
-    const uint64_t k = 2ULL * (uint64_t)r + 1ULL;
+    const uint64_t k64   = 2ULL * (uint64_t)r + 1ULL;
+    const uint32_t k_blk = (k64 < (uint64_t)h) ? (uint32_t)k64 : h;
+    if (k_blk == 0u) return;
+    const uint32_t last_blk_start = ((h - 1u) / k_blk) * k_blk;
+    const uint32_t mid_end = (h > r) ? (h - r) : 0u;
+    const uint32_t left_end = (r < mid_end) ? r : mid_end;
+
     uint8_t *pfx = (uint8_t *)malloc((size_t)w * h);
     uint8_t *sfx = (uint8_t *)malloc((size_t)w * h);
     if (!pfx || !sfx) {
@@ -1159,38 +1438,37 @@ static void morph_1d_v(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h,
         }
         return;
     }
-    for (uint32_t y = 0u; y < h; y++) {
-        if ((uint64_t)y % k == 0ULL) {
-            memcpy(pfx + (size_t)y * w, src + (size_t)y * w, w);
-        } else {
+    for (uint32_t b0 = 0u; b0 < h; b0 += k_blk) {
+        const uint32_t b1 = (h - b0 < k_blk) ? h : (b0 + k_blk);
+        memcpy(pfx + (size_t)b0 * w, src + (size_t)b0 * w, w);
+        for (uint32_t y = b0 + 1u; y < b1; y++) {
             row_minmax_u8(pfx + (size_t)(y - 1u) * w, src + (size_t)y * w, pfx + (size_t)y * w, w, is_max);
         }
-    }
-    for (uint32_t y = h; y-- > 0u; ) {
-        if (y == h - 1u || ((uint64_t)y + 1ULL) % k == 0ULL) {
-            memcpy(sfx + (size_t)y * w, src + (size_t)y * w, w);
-        } else {
+        memcpy(sfx + (size_t)(b1 - 1u) * w, src + (size_t)(b1 - 1u) * w, w);
+        for (uint32_t y = b1 - 1u; y-- > b0; ) {
             row_minmax_u8(sfx + (size_t)(y + 1u) * w, src + (size_t)y * w, sfx + (size_t)y * w, w, is_max);
         }
     }
-    for (uint32_t y = 0u; y < h; y++) {
+    for (uint32_t y = 0u; y < left_end; y++) {
+        memcpy(dst + (size_t)y * w, pfx + (size_t)(y + r) * w, w);
+    }
+    for (uint32_t y = left_end; y < mid_end; y++) {
+        row_minmax_u8(sfx + (size_t)(y - r) * w, pfx + (size_t)(y + r) * w, dst + (size_t)y * w, w, is_max);
+    }
+    for (uint32_t y = mid_end; y < h; y++) {
         const uint32_t lo = (y > r) ? (y - r) : 0u;
-        const uint32_t hi = (h - 1u - y > r) ? (y + r) : (h - 1u);
         uint8_t *dr = dst + (size_t)y * w;
-        if ((uint64_t)lo / k == (uint64_t)hi / k) {
-            memcpy(dr, src + (size_t)lo * w, w);
-            for (uint32_t yy = lo; yy < hi; yy++) {
-                row_minmax_u8(dr, src + (size_t)(yy + 1u) * w, dr, w, is_max);
-            }
+        if (lo >= last_blk_start) {
+            memcpy(dr, sfx + (size_t)lo * w, w);
         } else {
-            row_minmax_u8(sfx + (size_t)lo * w, pfx + (size_t)hi * w, dr, w, is_max);
+            row_minmax_u8(sfx + (size_t)lo * w, pfx + (size_t)(h - 1u) * w, dr, w, is_max);
         }
     }
     free(pfx);
     free(sfx);
 }
 
-/* Row-major cache-friendly O(N) separable box blur (bit-exact, aliasing-safe when src == tmp) */
+/* Row-major cache-friendly O(N) separable box blur (bit-exact, division-free interior LUT!) */
 static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t w, uint32_t h, int rad) {
     if (w == 0u || h == 0u) return;
     if (rad <= 0) {
@@ -1200,7 +1478,22 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
     const uint32_t r = (uint32_t)rad;
     const uint32_t init_w = (r < w - 1u) ? (r + 1u) : w;
     const uint32_t init_h = (r < h - 1u) ? (r + 1u) : h;
+    const uint32_t full_cnt = 2u * r + 1u;
+
+    /* Precompute exact rounded division LUT for constant interior window size (<= 41 -> 10.5 KiB!) */
+    uint8_t div_lut_stack[41u * 255u + 1u];
+    const bool use_div_lut = (full_cnt <= 41u);
+    if (use_div_lut) {
+        const uint32_t max_s = full_cnt * 255u;
+        const uint32_t half  = full_cnt / 2u;
+        for (uint32_t s = 0u; s <= max_s; s++) {
+            div_lut_stack[s] = (uint8_t)((s + half) / full_cnt);
+        }
+    }
+
     uint8_t *row_copy = (src == tmp) ? (uint8_t *)malloc((size_t)w) : NULL;
+    const uint32_t x_mid_end = (w > r) ? (w - r) : 0u;
+    const uint32_t x_left_end = (r < x_mid_end) ? r : x_mid_end;
     for (uint32_t y = 0u; y < h; y++) {
         const uint8_t *sr = src + (size_t)y * w;
         uint8_t       *tr = tmp + (size_t)y * w;
@@ -1211,7 +1504,29 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
         uint32_t sum = 0u;
         for (uint32_t x = 0u; x < init_w; x++) sum += sr[x];
         uint32_t cnt = init_w;
-        for (uint32_t x = 0u; x < w; x++) {
+        for (uint32_t x = 0u; x < x_left_end; x++) {
+            tr[x] = (uint8_t)((sum + cnt / 2u) / cnt);
+            sum += sr[x + r + 1u];
+            cnt++;
+        }
+        if (use_div_lut && x_left_end < x_mid_end && cnt == full_cnt) {
+            for (uint32_t x = x_left_end; x < x_mid_end; x++) {
+                tr[x] = div_lut_stack[sum];
+                sum -= sr[x - r];
+                if (x + r + 1u < w) {
+                    sum += sr[x + r + 1u];
+                } else {
+                    cnt--;
+                }
+            }
+        } else {
+            for (uint32_t x = x_left_end; x < x_mid_end; x++) {
+                tr[x] = (cnt > 0u) ? (uint8_t)((sum + cnt / 2u) / cnt) : sr[x];
+                if (x >= r) { sum -= sr[x - r]; cnt--; }
+                if (w - 1u - x > r) { sum += sr[x + r + 1u]; cnt++; }
+            }
+        }
+        for (uint32_t x = x_mid_end; x < w; x++) {
             tr[x] = (cnt > 0u) ? (uint8_t)((sum + cnt / 2u) / cnt) : sr[x];
             if (x >= r) { sum -= sr[x - r]; cnt--; }
             if (w - 1u - x > r) { sum += sr[x + r + 1u]; cnt++; }
@@ -1239,9 +1554,13 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
     }
     for (uint32_t y = 0u; y < h; y++) {
         uint8_t *dr = dst + (size_t)y * w;
-        const uint32_t half = cnt / 2u;
-        for (uint32_t x = 0u; x < w; x++) {
-            dr[x] = (cnt > 0u) ? (uint8_t)((col_sum[x] + half) / cnt) : tmp[(size_t)y * w + x];
+        if (use_div_lut && cnt == full_cnt) {
+            for (uint32_t x = 0u; x < w; x++) dr[x] = div_lut_stack[col_sum[x]];
+        } else {
+            const uint32_t half = cnt / 2u;
+            for (uint32_t x = 0u; x < w; x++) {
+                dr[x] = (cnt > 0u) ? (uint8_t)((col_sum[x] + half) / cnt) : tmp[(size_t)y * w + x];
+            }
         }
         if (y >= r) {
             const uint8_t *rr = tmp + (size_t)(y - r) * w;
@@ -1255,6 +1574,22 @@ static void box_blur_u8(const uint8_t *src, uint8_t *dst, uint8_t *tmp, uint32_t
         }
     }
     free(col_sum);
+}
+
+/* Exact 0-ULP LUT for ((float)num / max(1, den)) * 255.0f -> uint8_t (64 KiB, built once) */
+static uint8_t        g_ocr_flat_div_lut[256][256];
+static pthread_once_t g_ocr_flat_div_once = PTHREAD_ONCE_INIT;
+
+static void ocr_init_flat_div_lut(void) {
+    for (uint32_t d = 0u; d < 256u; d++) {
+        const float denom = (d > 1u) ? (float)d : 1.0f;
+        for (uint32_t v = 0u; v < 256u; v++) {
+            float flat = ((float)v / denom) * 255.0f;
+            if (flat < 0.0f) flat = 0.0f;
+            if (flat > 255.0f) flat = 255.0f;
+            g_ocr_flat_div_lut[d][v] = (uint8_t)flat;
+        }
+    }
 }
 
 int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
@@ -1307,12 +1642,9 @@ int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
         const float p_lo = percentile_u8(tmp1, n, 5.0f);
         const float p_hi = percentile_u8(tmp1, n, 95.0f);
         if (!gentle || (p_hi - p_lo > 40.0f)) {
+            pthread_once(&g_ocr_flat_div_once, ocr_init_flat_div_lut);
             for (size_t i = 0u; i < n; i++) {
-                const float denom = (tmp1[i] > 1u) ? (float)tmp1[i] : 1.0f;
-                float flat = ((float)out_gray[i] / denom) * 255.0f;
-                if (flat < 0.0f) flat = 0.0f;
-                if (flat > 255.0f) flat = 255.0f;
-                out_gray[i] = (uint8_t)flat;
+                out_gray[i] = g_ocr_flat_div_lut[tmp1[i]][out_gray[i]];
             }
         }
         free(tmp1);
@@ -1325,11 +1657,15 @@ int q4_ocr_normalize_contrast(const uint8_t *gray, uint32_t w, uint32_t h,
     hi = percentile_u8(out_gray, n, 99.0f);
     if ((did_invert || !gentle || (hi - lo < 100.0f)) && (hi - lo >= 25.0f)) {
         const float scale = 255.0f / (hi - lo);
-        for (size_t i = 0u; i < n; i++) {
-            float v = ((float)out_gray[i] - lo) * scale;
+        uint8_t stretch_lut[256];
+        for (uint32_t idx = 0u; idx < 256u; idx++) {
+            float v = ((float)idx - lo) * scale;
             if (v < 0.0f) v = 0.0f;
             if (v > 255.0f) v = 255.0f;
-            out_gray[i] = (uint8_t)v;
+            stretch_lut[idx] = (uint8_t)v;
+        }
+        for (size_t i = 0u; i < n; i++) {
+            out_gray[i] = stretch_lut[out_gray[i]];
         }
     }
     return Q4_OCR_OK;
@@ -1509,8 +1845,13 @@ int q4_ocr_scale_to_height(const uint8_t *gray, uint32_t w, uint32_t h,
         q4_ocr_resize_u8_area(gray, w, h, rsz, new_w, line_height);
     }
     const size_t n = (size_t)line_height * new_w;
+    /* Precompute exact 256-entry stack LUT (1 KiB, 0-ULP bit-exact!) */
+    float ink_lut[256];
+    for (uint32_t v = 0u; v < 256u; v++) {
+        ink_lut[v] = 1.0f - (float)v * (1.0f / 255.0f);
+    }
     for (size_t i = 0u; i < n; i++) {
-        ink[i] = 1.0f - (float)rsz[i] * (1.0f / 255.0f);
+        ink[i] = ink_lut[rsz[i]];
     }
     free(rsz);
     *out_ink_f32 = ink;

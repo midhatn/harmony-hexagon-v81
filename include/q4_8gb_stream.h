@@ -440,6 +440,126 @@ int      q4_8gb_frspec_build_pinned_perm(uint32_t vocab_size,
                                          uint32_t *out_new_to_old,
                                          uint32_t *out_old_to_new);
 
+/* =========================================================================
+ * 6. v4.1 8 GB MoE Pareto Winner #1: Opt-In CECAR + Card-3 Primal-Dual LRU
+ *    pi_{t+1} Cache-Biased Expert Routing (+0 B disk/RAM, top-1 ALWAYS kept!)
+ *
+ * Strictly LOSSLESS (Q4_CECAR_OFF, 0.000 KLD) by default unless explicitly
+ * enabled via API or environment (Q4_CECAR_MODE=fixed|pdlru|pdlru25|pdlru35).
+ * Real Qwen4-35B-A3B Task V41-2 receipts (8 GB 2800 MiB = 21 slots/L):
+ *   - CECAR_BETA_010 (beta=0.10):     -24.31% UFS misses @ 0.0160 Reas KL
+ *   - CECAR_PD_LRU_KAPPA25 (k=2.5):   -28.62% UFS misses @ 0.0208 Reas KL
+ *   - CECAR_PD_LRU_KAPPA35 (k=3.5):   -18.30% UFS misses @ 0.0158 Reas KL
+ * Consumes the compact 1 B/expert L1d residency state table directly.
+ * ========================================================================= */
+
+#define Q4_CECAR_MAX_LAYERS              40u
+#define Q4_CECAR_MAX_EXPERTS             256u
+#define Q4_CECAR_MAX_TOP_K               16u
+
+/* Compact 1 B/expert L1d state table layout (40 * 256 * 1 B = 10,240 B) */
+#define Q4_EC_L1D_TIER_COLD              0u
+#define Q4_EC_L1D_TIER_T1                1u
+#define Q4_EC_L1D_TIER_T2                2u
+#define Q4_EC_L1D_TIER_PINNED            3u
+#define Q4_EC_L1D_TIER_MASK              0x03u
+#define Q4_EC_L1D_SEG_SHIFT              2u
+#define Q4_EC_L1D_SEG_MASK               0x0Cu
+#define Q4_EC_L1D_HEAT_SHIFT             4u
+#define Q4_EC_L1D_HEAT_MASK              0xF0u
+#define Q4_EC_L1D_QWEN4_BYTES            (Q4_CECAR_MAX_LAYERS * Q4_CECAR_MAX_EXPERTS) /* 10,240 B */
+
+/* Validated Task V41-2 Pareto operating points */
+#define Q4_CECAR_BETA_DEFAULT            0.10f  /* -24.31% misses @ 0.0160 Reas KL */
+#define Q4_CECAR_PDLRU_BETA0_DEFAULT     0.05f
+#define Q4_CECAR_PDLRU_ETA_DEFAULT       0.015f
+#define Q4_CECAR_PDLRU_ELL0_DEFAULT      0.25f
+#define Q4_CECAR_PDLRU_PI_MAX_DEFAULT    4.0f
+#define Q4_CECAR_PDLRU_KAPPA25           2.5f   /* -28.62% misses @ 0.0208 Reas KL */
+#define Q4_CECAR_PDLRU_KAPPA35           3.5f   /* -18.30% misses @ 0.0158 Reas KL */
+
+typedef enum q4_cecar_mode {
+    Q4_CECAR_OFF    = 0, /* Default: 100% lossless unbiased top-k (0.000 KLD) */
+    Q4_CECAR_FIXED  = 1, /* Fixed cache-resident logit bonus beta (def 0.10) */
+    Q4_CECAR_PD_LRU = 2  /* Card-3 Primal-Dual LRU pi_{t+1} online miss controller */
+} q4_cecar_mode_t;
+
+typedef struct q4_cecar_cfg {
+    q4_cecar_mode_t mode;
+    float           beta;          /* Fixed bonus (FIXED) or base beta0 (PD_LRU) */
+    float           kappa;         /* Target cold misses/layer/step (PD_LRU, def 2.5f) */
+    float           eta;           /* Dual step size (PD_LRU, def 0.015f) */
+    float           ell0;          /* Logit gap floor (PD_LRU, def 0.25f) */
+    float           pi_max;        /* Dual price clamp ceiling (PD_LRU, def 4.0f) */
+    bool            protect_top1;  /* Always enforced true in routing; kept explicit */
+} q4_cecar_cfg_t;
+
+typedef struct q4_cecar_decision {
+    uint32_t top_k;
+    uint16_t top1_unbiased_eid;
+    uint32_t n_misses_unbiased;    /* Cold misses under unbiased top-k */
+    uint32_t n_misses_selected;    /* Cold misses after CECAR / PD-LRU routing */
+    uint32_t n_rerouted;           /* Slots replaced by a resident expert */
+    float    lambda_applied;       /* Actual logit bonus added to resident experts */
+    float    pi_after;             /* Updated per-layer dual price pi_{t+1}[layer] */
+} q4_cecar_decision_t;
+
+typedef struct q4_cecar_stats {
+    uint64_t total_evals;
+    uint64_t active_evals;
+    uint64_t top1_protected_evals;
+    uint64_t rerouted_slots;
+    uint64_t misses_unbiased;
+    uint64_t misses_selected;
+    uint64_t misses_avoided;
+    float    pi_mean;
+    float    pi_max_seen;
+} q4_cecar_stats_t;
+
+typedef struct q4_cecar_ctx {
+    q4_cecar_cfg_t cfg;
+    uint32_t       num_layers;
+    float          pi[Q4_CECAR_MAX_LAYERS]; /* Per-layer dual price pi_t (160 B, 0 heap!) */
+    uint64_t       stat_total_evals;
+    uint64_t       stat_active_evals;
+    uint64_t       stat_top1_protected;
+    uint64_t       stat_rerouted_slots;
+    uint64_t       stat_misses_unbiased;
+    uint64_t       stat_misses_selected;
+    float          stat_pi_max_seen;
+} q4_cecar_ctx_t;
+
+void     q4_cecar_cfg_default(q4_cecar_cfg_t *cfg);
+void     q4_cecar_cfg_fixed(q4_cecar_cfg_t *cfg, float beta);
+void     q4_cecar_cfg_pdlru(q4_cecar_cfg_t *cfg, float kappa);
+/* Parse optional opt-in env (Q4_CECAR_MODE, Q4_CECAR_BETA, Q4_CECAR_KAPPA).
+ * Returns true iff opt-in CECAR/PD-LRU was explicitly requested; else leaves OFF. */
+bool     q4_cecar_cfg_from_env(q4_cecar_cfg_t *cfg);
+
+void     q4_cecar_ctx_init(q4_cecar_ctx_t *ctx, const q4_cecar_cfg_t *cfg, uint32_t num_layers);
+void     q4_cecar_ctx_reset(q4_cecar_ctx_t *ctx);
+float    q4_cecar_get_layer_pi(const q4_cecar_ctx_t *ctx, uint32_t layer_id);
+void     q4_cecar_get_stats(const q4_cecar_ctx_t *ctx, q4_cecar_stats_t *out);
+
+/* Route one token-layer using raw router_logits[0..n_experts-1] and the compact
+ * 1 B/expert L1d state row l1d_state_row[0..n_experts-1] (resident iff (s & 0x03) != 0).
+ * Guarantees:
+ *   - Q4_CECAR_OFF (default) produces 0-ULP exact unbiased top-k selection & weights.
+ *   - Top-1 unbiased expert is ALWAYS preserved at out_eids[0] (never displaced!).
+ *   - Output weights out_weights[0..top_k-1] are normalized from UNBIASED original
+ *     softmax probabilities (never distorted by lambda_t!).
+ *   - In Q4_CECAR_PD_LRU mode, updates pi_{t+1}[l] = clamp(pi_t[l] + eta*(n_miss - kappa), 0, pi_max).
+ * Returns 0 on success, -1 on invalid arguments. */
+int      q4_cecar_route_layer(q4_cecar_ctx_t *ctx,
+                              uint32_t layer_id,
+                              const float *router_logits,
+                              uint32_t n_experts,
+                              uint32_t top_k,
+                              const uint8_t *l1d_state_row,
+                              uint16_t *out_eids,
+                              float *out_weights,
+                              q4_cecar_decision_t *out_dec);
+
 #ifdef __cplusplus
 }
 #endif

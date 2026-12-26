@@ -96,6 +96,8 @@ Q4_IMG_STATIC_ASSERT(
     (Q4_IMG_BLK_FLAGS_ALL &
      (Q4_IMG_OP_FLAG_REF_C | Q4_IMG_OP_FLAG_ACCUM_Y | Q4_IMG_OP_FLAG_SWIGLU |
       Q4_IMG_OP_FLAG_NORM_P1 | Q4_IMG_OP_FLAG_SAGE_INT8_QK | Q4_IMG_OP_FLAG_GELU_APPROX |
+      Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32 | Q4_IMG_OP_FLAG_ETN2_SWIGLU_A8 |
+      Q4_IMG_OP_FLAG_ETN2_SWIGLU_U8 |
       Q4_IMG_S3_FLAG_MOD_PREACT | Q4_IMG_TE_FLAG_BIDIRECTIONAL |
       Q4_IMG_TE_VALID_KV_MASK)) == 0u,
     "Q4_IMG_BLK_FLAG_* must not collide with any q4_img_format.h or DSP op flag");
@@ -408,6 +410,51 @@ void q4_img_hvx_gate_res_add_out_f32_v81(float *dst, const float *x_in,
                                          uint32_t d_mult32);
 void q4_img_hvx_copy_f32_v81(float *dst, const float *src, uint32_t n_mult32);
 void q4_img_hvx_zero_f32_v81(float *dst, uint32_t n_mult32);
+
+/* v4.1 Track 5B-FLUX2: Fused ET_N/2=32 Interleaved W_gate|W_up Quad-128 HVX Kernels.
+ * Register-resident 4-tile unpack + Padé+NR SiLU(gate)*up + interleaved 4-row blk128 A8/U8/G64-U8/F32.
+ * n_rows_flags encoding:
+ *   bits[2:0] = n_rows (1..4)
+ *   bits[5:4] = output mode: 0 = blk128 A8 (+scale+sum), 1 = blk128 U8 (+scale),
+ *                            2 = G64 U8 (+2 scales/128), 3 = FP32
+ *   bit[31]   = non-temporal (:nt) store for 128B-aligned q_r0 */
+#define Q4_IMG_ETN2_MODE_A8_BLK128 (0u << 4)
+#define Q4_IMG_ETN2_MODE_U8_BLK128 (1u << 4)
+#define Q4_IMG_ETN2_MODE_U8_G64    (2u << 4)
+#define Q4_IMG_ETN2_MODE_F32       (3u << 4)
+#define Q4_IMG_ETN2_FLAG_NT_STORE  0x80000000u
+
+typedef struct q4_img_etn2_quad128_arg_s {
+    const void  *om_base;       /* +0:  VTCM ptr to blk0 tile 0 (om_t0) */
+    uint32_t     om_tile_str_b; /* +4:  byte stride between tiles 0..3 inside a blk128 (e.g. 8192) */
+    uint32_t     om_blk_str_b;  /* +8:  byte stride between consecutive blk128s (0 => cyclic 4 tiles) */
+    const float *sc_w_base;     /* +12: DDR interleaved scales [n_blk128 * 256] FP32 (128B aligned) */
+    const float *sx_4;          /* +16: DDR [4] FP32 row scales sx[0..3] */
+    void        *q_r0;          /* +20: DDR row 0 dst (int8/u8/f32, 128B aligned if :nt) */
+    uint32_t     q_stride_b;    /* +24: byte stride between rows of q_out */
+    float       *sc_r0;         /* +28: DDR row 0 scale dst (NULL for F32 mode) */
+    uint32_t     sc_stride_b;   /* +32: byte stride between rows of sc_out */
+    int32_t     *sum_r0;        /* +36: DDR row 0 sum_a dst (A8_BLK128 only; else NULL) */
+    uint32_t     sum_stride_b;  /* +40: byte stride between rows of sum_out */
+    uint32_t     n_blk128;      /* +44: number of 128-col blocks (>= 1) */
+    uint32_t     n_rows_flags;  /* +48: n_rows | Q4_IMG_ETN2_MODE_* | optional NT_STORE */
+} q4_img_etn2_quad128_arg_t;
+
+typedef struct q4_img_etn2_f32_quad128_arg_s {
+    const float *in_r0;         /* +0:  row 0 interleaved FP32 [n_blk128 * 4 * (32 gate, 32 up)] */
+    uint32_t     in_stride_b;   /* +4:  byte stride between rows of in_r0 */
+    void        *q_r0;          /* +8:  DDR row 0 dst (int8/u8/f32, 128B aligned if :nt) */
+    uint32_t     q_stride_b;    /* +12: byte stride between rows of q_out */
+    float       *sc_r0;         /* +16: DDR row 0 scale dst (NULL for F32 mode) */
+    uint32_t     sc_stride_b;   /* +20: byte stride between rows of sc_out */
+    int32_t     *sum_r0;        /* +24: DDR row 0 sum_a dst (A8_BLK128 only; else NULL) */
+    uint32_t     sum_stride_b;  /* +28: byte stride between rows of sum_out */
+    uint32_t     n_blk128;      /* +32: number of 128-col blocks (>= 1) */
+    uint32_t     n_rows_flags;  /* +36: n_rows | Q4_IMG_ETN2_MODE_* | optional NT_STORE */
+} q4_img_etn2_f32_quad128_arg_t;
+
+void q4_img_hmx_epi_etn2_swiglu_quad128_v81(const q4_img_etn2_quad128_arg_t *arg);
+void q4_img_hvx_etn2_f32_swiglu_quad128_v81(const q4_img_etn2_f32_quad128_arg_t *arg);
 void q4_img_hvx_qk_rmsnorm_hd128_f32_v81(float *x_inout, const float *w_128,
                                          uint32_t n_heads, float eps, uint32_t plus_one);
 void q4_img_hvx_kblk_center_quant_s8_v81(const float *k_base, uint32_t k_stride_b,
