@@ -509,17 +509,19 @@ static bool t_write_q4aud(const char *path, uint32_t model_kind, uint32_t flags,
     return ok;
 }
 
-static bool build_st3_test_pack(const char *path) {
+static bool build_st3_test_pack_ex(const char *path,
+                                   uint32_t base_chunk,
+                                   uint32_t voc_hh,
+                                   float dp_bias) {
     uint64_t seed = 0x57312026ULL;
     t_pack_t p;
     memset(&p, 0, sizeof(p));
 
     const uint32_t V = 256u, dp_d = 64u, te_d = 64u, ve_d = 64u, voc_d = 64u;
-    const uint32_t ldim = 8u, cf = 2u, c_lat = ldim * cf, base_chunk = 64u;
+    const uint32_t ldim = 8u, cf = 2u, c_lat = ldim * cf;
     const uint32_t n_st = 4u, st_d = 64u, n_dp = 2u, dp_st_d = 8u;
-    const uint32_t dp_pred_h = 64u, ve_td = 32u, ve_th = 64u, voc_hh = 64u;
-    /* dp_fc1_b = -1.2f => dur ~ 0.30s => wav ~ 13200 => t_lat ~ 104 => T_voc ~ 208 frames (7 chunks, chunk0=1024>=882)! */
-    const float prelu_dp[1] = { 0.21f }, dp_fc1_b[1] = { -1.2f }, prelu_voc[1] = { 0.002f };
+    const uint32_t dp_pred_h = 64u, ve_td = 32u, ve_th = 64u;
+    const float prelu_dp[1] = { 0.21f }, dp_fc1_b[1] = { dp_bias }, prelu_voc[1] = { 0.002f };
 
     bool ok = true;
     ok &= t_add_f32(&p, "dp.sentence_token", 1u, dp_d, 0u, 0u, 0u, NULL, &seed, 0.1f, 0.0f);
@@ -594,11 +596,12 @@ static bool build_st3_test_pack(const char *path) {
     for (uint32_t cp = 0x0621u; cp <= 0x064Au; ++cp) indexer[cp] = nid++;
     for (uint32_t cp = 0x064Bu; cp <= 0x0655u; ++cp) indexer[cp] = nid++;
 
-    const char *meta =
+    char meta[2048];
+    snprintf(meta, sizeof(meta),
         "{\"model_id\":\"supertone-oss-archive/supertonic-3-gap1-stream-test\","
         "\"license\":\"BigScience-Open-RAIL-M\","
         "\"open_rail_m_notice\":\"Supertone/supertonic-3 governed by BigScience Open RAIL-M Attachment A.\","
-        "\"sample_rate\":44100,\"base_chunk_size\":64,\"chunk_compress_factor\":2,"
+        "\"sample_rate\":44100,\"base_chunk_size\":%u,\"chunk_compress_factor\":2,"
         "\"latent_dim\":8,\"normalizer_scale\":0.25,\"cfg_scale\":3.0,"
         "\"default_steps\":3,\"default_speed\":1.05,\"vocab_size\":256,"
         "\"n_style_ttl\":4,\"style_ttl_dim\":64,\"n_style_dp\":2,\"style_dp_dim\":8,"
@@ -612,7 +615,8 @@ static bool build_st3_test_pack(const char *path) {
         "\"ve_tattn_heads\":4,\"ve_tattn_units\":64,\"ve_tattn_rotary_base\":10000.0,\"ve_tattn_rotary_scale\":10.0,"
         "\"ve_sattn_heads\":4,\"ve_sattn_units\":64,\"ve_last_layers\":1,\"ve_last_dilations\":[2],"
         "\"voc_dim\":64,\"voc_embed_k\":5,\"voc_conv_layers\":2,\"voc_conv_k\":5,\"voc_conv_inter\":128,"
-        "\"voc_conv_dilations\":[1,4],\"voc_head1_k\":3,\"voc_head_hdim\":64}";
+        "\"voc_conv_dilations\":[1,4],\"voc_head1_k\":3,\"voc_head_hdim\":%u}",
+        base_chunk, voc_hh);
 
     bool wr = ok && t_write_q4aud(path, Q4_AUD_MODEL_SUPERTONIC3, Q4_AUD_FLAG_BILINGUAL_AR_EN,
                                   44100u, meta, (const uint8_t *)indexer,
@@ -620,6 +624,11 @@ static bool build_st3_test_pack(const char *path) {
     free(indexer);
     t_pack_free(&p);
     return wr;
+}
+
+static bool build_st3_test_pack(const char *path) {
+    /* dp_bias = -1.2f => dur ~ 0.30s => wav ~ 13200 => t_lat ~ 104 => T_voc ~ 208 frames (chunk0=1024>=882) */
+    return build_st3_test_pack_ex(path, 64u, 64u, -1.2f);
 }
 
 /* =========================================================================
@@ -731,12 +740,20 @@ static void test_gap1_graceful_fallback_and_autowire(const char *st3_path) {
     q4_hyp_host_audio_runtime_set_test_transport(inproc_cdsp_submit_cmd, &cdsp,
                                                  Q4_HYP_VTCM_8MB_BYTES);
 
-    /* 2a. Explicit opt-out HARMONY_VOICE_NPU_OFFLOAD=0 keeps npu_audio_hmx == false */
+    /* 2a. Explicit opt-out HARMONY_VOICE_NPU_OFFLOAD=0 keeps npu_audio_hmx == false,
+     *     AND flipping to OFFLOAD=1 on a subsequent handle while ref==1 wires live cleanly ([P2-1])! */
     setenv("HARMONY_VOICE_NPU_OFFLOAD", "0", 1);
     CHECK(q4_audio_npu_auto_acquire() == false, "OFFLOAD=0 => auto_acquire returns false");
     CHECK(q4_audio_npu_is_available() == false, "OFFLOAD=0 => npu_audio_hmx == false");
     CHECK(q4_hyp_host_audio_runtime_is_active() == false, "OFFLOAD=0 => CDSP runtime not opened");
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
+    CHECK(q4_audio_npu_auto_acquire() == true, "Runtime flip OFFLOAD 0->1 on handle #2 wires NPU live");
+    CHECK(q4_audio_npu_is_available() == true, "Runtime flip => npu_audio_hmx == true");
     q4_audio_npu_auto_release();
+    CHECK(q4_audio_npu_is_available() == true, "Release 2->1 after runtime flip stays live");
+    q4_audio_npu_auto_release();
+    CHECK(q4_audio_npu_is_available() == false, "Final release 1->0 after runtime flip tears down cleanly");
+    CHECK(q4_hyp_host_audio_runtime_is_active() == false, "Final release 1->0 closes CDSP runtime");
 
     /* 2b. Default/auto enables live CDSP HMX + refcounted lifecycle */
     setenv("HARMONY_VOICE_NPU_OFFLOAD", "auto", 1);
@@ -1380,6 +1397,61 @@ static void test_tsan_concurrent_autowire_and_streaming(const char *st3_path) {
     inproc_cdsp_destroy(&cdsp);
 }
 
+/* Regression for [P0-1]: Q8_0_G32 GEMM across varying clamped worker counts
+ * (e.g., N=128 -> nt=4 -> want_workers=3, followed by voc.head2 N=2, K=128,
+ * M>=1100 -> M*N*K >= 281600 -> nt=2 -> want_workers=1, then back to nt=4!).
+ * Must NEVER tear down xq_buf/xs_buf scratch while st3_gemm holds live Xq/Xs
+ * pointers, and must match 1-thread output 0-ULP! */
+static void test_p0_1_pool_varying_nt_uaf_guard(void) {
+    char narrow_path[256];
+    snprintf(narrow_path, sizeof(narrow_path), "/tmp/harmony_v41_gap1_narrow_%ld.q4aud", (long)getpid());
+    /* base_chunk=2, voc_hh=128, dp_bias=-2.8f => dur~0.06s => t_lat~660 => T_voc~1320
+     * => voc.head2 M*N*K = 1320 * 2 * 128 = 337,920 >= 262,144 with N=2 (< n_threads=4)! */
+    CHECK(build_st3_test_pack_ex(narrow_path, 2u, 128u, -2.8f),
+          "Build narrow-head Supertonic-3 pack (N=2, K=128, T_voc>=1100)");
+
+    q4_audio_npu_unregister_backend();
+    char err[256] = {0};
+    q4_tts_st3_ctx_t *ctx4 = NULL;
+    q4_tts_st3_ctx_t *ctx1 = NULL;
+    CHECK(q4_tts_supertonic3_open(narrow_path, true, 4, &ctx4, err, sizeof(err)) == Q4_AUD_OK && ctx4 != NULL,
+          "Open narrow-head pack with 4T: %s", err);
+    CHECK(q4_tts_supertonic3_open(narrow_path, true, 1, &ctx1, err, sizeof(err)) == Q4_AUD_OK && ctx1 != NULL,
+          "Open narrow-head pack with 1T: %s", err);
+
+    q4_tts_st3_params_t prm;
+    q4_tts_supertonic3_default_params(&prm);
+    prm.voice = "M1";
+    prm.lang  = "en";
+    prm.steps = 1u;
+    prm.seed  = 7777ULL;
+    prm.target_sample_rate = 44100u;
+
+    float *f1 = NULL, *f4_a = NULL, *f4_b = NULL;
+    size_t n1 = 0u, n4_a = 0u, n4_b = 0u;
+    uint32_t sr1 = 0u, sr4_a = 0u, sr4_b = 0u;
+    CHECK(ctx1 && q4_tts_supertonic3_synthesize_f32(ctx1, "Varying nt pool guard.", &prm,
+                                                    &f1, &n1, &sr1, NULL) == Q4_AUD_OK &&
+          f1 != NULL && n1 >= 2048u,
+          "1T reference synthesis succeeds (n=%zu)", n1);
+    /* Run 4T TWICE back-to-back to exercise 4 -> 2 -> 4 -> 2 worker reuse with live Q8 scratch! */
+    CHECK(ctx4 && q4_tts_supertonic3_synthesize_f32(ctx4, "Varying nt pool guard.", &prm,
+                                                    &f4_a, &n4_a, &sr4_a, NULL) == Q4_AUD_OK &&
+          f1 != NULL && f4_a != NULL && n4_a == n1 && memcmp(f4_a, f1, n1 * sizeof(float)) == 0,
+          "4T pass #1 (nt 4->2) is 0-ULP identical to 1T with zero UAF (n=%zu)", n4_a);
+    CHECK(ctx4 && q4_tts_supertonic3_synthesize_f32(ctx4, "Varying nt pool guard.", &prm,
+                                                    &f4_b, &n4_b, &sr4_b, NULL) == Q4_AUD_OK &&
+          f1 != NULL && f4_b != NULL && n4_b == n1 && memcmp(f4_b, f1, n1 * sizeof(float)) == 0,
+          "4T pass #2 (nt 2->4->2) is 0-ULP identical to 1T with zero UAF (n=%zu)", n4_b);
+
+    free(f1);
+    free(f4_a);
+    free(f4_b);
+    q4_tts_supertonic3_close(ctx4);
+    q4_tts_supertonic3_close(ctx1);
+    (void)unlink(narrow_path);
+}
+
 int main(void) {
     char st3_path[256];
     snprintf(st3_path, sizeof(st3_path), "/tmp/harmony_v41_gap1_st3_%ld.q4aud", (long)getpid());
@@ -1390,6 +1462,7 @@ int main(void) {
     test_gap1_stage_pack_unpack_and_barge_mirror();
     test_p1_1_polyphase_resampler();
     test_p1_1_chunked_vocoder_streaming_and_bargein(st3_path);
+    test_p0_1_pool_varying_nt_uaf_guard();
     test_tsan_concurrent_autowire_and_streaming(st3_path);
 
     (void)unlink(st3_path);

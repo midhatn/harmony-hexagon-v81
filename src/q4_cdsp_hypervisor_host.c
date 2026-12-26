@@ -1311,8 +1311,7 @@ static void aud_fastrpc_dl_load_once(void) {
         "/vendor/lib64/libcdsprpc.so",
         "/system/lib64/libcdsprpc.so",
         "/vendor/lib/libcdsprpc.so",
-        "/system/lib/libcdsprpc.so",
-        "/data/local/tmp/q4/libcdsprpc.so"
+        "/system/lib/libcdsprpc.so"
     };
     for (size_t i = 0u; i < sizeof(k_cands) / sizeof(k_cands[0]); i++) {
         void *h = dlopen(k_cands[i], RTLD_NOW | RTLD_LOCAL);
@@ -1426,30 +1425,6 @@ static uint32_t aud_cdsp_norm_arch_hex(uint32_t raw) {
     if (raw == 0u) return 0u;
     if (raw < 96u) return ((raw / 10u) << 4u) | (raw % 10u);
     return raw & 0xFFu;
-}
-
-static void aud_cdsp_configure_env_paths(void) {
-    static const char *const k_sys = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
-    const char *dir = getenv("HARMONY_AUDIO_DSP_LIB_DIR");
-    if (!dir || !dir[0]) dir = getenv("HARMONY_DSP_LIB_DIR");
-    const char *cur_c = getenv("CDSP_LIBRARY_PATH");
-    const char *cur_a = getenv("ADSP_LIBRARY_PATH");
-    char buf[1024];
-    if (dir && dir[0]) {
-        if (!cur_c || !cur_c[0]) {
-            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
-                (void)setenv("CDSP_LIBRARY_PATH", buf, 0);
-            }
-        }
-        if (!cur_a || !cur_a[0]) {
-            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
-                (void)setenv("ADSP_LIBRARY_PATH", buf, 0);
-            }
-        }
-    } else {
-        if (!cur_c || !cur_c[0]) (void)setenv("CDSP_LIBRARY_PATH", k_sys, 0);
-        if (!cur_a || !cur_a[0]) (void)setenv("ADSP_LIBRARY_PATH", k_sys, 0);
-    }
 }
 
 typedef struct aud_cdsp_fastrpc_s {
@@ -1714,8 +1689,6 @@ static aud_cdsp_fastrpc_t *aud_cdsp_fastrpc_open(void) {
 
     /* 2. Runtime dlopen("libcdsprpc.so") */
     if (!aud_fastrpc_dl_available()) return NULL;
-
-    aud_cdsp_configure_env_paths();
 
     /* 3. Probe Hexagon CDSP arch (require v79/v81/v85 >= 0x79) */
     uint32_t arch_raw = 0u;

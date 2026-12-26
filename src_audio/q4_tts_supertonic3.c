@@ -506,6 +506,7 @@ typedef struct st3_pool_s {
     pthread_cond_t         cv_done;
     pthread_t              threads[ST3_MAX_THREADS];
     int                    n_workers;
+    int                    active_workers;
     bool                   sync_init;
     bool                   stop;
     uint64_t               epoch;
@@ -968,8 +969,14 @@ static void *st3_pool_worker_main(void *arg) {
             break;
         }
         my_epoch = p->epoch;
-        const st3_gemm_task_t task = p->tasks[wid];
+        const bool do_work = (wid < p->active_workers);
+        st3_gemm_task_t task;
+        if (do_work) {
+            task = p->tasks[wid];
+        }
         pthread_mutex_unlock(&p->mu);
+
+        if (!do_work) continue;
 
         st3_gemm_worker((void *)&task);
 
@@ -985,24 +992,31 @@ static void *st3_pool_worker_main(void *arg) {
     return NULL;
 }
 
+/* Stop and join worker threads only; NEVER frees reusable xq_buf/xs_buf scratch
+ * (which may currently be live in st3_gemm() if growing/rebuilding workers). */
+static void st3_pool_stop_workers(st3_pool_t *p) {
+    if (!p || !p->sync_init) return;
+    if (p->n_workers > 0) {
+        pthread_mutex_lock(&p->mu);
+        p->stop = true;
+        p->active_workers = 0;
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+        for (int i = 0; i < p->n_workers; i++) {
+            pthread_join(p->threads[i], NULL);
+        }
+        p->n_workers = 0;
+    }
+    pthread_cond_destroy(&p->cv_done);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_mutex_destroy(&p->mu);
+    p->sync_init = false;
+    p->active_workers = 0;
+}
+
 static void st3_pool_destroy(st3_pool_t *p) {
     if (!p) return;
-    if (p->sync_init) {
-        if (p->n_workers > 0) {
-            pthread_mutex_lock(&p->mu);
-            p->stop = true;
-            pthread_cond_broadcast(&p->cv_work);
-            pthread_mutex_unlock(&p->mu);
-            for (int i = 0; i < p->n_workers; i++) {
-                pthread_join(p->threads[i], NULL);
-            }
-            p->n_workers = 0;
-        }
-        pthread_cond_destroy(&p->cv_done);
-        pthread_cond_destroy(&p->cv_work);
-        pthread_mutex_destroy(&p->mu);
-        p->sync_init = false;
-    }
+    st3_pool_stop_workers(p);
     free(p->xq_buf); p->xq_buf = NULL; p->xq_cap = 0u;
     free(p->xs_buf); p->xs_buf = NULL; p->xs_cap = 0u;
 }
@@ -1011,9 +1025,10 @@ static bool st3_pool_ensure_workers(q4_tts_st3_ctx_t *ctx, int want_workers) {
     st3_pool_t *p = &ctx->pool;
     if (want_workers <= 0) return true;
     if (want_workers >= ST3_MAX_THREADS) want_workers = ST3_MAX_THREADS - 1;
-    if (p->sync_init && p->n_workers == want_workers) return true;
+    /* Reuse existing persistent workers without teardown when pool >= want_workers */
+    if (p->sync_init && p->n_workers >= want_workers) return true;
     if (p->sync_init) {
-        st3_pool_destroy(p);
+        st3_pool_stop_workers(p);
     }
     if (pthread_mutex_init(&p->mu, NULL) != 0) return false;
     if (pthread_cond_init(&p->cv_work, NULL) != 0) {
@@ -1025,16 +1040,17 @@ static bool st3_pool_ensure_workers(q4_tts_st3_ctx_t *ctx, int want_workers) {
         pthread_mutex_destroy(&p->mu);
         return false;
     }
-    p->sync_init = true;
-    p->stop      = false;
-    p->epoch     = 0ULL;
-    p->pending   = 0u;
-    p->n_workers = 0;
+    p->sync_init      = true;
+    p->stop           = false;
+    p->epoch          = 0ULL;
+    p->pending        = 0u;
+    p->n_workers      = 0;
+    p->active_workers = 0;
     for (int i = 0; i < want_workers; i++) {
         ctx->pool_wargs[i].pool = p;
         ctx->pool_wargs[i].wid  = i;
         if (pthread_create(&p->threads[i], NULL, st3_pool_worker_main, &ctx->pool_wargs[i]) != 0) {
-            st3_pool_destroy(p);
+            st3_pool_stop_workers(p);
             return false;
         }
         p->n_workers = i + 1;
@@ -1137,8 +1153,9 @@ static int st3_gemm(const st3_mat_t *W,
             tasks[i] = (st3_gemm_task_t){ W, bias_opt, X, Xq, Xs, Y, M, n0, n1, w_stride, nb };
         }
         pthread_mutex_lock(&pl->mu);
-        pl->tasks   = tasks;
-        pl->pending = (uint32_t)(nt - 1);
+        pl->tasks          = tasks;
+        pl->active_workers = nt - 1;
+        pl->pending        = (uint32_t)(nt - 1);
         pl->epoch++;
         pthread_cond_broadcast(&pl->cv_work);
         pthread_mutex_unlock(&pl->mu);
@@ -1150,7 +1167,8 @@ static int st3_gemm(const st3_mat_t *W,
         while (pl->pending > 0u) {
             pthread_cond_wait(&pl->cv_done, &pl->mu);
         }
-        pl->tasks = NULL;
+        pl->tasks          = NULL;
+        pl->active_workers = 0;
         pthread_mutex_unlock(&pl->mu);
     } else {
         pthread_t threads[ST3_MAX_THREADS];
@@ -5798,7 +5816,7 @@ static int st3_stream_emit_pcm16(q4_tts_st3_ctx_t *ctx,
 
 /* Stateful Causal Chunked Vocoder Streaming:
  *   - Processes T_voc frames in strictly causal chunks (first=16 frames ~186 ms,
- *     steady=32 frames ~371 ms) using exact per-layer causal history buffers.
+ *     steady=64 frames ~743 ms) using exact per-layer causal history buffers.
  *   - 0-ULP bit-identical to monolithic st3_run_vocoder + st3_resample_f32!
  *   - Native 44.1 kHz zero-copy bypass when target_sr == ctx->sample_rate.
  *   - Checks atomic barge-in abort between EVERY chunk, ConvNeXt layer, and 20 ms callback! */
@@ -6108,7 +6126,7 @@ int q4_tts_supertonic3_synthesize_stream(q4_tts_st3_ctx_t *ctx,
     const size_t chunk_sz = (target_sr >= 50u) ? (size_t)(target_sr / 50u) : 1u;
 
     /* True low-TTFA streaming for BOTH single-clause AND multi-chunk utterances:
-     *   - Stateful causal chunked vocoder (16-frame first chunk -> 32-frame steady chunks)
+     *   - Stateful causal chunked vocoder (16-frame first chunk -> 64-frame steady chunks)
      *     emits audio immediately while preserving 0-ULP parity vs synthesize_pcm16!
      *   - Zero-copy native 44.1 kHz bypass or 24-tap polyphase sinc streaming resampler.
      *   - Lock-free atomic barge-in abort checked between EVERY ODE step, vocoder chunk,

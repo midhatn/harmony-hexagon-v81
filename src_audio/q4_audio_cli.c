@@ -271,7 +271,38 @@ static int cli_run_duplex_sim(q4_smart_turn_ctx_t *st_ctx,
     return 0;
 }
 
+#if defined(__ANDROID__)
+/* Standalone CLI single-threaded startup only (before any worker threads exist):
+ * populate default read-only system/vendor FastRPC library search paths if unset. */
+static void cli_configure_cdsp_env_single_threaded(void) {
+    static const char *const k_sys = "/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp";
+    const char *dir = getenv("HARMONY_AUDIO_DSP_LIB_DIR");
+    if (!dir || !dir[0]) dir = getenv("HARMONY_DSP_LIB_DIR");
+    const char *cur_c = getenv("CDSP_LIBRARY_PATH");
+    const char *cur_a = getenv("ADSP_LIBRARY_PATH");
+    char buf[1024];
+    if (dir && dir[0]) {
+        if (!cur_c || !cur_c[0]) {
+            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
+                (void)setenv("CDSP_LIBRARY_PATH", buf, 0);
+            }
+        }
+        if (!cur_a || !cur_a[0]) {
+            if (snprintf(buf, sizeof(buf), "%s;%s", dir, k_sys) < (int)sizeof(buf)) {
+                (void)setenv("ADSP_LIBRARY_PATH", buf, 0);
+            }
+        }
+    } else {
+        if (!cur_c || !cur_c[0]) (void)setenv("CDSP_LIBRARY_PATH", k_sys, 0);
+        if (!cur_a || !cur_a[0]) (void)setenv("ADSP_LIBRARY_PATH", k_sys, 0);
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
+#if defined(__ANDROID__)
+    cli_configure_cdsp_env_single_threaded();
+#endif
     const char *asr_path        = NULL;
     const char *tts_path        = NULL;
     const char *smart_turn_path = NULL;

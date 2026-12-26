@@ -1351,27 +1351,27 @@ bool q4_audio_npu_auto_acquire(void) {
     }
     if (g_aud_npu_auto_refs == 1u) {
         g_aud_npu_auto_wired = false;
-        if (q4_audio_npu_env_enabled() && !q4_audio_npu_is_available()) {
-            if (q4_hyp_host_audio_runtime_acquire &&
-                q4_hyp_host_audio_runtime_release &&
-                q4_hyp_host_audio_bridge_gemm) {
-                void *bridge_ctx = NULL;
-                if (q4_hyp_host_audio_runtime_acquire(&bridge_ctx) == 0 && bridge_ctx != NULL) {
-                    q4_audio_npu_backend_t b;
-                    memset(&b, 0, sizeof(b));
-                    b.ctx             = bridge_ctx;
-                    b.gemm            = aud_pipe_hyp_thunk_gemm;
-                    b.dwconv1d        = aud_pipe_hyp_thunk_dwconv1d;
-                    b.mhsa            = aud_pipe_hyp_thunk_mhsa;
-                    b.swiglu          = aud_pipe_hyp_thunk_swiglu;
-                    b.layernorm       = aud_pipe_hyp_thunk_layernorm;
-                    b.signal_barge_in = aud_pipe_hyp_thunk_sig_barge;
-                    b.clear_barge_in  = aud_pipe_hyp_thunk_clr_barge;
-                    if (q4_audio_npu_register_backend(&b) == Q4_AUD_OK) {
-                        g_aud_npu_auto_wired = true;
-                    } else {
-                        q4_hyp_host_audio_runtime_release();
-                    }
+    }
+    if (!g_aud_npu_auto_wired && q4_audio_npu_env_enabled() && !q4_audio_npu_is_available()) {
+        if (q4_hyp_host_audio_runtime_acquire &&
+            q4_hyp_host_audio_runtime_release &&
+            q4_hyp_host_audio_bridge_gemm) {
+            void *bridge_ctx = NULL;
+            if (q4_hyp_host_audio_runtime_acquire(&bridge_ctx) == 0 && bridge_ctx != NULL) {
+                q4_audio_npu_backend_t b;
+                memset(&b, 0, sizeof(b));
+                b.ctx             = bridge_ctx;
+                b.gemm            = aud_pipe_hyp_thunk_gemm;
+                b.dwconv1d        = aud_pipe_hyp_thunk_dwconv1d;
+                b.mhsa            = aud_pipe_hyp_thunk_mhsa;
+                b.swiglu          = aud_pipe_hyp_thunk_swiglu;
+                b.layernorm       = aud_pipe_hyp_thunk_layernorm;
+                b.signal_barge_in = aud_pipe_hyp_thunk_sig_barge;
+                b.clear_barge_in  = aud_pipe_hyp_thunk_clr_barge;
+                if (q4_audio_npu_register_backend(&b) == Q4_AUD_OK) {
+                    g_aud_npu_auto_wired = true;
+                } else {
+                    q4_hyp_host_audio_runtime_release();
                 }
             }
         }
