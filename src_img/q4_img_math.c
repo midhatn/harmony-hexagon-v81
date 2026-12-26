@@ -772,6 +772,476 @@ static void qgemm_worker(void *arg, uint32_t tid, uint32_t nt) {
     free(w_blk);
 }
 
+static inline float cv2_read_svd_u16_host(const uint8_t *p, uint16_t svd_qtype) {
+    uint16_t bits = 0u;
+    memcpy(&bits, p, sizeof(bits));
+    return (svd_qtype == (uint16_t)Q4_QT_BF16)
+         ? q4_img_bf16_to_f32(bits)
+         : q4_img_flux2k_v8_f16_to_f32(bits);
+}
+
+static inline float cv2_dot_f32_neon(const float *a, const float *b, uint32_t K) {
+    float acc = 0.0f;
+    uint32_t k = 0u;
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    for (; k + 8u <= K; k += 8u) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + k),      vld1q_f32(b + k));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + k + 4u), vld1q_f32(b + k + 4u));
+    }
+    s0 = vaddq_f32(s0, s1);
+    for (; k + 4u <= K; k += 4u) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + k), vld1q_f32(b + k));
+    }
+    acc = vaddvq_f32(s0);
+#endif
+    for (; k < K; k++) acc += a[k] * b[k];
+    return acc;
+}
+
+typedef struct cv2_svd_proj_host_job {
+    const float *X;       /* [M, K] */
+    const float *b_row;   /* [K] */
+    float       *Z;       /* [M, R] */
+    uint32_t     M;
+    uint32_t     K;
+    uint32_t     R;
+    uint32_t     r_idx;
+} cv2_svd_proj_host_job_t;
+
+static void cv2_svd_proj_host_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const cv2_svd_proj_host_job_t *j = (const cv2_svd_proj_host_job_t *)arg;
+    const uint32_t m0 = (uint32_t)(((uint64_t)j->M * tid) / nt);
+    const uint32_t m1 = (uint32_t)(((uint64_t)j->M * (tid + 1u)) / nt);
+    for (uint32_t m = m0; m < m1; m++) {
+        j->Z[(size_t)m * j->R + j->r_idx] = cv2_dot_f32_neon(j->X + (size_t)m * j->K, j->b_row, j->K);
+    }
+}
+
+static int cv2_svd_proj_b_cpu_mt(const float *X, const uint8_t *b_base, float *Z,
+                                 uint32_t M, uint32_t K, uint32_t R, uint16_t svd_qtype) {
+    float *b_f32 = (float *)calloc((size_t)K, sizeof(float));
+    if (!b_f32) return Q4_IMG_ERR_OOM;
+    for (uint32_t r = 0u; r < R; r++) {
+        const uint8_t *br = b_base + (size_t)r * K * 2u;
+        for (uint32_t k = 0u; k < K; k++) {
+            b_f32[k] = cv2_read_svd_u16_host(br + (size_t)k * 2u, svd_qtype);
+        }
+        cv2_svd_proj_host_job_t job = { X, b_f32, Z, M, K, R, r };
+        q4_img_parallel_run((M >= 16u) ? M : 1u, cv2_svd_proj_host_worker, &job);
+    }
+    free(b_f32);
+    return Q4_IMG_OK;
+}
+
+typedef struct cv2_stream_gemm_job {
+    const q4_hmx_cv2_hdr_t *h;
+    const uint8_t          *blob;
+    const float            *bias;
+    const float            *X;       /* [M, K] */
+    const float            *Z;       /* optional [M, R] */
+    float                  *Y;       /* [M, y_stride] */
+    uint32_t                M;
+    uint32_t                N;
+    uint32_t                K;
+    uint32_t                y_stride;
+    bool                    accum;
+    _Atomic int             err;
+} cv2_stream_gemm_job_t;
+
+static void cv2_stream_gemm_worker(void *arg, uint32_t tid, uint32_t nt) {
+    cv2_stream_gemm_job_t *j = (cv2_stream_gemm_job_t *)arg;
+    const uint32_t N  = j->N;
+    const uint32_t K  = j->K;
+    const uint32_t M  = j->M;
+    const uint32_t ys = j->y_stride;
+    const uint32_t R  = ((j->h->flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u) ? (uint32_t)j->h->svd_rank : 0u;
+    const bool use_fwht = ((j->h->flags & Q4_HMX_CV2_FLAG_FWHT64) != 0u);
+    const uint32_t r0 = (uint32_t)(((uint64_t)N * tid) / nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)N * (tid + 1u)) / nt);
+    if (r0 >= r1) return;
+
+    /* Per-thread tiny row-tile buffer: 4 * K * 4 B (48 KiB @ K=3072 -> < 512 KiB across 8T!). */
+    const size_t w_floats = (size_t)4u * K;
+    float *w_tile = (float *)calloc(w_floats + (use_fwht ? (size_t)K : 0u), sizeof(float));
+    if (!w_tile) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_release);
+        return;
+    }
+    float *tmp_k = use_fwht ? (w_tile + w_floats) : NULL;
+    float  a_tile[4][128] = { { 0.0f } };
+    const uint8_t *a_base = (R > 0u) ? (j->blob + j->h->svd_a_off) : NULL;
+
+    for (uint32_t n = r0; n < r1; n += 4u) {
+        const uint32_t nr = (n + 4u <= r1) ? 4u : (r1 - n);
+        for (uint32_t t = 0u; t < nr; t++) {
+            if (q4_img_flux2k_v8_dequant_cv2_row(j->h, j->blob, n + t,
+                                                 w_tile + (size_t)t * K, tmp_k) != Q4_OK) {
+                atomic_store_explicit(&j->err, Q4_IMG_ERR_FORMAT, memory_order_release);
+                free(w_tile);
+                return;
+            }
+            if (R > 0u && R <= 128u) {
+                const uint8_t *an = a_base + (size_t)(n + t) * R * 2u;
+                for (uint32_t ri = 0u; ri < R; ri++) {
+                    a_tile[t][ri] = cv2_read_svd_u16_host(an + (size_t)ri * 2u, j->h->svd_qtype);
+                }
+            }
+        }
+        const float *w0 = w_tile;
+        const float *w1 = (nr > 1u) ? (w_tile + (size_t)1u * K) : w0;
+        const float *w2 = (nr > 2u) ? (w_tile + (size_t)2u * K) : w0;
+        const float *w3 = (nr > 3u) ? (w_tile + (size_t)3u * K) : w0;
+        const float b0 = j->bias ? j->bias[n + 0u] : 0.0f;
+        const float b1 = (j->bias && nr > 1u) ? j->bias[n + 1u] : 0.0f;
+        const float b2 = (j->bias && nr > 2u) ? j->bias[n + 2u] : 0.0f;
+        const float b3 = (j->bias && nr > 3u) ? j->bias[n + 3u] : 0.0f;
+
+        for (uint32_t m = 0u; m < M; m++) {
+            const float *xm = j->X + (size_t)m * K;
+            float s0 = b0, s1 = b1, s2 = b2, s3 = b3;
+            uint32_t k = 0u;
+#if defined(__aarch64__)
+            if (nr == 4u) {
+                float32x4_t q0 = vdupq_n_f32(0.0f), q1 = q0, q2 = q0, q3 = q0;
+                for (; k + 4u <= K; k += 4u) {
+                    float32x4_t vx = vld1q_f32(xm + k);
+                    q0 = vfmaq_f32(q0, vx, vld1q_f32(w0 + k));
+                    q1 = vfmaq_f32(q1, vx, vld1q_f32(w1 + k));
+                    q2 = vfmaq_f32(q2, vx, vld1q_f32(w2 + k));
+                    q3 = vfmaq_f32(q3, vx, vld1q_f32(w3 + k));
+                }
+                s0 += vaddvq_f32(q0); s1 += vaddvq_f32(q1);
+                s2 += vaddvq_f32(q2); s3 += vaddvq_f32(q3);
+            }
+#endif
+            for (; k < K; k++) {
+                const float xk = xm[k];
+                s0 += xk * w0[k];
+                if (nr > 1u) s1 += xk * w1[k];
+                if (nr > 2u) s2 += xk * w2[k];
+                if (nr > 3u) s3 += xk * w3[k];
+            }
+            if (R > 0u && j->Z) {
+                const float *zm = j->Z + (size_t)m * R;
+                if (R <= 128u) {
+                    s0 += cv2_dot_f32_neon(zm, a_tile[0], R);
+                    if (nr > 1u) s1 += cv2_dot_f32_neon(zm, a_tile[1], R);
+                    if (nr > 2u) s2 += cv2_dot_f32_neon(zm, a_tile[2], R);
+                    if (nr > 3u) s3 += cv2_dot_f32_neon(zm, a_tile[3], R);
+                } else {
+                    for (uint32_t t = 0u; t < nr; t++) {
+                        const uint8_t *an = a_base + (size_t)(n + t) * R * 2u;
+                        float sv = 0.0f;
+                        for (uint32_t ri = 0u; ri < R; ri++) {
+                            sv += zm[ri] * cv2_read_svd_u16_host(an + (size_t)ri * 2u, j->h->svd_qtype);
+                        }
+                        if (t == 0u) s0 += sv;
+                        else if (t == 1u) s1 += sv;
+                        else if (t == 2u) s2 += sv;
+                        else s3 += sv;
+                    }
+                }
+            }
+            float *ym = j->Y + (size_t)m * ys + n;
+            if (j->accum) {
+                ym[0] += s0;
+                if (nr > 1u) ym[1] += s1;
+                if (nr > 2u) ym[2] += s2;
+                if (nr > 3u) ym[3] += s3;
+            } else {
+                ym[0] = s0;
+                if (nr > 1u) ym[1] = s1;
+                if (nr > 2u) ym[2] = s2;
+                if (nr > 3u) ym[3] = s3;
+            }
+        }
+    }
+    free(w_tile);
+}
+
+static int cv2_gemm_cpu_streaming_mt(const q4_hmx_cv2_hdr_t *chdr,
+                                     const uint8_t *blob,
+                                     const float *bias_f32,
+                                     const float *X,
+                                     float *Y,
+                                     uint32_t M,
+                                     uint32_t y_stride,
+                                     bool accum) {
+    const uint32_t N = chdr->n_rows;
+    const uint32_t K = chdr->k_cols;
+    const uint32_t R = ((chdr->flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u) ? (uint32_t)chdr->svd_rank : 0u;
+
+    /* Bound Z scratch strictly <= 256 KiB (e.g. R=32 -> m_chunk=2048 -> 1 single pass!). */
+    uint32_t m_chunk = M;
+    float   *Z_buf   = NULL;
+    if (R > 0u) {
+        const uint32_t cap_m = (256u * 1024u) / (R * (uint32_t)sizeof(float));
+        m_chunk = (cap_m > 0u && cap_m < M) ? cap_m : M;
+        Z_buf = (float *)malloc((size_t)m_chunk * R * sizeof(float));
+        if (!Z_buf) return Q4_IMG_ERR_OOM;
+    }
+
+    int rc = Q4_IMG_OK;
+    for (uint32_t m0 = 0u; m0 < M && rc == Q4_IMG_OK; m0 += m_chunk) {
+        const uint32_t mc = (m0 + m_chunk <= M) ? m_chunk : (M - m0);
+        const float   *Xm = X + (size_t)m0 * K;
+        float         *Ym = Y + (size_t)m0 * y_stride;
+        if (R > 0u) {
+            rc = cv2_svd_proj_b_cpu_mt(Xm, blob + chdr->svd_b_off, Z_buf, mc, K, R, chdr->svd_qtype);
+            if (rc != Q4_IMG_OK) break;
+        }
+        cv2_stream_gemm_job_t job;
+        job.h        = chdr;
+        job.blob     = blob;
+        job.bias     = bias_f32;
+        job.X        = Xm;
+        job.Z        = Z_buf;
+        job.Y        = Ym;
+        job.M        = mc;
+        job.N        = N;
+        job.K        = K;
+        job.y_stride = y_stride;
+        job.accum    = accum;
+        atomic_init(&job.err, Q4_IMG_OK);
+        q4_img_parallel_run((N >= 16u) ? (N >> 2) : 1u, cv2_stream_gemm_worker, &job);
+        rc = atomic_load_explicit(&job.err, memory_order_acquire);
+    }
+
+    free(Z_buf);
+    return rc;
+}
+
+typedef struct cv2_etn2_cpu_job {
+    const q4_hmx_cv2_hdr_t *h;
+    const uint8_t          *blob;
+    const float            *X;       /* [M, K] */
+    const float            *Z;       /* optional [M, R] */
+    float                  *Y_out;   /* [M, y_stride] */
+    uint32_t                M;
+    uint32_t                y_stride;
+    _Atomic int             err;
+} cv2_etn2_cpu_job_t;
+
+static void cv2_etn2_cpu_worker(void *arg, uint32_t tid, uint32_t nt) {
+    cv2_etn2_cpu_job_t *j = (cv2_etn2_cpu_job_t *)arg;
+    const uint32_t n_blk64 = j->h->n_blk64;
+    const uint32_t K       = j->h->k_cols;
+    const uint32_t M       = j->M;
+    const uint32_t ys      = j->y_stride;
+    const uint32_t R       = ((j->h->flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u) ? (uint32_t)j->h->svd_rank : 0u;
+    const bool use_fwht    = ((j->h->flags & Q4_HMX_CV2_FLAG_FWHT64) != 0u);
+    const uint32_t b0      = (uint32_t)(((uint64_t)n_blk64 * tid) / nt);
+    const uint32_t b1      = (uint32_t)(((uint64_t)n_blk64 * (tid + 1u)) / nt);
+    if (b0 >= b1) return;
+
+    /* Per-thread streaming buffer: 2 * K * 4 B (24 KiB @ K=3072 -> < 320 KiB across 8T!). */
+    float *w_buf = (float *)calloc((size_t)2u * K + (use_fwht ? (size_t)K : 0u), sizeof(float));
+    if (!w_buf) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_release);
+        return;
+    }
+    float *wg    = w_buf;
+    float *wu    = w_buf + K;
+    float *tmp_k = use_fwht ? (w_buf + (size_t)2u * K) : NULL;
+    float  ag[128] = { 0.0f }, au[128] = { 0.0f };
+    const uint8_t *a_base = (R > 0u) ? (j->blob + j->h->svd_a_off) : NULL;
+
+    for (uint32_t b = b0; b < b1; b++) {
+        for (uint32_t c = 0u; c < 32u; c++) {
+            const uint32_t row_g = b * 64u + c;
+            const uint32_t row_u = b * 64u + 32u + c;
+            const uint32_t col_o = b * 32u + c;
+            if (q4_img_flux2k_v8_dequant_cv2_row(j->h, j->blob, row_g, wg, tmp_k) != Q4_OK ||
+                q4_img_flux2k_v8_dequant_cv2_row(j->h, j->blob, row_u, wu, tmp_k) != Q4_OK) {
+                atomic_store_explicit(&j->err, Q4_IMG_ERR_FORMAT, memory_order_release);
+                free(w_buf);
+                return;
+            }
+            if (R > 0u && R <= 128u) {
+                const uint8_t *ang = a_base + (size_t)row_g * R * 2u;
+                const uint8_t *anu = a_base + (size_t)row_u * R * 2u;
+                for (uint32_t ri = 0u; ri < R; ri++) {
+                    ag[ri] = cv2_read_svd_u16_host(ang + (size_t)ri * 2u, j->h->svd_qtype);
+                    au[ri] = cv2_read_svd_u16_host(anu + (size_t)ri * 2u, j->h->svd_qtype);
+                }
+            }
+            for (uint32_t m = 0u; m < M; m++) {
+                const float *xm = j->X + (size_t)m * K;
+                float g = 0.0f, u = 0.0f;
+                uint32_t k = 0u;
+#if defined(__aarch64__)
+                float32x4_t vg0 = vdupq_n_f32(0.0f), vu0 = vg0;
+                for (; k + 4u <= K; k += 4u) {
+                    float32x4_t vx = vld1q_f32(xm + k);
+                    vg0 = vfmaq_f32(vg0, vx, vld1q_f32(wg + k));
+                    vu0 = vfmaq_f32(vu0, vx, vld1q_f32(wu + k));
+                }
+                g = vaddvq_f32(vg0);
+                u = vaddvq_f32(vu0);
+#endif
+                for (; k < K; k++) {
+                    const float xk = xm[k];
+                    g += xk * wg[k];
+                    u += xk * wu[k];
+                }
+                if (R > 0u && j->Z) {
+                    const float *zm = j->Z + (size_t)m * R;
+                    if (R <= 128u) {
+                        g += cv2_dot_f32_neon(zm, ag, R);
+                        u += cv2_dot_f32_neon(zm, au, R);
+                    } else {
+                        const uint8_t *ang = a_base + (size_t)row_g * R * 2u;
+                        const uint8_t *anu = a_base + (size_t)row_u * R * 2u;
+                        for (uint32_t ri = 0u; ri < R; ri++) {
+                            g += zm[ri] * cv2_read_svd_u16_host(ang + (size_t)ri * 2u, j->h->svd_qtype);
+                            u += zm[ri] * cv2_read_svd_u16_host(anu + (size_t)ri * 2u, j->h->svd_qtype);
+                        }
+                    }
+                }
+                j->Y_out[(size_t)m * ys + col_o] = (g / (1.0f + expf(-g))) * u;
+            }
+        }
+    }
+    free(w_buf);
+}
+
+int q4_img_cv2_etn2_swiglu_f32(q4_img_fastrpc_t *rpc,
+                               const q4_img_tensor_desc_t *td,
+                               const uint8_t *w_host,
+                               uint64_t w_dsp_va,
+                               bool w_is_va40,
+                               const float *X,
+                               float *Y_out,
+                               uint32_t M,
+                               uint32_t y_stride,
+                               uint64_t *io_pcycles) {
+    if (!td || !w_host || !X || !Y_out || M == 0u) return Q4_IMG_ERR_ARG;
+    if (td->layout_mode != (uint8_t)Q4_LAYOUT_HMX_CROTON_V2 ||
+        td->byte_size < Q4_HMX_CV2_HDR_BYTES || td->byte_size > (uint64_t)SIZE_MAX) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+    const uint32_t N = td->dims[0];
+    const uint32_t K = td->dims[1];
+    if (N == 0u || K == 0u || !q4_hmx_cv2_etn2_dims_valid(N)) return Q4_IMG_ERR_FORMAT;
+    const uint32_t N_out = N >> 1;
+    if (y_stride < N_out) y_stride = N_out;
+
+    uint32_t m_done = 0u;
+    if (rpc && w_dsp_va != 0ULL && (w_dsp_va & 127ULL) == 0ULL &&
+        td->byte_size <= (uint64_t)UINT32_MAX && (K & 127u) == 0u) {
+        q4_img_dsp_caps_t caps;
+        q4_img_fastrpc_get_caps(rpc, &caps);
+        if (caps.dsp_active) {
+            const size_t row_b = ((size_t)K + (size_t)y_stride) * sizeof(float);
+            uint32_t m_chunk = (row_b > 0u) ? (uint32_t)((32u * 1024u * 1024u) / row_b) : M;
+            if (m_chunk == 0u) m_chunk = 1u;
+            if (m_chunk > M)   m_chunk = M;
+            if (m_chunk > 64u && m_chunk < M) m_chunk &= ~63u;
+
+            for (uint32_t m0 = 0u; m0 < M; m0 += m_chunk) {
+                const uint32_t mc      = (m0 + m_chunk <= M) ? m_chunk : (M - m0);
+                const size_t   x_bytes = (size_t)mc * K * sizeof(float);
+                const size_t   y_bytes = (size_t)mc * y_stride * sizeof(float);
+                const size_t   x_al    = (x_bytes + 4095u) & ~(size_t)4095u;
+                const size_t   y_al    = (y_bytes + 4095u) & ~(size_t)4095u;
+                void    *io_h  = NULL;
+                uint64_t io_va = 0ULL;
+                bool     io_40 = false;
+                if (q4_img_fastrpc_get_scratch(rpc, Q4_IMG_RPC_SCRATCH_ACT, x_al + y_al, false,
+                                               &io_h, &io_va, &io_40) != Q4_IMG_OK ||
+                    !io_h || io_va == 0ULL || io_40) {
+                    break;
+                }
+                uint8_t *base = (uint8_t *)io_h;
+                memcpy(base, X + (size_t)m0 * K, x_bytes);
+
+                q4_img_gemm_params_t gp;
+                memset(&gp, 0, sizeof(gp));
+                gp.w.base_va64      = w_dsp_va;
+                gp.w.n_rows         = N;
+                gp.w.k_cols         = K;
+                gp.w.qtype          = td->qtype;
+                gp.w.layout_mode    = td->layout_mode;
+                gp.w.scale_exp_bias = td->scale_exp_bias;
+                gp.w.flags          = td->flags;
+                gp.w.fwht_seed      = td->fwht_seed;
+                gp.w.is_va40        = w_is_va40 ? 1u : 0u;
+                gp.w.scale_group    = (uint32_t)td->swizzle_id;
+                gp.w.reserved1      = (uint32_t)td->byte_size;
+                gp.x_va             = io_va;
+                gp.y_va             = io_va + x_al;
+                gp.m_tokens         = mc;
+                gp.y_stride         = y_stride;
+                gp.flags            = Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32;
+
+                uint64_t pc = 0ULL;
+                int drc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
+                if (drc == Q4_IMG_OK) {
+                    memcpy(Y_out + (size_t)m0 * y_stride, base + x_al, y_bytes);
+                    if (io_pcycles) *io_pcycles += pc;
+                    m_done = m0 + mc;
+                } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                    return drc;
+                } else {
+                    int32_t err_aee = 0, err_st = 0;
+                    q4_img_fastrpc_get_last_error(rpc, &err_aee, &err_st);
+                    fprintf(stderr,
+                            "[q4-img][WARN] q4_img_fastrpc_gemm(ETN2) failed: rc=%d aee=%d dsp_status=%d "
+                            "M=%u(chunk=%u) N=%u K=%u va40=%d (streaming CPU fallback)\n",
+                            drc, (int)err_aee, (int)err_st, M, mc, N, K, w_is_va40 ? 1 : 0);
+                    break;
+                }
+            }
+            if (m_done == M) return Q4_IMG_OK;
+        }
+    }
+
+    q4_hmx_cv2_hdr_t chdr;
+    if (q4_img_flux2k_v8_verify_cv2_blob(w_host, (size_t)td->byte_size, &chdr) != Q4_OK ||
+        chdr.n_rows != N || chdr.k_cols != K ||
+        (chdr.flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) == 0u) {
+        return Q4_IMG_ERR_FORMAT;
+    }
+
+    const uint32_t R = ((chdr.flags & Q4_HMX_CV2_FLAG_HAS_SVD) != 0u) ? (uint32_t)chdr.svd_rank : 0u;
+    const uint32_t rem_m = M - m_done;
+    uint32_t m_chunk = rem_m;
+    float   *Z_buf   = NULL;
+    if (R > 0u) {
+        const uint32_t cap_m = (256u * 1024u) / (R * (uint32_t)sizeof(float));
+        m_chunk = (cap_m > 0u && cap_m < rem_m) ? cap_m : rem_m;
+        Z_buf = (float *)malloc((size_t)m_chunk * R * sizeof(float));
+        if (!Z_buf) return Q4_IMG_ERR_OOM;
+    }
+
+    int rc = Q4_IMG_OK;
+    for (uint32_t m0 = m_done; m0 < M && rc == Q4_IMG_OK; m0 += m_chunk) {
+        const uint32_t mc = (m0 + m_chunk <= M) ? m_chunk : (M - m0);
+        const float   *Xm = X + (size_t)m0 * K;
+        float         *Ym = Y_out + (size_t)m0 * y_stride;
+        if (R > 0u) {
+            rc = cv2_svd_proj_b_cpu_mt(Xm, w_host + chdr.svd_b_off, Z_buf, mc, K, R, chdr.svd_qtype);
+            if (rc != Q4_IMG_OK) break;
+        }
+        cv2_etn2_cpu_job_t job;
+        job.h        = &chdr;
+        job.blob     = w_host;
+        job.X        = Xm;
+        job.Z        = Z_buf;
+        job.Y_out    = Ym;
+        job.M        = mc;
+        job.y_stride = y_stride;
+        atomic_init(&job.err, Q4_IMG_OK);
+        q4_img_parallel_run((chdr.n_blk64 >= 2u) ? chdr.n_blk64 : 1u, cv2_etn2_cpu_worker, &job);
+        rc = atomic_load_explicit(&job.err, memory_order_acquire);
+    }
+
+    free(Z_buf);
+    return rc;
+}
+
 int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                     const q4_img_tensor_desc_t *td,
                     const uint8_t *w_host,
@@ -791,31 +1261,101 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
     if (y_stride < N) y_stride = N;
 
     /* Q4_HMX_CROTON_V2 (Q4C2) self-describing pre-croutonized blob:
-     * Verify CRC32 + non-FTZ scale invariants fail-closed, dequantize (with FWHT64 &
-     * embedded SVD-r32 if flagged), and evaluate via multi-threaded NEON FP32 GEMM. */
+     * 1. Dispatch directly to Hexagon HMX via q4_img_fastrpc_gemm when DSP is active!
+     * 2. On genuine CPU-only fallback: verify CRC32 + non-FTZ invariants fail-closed
+     *    and execute multi-threaded row-tiled streaming dequant+GEMM (< 1 MiB scratch,
+     *    NEVER a 340 MiB full-matrix FP32 malloc!). */
     if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
         if (td->byte_size < Q4_HMX_CV2_HDR_BYTES || td->byte_size > (uint64_t)SIZE_MAX) {
             return Q4_IMG_ERR_FORMAT;
         }
+        uint32_t m_done = 0u;
+        if (rpc && w_dsp_va != 0ULL && (w_dsp_va & 127ULL) == 0ULL &&
+            td->byte_size <= (uint64_t)UINT32_MAX &&
+            (N & 63u) == 0u && (K & 127u) == 0u) {
+            q4_img_dsp_caps_t caps;
+            q4_img_fastrpc_get_caps(rpc, &caps);
+            if (caps.dsp_active) {
+                const size_t b_bytes = bias_f32 ? ((size_t)N * sizeof(float)) : 0u;
+                const size_t b_al    = (b_bytes + 4095u) & ~(size_t)4095u;
+                const size_t row_b   = ((size_t)K + (size_t)y_stride) * sizeof(float);
+                const size_t budget  = (32u * 1024u * 1024u > b_al + 8192u)
+                                     ? (32u * 1024u * 1024u - b_al) : (16u * 1024u * 1024u);
+                uint32_t m_chunk = (row_b > 0u) ? (uint32_t)(budget / row_b) : M;
+                if (m_chunk == 0u) m_chunk = 1u;
+                if (m_chunk > M)   m_chunk = M;
+                if (m_chunk > 64u && m_chunk < M) m_chunk &= ~63u;
+
+                for (uint32_t m0 = 0u; m0 < M; m0 += m_chunk) {
+                    const uint32_t mc      = (m0 + m_chunk <= M) ? m_chunk : (M - m0);
+                    const size_t   x_bytes = (size_t)mc * K * sizeof(float);
+                    const size_t   y_bytes = (size_t)mc * y_stride * sizeof(float);
+                    const size_t   x_al    = (x_bytes + 4095u) & ~(size_t)4095u;
+                    const size_t   y_al    = (y_bytes + 4095u) & ~(size_t)4095u;
+                    void    *io_h  = NULL;
+                    uint64_t io_va = 0ULL;
+                    bool     io_40 = false;
+                    if (q4_img_fastrpc_get_scratch(rpc, Q4_IMG_RPC_SCRATCH_ACT, x_al + y_al + b_al, false,
+                                                   &io_h, &io_va, &io_40) != Q4_IMG_OK ||
+                        !io_h || io_va == 0ULL || io_40) {
+                        break;
+                    }
+                    uint8_t *base = (uint8_t *)io_h;
+                    memcpy(base, X + (size_t)m0 * K, x_bytes);
+                    if (accum) memcpy(base + x_al, Y + (size_t)m0 * y_stride, y_bytes);
+                    if (bias_f32) memcpy(base + x_al + y_al, bias_f32, b_bytes);
+
+                    q4_img_gemm_params_t gp;
+                    memset(&gp, 0, sizeof(gp));
+                    gp.w.base_va64      = w_dsp_va;
+                    gp.w.bias_va64      = bias_f32 ? (io_va + x_al + y_al) : 0ULL;
+                    gp.w.n_rows         = N;
+                    gp.w.k_cols         = K;
+                    gp.w.qtype          = td->qtype;
+                    gp.w.layout_mode    = td->layout_mode;
+                    gp.w.scale_exp_bias = td->scale_exp_bias;
+                    gp.w.flags          = td->flags;
+                    gp.w.fwht_seed      = td->fwht_seed;
+                    gp.w.is_va40        = w_is_va40 ? 1u : 0u;
+                    gp.w.scale_group    = (uint32_t)td->swizzle_id;
+                    gp.w.reserved1      = (uint32_t)td->byte_size;
+                    gp.x_va             = io_va;
+                    gp.y_va             = io_va + x_al;
+                    gp.m_tokens         = mc;
+                    gp.y_stride         = y_stride;
+                    gp.flags            = accum ? Q4_IMG_OP_FLAG_ACCUM_Y : 0u;
+
+                    uint64_t pc = 0ULL;
+                    int drc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
+                    if (drc == Q4_IMG_OK) {
+                        memcpy(Y + (size_t)m0 * y_stride, base + x_al, y_bytes);
+                        if (io_pcycles) *io_pcycles += pc;
+                        m_done = m0 + mc;
+                    } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                        return drc;
+                    } else {
+                        int32_t err_aee = 0, err_st = 0;
+                        q4_img_fastrpc_get_last_error(rpc, &err_aee, &err_st);
+                        fprintf(stderr,
+                                "[q4-img][WARN] q4_img_linear_q(Q4C2) FastRPC failed: rc=%d aee=%d dsp_status=%d "
+                                "M=%u(chunk=%u) N=%u K=%u va40=%d (streaming CPU fallback)\n",
+                                drc, (int)err_aee, (int)err_st, M, mc, N, K, w_is_va40 ? 1 : 0);
+                        break;
+                    }
+                }
+                if (m_done == M) return Q4_IMG_OK;
+            }
+        }
+
         q4_hmx_cv2_hdr_t chdr;
         if (q4_img_flux2k_v8_verify_cv2_blob(w_host, (size_t)td->byte_size, &chdr) != Q4_OK) {
             return Q4_IMG_ERR_FORMAT;
         }
         if (chdr.n_rows != N || chdr.k_cols != K) return Q4_IMG_ERR_FORMAT;
-        if ((uint64_t)N > (uint64_t)SIZE_MAX / (uint64_t)K ||
-            (uint64_t)N * (uint64_t)K > (uint64_t)SIZE_MAX / sizeof(float)) {
-            return Q4_IMG_ERR_FORMAT;
-        }
-        const size_t w_el = (size_t)N * (size_t)K;
-        float *w_dq = (float *)malloc(w_el * sizeof(float));
-        if (!w_dq) return Q4_IMG_ERR_OOM;
-        if (q4_img_flux2k_v8_dequant_cv2(w_host, (size_t)td->byte_size, w_dq, w_el) != Q4_OK) {
-            free(w_dq);
-            return Q4_IMG_ERR_FORMAT;
-        }
-        q4_img_gemm_f32_mt(X, w_dq, bias_f32, Y, M, N, K, y_stride, accum);
-        free(w_dq);
-        return Q4_IMG_OK;
+        return cv2_gemm_cpu_streaming_mt(&chdr, w_host, bias_f32,
+                                         X + (size_t)m_done * K,
+                                         Y + (size_t)m_done * y_stride,
+                                         M - m_done, y_stride, accum);
     }
 
     /* Tiny M<=4 W4_G64 MoE experts & M<=4 BF16 projections (e.g. M=1 adaLN_w 15360x256)

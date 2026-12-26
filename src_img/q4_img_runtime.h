@@ -615,6 +615,19 @@ int  q4_img_linear_q(q4_img_fastrpc_t *rpc,
                      uint32_t y_stride,
                      bool accum,
                      uint64_t *io_pcycles);
+/* Fused ET_N/2=32 Q4C2 SwiGLU -> FP32 [M, N/2]: dispatches live Hexagon FastRPC when
+ * DSP is active (with exact error logging) and falls back to multi-threaded streaming
+ * row-tiled CPU (< 2 MiB scratch, never full-matrix FP32 malloc). */
+int  q4_img_cv2_etn2_swiglu_f32(q4_img_fastrpc_t *rpc,
+                                const q4_img_tensor_desc_t *td,
+                                const uint8_t *w_host,
+                                uint64_t w_dsp_va,
+                                bool w_is_va40,
+                                const float *X,
+                                float *Y_out,
+                                uint32_t M,
+                                uint32_t y_stride,
+                                uint64_t *io_pcycles);
 void q4_img_rmsnorm_rows(const float *x,
                          const float *gamma,
                          float *y,
@@ -777,6 +790,9 @@ const char       *q4_img_dsp_arch_backend_name(uint32_t arch_rev);
 q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t *out_caps);
 void              q4_img_fastrpc_close(q4_img_fastrpc_t *rpc);
 void              q4_img_fastrpc_get_caps(const q4_img_fastrpc_t *rpc, q4_img_dsp_caps_t *out_caps);
+void              q4_img_fastrpc_get_last_error(const q4_img_fastrpc_t *rpc,
+                                                int32_t *out_aee,
+                                                int32_t *out_dsp_status);
 int               q4_img_fastrpc_alloc_buf(q4_img_fastrpc_t *rpc,
                                            size_t bytes,
                                            bool prefer_va40,

@@ -394,7 +394,9 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" ]]; 
     "${CC}" "${ARCH_FLAGS[@]}" -O2 -std=gnu11 -DQ4_IMG_SIM_BUILD \
         "-I${SCRIPT_DIR}" "-I${DSP_DIR}" "-I${ROOT_DIR}/include" \
         "${SCRIPT_DIR}/tests_sim/test_img_kernels.c" \
+        "${DSP_DIR}/q4_iq_tables.c" \
         "${SCRIPT_DIR}/img_gemm.c" \
+        "${SCRIPT_DIR}/img_hmx_crouton_v2.c" \
         "${SCRIPT_DIR}/img_attn.c" \
         "${SCRIPT_DIR}/img_s3_block.c" \
         "${SCRIPT_DIR}/img_ocr_reader.c" \
