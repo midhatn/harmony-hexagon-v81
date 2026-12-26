@@ -44,6 +44,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -434,6 +435,24 @@ def _write_q4im_v8_container(
     }
 
 
+def _dit_block_group(role_id: int, block_id: int) -> int:
+    """Canonical block group order matching q4_img_dit_flux2.c contiguous block spans:
+    0 = globals (block_id < 0), 1 = double blocks (roles 20..35), 2 = single blocks (roles 40..49)."""
+    if block_id < 0:
+        return 0
+    if 20 <= role_id <= 35:
+        return 1
+    if 40 <= role_id <= 49:
+        return 2
+    return 3
+
+
+def _fuse_qkv_triple(tq: torch.Tensor, tk: torch.Tensor, tv: torch.Tensor) -> torch.Tensor:
+    if tq.dtype == tk.dtype == tv.dtype:
+        return torch.cat([tq, tk, tv], dim=0)
+    return torch.cat([tq.float(), tk.float(), tv.float()], dim=0)
+
+
 def pack_flux2_klein_v8_dit(
     src_dir: Path,
     out_path: Path,
@@ -443,6 +462,10 @@ def pack_flux2_klein_v8_dit(
     etn2_swiglu: bool = False,
 ) -> Dict[str, Any]:
     """Pack FLUX.2-klein-4B DiT using Q4_HMX_CROTON_V2 (W4_G64+SVD-r32 / S8_CHAINED).
+    Fuses Diffusers split double-block Q/K/V weights (`to_q/to_k/to_v` -> `DBL_IMG_QKV`,
+    `add_q_proj/add_k_proj/add_v_proj` -> `DBL_TXT_QKV`) and sorts tensors into canonical
+    block-contiguous `(block_group, block_id, role_id, name)` order required by
+    `q4_img_dit_flux2.c` `span_bytes`.
     When `etn2_swiglu=True`, double-block `W_gate|W_up` MLP projections are offline
     column-interleaved with `ET_N/2 = 32` (+0 B bloat) and flagged with `Q4_IMG_FLAG_ETN2_SWIGLU`."""
     if profile not in FLUX2K_V8_PROFILES:
@@ -461,14 +484,68 @@ def pack_flux2_klein_v8_dit(
     in_ch = int(cfg.get("in_channels", arch.in_channels))
     txt_dim = int(cfg.get("joint_attention_dim", arch.txt_dim))
 
+    # Pass 1: Fuse split Diffusers Q/K/V triples into canonical DBL_IMG_QKV / DBL_TXT_QKV
+    # (matching pack_image_q4img.py:2724-2764).
+    all_keys = sorted(tensors.keys())
+    key_set = set(all_keys)
+    consumed: set[str] = set()
+    logical_items: List[Tuple[str, int, int, torch.Tensor]] = []
+    fused_qkv_count = 0
+
+    for k in all_keys:
+        m = re.match(
+            r"^((?:model\.diffusion_model\.|transformer\.)?(?:transformer_blocks|mode_blocks|content_mode_blocks)\.(\d+)\.attn\.)to_q\.weight$",
+            k,
+        )
+        if m:
+            pfx, bid = m.group(1), int(m.group(2))
+            kq, kk, kv = f"{pfx}to_q.weight", f"{pfx}to_k.weight", f"{pfx}to_v.weight"
+            if kk in key_set and kv in key_set:
+                tq, tk, tv = tensors[kq], tensors[kk], tensors[kv]
+                if tq.ndim == 2 and tk.ndim == 2 and tv.ndim == 2 and tq.shape[1] == tk.shape[1] == tv.shape[1]:
+                    logical_items.append((
+                        f"double_blocks.{bid}.img_attn.qkv.weight",
+                        pk.Q4_IMG_ROLE_DBL_IMG_QKV,
+                        bid,
+                        _fuse_qkv_triple(tq, tk, tv),
+                    ))
+                    consumed.update((kq, kk, kv))
+                    fused_qkv_count += 1
+        m2 = re.match(
+            r"^((?:model\.diffusion_model\.|transformer\.)?transformer_blocks\.(\d+)\.attn\.)add_q_proj\.weight$",
+            k,
+        )
+        if m2:
+            pfx, bid = m2.group(1), int(m2.group(2))
+            kq, kk, kv = f"{pfx}add_q_proj.weight", f"{pfx}add_k_proj.weight", f"{pfx}add_v_proj.weight"
+            if kk in key_set and kv in key_set:
+                tq, tk, tv = tensors[kq], tensors[kk], tensors[kv]
+                if tq.ndim == 2 and tk.ndim == 2 and tv.ndim == 2 and tq.shape[1] == tk.shape[1] == tv.shape[1]:
+                    logical_items.append((
+                        f"double_blocks.{bid}.txt_attn.qkv.weight",
+                        pk.Q4_IMG_ROLE_DBL_TXT_QKV,
+                        bid,
+                        _fuse_qkv_triple(tq, tk, tv),
+                    ))
+                    consumed.update((kq, kk, kv))
+                    fused_qkv_count += 1
+
+    # Pass 2: Map all remaining non-consumed tensors
+    for k in all_keys:
+        if k in consumed:
+            continue
+        role_id, block_id = pk._map_flux2_role(k)
+        logical_items.append((k, role_id, block_id, tensors[k]))
+
+    # Pass 3: Canonical (block_group, block_id, role_id, name) block-contiguous sort
+    logical_items.sort(key=lambda item: (_dit_block_group(item[1], item[2]), item[2], item[1], item[0]))
+
     entries = []
     cos_list: List[float] = []
     cv2_count = 0
     etn2_count = 0
 
-    for key in sorted(tensors.keys()):
-        t = tensors[key]
-        role_id, block_id = pk._map_flux2_role(key)
+    for _name, role_id, block_id, t in logical_items:
         is_global = (block_id == -1)
         is_2d_quant = (
             (not is_global) and t.ndim == 2 and
@@ -551,6 +628,7 @@ def pack_flux2_klein_v8_dit(
     )
     rec["cv2_tensors"] = cv2_count
     rec["etn2_tensors"] = etn2_count
+    rec["fused_qkv_count"] = fused_qkv_count
     rec["min_cos"] = round(min(cos_list), 6) if cos_list else 1.0
     rec["mean_cos"] = round(sum(cos_list) / len(cos_list), 6) if cos_list else 1.0
     return rec
@@ -702,15 +780,27 @@ def pack_qwen3_27l_v8_te(
 
 
 def pack_vae_v8(src_dir: Path, out_path: Path, *, arch_name: str = "vae_flux2") -> Dict[str, Any]:
-    """Pack AutoencoderKLFlux2 / WanVAE in lossless BF16 + FP32 BN stats."""
+    """Pack AutoencoderKLFlux2 / WanVAE in lossless BF16 + FP32 BN stats.
+    Drops integer `num_batches_tracked` counters and sorts tensors by
+    `(0 if block_id < 0 else 1, block_id, role_id, key)` matching
+    `pack_image_q4img.py:2861,2936` & `q4_img_vae.c:flux2_find_blk_range()`."""
     arch = pk.ARCH_SPECS[arch_name]
     tensors, cfg, src_sha = _load_safetensors_dir(src_dir)
     bn_mean: Optional[np.ndarray] = None
     bn_var: Optional[np.ndarray] = None
-    entries = []
+    dropped_keys: List[str] = []
+    staged: List[Tuple[str, int, int, torch.Tensor]] = []
     for key in sorted(tensors.keys()):
-        t = tensors[key]
+        if key.endswith("num_batches_tracked"):
+            dropped_keys.append(key)
+            continue
         role_id, block_id = pk._map_vae_role(key)
+        staged.append((key, role_id, block_id, tensors[key]))
+
+    staged.sort(key=lambda item: (0 if item[2] < 0 else 1, item[2], item[1], item[0]))
+
+    entries = []
+    for _key, role_id, block_id, t in staged:
         if role_id == pk.Q4_IMG_ROLE_VAE_BN_MEAN:
             bn_mean = t.float().cpu().numpy()
             blob = pk.tensor_to_f32_bytes(t)
@@ -729,7 +819,7 @@ def pack_vae_v8(src_dir: Path, out_path: Path, *, arch_name: str = "vae_flux2") 
             pk.Q4_IMG_TFLAG_BF16_PINNED if qt == pk.Q4_QT_BF16 else pk.Q4_IMG_TFLAG_FP32_ACCUM_REQ,
             dims, 0, 0, (0, 0, 0, 0), blob,
         ))
-    return _write_q4im_v8_container(
+    rec = _write_q4im_v8_container(
         out_path,
         arch=arch,
         profile_tag=f"{arch.profile_prefix}-v8-bf16",
@@ -748,6 +838,8 @@ def pack_vae_v8(src_dir: Path, out_path: Path, *, arch_name: str = "vae_flux2") 
         vae_bn_mean=bn_mean,
         vae_bn_var=bn_var,
     )
+    rec["dropped_keys"] = dropped_keys
+    return rec
 
 
 def verify_q4im_v8_container(path: Path) -> Dict[str, Any]:

@@ -7,7 +7,7 @@
  *   - Chat template:
  *       <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
  *     Right-padded to max_length=512 with pad_token_id=151643 (<|endoftext|>).
- *   - 0-RAM O_DIRECT row lookup into embed_tokens [151936, 2560] (BF16).
+ *   - 0-RAM O_DIRECT row lookup into embed_tokens [151936, 2560] (BF16 or Q8_G64).
  *   - 27 layers (0..26, H=2560, MLP=9728, 32Q/8KV, head_dim=128, Q/K RMSNorm
  *     eps=1e-6 direct w, 1D NeoX RoPE theta=1e6, 0 biases) streamed via 2-slab
  *     async O_DIRECT dma40 ping-pong (~99.3 MiB/layer).
@@ -47,6 +47,17 @@
 #define QWEN3_TE_MAX_LAYERS 36u
 #define QWEN3_TE_NORM_EPS  1e-6f
 #define QWEN3_TE_ROPE_THETA 1000000.0f
+#define QWEN3_TE_Q8_GROUPS    (QWEN3_TE_DIM / 64u)
+#define QWEN3_TE_Q8_ROW_BYTES (QWEN3_TE_DIM + QWEN3_TE_Q8_GROUPS * (uint32_t)sizeof(uint16_t))
+
+typedef struct qwen3_q8_embed_row {
+    int8_t  q[QWEN3_TE_DIM];
+    uint8_t s_le[QWEN3_TE_Q8_GROUPS * 2u];
+} qwen3_q8_embed_row_t;
+
+Q4_IMG_STATIC_ASSERT((QWEN3_TE_DIM % 64u) == 0u, "QWEN3_TE_DIM must be multiple of 64");
+Q4_IMG_STATIC_ASSERT(sizeof(qwen3_q8_embed_row_t) == QWEN3_TE_Q8_ROW_BYTES,
+                     "Q8_G64 embed_tokens row must be 2640 B packed");
 
 /* =========================================================================
  * 1. Exact Qwen3 Chat Template Formatter & Right-Padded BPE Tokenizer
@@ -168,6 +179,33 @@ static bool qwen3_is_bf16_1d(const q4_img_tensor_desc_t *td, uint32_t len) {
             td->byte_size == (uint64_t)len * sizeof(uint16_t));
 }
 
+static bool qwen3_embed_td_valid(const q4_img_file_t *f, const q4_img_tensor_desc_t *td) {
+    if (!f || !td || td->dims[0] == 0u || td->dims[1] != QWEN3_TE_DIM ||
+        td->dims[2] != 0u || td->dims[3] != 0u) {
+        return false;
+    }
+    uint64_t expected_bytes = 0ULL;
+    if (td->qtype == (uint16_t)Q4_QT_BF16) {
+        expected_bytes = (uint64_t)td->dims[0] * (uint64_t)QWEN3_TE_DIM * (uint64_t)sizeof(uint16_t);
+    } else if (td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64) {
+        if (td->layout_mode != (uint8_t)Q4_LAYOUT_ROW_MAJOR ||
+            td->swizzle_id != (uint8_t)Q4_SWZ_NONE ||
+            td->scale_exp_bias < -15 || td->scale_exp_bias > 15) {
+            return false;
+        }
+        expected_bytes = (uint64_t)td->dims[0] * (uint64_t)QWEN3_TE_Q8_ROW_BYTES;
+    } else {
+        return false;
+    }
+    if (td->byte_size != expected_bytes) return false;
+    if (f->file_size > 0ULL) {
+        if (td->file_offset > f->file_size || td->byte_size > f->file_size - td->file_offset) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int build_qwen3_te_plan(const q4_img_file_t *f, qwen3_te_plan_t *p) {
     if (!f || !p) return Q4_IMG_ERR_ARG;
     memset(p, 0, sizeof(*p));
@@ -196,7 +234,7 @@ static int build_qwen3_te_plan(const q4_img_file_t *f, qwen3_te_plan_t *p) {
     for (uint32_t i = 0u; i < f->tensor_count; i++) {
         const q4_img_tensor_desc_t *td = &f->tensors[i];
         if (td->block_id == -1 && td->role_id == (uint32_t)Q4_IMG_ROLE_TE_EMBED_TOKENS) {
-            if (td->qtype != (uint16_t)Q4_QT_BF16 || td->dims[1] != QWEN3_TE_DIM || td->dims[0] == 0u) {
+            if (!qwen3_embed_td_valid(f, td)) {
                 return Q4_IMG_ERR_FORMAT;
             }
             p->embed_idx  = i;
@@ -494,12 +532,20 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
         return Q4_IMG_ERR_OOM;
     }
 
-    /* 1. 0-RAM O_DIRECT / pread row lookup into embed_tokens [151936, 2560] (BF16)
+    /* 1. 0-RAM O_DIRECT / pread row lookup into embed_tokens [vocab, 2560] (BF16 or Q8_G64)
      *    Cache last decoded token row (kills ~492 duplicate PAD_TOKEN_ID pread syscalls, #1218!) */
     {
         const uint64_t t0 = q4_img_now_ns();
-        const uint64_t emb_off = te_file->tensors[plan.embed_idx].file_offset;
-        uint16_t row_bf16[QWEN3_TE_DIM];
+        const q4_img_tensor_desc_t *emb_td = &te_file->tensors[plan.embed_idx];
+        const uint64_t emb_off = emb_td->file_offset;
+        const bool emb_is_q8 = (emb_td->qtype == (uint16_t)Q4_QT_HVX_Q8_G64);
+        const float emb_inv_sh = (emb_td->scale_exp_bias == 0)
+                               ? 1.0f
+                               : ldexpf(1.0f, -(int)emb_td->scale_exp_bias);
+        union {
+            uint16_t             bf16[QWEN3_TE_DIM];
+            qwen3_q8_embed_row_t q8;
+        } row_raw;
         float    cached_f32[QWEN3_TE_DIM];
         uint32_t cached_tid = UINT32_MAX;
         for (uint32_t t = 0u; t < n_tok; t++) {
@@ -511,14 +557,33 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                 memcpy(dst, cached_f32, sizeof(cached_f32));
                 continue;
             }
-            rc = q4_img_file_read_exact(te_file,
-                                        emb_off + (uint64_t)tid * QWEN3_TE_DIM * sizeof(uint16_t),
-                                        row_bf16, QWEN3_TE_DIM * sizeof(uint16_t));
-            if (rc != Q4_IMG_OK) { free(X); free(embeds); return rc; }
-            for (uint32_t k = 0u; k < QWEN3_TE_DIM; k++) {
-                float v = q4_img_bf16_to_f32(row_bf16[k]);
-                cached_f32[k] = v;
-                dst[k]        = v;
+            if (emb_is_q8) {
+                rc = q4_img_file_read_exact(te_file,
+                                            emb_off + (uint64_t)tid * (uint64_t)QWEN3_TE_Q8_ROW_BYTES,
+                                            &row_raw.q8, sizeof(row_raw.q8));
+                if (rc != Q4_IMG_OK) { free(X); free(embeds); return rc; }
+                for (uint32_t g = 0u; g < QWEN3_TE_Q8_GROUPS; g++) {
+                    const uint16_t s_u16 = (uint16_t)((uint16_t)row_raw.q8.s_le[g * 2u] |
+                                                      ((uint16_t)row_raw.q8.s_le[g * 2u + 1u] << 8));
+                    const float scale = q4_img_fp16_to_f32(s_u16) * emb_inv_sh;
+                    if (!isfinite(scale)) { free(X); free(embeds); return Q4_IMG_ERR_FORMAT; }
+                    const uint32_t base = g * 64u;
+                    for (uint32_t j = 0u; j < 64u; j++) {
+                        const float v = (float)row_raw.q8.q[base + j] * scale;
+                        cached_f32[base + j] = v;
+                        dst[base + j]        = v;
+                    }
+                }
+            } else {
+                rc = q4_img_file_read_exact(te_file,
+                                            emb_off + (uint64_t)tid * (uint64_t)QWEN3_TE_DIM * sizeof(uint16_t),
+                                            row_raw.bf16, sizeof(row_raw.bf16));
+                if (rc != Q4_IMG_OK) { free(X); free(embeds); return rc; }
+                for (uint32_t k = 0u; k < QWEN3_TE_DIM; k++) {
+                    float v = q4_img_bf16_to_f32(row_raw.bf16[k]);
+                    cached_f32[k] = v;
+                    dst[k]        = v;
+                }
             }
             cached_tid = tid;
         }

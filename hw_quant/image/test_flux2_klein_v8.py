@@ -231,12 +231,35 @@ class TestCroutonV2ABIAndMath(unittest.TestCase):
 
             b_rep = cv2.repack_crouton_v2_to_etn2(b_std)
             self.assertEqual(len(b_rep), len(b_std), f"{name}: lossless repack must have +0 B bloat")
+            h_std = cv2.verify_crouton_v2_blob(b_std)
             h_rep = cv2.verify_crouton_v2_blob(b_rep)
             self.assertTrue((h_rep["flags"] & cv2.Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0)
-            # 0-ULP exact match between dequant(std) and dequant(repacked, deinterleave=True)!
+            has_svd = (h_rep["flags"] & cv2.Q4_HMX_CV2_FLAG_HAS_SVD) != 0 and h_rep["svd_rank"] > 0
+            if has_svd:
+                r = int(h_rep["svd_rank"])
+                a_std = np.frombuffer(b_std, dtype=np.uint16, offset=h_std["svd_a_off"], count=2 * n_out * r).reshape(2 * n_out, r)
+                a_rep = np.frombuffer(b_rep, dtype=np.uint16, offset=h_rep["svd_a_off"], count=2 * n_out * r).reshape(2 * n_out, r)
+                b_std_svd = np.frombuffer(b_std, dtype=np.uint16, offset=h_std["svd_b_off"], count=r * k).reshape(r, k)
+                b_rep_svd = np.frombuffer(b_rep, dtype=np.uint16, offset=h_rep["svd_b_off"], count=r * k).reshape(r, k)
+                self.assertTrue(
+                    np.array_equal(cv2.deinterleave_etn2_rows(a_rep), a_std),
+                    f"{name}: deinterleaved SVD A must be bit-exact!",
+                )
+                self.assertTrue(
+                    np.array_equal(b_rep_svd, b_std_svd),
+                    f"{name}: SVD B must be bit-exact!",
+                )
+            # Reconstructed matrix parity: bit-exact for non-SVD; atol=1e-6 for SVD SGEMM so
+            # Xeon AVX-512 OpenBLAS row-panel FMA rounding (~2.98e-7) never flakes (SVD A/B bit-exact above).
             dq_std = cv2.dequant_crouton_v2_blob(b_std)
             dq_rep = cv2.dequant_crouton_v2_blob(b_rep, deinterleave=True)
-            np.testing.assert_array_equal(dq_rep, dq_std, err_msg=f"{name}: lossless repack must be 0-ULP exact!")
+            if has_svd:
+                np.testing.assert_allclose(
+                    dq_rep, dq_std, atol=1e-6, rtol=0,
+                    err_msg=f"{name}: lossless repack SVD reconstruction diverged!",
+                )
+            else:
+                np.testing.assert_array_equal(dq_rep, dq_std, err_msg=f"{name}: lossless repack must be 0-ULP exact!")
             # Idempotent re-repack
             self.assertEqual(cv2.repack_crouton_v2_to_etn2(b_rep), b_rep)
 
@@ -443,6 +466,213 @@ class TestFlux2KleinV8Packer(unittest.TestCase):
             self.assertEqual(r_te["repacked_etn2_tensors"], 2)
             self.assertEqual(rep_dit.stat().st_size, dit_path.stat().st_size)
             self.assertLessEqual(rep_te.stat().st_size, te_path.stat().st_size)
+
+    def test_dit_diffusers_qkv_fusion_and_canonical_block_sort(self) -> None:
+        """Verify Diffusers split Q/K/V fusion (roles 20/30) and canonical block-contiguous sort."""
+        import torch
+        from safetensors.torch import save_file
+
+        rng = np.random.default_rng(20261226)
+
+        def _bf16(shape: tuple[int, ...], std: float = 0.04) -> torch.Tensor:
+            return torch.from_numpy(rng.normal(0.0, std, size=shape).astype(np.float32)).to(torch.bfloat16)
+
+        with tempfile.TemporaryDirectory(prefix="harmony_v8_diffusers_dit_") as td:
+            root = Path(td)
+            dit_dir = root / "dit"
+            dit_dir.mkdir(parents=True, exist_ok=True)
+            h, mlp, hd, in_ch, txt_d = 256, 512, 64, 128, 256
+            n_dbl, n_sgl = 2, 3
+            dit_t: dict[str, torch.Tensor] = {
+                "x_embedder.weight": _bf16((h, in_ch)),
+                "context_embedder.weight": _bf16((h, txt_d)),
+                "time_guidance_embed.timestep_embedder.linear_1.weight": _bf16((h, 64)),
+                "time_guidance_embed.timestep_embedder.linear_2.weight": _bf16((h, h)),
+                "double_stream_modulation_img.linear.weight": _bf16((6 * h, h)),
+                "double_stream_modulation_txt.linear.weight": _bf16((6 * h, h)),
+                "single_stream_modulation.linear.weight": _bf16((3 * h, h)),
+                "norm_out.linear.weight": _bf16((2 * h, h)),
+                "proj_out.weight": _bf16((in_ch, h)),
+            }
+            for b in range(n_dbl):
+                # Upstream Diffusers split Q/K/V naming (6 separate [H, H] weights per double block)
+                dit_t[f"transformer_blocks.{b}.attn.to_q.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.to_k.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.to_v.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.to_out.0.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.ff.linear_in.weight"] = _bf16((2 * mlp, h))
+                dit_t[f"transformer_blocks.{b}.ff.linear_out.weight"] = _bf16((h, mlp))
+                dit_t[f"transformer_blocks.{b}.attn.norm_q.weight"] = _bf16((hd,))
+                dit_t[f"transformer_blocks.{b}.attn.norm_k.weight"] = _bf16((hd,))
+                dit_t[f"transformer_blocks.{b}.attn.add_q_proj.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.add_k_proj.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.add_v_proj.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.attn.to_add_out.weight"] = _bf16((h, h))
+                dit_t[f"transformer_blocks.{b}.ff_context.linear_in.weight"] = _bf16((2 * mlp, h))
+                dit_t[f"transformer_blocks.{b}.ff_context.linear_out.weight"] = _bf16((h, mlp))
+                dit_t[f"transformer_blocks.{b}.attn.norm_added_q.weight"] = _bf16((hd,))
+                dit_t[f"transformer_blocks.{b}.attn.norm_added_k.weight"] = _bf16((hd,))
+            for s in range(n_sgl):
+                dit_t[f"single_transformer_blocks.{s}.attn.to_qkv_mlp_proj.weight"] = _bf16((3 * h + 2 * mlp, h))
+                dit_t[f"single_transformer_blocks.{s}.attn.to_out.weight"] = _bf16((h, h + mlp))
+                dit_t[f"single_transformer_blocks.{s}.attn.norm_q.weight"] = _bf16((hd,))
+                dit_t[f"single_transformer_blocks.{s}.attn.norm_k.weight"] = _bf16((hd,))
+
+            save_file(dit_t, str(dit_dir / "model.safetensors"))
+            (dit_dir / "config.json").write_text(json.dumps({
+                "hidden_size": h, "mlp_dim": mlp, "num_layers": n_dbl, "num_single_layers": n_sgl,
+                "num_attention_heads": h // hd, "attention_head_dim": hd,
+                "in_channels": in_ch, "joint_attention_dim": txt_d,
+            }), encoding="utf-8")
+
+            out_path = root / "dit_diffusers.q4img"
+            rec = f2v8.pack_flux2_klein_v8_dit(
+                dit_dir, out_path, profile="v8_universal_8gb", svd_rank_override=32
+            )
+            self.assertEqual(rec["fused_qkv_count"], 2 * n_dbl)
+            v = f2v8.verify_q4im_v8_container(out_path)
+            self.assertEqual(v["tensor_count"], 9 + n_dbl * 12 + n_sgl * 4)
+
+            raw = out_path.read_bytes()
+            hdr = f2v8.pk.unpack_img_header(raw[:f2v8.pk.Q4_IMG_HEADER_BYTES])
+            descs = [
+                f2v8.pk.unpack_img_tensor_desc(
+                    raw[hdr["tensor_table_off"] + i * f2v8.pk.Q4_IMG_DESC_BYTES:
+                        hdr["tensor_table_off"] + (i + 1) * f2v8.pk.Q4_IMG_DESC_BYTES]
+                )
+                for i in range(hdr["tensor_count"])
+            ]
+
+            # Zero UNKNOWN roles; every fused QKV has shape (3*h, h) and matches [Q; K; V] concatenation
+            for td in descs:
+                self.assertNotEqual(td["role_id"], f2v8.pk.Q4_IMG_ROLE_UNKNOWN)
+
+            img_qkv_0 = next(
+                td for td in descs
+                if td["role_id"] == f2v8.pk.Q4_IMG_ROLE_DBL_IMG_QKV and td["block_id"] == 0
+            )
+            txt_qkv_1 = next(
+                td for td in descs
+                if td["role_id"] == f2v8.pk.Q4_IMG_ROLE_DBL_TXT_QKV and td["block_id"] == 1
+            )
+            self.assertEqual(img_qkv_0["dims"], (3 * h, h, 0, 0))
+            self.assertEqual(txt_qkv_1["dims"], (3 * h, h, 0, 0))
+
+            dq_img0 = cv2.dequant_crouton_v2_blob(raw[img_qkv_0["file_offset"]:img_qkv_0["file_offset"] + img_qkv_0["byte_size"]])
+            ref_img0 = np.concatenate([
+                dit_t["transformer_blocks.0.attn.to_q.weight"].float().numpy(),
+                dit_t["transformer_blocks.0.attn.to_k.weight"].float().numpy(),
+                dit_t["transformer_blocks.0.attn.to_v.weight"].float().numpy(),
+            ], axis=0)
+            cos_img0, _ = cv2._compute_metrics_np(ref_img0, dq_img0)
+            self.assertGreater(cos_img0, 0.99)
+
+            # Verify strict canonical (block_group, block_id, role_id) sort & block-contiguous spans
+            sort_keys = [
+                (f2v8._dit_block_group(td["role_id"], td["block_id"]), td["block_id"], td["role_id"])
+                for td in descs
+            ]
+            self.assertEqual(sort_keys, sorted(sort_keys))
+
+            # Every double block (0..n_dbl-1) and single block (0..n_sgl-1) must be strictly contiguous
+            # with zero foreign tensors inside [min_off, max_end)
+            for grp, n_blks in ((1, n_dbl), (2, n_sgl)):
+                for b in range(n_blks):
+                    idxs = [
+                        i for i, td in enumerate(descs)
+                        if f2v8._dit_block_group(td["role_id"], td["block_id"]) == grp and td["block_id"] == b
+                    ]
+                    self.assertEqual(idxs, list(range(idxs[0], idxs[-1] + 1)))
+                    min_off = min(descs[i]["file_offset"] for i in idxs)
+                    max_end = max(descs[i]["file_offset"] + descs[i]["byte_size"] for i in idxs)
+                    for j, td in enumerate(descs):
+                        if j not in idxs:
+                            self.assertTrue(
+                                td["file_offset"] + td["byte_size"] <= min_off or td["file_offset"] >= max_end,
+                                f"Foreign tensor {j} intrudes into group={grp} block={b} span!",
+                            )
+
+    def test_vae_v8_drops_num_batches_tracked_and_block_sorts(self) -> None:
+        """Verify pack_vae_v8 drops int64 bn.num_batches_tracked and sorts by (blk<0, bid, role, key)."""
+        import torch
+        from safetensors.torch import save_file
+
+        rng = np.random.default_rng(20261227)
+
+        def _bf16(shape: tuple[int, ...]) -> torch.Tensor:
+            return torch.from_numpy(rng.normal(0.0, 0.05, size=shape).astype(np.float32)).to(torch.bfloat16)
+
+        with tempfile.TemporaryDirectory(prefix="harmony_v8_vae_sort_") as td:
+            root = Path(td)
+            vae_dir = root / "vae"
+            vae_dir.mkdir(parents=True, exist_ok=True)
+            vae_t = {
+                "bn.num_batches_tracked": torch.tensor(1234, dtype=torch.int64),
+                "bn.running_mean": torch.zeros(128, dtype=torch.float32),
+                "bn.running_var": torch.ones(128, dtype=torch.float32),
+                "decoder.conv_in.bias": _bf16((64,)),
+                "decoder.conv_in.weight": _bf16((64, 32, 3, 3)),
+                "decoder.conv_norm_out.bias": _bf16((32,)),
+                "decoder.conv_norm_out.weight": _bf16((32,)),
+                "decoder.conv_out.bias": _bf16((3,)),
+                "decoder.conv_out.weight": _bf16((3, 32, 3, 3)),
+                "post_quant_conv.bias": _bf16((32,)),
+                "post_quant_conv.weight": _bf16((32, 32, 1, 1)),
+                "decoder.mid_block.attentions.0.group_norm.bias": _bf16((64,)),
+                "decoder.mid_block.resnets.0.conv1.weight": _bf16((64, 64, 3, 3)),
+                "decoder.mid_block.resnets.1.conv1.weight": _bf16((64, 64, 3, 3)),
+                "decoder.up_blocks.0.resnets.0.conv1.weight": _bf16((64, 64, 3, 3)),
+                "decoder.up_blocks.1.resnets.0.conv1.weight": _bf16((64, 64, 3, 3)),
+                "decoder.up_blocks.2.resnets.0.conv1.weight": _bf16((32, 64, 3, 3)),
+                "decoder.up_blocks.3.resnets.0.conv1.weight": _bf16((32, 32, 3, 3)),
+                "encoder.conv_in.weight": _bf16((32, 3, 3, 3)),
+                "encoder.down_blocks.0.resnets.0.conv1.weight": _bf16((32, 32, 3, 3)),
+                "encoder.down_blocks.2.resnets.0.conv1.weight": _bf16((64, 64, 3, 3)),
+            }
+            save_file(vae_t, str(vae_dir / "model.safetensors"))
+            (vae_dir / "config.json").write_text(json.dumps({"latent_channels": 32}), encoding="utf-8")
+
+            out_path = root / "vae_v8.q4img"
+            rec = f2v8.pack_vae_v8(vae_dir, out_path, arch_name="vae_flux2")
+            self.assertEqual(rec["dropped_keys"], ["bn.num_batches_tracked"])
+            v = f2v8.verify_q4im_v8_container(out_path)
+            self.assertEqual(v["tensor_count"], len(vae_t) - 1)
+
+            raw = out_path.read_bytes()
+            hdr = f2v8.pk.unpack_img_header(raw[:f2v8.pk.Q4_IMG_HEADER_BYTES])
+            self.assertTrue((hdr["flags"] & f2v8.pk.Q4_IMG_FLAG_HAS_VAE_BN) != 0)
+            self.assertEqual(hdr["vae_bn_channels"], 128)
+            descs = [
+                f2v8.pk.unpack_img_tensor_desc(
+                    raw[hdr["tensor_table_off"] + i * f2v8.pk.Q4_IMG_DESC_BYTES:
+                        hdr["tensor_table_off"] + (i + 1) * f2v8.pk.Q4_IMG_DESC_BYTES]
+                )
+                for i in range(hdr["tensor_count"])
+            ]
+
+            # Zero scalar (0,0,0,0) descriptors left over from int64 num_batches_tracked
+            for td in descs:
+                self.assertNotEqual(td["dims"], (0, 0, 0, 0))
+
+            # Canonical sort order (0 if block_id < 0 else 1, block_id, role_id)
+            sort_keys = [(0 if td["block_id"] < 0 else 1, td["block_id"], td["role_id"]) for td in descs]
+            self.assertEqual(sort_keys, sorted(sort_keys))
+
+            # First block_id=-1 generic tensor must be decoder.conv_in.bias (dim 64), followed by conv_in.weight
+            self.assertEqual(descs[0]["block_id"], -1)
+            self.assertEqual(descs[0]["role_id"], f2v8.pk.Q4_IMG_ROLE_VAE_GENERIC)
+            self.assertEqual(descs[0]["dims"], (64, 0, 0, 0))
+            self.assertEqual(descs[1]["dims"], (64, 32, 3, 3))
+
+            # Every block_id in (-1, 0, 1, 2, 3) has one strictly contiguous Q4_IMG_ROLE_VAE_GENERIC range
+            # matching q4_img_vae.c:flux2_find_blk_range()!
+            for bid in (-1, 0, 1, 2, 3):
+                idxs = [
+                    i for i, td in enumerate(descs)
+                    if td["block_id"] == bid and td["role_id"] == f2v8.pk.Q4_IMG_ROLE_VAE_GENERIC
+                ]
+                self.assertTrue(len(idxs) > 0, f"Missing VAE block_id={bid}")
+                self.assertEqual(idxs, list(range(idxs[0], idxs[-1] + 1)))
 
 
 if __name__ == "__main__":
