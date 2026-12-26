@@ -521,8 +521,17 @@ def repack_q4aud_to_fitq4(
     verify_input_sha256: bool = True,
 ) -> Dict[str, object]:
     """Repack a Cohere 2.0 Q4AU container into Q4_AUD_QT_FITQ4_FWHT64 with SHA-256 integrity."""
+    if os.path.exists(out_path) and os.path.samefile(in_path, out_path):
+        raise ValueError("out_path must not point to the same file as in_path")
     hdr, meta_bytes, vocab_bytes, tensors = read_q4aud_index(in_path, verify_sha256=verify_input_sha256)
     in_size = os.path.getsize(in_path)
+    for t in tensors:
+        exp_in = expected_tensor_bytes(t.qtype, t.dims[: t.n_dims])
+        if t.byte_size < exp_in or t.data_off + t.byte_size > in_size:
+            raise ValueError(
+                f"Tensor {t.name!r} payload truncated/mismatched: "
+                f"byte_size={t.byte_size}, expected>={exp_in}, file_size={in_size}"
+            )
 
     # Update metadata JSON cleanly while preserving all existing keys
     meta_out = meta_bytes
@@ -617,9 +626,18 @@ def repack_q4aud_to_fitq4(
             pos = pad_to(fout, pos, new_off)
             fin.seek(t.data_off)
             src_raw = fin.read(t.byte_size)
+            exp_src = expected_tensor_bytes(t.qtype, t.dims[: t.n_dims])
+            if len(src_raw) != t.byte_size or len(src_raw) < exp_src:
+                raise ValueError(f"Short read on tensor {t.name!r}: got {len(src_raw)} B, expected >= {exp_src} B")
             if do_fitq4:
                 n_rows, k_cols = t.dims[0], t.dims[1]
-                wf = dequantize_tensor_rows_f32(src_raw, t.qtype, n_rows, k_cols)
+                # Decode using true Q4AU storage shape (outer = prod(dims[:-1]), inner = dims[-1])
+                # so 3D [N, K, 1] block-quantized tensors are unpacked block-accurately before reshaping to [N, K].
+                src_outer = n_rows * k_cols if (t.n_dims == 3 and t.dims[2] == 1) else n_rows
+                src_inner = 1 if (t.n_dims == 3 and t.dims[2] == 1) else k_cols
+                wf = dequantize_tensor_rows_f32(src_raw, t.qtype, src_outer, src_inner)
+                if np is not None:
+                    wf = wf.reshape(n_rows, k_cols)
                 dst_raw = quantize_fitq4_fwht64_rows(wf, n_rows, k_cols)
                 if len(dst_raw) != new_bsz:
                     raise RuntimeError(f"Size mismatch on {t.name}: {len(dst_raw)} != {new_bsz}")

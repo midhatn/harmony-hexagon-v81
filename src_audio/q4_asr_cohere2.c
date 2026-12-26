@@ -2149,7 +2149,8 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
     if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
-    if (lm_te->n_dims < 2u || lm_te->dims[0] != c->vocab_size || lm_te->dims[1] != c->dec_dim) {
+    if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
+        lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
         return Q4_AUD_ERR_FORMAT;
     }
 
@@ -2962,6 +2963,10 @@ static int coh2_decode_serial_ids(const q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
     if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
+        lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
     const uint32_t max_seq = 6u + max_new;
     const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
@@ -3051,6 +3056,10 @@ static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
     const q4_audio_tensor_entry_t *emb_te = cc->dec_embed_te;
     const q4_audio_tensor_entry_t *lm_te  = cc->dec_lm_te;
     if (!emb_te || !lm_te || !cc->dec_lm_data) return Q4_AUD_ERR_NOTFOUND;
+    if (emb_te->n_dims < 2u || emb_te->dims[0] != c->vocab_size || emb_te->dims[1] != c->dec_dim ||
+        lm_te->n_dims  < 2u || lm_te->dims[0]  != c->vocab_size || lm_te->dims[1]  != c->dec_dim) {
+        return Q4_AUD_ERR_FORMAT;
+    }
     if (max_new == 0u) return Q4_AUD_OK;
 
     uint32_t K_chk = (verify_chunk_k == 0u) ? 8u : verify_chunk_k;

@@ -5698,6 +5698,64 @@ static void test_v41_cohere_fitq4_and_spec_verify(void) {
         unlink(p_v40);
         CHECK(spec_ok && v40_ok,
               "T15d Lossless batched draft-verify achieves 0 token mismatches across 100%/partial/0%/empty/OOB drafts (FITQ4 & v4.0)");
+
+        /* Malformed dec.embed / dec.lm_head dims must fail closed (Q4_AUD_ERR_FORMAT) in verify_draft_test */
+        {
+            char p_bad_lm[256];
+            snprintf(p_bad_lm, sizeof(p_bad_lm), "/tmp/q4aud_t15_bad_lm_%ld.q4aud", (long)getpid());
+            const uint32_t bad_cases[3][3] = {
+                { 1u, 1024u,  0u }, /* n_dims=1 -> dims[1]==0 */
+                { 2u,   32u, 32u }, /* dims[0]=32 > vocab=16, dims[1]=32 != dec_dim=64 */
+                { 2u,    8u,128u }, /* dims[0]=8  < vocab=16, dims[1]=128 > dec_dim=64 */
+            };
+            bool bad_lm_rejected = true;
+            const uint32_t d_probe[2] = { 12u, 13u };
+            for (int ci = 0; ci < 3; ci++) {
+                if (!build_mini_cohere2_fitq4_q4aud(p_bad_lm)) { bad_lm_rejected = false; break; }
+                FILE *fp = fopen(p_bad_lm, "r+b");
+                if (!fp) { bad_lm_rejected = false; break; }
+                q4_audio_header_t hdr;
+                bool patched = false;
+                if (fread(&hdr, 1u, sizeof(hdr), fp) == sizeof(hdr) && hdr.n_tensors > 0u) {
+                    for (uint32_t ti = 0u; ti < hdr.n_tensors; ti++) {
+                        const long off = (long)(hdr.tensor_table_off + (uint64_t)ti * sizeof(q4_audio_tensor_entry_t));
+                        q4_audio_tensor_entry_t te;
+                        if (fseek(fp, off, SEEK_SET) != 0) break;
+                        if (fread(&te, 1u, sizeof(te), fp) != sizeof(te)) break;
+                        if (strcmp(te.name, "dec.embed") == 0) {
+                            te.n_dims  = bad_cases[ci][0];
+                            te.dims[0] = bad_cases[ci][1];
+                            te.dims[1] = bad_cases[ci][2];
+                            te.dims[2] = 0u;
+                            te.dims[3] = 0u;
+                            if (fseek(fp, off, SEEK_SET) == 0 &&
+                                fwrite(&te, 1u, sizeof(te), fp) == sizeof(te)) {
+                                patched = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                fclose(fp);
+                if (!patched) { bad_lm_rejected = false; break; }
+
+                q4_audio_file_t *baf = NULL;
+                q4_asr_cohere2_ctx_t *bc2 = NULL;
+                if (q4_aud_file_open(p_bad_lm, false, &baf, eb, sizeof(eb)) == Q4_AUD_OK && baf &&
+                    q4_asr_cohere2_open_from_file(baf, 2, &bc2, eb, sizeof(eb)) == Q4_AUD_OK && bc2) {
+                    q4_asr_cohere2_spec_stats_t sb;
+                    int brc = q4_asr_cohere2_verify_draft_test(bc2, pcm_f, 4000u, "en", d_probe, 2u, 4u, &sb);
+                    if (brc != Q4_AUD_ERR_FORMAT) bad_lm_rejected = false;
+                    q4_asr_cohere2_close(bc2);
+                } else {
+                    if (baf) q4_aud_file_close(baf);
+                    bad_lm_rejected = false;
+                }
+            }
+            unlink(p_bad_lm);
+            CHECK(bad_lm_rejected,
+                  "T15d q4_asr_cohere2_verify_draft_test fails closed (ERR_FORMAT) on malformed dec.embed/dec.lm_head dims");
+        }
     }
 
     /* 15e. Concurrent 2-pool FITQ4_FWHT64 GEMV/GEMM stress (TSan race-freedom) */

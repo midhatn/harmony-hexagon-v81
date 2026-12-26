@@ -179,6 +179,67 @@ class TestPackCohereFitq4(unittest.TestCase):
             self.assertFalse(info["aux_ctc_present"])
             self.assertEqual(info["required_full_vocab_ctc_spec"]["weight_shape"], [17, 64])
 
+    def test_repack_3d_block_quantized_and_samefile_guard(self) -> None:
+        """Regression: 3D [N, K, 1] block-quantized Q4_0_G32/Q8_0_G32 decodes exact storage shape + same-file guard."""
+        rng = random.Random(2026)
+        n_rows, k_cols = 2, 64
+        orig = [rng.gauss(0.0, 0.25) for _ in range(n_rows * k_cols)]
+        # Encode as Q4AU 3D (2, 64, 1) Q4_0_G32: outer = 2*64 = 128 rows of inner = 1 (128 * 18 = 2304 B)
+        q4_3d = bytearray()
+        for v in orig:
+            d = v / -8.0 if v != 0.0 else 0.0
+            dh = pf.f32_to_fp16_u16(d)
+            d_eff = pf.fp16_u16_to_f32(dh)
+            q0 = max(0, min(15, int(round(v / d_eff)) + 8)) if abs(d_eff) > 1e-30 else 8
+            blk = bytearray(18)
+            struct.pack_into("<H", blk, 0, dh)
+            blk[2] = (q0 & 0x0F) | (8 << 4)
+            for j in range(1, 16):
+                blk[2 + j] = 0x88
+            q4_3d.extend(blk)
+        self.assertEqual(len(q4_3d), 2304)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_in = os.path.join(td, "in_3d_q4.q4aud")
+            p_out = os.path.join(td, "out_3d_fitq4.q4aud")
+            _write_synthetic_q4aud(
+                p_in,
+                [("enc.L0.conv_pw1.w", pf.Q4_AUD_QT_Q4_0_G32, (n_rows, k_cols, 1), bytes(q4_3d))],
+            )
+            with open(p_in, "rb") as fp:
+                orig_bytes = fp.read()
+
+            # Same-file guard must reject before truncating input
+            with self.assertRaises(ValueError):
+                pf.repack_q4aud_to_fitq4(p_in, p_in, quantize_embed=False, verify_input_sha256=True)
+            with open(p_in, "rb") as fp:
+                self.assertEqual(fp.read(), orig_bytes)
+
+            # Verify BOTH active backend (numpy when present) AND pure-stdlib fallback preserve true SQNR > 18 dB
+            for force_stdlib in (False, True):
+                saved_np = pf.np
+                try:
+                    if force_stdlib:
+                        pf.np = None
+                    stats = pf.repack_q4aud_to_fitq4(p_in, p_out, quantize_embed=False, verify_input_sha256=True)
+                    self.assertEqual(stats["repacked_tensors"], 1)
+                    _, _, _, ts = pf.read_q4aud_index(p_out, verify_sha256=True)
+                    self.assertEqual(ts[0].qtype, pf.Q4_AUD_QT_FITQ4_FWHT64)
+                    self.assertEqual(ts[0].n_dims, 2)
+                    self.assertEqual(ts[0].dims[:2], (n_rows, k_cols))
+                    self.assertEqual(ts[0].byte_size, n_rows * pf.FITQ4_BLOCK_BYTES)
+                    with open(p_out, "rb") as fp:
+                        fp.seek(ts[0].data_off)
+                        raw_out = fp.read(ts[0].byte_size)
+                    dq = pf.dequantize_fitq4_fwht64_rows(raw_out, n_rows, k_cols)
+                    dq_flat = dq.reshape(-1).tolist() if pf.np is not None else dq
+                    sig_e = sum(a * a for a in orig)
+                    err_e = sum((a - b) ** 2 for a, b in zip(orig, dq_flat))
+                    true_sqnr_db = 10.0 * math.log10(sig_e / max(err_e, 1e-20))
+                    self.assertGreater(true_sqnr_db, 18.0)
+                finally:
+                    pf.np = saved_np
+
     def test_selftest_entrypoint(self) -> None:
         self.assertEqual(pf.main(["--selftest"]), 0)
 
