@@ -3117,6 +3117,39 @@ typedef struct q4_engine_config {
     bool                   kv_resident_toks_explicit;
     bool                   elastic_no_regrow_churn;
     bool                   elastic_no_regrow_churn_explicit;
+    /* Harmony v4.1 Certified Long-Context KV (32K-1M):
+     * FlashAdapter-KV (PR #238) + Task V41-5 HKV Winners + SphericalIVFIndex (PR #244)
+     * + LivingCache Strict Identity Binding (PR #246).
+     * Strictly +0 B extra DRAM when disabled or context <= hot window (lazy activation!). */
+    bool                   flashkv_enable;                  /* Eagerly activate at open (default false = +0 B standby) */
+    bool                   flashkv_enable_explicit;
+    bool                   flashkv_auto_lazy;               /* Lazy-activate when ctx > kv_resident_toks (default true) */
+    bool                   flashkv_auto_lazy_explicit;
+    bool                   flashkv_pd_lru;                  /* Card-3 Primal-Dual LRU C=384, kappa=16 (default true) */
+    bool                   flashkv_pd_lru_explicit;
+    bool                   flashkv_residual_mean;           /* Card-2 Delta_D=0 exact-mean residual (default true) */
+    bool                   flashkv_residual_mean_explicit;
+    bool                   flashkv_xnor_1b;                 /* Card-3 1-bit XNOR+POPCNT routing (default true) */
+    bool                   flashkv_xnor_1b_explicit;
+    bool                   flashkv_hkv_select_m1p4;         /* Task V41-5 SELECT_M1P4 budget-neutral span (default true) */
+    bool                   flashkv_hkv_select_m1p4_explicit;
+    uint32_t               flashkv_hkv_refresh_interval;    /* Guarded working-set reuse R in [1..8] (default 8; >8 fails closed) */
+    bool                   flashkv_hkv_refresh_explicit;
+    float                  flashkv_hkv_drift_cos_tau;       /* Mandatory query-drift tau in [0.55, 1.0) (default 0.55f) */
+    bool                   flashkv_hkv_drift_explicit;
+    bool                   flashkv_idx_spill;               /* Optional O_DIRECT cold QSAIndexer spill (>128K auto) */
+    bool                   flashkv_idx_spill_explicit;
+    uint32_t               flashkv_idx_ram_cap_blks;        /* 0 = default 32,768 blks/layer (128K) */
+    uint32_t               flashkv_cache_pages;             /* 0 = auto Hit-Priority LRU page capacity */
+    const char            *flashkv_spill_path;              /* Optional explicit 4 KiB KV spill file path */
+    const char            *flashkv_idx_spill_path;          /* Optional explicit cold QSAIndexer spill file path */
+    bool                   flashkv_persistent_archive;      /* HKV v0.2.0: keep persistent UFS archive for ~20 ms cold resume */
+    bool                   sivf_enable;                     /* Optional SphericalIVFIndex (<= 22 MiB @ 128K; default false) */
+    bool                   sivf_enable_explicit;
+    uint32_t               sivf_clusters;                   /* 0 = auto (64/96/128), else 1..256 */
+    uint32_t               sivf_nprobe;                     /* 0 = auto recommended nprobe */
+    const char            *kv_snapshot_dir;                 /* Optional LivingCache v4.1 .q4ks snapshot store dir */
+    uint64_t               kv_snapshot_max_bytes;           /* 0 = default 2.5 GiB */
     bool        verbose;
 } q4_engine_config_t;
 
@@ -3600,6 +3633,127 @@ typedef struct q4_elastic_result {
 
 struct q4_thermal_guard;
 struct q4_kv_streamer;
+struct q4_flashadapter_kv;
+struct q4_sivf_index;
+struct q4_fa_zero_param_weights_s;
+struct q4_fa_prefetch_ticket_s;
+struct q4_fa_verify_result_s;
+struct q4_sivf_query_stats_s;
+struct q4_cache_identity;
+struct q4_kv_snapshot_store;
+
+/* Harmony v4.1 Certified Long-Context KV + LivingCache live engine telemetry
+ * (exports exact Android PR #173 FlashAdapterKvTelemetry JSON keys + HKV/SIVF/LivingCache). */
+typedef struct q4_engine_v41_kv_telemetry {
+    bool     active;
+    bool     pd_lru_enabled;
+    uint64_t pd_lru_hits;
+    uint64_t pd_lru_misses;
+    double   pd_lru_pi;
+    double   pd_lru_lambda;
+    bool     xnor_1b;
+    char     idx_mode[16];
+    bool     residual_mean_enabled;
+    uint64_t d0_prefetch_hits;
+    uint64_t d0_sync_cold_misses;
+    uint64_t pages_spilled;
+    bool     o_direct_active;
+    double   index_dram_mb;
+    /* Task V41-5 ashhart/HKV proven winners telemetry */
+    bool     hkv_select_m1p4;
+    uint32_t hkv_refresh_interval;
+    double   hkv_drift_cos_tau;
+    uint64_t hkv_working_set_reuses;
+    uint64_t hkv_refreshes;
+    uint64_t hkv_drift_invalidations;
+    uint64_t hkv_sync_iops_runs;
+    bool     idx_spill_enabled;
+    bool     idx_spill_exact_fp16;
+    bool     idx_spill_o_direct_active;
+    bool     persistent_archive;
+    uint64_t idx_pages_spilled;
+    /* Optional SphericalIVFIndex (PR #244) telemetry */
+    bool     sivf_active;
+    double   sivf_dram_mb;
+    uint64_t sivf_queries;
+    uint64_t sivf_blocks_indexed;
+    uint64_t sivf_prefetched_pages;
+    /* LivingCache strict v4.1 identity binding (PR #246) telemetry */
+    bool     livingcache_identity_bound;
+    uint64_t livingcache_corrupt_rejected;
+    bool     kv_snapshot_active;
+    uint32_t kv_snapshot_entries;
+    uint64_t kv_snapshot_corrupt_rejected;
+    uint64_t lazy_activations;
+} q4_engine_v41_kv_telemetry_t;
+
+int                          q4_engine_flashkv_ensure_active(q4_engine_t *eng);
+bool                         q4_engine_flashkv_is_active(const q4_engine_t *eng);
+bool                         q4_engine_sivf_is_active(const q4_engine_t *eng);
+struct q4_flashadapter_kv   *q4_engine_flashkv(q4_engine_t *eng);
+struct q4_sivf_index        *q4_engine_sivf(q4_engine_t *eng);
+int                          q4_engine_flashkv_ingest_token(q4_engine_t *eng,
+                                                            uint32_t qsa_slot,
+                                                            uint32_t pos,
+                                                            const float *k_post_rope_512,
+                                                            const float *v_512,
+                                                            const float *idx_k_128_opt,
+                                                            const float *k_pre_rope_512_opt);
+int                          q4_engine_flashkv_begin_premoe_prefetch(
+                                 q4_engine_t *eng,
+                                 uint32_t qsa_slot,
+                                 const float *pred_q_ix_512_opt,
+                                 const struct q4_fa_zero_param_weights_s *weights_opt,
+                                 const float *h_pre_moe_opt,
+                                 uint32_t query_pos,
+                                 const int32_t *pos_3d_opt,
+                                 struct q4_fa_prefetch_ticket_s *out_ticket);
+int                          q4_engine_flashkv_retrieve_and_attend(
+                                 q4_engine_t *eng,
+                                 uint32_t qsa_slot,
+                                 const float *q_post_rope_16x256,
+                                 const float *exact_q_ix_512,
+                                 const float *q_pre_rope_16x256_opt,
+                                 float attn_scale,
+                                 const struct q4_fa_prefetch_ticket_s *ticket_opt,
+                                 float *out_16x256,
+                                 struct q4_fa_verify_result_s *out_verify_opt,
+                                 struct q4_sivf_query_stats_s *out_sivf_stats_opt);
+int                          q4_engine_flashkv_prefill_select_chunked(
+                                 q4_engine_t *eng,
+                                 uint32_t qsa_slot,
+                                 const float *q_ix_sx512,
+                                 uint32_t n_queries,
+                                 uint32_t q_chunk,
+                                 uint32_t topk_pages,
+                                 uint32_t *out_page_ids_sxstride,
+                                 uint32_t out_stride_pages,
+                                 uint32_t *out_n_pages_s,
+                                 uint64_t *out_peak_scratch_bytes_opt);
+/* HKV v0.2.0 + LivingCache LCV4 Instant Cold-Session Resume (0 full KV re-copy!):
+ * Binds 30 GDN SSM states + q4_cache_identity_t SHA-256 manifest directly to persistent UFS archive. */
+int                          q4_engine_save_cold_session_v41(q4_engine_t *eng,
+                                                             const char *state_path,
+                                                             q4_suspend_stats_t *out_stats);
+int                          q4_engine_resume_cold_session_v41(q4_engine_t *eng,
+                                                               const char *state_path,
+                                                               double *out_resume_ms_opt);
+void                         q4_engine_get_v41_kv_telemetry(const q4_engine_t *eng,
+                                                            q4_engine_v41_kv_telemetry_t *out);
+int                          q4_engine_format_v41_kv_diagnostics_json(const q4_engine_t *eng,
+                                                                      char *out,
+                                                                      size_t cap);
+int                          q4_engine_format_v41_kv_diagnostics_line(const q4_engine_t *eng,
+                                                                      char *out,
+                                                                      size_t cap);
+int                          q4_engine_get_cache_identity(const q4_engine_t *eng,
+                                                          struct q4_cache_identity *out_id);
+int                          q4_engine_rebind_cache_identity(q4_engine_t *eng,
+                                                             const struct q4_cache_identity *new_id);
+struct q4_kv_snapshot_store *q4_engine_kv_snapshot(q4_engine_t *eng);
+int                          q4_engine_open_kv_snapshot(q4_engine_t *eng,
+                                                        const char *dir_path,
+                                                        uint64_t max_disk_bytes);
 
 uint64_t                 q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *out);
 int                      q4_engine_elastic_shrink(q4_engine_t *eng, q4_elastic_result_t *out);

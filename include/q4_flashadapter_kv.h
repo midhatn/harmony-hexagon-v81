@@ -136,12 +136,45 @@ extern "C" {
 
 /* v4.1 Card 2 Exact-Mean Post-RoPE Residual Constants */
 #define Q4_FA_RES_MOMENT_BYTES          8200u   /* 4 B count + 4 B pad + 2*512*8 B f64 sums */
-#define Q4_FA_RES_MAX_GROUP_PAGES       64u
+#define Q4_FA_RES_MAX_GROUP_PAGES       4096u   /* Pow2 up to 4096 pages (32 groups/layer @ 1M = 2.50 MiB!) */
+#define Q4_FA_RES_DEFAULT_DRAM_CAP_B    (4ULL * 1024ULL * 1024ULL) /* <= 4 MiB total residual DRAM cap */
 
 /* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index Constants */
 #define Q4_FA_XNOR128_BLK_BYTES         16u     /* 128 bits = 16 B / block (d=128) */
 #define Q4_FA_XNOR256_HEAD_BYTES        32u     /* 256 bits = 32 B / KV head (d=256) */
 #define Q4_FA_XNOR256_PAGE_BYTES        (Q4_FA_KV_HEADS * Q4_FA_XNOR256_HEAD_BYTES) /* 64 B / 8-tok page */
+
+/* v4.1 Task V41-5 ashhart/HKV Proven Crown-Jewel Constants (Real 40L Qwen4-35B-A3B Verified):
+ *   - Budget-neutral [-1..+4] contiguous span selection (SELECT_M1P4, capped strictly at P;
+ *     0 read amplification; NEVER blind miss-triggered PREFETCH_M1P4!)
+ *   - Guarded working-set reuse: refresh_interval in [1..8] with MANDATORY cos < 0.55
+ *     query-drift immediate invalidation (fail-closed reject unguarded R > 1 or R > 8!)
+ *   - Optional O_DIRECT cold QSAIndexer spill for 256K-1M contexts (bounded RAM past 128K!) */
+#define Q4_FA_HKV_SPAN_LO               (-1)
+#define Q4_FA_HKV_SPAN_HI               4
+#define Q4_FA_HKV_SPAN_WIDTH            6u      /* {0, -1, +1, +2, +3, +4} */
+#define Q4_FA_HKV_REFRESH_MIN           1u
+#define Q4_FA_HKV_REFRESH_DEFAULT       8u
+#define Q4_FA_HKV_REFRESH_MAX           8u      /* Hard fail-closed upper cap (R>8 degrades needle!) */
+#define Q4_FA_HKV_DRIFT_TAU_MIN         0.55f   /* Mandatory minimum cosine threshold when R > 1 */
+#define Q4_FA_HKV_DRIFT_TAU_DEFAULT     0.55f
+
+#define Q4_FA_IDX_PAGE_MAGIC            0x49414634u /* "4FAI" LE */
+#define Q4_FA_IDX_PAGE_TAIL_MAGIC       0x34464149u /* Distinct trailing torn-read sentinel */
+#define Q4_FA_IDX_PAGE_VERSION          1u
+#define Q4_FA_IDX_SPILL_TQ4B_PER_PAGE   56u     /* 56 * 68 B = 3,808 B / 4,096 B (93.0% fill) */
+#define Q4_FA_IDX_SPILL_XNOR_PER_PAGE   248u    /* 248 * 16 B = 3,968 B / 4,096 B (96.9% fill) */
+#define Q4_FA_IDX_SPILL_FP16_BYTES      256u    /* 128 * uint16_t exact FP16 QSAIndexer bk (HKV v0.2.0!) */
+#define Q4_FA_IDX_SPILL_FP16_PER_PAGE   15u     /* 15 * 256 B = 3,840 B / 4,096 B (93.75% fill, 0 rank drift!) */
+#define Q4_FA_IDX_SPILL_FMT_FP16        2u      /* Cold spill page payload is exact FP16[128] bk vectors */
+#define Q4_FA_IDX_SPILL_RAM_CAP_128K    32768u  /* 128K / 4 = 32,768 R=4 blks/layer resident cap */
+
+/* HKV v0.2.0 O(1) Prefill Scoring Chunking & Instant Persistent UFS Cold-Session Archive */
+#define Q4_FA_QSA_Q_CHUNK_DEFAULT       128u    /* Strictly O(1) transient scratch for S > 64 @ 128K-1M */
+#define Q4_FA_SCORE_BLK_TILE            256u    /* Fixed 1 KiB/query streaming block tile */
+#define Q4_FA_ARCHIVE_MAGIC             0x52414146u /* "FAAR" LE: Persistent FlashAdapter-KV UFS Archive */
+#define Q4_FA_ARCHIVE_VERSION           1u
+#define Q4_FA_ARCHIVE_PATH_MAX          512u
 
 /* Status codes */
 #define Q4_FA_OK                        0
@@ -223,6 +256,33 @@ Q4_FA_STATIC_ASSERT(sizeof(q4_fa_page_hdr_t) == Q4_FA_PAGE_HDR_BYTES,
                     "q4_fa_page_hdr_t must be exact 64 bytes");
 Q4_FA_STATIC_ASSERT(sizeof(q4_fa_ufs_page_t) == Q4_FA_PAGE_BYTES,
                     "q4_fa_ufs_page_t must be exact 4096 bytes");
+
+/* Exact 4,096 B O_DIRECT cold QSAIndexer spill page (256K-1M contexts; ILP32 == LP64). */
+typedef struct q4_fa_idx_page_hdr_s {
+    uint32_t magic;          /* @0   Q4_FA_IDX_PAGE_MAGIC ("4FAI") */
+    uint16_t version;        /* @4   Q4_FA_IDX_PAGE_VERSION (1) */
+    uint16_t layer_slot;     /* @6   QSA layer slot (0..10) */
+    uint32_t cold_page_idx;  /* @8   Logical cold indexer page index */
+    uint32_t base_r4_blk;    /* @12  First R=4 indexer block ID stored in this page */
+    uint16_t n_blocks;       /* @16  Valid blocks populated (1..56 TQ4B or 1..248 XNOR1B) */
+    uint16_t idx_mode;       /* @18  q4_fa_idx_mode_t (0=TQ4B, 1=XNOR1B) */
+    uint32_t payload_crc32;  /* @20  IEEE 802.3 CRC32 over payload[4024] */
+    uint64_t write_seq;      /* @24  Monotonic sequence ID (mirrored at page end) */
+    uint32_t header_crc32;   /* @32  IEEE 802.3 CRC32 over bytes [0..31] */
+    uint32_t reserved[7];    /* @36..63 Zero-padded to 64 B */
+} q4_fa_idx_page_hdr_t;
+
+typedef struct q4_fa_idx_spill_page_s {
+    q4_fa_idx_page_hdr_t hdr;                  /* @0    64 B */
+    uint8_t              payload[4024];        /* @64   56*68=3808 B (TQ4B) or 248*16=3968 B (XNOR1B) */
+    uint32_t             tail_write_seq_lo;    /* @4088 Lower 32b of hdr.write_seq */
+    uint32_t             tail_magic;           /* @4092 Q4_FA_IDX_PAGE_TAIL_MAGIC */
+} q4_fa_idx_spill_page_t;
+
+Q4_FA_STATIC_ASSERT(sizeof(q4_fa_idx_page_hdr_t) == 64u,
+                    "q4_fa_idx_page_hdr_t must be exact 64 bytes");
+Q4_FA_STATIC_ASSERT(sizeof(q4_fa_idx_spill_page_t) == Q4_FA_PAGE_BYTES,
+                    "q4_fa_idx_spill_page_t must be exact 4096 bytes");
 
 /* =========================================================================
  * 3B. v4.1 ABI-Fixed Exact-Mean Residual Moment & 1-Bit XNOR Sign Types
@@ -364,11 +424,26 @@ typedef struct q4_fa_config_s {
 
     /* v4.1 Card 2 Exact-Mean Post-RoPE Residual (Delta_D = 0, eta in [0,1]; default false) */
     bool               enable_residual_mean;    /* Default false */
-    uint32_t           residual_group_pages;    /* Pow2 pages/region in [1..64] (0 => 1) */
+    uint32_t           residual_group_pages;    /* Pow2 pages/region in [1..4096] (0 => auto <= 4 MiB cap) */
     float              residual_eta;            /* Residual weight eta in [0,1] (default 1.0f) */
 
     /* v4.1 Card 3 1-Bit XNOR+POPCNT Hadamard Sign Index (default TQ4B for v4.0.0 parity) */
     q4_fa_idx_mode_t   idx_mode;                /* Default Q4_FA_IDX_MODE_TQ4B (0) */
+
+    /* v4.1 Task V41-5 ashhart/HKV Proven Knobs (default OFF/R=1 for exact PR #238 parity):
+     *   - hkv_select_m1p4: Budget-neutral [-1..+4] contiguous span selection (capped at P, 0 read amp!)
+     *   - hkv_refresh_interval: Guarded working-set reuse in [1..8] (0 => 1; >8 fails closed!)
+     *   - hkv_drift_cos_tau: Mandatory query-drift immediate invalidation threshold >= 0.55f when R > 1
+     *   - enable_idx_spill: Optional O_DIRECT cold QSAIndexer spill for 256K-1M contexts
+     *   - idx_ram_cap_blks_per_layer: Resident R=4 blocks/layer cap when enable_idx_spill==true (0 => 32768)
+     *   - idx_spill_path: Optional cold indexer spill file path (NULL => TMPDIR/q4_fa_idx_spill_*) */
+    bool               hkv_select_m1p4;            /* Default false */
+    uint32_t           hkv_refresh_interval;       /* Default 1 (enabled range 2..8) */
+    float              hkv_drift_cos_tau;          /* Default 0.55f (mandatory >= 0.55f when R > 1) */
+    bool               enable_idx_spill;           /* Default false (true bounds RAM past 128K via exact FP16!) */
+    uint32_t           idx_ram_cap_blks_per_layer; /* 0 => Q4_FA_IDX_SPILL_RAM_CAP_128K (32768) */
+    const char        *idx_spill_path;             /* Optional backing file path */
+    bool               persistent_archive;         /* HKV v0.2.0: keep UFS files across close for ~20 ms cold resume */
 } q4_fa_config_t;
 
 /* Per-layer async prefetch handle returned at precursor layer l-1 and consumed at QSA layer l. */
@@ -399,6 +474,10 @@ typedef struct q4_fa_verify_result_s {
     uint32_t n_residual_regions;      /* Non-empty cold/partial regions D in R */
     uint32_t n_residual_tokens;       /* Total cold tokens sum_{D in R} |D| */
     float    max_residual_mass;       /* Max across 16 Q heads of residual softmax share */
+    bool     hkv_reused_working_set;  /* True when step reused guarded working set (0 refresh I/O!) */
+    bool     hkv_drift_invalidated;   /* True when cos < hkv_drift_cos_tau forced immediate refresh */
+    float    hkv_query_cos;           /* Cosine vs last refresh query (1.0f when uncompared) */
+    uint32_t hkv_sync_iops_runs;      /* Exact contiguous UFS pread() runs on sync cold misses */
 } q4_fa_verify_result_t;
 
 typedef struct q4_fa_stats_s {
@@ -436,6 +515,24 @@ typedef struct q4_fa_stats_s {
     uint64_t           pd_lru_total_misses;
     uint64_t           pd_lru_total_hits;
     uint64_t           residual_evals;
+    bool               hkv_select_m1p4_enabled;
+    uint32_t           hkv_refresh_interval;
+    float              hkv_drift_cos_tau;
+    uint64_t           hkv_working_set_reuses;
+    uint64_t           hkv_refreshes;
+    uint64_t           hkv_drift_invalidations;
+    uint64_t           hkv_sync_iops_runs;
+    bool               idx_spill_enabled;
+    bool               idx_spill_exact_fp16;   /* True when cold O_DIRECT QSAIndexer stores exact FP16 bk (HKV v0.2.0) */
+    bool               idx_spill_file_open;
+    bool               idx_spill_o_direct_active;
+    bool               persistent_archive;
+    uint32_t           idx_ram_cap_blks_per_layer;
+    uint64_t           idx_ram_bytes;
+    uint64_t           res_ram_bytes;          /* Truthful total Card-2 residual-moment DRAM bytes */
+    uint64_t           idx_pages_spilled;
+    uint64_t           idx_bytes_written;
+    uint64_t           idx_bytes_read;
 } q4_fa_stats_t;
 
 typedef struct q4_flashadapter_kv q4_flashadapter_kv_t;
@@ -654,6 +751,115 @@ uint64_t q4_fa_xnor_index_dram_bytes(uint32_t n_qsa_layers,
                                      uint32_t sig_dim);
 
 /* =========================================================================
+ * 5E. v4.1 Task V41-5 ashhart/HKV Proven Primitives (Zero-Alloc!)
+ *     - Budget-Neutral [-1..+4] Contiguous Span Selection (SELECT_M1P4, 0 read amp!)
+ *     - Guarded Working-Set Reuse Policy (R in [1..8] + mandatory cos < 0.55 drift guard)
+ *     - Contiguous UFS IOPS Run Counter & 4 KiB Cold Indexer Page Validation
+ * ========================================================================= */
+
+/* Expand priority-ordered seed pages by contiguous [-1..+4] spans ({0,-1,+1,+2,+3,+4}),
+ * deduplicated and strictly capped at max_out_pages (0 read amplification!). */
+int q4_fa_expand_span_m1_p4(const uint32_t *seed_pages,
+                            uint32_t n_seeds,
+                            uint32_t n_total_pages,
+                            uint32_t max_out_pages,
+                            uint32_t *out_pages,
+                            uint32_t *out_n_pages);
+
+/* Count exact number of contiguous UFS pread() IOPS runs for a set of page IDs. */
+uint32_t q4_fa_count_contiguous_runs(const uint32_t *page_ids, uint32_t n_pages);
+
+/* Compute exact IEEE-754 double-accumulated cosine similarity between two q_ix[512] queries.
+ * Returns -1.0f on invalid/zero-norm/non-finite input (fail-closed -> triggers immediate refresh). */
+float q4_fa_query_cosine_512(const float a[Q4_FA_IDX_Q_FLOATS],
+                             const float b[Q4_FA_IDX_Q_FLOATS]);
+
+/* Fail-closed sanitizer/validator for HKV working-set reuse policy:
+ *   - Rejects unguarded reuse (requested_r > 1 && !has_drift_guard) or non-finite tau.
+ *   - Clamps/validates R strictly into [1..8] and drift_tau into [0.55f, 1.0f).
+ * Returns Q4_FA_OK on valid policy, Q4_FA_ERR_INVALID_ARG on unguarded/out-of-range input. */
+int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
+                                      float requested_drift_tau,
+                                      bool has_drift_guard,
+                                      uint32_t *out_r,
+                                      float *out_drift_tau);
+
+/* Combined Primal-Dual LRU + optional Budget-Neutral [-1..+4] Contiguous Span Selection
+ * (SELECT_M1P4, strictly capped at budget k_cap -> 0 read amplification). */
+int q4_fa_select_topk_pages_from_r4_hkv(const float *r4_scores,
+                                        uint32_t n_r4_blocks,
+                                        uint32_t n_kv_toks,
+                                        uint32_t topk_pages,
+                                        uint32_t overfetch_pct,
+                                        bool select_m1_p4,
+                                        q4_fa_pd_lru_t *ctrl_opt,
+                                        bool commit_update,
+                                        uint32_t *out_page_ids,
+                                        float *out_page_scores_opt,
+                                        uint32_t *out_n_pages,
+                                        uint32_t *out_misses_opt);
+
+/* Validate 4 KiB O_DIRECT cold QSAIndexer spill page (magic, CRC32s, tail sentinel).
+ * expected_fmt is Q4_FA_IDX_SPILL_FMT_FP16 (2, default exact FP16) or Q4_FA_IDX_MODE_{TQ4B,XNOR1B}. */
+int q4_fa_validate_idx_page4k(const q4_fa_idx_spill_page_t *page,
+                              uint16_t expected_layer_slot,
+                              uint32_t expected_cold_page_idx,
+                              uint16_t expected_fmt);
+
+/* Select smallest pow2 residual_group_pages in [1..Q4_FA_RES_MAX_GROUP_PAGES] keeping
+ * total Card-2 residual-moment DRAM <= max_res_bytes (0 => Q4_FA_RES_DEFAULT_DRAM_CAP_B = 4 MiB). */
+uint32_t q4_fa_recommended_residual_group_pages(uint32_t n_qsa_layers,
+                                                uint32_t max_ctx_toks,
+                                                uint64_t max_res_bytes);
+
+/* Score 4-head indexer query q_ix[4, 128] against n_r4_blocks exact IEEE-754 FP16
+ * block keys bk_f16[n_r4_blocks, 128] (HKV v0.2.0: 0 rank drift across 262K blocks @ 1M!). */
+int q4_fa_score_fp16_idx_4h(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                            const uint16_t *bk_f16_nx128,
+                            uint32_t n_r4_blocks,
+                            float *out_r4_scores);
+
+/* Score 4-head indexer query q_ix[4, 128] against exact IEEE-754 FP16 block keys on the
+ * exact XNOR1B angular expectation scale E[XNOR1B] = sum_h max(0, (2/pi)*arcsin(cos)) in [0, 4],
+ * preserving 0 rank drift among cold blocks AND 0 scale bias vs hot XNOR1B blocks (>128K!). */
+int q4_fa_score_fp16_idx_4h_xnor_scale(const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                                       const uint16_t *bk_f16_nx128,
+                                       uint32_t n_r4_blocks,
+                                       float *out_r4_scores);
+
+/* HKV v0.2.0 O(1) transient-scratch prefill scoring chunker (q_chunk = 128):
+ * Scores n_queries (S > 64..4096+) in chunks <= q_chunk across hot RAM + optional exact-FP16
+ * O_DIRECT cold spilled QSAIndexer blocks without allocating O(S * N_blk) or O(N_blk) buffers! */
+int q4_fa_select_topk_pages_prefill_chunked(q4_flashadapter_kv_t *fa,
+                                            uint32_t qsa_slot,
+                                            const float *q_ix_sx512,
+                                            uint32_t n_queries,
+                                            uint32_t q_chunk,
+                                            uint32_t topk_pages,
+                                            bool select_m1_p4,
+                                            uint32_t *out_page_ids_sxstride,
+                                            uint32_t out_stride_pages,
+                                            uint32_t *out_n_pages_s,
+                                            uint64_t *out_peak_scratch_bytes_opt);
+
+/* HKV v0.2.0 Instant Cold-Session Resume Archive Manifest (0 full KV re-copy!):
+ * Exports fsynced UFS archive directory metadata (page_disk_off[], idx_spill_page_off[],
+ * seq_len[], sidecar, open tail pages, hot indexer, residual moments + backing UFS paths)
+ * sealed with IEEE CRC32 so LivingCache LCV4 can bind it into .q4state for ~20 ms cold resume.
+ * Caller owns *out_blob and must free() it. */
+int q4_fa_export_archive_manifest(q4_flashadapter_kv_t *fa,
+                                  uint8_t **out_blob,
+                                  size_t *out_bytes);
+
+/* Attach an exported persistent UFS archive manifest in-place (0 bytes of KV copied!):
+ * Validates magic/version/CRC32, opens existing O_DIRECT UFS backing files with O_NOFOLLOW
+ * and size checks (fail-closed on missing/truncated/symlink/tampered archive), and restores
+ * directory state ready for immediate d=0 cold-page retrieval. */
+int q4_fa_attach_archive_manifest(q4_flashadapter_kv_t *fa,
+                                  const uint8_t *blob,
+                                  size_t blob_bytes);
+
+/* =========================================================================
  * 6. Live Host Runtime Engine (Hit-Priority LRU + Async O_DIRECT Spill +
  *    Allotrope 32+128 FP16 Sidecar + Exact d=0 Fallback Verification)
  * ========================================================================= */
@@ -701,6 +907,23 @@ int q4_fa_begin_premoe_prefetch(q4_flashadapter_kv_t *fa,
 
 /* Wait for all background async prefetch operations to drain (safe for tests/shutdown). */
 void q4_fa_drain_prefetch(q4_flashadapter_kv_t *fa);
+
+/* Submit explicit advisory page IDs (e.g. from SphericalIVFIndex or kv_spill hooks) into
+ * the Hit-Priority LRU probation async prefetch queue (0 read amplification on hits). */
+int q4_fa_prefetch_page_ids(q4_flashadapter_kv_t *fa,
+                            uint32_t qsa_slot,
+                            const uint32_t *page_ids,
+                            uint32_t n_pages,
+                            uint32_t *out_submitted_opt);
+
+/* Read a validated 4 KiB TQ-K4V3 page from Hit-Priority LRU, in-RAM fallback, or UFS spill. */
+int q4_fa_read_page4k_cached(q4_flashadapter_kv_t *fa,
+                             uint32_t qsa_slot,
+                             uint32_t page_id,
+                             q4_fa_ufs_page_t *out_page);
+
+/* Test/diagnostic hook: access backing cold QSAIndexer spill file fd (-1 if not opened). */
+int q4_fa_get_idx_spill_fd(const q4_flashadapter_kv_t *fa);
 
 /* QSA Layer (l) Exact d=0 Verification + Zero-Accuracy-Loss Attention:
  *   1. If spill is disabled OR n_kv_toks < min_spill_ctx_toks -> fail-closed

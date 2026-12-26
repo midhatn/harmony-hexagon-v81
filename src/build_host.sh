@@ -121,7 +121,19 @@ compile_tu() {
     local obj="${obj_dir}/${base}.o"
     local dep="${obj_dir}/${base}.d"
     if tu_needs_rebuild "${src}" "${obj}" "${dep}"; then
-        "${cc}" "$@" -MMD -MP -MF "${dep}.tmp" -c "${src}" -o "${obj}.tmp"
+        local tu_flags=()
+        local f
+        for f in "$@"; do
+            # q4_spherical_ivf.c strictly targets base ARMv8.0-A NEON (no-dotprod/no-fullfp16);
+            # normalize -march=armv8.* to -march=armv8-a so Bionic _FORTIFY_SOURCE=2 memcpy matches
+            # and base ARMv8.0-A NEON intrinsics stay enabled with 0 ISA leaks.
+            if [[ "${base}" == "q4_spherical_ivf.c" && "${f}" == -march=armv8* ]]; then
+                tu_flags+=("-march=armv8-a")
+            else
+                tu_flags+=("${f}")
+            fi
+        done
+        "${cc}" "${tu_flags[@]}" -MMD -MP -MF "${dep}.tmp" -c "${src}" -o "${obj}.tmp"
         mv -f "${dep}.tmp" "${dep}"
         mv -f "${obj}.tmp" "${obj}"
     fi
@@ -162,6 +174,8 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_moe_lookahead.c"
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
+    "${SCRIPT_DIR}/q4_flashadapter_kv.c"
+    "${SCRIPT_DIR}/q4_spherical_ivf.c"
     "${SCRIPT_DIR}/q4_allotrope_kv.c"
     "${SCRIPT_DIR}/q4_stridekv.c"
     "${SCRIPT_DIR}/q4_kv_streamer.c"
@@ -195,6 +209,9 @@ DEQ_SRCS=()
 DEQ_FLAGS=()
 if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.c" ]]; then
     DEQ_SRCS=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
+    if [[ -f "${ROOT_DIR}/dsp/q4_turboquant_kv.c" ]]; then
+        DEQ_SRCS+=("${ROOT_DIR}/dsp/q4_turboquant_kv.c")
+    fi
     DEQ_FLAGS=(-DQ4_HAVE_DEQUANT_REF "-I${ROOT_DIR}/dsp")
 fi
 
@@ -248,6 +265,14 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_engram_hotpin" "${CORE_OBJS[@]}" "${HP_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HP_TEST_OBJ}" -o "${BUILD_DIR}/test_engram_hotpin.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_engram_hotpin.tmp.$$" "${BUILD_DIR}/test_engram_hotpin"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v41_flashkv_live_bridge.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_flashkv_live_bridge.c" "${CFLAGS[@]}"
+            FKV_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v41_flashkv_live_bridge" "${CORE_OBJS[@]}" "${FKV_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${FKV_TEST_OBJ}" -o "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" "${BUILD_DIR}/test_v41_flashkv_live_bridge"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
