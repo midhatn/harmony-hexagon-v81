@@ -889,19 +889,29 @@ q4_grammar_fsm_t *q4_grammar_fsm_create(const q4_tokenizer_t *tok,
         int32_t sid = q4_tok_special_id(tok, k_sp_names[i]);
         if (sid >= 0 && (uint32_t)sid < vocab) mask_set(fsm->bs_special_excl, sid);
     }
-    /* #1630 EG-A8: Mark <tool_call> / </tool_call> special IDs (and canonical Qwen4 248058/248059)
-     * in bs_tool_tag_excl so they never leak inside PRE_THINK or outside tool spans! */
+    /* #1630 EG-A8: Mark <tool_call> / </tool_call> special IDs dynamically from tokenizer
+     * metadata so they never leak inside PRE_THINK or outside tool spans. Only fall back to
+     * canonical Qwen4 IDs (248058/248059) when metadata omits them AND the piece text matches
+     * (never unconditionally mask arbitrary IDs on a tokenizer with different vocab layout!). */
     {
-        static const char *const k_tool_names[] = { "<tool_call>", "</tool_call>" };
+        static const char *const k_tool_names[2] = { "<tool_call>", "</tool_call>" };
+        static const uint32_t k_tool_fallback[2] = {
+            Q4_TOK_TOOL_CALL_START, Q4_TOK_TOOL_CALL_END
+        };
         for (size_t i = 0u; i < 2u; i++) {
             int32_t sid = q4_tok_special_id(tok, k_tool_names[i]);
-            if (sid >= 0 && (uint32_t)sid < vocab) mask_set(fsm->bs_tool_tag_excl, sid);
-        }
-        if (vocab > Q4_TOK_TOOL_CALL_END) {
-            mask_set(fsm->bs_tool_tag_excl, (int32_t)Q4_TOK_TOOL_CALL_START);
-            mask_set(fsm->bs_tool_tag_excl, (int32_t)Q4_TOK_TOOL_CALL_END);
-            mask_set(fsm->bs_special_excl,  (int32_t)Q4_TOK_TOOL_CALL_START);
-            mask_set(fsm->bs_special_excl,  (int32_t)Q4_TOK_TOOL_CALL_END);
+            if (sid >= 0 && (uint32_t)sid < vocab) {
+                mask_set(fsm->bs_tool_tag_excl, sid);
+                mask_set(fsm->bs_special_excl,  sid);
+            } else if (vocab > k_tool_fallback[i]) {
+                const uint8_t *fp = NULL;
+                size_t flen = q4_tok_piece(tok, (int32_t)k_tool_fallback[i], &fp);
+                const size_t nlen = strlen(k_tool_names[i]);
+                if (fp && flen == nlen && memcmp(fp, k_tool_names[i], nlen) == 0) {
+                    mask_set(fsm->bs_tool_tag_excl, (int32_t)k_tool_fallback[i]);
+                    mask_set(fsm->bs_special_excl,  (int32_t)k_tool_fallback[i]);
+                }
+            }
         }
     }
 

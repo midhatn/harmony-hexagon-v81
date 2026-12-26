@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -2577,35 +2578,120 @@ static bool fa_probe_io_uring_available(void) {
     return false;
 }
 
+static uint64_t fa_temp_entropy_u64(void) {
+    uint64_t v = 0ULL;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) != (long)sizeof(v)) {
+        v = 0ULL;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+#endif
+    static _Atomic uint64_t s_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec tr = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &tr);
+    v ^= (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+       ^ (((uint64_t)tr.tv_sec * 1000000000ULL) + (uint64_t)tr.tv_nsec)
+       ^ ((uint64_t)getpid() << 32u)
+       ^ (seq * 0x9E3779B97F4A7C15ULL);
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    v ^= (v >> 31u);
+    return (v != 0ULL) ? v : 0xA0761D6478BD642FULL;
+}
+
+static const char *fa_resolve_temp_dir(void) {
+    const char *d = getenv("HARMONY_CACHE_DIR");
+    if (d && d[0]) return d;
+    d = getenv("TMPDIR");
+    if (d && d[0]) return d;
+#if defined(__ANDROID__)
+    return NULL;
+#else
+    return "/tmp";
+#endif
+}
+
+static int fa_open_exclusive_nofollow(const char *path, bool want_o_direct, bool *out_o_direct) {
+    if (out_o_direct) *out_o_direct = false;
+    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
+#if O_DIRECT != 0
+    if (want_o_direct) {
+        int fd = open(path, base_flags | O_DIRECT, 0600);
+        if (fd >= 0) {
+            if (out_o_direct) *out_o_direct = true;
+            return fd;
+        }
+        if (errno == EEXIST || errno == ELOOP || errno == ENOENT || errno == EACCES) {
+            return -1;
+        }
+    }
+#else
+    (void)want_o_direct;
+#endif
+    return open(path, base_flags, 0600);
+}
+
+static int fa_open_spill_path_secure(char *path_buf, size_t path_cap,
+                                     const char *prefix, bool want_o_direct,
+                                     bool *out_owns, int *out_fd, bool *out_o_direct) {
+    int fd = -1;
+    bool od = false;
+    if (!path_buf[0]) {
+        const char *tmp_dir = fa_resolve_temp_dir();
+        if (!tmp_dir) return Q4_FA_ERR_IO;
+        for (int attempt = 0; attempt < 32; attempt++) {
+            uint64_t rnd = fa_temp_entropy_u64();
+            int wr = snprintf(path_buf, path_cap, "%s/%s_%016llx.bin",
+                              tmp_dir, prefix, (unsigned long long)rnd);
+            if (wr <= 0 || (size_t)wr >= path_cap) {
+                path_buf[0] = '\0';
+                return Q4_FA_ERR_IO;
+            }
+            fd = fa_open_exclusive_nofollow(path_buf, want_o_direct, &od);
+            if (fd >= 0) {
+                *out_owns = true;
+                break;
+            }
+            if (errno != EEXIST) {
+                path_buf[0] = '\0';
+                return Q4_FA_ERR_IO;
+            }
+        }
+        if (fd < 0) {
+            path_buf[0] = '\0';
+            return Q4_FA_ERR_IO;
+        }
+    } else {
+        struct stat st;
+        if (lstat(path_buf, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return Q4_FA_ERR_IO; /* Refuse symlinks / non-regular files */
+            if (unlink(path_buf) != 0) return Q4_FA_ERR_IO;
+        } else if (errno != ENOENT) {
+            return Q4_FA_ERR_IO;
+        }
+        fd = fa_open_exclusive_nofollow(path_buf, want_o_direct, &od);
+        if (fd < 0) return Q4_FA_ERR_IO;
+    }
+    *out_fd = fd;
+    *out_o_direct = od;
+    return Q4_FA_OK;
+}
+
 static int fa_ensure_spill_file_locked(q4_flashadapter_kv_t *fa) {
     if (fa->spill_fd >= 0) return Q4_FA_OK;
     if (!fa->cfg.enable_spill) return Q4_FA_ERR_IO;
 
-    if (!fa->spill_path[0]) {
-        /* Issue #173 [CORE-5]: prefer TMPDIR on Android where /tmp is non-writable */
-        const char *tmp_dir = getenv("TMPDIR");
-        if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
-        snprintf(fa->spill_path, sizeof(fa->spill_path),
-                 "%s/q4_fa_kv_spill_%d_%p_%llu.bin",
-                 tmp_dir, (int)getpid(), (void *)fa,
-                 (unsigned long long)fa->spill_file_gen);
-        fa->owns_spill_file = true;
-    }
-    (void)unlink(fa->spill_path);
-
     int fd = -1;
     bool od = false;
-#if O_DIRECT != 0
-    if (fa->cfg.use_o_direct) {
-        fd = open(fa->spill_path, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_NOFOLLOW, 0600);
-        if (fd >= 0) od = true;
-    }
-#endif
-    if (fd < 0) {
-        fd = open(fa->spill_path, O_CREAT | O_RDWR | O_TRUNC | O_NOFOLLOW, 0600);
-        if (fd < 0) return Q4_FA_ERR_IO;
-        od = false;
-    }
+    int rc = fa_open_spill_path_secure(fa->spill_path, sizeof(fa->spill_path),
+                                       "q4_fa_kv_spill", fa->cfg.use_o_direct,
+                                       &fa->owns_spill_file, &fd, &od);
+    if (rc != Q4_FA_OK) return rc;
+
     fa->spill_fd       = fd;
     fa->spill_o_direct = od;
     if (fa->cfg.unlink_on_open && unlink(fa->spill_path) == 0) {
@@ -2706,30 +2792,13 @@ static int fa_ensure_idx_spill_file_locked(q4_flashadapter_kv_t *fa) {
     if (fa->idx_spill_fd >= 0) return Q4_FA_OK;
     if (!fa->cfg.enable_idx_spill) return Q4_FA_ERR_IO;
 
-    if (!fa->idx_spill_path[0]) {
-        const char *tmp_dir = getenv("TMPDIR");
-        if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
-        snprintf(fa->idx_spill_path, sizeof(fa->idx_spill_path),
-                 "%s/q4_fa_idx_spill_%d_%p_%llu.bin",
-                 tmp_dir, (int)getpid(), (void *)fa,
-                 (unsigned long long)fa->idx_spill_file_gen);
-        fa->owns_idx_spill_file = true;
-    }
-    (void)unlink(fa->idx_spill_path);
-
     int fd = -1;
     bool od = false;
-#if O_DIRECT != 0
-    if (fa->cfg.use_o_direct) {
-        fd = open(fa->idx_spill_path, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_NOFOLLOW, 0600);
-        if (fd >= 0) od = true;
-    }
-#endif
-    if (fd < 0) {
-        fd = open(fa->idx_spill_path, O_CREAT | O_RDWR | O_TRUNC | O_NOFOLLOW, 0600);
-        if (fd < 0) return Q4_FA_ERR_IO;
-        od = false;
-    }
+    int rc = fa_open_spill_path_secure(fa->idx_spill_path, sizeof(fa->idx_spill_path),
+                                       "q4_fa_idx_spill", fa->cfg.use_o_direct,
+                                       &fa->owns_idx_spill_file, &fd, &od);
+    if (rc != Q4_FA_OK) return rc;
+
     fa->idx_spill_fd       = fd;
     fa->idx_spill_o_direct = od;
     if (fa->cfg.unlink_on_open && unlink(fa->idx_spill_path) == 0) {

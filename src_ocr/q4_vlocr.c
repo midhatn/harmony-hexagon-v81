@@ -403,10 +403,25 @@ static void vl_sha256_bytes(const void *data, size_t len, uint8_t out[32]) {
     vl_sha256_final(&ctx, out);
 }
 
+static bool vl_path_has_prefix3(const char *path, size_t plen,
+                                const char *a, const char *b, const char *c) {
+    if (!path || plen == 0u || path[0] != '/') return false;
+    const size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    const size_t need = 1u + la + 1u + lb + 1u + lc;
+    if (plen < need) return false;
+    const char *p = path + 1;
+    if (memcmp(p, a, la) != 0 || p[la] != '/') return false;
+    p += la + 1u;
+    if (memcmp(p, b, lb) != 0 || p[lb] != '/') return false;
+    p += lb + 1u;
+    return (memcmp(p, c, lc) == 0 && (plen == need || p[lc] == '/'));
+}
+
 static bool vl_vcache_path_is_forbidden_tmp(const char *path) {
     if (!path || !path[0]) return true;
     /* Collapse repeated slashes ("//tmp/...", "/var//tmp") before prefix & traversal checks. */
     char norm[768];
+    memset(norm, 0, sizeof(norm));
     size_t j = 0u;
     for (size_t i = 0u; path[i] != '\0'; i++) {
         if (path[i] == '/' && j > 0u && norm[j - 1u] == '/') continue;
@@ -414,13 +429,14 @@ static bool vl_vcache_path_is_forbidden_tmp(const char *path) {
         norm[j++] = path[i];
     }
     norm[j] = '\0';
-    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    static const char *const k_bad[] = { "/tmp", "/var/tmp" };
     for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
         const size_t n = strlen(k_bad[i]);
         if (j >= n && memcmp(norm, k_bad[i], n) == 0 && (j == n || norm[n] == '/')) {
             return true;
         }
     }
+    if (vl_path_has_prefix3(norm, j, "data", "local", "tmp")) return true;
     if (strstr(norm, "/../") != NULL || strcmp(norm, "..") == 0) return true;
     if (j >= 3u && strcmp(norm + j - 3u, "/..") == 0) return true;
     if (j >= 3u && strncmp(norm, "../", 3u) == 0) return true;
@@ -666,7 +682,6 @@ int q4_vlocr_validate_header(const q4_vlocr_header_t *hdr, uint64_t file_size) {
         hdr->page_align != Q4_VLOCR_PAGE_ALIGN ||
         hdr->reserved_id0 != 0u ||
         hdr->vit_reserved0 != 0u ||
-        hdr->llm_reserved0 != 0u ||
         hdr->llm_reserved1 != 0u ||
         hdr->total_file_bytes != file_size) {
         return Q4_VLOCR_ERR_FORMAT;
@@ -732,7 +747,9 @@ int q4_vlocr_validate_header(const q4_vlocr_header_t *hdr, uint64_t file_size) {
         hdr->gdn_v_heads == 0u || hdr->gdn_v_heads > 128u ||
         hdr->gdn_k_dim == 0u || hdr->gdn_k_dim > 512u ||
         hdr->gdn_v_dim == 0u || hdr->gdn_v_dim > 512u ||
-        hdr->gdn_conv_kernel == 0u || hdr->gdn_conv_kernel > 16u) {
+        hdr->gdn_conv_kernel == 0u || hdr->gdn_conv_kernel > 16u ||
+        hdr->im_end_token_id < -1 ||
+        (hdr->im_end_token_id > 0 && (uint32_t)hdr->im_end_token_id >= hdr->vocab_size)) {
         return Q4_VLOCR_ERR_FORMAT;
     }
     {
@@ -3591,6 +3608,7 @@ struct q4_vlocr_engine {
     uint32_t              *tok_offsets;     /* [tok_count + 1] */
     const uint8_t         *tok_blob;        /* points into meta_buf */
     size_t                 tok_blob_len;
+    int32_t                resolved_im_end_token_id; /* header -> tok_table "<|im_end|>" -> safe fallback */
 
     /* LLM weights */
     vl_weight_view_t       token_embd;
@@ -3972,6 +3990,37 @@ int q4_vlocr_open(const char *q4vo_path,
         eng->tok_count    = tcnt;
         eng->tok_blob     = tt + 8u + off_bytes;
         eng->tok_blob_len = blob_len;
+    }
+
+    /* Resolve <|im_end|> stop token ID from container metadata / embedded token table;
+     * only fall back to canonical Qwen3.5 ID (248046) when metadata omits it on a Qwen3.5 vocab. */
+    eng->resolved_im_end_token_id = -1;
+    if (eng->hdr.im_end_token_id > 0) {
+        eng->resolved_im_end_token_id = eng->hdr.im_end_token_id;
+    } else if (eng->hdr.im_end_token_id == 0) {
+        if (eng->tok_count > 0u && eng->tok_offsets && eng->tok_blob) {
+            static const char k_im_end[] = "<|im_end|>";
+            const size_t k_len = sizeof(k_im_end) - 1u;
+            for (uint32_t ti = 0u; ti < eng->tok_count; ti++) {
+                const uint32_t o0 = eng->tok_offsets[ti];
+                const uint32_t o1 = eng->tok_offsets[ti + 1u];
+                if ((size_t)(o1 - o0) == k_len &&
+                    memcmp(eng->tok_blob + o0, k_im_end, k_len) == 0) {
+                    const int32_t cid = (eng->pruned_to_canon && ti < eng->hdr.pruned_vocab_size)
+                                      ? (int32_t)eng->pruned_to_canon[ti]
+                                      : (int32_t)ti;
+                    eng->resolved_im_end_token_id = cid;
+                    break;
+                }
+            }
+        }
+        if (eng->resolved_im_end_token_id < 0 &&
+            (eng->hdr.eos_token_id == 248044 ||
+             eng->hdr.eos_token_id == Q4_VLOCR_IM_END_TOKEN_ID ||
+             eng->hdr.im_start_token_id == 248045) &&
+            eng->hdr.vocab_size > (uint32_t)Q4_VLOCR_IM_END_TOKEN_ID) {
+            eng->resolved_im_end_token_id = Q4_VLOCR_IM_END_TOKEN_ID;
+        }
     }
 
     /* 6. Streaming FIPS 180-4 SHA-256 verification (fail-closed; 0 B ViT mmap retained!)
@@ -7199,8 +7248,11 @@ static bool vl_sb_append(vl_strbuf_t *sb, const char *s, size_t n) {
 static bool vl_is_stop_token(const q4_vlocr_engine_t *eng,
                              const q4_vlocr_gen_opts_t *go,
                              int32_t tok_id) {
-    if (go->stop_on_eos && tok_id == eng->hdr.eos_token_id) return true;
-    if (go->stop_on_im_end && tok_id == Q4_VLOCR_IM_END_TOKEN_ID) return true;
+    if (go->stop_on_eos && eng->hdr.eos_token_id >= 0 && tok_id == eng->hdr.eos_token_id) return true;
+    if (go->stop_on_im_end && eng->resolved_im_end_token_id >= 0 &&
+        tok_id == eng->resolved_im_end_token_id) {
+        return true;
+    }
     const uint32_t n_extra = (go->n_stop_tokens <= Q4_VLOCR_MAX_STOP_TOKENS)
                            ? go->n_stop_tokens : Q4_VLOCR_MAX_STOP_TOKENS;
     for (uint32_t i = 0u; i < n_extra; i++) {

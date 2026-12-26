@@ -24,12 +24,23 @@
  *      fail-closed early exit on cold UFS miss, EOS, stop-token, preemption,
  *      rare >64K embedding miss, SPSC ring full, or <= 1.5 s deadline.
  */
+#if !defined(__hexagon__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "q4_spec_wave.h"
 
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__hexagon__)
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
+#endif
 
 #ifdef __hexagon__
 #if defined(Q4_HEXAGON_SIM)
@@ -97,6 +108,46 @@ float q4_wave_sm8850_unique_experts(uint32_t k) {
     return k_sm8850_unique_experts[k];
 }
 
+float q4_wave_unique_experts_analytical(uint32_t k, uint32_t n_experts, uint32_t top_k) {
+    if (k == 0u || n_experts == 0u || top_k == 0u) return 0.0f;
+    if (top_k >= n_experts) return (float)n_experts;
+    if (k == 1u) return (float)top_k;
+    const double p_miss = 1.0 - ((double)top_k / (double)n_experts);
+    const double u = (double)n_experts * (1.0 - pow(p_miss, (double)k));
+    return wave_clampf((float)u, (float)top_k, (float)n_experts);
+}
+
+static uint64_t wave_draw_runtime_seed(uint32_t wave_id, uint64_t t_us, uint64_t pcycles) {
+    uint64_t v = 0ULL;
+#if !defined(__hexagon__)
+    bool got = false;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) == (long)sizeof(v)) got = true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+    got = true;
+#endif
+    if (!got) {
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            if (read(rfd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0ULL;
+            close(rfd);
+        }
+    }
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    v ^= (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+       ^ ((uint64_t)getpid() << 32u);
+#endif
+    static Q4_WAVE_ATOMIC_U32 s_wave_ent_ctr = 0u;
+    uint32_t seq = atomic_fetch_add_explicit(&s_wave_ent_ctr, 1u, memory_order_relaxed) + 1u;
+    uint64_t z = v ^ t_us ^ pcycles
+               ^ ((uint64_t)wave_id * 0xD1B54A32D192ED03ULL)
+               ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL);
+    uint64_t out = q4_wave_splitmix64(&z);
+    return (out != 0ULL) ? out : 0xA0761D6478BD642FULL;
+}
+
 int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
                        const float *slot_confs,
                        uint32_t n_confs,
@@ -132,6 +183,11 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
                             ? cfg->draft_stage2_ms
                             : 4.30f;
     const float accept_ema = wave_clampf(cfg->accept_rate_ema, 0.05f, 0.995f);
+    const float n_layers = (cfg->n_layers > 0u) ? (float)cfg->n_layers : 40.0f;
+    const float exp_kib  = (cfg->expert_kib > 0u) ? (float)cfg->expert_kib : 592.0f;
+    const float ddr_bw   = (isfinite(cfg->ddr_bw_gbps) && cfg->ddr_bw_gbps > 1.0f)
+                               ? cfg->ddr_bw_gbps
+                               : 62.46f;
 
     /* Build cumulative prefix survival S[j] = prod_{i=0}^{j} p_hat[i] for j=0..14.
      * When only Stage-1 confidences (n_confs > 0, e.g. 7) are available so far,
@@ -183,7 +239,7 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
     uint32_t best_k = min_k;
     float best_rate = -1.0f;
     float best_eal = 1.0f;
-    float best_ms = dense_ms + (185.0f * 1.048576f / 62.46f);
+    float best_ms = dense_ms + ((n_layers * 8.0f * (exp_kib / 1024.0f)) * 1.048576f / ddr_bw);
     float rate_at_16 = -1.0f;
     float eal_at_16 = 0.0f;
     float ms_at_16 = 0.0f;
@@ -206,10 +262,10 @@ int q4_wave_schedule_k(const q4_wave_dspark_cfg_t *cfg,
             eal_k += surv[j];
         }
 
-        /* Exact SM8850 V7 fq1p5 (592 KiB/exp) MoE DDR + UFS + draft time model */
+        /* Model-driven MoE DDR + UFS + draft time model (defaults to calibrated roofline if unset) */
         const float u_k = q4_wave_sm8850_unique_experts(k);
-        const float moe_mib = 40.0f * u_k * (592.0f / 1024.0f);
-        const float t_ddr = dense_ms + (moe_mib * 1.048576f / 62.46f);
+        const float moe_mib = n_layers * u_k * (exp_kib / 1024.0f);
+        const float t_ddr = dense_ms + (moe_mib * 1.048576f / ddr_bw);
         const float t_ufs = (eff_miss_frac > 0.0f)
                                 ? ((moe_mib * eff_miss_frac * 1.048576f) / ufs_bw)
                                 : 0.0f;
@@ -823,6 +879,9 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
 
     const uint64_t t_start_us = ops->now_us ? ops->now_us(ops_user) : 0ULL;
     const uint64_t p_start = ops->read_pcycles ? ops->read_pcycles(ops_user) : q4_wave_default_pcycles();
+    const uint64_t eff_base_seed = (shm->sample_cfg.base_seed != 0ULL)
+                                       ? shm->sample_cfg.base_seed
+                                       : wave_draw_runtime_seed(shm->ctrl.wave_id, t_start_us, p_start);
 
 #if !defined(__hexagon__) || defined(Q4_HEXAGON_SIM)
     atomic_store_explicit(&shm->ctrl.dsp_state, (uint32_t)Q4_WAVE_DSP_RUNNING, memory_order_release);
@@ -878,11 +937,11 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
         memset(tr, 0, sizeof(*tr));
         tr->step_idx = step;
 
-        /* 5. Seed deterministic xoshiro128** per-step PRNG */
+        /* 5. Seed xoshiro128** per-step PRNG (deterministic if base_seed!=0, live entropy if 0) */
         q4_xoshiro128ss_t step_rng;
-        q4_xoshiro128ss_seed(&step_rng, shm->sample_cfg.base_seed, shm->ctrl.wave_id, step);
+        q4_xoshiro128ss_seed(&step_rng, eff_base_seed, shm->ctrl.wave_id, step);
         const uint64_t step_seed = wave_derive_slot_seed(
-            shm->sample_cfg.base_seed, shm->ctrl.wave_id, step, 0xFFFFu);
+            eff_base_seed, shm->ctrl.wave_id, step, 0xFFFFu);
 
         const uint32_t rem_tokens = max_new_tokens - total_emitted;
         uint32_t max_k_allowed = dspark_live.max_k;
@@ -1524,15 +1583,20 @@ static void wave_eval_tree_candidate(const q4_wave_dspark_cfg_t *cfg,
         eff_miss_frac = wave_clampf(lut_cov * l0_cold_frac + (1.0f - lut_cov) * ema_miss_frac, 0.0f, 1.0f);
     }
 
-    const float moe_mib = 40.0f * e_union * (592.0f / 1024.0f);
-    const float t_ddr = dense_ms + (moe_mib * 1.048576f / 62.46f);
-    /* Add exact L0 cold-miss burst penalty + 39-layer scaled UFS spill */
+    const float n_layers = (cfg->n_layers > 0u) ? (float)cfg->n_layers : 40.0f;
+    const float exp_kib  = (cfg->expert_kib > 0u) ? (float)cfg->expert_kib : 592.0f;
+    const float ddr_bw   = (isfinite(cfg->ddr_bw_gbps) && cfg->ddr_bw_gbps > 1.0f)
+                               ? cfg->ddr_bw_gbps
+                               : 62.46f;
+    const float moe_mib = n_layers * e_union * (exp_kib / 1024.0f);
+    const float t_ddr = dense_ms + (moe_mib * 1.048576f / ddr_bw);
+    /* Add exact L0 cold-miss burst penalty + remaining-layer scaled UFS spill */
     float t_ufs = 0.0f;
     if (enable_bigmomo && !is_16gb) {
         t_ufs = (moe_mib * eff_miss_frac * 1.048576f) / ufs_bw;
         if (l0_lut && l0_hot_bm && l0_cold_cnt > 0u) {
-            /* Direct Layer-0 exact cold UFS read cost (592 KiB/expert) */
-            const float l0_cold_mib = (float)l0_cold_cnt * (592.0f / 1024.0f);
+            /* Direct Layer-0 exact cold UFS read cost */
+            const float l0_cold_mib = (float)l0_cold_cnt * (exp_kib / 1024.0f);
             t_ufs += (l0_cold_mib * 1.048576f) / ufs_bw;
         }
     }

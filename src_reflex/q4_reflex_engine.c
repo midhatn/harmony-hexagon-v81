@@ -26,6 +26,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(__clang__)
@@ -92,8 +96,32 @@ typedef struct rf_slot_state {
     uint64_t          state_bytes;
 } rf_slot_state_t;
 
-#define Q4_RF_DEFAULT_RNG_SEED  0x517CC1B727220A95ULL
 #define Q4_RF_PACE_SLICE_NS     500000ULL /* 0.5 ms sleep slices for < 1 ms cancel wakeup */
+
+uint64_t q4_reflex_resolve_seed(uint64_t requested_seed) {
+    if (requested_seed != 0ULL) return requested_seed;
+    uint64_t v = 0ULL;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) != (long)sizeof(v)) {
+        v = 0ULL;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+#endif
+    static _Atomic uint64_t s_rf_ent_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_rf_ent_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t mix = v
+                 ^ q4_reflex_now_ns()
+                 ^ (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+                 ^ ((uint64_t)getpid() << 32u)
+                 ^ (seq * 0x9E3779B97F4A7C15ULL);
+    mix = (mix ^ (mix >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    mix = (mix ^ (mix >> 27u)) * 0x94D049BB133111EBULL;
+    mix ^= (mix >> 31u);
+    return (mix != 0ULL) ? mix : 0xA0761D6478BD642FULL;
+}
 
 struct q4_reflex_engine {
     q4_rf_header_t      hdr;
@@ -278,7 +306,7 @@ void q4_reflex_sample_cfg_default(q4_reflex_sample_cfg_t *scfg) {
     scfg->temperature    = 0.0f; /* deterministic greedy default */
     scfg->top_k          = 0u;
     scfg->top_p          = 1.0f;
-    scfg->seed           = 0x9E3779B97F4A7C15ULL;
+    scfg->seed           = 0ULL; /* 0 = draw live OS entropy when stochastic */
     scfg->repeat_penalty = 0.0f;
     scfg->repeat_last_n  = 64u;
 }
@@ -446,7 +474,7 @@ int q4_reflex_open(const char *q4rf_path,
     atomic_init(&eng->last_decode_ts_ns, 0ULL);
     eng->active_slot = -1;
     eng->backend     = q4_reflex_detect_backend();
-    eng->rng_state   = Q4_RF_DEFAULT_RNG_SEED;
+    eng->rng_state   = q4_reflex_resolve_seed(0ULL);
 
     /* 1. Open and map/read container file */
     int fd = open(q4rf_path, O_RDONLY);
@@ -986,7 +1014,7 @@ int q4_reflex_slot_create(q4_reflex_engine_t *eng, int32_t *out_slot_id) {
     slot->desynced       = false;
     slot->layers         = layers;
     slot->pos            = 0u;
-    slot->rng_state      = Q4_RF_DEFAULT_RNG_SEED;
+    slot->rng_state      = q4_reflex_resolve_seed(0ULL);
     slot->last_active_ns = q4_reflex_now_ns();
     slot->state_bytes    = bytes;
 
@@ -1011,7 +1039,7 @@ int q4_reflex_slot_reset(q4_reflex_engine_t *eng, int32_t slot_id) {
     rf_slot_zero_layers(eng, slot->layers);
     slot->desynced  = false;
     slot->pos       = 0u;
-    slot->rng_state = Q4_RF_DEFAULT_RNG_SEED;
+    slot->rng_state = q4_reflex_resolve_seed(0ULL);
     if (slot_id == eng->active_slot) {
         eng->pos       = 0u;
         eng->rng_state = slot->rng_state;
@@ -1886,6 +1914,8 @@ int q4_reflex_step(q4_reflex_engine_t *eng,
     if (out_next_token) {
         if (sample_opt && sample_opt->seed != 0ULL) {
             eng->rng_state = sample_opt->seed;
+        } else if (eng->rng_state == 0ULL) {
+            eng->rng_state = q4_reflex_resolve_seed(0ULL);
         }
         const uint32_t pidx = rf_sample_pruned_idx(eng, sample_opt);
         *out_next_token = q4_reflex_pruned_to_canonical(eng, pidx);
@@ -1949,9 +1979,13 @@ static bool rf_is_stop_token(const q4_reflex_engine_t *eng,
     if (eng->hdr.eos_token_id >= 0 && tok == eng->hdr.eos_token_id) {
         return true;
     }
-    /* Qwen3.5 ChatML uses <|im_end|> (248046) alongside <|endoftext|> (248044). */
-    if (eng->hdr.eos_token_id == Q4_RF_QWEN35_EOS_TOKEN_ID &&
-        tok == Q4_RF_QWEN35_IM_END_ID) {
+    /* Header-driven <|im_end|> stop token (only fall back to canonical Qwen3.5 248046
+     * when legacy v1 header left im_end_token_id == 0 on a Qwen3.5 EOS header). */
+    if (eng->hdr.im_end_token_id > 0) {
+        if (tok == eng->hdr.im_end_token_id) return true;
+    } else if (eng->hdr.im_end_token_id == 0 &&
+               eng->hdr.eos_token_id == Q4_RF_QWEN35_EOS_TOKEN_ID &&
+               tok == Q4_RF_QWEN35_IM_END_ID) {
         return true;
     }
     if (scfg && scfg->n_stop_tokens > 0u) {
@@ -2041,12 +2075,12 @@ int q4_reflex_generate(q4_reflex_engine_t *eng,
     q4_reflex_sample_cfg_t step_scfg;
     const q4_reflex_sample_cfg_t *step_scfg_ptr = NULL;
     if (sample_opt) {
-        if (sample_opt->seed != 0ULL) {
-            eng->rng_state = sample_opt->seed;
-        }
+        eng->rng_state = q4_reflex_resolve_seed(sample_opt->seed);
         step_scfg = *sample_opt;
         step_scfg.seed = 0ULL; /* seeded once above; keep advancing RNG across steps */
         step_scfg_ptr = &step_scfg;
+    } else {
+        eng->rng_state = q4_reflex_resolve_seed(0ULL);
     }
 
     int rc = q4_reflex_prefill(eng, prompt_ids, n_prompt, NULL, 0u);

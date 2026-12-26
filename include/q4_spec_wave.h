@@ -270,7 +270,9 @@ typedef struct q4_wave_dspark_cfg_s {
     float    ram_hit_rate_ema;        /* @44  [0..1] (1.0 on 16GB, ~0.65 on 8GB) */
     float    accept_rate_ema;         /* @48  [0..1] running draft acceptance rate */
     float    cold_miss_spike_penalty; /* @52  Extra BigMoMo miss-frac boost per cold miss */
-    uint32_t reserved[2];             /* @56..63 */
+    float    ddr_bw_gbps;             /* @56  Calibrated DDR BW GB/s (0 => default 62.46) */
+    uint16_t n_layers;                /* @60  Model trunk layer count (0 => default 40) */
+    uint16_t expert_kib;              /* @62  Expert weight footprint KiB (0 => default 592) */
 } q4_wave_dspark_cfg_t;
 
 Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_dspark_cfg_t) == 64u,
@@ -440,7 +442,7 @@ static inline void q4_wave_sample_cfg_default(q4_wave_sample_cfg_t *cfg, uint32_
     cfg->top_p = 0.95f;
     cfg->min_p = 0.0f;
     cfg->eos_token_id = Q4_SPEC_WAVE_DEFAULT_EOS;
-    cfg->base_seed = 0x20261225ULL;
+    cfg->base_seed = 0ULL; /* 0 = draw live runtime/OS entropy; non-zero = deterministic */
     cfg->n_stop_tokens = 0u;
     cfg->vocab_size = vocab_size;
     cfg->flags = 0u;
@@ -472,8 +474,9 @@ static inline void q4_wave_dspark_cfg_default(q4_wave_dspark_cfg_t *cfg, bool is
     cfg->ram_hit_rate_ema = is_16gb_resident ? 1.0f : 0.65f;
     cfg->accept_rate_ema = 0.75f;
     cfg->cold_miss_spike_penalty = 0.12f;
-    cfg->reserved[0] = 0u;
-    cfg->reserved[1] = 0u;
+    cfg->ddr_bw_gbps = 0.0f;         /* 0 => fallback calibrated roofline; set from live telemetry */
+    cfg->n_layers = 0u;              /* 0 => fallback 40; set from loaded .q4 header */
+    cfg->expert_kib = 0u;            /* 0 => fallback 592 KiB; set from loaded .q4 header */
 }
 
 /* =========================================================================

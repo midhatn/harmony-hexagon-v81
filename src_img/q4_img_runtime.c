@@ -18,6 +18,7 @@
 #include "q4_img_flux2k_v8.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -25,6 +26,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -247,6 +253,36 @@ static float splitmix_u01(uint64_t *state) {
     if (u < 1e-7f) u = 1e-7f;
     if (u > 1.0f - 1e-7f) u = 1.0f - 1e-7f;
     return u;
+}
+
+uint64_t q4_img_resolve_seed(int64_t requested_seed) {
+    if (requested_seed > 0LL) return (uint64_t)requested_seed;
+    uint64_t v = 0ULL;
+    bool got = false;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) == (long)sizeof(v)) got = true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+    got = true;
+#endif
+    if (!got) {
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd >= 0) {
+            if (read(rfd, &v, sizeof(v)) != (ssize_t)sizeof(v)) v = 0ULL;
+            close(rfd);
+        }
+    }
+    static _Atomic uint64_t s_img_ent_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_img_ent_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t st = v
+                ^ q4_img_now_ns()
+                ^ (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+                ^ ((uint64_t)getpid() << 32u)
+                ^ (seq * 0x9E3779B97F4A7C15ULL);
+    uint64_t out = splitmix64_next(&st);
+    return (out != 0ULL) ? out : 0xA0761D6478BD642FULL;
 }
 
 static void init_gaussian_latents(float *latents, size_t n, uint64_t seed) {
@@ -843,7 +879,12 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                 eng_set_err(eng, "Stage 1 Ming TE requires mllm_tokenizer.json (--tokenizer or sibling file)");
                 return Q4_IMG_ERR_ARG;
             }
-            const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
+            if (!req->prompt || !req->prompt[0]) {
+                free(prompt_ids);
+                eng_set_err(eng, "Stage 1 Ming TE requires a non-empty prompt");
+                return Q4_IMG_ERR_ARG;
+            }
+            const char *pstr = req->prompt;
             const char *enc_str = pstr;
             char *fmt_buf = NULL;
             if (!req->ming_raw_prompt) {
@@ -1071,10 +1112,11 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
             free(li);
         }
     }
+    const uint64_t resolved_seed = q4_img_resolve_seed(req->seed);
     if (!loaded_init_lat) {
         const uint64_t eff_seed = has_ref_image
-                                ? ((uint64_t)req->seed ^ 0x9E3779B97F4A7C15ULL)
-                                : (uint64_t)req->seed;
+                                ? (resolved_seed ^ 0x9E3779B97F4A7C15ULL)
+                                : resolved_seed;
         init_gaussian_latents(latents_chw, n_lat_el, eff_seed);
     }
 
@@ -1445,6 +1487,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
         out_stats->sched_active_steps     = sched.active_steps;
         out_stats->te_used_vision         = te_used_vision;
         out_stats->layers_generated       = (rc == Q4_IMG_OK) ? g_cnt : 0u;
+        out_stats->seed_used              = resolved_seed;
     }
     if (rc == Q4_IMG_ERR_PREEMPTED &&
         atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
@@ -1533,7 +1576,11 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 eng_set_err(eng, "Stage 1 Qwen3 TE requires flux2_qwen3_tokenizer.json (--tokenizer or sibling file)");
                 return Q4_IMG_ERR_ARG;
             }
-            const char *pstr = (req->prompt && req->prompt[0]) ? req->prompt : "A sunlit stone courtyard";
+            if (!req->prompt || !req->prompt[0]) {
+                eng_set_err(eng, "Stage 1 Qwen3 TE requires a non-empty prompt");
+                return Q4_IMG_ERR_ARG;
+            }
+            const char *pstr = req->prompt;
             rc = q4_img_qwen3_bpe_encode_padded(tok_path, pstr, token_ids, &n_valid);
             if (rc != Q4_IMG_OK || n_valid == 0u) {
                 eng_set_err(eng, "Stage 1 Qwen3 TE prompt tokenization failed");
@@ -1683,8 +1730,9 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
             free(li);
         }
     }
+    const uint64_t resolved_seed = q4_img_resolve_seed(req->seed);
     if (!loaded_init_lat) {
-        init_gaussian_latents(latents_chw, n_lat_el, (uint64_t)req->seed);
+        init_gaussian_latents(latents_chw, n_lat_el, resolved_seed);
     }
 
     q4_img_flux2_dit_t *fdit = NULL;
@@ -1979,6 +2027,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         out_stats->vtcm_yield_ms          = vtcm_yield_ms;
         out_stats->output_is_rgba         = false;
         out_stats->sched_active_steps     = sched.active_steps;
+        out_stats->seed_used              = resolved_seed;
     }
     if (rc == Q4_IMG_ERR_PREEMPTED &&
         atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
@@ -2037,11 +2086,23 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     uint32_t steps = (req->steps > 0u) ? req->steps : (dh->default_steps ? dh->default_steps : 8u);
     if (steps > 64u) steps = 64u;
 
+    const bool has_explicit_cond =
+        (req->token_ids_csv && req->token_ids_csv[0]) ||
+        (req->load_stage_dir && req->load_stage_dir[0]);
+
     /* Real 3-stage Ming-Image-0.2-Design & FLUX.2-klein-4B neural execution (ZERO stand-in!) */
     if (q4_img_ming_dit_file_valid(eng->dit)) {
+        if (!has_explicit_cond && (!req->prompt || !req->prompt[0])) {
+            eng_set_err(eng, "q4_img_engine_generate: prompt must be non-empty");
+            return Q4_IMG_ERR_ARG;
+        }
         return run_ming_image_02_generate(eng, req, width, height, steps, t_total0, out_stats);
     }
     if (q4_img_flux2_dit_file_valid(eng->dit)) {
+        if (!has_explicit_cond && (!req->prompt || !req->prompt[0])) {
+            eng_set_err(eng, "q4_img_engine_generate: prompt must be non-empty");
+            return Q4_IMG_ERR_ARG;
+        }
         return run_flux2_klein_4b_generate(eng, req, width, height, steps, t_total0, out_stats);
     }
 

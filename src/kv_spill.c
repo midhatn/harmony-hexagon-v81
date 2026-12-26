@@ -40,13 +40,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #endif
 #include <unistd.h>
 
 #ifndef O_DIRECT
 #define O_DIRECT 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
 #endif
 
 #define Q4_KV_PAGE_TOKS      64u    /* 16 QSA indexer blocks of R=4 tokens */
@@ -298,31 +304,109 @@ static void kv_zero_block_planar(uint32_t kb, uint32_t vb, uint32_t sb,
     if (out_s && sb) memset(out_s + base_tok * sb, 0, (size_t)Q4_KV_BLOCK_RATIO * sb);
 }
 
+static uint64_t kv_temp_entropy_u64(void) {
+    uint64_t v = 0ULL;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &v, sizeof(v), 0u) != (long)sizeof(v)) {
+        v = 0ULL;
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&v, sizeof(v));
+#endif
+    static _Atomic uint64_t s_ctr = 0ULL;
+    uint64_t seq = atomic_fetch_add_explicit(&s_ctr, 1ULL, memory_order_relaxed) + 1ULL;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec tr = { 0, 0 };
+    (void)clock_gettime(CLOCK_REALTIME, &tr);
+    v ^= (((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec)
+       ^ (((uint64_t)tr.tv_sec * 1000000000ULL) + (uint64_t)tr.tv_nsec)
+       ^ ((uint64_t)getpid() << 32u)
+       ^ (seq * 0x9E3779B97F4A7C15ULL);
+    v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    v = (v ^ (v >> 27u)) * 0x94D049BB133111EBULL;
+    v ^= (v >> 31u);
+    return (v != 0ULL) ? v : 0xA0761D6478BD642FULL;
+}
+
+static const char *kv_resolve_temp_dir(void) {
+    const char *d = getenv("HARMONY_CACHE_DIR");
+    if (d && d[0]) return d;
+    d = getenv("TMPDIR");
+    if (d && d[0]) return d;
+#if defined(__ANDROID__)
+    /* Fail closed on Android when no app-private cache/TMPDIR is configured */
+    return NULL;
+#else
+    return "/tmp";
+#endif
+}
+
+static int kv_open_exclusive_nofollow(const char *path, bool try_o_direct, bool *out_o_direct) {
+    if (out_o_direct) *out_o_direct = false;
+    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
+#if O_DIRECT != 0
+    if (try_o_direct) {
+        int fd = open(path, base_flags | O_DIRECT, 0600);
+        if (fd >= 0) {
+            if (out_o_direct) *out_o_direct = true;
+            return fd;
+        }
+        if (errno == EEXIST || errno == ELOOP || errno == ENOENT || errno == EACCES) {
+            return -1;
+        }
+    }
+#else
+    (void)try_o_direct;
+#endif
+    return open(path, base_flags, 0600);
+}
+
 static int ensure_spill_file(q4_kv_cache_t *kv) {
     if (kv->spill_fd >= 0) return 0;
+
+    int fd = -1;
+    bool od = false;
     if (!kv->spill_path[0]) {
-        /* Issue #173 [CORE-5]: prefer TMPDIR on Android where /tmp is non-writable */
-        const char *tmp_dir = getenv("TMPDIR");
-        if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
-        snprintf(kv->spill_path, sizeof(kv->spill_path),
-                 "%s/q4_kv_spill_%d.bin", tmp_dir, (int)getpid());
-        kv->owns_spill_file = true;
-    }
-#if O_DIRECT != 0
-    int fd = open(kv->spill_path, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0600);
-    if (fd >= 0) {
-        kv->spill_fd = fd;
-        kv->spill_o_direct = true;
-        if (kv->want_unlink_on_open && unlink(kv->spill_path) == 0) {
-            kv->unlinked_on_open = true;
+        const char *tmp_dir = kv_resolve_temp_dir();
+        if (!tmp_dir) return -1;
+        for (int attempt = 0; attempt < 32; attempt++) {
+            uint64_t rnd = kv_temp_entropy_u64();
+            int wr = snprintf(kv->spill_path, sizeof(kv->spill_path),
+                              "%s/q4_kv_spill_%016llx.bin",
+                              tmp_dir, (unsigned long long)rnd);
+            if (wr <= 0 || (size_t)wr >= sizeof(kv->spill_path)) {
+                kv->spill_path[0] = '\0';
+                return -1;
+            }
+            fd = kv_open_exclusive_nofollow(kv->spill_path, true, &od);
+            if (fd >= 0) {
+                kv->owns_spill_file = true;
+                break;
+            }
+            if (errno != EEXIST) {
+                kv->spill_path[0] = '\0';
+                return -1;
+            }
         }
-        return 0;
+        if (fd < 0) {
+            kv->spill_path[0] = '\0';
+            return -1;
+        }
+    } else {
+        struct stat st;
+        if (lstat(kv->spill_path, &st) == 0) {
+            if (!S_ISREG(st.st_mode)) return -1; /* Reject symlinks / FIFOs / dirs */
+            if (unlink(kv->spill_path) != 0) return -1;
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+        fd = kv_open_exclusive_nofollow(kv->spill_path, true, &od);
+        if (fd < 0) return -1;
     }
-#endif
-    int fd2 = open(kv->spill_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
-    if (fd2 < 0) return -1;
-    kv->spill_fd = fd2;
-    kv->spill_o_direct = false;
+
+    kv->spill_fd = fd;
+    kv->spill_o_direct = od;
     if (kv->want_unlink_on_open && unlink(kv->spill_path) == 0) {
         kv->unlinked_on_open = true;
     }
@@ -516,8 +600,11 @@ q4_kv_cache_t *q4_kv_create(uint32_t n_layers, uint32_t max_ctx,
     kv->lru_head           = Q4_KV_INVALID_U32;
     kv->lru_tail           = Q4_KV_INVALID_U32;
     if (spill_path && spill_path[0]) {
-        /* Delete any stale orphan spill file left by an earlier SIGKILL/lmkd crash */
-        (void)unlink(spill_path);
+        /* Delete any stale regular orphan spill file (NEVER unlink a symlink!) */
+        struct stat st;
+        if (lstat(spill_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            (void)unlink(spill_path);
+        }
         snprintf(kv->spill_path, sizeof(kv->spill_path), "%s", spill_path);
         kv->owns_spill_file = true;
     }

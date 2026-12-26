@@ -294,8 +294,8 @@ static void test_mrope_reference_vectors(void) {
         opts.allow_trailing_pad = true;
 
         const int32_t tokens[13] = { 9, 1, 2, 2, 2, 2, 8, 1, 3, 3, 3, 3, 7 };
-        const q4_vis_span_t img_spans[1] = { { 1u, 2u, 2u, NULL } };
-        const q4_vis_span_t vid_spans[1] = { { 2u, 1u, 2u, NULL } };
+        const q4_vis_span_t img_spans[1] = { { 1u, 2u, 2u, NULL, 0u } };
+        const q4_vis_span_t vid_spans[1] = { { 2u, 1u, 2u, NULL, 0u } };
         const int32_t expected[13][3] = {
             { 0, 0, 0 }, { 1, 1, 1 }, { 2, 2, 2 }, { 2, 2, 3 }, { 2, 3, 2 }, { 2, 3, 3 },
             { 4, 4, 4 }, { 5, 5, 5 }, { 6, 6, 6 }, { 6, 6, 7 }, { 7, 6, 6 }, { 7, 6, 7 },
@@ -324,8 +324,8 @@ static void test_mrope_reference_vectors(void) {
         opts.tok_video_pad    = 3;
         opts.allow_trailing_pad = true;
 
-        const q4_vis_span_t vid_grid[1] = { { 2u, 1u, 2u, NULL } };
-        const q4_vis_span_t img_grid[1] = { { 1u, 2u, 2u, NULL } };
+        const q4_vis_span_t vid_grid[1] = { { 2u, 1u, 2u, NULL, 0u } };
+        const q4_vis_span_t img_grid[1] = { { 1u, 2u, 2u, NULL, 0u } };
         const int32_t ts_toks[7] = { 1, 3, 3, 42, 1, 3, 3 };
         const int32_t exp_ts[7][3] = {
             { 0, 0, 0 }, { 1, 1, 1 }, { 1, 1, 2 }, { 3, 3, 3 },
@@ -372,7 +372,7 @@ static void test_mrope_reference_vectors(void) {
         bad_ids.tok_image_pad = bad_ids.tok_video_pad;
         CHECK(q4_vis_build_pos3d_ex(ts_toks, 7u, NULL, 0u, vid_grid, 1u, &bad_ids, pos3d, &delta) != 0,
               "T1.2h rejects duplicate token IDs");
-        const q4_vis_span_t zero_t[1] = { { 0u, 1u, 2u, NULL } };
+        const q4_vis_span_t zero_t[1] = { { 0u, 1u, 2u, NULL, 0u } };
         CHECK(q4_vis_build_pos3d_ex(ts_toks, 7u, NULL, 0u, zero_t, 1u, &opts, pos3d, &delta) != 0,
               "T1.2i rejects grid_t==0 in q4_vis_build_pos3d_ex");
     }
@@ -431,7 +431,7 @@ static void test_qwen4_mixed_multiframe_mrope(void) {
         for (int j = 0; j < 24; j++) toks[2 + j] = VP;
         toks[26] = VE; toks[27] = 11;
 
-        q4_vis_span_t vsp = { 4u, 2u, 3u, emb_v };
+        q4_vis_span_t vsp = { 4u, 2u, 3u, emb_v, 8u };
         int32_t pos_ex[28 * 3], pos_leg[28 * 3];
         int32_t d_ex = 0, d_leg = 0;
         q4_vis_mrope_opts_t mo; q4_vis_mrope_opts_default(&mo);
@@ -479,7 +479,7 @@ static void test_qwen4_mixed_multiframe_mrope(void) {
             vemb.data = emb_2048; vemb.grid_t = 4u; vemb.grid_y = 2u; vemb.grid_x = 3u;
             vemb.n_tokens = 24u; vemb.out_dim = Q4_VIS_OUT_HIDDEN_SIZE;
 
-            q4_vis_span_t sp_unexp = { 4u, 2u, 3u, emb_2048 };
+            q4_vis_span_t sp_unexp = { 4u, 2u, 3u, emb_2048, Q4_VIS_OUT_HIDDEN_SIZE };
             q4_vis_span_t sp_exp[4];
             int nsp = q4_vis_expand_emb_to_spans(&vemb, sp_exp, 4u);
 
@@ -523,8 +523,8 @@ static void test_qwen4_mixed_multiframe_mrope(void) {
             v1_emb[i] = 300.0f + (float)i;
             i1_emb[i] = 400.0f + (float)i;
         }
-        q4_vis_span_t imgs[2] = { { 1u, 2u, 3u, i0_emb }, { 1u, 3u, 2u, i1_emb } };
-        q4_vis_span_t vids[2] = { { 2u, 2u, 2u, v0_emb }, { 3u, 1u, 2u, v1_emb } };
+        q4_vis_span_t imgs[2] = { { 1u, 2u, 3u, i0_emb, 4u }, { 1u, 3u, 2u, i1_emb, 4u } };
+        q4_vis_span_t vids[2] = { { 2u, 2u, 2u, v0_emb, 4u }, { 3u, 1u, 2u, v1_emb, 4u } };
 
         int32_t toks[64];
         uint32_t k = 0u;
@@ -569,13 +569,13 @@ static void test_qwen4_mixed_multiframe_mrope(void) {
 
         /* Legacy API must also reject missing <|vision_start|> and interrupted video */
         int32_t bad_nostart[6] = { 10, VP, VP, VP, VP, VE };
-        q4_vis_span_t sp_one = { 1u, 2u, 2u, v0_emb };
+        q4_vis_span_t sp_one = { 1u, 2u, 2u, v0_emb, 4u };
         CHECK(q4_vis_build_pos3d(bad_nostart, 6u, &sp_one, 1u, pos3d, &delta) != 0 &&
               q4_vis_map_prompt_embs(bad_nostart, 6u, &sp_one, 1u, rows) < 0,
               "T2.4 legacy q4_vis_build_pos3d & q4_vis_map_prompt_embs enforce <|vision_start|>");
 
         int32_t bad_interr[14] = { VS, VP, VP, VP, VP, VE, VS, IP, IP, IP, IP, IP, IP, VE };
-        q4_vis_span_t sp_mix[2] = { { 2u, 2u, 2u, v0_emb }, { 1u, 2u, 3u, i0_emb } };
+        q4_vis_span_t sp_mix[2] = { { 2u, 2u, 2u, v0_emb, 4u }, { 1u, 2u, 3u, i0_emb, 4u } };
         CHECK(q4_vis_build_pos3d(bad_interr, 14u, sp_mix, 2u, pos3d, &delta) != 0 &&
               q4_vis_map_prompt_embs(bad_interr, 14u, sp_mix, 2u, rows) < 0,
               "T2.5 legacy q4_vis_build_pos3d & q4_vis_map_prompt_embs reject interrupted video");
@@ -1122,8 +1122,8 @@ static void test_e2e_4f_8f_video_and_q4ve_roundtrip(void) {
         toks[k++] = VE;
         toks[k++] = 3;
 
-        q4_vis_span_t img_sp = { img_emb.grid_t, img_emb.grid_y, img_emb.grid_x, img_emb.data };
-        q4_vis_span_t vid_sp = { v8_rd.grid_t,   v8_rd.grid_y,   v8_rd.grid_x,   v8_rd.data };
+        q4_vis_span_t img_sp = { img_emb.grid_t, img_emb.grid_y, img_emb.grid_x, img_emb.data, img_emb.out_dim };
+        q4_vis_span_t vid_sp = { v8_rd.grid_t,   v8_rd.grid_y,   v8_rd.grid_x,   v8_rd.data,   v8_rd.out_dim };
         q4_vis_span_t flat_sp[2] = { vid_sp, img_sp };
 
         int32_t p_ex[27 * 3], p_leg[27 * 3];
@@ -1166,8 +1166,8 @@ static void test_e2e_4f_8f_video_and_q4ve_roundtrip(void) {
         }
         toks[k++] = 99;
 
-        q4_vis_span_t img_sp = { 1u, 2u, 2u, img_emb.data };
-        q4_vis_span_t vid_sp = { 4u, 2u, 2u, v8_rd.data };
+        q4_vis_span_t img_sp = { 1u, 2u, 2u, img_emb.data, img_emb.out_dim };
+        q4_vis_span_t vid_sp = { 4u, 2u, 2u, v8_rd.data,   v8_rd.out_dim };
         q4_vis_span_t exp_flat[5];
         exp_flat[0] = img_sp;
         int n_exp = q4_vis_expand_emb_to_spans(&v8_rd, exp_flat + 1, 4u);

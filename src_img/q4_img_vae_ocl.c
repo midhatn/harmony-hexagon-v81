@@ -1114,15 +1114,31 @@ typedef struct ocl_bin_hdr {
 
 static _Atomic uint32_t g_ocl_tmp_seq = 0u;
 
+static bool ocl_path_has_prefix3(const char *path,
+                                 const char *a, const char *b, const char *c) {
+    if (!path || path[0] != '/') return false;
+    const size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    const size_t need = 1u + la + 1u + lb + 1u + lc;
+    const size_t plen = strlen(path);
+    if (plen < need) return false;
+    const char *p = path + 1;
+    if (memcmp(p, a, la) != 0 || p[la] != '/') return false;
+    p += la + 1u;
+    if (memcmp(p, b, lb) != 0 || p[lb] != '/') return false;
+    p += lb + 1u;
+    return (memcmp(p, c, lc) == 0 && (plen == need || p[lc] == '/'));
+}
+
 static bool ocl_path_is_forbidden_tmp(const char *path) {
     if (!path || !path[0]) return true;
-    static const char *const k_bad[] = { "/tmp", "/var/tmp", "/data/local/tmp" };
+    static const char *const k_bad[] = { "/tmp", "/var/tmp" };
     for (size_t i = 0u; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
         const size_t n = strlen(k_bad[i]);
         if (strncmp(path, k_bad[i], n) == 0 && (path[n] == '\0' || path[n] == '/')) {
             return true;
         }
     }
+    if (ocl_path_has_prefix3(path, "data", "local", "tmp")) return true;
     if (strstr(path, "/../") != NULL || strcmp(path, "..") == 0) return true;
     const size_t plen = strlen(path);
     if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) return true;

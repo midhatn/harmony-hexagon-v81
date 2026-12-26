@@ -1287,12 +1287,26 @@ bool q4_vk_pipeline_cache_hdr_valid(const uint8_t *buf, size_t len,
     return true;
 }
 
+static bool qvk_path_matches_3(const char *dir, const char *a, const char *b, const char *c) {
+    if (!dir || dir[0] != '/') return false;
+    const size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    const size_t need = 1u + la + 1u + lb + 1u + lc;
+    const size_t dlen = strlen(dir);
+    if (dlen < need || dlen > need + 1u) return false;
+    const char *p = dir + 1u;
+    if (memcmp(p, a, la) != 0 || p[la] != '/') return false;
+    p += la + 1u;
+    if (memcmp(p, b, lb) != 0 || p[lb] != '/') return false;
+    p += lb + 1u;
+    if (memcmp(p, c, lc) != 0) return false;
+    return (dlen == need || p[lc] == '/');
+}
+
 static bool qvk_is_world_tmp_root(const char *dir) {
     if (!dir || !dir[0]) return true;
     return strcmp(dir, "/tmp") == 0 ||
            strcmp(dir, "/tmp/") == 0 ||
-           strcmp(dir, "/data/local/tmp") == 0 ||
-           strcmp(dir, "/data/local/tmp/") == 0;
+           qvk_path_matches_3(dir, "data", "local", "tmp");
 }
 
 bool q4_vk_pipeline_cache_resolve_path(const char *env_override,

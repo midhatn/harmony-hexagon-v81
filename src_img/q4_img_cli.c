@@ -64,12 +64,12 @@ static void print_usage(const char *prog) {
             "  --vae-no-scale            Skip dividing latent by scaling_factor (for pre-scaled z)\n"
             "  --dit-single-block <id>   Standalone Gate P2 single S3-DiT block (0..29, 1000..1001, 2000..2001)\n"
             "  --sigma <F>               Sigma value for --dit-single-block (default 0.9)\n"
-            "  --prompt <text>           Generation or edit prompt\n"
+            "  --prompt <text>           Generation or edit prompt (required unless --token-ids or --load-stage-bin)\n"
             "  --ref-image <in.png>      Optional reference PNG for photo editing\n"
             "  --width <W>               Output width  (default 512, 64..2048)\n"
             "  --height <H>              Output height (default 512, 64..2048)\n"
             "  --steps <N>               Denoising steps (0 = container default)\n"
-            "  --seed <S>                64-bit RNG seed (default 42)\n"
+            "  --seed <S>                64-bit RNG seed (0 = live OS entropy, default 0)\n"
             "  --dit-cache-mb <N>        DiT mmap RAM cache MiB (0=auto lmkd-safe, -1=off, >0=cap)\n"
             "  --fbcache <F>             First-Block Cache rel_L1 thresh (default 0=off)\n"
             "  --no-gpu-vae              Disable Adreno OpenCL WanVAE offload (use Hexagon/CPU)\n"
@@ -122,11 +122,11 @@ int main(int argc, char **argv) {
 
     q4_img_gen_req_t greq;
     memset(&greq, 0, sizeof(greq));
-    greq.prompt      = "A sunlit stone courtyard in Riyadh at golden hour";
+    greq.prompt      = NULL;
     greq.width       = 512u;
     greq.height      = 512u;
     greq.steps       = 0u;
-    greq.seed        = 42LL;
+    greq.seed        = 0LL;
     greq.progress_cb = cli_progress_cb;
 
     const char *vae_only_in  = NULL;
@@ -404,6 +404,11 @@ int main(int argc, char **argv) {
     }
 
     if (!ocfg.dit_path || !greq.out_png_path) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    if ((!greq.prompt || !greq.prompt[0]) && !greq.token_ids_csv && !greq.load_stage_dir) {
+        fprintf(stderr, "[q4-img] ERROR: --prompt <text> is required (unless --token-ids or --load-stage-bin is specified)\n");
         print_usage(argv[0]);
         return 2;
     }

@@ -806,12 +806,12 @@ static void test_e2e_asr_tts_and_hardening(void) {
         size_t n_24k = 0u, n_16k = 0u;
         uint32_t sr_24k = 0u, sr_16k = 0u;
         q4_tts_stats_t st_24k, st_16k, st_wav10;
-        int rc_w10 = q4_tts_synthesize_to_wav(eng->tts, k_tts_txt, "ar", p_out1, 1.0f, 10u, false, &st_wav10);
+        int rc_w10 = q4_tts_synthesize_to_wav(eng->tts, k_tts_txt, "ar;seed=42", p_out1, 1.0f, 10u, false, &st_wav10);
         q4_aud_wav_t w10;
         int rw10 = (rc_w10 == Q4_AUD_OK) ? q4_aud_wav_read_mono(p_out1, &w10) : rc_w10;
-        int rc_m24 = q4_tts_synthesize_pcm16(eng->tts, k_tts_txt, "ar", 1.0f, 0u, false, 24000u,
+        int rc_m24 = q4_tts_synthesize_pcm16(eng->tts, k_tts_txt, "ar;seed=42", 1.0f, 0u, false, 24000u,
                                              &tts_24k, &n_24k, &sr_24k, &st_24k);
-        int rc_m16 = q4_tts_synthesize_pcm16(eng->tts, k_tts_txt, "ar", 1.0f, 0u, false, 16000u,
+        int rc_m16 = q4_tts_synthesize_pcm16(eng->tts, k_tts_txt, "ar;seed=42", 1.0f, 0u, false, 16000u,
                                              &tts_16k, &n_16k, &sr_16k, &st_16k);
         bool bit_exact_24k = (rc_w10 == Q4_AUD_OK && rw10 == Q4_AUD_OK && rc_m24 == Q4_AUD_OK &&
                               sr_24k == 24000u && st_24k.n_steps == 10u && n_24k == w10.n_samples && n_24k > 0u);
@@ -1953,12 +1953,12 @@ static void test_v31_aud02_streaming_ctc_and_2b(void) {
             int16_t *b16 = NULL;
             size_t nb16 = 0u;
             uint32_t sr16 = 0u;
-            int rcb = q4_tts_synthesize_pcm16(eng->tts, k_stxt, "ar", 1.0f, 6u, false, 16000u,
+            int rcb = q4_tts_synthesize_pcm16(eng->tts, k_stxt, "ar;seed=42", 1.0f, 6u, false, 16000u,
                                               &b16, &nb16, &sr16, NULL);
             stream_collect_t s16, ab16;
             memset(&s16, 0, sizeof(s16));
             s16.expected_sr = 16000u; s16.expected_chunk = 320u; s16.sizes_ok = true; s16.sr_ok = true;
-            int rcs = q4_tts_synthesize_pcm16_stream(eng->tts, k_stxt, "ar", 1.0f, 6u, false, 16000u,
+            int rcs = q4_tts_synthesize_pcm16_stream(eng->tts, k_stxt, "ar;seed=42", 1.0f, 6u, false, 16000u,
                                                      test_pcm_chunk_cb, &s16, NULL);
             int diff = (rcb == Q4_AUD_OK && rcs == Q4_AUD_OK && s16.len == nb16 && nb16 > 0u) ? 0 : 99999;
             if (diff == 0) {
@@ -3211,14 +3211,14 @@ static void test_v301_audio_hardening_and_correctness(void) {
             int16_t *b1 = NULL, *b2 = NULL, *b_em = NULL;
             size_t n1 = 0u, n2 = 0u, n_em = 0u;
             uint32_t sr = 0u;
-            int r1 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en", 1.0f, 6u, false, 24000u, &b1, &n1, &sr, NULL);
+            int r1 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en;seed=42", 1.0f, 6u, false, 24000u, &b1, &n1, &sr, NULL);
             /* Trigger abort BEFORE next synthesis -> must reset flag & produce bit-identical audio! */
             q4_tts_request_abort(ts);
-            int r2 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en", 1.0f, 6u, false, 24000u, &b2, &n2, &sr, NULL);
+            int r2 = q4_tts_synthesize_pcm16(ts, "Harmony!", "en;seed=42", 1.0f, 6u, false, 24000u, &b2, &n2, &sr, NULL);
 
-            int rw1 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en", p_w1, 1.0f, 6u, false, NULL);
+            int rw1 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en;seed=42", p_w1, 1.0f, 6u, false, NULL);
             q4_tts_request_abort(ts);
-            int rw2 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en", p_w2, 1.0f, 6u, false, NULL);
+            int rw2 = q4_tts_synthesize_to_wav(ts, "Harmony!", "en;seed=42", p_w2, 1.0f, 6u, false, NULL);
             q4_aud_wav_t w1 = {0}, w2 = {0};
             bool wav_eq = (rw1 == Q4_AUD_OK && rw2 == Q4_AUD_OK &&
                            q4_aud_wav_read_mono(p_w1, &w1) == Q4_AUD_OK &&
@@ -3233,9 +3233,9 @@ static void test_v301_audio_hardening_and_correctness(void) {
 
             /* OOV handling: pure emoji/symbol rejected; trailing emoji skipped (0-ULP identical to "Harmony!") */
             int16_t *boov = NULL; size_t noov = 0u;
-            int roov = q4_tts_synthesize_pcm16(ts, "\xf0\x9f\x98\x80@#\xe2\x82\xac", "en", 1.0f, 6u, false, 24000u,
+            int roov = q4_tts_synthesize_pcm16(ts, "\xf0\x9f\x98\x80@#\xe2\x82\xac", "en;seed=42", 1.0f, 6u, false, 24000u,
                                                &boov, &noov, &sr, NULL);
-            int rem  = q4_tts_synthesize_pcm16(ts, "Harmony!\xf0\x9f\x98\x80", "en", 1.0f, 6u, false, 24000u,
+            int rem  = q4_tts_synthesize_pcm16(ts, "Harmony!\xf0\x9f\x98\x80", "en;seed=42", 1.0f, 6u, false, 24000u,
                                                &b_em, &n_em, &sr, NULL);
             sil_oov_ok = (roov == Q4_AUD_ERR_ARG && rem == Q4_AUD_OK && n_em == n1 &&
                           memcmp(b_em, b1, n1 * sizeof(int16_t)) == 0);

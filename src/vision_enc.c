@@ -5542,7 +5542,6 @@ int q4_vis_map_prompt_embs_ex(const int32_t *tokens, uint32_t n_tok,
         o.tok_image_pad    == o.tok_video_pad) {
         return -1;
     }
-    const size_t row_stride = o.out_dim ? (size_t)o.out_dim : (size_t)Q4_VIS_OUT_HIDDEN_SIZE;
 
     for (uint32_t k = 0u; k < n_tok; k++) out_row_ptrs[k] = NULL;
     if (n_tok == 0u) {
@@ -5610,8 +5609,11 @@ int q4_vis_map_prompt_embs_ex(const int32_t *tokens, uint32_t n_tok,
         if ((uint64_t)run_n != expected) return -1;
 
         const size_t base_row = (size_t)slice_idx * (size_t)hw;
+        const size_t sp_stride = o.out_dim
+                               ? (size_t)o.out_dim
+                               : (sp->out_dim ? (size_t)sp->out_dim : (size_t)Q4_VIS_OUT_HIDDEN_SIZE);
         for (uint32_t j = 0u; j < run_n; j++) {
-            out_row_ptrs[i + j] = sp->emb + (base_row + (size_t)j) * row_stride;
+            out_row_ptrs[i + j] = sp->emb + (base_row + (size_t)j) * sp_stride;
         }
         matched += (uint64_t)run_n;
         if (matched > (uint64_t)INT32_MAX) return -1;
@@ -5675,8 +5677,9 @@ int q4_vis_map_prompt_embs(const int32_t *tokens, uint32_t n_tok,
             if ((uint64_t)run_n != expected) return -1;
 
             const size_t base_row = (size_t)slice_idx * (size_t)hw;
+            const size_t sp_stride = sp->out_dim ? (size_t)sp->out_dim : (size_t)Q4_VIS_OUT_HIDDEN_SIZE;
             for (uint32_t j = 0u; j < run_n; j++) {
-                out_row_ptrs[i + j] = sp->emb + (base_row + (size_t)j) * (size_t)Q4_VIS_OUT_HIDDEN_SIZE;
+                out_row_ptrs[i + j] = sp->emb + (base_row + (size_t)j) * sp_stride;
             }
             matched += (uint64_t)run_n;
             if (matched > (uint64_t)INT32_MAX) return -1;
@@ -5689,18 +5692,89 @@ int q4_vis_map_prompt_embs(const int32_t *tokens, uint32_t n_tok,
     return (int)matched;
 }
 
-int q4_vis_mrope_phase(int32_t pos_t, int32_t pos_h, int32_t pos_w,
-                       float out_cos[32], float out_sin[32]) {
+void q4_vis_mrope_params_default(q4_vis_mrope_params_t *out) {
+    if (!out) return;
+    out->theta       = (double)Q4_VIS_TEXT_ROPE_THETA_DEF;
+    out->rotary_dim  = Q4_VIS_TEXT_ROTARY_DIM;
+    out->section[0]  = Q4_VIS_MROPE_SEC_T;
+    out->section[1]  = Q4_VIS_MROPE_SEC_H;
+    out->section[2]  = Q4_VIS_MROPE_SEC_W;
+    out->interleaved = true;
+}
+
+void q4_vis_mrope_params_from_header(const q4_vis_header_t *hdr, q4_vis_mrope_params_t *out) {
+    if (!out) return;
+    q4_vis_mrope_params_default(out);
+    if (!hdr) return;
+    if (isfinite(hdr->text_rope_theta) && hdr->text_rope_theta > 1.0f) {
+        out->theta = (double)hdr->text_rope_theta;
+    }
+    if (hdr->text_rotary_dim >= 2u && (hdr->text_rotary_dim & 1u) == 0u && hdr->text_rotary_dim <= 128u) {
+        out->rotary_dim = hdr->text_rotary_dim;
+    }
+    const uint64_t sec_sum = (uint64_t)hdr->mrope_section[0] +
+                             (uint64_t)hdr->mrope_section[1] +
+                             (uint64_t)hdr->mrope_section[2];
+    if (sec_sum * 2ULL == (uint64_t)out->rotary_dim) {
+        out->section[0]  = hdr->mrope_section[0];
+        out->section[1]  = hdr->mrope_section[1];
+        out->section[2]  = hdr->mrope_section[2];
+        out->interleaved = (hdr->mrope_interleaved != 0u);
+    }
+}
+
+static uint32_t vis_mrope_axis_for_pair(uint32_t pair, const uint32_t sec[3], bool interleaved) {
+    if (!interleaved) {
+        if (pair < sec[0]) return 0u;
+        if (pair < sec[0] + sec[1]) return 1u;
+        return 2u;
+    }
+    /* Generalized interleaved schedule: cycle T/H/W while each section still has quota */
+    uint32_t rem[3] = { sec[0], sec[1], sec[2] };
+    uint32_t idx = 0u;
+    for (;;) {
+        bool progressed = false;
+        for (uint32_t ax = 0u; ax < 3u; ax++) {
+            if (rem[ax] > 0u) {
+                if (idx == pair) return ax;
+                rem[ax]--;
+                idx++;
+                progressed = true;
+            }
+        }
+        if (!progressed) return 0u;
+    }
+}
+
+int q4_vis_mrope_phase_ex(int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                          const q4_vis_mrope_params_t *params,
+                          float *out_cos, float *out_sin) {
     if (pos_t < 0 || pos_h < 0 || pos_w < 0 || !out_cos || !out_sin) return -1;
+    q4_vis_mrope_params_t p;
+    if (params) p = *params;
+    else q4_vis_mrope_params_default(&p);
+    if (!isfinite(p.theta) || p.theta <= 1.0) p.theta = (double)Q4_VIS_TEXT_ROPE_THETA_DEF;
+    if (p.rotary_dim == 0u) p.rotary_dim = Q4_VIS_TEXT_ROTARY_DIM;
+    if ((p.rotary_dim & 1u) != 0u || p.rotary_dim > 128u) return -1;
+    const uint32_t half = p.rotary_dim >> 1;
+    if (p.section[0] == 0u && p.section[1] == 0u && p.section[2] == 0u) {
+        p.section[0] = Q4_VIS_MROPE_SEC_T;
+        p.section[1] = Q4_VIS_MROPE_SEC_H;
+        p.section[2] = Q4_VIS_MROPE_SEC_W;
+        p.interleaved = true;
+    }
+    if ((uint64_t)p.section[0] + (uint64_t)p.section[1] + (uint64_t)p.section[2] != (uint64_t)half) {
+        return -1;
+    }
+
     static const double INV_TWO_PI = 0.159154943091895335768883763372514362;
     static const double TWO_PI_HI  = 6.283185307179586231995926937088370323e+00;
     static const double TWO_PI_LO  = 2.449293598294706413580420064234383276e-16;
-    static const double THETA      = 10000000.0;
-    for (uint32_t i = 0u; i < 32u; i++) {
-        uint32_t axis = q4_vis_mrope_axis(i); /* section = [11, 11, 10] */
-        int32_t p = (axis == 0u) ? pos_t : ((axis == 1u) ? pos_h : pos_w);
-        double inv_freq = 1.0 / pow(THETA, (double)(2u * i) / 64.0);
-        double angle = (double)p * inv_freq;
+    for (uint32_t i = 0u; i < half; i++) {
+        uint32_t axis = vis_mrope_axis_for_pair(i, p.section, p.interleaved);
+        int32_t coord = (axis == 0u) ? pos_t : ((axis == 1u) ? pos_h : pos_w);
+        double inv_freq = 1.0 / pow(p.theta, (double)(2u * i) / (double)p.rotary_dim);
+        double angle = (double)coord * inv_freq;
         if (fabs(angle) > 3.14159265358979323846) {
             double k = floor(angle * INV_TWO_PI + 0.5);
             angle = (angle - k * TWO_PI_HI) - k * TWO_PI_LO;
@@ -5711,18 +5785,37 @@ int q4_vis_mrope_phase(int32_t pos_t, int32_t pos_h, int32_t pos_w,
     return 0;
 }
 
-int q4_vis_mrope_rotate_head(float *head, uint32_t head_dim,
-                             int32_t pos_t, int32_t pos_h, int32_t pos_w) {
-    if (!head || head_dim < 64u) return -1;
-    float cos_t[32], sin_t[32];
-    if (q4_vis_mrope_phase(pos_t, pos_h, pos_w, cos_t, sin_t) != 0) return -1;
-    for (uint32_t j = 0u; j < 32u; j++) {
+int q4_vis_mrope_rotate_head_ex(float *head, uint32_t head_dim,
+                                int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                const q4_vis_mrope_params_t *params) {
+    q4_vis_mrope_params_t p;
+    if (params) p = *params;
+    else q4_vis_mrope_params_default(&p);
+    if (p.rotary_dim == 0u) p.rotary_dim = Q4_VIS_TEXT_ROTARY_DIM;
+    if (!head || p.rotary_dim < 2u || (p.rotary_dim & 1u) != 0u ||
+        p.rotary_dim > 128u || head_dim < p.rotary_dim) {
+        return -1;
+    }
+    const uint32_t half = p.rotary_dim >> 1;
+    float cos_t[64], sin_t[64];
+    if (q4_vis_mrope_phase_ex(pos_t, pos_h, pos_w, &p, cos_t, sin_t) != 0) return -1;
+    for (uint32_t j = 0u; j < half; j++) {
         float a = head[j];
-        float b = head[j + 32u];
-        head[j]       = a * cos_t[j] - b * sin_t[j];
-        head[j + 32u] = b * cos_t[j] + a * sin_t[j];
+        float b = head[j + half];
+        head[j]        = a * cos_t[j] - b * sin_t[j];
+        head[j + half] = b * cos_t[j] + a * sin_t[j];
     }
     return 0;
+}
+
+int q4_vis_mrope_phase(int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                       float out_cos[32], float out_sin[32]) {
+    return q4_vis_mrope_phase_ex(pos_t, pos_h, pos_w, NULL, out_cos, out_sin);
+}
+
+int q4_vis_mrope_rotate_head(float *head, uint32_t head_dim,
+                             int32_t pos_t, int32_t pos_h, int32_t pos_w) {
+    return q4_vis_mrope_rotate_head_ex(head, head_dim, pos_t, pos_h, pos_w, NULL);
 }
 
 /* ============================================================================
@@ -6040,10 +6133,11 @@ int q4_vis_expand_emb_to_spans(const q4_vis_emb_t *emb,
     if ((uint64_t)nt * (uint64_t)per_pair != (uint64_t)emb->n_tokens) return -1;
     const size_t stride = emb->out_dim ? (size_t)emb->out_dim : (size_t)Q4_VIS_OUT_HIDDEN_SIZE;
     for (uint32_t f = 0; f < nt; f++) {
-        out_spans[f].grid_t = 1u;
-        out_spans[f].grid_y = emb->grid_y;
-        out_spans[f].grid_x = emb->grid_x;
-        out_spans[f].emb    = emb->data + (size_t)f * per_pair * stride;
+        out_spans[f].grid_t  = 1u;
+        out_spans[f].grid_y  = emb->grid_y;
+        out_spans[f].grid_x  = emb->grid_x;
+        out_spans[f].emb     = emb->data + (size_t)f * per_pair * stride;
+        out_spans[f].out_dim = (uint32_t)stride;
     }
     return (int)nt;
 }
@@ -7586,15 +7680,22 @@ int q4_vis_decode_video_mem(const uint8_t *data, size_t len, double target_fps,
         close(mfd);
     }
 
-    /* 2. Fallback: unlinked-after-use temp file + ffmpeg pipe (15s timeout, zero shell) */
-    const char *tmp_dir = getenv("TMPDIR");
+    /* 2. Fallback: unlinked-after-use temp file + ffmpeg pipe (15s timeout, zero shell).
+     * Never fall back to world-writable /data/local/tmp; require HARMONY_CACHE_DIR or TMPDIR on Android. */
+    const char *tmp_dir = getenv("HARMONY_CACHE_DIR");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TMPDIR");
+#if !defined(__ANDROID__)
     if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
-    char tmpl[256];
-    snprintf(tmpl, sizeof(tmpl), "%s/q4vid_XXXXXX", tmp_dir);
-    int tfd = mkstemp(tmpl);
-    if (tfd < 0) {
-        snprintf(tmpl, sizeof(tmpl), "/data/local/tmp/q4vid_XXXXXX");
-        tfd = mkstemp(tmpl);
+#endif
+    if (!tmp_dir || !tmp_dir[0]) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot allocate temporary video buffer (TMPDIR unset)");
+        return -1;
+    }
+    char tmpl[512];
+    int twr = snprintf(tmpl, sizeof(tmpl), "%s/q4vid_XXXXXX", tmp_dir);
+    int tfd = (twr > 0 && (size_t)twr < sizeof(tmpl)) ? mkstemp(tmpl) : -1;
+    if (tfd >= 0) {
+        (void)fchmod(tfd, 0600);
     }
     if (tfd < 0) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "cannot allocate temporary video buffer");

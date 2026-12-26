@@ -227,24 +227,34 @@ case "${MODE}" in
     cpu)
         CC="${CC:-gcc}"
         OBJ_DIR="${BUILD_DIR}/obj_cpu"
+        MOCK_OBJ_DIR="${BUILD_DIR}/obj_cpu_mock"
         CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM)
+        MOCK_CFLAGS=("${CFLAGS[@]}" -DQ4_ENABLE_TEST_MOCKS)
         echo "[build] CPU-ref native host build (${CC}, -Wall -Wextra -Werror, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
+        prepare_obj_dir "${MOCK_OBJ_DIR}" "${CC}|${MOCK_CFLAGS[*]}"
         CORE_OBJS=()
+        TEST_CORE_OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
+            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" ]]; then
+                compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${s}" "${MOCK_CFLAGS[@]}"
+                TEST_CORE_OBJS+=("${COMPILED_OBJ}")
+            else
+                TEST_CORE_OBJS+=("${COMPILED_OBJ}")
+            fi
         done
         compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/cli_main.c" "${CFLAGS[@]}"
         CLI_OBJ="${COMPILED_OBJ}"
-        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${CFLAGS[@]}"
+        compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${MOCK_CFLAGS[@]}"
         TEST_OBJ="${COMPILED_OBJ}"
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-cpu" "${CORE_OBJS[@]}" "${CLI_OBJ}"; then
             "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" -o "${BUILD_DIR}/q4-npu-cpu.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/q4-npu-cpu.tmp.$$" "${BUILD_DIR}/q4-npu-cpu"
         fi
-        if link_needs_rebuild "${BUILD_DIR}/test_host_unit" "${CORE_OBJS[@]}" "${TEST_OBJ}"; then
-            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${TEST_OBJ}" -o "${BUILD_DIR}/test_host_unit.tmp.$$" -pthread -lm -ldl
+        if link_needs_rebuild "${BUILD_DIR}/test_host_unit" "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}"; then
+            "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" -o "${BUILD_DIR}/test_host_unit.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit.tmp.$$" "${BUILD_DIR}/test_host_unit"
         fi
         if [[ -f "${ROOT_DIR}/tests/test_spec_wave.c" && -f "${ROOT_DIR}/dsp/q4_spec_wave.c" ]]; then
@@ -260,18 +270,18 @@ case "${MODE}" in
             fi
         fi
         if [[ -f "${ROOT_DIR}/tests/test_engram_hotpin.c" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_engram_hotpin.c" "${CFLAGS[@]}"
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_engram_hotpin.c" "${MOCK_CFLAGS[@]}"
             HP_TEST_OBJ="${COMPILED_OBJ}"
-            if link_needs_rebuild "${BUILD_DIR}/test_engram_hotpin" "${CORE_OBJS[@]}" "${HP_TEST_OBJ}"; then
-                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HP_TEST_OBJ}" -o "${BUILD_DIR}/test_engram_hotpin.tmp.$$" -pthread -lm -ldl
+            if link_needs_rebuild "${BUILD_DIR}/test_engram_hotpin" "${TEST_CORE_OBJS[@]}" "${HP_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${HP_TEST_OBJ}" -o "${BUILD_DIR}/test_engram_hotpin.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_engram_hotpin.tmp.$$" "${BUILD_DIR}/test_engram_hotpin"
             fi
         fi
         if [[ -f "${ROOT_DIR}/tests/test_v41_flashkv_live_bridge.c" ]]; then
-            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_flashkv_live_bridge.c" "${CFLAGS[@]}"
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_flashkv_live_bridge.c" "${MOCK_CFLAGS[@]}"
             FKV_TEST_OBJ="${COMPILED_OBJ}"
-            if link_needs_rebuild "${BUILD_DIR}/test_v41_flashkv_live_bridge" "${CORE_OBJS[@]}" "${FKV_TEST_OBJ}"; then
-                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${FKV_TEST_OBJ}" -o "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" -pthread -lm -ldl
+            if link_needs_rebuild "${BUILD_DIR}/test_v41_flashkv_live_bridge" "${TEST_CORE_OBJS[@]}" "${FKV_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${FKV_TEST_OBJ}" -o "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" "${BUILD_DIR}/test_v41_flashkv_live_bridge"
             fi
         fi
@@ -414,24 +424,34 @@ case "${MODE}" in
             exit 1
         fi
         OBJ_DIR="${BUILD_DIR}/obj_host_ref"
+        MOCK_OBJ_DIR="${BUILD_DIR}/obj_host_ref_mock"
         CFLAGS=("${COMMON_FLAGS[@]}" "-I${ROOT_DIR}/dsp" -O2 -g -DQ4_CPU_REF -DQ4_NO_ASM -DQ4_USE_DSP_HOST_REF)
+        MOCK_CFLAGS=("${CFLAGS[@]}" -DQ4_ENABLE_TEST_MOCKS)
         echo "[build] Host CPU parity binary linking ${DSP_REF_LIB} (-MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
+        prepare_obj_dir "${MOCK_OBJ_DIR}" "${CC}|${MOCK_CFLAGS[*]}"
         CORE_OBJS=()
+        TEST_CORE_OBJS=()
         for s in "${CORE_SRCS[@]}"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
+            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" ]]; then
+                compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${s}" "${MOCK_CFLAGS[@]}"
+                TEST_CORE_OBJS+=("${COMPILED_OBJ}")
+            else
+                TEST_CORE_OBJS+=("${COMPILED_OBJ}")
+            fi
         done
         compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/cli_main.c" "${CFLAGS[@]}"
         CLI_OBJ="${COMPILED_OBJ}"
-        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${CFLAGS[@]}"
+        compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${SCRIPT_DIR}/test_host_unit.c" "${MOCK_CFLAGS[@]}"
         TEST_OBJ="${COMPILED_OBJ}"
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-host-ref" "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}"; then
             "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CLI_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/q4-npu-host-ref.tmp.$$" "${BUILD_DIR}/q4-npu-host-ref"
         fi
-        if link_needs_rebuild "${BUILD_DIR}/test_host_unit_href" "${CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}"; then
-            "${CC}" -O2 -g "${CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_host_unit_href.tmp.$$" -pthread -lm -ldl
+        if link_needs_rebuild "${BUILD_DIR}/test_host_unit_href" "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}"; then
+            "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_host_unit_href.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit_href.tmp.$$" "${BUILD_DIR}/test_host_unit_href"
         fi
         ls -lh "${BUILD_DIR}/q4-npu-host-ref" "${BUILD_DIR}/test_host_unit_href"

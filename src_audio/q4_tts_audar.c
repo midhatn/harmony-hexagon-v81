@@ -239,6 +239,7 @@ struct q4_tts_audar_ctx_s {
     size_t           prefix_cache_max_bytes;
     int              last_prefix_source; /* Q4_AUD_PREFIX_SRC_* */
     uint64_t         rng_state;
+    uint64_t         explicit_seed; /* 0 = draw live OS entropy; non-zero = deterministic */
     /* Atomic <=20ms barge-in abort + live async pipeline & streaming diagnostics */
     pthread_mutex_t    synth_mu;
     bool               synth_mu_inited;
@@ -2873,7 +2874,8 @@ int q4_tts_audar_open_from_file(q4_audio_file_t *f,
     ctx->file                   = f;
     ctx->n_threads              = (n_threads > 0) ? n_threads : 4;
     ctx->stream_async           = true;
-    ctx->rng_state              = 0x517CC1B727220A95ULL;
+    ctx->rng_state              = q4_aud_resolve_seed(0ULL);
+    ctx->explicit_seed          = 0ULL;
     ctx->prefix_cache_max_bytes = Q4_VKV_DEFAULT_MAX_BYTES;
     ctx->last_prefix_source     = Q4_AUD_PREFIX_SRC_MISS;
 
@@ -3419,6 +3421,24 @@ static bool audar_pipe_pcm_f32_cb(const float *pcm_f32,
     return !atomic_load_explicit(&u->ctx->abort_requested, memory_order_acquire);
 }
 
+static uint64_t audar_parse_seed_from_hint(const char *hint) {
+    if (!hint || !hint[0]) return 0ULL;
+    const char *p = strstr(hint, "seed=");
+    if (!p) return 0ULL;
+    if (p > hint && p[-1] != ';' && p[-1] != ',' && p[-1] != ' ') return 0ULL;
+    p += 5u;
+    if (!isdigit((unsigned char)*p)) return 0ULL;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+void q4_tts_audar_set_seed(q4_tts_audar_ctx_t *ctx, uint64_t seed) {
+    if (!ctx) return;
+    audar_lock(ctx);
+    ctx->explicit_seed = seed;
+    ctx->rng_state     = q4_aud_resolve_seed(seed);
+    audar_unlock(ctx);
+}
+
 static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
                                    const char *utf8_text,
                                    const char *lang_hint_opt,
@@ -3622,6 +3642,11 @@ static int audar_generate_codes_ex(q4_tts_audar_ctx_t *ctx,
     const float    repp  = c->default_rep_penalty;
     const float   *fnorm = ctx->llm_final_norm;
     uint32_t n_gen = 0u;
+
+    /* Live OS entropy when seed == 0; exact deterministic seed when non-zero */
+    uint64_t req_seed = audar_parse_seed_from_hint(lang_hint_opt);
+    if (req_seed == 0ULL) req_seed = ctx->explicit_seed;
+    ctx->rng_state = q4_aud_resolve_seed(req_seed);
 
     for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
         if (pipe_opt &&

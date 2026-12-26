@@ -808,6 +808,9 @@ void q4_tts_audar_clear_prefix_cache(q4_tts_audar_ctx_t *ctx);
 #define Q4_AUD_PREFIX_SRC_MISS     0
 #define Q4_AUD_PREFIX_SRC_RAM_HIT  1
 #define Q4_AUD_PREFIX_SRC_DISK_HIT 2
+void q4_tts_set_seed(q4_tts_ctx_t *ctx, uint64_t seed);
+void q4_tts_audar_set_seed(q4_tts_audar_ctx_t *ctx, uint64_t seed);
+uint64_t q4_aud_resolve_seed(uint64_t requested_seed);
 void q4_tts_set_prefix_cache_dir(q4_tts_ctx_t *ctx, const char *dir_or_null);
 void q4_tts_audar_set_prefix_cache_dir(q4_tts_audar_ctx_t *ctx, const char *dir_or_null);
 void q4_tts_audar_set_prefix_cache_max_bytes(q4_tts_audar_ctx_t *ctx, size_t max_bytes);

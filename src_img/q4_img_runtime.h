@@ -1314,9 +1314,13 @@ typedef struct q4_img_gen_stats {
     /* Additive v3.1 Stage-1 vision & Design-Layer multi-layer telemetry */
     bool                  te_used_vision;
     uint32_t              layers_generated;
+    /* Additive v4.1 resolved RNG seed telemetry (actual seed used after seed<=0 OS entropy draw) */
+    uint64_t              seed_used;
 } q4_img_gen_stats_t;
 
 void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);
+/* Resolve generation seed: >0 returns explicit deterministic seed; <=0 draws live 64-bit OS entropy. */
+uint64_t         q4_img_resolve_seed(int64_t requested_seed);
 /* Apply Android / CLI environment overrides (HARMONY_IMG_DIT_CACHE_MB,
  * HARMONY_IMG_DISABLE_GPU_VAE) to a generation request. */
 void             q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req);

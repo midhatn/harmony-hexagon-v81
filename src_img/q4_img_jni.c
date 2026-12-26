@@ -290,12 +290,23 @@ static jint jni_image_generate_impl(JNIEnv  *env,
 
     q4_img_gen_req_t req;
     memset(&req, 0, sizeof(req));
-    req.prompt         = prompt ? prompt : "";
+    if (!prompt || !prompt[0]) {
+        free(prompt);
+        free(ref_path);
+        free(out_path);
+        pthread_mutex_lock(&g_img_mu);
+        g_img_generating = false;
+        pthread_cond_broadcast(&g_img_cv);
+        pthread_mutex_unlock(&g_img_mu);
+        IMG_LOGE("nativeImageGenerate rejected empty prompt");
+        return (jint)Q4_IMG_ERR_ARG;
+    }
+    req.prompt         = prompt;
     req.ref_image_path = ref_path;
     req.width          = (width  > 0) ? (uint32_t)width  : 1024u;
     req.height         = (height > 0) ? (uint32_t)height : 1024u;
     req.steps          = (steps  > 0) ? (uint32_t)steps  : 0u;
-    req.seed           = (int64_t)seed;
+    req.seed           = (int64_t)seed; /* <=0 draws live OS entropy inside q4_img_engine_generate */
     req.layer_count    = (layerCount > 0) ? (uint32_t)layerCount : 1u;
     req.output_rgba    = (outputRgba == JNI_TRUE) || (req.layer_count > 1u);
     req.out_png_path   = out_path;

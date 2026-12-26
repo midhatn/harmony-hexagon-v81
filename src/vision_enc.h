@@ -149,10 +149,11 @@ int q4_vis_load_q4ve(const char *path, q4_vis_emb_t *out);
 
 /* Text-side 3D M-RoPE position builder (docs/QWEN4_VISION_SPEC.md Section 5.2) */
 typedef struct q4_vis_span_s {
-    uint32_t     grid_t; /* 1 for still image */
-    uint32_t     grid_y; /* ny */
-    uint32_t     grid_x; /* nx */
-    const float *emb;    /* [grid_t * grid_y * grid_x, 2048] FP32 (optional for pos3d-only) */
+    uint32_t     grid_t;  /* 1 for still image */
+    uint32_t     grid_y;  /* ny */
+    uint32_t     grid_x;  /* nx */
+    const float *emb;     /* [grid_t * grid_y * grid_x, out_dim] FP32 (optional for pos3d-only) */
+    uint32_t     out_dim; /* embedding row stride in floats; 0 -> Q4_VIS_OUT_HIDDEN_SIZE (2048) */
 } q4_vis_span_t;
 
 /*
@@ -215,11 +216,25 @@ int q4_vis_map_prompt_embs_ex(const int32_t *tokens, uint32_t n_tok,
                               const float **out_row_ptrs);
 
 /*
- * Qwen4 interleaved 3D M-RoPE phase & head rotation (rotary_dim=64, section=[11,11,10],
- * theta=10,000,000.0): pair%3==0 -> pos_t (11), pair%3==1 -> pos_h (11), pair%3==2 -> pos_w (10).
- * q4_vis_mrope_rotate_head() applies NeoX split-half rotation to head[0..63], leaving [64..head_dim)
- * untouched. Rejects negative coordinates or head_dim < 64. Returns 0 on success, -1 on error.
+ * Parameterized 3D M-RoPE configuration (driven by .q4v container header metadata;
+ * defaults to Qwen4 rotary_dim=64, section=[11,11,10], theta=10,000,000.0, interleaved=true).
  */
+typedef struct q4_vis_mrope_params_s {
+    double   theta;       /* RoPE base theta (0 -> Q4_VIS_TEXT_ROPE_THETA_DEF = 1e7) */
+    uint32_t rotary_dim;  /* Rotary dim, even <= 128 (0 -> Q4_VIS_TEXT_ROTARY_DIM = 64) */
+    uint32_t section[3];  /* {T, H, W} pair counts summing to rotary_dim/2 (all 0 -> {11,11,10}) */
+    bool     interleaved; /* true: interleaved t,h,w; false: contiguous [T][H][W] */
+} q4_vis_mrope_params_t;
+
+void q4_vis_mrope_params_default(q4_vis_mrope_params_t *out);
+void q4_vis_mrope_params_from_header(const q4_vis_header_t *hdr, q4_vis_mrope_params_t *out);
+int  q4_vis_mrope_phase_ex(int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                           const q4_vis_mrope_params_t *params,
+                           float *out_cos, float *out_sin);
+int  q4_vis_mrope_rotate_head_ex(float *head, uint32_t head_dim,
+                                 int32_t pos_t, int32_t pos_h, int32_t pos_w,
+                                 const q4_vis_mrope_params_t *params);
+
 int q4_vis_mrope_phase(int32_t pos_t, int32_t pos_h, int32_t pos_w,
                        float out_cos[32], float out_sin[32]);
 int q4_vis_mrope_rotate_head(float *head, uint32_t head_dim,
