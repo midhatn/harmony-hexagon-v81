@@ -4395,9 +4395,13 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
             override_scales_va64 != 0ULL) {
             return Q4_ERR_INVALID_ARG;
         }
+        if ((p->w.base_va64 & 127ULL) != 0ULL ||
+            (p->w.is_va40 == 0u && (p->w.base_va64 >> 32) != 0ULL)) {
+            return Q4_ERR_INVALID_ARG;
+        }
         const uint32_t is_etn2 = (p->flags & Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32) ? 1u : 0u;
         uint64_t blob_b = (uint64_t)p->w.reserved1;
-        if (blob_b < Q4_HMX_CV2_HDR_BYTES) {
+        if (blob_b == 0ULL) {
             if (p->w.is_va40 != 0u) return Q4_ERR_INVALID_ARG;
             q4_hmx_cv2_hdr_t hdr_tmp;
             memcpy(&hdr_tmp, (const void *)(uintptr_t)p->w.base_va64, sizeof(hdr_tmp));
@@ -4405,6 +4409,8 @@ static int img_gemm_run_impl(q4_img_session_t *sess, const q4_img_gemm_params_t 
                 return Q4_ERR_INVALID_ARG;
             }
             blob_b = hdr_tmp.total_bytes;
+        } else if (blob_b < Q4_HMX_CV2_HDR_BYTES) {
+            return Q4_ERR_INVALID_ARG;
         }
         q4_img_cv2_gemm_params_t cp;
         memset(&cp, 0, sizeof(cp));
@@ -4795,7 +4801,7 @@ int q4_img_gemm_prep_rowslice_out(const q4_img_weight_ref_t *w_full,
                                   q4_img_gemm_multi_out_t *out) {
     if (!w_full || !out || row_count == 0u || row_start > w_full->n_rows ||
         row_count > w_full->n_rows - row_start || w_full->k_cols == 0u ||
-        w_full->base_va64 == 0ULL) {
+        w_full->base_va64 == 0ULL || w_full->layout_mode == Q4_LAYOUT_HMX_CROTON_V2) {
         return Q4_ERR_INVALID_ARG;
     }
     const uint32_t K = w_full->k_cols;

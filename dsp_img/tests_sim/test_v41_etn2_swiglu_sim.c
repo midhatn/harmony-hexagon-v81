@@ -1024,11 +1024,41 @@ static int test_etn2_fail_closed(q4_img_session_t *sess, const uint8_t *valid_bl
     gp.op_flags   = Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32 | Q4_IMG_OP_FLAG_ACCUM_Y;
     int rc_accum = q4_img_crouton_v2_gemm_run(sess, &gp, NULL);
 
+    /* 5f. q4_img_gemm_prep_rowslice_out MUST reject Q4_LAYOUT_HMX_CROTON_V2 (Round-1 P1 #4) */
+    q4_img_weight_ref_t w_cv2;
+    memset(&w_cv2, 0, sizeof(w_cv2));
+    w_cv2.base_va64   = (uint64_t)(uintptr_t)bad;
+    w_cv2.n_rows      = 256u;
+    w_cv2.k_cols      = 512u;
+    w_cv2.qtype       = Q4_QT_HVX_Q8_G64;
+    w_cv2.layout_mode = Q4_LAYOUT_HMX_CROTON_V2;
+    w_cv2.reserved1   = valid_bytes;
+    q4_img_gemm_multi_out_t rs_out;
+    memset(&rs_out, 0, sizeof(rs_out));
+    int rc_rowslice = q4_img_gemm_prep_rowslice_out(&w_cv2, 0u, 128u, &rs_out);
+
+    /* 5g. img_gemm_run MUST reject upper-32b base_va64 when is_va40==0 and misaligned +64B base_va64 */
+    q4_img_gemm_params_t igp;
+    memset(&igp, 0, sizeof(igp));
+    igp.w        = w_cv2;
+    igp.x_va     = (uint64_t)(uintptr_t)X;
+    igp.y_va     = (uint64_t)(uintptr_t)Y;
+    igp.m_tokens = 4u;
+    igp.y_stride = 128u;
+    igp.flags    = Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32;
+    igp.w.base_va64 = ((uint64_t)(uintptr_t)bad) | (1ULL << 33);
+    int rc_hi32 = q4_img_gemm_run(sess, &igp);
+    igp.w.base_va64 = ((uint64_t)(uintptr_t)bad) + 64ULL;
+    int rc_unaligned = q4_img_gemm_run(sess, &igp);
+
     int ok = (rc_no_flag == Q4_ERR_INVALID_ARG && rc_unk_flag != 0 &&
               d_192 == 0 && d_128 == 0 && d_256 == 1 &&
-              rc_null_sc == Q4_ERR_INVALID_ARG && rc_accum == Q4_ERR_INVALID_ARG);
-    printf("[ETN2-5] Fail-closed (no_flag=%d unk=%d d192=%d d128=%d d256=%d null_sc=%d accum=%d) %s\n",
-           rc_no_flag, rc_unk_flag, d_192, d_128, d_256, rc_null_sc, rc_accum, ok ? "PASS" : "FAIL");
+              rc_null_sc == Q4_ERR_INVALID_ARG && rc_accum == Q4_ERR_INVALID_ARG &&
+              rc_rowslice == Q4_ERR_INVALID_ARG && rc_hi32 == Q4_ERR_INVALID_ARG &&
+              rc_unaligned == Q4_ERR_INVALID_ARG);
+    printf("[ETN2-5] Fail-closed (no_flag=%d unk=%d d192=%d d128=%d d256=%d null_sc=%d accum=%d rowslice=%d hi32=%d unal=%d) %s\n",
+           rc_no_flag, rc_unk_flag, d_192, d_128, d_256, rc_null_sc, rc_accum,
+           rc_rowslice, rc_hi32, rc_unaligned, ok ? "PASS" : "FAIL");
 
     free(bad); free(Y); free(X);
     return ok ? 0 : 1;

@@ -1233,6 +1233,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                                   n_txt, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
         const int fuse_txt_up = ((M_mlp & 63u) == 0u && p->w_txt_mlp_up.n_rows == 2u * M_mlp &&
+                                 p->w_txt_mlp_up.layout_mode != Q4_LAYOUT_HMX_CROTON_V2 &&
                                  !(p->w_txt_mlp_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
                                  (p->w_txt_mlp_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
                                   p->w_txt_mlp_up.qtype == Q4_QT_BF16         ||
@@ -1281,6 +1282,7 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                                   n_img, H, p->norm_eps, 0u, op_f);
         if (rc != Q4_OK) return rc;
         const int fuse_img_up = ((M_mlp & 63u) == 0u && p->w_img_mlp_up.n_rows == 2u * M_mlp &&
+                                 p->w_img_mlp_up.layout_mode != Q4_LAYOUT_HMX_CROTON_V2 &&
                                  !(p->w_img_mlp_up.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
                                  (p->w_img_mlp_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
                                   p->w_img_mlp_up.qtype == Q4_QT_BF16         ||
@@ -1358,6 +1360,7 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
     const int    norm_p1 = (p->flags & Q4_IMG_OP_FLAG_NORM_P1) ? 1 : 0;
     const uint32_t op_f  = use_ref ? Q4_IMG_OP_FLAG_REF_C : 0u;
     const int can_rowsplit = ((H & 63u) == 0u && (M_mlp & 63u) == 0u &&
+                              p->w_linear1.layout_mode != Q4_LAYOUT_HMX_CROTON_V2 &&
                               !(p->w_linear1.flags & Q4_IMG_TFLAG_HAS_SVD_LOWRANK) &&
                               (p->w_linear1.qtype == Q4_IMG_QT_FP8_E4M3 ||
                                p->w_linear1.qtype == Q4_QT_BF16         ||
@@ -1530,6 +1533,7 @@ static int img_exec_te_layer(q4_img_session_t *s, const q4_img_te_layer_params_t
     const int te_etn2     = (img_wref_is_cv2_etn2(&p->w_gate, M_mlp) &&
                              p->w_up.base_va64 == 0ULL) ? 1 : 0;
     const int fuse_swiglu = (!te_etn2 &&
+                             p->w_up.layout_mode != Q4_LAYOUT_HMX_CROTON_V2 &&
                              (p->w_up.qtype == Q4_IMG_QT_FP8_E4M3 ||
                               p->w_up.qtype == Q4_QT_HVX_Q8_G64   ||
                               p->w_up.qtype == Q4_QT_BF16         ||
@@ -2012,7 +2016,9 @@ static inline void img_dcache_inv_sync(void) {
     q4_hmx_syncht();
 }
 
-static void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
+static __attribute__((noinline)) void img_dcache_inv_weight_meta_ex(const q4_img_session_t *s,
+                                                                    const q4_img_weight_ref_t *w,
+                                                                    uint32_t op_flags) {
     if (!w) return;
     if (w->bias_va64 != 0ULL && w->n_rows > 0u) {
         q4_dcache_invalidate((const void *)(uintptr_t)w->bias_va64,
@@ -2027,7 +2033,41 @@ static void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
                                 : (size_t)w->n_rows;
         q4_dcache_invalidate((const void *)(uintptr_t)(w->base_va64 + sc_off),
                              sc_count * sizeof(float));
+    } else if (w->layout_mode == Q4_LAYOUT_HMX_CROTON_V2 &&
+               w->is_va40 == 0u && w->base_va64 != 0ULL &&
+               (w->base_va64 >> 32) == 0ULL && (w->base_va64 & 127ULL) == 0ULL) {
+        const uintptr_t base = (uintptr_t)w->base_va64;
+        /* Invalidate 128 B Q4C2 header and synchronize before inspecting offsets. */
+        q4_dcache_invalidate((const void *)base, Q4_HMX_CV2_HDR_BYTES);
+        img_dcache_inv_sync();
+        q4_hmx_cv2_hdr_t h;
+        memcpy(&h, (const void *)base, sizeof(h));
+        const uint64_t cap_b = (w->reserved1 != 0u)
+                             ? (uint64_t)w->reserved1 : (uint64_t)h.total_bytes;
+        if (q4_hmx_cv2_validate_hdr(&h, cap_b) == 0 &&
+            (uint64_t)base <= (uint64_t)UINT32_MAX - (uint64_t)h.total_bytes) {
+            const int inv_full = ((op_flags & Q4_IMG_OP_FLAG_REF_C) != 0u ||
+                                  (s != NULL && !s->dma.udma_enabled)) ? 1 : 0;
+            if (inv_full) {
+                q4_dcache_invalidate((const void *)base, (size_t)h.total_bytes);
+            } else {
+                if (h.sceff_bytes > 0u) {
+                    q4_dcache_invalidate((const void *)(base + (uintptr_t)h.sceff_off),
+                                         (size_t)h.sceff_bytes);
+                }
+                if (h.svd_rank > 0u) {
+                    const size_t a_b = (size_t)h.n_rows * (size_t)h.svd_rank * sizeof(uint16_t);
+                    const size_t b_b = (size_t)h.svd_rank * (size_t)h.k_cols * sizeof(uint16_t);
+                    q4_dcache_invalidate((const void *)(base + (uintptr_t)h.svd_a_off), a_b);
+                    q4_dcache_invalidate((const void *)(base + (uintptr_t)h.svd_b_off), b_b);
+                }
+            }
+        }
     }
+}
+
+static inline void img_dcache_inv_weight_meta(const q4_img_weight_ref_t *w) {
+    img_dcache_inv_weight_meta_ex(NULL, w, 0u);
 }
 
 static int img_rpc_enter(q4_img_session_t *s, int *out_hvx_locked) {
@@ -2102,7 +2142,7 @@ int q4_img_dsp_gemm(remote_handle64 h, const uint8 *params, int paramsLen,
                                  (size_t)p.m_tokens * ys * sizeof(float));
         }
     }
-    img_dcache_inv_weight_meta(&p.w);
+    img_dcache_inv_weight_meta_ex(s, &p.w, p.flags);
     img_dcache_inv_sync();
     int rc = q4_img_gemm_run(s, &p);
     if (p.y_va && p.m_tokens) {
@@ -2283,14 +2323,14 @@ int q4_img_dsp_double_block(remote_handle64 h, const uint8 *params, int paramsLe
     if (p.img_k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.img_k_norm_va, 128u * sizeof(float));
     if (p.txt_q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_q_norm_va, 128u * sizeof(float));
     if (p.txt_k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.txt_k_norm_va, 128u * sizeof(float));
-    img_dcache_inv_weight_meta(&p.w_img_qkv);
-    img_dcache_inv_weight_meta(&p.w_img_proj);
-    img_dcache_inv_weight_meta(&p.w_img_mlp_up);
-    img_dcache_inv_weight_meta(&p.w_img_mlp_down);
-    img_dcache_inv_weight_meta(&p.w_txt_qkv);
-    img_dcache_inv_weight_meta(&p.w_txt_proj);
-    img_dcache_inv_weight_meta(&p.w_txt_mlp_up);
-    img_dcache_inv_weight_meta(&p.w_txt_mlp_down);
+    img_dcache_inv_weight_meta_ex(s, &p.w_img_qkv, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_img_proj, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_img_mlp_up, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_img_mlp_down, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_txt_qkv, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_txt_proj, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_txt_mlp_up, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_txt_mlp_down, p.flags);
     img_dcache_inv_sync();
     int rc = img_exec_double_block(s, &p);
     {
@@ -2349,8 +2389,8 @@ int q4_img_dsp_single_block(remote_handle64 h, const uint8 *params, int paramsLe
     }
     if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
-    img_dcache_inv_weight_meta(&p.w_linear1);
-    img_dcache_inv_weight_meta(&p.w_linear2);
+    img_dcache_inv_weight_meta_ex(s, &p.w_linear1, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_linear2, p.flags);
     img_dcache_inv_sync();
     int rc = img_exec_single_block(s, &p);
     {
@@ -2410,13 +2450,13 @@ int q4_img_dsp_te_layer(remote_handle64 h, const uint8 *params, int paramsLen,
         if (p.sin_va && p.n_tok) q4_dcache_invalidate((const void *)(uintptr_t)p.sin_va,
                                                       (size_t)p.n_tok * 64u * sizeof(float));
     }
-    img_dcache_inv_weight_meta(&p.w_q);
-    img_dcache_inv_weight_meta(&p.w_k);
-    img_dcache_inv_weight_meta(&p.w_v);
-    img_dcache_inv_weight_meta(&p.w_o);
-    img_dcache_inv_weight_meta(&p.w_gate);
-    img_dcache_inv_weight_meta(&p.w_up);
-    img_dcache_inv_weight_meta(&p.w_down);
+    img_dcache_inv_weight_meta_ex(s, &p.w_q, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_k, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_v, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_o, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_gate, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_up, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_down, p.flags);
     img_dcache_inv_sync();
     int rc = img_exec_te_layer(s, &p);
     {
@@ -2486,11 +2526,11 @@ int q4_img_dsp_s3_block(remote_handle64 h, const uint8 *params, int paramsLen,
     if (p.ffn_norm2_va  && hb) q4_dcache_invalidate((const void *)(uintptr_t)p.ffn_norm2_va,  hb);
     if (p.q_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.q_norm_va, 128u * sizeof(float));
     if (p.k_norm_va) q4_dcache_invalidate((const void *)(uintptr_t)p.k_norm_va, 128u * sizeof(float));
-    img_dcache_inv_weight_meta(&p.w_qkv);
-    img_dcache_inv_weight_meta(&p.w_o);
-    img_dcache_inv_weight_meta(&p.w_w1);
-    img_dcache_inv_weight_meta(&p.w_w3);
-    img_dcache_inv_weight_meta(&p.w_w2);
+    img_dcache_inv_weight_meta_ex(s, &p.w_qkv, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_o, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_w1, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_w3, p.flags);
+    img_dcache_inv_weight_meta_ex(s, &p.w_w2, p.flags);
     img_dcache_inv_sync();
 
     int rc = q4_img_s3_block_run(s, &p);

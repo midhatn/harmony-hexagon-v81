@@ -6594,6 +6594,64 @@ static void test_v41_flux2_speedup_parity_cv2_and_ocl_cache(void) {
         CHECK(ok && max_diff == 0.0f && fc_ok,
               "[v41-17f] ET_N/2=32 lossless repack (+0 B, 0-ULP) + fused SwiGLU F32/A8 & fail-closed guards");
     }
+
+    /* 17g. V8 W4_G64_CROT+SVD (embedded SVD) + ETN2 DiT container opens cleanly & rejects orphan external A/B */
+    {
+        t16_f2_mock_t *m_v8 = t16_alloc_mock();
+        bool ok_v8 = (m_v8 != NULL);
+        bool rej_orphan = false;
+        if (ok_v8) {
+            t16_build_flux2_mock(m_v8, false, 0u, 0u);
+            m_v8->f.hdr.flags |= Q4_IMG_FLAG_ETN2_SWIGLU;
+            uint32_t first_cv2_svd_idx = UINT32_MAX;
+            for (uint32_t i = 0u; i < m_v8->n; i++) {
+                q4_img_tensor_desc_t *td = &m_v8->tds[i];
+                if (td->block_id < 0 || td->qtype == (uint16_t)Q4_QT_BF16) continue;
+                const bool is_edge = ((td->role_id >= Q4_IMG_ROLE_DBL_IMG_QKV &&
+                                       td->role_id <= Q4_IMG_ROLE_DBL_TXT_MLP_DOWN && td->block_id == 0) ||
+                                      ((td->role_id == Q4_IMG_ROLE_SGL_LINEAR1 ||
+                                        td->role_id == Q4_IMG_ROLE_SGL_LINEAR2) && td->block_id == 19));
+                const bool is_mlp_up = (td->role_id == Q4_IMG_ROLE_DBL_IMG_MLP_UP ||
+                                        td->role_id == Q4_IMG_ROLE_DBL_TXT_MLP_UP);
+                td->layout_mode = (uint8_t)Q4_LAYOUT_HMX_CROTON_V2;
+                if (is_edge) {
+                    td->qtype      = (uint16_t)Q4_QT_HVX_Q8_G64;
+                    td->swizzle_id = is_mlp_up ? (uint16_t)Q4_SWZ_HMX_CROTON_V2_S8_ETN2
+                                               : (uint16_t)Q4_SWZ_HMX_CROTON_V2_S8;
+                    td->flags      = (uint8_t)Q4_IMG_TFLAG_FP32_ACCUM_REQ;
+                } else {
+                    td->qtype      = (uint16_t)Q4_QT_HVX_W4_G64;
+                    td->swizzle_id = is_mlp_up ? (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4_ETN2
+                                               : (uint16_t)Q4_SWZ_HMX_CROTON_V2_W4;
+                    td->flags      = (uint8_t)(Q4_IMG_TFLAG_FP32_ACCUM_REQ | Q4_IMG_TFLAG_HAS_SVD_LOWRANK);
+                    if (first_cv2_svd_idx == UINT32_MAX) first_cv2_svd_idx = i;
+                }
+            }
+            ok_v8 = (first_cv2_svd_idx != UINT32_MAX && q4_img_flux2_dit_file_valid(&m_v8->f));
+
+            /* Adding an unexpected external SVD_FACTOR_A alongside Q4_LAYOUT_HMX_CROTON_V2 must fail-closed */
+            if (ok_v8 && m_v8->n < 320u) {
+                const q4_img_tensor_desc_t *orig_td = &m_v8->tds[first_cv2_svd_idx];
+                q4_img_tensor_desc_t *ext_a = &m_v8->tds[m_v8->n++];
+                memset(ext_a, 0, sizeof(*ext_a));
+                ext_a->role_id     = orig_td->role_id;
+                ext_a->block_id    = orig_td->block_id;
+                ext_a->qtype       = (uint16_t)Q4_QT_F16;
+                ext_a->layout_mode = (uint8_t)Q4_LAYOUT_ROW_MAJOR;
+                ext_a->flags       = (uint8_t)Q4_IMG_TFLAG_SVD_FACTOR_A;
+                ext_a->dims[0]     = orig_td->dims[0];
+                ext_a->dims[1]     = 32u;
+                ext_a->file_offset = orig_td->file_offset;
+                ext_a->byte_size   = (uint64_t)orig_td->dims[0] * 32ULL * 2ULL;
+                m_v8->f.tensor_count     = m_v8->n;
+                m_v8->f.hdr.tensor_count = m_v8->n;
+                rej_orphan = !q4_img_flux2_dit_file_valid(&m_v8->f);
+            }
+        }
+        free(m_v8);
+        CHECK(ok_v8 && rej_orphan,
+              "[v41-17g] FLUX.2 DiT opens V8 W4_G64_CROT+SVD(embedded) + ETN2 pack & rejects orphan external SVD A");
+    }
 }
 
 int main(void) {

@@ -835,7 +835,11 @@ static int f2_bind_lin_slot(const q4_img_file_t *f, uint32_t tidx,
         if (!f2_is_qlinear(td, st->rows, st->cols)) return Q4_IMG_ERR_FORMAT;
         if (!f2_td_span_valid(f, td, &end)) return Q4_IMG_ERR_FORMAT;
         st->ref->idx     = tidx;
-        st->ref->has_svd = (svd_bits == (uint8_t)Q4_IMG_TFLAG_HAS_SVD_LOWRANK);
+        /* Q4_LAYOUT_HMX_CROTON_V2 embeds SVD factors inside its self-contained Q4C2 blob
+         * (no separate external _svd_a / _svd_b descriptors); keeping has_svd=false lets
+         * f2_finalize_lin_slot accept valid V8 packs while still rejecting orphan external A/B. */
+        st->ref->has_svd = (svd_bits == (uint8_t)Q4_IMG_TFLAG_HAS_SVD_LOWRANK &&
+                            td->layout_mode != (uint8_t)Q4_LAYOUT_HMX_CROTON_V2);
         st->seen_main    = true;
     } else {
         return Q4_IMG_ERR_FORMAT;
@@ -3069,7 +3073,42 @@ static int f2_run_double_block_t1_svd(q4_img_flux2_dit_t *d, const flux2_dbl_idx
             const uint8_t *b_h   = has_svd ? (s_host + (size_t)(d->file->tensors[up_lr->svd_b_idx].file_offset - db->span_off)) : NULL;
             q4_img_tensor_desc_t td_g, td_u;
             uint64_t off_g = 0ULL, off_u = 0ULL;
-            if (f2_make_rowslice_td(td, 0u, M, &td_g, &off_g) &&
+            if (f2_td_is_cv2_etn2(td, M)) {
+                /* Fused ET_N/2=32 Q4C2 SwiGLU: DSP direct into mlp_g (y_stride=M) or CPU ref fallback */
+                if (has_svd) {
+                    rc = Q4_IMG_ERR_FORMAT;
+                    break;
+                }
+                bool done_dsp = false;
+                if (d->rpc && w_va != 0ULL && va_modb != 0ULL && va_mlpg != 0ULL) {
+                    q4_img_gemm_params_t gp;
+                    memset(&gp, 0, sizeof(gp));
+                    f2_fill_wref(td, w_va, s_va40, &gp.w);
+                    gp.x_va     = va_modb;
+                    gp.y_va     = va_mlpg;
+                    gp.m_tokens = cnt;
+                    gp.y_stride = M;
+                    gp.flags    = Q4_IMG_OP_FLAG_ETN2_SWIGLU_F32;
+                    uint64_t pc = 0ULL;
+                    int drc = q4_img_fastrpc_gemm(d->rpc, &gp, &pc);
+                    if (drc == Q4_IMG_OK) {
+                        if (io_pc) *io_pc += pc;
+                        done_dsp = true;
+                    } else if (drc == Q4_IMG_ERR_PREEMPTED || drc == Q4_IMG_ERR_YIELDED) {
+                        rc = drc;
+                        break;
+                    }
+                }
+                if (!done_dsp) {
+                    if (td->byte_size > (uint64_t)SIZE_MAX ||
+                        q4_img_flux2k_v8_swiglu_cv2_ref(w_h, (size_t)td->byte_size, mod_b, cnt,
+                                                        Q4_IMG_ETN2_OUT_F32, mlp_g, M,
+                                                        NULL, 0u, NULL, 0u, 1.0f) != Q4_OK) {
+                        rc = Q4_IMG_ERR_FORMAT;
+                        break;
+                    }
+                }
+            } else if (f2_make_rowslice_td(td, 0u, M, &td_g, &off_g) &&
                 f2_make_rowslice_td(td, M,  M, &td_u, &off_u)) {
                 const size_t a_half_b = (size_t)M * up_lr->svd_rank * sizeof(uint16_t);
                 /* DSP gate || CPU Z = mod_b @ B_up^T */
