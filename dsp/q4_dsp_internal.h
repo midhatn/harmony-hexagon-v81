@@ -2630,11 +2630,17 @@ void     q4_hmx_pack_act_quad_u8_v81(const uint8_t *src_4xK, void *dst_q,
 void     q4_hmx_build_fitq_bias_w8a8_v81(uint32_t *bias_512b, const int32_t *sum_w_32,
                                          const uint32_t *l2_w_32, const uint32_t *srow_h32,
                                          float *sc_dc_64, const float *params_2);
-/* v4.1: Native FITQ 2.0 (fq1p5/fq3/fq4 + FP32 s_row) Deep-HMX W8A8/W8A16 kernels. */
+/* v4.1: Native FITQ 2.0 (fq1p5/fq3/fq4/fq5/fq6 + FP32 s_row) Deep-HMX W8A8/W8A16 kernels. */
 void     q4_hvx_fitq2_fq1p5_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
                                                 uint32_t n_kt_packed, int32_t *sum_w_512,
                                                 uint32_t *l2_w_512);
 void     q4_hvx_fitq2_fq3_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                              uint32_t n_kt_packed, int32_t *sum_w_512,
+                                              uint32_t *l2_w_512);
+void     q4_hvx_fitq2_fq5_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
+                                              uint32_t n_kt_packed, int32_t *sum_w_512,
+                                              uint32_t *l2_w_512);
+void     q4_hvx_fitq2_fq6_unpack_crot_sym_v81(const uint32_t *tiles, uint8_t *wgt_crot,
                                               uint32_t n_kt_packed, int32_t *sum_w_512,
                                               uint32_t *l2_w_512);
 void     q4_hmx_build_fitq2_bias_w8a8_f32_v81(uint32_t *bias_512b, const int32_t *sum_w_32,

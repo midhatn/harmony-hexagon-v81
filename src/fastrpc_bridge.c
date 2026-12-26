@@ -9943,7 +9943,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
              * taps (20.00 MiB @ 512 / 40.00 MiB @ 1024; 0 B on chunked, absent DFlash2, or V4
              * fitq_dense==0 where Wave-13B safely aliases dense_io_main with 0 B extra Tier-1 VA!). */
             if (eng->two_pass_arena.va_mapped && eng->has_df_mapped &&
-                eng->hw.fitq_dense_tensor_count > 0u) {
+                (eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count) > 0u) {
                 const size_t df_tb = (size_t)ks * 10240u * sizeof(float);
                 if (t1_used + df_tb + (4ULL << 20) <= t1_cap &&
                     (!eng->va_ledger.initialized ||
@@ -10037,7 +10037,8 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         eng->cfg.gpu_pass_b && init_gpu_frac_max > 0u) {
         const uint32_t yg_ks = eng->two_pass_arena.layout.k_super;
         const size_t   yg_tb = (size_t)yg_ks * Q4_HIDDEN_SIZE * sizeof(float);
-        const bool want_dedicated = (eng->has_df_mapped && eng->hw.fitq_dense_tensor_count == 0u);
+        const bool want_dedicated = (eng->has_df_mapped &&
+                                     (eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count) == 0u);
         if (want_dedicated && t1_used + yg_tb + reserve_tail <= t1_cap &&
             (!eng->va_ledger.initialized ||
              q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_IO_SCRATCH, (uint64_t)yg_tb,
@@ -13010,7 +13011,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         if (alloc_ok) {
 #if defined(Q4_USE_DSP_HOST_REF)
             if (eng->href_active && eng->has_df_mapped &&
-                eng->hw.fitq_dense_tensor_count > 0u && !eng->tp_df_taps_ptr) {
+                (eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count) > 0u &&
+                !eng->tp_df_taps_ptr) {
                 const size_t df_tb = (size_t)ks * 10240u * sizeof(float);
                 void *df_p = NULL;
                 if (posix_memalign(&df_p, 4096u, df_tb) == 0 && df_p) {
@@ -21698,13 +21700,15 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         tr.save_r_trunk_last    = want_mtp_r && eng->has_mtp_mapped;
         tr.qsa_layer_mask       = (eng->has_rm && eng->rm_hdr.qsa_layer_mask)
                                 ? eng->rm_hdr.qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
+        const uint32_t ws_fitq_dense_cnt =
+            eng->hw.fitq_dense_tensor_count + eng->hw.fitq2_dense_tensor_count;
         tr.use_dense_batched    = q4_two_pass_should_use_dense_batched(
-            eng->dsp_caps, eng->two_pass_dense_unsupported, eng->hw.fitq_dense_tensor_count);
+            eng->dsp_caps, eng->two_pass_dense_unsupported, ws_fitq_dense_cnt);
         tr.use_gdn_full_stok    = q4_two_pass_should_use_gdn_full_stok(
-            eng->dsp_caps, eng->two_pass_dense_unsupported, eng->hw.fitq_dense_tensor_count) &&
+            eng->dsp_caps, eng->two_pass_dense_unsupported, ws_fitq_dense_cnt) &&
             q4_parse_gdn_full_stok_env(getenv("Q4_GDN_FULL_STOK"));
         tr.use_qsa_full_stok    = q4_two_pass_should_use_qsa_full_stok(
-            eng->dsp_caps, eng->two_pass_dense_unsupported, eng->hw.fitq_dense_tensor_count,
+            eng->dsp_caps, eng->two_pass_dense_unsupported, ws_fitq_dense_cnt,
             eng->vis_active) &&
             q4_parse_qsa_full_stok_env(getenv("Q4_QSA_FULL_STOK"));
         tr.use_qsa_full_stok_mrope3d = tr.use_qsa_full_stok &&

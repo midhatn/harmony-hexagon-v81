@@ -840,20 +840,35 @@ static inline void q4_hc_prekick_down(q4_engine_ctx_t *ctx, const q4_tensor_view
         ctx->vtcm_preload.inflight) {
         return;
     }
-    if (w_down->layout_mode != Q4_LAYOUT_HVX_TILE32 || w_down->k_cols != 8192u ||
-        w_down->scale_exp_bias < 0 || ((uintptr_t)w_down->data & 127u) != 0u) {
+    if (w_down->k_cols != 8192u || ((uintptr_t)w_down->data & 127u) != 0u) {
         return;
     }
     q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
     q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
-    const size_t down_b = ((Q4_HC_LOWRANK + 31u) >> 5) * q4_tile32_bytes(w_down->qtype, 8192u);
-    if (!vtcm || !dma || !dma->udma_enabled || !vtcm->moe.expert_buf[0] ||
+    const uint8_t   *src_p = NULL;
+    size_t           down_b = 0u;
+    if (w_down->layout_mode == Q4_LAYOUT_HVX_TILE32 && w_down->scale_exp_bias >= 0) {
+        src_p  = w_down->data;
+        down_b = ((Q4_HC_LOWRANK + 31u) >> 5) * q4_tile32_bytes(w_down->qtype, 8192u);
+    } else if (w_down->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+               w_down->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
+               w_down->n_rows == Q4_HC_LOWRANK &&
+               batch_k < ((flags & Q4_STEP_FLAG_HMX_DENSE_LOW_M) ? 4u : 8u)) {
+        q4_fitq2_mat_hdr_t ph __attribute__((aligned(128)));
+        memcpy(&ph, w_down->data, sizeof(ph));
+        if (ph.magic == Q4_FITQ2_MAT_MAGIC && ph.code_id == 15u &&
+            ph.tiles_off >= 128u && (ph.tiles_off & 127u) == 0u) {
+            src_p  = w_down->data + ph.tiles_off;
+            down_b = (size_t)Q4_HC_LOWRANK * 8192u;
+        }
+    }
+    if (!src_p || !vtcm || !dma || !dma->udma_enabled || !vtcm->moe.expert_buf[0] ||
         down_b == 0u || down_b > (size_t)vtcm->moe.expert_buf_bytes) {
         return;
     }
     if (q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0],
-                             w_down->data, (uint32_t)down_b, 1) == Q4_OK) {
-        ctx->vtcm_preload.src_ptr   = (const void *)w_down->data;
+                             src_p, (uint32_t)down_b, 1) == Q4_OK) {
+        ctx->vtcm_preload.src_ptr   = (const void *)src_p;
         ctx->vtcm_preload.src_va64  = 0ULL;
         ctx->vtcm_preload.vslot_idx = 0u;
         ctx->vtcm_preload.bytes     = (uint32_t)down_b;
