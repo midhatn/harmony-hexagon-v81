@@ -144,6 +144,24 @@ void q4_aud_pipe_get_stats(const q4_audio_pipeline_t *pipe, q4_aud_pipe_stats_t 
 /* Deterministically abort (if still running), join worker, free all buffers, and destroy handle. */
 void q4_aud_pipe_destroy(q4_audio_pipeline_t *pipe);
 
+/* =========================================================================
+ * v4.1 GAP-1: Production Hexagon NPU HMX Audio Backend Registration &
+ *             Refcounted CDSP Hypervisor Auto-Wiring
+ * ========================================================================= */
+
+/* Explicit backend registration / unregistration (wrappers over q4_audio_npu_set_backend) */
+int  q4_audio_npu_register_backend(const q4_audio_npu_backend_t *backend);
+void q4_audio_npu_unregister_backend(void);
+
+/* Returns true unless HARMONY_VOICE_NPU_OFFLOAD is explicitly disabled ("0"/"off"/"false"/"no"). */
+bool q4_audio_npu_env_enabled(void);
+
+/* Process-wide refcounted live CDSP Hypervisor HMX auto-wiring for libharmony_audio_engine.so
+ * and q4-audio. Gracefully falls back to CPU NEON (returns false, zero crashes) when
+ * HARMONY_VOICE_NPU_OFFLOAD=0 or CDSP FastRPC (/dev/adsprpc-smd, libcdsprpc.so) is absent. */
+bool q4_audio_npu_auto_acquire(void);
+void q4_audio_npu_auto_release(void);
+
 #ifdef __cplusplus
 }
 #endif

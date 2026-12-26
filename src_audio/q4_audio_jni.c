@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
+#include "q4_audio_pipeline.h"
 #include "q4_eager_duplex.h"
 
 #include <jni.h>
@@ -65,6 +66,7 @@ typedef struct aud_jni_handle_entry {
     uint32_t           active_calls;
     bool               closing;
     bool               in_use;
+    bool               npu_auto_acquired;
 } aud_jni_handle_entry_t;
 
 static pthread_mutex_t        g_aud_jni_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -82,7 +84,7 @@ static aud_jni_handle_entry_t *aud_jni_find_locked(jlong handle) {
     return NULL;
 }
 
-static jlong aud_jni_register(q4_audio_engine_t *eng) {
+static jlong aud_jni_register(q4_audio_engine_t *eng, bool npu_auto_acquired) {
     if (!eng) return (jlong)0;
     pthread_mutex_lock(&g_aud_jni_mu);
     aud_jni_handle_entry_t *slot = NULL;
@@ -104,11 +106,12 @@ static jlong aud_jni_register(q4_audio_engine_t *eng) {
         id = g_aud_jni_next_id++;
     } while (aud_jni_find_locked(id) != NULL);
 
-    slot->id           = id;
-    slot->eng          = eng;
-    slot->active_calls = 0u;
-    slot->closing      = false;
-    slot->in_use       = true;
+    slot->id                = id;
+    slot->eng               = eng;
+    slot->active_calls      = 0u;
+    slot->closing           = false;
+    slot->in_use            = true;
+    slot->npu_auto_acquired = npu_auto_acquired;
     pthread_mutex_unlock(&g_aud_jni_mu);
     return id;
 }
@@ -149,6 +152,7 @@ static void aud_jni_close(jlong handle) {
     }
     slot->closing = true;
     q4_audio_engine_t *eng = slot->eng;
+    const bool release_npu = slot->npu_auto_acquired;
     if (eng) {
         q4_audio_engine_tts_abort(eng);
     }
@@ -160,6 +164,9 @@ static void aud_jni_close(jlong handle) {
     if (eng) {
         q4_audio_engine_close(eng);
     }
+    if (release_npu) {
+        q4_audio_npu_auto_release();
+    }
 }
 
 typedef struct st_jni_handle_entry {
@@ -168,6 +175,7 @@ typedef struct st_jni_handle_entry {
     uint32_t             active_calls;
     bool                 closing;
     bool                 in_use;
+    bool                 npu_auto_acquired;
 } st_jni_handle_entry_t;
 
 static pthread_mutex_t       g_st_jni_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -185,7 +193,7 @@ static st_jni_handle_entry_t *st_jni_find_locked(jlong handle) {
     return NULL;
 }
 
-static jlong st_jni_register(q4_smart_turn_ctx_t *ctx) {
+static jlong st_jni_register(q4_smart_turn_ctx_t *ctx, bool npu_auto_acquired) {
     if (!ctx) return (jlong)0;
     pthread_mutex_lock(&g_st_jni_mu);
     st_jni_handle_entry_t *slot = NULL;
@@ -207,11 +215,12 @@ static jlong st_jni_register(q4_smart_turn_ctx_t *ctx) {
         id = g_st_jni_next_id++;
     } while (st_jni_find_locked(id) != NULL);
 
-    slot->id           = id;
-    slot->ctx          = ctx;
-    slot->active_calls = 0u;
-    slot->closing      = false;
-    slot->in_use       = true;
+    slot->id                = id;
+    slot->ctx               = ctx;
+    slot->active_calls      = 0u;
+    slot->closing           = false;
+    slot->in_use            = true;
+    slot->npu_auto_acquired = npu_auto_acquired;
     pthread_mutex_unlock(&g_st_jni_mu);
     return id;
 }
@@ -252,6 +261,7 @@ static void st_jni_close(jlong handle) {
     }
     slot->closing = true;
     q4_smart_turn_ctx_t *ctx = slot->ctx;
+    const bool release_npu = slot->npu_auto_acquired;
     while (slot->active_calls > 0u) {
         pthread_cond_wait(&g_st_jni_cv, &g_st_jni_mu);
     }
@@ -259,6 +269,9 @@ static void st_jni_close(jlong handle) {
     pthread_mutex_unlock(&g_st_jni_mu);
     if (ctx) {
         q4_smart_turn_close(ctx);
+    }
+    if (release_npu) {
+        q4_audio_npu_auto_release();
     }
 }
 
@@ -529,15 +542,20 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeOpen(
         AUD_LOGE("nativeOpen failed (rc=%d): %s", rc, err);
         return (jlong)0;
     }
-    const jlong handle = aud_jni_register(eng);
+    /* v4.1 GAP-1: Auto-wire live Hexagon CDSP HMX audio offload (respects
+     * HARMONY_VOICE_NPU_OFFLOAD; falls back gracefully to CPU NEON if absent). */
+    const bool npu_hmx_live = q4_audio_npu_auto_acquire();
+    const jlong handle = aud_jni_register(eng, true);
     if (handle == (jlong)0) {
         AUD_LOGE("nativeOpen failed: handle registry full");
         q4_audio_engine_close(eng);
+        q4_audio_npu_auto_release();
         return (jlong)0;
     }
-    AUD_LOGI("nativeOpen ok (asr=%d tts=%d threads=%d sha256=%s)",
+    AUD_LOGI("nativeOpen ok (asr=%d tts=%d threads=%d sha256=%s npu_hmx=%s)",
              eng->asr != NULL ? 1 : 0, eng->tts != NULL ? 1 : 0, eng->n_threads,
-             verify_sha256 ? "full" : "stamp-hit");
+             verify_sha256 ? "full" : "stamp-hit",
+             npu_hmx_live ? "true" : "false");
     return handle;
 }
 
@@ -1041,13 +1059,16 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad(
         AUD_LOGE("nativeSmartTurnLoad failed (rc=%d): %s", rc, err);
         return (jlong)0;
     }
-    const jlong handle = st_jni_register(ctx);
+    const bool npu_hmx_live = q4_audio_npu_auto_acquire();
+    const jlong handle = st_jni_register(ctx, true);
     if (handle == (jlong)0) {
         AUD_LOGE("nativeSmartTurnLoad failed: handle registry full");
         q4_smart_turn_close(ctx);
+        q4_audio_npu_auto_release();
         return (jlong)0;
     }
-    AUD_LOGI("nativeSmartTurnLoad ok (threads=%d)", nt);
+    AUD_LOGI("nativeSmartTurnLoad ok (threads=%d npu_hmx=%s)", nt,
+             npu_hmx_live ? "true" : "false");
     return handle;
 }
 
