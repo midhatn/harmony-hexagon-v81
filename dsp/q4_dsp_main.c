@@ -2112,6 +2112,10 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             st = q4_deltanet_state_save(&s->state, (void *)(uintptr_t)cmd->aux_vaddr);
             if (st == Q4_OK && cmd->aux_vaddr) {
+                if (s->initialized && s->engine.ready && s->state.gdn_state_dtype == 1u) {
+                    q4_deltanet_ckpt_note_bf16(&s->state, (const void *)(uintptr_t)cmd->aux_vaddr,
+                                               s->engine.gdn_s_f16_banned & ((1u << Q4_GDN_LAYERS) - 1u));
+                }
                 q4_dcache_clean((const void *)(uintptr_t)cmd->aux_vaddr, q4_ckpt_total_bytes(&s->state));
             }
             break;
@@ -2121,8 +2125,11 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
             }
             st = q4_deltanet_state_restore(&s->state, (const void *)(uintptr_t)cmd->aux_vaddr);
             if (s->initialized && s->engine.ready) {
+                q4_deltanet_drop_deferred(&s->engine);
                 s->engine.gdn_s_f16_packed  = 0u;
-                s->engine.gdn_s_f16_banned  = 0u;
+                s->engine.gdn_s_f16_banned  = (st == Q4_OK && s->state.gdn_state_dtype == 1u)
+                    ? q4_deltanet_ckpt_lookup_bf16(&s->state, (const void *)(uintptr_t)cmd->aux_vaddr)
+                    : 0u;
                 s->engine.gdn_s_dma_written = 0u;
                 s->engine.gdn_s_l2_dirty    = (1u << Q4_GDN_LAYERS) - 1u;
             }

@@ -243,13 +243,8 @@ static dn_defer_entry_t *dn_defer_find_locked(const q4_engine_ctx_t *ctx) {
 }
 
 static dn_defer_entry_t *dn_defer_claim_locked(q4_engine_ctx_t *ctx) {
-    const q4_state_desc_t *st = ctx->state;
-    const uint64_t sva = st ? st->gdn_s_vaddr : 0ULL;
     for (uint32_t i = 0u; i < 4u; ++i) {
-        if (g_dn_defer[i].active &&
-            (g_dn_defer[i].ctx == ctx ||
-             (st != NULL && g_dn_defer[i].state == st) ||
-             (sva != 0ULL && g_dn_defer[i].gdn_s_vaddr == sva))) {
+        if (g_dn_defer[i].active && g_dn_defer[i].ctx == ctx) {
             return &g_dn_defer[i];
         }
     }
@@ -259,13 +254,18 @@ static dn_defer_entry_t *dn_defer_claim_locked(q4_engine_ctx_t *ctx) {
     for (uint32_t i = 0u; i < 4u; ++i) {
         if (g_dn_defer[i].pending_mask == 0u) return &g_dn_defer[i];
     }
-    return &g_dn_defer[0];
+    /* Never evict a slot carrying live pending deferred commits; caller fails closed to eager commit. */
+    return NULL;
 }
 
 static void dn_defer_note_shadow_written(q4_engine_ctx_t *ctx, uint32_t gbit) {
     if (!ctx || !ctx->state || gbit == 0u) return;
     dn_defer_lock();
     dn_defer_entry_t *e = dn_defer_claim_locked(ctx);
+    if (!e) {
+        dn_defer_unlock();
+        return;
+    }
     if (!e->active || e->ctx != ctx || e->state != ctx->state ||
         e->gdn_s_vaddr != ctx->state->gdn_s_vaddr) {
         memset(e, 0, sizeof(*e));
@@ -401,6 +401,123 @@ static void dn_defer_drop_for_state(const q4_state_desc_t *st) {
         }
     }
     dn_defer_unlock();
+}
+
+int q4_deltanet_flush_deferred(q4_engine_ctx_t *ctx) {
+    if (!ctx) return Q4_OK;
+    return dn_defer_flush_layers(ctx, Q4_GDN_LAYER_MASK_ALL);
+}
+
+void q4_deltanet_drop_deferred(q4_engine_ctx_t *ctx) {
+    if (!ctx) return;
+    dn_defer_lock();
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        dn_defer_entry_t *e = &g_dn_defer[i];
+        if (e->active && e->ctx == ctx) {
+            memset(e, 0, sizeof(*e));
+        }
+    }
+    ctx->gdn_s_f16_banned &= ~Q4_GDN_DEFER_COMMIT_BIT;
+    dn_defer_unlock();
+}
+
+void q4_deltanet_flush_deferred_and_drop(q4_engine_ctx_t *ctx) {
+    if (!ctx) return;
+    if (ctx->state && ctx->state->gdn_s_vaddr) {
+        /* Flush all deferred commits, expand any dtype==0 FP16-packed layers back to exact FP32,
+         * and invalidate gdn_s_dma_written so post-destroy state_save/state_hash see exact S! */
+        q4_deltanet_materialize_s_f32(ctx, Q4_GDN_LAYER_MASK_ALL);
+    } else {
+        (void)dn_defer_flush_layers(ctx, Q4_GDN_LAYER_MASK_ALL);
+    }
+    q4_deltanet_drop_deferred(ctx);
+}
+
+/* Compact 16-entry DSP-local signature ring preserving dtype==1 BF16 layer masks across
+ * Q4_OP_STATE_SAVE / Q4_OP_STATE_RESTORE with zero checkpoint buffer size or ABI change. */
+typedef struct {
+    uint64_t sig;
+    uint32_t bf16_mask;
+    uint8_t  valid;
+} dn_ckpt_bf16_entry_t;
+
+static dn_ckpt_bf16_entry_t g_dn_ckpt_bf16[16];
+static uint32_t             g_dn_ckpt_bf16_wr = 0u;
+
+static uint64_t dn_ckpt_bf16_sig(const q4_state_desc_t *st, const void *ckpt_buf) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!st || !ckpt_buf) return h;
+    const uint8_t *p = (const uint8_t *)ckpt_buf;
+    const uint32_t dtype = st->gdn_state_dtype;
+    for (size_t i = 0u; i < sizeof(dtype); ++i) {
+        h ^= (uint64_t)((dtype >> (i * 8u)) & 0xFFu);
+        h *= 1099511628211ULL;
+    }
+    if (st->gdn_s_vaddr) {
+        const size_t el = (dtype == 1u) ? 2u : 4u;
+        const size_t lb = (size_t)Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * el;
+        for (uint32_t g = 0u; g < Q4_GDN_LAYERS; ++g) {
+            const uint8_t *lp = p + (size_t)g * lb;
+            const size_t offs[3] = { 0u, (lb > 256u) ? (lb >> 1) : 0u, (lb >= 128u) ? (lb - 128u) : 0u };
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                for (size_t j = 0u; j < 128u; ++j) {
+                    h ^= (uint64_t)lp[offs[k] + j];
+                    h *= 1099511628211ULL;
+                }
+            }
+        }
+        p += (size_t)Q4_GDN_LAYERS * lb;
+    }
+    if (st->gdn_conv_vaddr) {
+        const size_t conv_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        for (size_t j = 0u; j < 256u; ++j) {
+            h ^= (uint64_t)p[j];
+            h *= 1099511628211ULL;
+        }
+        p += conv_b;
+    }
+    if (st->ple_conv_hist_vaddr) {
+        p += (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+    }
+    for (size_t j = 0u; j < sizeof(uint32_t); ++j) {
+        h ^= (uint64_t)p[j];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void q4_deltanet_ckpt_note_bf16(const q4_state_desc_t *st, const void *ckpt_buf, uint32_t bf16_mask) {
+    if (!st || !ckpt_buf || st->gdn_state_dtype != 1u) return;
+    const uint64_t sig = dn_ckpt_bf16_sig(st, ckpt_buf);
+    const uint32_t mask = bf16_mask & Q4_GDN_LAYER_MASK_ALL;
+    dn_defer_lock();
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (g_dn_ckpt_bf16[i].valid && g_dn_ckpt_bf16[i].sig == sig) {
+            g_dn_ckpt_bf16[i].bf16_mask = mask;
+            dn_defer_unlock();
+            return;
+        }
+    }
+    uint32_t slot = g_dn_ckpt_bf16_wr++ & 15u;
+    g_dn_ckpt_bf16[slot].sig       = sig;
+    g_dn_ckpt_bf16[slot].bf16_mask = mask;
+    g_dn_ckpt_bf16[slot].valid     = 1u;
+    dn_defer_unlock();
+}
+
+uint32_t q4_deltanet_ckpt_lookup_bf16(const q4_state_desc_t *st, const void *ckpt_buf) {
+    if (!st || !ckpt_buf || st->gdn_state_dtype != 1u) return 0u;
+    const uint64_t sig = dn_ckpt_bf16_sig(st, ckpt_buf);
+    uint32_t mask = 0u;
+    dn_defer_lock();
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        if (g_dn_ckpt_bf16[i].valid && g_dn_ckpt_bf16[i].sig == sig) {
+            mask = g_dn_ckpt_bf16[i].bf16_mask & Q4_GDN_LAYER_MASK_ALL;
+            break;
+        }
+    }
+    dn_defer_unlock();
+    return mask;
 }
 
 /* =========================================================================
@@ -654,12 +771,9 @@ static void dn_store_head_s_ctx(const q4_engine_ctx_t *ctx, const q4_state_desc_
     }
 }
 
-/* Wave 3C-2 (D1a) + v4.1 Track 5B-GDN: Flush pending deferred S-state commits (both dtype==0
- * and dtype==1) and materialize any Hexagon-local FP16-packed dtype==0 layers back to FP32. */
-void q4_deltanet_materialize_s_f32(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
+/* Internal no-flush materializer (safe to call inside dn_commit_eager_layers without recursion). */
+static void dn_materialize_s_f32_no_flush(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
     if (!ctx || !ctx->state || !ctx->state->gdn_s_vaddr) return;
-    (void)dn_defer_flush_layers(ctx, layer_mask);
-
     const size_t head_elems = 128u * 128u;
     const size_t f16_bytes  = (size_t)Q4_GDN_HEADS_V * head_elems * sizeof(uint16_t);
     const size_t f32_bytes  = (size_t)Q4_GDN_HEADS_V * head_elems * sizeof(float);
@@ -696,6 +810,14 @@ void q4_deltanet_materialize_s_f32(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
             ctx->gdn_s_dma_written &= ~gbit;
         }
     }
+}
+
+/* Wave 3C-2 (D1a) + v4.1 Track 5B-GDN: Flush pending deferred S-state commits (both dtype==0
+ * and dtype==1) and materialize any Hexagon-local FP16-packed dtype==0 layers back to FP32. */
+void q4_deltanet_materialize_s_f32(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
+    if (!ctx || !ctx->state || !ctx->state->gdn_s_vaddr) return;
+    (void)dn_defer_flush_layers(ctx, layer_mask);
+    dn_materialize_s_f32_no_flush(ctx, layer_mask);
 }
 
 static void dn_commit_conv_hist(float *chist, const float *qkv, uint32_t n_keep) {
@@ -2227,21 +2349,24 @@ static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
 
             if (is_tw) {
-                if (__atomic_load_n(&p->tw_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-                q4_treewy_scratch_t *tw_sc = (p->tw_scratch_pool && wid < p->tw_scratch_slots)
-                                           ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
-                                                 + (size_t)wid * p->tw_scratch_stride)
-                                           : NULL;
-                int tw_rc = dn_head_verify_treewy_checked_f32(
-                    S, NULL, p->tw_topo,
-                    p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
-                    p->g_exp, 32u, vh, p->beta, 32u, vh,
-                    p->o_out, 4096u, vh * 128u,
-                    tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
-                if (tw_rc != Q4_OK) {
-                    __atomic_store_n(&p->tw_err, tw_rc, __ATOMIC_RELEASE);
-                    break;
+                if (__atomic_load_n(&p->tw_err, __ATOMIC_ACQUIRE) == Q4_OK) {
+                    q4_treewy_scratch_t *tw_sc = (p->tw_scratch_pool && wid < p->tw_scratch_slots)
+                                               ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
+                                                     + (size_t)wid * p->tw_scratch_stride)
+                                               : NULL;
+                    int tw_rc = dn_head_verify_treewy_checked_f32(
+                        S, NULL, p->tw_topo,
+                        p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                        p->g_exp, 32u, vh, p->beta, 32u, vh,
+                        p->o_out, 4096u, vh * 128u,
+                        tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
+                    if (tw_rc != Q4_OK) {
+                        __atomic_store_n(&p->tw_err, tw_rc, __ATOMIC_RELEASE);
+                    }
                 }
+                /* Only short-circuit when write_s==0; when write_s==1 (fused deferred commit),
+                 * continue finishing dn_head_step_path_f32 + S write-back atomically for all heads! */
+                if (!write_s && __atomic_load_n(&p->tw_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
             } else if (is_tree) {
                 float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
                 float *fs1 = (float *)p->fork_slot[1] + (size_t)hi * (128u * 128u);
@@ -6042,9 +6167,14 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             (void)dn_defer_flush_layers(ctx, gbit_early);
         }
     }
-    if (!loop_ro && (use_ref || ctx->dbg.on_tensor || ctx->dbg.buf) &&
-        (ctx->gdn_s_f16_packed & gbit_early)) {
+    if (!loop_ro && ctx->state->gdn_state_dtype == 0u &&
+        ((ctx->gdn_s_f16_packed & gbit_early) != 0u) &&
+        (use_ref || ctx->dbg.on_tensor || ctx->dbg.buf ||
+         ((!eff_nomut || has_defer_early) &&
+          (!dn_allow_f16_s_pack(ctx, step_flags) ||
+           ((ctx->gdn_s_f16_banned & gbit_early) != 0u))))) {
         q4_deltanet_materialize_s_f32(ctx, gbit_early);
+        has_defer_early = 0;
     }
     const int write_s_early    = (!loop_ro && (!eff_nomut || has_defer_early)) ? 1 : 0;
     const int ban_layer_early  = ((ctx->gdn_s_f16_banned & gbit_early) != 0u) ? 1 : 0;
@@ -6465,6 +6595,18 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
     if (!use_ref && !want_wy && (loop_ro || ctx->state->gdn_state_dtype <= 1u)) {
         q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
         q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
+        if (!loop_ro && ctx->state->gdn_state_dtype == 0u &&
+            (!eff_nomut || has_defer_early) &&
+            ((ctx->gdn_s_f16_packed & gbit) != 0u) &&
+            (!dn_allow_f16_s_pack(ctx, step_flags) ||
+             ((ctx->gdn_s_f16_banned & gbit) != 0u))) {
+            if (s_wave0_primed && dma) {
+                (void)q4_dma_wait_all(dma);
+                s_wave0_primed = 0;
+            }
+            q4_deltanet_materialize_s_f32(ctx, gbit);
+            has_defer_early = 0;
+        }
         const int write_s_now  = (!loop_ro && (!eff_nomut || has_defer_early)) ? 1 : 0;
         const int ban_now      = ((ctx->gdn_s_f16_banned & gbit) != 0u) ? 1 : 0;
         const int in_f16_now   = (!loop_ro && (ctx->state->gdn_state_dtype == 1u ||
@@ -6592,18 +6734,6 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 wb3_inflight = 1;
                 dma_wb3      = dma;
             }
-            if (has_defer_early) {
-                dn_defer_clear_layer(ctx, gslot);
-                has_defer_early = 0;
-            }
-            if (wp.tw_err != Q4_OK) {
-                if (wb3_inflight && dma_wb3) {
-                    (void)q4_dma_wait_all(dma_wb3);
-                    wb3_inflight = 0;
-                }
-                if (gb_owned) free(gb_alloc);
-                return wp.tw_err;
-            }
             if (wp.write_s) {
                 ctx->gdn_s_dma_written |= gbit;
                 if (ctx->state->gdn_state_dtype == 0u) {
@@ -6620,6 +6750,18 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         ctx->gdn_s_f16_banned |= gbit;
                     }
                 }
+            }
+            if (has_defer_early) {
+                dn_defer_clear_layer(ctx, gslot);
+                has_defer_early = 0;
+            }
+            if (wp.tw_err != Q4_OK) {
+                if (wb3_inflight && dma_wb3) {
+                    (void)q4_dma_wait_all(dma_wb3);
+                    wb3_inflight = 0;
+                }
+                if (gb_owned) free(gb_alloc);
+                return wp.tw_err;
             }
             did_vtcm_dma = 1;
         } else if (s_wave0_primed && dma) {
@@ -7116,10 +7258,19 @@ typedef struct __attribute__((aligned(64))) {
     int             check_overflow;
     int             grouped;
     uint32_t        bf16_head_mask[Q4_GDN_LAYERS];
+    uint8_t         layer_promoted_f32[Q4_GDN_LAYERS];
+    int             cur_wave_written;
+    uint32_t        wave_overflow __attribute__((aligned(64)));
     uint32_t        overflow_mask __attribute__((aligned(64)));
     uint32_t        go_seq        __attribute__((aligned(64)));
     uint32_t        done_cnt      __attribute__((aligned(64)));
 } dn_commit_pipe_t;
+
+static inline int dn_commit_layer_desc(const dn_commit_pipe_t *p, uint32_t gslot) {
+    return (!p->dtype_is_f16 &&
+            ((p->in_f16_mask  >> gslot) & 1u) != 0u &&
+            ((p->out_f16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
+}
 
 static inline void dn_commit_wave_span(const dn_commit_pipe_t *p, uint32_t wi, int is_wr,
                                        uint8_t **addr_out, uint32_t *bytes_out) {
@@ -7129,10 +7280,12 @@ static inline void dn_commit_wave_span(const dn_commit_pipe_t *p, uint32_t wi, i
         *bytes_out = wb;
         return;
     }
-    const uint32_t gslot  = (uint32_t)p->active_gslots[wi / p->waves_per_layer];
-    const uint32_t vh0    = (wi % p->waves_per_layer) * p->commit_heads;
-    const uint32_t mask   = is_wr ? p->out_f16_mask : p->in_f16_mask;
-    const uint32_t hb     = ((mask >> gslot) & 1u) ? (128u * 128u * 2u) : (128u * 128u * 4u);
+    const uint32_t gslot = (uint32_t)p->active_gslots[wi / p->waves_per_layer];
+    const uint32_t step  = wi % p->waves_per_layer;
+    const uint32_t lw    = dn_commit_layer_desc(p, gslot) ? (p->waves_per_layer - 1u - step) : step;
+    const uint32_t vh0   = lw * p->commit_heads;
+    const uint32_t mask  = is_wr ? p->out_f16_mask : p->in_f16_mask;
+    const uint32_t hb    = ((mask >> gslot) & 1u) ? (128u * 128u * 2u) : (128u * 128u * 4u);
     *addr_out  = p->gdn_s_base + (size_t)gslot * p->layer_stride_b + (size_t)vh0 * hb;
     *bytes_out = p->commit_heads * hb;
 }
@@ -7150,7 +7303,8 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
         const uint32_t nxt_slot = u2 ? ((wi + 1u) & 1u) : ((wi + 1u) % 3u);
         if (wid == 0u) {
             (void)q4_dma_wait_all(p->dma);
-            const int do_wr = (wi > 0u);
+            const int do_wr = (wi > 0u && !p->cur_wave_written);
+            p->cur_wave_written = 0;
             const int do_rd = (wi + 1u < nw_tot);
             const uint32_t prev_slot = u2 ? ((wi - 1u) & 1u) : ((wi - 1u) % 3u);
             uint8_t *wr_addr = NULL, *rd_addr = NULL;
@@ -7176,18 +7330,23 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
         const uint32_t w_gslot = (p->waves_per_layer != 0u)
                                ? (uint32_t)p->active_gslots[wi / p->waves_per_layer] : 0u;
-        const uint32_t w_vh0   = (p->waves_per_layer != 0u)
-                               ? ((wi % p->waves_per_layer) * ch) : 0u;
+        const uint32_t w_step  = (p->waves_per_layer != 0u) ? (wi % p->waves_per_layer) : 0u;
+        const int      w_desc  = (p->waves_per_layer != 0u) ? dn_commit_layer_desc(p, w_gslot) : 0;
+        const uint32_t w_lw    = (p->waves_per_layer != 0u)
+                               ? (w_desc ? (p->waves_per_layer - 1u - w_step) : w_step) : 0u;
+        const uint32_t w_vh0   = (p->waves_per_layer != 0u) ? (w_lw * ch) : 0u;
+        const int      w_prom  = (p->waves_per_layer != 0u && !p->dtype_is_f16)
+                               ? (int)p->layer_promoted_f32[w_gslot] : 0;
         const uint32_t gh_base = wi * ch;
         for (uint32_t hi = wid; hi < ch; hi += nw) {
-            const uint32_t gslot   = (p->waves_per_layer != 0u) ? w_gslot : ((gh_base + hi) >> 5);
-            const uint32_t vh      = (p->waves_per_layer != 0u) ? (w_vh0 + hi) : ((gh_base + hi) & 31u);
-            const uint32_t qh      = p->grouped ? (vh >> 1) : (vh & 15u);
-            const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
-            const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
-            const int      in_f16  = (p->waves_per_layer != 0u && ((p->in_f16_mask  >> gslot) & 1u) != 0u) ? 1 : 0;
-            const int      in_bf16 = (p->waves_per_layer != 0u && ((p->in_bf16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
-            const int      out_f16 = (p->waves_per_layer != 0u && ((p->out_f16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
+            const uint32_t gslot    = (p->waves_per_layer != 0u) ? w_gslot : ((gh_base + hi) >> 5);
+            const uint32_t vh       = (p->waves_per_layer != 0u) ? (w_vh0 + hi) : ((gh_base + hi) & 31u);
+            const uint32_t qh       = p->grouped ? (vh >> 1) : (vh & 15u);
+            const size_t   kv_base  = (size_t)gslot * p->max_k * 6144u;
+            const size_t   gb_base  = (size_t)gslot * p->max_k * 64u;
+            const int      in_f16   = (p->waves_per_layer != 0u && ((p->in_f16_mask  >> gslot) & 1u) != 0u) ? 1 : 0;
+            const int      in_bf16  = (p->waves_per_layer != 0u && ((p->in_bf16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
+            const int      out_f16  = (p->waves_per_layer != 0u && ((p->out_f16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
             const int      out_bf16 = (p->waves_per_layer != 0u && ((p->out_bf16_mask >> gslot) & 1u) != 0u) ? 1 : 0;
             float *S;
             if (in_f16) {
@@ -7209,7 +7368,7 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                   qh * 128u, 2048u + vh * 128u,
                                   p->gb + gb_base, 64u, vh,
                                   p->gb + gb_base, 64u, 32u + vh, 0);
-            if (out_f16) {
+            if (out_f16 && !w_prom) {
                 uint16_t *dst16 = (uint16_t *)p->vslot_wr[cur_slot] + (size_t)hi * (128u * 128u);
                 if (out_bf16) {
                     dn_f32_to_bf16_head(S, dst16);
@@ -7219,8 +7378,10 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                         if (p->dtype_is_f16) {
                             dn_f32_to_bf16_head(S, dst16);
                             (void)__atomic_fetch_or(&p->bf16_head_mask[gslot], (1u << vh), __ATOMIC_RELAXED);
+                            (void)__atomic_fetch_or(&p->overflow_mask, (1u << gslot), __ATOMIC_RELAXED);
+                        } else {
+                            __atomic_store_n(&p->wave_overflow, 1u, __ATOMIC_RELEASE);
                         }
-                        (void)__atomic_fetch_or(&p->overflow_mask, (1u << gslot), __ATOMIC_RELAXED);
                     }
                 }
             }
@@ -7236,9 +7397,44 @@ static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 (void)__atomic_fetch_add(&p->done_cnt, 1u, __ATOMIC_RELEASE);
             }
         }
+
+        /* Cold fail-closed dtype==0 FP32 promotion: write exact un-clamped FP32 directly from VTCM! */
+        if (wid == 0u && p->waves_per_layer != 0u && !p->dtype_is_f16 &&
+            (p->layer_promoted_f32[w_gslot] != 0u ||
+             __atomic_load_n(&p->wave_overflow, __ATOMIC_ACQUIRE) != 0u)) {
+            uint8_t *lp = p->gdn_s_base + (size_t)w_gslot * p->layer_stride_b;
+            const int w_in_f16 = (((p->in_f16_mask >> w_gslot) & 1u) != 0u) ? 1 : 0;
+            (void)q4_dma_wait_all(p->dma);
+            if (!p->layer_promoted_f32[w_gslot]) {
+                if (w_desc) {
+                    const uint32_t h_end = w_vh0 + ch;
+                    if (h_end < Q4_GDN_HEADS_V) {
+                        q4_dcache_invalidate(lp + (size_t)h_end * 32768u,
+                                             (size_t)(Q4_GDN_HEADS_V - h_end) * 32768u);
+                        dn_expand_f16_head_range_f32(lp, h_end, Q4_GDN_HEADS_V);
+                        q4_dcache_flush_inv(lp + (size_t)h_end * 65536u,
+                                            (size_t)(Q4_GDN_HEADS_V - h_end) * 65536u);
+                    }
+                } else if (w_vh0 > 0u) {
+                    q4_dcache_invalidate(lp, (size_t)w_vh0 * 32768u);
+                    dn_expand_f16_head_range_f32(lp, 0u, w_vh0);
+                    q4_dcache_flush_inv(lp, (size_t)w_vh0 * 65536u);
+                }
+                p->layer_promoted_f32[w_gslot] = 1u;
+                p->overflow_mask |= (1u << w_gslot);
+            }
+            const void *src_f32 = w_in_f16 ? (const void *)p->s_f32_work
+                                           : (const void *)p->vslot_rd[cur_slot];
+            (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                       lp + (size_t)w_vh0 * 65536u,
+                                       src_f32, ch * 65536u, 1);
+            (void)q4_dma_wait_all(p->dma);
+            p->cur_wave_written = 1;
+            __atomic_store_n(&p->wave_overflow, 0u, __ATOMIC_RELAXED);
+        }
     }
 
-    if (wid == 0u) {
+    if (wid == 0u && !p->cur_wave_written) {
         (void)q4_dma_wait_all(p->dma);
         const uint32_t last_w    = nw_tot - 1u;
         const uint32_t last_slot = u2 ? (last_w & 1u) : (last_w % 3u);
@@ -7269,12 +7465,16 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
         uint8_t *gdn_s_base   = (uint8_t *)(uintptr_t)ctx->state->gdn_s_vaddr;
         const uint32_t all_mask = Q4_GDN_LAYER_MASK_ALL;
         const uint32_t ban_mask = ctx->gdn_s_f16_banned & all_mask;
-        const uint32_t in_mask  = (ctx->state->gdn_state_dtype == 1u)
+        uint32_t in_mask        = (ctx->state->gdn_state_dtype == 1u)
                                 ? layer_mask : (ctx->gdn_s_f16_packed & layer_mask);
         const int allow_f16     = dn_allow_f16_s_pack(ctx, 0u);
         const uint32_t out_mask = (ctx->state->gdn_state_dtype == 1u)
                                 ? layer_mask
-                                : (allow_f16 ? (layer_mask & ~ban_mask) : 0u);
+                                : ((allow_f16 ? layer_mask : in_mask) & ~ban_mask);
+        if (ctx->state->gdn_state_dtype == 0u && (in_mask & ~out_mask) != 0u) {
+            dn_materialize_s_f32_no_flush(ctx, in_mask & ~out_mask);
+            in_mask = ctx->gdn_s_f16_packed & layer_mask;
+        }
         const uint32_t bf_mask  = (ctx->state->gdn_state_dtype == 1u)
                                 ? (layer_mask & ban_mask) : 0u;
 
@@ -7372,11 +7572,10 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
                 q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker, &cp);
                 ctx->gdn_s_dma_written |= layer_mask;
                 if (ctx->state->gdn_state_dtype == 0u) {
-                    ctx->gdn_s_f16_packed = (ctx->gdn_s_f16_packed & ~layer_mask) | out_mask;
-                    if (cp.overflow_mask != 0u) {
-                        q4_deltanet_materialize_s_f32(ctx, cp.overflow_mask);
-                        ctx->gdn_s_f16_banned |= cp.overflow_mask;
-                    }
+                    /* Overflowed dtype==0 layers were already written as exact un-clamped FP32 in-worker! */
+                    ctx->gdn_s_f16_packed = (ctx->gdn_s_f16_packed & ~layer_mask) |
+                                            (out_mask & ~cp.overflow_mask);
+                    ctx->gdn_s_f16_banned |= cp.overflow_mask;
                 } else if (ctx->state->gdn_state_dtype == 1u && cp.overflow_mask != 0u) {
                     for (uint32_t g = 0u; g < Q4_GDN_LAYERS; ++g) {
                         const uint32_t gbit = 1u << g;
@@ -7474,30 +7673,52 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
                              ctx->dbg.buf == NULL &&
                              n_keep <= Q4_TREEWY_MAX_K) ? 1 : 0;
     if (can_defer_s) {
+        /* If another context holds a pending deferred commit aliasing this same state/slab,
+         * flush it first so two contexts never alias uncommitted deferred state! */
+        int alias_busy = 0;
+        dn_defer_lock();
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const dn_defer_entry_t *oe = &g_dn_defer[i];
+            if (oe->active && oe->ctx != ctx && oe->pending_mask != 0u &&
+                (oe->state == ctx->state ||
+                 (ctx->state->gdn_s_vaddr != 0ULL && oe->gdn_s_vaddr == ctx->state->gdn_s_vaddr))) {
+                alias_busy = 1;
+                break;
+            }
+        }
+        dn_defer_unlock();
+        if (alias_busy) {
+            dn_defer_flush_for_state(ctx->state);
+        }
+
         dn_defer_lock();
         dn_defer_entry_t *e = dn_defer_claim_locked(ctx);
-        uint32_t dirty_mask = (e->active && e->ctx == ctx && e->state == ctx->state &&
-                               e->gdn_s_vaddr == ctx->state->gdn_s_vaddr)
-                            ? (e->shadow_dirty_mask & Q4_GDN_LAYER_MASK_ALL) : 0u;
-        if (dirty_mask == 0u) dirty_mask = Q4_GDN_LAYER_MASK_ALL;
-        memset(e, 0, sizeof(*e));
-        e->ctx               = ctx;
-        e->state             = ctx->state;
-        e->gdn_s_vaddr       = ctx->state->gdn_s_vaddr;
-        e->kv_norm           = ctx->shadow.gdn_kv_norm;
-        e->gb                = ctx->shadow.gdn_gb;
-        e->pending_mask      = dirty_mask;
-        e->shadow_dirty_mask = 0u;
-        e->max_k             = ctx->shadow.max_k;
-        e->n_keep            = n_keep;
-        if (win_path != NULL) {
-            memcpy(e->win_path, win_path, n_keep);
-            e->has_win_path = 1u;
+        if (e != NULL) {
+            uint32_t dirty_mask = (e->active && e->ctx == ctx && e->state == ctx->state &&
+                                   e->gdn_s_vaddr == ctx->state->gdn_s_vaddr)
+                                ? (e->shadow_dirty_mask & Q4_GDN_LAYER_MASK_ALL) : 0u;
+            if (dirty_mask == 0u) dirty_mask = Q4_GDN_LAYER_MASK_ALL;
+            memset(e, 0, sizeof(*e));
+            e->ctx               = ctx;
+            e->state             = ctx->state;
+            e->gdn_s_vaddr       = ctx->state->gdn_s_vaddr;
+            e->kv_norm           = ctx->shadow.gdn_kv_norm;
+            e->gb                = ctx->shadow.gdn_gb;
+            e->pending_mask      = dirty_mask;
+            e->shadow_dirty_mask = 0u;
+            e->max_k             = ctx->shadow.max_k;
+            e->n_keep            = n_keep;
+            if (win_path != NULL) {
+                memcpy(e->win_path, win_path, n_keep);
+                e->has_win_path = 1u;
+            }
+            e->active = 1u;
+            ctx->gdn_s_f16_banned |= Q4_GDN_DEFER_COMMIT_BIT;
+            dn_defer_unlock();
+            return Q4_OK;
         }
-        e->active = 1u;
-        ctx->gdn_s_f16_banned |= Q4_GDN_DEFER_COMMIT_BIT;
         dn_defer_unlock();
-        return Q4_OK;
+        /* All 4 deferred slots hold live pending commits -> fail-closed eager commit below! */
     }
 #endif
 

@@ -363,10 +363,7 @@ static void gdn_fixture_init(gdn_fixture_t *fx,
 }
 
 static void gdn_fixture_destroy(gdn_fixture_t *fx) {
-    /* Free test-allocated shadow buffers before engine destroy */
-    free(fx->ctx.shadow.gdn_qkv);     fx->ctx.shadow.gdn_qkv     = NULL;
-    free(fx->ctx.shadow.gdn_kv_norm); fx->ctx.shadow.gdn_kv_norm = NULL;
-    free(fx->ctx.shadow.gdn_gb);      fx->ctx.shadow.gdn_gb      = NULL;
+    /* Let q4_engine_destroy flush & drop any pending deferred commits BEFORE freeing shadow! */
     q4_engine_destroy(&fx->ctx);
     free(fx->gdn_s);
     free(fx->gdn_conv);
@@ -635,6 +632,8 @@ static int run_bench_treewy(int do_parity) {
 /* =========================================================================
  * Comprehensive Parity, DDR-Roofline, Overflow Promotion & Flush Suite
  * ========================================================================= */
+
+static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t *sess);
 
 static int run_full_suite(q4_dsp_session_t *sess) {
     int fails = 0;
@@ -1114,9 +1113,456 @@ static int run_full_suite(q4_dsp_session_t *sess) {
         fails += ov_fails;
     }
 
+    fails += run_t5_round2_regressions(sess);
+
     printf("V41 GDN S-STATE SUMMARY: fails=%d udma_align_errs=%u\n",
            fails, (unsigned int)g_udma_align_errs);
     return (fails == 0 && g_udma_align_errs == 0u) ? 0 : 1;
+}
+
+static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t *sess) {
+    int r2_fails = 0;
+    float *q4 = (float *)xalloc128(4u * 8192u * sizeof(float));
+    float *a4 = (float *)xalloc128(4u * 4160u * sizeof(float));
+    float *yr = (float *)xalloc128(4u * 4096u * sizeof(float));
+    float *yf = (float *)xalloc128(4u * 4096u * sizeof(float));
+    gdn_fixture_t *fx_r = (gdn_fixture_t *)xalloc128(sizeof(*fx_r));
+    gdn_fixture_t *fx_f = (gdn_fixture_t *)xalloc128(sizeof(*fx_f));
+    fill_qkv_aux(q4, a4, 4u, 0x601u);
+
+#ifdef __hexagon__
+    const uint32_t saved_sess_flags = sess ? sess->flags : 0u;
+    const uint32_t r2_ref_flags = 0u;
+#else
+    const uint32_t r2_ref_flags = Q4_STEP_FLAG_REF_C_KERNELS;
+#endif
+
+    /* T5A [P0-1A]: sess.flags=0, Step 1 packs FP16 via step_flags=GDN_HMX_PP,
+     *              Step 2 nomut+commit -> eager flush MUST NOT corrupt S! */
+    {
+#ifdef __hexagon__
+        if (sess) sess->flags = 0u;
+#endif
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x610u);
+        gdn_fixture_init(fx_f, sess, 0u, 4u, 1, 0x610u);
+        seed_initial_s_state(fx_r, 1u, 0.25f, 0x611u);
+        memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                Q4_STEP_FLAG_GDN_HMX_PP, yf, NULL) != Q4_OK) r2_fails++;
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                    a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                    r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        }
+        fx_f->ctx.shadow.active  = 1;
+        fx_f->ctx.shadow.batch_k = 4u;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                Q4_STEP_FLAG_VERIFY_NOMUT | Q4_STEP_FLAG_GDN_HMX_PP,
+                                                yf, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+        fx_f->ctx.shadow.active = 0;
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+        vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+        if (cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
+            printf("    [FAIL] T5A P0-1A eager demote: S_cos=%.7f max=%.2e nan=%d\n",
+                   cs.cos_sim, cs.max_abs, cs.n_nan);
+            r2_fails++;
+        }
+        gdn_fixture_destroy(fx_r);
+        gdn_fixture_destroy(fx_f);
+    }
+
+    /* T5B [P0-1B]: sess.flags=0, Step 1 packs FP16 via step_flags=GDN_HMX_PP,
+     *              Step 2 decodes with step_flags=0 (FP16->FP32 demote) -> exact parity! */
+    {
+#ifdef __hexagon__
+        if (sess) sess->flags = 0u;
+#endif
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x620u);
+        gdn_fixture_init(fx_f, sess, 0u, 4u, 0, 0x620u);
+        seed_initial_s_state(fx_r, 1u, 0.25f, 0x621u);
+        memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                Q4_STEP_FLAG_GDN_HMX_PP, yf, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
+                                                r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
+                                                0u, yf, NULL) != Q4_OK) r2_fails++;
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+        vec_cmp_t cy = cmp_f32(yf, yr, 4096u);
+        vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+        if (fx_f->ctx.gdn_s_f16_packed != 0u ||
+            cy.n_nan != 0 || cy.cos_sim < 0.99999 ||
+            cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
+            printf("    [FAIL] T5B P0-1B decode demote: out_cos=%.7f S_cos=%.7f max=%.2e pk=0x%lx\n",
+                   cy.cos_sim, cs.cos_sim, cs.max_abs, (unsigned long)fx_f->ctx.gdn_s_f16_packed);
+            r2_fails++;
+        }
+        gdn_fixture_destroy(fx_r);
+        gdn_fixture_destroy(fx_f);
+    }
+
+#ifdef __hexagon__
+    if (sess) sess->flags = saved_sess_flags;
+#endif
+
+    /* T5C [P0-2]: Eager commit / deferred flush dtype==0 overflow (> 100,000 >> 65,504)
+     *             in BOTH migration (steady=0) AND steady-state (steady=1) -> ZERO clamping! */
+    for (int steady = 0; steady <= 1; ++steady) {
+        for (uint32_t w_idx = 0u; w_idx < 4u; w_idx += 2u) {
+            gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x630u + w_idx);
+            gdn_fixture_init(fx_f, sess, 0u, 4u, 1, 0x630u + w_idx);
+            seed_initial_s_state(fx_r, 1u, 0.20f, 0x635u + w_idx);
+            memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+#ifdef __hexagon__
+            fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+            const uint32_t target_vh = w_idx * 8u + 2u;
+            const uint32_t spike_ch  = 4096u + target_vh * 128u + 4u;
+            fx_r->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+            fx_f->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+
+            if (steady) {
+                if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                        r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+                if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                        0u, yf, NULL) != Q4_OK) r2_fails++;
+            }
+
+            fill_qkv_aux(q4, a4, 4u, 0x601u);
+            q4[8192u + spike_ch]           = 2000000.0f;
+            a4[4160u + 4096u + target_vh]  = 8.0f;
+            a4[4160u + 4128u + target_vh]  = -10.0f;
+
+            for (uint32_t s = 0u; s < 3u; ++s) {
+                if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                        a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                        r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+            }
+            fx_f->ctx.shadow.active  = 1;
+            fx_f->ctx.shadow.batch_k = 4u;
+            if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                    Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+            if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+            fx_f->ctx.shadow.active = 0;
+
+            (void)q4_deltanet_state_hash(&fx_f->st);
+            q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+            q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+
+            const float *sr_h = (const float *)fx_r->gdn_s + (size_t)target_vh * 128u * 128u;
+            const float *sf_h = (const float *)fx_f->gdn_s + (size_t)target_vh * 128u * 128u;
+            float max_r = 0.0f, max_f = 0.0f;
+            for (size_t i = 0u; i < 128u * 128u; ++i) {
+                if (fabsf(sr_h[i]) > max_r) max_r = fabsf(sr_h[i]);
+                if (fabsf(sf_h[i]) > max_f) max_f = fabsf(sf_h[i]);
+            }
+            vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+#ifdef __hexagon__
+            if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u || (fx_f->ctx.gdn_s_f16_packed & 1u) != 0u) r2_fails++;
+#endif
+            if (!(max_r > 70000.0f) || !(max_f > 70000.0f) ||
+                fabsf(max_f - max_r) > max_r * 1e-3f ||
+                cs.n_nan != 0 || cs.cos_sim < 0.99999) {
+                printf("    [FAIL] T5C P0-2 eager ovf (steady=%d w=%u): max_r=%.1f max_f=%.1f cos=%.7f ban=0x%lx pk=0x%lx\n",
+                       steady, (unsigned int)w_idx, max_r, max_f, cs.cos_sim,
+                       (unsigned long)fx_f->ctx.gdn_s_f16_banned, (unsigned long)fx_f->ctx.gdn_s_f16_packed);
+                r2_fails++;
+            }
+            fill_qkv_aux(q4, a4, 4u, 0x601u);
+            gdn_fixture_destroy(fx_r);
+            gdn_fixture_destroy(fx_f);
+        }
+    }
+
+    /* T5D [P0-3]: Shadow reallocation (max_k 8 -> 16) via q4_deltanet_flush_deferred
+     *             preserves all deferred commits cleanly! */
+    {
+        gdn_fixture_init(fx_r, sess, 0u, 8u, 0, 0x640u);
+        gdn_fixture_init(fx_f, sess, 0u, 8u, 1, 0x640u);
+        seed_initial_s_state(fx_r, 1u, 0.20f, 0x641u);
+        memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                    a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                    r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        }
+        fx_f->ctx.shadow.active  = 1;
+        fx_f->ctx.shadow.batch_k = 4u;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+        fx_f->ctx.shadow.active = 0;
+
+        if (q4_deltanet_flush_deferred(&fx_f->ctx) != Q4_OK) r2_fails++;
+        free(fx_f->ctx.shadow.gdn_qkv);
+        free(fx_f->ctx.shadow.gdn_kv_norm);
+        free(fx_f->ctx.shadow.gdn_gb);
+        fx_f->ctx.shadow.gdn_qkv     = (float *)xalloc128((size_t)Q4_GDN_LAYERS * 16u * 8192u * sizeof(float));
+        fx_f->ctx.shadow.gdn_kv_norm = (float *)xalloc128((size_t)Q4_GDN_LAYERS * 16u * 6144u * sizeof(float));
+        fx_f->ctx.shadow.gdn_gb      = (float *)xalloc128((size_t)Q4_GDN_LAYERS * 16u * 64u   * sizeof(float));
+        fx_f->ctx.shadow.max_k       = 16u;
+
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + 3u * 8192u, a4 + 3u * 4160u,
+                                                1u, 0u, 1u, r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4 + 3u * 8192u, a4 + 3u * 4160u,
+                                                1u, 0u, 1u, 0u, yf, NULL) != Q4_OK) r2_fails++;
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+        vec_cmp_t cy = cmp_f32(yf, yr, 4096u);
+        vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+        if (cy.n_nan != 0 || cy.cos_sim < 0.99999 || cs.n_nan != 0 || cs.cos_sim < 0.99999) {
+            printf("    [FAIL] T5D P0-3 shadow realloc: out_cos=%.7f S_cos=%.7f\n", cy.cos_sim, cs.cos_sim);
+            r2_fails++;
+        }
+        gdn_fixture_destroy(fx_r);
+        gdn_fixture_destroy(fx_f);
+    }
+
+    /* T5E-A [P1-1A]: q4_engine_destroy flushes & unregisters ctx BEFORE free(ctx) ->
+     *                post-destroy state_save & state_hash have ZERO UAF and exact S! */
+    {
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x650u);
+        seed_initial_s_state(fx_r, 1u, 0.20f, 0x651u);
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        gdn_fixture_t *fx_heap = (gdn_fixture_t *)xalloc128(sizeof(*fx_heap));
+        gdn_fixture_init(fx_heap, sess, 0u, 4u, 1, 0x650u);
+        memcpy(fx_heap->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                    a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                    r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        }
+        fx_heap->ctx.shadow.active  = 1;
+        fx_heap->ctx.shadow.batch_k = 4u;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_heap->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_commit_ex(&fx_heap->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+        fx_heap->ctx.shadow.active = 0;
+
+        q4_state_desc_t det_st = fx_heap->st;
+        uint8_t *det_s    = fx_heap->gdn_s;
+        float   *det_conv = fx_heap->gdn_conv;
+        float   *det_wa   = fx_heap->w_a;
+        float   *det_wdt  = fx_heap->w_dt;
+        float   *det_wc   = fx_heap->w_conv;
+        float   *det_wn   = fx_heap->w_norm;
+        q4_engine_destroy(&fx_heap->ctx);
+        memset(fx_heap, 0xA5, sizeof(*fx_heap));
+        free(fx_heap);
+
+        uint64_t h_post = q4_deltanet_state_hash(&det_st);
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        vec_cmp_t cs = cmp_f32((const float *)det_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+        if (h_post == 0ULL || cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
+            printf("    [FAIL] T5E-A P1-1A post-destroy hash/S: S_cos=%.7f max=%.2e\n",
+                   cs.cos_sim, cs.max_abs);
+            r2_fails++;
+        }
+        free(det_s); free(det_conv); free(det_wa); free(det_wdt); free(det_wc); free(det_wn);
+        gdn_fixture_destroy(fx_r);
+    }
+
+    /* T5E-B [P1-1B]: 5 concurrent contexts with pending deferred commits ->
+     *                slots 0..3 stay deferred, 5th fails closed to eager (0/5 dropped!) */
+    {
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x660u);
+        seed_initial_s_state(fx_r, 1u, 0.20f, 0x661u);
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        gdn_fixture_t *fx5 = (gdn_fixture_t *)xalloc128(5u * sizeof(*fx5));
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            gdn_fixture_init(&fx5[ci], sess, 1u, 4u, 1, 0x660u);
+            const float *sr0 = (const float *)fx_r->gdn_s;
+            uint16_t *sf0 = (uint16_t *)fx5[ci].gdn_s;
+            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+            fx5[ci].ctx.gdn_s_l2_dirty = (1u << Q4_GDN_LAYERS) - 1u;
+        }
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                    a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                    r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        }
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            fx5[ci].ctx.shadow.active  = 1;
+            fx5[ci].ctx.shadow.batch_k = 4u;
+            if (q4_deltanet_layer_causal_batched_ex(&fx5[ci].ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                    Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+            if (q4_deltanet_commit_ex(&fx5[ci].ctx, 3u, NULL) != Q4_OK) r2_fails++;
+            fx5[ci].ctx.shadow.active = 0;
+        }
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        float *s_tmp = (float *)xalloc128(32u * 128u * 128u * sizeof(float));
+        int dropped = 0;
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            q4_deltanet_materialize_s_f32(&fx5[ci].ctx, 1u);
+            const uint16_t *p16 = (const uint16_t *)fx5[ci].gdn_s;
+            const int is_bf = ((fx5[ci].ctx.gdn_s_f16_banned & 1u) != 0u) ? 1 : 0;
+            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) {
+                s_tmp[i] = is_bf ? q4_bf16_to_f32_bits(p16[i]) : q4_f16_to_f32_bits(p16[i]);
+            }
+            vec_cmp_t cs = cmp_f32(s_tmp, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+            if (cs.n_nan != 0 || cs.cos_sim < 0.9999) {
+                printf("    [FAIL] T5E-B P1-1B 5-ctx[%u]: S_cos=%.7f max=%.2e\n",
+                       (unsigned int)ci, cs.cos_sim, cs.max_abs);
+                dropped++;
+            }
+            gdn_fixture_destroy(&fx5[ci]);
+        }
+        if (dropped != 0) r2_fails += dropped;
+        free(s_tmp);
+        free(fx5);
+        gdn_fixture_destroy(fx_r);
+    }
+
+    /* T5F [P1-2]: dtype==1 BF16 checkpoint round-trip (Q4_OP_STATE_SAVE/RESTORE helper,
+     *             Q4_PC_SLOT_SAVE/RESTORE hdr.rsv[0], and Q4_OP_SYNC_STATE fail-closed export!) */
+    {
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x670u);
+        gdn_fixture_init(fx_f, sess, 1u, 4u, 1, 0x670u);
+        seed_initial_s_state(fx_r, 1u, 0.25f, 0x671u);
+        const float *sr0 = (const float *)fx_r->gdn_s;
+        uint16_t *sf0 = (uint16_t *)fx_f->gdn_s;
+        for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+        fx_f->ctx.gdn_s_l2_dirty = (1u << Q4_GDN_LAYERS) - 1u;
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        const uint32_t spike_ch = 4096u + 5u * 128u + 3u;
+        fx_r->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+        fx_f->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+        q4[8192u + spike_ch]   = 2000000.0f;
+        a4[4160u + 4096u + 5u] = 8.0f;
+        a4[4160u + 4128u + 5u] = -10.0f;
+
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
+                                                r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
+                                                0u, yf, NULL) != Q4_OK) r2_fails++;
+        if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u) r2_fails++;
+
+        uint32_t aux_w = 0u;
+        if (q4_engine_sync_state(&fx_f->ctx, 0u, NULL, 0u, &aux_w) == Q4_OK) {
+            printf("    [FAIL] T5F P1-2 sync_state(dir=0) did not fail closed on dtype=1 BF16!\n");
+            r2_fails++;
+        }
+
+        const size_t ckpt_b = fx_f->gdn_s_bytes + (size_t)Q4_GDN_LAYERS * 3u * Q4_GDN_QKV_DIM * sizeof(float) + sizeof(uint32_t);
+        uint8_t *ckpt = (uint8_t *)xalloc128(ckpt_b);
+        q4_deltanet_materialize_s_f32(&fx_f->ctx, 0x3FFFFFFFu);
+        if (q4_deltanet_state_save(&fx_f->st, ckpt) != Q4_OK) r2_fails++;
+        q4_deltanet_ckpt_note_bf16(&fx_f->st, ckpt, fx_f->ctx.gdn_s_f16_banned & 0x3FFFFFFFu);
+        q4_engine_reset_state(&fx_f->ctx);
+        if (q4_deltanet_state_restore(&fx_f->st, ckpt) != Q4_OK) r2_fails++;
+        fx_f->ctx.gdn_s_f16_banned = q4_deltanet_ckpt_lookup_bf16(&fx_f->st, ckpt);
+        fx_f->ctx.gdn_s_l2_dirty   = (1u << Q4_GDN_LAYERS) - 1u;
+        free(ckpt);
+        if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u) r2_fails++;
+
+        const size_t slot_b = 36u * 1024u * 1024u;
+        uint8_t *slot_buf = (uint8_t *)xalloc128(slot_b);
+        q4_cmd_t scmd; q4_cpl_t scpl;
+        memset(&scmd, 0, sizeof(scmd)); memset(&scpl, 0, sizeof(scpl));
+        scmd.arg[0] = Q4_PC_SLOT_SAVE; scmd.arg[1] = 0u; scmd.arg[2] = (uint64_t)slot_b;
+        scmd.aux_vaddr = (uint64_t)(uintptr_t)slot_buf;
+        if (q4_engine_q4pc_slot_op(&fx_f->ctx, &scmd, &scpl) != Q4_OK) r2_fails++;
+        q4_engine_reset_state(&fx_f->ctx);
+        memset(&scpl, 0, sizeof(scpl));
+        scmd.arg[0] = Q4_PC_SLOT_RESTORE;
+        if (q4_engine_q4pc_slot_op(&fx_f->ctx, &scmd, &scpl) != Q4_OK) r2_fails++;
+        free(slot_buf);
+        if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u) r2_fails++;
+
+        fill_qkv_aux(q4, a4, 4u, 0x601u);
+        if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                0u, yf, NULL) != Q4_OK) r2_fails++;
+        vec_cmp_t cy = cmp_f32(yf, yr, 4096u);
+        if (cy.n_nan != 0 || cy.cos_sim < 0.9999) {
+            printf("    [FAIL] T5F P1-2 BF16 restore decode: out_cos=%.7f ban=0x%lx\n",
+                   cy.cos_sim, (unsigned long)fx_f->ctx.gdn_s_f16_banned);
+            r2_fails++;
+        }
+        gdn_fixture_destroy(fx_r);
+        gdn_fixture_destroy(fx_f);
+    }
+
+    /* T5G [P1-3]: Atomic deferred commit when Cycle 2 TreeWY verify hits non-finite wave 1 */
+    {
+        gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x680u);
+        gdn_fixture_init(fx_f, sess, 0u, 4u, 1, 0x680u);
+        seed_initial_s_state(fx_r, 1u, 0.20f, 0x681u);
+        memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+#ifdef __hexagon__
+        fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+#endif
+
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                    a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                    r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+        }
+        fx_f->ctx.shadow.active  = 1;
+        fx_f->ctx.shadow.batch_k = 4u;
+        if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+        if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+        fx_f->ctx.shadow.active = 0;
+
+        float *q_bad = (float *)xalloc128(4u * 8192u * sizeof(float));
+        memcpy(q_bad, q4, 4u * 8192u * sizeof(float));
+        q_bad[4096u + 9u * 128u + 1u] = NAN;
+        fx_f->ctx.shadow.active  = 1;
+        fx_f->ctx.shadow.batch_k = 4u;
+        (void)q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q_bad, a4, 4u, 0u, 4u,
+                                                  Q4_STEP_FLAG_VERIFY_NOMUT | Q4_STEP_FLAG_USE_HMX,
+                                                  yf, NULL);
+        fx_f->ctx.shadow.active = 0;
+        q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+        q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+        vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+        if (cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
+            printf("    [FAIL] T5G P1-3 atomic defer on bad TreeWY: S_cos=%.7f max=%.2e nan=%d\n",
+                   cs.cos_sim, cs.max_abs, cs.n_nan);
+            r2_fails++;
+        }
+        free(q_bad);
+        gdn_fixture_destroy(fx_r);
+        gdn_fixture_destroy(fx_f);
+    }
+
+    free(fx_r); free(fx_f);
+    free(q4); free(a4); free(yr); free(yf);
+    printf("  [%s] T5 Round-2 Audit Regressions (P0-1..3, P1-1..3): fails=%d\n",
+           r2_fails == 0 ? "PASS" : "FAIL", r2_fails);
+    return r2_fails;
 }
 
 int main(int argc, char **argv) {
