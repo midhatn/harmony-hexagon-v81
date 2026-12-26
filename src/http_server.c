@@ -5915,6 +5915,54 @@ int q4_http_parse_chat_controls(const char *json_body, size_t json_len,
     return ok ? 0 : -1;
 }
 
+static int http_spec_turbo_encode_cb(void *user,
+                                     const char *utf8,
+                                     size_t utf8_len,
+                                     int32_t *out_tokens,
+                                     uint32_t max_tokens) {
+    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
+    if (!tok || !utf8 || utf8_len == 0u || !out_tokens || max_tokens == 0u) return 0;
+    int32_t cap = (max_tokens > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)max_tokens;
+    int32_t n = q4_tok_encode(tok, utf8, utf8_len, false, out_tokens, cap);
+    return (n > 0) ? (int)n : 0;
+}
+
+static size_t http_spec_turbo_decode_cb(void *user,
+                                        int32_t token_id,
+                                        char *out_buf,
+                                        size_t out_cap) {
+    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
+    if (!tok || !out_buf || out_cap == 0u) return 0u;
+    const uint8_t *p = NULL;
+    size_t n = q4_tok_piece(tok, token_id, &p);
+    if (!p || n == 0u) return 0u;
+    if (n > out_cap) n = out_cap;
+    memcpy(out_buf, p, n);
+    return n;
+}
+
+static void http_bind_v8_orch_to_engine(q4_http_server_t *srv, q4_engine_t *eng) {
+    if (!srv || !srv->v8_orch) return;
+    if (eng) {
+        q4_tokenizer_t *tok = q4_engine_tokenizer(eng);
+        if (tok) {
+            (void)q4_v8_orchestrator_bind_tokenizer(
+                srv->v8_orch,
+                http_spec_turbo_encode_cb,
+                http_spec_turbo_decode_cb,
+                tok,
+                Q4_SPEC_TURBO_GRAM_QWEN4_XML);
+        } else {
+            (void)q4_v8_orchestrator_bind_tokenizer(
+                srv->v8_orch, NULL, NULL, NULL, Q4_SPEC_TURBO_GRAM_OFF);
+        }
+        q4_engine_set_v8_orchestrator(eng, srv->v8_orch);
+    } else {
+        (void)q4_v8_orchestrator_bind_tokenizer(
+            srv->v8_orch, NULL, NULL, NULL, Q4_SPEC_TURBO_GRAM_OFF);
+    }
+}
+
 q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     if (!eng) return NULL;
     q4_http_server_t *srv = (q4_http_server_t *)calloc(1, sizeof(*srv));
@@ -6035,6 +6083,7 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         q4_v8_orch_cfg_default(&v8cfg);
         q4_v8_orch_cfg_apply_env(&v8cfg);
         srv->v8_orch = q4_v8_orchestrator_create(&v8cfg);
+        http_bind_v8_orch_to_engine(srv, eng);
     }
     {
         q4_v8_ep_cfg_t epcfg;
@@ -6332,6 +6381,10 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
     if (!srv) return -1;
     pthread_mutex_lock(&srv->gen_mu);
     pthread_rwlock_wrlock(&srv->eng_rwlock);
+    q4_engine_t *old_eng = srv->eng;
+    if (old_eng && srv->v8_orch && q4_engine_v8_orchestrator(old_eng) == srv->v8_orch) {
+        q4_engine_set_v8_orchestrator(old_eng, NULL);
+    }
     srv->eng = new_eng;
     if (new_eng) {
         atomic_store_explicit(&srv->engine_fault, false, memory_order_release);
@@ -6340,6 +6393,10 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
         atomic_store_explicit(&srv->release_proof_epoch, 0ULL, memory_order_release);
     }
     pthread_rwlock_unlock(&srv->eng_rwlock);
+    if (srv->v8_orch) {
+        q4_v8_orchestrator_reset_session(srv->v8_orch);
+        http_bind_v8_orch_to_engine(srv, new_eng);
+    }
     pthread_mutex_unlock(&srv->gen_mu);
     if (srv->agent_pool) {
         q4_agent_pool_set_spill_cache(srv->agent_pool,
@@ -6347,7 +6404,6 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
         q4_agent_pool_attach_dsp(srv->agent_pool, new_eng);
     }
     if (srv->vis_cache) q4_visual_cache_clear(srv->vis_cache);
-    if (srv->v8_orch) q4_v8_orchestrator_reset_session(srv->v8_orch);
     http_wake_select(srv);
     return 0;
 }
@@ -6550,6 +6606,9 @@ void q4_http_destroy(q4_http_server_t *srv) {
     if (srv->listen_fd >= 0) close(srv->listen_fd);
     if (srv->wake_pipe[0] >= 0) close(srv->wake_pipe[0]);
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
+    if (srv->eng && srv->v8_orch && q4_engine_v8_orchestrator(srv->eng) == srv->v8_orch) {
+        q4_engine_set_v8_orchestrator(srv->eng, NULL);
+    }
     q4_v8_endpoints_destroy(srv->v8_ep);
     srv->v8_ep = NULL;
     q4_v8_orchestrator_destroy(srv->v8_orch);

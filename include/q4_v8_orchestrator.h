@@ -230,6 +230,41 @@ uint32_t q4_v8_orchestrator_pld_draft(q4_v8_orchestrator_t *orch,
                                       uint32_t max_k,
                                       q4_spec_turbo_pld_match_t *out_match);
 
+/* Bind/unbind tokenizer callbacks for Stage-1 Grammar/Tool-Call Auto-Drafter.
+ * Pass enc_fn == NULL || dec_fn == NULL || gram_mode == Q4_SPEC_TURBO_GRAM_OFF to detach. */
+int      q4_v8_orchestrator_bind_tokenizer(q4_v8_orchestrator_t *orch,
+                                           q4_spec_turbo_encode_fn enc_fn,
+                                           q4_spec_turbo_decode_fn dec_fn,
+                                           void *tok_user,
+                                           q4_spec_turbo_gram_mode_t gram_mode);
+
+/* Thread-safe unified zero-FLOP cascade draft (Stage 1 Grammar/Tool-Call -> Stage 2 PLD+/REST).
+ * Returns Q4_SPEC_TURBO_OK on success (out_draft->n_draft == 0 on miss), negative on invalid args. */
+int      q4_v8_orchestrator_spec_turbo_draft(q4_v8_orchestrator_t *orch,
+                                             int32_t anchor_tok,
+                                             const int32_t *query_tail,
+                                             size_t query_len,
+                                             uint32_t max_k,
+                                             float ufs_spill_pressure,
+                                             q4_spec_turbo_draft_t *out_draft);
+
+/* Stat-neutral peek used before fused OP=19 to skip neural draft when Stage-1/2 will hit. */
+bool     q4_v8_orchestrator_spec_turbo_can_draft(q4_v8_orchestrator_t *orch,
+                                                 const int32_t *query_tail,
+                                                 size_t query_len,
+                                                 uint32_t min_pld_match_len);
+
+/* Commit ONLY verified target tokens into Grammar FSM + PLD+ ring (never rejected drafts!). */
+int      q4_v8_orchestrator_spec_turbo_commit(q4_v8_orchestrator_t *orch,
+                                              const int32_t *tokens,
+                                              size_t n_tokens);
+
+/* Reset transient Grammar/Tool-Call state at turn boundaries (preserves PLD+ & Radix). */
+void     q4_v8_orchestrator_spec_turbo_reset_grammar(q4_v8_orchestrator_t *orch);
+
+/* Total tokens pushed into the PLD+ ring (0 when empty / uningested). */
+uint64_t q4_v8_orchestrator_pld_total_pushed(const q4_v8_orchestrator_t *orch);
+
 /* =========================================================================
  * 5. Thread-Safe Telemetry & `GET /v1/harmony/v8-status` JSON Serializer
  * ========================================================================= */

@@ -41,6 +41,7 @@
 #include "q4_prewake.h"
 #include "q4_8gb_ace_skip.h"
 #include "q4_spec_turbo.h"
+#include "q4_v8_orchestrator.h"
 #include "q4_effort_router.h"
 #include "q4_moe_lookahead.h"
 #include "q4_engram_async.h"
@@ -4369,6 +4370,7 @@ static void test_v42_wave3(void) {
             q4_gen_params_t gp; q4_gen_params_default(&gp);
             gp.spec_mode = Q4_SPEC_DFLASH2;
             gp.draft_n = 7;
+            gp.sam_skip_df2 = false; gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 reach_min across repeated prompt */
             gp.sample.temperature = 0.0f; gp.sample.top_k = 1; gp.sample.seed = 36401ULL;
             gp.max_tokens = 16; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
             q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_g_def, &n_g_def, &tm_g_def);
@@ -4401,6 +4403,7 @@ static void test_v42_wave3(void) {
             q4_gen_params_default(&gp);
             gp.spec_mode = Q4_SPEC_DFLASH2;
             gp.draft_n = 7;
+            gp.sam_skip_df2 = false; gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 reach_min across repeated prompt */
             gp.sample.temperature = 0.8f; gp.sample.seed = 36402ULL;
             gp.max_tokens = 16; gp.think_effort = Q4_THINK_OFF; gp.ignore_eos = true;
             q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_s_def, &n_s_def, &tm_s_def);
@@ -5718,12 +5721,14 @@ static void test_v45b_dspark_schedule(void) {
 
             q4_gen_params_t gp;
             q4_gen_params_default(&gp);
-            gp.spec_mode          = Q4_SPEC_DFLASH2;
-            gp.draft_n            = 7;
-            gp.max_tokens         = 24;
-            gp.ignore_eos         = true;
-            gp.sample.temperature = 0.0f;
-            gp.sample.top_k       = 1;
+            gp.spec_mode             = Q4_SPEC_DFLASH2;
+            gp.draft_n               = 7;
+            gp.max_tokens            = 24;
+            gp.ignore_eos            = true;
+            gp.sample.temperature    = 0.0f;
+            gp.sample.top_k          = 1;
+            gp.sam_skip_df2          = false;
+            gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 DSpark telemetry across repeated prompt */
 
             gp.spec_schedule = Q4_SPEC_SCHED_OFF;
             CHECK(q4_generate(eng, prompt, 8u, &gp, NULL, NULL, toks_off, &n_off, &tm_off) == Q4_FINISH_LENGTH &&
@@ -13467,6 +13472,8 @@ static void test_wave15a2_fused_commit_draft(void) {
             gp.sample.top_k       = 1;
             gp.spec_mode          = Q4_SPEC_DFLASH2;
             gp.draft_n            = 3;
+            gp.sam_skip_df2       = false;
+            gp.sam_skip_df2_explicit = true; /* Isolate fused OP=19 neural DFlash2 telemetry across repeated prompt */
             gp.max_tokens         = 32;
             gp.think_effort       = Q4_THINK_OFF;
             gp.ignore_eos         = true;
@@ -14246,6 +14253,8 @@ static void test_wave14c2_spine_tree(void) {
             gp.spec_mode      = Q4_SPEC_DFLASH2;
             gp.draft_tree     = true;
             gp.draft_adaptive = true;
+            gp.sam_skip_df2   = false;
+            gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 adaptive/tree telemetry across repeated prompt */
             q4_engine_reset_kv(eng);
             q4_finish_reason_t fr1 = q4_generate(eng, prompt, 6u, &gp, NULL, NULL, fb_toks, &fb_n, &tm_fb);
             CHECK(fr0 == Q4_FINISH_LENGTH && fr1 == Q4_FINISH_LENGTH &&
@@ -14599,9 +14608,11 @@ static void test_live_sm8850_bench_fixes(void) {
             }
 
             /* (a) --draft-n 3 --draft-adaptive: runs adaptive loop & maintains 0-tok-diff parity */
-            gp.spec_mode      = Q4_SPEC_DFLASH2;
-            gp.draft_n        = 3;
-            gp.draft_adaptive = true;
+            gp.spec_mode             = Q4_SPEC_DFLASH2;
+            gp.draft_n               = 3;
+            gp.draft_adaptive        = true;
+            gp.sam_skip_df2          = false;
+            gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 adaptive/tree telemetry across repeated prompt */
             q4_engine_reset_kv(eng);
             q4_finish_reason_t f1 = q4_generate(eng, prompt, 8u, &gp, NULL, NULL, ad3_t, &n1, &t1);
             CHECK(f0 == Q4_FINISH_LENGTH && f1 == Q4_FINISH_LENGTH &&
@@ -17786,12 +17797,12 @@ static void test_v130_965_d05_prefetch(void) {
               sizeof(q4_d05_hdr_ext_t) == 16u &&
               sizeof(q4_d05_cand_t) == 4u &&
               sizeof(q4_d05_mailbox_t) == Q4_D05_MB_SIZE &&
-              def_cfg.prefetch_d05 == Q4_D05_OFF &&
+              def_cfg.prefetch_d05 == Q4_D05_AUTO &&
               q4_parse_prefetch_d05_mode("off", Q4_D05_ON) == Q4_D05_OFF &&
               q4_parse_prefetch_d05_mode("on", Q4_D05_OFF) == Q4_D05_ON &&
               q4_parse_prefetch_d05_mode("auto", Q4_D05_OFF) == Q4_D05_AUTO &&
               strcmp(q4_prefetch_d05_mode_name(Q4_D05_AUTO), "auto") == 0,
-              "#965 v1.3.0 D0.5 ABI sizes (48 KiB mb, 16B ext), non-colliding caps/flags & default OFF");
+              "#965/v4.1 D0.5 ABI sizes (48 KiB mb, 16B ext), non-colliding caps/flags & default AUTO");
     }
 
     /* 2. Exact Python parity (<1e-4) for NEON ErrorHistoryRing, 17 features & K1/K4/K8 305-param MLP */
@@ -23451,6 +23462,8 @@ static void test_v210_1413_zram_df2_rollback_vk_audit(void) {
 
                 gp.spec_mode = Q4_SPEC_DFLASH2;
                 gp.draft_n   = 3;
+                gp.sam_skip_df2 = false;
+                gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 ring-wrap partial rejections */
                 CHECK(q4_generate(eng, long_prompt, P_LONG, &gp, NULL, NULL, df2_toks, &n_df2, &tm_df2) == Q4_FINISH_LENGTH,
                       "#1413-2 P=2400 Q4_SPEC_DFLASH2 generate ok");
 
@@ -28181,6 +28194,8 @@ static void test_v300_1655_eg_b3_b4_host(void) {
             gp.spec_mode = Q4_SPEC_DFLASH2;
             gp.draft_n = 7;
             gp.draft_tree = false;
+            gp.sam_skip_df2 = false;
+            gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 chain/spine/astra tree telemetry */
             q4_engine_reset_kv(eng);
             (void)q4_generate(eng, prompt, 4u, &gp, NULL, NULL, out_chain, &n_chain, NULL);
 
@@ -28637,6 +28652,8 @@ static void test_v300_1655_eg_b3_b4_host(void) {
                     gp.draft_tree = true;
                     gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
                     gp.no_astra_tree = false;
+                    gp.sam_skip_df2 = false;
+                    gp.sam_skip_df2_explicit = true; /* Isolate neural DFlash2 Astra-Tree telemetry */
                     q4_turn_timings_t tma;
                     memset(&tma, 0, sizeof(tma));
                     q4_finish_reason_t f2 = q4_generate(heng, hprompt, 2u, &gp, NULL, NULL, ha, &na, &tma);
@@ -36958,6 +36975,403 @@ static void test_v400_jni_warmseed_and_frspec_env(void) {
     (void)unlink(ws_oob);
 }
 
+/* ---- v4.1: 8 GB D0.5/EG-B4 T1 Staging + Live q4_spec_turbo + SAM-Skip-DF2 + All-Path PLE ---- */
+static int v41_hu_tok_encode(void *user, const char *utf8, size_t utf8_len,
+                             int32_t *out_tokens, uint32_t max_tokens) {
+    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
+    if (!tok || !utf8 || utf8_len == 0u || !out_tokens || max_tokens == 0u) return 0;
+    int32_t n = q4_tok_encode(tok, utf8, utf8_len, false, out_tokens, (int32_t)max_tokens);
+    return (n > 0) ? (int)n : 0;
+}
+
+static size_t v41_hu_tok_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
+    const q4_tokenizer_t *tok = (const q4_tokenizer_t *)user;
+    if (!tok || !out_buf || out_cap == 0u) return 0u;
+    const uint8_t *p = NULL;
+    size_t n = q4_tok_piece(tok, token_id, &p);
+    if (!p || n == 0u) return 0u;
+    if (n > out_cap) n = out_cap;
+    memcpy(out_buf, p, n);
+    return n;
+}
+
+static int v41_hu_p1_encode(void *user, const char *utf8, size_t len,
+                            int32_t *out_tokens, uint32_t max_tokens) {
+    const int32_t *toks = (const int32_t *)user;
+    if (!toks || !utf8 || len == 0u || !out_tokens || max_tokens == 0u) return 0;
+    if (utf8[0] == '{') { out_tokens[0] = toks[0]; return 1; }
+    if (utf8[0] == 'A') { out_tokens[0] = toks[1]; return 1; }
+    if (utf8[0] == 'B') { out_tokens[0] = toks[2]; return 1; }
+    if (utf8[0] == 'C') { out_tokens[0] = toks[3]; return 1; }
+    return 0;
+}
+
+static size_t v41_hu_p1_decode(void *user, int32_t token_id, char *out_buf, size_t out_cap) {
+    const int32_t *toks = (const int32_t *)user;
+    if (!toks || !out_buf || out_cap == 0u) return 0u;
+    if (token_id == toks[4]) {
+        static const char k_hdr[] = "{\"name\": \"t";
+        size_t n = sizeof(k_hdr) - 1u;
+        if (n > out_cap) n = out_cap;
+        memcpy(out_buf, k_hdr, n);
+        return n;
+    }
+    return 0u;
+}
+
+static void test_v41_8gb_prefetch_spec_turbo_ple(void) {
+    printf("[test] v4.1 8 GB EG-B4/D0.5 T1 staging, live q4_spec_turbo + SAM-skip-DF2 & all-path PLE prefetch\n");
+
+    /* 1. Fix 1: Default Q4_D05_AUTO, 8 GB T2=0 T1 staging carve, 16 GB full-RAM dormancy */
+    {
+        q4_engine_config_t dc;
+        q4_engine_config_default(&dc);
+        CHECK(dc.prefetch_d05 == Q4_D05_AUTO && !dc.prefetch_d05_explicit,
+              "v4.1 default prefetch_d05 is Q4_D05_AUTO");
+
+        const uint32_t exp_al = 606208u; /* 592 KiB */
+        q4_expert_desc_t exps[64];
+        memset(exps, 0, sizeof(exps));
+        for (uint32_t i = 0u; i < 64u; i++) {
+            exps[i].payload_bytes = exp_al;
+            exps[i].total_bytes   = exp_al;
+        }
+        uint8_t dummy_t1[64];
+        q4_rpc_chunk_desc_t t1c;
+        memset(&t1c, 0, sizeof(t1c));
+        t1c.host_ptr   = dummy_t1;
+        t1c.dsp_addr   = 0x20000000ULL;
+        t1c.dmabuf_fd  = 7;
+        t1c.region_id  = 3u;
+        t1c.size_bytes = 16u << 20;
+        CHECK(!q4_d05_chunks_fit_all_experts(exps, 64u, &t1c, 1u),
+              "v4.1 8 GB T1 (16 MiB) detected as expert-streaming (< 64 x 592 KiB)");
+
+        q4_rpc_chunk_desc_t stg;
+        uint32_t cidx = 99u;
+        const size_t orig_b = t1c.size_bytes;
+        const size_t want_b = (size_t)Q4_D05_STAGING_SLOTS * (size_t)exp_al;
+        CHECK(q4_d05_carve_staging_chunk(&t1c, 1u, false, exp_al, &stg, &cidx) &&
+              cidx == 0u && stg.size_bytes == want_b &&
+              t1c.size_bytes + stg.size_bytes == orig_b &&
+              stg.host_ptr == t1c.host_ptr + t1c.size_bytes &&
+              stg.dsp_addr == t1c.dsp_addr + (uint64_t)t1c.size_bytes,
+              "v4.1 T1 staging carve slices exact 6 disjoint 4K-aligned slots at 0 B extra RAM");
+
+        q4_rpc_chunk_desc_t t1_full = t1c;
+        t1_full.size_bytes = 64u << 20;
+        CHECK(q4_d05_chunks_fit_all_experts(exps, 64u, &t1_full, 1u),
+              "v4.1 full-RAM fit detected cleanly (0% D0.5 tax on 16 GB resident)");
+
+        q4_rpc_chunk_desc_t t1_tiny = t1c;
+        t1_tiny.size_bytes = 4u << 20;
+        CHECK(!q4_d05_carve_staging_chunk(&t1_tiny, 1u, false, exp_al, &stg, NULL),
+              "v4.1 refuses T1 carve when chunk would drop below 4 MiB floor");
+    }
+
+    /* 2. Fix 2: Live q4_spec_turbo Grammar + PLD+ cascade & default eff_sam_skip_df2 on Q4_SPEC_DFLASH2 */
+    {
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ecfg);
+        CHECK(eng != NULL, "v4.1 Fix 2 cpu-ref engine open");
+        if (eng) {
+            const int32_t prompt[16] = { 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80 };
+            int32_t base_out[24], df2_out[24], st_out[24];
+            uint32_t nb = 0u, nd = 0u, ns = 0u;
+
+            q4_gen_params_t gp_off;
+            q4_gen_params_default(&gp_off);
+            gp_off.spec_mode          = Q4_SPEC_OFF;
+            gp_off.max_tokens         = 24;
+            gp_off.ignore_eos         = true;
+            gp_off.sample.temperature = 0.0f;
+            gp_off.sample.top_k       = 1;
+            CHECK(q4_generate(eng, prompt, 16u, &gp_off, NULL, NULL, base_out, &nb, NULL) == Q4_FINISH_LENGTH &&
+                  nb == 24u,
+                  "v4.1 Fix 2 baseline K=1 generation");
+
+            /* Seed session SAM so default eff_sam_skip_df2 on Q4_SPEC_DFLASH2 skips neural DF2 */
+            q4_sam_session_t *ss = q4_engine_sam_session(eng);
+            if (ss) {
+                int32_t prior[32];
+                memcpy(prior, prompt + 8, 8u * sizeof(int32_t));
+                memcpy(prior + 8, base_out, 24u * sizeof(int32_t));
+                q4_sam_session_begin_turn(ss);
+                (void)q4_sam_session_extend(ss, prior, 32u);
+            }
+            q4_gen_params_t gp_df2 = gp_off;
+            gp_df2.spec_mode             = Q4_SPEC_DFLASH2;
+            gp_df2.draft_n               = 4;
+            gp_df2.sam_skip_df2_explicit = false;
+            q4_turn_timings_t tm_df2;
+            q4_engine_reset_kv(eng);
+            CHECK(q4_generate(eng, prompt, 16u, &gp_df2, NULL, NULL, df2_out, &nd, &tm_df2) == Q4_FINISH_LENGTH &&
+                  nd == 24u && tm_df2.sam_df2_skips > 0ULL &&
+                  memcmp(base_out, df2_out, 24u * sizeof(int32_t)) == 0,
+                  "v4.1 Fix 2 Q4_SPEC_DFLASH2 defaults eff_sam_skip_df2 ON with 0-tok-diff parity");
+
+            /* Live v8_orchestrator q4_spec_turbo Grammar + PLD+ cascade */
+            q4_v8_orch_cfg_t v8cfg;
+            q4_v8_orch_cfg_default(&v8cfg);
+            q4_v8_orchestrator_t *orch = q4_v8_orchestrator_create(&v8cfg);
+            CHECK(orch != NULL, "v4.1 Fix 2 created v8_orchestrator");
+            if (orch) {
+                CHECK(q4_v8_orchestrator_bind_tokenizer(orch, v41_hu_tok_encode, v41_hu_tok_decode,
+                                                        q4_engine_tokenizer(eng),
+                                                        Q4_SPEC_TURBO_GRAM_QWEN4_XML) == Q4_SPEC_TURBO_OK,
+                      "v4.1 Fix 2 bound tokenizer to v8_orch Grammar auto-drafter");
+                int32_t tc_open = Q4_SPEC_TURBO_TOK_TOOL_OPEN;
+                q4_spec_turbo_draft_t gd;
+                CHECK(q4_v8_orchestrator_spec_turbo_commit(orch, &tc_open, 1u) == Q4_SPEC_TURBO_OK &&
+                      q4_v8_orchestrator_spec_turbo_draft(orch, tc_open, &tc_open, 1u, 8u, 0.0f, &gd) == Q4_SPEC_TURBO_OK &&
+                      gd.n_draft > 0u && gd.neural_flops == 0ULL,
+                      "v4.1 Fix 2 Stage-1 Grammar auto-drafter emits 0-FLOP tool continuation");
+                q4_v8_orchestrator_spec_turbo_reset_grammar(orch);
+
+                int32_t rag[32];
+                memcpy(rag, prompt + 8, 8u * sizeof(int32_t));
+                memcpy(rag + 8, base_out, 24u * sizeof(int32_t));
+                (void)q4_v8_orchestrator_pld_ingest(orch, rag, 32u, Q4_SPEC_TURBO_SRC_RAG, 1u);
+                q4_engine_set_v8_orchestrator(eng, orch);
+                q4_v8_orch_stats_t s0, s1;
+                q4_v8_orchestrator_get_stats(orch, &s0);
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, prompt, 16u, &gp_df2, NULL, NULL, st_out, &ns, NULL) == Q4_FINISH_LENGTH &&
+                      ns == 24u && memcmp(base_out, st_out, 24u * sizeof(int32_t)) == 0,
+                      "v4.1 Fix 2 live v8_orch q4_spec_turbo cascade maintains 0-tok-diff parity");
+                q4_v8_orchestrator_get_stats(orch, &s1);
+                CHECK(s1.pld_draft_calls > s0.pld_draft_calls && s1.pld_draft_hits > s0.pld_draft_hits &&
+                      s1.pld_draft_tokens > s0.pld_draft_tokens,
+                      "v4.1 Fix 2 live spec_decode invokes v8_orch q4_spec_turbo PLD+ ring");
+                q4_engine_set_v8_orchestrator(eng, NULL);
+                q4_v8_orchestrator_destroy(orch);
+            }
+
+            /* P1-1: Non-Astra (!astra_cap_ok / --no-astra-tree / --draft-tree-mode spine) 3-way Grammar tree
+             * falls back cleanly to linear spine (0 Q4_FINISH_ERROR) while astra_cap_ok verifies 3-way Astra */
+            {
+                const int32_t p3[8] = { 301, 302, 303, 304, 305, 306, 307, 308 };
+                int32_t ref3[8], o_leg[8], o_ast[8];
+                uint32_t nr3 = 0u, nl3 = 0u, na3 = 0u;
+                q4_gen_params_t gp_r3 = gp_off;
+                gp_r3.max_tokens = 6;
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, p3, 8u, &gp_r3, NULL, NULL, ref3, &nr3, NULL) == Q4_FINISH_LENGTH &&
+                      nr3 == 6u,
+                      "v4.1 P1-1 baseline");
+
+                int32_t g3_toks[5];
+                g3_toks[0] = (ref3[1] == 500) ? 501 : 500;
+                g3_toks[1] = (ref3[2] == 510) ? 511 : 510;
+                g3_toks[2] = (ref3[2] == 520) ? 521 : 520;
+                g3_toks[3] = ref3[2];
+                g3_toks[4] = ref3[1];
+
+                q4_spec_turbo_cfg_t tcfg3;
+                q4_spec_turbo_cfg_default(&tcfg3);
+                tcfg3.enable_radix            = false;
+                tcfg3.enable_pld              = false;
+                tcfg3.enable_grammar          = true;
+                tcfg3.grammar.mode            = Q4_SPEC_TURBO_GRAM_JSON_TOOL;
+                tcfg3.grammar.load_harmony_34 = false;
+                tcfg3.grammar.tok_tool_open   = ref3[0];
+                tcfg3.grammar.tok_tool_close  = 999999;
+                tcfg3.grammar.encode_fn       = v41_hu_p1_encode;
+                tcfg3.grammar.decode_fn       = v41_hu_p1_decode;
+                tcfg3.grammar.tok_user        = g3_toks;
+                q4_spec_turbo_t *st3 = q4_spec_turbo_create(&tcfg3);
+                CHECK(st3 != NULL, "v4.1 P1-1 created 3-way Grammar spec_turbo");
+                if (st3) {
+                    q4_spec_turbo_grammar_t *g3 = q4_spec_turbo_get_grammar(st3);
+                    const q4_spec_turbo_param_spec_t pspec = { "x", Q4_SPEC_TURBO_PTYPE_STRING, true };
+                    const q4_spec_turbo_schema_desc_t sd_a = { "tA", &pspec, 1u };
+                    const q4_spec_turbo_schema_desc_t sd_b = { "tB", &pspec, 1u };
+                    const q4_spec_turbo_schema_desc_t sd_c = { "tC", &pspec, 1u };
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_a);
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_b);
+                    (void)q4_spec_turbo_grammar_register_schema(g3, &sd_c);
+                    q4_engine_set_spec_turbo(eng, st3);
+
+                    q4_gen_params_t gp_t3 = gp_df2;
+                    gp_t3.max_tokens = 6;
+                    gp_t3.draft_n    = 7;
+                    gp_t3.draft_tree = true;
+
+                    q4_engine_set_mock_tree_verify(eng, true, false);
+                    q4_engine_set_mock_astra_tree(eng, false);
+                    q4_turn_timings_t tm_leg, tm_ast;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_leg, &nl3, &tm_leg) == Q4_FINISH_LENGTH &&
+                          nl3 == 6u && memcmp(ref3, o_leg, 6u * sizeof(int32_t)) == 0 &&
+                          tm_leg.tree_fork_hits == 0ULL && tm_leg.sam_df2_skips > 0ULL,
+                          "v4.1 P1-1 legacy tree_verify=1 astra=0 falls back cleanly to linear spine (0 error)");
+
+                    q4_engine_set_mock_astra_tree(eng, true);
+                    gp_t3.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, p3, 8u, &gp_t3, NULL, NULL, o_ast, &na3, &tm_ast) == Q4_FINISH_LENGTH &&
+                          na3 == 6u && memcmp(ref3, o_ast, 6u * sizeof(int32_t)) == 0 &&
+                          tm_ast.tree_cycles > 0ULL && tm_ast.tree_fork_hits >= 1ULL,
+                          "v4.1 P1-1 astra_cap_ok=true verifies 3-way Q4_TREE_KIND_ASTRA tree and rescues fork");
+
+                    q4_engine_set_spec_turbo(eng, NULL);
+                    q4_engine_set_mock_astra_tree(eng, false);
+                    q4_engine_set_mock_tree_verify(eng, false, false);
+                    q4_spec_turbo_destroy(st3);
+                }
+            }
+
+            /* P1-2: ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2 */
+            {
+                const int32_t cdp[8] = { 411, 412, 413, 414, 415, 416, 417, 418 };
+                int32_t cdb[48], cdo[48];
+                uint32_t ncdb = 0u, ncdo = 0u;
+                q4_gen_params_t gp_cdb = gp_off;
+                gp_cdb.max_tokens = 48;
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, cdp, 8u, &gp_cdb, NULL, NULL, cdb, &ncdb, NULL) == Q4_FINISH_LENGTH &&
+                      ncdb == 48u,
+                      "v4.1 P1-2 cooldown baseline");
+                int32_t seq[56];
+                memcpy(seq, cdp, 8u * sizeof(int32_t));
+                memcpy(seq + 8, cdb, 48u * sizeof(int32_t));
+
+                q4_spec_turbo_cfg_t cdcfg;
+                q4_spec_turbo_cfg_default(&cdcfg);
+                cdcfg.enable_radix         = false;
+                cdcfg.enable_grammar       = false;
+                cdcfg.pld.ring_cap         = 8192u;
+                cdcfg.pld.enable_rest_tree = false;
+                cdcfg.pld.respect_doc_id   = true;
+                q4_spec_turbo_t *stcd = q4_spec_turbo_create(&cdcfg);
+                CHECK(stcd != NULL, "v4.1 P1-2 created cooldown spec_turbo");
+                if (stcd) {
+                    int32_t bad0[7] = { 91001, seq[4], seq[5], seq[6], seq[7], seq[8], (seq[9]  == 990) ? 991 : 990 };
+                    int32_t bad1[7] = { 91002, seq[5], seq[6], seq[7], seq[8], seq[9], (seq[10] == 992) ? 993 : 992 };
+                    (void)q4_spec_turbo_ingest_context(stcd, bad0, 7u, Q4_SPEC_TURBO_SRC_RAG, 1u);
+                    (void)q4_spec_turbo_ingest_context(stcd, bad1, 7u, Q4_SPEC_TURBO_SRC_RAG, 2u);
+                    for (uint32_t k = 36u; k <= 52u; k++) {
+                        int32_t probe[8] = {
+                            (int32_t)(92000u + k),
+                            seq[k - 4u], seq[k - 3u], seq[k - 2u], seq[k - 1u], seq[k],
+                            seq[k + 1u], seq[k + 2u]
+                        };
+                        (void)q4_spec_turbo_ingest_context(stcd, probe, 8u, Q4_SPEC_TURBO_SRC_RAG, 100u + k);
+                    }
+                    q4_engine_set_mock_fused_spec(eng, true);
+                    q4_engine_set_spec_turbo(eng, stcd);
+                    q4_gen_params_t gp_cd = gp_df2;
+                    gp_cd.draft_n               = 1;
+                    gp_cd.max_tokens            = 48;
+                    gp_cd.ngram_first           = false;
+                    gp_cd.sam_skip_df2_explicit = false;
+                    q4_engine_reset_kv(eng);
+                    CHECK(q4_generate(eng, cdp, 8u, &gp_cd, NULL, NULL, cdo, &ncdo, NULL) == Q4_FINISH_LENGTH &&
+                          ncdo == 48u && memcmp(cdb, cdo, 48u * sizeof(int32_t)) == 0,
+                          "v4.1 P1-2 default eff_sam_skip_df2 cooldown parity");
+                    uint64_t f_cd = 0ULL, z_cd = 0ULL, fb_cd = 0ULL;
+                    q4_engine_get_spec_fused_stats(eng, &f_cd, &z_cd, &fb_cd);
+                    CHECK(z_cd >= 5ULL && fb_cd == 0ULL,
+                          "v4.1 P1-2 ngram_cooldown expires cleanly after 12 steps under default eff_sam_skip_df2");
+                    q4_engine_set_spec_turbo(eng, NULL);
+                    q4_engine_set_mock_fused_spec(eng, false);
+                    q4_spec_turbo_destroy(stcd);
+                }
+            }
+            q4_engine_close(eng);
+        }
+    }
+
+    /* 3. Fix 3: Draft-guided batched Engram PLE prefetch across tree, T>0, and MTP paths */
+    {
+        char q4e2_path[128];
+        snprintf(q4e2_path, sizeof(q4e2_path), "/tmp/q4_v41_hu_ple_%d.q4e", (int)getpid());
+        q4_engram_page4k_header_t hdr;
+        uint8_t *pages = NULL;
+        uint64_t n_pages = 0ULL;
+        int wrc = write_q4e2_synth_file(q4e2_path, ENGRAM_P4K_QT_I8, 2048ULL, 0u, &hdr, &pages, &n_pages);
+        free(pages);
+        CHECK(wrc == 0, "v4.1 Fix 3 synthesized Q4E2 table");
+        if (wrc == 0) {
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode    = true;
+            ecfg.engram_path     = q4e2_path;
+            ecfg.engram_cache_mb = 4u;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL, "v4.1 Fix 3 opened cpu-ref engine with Q4E2 Engram");
+            if (eng) {
+                q4_engine_set_mock_tree_verify(eng, true, true);
+                q4_engine_set_mock_fused_spec(eng, true);
+
+                /* Non-linear forked tree prefetch + 0-collision verification */
+                const int32_t thist[6] = { 10, 20, 30, 40, 50, 101 };
+                q4_spec_tree_t forked;
+                memset(&forked, 0, sizeof(forked));
+                forked.k_nodes = 5u;
+                forked.tokens[0] = 101; forked.parent_idx[0] = 0xFFu; forked.depth[0] = 0u;
+                forked.tokens[1] = 202; forked.parent_idx[1] = 0u;    forked.depth[1] = 1u;
+                forked.tokens[2] = 303; forked.parent_idx[2] = 1u;    forked.depth[2] = 2u;
+                forked.tokens[3] = 404; forked.parent_idx[3] = 0u;    forked.depth[3] = 1u; forked.is_fork_child[3] = 1u;
+                forked.tokens[4] = 505; forked.parent_idx[4] = 3u;    forked.depth[4] = 2u; forked.is_fork_child[4] = 1u;
+                forked.n_forks = 2u;
+
+                uint64_t h0 = q4_engine_ple_ovl_hits(eng);
+                int32_t gtoks[8] = {0};
+                CHECK(q4_engine_prefetch_ple_tree(eng, &forked, thist, 6u, 5u, 4u) == 0 &&
+                      q4_engine_forward_verify_tree_greedy(eng, &forked, 5u, thist, 6u, true, false, gtoks, NULL) == 0 &&
+                      q4_engine_ple_ovl_hits(eng) == h0 + 1ULL,
+                      "v4.1 Fix 3 non-linear forked tree consumes prefetched tree PLE slot");
+
+                /* E2E T>0 DFlash2 + multi-draft MTP + bimodal draft_tree PLE prefetch hits */
+                const int32_t p[8] = { 65, 66, 67, 68, 69, 70, 71, 72 };
+                int32_t out_t[16];
+                uint32_t n_o = 0u;
+                q4_gen_params_t gp;
+                q4_gen_params_default(&gp);
+                gp.spec_mode             = Q4_SPEC_DFLASH2;
+                gp.draft_n               = 3;
+                gp.max_tokens            = 16;
+                gp.ignore_eos            = true;
+                gp.sam_skip_df2          = false;
+                gp.sam_skip_df2_explicit = true;
+                gp.sample.temperature    = 0.7f;
+                gp.sample.top_k          = 40;
+                gp.sample.seed           = 77ULL;
+                uint64_t ht0 = q4_engine_ple_ovl_hits(eng);
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, p, 8u, &gp, NULL, NULL, out_t, &n_o, NULL) == Q4_FINISH_LENGTH &&
+                      n_o == 16u && q4_engine_ple_ovl_hits(eng) > ht0,
+                      "v4.1 Fix 3 T>0 DFlash2 issues & consumes batched PLE prefetch");
+
+                gp.spec_mode          = Q4_SPEC_MTP;
+                gp.sample.temperature = 0.0f;
+                gp.sample.top_k       = 1;
+                uint64_t hm0 = q4_engine_ple_ovl_hits(eng);
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, p, 8u, &gp, NULL, NULL, out_t, &n_o, NULL) == Q4_FINISH_LENGTH &&
+                      n_o == 16u && q4_engine_ple_ovl_hits(eng) > hm0,
+                      "v4.1 Fix 3 multi-draft MTP issues & consumes batched PLE prefetch");
+
+                gp.spec_mode  = Q4_SPEC_DFLASH2;
+                gp.draft_n    = 4;
+                gp.draft_tree = true;
+                q4_turn_timings_t tm_tr;
+                uint64_t htr0 = q4_engine_ple_ovl_hits(eng);
+                q4_engine_reset_kv(eng);
+                CHECK(q4_generate(eng, p, 8u, &gp, NULL, NULL, out_t, &n_o, &tm_tr) == Q4_FINISH_LENGTH &&
+                      n_o == 16u && tm_tr.tree_cycles > 0ULL && q4_engine_ple_ovl_hits(eng) > htr0,
+                      "v4.1 Fix 3 forked draft_tree issues & consumes batched PLE prefetch");
+
+                q4_engine_close(eng);
+            }
+            (void)unlink(q4e2_path);
+        }
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -37070,6 +37484,7 @@ int main(void) {
     test_v7_moonshot_hetero_overlap();
     test_wave2_community_170_173_regressions();
     test_v400_jni_warmseed_and_frspec_env();
+    test_v41_8gb_prefetch_spec_turbo_ple();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

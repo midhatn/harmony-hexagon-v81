@@ -228,6 +228,17 @@ int q4_engram_async_submit_speculative(q4_engram_async_t *a,
                                        size_t n_draft,
                                        uint64_t *out_ticket);
 
+/* Non-blocking ancestor-closed tree speculative submit for `(t_m2, t_m1, tree_tokens[0..n_nodes-1],
+ * parent_idx[0..n_nodes-1])` where `parent_idx[0] == 0xFF` and `parent_idx[i] < i` for `i >= 1`.
+ * Deduplicates shared ancestor/sibling rows and coalesces LBA-sorted `preadv()` reads. */
+int q4_engram_async_submit_tree(q4_engram_async_t *a,
+                                int32_t t_m2,
+                                int32_t t_m1,
+                                const int32_t *tree_tokens,
+                                const uint8_t *parent_idx,
+                                size_t n_nodes,
+                                uint64_t *out_ticket);
+
 /* Non-blocking poll: returns 1 if READY (copied to out_fp32 and slot released),
  * 0 if still in flight, or < 0 on error/invalid/cancelled ticket. */
 int q4_engram_async_try_collect(q4_engram_async_t *a,
@@ -254,6 +265,19 @@ int q4_engram_async_collect_prefix(q4_engram_async_t *a,
                                    size_t n_tok,
                                    float *out_fp32,
                                    size_t out_floats);
+
+/* Tree-matched speculative collect: matches an active/ready tree submission with identical
+ * `(t_m2, t_m1, tree_tokens[0..n_nodes-1], parent_idx[0..n_nodes-1])` (or linear slot when
+ * `parent_idx` is strictly linear), copies the first `n_nodes` PLE rows into `out_fp32`,
+ * releases the slot, and returns 1. Returns 0 on miss, < 0 on error. */
+int q4_engram_async_collect_tree(q4_engram_async_t *a,
+                                 int32_t t_m2,
+                                 int32_t t_m1,
+                                 const int32_t *tree_tokens,
+                                 const uint8_t *parent_idx,
+                                 size_t n_nodes,
+                                 float *out_fp32,
+                                 size_t out_floats);
 
 /* Cancel a pending/ready speculative submission (safe even while worker is running). */
 int  q4_engram_async_cancel(q4_engram_async_t *a, uint64_t ticket);

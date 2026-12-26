@@ -16,6 +16,8 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_spec_turbo.h"
+#include "q4_v8_orchestrator.h"
 #include "think_loop_breaker.h"
 #include "sam_spec.h"
 #include "thermal_guard.h"
@@ -3034,9 +3036,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
     bool greedy = (gp.sample.temperature <= 0.0f || gp.sample.top_k == 1);
     bool has_model_draft = (hw->has_mtp || hw->has_dflash2 || hw->has_dfly2);
+    q4_v8_orchestrator_t *v8_orch = q4_engine_v8_orchestrator(eng);
+    q4_spec_turbo_t      *spec_turbo_ext = v8_orch ? NULL : q4_engine_spec_turbo(eng);
     const bool eff_sam_skip_df2 = gp.sam_skip_df2_explicit
         ? gp.sam_skip_df2
-        : (gp.spec_mode == Q4_SPEC_AUTO || gp.ngram_first);
+        : (gp.spec_mode == Q4_SPEC_AUTO || gp.spec_mode == Q4_SPEC_DFLASH2 || gp.ngram_first);
     bool may_sam_spec = greedy && (gp.spec_mode == Q4_SPEC_SAM ||
                                    (gp.spec_mode == Q4_SPEC_AUTO && !has_model_draft));
     bool may_ngram = (greedy && gp.spec_mode == Q4_SPEC_NGRAM) ||
@@ -3044,7 +3048,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                       (greedy || gp.spec_mode != Q4_SPEC_NGRAM)) ||
                      (eff_sam_skip_df2 && (hw->has_dflash2 || hw->has_dfly2) &&
                       (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 ||
-                       gp.spec_mode == Q4_SPEC_AUTO));
+                       gp.spec_mode == Q4_SPEC_AUTO)) ||
+                     ((v8_orch != NULL || spec_turbo_ext != NULL) &&
+                      gp.spec_mode != Q4_SPEC_OFF && gp.spec_mode != Q4_SPEC_SAM &&
+                      (eff_sam_skip_df2 || gp.ngram_first || (greedy && gp.spec_mode == Q4_SPEC_NGRAM)));
     bool may_model_spec = (gp.spec_mode != Q4_SPEC_OFF && gp.spec_mode != Q4_SPEC_NGRAM &&
                            gp.spec_mode != Q4_SPEC_SAM) && has_model_draft;
     bool may_spec = may_model_spec || may_ngram || may_sam_spec;
@@ -3076,6 +3083,24 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     if (sam_sess) {
         q4_sam_session_begin_turn(sam_sess);
         (void)q4_sam_session_extend(sam_sess, hist, (size_t)n_prompt);
+    }
+    /* v4.1: Prepare live q4_spec_turbo Grammar/Tool-Call + multi-source PLD+ cascade for this turn.
+     * Note: http_server.c already ingests prompt_ids into v8_orch; ingest here only if uningested
+     * (direct q4_generate() callers) and always reset transient per-turn Grammar state cleanly! */
+    if (v8_orch) {
+        q4_v8_orchestrator_spec_turbo_reset_grammar(v8_orch);
+        if (q4_v8_orchestrator_pld_total_pushed(v8_orch) == 0ULL && n_prompt > 0u) {
+            (void)q4_v8_orchestrator_pld_ingest(v8_orch, hist, (size_t)n_prompt,
+                                                Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+        }
+    } else if (spec_turbo_ext) {
+        q4_spec_turbo_grammar_t *stg = q4_spec_turbo_get_grammar(spec_turbo_ext);
+        if (stg) q4_spec_turbo_grammar_reset(stg);
+        q4_spec_turbo_pld_t *stpld = q4_spec_turbo_get_pld(spec_turbo_ext);
+        if (stpld && q4_spec_turbo_pld_total_pushed(stpld) == 0ULL && n_prompt > 0u) {
+            (void)q4_spec_turbo_ingest_context(spec_turbo_ext, hist, (size_t)n_prompt,
+                                               Q4_SPEC_TURBO_SRC_PROMPT, 0u);
+        }
     }
 
     float *target_logits = (float *)malloc(max_k * (size_t)vocab * sizeof(float));
@@ -3752,6 +3777,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (sam) q4_sam_push(sam, hist, hist_len); \
         if (sam_spec) (void)q4_sam_spec_extend_one(sam_spec, _tid); \
         if (sam_sess) (void)q4_sam_session_extend_one(sam_sess, _tid); \
+        if (v8_orch) (void)q4_v8_orchestrator_spec_turbo_commit(v8_orch, &_tid, 1u); \
+        else if (spec_turbo_ext) (void)q4_spec_turbo_commit_tokens(spec_turbo_ext, &_tid, 1u); \
         if (fsm) (void)q4_grammar_fsm_advance_token(fsm, _tid); \
         if (frspec_on) (void)q4_engine_frspec_observe(eng, &_tid, 1u, false); \
         n_gen++; \
@@ -4173,43 +4200,162 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 q4_sam_last_match_len(sam) >= Q4_SAM_SKIP_DF2_MIN_LEN) {
                 sam_df2_skips++;
             }
-        } else if (eff_sam_skip_df2 && (sam || sam_sess) && cur_mode == Q4_SPEC_DFLASH2) {
-            /* #432 (radbrad86 7afbfa4c) + #1307 + #1689 D5: lossless cross-turn session SAM +
-             * MobiInfer#382 live EV preemption gate (RelTPS_sam > RelTPS_df2)! */
+        } else if (eff_sam_skip_df2 && (v8_orch || spec_turbo_ext || sam || sam_sess) &&
+                   (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 || cur_mode == Q4_SPEC_DMTP)) {
+            /* v4.1: Stage-1/2 zero-FLOP q4_spec_turbo cascade (Grammar/Tool-Call -> Multi-Source PLD+)
+             * ahead of SAM & DFlash2 (100% lossless target verification; falls through cleanly on miss!) */
+            uint32_t min_pld_ml = 4u;
+            if (ngram_cooldown > 0u) {
+                ngram_cooldown--;
+                min_pld_ml = 8u; /* #281: expire 12-step cooldown once per step under eff_sam_skip_df2 */
+            }
             uint32_t ng_cap = (dn < sam_cap) ? dn : sam_cap;
             uint32_t reb_w  = q4_sam_rebound_width(&sam_rebound);
             if (reb_w < ng_cap) ng_cap = reb_w;
             if (!greedy && ng_cap > Q4_MAX_DRAFT_K - 1u) ng_cap = Q4_MAX_DRAFT_K - 1u;
+            if (ng_cap > (uint32_t)(max_k - 1u)) ng_cap = (uint32_t)(max_k - 1u);
             if (ng_cap >= rem) ng_cap = (rem > 1u) ? (rem - 1u) : 0u;
             if (gp.thinking_budget > 0 && in_think) {
                 uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
                 if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
             }
-            uint32_t sam_ml = 0u;
-            uint32_t ng_got = 0u;
-            if (sam_sess) {
-                ng_got = q4_sam_session_draft(sam_sess, Q4_SAM_SKIP_DF2_MIN_LEN,
-                                              drafts, ng_cap, &sam_ml, NULL);
+            if ((v8_orch || spec_turbo_ext) && ng_cap > 0u) {
+                uint64_t t_st0 = q4_now_ns();
+                const size_t qlen = (hist_len > Q4_SPEC_TURBO_MAX_NGRAM)
+                                  ? (size_t)Q4_SPEC_TURBO_MAX_NGRAM : hist_len;
+                const int32_t *qtail = hist + (hist_len - qlen);
+                float ufs_p = 0.0f;
+                if (adapt_8gb.ufs_spill_active) {
+                    double hp = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
+                    if (hp < 0.0) hp = 0.0;
+                    if (hp > 100.0) hp = 100.0;
+                    ufs_p = (float)((100.0 - hp) * 0.01);
+                }
+                q4_spec_turbo_draft_t st_draft;
+                memset(&st_draft, 0, sizeof(st_draft));
+                int st_rc = v8_orch
+                          ? q4_v8_orchestrator_spec_turbo_draft(v8_orch, cur_tok, qtail, qlen,
+                                                                ng_cap, ufs_p, &st_draft)
+                          : q4_spec_turbo_draft(spec_turbo_ext, cur_tok, qtail, qlen,
+                                                ufs_p, -1.0f, &st_draft);
+                if (st_rc == Q4_SPEC_TURBO_OK && st_draft.n_draft > 0u) {
+                    const bool is_gram = (st_draft.stage == Q4_SPEC_TURBO_CASCADE_GRAMMAR ||
+                                          st_draft.stage == Q4_SPEC_TURBO_CASCADE_HYBRID);
+                    bool admit = is_gram;
+                    if (!admit && st_draft.stage == Q4_SPEC_TURBO_CASCADE_PLD &&
+                        st_draft.pld_match_len >= min_pld_ml) {
+                        admit = true;
+                        if (cur_mode == Q4_SPEC_DFLASH2 && sam_ev_gate.n_df2 >= 2u &&
+                            !q4_sam_ev_gate_should_preempt(&sam_ev_gate, st_draft.pld_match_len,
+                                                           st_draft.n_draft, NULL, NULL)) {
+                            admit = false;
+                        }
+                    }
+                    if (admit) {
+                        bool toks_valid = true;
+                        for (uint32_t di = 0u; di < st_draft.n_draft; di++) {
+                            if (st_draft.tokens[di] < 0 || (uint32_t)st_draft.tokens[di] >= vocab) {
+                                toks_valid = false;
+                                break;
+                            }
+                        }
+                        if (toks_valid && st_draft.is_tree && greedy && tree_cap_ok && !fsm &&
+                            st_draft.n_draft <= ng_cap && (1u + st_draft.n_draft) <= Q4_TREE_MAX_NODES) {
+                            q4_spec_tree_t st_tree;
+                            memset(&st_tree, 0, sizeof(st_tree));
+                            uint32_t tk = 0u;
+                            if (q4_spec_turbo_to_astra_nodes(cur_tok, &st_draft,
+                                                             st_tree.tokens, st_tree.parent_idx,
+                                                             st_tree.depth, Q4_TREE_MAX_NODES, &tk) == Q4_SPEC_TURBO_OK &&
+                                tk >= 2u) {
+                                st_tree.k_nodes     = tk;
+                                st_tree.tree_kind   = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                                st_tree.slot_idx[0] = 0xFFu;
+                                uint32_t n_forks = 0u;
+                                for (uint32_t ti = 1u; ti < tk; ti++) {
+                                    st_tree.slot_idx[ti] = (uint8_t)(st_tree.depth[ti] > 0u ? (st_tree.depth[ti] - 1u) : 0u);
+                                    for (uint32_t tj = 1u; tj < ti; tj++) {
+                                        if (st_tree.parent_idx[tj] == st_tree.parent_idx[ti]) {
+                                            st_tree.is_fork_child[ti] = 1u;
+                                            n_forks++;
+                                            break;
+                                        }
+                                    }
+                                }
+                                st_tree.n_forks = n_forks;
+                                if (q4_tree_validate_general(&st_tree) &&
+                                    q4_tree_clamp_stop_and_depth(&st_tree, ng_cap,
+                                                                 gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                                                 (void *)tok, &st_tree) == 0 &&
+                                    st_tree.k_nodes >= 2u) {
+                                    st_tree.tree_kind = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                                    const bool st_tree_ok = astra_cap_ok
+                                                          ? q4_tree_validate_general(&st_tree)
+                                                          : q4_tree_validate(&st_tree);
+                                    if (st_tree_ok) {
+                                        step_tree        = st_tree;
+                                        used_tree_verify = true;
+                                        had_fork_opp     = (st_tree.n_forks > 0u);
+                                        actual_dn        = st_tree.k_nodes - 1u;
+                                        for (uint32_t d = 0u; d < actual_dn; d++) {
+                                            drafts[d] = st_tree.tokens[1u + d];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (actual_dn == 0u) {
+                            /* Extract primary linear spine (works cleanly for both T==0 & T>0 exact verify!) */
+                            int8_t want_par = -1;
+                            for (uint32_t di = 0u; di < st_draft.n_draft && actual_dn < ng_cap; di++) {
+                                if (st_draft.parent[di] != want_par) continue;
+                                int32_t dt = st_draft.tokens[di];
+                                if (dt < 0 || (uint32_t)dt >= vocab) break;
+                                drafts[actual_dn++] = dt;
+                                want_par = (int8_t)di;
+                                if (!gp.ignore_eos && q4_tok_is_stop(tok, dt)) break; /* B6 */
+                            }
+                        }
+                        if (actual_dn > 0u) {
+                            used_ngram       = true;
+                            pf_df2_valid     = false;
+                            pf_df2_has_top2  = false;
+                            pf_df2_has_astra = false;
+                            step_draft_ms    = (double)(q4_now_ns() - t_st0) * 1e-6;
+                            if (cur_mode == Q4_SPEC_DFLASH2) sam_df2_skips++;
+                        }
+                    }
+                }
             }
-            if (ng_got == 0u && sam) {
-                ng_got = q4_sam_try_skip_dflash2(sam, hist, hist_len, ng_cap,
-                                                 Q4_SAM_SKIP_DF2_MIN_LEN, drafts);
-                sam_ml = q4_sam_last_match_len(sam);
-            }
-            if (ng_got > 0u && sam_ev_gate.n_df2 >= 2u &&
-                !q4_sam_ev_gate_should_preempt(&sam_ev_gate, sam_ml, ng_got, NULL, NULL)) {
-                ng_got = 0u;
-            }
-            for (uint32_t d = 0; d < ng_got; d++) {
-                actual_dn++;
-                if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
-            }
-            if (actual_dn > 0u) {
-                used_ngram       = true;
-                pf_df2_valid     = false;
-                pf_df2_has_top2  = false;
-                pf_df2_has_astra = false;
-                sam_df2_skips++;
+            /* #432 (radbrad86 7afbfa4c) + #1307 + #1689 D5: lossless cross-turn session SAM +
+             * MobiInfer#382 live EV preemption gate (RelTPS_sam > RelTPS_df2)! */
+            if (!used_ngram && (sam || sam_sess) && cur_mode == Q4_SPEC_DFLASH2 && ng_cap > 0u) {
+                uint32_t sam_ml = 0u;
+                uint32_t ng_got = 0u;
+                if (sam_sess) {
+                    ng_got = q4_sam_session_draft(sam_sess, Q4_SAM_SKIP_DF2_MIN_LEN,
+                                                  drafts, ng_cap, &sam_ml, NULL);
+                }
+                if (ng_got == 0u && sam) {
+                    ng_got = q4_sam_try_skip_dflash2(sam, hist, hist_len, ng_cap,
+                                                     Q4_SAM_SKIP_DF2_MIN_LEN, drafts);
+                    sam_ml = q4_sam_last_match_len(sam);
+                }
+                if (ng_got > 0u && sam_ev_gate.n_df2 >= 2u &&
+                    !q4_sam_ev_gate_should_preempt(&sam_ev_gate, sam_ml, ng_got, NULL, NULL)) {
+                    ng_got = 0u;
+                }
+                for (uint32_t d = 0; d < ng_got; d++) {
+                    actual_dn++;
+                    if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
+                }
+                if (actual_dn > 0u) {
+                    used_ngram       = true;
+                    pf_df2_valid     = false;
+                    pf_df2_has_top2  = false;
+                    pf_df2_has_astra = false;
+                    sam_df2_skips++;
+                }
             }
         }
 
@@ -4785,6 +4931,17 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             for (uint32_t i = 0u; i < K; i++) verify_in[i] = step_tree.tokens[i];
         }
 
+        /* v4.1: Unified draft-guided batched Engram PLE prefetch across ALL speculative paths
+         * (Astra/Spine/REST trees, T>0, MTP, DMTP, DFly2, SAM, Spec-Turbo, Tier-0, & non-fused DFlash2).
+         * O(1) deduplicated when fused OP=19 already queued the exact same slot! */
+        if (K >= 2u && q4_engine_engram(eng) && q4_engram_header(q4_engine_engram(eng))) {
+            if (used_tree_verify) {
+                (void)q4_engine_prefetch_ple_tree(eng, &step_tree, hist, hist_len, pos, 8u);
+            } else if (hist_len + (size_t)actual_dn <= max_hist) {
+                (void)q4_engine_prefetch_ple_chunk(eng, hist, hist_len + (size_t)actual_dn, pos, K, 8u);
+            }
+        }
+
         const bool use_nomut = q4_engine_supports_nomut_verify(eng);
         const bool ver_greedy_inline = (fsm == NULL) &&
                                        q4_spec_can_use_greedy_inline(greedy, &gp.sample, false, gp.want_logprobs, K);
@@ -5210,18 +5367,59 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 uint32_t ng_got = sam ? q4_sam_draft(sam, hist, hist_len, ng_cap, min_ng, peek_ng)
                                                       : q4_ngram_draft(hist, hist_len, ng_cap, min_ng, 8u, peek_ng);
                                 if (ng_got > 0u) nd = 0u;
-                            } else if (nd > 0u && eff_sam_skip_df2 && greedy && sam) {
+                            } else if (nd > 0u && eff_sam_skip_df2 && greedy &&
+                                       (v8_orch || spec_turbo_ext || sam || sam_sess)) {
                                 uint32_t ng_cap = (nd < sam_cap) ? nd : sam_cap;
                                 if (ng_cap >= next_rem) ng_cap = next_rem - 1u;
                                 if (gp.thinking_budget > 0 && in_think) {
                                     uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
                                     if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
                                 }
-                                int32_t peek_ng[Q4_MAX_VERIFY_K];
-                                if (q4_sam_try_skip_dflash2(sam, hist, hist_len, ng_cap,
-                                                            Q4_SAM_SKIP_DF2_MIN_LEN, peek_ng) > 0u) {
-                                    nd = 0u;
+                                bool will_skip = false;
+                                if (ng_cap > 0u && v8_orch) {
+                                    const size_t qlen = (hist_len > Q4_SPEC_TURBO_MAX_NGRAM)
+                                                      ? (size_t)Q4_SPEC_TURBO_MAX_NGRAM : hist_len;
+                                    const uint32_t min_ml = (ngram_cooldown > 0u) ? 8u : 4u;
+                                    will_skip = q4_v8_orchestrator_spec_turbo_can_draft(
+                                        v8_orch, hist + (hist_len - qlen), qlen, min_ml);
+                                } else if (ng_cap > 0u && spec_turbo_ext) {
+                                    q4_spec_turbo_grammar_t *stg = q4_spec_turbo_get_grammar(spec_turbo_ext);
+                                    if (stg) {
+                                        int32_t gt[4]; int8_t gp_arr[4]; uint8_t gd[4];
+                                        if (q4_spec_turbo_grammar_draft(stg, 4u, gt, gp_arr, gd, NULL) > 0u) {
+                                            will_skip = true;
+                                        }
+                                    }
+                                    if (!will_skip) {
+                                        q4_spec_turbo_pld_t *stpld = q4_spec_turbo_get_pld(spec_turbo_ext);
+                                        if (stpld && hist_len >= 2u) {
+                                            const size_t qlen = (hist_len > Q4_SPEC_TURBO_MAX_NGRAM)
+                                                              ? (size_t)Q4_SPEC_TURBO_MAX_NGRAM : hist_len;
+                                            const uint32_t min_ml = (ngram_cooldown > 0u) ? 8u : 4u;
+                                            q4_spec_turbo_pld_match_t pm;
+                                            if (q4_spec_turbo_pld_draft(stpld, hist + (hist_len - qlen),
+                                                                        qlen, 4u, &pm) > 0u &&
+                                                pm.match_len >= min_ml) {
+                                                will_skip = true;
+                                            }
+                                        }
+                                    }
                                 }
+                                if (!will_skip && ng_cap > 0u && sam_sess) {
+                                    int32_t peek_ng[Q4_MAX_VERIFY_K];
+                                    if (q4_sam_session_draft(sam_sess, Q4_SAM_SKIP_DF2_MIN_LEN,
+                                                             peek_ng, ng_cap, NULL, NULL) > 0u) {
+                                        will_skip = true;
+                                    }
+                                }
+                                if (!will_skip && ng_cap > 0u && sam) {
+                                    int32_t peek_ng[Q4_MAX_VERIFY_K];
+                                    if (q4_sam_try_skip_dflash2(sam, hist, hist_len, ng_cap,
+                                                                Q4_SAM_SKIP_DF2_MIN_LEN, peek_ng) > 0u) {
+                                        will_skip = true;
+                                    }
+                                }
+                                if (will_skip) nd = 0u;
                             }
                             next_dn = (nd <= Q4_DF_MAX_DRAFT) ? nd : Q4_DF_MAX_DRAFT;
                         }
@@ -5265,26 +5463,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 pf_df2_pos       = new_pos;
                 pf_df2_n         = pf_got;
                 pf_df2_draft_ms  = fuse_ms;
-                /* #811: Kick async Engram PLE prefetch immediately after OP=19 draft selection
-                 * for K=2..8 verify tokens [cur_tok, pf_df2_toks[0..pf_got-1]]! On warm CLOCK cache
-                 * this completes inline in <8 us (0 worker wakeups); on cold UFS misses it overlaps
-                 * MTP catchup, timing updates, loop setup, token_embd read, and Layer 0! */
-                bool pf_would_fork = false;
-                if (pf_got_astra) {
-                    pf_would_fork = !q4_tree_is_linear(&pf_df2_astra_tree);
-                } else if (pf_got_top2) {
-                    for (uint32_t d = 0u; d < pf_got && d < 7u; d++) {
-                        if (isfinite(pf_df2_probs[d]) && isfinite(pf_df2_probs2[d]) &&
-                            pf_df2_probs[d] < Q4_TREE_FORK_P1_MAX &&
-                            pf_df2_probs2[d] >= Q4_TREE_FORK_P2_MIN &&
-                            pf_df2_toks2[d] != pf_df2_toks[d]) {
-                            pf_would_fork = true;
-                            break;
-                        }
-                    }
-                }
-                if (!pf_would_fork && hist_len == (size_t)new_pos + 1u &&
-                    hist_len + (size_t)pf_got <= max_hist) {
+                /* #811 + v4.1: Kick async Engram PLE prefetch immediately after OP=19 draft selection
+                 * for BOTH linear drafts AND forked Astra/Top-2 trees! On warm CLOCK cache this completes
+                 * inline in <8 us (0 worker wakeups); on cold UFS misses it overlaps MTP catchup, timing
+                 * updates, loop setup, token_embd read, and Layer 0! */
+                if (pf_got_astra && hist_len == (size_t)new_pos + 1u &&
+                    pf_df2_astra_tree.k_nodes >= 2u) {
+                    (void)q4_engine_prefetch_ple_tree(eng, &pf_df2_astra_tree,
+                                                      hist, hist_len, new_pos, 8u);
+                } else if (hist_len == (size_t)new_pos + 1u &&
+                           hist_len + (size_t)pf_got <= max_hist) {
                     for (uint32_t d = 0u; d < pf_got; d++) {
                         hist[hist_len + d] = pf_df2_toks[d];
                     }
