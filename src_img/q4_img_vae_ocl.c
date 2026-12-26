@@ -20,6 +20,7 @@
 #include "q4_img_runtime.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -1129,8 +1130,13 @@ static bool ocl_path_is_forbidden_tmp(const char *path) {
     return false;
 }
 
-static bool ocl_dir_is_private(const char *dir) {
+static bool ocl_dir_is_private(const char *dir, bool create_if_missing) {
     if (ocl_path_is_forbidden_tmp(dir)) return false;
+    if (create_if_missing) {
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
     struct stat st;
     if (lstat(dir, &st) != 0) return false;
     if (!S_ISDIR(st.st_mode)) return false;
@@ -1140,13 +1146,16 @@ static bool ocl_dir_is_private(const char *dir) {
     return true;
 }
 
-bool q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap) {
+bool q4_img_ocl_resolve_cache_dir_for_file(const char *pack_path,
+                                           char *out_dir,
+                                           size_t out_cap,
+                                           bool create_if_missing) {
     if (!out_dir || out_cap < 8u) return false;
     out_dir[0] = '\0';
 
     const char *env_dir = getenv("HARMONY_OCL_CACHE_DIR");
     if (env_dir && env_dir[0]) {
-        if (!ocl_dir_is_private(env_dir)) return false;
+        if (!ocl_dir_is_private(env_dir, create_if_missing)) return false;
         int n = snprintf(out_dir, out_cap, "%s", env_dir);
         return (n > 0 && (size_t)n < out_cap);
     }
@@ -1154,11 +1163,39 @@ bool q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap) {
     /* Only accept TMPDIR if it is an app-private, uid-owned, non-world/group-writable dir
      * (never /tmp, /var/tmp, or /data/local/tmp). */
     const char *td = getenv("TMPDIR");
-    if (td && td[0] && ocl_dir_is_private(td)) {
+    if (td && td[0] && ocl_dir_is_private(td, false)) {
         int n = snprintf(out_dir, out_cap, "%s", td);
         return (n > 0 && (size_t)n < out_cap);
     }
+
+    /* Sibling private cache directory next to the VAE .q4img (mirrors verify-cache policy):
+     * enables persistent on-disk OpenCL binary caching for AutoencoderKLFlux2 & WanVAE
+     * even when HARMONY_OCL_CACHE_DIR / TMPDIR are unset, while strictly rejecting shared tmp. */
+    if (pack_path && pack_path[0]) {
+        const char *slash = strrchr(pack_path, '/');
+        if (slash && slash > pack_path) {
+            const size_t plen = (size_t)(slash - pack_path);
+            if (plen < 448u) {
+                char parent[448];
+                memcpy(parent, pack_path, plen);
+                parent[plen] = '\0';
+                if (ocl_dir_is_private(parent, false)) {
+                    char cand[512];
+                    int n = snprintf(cand, sizeof(cand), "%s/.q4img_ocl_cache", parent);
+                    if (n > 0 && (size_t)n < sizeof(cand) &&
+                        ocl_dir_is_private(cand, create_if_missing)) {
+                        int m = snprintf(out_dir, out_cap, "%s", cand);
+                        return (m > 0 && (size_t)m < out_cap);
+                    }
+                }
+            }
+        }
+    }
     return false;
+}
+
+bool q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap) {
+    return q4_img_ocl_resolve_cache_dir_for_file(NULL, out_dir, out_cap, false);
 }
 
 static void ocl_compute_meta_sha256(const char *src, size_t slen,
@@ -1175,11 +1212,12 @@ static void ocl_compute_meta_sha256(const char *src, size_t slen,
     q4_img_sha256_final(&ctx, out_sha);
 }
 
-static bool ocl_build_cache_path(const uint8_t meta_sha[32], char *out, size_t cap) {
+static bool ocl_build_cache_path(const char *pack_path, const uint8_t meta_sha[32],
+                                 bool create_dir, char *out, size_t cap) {
     if (!out || cap < 64u) return false;
     out[0] = '\0';
     char dir[400];
-    if (!q4_img_ocl_resolve_cache_dir(dir, sizeof(dir))) return false;
+    if (!q4_img_ocl_resolve_cache_dir_for_file(pack_path, dir, sizeof(dir), create_dir)) return false;
     static const char k_hex[] = "0123456789abcdef";
     char hex[33];
     for (size_t i = 0u; i < 16u; i++) {
@@ -1253,7 +1291,10 @@ static ocl_program ocl_try_load_cached_prog(const ocl_api_t *cl, ocl_context ctx
         if (prog) cl->ReleaseProgram(prog);
         return NULL;
     }
-    if (cl->BuildProgram(prog, 1u, &dev, build_opts, NULL, NULL) != OCL_SUCCESS) {
+    /* Precompiled binaries already embed build_opts (authenticated via meta_sha256);
+     * try empty options first because Adreno rejects -D / -cl-std flags on some binaries. */
+    if (cl->BuildProgram(prog, 1u, &dev, NULL, NULL, NULL) != OCL_SUCCESS &&
+        cl->BuildProgram(prog, 1u, &dev, build_opts, NULL, NULL) != OCL_SUCCESS) {
         cl->ReleaseProgram(prog);
         return NULL;
     }
@@ -1304,7 +1345,7 @@ static void ocl_try_save_cached_prog(const ocl_api_t *cl, ocl_program prog,
     free(bin);
 }
 
-static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
+static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     memset(o, 0, sizeof(*o));
     const char *pf = getenv("Q4_OCL_PROF");
     o->prof_on = (pf && pf[0] == '1');
@@ -1386,7 +1427,7 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
     uint8_t meta_sha[32];
     ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
     char cache_path[512];
-    bool has_cache_path = ocl_build_cache_path(meta_sha, cache_path, sizeof(cache_path));
+    bool has_cache_path = ocl_build_cache_path(pack_path, meta_sha, true, cache_path, sizeof(cache_path));
 
     o->prog = has_cache_path
             ? ocl_try_load_cached_prog(&o->cl, o->ctx, dev, cache_path, meta_sha, build_opts)
@@ -1403,10 +1444,18 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
             snprintf(build_opts, sizeof(build_opts), "-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s",
                      has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "");
             ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
-            has_cache_path = ocl_build_cache_path(meta_sha, cache_path, sizeof(cache_path));
-            o->prog = o->cl.CreateProgramWithSource(o->ctx, 1u, &src, &slen, &err);
-            if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
-            err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
+            has_cache_path = ocl_build_cache_path(pack_path, meta_sha, true, cache_path, sizeof(cache_path));
+            o->prog = has_cache_path
+                    ? ocl_try_load_cached_prog(&o->cl, o->ctx, dev, cache_path, meta_sha, build_opts)
+                    : NULL;
+            if (o->prog) {
+                o->cache_hit = true;
+                err = OCL_SUCCESS;
+            } else {
+                o->prog = o->cl.CreateProgramWithSource(o->ctx, 1u, &src, &slen, &err);
+                if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
+                err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
+            }
         }
         if (err != OCL_SUCCESS) {
             char blog[2048];
@@ -1416,7 +1465,7 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o) {
             ocl_ctx_destroy(o);
             return false;
         }
-        if (has_cache_path) {
+        if (has_cache_path && !o->cache_hit) {
             ocl_try_save_cached_prog(&o->cl, o->prog, cache_path, meta_sha);
         }
     }
@@ -1814,7 +1863,7 @@ static bool ocl_cache_ensure_loaded(q4_img_vae_ocl_cache_t *c, const q4_img_file
     if (c->ctx_failed) return false;
 
     if (!c->ctx_ready) {
-        if (!ocl_ctx_init(&c->o)) {
+        if (!ocl_ctx_init(&c->o, vae_file->path)) {
             c->ctx_failed = true;
             return false;
         }

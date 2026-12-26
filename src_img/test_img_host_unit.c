@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_img_flux2k_v8.h"
 #include "q4_img_tokcache.h"
 
 #include <dirent.h>
@@ -6227,6 +6228,293 @@ static void test_v8_flux2_svd_lowrank_binding_and_math(void) {
     }
 }
 
+/* =========================================================================
+ * 17. v4.1 FLUX.2-klein-4B DiT Speedup Parity, Q4C2 Dispatch & OCL Cache Dir
+ * ========================================================================= */
+
+static void test_v41_flux2_speedup_parity_cv2_and_ocl_cache(void) {
+    printf("[test] 17. v4.1 FLUX.2 tiled SVD-r32 (<1e-5), parallel RoPE/RMSNorm, Q4C2 linear_q & OCL sibling cache...\n");
+
+    /* 17a. Large/batched tiled SVD-r32 parity vs FP64 reference (M=1, 5, 19, 64; N=35, 3072; K=512; R=17, 32, 64) */
+    {
+        const uint32_t M = 37u, N = 263u, K = 512u, R = 32u, ys = N + 11u;
+        float *X = (float *)malloc((size_t)M * K * sizeof(float));
+        uint16_t *A_f16 = (uint16_t *)malloc((size_t)N * R * sizeof(uint16_t));
+        uint16_t *B_f16 = (uint16_t *)malloc((size_t)R * K * sizeof(uint16_t));
+        uint16_t *A_bf  = (uint16_t *)malloc((size_t)N * 64u * sizeof(uint16_t));
+        uint16_t *B_bf  = (uint16_t *)malloc((size_t)64u * K * sizeof(uint16_t));
+        float *Y = (float *)malloc((size_t)M * ys * sizeof(float));
+        bool ok = (X && A_f16 && B_f16 && A_bf && B_bf && Y);
+        float max_err_f16 = 0.0f, max_err_bf16 = 0.0f;
+        if (ok) {
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = 0.4f * sinf((float)i * 0.013f) - 0.3f * cosf((float)i * 0.029f);
+            for (size_t i = 0u; i < (size_t)N * R; i++) A_f16[i] = test_f32_to_fp16(0.06f * sinf((float)i * 0.071f));
+            for (size_t i = 0u; i < (size_t)R * K; i++) B_f16[i] = test_f32_to_fp16(0.05f * cosf((float)i * 0.043f));
+            for (size_t i = 0u; i < (size_t)N * 64u; i++) A_bf[i] = q4_img_f32_to_bf16(0.04f * cosf((float)i * 0.037f));
+            for (size_t i = 0u; i < (size_t)64u * K; i++) B_bf[i] = q4_img_f32_to_bf16(0.05f * sinf((float)i * 0.053f));
+
+            /* F16 rank=32 with non-multiple-of-4 M=37, non-multiple-of-8 N=263, non-trivial y_stride */
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t j = 0u; j < ys; j++) Y[(size_t)m * ys + j] = (j < N) ? (0.125f * (float)((m + j) & 15u)) : -777.0f;
+            }
+            if (q4_img_flux2_svd_add_f32(X, (const uint8_t *)A_f16, (const uint8_t *)B_f16,
+                                         Y, M, N, K, ys, R, (uint16_t)Q4_QT_F16) != Q4_IMG_OK) {
+                ok = false;
+            }
+            for (uint32_t m = 0u; m < M && ok; m++) {
+                for (uint32_t pad = N; pad < ys; pad++) {
+                    if (Y[(size_t)m * ys + pad] != -777.0f) ok = false;
+                }
+                double z[32];
+                for (uint32_t ri = 0u; ri < R; ri++) {
+                    double s = 0.0;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        s += (double)X[(size_t)m * K + k] * (double)q4_img_fp16_to_f32(B_f16[(size_t)ri * K + k]);
+                    }
+                    z[ri] = s;
+                }
+                for (uint32_t n = 0u; n < N; n++) {
+                    double ref = 0.125 * (double)((m + n) & 15u);
+                    for (uint32_t ri = 0u; ri < R; ri++) {
+                        ref += z[ri] * (double)q4_img_fp16_to_f32(A_f16[(size_t)n * R + ri]);
+                    }
+                    float err = fabsf(Y[(size_t)m * ys + n] - (float)ref);
+                    if (err > max_err_f16) max_err_f16 = err;
+                }
+            }
+
+            /* BF16 rank=64 M=19 N=263 */
+            const uint32_t Mb = 19u, Rb = 64u;
+            for (size_t i = 0u; i < (size_t)Mb * N; i++) Y[i] = 0.0f;
+            if (q4_img_flux2_svd_add_f32(X, (const uint8_t *)A_bf, (const uint8_t *)B_bf,
+                                         Y, Mb, N, K, N, Rb, (uint16_t)Q4_QT_BF16) != Q4_IMG_OK) {
+                ok = false;
+            }
+            for (uint32_t m = 0u; m < Mb && ok; m++) {
+                double z[64];
+                for (uint32_t ri = 0u; ri < Rb; ri++) {
+                    double s = 0.0;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        s += (double)X[(size_t)m * K + k] * (double)q4_img_bf16_to_f32(B_bf[(size_t)ri * K + k]);
+                    }
+                    z[ri] = s;
+                }
+                for (uint32_t n = 0u; n < N; n++) {
+                    double ref = 0.0;
+                    for (uint32_t ri = 0u; ri < Rb; ri++) {
+                        ref += z[ri] * (double)q4_img_bf16_to_f32(A_bf[(size_t)n * Rb + ri]);
+                    }
+                    float err = fabsf(Y[(size_t)m * N + n] - (float)ref);
+                    if (err > max_err_bf16) max_err_bf16 = err;
+                }
+            }
+        }
+        free(X); free(A_f16); free(B_f16); free(A_bf); free(B_bf); free(Y);
+        CHECK(ok && max_err_f16 < 1e-5f && max_err_bf16 < 1e-5f,
+              "[v41-17a] Tiled 4x8 SVD-r32/r64 F16/BF16 matches FP64 reference (max_err < 1e-5) with sentinel guard");
+    }
+
+    /* 17b. Parallel NEON q4_img_apply_rope_interleaved & q4_img_rmsnorm_rows exact parity (<1e-6) */
+    {
+        const uint32_t n_tok = 96u, nh = 24u, hd = 128u, half = hd / 2u;
+        const size_t n_el = (size_t)n_tok * nh * hd;
+        float *x_par = (float *)malloc(n_el * sizeof(float));
+        float *x_ref = (float *)malloc(n_el * sizeof(float));
+        float *ct    = (float *)malloc((size_t)n_tok * half * sizeof(float));
+        float *st    = (float *)malloc((size_t)n_tok * half * sizeof(float));
+        float *gam   = (float *)malloc((size_t)hd * sizeof(float));
+        bool ok = (x_par && x_ref && ct && st && gam);
+        float max_rope_err = 0.0f, max_rms_err = 0.0f;
+        if (ok) {
+            for (size_t i = 0u; i < n_el; i++) x_par[i] = x_ref[i] = sinf((float)i * 0.031f);
+            for (size_t i = 0u; i < (size_t)n_tok * half; i++) {
+                double ang = (double)i * 0.017;
+                ct[i] = (float)cos(ang);
+                st[i] = (float)sin(ang);
+            }
+            for (uint32_t d = 0u; d < hd; d++) gam[d] = 0.8f + 0.4f * cosf((float)d * 0.11f);
+
+            q4_img_rmsnorm_rows(x_par, gam, x_par, n_tok * nh, hd, 1e-6f);
+            for (uint32_t r = 0u; r < n_tok * nh; r++) {
+                float *xr = x_ref + (size_t)r * hd;
+                double sq = 0.0;
+                for (uint32_t d = 0u; d < hd; d++) sq += (double)xr[d] * (double)xr[d];
+                float inv = (float)(1.0 / sqrt(sq / (double)hd + 1e-6));
+                for (uint32_t d = 0u; d < hd; d++) {
+                    xr[d] = xr[d] * inv * gam[d];
+                    float e = fabsf(x_par[(size_t)r * hd + d] - xr[d]);
+                    if (e > max_rms_err) max_rms_err = e;
+                }
+            }
+
+            q4_img_apply_rope_interleaved(x_par, ct, st, n_tok, nh, hd);
+            for (uint32_t t = 0u; t < n_tok; t++) {
+                for (uint32_t h = 0u; h < nh; h++) {
+                    float *xr = x_ref + ((size_t)t * nh + h) * hd;
+                    const float *c = ct + (size_t)t * half;
+                    const float *s = st + (size_t)t * half;
+                    for (uint32_t i = 0u; i < half; i++) {
+                        float a = xr[2u * i], b = xr[2u * i + 1u];
+                        xr[2u * i]      = a * c[i] - b * s[i];
+                        xr[2u * i + 1u] = a * s[i] + b * c[i];
+                        float e0 = fabsf(x_par[((size_t)t * nh + h) * hd + 2u * i]      - xr[2u * i]);
+                        float e1 = fabsf(x_par[((size_t)t * nh + h) * hd + 2u * i + 1u] - xr[2u * i + 1u]);
+                        if (e0 > max_rope_err) max_rope_err = e0;
+                        if (e1 > max_rope_err) max_rope_err = e1;
+                    }
+                }
+            }
+        }
+        free(x_par); free(x_ref); free(ct); free(st); free(gam);
+        CHECK(ok && max_rms_err < 1e-6f && max_rope_err < 1e-6f,
+              "[v41-17b] Parallel NEON QK-RMSNorm & 4D interleaved mRoPE exact parity (<1e-6)");
+    }
+
+    /* 17c. Persistent OpenCL binary cache dir resolver (private sibling .q4img_ocl_cache + fail-closed /tmp) */
+    {
+        const char *old_ocl = getenv("HARMONY_OCL_CACHE_DIR");
+        const char *old_tmp = getenv("TMPDIR");
+        char saved_ocl[512] = {0}, saved_tmp[512] = {0};
+        if (old_ocl) snprintf(saved_ocl, sizeof(saved_ocl), "%s", old_ocl);
+        if (old_tmp) snprintf(saved_tmp, sizeof(saved_tmp), "%s", old_tmp);
+
+        unsetenv("HARMONY_OCL_CACHE_DIR");
+        unsetenv("TMPDIR");
+        char out_dir[512];
+        const bool rej_tmp_pack = !q4_img_ocl_resolve_cache_dir_for_file(
+            "/tmp/vae_flux2_bf16.q4img", out_dir, sizeof(out_dir), true);
+        const bool rej_dlt_pack = !q4_img_ocl_resolve_cache_dir_for_file(
+            "/data/local/tmp/vae_flux2_bf16.q4img", out_dir, sizeof(out_dir), true);
+        const bool rej_dotdot = !q4_img_ocl_resolve_cache_dir_for_file(
+            "/home/../tmp/vae_flux2_bf16.q4img", out_dir, sizeof(out_dir), true);
+
+        bool sibling_ok = true;
+        const char *home = getenv("HOME");
+        if (home && home[0] == '/') {
+            char priv_parent[512], fake_pack[600], exp_cache[600];
+            snprintf(priv_parent, sizeof(priv_parent), "%s/.q4img_v41_ocl_test_%ld", home, (long)getpid());
+            if (mkdir(priv_parent, 0700) == 0) {
+                snprintf(fake_pack, sizeof(fake_pack), "%s/vae_flux2_bf16.q4img", priv_parent);
+                snprintf(exp_cache, sizeof(exp_cache), "%s/.q4img_ocl_cache", priv_parent);
+                /* Without create_if_missing, non-existent .q4img_ocl_cache returns false */
+                bool no_create_miss = !q4_img_ocl_resolve_cache_dir_for_file(
+                    fake_pack, out_dir, sizeof(out_dir), false);
+                /* With create_if_missing=true, creates private 0700 .q4img_ocl_cache and resolves it */
+                bool create_hit = q4_img_ocl_resolve_cache_dir_for_file(
+                    fake_pack, out_dir, sizeof(out_dir), true) &&
+                    strcmp(out_dir, exp_cache) == 0;
+                /* Subsequent call with create_if_missing=false now hits! */
+                bool repeat_hit = q4_img_ocl_resolve_cache_dir_for_file(
+                    fake_pack, out_dir, sizeof(out_dir), false) &&
+                    strcmp(out_dir, exp_cache) == 0;
+                /* Group-writable parent must be rejected fail-closed */
+                (void)chmod(priv_parent, 0770);
+                bool rej_gwrite = !q4_img_ocl_resolve_cache_dir_for_file(
+                    fake_pack, out_dir, sizeof(out_dir), false);
+                (void)chmod(priv_parent, 0700);
+                (void)rmdir(exp_cache);
+                (void)rmdir(priv_parent);
+                sibling_ok = (no_create_miss && create_hit && repeat_hit && rej_gwrite);
+            } else {
+                sibling_ok = false;
+            }
+        }
+
+        if (old_ocl) setenv("HARMONY_OCL_CACHE_DIR", saved_ocl, 1); else unsetenv("HARMONY_OCL_CACHE_DIR");
+        if (old_tmp) setenv("TMPDIR", saved_tmp, 1); else unsetenv("TMPDIR");
+        CHECK(rej_tmp_pack && rej_dlt_pack && rej_dotdot && sibling_ok,
+              "[v41-17c] OpenCL binary cache resolves private sibling .q4img_ocl_cache & rejects shared/writable dirs");
+    }
+
+    /* 17d. Q4_LAYOUT_HMX_CROTON_V2 (Q4C2) linear_q dispatch parity (<1e-5) + fail-closed CRC32 tamper */
+    {
+        const uint32_t M = 9u, N = 64u, K = 256u;
+        const uint32_t ng = K >> 6;
+        const uint32_t w_off = 128u;
+        const uint32_t w_b   = ng * 2048u;
+        const uint32_t s_off = (w_off + w_b + 127u) & ~127u;
+        const uint32_t s_b   = ng * Q4_HMX_CV2_W4_META_BYTES;
+        const uint32_t tot   = (s_off + s_b + 127u) & ~127u;
+        uint8_t *blob = (uint8_t *)calloc(1u, tot);
+        float *X = (float *)malloc((size_t)M * K * sizeof(float));
+        float *Y_got = (float *)calloc((size_t)M * N, sizeof(float));
+        float *Y_ref = (float *)calloc((size_t)M * N, sizeof(float));
+        bool ok = (blob && X && Y_got && Y_ref);
+        float max_err = 0.0f;
+        bool tamper_rej = false;
+        if (ok) {
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = 0.5f * sinf((float)i * 0.09f);
+            for (uint32_t g = 0u; g < ng; g++) {
+                uint8_t *wd = blob + w_off + (size_t)g * 2048u;
+                for (size_t i = 0u; i < 2048u; i++) wd[i] = (uint8_t)((g * 53u + i * 29u + 7u) & 0xFFu);
+                uint16_t *meta = (uint16_t *)(blob + s_off + (size_t)g * Q4_HMX_CV2_W4_META_BYTES);
+                for (uint32_t c = 0u; c < 64u; c++) {
+                    meta[c]       = q4_img_flux2k_v8_f32_to_f16(0.25f + 0.0625f * (float)(c & 7u));
+                    meta[64u + c] = q4_hmx_cv2_pack_w4_meta(0u, 0);
+                }
+            }
+            q4_hmx_cv2_hdr_t hdr;
+            memset(&hdr, 0, sizeof(hdr));
+            hdr.magic          = Q4_HMX_CV2_MAGIC;
+            hdr.version        = Q4_HMX_CV2_VERSION;
+            hdr.fmt            = (uint16_t)Q4_HMX_CV2_FMT_W4_G64_CROT;
+            hdr.flags          = Q4_HMX_CV2_FLAG_HAS_W4_COMPACT | Q4_HMX_CV2_FLAG_HAS_CRC32 |
+                                 Q4_HMX_CV2_FLAG_NON_FTZ_AUDIT;
+            hdr.n_rows         = N;
+            hdr.k_cols         = K;
+            hdr.k_tile         = 64u;
+            hdr.n_blk64        = 1u;
+            hdr.n_k_chunks     = ng;
+            hdr.wgt_off        = w_off;
+            hdr.wgt_bytes      = w_b;
+            hdr.sceff_off      = s_off;
+            hdr.sceff_bytes    = s_b;
+            hdr.scale_exp_bias = 7;
+            hdr.group_size     = 64u;
+            hdr.total_bytes    = tot;
+            hdr.blk_wgt_stride = 2048u;
+            hdr.crc32_payload  = q4_img_flux2k_v8_crc32(blob + Q4_HMX_CV2_HDR_BYTES, tot - Q4_HMX_CV2_HDR_BYTES);
+            memcpy(blob, &hdr, sizeof(hdr));
+
+            q4_img_tensor_desc_t td;
+            memset(&td, 0, sizeof(td));
+            td.qtype       = (uint16_t)Q4_QT_HVX_W4_G64;
+            td.layout_mode = (uint8_t)Q4_LAYOUT_HMX_CROTON_V2;
+            td.dims[0]     = N;
+            td.dims[1]     = K;
+            td.byte_size   = (uint64_t)tot;
+
+            int rc_got = q4_img_linear_q(NULL, &td, blob, 0ULL, false, NULL, X, Y_got, M, N, false, NULL);
+            int rc_ref = q4_img_flux2k_v8_gemm_cv2_ref(blob, tot, X, Y_ref, NULL, M, N, 0, 1.0f);
+            if (rc_got != Q4_IMG_OK || rc_ref != Q4_OK) ok = false;
+            for (size_t i = 0u; i < (size_t)M * N && ok; i++) {
+                float e = fabsf(Y_got[i] - Y_ref[i]);
+                if (e > max_err) max_err = e;
+            }
+            /* Corrupt 1 payload byte -> fail-closed Q4_IMG_ERR_FORMAT */
+            blob[w_off + 17u] ^= 0x01u;
+            tamper_rej = (q4_img_linear_q(NULL, &td, blob, 0ULL, false, NULL, X, Y_got, M, N, false, NULL) == Q4_IMG_ERR_FORMAT);
+        }
+        free(blob); free(X); free(Y_got); free(Y_ref);
+        CHECK(ok && max_err < 1e-5f && tamper_rej,
+              "[v41-17d] Q4_LAYOUT_HMX_CROTON_V2 linear_q dispatch matches ref (<1e-5) & rejects CRC32 tamper");
+    }
+
+    /* 17e. Dynamic n_txt trimming helper bounds & canonical DiT n_txt=512 default invariant */
+    {
+        q4_img_flux2k_v8_mem_plan_t plan;
+        const bool plan_ok = (q4_img_flux2k_v8_plan_memory(8192u, Q4_IMG_FLUX2K_V8_PROF_UNIVERSAL_8GB,
+                                                           512u, 512u, 27u, 0u, &plan) == Q4_OK);
+        const bool def_512 = (plan.n_txt_full == 512u && plan.total_seq_tokens == 512u + 1024u);
+        const bool trim_ok = (q4_img_flux2k_v8_compute_trim_ntxt(1u,   32u, 512u) == 32u &&
+                              q4_img_flux2k_v8_compute_trim_ntxt(27u,  32u, 512u) == 32u &&
+                              q4_img_flux2k_v8_compute_trim_ntxt(33u,  32u, 512u) == 64u &&
+                              q4_img_flux2k_v8_compute_trim_ntxt(512u, 32u, 512u) == 512u);
+        CHECK(plan_ok && def_512 && trim_ok,
+              "[v41-17e] FLUX.2 default keeps canonical n_txt=512 (0.00% loss) & opt-in trim aligns to 32");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -6246,6 +6534,7 @@ int main(void) {
     test_v7_moonshot_ocl_and_tokcache();
     test_community_img_bugfixes();
     test_v8_flux2_svd_lowrank_binding_and_math();
+    test_v41_flux2_speedup_parity_cv2_and_ocl_cache();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

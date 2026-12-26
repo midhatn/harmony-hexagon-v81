@@ -14,6 +14,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_img_flux2k_v8.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -789,6 +790,34 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
     if (N == 0u || K == 0u) return Q4_IMG_ERR_ARG;
     if (y_stride < N) y_stride = N;
 
+    /* Q4_HMX_CROTON_V2 (Q4C2) self-describing pre-croutonized blob:
+     * Verify CRC32 + non-FTZ scale invariants fail-closed, dequantize (with FWHT64 &
+     * embedded SVD-r32 if flagged), and evaluate via multi-threaded NEON FP32 GEMM. */
+    if (td->layout_mode == (uint8_t)Q4_LAYOUT_HMX_CROTON_V2) {
+        if (td->byte_size < Q4_HMX_CV2_HDR_BYTES || td->byte_size > (uint64_t)SIZE_MAX) {
+            return Q4_IMG_ERR_FORMAT;
+        }
+        q4_hmx_cv2_hdr_t chdr;
+        if (q4_img_flux2k_v8_verify_cv2_blob(w_host, (size_t)td->byte_size, &chdr) != Q4_OK) {
+            return Q4_IMG_ERR_FORMAT;
+        }
+        if (chdr.n_rows != N || chdr.k_cols != K) return Q4_IMG_ERR_FORMAT;
+        if ((uint64_t)N > (uint64_t)SIZE_MAX / (uint64_t)K ||
+            (uint64_t)N * (uint64_t)K > (uint64_t)SIZE_MAX / sizeof(float)) {
+            return Q4_IMG_ERR_FORMAT;
+        }
+        const size_t w_el = (size_t)N * (size_t)K;
+        float *w_dq = (float *)malloc(w_el * sizeof(float));
+        if (!w_dq) return Q4_IMG_ERR_OOM;
+        if (q4_img_flux2k_v8_dequant_cv2(w_host, (size_t)td->byte_size, w_dq, w_el) != Q4_OK) {
+            free(w_dq);
+            return Q4_IMG_ERR_FORMAT;
+        }
+        q4_img_gemm_f32_mt(X, w_dq, bias_f32, Y, M, N, K, y_stride, accum);
+        free(w_dq);
+        return Q4_IMG_OK;
+    }
+
     /* Tiny M<=4 W4_G64 MoE experts & M<=4 BF16 projections (e.g. M=1 adaLN_w 15360x256)
      * run faster on 8T Oryon ARM64 NEON than 32-row padded FastRPC! */
     const bool cpu_tiny_w4   = (td->qtype == (uint16_t)Q4_QT_HVX_W4_G64 && M <= 4u && (K & 255u) == 0u);
@@ -939,10 +968,25 @@ static void rms_rows_worker(void *arg, uint32_t tid, uint32_t nt) {
             sum_sq += v * v;
         }
         const float inv = (float)(1.0 / sqrt(sum_sq * j->inv_d + (double)j->eps));
+        uint32_t i = 0u;
+#if defined(__aarch64__)
+        const float32x4_t v_inv = vdupq_n_f32(inv);
         if (j->gamma) {
-            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv * j->gamma[i];
+            for (; i + 4u <= dim; i += 4u) {
+                float32x4_t vx = vld1q_f32(xr + i);
+                float32x4_t vg = vld1q_f32(j->gamma + i);
+                vst1q_f32(yr + i, vmulq_f32(vmulq_f32(vx, v_inv), vg));
+            }
         } else {
-            for (uint32_t i = 0u; i < dim; i++) yr[i] = xr[i] * inv;
+            for (; i + 4u <= dim; i += 4u) {
+                vst1q_f32(yr + i, vmulq_f32(vld1q_f32(xr + i), v_inv));
+            }
+        }
+#endif
+        if (j->gamma) {
+            for (; i < dim; i++) yr[i] = xr[i] * inv * j->gamma[i];
+        } else {
+            for (; i < dim; i++) yr[i] = xr[i] * inv;
         }
     }
 }
@@ -1215,19 +1259,42 @@ void q4_arm64_bf16_matvec_f32(const uint16_t *w_bf16,
 
 #endif /* !defined(__aarch64__) */
 
-void q4_img_apply_rope_interleaved(float *x,
-                                   const float *cos_tab,
-                                   const float *sin_tab,
-                                   uint32_t n_tok,
-                                   uint32_t n_heads,
-                                   uint32_t head_dim) {
-    const uint32_t half = head_dim >> 1;
-    for (uint32_t t = 0u; t < n_tok; t++) {
-        const float *ct = cos_tab + (size_t)t * half;
-        const float *st = sin_tab + (size_t)t * half;
-        for (uint32_t h = 0u; h < n_heads; h++) {
-            float *xh = x + ((size_t)t * n_heads + h) * head_dim;
-            for (uint32_t i = 0u; i < half; i++) {
+typedef struct rope_interleaved_job {
+    float       *x;
+    const float *cos_tab;
+    const float *sin_tab;
+    uint32_t     n_tok;
+    uint32_t     n_heads;
+    uint32_t     head_dim;
+} rope_interleaved_job_t;
+
+static void rope_interleaved_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const rope_interleaved_job_t *j = (const rope_interleaved_job_t *)arg;
+    const uint32_t t0   = (uint32_t)(((uint64_t)j->n_tok * tid) / nt);
+    const uint32_t t1   = (uint32_t)(((uint64_t)j->n_tok * (tid + 1u)) / nt);
+    const uint32_t nh   = j->n_heads;
+    const uint32_t hd   = j->head_dim;
+    const uint32_t half = hd >> 1;
+
+    for (uint32_t t = t0; t < t1; t++) {
+        const float *ct = j->cos_tab + (size_t)t * half;
+        const float *st = j->sin_tab + (size_t)t * half;
+        float       *xt = j->x + (size_t)t * nh * hd;
+        for (uint32_t h = 0u; h < nh; h++) {
+            float *xh = xt + (size_t)h * hd;
+            uint32_t i = 0u;
+#if defined(__aarch64__)
+            for (; i + 4u <= half; i += 4u) {
+                const float32x4x2_t v = vld2q_f32(xh + 2u * i);
+                const float32x4_t   c = vld1q_f32(ct + i);
+                const float32x4_t   s = vld1q_f32(st + i);
+                float32x4x2_t o;
+                o.val[0] = vfmsq_f32(vmulq_f32(v.val[0], c), v.val[1], s);
+                o.val[1] = vfmaq_f32(vmulq_f32(v.val[0], s), v.val[1], c);
+                vst2q_f32(xh + 2u * i, o);
+            }
+#endif
+            for (; i < half; i++) {
                 const float x0 = xh[2u * i + 0u];
                 const float x1 = xh[2u * i + 1u];
                 const float c  = ct[i];
@@ -1237,6 +1304,17 @@ void q4_img_apply_rope_interleaved(float *x,
             }
         }
     }
+}
+
+void q4_img_apply_rope_interleaved(float *x,
+                                   const float *cos_tab,
+                                   const float *sin_tab,
+                                   uint32_t n_tok,
+                                   uint32_t n_heads,
+                                   uint32_t head_dim) {
+    if (!x || !cos_tab || !sin_tab || n_tok == 0u || n_heads == 0u || head_dim < 2u) return;
+    rope_interleaved_job_t job = { x, cos_tab, sin_tab, n_tok, n_heads, head_dim };
+    run_parallel((n_tok >= 32u) ? 8u : 1u, rope_interleaved_worker, &job);
 }
 
 /* NeoX half-split RoPE: rotates [0..rot_dim/2 - 1] with [rot_dim/2..rot_dim - 1]

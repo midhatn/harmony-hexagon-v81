@@ -143,6 +143,10 @@ bool     q4_img_verify_cache_resolve_dir(const char *dit_path,
 bool     q4_img_verify_cache_check(const char *cache_dir, const char *pack_path);
 bool     q4_img_verify_cache_record(const char *cache_dir, const char *pack_path);
 bool     q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap);
+bool     q4_img_ocl_resolve_cache_dir_for_file(const char *pack_path,
+                                               char *out_dir,
+                                               size_t out_cap,
+                                               bool create_if_missing);
 uint32_t q4_img_crc32(uint32_t crc_init, const uint8_t *data, size_t len);
 float    q4_img_bf16_to_f32(uint16_t b);
 uint16_t q4_img_f32_to_bf16(float f);

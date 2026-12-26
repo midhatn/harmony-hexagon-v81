@@ -15,6 +15,7 @@
 
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
+#include "q4_img_flux2k_v8.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1539,7 +1540,24 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_ARG;
             }
         }
+        /* Canonical FLUX.2-klein-4B DiT keeps n_txt=512 by default (0.00% quality loss:
+         * Flux2Transformer2DModel has no text attention mask and uses <|endoftext|> pad
+         * tokens at [n_valid..511] as learned attention sinks). Opt-in HARMONY_FLUX2_TRIM_NTXT=1
+         * trims both Stage-1 TE (lossless on [0..n_valid-1] due to causal masking) and
+         * Stage-2 DiT to align32(n_valid) for callers explicitly trading sink fidelity for FLOPs. */
         n_txt = Q4_IMG_QWEN3_MAX_SEQ_LEN;
+        const char *trim_env = getenv("HARMONY_FLUX2_TRIM_NTXT");
+        if (trim_env && (strcmp(trim_env, "1") == 0 || strcmp(trim_env, "true") == 0 ||
+                         strcmp(trim_env, "TRUE") == 0)) {
+            const uint32_t trimmed = q4_img_flux2k_v8_compute_trim_ntxt(
+                n_valid, 32u, Q4_IMG_QWEN3_MAX_SEQ_LEN);
+            if (trimmed < n_txt) {
+                n_txt = trimmed;
+                fprintf(stderr,
+                        "[q4-img] HARMONY_FLUX2_TRIM_NTXT=1 active: n_txt=%u (n_valid=%u, opt-in DiT pad-sink trim)\n",
+                        n_txt, n_valid);
+            }
+        }
         uint8_t te_key[32];
         q4_img_te_cache_compute_key(dh->arch_id, eng->te->hdr.payload_sha256, eng->te->file_size,
                                     token_ids, n_txt, n_valid, NULL, 0u, 0u, te_key);
