@@ -477,6 +477,73 @@ void q4_hvx_fitq2_plain8_pack_act_quad_s8_v81(const int8_t *src_4xK,
                                               void         *dst_q,
                                               uint32_t      k_dim_mult128);
 
+/* =========================================================================
+ * 8. v4.1 Fused FITQ2 PLAIN8 Hyper-Connections (HC) Bare-Metal HVX Kernels
+ *    (v79/v81/v85: 0 inner spills, 0 calls, 0 l2fetch, 0 XQF32 / qf32-phi):
+ *      - q4_hvx_fwht8192_f16shuff_inj4_v81: Single-pass VTCM f16shuff ->
+ *        optional 4-row w_inj dot + presign + FWHT-512 + 1-pass Radix-16
+ *        outer H_16 (anti-aliased 2176B stride) + 4x per-2048 maxabs!
+ *      - q4_hmx_quant_act_u8_amx_blk2k_{st,pack4}_v81: Zero-DDR-spill direct
+ *        L1D -> VTCM v_act_dn quantizer + in-place quad croton packer!
+ *      - q4_hmx_hc_epi_fwht128_mix4_quad2048_f16shuff_v81: Single-call 128-ch
+ *        HMX epilogue + in-register Radix-4 FWHT-128 + post_sign + 64-lane
+ *        FP16-sigmoid + native vmpy.hf(sig, hn_shuff) direct-to-mixed_out!
+ *      - q4_hvx_fwht8192_presign_quant_i8_v81: 1-pass FP32 -> presign +
+ *        Radix-16 FWHT-8192 + whole-token A8 signed i8 + sum_a (for decode).
+ *      - q4_hvx_fwht256_presign_quant_v81: 100% register-resident 256-pt
+ *        presign + FWHT-256 + A8 quant (u8 when sum_out==NULL, s8+sum else).
+ * ========================================================================= */
+typedef struct q4_hc_fwht8k_f16_arg_s {
+    const uint16_t *v_hn_f16shuff; /* @0:  [8192] VTCM f16shuff (16 KiB) */
+    const uint16_t *w_inj_c;       /* @4:  [4][4][2048] f16shuff (64 KiB) or NULL */
+    const uint8_t  *in_signs;      /* @8:  [1024] packed bits or NULL */
+    float          *l1_pad;        /* @12: [16][544] = 34,816 B anti-aliased L1D */
+    float          *inj4_out;      /* @16: [4] float w_inj dot4 output */
+    float          *amax4_out;     /* @20: [4] float maxabs for bk=0..3 */
+} q4_hc_fwht8k_f16_arg_t;
+
+typedef struct q4_hc_epi2048_fwht128_arg_s {
+    const uint8_t  *out_up0;       /* @0:  v_out_up[0] + q*128 */
+    const uint8_t  *out_up1;       /* @4:  v_out_up[1] + q*128 */
+    const float    *sc_wup;        /* @8:  sc_wup (128 pairs x 64 f32) */
+    const float    *sx_q4;         /* @12: sx_up + r0 (4 floats) */
+    const uint16_t *hn_tok[4];     /* @16..@28: 4 valid 128B VTCM f16shuff hn ptrs */
+    float          *dst_tok[4];    /* @32..@44: 4 valid 8 KiB output ptrs */
+    const uint8_t  *out_signs;     /* @48: [1024] packed bits or NULL */
+    float          *scratch_3k;    /* @52: 3 KiB 128B-aligned L1D scratch */
+} q4_hc_epi2048_fwht128_arg_t;
+
+#ifdef __hexagon__
+_Static_assert(offsetof(q4_hc_fwht8k_f16_arg_t, amax4_out) == 20u,
+               "q4_hc_fwht8k_f16_arg_t layout mismatch on Hexagon ILP32");
+_Static_assert(offsetof(q4_hc_epi2048_fwht128_arg_t, out_signs) == 48u,
+               "q4_hc_epi2048_fwht128_arg_t.out_signs offset must be 48");
+_Static_assert(offsetof(q4_hc_epi2048_fwht128_arg_t, scratch_3k) == 52u,
+               "q4_hc_epi2048_fwht128_arg_t.scratch_3k offset must be 52");
+#endif
+
+void q4_hvx_fwht8192_f16shuff_inj4_v81(const q4_hc_fwht8k_f16_arg_t *arg);
+void q4_hmx_quant_act_u8_amx_blk2k_st_v81(const float *l1_pad_bk,
+                                          uint8_t *vtcm_slot_k,
+                                          float *sx_out,
+                                          float amax);
+void q4_hmx_quant_act_u8_amx_blk2k_pack4_v81(const float *l1_pad_bk,
+                                             uint8_t *vtcm_dst_q,
+                                             float *sx_out,
+                                             float amax);
+void q4_hmx_hc_epi_fwht128_mix4_quad2048_f16shuff_v81(const q4_hc_epi2048_fwht128_arg_t *arg);
+void q4_hvx_fwht8192_presign_quant_i8_v81(const float *x_f32,
+                                          const uint8_t *in_signs,
+                                          float *l1_pad_35k,
+                                          int8_t *q_out,
+                                          float *sc_out,
+                                          int32_t *sum_out);
+void q4_hvx_fwht256_presign_quant_v81(const float *x_256,
+                                      const uint8_t *in_signs,
+                                      uint8_t *q_out,
+                                      float *sc_out,
+                                      int32_t *sum_out_or_null);
+
 #ifdef __cplusplus
 }
 #endif
