@@ -167,6 +167,132 @@ static inline uint64_t q4_df2_shrink_b_arg7_for_ndraft(uint32_t ndraft) {
     return q4_df2_shrink_b_arg7_bit(ndraft, q4_df2_shrink_b_env_enabled());
 }
 
+/* =========================================================================
+ * v4.1 Sink-Preserving DFlash2 KV Ring Policy (16 BOS Sinks + 8 GB W=1024 Fallback)
+ *   - Default 12/16 GB: W=2048, n_sinks=16 -> ring_cap=2064 (10.08 MiB)
+ *   - Default  8 GB:    W=1024, n_sinks=16 -> ring_cap=1040 ( 5.08 MiB, -4.92 MiB vs 2048)
+ *   - Env overrides:
+ *       Q4_DF2_KV_SINKS  = 0|off (legacy un-sinked opt-out) | 1..64 (default 16)
+ *       Q4_DF2_KV_WINDOW = 1024 | 2048 (default auto by RAM budget)
+ * ========================================================================= */
+#ifndef Q4_DF_SINK_TOKENS_DEFAULT
+#define Q4_DF_SINK_TOKENS_DEFAULT     16u
+#endif
+#ifndef Q4_DF_SINK_TOKENS_MAX
+#define Q4_DF_SINK_TOKENS_MAX         64u
+#endif
+#ifndef Q4_DF_SLIDING_WINDOW_DEFAULT
+#define Q4_DF_SLIDING_WINDOW_DEFAULT  2048u
+#endif
+#ifndef Q4_DF_SLIDING_WINDOW_8GB
+#define Q4_DF_SLIDING_WINDOW_8GB      1024u
+#endif
+#ifndef Q4_DF_RING_SIZE_DEFAULT
+#define Q4_DF_RING_SIZE_DEFAULT       2064u
+#endif
+#ifndef Q4_DF_RING_SIZE_8GB
+#define Q4_DF_RING_SIZE_8GB           1040u
+#endif
+#ifndef Q4_DF_KV_CFG_MAGIC
+#define Q4_DF_KV_CFG_MAGIC            0x4B563451u
+#endif
+#ifndef Q4_DF_KV_CFG_FLAG_NO_SINKS
+#define Q4_DF_KV_CFG_FLAG_NO_SINKS    (1u << 0)
+#endif
+#ifndef Q4_DF_KV_CFG_FLAG_WIN_1024
+#define Q4_DF_KV_CFG_FLAG_WIN_1024    (1u << 1)
+#endif
+
+typedef struct q4_df2_kv_ring_policy {
+    uint32_t sliding_window; /* 2048 (12/16 GB) or 1024 (8 GB memory-pressure fallback) */
+    uint32_t n_sinks;        /* 16 default BOS sinks, 0 when Q4_DF2_KV_SINKS=0 */
+    uint32_t ring_cap;       /* 2064 (10.08 MiB) or 1040 (5.08 MiB) */
+    uint8_t  flags;          /* Q4_DF_KV_CFG_FLAG_* */
+    uint64_t packed_cfg;     /* Packed word for q4_state_desc_t.df_conv_state_vaddr */
+    uint64_t kv_ring_bytes;  /* Exact [5, 2, ring_cap, 2, 128] FP16 bytes */
+} q4_df2_kv_ring_policy_t;
+
+static inline q4_df2_kv_ring_policy_t q4_df2_resolve_kv_ring_policy(
+    uint32_t ram_budget_mb,
+    uint32_t sys_mem_total_mb,
+    const char *env_window,
+    const char *env_sinks)
+{
+    q4_df2_kv_ring_policy_t pol;
+    memset(&pol, 0, sizeof(pol));
+
+    /* 1. Sliding window W: default 1024 under 8 GB memory budget (<=3072 MiB or <=9216 MiB total RAM),
+     *    2048 on 12 GB / 16 GB+. Explicit Q4_DF2_KV_WINDOW=1024|2048 overrides auto-selection. */
+    const bool is_8gb_tier = (ram_budget_mb > 0u && ram_budget_mb <= 3072u) ||
+                             (ram_budget_mb == 0u && sys_mem_total_mb > 0u && sys_mem_total_mb <= 9216u);
+    uint32_t win = is_8gb_tier ? Q4_DF_SLIDING_WINDOW_8GB : Q4_DF_SLIDING_WINDOW_DEFAULT;
+    if (env_window && env_window[0]) {
+        char *endp = NULL;
+        unsigned long parsed = strtoul(env_window, &endp, 10);
+        if (endp && endp != env_window && *endp == '\0') {
+            if (parsed <= (unsigned long)Q4_DF_SLIDING_WINDOW_8GB && parsed >= 256ul) {
+                win = Q4_DF_SLIDING_WINDOW_8GB;
+            } else if (parsed >= (unsigned long)Q4_DF_SLIDING_WINDOW_DEFAULT) {
+                win = Q4_DF_SLIDING_WINDOW_DEFAULT;
+            }
+        }
+    }
+
+    /* 2. BOS sinks: default 16; Q4_DF2_KV_SINKS=0/off/false disables sinks (legacy ring opt-out). */
+    uint32_t sinks = Q4_DF_SINK_TOKENS_DEFAULT;
+    uint8_t  flags = (win <= Q4_DF_SLIDING_WINDOW_8GB) ? Q4_DF_KV_CFG_FLAG_WIN_1024 : 0u;
+    if (env_sinks && env_sinks[0]) {
+        if (!q4_adaptive_spec_parse_env_val(env_sinks)) {
+            sinks = 0u;
+            flags |= Q4_DF_KV_CFG_FLAG_NO_SINKS;
+        } else {
+            char *endp = NULL;
+            unsigned long parsed = strtoul(env_sinks, &endp, 10);
+            if (endp && endp != env_sinks && *endp == '\0') {
+                if (parsed == 0ul) {
+                    sinks = 0u;
+                    flags |= Q4_DF_KV_CFG_FLAG_NO_SINKS;
+                } else {
+                    if (parsed > (unsigned long)Q4_DF_SINK_TOKENS_MAX) {
+                        parsed = (unsigned long)Q4_DF_SINK_TOKENS_MAX;
+                    }
+                    sinks = (uint32_t)parsed;
+                }
+            }
+        }
+    }
+
+    /* 3. Ring slot capacity: W + max(sinks, 16) clamped to <= Q4_DF_RING_SIZE_DEFAULT (2064).
+     *    12/16 GB (W=2048, sinks=16) -> 2064 slots = 10.08 MiB.
+     *     8 GB    (W=1024, sinks=16) -> 1040 slots =  5.08 MiB (-4.92 MiB vs 2048). */
+    const uint32_t pad = (sinks > 0u) ? sinks : Q4_DF_SINK_TOKENS_DEFAULT;
+    uint32_t cap = win + pad;
+    if (cap > Q4_DF_RING_SIZE_DEFAULT) cap = Q4_DF_RING_SIZE_DEFAULT;
+    if (sinks > 0u && sinks < cap && win > cap - sinks) {
+        win = cap - sinks;
+    }
+
+    pol.sliding_window = win;
+    pol.n_sinks        = sinks;
+    pol.ring_cap       = cap;
+    pol.flags          = flags;
+    pol.packed_cfg     = ((uint64_t)Q4_DF_KV_CFG_MAGIC << 32)
+                       | ((uint64_t)(uint16_t)cap << 16)
+                       | ((uint64_t)(uint8_t)sinks << 8)
+                       | (uint64_t)flags;
+    pol.kv_ring_bytes  = (uint64_t)5ULL * 2ULL * (uint64_t)cap * 2ULL * 128ULL * 2ULL;
+    return pol;
+}
+
+static inline q4_df2_kv_ring_policy_t q4_df2_resolve_kv_ring_policy_env(
+    uint32_t ram_budget_mb,
+    uint32_t sys_mem_total_mb)
+{
+    return q4_df2_resolve_kv_ring_policy(ram_budget_mb, sys_mem_total_mb,
+                                         getenv("Q4_DF2_KV_WINDOW"),
+                                         getenv("Q4_DF2_KV_SINKS"));
+}
+
 /* Compute decode-delta MoE cache hit rate strictly from lookups after prefill.
  * Returns -1.0 when turn_lookups <= *io_prev_lookups (e.g. Decode Step 0 right after
  * prefill before any decode forward pass) so prefill hit rate never seeds conf-cutoff. */

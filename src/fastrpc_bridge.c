@@ -6390,7 +6390,8 @@ int q4_two_pass_execute_via_cmds(q4_two_pass_arena_t *arena,
         const bool is_last_super = (tok_off + s_tok == total_tok);
         const uint32_t super_pos = tr->start_pos + tok_off;
         const bool super_need_df2 = tr->capture_df2_taps &&
-                                    ((uint64_t)super_pos + (uint64_t)s_tok > (uint64_t)df2_start);
+                                    (((uint64_t)super_pos + (uint64_t)s_tok > (uint64_t)df2_start) ||
+                                     (tr->df2_sink_tokens > 0u && super_pos < tr->df2_sink_tokens));
         const uint64_t super_df_va = super_need_df2
             ? (tr->df2_taps_va ? tr->df2_taps_va
                                : (arena->dsp_vaddr + (uint64_t)arena->layout.dense_io_off))
@@ -7957,6 +7958,7 @@ struct q4_engine {
     /* Sequence & DeltaNet checkpoint/rollback state */
     uint32_t            kv_pos;
     uint32_t            dflash2_kv_pos;
+    q4_df2_kv_ring_policy_t df2_kv_policy;
     uint32_t            ckpt_pos;
     uint64_t            ckpt_state_hash;
     uint64_t            cur_state_hash;
@@ -8592,32 +8594,42 @@ __attribute__((unused)) static bool compute_mtp_dense_span(const q4_engine_t *en
 }
 
 /* Compute exact GDN + PLE + r_trunk_save (+ optional DFlash2 KV ring & taps) state bytes. */
-__attribute__((unused)) static size_t layout_state_slab(q4_state_desc_t *st, uint64_t base_va, bool with_df) {
+__attribute__((unused)) static size_t layout_state_slab_ex(q4_state_desc_t *st, uint64_t base_va,
+                                                           bool with_df,
+                                                           uint32_t df_ring_cap,
+                                                           uint64_t df_kv_cfg) {
     size_t off = 0;
     size_t gdn_s_b    = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
     size_t gdn_conv_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
-    size_t ple_hist_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+    size_t ple_conv_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
     size_t r_save_b   = (size_t)Q4_LIVE_MAX_BATCH_K * 8192u * sizeof(float);
     if (st) st->gdn_s_vaddr = base_va + off;
     off = (size_t)q4_align_up_u64(off + gdn_s_b, 128u);
     if (st) st->gdn_conv_vaddr = base_va + off;
     off = (size_t)q4_align_up_u64(off + gdn_conv_b, 128u);
     if (st) st->ple_conv_hist_vaddr = base_va + off;
-    off = (size_t)q4_align_up_u64(off + ple_hist_b, 128u);
+    off = (size_t)q4_align_up_u64(off + ple_conv_b, 128u);
     if (st) st->r_trunk_save_vaddr = base_va + off;
     off = (size_t)q4_align_up_u64(off + r_save_b, 128u);
     if (with_df) {
-        size_t df_kv_b   = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
+        const uint32_t cap = (df_ring_cap >= 32u && df_ring_cap <= Q4_DF_RING_SIZE)
+                           ? df_ring_cap : Q4_DF_RING_SIZE;
+        size_t df_kv_b   = (size_t)q4_df_kv_ring_bytes_for_cap(cap);
         size_t df_taps_b = (size_t)Q4_LIVE_MAX_BATCH_K * Q4_DF_NUM_TAPS * Q4_HIDDEN_SIZE * sizeof(float);
-        size_t df_tags_b = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+        size_t df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(cap);
         if (st) st->df_kv_ring_vaddr = base_va + off;
         off = (size_t)q4_align_up_u64(off + df_kv_b, 128u);
         if (st) st->df_taps_vaddr = base_va + off;
         off = (size_t)q4_align_up_u64(off + df_taps_b, 128u);
         if (st) st->df_ring_tag_vaddr = base_va + off;
         off = (size_t)q4_align_up_u64(off + df_tags_b, 128u);
+        if (st) st->df_conv_state_vaddr = df_kv_cfg;
     }
     return (size_t)q4_align_up_u64(off, 4096u);
+}
+
+__attribute__((unused)) static size_t layout_state_slab(q4_state_desc_t *st, uint64_t base_va, bool with_df) {
+    return layout_state_slab_ex(st, base_va, with_df, Q4_DF_RING_SIZE, 0ULL);
 }
 
 /* Compute exact flat resident KV slab matching dsp/qsa_attn.c (indexer grows lazily on demand). */
@@ -9039,10 +9051,17 @@ static int init_host_ref_session(q4_engine_t *eng) {
         }
     }
 
-    size_t st_b = layout_state_slab(NULL, 0ULL, eng->has_df_mapped);
+    eng->df2_kv_policy = q4_df2_resolve_kv_ring_policy_env(
+        eng->cfg.ram_budget_mb, (uint32_t)eng->sys_mem_total_mb);
+    size_t st_b = layout_state_slab_ex(NULL, 0ULL, eng->has_df_mapped,
+                                       eng->df2_kv_policy.ring_cap,
+                                       eng->df2_kv_policy.packed_cfg);
     eng->href_gdn_state = href_alloc_zero(st_b);
     if (!eng->href_gdn_state) return -1;
-    layout_state_slab(&eng->href_state, (uint64_t)(uintptr_t)eng->href_gdn_state, eng->has_df_mapped);
+    layout_state_slab_ex(&eng->href_state, (uint64_t)(uintptr_t)eng->href_gdn_state,
+                         eng->has_df_mapped,
+                         eng->df2_kv_policy.ring_cap,
+                         eng->df2_kv_policy.packed_cfg);
 
     uint32_t res_ctx = (eng->cfg.max_context < eng->cfg.kv_resident_toks)
                      ? eng->cfg.max_context : eng->cfg.kv_resident_toks;
@@ -10017,13 +10036,18 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         }
 
         /* 2f. GDN + PLE + r_trunk_save (+ DFlash2 KV ring & taps) state slab */
-        size_t st_b = layout_state_slab(NULL, 0ULL, eng->has_df_mapped);
+        eng->df2_kv_policy = q4_df2_resolve_kv_ring_policy_env(
+            eng->cfg.ram_budget_mb, (uint32_t)eng->sys_mem_total_mb);
+        size_t st_b = layout_state_slab_ex(NULL, 0ULL, eng->has_df_mapped,
+                                           eng->df2_kv_policy.ring_cap,
+                                           eng->df2_kv_policy.packed_cfg);
         int ss = alloc_t1_slab(eng, Q4_RGN_GDN_STATE, st_b, 0ULL,
                                RPCMEM_DEFAULT_FLAGS, 0u, &t1_used, t1_cap, &tot_alloc);
         if (ss < 0) return -1;
         eng->state_slab_idx = ss;
         memset(eng->slabs[ss].host_ptr, 0, st_b);
-        layout_state_slab(&eng->ring->state, eng->slabs[ss].dsp_va, eng->has_df_mapped);
+        layout_state_slab_ex(&eng->ring->state, eng->slabs[ss].dsp_va, eng->has_df_mapped,
+                             eng->df2_kv_policy.ring_cap, eng->df2_kv_policy.packed_cfg);
         dmabuf_sync_dir(eng->slabs[ss].dmabuf_fd, true);
         eng->hw.state_bytes = st_b;
 
@@ -16949,12 +16973,13 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
     size_t df_kv_b = 0u, df_tags_b = 0u;
     const uint8_t *df_kv_h = NULL, *df_tags_h = NULL;
     if (!env->skip_df_ring && env->has_df_mapped && st.df_kv_ring_vaddr != 0ULL) {
-        df_kv_b = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
+        const uint32_t df_cap = q4_df_state_ring_cap(&st);
+        df_kv_b = (size_t)q4_df_kv_ring_bytes_for_cap(df_cap);
         df_kv_h = dsp_va_to_host_ptr(st.df_kv_ring_vaddr, env->state_slab_dsp_va,
                                      env->state_slab_host, env->state_slab_bytes, df_kv_b);
         if (!df_kv_h) { free(q4ix_v2_owned); return -1; }
         if (st.df_ring_tag_vaddr != 0ULL) {
-            df_tags_b = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+            df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(df_cap);
             df_tags_h = dsp_va_to_host_ptr(st.df_ring_tag_vaddr, env->state_slab_dsp_va,
                                            env->state_slab_host, env->state_slab_bytes, df_tags_b);
             if (!df_tags_h) { free(q4ix_v2_owned); return -1; }
@@ -17135,8 +17160,9 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
         }
     }
 
-    const size_t exp_df_kv_b   = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
-    const size_t exp_df_tags_b = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+    const uint32_t exp_df_cap  = q4_df_state_ring_cap(&st);
+    const size_t exp_df_kv_b   = (size_t)q4_df_kv_ring_bytes_for_cap(exp_df_cap);
+    const size_t exp_df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(exp_df_cap);
     if (env->has_df_mapped) {
         if (ah.df_kv_bytes != 0u && ah.df_kv_bytes != (uint32_t)exp_df_kv_b) return -1;
         if (ah.df_tags_bytes != 0u && ah.df_tags_bytes != (uint32_t)exp_df_tags_b) return -1;
@@ -17254,11 +17280,17 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
                     if (restore_df_ctx > 0u) {
                         if (restore_df_ep == 0u) restore_df_ep = 1u;
                         uint64_t *tags = (uint64_t *)(void *)df_tags_h;
-                        const uint64_t ep_hi = (uint64_t)restore_df_ep << 32;
-                        const uint32_t win0  = (restore_df_ctx > Q4_DF_RING_SIZE)
-                                             ? (restore_df_ctx - Q4_DF_RING_SIZE) : 0u;
+                        const uint64_t ep_hi   = (uint64_t)restore_df_ep << 32;
+                        const uint32_t n_sinks = q4_df_state_sink_tokens(&st);
+                        const uint32_t s_end   = (restore_df_ctx < n_sinks) ? restore_df_ctx : n_sinks;
+                        for (uint32_t pos = 0u; pos < s_end; pos++) {
+                            tags[pos] = ep_hi | (uint64_t)pos;
+                        }
+                        const uint32_t t_cap = (n_sinks < exp_df_cap) ? (exp_df_cap - n_sinks) : exp_df_cap;
+                        const uint32_t win0  = (restore_df_ctx > n_sinks + t_cap)
+                                             ? (restore_df_ctx - t_cap) : s_end;
                         for (uint32_t pos = win0; pos < restore_df_ctx; pos++) {
-                            tags[pos % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)pos;
+                            tags[q4_df_ring_slot(pos, exp_df_cap, n_sinks)] = ep_hi | (uint64_t)pos;
                         }
                     }
                 }
@@ -17462,11 +17494,12 @@ static int engine_export_state_impl(q4_engine_t *eng,
         out_state->gdn_conv_bytes = gc_b;
         out_state->ple_conv_bytes = pc_b;
 
+        const uint32_t df_cap = q4_df_state_ring_cap(st);
         size_t df_kv_b = (!skip_df_ring && eng->has_df_mapped)
-            ? ((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t))
+            ? (size_t)q4_df_kv_ring_bytes_for_cap(df_cap)
             : 0u;
         size_t df_tags_b = (df_kv_b && hctx->df_ring_tags)
-            ? ((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t))
+            ? (size_t)q4_df_ring_tags_bytes_for_cap(df_cap)
             : 0u;
         size_t aux_b = sizeof(q4_cpu_ref_pc_aux_t) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b;
         out_state->aux_data = (uint8_t *)malloc(aux_b);
@@ -17653,10 +17686,11 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
             if (state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp)) {
                 memcpy(eng->href_r_mtp, state->aux_data + sizeof(meta), sizeof(eng->href_r_mtp));
             }
+            const uint32_t df_cap = q4_df_state_ring_cap(st);
             size_t df_kv_b = eng->has_df_mapped
-                ? ((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t))
+                ? (size_t)q4_df_kv_ring_bytes_for_cap(df_cap)
                 : 0u;
-            size_t df_tags_b = df_kv_b ? ((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t)) : 0u;
+            size_t df_tags_b = df_kv_b ? (size_t)q4_df_ring_tags_bytes_for_cap(df_cap) : 0u;
             if (df_kv_b && st->df_kv_ring_vaddr &&
                 state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b) {
                 memcpy((void *)(uintptr_t)st->df_kv_ring_vaddr,
@@ -17670,11 +17704,17 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
                     } else if (st->df_ctx_len > 0u) {
                         /* Backwards-compatible fallback for older .q4pc files lacking df_ring_tags */
                         if (st->df_epoch == 0u) st->df_epoch = 1u;
-                        const uint64_t ep_hi = (uint64_t)st->df_epoch << 32;
-                        const uint32_t win_start = (st->df_ctx_len > Q4_DF_RING_SIZE)
-                                                 ? (st->df_ctx_len - Q4_DF_RING_SIZE) : 0u;
+                        const uint64_t ep_hi   = (uint64_t)st->df_epoch << 32;
+                        const uint32_t n_sinks = q4_df_state_sink_tokens(st);
+                        const uint32_t s_end   = (st->df_ctx_len < n_sinks) ? st->df_ctx_len : n_sinks;
+                        for (uint32_t p = 0u; p < s_end; p++) {
+                            hctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
+                        }
+                        const uint32_t t_cap     = (n_sinks < df_cap) ? (df_cap - n_sinks) : df_cap;
+                        const uint32_t win_start = (st->df_ctx_len > n_sinks + t_cap)
+                                                 ? (st->df_ctx_len - t_cap) : s_end;
                         for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
-                            hctx->df_ring_tags[p % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)p;
+                            hctx->df_ring_tags[q4_df_ring_slot(p, df_cap, n_sinks)] = ep_hi | (uint64_t)p;
                         }
                     }
                 }
@@ -21543,6 +21583,7 @@ typedef struct tp_live_run_ctx {
     bool           want_mtp_r;
     bool           want_df2_taps;
     uint32_t       df_start;
+    uint32_t       df_sink_tokens;
     uint64_t       df_taps_va;
     bool           df_taps_local;
     uint32_t       sub_cap;
@@ -21593,7 +21634,8 @@ static int tp_live_fallback_chunked(void *vctx, float *out_logits) {
         bool is_last = (off + tk == c->total_tok);
         bool need_mtp = c->want_mtp_r && (abs_p >= c->mtp_start);
         bool need_df  = c->want_df2_taps && eng->hw.has_dflash2 &&
-                        ((uint64_t)abs_p + (uint64_t)tk > (uint64_t)c->df_start);
+                        (((uint64_t)abs_p + (uint64_t)tk > (uint64_t)c->df_start) ||
+                         (c->df_sink_tokens > 0u && abs_p < c->df_sink_tokens));
         int rc;
         if (is_last && !out_logits && c->out_greedy_tok != NULL) {
             rc = q4_engine_forward_greedy(eng, c->tokens + off, tk, abs_p,
@@ -22243,23 +22285,43 @@ static int tp_live_on_super_done(void *vctx, uint32_t tok_off, uint32_t s_tok,
             eng->taps_valid_pos   = eng->kv_pos;
         }
     }
-    if (c->want_df2_taps && eng->has_df_mapped &&
-        (uint64_t)super_pos + (uint64_t)s_tok > (uint64_t)c->df_start) {
-        const uint32_t df_lo = (c->df_start > super_pos) ? (c->df_start - super_pos) : 0u;
+    if (c->want_df2_taps && eng->has_df_mapped) {
         const uint64_t df_base_va = c->df_taps_va
                                   ? c->df_taps_va
                                   : (eng->two_pass_arena.dsp_vaddr +
                                      (uint64_t)eng->two_pass_arena.layout.dense_io_off);
-        for (uint32_t p = df_lo; p < s_tok; ) {
-            uint32_t take = s_tok - p;
-            if (take > Q4_LIVE_MAX_BATCH_K) take = Q4_LIVE_MAX_BATCH_K;
-            uint64_t t_va = df_base_va + (uint64_t)p * 10240ULL * sizeof(float);
-            if (engine_dflash2_ingest_at(eng, take, super_pos + p, t_va, c->df_taps_local) != 0) {
-                return -1;
+        bool did_df = false;
+        /* v4.1: Ingest pinned BOS sinks [0..df_sink_tokens) when super-chunk precedes df_start */
+        if (c->df_sink_tokens > 0u && super_pos < c->df_sink_tokens && super_pos < c->df_start) {
+            uint32_t sink_stop = c->df_sink_tokens;
+            if (c->df_start < sink_stop) sink_stop = c->df_start;
+            uint32_t sink_cnt = sink_stop - super_pos;
+            if (sink_cnt > s_tok) sink_cnt = s_tok;
+            for (uint32_t p = 0u; p < sink_cnt; ) {
+                uint32_t take = sink_cnt - p;
+                if (take > Q4_LIVE_MAX_BATCH_K) take = Q4_LIVE_MAX_BATCH_K;
+                uint64_t t_va = df_base_va + (uint64_t)p * 10240ULL * sizeof(float);
+                if (engine_dflash2_ingest_at(eng, take, super_pos + p, t_va, c->df_taps_local) != 0) {
+                    return -1;
+                }
+                p += take;
             }
-            p += take;
+            did_df = true;
         }
-        eng->taps_valid_pos = eng->kv_pos;
+        if ((uint64_t)super_pos + (uint64_t)s_tok > (uint64_t)c->df_start) {
+            const uint32_t df_lo = (c->df_start > super_pos) ? (c->df_start - super_pos) : 0u;
+            for (uint32_t p = df_lo; p < s_tok; ) {
+                uint32_t take = s_tok - p;
+                if (take > Q4_LIVE_MAX_BATCH_K) take = Q4_LIVE_MAX_BATCH_K;
+                uint64_t t_va = df_base_va + (uint64_t)p * 10240ULL * sizeof(float);
+                if (engine_dflash2_ingest_at(eng, take, super_pos + p, t_va, c->df_taps_local) != 0) {
+                    return -1;
+                }
+                p += take;
+            }
+            did_df = true;
+        }
+        if (did_df) eng->taps_valid_pos = eng->kv_pos;
     }
     return 0;
 }
@@ -22335,9 +22397,10 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         lctx.hist_tokens   = hist_tokens;
         lctx.mtp_start     = mtp_start;
         lctx.want_mtp_r    = want_mtp_r;
-        lctx.want_df2_taps = eff_df2;
-        lctx.df_start      = df_start;
-        lctx.df_taps_va    = df_va;
+        lctx.want_df2_taps  = eff_df2;
+        lctx.df_start       = df_start;
+        lctx.df_sink_tokens = eff_df2 ? eng->df2_kv_policy.n_sinks : 0u;
+        lctx.df_taps_va     = df_va;
         lctx.df_taps_local = df_local;
         lctx.sub_cap                = sub_cap;
         lctx.is_href                = live_href_ok;
@@ -22400,6 +22463,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         tr.df2_taps_dsp_local   = df_local;
         tr.df2_taps_va          = df_va;
         tr.df2_start_pos        = df_start;
+        tr.df2_sink_tokens      = eff_df2 ? eng->df2_kv_policy.n_sinks : 0u;
         tr.max_k_super          = k_super;
         const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         /* #1047 fast resume: publish any async T2 preloaded slots that finished in background (0 wait) */

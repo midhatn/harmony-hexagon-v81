@@ -23541,6 +23541,41 @@ static int run_wave2_dsp_lpm_fitq2_unit(void) {
     return fails;
 }
 
+static int run_v41_df2_sink_kv_unit(void) {
+    int fails = 0;
+    printf("\n=== [UNIT v4.1] Sink-Preserving DFlash2 KV Ring (16 BOS Sinks + W=1024 8 GB Fallback) ===\n");
+    q4_state_desc_t st_def, st_1024, st_nosink;
+    memset(&st_def,    0, sizeof(st_def));
+    memset(&st_1024,   0, sizeof(st_1024));
+    memset(&st_nosink, 0, sizeof(st_nosink));
+    st_1024.df_conv_state_vaddr   = q4_df_kv_cfg_pack(1040u, 16u, Q4_DF_KV_CFG_FLAG_WIN_1024);
+    st_nosink.df_conv_state_vaddr = q4_df_kv_cfg_pack(2064u, 0u,  Q4_DF_KV_CFG_FLAG_NO_SINKS);
+
+    int ok = 1;
+    if (q4_df_state_ring_cap(&st_def) != 2064u ||
+        q4_df_state_sink_tokens(&st_def) != 16u ||
+        q4_df_state_sliding_window(&st_def, 2048u) != 2048u ||
+        q4_df_kv_ring_bytes_for_cap(2064u) != 10567680ULL) ok = 0;
+    if (q4_df_state_ring_cap(&st_1024) != 1040u ||
+        q4_df_state_sink_tokens(&st_1024) != 16u ||
+        q4_df_state_sliding_window(&st_1024, 2048u) != 1024u ||
+        q4_df_kv_ring_bytes_for_cap(1040u) != 5324800ULL) ok = 0;
+    if (q4_df_state_sink_tokens(&st_nosink) != 0u ||
+        q4_df_ring_slot(2064u, 2064u, 0u) != 0u) ok = 0;
+    for (uint32_t p = 0u; p < 1040u; p++) {
+        if (q4_df_ring_slot(p, 2064u, 16u) != p || q4_df_ring_slot(p, 1040u, 16u) != p) ok = 0;
+    }
+    for (uint32_t p = 16u; p < 4096u; p++) {
+        uint32_t s2 = q4_df_ring_slot(p, 2064u, 16u);
+        uint32_t s1 = q4_df_ring_slot(p, 1040u, 16u);
+        if (s2 < 16u || s2 >= 2064u || s1 < 16u || s1 >= 1040u) ok = 0;
+    }
+    if (q4_df_ring_slot(2064u, 2064u, 16u) != 16u || q4_df_ring_slot(1040u, 1040u, 16u) != 16u) ok = 0;
+    printf("  [%s] v4.1 DF2 sink16 + W=1024/2048 slot/sizing/ABI helpers\n", ok ? "PASS" : "FAIL");
+    if (!ok) fails++;
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -23594,7 +23629,8 @@ int main(int argc, char **argv) {
                     + run_v302_cdsp_sleep_gdn_unit()
                     + run_v7_phase_d_fitq2_unit()
                     + run_moonshot_tileweave_qsa_unit()
-                    + run_wave2_dsp_lpm_fitq2_unit();
+                    + run_wave2_dsp_lpm_fitq2_unit()
+                    + run_v41_df2_sink_kv_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;
