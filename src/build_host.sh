@@ -293,6 +293,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_v41_gap6_live_cecar_ace.tmp.$$" "${BUILD_DIR}/test_v41_gap6_live_cecar_ace"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_adaptive_spec.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_adaptive_spec.c" "${MOCK_CFLAGS[@]}" -DQ4_ADAPTIVE_SPEC_E2E
+            ADAPT_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_adaptive_spec" "${TEST_CORE_OBJS[@]}" "${ADAPT_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${ADAPT_TEST_OBJ}" -o "${BUILD_DIR}/test_adaptive_spec.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_adaptive_spec.tmp.$$" "${BUILD_DIR}/test_adaptive_spec"
+            fi
+        fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
         ;;
 

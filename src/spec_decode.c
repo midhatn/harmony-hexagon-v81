@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_adaptive_spec.h"
 #include "q4_spec_turbo.h"
 #include "q4_v8_orchestrator.h"
 #include "think_loop_breaker.h"
@@ -49,6 +50,7 @@ void q4_gen_params_default(q4_gen_params_t *p) {
     p->draft_tree           = false;   /* Wave-14C-2: opt-in 1-2 fork K=8 spine tree (auto-gated on DSP cap) */
     p->draft_tree_mode      = Q4_DRAFT_TREE_AUTO; /* EG-B3: Astra-Tree K=8 when DSP cap set, else Spine K=8 */
     p->no_astra_tree        = false;
+    p->no_adaptive_spec     = false;
     p->drafter_policy       = (uint8_t)Q4_DRAFTER_DEFAULT; /* #1689 D6b: --drafter auto|dflash2|mtp */
     p->coupled_sampling     = true;                        /* #1689 D6b: exact 0-bias coupled T>0 sampling */
     p->think_eos_ban             = true;                         /* #1693 (Strata#10013): ban EOS inside <think> */
@@ -3330,6 +3332,46 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     const bool astra_cap_ok = (tree_cap_ok && !gp.no_astra_tree &&
                                gp.draft_tree_mode != Q4_DRAFT_TREE_SPINE &&
                                q4_engine_supports_astra_tree(eng));
+    /* v4.1 Catch #2: Pure-math EWMA acceptance-length (AL) dynamic K & Astra-Tree controller.
+     * Fresh per q4_generate() call (automatic reset per request in --serve); composes strictly
+     * with adapt_8gb via min(ext_k, adapt_al_k); opt-out via Q4_ADAPTIVE_SPEC=0 or --no-adaptive-spec. */
+    uint32_t adapt_al_user_k = 1u;
+    if (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_DFLY2 ||
+        gp.spec_mode == Q4_SPEC_DMTP || gp.spec_mode == Q4_SPEC_AUTO) {
+        if (tree_cap_ok) {
+            uint32_t bdn = 7u;
+            if (gp.draft_n > 0 && gp.draft_n != 3 && (uint32_t)gp.draft_n < bdn) {
+                bdn = (uint32_t)gp.draft_n;
+            }
+            adapt_al_user_k = 1u + bdn;
+        } else if (gp.draft_n > 0) {
+            adapt_al_user_k = 1u + (uint32_t)gp.draft_n;
+        } else if (gp.spec_mode == Q4_SPEC_AUTO || gp.spec_mode == Q4_SPEC_DFLY2 || gp.draft_adaptive) {
+            adapt_al_user_k = 8u;
+        } else if (gp.spec_mode == Q4_SPEC_DMTP) {
+            adapt_al_user_k = 5u;
+        } else {
+            adapt_al_user_k = 4u;
+        }
+        if (adapt_al_user_k > (uint32_t)max_k) adapt_al_user_k = (uint32_t)max_k;
+    } else if (gp.spec_mode == Q4_SPEC_MTP) {
+        uint32_t mdn = (gp.draft_n > 0) ? (uint32_t)gp.draft_n : 2u;
+        if (mdn > Q4_MAX_DRAFT_K - 1u) mdn = Q4_MAX_DRAFT_K - 1u;
+        adapt_al_user_k = 1u + mdn;
+    }
+    const bool adapt_al_explicit_small = (gp.draft_n > 0 && gp.draft_n <= 2 && !tree_cap_ok);
+    const bool adapt_al_mode_eligible  = (gp.spec_mode == Q4_SPEC_DFLASH2 ||
+                                          gp.spec_mode == Q4_SPEC_DFLY2 ||
+                                          gp.spec_mode == Q4_SPEC_DMTP ||
+                                          gp.spec_mode == Q4_SPEC_AUTO ||
+                                          (gp.spec_mode == Q4_SPEC_MTP && adapt_al_user_k > 3u));
+    const bool adapt_al_enabled = (!gp.no_adaptive_spec &&
+                                   q4_adaptive_spec_env_enabled() &&
+                                   adapt_al_mode_eligible &&
+                                   !adapt_al_explicit_small &&
+                                   (adapt_al_user_k > 2u || tree_cap_ok));
+    q4_adaptive_spec_t adapt_al;
+    q4_adaptive_spec_init(&adapt_al, adapt_al_user_k, tree_cap_ok, adapt_al_enabled);
     if (q4_engine_is_verbose(eng) && gp.draft_n > 0 && (tree_cap_ok || gp.draft_adaptive) &&
         (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO)) {
         if (gp.draft_n == 3) {
@@ -4090,6 +4132,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2)) {
             dn = q4_8gb_adapt_k_cap_draft_n(&adapt_8gb, adapt_8gb_hit_pct, dn);
         }
+        /* v4.1 Catch #2: EWMA-AL dynamic K & Astra-Tree auto-throttling (strictly min() w/ adapt_8gb) */
+        bool step_allow_tree = tree_cap_ok;
+        if (adapt_al.enabled && dn > 0u &&
+            (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 ||
+             cur_mode == Q4_SPEC_DMTP || cur_mode == Q4_SPEC_MTP)) {
+            const uint32_t eff_k = q4_adaptive_spec_compose_k(&adapt_al, dn + 1u, &step_allow_tree);
+            dn = (eff_k > 1u) ? (eff_k - 1u) : 0u;
+        }
 
         if (cur_mode == Q4_SPEC_OFF || dn == 0) {
             pf_df2_valid     = false;
@@ -4623,14 +4673,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
             bool used_prefetched_df2 = false;
             bool have_df2_draft = false;
-            const bool want_tree_step = (tree_cap_ok && greedy && dn > 0u);
+            const bool want_tree_step = (step_allow_tree && greedy && dn > 0u);
             const uint32_t tree_dn = (dn > Q4_DF_MAX_DRAFT) ? Q4_DF_MAX_DRAFT : dn;
             if (want_tree_step && astra_cap_ok) {
                 dn = tree_dn;
                 bool got_astra = false;
                 if (pf_df2_valid && pf_df2_has_astra &&
                     pf_df2_anchor == cur_tok && pf_df2_pos == pos &&
-                    pf_df2_astra_tree.k_nodes >= 2u) {
+                    pf_df2_astra_tree.k_nodes >= 2u &&
+                    pf_df2_astra_tree.k_nodes <= 1u + dn) {
                     step_tree           = pf_df2_astra_tree;
                     got_astra           = true;
                     used_prefetched_df2 = true;
@@ -5299,6 +5350,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
 
             /* Predict exact next_dn (0 on finished/abort/EOS/stop/SAM-skip/non-DF2/rem<=1) */
             uint32_t next_dn = 0u;
+            bool next_allow_tree = tree_cap_ok;
             if (!finished && !q4_engine_abort_requested(eng) && greedy && hw->has_dflash2) {
                 uint32_t next_rem = (uint32_t)gp.max_tokens - n_gen;
                 if (next_rem > 1u) {
@@ -5393,6 +5445,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 }
                                 nd = q4_8gb_adapt_k_cap_draft_n(&tmp_adapt_8gb, next_adapt_hit_pct, nd);
                             }
+                            if (adapt_al.enabled && nd > 0u) {
+                                q4_adaptive_spec_t tmp_adapt_al = adapt_al;
+                                if (!used_ngram && !used_tier0 &&
+                                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 ||
+                                     cur_mode == Q4_SPEC_DMTP || cur_mode == Q4_SPEC_MTP)) {
+                                    const uint32_t adapt_dn = spec_adapt_8gb_eff_dn(
+                                        used_tree_verify, &step_tree, actual_dn);
+                                    (void)q4_adaptive_spec_observe_step(&tmp_adapt_al, adapt_dn, accepted);
+                                }
+                                const uint32_t next_eff_k = q4_adaptive_spec_compose_k(
+                                    &tmp_adapt_al, nd + 1u, &next_allow_tree);
+                                nd = (next_eff_k > 1u) ? (next_eff_k - 1u) : 0u;
+                            }
                             /* Check whether SAM will skip DFlash2 on the next step */
                             if (nd > 0u && gp.ngram_first && greedy) {
                                 uint32_t ng_cap = sam_cap;
@@ -5471,8 +5536,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             bool pf_got_top2 = false;
             bool pf_got_astra = false;
             bool used_fused = false;
-            const bool next_want_astra = (astra_cap_ok && next_dn > 0u);
-            const bool next_want_top2  = (tree_cap_ok && !next_want_astra && next_dn > 0u);
+            const bool next_want_astra = (astra_cap_ok && next_allow_tree && next_dn > 0u);
+            const bool next_want_top2  = (tree_cap_ok && next_allow_tree && !next_want_astra && next_dn > 0u);
             if (!finished && next_dn > 0u) {
                 spec_sync_df2_grammar_mask(eng, fsm, vocab);
             } else {
@@ -5576,7 +5641,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                  used_tree_verify && tree_win.took_fork,
                                  had_fork_opp, rej_targ, rej_run);
             if (!used_ngram && !used_tier0 &&
-                (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 || cur_mode == Q4_SPEC_MTP)) {
+                (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 ||
+                 cur_mode == Q4_SPEC_DMTP || cur_mode == Q4_SPEC_MTP)) {
                 if (gp.draft_adaptive && cur_mode == Q4_SPEC_DFLASH2) {
                     q4_hazard_k_guard_record(&hazard_guard, q4_hazard_k_occ_bucket(cur_hit_pct),
                                              actual_dn, accepted, step_draft_ms + step_ver_ms);
@@ -5589,6 +5655,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     const uint32_t adapt_dn = spec_adapt_8gb_eff_dn(
                         used_tree_verify, &step_tree, actual_dn);
                     (void)q4_8gb_adapt_k_observe_step(&adapt_8gb, adapt_dn, accepted, adapt_8gb_hit_pct);
+                }
+                if (adapt_al.enabled &&
+                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 ||
+                     cur_mode == Q4_SPEC_DMTP || cur_mode == Q4_SPEC_MTP)) {
+                    const uint32_t adapt_dn = spec_adapt_8gb_eff_dn(
+                        used_tree_verify, &step_tree, actual_dn);
+                    (void)q4_adaptive_spec_observe_step(&adapt_al, adapt_dn, accepted);
                 }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
@@ -5659,6 +5732,16 @@ cleanup:
         tm.prefix_saved_tokens     = pc_restored_pos;
         tm.prefix_hit_kind         = pc_restored_kind;
         tm.dfly2_steps             = dfly2_steps;
+        tm.adaptive_spec_downshifts     = adapt_al.downshifts;
+        tm.adaptive_spec_upshifts       = adapt_al.upshifts;
+        tm.adaptive_spec_tree_off_steps = adapt_al.tree_off_steps;
+        tm.adaptive_spec_final_k        = q4_adaptive_spec_current_k(&adapt_al);
+        if (adapt_al.enabled && adapt_al.steps > 0ULL && q4_engine_is_verbose(eng)) {
+            char asum[160];
+            if (q4_adaptive_spec_format_summary(&adapt_al, asum, sizeof(asum)) > 0) {
+                fprintf(stderr, "[q4-npu] %s\n", asum);
+            }
+        }
         if (use_dspark && dspark_steps > 0ULL) {
             tm.dspark_avg_k   = (double)dspark_k_sum / (double)dspark_steps;
             tm.dspark_trimmed = dspark_trimmed;
