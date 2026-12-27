@@ -376,6 +376,213 @@ static void test_edge_cases_and_serve_reset(void) {
           "q4_adaptive_spec_reset restores clean K=8 + tree state for next --serve request");
 }
 
+/* (i) Real-cost k=0 neural-bypass contraction, 8->16 anti-lock-in re-probes,
+ *     EMA-isolated k=0 SAM fallback & Arabic -> Code full recovery (MobiInfer #364/#382/#389/#437) */
+static void test_k0_real_cost_bypass_and_sam_fallback(void) {
+    printf("[test] (i) Real-cost k=0 bypass, 8->16 anti-lock-in re-probe & EMA-isolated SAM fallback...\n");
+
+    /* 1. High-AL Code (AL=5.82, SM8850 G10A-2 timings): 0% downshifts, 0% k=0, neural_hot=true */
+    q4_adaptive_spec_t c;
+    q4_adaptive_spec_init(&c, 8u, true, true);
+    (void)q4_adaptive_spec_update_hit_rate(&c, 80.5);
+    const uint32_t code_acc[6] = { 5u, 5u, 4u, 6u, 5u, 4u };
+    for (int i = 0; i < 30; i++) {
+        uint32_t k = q4_adaptive_spec_observe_step_timed(&c, 7u, code_acc[i % 6], 28.0f, 249.0f);
+        CHECK(k == 8u && q4_adaptive_spec_use_tree(&c) && !q4_adaptive_spec_is_k0_bypass(&c),
+              "Code AL=5.82 stays 100% K=8 + Astra-Tree under real SM8850 timings");
+    }
+    CHECK(c.downshifts == 0ULL && c.k0_entries == 0ULL && c.k0_bypass_steps == 0ULL &&
+          q4_adaptive_spec_is_neural_hot(&c) && !q4_adaptive_spec_allow_k0_sam_fallback(&c),
+          "Code AL=5.82 is neural_hot (p_geo>=0.72), 0 downshifts, k=0 SAM fallback blocked");
+
+    /* 2. Low-AL Arabic (AL=1.75, SM8850 G10A-3A timings: draft=24.5ms, K=4 ver=159ms, K=1=78ms):
+     *    drops K=8+tree -> linear K=4 -> contracts to k=0 within 4 steps! */
+    q4_adaptive_spec_reset(&c);
+    (void)q4_adaptive_spec_update_hit_rate(&c, 84.5);
+    const uint32_t ar_acc[4] = { 1u, 0u, 1u, 1u }; /* mean AL = 1.75 */
+    uint32_t k0_enter_step = 0u;
+    for (uint32_t s = 1u; s <= 6u; s++) {
+        uint32_t k_now = q4_adaptive_spec_current_k(&c);
+        uint32_t dn = (k_now > 1u) ? (k_now - 1u) : 0u;
+        if (dn == 0u) break;
+        float vms = (k_now >= 5u) ? 230.0f : ((k_now >= 3u) ? 159.0f : 120.0f);
+        uint32_t acc = ar_acc[(s - 1u) % 4u];
+        if (acc > dn) acc = dn;
+        (void)q4_adaptive_spec_observe_step_timed(&c, dn, acc, 24.5f, vms);
+        if (k0_enter_step == 0u && q4_adaptive_spec_is_k0_bypass(&c)) {
+            k0_enter_step = s;
+        }
+    }
+    CHECK(k0_enter_step >= 3u && k0_enter_step <= 5u &&
+          q4_adaptive_spec_is_k0_bypass(&c) && q4_adaptive_spec_current_k(&c) == 1u &&
+          !q4_adaptive_spec_use_tree(&c) && c.k0_entries == 1ULL &&
+          c.k0_probe_interval == Q4_ADAPT_K0_PROBE_MIN,
+          "Arabic AL=1.75 contracts to k=0 (eff_k=1) with initial re-probe interval=8");
+    CHECK(q4_adaptive_spec_allow_k0_sam_fallback(&c) && !q4_adaptive_spec_is_neural_hot(&c),
+          "During k=0 bypass on Arabic, zero-cost SAM/N-gram fallback is permitted");
+
+    /* 3. EMA isolation during k=0 SAM fallback (#389) + 8->16 exponential re-probe (#437):
+     *    Run 5 pure K=1 AR steps (78 ms) + 3 SAM fallback steps (total 8 steps -> triggers re-probe #1!) */
+    const float saved_ewma = c.al_ewma;
+    const float saved_acc  = c.ema_acc;
+    const float saved_tri  = c.ema_trials;
+    const float saved_td   = c.t_draft_ms_ema;
+    for (int i = 0; i < 5; i++) {
+        q4_adaptive_spec_observe_ar_step(&c, 78.0f);
+    }
+    for (int i = 0; i < 3; i++) {
+        q4_adaptive_spec_observe_k0_sam_step(&c, 4u, 4u); /* 4/4 SAM hits MUST NOT pollute neural EWMA! */
+    }
+    CHECK(c.al_ewma == saved_ewma && c.ema_acc == saved_acc && c.ema_trials == saved_tri &&
+          c.t_draft_ms_ema == saved_td && c.k0_sam_fb_steps == 3ULL && c.k0_sam_fb_accepted == 12ULL,
+          "k=0 SAM fallback is 100% EMA-isolated from neural al_ewma/p_geo/t_draft_ms_ema");
+    CHECK(c.k0_reprobe_pending && q4_adaptive_spec_current_k(&c) == 4u &&
+          !q4_adaptive_spec_is_k0_bypass(&c) && !q4_adaptive_spec_use_tree(&c),
+          "After 8 k=0 steps (5 AR + 3 SAM), scheduled K=4 re-probe arms cleanly");
+    CHECK(fabsf(c.obs_comp_ms_ema[0] - 78.0f) < 1e-3f,
+          "Real measured K=1 wall-clock latency locked into obs_comp_ms_ema[0]=78ms");
+
+    /* Re-probe #1 STILL Arabic (AL=1.0, 183.5 ms/tok > 78 ms/tok) -> stays k=0, backs off 8->16 */
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 0u, 24.5f, 159.0f);
+    CHECK(q4_adaptive_spec_is_k0_bypass(&c) && c.k0_reprobes == 1ULL &&
+          c.k0_reprobe_recoveries == 0ULL && c.k0_probe_interval == 16u,
+          "Failed re-probe #1 keeps k=0 and backs off interval 8 -> 16");
+
+    /* Run 15 AR steps (not yet pending), then 16th arms re-probe #2 (capped at 16!) */
+    for (int i = 0; i < 15; i++) {
+        q4_adaptive_spec_observe_ar_step(&c, 78.0f);
+        CHECK(!c.k0_reprobe_pending, "re-probe #2 waits full 16 steps");
+    }
+    q4_adaptive_spec_observe_ar_step(&c, 78.0f);
+    CHECK(c.k0_reprobe_pending && q4_adaptive_spec_current_k(&c) == 4u,
+          "16th k=0 step arms re-probe #2 (anti-lock-in cap at 16)");
+
+    /* Failed re-probe #2 keeps cap at 16 (never grows to 32 -> anti-lock-in!) */
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 0u, 24.5f, 159.0f);
+    CHECK(q4_adaptive_spec_is_k0_bypass(&c) && c.k0_probe_interval == 16u,
+          "Anti-lock-in caps exponential re-probe interval at 16 (never 32+)");
+
+    /* 4. Arabic -> Code transition: 16 steps later, re-probe #3 hits Code (acc=3/3 -> AL=4, 43.6ms/tok < 78ms/tok):
+     *    IMMEDIATELY exits k=0 -> linear K=4 -> upshifts to K=8 + Astra-Tree in 2 steps! */
+    for (int i = 0; i < 16; i++) q4_adaptive_spec_observe_ar_step(&c, 78.0f);
+    CHECK(c.k0_reprobe_pending, "re-probe #3 armed after 16 steps");
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 3u, 24.5f, 150.0f);
+    CHECK(!q4_adaptive_spec_is_k0_bypass(&c) && q4_adaptive_spec_current_k(&c) == 4u &&
+          c.k0_reprobe_recoveries == 1ULL && c.k0_probe_interval == 8u,
+          "Arabic->Code re-probe #3 immediately exits k=0 -> linear K=4 & resets interval to 8");
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 3u, 24.5f, 150.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 3u, 24.5f, 150.0f);
+    CHECK(q4_adaptive_spec_current_k(&c) == 8u && q4_adaptive_spec_use_tree(&c),
+          "Arabic->Code recovers all the way back to K=8 + Astra-Tree within 2 steps after re-probe");
+
+    /* 5. Moderate-AL prose where K=4 BEATS K=1 (AL=2.6, 51.9 ms/tok < 78 ms/tok) NEVER contracts to k=0 */
+    q4_adaptive_spec_reset(&c);
+    (void)q4_adaptive_spec_update_hit_rate(&c, 95.0);
+    q4_adaptive_spec_observe_ar_step(&c, 78.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 1u, 15.0f, 160.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 1u, 15.0f, 160.0f);
+    CHECK(q4_adaptive_spec_current_k(&c) == 4u, "drops to K=4 first");
+    for (int i = 0; i < 10; i++) {
+        (void)q4_adaptive_spec_observe_step_timed(&c, 3u, (i % 2 == 0) ? 2u : 1u, 15.0f, 110.0f);
+    }
+    CHECK(q4_adaptive_spec_current_k(&c) == 4u && !q4_adaptive_spec_is_k0_bypass(&c) &&
+          c.k0_entries == 0ULL,
+          "Fast drafter beating K=1 stays at K=4 (0 false k=0 contractions)");
+
+    /* 6. Strict min() composition during k=0 re-probe with stricter 8GB cap */
+    q4_adaptive_spec_reset(&c);
+    (void)q4_adaptive_spec_update_hit_rate(&c, 30.0);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 0u, 24.0f, 260.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 0u, 24.0f, 260.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 0u, 24.0f, 220.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 0u, 24.0f, 220.0f);
+    CHECK(q4_adaptive_spec_is_k0_bypass(&c), "8GB low-AL enters k=0 bypass");
+    for (int i = 0; i < 8; i++) q4_adaptive_spec_observe_ar_step(&c, 120.0f);
+    bool t_ok = true;
+    CHECK(c.k0_reprobe_pending &&
+          q4_adaptive_spec_compose_k(&c, 2u, &t_ok) == 2u && !t_ok &&
+          q4_adaptive_spec_compose_k(&c, 1u, &t_ok) == 1u && !t_ok,
+          "Scheduled k=0 re-probe NEVER overrides stricter 8GB K=2 or K=1 AR stand-down");
+
+    /* 7. Self-correction on unseen SoCs: if real K=1 turns out slower than prior K=4 ms/tok,
+     *    2 measured K=1 steps immediately arm an early re-probe and recover to K=4! */
+    q4_adaptive_spec_reset(&c);
+    (void)q4_adaptive_spec_update_hit_rate(&c, 85.0);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 1u, 24.5f, 230.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 7u, 0u, 24.5f, 230.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 1u, 24.5f, 159.0f);
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 1u, 24.5f, 159.0f);
+    CHECK(q4_adaptive_spec_is_k0_bypass(&c), "enters k=0 under unmeasured K=1 prior");
+    q4_adaptive_spec_observe_ar_step(&c, 120.0f);
+    CHECK(!c.k0_reprobe_pending, "waits for 2 real K=1 samples before self-correcting");
+    q4_adaptive_spec_observe_ar_step(&c, 120.0f);
+    CHECK(c.k0_reprobe_pending && q4_adaptive_spec_current_k(&c) == 4u,
+          "2 slow real K=1 steps (120ms > prior K=4 99ms/tok) immediately arm early re-probe");
+    (void)q4_adaptive_spec_observe_step_timed(&c, 3u, 1u, 24.5f, 159.0f);
+    CHECK(!q4_adaptive_spec_is_k0_bypass(&c) && q4_adaptive_spec_current_k(&c) == 4u,
+          "Early self-correction re-probe exits k=0 cleanly back to K=4");
+
+    /* 8. Summary line preserves original prefix + appends k0/sam/reprobe/conf telemetry */
+    char sbuf[256];
+    int slen = q4_adaptive_spec_format_summary(&c, sbuf, sizeof(sbuf));
+    CHECK(slen > 0 && strstr(sbuf, "adaptive_spec: downshifts=") != NULL &&
+          strstr(sbuf, "k0_steps=") != NULL && strstr(sbuf, "k0_sam=") != NULL &&
+          strstr(sbuf, "reprobes=") != NULL && strstr(sbuf, "conf_trims=") != NULL,
+          "Summary formatter emits full adaptive_spec + k0/sam/reprobe/conf_trims telemetry");
+}
+
+/* (j) Schmitt-trigger MoE hit-rate hysteresis gate for conf-cutoff (MobiInfer #553) */
+static void test_schmitt_trigger_conf_cutoff(void) {
+    printf("[test] (j) Schmitt-trigger MoE hit-rate conf-cutoff gate (ON<=91%%, OFF>=94%%)...\n");
+
+    q4_adaptive_spec_t c;
+    q4_adaptive_spec_init(&c, 8u, false, true);
+
+    const float noisy_probs[7] = { 0.80f, 0.70f, 0.20f, 0.90f, 0.90f, 0.90f, 0.90f };
+    const float cum_probs[7]   = { 0.50f, 0.45f, 0.40f, 0.40f, 0.40f, 0.40f, 0.40f };
+    const float hot_probs[7]   = { 0.92f, 0.88f, 0.85f, 0.84f, 0.82f, 0.80f, 0.78f };
+    const float weak0_probs[7] = { 0.15f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f, 0.90f };
+
+    /* High hit (95% >= 94%) -> conf-cutoff OFF (0% regression at high hit!) */
+    CHECK(!q4_adaptive_spec_update_hit_rate(&c, 95.0) && !c.conf_cutoff_active,
+          "hit=95% keeps conf-cutoff OFF");
+    CHECK(q4_adaptive_spec_conf_cutoff_len(&c, noisy_probs, 7u) == 7u &&
+          c.conf_cutoff_trims == 0ULL,
+          "At hit=95%, conf-cutoff is bypassed (0 trims even on low tail probs)");
+
+    /* Deadband from OFF (92.5% in (91%, 94%)) -> holds OFF */
+    for (int i = 0; i < 6; i++) (void)q4_adaptive_spec_update_hit_rate(&c, 92.5);
+    CHECK(!c.conf_cutoff_active, "Deadband 92.5% from OFF holds conf-cutoff OFF");
+
+    /* Drop to 86% hit (<= 91%) -> flips ON and prunes low-confidence tails */
+    for (int i = 0; i < 4; i++) (void)q4_adaptive_spec_update_hit_rate(&c, 86.0);
+    CHECK(c.conf_cutoff_active, "hit=86% (<=91%) engages conf-cutoff ON");
+    CHECK(q4_adaptive_spec_conf_cutoff_len(&c, noisy_probs, 7u) == 2u,
+          "At hit=86%, min_p=0.25 prunes tail at d=2 (p=0.20) -> keeps 2");
+    CHECK(q4_adaptive_spec_conf_cutoff_len(&c, cum_probs, 7u) == 2u,
+          "At hit=86%, min_cum=0.15 prunes tail at d=2 (cum=0.09) -> keeps 2");
+    CHECK(q4_adaptive_spec_conf_cutoff_len(&c, weak0_probs, 7u) == 1u,
+          "At hit=86%, weak root p0=0.15 keeps d=0 only (1) & prunes descendants");
+    CHECK(q4_adaptive_spec_conf_cutoff_len(&c, hot_probs, 7u) == 7u,
+          "At hit=86%, high-confidence Code prefix (all p>=0.78, cum=0.30) keeps all 7");
+    CHECK(c.conf_cutoff_trims == 3ULL && c.conf_cutoff_tokens_trimmed == 16ULL,
+          "conf_cutoff telemetry tracks exact trim count & pruned draft tokens");
+
+    /* Deadband from ON (92.5% in (91%, 94%)) -> holds ON (Schmitt hysteresis!) */
+    for (int i = 0; i < 10; i++) (void)q4_adaptive_spec_update_hit_rate(&c, 92.5);
+    CHECK(c.conf_cutoff_active, "Deadband 92.5% from ON holds conf-cutoff ON (zero chatter)");
+
+    /* Recover to 96% hit (>= 94%) -> flips OFF */
+    for (int i = 0; i < 6; i++) (void)q4_adaptive_spec_update_hit_rate(&c, 96.0);
+    CHECK(!c.conf_cutoff_active && q4_adaptive_spec_conf_cutoff_len(&c, noisy_probs, 7u) == 7u,
+          "hit=96% (>=94%) turns conf-cutoff back OFF");
+
+    /* Unmeasured / RAM-resident sentinel (< 0.0) -> OFF */
+    (void)q4_adaptive_spec_update_hit_rate(&c, 80.0);
+    CHECK(!q4_adaptive_spec_update_hit_rate(&c, -1.0) && !c.conf_cutoff_active,
+          "Unmeasured sentinel (-1.0 / RAM-resident) disables conf-cutoff");
+}
+
 #ifdef Q4_ADAPTIVE_SPEC_E2E
 /* (h) End-to-end q4_generate() lossless parity, opt-out, small --draft-n & --serve reset */
 static void test_e2e_spec_decode_integration(void) {
@@ -488,6 +695,8 @@ int main(void) {
     test_adapt_8gb_composition();
     test_opt_out_env_and_flag();
     test_edge_cases_and_serve_reset();
+    test_k0_real_cost_bypass_and_sam_fallback();
+    test_schmitt_trigger_conf_cutoff();
 #ifdef Q4_ADAPTIVE_SPEC_E2E
     test_e2e_spec_decode_integration();
 #endif
