@@ -3953,15 +3953,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
                 adapt_8gb_hit_pct = ecs.turn_hit_rate_pct;
                 if (adapt_al.enabled) {
-                    if (ecs.turn_lookups > adapt_ec_lookups) {
-                        uint64_t d_l = ecs.turn_lookups - adapt_ec_lookups;
-                        uint64_t d_h = (ecs.turn_hits >= adapt_ec_hits) ? (ecs.turn_hits - adapt_ec_hits) : 0ULL;
-                        adapt_al_hit_pct = 100.0 * (double)d_h / (double)d_l;
-                        adapt_ec_lookups = ecs.turn_lookups;
-                        adapt_ec_hits    = ecs.turn_hits;
-                    } else {
-                        adapt_al_hit_pct = ecs.turn_hit_rate_pct;
-                    }
+                    adapt_al_hit_pct = q4_adaptive_spec_decode_delta_hit_pct(
+                        ecs.turn_lookups, ecs.turn_hits, &adapt_ec_lookups, &adapt_ec_hits);
                 }
             }
             /* #1630 EG-A8 (unsloth#24543): Track recent per-step delta MoE cache hit rate for
@@ -3976,7 +3969,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
         }
         if (adapt_al.enabled) {
-            (void)q4_adaptive_spec_update_hit_rate(&adapt_al, adapt_al_hit_pct);
+            if (!q4_engine_ecache(eng)) {
+                (void)q4_adaptive_spec_update_hit_rate(&adapt_al, -1.0);
+            } else if (adapt_al_hit_pct >= 0.0) {
+                (void)q4_adaptive_spec_update_hit_rate(&adapt_al, adapt_al_hit_pct);
+            }
         }
         uint32_t sam_cap = q4_sam_adaptive_cap(gp.sam_max_k, sam_chained, cur_hit_pct);
         if (sam_cap > alloc_sam_cap) sam_cap = alloc_sam_cap;

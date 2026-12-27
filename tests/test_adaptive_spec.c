@@ -583,6 +583,82 @@ static void test_schmitt_trigger_conf_cutoff(void) {
           "Unmeasured sentinel (-1.0 / RAM-resident) disables conf-cutoff");
 }
 
+/* (k) Q4_DF2_ARG7_SHRINK_B (cmd->arg[7] bit 3) policy, opt-out, Step-0 prefill isolation & AL>=4 Code hold */
+static void test_df2_shrink_b_and_step0_isolation(void) {
+    printf("[test] (k) Q4_DF2_ARG7_SHRINK_B (arg[7] bit 3), Q4_DF2_SHRINK_B=0 & Step-0 hit-rate isolation...\n");
+
+    /* 1. Pure bit helper: ndraft 1..6 sets bit 3, ndraft 0 or >= 7 clears bit 3 */
+    CHECK(Q4_DF2_ARG7_SHRINK_B == (1ULL << 3), "Q4_DF2_ARG7_SHRINK_B matches DSP cmd->arg[7] bit 3");
+    CHECK(q4_df2_shrink_b_arg7_bit(0u, true) == 0ULL, "ndraft=0 clears SHRINK_B");
+    for (uint32_t d = 1u; d <= 6u; d++) {
+        CHECK(q4_df2_shrink_b_arg7_bit(d, true) == Q4_DF2_ARG7_SHRINK_B,
+              "ndraft in [1..6] sets Q4_DF2_ARG7_SHRINK_B when enabled");
+        CHECK(q4_df2_shrink_b_arg7_bit(d, false) == 0ULL,
+              "ndraft in [1..6] clears Q4_DF2_ARG7_SHRINK_B when disabled");
+    }
+    CHECK(q4_df2_shrink_b_arg7_bit(7u, true) == 0ULL &&
+          q4_df2_shrink_b_arg7_bit(8u, true) == 0ULL &&
+          q4_df2_shrink_b_arg7_bit(15u, true) == 0ULL,
+          "ndraft>=7 (K=8+ Code) clears SHRINK_B (B=8 bit-exact untouched)");
+
+    /* 2. Env toggle Q4_DF2_SHRINK_B=0|off|false|no|1 */
+    (void)unsetenv("Q4_DF2_SHRINK_B");
+    CHECK(q4_df2_shrink_b_env_enabled() &&
+          q4_df2_shrink_b_arg7_for_ndraft(3u) == Q4_DF2_ARG7_SHRINK_B &&
+          q4_df2_shrink_b_arg7_for_ndraft(1u) == Q4_DF2_ARG7_SHRINK_B &&
+          q4_df2_shrink_b_arg7_for_ndraft(7u) == 0ULL,
+          "Default Q4_DF2_SHRINK_B is ON for ndraft<7 and OFF for ndraft>=7");
+    const char *off_vals[4] = { "0", "off", "false", "no" };
+    for (int i = 0; i < 4; i++) {
+        (void)setenv("Q4_DF2_SHRINK_B", off_vals[i], 1);
+        CHECK(!q4_df2_shrink_b_env_enabled() &&
+              q4_df2_shrink_b_arg7_for_ndraft(3u) == 0ULL &&
+              q4_df2_shrink_b_arg7_for_ndraft(1u) == 0ULL,
+              "Q4_DF2_SHRINK_B=0|off|false|no cleanly disables SHRINK_B");
+    }
+    (void)setenv("Q4_DF2_SHRINK_B", "1", 1);
+    CHECK(q4_df2_shrink_b_env_enabled() &&
+          q4_df2_shrink_b_arg7_for_ndraft(3u) == Q4_DF2_ARG7_SHRINK_B,
+          "Q4_DF2_SHRINK_B=1 enables SHRINK_B for ndraft<7");
+    (void)unsetenv("Q4_DF2_SHRINK_B");
+
+    /* 3. Step-0 decode-delta isolation (#3175 [P2]): prefill low hit rate must NOT seed Step-0 conf-cutoff */
+    q4_adaptive_spec_t c;
+    q4_adaptive_spec_init(&c, 8u, false, true);
+    uint64_t prev_l = 1000ULL, prev_h = 400ULL; /* Prefill finished at 40% hit rate */
+    double d0 = q4_adaptive_spec_decode_delta_hit_pct(1000ULL, 400ULL, &prev_l, &prev_h);
+    CHECK(d0 < 0.0 && !c.has_hit_rate && !c.conf_cutoff_active &&
+          prev_l == 1000ULL && prev_h == 400ULL,
+          "Step 0 (turn_lookups==prefill_lookups) returns -1.0 and does NOT seed hit_rate_ewma");
+    /* Step 1: 100 decode lookups with 96 hits (96% decode hit) -> stays OFF despite 40% prefill! */
+    double d1 = q4_adaptive_spec_decode_delta_hit_pct(1100ULL, 496ULL, &prev_l, &prev_h);
+    CHECK(fabs(d1 - 96.0) < 1e-6 && !q4_adaptive_spec_update_hit_rate(&c, d1) &&
+          c.has_hit_rate && fabsf(c.hit_rate_ewma - 96.0f) < 1e-3f && !c.conf_cutoff_active,
+          "Step 1 decode delta (96%) seeds hit_rate_ewma cleanly with zero prefill bias");
+    /* Step 2 with 0 new lookups -> returns -1.0 and leaves existing warm decode EWMA untouched */
+    double d_idle = q4_adaptive_spec_decode_delta_hit_pct(1100ULL, 496ULL, &prev_l, &prev_h);
+    CHECK(d_idle < 0.0 && fabsf(c.hit_rate_ewma - 96.0f) < 1e-3f && !c.conf_cutoff_active,
+          "Zero-lookup step returns -1.0 without corrupting warm decode EWMA");
+    /* Step 3..6: decode hit drops to 82% -> Schmitt trigger engages ON */
+    for (int i = 0; i < 4; i++) {
+        double dk = q4_adaptive_spec_decode_delta_hit_pct(prev_l + 100ULL, prev_h + 82ULL, &prev_l, &prev_h);
+        (void)q4_adaptive_spec_update_hit_rate(&c, dk);
+    }
+    CHECK(c.conf_cutoff_active, "Sustained decode-delta hit=82% engages Schmitt conf-cutoff ON");
+
+    /* 4. Steady Code AL >= 4.0 keeps 100% K=8 + Astra-Tree (0 downshifts, SHRINK_B=0) */
+    q4_adaptive_spec_init(&c, 8u, true, true);
+    for (int i = 0; i < 24; i++) {
+        uint32_t acc = (i % 4 == 0) ? 4u : 3u; /* AL = 4.25 (>= 4.0) */
+        uint32_t k = q4_adaptive_spec_observe_step_timed(&c, 7u, acc, 26.0f, 220.0f);
+        CHECK(k == 8u && q4_adaptive_spec_use_tree(&c) &&
+              q4_df2_shrink_b_arg7_for_ndraft(k - 1u) == 0ULL,
+              "Code AL>=4.0 stays K=8 + Astra-Tree with 0 downshifts and B=8 untouched");
+    }
+    CHECK(c.downshifts == 0ULL && c.tree_off_steps == 0ULL && c.k0_entries == 0ULL,
+          "Code AL>=4.0 records 0 downshifts, 0 tree_off_steps, 0 k0_entries");
+}
+
 #ifdef Q4_ADAPTIVE_SPEC_E2E
 /* (h) End-to-end q4_generate() lossless parity, opt-out, small --draft-n & --serve reset */
 static void test_e2e_spec_decode_integration(void) {
@@ -682,6 +758,30 @@ static void test_e2e_spec_decode_integration(void) {
           "E2E Q4_ADAPTIVE_SPEC=0 env disables throttling (0 downshifts, final_k=8)");
     (void)unsetenv("Q4_ADAPTIVE_SPEC");
 
+    /* E2E OP=19 cmd builder Q4_DF2_ARG7_SHRINK_B wiring: ndraft<7 sets bit 3, ndraft=7 & env=0 clear it */
+    {
+        q4_cmd_t cmd;
+        (void)unsetenv("Q4_DF2_SHRINK_B");
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 2u, 16u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == Q4_DF2_ARG7_SHRINK_B,
+              "E2E OP=19 cmd builder sets Q4_DF2_ARG7_SHRINK_B for ndraft=3 (B=4)");
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 4u, 20u, 7u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "E2E OP=19 cmd builder clears Q4_DF2_ARG7_SHRINK_B for ndraft=7 (B=8 Code)");
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 1u, 24u, 0u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "E2E OP=19 cmd builder clears Q4_DF2_ARG7_SHRINK_B for ndraft=0");
+        (void)setenv("Q4_DF2_SHRINK_B", "0", 1);
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 2u, 16u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "E2E OP=19 cmd builder honors Q4_DF2_SHRINK_B=0 opt-out for ndraft=3");
+        (void)unsetenv("Q4_DF2_SHRINK_B");
+    }
+
     q4_engine_close(eng);
 }
 #endif /* Q4_ADAPTIVE_SPEC_E2E */
@@ -697,6 +797,7 @@ int main(void) {
     test_edge_cases_and_serve_reset();
     test_k0_real_cost_bypass_and_sam_fallback();
     test_schmitt_trigger_conf_cutoff();
+    test_df2_shrink_b_and_step0_isolation();
 #ifdef Q4_ADAPTIVE_SPEC_E2E
     test_e2e_spec_decode_integration();
 #endif

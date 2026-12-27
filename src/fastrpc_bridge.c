@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "adpf_hint.h"
 #include "q4_runtime.h"
+#include "q4_adaptive_spec.h"
 #include "q4_moe_lookahead.h"
 
 extern int q4_ecache_bind_adpf(q4_expert_cache_t *ec, q4_adpf_hint_t *adpf);
@@ -23355,8 +23356,12 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
     if (!eng || (!out_logits && !out_sel_tokens) || n_draft == 0) return -1;
     const uint32_t max_d = q4_engine_dflash2_max_draft(eng);
     if (n_draft > max_d) n_draft = max_d;
-    const uint32_t blk_sz = (n_draft + 1u <= Q4_DF_MAX_BLOCK_SIZE)
-                          ? (n_draft + 1u) : Q4_DF_MAX_BLOCK_SIZE;
+    const uint64_t shrink_bit = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+    uint32_t blk_sz = (n_draft + 1u <= Q4_DF_MAX_BLOCK_SIZE)
+                    ? (n_draft + 1u) : Q4_DF_MAX_BLOCK_SIZE;
+    if (shrink_bit == 0ULL && n_draft < Q4_DF_MAX_DRAFT && blk_sz < Q4_DF_BLOCK_SIZE) {
+        blk_sz = Q4_DF_BLOCK_SIZE;
+    }
     uint32_t vocab = eng->hw.vocab_size;
 
     if (eng->dsp_ring_active && eng->ring && eng->io_scratch_host) {
@@ -23388,6 +23393,7 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
         cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
         cmd.top16_vals_vaddr = eng->io_scratch_dsp + eng->io_lo.top16_vals_off;
         cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
+        cmd.arg[7]           = shrink_bit;
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
@@ -23454,6 +23460,7 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
         cmd.logits_out_vaddr = out_sel_tokens ? 0ULL : (uint64_t)(uintptr_t)out_logits;
         cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
         cmd.top16_vals_vaddr = out_sel_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
+        cmd.arg[7]           = shrink_bit;
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
@@ -23565,6 +23572,7 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
         cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
         cmd.top16_vals_vaddr = eng->io_scratch_dsp + eng->io_lo.top16_vals_off;
         cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
+        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
@@ -23636,6 +23644,7 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
         cmd.logits_out_vaddr = out_tail_tokens ? 0ULL : (uint64_t)(uintptr_t)full_logits;
         cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
         cmd.top16_vals_vaddr = out_tail_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
+        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
@@ -24213,7 +24222,7 @@ int q4_spec_build_cmd_commit_and_draft_tree(uint64_t io_ctrl_dsp_va,
     out_cmd->arg[1]          = mask_embd_valid
                              ? (io_ctrl_dsp_va + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-    out_cmd->arg[7]          = 1ULL; /* BF16 indicator for anchor_embd_bf16 & mask_embd_bf16 */
+    out_cmd->arg[7]          = Q4_DF2_ARG7_EMBD_BF16 | q4_df2_shrink_b_arg7_for_ndraft(draft_steps);
     return 0;
 }
 
@@ -24704,7 +24713,7 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         cmd.arg[1]           = eng->io_ctrl_mask_valid
                              ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16; /* BF16 anchor & mask */
+        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
             ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
             cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
@@ -24858,7 +24867,8 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
         cmd.arg[1]           = eng->io_ctrl_mask_valid
                              ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_ASTRA_TREE_K8;
+        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_ASTRA_TREE_K8
+                             | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
             ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
             cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
@@ -24917,7 +24927,7 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
         }
         cmd.aux_vaddr        = (uint64_t)(uintptr_t)eng->io_ctrl_host;
         cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
-        cmd.arg[7]           = Q4_DF2_ARG7_ASTRA_TREE_K8;
+        cmd.arg[7]           = Q4_DF2_ARG7_ASTRA_TREE_K8 | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
