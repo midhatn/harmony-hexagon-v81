@@ -212,6 +212,7 @@ typedef struct {
 
 static dn_defer_entry_t g_dn_defer[4];
 static uint32_t         g_dn_defer_lock = 0u;
+static uint32_t         g_dn_defer_active_cnt = 0u;
 
 static inline void dn_defer_lock(void) {
     while (__atomic_exchange_n(&g_dn_defer_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
@@ -223,6 +224,14 @@ static inline void dn_defer_lock(void) {
 
 static inline void dn_defer_unlock(void) {
     __atomic_store_n(&g_dn_defer_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static inline void dn_defer_refresh_cnt_locked(void) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (g_dn_defer[i].active) n++;
+    }
+    __atomic_store_n(&g_dn_defer_active_cnt, n, __ATOMIC_RELEASE);
 }
 
 static inline int dn_defer_has_pending_ctx(const q4_engine_ctx_t *ctx) {
@@ -255,7 +264,9 @@ static dn_defer_entry_t *dn_defer_claim_locked(q4_engine_ctx_t *ctx) {
 }
 
 static void dn_defer_note_shadow_written(q4_engine_ctx_t *ctx, uint32_t gbit) {
-    if (!ctx || !ctx->state || gbit == 0u) return;
+    /* Deferred S-state commit is strictly opt-in for gdn_state_dtype==1u (-30 MiB compact mode);
+     * default dtype==0u stays on the zero-overhead pre-PR #257 fast path with 0 spinlock traffic. */
+    if (!ctx || !ctx->state || ctx->state->gdn_state_dtype != 1u || gbit == 0u) return;
     dn_defer_lock();
     dn_defer_entry_t *e = dn_defer_claim_locked(ctx);
     if (!e) {
@@ -273,6 +284,7 @@ static void dn_defer_note_shadow_written(q4_engine_ctx_t *ctx, uint32_t gbit) {
         e->pending_mask = 0u;
     }
     e->shadow_dirty_mask |= (gbit & Q4_GDN_LAYER_MASK_ALL);
+    dn_defer_refresh_cnt_locked();
     dn_defer_unlock();
 }
 
@@ -363,7 +375,7 @@ static int dn_defer_flush_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask) {
 }
 
 static void dn_defer_flush_for_state(const q4_state_desc_t *st) {
-    if (!st) return;
+    if (!st || __atomic_load_n(&g_dn_defer_active_cnt, __ATOMIC_ACQUIRE) == 0u) return;
     q4_engine_ctx_t *ctx_found = NULL;
     dn_defer_lock();
     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -387,7 +399,7 @@ static void dn_defer_flush_for_state(const q4_state_desc_t *st) {
 }
 
 static void dn_defer_drop_for_state(const q4_state_desc_t *st) {
-    if (!st) return;
+    if (!st || __atomic_load_n(&g_dn_defer_active_cnt, __ATOMIC_ACQUIRE) == 0u) return;
     dn_defer_lock();
     for (uint32_t i = 0u; i < 4u; ++i) {
         dn_defer_entry_t *e = &g_dn_defer[i];
@@ -396,6 +408,7 @@ static void dn_defer_drop_for_state(const q4_state_desc_t *st) {
             memset(e, 0, sizeof(*e));
         }
     }
+    dn_defer_refresh_cnt_locked();
     dn_defer_unlock();
 }
 
@@ -406,6 +419,10 @@ int q4_deltanet_flush_deferred(q4_engine_ctx_t *ctx) {
 
 void q4_deltanet_drop_deferred(q4_engine_ctx_t *ctx) {
     if (!ctx) return;
+    if (__atomic_load_n(&g_dn_defer_active_cnt, __ATOMIC_ACQUIRE) == 0u) {
+        ctx->gdn_s_f16_banned &= ~Q4_GDN_DEFER_COMMIT_BIT;
+        return;
+    }
     dn_defer_lock();
     for (uint32_t i = 0u; i < 4u; ++i) {
         dn_defer_entry_t *e = &g_dn_defer[i];
@@ -414,6 +431,7 @@ void q4_deltanet_drop_deferred(q4_engine_ctx_t *ctx) {
         }
     }
     ctx->gdn_s_f16_banned &= ~Q4_GDN_DEFER_COMMIT_BIT;
+    dn_defer_refresh_cnt_locked();
     dn_defer_unlock();
 }
 
@@ -637,7 +655,7 @@ static void dn_f16_to_f32_head(const uint16_t *src, float *dst) {
     for (size_t i = 0u; i < head_elems; ++i) dst[i] = q4_f16_to_f32_bits(src[i]);
 }
 
-static void dn_bf16_to_f32_head(const uint16_t *src, float *dst) {
+static __attribute__((noinline)) void dn_bf16_to_f32_head(const uint16_t *src, float *dst) {
     const uint32_t head_elems = 128u * 128u;
 #ifdef __hexagon__
     for (uint32_t i = 0u; i < head_elems; i += 256u) {
@@ -648,7 +666,7 @@ static void dn_bf16_to_f32_head(const uint16_t *src, float *dst) {
 #endif
 }
 
-static void dn_f32_to_bf16_head(const float *src, uint16_t *dst) {
+static __attribute__((noinline)) void dn_f32_to_bf16_head(const float *src, uint16_t *dst) {
     const uint32_t head_elems = 128u * 128u;
 #ifdef __hexagon__
     for (uint32_t i = 0u; i < head_elems; i += 512u) {
@@ -2251,7 +2269,128 @@ static inline uint32_t dn_wave_pipe_vtcm_need(int use_tw, int is_tree_only,
     return in_f16 ? (3u * in_wb + f32_wb) : (3u * f32_wb);
 }
 
-static void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
+/* Pre-PR #257 (1a9cc29) exact zero-overhead pure-FP32 wave pipe worker for default dtype==0u:
+ * zero FP16/BF16 branches, zero overflow atomics, zero deferred-commit or desc-wave checks! */
+static __attribute__((noinline)) void dn_rec_wave_pipe_worker_f32(void *arg, uint32_t wid, uint32_t nw) {
+    dn_wave_pipe_t *p = (dn_wave_pipe_t *)arg;
+    const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
+    const uint32_t wb      = Q4_DN_WAVE_HEADS * 128u * 128u * 4u;
+    const uint32_t hb      = 128u * 128u * 4u;
+
+    const int is_tree   = (p->tree != NULL);
+    const int is_tw     = (p->use_treewy != 0 && p->tw_topo != NULL);
+    const int use_2slot = (is_tw || is_tree) ? 1 : 0;
+    const int do_write  = (!p->nomut && !is_tree && !is_tw) ? 1 : 0;
+
+    for (uint32_t w = 0u; w < Q4_DN_N_WAVES; w++) {
+        const uint32_t seq      = w + 1u;
+        const uint32_t cur_slot = use_2slot ? (w & 1u) : (w % 3u);
+        const uint32_t nxt_slot = use_2slot ? ((w + 1u) & 1u) : ((w + 1u) % 3u);
+        if (wid == 0u) {
+            uint64_t dw0 = q4_read_pcycles();
+            (void)q4_dma_wait_all(p->dma);
+            p->dma_wait_cyc += q4_read_pcycles() - dw0;
+
+            const int do_wr = (w > 0u && do_write);
+            const int do_rd = (w + 1u < Q4_DN_N_WAVES);
+            const uint32_t prev_slot = use_2slot ? ((w - 1u) & 1u) : ((w - 1u) % 3u);
+            const uint32_t wr_b = do_wr ? (dn_wave_heads(w - 1u) * hb) : 0u;
+            const uint32_t rd_b = do_rd ? (dn_wave_heads(w + 1u) * hb) : 0u;
+            if (do_wr && do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->layer_s_ptr + (size_t)(w - 1u) * wb,
+                                           p->vslot_wr[prev_slot], wr_b, 1);
+                (void)q4_dma_link_1d(p->dma, 0u, 1u,
+                                     p->vslot_rd[nxt_slot],
+                                     p->layer_s_ptr + (size_t)(w + 1u) * wb,
+                                     rd_b, 1);
+            } else if (do_wr) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->layer_s_ptr + (size_t)(w - 1u) * wb,
+                                           p->vslot_wr[prev_slot], wr_b, 1);
+            } else if (do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 1u,
+                                           p->vslot_rd[nxt_slot],
+                                           p->layer_s_ptr + (size_t)(w + 1u) * wb,
+                                           rd_b, 1);
+            }
+            if (n_other > 0u) {
+                __atomic_store_n(&p->go_seq, seq, __ATOMIC_RELEASE);
+            }
+        } else {
+            while (__atomic_load_n(&p->go_seq, __ATOMIC_ACQUIRE) < seq) {
+                __asm__ volatile("pause(#4)" ::: "memory");
+            }
+        }
+
+        const uint32_t h_base = w * Q4_DN_WAVE_HEADS;
+        const uint32_t h_cnt  = dn_wave_heads(w);
+        for (uint32_t hi = wid; hi < h_cnt; hi += nw) {
+            const uint32_t vh = h_base + hi;
+            const uint32_t qh = p->grouped ? (vh >> 1) : (vh & 15u);
+            float *S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
+            if (is_tw) {
+                if (__atomic_load_n(&p->tw_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+                q4_treewy_scratch_t *tw_sc = (p->tw_scratch_pool && wid < p->tw_scratch_slots)
+                                           ? (q4_treewy_scratch_t *)(void *)(p->tw_scratch_pool
+                                                 + (size_t)wid * p->tw_scratch_stride)
+                                           : NULL;
+                int tw_rc = dn_head_verify_treewy_checked_f32(
+                    S, NULL, p->tw_topo,
+                    p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                    p->g_exp, 32u, vh, p->beta, 32u, vh,
+                    p->o_out, 4096u, vh * 128u,
+                    tw_sc, tw_sc ? p->tw_scratch_stride : 0u, 0, NULL);
+                if (tw_rc != Q4_OK) {
+                    __atomic_store_n(&p->tw_err, tw_rc, __ATOMIC_RELEASE);
+                    break;
+                }
+            } else if (is_tree) {
+                float *fs0 = (float *)p->fork_slot[0] + (size_t)hi * (128u * 128u);
+                float *fs1 = (float *)p->fork_slot[1] + (size_t)hi * (128u * 128u);
+                dn_head_step_tree_f32(S, fs0, fs1, p->tree,
+                                      p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                      p->g_exp, 32u, vh, p->beta, 32u, vh,
+                                      p->o_out, 4096u, vh * 128u, 0);
+            } else {
+                dn_head_step_seq_f32(S, p->batch_k,
+                                     p->h_norm, 8192u, qh * 128u, 2048u + qh * 128u, 4096u + vh * 128u,
+                                     p->g_exp, 32u, vh, p->beta, 32u, vh,
+                                     p->o_out, 4096u, vh * 128u, 0);
+            }
+        }
+
+        if (n_other > 0u) {
+            if (wid == 0u) {
+                const uint32_t need = seq * n_other;
+                while (__atomic_load_n(&p->done_cnt, __ATOMIC_ACQUIRE) < need) {
+                    __asm__ volatile("pause(#4)" ::: "memory");
+                }
+            } else {
+                (void)__atomic_fetch_add(&p->done_cnt, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
+    if (wid == 0u && do_write) {
+        uint64_t dw0 = q4_read_pcycles();
+        (void)q4_dma_wait_all(p->dma);
+        const uint32_t last_w    = Q4_DN_N_WAVES - 1u;
+        const uint32_t last_slot = last_w % 3u;
+        int wrc = q4_dma_copy_async_1d(p->dma, 0u,
+                                       p->layer_s_ptr + (size_t)last_w * wb,
+                                       p->vslot_wr[last_slot],
+                                       dn_wave_heads(last_w) * hb, 1);
+        if (wrc == Q4_OK && p->defer_wb3) {
+            p->wb3_inflight = 1;
+        } else {
+            (void)q4_dma_wait_all(p->dma);
+        }
+        p->dma_wait_cyc += q4_read_pcycles() - dw0;
+    }
+}
+
+static __attribute__((noinline)) void dn_rec_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     dn_wave_pipe_t *p = (dn_wave_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     const uint32_t in_wb   = p->in_wave_bytes;
@@ -6147,9 +6286,9 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                (step_flags & Q4_STEP_FLAG_USE_HMX) && batch_k >= 16u) ? 1 : 0;
     const uint32_t gbit_early = (gslot < 32u) ? (1u << gslot) : 0u;
     dn_defer_snap_t defer_snap;
-    memset(&defer_snap, 0, sizeof(defer_snap));
     int has_defer_early = 0;
-    if (!loop_ro && dn_defer_has_pending_ctx(ctx)) {
+    if (__builtin_expect(!loop_ro && dn_defer_has_pending_ctx(ctx), 0)) {
+        memset(&defer_snap, 0, sizeof(defer_snap));
 #ifdef __hexagon__
         const int can_fuse_defer = (!use_ref && !want_wy_early && !ctx->dbg.on_tensor && !ctx->dbg.buf &&
                                     ctx->state->gdn_state_dtype <= 1u &&
@@ -6724,7 +6863,11 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 wp.defer_n_keep   = defer_snap.n_keep;
                 wp.defer_max_k    = defer_snap.max_k;
             }
-            q4_pool_dispatch(ctx->sess, dn_rec_wave_pipe_worker, &wp);
+            if (!wp.in_f16 && !wp.out_f16 && !wp.has_defer) {
+                q4_pool_dispatch(ctx->sess, dn_rec_wave_pipe_worker_f32, &wp);
+            } else {
+                q4_pool_dispatch(ctx->sess, dn_rec_wave_pipe_worker, &wp);
+            }
             if (prof) prof->dma_wait_pcycles += wp.dma_wait_cyc;
             if (wp.wb3_inflight) {
                 wb3_inflight = 1;
@@ -7286,7 +7429,89 @@ static inline void dn_commit_wave_span(const dn_commit_pipe_t *p, uint32_t wi, i
     *bytes_out = p->commit_heads * hb;
 }
 
-static void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
+/* Pre-PR #257 (1a9cc29) exact zero-overhead pure-FP32 contiguous flat-wave commit worker
+ * for default dtype==0u: single pool dispatch across all 30 layers, 0 FP16/BF16/overflow checks! */
+static __attribute__((noinline)) void dn_commit_wave_pipe_worker_f32(void *arg, uint32_t wid, uint32_t nw) {
+    dn_commit_pipe_t *p = (dn_commit_pipe_t *)arg;
+    const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
+    const uint32_t nw_tot  = p->n_waves;
+    const uint32_t ch      = p->commit_heads;
+    const uint32_t wb      = ch * 128u * 128u * 4u;
+
+    for (uint32_t wi = 0u; wi < nw_tot; wi++) {
+        const uint32_t seq      = wi + 1u;
+        const uint32_t cur_slot = wi % 3u;
+        const uint32_t nxt_slot = (wi + 1u) % 3u;
+        if (wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+            const int do_wr = (wi > 0u);
+            const int do_rd = (wi + 1u < nw_tot);
+            const uint32_t prev_slot = (wi - 1u) % 3u;
+            if (do_wr && do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->gdn_s_base + (size_t)(wi - 1u) * wb,
+                                           p->vslot_wr[prev_slot], wb, 1);
+                (void)q4_dma_link_1d(p->dma, 0u, 1u,
+                                     p->vslot_rd[nxt_slot],
+                                     p->gdn_s_base + (size_t)(wi + 1u) * wb, wb, 1);
+            } else if (do_wr) {
+                (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                           p->gdn_s_base + (size_t)(wi - 1u) * wb,
+                                           p->vslot_wr[prev_slot], wb, 1);
+            } else if (do_rd) {
+                (void)q4_dma_copy_async_1d(p->dma, 1u,
+                                           p->vslot_rd[nxt_slot],
+                                           p->gdn_s_base + (size_t)(wi + 1u) * wb, wb, 1);
+            }
+            if (n_other > 0u) {
+                __atomic_store_n(&p->go_seq, seq, __ATOMIC_RELEASE);
+            }
+        } else {
+            while (__atomic_load_n(&p->go_seq, __ATOMIC_ACQUIRE) < seq) {
+                __asm__ volatile("pause(#4)" ::: "memory");
+            }
+        }
+
+        const uint32_t gh_base = wi * ch;
+        for (uint32_t hi = wid; hi < ch; hi += nw) {
+            const uint32_t gh      = gh_base + hi;
+            const uint32_t gslot   = gh >> 5;
+            const uint32_t vh      = gh & 31u;
+            const uint32_t qh      = p->grouped ? (vh >> 1) : (vh & 15u);
+            const size_t   kv_base = (size_t)gslot * p->max_k * 6144u;
+            const size_t   gb_base = (size_t)gslot * p->max_k * 64u;
+            float *S = (float *)p->vslot_rd[cur_slot] + (size_t)hi * (128u * 128u);
+            dn_head_step_path_f32(S, p->n_keep, p->win_path,
+                                  p->kv_norm + kv_base, 6144u,
+                                  qh * 128u, 2048u + vh * 128u,
+                                  p->gb + gb_base, 64u, vh,
+                                  p->gb + gb_base, 64u, 32u + vh, 0);
+        }
+
+        if (n_other > 0u) {
+            if (wid == 0u) {
+                const uint32_t need = seq * n_other;
+                while (__atomic_load_n(&p->done_cnt, __ATOMIC_ACQUIRE) < need) {
+                    __asm__ volatile("pause(#4)" ::: "memory");
+                }
+            } else {
+                (void)__atomic_fetch_add(&p->done_cnt, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
+    if (wid == 0u) {
+        (void)q4_dma_wait_all(p->dma);
+        const uint32_t last_w    = nw_tot - 1u;
+        const uint32_t last_slot = last_w % 3u;
+        (void)q4_dma_copy_async_1d(p->dma, 0u,
+                                   p->gdn_s_base + (size_t)last_w * wb,
+                                   p->vslot_wr[last_slot], wb, 1);
+        (void)q4_dma_wait_all(p->dma);
+    }
+}
+
+static __attribute__((noinline)) void dn_commit_wave_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     dn_commit_pipe_t *p = (dn_commit_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     const uint32_t nw_tot  = p->n_waves;
@@ -7565,7 +7790,11 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
             uint32_t w0_b    = 0u;
             dn_commit_wave_span(&cp, 0u, 0, &w0_addr, &w0_b);
             if (q4_dma_copy_async_1d(dma, 0u, cp.vslot_rd[0], w0_addr, w0_b, 1) == Q4_OK) {
-                q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker, &cp);
+                if (cp.waves_per_layer == 0u) {
+                    q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker_f32, &cp);
+                } else {
+                    q4_pool_dispatch(ctx->sess, dn_commit_wave_pipe_worker, &cp);
+                }
                 ctx->gdn_s_dma_written |= layer_mask;
                 if (ctx->state->gdn_state_dtype == 0u) {
                     /* Overflowed dtype==0 layers were already written as exact un-clamped FP32 in-worker! */
@@ -7656,9 +7885,12 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
     }
 
 #ifdef __hexagon__
-    /* Harmony v4.1 Track 5B-GDN: Defer S-state write-back into next cycle's VTCM load!
-     * Eliminates 120 commit uDMA waves/cyc & cuts 30-layer DDR from 180 -> 60 MiB/cyc (3x)! */
-    const int can_defer_s = (ctx->state->gdn_state_dtype <= 1u &&
+    /* Harmony v4.1 Track 5B-GDN: Defer S-state write-back into next cycle's VTCM load STRICTLY
+     * for opt-in gdn_state_dtype==1u (-30 MiB compact FP16/BF16 mode -> 60 MiB/cyc 3x DDR cut!).
+     * Default gdn_state_dtype==0u stays on the exact pre-PR #257 (1a9cc29) eager fast path so
+     * conv1d shadow fusion stays active, TreeWY verify stays read-only 2-slot, and commit runs
+     * in one flat contiguous 120-wave dispatch with zero per-layer defer/spinlock overhead! */
+    const int can_defer_s = (ctx->state->gdn_state_dtype == 1u &&
                              !ctx->shadow_was_ref &&
                              !ctx->dma_busy_moe &&
                              ctx->state->gdn_s_vaddr != 0ULL &&
@@ -7710,6 +7942,7 @@ int q4_deltanet_commit_ex(q4_engine_ctx_t *ctx, uint32_t n_keep, const uint8_t *
             }
             e->active = 1u;
             ctx->gdn_s_f16_banned |= Q4_GDN_DEFER_COMMIT_BIT;
+            dn_defer_refresh_cnt_locked();
             dn_defer_unlock();
             return Q4_OK;
         }

@@ -459,6 +459,105 @@ int main(void) {
     SIM_CHECK(mpst.ace_experts_skipped == sk0 && mpst.ace_guard_overrides > 0ULL,
               "high-entropy guard recorded override & 0 skips");
 
+    /* 5b. Sacred Arabic/Quran Zero-Logit-Shift Guard on BOTH CECAR (FIXED & PD-LRU) AND ACE:
+     *     Even with pre-warmed pdlru_pi[0] > 0, cecar_beta > 0, AND ACE enabled, setting
+     *     Q4_MOE_POLICY_FLAG_ACE_AR_HARD + Q4_ACE_TOK_FLAG_ARABIC_PROTECT MUST produce
+     *     cecar_rerouted==0, ace_skips==0, and 0-ULP bit-exact baseline output on BOTH
+     *     REF_C and native Hexagon HVX router paths! */
+    {
+        float *y_hvx_base_cecar = (float *)calloc(2048u, sizeof(float));
+        float *y_hvx_base_ace   = (float *)calloc(2048u, sizeof(float));
+        SIM_CHECK(y_hvx_base_cecar && y_hvx_base_ace, "alloc HVX baseline buffers");
+
+        /* Restore clean x_cecar logits (step 4 bumped e=4..7 slightly) */
+        w_router[4u * 2048u] = 3.10f;
+        w_router[5u * 2048u] = 3.05f;
+        w_router[6u * 2048u] = 3.02f;
+        w_router[7u * 2048u] = 3.00f;
+
+        q4_engine_disable_moe_policy(&ctx);
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_base, NULL) == Q4_OK,
+                  "ar-guard REF_C cecar baseline ok");
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, 0u, y_hvx_base_cecar, NULL) == Q4_OK,
+                  "ar-guard HVX cecar baseline ok");
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_ace, 1u, 0u, y_hvx_base_ace, NULL) == Q4_OK,
+                  "ar-guard HVX ace baseline ok");
+
+        /* First warm PD-LRU pi[0] > 0 on a non-Arabic turn so pi > 0 is actively non-zero! */
+        sim_fill_policy_defaults(&desc);
+        desc.cecar_mode     = Q4_MOE_POLICY_CECAR_PD_LRU;
+        desc.cecar_beta     = 0.20f;
+        desc.cecar_kappa    = 0.50f;
+        desc.flags          = Q4_MOE_POLICY_FLAG_ACE_ENABLE |
+                              Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR |
+                              Q4_MOE_POLICY_FLAG_ACE_AR_HARD |
+                              Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC;
+        desc.ace_q4ac_bytes = Q4_ACE_FILE_BYTES;
+        desc.ace_token_flags = 0u;
+        q4_engine_reset_moe_policy(&ctx);
+        SIM_CHECK(q4_engine_set_moe_policy(&ctx, &desc, q4ac, Q4_ACE_FILE_BYTES) == Q4_OK,
+                  "set PD-LRU + ACE + AR_HARD ok");
+        for (int i = 0; i < 10; ++i) {
+            (void)q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cur, NULL);
+        }
+        q4_engine_get_moe_policy_stats(&ctx, &mpst);
+        SIM_CHECK(mpst.cecar_rerouted_slots > 0ULL && mpst.pdlru_pi_max > 0.0f,
+                  "non-Arabic PD-LRU warms pi[0] > 0 and reroutes normally");
+
+        /* Now activate Q4_ACE_TOK_FLAG_ARABIC_PROTECT with ace_ar_hard=1 */
+        desc.ace_token_flags = Q4_ACE_TOK_FLAG_ARABIC_PROTECT;
+        SIM_CHECK(q4_engine_set_moe_policy(&ctx, &desc, q4ac, Q4_ACE_FILE_BYTES) == Q4_OK,
+                  "latch ARABIC_PROTECT on live PD-LRU + ACE policy");
+        q4_engine_get_moe_policy_stats(&ctx, &mpst);
+        const uint64_t rr0 = mpst.cecar_rerouted_slots;
+        const uint64_t ch0 = mpst.cecar_hits;
+        const uint64_t as0 = mpst.ace_experts_skipped;
+
+        /* PD-LRU + ACE on x_cecar (REF_C + HVX) -> 0 reroutes, 0 skips, 0-ULP bit-exact! */
+        cb.cold_loads = 0ULL;
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cur, NULL) == Q4_OK &&
+                  memcmp(y_cur, y_base, 2048u * sizeof(float)) == 0 && cb.cold_loads == 5ULL,
+                  "ARABIC_PROTECT + AR_HARD forces 0-ULP exact PD-LRU routing on REF_C (5 cold loads)");
+        cb.cold_loads = 0ULL;
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, 0u, y_cur, NULL) == Q4_OK &&
+                  memcmp(y_cur, y_hvx_base_cecar, 2048u * sizeof(float)) == 0 && cb.cold_loads == 5ULL,
+                  "ARABIC_PROTECT + AR_HARD forces 0-ULP exact PD-LRU routing on Hexagon HVX");
+        /* PD-LRU + ACE on x_ace (REF_C + HVX) -> 0 reroutes, 0 skips, 0-ULP bit-exact! */
+        cb.cold_loads = 0ULL;
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_ace, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cur, NULL) == Q4_OK &&
+                  memcmp(y_cur, y_ace_b, 2048u * sizeof(float)) == 0 && cb.cold_loads == 4ULL,
+                  "ARABIC_PROTECT + AR_HARD blocks ACE skip & CECAR nudge on x_ace REF_C");
+        cb.cold_loads = 0ULL;
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_ace, 1u, 0u, y_cur, NULL) == Q4_OK &&
+                  memcmp(y_cur, y_hvx_base_ace, 2048u * sizeof(float)) == 0 && cb.cold_loads == 4ULL,
+                  "ARABIC_PROTECT + AR_HARD blocks ACE skip & CECAR nudge on x_ace Hexagon HVX");
+
+        /* Also verify CECAR_FIXED mode under ARABIC_PROTECT + AR_HARD -> 0 reroutes, 0-ULP exact! */
+        desc.cecar_mode = Q4_MOE_POLICY_CECAR_FIXED;
+        desc.cecar_beta = 0.50f;
+        SIM_CHECK(q4_engine_set_moe_policy(&ctx, &desc, q4ac, Q4_ACE_FILE_BYTES) == Q4_OK,
+                  "switch to CECAR_FIXED under ARABIC_PROTECT + AR_HARD");
+        SIM_CHECK(q4_moe_layer_forward(&ctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cur, NULL) == Q4_OK &&
+                  memcmp(y_cur, y_base, 2048u * sizeof(float)) == 0,
+                  "ARABIC_PROTECT + AR_HARD forces 0-ULP exact CECAR_FIXED routing");
+
+        q4_engine_get_moe_policy_stats(&ctx, &mpst);
+        SIM_CHECK(mpst.cecar_rerouted_slots == rr0 &&
+                  mpst.cecar_hits == ch0 &&
+                  mpst.ace_experts_skipped == as0 &&
+                  mpst.cecar_mode == Q4_MOE_POLICY_CECAR_FIXED,
+                  "Sacred Arabic guard enforces cecar_reroutes==0 & ace_skips==0 while policy stays armed");
+
+        /* Restore ACE-only desc for Section 6 negative tests */
+        sim_fill_policy_defaults(&desc);
+        desc.flags          = Q4_MOE_POLICY_FLAG_ACE_ENABLE |
+                              Q4_MOE_POLICY_FLAG_ACE_EQ4_VAR |
+                              Q4_MOE_POLICY_FLAG_ACE_HAS_Q4AC;
+        desc.ace_q4ac_bytes = Q4_ACE_FILE_BYTES;
+        free(y_hvx_base_cecar);
+        free(y_hvx_base_ace);
+    }
+
     /* 6. Fail-closed Q4AC corrupt CRC32 + bad bounds */
     q4ac[Q4_ACE_HEADER_BYTES + 11u] ^= 0x55u;
     SIM_CHECK(q4_engine_set_moe_policy(&ctx, &desc, q4ac, Q4_ACE_FILE_BYTES) == Q4_ERR_BAD_MAGIC,

@@ -7942,6 +7942,7 @@ struct q4_engine {
     _Atomic bool        ace_skip_enabled;
     _Atomic uint32_t    ace_token_flags;
     _Atomic bool        ace_ar_auto_latched;
+    _Atomic uint8_t     ace_ar_prev_lead;
     q4_cecar_cfg_t      cecar_cfg;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
@@ -19305,6 +19306,7 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
     eng->hist_len        = 0u;
     eng->verify_pending_k = 0u;
     eng->last_ngram[0] = eng->last_ngram[1] = eng->last_ngram[2] = -1;
+    atomic_store_explicit(&eng->ace_ar_prev_lead, 0u, memory_order_relaxed);
     if (atomic_exchange_explicit(&eng->ace_ar_auto_latched, false, memory_order_acq_rel)) {
         const uint32_t cur_tf = atomic_load_explicit(&eng->ace_token_flags, memory_order_acquire);
         q4_engine_set_ace_token_flags(eng, cur_tf & ~Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
@@ -26345,12 +26347,24 @@ static bool eng_ace_arabic_hard_disable_default(void) {
     return true; /* Default ON: Sacred Arabic/Quran turns never skip experts */
 }
 
+static bool eng_moe_policy_needs_token_flags(const q4_engine_t *eng) {
+    if (!eng || eng_moe_is_full_resident(eng)) return false;
+    if (atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) return true;
+    if (eng->cecar_cfg.mode != Q4_CECAR_OFF) return true;
+    if (eng->ecache) {
+        q4_cecar_cfg_t ec_cfg;
+        q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
+        if (ec_cfg.mode != Q4_CECAR_OFF) return true;
+    }
+    return false;
+}
+
 static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint32_t n_tok) {
     if (!eng || !tokens || n_tok == 0u || !eng->tok) return;
-    if (!atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) return;
+    if (!eng_moe_policy_needs_token_flags(eng)) return;
     const uint32_t cur = atomic_load_explicit(&eng->ace_token_flags, memory_order_acquire);
     if ((cur & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) return;
-    uint8_t prev_lead = 0u;
+    uint8_t prev_lead = atomic_load_explicit(&eng->ace_ar_prev_lead, memory_order_relaxed);
     for (uint32_t i = 0u; i < n_tok; ++i) {
         const int32_t tid = tokens[i];
         if (tid < 0) {
@@ -26365,6 +26379,7 @@ static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint
         }
         bool is_ar = false, has_tash = false;
         if (q4_8gb_utf8_classify_arabic(piece, plen, &is_ar, &has_tash, NULL)) {
+            atomic_store_explicit(&eng->ace_ar_prev_lead, 0u, memory_order_relaxed);
             atomic_store_explicit(&eng->ace_ar_auto_latched, true, memory_order_release);
             q4_engine_set_ace_token_flags(eng, cur | Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
             return;
@@ -26372,6 +26387,7 @@ static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint
         if (prev_lead != 0u && plen == 1u && (piece[0] & 0xC0u) == 0x80u) {
             const uint8_t pair[2] = { prev_lead, piece[0] };
             if (q4_8gb_utf8_classify_arabic(pair, 2u, &is_ar, &has_tash, NULL)) {
+                atomic_store_explicit(&eng->ace_ar_prev_lead, 0u, memory_order_relaxed);
                 atomic_store_explicit(&eng->ace_ar_auto_latched, true, memory_order_release);
                 q4_engine_set_ace_token_flags(eng, cur | Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
                 return;
@@ -26379,17 +26395,18 @@ static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint
         }
         prev_lead = (plen == 1u && (piece[0] & 0xFCu) == 0xD8u) ? piece[0] : 0u;
     }
+    atomic_store_explicit(&eng->ace_ar_prev_lead, prev_lead, memory_order_relaxed);
 }
 
 void q4_engine_set_ace_token_flags(q4_engine_t *eng, uint32_t token_flags) {
     if (!eng) return;
     if ((token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) == 0u) {
         atomic_store_explicit(&eng->ace_ar_auto_latched, false, memory_order_release);
+        atomic_store_explicit(&eng->ace_ar_prev_lead, 0u, memory_order_relaxed);
     }
     const uint32_t prev = atomic_exchange_explicit(&eng->ace_token_flags, token_flags,
                                                    memory_order_acq_rel);
-    if (prev != token_flags &&
-        atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) {
+    if (prev != token_flags && eng_moe_policy_needs_token_flags(eng)) {
         (void)q4_engine_sync_moe_policy_dsp(eng);
     }
 }
