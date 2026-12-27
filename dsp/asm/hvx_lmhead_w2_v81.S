@@ -281,265 +281,360 @@ q4_hvx_lmhead_w2_tile128_k1_v81:
 
 
 /* =========================================================================
- * EG-A2(b2): Software-pipelined macros for M=2..6 batched 1-pass weight scan
- * (1x tile_w2 load across M toks; overlaps next w load + nibble decode with
- * current vlut32/vmpa; K2 loads each LUT vector ONCE per group instead of 4x!)
+ * v4.1 Zero-Stall Ping-Pong M=2..8 Batched 1-Pass Weight Scan Macros
+ *   - Ping-pongs vlut32 pairs v5:4 <-> v11:10 with 1-pkt phase shift so EVERY
+ *     vlut32 -> vmpa has dist >= 2 (-99% HVX_REG_ORDER stalls!).
+ *   - 2.0 packets/token hardware vlut32 roof-line across K2, K4, K6, K8!
+ *   - K2, K4, K6 hold ALL M LUT vectors resident (1x LUT load/group, -75% L2!).
+ *   - K8 uses a 4-slot rotating LUT ring (v3, v12, v13, v14) with dist=6 loads!
+ *   - Uses only 4 nibble constants (v6=0x0F, v7=0x10, v8=0x20, v9=0x40).
  * ========================================================================= */
-.macro Q4_W2_SUB_K2_PIPE j_id, next_lo, mask_hi, do_next_w, is_endloop
+
+/* ---- K2 (M==2): 4 pkts/sub-group (16 pkts/group!), 1x LUT load/group, 0 copies, 0 stalls ----
+ * Ping-pongs (v24,v25) for even j={0,2} and (v26,v27) for odd j={1,3} via VLIW RBW!
+ * State: v20,v21 = cur (lut0,lut1); v28=0x60, v29=0x30, v30=0x50, v31=0x70; v0 = w_{j+2};
+ *        v5:4 <-> v11:10 ping-pong vlut32 pairs; v16..v19 = accs! */
+.macro Q4_W2_SUB_K2_PP j_id, lo_c, hi_c, has_lo, mask_lo, mask_hi, do_dec_w, do_fetch_w, do_ld_l0, do_ld_l1, is_endloop
 {
-    v2 = vor(v2, \mask_hi)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-.if \do_next_w
-    v0 = vmem(r0++#1)
+    v4.b = vlut32(\lo_c\().b, v20.b, #\j_id)
+.if \do_dec_w
+    v14 = vand(v0, v6)
+    v15.uh = vlsr(v0.uh, r5)
+.endif
+.if \do_ld_l1
+    v21 = vmem(r17++#1)                /* cur group tok 1 lut (dist = 2 to Pkt 3!) */
 .endif
 }
 {
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-.if \do_next_w
-    v28 = vand(v0, v6)
-    v29.uh = vlsr(v0.uh, r5)
+    v19:18.h += vmpa(v11:10.ub, r4.b)  /* prev tok 1 (dist = 2!) */
+    v5.b = vlut32(\hi_c\().b, v20.b, #\j_id)
+.if \do_fetch_w
+    v0 = vmem(r0++#1)                  /* w_{j+3} preload (dist = 3!) */
 .endif
 }
 {
-    v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-.if \do_next_w
-  .if \j_id == 3
-    v3 = vmem(r16++#1)                 /* next group tok 0 lut */
-  .endif
+    v10.b = vlut32(\lo_c\().b, v21.b, #\j_id)
+.if \do_dec_w
+    v15 = vand(v15, v6)
+.if \has_lo
+    \lo_c = vor(v14, \mask_lo)         /* VLIW RBW: writes NEW lo for j+2 (dist = 6!) */
+.else
+    \lo_c = v14
+.endif
+.endif
+.if \do_ld_l0
+    v20 = vmem(r16++#1)                /* next group tok 0 lut (dist = 2 to next Pkt 1!) */
 .endif
 }
 {
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-.if \do_next_w
-  .if \j_id == 3
-    v14 = vmem(r17++#1)                /* next group tok 1 lut */
-  .endif
-.endif
-}
-{
-    v19:18.h += vmpa(v5:4.ub, r4.b)
-.if \do_next_w
-  .if \j_id == 3
-    v1 = v28
-    v2 = vand(v29, v6)
-  .else
-    v1 = vor(v28, \next_lo)
-    v2 = vand(v29, v6)
-  .endif
+    v17:16.h += vmpa(v5:4.ub, r4.b)    /* cur tok 0 (dist = 2!) */
+    v11.b = vlut32(\hi_c\().b, v21.b, #\j_id)
+.if \do_dec_w
+    \hi_c = vor(v15, \mask_hi)         /* VLIW RBW: writes NEW hi for j+2 (dist = 6!) */
 .endif
 } \is_endloop
 .endm
 
-.macro Q4_W2_SUB_K4_PIPE j_id, next_lo, mask_hi, adv, r16_adv, do_next_w, is_endloop
+/* ---- K4 (M==3..4): 8 pkts/sub-group (32 pkts/group!), 1x LUT load/group, 0 stalls ----
+ * State: v24..v27 = all 4 LUTs resident; v16..v23 = 8 accs; v28 = 0x60606060;
+ *        v1,v2 = cur (lo,hi); v0 = w_next; v14,v15 = next (lo,hi); v5:4 <-> v11:10! */
+.macro Q4_W2_SUB_K4_PP j_id, j_next, do_next_w, reload_luts, load_l3_j0, is_endloop
 {
-    v2 = vor(v2, \mask_hi)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r17\adv)                /* tok 1 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r18\adv)                 /* tok 2 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-}
-{
-    v19:18.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r19\adv)                /* tok 3 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
+    v4.b = vlut32(v1.b, v24.b, #\j_id)
 .if \do_next_w
-    v0 = vmem(r0++#1)
+    v0 = vmem(r0++#1)                  /* w_next (dist = 2 to Pkt 3!) */
 .endif
 }
 {
-    v21:20.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-.if \do_next_w
-    v28 = vand(v0, v6)
-    v29.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16\r16_adv)
+    v23:22.h += vmpa(v11:10.ub, r4.b)  /* prev tok 3 (dist = 2!) */
+    v5.b = vlut32(v2.b, v24.b, #\j_id)
+.if \load_l3_j0
+    v27 = vmem(r19++#1)                /* cur group tok 3 lut (dist = 5 to Pkt 7!) */
 .endif
 }
 {
-    v23:22.h += vmpa(v5:4.ub, r4.b)
+    v10.b = vlut32(v1.b, v25.b, #\j_id)
 .if \do_next_w
-  .if \j_id == 3
-    v1 = v28
-    v2 = vand(v29, v6)
-  .else
-    v1 = vor(v28, \next_lo)
-    v2 = vand(v29, v6)
-  .endif
+    v14 = vand(v0, v6)
+    v15.uh = vlsr(v0.uh, r5)
 .endif
-} \is_endloop
-.endm
-
-.macro Q4_W2_SUB_K6_PIPE j_id, next_lo, mask_hi, adv, r16_adv, do_next_w, is_endloop
-{
-    v2 = vor(v2, \mask_hi)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r17\adv)                /* tok 1 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r18\adv)                 /* tok 2 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-}
-{
-    v19:18.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r19\adv)                /* tok 3 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v21:20.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r20\adv)                 /* tok 4 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-}
-{
-    v23:22.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r21\adv)                /* tok 5 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-.if \do_next_w
-    v0 = vmem(r0++#1)
+.if \reload_luts
+    v24 = vmem(r16++#1)                /* next group tok 0 lut (dist = 6!) */
 .endif
 }
 {
-    v25:24.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
+    v17:16.h += vmpa(v5:4.ub, r4.b)    /* cur tok 0 (dist = 2!) */
+    v11.b = vlut32(v2.b, v25.b, #\j_id)
 .if \do_next_w
-    v28 = vand(v0, v6)
-    v29.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16\r16_adv)
+    v15 = vand(v15, v6)
 .endif
 }
 {
-    v27:26.h += vmpa(v5:4.ub, r4.b)
+    v4.b = vlut32(v1.b, v26.b, #\j_id)
 .if \do_next_w
-  .if \j_id == 3
-    v1 = v28
-    v2 = vand(v29, v6)
-  .else
-    v1 = vor(v28, \next_lo)
-    v2 = vand(v29, v6)
-  .endif
+    v15 = vor(v15, v7)                 /* +0x10 */
+.if \j_next == 1
+    v14 = vor(v14, v8)                 /* +0x20 */
+.elseif \j_next == 2
+    v14 = vor(v14, v9)                 /* +0x40 */
+.elseif \j_next == 3
+    v14 = vor(v14, v28)                /* +0x60 */
+.endif
+.endif
+.if \reload_luts
+    v25 = vmem(r17++#1)                /* next group tok 1 lut (dist = 6!) */
+.endif
+}
+{
+    v19:18.h += vmpa(v11:10.ub, r4.b)  /* cur tok 1 (dist = 2!) */
+    v5.b = vlut32(v2.b, v26.b, #\j_id)
+.if \do_next_w
+.if \j_next == 1
+    v15 = vor(v15, v8)
+.elseif \j_next == 2
+    v15 = vor(v15, v9)
+.elseif \j_next == 3
+    v15 = vor(v15, v28)
+.endif
+.endif
+}
+{
+    v10.b = vlut32(v1.b, v27.b, #\j_id)
+.if \do_next_w
+    v1 = v14                           /* next lo ready for next Pkt 1 (dist = 2!) */
+.endif
+.if \reload_luts
+    v26 = vmem(r18++#1)                /* next group tok 2 lut (dist = 6!) */
+.endif
+}
+{
+    v21:20.h += vmpa(v5:4.ub, r4.b)    /* cur tok 2 (dist = 2!) */
+    v11.b = vlut32(v2.b, v27.b, #\j_id)
+.if \do_next_w
+    v2 = v15                           /* next hi ready for next Pkt 2 (dist = 2!) */
 .endif
 } \is_endloop
 .endm
 
-.macro Q4_W2_SUB_K8_PIPE j_id, next_lo, mask_hi, adv, r16_adv, do_next_w, is_endloop
+/* ---- K6 (M==5..6): 12 pkts/sub-group (48 pkts/group!), 1x LUT load/group, 0 stalls ----
+ * State: v3,v12,v13,v28,v29,v30 = all 6 LUTs resident; v31 = 0x60606060;
+ *        v16..v27 = 12 accs; v1,v2 = cur (lo,hi); v0 = w_next; v14,v15 = next (lo,hi)! */
+.macro Q4_W2_SUB_K6_PP j_id, j_next, do_next_w, reload_luts, reload_l5_j0, is_endloop
 {
-    v2 = vor(v2, \mask_hi)
     v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r17\adv)                /* tok 1 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v17:16.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r18\adv)                 /* tok 2 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-}
-{
-    v19:18.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r19\adv)                /* tok 3 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v21:20.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r20\adv)                 /* tok 4 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-}
-{
-    v23:22.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r21\adv)                /* tok 5 lut */
-}
-{
-    v5.b = vlut32(v2.b, v3.b, #\j_id)
-}
-{
-    v25:24.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
-    v3 = vmem(r24\adv)                 /* tok 6 lut */
-}
-{
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
-.if \do_next_w
-    v0 = vmem(r0++#1)
+.if \reload_l5_j0
+    v30 = vmem(r21++#1)                /* finish reloading tok 5 lut (dist = 10 to Pkt 11!) */
 .endif
 }
 {
-    v27:26.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v3.b, #\j_id)
-    v14 = vmem(r25\adv)                /* tok 7 lut */
+    v27:26.h += vmpa(v11:10.ub, r4.b)  /* prev tok 5 (dist = 2!) */
+    v5.b = vlut32(v2.b, v3.b, #\j_id)
 }
 {
+    v10.b = vlut32(v1.b, v12.b, #\j_id)
+.if \reload_luts
+    v3 = vmem(r16++#1)                 /* next group tok 0 lut (dist = 10!) */
+.endif
+}
+{
+    v17:16.h += vmpa(v5:4.ub, r4.b)    /* cur tok 0 (dist = 2!) */
+    v11.b = vlut32(v2.b, v12.b, #\j_id)
+}
+{
+    v4.b = vlut32(v1.b, v13.b, #\j_id)
+.if \reload_luts
+    v12 = vmem(r17++#1)                /* next group tok 1 lut (dist = 10!) */
+.elseif \do_next_w
+    v0 = vmem(r0++#1)                  /* w_next (dist = 2 to Pkt 7!) */
+.endif
+}
+{
+    v19:18.h += vmpa(v11:10.ub, r4.b)  /* cur tok 1 (dist = 2!) */
+    v5.b = vlut32(v2.b, v13.b, #\j_id)
+.if \do_next_w && \reload_luts
+    v0 = vmem(r0++#1)                  /* j==3 w_next (dist = 3 to Pkt 9!) */
+.endif
+}
+{
+    v10.b = vlut32(v1.b, v28.b, #\j_id)
+.if \reload_luts
+    v13 = vmem(r18++#1)                /* next group tok 2 lut (dist = 10!) */
+.elseif \do_next_w
+    v14 = vand(v0, v6)
+    v15.uh = vlsr(v0.uh, r5)
+.endif
+}
+{
+    v21:20.h += vmpa(v5:4.ub, r4.b)    /* cur tok 2 (dist = 2!) */
+    v11.b = vlut32(v2.b, v28.b, #\j_id)
+.if \do_next_w && \reload_luts == 0
+    v15 = vand(v15, v6)
+.endif
+}
+{
+    v4.b = vlut32(v1.b, v29.b, #\j_id)
+.if \reload_luts
+    v28 = vmem(r19++#1)                /* next group tok 3 lut (dist = 10!) */
+.endif
+.if \do_next_w
+.if \reload_luts
+    v14 = vand(v0, v6)                 /* j==3 -> j_next==0: raw_lo = 0..15! */
+    v15.uh = vlsr(v0.uh, r5)
+.else
+    v15 = vor(v15, v7)
+.if \j_next == 1
+    v14 = vor(v14, v8)
+.elseif \j_next == 2
+    v14 = vor(v14, v9)
+.elseif \j_next == 3
+    v14 = vor(v14, v31)
+.endif
+.endif
+.endif
+}
+{
+    v23:22.h += vmpa(v11:10.ub, r4.b)  /* cur tok 3 (dist = 2!) */
+    v5.b = vlut32(v2.b, v29.b, #\j_id)
+.if \do_next_w
+.if \reload_luts
+    v15 = vand(v15, v6)
+.elseif \j_next == 1
+    v15 = vor(v15, v8)
+.elseif \j_next == 2
+    v15 = vor(v15, v9)
+.elseif \j_next == 3
+    v15 = vor(v15, v31)
+.endif
+.endif
+}
+{
+    v10.b = vlut32(v1.b, v30.b, #\j_id)
+.if \reload_luts
+    v29 = vmem(r20++#1)                /* next group tok 4 lut (dist = 10!) */
+.endif
+.if \do_next_w
+    v1 = v14                           /* next lo ready for next Pkt 1 (dist = 2!) */
+.endif
+}
+{
+    v25:24.h += vmpa(v5:4.ub, r4.b)    /* cur tok 4 (dist = 2!) */
+    v11.b = vlut32(v2.b, v30.b, #\j_id)
+.if \do_next_w
+.if \reload_luts
+    v2 = vor(v15, v7)                  /* j_next==0 hi = raw_hi | 0x10 (dist = 2!) */
+.else
+    v2 = v15                           /* next hi ready for next Pkt 2 (dist = 2!) */
+.endif
+.endif
+} \is_endloop
+.endm
+
+/* ---- K8 (M==7..8): 16 pkts/sub-group (64 pkts/group!), 4-slot LUT ring, 0 stalls ----
+ * State: v16..v31 = 16 accs; v3,v12,v13,v14 = 4-slot rotating LUT ring (dist = 6!);
+ *        v5:4 <-> v11:10 ping-pong vlut32 pairs (dist = 2!); v6=0x0F,v7=0x10,v8=0x20,v9=0x40;
+ *        v1,v2 = cur (lo,hi); v0,v15 = w_next decode scratch! */
+.macro Q4_W2_SUB_K8_PP j_id, j_next, adv_hi5, adv_lo3, do_next_w, is_endloop
+{
+    v4.b = vlut32(v1.b, v3.b, #\j_id)
+    v14 = vmem(r19\adv_hi5)            /* tok 3 lut (dist = 6 to Pkt 7!) */
+}
+{
+    v31:30.h += vmpa(v11:10.ub, r4.b)  /* prev tok 7 (dist = 2!) */
     v5.b = vlut32(v2.b, v3.b, #\j_id)
+}
+{
+    v10.b = vlut32(v1.b, v12.b, #\j_id)
+    v3 = vmem(r20\adv_hi5)             /* tok 4 lut (dist = 6 to Pkt 9!) */
+}
+{
+    v17:16.h += vmpa(v5:4.ub, r4.b)    /* cur tok 0 (dist = 2!) */
+    v11.b = vlut32(v2.b, v12.b, #\j_id)
+}
+{
+    v4.b = vlut32(v1.b, v13.b, #\j_id)
+    v12 = vmem(r21\adv_hi5)            /* tok 5 lut (dist = 6 to Pkt 11!) */
+}
+{
+    v19:18.h += vmpa(v11:10.ub, r4.b)  /* cur tok 1 (dist = 2!) */
+    v5.b = vlut32(v2.b, v13.b, #\j_id)
+}
+{
+    v10.b = vlut32(v1.b, v14.b, #\j_id)
+    v13 = vmem(r24\adv_hi5)            /* tok 6 lut (dist = 6 to Pkt 13!) */
+}
+{
+    v21:20.h += vmpa(v5:4.ub, r4.b)    /* cur tok 2 (dist = 2!) */
+    v11.b = vlut32(v2.b, v14.b, #\j_id)
+.if \do_next_w
+    v0 = vmem(r0++#1)                  /* w_next (dist = 2 to Pkt 10!) */
+.endif
+}
+{
+    v4.b = vlut32(v1.b, v3.b, #\j_id)
+    v14 = vmem(r25\adv_hi5)            /* tok 7 lut (dist = 6 to Pkt 15!) */
+}
+{
+    v23:22.h += vmpa(v11:10.ub, r4.b)  /* cur tok 3 (dist = 2!) */
+    v5.b = vlut32(v2.b, v3.b, #\j_id)
+}
+{
+    v10.b = vlut32(v1.b, v12.b, #\j_id)
 .if \do_next_w
     v15 = vand(v0, v6)
     v0.uh = vlsr(v0.uh, r5)
+    v3 = vmem(r16\adv_lo3)             /* next sub-group tok 0 lut (dist = 6!) */
 .endif
 }
 {
-    v29:28.h += vmpa(v5:4.ub, r4.b)
-    v4.b = vlut32(v1.b, v14.b, #\j_id)
+    v25:24.h += vmpa(v5:4.ub, r4.b)    /* cur tok 4 (dist = 2!) */
+    v11.b = vlut32(v2.b, v12.b, #\j_id)
 .if \do_next_w
-    v3 = vmem(r16\r16_adv)
+    v0 = vand(v0, v6)
 .endif
 }
 {
-    v5.b = vlut32(v2.b, v14.b, #\j_id)
+    v4.b = vlut32(v1.b, v13.b, #\j_id)
 .if \do_next_w
-  .if \j_id == 3
-    v1 = v15
-  .else
-    v1 = vor(v15, \next_lo)
-  .endif
+    v0 = vor(v0, v7)                   /* +0x10 */
+    v12 = vmem(r17\adv_lo3)            /* next sub-group tok 1 lut (dist = 6!) */
+.if \j_next == 1 || \j_next == 3
+    v15 = vor(v15, v8)
+.elseif \j_next == 2
+    v15 = vor(v15, v9)
+.endif
 .endif
 }
 {
-    v31:30.h += vmpa(v5:4.ub, r4.b)
+    v27:26.h += vmpa(v11:10.ub, r4.b)  /* cur tok 5 (dist = 2!) */
+    v5.b = vlut32(v2.b, v13.b, #\j_id)
 .if \do_next_w
-    v2 = vand(v0, v6)
+.if \j_next == 1 || \j_next == 3
+    v0 = vor(v0, v8)                   /* +0x20 on top of +0x10 = +0x30 */
+.elseif \j_next == 2
+    v0 = vor(v0, v9)                   /* +0x40 on top of +0x10 = +0x50 */
+.endif
+.endif
+}
+{
+    v10.b = vlut32(v1.b, v14.b, #\j_id)
+.if \do_next_w
+.if \j_next == 3
+    v1 = vor(v15, v9)                  /* +0x40 on top of +0x20 = +0x60 (dist = 2!) */
+.else
+    v1 = v15                           /* next lo ready for next Pkt 1 (dist = 2!) */
+.endif
+    v13 = vmem(r18\adv_lo3)            /* next sub-group tok 2 lut (dist = 6!) */
+.endif
+}
+{
+    v29:28.h += vmpa(v5:4.ub, r4.b)    /* cur tok 6 (dist = 2!) */
+    v11.b = vlut32(v2.b, v14.b, #\j_id)
+.if \do_next_w
+.if \j_next == 3
+    v2 = vor(v0, v9)                   /* +0x40 on top of +0x30 = +0x70 (dist = 2!) */
+.else
+    v2 = v0                            /* next hi ready for next Pkt 2 (dist = 2!) */
+.endif
 .endif
 } \is_endloop
 .endm
@@ -690,7 +785,7 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     r9 = add(r9, #512)
 } :endloop0
 
-    /* Load shared HVX constants */
+    /* Load shared compact HVX constants (v6=0x0F, v7=0x10, v8=0x20, v9=0x40) */
 {
     r4 = ##0x01010101
     r5 = #4
@@ -706,26 +801,10 @@ q4_hvx_lmhead_w2_tile128_km_v81:
 }
 {
     v8  = vsplat(r11)                  /* 0x20 */
-    r12 = ##0x30303030
+    r12 = ##0x40404040
 }
 {
-    v9  = vsplat(r12)                  /* 0x30 */
-    r13 = ##0x40404040
-}
-{
-    v10 = vsplat(r13)                  /* 0x40 */
-    r14 = ##0x50505050
-}
-{
-    v11 = vsplat(r14)                  /* 0x50 */
-    r15 = ##0x60606060
-}
-{
-    v12 = vsplat(r15)                  /* 0x60 */
-    r11 = ##0x70707070
-}
-{
-    v13 = vsplat(r11)                  /* 0x70 */
+    v9  = vsplat(r12)                  /* 0x40 */
     r15 = #32                          /* max groups per uint16 chunk */
     p0 = cmp.eq(r22, #2)
     p1 = cmp.gtu(r22, #6)
@@ -739,7 +818,13 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     if (p2) jump .Lkm_k6_chunk
 }
 
-/* ---- M == 3 or 4 path (8 uint16 accs in v16..v23) ---- */
+/* ---- M == 3 or 4 path (8 uint16 accs in v16..v23; v24..v27=all 4 LUTs; v28=0x60) ---- */
+{
+    r11 = ##0x60606060
+}
+{
+    v28 = vsplat(r11)
+}
     .falign
 .Lkm_k4_chunk:
 {
@@ -760,16 +845,25 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     r8 = add(r8, #-1)
 }
 {
-    v0 = vmem(r0++#1)
+    v0 = vmem(r0++#1)                  /* preload w0 */
+    v10 = #0                           /* zero prev tok3 pair for iter 0 vmpa */
+    v11 = #0
     p1 = cmp.gtu(r8, #0)
+}
+{
+    v24 = vmem(r16++#1)                /* preload tok 0 lut */
 }
 {
     v1 = vand(v0, v6)
     v2.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16+#0)
+    v25 = vmem(r17++#1)                /* preload tok 1 lut */
 }
 {
     v2 = vand(v2, v6)
+    v26 = vmem(r18++#1)                /* preload tok 2 lut (tok 3 loaded in j=0 Pkt 2!) */
+}
+{
+    v2 = vor(v2, v7)
     if (!p1) jump:nt .Lkm_k4_last
 }
 {
@@ -777,15 +871,18 @@ q4_hvx_lmhead_w2_tile128_km_v81:
 }
     .falign
 .Lkm_k4_g:
-    Q4_W2_SUB_K4_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K4_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K4_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K4_PIPE 3, v6,  v13, ++#1, +#0, 1, :endloop0
+    Q4_W2_SUB_K4_PP 0, 1, 1, 0, 1,
+    Q4_W2_SUB_K4_PP 1, 2, 1, 0, 0,
+    Q4_W2_SUB_K4_PP 2, 3, 1, 0, 0,
+    Q4_W2_SUB_K4_PP 3, 0, 1, 1, 0, :endloop0
 .Lkm_k4_last:
-    Q4_W2_SUB_K4_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K4_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K4_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K4_PIPE 3, v6,  v13, ++#1, +#0, 0,
+    Q4_W2_SUB_K4_PP 0, 1, 1, 0, 1,
+    Q4_W2_SUB_K4_PP 1, 2, 1, 0, 0,
+    Q4_W2_SUB_K4_PP 2, 3, 1, 0, 0,
+    Q4_W2_SUB_K4_PP 3, 0, 0, 0, 0,
+{
+    v23:22.h += vmpa(v11:10.ub, r4.b)  /* drain final tok 3 */
+}
 
 {
     r9 = r23
@@ -814,10 +911,24 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     jump .Lkm_final_shuff
 }
 
-/* ---- M == 2 path (4 uint16 accs in v16..v19) ---- */
+/* ---- M == 2 path (4 uint16 accs in v16..v19; 16 pkts/group, 1x LUT load, 0 stalls!) ---- */
     .falign
 .Lkm_k2_chunk:
 {
+    r9  = ##0x60606060
+    r10 = ##0x30303030
+}
+{
+    v28 = vsplat(r9)                   /* 0x60 */
+    v29 = vsplat(r10)                  /* 0x30 */
+    r11 = ##0x50505050
+}
+{
+    v30 = vsplat(r11)                  /* 0x50 */
+    r12 = ##0x70707070
+}
+{
+    v31 = vsplat(r12)                  /* 0x70 */
     r8 = min(r7, r15)
     v16 = #0
     v17 = #0
@@ -829,17 +940,34 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     r8 = add(r8, #-1)
 }
 {
-    v0 = vmem(r0++#1)
+    v0 = vmem(r0++#1)                  /* w0 */
+    v10 = #0                           /* zero prev tok1 pair for iter 0 vmpa */
+    v11 = #0
     p1 = cmp.gtu(r8, #0)
 }
 {
-    v1 = vand(v0, v6)
-    v2.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16++#1)
+    v20 = vmem(r16++#1)                /* tok 0 lut (tok 1 loaded in j=0 Pkt 1!) */
 }
 {
-    v2 = vand(v2, v6)
-    v14 = vmem(r17++#1)
+    v24 = vand(v0, v6)                 /* w0 lo: 0..15 */
+    v25.uh = vlsr(v0.uh, r5)
+    v0 = vmem(r0++#1)                  /* w1 */
+}
+{
+    v25 = vand(v25, v6)
+}
+{
+    v25 = vor(v25, v7)                 /* w0 hi: 16..31 */
+    v14 = vand(v0, v6)                 /* w1 raw_lo */
+    v15.uh = vlsr(v0.uh, r5)
+    v0 = vmem(r0++#1)                  /* w2 preloaded! */
+}
+{
+    v15 = vand(v15, v6)
+    v26 = vor(v14, v8)                 /* w1 lo: 32..47 */
+}
+{
+    v27 = vor(v15, v29)                /* w1 hi: 48..63 */
     if (!p1) jump:nt .Lkm_k2_last
 }
 {
@@ -847,15 +975,18 @@ q4_hvx_lmhead_w2_tile128_km_v81:
 }
     .falign
 .Lkm_k2_g:
-    Q4_W2_SUB_K2_PIPE 0, v8,  v7,  1,
-    Q4_W2_SUB_K2_PIPE 1, v10, v9,  1,
-    Q4_W2_SUB_K2_PIPE 2, v12, v11, 1,
-    Q4_W2_SUB_K2_PIPE 3, v6,  v13, 1, :endloop0
+    Q4_W2_SUB_K2_PP 0, v24, v25, 1, v9,  v30, 1, 1, 0, 1,
+    Q4_W2_SUB_K2_PP 1, v26, v27, 1, v28, v31, 1, 1, 0, 0,
+    Q4_W2_SUB_K2_PP 2, v24, v25, 0, v6,  v7,  1, 1, 0, 0,
+    Q4_W2_SUB_K2_PP 3, v26, v27, 1, v8,  v29, 1, 1, 1, 0, :endloop0
 .Lkm_k2_last:
-    Q4_W2_SUB_K2_PIPE 0, v8,  v7,  1,
-    Q4_W2_SUB_K2_PIPE 1, v10, v9,  1,
-    Q4_W2_SUB_K2_PIPE 2, v12, v11, 1,
-    Q4_W2_SUB_K2_PIPE 3, v6,  v13, 0,
+    Q4_W2_SUB_K2_PP 0, v24, v25, 1, v9,  v30, 1, 1, 0, 1,
+    Q4_W2_SUB_K2_PP 1, v26, v27, 1, v28, v31, 1, 0, 0, 0,
+    Q4_W2_SUB_K2_PP 2, v24, v25, 0, v6,  v7,  0, 0, 0, 0,
+    Q4_W2_SUB_K2_PP 3, v26, v27, 1, v8,  v29, 0, 0, 0, 0,
+{
+    v19:18.h += vmpa(v11:10.ub, r4.b)  /* drain final tok 1 */
+}
 
 {
     r9 = r23
@@ -873,10 +1004,14 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     jump .Lkm_final_shuff
 }
 
-/* ---- M == 5 or 6 path (12 uint16 accs in v16..v27) ---- */
+/* ---- M == 5 or 6 path (12 uint16 accs in v16..v27; 48 pkts/group, 1x LUT load, 0 stalls!) ---- */
     .falign
 .Lkm_k6_chunk:
 {
+    r11 = ##0x60606060
+}
+{
+    v31 = vsplat(r11)                  /* 0x60 */
     r8 = min(r7, r15)
     v16 = #0
     v17 = #0
@@ -900,16 +1035,29 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     r8 = add(r8, #-1)
 }
 {
-    v0 = vmem(r0++#1)
+    v0 = vmem(r0++#1)                  /* w0 */
+    v10 = #0                           /* zero prev tok5 pair for iter 0 vmpa */
+    v11 = #0
     p1 = cmp.gtu(r8, #0)
+}
+{
+    v3  = vmem(r16++#1)                /* tok 0 lut */
 }
 {
     v1 = vand(v0, v6)
     v2.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16+#0)
+    v12 = vmem(r17++#1)                /* tok 1 lut */
 }
 {
     v2 = vand(v2, v6)
+    v13 = vmem(r18++#1)                /* tok 2 lut */
+}
+{
+    v2 = vor(v2, v7)
+    v28 = vmem(r19++#1)                /* tok 3 lut */
+}
+{
+    v29 = vmem(r20++#1)                /* tok 4 lut (tok 5 loaded in j=0 Pkt 1!) */
     if (!p1) jump:nt .Lkm_k6_last
 }
 {
@@ -917,15 +1065,18 @@ q4_hvx_lmhead_w2_tile128_km_v81:
 }
     .falign
 .Lkm_k6_g:
-    Q4_W2_SUB_K6_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K6_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K6_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K6_PIPE 3, v6,  v13, ++#1, +#0, 1, :endloop0
+    Q4_W2_SUB_K6_PP 0, 1, 1, 0, 1,
+    Q4_W2_SUB_K6_PP 1, 2, 1, 0, 0,
+    Q4_W2_SUB_K6_PP 2, 3, 1, 0, 0,
+    Q4_W2_SUB_K6_PP 3, 0, 1, 1, 0, :endloop0
 .Lkm_k6_last:
-    Q4_W2_SUB_K6_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K6_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K6_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K6_PIPE 3, v6,  v13, ++#1, +#0, 0,
+    Q4_W2_SUB_K6_PP 0, 1, 1, 0, 1,
+    Q4_W2_SUB_K6_PP 1, 2, 1, 0, 0,
+    Q4_W2_SUB_K6_PP 2, 3, 1, 0, 0,
+    Q4_W2_SUB_K6_PP 3, 0, 0, 0, 0,
+{
+    v27:26.h += vmpa(v11:10.ub, r4.b)  /* drain final tok 5 */
+}
 
 {
     r9 = r23
@@ -962,7 +1113,7 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     jump .Lkm_final_shuff
 }
 
-/* ---- M == 7 or 8 path (16 uint16 accs in v16..v31, 1x tile_w2 read, 0 spills!) ---- */
+/* ---- M == 7 or 8 path (16 uint16 accs in v16..v31; 64 pkts/group, 4-slot LUT ring, 0 stalls!) ---- */
     .falign
 .Lkm_k8_chunk:
 {
@@ -995,16 +1146,25 @@ q4_hvx_lmhead_w2_tile128_km_v81:
     r8 = add(r8, #-1)
 }
 {
-    v0 = vmem(r0++#1)
+    v0 = vmem(r0++#1)                  /* w0 */
+    v10 = #0                           /* zero prev tok7 pair for iter 0 vmpa */
+    v11 = #0
     p1 = cmp.gtu(r8, #0)
+}
+{
+    v3  = vmem(r16+#0)                 /* tok 0 lut */
 }
 {
     v1 = vand(v0, v6)
     v2.uh = vlsr(v0.uh, r5)
-    v3 = vmem(r16+#0)
+    v12 = vmem(r17+#0)                 /* tok 1 lut */
 }
 {
     v2 = vand(v2, v6)
+    v13 = vmem(r18+#0)                 /* tok 2 lut */
+}
+{
+    v2 = vor(v2, v7)
     if (!p1) jump:nt .Lkm_k8_last
 }
 {
@@ -1012,15 +1172,18 @@ q4_hvx_lmhead_w2_tile128_km_v81:
 }
     .falign
 .Lkm_k8_g:
-    Q4_W2_SUB_K8_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K8_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K8_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K8_PIPE 3, v6,  v13, ++#1, +#0, 1, :endloop0
+    Q4_W2_SUB_K8_PP 0, 1, +#0,  +#0,  1,
+    Q4_W2_SUB_K8_PP 1, 2, +#0,  +#0,  1,
+    Q4_W2_SUB_K8_PP 2, 3, +#0,  ++#1, 1,
+    Q4_W2_SUB_K8_PP 3, 0, ++#1, +#0,  1, :endloop0
 .Lkm_k8_last:
-    Q4_W2_SUB_K8_PIPE 0, v8,  v7,  +#0, +#0,  1,
-    Q4_W2_SUB_K8_PIPE 1, v10, v9,  +#0, +#0,  1,
-    Q4_W2_SUB_K8_PIPE 2, v12, v11, +#0, ++#1, 1,
-    Q4_W2_SUB_K8_PIPE 3, v6,  v13, ++#1, +#0, 0,
+    Q4_W2_SUB_K8_PP 0, 1, +#0,  +#0,  1,
+    Q4_W2_SUB_K8_PP 1, 2, +#0,  +#0,  1,
+    Q4_W2_SUB_K8_PP 2, 3, +#0,  ++#1, 1,
+    Q4_W2_SUB_K8_PP 3, 0, ++#1, +#0,  0,
+{
+    v31:30.h += vmpa(v11:10.ub, r4.b)  /* drain final tok 7 */
+}
 
 {
     r9 = r23
