@@ -49,6 +49,9 @@
 #ifndef Q4_TFLAG_GATE_UP_INTERLEAVED_64
 #define Q4_TFLAG_GATE_UP_INTERLEAVED_64     (1u << 12)
 #endif
+#ifndef Q4_DF2_ARG7_SHRINK_B
+#define Q4_DF2_ARG7_SHRINK_B                (1ULL << 3)
+#endif
 
 #ifdef __hexagon__
 extern void *memalign(size_t alignment, size_t size);
@@ -1281,6 +1284,253 @@ static int test_part3_adaptive_w2_verify(void) {
     return fails;
 }
 
+static int run_iso_dflash2_shrink(const char *tag, uint32_t ndraft) {
+    df_gu64_fixture_t fx;
+    df_fixture_init(&fx, 6144u, Q4_QT_HVX_W4_G64, 64u, 1);
+    df_fixture_set_mode(&fx, 1);
+
+    const uint32_t B = ndraft + 1u;
+    float *blk_e  = (float *)xmemalign(128u, (size_t)B * 2048u * sizeof(float));
+    float *fn_out = (float *)xmemalign(128u, (size_t)B * 2048u * sizeof(float));
+    g_rng = 0x55AA1234u + B;
+    for (size_t i = 0u; i < (size_t)B * 2048u; ++i) blk_e[i] = rand_f(0.6f);
+
+    q4_cmd_t cmd;
+    q4_cpl_t cpl;
+    memset(&cmd, 0, sizeof(cmd));
+    memset(&cpl, 0, sizeof(cpl));
+    cmd.draft_steps      = ndraft;
+    cmd.anchor_token_id  = 1u;
+    cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN;
+    cmd.accel_mask       = Q4_ACCEL_GPU_LM_HEAD;
+    cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)blk_e;
+    cmd.hidden_out_vaddr = (uint64_t)(uintptr_t)fn_out;
+    cmd.arg[7]           = Q4_DF2_ARG7_SHRINK_B;
+
+    if (q4_spec_dflash2_draft(&fx.ctx, &cmd, &cpl) != Q4_OK) {
+        fprintf(stderr, "FATAL: warmup failed in %s\n", tag);
+        exit(5);
+    }
+    g_udma_calls = 0u;
+    memset(&cpl, 0, sizeof(cpl));
+    unsigned long long c0 = read_sim_pcycles();
+    int rc = q4_spec_dflash2_draft(&fx.ctx, &cmd, &cpl);
+    unsigned long long pcyc = read_sim_pcycles() - c0;
+    uint32_t cs = fnv1a_bytes(fn_out, (size_t)B * 2048u * sizeof(float));
+    printf("ISO %-16s (N=6144 K=2048 fwht=64 B=%u shrink_b=1): rc=%d pcyc=%llu udma=%lu csum=0x%08lx\n",
+           tag, (unsigned)B, rc, pcyc, (unsigned long)g_udma_calls, (unsigned long)cs);
+
+    free(blk_e); free(fn_out);
+    df_fixture_destroy(&fx);
+    return (rc == Q4_OK) ? 0 : 1;
+}
+
+static int test_part4_df2_opt_and_prof_split(void) {
+    int fails = 0;
+    printf("\n=== PART 4: DFlash2 Ingest Zero-Alloc + SHRINK_B + Commit/Draft Profiler Split ===\n");
+
+    df_gu64_fixture_t fx;
+    df_fixture_init(&fx, 512u, Q4_QT_HVX_W4_G64, 64u, 1);
+    df_fixture_set_mode(&fx, 1);
+
+    /* Attach DF_FC [2048 x 10240] W4_G64 TILE32 (fwht=64) for ingest testing */
+    const size_t fc_bytes = (size_t)(2048u >> 5) * q4_tile32_bytes(Q4_QT_HVX_W4_G64, 10240u);
+    fx.w_fc = (uint8_t *)xmemalign(128u, fc_bytes);
+    g_rng = 0x4A112233u;
+    fill_t32_fast_pattern(fx.w_fc, Q4_QT_HVX_W4_G64, 2048u, 10240u, 0.35f);
+    fx.ctx.df_global_t[Q4_TID_DF_FC - 100u] = (q4_tensor_view_t){
+        .data = fx.w_fc, .desc = &fx.td[0], .k_cols = 10240u, .n_rows = 2048u,
+        .flags = Q4_TFLAG_FWHT_SIGNS, .fwht_seed = Q4_FWHT_SEED_CANONICAL,
+        .qtype = Q4_QT_HVX_W4_G64, .fwht_block_size = 64u,
+        .layout_mode = Q4_LAYOUT_HVX_TILE32, .scale_exp_bias = 7
+    };
+
+    /* 4A. Ingest zero-alloc arena reuse + hoisted RoPE + parallel KV store + dup-slot guard */
+    {
+#ifdef __hexagon__
+        const uint32_t n_toks = 2u;
+#else
+        const uint32_t n_toks = 4u;
+#endif
+        const uint32_t pos_a[4] = { 10u, 11u, 12u, 13u };
+        float *taps = (float *)xmemalign(128u, (size_t)n_toks * 10240u * sizeof(float));
+        g_rng = 0x4A998877u;
+        for (size_t i = 0u; i < (size_t)n_toks * 10240u; ++i) taps[i] = rand_f(0.5f);
+
+        const size_t ring_elems = (size_t)2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM;
+        uint16_t *ring_ref = (uint16_t *)xmemalign(128u, ring_elems * sizeof(uint16_t));
+        memset(fx.df_kv_ring, 0, ring_elems * sizeof(uint16_t));
+        int rc_ref = q4_spec_dflash2_ingest_ref(&fx.ctx, taps, pos_a, n_toks, Q4_STEP_FLAG_REF_C_KERNELS);
+        memcpy(ring_ref, fx.df_kv_ring, ring_elems * sizeof(uint16_t));
+        float *arena_p1 = fx.ctx.buf_df_arena;
+
+        memset(fx.df_kv_ring, 0, ring_elems * sizeof(uint16_t));
+        fx.state.df_ctx_len = 0u;
+        int rc_opt = q4_spec_dflash2_ingest_ref(&fx.ctx, taps, pos_a, n_toks, 0u);
+        float *arena_p2 = fx.ctx.buf_df_arena;
+
+        float *v_ref = (float *)xmemalign(128u, (size_t)n_toks * 512u * sizeof(float));
+        float *v_opt = (float *)xmemalign(128u, (size_t)n_toks * 512u * sizeof(float));
+        size_t oidx = 0u;
+        for (uint32_t r = 0u; r < n_toks; ++r) {
+            const uint32_t slot = pos_a[r] % Q4_DF_RING_SIZE;
+            for (uint32_t kv = 0u; kv < 2u; ++kv) {
+                for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; ++kh) {
+                    const size_t off = (((size_t)kv * Q4_DF_RING_SIZE + slot) * Q4_DF_HEADS_KV + kh) * 128u;
+                    for (uint32_t d = 0u; d < 128u; ++d) {
+                        v_ref[oidx] = q4_f16_to_f32_bits(ring_ref[off + d]);
+                        v_opt[oidx] = q4_f16_to_f32_bits(fx.df_kv_ring[off + d]);
+                        oidx++;
+                    }
+                }
+            }
+        }
+        float ma = 0.0f; int nn = 0;
+        double cs = vec_cosine(v_opt, v_ref, oidx, &ma, &nn);
+
+        /* Duplicate ring-slot race-guard check (pos 20 & 20 + Q4_DF_RING_SIZE map to slot 20). */
+        const uint32_t pos_dup[2] = { 20u, 20u + Q4_DF_RING_SIZE };
+        int rc_dup = q4_spec_dflash2_ingest_ref(&fx.ctx, taps, pos_dup, 2u, 0u);
+        const uint64_t exp_dup_tag = ((uint64_t)fx.state.df_epoch << 32) | (uint64_t)(20u + Q4_DF_RING_SIZE);
+        int ok = (rc_ref == Q4_OK && rc_opt == Q4_OK && rc_dup == Q4_OK &&
+                  arena_p1 != NULL && arena_p2 == arena_p1 &&
+                  nn == 0 && cs >= 0.9999 &&
+                  fx.ctx.df_ring_tags[20u] == exp_dup_tag &&
+                  fx.state.df_ctx_len == (20u + Q4_DF_RING_SIZE + 1u));
+#ifndef __hexagon__
+        if (ma != 0.0f) ok = 0;
+#endif
+        if (!ok) fails++;
+        printf("  [%s] 4A Ingest Zero-Alloc+HoistedRoPE+DupSlot: cos=%.7f max_abs=%.3e arena_reused=%d dup_tag_ok=%d\n",
+               ok ? "PASS" : "FAIL", cs, ma,
+               (arena_p1 != NULL && arena_p2 == arena_p1) ? 1 : 0,
+               (fx.ctx.df_ring_tags[20u] == exp_dup_tag) ? 1 : 0);
+        free(taps); free(ring_ref); free(v_ref); free(v_opt);
+    }
+
+    /* 4B. Q4_DF2_ARG7_SHRINK_B: default OFF bit-exact B=8; opt-in B=4 (ndraft=3) & B=2 (ndraft=1) parity */
+    {
+        float *blk8  = (float *)xmemalign(128u, 8u * 2048u * sizeof(float));
+        float *fn_a  = (float *)xmemalign(128u, 8u * 2048u * sizeof(float));
+        float *fn_b  = (float *)xmemalign(128u, 8u * 2048u * sizeof(float));
+        float *fn_r  = (float *)xmemalign(128u, 8u * 2048u * sizeof(float));
+        g_rng = 0x4B556677u;
+        for (size_t i = 0u; i < 8u * 2048u; ++i) blk8[i] = rand_f(0.5f);
+
+        /* Default OFF (arg[7] = 0): ndraft=3 must keep exact B=8 bit-for-bit! */
+        q4_cmd_t cmd;
+        q4_cpl_t cpl;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl, 0, sizeof(cpl));
+        cmd.draft_steps      = 3u;
+        cmd.anchor_token_id  = 1u;
+        cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN;
+        cmd.accel_mask       = Q4_ACCEL_GPU_LM_HEAD;
+        cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)blk8;
+        cmd.hidden_out_vaddr = (uint64_t)(uintptr_t)fn_a;
+        int rc0 = q4_spec_dflash2_draft(&fx.ctx, &cmd, &cpl);
+        int rc1 = q4_spec_dflash2_block_ref_ex2(&fx.ctx, blk8, 0u, 1u, 3u, Q4_STEP_FLAG_HAS_EMBD_IN,
+                                                fn_b, NULL, NULL, NULL, NULL, NULL);
+        const int def_exact = (rc0 == Q4_OK && rc1 == Q4_OK &&
+                               memcmp(fn_a, fn_b, 8u * 2048u * sizeof(float)) == 0);
+
+        /* Opt-in SHRINK_B: ndraft=3 -> B=4, ndraft=1 -> B=2 */
+        int sh_ok = 1;
+        const uint32_t test_nd[2] = { 3u, 1u };
+        double sh_cos[2] = { 0.0, 0.0 };
+        for (int ti = 0; ti < 2; ++ti) {
+            const uint32_t nd = test_nd[ti];
+            const uint32_t B  = nd + 1u;
+            memset(&cmd, 0, sizeof(cmd));
+            memset(&cpl, 0, sizeof(cpl));
+            cmd.draft_steps      = nd;
+            cmd.anchor_token_id  = 1u;
+            cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN;
+            cmd.accel_mask       = Q4_ACCEL_GPU_LM_HEAD;
+            cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)blk8;
+            cmd.hidden_out_vaddr = (uint64_t)(uintptr_t)fn_a;
+            cmd.arg[7]           = Q4_DF2_ARG7_SHRINK_B;
+            int rch = q4_spec_dflash2_draft(&fx.ctx, &cmd, &cpl);
+
+            cmd.flags           |= Q4_STEP_FLAG_REF_C_KERNELS;
+            cmd.hidden_out_vaddr = (uint64_t)(uintptr_t)fn_r;
+            int rcr = q4_spec_dflash2_draft(&fx.ctx, &cmd, &cpl);
+
+            float ma = 0.0f; int nn = 0;
+            sh_cos[ti] = vec_cosine(fn_a, fn_r, (size_t)B * 2048u, &ma, &nn);
+            if (rch != Q4_OK || rcr != Q4_OK || nn != 0 || sh_cos[ti] < 0.9999) sh_ok = 0;
+        }
+        int ok = (def_exact && sh_ok);
+        if (!ok) fails++;
+        printf("  [%s] 4B SHRINK_B DefaultB8Exact=%d B4_cos=%.6f B2_cos=%.6f\n",
+               ok ? "PASS" : "FAIL", def_exact, sh_cos[0], sh_cos[1]);
+        free(blk8); free(fn_a); free(fn_b); free(fn_r);
+    }
+
+    /* 4C. q4_engine_spec_commit_and_draft profiler split (commit -> gdn_pcycles, draft -> dflash2_pcycles) */
+    {
+        float *emb_a  = (float *)xmemalign(128u, 2048u * sizeof(float));
+        float *emb_m  = (float *)xmemalign(128u, 2048u * sizeof(float));
+        float *fn_out = (float *)xmemalign(128u, 4u * 2048u * sizeof(float));
+        g_rng = 0x4C113355u;
+        for (uint32_t i = 0u; i < 2048u; ++i) {
+            emb_a[i] = rand_f(0.4f);
+            emb_m[i] = rand_f(0.4f);
+        }
+
+        /* Case 1: draft_steps=0 (commit-only exit) */
+        fx.ctx.shadow.active    = 1;
+        fx.ctx.shadow.batch_k   = 4u;
+        fx.ctx.shadow.pos_start = 0u;
+        fx.ctx.shadow.is_tree   = 0;
+        q4_cmd_t cmd;
+        q4_cpl_t cpl0, cpl1;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl0, 0, sizeof(cpl0));
+        cmd.n_keep      = 0u;
+        cmd.draft_steps = 0u;
+        int rc_c0 = q4_engine_spec_commit_and_draft(&fx.ctx, &cmd, &cpl0);
+
+        /* Case 2: commit + SHRINK_B B=4 draft exit */
+        fx.ctx.shadow.active    = 1;
+        fx.ctx.shadow.batch_k   = 4u;
+        fx.ctx.shadow.pos_start = 0u;
+        fx.ctx.shadow.is_tree   = 0;
+        memset(&cmd, 0, sizeof(cmd));
+        memset(&cpl1, 0, sizeof(cpl1));
+        cmd.n_keep           = 0u;
+        cmd.draft_steps      = 3u;
+        cmd.anchor_token_id  = 1u;
+        cmd.accel_mask       = Q4_ACCEL_GPU_LM_HEAD;
+        cmd.embd_in_vaddr    = (uint64_t)(uintptr_t)emb_a;
+        cmd.arg[1]           = (uint64_t)(uintptr_t)emb_m;
+        cmd.hidden_out_vaddr = (uint64_t)(uintptr_t)fn_out;
+        cmd.arg[7]           = Q4_DF2_ARG7_SHRINK_B;
+        const uint64_t upc_before = q4_read_pcycles();
+        int rc_c1 = q4_engine_spec_commit_and_draft(&fx.ctx, &cmd, &cpl1);
+        const uint64_t upc_after  = q4_read_pcycles();
+
+        int ok = (rc_c0 == Q4_OK && rc_c1 == Q4_OK && cpl1.n_out == 3u);
+        if (upc_after > upc_before) {
+            if (cpl0.prof.gdn_rec_pcycles == 0ULL || cpl1.prof.gdn_rec_pcycles == 0ULL ||
+                cpl1.prof.dflash2_pcycles == 0ULL ||
+                !(cpl1.prof.dflash2_pcycles > cpl0.prof.dflash2_pcycles)) {
+                ok = 0;
+            }
+        }
+        if (!ok) fails++;
+        printf("  [%s] 4C Commit+Draft ProfSplit: rc=(%d,%d) upc_live=%d c0(gdn=%llu df2=%llu) c1(gdn=%llu df2=%llu)\n",
+               ok ? "PASS" : "FAIL", rc_c0, rc_c1, (upc_after > upc_before) ? 1 : 0,
+               (unsigned long long)cpl0.prof.gdn_rec_pcycles, (unsigned long long)cpl0.prof.dflash2_pcycles,
+               (unsigned long long)cpl1.prof.gdn_rec_pcycles, (unsigned long long)cpl1.prof.dflash2_pcycles);
+        free(emb_a); free(emb_m); free(fn_out);
+    }
+
+    free(fx.w_fc);
+    df_fixture_destroy(&fx);
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *mode = (argc >= 2 && argv[1]) ? argv[1] : "all";
 #ifdef __hexagon__
@@ -1293,6 +1543,8 @@ int main(int argc, char **argv) {
 #endif
     if (strcmp(mode, "iso_df_std_m8") == 0)   return run_iso_dflash2("df_std_m8",   8u, 0);
     if (strcmp(mode, "iso_df_il64_m8") == 0)  return run_iso_dflash2("df_il64_m8",  8u, 1);
+    if (strcmp(mode, "iso_df_il64_m4") == 0)  return run_iso_dflash2_shrink("df_il64_m4", 3u);
+    if (strcmp(mode, "iso_df_il64_m2") == 0)  return run_iso_dflash2_shrink("df_il64_m2", 1u);
     if (strcmp(mode, "iso_df_std_m16") == 0)  return run_iso_dflash2("df_std_m16", 16u, 0);
     if (strcmp(mode, "iso_df_il64_m16") == 0) return run_iso_dflash2("df_il64_m16", 16u, 1);
     if (strcmp(mode, "iso_w2_1024") == 0)     return run_iso_w2_verify("w2_top1024", 0);
@@ -1304,6 +1556,7 @@ int main(int argc, char **argv) {
 #endif
     fails += test_part2_dflash2_etn2_parity();
     fails += test_part3_adaptive_w2_verify();
+    fails += test_part4_df2_opt_and_prof_split();
     printf("\n=== TEST_V41_DFLASH_W2_L2F_SIM SUMMARY: fails=%d (%s) ===\n",
            fails, fails == 0 ? "ALL_PASS" : "FAIL");
     return (fails == 0) ? 0 : 1;
