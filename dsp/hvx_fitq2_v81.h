@@ -482,24 +482,31 @@ void q4_hvx_fitq2_plain8_pack_act_quad_s8_v81(const int8_t *src_4xK,
  *    (v79/v81/v85: 0 inner spills, 0 calls, 0 l2fetch, 0 XQF32 / qf32-phi):
  *      - q4_hvx_fwht8192_f16shuff_inj4_v81: Single-pass VTCM f16shuff ->
  *        optional 4-row w_inj dot + presign + FWHT-512 + 1-pass Radix-16
- *        outer H_16 (anti-aliased 2176B stride) + 4x per-2048 maxabs!
+ *        outer H_16 (unscaled H_8192; caller folds 1/sqrt(8192) into
+ *        dn_srow_unit) + 4x per-2048 maxabs!
  *      - q4_hmx_quant_act_u8_amx_blk2k_{st,pack4}_v81: Zero-DDR-spill direct
  *        L1D -> VTCM v_act_dn quantizer + in-place quad croton packer!
  *      - q4_hmx_hc_epi_fwht128_mix4_quad2048_f16shuff_v81: Single-call 128-ch
- *        HMX epilogue + in-register Radix-4 FWHT-128 + post_sign + 64-lane
- *        FP16-sigmoid + native vmpy.hf(sig, hn_shuff) direct-to-mixed_out!
+ *        HMX epilogue + 4-tok simultaneous 7-stage vdeal(#-2) FP16 H_128 +
+ *        post_sign + 64-lane FP16-sigmoid + native vmpy.hf(sig, hn_shuff)!
  *      - q4_hvx_fwht8192_presign_quant_i8_v81: 1-pass FP32 -> presign +
- *        Radix-16 FWHT-8192 + whole-token A8 signed i8 + sum_a (for decode).
+ *        Radix-16 FWHT-8192 (1/sqrt(8192) folded into sc_out) + A8 i8 + sum.
  *      - q4_hvx_fwht256_presign_quant_v81: 100% register-resident 256-pt
  *        presign + FWHT-256 + A8 quant (u8 when sum_out==NULL, s8+sum else).
+ *      - q4_hvx_fitq2_plain8_k256_{k8,k4,k2,k1}_v81: Pin-in-register K=256
+ *        w_up GEMVs (0 act reloads, 0 vextract, 1x VTCM w_up read for K=8!).
+ *      - q4_hvx_fitq2_plain8_whole_k4_fast_v81: 2x-unrolled software-pipelined
+ *        8-pkt/vec 4x4 whole-A8 GEMV (100% vrmpy roofline for w_down!).
+ *      - q4_hvx_hc_plain8_up_epi_fwht128_mix4_k4_v81: Fused decode Phase-3
+ *        epilogue + 4-tok FP16 H_128 + post_sign + FP16 sigmoid + FP32 mix4!
  * ========================================================================= */
 typedef struct q4_hc_fwht8k_f16_arg_s {
     const uint16_t *v_hn_f16shuff; /* @0:  [8192] VTCM f16shuff (16 KiB) */
     const uint16_t *w_inj_c;       /* @4:  [4][4][2048] f16shuff (64 KiB) or NULL */
     const uint8_t  *in_signs;      /* @8:  [1024] packed bits or NULL */
-    float          *l1_pad;        /* @12: [16][544] = 34,816 B anti-aliased L1D */
+    float          *l1_pad;        /* @12: [16][544] = 34,816 B anti-aliased L1D (unscaled H_8192) */
     float          *inj4_out;      /* @16: [4] float w_inj dot4 output */
-    float          *amax4_out;     /* @20: [4] float maxabs for bk=0..3 */
+    float          *amax4_out;     /* @20: [4] float maxabs for bk=0..3 (unscaled H_8192) */
 } q4_hc_fwht8k_f16_arg_t;
 
 typedef struct q4_hc_epi2048_fwht128_arg_s {
@@ -513,6 +520,18 @@ typedef struct q4_hc_epi2048_fwht128_arg_s {
     float          *scratch_3k;    /* @52: 3 KiB 128B-aligned L1D scratch */
 } q4_hc_epi2048_fwht128_arg_t;
 
+typedef struct q4_hc_p8_dec_epi_arg_s {
+    const int32_t  *acc_c[4];      /* @0..@12:  [c][cur<=4][128] int32 accumulators */
+    const float    *srow_c[4];     /* @16..@28: [c][128] raw FP32 srow ptrs (128B aligned) */
+    const uint8_t  *osign_c[4];    /* @32..@44: [c][16B] out_signs ptrs or NULL */
+    const float    *hn_tok[4];     /* @48..@60: [t][4x2048]+d0 FP32 hn ptrs (128B aligned) */
+    float          *dst_tok[4];    /* @64..@76: [t][2048]+d0 FP32 dst ptrs (128B aligned) */
+    float           xd_eff[4];     /* @80..@92: xd[t] * unit_f32 * (log2(e) / sqrt(128)) */
+    int32_t         bias_i32[4];   /* @96..@108: xs[t] * 128 */
+    uint32_t        acc_stride_b;  /* @112: byte stride between tokens in acc_c[c] (e.g. 512) */
+    float          *scratch_2k;    /* @116: 2 KiB 128B-aligned L1D scratch */
+} q4_hc_p8_dec_epi_arg_t;
+
 #ifdef __hexagon__
 _Static_assert(offsetof(q4_hc_fwht8k_f16_arg_t, amax4_out) == 20u,
                "q4_hc_fwht8k_f16_arg_t layout mismatch on Hexagon ILP32");
@@ -520,6 +539,14 @@ _Static_assert(offsetof(q4_hc_epi2048_fwht128_arg_t, out_signs) == 48u,
                "q4_hc_epi2048_fwht128_arg_t.out_signs offset must be 48");
 _Static_assert(offsetof(q4_hc_epi2048_fwht128_arg_t, scratch_3k) == 52u,
                "q4_hc_epi2048_fwht128_arg_t.scratch_3k offset must be 52");
+_Static_assert(offsetof(q4_hc_p8_dec_epi_arg_t, xd_eff) == 80u,
+               "q4_hc_p8_dec_epi_arg_t.xd_eff offset must be 80");
+_Static_assert(offsetof(q4_hc_p8_dec_epi_arg_t, bias_i32) == 96u,
+               "q4_hc_p8_dec_epi_arg_t.bias_i32 offset must be 96");
+_Static_assert(offsetof(q4_hc_p8_dec_epi_arg_t, acc_stride_b) == 112u,
+               "q4_hc_p8_dec_epi_arg_t.acc_stride_b offset must be 112");
+_Static_assert(offsetof(q4_hc_p8_dec_epi_arg_t, scratch_2k) == 116u,
+               "q4_hc_p8_dec_epi_arg_t.scratch_2k offset must be 116");
 #endif
 
 void q4_hvx_fwht8192_f16shuff_inj4_v81(const q4_hc_fwht8k_f16_arg_t *arg);
@@ -543,6 +570,35 @@ void q4_hvx_fwht256_presign_quant_v81(const float *x_256,
                                       uint8_t *q_out,
                                       float *sc_out,
                                       int32_t *sum_out_or_null);
+void q4_hvx_fitq2_plain8_k256_k8_v81(const uint8_t *w_u8,
+                                     const int8_t  *a_s8_8,
+                                     uint32_t       a_stride,
+                                     int32_t       *acc_out_8,
+                                     uint32_t       out_stride,
+                                     uint32_t       n_rows_mult32);
+void q4_hvx_fitq2_plain8_k256_k4_v81(const uint8_t *w_u8,
+                                     const int8_t  *a_s8_4,
+                                     uint32_t       a_stride,
+                                     int32_t       *acc_out_4,
+                                     uint32_t       out_stride,
+                                     uint32_t       n_rows_mult32);
+void q4_hvx_fitq2_plain8_k256_k2_v81(const uint8_t *w_u8,
+                                     const int8_t  *a_s8_2,
+                                     uint32_t       a_stride,
+                                     int32_t       *acc_out_2,
+                                     uint32_t       out_stride,
+                                     uint32_t       n_rows_mult32);
+void q4_hvx_fitq2_plain8_k256_k1_v81(const uint8_t *w_u8,
+                                     const int8_t  *a_s8,
+                                     int32_t       *acc_out,
+                                     uint32_t       n_rows_mult32);
+void q4_hvx_fitq2_plain8_whole_k4_fast_v81(const uint8_t *w_u8,
+                                           const int8_t  *a_s8_4,
+                                           const q4_fitq2_plain8_batch_t *batch,
+                                           int32_t       *acc_out_4,
+                                           uint32_t       n_rows,
+                                           uint32_t       n_vecs_even_ge2);
+void q4_hvx_hc_plain8_up_epi_fwht128_mix4_k4_v81(const q4_hc_p8_dec_epi_arg_t *arg);
 
 #ifdef __cplusplus
 }

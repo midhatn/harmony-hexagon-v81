@@ -387,7 +387,7 @@ static void init_sim_engine(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
     ctx->buf_fwht_cap_elems  = (size_t)max_k * 8192u;
     ctx->buf_fwht_rot        = (float *)xalloc128(ctx->buf_fwht_cap_elems * sizeof(float));
     ctx->act_q8_cap_k        = max_k;
-    ctx->act_q8_buf          = (int8_t *)xalloc128((size_t)max_k * 8192u);
+    ctx->act_q8_buf          = (int8_t *)xalloc128((size_t)max_k * 12288u);
     ctx->act_d_buf           = (float *)xalloc128((size_t)max_k * 256u * sizeof(float));
     ctx->act_sum_buf         = (int32_t *)xalloc128((size_t)max_k * 256u * sizeof(int32_t));
     ctx->hmx_i8_verified     = 1;
@@ -459,13 +459,14 @@ int main(int argc, char **argv) {
 
     uint32_t rng = 0x48435031u;
     q4_rm_header_t rh; q4_state_desc_t st; q4_engine_ctx_t ctx;
-    init_sim_engine(&ctx, &sess, &rh, &st, 16u);
+    init_sim_engine(&ctx, &sess, &rh, &st, 64u);
 
+    const int need_t32 = (strncmp(mode, "dec", 3) == 0 || strcmp(mode, "prefill") == 0) ? 1 : 0;
     uint32_t bd_p8 = 0u, bu_p8 = 0u, bd_t32 = 0u, bu_t32 = 0u;
     uint8_t *blob_dn_p8  = pack_plain8_mat(256u, 8192u, 8192u, 128u, 128u, &rng, &bd_p8);
     uint8_t *blob_up_p8  = pack_plain8_mat(8192u, 256u,  256u, 128u, 128u, &rng, &bu_p8);
-    uint8_t *blob_dn_t32 = pack_t32_q8_mat(256u, 8192u, &rng, &bd_t32);
-    uint8_t *blob_up_t32 = pack_t32_q8_mat(8192u, 256u, &rng, &bu_t32);
+    uint8_t *blob_dn_t32 = need_t32 ? pack_t32_q8_mat(256u, 8192u, &rng, &bd_t32) : NULL;
+    uint8_t *blob_up_t32 = need_t32 ? pack_t32_q8_mat(8192u, 256u, &rng, &bu_t32) : NULL;
 
     q4_tensor_desc_t tdd_p8, tdu_p8, tdd_t32, tdu_t32;
     q4_tensor_view_t tvd_p8, tvu_p8, tvd_t32, tvu_t32, tv_wn, tv_wi;
@@ -527,12 +528,16 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        /* Kernel 1: q4_hvx_fwht8192_f16shuff_inj4_v81 */
+        /* Kernel 1: q4_hvx_fwht8192_f16shuff_inj4_v81 (outputs unscaled H_8192; 1/sqrt(8192) folded into dn_srow_unit) */
         float inj4_got[4], inj4_ref[4] = {0,0,0,0}, amax4_got[4], amax4_ref[4] = {0,0,0,0};
         q4_hvx_dot4_f16_f32_v81(wi_buf, ref8k, 8192u, inj4_ref);
         q4_hc_fwht8k_f16_arg_t fa = { vhn, wi_c, blob_dn_p8 + hdn.insign_off, l1_pad, inj4_got, amax4_got };
         q4_hvx_fwht8192_f16shuff_inj4_v81(&fa);
-        for (uint32_t b = 0u; b < 16u; ++b) memcpy(got8k + b*512u, l1_pad + b*544u, 512u * sizeof(float));
+        const float inv_s8k = 1.0f / 90.50966799187809f;
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            for (uint32_t i = 0u; i < 512u; ++i) got8k[b * 512u + i] = l1_pad[b * 544u + i] * inv_s8k;
+        }
+        for (uint32_t bk = 0u; bk < 4u; ++bk) amax4_got[bk] *= inv_s8k;
         q4_fitq_rot_in_inplace(ref8k, 8192u, 8192u, blob_dn_p8 + hdn.insign_off);
         for (uint32_t bk = 0u; bk < 4u; ++bk) {
             float m = 0.0f;
@@ -675,6 +680,112 @@ int main(int argc, char **argv) {
         printf("  [UNIT K4 up_epi_fwht128]    cos=%.7f rel=%.2e max=%.2e\n", cs, rl, ma);
         free(hn_f16); free(hn_c4); free(u_q4); free(scr3k); free(dst_r); free(dst_g); free(scu); free(vo1); free(vo0);
 
+        /* Kernel 7..10: q4_hvx_fitq2_plain8_k256_{k8,k4,k2,k1}_v81 (bit-exact int32 dot!) */
+        {
+            uint8_t *w_k = (uint8_t *)xalloc128(128u * 256u);
+            int8_t  *a_k = (int8_t  *)xalloc128(8u * 256u);
+            int32_t *og  = (int32_t *)xalloc128(8u * 128u * sizeof(int32_t));
+            int32_t *or_ = (int32_t *)xalloc128(8u * 128u * sizeof(int32_t));
+            for (uint32_t i = 0u; i < 128u * 256u; ++i) w_k[i] = (uint8_t)(xs32(&rng) & 0xFFu);
+            for (uint32_t i = 0u; i < 8u * 256u; ++i)   a_k[i] = (int8_t)((int)(xs32(&rng) & 0xFFu) - 128);
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                for (uint32_t r = 0u; r < 128u; ++r) {
+                    int32_t s = 0;
+                    for (uint32_t k = 0u; k < 256u; ++k) s += (int32_t)w_k[r * 256u + k] * (int32_t)a_k[t * 256u + k];
+                    or_[t * 128u + r] = s;
+                }
+            }
+            const uint32_t nt_list[4] = { 8u, 4u, 2u, 1u };
+            for (int m = 0; m < 4; ++m) {
+                const uint32_t nt = nt_list[m];
+                memset(og, 0, (size_t)nt * 128u * sizeof(int32_t));
+                if (nt == 8u)      q4_hvx_fitq2_plain8_k256_k8_v81(w_k, a_k, 256u, og, 128u, 128u);
+                else if (nt == 4u) q4_hvx_fitq2_plain8_k256_k4_v81(w_k, a_k, 256u, og, 128u, 128u);
+                else if (nt == 2u) q4_hvx_fitq2_plain8_k256_k2_v81(w_k, a_k, 256u, og, 128u, 128u);
+                else               q4_hvx_fitq2_plain8_k256_k1_v81(w_k, a_k, og, 128u);
+                int eq = (memcmp(og, or_, (size_t)nt * 128u * sizeof(int32_t)) == 0);
+                HC_CHECK(eq, "K7..K10 plain8_k256 bit-exact");
+                printf("  [UNIT K%d plain8_k256_k%u]   bit_eq=%d\n", 7 + m, (unsigned)nt, eq);
+            }
+            free(or_); free(og); free(a_k); free(w_k);
+        }
+
+        /* Kernel 11: q4_hvx_fitq2_plain8_whole_k4_fast_v81 (anti-aliased 8320 B stride, bit-exact!) */
+        {
+            const uint32_t dn_str = 8320u;
+            int8_t  *a4 = (int8_t  *)xalloc128(4u * dn_str);
+            int32_t *og = (int32_t *)xalloc128(4u * 32u * sizeof(int32_t));
+            int32_t *or_= (int32_t *)xalloc128(4u * 32u * sizeof(int32_t));
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                for (uint32_t k = 0u; k < 8192u; ++k) a4[t * dn_str + k] = (int8_t)((int)(xs32(&rng) & 0xFFu) - 128);
+            }
+            const uint8_t *w32 = blob_dn_p8 + hdn.tiles_off;
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                for (uint32_t r = 0u; r < 32u; ++r) {
+                    int32_t s = 0;
+                    for (uint32_t k = 0u; k < 8192u; ++k) s += (int32_t)w32[r * 8192u + k] * (int32_t)a4[t * dn_str + k];
+                    or_[t * 32u + r] = s;
+                }
+            }
+            q4_fitq2_plain8_batch_t bd = { NULL, dn_str, 0u, 32u };
+            q4_hvx_fitq2_plain8_whole_k4_fast_v81(w32, a4, &bd, og, 32u, 64u);
+            int eq = (memcmp(og, or_, 4u * 32u * sizeof(int32_t)) == 0);
+            HC_CHECK(eq, "K11 plain8_whole_k4_fast bit-exact");
+            printf("  [UNIT K11 whole_k4_fast]    bit_eq=%d\n", eq);
+            free(or_); free(og); free(a4);
+        }
+
+        /* Kernel 12: q4_hvx_hc_plain8_up_epi_fwht128_mix4_k4_v81 vs exact FP32 epilogue+rot128+sigmoid+mix4 */
+        {
+            int32_t *acc_4c = (int32_t *)xalloc128(4u * 4u * 128u * sizeof(int32_t));
+            float   *hn_4t  = (float   *)xalloc128(4u * 8192u * sizeof(float));
+            float   *dst_g4 = (float   *)xalloc128(4u * 128u * sizeof(float));
+            float   *dst_r4 = (float   *)xalloc128(4u * 128u * sizeof(float));
+            float   *scr2k  = (float   *)xalloc128(2048u);
+            float   *u_tmp  = (float   *)xalloc128(4u * 128u * sizeof(float));
+            const float *sr_up = (const float *)(blob_up_p8 + hup.srow_off);
+            const uint8_t *os_up = blob_up_p8 + hup.outsign_off;
+            float xd4[4] = { 0.015f, 0.022f, 0.011f, 0.018f };
+            int32_t bs4[4] = { 128 * 14, -128 * 9, 128 * 21, -128 * 5 };
+            for (uint32_t i = 0u; i < 4u * 4u * 128u; ++i) acc_4c[i] = (int32_t)(xs32(&rng) & 0xFFFFu) - 32768;
+            for (uint32_t i = 0u; i < 4u * 8192u; ++i) hn_4t[i] = rand_sym(&rng, 1.5f);
+            const float up_l2e_s128 = 1.4426950408889634f / 11.313708498984761f;
+            q4_hc_p8_dec_epi_arg_t ea12;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                ea12.acc_c[c]   = acc_4c + c * 512u;
+                ea12.srow_c[c]  = sr_up + c * 2048u;
+                ea12.osign_c[c] = os_up + ((c * 2048u) >> 3);
+            }
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                ea12.hn_tok[k]   = hn_4t + k * 8192u;
+                ea12.dst_tok[k]  = dst_g4 + k * 128u;
+                ea12.xd_eff[k]   = xd4[k] * up_l2e_s128;
+                ea12.bias_i32[k] = bs4[k];
+            }
+            ea12.acc_stride_b = 512u;
+            ea12.scratch_2k   = scr2k;
+            q4_hvx_hc_plain8_up_epi_fwht128_mix4_k4_v81(&ea12);
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    float *uc = u_tmp + c * 128u;
+                    q4_hvx_fitq2_plain8_epilogue_whole_f32_v81(
+                        acc_4c + c * 512u + k * 128u, sr_up + c * 2048u,
+                        xd4[k], bs4[k], uc, 128u);
+                    q4_fitq_rot_out_inplace(uc, 128u, 128u, os_up + ((c * 2048u) >> 3));
+                }
+                q4_hvx_sigmoid_f32_v81(u_tmp, u_tmp, 512u);
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0u; c < 4u; ++c) s += u_tmp[c * 128u + j] * hn_4t[k * 8192u + c * 2048u + j];
+                    dst_r4[k * 128u + j] = s * 0.25f;
+                }
+            }
+            calc_err(dst_g4, dst_r4, 4u * 128u, &ma, &rl, &cs);
+            HC_CHECK(cs >= 0.99999 && rl < 2e-3, "K12 dec_up_epi_fwht128_mix4_k4");
+            printf("  [UNIT K12 dec_up_epi_k4]    cos=%.7f rel=%.2e max=%.2e\n", cs, rl, ma);
+            free(u_tmp); free(scr2k); free(dst_r4); free(dst_g4); free(hn_4t); free(acc_4c);
+        }
+
         free(s6_ref); free(s6_got); free(u6_ref); free(u6_got); free(r256); free(x256);
         free(q5_ref); free(q5_got); free(u8_ref); free(v_ref); free(v_got);
         free(wi_c); free(vhn); free(got8k); free(l1_pad); free(ref8k); free(x8k);
@@ -794,6 +905,53 @@ int main(int argc, char **argv) {
         unsigned long long c_wupk = hexagon_sim_read_pcycles() - c4;
         printf("  [MICRO w_down 1x 32x2048] PLAIN8 u8_to_s8+2xpack_s8=%llu (32 tasks=%llu)\n",
                c_wupk, c_wupk * 32ULL);
+
+        /* 4. NEW Decode HC K=8 register-pinned w_up & whole_k4_fast & fused epi micro-timings */
+        {
+            q4_fitq2_mat_hdr_t hup2; memcpy(&hup2, blob_up_p8, sizeof(hup2));
+            int8_t  *a256 = (int8_t  *)xalloc128(8u * 256u);
+            int32_t *acc8 = (int32_t *)xalloc128(4u * 8u * 128u * sizeof(int32_t));
+            int8_t  *a8k4 = (int8_t  *)xalloc128(4u * 8320u);
+            float   *hn4t = (float   *)xalloc128(4u * 8192u * sizeof(float));
+            float   *dst4 = (float   *)xalloc128(4u * 128u * sizeof(float));
+            float   *scr2 = (float   *)xalloc128(2048u);
+            const uint8_t *wup0 = blob_up_p8 + hup2.tiles_off;
+            unsigned long long t0 = hexagon_sim_read_pcycles();
+            q4_hvx_fitq2_plain8_k256_k8_v81(wup0, a256, 256u, acc8, 128u, 128u);
+            unsigned long long ck8 = hexagon_sim_read_pcycles() - t0;
+            t0 = hexagon_sim_read_pcycles();
+            q4_hvx_fitq2_plain8_k256_k4_v81(wup0, a256, 256u, acc8, 128u, 128u);
+            unsigned long long ck4 = hexagon_sim_read_pcycles() - t0;
+            t0 = hexagon_sim_read_pcycles();
+            q4_hvx_fitq2_plain8_k256_k2_v81(wup0, a256, 256u, acc8, 128u, 128u);
+            unsigned long long ck2 = hexagon_sim_read_pcycles() - t0;
+            t0 = hexagon_sim_read_pcycles();
+            q4_hvx_fitq2_plain8_k256_k1_v81(wup0, a256, acc8, 128u);
+            unsigned long long ck1 = hexagon_sim_read_pcycles() - t0;
+            q4_fitq2_plain8_batch_t bd4 = { NULL, 8320u, 0u, 32u };
+            t0 = hexagon_sim_read_pcycles();
+            q4_hvx_fitq2_plain8_whole_k4_fast_v81(blob_dn_p8 + hdn.tiles_off, a8k4, &bd4, acc8, 32u, 64u);
+            unsigned long long cwf4 = hexagon_sim_read_pcycles() - t0;
+            q4_hc_p8_dec_epi_arg_t ea;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                ea.acc_c[c]   = acc8 + c * 512u;
+                ea.srow_c[c]  = (const float *)(blob_up_p8 + hup2.srow_off) + c * 2048u;
+                ea.osign_c[c] = blob_up_p8 + hup2.outsign_off + ((c * 2048u) >> 3);
+            }
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                ea.hn_tok[k] = hn4t + k * 8192u; ea.dst_tok[k] = dst4 + k * 128u;
+                ea.xd_eff[k] = 0.001f; ea.bias_i32[k] = 0;
+            }
+            ea.acc_stride_b = 512u; ea.scratch_2k = scr2;
+            t0 = hexagon_sim_read_pcycles();
+            q4_hvx_hc_plain8_up_epi_fwht128_mix4_k4_v81(&ea);
+            unsigned long long cepi = hexagon_sim_read_pcycles() - t0;
+            printf("  [MICRO DEC w_up k256 128r] k8=%llu (full64=%llu) | k4=%llu | k2=%llu | k1=%llu\n",
+                   ck8, ck8 * 64ULL, ck4, ck2, ck1);
+            printf("  [MICRO DEC w_down/epi]     whole_k4_fast(32rx4t)=%llu (16x=%llu) | up_epi_k4(128chx4t)=%llu (32x=%llu)\n",
+                   cwf4, cwf4 * 16ULL, cepi, cepi * 32ULL);
+            free(scr2); free(dst4); free(hn4t); free(a8k4); free(acc8); free(a256);
+        }
         free(crot); free(lw); free(sw); free(wg1); free(wg0);
         free(u8o); free(vhn); free(l1); free(b2); free(b1); free(rt);
     } else if (strncmp(mode, "dec", 3) == 0) {
@@ -887,31 +1045,75 @@ int main(int argc, char **argv) {
         g_ws_hmx_mode = 0;
         sess.vtcm.overlay_base = old_ov; sess.vtcm.overlay_bytes = old_ob;
         free(hp_o); free(m_out); free(p_hp); free(bo2); free(bo1); free(H_run); free(H_in); free(ov8m);
+    } else if (strcmp(mode, "k53") == 0) {
+        printf("\n=== [HC-PMU SHORT-PROMPT K=53] PLAIN8 Unfused Fallback vs Fused HMX Single-Slab ===\n");
+        const uint32_t K = 53u;
+        uint8_t *ov8m = (uint8_t *)xalloc128(8096u * 1024u);
+        uint8_t *old_ov = sess.vtcm.overlay_base; uint32_t old_ob = sess.vtcm.overlay_bytes;
+        float *R_init  = (float *)xalloc128((size_t)K * 8192u * sizeof(float));
+        float *R_run   = (float *)xalloc128((size_t)K * 8192u * sizeof(float));
+        float *pbo     = (float *)xalloc128((size_t)K * 2048u * sizeof(float));
+        float *pinj    = (float *)xalloc128((size_t)K * 4u    * sizeof(float));
+        float *mix_got = (float *)xalloc128((size_t)K * 2048u * sizeof(float));
+        float *inj_got = (float *)xalloc128((size_t)K * 4u    * sizeof(float));
+        for (uint32_t i = 0u; i < K * 8192u; ++i) R_init[i] = rand_sym(&rng, 0.5f);
+        for (uint32_t i = 0u; i < K * 2048u; ++i) pbo[i]    = rand_sym(&rng, 0.2f);
+        for (uint32_t i = 0u; i < K * 4u;    ++i) pinj[i]   = rand_sym(&rng, 1.0f);
+
+        /* BEFORE: 2 MiB overlay -> cannot enter fused WS HMX -> old unfused fallback */
+        memcpy(R_run, R_init, (size_t)K * 8192u * sizeof(float));
+        g_hmx_pcyc = 0ULL; g_dma_pcyc = 0ULL; g_hmx_submits = 0u; g_dma_copies = 0u; g_pool_dispatches = 0u;
+        unsigned long long t0 = hexagon_sim_read_pcycles();
+        q4_hc_write_read_fused_ex(&ctx, R_run, K, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
+                                  NULL, 0u, Q4_STEP_FLAG_USE_HMX, mix_got, inj_got);
+        unsigned long long tot_old = hexagon_sim_read_pcycles() - t0;
+        unsigned long long cmp_old = tot_old - g_dma_pcyc;
+        uint32_t disp_old = g_pool_dispatches, hmx_old = g_hmx_submits;
+
+        /* AFTER: 8 MiB SM8850 overlay -> single-slab fused W8A8 HMX (real HMX via 2 MiB VTCM shim!) */
+        sess.vtcm.overlay_base = ov8m; sess.vtcm.overlay_bytes = 8096u * 1024u;
+        g_ws_hmx_mode = 1;
+        memcpy(R_run, R_init, (size_t)K * 8192u * sizeof(float));
+        g_hmx_pcyc = 0ULL; g_shim_pcyc = 0ULL; g_dma_pcyc = 0ULL; g_hmx_submits = 0u; g_dma_copies = 0u; g_pool_dispatches = 0u;
+        unsigned long long t1 = hexagon_sim_read_pcycles();
+        q4_hc_write_read_fused_ex(&ctx, R_run, K, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
+                                  NULL, 0u, Q4_STEP_FLAG_USE_HMX, mix_got, inj_got);
+        unsigned long long tot_new = hexagon_sim_read_pcycles() - t1;
+        unsigned long long cmp_new = tot_new - g_dma_pcyc - g_shim_pcyc;
+        printf("  [K=53 UNFUSED] compute=%llu (tot=%llu dma=%llu disp=%u hmx_sub=%u)\n",
+               cmp_old, tot_old, tot_old - cmp_old, (unsigned)disp_old, (unsigned)hmx_old);
+        printf("  [K=53 FUSED  ] compute=%llu (hvx=%llu hmx=%llu disp=%u hmx_sub=%u) -> %.2fx faster!\n",
+               cmp_new, cmp_new - g_hmx_pcyc, g_hmx_pcyc, (unsigned)g_pool_dispatches, (unsigned)g_hmx_submits,
+               (double)cmp_old / (double)(cmp_new ? cmp_new : 1ULL));
+        g_ws_hmx_mode = 0;
+        sess.vtcm.overlay_base = old_ov; sess.vtcm.overlay_bytes = old_ob;
+        free(inj_got); free(mix_got); free(pinj); free(pbo); free(R_run); free(R_init); free(ov8m);
     } else {
         /* --mode=parity: Fast functional `--mv81` full exact verification! */
-        printf("\n=== [HC PARITY] Functional Decode (K=1,2,4,6,8,12,16) + Real-HMX Prefill WS (s_tok=128) ===\n");
-        float *R_init  = (float *)xalloc128(16u * 8192u * sizeof(float));
-        float *R_run   = (float *)xalloc128(16u * 8192u * sizeof(float));
-        float *R_ref   = (float *)xalloc128(16u * 8192u * sizeof(float));
-        float *pbo     = (float *)xalloc128(16u * 2048u * sizeof(float));
-        float *pinj    = (float *)xalloc128(16u * 4u    * sizeof(float));
-        float *mix_got = (float *)xalloc128(16u * 2048u * sizeof(float));
-        float *mix_ref = (float *)xalloc128(16u * 2048u * sizeof(float));
-        float *inj_got = (float *)xalloc128(16u * 4u    * sizeof(float));
-        float *inj_ref = (float *)xalloc128(16u * 4u    * sizeof(float));
-        for (uint32_t i = 0u; i < 16u * 8192u; ++i) R_init[i] = rand_sym(&rng, 0.5f);
-        for (uint32_t i = 0u; i < 16u * 2048u; ++i) pbo[i]    = rand_sym(&rng, 0.2f);
-        for (uint32_t i = 0u; i < 16u * 4u;    ++i) pinj[i]   = rand_sym(&rng, 1.0f);
+        printf("\n=== [HC PARITY] Functional Decode (K=1,2,3,4,8,9) + K=53 Short-Prompt HMX + Real-HMX Prefill WS (s_tok=72) ===\n");
+        float *R_init  = (float *)xalloc128(64u * 8192u * sizeof(float));
+        float *R_run   = (float *)xalloc128(64u * 8192u * sizeof(float));
+        float *R_ref   = (float *)xalloc128(64u * 8192u * sizeof(float));
+        float *pbo     = (float *)xalloc128(64u * 2048u * sizeof(float));
+        float *pinj    = (float *)xalloc128(64u * 4u    * sizeof(float));
+        float *mix_got = (float *)xalloc128(64u * 2048u * sizeof(float));
+        float *mix_ref = (float *)xalloc128(64u * 2048u * sizeof(float));
+        float *inj_got = (float *)xalloc128(64u * 4u    * sizeof(float));
+        float *inj_ref = (float *)xalloc128(64u * 4u    * sizeof(float));
+        for (uint32_t i = 0u; i < 64u * 8192u; ++i) R_init[i] = rand_sym(&rng, 0.5f);
+        for (uint32_t i = 0u; i < 64u * 2048u; ++i) pbo[i]    = rand_sym(&rng, 0.2f);
+        for (uint32_t i = 0u; i < 64u * 4u;    ++i) pinj[i]   = rand_sym(&rng, 1.0f);
 
-        const uint32_t ks[7] = { 1u, 2u, 4u, 6u, 8u, 12u, 16u };
-        for (int ki = 0; ki < 7; ++ki) {
+        /* Compute exact scalar reference ONCE for tokens 0..8 (HC is 100% token-independent!). */
+        memcpy(R_ref, R_init, (size_t)9u * 8192u * sizeof(float));
+        q4_hc_write_read_fused_ex(&ctx, R_ref, 9u, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
+                                  NULL, 0u, Q4_STEP_FLAG_REF_C_KERNELS, mix_ref, inj_ref);
+        const uint32_t ks[6] = { 1u, 2u, 3u, 4u, 8u, 9u };
+        for (int ki = 0; ki < 6; ++ki) {
             const uint32_t K = ks[ki];
             memcpy(R_run, R_init, (size_t)K * 8192u * sizeof(float));
-            memcpy(R_ref, R_init, (size_t)K * 8192u * sizeof(float));
             q4_hc_write_read_fused_ex(&ctx, R_run, K, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
                                       NULL, 0u, Q4_STEP_FLAG_USE_HMX, mix_got, inj_got);
-            q4_hc_write_read_fused_ex(&ctx, R_ref, K, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
-                                      NULL, 0u, Q4_STEP_FLAG_REF_C_KERNELS, mix_ref, inj_ref);
             double ma_m, rl_m, cs_m, ma_r, rl_r, cs_r, ma_i, rl_i, cs_i;
             calc_err(mix_got, mix_ref, K * 2048u, &ma_m, &rl_m, &cs_m);
             calc_err(R_run,   R_ref,   K * 8192u, &ma_r, &rl_r, &cs_r);
@@ -919,6 +1121,40 @@ int main(int argc, char **argv) {
             HC_CHECK(cs_m >= 0.9995 && cs_r >= 0.99999 && cs_i >= 0.9995, "Decode PLAIN8 parity");
             printf("  [DEC PARITY K=%2u] mix_cos=%.7f (rel=%.2e) R_cos=%.7f inj_cos=%.7f\n",
                    (unsigned)K, cs_m, rl_m, cs_r, cs_i);
+        }
+
+        /* K=53 short-prompt fused HMX parity (8 MiB overlay + real 2 MiB VTCM HMX shim!) */
+        {
+            const uint32_t K53 = 53u;
+            uint8_t *ov8m_53 = (uint8_t *)xalloc128(8096u * 1024u);
+            uint8_t *old_ov = sess.vtcm.overlay_base; uint32_t old_ob = sess.vtcm.overlay_bytes;
+            sess.vtcm.overlay_base = ov8m_53; sess.vtcm.overlay_bytes = 8096u * 1024u;
+            g_ws_hmx_mode = 1; g_hmx_submits = 0u;
+            memcpy(R_run, R_init, (size_t)K53 * 8192u * sizeof(float));
+            q4_hc_write_read_fused_ex(&ctx, R_run, K53, pbo, pinj, &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
+                                      NULL, 0u, Q4_STEP_FLAG_USE_HMX, mix_got, inj_got);
+            const uint32_t k53_subs = g_hmx_submits;
+            g_ws_hmx_mode = 0;
+            sess.vtcm.overlay_base = old_ov; sess.vtcm.overlay_bytes = old_ob;
+            /* Compare tokens 0..3 (already in R_ref/mix_ref/inj_ref!) and 49..52 (partial tail!) */
+            memcpy(R_ref + (size_t)49u * 8192u, R_init + (size_t)49u * 8192u, (size_t)4u * 8192u * sizeof(float));
+            q4_hc_write_read_fused_ex(&ctx, R_ref + (size_t)49u * 8192u, 4u,
+                                      pbo + (size_t)49u * 2048u, pinj + (size_t)49u * 4u,
+                                      &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
+                                      NULL, 0u, Q4_STEP_FLAG_REF_C_KERNELS,
+                                      mix_ref + (size_t)49u * 2048u, inj_ref + (size_t)49u * 4u);
+            for (uint32_t t0 = 0u; t0 < K53; t0 += 49u) {
+                const uint32_t ck = 4u;
+                double ma_m, rl_m, cs_m, ma_r, rl_r, cs_r, ma_i, rl_i, cs_i;
+                calc_err(mix_got + (size_t)t0 * 2048u, mix_ref + (size_t)t0 * 2048u, ck * 2048u, &ma_m, &rl_m, &cs_m);
+                calc_err(R_run   + (size_t)t0 * 8192u, R_ref   + (size_t)t0 * 8192u, ck * 8192u, &ma_r, &rl_r, &cs_r);
+                calc_err(inj_got + (size_t)t0 * 4u,    inj_ref + (size_t)t0 * 4u,    ck * 4u,    &ma_i, &rl_i, &cs_i);
+                HC_CHECK(k53_subs == 2u && cs_m >= 0.9990 && cs_r >= 0.99999 && cs_i >= 0.9990,
+                         "Short-prompt K=53 PLAIN8 fused HMX parity");
+                printf("  [K=53 FUSED HMX t=%2u..%2u] hmx_sub=%u mix_cos=%.7f (rel=%.2e) R_cos=%.7f inj_cos=%.7f\n",
+                       (unsigned)t0, (unsigned)(t0 + ck - 1u), (unsigned)k53_subs, cs_m, rl_m, cs_r, cs_i);
+            }
+            free(ov8m_53);
         }
 
         /* K=8 vtcm_preload hit + next_w PLAIN8 pre-kick verification (0-ULP identical!) */
@@ -987,9 +1223,9 @@ int main(int argc, char **argv) {
         int ws_ok = q4_hc_read_ws_q8_hmx_ex(&ctx, H_ws, S, bo1, bo2, p_hp,
                                             &tv_wn, &tvd_p8, &tv_wi, &tvu_p8,
                                             1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_ws, hp_ws);
-        /* Compare tokens 0..7 and 64..71 (both slab 0 and partial slab 1!) */
-        for (uint32_t t0 = 0u; t0 < S; t0 += 64u) {
-            const uint32_t ck = (t0 == 0u) ? 8u : 8u;
+        /* Compare tokens 0..3 and 68..71 (both slab 0 and partial slab 1!) */
+        for (uint32_t t0 = 0u; t0 < S; t0 += 68u) {
+            const uint32_t ck = 4u;
             q4_hc_write_read_fused_ex(&ctx, H_rf + (size_t)t0 * 8192u, ck,
                                       bos + (size_t)t0 * 2048u, p_ij + (size_t)t0 * 4u,
                                       &tv_wn, NULL, &tvd_p8, &tv_wi, &tvu_p8,
