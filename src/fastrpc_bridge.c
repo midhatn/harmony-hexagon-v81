@@ -7811,6 +7811,7 @@ struct q4_engine {
     _Atomic uint64_t    moe_policy_dsp_rpc_calls;
     _Atomic bool        ace_skip_enabled;
     _Atomic uint32_t    ace_token_flags;
+    _Atomic bool        ace_ar_auto_latched;
     q4_cecar_cfg_t      cecar_cfg;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
@@ -7902,6 +7903,9 @@ struct q4_engine {
     _Atomic uint64_t         sivf_blocks_indexed_total;
     _Atomic uint64_t         sivf_prefetched_pages_total;
 };
+
+static bool eng_ace_arabic_hard_disable_default(void);
+static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint32_t n_tok);
 
 static int load_rm_metadata(q4_engine_t *eng, const char *path) {
     FILE *f = fopen(path, "rb");
@@ -13224,7 +13228,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     q4_ace_ctx_t *uctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
                     if (uctx) {
                         q4_ace_cfg_t preset;
-                        q4_ace_cfg_real_qwen4_preset(&preset, false);
+                        q4_ace_cfg_real_qwen4_preset(&preset, eng_ace_arabic_hard_disable_default());
                         if (q4_ace_ctx_init_uniform(uctx, &preset) == Q4_ACE_OK) {
                             eng->ace_ctx = uctx;
                             if (eng->ecache) (void)q4_ecache_bind_ace_gsp(eng->ecache, uctx);
@@ -19049,6 +19053,10 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
     eng->hist_len        = 0u;
     eng->verify_pending_k = 0u;
     eng->last_ngram[0] = eng->last_ngram[1] = eng->last_ngram[2] = -1;
+    if (atomic_exchange_explicit(&eng->ace_ar_auto_latched, false, memory_order_acq_rel)) {
+        const uint32_t cur_tf = atomic_load_explicit(&eng->ace_token_flags, memory_order_acquire);
+        q4_engine_set_ace_token_flags(eng, cur_tf & ~Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
+    }
     return 0;
 }
 
@@ -19701,6 +19709,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                                bool *out_used_inline) {
     if (out_used_inline) *out_used_inline = false;
     if (!eng || !tokens || n_tok == 0) return -1;
+    eng_ace_observe_tokens(eng, tokens, n_tok);
     if (tree != NULL) {
         const bool tree_ok = (eng->dsp_ring_active && ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) == 0u))
                            ? q4_tree_validate(tree)
@@ -20571,6 +20580,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
         if (chunk_lens[ci] == 0u || chunk_lens[ci] > Q4_LIVE_MAX_BATCH_K) return -1;
         total_tok += chunk_lens[ci];
     }
+    eng_ace_observe_tokens(eng, tokens, total_tok);
     if (atomic_load_explicit(&eng->power_mode, memory_order_acquire) == 0u) {
         (void)q4_engine_set_power_mode(eng, 1u);
     } else {
@@ -21596,6 +21606,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
                                         bool *out_used_greedy_inline) {
     if (out_used_greedy_inline) *out_used_greedy_inline = false;
     if (!q4_engine_supports_two_pass(eng) || !tokens || total_tok == 0u) return -1;
+    eng_ace_observe_tokens(eng, tokens, total_tok);
 
     const uint32_t arena_ks = eng->two_pass_arena.layout.k_super;
     const uint32_t k_super  = (eng->two_pass_effective_k_super != 0u &&
@@ -25770,7 +25781,7 @@ int q4_engine_attach_ace_gsp(q4_engine_t *eng,
     q4_ace_cfg_t preset;
     const q4_ace_cfg_t *use_cfg = cfg_override;
     if (!use_cfg) {
-        q4_ace_cfg_real_qwen4_preset(&preset, false);
+        q4_ace_cfg_real_qwen4_preset(&preset, eng_ace_arabic_hard_disable_default());
         if (full_res) {
             preset.ram_resident_mode = true;
         }
@@ -25865,7 +25876,7 @@ static void eng_moe_fill_policy_desc(const q4_engine_t *eng,
     if (eng->ace_ctx && eng->ace_ctx->initialized) {
         acfg = eng->ace_ctx->cfg;
     } else {
-        q4_ace_cfg_real_qwen4_preset(&acfg, false);
+        q4_ace_cfg_real_qwen4_preset(&acfg, eng_ace_arabic_hard_disable_default());
     }
     const bool ace_on = (!full_res) &&
                         atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire) &&
@@ -26049,7 +26060,7 @@ int q4_engine_set_ace_skip(q4_engine_t *eng, bool enable) {
         q4_ace_ctx_t *uctx = (q4_ace_ctx_t *)calloc(1u, sizeof(q4_ace_ctx_t));
         if (!uctx) return -1;
         q4_ace_cfg_t preset;
-        q4_ace_cfg_real_qwen4_preset(&preset, false);
+        q4_ace_cfg_real_qwen4_preset(&preset, eng_ace_arabic_hard_disable_default());
         if (q4_ace_ctx_init_uniform(uctx, &preset) != Q4_ACE_OK) {
             free(uctx);
             return -1;
@@ -26061,8 +26072,62 @@ int q4_engine_set_ace_skip(q4_engine_t *eng, bool enable) {
     return q4_engine_sync_moe_policy_dsp(eng);
 }
 
+static bool eng_ace_arabic_hard_disable_default(void) {
+    const char *v = getenv("Q4_ACE_ARABIC_HARD_DISABLE");
+    if (v && v[0]) {
+        if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
+            strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 || strcmp(v, "soft") == 0) {
+            return false;
+        }
+        if (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "ON") == 0 ||
+            strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0 || strcmp(v, "hard") == 0) {
+            return true;
+        }
+    }
+    return true; /* Default ON: Sacred Arabic/Quran turns never skip experts */
+}
+
+static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint32_t n_tok) {
+    if (!eng || !tokens || n_tok == 0u || !eng->tok) return;
+    if (!atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) return;
+    const uint32_t cur = atomic_load_explicit(&eng->ace_token_flags, memory_order_acquire);
+    if ((cur & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) return;
+    uint8_t prev_lead = 0u;
+    for (uint32_t i = 0u; i < n_tok; ++i) {
+        const int32_t tid = tokens[i];
+        if (tid < 0) {
+            prev_lead = 0u;
+            continue;
+        }
+        const uint8_t *piece = NULL;
+        const size_t plen = q4_tok_piece(eng->tok, tid, &piece);
+        if (!piece || plen == 0u) {
+            prev_lead = 0u;
+            continue;
+        }
+        bool is_ar = false, has_tash = false;
+        if (q4_8gb_utf8_classify_arabic(piece, plen, &is_ar, &has_tash, NULL)) {
+            atomic_store_explicit(&eng->ace_ar_auto_latched, true, memory_order_release);
+            q4_engine_set_ace_token_flags(eng, cur | Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
+            return;
+        }
+        if (prev_lead != 0u && plen == 1u && (piece[0] & 0xC0u) == 0x80u) {
+            const uint8_t pair[2] = { prev_lead, piece[0] };
+            if (q4_8gb_utf8_classify_arabic(pair, 2u, &is_ar, &has_tash, NULL)) {
+                atomic_store_explicit(&eng->ace_ar_auto_latched, true, memory_order_release);
+                q4_engine_set_ace_token_flags(eng, cur | Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
+                return;
+            }
+        }
+        prev_lead = (plen == 1u && (piece[0] & 0xFCu) == 0xD8u) ? piece[0] : 0u;
+    }
+}
+
 void q4_engine_set_ace_token_flags(q4_engine_t *eng, uint32_t token_flags) {
     if (!eng) return;
+    if ((token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) == 0u) {
+        atomic_store_explicit(&eng->ace_ar_auto_latched, false, memory_order_release);
+    }
     const uint32_t prev = atomic_exchange_explicit(&eng->ace_token_flags, token_flags,
                                                    memory_order_acq_rel);
     if (prev != token_flags &&

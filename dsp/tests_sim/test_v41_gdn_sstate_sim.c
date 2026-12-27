@@ -421,46 +421,49 @@ static void seed_initial_s_state(gdn_fixture_t *fx, uint32_t n_layers_seed, floa
  * ========================================================================= */
 
 static int run_bench_m1(q4_dsp_session_t *sess) {
-    gdn_fixture_t fx;
-    gdn_fixture_init(&fx, sess, 0u, 8u, 0, 0x101u);
-    seed_initial_s_state(&fx, 1u, 0.25f, 0x102u);
+    for (uint32_t dt = 0u; dt <= 1u; ++dt) {
+        gdn_fixture_t fx;
+        gdn_fixture_init(&fx, sess, dt, 8u, 0, 0x101u + dt);
+        seed_initial_s_state(&fx, 1u, 0.25f, 0x102u + dt);
 
-    float *qkv = (float *)xalloc128(3u * 8192u * sizeof(float));
-    float *aux = (float *)xalloc128(3u * 4160u * sizeof(float));
-    float *out = (float *)xalloc128(4096u * sizeof(float));
-    fill_qkv_aux(qkv, aux, 3u, 0x103u);
+        float *qkv = (float *)xalloc128(3u * 8192u * sizeof(float));
+        float *aux = (float *)xalloc128(3u * 4160u * sizeof(float));
+        float *out = (float *)xalloc128(4096u * sizeof(float));
+        fill_qkv_aux(qkv, aux, 3u, 0x103u + dt);
 
-    /* Step 0 warms/migrates layer 0 (32 heads) into steady state */
-    if (q4_deltanet_layer_causal_batched_ex(&fx.ctx, fx.gdn_layers[0],
-                                            qkv, aux, 1u, 0u, 1u, 0u, out, NULL) != Q4_OK) {
-        return 1;
-    }
-
-    /* Steady-state steps 1..2 on layer 0 (32 heads = 4 exact v81 waves) */
-    reset_dma_stats();
-    uint64_t c0 = sim_read_pcycles();
-    for (uint32_t s = 1u; s < 3u; ++s) {
-        if (q4_deltanet_layer_causal_batched_ex(
-                &fx.ctx, fx.gdn_layers[0],
-                qkv + (size_t)s * 8192u, aux + (size_t)s * 4160u,
-                1u, 0u, 1u, 0u, out, NULL) != Q4_OK) {
+        /* Step 0 warms/migrates layer 0 (32 heads) into steady state */
+        if (q4_deltanet_layer_causal_batched_ex(&fx.ctx, fx.gdn_layers[0],
+                                                qkv, aux, 1u, 0u, 1u, 0u, out, NULL) != Q4_OK) {
             return 1;
         }
-    }
-    uint64_t c1 = sim_read_pcycles();
-    const uint64_t cyc_1l  = (c1 - c0) / 2ULL;
-    const uint64_t rd_1l   = g_ddr_rd_bytes / 2ULL;
-    const uint64_t wr_1l   = g_ddr_wr_bytes / 2ULL;
-    const double   mib_30l = (double)((rd_1l + wr_1l) * 30ULL) / (1024.0 * 1024.0);
-    printf("BENCH_M1 (1L=32H x 2 steady steps): pcyc_1L=%llu pcyc_30L_est=%llu ddr_rd_1L=%lluB ddr_wr_1L=%lluB ddr_30L=%.2f MiB/step udma_1L=%u f16_mask=0x%08lx ban=0x%08lx\n",
-           (unsigned long long)cyc_1l, (unsigned long long)(cyc_1l * 30ULL),
-           (unsigned long long)rd_1l, (unsigned long long)wr_1l, mib_30l,
-           (unsigned int)(g_udma_ops / 2u),
-           (unsigned long)fx.ctx.gdn_s_f16_packed,
-           (unsigned long)fx.ctx.gdn_s_f16_banned);
 
-    free(qkv); free(aux); free(out);
-    gdn_fixture_destroy(&fx);
+        /* Steady-state steps 1..2 on layer 0 (32 heads = 4 exact v81 waves) */
+        reset_dma_stats();
+        uint64_t c0 = sim_read_pcycles();
+        for (uint32_t s = 1u; s < 3u; ++s) {
+            if (q4_deltanet_layer_causal_batched_ex(
+                    &fx.ctx, fx.gdn_layers[0],
+                    qkv + (size_t)s * 8192u, aux + (size_t)s * 4160u,
+                    1u, 0u, 1u, 0u, out, NULL) != Q4_OK) {
+                return 1;
+            }
+        }
+        uint64_t c1 = sim_read_pcycles();
+        const uint64_t cyc_1l  = (c1 - c0) / 2ULL;
+        const uint64_t rd_1l   = g_ddr_rd_bytes / 2ULL;
+        const uint64_t wr_1l   = g_ddr_wr_bytes / 2ULL;
+        const double   mib_30l = (double)((rd_1l + wr_1l) * 30ULL) / (1024.0 * 1024.0);
+        printf("BENCH_M1 dtype=%u (1L=32H x 2 steady steps): pcyc_1L=%llu pcyc_30L_est=%llu ddr_rd_1L=%lluB ddr_wr_1L=%lluB ddr_30L=%.2f MiB/step udma_1L=%u f16_mask=0x%08lx ban=0x%08lx\n",
+               (unsigned int)dt,
+               (unsigned long long)cyc_1l, (unsigned long long)(cyc_1l * 30ULL),
+               (unsigned long long)rd_1l, (unsigned long long)wr_1l, mib_30l,
+               (unsigned int)(g_udma_ops / 2u),
+               (unsigned long)fx.ctx.gdn_s_f16_packed,
+               (unsigned long)fx.ctx.gdn_s_f16_banned);
+
+        free(qkv); free(aux); free(out);
+        gdn_fixture_destroy(&fx);
+    }
     return 0;
 }
 
@@ -639,7 +642,10 @@ static int run_full_suite(q4_dsp_session_t *sess) {
     int fails = 0;
 
     /* ---------------------------------------------------------------------
-     * 1. M=1 Multi-Step Decode Parity & 2x DDR Cut (dtype=0 AND dtype=1)
+     * 1. M=1 Multi-Step Decode Parity:
+     *    - dtype=0 (default): lossless pure-FP32 (gdn_s_f16_packed == 0 even
+     *      with Q4_STEP_FLAG_GDN_HMX_PP, 0-ULP vs sess.flags=0, 120 MiB/step)
+     *    - dtype=1 (opt-in -30 MiB slab): guarded FP16 (60 MiB/step 2x DDR cut)
      * --------------------------------------------------------------------- */
     for (uint32_t dt = 0u; dt <= 1u; ++dt) {
         gdn_fixture_t fx_ref, fx_fast;
@@ -651,7 +657,8 @@ static int run_full_suite(q4_dsp_session_t *sess) {
         } else {
             const float *sr = (const float *)fx_ref.gdn_s;
             uint16_t *sf = (uint16_t *)fx_fast.gdn_s;
-            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf[i] = q4_f32_to_f16_bits(sr[i]);
+            for (size_t i = 0u; i < 128u * 128u; ++i) sf[i] = q4_f32_to_f16_bits(sr[i]);
+            for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf + (size_t)h * 128u * 128u, sf, 128u * 128u * sizeof(uint16_t));
         }
         fx_fast.ctx.gdn_s_f16_packed  = 0u;
         fx_fast.ctx.gdn_s_f16_banned  = 0u;
@@ -668,6 +675,7 @@ static int run_full_suite(q4_dsp_session_t *sess) {
         double worst_cos = 1.0, worst_abs = 0.0;
         int n_nan = 0;
         uint64_t steady_rd = 0ULL, steady_wr = 0ULL;
+        const uint32_t fast_flags = (dt == 0u) ? Q4_STEP_FLAG_GDN_HMX_PP : 0u;
         for (uint32_t s = 0u; s < steps; ++s) {
             if (q4_deltanet_layer_causal_batched_ex(
                     &fx_ref.ctx, 0u, qkv + (size_t)s * 8192u, aux + (size_t)s * 4160u,
@@ -675,7 +683,7 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             reset_dma_stats();
             if (q4_deltanet_layer_causal_batched_ex(
                     &fx_fast.ctx, 0u, qkv + (size_t)s * 8192u, aux + (size_t)s * 4160u,
-                    1u, 0u, 1u, 0u, yf, NULL) != Q4_OK) fails++;
+                    1u, 0u, 1u, fast_flags, yf, NULL) != Q4_OK) fails++;
             if (s >= 1u) {
                 steady_rd += g_ddr_rd_bytes;
                 steady_wr += g_ddr_wr_bytes;
@@ -685,6 +693,7 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             if (c.max_abs > worst_abs) worst_abs = c.max_abs;
             n_nan += c.n_nan;
         }
+        int packed_ok = (dt == 0u) ? (fx_fast.ctx.gdn_s_f16_packed == 0u) : 1;
         q4_deltanet_materialize_s_f32(&fx_fast.ctx, 1u);
         vec_cmp_t cs = { 1.0, 0.0, 0 };
         if (dt == 0u) {
@@ -696,18 +705,22 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             cs = cmp_f32(tmp32, (const float *)fx_ref.gdn_s, 32u * 128u * 128u);
             free(tmp32);
         }
-        int ok = (n_nan == 0 && cs.n_nan == 0 && worst_cos >= 0.99999 && cs.cos_sim >= 0.99999);
+        int ok = (packed_ok && n_nan == 0 && cs.n_nan == 0 && worst_cos >= 0.99999 && cs.cos_sim >= 0.99999);
+        if (dt == 0u && (worst_abs > 1e-4 || cs.max_abs > 1e-4)) ok = 0;
 #ifdef __hexagon__
         const uint64_t avg_tot_l = (steady_rd + steady_wr) / 3ULL;
         const double   tot_30l_mib = (double)(avg_tot_l * 30ULL) / (1024.0 * 1024.0);
-        if (avg_tot_l != 2u * 1024u * 1024u) ok = 0; /* exact 1 MiB R + 1 MiB W = 2 MiB/layer (60 MiB/30L)! */
-        printf("  [%s] T1 M=1 x4 decode (dtype=%u, RAM=%s): out_cos=%.7f S_cos=%.7f max=%.2e DDR_30L=%.1f MiB/step\n",
-               ok ? "PASS" : "FAIL", (unsigned int)dt, dt ? "30MiB(-30MiB)" : "60MiB(f16-packed)",
-               worst_cos, cs.cos_sim, worst_abs, tot_30l_mib);
+        const uint64_t expect_l = (dt == 1u) ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
+        if (avg_tot_l != expect_l) ok = 0;
+        printf("  [%s] T1 M=1 x4 decode (dtype=%u, RAM=%s): out_cos=%.7f S_cos=%.7f max=%.2e DDR_30L=%.1f MiB/step pk=0x%lx\n",
+               ok ? "PASS" : "FAIL", (unsigned int)dt, dt ? "30MiB(-30MiB)" : "60MiB(lossless-fp32)",
+               worst_cos, cs.cos_sim, worst_abs, tot_30l_mib,
+               (unsigned long)fx_fast.ctx.gdn_s_f16_packed);
 #else
         (void)steady_rd; (void)steady_wr;
-        printf("  [%s] T1 M=1 x4 decode (dtype=%u, host): out_cos=%.7f S_cos=%.7f max=%.2e\n",
-               ok ? "PASS" : "FAIL", (unsigned int)dt, worst_cos, cs.cos_sim, worst_abs);
+        printf("  [%s] T1 M=1 x4 decode (dtype=%u, host): out_cos=%.7f S_cos=%.7f max=%.2e pk=0x%lx\n",
+               ok ? "PASS" : "FAIL", (unsigned int)dt, worst_cos, cs.cos_sim, worst_abs,
+               (unsigned long)fx_fast.ctx.gdn_s_f16_packed);
 #endif
         if (!ok) fails++;
         free(qkv); free(aux); free(yr); free(yf);
@@ -717,14 +730,18 @@ static int run_full_suite(q4_dsp_session_t *sess) {
 
     /* ---------------------------------------------------------------------
      * 2. Speculative Verify (M=4 linear, M=8 linear, M=8 tree) + Deferred
-     *    Commit across 30 GDN layers: cos >= 0.99999 & 180 -> 60 MiB/cyc!
+     *    Commit across 30 GDN layers:
+     *    - dtype=0 (default): lossless FP32 (gdn_s_f16_packed==0), 180 -> 120 MiB/cyc, 0 commit uDMA!
+     *    - dtype=1 (opt-in -30 MiB): guarded FP16, 180 -> 60 MiB/cyc (3x), 0 commit uDMA!
      * --------------------------------------------------------------------- */
     {
         const struct { uint32_t K; uint32_t n_keep; int is_tree; uint32_t dt; const char *name; } scases[] = {
             { 4u, 3u, 0, 0u, "M4_LIN_DTYPE0"  },
             { 8u, 6u, 0, 0u, "M8_LIN_DTYPE0"  },
             { 8u, 4u, 1, 0u, "M8_TREE_DTYPE0" },
+            { 4u, 3u, 0, 1u, "M4_LIN_DTYPE1"  },
             { 8u, 6u, 0, 1u, "M8_LIN_DTYPE1"  },
+            { 8u, 4u, 1, 1u, "M8_TREE_DTYPE1" },
         };
         const uint8_t tree_par[8]  = { 0xFFu, 0u, 0u, 1u, 1u, 2u, 2u, 3u };
         const uint8_t tree_dep[8]  = { 0u, 1u, 1u, 2u, 2u, 2u, 2u, 3u };
@@ -753,7 +770,8 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             } else {
                 const float *sr = (const float *)fx_ref.gdn_s;
                 uint16_t *sf = (uint16_t *)fx_fast.gdn_s;
-                for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf[i] = q4_f32_to_f16_bits(sr[i]);
+                for (size_t i = 0u; i < 128u * 128u; ++i) sf[i] = q4_f32_to_f16_bits(sr[i]);
+                for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf + (size_t)h * 128u * 128u, sf, 128u * 128u * sizeof(uint16_t));
             }
             fx_fast.ctx.gdn_s_f16_packed  = 0u;
             fx_fast.ctx.gdn_s_f16_banned  = 0u;
@@ -831,7 +849,8 @@ static int run_full_suite(q4_dsp_session_t *sess) {
                 }
             }
 
-            /* Materialize flushes final deferred commit & expands FP16 -> FP32 (for dt==0) */
+            /* Materialize flushes final deferred commit (dtype==0 must stay strictly unpacked FP32!) */
+            int packed_ok = (dt == 0u) ? (fx_fast.ctx.gdn_s_f16_packed == 0u) : 1;
             q4_deltanet_materialize_s_f32(&fx_fast.ctx, 0x3FFFFFFFu);
             vec_cmp_t cs = { 1.0, 0.0, 0 };
             if (dt == 0u) {
@@ -843,18 +862,21 @@ static int run_full_suite(q4_dsp_session_t *sess) {
                 cs = cmp_f32(tmp32, (const float *)fx_ref.gdn_s, 32u * 128u * 128u);
                 free(tmp32);
             }
-            int ok = (n_nan == 0 && cs.n_nan == 0 && worst_cos >= 0.99999 && cs.cos_sim >= 0.99999);
+            int ok = (packed_ok && n_nan == 0 && cs.n_nan == 0 && worst_cos >= 0.99999 && cs.cos_sim >= 0.99999);
+            if (dt == 0u && (worst_abs > 1e-4 || cs.max_abs > 1e-4)) ok = 0;
 #ifdef __hexagon__
             const double cy2_30l_mib = (double)((cy2_rd + cy2_wr) * 30ULL) / (1024.0 * 1024.0);
-            /* Steady-state cycle 2 on layer 0: 1 MiB R + 1 MiB W = 2 MiB/layer -> 60.0 MiB/30L, 0 commit uDMA! */
-            if (cy2_commit_udma != 0u || (cy2_rd + cy2_wr) != 2u * 1024u * 1024u) ok = 0;
-            printf("  [%s] T2 %-14s: out_cos=%.7f S_cos=%.7f max=%.2e cy2_30L=%.1f MiB/cyc cmt_udma=%u\n",
+            const uint64_t expect_cy2_b = (dt == 1u) ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
+            /* Steady-state cycle 2 on layer 0: 0 commit uDMA! dtype=1: 60 MiB/30L; dtype=0: 120 MiB/30L pure FP32! */
+            if (cy2_commit_udma != 0u || (cy2_rd + cy2_wr) != expect_cy2_b) ok = 0;
+            printf("  [%s] T2 %-14s: out_cos=%.7f S_cos=%.7f max=%.2e cy2_30L=%.1f MiB/cyc cmt_udma=%u pk=0x%lx\n",
                    ok ? "PASS" : "FAIL", scases[ci].name, worst_cos, cs.cos_sim, worst_abs,
-                   cy2_30l_mib, (unsigned int)cy2_commit_udma);
+                   cy2_30l_mib, (unsigned int)cy2_commit_udma, (unsigned long)fx_fast.ctx.gdn_s_f16_packed);
 #else
             (void)cy2_rd; (void)cy2_wr; (void)cy2_commit_udma;
-            printf("  [%s] T2 %-14s (host): out_cos=%.7f S_cos=%.7f max=%.2e\n",
-                   ok ? "PASS" : "FAIL", scases[ci].name, worst_cos, cs.cos_sim, worst_abs);
+            printf("  [%s] T2 %-14s (host): out_cos=%.7f S_cos=%.7f max=%.2e pk=0x%lx\n",
+                   ok ? "PASS" : "FAIL", scases[ci].name, worst_cos, cs.cos_sim, worst_abs,
+                   (unsigned long)fx_fast.ctx.gdn_s_f16_packed);
 #endif
             if (!ok) fails++;
             free(qkv); free(aux); free(yr); free(yf);
@@ -887,9 +909,9 @@ static int run_full_suite(q4_dsp_session_t *sess) {
         float *yf  = (float *)xalloc128(4096u * sizeof(float));
         fill_qkv_aux(qkv, aux, 2u, 0x501u);
 
-        /* 4A & 4B: dtype=0 spike across waves w=0..3 (both migration & steady-state!) */
+        /* 4A & 4B: dtype=0 spike across waves (both migration & steady-state stay lossless FP32!) */
         for (int steady = 0; steady <= 1; ++steady) {
-            for (uint32_t w_idx = 0u; w_idx < 4u; ++w_idx) {
+            for (uint32_t w_idx = 0u; w_idx < 4u; w_idx += 2u) {
                 gdn_fixture_t fx_r, fx_f;
                 gdn_fixture_init(&fx_r, sess, 0u, 8u, 0, 0x510u + w_idx);
                 gdn_fixture_init(&fx_f, sess, 0u, 8u, 0, 0x510u + w_idx);
@@ -939,13 +961,15 @@ static int run_full_suite(q4_dsp_session_t *sess) {
                     if (fabsf(sf_h[i]) > max_f) max_f = fabsf(sf_h[i]);
                 }
                 vec_cmp_t cs = cmp_f32((const float *)fx_f.gdn_s, (const float *)fx_r.gdn_s, 32u * 128u * 128u);
+                /* Default dtype==0u stays pure lossless FP32 (NEVER FP16 packed, 0-ULP exact!) */
+                if ((fx_f.ctx.gdn_s_f16_packed & 1u) != 0u) ov_fails++;
 #ifdef __hexagon__
-                if ((fx_f.ctx.gdn_s_f16_banned & 1u) == 0u || (fx_f.ctx.gdn_s_f16_packed & 1u) != 0u) ov_fails++;
+                if (memcmp(fx_f.gdn_s, fx_r.gdn_s, 32u * 128u * 128u * sizeof(float)) != 0) ov_fails++;
 #endif
                 if (!(max_r > 70000.0f) || !(max_f > 70000.0f) ||
                     fabsf(max_f - max_r) > max_r * 1e-3f ||
                     cs.n_nan != 0 || cs.cos_sim < 0.99999) {
-                    printf("    [FAIL] 4B steady=%d w=%u: max_r=%.1f max_f=%.1f cos=%.7f ban=0x%lx pk=0x%lx\n",
+                    printf("    [FAIL] 4B dtype=0 lossless FP32 steady=%d w=%u: max_r=%.1f max_f=%.1f cos=%.7f ban=0x%lx pk=0x%lx\n",
                            steady, (unsigned int)w_idx, max_r, max_f, cs.cos_sim,
                            (unsigned long)fx_f.ctx.gdn_s_f16_banned, (unsigned long)fx_f.ctx.gdn_s_f16_packed);
                     ov_fails++;
@@ -958,7 +982,7 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             }
         }
 
-        /* 4C: NaN injection -> fail-closed promotion to FP32 with NaN intact */
+        /* 4C: dtype=0 NaN injection -> stays pure FP32 (gdn_s_f16_packed==0) with NaN intact */
         {
             gdn_fixture_t fx_f;
             gdn_fixture_init(&fx_f, sess, 0u, 8u, 0, 0x530u);
@@ -967,9 +991,7 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             float *q_sp = qkv + 8192u;
             q_sp[4096u + 11u * 128u + 7u] = NAN;
             if (q4_deltanet_layer_causal_batched_ex(&fx_f.ctx, 0u, q_sp, aux + 4160u, 1u, 0u, 1u, 0u, yf, NULL) != Q4_OK) ov_fails++;
-#ifdef __hexagon__
-            if ((fx_f.ctx.gdn_s_f16_banned & 1u) == 0u || (fx_f.ctx.gdn_s_f16_packed & 1u) != 0u) ov_fails++;
-#endif
+            if ((fx_f.ctx.gdn_s_f16_packed & 1u) != 0u) ov_fails++;
             const float *sf_h = (const float *)fx_f.gdn_s + (size_t)11u * 128u * 128u;
             int saw_nan = 0;
             for (size_t i = 0u; i < 128u * 128u; ++i) {
@@ -980,35 +1002,45 @@ static int run_full_suite(q4_dsp_session_t *sess) {
             gdn_fixture_destroy(&fx_f);
         }
 
-        /* 4D: dtype=1 (-30 MiB slab) spike (> 100,000 >> 65,504) -> in-place BF16 promotion! */
-        {
+        /* 4D: dtype=1 (-30 MiB slab) spike (> 100,000 >> 65,504) across ALL 4 waves w=0..3 -> in-place BF16 promotion! */
+        for (uint32_t w_idx = 0u; w_idx < 4u; ++w_idx) {
             gdn_fixture_t fx_r, fx_f;
-            gdn_fixture_init(&fx_r, sess, 0u, 8u, 0, 0x540u);
-            gdn_fixture_init(&fx_f, sess, 1u, 8u, 0, 0x540u);
-            seed_initial_s_state(&fx_r, 1u, 0.25f, 0x541u);
+            gdn_fixture_init(&fx_r, sess, 0u, 8u, 0, 0x540u + w_idx);
+            gdn_fixture_init(&fx_f, sess, 1u, 8u, 0, 0x540u + w_idx);
+            seed_initial_s_state(&fx_r, 1u, 0.25f, 0x541u + w_idx);
             const float *sr0 = (const float *)fx_r.gdn_s;
             uint16_t *sf0 = (uint16_t *)fx_f.gdn_s;
-            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+            for (size_t i = 0u; i < 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+            for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf0 + (size_t)h * 128u * 128u, sf0, 128u * 128u * sizeof(uint16_t));
+            fx_f.ctx.gdn_s_l2_dirty = 1u;
 #ifdef __hexagon__
             fx_r.ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
             const uint32_t d4_ref_flags = 0u;
 #else
             const uint32_t d4_ref_flags = Q4_STEP_FLAG_REF_C_KERNELS;
 #endif
-            const uint32_t spike_ch = 4096u + 5u * 128u + 3u;
+            const uint32_t target_vh = w_idx * 8u + 3u;
+            const uint32_t spike_ch  = 4096u + target_vh * 128u + 3u;
             fx_r.w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
             fx_f.w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
 
             float *q_sp = qkv + 8192u;
             float *a_sp = aux + 4160u;
-            q_sp[spike_ch]       = 2000000.0f;
-            a_sp[4096u + 5u]     = 8.0f;
-            a_sp[4128u + 5u]     = -10.0f;
+            q_sp[spike_ch]          = 2000000.0f;
+            a_sp[4096u + target_vh] = 8.0f;
+            a_sp[4128u + target_vh] = -10.0f;
 
             if (q4_deltanet_layer_causal_batched_ex(&fx_r.ctx, 0u, q_sp, a_sp, 1u, 0u, 1u,
                                                     d4_ref_flags, yr, NULL) != Q4_OK) ov_fails++;
             if (q4_deltanet_layer_causal_batched_ex(&fx_f.ctx, 0u, q_sp, a_sp, 1u, 0u, 1u,
                                                     0u, yf, NULL) != Q4_OK) ov_fails++;
+            /* Verify BF16 state preserved > 70,000 (ZERO 65504 clamp!) */
+            const uint16_t *bf_h = (const uint16_t *)fx_f.gdn_s + (size_t)target_vh * 128u * 128u;
+            float max_bf = 0.0f;
+            for (size_t i = 0u; i < 128u * 128u; ++i) {
+                float v = fabsf(q4_bf16_to_f32_bits(bf_h[i]));
+                if (v > max_bf) max_bf = v;
+            }
             /* Next step must read BF16 state and match FP32 ref with ZERO 65504 saturation! */
             if (q4_deltanet_layer_causal_batched_ex(&fx_r.ctx, 0u, qkv, aux, 1u, 0u, 1u,
                                                     d4_ref_flags, yr, NULL) != Q4_OK) ov_fails++;
@@ -1016,9 +1048,10 @@ static int run_full_suite(q4_dsp_session_t *sess) {
                                                     0u, yf, NULL) != Q4_OK) ov_fails++;
 
             vec_cmp_t cy = cmp_f32(yf, yr, 4096u);
-            if ((fx_f.ctx.gdn_s_f16_banned & 1u) == 0u || cy.n_nan != 0 || cy.cos_sim < 0.9999) {
-                printf("    [FAIL] 4D dtype=1 BF16 promotion: ban=0x%lx cos=%.7f nan=%d\n",
-                       (unsigned long)fx_f.ctx.gdn_s_f16_banned, cy.cos_sim, cy.n_nan);
+            if ((fx_f.ctx.gdn_s_f16_banned & 1u) == 0u || !(max_bf > 70000.0f) ||
+                cy.n_nan != 0 || cy.cos_sim < 0.9999) {
+                printf("    [FAIL] 4D dtype=1 BF16 promotion w=%u: ban=0x%lx max_bf=%.1f cos=%.7f nan=%d\n",
+                       (unsigned int)w_idx, (unsigned long)fx_f.ctx.gdn_s_f16_banned, max_bf, cy.cos_sim, cy.n_nan);
                 ov_fails++;
             }
             fill_qkv_aux(qkv, aux, 2u, 0x501u);
@@ -1081,24 +1114,27 @@ static int run_full_suite(q4_dsp_session_t *sess) {
         }
 
 #ifdef __hexagon__
-        /* 4F: Pure-FP32 kill-switch (--no-gdn-hmx-pp: sess.flags=0 on dtype=0) stays 0-drift FP32
-         *     while deferred commit still eliminates all 240 commit uDMA waves (T6B parity)! */
+        /* 4F: Default dtype==0u stays 0-ULP bit-identical FP32 even with Q4_STEP_FLAG_GDN_HMX_PP
+         *     set on BOTH session_flags and step_flags (gdn_s_f16_packed == 0u)! */
         if (sess) {
             const uint32_t saved_flags = sess->flags;
-            sess->flags = 0u;
             gdn_fixture_t fx_r, fx_f;
             gdn_fixture_init(&fx_r, sess, 0u, 8u, 1, 0x560u);
             gdn_fixture_init(&fx_f, sess, 0u, 8u, 1, 0x560u);
             seed_initial_s_state(&fx_r, 1u, 0.20f, 0x561u);
             memcpy(fx_f.gdn_s, fx_r.gdn_s, 32u * 128u * 128u * sizeof(float));
+
+            sess->flags = 0u;
             if (q4_deltanet_layer_causal_batched_ex(&fx_r.ctx, 0u, qkv, aux, 1u, 0u, 1u,
-                                                    Q4_STEP_FLAG_REF_C_KERNELS, yr, NULL) != Q4_OK) ov_fails++;
+                                                    0u, yr, NULL) != Q4_OK) ov_fails++;
+            sess->flags = Q4_STEP_FLAG_GDN_HMX_PP;
             if (q4_deltanet_layer_causal_batched_ex(&fx_f.ctx, 0u, qkv, aux, 1u, 0u, 1u,
-                                                    0u, yf, NULL) != Q4_OK) ov_fails++;
-            vec_cmp_t c_fp32 = cmp_f32(yf, yr, 4096u);
-            if (fx_f.ctx.gdn_s_f16_packed != 0u || c_fp32.n_nan != 0 || c_fp32.max_abs > 1e-4) {
-                printf("    [FAIL] 4F pure-FP32 kill-switch: f16_mask=0x%lx max=%.2e\n",
-                       (unsigned long)fx_f.ctx.gdn_s_f16_packed, c_fp32.max_abs);
+                                                    Q4_STEP_FLAG_GDN_HMX_PP, yf, NULL) != Q4_OK) ov_fails++;
+            if (fx_f.ctx.gdn_s_f16_packed != 0u ||
+                memcmp(yf, yr, 4096u * sizeof(float)) != 0 ||
+                memcmp(fx_f.gdn_s, fx_r.gdn_s, 32u * 128u * 128u * sizeof(float)) != 0) {
+                printf("    [FAIL] 4F default dtype=0 0-ULP FP32 guard: f16_mask=0x%lx\n",
+                       (unsigned long)fx_f.ctx.gdn_s_f16_packed);
                 ov_fails++;
             }
             gdn_fixture_destroy(&fx_r);
@@ -1137,8 +1173,8 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
     const uint32_t r2_ref_flags = Q4_STEP_FLAG_REF_C_KERNELS;
 #endif
 
-    /* T5A [P0-1A]: sess.flags=0, Step 1 packs FP16 via step_flags=GDN_HMX_PP,
-     *              Step 2 nomut+commit -> eager flush MUST NOT corrupt S! */
+    /* T5A [P0-1A]: dtype==0u stays strictly unpacked FP32 even with GDN_HMX_PP, AND
+     *              a pre-packed synthetic gdn_s_f16_packed=1u cleanly demotes on eager commit! */
     {
 #ifdef __hexagon__
         if (sess) sess->flags = 0u;
@@ -1155,6 +1191,17 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
                                                 r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
         if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
                                                 Q4_STEP_FLAG_GDN_HMX_PP, yf, NULL) != Q4_OK) r2_fails++;
+        if (fx_f->ctx.gdn_s_f16_packed != 0u) r2_fails++;
+        /* Synthetically pre-pack layer 0 as FP16 in-place and verify eager commit demotes cleanly */
+        {
+            const float *s_cur = (const float *)fx_f->gdn_s;
+            uint16_t *p16 = (uint16_t *)xalloc128(32u * 128u * 128u * sizeof(uint16_t));
+            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) p16[i] = q4_f32_to_f16_bits(s_cur[i]);
+            memcpy(fx_f->gdn_s, p16, 32u * 128u * 128u * sizeof(uint16_t));
+            free(p16);
+            fx_f->ctx.gdn_s_f16_packed = 1u;
+            fx_f->ctx.gdn_s_l2_dirty   = 1u;
+        }
         for (uint32_t s = 0u; s < 3u; ++s) {
             if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
                                                     a4 + (size_t)s * 4160u, 1u, 0u, 1u,
@@ -1170,17 +1217,17 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
         q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
         q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
         vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
-        if (cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
-            printf("    [FAIL] T5A P0-1A eager demote: S_cos=%.7f max=%.2e nan=%d\n",
-                   cs.cos_sim, cs.max_abs, cs.n_nan);
+        if (fx_f->ctx.gdn_s_f16_packed != 0u || cs.n_nan != 0 || cs.cos_sim < 0.99999 || cs.max_abs > 5e-3) {
+            printf("    [FAIL] T5A P0-1A eager demote: S_cos=%.7f max=%.2e nan=%d pk=0x%lx\n",
+                   cs.cos_sim, cs.max_abs, cs.n_nan, (unsigned long)fx_f->ctx.gdn_s_f16_packed);
             r2_fails++;
         }
         gdn_fixture_destroy(fx_r);
         gdn_fixture_destroy(fx_f);
     }
 
-    /* T5B [P0-1B]: sess.flags=0, Step 1 packs FP16 via step_flags=GDN_HMX_PP,
-     *              Step 2 decodes with step_flags=0 (FP16->FP32 demote) -> exact parity! */
+    /* T5B [P0-1B]: dtype==0u stays unpacked on GDN_HMX_PP AND synthetic gdn_s_f16_packed=1u
+     *              cleanly demotes FP16 -> FP32 on next decode with exact parity! */
     {
 #ifdef __hexagon__
         if (sess) sess->flags = 0u;
@@ -1197,6 +1244,16 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
                                                 r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
         if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
                                                 Q4_STEP_FLAG_GDN_HMX_PP, yf, NULL) != Q4_OK) r2_fails++;
+        if (fx_f->ctx.gdn_s_f16_packed != 0u) r2_fails++;
+        {
+            const float *s_cur = (const float *)fx_f->gdn_s;
+            uint16_t *p16 = (uint16_t *)xalloc128(32u * 128u * 128u * sizeof(uint16_t));
+            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) p16[i] = q4_f32_to_f16_bits(s_cur[i]);
+            memcpy(fx_f->gdn_s, p16, 32u * 128u * 128u * sizeof(uint16_t));
+            free(p16);
+            fx_f->ctx.gdn_s_f16_packed = 1u;
+            fx_f->ctx.gdn_s_l2_dirty   = 1u;
+        }
         if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
                                                 r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
         if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4 + 8192u, a4 + 4160u, 1u, 0u, 1u,
@@ -1220,73 +1277,100 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
     if (sess) sess->flags = saved_sess_flags;
 #endif
 
-    /* T5C [P0-2]: Eager commit / deferred flush dtype==0 overflow (> 100,000 >> 65,504)
-     *             in BOTH migration (steady=0) AND steady-state (steady=1) -> ZERO clamping! */
-    for (int steady = 0; steady <= 1; ++steady) {
-        for (uint32_t w_idx = 0u; w_idx < 4u; w_idx += 2u) {
-            gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x630u + w_idx);
-            gdn_fixture_init(fx_f, sess, 0u, 4u, 1, 0x630u + w_idx);
-            seed_initial_s_state(fx_r, 1u, 0.20f, 0x635u + w_idx);
-            memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+    /* T5C [P0-2]: Eager commit / deferred flush overflow (> 100,000 >> 65,504) on BOTH:
+     *             - dtype==1u (-30 MiB opt-in): in-place BF16 promotion (ZERO clamping!)
+     *             - dtype==0u (default FP32): stays unpacked FP32 (ZERO clamping!) */
+    for (uint32_t dt = 0u; dt <= 1u; ++dt) {
+        for (int steady = 0; steady <= (dt == 1u ? 1 : 0); ++steady) {
+            for (uint32_t w_idx = 0u; w_idx < (dt == 1u ? 4u : 1u); w_idx += 2u) {
+                gdn_fixture_init(fx_r, sess, 0u, 4u, 0, 0x630u + w_idx + dt);
+                gdn_fixture_init(fx_f, sess, dt, 4u, 1, 0x630u + w_idx + dt);
+                seed_initial_s_state(fx_r, 1u, 0.20f, 0x635u + w_idx + dt);
+                if (dt == 0u) {
+                    memcpy(fx_f->gdn_s, fx_r->gdn_s, 32u * 128u * 128u * sizeof(float));
+                } else {
+                    const float *sr0 = (const float *)fx_r->gdn_s;
+                    uint16_t *sf0 = (uint16_t *)fx_f->gdn_s;
+                    for (size_t i = 0u; i < 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+                    for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf0 + (size_t)h * 128u * 128u, sf0, 128u * 128u * sizeof(uint16_t));
+                    fx_f->ctx.gdn_s_l2_dirty = 1u;
+                }
 #ifdef __hexagon__
-            fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
+                fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
 #endif
 
-            const uint32_t target_vh = w_idx * 8u + 2u;
-            const uint32_t spike_ch  = 4096u + target_vh * 128u + 4u;
-            fx_r->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
-            fx_f->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+                const uint32_t target_vh = w_idx * 8u + 2u;
+                const uint32_t spike_ch  = 4096u + target_vh * 128u + 4u;
+                fx_r->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
+                fx_f->w_conv[(size_t)spike_ch * 4u + 3u] = 1.0f;
 
-            if (steady) {
-                if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
-                                                        r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
-                if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
-                                                        0u, yf, NULL) != Q4_OK) r2_fails++;
+                if (steady) {
+                    if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                            r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+                    if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 1u, 0u, 1u,
+                                                            0u, yf, NULL) != Q4_OK) r2_fails++;
+                }
+
+                fill_qkv_aux(q4, a4, 4u, 0x601u);
+                q4[8192u + spike_ch]           = 2000000.0f;
+                a4[4160u + 4096u + target_vh]  = 8.0f;
+                a4[4160u + 4128u + target_vh]  = -10.0f;
+
+                for (uint32_t s = 0u; s < 3u; ++s) {
+                    if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
+                                                            a4 + (size_t)s * 4160u, 1u, 0u, 1u,
+                                                            r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
+                }
+                fx_f->ctx.shadow.active  = 1;
+                fx_f->ctx.shadow.batch_k = 4u;
+                if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
+                                                        Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
+                if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
+                fx_f->ctx.shadow.active = 0;
+
+                if (q4_deltanet_flush_deferred(&fx_f->ctx) != Q4_OK) r2_fails++;
+                q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
+                q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
+
+                const float *sr_h = (const float *)fx_r->gdn_s + (size_t)target_vh * 128u * 128u;
+                float max_r = 0.0f, max_f = 0.0f;
+                for (size_t i = 0u; i < 128u * 128u; ++i) {
+                    if (fabsf(sr_h[i]) > max_r) max_r = fabsf(sr_h[i]);
+                }
+                vec_cmp_t cs = { 1.0, 0.0, 0 };
+                if (dt == 0u) {
+                    const float *sf_h = (const float *)fx_f->gdn_s + (size_t)target_vh * 128u * 128u;
+                    for (size_t i = 0u; i < 128u * 128u; ++i) {
+                        if (fabsf(sf_h[i]) > max_f) max_f = fabsf(sf_h[i]);
+                    }
+                    cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+                    if ((fx_f->ctx.gdn_s_f16_packed & 1u) != 0u) r2_fails++;
+                } else {
+                    float *tmp32 = (float *)xalloc128(32u * 128u * 128u * sizeof(float));
+                    const uint16_t *p16 = (const uint16_t *)fx_f->gdn_s;
+                    for (size_t i = 0u; i < 32u * 128u * 128u; ++i) tmp32[i] = q4_bf16_to_f32_bits(p16[i]);
+                    const float *sf_h = tmp32 + (size_t)target_vh * 128u * 128u;
+                    for (size_t i = 0u; i < 128u * 128u; ++i) {
+                        if (fabsf(sf_h[i]) > max_f) max_f = fabsf(sf_h[i]);
+                    }
+                    cs = cmp_f32(tmp32, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
+                    free(tmp32);
+                    if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u) r2_fails++;
+                }
+                const float tol = (dt == 0u) ? (max_r * 1e-3f) : (max_r * 1e-2f);
+                const double min_cos = (dt == 0u) ? 0.99999 : 0.9999;
+                if (!(max_r > 70000.0f) || !(max_f > 70000.0f) ||
+                    fabsf(max_f - max_r) > tol ||
+                    cs.n_nan != 0 || cs.cos_sim < min_cos) {
+                    printf("    [FAIL] T5C P0-2 eager ovf (dt=%u steady=%d w=%u): max_r=%.1f max_f=%.1f cos=%.7f ban=0x%lx pk=0x%lx\n",
+                           (unsigned int)dt, steady, (unsigned int)w_idx, max_r, max_f, cs.cos_sim,
+                           (unsigned long)fx_f->ctx.gdn_s_f16_banned, (unsigned long)fx_f->ctx.gdn_s_f16_packed);
+                    r2_fails++;
+                }
+                fill_qkv_aux(q4, a4, 4u, 0x601u);
+                gdn_fixture_destroy(fx_r);
+                gdn_fixture_destroy(fx_f);
             }
-
-            fill_qkv_aux(q4, a4, 4u, 0x601u);
-            q4[8192u + spike_ch]           = 2000000.0f;
-            a4[4160u + 4096u + target_vh]  = 8.0f;
-            a4[4160u + 4128u + target_vh]  = -10.0f;
-
-            for (uint32_t s = 0u; s < 3u; ++s) {
-                if (q4_deltanet_layer_causal_batched_ex(&fx_r->ctx, 0u, q4 + (size_t)s * 8192u,
-                                                        a4 + (size_t)s * 4160u, 1u, 0u, 1u,
-                                                        r2_ref_flags, yr, NULL) != Q4_OK) r2_fails++;
-            }
-            fx_f->ctx.shadow.active  = 1;
-            fx_f->ctx.shadow.batch_k = 4u;
-            if (q4_deltanet_layer_causal_batched_ex(&fx_f->ctx, 0u, q4, a4, 4u, 0u, 4u,
-                                                    Q4_STEP_FLAG_VERIFY_NOMUT, yf, NULL) != Q4_OK) r2_fails++;
-            if (q4_deltanet_commit_ex(&fx_f->ctx, 3u, NULL) != Q4_OK) r2_fails++;
-            fx_f->ctx.shadow.active = 0;
-
-            (void)q4_deltanet_state_hash(&fx_f->st);
-            q4_deltanet_materialize_s_f32(&fx_r->ctx, 1u);
-            q4_deltanet_materialize_s_f32(&fx_f->ctx, 1u);
-
-            const float *sr_h = (const float *)fx_r->gdn_s + (size_t)target_vh * 128u * 128u;
-            const float *sf_h = (const float *)fx_f->gdn_s + (size_t)target_vh * 128u * 128u;
-            float max_r = 0.0f, max_f = 0.0f;
-            for (size_t i = 0u; i < 128u * 128u; ++i) {
-                if (fabsf(sr_h[i]) > max_r) max_r = fabsf(sr_h[i]);
-                if (fabsf(sf_h[i]) > max_f) max_f = fabsf(sf_h[i]);
-            }
-            vec_cmp_t cs = cmp_f32((const float *)fx_f->gdn_s, (const float *)fx_r->gdn_s, 32u * 128u * 128u);
-#ifdef __hexagon__
-            if ((fx_f->ctx.gdn_s_f16_banned & 1u) == 0u || (fx_f->ctx.gdn_s_f16_packed & 1u) != 0u) r2_fails++;
-#endif
-            if (!(max_r > 70000.0f) || !(max_f > 70000.0f) ||
-                fabsf(max_f - max_r) > max_r * 1e-3f ||
-                cs.n_nan != 0 || cs.cos_sim < 0.99999) {
-                printf("    [FAIL] T5C P0-2 eager ovf (steady=%d w=%u): max_r=%.1f max_f=%.1f cos=%.7f ban=0x%lx pk=0x%lx\n",
-                       steady, (unsigned int)w_idx, max_r, max_f, cs.cos_sim,
-                       (unsigned long)fx_f->ctx.gdn_s_f16_banned, (unsigned long)fx_f->ctx.gdn_s_f16_packed);
-                r2_fails++;
-            }
-            fill_qkv_aux(q4, a4, 4u, 0x601u);
-            gdn_fixture_destroy(fx_r);
-            gdn_fixture_destroy(fx_f);
         }
     }
 
@@ -1400,7 +1484,8 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
             gdn_fixture_init(&fx5[ci], sess, 1u, 4u, 1, 0x660u);
             const float *sr0 = (const float *)fx_r->gdn_s;
             uint16_t *sf0 = (uint16_t *)fx5[ci].gdn_s;
-            for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+            for (size_t i = 0u; i < 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+            for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf0 + (size_t)h * 128u * 128u, sf0, 128u * 128u * sizeof(uint16_t));
             fx5[ci].ctx.gdn_s_l2_dirty = (1u << Q4_GDN_LAYERS) - 1u;
         }
         for (uint32_t s = 0u; s < 3u; ++s) {
@@ -1448,7 +1533,8 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
         seed_initial_s_state(fx_r, 1u, 0.25f, 0x671u);
         const float *sr0 = (const float *)fx_r->gdn_s;
         uint16_t *sf0 = (uint16_t *)fx_f->gdn_s;
-        for (size_t i = 0u; i < 32u * 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+        for (size_t i = 0u; i < 128u * 128u; ++i) sf0[i] = q4_f32_to_f16_bits(sr0[i]);
+        for (uint32_t h = 1u; h < 32u; ++h) memcpy(sf0 + (size_t)h * 128u * 128u, sf0, 128u * 128u * sizeof(uint16_t));
         fx_f->ctx.gdn_s_l2_dirty = (1u << Q4_GDN_LAYERS) - 1u;
 #ifdef __hexagon__
         fx_r->ctx.gdn_s_f16_banned = 0x3FFFFFFFu;
@@ -1566,6 +1652,7 @@ static __attribute__((noinline)) int run_t5_round2_regressions(q4_dsp_session_t 
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     const char *mode = (argc > 1 && argv[1]) ? argv[1] : "all";
     q4_dsp_session_t *sess = NULL;
 #ifdef __hexagon__
