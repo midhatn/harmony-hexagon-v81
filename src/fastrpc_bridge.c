@@ -27,8 +27,12 @@
  *   - Full ScaleAuditStats + Q4_LAYOUT_HVX_TILE32 + per-expert qtype introspection
  */
 #define _GNU_SOURCE
+#include "adpf_hint.h"
 #include "q4_runtime.h"
 #include "q4_moe_lookahead.h"
+
+extern int q4_ecache_bind_adpf(q4_expert_cache_t *ec, q4_adpf_hint_t *adpf);
+extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_engram_hotpin.h"
 #include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
@@ -8132,6 +8136,12 @@ struct q4_engine {
     q4_thermal_guard_t *thermal_guard;
     q4_kv_streamer_t   *kv_streamer;
 
+    /* v4.1 (#3151 Rank #6): Multi-TID Android 16 ADPF session covering main FastRPC driver,
+     * DSP ring worker, expert_cache UFS pool, and engram_ufs UFS pool (guarded by stat_mu). */
+    q4_adpf_hint_t     *adpf;
+    bool                owns_adpf;
+    int32_t             ring_worker_tid;
+
     /* Harmony v4.1 Certified Long-Context KV (32K-1M) + LivingCache Identity Binding:
      * Strictly +0 B extra DRAM when flashkv == NULL / sivf == NULL (lazy standby!). */
     pthread_mutex_t          flashkv_mu;
@@ -9142,6 +9152,15 @@ static int init_host_ref_session(q4_engine_t *eng) {
 static void *dsp_ring_worker_fn(void *arg) {
     (void)q4_thread_pin_avoid_cpu0();
     q4_engine_t *eng = (q4_engine_t *)arg;
+    const int32_t rtid = q4_adpf_current_tid();
+    pthread_mutex_lock(&eng->stat_mu);
+    eng->ring_worker_tid = rtid;
+    if (eng->adpf && rtid > 0) {
+        (void)q4_adpf_hint_register_tid(eng->adpf, rtid);
+    }
+    pthread_mutex_unlock(&eng->stat_mu);
+
+    int exit_rc = 0;
     pthread_mutex_lock(&eng->ring_mu);
     for (;;) {
         while (!eng->ring_stop_req) {
@@ -9163,21 +9182,25 @@ static void *dsp_ring_worker_fn(void *arg) {
         pthread_mutex_lock(&eng->ring_mu);
         eng->ring_in_rpc = false;
         if (lrc != 0) {
-            pthread_mutex_unlock(&eng->ring_mu);
-            atomic_store_explicit(&eng->ring_loop_rc, lrc, memory_order_release);
-            atomic_store_explicit(&eng->ring_loop_exited, true, memory_order_release);
-            return NULL;
+            exit_rc = lrc;
+            break;
         }
         if (__atomic_load_n(&eng->ring->shutdown_req, __ATOMIC_ACQUIRE)) break;
         if (__atomic_load_n(&eng->ring->dsp_state, __ATOMIC_ACQUIRE) == Q4_DSP_FAULT) {
-            pthread_mutex_unlock(&eng->ring_mu);
-            atomic_store_explicit(&eng->ring_loop_rc, Q4_ERR_INTERNAL, memory_order_release);
-            atomic_store_explicit(&eng->ring_loop_exited, true, memory_order_release);
-            return NULL;
+            exit_rc = Q4_ERR_INTERNAL;
+            break;
         }
     }
     pthread_mutex_unlock(&eng->ring_mu);
-    atomic_store_explicit(&eng->ring_loop_rc, 0, memory_order_release);
+
+    pthread_mutex_lock(&eng->stat_mu);
+    if (eng->adpf && rtid > 0) {
+        (void)q4_adpf_hint_unregister_tid(eng->adpf, rtid);
+    }
+    eng->ring_worker_tid = 0;
+    pthread_mutex_unlock(&eng->stat_mu);
+
+    atomic_store_explicit(&eng->ring_loop_rc, exit_rc, memory_order_release);
     atomic_store_explicit(&eng->ring_loop_exited, true, memory_order_release);
     return NULL;
 }
@@ -9192,18 +9215,42 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
         return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
     }
     pthread_mutex_lock(&eng->ring_mu);
-    eng->ring_active_waiters++;
+    const uint32_t prev_waiters = eng->ring_active_waiters++;
     if (!eng->ring_in_rpc) pthread_cond_signal(&eng->ring_cv);
     pthread_mutex_unlock(&eng->ring_mu);
 
+    q4_adpf_hint_t *owned_adpf = NULL;
+    if (prev_waiters == 0u) {
+        pthread_mutex_lock(&eng->stat_mu);
+        if (eng->adpf && eng->owns_adpf) {
+            owned_adpf = eng->adpf;
+            q4_adpf_hint_begin_work(owned_adpf, q4_adpf_current_tid());
+        }
+        pthread_mutex_unlock(&eng->stat_mu);
+    }
+
+    const uint64_t t_sub0 = q4_now_ns();
     int rc = q4_ipc_ring_submit_and_pump_full(
         eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL, eng->engram,
         cmd, out_cpl, &eng->abort_flag,
         &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms);
+    const int64_t dur_ns = (int64_t)(q4_now_ns() - t_sub0);
 
     pthread_mutex_lock(&eng->ring_mu);
     if (eng->ring_active_waiters > 0u) eng->ring_active_waiters--;
+    const uint32_t rem_waiters = eng->ring_active_waiters;
     pthread_mutex_unlock(&eng->ring_mu);
+
+    if (owned_adpf) {
+        pthread_mutex_lock(&eng->stat_mu);
+        if (eng->adpf == owned_adpf && eng->owns_adpf) {
+            q4_adpf_hint_report_work(owned_adpf, dur_ns);
+            if (rem_waiters == 0u) {
+                q4_adpf_hint_end_work(owned_adpf);
+            }
+        }
+        pthread_mutex_unlock(&eng->stat_mu);
+    }
     return rc;
 }
 
@@ -12230,6 +12277,9 @@ const char *q4_engine_last_open_error(void) {
 q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     fb_clear_open_error();
     q4_runtime_init_env();
+    /* MobiInfer #484/#635 scheduler hygiene: prevent OpenMP/libomp from pinning onto
+     * Prime/FastRPC cores if an external runtime links libomp (never overrides user env). */
+    (void)setenv("KMP_AFFINITY", "disabled", 0);
     q4_engine_config_t local;
     if (cfg) local = *cfg;
     else q4_engine_config_default(&local);
@@ -13424,11 +13474,33 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         }
     }
 
+    /* v4.1 (#3151 Rank #6): Create default engine ADPF multi-TID session and bind
+     * expert_cache + engram_ufs UFS I/O worker pools (fail-closed no-op on non-Android). */
+    if (eng->ecache || eng->engram || eng->use_dsp) {
+        bool adpf_gpu = false;
+        if (eng->ecache) {
+            q4_expert_cache_stats_t ecs_adpf;
+            q4_ecache_get_stats(eng->ecache, &ecs_adpf);
+            adpf_gpu = ecs_adpf.t2_gpu_active;
+        }
+        q4_adpf_hint_t *adpf = q4_adpf_hint_create(adpf_gpu);
+        if (adpf) {
+            q4_adpf_hint_attach_base_tid(adpf, q4_adpf_current_tid());
+            pthread_mutex_lock(&eng->stat_mu);
+            eng->adpf      = adpf;
+            eng->owns_adpf = true;
+            pthread_mutex_unlock(&eng->stat_mu);
+            if (eng->ecache) (void)q4_ecache_bind_adpf(eng->ecache, adpf);
+            if (eng->engram) (void)q4_engram_bind_adpf(eng->engram, adpf);
+        }
+    }
+
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
     if (eng->use_dsp && finalize_hexagon_v81_ring(eng) != 0) {
         if (local.verbose) fprintf(stderr, "[q4-npu] WARN: DSP ring init failed; releasing slabs & falling back to cpu-ref\n");
         stop_dsp_ring_and_session(eng);
         if (eng->ecache) {
+            (void)q4_ecache_bind_adpf(eng->ecache, NULL);
             q4_ecache_bind_lookahead(eng->ecache, NULL);
             q4_ecache_drain_prefetch(eng->ecache);
             q4_ecache_d05_cancel_all(eng->ecache);
@@ -13983,6 +14055,55 @@ void q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status) 
     if (eng->ecache) {
         q4_ecache_set_tier2_max_threads(eng->ecache, cap);
     }
+    pthread_mutex_lock(&eng->stat_mu);
+    if (eng->adpf) {
+        q4_adpf_hint_set_thermal(eng->adpf, android_thermal_status);
+    }
+    pthread_mutex_unlock(&eng->stat_mu);
+}
+
+void q4_engine_bind_adpf(q4_engine_t *eng, q4_adpf_hint_t *adpf) {
+    if (!eng) return;
+    q4_adpf_hint_t *to_destroy = NULL;
+    pthread_mutex_lock(&eng->stat_mu);
+    q4_adpf_hint_t *old = eng->adpf;
+    if (old == adpf) {
+        pthread_mutex_unlock(&eng->stat_mu);
+        return;
+    }
+    const int32_t rtid = eng->ring_worker_tid;
+    if (old && rtid > 0) {
+        (void)q4_adpf_hint_unregister_tid(old, rtid);
+    }
+    eng->adpf = adpf;
+    if (eng->owns_adpf) {
+        to_destroy     = old;
+        eng->owns_adpf = false;
+    }
+    if (adpf && rtid > 0) {
+        (void)q4_adpf_hint_register_tid(adpf, rtid);
+    }
+    pthread_mutex_unlock(&eng->stat_mu);
+
+    /* Rebind worker pools BEFORE destroying any previously engine-owned ADPF session (0 UAF!). */
+    if (eng->ecache) (void)q4_ecache_bind_adpf(eng->ecache, adpf);
+    if (eng->engram) (void)q4_engram_bind_adpf(eng->engram, adpf);
+    if (adpf) {
+        int cur_t = atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+        if (cur_t > 0) q4_adpf_hint_set_thermal(adpf, cur_t);
+    }
+    if (to_destroy) {
+        q4_adpf_hint_destroy(to_destroy);
+    }
+}
+
+q4_adpf_hint_t *q4_engine_get_adpf(const q4_engine_t *eng) {
+    if (!eng) return NULL;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->stat_mu);
+    q4_adpf_hint_t *h = m->adpf;
+    pthread_mutex_unlock(&m->stat_mu);
+    return h;
 }
 
 int q4_engine_get_thermal_status(const q4_engine_t *eng) {
@@ -14942,8 +15063,11 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     eng->ple_small_buf = NULL;
 
     /* #1114: Destroy ecache (and its Vulkan/OpenCL imported dma_buf handles) BEFORE
-     * unmapping DSP slabs and freeing rpcmem DMA-BUFs! */
-    if (eng->ecache) q4_ecache_bind_lookahead(eng->ecache, NULL);
+     * unmapping DSP slabs and freeing rpcmem DMA-BUFs! Detach ADPF first (0 UAF!). */
+    if (eng->ecache) {
+        (void)q4_ecache_bind_adpf(eng->ecache, NULL);
+        q4_ecache_bind_lookahead(eng->ecache, NULL);
+    }
     q4_ecache_destroy(eng->ecache);
     eng->ecache = NULL;
     if (eng->moe_lookahead) {
@@ -14998,7 +15122,19 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     q4_thermal_guard_destroy(eng->thermal_guard);
     eng->thermal_guard = NULL;
     q4_kv_destroy(eng->kv_spill);
+    if (eng->engram) (void)q4_engram_bind_adpf(eng->engram, NULL);
     q4_engram_close(eng->engram);
+    {
+        q4_adpf_hint_t *adpf_free = NULL;
+        pthread_mutex_lock(&eng->stat_mu);
+        if (eng->adpf && eng->owns_adpf) {
+            adpf_free = eng->adpf;
+        }
+        eng->adpf      = NULL;
+        eng->owns_adpf = false;
+        pthread_mutex_unlock(&eng->stat_mu);
+        if (adpf_free) q4_adpf_hint_destroy(adpf_free);
+    }
     q4_tok_free(eng->tok);
     q4_frspec_dyn_free(&eng->frspec_dyn);
     q4_frspec_free_vocab(&eng->frspec_vocab);

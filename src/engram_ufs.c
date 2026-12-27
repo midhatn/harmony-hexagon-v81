@@ -24,10 +24,15 @@
  * (zero Linux page-cache bloat; VmRSS for 41 GB Engram stays ~0 MB!).
  */
 #define _GNU_SOURCE
+#include "adpf_hint.h"
 #include "q4_engram_async.h"
 #include "q4_engram_hotpin.h"
 #include "q4_runtime.h"
 #include "thermal_guard.h"
+
+extern int q4_adpf_hint_unregister_tids(q4_adpf_hint_t *h,
+                                        const int32_t *tids,
+                                        size_t count);
 
 #include <errno.h>
 #include <fcntl.h>
@@ -563,6 +568,8 @@ struct q4_engram_ctx {
 
     int                num_threads;
     pthread_t          threads[Q4_MAX_IO_THREADS];
+    int32_t            worker_tids[Q4_MAX_IO_THREADS]; /* OS TIDs for ADPF multi-TID (under ctx->mu) */
+    q4_adpf_hint_t    *adpf;                           /* Non-owning Android ADPF hint (under ctx->mu) */
     uint8_t           *scratch[Q4_MAX_IO_THREADS];
     uint8_t           *coalesce_buf[Q4_MAX_IO_THREADS]; /* #1689 D6c: lazy 128 KiB aligned bounce buffer */
     size_t             scratch_size;
@@ -712,6 +719,15 @@ static void *engram_worker_main(void *p) {
     free(wa);
     if (!scratch) return NULL;
     (void)q4_thread_pin_non_prime(true);
+    const int32_t os_tid = q4_adpf_current_tid();
+    pthread_mutex_lock(&ctx->mu);
+    if (my_tid < (uint32_t)Q4_MAX_IO_THREADS) {
+        ctx->worker_tids[my_tid] = os_tid;
+    }
+    if (ctx->adpf && os_tid > 0) {
+        (void)q4_adpf_hint_register_tid(ctx->adpf, os_tid);
+    }
+    pthread_mutex_unlock(&ctx->mu);
 
     for (;;) {
         eng_job_t *job = NULL;
@@ -1130,7 +1146,39 @@ static void *engram_worker_main(void *p) {
         }
         pthread_mutex_unlock(&ctx->mu);
     }
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->adpf && os_tid > 0) {
+        (void)q4_adpf_hint_unregister_tid(ctx->adpf, os_tid);
+    }
+    if (my_tid < (uint32_t)Q4_MAX_IO_THREADS) {
+        ctx->worker_tids[my_tid] = 0;
+    }
+    pthread_mutex_unlock(&ctx->mu);
     return NULL;
+}
+
+int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->mu);
+    int32_t tids[Q4_MAX_IO_THREADS];
+    size_t nt = 0u;
+    for (int t = 0; t < ctx->num_threads && t < (int)Q4_MAX_IO_THREADS; t++) {
+        if (ctx->worker_tids[t] > 0) {
+            tids[nt++] = ctx->worker_tids[t];
+        }
+    }
+    if (ctx->adpf && ctx->adpf != adpf && nt > 0u) {
+        (void)q4_adpf_hint_unregister_tids(ctx->adpf, tids, nt);
+    }
+    ctx->adpf = adpf;
+    int registered = 0;
+    if (adpf && nt > 0u) {
+        if (q4_adpf_hint_register_tids(adpf, tids, nt) == 0) {
+            registered = (int)nt;
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return registered;
 }
 
 static void fill_missing_ple_defaults(q4_engram_header_t *h) {
@@ -1571,6 +1619,7 @@ void q4_engram_close(q4_engram_ctx_t *ctx) {
         free(ctx->scratch[t]);
         free(ctx->coalesce_buf[t]);
     }
+    ctx->adpf = NULL;
     for (int i = 0; i < Q4_ENG_MAX_JOBS; i++) {
         free(ctx->jobs[i].row_ids);
         free(ctx->jobs[i].unique_indices);

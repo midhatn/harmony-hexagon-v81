@@ -26,6 +26,18 @@
 #define Q4_ML_USE_NEON 0
 #endif
 
+/* MobiInfer #592 (Apache-2.0): Saved-miss share lookahead gate & oscillation guard.
+ * Replaces naive pf_use / total_unique (which falsely kills lookahead at 95-98% hit rate)
+ * with saved-miss share pf_use / (pf_use + misses) (cap=10%, floor >= 2.0 saved/step,
+ * severe_waste_min_hit=88% with 4 pp resume hysteresis). */
+#define Q4_ML_SM_SHARE_CAP          0.10f
+#define Q4_ML_SM_MIN_SAVED_PER_STEP 2.0f
+#define Q4_ML_SM_SEVERE_WASTE_HIT   0.88f
+#define Q4_ML_SM_RESUME_HIT_DROP    0.84f
+#define Q4_ML_SM_RESUME_SHARE       0.15f
+#define Q4_ML_SM_WARMUP_STEPS       4ULL
+#define Q4_ML_SM_EMA_ALPHA          0.20f
+
 /* =========================================================================
  * Internal Predictor Structure (Strictly < 512 KiB Verified at Compile Time)
  * ========================================================================= */
@@ -61,6 +73,22 @@ struct q4_moe_lookahead {
     float    ema_recall;
     uint32_t active_depth_cap;
     uint32_t throttle_probe_ctr;
+
+    /* MobiInfer #592: Saved-miss share pf_use / (pf_use + misses) gate & oscillation guard */
+    float    sm_ema_pf_use;
+    float    sm_ema_pf_issued;
+    float    sm_ema_misses;
+    float    sm_ema_hit_rate;
+    uint64_t sm_steps_observed;
+    uint64_t sm_warmup_until;
+    uint64_t sm_auto_disables;
+    uint64_t sm_auto_resumes;
+    uint32_t sm_cur_pass_tag;
+    uint32_t sm_acc_pf_use;
+    uint32_t sm_acc_pf_issued;
+    uint32_t sm_acc_misses;
+    uint32_t sm_acc_hits;
+    bool     sm_disabled;
 
     /* Telemetry counters */
     uint64_t stat_observations;
@@ -342,6 +370,20 @@ static void ml_reset_locked(q4_moe_lookahead_t *la) {
     la->ema_recall                = 0.50f;
     la->active_depth_cap          = la->cfg.max_l1_prefetch;
     la->throttle_probe_ctr        = 0u;
+    la->sm_ema_pf_use             = 4.0f;
+    la->sm_ema_pf_issued          = 4.0f;
+    la->sm_ema_misses             = 8.0f;
+    la->sm_ema_hit_rate           = 0.80f;
+    la->sm_steps_observed         = 0ULL;
+    la->sm_warmup_until           = Q4_ML_SM_WARMUP_STEPS;
+    la->sm_auto_disables          = 0ULL;
+    la->sm_auto_resumes           = 0ULL;
+    la->sm_cur_pass_tag           = Q4_ML_EMPTY_POS_TAG;
+    la->sm_acc_pf_use             = 0u;
+    la->sm_acc_pf_issued          = 0u;
+    la->sm_acc_misses             = 0u;
+    la->sm_acc_hits               = 0u;
+    la->sm_disabled               = false;
     la->stat_observations         = 0ULL;
     la->stat_markov_l1_updates    = 0ULL;
     la->stat_markov_l2_updates    = 0ULL;
@@ -582,7 +624,21 @@ void q4_moe_lookahead_observe_layer(q4_moe_lookahead_t *la,
         la->pred_cnt[layer_id]         = 0u;
 
         if (la->cfg.enable_adaptive_gate && la->stat_scored_predictions >= 8ULL) {
-            if (la->ema_precision < 0.12f) {
+            /* MobiInfer #592: When live saved-miss share telemetry is active and proves
+             * lookahead is saving >= 10% of cold misses and >= 2.0/step, do NOT let naive
+             * unfiltered precision kill lookahead at 95-98% cache hit rate! */
+            const float sm_denom = la->sm_ema_pf_use + la->sm_ema_misses;
+            const float sm_share = (sm_denom > 1e-6f) ? (la->sm_ema_pf_use / sm_denom) : 0.0f;
+            const bool sm_proves_value =
+                (la->sm_steps_observed >= Q4_ML_SM_WARMUP_STEPS) &&
+                !la->sm_disabled &&
+                (sm_share >= Q4_ML_SM_SHARE_CAP) &&
+                (la->sm_ema_pf_use >= Q4_ML_SM_MIN_SAVED_PER_STEP);
+            if (la->sm_disabled) {
+                la->active_depth_cap = 0u;
+            } else if (sm_proves_value) {
+                la->active_depth_cap = la->cfg.max_l1_prefetch;
+            } else if (la->ema_precision < 0.12f) {
                 la->active_depth_cap = 0u;
             } else if (la->ema_precision < 0.30f) {
                 la->active_depth_cap = (la->cfg.max_l1_prefetch < 2u) ? la->cfg.max_l1_prefetch : 2u;
@@ -744,7 +800,9 @@ uint32_t q4_moe_lookahead_predict(q4_moe_lookahead_t *la,
 
     const uint32_t l1    = cur_layer + 1u;
     const uint32_t e_cnt = la->cfg.experts_per_layer;
-    uint32_t l1_cap = la->cfg.enable_adaptive_gate ? la->active_depth_cap : la->cfg.max_l1_prefetch;
+    uint32_t l1_cap = la->cfg.enable_adaptive_gate
+                    ? (la->sm_disabled ? 0u : la->active_depth_cap)
+                    : la->cfg.max_l1_prefetch;
     uint32_t l2_cap = (la->cfg.enable_l2_lookahead && (cur_layer + 2u < la->cfg.num_layers))
                     ? la->cfg.max_l2_prefetch : 0u;
 
@@ -1032,6 +1090,168 @@ void q4_moe_lookahead_get_stats(const q4_moe_lookahead_t *la,
     pthread_mutex_unlock(&mla->mu);
 }
 
+/* MobiInfer #592 (Apache-2.0): Evaluate one completed token step's saved-miss share.
+ * Caller holds la->mu. Returns true iff lookahead is auto-disabled after this step. */
+static bool ml_eval_saved_miss_step_locked(q4_moe_lookahead_t *la,
+                                           uint32_t pf_use,
+                                           uint32_t pf_issued,
+                                           uint32_t misses,
+                                           uint32_t hits) {
+    const uint64_t step_tot = (uint64_t)hits + (uint64_t)pf_use + (uint64_t)misses;
+    const float step_hit    = (step_tot > 0ULL)
+                            ? ((float)((uint64_t)hits + (uint64_t)pf_use) / (float)step_tot)
+                            : 1.0f;
+    const float step_cold   = (float)pf_use + (float)misses;
+    const float step_share  = (step_cold > 1e-6f) ? ((float)pf_use / step_cold) : 0.0f;
+
+    const float alpha = (la->sm_steps_observed == 0ULL) ? 0.50f : Q4_ML_SM_EMA_ALPHA;
+    la->sm_ema_pf_use    = (1.0f - alpha) * la->sm_ema_pf_use    + alpha * (float)pf_use;
+    la->sm_ema_pf_issued = (1.0f - alpha) * la->sm_ema_pf_issued + alpha * (float)pf_issued;
+    la->sm_ema_misses    = (1.0f - alpha) * la->sm_ema_misses    + alpha * (float)misses;
+    la->sm_ema_hit_rate  = (1.0f - alpha) * la->sm_ema_hit_rate  + alpha * step_hit;
+    la->sm_steps_observed++;
+
+    if (!la->cfg.enable_adaptive_gate) {
+        la->sm_disabled = false;
+        return false;
+    }
+
+    const float ema_cold  = la->sm_ema_pf_use + la->sm_ema_misses;
+    const float ema_share = (ema_cold > 1e-6f) ? (la->sm_ema_pf_use / ema_cold) : 0.0f;
+
+    if (!la->sm_disabled) {
+        if (la->sm_steps_observed >= la->sm_warmup_until) {
+            const bool meets_saved_value =
+                (ema_share >= Q4_ML_SM_SHARE_CAP) &&
+                (la->sm_ema_pf_use >= Q4_ML_SM_MIN_SAVED_PER_STEP);
+            const bool severe_waste_high_hit =
+                (la->sm_ema_hit_rate >= Q4_ML_SM_SEVERE_WASTE_HIT) &&
+                (la->sm_ema_pf_issued >= 4.0f) &&
+                (la->sm_ema_pf_use < Q4_ML_SM_MIN_SAVED_PER_STEP) &&
+                (la->sm_ema_pf_use < 0.15f * la->sm_ema_pf_issued);
+            const bool below_share_and_floor =
+                (ema_share < Q4_ML_SM_SHARE_CAP) &&
+                (la->sm_ema_pf_use < Q4_ML_SM_MIN_SAVED_PER_STEP);
+            if (!meets_saved_value && (below_share_and_floor || severe_waste_high_hit)) {
+                la->sm_disabled      = true;
+                la->active_depth_cap = 0u;
+                la->sm_auto_disables++;
+            }
+        }
+    } else {
+        /* Anti-oscillation resume guard:
+         * 1. Cold-regime drop: hit rate fell >= 4 pp below 88% severe_waste_min_hit (<= 84%).
+         * 2. Recovery probe proved real value: >= 2 saved misses AND >= 15% saved-miss share
+         *    (and when hit_rate >= 88%, precision >= 25% so severe waste never oscillates!).
+         * On resume, grant a fresh Q4_ML_SM_WARMUP_STEPS re-adaptation window and re-seed
+         * sm_ema_pf_use so the newly re-enabled Markov predictor is not killed on step +1! */
+        const bool cold_drop =
+            (la->sm_ema_hit_rate < Q4_ML_SM_RESUME_HIT_DROP) &&
+            (step_hit < Q4_ML_SM_RESUME_HIT_DROP);
+        const bool probe_precision_ok =
+            (la->sm_ema_hit_rate < Q4_ML_SM_SEVERE_WASTE_HIT) ||
+            (pf_issued == 0u) ||
+            ((float)pf_use >= 0.25f * (float)pf_issued);
+        const bool probe_proved =
+            (pf_use >= (uint32_t)Q4_ML_SM_MIN_SAVED_PER_STEP) &&
+            (step_share >= Q4_ML_SM_RESUME_SHARE) &&
+            probe_precision_ok;
+        if (cold_drop || probe_proved) {
+            la->sm_disabled        = false;
+            la->active_depth_cap   = la->cfg.max_l1_prefetch;
+            la->throttle_probe_ctr = 0u;
+            la->sm_warmup_until    = la->sm_steps_observed + Q4_ML_SM_WARMUP_STEPS;
+            if (la->sm_ema_pf_use < Q4_ML_SM_MIN_SAVED_PER_STEP) {
+                la->sm_ema_pf_use = Q4_ML_SM_MIN_SAVED_PER_STEP;
+            }
+            la->sm_auto_resumes++;
+        }
+    }
+    return la->sm_disabled;
+}
+
+bool q4_moe_lookahead_observe_step_outcome(q4_moe_lookahead_t *la,
+                                           uint32_t pf_use,
+                                           uint32_t pf_issued,
+                                           uint32_t misses,
+                                           uint32_t hits) {
+    if (!la) return false;
+    pthread_mutex_lock(&la->mu);
+    bool dis = ml_eval_saved_miss_step_locked(la, pf_use, pf_issued, misses, hits);
+    pthread_mutex_unlock(&la->mu);
+    return dis;
+}
+
+bool q4_moe_lookahead_observe_layer_outcome(q4_moe_lookahead_t *la,
+                                            uint32_t pass_id,
+                                            uint32_t pf_use,
+                                            uint32_t pf_issued,
+                                            uint32_t misses,
+                                            uint32_t hits) {
+    if (!la) return false;
+    pthread_mutex_lock(&la->mu);
+    if (la->sm_cur_pass_tag != Q4_ML_EMPTY_POS_TAG && la->sm_cur_pass_tag != pass_id) {
+        (void)ml_eval_saved_miss_step_locked(la, la->sm_acc_pf_use, la->sm_acc_pf_issued,
+                                             la->sm_acc_misses, la->sm_acc_hits);
+        la->sm_acc_pf_use    = 0u;
+        la->sm_acc_pf_issued = 0u;
+        la->sm_acc_misses    = 0u;
+        la->sm_acc_hits      = 0u;
+    }
+    la->sm_cur_pass_tag   = pass_id;
+    la->sm_acc_pf_use    += pf_use;
+    la->sm_acc_pf_issued += pf_issued;
+    la->sm_acc_misses    += misses;
+    la->sm_acc_hits      += hits;
+    bool dis = la->sm_disabled;
+    pthread_mutex_unlock(&la->mu);
+    return dis;
+}
+
+bool q4_moe_lookahead_saved_miss_active(const q4_moe_lookahead_t *la) {
+    if (!la) return false;
+    q4_moe_lookahead_t *mla = (q4_moe_lookahead_t *)la;
+    pthread_mutex_lock(&mla->mu);
+    bool act = (mla->sm_steps_observed >= Q4_ML_SM_WARMUP_STEPS);
+    pthread_mutex_unlock(&mla->mu);
+    return act;
+}
+
+bool q4_moe_lookahead_is_auto_disabled(const q4_moe_lookahead_t *la) {
+    if (!la) return false;
+    q4_moe_lookahead_t *mla = (q4_moe_lookahead_t *)la;
+    pthread_mutex_lock(&mla->mu);
+    bool dis = mla->sm_disabled;
+    pthread_mutex_unlock(&mla->mu);
+    return dis;
+}
+
+void q4_moe_lookahead_get_saved_miss_stats(const q4_moe_lookahead_t *la,
+                                           float *out_saved_share,
+                                           float *out_saved_per_step,
+                                           float *out_hit_rate,
+                                           bool *out_disabled,
+                                           uint64_t *out_disables,
+                                           uint64_t *out_resumes) {
+    if (out_saved_share)    *out_saved_share    = 0.0f;
+    if (out_saved_per_step) *out_saved_per_step = 0.0f;
+    if (out_hit_rate)       *out_hit_rate       = 0.0f;
+    if (out_disabled)       *out_disabled       = false;
+    if (out_disables)       *out_disables       = 0ULL;
+    if (out_resumes)        *out_resumes        = 0ULL;
+    if (!la) return;
+    q4_moe_lookahead_t *mla = (q4_moe_lookahead_t *)la;
+    pthread_mutex_lock(&mla->mu);
+    const float denom = mla->sm_ema_pf_use + mla->sm_ema_misses;
+    if (out_saved_share)    *out_saved_share    = (denom > 1e-6f) ? (mla->sm_ema_pf_use / denom) : 0.0f;
+    if (out_saved_per_step) *out_saved_per_step = mla->sm_ema_pf_use;
+    if (out_hit_rate)       *out_hit_rate       = mla->sm_ema_hit_rate;
+    if (out_disabled)       *out_disabled       = mla->sm_disabled;
+    if (out_disables)       *out_disables       = mla->sm_auto_disables;
+    if (out_resumes)        *out_resumes        = mla->sm_auto_resumes;
+    pthread_mutex_unlock(&mla->mu);
+}
+
 /* =========================================================================
  * 2. Deterministic Cold-Miss Sub-Chunked Stripe & #154 preadv Run Planner
  * ========================================================================= */
@@ -1255,6 +1475,7 @@ struct q4_ml_streamer {
     ml_work_item_t            pf_q[ML_PF_Q_CAP];
     uint32_t                  pq_head, pq_tail, pq_count;
     uint32_t                  pf_in_flight; /* Queued + running lookahead work items (under q_mu) */
+    uint32_t                  pf_running;   /* #476: Active workers running speculative lookahead */
     bool                      stop;
     pthread_mutex_t           q_mu;
     pthread_cond_t            q_cv;
@@ -1719,6 +1940,10 @@ static void *ml_worker_main(void *arg) {
     uint8_t *bounce = NULL;
     size_t   bounce_cap = 0u;
 
+    const uint32_t max_pf_workers = (st->num_workers >= 4u)
+                                  ? (st->num_workers / 2u)
+                                  : ((st->num_workers >= 2u) ? (st->num_workers - 1u) : 1u);
+
     for (;;) {
         ml_work_item_t item;
         bool from_pf = false;
@@ -1734,10 +1959,15 @@ static void *ml_worker_main(void *arg) {
                 from_pf = false;
                 break;
             }
-            if (!st->stop && st->pq_count > 0u && !q4_demand_gate_has_demand(&st->demand_gate)) {
+            /* MobiInfer #476: Cap concurrent speculative lookahead workers so >= 50% of
+             * worker threads stay immediately idle for incoming demand miss waves (0 HOL stall!). */
+            if (!st->stop && st->pq_count > 0u &&
+                !q4_demand_gate_has_demand(&st->demand_gate) &&
+                st->pf_running < max_pf_workers) {
                 item = st->pf_q[st->pq_head];
                 st->pq_head = (st->pq_head + 1u) % ML_PF_Q_CAP;
                 st->pq_count--;
+                st->pf_running++;
                 from_pf = true;
                 break;
             }
@@ -1806,9 +2036,13 @@ static void *ml_worker_main(void *arg) {
             ml_exec_lookahead_run(st, &item, &bounce, &bounce_cap);
             if (from_pf) {
                 pthread_mutex_lock(&st->q_mu);
+                if (st->pf_running > 0u) st->pf_running--;
                 if (st->pf_in_flight > 0u) st->pf_in_flight--;
                 if (st->pf_in_flight == 0u) {
                     pthread_cond_broadcast(&st->drain_cv);
+                }
+                if (st->pq_count > 0u && !q4_demand_gate_has_demand(&st->demand_gate)) {
+                    pthread_cond_signal(&st->q_cv);
                 }
                 pthread_mutex_unlock(&st->q_mu);
             }
