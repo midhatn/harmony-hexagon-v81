@@ -80,6 +80,14 @@ extern "C" {
 #define Q4_ADAPT_CONF_MIN_P              0.25f /* Per-slot minimum draft top-1 confidence */
 #define Q4_ADAPT_CONF_MIN_CUM            0.15f /* Cumulative prefix reach floor */
 
+/* Opt-in DSP DFlash2 block-shrink bit (cmd->arg[7] bit 3, PR #278):
+ * when set and 1 <= ndraft < 7, DSP runs B = ndraft + 1 (1.62x faster at B=4,
+ * 2.04x faster at B=2); ndraft >= 7 stays bit-exact B=8. Opt out via Q4_DF2_SHRINK_B=0. */
+#ifndef Q4_DF2_ARG7_SHRINK_B
+#define Q4_DF2_ARG7_SHRINK_B             (1ULL << 3)
+#endif
+#define Q4_ADAPT_DF2_SHRINK_MAX_NDRAFT   7u
+
 typedef enum q4_adaptive_spec_tier {
     Q4_ADAPT_SPEC_TIER_FULL    = 0u, /* K = user_k,         use_tree = user_tree */
     Q4_ADAPT_SPEC_TIER_LINEAR4 = 1u, /* K = min(user_k, 4), use_tree = false     */
@@ -144,6 +152,38 @@ static inline bool q4_adaptive_spec_parse_env_val(const char *val) {
 
 static inline bool q4_adaptive_spec_env_enabled(void) {
     return q4_adaptive_spec_parse_env_val(getenv("Q4_ADAPTIVE_SPEC"));
+}
+
+static inline bool q4_df2_shrink_b_env_enabled(void) {
+    return q4_adaptive_spec_parse_env_val(getenv("Q4_DF2_SHRINK_B"));
+}
+
+static inline uint64_t q4_df2_shrink_b_arg7_bit(uint32_t ndraft, bool enabled) {
+    return (enabled && ndraft >= 1u && ndraft < Q4_ADAPT_DF2_SHRINK_MAX_NDRAFT)
+         ? Q4_DF2_ARG7_SHRINK_B : 0ULL;
+}
+
+static inline uint64_t q4_df2_shrink_b_arg7_for_ndraft(uint32_t ndraft) {
+    return q4_df2_shrink_b_arg7_bit(ndraft, q4_df2_shrink_b_env_enabled());
+}
+
+/* Compute decode-delta MoE cache hit rate strictly from lookups after prefill.
+ * Returns -1.0 when turn_lookups <= *io_prev_lookups (e.g. Decode Step 0 right after
+ * prefill before any decode forward pass) so prefill hit rate never seeds conf-cutoff. */
+static inline double q4_adaptive_spec_decode_delta_hit_pct(uint64_t turn_lookups,
+                                                           uint64_t turn_hits,
+                                                           uint64_t *io_prev_lookups,
+                                                           uint64_t *io_prev_hits) {
+    if (!io_prev_lookups || !io_prev_hits) return -1.0;
+    if (turn_lookups <= *io_prev_lookups) return -1.0;
+    const uint64_t d_l = turn_lookups - *io_prev_lookups;
+    const uint64_t d_h = (turn_hits >= *io_prev_hits) ? (turn_hits - *io_prev_hits) : 0ULL;
+    *io_prev_lookups = turn_lookups;
+    *io_prev_hits    = turn_hits;
+    double pct = 100.0 * (double)d_h / (double)d_l;
+    if (!isfinite(pct) || pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    return pct;
 }
 
 static inline float q4_adaptive_spec_powf_u32(float base, uint32_t exp) {

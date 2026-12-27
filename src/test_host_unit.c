@@ -13346,7 +13346,7 @@ static void test_wave15a2_fused_commit_draft(void) {
               mctx.last_cmd.aux_vaddr == mock_va &&
               mctx.last_cmd.arg[0] == 0ULL &&
               mctx.last_cmd.arg[1] == mock_va + 4608ULL &&
-              mctx.last_cmd.arg[7] == 1ULL &&
+              mctx.last_cmd.arg[7] == (Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_SHRINK_B) &&
               (mctx.last_cmd.flags & Q4_STEP_FLAG_HAS_EMBD_IN) != 0u &&
               (mctx.last_cmd.flags & Q4_STEP_FLAG_TAPS_DSP_LOCAL) != 0u &&
               out_toks[0] == 542 && out_toks[1] == 543 && out_toks[2] == 544 &&
@@ -27746,7 +27746,9 @@ static void test_v300_1643_eg_a5_and_a3b(void) {
         bool wire_on = (r1 == 0 && uf && nd == 4u && wc.calls == 1u &&
                         wc.last_cmd.opcode == Q4_OP_SPEC_COMMIT_AND_DRAFT &&
                         wc.last_cmd.grammar_mask_vaddr == 0x12345680ULL &&
-                        wc.last_cmd.arg[7] == (Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_GMASK_POS0_ONLY));
+                        wc.last_cmd.arg[7] == (Q4_DF2_ARG7_EMBD_BF16 |
+                                               Q4_DF2_ARG7_GMASK_POS0_ONLY |
+                                               Q4_DF2_ARG7_SHRINK_B));
 
         /* next_draft_steps == 0 must leave grammar_mask_vaddr == 0 */
         int r2 = q4_spec_commit_and_draft_via_transport(&tr, 1u, 1u, 10u, (int32_t)'{', 0u,
@@ -37746,6 +37748,42 @@ static void test_v41_adaptive_spec_al(void) {
               t2.adaptive_spec_final_k == 8u,
               "v4.1 adaptive-spec: live E2E Astra-Tree K=8 & --no-adaptive-spec 0-tok-diff parity");
         q4_engine_close(eng);
+    }
+
+    /* (f) Q4_DF2_ARG7_SHRINK_B wiring (ndraft<7 sets bit 3, ndraft>=7 & Q4_DF2_SHRINK_B=0 clear bit 3)
+     *     + Step-0 prefill decode-delta hit-rate isolation (#3175 [P2]) */
+    {
+        q4_cmd_t cmd;
+        (void)unsetenv("Q4_DF2_SHRINK_B");
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 2u, 16u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == Q4_DF2_ARG7_SHRINK_B &&
+              q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 2u, 16u, 1u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == Q4_DF2_ARG7_SHRINK_B &&
+              q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 4u, 20u, 7u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL &&
+              q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 1u, 24u, 0u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "v4.1 shrink-b: OP=19 sets arg[7] bit 3 iff 1<=ndraft<7 (ndraft=7 B=8 untouched)");
+        (void)setenv("Q4_DF2_SHRINK_B", "0", 1);
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x70000000ULL, 2u, 16u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u, &cmd) == 0 &&
+              (cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "v4.1 shrink-b: Q4_DF2_SHRINK_B=0 cleanly clears arg[7] bit 3");
+        (void)unsetenv("Q4_DF2_SHRINK_B");
+
+        q4_adaptive_spec_t sc;
+        q4_adaptive_spec_init(&sc, 8u, false, true);
+        uint64_t pl = 500ULL, ph = 200ULL;
+        double d0 = q4_adaptive_spec_decode_delta_hit_pct(500ULL, 200ULL, &pl, &ph);
+        double d1 = q4_adaptive_spec_decode_delta_hit_pct(600ULL, 295ULL, &pl, &ph);
+        CHECK(d0 < 0.0 && !sc.has_hit_rate && !sc.conf_cutoff_active &&
+              fabs(d1 - 95.0) < 1e-6 && !q4_adaptive_spec_update_hit_rate(&sc, d1) &&
+              sc.has_hit_rate && !sc.conf_cutoff_active,
+              "v4.1 step-0 hit-rate isolation: prefill never seeds Step-0 conf-cutoff");
     }
 }
 
