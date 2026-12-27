@@ -99,6 +99,10 @@ RE_BRANCH_TARGET = re.compile(
     r"\b(?:jump|if\s*\([^)]+\)\s*jump)\s+(?:0x)?([0-9a-fA-F]+)\b",
     re.IGNORECASE,
 )
+RE_DCACHE_BRANCH_TARGET = re.compile(
+    r"\b(?:jump(?::n?t)?|if\s*\((?:[^()]|\([^()]*\))+\)\s*jump(?::n?t)?)\s+(?:0x)?([0-9a-fA-F]+)\b",
+    re.IGNORECASE,
+)
 
 # Instruction categories
 RE_VMEM = re.compile(r"\bvmemu?\s*\(", re.IGNORECASE)
@@ -194,9 +198,12 @@ RE_PTR_ADDEQ_IMM = re.compile(
 # 7. Clang-21 HexagonVExtract stack-OOB load & hoisted deallocframe guards (#423/#424)
 RE_DEALLOCFRAME = re.compile(r"\bdeallocframe\b", re.IGNORECASE)
 RE_DEALLOC_RETURN = re.compile(r"\bdealloc_return\b", re.IGNORECASE)
-RE_JUMPR_R31 = re.compile(r"\bjumpr\s+r31\b", re.IGNORECASE)
-RE_UNCOND_JUMP = re.compile(r"^\s*jump\s+(?:0x)?([0-9a-fA-F]+)\b", re.IGNORECASE)
-RE_COND_JUMP_TGT = re.compile(r"\bif\s*\([^)]+\)\s*jump\s+(?:0x)?([0-9a-fA-F]+)\b", re.IGNORECASE)
+RE_JUMPR_R31 = re.compile(r"\bjumpr(?::n?t)?\s+r31\b", re.IGNORECASE)
+RE_UNCOND_JUMP = re.compile(r"^\s*jump(?::n?t)?\s+(?:0x)?([0-9a-fA-F]+)\b", re.IGNORECASE)
+RE_COND_JUMP_TGT = re.compile(
+    r"\bif\s*\((?:[^()]|\([^()]*\))+\)\s*jump(?::n?t)?\s+(?:0x)?([0-9a-fA-F]+)\b",
+    re.IGNORECASE,
+)
 RE_NEG_ALIGN_MASK = re.compile(
     r"\b(r\d+)\s*=\s*and\s*\(\s*(r\d+)\s*,\s*#-(0x[0-9a-fA-F]+|[0-9]+)\s*\)",
     re.IGNORECASE,
@@ -220,11 +227,19 @@ RE_ADD_R_IMM_SIGNED = re.compile(
 RE_REG_COPY = re.compile(r"\b(r\d+)\s*=\s*(r\d+)\b", re.IGNORECASE)
 RE_SCALAR_REG_DEF = re.compile(r"\b(r\d+(?::\d+)?)\s*(?:[+-]|&|\||\^)?=", re.IGNORECASE)
 RE_SCALAR_LOAD_BASE = re.compile(
-    r"=\s*memu?[bwdh]\s*\(\s*(r\d+)(?:\s*\+\s*#(-?(?:0x[0-9a-fA-F]+|[0-9]+)))?",
+    r"=\s*memu?[bwdh]\s*\(\s*(r\d+)(?:\s*\+\s*#(-?(?:0x[0-9a-fA-F]+|[0-9]+)))?\s*\)",
+    re.IGNORECASE,
+)
+RE_SCALAR_LOAD_IDX = re.compile(
+    r"=\s*memu?[bwdh]\s*\(\s*(r\d+)\s*\+\s*(r\d+)(?:\s*<<\s*#(0x[0-9a-fA-F]+|[0-9]+))?\s*\)",
     re.IGNORECASE,
 )
 RE_ANY_MEM_BASE = re.compile(
     r"\b(?:vmemu?|qmem|mxmem|memu?[bwdh]|memb_fifo|memh_fifo)\s*\(\s*(r\d+)(?:\s*\+\s*#(-?(?:0x[0-9a-fA-F]+|[0-9]+)))?",
+    re.IGNORECASE,
+)
+RE_ANY_MEM_IDX = re.compile(
+    r"\b(?:vmemu?|qmem|mxmem|memu?[bwdh]|memb_fifo|memh_fifo)\s*\(\s*(r\d+)\s*\+\s*(r\d+)(?:\s*<<\s*#(0x[0-9a-fA-F]+|[0-9]+))?\s*\)",
     re.IGNORECASE,
 )
 RE_VMEM_STORE_BASE = re.compile(
@@ -530,28 +545,64 @@ def _strip_c_comments_preserve_lines(txt: str) -> str:
     return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, txt, flags=re.DOTALL)
 
 
+def _split_top_level_call_args(text: str, open_idx: int) -> Optional[List[str]]:
+    """Split balanced top-level arguments starting at `text[open_idx] == '('`."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    args: List[str] = []
+    cur: List[str] = []
+    for i in range(open_idx + 1, len(text)):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            if depth == 0:
+                args.append("".join(cur).strip())
+                return args
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    return None
+
+
+def _expr_has_mod128_mask(off_expr: str) -> bool:
+    if re.search(r"&\s*\(\s*(?:VLEN|128u?)\s*-\s*1u?\s*\)", off_expr, re.IGNORECASE):
+        return True
+    for mm in re.finditer(r"&\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\b", off_expr, re.IGNORECASE):
+        try:
+            if 0 <= int(mm.group(1), 0) <= 127:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
 def _audit_vextract_source_file(rel: str, no_cmt: str) -> List[str]:
     """Audit C/H dynamic-offset Q6_R_vextract_VR calls for Clang-21 HexagonVExtract hazards."""
     findings: List[str] = []
     if "Q6_R_vextract_VR" not in no_cmt:
         return findings
-    re_vex = re.compile(r"\bQ6_R_vextract_VR\s*\(([^,()]+),\s*([^()]+(?:\([^()]*\)[^()]*)*)\)")
+    re_vex_head = re.compile(r"\bQ6_R_vextract_VR\s*\(")
     re_const = re.compile(r"^\s*(?:\([^)]+\)\s*)*(?:0x[0-9a-fA-F]+|\d+)[uUlL]*\s*$")
-    re_masked = re.compile(
-        r"&\s*(?:0x(?:7[cfef]|3[cfef]|1[cfef]|[0-7][0-9a-fA-F]?)|12[0-7]|6[0-3]|3[01]|"
-        r"\(\s*(?:VLEN|128u?)\s*-\s*1u?\s*\))[uUlL]*\b",
-        re.IGNORECASE,
-    )
     # Track dynamic extracts per vector identifier in a ~40-line local window
     dyn_by_vec: Dict[str, List[int]] = {}
-    for m in re_vex.finditer(no_cmt):
-        vec_expr = m.group(1).strip()
-        off_expr = m.group(2).strip()
+    for m in re_vex_head.finditer(no_cmt):
+        args = _split_top_level_call_args(no_cmt, m.end() - 1)
+        if not args or len(args) < 2:
+            continue
+        vec_expr = args[0].strip()
+        off_expr = args[1].strip()
         lineno = no_cmt.count("\n", 0, m.start()) + 1
         if re_const.match(off_expr):
             continue
         dyn_by_vec.setdefault(vec_expr, []).append(lineno)
-        if not re_masked.search(off_expr):
+        if not _expr_has_mod128_mask(off_expr):
             findings.append(
                 f"{rel}:{lineno}: dynamic Q6_R_vextract_VR({vec_expr}, {off_expr}) lacks explicit "
                 "mod-128 mask (& 0x7c / & 127) — verify loop bound < 128 against Clang-21 HVX_STACK_OOB_LOAD"
@@ -798,6 +849,7 @@ def _expand_scalar_def(reg_tok: str) -> List[str]:
 def _audit_dcache_ops(
     packets: Sequence[Packet],
     all_loops: Sequence[LoopInfo],
+    func_addr: int,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
     """Audit Hexagon 64 B L1D cache-line stride & syncht ordering on raw cache-maint ops."""
     stride_hazards: List[Dict[str, str]] = []
@@ -828,22 +880,91 @@ def _audit_dcache_ops(
             "insn": last_insn,
         })
 
+    # Include software back-edge loops with :t/:nt hints and compound cmp.*(...) predicates
+    loop_spans: List[Tuple[int, int]] = [(lp.start_addr, lp.end_addr) for lp in all_loops]
+    seen_spans: set[Tuple[int, int]] = set(loop_spans)
+    for pkt in packets:
+        for iaddr, insn in pkt.insns:
+            mb = RE_DCACHE_BRANCH_TARGET.search(insn)
+            if mb:
+                tgt = int(mb.group(1), 16)
+                if func_addr <= tgt <= iaddr and (tgt, iaddr) not in seen_spans:
+                    seen_spans.add((tgt, iaddr))
+                    loop_spans.append((tgt, iaddr))
+
     # 2. Inside every loop carrying raw cache-maint ops, verify step <= 64 B per cache-maint op
     seen_loop_keys: set[Tuple[int, int, str]] = set()
-    for lp in all_loops:
-        ops_by_reg: Dict[str, List[Tuple[int, int, str]]] = {}
-        for iaddr, _, reg, off, insn in dcache_ops:
-            if lp.start_addr <= iaddr <= lp.end_addr:
-                ops_by_reg.setdefault(reg, []).append((iaddr, off, insn))
-        if not ops_by_reg:
+    for lp_start, lp_end in loop_spans:
+        loop_dc: List[Tuple[int, str, int, str]] = [
+            (iaddr, reg, off, insn)
+            for iaddr, _, reg, off, insn in dcache_ops
+            if lp_start <= iaddr <= lp_end
+        ]
+        if not loop_dc:
             continue
-        for reg, rops in ops_by_reg.items():
-            key = (lp.start_addr, lp.end_addr, reg)
+
+        # Collect per-register constant self-advances and derived address aliases inside this loop
+        step_by_reg: Dict[str, int] = {}
+        imm_alias: Dict[str, Tuple[str, int]] = {}   # r_tmp -> (r_src, imm_off)
+        add_rr_alias: Dict[str, Tuple[str, str]] = {}  # r_tmp -> (rA, rB)
+
+        for pkt in packets:
+            if pkt.end_addr < lp_start or pkt.start_addr > lp_end:
+                continue
+            for iaddr, insn in pkt.insns:
+                if iaddr < lp_start or iaddr > lp_end:
+                    continue
+                ma = RE_PTR_ADD_IMM.search(insn)
+                if ma:
+                    dst, src, imm = ma.group(1).lower(), ma.group(2).lower(), int(ma.group(3), 0)
+                    if dst == src:
+                        step_by_reg[dst] = step_by_reg.get(dst, 0) + imm
+                    else:
+                        imm_alias[dst] = (src, imm)
+                    continue
+                me = RE_PTR_ADDEQ_IMM.search(insn)
+                if me:
+                    dst, imm = me.group(1).lower(), int(me.group(2), 0)
+                    step_by_reg[dst] = step_by_reg.get(dst, 0) + imm
+                    continue
+                mr = RE_ADD_RR.search(insn)
+                if mr:
+                    dst, ra, rb = mr.group(1).lower(), mr.group(2).lower(), mr.group(3).lower()
+                    if dst != ra and dst != rb:
+                        add_rr_alias[dst] = (ra, rb)
+
+        def resolve_canon(reg: str, base_off: int) -> Tuple[str, int]:
+            cur, acc = reg, base_off
+            for _ in range(4):
+                if cur in imm_alias:
+                    src, imm = imm_alias[cur]
+                    cur = src
+                    acc += imm
+                    continue
+                if cur in add_rr_alias:
+                    ra, rb = add_rr_alias[cur]
+                    # Prefer whichever operand is the stepped induction variable in this loop
+                    if rb in step_by_reg and ra not in step_by_reg:
+                        cur = rb
+                        continue
+                    if ra in step_by_reg and rb not in step_by_reg:
+                        cur = ra
+                        continue
+                break
+            return cur, acc
+
+        ops_by_canon: Dict[str, List[Tuple[int, int, str]]] = {}
+        for iaddr, reg, off, insn in loop_dc:
+            canon_reg, canon_off = resolve_canon(reg, off)
+            ops_by_canon.setdefault(canon_reg, []).append((iaddr, canon_off, insn))
+
+        for canon_reg, rops in ops_by_canon.items():
+            key = (lp_start, lp_end, canon_reg)
             if key in seen_loop_keys:
                 continue
             seen_loop_keys.add(key)
-            n_ops = len(rops)
             offs = sorted({o for _, o, _ in rops})
+            n_ops = len(offs)
             # Check spacing between unrolled constant offsets on the same base pointer
             for k in range(1, len(offs)):
                 if offs[k] - offs[k - 1] > 64:
@@ -854,21 +975,7 @@ def _audit_dcache_ops(
                         "insn": rops[0][2],
                     })
                     break
-            # Sum constant positive advances on `reg` within this loop body
-            total_step = 0
-            for pkt in packets:
-                if pkt.end_addr < lp.start_addr or pkt.start_addr > lp.end_addr:
-                    continue
-                for iaddr, insn in pkt.insns:
-                    if iaddr < lp.start_addr or iaddr > lp.end_addr:
-                        continue
-                    ma = RE_PTR_ADD_IMM.search(insn)
-                    if ma and ma.group(1).lower() == reg and ma.group(2).lower() == reg:
-                        total_step += int(ma.group(3), 0)
-                        continue
-                    me = RE_PTR_ADDEQ_IMM.search(insn)
-                    if me and me.group(1).lower() == reg:
-                        total_step += int(me.group(2), 0)
+            total_step = step_by_reg.get(canon_reg, 0)
             if total_step > 64 * n_ops:
                 stride_hazards.append({
                     "addr": f"0x{rops[0][0]:x}",
@@ -911,8 +1018,15 @@ def _audit_hvx_stack_oob_loads(
     unmasked_idx: Dict[str, str] = {}   # reg -> mask insn
     oob_ptrs: Dict[str, str] = {}       # ptr_reg -> mask insn
 
+    oob_branch_targets: set[int] = set(branch_targets)
     for pkt in packets:
-        if pkt.start_addr in branch_targets:
+        for _, insn in pkt.insns:
+            mb = RE_DCACHE_BRANCH_TARGET.search(insn)
+            if mb:
+                oob_branch_targets.add(int(mb.group(1), 16))
+
+    for pkt in packets:
+        if pkt.start_addr in oob_branch_targets:
             sp_aliases = {"r29"}
             mod128_bounded.clear()
             unmasked_idx.clear()
@@ -940,8 +1054,28 @@ def _audit_hvx_stack_oob_loads(
                         "mask": oob_ptrs[base],
                         "insn": insn,
                     })
+            else:
+                mli = RE_SCALAR_LOAD_IDX.search(insn)
+                if mli:
+                    ra = mli.group(1).lower()
+                    rb = mli.group(2).lower()
+                    sh = int(mli.group(3), 0) if mli.group(3) else 0
+                    if ra in sp_aliases and rb in unmasked_idx:
+                        findings.append({
+                            "addr": f"0x{iaddr:x}",
+                            "reg": f"{ra}+{rb}",
+                            "mask": unmasked_idx[rb],
+                            "insn": insn,
+                        })
+                    elif sh == 0 and rb in sp_aliases and ra in unmasked_idx:
+                        findings.append({
+                            "addr": f"0x{iaddr:x}",
+                            "reg": f"{rb}+{ra}",
+                            "mask": unmasked_idx[ra],
+                            "insn": insn,
+                        })
 
-            if RE_CALL.search(insn) or RE_BRANCH_TARGET.search(insn) or RE_JUMPR_R31.search(insn):
+            if RE_CALL.search(insn) or RE_DCACHE_BRANCH_TARGET.search(insn) or RE_JUMPR_R31.search(insn):
                 pkt_kills_block = True
 
             # Track defs
@@ -1122,6 +1256,18 @@ def _audit_use_after_deallocframe(packets: Sequence[Packet]) -> List[Dict[str, s
             for iaddr, insn in pkt.insns:
                 if iaddr in reported_addrs:
                     continue
+                mmi = RE_ANY_MEM_IDX.search(insn)
+                if mmi:
+                    ra = mmi.group(1).lower()
+                    rb = mmi.group(2).lower()
+                    if ra in aliases or rb in aliases:
+                        reported_addrs.add(iaddr)
+                        findings.append({
+                            "addr": f"0x{iaddr:x}",
+                            "reg": ra if ra in aliases else rb,
+                            "insn": insn,
+                        })
+                        continue
                 mm = RE_ANY_MEM_BASE.search(insn)
                 if not mm:
                     continue
@@ -1139,6 +1285,7 @@ def _audit_use_after_deallocframe(packets: Sequence[Packet]) -> List[Dict[str, s
         # 2. Compute packet effects (VLIW parallel semantics)
         new_depth = depth
         new_popped = popped
+        pred_dealloc = False
         add_aliases: set[str] = set()
         del_aliases: set[str] = set()
         has_call = False
@@ -1147,23 +1294,28 @@ def _audit_use_after_deallocframe(packets: Sequence[Packet]) -> List[Dict[str, s
         has_uncond_jump = False
 
         for _, insn in pkt.insns:
+            is_pred = bool(re.match(r"^\s*if\s*\(", insn, re.IGNORECASE))
             if RE_DEALLOC_RETURN.search(insn):
-                uncond_exit = True
+                if not is_pred:
+                    uncond_exit = True
                 continue
             if RE_ALLOCFRAME.search(insn):
                 new_depth = min(2, new_depth + 1)
                 new_popped = False
                 continue
             if RE_DEALLOCFRAME.search(insn):
-                if new_depth > 0:
-                    new_depth -= 1
-                if new_depth == 0:
-                    new_popped = True
+                if is_pred:
+                    pred_dealloc = True
+                else:
+                    if new_depth > 0:
+                        new_depth -= 1
+                    if new_depth == 0:
+                        new_popped = True
                 continue
             if RE_CALL.search(insn):
                 has_call = True
             if RE_JUMPR_R31.search(insn):
-                if not re.match(r"^\s*if\s*\(", insn, re.IGNORECASE):
+                if not is_pred:
                     uncond_exit = True
                 continue
             mu = RE_UNCOND_JUMP.match(insn)
@@ -1244,11 +1396,17 @@ def _audit_use_after_deallocframe(packets: Sequence[Packet]) -> List[Dict[str, s
             next_alias_set -= caller_saved
         next_aliases = frozenset(next_alias_set)
 
+        next_depth_opts: List[Tuple[int, bool]] = [(new_depth, new_popped)]
+        if pred_dealloc:
+            pd = max(0, new_depth - 1)
+            next_depth_opts.append((pd, True if pd == 0 else new_popped))
+
         for sidx in succs:
-            st = (sidx, new_depth, new_popped, next_aliases)
-            if st not in visited and len(visited) < max_states:
-                visited.add(st)
-                worklist.append(st)
+            for nd, np in next_depth_opts:
+                st = (sidx, nd, np, next_aliases)
+                if st not in visited and len(visited) < max_states:
+                    visited.add(st)
+                    worklist.append(st)
 
     return findings
 
@@ -1307,8 +1465,15 @@ def audit_function(
             if m1:
                 branch_targets.add(int(m1.group(1), 16))
 
+    oob_branch_targets: set[int] = set(branch_targets)
     for pkt in packets:
-        if pkt.start_addr in branch_targets:
+        for _, insn in pkt.insns:
+            mb = RE_DCACHE_BRANCH_TARGET.search(insn)
+            if mb:
+                oob_branch_targets.add(int(mb.group(1), 16))
+
+    for pkt in packets:
+        if pkt.start_addr in oob_branch_targets:
             live_qf_any.clear()
         total_insns += pkt.n_insns
         if pkt.n_vmem_loads >= 2:
@@ -1635,7 +1800,7 @@ def audit_function(
     ]
     from_asm = name in asm_syms
 
-    dcache_stride_hazards, dcache_missing_syncht = _audit_dcache_ops(packets, all_loops)
+    dcache_stride_hazards, dcache_missing_syncht = _audit_dcache_ops(packets, all_loops, addr)
     hvx_stack_oob_loads = _audit_hvx_stack_oob_loads(packets, branch_targets)
     use_after_deallocframe = _audit_use_after_deallocframe(packets)
 
@@ -2246,7 +2411,7 @@ Disassembly of section .text:
     ok_dcns, rep_dcns, _ = run_audit(dc_nosync, hdr_v81, "synthetic_dc_nosync.so", expected_arch="v81")
     assert not ok_dcns and any("DCACHE_MISSING_SYNCHT" in f for f in rep_dcns["failures"]), rep_dcns["failures"]
 
-    # Valid 5c: 64 B stride + syncht AND 2x-unrolled 0/+64 with 128 B step + syncht MUST PASS!
+    # Valid 5c: 64 B stride + syncht AND REAL Hexagon ISA 2x-unrolled (r4=add(r3,#0x40); dccleaninva(r4)) MUST PASS!
     dc_ok64 = clean_disasm + (
         "\n00001980 <flush_ok_64_and_unroll2>:\n"
         "    1980:\t00 00 00 00\t00000000 { \tloop0(0x1984,r1) }\n"
@@ -2254,15 +2419,33 @@ Disassembly of section .text:
         "    1988:\t00 00 00 00\t00000000   \tr0 = add(r0,#0x40) }  :endloop0\n"
         "    198c:\t00 00 00 00\t00000000 { \tloop0(0x1990,r2) }\n"
         "    1990:\t00 00 00 00\t00000000 { \tdccleaninva(r3)\n"
-        "    1994:\t00 00 00 00\t00000000   \tdccleaninva(r3+#0x40)\n"
-        "    1998:\t00 00 00 00\t00000000   \tr3 = add(r3,#0x80) }  :endloop0\n"
-        "    199c:\t00 00 00 00\t00000000 { \tsyncht }\n"
-        "    19a0:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+        "    1994:\t00 00 00 00\t00000000   \tr4 = add(r3,#0x40) }\n"
+        "    1998:\t00 00 00 00\t00000000 { \tdccleaninva(r4)\n"
+        "    199c:\t00 00 00 00\t00000000   \tr3 = add(r3,#0x80) }  :endloop0\n"
+        "    19a0:\t00 00 00 00\t00000000 { \tsyncht }\n"
+        "    19a4:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
     )
     ok_dcok, rep_dcok, _ = run_audit(dc_ok64, hdr_v81, "synthetic_dc_ok.so", expected_arch="v81")
     assert ok_dcok, f"Valid 64B / 2x-unrolled cache flush falsely flagged: {rep_dcok['failures']}"
 
-    # Hazard 6a: Clang-21 HVX_STACK_OOB_LOAD (and(r2, #-0x4) without mod-128 mask MUST FAIL!)
+    # Hazard 5d: Software-branch 128 B dccleaninva loops (jump:t + cmp.gt + add(base,idx)) MUST FAIL!
+    dc_sw128 = clean_disasm + (
+        "\n000019c0 <sw_loop_128_ptr>:\n"
+        "    19c0:\t00 00 00 00\t00000000 { \tdccleaninva(r16)\n"
+        "    19c4:\t00 00 00 00\t00000000   \tr16 = add(r16,#0x80) }\n"
+        "    19c8:\t00 00 00 00\t00000000 { \tp0 = cmp.eq(r0,#0x0); if (!p0.new) jump:t 0x19c0 }\n"
+        "    19cc:\t00 00 00 00\t00000000 { \tsyncht; jumpr r31 }\n"
+        "\n000019e0 <sw_loop_128_idx>:\n"
+        "    19e0:\t00 00 00 00\t00000000 { \tr18 = add(r17,r19) }\n"
+        "    19e4:\t00 00 00 00\t00000000 { \tdccleaninva(r18)\n"
+        "    19e8:\t00 00 00 00\t00000000   \tr19 = add(r19,#0x80) }\n"
+        "    19ec:\t00 00 00 00\t00000000 { \tif (cmp.gt(r16,r19.new)) jump:t 0x19e0 }\n"
+        "    19f0:\t00 00 00 00\t00000000 { \tsyncht; jumpr r31 }\n"
+    )
+    ok_sw128, rep_sw128, _ = run_audit(dc_sw128, hdr_v81, "synthetic_sw128.so", expected_arch="v81")
+    assert not ok_sw128 and rep_sw128["hazard_summary"]["dcache_stride_gt64"] == 2, rep_sw128["failures"]
+
+    # Hazard 6a: Clang-21 HVX_STACK_OOB_LOAD (BOTH r6=add(r29,r5)+memw(r6) AND real indexed memw(r3+r4<<#0x0) MUST FAIL!)
     oob_bad = clean_disasm + (
         "\n00001a00 <vextract_oob_bug>:\n"
         "    1a00:\t00 00 00 00\t00000000 { \tallocframe(#0x80) }\n"
@@ -2276,21 +2459,35 @@ Disassembly of section .text:
     ok_oob, rep_oob, _ = run_audit(oob_bad, hdr_v81, "synthetic_oob.so", expected_arch="v81")
     assert not ok_oob and any("HVX_STACK_OOB_LOAD" in f for f in rep_oob["failures"]), rep_oob["failures"]
 
+    oob_idx_bad = clean_disasm + (
+        "\n00001a40 <vextract_oob_indexed_clang21>:\n"
+        "    1a40:\t00 00 00 00\t00000000 { \tallocframe(#0x80) }\n"
+        "    1a44:\t00 00 00 00\t00000000 { \tr3 = add(r29,#0x0)\n"
+        "    1a48:\t00 00 00 00\t00000000   \tr4 = and(r0,#-0x4) }\n"
+        "    1a4c:\t00 00 00 00\t00000000 { \tvmem(r3+#0x0) = v0 }\n"
+        "    1a50:\t00 00 00 00\t00000000 { \tr4 = memw(r3+r4<<#0x0) }\n"
+        "    1a54:\t00 c0 9f 52\t529fc000 { \tdealloc_return }\n"
+    )
+    ok_oobi, rep_oobi, _ = run_audit(oob_idx_bad, hdr_v81, "synthetic_oob_idx.so", expected_arch="v81")
+    assert not ok_oobi and any("HVX_STACK_OOB_LOAD" in f for f in rep_oobi["failures"]), rep_oobi["failures"]
+
     # Valid 6b: Mod-128 masked `and(r2, #0x7c)` MUST PASS!
     oob_ok = oob_bad.replace("r5 = and(r2,#-0x4)", "r5 = and(r2,#0x7c)")
     ok_oob_p, rep_oob_p, _ = run_audit(oob_ok, hdr_v81, "synthetic_oob_ok.so", expected_arch="v81")
     assert ok_oob_p, f"Valid mod-128 masked stack load falsely flagged: {rep_oob_p['failures']}"
 
-    # Hazard 7a: Clang-21 USE_AFTER_DEALLOCFRAME (saved SP-alias load after deallocframe MUST FAIL!)
+    # Hazard 7a: Clang-21 USE_AFTER_DEALLOCFRAME (straight-line + predicated dealloc_return + jump:nt/cmp.eq MUST FAIL!)
     uad_bad = clean_disasm + (
         "\n00001b00 <hoisted_dealloc_bug>:\n"
         "    1b00:\t00 00 00 00\t00000000 { \tallocframe(#0x80) }\n"
         "    1b04:\t00 00 00 00\t00000000 { \tr4 = add(r29,#0x0)\n"
-        "    1b08:\t00 00 00 00\t00000000   \tvmem(r29+#0x0) = v0 }\n"
+        "    1b08:\t00 00 00 00\t00000000   \tif (p0) dealloc_return }\n"
         "    1b0c:\t00 00 00 00\t00000000 { \tr0 = memw(r4+#0x0)\n"
         "    1b10:\t00 00 00 00\t00000000   \tdeallocframe }\n"
-        "    1b14:\t00 00 00 00\t00000000 { \tr1 = memw(r4+#0x4) }\n"
-        "    1b18:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+        "    1b14:\t00 00 00 00\t00000000 { \tif (cmp.eq(r0,#0x0)) jump:nt 0x1b1c }\n"
+        "    1b18:\t00 00 00 00\t00000000 { \tjumpr:nt r31 }\n"
+        "    1b1c:\t00 00 00 00\t00000000 { \tr1 = memw(r4+#0x4)\n"
+        "    1b20:\t00 c0 9f 52\t529fc000   \tjumpr r31 }\n"
     )
     ok_uad, rep_uad, _ = run_audit(uad_bad, hdr_v81, "synthetic_uad.so", expected_arch="v81")
     assert not ok_uad and any("USE_AFTER_DEALLOCFRAME" in f for f in rep_uad["failures"]), rep_uad["failures"]
@@ -2342,16 +2539,18 @@ Disassembly of section .text:
             "int g(HVX_Vector v, int off) {\n"
             "  int lo = Q6_R_vextract_VR(v, off);\n"
             "  int hi = Q6_R_vextract_VR(v, off + 4);\n"
-            "  return lo + hi;\n"
+            "  int ok = Q6_R_vextract_VR(v2, off & 96);\n"
+            "  int ok2 = Q6_R_vextract_VR(Q6_V_vror_VR(v2, 4), off & 15);\n"
+            "  return lo + hi + ok + ok2;\n"
             "}\n",
             encoding="utf-8",
         )
         se_w, sw_w = audit_dsp_sources_errata(td_p, strict_vextract=False)
-        assert not se_w and len(sw_w) >= 2, (se_w, sw_w)
+        assert not se_w and len(sw_w) == 3, (se_w, sw_w)
         se_s, _ = audit_dsp_sources_errata(td_p, strict_vextract=True)
-        assert len(se_s) >= 2, se_s
+        assert len(se_s) == 3, se_s
 
-    print("[PASS] check_asm.py self-test: all 41 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + 64B dcache/syncht + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76).")
+    print("[PASS] check_asm.py self-test: all 44 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76).")
     return 0
 
 
