@@ -829,10 +829,10 @@ typedef struct q4_state_desc_s {
     uint64_t r_trunk_save_vaddr;   /* [K_max, 4, 2048] FP32 post-layer-39 stream state */
 
     /* DFlash2 state & tap handoff */
-    uint64_t df_kv_ring_vaddr;     /* [5, 2, 2064, 2, 128] FP16 (K & V sliding ring) */
-    uint64_t df_ring_tag_vaddr;    /* int32_t[2064] position/epoch validity tags */
+    uint64_t df_kv_ring_vaddr;     /* [5, 2, ring_cap, 2, 128] FP16 (K & V sliding ring; def 2064, 8 GB 1040) */
+    uint64_t df_ring_tag_vaddr;    /* uint64_t[ring_cap] position/epoch validity tags */
     uint64_t df_taps_vaddr;        /* [K_max, 5, 2048] FP16/FP32 block-input taps */
-    uint64_t df_conv_state_vaddr;  /* Dynamic 2-tap conv state if any */
+    uint64_t df_conv_state_vaddr;  /* Optional packed v4.1 DF2 KV ring cfg (Q4_DF_KV_CFG_MAGIC; 0=default) */
 
     /* Active sequence counters & format flags */
     uint32_t max_ctx_len;          /* Allocated KV capacity (e.g. 4096, 8192, 32768) */
@@ -856,6 +856,100 @@ typedef struct q4_state_desc_s {
 } q4_state_desc_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_state_desc_t) == 256, "q4_state_desc_t must be 256 bytes");
+
+/* =========================================================================
+ * v4.1 Sink-Preserving DFlash2 KV Ring Helpers (Zero-ABI-Breakage Packing)
+ * Packed into unused q4_state_desc_t.df_conv_state_vaddr:
+ *   bits [63:32] = Q4_DF_KV_CFG_MAGIC ("Q4VK" = 0x4B563451u)
+ *   bits [31:16] = ring_cap (0 -> 2064; 1040 -> 8 GB W=1024+16 compact 5.08 MiB ring)
+ *   bits [15: 8] = n_sinks  (0 -> default 16 unless Q4_DF_KV_CFG_FLAG_NO_SINKS is set)
+ *   bits [ 7: 0] = flags    (bit 0: NO_SINKS opt-out; bit 1: WIN_1024 8 GB fallback)
+ * When df_conv_state_vaddr == 0ULL (all legacy callers): ring_cap=2064, W=2048, sinks=16.
+ * ========================================================================= */
+#define Q4_DF_SINK_TOKENS_DEFAULT     16u
+#define Q4_DF_SINK_TOKENS_MAX         64u
+#define Q4_DF_SLIDING_WINDOW_DEFAULT  2048u
+#define Q4_DF_SLIDING_WINDOW_8GB      1024u
+#define Q4_DF_RING_SIZE_DEFAULT       2064u /* 2048 + 16 = 10.08 MiB */
+#define Q4_DF_RING_SIZE_8GB           1040u /* 1024 + 16 =  5.08 MiB (-4.92 MiB vs 2048) */
+#define Q4_DF_KV_CFG_MAGIC            0x4B563451u /* "Q4VK" LE */
+#define Q4_DF_KV_CFG_FLAG_NO_SINKS    (1u << 0)
+#define Q4_DF_KV_CFG_FLAG_WIN_1024    (1u << 1)
+
+static inline uint64_t q4_df_kv_cfg_pack(uint16_t ring_cap, uint8_t n_sinks, uint8_t flags) {
+    return ((uint64_t)Q4_DF_KV_CFG_MAGIC << 32)
+         | ((uint64_t)ring_cap << 16)
+         | ((uint64_t)n_sinks << 8)
+         | (uint64_t)flags;
+}
+
+static inline uint32_t q4_df_state_ring_cap(const q4_state_desc_t *st) {
+    if (!st) return Q4_DF_RING_SIZE_DEFAULT;
+    const uint64_t cfg = st->df_conv_state_vaddr;
+    if ((uint32_t)(cfg >> 32) == Q4_DF_KV_CFG_MAGIC) {
+        const uint32_t cap = (uint32_t)((cfg >> 16) & 0xFFFFu);
+        if (cap >= 32u && cap <= Q4_DF_RING_SIZE_DEFAULT) return cap;
+    }
+    return Q4_DF_RING_SIZE_DEFAULT;
+}
+
+static inline uint32_t q4_df_state_sink_tokens(const q4_state_desc_t *st) {
+    const uint32_t cap = q4_df_state_ring_cap(st);
+    uint32_t sinks = Q4_DF_SINK_TOKENS_DEFAULT;
+    if (st) {
+        const uint64_t cfg = st->df_conv_state_vaddr;
+        if ((uint32_t)(cfg >> 32) == Q4_DF_KV_CFG_MAGIC) {
+            const uint32_t flags = (uint32_t)(cfg & 0xFFu);
+            if ((flags & Q4_DF_KV_CFG_FLAG_NO_SINKS) != 0u) return 0u;
+            const uint32_t raw_s = (uint32_t)((cfg >> 8) & 0xFFu);
+            if (raw_s > 0u) sinks = raw_s;
+        }
+    }
+    if (sinks > Q4_DF_SINK_TOKENS_MAX) sinks = Q4_DF_SINK_TOKENS_MAX;
+    if (sinks >= cap) sinks = (cap > 1u) ? (cap - 1u) : 0u;
+    return sinks;
+}
+
+static inline uint32_t q4_df_state_sliding_window(const q4_state_desc_t *st, uint32_t hdr_win) {
+    uint32_t win = hdr_win ? hdr_win : Q4_DF_SLIDING_WINDOW_DEFAULT;
+    if (st) {
+        const uint64_t cfg = st->df_conv_state_vaddr;
+        if ((uint32_t)(cfg >> 32) == Q4_DF_KV_CFG_MAGIC) {
+            const uint32_t flags = (uint32_t)(cfg & 0xFFu);
+            if ((flags & Q4_DF_KV_CFG_FLAG_WIN_1024) != 0u && win > Q4_DF_SLIDING_WINDOW_8GB) {
+                win = Q4_DF_SLIDING_WINDOW_8GB;
+            }
+        }
+    }
+    const uint32_t cap      = q4_df_state_ring_cap(st);
+    const uint32_t sinks    = q4_df_state_sink_tokens(st);
+    const uint32_t tail_cap = (sinks < cap) ? (cap - sinks) : cap;
+    if (win > tail_cap && tail_cap > 0u) win = tail_cap;
+    return win;
+}
+
+static inline uint32_t q4_df_ring_slot(uint32_t pos, uint32_t ring_cap, uint32_t n_sinks) {
+    if (ring_cap == 0u) ring_cap = Q4_DF_RING_SIZE_DEFAULT;
+    if (n_sinks == 0u || n_sinks >= ring_cap) {
+        return pos % ring_cap;
+    }
+    if (pos < n_sinks) {
+        return pos;
+    }
+    const uint32_t tail_cap = ring_cap - n_sinks;
+    return n_sinks + ((pos - n_sinks) % tail_cap);
+}
+
+static inline uint64_t q4_df_kv_ring_bytes_for_cap(uint32_t ring_cap) {
+    if (ring_cap == 0u) ring_cap = Q4_DF_RING_SIZE_DEFAULT;
+    /* [5 layers, 2 (K,V), ring_cap, 2 kv_heads, 128 head_dim] FP16 = 5,120 B/slot */
+    return (uint64_t)5ULL * 2ULL * (uint64_t)ring_cap * 2ULL * 128ULL * 2ULL;
+}
+
+static inline uint64_t q4_df_ring_tags_bytes_for_cap(uint32_t ring_cap) {
+    if (ring_cap == 0u) ring_cap = Q4_DF_RING_SIZE_DEFAULT;
+    return (uint64_t)ring_cap * sizeof(uint64_t);
+}
 
 /* =========================================================================
  * Hardware Pcycle & Telemetry Profiling Counters (256 bytes)
