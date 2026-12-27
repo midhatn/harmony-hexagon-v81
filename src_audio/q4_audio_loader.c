@@ -1549,7 +1549,8 @@ static inline void q8_quant_blk32(const float *x, uint32_t K, size_t base,
         m0 = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
         m4 = vmaxq_f32(vmaxq_f32(m4, m5), vmaxq_f32(m6, m7));
         const float amax  = vmaxvq_f32(vmaxq_f32(m0, m4));
-        const float d     = amax / 127.0f;
+        const float d_raw = amax / 127.0f;
+        const float d     = (d_raw > 1e-30f) ? d_raw : 0.0f;
         const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
         *out_scale = d;
         const float32x4_t iv   = vdupq_n_f32(inv_d);
@@ -1573,7 +1574,8 @@ static inline void q8_quant_blk32(const float *x, uint32_t K, size_t base,
         float v = (base + i < K) ? fabsf(x[base + i]) : 0.0f;
         if (v > amax) amax = v;
     }
-    const float d = amax / 127.0f;
+    const float d_raw = amax / 127.0f;
+    const float d     = (d_raw > 1e-30f) ? d_raw : 0.0f;
     const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
     *out_scale = d;
     for (size_t i = 0u; i < 32u; i++) {

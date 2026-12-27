@@ -47,6 +47,17 @@
 #include <arm_neon.h>
 #endif
 
+/* Weak hooks into q4_audio_loader.c bare-metal ARM64 SVE2-I8MM / NEON-SMMLA /
+ * SDOT 8x8 tiled GEMM, NEON LayerNorm, and disjoint secondary thread pool (pool 1).
+ * Automatically bind in libharmony_audio_engine.so / q4-audio / test_audio_unit
+ * while preserving zero-dependency standalone compilation of q4_tts_supertonic3.c. */
+#if defined(__GNUC__) || defined(__clang__)
+extern __typeof__(q4_aud_gemm)            q4_aud_gemm            __attribute__((weak));
+extern __typeof__(q4_aud_gemm_multi)      q4_aud_gemm_multi      __attribute__((weak));
+extern __typeof__(q4_aud_layernorm)       q4_aud_layernorm       __attribute__((weak));
+extern __typeof__(q4_aud_thread_set_pool) q4_aud_thread_set_pool __attribute__((weak));
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -1068,6 +1079,9 @@ static int st3_gemm(const st3_mat_t *W,
     if (!W || !W->data || !X || !Y || M == 0u || W->rows == 0u || W->cols == 0u) {
         return Q4_AUD_ERR_ARG;
     }
+    if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
+        return Q4_AUD_ERR_ABORT;
+    }
     const uint32_t N = W->rows;
     const uint32_t K = W->cols;
     {
@@ -1076,6 +1090,20 @@ static int st3_gemm(const st3_mat_t *W,
         if (nrc == Q4_AUD_NPU_OK) return Q4_AUD_OK;
         if (nrc == Q4_AUD_NPU_ABORTED) return Q4_AUD_ERR_ABORT;
     }
+    /* Fast path: delegate Q8_0_G32 / Q4_0_G32 M>=2 GEMMs to q4_audio_loader's
+     * bare-metal ARM64 SVE2-I8MM / NEON-SMMLA / SDOT 8x8 tiled work-stealing
+     * GEMM (7x higher MAC/insn than base ARMv8.0-A vmull_s8, zero base-ISA leaks,
+     * 0-ULP row-invariant across M>=2 for bit-exact streaming vocoder parity). */
+#if defined(__GNUC__) || defined(__clang__)
+    if (q4_aud_gemm != NULL && M >= 2u &&
+        (W->qtype == Q4_AUD_QT_Q8_0_G32 || W->qtype == Q4_AUD_QT_Q4_0_G32)) {
+        int nt = n_threads;
+        if (nt < 1) nt = 1;
+        if (nt > ST3_MAX_THREADS) nt = ST3_MAX_THREADS;
+        q4_aud_gemm(W->data, W->qtype, M, N, K, bias_opt, X, Y, nt);
+        return Q4_AUD_OK;
+    }
+#endif
     const size_t w_stride = st3_row_stride(W->qtype, K);
     const uint32_t nb = ((K - 1u) >> 5) + 1u;
 
@@ -1205,6 +1233,74 @@ static int st3_gemm(const st3_mat_t *W,
     return Q4_AUD_OK;
 }
 
+/* Shared-A multi-projection GEMM (packs X once for 2..3 projections sharing X) */
+static int st3_gemm_multi(uint32_t n_proj,
+                          const st3_mat_t *const *Ws,
+                          const float *const *biases,
+                          const float *X,
+                          float *const *Ys,
+                          uint32_t M,
+                          int n_threads) {
+    if (n_proj == 0u || n_proj > 3u || !Ws || !X || !Ys || M == 0u) return Q4_AUD_ERR_ARG;
+    if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
+        return Q4_AUD_ERR_ABORT;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    if (q4_aud_gemm_multi != NULL && M >= 2u && !q4_aud_npu_dispatch_available()) {
+        const uint8_t *w_ptrs[3] = { NULL, NULL, NULL };
+        uint32_t       qts[3]    = { 0u, 0u, 0u };
+        uint32_t       Ns[3]     = { 0u, 0u, 0u };
+        const float   *bs[3]     = { NULL, NULL, NULL };
+        uint32_t       K0        = 0u;
+        bool           can_multi = true;
+        for (uint32_t p = 0u; p < n_proj; p++) {
+            if (!Ws[p] || !Ws[p]->data || !Ys[p] || Ws[p]->rows == 0u || Ws[p]->cols == 0u) {
+                return Q4_AUD_ERR_ARG;
+            }
+            if (p == 0u) K0 = Ws[p]->cols;
+            if (Ws[p]->cols != K0 ||
+                (Ws[p]->qtype != Q4_AUD_QT_Q8_0_G32 && Ws[p]->qtype != Q4_AUD_QT_Q4_0_G32)) {
+                can_multi = false;
+                break;
+            }
+            w_ptrs[p] = Ws[p]->data;
+            qts[p]    = Ws[p]->qtype;
+            Ns[p]     = Ws[p]->rows;
+            bs[p]     = biases ? biases[p] : NULL;
+        }
+        if (can_multi && K0 > 0u) {
+            int nt = n_threads;
+            if (nt < 1) nt = 1;
+            if (nt > ST3_MAX_THREADS) nt = ST3_MAX_THREADS;
+            q4_aud_gemm_multi(n_proj, w_ptrs, qts, Ns, bs, Ys, M, K0, X, nt);
+            return Q4_AUD_OK;
+        }
+    }
+#endif
+    for (uint32_t p = 0u; p < n_proj; p++) {
+        int rc = st3_gemm(Ws[p], biases ? biases[p] : NULL, X, Ys[p], M, n_threads);
+        if (rc != Q4_AUD_OK) return rc;
+    }
+    return Q4_AUD_OK;
+}
+
+static inline void st3_axpy_f32(float *dst, const float *src, float alpha, uint32_t n) {
+    uint32_t d = 0u;
+#if defined(__aarch64__)
+    const float32x4_t av = vdupq_n_f32(alpha);
+    for (; d + 16u <= n; d += 16u) {
+        vst1q_f32(dst + d +  0u, vfmaq_f32(vld1q_f32(dst + d +  0u), av, vld1q_f32(src + d +  0u)));
+        vst1q_f32(dst + d +  4u, vfmaq_f32(vld1q_f32(dst + d +  4u), av, vld1q_f32(src + d +  4u)));
+        vst1q_f32(dst + d +  8u, vfmaq_f32(vld1q_f32(dst + d +  8u), av, vld1q_f32(src + d +  8u)));
+        vst1q_f32(dst + d + 12u, vfmaq_f32(vld1q_f32(dst + d + 12u), av, vld1q_f32(src + d + 12u)));
+    }
+    for (; d + 4u <= n; d += 4u) {
+        vst1q_f32(dst + d, vfmaq_f32(vld1q_f32(dst + d), av, vld1q_f32(src + d)));
+    }
+#endif
+    for (; d < n; d++) dst[d] += alpha * src[d];
+}
+
 static int st3_dwconv1d_edge(const float *x_tc,
                              const float *w_kc,
                              const float *b_c,
@@ -1225,6 +1321,54 @@ static int st3_dwconv1d_edge(const float *x_tc,
     const int64_t pad_l = causal ? (int64_t)(k - 1u) * (int64_t)dil
                                  : ((int64_t)(k - 1u) * (int64_t)dil) / 2;
     const int64_t t_max = (int64_t)T - 1;
+    if (k <= 16u) {
+        const float *x_ptrs[16];
+        for (uint32_t t = 0u; t < T; t++) {
+            float *out = y_tc + (size_t)t * C;
+            for (uint32_t j = 0u; j < k; j++) {
+                int64_t src_t = (int64_t)t + (int64_t)j * (int64_t)dil - pad_l;
+                if (src_t < 0) src_t = 0;
+                if (src_t > t_max) src_t = t_max;
+                x_ptrs[j] = x_tc + (size_t)src_t * C;
+            }
+            uint32_t c = 0u;
+#if defined(__aarch64__)
+            for (; c + 16u <= C; c += 16u) {
+                float32x4_t a0 = vld1q_f32(b_c + c +  0u);
+                float32x4_t a1 = vld1q_f32(b_c + c +  4u);
+                float32x4_t a2 = vld1q_f32(b_c + c +  8u);
+                float32x4_t a3 = vld1q_f32(b_c + c + 12u);
+                for (uint32_t j = 0u; j < k; j++) {
+                    const float *xr = x_ptrs[j] + c;
+                    const float *wr = w_kc + (size_t)j * C + c;
+                    a0 = vfmaq_f32(a0, vld1q_f32(xr +  0u), vld1q_f32(wr +  0u));
+                    a1 = vfmaq_f32(a1, vld1q_f32(xr +  4u), vld1q_f32(wr +  4u));
+                    a2 = vfmaq_f32(a2, vld1q_f32(xr +  8u), vld1q_f32(wr +  8u));
+                    a3 = vfmaq_f32(a3, vld1q_f32(xr + 12u), vld1q_f32(wr + 12u));
+                }
+                vst1q_f32(out + c +  0u, a0);
+                vst1q_f32(out + c +  4u, a1);
+                vst1q_f32(out + c +  8u, a2);
+                vst1q_f32(out + c + 12u, a3);
+            }
+            for (; c + 4u <= C; c += 4u) {
+                float32x4_t a0 = vld1q_f32(b_c + c);
+                for (uint32_t j = 0u; j < k; j++) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(x_ptrs[j] + c), vld1q_f32(w_kc + (size_t)j * C + c));
+                }
+                vst1q_f32(out + c, a0);
+            }
+#endif
+            for (; c < C; c++) {
+                float acc = b_c[c];
+                for (uint32_t j = 0u; j < k; j++) {
+                    acc += x_ptrs[j][c] * w_kc[(size_t)j * C + c];
+                }
+                out[c] = acc;
+            }
+        }
+        return Q4_AUD_OK;
+    }
     for (uint32_t t = 0u; t < T; t++) {
         float *out = y_tc + (size_t)t * C;
         memcpy(out, b_c, (size_t)C * sizeof(float));
@@ -1257,8 +1401,49 @@ static int st3_layernorm(float *x_tc, const float *w, const float *b,
                                                   T, C, eps, x_tc, t_st3_abort_flag);
     if (nrc == Q4_AUD_NPU_OK) return Q4_AUD_OK;
     if (nrc == Q4_AUD_NPU_ABORTED) return Q4_AUD_ERR_ABORT;
+#if defined(__GNUC__) || defined(__clang__)
+    if (q4_aud_layernorm != NULL) {
+        q4_aud_layernorm(x_tc, w, b, x_tc, T, C, eps);
+        return Q4_AUD_OK;
+    }
+#endif
     for (uint32_t t = 0u; t < T; t++) {
         float *row = x_tc + (size_t)t * C;
+#if defined(__aarch64__)
+        float32x4_t m0 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
+        uint32_t c = 0u;
+        for (; c + 8u <= C; c += 8u) {
+            m0 = vaddq_f32(m0, vld1q_f32(row + c + 0u));
+            m1 = vaddq_f32(m1, vld1q_f32(row + c + 4u));
+        }
+        double mean = (double)vaddvq_f32(vaddq_f32(m0, m1));
+        for (; c < C; c++) mean += (double)row[c];
+        mean /= (double)C;
+        const float mf = (float)mean;
+        const float32x4_t mv = vdupq_n_f32(mf);
+        float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
+        c = 0u;
+        for (; c + 8u <= C; c += 8u) {
+            float32x4_t d0 = vsubq_f32(vld1q_f32(row + c + 0u), mv);
+            float32x4_t d1 = vsubq_f32(vld1q_f32(row + c + 4u), mv);
+            v0 = vfmaq_f32(v0, d0, d0);
+            v1 = vfmaq_f32(v1, d1, d1);
+        }
+        double var = (double)vaddvq_f32(vaddq_f32(v0, v1));
+        for (; c < C; c++) {
+            double dv = (double)row[c] - mean;
+            var += dv * dv;
+        }
+        const float inv = (float)(1.0 / sqrt(var / (double)C + (double)eps));
+        const float32x4_t iv = vdupq_n_f32(inv);
+        c = 0u;
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t z = vmulq_f32(vsubq_f32(vld1q_f32(row + c), mv), iv);
+            z = vfmaq_f32(vld1q_f32(b + c), z, vld1q_f32(w + c));
+            vst1q_f32(row + c, z);
+        }
+        for (; c < C; c++) row[c] = (row[c] - mf) * inv * w[c] + b[c];
+#else
         double mean = 0.0;
         for (uint32_t c = 0u; c < C; c++) mean += (double)row[c];
         mean /= (double)C;
@@ -1273,13 +1458,65 @@ static int st3_layernorm(float *x_tc, const float *w, const float *b,
         for (uint32_t c = 0u; c < C; c++) {
             row[c] = (row[c] - mf) * inv * w[c] + b[c];
         }
+#endif
     }
     return Q4_AUD_OK;
 }
 
+#if defined(__aarch64__)
+/* Base ARMv8.0-A NEON exp(y) for y in [-36, 0] (< 1.5e-7 rel err, zero libm calls) */
+static inline float32x4_t st3_exp_neg_f32x4(float32x4_t y) {
+    const float32x4_t t  = vmulq_f32(y, vdupq_n_f32(1.4426950408889634f)); /* y * log2(e) */
+    const float32x4_t n  = vrndnq_f32(t);
+    const float32x4_t f  = vsubq_f32(t, n); /* f in [-0.5, 0.5] */
+    /* Degree-5 minimax approximation to 2^f on [-0.5, 0.5] */
+    float32x4_t p = vdupq_n_f32(1.535336188319500e-3f);
+    p = vfmaq_f32(vdupq_n_f32(9.678840891439972e-3f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(5.550410866482158e-2f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(2.402265069591007e-1f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(6.931471805599453e-1f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),                  p, f);
+    const int32x4_t ni = vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127));
+    return vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ni, 23)));
+}
+#endif
+
 static void st3_gelu_exact_inplace(float *x, size_t n) {
     const float inv_sqrt2 = 0.7071067811865475244f;
-    for (size_t i = 0u; i < n; i++) {
+    size_t i = 0u;
+#if defined(__aarch64__)
+    /* Base ARMv8.0-A 4-wide NEON Abramowitz & Stegun 7.1.26 exact erf (|err| < 2e-7,
+     * zero scalar libm erff() calls, NaN-free via |z| clamp to 6.0f). */
+    const float32x4_t v_isq2  = vdupq_n_f32(inv_sqrt2);
+    const float32x4_t v_half  = vdupq_n_f32(0.5f);
+    const float32x4_t v_one   = vdupq_n_f32(1.0f);
+    const float32x4_t v_zero  = vdupq_n_f32(0.0f);
+    const float32x4_t v_six   = vdupq_n_f32(6.0f);
+    const float32x4_t v_p     = vdupq_n_f32(0.3275911f);
+    const float32x4_t v_a1    = vdupq_n_f32(0.254829592f);
+    const float32x4_t v_a2    = vdupq_n_f32(-0.284496736f);
+    const float32x4_t v_a3    = vdupq_n_f32(1.421413741f);
+    const float32x4_t v_a4    = vdupq_n_f32(-1.453152027f);
+    const float32x4_t v_a5    = vdupq_n_f32(1.061405429f);
+    const uint32x4_t  v_smask = vdupq_n_u32(0x80000000u);
+    for (; i + 4u <= n; i += 4u) {
+        const float32x4_t vx = vld1q_f32(x + i);
+        const float32x4_t vz = vmulq_f32(vx, v_isq2);
+        const float32x4_t az = vminq_f32(vabsq_f32(vz), v_six);
+        const float32x4_t t  = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az));
+        float32x4_t poly = vfmaq_f32(v_a4, v_a5, t);
+        poly = vfmaq_f32(v_a3, poly, t);
+        poly = vfmaq_f32(v_a2, poly, t);
+        poly = vfmaq_f32(v_a1, poly, t);
+        poly = vmulq_f32(poly, t);
+        const float32x4_t e       = st3_exp_neg_f32x4(vnegq_f32(vmulq_f32(az, az)));
+        const float32x4_t erf_abs = vmaxq_f32(v_zero, vsubq_f32(v_one, vmulq_f32(poly, e)));
+        const uint32x4_t  sign    = vandq_u32(vreinterpretq_u32_f32(vz), v_smask);
+        const float32x4_t erf_z   = vreinterpretq_f32_u32(vorrq_u32(sign, vreinterpretq_u32_f32(erf_abs)));
+        vst1q_f32(x + i, vmulq_f32(vmulq_f32(v_half, vx), vaddq_f32(v_one, erf_z)));
+    }
+#endif
+    for (; i < n; i++) {
         const float v = x[i];
         x[i] = 0.5f * v * (1.0f + erff(v * inv_sqrt2));
     }
@@ -1335,6 +1572,47 @@ static int st3_run_convnext(float *x_tc,
     return Q4_AUD_OK;
 }
 
+/* CFG-batched ConvNeXt (`[h_cond; h_uncond]` of shape `[2*T, C]`):
+ * Runs edge-padded dwconv1d independently on each half (0-ULP boundary exact),
+ * then fuses LayerNorm + pw1 GEMM + GELU + pw2 GEMM + gamma scale across 2*T
+ * so every Q8_0 weight matrix is read ONCE per ODE step (-50% weight traffic!). */
+static int st3_run_convnext_cfg2(float *x_2tc,
+                                 const st3_convnext_w_t *cn,
+                                 uint32_t T,
+                                 int n_threads,
+                                 float *tmp_2c,
+                                 float *tmp_2inter) {
+    const uint32_t C     = cn->dim;
+    const uint32_t inter = cn->inter;
+    const uint32_t T2    = 2u * T;
+    const size_t   half  = (size_t)T * C;
+    int rc = st3_dwconv1d_edge(x_2tc, cn->dw_kc, cn->dw_b, tmp_2c, T, C, cn->kernel_k, cn->dilation, false);
+    if (rc != Q4_AUD_OK) return rc;
+    rc = st3_dwconv1d_edge(x_2tc + half, cn->dw_kc, cn->dw_b, tmp_2c + half, T, C, cn->kernel_k, cn->dilation, false);
+    if (rc != Q4_AUD_OK) return rc;
+    rc = st3_layernorm(tmp_2c, cn->norm_w, cn->norm_b, T2, C, 1e-6f);
+    if (rc != Q4_AUD_OK) return rc;
+    rc = st3_gemm(&cn->pw1_w, cn->pw1_b, tmp_2c, tmp_2inter, T2, n_threads);
+    if (rc != Q4_AUD_OK) return rc;
+    st3_gelu_exact_inplace(tmp_2inter, (size_t)T2 * inter);
+    rc = st3_gemm(&cn->pw2_w, cn->pw2_b, tmp_2inter, tmp_2c, T2, n_threads);
+    if (rc != Q4_AUD_OK) return rc;
+    for (uint32_t t = 0u; t < T2; t++) {
+        float *xr = x_2tc + (size_t)t * C;
+        const float *hr = tmp_2c + (size_t)t * C;
+        uint32_t c = 0u;
+#if defined(__aarch64__)
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t vx = vld1q_f32(xr + c);
+            vx = vfmaq_f32(vx, vld1q_f32(hr + c), vld1q_f32(cn->gamma + c));
+            vst1q_f32(xr + c, vx);
+        }
+#endif
+        for (; c < C; c++) xr[c] += hr[c] * cn->gamma[c];
+    }
+    return Q4_AUD_OK;
+}
+
 static int st3_run_rel_attn_encoder(const float *x_in,
                                     float *x_out,
                                     const st3_rel_attn_w_t *layers,
@@ -1364,9 +1642,12 @@ static int st3_run_rel_attn_encoder(const float *x_in,
     int rc = Q4_AUD_OK;
     for (uint32_t li = 0u; li < n_layers; li++) {
         const st3_rel_attn_w_t *L = &layers[li];
-        if ((rc = st3_gemm(&L->q_w, L->q_b, x_out, Q, T, n_threads)) != Q4_AUD_OK) break;
-        if ((rc = st3_gemm(&L->k_w, L->k_b, x_out, K, T, n_threads)) != Q4_AUD_OK) break;
-        if ((rc = st3_gemm(&L->v_w, L->v_b, x_out, V, T, n_threads)) != Q4_AUD_OK) break;
+        {
+            const st3_mat_t *w_qkv[3] = { &L->q_w, &L->k_w, &L->v_w };
+            const float     *b_qkv[3] = { L->q_b,  L->k_b,  L->v_b  };
+            float           *y_qkv[3] = { Q,       K,       V       };
+            if ((rc = st3_gemm_multi(3u, w_qkv, b_qkv, x_out, y_qkv, T, n_threads)) != Q4_AUD_OK) break;
+        }
 
         for (uint32_t h = 0u; h < n_heads; h++) {
             const uint32_t hoff = h * dh;
@@ -1388,11 +1669,11 @@ static int st3_run_rel_attn_encoder(const float *x_in,
                 for (uint32_t j = 0u; j < T; j++) {
                     const float pj = scores[j];
                     const float *vj = V + (size_t)j * C + hoff;
-                    for (uint32_t d = 0u; d < dh; d++) dst[d] += pj * vj[d];
+                    st3_axpy_f32(dst, vj, pj, dh);
                     int64_t rel = (int64_t)j - (int64_t)i + (int64_t)rel_win;
                     if (rel >= 0 && rel < (int64_t)(2u * rel_win + 1u)) {
                         const float *rv = L->rel_v + (size_t)rel * dh;
-                        for (uint32_t d = 0u; d < dh; d++) dst[d] += pj * rv[d];
+                        st3_axpy_f32(dst, rv, pj, dh);
                     }
                 }
             }
@@ -1458,11 +1739,75 @@ static int st3_style_cross_attn_precomp(const float *q_in,
                 for (uint32_t j = 0u; j < Tk; j++) {
                     const float pj = scores[j];
                     const float *vj = v_pre + (size_t)j * units + hoff;
-                    for (uint32_t d = 0u; d < d_lim; d++) dst[d] += pj * vj[d];
+                    st3_axpy_f32(dst, vj, pj, d_lim);
                 }
             }
         }
         rc = st3_gemm(&ca->o_w, ca->o_b, ctx, out_tq_d, Tq, n_threads);
+    }
+    free(Q); free(ctx); free(scores);
+    return rc;
+}
+
+/* CFG-batched style cross-attention (`q_in` and `out` have shape `[2*Tq, D]`):
+ * Runs q_proj and o_proj ONCE on `2*Tq` (-50% weight bandwidth, 0-ULP exact). */
+static int st3_style_cross_attn_cfg2(const float *q_2in,
+                                     uint32_t Tq,
+                                     const float *k_cond,
+                                     const float *v_cond,
+                                     const float *k_uncond,
+                                     const float *v_uncond,
+                                     uint32_t Tk,
+                                     const st3_cross_attn_w_t *ca,
+                                     uint32_t n_heads,
+                                     uint32_t units,
+                                     float *out_2tq_d,
+                                     int n_threads) {
+    if (!q_2in || !k_cond || !v_cond || !k_uncond || !v_uncond || !ca || !out_2tq_d ||
+        Tq == 0u || Tk == 0u || n_heads == 0u || units == 0u ||
+        (units % n_heads) != 0u || ca->q_w.rows != units || ca->o_w.cols != units) {
+        return Q4_AUD_ERR_INTERNAL;
+    }
+    const uint32_t dh = units / n_heads;
+    if (dh == 0u || dh > units) return Q4_AUD_ERR_INTERNAL;
+    const float inv_scale = 1.0f / 16.0f;
+    const uint32_t Tq2 = 2u * Tq;
+    const size_t n_qu = (size_t)Tq * (size_t)units;
+    float *Q = (float *)st3_calloc_checked((size_t)Tq2 * (size_t)units, sizeof(float));
+    float *ctx = (float *)st3_calloc_checked((size_t)Tq2 * (size_t)units, sizeof(float));
+    float *scores = (float *)st3_calloc_checked(Tk, sizeof(float));
+    if (!Q || !ctx || !scores) {
+        free(Q); free(ctx); free(scores);
+        return Q4_AUD_ERR_OOM;
+    }
+    int rc = st3_gemm(&ca->q_w, ca->q_b, q_2in, Q, Tq2, n_threads);
+    if (rc == Q4_AUD_OK) {
+        for (int branch = 0; branch < 2; branch++) {
+            const float *Qb  = Q + (size_t)branch * n_qu;
+            float       *Cb  = ctx + (size_t)branch * n_qu;
+            const float *kb  = (branch == 0) ? k_cond : k_uncond;
+            const float *vb  = (branch == 0) ? v_cond : v_uncond;
+            for (uint32_t h = 0u; h < n_heads; h++) {
+                const uint32_t hoff = h * dh;
+                if (hoff >= units) break;
+                const uint32_t d_lim = (dh <= units - hoff) ? dh : (units - hoff);
+                for (uint32_t i = 0u; i < Tq; i++) {
+                    const float *qi = Qb + (size_t)i * units + hoff;
+                    for (uint32_t j = 0u; j < Tk; j++) {
+                        scores[j] = st3_dot_f32(qi, kb + (size_t)j * units + hoff, d_lim) * inv_scale;
+                    }
+                    st3_softmax_inplace(scores, Tk);
+                    float *dst = Cb + (size_t)i * units + hoff;
+                    memset(dst, 0, (size_t)d_lim * sizeof(float));
+                    for (uint32_t j = 0u; j < Tk; j++) {
+                        const float pj = scores[j];
+                        const float *vj = vb + (size_t)j * units + hoff;
+                        st3_axpy_f32(dst, vj, pj, d_lim);
+                    }
+                }
+            }
+        }
+        rc = st3_gemm(&ca->o_w, ca->o_b, ctx, out_2tq_d, Tq2, n_threads);
     }
     free(Q); free(ctx); free(scores);
     return rc;
@@ -1493,48 +1838,61 @@ static void st3_apply_len_rope(float *x_tu,
     }
 }
 
-/* Text cross-attention with precomputed K_rot & V ([L, units]) */
-static int st3_text_cross_attn_precomp(const float *q_in,
-                                       uint32_t Tq,
-                                       const float *k_rot,
-                                       const float *v_pre,
-                                       uint32_t L,
-                                       const st3_cross_attn_w_t *ca,
-                                       uint32_t n_heads,
-                                       uint32_t units,
-                                       const float *rope_theta,
-                                       float *out_tq_d,
-                                       int n_threads) {
+/* CFG-batched text cross-attention with precomputed K_rot & V ([L, units]):
+ * Runs q_proj and o_proj ONCE on `2*Tq` (-50% weight bandwidth), applies
+ * length-normalized NeoX RoPE independently to cond & uncond halves (0-ULP exact). */
+static int st3_text_cross_attn_cfg2(const float *q_2in,
+                                    uint32_t Tq,
+                                    const float *k_cond,
+                                    const float *v_cond,
+                                    const float *k_uncond,
+                                    const float *v_uncond,
+                                    uint32_t L,
+                                    const st3_cross_attn_w_t *ca,
+                                    uint32_t n_heads,
+                                    uint32_t units,
+                                    const float *rope_theta,
+                                    float *out_2tq_d,
+                                    int n_threads) {
     const uint32_t dh = units / n_heads;
     const float inv_scale = 1.0f / 16.0f; /* verbatim Constant_51 = 16.0 */
-    float *Q = (float *)st3_calloc_checked((size_t)Tq * units, sizeof(float));
-    float *ctx = (float *)st3_calloc_checked((size_t)Tq * units, sizeof(float));
+    const uint32_t Tq2 = 2u * Tq;
+    const size_t n_qu = (size_t)Tq * (size_t)units;
+    float *Q = (float *)st3_calloc_checked((size_t)Tq2 * (size_t)units, sizeof(float));
+    float *ctx = (float *)st3_calloc_checked((size_t)Tq2 * (size_t)units, sizeof(float));
     float *scores = (float *)st3_calloc_checked(L, sizeof(float));
     if (!Q || !ctx || !scores) {
         free(Q); free(ctx); free(scores);
         return Q4_AUD_ERR_OOM;
     }
-    int rc = st3_gemm(&ca->q_w, ca->q_b, q_in, Q, Tq, n_threads);
+    int rc = st3_gemm(&ca->q_w, ca->q_b, q_2in, Q, Tq2, n_threads);
     if (rc == Q4_AUD_OK) {
-        st3_apply_len_rope(Q, Tq, n_heads, dh, rope_theta);
-        for (uint32_t h = 0u; h < n_heads; h++) {
-            const uint32_t hoff = h * dh;
-            for (uint32_t i = 0u; i < Tq; i++) {
-                const float *qi = Q + (size_t)i * units + hoff;
-                for (uint32_t j = 0u; j < L; j++) {
-                    scores[j] = st3_dot_f32(qi, k_rot + (size_t)j * units + hoff, dh) * inv_scale;
-                }
-                st3_softmax_inplace(scores, L);
-                float *dst = ctx + (size_t)i * units + hoff;
-                memset(dst, 0, (size_t)dh * sizeof(float));
-                for (uint32_t j = 0u; j < L; j++) {
-                    const float pj = scores[j];
-                    const float *vj = v_pre + (size_t)j * units + hoff;
-                    for (uint32_t d = 0u; d < dh; d++) dst[d] += pj * vj[d];
+        st3_apply_len_rope(Q,        Tq, n_heads, dh, rope_theta);
+        st3_apply_len_rope(Q + n_qu, Tq, n_heads, dh, rope_theta);
+        for (int branch = 0; branch < 2; branch++) {
+            const float *Qb = Q + (size_t)branch * n_qu;
+            float       *Cb = ctx + (size_t)branch * n_qu;
+            const float *kb = (branch == 0) ? k_cond : k_uncond;
+            const float *vb = (branch == 0) ? v_cond : v_uncond;
+            for (uint32_t h = 0u; h < n_heads; h++) {
+                const uint32_t hoff = h * dh;
+                for (uint32_t i = 0u; i < Tq; i++) {
+                    const float *qi = Qb + (size_t)i * units + hoff;
+                    for (uint32_t j = 0u; j < L; j++) {
+                        scores[j] = st3_dot_f32(qi, kb + (size_t)j * units + hoff, dh) * inv_scale;
+                    }
+                    st3_softmax_inplace(scores, L);
+                    float *dst = Cb + (size_t)i * units + hoff;
+                    memset(dst, 0, (size_t)dh * sizeof(float));
+                    for (uint32_t j = 0u; j < L; j++) {
+                        const float pj = scores[j];
+                        const float *vj = vb + (size_t)j * units + hoff;
+                        st3_axpy_f32(dst, vj, pj, dh);
+                    }
                 }
             }
         }
-        rc = st3_gemm(&ca->o_w, ca->o_b, ctx, out_tq_d, Tq, n_threads);
+        rc = st3_gemm(&ca->o_w, ca->o_b, ctx, out_2tq_d, Tq2, n_threads);
     }
     free(Q); free(ctx); free(scores);
     return rc;
@@ -4566,75 +4924,111 @@ static void st3_ve_kv_cache_free(st3_ve_kv_cache_t *c, uint32_t n_blocks) {
     }
 }
 
-static int st3_ve_single_pass(const q4_tts_st3_ctx_t *ctx,
-                              const float *xt,
-                              uint32_t T_lat,
-                              uint32_t L,
-                              const float *time_emb,
-                              const float *rope_theta,
-                              const st3_ve_kv_cache_t *kv,
-                              bool is_cond,
-                              float *v_out,
-                              float *h,
-                              float *tmp_c,
-                              float *tmp_i,
-                              float *t_add) {
+/* CFG-batched Vector Estimator pass (`h_2t` has shape `[2*T_lat, D]`, `v_2out` has
+ * shape `[2*T_lat, c_lat]` = `[v_cond; v_uncond]`):
+ *   1. Shared prefix (`ve_proj_in` + Block 0 `c0[]`, `time_w`, `c1`) depends ONLY on
+ *      `(xt, time_emb)` and is computed ONCE for `T_lat` (0-ULP exact, saves 50% of
+ *      Block-0 pre-attention FLOPs & weight bandwidth!).
+ *   2. Before Block-0 `tattn`, duplicates `h_cond -> h_uncond` and executes all
+ *      subsequent ConvNeXt / cross-attention q,o / ve_last / ve_proj_out GEMMs at
+ *      `M = 2*T_lat` so every weight matrix is read ONCE per ODE step (-50% weight BW). */
+static int st3_ve_cfg_batched_pass(const q4_tts_st3_ctx_t *ctx,
+                                   const float *xt,
+                                   uint32_t T_lat,
+                                   uint32_t L,
+                                   const float *time_emb,
+                                   const float *rope_theta,
+                                   const st3_ve_kv_cache_t *kv,
+                                   float *v_2out,
+                                   float *h_2t,
+                                   float *tmp_2c,
+                                   float *tmp_2i,
+                                   float *t_add) {
     const uint32_t D = ctx->ve_dim;
     const uint32_t Tk = ctx->n_style_ttl;
-    int rc = st3_gemm(&ctx->ve_proj_in, NULL, xt, h, T_lat, ctx->n_threads);
+    const uint32_t T2 = 2u * T_lat;
+    const size_t   half_hd = (size_t)T_lat * D;
+    int rc = st3_gemm(&ctx->ve_proj_in, NULL, xt, h_2t, T_lat, ctx->n_threads);
     if (rc != Q4_AUD_OK) return rc;
+
+    if (ctx->ve_n_blocks == 0u) {
+        memcpy(h_2t + half_hd, h_2t, half_hd * sizeof(float));
+    }
 
     for (uint32_t b = 0u; b < ctx->ve_n_blocks; b++) {
         const st3_ve_block_w_t *B = &ctx->ve_blocks[b];
-        for (uint32_t ci = 0u; ci < B->n_c0; ci++) {
-            rc = st3_run_convnext(h, &B->c0[ci], T_lat, false, ctx->n_threads, tmp_c, tmp_i);
+        if (b == 0u) {
+            /* Shared cond/uncond prefix: run ONCE on T_lat, then fork before tattn */
+            for (uint32_t ci = 0u; ci < B->n_c0; ci++) {
+                rc = st3_run_convnext(h_2t, &B->c0[ci], T_lat, false, ctx->n_threads, tmp_2c, tmp_2i);
+                if (rc != Q4_AUD_OK) return rc;
+            }
+            rc = st3_gemm(&B->time_w, B->time_b, time_emb, t_add, 1u, 1);
+            if (rc != Q4_AUD_OK) return rc;
+            for (uint32_t t = 0u; t < T_lat; t++) {
+                float *hr = h_2t + (size_t)t * D;
+                for (uint32_t c = 0u; c < D; c++) hr[c] += t_add[c];
+            }
+            rc = st3_run_convnext(h_2t, &B->c1, T_lat, false, ctx->n_threads, tmp_2c, tmp_2i);
+            if (rc != Q4_AUD_OK) return rc;
+            memcpy(h_2t + half_hd, h_2t, half_hd * sizeof(float));
+        } else {
+            for (uint32_t ci = 0u; ci < B->n_c0; ci++) {
+                rc = st3_run_convnext_cfg2(h_2t, &B->c0[ci], T_lat, ctx->n_threads, tmp_2c, tmp_2i);
+                if (rc != Q4_AUD_OK) return rc;
+            }
+            /* Time conditioning broadcast add (computed ONCE for both cond & uncond) */
+            rc = st3_gemm(&B->time_w, B->time_b, time_emb, t_add, 1u, 1);
+            if (rc != Q4_AUD_OK) return rc;
+            for (uint32_t t = 0u; t < T2; t++) {
+                float *hr = h_2t + (size_t)t * D;
+                for (uint32_t c = 0u; c < D; c++) hr[c] += t_add[c];
+            }
+            rc = st3_run_convnext_cfg2(h_2t, &B->c1, T_lat, ctx->n_threads, tmp_2c, tmp_2i);
             if (rc != Q4_AUD_OK) return rc;
         }
-        /* Time conditioning broadcast add */
-        rc = st3_gemm(&B->time_w, B->time_b, time_emb, t_add, 1u, 1);
-        if (rc != Q4_AUD_OK) return rc;
-        for (uint32_t t = 0u; t < T_lat; t++) {
-            float *hr = h + (size_t)t * D;
-            for (uint32_t c = 0u; c < D; c++) hr[c] += t_add[c];
-        }
-        rc = st3_run_convnext(h, &B->c1, T_lat, false, ctx->n_threads, tmp_c, tmp_i);
-        if (rc != Q4_AUD_OK) return rc;
 
-        /* Text RoPE cross-attention + post-norm */
-        const float *tk = is_cond ? kv->tk_cond[b] : kv->tk_uncond[b];
-        const float *tv = is_cond ? kv->tv_cond[b] : kv->tv_uncond[b];
-        if (!tk || !tv) return Q4_AUD_ERR_INTERNAL;
-        rc = st3_text_cross_attn_precomp(h, T_lat, tk, tv, L, &B->tattn,
-                                         ctx->ve_tattn_heads, ctx->ve_tattn_units,
-                                         rope_theta, tmp_c, ctx->n_threads);
+        /* Batched Text RoPE cross-attention + post-norm */
+        if (!kv->tk_cond[b] || !kv->tv_cond[b] || !kv->tk_uncond[b] || !kv->tv_uncond[b]) {
+            return Q4_AUD_ERR_INTERNAL;
+        }
+        rc = st3_text_cross_attn_cfg2(h_2t, T_lat,
+                                      kv->tk_cond[b], kv->tv_cond[b],
+                                      kv->tk_uncond[b], kv->tv_uncond[b],
+                                      L, &B->tattn,
+                                      ctx->ve_tattn_heads, ctx->ve_tattn_units,
+                                      rope_theta, tmp_2c, ctx->n_threads);
         if (rc != Q4_AUD_OK) return rc;
-        for (size_t idx = 0u; idx < (size_t)T_lat * D; idx++) h[idx] += tmp_c[idx];
-        if ((rc = st3_layernorm(h, B->tattn.norm_w, B->tattn.norm_b, T_lat, D, 1e-6f)) != Q4_AUD_OK) {
+        for (size_t idx = 0u; idx < (size_t)T2 * D; idx++) h_2t[idx] += tmp_2c[idx];
+        if ((rc = st3_layernorm(h_2t, B->tattn.norm_w, B->tattn.norm_b, T2, D, 1e-6f)) != Q4_AUD_OK) {
             return rc;
         }
 
-        rc = st3_run_convnext(h, &B->c2, T_lat, false, ctx->n_threads, tmp_c, tmp_i);
+        rc = st3_run_convnext_cfg2(h_2t, &B->c2, T_lat, ctx->n_threads, tmp_2c, tmp_2i);
         if (rc != Q4_AUD_OK) return rc;
 
-        /* Style cross-attention + post-norm */
-        const float *sk = is_cond ? kv->sk_cond[b] : kv->sk_uncond[b];
-        const float *sv = is_cond ? kv->sv_cond[b] : kv->sv_uncond[b];
-        if (!sk || !sv) return Q4_AUD_ERR_INTERNAL;
-        rc = st3_style_cross_attn_precomp(h, T_lat, sk, sv, Tk, &B->sattn,
-                                          ctx->ve_sattn_heads, ctx->ve_sattn_units,
-                                          tmp_c, ctx->n_threads);
+        /* Batched Style cross-attention + post-norm */
+        if (!kv->sk_cond[b] || !kv->sv_cond[b] || !kv->sk_uncond[b] || !kv->sv_uncond[b]) {
+            return Q4_AUD_ERR_INTERNAL;
+        }
+        rc = st3_style_cross_attn_cfg2(h_2t, T_lat,
+                                       kv->sk_cond[b], kv->sv_cond[b],
+                                       kv->sk_uncond[b], kv->sv_uncond[b],
+                                       Tk, &B->sattn,
+                                       ctx->ve_sattn_heads, ctx->ve_sattn_units,
+                                       tmp_2c, ctx->n_threads);
         if (rc != Q4_AUD_OK) return rc;
-        for (size_t idx = 0u; idx < (size_t)T_lat * D; idx++) h[idx] += tmp_c[idx];
-        if ((rc = st3_layernorm(h, B->sattn.norm_w, B->sattn.norm_b, T_lat, D, 1e-6f)) != Q4_AUD_OK) {
+        for (size_t idx = 0u; idx < (size_t)T2 * D; idx++) h_2t[idx] += tmp_2c[idx];
+        if ((rc = st3_layernorm(h_2t, B->sattn.norm_w, B->sattn.norm_b, T2, D, 1e-6f)) != Q4_AUD_OK) {
             return rc;
         }
     }
 
     for (uint32_t li = 0u; li < ctx->ve_last_layers; li++) {
-        rc = st3_run_convnext(h, &ctx->ve_last[li], T_lat, false, ctx->n_threads, tmp_c, tmp_i);
+        rc = st3_run_convnext_cfg2(h_2t, &ctx->ve_last[li], T_lat, ctx->n_threads, tmp_2c, tmp_2i);
         if (rc != Q4_AUD_OK) return rc;
     }
-    return st3_gemm(&ctx->ve_proj_out, NULL, h, v_out, T_lat, ctx->n_threads);
+    return st3_gemm(&ctx->ve_proj_out, NULL, h_2t, v_2out, T2, ctx->n_threads);
 }
 
 static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
@@ -4651,26 +5045,25 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
     const uint32_t t_dh = ctx->ve_tattn_units / ctx->ve_tattn_heads;
     const uint32_t half_r = t_dh / 2u;
     const uint32_t Tk = ctx->n_style_ttl;
+    const uint32_t T2 = 2u * T_lat;
 
     float *sin_freq = (float *)st3_calloc_checked(half_t, sizeof(float));
     float *rope_theta = (float *)st3_calloc_checked(half_r, sizeof(float));
-    float *uncond_txt = (float *)st3_calloc_checked((size_t)L * ctx->te_dim, sizeof(float));
-    float *h = (float *)st3_calloc_checked((size_t)T_lat * D, sizeof(float));
-    float *tmp_c = (float *)st3_calloc_checked((size_t)T_lat * D, sizeof(float));
-    float *tmp_i = (float *)st3_calloc_checked((size_t)T_lat * ctx->ve_conv_inter, sizeof(float));
+    float *h_2t = (float *)st3_calloc_checked((size_t)T2 * D, sizeof(float));
+    float *tmp_2c = (float *)st3_calloc_checked((size_t)T2 * D, sizeof(float));
+    float *tmp_2i = (float *)st3_calloc_checked((size_t)T2 * ctx->ve_conv_inter, sizeof(float));
     float *t_add = (float *)st3_calloc_checked(D, sizeof(float));
-    float *v_cond = (float *)st3_calloc_checked((size_t)T_lat * c_lat, sizeof(float));
-    float *v_uncond = (float *)st3_calloc_checked((size_t)T_lat * c_lat, sizeof(float));
+    float *v_2out = (float *)st3_calloc_checked((size_t)T2 * c_lat, sizeof(float));
     float *sin_emb = (float *)st3_calloc_checked(td, sizeof(float));
     float *t_h = (float *)st3_calloc_checked(ctx->ve_time_hdim, sizeof(float));
     float *t_emb = (float *)st3_calloc_checked(td, sizeof(float));
     st3_ve_kv_cache_t kv;
     memset(&kv, 0, sizeof(kv));
 
-    if (!sin_freq || !rope_theta || !uncond_txt || !h || !tmp_c || !tmp_i ||
-        !t_add || !v_cond || !v_uncond || !sin_emb || !t_h || !t_emb) {
-        free(sin_freq); free(rope_theta); free(uncond_txt); free(h); free(tmp_c);
-        free(tmp_i); free(t_add); free(v_cond); free(v_uncond); free(sin_emb);
+    if (!sin_freq || !rope_theta || !h_2t || !tmp_2c || !tmp_2i ||
+        !t_add || !v_2out || !sin_emb || !t_h || !t_emb) {
+        free(sin_freq); free(rope_theta); free(h_2t); free(tmp_2c);
+        free(tmp_2i); free(t_add); free(v_2out); free(sin_emb);
         free(t_h); free(t_emb);
         return Q4_AUD_ERR_OOM;
     }
@@ -4683,11 +5076,10 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
     for (uint32_t i = 0u; i < half_r; i++) {
         rope_theta[i] = ctx->ve_rotary_scale * powf(ctx->ve_rotary_base, -2.0f * (float)i / (float)t_dh);
     }
-    for (uint32_t i = 0u; i < L; i++) {
-        memcpy(uncond_txt + (size_t)i * ctx->te_dim, ctx->ve_uncond_text, (size_t)ctx->te_dim * sizeof(float));
-    }
 
-    /* Precompute K/V across all ve_n_blocks ONCE before Euler ODE loop (0-ULP exact!) */
+    /* Precompute K/V across all ve_n_blocks ONCE before Euler ODE loop:
+     *   - cond text K/V packed ONCE via st3_gemm_multi(2u, ...)
+     *   - uncond text K/V has L identical rows -> compute M=1 ONCE & broadcast! */
     int rc = Q4_AUD_OK;
     for (uint32_t b = 0u; b < ctx->ve_n_blocks && rc == Q4_AUD_OK; b++) {
         const st3_ve_block_w_t *B = &ctx->ve_blocks[b];
@@ -4706,12 +5098,31 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
             rc = Q4_AUD_ERR_OOM;
             break;
         }
-        rc = st3_gemm(&B->tattn.k_w, B->tattn.k_b, text_emb, kv.tk_cond[b], L, ctx->n_threads);
+        {
+            const st3_mat_t *w_kv[2] = { &B->tattn.k_w, &B->tattn.v_w };
+            const float     *b_kv[2] = { B->tattn.k_b,  B->tattn.v_b  };
+            float           *y_kv[2] = { kv.tk_cond[b], kv.tv_cond[b] };
+            rc = st3_gemm_multi(2u, w_kv, b_kv, text_emb, y_kv, L, ctx->n_threads);
+        }
         if (rc == Q4_AUD_OK) st3_apply_len_rope(kv.tk_cond[b], L, ctx->ve_tattn_heads, t_dh, rope_theta);
-        if (rc == Q4_AUD_OK) rc = st3_gemm(&B->tattn.v_w, B->tattn.v_b, text_emb, kv.tv_cond[b], L, ctx->n_threads);
-        if (rc == Q4_AUD_OK) rc = st3_gemm(&B->tattn.k_w, B->tattn.k_b, uncond_txt, kv.tk_uncond[b], L, ctx->n_threads);
-        if (rc == Q4_AUD_OK) st3_apply_len_rope(kv.tk_uncond[b], L, ctx->ve_tattn_heads, t_dh, rope_theta);
-        if (rc == Q4_AUD_OK) rc = st3_gemm(&B->tattn.v_w, B->tattn.v_b, uncond_txt, kv.tv_uncond[b], L, ctx->n_threads);
+
+        /* All L rows of uncond_txt equal ctx->ve_uncond_text: compute 1 row & broadcast */
+        if (rc == Q4_AUD_OK) {
+            rc = st3_gemm(&B->tattn.k_w, B->tattn.k_b, ctx->ve_uncond_text, kv.tk_uncond[b], 1u, 1);
+        }
+        if (rc == Q4_AUD_OK) {
+            const size_t row_bytes = (size_t)ctx->ve_tattn_units * sizeof(float);
+            for (uint32_t i = 1u; i < L; i++) {
+                memcpy(kv.tk_uncond[b] + (size_t)i * ctx->ve_tattn_units, kv.tk_uncond[b], row_bytes);
+            }
+            st3_apply_len_rope(kv.tk_uncond[b], L, ctx->ve_tattn_heads, t_dh, rope_theta);
+            rc = st3_gemm(&B->tattn.v_w, B->tattn.v_b, ctx->ve_uncond_text, kv.tv_uncond[b], 1u, 1);
+            if (rc == Q4_AUD_OK) {
+                for (uint32_t i = 1u; i < L; i++) {
+                    memcpy(kv.tv_uncond[b] + (size_t)i * ctx->ve_tattn_units, kv.tv_uncond[b], row_bytes);
+                }
+            }
+        }
 
         if (rc == Q4_AUD_OK) rc = st3_gemm(&B->sattn.k_w, B->sattn.k_b, ctx->te_style_key, kv.sk_cond[b], Tk, ctx->n_threads);
         if (rc == Q4_AUD_OK) {
@@ -4728,6 +5139,9 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
     const float dt = 1.0f / (float)total_steps;
     const float w_cond = ctx->cfg_scale + 1.0f;
     const float w_uncond = ctx->cfg_scale;
+    const size_t n_lat = (size_t)T_lat * c_lat;
+    const float *v_cond   = v_2out;
+    const float *v_uncond = v_2out + n_lat;
 
     for (uint32_t step = 0u; step < total_steps && rc == Q4_AUD_OK; step++) {
         if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
@@ -4750,16 +5164,10 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
         rc = st3_gemm(&ctx->ve_time_fc2, ctx->ve_time_fc2_b, t_h, t_emb, 1u, 1);
         if (rc != Q4_AUD_OK) break;
 
-        rc = st3_ve_single_pass(ctx, xt, T_lat, L, t_emb, rope_theta, &kv, true, v_cond, h, tmp_c, tmp_i, t_add);
-        if (rc != Q4_AUD_OK) break;
-        if (atomic_load_explicit(&ctx->abort_requested, memory_order_acquire)) {
-            rc = Q4_AUD_ERR_ABORT;
-            break;
-        }
-        rc = st3_ve_single_pass(ctx, xt, T_lat, L, t_emb, rope_theta, &kv, false, v_uncond, h, tmp_c, tmp_i, t_add);
+        rc = st3_ve_cfg_batched_pass(ctx, xt, T_lat, L, t_emb, rope_theta, &kv,
+                                     v_2out, h_2t, tmp_2c, tmp_2i, t_add);
         if (rc != Q4_AUD_OK) break;
 
-        const size_t n_lat = (size_t)T_lat * c_lat;
         for (size_t idx = 0u; idx < n_lat; idx++) {
             const float v_cfg = w_cond * v_cond[idx] - w_uncond * v_uncond[idx];
             xt[idx] += dt * v_cfg;
@@ -4767,8 +5175,8 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
     }
 
     st3_ve_kv_cache_free(&kv, ctx->ve_n_blocks);
-    free(sin_freq); free(rope_theta); free(uncond_txt); free(h); free(tmp_c);
-    free(tmp_i); free(t_add); free(v_cond); free(v_uncond); free(sin_emb);
+    free(sin_freq); free(rope_theta); free(h_2t); free(tmp_2c);
+    free(tmp_2i); free(t_add); free(v_2out); free(sin_emb);
     free(t_h); free(t_emb);
     return rc;
 }
@@ -4819,17 +5227,35 @@ static int st3_run_vocoder(q4_tts_st3_ctx_t *ctx,
         rc = st3_run_convnext(vh, &ctx->voc_conv[i], T_voc, true, ctx->n_threads, tmp_c, tmp_i);
     }
     if (rc == Q4_AUD_OK) {
-        /* Final BatchNorm (eps = 1e-5 verbatim from vocoder.onnx) */
-        for (uint32_t c = 0u; c < D; c++) {
-            const float inv = 1.0f / sqrtf(ctx->voc_bn_var[c] + 1e-5f);
-            const float sc = ctx->voc_bn_w[c] * inv;
-            const float sh = ctx->voc_bn_b[c] - ctx->voc_bn_mean[c] * sc;
-            for (uint32_t t = 0u; t < T_voc; t++) {
-                vh[(size_t)t * D + c] = vh[(size_t)t * D + c] * sc + sh;
+        /* Final BatchNorm (eps = 1e-5 verbatim from vocoder.onnx): row-major L1-contiguous
+         * NEON FMA matching st3_run_vocoder_stream bit-for-bit (0-ULP streaming parity). */
+        float *bn_sc = (float *)st3_calloc_checked(D, sizeof(float));
+        float *bn_sh = (float *)st3_calloc_checked(D, sizeof(float));
+        if (!bn_sc || !bn_sh) {
+            free(bn_sc); free(bn_sh);
+            rc = Q4_AUD_ERR_OOM;
+        } else {
+            for (uint32_t c = 0u; c < D; c++) {
+                const float inv = 1.0f / sqrtf(ctx->voc_bn_var[c] + 1e-5f);
+                const float sc  = ctx->voc_bn_w[c] * inv;
+                bn_sc[c] = sc;
+                bn_sh[c] = ctx->voc_bn_b[c] - ctx->voc_bn_mean[c] * sc;
             }
+            for (uint32_t t = 0u; t < T_voc; t++) {
+                float *row = vh + (size_t)t * D;
+                uint32_t c = 0u;
+#if defined(__aarch64__)
+                for (; c + 4u <= D; c += 4u) {
+                    vst1q_f32(row + c, vfmaq_f32(vld1q_f32(bn_sh + c), vld1q_f32(row + c), vld1q_f32(bn_sc + c)));
+                }
+#endif
+                for (; c < D; c++) row[c] = row[c] * bn_sc[c] + bn_sh[c];
+            }
+            free(bn_sc);
+            free(bn_sh);
+            rc = st3_conv1d_causal_im2col(vh, T_voc, D, ctx->voc_head1_k,
+                                          &ctx->voc_head1_w, ctx->voc_head1_b, head1, ctx->n_threads);
         }
-        rc = st3_conv1d_causal_im2col(vh, T_voc, D, ctx->voc_head1_k,
-                                      &ctx->voc_head1_w, ctx->voc_head1_b, head1, ctx->n_threads);
     }
     if (rc == Q4_AUD_OK) {
         const size_t nh1 = (size_t)T_voc * ctx->voc_head_hdim;
@@ -5225,10 +5651,16 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+#endif
 
     float dur = 0.0f;
     int rc = st3_run_duration_predictor(ctx, text_ids, n_text_ids, voice, speed, &dur);
     if (rc != Q4_AUD_OK) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return rc;
@@ -5240,6 +5672,9 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     float *xt = (float *)st3_calloc_checked((size_t)t_lat * c_lat, sizeof(float));
     if (!text_emb || !xt) {
         free(text_emb); free(xt);
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return Q4_AUD_ERR_OOM;
@@ -5257,6 +5692,9 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
 
     free(text_emb);
     free(xt);
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
     return rc;
@@ -5406,11 +5844,17 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+#endif
 
     float dur_sec = 0.0f;
     rc = st3_run_duration_predictor(ctx, ids, n_ids, voice, speed, &dur_sec);
     if (rc != Q4_AUD_OK) {
         free(ids);
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return rc;
@@ -5428,6 +5872,9 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     float *text_emb = (float *)st3_calloc_checked(n_ids * ctx->te_dim, sizeof(float));
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return Q4_AUD_ERR_OOM;
@@ -5444,6 +5891,9 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     free(ids);
     free(z0);
     free(text_emb);
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
     if (rc == Q4_AUD_OK && out_t_lat) *out_t_lat = t_lat;
@@ -5961,7 +6411,13 @@ static int st3_run_vocoder_stream(q4_tts_st3_ctx_t *ctx,
         if (rc == Q4_AUD_OK) {
             for (uint32_t lt = 0u; lt < tc; lt++) {
                 float *row = vh + (size_t)lt * D;
-                for (uint32_t c = 0u; c < D; c++) {
+                uint32_t c = 0u;
+#if defined(__aarch64__)
+                for (; c + 4u <= D; c += 4u) {
+                    vst1q_f32(row + c, vfmaq_f32(vld1q_f32(bn_sh + c), vld1q_f32(row + c), vld1q_f32(bn_sc + c)));
+                }
+#endif
+                for (; c < D; c++) {
                     row[c] = row[c] * bn_sc[c] + bn_sh[c];
                 }
             }
@@ -6062,11 +6518,17 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     q4_tts_st3_ctx_t   *prev_ctx   = t_st3_active_ctx;
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+#endif
 
     float dur_sec = 0.0f;
     rc = st3_run_duration_predictor(ctx, ids, n_ids, voice, speed, &dur_sec);
     if (rc != Q4_AUD_OK) {
         free(ids);
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return rc;
@@ -6084,6 +6546,9 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     float *text_emb = (float *)st3_calloc_checked(n_ids * ctx->te_dim, sizeof(float));
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
+#if defined(__GNUC__) || defined(__clang__)
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
         return Q4_AUD_ERR_OOM;
@@ -6102,6 +6567,9 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     free(ids);
     free(z0);
     free(text_emb);
+#if defined(__GNUC__) || defined(__clang__)
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+#endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
     if (rc == Q4_AUD_OK && out_t_lat) *out_t_lat = t_lat;
