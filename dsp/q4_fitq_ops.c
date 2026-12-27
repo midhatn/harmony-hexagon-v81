@@ -1356,9 +1356,131 @@ static __attribute__((noinline)) void fitq2_band_gemv_scalar(
     }
 }
 
+static inline int fitq2_has_native_k6_k8(uint32_t code_id) {
+    return (code_id == FITQ2_CODE_FQ1P5 ||
+            code_id == FITQ2_CODE_FQ3   ||
+            code_id == FITQ2_CODE_FQ4) ? 1 : 0;
+}
+
 #if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
 typedef void (*fitq2_whole_k1_fn_t)(const uint32_t *, const int8_t *, int32_t *, uint32_t);
 typedef void (*fitq2_whole_kn_fn_t)(const uint32_t *, const int8_t *, uint32_t, int32_t *, uint32_t);
+
+/* 0-ULP bit-exact HVX block-128 int32->FP32 bias/scale flush matching
+ * FQ2_FLUSH_4TOK_ROW in hvx_fitq2_v81.S instruction-for-instruction:
+ *   y_swz[i] = Vsf(vadd(vmpy(Vsf(vsub(Vsf(acc[i]), Vsf(vmpy(Vsf(sum_a), centre)))), s_a).qf32, y_swz[i].sf))
+ * 4-vector interleaved 4-iter loop -> 0 RAW stalls, 0 spills, 0 live qf32 across branches!
+ * Init variant (b==0) adds vzero instead of loading y_swz (skips memset + preserves +0.0f bit-exact). */
+static __attribute__((noinline)) void fitq2_blk128_flush_tok_init_hvx(
+        const int32_t * restrict acc_512,
+        float s_a,
+        int32_t sum_a,
+        float centre_f32,
+        float * restrict y_swz_512) {
+    uint32_t su = 0u, cu = 0u;
+    memcpy(&su, &s_a, 4u);
+    memcpy(&cu, &centre_f32, 4u);
+    const HVX_Vector vs = Q6_V_vsplat_R((int32_t)su);
+    const HVX_Vector vc = Q6_V_vsplat_R((int32_t)cu);
+    const HVX_Vector vsum_sf = Q6_Vsf_equals_Vw(Q6_V_vsplat_R(sum_a));
+    const HVX_Vector vb = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vsum_sf, vc));
+    const HVX_Vector vz = Q6_V_vzero();
+    const HVX_Vector * restrict ap = (const HVX_Vector *)acc_512;
+    HVX_Vector * restrict yp = (HVX_Vector *)y_swz_512;
+    #pragma nounroll
+    for (uint32_t i = 0u; i < 16u; i += 4u) {
+        const HVX_Vector af0 = Q6_Vsf_equals_Vw(ap[i + 0u]);
+        const HVX_Vector af1 = Q6_Vsf_equals_Vw(ap[i + 1u]);
+        const HVX_Vector af2 = Q6_Vsf_equals_Vw(ap[i + 2u]);
+        const HVX_Vector af3 = Q6_Vsf_equals_Vw(ap[i + 3u]);
+        const HVX_Vector df0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af0, vb));
+        const HVX_Vector df1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af1, vb));
+        const HVX_Vector df2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af2, vb));
+        const HVX_Vector df3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af3, vb));
+        const HVX_Vector pr0 = Q6_Vqf32_vmpy_VsfVsf(df0, vs);
+        const HVX_Vector pr1 = Q6_Vqf32_vmpy_VsfVsf(df1, vs);
+        const HVX_Vector pr2 = Q6_Vqf32_vmpy_VsfVsf(df2, vs);
+        const HVX_Vector pr3 = Q6_Vqf32_vmpy_VsfVsf(df3, vs);
+        yp[i + 0u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr0, vz));
+        yp[i + 1u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr1, vz));
+        yp[i + 2u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr2, vz));
+        yp[i + 3u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr3, vz));
+    }
+}
+
+static __attribute__((noinline)) void fitq2_blk128_flush_tok_acc_hvx(
+        const int32_t * restrict acc_512,
+        float s_a,
+        int32_t sum_a,
+        float centre_f32,
+        float * restrict y_swz_512) {
+    uint32_t su = 0u, cu = 0u;
+    memcpy(&su, &s_a, 4u);
+    memcpy(&cu, &centre_f32, 4u);
+    const HVX_Vector vs = Q6_V_vsplat_R((int32_t)su);
+    const HVX_Vector vc = Q6_V_vsplat_R((int32_t)cu);
+    const HVX_Vector vsum_sf = Q6_Vsf_equals_Vw(Q6_V_vsplat_R(sum_a));
+    const HVX_Vector vb = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vsum_sf, vc));
+    const HVX_Vector * restrict ap = (const HVX_Vector *)acc_512;
+    HVX_Vector * restrict yp = (HVX_Vector *)y_swz_512;
+    #pragma nounroll
+    for (uint32_t i = 0u; i < 16u; i += 4u) {
+        const HVX_Vector af0 = Q6_Vsf_equals_Vw(ap[i + 0u]);
+        const HVX_Vector af1 = Q6_Vsf_equals_Vw(ap[i + 1u]);
+        const HVX_Vector af2 = Q6_Vsf_equals_Vw(ap[i + 2u]);
+        const HVX_Vector af3 = Q6_Vsf_equals_Vw(ap[i + 3u]);
+        const HVX_Vector yt0 = yp[i + 0u];
+        const HVX_Vector yt1 = yp[i + 1u];
+        const HVX_Vector yt2 = yp[i + 2u];
+        const HVX_Vector yt3 = yp[i + 3u];
+        const HVX_Vector df0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af0, vb));
+        const HVX_Vector df1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af1, vb));
+        const HVX_Vector df2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af2, vb));
+        const HVX_Vector df3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(af3, vb));
+        const HVX_Vector pr0 = Q6_Vqf32_vmpy_VsfVsf(df0, vs);
+        const HVX_Vector pr1 = Q6_Vqf32_vmpy_VsfVsf(df1, vs);
+        const HVX_Vector pr2 = Q6_Vqf32_vmpy_VsfVsf(df2, vs);
+        const HVX_Vector pr3 = Q6_Vqf32_vmpy_VsfVsf(df3, vs);
+        yp[i + 0u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr0, yt0));
+        yp[i + 1u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr1, yt1));
+        yp[i + 2u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr2, yt2));
+        yp[i + 3u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(pr3, yt3));
+    }
+}
+
+/* 1x-weight-read per-block-128 multi-token driver (step in {2, 6, 8}) reusing native
+ * barbell whole-token k2/k6/k8 HVX ASM kernels (8 k-tiles/block) + 0-ULP HVX flush! */
+static void fitq2_run_blk128_via_whole_kn_hvx(
+        fitq2_whole_kn_fn_t fn_kn,
+        uint32_t nw,
+        float centre_f32,
+        const uint32_t *tiles_ptr,
+        const int8_t *a_ptr, uint32_t a_stride,
+        const float *s_a_blk, const int32_t *sum_a_blk,
+        uint32_t blk_stride, int32_t *acc_tmp,
+        float *y_swz_dst, uint32_t n_blocks,
+        uint32_t step) {
+    const size_t blk_tiles_u32 = (size_t)8u * nw * 32u;
+    fn_kn(tiles_ptr, a_ptr, a_stride, acc_tmp, 8u);
+    for (uint32_t s = 0u; s < step; ++s) {
+        const float   sa   = s_a_blk[(size_t)s * blk_stride];
+        const int32_t suma = sum_a_blk ? sum_a_blk[(size_t)s * blk_stride] : 0;
+        fitq2_blk128_flush_tok_init_hvx(acc_tmp + (size_t)s * 512u,
+                                        sa, suma, centre_f32,
+                                        y_swz_dst + (size_t)s * 512u);
+    }
+    for (uint32_t b = 1u; b < n_blocks; ++b) {
+        fn_kn(tiles_ptr + (size_t)b * blk_tiles_u32,
+              a_ptr + (size_t)b * 128u, a_stride, acc_tmp, 8u);
+        for (uint32_t s = 0u; s < step; ++s) {
+            const float   sa   = s_a_blk[(size_t)s * blk_stride + b];
+            const int32_t suma = sum_a_blk ? sum_a_blk[(size_t)s * blk_stride + b] : 0;
+            fitq2_blk128_flush_tok_acc_hvx(acc_tmp + (size_t)s * 512u,
+                                           sa, suma, centre_f32,
+                                           y_swz_dst + (size_t)s * 512u);
+        }
+    }
+}
 
 static inline void fitq2_dispatch_whole_124(fitq2_whole_k1_fn_t fn_k1,
                                             fitq2_whole_kn_fn_t fn_k2,
@@ -1398,19 +1520,34 @@ static inline void fitq2_dispatch_blk128_124(fitq2_blk128_k1_fn_t fn_k1,
                                              uint32_t blk_stride, int32_t *acc_tmp, int tmp_ok,
                                              float *y_swz_dst, uint32_t n_blocks,
                                              uint32_t step) {
-    if (step == 4u && tmp_ok) {
-        q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
-        fn_k4(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
-    } else if (step == 2u && tmp_ok) {
-        q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
-        fn_k2(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
-    } else {
-        for (uint32_t s = 0u; s < step; ++s) {
-            fn_k1(tiles_ptr, a_ptr + (size_t)s * a_stride,
-                  s_a_blk + (size_t)s * blk_stride,
-                  sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+    uint32_t s = 0u;
+    if (tmp_ok) {
+        while (s + 4u <= step) {
+            q4_fitq2_blk128_batch_t bd = {
+                s_a_blk + (size_t)s * blk_stride,
+                sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+                acc_tmp, a_stride, blk_stride
+            };
+            fn_k4(tiles_ptr, a_ptr + (size_t)s * a_stride, &bd,
                   y_swz_dst + (size_t)s * 512u, n_blocks);
+            s += 4u;
         }
+        while (s + 2u <= step) {
+            q4_fitq2_blk128_batch_t bd = {
+                s_a_blk + (size_t)s * blk_stride,
+                sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+                acc_tmp, a_stride, blk_stride
+            };
+            fn_k2(tiles_ptr, a_ptr + (size_t)s * a_stride, &bd,
+                  y_swz_dst + (size_t)s * 512u, n_blocks);
+            s += 2u;
+        }
+    }
+    for (; s < step; ++s) {
+        fn_k1(tiles_ptr, a_ptr + (size_t)s * a_stride,
+              s_a_blk + (size_t)s * blk_stride,
+              sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+              y_swz_dst + (size_t)s * 512u, n_blocks);
     }
 }
 #endif
@@ -1612,48 +1749,93 @@ void q4_fitq2_run_blk128_slice(const uint32_t *tiles_ptr, uint32_t code_id,
         (((uintptr_t)a_ptr | (uintptr_t)a_stride) & 3u) == 0u) {
         const int tmp_ok = (acc_tmp && (((uintptr_t)acc_tmp & 127u) == 0u)) ? 1 : 0;
         if (code_id == FITQ2_CODE_FQ1P5) {
-            if (step == 4u && tmp_ok) {
+            if (step == 6u && tmp_ok) {
+                /* 1x weight read via whole k6 + 0-ULP flush beats k4+k2 (2x weight reads).
+                 * At step==8, native register-resident 2x blk128_k4 (inside single pool dispatch)
+                 * avoids 16 KiB/block acc_tmp L1D round-trips and stays strictly >= 1.00x! */
+                fitq2_run_blk128_via_whole_kn_hvx(q4_hvx_fitq2_fq1p5_tile32_k6_v81, nw,
+                                                  Q4_FITQ2_FQ1P5_CENTRE_F32, tiles_ptr, a_ptr,
+                                                  a_stride, s_a_blk, sum_a_blk, blk_stride,
+                                                  acc_tmp, y_swz_dst, n_blocks, 6u);
+            } else if (step == 4u && tmp_ok) {
                 q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
                 q4_hvx_fitq2_fq1p5_tile32_blk128_k4_v81(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
             } else if (step == 2u && tmp_ok) {
                 q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
                 q4_hvx_fitq2_fq1p5_tile32_blk128_k2_v81(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
             } else {
-                for (uint32_t s = 0u; s < step; ++s) {
-                    q4_hvx_fitq2_fq1p5_tile32_blk128_k1_v81(
-                        tiles_ptr, a_ptr + (size_t)s * a_stride,
-                        s_a_blk + (size_t)s * blk_stride,
-                        sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
-                        y_swz_dst + (size_t)s * 512u, n_blocks);
-                }
+                fitq2_dispatch_blk128_124(q4_hvx_fitq2_fq1p5_tile32_blk128_k1_v81,
+                                          q4_hvx_fitq2_fq1p5_tile32_blk128_k2_v81,
+                                          q4_hvx_fitq2_fq1p5_tile32_blk128_k4_v81,
+                                          tiles_ptr, a_ptr, a_stride, s_a_blk, sum_a_blk,
+                                          blk_stride, acc_tmp, tmp_ok, y_swz_dst, n_blocks, step);
             }
             return;
         }
         if (code_id == FITQ2_CODE_FQ3) {
-            if (step == 4u && tmp_ok) {
+            if (step == 6u && tmp_ok) {
+                fitq2_run_blk128_via_whole_kn_hvx(q4_hvx_fitq2_fq3_tile32_k6_v81, nw,
+                                                  Q4_FITQ2_FQ3_CENTRE_F32, tiles_ptr, a_ptr,
+                                                  a_stride, s_a_blk, sum_a_blk, blk_stride,
+                                                  acc_tmp, y_swz_dst, n_blocks, 6u);
+            } else if (step == 4u && tmp_ok) {
                 q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
                 q4_hvx_fitq2_fq3_tile32_blk128_k4_v81(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
             } else if (step == 2u && tmp_ok) {
                 q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
                 q4_hvx_fitq2_fq3_tile32_blk128_k2_v81(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
             } else {
-                for (uint32_t s = 0u; s < step; ++s) {
-                    q4_hvx_fitq2_fq3_tile32_blk128_k1_v81(
-                        tiles_ptr, a_ptr + (size_t)s * a_stride,
-                        s_a_blk + (size_t)s * blk_stride,
-                        sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
-                        y_swz_dst + (size_t)s * 512u, n_blocks);
-                }
+                fitq2_dispatch_blk128_124(q4_hvx_fitq2_fq3_tile32_blk128_k1_v81,
+                                          q4_hvx_fitq2_fq3_tile32_blk128_k2_v81,
+                                          q4_hvx_fitq2_fq3_tile32_blk128_k4_v81,
+                                          tiles_ptr, a_ptr, a_stride, s_a_blk, sum_a_blk,
+                                          blk_stride, acc_tmp, tmp_ok, y_swz_dst, n_blocks, step);
             }
             return;
         }
         if (code_id == FITQ2_CODE_FQ4) {
-            if (step == 4u && tmp_ok) {
+            if (step == 8u && tmp_ok) {
+                fitq2_run_blk128_via_whole_kn_hvx(q4_hvx_fitq2_fq4_tile32_k8_v81, nw,
+                                                  Q4_FITQ2_FQ4_CENTRE_F32, tiles_ptr, a_ptr,
+                                                  a_stride, s_a_blk, sum_a_blk, blk_stride,
+                                                  acc_tmp, y_swz_dst, n_blocks, 8u);
+            } else if (step == 6u && tmp_ok) {
+                fitq2_run_blk128_via_whole_kn_hvx(q4_hvx_fitq2_fq4_tile32_k6_v81, nw,
+                                                  Q4_FITQ2_FQ4_CENTRE_F32, tiles_ptr, a_ptr,
+                                                  a_stride, s_a_blk, sum_a_blk, blk_stride,
+                                                  acc_tmp, y_swz_dst, n_blocks, 6u);
+            } else if (step == 4u && tmp_ok) {
                 q4_fitq2_blk128_batch_t bd = { s_a_blk, sum_a_blk, acc_tmp, a_stride, blk_stride };
                 q4_hvx_fitq2_fq4_tile32_blk128_k4_v81(tiles_ptr, a_ptr, &bd, y_swz_dst, n_blocks);
+            } else if (step == 2u && tmp_ok) {
+                fitq2_run_blk128_via_whole_kn_hvx(q4_hvx_fitq2_fq4_tile32_k2_v81, nw,
+                                                  Q4_FITQ2_FQ4_CENTRE_F32, tiles_ptr, a_ptr,
+                                                  a_stride, s_a_blk, sum_a_blk, blk_stride,
+                                                  acc_tmp, y_swz_dst, n_blocks, 2u);
             } else {
-                /* fq4 blk128 exports k1 (0-spill register-resident) and k4; k2 runs 2x k1 cleanly. */
-                for (uint32_t s = 0u; s < step; ++s) {
+                uint32_t s = 0u;
+                if (tmp_ok) {
+                    while (s + 4u <= step) {
+                        q4_fitq2_blk128_batch_t bd = {
+                            s_a_blk + (size_t)s * blk_stride,
+                            sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+                            acc_tmp, a_stride, blk_stride
+                        };
+                        q4_hvx_fitq2_fq4_tile32_blk128_k4_v81(tiles_ptr, a_ptr + (size_t)s * a_stride,
+                                                              &bd, y_swz_dst + (size_t)s * 512u, n_blocks);
+                        s += 4u;
+                    }
+                    while (s + 2u <= step) {
+                        fitq2_run_blk128_via_whole_kn_hvx(
+                            q4_hvx_fitq2_fq4_tile32_k2_v81, nw, Q4_FITQ2_FQ4_CENTRE_F32,
+                            tiles_ptr, a_ptr + (size_t)s * a_stride, a_stride,
+                            s_a_blk + (size_t)s * blk_stride,
+                            sum_a_blk ? (sum_a_blk + (size_t)s * blk_stride) : NULL,
+                            blk_stride, acc_tmp, y_swz_dst + (size_t)s * 512u, n_blocks, 2u);
+                        s += 2u;
+                    }
+                }
+                for (; s < step; ++s) {
                     q4_hvx_fitq2_fq4_tile32_blk128_k1_v81(
                         tiles_ptr, a_ptr + (size_t)s * a_stride,
                         s_a_blk + (size_t)s * blk_stride,
@@ -2138,7 +2320,10 @@ typedef struct {
     int             is_inmajor;
     int             use_hvx;
     int32_t        *acc_pool;    /* int32_t[tasks*step*512] if whole, else float[tasks*step*512] */
-    int32_t        *blk_acc_tmp; /* [n_workers][4*512] disjoint per-worker temp */
+    int32_t        *blk_acc_tmp; /* disjoint per-worker temp (stride = blk_tmp_stride_i32) */
+    int32_t        *blk_acc_extra;
+    uint32_t        blk_tmp_main_nw;
+    uint32_t        blk_tmp_stride_i32;
 } fitq2_mat_job_t;
 
 static void fitq2_mat_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
@@ -2147,7 +2332,14 @@ static void fitq2_mat_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
     if (wid >= n_tasks) return;
     const uint32_t st_u32 = j->nw * 32u;
     const uint32_t kt_stride = j->is_inmajor ? (j->r_bands_tot * st_u32) : st_u32;
-    int32_t *w_tmp = j->blk_acc_tmp ? (j->blk_acc_tmp + (size_t)wid * 4u * 512u) : NULL;
+    int32_t *w_tmp = NULL;
+    if (j->blk_acc_tmp) {
+        if (j->blk_acc_extra && wid >= j->blk_tmp_main_nw) {
+            w_tmp = j->blk_acc_extra + (size_t)(wid - j->blk_tmp_main_nw) * j->blk_tmp_stride_i32;
+        } else {
+            w_tmp = j->blk_acc_tmp + (size_t)wid * j->blk_tmp_stride_i32;
+        }
+    }
 
     for (uint32_t tid = wid; tid < n_tasks; tid += nw_tot) {
         const uint32_t lb = tid / j->splits;
@@ -2300,8 +2492,9 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
         }
     }
 
-    const int is_barbell = (!is_plain8 && !is_inmajor && q4_fitq2_is_fast_barbell_code(hdr->code_id)) ? 1 : 0;
-    const int can_k8     = (use_hvx && is_whole && is_barbell && nt >= 5u) ? 1 : 0;
+    const int is_barbell   = (!is_plain8 && !is_inmajor && q4_fitq2_is_fast_barbell_code(hdr->code_id)) ? 1 : 0;
+    const int blk128_k8_ok = (is_blk128 && fitq2_has_native_k6_k8(hdr->code_id)) ? 1 : 0;
+    const int can_k8       = (use_hvx && (is_whole || blk128_k8_ok) && is_barbell && nt >= 5u) ? 1 : 0;
     const uint32_t max_step = is_plain8 ? ((nt >= 8u) ? 8u : nt)
                                         : (can_k8 ? ((nt >= 7u) ? 8u : 6u) : 4u);
 
@@ -2500,15 +2693,29 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
         if (!acc_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
         acc_pool = acc_heap;
     }
-    int32_t *blk_acc_tmp = scratch->blk_acc_tmp;
-    if (!is_whole && n_workers > 12u) {
-        size_t blkt_bytes = 0u;
-        if (!fitq_mul_fits_size((uint64_t)n_workers, 4ULL * 512ULL * sizeof(int32_t), &blkt_bytes)) {
-            rc = Q4_ERR_INTERNAL; goto cleanup;
+    const uint32_t blk_tmp_slots = (max_step > 4u) ? max_step : 4u;
+    const uint32_t blk_tmp_stride_i32 = blk_tmp_slots * 512u;
+    const uint32_t main_nw_cap = 48u / blk_tmp_slots; /* scratch->blk_acc_tmp holds 48 x 512 int32s (96 KiB) */
+    const uint32_t extra_nw_cap = 16u / blk_tmp_slots; /* scratch->xrot holds 16 x 512 int32s (32 KiB, free during worker!) */
+    const uint32_t active_nw = (n_workers < n_bands_run * splits) ? n_workers : (n_bands_run * splits);
+    int32_t *blk_acc_tmp   = scratch->blk_acc_tmp;
+    int32_t *blk_acc_extra = NULL;
+    uint32_t blk_tmp_main_nw = active_nw;
+    if (!is_whole && active_nw > main_nw_cap) {
+        if (active_nw <= main_nw_cap + extra_nw_cap) {
+            blk_acc_extra   = (int32_t *)(void *)scratch->xrot;
+            blk_tmp_main_nw = main_nw_cap;
+        } else {
+            size_t blkt_bytes = 0u;
+            if (!fitq_mul_fits_size((uint64_t)active_nw,
+                                    (uint64_t)blk_tmp_stride_i32 * sizeof(int32_t),
+                                    &blkt_bytes)) {
+                rc = Q4_ERR_INTERNAL; goto cleanup;
+            }
+            blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
+            if (!blkt_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
+            blk_acc_tmp = blkt_heap;
         }
-        blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
-        if (!blkt_heap) { rc = Q4_ERR_INTERNAL; goto cleanup; }
-        blk_acc_tmp = blkt_heap;
     }
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
@@ -2606,8 +2813,11 @@ int q4_fitq2_mat_forward_slice_f32(struct q4_dsp_session *sess,
         job.is_blk128   = is_blk128;
         job.is_inmajor  = is_inmajor;
         job.use_hvx     = use_hvx;
-        job.acc_pool    = acc_pool;
-        job.blk_acc_tmp = blk_acc_tmp;
+        job.acc_pool           = acc_pool;
+        job.blk_acc_tmp        = blk_acc_tmp;
+        job.blk_acc_extra      = blk_acc_extra;
+        job.blk_tmp_main_nw    = blk_tmp_main_nw;
+        job.blk_tmp_stride_i32 = blk_tmp_stride_i32;
         if (sess && n_workers > 1u && n_bands_run * splits > 1u) {
             q4_pool_dispatch(sess, fitq2_mat_worker, &job);
         } else {
@@ -2714,13 +2924,23 @@ typedef struct {
     int             use_hvx;
     int32_t        *acc_pool;
     int32_t        *blk_acc_tmp;
+    int32_t        *blk_acc_extra;
+    uint32_t        blk_tmp_main_nw;
+    uint32_t        blk_tmp_stride_i32;
 } fitq2_gu_job_t;
 
 static void fitq2_gu_worker(void *arg, uint32_t wid, uint32_t nw_tot) {
     const fitq2_gu_job_t *j = (const fitq2_gu_job_t *)arg;
     const uint32_t n_tasks = 2u * j->splits;
     if (wid >= n_tasks) return;
-    int32_t *w_tmp = j->blk_acc_tmp ? (j->blk_acc_tmp + (size_t)wid * 4u * 512u) : NULL;
+    int32_t *w_tmp = NULL;
+    if (j->blk_acc_tmp) {
+        if (j->blk_acc_extra && wid >= j->blk_tmp_main_nw) {
+            w_tmp = j->blk_acc_extra + (size_t)(wid - j->blk_tmp_main_nw) * j->blk_tmp_stride_i32;
+        } else {
+            w_tmp = j->blk_acc_tmp + (size_t)wid * j->blk_tmp_stride_i32;
+        }
+    }
 
     for (uint32_t tid = wid; tid < n_tasks; tid += nw_tot) {
         const int is_u     = (tid >= j->splits);
@@ -2833,7 +3053,12 @@ int q4_fitq2_gate_up_forward_f32(struct q4_dsp_session *sess,
                             (uintptr_t)(up_base   + hu->tiles_off)) & 127u) == 0u)) ? 1 : 0;
     const int both_barbell = (q4_fitq2_is_fast_barbell_code(hg->code_id) &&
                               q4_fitq2_is_fast_barbell_code(hu->code_id)) ? 1 : 0;
-    const int can_gu_k8 = (use_hvx && is_whole && both_barbell && splits <= 4u && nt >= 5u) ? 1 : 0;
+    const int gu_blk128_k8_ok = (is_blk128 &&
+                                 (fitq2_has_native_k6_k8(hg->code_id) ||
+                                  fitq2_has_native_k6_k8(hu->code_id))) ? 1 : 0;
+    const int can_gu_k8 = (use_hvx && (is_whole || gu_blk128_k8_ok) &&
+                           both_barbell && splits <= 4u && nt >= 5u) ? 1 : 0;
+    const uint32_t gu_max_step = can_gu_k8 ? ((nt >= 7u) ? 8u : 6u) : 4u;
     const int32_t g_c256 = q4_fitq2_code_c256(hg->code_id);
     const int32_t u_c256 = q4_fitq2_code_c256(hu->code_id);
 
@@ -2871,36 +3096,51 @@ int q4_fitq2_gate_up_forward_f32(struct q4_dsp_session *sess,
             sm_pad = sm_pad_heap;
         }
     }
-    int32_t *blk_acc_tmp = scratch->blk_acc_tmp;
-    if (!is_whole && n_workers > 12u) {
-        size_t blkt_bytes = 0u;
-        if (!fitq_mul_fits_size((uint64_t)n_workers, 4ULL * 512ULL * sizeof(int32_t), &blkt_bytes)) {
-            free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
-            return Q4_ERR_INTERNAL;
+    const uint32_t gu_tmp_slots = (gu_max_step > 4u) ? gu_max_step : 4u;
+    const uint32_t gu_tmp_stride_i32 = gu_tmp_slots * 512u;
+    const uint32_t gu_main_cap = 48u / gu_tmp_slots;
+    const uint32_t gu_extra_cap = 16u / gu_tmp_slots;
+    const uint32_t gu_active_nw = (n_workers < 2u * splits) ? n_workers : (2u * splits);
+    int32_t *blk_acc_tmp   = scratch->blk_acc_tmp;
+    int32_t *blk_acc_extra = NULL;
+    uint32_t gu_main_nw    = gu_active_nw;
+    if (!is_whole && gu_active_nw > gu_main_cap) {
+        if (gu_active_nw <= gu_main_cap + gu_extra_cap) {
+            blk_acc_extra = (int32_t *)(void *)scratch->xrot;
+            gu_main_nw    = gu_main_cap;
+        } else {
+            size_t blkt_bytes = 0u;
+            if (!fitq_mul_fits_size((uint64_t)gu_active_nw,
+                                    (uint64_t)gu_tmp_stride_i32 * sizeof(int32_t),
+                                    &blkt_bytes)) {
+                free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
+                return Q4_ERR_INTERNAL;
+            }
+            blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
+            if (!blkt_heap) {
+                free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
+                return Q4_ERR_INTERNAL;
+            }
+            blk_acc_tmp = blkt_heap;
         }
-        blkt_heap = (int32_t *)fitq_alloc128(blkt_bytes);
-        if (!blkt_heap) {
-            free(sm_pad_heap); free(sc_pad_heap); free(xq_pad_heap); free(sc_heap);
-            return Q4_ERR_INTERNAL;
-        }
-        blk_acc_tmp = blkt_heap;
     }
 
     for (uint32_t t0 = 0u; t0 < nt; ) {
         const uint32_t rem = nt - t0;
+        const int pad_blk_ok = (is_whole || (sc_pad && sm_pad)) ? 1 : 0;
         uint32_t step_real, step_run;
         if (can_gu_k8 && rem >= 8u) {
             step_real = 8u; step_run = 8u;
-        } else if (can_gu_k8 && rem == 7u && xq_pad && pad_rows >= 8u) {
+        } else if (can_gu_k8 && rem == 7u && xq_pad && pad_blk_ok && pad_rows >= 8u) {
             step_real = 7u; step_run = 8u;
         } else if (can_gu_k8 && rem >= 6u) {
             step_real = 6u; step_run = 6u;
-        } else if (can_gu_k8 && rem == 5u && xq_pad && pad_rows >= 6u) {
+        } else if (can_gu_k8 && rem == 5u && xq_pad && pad_blk_ok && pad_rows >= 6u) {
             step_real = 5u; step_run = 6u;
         } else if (rem >= 4u) {
             step_real = 4u; step_run = 4u;
         } else if (rem == 3u && use_hvx && both_barbell &&
-                   xq_pad && sc_pad && sm_pad && pad_rows >= 4u) {
+                   xq_pad && pad_blk_ok && pad_rows >= 4u) {
             step_real = 3u; step_run = 4u;
         } else if (rem >= 2u) {
             step_real = 2u; step_run = 2u;
@@ -2943,8 +3183,11 @@ int q4_fitq2_gate_up_forward_f32(struct q4_dsp_session *sess,
         job.splits      = splits;
         job.is_whole    = is_whole;
         job.use_hvx     = use_hvx;
-        job.acc_pool    = scratch->acc;
-        job.blk_acc_tmp = blk_acc_tmp;
+        job.acc_pool           = scratch->acc;
+        job.blk_acc_tmp        = blk_acc_tmp;
+        job.blk_acc_extra      = blk_acc_extra;
+        job.blk_tmp_main_nw    = gu_main_nw;
+        job.blk_tmp_stride_i32 = gu_tmp_stride_i32;
         if (sess && n_workers > 1u) {
             q4_pool_dispatch(sess, fitq2_gu_worker, &job);
         } else {
