@@ -35889,10 +35889,21 @@ static void test_v7_phase_d_fitq2_host_loader(void) {
             cfg.cpu_ref_mode = true;
             q4_engine_t *eng = q4_engine_open(&cfg);
             const q4_hw_info_t *hw = eng ? q4_engine_hw_info(eng) : NULL;
+            const uint32_t ws_dense_cnt = hw
+                ? (hw->fitq_dense_tensor_count + hw->fitq2_dense_tensor_count) : 0u;
+            const uint32_t caps_tp_all = Q4_DSP_CAP_TWO_PASS_DENSE |
+                                         Q4_DSP_CAP_TWO_PASS_GDN_FULL_STOK |
+                                         Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK |
+                                         Q4_DSP_CAP_TWO_PASS_QSA_FULL_STOK_MROPE3D;
             CHECK(eng != NULL && hw != NULL && hw->has_rm_file &&
                   hw->has_fitq2_dense && hw->fitq2_dense_tensor_count == 4u &&
-                  hw->has_fitq2_experts && !hw->has_fitq_dense,
-                  "V7-D q4_engine_open loads FTQ2 .q4rm (4 mixed dense + 3 mixed fq1p5/fq3/fq4 experts; has_fitq_dense stays false)");
+                  hw->has_fitq2_experts && !hw->has_fitq_dense &&
+                  hw->fitq_dense_tensor_count == 0u &&
+                  q4_two_pass_should_use_dense_batched(caps_tp_all, false, ws_dense_cnt) &&
+                  q4_two_pass_should_use_gdn_full_stok(caps_tp_all, false, ws_dense_cnt) &&
+                  q4_two_pass_should_use_qsa_full_stok(caps_tp_all, false, ws_dense_cnt, false) &&
+                  q4_two_pass_should_use_qsa_full_stok(caps_tp_all, false, ws_dense_cnt, true),
+                  "V7-D q4_engine_open loads FTQ2 .q4rm (fitq2_dense=4, fitq_dense=0) and arms Wave-13C + full-s_tok GDN/QSA");
             if (eng) q4_engine_close(eng);
 
             q4_fitq2_mat_hdr_t dh0;
