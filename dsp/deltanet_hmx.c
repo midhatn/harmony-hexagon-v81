@@ -33,21 +33,17 @@
 #define Q4_GDN_LAYER_MASK_ALL   ((1u << Q4_GDN_LAYERS) - 1u)
 #define Q4_GDN_DEFER_COMMIT_BIT (1u << 31)
 
-/* Guarded transparent FP16 S-state packing eligibility:
- *   - Always enabled when gdn_state_dtype==1u (-30 MiB DMA-BUF slab; in-place BF16 on overflow).
- *   - On Hexagon dtype==0u (60 MiB slab), enabled whenever Q4_STEP_FLAG_GDN_HMX_PP (1u<<30) is
- *     set on step_flags or session_flags (default-ON in live SM8850 fastrpc_bridge; cleanly
- *     disabled via --no-gdn-hmx-pp or strict pure-FP32 regression tests such as T6B). */
+/* Guarded FP16/BF16 S-state packing eligibility:
+ *   - Enabled strictly when gdn_state_dtype==1u (opt-in low-RAM -30 MiB DMA-BUF slab;
+ *     in-place BF16 promotion on overflow).
+ *   - Disabled for default gdn_state_dtype==0u (60 MiB FP32 slab) so default SM8850
+ *     inference stays 100% lossless FP32 with zero FP16<->FP32 conversion overhead and
+ *     zero greedy argmax drift (live SM8850 Gate 9D-Core: dtype==0u FP16 packing saved
+ *     0 MiB DMA-BUF while regressing gdn_ms +4.0%..+12.1%). */
 static inline int dn_allow_f16_s_pack(const q4_engine_ctx_t *ctx, uint32_t step_flags) {
-    if (!ctx || !ctx->state) return 0;
-    if (ctx->state->gdn_state_dtype == 1u) return 1;
-    if (ctx->state->gdn_state_dtype != 0u) return 0;
-#ifdef __hexagon__
-    return (((step_flags | q4_session_flags(ctx->sess)) & Q4_STEP_FLAG_GDN_HMX_PP) != 0u) ? 1 : 0;
-#else
     (void)step_flags;
-    return 0;
-#endif
+    if (!ctx || !ctx->state) return 0;
+    return (ctx->state->gdn_state_dtype == 1u) ? 1 : 0;
 }
 
 /* Clean linkage bridge: strong on Hexagon cDSP and full host-ref builds; weak on
@@ -7470,7 +7466,7 @@ static int dn_commit_eager_layers(q4_engine_ctx_t *ctx, uint32_t layer_mask,
         const int allow_f16     = dn_allow_f16_s_pack(ctx, 0u);
         const uint32_t out_mask = (ctx->state->gdn_state_dtype == 1u)
                                 ? layer_mask
-                                : ((allow_f16 ? layer_mask : in_mask) & ~ban_mask);
+                                : ((allow_f16 ? layer_mask : 0u) & ~ban_mask);
         if (ctx->state->gdn_state_dtype == 0u && (in_mask & ~out_mask) != 0u) {
             dn_materialize_s_f32_no_flush(ctx, in_mask & ~out_mask);
             in_mask = ctx->gdn_s_f16_packed & layer_mask;

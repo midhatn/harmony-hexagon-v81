@@ -127,7 +127,7 @@ static int g6_prepare_ace_ctx(const char *opt_real_q4ac_path,
     if (out_tmp_q4ac_path && path_cap > 0u) out_tmp_q4ac_path[0] = '\0';
 
     q4_ace_cfg_t preset;
-    q4_ace_cfg_real_qwen4_preset(&preset, false);
+    q4_ace_cfg_real_qwen4_preset(&preset, true);
 
     if (opt_real_q4ac_path && opt_real_q4ac_path[0]) {
         if (q4_ace_ctx_load_file_verified(out_ctx, opt_real_q4ac_path, NULL, &preset) == Q4_ACE_OK) {
@@ -603,14 +603,33 @@ static void test_suite3_bridge_and_live_dsp_moe(const char *q4ac_path,
           mt.cecar_hits == 0ULL && mt.ace_experts_skipped == 0ULL,
           "default engine starts strictly OFF with 0 counters");
 
-    /* Attach Q4AC file -> auto-enables PD-LRU + ACE Eq. 4 cleanly */
+    /* Attach Q4AC file -> auto-enables PD-LRU + ACE Eq. 4 with arabic_hard_disable=true by default! */
     if (q4ac_path && q4ac_path[0]) {
+        (void)unsetenv("Q4_ACE_ARABIC_HARD_DISABLE");
         CHECK(q4_engine_attach_ace_gsp(eng, q4ac_path, NULL, NULL) == 0,
               "q4_engine_attach_ace_gsp loads verified Q4AC");
         q4_engine_get_moe_policy_telemetry(eng, &mt);
+        q4_ace_ctx_t *actx = q4_engine_ace_ctx(eng);
         CHECK(mt.ace_gsp_loaded && mt.cecar_active && mt.ace_skip_enabled &&
-              mt.cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU,
-              "attach Q4AC auto-enables PD-LRU + ACE Eq. 4 on non-resident engine");
+              mt.cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU &&
+              actx != NULL && actx->cfg.arabic_hard_disable,
+              "attach Q4AC auto-enables PD-LRU + ACE Eq. 4 with arabic_hard_disable=true default");
+
+        /* Explicit ablation override: Q4_ACE_ARABIC_HARD_DISABLE=0 opts into soft mode */
+        (void)setenv("Q4_ACE_ARABIC_HARD_DISABLE", "0", 1);
+        CHECK(q4_engine_attach_ace_gsp(eng, q4ac_path, NULL, NULL) == 0,
+              "re-attach Q4AC under Q4_ACE_ARABIC_HARD_DISABLE=0");
+        actx = q4_engine_ace_ctx(eng);
+        CHECK(actx != NULL && !actx->cfg.arabic_hard_disable,
+              "Q4_ACE_ARABIC_HARD_DISABLE=0 cleanly overrides arabic_hard_disable=false for ablation");
+
+        /* Restore safe default (unset -> arabic_hard_disable=true) */
+        (void)unsetenv("Q4_ACE_ARABIC_HARD_DISABLE");
+        CHECK(q4_engine_attach_ace_gsp(eng, q4ac_path, NULL, NULL) == 0,
+              "re-attach Q4AC with default arabic_hard_disable=true");
+        actx = q4_engine_ace_ctx(eng);
+        CHECK(actx != NULL && actx->cfg.arabic_hard_disable,
+              "unset Q4_ACE_ARABIC_HARD_DISABLE restores arabic_hard_disable=true");
     }
 
     char jbuf[1536], lbuf[384];
@@ -632,6 +651,7 @@ static void test_suite3_bridge_and_live_dsp_moe(const char *q4ac_path,
     hdr.magic             = Q4_MAGIC_RM;
     hdr.n_layers          = 1u;
     hdr.hidden_size       = 2048u;
+    hdr.vocab_size        = 264u;
     hdr.n_experts         = 256u;
     hdr.n_experts_used    = 8u;
     hdr.expert_inter_size = inter;
@@ -907,6 +927,39 @@ static void test_suite3_bridge_and_live_dsp_moe(const char *q4ac_path,
           memcmp(y_ns, y_ace_b, 2048u * sizeof(float)) == 0,
           "Q4_ACE_TOK_FLAG_NO_SKIP strictly preserves 0-ULP baseline");
     free(y_ns);
+
+    /* Sacred Arabic/Quran hard-disable default: Q4_MOE_POLICY_FLAG_ACE_AR_HARD is ON by default,
+     * so Q4_ACE_TOK_FLAG_ARABIC_PROTECT MUST block ALL skips with 0-ULP exact preservation! */
+    CHECK((mpst.flags & Q4_MOE_POLICY_FLAG_ACE_AR_HARD) != 0u,
+          "default DSP policy sets Q4_MOE_POLICY_FLAG_ACE_AR_HARD");
+    q4_engine_set_ace_token_flags(eng, Q4_ACE_TOK_FLAG_ARABIC_PROTECT);
+    const uint64_t skips_before_ar = mpst.ace_experts_skipped;
+    const uint64_t ov_before_ar    = mpst.ace_guard_overrides;
+    float *y_ar = (float *)calloc(2048u, sizeof(float));
+    CHECK(q4_moe_layer_forward(&hctx, 0u, x_ace, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_ar, NULL) == Q4_OK,
+          "ARABIC_PROTECT ACE forward ok");
+    q4_engine_get_moe_policy_stats(&hctx, &mpst);
+    CHECK(mpst.ace_experts_skipped == skips_before_ar &&
+          mpst.ace_guard_overrides > ov_before_ar &&
+          memcmp(y_ar, y_ace_b, 2048u * sizeof(float)) == 0,
+          "default arabic_hard_disable=true + ARABIC_PROTECT skips 0 experts (0-ULP exact Sacred Arabic!)");
+    free(y_ar);
+
+    /* Explicit ablation override: Q4_ACE_ARABIC_HARD_DISABLE=0 clears Q4_MOE_POLICY_FLAG_ACE_AR_HARD */
+    if (q4ac_path && q4ac_path[0]) {
+        (void)setenv("Q4_ACE_ARABIC_HARD_DISABLE", "0", 1);
+        CHECK(q4_engine_attach_ace_gsp(eng, q4ac_path, NULL, NULL) == 0,
+              "attach Q4AC with Q4_ACE_ARABIC_HARD_DISABLE=0 syncs to DSP");
+        q4_engine_get_moe_policy_stats(&hctx, &mpst);
+        CHECK((mpst.flags & Q4_MOE_POLICY_FLAG_ACE_AR_HARD) == 0u,
+              "Q4_ACE_ARABIC_HARD_DISABLE=0 clears Q4_MOE_POLICY_FLAG_ACE_AR_HARD for ablation");
+        (void)unsetenv("Q4_ACE_ARABIC_HARD_DISABLE");
+        CHECK(q4_engine_attach_ace_gsp(eng, q4ac_path, NULL, NULL) == 0,
+              "restore default Q4_MOE_POLICY_FLAG_ACE_AR_HARD on DSP");
+        q4_engine_get_moe_policy_stats(&hctx, &mpst);
+        CHECK((mpst.flags & Q4_MOE_POLICY_FLAG_ACE_AR_HARD) != 0u,
+              "default Q4_MOE_POLICY_FLAG_ACE_AR_HARD restored cleanly");
+    }
     q4_engine_set_ace_token_flags(eng, 0u);
 
     /* Bridge telemetry folds live host-ref DSP counters cleanly */
@@ -964,6 +1017,140 @@ static void test_suite3_bridge_and_live_dsp_moe(const char *q4ac_path,
     }
 
     q4_engine_href_detach_external_ctx(eng);
+
+    /* (3g) End-to-end live Arabic/Quran UTF-8 auto-detection in fastrpc_bridge + reset_kv clear */
+    {
+        char tok_path[256];
+        snprintf(tok_path, sizeof(tok_path), "/tmp/q4_gap6_artok_%d.q4t", (int)getpid());
+        const uint32_t V = 264u;
+        uint32_t voff[265];
+        uint8_t  vstr[1024];
+        uint8_t  vtyp[264];
+        uint32_t spos = 0u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            voff[i] = spos; vstr[spos++] = (uint8_t)i; vtyp[i] = Q4_TOK_TYPE_NORMAL;
+        }
+        /* Token 256="he", 257="ll", 258="بِسْمِ" (Sacred Quranic Arabic w/ Tashkeel!) */
+        const char *extra[3] = { "he", "ll", "\xD8\xA8\xD9\x90\xD8\xB3\xD9\x92\xD9\x85\xD9\x90" };
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            size_t l = strlen(extra[i]);
+            voff[256u + i] = spos; memcpy(vstr + spos, extra[i], l); spos += (uint32_t)l;
+            vtyp[256u + i] = Q4_TOK_TYPE_NORMAL;
+        }
+        const char *sps[5] = { "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>" };
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            size_t l = strlen(sps[i]);
+            voff[259u + i] = spos; memcpy(vstr + spos, sps[i], l); spos += (uint32_t)l;
+            vtyp[259u + i] = Q4_TOK_TYPE_CONTROL;
+        }
+        voff[V] = spos;
+        uint32_t merges[2][3] = { { 'h', 'e', 256u }, { 'l', 'l', 257u } };
+        q4_tok_header_t th;
+        memset(&th, 0, sizeof(th));
+        th.magic               = Q4_MAGIC_TOK;
+        th.version             = Q4_FORMAT_VERSION;
+        th.header_bytes        = sizeof(q4_tok_header_t);
+        th.flags               = 1u;
+        th.pre_tokenizer_id    = 1u;
+        th.vocab_size          = V;
+        th.n_merges            = 2u;
+        th.vocab_offsets_off   = 4096u;
+        th.vocab_strings_off   = th.vocab_offsets_off + sizeof(voff);
+        th.vocab_strings_bytes = spos;
+        th.token_types_off     = th.vocab_strings_off + spos;
+        th.merges_off          = th.token_types_off + sizeof(vtyp);
+        th.total_file_bytes    = th.merges_off + sizeof(merges);
+        th.tok_bos             = 0xFFFFFFFFu;
+        th.tok_eot             = 259u;
+        th.tok_pad             = 259u;
+        th.tok_im_start        = 260u;
+        th.tok_im_end          = 261u;
+        th.tok_eos             = 261u;
+        th.tok_think_start     = 262u;
+        th.tok_think_end       = 263u;
+        FILE *tf = fopen(tok_path, "wb");
+        CHECK(tf != NULL, "create Arabic test tokenizer.q4t");
+        if (tf) {
+            (void)fwrite(&th, sizeof(th), 1u, tf);
+            (void)fwrite(voff, sizeof(voff), 1u, tf);
+            (void)fwrite(vstr, 1u, spos, tf);
+            (void)fwrite(vtyp, sizeof(vtyp), 1u, tf);
+            (void)fwrite(merges, sizeof(merges), 1u, tf);
+            fclose(tf);
+
+            q4_engine_config_t acfg;
+            q4_engine_config_default(&acfg);
+            acfg.cpu_ref_mode   = true;
+            acfg.verbose        = false;
+            acfg.tokenizer_path = tok_path;
+            q4_engine_t *eng_ar = q4_engine_open(&acfg);
+            CHECK(eng_ar != NULL, "open cpu-ref engine with Arabic test tokenizer");
+            if (eng_ar) {
+                if (q4ac_path && q4ac_path[0]) {
+                    CHECK(q4_engine_attach_ace_gsp(eng_ar, q4ac_path, NULL, NULL) == 0,
+                          "attach Q4AC to Arabic auto-detect engine");
+                } else {
+                    CHECK(q4_engine_set_ace_skip(eng_ar, true) == 0, "enable ACE on Arabic auto-detect engine");
+                }
+                float *dummy_logits = (float *)calloc(V, sizeof(float));
+                const int32_t en_toks[2] = { 256, 257 };        /* "he" + "ll" */
+                const int32_t ar_tok[1]  = { 258 };             /* "بِسْمِ" */
+                const int32_t ar_fb[2]   = { 0xD8, 0xA8 };      /* split UTF-8 'ب' */
+
+                /* 1) English prompt -> does NOT latch ARABIC_PROTECT */
+                (void)q4_engine_forward(eng_ar, en_toks, 2u, 0u, en_toks, 2u, false, false, dummy_logits);
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync English policy to hctx");
+                CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) == 0u &&
+                      hctx.moe_policy.ace_ar_hard == 1u,
+                      "English prompt leaves ARABIC_PROTECT clear while ace_ar_hard=1");
+                q4_engine_href_detach_external_ctx(eng_ar);
+
+                /* 2) Sacred Arabic/Quran prompt -> auto-latches ARABIC_PROTECT -> 0 skips! */
+                (void)q4_engine_forward(eng_ar, ar_tok, 1u, 2u, ar_tok, 1u, false, false, dummy_logits);
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync Arabic policy to hctx");
+                CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u,
+                      "Sacred Arabic/Quran token auto-latches Q4_ACE_TOK_FLAG_ARABIC_PROTECT");
+                q4_engine_get_moe_policy_stats(&hctx, &mpst);
+                const uint64_t sk_ar_auto = mpst.ace_experts_skipped;
+                float *y_ar_auto = (float *)calloc(2048u, sizeof(float));
+                CHECK(q4_moe_layer_forward(&hctx, 0u, x_ace, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_ar_auto, NULL) == Q4_OK,
+                      "auto-detected Arabic forward ok");
+                q4_engine_get_moe_policy_stats(&hctx, &mpst);
+                CHECK(mpst.ace_experts_skipped == sk_ar_auto &&
+                      memcmp(y_ar_auto, y_ace_b, 2048u * sizeof(float)) == 0,
+                      "auto-detected Sacred Arabic/Quran skips 0 experts (0-ULP exact!)");
+                free(y_ar_auto);
+                q4_engine_href_detach_external_ctx(eng_ar);
+
+                /* 3) reset_kv clears auto-latched ARABIC_PROTECT for next Code/English turn */
+                CHECK(q4_engine_reset_kv(eng_ar) == 0, "reset_kv clears auto-latched Arabic flag");
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync post-reset policy to hctx");
+                CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) == 0u,
+                      "q4_engine_reset_kv clears auto-latched Q4_ACE_TOK_FLAG_ARABIC_PROTECT");
+                q4_engine_href_detach_external_ctx(eng_ar);
+
+                /* 4) Split 2-byte UTF-8 Arabic byte-fallback [0xD8, 0xA8] also auto-latches */
+                (void)q4_engine_forward(eng_ar, ar_fb, 2u, 0u, ar_fb, 2u, false, false, dummy_logits);
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync byte-fallback Arabic policy to hctx");
+                CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u,
+                      "split UTF-8 byte-fallback Arabic auto-latches Q4_ACE_TOK_FLAG_ARABIC_PROTECT");
+                q4_engine_href_detach_external_ctx(eng_ar);
+
+                free(dummy_logits);
+                q4_engine_close(eng_ar);
+            }
+            (void)unlink(tok_path);
+        }
+    }
+
     q4_engine_destroy(&hctx);
     free(x_cecar); free(x_ace); free(x_hent);
     free(y_base); free(y_off); free(y_pin); free(y_cecar);

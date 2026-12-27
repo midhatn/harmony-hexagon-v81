@@ -2370,6 +2370,7 @@ int q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
     ctx->d05_cached_chdr    = NULL;
     ctx->d05_cached_mb      = NULL;
     ctx->agent_rt.active_slot_id = Q4_AGENT_SLOT_NONE;
+    ctx->moe_policy.ace_ar_hard  = 1u; /* Default ON: hard-protect Sacred Arabic/Quran turns */
     ctx->ready = 1;
     if (q4_state_get_loop_bind_vaddr(state) != 0ULL) {
         int lrc = q4_loop_bind_sidecar(ctx);

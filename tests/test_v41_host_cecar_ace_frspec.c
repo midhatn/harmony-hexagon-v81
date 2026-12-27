@@ -1154,13 +1154,14 @@ static void test_deliverable4_ace_eq4_and_real_q4ac(const char *real_q4ac_path) 
         const char *exp_sha = getenv("Q4_TEST_REAL_Q4AC_SHA256");
         q4_ace_ctx_t real_ctx;
         q4_ace_cfg_t real_cfg;
-        q4_ace_cfg_real_qwen4_preset(&real_cfg, false);
+        q4_ace_cfg_real_qwen4_preset(&real_cfg, true);
         int rc = q4_ace_ctx_load_file_verified(&real_ctx, real_q4ac_path, exp_sha, &real_cfg);
         CHECK(rc == Q4_ACE_OK && real_ctx.initialized && real_ctx.has_file_sha256 &&
               real_ctx.n_layers == 40u && real_ctx.n_experts == 256u &&
               real_ctx.gsp_encoding == Q4_ACE_ENC_FP16 &&
+              real_ctx.cfg.arabic_hard_disable &&
               real_ctx.cfg.protected_top_r >= 4u && real_ctx.has_layer_thresh,
-              "real Q4AC 20,736 B GSP binary verified (magic+CRC32+SHA256+40x256+prot_r>=4)");
+              "real Q4AC 20,736 B GSP binary verified (magic+CRC32+SHA256+40x256+ar_hard+prot_r>=4)");
 
         /* Reject corrupted expected SHA fail-closed on the real file */
         q4_ace_ctx_t bad_ctx;
@@ -1207,6 +1208,12 @@ static void test_deliverable4_ace_eq4_and_real_q4ac(const char *real_q4ac_path) 
               real_dec.n_skipped >= 1u &&
               fabsf(real_dec.l2_norm_ratio - 1.0f) < 1e-4f,
               "real Q4AC GSP table skips cold low-GSP tail experts w/ Eq. 4 l2_norm_ratio==1.0");
+        q4_ace_decision_t real_dec_ar;
+        CHECK(q4_ace_select_cold_misses(&real_ctx, 0u, real_eids, p8, real_cached, NULL, 8u, 1.0f,
+                                        Q4_ACE_TOK_FLAG_ARABIC_PROTECT, &real_dec_ar) == Q4_ACE_OK &&
+              real_dec_ar.n_skipped == 0u &&
+              real_dec_ar.guard_reason == Q4_ACE_GUARD_ARABIC_PROTECTED,
+              "real Q4AC GSP table hard-disables skipping on ARABIC_PROTECT by default");
     }
 }
 
