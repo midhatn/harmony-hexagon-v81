@@ -30,6 +30,39 @@
 #ifndef Q4_TFLAG_GATE_UP_INTERLEAVED_64
 #define Q4_TFLAG_GATE_UP_INTERLEAVED_64     (1u << 12)
 #endif
+/* Opt-in cmd->arg[7] bit 3: shrink DFlash2 block size B = ndraft + 1 when 1 <= ndraft < 7
+ * (default OFF preserves 0-ULP bit-exact B=8 bidirectional block attention). */
+#ifndef Q4_DF2_ARG7_SHRINK_B
+#define Q4_DF2_ARG7_SHRINK_B                (1ULL << 3)
+#endif
+
+static inline uint32_t df_block_size_for_ndraft(uint32_t ndraft, int shrink_b) {
+    if (shrink_b && ndraft >= 1u && ndraft < Q4_DF_MAX_DRAFT) {
+        return ndraft + 1u;
+    }
+    return (ndraft <= Q4_DF_MAX_DRAFT) ? Q4_DF_BLOCK_SIZE : (ndraft + 1u);
+}
+
+/* Zero-copy view for 128B-aligned ROW_MAJOR FP32 DFlash2 weight vectors (norms / conv bases);
+ * falls back to q4_tensor_load_f32(tv, dst, n_elems) for BF16/F16/quantized/unaligned/short tensors. */
+static inline const float *df_load_or_view_f32(const q4_tensor_view_t *tv,
+                                               float *dst, uint32_t n_elems) {
+    if (tv && tv->data && tv->desc &&
+        tv->qtype == Q4_QT_F32 &&
+        tv->layout_mode == Q4_LAYOUT_ROW_MAJOR &&
+        ((uintptr_t)tv->data & 127u) == 0u) {
+        const q4_tensor_desc_t *d = tv->desc;
+        uint64_t total = (d->dims[0] > 0u) ? (uint64_t)d->dims[0] : 1ULL;
+        for (uint32_t i = 1u; i < d->n_dims && i < 4u; i++) {
+            if (d->dims[i] > 0u) total *= (uint64_t)d->dims[i];
+        }
+        if (total >= (uint64_t)n_elems) {
+            return (const float *)tv->data;
+        }
+    }
+    q4_tensor_load_f32(tv, dst, n_elems);
+    return dst;
+}
 
 static inline int df_is_gate_up_interleaved_64(const q4_engine_ctx_t *ctx,
                                                const q4_tensor_view_t *w_gate,
@@ -655,6 +688,50 @@ static void df_conv2_rmsnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+static float *df_ensure_arena(q4_engine_ctx_t *ctx, size_t need_floats);
+static inline size_t df_arena_floats_for_b(const q4_engine_ctx_t *ctx, uint32_t blk_sz);
+
+typedef struct {
+    q4_state_desc_t *state;
+    float           *kc;
+    const float     *vc;
+    const float     *knw;
+    const float     *ic_all;
+    const float     *is_all;
+    const uint32_t  *positions;
+    uint32_t         n_toks;
+    uint32_t         layer;
+    float            eps;
+    int              p1;
+    int              use_r;
+} df_ingest_kv_job_t;
+
+static void df_ingest_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
+    df_ingest_kv_job_t *j = (df_ingest_kv_job_t *)arg;
+    for (uint32_t r = wid; r < j->n_toks; r += nw) {
+        const uint32_t pos  = j->positions[r];
+        const uint32_t slot = pos % Q4_DF_RING_SIZE;
+        float *krow = j->kc + (size_t)r * 256u;
+        for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+            float *kr = krow + kh * 128u;
+            q4_rms_norm_f32(kr, kr, j->knw, 128u, j->eps, j->p1, j->use_r);
+        }
+        q4_rope_neox_apply_f32(krow, Q4_DF_HEADS_KV, 128u, Q4_DF_ROTARY_DIM,
+                               j->ic_all + (size_t)r * 64u,
+                               j->is_all + (size_t)r * 64u, j->use_r);
+        for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
+            const float *kr = krow + kh * 128u;
+            const float *vr = j->vc + (size_t)r * 256u + kh * 128u;
+            uint16_t *kd = df_ring_ptr(j->state, j->layer, 0u, slot, kh);
+            uint16_t *vd = df_ring_ptr(j->state, j->layer, 1u, slot, kh);
+            for (uint32_t d = 0u; d < 128u; d++) {
+                kd[d] = q4_f32_to_f16_bits(kr[d]);
+                vd[d] = q4_f32_to_f16_bits(vr[d]);
+            }
+        }
+    }
+}
+
 int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                const uint32_t *positions, uint32_t n_toks,
                                uint32_t step_flags) {
@@ -672,6 +749,7 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
 
     const size_t n_hctx = (size_t)n_toks * 2048u;
     const size_t n_kv   = (size_t)n_toks * 256u;
+    const size_t n_sc   = (size_t)n_toks * 64u;
     const q4_tensor_view_t *w_tap_norms = df_glob(ctx, Q4_TID_DF_V8_TAP_NORMS);
     const q4_tensor_view_t *w_tap_gw    = df_glob(ctx, Q4_TID_DF_V8_TAP_GATE_W);
     const q4_tensor_view_t *w_tap_gb    = df_glob(ctx, Q4_TID_DF_V8_TAP_GATE_B);
@@ -694,12 +772,36 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         }
     }
 
-    float *ing_arena = (float *)sp_alloc128((n_hctx + 2u * n_kv + 2048u) * sizeof(float));
-    if (!ing_arena) return Q4_ERR_INTERNAL;
-    float *h_ctx = ing_arena;
-    float *kc    = h_ctx + n_hctx;
-    float *vc    = kc    + n_kv;
-    float *hnw   = vc    + n_kv;
+    /* Reuse ctx->buf_df_arena for decode-sized batches (n_toks <= 16) when taps_flat does not
+     * alias buf_df_arena, eliminating per-cycle heap alloc/free (+0 B extra RAM). */
+    const size_t ing_fl = n_hctx + 2u * n_kv + 2048u + 2u * n_sc;
+    int ing_owned = 0;
+    float *ing_arena = NULL;
+    if (n_toks <= Q4_DF_MAX_BLOCK_SIZE) {
+        int taps_aliases = 0;
+        if (ctx->buf_df_arena && ctx->buf_df_arena_floats > 0u) {
+            const uintptr_t a_lo = (uintptr_t)ctx->buf_df_arena;
+            const uintptr_t a_hi = a_lo + ctx->buf_df_arena_floats * sizeof(float);
+            const uintptr_t t_lo = (uintptr_t)taps_flat;
+            const uintptr_t t_hi = t_lo + (size_t)n_toks * 10240u * sizeof(float);
+            if (t_lo < a_hi && t_hi > a_lo) taps_aliases = 1;
+        }
+        if (!taps_aliases) {
+            const size_t min_df = df_arena_floats_for_b(ctx, Q4_DF_BLOCK_SIZE);
+            ing_arena = df_ensure_arena(ctx, (ing_fl > min_df) ? ing_fl : min_df);
+        }
+    }
+    if (!ing_arena) {
+        ing_arena = (float *)sp_alloc128(ing_fl * sizeof(float));
+        if (!ing_arena) return Q4_ERR_INTERNAL;
+        ing_owned = 1;
+    }
+    float *h_ctx  = ing_arena;
+    float *kc     = h_ctx  + n_hctx;
+    float *vc     = kc     + n_kv;
+    float *hnw    = vc     + n_kv;
+    float *ic_all = hnw    + 2048u;
+    float *is_all = ic_all + n_sc;
 
     /* h_ctx = rms_norm(fc @ taps, hidden_norm, 2048, eps)
      * V8 Eagle3FiveTapFusion: per-tap RMSNorm -> 2*sigmoid(tap_gate) -> (fc @ x) * silu(gate_proj @ x) -> hidden_norm. */
@@ -708,7 +810,7 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         const size_t v8_fl = n_taps_fl + n_hctx + 10240u + 10240u + 32u;
         float *v8_buf = (float *)sp_alloc128(v8_fl * sizeof(float));
         if (!v8_buf) {
-            free(ing_arena);
+            if (ing_owned) free(ing_arena);
             return Q4_ERR_INTERNAL;
         }
         float *taps_gated = v8_buf;
@@ -742,7 +844,7 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                                   w_tap_gw->plane_off, ti, 10240u, tg_row);
                     if (rc_r != Q4_OK) {
                         free(v8_buf);
-                        free(ing_arena);
+                        if (ing_owned) free(ing_arena);
                         return rc_r;
                     }
                 }
@@ -789,14 +891,38 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         q4_linear_f32(ctx, df_glob(ctx, Q4_TID_DF_FC), taps_flat, n_toks, 0u, 2048u,
                       step_flags, h_ctx, 2048u);
     }
-    q4_tensor_load_f32(df_glob(ctx, Q4_TID_DF_HIDDEN_NORM), hnw, 2048u);
-    if (!use_r && n_toks > 1u && q4_session_n_workers(ctx->sess) > 1u) {
-        df_rmsnorm_job_t nj = { h_ctx, h_ctx, hnw, n_toks, 2048u, eps, p1, 0 };
+    const uint32_t nw = q4_session_n_workers(ctx->sess);
+    const float *hnw_p = df_load_or_view_f32(df_glob(ctx, Q4_TID_DF_HIDDEN_NORM), hnw, 2048u);
+    if (!use_r && n_toks > 1u && nw > 1u) {
+        df_rmsnorm_job_t nj = { h_ctx, h_ctx, hnw_p, n_toks, 2048u, eps, p1, 0 };
         q4_pool_dispatch(ctx->sess, df_rmsnorm_worker, &nj);
     } else {
         for (uint32_t r = 0u; r < n_toks; r++) {
             q4_rms_norm_f32(h_ctx + (size_t)r * 2048u, h_ctx + (size_t)r * 2048u,
-                            hnw, 2048u, eps, p1, use_r);
+                            hnw_p, 2048u, eps, p1, use_r);
+        }
+    }
+
+    /* Hoist RoPE sin/cos outside the 5-layer loop (5x fewer trig calls, 0-ULP bit-exact). */
+    for (uint32_t r = 0u; r < n_toks; r++) {
+        const int32_t pos = (int32_t)positions[r];
+        q4_rope_neox_sincos_f32(Q4_DF_ROTARY_DIM, ctx->df_inv_freq,
+                                pos, pos, pos, 0,
+                                ic_all + (size_t)r * 64u,
+                                is_all + (size_t)r * 64u, use_r);
+    }
+
+    /* Only parallelize K-norm/RoPE/ring store when all destination ring slots are strictly distinct. */
+    int slots_distinct = (!use_r && n_toks > 1u && nw > 1u && n_toks <= Q4_MAX_BATCH_K) ? 1 : 0;
+    if (slots_distinct) {
+        for (uint32_t a = 0u; a < n_toks && slots_distinct; a++) {
+            const uint32_t sa = positions[a] % Q4_DF_RING_SIZE;
+            for (uint32_t b = a + 1u; b < n_toks; b++) {
+                if (sa == (positions[b] % Q4_DF_RING_SIZE)) {
+                    slots_distinct = 0;
+                    break;
+                }
+            }
         }
     }
 
@@ -806,41 +932,27 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                 df_lay(ctx, l, Q4_TID_DF_K_PROJ), 256u, kc, 256u,
                                 df_lay(ctx, l, Q4_TID_DF_V_PROJ), 256u, vc, 256u,
                                 h_ctx, n_toks, step_flags);
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
-
-        float df_ic[64] __attribute__((aligned(128)));
-        float df_is[64] __attribute__((aligned(128)));
-        for (uint32_t r = 0u; r < n_toks; r++) {
-            uint32_t pos  = positions[r];
-            uint32_t slot = pos % Q4_DF_RING_SIZE;
-            float *krow = kc + (size_t)r * 256u;
-            q4_rope_neox_sincos_f32(Q4_DF_ROTARY_DIM, ctx->df_inv_freq,
-                                    (int32_t)pos, (int32_t)pos, (int32_t)pos, 0,
-                                    df_ic, df_is, use_r);
-            for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                float *kr = krow + kh * 128u;
-                q4_rms_norm_f32(kr, kr, knw, 128u, eps, p1, use_r);
-            }
-            q4_rope_neox_apply_f32(krow, Q4_DF_HEADS_KV, 128u, Q4_DF_ROTARY_DIM,
-                                   df_ic, df_is, use_r);
-            for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
-                const float *kr = krow + kh * 128u;
-                const float *vr = vc + (size_t)r * 256u + kh * 128u;
-                uint16_t *kd = df_ring_ptr(ctx->state, l, 0u, slot, kh);
-                uint16_t *vd = df_ring_ptr(ctx->state, l, 1u, slot, kh);
-                for (uint32_t d = 0u; d < 128u; d++) {
-                    kd[d] = q4_f32_to_f16_bits(kr[d]);
-                    vd[d] = q4_f32_to_f16_bits(vr[d]);
-                }
-            }
-            if (l == 0u) {
+        const float *knw_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
+        df_ingest_kv_job_t kj = {
+            ctx->state, kc, vc, knw_p, ic_all, is_all, positions,
+            n_toks, l, eps, p1, use_r
+        };
+        if (slots_distinct) {
+            q4_pool_dispatch(ctx->sess, df_ingest_kv_worker, &kj);
+        } else {
+            df_ingest_kv_worker(&kj, 0u, 1u);
+        }
+        if (l == 0u) {
+            for (uint32_t r = 0u; r < n_toks; r++) {
+                const uint32_t pos  = positions[r];
+                const uint32_t slot = pos % Q4_DF_RING_SIZE;
                 ctx->df_ring_tags[slot] = ep_hi | (uint64_t)pos;
                 if (pos + 1u > ctx->state->df_ctx_len) ctx->state->df_ctx_len = pos + 1u;
             }
         }
     }
 
-    free(ing_arena);
+    if (ing_owned) free(ing_arena);
     return Q4_OK;
 }
 
@@ -2176,19 +2288,19 @@ int q4_spec_dflash2_dspark_conf(q4_engine_ctx_t *ctx, const float *fn_draft,
     return Q4_OK;
 }
 
-int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
-                                  uint32_t anchor_pos, uint32_t anchor_tok,
-                                  uint32_t ndraft, uint32_t step_flags,
-                                  float *fn_out, uint32_t *draft_toks_out,
-                                  float *draft_probs_out, q4_df2_top2_out_t *top2_out,
-                                  q4_df2_astra_tree_t *astra_out,
-                                  float *unary_logits_out) {
+static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
+                             uint32_t anchor_pos, uint32_t anchor_tok,
+                             uint32_t ndraft, uint32_t step_flags,
+                             float *fn_out, uint32_t *draft_toks_out,
+                             float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                             q4_df2_astra_tree_t *astra_out,
+                             float *unary_logits_out, int shrink_b) {
     if (!ctx || !ctx->ready || !ctx->df_hdr || !ctx->state->df_kv_ring_vaddr || !blk_embd) {
         return Q4_ERR_NOT_INIT;
     }
     if (ndraft == 0u) ndraft = Q4_DF_MAX_DRAFT;
     if (ndraft > Q4_DF_MAX_DRAFT_B16) ndraft = Q4_DF_MAX_DRAFT_B16;
-    const uint32_t B = (ndraft <= Q4_DF_MAX_DRAFT) ? Q4_DF_BLOCK_SIZE : (ndraft + 1u);
+    const uint32_t B = df_block_size_for_ndraft(ndraft, shrink_b);
 
     const float eps   = (ctx->df_hdr->rms_norm_eps > 0.0f) ? ctx->df_hdr->rms_norm_eps : 1e-6f;
     const float scale = (ctx->df_hdr->attn_scale > 0.0f) ? ctx->df_hdr->attn_scale : 0.08838834764831845f;
@@ -2244,13 +2356,13 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
 
     /* Layer 0 input_layernorm (subsequent layers + final norm are fused into prior conv2_finish!) */
     if (n_layers > 0u) {
-        q4_tensor_load_f32(df_lay(ctx, 0u, Q4_TID_DF_INPUT_LN), lnw, 2048u);
+        const float *lnw0_p = df_load_or_view_f32(df_lay(ctx, 0u, Q4_TID_DF_INPUT_LN), lnw, 2048u);
         if (!use_r && nw > 1u) {
-            df_rmsnorm_job_t nj = { xn, H, lnw, B, 2048u, eps, p1, 0 };
+            df_rmsnorm_job_t nj = { xn, H, lnw0_p, B, 2048u, eps, p1, 0 };
             q4_pool_dispatch(ctx->sess, df_rmsnorm_worker, &nj);
         } else {
             for (uint32_t b = 0u; b < B; b++) {
-                q4_rms_norm_f32(xn + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw, 2048u, eps, p1, use_r);
+                q4_rms_norm_f32(xn + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw0_p, 2048u, eps, p1, use_r);
             }
         }
     }
@@ -2258,10 +2370,10 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
     for (uint32_t l = 0u; l < n_layers; l++) {
         /* 2. attention_conv prepare */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_BASE), base_w, 8192u);
+        const float *attn_base_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_ATTN_CONV_BASE), base_w, 8192u);
 #ifdef __hexagon__
         if (!use_r) {
-            df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
+            df_conv2_job_t cj = { xn, dyn, attn_base_p, NULL, xc, 0u, B };
             if (nw > 1u) {
                 q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
             } else {
@@ -2270,7 +2382,7 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
         } else
 #endif
         {
-            df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+            df_conv2(xn, dyn, 0u, attn_base_p, NULL, xc, B);
         }
 
         /* 3. Q, K, V projections (shared FWHT-64 + single Q8_G64 quant across Q+K+V!) + QK norm + full RoPE-128 */
@@ -2312,14 +2424,14 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
                                     w_v, 256u, v_blk, 256u,
                                     xc, B, step_flags);
         }
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_Q_NORM), qnw, 128u);
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
+        const float *qnw_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_Q_NORM), qnw, 128u);
+        const float *knw_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
 
         if (!use_r && nw > 1u) {
-            df_qk_norm_rope_job_t qrj = { ctx->df_inv_freq, q_blk, k_blk, qnw, knw, B, anchor_pos, eps, p1, 0 };
+            df_qk_norm_rope_job_t qrj = { ctx->df_inv_freq, q_blk, k_blk, qnw_p, knw_p, B, anchor_pos, eps, p1, 0 };
             q4_pool_dispatch(ctx->sess, df_qk_norm_rope_worker, &qrj);
         } else {
-            df_qk_norm_rope_job_t qrj = { ctx->df_inv_freq, q_blk, k_blk, qnw, knw, B, anchor_pos, eps, p1, use_r };
+            df_qk_norm_rope_job_t qrj = { ctx->df_inv_freq, q_blk, k_blk, qnw_p, knw_p, B, anchor_pos, eps, p1, use_r };
             df_qk_norm_rope_worker(&qrj, 0u, 1u);
         }
 
@@ -2402,9 +2514,9 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
 
         /* 5+6. Wave 1K/150 D2b: o_proj + FUSED (attention_conv finish + residual H + post_attention_layernorm -> xn)! */
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_O_PROJ), ao, B, 0u, 2048u, step_flags, o_proj, 2048u);
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_POST_ATTN_LN), lnw, 2048u);
+        const float *post_lnw_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_POST_ATTN_LN), lnw, 2048u);
         {
-            df_conv2_rmsnorm_job_t fj = { o_proj, dyn, base_w + 4096u, H, xn, lnw, 256u, B, eps, p1, use_r };
+            df_conv2_rmsnorm_job_t fj = { o_proj, dyn, attn_base_p + 4096u, H, xn, post_lnw_p, 256u, B, eps, p1, use_r };
             if (!use_r && nw > 1u) {
                 q4_pool_dispatch(ctx->sess, df_conv2_rmsnorm_worker, &fj);
             } else {
@@ -2412,10 +2524,10 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
             }
         }
         q4_linear_f32(ctx, df_lay(ctx, l, Q4_TID_DF_MLP_CONV_PROJ), xn, B, 0u, 512u, step_flags, dyn, 512u);
-        q4_tensor_load_f32(df_lay(ctx, l, Q4_TID_DF_MLP_CONV_BASE), base_w, 8192u);
+        const float *mlp_base_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_MLP_CONV_BASE), base_w, 8192u);
 #ifdef __hexagon__
         if (!use_r) {
-            df_conv2_job_t cj = { xn, dyn, base_w, NULL, xc, 0u, B };
+            df_conv2_job_t cj = { xn, dyn, mlp_base_p, NULL, xc, 0u, B };
             if (nw > 1u) {
                 q4_pool_dispatch(ctx->sess, df_conv2_worker, &cj);
             } else {
@@ -2424,7 +2536,7 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
         } else
 #endif
         {
-            df_conv2(xn, dyn, 0u, base_w, NULL, xc, B);
+            df_conv2(xn, dyn, 0u, mlp_base_p, NULL, xc, B);
         }
 
         /* 7. SwiGLU MLP:
@@ -2516,12 +2628,13 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
         /* Wave 1K/150 D2b: FUSED (mlp_conv finish + residual H + next input_layernorm / final DF_NORM)! */
         {
             const int is_last_layer = (l + 1u == n_layers) ? 1 : 0;
-            q4_tensor_load_f32(is_last_layer ? df_glob(ctx, Q4_TID_DF_NORM)
-                                             : df_lay(ctx, l + 1u, Q4_TID_DF_INPUT_LN),
-                               lnw, 2048u);
+            const float *nxt_lnw_p = df_load_or_view_f32(
+                is_last_layer ? df_glob(ctx, Q4_TID_DF_NORM)
+                              : df_lay(ctx, l + 1u, Q4_TID_DF_INPUT_LN),
+                lnw, 2048u);
             df_conv2_rmsnorm_job_t fj = {
-                o_proj, dyn, base_w + 4096u, H, is_last_layer ? H : xn,
-                lnw, 256u, B, eps, p1, use_r
+                o_proj, dyn, mlp_base_p + 4096u, H, is_last_layer ? H : xn,
+                nxt_lnw_p, 256u, B, eps, p1, use_r
             };
             if (!use_r && nw > 1u) {
                 q4_pool_dispatch(ctx->sess, df_conv2_rmsnorm_worker, &fj);
@@ -2531,9 +2644,9 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
         }
     }
     if (n_layers == 0u) {
-        q4_tensor_load_f32(df_glob(ctx, Q4_TID_DF_NORM), lnw, 2048u);
+        const float *fn_lnw_p = df_load_or_view_f32(df_glob(ctx, Q4_TID_DF_NORM), lnw, 2048u);
         for (uint32_t b = 0u; b < B; b++) {
-            q4_rms_norm_f32(H + (size_t)b * 2048u, H + (size_t)b * 2048u, lnw, 2048u, eps, p1, use_r);
+            q4_rms_norm_f32(H + (size_t)b * 2048u, H + (size_t)b * 2048u, fn_lnw_p, 2048u, eps, p1, use_r);
         }
     }
     if (fn_out) memcpy(fn_out, H, (size_t)B * 2048u * sizeof(float));
@@ -2765,6 +2878,18 @@ int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
     return rc;
 }
 
+int q4_spec_dflash2_block_ref_ex2(q4_engine_ctx_t *ctx, const float *blk_embd,
+                                  uint32_t anchor_pos, uint32_t anchor_tok,
+                                  uint32_t ndraft, uint32_t step_flags,
+                                  float *fn_out, uint32_t *draft_toks_out,
+                                  float *draft_probs_out, q4_df2_top2_out_t *top2_out,
+                                  q4_df2_astra_tree_t *astra_out,
+                                  float *unary_logits_out) {
+    return df_block_ref_impl(ctx, blk_embd, anchor_pos, anchor_tok, ndraft, step_flags,
+                             fn_out, draft_toks_out, draft_probs_out, top2_out,
+                             astra_out, unary_logits_out, 0);
+}
+
 int q4_spec_dflash2_block_ref_ex(q4_engine_ctx_t *ctx, const float *blk_embd,
                                  uint32_t anchor_pos, uint32_t anchor_tok,
                                  uint32_t ndraft, uint32_t step_flags,
@@ -2809,7 +2934,8 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
     uint64_t c0 = q4_read_pcycles();
     uint32_t ndraft = cmd->draft_steps ? cmd->draft_steps : Q4_DF_MAX_DRAFT;
     if (ndraft > Q4_DF_MAX_DRAFT_B16) ndraft = Q4_DF_MAX_DRAFT_B16;
-    const uint32_t B = (ndraft <= Q4_DF_MAX_DRAFT) ? Q4_DF_BLOCK_SIZE : (ndraft + 1u);
+    const int      shrink_b = ((cmd->arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL) ? 1 : 0;
+    const uint32_t B        = df_block_size_for_ndraft(ndraft, shrink_b);
 
     const size_t n_b2k   = (size_t)B * Q4_HIDDEN_SIZE;
     const size_t need_fl = df_arena_floats_for_b(ctx, B);
@@ -2892,10 +3018,10 @@ int q4_spec_dflash2_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *c
     ctx->active_grammar_mask = (!gpu_lm && cmd->grammar_mask_vaddr != 0ULL)
                              ? (const uint64_t *)(uintptr_t)cmd->grammar_mask_vaddr : NULL;
     ctx->active_grammar_mask_pos0_only = ((cmd->arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) != 0ULL) ? 1u : 0u;
-    int rc = q4_spec_dflash2_block_ref_ex2(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
-                                           ndraft, cmd->flags, fn_out, tok_dst, p1_dst,
-                                           want_top2 ? &top2 : NULL,
-                                           want_astra ? &astra : NULL, logits);
+    int rc = df_block_ref_impl(ctx, blk_embd, cmd->pos_start, cmd->anchor_token_id,
+                               ndraft, cmd->flags, fn_out, tok_dst, p1_dst,
+                               want_top2 ? &top2 : NULL,
+                               want_astra ? &astra : NULL, logits, shrink_b);
     ctx->active_grammar_mask           = prev_gmask;
     ctx->active_grammar_mask_pos0_only = prev_gpos0;
     if (rc != Q4_OK) return rc;
@@ -3016,11 +3142,15 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
     }
     const uint8_t had_cap_taps = ctx->shadow.captured_taps;
 
-    const uint64_t c0 = q4_read_pcycles();
+    const uint64_t c_cmt0 = q4_read_pcycles();
 
-    /* 1. Commit verified tokens (+ in-place QSA KV / taps compaction if tree; fail-closed!). */
+    /* 1. Commit verified tokens (+ in-place QSA KV / taps compaction if tree; fail-closed!).
+     *    Bill state commit (GDN deferred-commit + QSA KV compaction) to gdn_pcycles so
+     *    dflash2_pcycles reports pure DFlash2 (ingest + 5L draft + lm_head + Bellman/Astra). */
     int rc = q4_engine_commit_state_ex(ctx, cmd->n_keep, is_tree ? win_path : NULL);
     if (rc != Q4_OK) return rc;
+    const uint64_t c0      = q4_read_pcycles();
+    const uint64_t cmt_cyc = c0 - c_cmt0;
 
     /* 2. DFlash2 context ingest for [pos_start .. pos_start + n_keep - 1]. */
     if (cmd->n_keep > 0u) {
@@ -3047,10 +3177,11 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
     /* 3. Graceful mid-op abort check or commit+ingest-only request (draft_steps == 0). */
     if (cmd->draft_steps == 0u || sp_abort_requested(ctx)) {
         if (cpl) {
-            cpl->n_out          = 0u;
-            cpl->out_seq_len    = ctx->state->seq_len;
+            cpl->n_out           = 0u;
+            cpl->out_seq_len     = ctx->state->seq_len;
             cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
-            cpl->out_df_ctx_len = ctx->state->df_ctx_len;
+            cpl->out_df_ctx_len  = ctx->state->df_ctx_len;
+            cpl->prof.gdn_rec_pcycles += cmt_cyc;
             cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
         }
         return Q4_OK;
@@ -3058,7 +3189,8 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
 
     /* 4. DFlash2 parallel block draft at draft_pos = pos_start + n_keep. */
     const uint32_t ndraft    = cmd->draft_steps;
-    const uint32_t B         = (ndraft <= Q4_DF_MAX_DRAFT) ? Q4_DF_BLOCK_SIZE : (ndraft + 1u);
+    const int      shrink_b  = ((cmd->arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL) ? 1 : 0;
+    const uint32_t B         = df_block_size_for_ndraft(ndraft, shrink_b);
     const uint32_t draft_pos = cmd->pos_start + cmd->n_keep;
     const size_t   n_b2k     = (size_t)B * Q4_HIDDEN_SIZE;
     const size_t   need_fl   = df_arena_floats_for_b(ctx, B);
@@ -3110,13 +3242,13 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
     ctx->active_grammar_mask = (!gpu_lm && cmd->grammar_mask_vaddr != 0ULL)
                              ? (const uint64_t *)(uintptr_t)cmd->grammar_mask_vaddr : NULL;
     ctx->active_grammar_mask_pos0_only = ((cmd->arg[7] & Q4_DF2_ARG7_GMASK_POS0_ONLY) != 0ULL) ? 1u : 0u;
-    rc = q4_spec_dflash2_block_ref_ex2(ctx, blk_embd, draft_pos, cmd->anchor_token_id,
-                                       ndraft, cmd->flags, fn_out,
-                                       gpu_lm ? NULL : draft_toks,
-                                       gpu_lm ? NULL : draft_p1,
-                                       want_top2 ? &top2 : NULL,
-                                       want_astra ? &astra : NULL,
-                                       logits);
+    rc = df_block_ref_impl(ctx, blk_embd, draft_pos, cmd->anchor_token_id,
+                           ndraft, cmd->flags, fn_out,
+                           gpu_lm ? NULL : draft_toks,
+                           gpu_lm ? NULL : draft_p1,
+                           want_top2 ? &top2 : NULL,
+                           want_astra ? &astra : NULL,
+                           logits, shrink_b);
     ctx->active_grammar_mask           = prev_gmask;
     ctx->active_grammar_mask_pos0_only = prev_gpos0;
     if (rc != Q4_OK) return rc;
@@ -3127,6 +3259,7 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
             cpl->out_seq_len     = ctx->state->seq_len;
             cpl->out_mtp_seq_len = ctx->state->mtp_seq_len;
             cpl->out_df_ctx_len  = ctx->state->df_ctx_len;
+            cpl->prof.gdn_rec_pcycles += cmt_cyc;
             cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
         }
         return Q4_OK;
@@ -3175,6 +3308,7 @@ int q4_engine_spec_commit_and_draft(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q
                 cpl->flags |= Q4_CPL_FLAG_DRAFT_TOP2;
             }
         }
+        cpl->prof.gdn_rec_pcycles += cmt_cyc;
         cpl->prof.dflash2_pcycles += q4_read_pcycles() - c0;
     }
     return Q4_OK;
