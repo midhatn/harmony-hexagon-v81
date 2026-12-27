@@ -4625,6 +4625,40 @@ static __attribute__((noinline)) uint32_t moe_route_token_cecar_ace(
         return 0u;
     }
 
+    /* Sacred Arabic/Quran Zero-Logit-Shift Guard:
+     * When Q4_ACE_TOK_FLAG_ARABIC_PROTECT + ace_ar_hard are active, force zero CECAR router
+     * logit perturbation (effective beta=0, lambda_t=0) AND zero ACE expert skipping ->
+     * 100% 0-ULP bit-exact baseline routing while host PD-LRU cache eviction stays active! */
+    const int ar_hard_protect =
+        (((ctx->moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u) &&
+         ctx->moe_policy.ace_ar_hard != 0u) ? 1 : 0;
+#ifdef __hexagon__
+    if (__builtin_expect(ar_hard_protect, 0) &&
+        !(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && n_exp == 256u &&
+        ((uintptr_t)rl & 127u) == 0u) {
+        uint16_t top_i16[Q4_MOE_MAX_TOP_K];
+        q4_moe_router_topk_from_logits_256_hvx(rl, top_k, k_train, k_sel,
+                                               use_eq4_cal, r_scale,
+                                               top_i16, out_w);
+        for (uint32_t k = 0u; k < top_k; ++k) out_ids[k] = (uint32_t)top_i16[k];
+        if (ctx->moe_policy.ace_enabled && !ctx->moe_policy.ace_ram_resident &&
+            layer_id < Q4_ACE_NUM_LAYERS && res_mask != NULL && top_k > 0u) {
+            ctx->moe_policy.ace_evals++;
+            uint32_t n_cold = 0u;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                if (out_ids[k] < n_exp && res_mask[out_ids[k]] == 0u) n_cold++;
+            }
+            const uint32_t prot_r = (ctx->moe_policy.ace_protected_top_r >= Q4_ACE_PROTECTED_TOP_R)
+                                  ? (uint32_t)ctx->moe_policy.ace_protected_top_r
+                                  : Q4_ACE_PROTECTED_TOP_R;
+            if (n_cold > 0u && top_k > prot_r) {
+                ctx->moe_policy.ace_guard_overrides++;
+            }
+        }
+        return top_k;
+    }
+#endif
+
     /* 1. Exact NaN/Inf-safe softmax over all n_exp router logits (matches baseline 1:1) */
 #ifdef __hexagon__
     if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && (n_exp & 31u) == 0u && n_exp >= 32u) {
@@ -4674,8 +4708,11 @@ static __attribute__((noinline)) uint32_t moe_route_token_cecar_ace(
     for (uint32_t k = 0u; k < Q4_MOE_MAX_TOP_K; ++k) { sel_id[k] = 0xFFFFFFFFu; sel_p[k] = 0.0f; }
     int      cecar_rerouted = 0;
 
-    /* 3. Phase A — Live CECAR / Card-3 Primal-Dual LRU cache-biased routing (top-1 protected!) */
-    if (ctx->moe_policy.cecar_mode != Q4_MOE_POLICY_CECAR_OFF &&
+    /* 3. Phase A — Live CECAR / Card-3 Primal-Dual LRU cache-biased routing (top-1 protected!)
+     *    Sacred Arabic/Quran Guard: ar_hard_protect forces zero router logit perturbation
+     *    (effective beta=0, lambda_t=0 -> 0-ULP bit-exact routing) while host PD-LRU stays ON. */
+    if (!ar_hard_protect &&
+        ctx->moe_policy.cecar_mode != Q4_MOE_POLICY_CECAR_OFF &&
         !ctx->moe_policy.ace_ram_resident &&
         layer_id < Q4_ACE_NUM_LAYERS && res_mask != NULL) {
         uint32_t unb_misses = 0u;

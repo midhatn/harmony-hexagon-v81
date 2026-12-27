@@ -1135,14 +1135,77 @@ static void test_suite3_bridge_and_live_dsp_moe(const char *q4ac_path,
                       "q4_engine_reset_kv clears auto-latched Q4_ACE_TOK_FLAG_ARABIC_PROTECT");
                 q4_engine_href_detach_external_ctx(eng_ar);
 
-                /* 4) Split 2-byte UTF-8 Arabic byte-fallback [0xD8, 0xA8] also auto-latches */
-                (void)q4_engine_forward(eng_ar, ar_fb, 2u, 0u, ar_fb, 2u, false, false, dummy_logits);
+                /* 4) Split 2-byte UTF-8 Arabic byte-fallback [0xD8, 0xA8] across TWO separate
+                 *    n_tok==1 calls also auto-latches (closes P2 single-token boundary) */
+                const int32_t ar_b0[1] = { 0xD8 };
+                const int32_t ar_b1[1] = { 0xA8 };
+                (void)q4_engine_forward(eng_ar, ar_b0, 1u, 0u, ar_b0, 1u, false, false, dummy_logits);
+                (void)q4_engine_forward(eng_ar, ar_b1, 1u, 1u, ar_b1, 1u, false, false, dummy_logits);
                 CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
                       q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
-                      "sync byte-fallback Arabic policy to hctx");
+                      "sync split-call byte-fallback Arabic policy to hctx");
                 CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u,
-                      "split UTF-8 byte-fallback Arabic auto-latches Q4_ACE_TOK_FLAG_ARABIC_PROTECT");
+                      "split single-token UTF-8 Arabic [0xD8]+[0xA8] auto-latches ARABIC_PROTECT");
                 q4_engine_href_detach_external_ctx(eng_ar);
+
+                /* 5) Sacred Arabic CECAR Zero-Logit-Shift Guard (CECAR=pdlru, ACE=off AND ACE=on):
+                 *    Even with ACE disabled and ONLY CECAR PD-LRU active (with warmed pi > 0),
+                 *    an Arabic prompt MUST auto-latch ARABIC_PROTECT, force cecar_rerouted==0 &
+                 *    ace_skips==0 with 0-ULP exact output, while PD-LRU cache mode remains active! */
+                w_router[4u * 2048u] = 3.10f;
+                w_router[5u * 2048u] = 3.05f;
+                w_router[6u * 2048u] = 3.02f;
+                w_router[7u * 2048u] = 3.00f;
+                CHECK(q4_engine_reset_kv(eng_ar) == 0, "reset_kv before CECAR-only Arabic test");
+                CHECK(q4_engine_set_ace_skip(eng_ar, false) == 0, "disable ACE for CECAR-only Arabic test");
+                q4_cecar_cfg_t cpd_ar;
+                q4_cecar_cfg_pdlru(&cpd_ar, Q4_CECAR_PDLRU_KAPPA25);
+                cpd_ar.beta  = 0.25f;
+                cpd_ar.kappa = 0.50f; /* sel_misses==1 > 0.50 so pi[0] actively warms > 0 */
+                CHECK(q4_engine_set_cecar_cfg(eng_ar, &cpd_ar) == 0, "enable CECAR PD-LRU without ACE");
+                /* Warm pi[0] > 0 on non-Arabic turn first */
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync CECAR-only non-Arabic policy to hctx");
+                q4_engine_reset_moe_policy(&hctx);
+                float *y_cecar_ar = (float *)calloc(2048u, sizeof(float));
+                for (int it = 0; it < 10; ++it) {
+                    (void)q4_moe_layer_forward(&hctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cecar_ar, NULL);
+                }
+                q4_engine_get_moe_policy_stats(&hctx, &mpst);
+                CHECK(mpst.cecar_rerouted_slots > 0ULL && mpst.pdlru_pi_max > 0.0f,
+                      "non-Arabic CECAR PD-LRU reroutes & warms pi > 0 normally");
+                const uint64_t rr_before_ar = mpst.cecar_rerouted_slots;
+                const uint64_t ch_before_ar = mpst.cecar_hits;
+                const uint64_t sk_before_ar = mpst.ace_experts_skipped;
+
+                /* Feed Sacred Arabic token while CECAR=pdlru (ACE=off) -> auto-latches & syncs! */
+                q4_engine_href_detach_external_ctx(eng_ar);
+                (void)q4_engine_forward(eng_ar, ar_tok, 1u, 0u, ar_tok, 1u, false, false, dummy_logits);
+                CHECK(q4_engine_href_attach_external_ctx(eng_ar, &hctx, &hdr) == 0 &&
+                      q4_engine_sync_moe_policy_dsp(eng_ar) == 0,
+                      "sync CECAR-only Arabic policy to hctx");
+                CHECK((hctx.moe_policy.ace_token_flags & Q4_ACE_TOK_FLAG_ARABIC_PROTECT) != 0u &&
+                      hctx.moe_policy.ace_ar_hard == 1u &&
+                      hctx.moe_policy.cecar_mode == Q4_MOE_POLICY_CECAR_PD_LRU,
+                      "CECAR-only mode auto-latches ARABIC_PROTECT while keeping PD-LRU mode active");
+                cb_ctx.cold_loads = 0ULL;
+                CHECK(q4_moe_layer_forward(&hctx, 0u, x_cecar, 1u, Q4_STEP_FLAG_REF_C_KERNELS, y_cecar_ar, NULL) == Q4_OK &&
+                      memcmp(y_cecar_ar, y_base, 2048u * sizeof(float)) == 0 &&
+                      cb_ctx.cold_loads == base_cold_loads,
+                      "Sacred Arabic + PD-LRU forces 0-ULP bit-exact routing (0 logit shift!)");
+                q4_engine_get_moe_policy_stats(&hctx, &mpst);
+                q4_engine_moe_policy_telemetry_t mt_ar;
+                q4_engine_get_moe_policy_telemetry(eng_ar, &mt_ar);
+                CHECK(mpst.cecar_rerouted_slots == rr_before_ar &&
+                      mpst.cecar_hits == ch_before_ar &&
+                      mpst.ace_experts_skipped == sk_before_ar &&
+                      mt_ar.cecar_mode == (uint32_t)Q4_CECAR_PD_LRU &&
+                      mt_ar.cecar_active,
+                      "Sacred Arabic yields cecar_reroutes==0 & ace_skips==0 while PD-LRU cache stays active");
+                free(y_cecar_ar);
+                q4_engine_href_detach_external_ctx(eng_ar);
+                (void)ar_fb;
 
                 free(dummy_logits);
                 q4_engine_close(eng_ar);
