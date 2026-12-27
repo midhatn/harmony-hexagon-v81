@@ -169,6 +169,7 @@ static void print_usage(const char *prog) {
         "  --no-draft-tree             Disable speculative tree verify (force linear Chain K=8 for ABBA)\n"
         "  --astra-tree                Enable EG-B3 general ancestor-closed K=8 Astra-Tree verify\n"
         "  --no-astra-tree             Disable EG-B3 Astra-Tree (with --draft-tree: force Wave-14C-2 Spine K=8 for ABBA)\n"
+        "  --no-adaptive-spec          Disable EWMA-AL dynamic K & Astra-Tree auto-throttling (env Q4_ADAPTIVE_SPEC=0)\n"
         "  --draft-temp-scale <f>      Draft temperature multiplier [0.0..4.0] (def: 1.0; <1 sharper, 0=greedy draft)\n"
         "  --draft-reach-min <f>       DFlash2 cumulative-reach cutoff [0.0..0.95] (def: 0.0 = off)\n"
         "  --spec-schedule off|dspark  DSpark MoE-aware causal verify truncation (def: off)\n"
@@ -1711,6 +1712,7 @@ int main(int argc, char **argv) {
             gp.no_astra_tree = false;
         }
         else if (strcmp(a, "--no-astra-tree") == 0) { gp.no_astra_tree = true; }
+        else if (strcmp(a, "--no-adaptive-spec") == 0) { gp.no_adaptive_spec = true; }
         else if (strcmp(a, "--draft-temp-scale") == 0) {
             NEED_ARG();
             const char *ds = argv[++i];
@@ -2128,6 +2130,9 @@ int main(int argc, char **argv) {
     } else if (mode_bench) {
         rc = run_bench(eng, &gp, bench_prefill, bench_decode, bench_json);
     } else if (mode_serve) {
+        if (gp.no_adaptive_spec) {
+            (void)setenv("Q4_ADAPTIVE_SPEC", "0", 1);
+        }
         q4_http_config_t hcfg = {
             .host                   = host,
             .port                   = port,

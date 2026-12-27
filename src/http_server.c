@@ -1633,6 +1633,10 @@ static bool parse_chat_req_ex(const char *body, size_t len,
             bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_adaptive = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "draft_tree") == 0) {
             bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_tree = b; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "adaptive_spec") == 0) {
+            bool b = true; if (j_parse_bool(&c, &b)) r->gp.no_adaptive_spec = !b; else j_skip_value(&c, 1);
+        } else if (strcmp(key, "no_adaptive_spec") == 0) {
+            bool b = false; if (j_parse_bool(&c, &b)) r->gp.no_adaptive_spec = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "grammar") == 0) {
             char *v = j_parse_string(&c);
             if (v) {

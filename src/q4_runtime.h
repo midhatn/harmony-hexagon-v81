@@ -3384,6 +3384,11 @@ typedef struct q4_turn_timings {
     uint64_t pdlru_promotions;
     uint64_t ace_experts_skipped;
     uint64_t ace_ufs_bytes_saved;
+    /* v4.1 Catch #2: EWMA-AL adaptive K & Astra-Tree auto-throttling counters */
+    uint64_t adaptive_spec_downshifts;
+    uint64_t adaptive_spec_upshifts;
+    uint64_t adaptive_spec_tree_off_steps;
+    uint32_t adaptive_spec_final_k;
 } q4_turn_timings_t;
 
 void         q4_install_signal_handlers(void);
@@ -5196,6 +5201,8 @@ typedef struct q4_gen_params {
     float                dmtp_conf_min;
     /* BUG-7 (Qwen4#34): opt-in post-think / non-thinking runaway loop guard (0=off, recommended=8) */
     uint32_t             post_think_loop_guard;
+    /* v4.1 Catch #2: opt-out for EWMA-AL dynamic K & Astra-Tree auto-throttling (default false = ON) */
+    bool                 no_adaptive_spec;
 } q4_gen_params_t;
 
 #define Q4_POST_THINK_LOOP_GUARD_RECOMMENDED 8u

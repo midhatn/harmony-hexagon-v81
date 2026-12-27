@@ -22,6 +22,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_adaptive_spec.h"
 #include "q4_engram_hotpin.h"
 #include "q4_fastrpc_va_ledger.h"
 #include "q4_agent_pool.h"
@@ -37636,6 +37637,109 @@ static void test_v41_host_cecar_ace_frspec(void) {
     }
 }
 
+static void test_v41_adaptive_spec_al(void) {
+    printf("[test] v4.1 Catch #2: EWMA-AL dynamic K & Astra-Tree auto-throttling...\n");
+    q4_adaptive_spec_t c;
+    q4_adaptive_spec_init(&c, 8u, true, true);
+
+    /* (a) High-AL Code stays 100% K=8 + Astra-Tree (0 downshifts) */
+    const uint32_t code_acc[6] = { 4u, 5u, 4u, 6u, 3u, 5u };
+    bool stayed = true;
+    for (int i = 0; i < 30; i++) {
+        if (q4_adaptive_spec_observe_step(&c, 7u, code_acc[i % 6]) != 8u ||
+            !q4_adaptive_spec_use_tree(&c)) {
+            stayed = false;
+        }
+    }
+    CHECK(stayed && c.downshifts == 0ULL && c.tree_off_steps == 0ULL,
+          "v4.1 adaptive-spec: Code AL=5.3 stays K=8 + tree 100% of steps");
+
+    /* (b) Arabic AL=1.8 drops tree & caps K<=4 within 2-3 steps */
+    q4_adaptive_spec_reset(&c);
+    const uint32_t ar_acc[5] = { 1u, 1u, 0u, 1u, 1u };
+    uint32_t ds_step = 0u;
+    for (uint32_t s = 1u; s <= 20u; s++) {
+        uint32_t dn = q4_adaptive_spec_current_k(&c) - 1u;
+        uint32_t acc = ar_acc[(s - 1u) % 5u];
+        if (acc > dn) acc = dn;
+        (void)q4_adaptive_spec_observe_step(&c, dn, acc);
+        if (ds_step == 0u && !q4_adaptive_spec_use_tree(&c) && q4_adaptive_spec_current_k(&c) <= 4u) {
+            ds_step = s;
+        }
+    }
+    CHECK(ds_step >= 2u && ds_step <= 3u && q4_adaptive_spec_current_k(&c) == 4u &&
+          !q4_adaptive_spec_use_tree(&c) && c.downshifts == 1ULL && c.upshifts == 0ULL,
+          "v4.1 adaptive-spec: Arabic AL=1.8 drops tree & caps K=4 within 2-3 steps");
+
+    /* (c) Mixed Arabic->Code upshifts back to K=8 + Astra-Tree */
+    for (int i = 0; i < 6; i++) {
+        uint32_t dn = q4_adaptive_spec_current_k(&c) - 1u;
+        (void)q4_adaptive_spec_observe_step(&c, dn, dn);
+    }
+    CHECK(q4_adaptive_spec_current_k(&c) == 8u && q4_adaptive_spec_use_tree(&c) &&
+          c.upshifts == 1ULL,
+          "v4.1 adaptive-spec: Mixed Arabic->Code upshifts cleanly back to K=8 + tree");
+
+    /* (d) P64/D128 AL=1.25 drops to K=2 & composes strictly via min() with adapt_8gb */
+    q4_adaptive_spec_reset(&c);
+    const uint32_t p64_acc[4] = { 0u, 0u, 0u, 1u };
+    for (int i = 0; i < 20; i++) {
+        uint32_t dn = q4_adaptive_spec_current_k(&c) - 1u;
+        uint32_t acc = p64_acc[i % 4];
+        if (acc > dn) acc = dn;
+        (void)q4_adaptive_spec_observe_step(&c, dn, acc);
+    }
+    bool t_ok = true;
+    CHECK(q4_adaptive_spec_current_k(&c) == 2u && !q4_adaptive_spec_use_tree(&c) &&
+          q4_adaptive_spec_compose_k(&c, 8u, &t_ok) == 2u && !t_ok &&
+          q4_adaptive_spec_compose_k(&c, 1u, &t_ok) == 1u && !t_ok,
+          "v4.1 adaptive-spec: P64/D128 AL=1.25 drops to K=2 & respects stricter min() cap");
+
+    /* (e) Live E2E q4_generate() parity w/ Astra-Tree ON/OFF + --no-adaptive-spec */
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    if (eng) {
+        const int32_t pr[6] = { 12, 34, 56, 78, 90, 102 };
+        int32_t o_k1[24] = {0}, o_ad[24] = {0}, o_no[24] = {0};
+        uint32_t n0 = 0u, n1 = 0u, n2 = 0u;
+        q4_turn_timings_t t1, t2;
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        gp.max_tokens = 20;
+        gp.think_effort = Q4_THINK_OFF;
+        gp.ignore_eos = true;
+        gp.sample.temperature = 0.0f;
+        gp.sample.top_k = 1;
+        gp.spec_mode = Q4_SPEC_OFF;
+        (void)q4_generate(eng, pr, 6u, &gp, NULL, NULL, o_k1, &n0, NULL);
+
+        q4_engine_set_mock_fused_spec(eng, true);
+        q4_engine_set_mock_tree_verify(eng, true, true);
+        q4_engine_set_mock_astra_tree(eng, true);
+        gp.spec_mode = Q4_SPEC_DFLASH2;
+        gp.draft_n = 7;
+        gp.draft_tree = true;
+        gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+        gp.sam_skip_df2 = false;
+        gp.sam_skip_df2_explicit = true;
+        q4_engine_reset_kv(eng);
+        (void)q4_generate(eng, pr, 6u, &gp, NULL, NULL, o_ad, &n1, &t1);
+
+        gp.no_adaptive_spec = true;
+        q4_engine_reset_kv(eng);
+        (void)q4_generate(eng, pr, 6u, &gp, NULL, NULL, o_no, &n2, &t2);
+        CHECK(n0 == 20u && n1 == 20u && n2 == 20u &&
+              memcmp(o_k1, o_ad, 20u * sizeof(int32_t)) == 0 &&
+              memcmp(o_k1, o_no, 20u * sizeof(int32_t)) == 0 &&
+              t1.tree_cycles > 0ULL && t2.adaptive_spec_downshifts == 0ULL &&
+              t2.adaptive_spec_final_k == 8u,
+              "v4.1 adaptive-spec: live E2E Astra-Tree K=8 & --no-adaptive-spec 0-tok-diff parity");
+        q4_engine_close(eng);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -37750,6 +37854,7 @@ int main(void) {
     test_v400_jni_warmseed_and_frspec_env();
     test_v41_8gb_prefetch_spec_turbo_ple();
     test_v41_host_cecar_ace_frspec();
+    test_v41_adaptive_spec_al();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
