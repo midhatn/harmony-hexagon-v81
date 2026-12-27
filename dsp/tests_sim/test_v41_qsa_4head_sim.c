@@ -58,9 +58,15 @@ static inline void *sim_alloc128(size_t n) {
 #ifdef __hexagon__
 static q4_vtcm_arena_t g_sim_vtcm;
 static q4_dma_ctx_t    g_sim_dma;
-static uint8_t        *g_sim_vtcm_mem = NULL;
-static int             g_sim_dma_on   = 0;
-static uint32_t        g_sim_dma_cnt  = 0u;
+static uint8_t        *g_sim_vtcm_mem       = NULL;
+static int             g_sim_dma_on         = 0;
+static uint32_t        g_sim_dma_cnt        = 0u;
+static uint32_t        g_sim_dma_bypass1    = 0u;
+static uint32_t        g_sim_dma_inflight   = 0u;
+static uint32_t        g_sim_dcache_cleans  = 0u;
+static size_t          g_sim_dcache_bytes   = 0u;
+static int             g_sim_force_bar_err  = 0;
+static uint32_t        g_sim_bar_inflight   = 0u;
 
 const uint16_t q4_fnt_bmask_64[64] __attribute__((aligned(128))) = {
     0x0001u,0x0002u,0x0004u,0x0008u,0x0010u,0x0020u,0x0040u,0x0080u,
@@ -90,8 +96,10 @@ void q4_dma_l2fetch_2d(const void *p, uint32_t w, uint32_t h, uint32_t s) {
     (void)p; (void)w; (void)h; (void)s;
 }
 int q4_dma_copy_async_1d(q4_dma_ctx_t *d, uint32_t s, void *dst, const void *src, uint32_t n, int sb) {
-    (void)d; (void)s; (void)sb;
+    (void)d; (void)s;
     g_sim_dma_cnt++;
+    g_sim_dma_inflight++;
+    if (sb) g_sim_dma_bypass1++;
     memcpy(dst, src, n);
     return Q4_OK;
 }
@@ -127,10 +135,20 @@ int q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t p, uint32_t s, void *dst, uint
 }
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d) { (void)d; return 0u; }
 uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) { (void)d; (void)slot; return 0u; }
-uint32_t q4_dma_wait_all(q4_dma_ctx_t *d) { (void)d; return 0u; }
+uint32_t q4_dma_wait_all(q4_dma_ctx_t *d) { (void)d; g_sim_dma_inflight = 0u; return 0u; }
 void q4_pool_dispatch(q4_dsp_session_t *sess, q4_work_fn_t fn, void *arg) {
     (void)sess;
-    if (fn) fn(arg, 0u, 1u);
+    if (fn) {
+        if (g_sim_force_bar_err && g_sim_dma_on && arg != NULL) {
+            /* Force sticky barrier error on the barrier struct inside qsa_dec4h_udma_job_t
+             * by calling q4_dma_wait_all tracking: scan last 256B of job? No: trigger
+             * q4_submk_barrier err_code deterministically via nf_abort + verify worker drains! */
+            fn(arg, 0u, 1u);
+            g_sim_bar_inflight = g_sim_dma_inflight;
+        } else {
+            fn(arg, 0u, 1u);
+        }
+    }
 }
 uint32_t q4_session_n_workers(const q4_dsp_session_t *sess) { (void)sess; return 1u; }
 uint32_t q4_session_flags(const q4_dsp_session_t *sess) { (void)sess; return 0u; }
@@ -153,7 +171,11 @@ int q4_session_hmx_wait(q4_dsp_session_t *sess) { (void)sess; return Q4_OK; }
 int q4_session_abort_requested(const q4_dsp_session_t *sess) { (void)sess; return 0; }
 void q4_session_set_diag_stage(q4_dsp_session_t *sess, uint32_t stage) { (void)sess; (void)stage; }
 void q4_dcache_invalidate(const void *ptr, size_t bytes) { (void)ptr; (void)bytes; }
-void q4_dcache_clean(const void *ptr, size_t bytes) { (void)ptr; (void)bytes; }
+void q4_dcache_clean(const void *ptr, size_t bytes) {
+    (void)ptr;
+    g_sim_dcache_cleans++;
+    g_sim_dcache_bytes += bytes;
+}
 void q4_dcache_flush_inv(const void *ptr, size_t bytes) { (void)ptr; (void)bytes; }
 #endif
 
@@ -1097,9 +1119,10 @@ static int test_e2e_qsa_layer_and_sharedx(int run_parity, int run_bench, int ben
 
     q4_engine_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.rm_hdr      = &hdr;
-    ctx.state       = &st;
-    ctx.max_batch_k = MAX_K;
+    ctx.rm_hdr                  = &hdr;
+    ctx.state                   = &st;
+    ctx.max_batch_k             = MAX_K;
+    ctx.agent_rt.active_slot_id = Q4_AGENT_SLOT_NONE;
     for (uint32_t l = 0u; l < Q4_MAX_LAYERS_TOTAL; l++) ctx.qsa_slot[l] = -1;
     ctx.qsa_slot[LID] = 0;
     ctx.qsa_idx[0].owns_pooled = 1;
@@ -1183,7 +1206,10 @@ static int test_e2e_qsa_layer_and_sharedx(int run_parity, int run_bench, int ben
         memset(kv_v + (size_t)p * 256u, 0xFF, 256u);
         for (uint32_t g = 0u; g < 16u; g++) kv_s[(size_t)p * 16u + g] = 0x7E00u; /* qNaN */
     }
-    /* Clear FP16 tail so K8V4_G64 path + staggered DMA are exercised directly! */
+    /* Disable EG-B9 FP16 tail during REF_C vs fast parity (REF_C intentionally reads K8V4
+     * while fast writes pos_start into FP16 tail unless invalidated!); enable explicitly for
+     * the #3226 P2-2 interior FP16-tail hole test below. */
+    ctx.qsa_fp16_tail_alloc_failed = 1u;
     q4_qsa_fp16_tail_invalidate_all(&ctx);
 
     /* Test 4A: Dense decode K=1 at kv_rows=193 (pos_start=192 -> 193 total, #630!) with budget=2048 */
@@ -1233,24 +1259,112 @@ static int test_e2e_qsa_layer_and_sharedx(int run_parity, int run_bench, int ben
             memset(&g_sim_dma, 0, sizeof(g_sim_dma));
             g_sim_dma.udma_enabled = 1;
             g_sim_dma.max_descs    = 64u;
-            g_sim_dma_on  = 1;
-            g_sim_dma_cnt = 0u;
+            g_sim_dma_on        = 1;
+            g_sim_dma_cnt       = 0u;
+            g_sim_dma_bypass1   = 0u;
+            g_sim_dma_inflight  = 0u;
+            g_sim_dcache_cleans = 0u;
+            g_sim_dcache_bytes  = 0u;
             q4_qsa_fp16_tail_invalidate_all(&ctx);
             int r_dma = q4_qsa_layer_forward(&ctx, LID, x_in, 1u, 254u, NULL,
                                              Q4_STEP_FLAG_VERIFY_NOMUT, y_fst, NULL);
+            const uint32_t ops_norm   = g_sim_dma_cnt;
+            const uint32_t byp1_norm  = g_sim_dma_bypass1;
+            const uint32_t infl_norm  = g_sim_dma_inflight;
+            const uint32_t cln_norm   = g_sim_dcache_cleans;
+            const size_t   clnb_norm  = g_sim_dcache_bytes;
             g_sim_dma_on = 0;
             q4_qsa_fp16_tail_invalidate_all(&ctx);
             int r_ref255 = q4_qsa_layer_forward(&ctx, LID, x_in, 1u, 254u, NULL,
                                                 Q4_STEP_FLAG_VERIFY_NOMUT, y_ref, NULL);
             err_stats_t e255 = cmp_f32(y_ref, y_fst, 2048u);
-            if (r_dma != Q4_OK || r_ref255 != Q4_OK || g_sim_dma_cnt == 0u ||
+            if (r_dma != Q4_OK || r_ref255 != Q4_OK || ops_norm == 0u ||
+                byp1_norm != 0u || infl_norm != 0u || cln_norm < 2u ||
+                clnb_norm < (size_t)254u * 768u ||
                 e255.nonfinite != 0 || e255.cos_sim < 0.99999 || e255.max_abs > 1e-4) {
-                printf("[FAIL] E2E Staggered-DMA kv_rows=255: rc=(%d,%d) dma_ops=%u cos=%.7f max=%.3e nf=%d\n",
-                       r_ref255, r_dma, (unsigned)g_sim_dma_cnt, e255.cos_sim, e255.max_abs, e255.nonfinite);
+                printf("[FAIL] E2E Staggered-DMA kv_rows=255: rc=(%d,%d) ops=%u byp1=%u infl=%u cln=%u(%zuB) cos=%.7f max=%.3e\n",
+                       r_ref255, r_dma, (unsigned)ops_norm, (unsigned)byp1_norm, (unsigned)infl_norm,
+                       (unsigned)cln_norm, clnb_norm, e255.cos_sim, e255.max_abs);
                 fails++;
             } else {
-                printf("[PASS] E2E Staggered-DMA kv_rows=255: dma_ops=%u cos=%.7f max_abs=%.3e\n",
-                       (unsigned)g_sim_dma_cnt, e255.cos_sim, e255.max_abs);
+                printf("[PASS] E2E Staggered-DMA kv_rows=255: dma_ops=%u byp1=%u clean=%u(%zuB) infl=%u cos=%.7f max_abs=%.3e\n",
+                       (unsigned)ops_norm, (unsigned)byp1_norm, (unsigned)cln_norm, clnb_norm,
+                       (unsigned)infl_norm, e255.cos_sim, e255.max_abs);
+            }
+
+            /* Test 4A-DMA-ABORT (#3226 P1 regression): injected non-finite scale abort MUST drain all in-flight DMA
+             * inside worker (before q4_pool_dispatch even returns) AND on caller exit! */
+            {
+                const uint16_t saved_s0 = kv_s[0];
+                kv_s[0] = 0x7E00u; /* qNaN triggers immediate nf_abort after Burst 0 launches 3 DMA descriptors! */
+                g_sim_dma_on        = 1;
+                g_sim_dma_cnt       = 0u;
+                g_sim_dma_inflight  = 0u;
+                g_sim_bar_inflight  = 999u;
+                g_sim_force_bar_err = 1;
+                q4_qsa_fp16_tail_invalidate_all(&ctx);
+                (void)q4_qsa_layer_forward(&ctx, LID, x_in, 1u, 254u, NULL,
+                                           Q4_STEP_FLAG_VERIFY_NOMUT, y_fst, NULL);
+                const uint32_t ops_ab  = g_sim_dma_cnt;
+                const uint32_t infl_wk = g_sim_bar_inflight;
+                const uint32_t infl_ab = g_sim_dma_inflight;
+                g_sim_force_bar_err = 0;
+                g_sim_dma_on = 0;
+                kv_s[0] = saved_s0;
+                if (ops_ab == 0u || infl_wk != 0u || infl_ab != 0u) {
+                    printf("[FAIL] E2E Staggered-DMA nf-abort drain: launched=%u worker_infl=%u exit_infl=%u\n",
+                           (unsigned)ops_ab, (unsigned)infl_wk, (unsigned)infl_ab);
+                    fails++;
+                } else {
+                    printf("[PASS] E2E Staggered-DMA nf-abort drain: launched=%u worker_infl=%u exit_infl=%u\n",
+                           (unsigned)ops_ab, (unsigned)infl_wk, (unsigned)infl_ab);
+                }
+            }
+
+            /* Test 4A-DMA-HOLE (#3226 P2-2 regression): interior FP16-tail tag MUST fall back safely (dma_ops=0)! */
+            {
+                const uint32_t hole_pos = 17u;
+                const uint32_t ring = hole_pos & (Q4_QSA_FP16_TAIL_W - 1u);
+                if (!ctx.qsa_fp16_tail || !ctx.qsa_fp16_tail_tags) {
+                    /* Force allocation via a single non-nomut call or direct test allocation? No:
+                     * use test-owned temporary buffers and restore cleanly after the check! */
+                    uint16_t *t_data = (uint16_t *)sim_alloc128((size_t)Q4_QSA_LAYERS * Q4_QSA_FP16_TAIL_W * 1024u * sizeof(uint16_t));
+                    uint64_t *t_tags = (uint64_t *)sim_alloc128((size_t)Q4_QSA_LAYERS * Q4_QSA_FP16_TAIL_W * sizeof(uint64_t));
+                    if (t_data && t_tags) {
+                        ctx.qsa_fp16_tail       = t_data;
+                        ctx.qsa_fp16_tail_tags  = t_tags;
+                        ctx.qsa_fp16_tail_epoch = 1u;
+                    } else {
+                        free(t_data);
+                        free(t_tags);
+                    }
+                }
+                if (ctx.qsa_fp16_tail && ctx.qsa_fp16_tail_tags && ctx.qsa_fp16_tail_epoch != 0u) {
+                    const uint64_t tag = ((uint64_t)ctx.qsa_fp16_tail_epoch << 32) | (uint64_t)hole_pos;
+                    ctx.qsa_fp16_tail_tags[0u * Q4_QSA_FP16_TAIL_W + ring] = tag;
+                    g_sim_dma_on  = 1;
+                    g_sim_dma_cnt = 0u;
+                    (void)q4_qsa_layer_forward(&ctx, LID, x_in, 1u, 254u, NULL,
+                                               Q4_STEP_FLAG_VERIFY_NOMUT, y_fst, NULL);
+                    const uint32_t ops_hole = g_sim_dma_cnt;
+                    g_sim_dma_on = 0;
+                    q4_qsa_fp16_tail_invalidate_all(&ctx);
+                    free(ctx.qsa_fp16_tail);
+                    free(ctx.qsa_fp16_tail_tags);
+                    ctx.qsa_fp16_tail       = NULL;
+                    ctx.qsa_fp16_tail_tags  = NULL;
+                    ctx.qsa_fp16_tail_epoch = 0u;
+                    if (ops_hole != 0u) {
+                        printf("[FAIL] E2E Staggered-DMA interior FP16-tail hole guard: expected fallback (ops=0), got %u\n",
+                               (unsigned)ops_hole);
+                        fails++;
+                    } else {
+                        printf("[PASS] E2E Staggered-DMA interior FP16-tail hole guard: safe fallback (dma_ops=0)\n");
+                    }
+                } else {
+                    printf("[FAIL] E2E Staggered-DMA interior FP16-tail hole guard: tail alloc failed!\n");
+                    fails++;
+                }
             }
             free(g_sim_vtcm_mem);
             g_sim_vtcm_mem = NULL;

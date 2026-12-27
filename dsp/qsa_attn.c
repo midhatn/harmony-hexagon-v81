@@ -8027,13 +8027,17 @@ typedef struct {
     q4_submk_barrier_t     bar;
 } qsa_dec4h_udma_job_t;
 
+/* Safe uDMA phase kick-or-link helper:
+ *  - Uses bypass_l2 = 0 (L2-coherent read after explicit L1D->L2 q4_dcache_clean).
+ *  - Only Q6_dmlink_AA-chains within a single active burst (*last_slot != 0xFFFFFFFFu),
+ *    NEVER chaining onto a prior burst's tail descriptor that may have already retired! */
 static inline void qsa_dec4h_dma_kick_or_link(q4_dma_ctx_t *dma, uint32_t *last_slot,
                                               uint32_t slot, void *dst, const void *src,
                                               uint32_t bytes) {
     if (*last_slot == 0xFFFFFFFFu) {
-        (void)q4_dma_copy_async_1d(dma, slot, dst, src, bytes, 1);
+        (void)q4_dma_copy_async_1d(dma, slot, dst, src, bytes, 0);
     } else {
-        (void)q4_dma_link_1d(dma, *last_slot, slot, dst, src, bytes, 1);
+        (void)q4_dma_link_1d(dma, *last_slot, slot, dst, src, bytes, 0);
     }
     *last_slot = slot;
 }
@@ -8045,12 +8049,13 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_tiles = (j->n_k8 + 31u) >> 5;
     const uint32_t nw_act  = (nw >= 4u) ? 4u : nw;
 
-    /* VTCM 3-stage FIFO layout (3 x 36 KiB = 108 KiB, 2 KiB aligned per buffer). */
-    uint8_t *k_st[3], *s_st[3], *v_st[3];
+    /* VTCM 3-stage FIFO layout (3 x 36 KiB = 108 KiB, 2 KiB aligned per buffer).
+     * Each stage carries K[32x512=16 KiB] (slot s*2+0) + V[32x256/512=8/16 KiB] (slot s*2+1);
+     * FP16 scales (32 B/tok) stay L1D/L2-cached in DDR (zero wasted DMA descriptor!). */
+    uint8_t *k_st[3], *v_st[3];
     for (uint32_t s = 0u; s < 3u; s++) {
         uint8_t *sb = j->vtcm_base + (size_t)s * 36864u;
         k_st[s] = sb +     0u; /* 16 KiB: 32 x 512 B */
-        s_st[s] = sb + 16384u; /*  1 KiB: 32 x  32 B */
         v_st[s] = sb + 18432u; /* 16 KiB: 32 x 256/512 B */
     }
 
@@ -8068,19 +8073,22 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
         }
     }
 
-    uint32_t last_desc = 0xFFFFFFFFu;
+    /* Burst 0: kick K[0] -> V[0] -> K[1] in one atomic dmstart+dmlink chain!
+     * Always drain q4_dma_wait_all on wid==0 before ANY early return (zero dangling DMA!). */
     if (wid == 0u) {
+        uint32_t burst_tail = 0xFFFFFFFFu;
         const uint32_t c0 = (j->n_k8 >= 32u) ? 32u : j->n_k8;
-        qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, 0u, k_st[0], j->k_ddr_base, c0 * 512u);
-        qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, 1u, s_st[0], j->s_ddr_base, c0 * 32u);
-        qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, 2u, v_st[0], j->v_ddr_base, c0 * j->v_tok_bytes);
+        qsa_dec4h_dma_kick_or_link(j->dma, &burst_tail, 0u, k_st[0], j->k_ddr_base, c0 * 512u);
+        qsa_dec4h_dma_kick_or_link(j->dma, &burst_tail, 1u, v_st[0], j->v_ddr_base, c0 * j->v_tok_bytes);
         if (n_tiles > 1u) {
             const uint32_t c1 = (j->n_k8 >= 64u) ? 32u : (j->n_k8 - 32u);
-            qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, 3u, k_st[1], j->k_ddr_base + 32u * 512u, c1 * 512u);
-            qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, 4u, s_st[1], j->s_ddr_base + 32u * 16u,  c1 * 32u);
+            qsa_dec4h_dma_kick_or_link(j->dma, &burst_tail, 2u, k_st[1], j->k_ddr_base + 32u * 512u, c1 * 512u);
         }
     }
-    if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
+    if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) {
+        if (wid == 0u) (void)q4_dma_wait_all(j->dma);
+        return;
+    }
 
     float k_sc_l[32][4] __attribute__((aligned(16)));
     float v_sc_l[32][4] __attribute__((aligned(16)));
@@ -8089,16 +8097,19 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
         const uint32_t tok0 = t * 32u;
         const uint32_t cnt  = (tok0 + 32u <= j->n_k8) ? 32u : (j->n_k8 - tok0);
 
-        /* Step 1: Wait K[t]+S[t] (non-draining wait_slot -> V[t] & K[t+1] keep streaming!). */
+        /* Step 1: Wait K[t] (non-draining wait_slot -> V[t] & K[t+1] keep streaming!). */
         if (wid == 0u) {
-            (void)q4_dma_wait_slot(j->dma, cur * 3u + 1u);
+            (void)q4_dma_wait_slot(j->dma, cur * 2u + 0u);
             /* Quick non-finite scale check on DDR scales (L1/L2 cached, Issue #181 guard). */
             const uint16_t *sd = j->s_ddr_base + (size_t)tok0 * 16u;
             int nf = 0;
             for (uint32_t i = 0u; i < cnt * 16u; i++) nf |= qsa_f16_is_nonfinite(sd[i]);
             if (nf) __atomic_store_n(&j->nf_abort, 1, __ATOMIC_RELEASE);
         }
-        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) {
+            if (wid == 0u) (void)q4_dma_wait_all(j->dma);
+            return;
+        }
         if (__atomic_load_n(&j->nf_abort, __ATOMIC_ACQUIRE)) {
             if (wid == 0u) (void)q4_dma_wait_all(j->dma);
             return;
@@ -8125,16 +8136,22 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
                     k_sc_l, cnt, ml, j->p4[g], j->alpha4[g]);
             }
         }
-        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) {
+            if (wid == 0u) (void)q4_dma_wait_all(j->dma);
+            return;
+        }
 
-        /* Step 2: Wait V[t] + staggered link V[t+1] and K[t+2], S[t+2]! */
+        /* Step 2: Drain current burst (V[t] + K[t+1] already complete or nearly done) and start
+         * a fresh atomic dmstart+dmlink burst for V[t+1] -> K[t+2]!
+         * Guarantees V[t] is ready, K[t+1] is ready, and NEVER dmlinks onto a retired tail! */
         if (wid == 0u) {
-            (void)q4_dma_wait_slot(j->dma, cur * 3u + 2u);
+            (void)q4_dma_wait_all(j->dma);
+            uint32_t burst_tail = 0xFFFFFFFFu;
             if (t + 1u < n_tiles) {
                 const uint32_t st1 = (t + 1u) % 3u;
                 const uint32_t tk1 = (t + 1u) * 32u;
                 const uint32_t c1  = (tk1 + 32u <= j->n_k8) ? 32u : (j->n_k8 - tk1);
-                qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, st1 * 3u + 2u,
+                qsa_dec4h_dma_kick_or_link(j->dma, &burst_tail, st1 * 2u + 1u,
                                            v_st[st1], j->v_ddr_base + (size_t)tk1 * j->v_tok_bytes,
                                            c1 * j->v_tok_bytes);
             }
@@ -8142,13 +8159,14 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint32_t st2 = (t + 2u) % 3u;
                 const uint32_t tk2 = (t + 2u) * 32u;
                 const uint32_t c2  = (tk2 + 32u <= j->n_k8) ? 32u : (j->n_k8 - tk2);
-                qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, st2 * 3u + 0u,
+                qsa_dec4h_dma_kick_or_link(j->dma, &burst_tail, st2 * 2u + 0u,
                                            k_st[st2], j->k_ddr_base + (size_t)tk2 * 512u, c2 * 512u);
-                qsa_dec4h_dma_kick_or_link(j->dma, &last_desc, st2 * 3u + 1u,
-                                           s_st[st2], j->s_ddr_base + (size_t)tk2 * 16u,  c2 * 32u);
             }
         }
-        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) {
+            if (wid == 0u) (void)q4_dma_wait_all(j->dma);
+            return;
+        }
 
         /* Phase B: 16-Reg-Pinned 4-Head Dealt PV on VTCM V[t] (overlaps V[t+1] & K[t+2] DMA!). */
         if (wid < nw_act) {
@@ -8171,7 +8189,10 @@ static void qsa_dec4h_udma_worker(void *arg, uint32_t wid, uint32_t nw) {
                                               j->sm_fl[g], cnt, pw);
             }
         }
-        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (q4_submk_barrier(&j->bar, wid, n_other, &seq) != Q4_OK) {
+            if (wid == 0u) (void)q4_dma_wait_all(j->dma);
+            return;
+        }
     }
 
     if (wid == 0u) (void)q4_dma_wait_all(j->dma);
@@ -8272,11 +8293,17 @@ static __attribute__((noinline)) int qsa_decode_4head_udma_run(
     const int is_v4 = (st->kv_format == Q4_KV_FMT_K8V4_G64) ? 1 : 0;
     uint32_t n_k8 = n_sel;
     if (is_v4 && ctx->qsa_fp16_tail && ctx->qsa_fp16_tail_tags &&
-        ctx->qsa_fp16_tail_epoch != 0u && slot < Q4_QSA_LAYERS) {
+        ctx->qsa_fp16_tail_epoch != 0u && slot < Q4_QSA_LAYERS &&
+        ctx->agent_rt.active_slot_id == Q4_AGENT_SLOT_NONE) {
         while (n_k8 > 0u && qsa_fp16_tail_has(ctx, slot, n_k8 - 1u)) n_k8--;
-        /* Verify no FP16-tail holes inside [0..n_k8). */
         if (n_k8 < 64u) return 0;
-        if (qsa_fp16_tail_has(ctx, slot, 0u) || qsa_fp16_tail_has(ctx, slot, n_k8 - 1u)) return 0;
+        /* O(128) scan of the entire FP16-tail tag ring -> guarantees ZERO interior FP16-tail holes in [0..n_k8)! */
+        const uint64_t *tags  = &ctx->qsa_fp16_tail_tags[(size_t)slot * Q4_QSA_FP16_TAIL_W];
+        const uint32_t  epoch = ctx->qsa_fp16_tail_epoch;
+        for (uint32_t r = 0u; r < Q4_QSA_FP16_TAIL_W; r++) {
+            const uint64_t tg = __atomic_load_n(&tags[r], __ATOMIC_ACQUIRE);
+            if ((uint32_t)(tg >> 32) == epoch && (uint32_t)tg < n_k8) return 0;
+        }
     }
     if (n_k8 < 64u) return 0;
 
@@ -8304,9 +8331,15 @@ static __attribute__((noinline)) int qsa_decode_4head_udma_run(
     for (uint32_t kh = 0u; kh < 2u; kh++) {
         q4_qsa_quant_q8_g64_8h(q_heads + (size_t)kh * 2048u, scale, &job->qq[kh][0][0], job->qd_sc[kh]);
     }
+    /* NG-ISA-10 coherency: Hexagon uDMA does NOT snoop L1D! Clean K & V [0..n_k8) from L1D->L2
+     * BEFORE launching L2-coherent (bypass_l2=0) uDMA so recently written KV lines are visible! */
+    q4_dcache_clean(job->k_ddr_base, (size_t)n_k8 * 512u);
+    q4_dcache_clean(job->v_ddr_base, (size_t)n_k8 * job->v_tok_bytes);
     q4_vtcm_preload_drain(ctx);
     q4_submk_barrier_init(&job->bar);
     q4_pool_dispatch(ctx->sess, qsa_dec4h_udma_worker, job);
+    /* Defensive drain on caller thread too -> guaranteed 0 in-flight uDMA on any abort/fallback! */
+    (void)q4_dma_wait_all(dma);
     if (job->nf_abort || __atomic_load_n(&job->bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
         return 0;
     }
