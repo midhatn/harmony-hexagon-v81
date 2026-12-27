@@ -773,6 +773,109 @@ static void run_suite2_ftq2_hmx_decode_and_ws(q4_dsp_session_t *sess) {
 
         free(ref_1); free(ref_0); free(dec_1); free(dec_0); free(f16_1); free(f16_0);
         free(y1s); free(y0s); free(y1p); free(y0p); free(m1); free(m0);
+
+        /* 2D (R2 [P1]-1 regression): q4_linear_multi_shared_x invalidates ac.valid on non-reusing W1
+         * (mixed c256_key {FQ4, FQ6, FQ4} at M=8 W8A16 & M=40 W8A8, AND differing in_signs {s0, s1, s0})! */
+        {
+            uint32_t bm0 = 0u, bm1 = 0u, bm2 = 0u, bms = 0u;
+            uint8_t *mm0 = pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K, 1u, 128u, 1, 0, 0, &rng, &bm0);
+            uint8_t *mm1 = pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ6, 512u, K, (uint16_t)K, 1u, 128u, 1, 0, 0, &rng, &bm1);
+            uint8_t *mm2 = pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K, 1u, 128u, 1, 0, 0, &rng, &bm2);
+            uint8_t *mms = pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K, 1u, 128u, 1, 0, 0, &rng, &bms);
+            q4_fitq2_mat_hdr_t hm0, hm1, hm2, hms;
+            memcpy(&hm0, mm0, sizeof(hm0)); memcpy(&hm1, mm1, sizeof(hm1));
+            memcpy(&hm2, mm2, sizeof(hm2)); memcpy(&hms, mms, sizeof(hms));
+            const size_t isz_b = (size_t)((K + 7u) >> 3);
+            memcpy(mm1 + hm1.insign_off, mm0 + hm0.insign_off, isz_b);
+            memcpy(mm2 + hm2.insign_off, mm0 + hm0.insign_off, isz_b);
+            /* Force mms to differ in in_signs from mm0 */
+            memcpy(mms + hms.insign_off, mm0 + hm0.insign_off, isz_b);
+            mms[hms.insign_off] ^= 0xFFu;
+
+            q4_tensor_desc_t tdm0, tdm1, tdm2, tdms;
+            q4_tensor_view_t tvm0, tvm1, tvm2, tvms;
+            init_tv_ftq2(&tvm0, &tdm0, mm0, bm0, Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K);
+            init_tv_ftq2(&tvm1, &tdm1, mm1, bm1, Q4_QT_HVX_FITQ2_FQ6, 512u, K, (uint16_t)K);
+            init_tv_ftq2(&tvm2, &tdm2, mm2, bm2, Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K);
+            init_tv_ftq2(&tvms, &tdms, mms, bms, Q4_QT_HVX_FITQ2_FQ4, 512u, K, (uint16_t)K);
+
+            float *ym0 = (float *)xalloc128(40u * 512u * sizeof(float));
+            float *ym1 = (float *)xalloc128(40u * 512u * sizeof(float));
+            float *ym2 = (float *)xalloc128(40u * 512u * sizeof(float));
+            float *ys0 = (float *)xalloc128(40u * 512u * sizeof(float));
+            float *ys1 = (float *)xalloc128(40u * 512u * sizeof(float));
+            float *ys2 = (float *)xalloc128(40u * 512u * sizeof(float));
+            const uint32_t m_list[2] = { 8u, 40u };
+            for (int mi = 0; mi < 2; ++mi) {
+                const uint32_t Mm = m_list[mi];
+                const q4_tensor_view_t *ws[3] = { &tvm0, &tvm1, &tvm2 };
+                const uint32_t rws[3] = { 512u, 512u, 512u };
+                float *yws[3] = { ym0, ym1, ym2 };
+                const uint32_t yst[3] = { 512u, 512u, 512u };
+                q4_linear_multi_shared_x(&ctx, 3u, ws, rws, yws, yst, X, Mm, Q4_STEP_FLAG_USE_HMX);
+                q4_linear_f32(&ctx, &tvm0, X, Mm, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys0, 512u);
+                q4_linear_f32(&ctx, &tvm1, X, Mm, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys1, 512u);
+                q4_linear_f32(&ctx, &tvm2, X, Mm, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys2, 512u);
+                double e0 = 0.0, e1 = 0.0, e2 = 0.0, d_rl = 0.0, d_cs = 0.0;
+                calc_err(ym0, ys0, Mm * 512u, &e0, &d_rl, &d_cs);
+                calc_err(ym1, ys1, Mm * 512u, &e1, &d_rl, &d_cs);
+                calc_err(ym2, ys2, Mm * 512u, &e2, &d_rl, &d_cs);
+                V41S_CHECK(e0 == 0.0 && e1 == 0.0 && e2 == 0.0,
+                           "FTQ2 multi_shared_x {FQ4,FQ6,FQ4} 0-ULP exact (no stale ac.valid)");
+                printf("  [PASS] FTQ2 multi_shared_x {FQ4,FQ6,FQ4} M=%u: max_abs=(%.2e, %.2e, %.2e)\n",
+                       (unsigned)Mm, e0, e1, e2);
+            }
+            {
+                const q4_tensor_view_t *ws[3] = { &tvm0, &tvms, &tvm2 };
+                const uint32_t rws[3] = { 512u, 512u, 512u };
+                float *yws[3] = { ym0, ym1, ym2 };
+                const uint32_t yst[3] = { 512u, 512u, 512u };
+                q4_linear_multi_shared_x(&ctx, 3u, ws, rws, yws, yst, X, 8u, Q4_STEP_FLAG_USE_HMX);
+                q4_linear_f32(&ctx, &tvm0, X, 8u, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys0, 512u);
+                q4_linear_f32(&ctx, &tvms, X, 8u, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys1, 512u);
+                q4_linear_f32(&ctx, &tvm2, X, 8u, 0u, 512u, Q4_STEP_FLAG_USE_HMX, ys2, 512u);
+                double e0 = 0.0, e1 = 0.0, e2 = 0.0, d_rl = 0.0, d_cs = 0.0;
+                calc_err(ym0, ys0, 8u * 512u, &e0, &d_rl, &d_cs);
+                calc_err(ym1, ys1, 8u * 512u, &e1, &d_rl, &d_cs);
+                calc_err(ym2, ys2, 8u * 512u, &e2, &d_rl, &d_cs);
+                V41S_CHECK(e0 == 0.0 && e1 == 0.0 && e2 == 0.0,
+                           "FTQ2 multi_shared_x differing in_signs {s0,s1,s0} M=8 0-ULP exact");
+                printf("  [PASS] FTQ2 multi_shared_x diff_signs {s0,s1,s0} M=8: max_abs=(%.2e, %.2e, %.2e)\n",
+                       e0, e1, e2);
+            }
+            free(ys2); free(ys1); free(ys0); free(ym2); free(ym1); free(ym0);
+            free(mms); free(mm2); free(mm1); free(mm0);
+        }
+
+        /* 2E (R2 [P1]-2 regression): non-divisible partial-band rot_out slices MUST fail closed! */
+        {
+            const struct { uint32_t N; uint16_t rot_out; uint32_t rc; } bad_rot[2] = {
+                { 1024u, 512u, 640u },
+                {  512u, 256u, 384u },
+            };
+            int all_untouched = 1;
+            for (int bi = 0; bi < 2; ++bi) {
+                uint32_t bb = 0u;
+                uint8_t *mb = pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, bad_rot[bi].N, K,
+                                            (uint16_t)K, bad_rot[bi].rot_out, 128u, 1, 1, 0, &rng, &bb);
+                q4_tensor_desc_t tdb; q4_tensor_view_t tvb;
+                init_tv_ftq2(&tvb, &tdb, mb, bb, Q4_QT_HVX_FITQ2_FQ4, bad_rot[bi].N, K, (uint16_t)K);
+                const size_t n_el = (size_t)S_MAX * bad_rot[bi].rc;
+                float *yb = (float *)xalloc128(n_el * sizeof(float));
+                for (size_t j = 0u; j < n_el; ++j) yb[j] = -77.25f;
+                q4_linear_f32(&ctx, &tvb, X, 8u, 0u, bad_rot[bi].rc, Q4_STEP_FLAG_USE_HMX, yb, bad_rot[bi].rc);
+                q4_linear_ws_f32_cached(&ctx, &tvb, X, S_MAX, 0u, bad_rot[bi].rc,
+                                        Q4_STEP_FLAG_USE_HMX, yb, bad_rot[bi].rc, NULL, NULL);
+                for (size_t j = 0u; j < n_el; ++j) {
+                    if (yb[j] != -77.25f) { all_untouched = 0; break; }
+                }
+                free(yb); free(mb);
+            }
+            V41S_CHECK(all_untouched == 1,
+                       "FTQ2 HMX & WS fail closed on non-divisible partial-band rot_out (640%512, 384%256)");
+            printf("  [PASS] FTQ2 non-divisible rot_out partial-band guard (640%%512, 384%%256): untouched=%d\n",
+                   all_untouched);
+        }
     }
 
     free(X);

@@ -12373,7 +12373,12 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16(
         if (q4_fitq2_read_validate_hdr(W->data, cap, W->qtype, W->n_rows, W->k_cols, &hdr2) != Q4_OK) return 0;
         if ((hdr2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return 0;
         if (!q4_fitq2_hmx_code_meta(hdr2.code_id, &nw_tile, &q_center, &dc_shift, NULL)) return 0;
-        if (hdr2.rot_out > 512u || (row_count < 512u && hdr2.rot_out > row_count)) return 0;
+        if (hdr2.rot_out > 512u ||
+            (hdr2.rot_out > 1u &&
+             ((row_count % hdr2.rot_out) != 0u ||
+              ((row_count & 511u) != 0u && ((row_count & 511u) % hdr2.rot_out) != 0u)))) {
+            return 0;
+        }
         tiles_base  = W->data + hdr2.tiles_off;
         srow_f32_p  = (const float *)(W->data + hdr2.srow_off);
         in_signs_p  = (hdr2.flags & Q4_FITQ2_FLAG_IN_SIGNS)  ? (W->data + hdr2.insign_off)  : NULL;
@@ -13484,7 +13489,12 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
         if (q4_fitq2_read_validate_hdr(W->data, cap, W->qtype, W->n_rows, W->k_cols, &hdr2) != Q4_OK) return 0;
         if ((hdr2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return 0;
         if (!q4_fitq2_hmx_code_meta(hdr2.code_id, &nw_tile, &q_center, &dc_shift, &c256_key)) return 0;
-        if (hdr2.rot_out > 512u || (row_count < 512u && hdr2.rot_out > row_count)) return 0;
+        if (hdr2.rot_out > 512u ||
+            (hdr2.rot_out > 1u &&
+             ((row_count % hdr2.rot_out) != 0u ||
+              ((row_count & 511u) != 0u && ((row_count & 511u) % hdr2.rot_out) != 0u)))) {
+            return 0;
+        }
         tiles_base  = W->data + hdr2.tiles_off;
         srow_f32_p  = (const float *)(W->data + hdr2.srow_off);
         in_signs    = (hdr2.flags & Q4_FITQ2_FLAG_IN_SIGNS)  ? (W->data + hdr2.insign_off)  : NULL;
@@ -17060,8 +17070,10 @@ void q4_linear_multi_shared_x(q4_engine_ctx_t *ctx, uint32_t n_dst,
                             }
                         }
                     }
+                    if (!reuse_i) ac.valid = 0;
                     if (!q4_linear_fitq_t4_hmx_w8a16(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
                                                      Y_arr[i], ys_arr[i], reuse_i ? &ac : NULL, reuse_i)) {
+                        ac.valid = 0;
                         q4_linear_fitq_decode_f32(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
                                                   Y_arr[i], ys_arr[i], NULL, NULL, NULL);
                     }
@@ -17123,8 +17135,10 @@ void q4_linear_multi_shared_x(q4_engine_ctx_t *ctx, uint32_t n_dst,
                             }
                         }
                     }
+                    if (!reuse_i) ac.valid = 0;
                     if (!q4_linear_fitq_t4_hmx_w8a16(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
                                                      Y_arr[i], ys_arr[i], reuse_i ? &ac : NULL, reuse_i)) {
+                        ac.valid = 0;
                         q4_linear_fitq2_f32(ctx, Wi, X, batch_k, 0u, rows_arr[i], flags,
                                             Y_arr[i], ys_arr[i], NULL, NULL, NULL, 0u);
                     }

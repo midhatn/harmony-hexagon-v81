@@ -854,12 +854,22 @@ static inline void q4_hc_prekick_down(q4_engine_ctx_t *ctx, const q4_tensor_view
                w_down->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
                w_down->n_rows == Q4_HC_LOWRANK &&
                batch_k < ((flags & Q4_STEP_FLAG_HMX_DENSE_LOW_M) ? 4u : 8u)) {
+        const uint32_t cap = (w_down->desc && w_down->desc->byte_size > 0ULL &&
+                              w_down->desc->byte_size <= 0x7FFFFFFFULL)
+                           ? (uint32_t)w_down->desc->byte_size : 0x40000000u;
         q4_fitq2_mat_hdr_t ph __attribute__((aligned(128)));
-        memcpy(&ph, w_down->data, sizeof(ph));
-        if (ph.magic == Q4_FITQ2_MAT_MAGIC && ph.code_id == 15u &&
-            ph.tiles_off >= 128u && (ph.tiles_off & 127u) == 0u) {
-            src_p  = w_down->data + ph.tiles_off;
-            down_b = (size_t)Q4_HC_LOWRANK * 8192u;
+        if (q4_fitq2_read_validate_hdr(w_down->data, cap, w_down->qtype,
+                                       Q4_HC_LOWRANK, 8192u, &ph) == Q4_OK &&
+            ph.code_id == 15u && ph.tiles_off >= 128u && (ph.tiles_off & 127u) == 0u) {
+            const uint8_t *cand_p = w_down->data + ph.tiles_off;
+            const uintptr_t cp = (uintptr_t)cand_p;
+            const int in_vtcm = (vtcm && vtcm->raw_ptr && vtcm->raw_size > 0u &&
+                                 cp >= (uintptr_t)vtcm->raw_ptr &&
+                                 cp < (uintptr_t)vtcm->raw_ptr + (uintptr_t)vtcm->raw_size);
+            if (!in_vtcm) {
+                src_p  = cand_p;
+                down_b = (size_t)Q4_HC_LOWRANK * 8192u;
+            }
         }
     }
     if (!src_p || !vtcm || !dma || !dma->udma_enabled || !vtcm->moe.expert_buf[0] ||
