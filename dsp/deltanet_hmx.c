@@ -5262,6 +5262,43 @@ static void dn_gfuse_pack_chunk_fitq(const dn_wy_pp_stream_job_t *sj,
     *io_max_l2 = max_l2;
 }
 
+#ifdef __hexagon__
+static inline void dn_gfuse_clean_chunk_act(const dn_wy_pp_stream_job_t *sj,
+                                            uint32_t c_idx, uint32_t n_chunks,
+                                            uint32_t wid, uint32_t nw) {
+    if (sj->fuse_u8) {
+        const uint32_t lines_per_slab = 1024u; /* 128 KiB / 128 B */
+        const uint32_t tot_lines      = 2u * lines_per_slab;
+        const uint32_t lpw            = (tot_lines + nw - 1u) / nw;
+        const uint32_t l0             = wid * lpw;
+        const uint32_t l1             = (l0 + lpw < tot_lines) ? (l0 + lpw) : tot_lines;
+        if (l0 < l1) {
+            if (l0 < lines_per_slab) {
+                const uint32_t e0 = (l1 < lines_per_slab) ? l1 : lines_per_slab;
+                uint8_t *s0 = sj->act_u8_ddr + (size_t)c_idx * 131072u + (size_t)l0 * 128u;
+                q4_dcache_clean(s0, (size_t)(e0 - l0) * 128u);
+            }
+            if (l1 > lines_per_slab) {
+                const uint32_t s1_i = (l0 > lines_per_slab) ? (l0 - lines_per_slab) : 0u;
+                const uint32_t e1_i = l1 - lines_per_slab;
+                uint8_t *s1 = sj->act_u8_ddr + (size_t)n_chunks * 131072u
+                            + (size_t)c_idx * 131072u + (size_t)s1_i * 128u;
+                q4_dcache_clean(s1, (size_t)(e1_i - s1_i) * 128u);
+            }
+        }
+    } else if (sj->fuse_fitq) {
+        const uint32_t tot_lines = 2048u; /* 256 KiB / 128 B */
+        const uint32_t lpw       = (tot_lines + nw - 1u) / nw;
+        const uint32_t l0        = wid * lpw;
+        const uint32_t l1        = (l0 + lpw < tot_lines) ? (l0 + lpw) : tot_lines;
+        if (l0 < l1) {
+            uint8_t *s0 = sj->act_u8_ddr + (size_t)c_idx * 262144u + (size_t)l0 * 128u;
+            q4_dcache_clean(s0, (size_t)(l1 - l0) * 128u);
+        }
+    }
+}
+#endif
+
 static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
     dn_wy_pp_stream_job_t *sj = (dn_wy_pp_stream_job_t *)arg;
     dn_wy_pp_job_t *p = &sj->pp;
@@ -5309,62 +5346,74 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     const uint32_t z_str_use = sj->pre_aux_f16 ? sj->aux_stride_h : 4160u;
     const int      fuse_any  = (sj->fuse_u8 || sj->fuse_fitq) ? 1 : 0;
+    const int      h_mode    = sj->h_is_f16 ? 2 : 1;
+    const uint32_t cur_a0    = (32u > max_g) ? max_g : 32u;
+    float * const  conv_l1   = (p->ctx && p->ctx->worker_dq)
+        ? (float *)(((uintptr_t)(p->ctx->worker_dq + (size_t)wid * 12288u) + 127u) & ~(uintptr_t)127u)
+        : NULL;
     float          local_max_l2 = 0.0f;
 
-    /* 2. Chunk-outer C=64 streaming across all 32 heads (0 alias hazard when o_gated == pre_qkv!) */
+    if (n_chunks == 0u) return;
+
+    /* 2a. Chunk-0 Prologue: Conv1d+SiLU+L2Norm + Wave-0 Prologue A -> launch HMX H1_FULL(A, c=0).
+     * For every subsequent chunk c -> c+1, ALL 4 boundary stages (conv_hc(c+1), gfuse_pack(c),
+     * dcache_clean(c), and Wave-0 Prologue A(c+1)) stream continuously overlapped with HMX,
+     * eliminating 3 full 8-thread spin barriers per chunk and erasing the chunk-boundary bubble! */
+    {
+        const uint32_t bt0 = (p->batch_k > 64u) ? 64u : p->batch_k;
+        dn_conv_chunk_hc_slice(sj->chist, sj->pre_qkv, sj->pre_qkv_f16, sj->qkv_stride_h,
+                               sj->cw, sj->h_chunk, conv_l1, (int)sj->h_is_f16,
+                               bt0, sj->eps, wid, nw);
+        if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (wid == 0u) {
+            if (sj->pre_qkv_f16) {
+                dn_commit_conv_hist_f16(sj->chist, sj->pre_qkv_f16, sj->qkv_stride_h, bt0);
+            } else if (sj->pre_qkv) {
+                dn_commit_conv_hist(sj->chist, sj->pre_qkv, bt0);
+            }
+        }
+        for (uint32_t h = wid; h < cur_a0 && h < 8u; h += nw) {
+            dn_pp_init_head(&p->heads_a[h], &p->L, p->vtcm_base, h, 0u, h, p->grouped);
+            dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, 0u, bt0, 0u, h_mode);
+            dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, 0u, bt0, h_mode);
+        }
+        if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
+
+    int sub_a = Q4_OK, sub_b = Q4_OK;
+    if (wid == 0u) {
+        sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a0, DN_HMX_OP_H1_FULL, 0u, 0);
+    }
+
+    /* 2b. Continuous inter-chunk C=64 streaming across all 32 heads (0 alias hazard!) */
     for (uint32_t c = 0u; c < n_chunks; c++) {
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
         const uint32_t t0      = c * 64u;
         const uint32_t bt      = (p->batch_k - t0 > 64u) ? 64u : (p->batch_k - t0);
         const int      is_last = (c + 1u == n_chunks) ? 1 : 0;
 
-        /* Step C0: 8T conv1d+SiLU+L2Norm -> head-contiguous L2-hot h_chunk[1 MiB f16 / 2 MiB f32], then commit chist */
-        float *conv_l1 = (p->ctx && p->ctx->worker_dq)
-            ? (float *)(((uintptr_t)(p->ctx->worker_dq + (size_t)wid * 12288u) + 127u) & ~(uintptr_t)127u)
-            : NULL;
-        dn_conv_chunk_hc_slice(sj->chist,
-                               sj->pre_qkv     ? (sj->pre_qkv     + (size_t)t0 * 8192u)            : NULL,
-                               sj->pre_qkv_f16 ? (sj->pre_qkv_f16 + (size_t)t0 * sj->qkv_stride_h) : NULL,
-                               sj->qkv_stride_h, sj->cw, sj->h_chunk, conv_l1, (int)sj->h_is_f16,
-                               bt, sj->eps, wid, nw);
-        if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
-        if (wid == 0u) {
-            if (sj->pre_qkv_f16) {
-                dn_commit_conv_hist_f16(sj->chist,
-                                        sj->pre_qkv_f16 + (size_t)t0 * sj->qkv_stride_h,
-                                        sj->qkv_stride_h, bt);
-            } else if (sj->pre_qkv) {
-                dn_commit_conv_hist(sj->chist, sj->pre_qkv + (size_t)t0 * 8192u, bt);
-            }
-        }
-
-        /* Step C1: Continuous 2-group ping-pong across all 32 heads (0 bubble between head waves!) */
         uint32_t h_seq = 0u;
-        uint32_t cur_a = (32u > max_g) ? max_g : 32u;
+        uint32_t cur_a = cur_a0;
         uint32_t cur_b = (n_groups >= 2u && 32u > cur_a)
                        ? ((32u - cur_a > max_g) ? max_g : (32u - cur_a)) : 0u;
-        float         *o_dst_c  = fuse_any ? sj->o_chunk_l2 : p->o_out;
-        const uint32_t o_t0_c   = fuse_any ? 0u             : t0;
-        const uint32_t o_str_c  = fuse_any ? 4128u          : 4096u;
-        const int      h_mode   = sj->h_is_f16 ? 2 : 1;
+        float         *o_dst_c = fuse_any ? sj->o_chunk_l2 : p->o_out;
+        const uint32_t o_t0_c  = fuse_any ? 0u             : t0;
+        const uint32_t o_str_c = fuse_any ? 4128u          : 4096u;
 
-        /* Wave-0 Prologue A */
-        for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
-            dn_pp_init_head(&p->heads_a[h], &p->L, p->vtcm_base, h, 0u, h, p->grouped);
-            dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
-            dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
-        }
-        if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
-        int sub_a = Q4_OK, sub_b = Q4_OK;
-        if (wid == 0u) {
-            sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a, DN_HMX_OP_H1_FULL, 0u, 0);
-        }
-
-        /* Wave-0 Prologue B || H1_FULL(A) */
+        /* Wave-0 Prologue B(c) [+ deferred G-FUSE pack(c-1) from L2-hot o_chunk_l2!] || HMX H1_FULL(A, c) */
         for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
             dn_pp_init_head(&p->heads_b[h], &p->L, p->vtcm_base, max_g + h, 1u, cur_a + h, p->grouped);
             dn_pp_hvx_phase1a(&p->heads_b[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
             dn_pp_hvx_phase1b(&p->heads_b[h], sj->h_chunk, t0, bt, h_mode);
+        }
+        if (c > 0u && fuse_any) {
+            const uint32_t c_prev  = c - 1u;
+            const uint32_t t0_prev = c_prev * 64u;
+            if (sj->fuse_u8) {
+                dn_gfuse_pack_chunk_u8(sj, c_prev, t0_prev, 64u, wid, nw);
+            } else if (sj->fuse_fitq) {
+                dn_gfuse_pack_chunk_fitq(sj, c_prev, t0_prev, 64u, wid, nw, &local_max_l2);
+            }
         }
         if (wid == 0u) dn_wy_pp_wait_hmx(p, sub_a);
         if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
@@ -5381,11 +5430,16 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             const uint32_t cur_b_n    = (has_nw && n_groups >= 2u && rem_n > cur_a_n)
                                       ? ((rem_n - cur_a_n > max_g) ? max_g : (rem_n - cur_a_n)) : 0u;
 
-            /* Step 1: HVX Phase2+3(A) || HMX H1_FULL(B) */
+            /* Step 1: HVX Phase2+3(A) [+ overlapped dcache_clean(c-1) on wave 0!] || HMX H1_FULL(B) */
             for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
                 dn_pp_hvx_phase2(&p->heads_a[h], l_l2);
                 dn_pp_hvx_phase3(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
             }
+#ifdef __hexagon__
+            if (h_seq == 0u && c > 0u && fuse_any && sj->clean_act_u8) {
+                dn_gfuse_clean_chunk_act(sj, c - 1u, n_chunks, wid, nw);
+            }
+#endif
             if (wid == 0u && cur_b > 0u) dn_wy_pp_wait_hmx(p, sub_b);
             if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
             if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
@@ -5423,7 +5477,7 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
             if (wid == 0u && cur_b > 0u) sub_b = dn_wy_pp_submit_hmx(p, 1u, p->heads_b, cur_b, DN_HMX_OP_H3, 0u, 0);
 
-            /* Step 5: HVX Phase6(A) [+ Phase1a/1b(A_next_wave)] || HMX H3(B) */
+            /* Step 5: HVX Phase6(A) + [Phase1a/1b(A_next_wave) OR next-chunk Conv1d(c+1)!] || HMX H3(B) */
             uint32_t *ov_ptr = p->s_check_overflow ? &p->s_f16_overflow : NULL;
             for (uint32_t h = wid; h < cur_a && h < 8u; h += nw) {
                 float *dst_h = p->s_out_f16
@@ -5438,15 +5492,36 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                     dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, t0, bt, 0u, h_mode);
                     dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, t0, bt, h_mode);
                 }
+            } else if (!is_last) {
+                /* h_chunk for chunk c is 100% dead after Step 2 -> prefetch chunk c+1 conv1d || HMX H3(B)! */
+                const uint32_t t0_n = (c + 1u) * 64u;
+                const uint32_t bt_n = (p->batch_k - t0_n > 64u) ? 64u : (p->batch_k - t0_n);
+                dn_conv_chunk_hc_slice(sj->chist,
+                                       sj->pre_qkv     ? (sj->pre_qkv     + (size_t)t0_n * 8192u)            : NULL,
+                                       sj->pre_qkv_f16 ? (sj->pre_qkv_f16 + (size_t)t0_n * sj->qkv_stride_h) : NULL,
+                                       sj->qkv_stride_h, sj->cw, sj->h_chunk, conv_l1, (int)sj->h_is_f16,
+                                       bt_n, sj->eps, wid, nw);
             }
             if (wid == 0u && cur_b > 0u) dn_wy_pp_wait_hmx(p, sub_b);
             if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
             if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
-            if (wid == 0u && has_nw) {
-                sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a_n, DN_HMX_OP_H1_FULL, 0u, 0);
+            if (wid == 0u) {
+                if (has_nw) {
+                    sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a_n, DN_HMX_OP_H1_FULL, 0u, 0);
+                } else if (!is_last) {
+                    const uint32_t t0_n = (c + 1u) * 64u;
+                    const uint32_t bt_n = (p->batch_k - t0_n > 64u) ? 64u : (p->batch_k - t0_n);
+                    if (sj->pre_qkv_f16) {
+                        dn_commit_conv_hist_f16(sj->chist,
+                                                sj->pre_qkv_f16 + (size_t)t0_n * sj->qkv_stride_h,
+                                                sj->qkv_stride_h, bt_n);
+                    } else if (sj->pre_qkv) {
+                        dn_commit_conv_hist(sj->chist, sj->pre_qkv + (size_t)t0_n * 8192u, bt_n);
+                    }
+                }
             }
 
-            /* Step 6: HVX Phase6(B) [+ Phase1a/1b(B_next_wave)] || HMX H1_FULL(A_next_wave) */
+            /* Step 6: HVX Phase6(B) + [Phase1a/1b(B_next_wave) || H1_FULL(A_next) OR Wave-0 Prologue A(c+1)!] */
             for (uint32_t h = wid; h < cur_b && h < 8u; h += nw) {
                 float *dst_h = p->s_out_f16
                     ? p->heads_b[h].s_state
@@ -5461,65 +5536,50 @@ static void dn_wy_pp_stream_worker(void *arg, uint32_t wid, uint32_t nw) {
                     dn_pp_hvx_phase1b(&p->heads_b[h], sj->h_chunk, t0, bt, h_mode);
                 }
                 if (wid == 0u) dn_wy_pp_wait_hmx(p, sub_a);
+            } else if (!is_last) {
+                /* Pre-build Wave-0 Prologue A of chunk c+1 right after Phase6(B) (kills 1 barrier!) */
+                const uint32_t t0_n = (c + 1u) * 64u;
+                const uint32_t bt_n = (p->batch_k - t0_n > 64u) ? 64u : (p->batch_k - t0_n);
+                for (uint32_t h = wid; h < cur_a0 && h < 8u; h += nw) {
+                    dn_pp_init_head(&p->heads_a[h], &p->L, p->vtcm_base, h, 0u, h, p->grouped);
+                    dn_pp_hvx_phase1a(&p->heads_a[h], sj->h_chunk, p->gate_log, p->beta, t0_n, bt_n, 0u, h_mode);
+                    dn_pp_hvx_phase1b(&p->heads_a[h], sj->h_chunk, t0_n, bt_n, h_mode);
+                }
             }
             if (has_nw || !is_last) {
                 if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
                 if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
             }
-            if (wid == 0u && has_nw && cur_b_n > 0u) {
-                sub_b = dn_wy_pp_submit_hmx(p, 1u, p->heads_b, cur_b_n, DN_HMX_OP_H1_FULL, 0u, 0);
+            if (wid == 0u) {
+                if (has_nw && cur_b_n > 0u) {
+                    sub_b = dn_wy_pp_submit_hmx(p, 1u, p->heads_b, cur_b_n, DN_HMX_OP_H1_FULL, 0u, 0);
+                } else if (!has_nw && !is_last) {
+                    sub_a = dn_wy_pp_submit_hmx(p, 0u, p->heads_a, cur_a0, DN_HMX_OP_H1_FULL, 0u, 0);
+                }
             }
 
             h_seq = next_h_seq;
             cur_a = cur_a_n;
             cur_b = cur_b_n;
         }
+    }
 
-        /* Wave 3C-2 + Wave 4C (G-FUSE): Pack L2-hot o_chunk_l2 -> SSM_OUT TILE32 or FITQ-t4 act_u8 & clean! */
+    /* 2c. Final-chunk G-FUSE Epilogue (pack + clean final chunk n_chunks - 1 ONCE!) */
+    if (fuse_any) {
+        const uint32_t last_c  = n_chunks - 1u;
+        const uint32_t last_t0 = last_c * 64u;
+        const uint32_t last_bt = p->batch_k - last_t0;
         if (sj->fuse_u8) {
-            dn_gfuse_pack_chunk_u8(sj, c, t0, bt, wid, nw);
-#ifdef __hexagon__
-            if (sj->clean_act_u8) {
-                if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
-                /* Clean chunk c's 2 x 128 KiB act_u8 slabs in parallel across nw workers while L2-hot! */
-                const uint32_t lines_per_slab = 1024u; /* 128 KiB / 128 B */
-                const uint32_t tot_lines      = 2u * lines_per_slab;
-                const uint32_t lpw            = (tot_lines + nw - 1u) / nw;
-                const uint32_t l0             = wid * lpw;
-                const uint32_t l1             = (l0 + lpw < tot_lines) ? (l0 + lpw) : tot_lines;
-                if (l0 < l1) {
-                    if (l0 < lines_per_slab) {
-                        const uint32_t e0 = (l1 < lines_per_slab) ? l1 : lines_per_slab;
-                        uint8_t *s0 = sj->act_u8_ddr + (size_t)c * 131072u + (size_t)l0 * 128u;
-                        q4_dcache_clean(s0, (size_t)(e0 - l0) * 128u);
-                    }
-                    if (l1 > lines_per_slab) {
-                        const uint32_t s1_i = (l0 > lines_per_slab) ? (l0 - lines_per_slab) : 0u;
-                        const uint32_t e1_i = l1 - lines_per_slab;
-                        uint8_t *s1 = sj->act_u8_ddr + (size_t)n_chunks * 131072u
-                                    + (size_t)c * 131072u + (size_t)s1_i * 128u;
-                        q4_dcache_clean(s1, (size_t)(e1_i - s1_i) * 128u);
-                    }
-                }
-            }
-#endif
+            dn_gfuse_pack_chunk_u8(sj, last_c, last_t0, last_bt, wid, nw);
         } else if (sj->fuse_fitq) {
-            dn_gfuse_pack_chunk_fitq(sj, c, t0, bt, wid, nw, &local_max_l2);
-#ifdef __hexagon__
-            if (sj->clean_act_u8) {
-                if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
-                /* Clean chunk c's contiguous 256 KiB FITQ-t4 act_crot_ddr slab in parallel while L2-hot! */
-                const uint32_t tot_lines = 2048u; /* 256 KiB / 128 B */
-                const uint32_t lpw       = (tot_lines + nw - 1u) / nw;
-                const uint32_t l0        = wid * lpw;
-                const uint32_t l1        = (l0 + lpw < tot_lines) ? (l0 + lpw) : tot_lines;
-                if (l0 < l1) {
-                    uint8_t *s0 = sj->act_u8_ddr + (size_t)c * 262144u + (size_t)l0 * 128u;
-                    q4_dcache_clean(s0, (size_t)(l1 - l0) * 128u);
-                }
-            }
-#endif
+            dn_gfuse_pack_chunk_fitq(sj, last_c, last_t0, last_bt, wid, nw, &local_max_l2);
         }
+#ifdef __hexagon__
+        if (sj->clean_act_u8) {
+            if (gdn_barrier_sync(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+            dn_gfuse_clean_chunk_act(sj, last_c, n_chunks, wid, nw);
+        }
+#endif
     }
     if (sj->fuse_fitq && wid < 16u) {
         sj->w_max_l2_a[wid] = local_max_l2;
