@@ -2005,8 +2005,9 @@ static bool fb_extract_json_sha256(const char *json, const char *key, uint8_t ou
     p++;
     for (uint32_t i = 0u; i < 32u; i++) {
         int hi = fb_hex_nibble(p[2u * i]);
+        if (hi < 0) return false;
         int lo = fb_hex_nibble(p[2u * i + 1u]);
-        if (hi < 0 || lo < 0) return false;
+        if (lo < 0) return false;
         out[i] = (uint8_t)((hi << 4) | lo);
     }
     return (p[64] == '"');
@@ -2026,7 +2027,9 @@ static bool fb_q4ep_file_looks_valid(const char *path) {
     if (nr != 6u) return false;
     if (hdr[0] != 0x50453451u || hdr[1] != 1u || hdr[2] != 64u ||
         hdr[3] == 0u || hdr[4] == 0u) return false;
-    uint64_t need = 64ULL + (uint64_t)hdr[3] * (uint64_t)hdr[4] * 8ULL;
+    uint64_t n_tot = (uint64_t)hdr[3] * (uint64_t)hdr[4];
+    if (n_tot == 0ULL || n_tot > (uint64_t)UINT32_MAX / 8ULL) return false;
+    uint64_t need = 64ULL + n_tot * 8ULL;
     return ((uint64_t)st.st_size == need);
 }
 
@@ -13056,10 +13059,12 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
              *   3. Genuinely frequency-tiered .q4rm (rm_is_freq_tiered): enforce lo25/hi50 >= 1.25.
              *   4. Auto-discovered generic legacy .q4p on non-tiered permuted .q4rm w/o Q4EP:
              *      skip generic V6-B filename to avoid preloading random experts. */
+            const char *force_mm = getenv("Q4_FORCE_PROFILE_MISMATCH");
+            const bool allow_mm = (force_mm && strcmp(force_mm, "1") == 0);
+            const uint8_t *exp_perm_sha = (!allow_mm && eng->rm_has_perm_sha256)
+                                        ? eng->rm_perm_sha256 : NULL;
             bool prof_has_perm_sha = false;
             if (eng->rm_is_clustered && local.expert_profile_in && local.expert_profile_in[0]) {
-                const char *force_mm = getenv("Q4_FORCE_PROFILE_MISMATCH");
-                const bool allow_mm = (force_mm && strcmp(force_mm, "1") == 0);
                 uint8_t prof_sha[32];
                 (void)q4_ecache_inspect_profile_perm_sha256(local.expert_profile_in,
                                                             prof_sha, &prof_has_perm_sha);
@@ -13126,7 +13131,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     if (q4_ecache_load_profile_permuted_ex(
                             eng->ecache, local.expert_profile_in,
                             perm_n2o, perm_n2o ? total_exp : 0u,
-                            eng->rm_has_perm_sha256 ? eng->rm_perm_sha256 : NULL,
+                            exp_perm_sha,
                             false, 0.70, false) == 0) {
                         freq_seeded = true;
                     }
@@ -13276,7 +13281,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 int loaded = q4_ecache_load_profile_permuted_ex(
                     eng->ecache, local.expert_profile_in,
                     perm_n2o, perm_n2o ? total_exp : 0u,
-                    eng->rm_has_perm_sha256 ? eng->rm_perm_sha256 : NULL,
+                    exp_perm_sha,
                     true, eff_pin_frac, local.fast_resume_async_t2);
                 if (loaded > 0) profile_loaded = loaded;
                 if (local.verbose) {

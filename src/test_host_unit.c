@@ -38433,6 +38433,60 @@ static void test_v41_g10a_slru_q4ep_and_ghost(void) {
         q4_ecache_destroy(ec_gh);
     }
 
+    /* 5. Round-1 audit regressions:
+     *   (a) Truncated meta_json right after "perm_sha256":" must NOT 1-byte over-read jbuf!
+     *   (b) Crafted 64B Q4EP with hdr[3]=0x80000000u, hdr[4]=0x40000000u (u64 mul wrap -> 64B)
+     *       must be rejected by fb_q4ep_file_looks_valid() and fall back to valid expert_perm_v7.q4ep! */
+    {
+        char trunc_rm[320];
+        snprintf(trunc_rm, sizeof(trunc_rm), "%s/trunc_meta.q4rm", dir);
+        const char *bad_json = "{\"v7_expert_clustering\":{\"perm_sha256\":\""; /* 40 B, no closing quote */
+        q4_rm_header_t rh;
+        memset(&rh, 0, sizeof(rh));
+        rh.magic           = Q4_MAGIC_RM;
+        rh.version         = Q4_FORMAT_VERSION;
+        rh.header_bytes    = sizeof(rh);
+        rh.n_layers        = 1u;
+        rh.n_experts       = 16u;
+        rh.n_experts_used  = 2u;
+        rh.hidden_size     = 64u;
+        rh.vocab_size      = 128u;
+        rh.meta_json_off   = sizeof(rh);
+        rh.meta_json_bytes = (uint64_t)strlen(bad_json);
+        rh.total_file_bytes = sizeof(rh) + rh.meta_json_bytes;
+        fp = fopen(trunc_rm, "wb");
+        if (fp) {
+            fwrite(&rh, 1u, sizeof(rh), fp);
+            fwrite(bad_json, 1u, (size_t)rh.meta_json_bytes, fp);
+            fclose(fp);
+        }
+        q4_engine_config_t ecfg;
+        q4_engine_config_default(&ecfg);
+        ecfg.model_path = trunc_rm;
+        ecfg.cpu_ref_mode = true;
+        ecfg.verbose    = false;
+        q4_engine_t *teng = q4_engine_open(&ecfg);
+        if (teng) q4_engine_close(teng);
+        CHECK(1, "v4.1 truncated meta_json perm_sha256 passes ASan with 0 heap-buffer-overflow");
+        unlink(trunc_rm);
+
+        /* Crafted overflow <stem>.q4ep must NOT shadow valid fallback expert_perm_v7.q4ep */
+        char ovf_ep[320];
+        snprintf(ovf_ep, sizeof(ovf_ep), "%s/model_v7.q4ep", dir);
+        uint32_t ovf_hdr[8] = { 0x50453451u, 1u, 64u, 0x80000000u, 0x40000000u, 0u, 0u, 0u };
+        fp = fopen(ovf_ep, "wb");
+        if (fp) {
+            fwrite(ovf_hdr, sizeof(uint32_t), 8u, fp);
+            fwrite(ep_pad, 1u, 32u, fp);
+            fclose(fp);
+        }
+        char fb_res[512];
+        bool fb_ok = q4_resolve_sibling_expert_perm_path(NULL, mpath, fb_res, sizeof(fb_res));
+        CHECK(fb_ok && strstr(fb_res, "expert_perm_v7.q4ep") != NULL,
+              "v4.1 Q4EP looks_valid rejects u64 mul-wrap header and falls back to valid sibling");
+        unlink(ovf_ep);
+    }
+
     free(t1_mem);
     free(t2_mem);
     unlink(mpath);

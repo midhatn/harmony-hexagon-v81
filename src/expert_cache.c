@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sys/mman.h>
 #endif
@@ -6621,6 +6622,12 @@ int q4_ecache_load_q4ep_perm(const char *path,
 
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size != 64ULL + (uint64_t)payload_bytes) {
+        fclose(f);
+        return -1;
+    }
     uint32_t hdr[8];
     uint8_t  pad[32];
     if (fread(hdr, sizeof(uint32_t), 8u, f) != 8u || fread(pad, 1u, 32u, f) != 32u) {
@@ -6644,10 +6651,8 @@ int q4_ecache_load_q4ep_perm(const char *path,
         return -1;
     }
     size_t got = fread(payload, 1u, payload_bytes, f);
-    uint8_t extra = 0u;
-    size_t tail = fread(&extra, 1u, 1u, f);
     fclose(f);
-    if (got != payload_bytes || tail != 0u) {
+    if (got != payload_bytes) {
         free(payload);
         return -1;
     }
