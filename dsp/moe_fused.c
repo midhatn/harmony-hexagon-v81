@@ -6054,6 +6054,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         }
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     }
+                    moe_reset_layer_qcache(ctx);
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
@@ -6070,6 +6071,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         }
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     }
+                    moe_reset_layer_qcache(ctx);
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
@@ -7505,6 +7507,7 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             (void)q4_dma_wait_all(dma);
             ctx->dma_busy_moe = 0;
             if (err_rc != Q4_OK) {
+                moe_reset_layer_qcache(ctx);
                 if (slots && dyn_hits_pinned) {
                     for (uint32_t hi = fail_hi; hi < n_hits; ++hi) {
                         const moe_group_t *gh = &groups[hit_list[hi]];
@@ -7585,11 +7588,34 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 }
                 ebase = ctx->host_exp_fn(ctx->host_exp_user, layer_id, gc->expert_id, edc,
                                          ctx->host_exp_scratch[0], ctx->host_exp_cap);
-                if (!ebase) return Q4_ERR_MISS_IO_FAIL;
+                if (!ebase) {
+                    moe_reset_layer_qcache(ctx);
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; ++rhi) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
+                    return Q4_ERR_MISS_IO_FAIL;
+                }
             } else {
 #ifdef __hexagon__
                 if (q4_va_is_ext40(gc->ddr_va)) {
-                    moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    moe_reset_layer_qcache(ctx);
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; ++rhi) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
                     return Q4_ERR_MISS_IO_FAIL;
                 }
 #endif

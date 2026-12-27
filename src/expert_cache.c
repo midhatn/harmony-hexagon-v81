@@ -10496,14 +10496,20 @@ bool q4_ecache_profile_matches_clustered(const char *path,
     double sum_lo = 0.0, sum_hi = 0.0;
     uint64_t cnt_lo = 0ULL, cnt_hi = 0ULL;
     for (uint32_t l = 0u; l < copy_layers; l++) {
-        const uint32_t base = l * n_experts;
+        const size_t base = (size_t)l * (size_t)n_experts;
         for (uint32_t e = 0u; e < q_lo; e++) {
-            sum_lo += (double)freqs[base + e];
-            cnt_lo++;
+            const size_t idx = base + (size_t)e;
+            if (idx < (size_t)n_total) {
+                sum_lo += (double)freqs[idx];
+                cnt_lo++;
+            }
         }
         for (uint32_t e = q_hi; e < n_experts; e++) {
-            sum_hi += (double)freqs[base + e];
-            cnt_hi++;
+            const size_t idx = base + (size_t)e;
+            if (idx < (size_t)n_total) {
+                sum_hi += (double)freqs[idx];
+                cnt_hi++;
+            }
         }
     }
     free(freqs);

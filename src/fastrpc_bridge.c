@@ -13069,7 +13069,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                                                                rm_freq_probs, total_exp,
                                                                true, 0.70,
                                                                local.fast_resume_async_t2);
-                if (cl_loaded > 0) profile_loaded = cl_loaded;
                 if (local.verbose && cl_loaded >= 0) {
                     fprintf(stderr,
                             "[q4-npu] clustered_prewarm: preloaded %d warm experts (%s) from built-in V7 clustered hot tiers\n",

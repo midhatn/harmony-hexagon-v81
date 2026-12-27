@@ -123,6 +123,7 @@ typedef struct {
 
 static sim_miss_feeder_t g_feeder;
 #ifndef __hexagon__
+static pthread_mutex_t g_feeder_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_feeder_stop = 0;
 static int g_feeder_active = 0;
 static pthread_t g_feeder_thr;
@@ -130,7 +131,8 @@ static pthread_t g_feeder_thr;
 static void *host_feeder_main(void *arg) {
     (void)arg;
     while (!__atomic_load_n(&g_feeder_stop, __ATOMIC_ACQUIRE)) {
-        if (__atomic_load_n(&g_feeder_active, __ATOMIC_ACQUIRE) && g_feeder.mb) {
+        pthread_mutex_lock(&g_feeder_mu);
+        if (g_feeder_active && g_feeder.mb) {
             q4_miss_mailbox_t *mb = g_feeder.mb;
             uint64_t req = __atomic_load_n(&mb->dsp_req_seq, __ATOMIC_ACQUIRE);
             if (req != 0ULL) {
@@ -159,6 +161,7 @@ static void *host_feeder_main(void *arg) {
                 }
             }
         }
+        pthread_mutex_unlock(&g_feeder_mu);
         usleep(150);
     }
     return NULL;
@@ -167,8 +170,8 @@ static void *host_feeder_main(void *arg) {
 
 static void feeder_reset(q4_miss_mailbox_t *mb, uint32_t batch_release, int inject_zero_va) {
 #ifndef __hexagon__
-    __atomic_store_n(&g_feeder_active, 0, __ATOMIC_RELEASE);
-    usleep(400);
+    pthread_mutex_lock(&g_feeder_mu);
+    g_feeder_active = 0;
 #endif
     memset(&g_feeder, 0, sizeof(g_feeder));
     g_feeder.mb             = mb;
@@ -177,13 +180,20 @@ static void feeder_reset(q4_miss_mailbox_t *mb, uint32_t batch_release, int inje
     if (mb) {
         memset(mb, 0, sizeof(*mb));
     }
+#ifndef __hexagon__
+    pthread_mutex_unlock(&g_feeder_mu);
+#endif
 }
 
 static void feeder_arm(uint32_t n_exp, const uint8_t *const *exp_base) {
+#ifndef __hexagon__
+    pthread_mutex_lock(&g_feeder_mu);
+#endif
     for (uint32_t e = 0u; e < n_exp && e < 16u; ++e) g_feeder.exp_base[e] = exp_base[e];
     g_feeder.n_exp = n_exp;
 #ifndef __hexagon__
-    __atomic_store_n(&g_feeder_active, 1, __ATOMIC_RELEASE);
+    g_feeder_active = 1;
+    pthread_mutex_unlock(&g_feeder_mu);
 #endif
 }
 
