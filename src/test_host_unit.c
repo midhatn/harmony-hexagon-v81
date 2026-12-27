@@ -38698,6 +38698,56 @@ static void test_v41_speed_bomb_d_lookahead_and_io(void) {
         free(t2_mem);
     }
 
+    /* 3b. PR #275 P1 Regression: Burst prefetch (DRAIN=0, no quiescent flush) MUST preserve
+     *     pf_queue backpressure & free-slot demand headroom so immediate q4_ecache_serve_mailbox
+     *     NEVER stalls 500 ms or fails with ENOSPC (28)! */
+    {
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 12u * exp_sz) == 0 && t1_mem != NULL, "#476 P1 repro alloc T1");
+        CHECK(posix_memalign(&t2_mem, 4096u, 12u * exp_sz) == 0 && t2_mem != NULL, "#476 P1 repro alloc T2");
+        if (t1_mem && t2_mem) {
+            q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem, .dsp_addr = 0x10000000ULL,  .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 12u * exp_sz };
+            q4_rpc_chunk_desc_t t2_ch = { .host_ptr = (uint8_t *)t2_mem, .dsp_addr = 0x110000000ULL, .dmabuf_fd = -1, .region_id = 1u, .size_bytes = 12u * exp_sz };
+            q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 4, NULL);
+            CHECK(ec != NULL, "#476 P1 repro create 12+12 ecache (4T)");
+            if (ec) {
+                (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+                q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                q4_ecache_set_prefetch(ec, 4u);
+
+                /* 10 sequential burst prefetch calls on cold cache WITHOUT quiescent flush (DRAIN=0) */
+                const uint16_t burst_e[4] = { 0u, 1u, 2u, 3u };
+                uint32_t tot_pf = 0u;
+                for (uint32_t l = 0u; l < 10u; l++) {
+                    tot_pf += q4_ecache_prefetch_layer(ec, l, burst_e, 4u);
+                }
+                /* Immediate demand mailbox wave of 4 cold experts on layer 11 -> MUST succeed with 0 ENOSPC! */
+                q4_miss_mailbox_t mb;
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 11u;
+                mb.batch_k  = 1u;
+                mb.n_misses = 4u;
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    mb.entries[i].layer_id  = 11u;
+                    mb.entries[i].expert_id = (uint16_t)(4u + i);
+                }
+                mb.dsp_req_seq = 1u;
+                uint64_t t_mb0 = q4_now_ns();
+                int mb_rc = q4_ecache_serve_mailbox(ec, &mb);
+                uint64_t mb_ms = (q4_now_ns() - t_mb0) / 1000000ULL;
+                CHECK(tot_pf > 0u && tot_pf <= 12u && mb_rc == 0 &&
+                      mb.host_err_count == 0u && mb.host_last_errno == 0 &&
+                      mb.host_ready_bitmap[0] == 0x0FULL && mb_ms < 250ULL,
+                      "#476 P1 burst prefetch (DRAIN=0) preserves backpressure & demand headroom (0 ENOSPC, 0 500ms stall)");
+                q4_ecache_release_dma40_pins(ec);
+                q4_ecache_drain_prefetch(ec);
+                q4_ecache_destroy(ec);
+            }
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
     /* 4. MobiInfer #476: Demand-over-prefetch preemption & worker cap (0 HOL-blocking!) */
     {
         int fdr = open(fpath, O_RDONLY);

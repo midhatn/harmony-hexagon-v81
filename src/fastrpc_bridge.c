@@ -9241,12 +9241,14 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
     const uint32_t rem_waiters = eng->ring_active_waiters;
     pthread_mutex_unlock(&eng->ring_mu);
 
-    if (owned_adpf) {
+    if (owned_adpf || rem_waiters == 0u) {
         pthread_mutex_lock(&eng->stat_mu);
-        if (eng->adpf == owned_adpf && eng->owns_adpf) {
-            q4_adpf_hint_report_work(owned_adpf, dur_ns);
+        if (eng->adpf && eng->owns_adpf) {
+            if (owned_adpf == eng->adpf) {
+                q4_adpf_hint_report_work(eng->adpf, dur_ns);
+            }
             if (rem_waiters == 0u) {
-                q4_adpf_hint_end_work(owned_adpf);
+                q4_adpf_hint_end_work(eng->adpf);
             }
         }
         pthread_mutex_unlock(&eng->stat_mu);

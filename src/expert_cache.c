@@ -4753,7 +4753,8 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     }
     /* Stage-3b (#83/#476): Post-wave bounded cross-layer prefetch runs AFTER demand_active==0
      * and enqueues strictly onto pf_queue so demand misses always preempt it! */
-    if (rc == 0 && ec->prefetch_max > 0u && mb->layer_id + 1u < ec->num_layers) {
+    if (rc == 0 && ec->prefetch_max > 0u &&
+        mb->layer_id < ec->num_layers && mb->layer_id + 1u < ec->num_layers) {
         uint32_t next_l = mb->layer_id + 1u;
         uint16_t hints[8];
         uint32_t nh = 0u;
@@ -7975,21 +7976,67 @@ uint32_t q4_ecache_get_prefetch(const q4_expert_cache_t *ec) {
     return ec ? ec->prefetch_max : 0u;
 }
 
+/* MobiInfer #476 / PR #275: Demand-headroom guard for speculative free-slot prefetch.
+ * Speculative prefetch slots carry needs_dmabuf_sync != 0 until quiescent flush (making
+ * them non-evictable mid-token). Never let speculative prefetch drain the final free slots
+ * of a class unless enough non-busy evictable slots already exist in that class to absorb
+ * an incoming demand miss wave without ENOSPC! Caller holds ec->mu. */
+static bool ec_prefetch_has_demand_headroom_locked(const q4_expert_cache_t *ec,
+                                                   bool is_t2,
+                                                   uint32_t ci) {
+    if (!ec || ci >= ec->num_classes) return false;
+    const ec_class_t *cl = is_t2 ? &ec->t2_cls[ci] : &ec->t1_cls[ci];
+    if (cl->free_list.count == 0u || cl->total_slots == 0u) return false;
+    uint32_t reserve = (cl->total_slots >= 8u) ? (cl->total_slots / 2u) : (cl->total_slots / 4u);
+    if (reserve < 1u) reserve = 1u;
+    if (reserve > Q4_TOP_K_EXPERTS) reserve = Q4_TOP_K_EXPERTS;
+    if (cl->free_list.count > reserve) return true;
+
+    uint32_t evictable = 0u;
+    if (is_t2) {
+        for (uint32_t cur = cl->prob.tail;
+             cur != EC_INVALID_SLOT && evictable < reserve;
+             cur = ec->t2_slots[cur].prev) {
+            if (!t2_slot_busy_dsp(ec, cur)) evictable++;
+        }
+        for (uint32_t cur = cl->prot.tail;
+             cur != EC_INVALID_SLOT && evictable < reserve;
+             cur = ec->t2_slots[cur].prev) {
+            if (!t2_slot_busy_dsp(ec, cur)) evictable++;
+        }
+    } else {
+        for (uint32_t cur = cl->prob.tail;
+             cur != EC_INVALID_SLOT && evictable < reserve;
+             cur = ec->t1_slots[cur].prev) {
+            if (!t1_slot_busy_dsp(ec, cur)) evictable++;
+        }
+        for (uint32_t cur = cl->prot.tail;
+             cur != EC_INVALID_SLOT && evictable < reserve;
+             cur = ec->t1_slots[cur].prev) {
+            if (!t1_slot_busy_dsp(ec, cur)) evictable++;
+        }
+    }
+    return ((cl->free_list.count - 1u) + evictable) >= reserve;
+}
+
 uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
                                   uint32_t target_layer,
                                   const uint16_t *hint_experts,
                                   uint32_t n_hints) {
     if (!ec || target_layer >= ec->num_layers || ec->prefetch_max == 0u) return 0u;
 
-    /* MobiInfer #476: Never let speculative prefetch compete with active or queued demand misses! */
+    /* MobiInfer #476: Never let speculative prefetch compete with active/queued demand misses
+     * OR exceed bounded pf_queue backpressure (num_threads * 2 in-flight + queued)! */
     if (atomic_load_explicit(&ec->demand_active, memory_order_acquire) > 0u) {
         atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1u, memory_order_relaxed);
         return 0u;
     }
     pthread_mutex_lock(&ec->q_mu);
-    size_t qlen = ec->q_count;
+    const size_t qlen  = ec->q_count;
+    const size_t pflen = ec->pf_q_count + (size_t)ec->pf_running;
     pthread_mutex_unlock(&ec->q_mu);
-    if (qlen > 0u) {
+    const size_t pf_limit = (size_t)(ec->num_threads > 0 ? ec->num_threads : 1) * 2u;
+    if (qlen > 0u || pflen >= pf_limit) {
         atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1u, memory_order_relaxed);
         return 0u;
     }
@@ -8003,6 +8050,7 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
 
     uint32_t cap = ec->prefetch_max;
     if (cap > 8u) cap = 8u;
+    if ((size_t)cap > pf_limit - pflen) cap = (uint32_t)(pf_limit - pflen);
     uint16_t chosen[8];
     uint32_t n_ch = 0u;
     uint32_t base_key = target_layer * ec->experts_per_layer;
@@ -8054,9 +8102,9 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
         uint32_t ci  = ec->key_class[key];
         bool placed  = false;
 
-        /* Prefer FREE Tier-2 host RAM slots first (zero Tier-1 eviction; feeds Path-3 6T NEON!) */
+        /* Prefer FREE Tier-2 host RAM slots first (zero Tier-1 eviction, preserving demand headroom!) */
         for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
-            if (ec->t2_cls[c].free_list.count > 0 && ec_ensure_deferred_cap_locked(ec, 1u)) {
+            if (ec_prefetch_has_demand_headroom_locked(ec, true, c) && ec_ensure_deferred_cap_locked(ec, 1u)) {
                 uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[c].free_list);
                 ec_t2_slot_t *ts = &ec->t2_slots[tid];
                 const bool need_ioctl = ec_need_dmabuf_sync(ec) && (ts->dmabuf_fd >= 0);
@@ -8090,9 +8138,9 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
                 placed = true;
             }
         }
-        /* Otherwise use FREE Tier-1 staging/dynamic slots only (never evict live Tier-1 hits!) */
+        /* Otherwise use FREE Tier-1 staging/dynamic slots only (preserving demand headroom & 0 PROT evictions!) */
         for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
-            if (ec->t1_cls[c].free_list.count > 0 && ec_ensure_deferred_cap_locked(ec, 1u)) {
+            if (ec_prefetch_has_demand_headroom_locked(ec, false, c) && ec_ensure_deferred_cap_locked(ec, 1u)) {
                 uint32_t sid = t1l_pop_front(ec->t1_slots, &ec->t1_cls[c].free_list);
                 ec_slot_t *s = &ec->t1_slots[sid];
                 const bool need_ioctl = ec_need_dmabuf_sync(ec) && (s->dmabuf_fd >= 0);
@@ -10315,25 +10363,30 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
                                                 uint32_t n_cands) {
     if (!ec || !cands || n_cands == 0u) return 0u;
 
-    /* MobiInfer #476: Never let speculative lookahead compete with active or queued demand misses */
+    /* MobiInfer #476: Never let speculative lookahead compete with active/queued demand misses
+     * OR exceed bounded pf_queue backpressure (num_threads * 2 in-flight + queued)! */
     if (atomic_load_explicit(&ec->demand_active, memory_order_acquire) > 0u) {
         atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1ULL, memory_order_relaxed);
         return 0u;
     }
     pthread_mutex_lock(&ec->q_mu);
     const size_t demand_qlen = ec->q_count;
+    const size_t pflen       = ec->pf_q_count + (size_t)ec->pf_running;
     pthread_mutex_unlock(&ec->q_mu);
-    if (demand_qlen > 0u) {
+    const size_t pf_limit = (size_t)(ec->num_threads > 0 ? ec->num_threads : 1) * 2u;
+    if (demand_qlen > 0u || pflen >= pf_limit) {
         atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1ULL, memory_order_relaxed);
         return 0u;
     }
 
     ec_io_task_t tasks[Q4_ML_TOP_K * 2u];
     uint32_t n_tasks = 0u;
+    uint32_t max_enq = Q4_ML_TOP_K * 2u;
+    if ((size_t)max_enq > pf_limit - pflen) max_enq = (uint32_t)(pf_limit - pflen);
     const bool want_ioctl = ec_need_dmabuf_sync(ec);
 
     pthread_mutex_lock(&ec->mu);
-    for (uint32_t i = 0u; i < n_cands && n_tasks < (Q4_ML_TOP_K * 2u); i++) {
+    for (uint32_t i = 0u; i < n_cands && n_tasks < max_enq; i++) {
         const uint32_t lid = (uint32_t)cands[i].layer_id;
         const uint32_t eid = (uint32_t)cands[i].expert_id;
         if (lid >= ec->num_layers || eid >= ec->experts_per_layer) continue;
@@ -10356,9 +10409,9 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
         if (ci >= ec->num_classes) continue;
         bool placed = false;
 
-        /* Prefer FREE T2 slots at probationary tail (cold_admit=1, prefetched=1) */
+        /* Prefer FREE T2 slots at probationary tail (preserving demand headroom!) */
         for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
-            if (ec->t2_cls[c].free_list.count > 0u && ec_ensure_deferred_cap_locked(ec, 1u)) {
+            if (ec_prefetch_has_demand_headroom_locked(ec, true, c) && ec_ensure_deferred_cap_locked(ec, 1u)) {
                 uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[c].free_list);
                 ec_t2_slot_t *ts = &ec->t2_slots[tid];
                 const bool need_sync = want_ioctl && (ts->dmabuf_fd >= 0);
@@ -10393,9 +10446,9 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
                 placed = true;
             }
         }
-        /* Fallback to FREE T1 slots at probationary tail (never evict live T1!) */
+        /* Fallback to FREE T1 slots at probationary tail (preserving demand headroom & 0 PROT evictions!) */
         for (uint32_t c = ci; c < ec->num_classes && !placed; c++) {
-            if (ec->t1_cls[c].free_list.count > 0u && ec_ensure_deferred_cap_locked(ec, 1u)) {
+            if (ec_prefetch_has_demand_headroom_locked(ec, false, c) && ec_ensure_deferred_cap_locked(ec, 1u)) {
                 uint32_t sid = t1l_pop_front(ec->t1_slots, &ec->t1_cls[c].free_list);
                 ec_slot_t *s = &ec->t1_slots[sid];
                 const bool need_sync = want_ioctl && (s->dmabuf_fd >= 0);
