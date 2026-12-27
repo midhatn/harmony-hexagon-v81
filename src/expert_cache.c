@@ -26,6 +26,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -457,6 +458,19 @@ struct q4_expert_cache {
     _Atomic uint64_t    stat_preadv_runs;
     _Atomic uint64_t    stat_preadv_syscalls_saved;
     _Atomic uint64_t    stat_preadv_reqs_coalesced;
+
+    /* v4.1: Cancellable, demand-yielding background T2 warm-fill (leaves T1 100% free &
+     * preserves >=12.5% T2 headroom; never blocks TTFT or q4_ecache_drain_prefetch!) */
+    pthread_t           bg_warm_thread;
+    pthread_mutex_t     bg_warm_mu;
+    pthread_cond_t      bg_warm_cv;
+    bool                bg_warm_sync_init;
+    bool                bg_warm_started;
+    _Atomic bool        bg_warm_stop;
+    _Atomic uint32_t    bg_warm_hint_layer;
+    _Atomic uint32_t    demand_active;
+    _Atomic uint64_t    stat_bg_warm_loaded;
+    _Atomic uint64_t    stat_bg_warm_yields;
 };
 
 _Static_assert(sizeof(_Atomic uint8_t) == 1u, "l1d_state must be exact 1 byte per expert");
@@ -1878,6 +1892,14 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     pthread_cond_init(&ec->q_cv, NULL);
     pthread_mutex_init(&ec->done_mu, NULL);
     pthread_cond_init(&ec->done_cv, NULL);
+    pthread_mutex_init(&ec->bg_warm_mu, NULL);
+    pthread_cond_init(&ec->bg_warm_cv, NULL);
+    ec->bg_warm_sync_init = true;
+    atomic_init(&ec->bg_warm_stop, false);
+    atomic_init(&ec->bg_warm_hint_layer, 0u);
+    atomic_init(&ec->demand_active, 0u);
+    atomic_init(&ec->stat_bg_warm_loaded, 0ULL);
+    atomic_init(&ec->stat_bg_warm_yields, 0ULL);
 
     ec->q_cap = 512;
     ec->queue = (ec_io_task_t *)malloc(ec->q_cap * sizeof(ec_io_task_t));
@@ -2545,8 +2567,11 @@ void q4_ecache_set_gpu_idle(q4_expert_cache_t *ec) {
     q4_tier2_gpu_set_idle(ec->t2_gpu);
 }
 
+void q4_ecache_stop_bg_warm_fill(q4_expert_cache_t *ec);
+
 void q4_ecache_destroy(q4_expert_cache_t *ec) {
     if (!ec) return;
+    q4_ecache_stop_bg_warm_fill(ec);
     if (ec->t2_gpu) { q4_tier2_gpu_destroy(ec->t2_gpu); ec->t2_gpu = NULL; }
     if (ec->t2_eng) { q4_tier2_destroy(ec->t2_eng); ec->t2_eng = NULL; }
     if (ec->queue) {
@@ -2564,6 +2589,11 @@ void q4_ecache_destroy(q4_expert_cache_t *ec) {
         pthread_cond_destroy(&ec->done_cv);
         free(ec->queue);
         free(ec->pf_queue);
+    }
+    if (ec->bg_warm_sync_init) {
+        pthread_mutex_destroy(&ec->bg_warm_mu);
+        pthread_cond_destroy(&ec->bg_warm_cv);
+        ec->bg_warm_sync_init = false;
     }
     free(ec->deferred_slots);
     free(ec->pending_sh_pub);
@@ -4335,12 +4365,20 @@ static bool ec_try_coalesced_ufs_preadv(q4_expert_cache_t *ec,
 }
 
 /* Serve canonical include/q4_ipc.h incremental miss mailbox */
+static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, uint64_t req_seq);
+
 int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     if (!ec || !mb) return -1;
     uint64_t req_seq = __atomic_load_n(&mb->dsp_req_seq, __ATOMIC_ACQUIRE);
     uint64_t ack_seq = __atomic_load_n(&mb->host_ack_seq, __ATOMIC_RELAXED);
     if (req_seq == ack_seq) return 0;
+    atomic_fetch_add_explicit(&ec->demand_active, 1u, memory_order_acq_rel);
+    int rc = ec_serve_mailbox_inner(ec, mb, req_seq);
+    atomic_fetch_sub_explicit(&ec->demand_active, 1u, memory_order_acq_rel);
+    return rc;
+}
 
+static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, uint64_t req_seq) {
     uint32_t n = mb->n_misses;
     if (n > Q4_MAX_MISSES_PER_LAYER) n = Q4_MAX_MISSES_PER_LAYER;
 
@@ -6501,10 +6539,18 @@ static void ec_preload_flush_and_publish(q4_expert_cache_t *ec,
     if (out_err) *out_err = n_err;
 }
 
+static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
+                                      const uint64_t *freqs,
+                                      uint32_t n_total,
+                                      bool preload_now,
+                                      double pin_fraction,
+                                      bool async_t2);
+
 int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
                               bool preload_now, double pin_fraction,
                               bool async_t2) {
     if (!ec || !path) return -1;
+    if (preload_now) q4_ecache_stop_bg_warm_fill(ec);
     const uint32_t n_total = ec->num_experts_total;
     if (n_total == 0u) return -1;
     FILE *f = fopen(path, "rb");
@@ -6538,16 +6584,29 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
 
+    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction, async_t2);
+    free(freqs);
+    return rc;
+}
+
+static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
+                                      const uint64_t *freqs,
+                                      uint32_t n_total,
+                                      bool preload_now,
+                                      double pin_fraction,
+                                      bool async_t2) {
+    if (!ec || !freqs || n_total == 0u || n_total != ec->num_experts_total) return -1;
+    if (preload_now) q4_ecache_stop_bg_warm_fill(ec);
+
     if (pin_fraction < 0.0) pin_fraction = 0.0;
     if (pin_fraction > 0.85) pin_fraction = 0.85;
 
     pthread_mutex_lock(&ec->mu);
     for (uint32_t i = 0; i < n_total; i++) ec->key_freq[i] = freqs[i];
     pthread_mutex_unlock(&ec->mu);
-    if (!preload_now) { free(freqs); return 0; }
+    if (!preload_now) return 0;
 
     ec_rank_item_t *items = ec_build_ranked_items(ec, freqs, n_total);
-    free(freqs);
     if (!items) return -1;
 
     uint32_t pinnable_t1 = (ec->t1_total > ec->t1_staging_slots) ? (ec->t1_total - ec->t1_staging_slots) : 0u;
@@ -6876,6 +6935,7 @@ uint32_t q4_ecache_layer_wave_cap(const q4_expert_cache_t *ec, uint32_t layer_id
 
 int q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2) {
     if (!ec) return -1;
+    q4_ecache_stop_bg_warm_fill(ec);
     pthread_mutex_lock(&ec->mu);
     if (!ec_can_fit_all_locked(ec)) {
         pthread_mutex_unlock(&ec->mu);
@@ -8804,7 +8864,8 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
         return 0ULL;
     }
 
-    /* 1. Drain all background prefetch, D0.5 staging, wave pins & GPU DMA-BUF refs first! */
+    /* 1. Stop background T2 warm-fill & drain all prefetch, D0.5 staging, wave pins & GPU DMA-BUF refs first! */
+    q4_ecache_stop_bg_warm_fill(ec);
     q4_ecache_d05_cancel_all(ec);
     /* #205 [C5-EC-1]: Wait for every in-flight D0.5 worker slot and queued task to drain
      * strictly before draining prefetch and unmapping DMA-BUF slabs (prevents DMA-BUF UAF
@@ -10102,4 +10163,675 @@ int q4_ecache_read_batch_coalesced(q4_expert_cache_t *ec,
     atomic_fetch_add_explicit(&ec->stat_preadv_reqs_coalesced, (uint64_t)st.total_reqs, memory_order_relaxed);
     if (out_stats) *out_stats = st;
     return rc;
+}
+
+/* ============================================================================
+ * v4.1: Cancellable, Demand-Yielding Background Tier-2 Warm-Fill
+ *   - Eliminates cold empty Tier-2 RAM (4+ GiB sitting 99% empty on partial-fit
+ *     unprofiled runs!) with zero TTFT stall and zero q4_ecache_drain_prefetch block.
+ *   - Strictly non-evicting: leaves 100% of T1 free and preserves >=12.5% (min 64
+ *     slots on full-size classes) of T2 free per class for live misses & oracle PF.
+ *   - Reads into a private aligned bounce buffer outside ec->mu, yielding immediately
+ *     whenever ec->demand_active > 0 so live UFS 4.1 demand reads keep 100% IOPS.
+ *   - Admits completed slots at EC_SEG_PROB tail (cold_admit=1, prefetched=1) and
+ *     registers them in deferred_slots[] for quiescent sh_slots/sh_lookup publish.
+ * ============================================================================ */
+
+typedef struct ec_bg_warm_item {
+    uint32_t key;
+    uint32_t ci;
+    uint64_t file_offset;
+    uint32_t read_bytes;
+} ec_bg_warm_item_t;
+
+static int cmp_bg_warm_off(const void *pa, const void *pb) {
+    const ec_bg_warm_item_t *a = (const ec_bg_warm_item_t *)pa;
+    const ec_bg_warm_item_t *b = (const ec_bg_warm_item_t *)pb;
+    if (a->file_offset < b->file_offset) return -1;
+    if (a->file_offset > b->file_offset) return 1;
+    return (a->key < b->key) ? -1 : ((a->key > b->key) ? 1 : 0);
+}
+
+static inline uint32_t ec_bg_warm_class_reserve(uint32_t total_slots) {
+    if (total_slots == 0u) return 0u;
+    uint32_t res = total_slots / 8u; /* 12.5% free headroom */
+    if (res < 64u) {
+        res = (total_slots >= 256u) ? 64u : ((total_slots + 3u) / 4u);
+    }
+    if (res == 0u) res = 1u;
+    return res;
+}
+
+static void ec_bg_warm_sleep_ms(q4_expert_cache_t *ec, long ms) {
+    if (!ec || !ec->bg_warm_sync_init) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    while (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&ec->bg_warm_mu);
+    if (!atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire)) {
+        (void)pthread_cond_timedwait(&ec->bg_warm_cv, &ec->bg_warm_mu, &ts);
+    }
+    pthread_mutex_unlock(&ec->bg_warm_mu);
+}
+
+static void *ec_bg_warm_thread_fn(void *arg) {
+    q4_expert_cache_t *ec = (q4_expert_cache_t *)arg;
+    if (!ec || ec->num_layers == 0u || ec->experts_per_layer == 0u) return NULL;
+
+    uint32_t *layer_cur = (uint32_t *)calloc(ec->num_layers, sizeof(uint32_t));
+    if (!layer_cur) return NULL;
+
+    uint8_t *bounce = NULL;
+    size_t   bounce_cap = 0u;
+    enum { BG_WARM_BATCH = 8u };
+
+    while (!atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire)) {
+        if (atomic_load_explicit(&ec->demand_active, memory_order_acquire) > 0u) {
+            atomic_fetch_add_explicit(&ec->stat_bg_warm_yields, 1ULL, memory_order_relaxed);
+            ec_bg_warm_sleep_ms(ec, 1L);
+            continue;
+        }
+
+        ec_bg_warm_item_t batch[BG_WARM_BATCH];
+        uint32_t n_batch = 0u;
+        uint32_t picked_cls[EC_MAX_CLASSES] = {0};
+        uint32_t res_cls[EC_MAX_CLASSES] = {0};
+
+        pthread_mutex_lock(&ec->mu);
+        if (ec->all_experts_pinned || ec->t2_mode != Q4_T2_DMA40 ||
+            !ec->t2_slots || ec->t2_total == 0u) {
+            pthread_mutex_unlock(&ec->mu);
+            break;
+        }
+        bool any_room = false;
+        for (uint32_t c = 0u; c < ec->num_classes; c++) {
+            res_cls[c] = ec_bg_warm_class_reserve(ec->t2_cls[c].total_slots);
+            if (ec->t2_cls[c].free_list.count > res_cls[c]) any_room = true;
+        }
+        if (any_room) {
+            uint32_t start_l = atomic_load_explicit(&ec->bg_warm_hint_layer, memory_order_acquire);
+            if (start_l >= ec->num_layers) start_l %= ec->num_layers;
+            for (uint32_t off = 0u; off < ec->num_layers && n_batch < BG_WARM_BATCH; off++) {
+                uint32_t l = (start_l + off) % ec->num_layers;
+                uint32_t base_k = l * ec->experts_per_layer;
+                while (layer_cur[l] < ec->experts_per_layer && n_batch < BG_WARM_BATCH) {
+                    uint32_t e = layer_cur[l]++;
+                    uint32_t k = base_k + e;
+                    if (k >= ec->num_experts_total) break;
+                    uint32_t sz = ec->locs[k].aligned_size;
+                    if (sz == 0u) continue;
+                    if (ec->key_to_t1[k] != EC_INVALID_SLOT ||
+                        ec->key_to_t2[k] != EC_INVALID_SLOT) continue;
+                    uint32_t ci = ec->key_class[k];
+                    if (ci >= ec->num_classes) continue;
+                    if (ec->t2_cls[ci].free_list.count <= res_cls[ci] + picked_cls[ci]) continue;
+                    batch[n_batch].key         = k;
+                    batch[n_batch].ci          = ci;
+                    batch[n_batch].file_offset = ec->locs[k].file_offset;
+                    batch[n_batch].read_bytes  = sz;
+                    picked_cls[ci]++;
+                    n_batch++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&ec->mu);
+
+        if (n_batch == 0u) break; /* Full target headroom reached or all layers swept */
+        if (n_batch > 1u) {
+            qsort(batch, n_batch, sizeof(ec_bg_warm_item_t), cmp_bg_warm_off);
+        }
+
+        for (uint32_t bi = 0u; bi < n_batch; bi++) {
+            if (atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire)) break;
+            while (!atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire) &&
+                   atomic_load_explicit(&ec->demand_active, memory_order_acquire) > 0u) {
+                atomic_fetch_add_explicit(&ec->stat_bg_warm_yields, 1ULL, memory_order_relaxed);
+                ec_bg_warm_sleep_ms(ec, 1L);
+            }
+            if (atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire)) break;
+
+            const ec_bg_warm_item_t *it = &batch[bi];
+            uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, it->read_bytes);
+            if (!bb) break;
+
+            const uint64_t t0 = q4_now_ns();
+            ssize_t r = pread_full(ec->fd, bb, it->read_bytes, it->file_offset, ec->o_direct);
+            atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, q4_now_ns() - t0, memory_order_relaxed);
+            if (r != (ssize_t)it->read_bytes) continue;
+            atomic_fetch_add_explicit(&ec->stat_ufs_bytes, (uint64_t)r, memory_order_relaxed);
+            if (atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire)) break;
+
+            /* Reserve 1 free T2 slot only AFTER verified UFS bytes are already in RAM! */
+            uint32_t tid = EC_INVALID_SLOT;
+            uint8_t *dst_ptr = NULL;
+            int32_t  dfd = -1;
+            pthread_mutex_lock(&ec->mu);
+            if (!atomic_load_explicit(&ec->bg_warm_stop, memory_order_acquire) &&
+                !ec->all_experts_pinned && ec->t2_mode == Q4_T2_DMA40 &&
+                ec->t2_slots && ec->t2_total > 0u &&
+                ec->key_to_t1[it->key] == EC_INVALID_SLOT &&
+                ec->key_to_t2[it->key] == EC_INVALID_SLOT &&
+                it->ci < ec->num_classes) {
+                ec_class_t *tcl = &ec->t2_cls[it->ci];
+                uint32_t res_now = ec_bg_warm_class_reserve(tcl->total_slots);
+                if (tcl->free_list.count > res_now) {
+                    uint32_t cand = t2l_pop_front(ec->t2_slots, &tcl->free_list);
+                    if (cand != EC_INVALID_SLOT && cand < ec->t2_total) {
+                        ec_t2_slot_t *ts = &ec->t2_slots[cand];
+                        if (ts->seg != EC_SEG_DETACHED && ts->host_ptr != NULL &&
+                            ts->stride_bytes >= it->read_bytes &&
+                            q4_va_is_ext40(ts->dsp_addr)) {
+                            ts->expert_key        = it->key;
+                            ts->in_flight         = 1u;
+                            ts->prefetched        = 1u;
+                            ts->cold_admit        = 1u;
+                            ts->freq              = 0u;
+                            ts->decay_score       = 0.0;
+                            ts->seg               = EC_SEG_PROB;
+                            ts->needs_dmabuf_sync = 0u;
+                            t2l_push_back(ec->t2_slots, &tcl->prob, cand);
+                            ec->key_to_t2[it->key] = cand;
+                            ec->t2_used++;
+                            atomic_store_explicit(&ec->t2_ready[cand], 0u, memory_order_relaxed);
+                            tid     = cand;
+                            dst_ptr = ts->host_ptr;
+                            dfd     = ts->dmabuf_fd;
+                        } else {
+                            t2l_push_back(ec->t2_slots, &tcl->free_list, cand);
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&ec->mu);
+
+            if (tid == EC_INVALID_SLOT) continue;
+
+            /* Fast memory-to-memory copy (~15 us) cannot fail -> t2_ready always reaches 1u! */
+            ec_copy_nt(dst_ptr, bb, it->read_bytes);
+            ec_arm64_dsb_osh();
+
+            pthread_mutex_lock(&ec->mu);
+            ec_t2_slot_t *ts = &ec->t2_slots[tid];
+            const bool need_ioctl = ec_need_dmabuf_sync(ec) && (dfd >= 0);
+            ts->needs_dmabuf_sync = need_ioctl ? 1u : 2u;
+            if (ec_ensure_deferred_cap_locked(ec, 1u)) {
+                ec_deferred_slot_t *df = &ec->deferred_slots[ec->deferred_cnt++];
+                df->is_t2     = 1u;
+                df->slot_id   = tid;
+                df->dmabuf_fd = dfd;
+            }
+            if (ts->in_flight > 0u) ts->in_flight--;
+            ec_l1d_sync_key_locked(ec, it->key);
+            atomic_store_explicit(&ec->t2_ready[tid], 1u, memory_order_release);
+            pthread_mutex_unlock(&ec->mu);
+
+            pthread_mutex_lock(&ec->done_mu);
+            pthread_cond_broadcast(&ec->done_cv);
+            pthread_mutex_unlock(&ec->done_mu);
+
+            atomic_fetch_add_explicit(&ec->stat_bg_warm_loaded, 1ULL, memory_order_relaxed);
+        }
+    }
+
+    free(bounce);
+    free(layer_cur);
+    return NULL;
+}
+
+void q4_ecache_hint_active_layer(q4_expert_cache_t *ec, uint32_t layer_id) {
+    if (!ec || ec->num_layers == 0u) return;
+    if (layer_id >= ec->num_layers) layer_id %= ec->num_layers;
+    atomic_store_explicit(&ec->bg_warm_hint_layer, layer_id, memory_order_release);
+}
+
+int q4_ecache_start_bg_warm_fill(q4_expert_cache_t *ec) {
+    if (!ec || ec->fd < 0 || !ec->bg_warm_sync_init) return 0;
+    pthread_mutex_lock(&ec->mu);
+    const bool eligible = (!ec->bg_warm_started &&
+                           !ec->all_experts_pinned &&
+                           !ec_can_fit_all_locked(ec) &&
+                           ec->t2_mode == Q4_T2_DMA40 &&
+                           ec->t2_slots != NULL &&
+                           ec->t2_total > 0u &&
+                           ec->t2_used == 0u &&
+                           ec_t2_has_dsp_va_locked(ec));
+    if (!eligible) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0;
+    }
+    atomic_store_explicit(&ec->bg_warm_stop, false, memory_order_release);
+    if (pthread_create(&ec->bg_warm_thread, NULL, ec_bg_warm_thread_fn, ec) != 0) {
+        pthread_mutex_unlock(&ec->mu);
+        return -1;
+    }
+    ec->bg_warm_started = true;
+    pthread_mutex_unlock(&ec->mu);
+    return 1;
+}
+
+void q4_ecache_stop_bg_warm_fill(q4_expert_cache_t *ec) {
+    if (!ec || !ec->bg_warm_sync_init) return;
+    pthread_mutex_lock(&ec->mu);
+    bool was_started = ec->bg_warm_started;
+    pthread_t thr = ec->bg_warm_thread;
+    ec->bg_warm_started = false;
+    pthread_mutex_unlock(&ec->mu);
+    if (!was_started) return;
+
+    pthread_mutex_lock(&ec->bg_warm_mu);
+    atomic_store_explicit(&ec->bg_warm_stop, true, memory_order_release);
+    pthread_cond_broadcast(&ec->bg_warm_cv);
+    pthread_mutex_unlock(&ec->bg_warm_mu);
+
+    (void)pthread_join(thr, NULL);
+}
+
+void q4_ecache_bg_warm_stats(const q4_expert_cache_t *ec,
+                             uint64_t *out_loaded,
+                             uint64_t *out_yields) {
+    if (out_loaded) *out_loaded = ec ? atomic_load_explicit(&ec->stat_bg_warm_loaded, memory_order_relaxed) : 0ULL;
+    if (out_yields) *out_yields = ec ? atomic_load_explicit(&ec->stat_bg_warm_yields, memory_order_relaxed) : 0ULL;
+}
+
+/* ============================================================================
+ * v4.1 (Bug B-4): Clustered V7-FITQ2 Profile Guard, Built-In Clustered Hot-Tier
+ * Prewarm, and Zipf-Aware Tier-1 Reslicing
+ *   - Detects un-permuted .q4p profiles loaded onto super-clustered .q4rm packs
+ *     (lo25%/hi50% mean frequency ratio < 1.25x -> warns and falls back to
+ *     clustered hot-tier prewarm instead of preloading ~7,300 random experts!).
+ *   - Prewarms clustered hot tiers (embedded non-uniform freq_prob when aligned,
+ *     else monotonic clustered tiers 0..15 | 16..47 | 48..111 | 112..255).
+ *   - Re-slices Tier-1 size-class budgets proportionally to Zipf-ranked hot
+ *     experts BEFORE staging/T2 attach so precious 32-bit T1 VA holds hot FQ3/
+ *     FQ4 experts instead of being locked into cold 592 KiB FQ1P5 slots!
+ * ============================================================================ */
+
+bool q4_ecache_profile_matches_clustered(const char *path,
+                                         uint32_t n_layers,
+                                         uint32_t n_experts,
+                                         double *out_lo_hi_ratio) {
+    if (out_lo_hi_ratio) *out_lo_hi_ratio = 0.0;
+    if (!path || !path[0] || n_layers == 0u || n_experts < 8u) return false;
+    const uint64_t n_total64 = (uint64_t)n_layers * (uint64_t)n_experts;
+    if (n_total64 == 0ULL || n_total64 > (1ULL << 24)) return false;
+    const uint32_t n_total = (uint32_t)n_total64;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+
+    uint64_t *freqs = (uint64_t *)calloc(n_total, sizeof(uint64_t));
+    if (!freqs) { fclose(f); return false; }
+
+    uint32_t copy_layers = n_layers;
+    q4_profile_header_t h;
+    if (fread(&h, sizeof(h), 1u, f) == 1u &&
+        h.magic == Q4_MAGIC_PROFILE &&
+        h.header_bytes == sizeof(q4_profile_header_t)) {
+        if (h.n_layers == 0u || h.n_experts != n_experts) {
+            free(freqs); fclose(f); return false;
+        }
+        if (h.n_layers < copy_layers) copy_layers = h.n_layers;
+        size_t need = (size_t)copy_layers * (size_t)n_experts;
+        if (need > n_total || fread(freqs, sizeof(uint64_t), need, f) != need) {
+            free(freqs); fclose(f); return false;
+        }
+    } else {
+        if (fseek(f, 0, SEEK_SET) != 0) { free(freqs); fclose(f); return false; }
+        uint32_t *tmp32 = (uint32_t *)malloc((size_t)n_total * sizeof(uint32_t));
+        if (!tmp32 || fread(tmp32, sizeof(uint32_t), n_total, f) != n_total) {
+            free(tmp32); free(freqs); fclose(f); return false;
+        }
+        for (uint32_t i = 0u; i < n_total; i++) freqs[i] = tmp32[i];
+        free(tmp32);
+    }
+    (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
+    fclose(f);
+
+    const uint32_t q_lo = n_experts / 4u;
+    const uint32_t q_hi = n_experts / 2u;
+    double sum_lo = 0.0, sum_hi = 0.0;
+    uint64_t cnt_lo = 0ULL, cnt_hi = 0ULL;
+    for (uint32_t l = 0u; l < copy_layers; l++) {
+        const size_t base = (size_t)l * (size_t)n_experts;
+        for (uint32_t e = 0u; e < q_lo; e++) {
+            const size_t idx = base + (size_t)e;
+            if (idx < (size_t)n_total) {
+                sum_lo += (double)freqs[idx];
+                cnt_lo++;
+            }
+        }
+        for (uint32_t e = q_hi; e < n_experts; e++) {
+            const size_t idx = base + (size_t)e;
+            if (idx < (size_t)n_total) {
+                sum_hi += (double)freqs[idx];
+                cnt_hi++;
+            }
+        }
+    }
+    free(freqs);
+
+    if (cnt_lo == 0ULL || cnt_hi == 0ULL) return false;
+    const double mean_lo = sum_lo / (double)cnt_lo;
+    const double mean_hi = sum_hi / (double)cnt_hi;
+    if (mean_lo <= 0.0) {
+        if (out_lo_hi_ratio) *out_lo_hi_ratio = 0.0;
+        return false;
+    }
+    if (mean_hi <= 0.0) {
+        if (out_lo_hi_ratio) *out_lo_hi_ratio = 999.0;
+        return true;
+    }
+    const double ratio = mean_lo / mean_hi;
+    if (out_lo_hi_ratio) *out_lo_hi_ratio = ratio;
+    return (ratio >= 1.25);
+}
+
+int q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec,
+                                   const float *freq_probs,
+                                   uint32_t n_probs,
+                                   bool preload_now,
+                                   double pin_fraction,
+                                   bool async_t2) {
+    if (!ec || ec->num_experts_total == 0u || ec->experts_per_layer == 0u) return -1;
+    const uint32_t n_total = ec->num_experts_total;
+    const uint32_t E       = ec->experts_per_layer;
+
+    uint64_t *freqs = (uint64_t *)calloc(n_total, sizeof(uint64_t));
+    if (!freqs) return -1;
+
+    bool use_probs = false;
+    float max_p = 0.0f;
+    if (freq_probs && n_probs >= n_total) {
+        bool all_valid = true;
+        float min_p = FLT_MAX;
+        double sum_lo = 0.0, sum_hi = 0.0;
+        uint64_t cnt_lo = 0ULL, cnt_hi = 0ULL;
+        const uint32_t q_lo = (E >= 8u) ? (E / 4u) : 0u;
+        const uint32_t q_hi = (E >= 8u) ? (E / 2u) : 0u;
+        for (uint32_t k = 0u; k < n_total; k++) {
+            float p = freq_probs[k];
+            if (!isfinite(p) || p < 0.0f) { all_valid = false; break; }
+            if (p > max_p) max_p = p;
+            if (p < min_p) min_p = p;
+            if (E >= 8u) {
+                uint32_t e = k % E;
+                if (e < q_lo) { sum_lo += (double)p; cnt_lo++; }
+                else if (e >= q_hi) { sum_hi += (double)p; cnt_hi++; }
+            }
+        }
+        if (all_valid && max_p > 0.0f && max_p > min_p * 1.05f) {
+            if (E < 8u || cnt_lo == 0ULL || cnt_hi == 0ULL) {
+                use_probs = true;
+            } else {
+                double m_lo = sum_lo / (double)cnt_lo;
+                double m_hi = sum_hi / (double)cnt_hi;
+                if (m_lo > 0.0 && (m_hi <= 0.0 || (m_lo / m_hi) >= 1.25)) {
+                    use_probs = true;
+                }
+            }
+        }
+    }
+
+    if (use_probs) {
+        const double inv_max = 1000000.0 / (double)max_p;
+        for (uint32_t k = 0u; k < n_total; k++) {
+            double scaled = (double)freq_probs[k] * inv_max;
+            uint64_t w = (scaled > 0.0) ? (uint64_t)(scaled + 0.5) : 0ULL;
+            freqs[k] = 1ULL + w;
+        }
+    } else {
+        /* Monotonic clustered hot-tier Zipf weights matching cluster_v7_experts.py
+         * exact super-cluster tiers: [0..15] | [16..47] | [48..111] | [112..255]. */
+        const uint32_t t0 = (E >= 16u) ? (E / 16u) : 1u;
+        const uint32_t t1 = (E >= 16u) ? ((3u * E) / 16u) : ((E >= 4u) ? (E / 4u) : E);
+        const uint32_t t2 = (E >= 16u) ? ((7u * E) / 16u) : ((E >= 2u) ? (E / 2u) : E);
+        for (uint32_t l = 0u; l < ec->num_layers; l++) {
+            const uint32_t base = l * E;
+            for (uint32_t e = 0u; e < E && (base + e) < n_total; e++) {
+                uint64_t w;
+                if (e < t0) {
+                    w = 10000ULL - ((uint64_t)e * 3000ULL) / (t0 ? t0 : 1u);
+                } else if (e < t1) {
+                    uint32_t span = (t1 > t0) ? (t1 - t0) : 1u;
+                    w = 4000ULL - ((uint64_t)(e - t0) * 1500ULL) / span;
+                } else if (e < t2) {
+                    uint32_t span = (t2 > t1) ? (t2 - t1) : 1u;
+                    w = 1500ULL - ((uint64_t)(e - t1) * 700ULL) / span;
+                } else {
+                    uint32_t span = (E > t2) ? (E - t2) : 1u;
+                    w = 400ULL - ((uint64_t)(e - t2) * 350ULL) / span;
+                    if (w == 0ULL) w = 1ULL;
+                }
+                freqs[base + e] = w;
+            }
+        }
+    }
+
+    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction, async_t2);
+    free(freqs);
+    return rc;
+}
+
+uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
+                                   const q4_rpc_chunk_desc_t *chunks,
+                                   uint32_t num_chunks) {
+    if (!ec || !chunks || num_chunks == 0u) return 0u;
+
+    pthread_mutex_lock(&ec->mu);
+    if (ec->num_classes <= 1u || !ec->owns_ready_words ||
+        ec->t1_used != 0u || ec->t1_pinned != 0u || ec->t1_staging_slots != 0u ||
+        ec->t2_slots != NULL || ec->sh_slots != NULL || ec->bg_warm_started) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+    bool has_prof = false;
+    for (uint32_t i = 0u; i < ec->num_experts_total; i++) {
+        if (ec->key_freq[i] > 0ULL) { has_prof = true; break; }
+    }
+    if (!has_prof) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+
+    ec_rank_item_t *ranked = ec_build_ranked_items(ec, ec->key_freq, ec->num_experts_total);
+    if (!ranked) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+
+    uint32_t class_counts[EC_MAX_CLASSES] = {0};
+    for (uint32_t i = 0u; i < ec->num_experts_total; i++) {
+        class_counts[ec->key_class[i]]++;
+    }
+
+    uint64_t total_chunk_bytes = 0ULL;
+    uint32_t max_possible = 0u;
+    const uint32_t min_stride = ec->t1_cls[0].stride_bytes;
+    for (uint32_t ch = 0u; ch < num_chunks; ch++) {
+        total_chunk_bytes += chunks[ch].size_bytes;
+        max_possible += (uint32_t)(chunks[ch].size_bytes / min_stride) + 1u;
+    }
+    if (total_chunk_bytes < min_stride || max_possible == 0u) {
+        free(ranked);
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+
+    /* 1. Reserve small floor per populated class (capped at 25% of T1 bytes so small test
+     *    buffers stay Zipf-dominated while real 1.34 GiB SM8850 T1 guarantees >=2 slots/class). */
+    uint32_t rem_target[EC_MAX_CLASSES] = {0};
+    uint32_t res_credit[EC_MAX_CLASSES] = {0};
+    uint64_t used_b = 0ULL;
+    const uint32_t min_per_cls = (ec->num_classes > 4u) ? 2u : 4u;
+    const uint64_t res_cap_b   = total_chunk_bytes / 4ULL;
+    for (uint32_t r = 0u; r < min_per_cls; r++) {
+        for (uint32_t c = 0u; c < ec->num_classes; c++) {
+            if (rem_target[c] >= class_counts[c]) continue;
+            uint64_t st = ec->t1_cls[c].stride_bytes;
+            if (used_b + st <= total_chunk_bytes && (r == 0u || used_b + st <= res_cap_b)) {
+                rem_target[c]++;
+                res_credit[c]++;
+                used_b += st;
+            }
+        }
+    }
+
+    /* 2. Walk Zipf-ranked hot experts and size T1 classes to hold the hottest working set! */
+    for (uint32_t i = 0u; i < ec->num_experts_total; i++) {
+        if (ranked[i].freq == 0ULL) break;
+        const uint32_t ci = ec->key_class[ranked[i].key];
+        if (res_credit[ci] > 0u) {
+            res_credit[ci]--;
+            continue;
+        }
+        if (rem_target[ci] >= class_counts[ci]) continue;
+        const uint64_t st = ec->t1_cls[ci].stride_bytes;
+        if (used_b + st <= total_chunk_bytes) {
+            rem_target[ci]++;
+            used_b += st;
+            if (total_chunk_bytes - used_b < (uint64_t)min_stride) break;
+        }
+    }
+    free(ranked);
+
+    /* 3. Distribute any leftover T1 bytes proportionally among remaining unplaced experts. */
+    if (total_chunk_bytes > used_b + (uint64_t)min_stride) {
+        uint64_t left_b = total_chunk_bytes - used_b;
+        uint64_t left_d = 0ULL;
+        uint32_t unplaced[EC_MAX_CLASSES] = {0};
+        for (uint32_t c = 0u; c < ec->num_classes; c++) {
+            unplaced[c] = (class_counts[c] > rem_target[c]) ? (class_counts[c] - rem_target[c]) : 0u;
+            left_d += (uint64_t)unplaced[c] * (uint64_t)ec->t1_cls[c].stride_bytes;
+        }
+        if (left_d > 0ULL) {
+            for (uint32_t c = 0u; c < ec->num_classes; c++) {
+                double frac = ((double)unplaced[c] * (double)ec->t1_cls[c].stride_bytes) / (double)left_d;
+                uint32_t add = (uint32_t)((frac * (double)left_b) / (double)ec->t1_cls[c].stride_bytes);
+                if (add > unplaced[c]) add = unplaced[c];
+                rem_target[c] += add;
+            }
+        }
+    }
+
+    ec_slot_t *new_slots = (ec_slot_t *)calloc(max_possible, sizeof(ec_slot_t));
+    if (!new_slots) {
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+
+    ec_class_t new_cls[EC_MAX_CLASSES];
+    memset(new_cls, 0, sizeof(new_cls));
+    for (uint32_t c = 0u; c < ec->num_classes; c++) {
+        new_cls[c].stride_bytes = ec->t1_cls[c].stride_bytes;
+        ecl_init(&new_cls[c].free_list);
+        ecl_init(&new_cls[c].prob);
+        ecl_init(&new_cls[c].prot);
+    }
+
+    uint32_t cur_slot = 0u;
+    uint64_t rem_chunk_bytes = total_chunk_bytes;
+    for (uint32_t ch = 0u; ch < num_chunks; ch++) {
+        const q4_rpc_chunk_desc_t *cd = &chunks[ch];
+        size_t mis = (size_t)((uintptr_t)cd->host_ptr & 4095u);
+        size_t off = mis ? (4096u - mis) : 0u;
+        uint32_t ch_quota[EC_MAX_CLASSES] = {0};
+        double share = (rem_chunk_bytes > 0ULL)
+                     ? ((double)cd->size_bytes / (double)rem_chunk_bytes) : 1.0;
+        if (share > 1.0) share = 1.0;
+        for (uint32_t c = 0u; c < ec->num_classes; c++) {
+            if (ch + 1u == num_chunks) {
+                ch_quota[c] = rem_target[c];
+            } else if (rem_target[c] > 0u) {
+                uint32_t q = (uint32_t)ceil((double)rem_target[c] * share);
+                if (q > rem_target[c]) q = rem_target[c];
+                ch_quota[c] = q;
+            }
+        }
+        bool progress = true;
+        while (progress && off < cd->size_bytes) {
+            progress = false;
+            for (int ci = (int)ec->num_classes - 1; ci >= 0; ci--) {
+                uint32_t st = new_cls[ci].stride_bytes;
+                if (ch_quota[ci] > 0u && rem_target[ci] > 0u &&
+                    off + st <= cd->size_bytes && cur_slot < max_possible) {
+                    ec_slot_t *s = &new_slots[cur_slot];
+                    s->slot_id = cur_slot; s->region_id = cd->region_id; s->dmabuf_fd = cd->dmabuf_fd;
+                    s->chunk_offset = (uint32_t)off; s->stride_bytes = st;
+                    s->host_ptr = cd->host_ptr + off; s->dsp_addr = cd->dsp_addr + off;
+                    s->size_class = (uint8_t)ci; s->seg = EC_SEG_NONE;
+                    s->expert_key = EC_INVALID_KEY; s->prev = s->next = EC_INVALID_SLOT;
+                    t1l_push_back(new_slots, &new_cls[ci].free_list, cur_slot);
+                    new_cls[ci].total_slots++;
+                    cur_slot++; off += st; ch_quota[ci]--; rem_target[ci]--; progress = true;
+                }
+            }
+            if (!progress) {
+                for (int ci = (int)ec->num_classes - 1; ci >= 0; ci--) {
+                    uint32_t st = new_cls[ci].stride_bytes;
+                    if (rem_target[ci] > 0u && off + st <= cd->size_bytes && cur_slot < max_possible) {
+                        ec_slot_t *s = &new_slots[cur_slot];
+                        s->slot_id = cur_slot; s->region_id = cd->region_id; s->dmabuf_fd = cd->dmabuf_fd;
+                        s->chunk_offset = (uint32_t)off; s->stride_bytes = st;
+                        s->host_ptr = cd->host_ptr + off; s->dsp_addr = cd->dsp_addr + off;
+                        s->size_class = (uint8_t)ci; s->seg = EC_SEG_NONE;
+                        s->expert_key = EC_INVALID_KEY; s->prev = s->next = EC_INVALID_SLOT;
+                        t1l_push_back(new_slots, &new_cls[ci].free_list, cur_slot);
+                        new_cls[ci].total_slots++;
+                        cur_slot++; off += st; rem_target[ci]--; progress = true;
+                    }
+                }
+            }
+            if (!progress) {
+                for (int ci = (int)ec->num_classes - 1; ci >= 0; ci--) {
+                    uint32_t st = new_cls[ci].stride_bytes;
+                    if (off + st <= cd->size_bytes && cur_slot < max_possible) {
+                        ec_slot_t *s = &new_slots[cur_slot];
+                        s->slot_id = cur_slot; s->region_id = cd->region_id; s->dmabuf_fd = cd->dmabuf_fd;
+                        s->chunk_offset = (uint32_t)off; s->stride_bytes = st;
+                        s->host_ptr = cd->host_ptr + off; s->dsp_addr = cd->dsp_addr + off;
+                        s->size_class = (uint8_t)ci; s->seg = EC_SEG_NONE;
+                        s->expert_key = EC_INVALID_KEY; s->prev = s->next = EC_INVALID_SLOT;
+                        t1l_push_back(new_slots, &new_cls[ci].free_list, cur_slot);
+                        new_cls[ci].total_slots++;
+                        cur_slot++; off += st; progress = true;
+                        break;
+                    }
+                }
+            }
+        }
+        rem_chunk_bytes = (rem_chunk_bytes > cd->size_bytes) ? (rem_chunk_bytes - cd->size_bytes) : 0ULL;
+    }
+
+    if (cur_slot == 0u) {
+        free(new_slots);
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+
+    _Atomic uint32_t *new_ready = (_Atomic uint32_t *)calloc(cur_slot, sizeof(_Atomic uint32_t));
+    if (!new_ready) {
+        free(new_slots);
+        pthread_mutex_unlock(&ec->mu);
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < cur_slot; i++) atomic_init(&new_ready[i], 0u);
+
+    free(ec->t1_slots);
+    free((void *)ec->ready_words);
+    ec->t1_slots    = new_slots;
+    ec->ready_words = new_ready;
+    ec->t1_total    = cur_slot;
+    for (uint32_t c = 0u; c < ec->num_classes; c++) {
+        ec->t1_cls[c] = new_cls[c];
+        ec->t1_cls[c].prot_cap = (ec->t1_cls[c].total_slots * 3u) / 4u;
+        if (ec->t1_cls[c].prot_cap == 0u && ec->t1_cls[c].total_slots > 1u) {
+            ec->t1_cls[c].prot_cap = 1u;
+        }
+    }
+    pthread_mutex_unlock(&ec->mu);
+    return cur_slot;
 }

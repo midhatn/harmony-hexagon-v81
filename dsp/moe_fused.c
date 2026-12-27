@@ -1075,8 +1075,42 @@ typedef struct {
     uint8_t       in_signs[256];
     int           valid;        /* 1 once populated for current layer */
     int           can_populate; /* 1 if buf_qkvz slice is valid & non-aliasing */
-    int           persist_layer;/* 1 inside q4_moe_layer_pass_b_csr_ex across miss waves */
+    int           persist_layer;/* 1 inside q4_moe_layer_pass_b_csr_ex / q4_moe_layer_forward across miss waves */
 } moe_layer_u8_cache_t;
+
+/* v4.1 (Bug A-1): Layer-persistent HVX INT8/blk128 activation cache metadata (lives in
+ * moe_fitq_pipe_ws_t alongside gu_xq_all/gu_sc_blk_all so staggered n_rdy=1 miss waves
+ * reuse the 1x/layer FWHT-2048 + quant work instead of re-quantizing all tokens per miss!). */
+typedef struct {
+    const float  *x_in_ptr;
+    uint32_t      batch_k;
+    uint16_t      rot_in;
+    uint16_t      has_signs;
+    uint16_t      b_a8;
+    uint16_t      pad_guc;
+    int           valid;
+    int           persist_layer;
+} moe_layer_gu_cache_t;
+
+/* v4.1 (Bug A-2): Non-blocking streaming miss refill context (wid==0 harvests newly ready
+ * FITQ misses from mb->host_ready_bitmap inside the active pipe to maintain continuous
+ * 75 GB/s uDMA double-buffering & avoid per-miss pool teardown!). */
+typedef struct moe_miss_stream_s {
+    q4_miss_mailbox_t *mb;
+    moe_group_t       *groups;
+    const uint16_t    *miss_list;
+    uint32_t           w_start;
+    uint32_t           w_cnt;
+    uint64_t          *done_mask;        /* [Q4_MISS_BITMAP_WORDS] */
+    uint32_t          *io_remaining;
+    q4_exp_slot_t     *slots;
+    uint32_t           max_slots;
+    uint32_t          *unpin_slots;
+    uint32_t          *io_n_unpin;
+    uint32_t           step_flags;
+    int                allow_offload;
+    uint32_t           streamed_count;
+} moe_miss_stream_t;
 
 typedef struct moe_fitq_layer_pipe_s moe_fitq_layer_pipe_t;
 typedef struct {
@@ -1148,8 +1182,11 @@ struct __attribute__((aligned(128))) moe_fitq_layer_pipe_s {
      * from vslot[0..1]); DDR scratch lives inside ctx->buf_fwht_rot (< 88 KiB, 0 malloc!). */
     int                     use_hmx_moe;
     int                     has_w8a8_expert;
+    int                     has_hvx_expert;
     int                     need_u8_layer_quant;
     moe_layer_u8_cache_t   *u8c;
+    moe_layer_gu_cache_t   *guc;
+    moe_miss_stream_t      *mstream;
     uint8_t                *hmx_act_crot[2];   /* 2 x 128 KiB */
     uint8_t                *hmx_wgt_crot[2];   /* 2 x 1,024 KiB (slot 1 also holds down bias+out!) */
     uint8_t                *hmx_out_crot[2];   /* 2 x 64 KiB */
@@ -1205,8 +1242,10 @@ static inline float moe_pipe_grp_w(const moe_fitq_layer_pipe_t *p,
 typedef struct __attribute__((aligned(128))) moe_fitq_pipe_ws_s {
     moe_fitq_layer_pipe_t pipe;
     moe_layer_u8_cache_t  u8c;
+    moe_layer_gu_cache_t  guc;
     q4_fitq_scratch_t     fq_ws;
     moe_fitq_meta_t       meta[2];
+    uint16_t              stream_hit_list[Q4_NUM_EXPERTS]  __attribute__((aligned(128)));
     float                 tmp_band[4u * 512u]              __attribute__((aligned(128)));
     int8_t                gu_xq_strip[4u * 2048u]          __attribute__((aligned(128)));
     uint8_t               cached_gu_signs[256u]            __attribute__((aligned(128)));
@@ -1431,10 +1470,127 @@ static inline void moe_fitq_quant_one_tok(const float *xt, uint16_t rot_in,
     q4_hvx_quant_vec_i8_sum(xrot_tmp, 2048u, xq_dst, sc_dst, sum_dst);
 }
 
+/* v4.1 (Bug A-2): Non-blocking harvest of newly ready FITQ misses into the active pipe
+ * (called strictly by wid==0u before a barrier; leaves non-FITQ, zero-VA, offloaded, or
+ * HMX-upgrade misses untouched in done_mask for the outer drain loop!). */
+static __attribute__((noinline)) uint32_t moe_miss_stream_poll(moe_fitq_layer_pipe_t *p) {
+    moe_miss_stream_t *ms = p->mstream;
+    if (!ms || !ms->mb || !ms->done_mask || !ms->io_remaining) return 0u;
+    if (*ms->io_remaining == 0u || p->n_hits >= Q4_MAX_MISSES_PER_LAYER || p->n_hits >= Q4_NUM_EXPERTS) {
+        return 0u;
+    }
+    q4_miss_mailbox_t *mb = ms->mb;
+    q4_dcache_invalidate(&mb->host_ack_seq, Q4_IPC_CACHELINE);
+
+    const int want_hmx_cap = ((p->batch_k >= 6u || p->csr_mode) &&
+                              (ms->step_flags & Q4_STEP_FLAG_USE_HMX) != 0u &&
+                              !(ms->step_flags & Q4_STEP_FLAG_REF_C_KERNELS)) ? 1 : 0;
+    uint32_t added = 0u;
+    uint16_t *mut_list = (uint16_t *)(uintptr_t)p->hit_list;
+
+    for (uint32_t w = 0u; w < Q4_MISS_BITMAP_WORDS; ++w) {
+        uint64_t rdy = __atomic_load_n(&mb->host_ready_bitmap[w], __ATOMIC_ACQUIRE);
+        uint64_t off = ms->allow_offload
+                     ? __atomic_load_n(&mb->host_offload_bitmap[w], __ATOMIC_ACQUIRE) : 0ULL;
+        uint64_t avail = (rdy & ~off) & ~ms->done_mask[w];
+        while (avail != 0ULL) {
+            if (p->n_hits >= Q4_MAX_MISSES_PER_LAYER || p->n_hits >= Q4_NUM_EXPERTS) return added;
+            const uint32_t bit = (uint32_t)__builtin_ctzll(avail);
+            const uint32_t mi  = (w << 6) | bit;
+            avail &= (avail - 1ULL);
+            if (mi >= ms->w_cnt) continue;
+
+            q4_dcache_invalidate(&mb->entries[mi], sizeof(q4_miss_entry_t));
+            const q4_miss_entry_t *me = &mb->entries[mi];
+            const uint64_t mva = me->slot_dsp_vaddr;
+            if (mva == 0ULL) continue; /* Leave for outer loop fail-closed error handling! */
+
+            const uint16_t gidx = ms->miss_list[ms->w_start + mi];
+            moe_group_t *gm = &ms->groups[gidx];
+            const q4_expert_desc_t *edm = &p->layer_ed[gm->expert_id];
+            if (!moe_is_pipe_fitq_layout(edm->layout_mode) ||
+                edm->gate_off >= edm->total_bytes ||
+                edm->up_off   >= edm->total_bytes ||
+                edm->down_off >= edm->total_bytes) {
+                continue;
+            }
+#ifdef __hexagon__
+            if (p->can_udma && edm->total_bytes > p->vslot_bytes) continue;
+            const uint8_t *dptr = q4_va_is_ext40(mva) ? NULL : (const uint8_t *)(uintptr_t)mva;
+#else
+            const uint8_t *dptr = (const uint8_t *)(uintptr_t)mva;
+            if (dptr == NULL) continue;
+#endif
+            const uint32_t nt_m = moe_pipe_grp_nt(p, gm);
+            /* Never drag an HMX-eligible miss into a non-HMX pipe or skip 1x u8c populate! */
+            if (!p->use_hmx_moe && want_hmx_cap && nt_m >= 6u) continue;
+            if (p->use_hmx_moe && nt_m >= 17u && p->u8c && p->u8c->can_populate && !p->u8c->valid) {
+                continue;
+            }
+
+            ms->done_mask[w] |= (1ULL << bit);
+            if (*ms->io_remaining > 0u) (*ms->io_remaining)--;
+            if (ms->slots && me->assigned_slot < ms->max_slots &&
+                ms->unpin_slots && ms->io_n_unpin && *ms->io_n_unpin < Q4_NUM_EXPERTS) {
+                ms->unpin_slots[(*ms->io_n_unpin)++] = me->assigned_slot;
+            }
+            gm->ddr_va  = mva;
+            gm->ddr_ptr = dptr;
+            p->fallback_mask[p->n_hits] = 0u;
+            mut_list[p->n_hits++] = gidx;
+            ms->streamed_count++;
+            added++;
+        }
+    }
+    return added;
+}
+
+/* Mid-expert opportunistic uDMA kick into idle vslot[nxt] when streaming misses arrive
+ * while expert hi is computing (hides 100% of vslot[nxt] uDMA behind hi's Down compute!). */
+static inline void moe_miss_stream_try_prefetch_nxt(moe_fitq_layer_pipe_t *p,
+                                                    uint32_t hi, uint32_t nxt) {
+    if (!p->mstream || p->cur_in_vtcm[nxt]) return;
+    if (hi + 1u >= p->n_hits) {
+        if (moe_miss_stream_poll(p) == 0u) return;
+    }
+#ifdef __hexagon__
+    if (hi + 1u < p->n_hits && p->dma && p->can_udma) {
+        const moe_group_t *g1 = &p->groups[p->hit_list[hi + 1u]];
+        const q4_expert_desc_t *ed1 = &p->layer_ed[g1->expert_id];
+        if (g1->ddr_va != 0ULL && ed1->total_bytes <= p->vslot_bytes) {
+            if (q4_dma_copy_async_1d_va64(p->dma, nxt, p->vslot[nxt],
+                                          g1->ddr_va, ed1->total_bytes, 1) == Q4_OK) {
+                p->cur_in_vtcm[nxt] = 1;
+            } else if (q4_va_is_ext40(g1->ddr_va)) {
+                q4_submk_barrier_set_err(&p->bar, Q4_ERR_MISS_IO_FAIL);
+            }
+        }
+    }
+#endif
+}
+
 static inline void moe_fitq_handoff_next(moe_fitq_layer_pipe_t *p, uint32_t hi,
                                          uint32_t cur, uint32_t nxt) {
+    if (p->mstream && hi + 2u >= p->n_hits) {
+        (void)moe_miss_stream_poll(p);
+    }
     if (hi + 1u >= p->n_hits) return;
 #ifdef __hexagon__
+    /* If hi+1 just arrived via streaming refill and wasn't prefetched into vslot[nxt] yet,
+     * kick its uDMA into vslot[nxt] first, then chain dmlink hi+2 onto nxt -> cur! */
+    if (!p->cur_in_vtcm[nxt] && p->dma && p->can_udma) {
+        const moe_group_t *g1s = &p->groups[p->hit_list[hi + 1u]];
+        const q4_expert_desc_t *ed1s = &p->layer_ed[g1s->expert_id];
+        if (g1s->ddr_va != 0ULL && ed1s->total_bytes <= p->vslot_bytes) {
+            if (q4_dma_copy_async_1d_va64(p->dma, nxt, p->vslot[nxt],
+                                          g1s->ddr_va, ed1s->total_bytes, 1) == Q4_OK) {
+                p->cur_in_vtcm[nxt] = 1;
+            } else if (q4_va_is_ext40(g1s->ddr_va)) {
+                q4_submk_barrier_set_err(&p->bar, Q4_ERR_MISS_IO_FAIL);
+                return;
+            }
+        }
+    }
     /* Wave 1K/150 2A-2: vslot[cur] is 100% dead post-Barrier D — dmlink g[hi+2] onto
      * in-flight slot[nxt] BEFORE waiting ONLY for slot[nxt] (continuous 75 GB/s stream!). */
     const int nxt_inflight = p->cur_in_vtcm[nxt];
@@ -2913,6 +3069,7 @@ static __attribute__((noinline)) int moe_fitq_hmx_run_expert(
                 sub_rc = moe_fitq_hmx_submit_ex(p, 0u, p->hmx_act_crot[0], p->hmx_wgt_crot[0],
                                                 p->hmx_out_crot[0], p->hmx_bias_buf[0],
                                                 n_m32, 2048u, 1u, use_w8a8);
+                if (is_last_chunk) moe_miss_stream_try_prefetch_nxt(p, hi, nxt);
             }
             moe_fitq_hmx_prep2_slot(p, m->is_fitq2, m->usrow, m->usrow_f32, 1u, 1u, 1u, bp_u, use_w8a8, wid, nw, unpack_nw_gu);
             if (wid == 0u) moe_fitq_hmx_wait(p, sub_rc);
@@ -3217,8 +3374,12 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     int32_t *acc_pool = p->fq_ws->acc;
     float *my_xrot = p->ctx->worker_dq + (size_t)wid * 12288u;
 
-    /* Prologue: wid==0 dmlinks hi=1 into vslot[1], then waits ONLY on slot 0 and loads meta[0] */
+    /* Prologue: wid==0 harvests any arrived streaming miss, dmlinks hi=1 into vslot[1],
+     * then waits ONLY on slot 0 and loads meta[0] */
     if (wid == 0u) {
+        if (p->mstream && p->n_hits < 2u) {
+            (void)moe_miss_stream_poll(p);
+        }
 #ifdef __hexagon__
         const int g0_inflight = p->cur_in_vtcm[0];
         p->cur_in_vtcm[1] = 0;
@@ -3251,7 +3412,8 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             q4_submk_barrier_set_err(&p->bar, Q4_ERR_MISS_IO_FAIL);
         } else {
             moe_fitq_load_gu_meta(eb0, ed0, p, &p->meta[0]);
-            if (p->meta[0].gu_ok && p->batch_k <= Q4_MAX_BATCH_K) {
+            if (p->meta[0].gu_ok && p->batch_k <= Q4_MAX_BATCH_K &&
+                !p->cached_valid && p->has_hvx_expert) {
                 p->need_layer_quant = 1;
                 p->meta[0].gu_cache_match = 1u;
             }
@@ -3266,7 +3428,7 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
     if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
-    /* Parallel layer-shared x_in[0..batch_k-1] FWHT+quant ONCE for all hit FITQ1/FITQ2 experts! */
+    /* Parallel layer-shared x_in[0..batch_k-1] FWHT+quant ONCE for all hit+miss FITQ experts! */
     if (p->need_layer_quant || p->need_u8_layer_quant) {
         const moe_fitq_meta_t *m0 = &p->meta[0];
         const uint8_t *sg0 = m0->has_g_in ? m0->g_insign : NULL;
@@ -3291,6 +3453,14 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 p->cached_b_a8      = m0->is_fitq2 ? m0->g_b_a8 : 0u;
                 if (m0->has_g_in) memcpy(p->cached_gu_signs, m0->g_insign, 256u);
                 p->cached_valid     = 1;
+                if (p->guc != NULL) {
+                    p->guc->x_in_ptr  = p->x_in;
+                    p->guc->batch_k   = p->batch_k;
+                    p->guc->rot_in    = p->cached_rot_in;
+                    p->guc->has_signs = p->cached_has_signs;
+                    p->guc->b_a8      = p->cached_b_a8;
+                    p->guc->valid     = 1;
+                }
             }
         }
         if (p->need_u8_layer_quant) {
@@ -3456,6 +3626,22 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                               p->blk_acc_tmp + (size_t)wid * 4u * 512u,
                                               p->f32_acc_pool + (size_t)wid * step * 512u,
                                               nb, step, use_hvx_gu, 0u);
+                } else if (nw == 4u) {
+                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                        const uint32_t tid = pass * 4u + wid;
+                        const int is_u     = (tid >= 4u) ? 1 : 0;
+                        const uint32_t sp  = is_u ? (tid - 4u) : tid;
+                        const uint32_t b0  = sp * 4u;
+                        const uint32_t kt0 = b0 * 8u;
+                        const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
+                        const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
+                        q4_fitq2_run_blk128_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                                  cur_xq + (size_t)b0 * 128u, 2048u,
+                                                  cur_sc_blk + b0, cur_sum_blk + b0, 16u,
+                                                  p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                                  p->f32_acc_pool + (size_t)tid * step * 512u,
+                                                  4u, step, use_hvx_gu, 0u);
+                    }
                 } else {
                     for (uint32_t tid = 0u; tid < 8u; tid++) {
                         const int is_u     = (tid >= 4u) ? 1 : 0;
@@ -3504,6 +3690,24 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                     q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
                                       cur_xq + (size_t)kt0 * 16u, 2048u,
                                       acc_pool + (size_t)wid * step * 512u, ktc, step, use_hvx_gu);
+                }
+            } else if (nw == 4u) {
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t tid = pass * 4u + wid;
+                    const int is_u     = (tid >= 4u) ? 1 : 0;
+                    const uint32_t sp  = is_u ? (tid - 4u) : tid;
+                    const uint32_t kt0 = sp * 32u;
+                    const uint32_t nw_m = is_u ? m->u_nw : m->g_nw;
+                    const uint32_t *tp = (is_u ? u_tiles : g_tiles) + (size_t)kt0 * nw_m * 32u;
+                    if (m->is_fitq2) {
+                        q4_fitq2_run_whole_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                                 cur_xq + (size_t)kt0 * 16u, 2048u,
+                                                 acc_pool + (size_t)tid * step * 512u, 32u, step, use_hvx_gu, 0u);
+                    } else {
+                        q4_fitq_run_slice(tp, is_u ? m->hu.code_id : m->hg.code_id,
+                                          cur_xq + (size_t)kt0 * 16u, 2048u,
+                                          acc_pool + (size_t)tid * step * 512u, 32u, step, use_hvx_gu);
+                    }
                 }
             } else {
                 for (uint32_t tid = 0u; tid < 8u; tid++) {
@@ -3588,6 +3792,21 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                         moe_fitq_load_dn_meta(ebase, ed, m);
                     }
                 }
+            } else if (nw == 4u) {
+                const uint32_t total_gu = 2u * step_real;
+                for (uint32_t ti = wid; ti < total_gu; ti += 4u) {
+                    const int is_u   = (ti >= step_real) ? 1 : 0;
+                    const uint32_t s = is_u ? (ti - step_real) : ti;
+                    const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
+                    const float sc_s   = (step == 1u && m->gu_cache_match) ? p->gu_sc_all[tok]  : p->gu_sc_strip[s];
+                    const int32_t sm_s = (step == 1u && m->gu_cache_match) ? p->gu_sum_all[tok] : p->gu_sum_strip[s];
+                    moe_fitq_stage2a_finish_one(p, m, is_u, is_u ? 4u : 0u, 4u, step, s,
+                                                sc_s, sm_s,
+                                                (is_u ? p->u_buf : p->g_buf) + (size_t)s * 512u);
+                }
+                if (t0 == 0u && wid == ((step_real == 1u) ? 2u : 0u)) {
+                    moe_fitq_load_dn_meta(ebase, ed, m);
+                }
             } else { /* nw == 1 portable check */
                 for (uint32_t s = 0u; s < step_real; s++) {
                     const uint32_t tok = moe_pipe_grp_tok(p, grp, t0 + s);
@@ -3600,6 +3819,9 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
+            if (wid == 0u && is_last_strip) {
+                moe_miss_stream_try_prefetch_nxt(p, hi, nxt);
+            }
             if (!m->dn_ok) {
                 if (wid == 0u) {
                     p->fallback_mask[hi] = 1u;
@@ -3703,6 +3925,21 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                                   p->f32_acc_pool + (size_t)slot * step * 512u,
                                                   nb, step, use_hvx_dn, 0u);
                     }
+                } else if (nw == 4u) {
+                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                        const uint32_t tid  = pass * 4u + wid;
+                        const uint32_t band = tid >> 1u;
+                        const uint32_t sp   = tid & 1u;
+                        const uint32_t b0   = sp * 2u;
+                        const uint32_t kt0  = b0 * 8u;
+                        const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
+                        q4_fitq2_run_blk128_slice(tp, m->hd.code_id,
+                                                  p->fq_ws->xq + (size_t)b0 * 128u, 512u,
+                                                  p->dn_sc_blk_strip + b0, p->dn_sum_blk_strip + b0, 4u,
+                                                  p->blk_acc_tmp + (size_t)wid * 4u * 512u,
+                                                  p->f32_acc_pool + (size_t)tid * step * 512u,
+                                                  2u, step, use_hvx_dn, 0u);
+                    }
                 } else {
                     for (uint32_t tid = 0u; tid < 8u; tid++) {
                         const uint32_t band = tid >> 1u;
@@ -3748,6 +3985,21 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                                           acc_pool + (size_t)task * step * 512u, ktc, step, use_hvx_dn);
                     }
                 }
+            } else if (nw == 4u) {
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    const uint32_t tid  = pass * 4u + wid;
+                    const uint32_t band = tid >> 1u;
+                    const uint32_t sp   = tid & 1u;
+                    const uint32_t kt0  = sp * 16u;
+                    const uint32_t *tp  = d_tiles + ((size_t)band * 32u + kt0) * m->d_nw * 32u;
+                    if (m->is_fitq2) {
+                        q4_fitq2_run_whole_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                                 acc_pool + (size_t)tid * step * 512u, 16u, step, use_hvx_dn, 0u);
+                    } else {
+                        q4_fitq_run_slice(tp, m->hd.code_id, p->fq_ws->xq + (size_t)kt0 * 16u, 512u,
+                                          acc_pool + (size_t)tid * step * 512u, 16u, step, use_hvx_dn);
+                    }
+                }
             } else {
                 for (uint32_t tid = 0u; tid < 8u; tid++) {
                     const uint32_t band = tid >> 1u;
@@ -3790,6 +4042,19 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                         const uint32_t b = ti & 3u;
                         const uint32_t s = ti >> 2u;
                         moe_fitq_stage4_finish_band(p, m, grp, b, 3u * b, 3u, step, t0, s, tmp_b, 1);
+                    }
+                } else if (wid == 0u && is_last_strip) {
+                    p->ddr_bytes += ed->total_bytes;
+                    moe_fitq_handoff_next(p, hi, cur, nxt);
+                }
+            } else if (nw == 4u) {
+                if (wid >= 1u) {
+                    const uint32_t total_dn = 4u * step_real;
+                    float *tmp_b = my_xrot;
+                    for (uint32_t ti = wid - 1u; ti < total_dn; ti += 3u) {
+                        const uint32_t b = ti & 3u;
+                        const uint32_t s = ti >> 2u;
+                        moe_fitq_stage4_finish_band(p, m, grp, b, 2u * b, 2u, step, t0, s, tmp_b, 1);
                     }
                 } else if (wid == 0u && is_last_strip) {
                     p->ddr_bytes += ed->total_bytes;
@@ -3880,6 +4145,39 @@ static void moe_u8_cache_setup(q4_engine_ctx_t *ctx, moe_layer_u8_cache_t *u8c,
     u8c->can_populate = 1;
 }
 
+static inline void moe_reset_layer_qcache(q4_engine_ctx_t *ctx) {
+    if (ctx && ctx->buf_fitq_pipe_ws &&
+        ctx->buf_fitq_pipe_ws_bytes >= sizeof(moe_fitq_pipe_ws_t)) {
+        moe_fitq_pipe_ws_t *ws = (moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws;
+        ws->u8c.persist_layer = 0;
+        ws->u8c.valid         = 0;
+        ws->guc.persist_layer = 0;
+        ws->guc.valid         = 0;
+    }
+}
+
+static void moe_setup_layer_qcache(q4_engine_ctx_t *ctx, const float *x_in,
+                                   uint32_t s_tok, uint32_t top_k,
+                                   const float *y_routed, const float *y_slots) {
+    if (!ctx) return;
+    if (ctx->buf_fitq_pipe_ws_bytes < sizeof(moe_fitq_pipe_ws_t) || !ctx->buf_fitq_pipe_ws) {
+        free(ctx->buf_fitq_pipe_ws);
+        ctx->buf_fitq_pipe_ws = moe_alloc_aligned_128(sizeof(moe_fitq_pipe_ws_t));
+        ctx->buf_fitq_pipe_ws_bytes = ctx->buf_fitq_pipe_ws ? sizeof(moe_fitq_pipe_ws_t) : 0u;
+        if (ctx->buf_fitq_pipe_ws) {
+            memset(ctx->buf_fitq_pipe_ws, 0, sizeof(moe_fitq_pipe_ws_t));
+        }
+    }
+    if (ctx->buf_fitq_pipe_ws) {
+        moe_fitq_pipe_ws_t *ws = (moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws;
+        moe_u8_cache_setup(ctx, &ws->u8c, x_in, s_tok, top_k, y_routed, y_slots, 1);
+        memset(&ws->guc, 0, sizeof(ws->guc));
+        ws->guc.x_in_ptr      = x_in;
+        ws->guc.batch_k       = s_tok;
+        ws->guc.persist_layer = 1;
+    }
+}
+
 static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
         q4_engine_ctx_t *ctx, q4_vtcm_arena_t *vtcm, q4_dma_ctx_t *dma,
         int can_udma, const q4_expert_desc_t *layer_ed, const moe_group_t *groups,
@@ -3888,7 +4186,7 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
         uint32_t step_flags, float *y_routed, float *y_slots, uint16_t *slot_mask,
         moe_fnt_xcache_t *fxc, q4_prof_t *prof,
         int csr_mode, const uint32_t *csr_off, const uint16_t *csr_tok_idx,
-        const float *csr_w) {
+        const float *csr_w, moe_miss_stream_t *mstream) {
     if (n_fitq_hits == 0u) return Q4_OK;
     if (ctx->buf_fitq_pipe_ws_bytes < sizeof(moe_fitq_pipe_ws_t) || !ctx->buf_fitq_pipe_ws) {
         free(ctx->buf_fitq_pipe_ws);
@@ -3911,7 +4209,14 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     p->vslot_bytes     = vtcm ? vtcm->moe.expert_buf_bytes : 0u;
     p->layer_ed        = layer_ed;
     p->groups          = groups;
-    p->hit_list        = fitq_hits;
+    if (mstream != NULL && n_fitq_hits <= Q4_NUM_EXPERTS) {
+        memcpy(ws->stream_hit_list, fitq_hits, (size_t)n_fitq_hits * sizeof(uint16_t));
+        p->hit_list = ws->stream_hit_list;
+        p->mstream  = mstream;
+    } else {
+        p->hit_list = fitq_hits;
+        p->mstream  = NULL;
+    }
     p->n_hits          = n_fitq_hits;
     p->x_in            = x_in;
     p->batch_k         = batch_k;
@@ -3946,9 +4251,25 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     p->slot_mask       = slot_mask;
     q4_submk_barrier_init(&p->bar);
 
+    /* v4.1 (Bug A-1): Restore layer-persistent HVX activation cache across hit + miss waves! */
+    if (ws->guc.persist_layer && ws->guc.valid &&
+        ws->guc.x_in_ptr == x_in && ws->guc.batch_k == batch_k &&
+        batch_k <= Q4_MAX_BATCH_K) {
+        p->cached_valid     = 1;
+        p->cached_rot_in    = ws->guc.rot_in;
+        p->cached_has_signs = ws->guc.has_signs;
+        p->cached_b_a8      = ws->guc.b_a8;
+    } else if (!ws->guc.persist_layer || ws->guc.x_in_ptr != x_in || ws->guc.batch_k != batch_k) {
+        memset(&ws->guc, 0, sizeof(ws->guc));
+        ws->guc.x_in_ptr = x_in;
+        ws->guc.batch_k  = batch_k;
+    }
+    p->guc = &ws->guc;
+
     /* Wave 3A (P3) + Wave 3B (M1 + M2): Enable M >= 6 Deep-HMX (W8A8 >= 17, stationary > 64). */
     int want_hmx_moe = 0;
     int has_w8a8_exp = 0;
+    int has_low_m    = 0;
     if ((batch_k >= 6u || csr_mode) &&
         (step_flags & Q4_STEP_FLAG_USE_HMX) != 0u &&
         !(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) &&
@@ -3957,11 +4278,11 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
         for (uint32_t hi = 0u; hi < n_fitq_hits; ++hi) {
             const uint32_t nt_h = moe_pipe_grp_nt(p, &groups[fitq_hits[hi]]);
             if (nt_h >= 6u) want_hmx_moe = 1;
-            if (nt_h >= 17u) {
-                has_w8a8_exp = 1;
-                break;
-            }
+            else            has_low_m = 1;
+            if (nt_h >= 17u) has_w8a8_exp = 1;
         }
+    } else {
+        has_low_m = 1;
     }
     p->has_w8a8_expert = has_w8a8_exp;
 
@@ -4044,10 +4365,11 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
             p->hmx_w_max_l2      = (float    *)(ddr_ws + 85504u); /*  64 B (total <= 86 KiB!) */
         }
     }
+    p->has_hvx_expert = (!p->use_hmx_moe || has_low_m) ? 1 : 0;
 
 #ifdef __hexagon__
     if (can_udma && dma && p->vslot[0]) {
-        const moe_group_t *g0 = &groups[fitq_hits[0]];
+        const moe_group_t *g0 = &groups[p->hit_list[0]];
         const q4_expert_desc_t *ed0 = &layer_ed[g0->expert_id];
         if (g0->ddr_va != 0ULL && ed0->total_bytes <= p->vslot_bytes) {
             if (q4_dma_copy_async_1d_va64(dma, 0u, p->vslot[0],
@@ -4059,7 +4381,7 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
         }
     }
 #endif
-    /* Single q4_pool_dispatch across ALL hit FITQ experts of layer L!
+    /* Single q4_pool_dispatch across ALL hit/streamed FITQ experts of layer L!
      * Fixed 8-worker split (v81) or 6-worker split (v79: 3+3 gate/up, 4x3=12 down);
      * other worker counts execute the portable nw==1 path directly. */
     const uint32_t pipe_nw = q4_session_n_workers(ctx->sess);
@@ -4080,10 +4402,12 @@ static __attribute__((noinline)) int moe_run_fitq_hit_pipe_ex(
     int err = __atomic_load_n(&p->bar.err_code, __ATOMIC_ACQUIRE);
     if (err != Q4_OK) return err;
 
-    /* Seamless fallback for any non-standard FTQ1 expert flagged in fallback_mask */
-    for (uint32_t hi = 0u; hi < n_fitq_hits; hi++) {
+    /* Seamless fallback for any non-standard FTQ1/FTQ2 expert flagged in fallback_mask
+     * (iterates p->n_hits & p->hit_list[] to cover streamed misses too!). */
+    const uint32_t total_ran = p->n_hits;
+    for (uint32_t hi = 0u; hi < total_ran; hi++) {
         if (!ws->fallback_mask[hi]) continue;
-        const moe_group_t *gc = &groups[fitq_hits[hi]];
+        const moe_group_t *gc = &groups[p->hit_list[hi]];
         const q4_expert_desc_t *edc = &layer_ed[gc->expert_id];
         const uint8_t *ebase = gc->ddr_ptr;
 #ifdef __hexagon__
@@ -4121,7 +4445,7 @@ static int moe_run_fitq_hit_pipe(
     return moe_run_fitq_hit_pipe_ex(ctx, vtcm, dma, can_udma, layer_ed, groups,
                                     fitq_hits, n_fitq_hits, x_in, batch_k, top_k,
                                     step_flags, y_routed, y_slots, slot_mask,
-                                    fxc, prof, 0, NULL, NULL, NULL);
+                                    fxc, prof, 0, NULL, NULL, NULL, NULL);
 }
 
 /* Flush deferred expert-slot ref_count decrements with full FLUSH_INVALIDATE
@@ -4371,8 +4695,9 @@ static uint64_t moe_post_miss_wave(q4_miss_mailbox_t *mb, uint32_t layer_id,
  * on q4_moe_layer_forward!). Non-FITQ misses cleanly fall through to moe_eval_expert. */
 static __attribute__((noinline)) int moe_exec_ready_misses_chunked(
         q4_engine_ctx_t *ctx, const q4_expert_desc_t *layer_ed,
-        moe_group_t *groups, const uint16_t *miss_list, uint32_t w_start,
+        moe_group_t *groups, const uint16_t *miss_list, uint32_t w_start, uint32_t w_cnt,
         const uint16_t *rdy_mi, uint32_t n_rdy,
+        uint64_t *done_mask, uint32_t *io_remaining, int allow_offload,
         const float *x_in, uint32_t batch_k, uint32_t top_k, uint32_t inter_exp,
         uint32_t step_flags, float *y_routed, float *y_slots, uint16_t *slot_mask,
         moe_fnt_xcache_t *fxc, q4_miss_mailbox_t *mb,
@@ -4386,7 +4711,8 @@ static __attribute__((noinline)) int moe_exec_ready_misses_chunked(
     const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
 #ifdef __hexagon__
     const uint32_t pipe_nw = q4_session_n_workers(ctx->sess);
-    const int can_fitq_pipe = (!use_ref && can_udma_hw && (pipe_nw == 8u || pipe_nw == 6u) &&
+    const int can_fitq_pipe = (!use_ref && can_udma_hw &&
+                               (pipe_nw == 8u || pipe_nw == 6u || pipe_nw == 4u || pipe_nw == 1u) &&
                                inter_exp == 512u && !ctx->host_exp_fn);
 #else
     (void)vtcm; (void)dma; (void)can_udma_hw; (void)can_udma;
@@ -4436,18 +4762,35 @@ static __attribute__((noinline)) int moe_exec_ready_misses_chunked(
     }
 
     if (n_fitq > 0u) {
+        moe_miss_stream_t mstream;
+        memset(&mstream, 0, sizeof(mstream));
+        mstream.mb            = mb;
+        mstream.groups        = groups;
+        mstream.miss_list     = miss_list;
+        mstream.w_start       = w_start;
+        mstream.w_cnt         = w_cnt;
+        mstream.done_mask     = done_mask;
+        mstream.io_remaining  = io_remaining;
+        mstream.slots         = slots;
+        mstream.max_slots     = max_slots;
+        mstream.unpin_slots   = unpin_slots;
+        mstream.io_n_unpin    = io_n_unpin;
+        mstream.step_flags    = step_flags;
+        mstream.allow_offload = allow_offload;
 #ifdef __hexagon__
         ctx->dma_busy_moe = 1;
         int prc = moe_run_fitq_hit_pipe_ex(ctx, vtcm, dma, 1, layer_ed, groups,
                                            fitq_g, n_fitq, x_in, batch_k, top_k,
                                            step_flags, y_routed, y_slots, slot_mask,
-                                           fxc, prof, 0, NULL, NULL, NULL);
+                                           fxc, prof, 0, NULL, NULL, NULL,
+                                           (done_mask && io_remaining) ? &mstream : NULL);
         ctx->dma_busy_moe = 0;
 #else
         int prc = moe_run_fitq_hit_pipe_ex(ctx, NULL, NULL, 0, layer_ed, groups,
                                            fitq_g, n_fitq, x_in, batch_k, top_k,
                                            step_flags, y_routed, y_slots, slot_mask,
-                                           fxc, prof, 0, NULL, NULL, NULL);
+                                           fxc, prof, 0, NULL, NULL, NULL,
+                                           (done_mask && io_remaining) ? &mstream : NULL);
 #endif
         if (prc != Q4_OK) return prc;
     }
@@ -5485,9 +5828,11 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
 
     /* 4. Compute ALL hit routed experts!
-     *    Arm 21a (§1): In-place partition hit_list[0..n_fitq) = FITQ hits -> ONE persistent
-     *    sub-megakernel dispatch across ALL hit FITQ experts of layer L; hit_list[n_fitq..n_hits)
-     *    uses the existing ping-pong VTCM uDMA / scalar path cleanly! */
+     *    v4.1 (Bug A-1): Persist layer-scoped gu_qcache & u8c across BOTH hit and staggered
+     *    miss waves so n_rdy=1 misses NEVER re-run FWHT-2048 + quant per expert! */
+    if (!(step_flags & Q4_STEP_FLAG_REF_C_KERNELS) && dim == 2048u && !ctx->host_exp_fn) {
+        moe_setup_layer_qcache(ctx, x_in, batch_k, top_k, y_routed, y_slots);
+    }
     c0 = q4_read_pcycles();
     const uint32_t inter_exp = ctx->rm_hdr ? ctx->rm_hdr->expert_inter_size : Q4_EXPERT_INTER;
     uint32_t hit_start = 0u;
@@ -5524,6 +5869,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                            &fxc, prof);
             ctx->dma_busy_moe = 0;
             if (err_rc != Q4_OK) {
+                moe_reset_layer_qcache(ctx);
                 if (slots && dyn_hits_pinned) {
                     for (uint32_t hi = 0u; hi < n_hits; hi++) {
                         const moe_group_t *gh = &groups[hit_list[hi]];
@@ -5614,6 +5960,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         (void)q4_dma_wait_all(dma);
         ctx->dma_busy_moe = 0;
         if (err_rc != Q4_OK) {
+            moe_reset_layer_qcache(ctx);
             if (slots && dyn_hits_pinned) {
                 /* Only push remaining [fail_hi..n_hits) slots; [hit_start..fail_hi) already pushed! */
                 for (uint32_t hi = fail_hi; hi < n_hits; hi++) {
@@ -5655,6 +6002,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                                 step_flags, y_routed, y_slots, slot_mask,
                                                 &fxc, prof);
                 if (prc != Q4_OK) {
+                    moe_reset_layer_qcache(ctx);
                     if (slots && dyn_hits_pinned) {
                         for (uint32_t hi = hit_start; hi < n_hits; hi++) {
                             const moe_group_t *gh = &groups[hit_list[hi]];
@@ -5706,6 +6054,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         }
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     }
+                    moe_reset_layer_qcache(ctx);
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
@@ -5722,6 +6071,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         }
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     }
+                    moe_reset_layer_qcache(ctx);
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
@@ -5797,7 +6147,8 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 if (n_rdy > 0u) {
                     uint64_t mc0 = q4_read_pcycles();
                     int mrc = moe_exec_ready_misses_chunked(
-                        ctx, layer_ed, groups, miss_list, w_start, rdy_mi, n_rdy,
+                        ctx, layer_ed, groups, miss_list, w_start, w_cnt, rdy_mi, n_rdy,
+                        done_mask, &remaining, allow_cpu_offload,
                         x_in, batch_k, top_k, inter_exp, step_flags,
                         y_routed, y_slots, slot_mask, &fxc, mb,
                         slots, max_slots, unpin_slots, &n_unpin,
@@ -5808,6 +6159,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
                         prof);
                     if (mrc != Q4_OK) {
+                        moe_reset_layer_qcache(ctx);
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                         free(fxc.xp);
                         return mrc;
@@ -5823,11 +6175,13 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 if (found) continue;
 
                 if (__atomic_load_n(&mb->host_err_count, __ATOMIC_ACQUIRE) > 0u) {
+                    moe_reset_layer_qcache(ctx);
                     moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     free(fxc.xp);
                     return Q4_ERR_MISS_IO_FAIL;
                 }
                 if (q4_session_abort_requested(ctx->sess)) {
+                    moe_reset_layer_qcache(ctx);
                     moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                     free(fxc.xp);
                     return Q4_ERR_WATCHDOG;
@@ -5842,6 +6196,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                     uint64_t now = q4_read_pcycles();
                     if (now > wd_start && (now - wd_start) > wd_limit) {
                         if (prof) prof->moe_miss_wait_pcycles += (now - wd_start);
+                        moe_reset_layer_qcache(ctx);
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                         free(fxc.xp);
                         return Q4_ERR_WATCHDOG;
@@ -5861,6 +6216,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 q4_dcache_invalidate(&mb->host_ack_seq, Q4_IPC_CACHELINE);
                 while (__atomic_load_n(&mb->host_ack_seq, __ATOMIC_ACQUIRE) != req_seq) {
                     if (q4_session_abort_requested(ctx->sess)) {
+                        moe_reset_layer_qcache(ctx);
                         moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                         free(fxc.xp);
                         return Q4_ERR_WATCHDOG;
@@ -5869,6 +6225,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
                         uint64_t now = q4_read_pcycles();
                         if (now > aw0 && (now - aw0) > wd_limit) {
                             if (prof) prof->moe_miss_wait_pcycles += (now - aw0);
+                            moe_reset_layer_qcache(ctx);
                             moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
                             free(fxc.xp);
                             return Q4_ERR_WATCHDOG;
@@ -5959,6 +6316,7 @@ int q4_moe_layer_forward(q4_engine_ctx_t *ctx, uint32_t layer_id,
         }
     }
 
+    moe_reset_layer_qcache(ctx);
     free(fxc.xp);
 
     /* 7. Combine: y_out = y_shared + y_routed */
@@ -6099,8 +6457,9 @@ static __attribute__((noinline)) uint64_t moe_post_miss_wave_csr(
 static __attribute__((noinline)) int moe_exec_ready_misses_csr(
         q4_engine_ctx_t *ctx, uint32_t s_tok, const float *x_moe,
         const q4_expert_desc_t *layer_ed, moe_group_t *groups,
-        const uint16_t *miss_list, uint32_t w_start,
+        const uint16_t *miss_list, uint32_t w_start, uint32_t w_cnt,
         const uint16_t *rdy_mi, uint32_t n_rdy,
+        uint64_t *done_mask, uint32_t *io_remaining,
         q4_miss_mailbox_t *mb, q4_exp_slot_t *slots, uint32_t max_slots,
         uint32_t *unpin_slots, uint32_t *io_n_unpin,
         const uint32_t *csr_off, const uint16_t *csr_tok_idx,
@@ -6114,7 +6473,8 @@ static __attribute__((noinline)) int moe_exec_ready_misses_csr(
     const int use_ref = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
 #ifdef __hexagon__
     const uint32_t pipe_nw = q4_session_n_workers(ctx->sess);
-    const int can_fitq_pipe = (!use_ref && can_udma_hw && (pipe_nw == 8u || pipe_nw == 6u) &&
+    const int can_fitq_pipe = (!use_ref && can_udma_hw &&
+                               (pipe_nw == 8u || pipe_nw == 6u || pipe_nw == 4u || pipe_nw == 1u) &&
                                inter_exp == 512u && !ctx->host_exp_fn);
 #else
     (void)vtcm; (void)dma; (void)can_udma_hw; (void)can_udma;
@@ -6164,18 +6524,35 @@ static __attribute__((noinline)) int moe_exec_ready_misses_csr(
     }
 
     if (n_fitq > 0u) {
+        moe_miss_stream_t mstream;
+        memset(&mstream, 0, sizeof(mstream));
+        mstream.mb            = mb;
+        mstream.groups        = groups;
+        mstream.miss_list     = miss_list;
+        mstream.w_start       = w_start;
+        mstream.w_cnt         = w_cnt;
+        mstream.done_mask     = done_mask;
+        mstream.io_remaining  = io_remaining;
+        mstream.slots         = slots;
+        mstream.max_slots     = max_slots;
+        mstream.unpin_slots   = unpin_slots;
+        mstream.io_n_unpin    = io_n_unpin;
+        mstream.step_flags    = step_flags;
+        mstream.allow_offload = 0;
 #ifdef __hexagon__
         ctx->dma_busy_moe = 1;
         int prc = moe_run_fitq_hit_pipe_ex(ctx, vtcm, dma, 1, layer_ed, groups,
                                            fitq_g, n_fitq, x_moe, s_tok, 0u,
                                            step_flags, y_routed, NULL, NULL,
-                                           NULL, prof, 1, csr_off, csr_tok_idx, csr_w);
+                                           NULL, prof, 1, csr_off, csr_tok_idx, csr_w,
+                                           (done_mask && io_remaining) ? &mstream : NULL);
         ctx->dma_busy_moe = 0;
 #else
         int prc = moe_run_fitq_hit_pipe_ex(ctx, NULL, NULL, 0, layer_ed, groups,
                                            fitq_g, n_fitq, x_moe, s_tok, 0u,
                                            step_flags, y_routed, NULL, NULL,
-                                           NULL, prof, 1, csr_off, csr_tok_idx, csr_w);
+                                           NULL, prof, 1, csr_off, csr_tok_idx, csr_w,
+                                           (done_mask && io_remaining) ? &mstream : NULL);
 #endif
         if (prc != Q4_OK) return prc;
     }
@@ -6312,7 +6689,8 @@ static __attribute__((noinline)) int moe_pass_b_drain_misses(
             if (n_rdy > 0u) {
                 uint64_t mc0 = q4_read_pcycles();
                 int mrc = moe_exec_ready_misses_csr(
-                    ctx, s_tok, x_moe, layer_ed, groups, miss_list, w_start, rdy_mi, n_rdy,
+                    ctx, s_tok, x_moe, layer_ed, groups, miss_list, w_start, w_cnt, rdy_mi, n_rdy,
+                    done_mask, &remaining,
                     mb, slots, max_slots, unpin_slots, io_n_unpin,
                     csr_off, csr_tok_idx, csr_w, step_flags, y_routed,
 #ifdef __hexagon__
@@ -7001,16 +7379,8 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
     }
 
     /* Execute ALL hit routed experts (FITQ hits -> Wave 3B M1+M2 1x-FWHT + stationary W8A8 HMX!). */
-    /* Prepare persistent layer-scoped M1 U8 cache across BOTH hit & miss waves! */
-    if (ctx->buf_fitq_pipe_ws_bytes < sizeof(moe_fitq_pipe_ws_t) || !ctx->buf_fitq_pipe_ws) {
-        free(ctx->buf_fitq_pipe_ws);
-        ctx->buf_fitq_pipe_ws = moe_alloc_aligned_128(sizeof(moe_fitq_pipe_ws_t));
-        ctx->buf_fitq_pipe_ws_bytes = ctx->buf_fitq_pipe_ws ? sizeof(moe_fitq_pipe_ws_t) : 0u;
-    }
-    if (ctx->buf_fitq_pipe_ws) {
-        moe_u8_cache_setup(ctx, &((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c,
-                           x_moe, s_tok, 0u, y_routed, NULL, 1);
-    }
+    /* Prepare persistent layer-scoped M1 U8 & HVX activation cache across BOTH hit & miss waves! */
+    moe_setup_layer_qcache(ctx, x_moe, s_tok, 0u, y_routed, NULL);
     uint64_t c0 = q4_read_pcycles();
     const uint32_t inter_exp = ctx->rm_hdr ? ctx->rm_hdr->expert_inter_size : Q4_EXPERT_INTER;
     uint32_t hit_start = 0u;
@@ -7048,9 +7418,10 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             err_rc = moe_run_fitq_hit_pipe_ex(ctx, vtcm, dma, 1, layer_ed, groups,
                                               hit_list, n_fitq, x_moe, s_tok, 0u,
                                               step_flags, y_routed, NULL, NULL,
-                                              NULL, prof, 1, csr_off, csr_tok_idx, csr_w);
+                                              NULL, prof, 1, csr_off, csr_tok_idx, csr_w, NULL);
             ctx->dma_busy_moe = 0;
             if (err_rc != Q4_OK) {
+                moe_reset_layer_qcache(ctx);
                 if (slots && dyn_hits_pinned) {
                     for (uint32_t hi = 0u; hi < n_hits; ++hi) {
                         const moe_group_t *gh = &groups[hit_list[hi]];
@@ -7136,6 +7507,7 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
             (void)q4_dma_wait_all(dma);
             ctx->dma_busy_moe = 0;
             if (err_rc != Q4_OK) {
+                moe_reset_layer_qcache(ctx);
                 if (slots && dyn_hits_pinned) {
                     for (uint32_t hi = fail_hi; hi < n_hits; ++hi) {
                         const moe_group_t *gh = &groups[hit_list[hi]];
@@ -7174,8 +7546,9 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 int prc = moe_run_fitq_hit_pipe_ex(ctx, NULL, NULL, 0, layer_ed, groups,
                                                    hit_list + hit_start, n_fitq, x_moe, s_tok, 0u,
                                                    step_flags, y_routed, NULL, NULL,
-                                                   NULL, prof, 1, csr_off, csr_tok_idx, csr_w);
+                                                   NULL, prof, 1, csr_off, csr_tok_idx, csr_w, NULL);
                 if (prc != Q4_OK) {
+                    moe_reset_layer_qcache(ctx);
                     if (slots && dyn_hits_pinned) {
                         for (uint32_t hi = hit_start; hi < n_hits; ++hi) {
                             const moe_group_t *gh = &groups[hit_list[hi]];
@@ -7215,11 +7588,34 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 }
                 ebase = ctx->host_exp_fn(ctx->host_exp_user, layer_id, gc->expert_id, edc,
                                          ctx->host_exp_scratch[0], ctx->host_exp_cap);
-                if (!ebase) return Q4_ERR_MISS_IO_FAIL;
+                if (!ebase) {
+                    moe_reset_layer_qcache(ctx);
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; ++rhi) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
+                    return Q4_ERR_MISS_IO_FAIL;
+                }
             } else {
 #ifdef __hexagon__
                 if (q4_va_is_ext40(gc->ddr_va)) {
-                    moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    moe_reset_layer_qcache(ctx);
+                    if (slots && dyn_hits_pinned) {
+                        for (uint32_t rhi = hi; rhi < n_hits; ++rhi) {
+                            const moe_group_t *gh = &groups[hit_list[rhi]];
+                            if (!gh->is_pinned && gh->cache_slot != Q4_SLOT_INVALID &&
+                                n_unpin < Q4_NUM_EXPERTS) {
+                                unpin_slots[n_unpin++] = gh->cache_slot;
+                            }
+                        }
+                        moe_flush_unpins(slots, max_slots, unpin_slots, &n_unpin);
+                    }
                     return Q4_ERR_MISS_IO_FAIL;
                 }
 #endif
@@ -7242,16 +7638,10 @@ int q4_moe_layer_pass_b_csr_ex(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                           base_wave_cap, req_seq, mb, slots, max_slots,
                                           unpin_slots, &n_unpin, csr_off, csr_tok_idx,
                                           csr_w, step_flags, y_routed, prof);
-        if (ctx->buf_fitq_pipe_ws && ctx->buf_fitq_pipe_ws_bytes >= sizeof(moe_fitq_pipe_ws_t)) {
-            ((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c.persist_layer = 0;
-            ((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c.valid = 0;
-        }
+        moe_reset_layer_qcache(ctx);
         if (mrc != Q4_OK) return mrc;
     }
-    if (ctx->buf_fitq_pipe_ws && ctx->buf_fitq_pipe_ws_bytes >= sizeof(moe_fitq_pipe_ws_t)) {
-        ((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c.persist_layer = 0;
-        ((moe_fitq_pipe_ws_t *)ctx->buf_fitq_pipe_ws)->u8c.valid = 0;
-    }
+    moe_reset_layer_qcache(ctx);
     return Q4_OK;
 }
 

@@ -16220,23 +16220,32 @@ static void test_v110_phase2_864(void) {
         }
     }
 
-    /* 2. Safe 16/24 GB RAM budget tuning (1280 MiB >= 10,000 MiB) vs untouched 12 GB (1920 MiB) */
+    /* 2. Smooth 16/24 GB RAM budget tuning (1280 MiB >= 8,500 MiB, smooth ramp 8,000..8,500) vs untouched 8/12 GB */
     {
         const uint64_t MiB = 1024ULL * 1024ULL;
         const uint64_t GiB = 1024ULL * MiB;
-        /* 16 GB phone at exact 10,000 MiB threshold & 11.5 GiB -> 1,280 MiB reserve (+640 MiB!) */
         uint64_t b16_10k  = q4_compute_safe_ram_budget(0, 16ULL * GiB, 10000ULL * MiB);
-        uint64_t b16_9999 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 9999ULL * MiB);
+        uint64_t b16_9200 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 9200ULL * MiB);
+        uint64_t b16_8500 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 8500ULL * MiB);
+        uint64_t b16_8250 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 8250ULL * MiB);
+        uint64_t b16_8000 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 8000ULL * MiB);
+        uint64_t b16_7999 = q4_compute_safe_ram_budget(0, 16ULL * GiB, 7999ULL * MiB);
         uint64_t b24_18g  = q4_compute_safe_ram_budget(0, 24ULL * GiB, 18ULL * GiB);
-        /* 12 GB phone (11.5 GiB physical) stays at 1,920 MiB reserve even if MemAvail >= 10,000 MiB */
+        /* 8 GB & 12 GB phones (mem_total < 13 GiB) stay strictly untouched at 1,920 MiB reserve! */
+        uint64_t b8_5500  = q4_compute_safe_ram_budget(0, (uint64_t)(7.5 * (double)GiB), 5500ULL * MiB);
         uint64_t b12_8500 = q4_compute_safe_ram_budget(0, (uint64_t)(11.5 * (double)GiB), 8500ULL * MiB);
         uint64_t b12_10k  = q4_compute_safe_ram_budget(0, (uint64_t)(11.5 * (double)GiB), 10200ULL * MiB);
         CHECK(b16_10k  == (10000ULL - 1280ULL) * MiB &&
-              b16_9999 == (9999ULL  - 1920ULL) * MiB &&
+              b16_9200 == (9200ULL  - 1280ULL) * MiB &&
+              b16_8500 == (8500ULL  - 1280ULL) * MiB &&
+              b16_8250 == (8250ULL  - 1600ULL) * MiB &&
+              b16_8000 == (8000ULL  - 1920ULL) * MiB &&
+              b16_7999 == (7999ULL  - 1920ULL) * MiB &&
               b24_18g  == (18ULL * 1024ULL - 1280ULL) * MiB &&
+              b8_5500  == (5500ULL  - 1920ULL) * MiB &&
               b12_8500 == (8500ULL  - 1920ULL) * MiB &&
               b12_10k  == (10200ULL - 1920ULL) * MiB,
-              "#864 RAM budget: 16/24GB >=10,000 MiB uses 1280 MiB reserve (+640 MiB); 12GB & <10k keep 1920 MiB");
+              "#864/v4.1 RAM budget: 16/24GB >=8,500 MiB uses 1280 MiB, smooth 8000..8500 ramp; 8/12GB untouched at 1920 MiB");
     }
 
     /* 3. Cache-aware adaptive DFlash2 K<=4 cap when MoE cache_hit_pct < 85% post-warmup */
@@ -37740,6 +37749,363 @@ static void test_v41_adaptive_spec_al(void) {
     }
 }
 
+extern bool q4_resolve_sibling_expert_profile_path(const char *explicit_path,
+                                                   const char *env_val,
+                                                   const char *model_path,
+                                                   char *out_buf,
+                                                   size_t out_cap);
+extern int  q4_ecache_start_bg_warm_fill(q4_expert_cache_t *ec);
+extern void q4_ecache_stop_bg_warm_fill(q4_expert_cache_t *ec);
+extern void q4_ecache_hint_active_layer(q4_expert_cache_t *ec, uint32_t layer_id);
+extern void q4_ecache_bg_warm_stats(const q4_expert_cache_t *ec,
+                                    uint64_t *out_loaded,
+                                    uint64_t *out_yields);
+extern bool q4_ecache_profile_matches_clustered(const char *path,
+                                                uint32_t n_layers,
+                                                uint32_t n_experts,
+                                                double *out_lo_hi_ratio);
+extern int  q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec,
+                                           const float *freq_probs,
+                                           uint32_t n_probs,
+                                           bool preload_now,
+                                           double pin_fraction,
+                                           bool async_t2);
+extern uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
+                                          const q4_rpc_chunk_desc_t *chunks,
+                                          uint32_t num_chunks);
+
+static void test_v41_cache_warm_budget_and_profile(void) {
+    printf("[test] v4.1 sibling .q4p auto-discovery & demand-yielding bg T2 warm-fill\n");
+
+    /* 1. Sibling .q4p auto-discovery + explicit/env/"off"/corrupt validation */
+    {
+        char dir[256];
+        snprintf(dir, sizeof(dir), "/tmp/q4_test_prof_disc_%ld", (long)getpid());
+        (void)mkdir(dir, 0755);
+        char mpath[320], stem_p[320], def_p[320], gen_p[320], out[512];
+        snprintf(mpath,  sizeof(mpath),  "%s/model_v7.q4rm", dir);
+        snprintf(stem_p, sizeof(stem_p), "%s/model_v7.q4p", dir);
+        snprintf(def_p,  sizeof(def_p),  "%s/expert_freq_40x256.q4p", dir);
+        snprintf(gen_p,  sizeof(gen_p),  "%s/expert_freq.q4p", dir);
+
+        /* Write corrupt tiny generic file -> must be rejected */
+        FILE *fp = fopen(gen_p, "wb");
+        if (fp) { const char bad[16] = "NOT_A_PROFILE!!"; fwrite(bad, 1, 16, fp); fclose(fp); }
+        CHECK(!q4_resolve_sibling_expert_profile_path(NULL, NULL, mpath, out, sizeof(out)),
+              "v4.1 .q4p discovery rejects corrupt/truncated sibling file");
+
+        /* Write valid Q4PR header + counts into expert_freq_40x256.q4p */
+        q4_profile_header_t ph;
+        memset(&ph, 0, sizeof(ph));
+        ph.magic        = Q4_MAGIC_PROFILE;
+        ph.version      = Q4_FORMAT_VERSION;
+        ph.header_bytes = sizeof(ph);
+        ph.n_layers     = 2u;
+        ph.n_experts    = 4u;
+        uint64_t cnts[8] = { 10, 9, 8, 7, 6, 5, 4, 3 };
+        fp = fopen(def_p, "wb");
+        if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(cnts, sizeof(uint64_t), 8, fp); fclose(fp); }
+
+        CHECK(q4_resolve_sibling_expert_profile_path(NULL, NULL, mpath, out, sizeof(out)) &&
+              strcmp(out, def_p) == 0,
+              "v4.1 .q4p discovery finds valid sibling expert_freq_40x256.q4p");
+
+        /* "off" / "none" / "0" disables auto-discovery via explicit OR env */
+        CHECK(!q4_resolve_sibling_expert_profile_path("off", NULL, mpath, out, sizeof(out)) &&
+              !q4_resolve_sibling_expert_profile_path(NULL, "0", mpath, out, sizeof(out)) &&
+              !q4_resolve_sibling_expert_profile_path(NULL, "none", mpath, out, sizeof(out)),
+              "v4.1 .q4p discovery honors explicit/env off/none/0 opt-out");
+
+        /* <stem>.q4p takes priority over expert_freq_40x256.q4p */
+        fp = fopen(stem_p, "wb");
+        if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(cnts, sizeof(uint64_t), 8, fp); fclose(fp); }
+        CHECK(q4_resolve_sibling_expert_profile_path(NULL, NULL, mpath, out, sizeof(out)) &&
+              strcmp(out, stem_p) == 0,
+              "v4.1 .q4p discovery prefers <stem>.q4p over expert_freq_40x256.q4p");
+
+        /* Explicit path and env override sibling */
+        CHECK(q4_resolve_sibling_expert_profile_path("/custom/a.q4p", "/env/b.q4p", mpath, out, sizeof(out)) &&
+              strcmp(out, "/custom/a.q4p") == 0 &&
+              q4_resolve_sibling_expert_profile_path(NULL, "/env/b.q4p", mpath, out, sizeof(out)) &&
+              strcmp(out, "/env/b.q4p") == 0,
+              "v4.1 .q4p discovery priority: explicit > Q4_EXPERT_PROFILE > sibling");
+
+        unlink(stem_p); unlink(def_p); unlink(gen_p); rmdir(dir);
+    }
+
+    /* 2. Background T2 warm-fill: T1 100% free, >=25% T2 free headroom, deferred publish, clean stop/shrink */
+    {
+        char fpath[256];
+        snprintf(fpath, sizeof(fpath), "/tmp/q4_test_bg_warm_%ld.bin", (long)getpid());
+        const uint32_t NL = 4u, EPL = 10u, N_TOT = NL * EPL;
+        const uint32_t EXP_SZ = 8192u;
+        uint8_t *fbuf = (uint8_t *)calloc(N_TOT, EXP_SZ);
+        for (uint32_t k = 0u; k < N_TOT; k++) {
+            memset(fbuf + (size_t)k * EXP_SZ, (int)((k + 17u) & 0xFFu), EXP_SZ);
+            fbuf[(size_t)k * EXP_SZ + 0u] = (uint8_t)(k & 0xFFu);
+            fbuf[(size_t)k * EXP_SZ + 1u] = (uint8_t)((k ^ 0xA5u) & 0xFFu);
+        }
+        FILE *fp = fopen(fpath, "wb");
+        if (fp) { fwrite(fbuf, 1, (size_t)N_TOT * EXP_SZ, fp); fclose(fp); }
+        free(fbuf);
+
+        q4_expert_loc_t locs[40];
+        for (uint32_t k = 0u; k < N_TOT; k++) {
+            locs[k].file_offset  = (uint64_t)k * EXP_SZ;
+            locs[k].aligned_size = EXP_SZ;
+            locs[k].byte_size    = EXP_SZ;
+        }
+        uint8_t *t1_mem = NULL, *t2_mem = NULL;
+        int pm1 = posix_memalign((void **)&t1_mem, 4096u, 4u * EXP_SZ);
+        int pm2 = posix_memalign((void **)&t2_mem, 4096u, 24u * EXP_SZ);
+        CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+              "v4.1 bg_warm aligned slab alloc ok");
+        if (pm1 != 0 || pm2 != 0 || !t1_mem || !t2_mem) {
+            free(t1_mem); free(t2_mem); unlink(fpath); return;
+        }
+        memset(t1_mem, 0, 4u * EXP_SZ);
+        memset(t2_mem, 0, 24u * EXP_SZ);
+
+        q4_rpc_chunk_desc_t t1_ch = { 0 };
+        t1_ch.host_ptr   = t1_mem;
+        t1_ch.dsp_addr   = 0x20000000ULL;
+        t1_ch.size_bytes = 4u * EXP_SZ;
+        t1_ch.dmabuf_fd  = -1;
+        t1_ch.region_id  = 1u;
+
+        q4_rpc_chunk_desc_t t2_ch = { 0 };
+        t2_ch.host_ptr   = t2_mem;
+        t2_ch.dsp_addr   = 0x100000000ULL; /* 40-bit ext40 VA */
+        t2_ch.size_bytes = 24u * EXP_SZ;
+        t2_ch.dmabuf_fd  = -1;
+        t2_ch.region_id  = 2u;
+
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, NL, EPL, locs, 0u, &t1_ch, 1u, 2, NULL);
+        CHECK(ec != NULL, "v4.1 bg_warm ecache_create ok");
+        if (ec) {
+            uint32_t t2n = q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lkp[40];
+            q4_exp_slot_t sh_slots[32];
+            memset(&sh_hdr, 0, sizeof(sh_hdr));
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lkp, sh_slots);
+
+            q4_ecache_hint_active_layer(ec, 2u);
+            int s_rc = q4_ecache_start_bg_warm_fill(ec);
+            CHECK(t2n == 24u && s_rc == 1 && !q4_ecache_can_fit_all(ec),
+                  "v4.1 bg_warm starts cleanly on partial-fit dma40 cache");
+
+            /* Wait up to 500 ms for background thread to reach target fill (24 - 6 = 18 slots) */
+            uint64_t loaded = 0ULL, yields = 0ULL;
+            for (int iter = 0; iter < 500; iter++) {
+                q4_ecache_bg_warm_stats(ec, &loaded, &yields);
+                if (loaded >= 18ULL) break;
+                usleep(1000);
+            }
+            q4_ecache_stop_bg_warm_fill(ec);
+            q4_ecache_bg_warm_stats(ec, &loaded, &yields);
+
+            q4_expert_cache_stats_t st;
+            q4_ecache_get_stats(ec, &st);
+            CHECK(loaded == 18ULL && st.used_slots == 0u && st.t2_used_slots == 18u &&
+                  (st.t2_total_slots - st.t2_used_slots) == 6u,
+                  "v4.1 bg_warm fills 18/24 T2 slots, leaves T1 100% free & preserves >=25% T2 headroom");
+
+            /* Prioritized layer 2 should be warmed first before layer 0 */
+            uint32_t pub = q4_ecache_flush_deferred_syncs(ec);
+            uint32_t l2_hits = 0u;
+            bool bytes_ok = true;
+            for (uint32_t e = 0u; e < EPL; e++) {
+                uint32_t k = 2u * EPL + e;
+                uint32_t sl = sh_lkp[k];
+                if (sl != Q4_SLOT_INVALID && sl >= 4u && sl < 28u) {
+                    l2_hits++;
+                    uint32_t tid = sl - 4u;
+                    const uint8_t *p = t2_mem + (size_t)tid * EXP_SZ;
+                    if (sh_slots[sl].state != Q4_SLOT_READY ||
+                        !q4_va_is_ext40(sh_slots[sl].dsp_vaddr) ||
+                        p[0] != (uint8_t)(k & 0xFFu) ||
+                        p[1] != (uint8_t)((k ^ 0xA5u) & 0xFFu)) {
+                        bytes_ok = false;
+                    }
+                }
+            }
+            CHECK(pub == 18u && l2_hits == EPL && bytes_ok,
+                  "v4.1 bg_warm prioritizes hinted layer 2, publishes via deferred_syncs w/ bit-exact bytes");
+
+            /* Elastic shrink cleanly stops/reclaims without races or ASan errors */
+            q4_ecache_elastic_dmabuf_result_t eres;
+            (void)q4_ecache_elastic_shrink_dmabuf(ec, 0ULL, 0u, &eres);
+            q4_ecache_destroy(ec);
+        }
+        free(t1_mem);
+        free(t2_mem);
+        unlink(fpath);
+    }
+
+    /* 3. Bug B-4: Clustered V7 .q4p permutation-mismatch guard, Zipf T1 reslice & clustered prewarm */
+    {
+        char p_ok[256], p_bad[256];
+        snprintf(p_ok,  sizeof(p_ok),  "/tmp/q4_test_cl_ok_%ld.q4p",  (long)getpid());
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4_test_cl_bad_%ld.q4p", (long)getpid());
+        const uint32_t NL = 2u, E = 32u, NT = NL * E;
+        q4_profile_header_t ph;
+        memset(&ph, 0, sizeof(ph));
+        ph.magic        = Q4_MAGIC_PROFILE;
+        ph.version      = Q4_FORMAT_VERSION;
+        ph.header_bytes = sizeof(ph);
+        ph.n_layers     = NL;
+        ph.n_experts    = E;
+
+        uint64_t ok_cnts[64], bad_cnts[64];
+        for (uint32_t l = 0u; l < NL; l++) {
+            for (uint32_t e = 0u; e < E; e++) {
+                /* Clustered: lo25% (0..7) = 1000, hi50% (16..31) = 100 -> ratio 10.0x */
+                ok_cnts[l * E + e]  = (e < 8u) ? 1000ULL : ((e < 16u) ? 400ULL : 100ULL);
+                /* Un-permuted (V6-B on clustered V7): scattered evenly across indices -> ratio ~1.0x */
+                bad_cnts[l * E + e] = ((e & 3u) == 0u) ? 1000ULL : 100ULL;
+            }
+        }
+        FILE *fp = fopen(p_ok, "wb");
+        if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(ok_cnts, sizeof(uint64_t), NT, fp); fclose(fp); }
+        fp = fopen(p_bad, "wb");
+        if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(bad_cnts, sizeof(uint64_t), NT, fp); fclose(fp); }
+
+        double r_ok = 0.0, r_bad = 0.0;
+        bool m_ok  = q4_ecache_profile_matches_clustered(p_ok,  NL, E, &r_ok);
+        bool m_bad = q4_ecache_profile_matches_clustered(p_bad, NL, E, &r_bad);
+        CHECK(m_ok && r_ok >= 9.0 && !m_bad && r_bad < 1.25,
+              "v4.1 clustered .q4p guard accepts clustered (ratio>=9x) and rejects un-permuted (ratio<1.25x)");
+        unlink(p_ok);
+        unlink(p_bad);
+
+        /* Mixed-class clustered V7 model (max-min > 32 KiB triggers multi-class!):
+         * hot e=0..7 are 64 KiB (FQ3), cold e=8..31 are 16 KiB (FQ1P5). */
+        char mpath[256];
+        snprintf(mpath, sizeof(mpath), "/tmp/q4_test_cl_reslice_%ld.bin", (long)getpid());
+        q4_expert_loc_t locs[64];
+        uint64_t foff = 0ULL;
+        for (uint32_t k = 0u; k < NT; k++) {
+            uint32_t e  = k % E;
+            uint32_t sz = (e < 8u) ? 65536u : 16384u;
+            locs[k].file_offset  = foff;
+            locs[k].aligned_size = sz;
+            locs[k].byte_size    = sz;
+            foff += sz;
+        }
+        uint8_t *fbuf = (uint8_t *)calloc(1u, (size_t)foff);
+        for (uint32_t k = 0u; k < NT; k++) {
+            fbuf[locs[k].file_offset + 0u] = (uint8_t)(k & 0xFFu);
+            fbuf[locs[k].file_offset + 1u] = (uint8_t)((k ^ 0x5Au) & 0xFFu);
+        }
+        fp = fopen(mpath, "wb");
+        if (fp) { fwrite(fbuf, 1, (size_t)foff, fp); fclose(fp); }
+        free(fbuf);
+
+        /* 1,088 KiB T1 (16*64K + 4*16K): uniform byte-share allocates 1024K/(1024K+768K)=57%
+         * (~9 slots) to 64 KiB class and ~28 slots to 16 KiB class; Zipf reslice must shift T1
+         * so ALL 16 hot 64 KiB experts fit in T1 while keeping >= 2 16 KiB reserve slots! */
+        const size_t T1_B = 1088u * 1024u;
+        const size_t T2_B =  512u * 1024u;
+        uint8_t *t1_mem = NULL, *t2_mem = NULL;
+        int pm1 = posix_memalign((void **)&t1_mem, 4096u, T1_B);
+        int pm2 = posix_memalign((void **)&t2_mem, 4096u, T2_B);
+        CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+              "v4.1 clustered reslice aligned slab alloc ok");
+        if (pm1 != 0 || pm2 != 0 || !t1_mem || !t2_mem) {
+            free(t1_mem); free(t2_mem); unlink(mpath); return;
+        }
+        memset(t1_mem, 0, T1_B);
+        memset(t2_mem, 0, T2_B);
+
+        q4_rpc_chunk_desc_t t1_ch = { 0 };
+        t1_ch.host_ptr   = t1_mem;
+        t1_ch.dsp_addr   = 0x20000000ULL;
+        t1_ch.size_bytes = T1_B;
+        t1_ch.dmabuf_fd  = -1;
+        t1_ch.region_id  = 1u;
+
+        q4_rpc_chunk_desc_t t2_ch = { 0 };
+        t2_ch.host_ptr   = t2_mem;
+        t2_ch.dsp_addr   = 0x100000000ULL;
+        t2_ch.size_bytes = T2_B;
+        t2_ch.dmabuf_fd  = -1;
+        t2_ch.region_id  = 2u;
+
+        q4_expert_cache_t *ec = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+        CHECK(ec != NULL, "v4.1 clustered reslice ecache_create ok");
+        if (ec) {
+            q4_expert_cache_stats_t s_before, s_after;
+            q4_ecache_get_stats(ec, &s_before);
+            /* Seed clustered Zipf prior without preloading yet, then reslice T1 */
+            int seed_rc = q4_ecache_preload_clustered_ex(ec, NULL, 0u, false, 0.70, false);
+            uint32_t new_t1 = q4_ecache_reslice_t1_zipf(ec, &t1_ch, 1u);
+            q4_ecache_get_stats(ec, &s_after);
+            /* Uniform slicing gave more small 8K slots (higher total_slots ~28); Zipf reslice
+             * shifts bytes to large 16K hot class (fewer, larger slots ~20) holding all 16 hot experts! */
+            CHECK(seed_rc == 0 && new_t1 > 0u && s_after.total_slots < s_before.total_slots,
+                  "v4.1 zipf T1 reslice shifts cold small-class slots to hot large-class slots");
+
+            (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+            q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec, false);
+
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t sh_lkp[64];
+            q4_exp_slot_t sh_slots[96];
+            memset(&sh_hdr, 0, sizeof(sh_hdr));
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lkp, sh_slots);
+
+            int loaded = q4_ecache_preload_clustered_ex(ec, NULL, 0u, true, 0.70, false);
+            uint32_t hot_in_t1 = 0u, warm_in_t2 = 0u;
+            for (uint32_t l = 0u; l < NL; l++) {
+                for (uint32_t e = 0u; e < 8u; e++) {
+                    uint32_t sl = sh_lkp[l * E + e];
+                    if (sl != Q4_SLOT_INVALID && sl < new_t1) hot_in_t1++;
+                }
+                for (uint32_t e = 8u; e < E; e++) {
+                    uint32_t sl = sh_lkp[l * E + e];
+                    if (sl != Q4_SLOT_INVALID && sl >= new_t1) warm_in_t2++;
+                }
+            }
+            CHECK(loaded >= 40 && hot_in_t1 == 16u && warm_in_t2 >= 24u,
+                  "v4.1 clustered prewarm + Zipf T1 packs 16/16 hot 16 KiB experts into T1 and >=24 warm into T2");
+
+            q4_ecache_destroy(ec);
+        }
+
+        /* Also verify embedded aligned freq_probs[] + async_t2=true path */
+        q4_expert_cache_t *ec2 = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+        if (ec2) {
+            float probs[64];
+            for (uint32_t l = 0u; l < NL; l++) {
+                for (uint32_t e = 0u; e < E; e++) {
+                    probs[l * E + e] = (e < 8u) ? (0.08f - 0.004f * (float)e) : 0.002f;
+                }
+            }
+            (void)q4_ecache_preload_clustered_ex(ec2, probs, NT, false, 0.70, false);
+            (void)q4_ecache_reslice_t1_zipf(ec2, &t1_ch, 1u);
+            (void)q4_ecache_attach_tier2(ec2, &t2_ch, 1u);
+            q4_ecache_set_tier2_mode(ec2, Q4_T2_DMA40);
+            q4_ecache_set_dmabuf_sync(ec2, false);
+            int l_sync = q4_ecache_preload_clustered_ex(ec2, probs, NT, true, 0.70, true);
+            q4_ecache_drain_prefetch(ec2);
+            (void)q4_ecache_flush_deferred_syncs(ec2);
+            q4_expert_cache_stats_t st2;
+            q4_ecache_get_stats(ec2, &st2);
+            CHECK(l_sync >= 16 && st2.used_slots >= 16u && st2.t2_used_slots >= 24u,
+                  "v4.1 clustered prewarm w/ embedded freq_probs + async_t2 warms T1 sync & T2 async cleanly");
+            q4_ecache_destroy(ec2);
+        }
+        free(t1_mem);
+        free(t2_mem);
+        unlink(mpath);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -37855,6 +38221,7 @@ int main(void) {
     test_v41_8gb_prefetch_spec_turbo_ple();
     test_v41_host_cecar_ace_frspec();
     test_v41_adaptive_spec_al();
+    test_v41_cache_warm_budget_and_profile();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

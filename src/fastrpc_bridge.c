@@ -1962,6 +1962,122 @@ uint32_t q4_select_auto_layer_slice(uint32_t n_tok, bool is_v79, bool cold_ufs) 
     return 0u;
 }
 
+/* v4.1: Local extern declarations for background T2 warm-fill & clustered V7 prewarm
+ * in expert_cache.c (avoids touching src/q4_runtime.h across concurrent war-room streams!). */
+extern int      q4_ecache_start_bg_warm_fill(q4_expert_cache_t *ec);
+extern void     q4_ecache_stop_bg_warm_fill(q4_expert_cache_t *ec);
+extern void     q4_ecache_hint_active_layer(q4_expert_cache_t *ec, uint32_t layer_id);
+extern bool     q4_ecache_profile_matches_clustered(const char *path, uint32_t n_layers,
+                                                    uint32_t n_experts, double *out_lo_hi_ratio);
+extern int      q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec, const float *freq_probs,
+                                               uint32_t n_probs, bool preload_now,
+                                               double pin_fraction, bool async_t2);
+extern uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
+                                          const q4_rpc_chunk_desc_t *chunks,
+                                          uint32_t num_chunks);
+
+static bool fb_profile_opt_disabled(const char *val) {
+    if (!val || !val[0]) return false;
+    return (strcmp(val, "0") == 0 ||
+            strcasecmp(val, "off") == 0 ||
+            strcasecmp(val, "none") == 0 ||
+            strcasecmp(val, "false") == 0);
+}
+
+static bool fb_profile_file_looks_valid(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (st.st_size < (off_t)sizeof(q4_profile_header_t)) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    q4_profile_header_t h;
+    memset(&h, 0, sizeof(h));
+    size_t nr = fread(&h, 1u, sizeof(h), fp);
+    fclose(fp);
+    if (nr != sizeof(h)) return false;
+    if (h.magic == Q4_MAGIC_PROFILE) {
+        if (h.header_bytes < sizeof(q4_profile_header_t) ||
+            h.n_layers == 0u || h.n_experts == 0u) return false;
+        uint64_t need = (uint64_t)h.header_bytes +
+                        (uint64_t)h.n_layers * (uint64_t)h.n_experts * sizeof(uint64_t);
+        return ((uint64_t)st.st_size >= need);
+    }
+    if ((uint64_t)st.st_size == 40ULL * 256ULL * sizeof(uint32_t)) return true;
+    return false;
+}
+
+/* v4.1: Resolve expert frequency profile (.q4p) path in strict priority order:
+ *   1. Explicit --expert-profile ("off"/"none"/"0" disables auto-discovery)
+ *   2. Q4_EXPERT_PROFILE env var ("off"/"none"/"0" disables auto-discovery)
+ *   3. Validated sibling in model directory: <stem>.q4p -> expert_freq_40x256.q4p -> expert_freq.q4p */
+bool q4_resolve_sibling_expert_profile_path(const char *explicit_path,
+                                            const char *env_val,
+                                            const char *model_path,
+                                            char *out_buf,
+                                            size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+    if (explicit_path && explicit_path[0]) {
+        if (fb_profile_opt_disabled(explicit_path)) return false;
+        int wr = snprintf(out_buf, out_cap, "%s", explicit_path);
+        return (wr > 0 && (size_t)wr < out_cap);
+    }
+    if (env_val && env_val[0]) {
+        if (fb_profile_opt_disabled(env_val)) return false;
+        int wr = snprintf(out_buf, out_cap, "%s", env_val);
+        return (wr > 0 && (size_t)wr < out_cap);
+    }
+    if (!model_path || !model_path[0]) return false;
+
+    const char *slash = strrchr(model_path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(model_path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    char dir[768];
+    const char *base = model_path;
+    if (slash) {
+        size_t dlen = (size_t)(slash - model_path);
+        if (dlen == 0u) {
+            dir[0] = '/'; dir[1] = '\0';
+        } else {
+            if (dlen >= sizeof(dir)) return false;
+            memcpy(dir, model_path, dlen);
+            dir[dlen] = '\0';
+        }
+        base = slash + 1;
+    } else {
+        dir[0] = '.'; dir[1] = '\0';
+    }
+    char stem[256];
+    snprintf(stem, sizeof(stem), "%s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot != stem &&
+        (strcasecmp(dot, ".q4rm") == 0 || strcasecmp(dot, ".gguf") == 0)) {
+        *dot = '\0';
+    }
+
+    char cand[1024];
+    const char *cands[3] = { NULL, "expert_freq_40x256.q4p", "expert_freq.q4p" };
+    char stem_file[300];
+    if (stem[0] && snprintf(stem_file, sizeof(stem_file), "%s.q4p", stem) > 0) {
+        cands[0] = stem_file;
+    }
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (!cands[i] || !cands[i][0]) continue;
+        int wr = (strcmp(dir, "/") == 0)
+               ? snprintf(cand, sizeof(cand), "/%s", cands[i])
+               : snprintf(cand, sizeof(cand), "%s/%s", dir, cands[i]);
+        if (wr <= 0 || (size_t)wr >= sizeof(cand)) continue;
+        if (fb_profile_file_looks_valid(cand)) {
+            int owr = snprintf(out_buf, out_cap, "%s", cand);
+            return (owr > 0 && (size_t)owr < out_cap);
+        }
+    }
+    return false;
+}
+
 uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b, uint64_t mem_avail_b) {
     const uint64_t MiB = 1024ULL * 1024ULL;
     if (mem_avail_b == 0 && mem_total_b > 0) mem_avail_b = (mem_total_b * 55ULL) / 100ULL;
@@ -1976,14 +2092,27 @@ uint64_t q4_compute_safe_ram_budget(uint32_t requested_mb, uint64_t mem_total_b,
     }
 
     if (mem_avail_b == 0) return 7500ULL * MiB;
-    /* #864 / #841 Lever #1: On 16/24 GB phones (mem_total >= 13 GiB or unspecified) with
-     * MemAvailable >= 10,000 MiB, lower auto safety reserve 1,920 -> 1,280 MiB (+640 MiB
-     * Tier-2 MoE RAM, verified 1,250+ MiB free / 0 OOM on live SM8850). Keep 12 GB phones
-     * and < 10,000 MiB available at the 1,920 MiB (1536 + 384 MiB borrow spare) reserve. */
+    /* #864 / v4.1 smooth 16/24 GB RAM headroom (eliminates the 10,000 MiB cliff that wasted
+     * 640 MiB on 16 GB phones with MemAvailable = 8,800-9,700 MiB!):
+     *   - 8 GB & 12 GB phones (mem_total_b > 0 && mem_total_b < 13 GiB): 100% untouched (1,920 MiB).
+     *   - 16 GB+ phones (mem_total_b == 0 || mem_total_b >= 13 GiB):
+     *       >= 8,500 MiB -> 1,280 MiB reserve (+640 MiB MoE cache RAM; verified 1,250+ MiB free)
+     *       8,000..8,499 MiB -> smooth monotonic linear ramp 1,920 -> 1,280 MiB (zero cliff)
+     *       <  8,000 MiB -> 1,920 MiB reserve. */
     const bool is_16g_plus = (mem_total_b == 0ULL || mem_total_b >= 13ULL * 1024ULL * MiB);
-    uint64_t headroom = (is_16g_plus && mem_avail_b >= 10000ULL * MiB)
-                      ? (1280ULL * MiB)
-                      : ((1536ULL * MiB) + Q4_BORROW_SPARE_BYTES);
+    const uint64_t base_headroom = (1536ULL * MiB) + Q4_BORROW_SPARE_BYTES;
+    uint64_t headroom = base_headroom;
+    if (is_16g_plus) {
+        const uint64_t min_headroom = 1280ULL * MiB;
+        if (mem_avail_b >= 8500ULL * MiB) {
+            headroom = min_headroom;
+        } else if (mem_avail_b > 8000ULL * MiB && base_headroom > min_headroom) {
+            const uint64_t span_b  = 500ULL * MiB;
+            const uint64_t delta_b = mem_avail_b - 8000ULL * MiB;
+            const uint64_t red_b   = ((base_headroom - min_headroom) * delta_b) / span_b;
+            headroom = base_headroom - red_b;
+        }
+    }
     if (mem_avail_b <= headroom + 256ULL * MiB) {
         return (mem_avail_b > 256ULL * MiB) ? (mem_avail_b - 256ULL * MiB) : (128ULL * MiB);
     }
@@ -7500,6 +7629,7 @@ struct q4_engine {
 
     /* Loaded container metadata (.q4rm / .q4d / .q4m) */
     bool                has_rm;
+    bool                rm_is_clustered;
     q4_rm_header_t      rm_hdr;
     q4_tensor_desc_t   *rm_tensors;
     q4_expert_desc_t   *rm_experts;
@@ -8128,6 +8258,26 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
                 fclose(f); return -1;
             }
             has_fitq2_exp = true;
+        }
+    }
+    /* v4.1 (Bug B-4): Detect super-clustered V7-FITQ2 .q4rm via meta_json provenance
+     * ("v7_expert_clustering" written by cluster_v7_experts.py). */
+    eng->rm_is_clustered = false;
+    if (eng->rm_hdr.meta_json_off > 0ULL &&
+        eng->rm_hdr.meta_json_bytes > 0ULL &&
+        eng->rm_hdr.meta_json_bytes <= (1024ULL * 1024ULL) &&
+        eng->rm_hdr.meta_json_off <= (uint64_t)INT64_MAX) {
+        size_t jlen = (size_t)eng->rm_hdr.meta_json_bytes;
+        char *jbuf = (char *)malloc(jlen + 1u);
+        if (jbuf) {
+            if (fseeko(f, (off_t)eng->rm_hdr.meta_json_off, SEEK_SET) == 0 &&
+                fread(jbuf, 1u, jlen, f) == jlen) {
+                jbuf[jlen] = '\0';
+                if (strstr(jbuf, "\"v7_expert_clustering\"") != NULL) {
+                    eng->rm_is_clustered = true;
+                }
+            }
+            free(jbuf);
         }
     }
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
@@ -12688,9 +12838,84 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                         max_exp_al, &d05_t1_stg_desc, &carved_t1_idx);
                 }
             }
+            /* v4.1: Auto-discover sibling .q4p profile (or honor explicit / Q4_EXPERT_PROFILE / "off")
+             * BEFORE Tier-1/Tier-2 Zipf class budgeting AND startup preload! */
+            char auto_profile_buf[1024];
+            const bool had_explicit_profile = (local.expert_profile_in && local.expert_profile_in[0]);
+            const char *env_prof = getenv("Q4_EXPERT_PROFILE");
+            const bool profile_explicitly_off =
+                (had_explicit_profile && fb_profile_opt_disabled(local.expert_profile_in)) ||
+                (!had_explicit_profile && fb_profile_opt_disabled(env_prof));
+            if (q4_resolve_sibling_expert_profile_path(local.expert_profile_in,
+                                                       env_prof,
+                                                       local.model_path,
+                                                       auto_profile_buf,
+                                                       sizeof(auto_profile_buf))) {
+                local.expert_profile_in = auto_profile_buf;
+                if (local.verbose && !had_explicit_profile) {
+                    fprintf(stderr, "[q4-npu] auto-discovered sibling expert profile '%s'\n",
+                            local.expert_profile_in);
+                }
+            } else if (had_explicit_profile && fb_profile_opt_disabled(local.expert_profile_in)) {
+                local.expert_profile_in = NULL;
+            }
+            /* v4.1 (Bug B-4): Guard against loading an un-permuted .q4p (e.g. V6-B) onto a
+             * super-clustered V7-FITQ2 .q4rm (would preload ~7,300 effectively random experts!). */
+            if (eng->rm_is_clustered && local.expert_profile_in && local.expert_profile_in[0]) {
+                const char *force_mm = getenv("Q4_FORCE_PROFILE_MISMATCH");
+                const bool allow_mm = (force_mm && strcmp(force_mm, "1") == 0);
+                double lo_hi_ratio = 0.0;
+                if (!allow_mm &&
+                    !q4_ecache_profile_matches_clustered(local.expert_profile_in,
+                                                         n_exp_layers,
+                                                         eng->hw.n_experts,
+                                                         &lo_hi_ratio)) {
+                    fprintf(stderr,
+                            "[q4-npu] WARN: profile '%s' is un-permuted for clustered .q4rm "
+                            "(lo25/hi50 ratio=%.2fx < 1.25x); ignoring mismatched .q4p and "
+                            "using built-in clustered hot-tier prewarm (set Q4_FORCE_PROFILE_MISMATCH=1 to override)\n",
+                            local.expert_profile_in, lo_hi_ratio);
+                    local.expert_profile_in = NULL;
+                }
+            }
+            float *rm_freq_probs = NULL;
+            if (eng->rm_is_clustered && total_exp > 0u) {
+                rm_freq_probs = (float *)malloc((size_t)total_exp * sizeof(float));
+                if (rm_freq_probs) {
+                    for (uint32_t i = 0u; i < total_exp; i++) {
+                        rm_freq_probs[i] = eng->rm_experts[i].freq_prob;
+                    }
+                }
+            }
             eng->ecache = q4_ecache_create(local.model_path, n_exp_layers, eng->hw.n_experts,
                                            locs, 0, init_ch, init_n, local.io_threads, NULL);
             free(locs);
+            /* v4.1 (Bug B-4): Seed key_freq & Zipf-reslice Tier-1 BEFORE staging/Tier-2 attach so
+             * precious 32-bit T1 VA holds hot large-code experts (e.g. V7 FQ3/FQ4) instead of
+             * locking ~400 MiB into cold 592 KiB FQ1P5 slots! */
+            if (eng->ecache) {
+                bool freq_seeded = false;
+                if (local.expert_profile_in && local.expert_profile_in[0]) {
+                    if (q4_ecache_load_profile(eng->ecache, local.expert_profile_in, false, 0.70) == 0) {
+                        freq_seeded = true;
+                    }
+                } else if (eng->rm_is_clustered && !profile_explicitly_off) {
+                    if (q4_ecache_preload_clustered_ex(eng->ecache, rm_freq_probs, total_exp,
+                                                       false, 0.70, false) == 0) {
+                        freq_seeded = true;
+                    }
+                }
+                if (freq_seeded && eng->n_t1_chunks > 0u) {
+                    uint32_t resliced = q4_ecache_reslice_t1_zipf(eng->ecache, init_ch, init_n);
+                    if (local.verbose && resliced > 0u) {
+                        fprintf(stderr,
+                                "[q4-npu] zipf_t1_reslice: re-sliced %u T1 slots from %s hotness prior\n",
+                                resliced,
+                                (local.expert_profile_in && local.expert_profile_in[0])
+                                    ? "profile" : "clustered-v7");
+                    }
+                }
+            }
             if (eng->ecache && eng->n_t1_chunks > 0 && eng->has_t1_staging) {
                 (void)q4_ecache_attach_staging_ring(eng->ecache, &eng->t1_staging_chunk);
             }
@@ -12708,10 +12933,6 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 }
             }
             if (eng->ecache && eng->n_t2_chunks > 0) {
-                /* Seed key_freq before slicing Tier-2 chunks for Zipf-demand-aware class budgeting (v3.6). */
-                if (local.expert_profile_in && local.expert_profile_in[0]) {
-                    (void)q4_ecache_load_profile(eng->ecache, local.expert_profile_in, false, 0.70);
-                }
                 /* #963/#965: When --prefetch-d05 != off on dma40, tail-carve exact 6-slot staging
                  * (<= 9.375 MiB, 0 B T1 VA, 0 extra fastrpc_mmap, equal-RAM Rule #2 accounting,
                  * 100% compatible with Adreno Vulkan BDA on eng->t2_chunks!). Strictly +0 B when OFF! */
@@ -12808,9 +13029,11 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                 }
             }
+            int profile_loaded = 0;
             if (eng->ecache && local.expert_profile_in && local.expert_profile_in[0]) {
                 int loaded = q4_ecache_load_profile_ex(eng->ecache, local.expert_profile_in,
                                                        true, 0.70, local.fast_resume_async_t2);
+                if (loaded > 0) profile_loaded = loaded;
                 if (local.verbose) {
                     fprintf(stderr, "[q4-npu] preloaded %d warm experts (%s) from '%s'\n",
                             loaded,
@@ -12836,7 +13059,34 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                             fcs.t2_used_slots, fcs.t2_total_slots,
                             q4_ecache_shared_slot_count(eng->ecache));
                 }
+            } else if (eng->ecache && profile_loaded == 0 &&
+                       eng->rm_is_clustered && !profile_explicitly_off &&
+                       !q4_ecache_is_all_pinned(eng->ecache) &&
+                       !fb_profile_opt_disabled(getenv("Q4_BG_WARM_FILL"))) {
+                /* v4.1 (Bug B-4): Built-in clustered V7-FITQ2 hot-tier prewarm (T1 sync + T2
+                 * sync/async) using clustered index tiers / embedded freq_prob! */
+                int cl_loaded = q4_ecache_preload_clustered_ex(eng->ecache,
+                                                               rm_freq_probs, total_exp,
+                                                               true, 0.70,
+                                                               local.fast_resume_async_t2);
+                if (local.verbose && cl_loaded >= 0) {
+                    fprintf(stderr,
+                            "[q4-npu] clustered_prewarm: preloaded %d warm experts (%s) from built-in V7 clustered hot tiers\n",
+                            cl_loaded,
+                            local.fast_resume_async_t2 ? "T1 sync + T2 async" : "T1+T2");
+                }
+            } else if (eng->ecache && profile_loaded == 0 &&
+                       !q4_ecache_is_all_pinned(eng->ecache) &&
+                       !fb_profile_opt_disabled(getenv("Q4_BG_WARM_FILL"))) {
+                /* v4.1: Zero-TTFT-blocking, demand-yielding background T2 warm-fill when no .q4p
+                 * profile was available on a partial-fit dma40 cache (eliminates 99%-empty T2!). */
+                int bg_rc = q4_ecache_start_bg_warm_fill(eng->ecache);
+                if (local.verbose && bg_rc > 0) {
+                    fprintf(stderr,
+                            "[q4-npu] bg_warm_fill: started demand-yielding T2 dma40 background warmer (T1 100%% free, >=12.5%% T2 headroom)\n");
+                }
             }
+            free(rm_freq_probs);
             /* v4.1: Wire cross-layer async MoE lookahead (+0 B on 16 GB full-resident!)
              * and opt-in CECAR / Card-3 Primal-Dual LRU env (strictly lossless OFF default!). */
             if (eng->ecache && !q4_ecache_can_fit_all(eng->ecache) &&
@@ -21163,6 +21413,10 @@ static int tp_live_submit_cmd(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
     if (!c->is_href) {
+        if (eng->ecache &&
+            (cmd->opcode == Q4_OP_TWO_PASS_DENSE_PRE || cmd->opcode == Q4_OP_TWO_PASS_PASS_A)) {
+            q4_ecache_hint_active_layer(eng->ecache, cmd->layer_id);
+        }
         int rc = eng_ring_submit(eng, cmd, out_cpl, 120000u);
         q4_ecache_release_dma40_pins(eng->ecache);
         c->sum_pcyc  += out_cpl->prof.total_pcycles;
