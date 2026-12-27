@@ -1969,6 +1969,15 @@ extern void     q4_ecache_stop_bg_warm_fill(q4_expert_cache_t *ec);
 extern void     q4_ecache_hint_active_layer(q4_expert_cache_t *ec, uint32_t layer_id);
 extern bool     q4_ecache_profile_matches_clustered(const char *path, uint32_t n_layers,
                                                     uint32_t n_experts, double *out_lo_hi_ratio);
+extern int      q4_ecache_load_q4ep_perm(const char *path, uint32_t n_layers, uint32_t n_experts,
+                                         const uint8_t *expected_perm_sha256, uint32_t *out_n2o);
+extern int      q4_ecache_inspect_profile_perm_sha256(const char *path, uint8_t out_sha256[32],
+                                                      bool *out_has_perm_sha256);
+extern int      q4_ecache_load_profile_permuted_ex(q4_expert_cache_t *ec, const char *path,
+                                                   const uint32_t *perm_n2o, uint32_t n_perm,
+                                                   const uint8_t *expected_perm_sha256,
+                                                   bool preload_now, double pin_fraction,
+                                                   bool async_t2);
 extern int      q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec, const float *freq_probs,
                                                uint32_t n_probs, bool preload_now,
                                                double pin_fraction, bool async_t2);
@@ -1976,12 +1985,116 @@ extern uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
                                           const q4_rpc_chunk_desc_t *chunks,
                                           uint32_t num_chunks);
 
+static int fb_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return 10 + (int)(c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (int)(c - 'A');
+    return -1;
+}
+
+static bool fb_extract_json_sha256(const char *json, const char *key, uint8_t out[32]) {
+    if (!json || !key || !out) return false;
+    const char *p = strstr(json, key);
+    if (!p) return false;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return false;
+    p++;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        int hi = fb_hex_nibble(p[2u * i]);
+        int lo = fb_hex_nibble(p[2u * i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return (p[64] == '"');
+}
+
+static bool fb_q4ep_file_looks_valid(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (st.st_size < 64) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint32_t hdr[6];
+    memset(hdr, 0, sizeof(hdr));
+    size_t nr = fread(hdr, sizeof(uint32_t), 6u, fp);
+    fclose(fp);
+    if (nr != 6u) return false;
+    if (hdr[0] != 0x50453451u || hdr[1] != 1u || hdr[2] != 64u ||
+        hdr[3] == 0u || hdr[4] == 0u) return false;
+    uint64_t need = 64ULL + (uint64_t)hdr[3] * (uint64_t)hdr[4] * 8ULL;
+    return ((uint64_t)st.st_size == need);
+}
+
 static bool fb_profile_opt_disabled(const char *val) {
     if (!val || !val[0]) return false;
     return (strcmp(val, "0") == 0 ||
             strcasecmp(val, "off") == 0 ||
             strcasecmp(val, "none") == 0 ||
             strcasecmp(val, "false") == 0);
+}
+
+bool q4_resolve_sibling_expert_perm_path(const char *env_val,
+                                         const char *model_path,
+                                         char *out_buf,
+                                         size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return false;
+    out_buf[0] = '\0';
+    if (env_val && env_val[0]) {
+        if (fb_profile_opt_disabled(env_val)) return false;
+        int wr = snprintf(out_buf, out_cap, "%s", env_val);
+        return (wr > 0 && (size_t)wr < out_cap);
+    }
+    if (!model_path || !model_path[0]) return false;
+    const char *slash = strrchr(model_path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(model_path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    char dir[768];
+    const char *base = model_path;
+    if (slash) {
+        size_t dlen = (size_t)(slash - model_path);
+        if (dlen == 0u) {
+            dir[0] = '/'; dir[1] = '\0';
+        } else {
+            if (dlen >= sizeof(dir)) return false;
+            memcpy(dir, model_path, dlen);
+            dir[dlen] = '\0';
+        }
+        base = slash + 1;
+    } else {
+        dir[0] = '.'; dir[1] = '\0';
+    }
+    char stem[256];
+    snprintf(stem, sizeof(stem), "%s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot != stem &&
+        (strcasecmp(dot, ".q4rm") == 0 || strcasecmp(dot, ".gguf") == 0)) {
+        *dot = '\0';
+    }
+    char cand[1024];
+    const char *cands[3] = { NULL, "expert_perm_v7.q4ep", "expert_perm.q4ep" };
+    char stem_file[300];
+    if (stem[0] && snprintf(stem_file, sizeof(stem_file), "%s.q4ep", stem) > 0) {
+        cands[0] = stem_file;
+    }
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (!cands[i] || !cands[i][0]) continue;
+        int wr = (strcmp(dir, "/") == 0)
+               ? snprintf(cand, sizeof(cand), "/%s", cands[i])
+               : snprintf(cand, sizeof(cand), "%s/%s", dir, cands[i]);
+        if (wr <= 0 || (size_t)wr >= sizeof(cand)) continue;
+        if (fb_q4ep_file_looks_valid(cand)) {
+            int owr = snprintf(out_buf, out_cap, "%s", cand);
+            return (owr > 0 && (size_t)owr < out_cap);
+        }
+    }
+    return false;
 }
 
 static bool fb_profile_file_looks_valid(const char *path) {
@@ -2059,12 +2172,12 @@ bool q4_resolve_sibling_expert_profile_path(const char *explicit_path,
     }
 
     char cand[1024];
-    const char *cands[3] = { NULL, "expert_freq_40x256.q4p", "expert_freq.q4p" };
+    const char *cands[4] = { NULL, "expert_freq_v7_40x256.q4p", "expert_freq_40x256.q4p", "expert_freq.q4p" };
     char stem_file[300];
     if (stem[0] && snprintf(stem_file, sizeof(stem_file), "%s.q4p", stem) > 0) {
         cands[0] = stem_file;
     }
-    for (uint32_t i = 0u; i < 3u; i++) {
+    for (uint32_t i = 0u; i < 4u; i++) {
         if (!cands[i] || !cands[i][0]) continue;
         int wr = (strcmp(dir, "/") == 0)
                ? snprintf(cand, sizeof(cand), "/%s", cands[i])
@@ -7630,6 +7743,10 @@ struct q4_engine {
     /* Loaded container metadata (.q4rm / .q4d / .q4m) */
     bool                has_rm;
     bool                rm_is_clustered;
+    bool                rm_has_freq_probs;
+    bool                rm_is_freq_tiered;
+    bool                rm_has_perm_sha256;
+    uint8_t             rm_perm_sha256[32];
     q4_rm_header_t      rm_hdr;
     q4_tensor_desc_t   *rm_tensors;
     q4_expert_desc_t   *rm_experts;
@@ -8261,9 +8378,14 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             has_fitq2_exp = true;
         }
     }
-    /* v4.1 (Bug B-4): Detect super-clustered V7-FITQ2 .q4rm via meta_json provenance
-     * ("v7_expert_clustering" written by cluster_v7_experts.py). */
-    eng->rm_is_clustered = false;
+    /* v4.1 (Bug B-4 / Gate-10A): Detect super-clustered V7-FITQ2 .q4rm provenance,
+     * extract cryptographic perm_sha256 (for Q4EP/Q4PR verification), and distinguish
+     * genuinely frequency-tiered .q4rm packs from uniform-freq_prob clique-packed V7! */
+    eng->rm_is_clustered    = false;
+    eng->rm_has_freq_probs  = false;
+    eng->rm_is_freq_tiered  = false;
+    eng->rm_has_perm_sha256 = false;
+    memset(eng->rm_perm_sha256, 0, sizeof(eng->rm_perm_sha256));
     if (eng->rm_hdr.meta_json_off > 0ULL &&
         eng->rm_hdr.meta_json_bytes > 0ULL &&
         eng->rm_hdr.meta_json_bytes <= (1024ULL * 1024ULL) &&
@@ -8274,11 +8396,46 @@ static int load_rm_metadata(q4_engine_t *eng, const char *path) {
             if (fseeko(f, (off_t)eng->rm_hdr.meta_json_off, SEEK_SET) == 0 &&
                 fread(jbuf, 1u, jlen, f) == jlen) {
                 jbuf[jlen] = '\0';
-                if (strstr(jbuf, "\"v7_expert_clustering\"") != NULL) {
+                const char *cl_obj = strstr(jbuf, "\"v7_expert_clustering\"");
+                if (cl_obj != NULL) {
                     eng->rm_is_clustered = true;
+                    if (fb_extract_json_sha256(cl_obj, "\"perm_sha256\"", eng->rm_perm_sha256)) {
+                        eng->rm_has_perm_sha256 = true;
+                    }
                 }
             }
             free(jbuf);
+        }
+    }
+    if (eng->rm_experts && eng->rm_hdr.expert_count > 0ULL && eng->rm_hdr.n_experts > 0u) {
+        const uint32_t E    = eng->rm_hdr.n_experts;
+        const uint32_t q_lo = (E >= 8u) ? (E / 4u) : 0u;
+        const uint32_t q_hi = (E >= 8u) ? (E / 2u) : 0u;
+        bool   all_valid = true;
+        float  min_p     = eng->rm_experts[0].freq_prob;
+        float  max_p     = min_p;
+        double sum_lo = 0.0, sum_hi = 0.0;
+        uint64_t cnt_lo = 0ULL, cnt_hi = 0ULL;
+        for (uint64_t k = 0ULL; k < eng->rm_hdr.expert_count; k++) {
+            float p = eng->rm_experts[k].freq_prob;
+            if (!isfinite(p) || p < 0.0f) { all_valid = false; break; }
+            if (p > max_p) max_p = p;
+            if (p < min_p) min_p = p;
+            if (E >= 8u) {
+                uint32_t e = (uint32_t)(k % (uint64_t)E);
+                if (e < q_lo) { sum_lo += (double)p; cnt_lo++; }
+                else if (e >= q_hi) { sum_hi += (double)p; cnt_hi++; }
+            }
+        }
+        if (all_valid && max_p > 0.0f && max_p > min_p * 1.05f) {
+            eng->rm_has_freq_probs = true;
+            if (E >= 8u && cnt_lo > 0ULL && cnt_hi > 0ULL) {
+                double m_lo = sum_lo / (double)cnt_lo;
+                double m_hi = sum_hi / (double)cnt_hi;
+                if (m_lo > 0.0 && (m_hi <= 0.0 || (m_lo / m_hi) >= 1.25)) {
+                    eng->rm_is_freq_tiered = true;
+                }
+            }
         }
     }
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
@@ -12860,27 +13017,96 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             } else if (had_explicit_profile && fb_profile_opt_disabled(local.expert_profile_in)) {
                 local.expert_profile_in = NULL;
             }
-            /* v4.1 (Bug B-4): Guard against loading an un-permuted .q4p (e.g. V6-B) onto a
-             * super-clustered V7-FITQ2 .q4rm (would preload ~7,300 effectively random experts!). */
+            /* v4.1 (Gate-10A): Auto-discover & cryptographically verify sibling Q4EP expert
+             * permutation table (SHA-256 of n2o == meta_json.v7_expert_clustering.perm_sha256)
+             * so legacy un-permuted .q4p profiles automatically map to exact V7 expert indices! */
+            uint32_t *perm_n2o = NULL;
+            char auto_perm_buf[1024];
+            if (eng->rm_is_clustered && eng->rm_has_perm_sha256 && total_exp > 0u &&
+                q4_resolve_sibling_expert_perm_path(getenv("Q4_EXPERT_PERM"),
+                                                    local.model_path,
+                                                    auto_perm_buf,
+                                                    sizeof(auto_perm_buf))) {
+                perm_n2o = (uint32_t *)malloc((size_t)total_exp * sizeof(uint32_t));
+                if (perm_n2o) {
+                    if (q4_ecache_load_q4ep_perm(auto_perm_buf, n_exp_layers, eng->hw.n_experts,
+                                                 eng->rm_perm_sha256, perm_n2o) == 0) {
+                        if (local.verbose) {
+                            fprintf(stderr,
+                                    "[q4-npu] expert_perm: verified Q4EP '%s' (perm_sha256=%02x%02x%02x%02x...)\n",
+                                    auto_perm_buf,
+                                    eng->rm_perm_sha256[0], eng->rm_perm_sha256[1],
+                                    eng->rm_perm_sha256[2], eng->rm_perm_sha256[3]);
+                        }
+                    } else {
+                        if (local.verbose) {
+                            fprintf(stderr,
+                                    "[q4-npu] WARN: ignoring Q4EP '%s' (CRC32/bijection/perm_sha256 mismatch)\n",
+                                    auto_perm_buf);
+                        }
+                        free(perm_n2o);
+                        perm_n2o = NULL;
+                    }
+                }
+            }
+            /* v4.1 (Bug B-4 / Gate-10A): Guard against loading a mismatched .q4p onto a permuted
+             * V7 .q4rm WITHOUT falsely rejecting valid V7-permuted profiles!
+             *   1. Stamped Q4PR (Q4_PROFILE_FLAG_PERM_SHA256): verify exact 32B perm_sha256.
+             *   2. Legacy Q4PR + verified Q4EP n2o: auto-permuted in memory -> exact match!
+             *   3. Genuinely frequency-tiered .q4rm (rm_is_freq_tiered): enforce lo25/hi50 >= 1.25.
+             *   4. Auto-discovered generic legacy .q4p on non-tiered permuted .q4rm w/o Q4EP:
+             *      skip generic V6-B filename to avoid preloading random experts. */
+            bool prof_has_perm_sha = false;
             if (eng->rm_is_clustered && local.expert_profile_in && local.expert_profile_in[0]) {
                 const char *force_mm = getenv("Q4_FORCE_PROFILE_MISMATCH");
                 const bool allow_mm = (force_mm && strcmp(force_mm, "1") == 0);
-                double lo_hi_ratio = 0.0;
-                if (!allow_mm &&
-                    !q4_ecache_profile_matches_clustered(local.expert_profile_in,
-                                                         n_exp_layers,
-                                                         eng->hw.n_experts,
-                                                         &lo_hi_ratio)) {
-                    fprintf(stderr,
-                            "[q4-npu] WARN: profile '%s' is un-permuted for clustered .q4rm "
-                            "(lo25/hi50 ratio=%.2fx < 1.25x); ignoring mismatched .q4p and "
-                            "using built-in clustered hot-tier prewarm (set Q4_FORCE_PROFILE_MISMATCH=1 to override)\n",
-                            local.expert_profile_in, lo_hi_ratio);
-                    local.expert_profile_in = NULL;
+                uint8_t prof_sha[32];
+                (void)q4_ecache_inspect_profile_perm_sha256(local.expert_profile_in,
+                                                            prof_sha, &prof_has_perm_sha);
+                if (prof_has_perm_sha && eng->rm_has_perm_sha256) {
+                    if (!allow_mm && memcmp(prof_sha, eng->rm_perm_sha256, 32u) != 0) {
+                        fprintf(stderr,
+                                "[q4-npu] WARN: profile '%s' perm_sha256 does not match clustered .q4rm; "
+                                "ignoring mismatched .q4p (set Q4_FORCE_PROFILE_MISMATCH=1 to override)\n",
+                                local.expert_profile_in);
+                        local.expert_profile_in = NULL;
+                        prof_has_perm_sha = false;
+                    }
+                } else if (perm_n2o != NULL) {
+                    /* Verified Q4EP n2o will permute legacy .q4p cleanly into V7 indices. */
+                } else if (eng->rm_is_freq_tiered) {
+                    double lo_hi_ratio = 0.0;
+                    if (!allow_mm &&
+                        !q4_ecache_profile_matches_clustered(local.expert_profile_in,
+                                                             n_exp_layers,
+                                                             eng->hw.n_experts,
+                                                             &lo_hi_ratio)) {
+                        fprintf(stderr,
+                                "[q4-npu] WARN: profile '%s' is un-permuted for clustered .q4rm "
+                                "(lo25/hi50 ratio=%.2fx < 1.25x); ignoring mismatched .q4p and "
+                                "using built-in clustered hot-tier prewarm (set Q4_FORCE_PROFILE_MISMATCH=1 to override)\n",
+                                local.expert_profile_in, lo_hi_ratio);
+                        local.expert_profile_in = NULL;
+                    }
+                } else if (eng->rm_has_perm_sha256 && !had_explicit_profile && !allow_mm) {
+                    const char *pbase = strrchr(local.expert_profile_in, '/');
+#ifdef _WIN32
+                    const char *pbs = strrchr(local.expert_profile_in, '\\');
+                    if (pbs && (!pbase || pbs > pbase)) pbase = pbs;
+#endif
+                    pbase = pbase ? (pbase + 1) : local.expert_profile_in;
+                    if (strcasecmp(pbase, "expert_freq_40x256.q4p") == 0 ||
+                        strcasecmp(pbase, "expert_freq.q4p") == 0) {
+                        fprintf(stderr,
+                                "[q4-npu] WARN: auto-discovered legacy '%s' without matching .q4ep "
+                                "for permuted .q4rm; skipping un-permuted sibling profile\n",
+                                local.expert_profile_in);
+                        local.expert_profile_in = NULL;
+                    }
                 }
             }
             float *rm_freq_probs = NULL;
-            if (eng->rm_is_clustered && total_exp > 0u) {
+            if ((eng->rm_is_clustered || eng->rm_has_freq_probs) && total_exp > 0u) {
                 rm_freq_probs = (float *)malloc((size_t)total_exp * sizeof(float));
                 if (rm_freq_probs) {
                     for (uint32_t i = 0u; i < total_exp; i++) {
@@ -12891,16 +13117,20 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             eng->ecache = q4_ecache_create(local.model_path, n_exp_layers, eng->hw.n_experts,
                                            locs, 0, init_ch, init_n, local.io_threads, NULL);
             free(locs);
-            /* v4.1 (Bug B-4): Seed key_freq & Zipf-reslice Tier-1 BEFORE staging/Tier-2 attach so
-             * precious 32-bit T1 VA holds hot large-code experts (e.g. V7 FQ3/FQ4) instead of
-             * locking ~400 MiB into cold 592 KiB FQ1P5 slots! */
+            /* v4.1 (Bug B-4 / Gate-10A): Seed key_freq & Zipf-reslice Tier-1 BEFORE staging/Tier-2
+             * ONLY when a verified hotness prior exists (.q4p or non-uniform embedded freq_prob);
+             * never distort T1/T2 class ratios from synthetic uniform-freq_prob fallback weights! */
             if (eng->ecache) {
                 bool freq_seeded = false;
                 if (local.expert_profile_in && local.expert_profile_in[0]) {
-                    if (q4_ecache_load_profile(eng->ecache, local.expert_profile_in, false, 0.70) == 0) {
+                    if (q4_ecache_load_profile_permuted_ex(
+                            eng->ecache, local.expert_profile_in,
+                            perm_n2o, perm_n2o ? total_exp : 0u,
+                            eng->rm_has_perm_sha256 ? eng->rm_perm_sha256 : NULL,
+                            false, 0.70, false) == 0) {
                         freq_seeded = true;
                     }
-                } else if (eng->rm_is_clustered && !profile_explicitly_off) {
+                } else if (eng->rm_has_freq_probs && !profile_explicitly_off) {
                     if (q4_ecache_preload_clustered_ex(eng->ecache, rm_freq_probs, total_exp,
                                                        false, 0.70, false) == 0) {
                         freq_seeded = true;
@@ -12913,7 +13143,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                                 "[q4-npu] zipf_t1_reslice: re-sliced %u T1 slots from %s hotness prior\n",
                                 resliced,
                                 (local.expert_profile_in && local.expert_profile_in[0])
-                                    ? "profile" : "clustered-v7");
+                                    ? "profile" : "embedded-freq");
                     }
                 }
             }
@@ -13030,15 +13260,30 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                 }
             }
+            /* v4.1 (Gate-10A): On small T2=0 (8 GB) caches holding <25% of experts, cap T1
+             * pinning at 30% so >=70% (~15 slots/layer > top_k=8) stay evictable for domain shifts
+             * (e.g. Arabic/Quran prompts); 16 GB T2>0 caches retain full 0.70 T1 pinning. */
+            double eff_pin_frac = 0.70;
+            if (eng->ecache && eng->n_t2_chunks == 0u) {
+                q4_expert_cache_stats_t pcs;
+                q4_ecache_get_stats(eng->ecache, &pcs);
+                if (pcs.total_slots < total_exp / 4u) {
+                    eff_pin_frac = 0.30;
+                }
+            }
             int profile_loaded = 0;
             if (eng->ecache && local.expert_profile_in && local.expert_profile_in[0]) {
-                int loaded = q4_ecache_load_profile_ex(eng->ecache, local.expert_profile_in,
-                                                       true, 0.70, local.fast_resume_async_t2);
+                int loaded = q4_ecache_load_profile_permuted_ex(
+                    eng->ecache, local.expert_profile_in,
+                    perm_n2o, perm_n2o ? total_exp : 0u,
+                    eng->rm_has_perm_sha256 ? eng->rm_perm_sha256 : NULL,
+                    true, eff_pin_frac, local.fast_resume_async_t2);
                 if (loaded > 0) profile_loaded = loaded;
                 if (local.verbose) {
-                    fprintf(stderr, "[q4-npu] preloaded %d warm experts (%s) from '%s'\n",
+                    fprintf(stderr, "[q4-npu] preloaded %d warm experts (%s%s) from '%s'\n",
                             loaded,
                             local.fast_resume_async_t2 ? "T1 sync + T2 async" : "T1+T2",
+                            (perm_n2o && !prof_has_perm_sha) ? ", Q4EP-permuted" : "",
                             local.expert_profile_in);
                 }
             }
@@ -13061,20 +13306,25 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                             q4_ecache_shared_slot_count(eng->ecache));
                 }
             } else if (eng->ecache && profile_loaded == 0 &&
-                       eng->rm_is_clustered && !profile_explicitly_off &&
+                       (eng->rm_is_clustered || eng->rm_has_freq_probs) &&
+                       !profile_explicitly_off &&
                        !q4_ecache_is_all_pinned(eng->ecache) &&
                        !fb_profile_opt_disabled(getenv("Q4_BG_WARM_FILL"))) {
-                /* v4.1 (Bug B-4): Built-in clustered V7-FITQ2 hot-tier prewarm (T1 sync + T2
-                 * sync/async) using clustered index tiers / embedded freq_prob! */
-                int cl_loaded = q4_ecache_preload_clustered_ex(eng->ecache,
-                                                               rm_freq_probs, total_exp,
-                                                               true, 0.70,
-                                                               local.fast_resume_async_t2);
+                /* v4.1 (Bug B-4 / Gate-10A): Embedded freq_prob prewarm (verified prior) OR
+                 * evictable PROB warm-fill (0 pinned, 0 frozen PROT) when V7 .q4rm has uniform
+                 * freq_prob=1/256 and no .q4p/.q4ep sidecar! */
+                int cl_loaded = q4_ecache_preload_clustered_ex(
+                    eng->ecache, rm_freq_probs, total_exp,
+                    true, eng->rm_has_freq_probs ? eff_pin_frac : 0.0,
+                    local.fast_resume_async_t2);
                 if (local.verbose && cl_loaded >= 0) {
                     fprintf(stderr,
-                            "[q4-npu] clustered_prewarm: preloaded %d warm experts (%s) from built-in V7 clustered hot tiers\n",
+                            "[q4-npu] clustered_prewarm: preloaded %d warm experts (%s) from %s\n",
                             cl_loaded,
-                            local.fast_resume_async_t2 ? "T1 sync + T2 async" : "T1+T2");
+                            local.fast_resume_async_t2 ? "T1 sync + T2 async" : "T1+T2",
+                            eng->rm_has_freq_probs
+                                ? "embedded .q4rm freq_prob"
+                                : "evictable PROB warm-fill (0 pinned; uniform V7 freq_prob)");
                 }
             } else if (eng->ecache && profile_loaded == 0 &&
                        !q4_ecache_is_all_pinned(eng->ecache) &&
@@ -13087,6 +13337,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                             "[q4-npu] bg_warm_fill: started demand-yielding T2 dma40 background warmer (T1 100%% free, >=12.5%% T2 headroom)\n");
                 }
             }
+            free(perm_n2o);
             free(rm_freq_probs);
             /* v4.1: Wire cross-layer async MoE lookahead (+0 B on 16 GB full-resident!)
              * and opt-in CECAR / Card-3 Primal-Dual LRU env (strictly lossless OFF default!). */

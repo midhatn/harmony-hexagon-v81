@@ -37773,6 +37773,29 @@ extern int  q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec,
 extern uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
                                           const q4_rpc_chunk_desc_t *chunks,
                                           uint32_t num_chunks);
+extern int      q4_ecache_load_q4ep_perm(const char *path, uint32_t n_layers, uint32_t n_experts,
+                                         const uint8_t *expected_perm_sha256, uint32_t *out_n2o);
+extern int      q4_ecache_inspect_profile_perm_sha256(const char *path, uint8_t out_sha256[32],
+                                                      bool *out_has_perm_sha256);
+extern int      q4_ecache_load_profile_permuted_ex(q4_expert_cache_t *ec, const char *path,
+                                                   const uint32_t *perm_n2o, uint32_t n_perm,
+                                                   const uint8_t *expected_perm_sha256,
+                                                   bool preload_now, double pin_fraction,
+                                                   bool async_t2);
+extern bool     q4_resolve_sibling_expert_perm_path(const char *env_val, const char *model_path,
+                                                    char *out_buf, size_t out_cap);
+
+static uint32_t test_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
 
 static void test_v41_cache_warm_budget_and_profile(void) {
     printf("[test] v4.1 sibling .q4p auto-discovery & demand-yielding bg T2 warm-fill\n");
@@ -38106,6 +38129,320 @@ static void test_v41_cache_warm_budget_and_profile(void) {
     }
 }
 
+static void test_v41_g10a_slru_q4ep_and_ghost(void) {
+    printf("[test] v4.1 Gate-10A Q4EP auto-perm, SLRU preload PROB/push_back, & 2Q ghost promotion\n");
+
+    const uint32_t NL = 2u, E = 16u, NT = NL * E;
+    const uint32_t EXP_SZ = 8192u;
+    char dir[256], mpath[320], ep_path[320], ep_bad[320], prof_raw[320], prof_stamped[320];
+    snprintf(dir,          sizeof(dir),          "/tmp/q4_test_g10a_%ld", (long)getpid());
+    (void)mkdir(dir, 0755);
+    snprintf(mpath,        sizeof(mpath),        "%s/model_v7.q4rm", dir);
+    snprintf(ep_path,      sizeof(ep_path),      "%s/expert_perm_v7.q4ep", dir);
+    snprintf(ep_bad,       sizeof(ep_bad),       "%s/bad.q4ep", dir);
+    snprintf(prof_raw,     sizeof(prof_raw),     "%s/legacy_raw.q4p", dir);
+    snprintf(prof_stamped, sizeof(prof_stamped), "%s/stamped_v7.q4p", dir);
+
+    /* 1. Build a valid Q4EP bijection reversing [0..15] -> [15..0] per layer so
+     *    old hot experts 0..3 map to V7 indices 12..15 (new->old: n2o[e] = 15 - e). */
+    uint32_t n2o_gt[32], o2n_gt[32];
+    for (uint32_t l = 0u; l < NL; l++) {
+        for (uint32_t e = 0u; e < E; e++) {
+            n2o_gt[l * E + e] = (E - 1u) - e;
+            o2n_gt[l * E + e] = (E - 1u) - e;
+        }
+    }
+    uint8_t perm_sha[32], wrong_sha[32];
+    q4_sha256(n2o_gt, sizeof(n2o_gt), perm_sha);
+    memcpy(wrong_sha, perm_sha, 32u);
+    wrong_sha[0] ^= 0xFFu;
+
+    uint8_t ep_payload[sizeof(n2o_gt) * 2u];
+    memcpy(ep_payload, n2o_gt, sizeof(n2o_gt));
+    memcpy(ep_payload + sizeof(n2o_gt), o2n_gt, sizeof(o2n_gt));
+    uint32_t ep_hdr[8] = {
+        0x50453451u, 1u, 64u, NL, E, test_crc32_ieee(ep_payload, sizeof(ep_payload)), 0u, 0u
+    };
+    uint8_t ep_pad[32];
+    memset(ep_pad, 0, sizeof(ep_pad));
+    FILE *fp = fopen(ep_path, "wb");
+    if (fp) {
+        fwrite(ep_hdr, sizeof(uint32_t), 8u, fp);
+        fwrite(ep_pad, 1u, 32u, fp);
+        fwrite(ep_payload, 1u, sizeof(ep_payload), fp);
+        fclose(fp);
+    }
+
+    /* Sibling .q4ep resolution & fail-closed checks */
+    char resolved_ep[512];
+    bool res_ok  = q4_resolve_sibling_expert_perm_path(NULL, mpath, resolved_ep, sizeof(resolved_ep));
+    bool res_off = q4_resolve_sibling_expert_perm_path("off", mpath, resolved_ep, sizeof(resolved_ep));
+    CHECK(res_ok && !res_off,
+          "v4.1 Q4EP sibling auto-discovery finds expert_perm_v7.q4ep and honors off");
+
+    uint32_t loaded_n2o[32];
+    memset(loaded_n2o, 0, sizeof(loaded_n2o));
+    int ep_rc_ok   = q4_ecache_load_q4ep_perm(ep_path, NL, E, perm_sha, loaded_n2o);
+    int ep_rc_sha  = q4_ecache_load_q4ep_perm(ep_path, NL, E, wrong_sha, loaded_n2o);
+    CHECK(ep_rc_ok == 0 && memcmp(loaded_n2o, n2o_gt, sizeof(n2o_gt)) == 0 && ep_rc_sha != 0,
+          "v4.1 Q4EP loader verifies CRC32+bijection+perm_sha256 and rejects wrong SHA-256");
+
+    /* Corrupt CRC32 & non-bijection must fail closed */
+    ep_hdr[5] ^= 1u;
+    fp = fopen(ep_bad, "wb");
+    if (fp) {
+        fwrite(ep_hdr, sizeof(uint32_t), 8u, fp);
+        fwrite(ep_pad, 1u, 32u, fp);
+        fwrite(ep_payload, 1u, sizeof(ep_payload), fp);
+        fclose(fp);
+    }
+    CHECK(q4_ecache_load_q4ep_perm(ep_bad, NL, E, perm_sha, loaded_n2o) != 0,
+          "v4.1 Q4EP loader rejects corrupted payload CRC32");
+
+    /* 2. Build mock expert container + legacy .q4p (hot at old e=0..3) + stamped V7 .q4p */
+    q4_expert_loc_t locs[32];
+    uint8_t *mdata = (uint8_t *)calloc(NT, EXP_SZ);
+    for (uint32_t k = 0u; k < NT; k++) {
+        locs[k].file_offset  = (uint64_t)k * EXP_SZ;
+        locs[k].aligned_size = EXP_SZ;
+        locs[k].byte_size    = EXP_SZ;
+        mdata[k * EXP_SZ]    = (uint8_t)(k + 1u);
+    }
+    fp = fopen(mpath, "wb");
+    if (fp) { fwrite(mdata, EXP_SZ, NT, fp); fclose(fp); }
+    free(mdata);
+
+    q4_profile_header_t ph;
+    memset(&ph, 0, sizeof(ph));
+    ph.magic        = Q4_MAGIC_PROFILE;
+    ph.version      = Q4_FORMAT_VERSION;
+    ph.header_bytes = sizeof(ph);
+    ph.n_layers     = NL;
+    ph.n_experts    = E;
+    uint64_t raw_cnts[32], v7_cnts[32];
+    for (uint32_t l = 0u; l < NL; l++) {
+        for (uint32_t e = 0u; e < E; e++) {
+            raw_cnts[l * E + e] = (e < 4u) ? (10000ULL - (uint64_t)e * 500ULL) : (100ULL - e);
+        }
+        for (uint32_t e = 0u; e < E; e++) {
+            v7_cnts[l * E + e] = raw_cnts[l * E + n2o_gt[l * E + e]];
+        }
+    }
+    fp = fopen(prof_raw, "wb");
+    if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(raw_cnts, sizeof(uint64_t), NT, fp); fclose(fp); }
+
+    ph.flags = (1u << 1); /* Q4_PROFILE_FLAG_PERM_SHA256 */
+    memcpy(ph.reserved, perm_sha, 32u);
+    fp = fopen(prof_stamped, "wb");
+    if (fp) { fwrite(&ph, 1, sizeof(ph), fp); fwrite(v7_cnts, sizeof(uint64_t), NT, fp); fclose(fp); }
+
+    uint8_t insp_sha[32];
+    bool insp_has = false;
+    int insp_rc = q4_ecache_inspect_profile_perm_sha256(prof_stamped, insp_sha, &insp_has);
+    CHECK(insp_rc == 0 && insp_has && memcmp(insp_sha, perm_sha, 32u) == 0,
+          "v4.1 Q4PR perm_sha256 header inspector extracts 32B digest cleanly");
+
+    /* Allocate T1 (8 slots = 64 KiB) + T2 (16 slots = 128 KiB) -> 24/32 experts fit (75%) */
+    const size_t T1_B = 8u * EXP_SZ;
+    const size_t T2_B = 16u * EXP_SZ;
+    uint8_t *t1_mem = NULL, *t2_mem = NULL;
+    int pm1 = posix_memalign((void **)&t1_mem, 4096u, T1_B);
+    int pm2 = posix_memalign((void **)&t2_mem, 4096u, T2_B);
+    CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+          "v4.1 g10a test aligned slab alloc ok");
+    if (pm1 != 0 || pm2 != 0 || !t1_mem || !t2_mem) {
+        free(t1_mem); free(t2_mem);
+        unlink(mpath); unlink(ep_path); unlink(ep_bad); unlink(prof_raw); unlink(prof_stamped); rmdir(dir);
+        return;
+    }
+    memset(t1_mem, 0, T1_B);
+    memset(t2_mem, 0, T2_B);
+
+    q4_rpc_chunk_desc_t t1_ch = { 0 }, t2_ch = { 0 };
+    t1_ch.host_ptr = t1_mem; t1_ch.dsp_addr = 0x20000000ULL; t1_ch.size_bytes = T1_B; t1_ch.dmabuf_fd = -1; t1_ch.region_id = 1u;
+    t2_ch.host_ptr = t2_mem; t2_ch.dsp_addr = 0x100000000ULL; t2_ch.size_bytes = T2_B; t2_ch.dmabuf_fd = -1; t2_ch.region_id = 2u;
+
+    /* 2a. Legacy .q4p + Q4EP auto-permutation loads true V7 hot experts e=12..15 into T1! */
+    q4_expert_cache_t *ec = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+    CHECK(ec != NULL, "v4.1 g10a Q4EP permuted ecache_create ok");
+    if (ec) {
+        (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+        q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+        q4_ecache_set_dmabuf_sync(ec, false);
+        q4_exp_cache_hdr_t sh_hdr;
+        uint32_t sh_lkp[32];
+        q4_exp_slot_t sh_slots[32];
+        memset(&sh_hdr, 0, sizeof(sh_hdr));
+        q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lkp, sh_slots);
+
+        int l_perm = q4_ecache_load_profile_permuted_ex(ec, prof_raw, loaded_n2o, NT,
+                                                        perm_sha, true, 0.50, false);
+        uint32_t v7_hot_in_t1 = 0u;
+        for (uint32_t l = 0u; l < NL; l++) {
+            for (uint32_t e = 12u; e < 16u; e++) {
+                if (sh_lkp[l * E + e] < 8u) v7_hot_in_t1++;
+            }
+        }
+        CHECK(l_perm == 24 && v7_hot_in_t1 == 8u,
+              "v4.1 Q4EP auto-perm maps legacy hot e=0..3 -> V7 e=12..15 in T1 (8/8)");
+
+        /* Cold prefill (batch_k=64) on unloaded experts e=0..3 must get cold_admit=1 (0 key_freq_w
+         * pollution -> ZERO runaway T1->T2 demotions on repeated cold prefill misses!). */
+        q4_expert_cache_stats_t st_pre_pf;
+        q4_ecache_get_stats(ec, &st_pre_pf);
+        for (uint32_t rep = 0u; rep < 3u; rep++) {
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 64u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = (uint16_t)(rep & 3u);
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = (uint16_t)((rep + 1u) & 3u);
+            mb.dsp_req_seq = (uint64_t)(rep + 1u);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+        }
+        q4_expert_cache_stats_t st_post_pf;
+        q4_ecache_get_stats(ec, &st_post_pf);
+        CHECK(st_post_pf.prefill_cold_admits >= 4u &&
+              (st_post_pf.t2_demotions - st_pre_pf.t2_demotions) <= 2u,
+              "v4.1 unloaded experts keep key_freq_w==0 -> cold_prefill cold_admits without demotion storm");
+        q4_ecache_destroy(ec);
+    }
+
+    /* 2b. Stamped V7 .q4p does NOT double-permute even when perm_n2o is passed, and fails closed on bad SHA */
+    q4_expert_cache_t *ec_st = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+    if (ec_st) {
+        (void)q4_ecache_attach_tier2(ec_st, &t2_ch, 1u);
+        q4_ecache_set_tier2_mode(ec_st, Q4_T2_DMA40);
+        q4_ecache_set_dmabuf_sync(ec_st, false);
+        q4_exp_cache_hdr_t sh_hdr;
+        uint32_t sh_lkp[32];
+        q4_exp_slot_t sh_slots[32];
+        memset(&sh_hdr, 0, sizeof(sh_hdr));
+        q4_ecache_bind_shared_table(ec_st, &sh_hdr, sh_lkp, sh_slots);
+
+        int rc_bad = q4_ecache_load_profile_permuted_ex(ec_st, prof_stamped, loaded_n2o, NT,
+                                                        wrong_sha, true, 0.50, false);
+        int rc_ok  = q4_ecache_load_profile_permuted_ex(ec_st, prof_stamped, loaded_n2o, NT,
+                                                        perm_sha, true, 0.50, false);
+        uint32_t v7_hot_in_t1 = 0u;
+        for (uint32_t l = 0u; l < NL; l++) {
+            for (uint32_t e = 12u; e < 16u; e++) {
+                if (sh_lkp[l * E + e] < 8u) v7_hot_in_t1++;
+            }
+        }
+        CHECK(rc_bad < 0 && rc_ok == 24 && v7_hot_in_t1 == 8u,
+              "v4.1 stamped Q4PR rejects wrong perm_sha256 and never double-permutes when Q4EP present");
+        q4_ecache_destroy(ec_st);
+    }
+
+    /* 3. Uniform V7 freq_prob=1/256 prewarm: 0 pinned slots, 100% evictable PROB, zero live-miss
+     *    self-eviction (all 6 out-of-domain misses remain resident instead of thrashing!). */
+    q4_expert_cache_t *ec_unif = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+    if (ec_unif) {
+        (void)q4_ecache_attach_tier2(ec_unif, &t2_ch, 1u);
+        q4_ecache_set_tier2_mode(ec_unif, Q4_T2_DMA40);
+        q4_ecache_set_dmabuf_sync(ec_unif, false);
+        q4_exp_cache_hdr_t sh_hdr;
+        uint32_t sh_lkp[32];
+        q4_exp_slot_t sh_slots[32];
+        memset(&sh_hdr, 0, sizeof(sh_hdr));
+        q4_ecache_bind_shared_table(ec_unif, &sh_hdr, sh_lkp, sh_slots);
+
+        float unif_probs[32];
+        for (uint32_t k = 0u; k < NT; k++) unif_probs[k] = 1.0f / 256.0f;
+        int l_unif = q4_ecache_preload_clustered_ex(ec_unif, unif_probs, NT, true, 0.70, false);
+        q4_expert_cache_stats_t st_u;
+        q4_ecache_get_stats(ec_unif, &st_u);
+        CHECK(l_unif == 24 && st_u.pinned_slots == 0u,
+              "v4.1 uniform V7 freq_prob=1/256 prewarm pins 0 slots (100% evictable PROB)");
+
+        /* Collect 6 experts NOT preloaded (all reside in cold tail) and admit them one by one
+         * across alternating layers; NONE may self-evict another live miss! */
+        uint32_t cold_keys[6];
+        uint32_t n_cold = 0u;
+        for (uint32_t k = 0u; k < NT && n_cold < 6u; k++) {
+            if (sh_lkp[k] == Q4_SLOT_INVALID) cold_keys[n_cold++] = k;
+        }
+        for (uint32_t i = 0u; i < n_cold; i++) {
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = cold_keys[i] / E;
+            mb.batch_k  = 4u;
+            mb.n_misses = 1u;
+            mb.entries[0].layer_id  = (uint16_t)(cold_keys[i] / E);
+            mb.entries[0].expert_id = (uint16_t)(cold_keys[i] % E);
+            mb.dsp_req_seq = (uint64_t)(i + 1u);
+            (void)q4_ecache_serve_mailbox(ec_unif, &mb);
+            q4_ecache_release_dma40_pins(ec_unif);
+        }
+        uint32_t live_retained = 0u;
+        for (uint32_t i = 0u; i < n_cold; i++) {
+            if (sh_lkp[cold_keys[i]] != Q4_SLOT_INVALID) live_retained++;
+        }
+        CHECK(n_cold == 6u && live_retained == 6u,
+              "v4.1 fixed SLRU preload eliminates 100%-PROT deadlock (6/6 live misses retained in sh_lookup)");
+        q4_ecache_destroy(ec_unif);
+    }
+
+    /* 4. 2Q/LIRS ghost-hit promotion on small T2=0 (8 GB) cache: hot pair evicted by scan and
+     *    re-missed within <=4 passes promotes into PROT and survives a subsequent 1-hit scan! */
+    q4_expert_cache_t *ec_gh = q4_ecache_create(mpath, NL, E, locs, 0u, &t1_ch, 1u, 2, NULL);
+    if (ec_gh) {
+        q4_ecache_set_dmabuf_sync(ec_gh, false);
+        q4_exp_cache_hdr_t sh_hdr;
+        uint32_t sh_lkp[32];
+        q4_exp_slot_t sh_slots[16];
+        memset(&sh_hdr, 0, sizeof(sh_hdr));
+        q4_ecache_bind_shared_table(ec_gh, &sh_hdr, sh_lkp, sh_slots);
+
+        /* Pass 1: admit hot experts e=0,1 then flood 8 scan experts e=2..9 to evict e=0,1 */
+        uint64_t gh_seq = 1ULL;
+        for (uint16_t e = 0u; e < 10u; e++) {
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = e;
+            mb.dsp_req_seq = gh_seq++;
+            (void)q4_ecache_serve_mailbox(ec_gh, &mb);
+            q4_ecache_release_dma40_pins(ec_gh);
+        }
+        /* Pass 2: re-miss e=0,1 -> ghost-hit promotes both to PROT! */
+        q4_ecache_advance_pass(ec_gh);
+        for (uint16_t e = 0u; e < 2u; e++) {
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = e;
+            mb.dsp_req_seq = gh_seq++;
+            (void)q4_ecache_serve_mailbox(ec_gh, &mb);
+            q4_ecache_release_dma40_pins(ec_gh);
+        }
+        /* Pass 3: stream 6 one-hit scan experts e=10..15 -> ghost-promoted e=0,1 MUST survive in PROT! */
+        q4_ecache_advance_pass(ec_gh);
+        for (uint16_t e = 10u; e < 16u; e++) {
+            q4_miss_mailbox_t mb;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = e;
+            mb.dsp_req_seq = gh_seq++;
+            (void)q4_ecache_serve_mailbox(ec_gh, &mb);
+            q4_ecache_release_dma40_pins(ec_gh);
+        }
+        CHECK(sh_lkp[0] != Q4_SLOT_INVALID && sh_lkp[1] != Q4_SLOT_INVALID,
+              "v4.1 2Q/LIRS ghost-hit promotion protects repeat-miss hot experts from 1-hit scans on 8GB T2=0");
+        q4_ecache_destroy(ec_gh);
+    }
+
+    free(t1_mem);
+    free(t2_mem);
+    unlink(mpath);
+    unlink(ep_path);
+    unlink(ep_bad);
+    unlink(prof_raw);
+    unlink(prof_stamped);
+    rmdir(dir);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -38222,6 +38559,7 @@ int main(void) {
     test_v41_host_cecar_ace_frspec();
     test_v41_adaptive_spec_al();
     test_v41_cache_warm_budget_and_profile();
+    test_v41_g10a_slru_q4ep_and_ghost();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

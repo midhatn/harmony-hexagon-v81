@@ -284,6 +284,7 @@ struct q4_expert_cache {
     /* v4.1: Compact 1 B/expert L1d residency state table (10,240 B for 40x256 Qwen4!) */
     _Atomic uint8_t *l1d_state;
     uint32_t        *key_last_pass;
+    uint32_t        *key_evict_pass; /* v4.1: exact O(1) ghost-eviction pass for 2Q/LIRS repeat-miss promotion */
     uint32_t         cur_pass_id;
     double           cur_freq_weight;    /* #281: multiplied by 2^(1/8) each forward pass */
     uint32_t         last_layer_id;      /* #281: wraparound trigger for new forward pass */
@@ -1639,9 +1640,10 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     ec->key_freq_w    = (double *)calloc(ec->num_experts_total, sizeof(double));
     ec->key_class     = (uint8_t *)calloc(ec->num_experts_total, sizeof(uint8_t));
     ec->l1d_state     = (_Atomic uint8_t *)calloc(ec->num_experts_total, sizeof(_Atomic uint8_t));
-    ec->key_last_pass = (uint32_t *)calloc(ec->num_experts_total, sizeof(uint32_t));
+    ec->key_last_pass  = (uint32_t *)calloc(ec->num_experts_total, sizeof(uint32_t));
+    ec->key_evict_pass = (uint32_t *)calloc(ec->num_experts_total, sizeof(uint32_t));
     if (!ec->locs || !ec->key_to_t1 || !ec->key_to_t2 || !ec->key_freq || !ec->key_freq_w ||
-        !ec->key_class || !ec->l1d_state || !ec->key_last_pass) {
+        !ec->key_class || !ec->l1d_state || !ec->key_last_pass || !ec->key_evict_pass) {
         q4_ecache_destroy(ec); return NULL;
     }
     for (uint32_t i = 0u; i < ec->num_experts_total; i++) {
@@ -2610,6 +2612,7 @@ void q4_ecache_destroy(q4_expert_cache_t *ec) {
     free(ec->key_class);
     free((void *)ec->l1d_state);
     free(ec->key_last_pass);
+    free(ec->key_evict_pass);
     free(ec->gsp_prior_q8);
     free(ec->key_coact_ema);
     if (ec->fd >= 0) close(ec->fd);
@@ -2806,7 +2809,11 @@ static void ec_flashmoe_record_evict_locked(q4_expert_cache_t *ec,
                                             double decay_score,
                                             uint8_t cold_admit,
                                             uint8_t prefetched) {
-    if (!ec || !ec->flashmoe.enabled || key >= ec->num_experts_total) return;
+    if (!ec || key >= ec->num_experts_total) return;
+    if (ec->key_evict_pass) {
+        ec->key_evict_pass[key] = ec->cur_pass_id;
+    }
+    if (!ec->flashmoe.enabled) return;
     const uint32_t gi = ec->flashmoe.ghost_head++ & (EC_FLASHMOE_GHOST_CAP - 1u);
     ec->flashmoe.ghost_keys[gi] = key;
     ec->flashmoe.ghost_pass[gi] = ec->cur_pass_id;
@@ -2999,6 +3006,27 @@ static void ec_cecar_admit_t1_locked(q4_expert_cache_t *ec, ec_class_t *cl,
     s->freq        = (ec->key_freq[key] > 1) ? 2u : 1u;
     s->decay_score = ec->key_freq_w[key];
     s->cold_admit  = 0u;
+    if (!cold_prefill && ec->key_evict_pass && key < ec->num_experts_total) {
+        const uint32_t ev_p = ec->key_evict_pass[key];
+        ec->key_evict_pass[key] = 0u;
+        if (ev_p > 0u && ec->cur_pass_id >= ev_p && (ec->cur_pass_id - ev_p) <= 4u &&
+            cl->prot_cap > 0u) {
+            /* v4.1 2Q/LIRS ghost-hit promotion: recently evicted & re-requested within 4 passes ->
+             * proven hot live working-set expert! Promote directly to PROT (breaks cyclic Belady
+             * thrashing on 8 GB T2=0 & out-of-domain Arabic shifts without polluting 1-hit scans). */
+            s->seg  = EC_SEG_PROT;
+            s->freq = 2u;
+            t1l_push_front(ec->t1_slots, &cl->prot, sid);
+            while (cl->prot.count > cl->prot_cap && cl->prot.tail != EC_INVALID_SLOT) {
+                uint32_t dem = cl->prot.tail;
+                t1l_remove(ec->t1_slots, &cl->prot, dem);
+                ec->t1_slots[dem].seg = EC_SEG_PROB;
+                t1l_push_front(ec->t1_slots, &cl->prob, dem);
+                ec_l1d_sync_key_locked(ec, ec->t1_slots[dem].expert_key);
+            }
+            return;
+        }
+    }
     if (ec_cecar_evict_active_locked(ec) && !cold_prefill) {
         const uint32_t lid  = (ec->experts_per_layer > 0u) ? (key / ec->experts_per_layer) : 0u;
         const float    gsp  = ec_cecar_gsp_norm_locked(ec, key);
@@ -3064,6 +3092,24 @@ static void ec_cecar_admit_t2_locked(q4_expert_cache_t *ec, ec_class_t *tcl,
     ts->freq        = (ec->key_freq[key] > 1) ? 2u : 1u;
     ts->decay_score = ec->key_freq_w[key];
     ts->cold_admit  = 0u;
+    if (!cold_prefill && !is_prefetch && ec->key_evict_pass && key < ec->num_experts_total) {
+        const uint32_t ev_p = ec->key_evict_pass[key];
+        ec->key_evict_pass[key] = 0u;
+        if (ev_p > 0u && ec->cur_pass_id >= ev_p && (ec->cur_pass_id - ev_p) <= 4u &&
+            tcl->prot_cap > 0u) {
+            ts->seg  = EC_SEG_PROT;
+            ts->freq = 2u;
+            t2l_push_front(ec->t2_slots, &tcl->prot, tid);
+            while (tcl->prot.count > tcl->prot_cap && tcl->prot.tail != EC_INVALID_SLOT) {
+                uint32_t dem = tcl->prot.tail;
+                t2l_remove(ec->t2_slots, &tcl->prot, dem);
+                ec->t2_slots[dem].seg = EC_SEG_PROB;
+                t2l_push_front(ec->t2_slots, &tcl->prob, dem);
+                ec_l1d_sync_key_locked(ec, ec->t2_slots[dem].expert_key);
+            }
+            return;
+        }
+    }
     if (ec_cecar_evict_active_locked(ec) && !cold_prefill && !is_prefetch) {
         const uint32_t lid  = (ec->experts_per_layer > 0u) ? (key / ec->experts_per_layer) : 0u;
         const float    gsp  = ec_cecar_gsp_norm_locked(ec, key);
@@ -6539,16 +6585,129 @@ static void ec_preload_flush_and_publish(q4_expert_cache_t *ec,
     if (out_err) *out_err = n_err;
 }
 
+#define Q4_PROFILE_FLAG_PERM_SHA256 (1u << 1)
+#define Q4_MAGIC_EXPERT_PERM        0x50453451u /* "Q4EP" LE */
+
+static uint32_t ec_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
 static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
                                       const uint64_t *freqs,
                                       uint32_t n_total,
                                       bool preload_now,
                                       double pin_fraction,
-                                      bool async_t2);
+                                      bool async_t2,
+                                      bool verified_prior);
 
-int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
-                              bool preload_now, double pin_fraction,
-                              bool async_t2) {
+int q4_ecache_load_q4ep_perm(const char *path,
+                             uint32_t n_layers,
+                             uint32_t n_experts,
+                             const uint8_t *expected_perm_sha256,
+                             uint32_t *out_n2o) {
+    if (!path || !path[0] || !out_n2o || n_layers == 0u || n_experts == 0u) return -1;
+    const uint64_t n_total64 = (uint64_t)n_layers * (uint64_t)n_experts;
+    if (n_total64 == 0ULL || n_total64 > (uint64_t)UINT32_MAX / 8ULL) return -1;
+    const size_t half_bytes    = (size_t)n_total64 * sizeof(uint32_t);
+    const size_t payload_bytes = half_bytes * 2u;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint32_t hdr[8];
+    uint8_t  pad[32];
+    if (fread(hdr, sizeof(uint32_t), 8u, f) != 8u || fread(pad, 1u, 32u, f) != 32u) {
+        fclose(f);
+        return -1;
+    }
+    const uint32_t magic      = hdr[0];
+    const uint32_t version    = hdr[1];
+    const uint32_t hdr_bytes  = hdr[2];
+    const uint32_t ep_layers  = hdr[3];
+    const uint32_t ep_experts = hdr[4];
+    const uint32_t crc_exp    = hdr[5];
+    if (magic != Q4_MAGIC_EXPERT_PERM || version != 1u || hdr_bytes != 64u ||
+        ep_layers != n_layers || ep_experts != n_experts) {
+        fclose(f);
+        return -1;
+    }
+    uint8_t *payload = (uint8_t *)malloc(payload_bytes);
+    if (!payload) {
+        fclose(f);
+        return -1;
+    }
+    size_t got = fread(payload, 1u, payload_bytes, f);
+    uint8_t extra = 0u;
+    size_t tail = fread(&extra, 1u, 1u, f);
+    fclose(f);
+    if (got != payload_bytes || tail != 0u) {
+        free(payload);
+        return -1;
+    }
+    if (ec_crc32_ieee(payload, payload_bytes) != crc_exp) {
+        free(payload);
+        return -1;
+    }
+    const uint32_t *n2o = (const uint32_t *)payload;
+    const uint32_t *o2n = (const uint32_t *)(payload + half_bytes);
+    for (uint32_t l = 0u; l < n_layers; l++) {
+        const size_t base = (size_t)l * (size_t)n_experts;
+        for (uint32_t e = 0u; e < n_experts; e++) {
+            uint32_t old_e = n2o[base + e];
+            if (old_e >= n_experts || o2n[base + old_e] != e) {
+                free(payload);
+                return -1;
+            }
+        }
+    }
+    if (expected_perm_sha256) {
+        uint8_t digest[32];
+        q4_sha256(n2o, half_bytes, digest);
+        if (memcmp(digest, expected_perm_sha256, 32u) != 0) {
+            free(payload);
+            return -1;
+        }
+    }
+    memcpy(out_n2o, n2o, half_bytes);
+    free(payload);
+    return 0;
+}
+
+int q4_ecache_inspect_profile_perm_sha256(const char *path,
+                                          uint8_t out_sha256[32],
+                                          bool *out_has_perm_sha256) {
+    if (out_has_perm_sha256) *out_has_perm_sha256 = false;
+    if (out_sha256) memset(out_sha256, 0, 32u);
+    if (!path || !path[0]) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    q4_profile_header_t h;
+    size_t nr = fread(&h, 1u, sizeof(h), f);
+    fclose(f);
+    if (nr != sizeof(h)) return -1;
+    if (h.magic == Q4_MAGIC_PROFILE && h.header_bytes == sizeof(q4_profile_header_t) &&
+        (h.flags & Q4_PROFILE_FLAG_PERM_SHA256) != 0u) {
+        if (out_sha256) memcpy(out_sha256, h.reserved, 32u);
+        if (out_has_perm_sha256) *out_has_perm_sha256 = true;
+    }
+    return 0;
+}
+
+int q4_ecache_load_profile_permuted_ex(q4_expert_cache_t *ec,
+                                       const char *path,
+                                       const uint32_t *perm_n2o,
+                                       uint32_t n_perm,
+                                       const uint8_t *expected_perm_sha256,
+                                       bool preload_now,
+                                       double pin_fraction,
+                                       bool async_t2) {
     if (!ec || !path) return -1;
     if (preload_now) q4_ecache_stop_bg_warm_fill(ec);
     const uint32_t n_total = ec->num_experts_total;
@@ -6559,12 +6718,19 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
     uint64_t *freqs = (uint64_t *)calloc(n_total, sizeof(uint64_t));
     if (!freqs) { fclose(f); return -1; }
 
+    bool profile_already_permuted = false;
     q4_profile_header_t h;
     if (fread(&h, sizeof(h), 1, f) == 1 &&
         h.magic == Q4_MAGIC_PROFILE &&
         h.header_bytes == sizeof(q4_profile_header_t)) {
         if (h.n_layers == 0u || h.n_experts != ec->experts_per_layer) {
             free(freqs); fclose(f); return -1;
+        }
+        if ((h.flags & Q4_PROFILE_FLAG_PERM_SHA256) != 0u) {
+            if (expected_perm_sha256 && memcmp(h.reserved, expected_perm_sha256, 32u) != 0) {
+                free(freqs); fclose(f); return -1;
+            }
+            profile_already_permuted = true;
         }
         uint32_t copy_layers = (h.n_layers < ec->num_layers) ? h.n_layers : ec->num_layers;
         size_t need = (size_t)copy_layers * h.n_experts;
@@ -6584,9 +6750,34 @@ int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
     (void)q4_fadvise_dontneed(fileno(f), 0ULL, 0ULL);
     fclose(f);
 
-    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction, async_t2);
+    if (!profile_already_permuted && perm_n2o && n_perm >= n_total && ec->experts_per_layer > 0u) {
+        uint64_t *pfreqs = (uint64_t *)calloc(n_total, sizeof(uint64_t));
+        if (!pfreqs) { free(freqs); return -1; }
+        const uint32_t E = ec->experts_per_layer;
+        for (uint32_t l = 0u; l < ec->num_layers; l++) {
+            const uint32_t base = l * E;
+            for (uint32_t e = 0u; e < E && (base + e) < n_total; e++) {
+                uint32_t old_e = perm_n2o[base + e];
+                if (old_e < E && (base + old_e) < n_total) {
+                    pfreqs[base + e] = freqs[base + old_e];
+                }
+            }
+        }
+        free(freqs);
+        freqs = pfreqs;
+    }
+
+    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction,
+                                        async_t2, true /* verified_prior */);
     free(freqs);
     return rc;
+}
+
+int q4_ecache_load_profile_ex(q4_expert_cache_t *ec, const char *path,
+                              bool preload_now, double pin_fraction,
+                              bool async_t2) {
+    return q4_ecache_load_profile_permuted_ex(ec, path, NULL, 0u, NULL,
+                                              preload_now, pin_fraction, async_t2);
 }
 
 static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
@@ -6594,38 +6785,46 @@ static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
                                       uint32_t n_total,
                                       bool preload_now,
                                       double pin_fraction,
-                                      bool async_t2) {
+                                      bool async_t2,
+                                      bool verified_prior) {
     if (!ec || !freqs || n_total == 0u || n_total != ec->num_experts_total) return -1;
     if (preload_now) q4_ecache_stop_bg_warm_fill(ec);
 
+    if (!verified_prior) pin_fraction = 0.0;
     if (pin_fraction < 0.0) pin_fraction = 0.0;
     if (pin_fraction > 0.85) pin_fraction = 0.85;
 
-    pthread_mutex_lock(&ec->mu);
-    for (uint32_t i = 0; i < n_total; i++) ec->key_freq[i] = freqs[i];
-    pthread_mutex_unlock(&ec->mu);
+    if (verified_prior || !preload_now) {
+        pthread_mutex_lock(&ec->mu);
+        for (uint32_t i = 0; i < n_total; i++) ec->key_freq[i] = freqs[i];
+        pthread_mutex_unlock(&ec->mu);
+    }
     if (!preload_now) return 0;
 
     ec_rank_item_t *items = ec_build_ranked_items(ec, freqs, n_total);
     if (!items) return -1;
 
     uint32_t pinnable_t1 = (ec->t1_total > ec->t1_staging_slots) ? (ec->t1_total - ec->t1_staging_slots) : 0u;
-    uint32_t max_pin = (uint32_t)((double)pinnable_t1 * pin_fraction);
+    uint32_t max_pin = verified_prior ? (uint32_t)((double)pinnable_t1 * pin_fraction) : 0u;
     if (ec->t1_total > 64 && max_pin > ec->t1_total - 64) max_pin = ec->t1_total - 64;
 
     /* Bug #1 fix (#133/#134): per-size-class Tier-1 pin cap keeping >= min(4, total_slots)
      * unpinned evictable slots in EVERY class (and >=8 when total_slots >= 16) so small
      * classes (e.g. W4_max 2144 KiB Q8_G64 down_proj, 8 slots) NEVER starve cold misses! */
     uint32_t cls_max_pin[EC_MAX_CLASSES] = {0};
+    uint32_t t1_pre_prot_cap[EC_MAX_CLASSES] = {0};
     for (uint32_t c = 0; c < ec->num_classes; c++) {
         const ec_class_t *cl = &ec->t1_cls[c];
         uint32_t cpinnable = (cl->total_slots > cl->staging_slots)
                            ? (cl->total_slots - cl->staging_slots) : 0u;
-        uint32_t want = (uint32_t)((double)cpinnable * pin_fraction);
+        uint32_t want = verified_prior ? (uint32_t)((double)cpinnable * pin_fraction) : 0u;
         uint32_t min_res = (cl->total_slots >= 16u) ? 8u
                          : ((cl->total_slots > 4u) ? 4u : cl->total_slots);
         uint32_t cap = (cl->total_slots > min_res) ? (cl->total_slots - min_res) : 0u;
         cls_max_pin[c] = (want < cap) ? want : cap;
+        uint32_t dyn_c = (cpinnable > cls_max_pin[c]) ? (cpinnable - cls_max_pin[c]) : 0u;
+        t1_pre_prot_cap[c] = (dyn_c * 3u) / 4u;
+        if (t1_pre_prot_cap[c] == 0u && dyn_c > 1u) t1_pre_prot_cap[c] = 1u;
     }
 
     uint32_t total_cap = ec->t1_total + ec->t2_total;
@@ -6666,25 +6865,58 @@ static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
                 }
             }
         }
-        /* Seed normalized decay_score in (0, 0.5] so preloaded hot core outranks K>=32 cold admits (0.0) */
-        double seed_score = 0.5 * ((double)items[i].freq / top_freq);
-        if (ec->key_freq_w[key] < seed_score) ec->key_freq_w[key] = seed_score;
+        if (use_tier == 0) continue;
+
+        /* v4.1: Seed normalized decay_score STRICTLY for actually loaded verified-prior experts
+         * (never pollute key_freq_w for unloaded cold experts -> eliminates spurious K>=32
+         * prefill T1->T2 demotions, and never over-rank unverified synthetic slots!). */
+        double seed_score = 0.0;
+        if (verified_prior) {
+            seed_score = 0.5 * ((double)items[i].freq / top_freq);
+            if (ec->key_freq_w[key] < seed_score) ec->key_freq_w[key] = seed_score;
+        }
 
         if (use_tier == 1) {
-            /* Hottest -> Tier-1 pinned DSP VA (75.4 GB/s uDMA!) */
+            /* Hottest -> Tier-1 DSP VA (75.4 GB/s uDMA!).
+             * v4.1 SLRU fixes:
+             *  1. push_back (not push_front!) because items[] is HOTTEST -> COLDEST, keeping
+             *     hottest experts at head (MRU) and coldest at tail (evicted first!).
+             *  2. Respect per-class prot_cap (leave >=25% of unpinned T1 in PROB) so live misses
+             *     evict coldest preloaded slots instead of thrashing inside a 1-slot PROB puddle.
+             *  3. On unverified synthetic priors (!verified_prior), pin 0 slots and place 100% in
+             *     PROB (freq=0, decay=0, cold_admit=1) so live workload experts take over cleanly. */
             uint32_t sid = t1l_pop_front(ec->t1_slots, &ec->t1_cls[tc].free_list);
             ec_slot_t *s = &ec->t1_slots[sid];
             s->expert_key  = key;
-            s->freq        = (items[i].freq > UINT32_MAX) ? UINT32_MAX : (uint32_t)items[i].freq;
-            s->decay_score = ec->key_freq_w[key];
-            s->cold_admit  = 0u;
             ec->key_to_t1[key] = sid;
             ec->t1_used++;
-            bool pin = !s->is_staging &&
-                       (ec->t1_pinned < max_pin) &&
-                       (ec->t1_cls[tc].pinned_slots < cls_max_pin[tc]);
-            if (pin) { s->seg = EC_SEG_PINNED; ec->t1_pinned++; ec->t1_cls[tc].pinned_slots++; }
-            else     { s->seg = EC_SEG_PROT; t1l_push_front(ec->t1_slots, &ec->t1_cls[tc].prot, sid); }
+            if (!verified_prior) {
+                s->freq        = 0u;
+                s->decay_score = 0.0;
+                s->cold_admit  = 1u;
+                s->seg         = EC_SEG_PROB;
+                t1l_push_back(ec->t1_slots, &ec->t1_cls[tc].prob, sid);
+            } else {
+                s->decay_score = ec->key_freq_w[key];
+                s->cold_admit  = 0u;
+                bool pin = !s->is_staging &&
+                           (ec->t1_pinned < max_pin) &&
+                           (ec->t1_cls[tc].pinned_slots < cls_max_pin[tc]);
+                if (pin) {
+                    s->freq = 2u;
+                    s->seg  = EC_SEG_PINNED;
+                    ec->t1_pinned++;
+                    ec->t1_cls[tc].pinned_slots++;
+                } else if (ec->t1_cls[tc].prot.count < t1_pre_prot_cap[tc]) {
+                    s->freq = 2u;
+                    s->seg  = EC_SEG_PROT;
+                    t1l_push_back(ec->t1_slots, &ec->t1_cls[tc].prot, sid);
+                } else {
+                    s->freq = 1u;
+                    s->seg  = EC_SEG_PROB;
+                    t1l_push_back(ec->t1_slots, &ec->t1_cls[tc].prob, sid);
+                }
+            }
             ec_l1d_sync_key_locked(ec, key);
             atomic_store_explicit(&ec->ready_words[sid], 0u, memory_order_relaxed);
 
@@ -6706,10 +6938,25 @@ static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
             uint32_t tid = t2l_pop_front(ec->t2_slots, &ec->t2_cls[tc].free_list);
             ec_t2_slot_t *ts = &ec->t2_slots[tid];
             ts->expert_key  = key;
-            ts->freq        = (items[i].freq > UINT32_MAX) ? UINT32_MAX : (uint32_t)items[i].freq;
-            ts->decay_score = ec->key_freq_w[key];
-            ts->seg         = EC_SEG_PROT;
-            t2l_push_front(ec->t2_slots, &ec->t2_cls[tc].prot, tid);
+            if (!verified_prior) {
+                ts->freq        = 0u;
+                ts->decay_score = 0.0;
+                ts->cold_admit  = 1u;
+                ts->seg         = EC_SEG_PROB;
+                t2l_push_back(ec->t2_slots, &ec->t2_cls[tc].prob, tid);
+            } else {
+                ts->decay_score = ec->key_freq_w[key];
+                ts->cold_admit  = 0u;
+                if (ec->t2_cls[tc].prot.count < ec->t2_cls[tc].prot_cap) {
+                    ts->freq = 2u;
+                    ts->seg  = EC_SEG_PROT;
+                    t2l_push_back(ec->t2_slots, &ec->t2_cls[tc].prot, tid);
+                } else {
+                    ts->freq = 1u;
+                    ts->seg  = EC_SEG_PROB;
+                    t2l_push_back(ec->t2_slots, &ec->t2_cls[tc].prob, tid);
+                }
+            }
             ec->key_to_t2[key] = tid;
             ec_l1d_sync_key_locked(ec, key);
             ec->t2_used++;
@@ -6746,6 +6993,16 @@ static int ec_preload_from_freqs_impl(q4_expert_cache_t *ec,
                 tk->dst_ptr           = ts->host_ptr;
                 tk->dmabuf_fd         = ts->dmabuf_fd;
             }
+        }
+    }
+    for (uint32_t c = 0u; c < ec->num_classes; c++) {
+        if (ec->t1_cls[c].pinned_slots > 0u) {
+            uint32_t used_res = ec->t1_cls[c].pinned_slots + ec->t1_cls[c].staging_slots;
+            uint32_t dyn_c = (ec->t1_cls[c].total_slots > used_res)
+                           ? (ec->t1_cls[c].total_slots - used_res) : 0u;
+            uint32_t pcap = (dyn_c * 3u) / 4u;
+            if (pcap == 0u && dyn_c > 1u) pcap = 1u;
+            ec->t1_cls[c].prot_cap = pcap;
         }
     }
     if (ec->sh_hdr) ec->sh_hdr->n_pinned_slots = ec->t1_pinned;
@@ -10548,31 +10805,16 @@ int q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec,
     if (freq_probs && n_probs >= n_total) {
         bool all_valid = true;
         float min_p = FLT_MAX;
-        double sum_lo = 0.0, sum_hi = 0.0;
-        uint64_t cnt_lo = 0ULL, cnt_hi = 0ULL;
-        const uint32_t q_lo = (E >= 8u) ? (E / 4u) : 0u;
-        const uint32_t q_hi = (E >= 8u) ? (E / 2u) : 0u;
         for (uint32_t k = 0u; k < n_total; k++) {
             float p = freq_probs[k];
             if (!isfinite(p) || p < 0.0f) { all_valid = false; break; }
             if (p > max_p) max_p = p;
             if (p < min_p) min_p = p;
-            if (E >= 8u) {
-                uint32_t e = k % E;
-                if (e < q_lo) { sum_lo += (double)p; cnt_lo++; }
-                else if (e >= q_hi) { sum_hi += (double)p; cnt_hi++; }
-            }
         }
+        /* Any valid non-uniform per-expert freq_prob table from .q4rm is aligned 1:1 with
+         * rm_experts[k] by container spec (uniform 1/256 like V7-FITQ2 keeps use_probs=false). */
         if (all_valid && max_p > 0.0f && max_p > min_p * 1.05f) {
-            if (E < 8u || cnt_lo == 0ULL || cnt_hi == 0ULL) {
-                use_probs = true;
-            } else {
-                double m_lo = sum_lo / (double)cnt_lo;
-                double m_hi = sum_hi / (double)cnt_hi;
-                if (m_lo > 0.0 && (m_hi <= 0.0 || (m_lo / m_hi) >= 1.25)) {
-                    use_probs = true;
-                }
-            }
+            use_probs = true;
         }
     }
 
@@ -10611,7 +10853,8 @@ int q4_ecache_preload_clustered_ex(q4_expert_cache_t *ec,
         }
     }
 
-    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction, async_t2);
+    int rc = ec_preload_from_freqs_impl(ec, freqs, n_total, preload_now, pin_fraction,
+                                        async_t2, use_probs /* verified_prior */);
     free(freqs);
     return rc;
 }
