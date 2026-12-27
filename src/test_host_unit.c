@@ -38497,6 +38497,464 @@ static void test_v41_g10a_slru_q4ep_and_ghost(void) {
     rmdir(dir);
 }
 
+/* Additive externs for Speed Bomb D (#3165) tests (zero edits to shared headers). */
+extern int      q4_adpf_hint_unregister_tids(q4_adpf_hint_t *h, const int32_t *tids, size_t count);
+extern int      q4_ecache_bind_adpf(q4_expert_cache_t *ec, q4_adpf_hint_t *adpf);
+extern int      q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
+extern void     q4_engine_bind_adpf(q4_engine_t *eng, q4_adpf_hint_t *adpf);
+extern q4_adpf_hint_t *q4_engine_get_adpf(const q4_engine_t *eng);
+extern void     q4_ecache_set_specmd_enabled(q4_expert_cache_t *ec, bool enable);
+extern uint64_t q4_ecache_prefetch_prot_blocked(const q4_expert_cache_t *ec);
+extern bool     q4_moe_lookahead_observe_step_outcome(q4_moe_lookahead_t *la,
+                                                      uint32_t pf_use,
+                                                      uint32_t pf_issued,
+                                                      uint32_t misses,
+                                                      uint32_t hits);
+extern bool     q4_moe_lookahead_observe_layer_outcome(q4_moe_lookahead_t *la,
+                                                       uint32_t pass_id,
+                                                       uint32_t pf_use,
+                                                       uint32_t pf_issued,
+                                                       uint32_t misses,
+                                                       uint32_t hits);
+extern bool     q4_moe_lookahead_saved_miss_active(const q4_moe_lookahead_t *la);
+extern bool     q4_moe_lookahead_is_auto_disabled(const q4_moe_lookahead_t *la);
+extern void     q4_moe_lookahead_get_saved_miss_stats(const q4_moe_lookahead_t *la,
+                                                      float *out_saved_share,
+                                                      float *out_saved_per_step,
+                                                      float *out_hit_rate,
+                                                      bool *out_disabled,
+                                                      uint64_t *out_disables,
+                                                      uint64_t *out_resumes);
+
+static void test_v41_speed_bomb_d_lookahead_and_io(void) {
+    printf("[test] v4.1 Speed Bomb D: MobiInfer #592/#582/#476 + SpecMD + ADPF Multi-TID\n");
+
+    /* 1. MobiInfer #592: Saved-miss share pf_use / (pf_use + misses) gate & oscillation guard */
+    {
+        q4_ml_pred_cfg_t pcfg;
+        q4_ml_pred_cfg_default(&pcfg);
+        pcfg.num_layers        = 4u;
+        pcfg.experts_per_layer = 16u;
+        q4_moe_lookahead_t *la = q4_moe_lookahead_create(&pcfg);
+        CHECK(la != NULL && q4_moe_lookahead_memory_bytes() < Q4_ML_PREDICTOR_RAM_CAP_B,
+              "#592 q4_moe_lookahead_t created and remains strictly < 512 KiB");
+        if (la) {
+            /* 1a. 97% hit rate (310 hits, 3 saved misses, 7 remaining misses -> 30% saved-miss share,
+             * 3.0 saved/step >= 2.0). Old pf_use/total_unique = 3/320 = 0.94% would kill lookahead;
+             * saved-miss share MUST stay ENABLED! */
+            for (int s = 0; s < 12; s++) {
+                (void)q4_moe_lookahead_observe_step_outcome(la, 3u, 5u, 7u, 310u);
+            }
+            float sh = 0.0f, sps = 0.0f, hr = 0.0f;
+            bool dis = true;
+            uint64_t ndis = 99ULL, nres = 99ULL;
+            q4_moe_lookahead_get_saved_miss_stats(la, &sh, &sps, &hr, &dis, &ndis, &nres);
+            CHECK(q4_moe_lookahead_saved_miss_active(la) && !dis && !q4_moe_lookahead_is_auto_disabled(la) &&
+                  sh >= 0.25f && sps >= 2.5f && hr >= 0.95f && ndis == 0ULL,
+                  "#592 stays ENABLED at 97% hit rate when saved_miss_share=30% (>=10%) & saved/step=3 (>=2)");
+
+            /* 1b. Severe waste at high hit rate (96%: 0 saved, 10 issued, 12 misses, 308 hits)
+             * -> MUST auto-disable cleanly! */
+            for (int s = 0; s < 12; s++) {
+                (void)q4_moe_lookahead_observe_step_outcome(la, 0u, 10u, 12u, 308u);
+            }
+            q4_moe_lookahead_get_saved_miss_stats(la, &sh, &sps, &hr, &dis, &ndis, &nres);
+            CHECK(dis && q4_moe_lookahead_is_auto_disabled(la) && ndis == 1ULL && nres == 0ULL,
+                  "#592 auto-disables cleanly on severe waste at >= 88% hit rate");
+
+            /* 1c. Anti-oscillation guard: jitter near 87-88% with low utility MUST NOT oscillate back on */
+            for (int s = 0; s < 6; s++) {
+                (void)q4_moe_lookahead_observe_step_outcome(la, 1u, 8u, 40u, 279u);
+            }
+            q4_moe_lookahead_get_saved_miss_stats(la, &sh, &sps, &hr, &dis, &ndis, &nres);
+            CHECK(dis && ndis == 1ULL && nres == 0ULL,
+                  "#592 oscillation guard prevents rapid re-enable near 88% hit rate with low saved-miss utility");
+
+            /* 1d. Genuine cold domain shift (< 84% hysteresis) -> resumes cleanly with grace window! */
+            bool resumed_on_cold = false;
+            for (int s = 0; s < 10; s++) {
+                bool d_now = q4_moe_lookahead_observe_step_outcome(la, 0u, 0u, 90u, 230u);
+                if (!d_now) {
+                    resumed_on_cold = true;
+                    /* Simulate adapted lookahead starting to save misses on the new cold domain */
+                    (void)q4_moe_lookahead_observe_step_outcome(la, 12u, 20u, 78u, 230u);
+                    break;
+                }
+            }
+            q4_moe_lookahead_get_saved_miss_stats(la, &sh, &sps, &hr, &dis, &ndis, &nres);
+            CHECK(resumed_on_cold && !dis && !q4_moe_lookahead_is_auto_disabled(la) && nres == 1ULL,
+                  "#592 resumes cleanly when hit rate drops below 84% cold-shift hysteresis");
+
+            /* 1e. Layer-level pass aggregation works identically across pass boundaries */
+            q4_moe_lookahead_reset(la);
+            for (uint32_t pass = 1u; pass <= 8u; pass++) {
+                for (uint32_t l = 0u; l < 4u; l++) {
+                    (void)q4_moe_lookahead_observe_layer_outcome(la, pass, (l == 0u) ? 3u : 0u,
+                                                                 (l == 0u) ? 4u : 0u, 2u, 78u);
+                }
+            }
+            CHECK(q4_moe_lookahead_saved_miss_active(la) && !q4_moe_lookahead_is_auto_disabled(la),
+                  "#592 layer-outcome aggregator stays enabled on 97% hit rate with 3 saved/step");
+            q4_moe_lookahead_destroy(la);
+        }
+    }
+
+    /* 2. Build deterministic 16-layer x 8-expert (16 KiB/exp = 2 MiB) backing file for #582/#476/SpecMD/ADPF */
+    const uint32_t n_layers  = 16u;
+    const uint32_t e_per_lay = 8u;
+    const uint32_t n_total   = n_layers * e_per_lay; /* 128 experts */
+    const uint32_t exp_sz    = 16u * 1024u;
+    char fpath[160];
+    snprintf(fpath, sizeof(fpath), "/tmp/test_speed_bomb_d_%ld.bin", (long)getpid());
+    int fdw = open(fpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fdw >= 0, "Speed Bomb D: create temp expert backing file");
+    if (fdw < 0) return;
+
+    q4_expert_loc_t locs[128];
+    uint8_t *ebuf = (uint8_t *)malloc(exp_sz);
+    CHECK(ebuf != NULL, "Speed Bomb D: alloc temp expert write buf");
+    if (!ebuf) { close(fdw); (void)unlink(fpath); return; }
+    for (uint32_t k = 0u; k < n_total; k++) {
+        memset(ebuf, (int)((k * 29u + 7u) & 0xFFu), exp_sz);
+        ssize_t wr = write(fdw, ebuf, exp_sz);
+        CHECK(wr == (ssize_t)exp_sz, "Speed Bomb D: write expert record");
+        locs[k].file_offset  = (uint64_t)k * (uint64_t)exp_sz;
+        locs[k].byte_size    = exp_sz;
+        locs[k].aligned_size = exp_sz;
+    }
+    free(ebuf);
+    close(fdw);
+
+    /* 3. MobiInfer #582: Speculative prefetch MUST NEVER evict hot EC_SEG_PROT experts! */
+    {
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 8u * exp_sz) == 0 && t1_mem != NULL, "#582 alloc T1");
+        CHECK(posix_memalign(&t2_mem, 4096u, 8u * exp_sz) == 0 && t2_mem != NULL, "#582 alloc T2");
+        if (t1_mem && t2_mem) {
+            q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem, .dsp_addr = 0x10000000ULL,  .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 8u * exp_sz };
+            q4_rpc_chunk_desc_t t2_ch = { .host_ptr = (uint8_t *)t2_mem, .dsp_addr = 0x110000000ULL, .dmabuf_fd = -1, .region_id = 1u, .size_bytes = 8u * exp_sz };
+            q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 4, NULL);
+            CHECK(ec != NULL, "#582 create ecache");
+            if (ec) {
+                (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+                q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                q4_ecache_set_prefetch(ec, 4u);
+
+                /* Promote all 8 experts on layer 0 into T1 (6 PROT + 2 PROB -> 8/8 T1 full!) */
+                q4_expert_dispatch_entry_t ent[8];
+                const uint16_t hot_l0[8] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+                for (int r = 0; r < 2; r++) {
+                    int nh = q4_ecache_prepare_layer(ec, 0u, hot_l0, 8u, ent);
+                    CHECK(nh >= 0 && q4_ecache_wait_layer(ec, ent, 8u) == 0, "#582 warm/promote L0 T1 experts");
+                    q4_ecache_release_layer(ec, ent, 8u);
+                }
+                /* Fill ALL 8 T2 slots with layer 1 experts (16/16 total slots occupied -> 0 free!) */
+                q4_miss_mailbox_t mb;
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 1u;
+                mb.batch_k  = 1u;
+                mb.n_misses = 8u;
+                for (uint32_t i = 0u; i < 8u; i++) {
+                    mb.entries[i].layer_id  = 1u;
+                    mb.entries[i].expert_id = (uint16_t)i;
+                }
+                mb.dsp_req_seq = 1u;
+                CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#582 fill all 8 T2 slots (16/16 full)");
+                q4_ecache_release_dma40_pins(ec);
+                /* Second access to layer 1 promotes its T2 slots into EC_SEG_PROT */
+                mb.dsp_req_seq = 2u;
+                CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "#582 promote L1 T2 slots to PROT");
+                q4_ecache_release_dma40_pins(ec);
+
+                uint8_t mask_l0_before[256], mask_l1_before[256];
+                q4_ecache_get_layer_resident_mask(ec, 0u, mask_l0_before);
+                q4_ecache_get_layer_resident_mask(ec, 1u, mask_l1_before);
+                uint32_t l0_cnt_before = 0u, l1_cnt_before = 0u;
+                for (uint32_t e = 0u; e < e_per_lay; e++) {
+                    l0_cnt_before += mask_l0_before[e];
+                    l1_cnt_before += mask_l1_before[e];
+                }
+
+                /* Attempt speculative prefetch for cold layer 2 experts -> MUST NOT evict PROT! */
+                const uint16_t cold_l2[4] = { 0u, 1u, 2u, 3u };
+                uint32_t pf_dis = q4_ecache_prefetch_layer(ec, 2u, cold_l2, 4u);
+                q4_ecache_drain_prefetch(ec);
+
+                uint8_t mask_l0_after[256], mask_l1_after[256];
+                q4_ecache_get_layer_resident_mask(ec, 0u, mask_l0_after);
+                q4_ecache_get_layer_resident_mask(ec, 1u, mask_l1_after);
+                uint32_t l0_cnt_after = 0u, l1_cnt_after = 0u;
+                for (uint32_t e = 0u; e < e_per_lay; e++) {
+                    l0_cnt_after += mask_l0_after[e];
+                    l1_cnt_after += mask_l1_after[e];
+                }
+                CHECK(pf_dis == 0u && l0_cnt_after == l0_cnt_before && l1_cnt_after == l1_cnt_before &&
+                      q4_ecache_prefetch_prot_blocked(ec) > 0ULL,
+                      "#582 speculative prefetch NEVER evicts hot EC_SEG_PROT experts (0 evictions, prot_blocked > 0)");
+                q4_ecache_destroy(ec);
+            }
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
+    /* 3b. PR #275 P1 Regression: Burst prefetch (DRAIN=0, no quiescent flush) MUST preserve
+     *     pf_queue backpressure & free-slot demand headroom so immediate q4_ecache_serve_mailbox
+     *     NEVER stalls 500 ms or fails with ENOSPC (28)! */
+    {
+        void *t1_mem = NULL, *t2_mem = NULL;
+        CHECK(posix_memalign(&t1_mem, 4096u, 12u * exp_sz) == 0 && t1_mem != NULL, "#476 P1 repro alloc T1");
+        CHECK(posix_memalign(&t2_mem, 4096u, 12u * exp_sz) == 0 && t2_mem != NULL, "#476 P1 repro alloc T2");
+        if (t1_mem && t2_mem) {
+            q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem, .dsp_addr = 0x10000000ULL,  .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 12u * exp_sz };
+            q4_rpc_chunk_desc_t t2_ch = { .host_ptr = (uint8_t *)t2_mem, .dsp_addr = 0x110000000ULL, .dmabuf_fd = -1, .region_id = 1u, .size_bytes = 12u * exp_sz };
+            q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 4, NULL);
+            CHECK(ec != NULL, "#476 P1 repro create 12+12 ecache (4T)");
+            if (ec) {
+                (void)q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+                q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                q4_ecache_set_prefetch(ec, 4u);
+
+                /* 10 sequential burst prefetch calls on cold cache WITHOUT quiescent flush (DRAIN=0) */
+                const uint16_t burst_e[4] = { 0u, 1u, 2u, 3u };
+                uint32_t tot_pf = 0u;
+                for (uint32_t l = 0u; l < 10u; l++) {
+                    tot_pf += q4_ecache_prefetch_layer(ec, l, burst_e, 4u);
+                }
+                /* Immediate demand mailbox wave of 4 cold experts on layer 11 -> MUST succeed with 0 ENOSPC! */
+                q4_miss_mailbox_t mb;
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 11u;
+                mb.batch_k  = 1u;
+                mb.n_misses = 4u;
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    mb.entries[i].layer_id  = 11u;
+                    mb.entries[i].expert_id = (uint16_t)(4u + i);
+                }
+                mb.dsp_req_seq = 1u;
+                uint64_t t_mb0 = q4_now_ns();
+                int mb_rc = q4_ecache_serve_mailbox(ec, &mb);
+                uint64_t mb_ms = (q4_now_ns() - t_mb0) / 1000000ULL;
+                CHECK(tot_pf > 0u && tot_pf <= 12u && mb_rc == 0 &&
+                      mb.host_err_count == 0u && mb.host_last_errno == 0 &&
+                      mb.host_ready_bitmap[0] == 0x0FULL && mb_ms < 250ULL,
+                      "#476 P1 burst prefetch (DRAIN=0) preserves backpressure & demand headroom (0 ENOSPC, 0 500ms stall)");
+                q4_ecache_release_dma40_pins(ec);
+                q4_ecache_drain_prefetch(ec);
+                q4_ecache_destroy(ec);
+            }
+        }
+        free(t1_mem);
+        free(t2_mem);
+    }
+
+    /* 4. MobiInfer #476: Demand-over-prefetch preemption & worker cap (0 HOL-blocking!) */
+    {
+        int fdr = open(fpath, O_RDONLY);
+        CHECK(fdr >= 0, "#476 open backing file for streamer HOL test");
+        if (fdr >= 0) {
+            q4_ml_streamer_cfg_t scfg;
+            q4_ml_streamer_cfg_default(&scfg);
+            scfg.fd                     = fdr;
+            scfg.o_direct               = false;
+            scfg.num_workers            = 4u;
+            scfg.max_stripes_per_expert = 1u;
+            scfg.num_staging_slots      = 8u;
+            scfg.staging_slot_bytes     = exp_sz;
+            scfg.artificial_io_delay_us = 15000u; /* 15 ms per I/O op */
+            q4_ml_streamer_t *st = q4_ml_streamer_create(&scfg);
+            CHECK(st != NULL, "#476 create 4-worker streamer with 15 ms test delay");
+            if (st) {
+                /* Enqueue 6 non-contiguous lookahead reads (even indices -> 6 separate ops).
+                 * With #476 max_pf_workers = 4/2 = 2, at least 2 workers remain IMMEDIATELY free! */
+                q4_ml_io_desc_t la_descs[6];
+                for (uint32_t i = 0u; i < 6u; i++) {
+                    uint32_t k = (i * 2u) % n_total;
+                    la_descs[i].layer_id    = (uint16_t)(k / e_per_lay);
+                    la_descs[i].expert_id   = (uint16_t)(k % e_per_lay);
+                    la_descs[i].byte_len    = exp_sz;
+                    la_descs[i].file_offset = locs[k].file_offset;
+                }
+                uint32_t enq = q4_ml_streamer_dispatch_all_hit(st, la_descs, 6u);
+                CHECK(enq == 6u, "#476 dispatched 6 speculative lookahead items");
+                /* Brief yield so the 2 allowed prefetch workers enter their 15 ms I/O */
+                struct timespec ts_y = { 0, 2000000L }; /* 2 ms */
+                nanosleep(&ts_y, NULL);
+
+                /* Now submit 2 urgent cold demand misses on odd keys -> MUST use the 2 reserved
+                 * free workers immediately without waiting for the 6 queued prefetches! */
+                uint8_t *d0 = (uint8_t *)malloc(exp_sz);
+                uint8_t *d1 = (uint8_t *)malloc(exp_sz);
+                if (d0 && d1) {
+                    q4_ml_miss_req_t dreqs[2];
+                    memset(dreqs, 0, sizeof(dreqs));
+                    uint32_t k0 = 1u, k1 = 3u;
+                    dreqs[0].layer_id = 0u; dreqs[0].expert_id = 1u; dreqs[0].byte_len = exp_sz; dreqs[0].file_offset = locs[k0].file_offset; dreqs[0].dst_ptr = d0;
+                    dreqs[1].layer_id = 0u; dreqs[1].expert_id = 3u; dreqs[1].byte_len = exp_sz; dreqs[1].file_offset = locs[k1].file_offset; dreqs[1].dst_ptr = d1;
+                    q4_ml_wave_t wave;
+                    uint64_t t0 = q4_now_ns();
+                    CHECK(q4_ml_streamer_submit_cold_wave(st, dreqs, 2u, &wave) == 0 &&
+                          q4_ml_wave_wait_all(&wave) == 0 &&
+                          q4_ml_wave_poll_ready(&wave) == 0x3ULL,
+                          "#476 urgent cold demand wave completes cleanly over busy lookahead queue");
+                    uint64_t dem_ms = (q4_now_ns() - t0) / 1000000ULL;
+                    /* Without #476 worker cap, all 4 workers would be stuck on prefetch -> wait > 25-45 ms;
+                     * with 2 reserved workers, 2 demand ops run in parallel in ~15 ms (generous 120 ms TSan cap). */
+                    CHECK(d0[0] == (uint8_t)((k0 * 29u + 7u) & 0xFFu) &&
+                          d1[0] == (uint8_t)((k1 * 29u + 7u) & 0xFFu) &&
+                          dem_ms < 120ULL,
+                          "#476 demand wave reads bit-exact payloads with zero HOL-blocking stall");
+                    q4_ml_wave_destroy(&wave);
+                }
+                free(d0);
+                free(d1);
+                q4_ml_streamer_drain_lookahead(st);
+                q4_ml_streamer_destroy(st);
+            }
+            close(fdr);
+        }
+    }
+
+    /* 5. SpecMD Least-Stale (arXiv:2602.03921) A/B cyclic working-set test:
+     * 16 layers x 8 experts = 128 total; cache holds 36 slots (< 35% -> adaptive SpecMD head-peek!).
+     * Working set = 3 experts/layer = 48 experts > 36 slots -> classic cyclic Belady loop thrashing
+     * under baseline LRU, broken cleanly by SpecMD Least-Stale! */
+    {
+        uint64_t hits_off = 0ULL, hits_on = 0ULL;
+        for (int mode = 0; mode < 2; mode++) {
+            void *t1_mem = NULL;
+            CHECK(posix_memalign(&t1_mem, 4096u, 36u * exp_sz) == 0 && t1_mem != NULL, "SpecMD alloc T1");
+            if (!t1_mem) continue;
+            q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem, .dsp_addr = 0x10000000ULL, .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 36u * exp_sz };
+            q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 2, NULL);
+            CHECK(ec != NULL, "SpecMD create ecache");
+            if (ec) {
+                q4_ecache_set_specmd_enabled(ec, mode == 1);
+                q4_expert_dispatch_entry_t ent[3];
+                const uint16_t ws[3] = { 0u, 1u, 2u };
+                for (int pass = 0; pass < 8; pass++) {
+                    for (uint32_t l = 0u; l < n_layers; l++) {
+                        int nh = q4_ecache_prepare_layer(ec, l, ws, 3u, ent);
+                        CHECK(nh >= 0 && q4_ecache_wait_layer(ec, ent, 3u) == 0, "SpecMD prepare/wait");
+                        q4_ecache_release_layer(ec, ent, 3u);
+                    }
+                }
+                q4_expert_cache_stats_t st;
+                q4_ecache_get_stats(ec, &st);
+                if (mode == 0) hits_off = st.t1_hits;
+                else           hits_on  = st.t1_hits;
+                q4_ecache_destroy(ec);
+            }
+            free(t1_mem);
+        }
+        CHECK(hits_on > hits_off,
+              "SpecMD Least-Stale strictly beats baseline SLRU on cyclic Belady working set");
+    }
+
+    /* 6. ADPF Multi-TID wiring (expert_cache + engram_ufs + batch unregister + KMP_AFFINITY hygiene) */
+    {
+        q4_adpf_hint_t *adpf1 = q4_adpf_hint_create(false);
+        q4_adpf_hint_t *adpf2 = q4_adpf_hint_create(true);
+        CHECK(adpf1 != NULL && adpf2 != NULL, "ADPF multi-TID: create adpf1 & adpf2");
+        if (adpf1 && adpf2) {
+            const int32_t main_tid = q4_adpf_current_tid();
+            q4_adpf_hint_attach_base_tid(adpf1, main_tid);
+            q4_adpf_hint_attach_base_tid(adpf2, main_tid);
+
+            /* 6a. Batch unregister helper unit check */
+            const int32_t fake_tids[3] = { 900001, 900002, 900003 };
+            CHECK(q4_adpf_hint_register_tids(adpf1, fake_tids, 3u) == 0 &&
+                  q4_adpf_hint_tid_count(adpf1) == 4u &&
+                  q4_adpf_hint_unregister_tids(adpf1, fake_tids, 2u) == 2 &&
+                  q4_adpf_hint_tid_count(adpf1) == 2u &&
+                  q4_adpf_hint_unregister_tids(adpf1, &fake_tids[2], 1u) == 1 &&
+                  q4_adpf_hint_tid_count(adpf1) == 1u &&
+                  q4_adpf_hint_unregister_tids(NULL, fake_tids, 1u) == -1,
+                  "ADPF q4_adpf_hint_unregister_tids removes batches atomically & handles NULL");
+
+            /* 6b. expert_cache worker pool multi-TID bind, rebind, and clean destroy */
+            void *t1_mem = NULL;
+            CHECK(posix_memalign(&t1_mem, 4096u, 4u * exp_sz) == 0 && t1_mem != NULL, "ADPF ecache alloc");
+            if (t1_mem) {
+                q4_rpc_chunk_desc_t t1_ch = { .host_ptr = (uint8_t *)t1_mem, .dsp_addr = 0x10000000ULL, .dmabuf_fd = -1, .region_id = 0u, .size_bytes = 4u * exp_sz };
+                q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, e_per_lay, locs, exp_sz, &t1_ch, 1u, 3, NULL);
+                CHECK(ec != NULL, "ADPF ecache create 3T");
+                if (ec) {
+                    (void)q4_ecache_bind_adpf(ec, adpf1);
+                    /* Wait briefly for all 3 worker pthreads to record their OS TIDs */
+                    for (int w = 0; w < 100 && q4_adpf_hint_tid_count(adpf1) < 4u; w++) {
+                        struct timespec ts = { 0, 1000000L }; /* 1 ms */
+                        nanosleep(&ts, NULL);
+                    }
+                    CHECK(q4_adpf_hint_tid_count(adpf1) == 4u,
+                          "ADPF ecache bind registers all 3 real ec_io_worker OS TIDs (+ base TID = 4)");
+                    /* Rebind ec from adpf1 -> adpf2: migrates all 3 TIDs cleanly off adpf1 onto adpf2! */
+                    int migrated = q4_ecache_bind_adpf(ec, adpf2);
+                    CHECK(migrated == 3 && q4_adpf_hint_tid_count(adpf1) == 1u &&
+                          q4_adpf_hint_tid_count(adpf2) == 4u,
+                          "ADPF ecache rebind migrates all 3 worker TIDs from adpf1 -> adpf2");
+                    /* Destroy ec while bound to adpf2: workers unregister themselves cleanly on exit! */
+                    q4_ecache_destroy(ec);
+                    CHECK(q4_adpf_hint_tid_count(adpf2) == 1u,
+                          "ADPF ecache destroy auto-unregisters all 3 worker TIDs cleanly (0 UAF)");
+                }
+                free(t1_mem);
+            }
+
+            /* 6c. engram_ufs worker pool multi-TID bind, detach, and clean close */
+            q4_engram_ctx_t *eg = q4_engram_open(NULL, 2);
+            CHECK(eg != NULL, "ADPF engram open 2T");
+            if (eg) {
+                (void)q4_engram_bind_adpf(eg, adpf1);
+                for (int w = 0; w < 100 && q4_adpf_hint_tid_count(adpf1) < 3u; w++) {
+                    struct timespec ts = { 0, 1000000L }; /* 1 ms */
+                    nanosleep(&ts, NULL);
+                }
+                CHECK(q4_adpf_hint_tid_count(adpf1) == 3u,
+                      "ADPF engram bind registers all 2 real engram_worker OS TIDs (+ base TID = 3)");
+                (void)q4_engram_bind_adpf(eg, NULL);
+                CHECK(q4_adpf_hint_tid_count(adpf1) == 1u,
+                      "ADPF engram detach(NULL) unregisters all 2 worker TIDs cleanly");
+                q4_engram_close(eg);
+            }
+
+            /* 6d. Engine KMP_AFFINITY=disabled hygiene (preserves explicit user override) +
+             *     engine ADPF rebind & thermal forwarding */
+            const char *old_kmp = getenv("KMP_AFFINITY");
+            char *saved_kmp = old_kmp ? strdup(old_kmp) : NULL;
+            unsetenv("KMP_AFFINITY");
+
+            q4_engine_config_t ecfg;
+            q4_engine_config_default(&ecfg);
+            ecfg.cpu_ref_mode = true;
+            q4_engine_t *eng = q4_engine_open(&ecfg);
+            CHECK(eng != NULL, "ADPF/KMP open cpu-ref engine");
+            if (eng) {
+                const char *kmp_now = getenv("KMP_AFFINITY");
+                CHECK(kmp_now != NULL && strcmp(kmp_now, "disabled") == 0,
+                      "#484/#635 q4_engine_open sets KMP_AFFINITY=disabled when unset");
+                q4_engine_bind_adpf(eng, adpf2);
+                CHECK(q4_engine_get_adpf(eng) == adpf2,
+                      "q4_engine_bind_adpf binds external ADPF session cleanly");
+                q4_adpf_hint_begin_work(adpf2, main_tid);
+                q4_engine_set_thermal_status(eng, 2);
+                CHECK(q4_adpf_hint_thermal_level(adpf2) == 2 && q4_adpf_hint_is_power_eff(adpf2),
+                      "q4_engine_set_thermal_status forwards thermal >= 2 to bound ADPF session");
+                q4_adpf_hint_end_work(adpf2);
+                q4_engine_bind_adpf(eng, NULL);
+                q4_engine_close(eng);
+            }
+            if (saved_kmp) { setenv("KMP_AFFINITY", saved_kmp, 1); free(saved_kmp); }
+            else           { unsetenv("KMP_AFFINITY"); }
+
+            q4_adpf_hint_destroy(adpf1);
+            q4_adpf_hint_destroy(adpf2);
+        }
+    }
+
+    (void)unlink(fpath);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -38614,6 +39072,7 @@ int main(void) {
     test_v41_adaptive_spec_al();
     test_v41_cache_warm_budget_and_profile();
     test_v41_g10a_slru_q4ep_and_ghost();
+    test_v41_speed_bomb_d_lookahead_and_io();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

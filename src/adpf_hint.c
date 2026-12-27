@@ -389,6 +389,39 @@ int q4_adpf_hint_register_tids(q4_adpf_hint_t *h,
     return 0;
 }
 
+int q4_adpf_hint_unregister_tids(q4_adpf_hint_t *h,
+                                 const int32_t *tids,
+                                 size_t count) {
+    if (!h) return -1;
+    if (count == 0u) return 0;
+    if (!tids) return -1;
+
+    pthread_mutex_lock(&h->mu);
+    size_t removed = 0u;
+    size_t write_i = 0u;
+    for (size_t i = 0u; i < h->extra_tid_count; i++) {
+        const int32_t cur = h->extra_tids[i];
+        bool drop = false;
+        for (size_t k = 0u; k < count; k++) {
+            if (tids[k] > 0 && tids[k] == cur) {
+                drop = true;
+                break;
+            }
+        }
+        if (drop) {
+            removed++;
+        } else {
+            h->extra_tids[write_i++] = cur;
+        }
+    }
+    h->extra_tid_count = write_i;
+    if (removed > 0u && h->sess) {
+        adpf_sync_threads_locked(h);
+    }
+    pthread_mutex_unlock(&h->mu);
+    return (int)removed;
+}
+
 void q4_adpf_hint_clear_tids(q4_adpf_hint_t *h) {
     if (!h) return;
     pthread_mutex_lock(&h->mu);
