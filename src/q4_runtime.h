@@ -4191,6 +4191,7 @@ typedef struct q4_two_pass_dsp_transport {
     bool      df2_taps_dsp_local;    /* true -> set Q4_STEP_FLAG_TAPS_DSP_LOCAL (0 L2 clean/inv) */
     uint64_t  df2_taps_va;           /* Optional dedicated [k_super, 10240] FP32 32-bit DSP VA; 0 -> Wave-13B dense_io alias */
     uint32_t  df2_start_pos;         /* First abs token pos needing DFlash2 taps (0 -> trailing Q4_DF_RING_SIZE window) */
+    uint32_t  df2_sink_tokens;       /* v4.1: Optional BOS sink prefix [0..df2_sink_tokens) to capture when P > W (0=legacy) */
     /* #843: Optional Wave-13B Pass A sub-chunk exact-oracle prefetch & pre-Pass-B flush */
     uint32_t (*on_pass_a_sub_done)(void *ctx, uint32_t layer_id, uint32_t sub_off,
                                    uint32_t sub_k, const uint16_t *router_idx_sub,

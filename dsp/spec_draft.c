@@ -614,10 +614,11 @@ static void df_conv2(const float *X, const float *dyn, uint32_t dyn_col_off,
     }
 }
 
-/* Ring layout: [5, 2 (0=K,1=V), 2064 (slot), 2 (kh), 128 (d)] FP16 */
+/* Ring layout: [5, 2 (0=K,1=V), ring_cap (def 2064, 8 GB 1040), 2 (kh), 128 (d)] FP16 */
 static inline uint16_t *df_ring_ptr(const q4_state_desc_t *st, uint32_t l, uint32_t is_v,
                                     uint32_t slot, uint32_t kh) {
-    uint64_t idx = ((((uint64_t)l * 2ULL + (uint64_t)is_v) * Q4_DF_RING_SIZE + (uint64_t)slot)
+    const uint32_t cap = q4_df_state_ring_cap(st);
+    uint64_t idx = ((((uint64_t)l * 2ULL + (uint64_t)is_v) * (uint64_t)cap + (uint64_t)slot)
                     * Q4_DF_HEADS_KV + (uint64_t)kh) * Q4_DF_HEAD_DIM;
     return (uint16_t *)(uintptr_t)st->df_kv_ring_vaddr + idx;
 }
@@ -701,6 +702,8 @@ typedef struct {
     const uint32_t  *positions;
     uint32_t         n_toks;
     uint32_t         layer;
+    uint32_t         ring_cap;
+    uint32_t         n_sinks;
     float            eps;
     int              p1;
     int              use_r;
@@ -710,7 +713,7 @@ static void df_ingest_kv_worker(void *arg, uint32_t wid, uint32_t nw) {
     df_ingest_kv_job_t *j = (df_ingest_kv_job_t *)arg;
     for (uint32_t r = wid; r < j->n_toks; r += nw) {
         const uint32_t pos  = j->positions[r];
-        const uint32_t slot = pos % Q4_DF_RING_SIZE;
+        const uint32_t slot = q4_df_ring_slot(pos, j->ring_cap, j->n_sinks);
         float *krow = j->kc + (size_t)r * 256u;
         for (uint32_t kh = 0u; kh < Q4_DF_HEADS_KV; kh++) {
             float *kr = krow + kh * 128u;
@@ -912,13 +915,16 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
                                 is_all + (size_t)r * 64u, use_r);
     }
 
+    const uint32_t ring_cap = q4_df_state_ring_cap(ctx->state);
+    const uint32_t n_sinks  = q4_df_state_sink_tokens(ctx->state);
+
     /* Only parallelize K-norm/RoPE/ring store when all destination ring slots are strictly distinct. */
     int slots_distinct = (!use_r && n_toks > 1u && nw > 1u && n_toks <= Q4_MAX_BATCH_K) ? 1 : 0;
     if (slots_distinct) {
         for (uint32_t a = 0u; a < n_toks && slots_distinct; a++) {
-            const uint32_t sa = positions[a] % Q4_DF_RING_SIZE;
+            const uint32_t sa = q4_df_ring_slot(positions[a], ring_cap, n_sinks);
             for (uint32_t b = a + 1u; b < n_toks; b++) {
-                if (sa == (positions[b] % Q4_DF_RING_SIZE)) {
+                if (sa == q4_df_ring_slot(positions[b], ring_cap, n_sinks)) {
                     slots_distinct = 0;
                     break;
                 }
@@ -935,7 +941,7 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         const float *knw_p = df_load_or_view_f32(df_lay(ctx, l, Q4_TID_DF_K_NORM), knw, 128u);
         df_ingest_kv_job_t kj = {
             ctx->state, kc, vc, knw_p, ic_all, is_all, positions,
-            n_toks, l, eps, p1, use_r
+            n_toks, l, ring_cap, n_sinks, eps, p1, use_r
         };
         if (slots_distinct) {
             q4_pool_dispatch(ctx->sess, df_ingest_kv_worker, &kj);
@@ -945,7 +951,7 @@ int q4_spec_dflash2_ingest_ref(q4_engine_ctx_t *ctx, const float *taps_flat,
         if (l == 0u) {
             for (uint32_t r = 0u; r < n_toks; r++) {
                 const uint32_t pos  = positions[r];
-                const uint32_t slot = pos % Q4_DF_RING_SIZE;
+                const uint32_t slot = q4_df_ring_slot(pos, ring_cap, n_sinks);
                 ctx->df_ring_tags[slot] = ep_hi | (uint64_t)pos;
                 if (pos + 1u > ctx->state->df_ctx_len) ctx->state->df_ctx_len = pos + 1u;
             }
@@ -1440,6 +1446,8 @@ typedef struct {
     const q4_engine_ctx_t *ctx;
     uint32_t               layer;
     uint32_t               B;
+    uint32_t               ring_cap;
+    uint32_t               n_sinks;
     int64_t                s, j_lo, win;
     uint64_t               ep_hi;
     float                  scale;
@@ -1450,13 +1458,16 @@ typedef struct {
     q4_submk_barrier_t     bar;
 } df_swa_job_t;
 
-/* Wave 3A (P3) + v4.1 B<=16: Shared-KV across <=8-query chunks + 8T Flash-Decoding across 2 KV heads x 4 chunks.
+/* Wave 3A (P3) + v4.1 B<=16 + Sink16 KV Ring: Shared-KV across <=8-query chunks + 8T Flash-Decoding.
  * Loads every (kh, slot) K/V vector ONCE from DDR into L1D and reuses it across up to 8 queries
  * while keeping all 8 Hexagon threads 100% busy and staying strictly inside worker_dq[wid*12288] (34 KiB <= 48 KiB).
- * For B>8 (V8 B=16), iterates b0 in {0, 8} while still attending to ALL bk in [0..B_tot) (bidirectional!). */
+ * Preserves [0..n_sinks) BOS sink tokens across ring wraparound (0-ULP bit-exact when pos < W). */
 static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
     df_swa_job_t *j = (df_swa_job_t *)arg;
     const uint32_t B_tot = (j->B <= Q4_DF_MAX_BLOCK_SIZE) ? j->B : Q4_DF_MAX_BLOCK_SIZE;
+    const int64_t  sink_end = (j->n_sinks > 0u && j->j_lo > 0)
+                            ? ((j->j_lo < (int64_t)j->n_sinks) ? j->j_lo : (int64_t)j->n_sinks)
+                            : 0;
     int64_t min_j_b[Q4_DF_MAX_BLOCK_SIZE];
     for (uint32_t b = 0u; b < B_tot; b++) {
         int64_t mj = j->s + (int64_t)b - j->win + 1;
@@ -1478,13 +1489,26 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
                     for (uint32_t g = 0u; g < 32u; g++) { mb[g] = -FLT_MAX; lbp[g] = 0.0f; }
                 }
                 memset(acc, 0, (size_t)bc * 1024u * sizeof(float));
-                for (int64_t jj = j->j_lo; jj < j->s; jj++) {
-                    uint32_t slot = (uint32_t)((uint64_t)jj % Q4_DF_RING_SIZE);
+                for (int64_t jj = 0; jj < sink_end; jj++) {
+                    const uint32_t slot = (uint32_t)jj;
                     if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
                     const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
                     const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
                     for (uint32_t lb = 0u; lb < bc; lb++) {
-                        if (jj < min_j_b[b0 + lb]) break;
+                        const float *qb = j->q_blk + (size_t)(b0 + lb) * 2048u + (size_t)kh * 8u * 128u;
+                        q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale,
+                                                        acc + (size_t)lb * 1024u,
+                                                        mm_vec + (size_t)lb * 32u,
+                                                        ls_vec + (size_t)lb * 32u);
+                    }
+                }
+                for (int64_t jj = j->j_lo; jj < j->s; jj++) {
+                    const uint32_t slot = q4_df_ring_slot((uint32_t)jj, j->ring_cap, j->n_sinks);
+                    if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
+                    const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
+                    const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
+                    for (uint32_t lb = 0u; lb < bc; lb++) {
+                        if (jj >= (int64_t)j->n_sinks && jj < min_j_b[b0 + lb]) break;
                         const float *qb = j->q_blk + (size_t)(b0 + lb) * 2048u + (size_t)kh * 8u * 128u;
                         q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale,
                                                         acc + (size_t)lb * 1024u,
@@ -1547,13 +1571,28 @@ static void df_swa_gqa8_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (c_lo > j->s) c_lo = j->s;
             if (c_hi > j->s) c_hi = j->s;
 
+            if (ci == 0u) {
+                for (int64_t jj = 0; jj < sink_end; jj++) {
+                    const uint32_t slot = (uint32_t)jj;
+                    if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
+                    const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
+                    const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
+                    for (uint32_t lb = 0u; lb < bc; lb++) {
+                        const float *qb = j->q_blk + (size_t)(b0 + lb) * 2048u + (size_t)kh * 8u * 128u;
+                        q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale,
+                                                        acc + (size_t)lb * 1024u,
+                                                        mm_vec + (size_t)lb * 32u,
+                                                        ls_vec + (size_t)lb * 32u);
+                    }
+                }
+            }
             for (int64_t jj = c_lo; jj < c_hi; jj++) {
-                uint32_t slot = (uint32_t)((uint64_t)jj % Q4_DF_RING_SIZE);
+                const uint32_t slot = q4_df_ring_slot((uint32_t)jj, j->ring_cap, j->n_sinks);
                 if (j->ctx->df_ring_tags[slot] != (j->ep_hi | (uint64_t)jj)) continue;
                 const uint16_t *kp = df_ring_ptr(j->ctx->state, j->layer, 0u, slot, kh);
                 const uint16_t *vp = df_ring_ptr(j->ctx->state, j->layer, 1u, slot, kh);
                 for (uint32_t lb = 0u; lb < bc; lb++) {
-                    if (jj < min_j_b[b0 + lb]) break;
+                    if (jj >= (int64_t)j->n_sinks && jj < min_j_b[b0 + lb]) break;
                     const float *qb = j->q_blk + (size_t)(b0 + lb) * 2048u + (size_t)kh * 8u * 128u;
                     q4_hvx_gqa8_step_d128_f16kv_v81(qb, kp, vp, j->scale,
                                                     acc + (size_t)lb * 1024u,
@@ -2309,7 +2348,9 @@ static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
     const int   use_r = (step_flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     const uint32_t n_layers = ctx->df_hdr->n_layers ? ctx->df_hdr->n_layers : Q4_DF_LAYERS;
     const uint32_t inter    = ctx->df_hdr->intermediate_size ? ctx->df_hdr->intermediate_size : Q4_DF_INTER_SIZE;
-    const int64_t  win      = (int64_t)(ctx->df_hdr->sliding_window ? ctx->df_hdr->sliding_window : Q4_DF_SLIDING_WINDOW);
+    const uint32_t ring_cap = q4_df_state_ring_cap(ctx->state);
+    const uint32_t n_sinks  = q4_df_state_sink_tokens(ctx->state);
+    const int64_t  win      = (int64_t)q4_df_state_sliding_window(ctx->state, ctx->df_hdr->sliding_window);
     const uint64_t ep_hi    = (uint64_t)ctx->state->df_epoch << 32;
 
     /* Arm 21b + v4.1 B<=16: Single reusable 128B-aligned arena in ctx->buf_df_arena
@@ -2435,38 +2476,67 @@ static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
             df_qk_norm_rope_worker(&qrj, 0u, 1u);
         }
 
-        /* 4. Sliding-window context + bidirectional 8-row block attention (online softmax) */
+        /* 4. Sliding-window context + pinned BOS sinks + bidirectional block attention (online softmax) */
 #ifdef __hexagon__
         if (!use_r && ctx->worker_dq) {
             df_swa_job_t swj;
-            swj.ctx   = ctx;
-            swj.layer = l;
-            swj.B     = B;
-            swj.s     = s;
-            swj.j_lo  = j_lo;
-            swj.win   = win;
-            swj.ep_hi = ep_hi;
-            swj.scale = scale;
-            swj.q_blk = q_blk;
-            swj.k_blk = k_blk;
-            swj.v_blk = v_blk;
-            swj.ao    = ao;
+            swj.ctx      = ctx;
+            swj.layer    = l;
+            swj.B        = B;
+            swj.ring_cap = ring_cap;
+            swj.n_sinks  = n_sinks;
+            swj.s        = s;
+            swj.j_lo     = j_lo;
+            swj.win      = win;
+            swj.ep_hi    = ep_hi;
+            swj.scale    = scale;
+            swj.q_blk    = q_blk;
+            swj.k_blk    = k_blk;
+            swj.v_blk    = v_blk;
+            swj.ao       = ao;
             q4_submk_barrier_init(&swj.bar);
             q4_pool_dispatch(ctx->sess, df_swa_gqa8_worker, &swj);
         } else
 #endif
         for (uint32_t b = 0u; b < B; b++) {
-            int64_t min_j = s + (int64_t)b - win + 1; /* strictly j > s + b - 2048 */
+            int64_t min_j = s + (int64_t)b - win + 1; /* strictly j > s + b - win */
             if (min_j < j_lo) min_j = j_lo;
+            const int64_t sink_end = (n_sinks > 0u && min_j > 0)
+                                   ? ((min_j < (int64_t)n_sinks) ? min_j : (int64_t)n_sinks)
+                                   : 0;
             for (uint32_t h = 0u; h < Q4_DF_HEADS_Q; h++) {
                 uint32_t kh = h >> 3;
                 const float *qh = q_blk + (size_t)b * 2048u + h * 128u;
                 float m_max = -FLT_MAX, l_sum = 0.0f;
                 memset(acc_ref, 0, 128u * sizeof(float));
 
-                /* Valid context keys j in [min_j .. s-1] */
+                /* Pinned BOS sink keys j in [0 .. min(min_j, n_sinks) - 1] (empty when pos < win) */
+                for (int64_t j = 0; j < sink_end; j++) {
+                    const uint32_t slot = (uint32_t)j;
+                    if (ctx->df_ring_tags[slot] != (ep_hi | (uint64_t)j)) continue;
+                    const uint16_t *kp = df_ring_ptr(ctx->state, l, 0u, slot, kh);
+                    const uint16_t *vp_kv = df_ring_ptr(ctx->state, l, 1u, slot, kh);
+                    float dot = 0.0f;
+                    for (uint32_t d = 0u; d < 128u; d++) dot += qh[d] * q4_f16_to_f32_bits(kp[d]);
+                    float sc = dot * scale;
+                    if (sc > m_max) {
+                        float ep = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - sc);
+                        l_sum = l_sum * ep + 1.0f;
+                        for (uint32_t d = 0u; d < 128u; d++) {
+                            acc_ref[d] = acc_ref[d] * ep + q4_f16_to_f32_bits(vp_kv[d]);
+                        }
+                        m_max = sc;
+                    } else {
+                        float p = expf(sc - m_max);
+                        l_sum += p;
+                        for (uint32_t d = 0u; d < 128u; d++) {
+                            acc_ref[d] += p * q4_f16_to_f32_bits(vp_kv[d]);
+                        }
+                    }
+                }
+                /* Valid sliding-window context keys j in [min_j .. s-1] */
                 for (int64_t j = min_j; j < s; j++) {
-                    uint32_t slot = (uint32_t)((uint64_t)j % Q4_DF_RING_SIZE);
+                    const uint32_t slot = q4_df_ring_slot((uint32_t)j, ring_cap, n_sinks);
                     if (ctx->df_ring_tags[slot] != (ep_hi | (uint64_t)j)) continue;
                     const uint16_t *kp = df_ring_ptr(ctx->state, l, 0u, slot, kh);
                     const uint16_t *vp_kv = df_ring_ptr(ctx->state, l, 1u, slot, kh);

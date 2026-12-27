@@ -3287,8 +3287,9 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
     const size_t gdn_conv_b  = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
     const size_t ple_conv_b  = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
     const size_t r_save_b    = (size_t)ctx->max_batch_k * 8192u * sizeof(float);
-    const size_t df_kv_b     = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
-    const size_t df_tag_b    = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+    const uint32_t df_cap    = q4_df_state_ring_cap(st);
+    const size_t df_kv_b     = (size_t)q4_df_kv_ring_bytes_for_cap(df_cap);
+    const size_t df_tag_b    = (size_t)q4_df_ring_tags_bytes_for_cap(df_cap);
 
     if (dir == 0u) {
         /* Export: flush dirty DSP L2 write-back lines so host DMA_BUF_IOCTL_SYNC sees exact state. */
@@ -3451,13 +3452,19 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
             q4_dcache_invalidate((const void *)(uintptr_t)st->df_ring_tag_vaddr, df_tag_b);
             memcpy(ctx->df_ring_tags, (const void *)(uintptr_t)st->df_ring_tag_vaddr, df_tag_b);
         } else {
-            memset(ctx->df_ring_tags, 0, df_tag_b);
+            memset(ctx->df_ring_tags, 0, Q4_DF_RING_SIZE * sizeof(uint64_t));
             if (st->df_ctx_len > 0u) {
-                const uint64_t ep_hi = (uint64_t)st->df_epoch << 32;
-                const uint32_t win_start = (st->df_ctx_len > Q4_DF_RING_SIZE)
-                                         ? (st->df_ctx_len - Q4_DF_RING_SIZE) : 0u;
+                const uint64_t ep_hi    = (uint64_t)st->df_epoch << 32;
+                const uint32_t n_sinks  = q4_df_state_sink_tokens(st);
+                const uint32_t sink_end = (st->df_ctx_len < n_sinks) ? st->df_ctx_len : n_sinks;
+                for (uint32_t p = 0u; p < sink_end; p++) {
+                    ctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
+                }
+                const uint32_t tail_cap  = (n_sinks < df_cap) ? (df_cap - n_sinks) : df_cap;
+                const uint32_t win_start = (st->df_ctx_len > n_sinks + tail_cap)
+                                         ? (st->df_ctx_len - tail_cap) : sink_end;
                 for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
-                    ctx->df_ring_tags[p % Q4_DF_RING_SIZE] = ep_hi | (uint64_t)p;
+                    ctx->df_ring_tags[q4_df_ring_slot(p, df_cap, n_sinks)] = ep_hi | (uint64_t)p;
                 }
             }
         }
@@ -3585,8 +3592,9 @@ int q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *
     const uint32_t gdn_conv_b = st->gdn_conv_vaddr      ? (uint32_t)((size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float)) : 0u;
     const uint32_t ple_conv_b = st->ple_conv_hist_vaddr ? (uint32_t)((size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float)) : 0u;
     const uint32_t qsa_pend_b = (uint32_t)q4_qsa_idx_pending_bytes(ctx);
-    const uint32_t df_kv_b    = st->df_kv_ring_vaddr    ? (uint32_t)((size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t)) : 0u;
-    const uint32_t df_tags_b  = (df_kv_b > 0u && ctx->df_ring_tags) ? (uint32_t)((size_t)Q4_DF_RING_SIZE * sizeof(uint64_t)) : 0u;
+    const uint32_t df_cap     = q4_df_state_ring_cap(st);
+    const uint32_t df_kv_b    = st->df_kv_ring_vaddr    ? (uint32_t)q4_df_kv_ring_bytes_for_cap(df_cap) : 0u;
+    const uint32_t df_tags_b  = (df_kv_b > 0u && ctx->df_ring_tags) ? (uint32_t)q4_df_ring_tags_bytes_for_cap(df_cap) : 0u;
 
     if (op == Q4_PC_SLOT_SAVE) {
         const uint64_t off_gdn_s    = 128ULL;

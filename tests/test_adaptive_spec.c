@@ -786,6 +786,54 @@ static void test_e2e_spec_decode_integration(void) {
 }
 #endif /* Q4_ADAPTIVE_SPEC_E2E */
 
+static void test_df2_sink_kv_ring_policy(void) {
+    printf("[test] (l) v4.1 Sink-Preserving DFlash2 KV Ring Policy (16 BOS Sinks + 8 GB W=1024 Fallback)...\n");
+
+    /* Default 16 GB & 12 GB tiers: W=2048, n_sinks=16, ring_cap=2064 (10.08 MiB) */
+    q4_df2_kv_ring_policy_t p16 = q4_df2_resolve_kv_ring_policy(7720u, 15872u, NULL, NULL);
+    q4_df2_kv_ring_policy_t p12 = q4_df2_resolve_kv_ring_policy(6656u, 11776u, NULL, NULL);
+    CHECK(p16.sliding_window == 2048u && p16.n_sinks == 16u && p16.ring_cap == 2064u &&
+          p16.kv_ring_bytes == 10567680ULL && (p16.flags & Q4_DF_KV_CFG_FLAG_WIN_1024) == 0u &&
+          (p16.flags & Q4_DF_KV_CFG_FLAG_NO_SINKS) == 0u,
+          "16 GB tier selects W=2048 + sink16 -> ring_cap=2064 (10.08 MiB)");
+    CHECK(p12.sliding_window == 2048u && p12.n_sinks == 16u && p12.ring_cap == 2064u &&
+          p12.kv_ring_bytes == 10567680ULL,
+          "12 GB tier selects W=2048 + sink16 -> ring_cap=2064 (10.08 MiB)");
+
+    /* 8 GB memory-pressure tier (ram_budget<=3072 MiB or sys_mem<=9216 MiB): W=1024, sink16, 5.08 MiB */
+    q4_df2_kv_ring_policy_t p8_budget = q4_df2_resolve_kv_ring_policy(3072u, 7680u, NULL, NULL);
+    q4_df2_kv_ring_policy_t p8_sys    = q4_df2_resolve_kv_ring_policy(0u,    7680u, NULL, NULL);
+    CHECK(p8_budget.sliding_window == 1024u && p8_budget.n_sinks == 16u &&
+          p8_budget.ring_cap == 1040u && p8_budget.kv_ring_bytes == 5324800ULL &&
+          (p8_budget.flags & Q4_DF_KV_CFG_FLAG_WIN_1024) != 0u &&
+          (p16.kv_ring_bytes - p8_budget.kv_ring_bytes) == 5242880ULL,
+          "8 GB ram_budget<=3072 selects W=1024 + sink16 -> ring_cap=1040 (5.08 MiB, -5.00 MiB vs 2064)");
+    CHECK(p8_sys.sliding_window == 1024u && p8_sys.n_sinks == 16u && p8_sys.ring_cap == 1040u,
+          "8 GB sys_mem<=9216 auto-selects W=1024 + sink16");
+
+    /* Explicit env overrides: Q4_DF2_KV_SINKS=0 opt-out, Q4_DF2_KV_WINDOW=1024/2048 */
+    q4_df2_kv_ring_policy_t p_optout = q4_df2_resolve_kv_ring_policy(7720u, 15872u, NULL, "0");
+    q4_df2_kv_ring_policy_t p_w1024  = q4_df2_resolve_kv_ring_policy(7720u, 15872u, "1024", NULL);
+    q4_df2_kv_ring_policy_t p_w2048  = q4_df2_resolve_kv_ring_policy(3072u, 7680u,  "2048", NULL);
+    CHECK(p_optout.n_sinks == 0u && (p_optout.flags & Q4_DF_KV_CFG_FLAG_NO_SINKS) != 0u &&
+          p_optout.sliding_window == 2048u && p_optout.ring_cap == 2064u,
+          "Q4_DF2_KV_SINKS=0 cleanly disables BOS sinks (legacy ring opt-out)");
+    CHECK(p_w1024.sliding_window == 1024u && p_w1024.n_sinks == 16u && p_w1024.ring_cap == 1040u,
+          "Q4_DF2_KV_WINDOW=1024 forces 5.08 MiB compact ring on 16 GB");
+    CHECK(p_w2048.sliding_window == 2048u && p_w2048.n_sinks == 16u && p_w2048.ring_cap == 2064u,
+          "Q4_DF2_KV_WINDOW=2048 overrides 8 GB default when explicitly requested");
+
+    /* Packed IPC round-trip via env wrapper */
+    (void)setenv("Q4_DF2_KV_WINDOW", "1024", 1);
+    (void)setenv("Q4_DF2_KV_SINKS",  "16",   1);
+    q4_df2_kv_ring_policy_t p_env = q4_df2_resolve_kv_ring_policy_env(7720u, 15872u);
+    CHECK(p_env.sliding_window == 1024u && p_env.n_sinks == 16u && p_env.ring_cap == 1040u &&
+          (uint32_t)(p_env.packed_cfg >> 32) == Q4_DF_KV_CFG_MAGIC,
+          "q4_df2_resolve_kv_ring_policy_env reads Q4_DF2_KV_WINDOW & Q4_DF2_KV_SINKS");
+    (void)unsetenv("Q4_DF2_KV_WINDOW");
+    (void)unsetenv("Q4_DF2_KV_SINKS");
+}
+
 int main(void) {
     printf("=== test_adaptive_spec (v4.1 Catch #2 EWMA-AL Dynamic K & Astra-Tree) ===\n");
     test_code_high_al_stays_k8_tree();
@@ -798,6 +846,7 @@ int main(void) {
     test_k0_real_cost_bypass_and_sam_fallback();
     test_schmitt_trigger_conf_cutoff();
     test_df2_shrink_b_and_step0_isolation();
+    test_df2_sink_kv_ring_policy();
 #ifdef Q4_ADAPTIVE_SPEC_E2E
     test_e2e_spec_decode_integration();
 #endif
