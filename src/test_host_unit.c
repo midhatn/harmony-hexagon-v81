@@ -37856,8 +37856,13 @@ static void test_v41_cache_warm_budget_and_profile(void) {
             locs[k].byte_size    = EXP_SZ;
         }
         uint8_t *t1_mem = NULL, *t2_mem = NULL;
-        (void)posix_memalign((void **)&t1_mem, 4096u, 4u * EXP_SZ);
-        (void)posix_memalign((void **)&t2_mem, 4096u, 24u * EXP_SZ);
+        int pm1 = posix_memalign((void **)&t1_mem, 4096u, 4u * EXP_SZ);
+        int pm2 = posix_memalign((void **)&t2_mem, 4096u, 24u * EXP_SZ);
+        CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+              "v4.1 bg_warm aligned slab alloc ok");
+        if (pm1 != 0 || pm2 != 0 || !t1_mem || !t2_mem) {
+            free(t1_mem); free(t2_mem); unlink(fpath); return;
+        }
         memset(t1_mem, 0, 4u * EXP_SZ);
         memset(t2_mem, 0, 24u * EXP_SZ);
 
@@ -38006,8 +38011,13 @@ static void test_v41_cache_warm_budget_and_profile(void) {
         const size_t T1_B = 1088u * 1024u;
         const size_t T2_B =  512u * 1024u;
         uint8_t *t1_mem = NULL, *t2_mem = NULL;
-        (void)posix_memalign((void **)&t1_mem, 4096u, T1_B);
-        (void)posix_memalign((void **)&t2_mem, 4096u, T2_B);
+        int pm1 = posix_memalign((void **)&t1_mem, 4096u, T1_B);
+        int pm2 = posix_memalign((void **)&t2_mem, 4096u, T2_B);
+        CHECK(pm1 == 0 && pm2 == 0 && t1_mem != NULL && t2_mem != NULL,
+              "v4.1 clustered reslice aligned slab alloc ok");
+        if (pm1 != 0 || pm2 != 0 || !t1_mem || !t2_mem) {
+            free(t1_mem); free(t2_mem); unlink(mpath); return;
+        }
         memset(t1_mem, 0, T1_B);
         memset(t2_mem, 0, T2_B);
 
