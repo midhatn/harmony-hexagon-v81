@@ -12287,6 +12287,18 @@ static inline void q4_fitq_hmx_epi_fused_band(const q4_fitq_hmx_pipe_t *p,
     }
 }
 
+/* Opt-in (simulator-only) per-stage pcycle split of the decode pipe; compiled out by default.
+ * [0]=act prep, [1]=weight unpack, [2]=bias build, [3]=HMX submit+wait, [4]=epilogue. */
+#if defined(Q4_FITQ_HMX_STAGE_PROF) && defined(__hexagon__)
+extern unsigned long long hexagon_sim_read_pcycles(void);
+uint64_t q4_fitq_hmx_stage_pcyc[5];
+#define Q4_FHP_BEGIN(v) const uint64_t v = (wid == 0u) ? (uint64_t)hexagon_sim_read_pcycles() : 0ULL
+#define Q4_FHP_END(i, v) do { if (wid == 0u) q4_fitq_hmx_stage_pcyc[(i)] += (uint64_t)hexagon_sim_read_pcycles() - (v); } while (0)
+#else
+#define Q4_FHP_BEGIN(v) do { } while (0)
+#define Q4_FHP_END(i, v) do { } while (0)
+#endif
+
 static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     q4_fitq_hmx_pipe_t *p = (q4_fitq_hmx_pipe_t *)arg;
     const uint32_t n_other   = (nw > 1u) ? (nw - 1u) : 0u;
@@ -12295,6 +12307,7 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     /* ---- Stage 0: 8T In-L1D Act Prep (FWHT-512 + U8/U16 Quant + Croton Pack) || uDMA(0) ---- */
     if (!p->reuse_act) {
+        Q4_FHP_BEGIN(fhp_act);
         float *l1_xrot = p->ctx->worker_dq + (size_t)wid * 12288u; /* 16 KiB */
         float local_max_l2 = 0.0f;
 
@@ -12305,6 +12318,23 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint32_t mi = q >> 4;
                 const uint32_t lq = q & 15u;
                 const uint32_t t0 = mi * 64u + lq * 4u;
+                if (t0 >= p->batch_k) {
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        p->sx_tok[t0 + s] = 0.0f;
+                        p->dc_tok[t0 + s] = 0.0f;
+                    }
+#ifdef __hexagon__
+                    const HVX_Vector vpad = Q6_V_vsplat_R((int32_t)0x80808080u);
+                    uint8_t *dst = p->act_crot[mi] + (size_t)lq * 128u;
+                    const uint32_t n_k32 = p->k_cols >> 5;
+                    for (uint32_t kb = 0u; kb < n_k32; ++kb) {
+                        *(HVX_Vector *)(dst + (size_t)kb * 2048u) = vpad;
+                    }
+#else
+                    memset(p->act_crot[mi] + (size_t)(lq * 4u) * p->k_cols, 0x80, (size_t)4u * p->k_cols);
+#endif
+                    continue;
+                }
                 for (uint32_t s = 0u; s < 4u; ++s) {
                     const uint32_t t = t0 + s;
                     uint8_t *u8_dst = l1_u8 + (size_t)s * p->k_cols;
@@ -12341,6 +12371,25 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 const uint32_t mi    = rp >> 4;
                 const uint32_t lpair = rp & 15u;
                 const uint32_t t0    = mi * 32u + lpair * 2u;
+                if (t0 >= p->batch_k) {
+                    p->sx_tok[t0]      = 0.0f;
+                    p->dc_tok[t0]      = 0.0f;
+                    p->sx_tok[t0 + 1u] = 0.0f;
+                    p->dc_tok[t0 + 1u] = 0.0f;
+#ifdef __hexagon__
+                    const HVX_Vector vpad = Q6_V_vsplat_R((int32_t)0x80008000u);
+                    uint8_t *dst = p->act_crot[mi] + (size_t)lpair * 128u;
+                    const uint32_t n_k32 = p->k_cols >> 5;
+                    for (uint32_t kb = 0u; kb < n_k32; ++kb) {
+                        *(HVX_Vector *)(dst + (size_t)kb * 2048u) = vpad;
+                    }
+#else
+                    uint16_t *dst = (uint16_t *)p->act_crot[mi] + (size_t)(lpair * 2u) * p->k_cols;
+                    const uint32_t n_el = 2u * p->k_cols;
+                    for (uint32_t c = 0u; c < n_el; ++c) dst[c] = 0x8000u;
+#endif
+                    continue;
+                }
                 for (uint32_t s = 0u; s < 2u; ++s) {
                     const uint32_t t = t0 + s;
                     uint16_t *u16_dst = l1_u16 + (size_t)s * p->k_cols;
@@ -12359,7 +12408,14 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                         p->dc_tok[t] = p->dc_coeff * (float)sum_a16;
                         if (l2_a > local_max_l2) local_max_l2 = l2_a;
                     } else {
+#ifdef __hexagon__
+                        const HVX_Vector vpad = Q6_V_vsplat_R((int32_t)0x80008000u);
+                        HVX_Vector *vp = (HVX_Vector *)u16_dst;
+                        const uint32_t n_v = p->k_cols >> 6;
+                        for (uint32_t vi = 0u; vi < n_v; ++vi) vp[vi] = vpad;
+#else
                         for (uint32_t c = 0u; c < p->k_cols; ++c) u16_dst[c] = 0x8000u;
+#endif
                         p->sx_tok[t] = 0.0f;
                         p->dc_tok[t] = 0.0f;
                     }
@@ -12374,6 +12430,7 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
         }
         p->w_max_l2_a[wid] = local_max_l2;
+        Q4_FHP_END(0, fhp_act);
 
 #ifdef __hexagon__
         if (p->use_udma && wid == 0u) {
@@ -12400,10 +12457,18 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     /* ---- Prime Band 0: Unpack -> Barrier -> Bias -> (wait uDMA 1) -> Barrier ---- */
     const uint8_t *raw0 = p->use_udma ? p->vbuf[0] : p->src_tiles;
-    q4_fitq_hmx_prep1_band(p, raw0, 0u, wid, unpack_nw);
+    {
+        Q4_FHP_BEGIN(fhp_u0);
+        q4_fitq_hmx_prep1_band(p, raw0, 0u, wid, unpack_nw);
+        Q4_FHP_END(1, fhp_u0);
+    }
     if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
-    q4_fitq_hmx_prep2_band(p, 0u, 0u, 0u, wid, nw, unpack_nw);
+    {
+        Q4_FHP_BEGIN(fhp_b0);
+        q4_fitq_hmx_prep2_band(p, 0u, 0u, 0u, wid, nw, unpack_nw);
+        Q4_FHP_END(2, fhp_b0);
+    }
 #ifdef __hexagon__
     if (p->use_udma && p->n_bands > 1u && wid == 0u) {
         (void)q4_dma_wait_all(p->dma);
@@ -12419,7 +12484,9 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
         if (wid == 0u) {
 #ifdef __hexagon__
+            Q4_FHP_BEGIN(fhp_hs);
             sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_fitq_hmx_cb, &p->hmx_args[cur]);
+            Q4_FHP_END(3, fhp_hs);
             if (p->use_udma && bi + 2u < p->n_bands) {
                 (void)q4_dma_copy_async_1d(p->dma, cur, p->vbuf[cur],
                                            p->src_tiles + (size_t)(bi + 2u) * p->raw_band_bytes,
@@ -12435,7 +12502,11 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             const uint8_t *raw_nxt = p->use_udma
                 ? p->vbuf[nxt]
                 : (p->src_tiles + (size_t)(bi + 1u) * p->raw_band_bytes);
-            q4_fitq_hmx_prep1_band(p, raw_nxt, nxt, wid, unpack_nw);
+            {
+                Q4_FHP_BEGIN(fhp_u1);
+                q4_fitq_hmx_prep1_band(p, raw_nxt, nxt, wid, unpack_nw);
+                Q4_FHP_END(1, fhp_u1);
+            }
 
             if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) {
 #ifdef __hexagon__
@@ -12443,17 +12514,23 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 #endif
                 return;
             }
+            Q4_FHP_BEGIN(fhp_b1);
             q4_fitq_hmx_prep2_band(p, bi + 1u, nxt, (bi + 1u) % 3u, wid, nw, unpack_nw);
+            Q4_FHP_END(2, fhp_b1);
         }
 
         /* Phase 2: 1-pass L1D Fused Epi(bi-1) overlapped with Thread-9 HMX(bi) & uDMA(bi+2) */
         if (bi > 0u) {
+            Q4_FHP_BEGIN(fhp_e1);
             q4_fitq_hmx_epi_fused_band(p, bi - 1u, nxt, (bi - 1u) % 3u, wid, nw);
+            Q4_FHP_END(4, fhp_e1);
         }
 
         if (wid == 0u) {
 #ifdef __hexagon__
+            Q4_FHP_BEGIN(fhp_hw);
             int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
+            Q4_FHP_END(3, fhp_hw);
             if (wrc != Q4_OK) {
                 __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
             }
@@ -12471,8 +12548,18 @@ static void q4_fitq_hmx_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     /* ---- Drain Final Band Epilogue (1-pass L1D, 0 barriers!) ---- */
     const uint32_t last = p->n_bands - 1u;
+    Q4_FHP_BEGIN(fhp_e2);
     q4_fitq_hmx_epi_fused_band(p, last, last & 1u, last % 3u, wid, nw);
+    Q4_FHP_END(4, fhp_e2);
 }
+#undef Q4_FHP_BEGIN
+#undef Q4_FHP_END
+
+/* Minimum decode batch_k for the 64xK W8A8 (U8xS8) variant; smaller batches run 32xK W8A16.
+ * Compile-time knob so two ELFs can be A/B'd without any runtime state. */
+#ifndef Q4_FITQ_HMX_W8A8_MIN_BK
+#define Q4_FITQ_HMX_W8A8_MIN_BK 33u
+#endif
 
 static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16(
     q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
@@ -12546,7 +12633,7 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16(
 
     const uint32_t K        = W->k_cols;
     const uint32_t n_kt     = K >> 4;
-    const int      use_w8a8 = (batch_k >= 33u && (K & 127u) == 0u) ? 1 : 0;
+    const int      use_w8a8 = (batch_k >= (uint32_t)Q4_FITQ_HMX_W8A8_MIN_BK && (K & 127u) == 0u) ? 1 : 0;
     const uint32_t n_m32    = use_w8a8 ? ((batch_k + 63u) >> 6) : ((batch_k + 31u) >> 5);
     const uint32_t act_m_bytes     = 64u * K;          /* W8A8: 64*K*1 B; W8A16: 32*K*2 B */
     const uint32_t out_band_bytes  = n_m32 * (use_w8a8 ? 65536u : 32768u);
