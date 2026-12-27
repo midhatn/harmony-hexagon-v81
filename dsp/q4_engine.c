@@ -832,7 +832,10 @@ static void q4_hc_read_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
-/* Arm 21a (§2.2): Pre-kick next hc_down weight [256x8192 TILE32] into VTCM[0] before q4_hc_write! */
+#include "hvx_fitq2_v81.h"
+
+/* Arm 21a (§2.2) + v4.1: Pre-kick next hc_down weight [256x8192 TILE32 or PLAIN8] into VTCM[0]
+ * before q4_hc_write (enabled for ALL decode batch_k < 16u, including K=8 Astra-Tree!). */
 static inline void q4_hc_prekick_down(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_down,
                                       uint32_t batch_k, uint32_t flags) {
     if (!ctx || !w_down || !w_down->data || batch_k >= 16u ||
@@ -852,15 +855,15 @@ static inline void q4_hc_prekick_down(q4_engine_ctx_t *ctx, const q4_tensor_view
         down_b = ((Q4_HC_LOWRANK + 31u) >> 5) * q4_tile32_bytes(w_down->qtype, 8192u);
     } else if (w_down->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
                w_down->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
-               w_down->n_rows == Q4_HC_LOWRANK &&
-               batch_k < ((flags & Q4_STEP_FLAG_HMX_DENSE_LOW_M) ? 4u : 8u)) {
+               w_down->n_rows == Q4_HC_LOWRANK) {
         const uint32_t cap = (w_down->desc && w_down->desc->byte_size > 0ULL &&
                               w_down->desc->byte_size <= 0x7FFFFFFFULL)
                            ? (uint32_t)w_down->desc->byte_size : 0x40000000u;
         q4_fitq2_mat_hdr_t ph __attribute__((aligned(128)));
         if (q4_fitq2_read_validate_hdr(w_down->data, cap, w_down->qtype,
                                        Q4_HC_LOWRANK, 8192u, &ph) == Q4_OK &&
-            ph.code_id == 15u && ph.tiles_off >= 128u && (ph.tiles_off & 127u) == 0u) {
+            ph.code_id == 15u && !(ph.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) &&
+            ph.tiles_off >= 128u && (ph.tiles_off & 127u) == 0u) {
             const uint8_t *cand_p = w_down->data + ph.tiles_off;
             const uintptr_t cp = (uintptr_t)cand_p;
             const int in_vtcm = (vtcm && vtcm->raw_ptr && vtcm->raw_size > 0u &&
@@ -1200,6 +1203,322 @@ static void q4_hc_prefill_prelude_worker(void *arg, uint32_t wid, uint32_t nw) {
         u += cnt;
     }
 }
+/* v4.1 Single-Pass Fused FITQ2 PLAIN8 Decode HC Pipeline (K = 1..15):
+ *   1 single q4_pool_dispatch (vs 8 unfused barriers!), consumes pre-kicked w_down in VTCM[0],
+ *   overlaps Phase 0 (hc_write + RMSNorm) & Phase 1 (w_inj || FWHT-8192+i8 quant) w/ w_down uDMA,
+ *   runs Phase 2 (w_down whole-A8 vertical HVX from VTCM[0]) overlapped w/ w_up uDMA into VTCM[1],
+ *   runs Phase 2.5 (dn_rot_out + silu + register-resident FWHT-256+i8 quant) overlapped w/ next_w
+ *   pre-kick into dead VTCM[0], and runs Phase 3 (128-ch L1D-hot w_up + up_rot_out + hc_mix4,
+ *   ZERO buf_hc_u DDR, ZERO 64-row HMX padding)! */
+static __attribute__((noinline)) void q4_hc_plain8_mix4_128_hvx(float * restrict dst128,
+                                                                const float * restrict hn_t_d0,
+                                                                const float * restrict sig4x128) {
+    const HVX_Vector *s0 = (const HVX_Vector *)(sig4x128 +   0u);
+    const HVX_Vector *s1 = (const HVX_Vector *)(sig4x128 + 128u);
+    const HVX_Vector *s2 = (const HVX_Vector *)(sig4x128 + 256u);
+    const HVX_Vector *s3 = (const HVX_Vector *)(sig4x128 + 384u);
+    const HVX_Vector *h0 = (const HVX_Vector *)(hn_t_d0  +    0u);
+    const HVX_Vector *h1 = (const HVX_Vector *)(hn_t_d0  + 2048u);
+    const HVX_Vector *h2 = (const HVX_Vector *)(hn_t_d0  + 4096u);
+    const HVX_Vector *h3 = (const HVX_Vector *)(hn_t_d0  + 6144u);
+    HVX_Vector       *dv = (HVX_Vector *)dst128;
+    const HVX_Vector  vq = Q6_V_vsplat_R((int32_t)0x3E800000u); /* 0.25f */
+    #define Q4_HC_P8_MIX4_LANE(V) do {                                                 \
+        HVX_Vector p01 = Q6_Vqf32_vadd_Vqf32Vqf32(                                     \
+            Q6_Vqf32_vmpy_VsfVsf(s0[V], h0[V]),                                        \
+            Q6_Vqf32_vmpy_VsfVsf(s1[V], h1[V]));                                       \
+        HVX_Vector p23 = Q6_Vqf32_vadd_Vqf32Vqf32(                                     \
+            Q6_Vqf32_vmpy_VsfVsf(s2[V], h2[V]),                                        \
+            Q6_Vqf32_vmpy_VsfVsf(s3[V], h3[V]));                                       \
+        HVX_Vector sum_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(p01, p23));   \
+        dv[V] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sum_sf, vq));                 \
+    } while (0)
+    Q4_HC_P8_MIX4_LANE(0);
+    Q4_HC_P8_MIX4_LANE(1);
+    Q4_HC_P8_MIX4_LANE(2);
+    Q4_HC_P8_MIX4_LANE(3);
+    #undef Q4_HC_P8_MIX4_LANE
+}
+
+typedef struct __attribute__((aligned(64))) {
+    q4_engine_ctx_t        *ctx;
+    q4_dma_ctx_t           *dma;
+    uint8_t                *vslot[2];
+    float                  *R_rw;
+    const float            *prev_bo;
+    const float            *prev_inj;
+    const float            *R;
+    const float            *wn;
+    float                  *hn;
+    float                  *lo;
+    float                  *mixed_out;
+    float                  *inj_out;
+    const q4_tensor_view_t *w_inj;
+    const uint8_t          *dn_u8_base;
+    const uint8_t          *up_u8_base;
+    const float            *dn_srow_unit;  /* [256] pre-multiplied by unit_f32 * 0.25f */
+    const float            *up_srow_unit;  /* [8192] pre-multiplied by unit_f32 */
+    const uint8_t          *dn_in_signs;
+    const uint8_t          *dn_out_signs;
+    const uint8_t          *up_in_signs;
+    const uint8_t          *up_out_signs;
+    const uint8_t          *next_src_ptr;
+    uint32_t                next_bytes;
+    uint32_t                batch_k;
+    float                   eps;
+    int                     plus_one;
+    uint16_t                dn_rot_out;
+    uint16_t                up_rot_out;
+    int                     down_in_vtcm;
+    int                     up_kicked;
+    int                     next_kicked;
+    q4_submk_barrier_t      bar;
+} q4_hc_read_plain8_pipe_t;
+
+static void q4_hc_read_plain8_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
+    q4_hc_read_plain8_pipe_t *p = (q4_hc_read_plain8_pipe_t *)arg;
+    const uint32_t n_other  = (nw > 1u) ? (nw - 1u) : 0u;
+    const uint32_t batch_k  = p->batch_k;
+    const uint32_t total_hc = batch_k * Q4_HC_STREAMS;
+    uint32_t seq = 0u;
+    float *wbase = p->ctx->worker_dq + (size_t)wid * 12288u; /* 48 KiB L1D-hot per worker */
+
+    /* ---- Phase 0 (overlapped with w_down uDMA into vslot[0]): hc_write + Grouped RMSNorm ---- */
+    const int do_write = (p->prev_bo && p->prev_inj && p->R_rw) ? 1 : 0;
+    for (uint32_t idx = wid; idx < total_hc; idx += nw) {
+        const uint32_t t = idx / Q4_HC_STREAMS;
+        const uint32_t c = idx % Q4_HC_STREAMS;
+        const size_t off = (size_t)t * 8192u + (size_t)c * Q4_HIDDEN_SIZE;
+        if (do_write) {
+            const float g = 2.0f * q4_sigmoid_f32(p->prev_inj[idx] * 0.25f);
+            q4_hvx_vec_axpy_f32_v81(p->R_rw + off, p->prev_bo + (size_t)t * Q4_HIDDEN_SIZE, g, Q4_HIDDEN_SIZE);
+        }
+        q4_rms_norm_f32(p->hn + off, p->R + off,
+                        p->wn ? (p->wn + (size_t)c * Q4_HIDDEN_SIZE) : NULL,
+                        Q4_HIDDEN_SIZE, p->eps, p->plus_one, 0);
+    }
+    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != 0) return;
+
+    /* ---- Phase 1 (overlapped with w_down uDMA): w_inj || FWHT-8192+i8 quant + wait w_down/kick w_up ---- */
+    const int       has_inj = (p->inj_out && p->w_inj && p->w_inj->data) ? 1 : 0;
+    const uint16_t *wh      = has_inj ? (const uint16_t *)p->w_inj->data : NULL;
+    const float     ish     = has_inj ? q4_hc_exp2_neg(p->w_inj->scale_exp_bias) : 1.0f;
+    int8_t         *xq_buf  = p->ctx->act_q8_buf;
+    float          *xd_buf  = p->ctx->act_d_buf;
+    int32_t        *xs_buf  = p->ctx->act_sum_buf;
+
+    if (nw >= 6u && has_inj) {
+        const uint32_t inj_nw = (batch_k >= 4u) ? 2u : 1u;
+        if (wid < inj_nw) {
+            if ((((uintptr_t)wh | (uintptr_t)p->hn) & 127u) == 0u) {
+                for (uint32_t t = wid; t < batch_k; t += inj_nw) {
+                    float d4[4];
+                    q4_hvx_dot4_f16_f32_v81(wh, p->hn + (size_t)t * 8192u, 8192u, d4);
+                    float *ot = p->inj_out + (size_t)t * Q4_HC_STREAMS;
+                    ot[0] = d4[0] * ish; ot[1] = d4[1] * ish;
+                    ot[2] = d4[2] * ish; ot[3] = d4[3] * ish;
+                }
+            } else {
+                for (uint32_t idx = wid; idx < total_hc; idx += inj_nw) {
+                    const uint32_t t = idx / Q4_HC_STREAMS;
+                    const uint32_t c = idx % Q4_HC_STREAMS;
+                    p->inj_out[idx] = q4_hvx_dot_f16_f32_v81(
+                        wh + (size_t)c * 8192u, p->hn + (size_t)t * 8192u, 8192u) * ish;
+                }
+            }
+            if (wid == 0u) {
+                if (p->down_in_vtcm) (void)q4_dma_wait_all(p->dma);
+                p->up_kicked = (q4_dma_copy_async_1d(p->dma, 1u, p->vslot[1],
+                                                     p->up_u8_base, 8192u * 256u, 1) == Q4_OK) ? 1 : 0;
+            }
+        } else {
+            const uint32_t q_wid = wid - inj_nw;
+            const uint32_t q_nw  = nw - inj_nw;
+            for (uint32_t t = q_wid; t < batch_k; t += q_nw) {
+                q4_hvx_fwht8192_presign_quant_i8_v81(
+                    p->hn + (size_t)t * 8192u, p->dn_in_signs, wbase,
+                    xq_buf + (size_t)t * 8192u, &xd_buf[t], &xs_buf[t]);
+            }
+        }
+    } else if (nw >= 2u) {
+        if (has_inj) {
+            for (uint32_t t = wid; t < batch_k; t += nw) {
+                float d4[4];
+                q4_hvx_dot4_f16_f32_v81(wh, p->hn + (size_t)t * 8192u, 8192u, d4);
+                float *ot = p->inj_out + (size_t)t * Q4_HC_STREAMS;
+                ot[0] = d4[0] * ish; ot[1] = d4[1] * ish;
+                ot[2] = d4[2] * ish; ot[3] = d4[3] * ish;
+            }
+        }
+        if (wid == 0u) {
+            if (p->down_in_vtcm) (void)q4_dma_wait_all(p->dma);
+            p->up_kicked = (q4_dma_copy_async_1d(p->dma, 1u, p->vslot[1],
+                                                 p->up_u8_base, 8192u * 256u, 1) == Q4_OK) ? 1 : 0;
+        } else {
+            for (uint32_t t = wid - 1u; t < batch_k; t += (nw - 1u)) {
+                q4_hvx_fwht8192_presign_quant_i8_v81(
+                    p->hn + (size_t)t * 8192u, p->dn_in_signs, wbase,
+                    xq_buf + (size_t)t * 8192u, &xd_buf[t], &xs_buf[t]);
+            }
+        }
+    } else {
+        if (has_inj) {
+            for (uint32_t t = 0u; t < batch_k; ++t) {
+                float d4[4];
+                q4_hvx_dot4_f16_f32_v81(wh, p->hn + (size_t)t * 8192u, 8192u, d4);
+                float *ot = p->inj_out + (size_t)t * Q4_HC_STREAMS;
+                ot[0] = d4[0] * ish; ot[1] = d4[1] * ish;
+                ot[2] = d4[2] * ish; ot[3] = d4[3] * ish;
+            }
+        }
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            q4_hvx_fwht8192_presign_quant_i8_v81(
+                p->hn + (size_t)t * 8192u, p->dn_in_signs, wbase,
+                xq_buf + (size_t)t * 8192u, &xd_buf[t], &xs_buf[t]);
+        }
+        if (p->down_in_vtcm) (void)q4_dma_wait_all(p->dma);
+        p->up_kicked = (q4_dma_copy_async_1d(p->dma, 1u, p->vslot[1],
+                                             p->up_u8_base, 8192u * 256u, 1) == Q4_OK) ? 1 : 0;
+    }
+    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != 0) return;
+
+    /* ---- Phase 2 (overlapped with w_up uDMA into vslot[1]): w_down [256x8192] whole-A8 HVX ---- */
+    {
+        const uint8_t *dn_ptr = p->down_in_vtcm ? p->vslot[0] : p->dn_u8_base;
+        int32_t *acc_dn = (int32_t *)wbase; /* 4 * 32 = 128 int32 (512 B L1D) */
+        q4_fitq2_plain8_batch_t bd;
+        bd.s_a_blk    = NULL;
+        bd.a_stride   = 8192u;
+        bd.blk_stride = 0u;
+        bd.out_stride = 32u;
+        for (uint32_t ch = wid; ch < 8u; ch += nw) {
+            const uint32_t r0 = ch * 32u;
+            const uint8_t *wc = dn_ptr + (size_t)r0 * 8192u;
+            const float   *sr = p->dn_srow_unit + r0;
+            uint32_t t = 0u;
+            while (t < batch_k) {
+                const uint32_t rem = batch_k - t;
+                const uint32_t cur = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+                const int8_t *xqt  = xq_buf + (size_t)t * 8192u;
+                if (cur == 4u) {
+                    q4_hvx_fitq2_plain8_whole_k4_v81(wc, xqt, &bd, acc_dn, 32u, 64u);
+                } else if (cur == 2u) {
+                    q4_hvx_fitq2_plain8_whole_k2_v81(wc, xqt, &bd, acc_dn, 32u, 64u);
+                } else {
+                    q4_hvx_fitq2_plain8_whole_k1_v81(wc, xqt, acc_dn, 32u, 64u);
+                }
+                for (uint32_t s = 0u; s < cur; ++s) {
+                    q4_hvx_fitq2_plain8_epilogue_whole_f32_v81(
+                        acc_dn + (size_t)s * 32u, sr,
+                        xd_buf[t + s], xs_buf[t + s] << 7,
+                        p->lo + (size_t)(t + s) * 256u + r0, 32u);
+                }
+                t += cur;
+            }
+        }
+    }
+    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != 0) return;
+
+    /* ---- Phase 2.5 (overlapped): wid 1..nw-1 run dn_rot_out + silu + FWHT-256+i8 quant while
+     * wid 0 waits w_up & pre-kicks next_w into dead VTCM[0]! ---- */
+    if (nw >= 2u) {
+        if (wid == 0u) {
+            if (p->up_kicked) (void)q4_dma_wait_all(p->dma);
+            if (p->next_src_ptr && p->next_bytes > 0u) {
+                if (q4_dma_copy_async_1d(p->dma, 0u, p->vslot[0],
+                                         p->next_src_ptr, p->next_bytes, 1) == Q4_OK) {
+                    p->next_kicked = 1;
+                }
+            }
+        } else {
+            for (uint32_t t = wid - 1u; t < batch_k; t += (nw - 1u)) {
+                float *lt = p->lo + (size_t)t * 256u;
+                if (p->dn_rot_out == 128u) {
+                    q4_hvx_fwht128_postsign_f32_v81(lt, p->dn_out_signs, 2u);
+                } else if (p->dn_rot_out > 1u || p->dn_out_signs != NULL) {
+                    q4_fitq_rot_out_inplace(lt, 256u, p->dn_rot_out, p->dn_out_signs);
+                }
+                q4_hvx_silu_f32_v81(lt, lt, 256u);
+                q4_hvx_fwht256_presign_quant_v81(
+                    lt, p->up_in_signs, (uint8_t *)(xq_buf + (size_t)t * 256u),
+                    &xd_buf[t], &xs_buf[t]);
+            }
+        }
+    } else {
+        for (uint32_t t = 0u; t < batch_k; ++t) {
+            float *lt = p->lo + (size_t)t * 256u;
+            if (p->dn_rot_out == 128u) {
+                q4_hvx_fwht128_postsign_f32_v81(lt, p->dn_out_signs, 2u);
+            } else if (p->dn_rot_out > 1u || p->dn_out_signs != NULL) {
+                q4_fitq_rot_out_inplace(lt, 256u, p->dn_rot_out, p->dn_out_signs);
+            }
+            q4_hvx_silu_f32_v81(lt, lt, 256u);
+            q4_hvx_fwht256_presign_quant_v81(
+                lt, p->up_in_signs, (uint8_t *)(xq_buf + (size_t)t * 256u),
+                &xd_buf[t], &xs_buf[t]);
+        }
+        if (p->up_kicked) (void)q4_dma_wait_all(p->dma);
+        if (p->next_src_ptr && p->next_bytes > 0u) {
+            if (q4_dma_copy_async_1d(p->dma, 0u, p->vslot[0],
+                                     p->next_src_ptr, p->next_bytes, 1) == Q4_OK) {
+                p->next_kicked = 1;
+            }
+        }
+    }
+    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != 0) return;
+
+    /* ---- Phase 3 (overlapped with next_w uDMA into VTCM[0]): 128-ch L1D-hot w_up + up_rot_out + hc_mix4 ---- */
+    {
+        const uint8_t *up_ptr = p->up_kicked ? p->vslot[1] : p->up_u8_base;
+        int32_t *acc_u = (int32_t *)wbase;       /* 2 KiB: [4 tok][128] int32 */
+        float   *u_blk = wbase + 512u;           /* 8 KiB: [4 tok][4 streams][128] f32 */
+        q4_fitq2_plain8_batch_t bu;
+        bu.s_a_blk    = NULL;
+        bu.a_stride   = 256u;
+        bu.blk_stride = 0u;
+        bu.out_stride = 128u;
+        for (uint32_t cb = wid; cb < 16u; cb += nw) {
+            const uint32_t d0 = cb * 128u;
+            uint32_t t = 0u;
+            while (t < batch_k) {
+                const uint32_t rem = batch_k - t;
+                const uint32_t cur = (rem >= 4u) ? 4u : ((rem >= 2u) ? 2u : 1u);
+                const int8_t *xqt  = xq_buf + (size_t)t * 256u;
+                for (uint32_t c = 0u; c < 4u; ++c) {
+                    const uint32_t r0 = c * 2048u + d0;
+                    const uint8_t *wc = up_ptr + (size_t)r0 * 256u;
+                    if (cur == 4u) {
+                        q4_hvx_fitq2_plain8_whole_k4_v81(wc, xqt, &bu, acc_u, 128u, 2u);
+                    } else if (cur == 2u) {
+                        q4_hvx_fitq2_plain8_whole_k2_v81(wc, xqt, &bu, acc_u, 128u, 2u);
+                    } else {
+                        q4_hvx_fitq2_plain8_whole_k1_v81(wc, xqt, acc_u, 128u, 2u);
+                    }
+                    const uint8_t *os_c = p->up_out_signs ? (p->up_out_signs + (r0 >> 3)) : NULL;
+                    for (uint32_t s = 0u; s < cur; ++s) {
+                        float *u_sc = u_blk + (size_t)(s * 4u + c) * 128u;
+                        q4_hvx_fitq2_plain8_epilogue_whole_f32_v81(
+                            acc_u + (size_t)s * 128u, p->up_srow_unit + r0,
+                            xd_buf[t + s], xs_buf[t + s] << 7, u_sc, 128u);
+                        if (p->up_rot_out == 128u) {
+                            q4_hvx_fwht128_postsign_f32_v81(u_sc, os_c, 1u);
+                        } else if (p->up_rot_out > 1u || os_c != NULL) {
+                            q4_fitq_rot_out_inplace(u_sc, 128u, p->up_rot_out, os_c);
+                        }
+                    }
+                }
+                q4_hvx_sigmoid_f32_v81(u_blk, u_blk, cur * 512u);
+                for (uint32_t s = 0u; s < cur; ++s) {
+                    q4_hc_plain8_mix4_128_hvx(
+                        p->mixed_out + (size_t)(t + s) * 2048u + d0,
+                        p->hn        + (size_t)(t + s) * 8192u + d0,
+                        u_blk        + (size_t)(s * 4u) * 128u);
+                }
+                t += cur;
+            }
+        }
+    }
+}
 #endif
 
 static inline int q4_is_norm_plus_one(const q4_engine_ctx_t *ctx, const q4_tensor_view_t *tv) {
@@ -1348,6 +1667,184 @@ void q4_hc_write_read_fused_ex(q4_engine_ctx_t *ctx, float *R, uint32_t batch_k,
             }
             prev_bo  = NULL;
             prev_inj = NULL;
+        }
+    }
+
+    /* v4.1 Single-Pass Fused FITQ2 PLAIN8 Decode HC Pipeline (K = 1..15, incl. K=8 Astra-Tree!):
+     *   1 dispatch (vs 8!), consumes pre-kicked w_down in VTCM[0], overlaps w_up uDMA into VTCM[1]
+     *   and next_w pre-kick into dead VTCM[0], ZERO buf_hc_u DDR, ZERO 64-row HMX padding! */
+    if (!use_ref && !ctx->dma_busy_moe && batch_k >= 1u && batch_k < 16u &&
+        batch_k <= ctx->act_q8_cap_k && ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf &&
+        ctx->worker_dq && ctx->buf_qkvz && ctx->buf_qkvz_pool_elems >= 10000u &&
+        w_down && w_down->data && w_up && w_up->data &&
+        w_down->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+        w_down->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
+        w_down->n_rows == Q4_HC_LOWRANK && w_down->k_cols == 8192u &&
+        w_up->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+        w_up->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
+        w_up->n_rows == 8192u && w_up->k_cols == Q4_HC_LOWRANK &&
+        inj_fast_ok &&
+        (((uintptr_t)hn | (uintptr_t)ctx->buf_hc_lo | (uintptr_t)mixed_out |
+          (uintptr_t)ctx->worker_dq) & 127u) == 0u &&
+        (!prev_bo || ((((uintptr_t)R | (uintptr_t)prev_bo) & 127u) == 0u))) {
+        const uint32_t cap_dn = (w_down->desc && w_down->desc->byte_size > 0ULL &&
+                                 w_down->desc->byte_size <= 0x7FFFFFFFULL)
+                              ? (uint32_t)w_down->desc->byte_size : 0x40000000u;
+        const uint32_t cap_up = (w_up->desc && w_up->desc->byte_size > 0ULL &&
+                                 w_up->desc->byte_size <= 0x7FFFFFFFULL)
+                              ? (uint32_t)w_up->desc->byte_size : 0x40000000u;
+        q4_fitq2_mat_hdr_t h_dn __attribute__((aligned(128)));
+        q4_fitq2_mat_hdr_t h_up __attribute__((aligned(128)));
+        q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
+        q4_dma_ctx_t    *dma  = q4_session_dma(ctx->sess);
+        const uintptr_t q0 = (uintptr_t)ctx->buf_qkvz, q1 = q0 + 40000u;
+        const uintptr_t r0 = (uintptr_t)R, r1 = r0 + (size_t)batch_k * 8192u * sizeof(float);
+        const uintptr_t m0 = (uintptr_t)mixed_out, m1 = m0 + (size_t)batch_k * 2048u * sizeof(float);
+        const int no_alias = !((r0 < q1 && q0 < r1) || (m0 < q1 && q0 < m1));
+        if (no_alias && vtcm && dma && dma->udma_enabled &&
+            vtcm->moe.expert_buf[0] && vtcm->moe.expert_buf[1] &&
+            (size_t)2097152u <= (size_t)vtcm->moe.expert_buf_bytes &&
+            q4_fitq2_read_validate_hdr(w_down->data, cap_dn, w_down->qtype, 256u, 8192u, &h_dn) == Q4_OK &&
+            q4_fitq2_read_validate_hdr(w_up->data,   cap_up, w_up->qtype,   8192u, 256u, &h_up) == Q4_OK &&
+            h_dn.code_id == 15u && h_up.code_id == 15u &&
+            !(h_dn.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) && !(h_up.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) &&
+            h_dn.rot_in == 8192u && h_up.rot_in == 256u &&
+            h_dn.rot_out <= 128u && h_up.rot_out <= 128u &&
+            (((uintptr_t)(w_down->data + h_dn.tiles_off) |
+              (uintptr_t)(w_up->data + h_up.tiles_off)) & 127u) == 0u) {
+            const uint8_t *dn_u8 = w_down->data + h_dn.tiles_off;
+            const uint8_t *up_u8 = w_up->data   + h_up.tiles_off;
+            const uint32_t dn_b  = 256u * 8192u;
+            int down_in_vtcm = 0;
+            if (ctx->vtcm_preload.inflight &&
+                ctx->vtcm_preload.src_ptr == (const void *)dn_u8 &&
+                ctx->vtcm_preload.src_va64 == 0ULL &&
+                ctx->vtcm_preload.vslot_idx == 0u &&
+                ctx->vtcm_preload.bytes == dn_b) {
+                ctx->vtcm_preload.inflight = 0u;
+                ctx->vtcm_preload.src_ptr  = NULL;
+                ctx->vtcm_preload.bytes    = 0u;
+                down_in_vtcm = 1;
+            } else {
+                q4_vtcm_preload_drain(ctx);
+                if (q4_dma_copy_async_1d(dma, 0u, vtcm->moe.expert_buf[0],
+                                         dn_u8, dn_b, 1) == Q4_OK) {
+                    down_in_vtcm = 1;
+                }
+            }
+            /* Stage 36 KiB L2-hot metadata in ctx->buf_qkvz (0 scalar VTCM reads!). */
+            uintptr_t dp_raw    = ((uintptr_t)ctx->buf_qkvz + 127u) & ~(uintptr_t)127u;
+            uint8_t  *dp        = (uint8_t *)dp_raw;
+            float    *dn_sr     = (float   *)(dp +     0u); /*  1 KiB */
+            float    *up_sr     = (float   *)(dp +  1024u); /* 32 KiB */
+            uint8_t  *dn_ins_b  = dp + 33792u;              /*  1 KiB */
+            uint8_t  *dn_outs_b = dp + 34816u;              /* 128 B  */
+            uint8_t  *up_ins_b  = dp + 34944u;              /* 128 B  */
+            uint8_t  *up_outs_b = dp + 35072u;              /*  1 KiB (ends @ 36,096 B) */
+            memcpy(dn_sr, w_down->data + h_dn.srow_off, 256u * sizeof(float));
+            {
+                const float dm = h_dn.unit_f32 * 0.25f;
+                for (uint32_t i = 0u; i < 256u; ++i) dn_sr[i] *= dm;
+            }
+            memcpy(up_sr, w_up->data + h_up.srow_off, 8192u * sizeof(float));
+            if (h_up.unit_f32 != 1.0f) {
+                const float um = h_up.unit_f32;
+                for (uint32_t i = 0u; i < 8192u; ++i) up_sr[i] *= um;
+            }
+            const uint8_t *dn_ins  = NULL;
+            const uint8_t *dn_outs = NULL;
+            const uint8_t *up_ins  = NULL;
+            const uint8_t *up_outs = NULL;
+            if (h_dn.flags & Q4_FITQ2_FLAG_IN_SIGNS) {
+                memcpy(dn_ins_b, w_down->data + h_dn.insign_off, 1024u);
+                dn_ins = dn_ins_b;
+            }
+            if (h_dn.flags & Q4_FITQ2_FLAG_OUT_SIGNS) {
+                memcpy(dn_outs_b, w_down->data + h_dn.outsign_off, 32u);
+                dn_outs = dn_outs_b;
+            }
+            if (h_up.flags & Q4_FITQ2_FLAG_IN_SIGNS) {
+                memcpy(up_ins_b, w_up->data + h_up.insign_off, 32u);
+                up_ins = up_ins_b;
+            }
+            if (h_up.flags & Q4_FITQ2_FLAG_OUT_SIGNS) {
+                memcpy(up_outs_b, w_up->data + h_up.outsign_off, 1024u);
+                up_outs = up_outs_b;
+            }
+
+            /* Resolve next_w pre-kick into dead VTCM[0] behind w_up (TILE32, FITQ2, or PLAIN8!). */
+            const uint8_t *next_src = NULL;
+            uint32_t       next_b   = (next_w && next_rows > 0u)
+                                    ? q4_udma_first_chunk_bytes(ctx, next_w, next_rows, batch_k, flags)
+                                    : 0u;
+            if (next_b > 0u && next_w && next_w->data) {
+                next_src = next_w->data;
+            } else if (next_w && next_w->data && next_rows == Q4_HC_LOWRANK &&
+                       next_w->k_cols == 8192u &&
+                       next_w->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+                       next_w->qtype == Q4_QT_HVX_FITQ2_PLAIN8 &&
+                       ((uintptr_t)next_w->data & 127u) == 0u) {
+                const uint32_t ncap = (next_w->desc && next_w->desc->byte_size > 0ULL &&
+                                       next_w->desc->byte_size <= 0x7FFFFFFFULL)
+                                    ? (uint32_t)next_w->desc->byte_size : 0x40000000u;
+                q4_fitq2_mat_hdr_t nph __attribute__((aligned(128)));
+                if (q4_fitq2_read_validate_hdr(next_w->data, ncap, next_w->qtype,
+                                               Q4_HC_LOWRANK, 8192u, &nph) == Q4_OK &&
+                    nph.code_id == 15u && !(nph.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) &&
+                    nph.tiles_off >= 128u && (nph.tiles_off & 127u) == 0u) {
+                    const uint8_t *cand = next_w->data + nph.tiles_off;
+                    const uintptr_t cp  = (uintptr_t)cand;
+                    if (!vtcm->raw_ptr || cp < (uintptr_t)vtcm->raw_ptr ||
+                        cp >= (uintptr_t)vtcm->raw_ptr + (uintptr_t)vtcm->raw_size) {
+                        next_src = cand;
+                        next_b   = 256u * 8192u;
+                    }
+                }
+            }
+
+            q4_hc_read_plain8_pipe_t pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.ctx          = ctx;
+            pp.dma          = dma;
+            pp.vslot[0]     = vtcm->moe.expert_buf[0];
+            pp.vslot[1]     = vtcm->moe.expert_buf[1];
+            pp.R_rw         = R;
+            pp.prev_bo      = prev_bo;
+            pp.prev_inj     = prev_inj;
+            pp.R            = R;
+            pp.wn           = wn;
+            pp.hn           = hn;
+            pp.lo           = ctx->buf_hc_lo;
+            pp.mixed_out    = mixed_out;
+            pp.inj_out      = inj_out;
+            pp.w_inj        = w_inj;
+            pp.dn_u8_base   = dn_u8;
+            pp.up_u8_base   = up_u8;
+            pp.dn_srow_unit = dn_sr;
+            pp.up_srow_unit = up_sr;
+            pp.dn_in_signs  = dn_ins;
+            pp.dn_out_signs = dn_outs;
+            pp.up_in_signs  = up_ins;
+            pp.up_out_signs = up_outs;
+            pp.next_src_ptr = next_src;
+            pp.next_bytes   = next_b;
+            pp.batch_k      = batch_k;
+            pp.eps          = eps;
+            pp.plus_one     = p1;
+            pp.dn_rot_out   = h_dn.rot_out;
+            pp.up_rot_out   = h_up.rot_out;
+            pp.down_in_vtcm = down_in_vtcm;
+            q4_submk_barrier_init(&pp.bar);
+            q4_pool_dispatch(ctx->sess, q4_hc_read_plain8_pipe_worker, &pp);
+            if (pp.next_kicked && pp.next_src_ptr) {
+                ctx->vtcm_preload.src_ptr   = (const void *)pp.next_src_ptr;
+                ctx->vtcm_preload.src_va64  = 0ULL;
+                ctx->vtcm_preload.vslot_idx = 0u;
+                ctx->vtcm_preload.bytes     = pp.next_bytes;
+                ctx->vtcm_preload.inflight  = 1u;
+            }
+            free(wn_tmp);
+            return;
         }
     }
 
