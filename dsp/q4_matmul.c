@@ -1397,7 +1397,8 @@ typedef struct {
     const int8_t    *Xq;        /* [batch_k, col_count] Q8_G64 (TILE32) or Q8_G32 (legacy) */
     const float     *Xd;
     const int32_t   *Xsum;
-    const uint8_t   *act_l1d_slab; /* Optional compact L1D Q8 slab (<= 4 KiB/row, M<=6) */
+    const uint8_t   *act_l1d_slab;     /* Optional compact L1D Q8 slab (<= 4 KiB/row, M<=8) */
+    const uint8_t   *act_l1d_k2k_slabs;/* Optional nb2k x [batch_k, 2304] L1D-tiled K=2048 slabs */
     uint32_t         batch_k;
     uint32_t         step_flags;
     int              use_legacy_hvx;
@@ -1406,6 +1407,206 @@ typedef struct {
     float           *Y;
     uint32_t         y_stride;
 } q4_lin_job_t;
+
+static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw);
+
+#ifdef __hexagon__
+/* Pack 4 contiguous rows x 32 FP16 weight scales for K-block `b` (256 B, 128B aligned)
+ * using 100% 128B-aligned HVX loads (0 scalar VTCM accesses, 0 spills). */
+static __attribute__((noinline)) void q4_pack_sr4_k2048_hvx(uint16_t *sr_blk,
+                                                            const uint16_t *sr0,
+                                                            uint32_t ng,
+                                                            uint32_t b) {
+    const HVX_VectorPred q_lo64 = Q6_Q_vsetq_R(64);
+    HVX_Vector *dst = (HVX_Vector *)sr_blk;
+    const uintptr_t p0 = (uintptr_t)(sr0 + (size_t)b * 32u);
+    const uintptr_t p1 = (uintptr_t)(sr0 + (size_t)ng + (size_t)b * 32u);
+    const uintptr_t p2 = (uintptr_t)(sr0 + (size_t)2u * ng + (size_t)b * 32u);
+    const uintptr_t p3 = (uintptr_t)(sr0 + (size_t)3u * ng + (size_t)b * 32u);
+    HVX_Vector v0 = *(const HVX_Vector *)(p0 & ~(uintptr_t)127u);
+    HVX_Vector v1 = *(const HVX_Vector *)(p1 & ~(uintptr_t)127u);
+    HVX_Vector v2 = *(const HVX_Vector *)(p2 & ~(uintptr_t)127u);
+    HVX_Vector v3 = *(const HVX_Vector *)(p3 & ~(uintptr_t)127u);
+    if (p0 & 64u)    v0 = Q6_V_vror_VR(v0, 64);
+    if (!(p1 & 64u)) v1 = Q6_V_vror_VR(v1, 64);
+    if (p2 & 64u)    v2 = Q6_V_vror_VR(v2, 64);
+    if (!(p3 & 64u)) v3 = Q6_V_vror_VR(v3, 64);
+    dst[0] = Q6_V_vmux_QVV(q_lo64, v0, v1);
+    dst[1] = Q6_V_vmux_QVV(q_lo64, v2, v3);
+}
+
+/* Tiled K=2048 L1D-resident worker for TILE32 W4_G64 / Q8_G64 with K = nb2k * 2048 (nb2k >= 2,
+ * e.g. DFlash-2 down_proj K=6144 and DF_FC K=10240) and batch_k <= Q4_ACT_L1D_MAX_M.
+ * Loops outer K-block `b` over aligned 4-row slices so each 18 KiB slab_b stays 100% resident
+ * in 32 KiB private L1D, uses 1x-FP16-scale-decode multi-token epilogue across all M tokens
+ * (replacing up to 96 scalar-dispatched q4_hvx_scale_dot_g64_32_v81 calls/block on odd nb2k!),
+ * and keeps dots4 <= 4 KiB (fits vtcm->pinned_scratch). */
+static __attribute__((noinline)) void q4_lin_worker_t32_k2k_l1d(const q4_lin_job_t *j,
+                                                                uint32_t wid,
+                                                                uint32_t nw,
+                                                                q4_vtcm_arena_t *vtcm,
+                                                                uint8_t *vscr) {
+    const uint32_t n_blk4  = j->row_count >> 2;
+    const uint32_t b_chunk = (n_blk4 + nw - 1u) / nw;
+    const uint32_t b0      = wid * b_chunk;
+    if (b0 >= n_blk4) return;
+    const uint32_t b1   = (b0 + b_chunk < n_blk4) ? (b0 + b_chunk) : n_blk4;
+    const uint32_t r0_4 = b0 << 2;
+    const uint32_t r1_4 = b1 << 2;
+
+    const uint32_t K      = j->k_cols;
+    const uint32_t nb2k   = K >> 11;
+    const uint32_t ng     = K >> 6;
+    const uint32_t xs     = Q4_ACT_L1D_G64_K2048_STRIDE;
+    const size_t   tbytes = q4_tile32_bytes(j->qtype, K);
+    const float    inv_sh = q4_exp2_neg(j->scale_exp_bias);
+    const uint32_t bias_c = (j->qtype == Q4_QT_HVX_W4_G64) ? 15u : 0u;
+    const int      is_w4  = (j->qtype == Q4_QT_HVX_W4_G64) ? 1 : 0;
+    const uint32_t rs     = is_w4 ? (K >> 1) : K;
+    const size_t   sr_off = is_w4 ? ((size_t)16u * K) : ((size_t)32u * K);
+    const size_t   b_w_stride = is_w4 ? 1024u : 2048u;
+    const int      do_pf  = q4_ptr_is_ddr(vtcm, j->base);
+
+    const uint32_t lock_k_max = (is_w4 && j->batch_k >= 8u) ? 8u
+                              : (j->batch_k >= 6u) ? 6u
+                              : (j->batch_k >= 4u) ? 4u
+                              : (j->batch_k >= 2u) ? 2u : 1u;
+    const size_t need_d4 = 512u;
+    size_t   d4_cap = 0u;
+    int32_t *dots4  = NULL;
+    if (vscr && need_d4 * (size_t)lock_k_max <= vtcm->pinned_stride) {
+        dots4  = (int32_t *)vscr;
+        d4_cap = vtcm->pinned_stride;
+    } else if (j->ctx->worker_dq && wid < Q4_DSP_MAX_WORKERS) {
+        dots4  = (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u);
+        d4_cap = 12288u * sizeof(float);
+    } else if (vscr && need_d4 <= vtcm->pinned_stride) {
+        dots4  = (int32_t *)vscr;
+        d4_cap = vtcm->pinned_stride;
+    } else {
+        return;
+    }
+
+    uint16_t sr_blk[128] __attribute__((aligned(128)));
+    float    out_m4[Q4_ACT_L1D_MAX_M * 4u];
+
+    for (uint32_t b = 0u; b < nb2k; b++) {
+        const uint8_t *slab_b = j->act_l1d_k2k_slabs + (size_t)b * (size_t)j->batch_k * xs;
+        const int acc_y = (b > 0u || j->accumulate) ? 1 : 0;
+
+        for (uint32_t r = r0_4; r < r1_4; r += 4u) {
+            const uint32_t gr   = j->row_start + r;
+            const uint8_t *tile = j->base + (size_t)(gr >> 5) * tbytes;
+            const uint32_t tr   = gr & 31u;
+            const uint8_t *qr0  = tile + (size_t)tr * rs + (size_t)b * b_w_stride;
+            const uint16_t *sr0 = (const uint16_t *)(tile + sr_off + (size_t)tr * ng * 2u);
+
+            if (do_pf && r + 8u < r1_4) {
+                const uint32_t pgr  = j->row_start + r + 8u;
+                const uint8_t *ptil = j->base + (size_t)(pgr >> 5) * tbytes;
+                const uint32_t ptr  = pgr & 31u;
+                const uint8_t *pqr  = ptil + (size_t)ptr * rs + (size_t)b * b_w_stride;
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    q4_dma_l2fetch_1d(pqr + (size_t)i * rs, (uint32_t)b_w_stride);
+                }
+            }
+
+            q4_pack_sr4_k2048_hvx(sr_blk, sr0, ng, b);
+
+            for (uint32_t t0 = 0u; t0 < j->batch_k; ) {
+                uint32_t step = 1u;
+                if (is_w4 && t0 + 8u <= j->batch_k && need_d4 * 8u <= d4_cap) step = 8u;
+                else if (t0 + 6u <= j->batch_k && need_d4 * 6u <= d4_cap) step = 6u;
+                else if (t0 + 4u <= j->batch_k && need_d4 * 4u <= d4_cap) step = 4u;
+                else if (t0 + 2u <= j->batch_k && need_d4 * 2u <= d4_cap) step = 2u;
+
+                const uint8_t *slab_t0 = slab_b + (size_t)t0 * xs;
+                if (is_w4) {
+                    if (step == 8u) {
+                        q4_hvx_dot_t32_w4_2048_2rows_k8_v81(qr0, rs, (const int8_t *)slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_w4_2048_2rows_k8_v81(qr0 + (size_t)2u * rs, rs, (const int8_t *)slab_t0, xs, 1u, dots4 + 64u);
+                    } else if (step == 6u) {
+                        q4_hvx_dot_t32_w4_2048_2rows_k6_l1d_v81(qr0, rs, slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_w4_2048_2rows_k6_l1d_v81(qr0 + (size_t)2u * rs, rs, slab_t0, xs, 1u, dots4 + 64u);
+                    } else if (step == 4u) {
+                        q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0, rs, (const int8_t *)slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_w4_2048_2rows_k4_v81(qr0 + (size_t)2u * rs, rs, (const int8_t *)slab_t0, xs, 1u, dots4 + 64u);
+                    } else if (step == 2u) {
+                        q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0, rs, (const int8_t *)slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_w4_2048_2rows_k2_v81(qr0 + (size_t)2u * rs, rs, (const int8_t *)slab_t0, xs, 1u, dots4 + 64u);
+                    } else {
+                        q4_hvx_dot_t32_w4_2048_4rows_v81(qr0, rs, (const int8_t *)slab_t0, 1u, dots4);
+                    }
+                } else {
+                    const int8_t *iq0 = (const int8_t *)qr0;
+                    if (step == 6u) {
+                        q4_hvx_dot_t32_q8_2048_2rows_k6_l1d_v81(iq0, K, slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_q8_2048_2rows_k6_l1d_v81(iq0 + (size_t)2u * K, K, slab_t0, xs, 1u, dots4 + 64u);
+                    } else if (step == 4u) {
+                        q4_hvx_dot_t32_q8_2048_2rows_k4_v81(iq0, K, (const int8_t *)slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_q8_2048_2rows_k4_v81(iq0 + (size_t)2u * K, K, (const int8_t *)slab_t0, xs, 1u, dots4 + 64u);
+                    } else if (step == 2u) {
+                        q4_hvx_dot_t32_q8_2048_2rows_k2_v81(iq0, K, (const int8_t *)slab_t0, xs, 1u, dots4);
+                        q4_hvx_dot_t32_q8_2048_2rows_k2_v81(iq0 + (size_t)2u * K, K, (const int8_t *)slab_t0, xs, 1u, dots4 + 64u);
+                    } else {
+                        q4_hvx_dot_t32_q8_2048_4rows_v81(iq0, K, (const int8_t *)slab_t0, 1u, dots4);
+                    }
+                }
+
+                q4_hvx_scale_dot_g64_k2048_4rows_m_l1d_v81(
+                    dots4, slab_t0, sr_blk, (step << 16) | bias_c, inv_sh, out_m4);
+
+                for (uint32_t s = 0u; s < step; s++) {
+                    float *yt = j->Y + (size_t)(t0 + s) * j->y_stride + r;
+                    const float *o4 = out_m4 + (size_t)s * 4u;
+                    if (acc_y) {
+                        yt[0] += o4[0]; yt[1] += o4[1]; yt[2] += o4[2]; yt[3] += o4[3];
+                    } else {
+                        yt[0]  = o4[0]; yt[1]  = o4[1]; yt[2]  = o4[2]; yt[3]  = o4[3];
+                    }
+                }
+                t0 += step;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const float   *x_blk;
+    const int8_t  *pq_xq;
+    const float   *pq_xd;
+    const int32_t *pq_xsum;
+    uint8_t       *dst_slabs;
+    uint32_t       bk;
+    uint32_t       nb2k;
+    int            from_prequant;
+} q4_act_l1d_k2k_pack_job_t;
+
+static void q4_act_l1d_k2k_pack_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const q4_act_l1d_k2k_pack_job_t *p = (const q4_act_l1d_k2k_pack_job_t *)arg;
+    const uint32_t total = p->nb2k * p->bk;
+    const uint32_t chunk = (total + nw - 1u) / nw;
+    const uint32_t i0    = wid * chunk;
+    if (i0 >= total) return;
+    const uint32_t i1    = (i0 + chunk < total) ? (i0 + chunk) : total;
+    const uint32_t K     = p->nb2k * 2048u;
+    const uint32_t ng    = p->nb2k * 32u;
+    const uint32_t xs    = Q4_ACT_L1D_G64_K2048_STRIDE;
+
+    for (uint32_t idx = i0; idx < i1; idx++) {
+        const uint32_t b = idx / p->bk;
+        const uint32_t t = idx - b * p->bk;
+        uint8_t *row = p->dst_slabs + (size_t)idx * xs;
+        if (p->from_prequant) {
+            memcpy(row,         p->pq_xq   + (size_t)t * K  + (size_t)b * 2048u, 2048u);
+            memcpy(row + 2048u, p->pq_xd   + (size_t)t * ng + (size_t)b * 32u,   128u);
+            memcpy(row + 2176u, p->pq_xsum + (size_t)t * ng + (size_t)b * 32u,   128u);
+        } else {
+            q4_hvx_quant_q8_g64_l1d_v81(p->x_blk + (size_t)t * K + (size_t)b * 2048u, 1u, 2048u, row);
+        }
+    }
+}
+#endif
 
 static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_lin_job_t *j = (const q4_lin_job_t *)arg;
@@ -1523,6 +1724,16 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 
     /* 1. Native Harmony Q4_LAYOUT_HVX_TILE32 (fused full-row vrmpy + DDR l2fetch!) */
+    if (!use_ref && j->act_l1d_k2k_slabs &&
+        q4_can_tile32_slice(j->qtype, j->layout_mode, j->base, K, cs, cc) &&
+        cs == 0u && cc == K && j->scale_exp_bias >= 0 &&
+        K >= 4096u && K <= 12288u && (K & 2047u) == 0u &&
+        (j->row_start & 3u) == 0u && (j->row_count & 3u) == 0u &&
+        j->batch_k >= 1u && j->batch_k <= Q4_ACT_L1D_MAX_M &&
+        (j->qtype == Q4_QT_HVX_W4_G64 || j->qtype == Q4_QT_HVX_Q8_G64)) {
+        q4_lin_worker_t32_k2k_l1d(j, wid, nw, vtcm, vscr);
+        return;
+    }
     if (!use_ref && j->Xq && ((uintptr_t)j->Xq & 127u) == 0u &&
         q4_can_tile32_slice(j->qtype, j->layout_mode, j->base, K, cs, cc)) {
         uint8_t fb_512[512] __attribute__((aligned(128)));
@@ -1582,7 +1793,7 @@ static void q4_lin_worker(void *arg, uint32_t wid, uint32_t nw) {
             d4_cap = vtcm->pinned_stride;
         } else {
             dots4 = (int32_t *)(j->ctx->worker_dq + (size_t)wid * 12288u);
-            d4_cap = 12288u;
+            d4_cap = 12288u * sizeof(float);
         }
 
         for (uint32_t r = r0; r < r1; ) {
@@ -2434,6 +2645,14 @@ static void q4_linear_dispatch_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
                               (qtype == Q4_QT_HVX_W4_G64 || qtype == Q4_QT_HVX_Q8_G64) &&
                               ctx->act_q8_buf != NULL && ((uintptr_t)ctx->act_q8_buf & 127u) == 0u &&
                               (col_count == 2048u || (col_count == 512u && !accumulate && y_stride < (1u << 27)))) ? 1 : 0;
+    const int want_act_l1d_k2k = (want_t32 &&
+                                  col_start == 0u && col_count == k_cols &&
+                                  scale_exp_bias >= 0 &&
+                                  (qtype == Q4_QT_HVX_W4_G64 || qtype == Q4_QT_HVX_Q8_G64) &&
+                                  col_count >= 4096u && col_count <= 12288u && (col_count & 2047u) == 0u &&
+                                  (row_start & 3u) == 0u && (row_count & 3u) == 0u &&
+                                  ctx->act_q8_buf != NULL && ((uintptr_t)ctx->act_q8_buf & 127u) == 0u &&
+                                  ctx->act_q8_cap_k > 0u) ? 1 : 0;
 #else
     (void)chain_src; (void)chain_bytes;
 #endif
@@ -2447,6 +2666,7 @@ static void q4_linear_dispatch_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
         const float    *xd    = NULL;
         const int32_t  *xsum  = NULL;
         const uint8_t  *act_l1d_slab = NULL;
+        const uint8_t  *act_l1d_k2k_slabs = NULL;
         int             leg_ok = 0;
         int             fnt_ok = 0;
 
@@ -2455,16 +2675,65 @@ static void q4_linear_dispatch_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
             xq   = pq_xq;
             xd   = pq_xd;
             xsum = pq_xsum;
+            if (want_act_l1d_k2k && bk >= 1u && bk <= Q4_ACT_L1D_MAX_M &&
+                pq_xq && pq_xd && pq_xsum &&
+                (((uintptr_t)pq_xq | (uintptr_t)pq_xd | (uintptr_t)pq_xsum) & 127u) == 0u) {
+                const uint32_t nb2k = col_count >> 11;
+                const size_t need_b = (size_t)nb2k * (size_t)bk * Q4_ACT_L1D_G64_K2048_STRIDE;
+                const size_t cap_b  = (size_t)ctx->act_q8_cap_k * 12288u;
+                const uintptr_t q0  = (uintptr_t)ctx->act_q8_buf;
+                const uintptr_t q1  = q0 + cap_b;
+                const uintptr_t p0  = (uintptr_t)pq_xq;
+                const uintptr_t p1  = p0 + (size_t)bk * col_count;
+                uint8_t *dst_slabs  = NULL;
+                if (p1 <= q0 || p0 >= q1) {
+                    if (need_b <= cap_b) dst_slabs = (uint8_t *)ctx->act_q8_buf;
+                } else if (p0 == q0) {
+                    const size_t tail_off = ((size_t)bk * col_count + 127u) & ~(size_t)127u;
+                    if (tail_off + need_b <= cap_b) dst_slabs = (uint8_t *)ctx->act_q8_buf + tail_off;
+                }
+                if (dst_slabs) {
+                    const uintptr_t d0 = (uintptr_t)dst_slabs, d1 = d0 + need_b;
+                    const size_t gb = (size_t)bk * (col_count >> 6) * sizeof(float);
+                    const uintptr_t xd0 = (uintptr_t)pq_xd,   xd1 = xd0 + gb;
+                    const uintptr_t xs0 = (uintptr_t)pq_xsum, xs1 = xs0 + gb;
+                    if ((d1 <= xd0 || d0 >= xd1) && (d1 <= xs0 || d0 >= xs1)) {
+                        q4_act_l1d_k2k_pack_job_t pj = { NULL, pq_xq, pq_xd, pq_xsum, dst_slabs, bk, nb2k, 1 };
+                        if (q4_session_n_workers(ctx->sess) > 1u && nb2k * bk >= 4u) {
+                            q4_pool_dispatch(ctx->sess, q4_act_l1d_k2k_pack_worker, &pj);
+                        } else {
+                            q4_act_l1d_k2k_pack_worker(&pj, 0u, 1u);
+                        }
+                        act_l1d_k2k_slabs = dst_slabs;
+                    }
+                }
+            }
         } else if (want_act_l1d && x_blk && ((uintptr_t)x_blk & 127u) == 0u &&
                    bk >= 1u && bk <= Q4_ACT_L1D_MAX_M &&
                    (col_count == 2048u || bk >= 2u)) {
-            /* Mastery Wave: Pack M<=6 tokens into <= 13.5 KiB contiguous L1D slab (<= 4 KiB/row). */
+            /* Mastery Wave: Pack M<=8 tokens into <= 18 KiB contiguous L1D slab (<= 4 KiB/row). */
             uint8_t *slab = (uint8_t *)ctx->act_q8_buf;
             q4_hvx_quant_q8_g64_l1d_v81(x_blk, bk, col_count, slab);
             act_l1d_slab = slab;
             xq   = (const int8_t *)slab;
             xd   = q4_act_l1d_g64_d_cptr(slab, col_count, 0u);
             xsum = q4_act_l1d_g64_sum_cptr(slab, col_count, 0u);
+        } else if (want_act_l1d_k2k && !has_prequant && x_blk && ((uintptr_t)x_blk & 127u) == 0u &&
+                   bk >= 1u && bk <= Q4_ACT_L1D_MAX_M &&
+                   (size_t)(col_count >> 11) * (size_t)bk * Q4_ACT_L1D_G64_K2048_STRIDE <=
+                       (size_t)ctx->act_q8_cap_k * 12288u) {
+            const uint32_t nb2k = col_count >> 11;
+            uint8_t *dst_slabs = (uint8_t *)ctx->act_q8_buf;
+            q4_act_l1d_k2k_pack_job_t pj = { x_blk, NULL, NULL, NULL, dst_slabs, bk, nb2k, 0 };
+            if (q4_session_n_workers(ctx->sess) > 1u && nb2k * bk >= 4u) {
+                q4_pool_dispatch(ctx->sess, q4_act_l1d_k2k_pack_worker, &pj);
+            } else {
+                q4_act_l1d_k2k_pack_worker(&pj, 0u, 1u);
+            }
+            act_l1d_k2k_slabs = dst_slabs;
+            xq   = (const int8_t *)dst_slabs;
+            xd   = (const float *)(dst_slabs + Q4_ACT_L1D_G64_K2048_D_OFF);
+            xsum = (const int32_t *)(dst_slabs + Q4_ACT_L1D_G64_K2048_SUM_OFF);
         } else if (want_t32) {
             const uint32_t ng_tot = bk * (col_count >> 6);
             if (ng_tot >= 32u && q4_session_n_workers(ctx->sess) > 1u) {
@@ -2561,8 +2830,9 @@ static void q4_linear_dispatch_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
         job.Xq             = xq;
         job.Xd             = xd;
         job.Xsum           = xsum;
-        job.act_l1d_slab   = act_l1d_slab;
-        job.batch_k        = bk;
+        job.act_l1d_slab      = act_l1d_slab;
+        job.act_l1d_k2k_slabs = act_l1d_k2k_slabs;
+        job.batch_k           = bk;
         job.step_flags     = step_flags;
         job.use_legacy_hvx = leg_ok;
         job.use_fnt_i8     = fnt_ok;
@@ -2601,7 +2871,7 @@ static void q4_linear_dispatch_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
                     tbytes > 0u && (tbytes & 127u) == 0u && tbytes <= (size_t)slot_cap) {
                     /* Stage quantized activations into disjoint vtcm->moe.x_moe ONLY when K%2048==0
                      * and NOT using compact L1D slab (<= 13.5 KiB slab stays hot in private L1D!). */
-                    if (!job.act_l1d_slab && (col_count & 2047u) == 0u &&
+                    if (!job.act_l1d_slab && !job.act_l1d_k2k_slabs && (col_count & 2047u) == 0u &&
                         vtcm->moe.x_moe && ((uintptr_t)vtcm->moe.x_moe & 127u) == 0u &&
                         xq && xd && xsum) {
                         size_t qb = ((size_t)bk * col_count + 127u) & ~(size_t)127u;
@@ -16840,8 +17110,8 @@ static __attribute__((noinline)) int q4_moe_eval_shared_ws_fused_fitq2_w8a8(
     if ((g_ins == NULL) != (u_ins == NULL)) return 0;
     if (g_ins && memcmp(g_ins, u_ins, 2048u / 8u) != 0) return 0;
     if (w_sg && w_sg->data && w_sg->fwht_block_size != 0u) return 0;
-    if ((((uintptr_t)x_in | (uintptr_t)y_shared_out) & 127u) != 0u) return 0;
     if (!ctx->worker_dq || !ctx->buf_qkvz || ctx->buf_qkvz_pool_elems * sizeof(float) < Q4_SH_FQ2_SCR_BYTES) return 0;
+    if ((((uintptr_t)x_in | (uintptr_t)y_shared_out | (uintptr_t)ctx->buf_qkvz) & 127u) != 0u) return 0;
     {
         const uintptr_t q0 = (uintptr_t)ctx->buf_qkvz, q1 = q0 + Q4_SH_FQ2_SCR_BYTES;
         const uintptr_t x0 = (uintptr_t)x_in, x1 = x0 + (size_t)s_tok * 2048u * sizeof(float);
