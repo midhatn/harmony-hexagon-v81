@@ -4953,7 +4953,7 @@ typedef struct __attribute__((aligned(128))) {
     uint32_t        wout_fwht_seed;
     uint16_t        wout_fwht_blk;
     uint16_t        fitq_rot_in;
-    uint16_t        fitq_c256;
+    int32_t         fitq_c256;     /* FTQ1 hdr.c256 or FTQ2 W8A8 ws_act key */
     uint8_t         fitq_has_in_signs;
     uint8_t         fuse_u8;
     uint8_t         fuse_fitq;
@@ -5595,9 +5595,14 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
      * SSM_OUT TILE32 OR FITQ-t4 W8A8 act_u8 (eliminates 1.92 GB o_gated DDR R/W across 30 layers!). */
     int fuse_u8      = 0;
     int fuse_fitq    = 0;
+    int fuse_fitq2   = 0;
     int clean_act_u8 = 0;
     q4_fitq_mat_hdr_t fhdr;
     memset(&fhdr, 0, sizeof(fhdr));
+    q4_fitq2_mat_hdr_t f2hdr;
+    memset(&f2hdr, 0, sizeof(f2hdr));
+    float   f2_dc  = 0.0f;
+    int32_t f2_key = 0;
     const uint32_t n_m64   = (batch_k + 63u) >> 6;
     const size_t   act_b   = (size_t)n_m64 * 64u * 4096u;
     const size_t   sx_off  = (act_b + 127u) & ~(size_t)127u;
@@ -5677,6 +5682,45 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
                     if (q4_fitq_hmx_plan_vtcm_ex(&fvlay, 0u, 8096u * 1024u, 4096u, 2u,
                                                  262144u, 65536u, 8192u, 0u, 0)) {
                         fuse_fitq = 1;
+                    }
+                    (void)raw_sub_b;
+#endif
+                }
+            } else if (w_out->layout_mode == Q4_LAYOUT_HVX_FITQ2_32 &&
+                       batch_k > Q4_MAX_BATCH_K && n_m64 >= 2u &&
+                       ctx->buf_fwht_rot != NULL && ctx->buf_fwht_cap_elems >= 81920u) {
+                /* v4.1: FTQ2 (FQ4/FQ5/FQ6) ssm_out -> same 0-DDR o_gated W8A8 prepack, using the exact
+                 * FTQ2 WS-slab act contract (rot_in/in_signs/dc_shift/c256 key) + identical VTCM plan. */
+                uint32_t f2_nw = 0u;
+                if (q4_fitq2_hmx_ws_act_meta(w_out, &f2hdr, &f2_nw, &f2_dc, &f2_key) &&
+                    f2hdr.rot_out <= 512u &&
+                    (f2hdr.rot_out <= 1u || (Q4_HIDDEN_SIZE % f2hdr.rot_out) == 0u)) {
+                    q4_fitq_hmx_vtcm_layout_t fvlay;
+                    const uint32_t raw_sub_b = (4096u >> 4) * f2_nw * 128u; /* FQ4 1.0 / FQ5 1.25 / FQ6 1.5 MiB */
+#ifdef __hexagon__
+                    q4_vtcm_arena_t *vtcm_c = q4_session_vtcm(ctx->sess);
+                    q4_dma_ctx_t    *dma_c  = q4_session_dma(ctx->sess);
+                    if (ctx->hmx_i8_verified == 1 && vtcm_c && vtcm_c->overlay_base &&
+                        vtcm_c->overlay_bytes > 0u) {
+                        const int w_ddr = (((uintptr_t)w_out->data < (uintptr_t)vtcm_c->base) ||
+                                           ((uintptr_t)w_out->data >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
+                        const int q_ddr = (((uintptr_t)ctx->buf_qkvz < (uintptr_t)vtcm_c->base) ||
+                                           ((uintptr_t)ctx->buf_qkvz >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
+                        const int want_u = (!ctx->dma_busy_moe && dma_c && dma_c->udma_enabled) ? 1 : 0;
+                        if (w_ddr && q_ddr &&
+                            q4_fitq_hmx_plan_vtcm_ex(&fvlay, (uintptr_t)vtcm_c->overlay_base,
+                                                     vtcm_c->overlay_bytes, 4096u, 2u,
+                                                     262144u, 65536u, 8192u, raw_sub_b, want_u)) {
+                            fuse_fitq    = 1;
+                            fuse_fitq2   = 1;
+                            clean_act_u8 = want_u;
+                        }
+                    }
+#else
+                    if (q4_fitq_hmx_plan_vtcm_ex(&fvlay, 0u, 8096u * 1024u, 4096u, 2u,
+                                                 262144u, 65536u, 8192u, 0u, 0)) {
+                        fuse_fitq  = 1;
+                        fuse_fitq2 = 1;
                     }
                     (void)raw_sub_b;
 #endif
@@ -5804,10 +5848,17 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
         sj->sx_ddr            = (float *)(dp + 196608u);  /* +192 KiB in buf_fwht_rot (FIXED!) */
         sj->dc_ddr            = (float *)(dp + 204800u);  /* +200 KiB in buf_fwht_rot (FIXED!) */
         sj->o_chunk_l2        = (float *)(qb + ochk_off); /* +8.125 MiB in buf_qkvz (0 overlap!) */
-        sj->fitq_in_signs     = (fhdr.flags & Q4_FITQ_FLAG_IN_SIGNS) ? (w_out->data + fhdr.insign_off) : NULL;
-        sj->fitq_dc_coeff     = 29.0f - (float)fhdr.c256 * (1.0f / 256.0f);
-        sj->fitq_rot_in       = fhdr.rot_in;
-        sj->fitq_c256         = fhdr.c256;
+        if (fuse_fitq2) {
+            sj->fitq_in_signs = (f2hdr.flags & Q4_FITQ2_FLAG_IN_SIGNS) ? (w_out->data + f2hdr.insign_off) : NULL;
+            sj->fitq_dc_coeff = f2_dc;
+            sj->fitq_rot_in   = f2hdr.rot_in;
+            sj->fitq_c256     = f2_key;
+        } else {
+            sj->fitq_in_signs = (fhdr.flags & Q4_FITQ_FLAG_IN_SIGNS) ? (w_out->data + fhdr.insign_off) : NULL;
+            sj->fitq_dc_coeff = 29.0f - (float)fhdr.c256 * (1.0f / 256.0f);
+            sj->fitq_rot_in   = fhdr.rot_in;
+            sj->fitq_c256     = (int32_t)fhdr.c256;
+        }
         sj->fitq_has_in_signs = sj->fitq_in_signs ? 1u : 0u;
         sj->fuse_fitq         = 1u;
         sj->clean_act_u8      = (uint8_t)clean_act_u8;

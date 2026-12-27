@@ -9210,8 +9210,9 @@ int q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_
                                   ctx->tp_gdn_u8.layer_id == l &&
                                   ctx->tp_gdn_u8.s_tok == s_tok &&
                                   ctx->tp_gdn_u8.o_gated_base == o_gated &&
-                                  w_o->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
-                                  w_o->qtype == Q4_QT_HVX_FITQ_T4 &&
+                                  ((w_o->layout_mode == Q4_LAYOUT_HVX_FITQ32 &&
+                                    w_o->qtype == Q4_QT_HVX_FITQ_T4) ||
+                                   w_o->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) &&
                                   w_o->k_cols == ctx->tp_gdn_u8.k_cols) ? 1 : 0;
         const int u8_cleaned = (int)ctx->tp_gdn_u8.act_cleaned;
         q4_fitq_ws_act_t gdn_fitq_act;

@@ -1047,7 +1047,7 @@ typedef struct q4_engine_ctx_s {
         uint32_t       fwht_seed;
         uint16_t       fwht_blk;
         uint16_t       fitq_rot_in;
-        uint16_t       fitq_c256;
+        int32_t        fitq_c256;        /* FTQ1 hdr.c256 or FTQ2 W8A8 act key (0x4000000x needs 32 bits) */
         uint8_t        fitq_has_in_signs;
         uint8_t        is_fitq;          /* 1 if FITQ-t4 W8A8 prepacked in buf_qkvz + buf_fwht_rot */
         uint8_t        valid;
@@ -1648,12 +1648,17 @@ typedef struct {
     float          max_norm_a;
     uint32_t       s_tok;
     uint32_t       k_cols;
+    int32_t        c256;          /* FTQ1 hdr.c256 or FTQ2 q4_fitq2_hmx_code_meta() key (0x4000000x!) */
     uint16_t       rot_in;
-    uint16_t       c256;
     uint8_t        has_in_signs;
     uint8_t        valid;
-    uint8_t        pad[2];
 } q4_fitq_ws_act_t;
+
+/* v4.1 (GDN G-FUSE FTQ2): exact FTQ2 W8A8 WS-slab activation contract for an FTQ2 dense matrix
+ * (validated header, tile words, W8A8 dc coefficient, ws_act c256 key). Returns 1 if supported. */
+int q4_fitq2_hmx_ws_act_meta(const q4_tensor_view_t *W, q4_fitq2_mat_hdr_t *hdr_out,
+                             uint32_t *nw_tile_out, float *dc_coeff_w8a8_out,
+                             int32_t *c256_key_out);
 
 void q4_linear_ws_f32_cached(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                              const float *X, uint32_t s_tok,

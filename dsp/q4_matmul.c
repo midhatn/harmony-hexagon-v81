@@ -13961,6 +13961,31 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab(
                                                   flags, Y, NULL, y_stride, ws_act, allow_cache);
 }
 
+/* v4.1 (GDN G-FUSE FTQ2): Exposes the exact FTQ2 W8A8 WS-slab activation contract used by
+ * q4_fitq_hmx_ws_pipe_worker Stage 0 (rot_in + in_signs from the validated header, per-code
+ * dc_shift as W8A8 dc_coeff, and the ws_act c256 key) so deltanet_hmx.c can prepack o_gated
+ * straight into act_crot_ddr 0-ULP identically and the slab takes its reuse_act path. */
+int q4_fitq2_hmx_ws_act_meta(const q4_tensor_view_t *W, q4_fitq2_mat_hdr_t *hdr_out,
+                             uint32_t *nw_tile_out, float *dc_coeff_w8a8_out,
+                             int32_t *c256_key_out) {
+    if (!W || !hdr_out || q4_fitq_hmx_supported_w(W) != 2) return 0;
+    q4_fitq2_mat_hdr_t hdr2 __attribute__((aligned(128)));
+    if (q4_fitq2_read_validate_hdr(W->data, q4_fitq_max_bytes(W), W->qtype,
+                                   W->n_rows, W->k_cols, &hdr2) != Q4_OK) return 0;
+    if ((hdr2.flags & Q4_FITQ2_FLAG_TILE_INMAJOR) != 0u) return 0;
+    uint32_t nw_tile  = 0u;
+    int32_t  q_center = 0;
+    float    dc_shift = 0.0f;
+    int32_t  c256_key = 0;
+    if (!q4_fitq2_hmx_code_meta(hdr2.code_id, &nw_tile, &q_center, &dc_shift, &c256_key)) return 0;
+    if (((uintptr_t)(W->data + hdr2.tiles_off) & 127u) != 0u) return 0;
+    memcpy(hdr_out, &hdr2, sizeof(hdr2));
+    if (nw_tile_out)       *nw_tile_out       = nw_tile;
+    if (dc_coeff_w8a8_out) *dc_coeff_w8a8_out = dc_shift;
+    if (c256_key_out)      *c256_key_out      = c256_key;
+    return 1;
+}
+
 /* ============================================================================
  * Drop 2C (G1): True Weight-Stationary W8A8 64xK (54.8 TOPS) TILE32 Slab
  *   - 1x L1D-fused FWHT-64 + U8 (G=64 exact, u8>=1) pre-pack into idle
