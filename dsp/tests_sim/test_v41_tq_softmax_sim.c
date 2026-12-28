@@ -76,6 +76,38 @@ int main(void) {
     if (scal_tile > 0ULL && hvx_tile > 0ULL) printf(" | tile_speedup=%.3fx", (double)scal_tile / (double)hvx_tile);
     printf("\n");
     if (worst_cos < 0.9999999 || worst_abs > 1e-5) fail++; else pass++;
+    /* Adversarial NaN / +Inf / -Inf / negative-y clamp regression (#294) */
+    {
+        for (uint32_t i = 0u; i < Q4_TQ_ATTN_TILE; ++i) g_scores[i] = (float)i * 0.25f - 4.0f;
+        g_scores[0] = NAN;
+        g_scores[1] = INFINITY;
+        g_scores[2] = -INFINITY;
+        g_scores[3] = 100.0f;
+        float mr_adv = 10.0f, lr_adv = 1.0f, a_adv = 0.0f;
+        memset(g_hvx_p, 0, sizeof(g_hvx_p));
+        tq_online_softmax_tile(g_scores, Q4_TQ_ATTN_TILE, &mr_adv, &lr_adv, &a_adv, g_hvx_p);
+        int adv_ok = isfinite(lr_adv) && lr_adv >= 0.0f;
+        for (uint32_t i = 0u; i < Q4_TQ_ATTN_TILE; ++i) {
+            if (!isfinite(g_hvx_p[i]) || g_hvx_p[i] < 0.0f || g_hvx_p[i] > 1.0001f) adv_ok = 0;
+        }
+        /* NaN lane (idx 0) must clamp to y=88 -> exp(-88) ~ 0, not wrap exponent bits */
+        if (g_hvx_p[0] > 1e-30f) adv_ok = 0;
+        if (!adv_ok) fail++; else pass++;
+    }
+    /* Negative y = m_new - score < 0 (when scores[0] is NaN and m_run=-FLT_MAX) */
+    {
+        for (uint32_t i = 0u; i < Q4_TQ_ATTN_TILE; ++i) g_scores[i] = 1.0f;
+        g_scores[0] = NAN;
+        float mr_adv = -FLT_MAX, lr_adv = 0.0f, a_adv = 0.0f;
+        memset(g_hvx_p, 0, sizeof(g_hvx_p));
+        tq_online_softmax_tile(g_scores, Q4_TQ_ATTN_TILE, &mr_adv, &lr_adv, &a_adv, g_hvx_p);
+        int adv_ok = isfinite(lr_adv) && lr_adv >= 0.0f;
+        for (uint32_t i = 0u; i < Q4_TQ_ATTN_TILE; ++i) {
+            if (!isfinite(g_hvx_p[i]) || g_hvx_p[i] < 0.0f || g_hvx_p[i] > 1.0001f) adv_ok = 0;
+        }
+        if (g_hvx_p[0] > 1e-30f) adv_ok = 0;
+        if (!adv_ok) fail++; else pass++;
+    }
     printf("TQ SOFTMAX SIM SUMMARY: pass=%d fail=%d\n", pass, fail);
     return fail == 0 ? 0 : 1;
 }
