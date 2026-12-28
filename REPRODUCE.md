@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+> **Current Production Release (`v4.1.0`):** Harmony Engine **`v4.1.0`** (`ce2d073`, `6` ARM64 JNI `.so` pillars incl. `libharmony_av_video_engine.so` + `6` Hexagon `v79`/`v81`/`v85` DSP skeletons + universal `2.02 bpw s_row-180` Core on [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4)) is published at [`midhatn/harmony-hexagon-v81/releases/tag/v4.1.0`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.1.0) with live SM8850 verification receipts in [`docs/SM8850_LIVE_SILICON_RECEIPTS.md`](docs/SM8850_LIVE_SILICON_RECEIPTS.md). The detailed walkthrough below preserves the audited `v3.0.1` (`9c08938`) reproducibility baseline and `v3.0.0 -> v3.0.1` P0-4 speed-parity protocol.
+
 # Reproducing Harmony Engine `v3.0.1` End-to-End
 
 This guide provides **complete, zero-ambiguity, copy-paste commands** for any external developer or auditor to rebuild and verify every single artifact in **Harmony Engine `v3.0.1`** (`9c08938`, resolving all `57` audited issues `#83`–`#139`) from scratch:
