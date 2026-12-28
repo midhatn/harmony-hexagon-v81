@@ -706,11 +706,13 @@ def cmd_train(args: argparse.Namespace) -> int:
     bb_params: List[torch.Tensor] = []
     sel_params: List[torch.Tensor] = []
     for name, p in model.named_parameters():
+        # Keep uniform FP32 master parameter dtype across both unfrozen backbone and
+        # frozen CandidateSelector so forward passes never hit Float vs Half/BF16 mismatches.
+        p.data = p.data.float()
         is_sel = name.startswith("candidate_selector.")
         if is_sel and args.freeze_selector:
             p.requires_grad_(False)
             continue
-        p.data = p.data.float()
         p.requires_grad_(True)
         if is_sel:
             sel_params.append(p)
