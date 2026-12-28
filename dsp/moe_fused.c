@@ -3809,7 +3809,7 @@ static void moe_fitq_layer_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                         p->dn_sum_strip[step_real] = 0;
                     }
                 }
-                if (is_last_strip && wid == ((nw > 1u) ? (nw - 1u) : 0u)) {
+                if (is_last_strip && wid == 0u) {
                     moe_miss_stream_try_prefetch_nxt(p, hi, nxt);
                 }
             }
