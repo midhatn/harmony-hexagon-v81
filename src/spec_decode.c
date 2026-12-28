@@ -21,6 +21,7 @@
 #include "q4_v8_orchestrator.h"
 #include "think_loop_breaker.h"
 #include "sam_spec.h"
+#include "q4_suffix_tree.h"
 #include "thermal_guard.h"
 
 #include <float.h>
@@ -3100,6 +3101,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         q4_sam_session_begin_turn(sam_sess);
         (void)q4_sam_session_extend(sam_sess, hist, (size_t)n_prompt);
     }
+    /* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie.
+     * Read Q4_SUFFIX_TREE env ONCE per turn (never inside hot decode loops). */
+    const bool suf_tree_on = q4_suffix_tree_env_enabled();
+    q4_suffix_tree_t *suf_tree = (suf_tree_on && (may_sam_spec || may_ngram || may_model_spec))
+                               ? q4_engine_suffix_tree(eng) : NULL;
+    if (suf_tree) {
+        q4_suffix_tree_begin_turn(suf_tree);
+        q4_suffix_tree_extend_prompt(suf_tree, hist, (size_t)n_prompt);
+    }
     /* v4.1: Prepare live q4_spec_turbo Grammar/Tool-Call + multi-source PLD+ cascade for this turn.
      * Note: http_server.c already ingests prompt_ids into v8_orch; ingest here only if uningested
      * (direct q4_generate() callers) and always reset transient per-turn Grammar state cleanly! */
@@ -3844,6 +3854,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (sam) q4_sam_push(sam, hist, hist_len); \
         if (sam_spec) (void)q4_sam_spec_extend_one(sam_spec, _tid); \
         if (sam_sess) (void)q4_sam_session_extend_one(sam_sess, _tid); \
+        if (suf_tree) q4_suffix_tree_extend_response_one(suf_tree, _tid); \
         if (v8_orch) (void)q4_v8_orchestrator_spec_turbo_commit(v8_orch, &_tid, 1u); \
         else if (spec_turbo_ext) (void)q4_spec_turbo_commit_tokens(spec_turbo_ext, &_tid, 1u); \
         if (fsm) (void)q4_grammar_fsm_advance_token(fsm, _tid); \
@@ -4198,10 +4209,28 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (fb_cap >= trem) fb_cap = (trem > 1u) ? (trem - 1u) : 0u;
             }
             if (fb_cap > 0u) {
-                uint32_t min_fb_ml = (ngram_cooldown > 0u) ? 6u : Q4_ADAPT_K0_SAM_MIN_MATCH;
+                const bool k0_in_cd = (ngram_cooldown > 0u);
+                uint32_t min_fb_ml = k0_in_cd ? 6u : Q4_ADAPT_K0_SAM_MIN_MATCH;
                 if (ngram_cooldown > 0u) ngram_cooldown--;
                 uint32_t ng_got = 0u;
-                if (sam_sess) {
+                if (suf_tree) {
+                    q4_suffix_draft_t k0_suf;
+                    const double k0_hit_pct = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
+                    if (q4_suffix_tree_speculate(suf_tree, hist, hist_len, fb_cap,
+                                                 Q4_SUFFIX_TREE_DEFAULT_FACTOR,
+                                                 Q4_SUFFIX_TREE_DEFAULT_OFFSET,
+                                                 Q4_SUFFIX_TREE_DEFAULT_MIN_P,
+                                                 false, &k0_suf) &&
+                        !(k0_in_cd && k0_suf.match_len < 6u) &&
+                        q4_suffix_tree_should_admit(&k0_suf, true,
+                                                    adapt_al.al_ewma, adapt_al.has_ewma,
+                                                    adapt_8gb.ufs_spill_active, k0_hit_pct)) {
+                        for (uint32_t d = 0u; d < k0_suf.n_draft && ng_got < fb_cap; d++) {
+                            drafts[ng_got++] = k0_suf.tokens[d];
+                        }
+                    }
+                }
+                if (ng_got == 0u && sam_sess) {
                     ng_got = q4_sam_session_draft(sam_sess, min_fb_ml, drafts, fb_cap, NULL, NULL);
                 }
                 if (ng_got == 0u && sam) {
@@ -4355,10 +4384,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 sam_df2_skips++;
             }
         } else if (eff_sam_skip_df2 && !adapt_al.k0_reprobe_pending &&
-                   (v8_orch || spec_turbo_ext || sam || sam_sess) &&
+                   (v8_orch || spec_turbo_ext || suf_tree || sam || sam_sess) &&
                    (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 || cur_mode == Q4_SPEC_DMTP)) {
-            /* v4.1: Stage-1/2 zero-FLOP q4_spec_turbo cascade (Grammar/Tool-Call -> Multi-Source PLD+)
-             * ahead of SAM & DFlash2 (100% lossless target verification; falls through cleanly on miss!) */
+            /* v4.2: Zero-FLOP speculative cascade ahead of DFlash2:
+             *   Grammar (q4_spec_turbo) -> SuffixTree (Local+Global K<=8 tree) -> PLD+ -> SAM -> DFlash2
+             * 100% lossless target verification; falls through cleanly on miss or low-score guard! */
+            const bool in_cooldown = (ngram_cooldown > 0u);
             uint32_t min_pld_ml = 4u;
             if (ngram_cooldown > 0u) {
                 ngram_cooldown--;
@@ -4374,8 +4405,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
                 if (ng_cap >= trem) ng_cap = (trem > 1u) ? (trem - 1u) : 0u;
             }
+            q4_spec_turbo_draft_t st_draft;
+            memset(&st_draft, 0, sizeof(st_draft));
+            bool     st_pld_ready = false;
+            uint64_t t_st0        = 0ULL;
             if ((v8_orch || spec_turbo_ext) && ng_cap > 0u) {
-                uint64_t t_st0 = q4_now_ns();
+                t_st0 = q4_now_ns();
                 const size_t qlen = (hist_len > Q4_SPEC_TURBO_MAX_NGRAM)
                                   ? (size_t)Q4_SPEC_TURBO_MAX_NGRAM : hist_len;
                 const int32_t *qtail = hist + (hist_len - qlen);
@@ -4386,8 +4421,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     if (hp > 100.0) hp = 100.0;
                     ufs_p = (float)((100.0 - hp) * 0.01);
                 }
-                q4_spec_turbo_draft_t st_draft;
-                memset(&st_draft, 0, sizeof(st_draft));
                 int st_rc = v8_orch
                           ? q4_v8_orchestrator_spec_turbo_draft(v8_orch, cur_tok, qtail, qlen,
                                                                 ng_cap, ufs_p, &st_draft)
@@ -4396,18 +4429,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (st_rc == Q4_SPEC_TURBO_OK && st_draft.n_draft > 0u) {
                     const bool is_gram = (st_draft.stage == Q4_SPEC_TURBO_CASCADE_GRAMMAR ||
                                           st_draft.stage == Q4_SPEC_TURBO_CASCADE_HYBRID);
-                    bool admit = is_gram;
-                    if (!admit && st_draft.stage == Q4_SPEC_TURBO_CASCADE_PLD &&
-                        (st_draft.pld_match_len >= min_pld_ml ||
-                         (st_draft.codepld_n6_hit && ngram_cooldown == 0u && st_draft.codepld_order >= 3u))) {
-                        admit = true;
-                        if (cur_mode == Q4_SPEC_DFLASH2 && sam_ev_gate.n_df2 >= 2u &&
-                            !q4_sam_ev_gate_should_preempt(&sam_ev_gate, st_draft.pld_match_len,
-                                                           st_draft.n_draft, NULL, NULL)) {
-                            admit = false;
-                        }
-                    }
-                    if (admit) {
+                    if (is_gram) {
                         bool toks_valid = true;
                         for (uint32_t di = 0u; di < st_draft.n_draft; di++) {
                             if (st_draft.tokens[di] < 0 || (uint32_t)st_draft.tokens[di] >= vocab) {
@@ -4461,7 +4483,6 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             }
                         }
                         if (actual_dn == 0u) {
-                            /* Extract primary linear spine (works cleanly for both T==0 & T>0 exact verify!) */
                             int8_t want_par = -1;
                             for (uint32_t di = 0u; di < st_draft.n_draft && actual_dn < ng_cap; di++) {
                                 if (st_draft.parent[di] != want_par) continue;
@@ -4474,17 +4495,192 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         }
                         if (actual_dn > 0u) {
                             used_ngram       = true;
-                            if (st_draft.codepld_n6_hit) {
-                                used_codepld_n6    = true;
-                                used_codepld_order = st_draft.codepld_order;
-                            }
                             pf_df2_valid     = false;
                             pf_df2_has_top2  = false;
                             pf_df2_has_astra = false;
                             step_draft_ms    = (double)(q4_now_ns() - t_st0) * 1e-6;
                             if (cur_mode == Q4_SPEC_DFLASH2) sam_df2_skips++;
                         }
+                    } else if (st_draft.stage == Q4_SPEC_TURBO_CASCADE_PLD &&
+                               (st_draft.pld_match_len >= min_pld_ml ||
+                                (st_draft.codepld_n6_hit && !in_cooldown && st_draft.codepld_order >= 3u))) {
+                        st_pld_ready = true;
+                        if (cur_mode == Q4_SPEC_DFLASH2 && sam_ev_gate.n_df2 >= 2u &&
+                            !q4_sam_ev_gate_should_preempt(&sam_ev_gate, st_draft.pld_match_len,
+                                                           st_draft.n_draft, NULL, NULL)) {
+                            st_pld_ready = false;
+                        }
                     }
+                }
+            }
+            /* Stage-2: Clean-room dual Local+Global SuffixDecoding compressed trie + K<=8 tree */
+            if (!used_ngram && suf_tree && ng_cap > 0u) {
+                uint64_t t_suf0 = q4_now_ns();
+                const bool suf_use_tree = (greedy && tree_cap_ok && !fsm && ng_cap >= 2u);
+                uint32_t suf_max_d = ng_cap;
+                if (suf_use_tree && suf_max_d >= Q4_TREE_MAX_NODES) {
+                    suf_max_d = Q4_TREE_MAX_NODES - 1u;
+                }
+                const double suf_hit_pct = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
+                q4_suffix_draft_t suf_d;
+                if (q4_suffix_tree_speculate(suf_tree, hist, hist_len, suf_max_d,
+                                             Q4_SUFFIX_TREE_DEFAULT_FACTOR,
+                                             Q4_SUFFIX_TREE_DEFAULT_OFFSET,
+                                             Q4_SUFFIX_TREE_DEFAULT_MIN_P,
+                                             suf_use_tree, &suf_d) &&
+                    !(in_cooldown && suf_d.match_len < 6u) &&
+                    q4_suffix_tree_should_admit(&suf_d, false,
+                                                adapt_al.al_ewma, adapt_al.has_ewma,
+                                                adapt_8gb.ufs_spill_active, suf_hit_pct)) {
+                    bool toks_valid = true;
+                    for (uint32_t di = 0u; di < suf_d.n_draft; di++) {
+                        if (suf_d.tokens[di] < 0 || (uint32_t)suf_d.tokens[di] >= vocab) {
+                            toks_valid = false;
+                            break;
+                        }
+                    }
+                    if (toks_valid && suf_d.is_tree && suf_use_tree &&
+                        suf_d.n_draft <= ng_cap && (1u + suf_d.n_draft) <= Q4_TREE_MAX_NODES) {
+                        q4_spec_tree_t st_tree;
+                        memset(&st_tree, 0, sizeof(st_tree));
+                        uint32_t tk = 0u;
+                        if (q4_suffix_tree_to_astra_nodes(cur_tok, &suf_d,
+                                                          st_tree.tokens, st_tree.parent_idx,
+                                                          st_tree.depth, Q4_TREE_MAX_NODES, &tk) == 0 &&
+                            tk >= 2u) {
+                            st_tree.k_nodes     = tk;
+                            st_tree.tree_kind   = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                            st_tree.slot_idx[0] = 0xFFu;
+                            uint32_t n_forks = 0u;
+                            for (uint32_t ti = 1u; ti < tk; ti++) {
+                                st_tree.slot_idx[ti] = (uint8_t)(st_tree.depth[ti] > 0u ? (st_tree.depth[ti] - 1u) : 0u);
+                                for (uint32_t tj = 1u; tj < ti; tj++) {
+                                    if (st_tree.parent_idx[tj] == st_tree.parent_idx[ti]) {
+                                        st_tree.is_fork_child[ti] = 1u;
+                                        n_forks++;
+                                        break;
+                                    }
+                                }
+                            }
+                            st_tree.n_forks = n_forks;
+                            if (q4_tree_validate_general(&st_tree) &&
+                                q4_tree_clamp_stop_and_depth(&st_tree, ng_cap,
+                                                             gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                                             (void *)tok, &st_tree) == 0 &&
+                                st_tree.k_nodes >= 2u) {
+                                st_tree.tree_kind = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                                const bool st_tree_ok = astra_cap_ok
+                                                      ? q4_tree_validate_general(&st_tree)
+                                                      : q4_tree_validate(&st_tree);
+                                if (st_tree_ok) {
+                                    step_tree        = st_tree;
+                                    used_tree_verify = true;
+                                    had_fork_opp     = (st_tree.n_forks > 0u);
+                                    actual_dn        = st_tree.k_nodes - 1u;
+                                    for (uint32_t d = 0u; d < actual_dn; d++) {
+                                        drafts[d] = st_tree.tokens[1u + d];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (actual_dn == 0u) {
+                        int8_t want_par = -1;
+                        for (uint32_t di = 0u; di < suf_d.n_draft && actual_dn < ng_cap; di++) {
+                            if (suf_d.parent[di] != want_par) continue;
+                            int32_t dt = suf_d.tokens[di];
+                            if (dt < 0 || (uint32_t)dt >= vocab) break;
+                            drafts[actual_dn++] = dt;
+                            want_par = (int8_t)di;
+                            if (!gp.ignore_eos && q4_tok_is_stop(tok, dt)) break; /* B6 */
+                        }
+                    }
+                    if (actual_dn > 0u) {
+                        used_ngram       = true;
+                        pf_df2_valid     = false;
+                        pf_df2_has_top2  = false;
+                        pf_df2_has_astra = false;
+                        step_draft_ms    = (double)(q4_now_ns() - t_suf0) * 1e-6;
+                        if (cur_mode == Q4_SPEC_DFLASH2) sam_df2_skips++;
+                    }
+                }
+            }
+            /* Stage-3: q4_spec_turbo Multi-Source PLD+ fallback when Grammar & SuffixTree did not fire */
+            if (!used_ngram && st_pld_ready) {
+                bool toks_valid = true;
+                for (uint32_t di = 0u; di < st_draft.n_draft; di++) {
+                    if (st_draft.tokens[di] < 0 || (uint32_t)st_draft.tokens[di] >= vocab) {
+                        toks_valid = false;
+                        break;
+                    }
+                }
+                if (toks_valid && st_draft.is_tree && greedy && tree_cap_ok && !fsm &&
+                    st_draft.n_draft <= ng_cap && (1u + st_draft.n_draft) <= Q4_TREE_MAX_NODES) {
+                    q4_spec_tree_t st_tree;
+                    memset(&st_tree, 0, sizeof(st_tree));
+                    uint32_t tk = 0u;
+                    if (q4_spec_turbo_to_astra_nodes(cur_tok, &st_draft,
+                                                     st_tree.tokens, st_tree.parent_idx,
+                                                     st_tree.depth, Q4_TREE_MAX_NODES, &tk) == Q4_SPEC_TURBO_OK &&
+                        tk >= 2u) {
+                        st_tree.k_nodes     = tk;
+                        st_tree.tree_kind   = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                        st_tree.slot_idx[0] = 0xFFu;
+                        uint32_t n_forks = 0u;
+                        for (uint32_t ti = 1u; ti < tk; ti++) {
+                            st_tree.slot_idx[ti] = (uint8_t)(st_tree.depth[ti] > 0u ? (st_tree.depth[ti] - 1u) : 0u);
+                            for (uint32_t tj = 1u; tj < ti; tj++) {
+                                if (st_tree.parent_idx[tj] == st_tree.parent_idx[ti]) {
+                                    st_tree.is_fork_child[ti] = 1u;
+                                    n_forks++;
+                                    break;
+                                }
+                            }
+                        }
+                        st_tree.n_forks = n_forks;
+                        if (q4_tree_validate_general(&st_tree) &&
+                            q4_tree_clamp_stop_and_depth(&st_tree, ng_cap,
+                                                         gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                                         (void *)tok, &st_tree) == 0 &&
+                            st_tree.k_nodes >= 2u) {
+                            st_tree.tree_kind = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                            const bool st_tree_ok = astra_cap_ok
+                                                  ? q4_tree_validate_general(&st_tree)
+                                                  : q4_tree_validate(&st_tree);
+                            if (st_tree_ok) {
+                                step_tree        = st_tree;
+                                used_tree_verify = true;
+                                had_fork_opp     = (st_tree.n_forks > 0u);
+                                actual_dn        = st_tree.k_nodes - 1u;
+                                for (uint32_t d = 0u; d < actual_dn; d++) {
+                                    drafts[d] = st_tree.tokens[1u + d];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (actual_dn == 0u) {
+                    int8_t want_par = -1;
+                    for (uint32_t di = 0u; di < st_draft.n_draft && actual_dn < ng_cap; di++) {
+                        if (st_draft.parent[di] != want_par) continue;
+                        int32_t dt = st_draft.tokens[di];
+                        if (dt < 0 || (uint32_t)dt >= vocab) break;
+                        drafts[actual_dn++] = dt;
+                        want_par = (int8_t)di;
+                        if (!gp.ignore_eos && q4_tok_is_stop(tok, dt)) break; /* B6 */
+                    }
+                }
+                if (actual_dn > 0u) {
+                    used_ngram       = true;
+                    if (st_draft.codepld_n6_hit) {
+                        used_codepld_n6    = true;
+                        used_codepld_order = st_draft.codepld_order;
+                    }
+                    pf_df2_valid     = false;
+                    pf_df2_has_top2  = false;
+                    pf_df2_has_astra = false;
+                    step_draft_ms    = (double)(q4_now_ns() - t_st0) * 1e-6;
+                    if (cur_mode == Q4_SPEC_DFLASH2) sam_df2_skips++;
                 }
             }
             /* #432 (radbrad86 7afbfa4c) + #1307 + #1689 D5: lossless cross-turn session SAM +
@@ -5566,7 +5762,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                       : q4_ngram_draft(hist, hist_len, ng_cap, min_ng, 8u, peek_ng);
                                 if (ng_got > 0u) nd = 0u;
                             } else if (nd > 0u && !next_k0_reprobe && eff_sam_skip_df2 && greedy &&
-                                       (v8_orch || spec_turbo_ext || sam || sam_sess)) {
+                                       (v8_orch || spec_turbo_ext || suf_tree || sam || sam_sess)) {
                                 uint32_t ng_cap = (nd < sam_cap) ? nd : sam_cap;
                                 if (ng_cap >= next_rem) ng_cap = next_rem - 1u;
                                 if (gp.thinking_budget > 0 && in_think) {
@@ -5601,6 +5797,26 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                 will_skip = true;
                                             }
                                         }
+                                    }
+                                }
+                                if (!will_skip && ng_cap > 0u && suf_tree) {
+                                    q4_suffix_draft_t peek_suf;
+                                    const bool peek_tree = (tree_cap_ok && !fsm && ng_cap >= 2u);
+                                    uint32_t peek_max = ng_cap;
+                                    if (peek_tree && peek_max >= Q4_TREE_MAX_NODES) {
+                                        peek_max = Q4_TREE_MAX_NODES - 1u;
+                                    }
+                                    const double peek_hit = (next_adapt_hit_pct >= 0.0) ? next_adapt_hit_pct : cur_hit_pct;
+                                    if (q4_suffix_tree_speculate(suf_tree, hist, hist_len, peek_max,
+                                                                 Q4_SUFFIX_TREE_DEFAULT_FACTOR,
+                                                                 Q4_SUFFIX_TREE_DEFAULT_OFFSET,
+                                                                 Q4_SUFFIX_TREE_DEFAULT_MIN_P,
+                                                                 peek_tree, &peek_suf) &&
+                                        !(ngram_cooldown > 0u && peek_suf.match_len < 6u) &&
+                                        q4_suffix_tree_should_admit(&peek_suf, false,
+                                                                    adapt_al.al_ewma, adapt_al.has_ewma,
+                                                                    adapt_8gb.ufs_spill_active, peek_hit)) {
+                                        will_skip = true;
                                     }
                                 }
                                 if (!will_skip && ng_cap > 0u && sam_sess) {

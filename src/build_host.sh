@@ -192,6 +192,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/think_loop_breaker.c"
     "${SCRIPT_DIR}/q4_effort_router.c"
     "${SCRIPT_DIR}/sam_spec.c"
+    "${SCRIPT_DIR}/q4_suffix_tree.c"
     "${SCRIPT_DIR}/q4_spec_turbo.c"
     "${SCRIPT_DIR}/q4_v8_orchestrator.c"
     "${SCRIPT_DIR}/q4_v8_endpoints.c"
@@ -317,6 +318,16 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v42_srv_perf_guard" "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" "${BUILD_DIR}/test_v42_srv_perf_guard"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v42_suffix_tree.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v42_suffix_tree.c" "${CFLAGS[@]}"
+            SUF_TREE_TEST_OBJ="${COMPILED_OBJ}"
+            compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/q4_suffix_tree.c" "${CFLAGS[@]}"
+            SUF_TREE_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v42_suffix_tree" "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" -lm
+                mv -f "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" "${BUILD_DIR}/test_v42_suffix_tree"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"

@@ -5231,6 +5231,10 @@ q4_spec_mode_t q4_spec_resolve_drafter_auto(q4_drafter_policy_t policy,
 struct q4_sam_session;
 struct q4_sam_session *q4_engine_sam_session(q4_engine_t *eng);
 
+/* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie (lazy-init) */
+struct q4_suffix_tree;
+struct q4_suffix_tree *q4_engine_suffix_tree(q4_engine_t *eng);
+
 void q4_gen_params_default(q4_gen_params_t *p);
 const char *q4_spec_schedule_to_str(q4_spec_schedule_t s);
 bool        q4_spec_schedule_from_str(const char *s, q4_spec_schedule_t *out);

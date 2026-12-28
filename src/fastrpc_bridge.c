@@ -38,6 +38,7 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_fastrpc_va_ledger.h"
 #include "agent_pool.h"
 #include "sam_spec.h"
+#include "q4_suffix_tree.h"
 #include "thermal_guard.h"
 #include "q4_kv_streamer.h"
 #include "q4_flashadapter_kv.h"
@@ -8100,6 +8101,8 @@ struct q4_engine {
     _Atomic uintptr_t        spec_turbo_ptr;
     /* #1689 D5: Session-persistent bounded 2-4 MiB cross-turn SAM (lazy-init) */
     q4_sam_session_t        *sam_session;
+    /* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie (lazy-init) */
+    q4_suffix_tree_t        *suffix_tree;
 
     /* Wave-4E (#1452): Lazy DSP Multi-Slot Q4State Arenas + Uncached Preempt Ctrl (+0 B for B=1!) */
     struct {
@@ -15244,6 +15247,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         q4_sam_session_destroy(eng->sam_session);
         eng->sam_session = NULL;
     }
+    if (eng->suffix_tree) {
+        q4_suffix_tree_destroy(eng->suffix_tree);
+        eng->suffix_tree = NULL;
+    }
     free(eng->rm_tensors);
     free(eng->rm_experts);
     free(eng->df_tensors);
@@ -15320,6 +15327,17 @@ q4_sam_session_t *q4_engine_sam_session(q4_engine_t *eng) {
     q4_sam_session_t *sess = eng->sam_session;
     pthread_mutex_unlock(&eng->stat_mu);
     return sess;
+}
+
+q4_suffix_tree_t *q4_engine_suffix_tree(q4_engine_t *eng) {
+    if (!eng) return NULL;
+    pthread_mutex_lock(&eng->stat_mu);
+    if (!eng->suffix_tree) {
+        eng->suffix_tree = q4_suffix_tree_create();
+    }
+    q4_suffix_tree_t *st = eng->suffix_tree;
+    pthread_mutex_unlock(&eng->stat_mu);
+    return st;
 }
 
 q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
