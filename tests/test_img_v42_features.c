@@ -1,0 +1,1161 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * test_img_v42_features.c — Comprehensive Unit, Parity, Concurrency & Memory-Cap
+ *                           Test Suite for Harmony v4.2 FLUX.2 Mobile Image Studio
+ *
+ * Covers all 3 clean-room Apache-2.0 tracks under GCC/Clang (-Wall -Wextra -Werror)
+ * and ASan + LSan + UBSan:
+ *   - Track 4.2-8G: Overlapped double-buffered linear_2slot O_DIRECT DiT streamer
+ *                   (0/N resident, <= 220 MiB HWM, 0-ULP bit-exactness, overlap speedup)
+ *   - Track 4.2-8C: Zero-Mask Background Pixel Lock (Snapback, PSNR = +inf outside mask),
+ *                   pixel-masked inpainting (--denoise, --diff-diffusion), and --facefix
+ *   - Track 4.2-8F: Warm causal Text-Encoder KV prefix cache (0-ULP FP32 parity, FP16
+ *                   compact parity, LRU + SHA-256 invalidation) & blend_per_batch
+ *                   streaming tiled VAE decode (-36%..-42%+ RAM, 0 tile seams)
+ */
+
+#define _GNU_SOURCE
+#include "q4_img_runtime.h"
+#include "q4_img_overlap_stream.h"
+#include "q4_img_inpaint_snapback.h"
+#include "q4_img_te_prefix_cache.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do {                                                \
+    if (cond) {                                                              \
+        g_pass++;                                                            \
+    } else {                                                                 \
+        g_fail++;                                                            \
+        fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));  \
+    }                                                                        \
+} while (0)
+
+static uint32_t g_rng = 0x42026129u;
+static uint32_t rng_u32(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return g_rng;
+}
+static float rng_f32(float lo, float hi) {
+    float u = (float)((rng_u32() >> 8) & 0xFFFFFFu) / 16777216.0f;
+    return lo + u * (hi - lo);
+}
+
+static void sleep_ms(uint32_t ms) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)nanosleep(&ts, NULL);
+}
+
+/* =========================================================================
+ * Helper: Build a real valid .q4img container in /tmp for 4.2-8G streaming
+ * ========================================================================= */
+
+static int write_synthetic_dit_q4img(const char *path,
+                                     uint32_t n_blocks,
+                                     size_t blk_bytes,
+                                     q4_img_overlap_block_desc_t *out_descs) {
+    const uint64_t tbl_off  = 4096ULL;
+    const uint64_t tbl_sz   = (uint64_t)n_blocks * (uint64_t)sizeof(q4_img_tensor_desc_t);
+    const uint64_t data_off = (tbl_off + tbl_sz + 4095ULL) & ~4095ULL;
+    const uint64_t stride   = ((uint64_t)blk_bytes + 4095ULL) & ~4095ULL;
+    const uint64_t total_b  = data_off + (uint64_t)n_blocks * stride;
+
+    uint8_t *img = (uint8_t *)calloc(1u, (size_t)total_b);
+    if (!img) return -1;
+
+    q4_img_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic            = Q4_MAGIC_IMG;
+    hdr.version          = Q4_IMG_FMT_VERSION;
+    hdr.header_bytes     = (uint32_t)sizeof(q4_img_header_t);
+    hdr.arch_id          = Q4_IMG_ARCH_FLUX2_KLEIN_4B;
+    hdr.component_kind   = Q4_IMG_COMP_DIT;
+    hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_IS_DISTILLED |
+                           Q4_IMG_FLAG_HDR_AUTH_SHA256;
+    hdr.hidden_size      = 3072u;
+    hdr.mlp_dim          = 9216u;
+    hdr.n_double_layers  = 5u;
+    hdr.n_single_layers  = 20u;
+    hdr.n_heads          = 24u;
+    hdr.n_kv_heads       = 24u;
+    hdr.head_dim         = 128u;
+    hdr.in_channels      = 128u;
+    hdr.txt_dim          = 7680u;
+    hdr.n_rope_axes      = 4u;
+    hdr.rope_axes_dims[0] = 32u; hdr.rope_axes_dims[1] = 32u;
+    hdr.rope_axes_dims[2] = 32u; hdr.rope_axes_dims[3] = 32u;
+    hdr.rope_theta       = 2000.0f;
+    hdr.norm_eps         = 1e-6f;
+    hdr.default_steps    = 4u;
+    hdr.default_cfg      = 1.0f;
+    hdr.flow_base_shift  = 0.5f;
+    hdr.tensor_table_off = tbl_off;
+    hdr.tensor_count     = n_blocks;
+    hdr.data_off         = data_off;
+    hdr.total_file_bytes = total_b;
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "Apache-2.0");
+    snprintf(hdr.quant_profile, sizeof(hdr.quant_profile), "v42-ovl-test");
+
+    q4_img_tensor_desc_t *tds = (q4_img_tensor_desc_t *)(img + tbl_off);
+    for (uint32_t i = 0u; i < n_blocks; i++) {
+        /* Vary block size slightly to test non-4K tail lengths as well */
+        const size_t this_sz = (i % 3u == 1u && blk_bytes > 513u) ? (blk_bytes - 317u) : blk_bytes;
+        const uint64_t off   = data_off + (uint64_t)i * stride;
+        tds[i].role_id     = Q4_IMG_ROLE_SGL_LINEAR1;
+        tds[i].block_id    = (int16_t)i;
+        tds[i].qtype       = Q4_QT_HVX_Q8_G64;
+        tds[i].layout_mode = Q4_LAYOUT_HVX_TILE32;
+        tds[i].dims[0]     = 64u;
+        tds[i].dims[1]     = 64u;
+        tds[i].file_offset = off;
+        tds[i].byte_size   = (uint64_t)this_sz;
+
+        uint8_t *dst = img + off;
+        for (size_t b = 0u; b < this_sz; b++) {
+            dst[b] = (uint8_t)((i * 73u + b * 29u + (b >> 8) * 11u + 17u) & 0xFFu);
+        }
+        if (out_descs) {
+            out_descs[i].block_id    = i;
+            out_descs[i].file_offset = off;
+            out_descs[i].byte_size   = this_sz;
+            out_descs[i].user_tag    = 0xA000u + i;
+        }
+    }
+
+    q4_img_compute_file_sha256(&hdr, img + tbl_off, (size_t)(total_b - tbl_off), hdr.payload_sha256);
+    memcpy(img, &hdr, sizeof(hdr));
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { free(img); return -1; }
+    size_t wr = fwrite(img, 1u, (size_t)total_b, fp);
+    fclose(fp);
+    free(img);
+    return (wr == (size_t)total_b) ? 0 : -1;
+}
+
+typedef struct ovl_accum_ctx {
+    float    acc[64];
+    uint32_t expected_blocks;
+    uint32_t seen_blocks;
+    uint32_t fail_at_seq;
+    uint32_t sleep_per_block_ms;
+    bool     tag_mismatch;
+} ovl_accum_ctx_t;
+
+static int ovl_accum_compute_cb(uint32_t seq_idx,
+                                const q4_img_overlap_slot_view_t *slot,
+                                void *user) {
+    ovl_accum_ctx_t *ctx = (ovl_accum_ctx_t *)user;
+    if (ctx->fail_at_seq != UINT32_MAX && seq_idx == ctx->fail_at_seq) {
+        return Q4_IMG_ERR_DSP;
+    }
+    if (slot->block_id != seq_idx || slot->user_tag != (0xA000u + seq_idx)) {
+        ctx->tag_mismatch = true;
+    }
+    if (ctx->sleep_per_block_ms > 0u) {
+        sleep_ms(ctx->sleep_per_block_ms);
+    }
+    /* Deterministic FP32 linear combination across payload bytes */
+    for (size_t i = 0u; i < slot->valid_bytes; i++) {
+        const uint32_t lane = (uint32_t)(i & 63u);
+        const float val = ((float)slot->payload_ptr[i] - 127.5f) * (1.0f / 256.0f);
+        ctx->acc[lane] = ctx->acc[lane] * 0.9999f + val * (1.0f + 0.01f * (float)seq_idx);
+    }
+    ctx->seen_blocks++;
+    return Q4_IMG_OK;
+}
+
+typedef struct sim_io_ctx {
+    uint32_t read_ms;
+    uint32_t fail_at_offset;
+    bool     has_fail_offset;
+} sim_io_ctx_t;
+
+static int sim_delay_read_cb(uint64_t file_offset,
+                             uint8_t *dst_buf,
+                             size_t dst_cap,
+                             size_t head_pad,
+                             size_t payload_bytes,
+                             bool *out_used_odirect,
+                             void *user) {
+    sim_io_ctx_t *ctx = (sim_io_ctx_t *)user;
+    if (out_used_odirect) *out_used_odirect = true;
+    if (head_pad > dst_cap || payload_bytes > dst_cap - head_pad) return Q4_IMG_ERR_ARG;
+    if (ctx->has_fail_offset && (uint32_t)file_offset == ctx->fail_at_offset) {
+        return Q4_IMG_ERR_IO;
+    }
+    if (ctx->read_ms > 0u) sleep_ms(ctx->read_ms);
+    uint8_t *p = dst_buf + head_pad;
+    const uint32_t blk_id = (uint32_t)(file_offset / 65536ULL);
+    for (size_t i = 0u; i < payload_bytes; i++) {
+        p[i] = (uint8_t)((blk_id * 41u + i * 19u + 5u) & 0xFFu);
+    }
+    return Q4_IMG_OK;
+}
+
+/* =========================================================================
+ * 1. Track 4.2-8G Tests: Overlapped linear_2slot O_DIRECT DiT Streaming
+ * ========================================================================= */
+
+static void test_track_8g_overlap_stream(void) {
+    printf("[test] Track 4.2-8G: Overlapped linear_2slot O_DIRECT DiT Streaming (0/N resident)...\n");
+
+    char q4_path[256];
+    snprintf(q4_path, sizeof(q4_path), "/tmp/q4img_v42_ovl_%ld.q4img", (long)getpid());
+    const uint32_t n_blocks = 25u; /* Exact FLUX.2-klein-4B 5 double + 20 single block count */
+    const size_t   blk_sz   = 65536u;
+    q4_img_overlap_block_desc_t descs[25];
+
+    CHECK(write_synthetic_dit_q4img(q4_path, n_blocks, blk_sz, descs) == 0,
+          "8G: write synthetic 25-block FLUX.2 .q4img container");
+
+    char err[256] = {0};
+    q4_img_file_t *f = NULL;
+    CHECK(q4_img_file_open(q4_path, true, false, &f, err, sizeof(err)) == Q4_IMG_OK && f != NULL,
+          "8G: open & SHA-256 verify 25-block container");
+
+    /* Synchronous sequential baseline */
+    ovl_accum_ctx_t ref_ctx;
+    memset(&ref_ctx, 0, sizeof(ref_ctx));
+    ref_ctx.expected_blocks = n_blocks;
+    ref_ctx.fail_at_seq     = UINT32_MAX;
+    uint8_t *seq_buf = (uint8_t *)malloc(blk_sz);
+    CHECK(seq_buf != NULL, "8G: alloc sequential baseline buffer");
+    if (f && seq_buf) {
+        for (uint32_t i = 0u; i < n_blocks; i++) {
+            int rrc = q4_img_file_read_exact(f, descs[i].file_offset, seq_buf, descs[i].byte_size);
+            CHECK(rrc == Q4_IMG_OK, "8G: sequential baseline read_exact");
+            q4_img_overlap_slot_view_t v;
+            memset(&v, 0, sizeof(v));
+            v.payload_ptr = seq_buf;
+            v.valid_bytes = descs[i].byte_size;
+            v.block_id    = descs[i].block_id;
+            v.user_tag    = descs[i].user_tag;
+            (void)ovl_accum_compute_cb(i, &v, &ref_ctx);
+        }
+    }
+    free(seq_buf);
+
+    /* Overlapped double-buffered linear_2slot run */
+    q4_img_overlap_cfg_t cfg;
+    q4_img_overlap_cfg_default(&cfg);
+    cfg.max_block_bytes = blk_sz;
+    cfg.chunk_bytes     = 16384u;
+    cfg.hwm_cap_bytes   = Q4_IMG_OVL_DEFAULT_HWM_CAP_BYTES;
+    q4_img_overlap_stream_t *st = NULL;
+    CHECK(q4_img_overlap_stream_create(&cfg, &st) == Q4_IMG_OK && st != NULL,
+          "8G: create linear_2slot overlapped streamer");
+
+    ovl_accum_ctx_t ovl_ctx;
+    memset(&ovl_ctx, 0, sizeof(ovl_ctx));
+    ovl_ctx.expected_blocks = n_blocks;
+    ovl_ctx.fail_at_seq     = UINT32_MAX;
+    if (st && f) {
+        CHECK(q4_img_overlap_stream_run_schedule(st, f, descs, n_blocks,
+                                                 ovl_accum_compute_cb, &ovl_ctx) == Q4_IMG_OK,
+              "8G: run_schedule over 25 real file blocks succeeds");
+        CHECK(ovl_ctx.seen_blocks == n_blocks && !ovl_ctx.tag_mismatch,
+              "8G: all 25 blocks processed in exact order with matching tags");
+        CHECK(memcmp(ref_ctx.acc, ovl_ctx.acc, sizeof(ref_ctx.acc)) == 0,
+              "8G: 0-ULP bit-exact parity vs synchronous sequential baseline");
+
+        q4_img_overlap_stats_t stats;
+        q4_img_overlap_stream_get_stats(st, &stats);
+        CHECK(stats.blocks_streamed == n_blocks &&
+              stats.peak_staging_bytes == 2ULL * (uint64_t)blk_sz &&
+              stats.hwm_within_cap && stats.strict_zero_resident,
+              "8G: strict 2-slot HWM == 2 * slot_cap <= 220 MiB cap (0/N resident)");
+
+        /* Unaligned file_offset edge case (123 bytes into block 0) */
+        q4_img_overlap_block_desc_t unal = { 0u, descs[0].file_offset + 123ULL, 4096u, 0xA000u };
+        uint8_t ref_unal[4096];
+        CHECK(q4_img_file_read_exact(f, unal.file_offset, ref_unal, sizeof(ref_unal)) == Q4_IMG_OK,
+              "8G: read unaligned reference slice");
+        CHECK(q4_img_overlap_stream_prefetch(st, f, &unal, 0u) == Q4_IMG_OK,
+              "8G: prefetch unaligned file offset succeeds");
+        q4_img_overlap_slot_view_t uv;
+        CHECK(q4_img_overlap_stream_acquire(st, 0u, &uv) == Q4_IMG_OK &&
+              uv.valid_bytes == sizeof(ref_unal) &&
+              memcmp(uv.payload_ptr, ref_unal, sizeof(ref_unal)) == 0,
+              "8G: unaligned file offset payload is 0-byte exact");
+        /* Prefetching into an IN_USE slot MUST fail closed */
+        CHECK(q4_img_overlap_stream_prefetch(st, f, &unal, 0u) == Q4_IMG_ERR_ARG,
+              "8G: prefetch into IN_USE slot rejected fail-closed");
+        CHECK(q4_img_overlap_stream_release(st, 0u) == Q4_IMG_OK,
+              "8G: release IN_USE slot succeeds");
+    }
+    q4_img_overlap_stream_destroy(st);
+    q4_img_file_close(f);
+    (void)unlink(q4_path);
+
+    /* Hard 220 MiB HWM cap enforcement test: 2 * 120 MiB = 240 MiB > 220 MiB MUST fail! */
+    {
+        q4_img_overlap_cfg_t big_cfg;
+        q4_img_overlap_cfg_default(&big_cfg);
+        big_cfg.max_block_bytes = 120u * 1024u * 1024u;
+        q4_img_overlap_stream_t *bad_st = NULL;
+        CHECK(q4_img_overlap_stream_create(&big_cfg, &bad_st) == Q4_IMG_ERR_OOM && bad_st == NULL,
+              "8G: 2 * 120 MiB > 220 MiB HWM cap fails closed with Q4_IMG_ERR_OOM");
+    }
+
+    /* Real concurrency overlap speedup test: 10 blocks x (12ms IO || 12ms compute) */
+    {
+        sim_io_ctx_t sctx = { 12u, 0u, false };
+        q4_img_overlap_cfg_t ocfg;
+        q4_img_overlap_cfg_default(&ocfg);
+        ocfg.max_block_bytes  = 32768u;
+        ocfg.custom_read_fn   = sim_delay_read_cb;
+        ocfg.custom_read_user = &sctx;
+        q4_img_overlap_stream_t *ost = NULL;
+        CHECK(q4_img_overlap_stream_create(&ocfg, &ost) == Q4_IMG_OK && ost != NULL,
+              "8G: create simulated-latency overlap streamer");
+
+        q4_img_overlap_block_desc_t sblks[10];
+        for (uint32_t i = 0u; i < 10u; i++) {
+            sblks[i].block_id    = i;
+            sblks[i].file_offset = (uint64_t)i * 65536ULL;
+            sblks[i].byte_size   = 32768u;
+            sblks[i].user_tag    = 0xA000u + i;
+        }
+        ovl_accum_ctx_t actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.expected_blocks    = 10u;
+        actx.fail_at_seq        = UINT32_MAX;
+        actx.sleep_per_block_ms = 12u;
+
+        if (ost) {
+            CHECK(q4_img_overlap_stream_run_schedule(ost, NULL, sblks, 10u,
+                                                     ovl_accum_compute_cb, &actx) == Q4_IMG_OK,
+                  "8G: simulated overlapped 10-block run succeeds");
+            q4_img_overlap_stats_t sstats;
+            q4_img_overlap_stream_get_stats(ost, &sstats);
+            const double seq_sum_ms = (double)(sstats.io_bg_ns + sstats.compute_ns) * 1e-6;
+            const double wall_ms    = (double)sstats.wall_ns * 1e-6;
+            printf("    [8G overlap] seq_sum=%.1f ms, overlapped_wall=%.1f ms (speedup=%.2fx, io_hidden=%.1f%%)\n",
+                   seq_sum_ms, wall_ms, (wall_ms > 0.0) ? (seq_sum_ms / wall_ms) : 1.0,
+                   sstats.overlap_efficiency_pct);
+            CHECK(wall_ms < 0.78 * seq_sum_ms && sstats.overlap_efficiency_pct >= 50.0,
+                  "8G: real POSIX thread overlap cuts wall time significantly vs sequential");
+
+            /* Early compute error at block 3 while block 4 is prefetching -> clean drain, 0 leaks */
+            actx.fail_at_seq        = 3u;
+            actx.sleep_per_block_ms = 2u;
+            CHECK(q4_img_overlap_stream_run_schedule(ost, NULL, sblks, 10u,
+                                                     ovl_accum_compute_cb, &actx) == Q4_IMG_ERR_DSP,
+                  "8G: compute error mid-schedule drains in-flight prefetch cleanly");
+
+            /* I/O error injection at block 5 -> propagates Q4_IMG_ERR_IO cleanly */
+            actx.fail_at_seq     = UINT32_MAX;
+            sctx.has_fail_offset = true;
+            sctx.fail_at_offset  = 5u * 65536u;
+            CHECK(q4_img_overlap_stream_run_schedule(ost, NULL, sblks, 10u,
+                                                     ovl_accum_compute_cb, &actx) == Q4_IMG_ERR_IO,
+                  "8G: I/O read error at block 5 propagates Q4_IMG_ERR_IO cleanly");
+            sctx.has_fail_offset = false;
+
+            /* Cooperative cancellation & reset */
+            q4_img_overlap_stream_cancel(ost);
+            CHECK(q4_img_overlap_stream_run_schedule(ost, NULL, sblks, 10u,
+                                                     ovl_accum_compute_cb, &actx) == Q4_IMG_ERR_CANCELLED,
+                  "8G: cancelled streamer aborts cleanly with Q4_IMG_ERR_CANCELLED");
+            q4_img_overlap_stream_reset_cancel(ost);
+            sctx.read_ms            = 0u;
+            actx.sleep_per_block_ms = 0u;
+            CHECK(q4_img_overlap_stream_run_schedule(ost, NULL, sblks, 10u,
+                                                     ovl_accum_compute_cb, &actx) == Q4_IMG_OK,
+                  "8G: reset_cancel restores streamer cleanly");
+        }
+        q4_img_overlap_stream_destroy(ost);
+    }
+
+    /* Rule-2 analytical FLUX.2-klein-4B 8 GB cost model check (~42s -> ~25-28s, <= 220 MiB HWM) */
+    {
+        q4_img_overlap_cost_model_t m;
+        CHECK(q4_img_overlap_estimate_model(25u, 104u * 1024u * 1024u,
+                                            2150ULL * 1024ULL * 1024ULL, 4u,
+                                            0.55, 6200.0, Q4_IMG_OVL_DEFAULT_HWM_CAP_BYTES, &m) == Q4_IMG_OK,
+              "8G: Rule-2 FLUX.2 analytical overlap model succeeds");
+        CHECK(m.fits_8gb_hwm_cap &&
+              m.linear_2slot_hwm_bytes == 208ULL * 1024ULL * 1024ULL &&
+              m.overlapped_wall_ms < m.sequential_wall_ms &&
+              m.wall_speedup_x > 1.40 && m.io_hidden_pct > 85.0,
+              "8G: FLUX.2 8 GB model fits <= 220 MiB HWM with >1.4x overlap wall speedup");
+        printf("    [8G model] HWM=%.1f MiB, seq=%.1f s -> ovl=%.1f s (%.2fx, hidden=%.1f%%)\n",
+               (double)m.linear_2slot_hwm_bytes / (1024.0 * 1024.0),
+               m.sequential_wall_ms * 1e-3, m.overlapped_wall_ms * 1e-3,
+               m.wall_speedup_x, m.io_hidden_pct);
+    }
+}
+
+/* =========================================================================
+ * 2. Track 4.2-8C Tests: Snapback, Masked Inpainting, Diff-Diffusion, Facefix
+ * ========================================================================= */
+
+static int test_facefix_tint_refine_cb(const uint8_t *in_rgb,
+                                       uint32_t rw,
+                                       uint32_t rh,
+                                       float denoise_strength,
+                                       uint8_t *out_rgb,
+                                       void *user) {
+    uint32_t *calls = (uint32_t *)user;
+    if (calls) (*calls)++;
+    const size_t n = (size_t)rw * (size_t)rh * 3u;
+    const int delta = (int)(denoise_strength * 40.0f);
+    for (size_t i = 0u; i < n; i++) {
+        int v = (int)in_rgb[i] + ((i % 3u == 0u) ? delta : -delta / 2);
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        out_rgb[i] = (uint8_t)v;
+    }
+    return Q4_IMG_OK;
+}
+
+static void test_track_8c_inpaint_snapback_facefix(void) {
+    printf("[test] Track 4.2-8C: Zero-Mask Snapback (PSNR=inf), Diff-Diffusion & --facefix...\n");
+
+    const uint32_t W = 128u, H = 128u;
+    const size_t   N = (size_t)W * (size_t)H;
+    uint8_t *canvas   = (uint8_t *)malloc(N * 3u);
+    uint8_t *gen      = (uint8_t *)malloc(N * 3u);
+    uint8_t *out_rgb  = (uint8_t *)malloc(N * 3u);
+    uint8_t *mask_u8  = (uint8_t *)calloc(N, 1u);
+    float   *soft_in  = (float   *)malloc(N * sizeof(float));
+    float   *soft_sym = (float   *)malloc(N * sizeof(float));
+    CHECK(canvas && gen && out_rgb && mask_u8 && soft_in && soft_sym, "8C: alloc test images");
+
+    /* Fill rich textured canvas + starkly different generated image + central mask */
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) {
+            const size_t p = (size_t)y * W + x;
+            canvas[p * 3u + 0u] = (uint8_t)((x * 3u + y) & 255u);
+            canvas[p * 3u + 1u] = (uint8_t)((y * 5u + 37u) & 255u);
+            canvas[p * 3u + 2u] = (uint8_t)(((x ^ y) * 7u) & 255u);
+            gen[p * 3u + 0u]    = (uint8_t)(255u - canvas[p * 3u + 0u]);
+            gen[p * 3u + 1u]    = (uint8_t)(255u - canvas[p * 3u + 1u]);
+            gen[p * 3u + 2u]    = (uint8_t)(255u - canvas[p * 3u + 2u]);
+            if (x >= 32u && x < 96u && y >= 32u && y < 96u) {
+                mask_u8[p] = 255u;
+            }
+        }
+    }
+
+    /* 1. Hard-mask Snapback: PSNR = +inf outside mask, exact gen inside mask */
+    q4_img_snapback_metrics_t m_hard;
+    CHECK(q4_img_snapback_apply_rgb(canvas, gen, mask_u8, NULL, W, H, true, out_rgb, &m_hard) == Q4_IMG_OK,
+          "8C: hard-mask Snapback apply succeeds");
+    CHECK(m_hard.bg_pixels == N - 64u * 64u &&
+          m_hard.bg_exact_pixels == m_hard.bg_pixels &&
+          m_hard.bg_max_abs_diff == 0u &&
+          m_hard.bg_mse == 0.0 &&
+          isinf(m_hard.bg_psnr_db) && m_hard.bg_psnr_db > 0.0 &&
+          m_hard.fg_mean_abs_diff > 20.0,
+          "8C: hard-mask Snapback achieves bit-exact background lock (PSNR = +inf)");
+
+    /* 2. Inward-locked feathered soft mask (radius = 10 px): STILL PSNR = +inf outside raw mask! */
+    CHECK(q4_img_inpaint_build_soft_mask(mask_u8, W, H, 10u,
+                                         Q4_IMG_FEATHER_INWARD_LOCK, soft_in) == Q4_IMG_OK,
+          "8C: build inward-lock feathered soft mask (r=10)");
+    bool zero_outside = true;
+    for (size_t p = 0u; p < N; p++) {
+        if (mask_u8[p] == 0u && soft_in[p] != 0.0f) zero_outside = false;
+    }
+    const float a_edge   = soft_in[(size_t)33u * W + 64u]; /* 1 px inside mask */
+    const float a_mid    = soft_in[(size_t)37u * W + 64u]; /* 5 px inside mask */
+    const float a_center = soft_in[(size_t)64u * W + 64u]; /* 32 px inside mask */
+    CHECK(zero_outside && a_edge > 0.0f && a_edge < a_mid && a_mid < a_center && fabsf(a_center - 1.0f) < 1e-6f,
+          "8C: inward feather is strictly 0 outside mask and monotonically ramps 0->1 inside");
+
+    q4_img_snapback_metrics_t m_inward;
+    CHECK(q4_img_snapback_apply_rgb(canvas, gen, mask_u8, soft_in, W, H, true, out_rgb, &m_inward) == Q4_IMG_OK,
+          "8C: inward-feathered Snapback apply succeeds");
+    CHECK(m_inward.bg_exact_pixels == m_inward.bg_pixels &&
+          m_inward.bg_max_abs_diff == 0u &&
+          isinf(m_inward.bg_psnr_db) && m_inward.bg_psnr_db > 0.0,
+          "8C: inward-feathered Snapback preserves PSNR = +inf on 100% of raw_mask==0 pixels");
+
+    /* 2b. Full RFC 2083 PNG round-trip Snapback verification (canvas/mask/out PNGs) */
+    {
+        char p_can[256], p_out[256];
+        snprintf(p_can, sizeof(p_can), "/tmp/q4img_v42_can_%ld.png", (long)getpid());
+        snprintf(p_out, sizeof(p_out), "/tmp/q4img_v42_out_%ld.png", (long)getpid());
+        CHECK(q4_img_write_png_rgb(p_can, canvas, W, H, "v42-canvas") == Q4_IMG_OK &&
+              q4_img_write_png_rgb(p_out, out_rgb, W, H, "v42-snapback") == Q4_IMG_OK,
+              "8C: write canvas & Snapback output PNGs");
+        uint8_t *rt_can = NULL, *rt_out = NULL;
+        uint32_t w1 = 0u, h1 = 0u, w2 = 0u, h2 = 0u;
+        CHECK(q4_img_read_png_rgb(p_can, &rt_can, &w1, &h1) == Q4_IMG_OK &&
+              q4_img_read_png_rgb(p_out, &rt_out, &w2, &h2) == Q4_IMG_OK &&
+              w1 == W && h1 == H && w2 == W && h2 == H,
+              "8C: read back canvas & Snapback PNGs");
+        q4_img_snapback_metrics_t m_rt;
+        CHECK(rt_can && rt_out &&
+              q4_img_snapback_verify_rgb(rt_can, rt_out, mask_u8, W, H, &m_rt) == Q4_IMG_OK &&
+              m_rt.bg_max_abs_diff == 0u && isinf(m_rt.bg_psnr_db) && m_rt.bg_psnr_db > 0.0,
+              "8C: full PNG round-trip preserves PSNR = +inf outside mask");
+        free(rt_can);
+        free(rt_out);
+        (void)unlink(p_can);
+        (void)unlink(p_out);
+    }
+
+    /* 3. Symmetric feathering smooths across edge while keeping far background locked */
+    CHECK(q4_img_inpaint_build_soft_mask(mask_u8, W, H, 8u,
+                                         Q4_IMG_FEATHER_SYMMETRIC, soft_sym) == Q4_IMG_OK,
+          "8C: symmetric feather soft mask builds cleanly");
+    CHECK(soft_sym[0] == 0.0f && soft_sym[(size_t)31u * W + 64u] > 0.0f &&
+          soft_sym[(size_t)64u * W + 64u] > 0.99f,
+          "8C: symmetric feather smoothly bleeds edge while far background stays 0.0");
+
+    /* 4. RGBA transparent brush mask conversion + invert */
+    {
+        uint8_t brush_rgba[16] = {
+            0, 0, 0, 0,         /* transparent bg -> 0 */
+            255, 255, 255, 255, /* opaque white -> 255 */
+            255, 255, 255, 128, /* half-alpha white -> ~128 */
+            200, 200, 200, 255  /* opaque gray -> 200 */
+        };
+        uint8_t m4[4], m4_inv[4];
+        CHECK(q4_img_inpaint_rgba_to_mask_u8(brush_rgba, 4u, 2u, 2u, false, m4) == Q4_IMG_OK &&
+              m4[0] == 0u && m4[1] == 255u && (m4[2] >= 127u && m4[2] <= 129u) && m4[3] == 200u,
+              "8C: RGBA brush mask conversion preserves opaque & alpha masks");
+        CHECK(q4_img_inpaint_rgba_to_mask_u8(brush_rgba, 4u, 2u, 2u, true, m4_inv) == Q4_IMG_OK &&
+              m4_inv[0] == 255u && m4_inv[1] == 0u,
+              "8C: invert_mask flips 0 <-> 255 cleanly");
+    }
+
+    /* 5. FlowMatch partial-denoise schedule + Differential Diffusion latent gating */
+    {
+        q4_img_sched_cfg_t scfg;
+        q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_FLUX2_KLEIN_4B, 8u, 1024u, 0.5f, 1.0f, &scfg);
+        q4_img_sched_state_t sched;
+        CHECK(q4_img_sched_init(&sched, &scfg) == Q4_IMG_OK, "8C: init 8-step FLUX.2 scheduler");
+
+        q4_img_inpaint_sched_plan_t p_full, p_half, p_tiny;
+        CHECK(q4_img_inpaint_plan_denoise_schedule(&sched, 1.0f, &p_full) == Q4_IMG_OK &&
+              p_full.start_step == 0u && p_full.active_steps == 8u,
+              "8C: denoise=1.0 uses full 8-step schedule");
+        CHECK(q4_img_inpaint_plan_denoise_schedule(&sched, 0.55f, &p_half) == Q4_IMG_OK &&
+              p_half.start_step > 0u && p_half.active_steps < 8u &&
+              p_half.sigma_start <= 0.55001f && p_half.sigmas_eff[p_half.active_steps] == 0.0f,
+              "8C: denoise=0.55 truncates schedule cleanly with sigma_start <= 0.55");
+        CHECK(q4_img_inpaint_plan_denoise_schedule(&sched, 0.05f, &p_tiny) == Q4_IMG_OK &&
+              p_tiny.active_steps == 1u && fabsf(p_tiny.sigma_start - 0.05f) < 1e-6f,
+              "8C: tiny denoise=0.05 runs 1 tail step starting at 0.05");
+
+        /* Differential Diffusion: 3 latent patches with M = {0.0, 0.45, 1.0} */
+        const uint32_t C = 4u, hL = 1u, wL = 3u;
+        float z_clean[12], z_noise[12], z_step[12];
+        const float lmask[3] = { 0.0f, 0.45f, 1.0f };
+        for (uint32_t i = 0u; i < 12u; i++) {
+            z_clean[i] = 1.0f + (float)i * 0.1f;
+            z_noise[i] = -2.0f + (float)i * 0.05f;
+        }
+
+        /* High-noise step sigma_cur=0.80 -> sigma_next=0.50:
+         * Patch 0 (M=0.0) locked, Patch 1 (M=0.45 < 0.80) locked, Patch 2 (M=1.0 >= 0.80) free! */
+        for (uint32_t i = 0u; i < 12u; i++) z_step[i] = 99.0f;
+        CHECK(q4_img_inpaint_latent_step_lock(z_step, z_clean, z_noise, lmask,
+                                              C, hL, wL, 0.80f, 0.50f, true, 0.0f) == Q4_IMG_OK,
+              "8C: Diff-Diffusion high-noise step succeeds");
+        bool dd_hi_ok = true;
+        for (uint32_t c = 0u; c < C; c++) {
+            const float exp0 = 0.50f * z_clean[c * 3u + 0u] + 0.50f * z_noise[c * 3u + 0u];
+            const float exp1 = 0.50f * z_clean[c * 3u + 1u] + 0.50f * z_noise[c * 3u + 1u];
+            if (fabsf(z_step[c * 3u + 0u] - exp0) > 1e-6f ||
+                fabsf(z_step[c * 3u + 1u] - exp1) > 1e-6f ||
+                fabsf(z_step[c * 3u + 2u] - 99.0f) > 1e-6f) {
+                dd_hi_ok = false;
+            }
+        }
+        CHECK(dd_hi_ok, "8C: Diff-Diffusion locks M=0.0 and M=0.45 at sigma=0.80 while freeing M=1.0");
+
+        /* Low-noise final step sigma_cur=0.35 -> sigma_next=0.0:
+         * Patch 0 (M=0.0) stays bit-exact z_clean; Patch 1 (M=0.45 >= 0.35) & Patch 2 (M=1.0) free! */
+        for (uint32_t i = 0u; i < 12u; i++) z_step[i] = 77.0f;
+        CHECK(q4_img_inpaint_latent_step_lock(z_step, z_clean, z_noise, lmask,
+                                              C, hL, wL, 0.35f, 0.0f, true, 0.0f) == Q4_IMG_OK,
+              "8C: Diff-Diffusion final step succeeds");
+        bool dd_lo_ok = true;
+        for (uint32_t c = 0u; c < C; c++) {
+            if (z_step[c * 3u + 0u] != z_clean[c * 3u + 0u] ||
+                fabsf(z_step[c * 3u + 1u] - 77.0f) > 1e-6f ||
+                fabsf(z_step[c * 3u + 2u] - 77.0f) > 1e-6f) {
+                dd_lo_ok = false;
+            }
+        }
+        CHECK(dd_lo_ok, "8C: Diff-Diffusion keeps M=0.0 bit-exact z_clean while activating M=0.45 at sigma=0.35");
+
+        /* Mask downsample to latent grid */
+        float lat_m[8 * 8];
+        CHECK(q4_img_inpaint_downsample_mask_to_latent(soft_in, W, H, 16u, false, lat_m) == Q4_IMG_OK &&
+              lat_m[0] == 0.0f && lat_m[4u * 8u + 4u] > 0.99f,
+              "8C: downsample soft mask to 16x16 FLUX.2 latent patch grid");
+    }
+
+    /* 6. Localized --facefix skin detection, crop planning & PSNR=+inf Snapback compositing */
+    {
+        const uint32_t FW = 256u, FH = 256u;
+        uint8_t *portrait = (uint8_t *)malloc((size_t)FW * FH * 3u);
+        uint8_t *non_port = (uint8_t *)malloc((size_t)FW * FH * 3u);
+        CHECK(portrait && non_port, "8C: alloc facefix test canvases");
+        for (uint32_t y = 0u; y < FH; y++) {
+            for (uint32_t x = 0u; x < FW; x++) {
+                const size_t o = ((size_t)y * FW + x) * 3u;
+                /* Cool blue-teal background (strictly non-skin in YCbCr!) */
+                non_port[o + 0u] = (uint8_t)(20u + (x & 31u));
+                non_port[o + 1u] = (uint8_t)(90u + (y & 31u));
+                non_port[o + 2u] = (uint8_t)(180u + ((x ^ y) & 31u));
+                portrait[o + 0u] = non_port[o + 0u];
+                portrait[o + 1u] = non_port[o + 1u];
+                portrait[o + 2u] = non_port[o + 2u];
+                /* Two warm skin-tone face ellipses: (72,96) r=26x32 & (184,112) r=22x26 */
+                const float d1 = ((float)x - 72.0f) * ((float)x - 72.0f) / (26.0f * 26.0f) +
+                                 ((float)y - 96.0f) * ((float)y - 96.0f) / (32.0f * 32.0f);
+                const float d2 = ((float)x - 184.0f) * ((float)x - 184.0f) / (22.0f * 22.0f) +
+                                 ((float)y - 112.0f) * ((float)y - 112.0f) / (26.0f * 26.0f);
+                if (d1 <= 1.0f || d2 <= 1.0f) {
+                    portrait[o + 0u] = 216u;
+                    portrait[o + 1u] = 168u;
+                    portrait[o + 2u] = 140u;
+                }
+            }
+        }
+
+        q4_img_face_bbox_t det[8];
+        uint32_t n_det = 0u;
+        CHECK(q4_img_facefix_detect_candidates(non_port, FW, FH, 24u, det, 8u, &n_det) == Q4_IMG_OK &&
+              n_det == 0u,
+              "8C: --facefix detector emits 0 false positives on non-portrait background");
+        CHECK(q4_img_facefix_detect_candidates(portrait, FW, FH, 24u, det, 8u, &n_det) == Q4_IMG_OK &&
+              n_det == 2u,
+              "8C: --facefix detector locates both portrait faces cleanly");
+
+        q4_img_facefix_cfg_t fcfg;
+        q4_img_facefix_cfg_default(&fcfg);
+        fcfg.refine_size = 128u;
+        fcfg.min_face_px = 24u;
+        uint32_t cb_calls = 0u;
+        q4_img_facefix_stats_t fst;
+        CHECK(q4_img_facefix_run_rgb(portrait, FW, FH, NULL, 0u, &fcfg,
+                                     test_facefix_tint_refine_cb, &cb_calls, &fst) == Q4_IMG_OK,
+              "8C: --facefix localized refine run succeeds");
+        CHECK(cb_calls == 2u && fst.faces_refined == 2u &&
+              fst.bg_pixels_locked > (uint64_t)(FW * FH / 3u) &&
+              fst.bg_max_abs_diff == 0u && isinf(fst.bg_psnr_db) && fst.bg_psnr_db > 0.0,
+              "8C: --facefix refines both faces while locking untouched background at PSNR = +inf");
+        /* Confirm face center actually changed while far corner (0,0) stayed bit-exact */
+        const size_t c_off = ((size_t)96u * FW + 72u) * 3u;
+        CHECK(portrait[c_off + 0u] > 220u &&
+              portrait[0] == non_port[0] && portrait[1] == non_port[1] && portrait[2] == non_port[2],
+              "8C: --facefix updated face core and preserved far background verbatim");
+
+        free(portrait);
+        free(non_port);
+    }
+
+    free(canvas); free(gen); free(out_rgb); free(mask_u8); free(soft_in); free(soft_sym);
+}
+
+/* =========================================================================
+ * 3. Track 4.2-8F Tests: Warm TE KV Prefix Cache + blend_per_batch VAE Decode
+ * ========================================================================= */
+
+typedef struct mini_te_weights {
+    uint32_t n_layers, H, M, n_heads, n_kv_heads, head_dim;
+    float   *embed_tbl; /* [64, H] */
+    float   *in_norm[3], *q_proj[3], *k_proj[3], *v_proj[3], *o_proj[3];
+    float   *q_norm[3], *k_norm[3], *post_norm[3];
+    float   *gate_proj[3], *up_proj[3], *down_proj[3];
+} mini_te_weights_t;
+
+static void fill_rand_f32(float *p, size_t n, float scale) {
+    for (size_t i = 0u; i < n; i++) p[i] = rng_f32(-scale, scale);
+}
+
+static bool mini_te_init(mini_te_weights_t *w) {
+    memset(w, 0, sizeof(*w));
+    w->n_layers   = 3u;
+    w->H          = 32u;
+    w->M          = 64u;
+    w->n_heads    = 4u;
+    w->n_kv_heads = 2u;
+    w->head_dim   = 8u;
+    const uint32_t qd = w->n_heads * w->head_dim;
+    const uint32_t kd = w->n_kv_heads * w->head_dim;
+
+    w->embed_tbl = (float *)malloc(64u * w->H * sizeof(float));
+    if (!w->embed_tbl) return false;
+    fill_rand_f32(w->embed_tbl, 64u * w->H, 0.5f);
+
+    for (uint32_t l = 0u; l < w->n_layers; l++) {
+        w->in_norm[l]   = (float *)malloc(w->H * sizeof(float));
+        w->q_proj[l]    = (float *)malloc((size_t)qd * w->H * sizeof(float));
+        w->k_proj[l]    = (float *)malloc((size_t)kd * w->H * sizeof(float));
+        w->v_proj[l]    = (float *)malloc((size_t)kd * w->H * sizeof(float));
+        w->o_proj[l]    = (float *)malloc((size_t)w->H * qd * sizeof(float));
+        w->q_norm[l]    = (float *)malloc(w->head_dim * sizeof(float));
+        w->k_norm[l]    = (float *)malloc(w->head_dim * sizeof(float));
+        w->post_norm[l] = (float *)malloc(w->H * sizeof(float));
+        w->gate_proj[l] = (float *)malloc((size_t)w->M * w->H * sizeof(float));
+        w->up_proj[l]   = (float *)malloc((size_t)w->M * w->H * sizeof(float));
+        w->down_proj[l] = (float *)malloc((size_t)w->H * w->M * sizeof(float));
+        if (!w->in_norm[l] || !w->q_proj[l] || !w->k_proj[l] || !w->v_proj[l] ||
+            !w->o_proj[l] || !w->q_norm[l] || !w->k_norm[l] || !w->post_norm[l] ||
+            !w->gate_proj[l] || !w->up_proj[l] || !w->down_proj[l]) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < w->H; i++) { w->in_norm[l][i] = 1.0f; w->post_norm[l][i] = 1.0f; }
+        for (uint32_t i = 0u; i < w->head_dim; i++) { w->q_norm[l][i] = 1.0f; w->k_norm[l][i] = 1.0f; }
+        fill_rand_f32(w->q_proj[l],    (size_t)qd * w->H, 0.25f);
+        fill_rand_f32(w->k_proj[l],    (size_t)kd * w->H, 0.25f);
+        fill_rand_f32(w->v_proj[l],    (size_t)kd * w->H, 0.25f);
+        fill_rand_f32(w->o_proj[l],    (size_t)w->H * qd, 0.25f);
+        fill_rand_f32(w->gate_proj[l], (size_t)w->M * w->H, 0.20f);
+        fill_rand_f32(w->up_proj[l],   (size_t)w->M * w->H, 0.20f);
+        fill_rand_f32(w->down_proj[l], (size_t)w->H * w->M, 0.20f);
+    }
+    return true;
+}
+
+static void mini_te_free(mini_te_weights_t *w) {
+    free(w->embed_tbl);
+    for (uint32_t l = 0u; l < w->n_layers; l++) {
+        free(w->in_norm[l]); free(w->q_proj[l]); free(w->k_proj[l]); free(w->v_proj[l]);
+        free(w->o_proj[l]); free(w->q_norm[l]); free(w->k_norm[l]); free(w->post_norm[l]);
+        free(w->gate_proj[l]); free(w->up_proj[l]); free(w->down_proj[l]);
+    }
+}
+
+static int mini_te_run(const mini_te_weights_t *w,
+                       const int32_t *toks,
+                       uint32_t n_tok,
+                       uint32_t n_valid,
+                       q4_img_te_prefix_cache_t *cache_opt,
+                       float *out_concat_3h,
+                       float *out_k[3],
+                       float *out_v[3],
+                       uint32_t *out_prefix_reused) {
+    const uint32_t H = w->H, kd = w->n_kv_heads * w->head_dim;
+    if (out_prefix_reused) *out_prefix_reused = 0u;
+
+    q4_img_te_prefix_match_t match;
+    memset(&match, 0, sizeof(match));
+    if (cache_opt) {
+        int mrc = q4_img_te_prefix_cache_match(cache_opt, toks, n_tok, n_valid, &match);
+        if (mrc != Q4_IMG_OK) return mrc;
+        if (match.exact_hit) {
+            if (out_prefix_reused) *out_prefix_reused = n_tok;
+            return q4_img_te_prefix_cache_read_embeds(cache_opt, match.entry_slot, n_tok, out_concat_3h);
+        }
+    }
+
+    const uint32_t pref = (cache_opt && match.prefix_hit) ? match.matched_prefix_tokens : 0u;
+    if (out_prefix_reused) *out_prefix_reused = pref;
+
+    if (pref > 0u) {
+        int erc = q4_img_te_prefix_cache_read_embeds(cache_opt, match.entry_slot, pref, out_concat_3h);
+        if (erc != Q4_IMG_OK) return erc;
+    }
+
+    const uint32_t n_suf = n_tok - pref;
+    float *x_suf = (float *)malloc((size_t)n_suf * H * sizeof(float));
+    float *kp    = (pref > 0u) ? (float *)malloc((size_t)pref * kd * sizeof(float)) : NULL;
+    float *vp    = (pref > 0u) ? (float *)malloc((size_t)pref * kd * sizeof(float)) : NULL;
+    if (!x_suf || (pref > 0u && (!kp || !vp))) {
+        free(x_suf); free(kp); free(vp);
+        return Q4_IMG_ERR_OOM;
+    }
+
+    for (uint32_t i = 0u; i < n_suf; i++) {
+        const uint32_t tid = (uint32_t)(toks[pref + i] & 63);
+        memcpy(x_suf + (size_t)i * H, w->embed_tbl + (size_t)tid * H, (size_t)H * sizeof(float));
+    }
+
+    int rc = Q4_IMG_OK;
+    for (uint32_t l = 0u; l < w->n_layers && rc == Q4_IMG_OK; l++) {
+        if (pref > 0u) {
+            rc = q4_img_te_prefix_cache_read_layer_kv(cache_opt, match.entry_slot, l, pref, kp, vp);
+            if (rc != Q4_IMG_OK) break;
+        }
+        q4_img_te_causal_layer_f32_t ly;
+        ly.hidden_size = w->H;
+        ly.mlp_dim     = w->M;
+        ly.n_heads     = w->n_heads;
+        ly.n_kv_heads  = w->n_kv_heads;
+        ly.head_dim    = w->head_dim;
+        ly.norm_eps    = 1e-6f;
+        ly.rope_theta  = 1000000.0f;
+        ly.in_norm     = w->in_norm[l];
+        ly.q_proj      = w->q_proj[l];
+        ly.k_proj      = w->k_proj[l];
+        ly.v_proj      = w->v_proj[l];
+        ly.o_proj      = w->o_proj[l];
+        ly.q_norm      = w->q_norm[l];
+        ly.k_norm      = w->k_norm[l];
+        ly.post_norm   = w->post_norm[l];
+        ly.gate_proj   = w->gate_proj[l];
+        ly.up_proj     = w->up_proj[l];
+        ly.down_proj   = w->down_proj[l];
+
+        rc = q4_img_te_prefix_eval_layer_f32(&ly, n_tok, n_valid, pref, kp, vp, x_suf,
+                                             out_k ? out_k[l] : NULL,
+                                             out_v ? out_v[l] : NULL);
+        if (rc != Q4_IMG_OK) break;
+
+        /* Tap every layer into [n_tok, 3 * H] matching Qwen3-4B 3-tap concat! */
+        for (uint32_t i = 0u; i < n_suf; i++) {
+            float *dst = out_concat_3h + (size_t)(pref + i) * (3u * H) + (size_t)l * H;
+            memcpy(dst, x_suf + (size_t)i * H, (size_t)H * sizeof(float));
+        }
+    }
+
+    free(x_suf);
+    free(kp);
+    free(vp);
+    return rc;
+}
+
+static void test_track_8f_te_prefix_cache(void) {
+    printf("[test] Track 4.2-8F (Part A): Warm Causal TE KV Prefix Cache (0-ULP FP32 & FP16)...\n");
+
+    mini_te_weights_t w;
+    CHECK(mini_te_init(&w), "8F-TE: init 3-layer causal GQA mini-TE");
+
+    const uint32_t n_tok = 28u;
+    const uint32_t kd    = w.n_kv_heads * w.head_dim;
+    const size_t   emb_n = (size_t)n_tok * (3u * w.H);
+
+    /* Prompt A (n_valid=18) and Prompt B (n_valid=22) share first 12 tokens! */
+    int32_t tok_a[28], tok_b[28];
+    for (uint32_t i = 0u; i < 28u; i++) {
+        tok_a[i] = (i < 18u) ? (int32_t)(i + 3u) : 63;
+        tok_b[i] = (i < 12u) ? tok_a[i] : ((i < 22u) ? (int32_t)(i + 25u) : 63);
+    }
+
+    float *emb_a      = (float *)calloc(emb_n, sizeof(float));
+    float *emb_b_cold = (float *)calloc(emb_n, sizeof(float));
+    float *emb_b_warm = (float *)calloc(emb_n, sizeof(float));
+    float *emb_b_f16  = (float *)calloc(emb_n, sizeof(float));
+    float *emb_a_hit  = (float *)calloc(emb_n, sizeof(float));
+    float *ka[3] = {NULL, NULL, NULL}, *va[3] = {NULL, NULL, NULL};
+    for (uint32_t l = 0u; l < 3u; l++) {
+        ka[l] = (float *)malloc((size_t)n_tok * kd * sizeof(float));
+        va[l] = (float *)malloc((size_t)n_tok * kd * sizeof(float));
+    }
+
+    CHECK(mini_te_run(&w, tok_a, n_tok, 18u, NULL, emb_a, ka, va, NULL) == Q4_IMG_OK,
+          "8F-TE: cold run Prompt A succeeds");
+    CHECK(mini_te_run(&w, tok_b, n_tok, 22u, NULL, emb_b_cold, NULL, NULL, NULL) == Q4_IMG_OK,
+          "8F-TE: cold run Prompt B succeeds");
+
+    q4_img_te_model_sig_t sig;
+    memset(&sig, 0, sizeof(sig));
+    sig.arch_id       = Q4_IMG_ARCH_QWEN3_4B_TE;
+    sig.n_layers      = 3u;
+    sig.n_kv_heads    = w.n_kv_heads;
+    sig.head_dim      = w.head_dim;
+    sig.embed_out_dim = 3u * w.H;
+    memset(sig.te_sha256, 0x5A, 32u);
+
+    /* 1. FP32 KV Prefix Cache -> 0-ULP bit-exact parity! */
+    q4_img_te_prefix_cache_cfg_t ccfg;
+    q4_img_te_prefix_cache_cfg_default(&ccfg);
+    ccfg.kv_dtype = Q4_IMG_TE_KV_F32;
+    q4_img_te_prefix_cache_t *pc = q4_img_te_prefix_cache_create(&ccfg, &sig);
+    CHECK(pc != NULL, "8F-TE: create FP32 prefix cache");
+
+    const float *ck[3] = { ka[0], ka[1], ka[2] };
+    const float *cv[3] = { va[0], va[1], va[2] };
+    CHECK(q4_img_te_prefix_cache_store(pc, tok_a, n_tok, 18u, ck, cv, emb_a, 18u) == Q4_IMG_OK,
+          "8F-TE: store Prompt A KV + embeddings into FP32 cache");
+
+    uint32_t reused = 0u;
+    CHECK(mini_te_run(&w, tok_b, n_tok, 22u, pc, emb_b_warm, NULL, NULL, &reused) == Q4_IMG_OK,
+          "8F-TE: warm prefix-cached run Prompt B succeeds");
+    CHECK(reused == 12u, "8F-TE: matched exact 12-token shared prefix (reused==12)");
+    CHECK(memcmp(emb_b_cold, emb_b_warm, emb_n * sizeof(float)) == 0,
+          "8F-TE: warm FP32 prefix-cached Prompt B is 0-ULP bit-exact vs cold run");
+
+    /* Exact repeat Prompt A hits full cache with 0 compute */
+    uint32_t exact_reused = 0u;
+    CHECK(mini_te_run(&w, tok_a, n_tok, 18u, pc, emb_a_hit, NULL, NULL, &exact_reused) == Q4_IMG_OK &&
+          exact_reused == n_tok &&
+          memcmp(emb_a, emb_a_hit, emb_n * sizeof(float)) == 0,
+          "8F-TE: exact prompt hit returns bit-exact cached embeddings");
+
+    q4_img_te_prefix_cache_stats_t pstats;
+    q4_img_te_prefix_cache_get_stats(pc, &pstats);
+    CHECK(pstats.prefix_hits == 1ULL && pstats.exact_hits == 1ULL &&
+          pstats.used_bytes <= pstats.max_bytes && pstats.live_entries == 1u,
+          "8F-TE: prefix cache telemetry & RAM accounting accurate");
+
+    /* SHA-256 signature change auto-invalidates cache */
+    q4_img_te_model_sig_t sig2 = sig;
+    sig2.te_sha256[0] ^= 0xFFu;
+    CHECK(q4_img_te_prefix_cache_reset_model(pc, &sig2) == Q4_IMG_OK,
+          "8F-TE: reset_model on new SHA-256 succeeds");
+    q4_img_te_prefix_cache_get_stats(pc, &pstats);
+    CHECK(pstats.live_entries == 0u && pstats.used_bytes == 0u,
+          "8F-TE: SHA-256 model signature change auto-clears stale KV entries");
+    q4_img_te_prefix_cache_destroy(pc);
+
+    /* 2. FP16 compact KV Prefix Cache -> -50% KV RAM + cosine > 0.9999 */
+    ccfg.kv_dtype    = Q4_IMG_TE_KV_F16;
+    ccfg.max_entries = 2u;
+    q4_img_te_prefix_cache_t *pc16 = q4_img_te_prefix_cache_create(&ccfg, &sig);
+    CHECK(pc16 != NULL &&
+          q4_img_te_prefix_cache_store(pc16, tok_a, n_tok, 18u, ck, cv, emb_a, 18u) == Q4_IMG_OK,
+          "8F-TE: store Prompt A in compact FP16 KV prefix cache");
+    uint32_t reused16 = 0u;
+    CHECK(mini_te_run(&w, tok_b, n_tok, 22u, pc16, emb_b_f16, NULL, NULL, &reused16) == Q4_IMG_OK &&
+          reused16 == 12u,
+          "8F-TE: warm FP16 prefix-cached Prompt B succeeds");
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0u; i < emb_n; i++) {
+        dot += (double)emb_b_cold[i] * (double)emb_b_f16[i];
+        n0  += (double)emb_b_cold[i] * (double)emb_b_cold[i];
+        n1  += (double)emb_b_f16[i]  * (double)emb_b_f16[i];
+    }
+    const double cos_sim = dot / (sqrt(n0 * n1) + 1e-12);
+    CHECK(cos_sim > 0.9999, "8F-TE: FP16 KV prefix cache maintains cosine similarity > 0.9999");
+
+    /* LRU eviction check when storing 3 distinct entries into max_entries=2 */
+    int32_t tok_c[28], tok_d[28];
+    for (uint32_t i = 0u; i < 28u; i++) {
+        tok_c[i] = (int32_t)((i + 40u) & 63u);
+        tok_d[i] = (int32_t)((i + 51u) & 63u);
+    }
+    CHECK(q4_img_te_prefix_cache_store(pc16, tok_c, n_tok, 16u, ck, cv, emb_a, 16u) == Q4_IMG_OK &&
+          q4_img_te_prefix_cache_store(pc16, tok_d, n_tok, 16u, ck, cv, emb_a, 16u) == Q4_IMG_OK,
+          "8F-TE: LRU eviction inserts 3rd entry into max_entries=2 cache cleanly");
+    q4_img_te_prefix_cache_get_stats(pc16, &pstats);
+    CHECK(pstats.live_entries == 2u && pstats.evictions >= 1ULL,
+          "8F-TE: LRU eviction caps live entries at max_entries=2");
+    q4_img_te_prefix_cache_destroy(pc16);
+
+    for (uint32_t l = 0u; l < 3u; l++) { free(ka[l]); free(va[l]); }
+    free(emb_a); free(emb_b_cold); free(emb_b_warm); free(emb_b_f16); free(emb_a_hit);
+    mini_te_free(&w);
+}
+
+/* Deterministic nonlinear spatial tile decoder callback used to verify
+ * 0-seam & <=1e-6 parity between q4_img_vae_decode_tiled and blend_per_batch! */
+static int synth_vae_tile_bpb_cb(const float *tile_lat,
+                                 uint32_t c_lat,
+                                 uint32_t lh,
+                                 uint32_t lw,
+                                 float *tile_out,
+                                 uint32_t c_out,
+                                 uint32_t oh,
+                                 uint32_t ow,
+                                 void *user) {
+    (void)user;
+    const uint32_t sf = oh / lh;
+    const size_t lsp = (size_t)lh * (size_t)lw;
+    const size_t osp = (size_t)oh * (size_t)ow;
+    for (uint32_t oy = 0u; oy < oh; oy++) {
+        const uint32_t ly = oy / sf;
+        const float    fy = (float)(oy % sf) / (float)sf;
+        for (uint32_t ox = 0u; ox < ow; ox++) {
+            const uint32_t lx = ox / sf;
+            const float    fx = (float)(ox % sf) / (float)sf;
+            const size_t   lp = (size_t)ly * lw + lx;
+            const size_t   op = (size_t)oy * ow + ox;
+            for (uint32_t ch = 0u; ch < c_out; ch++) {
+                const float v0 = tile_lat[(size_t)(ch % c_lat) * lsp + lp];
+                const float v1 = tile_lat[(size_t)((ch + 3u) % c_lat) * lsp + lp];
+                const float yv = tanhf(0.7f * v0 + 0.3f * v1 + 0.05f * (fx - fy));
+                tile_out[(size_t)ch * osp + op] = yv;
+            }
+        }
+    }
+    return Q4_IMG_OK;
+}
+
+static int synth_vae_tile_ref_cb(const float *tile_lat,
+                                 uint32_t c_lat,
+                                 uint32_t lh,
+                                 uint32_t lw,
+                                 float *tile_rgb,
+                                 uint32_t oh,
+                                 uint32_t ow,
+                                 void *user) {
+    return synth_vae_tile_bpb_cb(tile_lat, c_lat, lh, lw, tile_rgb, 3u, oh, ow, user);
+}
+
+static void test_track_8f_blend_per_batch_vae(void) {
+    printf("[test] Track 4.2-8F (Part B): blend_per_batch Tiled VAE Decode (-36..-42%% RAM & 0 seams)...\n");
+
+    /* 1. Verify Rule-2 RAM reduction at 768px & 1024px (FLUX.2 small & full VAE) */
+    {
+        q4_img_vae_bpb_cfg_t cfg768, cfg1024;
+        q4_img_vae_bpb_cfg_default(&cfg768, 768u, 768u, 16u);
+        q4_img_vae_bpb_cfg_default(&cfg1024, 1024u, 1024u, 16u);
+        q4_img_vae_bpb_mem_report_t rep768, rep1024;
+        CHECK(q4_img_vae_bpb_estimate_memory(768u, 768u, 128u, 3u, 96u, 192u, &cfg768, &rep768) == Q4_IMG_OK,
+              "8F-VAE: 768px memory model succeeds");
+        CHECK(q4_img_vae_bpb_estimate_memory(1024u, 1024u, 128u, 3u, 96u, 192u, &cfg1024, &rep1024) == Q4_IMG_OK,
+              "8F-VAE: 1024px memory model succeeds");
+        printf("    [8F-VAE 768px]  naive=%.1f MiB -> bpb=%.1f MiB (total -%.1f%%, stitch -%.1f%%)\n",
+               (double)rep768.total_naive_bytes / (1024.0 * 1024.0),
+               (double)rep768.total_bpb_bytes   / (1024.0 * 1024.0),
+               rep768.scratch_reduction_pct, rep768.stitch_reduction_pct);
+        printf("    [8F-VAE 1024px] naive=%.1f MiB -> bpb=%.1f MiB (total -%.1f%%, stitch -%.1f%%)\n",
+               (double)rep1024.total_naive_bytes / (1024.0 * 1024.0),
+               (double)rep1024.total_bpb_bytes   / (1024.0 * 1024.0),
+               rep1024.scratch_reduction_pct, rep1024.stitch_reduction_pct);
+        CHECK(rep768.scratch_reduction_pct  >= 36.0 && rep768.stitch_reduction_pct  >= 36.0,
+              "8F-VAE: 768px blend_per_batch achieves >= 36% VAE & stitch scratch RAM reduction");
+        CHECK(rep1024.scratch_reduction_pct >= 42.0 && rep1024.stitch_reduction_pct >= 42.0,
+              "8F-VAE: 1024px blend_per_batch achieves >= 42% VAE & stitch scratch RAM reduction");
+    }
+
+    /* 2. Exact parity vs full-accumulator q4_img_vae_decode_tiled (batch=1 & batch=2, non-square) */
+    {
+        const uint32_t c_lat = 8u, h_lat = 30u, w_lat = 26u, sf = 8u;
+        const uint32_t out_h = h_lat * sf, out_w = w_lat * sf;
+        const size_t   lat_n = (size_t)c_lat * h_lat * w_lat;
+        const size_t   out_n = (size_t)3u * out_h * out_w;
+
+        float   *lat     = (float   *)malloc(lat_n * sizeof(float));
+        float   *ref_rgb = (float   *)malloc(out_n * sizeof(float));
+        float   *bpb1    = (float   *)malloc(out_n * sizeof(float));
+        float   *bpb2    = (float   *)malloc(out_n * sizeof(float));
+        float   *bpb_cos = (float   *)malloc(out_n * sizeof(float));
+        uint8_t *bpb_u8  = (uint8_t *)malloc((size_t)out_h * out_w * 3u);
+        CHECK(lat && ref_rgb && bpb1 && bpb2 && bpb_cos && bpb_u8, "8F-VAE: alloc parity buffers");
+        fill_rand_f32(lat, lat_n, 1.2f);
+
+        q4_img_vae_tile_params_t tp_ref = { 96u, 16u, sf };
+        CHECK(q4_img_vae_decode_tiled(lat, c_lat, h_lat, w_lat, &tp_ref,
+                                      synth_vae_tile_ref_cb, NULL, ref_rgb) == Q4_IMG_OK,
+              "8F-VAE: reference q4_img_vae_decode_tiled succeeds");
+
+        q4_img_vae_bpb_cfg_t cfg1 = { 96u, 16u, sf, 1u, false };
+        q4_img_vae_bpb_stats_t st1;
+        CHECK(q4_img_vae_decode_blend_per_batch_f32(lat, c_lat, h_lat, w_lat, 3u, &cfg1,
+                                                    synth_vae_tile_bpb_cb, NULL, bpb1, &st1) == Q4_IMG_OK,
+              "8F-VAE: blend_per_batch (batch=1) FP32 decode succeeds");
+        CHECK(st1.row_bands_flushed >= 3u && st1.stitch_savings_pct >= 50.0,
+              "8F-VAE: rolling row-strip flushes >= 3 bands with >= 50% stitch RAM savings");
+
+        q4_img_vae_bpb_cfg_t cfg2 = { 96u, 16u, sf, 2u, false };
+        q4_img_vae_bpb_stats_t st2;
+        CHECK(q4_img_vae_decode_blend_per_batch_f32(lat, c_lat, h_lat, w_lat, 3u, &cfg2,
+                                                    synth_vae_tile_bpb_cb, NULL, bpb2, &st2) == Q4_IMG_OK,
+              "8F-VAE: blend_per_batch (batch=2) FP32 decode succeeds");
+
+        float max_diff1 = 0.0f, max_diff2 = 0.0f;
+        for (size_t i = 0u; i < out_n; i++) {
+            float d1 = fabsf(ref_rgb[i] - bpb1[i]);
+            float d2 = fabsf(ref_rgb[i] - bpb2[i]);
+            if (d1 > max_diff1) max_diff1 = d1;
+            if (d2 > max_diff2) max_diff2 = d2;
+        }
+        CHECK(max_diff1 <= 1e-6f && max_diff2 <= 1e-6f,
+              "8F-VAE: blend_per_batch (batch=1 & 2) matches full-accum tiler to <= 1e-6 (0 seams)");
+
+        /* Direct RGB8 streaming path (zero full-frame FP32 output buffer!) */
+        CHECK(q4_img_vae_decode_blend_per_batch_rgb_u8(lat, c_lat, h_lat, w_lat, &cfg1,
+                                                       synth_vae_tile_bpb_cb, NULL, bpb_u8, NULL) == Q4_IMG_OK,
+              "8F-VAE: direct RGB8 streaming blend_per_batch succeeds");
+        const size_t sp = (size_t)out_h * (size_t)out_w;
+        uint32_t max_u8_diff = 0u;
+        for (size_t p = 0u; p < sp; p++) {
+            for (uint32_t c = 0u; c < 3u; c++) {
+                float s = (ref_rgb[c * sp + p] * 0.5f + 0.5f) * 255.0f;
+                uint8_t exp_u8 = (s <= 0.0f) ? 0u : (s >= 255.0f ? 255u : (uint8_t)(s + 0.5f));
+                uint8_t got_u8 = bpb_u8[p * 3u + c];
+                uint32_t dd = (got_u8 > exp_u8) ? (uint32_t)(got_u8 - exp_u8) : (uint32_t)(exp_u8 - got_u8);
+                if (dd > max_u8_diff) max_u8_diff = dd;
+            }
+        }
+        CHECK(max_u8_diff == 0u,
+              "8F-VAE: direct RGB8 streaming matches full-frame FP32->RGB8 bit-exact (0-LSB diff)");
+
+        /* Cosine feather mode sanity (finite, bounded, no NaN/Inf) */
+        q4_img_vae_bpb_cfg_t cfg_cos = { 96u, 16u, sf, 1u, true };
+        CHECK(q4_img_vae_decode_blend_per_batch_f32(lat, c_lat, h_lat, w_lat, 3u, &cfg_cos,
+                                                    synth_vae_tile_bpb_cb, NULL, bpb_cos, NULL) == Q4_IMG_OK,
+              "8F-VAE: cosine-feathered blend_per_batch succeeds");
+        bool all_finite = true;
+        for (size_t i = 0u; i < out_n; i++) {
+            if (!isfinite(bpb_cos[i])) { all_finite = false; break; }
+        }
+        CHECK(all_finite, "8F-VAE: cosine-feathered output 100% finite");
+
+        free(lat); free(ref_rgb); free(bpb1); free(bpb2); free(bpb_cos); free(bpb_u8);
+    }
+}
+
+/* =========================================================================
+ * 4. Negative & Adversarial Boundary Hardening Tests (Fail-Closed)
+ * ========================================================================= */
+
+static void test_negative_boundaries(void) {
+    printf("[test] Negative & Boundary Fail-Closed Guards across all 3 v4.2 modules...\n");
+
+    q4_img_overlap_stream_t *ost = NULL;
+    CHECK(q4_img_overlap_stream_create(NULL, &ost) == Q4_IMG_ERR_ARG, "neg: overlap NULL cfg");
+    q4_img_overlap_cfg_t ocfg;
+    q4_img_overlap_cfg_default(&ocfg);
+    ocfg.max_block_bytes = 0u;
+    CHECK(q4_img_overlap_stream_create(&ocfg, &ost) == Q4_IMG_ERR_ARG, "neg: overlap 0 max_block_bytes");
+
+    q4_img_snapback_metrics_t sm;
+    CHECK(q4_img_snapback_apply_rgb(NULL, NULL, NULL, NULL, 0u, 0u, true, NULL, &sm) == Q4_IMG_ERR_ARG,
+          "neg: snapback NULL args");
+    uint8_t dummy[16] = {0};
+    float   fdummy[4] = {0};
+    CHECK(q4_img_inpaint_build_soft_mask(dummy, 0x10000u, 2u, 4u, Q4_IMG_FEATHER_INWARD_LOCK, fdummy) == Q4_IMG_ERR_ARG,
+          "neg: soft mask oversize width rejected");
+    q4_img_sched_state_t bad_sched;
+    memset(&bad_sched, 0, sizeof(bad_sched));
+    q4_img_inpaint_sched_plan_t plan;
+    CHECK(q4_img_inpaint_plan_denoise_schedule(&bad_sched, 0.0f, &plan) == Q4_IMG_ERR_ARG &&
+          q4_img_inpaint_plan_denoise_schedule(&bad_sched, 1.5f, &plan) == Q4_IMG_ERR_ARG &&
+          q4_img_inpaint_plan_denoise_schedule(&bad_sched, NAN, &plan) == Q4_IMG_ERR_ARG,
+          "neg: invalid denoise strengths rejected fail-closed");
+
+    q4_img_face_bbox_t bad_box = { 500u, 500u, 40u, 40u, 1.0f };
+    q4_img_facefix_crop_t crop;
+    CHECK(q4_img_facefix_plan_crop(&bad_box, 128u, 128u, NULL, &crop) == Q4_IMG_ERR_ARG,
+          "neg: out-of-bounds face bbox rejected");
+
+    q4_img_te_model_sig_t bad_sig;
+    memset(&bad_sig, 0, sizeof(bad_sig));
+    CHECK(q4_img_te_prefix_cache_create(NULL, &bad_sig) == NULL,
+          "neg: prefix cache zero-layer signature rejected");
+
+    q4_img_vae_bpb_cfg_t bad_bpb = { 256u, 32u, 0u, 1u, false };
+    CHECK(q4_img_vae_decode_blend_per_batch_f32(fdummy, 4u, 2u, 2u, 3u, &bad_bpb,
+                                                synth_vae_tile_bpb_cb, NULL, fdummy, NULL) == Q4_IMG_ERR_ARG,
+          "neg: blend_per_batch scale_factor=0 rejected");
+}
+
+int main(void) {
+    printf("========================================================================\n");
+    printf("Harmony v4.2 FLUX.2 Mobile Image Studio Clean-Room Unit & Parity Suite\n");
+    printf("========================================================================\n");
+
+    test_track_8g_overlap_stream();
+    test_track_8c_inpaint_snapback_facefix();
+    test_track_8f_te_prefix_cache();
+    test_track_8f_blend_per_batch_vae();
+    test_negative_boundaries();
+
+    printf("========================================================================\n");
+    printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
+    printf("========================================================================\n");
+    return (g_fail == 0) ? 0 : 1;
+}

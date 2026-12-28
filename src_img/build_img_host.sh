@@ -35,6 +35,9 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_img_vae.c"
     "${SCRIPT_DIR}/q4_img_vae_ocl.c"
     "${SCRIPT_DIR}/q4_img_tokcache.c"
+    "${SCRIPT_DIR}/q4_img_overlap_stream.c"
+    "${SCRIPT_DIR}/q4_img_inpaint_snapback.c"
+    "${SCRIPT_DIR}/q4_img_te_prefix_cache.c"
     "${SCRIPT_DIR}/q4_img_dit_ming.c"
     "${SCRIPT_DIR}/q4_img_te_ming.c"
     "${SCRIPT_DIR}/q4_img_flux2k_v8.c"
@@ -71,7 +74,14 @@ case "${MODE}" in
             -o "${BUILD_DIR}/q4-img-cpu" -pthread -lm -ldl
         "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_img_host_unit.c.o" \
             -o "${BUILD_DIR}/test_img_host_unit" -pthread -lm -ldl
-        ls -lh "${BUILD_DIR}/q4-img-cpu" "${BUILD_DIR}/test_img_host_unit"
+        if [[ -f "${ROOT_DIR}/tests/test_img_v42_features.c" ]]; then
+            "${CC}" "${CFLAGS[@]}" -c "${ROOT_DIR}/tests/test_img_v42_features.c" -o "${OBJ_DIR}/test_img_v42_features.c.o"
+            "${CC}" -O2 -g "${OBJS[@]}" "${OBJ_DIR}/test_img_v42_features.c.o" \
+                -o "${BUILD_DIR}/test_img_v42_features" -pthread -lm -ldl
+            ls -lh "${BUILD_DIR}/q4-img-cpu" "${BUILD_DIR}/test_img_host_unit" "${BUILD_DIR}/test_img_v42_features"
+        else
+            ls -lh "${BUILD_DIR}/q4-img-cpu" "${BUILD_DIR}/test_img_host_unit"
+        fi
         ;;
 
     android)

@@ -1300,6 +1300,17 @@ typedef struct q4_img_gen_req {
     uint8_t                 ming_sched_mode;  /* 0=default(dynamic_exp), 1=dynamic_exp, 2=dynamic-full, 3=linear(6.0) */
     /* Additive v3.1 Ming-Image-0.2-Design-Layer multi-layer RGBA decomposition count (0/1=single) */
     uint32_t                layer_count;      /* 0/1 = single image; 2..8 = multi-layer RGBA decomposition (g_cnt) */
+    /* Additive v4.2 FLUX.2 Mobile Image Studio controls (all optional, 0/NULL = default off) */
+    const char             *canvas_image_path;         /* --canvas <in.png>: base canvas for inpainting / img2img */
+    const char             *mask_image_path;           /* --mask <mask.png>: 0=locked bg (Snapback), 255=edit */
+    float                   denoise_strength;          /* --denoise <F>: (0,1], 0 => 1.0f full denoise */
+    bool                    diff_diffusion;            /* --diff-diffusion: continuous per-pixel strength map */
+    uint32_t                mask_feather_px;           /* --mask-feather <N>: inward zero-lock feather radius */
+    bool                    facefix;                   /* --facefix: localized face-crop refine pass */
+    float                   facefix_denoise;           /* --facefix-denoise <F>: 0 => default 0.40f */
+    bool                    strict_2slot_stream;       /* --stream-2slot: force 0/N resident 2-slot DiT HWM */
+    bool                    tiled_vae_blend_per_batch; /* --vae-tiled-bpb: streaming row-strip tiled VAE decode */
+    uint32_t                vae_tile_px;               /* --vae-tile-px <N>: 0 => auto (512 @ >=768px) */
 } q4_img_gen_req_t;
 
 typedef struct q4_img_gen_stats {
@@ -1337,6 +1348,13 @@ typedef struct q4_img_gen_stats {
     uint32_t              layers_generated;
     /* Additive v4.1 resolved RNG seed telemetry (actual seed used after seed<=0 OS entropy draw) */
     uint64_t              seed_used;
+    /* Additive v4.2 FLUX.2 Mobile Image Studio telemetry */
+    bool                  te_prefix_cache_hit;
+    uint32_t              te_prefix_tokens_reused;
+    bool                  vae_used_blend_per_batch;
+    bool                  inpaint_snapback_applied;
+    double                inpaint_bg_psnr_db;
+    uint32_t              facefix_regions_refined;
 } q4_img_gen_stats_t;
 
 void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);
