@@ -4418,35 +4418,59 @@ int q4_hmx_i8_selftest_sess(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
 }
 
 typedef struct {
-    const float *X;
-    uint16_t    *tmp_a_rm;   /* [32, k_tile] u16 */
-    float       *sx_rows;    /* [32, n_chunks_tile] f32 (scaled by 256.0f for W8A16 epilogue!) */
-    uint32_t     m0;
-    uint32_t     mb;
-    uint32_t     k_cols;
-    uint32_t     k0;
-    uint32_t     k_tile;
-    uint32_t     k_chunk;    /* 64 for TILE32, 512 for FNT-i8! */
+    q4_engine_ctx_t *ctx;
+    const float     *X;
+    uint16_t        *tmp_a_rm;    /* Fallback [n_m][32][k_tile] u16 if worker_dq == NULL */
+    uint8_t         *act_crot0;   /* Base act_crot[0] (+mi * 128 KiB per tile) */
+    float           *sx_rows_base;/* [n_m][32][n_chunks_tile] f32 */
+    uint32_t         m_base;
+    uint32_t         n_m;
+    uint32_t         mb[4];
+    uint32_t         k_cols;
+    uint32_t         k0;
+    uint32_t         k_tile;
+    uint32_t         k_chunk;     /* 64 for TILE32, 512 for FNT-i8! */
 } q4_hmx_act_i8_job_t;
 
-static void q4_hmx_quant_act_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
+/* Fused zero-barrier L1D-hot multi-tile act quant + croton row-pair pack:
+ * collapses 2*n_m (up to 8) pool dispatches into 1 dispatch and eliminates the
+ * 512 KiB VTCM tmp_a_rm write+read bounce by packing each quantized row-pair
+ * immediately from worker-private L1D scratch (0-ULP bit-exact!). */
+static void q4_hmx_quant_pack_i8_multi_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_hmx_act_i8_job_t *j = (const q4_hmx_act_i8_job_t *)arg;
     const uint32_t n_chunks = j->k_tile / j->k_chunk;
+    const uint32_t tot_rp   = j->n_m * 16u;
 #ifdef __hexagon__
-    for (uint32_t r = wid; r < 32u; r += nw) {
-        uint16_t *dst = j->tmp_a_rm + (size_t)r * j->k_tile;
-        float    *sxr = j->sx_rows  + (size_t)r * n_chunks;
-        const float *src = (r < j->mb)
-            ? (j->X + (size_t)(j->m0 + r) * j->k_cols + j->k0)
-            : NULL;
+    uint16_t *l1_pair = (j->ctx && j->ctx->worker_dq)
+                      ? (uint16_t *)(j->ctx->worker_dq + (size_t)wid * 12288u + 2048u)
+                      : NULL;
+    for (uint32_t idx = wid; idx < tot_rp; idx += nw) {
+        const uint32_t mi = idx >> 4;
+        const uint32_t rp = idx & 15u;
+        const uint32_t ra = rp * 2u;
+        const uint32_t rb = ra + 1u;
+        const uint32_t mb = j->mb[mi];
+        const uint32_t m0 = j->m_base + mi * 32u;
+        uint16_t *pair_buf = l1_pair
+                           ? l1_pair
+                           : (j->tmp_a_rm + ((size_t)mi * 32u + ra) * j->k_tile);
+        float *sxm = j->sx_rows_base + (size_t)mi * 32u * n_chunks;
+        const float *srca = (ra < mb) ? (j->X + (size_t)(m0 + ra) * j->k_cols + j->k0) : NULL;
+        const float *srcb = (rb < mb) ? (j->X + (size_t)(m0 + rb) * j->k_cols + j->k0) : NULL;
         if (j->k_chunk == 64u) {
-            q4_hmx_quant_act_i8_row_v81(src, n_chunks, dst, sxr);
+            q4_hmx_quant_act_i8_row_v81(srca, n_chunks, pair_buf,             sxm + (size_t)ra * n_chunks);
+            q4_hmx_quant_act_i8_row_v81(srcb, n_chunks, pair_buf + j->k_tile, sxm + (size_t)rb * n_chunks);
         } else {
-            q4_hmx_quant_act_i8_chunk_v81(src, j->k_chunk, n_chunks, dst, sxr);
+            q4_hmx_quant_act_i8_chunk_v81(srca, j->k_chunk, n_chunks, pair_buf,             sxm + (size_t)ra * n_chunks);
+            q4_hmx_quant_act_i8_chunk_v81(srcb, j->k_chunk, n_chunks, pair_buf + j->k_tile, sxm + (size_t)rb * n_chunks);
         }
+        q4_hmx_pack_row_32xK_hf_pairs_v81(
+            pair_buf,
+            j->act_crot0 + (size_t)mi * 131072u + (size_t)rp * 128u,
+            j->k_tile, 1u);
     }
 #else
-    (void)n_chunks; (void)wid; (void)nw;
+    (void)n_chunks; (void)tot_rp; (void)wid; (void)nw;
 #endif
 }
 
@@ -5122,37 +5146,80 @@ static inline void q4_pipe_epi_super_slice(const q4_hmx_i8_pipe_t *p,
     }
 }
 
+typedef struct {
+    uint32_t ci;
+    uint32_t p0;
+    uint32_t pc;
+    uint32_t si;
+    uint32_t n_st;
+    uint32_t sp0;
+    uint32_t sb;
+    const uint8_t *vcur;
+    int valid;
+} q4_i8_st_cursor_t;
+
+static inline void q4_i8_cursor_init(q4_i8_st_cursor_t *c, const q4_hmx_i8_pipe_t *p) {
+    memset(c, 0, sizeof(*c));
+    if (p->n_chunks == 0u || p->n_pairs == 0u) return;
+    c->ci    = 0u;
+    c->p0    = 0u;
+    c->pc    = (p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : p->n_pairs;
+    c->si    = 0u;
+    c->n_st  = (c->pc + p->super_pairs - 1u) / p->super_pairs;
+    c->sp0   = 0u;
+    c->sb    = (p->super_pairs <= c->pc) ? p->super_pairs : c->pc;
+    c->vcur  = p->use_udma ? p->vbuf[0] : p->src_base;
+    c->valid = 1;
+}
+
+static inline void q4_i8_cursor_advance(q4_i8_st_cursor_t *c, const q4_hmx_i8_pipe_t *p) {
+    if (!c->valid) return;
+    if (c->si + 1u < c->n_st) {
+        c->si++;
+        c->sp0 = c->si * p->super_pairs;
+        c->sb  = (c->sp0 + p->super_pairs <= c->pc) ? p->super_pairs : (c->pc - c->sp0);
+        return;
+    }
+    if (c->ci + 1u < p->n_chunks) {
+        c->ci++;
+        c->p0   = c->ci * p->chunk_pairs;
+        c->pc   = (c->p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - c->p0);
+        c->si   = 0u;
+        c->n_st = (c->pc + p->super_pairs - 1u) / p->super_pairs;
+        c->sp0  = 0u;
+        c->sb   = (p->super_pairs <= c->pc) ? p->super_pairs : c->pc;
+        c->vcur = p->use_udma ? p->vbuf[c->ci & 1u] : (p->src_base + (size_t)c->p0 * p->pair_bytes);
+        return;
+    }
+    c->valid = 0;
+}
+
 static void q4_pipe_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
     q4_hmx_i8_pipe_t *p = (q4_hmx_i8_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     uint32_t seq = 0u;
 
-    for (uint32_t ci = 0u; ci < p->n_chunks; ci++) {
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        const uint32_t p0 = ci * p->chunk_pairs;
-        const uint32_t pc = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
-        const uint32_t cslot = ci & 1u;
-        const uint8_t *vcur;
-        if (p->use_udma) {
-            if (wid == 0u) {
+    if (n_other == 0u) {
+        for (uint32_t ci = 0u; ci < p->n_chunks; ci++) {
+            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+            const uint32_t p0    = ci * p->chunk_pairs;
+            const uint32_t pc    = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
+            const uint32_t cslot = ci & 1u;
+            const uint8_t *vcur;
+            if (p->use_udma) {
                 (void)q4_dma_wait_all(p->dma);
                 if (ci + 1u < p->n_chunks) {
-                    uint32_t np0 = (ci + 1u) * p->chunk_pairs;
-                    uint32_t npc = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
+                    const uint32_t np0 = (ci + 1u) * p->chunk_pairs;
+                    const uint32_t npc = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
                     (void)q4_dma_copy_async_1d(p->dma, cslot ^ 1u, p->vbuf[cslot ^ 1u],
                                                p->src_base + (size_t)np0 * p->pair_bytes,
                                                npc * (uint32_t)p->pair_bytes, 1);
                 }
+                vcur = p->vbuf[cslot];
+            } else {
+                vcur = p->src_base + (size_t)p0 * p->pair_bytes;
             }
-            if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            vcur = p->vbuf[cslot];
-        } else {
-            vcur = p->src_base + (size_t)p0 * p->pair_bytes;
-        }
-
-        const uint32_t n_st = (pc + p->super_pairs - 1u) / p->super_pairs;
-
-        if (n_other == 0u) {
+            const uint32_t n_st = (pc + p->super_pairs - 1u) / p->super_pairs;
             for (uint32_t si = 0u; si < n_st; si++) {
                 const uint32_t sp0 = si * p->super_pairs;
                 const uint32_t sb  = (sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - sp0);
@@ -5163,87 +5230,85 @@ static void q4_pipe_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
                 if (hrc != Q4_OK) { p->hmx_err = hrc; break; }
                 q4_pipe_epi_super_slice(p, p0 + sp0, sb, 0u, 0u, 0u, 1u);
             }
-            continue;
         }
-
-        /* Prime super-tile 0 across ALL nw HVX workers into hslot=0, sc_slot=0 */
-        const uint32_t sb0 = (p->super_pairs <= pc) ? p->super_pairs : pc;
-        q4_pipe_prep_super_slice(p, vcur, 0u, sb0, 0u, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-
-        /* 3-way overlapped super-tiled steady state:
-         *   - q4-hmx-q executes all cur_bp pairs of super-tile si on hslot `cur`
-         *   - ALL nw HVX workers run epi(si-1) + prep(si+1) on `nxt`! */
-        for (uint32_t si = 0u; si < n_st; si++) {
-            const uint32_t cur = si & 1u;
-            const uint32_t nxt = cur ^ 1u;
-            const uint32_t sp0 = si * p->super_pairs;
-            const uint32_t sb  = (sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - sp0);
-            int sub_rc = Q4_OK;
-            if (wid == 0u) {
-                p->hmx_args[cur].cur_bp = sb;
-                sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hmx_cb, &p->hmx_args[cur]);
-            }
-            if (si > 0u) {
-                const uint32_t p_sp0 = (si - 1u) * p->super_pairs;
-                const uint32_t p_sb  = (p_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - p_sp0);
-                q4_pipe_epi_super_slice(p, p0 + p_sp0, p_sb, nxt, (si - 1u) % 3u, wid, nw);
-            }
-            if (si + 1u < n_st) {
-                const uint32_t n_sp0 = (si + 1u) * p->super_pairs;
-                const uint32_t n_sb  = (n_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - n_sp0);
-                q4_pipe_prep_super_slice(p, vcur, n_sp0, n_sb,
-                                         nxt, (si + 1u) % 3u, wid, nw);
-            }
-            if (wid == 0u) {
-                int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
-                if (wrc != Q4_OK) {
-                    __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
-                }
-            }
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        }
-
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-
-        /* Drain final super-tile epilogue across ALL nw workers (vcur dead afterwards!). */
-        const uint32_t l_sp0 = (n_st - 1u) * p->super_pairs;
-        const uint32_t l_sb  = (l_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - l_sp0);
-        q4_pipe_epi_super_slice(p, p0 + l_sp0, l_sb, (n_st - 1u) & 1u, (n_st - 1u) % 3u, wid, nw);
-        if (ci + 1u < p->n_chunks) {
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        }
+        return;
     }
-}
 
-/* Wave-9 Pillar 2: Multi-thread parallel act_crot packer (kills 1T pack_row stalls!). */
-typedef struct {
-    const uint16_t *tmp_a_rm;
-    uint8_t        *act_crot;
-    uint32_t        k_tile;
-} q4_hmx_pack_row_job_t;
+    /* Continuous inter-chunk HMX/HVX/uDMA streaming across chunks 0..n_chunks-1:
+     * eliminates chunk-boundary HMX drain+prime bubbles and 3 barriers per chunk (0-ULP!). */
+    q4_i8_st_cursor_t prev, cur, next, next2;
+    memset(&prev, 0, sizeof(prev));
+    q4_i8_cursor_init(&cur, p);
+    if (!cur.valid) return;
+    next  = cur;  q4_i8_cursor_advance(&next,  p);
+    next2 = next; q4_i8_cursor_advance(&next2, p);
 
-static void q4_hmx_pack_row_worker(void *arg, uint32_t wid, uint32_t nw) {
-    const q4_hmx_pack_row_job_t *j = (const q4_hmx_pack_row_job_t *)arg;
-    const uint32_t rpw = (16u + nw - 1u) / nw;
-    const uint32_t rp0 = wid * rpw;
-    if (rp0 >= 16u) return;
-    const uint32_t rp1 = (rp0 + rpw < 16u) ? (rp0 + rpw) : 16u;
-    q4_hmx_pack_row_32xK_hf_pairs_v81(
-        j->tmp_a_rm + (size_t)(rp0 * 2u) * j->k_tile,
-        j->act_crot + (size_t)rp0 * 128u,
-        j->k_tile, rp1 - rp0);
-}
+    if (p->use_udma) {
+        if (wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+            if (p->n_chunks > 1u) {
+                const uint32_t np0 = p->chunk_pairs;
+                const uint32_t npc = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
+                (void)q4_dma_copy_async_1d(p->dma, 1u, p->vbuf[1],
+                                           p->src_base + (size_t)np0 * p->pair_bytes,
+                                           npc * (uint32_t)p->pair_bytes, 1);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
 
-static inline void q4_hmx_pack_row_32xK_parallel(q4_dsp_session_t *sess,
-                                                 const uint16_t *tmp_a_rm,
-                                                 uint8_t *act_crot, uint32_t k_tile) {
-    if (k_tile >= 256u && q4_session_n_workers(sess) >= 2u) {
-        q4_hmx_pack_row_job_t pj = { tmp_a_rm, act_crot, k_tile };
-        q4_pool_dispatch(sess, q4_hmx_pack_row_worker, &pj);
-    } else {
-        q4_hmx_pack_row_32xK_hf_v81(tmp_a_rm, act_crot, k_tile);
+    /* Prime global super-tile 0 into hslot=0, sc_slot=0 */
+    q4_pipe_prep_super_slice(p, cur.vcur, cur.sp0, cur.sb, 0u, 0u, wid, nw);
+    if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
+        (void)q4_dma_wait_all(p->dma);
+    }
+    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+
+    uint32_t g_si = 0u;
+    while (cur.valid) {
+        const uint32_t hcur = g_si & 1u;
+        const uint32_t hnxt = hcur ^ 1u;
+        int sub_rc = Q4_OK;
+        if (wid == 0u) {
+            p->hmx_args[hcur].cur_bp = cur.sb;
+            sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hmx_cb, &p->hmx_args[hcur]);
+            if (p->use_udma && next.valid && next.ci > cur.ci && cur.ci + 2u < p->n_chunks) {
+                const uint32_t dci   = cur.ci + 2u;
+                const uint32_t dslot = dci & 1u;
+                const uint32_t np0   = dci * p->chunk_pairs;
+                const uint32_t npc   = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
+                (void)q4_dma_copy_async_1d(p->dma, dslot, p->vbuf[dslot],
+                                           p->src_base + (size_t)np0 * p->pair_bytes,
+                                           npc * (uint32_t)p->pair_bytes, 1);
+            }
+        }
+        if (prev.valid) {
+            q4_pipe_epi_super_slice(p, prev.p0 + prev.sp0, prev.sb, hnxt, (g_si - 1u) % 3u, wid, nw);
+        }
+        if (next.valid) {
+            q4_pipe_prep_super_slice(p, next.vcur, next.sp0, next.sb, hnxt, (g_si + 1u) % 3u, wid, nw);
+        }
+        if (wid == 0u) {
+            int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
+            if (wrc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            }
+            if (p->use_udma && next2.valid && next2.ci > next.ci) {
+                (void)q4_dma_wait_all(p->dma);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
+
+        prev = cur;
+        cur  = next;
+        next = next2;
+        q4_i8_cursor_advance(&next2, p);
+        g_si++;
+    }
+
+    if (prev.valid) {
+        q4_pipe_epi_super_slice(p, prev.p0 + prev.sp0, prev.sb, (g_si - 1u) & 1u, (g_si - 1u) % 3u, wid, nw);
     }
 }
 
@@ -5379,18 +5444,20 @@ static int q4_linear_try_hmx_i8_64c_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uin
             const int skip_act_pack = (act_prepacked && m_base == 0u && k0 == 0u &&
                                        batch_k <= max_nm * 32u && k_cols <= 2048u) ? 1 : 0;
             if (!skip_act_pack) {
-                for (uint32_t mi = 0u; mi < n_m; mi++) {
-                    q4_hmx_act_i8_job_t aj;
-                    aj.X = X; aj.tmp_a_rm = tmp_a_rm;
-                    aj.sx_rows = sx_base + (size_t)mi * 32u * n_chunks_tile;
-                    aj.m0 = m_base + mi * 32u; aj.mb = mb_arr[mi];
-                    aj.k_cols = k_cols; aj.k0 = k0; aj.k_tile = k_tile;
-                    aj.k_chunk = k_chunk;
-                    q4_pool_dispatch(ctx->sess, q4_hmx_quant_act_i8_worker, &aj);
-                    q4_hmx_pack_row_32xK_parallel(ctx->sess, tmp_a_rm,
-                                                  vtcm->hmx_a2.act_crot[0] + (size_t)mi * 128u * 1024u,
-                                                  k_tile);
-                }
+                q4_hmx_act_i8_job_t aj;
+                aj.ctx          = ctx;
+                aj.X            = X;
+                aj.tmp_a_rm     = tmp_a_rm;
+                aj.act_crot0    = vtcm->hmx_a2.act_crot[0];
+                aj.sx_rows_base = sx_base;
+                aj.m_base       = m_base;
+                aj.n_m          = n_m;
+                for (uint32_t mi = 0u; mi < 4u; mi++) aj.mb[mi] = mb_arr[mi];
+                aj.k_cols       = k_cols;
+                aj.k0           = k0;
+                aj.k_tile       = k_tile;
+                aj.k_chunk      = k_chunk;
+                q4_pool_dispatch(ctx->sess, q4_hmx_quant_pack_i8_multi_worker, &aj);
             }
             if (whole_pinned_vtcm && m_base == 0u && k0 == 0u) {
                 (void)q4_dma_wait_all(dma);
@@ -5587,37 +5654,55 @@ static void q4_pipe_hf_hmx_cb(void *arg) {
 typedef struct {
     q4_engine_ctx_t *ctx;
     const float     *X;
-    uint16_t        *tmp_a_rm;
-    float           *sx_out;
-    uint32_t         m0;
-    uint32_t         mb;
+    uint8_t         *act_crot0;
+    float           *sx_rows[4];
+    uint32_t         m_base;
+    uint32_t         n_m;
+    uint32_t         mb[4];
     uint32_t         k_cols;
     uint32_t         k0;
     uint32_t         k_tile;
 } q4_hmx_act_hf_scaled_job_t;
 
-static void q4_hmx_act_hf_scaled_worker(void *arg, uint32_t wid, uint32_t nw) {
+/* Fused zero-barrier L1D-hot multi-tile FP16 scaled act quant + croton row-pair pack:
+ * collapses 2*n_m (up to 8) pool dispatches into 1 dispatch and eliminates the
+ * 512 KiB VTCM tmp_a_rm bounce by packing each row-pair directly from worker L1D. */
+static void q4_hmx_quant_pack_hf_multi_worker(void *arg, uint32_t wid, uint32_t nw) {
     const q4_hmx_act_hf_scaled_job_t *j = (const q4_hmx_act_hf_scaled_job_t *)arg;
-    float *l1_row = j->ctx->worker_dq + (size_t)wid * 12288u;
+    float    *l1_row   = j->ctx->worker_dq + (size_t)wid * 12288u;
+    uint16_t *pair_buf = (uint16_t *)(l1_row + 2048u);
     int zero_ready = 0;
-    for (uint32_t r = wid; r < 32u; r += nw) {
-        uint16_t *dst = j->tmp_a_rm + (size_t)r * j->k_tile;
-        if (r < j->mb) {
-            const float *src = j->X + (size_t)(j->m0 + r) * j->k_cols + j->k0;
-            if (((uintptr_t)src & 127u) != 0u) {
-                memcpy(l1_row, src, (size_t)j->k_tile * sizeof(float));
-                src = l1_row;
-                zero_ready = 0;
+    const uint32_t tot_rp = j->n_m * 16u;
+    for (uint32_t idx = wid; idx < tot_rp; idx += nw) {
+        const uint32_t mi = idx >> 4;
+        const uint32_t rp = idx & 15u;
+        const uint32_t m0 = j->m_base + mi * 32u;
+        const uint32_t mb = j->mb[mi];
+        float *sx_out = j->sx_rows[mi];
+        for (uint32_t sub = 0u; sub < 2u; sub++) {
+            const uint32_t r = rp * 2u + sub;
+            uint16_t *dst = pair_buf + (size_t)sub * j->k_tile;
+            if (r < mb) {
+                const float *src = j->X + (size_t)(m0 + r) * j->k_cols + j->k0;
+                if (((uintptr_t)src & 127u) != 0u) {
+                    memcpy(l1_row, src, (size_t)j->k_tile * sizeof(float));
+                    src = l1_row;
+                    zero_ready = 0;
+                }
+                sx_out[r] = q4_hvx_f32_row_to_f16_scaled_v81(src, dst, j->k_tile);
+            } else {
+                if (!zero_ready) {
+                    memset(l1_row, 0, (size_t)j->k_tile * sizeof(float));
+                    zero_ready = 1;
+                }
+                (void)q4_hvx_f32_row_to_f16_scaled_v81(l1_row, dst, j->k_tile);
+                sx_out[r] = 0.0f;
             }
-            j->sx_out[r] = q4_hvx_f32_row_to_f16_scaled_v81(src, dst, j->k_tile);
-        } else {
-            if (!zero_ready) {
-                memset(l1_row, 0, (size_t)j->k_tile * sizeof(float));
-                zero_ready = 1;
-            }
-            (void)q4_hvx_f32_row_to_f16_scaled_v81(l1_row, dst, j->k_tile);
-            j->sx_out[r] = 0.0f;
         }
+        q4_hmx_pack_row_32xK_hf_pairs_v81(
+            pair_buf,
+            j->act_crot0 + (size_t)mi * 131072u + (size_t)rp * 128u,
+            j->k_tile, 1u);
     }
 }
 
@@ -5695,30 +5780,26 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     uint32_t seq = 0u;
 
-    for (uint32_t ci = 0u; ci < p->n_chunks; ci++) {
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        const uint32_t b0 = ci * p->chunk_b;
-        const uint32_t bc = (b0 + p->chunk_b <= p->n_blk64) ? p->chunk_b : (p->n_blk64 - b0);
-        const uint32_t cslot = ci & 1u;
-        const uint8_t *vcur = NULL;
-        if (p->use_udma) {
-            if (wid == 0u) {
+    if (n_other == 0u) {
+        for (uint32_t ci = 0u; ci < p->n_chunks; ci++) {
+            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+            const uint32_t b0    = ci * p->chunk_b;
+            const uint32_t bc    = (b0 + p->chunk_b <= p->n_blk64) ? p->chunk_b : (p->n_blk64 - b0);
+            const uint32_t cslot = ci & 1u;
+            const uint8_t *vcur  = NULL;
+            if (p->use_udma) {
                 (void)q4_dma_wait_all(p->dma);
                 if (ci + 1u < p->n_chunks) {
-                    uint32_t nb0 = (ci + 1u) * p->chunk_b;
-                    uint32_t nbc = (nb0 + p->chunk_b <= p->n_blk64) ? p->chunk_b : (p->n_blk64 - nb0);
+                    const uint32_t nb0 = (ci + 1u) * p->chunk_b;
+                    const uint32_t nbc = (nb0 + p->chunk_b <= p->n_blk64) ? p->chunk_b : (p->n_blk64 - nb0);
                     (void)q4_dma_copy_async_1d(p->dma, cslot ^ 1u, p->vbuf[cslot ^ 1u],
                                                p->src_base + (size_t)nb0 * p->blk64_bytes,
                                                nbc * (uint32_t)p->blk64_bytes, 1);
                 }
+                vcur = p->vbuf[cslot];
+            } else if (!p->is_p12) {
+                vcur = p->src_base + (size_t)b0 * p->blk64_bytes;
             }
-            if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            vcur = p->vbuf[cslot];
-        } else if (!p->is_p12) {
-            vcur = p->src_base + (size_t)b0 * p->blk64_bytes;
-        }
-
-        if (n_other == 0u) {
             for (uint32_t si = 0u; si < bc; si++) {
                 q4_pipe_hf_prep_rows(p, vcur, b0, si, 0u, 0u, 1u);
                 q4_pipe_hf_pack_crots(p, 0u, 0u, 1u);
@@ -5731,65 +5812,111 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
                 }
                 q4_pipe_hf_epi_rows(p, b0 + si, 0u, 0u, 1u);
             }
-            continue;
         }
+        return;
+    }
 
-        /* Prime block 0 -> hslot=0, sc_slot=0 */
-        q4_pipe_hf_prep_rows(p, vcur, b0, 0u, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        q4_pipe_hf_pack_crots(p, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+    /* Continuous inter-chunk HMX/HVX/uDMA streaming + parallel n_m unpack_out across all nw workers:
+     * eliminates wid==0 serial unpack_out bottleneck, chunk-boundary HMX drain+prime bubbles,
+     * and 4 barriers per uDMA chunk (0-ULP bit-exact!). */
+    const uint32_t n_tot = p->n_blk64;
+    if (n_tot == 0u) return;
 
-        for (uint32_t si = 0u; si < bc; si++) {
-            const uint32_t cur = si & 1u;
-            const uint32_t nxt = cur ^ 1u;
-            int sub_rc = Q4_OK;
-            if (wid == 0u) {
-                sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hf_hmx_cb, &p->hmx_args[cur]);
-                if (si > 0u) {
-                    for (uint32_t mi = 0u; mi < p->n_m; mi++) {
-                        q4_hmx_unpack_out_32x64_hf_v81(p->out_crot[nxt] + (size_t)mi * 4096u,
-                                                       p->tmp_o_ddr[mi], 64u);
-                    }
-                }
-            }
-            if (si + 1u < bc) {
-                q4_pipe_hf_prep_rows(p, vcur, b0, si + 1u, (si + 1u) % 3u, wid, nw);
-            }
-            if (si > 0u || si + 1u < bc) {
-                if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            }
-            if (si > 0u) {
-                q4_pipe_hf_epi_rows(p, b0 + si - 1u, (si - 1u) % 3u, wid, nw);
-            }
-            if (si + 1u < bc) {
-                q4_pipe_hf_pack_crots(p, nxt, wid, nw);
-            }
-            if (wid == 0u) {
-                int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
-                if (wrc != Q4_OK) {
-                    __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
-                }
-            }
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        }
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-
-        /* Drain final block bc - 1 */
-        const uint32_t last_slot = (bc - 1u) & 1u;
-        const uint32_t last_sc   = (bc - 1u) % 3u;
+    if (p->use_udma) {
         if (wid == 0u) {
-            for (uint32_t mi = 0u; mi < p->n_m; mi++) {
-                q4_hmx_unpack_out_32x64_hf_v81(p->out_crot[last_slot] + (size_t)mi * 4096u,
+            (void)q4_dma_wait_all(p->dma);
+            if (p->n_chunks > 1u) {
+                const uint32_t nb0 = p->chunk_b;
+                const uint32_t nbc = (nb0 + p->chunk_b <= n_tot) ? p->chunk_b : (n_tot - nb0);
+                (void)q4_dma_copy_async_1d(p->dma, 1u, p->vbuf[1],
+                                           p->src_base + (size_t)nb0 * p->blk64_bytes,
+                                           nbc * (uint32_t)p->blk64_bytes, 1);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
+
+    /* Prime global block 0 -> hslot=0, sc_slot=0 */
+    {
+        const uint8_t *v0 = p->use_udma ? p->vbuf[0] : (p->is_p12 ? NULL : p->src_base);
+        q4_pipe_hf_prep_rows(p, v0, 0u, 0u, 0u, wid, nw);
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        q4_pipe_hf_pack_crots(p, 0u, wid, nw);
+        if (p->use_udma && p->chunk_b == 1u && n_tot > 1u && wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
+
+    uint32_t ci = 0u, bi = 0u, b0 = 0u;
+    for (uint32_t g_bi = 0u; g_bi < n_tot; g_bi++) {
+        const uint32_t cur = g_bi & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const uint32_t has_next = (g_bi + 1u < n_tot) ? 1u : 0u;
+        const uint32_t n_is_new_chunk = (has_next && (bi + 1u == p->chunk_b)) ? 1u : 0u;
+        const uint32_t n_ci = n_is_new_chunk ? (ci + 1u) : ci;
+        const uint32_t n_b0 = n_is_new_chunk ? (b0 + p->chunk_b) : b0;
+        const uint32_t n_bi = n_is_new_chunk ? 0u : (bi + 1u);
+        int sub_rc = Q4_OK;
+
+        if (wid == 0u) {
+            sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hf_hmx_cb, &p->hmx_args[cur]);
+            if (p->use_udma && n_is_new_chunk && ci + 2u < p->n_chunks) {
+                const uint32_t dci   = ci + 2u;
+                const uint32_t dslot = dci & 1u;
+                const uint32_t db0   = dci * p->chunk_b;
+                const uint32_t dbc   = (db0 + p->chunk_b <= n_tot) ? p->chunk_b : (n_tot - db0);
+                (void)q4_dma_copy_async_1d(p->dma, dslot, p->vbuf[dslot],
+                                           p->src_base + (size_t)db0 * p->blk64_bytes,
+                                           dbc * (uint32_t)p->blk64_bytes, 1);
+            }
+        }
+        if (g_bi > 0u) {
+            for (uint32_t mi = wid; mi < p->n_m; mi += nw) {
+                q4_hmx_unpack_out_32x64_hf_v81(p->out_crot[nxt] + (size_t)mi * 4096u,
                                                p->tmp_o_ddr[mi], 64u);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        q4_pipe_hf_epi_rows(p, b0 + bc - 1u, last_sc, wid, nw);
-        if (ci + 1u < p->n_chunks) {
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+        if (has_next) {
+            const uint8_t *vn = p->use_udma ? p->vbuf[n_ci & 1u]
+                              : (p->is_p12 ? NULL : (p->src_base + (size_t)n_b0 * p->blk64_bytes));
+            q4_pipe_hf_prep_rows(p, vn, n_b0, n_bi, (g_bi + 1u) % 3u, wid, nw);
         }
+        if (g_bi > 0u || has_next) {
+            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        }
+        if (g_bi > 0u) {
+            q4_pipe_hf_epi_rows(p, g_bi - 1u, (g_bi - 1u) % 3u, wid, nw);
+        }
+        if (has_next) {
+            q4_pipe_hf_pack_crots(p, nxt, wid, nw);
+        }
+        if (wid == 0u) {
+            int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
+            if (wrc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            }
+            if (p->use_udma && g_bi + 2u < n_tot && (n_bi + 1u == p->chunk_b)) {
+                (void)q4_dma_wait_all(p->dma);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
+
+        ci = n_ci;
+        b0 = n_b0;
+        bi = n_bi;
+    }
+
+    /* Single final drain across all nw workers */
+    {
+        const uint32_t lslot = (n_tot - 1u) & 1u;
+        for (uint32_t mi = wid; mi < p->n_m; mi += nw) {
+            q4_hmx_unpack_out_32x64_hf_v81(p->out_crot[lslot] + (size_t)mi * 4096u,
+                                           p->tmp_o_ddr[mi], 64u);
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        q4_pipe_hf_epi_rows(p, n_tot - 1u, (n_tot - 1u) % 3u, wid, nw);
     }
 }
 
@@ -5927,7 +6054,6 @@ static __attribute__((noinline)) int q4_linear_try_hmx_bf16_p12_ex(
         q4_vtcm_preload_drain(ctx);
     }
 
-    uint16_t *tmp_a_rm = (uint16_t *)vtcm->hmx_a2.epilogue_f32; /* 512 KiB VTCM (HVX vmem only!) */
     for (uint32_t m_base = 0u; m_base < batch_k; m_base += max_nm * 32u) {
         uint32_t rem_m = batch_k - m_base;
         uint32_t cur_m = (rem_m > max_nm * 32u) ? (max_nm * 32u) : rem_m;
@@ -5952,22 +6078,20 @@ static __attribute__((noinline)) int q4_linear_try_hmx_bf16_p12_ex(
             const int skip_act_pack = (act_prepacked && m_base == 0u && k0 == 0u &&
                                        batch_k <= max_nm * 32u && k_cols <= 2048u) ? 1 : 0;
             if (!skip_act_pack) {
-                for (uint32_t mi = 0u; mi < n_m; mi++) {
-                    q4_hmx_act_hf_scaled_job_t aj;
-                    aj.ctx      = ctx;
-                    aj.X        = X;
-                    aj.tmp_a_rm = tmp_a_rm;
-                    aj.sx_out   = sx_rows[mi];
-                    aj.m0       = m_base + mi * 32u;
-                    aj.mb       = mb[mi];
-                    aj.k_cols   = k_cols;
-                    aj.k0       = k0;
-                    aj.k_tile   = k_tile;
-                    q4_pool_dispatch(ctx->sess, q4_hmx_act_hf_scaled_worker, &aj);
-                    q4_hmx_pack_row_32xK_parallel(ctx->sess, tmp_a_rm,
-                                                  vtcm->hmx_a2.act_crot[0] + (size_t)mi * 128u * 1024u,
-                                                  k_tile);
+                q4_hmx_act_hf_scaled_job_t aj;
+                aj.ctx       = ctx;
+                aj.X         = X;
+                aj.act_crot0 = vtcm->hmx_a2.act_crot[0];
+                aj.m_base    = m_base;
+                aj.n_m       = n_m;
+                for (uint32_t mi = 0u; mi < 4u; mi++) {
+                    aj.sx_rows[mi] = sx_rows[mi];
+                    aj.mb[mi]      = mb[mi];
                 }
+                aj.k_cols    = k_cols;
+                aj.k0        = k0;
+                aj.k_tile    = k_tile;
+                q4_pool_dispatch(ctx->sess, q4_hmx_quant_pack_hf_multi_worker, &aj);
             }
             if (whole_pinned && m_base == 0u && k0 == 0u) {
                 (void)q4_dma_wait_all(dma);
@@ -6397,16 +6521,24 @@ int q4_linear_hc_up_mix4_hmx_i8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
         mb_arr[0] = (rem_m > 32u) ? 32u : rem_m;
         mb_arr[1] = (n_m == 2u) ? ((rem_m - 32u > 32u) ? 32u : (rem_m - 32u)) : 0u;
 
-        for (uint32_t mi = 0u; mi < n_m; mi++) {
+        {
             q4_hmx_act_i8_job_t aj;
-            aj.X = x_use; aj.tmp_a_rm = tmp_a_rm;
-            aj.sx_rows = sx_base + (size_t)mi * 32u * ng_tile;
-            aj.m0 = m_base + mi * 32u; aj.mb = mb_arr[mi];
-            aj.k_cols = 256u; aj.k0 = 0u; aj.k_tile = 256u; aj.k_chunk = 64u;
-            q4_pool_dispatch(ctx->sess, q4_hmx_quant_act_i8_worker, &aj);
-            q4_hmx_pack_row_32xK_parallel(ctx->sess, tmp_a_rm,
-                                          vtcm->hmx_a2.act_crot[0] + (size_t)mi * 128u * 1024u,
-                                          256u);
+            aj.ctx          = ctx;
+            aj.X            = x_use;
+            aj.tmp_a_rm     = tmp_a_rm;
+            aj.act_crot0    = vtcm->hmx_a2.act_crot[0];
+            aj.sx_rows_base = sx_base;
+            aj.m_base       = m_base;
+            aj.n_m          = n_m;
+            aj.mb[0]        = mb_arr[0];
+            aj.mb[1]        = mb_arr[1];
+            aj.mb[2]        = 0u;
+            aj.mb[3]        = 0u;
+            aj.k_cols       = 256u;
+            aj.k0           = 0u;
+            aj.k_tile       = 256u;
+            aj.k_chunk      = 64u;
+            q4_pool_dispatch(ctx->sess, q4_hmx_quant_pack_i8_multi_worker, &aj);
         }
         if (pinned_vtcm && m_base == 0u) {
             (void)q4_dma_wait_all(dma);
@@ -6649,18 +6781,12 @@ static void q4_hc_down_hf_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
     if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
 
-    for (uint32_t k0i = 0u; k0i < 4u; k0i++) {
-        if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        if (wid == 0u) {
+    if (n_other == 0u) {
+        for (uint32_t k0i = 0u; k0i < 4u; k0i++) {
+            if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
             p->hfp.act_crot[0] = (uint8_t *)(p->act_crot_all + (size_t)(k0i * 2u + 0u) * 131072u);
             p->hfp.act_crot[1] = (uint8_t *)(p->act_crot_all + (size_t)(k0i * 2u + 1u) * 131072u);
-        }
-
-        /* Prime si=0 -> hslot=0, sc_slot=0 */
-        q4_hc_down_hf_prep_2p(p, k0i, 0u, 0u, 0u, wid, nw, n_other, &seq);
-        if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-
-        if (n_other == 0u) {
+            q4_hc_down_hf_prep_2p(p, k0i, 0u, 0u, 0u, 0u, 1u, 0u, &seq);
             int hrc = q4_session_hmx_submit(p->hfp.ctx->sess, q4_pipe_hf_hmx_cb, &p->hfp.hmx_args[0]);
             if (hrc == Q4_OK) hrc = q4_session_hmx_wait(p->hfp.ctx->sess);
             if (hrc != Q4_OK) { p->hfp.hmx_err = hrc; break; }
@@ -6670,41 +6796,43 @@ static void q4_hc_down_hf_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
             if (hrc == Q4_OK) hrc = q4_session_hmx_wait(p->hfp.ctx->sess);
             if (hrc != Q4_OK) { p->hfp.hmx_err = hrc; break; }
             q4_hc_down_hf_epi_2p(p, k0i, 1u, 1u, 1u, 0u, 1u);
-            continue;
         }
+        return;
+    }
 
-        /* Overlap HMX(si=0, hslot=0) with prep(si=1, hslot=1) */
+    /* Continuous 8-step inter-k0i HMX/HVX streaming across (k0i=0..3, si=0..1):
+     * collapses 4 primes + 4 drains into 1 prime + 1 drain (-6 barriers & -75% HMX bubbles, 0-ULP!). */
+    q4_hc_down_hf_prep_2p(p, 0u, 0u, 0u, 0u, wid, nw, n_other, &seq);
+    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+
+    for (uint32_t step = 0u; step < 8u; step++) {
+        const uint32_t k0i = step >> 1;
+        const uint32_t cur = step & 1u;
+        const uint32_t nxt = cur ^ 1u;
         int sub_rc = Q4_OK;
         if (wid == 0u) {
-            sub_rc = q4_session_hmx_submit(p->hfp.ctx->sess, q4_pipe_hf_hmx_cb, &p->hfp.hmx_args[0]);
+            p->hfp.act_crot[0] = (uint8_t *)(p->act_crot_all + (size_t)(k0i * 2u + 0u) * 131072u);
+            p->hfp.act_crot[1] = (uint8_t *)(p->act_crot_all + (size_t)(k0i * 2u + 1u) * 131072u);
+            sub_rc = q4_session_hmx_submit(p->hfp.ctx->sess, q4_pipe_hf_hmx_cb, &p->hfp.hmx_args[cur]);
         }
-        q4_hc_down_hf_prep_2p(p, k0i, 1u, 1u, 1u, wid, nw, n_other, &seq);
+        if (step > 0u) {
+            const uint32_t ps = step - 1u;
+            q4_hc_down_hf_epi_2p(p, ps >> 1, ps & 1u, nxt, ps % 3u, wid, nw);
+        }
+        if (step + 1u < 8u) {
+            const uint32_t ns = step + 1u;
+            q4_hc_down_hf_prep_2p(p, ns >> 1, ns & 1u, nxt, ns % 3u, wid, nw, n_other, &seq);
+        }
         if (wid == 0u) {
             int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->hfp.ctx->sess) : sub_rc;
             if (wrc != Q4_OK) __atomic_store_n(&p->hfp.hmx_err, wrc, __ATOMIC_RELEASE);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-
-        /* Overlap HMX(si=1, hslot=1) with epi(si=0, hslot=0) */
-        sub_rc = Q4_OK;
-        if (wid == 0u) {
-            sub_rc = q4_session_hmx_submit(p->hfp.ctx->sess, q4_pipe_hf_hmx_cb, &p->hfp.hmx_args[1]);
-        }
-        q4_hc_down_hf_epi_2p(p, k0i, 0u, 0u, 0u, wid, nw);
-        if (wid == 0u) {
-            int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->hfp.ctx->sess) : sub_rc;
-            if (wrc != Q4_OK) __atomic_store_n(&p->hfp.hmx_err, wrc, __ATOMIC_RELEASE);
-        }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-
-        /* Drain final epi(si=1, hslot=1) */
-        q4_hc_down_hf_epi_2p(p, k0i, 1u, 1u, 1u, wid, nw);
-        if (k0i + 1u < 4u) {
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
     }
+
+    /* Single final epilogue drain for step=7 (k0i=3, si=1) */
+    q4_hc_down_hf_epi_2p(p, 3u, 1u, 1u, 7u % 3u, wid, nw);
 }
 
 int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_down,
@@ -10742,20 +10870,120 @@ static inline void q4_pipe_plain8_u8s8_epi_super(const q4_hmx_plain8_pipe_t *p,
     }
 }
 
+typedef struct {
+    uint32_t       ci;
+    uint32_t       p0;
+    uint32_t       pc;
+    uint32_t       k0;
+    uint32_t       k_t;
+    uint32_t       n_g_tile;
+    uint32_t       g_base;
+    uint32_t       ng_word;
+    size_t         wgt_pb;
+    size_t         out_pb;
+    size_t         bias_pu;
+    size_t         sc_pf;
+    uint32_t       sp;
+    uint32_t       n_st;
+    uint32_t       si;
+    uint32_t       sp0;
+    uint32_t       sb;
+    const uint8_t *vcur;
+    const uint8_t *act_k0;
+    int            valid;
+} q4_plain8_cursor_t;
+
+static inline void q4_plain8_cursor_setup_k0(q4_plain8_cursor_t *c,
+                                             const q4_hmx_plain8_pipe_t *p) {
+    const uint32_t K = p->k_cols;
+    c->k_t      = (K - c->k0 > 2048u) ? 2048u : (K - c->k0);
+    c->n_g_tile = c->k_t >> 7;
+    c->ng_word  = c->n_g_tile | ((c->k0 > 0u) ? 0x80000000u : 0u);
+    c->wgt_pb   = (size_t)c->k_t * 64u;
+    c->out_pb   = (size_t)c->n_g_tile * 8192u;
+    c->bias_pu  = (size_t)c->n_g_tile * 256u;
+    c->sc_pf    = (size_t)c->n_g_tile * 64u;
+    c->act_k0   = p->act_crot + (size_t)c->k0 * 64u;
+
+    uint32_t sp = (uint32_t)(p->wgt_crot_cap / c->wgt_pb);
+    const uint32_t sp_o = (uint32_t)(p->out_crot_cap / c->out_pb);
+    const uint32_t sp_b = (uint32_t)((64u * 1024u) / (c->bias_pu * 4u));
+    const uint32_t sp_s = (uint32_t)((32u * 1024u) / (c->sc_pf * 4u));
+    if (sp_o < sp) sp = sp_o;
+    if (sp_b < sp) sp = sp_b;
+    if (sp_s < sp) sp = sp_s;
+    if (p->hc_mix4_hn) {
+        sp &= ~7u;
+        if (sp > 16u) sp = 16u;
+        if (sp < 8u)  sp = 8u;
+    } else {
+        if (c->pc >= 2u && sp > (c->pc >> 1)) sp = c->pc >> 1;
+        if (sp > 16u) sp = 16u;
+        if (sp == 0u) sp = 1u;
+    }
+    c->sp   = sp;
+    c->n_st = (c->pc + sp - 1u) / sp;
+    c->si   = 0u;
+    c->sp0  = 0u;
+    c->sb   = (sp <= c->pc) ? sp : c->pc;
+}
+
+static inline void q4_plain8_cursor_init(q4_plain8_cursor_t *c,
+                                         const q4_hmx_plain8_pipe_t *p) {
+    memset(c, 0, sizeof(*c));
+    if (p->n_chunks == 0u || p->n_pairs == 0u || p->k_cols == 0u) return;
+    c->ci     = 0u;
+    c->p0     = 0u;
+    c->pc     = (p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : p->n_pairs;
+    c->vcur   = p->use_udma ? p->vbuf[0] : p->src_base;
+    c->k0     = 0u;
+    c->g_base = 0u;
+    q4_plain8_cursor_setup_k0(c, p);
+    c->valid  = 1;
+}
+
+static inline void q4_plain8_cursor_advance(q4_plain8_cursor_t *c,
+                                            const q4_hmx_plain8_pipe_t *p) {
+    if (!c->valid) return;
+    if (c->si + 1u < c->n_st) {
+        c->si++;
+        c->sp0 = c->si * c->sp;
+        c->sb  = (c->sp0 + c->sp <= c->pc) ? c->sp : (c->pc - c->sp0);
+        return;
+    }
+    if (c->k0 + 2048u < p->k_cols) {
+        c->g_base += c->n_g_tile;
+        c->k0     += 2048u;
+        q4_plain8_cursor_setup_k0(c, p);
+        return;
+    }
+    if (c->ci + 1u < p->n_chunks) {
+        c->ci++;
+        c->p0     = c->ci * p->chunk_pairs;
+        c->pc     = (c->p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - c->p0);
+        c->vcur   = p->use_udma ? p->vbuf[c->ci & 1u] : (p->src_base + (size_t)c->p0 * p->pair_bytes);
+        c->k0     = 0u;
+        c->g_base = 0u;
+        q4_plain8_cursor_setup_k0(c, p);
+        return;
+    }
+    c->valid = 0;
+}
+
 static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
     q4_hmx_plain8_pipe_t *p = (q4_hmx_plain8_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
     const uint32_t K = p->k_cols;
     uint32_t seq = 0u;
 
-    for (uint32_t ci = 0u; ci < p->n_chunks; ++ci) {
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        const uint32_t p0 = ci * p->chunk_pairs;
-        const uint32_t pc = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
-        const uint32_t cslot = ci & 1u;
-        const uint8_t *vcur;
-        if (p->use_udma) {
-            if (wid == 0u) {
+    if (n_other == 0u) {
+        for (uint32_t ci = 0u; ci < p->n_chunks; ++ci) {
+            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+            const uint32_t p0    = ci * p->chunk_pairs;
+            const uint32_t pc    = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
+            const uint32_t cslot = ci & 1u;
+            const uint8_t *vcur;
+            if (p->use_udma) {
                 (void)q4_dma_wait_all(p->dma);
                 if (ci + 1u < p->n_chunks) {
                     const uint32_t np0 = (ci + 1u) * p->chunk_pairs;
@@ -10768,45 +10996,39 @@ static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
                                                p->src_base + (size_t)nr0 * K,
                                                (uint32_t)((size_t)nrc * K), 1);
                 }
-            }
-            if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            vcur = p->vbuf[cslot];
-        } else {
-            vcur = p->src_base + (size_t)p0 * p->pair_bytes;
-        }
-
-        uint32_t g_base = 0u;
-        for (uint32_t k0 = 0u; k0 < K; k0 += 2048u) {
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-            const uint32_t k_t      = (K - k0 > 2048u) ? 2048u : (K - k0);
-            const uint32_t k_blk    = 128u;
-            const uint32_t n_g_tile = k_t >> 7;
-            const uint32_t ng_word  = n_g_tile | ((k0 > 0u) ? 0x80000000u : 0u);
-            const size_t   wgt_pb   = (size_t)k_t * 64u;
-            const size_t   out_pb   = (size_t)n_g_tile * 8192u;
-            const size_t   bias_pu  = (size_t)n_g_tile * 256u;
-            const size_t   sc_pf    = (size_t)n_g_tile * 64u;
-            const uint8_t *act_k0   = p->act_crot + (size_t)k0 * 64u;
-
-            uint32_t sp = (uint32_t)(p->wgt_crot_cap / wgt_pb);
-            const uint32_t sp_o = (uint32_t)(p->out_crot_cap / out_pb);
-            const uint32_t sp_b = (uint32_t)((64u * 1024u) / (bias_pu * 4u));
-            const uint32_t sp_s = (uint32_t)((32u * 1024u) / (sc_pf * 4u));
-            if (sp_o < sp) sp = sp_o;
-            if (sp_b < sp) sp = sp_b;
-            if (sp_s < sp) sp = sp_s;
-            if (p->hc_mix4_hn) {
-                sp &= ~7u;
-                if (sp > 16u) sp = 16u;
-                if (sp < 8u)  sp = 8u;
+                vcur = p->vbuf[cslot];
             } else {
-                if (pc >= 2u && sp > (pc >> 1)) sp = pc >> 1;
-                if (sp > 16u) sp = 16u;
-                if (sp == 0u) sp = 1u;
+                vcur = p->src_base + (size_t)p0 * p->pair_bytes;
             }
-            const uint32_t n_st = (pc + sp - 1u) / sp;
-
-            if (n_other == 0u) {
+            uint32_t g_base = 0u;
+            for (uint32_t k0 = 0u; k0 < K; k0 += 2048u) {
+                if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+                const uint32_t k_t      = (K - k0 > 2048u) ? 2048u : (K - k0);
+                const uint32_t k_blk    = 128u;
+                const uint32_t n_g_tile = k_t >> 7;
+                const uint32_t ng_word  = n_g_tile | ((k0 > 0u) ? 0x80000000u : 0u);
+                const size_t   wgt_pb   = (size_t)k_t * 64u;
+                const size_t   out_pb   = (size_t)n_g_tile * 8192u;
+                const size_t   bias_pu  = (size_t)n_g_tile * 256u;
+                const size_t   sc_pf    = (size_t)n_g_tile * 64u;
+                const uint8_t *act_k0   = p->act_crot + (size_t)k0 * 64u;
+                uint32_t sp = (uint32_t)(p->wgt_crot_cap / wgt_pb);
+                const uint32_t sp_o = (uint32_t)(p->out_crot_cap / out_pb);
+                const uint32_t sp_b = (uint32_t)((64u * 1024u) / (bias_pu * 4u));
+                const uint32_t sp_s = (uint32_t)((32u * 1024u) / (sc_pf * 4u));
+                if (sp_o < sp) sp = sp_o;
+                if (sp_b < sp) sp = sp_b;
+                if (sp_s < sp) sp = sp_s;
+                if (p->hc_mix4_hn) {
+                    sp &= ~7u;
+                    if (sp > 16u) sp = 16u;
+                    if (sp < 8u)  sp = 8u;
+                } else {
+                    if (pc >= 2u && sp > (pc >> 1)) sp = pc >> 1;
+                    if (sp > 16u) sp = 16u;
+                    if (sp == 0u) sp = 1u;
+                }
+                const uint32_t n_st = (pc + sp - 1u) / sp;
                 for (uint32_t si = 0u; si < n_st; ++si) {
                     const uint32_t sp0 = si * sp;
                     const uint32_t sb  = (sp0 + sp <= pc) ? sp : (pc - sp0);
@@ -10829,68 +11051,108 @@ static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
                                                   out_pb, sc_pf, 0u, 0u, 0u, 1u);
                 }
                 g_base += n_g_tile;
-                continue;
-            }
-
-            /* Prime super-tile 0 -> hslot=0, sc_slot=0 */
-            const uint32_t sb0 = (sp <= pc) ? sp : pc;
-            q4_pipe_plain8_u8s8_prep_super(p, vcur, p0, 0u, sb0, k0, k_blk, n_g_tile,
-                                           wgt_pb, bias_pu, sc_pf, 0u, 0u, wid, nw);
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-
-            for (uint32_t si = 0u; si < n_st; ++si) {
-                const uint32_t cur = si & 1u;
-                const uint32_t nxt = cur ^ 1u;
-                const uint32_t sp0 = si * sp;
-                const uint32_t sb  = (sp0 + sp <= pc) ? sp : (pc - sp0);
-                int sub_rc = Q4_OK;
-                if (wid == 0u) {
-                    p->hmx_args[cur].p              = p;
-                    p->hmx_args[cur].act_k0         = act_k0;
-                    p->hmx_args[cur].wgt_pair_bytes = wgt_pb;
-                    p->hmx_args[cur].bias_pair_u32  = bias_pu;
-                    p->hmx_args[cur].out_pair_bytes = out_pb;
-                    p->hmx_args[cur].hslot          = cur;
-                    p->hmx_args[cur].cur_bp         = sb;
-                    p->hmx_args[cur].k_blk          = k_blk;
-                    p->hmx_args[cur].n_g_tile       = n_g_tile;
-                    sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_plain8_u8s8_hmx_cb,
-                                                   &p->hmx_args[cur]);
-                }
-                if (si > 0u) {
-                    const uint32_t p_sp0 = (si - 1u) * sp;
-                    const uint32_t p_sb  = (p_sp0 + sp <= pc) ? sp : (pc - p_sp0);
-                    q4_pipe_plain8_u8s8_epi_super(p, p0 + p_sp0, p_sb, g_base, ng_word,
-                                                  out_pb, sc_pf, nxt, (si - 1u) % 3u, wid, nw);
-                }
-                if (si + 1u < n_st) {
-                    const uint32_t n_sp0 = (si + 1u) * sp;
-                    const uint32_t n_sb  = (n_sp0 + sp <= pc) ? sp : (pc - n_sp0);
-                    q4_pipe_plain8_u8s8_prep_super(p, vcur, p0, n_sp0, n_sb, k0, k_blk, n_g_tile,
-                                                   wgt_pb, bias_pu, sc_pf,
-                                                   nxt, (si + 1u) % 3u, wid, nw);
-                }
-                if (wid == 0u) {
-                    int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
-                    if (wrc != Q4_OK) {
-                        __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
-                    }
-                }
-                if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-                if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-            }
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-
-            const uint32_t l_sp0 = (n_st - 1u) * sp;
-            const uint32_t l_sb  = (l_sp0 + sp <= pc) ? sp : (pc - l_sp0);
-            q4_pipe_plain8_u8s8_epi_super(p, p0 + l_sp0, l_sb, g_base, ng_word,
-                                          out_pb, sc_pf,
-                                          (n_st - 1u) & 1u, (n_st - 1u) % 3u, wid, nw);
-            g_base += n_g_tile;
-            if (k0 + 2048u < K || ci + 1u < p->n_chunks) {
-                if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
             }
         }
+        return;
+    }
+
+    /* Continuous inter-chunk & inter-k0 HMX/HVX/uDMA streaming across all (ci, k0, si):
+     * eliminates every chunk-boundary & k0-boundary HMX drain+prime bubble and 3 barriers per boundary (0-ULP!). */
+    q4_plain8_cursor_t prev, cur, next, next2;
+    memset(&prev, 0, sizeof(prev));
+    q4_plain8_cursor_init(&cur, p);
+    if (!cur.valid) return;
+    next  = cur;  q4_plain8_cursor_advance(&next,  p);
+    next2 = next; q4_plain8_cursor_advance(&next2, p);
+
+    if (p->use_udma) {
+        if (wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+            if (p->n_chunks > 1u) {
+                const uint32_t np0 = p->chunk_pairs;
+                const uint32_t npc = (np0 + p->chunk_pairs <= p->n_pairs)
+                                   ? p->chunk_pairs : (p->n_pairs - np0);
+                const uint32_t nr0 = np0 * 64u;
+                const uint32_t nrc = (nr0 + npc * 64u <= p->row_count)
+                                   ? (npc * 64u) : (p->row_count - nr0);
+                (void)q4_dma_copy_async_1d(p->dma, 1u, p->vbuf[1],
+                                           p->src_base + (size_t)nr0 * K,
+                                           (uint32_t)((size_t)nrc * K), 1);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
+
+    /* Prime global step 0 -> hslot=0, sc_slot=0 */
+    q4_pipe_plain8_u8s8_prep_super(p, cur.vcur, cur.p0, cur.sp0, cur.sb, cur.k0, 128u, cur.n_g_tile,
+                                   cur.wgt_pb, cur.bias_pu, cur.sc_pf, 0u, 0u, wid, nw);
+    if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
+        (void)q4_dma_wait_all(p->dma);
+    }
+    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+
+    uint32_t g_si = 0u;
+    while (cur.valid) {
+        const uint32_t hcur = g_si & 1u;
+        const uint32_t hnxt = hcur ^ 1u;
+        int sub_rc = Q4_OK;
+        if (wid == 0u) {
+            p->hmx_args[hcur].p              = p;
+            p->hmx_args[hcur].act_k0         = cur.act_k0;
+            p->hmx_args[hcur].wgt_pair_bytes = cur.wgt_pb;
+            p->hmx_args[hcur].bias_pair_u32  = cur.bias_pu;
+            p->hmx_args[hcur].out_pair_bytes = cur.out_pb;
+            p->hmx_args[hcur].hslot          = hcur;
+            p->hmx_args[hcur].cur_bp         = cur.sb;
+            p->hmx_args[hcur].k_blk          = 128u;
+            p->hmx_args[hcur].n_g_tile       = cur.n_g_tile;
+            sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_plain8_u8s8_hmx_cb,
+                                           &p->hmx_args[hcur]);
+            if (p->use_udma && next.valid && next.ci > cur.ci && cur.ci + 2u < p->n_chunks) {
+                const uint32_t dci   = cur.ci + 2u;
+                const uint32_t dslot = dci & 1u;
+                const uint32_t np0   = dci * p->chunk_pairs;
+                const uint32_t npc   = (np0 + p->chunk_pairs <= p->n_pairs)
+                                     ? p->chunk_pairs : (p->n_pairs - np0);
+                const uint32_t nr0   = np0 * 64u;
+                const uint32_t nrc   = (nr0 + npc * 64u <= p->row_count)
+                                     ? (npc * 64u) : (p->row_count - nr0);
+                (void)q4_dma_copy_async_1d(p->dma, dslot, p->vbuf[dslot],
+                                           p->src_base + (size_t)nr0 * K,
+                                           (uint32_t)((size_t)nrc * K), 1);
+            }
+        }
+        if (prev.valid) {
+            q4_pipe_plain8_u8s8_epi_super(p, prev.p0 + prev.sp0, prev.sb, prev.g_base, prev.ng_word,
+                                          prev.out_pb, prev.sc_pf, hnxt, (g_si - 1u) % 3u, wid, nw);
+        }
+        if (next.valid) {
+            q4_pipe_plain8_u8s8_prep_super(p, next.vcur, next.p0, next.sp0, next.sb, next.k0, 128u,
+                                           next.n_g_tile, next.wgt_pb, next.bias_pu, next.sc_pf,
+                                           hnxt, (g_si + 1u) % 3u, wid, nw);
+        }
+        if (wid == 0u) {
+            int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
+            if (wrc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            }
+            if (p->use_udma && next2.valid && next2.ci > next.ci) {
+                (void)q4_dma_wait_all(p->dma);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
+
+        prev = cur;
+        cur  = next;
+        next = next2;
+        q4_plain8_cursor_advance(&next2, p);
+        g_si++;
+    }
+
+    if (prev.valid) {
+        q4_pipe_plain8_u8s8_epi_super(p, prev.p0 + prev.sp0, prev.sb, prev.g_base, prev.ng_word,
+                                      prev.out_pb, prev.sc_pf, (g_si - 1u) & 1u, (g_si - 1u) % 3u, wid, nw);
     }
 }
 
@@ -22545,15 +22807,14 @@ static void q4_w6_hmx_topk_worker(void *arg, uint32_t wid, uint32_t nw) {
     const uint32_t n_other  = (nw > 1u) ? (nw - 1u) : 0u;
     uint32_t seq = 0u;
 
-    for (uint32_t ci = 0u; ci < p->n_chunks; ++ci) {
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
-        const uint32_t p0    = ci * p->chunk_pairs;
-        const uint32_t pc    = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
-        const uint32_t cslot = ci & 1u;
-        const uint8_t *vcur;
-
-        if (p->use_udma) {
-            if (wid == 0u) {
+    if (n_other == 0u) {
+        for (uint32_t ci = 0u; ci < p->n_chunks; ++ci) {
+            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+            const uint32_t p0    = ci * p->chunk_pairs;
+            const uint32_t pc    = (p0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - p0);
+            const uint32_t cslot = ci & 1u;
+            const uint8_t *vcur;
+            if (p->use_udma) {
                 (void)q4_dma_wait_all(p->dma);
                 if (ci + 1u < p->n_chunks) {
                     const uint32_t np0 = (ci + 1u) * p->chunk_pairs;
@@ -22569,15 +22830,11 @@ static void q4_w6_hmx_topk_worker(void *arg, uint32_t wid, uint32_t nw) {
                                                    npc * (uint32_t)p->pair_bytes, 1);
                     }
                 }
+                vcur = p->vbuf[cslot];
+            } else {
+                vcur = p->src_base + (size_t)p0 * p->pair_bytes;
             }
-            if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            vcur = p->vbuf[cslot];
-        } else {
-            vcur = p->src_base + (size_t)p0 * p->pair_bytes;
-        }
-
-        const uint32_t n_st = (pc + p->super_pairs - 1u) / p->super_pairs;
-        if (n_other == 0u) {
+            const uint32_t n_st = (pc + p->super_pairs - 1u) / p->super_pairs;
             for (uint32_t si = 0u; si < n_st; ++si) {
                 const uint32_t sp0 = si * p->super_pairs;
                 const uint32_t sb  = (sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - sp0);
@@ -22588,50 +22845,98 @@ static void q4_w6_hmx_topk_worker(void *arg, uint32_t wid, uint32_t nw) {
                 if (hrc != Q4_OK) { p->hmx_err = hrc; break; }
                 q4_w6_hmx_topk_epi_slice(j, p0 + sp0, sb, 0u, 0u, 0u, 1u);
             }
-            continue;
         }
+        return;
+    }
 
-        const uint32_t sb0 = (p->super_pairs <= pc) ? p->super_pairs : pc;
-        q4_pipe_prep_super_slice(p, vcur, 0u, sb0, 0u, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+    /* Continuous inter-chunk HMX/HVX/uDMA streaming across all 70-194 vocab uDMA chunks:
+     * eliminates 207-579 barriers and 69-193 HMX drain+prime bubbles per lm_head call (0-ULP!). */
+    q4_i8_st_cursor_t prev, cur, next, next2;
+    memset(&prev, 0, sizeof(prev));
+    q4_i8_cursor_init(&cur, p);
+    if (!cur.valid) return;
+    next  = cur;  q4_i8_cursor_advance(&next,  p);
+    next2 = next; q4_i8_cursor_advance(&next2, p);
 
-        for (uint32_t si = 0u; si < n_st; ++si) {
-            const uint32_t cur = si & 1u;
-            const uint32_t nxt = cur ^ 1u;
-            const uint32_t sp0 = si * p->super_pairs;
-            const uint32_t sb  = (sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - sp0);
-            int sub_rc = Q4_OK;
-            if (wid == 0u) {
-                p->hmx_args[cur].cur_bp = sb;
-                sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hmx_cb, &p->hmx_args[cur]);
-            }
-            if (si > 0u) {
-                const uint32_t p_sp0 = (si - 1u) * p->super_pairs;
-                const uint32_t p_sb  = (p_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - p_sp0);
-                q4_w6_hmx_topk_epi_slice(j, p0 + p_sp0, p_sb, nxt, (si - 1u) % 3u, wid, nw);
-            }
-            if (si + 1u < n_st) {
-                const uint32_t n_sp0 = (si + 1u) * p->super_pairs;
-                const uint32_t n_sb  = (n_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - n_sp0);
-                q4_pipe_prep_super_slice(p, vcur, n_sp0, n_sb, nxt, (si + 1u) % 3u, wid, nw);
-            }
-            if (wid == 0u) {
-                int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
-                if (wrc != Q4_OK) {
-                    __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+    if (p->use_udma) {
+        if (wid == 0u) {
+            (void)q4_dma_wait_all(p->dma);
+            if (p->n_chunks > 1u) {
+                const uint32_t np0 = p->chunk_pairs;
+                const uint32_t npc = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
+                if (j->is_hi2_2d) {
+                    const uint64_t nsrc64 = (uint64_t)(uintptr_t)(
+                        p->src_base + (size_t)np0 * 2u * 51200u + 32768u);
+                    (void)q4_dma_copy_async_2d_va64(p->dma, 1u, p->vbuf[1],
+                                                    nsrc64, 18432u, npc * 2u, 51200u, 18432u, 1);
+                } else {
+                    (void)q4_dma_copy_async_1d(p->dma, 1u, p->vbuf[1],
+                                               p->src_base + (size_t)np0 * p->pair_bytes,
+                                               npc * (uint32_t)p->pair_bytes, 1);
                 }
             }
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
         }
-        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    }
 
-        const uint32_t l_sp0 = (n_st - 1u) * p->super_pairs;
-        const uint32_t l_sb  = (l_sp0 + p->super_pairs <= pc) ? p->super_pairs : (pc - l_sp0);
-        q4_w6_hmx_topk_epi_slice(j, p0 + l_sp0, l_sb, (n_st - 1u) & 1u, (n_st - 1u) % 3u, wid, nw);
-        if (ci + 1u < p->n_chunks) {
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+    q4_pipe_prep_super_slice(p, cur.vcur, cur.sp0, cur.sb, 0u, 0u, wid, nw);
+    if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
+        (void)q4_dma_wait_all(p->dma);
+    }
+    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+
+    uint32_t g_si = 0u;
+    while (cur.valid) {
+        const uint32_t hcur = g_si & 1u;
+        const uint32_t hnxt = hcur ^ 1u;
+        int sub_rc = Q4_OK;
+        if (wid == 0u) {
+            p->hmx_args[hcur].cur_bp = cur.sb;
+            sub_rc = q4_session_hmx_submit(p->ctx->sess, q4_pipe_hmx_cb, &p->hmx_args[hcur]);
+            if (p->use_udma && next.valid && next.ci > cur.ci && cur.ci + 2u < p->n_chunks) {
+                const uint32_t dci   = cur.ci + 2u;
+                const uint32_t dslot = dci & 1u;
+                const uint32_t np0   = dci * p->chunk_pairs;
+                const uint32_t npc   = (np0 + p->chunk_pairs <= p->n_pairs) ? p->chunk_pairs : (p->n_pairs - np0);
+                if (j->is_hi2_2d) {
+                    const uint64_t nsrc64 = (uint64_t)(uintptr_t)(
+                        p->src_base + (size_t)np0 * 2u * 51200u + 32768u);
+                    (void)q4_dma_copy_async_2d_va64(p->dma, dslot, p->vbuf[dslot],
+                                                    nsrc64, 18432u, npc * 2u, 51200u, 18432u, 1);
+                } else {
+                    (void)q4_dma_copy_async_1d(p->dma, dslot, p->vbuf[dslot],
+                                               p->src_base + (size_t)np0 * p->pair_bytes,
+                                               npc * (uint32_t)p->pair_bytes, 1);
+                }
+            }
         }
+        if (prev.valid) {
+            q4_w6_hmx_topk_epi_slice(j, prev.p0 + prev.sp0, prev.sb, hnxt, (g_si - 1u) % 3u, wid, nw);
+        }
+        if (next.valid) {
+            q4_pipe_prep_super_slice(p, next.vcur, next.sp0, next.sb, hnxt, (g_si + 1u) % 3u, wid, nw);
+        }
+        if (wid == 0u) {
+            int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->ctx->sess) : sub_rc;
+            if (wrc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            }
+            if (p->use_udma && next2.valid && next2.ci > next.ci) {
+                (void)q4_dma_wait_all(p->dma);
+            }
+        }
+        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
+
+        prev = cur;
+        cur  = next;
+        next = next2;
+        q4_i8_cursor_advance(&next2, p);
+        g_si++;
+    }
+
+    if (prev.valid) {
+        q4_w6_hmx_topk_epi_slice(j, prev.p0 + prev.sp0, prev.sb, (g_si - 1u) & 1u, (g_si - 1u) % 3u, wid, nw);
     }
 }
 
@@ -23242,20 +23547,25 @@ int q4_linear_t32_w6_topk_f32_frspec(q4_engine_ctx_t *ctx, const q4_tensor_view_
                 if (drc != Q4_OK) use_udma = 0;
             }
 
-            /* Quantize & pack X[n_rows, 2048] into hmx_a2.act_crot[0] while chunk 0 uDMAs! */
+            /* Fused zero-barrier L1D-hot quant & pack X[n_rows, 2048] into hmx_a2.act_crot[0] while chunk 0 uDMAs! */
             uint16_t *tmp_a_rm = (uint16_t *)vtcm->hmx_a2.epilogue_f32;
             q4_hmx_act_i8_job_t aj;
-            aj.X        = x_use;
-            aj.tmp_a_rm = tmp_a_rm;
-            aj.sx_rows  = ctx->act_d_buf;
-            aj.m0       = 0u;
-            aj.mb       = n_rows;
-            aj.k_cols   = 2048u;
-            aj.k0       = 0u;
-            aj.k_tile   = 2048u;
-            aj.k_chunk  = 64u;
-            q4_pool_dispatch(ctx->sess, q4_hmx_quant_act_i8_worker, &aj);
-            q4_hmx_pack_row_32xK_parallel(ctx->sess, tmp_a_rm, vtcm->hmx_a2.act_crot[0], 2048u);
+            aj.ctx          = ctx;
+            aj.X            = x_use;
+            aj.tmp_a_rm     = tmp_a_rm;
+            aj.act_crot0    = vtcm->hmx_a2.act_crot[0];
+            aj.sx_rows_base = ctx->act_d_buf;
+            aj.m_base       = 0u;
+            aj.n_m          = 1u;
+            aj.mb[0]        = n_rows;
+            aj.mb[1]        = 0u;
+            aj.mb[2]        = 0u;
+            aj.mb[3]        = 0u;
+            aj.k_cols       = 2048u;
+            aj.k0           = 0u;
+            aj.k_tile       = 2048u;
+            aj.k_chunk      = 64u;
+            q4_pool_dispatch(ctx->sess, q4_hmx_quant_pack_i8_multi_worker, &aj);
             if (rot_owned) free(x_rot);
 
             memset(&hj, 0, sizeof(hj));
@@ -23301,7 +23611,12 @@ int q4_linear_t32_w6_topk_f32_frspec(q4_engine_ctx_t *ctx, const q4_tensor_view_
             p->n_pairs        = n_pairs;
             p->chunk_pairs    = use_udma ? chunk_pairs : n_pairs;
             p->n_chunks       = use_udma ? ((n_pairs + chunk_pairs - 1u) / chunk_pairs) : 1u;
-            p->super_pairs    = 4u;
+            {
+                uint32_t lm_sp = vtcm->hmx_a2.wgt_crot_bytes / (32u * 4096u);
+                if (lm_sp > 4u) lm_sp = 4u;
+                if (lm_sp == 0u) lm_sp = 1u;
+                p->super_pairs = lm_sp;
+            }
             p->n_m            = 1u;
             p->mb[0]          = n_rows;
             p->qtype          = can_split_hi2 ? Q4_QT_HVX_W2_G64 : Q4_QT_HVX_W6_G64;
