@@ -5467,25 +5467,33 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         uint32_t gna = 0u;
                         gmask = q4_grammar_fsm_build_mask(fsm, &gna, &gsingle);
                     }
-                    if (gsingle >= 0 && (size_t)gsingle < vocab) {
-                        memset(p_probs, 0, (size_t)vocab * sizeof(float));
-                        p_probs[gsingle] = 1.0f;
-                    } else {
-                        q4_build_probs_masked(trow, vocab, gmask, &gp.sample, hist, hist_len + d, p_probs);
-                    }
+                    /* #1689 D6b: coupled-logits verify consumes target logits directly, so the
+                     * full-vocab p_probs/q_probs builds are dead work in this branch. Only build
+                     * them for the coupled_sample/reject_sample paths that actually read probs.
+                     * Token sequence and acceptance semantics are unchanged (bit-exact stream). */
+                    const bool coupled_logits_path =
+                        use_coupled_t && !used_ngram && !used_tier0 &&
+                        cur_mode != Q4_SPEC_DFLY2 && !is_grammar_ov && gsingle < 0;
                     const float *q_use = NULL;
-                    if (!used_ngram && !used_tier0 && cur_mode != Q4_SPEC_DFLY2 &&
-                        !is_grammar_ov && gsingle < 0) {
-                        const float *drow = draft_logits + (size_t)d * vocab;
-                        q4_build_probs_masked(drow, vocab, gmask, &draft_sample, hist, hist_len + d, q_probs);
-                        q_use = q_probs;
+                    if (!coupled_logits_path) {
+                        if (gsingle >= 0 && (size_t)gsingle < vocab) {
+                            memset(p_probs, 0, (size_t)vocab * sizeof(float));
+                            p_probs[gsingle] = 1.0f;
+                        } else {
+                            q4_build_probs_masked(trow, vocab, gmask, &gp.sample, hist, hist_len + d, p_probs);
+                        }
+                        if (!used_ngram && !used_tier0 && cur_mode != Q4_SPEC_DFLY2 &&
+                            !is_grammar_ov && gsingle < 0) {
+                            const float *drow = draft_logits + (size_t)d * vocab;
+                            q4_build_probs_masked(drow, vocab, gmask, &draft_sample, hist, hist_len + d, q_probs);
+                            q_use = q_probs;
+                        }
                     }
                     int32_t chosen = 0;
                     bool acc_step = false;
-                    if (use_coupled_t && !used_ngram && !used_tier0 && cur_mode != Q4_SPEC_DFLY2 &&
-                        !is_grammar_ov && gsingle < 0) {
-                        /* #1689 D6b (tqLLM v3.3.0): Exact zero-bias Exponential-Race / Gumbel-Max
-                         * coupled verify sharing couple_seeds[d] with draft (0 bias, high T>0 AL!) */
+                    if (coupled_logits_path) {
+                        /* Exact zero-bias Exponential-Race / Gumbel-Max coupled verify sharing
+                         * couple_seeds[d] with draft (0 bias, high T>0 AL!) */
                         acc_step = q4_spec_coupled_verify_logits(
                             trow, vocab, NULL, &gp.sample, hist, hist_len + d,
                             drafts[d], couple_seeds[d], &chosen);
