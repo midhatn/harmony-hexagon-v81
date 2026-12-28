@@ -1302,6 +1302,10 @@ void q4_aud_thread_set_pool(int pool_id) {
     t_aud_pool_idx = (pool_id == 1) ? 1 : 0;
 }
 
+int q4_aud_thread_get_pool(void) {
+    return t_aud_pool_idx & 1;
+}
+
 static inline aud_tpool_t *aud_cur_tpool(void) {
     return &g_tpools[t_aud_pool_idx & 1];
 }
@@ -1550,9 +1554,13 @@ static inline void q8_quant_blk32(const float *x, uint32_t K, size_t base,
         m4 = vmaxq_f32(vmaxq_f32(m4, m5), vmaxq_f32(m6, m7));
         const float amax  = vmaxvq_f32(vmaxq_f32(m0, m4));
         const float d_raw = amax / 127.0f;
-        const float d     = (d_raw > 1e-30f) ? d_raw : 0.0f;
+        const float d     = (isfinite(d_raw) && d_raw > 1e-30f) ? d_raw : 0.0f;
         const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
         *out_scale = d;
+        if (inv_d == 0.0f) {
+            memset(dst, 0, 32u);
+            return;
+        }
         const float32x4_t iv   = vdupq_n_f32(inv_d);
         const int32x4_t   lo_c = vdupq_n_s32(-127);
         const int32x4_t   hi_c = vdupq_n_s32( 127);
@@ -1569,15 +1577,27 @@ static inline void q8_quant_blk32(const float *x, uint32_t K, size_t base,
         return;
     }
 #endif
+    bool all_finite = true;
     float amax = 0.0f;
     for (size_t i = 0u; i < 32u; i++) {
-        float v = (base + i < K) ? fabsf(x[base + i]) : 0.0f;
-        if (v > amax) amax = v;
+        if (base + i < K) {
+            const float raw = x[base + i];
+            if (!isfinite(raw)) {
+                all_finite = false;
+                break;
+            }
+            const float v = fabsf(raw);
+            if (v > amax) amax = v;
+        }
     }
-    const float d_raw = amax / 127.0f;
-    const float d     = (d_raw > 1e-30f) ? d_raw : 0.0f;
+    const float d_raw = all_finite ? (amax / 127.0f) : 0.0f;
+    const float d     = (all_finite && isfinite(d_raw) && d_raw > 1e-30f) ? d_raw : 0.0f;
     const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
     *out_scale = d;
+    if (inv_d == 0.0f) {
+        memset(dst, 0, 32u);
+        return;
+    }
     for (size_t i = 0u; i < 32u; i++) {
         float v = (base + i < K) ? x[base + i] : 0.0f;
         int q = (int)lrintf(v * inv_d);
