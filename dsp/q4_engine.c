@@ -3450,21 +3450,32 @@ int q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
     if (ctx->df_ring_tags) {
         if (st->df_ring_tag_vaddr) {
             q4_dcache_invalidate((const void *)(uintptr_t)st->df_ring_tag_vaddr, df_tag_b);
+            if (df_cap < Q4_DF_RING_SIZE) {
+                memset(ctx->df_ring_tags, 0, Q4_DF_RING_SIZE * sizeof(uint64_t));
+            }
             memcpy(ctx->df_ring_tags, (const void *)(uintptr_t)st->df_ring_tag_vaddr, df_tag_b);
         } else {
             memset(ctx->df_ring_tags, 0, Q4_DF_RING_SIZE * sizeof(uint64_t));
             if (st->df_ctx_len > 0u) {
-                const uint64_t ep_hi    = (uint64_t)st->df_epoch << 32;
-                const uint32_t n_sinks  = q4_df_state_sink_tokens(st);
-                const uint32_t sink_end = (st->df_ctx_len < n_sinks) ? st->df_ctx_len : n_sinks;
-                for (uint32_t p = 0u; p < sink_end; p++) {
-                    ctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
-                }
-                const uint32_t tail_cap  = (n_sinks < df_cap) ? (df_cap - n_sinks) : df_cap;
-                const uint32_t win_start = (st->df_ctx_len > n_sinks + tail_cap)
-                                         ? (st->df_ctx_len - tail_cap) : sink_end;
-                for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
-                    ctx->df_ring_tags[q4_df_ring_slot(p, df_cap, n_sinks)] = ep_hi | (uint64_t)p;
+                const uint32_t n_sinks          = q4_df_state_sink_tokens(st);
+                const int      has_explicit_cfg = ((uint32_t)(st->df_conv_state_vaddr >> 32) == Q4_DF_KV_CFG_MAGIC);
+                if (st->df_ctx_len > df_cap && n_sinks > 0u && !has_explicit_cfg) {
+                    /* Fail closed: untagged wrapped ring without explicit Q4VK config may be
+                     * legacy modulo-2064 where slots [0..n_sinks) hold wrapped tokens, not BOS sinks. */
+                    st->df_ctx_len = 0u;
+                    st->df_epoch   = 0u;
+                } else {
+                    const uint64_t ep_hi    = (uint64_t)st->df_epoch << 32;
+                    const uint32_t sink_end = (st->df_ctx_len < n_sinks) ? st->df_ctx_len : n_sinks;
+                    for (uint32_t p = 0u; p < sink_end; p++) {
+                        ctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
+                    }
+                    const uint32_t tail_cap  = (n_sinks < df_cap) ? (df_cap - n_sinks) : df_cap;
+                    const uint32_t win_start = (st->df_ctx_len > n_sinks + tail_cap)
+                                             ? (st->df_ctx_len - tail_cap) : sink_end;
+                    for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
+                        ctx->df_ring_tags[q4_df_ring_slot(p, df_cap, n_sinks)] = ep_hi | (uint64_t)p;
+                    }
                 }
             }
         }

@@ -12582,6 +12582,8 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     q4_sys_info_t sys;
     q4_read_sys_info(&sys);
     eng->sys_mem_total_mb = sys.mem_total_mb;
+    eng->df2_kv_policy = q4_df2_resolve_kv_ring_policy_env(
+        eng->cfg.ram_budget_mb, (uint32_t)eng->sys_mem_total_mb);
     if (!q4_k_super_is_valid(eng->cfg.k_super)) {
         eng->cfg.k_super = q4_two_pass_resolve_default_k_super(sys.mem_total_mb);
         local.k_super    = eng->cfg.k_super;
@@ -16332,6 +16334,9 @@ uint64_t q4_engine_idle_ms(const q4_engine_t *eng) {
     return (now > last) ? ((now - last) / 1000000ULL) : 0ULL;
 }
 
+#define Q4_CPU_REF_PC_AUX_LEGACY_BYTES    32u
+#define Q4_CPU_REF_PC_AUX_FLAG_HAS_DF_CFG (1u << 0)
+
 typedef struct q4_cpu_ref_pc_aux {
     uint64_t cur_state_hash;
     uint64_t ckpt_state_hash;
@@ -16339,10 +16344,31 @@ typedef struct q4_cpu_ref_pc_aux {
     uint32_t dflash2_kv_pos;
     int32_t  last_token;
     uint32_t r_trunk_last_idx;
+    uint32_t df_kv_flags;
+    uint16_t df_ring_cap;
+    uint16_t df_n_sinks;
 } q4_cpu_ref_pc_aux_t;
+_Static_assert(sizeof(q4_cpu_ref_pc_aux_t) == 40u, "q4_cpu_ref_pc_aux_t must be 40 bytes");
 
-#define Q4_DSP_PC_AUX_MAGIC 0x58414451u /* "QDAX" */
-#define Q4_DSP_PC_AUX_VER   1u
+#define Q4_DSP_PC_AUX_MAGIC              0x58414451u /* "QDAX" */
+#define Q4_DSP_PC_AUX_VER                1u
+#define Q4_DSP_PC_AUX_FLAG_KV_PAGED      (1u << 0)
+#define Q4_DSP_PC_AUX_FLAG_HAS_DF_KV_CFG (1u << 1)
+
+/* Pack kv_paged (bit 0) + optional DF2 ring metadata (bit 1, sinks [15:8], cap [31:16])
+ * into q4_dsp_pc_aux_hdr_t.flags while keeping sizeof(q4_dsp_pc_aux_hdr_t) == 32 bytes. */
+static inline uint32_t q4_dsp_pc_aux_pack_flags(bool kv_paged,
+                                                bool has_df_kv_cfg,
+                                                uint32_t df_ring_cap,
+                                                uint32_t df_n_sinks) {
+    uint32_t f = kv_paged ? Q4_DSP_PC_AUX_FLAG_KV_PAGED : 0u;
+    if (has_df_kv_cfg) {
+        f |= Q4_DSP_PC_AUX_FLAG_HAS_DF_KV_CFG
+          |  ((df_n_sinks & 0xFFu) << 8)
+          |  ((df_ring_cap & 0xFFFFu) << 16);
+    }
+    return f;
+}
 
 typedef struct q4_dsp_pc_aux_hdr {
     uint32_t magic;
@@ -16354,6 +16380,7 @@ typedef struct q4_dsp_pc_aux_hdr {
     int32_t  last_token;
     uint32_t r_trunk_last_idx;
 } q4_dsp_pc_aux_hdr_t;
+_Static_assert(sizeof(q4_dsp_pc_aux_hdr_t) == 32u, "q4_dsp_pc_aux_hdr_t must be 32 bytes");
 
 /* ---- Wave-15B (v1.0.0): Q4IX v2 BF16 QSA index codec (exact IEEE-754 RNE) ---- */
 typedef struct q4_q4ix_wire_hdr {
@@ -16971,15 +16998,17 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
     }
 
     size_t df_kv_b = 0u, df_tags_b = 0u;
+    uint32_t df_cap_exp = 0u, df_sinks_exp = 0u;
     const uint8_t *df_kv_h = NULL, *df_tags_h = NULL;
     if (!env->skip_df_ring && env->has_df_mapped && st.df_kv_ring_vaddr != 0ULL) {
-        const uint32_t df_cap = q4_df_state_ring_cap(&st);
-        df_kv_b = (size_t)q4_df_kv_ring_bytes_for_cap(df_cap);
+        df_cap_exp   = q4_df_state_ring_cap(&st);
+        df_sinks_exp = q4_df_state_sink_tokens(&st);
+        df_kv_b = (size_t)q4_df_kv_ring_bytes_for_cap(df_cap_exp);
         df_kv_h = dsp_va_to_host_ptr(st.df_kv_ring_vaddr, env->state_slab_dsp_va,
                                      env->state_slab_host, env->state_slab_bytes, df_kv_b);
         if (!df_kv_h) { free(q4ix_v2_owned); return -1; }
         if (st.df_ring_tag_vaddr != 0ULL) {
-            df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(df_cap);
+            df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(df_cap_exp);
             df_tags_h = dsp_va_to_host_ptr(st.df_ring_tag_vaddr, env->state_slab_dsp_va,
                                            env->state_slab_host, env->state_slab_bytes, df_tags_b);
             if (!df_tags_h) { free(q4ix_v2_owned); return -1; }
@@ -17051,7 +17080,8 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
     ah.df_kv_bytes      = (uint32_t)df_kv_b;
     ah.df_tags_bytes    = (uint32_t)df_tags_b;
     ah.q4ix_bytes       = (uint32_t)q4ix_b;
-    ah.flags            = env->kv_paged ? 1u : 0u;
+    ah.flags            = q4_dsp_pc_aux_pack_flags(env->kv_paged, df_kv_b > 0u,
+                                                   df_cap_exp, df_sinks_exp);
     ah.last_token       = env->last_token;
     ah.r_trunk_last_idx = env->r_trunk_last_idx;
 
@@ -17160,14 +17190,34 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
         }
     }
 
-    const uint32_t exp_df_cap  = q4_df_state_ring_cap(&st);
-    const size_t exp_df_kv_b   = (size_t)q4_df_kv_ring_bytes_for_cap(exp_df_cap);
-    const size_t exp_df_tags_b = (size_t)q4_df_ring_tags_bytes_for_cap(exp_df_cap);
-    if (env->has_df_mapped) {
-        if (ah.df_kv_bytes != 0u && ah.df_kv_bytes != (uint32_t)exp_df_kv_b) return -1;
-        if (ah.df_tags_bytes != 0u && ah.df_tags_bytes != (uint32_t)exp_df_tags_b) return -1;
-        if (state->df_ctx_len > 0u && ah.df_kv_bytes == 0u) return -1;
+    const uint32_t exp_df_cap      = q4_df_state_ring_cap(&st);
+    const uint32_t cur_df_sinks    = q4_df_state_sink_tokens(&st);
+    const size_t   exp_df_kv_b     = (size_t)q4_df_kv_ring_bytes_for_cap(exp_df_cap);
+    const size_t   exp_df_tags_b   = (size_t)q4_df_ring_tags_bytes_for_cap(exp_df_cap);
+    const bool     snap_has_df_cfg = (ah.flags & Q4_DSP_PC_AUX_FLAG_HAS_DF_KV_CFG) != 0u;
+    const uint32_t snap_df_cap     = snap_has_df_cfg
+                                   ? ((ah.flags >> 16) & 0xFFFFu)
+                                   : Q4_DF_RING_SIZE_DEFAULT;
+    const uint32_t snap_df_sinks   = snap_has_df_cfg
+                                   ? ((ah.flags >> 8) & 0xFFu)
+                                   : 0u;
+    if (ah.df_kv_bytes != 0u) {
+        if (snap_df_cap < 32u || snap_df_cap > Q4_DF_RING_SIZE_DEFAULT) return -1;
+        if (ah.df_kv_bytes != (uint32_t)q4_df_kv_ring_bytes_for_cap(snap_df_cap)) return -1;
+        if (ah.df_tags_bytes != 0u &&
+            ah.df_tags_bytes != (uint32_t)q4_df_ring_tags_bytes_for_cap(snap_df_cap)) {
+            return -1;
+        }
+    } else {
+        if (ah.df_tags_bytes != 0u) return -1;
+        if (env->has_df_mapped && state->df_ctx_len > 0u) return -1;
     }
+    const bool df_wrapped = (state->df_ctx_len > exp_df_cap);
+    const bool df_ring_compat =
+        (ah.df_kv_bytes == (uint32_t)exp_df_kv_b) &&
+        (snap_df_cap == exp_df_cap) &&
+        (ah.df_tags_bytes == 0u || ah.df_tags_bytes == (uint32_t)exp_df_tags_b) &&
+        (!df_wrapped || (snap_df_sinks == cur_df_sinks && (snap_has_df_cfg || cur_df_sinks == 0u)));
 
     /* Validate all destination pointers BEFORE modifying any slab byte */
     uint8_t *gs_h = dsp_va_to_host_ptr(st.gdn_s_vaddr, env->state_slab_dsp_va,
@@ -17268,7 +17318,7 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
 
     uint32_t restore_df_ctx = 0u, restore_df_ep = 0u;
     if (env->has_df_mapped && df_kv_h) {
-        if (ah.df_kv_bytes == (uint32_t)exp_df_kv_b) {
+        if (df_ring_compat) {
             memcpy(df_kv_h, state->aux_data + sizeof(ah), exp_df_kv_b);
             restore_df_ctx = state->df_ctx_len;
             restore_df_ep  = state->df_epoch;
@@ -17280,24 +17330,27 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
                     if (restore_df_ctx > 0u) {
                         if (restore_df_ep == 0u) restore_df_ep = 1u;
                         uint64_t *tags = (uint64_t *)(void *)df_tags_h;
-                        const uint64_t ep_hi   = (uint64_t)restore_df_ep << 32;
-                        const uint32_t n_sinks = q4_df_state_sink_tokens(&st);
-                        const uint32_t s_end   = (restore_df_ctx < n_sinks) ? restore_df_ctx : n_sinks;
+                        const uint64_t ep_hi = (uint64_t)restore_df_ep << 32;
+                        const uint32_t s_end = (restore_df_ctx < cur_df_sinks) ? restore_df_ctx : cur_df_sinks;
                         for (uint32_t pos = 0u; pos < s_end; pos++) {
                             tags[pos] = ep_hi | (uint64_t)pos;
                         }
-                        const uint32_t t_cap = (n_sinks < exp_df_cap) ? (exp_df_cap - n_sinks) : exp_df_cap;
-                        const uint32_t win0  = (restore_df_ctx > n_sinks + t_cap)
+                        const uint32_t t_cap = (cur_df_sinks < exp_df_cap) ? (exp_df_cap - cur_df_sinks) : exp_df_cap;
+                        const uint32_t win0  = (restore_df_ctx > cur_df_sinks + t_cap)
                                              ? (restore_df_ctx - t_cap) : s_end;
                         for (uint32_t pos = win0; pos < restore_df_ctx; pos++) {
-                            tags[q4_df_ring_slot(pos, exp_df_cap, n_sinks)] = ep_hi | (uint64_t)pos;
+                            tags[q4_df_ring_slot(pos, exp_df_cap, cur_df_sinks)] = ep_hi | (uint64_t)pos;
                         }
                     }
                 }
             }
         } else {
+            /* Fail closed on cross-tier / cross-sink / legacy wrapped DF2 mismatch:
+             * zero ring & tags and reset df_ctx_len/df_epoch while keeping QSA/GDN KV intact. */
             memset(df_kv_h, 0, exp_df_kv_b);
             if (df_tags_h) memset(df_tags_h, 0, exp_df_tags_b);
+            restore_df_ctx = 0u;
+            restore_df_ep  = 0u;
         }
     }
 
@@ -17494,8 +17547,9 @@ static int engine_export_state_impl(q4_engine_t *eng,
         out_state->gdn_conv_bytes = gc_b;
         out_state->ple_conv_bytes = pc_b;
 
-        const uint32_t df_cap = q4_df_state_ring_cap(st);
-        size_t df_kv_b = (!skip_df_ring && eng->has_df_mapped)
+        const uint32_t df_cap   = q4_df_state_ring_cap(st);
+        const uint32_t df_sinks = q4_df_state_sink_tokens(st);
+        size_t df_kv_b = (!skip_df_ring && eng->has_df_mapped && st->df_kv_ring_vaddr)
             ? (size_t)q4_df_kv_ring_bytes_for_cap(df_cap)
             : 0u;
         size_t df_tags_b = (df_kv_b && hctx->df_ring_tags)
@@ -17504,10 +17558,19 @@ static int engine_export_state_impl(q4_engine_t *eng,
         size_t aux_b = sizeof(q4_cpu_ref_pc_aux_t) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b;
         out_state->aux_data = (uint8_t *)malloc(aux_b);
         if (!out_state->aux_data) { q4_prefix_state_free(out_state); return -1; }
-        q4_cpu_ref_pc_aux_t meta = {
-            eng->cur_state_hash, eng->ckpt_state_hash, eng->kv_pos,
-            skip_df_ring ? 0u : eng->dflash2_kv_pos, eng->last_token, eng->r_trunk_last_idx
-        };
+        q4_cpu_ref_pc_aux_t meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.cur_state_hash   = eng->cur_state_hash;
+        meta.ckpt_state_hash  = eng->ckpt_state_hash;
+        meta.kv_pos           = eng->kv_pos;
+        meta.dflash2_kv_pos   = skip_df_ring ? 0u : eng->dflash2_kv_pos;
+        meta.last_token       = eng->last_token;
+        meta.r_trunk_last_idx = eng->r_trunk_last_idx;
+        if (df_kv_b > 0u) {
+            meta.df_kv_flags = Q4_CPU_REF_PC_AUX_FLAG_HAS_DF_CFG;
+            meta.df_ring_cap = (uint16_t)df_cap;
+            meta.df_n_sinks  = (uint16_t)df_sinks;
+        }
         memcpy(out_state->aux_data, &meta, sizeof(meta));
         memcpy(out_state->aux_data + sizeof(meta), eng->href_r_mtp, sizeof(eng->href_r_mtp));
         if (df_kv_b && st->df_kv_ring_vaddr) {
@@ -17525,10 +17588,14 @@ static int engine_export_state_impl(q4_engine_t *eng,
 #endif
 
     /* cpu-ref backend snapshot */
-    q4_cpu_ref_pc_aux_t meta = {
-        eng->cur_state_hash, eng->ckpt_state_hash, eng->kv_pos,
-        skip_df_ring ? 0u : eng->dflash2_kv_pos, eng->last_token, eng->r_trunk_last_idx
-    };
+    q4_cpu_ref_pc_aux_t meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.cur_state_hash   = eng->cur_state_hash;
+    meta.ckpt_state_hash  = eng->ckpt_state_hash;
+    meta.kv_pos           = eng->kv_pos;
+    meta.dflash2_kv_pos   = skip_df_ring ? 0u : eng->dflash2_kv_pos;
+    meta.last_token       = eng->last_token;
+    meta.r_trunk_last_idx = eng->r_trunk_last_idx;
     const size_t aux_b = sizeof(meta);
     out_state->aux_data = (uint8_t *)malloc(aux_b);
     if (!out_state->aux_data) return -1;
@@ -17670,60 +17737,153 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         memcpy((void *)(uintptr_t)st->ple_conv_hist_vaddr, state->ple_conv_data, pc_b);
         st->seq_len     = sl;
         st->mtp_seq_len = msl;
-        st->df_ctx_len  = state->df_ctx_len;
-        st->df_epoch    = state->df_epoch;
-        if (state->aux_data && state->aux_bytes >= sizeof(q4_cpu_ref_pc_aux_t)) {
+        st->df_ctx_len  = 0u;
+        st->df_epoch    = 0u;
+        eng->kv_pos           = sl;
+        eng->mtp_live_pos     = msl;
+        eng->dflash2_kv_pos   = 0u;
+        eng->hist_has_visual  = false;
+        const uint32_t cur_cap   = q4_df_state_ring_cap(st);
+        const uint32_t cur_sinks = q4_df_state_sink_tokens(st);
+        const size_t   cur_kv_b  = eng->has_df_mapped
+                                 ? (size_t)q4_df_kv_ring_bytes_for_cap(cur_cap) : 0u;
+        const size_t   cur_tag_b = cur_kv_b
+                                 ? (size_t)q4_df_ring_tags_bytes_for_cap(cur_cap) : 0u;
+        bool df_restored = false;
+        if (state->aux_data && state->aux_bytes >= Q4_CPU_REF_PC_AUX_LEGACY_BYTES) {
             q4_cpu_ref_pc_aux_t meta;
-            memcpy(&meta, state->aux_data, sizeof(meta));
-            eng->cur_state_hash   = meta.cur_state_hash;
-            eng->ckpt_state_hash  = meta.ckpt_state_hash;
-            eng->kv_pos           = sl;
-            eng->mtp_live_pos     = msl;
-            eng->dflash2_kv_pos   = state->df_ctx_len;
-            eng->hist_has_visual  = false;
-            eng->last_token       = meta.last_token;
-            eng->r_trunk_last_idx = meta.r_trunk_last_idx;
-            if (state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp)) {
-                memcpy(eng->href_r_mtp, state->aux_data + sizeof(meta), sizeof(eng->href_r_mtp));
-            }
-            const uint32_t df_cap = q4_df_state_ring_cap(st);
-            size_t df_kv_b = eng->has_df_mapped
-                ? (size_t)q4_df_kv_ring_bytes_for_cap(df_cap)
-                : 0u;
-            size_t df_tags_b = df_kv_b ? (size_t)q4_df_ring_tags_bytes_for_cap(df_cap) : 0u;
-            if (df_kv_b && st->df_kv_ring_vaddr &&
-                state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b) {
-                memcpy((void *)(uintptr_t)st->df_kv_ring_vaddr,
-                       state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp), df_kv_b);
-                if (hctx->df_ring_tags) {
-                    if (state->aux_bytes >= sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b + df_tags_b) {
-                        /* #337/#351: restore exact DFlash2 epoch/position ring validity tags */
-                        memcpy(hctx->df_ring_tags,
-                               state->aux_data + sizeof(meta) + sizeof(eng->href_r_mtp) + df_kv_b,
-                               df_tags_b);
-                    } else if (st->df_ctx_len > 0u) {
-                        /* Backwards-compatible fallback for older .q4pc files lacking df_ring_tags */
-                        if (st->df_epoch == 0u) st->df_epoch = 1u;
-                        const uint64_t ep_hi   = (uint64_t)st->df_epoch << 32;
-                        const uint32_t n_sinks = q4_df_state_sink_tokens(st);
-                        const uint32_t s_end   = (st->df_ctx_len < n_sinks) ? st->df_ctx_len : n_sinks;
-                        for (uint32_t p = 0u; p < s_end; p++) {
-                            hctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
-                        }
-                        const uint32_t t_cap     = (n_sinks < df_cap) ? (df_cap - n_sinks) : df_cap;
-                        const uint32_t win_start = (st->df_ctx_len > n_sinks + t_cap)
-                                                 ? (st->df_ctx_len - t_cap) : s_end;
-                        for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
-                            hctx->df_ring_tags[q4_df_ring_slot(p, df_cap, n_sinks)] = ep_hi | (uint64_t)p;
-                        }
+            memset(&meta, 0, sizeof(meta));
+            size_t   meta_b          = 0u;
+            bool     has_r_mtp       = false;
+            bool     has_df_kv       = false;
+            bool     has_df_tags     = false;
+            bool     snap_has_df_cfg = false;
+            uint32_t snap_cap        = Q4_DF_RING_SIZE_DEFAULT;
+            uint32_t snap_sinks      = 0u;
+            size_t   snap_kv_b       = 0u;
+            size_t   snap_tags_b     = 0u;
+
+            /* Exact aux_bytes layout decoding (never >=): try 40-byte v4.1 header first,
+             * then legacy 32-byte pre-v4.1 header (always cap=2064, n_sinks=0). */
+            if (state->aux_bytes >= sizeof(q4_cpu_ref_pc_aux_t)) {
+                q4_cpu_ref_pc_aux_t m40;
+                memcpy(&m40, state->aux_data, sizeof(m40));
+                const uint64_t base40 = (uint64_t)sizeof(q4_cpu_ref_pc_aux_t) +
+                                        (uint64_t)sizeof(eng->href_r_mtp);
+                if (state->aux_bytes == sizeof(q4_cpu_ref_pc_aux_t)) {
+                    meta   = m40;
+                    meta_b = sizeof(q4_cpu_ref_pc_aux_t);
+                } else if (state->aux_bytes == base40) {
+                    meta      = m40;
+                    meta_b    = sizeof(q4_cpu_ref_pc_aux_t);
+                    has_r_mtp = true;
+                } else if ((m40.df_kv_flags & Q4_CPU_REF_PC_AUX_FLAG_HAS_DF_CFG) != 0u &&
+                           m40.df_ring_cap >= 32u &&
+                           m40.df_ring_cap <= Q4_DF_RING_SIZE_DEFAULT) {
+                    const uint64_t kv_b  = q4_df_kv_ring_bytes_for_cap(m40.df_ring_cap);
+                    const uint64_t tag_b = q4_df_ring_tags_bytes_for_cap(m40.df_ring_cap);
+                    if (state->aux_bytes == base40 + kv_b ||
+                        state->aux_bytes == base40 + kv_b + tag_b) {
+                        meta            = m40;
+                        meta_b          = sizeof(q4_cpu_ref_pc_aux_t);
+                        has_r_mtp       = true;
+                        has_df_kv       = true;
+                        has_df_tags     = (state->aux_bytes == base40 + kv_b + tag_b);
+                        snap_has_df_cfg = true;
+                        snap_cap        = (uint32_t)m40.df_ring_cap;
+                        snap_sinks      = (uint32_t)m40.df_n_sinks;
+                        snap_kv_b       = (size_t)kv_b;
+                        snap_tags_b     = (size_t)tag_b;
                     }
                 }
             }
-        } else {
-            eng->kv_pos = sl;
-            eng->mtp_live_pos = msl;
-            eng->dflash2_kv_pos = state->df_ctx_len;
-            eng->hist_has_visual = false;
+            if (meta_b == 0u) {
+                const uint64_t base32 = (uint64_t)Q4_CPU_REF_PC_AUX_LEGACY_BYTES +
+                                        (uint64_t)sizeof(eng->href_r_mtp);
+                const uint64_t leg_kv = q4_df_kv_ring_bytes_for_cap(Q4_DF_RING_SIZE_DEFAULT);
+                const uint64_t leg_tg = q4_df_ring_tags_bytes_for_cap(Q4_DF_RING_SIZE_DEFAULT);
+                if (state->aux_bytes == Q4_CPU_REF_PC_AUX_LEGACY_BYTES) {
+                    memcpy(&meta, state->aux_data, Q4_CPU_REF_PC_AUX_LEGACY_BYTES);
+                    meta_b = Q4_CPU_REF_PC_AUX_LEGACY_BYTES;
+                } else if (state->aux_bytes == base32) {
+                    memcpy(&meta, state->aux_data, Q4_CPU_REF_PC_AUX_LEGACY_BYTES);
+                    meta_b    = Q4_CPU_REF_PC_AUX_LEGACY_BYTES;
+                    has_r_mtp = true;
+                } else if (state->aux_bytes == base32 + leg_kv ||
+                           state->aux_bytes == base32 + leg_kv + leg_tg) {
+                    memcpy(&meta, state->aux_data, Q4_CPU_REF_PC_AUX_LEGACY_BYTES);
+                    meta_b      = Q4_CPU_REF_PC_AUX_LEGACY_BYTES;
+                    has_r_mtp   = true;
+                    has_df_kv   = true;
+                    has_df_tags = (state->aux_bytes == base32 + leg_kv + leg_tg);
+                    snap_cap    = Q4_DF_RING_SIZE_DEFAULT;
+                    snap_sinks  = 0u;
+                    snap_kv_b   = (size_t)leg_kv;
+                    snap_tags_b = (size_t)leg_tg;
+                }
+            }
+
+            if (meta_b > 0u) {
+                eng->cur_state_hash   = meta.cur_state_hash;
+                eng->ckpt_state_hash  = meta.ckpt_state_hash;
+                eng->last_token       = meta.last_token;
+                eng->r_trunk_last_idx = meta.r_trunk_last_idx;
+                if (has_r_mtp) {
+                    memcpy(eng->href_r_mtp, state->aux_data + meta_b, sizeof(eng->href_r_mtp));
+                }
+                const bool df_wrapped = (state->df_ctx_len > cur_cap);
+                const bool df_compat  =
+                    eng->has_df_mapped && cur_kv_b > 0u && st->df_kv_ring_vaddr != 0ULL &&
+                    has_df_kv &&
+                    (snap_cap == cur_cap) &&
+                    (snap_kv_b == cur_kv_b) &&
+                    (!has_df_tags || snap_tags_b == cur_tag_b) &&
+                    (!df_wrapped || (snap_sinks == cur_sinks && (snap_has_df_cfg || cur_sinks == 0u)));
+                if (df_compat) {
+                    const size_t df_off = meta_b + sizeof(eng->href_r_mtp);
+                    memcpy((void *)(uintptr_t)st->df_kv_ring_vaddr,
+                           state->aux_data + df_off, cur_kv_b);
+                    st->df_ctx_len      = state->df_ctx_len;
+                    st->df_epoch        = state->df_epoch;
+                    eng->dflash2_kv_pos = state->df_ctx_len;
+                    if (hctx->df_ring_tags) {
+                        memset(hctx->df_ring_tags, 0, Q4_DF_RING_SIZE * sizeof(uint64_t));
+                        if (has_df_tags) {
+                            /* #337/#351: restore exact DFlash2 epoch/position ring validity tags */
+                            memcpy(hctx->df_ring_tags,
+                                   state->aux_data + df_off + cur_kv_b,
+                                   cur_tag_b);
+                        } else if (st->df_ctx_len > 0u) {
+                            /* Backwards-compatible fallback for older .q4pc files lacking df_ring_tags */
+                            if (st->df_epoch == 0u) st->df_epoch = 1u;
+                            const uint64_t ep_hi = (uint64_t)st->df_epoch << 32;
+                            const uint32_t s_end = (st->df_ctx_len < cur_sinks) ? st->df_ctx_len : cur_sinks;
+                            for (uint32_t p = 0u; p < s_end; p++) {
+                                hctx->df_ring_tags[p] = ep_hi | (uint64_t)p;
+                            }
+                            const uint32_t t_cap     = (cur_sinks < cur_cap) ? (cur_cap - cur_sinks) : cur_cap;
+                            const uint32_t win_start = (st->df_ctx_len > cur_sinks + t_cap)
+                                                     ? (st->df_ctx_len - t_cap) : s_end;
+                            for (uint32_t p = win_start; p < st->df_ctx_len; p++) {
+                                hctx->df_ring_tags[q4_df_ring_slot(p, cur_cap, cur_sinks)] = ep_hi | (uint64_t)p;
+                            }
+                        }
+                    }
+                    df_restored = true;
+                }
+            }
+        }
+        if (!df_restored) {
+            /* Fail closed: guarantee zeroed DFlash2 ring/tags and reset counters on any mismatch. */
+            if (eng->has_df_mapped && cur_kv_b > 0u && st->df_kv_ring_vaddr != 0ULL) {
+                memset((void *)(uintptr_t)st->df_kv_ring_vaddr, 0, cur_kv_b);
+            }
+            if (hctx->df_ring_tags) {
+                memset(hctx->df_ring_tags, 0, Q4_DF_RING_SIZE * sizeof(uint64_t));
+            }
+            st->df_ctx_len      = 0u;
+            st->df_epoch        = 0u;
+            eng->dflash2_kv_pos = 0u;
         }
         memcpy(eng->last_ngram, state->ngram_window, sizeof(eng->last_ngram));
         eng->verify_pending_k = 0u;
@@ -17734,7 +17894,9 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
 
     /* #1114: Fail closed on cross-backend import (e.g. hexagon-v81 DSP snapshot imported into cpu-ref)
      * so cpu-ref NEVER misinterprets a q4_dsp_pc_aux_hdr_t ('DAUX') as q4_cpu_ref_pc_aux_t! */
-    if (!state->aux_data || state->aux_bytes != sizeof(q4_cpu_ref_pc_aux_t) ||
+    if (!state->aux_data ||
+        (state->aux_bytes != sizeof(q4_cpu_ref_pc_aux_t) &&
+         state->aux_bytes != Q4_CPU_REF_PC_AUX_LEGACY_BYTES) ||
         state->kv_bytes > 0ULL || state->gdn_s_bytes > 0ULL ||
         state->gdn_conv_bytes > 0ULL || state->ple_conv_bytes > 0ULL) {
         fprintf(stderr,
@@ -17757,7 +17919,8 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         }
     }
     q4_cpu_ref_pc_aux_t meta;
-    memcpy(&meta, state->aux_data, sizeof(meta));
+    memset(&meta, 0, sizeof(meta));
+    memcpy(&meta, state->aux_data, (size_t)state->aux_bytes);
     eng->cur_state_hash   = meta.cur_state_hash;
     eng->ckpt_state_hash  = meta.ckpt_state_hash;
     eng->kv_pos           = meta.kv_pos;
@@ -21633,9 +21796,11 @@ static int tp_live_fallback_chunked(void *vctx, float *out_logits) {
         }
         bool is_last = (off + tk == c->total_tok);
         bool need_mtp = c->want_mtp_r && (abs_p >= c->mtp_start);
-        bool need_df  = c->want_df2_taps && eng->hw.has_dflash2 &&
-                        (((uint64_t)abs_p + (uint64_t)tk > (uint64_t)c->df_start) ||
-                         (c->df_sink_tokens > 0u && abs_p < c->df_sink_tokens));
+        const bool need_df_tail = c->want_df2_taps && eng->hw.has_dflash2 &&
+                                  ((uint64_t)abs_p + (uint64_t)tk > (uint64_t)c->df_start);
+        const bool need_df_sink = c->want_df2_taps && eng->hw.has_dflash2 &&
+                                  (c->df_sink_tokens > 0u && abs_p < c->df_sink_tokens);
+        bool need_df  = need_df_tail || need_df_sink;
         int rc;
         if (is_last && !out_logits && c->out_greedy_tok != NULL) {
             rc = q4_engine_forward_greedy(eng, c->tokens + off, tk, abs_p,
@@ -21649,7 +21814,12 @@ static int tp_live_fallback_chunked(void *vctx, float *out_logits) {
         }
         if (rc != 0) return rc;
         if (need_df) {
-            if (q4_engine_dflash2_ingest(eng, tk, abs_p) != 0) return -1;
+            uint32_t df_take = tk;
+            if (!need_df_tail && need_df_sink) {
+                const uint32_t sink_rem = c->df_sink_tokens - abs_p;
+                if (df_take > sink_rem) df_take = sink_rem;
+            }
+            if (q4_engine_dflash2_ingest(eng, df_take, abs_p) != 0) return -1;
         }
         if (need_mtp) {
             uint32_t n_cu = is_last ? ((tk > 0u) ? (tk - 1u) : 0u) : tk;
@@ -22399,7 +22569,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         lctx.want_mtp_r    = want_mtp_r;
         lctx.want_df2_taps  = eff_df2;
         lctx.df_start       = df_start;
-        lctx.df_sink_tokens = eff_df2 ? eng->df2_kv_policy.n_sinks : 0u;
+        lctx.df_sink_tokens = eff_df2 ? q4_engine_dflash2_sink_tokens(eng) : 0u;
         lctx.df_taps_va     = df_va;
         lctx.df_taps_local = df_local;
         lctx.sub_cap                = sub_cap;
@@ -22463,7 +22633,7 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         tr.df2_taps_dsp_local   = df_local;
         tr.df2_taps_va          = df_va;
         tr.df2_start_pos        = df_start;
-        tr.df2_sink_tokens      = eff_df2 ? eng->df2_kv_policy.n_sinks : 0u;
+        tr.df2_sink_tokens      = eff_df2 ? q4_engine_dflash2_sink_tokens(eng) : 0u;
         tr.max_k_super          = k_super;
         const uint32_t n_layers = eng->hw.n_layers ? eng->hw.n_layers : Q4_TRUNK_LAYERS;
         /* #1047 fast resume: publish any async T2 preloaded slots that finished in background (0 wait) */
@@ -22673,9 +22843,10 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
         fctx.hist_tokens   = hist_tokens;
         fctx.mtp_start     = mtp_start;
         fctx.want_mtp_r    = want_mtp_r;
-        fctx.want_df2_taps = want_df2_taps && eng->hw.has_dflash2;
-        fctx.df_start               = df_start;
-        fctx.sub_cap                = sub_cap;
+        fctx.want_df2_taps  = want_df2_taps && eng->hw.has_dflash2;
+        fctx.df_start       = df_start;
+        fctx.df_sink_tokens = fctx.want_df2_taps ? q4_engine_dflash2_sink_tokens(eng) : 0u;
+        fctx.sub_cap        = sub_cap;
         fctx.eng_job                = -1;
         fctx.out_greedy_tok         = out_greedy_tok;
         fctx.out_used_greedy_inline = out_used_greedy_inline;
@@ -22706,12 +22877,17 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
 
         int rc = 0;
         uint32_t sub_off = 0u;
+        const uint32_t df_sink_tokens = (want_df2_taps && eng->hw.has_dflash2)
+                                      ? q4_engine_dflash2_sink_tokens(eng) : 0u;
         for (uint32_t ci = 0u; ci < nc; ci++) {
             uint32_t tk = clens[ci];
             uint32_t abs_p = start_pos + off + sub_off;
             bool last_emit = is_last_super && (ci + 1u == nc);
-            bool need_df   = want_df2_taps && eng->hw.has_dflash2 &&
-                             ((uint64_t)abs_p + (uint64_t)tk > (uint64_t)df_start);
+            const bool need_df_tail = want_df2_taps && eng->hw.has_dflash2 &&
+                                      ((uint64_t)abs_p + (uint64_t)tk > (uint64_t)df_start);
+            const bool need_df_sink = want_df2_taps && eng->hw.has_dflash2 &&
+                                      (df_sink_tokens > 0u && abs_p < df_sink_tokens);
+            bool need_df = need_df_tail || need_df_sink;
             if (last_emit && !out_logits && out_greedy_tok != NULL) {
                 rc = q4_engine_forward_greedy(eng, tokens + off + sub_off, tk,
                                               abs_p,
@@ -22727,7 +22903,12 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
             }
             if (rc != 0) break;
             if (need_df) {
-                rc = q4_engine_dflash2_ingest(eng, tk, abs_p);
+                uint32_t df_take = tk;
+                if (!need_df_tail && need_df_sink) {
+                    const uint32_t sink_rem = df_sink_tokens - abs_p;
+                    if (df_take > sink_rem) df_take = sink_rem;
+                }
+                rc = q4_engine_dflash2_ingest(eng, df_take, abs_p);
                 if (rc != 0) break;
             }
             sub_off += tk;
@@ -25322,23 +25503,32 @@ int q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos) {
     if (target_pos < eng->dflash2_kv_pos) eng->dflash2_kv_pos = target_pos;
 #if defined(Q4_USE_DSP_HOST_REF)
     if (eng->href_active && eng->has_df_mapped) {
-        uint32_t old_len = eng->href_state.df_ctx_len;
+        q4_engine_ctx_t *hctx = eng->href_ext_ctx ? eng->href_ext_ctx : &eng->href_ctx;
+        q4_state_desc_t *st   = (eng->href_ext_ctx && eng->href_ext_ctx->state)
+                              ? eng->href_ext_ctx->state : &eng->href_state;
+        uint32_t old_len = st->df_ctx_len;
         if (target_pos < old_len) {
-            if (eng->href_ctx.df_ring_tags) {
-                if (old_len - target_pos >= Q4_DF_RING_SIZE) {
-                    memset(eng->href_ctx.df_ring_tags, 0,
-                           (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t));
+            if (hctx->df_ring_tags) {
+                const uint32_t ring_cap = q4_df_state_ring_cap(st);
+                const uint32_t n_sinks  = q4_df_state_sink_tokens(st);
+                const uint32_t win      = (ring_cap > n_sinks) ? (ring_cap - n_sinks) : ring_cap;
+                if (old_len - target_pos >= win) {
+                    const uint32_t keep_sinks = (target_pos < n_sinks) ? target_pos : n_sinks;
+                    if (keep_sinks < ring_cap) {
+                        memset(hctx->df_ring_tags + keep_sinks, 0,
+                               (size_t)(ring_cap - keep_sinks) * sizeof(uint64_t));
+                    }
                 } else {
-                    const uint64_t ep_hi = (uint64_t)eng->href_state.df_epoch << 32;
+                    const uint64_t ep_hi = (uint64_t)st->df_epoch << 32;
                     for (uint32_t p = target_pos; p < old_len; p++) {
-                        uint32_t slot = p % Q4_DF_RING_SIZE;
-                        if (eng->href_ctx.df_ring_tags[slot] == (ep_hi | (uint64_t)p)) {
-                            eng->href_ctx.df_ring_tags[slot] = 0ULL;
+                        const uint32_t slot = q4_df_ring_slot(p, ring_cap, n_sinks);
+                        if (hctx->df_ring_tags[slot] == (ep_hi | (uint64_t)p)) {
+                            hctx->df_ring_tags[slot] = 0ULL;
                         }
                     }
                 }
             }
-            eng->href_state.df_ctx_len = target_pos;
+            st->df_ctx_len = target_pos;
         }
     }
 #endif
@@ -25347,6 +25537,21 @@ int q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos) {
 
 uint32_t q4_engine_dflash2_kv_pos(const q4_engine_t *eng) {
     return eng ? eng->dflash2_kv_pos : 0u;
+}
+
+uint32_t q4_engine_dflash2_sink_tokens(const q4_engine_t *eng) {
+    if (!eng) return 0u;
+    if (eng->dsp_ring_active && eng->ring && eng->has_df_mapped) {
+        return q4_df_state_sink_tokens(&eng->ring->state);
+    }
+#if defined(Q4_USE_DSP_HOST_REF)
+    if (eng->href_active && eng->has_df_mapped) {
+        const q4_state_desc_t *st = (eng->href_ext_ctx && eng->href_ext_ctx->state)
+                                  ? eng->href_ext_ctx->state : &eng->href_state;
+        return q4_df_state_sink_tokens(st);
+    }
+#endif
+    return eng->df2_kv_policy.n_sinks;
 }
 
 static int write_bin_file(const char *dir, const char *name, const void *data, size_t bytes) {
