@@ -1745,6 +1745,53 @@ int q4_tq_pv_weighted_v3_head(const float *weights,
 
 #define Q4_TQ_ATTN_TILE 32u
 
+/* Exact-bounded 32-lane HVX exp(-y), y >= 0, y clamped to 88 (below -88 exp is 0).
+ * Range reduction: t = y*log2e, k = trunc(t) in [0..126], f = t-k in [0,1],
+ * exp(-y) = 2^-k * exp(-f*ln2). The degree-10 Taylor Horner polynomial has
+ * absolute error < ~5e-10 on [0, ln2]; 2^-k is built by IEEE-754 exponent bits
+ * (no vmpy.hf widening / no FTZ trap). All intermediates normalized .sf ->
+ * Q6_Vsf_equals_Vqf32 before every merge (NG-ISA-11 safe). */
+#if Q4_TQ_USE_HVX
+/* Store exp(-y[0..31]) to out_p and return HVX-reduced lane sum. No inner loop, no
+ * vector spill; every qf32 add is normalized to .sf before the next vror (NG-ISA-11). */
+static __attribute__((noinline)) float tq_hvx_exp32_store(HVX_Vector y_sf, float *out_p) {
+    const HVX_Vector vlog2e = tq_vsplat_f32(1.4426950408889634f);
+    const HVX_Vector vln2   = tq_vsplat_f32(0.6931471805599453f);
+    const HVX_Vector v127   = Q6_V_vsplat_R(127);
+    /* Caller scalar-clamps y to <= 88; no .sf=vmin (NG-ISA-01 banned by check_asm). */
+    HVX_Vector t = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y_sf, vlog2e));
+    HVX_Vector kw = Q6_Vw_equals_Vsf(t); /* truncation toward zero; t >= 0 */
+    HVX_Vector ksf = Q6_Vsf_equals_Vw(kw);
+    HVX_Vector f = Q6_Vsf_vsub_VsfVsf(t, ksf);
+    HVX_Vector x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(f, vln2));
+    /* Horner degree 10 for exp(-x) = sum_{n=0}^{10} (-1)^n x^n / n!. */
+    HVX_Vector p = tq_vsplat_f32(1.0f / 3628800.0f);
+    p = tq_vfma_sf(tq_vsplat_f32(-1.0f / 362880.0f), p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(1.0f / 40320.0f),  p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(-1.0f / 5040.0f),  p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(1.0f / 720.0f),    p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(-1.0f / 120.0f),   p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(1.0f / 24.0f),     p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(-1.0f / 6.0f),     p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(0.5f),             p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(-1.0f),            p, x);
+    p = tq_vfma_sf(tq_vsplat_f32(1.0f),             p, x);
+    HVX_Vector ew = Q6_Vw_vsub_VwVw(v127, kw);
+    HVX_Vector bits = Q6_Vw_vasl_VwR(ew, 23); /* IEEE float 2^-k bit pattern */
+    HVX_Vector vp = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p, bits));
+    tq_vstore_u(out_p, vp);
+    HVX_Vector a = vp, b;
+    b = Q6_V_vror_VR(a, 64); a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+    b = Q6_V_vror_VR(a, 32); a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+    b = Q6_V_vror_VR(a, 16); a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+    b = Q6_V_vror_VR(a, 8);  a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+    b = Q6_V_vror_VR(a, 4);  a = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+    uint32_t lane0 = (uint32_t)Q6_R_vextract_VR(a, 0);
+    float sum = 0.0f; memcpy(&sum, &lane0, sizeof(sum));
+    return sum;
+}
+#endif
+
 static void tq_online_softmax_tile(const float *scores,
                                    uint32_t cnt,
                                    float *m_run,
@@ -1763,6 +1810,17 @@ static void tq_online_softmax_tile(const float *scores,
         alpha = (diff < -88.0f) ? 0.0f : expf(diff);
     }
     float l_tile = 0.0f;
+#if Q4_TQ_USE_HVX
+    if (cnt == Q4_TQ_ATTN_TILE) {
+        float ybuf[Q4_TQ_ATTN_TILE] __attribute__((aligned(128)));
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            float y = m_new - scores[i];
+            if (y > 88.0f) y = 88.0f;
+            ybuf[i] = y;
+        }
+        l_tile = tq_hvx_exp32_store(tq_vload_u(ybuf), out_p);
+    } else
+#endif
     for (uint32_t i = 0u; i < cnt; ++i) {
         float d = scores[i] - m_new;
         float p = (d < -88.0f) ? 0.0f : expf(d);
@@ -1811,8 +1869,8 @@ int q4_tq_attend_k4v4_head(const float *q_post_rope_256,
 
     float m_run = -FLT_MAX;
     float l_run = 0.0f;
-    float scores[Q4_TQ_ATTN_TILE];
-    float probs[Q4_TQ_ATTN_TILE];
+    float scores[Q4_TQ_ATTN_TILE] __attribute__((aligned(128)));
+    float probs[Q4_TQ_ATTN_TILE]  __attribute__((aligned(128)));
 
 #if Q4_TQ_USE_HVX
     HVX_Vector o_acc[8];
@@ -1945,8 +2003,8 @@ int q4_tq_attend_k4v3_head(const float *q_post_rope_256,
 
     float m_run = -FLT_MAX;
     float l_run = 0.0f;
-    float scores[Q4_TQ_ATTN_TILE];
-    float probs[Q4_TQ_ATTN_TILE];
+    float scores[Q4_TQ_ATTN_TILE] __attribute__((aligned(128)));
+    float probs[Q4_TQ_ATTN_TILE]  __attribute__((aligned(128)));
 
 #if Q4_TQ_USE_HVX
     HVX_Vector o_acc[8];
@@ -2081,8 +2139,8 @@ int q4_tq_attend_k3v3_head(const float *q_post_rope_256,
 
     float m_run = -FLT_MAX;
     float l_run = 0.0f;
-    float scores[Q4_TQ_ATTN_TILE];
-    float probs[Q4_TQ_ATTN_TILE];
+    float scores[Q4_TQ_ATTN_TILE] __attribute__((aligned(128)));
+    float probs[Q4_TQ_ATTN_TILE]  __attribute__((aligned(128)));
 
 #if Q4_TQ_USE_HVX
     HVX_Vector o_acc[8];
