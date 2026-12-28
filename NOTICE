@@ -1,6 +1,7 @@
-Harmony Ecosystem — Bare-Metal Engine (midhatn/harmony-hexagon-v81),
+Harmony Ecosystem — Bare-Metal Engine (midhatn/harmony-hexagon-v81, v4.1.0),
 Android Client (midhatn/harmony-android), Universal MCP (midhatn/harmony_mcp),
-and Companion Model Hub (MidhatN/Qwen4-35B-A3B-HexagonV81)
+Official v4 Model Hub (MidhatN/Harmony-v4), and Legacy v3 Hub
+(MidhatN/Qwen4-35B-A3B-HexagonV81)
 Copyright 2026 MidhatN / Harmony Project Contributors
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -91,22 +92,27 @@ and AudarAI Open License v1.0 for Audar-TTS-V1-Flash).
    - License:  Apache License, Version 2.0 (code and CUDA encoders);
                CC-BY-4.0 (FORMAT.md specification and conformance vectors)
    - Notes:    Includes or derived from FITQ by Morrowmake (Apache-2.0 /
-               CC-BY-4.0) for Harmony Quant v4/v5/v6 FITQ 1.0 (SyAv t2/t2p5/t3
-               and Q3 split t4 planar encoding/decoding format and CUDA encoder
-               invocation in hw_quant/). Upstream NOTICE acknowledges
-               mattbelli/ds41-flash-3x80gb for SM80 register-spill speedups.
+               CC-BY-4.0) for Harmony FITQ 1.0 / FITQ 2.0 (including the locked
+               v4.1.0 universal 2.02 bpw s_row-180 Core trunk
+               Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm, 9,683,927,040 B,
+               plus legacy V4–V7 encodings in hw_quant/). Upstream NOTICE
+               acknowledges mattbelli/ds41-flash-3x80gb for SM80 register-spill
+               speedups.
 
 7. Harmony Ecosystem Components (First-Party Clean-Room)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81 (Apache-2.0)
                https://github.com/midhatn/harmony-android (Apache-2.0)
                https://github.com/midhatn/harmony_mcp (MIT)
+               https://huggingface.co/MidhatN/Harmony-v4 (Official v4.1.0 Hub)
+               https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81 (Legacy v3 Hub)
    - Author:   MidhatN / Harmony Project Contributors
    - Notes:    Original clean-room C11 ABI (q4_format.h, q4_img_format.h,
                q4_agent_pool.h, q4_vision.h, q4_audio_format.h, q4_ipc.h),
                TILE32 / TRELLIS32 / FITQ32 / Q4E2 / Q4DY / Q4RF / Q4IMG /
-               Q4OCR001 / Q4AU containers, bare-metal Hexagon v79/v81/v85
-               VLIW/HVX/HMX & ARM64 I8MM/SDOT kernels, Android 16 client, and
-               pure-Go Universal MCP companion server.
+               Q4OCR001 / Q4VO / HQUR / Q4AU / Q4ST containers, 6 native pillars
+               (including libharmony_av_video_engine.so), bare-metal Hexagon
+               v79/v81/v85 VLIW/HVX/HMX & ARM64 I8MM/SDOT kernels, Android 12–16
+               client, and pure-Go Universal MCP companion server.
 
 8. CohereLabs/cohere-transcribe-2.0-nano & CohereLabs/cohere-transcribe-2.0 (2B)
    - Source:   https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
@@ -183,9 +189,11 @@ and AudarAI Open License v1.0 for Audar-TTS-V1-Flash).
                https://huggingface.co/FireRedTeam/FireRed-Image-Edit-1.1
     - Author:  Black Forest Labs / FireRedTeam
     - License: Apache License, Version 2.0
-    - Notes:   Optional / legacy-compatibility neural image generation & edit
-               architectures supported by dsp_img/ and src_img/ Q4IMG loaders
-               and hw_quant/image/pack_image_q4img.py.
+    - Notes:   Official v4.1.0 universal 4.35 GiB 8 GB/16 GB ET_N/2 Image
+               Generation Pack (flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img,
+               qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img,
+               vae_flux2_v8_bf16.q4img) plus legacy/BYOM edit compatibility
+               supported by dsp_img/, src_img/, and hw_quant/image/.
 
 15. ieasybooks/waraqa & Manny8777/waraqa-turath-h96 (Arabic OCR Models)
     - Source:  https://github.com/ieasybooks/waraqa
@@ -207,6 +215,38 @@ and AudarAI Open License v1.0 for Audar-TTS-V1-Flash).
     - Notes:   Patched MIT-licensed roofline and A/B benchmarking skill with
                Snapdragon SM8850 ceiling.py JSON examples.
 
+17. Supertone/supertonic-3 (Official v4.1.0 44.1 kHz Flow-Matching TTS)
+    - Source:  https://huggingface.co/Supertone/supertonic-3
+               (supertone-oss-archive/supertonic-3@aafc6e32416a594460b32413efc49d7fe4ce6d46)
+    - Author:  Copyright (c) 2026 Supertone Inc.
+    - License: BigScience Open RAIL-M License (dated August 18, 2022, including
+               Attachment A Use-Based Restrictions)
+    - Notes:   Supported in src_audio/ (Q4AU v1 model_kind = 5, 44.1 kHz).
+               Harmony is an independent open-source project and is NOT
+               affiliated with, sponsored by, or endorsed by Supertone Inc.
+               Quantized .q4aud builds are independent conversions and remain
+               subject to the BigScience Open RAIL-M License and Attachment A.
+
+18. pipecat-ai/smart-turn-v3 (Official v4.1.0 Semantic End-of-Turn Detector)
+    - Source:  https://github.com/pipecat-ai/smart-turn
+               https://huggingface.co/pipecat-ai/smart-turn-v3
+    - Author:  Copyright (c) Daily / Pipecat Contributors
+    - License: BSD 2-Clause License
+    - Notes:   Supported in src_audio/ (Q4ST v1 pure-C11 container).
+
+19. SalahALHaismawi/Nuqta-Arabic-OCR-0.8B & Tanzil Canonical Hafs Quran DB
+    - Nuqta:   https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-0.8B
+               (Apache License, Version 2.0; Q4VO v1 container in src_ocr/)
+    - Tanzil:  https://tanzil.net (Creative Commons Attribution 3.0 Unported,
+               CC BY 3.0; verbatim Hafs 'an 'Asim Uthmani HQUR v1 verifier DB;
+               canonical Quran text preserved 100% verbatim without modification)
+
+20. Harmony v4.1.0 Pure-C11 Audio-Visual Video Engine (`libharmony_av_video_engine.so`)
+    - CED-Tiny:       mispeech/ced-tiny (Heinrich Dinkel / RicherMans — Apache-2.0)
+    - 3D-Speaker CAM++: ModelScope 3D-Speaker (speech_campplus_sv_en_voxceleb_16k — Apache-2.0)
+    - OpenCV YuNet:   OpenCV Zoo (face_detection_yunet_2023mar.onnx — MIT)
+    - LR-ASD:         Junhua-Liao/LR-ASD (pretrain_AVA.model — MIT)
+
 Algorithmic & Technical References (clean-room re-implementations; no copied code):
 - GPTQ (Frantar et al., ICLR 2023, arXiv:2210.17323)
 - Fast Walsh-Hadamard incoherence processing (QuIP# / QuaRot)
@@ -214,7 +254,23 @@ Algorithmic & Technical References (clean-room re-implementations; no copied cod
   FWHT-128/512 down_proj outlier flattening geometry
 - exl3-fast-quant (MiaAI-Lab/exl3-fast-quant, MIT) — closed-form post-LDLQ
   row-scale refit
+- abdelkareemkobo/hexengine (MIT) — 2-bit FWHT-128 nibble-LUT LM-head shortlist inspiration
+- IPADS-SAI/MobiInfer — adaptive SpecMD (Least-Stale) speculative decoding inspiration
+- ashhart/HKV (HorizonKV v0.2.0, MIT) — long-context KV refresh inspiration
 - Diamond v1-v3 bitplane layout, FP16 magic-bias unpacking, and subnormal
   exponent-bias auditing (https://github.com/midhatn/voltasm)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK
   interfaces (Hexagon SDK 6.7.0.0)
+
+================================================================================
+COMMUNITY CONTRIBUTORS
+================================================================================
+
+Harmony gratefully honors its founding community contributor:
+
+- Hashem Alamoudi (@abualhesh — https://github.com/abualhesh)
+  * Role:   Founding Community Security, Concurrency, DSP, JNI & Quantization Auditor
+  * Impact: 28 community issues across the Harmony ecosystem (16 in
+            midhatn/harmony-hexagon-v81, including the P0 Tier-2 FITQ live
+            correctness/performance fix #205, plus 12 in midhatn/harmony-android).
+  * Ledger: See CONTRIBUTORS.md in the repository root for the full issue roll.

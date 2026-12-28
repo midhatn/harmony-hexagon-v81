@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+> **Current Production Release (`v4.1.0`):** Harmony Engine **`v4.1.0`** (`ce2d073`, `6` ARM64 JNI `.so` libraries + `6` Hexagon `v79`/`v81`/`v85` DSP skeletons, `0`-hazard `tests/check_asm.py --strict-needed --strict-qf32-phi --max-frame-bytes 4096`, `12/12` `16 KB PT_LOAD`, `6/6` GNU Build-ID `.so.dbg`, paired with [`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4) `2.02 bpw s_row-180` Core and [`midhatn/harmony-android` `v4.1.0`](https://github.com/midhatn/harmony-android/releases/tag/v4.1.0)) extends this trust boundary to all six native pillars (including `libharmony_av_video_engine.so`). The baseline verification ledger below preserves the audited `v3.0.1` (`9c08938`) formal & oracle record.
+
 # Harmony Engine `v3.0.1` — Verification Boundary & Trust Model
 
 This document defines the explicit trust boundary for **Harmony Engine `v3.0.1`** (`9c08938`): what is **mechanically verified on every build** (including `EG-B12` `CBMC 6.6.0` bounded model checking and Clang `21.1.8` static analysis across `7/7` modules / `82/82` C11 TUs), what is **oracle-tested against golden references and live Snapdragon `SM8850` silicon**, and what is **assumed without formal proof (the Trusted Computing Base)**.
