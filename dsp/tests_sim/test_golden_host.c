@@ -23616,9 +23616,59 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
                 if (!q4_vtcm_hmx_range_safe(a.hmx_a2.wgt_crot[1], a.hmx_a2.wgt_crot_bytes)) f_a++;
                 if (!q4_vtcm_hmx_range_safe(a.hmx_a2.out_crot[0], a.hmx_a2.out_crot_bytes)) f_a++;
                 if (!q4_vtcm_hmx_range_safe(a.hmx_a2.out_crot[1], a.hmx_a2.out_crot_bytes)) f_a++;
+                if (a.hmx_a2.out_crot[1] != a.hmx_a2.out_crot[0] + a.hmx_a2.out_crot_bytes ||
+                    !q4_vtcm_hmx_range_safe(a.hmx_a2.out_crot[0],
+                                            2u * (size_t)a.hmx_a2.out_crot_bytes)) f_a++;
+                if (!a.is_v85_12mb &&
+                    (a.hmx_a2.wgt_crot[1] != a.hmx_a2.wgt_crot[0] + a.hmx_a2.wgt_crot_bytes ||
+                     !q4_vtcm_hmx_range_safe(a.hmx_a2.wgt_crot[0],
+                                             2u * (size_t)a.hmx_a2.wgt_crot_bytes))) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.epilogue_f32, a.hmx_a2.epilogue_f32_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.bias_banks, a.hmx_a2.bias_banks_bytes)) f_a++;
                 if (!q4_vtcm_hmx_range_safe(a.vis.wgt_crot[0], a.vis.wgt_crot_bytes)) f_a++;
                 if (!q4_vtcm_hmx_range_safe(a.vis.wgt_crot[1], a.vis.wgt_crot_bytes)) f_a++;
                 if (!q4_vtcm_hmx_range_safe(a.vis.act_crot, a.vis.act_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.vis.out_f32, a.vis.out_f32_bytes)) f_a++;
+
+                /* Verify pairwise non-overlap and overlay bounds for all 11 Mode-A2 regions. */
+                {
+                    const size_t n_w = a.is_v85_12mb ? (size_t)Q4_DSP_MAX_WORKERS : 8u;
+                    const uintptr_t ov_lo = (uintptr_t)a.overlay_base;
+                    const uintptr_t ov_hi = ov_lo + (uintptr_t)a.overlay_bytes;
+                    const uintptr_t r_lo[11] = {
+                        (uintptr_t)a.hmx_a2.wgt_raw[0],
+                        (uintptr_t)a.hmx_a2.wgt_raw[1],
+                        (uintptr_t)a.hmx_a2.act_crot[0],
+                        (uintptr_t)a.hmx_a2.act_crot[1],
+                        (uintptr_t)a.hmx_a2.wgt_crot[0],
+                        (uintptr_t)a.hmx_a2.wgt_crot[1],
+                        (uintptr_t)a.hmx_a2.out_crot[0],
+                        (uintptr_t)a.hmx_a2.out_crot[1],
+                        (uintptr_t)a.hmx_a2.bias_banks,
+                        (uintptr_t)a.hmx_a2.epilogue_f32,
+                        (uintptr_t)a.hmx_a2.worker_scratch
+                    };
+                    const size_t r_sz[11] = {
+                        a.hmx_a2.wgt_raw_bytes,
+                        a.hmx_a2.wgt_raw_bytes,
+                        a.hmx_a2.act_crot_bytes,
+                        a.hmx_a2.act_crot_bytes,
+                        a.hmx_a2.wgt_crot_bytes,
+                        a.hmx_a2.wgt_crot_bytes,
+                        a.hmx_a2.out_crot_bytes,
+                        a.hmx_a2.out_crot_bytes,
+                        a.hmx_a2.bias_banks_bytes,
+                        a.hmx_a2.epilogue_f32_bytes,
+                        n_w * (size_t)a.hmx_a2.worker_stride
+                    };
+                    for (int ri = 0; ri < 11; ++ri) {
+                        if (r_lo[ri] < ov_lo || r_lo[ri] + r_sz[ri] > ov_hi) f_a++;
+                        for (int rj = ri + 1; rj < 11; ++rj) {
+                            if (!(r_lo[ri] + r_sz[ri] <= r_lo[rj] ||
+                                  r_lo[rj] + r_sz[rj] <= r_lo[ri])) f_a++;
+                        }
+                    }
+                }
 
                 uint8_t *hc_act = NULL, *hc_tmp = NULL;
                 if (!q4_vtcm_pick_hmx_and_scratch(a.hmx_a2.wgt_raw[1], a.hmx_a2.wgt_raw_bytes,

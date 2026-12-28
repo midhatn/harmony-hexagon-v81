@@ -90,15 +90,19 @@ static inline int q4_vtcm_pack_hmx_set(uint8_t *start, const uint8_t *limit,
                                        const size_t *sizes, uint8_t **outs,
                                        uint32_t n) {
     if (!start || !limit || start > limit || n > 16u) return 0;
+    const uintptr_t p_va = ((uintptr_t)start + ((uintptr_t)Q4_HMX_CROUTON_BYTES - 1u)) &
+                           ~((uintptr_t)Q4_HMX_CROUTON_BYTES - 1u);
+    if (p_va < (uintptr_t)start || (const uint8_t *)p_va > limit) return 0;
     uint8_t placed[16];
     memset(placed, 0, sizeof(placed));
-    uint8_t *p = start;
+    uint8_t *p = (uint8_t *)p_va;
     for (uint32_t done = 0u; done < n; ) {
         const uintptr_t in_page = (uintptr_t)p & ((uintptr_t)Q4_VTCM_TLB_PAGE_BYTES - 1u);
         const size_t page_rem   = (size_t)Q4_VTCM_TLB_PAGE_BYTES - (size_t)in_page;
         int picked = -1;
         for (uint32_t i = 0u; i < n; ++i) {
             if (placed[i]) continue;
+            if (sizes[i] == 0u) return 0;
             if (sizes[i] + (size_t)Q4_VTCM_HMX_TAIL_GUARD <= page_rem &&
                 (size_t)(limit - p) >= sizes[i]) {
                 picked = (int)i;
@@ -259,37 +263,71 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
     {
         uint8_t *ov_end = ov + sz;
         if (is_12mb) {
-            /* 12 MiB v85: wgt_raw[0..1] = 2x3072 KiB (non-HMX, aliases moe.expert_buf),
-             * worker_scratch = 12x48 = 576 KiB at tail, 8 HMX buffers (5248 KiB) packed
-             * page-safely into [ov + 6144 KiB, worker_scratch) without any 4 MiB crossing. */
-            uint8_t *ws_ptr = ov_end - 576u * 1024u;
-            const size_t hmx_sz[8] = {
-                1024u * 1024u, /* 0: act_crot[0]  */
-                1024u * 1024u, /* 1: act_crot[1]  */
-                1024u * 1024u, /* 2: wgt_crot[0]  */
-                1024u * 1024u, /* 3: wgt_crot[1]  */
-                 512u * 1024u, /* 4: epilogue_f32 (also used as HMX out_crot[1]) */
-                 256u * 1024u, /* 5: out_crot[0]  */
-                 256u * 1024u, /* 6: out_crot[1]  */
-                 128u * 1024u  /* 7: bias_banks   */
-            };
-            uint8_t *hmx_out[8] = { NULL };
-            if (q4_vtcm_pack_hmx_set(ov + 6144u * 1024u, ws_ptr, hmx_sz, hmx_out, 8u)) {
+            /* 12 MiB v85: wgt_raw[0..1] = 2x3072 KiB (non-HMX, aliases moe.expert_buf).
+             * Keep out_crot[0..1] as ONE contiguous 512 KiB single-page HMX block (four
+             * HMX matmul pipelines write up to 512 KiB starting at out_crot[0]).
+             * Primary: act_crot[0] (1024K) + epilogue_f32 (512K) in Page 1 -> non-HMX
+             * worker_scratch (576K) bridging the 8 MiB TLB boundary -> remaining 5 HMX
+             * blocks (3712K incl. contiguous 512K out_crot[0..1]) packed in Page 2.
+             * Fallback: pin worker_scratch at tail and pack all 7 atomic HMX blocks. */
+            uint8_t *rem_start = ov + 6144u * 1024u;
+            uint8_t *ac0 = NULL, *ac1 = NULL, *wc0 = NULL, *wc1 = NULL;
+            uint8_t *epi = NULL, *outp = NULL, *bias = NULL, *ws_ptr = NULL;
+
+            uint8_t *p_ac0 = q4_vtcm_bump_hmx(rem_start, ov_end,
+                                              1024u * 1024u, Q4_HMX_CROUTON_BYTES);
+            uint8_t *p_epi = p_ac0 ? q4_vtcm_bump_hmx(p_ac0 + 1024u * 1024u, ov_end,
+                                                      512u * 1024u, Q4_HMX_CROUTON_BYTES) : NULL;
+            if (p_epi && (size_t)(ov_end - (p_epi + 512u * 1024u)) >= 576u * 1024u) {
+                uint8_t *p_ws = p_epi + 512u * 1024u;
+                const size_t p2_sz[5] = {
+                    1024u * 1024u, /* 0: act_crot[1] */
+                    1024u * 1024u, /* 1: wgt_crot[0] */
+                    1024u * 1024u, /* 2: wgt_crot[1] */
+                     512u * 1024u, /* 3: out_crot[0..1] contiguous 512 KiB */
+                     128u * 1024u  /* 4: bias_banks  */
+                };
+                uint8_t *p2_out[5] = { NULL };
+                if (q4_vtcm_pack_hmx_set(p_ws + 576u * 1024u, ov_end, p2_sz, p2_out, 5u)) {
+                    ac0 = p_ac0; epi = p_epi; ws_ptr = p_ws;
+                    ac1 = p2_out[0]; wc0 = p2_out[1]; wc1 = p2_out[2];
+                    outp = p2_out[3]; bias = p2_out[4];
+                }
+            }
+            if (!outp && rem_start <= ov_end &&
+                (size_t)(ov_end - rem_start) >= 576u * 1024u) {
+                uint8_t *fb_ws = ov_end - 576u * 1024u;
+                const size_t fb_sz[7] = {
+                    1024u * 1024u, /* 0: act_crot[0] */
+                    1024u * 1024u, /* 1: act_crot[1] */
+                    1024u * 1024u, /* 2: wgt_crot[0] */
+                    1024u * 1024u, /* 3: wgt_crot[1] */
+                     512u * 1024u, /* 4: epilogue_f32 (also used as HMX out_crot[1]) */
+                     512u * 1024u, /* 5: out_crot[0..1] contiguous 512 KiB */
+                     128u * 1024u  /* 6: bias_banks  */
+                };
+                uint8_t *fb_out[7] = { NULL };
+                if (q4_vtcm_pack_hmx_set(rem_start, fb_ws, fb_sz, fb_out, 7u)) {
+                    ac0 = fb_out[0]; ac1 = fb_out[1]; wc0 = fb_out[2]; wc1 = fb_out[3];
+                    epi = fb_out[4]; outp = fb_out[5]; bias = fb_out[6]; ws_ptr = fb_ws;
+                }
+            }
+            if (ac0 && ac1 && wc0 && wc1 && epi && outp && bias && ws_ptr) {
                 a->hmx_a2.wgt_raw[0]         = ov;
                 a->hmx_a2.wgt_raw[1]         = ov + 3072u * 1024u;
                 a->hmx_a2.wgt_raw_bytes      = 3072u * 1024u;
-                a->hmx_a2.act_crot[0]        = hmx_out[0];
-                a->hmx_a2.act_crot[1]        = hmx_out[1];
+                a->hmx_a2.act_crot[0]        = ac0;
+                a->hmx_a2.act_crot[1]        = ac1;
                 a->hmx_a2.act_crot_bytes     = 1024u * 1024u;
-                a->hmx_a2.wgt_crot[0]        = hmx_out[2];
-                a->hmx_a2.wgt_crot[1]        = hmx_out[3];
+                a->hmx_a2.wgt_crot[0]        = wc0;
+                a->hmx_a2.wgt_crot[1]        = wc1;
                 a->hmx_a2.wgt_crot_bytes     = 1024u * 1024u;
-                a->hmx_a2.epilogue_f32       = hmx_out[4];
+                a->hmx_a2.epilogue_f32       = epi;
                 a->hmx_a2.epilogue_f32_bytes =  512u * 1024u;
-                a->hmx_a2.out_crot[0]        = hmx_out[5];
-                a->hmx_a2.out_crot[1]        = hmx_out[6];
+                a->hmx_a2.out_crot[0]        = outp;
+                a->hmx_a2.out_crot[1]        = outp + 256u * 1024u;
                 a->hmx_a2.out_crot_bytes     =  256u * 1024u;
-                a->hmx_a2.bias_banks         = hmx_out[7];
+                a->hmx_a2.bias_banks         = bias;
                 a->hmx_a2.bias_banks_bytes   =  128u * 1024u;
                 a->hmx_a2.worker_scratch     = ws_ptr;
                 a->hmx_a2.worker_stride      =   48u * 1024u;
@@ -297,21 +335,22 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
             }
         } else if (sz >= Q4_VTCM_TIER_8MB_OVERLAY_MIN) {
             /* 8 MiB v81: wgt_raw[0..1] = 2x2176 KiB (non-HMX, aliases moe.expert_buf),
-             * worker_scratch = 8x76 = 608 KiB at tail, 8 HMX buffers (3136 KiB) packed
-             * page-safely into [ov + 4352 KiB, worker_scratch). */
+             * worker_scratch = 8x76 = 608 KiB at tail, 6 atomic HMX blocks (3136 KiB)
+             * packed page-safely into [ov + 4352 KiB, worker_scratch) so BOTH
+             * wgt_crot[0..1] (1024 KiB) and out_crot[0..1] (512 KiB) stay contiguous
+             * and strictly single-page. */
             uint8_t *ws_ptr = ov_end - 608u * 1024u;
-            const size_t hmx_sz[8] = {
-                512u * 1024u, /* 0: act_crot[0]  */
-                512u * 1024u, /* 1: act_crot[1]  */
-                512u * 1024u, /* 2: wgt_crot[0]  */
-                512u * 1024u, /* 3: wgt_crot[1]  */
-                256u * 1024u, /* 4: out_crot[0]  */
-                256u * 1024u, /* 5: out_crot[1]  */
-                 64u * 1024u, /* 6: bias_banks   */
-                512u * 1024u  /* 7: epilogue_f32 (also used as HMX out_crot[1]) */
+            const size_t hmx_sz[6] = {
+                 512u * 1024u, /* 0: act_crot[0]  */
+                 512u * 1024u, /* 1: act_crot[1]  */
+                1024u * 1024u, /* 2: wgt_crot[0..1] contiguous 1024 KiB */
+                 512u * 1024u, /* 3: out_crot[0..1] contiguous  512 KiB */
+                  64u * 1024u, /* 4: bias_banks   */
+                 512u * 1024u  /* 5: epilogue_f32 (also used as HMX out_crot[1]) */
             };
-            uint8_t *hmx_out[8] = { NULL };
-            if (q4_vtcm_pack_hmx_set(ov + 4352u * 1024u, ws_ptr, hmx_sz, hmx_out, 8u)) {
+            uint8_t *hmx_out[6] = { NULL };
+            if (q4_vtcm_pack_hmx_set(ov + 4352u * 1024u, ws_ptr, hmx_sz, hmx_out, 6u) &&
+                hmx_out[2] && hmx_out[3]) {
                 a->hmx_a2.wgt_raw[0]         = ov;
                 a->hmx_a2.wgt_raw[1]         = ov + 2176u * 1024u;
                 a->hmx_a2.wgt_raw_bytes      = 2176u * 1024u;
@@ -319,14 +358,14 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
                 a->hmx_a2.act_crot[1]        = hmx_out[1];
                 a->hmx_a2.act_crot_bytes     =  512u * 1024u;
                 a->hmx_a2.wgt_crot[0]        = hmx_out[2];
-                a->hmx_a2.wgt_crot[1]        = hmx_out[3];
+                a->hmx_a2.wgt_crot[1]        = hmx_out[2] + 512u * 1024u;
                 a->hmx_a2.wgt_crot_bytes     =  512u * 1024u;
-                a->hmx_a2.out_crot[0]        = hmx_out[4];
-                a->hmx_a2.out_crot[1]        = hmx_out[5];
+                a->hmx_a2.out_crot[0]        = hmx_out[3];
+                a->hmx_a2.out_crot[1]        = hmx_out[3] + 256u * 1024u;
                 a->hmx_a2.out_crot_bytes     =  256u * 1024u;
-                a->hmx_a2.bias_banks         = hmx_out[6];
+                a->hmx_a2.bias_banks         = hmx_out[4];
                 a->hmx_a2.bias_banks_bytes   =   64u * 1024u;
-                a->hmx_a2.epilogue_f32       = hmx_out[7];
+                a->hmx_a2.epilogue_f32       = hmx_out[5];
                 a->hmx_a2.epilogue_f32_bytes =  512u * 1024u;
                 a->hmx_a2.worker_scratch     = ws_ptr;
                 a->hmx_a2.worker_stride      =   76u * 1024u;
