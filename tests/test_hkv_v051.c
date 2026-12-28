@@ -1,0 +1,1227 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2026 Harmony Contributors
+ *
+ * tests/test_hkv_v051.c - Comprehensive Standalone + ASan/UBSan/LSan Test Suite
+ *                         for Track 4.2-5 HorizonKV v0.2.1-v0.5.1 Enhancements
+ *
+ * Verifies all 7 clean-room C11 modules:
+ *   1. layer % R Staggered QSA Block Refresh + cos < 0.55-Guarded ri=16 Policy
+ *   2. Layerwise Prefill L4 KV Spill Planner & Single-Layer Streaming Executor
+ *   3. Width-Debiased SBOX Upper-Bound Stage-1a Pruning (0 extra disk bytes, 100% recall)
+ *   4. Active <think> Draft-Page GC (Delta-Softmax + 0 B UFS wear + Survival-Time RoPE)
+ *   5. Adaptive 3-Tier Host-RAM / UFS Auto-Tiering Policy (16 GB vs 12 GB vs 8 GB + HyperOS)
+ *   6. Ephemeral ARMv8 AES-256-GCM AEAD + 0 ms Crypto-Shredding (NIST SP 800-38D KATs)
+ *   7. Generation-Isolated Append-Only .q4state Delta Log (multi-branch, rollback, crash recovery)
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
+#include "q4_hkv_v051.h"
+#include "q4_kv_aead.h"
+#include "q4_flashadapter_kv.h"
+#include "q4_kv_snapshot.h"
+#include "q4_runtime.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+static pthread_mutex_t g_chk_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#define CHECK(cond, msg)                                                          \
+    do {                                                                          \
+        pthread_mutex_lock(&g_chk_mu);                                            \
+        if (cond) {                                                               \
+            g_pass++;                                                             \
+        } else {                                                                  \
+            g_fail++;                                                             \
+            fprintf(stderr, "[HKV051 FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg);\
+        }                                                                         \
+        pthread_mutex_unlock(&g_chk_mu);                                          \
+    } while (0)
+
+/* ---- Deterministic PRNG & Hex / Temp Dir Helpers ---- */
+
+static uint64_t rng_next(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * 2685821657736338717ULL;
+}
+
+static float rng_uniform(uint64_t *st) {
+    uint32_t u = (uint32_t)(rng_next(st) >> 40);
+    return ((float)u / (float)(1u << 24)) * 2.0f - 1.0f;
+}
+
+static void hex_to_bytes(const char *hex, uint8_t *out, size_t n_bytes) {
+    for (size_t i = 0u; i < n_bytes; ++i) {
+        unsigned int v = 0u;
+        (void)sscanf(hex + i * 2u, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static void rm_tree(const char *dir) {
+    if (!dir || !dir[0]) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    char p[768];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(p)) continue;
+        struct stat st;
+        if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+            rm_tree(p);
+        } else {
+            (void)unlink(p);
+        }
+    }
+    closedir(d);
+    (void)rmdir(dir);
+}
+
+static int make_tmp_dir(char out[256], const char *tag) {
+    snprintf(out, 256u, "/tmp/q4_hkv051_%s_%d_XXXXXX", tag, (int)getpid());
+    return (mkdtemp(out) != NULL) ? 0 : -1;
+}
+
+static void apply_fresh_rope_k(float k_512[512],
+                               uint32_t pos,
+                               uint32_t rotary_dim,
+                               double rope_theta,
+                               bool half_split) {
+    const uint32_t half = rotary_dim >> 1u;
+    for (uint32_t m = 0u; m < half; ++m) {
+        double inv_freq = pow(rope_theta, -2.0 * (double)m / (double)rotary_dim);
+        double ang = (double)pos * inv_freq;
+        double cs = cos(ang);
+        double sn = sin(ang);
+        uint32_t i0 = half_split ? m : (m * 2u);
+        uint32_t i1 = half_split ? (m + half) : (m * 2u + 1u);
+        for (uint32_t kh = 0u; kh < Q4_FA_KV_HEADS; ++kh) {
+            float *head = k_512 + (size_t)kh * (size_t)Q4_FA_HEAD_DIM;
+            double x0 = (double)head[i0];
+            double x1 = (double)head[i1];
+            head[i0] = (float)(x0 * cs - x1 * sn);
+            head[i1] = (float)(x0 * sn + x1 * cs);
+        }
+    }
+}
+
+/* =========================================================================
+ * Test 1: Enhancement 1 - layer % R Staggered Refresh + Guarded ri=16
+ * ========================================================================= */
+static void test_01_staggered_refresh_and_ri16(void) {
+    q4_hkv_refresh_policy_t pol;
+    q4_hkv_refresh_policy_default(&pol);
+    CHECK(pol.n_qsa_layers == 10u && pol.refresh_interval == 8u &&
+          !pol.allow_extended_ri16 && pol.stagger_by_layer && pol.has_drift_guard &&
+          fabsf(pol.drift_cos_tau - 0.55f) < 1e-6f,
+          "E1 default policy stays conservative (R=8, allow_extended_ri16=false, stagger=true, tau=0.55)");
+    CHECK(q4_hkv_refresh_policy_validate(&pol) == Q4_HKV_OK, "E1 default policy validates");
+
+    /* Fail-closed checks */
+    q4_hkv_refresh_policy_t bad = pol;
+    bad.refresh_interval = 16u; /* allow_extended_ri16 is still false -> MUST reject! */
+    CHECK(q4_hkv_refresh_policy_validate(&bad) == Q4_HKV_ERR_INVALID_ARG,
+          "E1 reject R=16 when allow_extended_ri16=false");
+
+    bad = pol;
+    bad.allow_extended_ri16 = true;
+    bad.refresh_interval    = 17u;
+    CHECK(q4_hkv_refresh_policy_validate(&bad) == Q4_HKV_ERR_INVALID_ARG,
+          "E1 reject R=17 > 16");
+
+    bad = pol;
+    bad.allow_extended_ri16 = true;
+    bad.refresh_interval    = 16u;
+    bad.has_drift_guard     = false;
+    CHECK(q4_hkv_refresh_policy_validate(&bad) == Q4_HKV_ERR_INVALID_ARG,
+          "E1 reject unguarded R=16");
+
+    bad = pol;
+    bad.allow_extended_ri16 = true;
+    bad.refresh_interval    = 16u;
+    bad.drift_cos_tau       = 0.54f;
+    CHECK(q4_hkv_refresh_policy_validate(&bad) == Q4_HKV_ERR_INVALID_ARG,
+          "E1 reject tau=0.54 < 0.55");
+
+    bad = pol;
+    bad.allow_extended_ri16 = true;
+    bad.refresh_interval    = 16u;
+    bad.drift_cos_tau       = NAN;
+    CHECK(q4_hkv_refresh_policy_validate(&bad) == Q4_HKV_ERR_INVALID_ARG,
+          "E1 reject NaN tau");
+
+    /* Valid guarded R=16 opt-in */
+    q4_hkv_refresh_policy_t pol16 = pol;
+    pol16.allow_extended_ri16 = true;
+    pol16.refresh_interval    = 16u;
+    pol16.drift_cos_tau       = 0.55f;
+    CHECK(q4_hkv_refresh_policy_validate(&pol16) == Q4_HKV_OK,
+          "E1 accept guarded opt-in R=16 with tau=0.55");
+
+    /* Spike comparison: unstaggered R=8 vs staggered R=8 vs staggered R=16 across 64 decode steps */
+    float q_steady[Q4_FA_IDX_Q_FLOATS];
+    float q_drifted[Q4_FA_IDX_Q_FLOATS];
+    uint64_t rng = 0x1122334455667788ULL;
+    for (uint32_t i = 0u; i < Q4_FA_IDX_Q_FLOATS; ++i) {
+        q_steady[i]  = rng_uniform(&rng);
+        q_drifted[i] = -q_steady[i]; /* cos = -1.0 < 0.55 */
+    }
+
+    q4_hkv_refresh_policy_t pol8_unstag = pol;
+    pol8_unstag.stagger_by_layer = false;
+
+    q4_hkv_stagger_scheduler_t s_unstag8, s_stag8, s_stag16;
+    CHECK(q4_hkv_stagger_init(&s_unstag8, &pol8_unstag) == Q4_HKV_OK, "E1 init unstaggered R=8");
+    CHECK(q4_hkv_stagger_init(&s_stag8, &pol) == Q4_HKV_OK, "E1 init staggered R=8");
+    CHECK(q4_hkv_stagger_init(&s_stag16, &pol16) == Q4_HKV_OK, "E1 init staggered R=16");
+
+    for (uint64_t step = 0ULL; step < 64ULL; ++step) {
+        uint32_t seq_len = 8192u + (uint32_t)step;
+        for (uint32_t l = 0u; l < 10u; ++l) {
+            q4_hkv_refresh_decision_t d;
+            CHECK(q4_hkv_stagger_eval(&s_unstag8, l, step, seq_len, q_steady, &d) == Q4_HKV_OK, "eval u8");
+            if (d.should_refresh) q4_hkv_stagger_commit_refresh(&s_unstag8, l, step, seq_len, q_steady, d.reason);
+            else q4_hkv_stagger_commit_reuse(&s_unstag8, l);
+
+            CHECK(q4_hkv_stagger_eval(&s_stag8, l, step, seq_len, q_steady, &d) == Q4_HKV_OK, "eval s8");
+            if (d.should_refresh) q4_hkv_stagger_commit_refresh(&s_stag8, l, step, seq_len, q_steady, d.reason);
+            else q4_hkv_stagger_commit_reuse(&s_stag8, l);
+
+            CHECK(q4_hkv_stagger_eval(&s_stag16, l, step, seq_len, q_steady, &d) == Q4_HKV_OK, "eval s16");
+            if (d.should_refresh) q4_hkv_stagger_commit_refresh(&s_stag16, l, step, seq_len, q_steady, d.reason);
+            else q4_hkv_stagger_commit_reuse(&s_stag16, l);
+        }
+    }
+
+    q4_hkv_stagger_stats_t st_u8, st_s8, st_s16;
+    q4_hkv_stagger_get_stats(&s_unstag8, &st_u8);
+    q4_hkv_stagger_get_stats(&s_stag8, &st_s8);
+    q4_hkv_stagger_get_stats(&s_stag16, &st_s16);
+
+    CHECK(st_u8.max_concurrent_steady_layers == 10u, "E1 unstaggered R=8 spikes all 10 layers at once");
+    CHECK(st_s8.max_concurrent_steady_layers == 2u && st_s8.theoretical_stagger_peak == 2u,
+          "E1 staggered R=8 caps peak concurrent layers to ceil(10/8)=2 (-80% spike)");
+    CHECK(st_s16.max_concurrent_steady_layers == 1u && st_s16.theoretical_stagger_peak == 1u,
+          "E1 staggered R=16 caps peak concurrent layers to ceil(10/16)=1 (-90% spike)");
+    CHECK(st_s16.scheduled_refreshes < st_s8.scheduled_refreshes,
+          "E1 guarded R=16 cuts scheduled refreshes ~2x vs R=8");
+
+    /* Drift invalidation & seq-jump safety on R=16 */
+    q4_hkv_refresh_decision_t dec_drift;
+    CHECK(q4_hkv_stagger_eval(&s_stag16, 3u, 65ULL, 8257u, q_drifted, &dec_drift) == Q4_HKV_OK &&
+          dec_drift.should_refresh && dec_drift.reason == Q4_HKV_REFRESH_DRIFT &&
+          dec_drift.query_cosine < 0.55f,
+          "E1 cos < 0.55 triggers immediate drift refresh on R=16");
+
+    q4_hkv_refresh_decision_t dec_jump;
+    CHECK(q4_hkv_stagger_eval(&s_stag16, 3u, 65ULL, 8257u + 512u, q_steady, &dec_jump) == Q4_HKV_OK &&
+          dec_jump.should_refresh && dec_jump.reason == Q4_HKV_REFRESH_SEQ_JUMP,
+          "E1 seq jump > recent_seq_window triggers immediate refresh");
+
+    printf("[TEST 1] Staggered Refresh OK | u8_peak=%u, s8_peak=%u (ref=%llu), s16_peak=%u (ref=%llu)\n",
+           st_u8.max_concurrent_steady_layers, st_s8.max_concurrent_steady_layers,
+           (unsigned long long)st_s8.scheduled_refreshes,
+           st_s16.max_concurrent_steady_layers, (unsigned long long)st_s16.scheduled_refreshes);
+}
+
+/* =========================================================================
+ * Test 2: Enhancement 2 - Layerwise Prefill L4 KV Spill Planner & Executor
+ * ========================================================================= */
+typedef struct lw_sink_capture_s {
+    uint32_t              n_pages;
+    uint32_t              layer_counts[Q4_FA_MAX_QSA_LAYERS];
+    q4_kv_aead_session_t *aead;
+    uint64_t              gen_id;
+    bool                  all_valid;
+} lw_sink_capture_t;
+
+static int lw_test_sink(void *user,
+                        uint32_t qsa_slot,
+                        uint32_t page_id,
+                        const q4_fa_ufs_page_t *plain_page,
+                        const uint8_t *ct_4096_opt,
+                        const uint8_t *nonce_12_opt,
+                        const uint8_t *tag_16_opt) {
+    lw_sink_capture_t *cap = (lw_sink_capture_t *)user;
+    if (q4_fa_validate_page4k(plain_page, (uint16_t)qsa_slot, page_id) != Q4_FA_OK) {
+        cap->all_valid = false;
+        return -1;
+    }
+    if (cap->aead) {
+        if (!ct_4096_opt || !nonce_12_opt || !tag_16_opt) {
+            cap->all_valid = false;
+            return -1;
+        }
+        uint8_t dec[4096];
+        int orc = q4_kv_aead_open_page4k(cap->aead, (uint16_t)qsa_slot, page_id,
+                                         plain_page->hdr.write_seq, cap->gen_id,
+                                         nonce_12_opt, ct_4096_opt, tag_16_opt, dec);
+        if (orc != Q4_AEAD_OK || memcmp(dec, plain_page, 4096u) != 0) {
+            cap->all_valid = false;
+            return -1;
+        }
+    }
+    cap->n_pages++;
+    if (qsa_slot < Q4_FA_MAX_QSA_LAYERS) cap->layer_counts[qsa_slot]++;
+    return 0;
+}
+
+static void test_02_layerwise_prefill_l4_spill(void) {
+    /* Verify -3+ GiB peak RAM savings on 160K-256K BF16 prefill (8 GB phone 16 MiB cap) */
+    q4_hkv_layerwise_plan_t plan160;
+    CHECK(q4_hkv_layerwise_plan_compute(10u, 163840u, Q4_TQ_BASELINE_BF16_TOK_BYTES,
+                                        16ULL * 1024ULL * 1024ULL, &plan160) == Q4_HKV_OK,
+          "E2 160K layerwise plan succeeds");
+    CHECK(plan160.within_ram_budget &&
+          plan160.multilayer_buffered_gib >= 3.12 &&
+          plan160.ram_saved_gib >= 3.05 &&
+          plan160.layerwise_peak_ram_mib <= 16.0,
+          "E2 160K prefill saves > 3.05 GiB peak RAM within 16 MiB cap");
+
+    q4_hkv_layerwise_plan_t plan1m;
+    CHECK(q4_hkv_layerwise_plan_compute(10u, 1048576u, Q4_FA_TQ_K4V3_TOK_BYTES,
+                                        16ULL * 1024ULL * 1024ULL, &plan1m) == Q4_HKV_OK,
+          "E2 1M TQ-K4V3 layerwise plan succeeds without overflow");
+    CHECK(plan1m.within_ram_budget && plan1m.ram_saved_gib >= 4.30,
+          "E2 1M TQ-K4V3 saves > 4.3 GiB vs multi-layer buffering");
+
+    /* Live streaming execution wired to FlashAdapter-KV + AEAD page encryption */
+    q4_fa_config_t fac;
+    q4_fa_config_default(&fac);
+    fac.n_qsa_layers       = 3u;
+    fac.max_ctx_toks       = 1024u;
+    fac.min_spill_ctx_toks = 16u;
+    fac.topk_tokens        = 32u;
+    fac.overfetch_pct      = 25u;
+    fac.active_ring_layers = 2u;
+    fac.n_io_workers       = 1u;
+    fac.io_backend         = Q4_FA_IO_PREAD_SYNC;
+    q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
+    q4_kv_aead_session_t *aead = q4_kv_aead_session_create();
+    CHECK(fa != NULL && aead != NULL, "E2 create FlashAdapter + AEAD session");
+
+    lw_sink_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.aead      = aead;
+    cap.gen_id    = 42ULL;
+    cap.all_valid = true;
+
+    q4_hkv_layerwise_prefill_t *lw = q4_hkv_layerwise_prefill_create(3u, 42ULL, fa, aead,
+                                                                     lw_test_sink, &cap);
+    CHECK(lw != NULL, "E2 create layerwise prefill executor");
+
+    const uint32_t N_TOKS = 37u; /* 4 full 8-tok pages + 1 partial 5-tok tail page = 5 pages/layer */
+    float *k_buf = (float *)malloc((size_t)N_TOKS * 512u * sizeof(float));
+    float *v_buf = (float *)malloc((size_t)N_TOKS * 512u * sizeof(float));
+    float *i_buf = (float *)malloc((size_t)N_TOKS * 128u * sizeof(float));
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    for (uint32_t i = 0u; i < N_TOKS * 512u; ++i) {
+        k_buf[i] = rng_uniform(&rng) * 0.5f;
+        v_buf[i] = rng_uniform(&rng) * 0.5f;
+    }
+    for (uint32_t i = 0u; i < N_TOKS * 128u; ++i) {
+        i_buf[i] = rng_uniform(&rng) * 0.5f;
+    }
+
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        CHECK(q4_hkv_layerwise_begin_layer(lw, l) == Q4_HKV_OK, "E2 begin layer");
+        /* Strict single-layer residency invariant: second active layer MUST fail closed! */
+        CHECK(q4_hkv_layerwise_begin_layer(lw, (l + 1u) % 3u) == Q4_HKV_ERR_STATE,
+              "E2 reject overlapping multi-layer prefill fail-closed");
+        CHECK(q4_hkv_layerwise_ingest(lw, 0u, k_buf, v_buf, i_buf, 20u) == Q4_HKV_OK,
+              "E2 ingest chunk 0");
+        CHECK(q4_hkv_layerwise_ingest(lw, 20u, k_buf + 20u * 512u, v_buf + 20u * 512u,
+                                      i_buf + 20u * 128u, N_TOKS - 20u) == Q4_HKV_OK,
+              "E2 ingest chunk 1");
+        CHECK(q4_hkv_layerwise_finish_layer(lw) == Q4_HKV_OK, "E2 finish layer");
+
+        q4_hkv_layerwise_stats_t lst;
+        q4_hkv_layerwise_get_stats(lw, &lst);
+        CHECK(lst.current_staging_bytes == 0ULL && lst.active_layer_slot == UINT32_MAX,
+              "E2 staging buffer reclaimed to 0 B immediately after layer finishes");
+    }
+
+    q4_hkv_layerwise_stats_t st;
+    q4_hkv_layerwise_get_stats(lw, &st);
+    CHECK(st.layers_completed == 3u && st.tokens_ingested == 3u * N_TOKS &&
+          st.pages_spilled == 15u && st.aead_pages_sealed == 15u &&
+          st.ufs_bytes_written == 15ULL * 4096ULL &&
+          st.peak_staging_bytes < 65536ULL &&
+          cap.n_pages == 15u && cap.all_valid,
+          "E2 spilled 15 verified AEAD 4 KiB pages across 3 layers at <64 KiB peak staging RAM");
+
+    free(k_buf);
+    free(v_buf);
+    free(i_buf);
+    q4_hkv_layerwise_prefill_destroy(lw);
+    q4_kv_aead_session_destroy(aead);
+    q4_fa_destroy(fa);
+    printf("[TEST 2] Layerwise L4 Spill OK | 160K saved=%.2f GiB, peak_stage=%llu B, pages=%llu\n",
+           plan160.ram_saved_gib, (unsigned long long)st.peak_staging_bytes,
+           (unsigned long long)st.pages_spilled);
+}
+
+/* =========================================================================
+ * Test 3: Enhancement 3 - Width-Debiased SBOX Stage-1a Pruning (0 Disk B)
+ * ========================================================================= */
+typedef struct sbox_bank_ctx_s {
+    const float *bk_f32;
+} sbox_bank_ctx_t;
+
+static float exact_4h_score_f32(const float q_512[512], const float k_128[128]) {
+    double tot = 0.0;
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        const float *qh = q_512 + (size_t)h * 128u;
+        double dot = 0.0;
+        for (uint32_t d = 0u; d < 128u; ++d) dot += (double)qh[d] * (double)k_128[d];
+        if (dot > 0.0) tot += dot;
+    }
+    return (float)tot;
+}
+
+static int sbox_bank_score_cb(void *user,
+                              uint32_t sbox_id,
+                              uint32_t base_r4_blk,
+                              uint32_t n_blocks,
+                              const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                              float *out_scores) {
+    (void)sbox_id;
+    const sbox_bank_ctx_t *bc = (const sbox_bank_ctx_t *)user;
+    for (uint32_t j = 0u; j < n_blocks; ++j) {
+        const float *kb = bc->bk_f32 + (size_t)(base_r4_blk + j) * 128u;
+        out_scores[j] = exact_4h_score_f32(q_ix_512, kb);
+    }
+    return 0;
+}
+
+static void test_03_width_debiased_sbox_pruning(void) {
+    const uint32_t N_BOXES = 64u;
+    const uint32_t W = 64u;
+    const uint32_t N_BLKS = N_BOXES * W; /* 4,096 R=4 blocks */
+    float    *bk_f32 = (float *)malloc((size_t)N_BLKS * 128u * sizeof(float));
+    uint16_t *bk_f16 = (uint16_t *)malloc((size_t)N_BLKS * 128u * sizeof(uint16_t));
+    CHECK(bk_f32 != NULL && bk_f16 != NULL, "E3 alloc SBOX test bank");
+
+    uint64_t rng = 0x9988776655443322ULL;
+    float q_ix[512];
+    float needle_dir[128];
+    double nd_n2 = 0.0;
+    for (uint32_t d = 0u; d < 128u; ++d) {
+        needle_dir[d] = rng_uniform(&rng);
+        nd_n2 += (double)needle_dir[d] * (double)needle_dir[d];
+    }
+    float nd_inv = (float)(1.0 / sqrt(nd_n2));
+    for (uint32_t d = 0u; d < 128u; ++d) needle_dir[d] *= nd_inv;
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        for (uint32_t d = 0u; d < 128u; ++d) {
+            q_ix[h * 128u + d] = needle_dir[d] * 3.0f + rng_uniform(&rng) * 0.1f;
+        }
+    }
+
+    /* Populate boxes:
+     *   - Boxes 0..49: cold background boxes negatively/weakly aligned with query
+     *   - Boxes 50..59: wide high-variance distractor boxes (large box width, weak center)
+     *   - Boxes 60..63: tight high-signal needle boxes (true top-32 live here!) */
+    for (uint32_t bi = 0u; bi < N_BOXES; ++bi) {
+        float base_c[128];
+        for (uint32_t d = 0u; d < 128u; ++d) {
+            if (bi >= 60u) {
+                base_c[d] = needle_dir[d] * (1.8f + 0.15f * (float)(bi - 60u));
+            } else if (bi >= 50u) {
+                base_c[d] = -needle_dir[d] * 0.2f; /* Wide distractor center */
+            } else {
+                base_c[d] = -needle_dir[d] * 0.8f + rng_uniform(&rng) * 0.05f;
+            }
+        }
+        float spread = (bi >= 50u && bi < 60u) ? 0.45f : 0.04f;
+        for (uint32_t j = 0u; j < W; ++j) {
+            float *kb = bk_f32 + (size_t)(bi * W + j) * 128u;
+            uint16_t *kh = bk_f16 + (size_t)(bi * W + j) * 128u;
+            for (uint32_t d = 0u; d < 128u; ++d) {
+                float v = base_c[d] + rng_uniform(&rng) * spread;
+                kb[d] = v;
+                kh[d] = q4_tq_f32_to_f16(v);
+            }
+        }
+    }
+
+    q4_hkv_sbox_index_t idx_f32, idx_f16;
+    CHECK(q4_hkv_sbox_index_build_f32(&idx_f32, bk_f32, N_BLKS, W) == Q4_HKV_OK,
+          "E3 build FP32 SBOX index");
+    CHECK(q4_hkv_sbox_index_build_f16(&idx_f16, bk_f16, N_BLKS, W) == Q4_HKV_OK,
+          "E3 build FP16 SBOX index");
+    CHECK(idx_f32.extra_disk_bytes == 0ULL && idx_f16.extra_disk_bytes == 0ULL,
+          "E3 SBOX uses strictly 0 extra disk bytes");
+
+    /* Verify exact admissibility: upper_bound >= exact_score for ALL 4,096 blocks! */
+    uint32_t violations = 0u;
+    for (uint32_t bi = 0u; bi < N_BOXES; ++bi) {
+        float ub = 0.0f, mid = 0.0f, deb = 0.0f;
+        CHECK(q4_hkv_sbox_eval_4h(&idx_f32.boxes[bi], q_ix, 1.0f, &ub, &mid, &deb) == Q4_HKV_OK,
+              "E3 eval SBOX");
+        for (uint32_t j = 0u; j < W; ++j) {
+            float ex = exact_4h_score_f32(q_ix, bk_f32 + (size_t)(bi * W + j) * 128u);
+            if (ex > ub + 1e-5f) violations++;
+        }
+    }
+    CHECK(violations == 0u, "E3 0 upper-bound admissibility violations across all 4,096 blocks");
+
+    /* Verify BOTH Rule-1 SBOX channels:
+     *   - Qwen4 ReLU QSA: Dual(UB+Mid) ranks tight needle SBOX strictly above wide distractor
+     *   - Linear GQA/MLA: WDB ranks tight needle SBOX strictly above wide distractor & preserves exact UB */
+    float ub_wide = 0.0f, mid_wide = 0.0f, deb_wide = 0.0f;
+    float ub_needle = 0.0f, mid_needle = 0.0f, deb_needle = 0.0f;
+    (void)q4_hkv_sbox_eval_4h(&idx_f32.boxes[55], q_ix, 1.0f, &ub_wide, &mid_wide, &deb_wide);
+    (void)q4_hkv_sbox_eval_4h(&idx_f32.boxes[63], q_ix, 1.0f, &ub_needle, &mid_needle, &deb_needle);
+    CHECK(deb_needle > deb_wide && mid_needle > mid_wide,
+          "E3 Dual(UB+Mid) & WDB rank needle SBOX strictly above wide distractor");
+
+    float lin_ub_w = 0.0f, lin_wdb_w = 0.0f, lin_ub_n = 0.0f, lin_wdb_n = 0.0f;
+    CHECK(q4_hkv_sbox_eval_linear_1h(&idx_f32.boxes[55], q_ix, 1.0f, &lin_ub_w, &lin_wdb_w) == Q4_HKV_OK &&
+          q4_hkv_sbox_eval_linear_1h(&idx_f32.boxes[63], q_ix, 1.0f, &lin_ub_n, &lin_wdb_n) == Q4_HKV_OK &&
+          lin_wdb_n > lin_wdb_w,
+          "E3 linear GQA/MLA width-debiased SBOX ranks needle SBOX strictly above wide distractor");
+
+    /* Run exact Stage-1a Top-32 selection in ALL 3 modes (DUAL_UB_MID, DUAL_UB_WDB, UB_ONLY) */
+    sbox_bank_ctx_t bctx = { bk_f32 };
+    uint32_t ids_mid[32], ids_deb[32], ids_aabb[32], ids_ref[32];
+    float sc_mid[32], sc_deb[32], sc_aabb[32], sc_ref[32];
+    uint32_t n_mid = 0u, n_deb = 0u, n_aabb = 0u, n_ref = 0u;
+    q4_hkv_sbox_prune_stats_t ps_mid, ps_deb, ps_aabb;
+
+    CHECK(q4_hkv_sbox_stage1a_topk(&idx_f32, q_ix, 32u, 1.0f, Q4_HKV_SBOX_RANK_DUAL_UB_MID, 0u,
+                                   sbox_bank_score_cb, &bctx,
+                                   ids_mid, sc_mid, &n_mid, &ps_mid) == Q4_HKV_OK,
+          "E3 Stage-1a Qwen4 ReLU Dual(UB+Mid) branch-and-bound OK");
+    CHECK(q4_hkv_sbox_stage1a_topk(&idx_f32, q_ix, 32u, 1.0f, Q4_HKV_SBOX_RANK_DUAL_UB_WDB, 0u,
+                                   sbox_bank_score_cb, &bctx,
+                                   ids_deb, sc_deb, &n_deb, &ps_deb) == Q4_HKV_OK,
+          "E3 Stage-1a Dual(UB+WDB) branch-and-bound OK");
+    CHECK(q4_hkv_sbox_stage1a_topk(&idx_f32, q_ix, 32u, 1.0f, Q4_HKV_SBOX_RANK_UB_ONLY, 0u,
+                                   sbox_bank_score_cb, &bctx,
+                                   ids_aabb, sc_aabb, &n_aabb, &ps_aabb) == Q4_HKV_OK,
+          "E3 Stage-1a UB_ONLY branch-and-bound OK");
+
+    /* Brute-force exact top-32 reference */
+    float *all_sc = (float *)malloc((size_t)N_BLKS * sizeof(float));
+    uint8_t *used = (uint8_t *)calloc(N_BLKS, 1u);
+    for (uint32_t b = 0u; b < N_BLKS; ++b) {
+        all_sc[b] = exact_4h_score_f32(q_ix, bk_f32 + (size_t)b * 128u);
+    }
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        uint32_t best = 0u;
+        float best_s = -1.0f;
+        for (uint32_t b = 0u; b < N_BLKS; ++b) {
+            if (!used[b] && all_sc[b] > best_s) {
+                best_s = all_sc[b];
+                best = b;
+            }
+        }
+        used[best] = 1u;
+        ids_ref[n_ref] = best;
+        sc_ref[n_ref]  = best_s;
+        n_ref++;
+    }
+    free(all_sc);
+    free(used);
+
+    bool scores_match = true;
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        if (fabsf(sc_mid[k] - sc_ref[k]) > 1e-5f ||
+            fabsf(sc_deb[k] - sc_ref[k]) > 1e-5f ||
+            fabsf(sc_aabb[k] - sc_ref[k]) > 1e-5f) {
+            scores_match = false;
+        }
+    }
+    CHECK(n_mid == 32u && n_deb == 32u && n_aabb == 32u && scores_match &&
+          memcmp(ids_mid, ids_ref, 32u * sizeof(uint32_t)) == 0 &&
+          memcmp(ids_deb, ids_ref, 32u * sizeof(uint32_t)) == 0 &&
+          memcmp(ids_aabb, ids_ref, 32u * sizeof(uint32_t)) == 0,
+          "E3 Stage-1a achieves 32/32 (100%) exact needle recall & scores across all 3 modes");
+    CHECK(ps_mid.sboxes_pruned >= 45u && ps_deb.sboxes_pruned >= 45u &&
+          ps_mid.extra_disk_bytes == 0ULL && ps_deb.extra_disk_bytes == 0ULL,
+          "E3 Stage-1a Dual(UB+Mid) & Dual(UB+WDB) prune >= 70% cold SBOXes with 0 extra disk bytes");
+
+    q4_hkv_sbox_index_destroy(&idx_f32);
+    q4_hkv_sbox_index_destroy(&idx_f16);
+    free(bk_f32);
+    free(bk_f16);
+    printf("[TEST 3] SBOX Stage-1a OK | pruned=%u/%u (%.1f%%), opened_deb=%u vs aabb=%u, recall=32/32\n",
+           ps_deb.sboxes_pruned, ps_deb.total_sboxes, ps_deb.sbox_prune_ratio * 100.0,
+           ps_deb.sboxes_opened, ps_aabb.sboxes_opened);
+}
+
+/* =========================================================================
+ * Test 4: Enhancement 4 - Active <think> Draft-Page GC (Delta-Softmax + RoPE)
+ * ========================================================================= */
+static void test_04_active_think_draft_gc(void) {
+    /* 4a. Algebraic Survival-Time RoPE phase-shift parity (half-split & interleaved) */
+    uint64_t rng = 0x55AA33CC11EE7799ULL;
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool half_split = (mode == 0);
+        float k_pre[512], k_shifted[512], k_fresh[512];
+        for (uint32_t i = 0u; i < 512u; ++i) k_pre[i] = rng_uniform(&rng);
+        memcpy(k_shifted, k_pre, sizeof(k_pre));
+        memcpy(k_fresh, k_pre, sizeof(k_pre));
+
+        apply_fresh_rope_k(k_shifted, 517u, 64u, Q4_FA_ROPE_THETA_DEFAULT, half_split);
+        CHECK(q4_hkv_rope_phase_shift_k(k_shifted, (int32_t)128 - (int32_t)517,
+                                        64u, Q4_FA_ROPE_THETA_DEFAULT, half_split) == Q4_HKV_OK,
+              "E4 RoPE phase shift OK");
+        apply_fresh_rope_k(k_fresh, 128u, 64u, Q4_FA_ROPE_THETA_DEFAULT, half_split);
+
+        float max_rot_err = 0.0f;
+        float max_nope_err = 0.0f;
+        for (uint32_t kh = 0u; kh < 2u; ++kh) {
+            for (uint32_t d = 0u; d < 64u; ++d) {
+                float e = fabsf(k_shifted[kh * 256u + d] - k_fresh[kh * 256u + d]);
+                if (e > max_rot_err) max_rot_err = e;
+            }
+            for (uint32_t d = 64u; d < 256u; ++d) {
+                float e = fabsf(k_shifted[kh * 256u + d] - k_fresh[kh * 256u + d]);
+                if (e > max_nope_err) max_nope_err = e;
+            }
+        }
+        CHECK(max_rot_err < 1e-5f && max_nope_err == 0.0f,
+              "E4 Survival-Time RoPE matches fresh RoPE(p_surv) to <1e-5 and 0 NoPE drift");
+    }
+
+    /* 4b. Discard-all </think> mode: 0 B UFS wear & 0 RoPE holes */
+    q4_hkv_think_gc_t *gc = q4_hkv_think_gc_create(32u, 64u, Q4_FA_ROPE_THETA_DEFAULT, true);
+    CHECK(gc != NULL, "E4 create think_gc");
+    CHECK(q4_hkv_think_gc_begin_draft(gc, 100u) == Q4_HKV_OK, "E4 begin draft @ pos=100");
+
+    float k_tmp[512], v_tmp[512];
+    for (uint32_t t = 0u; t < 80u; ++t) {
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            k_tmp[i] = rng_uniform(&rng) * 0.2f;
+            v_tmp[i] = rng_uniform(&rng) * 0.2f;
+        }
+        CHECK(q4_hkv_think_gc_append_token(gc, 100u + t, k_tmp, v_tmp) == Q4_HKV_OK,
+              "E4 append discard-all token");
+    }
+    q4_hkv_think_gc_result_t r_disc;
+    CHECK(q4_hkv_think_gc_close_draft(gc, Q4_HKV_THINK_GC_DISCARD_ALL, 1.0f, &r_disc) == Q4_HKV_OK,
+          "E4 close draft discard-all");
+    CHECK(r_disc.draft_pages_total == 10u && r_disc.draft_pages_reclaimed == 10u &&
+          r_disc.draft_pages_promoted == 0u && r_disc.new_committed_len == 100u &&
+          r_disc.ufs_bytes_written_draft == 0ULL && r_disc.ufs_bytes_avoided == 10ULL * 4096ULL,
+          "E4 discard-all reclaims 100% RAM pages, 0 B UFS wear, hole-free pos=100");
+
+    /* 4c. Delta-Softmax selective GC: keep high-salience pages 2 & 6, compact hole-free! */
+    CHECK(q4_hkv_think_gc_begin_draft(gc, 100u) == Q4_HKV_OK, "E4 begin selective draft");
+    float q_att[16u * 256u];
+    float hot_k_pre[512];
+    for (uint32_t i = 0u; i < 512u; ++i) hot_k_pre[i] = rng_uniform(&rng) * 0.5f;
+    for (uint32_t g = 0u; g < 16u; ++g) {
+        uint32_t kh = g / 8u;
+        for (uint32_t d = 0u; d < 256u; ++d) {
+            q_att[g * 256u + d] = hot_k_pre[kh * 256u + d] * 6.0f;
+        }
+    }
+
+    float saved_p2_t0_pre[512];
+    float saved_p6_t3_pre[512];
+    for (uint32_t p = 0u; p < 8u; ++p) {
+        for (uint32_t t = 0u; t < 8u; ++t) {
+            uint32_t orig_pos = 100u + p * 8u + t;
+            float kt[512], vt[512];
+            if (p == 2u || p == 6u) {
+                memcpy(kt, hot_k_pre, sizeof(kt));
+                for (uint32_t i = 0u; i < 512u; ++i) vt[i] = (float)(p * 10u + t);
+                if (p == 2u && t == 0u) memcpy(saved_p2_t0_pre, kt, sizeof(kt));
+                if (p == 6u && t == 3u) memcpy(saved_p6_t3_pre, kt, sizeof(kt));
+                /* Align rotary part with query at orig_pos by storing RoPE(orig_pos) */
+                apply_fresh_rope_k(kt, orig_pos, 64u, Q4_FA_ROPE_THETA_DEFAULT, true);
+            } else {
+                for (uint32_t i = 0u; i < 512u; ++i) {
+                    kt[i] = -hot_k_pre[i] * 0.8f;
+                    vt[i] = -1.0f;
+                }
+            }
+            CHECK(q4_hkv_think_gc_append_token(gc, orig_pos, kt, vt) == Q4_HKV_OK,
+                  "E4 append selective draft token");
+        }
+    }
+
+    float ctx_m[16], ctx_l[16], deltas[8];
+    for (uint32_t g = 0u; g < 16u; ++g) { ctx_m[g] = 0.0f; ctx_l[g] = 1.0f; }
+    uint32_t n_eval = 0u;
+    CHECK(q4_hkv_think_gc_eval_delta_softmax(gc, q_att, 0.0625f, ctx_m, ctx_l,
+                                             deltas, 8u, &n_eval) == Q4_HKV_OK && n_eval == 8u,
+          "E4 Delta-Softmax evaluation OK");
+    CHECK(deltas[2] > 0.15f && deltas[6] > 0.15f && deltas[0] < 0.01f && deltas[5] < 0.01f,
+          "E4 Delta-Softmax isolates high-salience draft pages 2 & 6 cleanly");
+
+    q4_hkv_think_gc_result_t r_sel;
+    CHECK(q4_hkv_think_gc_close_draft(gc, Q4_HKV_THINK_GC_DELTA_SOFTMAX, 0.05f, &r_sel) == Q4_HKV_OK,
+          "E4 close selective draft");
+    CHECK(r_sel.draft_pages_promoted == 2u && r_sel.draft_pages_reclaimed == 6u &&
+          r_sel.draft_tokens_promoted == 16u && r_sel.new_committed_len == 116u &&
+          r_sel.ufs_bytes_written_draft == 0ULL && r_sel.ufs_bytes_avoided == 6ULL * 4096ULL,
+          "E4 selective GC keeps 2 pages (16 toks), reclaims 6 pages in RAM (0 B UFS wear)");
+
+    /* Verify hole-free survival positions [100..115] AND exact Survival-Time RoPE */
+    uint32_t spos = 0u;
+    float got_k[512], got_v[512];
+    CHECK(q4_hkv_think_gc_get_promoted_token(gc, 0u, &spos, got_k, got_v) == Q4_HKV_OK && spos == 100u,
+          "E4 promoted tok 0 compacted to hole-free survival pos 100");
+    float exp_p2_t0[512];
+    memcpy(exp_p2_t0, saved_p2_t0_pre, sizeof(exp_p2_t0));
+    apply_fresh_rope_k(exp_p2_t0, 100u, 64u, Q4_FA_ROPE_THETA_DEFAULT, true);
+    float err0 = 0.0f;
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        float e = fabsf(got_k[i] - exp_p2_t0[i]);
+        if (e > err0) err0 = e;
+    }
+    CHECK(err0 < 1e-5f, "E4 promoted page 2 tok 0 RoPE compacted cleanly from pos 116 -> 100");
+
+    CHECK(q4_hkv_think_gc_get_promoted_token(gc, 11u, &spos, got_k, got_v) == Q4_HKV_OK && spos == 111u,
+          "E4 promoted page 6 tok 3 compacted to hole-free survival pos 111");
+    float exp_p6_t3[512];
+    memcpy(exp_p6_t3, saved_p6_t3_pre, sizeof(exp_p6_t3));
+    apply_fresh_rope_k(exp_p6_t3, 111u, 64u, Q4_FA_ROPE_THETA_DEFAULT, true);
+    float err11 = 0.0f;
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        float e = fabsf(got_k[i] - exp_p6_t3[i]);
+        if (e > err11) err11 = e;
+    }
+    CHECK(err11 < 1e-5f, "E4 promoted page 6 tok 3 RoPE compacted cleanly from pos 151 -> 111");
+
+    q4_hkv_think_gc_destroy(gc);
+    printf("[TEST 4] Active <think> Draft GC OK | d2=%.3f d6=%.3f, reclaimed=6p (0 B UFS), rope_err=%.2e\n",
+           deltas[2], deltas[6], (double)(err0 > err11 ? err0 : err11));
+}
+
+/* =========================================================================
+ * Test 5: Enhancement 5 - Adaptive 3-Tier Host-RAM / UFS Auto-Tiering
+ * ========================================================================= */
+static void test_05_adaptive_3tier_policy(void) {
+    q4_hkv_tier_controller_t ctrl16, ctrl12, ctrl8, ctrl_hyper;
+    q4_hkv_tier_controller_init(&ctrl16);
+    q4_hkv_tier_controller_init(&ctrl12);
+    q4_hkv_tier_controller_init(&ctrl8);
+    q4_hkv_tier_controller_init(&ctrl_hyper);
+
+    q4_hkv_tier_input_t in;
+    memset(&in, 0, sizeof(in));
+    in.requested_mode      = Q4_HKV_TIER_AUTO;
+    in.n_qsa_layers        = 10u;
+    in.context_len_toks    = 131072u;
+    in.sbox_width_blks     = 64u;
+    in.moe_budget_bytes    = 4096ULL * 1024ULL * 1024ULL;
+    in.engram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    in.pressure_level      = Q4_MEM_PRESSURE_NONE;
+
+    /* 16 GB flagship -> Host-RAM tier */
+    in.total_device_ram_mb = 16384.0;
+    in.mem_avail_mb        = 6200.0;
+    q4_hkv_tier_decision_t d16;
+    CHECK(q4_hkv_tier_evaluate(&ctrl16, &in, 1000000000ULL, &d16) == Q4_HKV_OK &&
+          d16.selected_tier == Q4_HKV_TIER_HOST_RAM &&
+          d16.sbox_in_host_ram && d16.cold_idx_in_host_ram && d16.within_unified_cap,
+          "E5 16 GB phone auto-selects HOST_RAM tier (0 B UFS index reads)");
+
+    /* 12 GB phone -> HYBRID tier */
+    in.total_device_ram_mb = 12288.0;
+    in.mem_avail_mb        = 2600.0;
+    in.moe_budget_bytes    = 2800ULL * 1024ULL * 1024ULL;
+    q4_hkv_tier_decision_t d12;
+    CHECK(q4_hkv_tier_evaluate(&ctrl12, &in, 1000000000ULL, &d12) == Q4_HKV_OK &&
+          d12.selected_tier == Q4_HKV_TIER_HYBRID &&
+          d12.sbox_in_host_ram && !d12.cold_idx_in_host_ram && d12.kv_o_direct_spill,
+          "E5 12 GB phone auto-selects HYBRID tier");
+
+    /* 8 GB phone @ 1M context -> UFS_DIRECT tier (0 MiB extra SBOX/cold index RAM!) */
+    in.total_device_ram_mb = 8192.0;
+    in.mem_avail_mb        = 1500.0;
+    in.context_len_toks    = 1048576u;
+    in.moe_budget_bytes    = 2000ULL * 1024ULL * 1024ULL;
+    in.engram_budget_bytes = 128ULL * 1024ULL * 1024ULL;
+    q4_hkv_tier_decision_t d8;
+    CHECK(q4_hkv_tier_evaluate(&ctrl8, &in, 1000000000ULL, &d8) == Q4_HKV_OK &&
+          d8.selected_tier == Q4_HKV_TIER_UFS_DIRECT &&
+          !d8.sbox_in_host_ram && !d8.cold_idx_in_host_ram &&
+          d8.sbox_ram_bytes == 0ULL && d8.kv_o_direct_spill &&
+          d8.kv_total_ram_bytes <= Q4_FA_128K_DRAM_BUDGET_CAP_B && d8.within_unified_cap,
+          "E5 8 GB phone @ 1M ctx stays strictly on O_DIRECT UFS <= 28 MiB KV RAM");
+
+    /* Apply decision directly to q4_fa_config_t and validate */
+    q4_fa_config_t fac;
+    q4_fa_config_default(&fac);
+    CHECK(q4_hkv_tier_apply_to_fa_config(&d8, &fac) == Q4_HKV_OK &&
+          q4_fa_validate_config(&fac) == Q4_FA_OK &&
+          fac.enable_idx_spill && fac.use_o_direct && fac.idx_mode == Q4_FA_IDX_MODE_XNOR1B,
+          "E5 tier decision applies cleanly onto q4_fa_config_t");
+
+    /* Pressure demotion + cooldown hysteresis + HyperOS sticky floor */
+    in.total_device_ram_mb = 16384.0;
+    in.mem_avail_mb        = 6000.0;
+    in.context_len_toks    = 131072u;
+    in.moe_budget_bytes    = 4096ULL * 1024ULL * 1024ULL;
+    in.no_regrow_churn     = true;
+    q4_hkv_tier_decision_t dh;
+    CHECK(q4_hkv_tier_evaluate(&ctrl_hyper, &in, 1000000000ULL, &dh) == Q4_HKV_OK &&
+          dh.selected_tier == Q4_HKV_TIER_HOST_RAM,
+          "E5 HyperOS starts at HOST_RAM when healthy");
+
+    in.pressure_level = Q4_MEM_PRESSURE_LOW;
+    in.mem_avail_mb   = 1100.0;
+    CHECK(q4_hkv_tier_evaluate(&ctrl_hyper, &in, 2000000000ULL, &dh) == Q4_HKV_OK &&
+          dh.selected_tier == Q4_HKV_TIER_UFS_DIRECT && dh.sticky_demoted,
+          "E5 pressure demotes immediately & latches HyperOS sticky floor");
+
+    in.pressure_level = Q4_MEM_PRESSURE_NONE;
+    in.mem_avail_mb   = 6500.0;
+    CHECK(q4_hkv_tier_evaluate(&ctrl_hyper, &in, 90000000000ULL, &dh) == Q4_HKV_OK &&
+          dh.selected_tier == Q4_HKV_TIER_UFS_DIRECT && ctrl_hyper.regrow_blocked >= 1ULL,
+          "E5 HyperOS sticky floor prevents regrow churn even after cooldown");
+
+    /* Non-HyperOS device regrows cleanly AFTER cooldown + MemAvailable rebound */
+    in.no_regrow_churn = false;
+    in.pressure_level  = Q4_MEM_PRESSURE_LOW;
+    in.mem_avail_mb    = 1000.0;
+    CHECK(q4_hkv_tier_evaluate(&ctrl16, &in, 5000000000ULL, &d16) == Q4_HKV_OK &&
+          d16.selected_tier == Q4_HKV_TIER_UFS_DIRECT,
+          "E5 non-HyperOS demotes on pressure");
+    in.pressure_level = Q4_MEM_PRESSURE_NONE;
+    in.mem_avail_mb   = 6200.0;
+    CHECK(q4_hkv_tier_evaluate(&ctrl16, &in, 10000000000ULL, &d16) == Q4_HKV_OK &&
+          d16.selected_tier == Q4_HKV_TIER_UFS_DIRECT,
+          "E5 cooldown blocks immediate thrashing regrow");
+    CHECK(q4_hkv_tier_evaluate(&ctrl16, &in, 45000000000ULL, &d16) == Q4_HKV_OK &&
+          d16.selected_tier == Q4_HKV_TIER_HOST_RAM && ctrl16.promotions == 1ULL,
+          "E5 regrows cleanly after cooldown + rebound");
+
+    printf("[TEST 5] 3-Tier Auto-Tiering OK | 16GB=HOST_RAM, 12GB=HYBRID, 8GB_1M=UFS (%.2f MiB KV)\n",
+           (double)d8.kv_total_ram_bytes / (1024.0 * 1024.0));
+}
+
+/* =========================================================================
+ * Test 6: Enhancement 6 - NIST SP 800-38D AES-256-GCM AEAD + 0 ms Shred
+ * ========================================================================= */
+typedef struct aead_thr_arg_s {
+    q4_kv_aead_session_t *sess;
+    uint32_t              tid;
+    bool                  ok;
+} aead_thr_arg_t;
+
+static void *aead_stress_worker(void *arg) {
+    aead_thr_arg_t *ta = (aead_thr_arg_t *)arg;
+    ta->ok = true;
+    uint8_t pt[192], ct[192], dec[192], nonce[12], tag[16], aad[16];
+    for (uint32_t it = 0u; it < 64u; ++it) {
+        for (size_t i = 0u; i < sizeof(pt); ++i) pt[i] = (uint8_t)((ta->tid * 31u + it * 7u + i) & 0xFFu);
+        for (size_t i = 0u; i < sizeof(aad); ++i) aad[i] = (uint8_t)((ta->tid + it + i) & 0xFFu);
+        if (q4_kv_aead_seal_buf(ta->sess, aad, sizeof(aad), pt, sizeof(pt),
+                                nonce, ct, tag) != Q4_AEAD_OK) {
+            ta->ok = false;
+            return NULL;
+        }
+        if (q4_kv_aead_open_buf(ta->sess, nonce, aad, sizeof(aad), ct, sizeof(ct),
+                                tag, dec) != Q4_AEAD_OK ||
+            memcmp(dec, pt, sizeof(pt)) != 0) {
+            ta->ok = false;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void test_06_aes256_gcm_aead_and_shred(void) {
+    /* 6a. Official NIST SP 800-38D / CAVP AES-256-GCM Test Vectors (TC 13, 14, 15, 16) */
+    {
+        /* TC 13: zero key, zero 96-bit IV, empty PT, empty AAD */
+        uint8_t k[32], iv[12], tag_sw[16], tag_hw[16], exp_tag[16];
+        memset(k, 0, sizeof(k));
+        memset(iv, 0, sizeof(iv));
+        hex_to_bytes("530f8afbc74536b9a963b4f1c4cb738b", exp_tag, 16u);
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, NULL, 0u, NULL, 0u, NULL, tag_sw, true) == Q4_AEAD_OK &&
+              memcmp(tag_sw, exp_tag, 16u) == 0,
+              "E6 NIST TC13 (empty PT/AAD) C11 tag exact");
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, NULL, 0u, NULL, 0u, NULL, tag_hw, false) == Q4_AEAD_OK &&
+              memcmp(tag_hw, exp_tag, 16u) == 0,
+              "E6 NIST TC13 auto/ARMv8 backend tag exact");
+    }
+    {
+        /* TC 14: zero key, zero IV, 16 zero-byte PT, empty AAD */
+        uint8_t k[32], iv[12], pt[16], ct[16], dec[16], tag[16], exp_ct[16], exp_tag[16];
+        memset(k, 0, sizeof(k));
+        memset(iv, 0, sizeof(iv));
+        memset(pt, 0, sizeof(pt));
+        hex_to_bytes("cea7403d4d606b6e074ec5d3baf39d18", exp_ct, 16u);
+        hex_to_bytes("d0d1c8a799996bf0265b98b5d48ab919", exp_tag, 16u);
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, NULL, 0u, pt, 16u, ct, tag, false) == Q4_AEAD_OK &&
+              memcmp(ct, exp_ct, 16u) == 0 && memcmp(tag, exp_tag, 16u) == 0,
+              "E6 NIST TC14 (16B zero PT) CT & tag exact");
+        CHECK(q4_aes256_gcm_open_raw(k, iv, NULL, 0u, ct, 16u, tag, dec, true) == Q4_AEAD_OK &&
+              memcmp(dec, pt, 16u) == 0,
+              "E6 NIST TC14 open exact");
+    }
+    {
+        /* TC 15: 64-byte PT, empty AAD */
+        uint8_t k[32], iv[12], pt[64], ct[64], ct_sw[64], dec[64], tag[16], tag_sw[16];
+        uint8_t exp_ct[64], exp_tag[16];
+        hex_to_bytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", k, 32u);
+        hex_to_bytes("cafebabefacedbaddecaf888", iv, 12u);
+        hex_to_bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                     "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255", pt, 64u);
+        hex_to_bytes("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+                     "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad", exp_ct, 64u);
+        hex_to_bytes("b094dac5d93471bdec1a502270e3cc6c", exp_tag, 16u);
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, NULL, 0u, pt, 64u, ct_sw, tag_sw, true) == Q4_AEAD_OK &&
+              memcmp(ct_sw, exp_ct, 64u) == 0 && memcmp(tag_sw, exp_tag, 16u) == 0,
+              "E6 NIST TC15 (64B PT) C11 exact");
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, NULL, 0u, pt, 64u, ct, tag, false) == Q4_AEAD_OK &&
+              memcmp(ct, exp_ct, 64u) == 0 && memcmp(tag, exp_tag, 16u) == 0,
+              "E6 NIST TC15 auto/ARMv8 exact");
+        /* In-place decrypt test */
+        memcpy(dec, ct, 64u);
+        CHECK(q4_aes256_gcm_open_raw(k, iv, NULL, 0u, dec, 64u, tag, dec, false) == Q4_AEAD_OK &&
+              memcmp(dec, pt, 64u) == 0,
+              "E6 NIST TC15 in-place open exact");
+    }
+    {
+        /* TC 16: 60-byte PT + 20-byte AAD */
+        uint8_t k[32], iv[12], pt[60], aad[20], ct[60], dec[60], tag[16], exp_ct[60], exp_tag[16];
+        hex_to_bytes("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308", k, 32u);
+        hex_to_bytes("cafebabefacedbaddecaf888", iv, 12u);
+        hex_to_bytes("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                     "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", pt, 60u);
+        hex_to_bytes("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad, 20u);
+        hex_to_bytes("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+                     "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662", exp_ct, 60u);
+        hex_to_bytes("76fc6ece0f4e1768cddf8853bb2d551b", exp_tag, 16u);
+        CHECK(q4_aes256_gcm_seal_raw(k, iv, aad, 20u, pt, 60u, ct, tag, false) == Q4_AEAD_OK &&
+              memcmp(ct, exp_ct, 60u) == 0 && memcmp(tag, exp_tag, 16u) == 0,
+              "E6 NIST TC16 (60B PT + 20B AAD) CT & tag exact");
+
+        /* 1-bit tamper on CT, AAD, IV, Tag MUST fail closed AND zero out_pt! */
+        memset(dec, 0xAA, sizeof(dec));
+        ct[17] ^= 0x01u;
+        CHECK(q4_aes256_gcm_open_raw(k, iv, aad, 20u, ct, 60u, tag, dec, false) == Q4_AEAD_ERR_AUTH_FAILED,
+              "E6 1-bit CT flip rejected");
+        uint8_t zero60[60]; memset(zero60, 0, sizeof(zero60));
+        CHECK(memcmp(dec, zero60, 60u) == 0, "E6 failed open zeroes plaintext buffer");
+        ct[17] ^= 0x01u;
+
+        aad[3] ^= 0x80u;
+        CHECK(q4_aes256_gcm_open_raw(k, iv, aad, 20u, ct, 60u, tag, dec, false) == Q4_AEAD_ERR_AUTH_FAILED,
+              "E6 1-bit AAD flip rejected");
+        aad[3] ^= 0x80u;
+
+        tag[15] ^= 0x04u;
+        CHECK(q4_aes256_gcm_open_raw(k, iv, aad, 20u, ct, 60u, tag, dec, false) == Q4_AEAD_ERR_AUTH_FAILED,
+              "E6 1-bit tag flip rejected");
+    }
+
+    /* 6b. Ephemeral session, atomic .q4state/.q4ks/.q4pc files & 0 ms Crypto-Shredding */
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "aead") == 0, "E6 create tmp dir");
+    char p_state[512], p_ks[512], p_pc[512];
+    snprintf(p_state, sizeof(p_state), "%s/sess.q4state.aead", dir);
+    snprintf(p_ks,    sizeof(p_ks),    "%s/snap.q4ks.aead",    dir);
+    snprintf(p_pc,    sizeof(p_pc),    "%s/pref.q4pc.aead",    dir);
+
+    q4_kv_aead_session_t *sess = q4_kv_aead_session_create();
+    CHECK(sess != NULL && !q4_kv_aead_session_is_shredded(sess), "E6 create ephemeral OS-CSPRNG session");
+
+    const char *msg_s = "Secret Incognito .q4state GDN+KV snapshot payload";
+    const char *aad_s = "model=qwen4-2.02bpw|incognito=1";
+    uint64_t fbytes = 0ULL;
+    CHECK(q4_kv_aead_seal_file_atomic(sess, p_state, Q4_AEAD_KIND_Q4STATE, 7ULL,
+                                      (const uint8_t *)aad_s, strlen(aad_s),
+                                      (const uint8_t *)msg_s, strlen(msg_s),
+                                      &fbytes) == Q4_AEAD_OK,
+          "E6 atomic seal .q4state file");
+    CHECK(q4_kv_aead_seal_file_atomic(sess, p_ks, Q4_AEAD_KIND_Q4KS, 8ULL,
+                                      (const uint8_t *)aad_s, strlen(aad_s),
+                                      (const uint8_t *)msg_s, strlen(msg_s), NULL) == Q4_AEAD_OK,
+          "E6 atomic seal .q4ks file");
+    CHECK(q4_kv_aead_seal_file_atomic(sess, p_pc, Q4_AEAD_KIND_Q4PC, 9ULL,
+                                      (const uint8_t *)aad_s, strlen(aad_s),
+                                      (const uint8_t *)msg_s, strlen(msg_s), NULL) == Q4_AEAD_OK,
+          "E6 atomic seal .q4pc file");
+
+    struct stat fst;
+    CHECK(stat(p_state, &fst) == 0 && (fst.st_mode & 0777) == 0600, "E6 sealed file has 0600 perms");
+
+    uint8_t *got_pt = NULL;
+    size_t   got_len = 0u;
+    CHECK(q4_kv_aead_open_file_verified(sess, p_state, Q4_AEAD_KIND_Q4STATE, 7ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_OK &&
+          got_len == strlen(msg_s) && memcmp(got_pt, msg_s, got_len) == 0,
+          "E6 verified open .q4state exact");
+    free(got_pt);
+
+    /* Cross-artifact kind & wrong generation_id rejected fail-closed */
+    CHECK(q4_kv_aead_open_file_verified(sess, p_state, Q4_AEAD_KIND_Q4KS, 7ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_ERR_FORMAT && got_pt == NULL,
+          "E6 reject artifact_kind swap (.q4state opened as .q4ks)");
+    CHECK(q4_kv_aead_open_file_verified(sess, p_state, Q4_AEAD_KIND_Q4STATE, 999ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_ERR_FORMAT && got_pt == NULL,
+          "E6 reject generation_id mismatch");
+
+    /* Multi-threaded stress before shred */
+    pthread_t thrs[4];
+    aead_thr_arg_t targs[4];
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        targs[t].sess = sess;
+        targs[t].tid  = t;
+        targs[t].ok   = false;
+        CHECK(pthread_create(&thrs[t], NULL, aead_stress_worker, &targs[t]) == 0, "E6 spawn thread");
+    }
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        pthread_join(thrs[t], NULL);
+        CHECK(targs[t].ok, "E6 thread concurrent seal/open OK");
+    }
+
+    /* 0 ms Crypto-Shredding! */
+    CHECK(q4_kv_aead_session_shred(sess) == Q4_AEAD_OK && q4_kv_aead_session_is_shredded(sess),
+          "E6 0 ms crypto-shredding succeeds");
+    q4_kv_aead_stats_t ast;
+    q4_kv_aead_session_get_stats(sess, &ast);
+    CHECK(ast.shredded && ast.shred_elapsed_ns < 50000000ULL,
+          "E6 crypto-shredding completes instantaneously (< 50 ms; typically < 0.05 ms)");
+
+    /* All existing on-disk files are now cryptographically unrecoverable! */
+    CHECK(q4_kv_aead_open_file_verified(sess, p_state, Q4_AEAD_KIND_Q4STATE, 7ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_ERR_SHREDDED,
+          "E6 shredded session refuses to decrypt .q4state");
+    CHECK(q4_kv_aead_open_file_verified(sess, p_ks, Q4_AEAD_KIND_Q4KS, 8ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_ERR_SHREDDED,
+          "E6 shredded session refuses to decrypt .q4ks");
+    CHECK(q4_kv_aead_seal_file_atomic(sess, p_pc, Q4_AEAD_KIND_Q4PC, 10ULL,
+                                      NULL, 0u, (const uint8_t *)"x", 1u, NULL) == Q4_AEAD_ERR_SHREDDED,
+          "E6 shredded session refuses new seals");
+
+    /* A brand-new session with a new random ephemeral key CANNOT decrypt shredded files */
+    q4_kv_aead_session_t *sess2 = q4_kv_aead_session_create();
+    CHECK(sess2 != NULL &&
+          q4_kv_aead_open_file_verified(sess2, p_state, Q4_AEAD_KIND_Q4STATE, 7ULL,
+                                        (const uint8_t *)aad_s, strlen(aad_s),
+                                        &got_pt, &got_len) == Q4_AEAD_ERR_AUTH_FAILED,
+          "E6 new ephemeral session cannot decrypt previous session's .q4state");
+
+    q4_kv_aead_session_destroy(sess);
+    q4_kv_aead_session_destroy(sess2);
+    rm_tree(dir);
+    printf("[TEST 6] AES-256-GCM AEAD + Crypto-Shred OK | backend=%u, shred_ns=%llu, seals=%llu\n",
+           (unsigned)ast.active_backend, (unsigned long long)ast.shred_elapsed_ns,
+           (unsigned long long)ast.seals);
+}
+
+/* =========================================================================
+ * Test 7: Enhancement 7 - Generation-Isolated Append-Only .q4state Delta Log
+ * ========================================================================= */
+static void test_07_generation_isolated_delta_log(void) {
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "dlog") == 0, "E7 create tmp dir");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/conv.q4state.dlog", dir);
+
+    uint8_t base_sha[32], wrong_sha[32];
+    q4_sha256("base-61.5MiB-gdn-state-v42", 26u, base_sha);
+    q4_sha256("different-base-state", 20u, wrong_sha);
+
+    q4_cache_identity_t id_ok, id_wrong;
+    memset(&id_ok, 0, sizeof(id_ok));
+    q4_sha256("Qwen4-35B-A3B", 13u, id_ok.model_sha256);
+    q4_sha256("qwen4-tok", 9u, id_ok.tokenizer_sha256);
+    q4_cache_identity_hash_quant_profile("v4.2-2.02bpw", 12u, id_ok.quant_profile_hash);
+    id_ok.rope_theta = 10000000.0;
+    id_ok.n_layers   = 40u;
+    id_ok.n_kv_heads = 2u;
+    id_ok.head_dim   = 256u;
+    id_wrong = id_ok;
+    q4_cache_identity_hash_quant_profile("v4.0-2.58bpw", 12u, id_wrong.quant_profile_hash);
+
+    q4_kv_aead_session_t *aead = q4_kv_aead_session_create();
+    q4_hkv_dlog_t *log = NULL;
+    CHECK(q4_hkv_dlog_open(path, base_sha, Q4_DLOG_BASE_GDN_STATE_BYTES,
+                           &id_ok, aead, true, &log) == Q4_HKV_OK && log != NULL,
+          "E7 create AEAD-protected generation-isolated .q4state.dlog");
+
+    /* Branch 1: base(0) -> g1 -> g2 -> g3 */
+    const int32_t t1[4] = { 101, 102, 103, 104 };
+    const uint32_t k1[2] = { 10u, 11u };
+    const uint8_t p1[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    const int32_t t2[3] = { 201, 202, 203 };
+    const uint32_t k2[1] = { 12u };
+    const uint8_t p2[8] = { 21, 22, 23, 24, 25, 26, 27, 28 };
+
+    const int32_t t3[2] = { 301, 302 };
+    const uint32_t k3[1] = { 13u };
+    const uint8_t p3[8] = { 31, 32, 33, 34, 35, 36, 37, 38 };
+
+    uint64_t g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0;
+    CHECK(q4_hkv_dlog_append_turn(log, 1u, 0ULL, 100u, t1, 4u, k1, 2u, p1, 8u,
+                                  (const uint8_t *)"turn1", 5u, &g1) == Q4_HKV_OK && g1 == 1ULL,
+          "E7 append branch 1 gen 1");
+    CHECK(q4_hkv_dlog_append_turn(log, 1u, g1, 104u, t2, 3u, k2, 1u, p2, 8u,
+                                  (const uint8_t *)"turn2", 5u, &g2) == Q4_HKV_OK && g2 == 2ULL,
+          "E7 append branch 1 gen 2");
+    CHECK(q4_hkv_dlog_append_turn(log, 1u, g2, 107u, t3, 2u, k3, 1u, p3, 8u,
+                                  (const uint8_t *)"turn3", 5u, &g3) == Q4_HKV_OK && g3 == 3ULL,
+          "E7 append branch 1 gen 3");
+
+    /* User edits turn 2! Fork Branch 2 from g1 -> g4 -> g5 (isolating away abandoned g2, g3!) */
+    uint32_t b2 = 0u;
+    CHECK(q4_hkv_dlog_fork_branch(log, g1, &b2) == Q4_HKV_OK && b2 == 2u,
+          "E7 fork branch 2 from gen 1");
+    const int32_t t4[3] = { 401, 402, 403 };
+    const uint32_t k4[2] = { 20u, 21u };
+    const uint8_t p4[8] = { 41, 42, 43, 44, 45, 46, 47, 48 };
+    const int32_t t5[2] = { 501, 502 };
+    const uint32_t k5[1] = { 22u };
+    const uint8_t p5[8] = { 51, 52, 53, 54, 55, 56, 57, 58 };
+
+    CHECK(q4_hkv_dlog_append_turn(log, b2, g1, 104u, t4, 3u, k4, 2u, p4, 8u,
+                                  (const uint8_t *)"edit2", 5u, &g4) == Q4_HKV_OK && g4 == 4ULL,
+          "E7 append branch 2 gen 4 (parent=g1)");
+    CHECK(q4_hkv_dlog_append_turn(log, b2, g4, 107u, t5, 2u, k5, 1u, p5, 8u,
+                                  (const uint8_t *)"edit3", 5u, &g5) == Q4_HKV_OK && g5 == 5ULL,
+          "E7 append branch 2 gen 5 (parent=g4)");
+
+    /* Branch 3 directly off base(0) -> g6 */
+    uint32_t b3 = 0u;
+    CHECK(q4_hkv_dlog_fork_branch(log, 0ULL, &b3) == Q4_HKV_OK && b3 == 3u,
+          "E7 fork branch 3 from base gen 0");
+    const int32_t t6[2] = { 601, 602 };
+    const uint32_t k6[1] = { 30u };
+    const uint8_t p6[4] = { 61, 62, 63, 64 };
+    CHECK(q4_hkv_dlog_append_turn(log, b3, 0ULL, 100u, t6, 2u, k6, 1u, p6, 4u,
+                                  NULL, 0u, &g6) == Q4_HKV_OK && g6 == 6ULL,
+          "E7 append branch 3 gen 6 (parent=0)");
+
+    /* Verify strict generation isolation across all 3 branches */
+    uint64_t chain[8];
+    uint32_t depth = 0u;
+    CHECK(q4_hkv_dlog_resolve_chain(log, g5, chain, 8u, &depth) == Q4_HKV_OK &&
+          depth == 3u && chain[0] == 1ULL && chain[1] == 4ULL && chain[2] == 5ULL,
+          "E7 branch 2 lineage is strictly [1, 4, 5] (zero bleed from g2/g3/g6)");
+
+    q4_hkv_dlog_lineage_t lin5;
+    CHECK(q4_hkv_dlog_materialize_lineage(log, g5, &lin5) == Q4_HKV_OK,
+          "E7 materialize branch 2 lineage");
+    const int32_t exp_tok5[9] = { 101, 102, 103, 104, 401, 402, 403, 501, 502 };
+    const uint32_t exp_kv5[5] = { 10u, 11u, 20u, 21u, 22u };
+    CHECK(lin5.depth == 3u && lin5.branch_id == 2u &&
+          lin5.n_tokens == 9u && memcmp(lin5.tokens, exp_tok5, sizeof(exp_tok5)) == 0 &&
+          lin5.n_kv_pages == 5u && memcmp(lin5.kv_page_ids, exp_kv5, sizeof(exp_kv5)) == 0 &&
+          lin5.latest_gdn_patch_bytes == 8u && memcmp(lin5.latest_gdn_patch, p5, 8u) == 0 &&
+          lin5.latest_aux_bytes == 5u && memcmp(lin5.latest_aux, "edit3", 5u) == 0,
+          "E7 branch 2 materialized tokens/KV/GDN-patch match exact isolated history");
+    q4_hkv_dlog_lineage_free(&lin5);
+
+    /* Instant rollback to g3 (branch 1) and verify branch 1 is untouched */
+    CHECK(q4_hkv_dlog_rollback(log, g3) == Q4_HKV_OK, "E7 instant rollback to gen 3");
+    q4_hkv_dlog_lineage_t lin3;
+    CHECK(q4_hkv_dlog_materialize_lineage(log, g3, &lin3) == Q4_HKV_OK,
+          "E7 materialize rolled-back branch 1");
+    const int32_t exp_tok3[9] = { 101, 102, 103, 104, 201, 202, 203, 301, 302 };
+    CHECK(lin3.depth == 3u && lin3.branch_id == 1u &&
+          lin3.n_tokens == 9u && memcmp(lin3.tokens, exp_tok3, sizeof(exp_tok3)) == 0 &&
+          lin3.latest_gdn_patch_bytes == 8u && memcmp(lin3.latest_gdn_patch, p3, 8u) == 0,
+          "E7 branch 1 rollback preserves original turns with 0 base rewrites");
+    q4_hkv_dlog_lineage_free(&lin3);
+
+    q4_hkv_dlog_stats_t dst;
+    q4_hkv_dlog_get_stats(log, &dst);
+    CHECK(dst.committed_records == 6u && dst.active_branches == 3u &&
+          dst.base_state_rewrites == 0ULL && dst.aead_protected &&
+          dst.bytes_saved_vs_rewrites > 350ULL * 1024ULL * 1024ULL,
+          "E7 stats confirm 0 base-state rewrites (>350 MiB saved vs 6x 61.5 MiB rewrites)");
+    q4_hkv_dlog_close(log);
+
+    /* Simulate crash / SIGKILL torn tail (append 43 corrupt trailing bytes) */
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0, "E7 open log to inject simulated crash torn tail");
+    if (fd >= 0) {
+        uint8_t torn[43];
+        memset(torn, 0xCC, sizeof(torn));
+        CHECK(write(fd, torn, sizeof(torn)) == (ssize_t)sizeof(torn), "E7 write 43B torn tail");
+        close(fd);
+    }
+
+    /* Wrong identity / wrong base SHA-256 rejected fail-closed */
+    q4_hkv_dlog_t *bad_log = NULL;
+    CHECK(q4_hkv_dlog_open(path, wrong_sha, 0ULL, &id_ok, aead, false, &bad_log) == Q4_HKV_ERR_CORRUPT,
+          "E7 reject mismatched base_state_sha256");
+    CHECK(q4_hkv_dlog_open(path, base_sha, 0ULL, &id_wrong, aead, false, &bad_log) == Q4_HKV_ERR_CORRUPT,
+          "E7 reject mismatched LivingCache identity");
+    CHECK(q4_hkv_dlog_open(path, base_sha, 0ULL, &id_ok, NULL, false, &bad_log) == Q4_HKV_ERR_CRYPTO,
+          "E7 reject opening AEAD delta log without AEAD session");
+
+    /* Crash-safe reopen truncates exact 43B torn tail & preserves all 6 committed turns */
+    log = NULL;
+    CHECK(q4_hkv_dlog_open(path, base_sha, 0ULL, &id_ok, aead, false, &log) == Q4_HKV_OK && log != NULL,
+          "E7 crash-safe reopen recovers cleanly from torn tail");
+    q4_hkv_dlog_get_stats(log, &dst);
+    CHECK(dst.committed_records == 6u && dst.recovered_torn_tail_bytes == 43ULL,
+          "E7 repaired exact 43B torn tail with 6/6 committed records intact");
+
+    /* Appending turn 7 after crash recovery succeeds */
+    uint64_t g7 = 0ULL;
+    const int32_t t7[2] = { 701, 702 };
+    CHECK(q4_hkv_dlog_append_turn(log, b2, g5, 109u, t7, 2u, NULL, 0u, NULL, 0u,
+                                  NULL, 0u, &g7) == Q4_HKV_OK && g7 == 7ULL,
+          "E7 append turn 7 after crash recovery succeeds");
+
+    /* Crypto-shredding the session immediately locks out AEAD delta materialization! */
+    CHECK(q4_kv_aead_session_shred(aead) == Q4_AEAD_OK, "E7 shred AEAD session");
+    q4_hkv_dlog_lineage_t lin_shred;
+    CHECK(q4_hkv_dlog_materialize_lineage(log, g7, &lin_shred) == Q4_HKV_ERR_CRYPTO,
+          "E7 shredded AEAD session cryptographically blocks delta log replay");
+
+    q4_hkv_dlog_close(log);
+    q4_kv_aead_session_destroy(aead);
+    rm_tree(dir);
+    printf("[TEST 7] Append-Only .q4state Delta Log OK | 3 branches, 0 base rewrites, saved=%.1f MiB, torn_repaired=%llu B\n",
+           (double)dst.bytes_saved_vs_rewrites / (1024.0 * 1024.0),
+           (unsigned long long)dst.recovered_torn_tail_bytes);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("=== Harmony v4.2 Track 4.2-5 HorizonKV v0.5.1 + AEAD Test Suite ===\n");
+    test_01_staggered_refresh_and_ri16();
+    test_02_layerwise_prefill_l4_spill();
+    test_03_width_debiased_sbox_pruning();
+    test_04_active_think_draft_gc();
+    test_05_adaptive_3tier_policy();
+    test_06_aes256_gcm_aead_and_shred();
+    test_07_generation_isolated_delta_log();
+    printf("HKV_V051 RESULT: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

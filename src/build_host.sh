@@ -175,6 +175,8 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/expert_cache.c"
     "${SCRIPT_DIR}/kv_spill.c"
     "${SCRIPT_DIR}/q4_flashadapter_kv.c"
+    "${SCRIPT_DIR}/q4_kv_aead.c"
+    "${SCRIPT_DIR}/q4_hkv_v051.c"
     "${SCRIPT_DIR}/q4_spherical_ivf.c"
     "${SCRIPT_DIR}/q4_allotrope_kv.c"
     "${SCRIPT_DIR}/q4_stridekv.c"
@@ -283,6 +285,14 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v41_flashkv_live_bridge" "${TEST_CORE_OBJS[@]}" "${FKV_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${FKV_TEST_OBJ}" -o "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v41_flashkv_live_bridge.tmp.$$" "${BUILD_DIR}/test_v41_flashkv_live_bridge"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_hkv_v051.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_hkv_v051.c" "${CFLAGS[@]}"
+            HKV051_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_hkv_v051" "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}" -o "${BUILD_DIR}/test_hkv_v051.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_hkv_v051.tmp.$$" "${BUILD_DIR}/test_hkv_v051"
             fi
         fi
         if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
@@ -477,6 +487,14 @@ case "${MODE}" in
         if link_needs_rebuild "${BUILD_DIR}/test_host_unit_href" "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}"; then
             "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${TEST_OBJ}" "${DSP_REF_LIB}" -o "${BUILD_DIR}/test_host_unit_href.tmp.$$" -pthread -lm -ldl
             mv -f "${BUILD_DIR}/test_host_unit_href.tmp.$$" "${BUILD_DIR}/test_host_unit_href"
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_hkv_v051.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_hkv_v051.c" "${CFLAGS[@]}"
+            HKV051_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_hkv_v051" "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${HKV051_TEST_OBJ}" -o "${BUILD_DIR}/test_hkv_v051.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_hkv_v051.tmp.$$" "${BUILD_DIR}/test_hkv_v051"
+            fi
         fi
         if [[ -f "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v41_gap6_live_cecar_ace.c" "${CFLAGS[@]}"
