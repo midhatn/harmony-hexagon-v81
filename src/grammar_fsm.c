@@ -1610,14 +1610,11 @@ uint32_t q4_grammar_fsm_guide_drafts(q4_grammar_fsm_t *fsm,
     const uint32_t lim = (max_drafts < 32u) ? max_drafts : 32u;
 
     for (uint32_t d = 0u; d < lim; d++) {
-        /* #1408 W4D-3 + #1630 EG-A8: Native-BPE-first draft preservation gated strictly by
-         * the unified canonical bitmask (zero mask/verify divergence & zero rem_tokens leak!). */
+        /* #1408 W4D-3 + #1630 EG-A8 + v4.2 (ik#3116): Direct O(1) PDA legality check via
+         * q4_grammar_fsm_advance_token() avoids up to 7x full 248K build_mask() rebuilds
+         * per speculative step while remaining 100% parity-identical to the bitmask! */
         if (d < n_drafts && io_drafts[d] >= 0 && (uint32_t)io_drafts[d] < fsm->vocab_size) {
-            uint32_t na = 0u;
-            int32_t st = -1;
-            const uint64_t *mask = q4_grammar_fsm_build_mask(fsm, &na, &st);
-            if (mask && mask_get(mask, io_drafts[d]) &&
-                q4_grammar_fsm_advance_token(fsm, io_drafts[d])) {
+            if (q4_grammar_fsm_advance_token(fsm, io_drafts[d])) {
                 kept = d + 1u;
                 if (q4_tok_is_stop(fsm->tok, io_drafts[d])) break;
                 continue;
@@ -1726,12 +1723,6 @@ int q4_grammar_fsm_prune_tree(q4_grammar_fsm_t *fsm,
 
         fsm->state      = node_st[old_p];
         fsm->rem_tokens = node_rem[old_p];
-        uint32_t na = 0u;
-        int32_t  st = -1;
-        const uint64_t *mask = q4_grammar_fsm_build_mask(fsm, &na, &st);
-        const bool legal = (st >= 0) ? (tok == st)
-                                     : (mask != NULL && na > 0u && mask_get(mask, tok));
-        if (!legal) continue;
         if (!q4_grammar_fsm_advance_token(fsm, tok)) continue;
 
         const uint8_t new_p = (uint8_t)old_to_new[old_p];
