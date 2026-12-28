@@ -1883,6 +1883,13 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     }
 
     uint32_t start_step_idx = 0u;
+    if (!isfinite(req->denoise_strength) || req->denoise_strength < 0.0f || req->denoise_strength > 1.0f) {
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
+        free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+        free(prompt_embeds);
+        eng_set_err(eng, "Stage 2 invalid --denoise strength (expected 0 for default or in (0, 1])");
+        return Q4_IMG_ERR_ARG;
+    }
     if (has_canvas && req->denoise_strength > 0.0f && req->denoise_strength < 1.0f) {
         q4_img_inpaint_sched_plan_t ip_plan;
         rc = q4_img_inpaint_plan_denoise_schedule(&sched, req->denoise_strength, &ip_plan);
@@ -2254,6 +2261,12 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     soft_alpha = NULL;
 
     /* Track 4.2-8C Localized --facefix crop refinement pass (PSNR = +inf outside crops) */
+    if (rc == Q4_IMG_OK &&
+        (!isfinite(req->facefix_denoise) || req->facefix_denoise < 0.0f || req->facefix_denoise > 1.0f)) {
+        free(final_rgb);
+        eng_set_err(eng, "Stage 3 invalid --facefix-denoise strength (expected 0 for default or in (0, 1])");
+        return Q4_IMG_ERR_ARG;
+    }
     if (rc == Q4_IMG_OK && req->facefix) {
         q4_img_facefix_cfg_t ff_cfg;
         q4_img_facefix_cfg_default(&ff_cfg);
@@ -2335,6 +2348,14 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!eng || !eng->dit || !req || !req->out_png_path || !req->out_png_path[0]) {
         if (eng) eng_set_err(eng, "q4_img_engine_generate: invalid arguments");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (!isfinite(req->denoise_strength) || req->denoise_strength < 0.0f || req->denoise_strength > 1.0f) {
+        eng_set_err(eng, "q4_img_engine_generate: denoise_strength must be 0 (default) or in (0, 1]");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (!isfinite(req->facefix_denoise) || req->facefix_denoise < 0.0f || req->facefix_denoise > 1.0f) {
+        eng_set_err(eng, "q4_img_engine_generate: facefix_denoise must be 0 (default) or in (0, 1]");
         return Q4_IMG_ERR_ARG;
     }
 

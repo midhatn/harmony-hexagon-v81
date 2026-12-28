@@ -14,7 +14,12 @@
  *                   streaming tiled VAE decode (-36%..-42%+ RAM, 0 tile seams)
  */
 
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "q4_img_runtime.h"
 #include "q4_img_overlap_stream.h"
 #include "q4_img_inpaint_snapback.h"
@@ -56,8 +61,29 @@ static void sleep_ms(uint32_t ms) {
     (void)nanosleep(&ts, NULL);
 }
 
+static void v42_get_tmp_dir(char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    const char *env_tmp = getenv("TMPDIR");
+    if (env_tmp && env_tmp[0]) {
+        size_t len = strlen(env_tmp);
+        while (len > 1u && env_tmp[len - 1u] == '/') len--;
+        if (len + 1u <= cap) {
+            memcpy(out, env_tmp, len);
+            out[len] = '\0';
+            return;
+        }
+    }
+#if defined(__ANDROID__)
+    if (access("/data/local/tmp", W_OK) == 0) {
+        snprintf(out, cap, "/data/local/tmp");
+        return;
+    }
+#endif
+    snprintf(out, cap, "/tmp");
+}
+
 /* =========================================================================
- * Helper: Build a real valid .q4img container in /tmp for 4.2-8G streaming
+ * Helper: Build a real valid .q4img container in TMPDIR for 4.2-8G streaming
  * ========================================================================= */
 
 static int write_synthetic_dit_q4img(const char *path,
@@ -210,8 +236,10 @@ static int sim_delay_read_cb(uint64_t file_offset,
 static void test_track_8g_overlap_stream(void) {
     printf("[test] Track 4.2-8G: Overlapped linear_2slot O_DIRECT DiT Streaming (0/N resident)...\n");
 
-    char q4_path[256];
-    snprintf(q4_path, sizeof(q4_path), "/tmp/q4img_v42_ovl_%ld.q4img", (long)getpid());
+    char tmp_dir[256];
+    v42_get_tmp_dir(tmp_dir, sizeof(tmp_dir));
+    char q4_path[512];
+    snprintf(q4_path, sizeof(q4_path), "%s/q4img_v42_ovl_%ld.q4img", tmp_dir, (long)getpid());
     const uint32_t n_blocks = 25u; /* Exact FLUX.2-klein-4B 5 double + 20 single block count */
     const size_t   blk_sz   = 65536u;
     q4_img_overlap_block_desc_t descs[25];
@@ -485,9 +513,11 @@ static void test_track_8c_inpaint_snapback_facefix(void) {
 
     /* 2b. Full RFC 2083 PNG round-trip Snapback verification (canvas/mask/out PNGs) */
     {
-        char p_can[256], p_out[256];
-        snprintf(p_can, sizeof(p_can), "/tmp/q4img_v42_can_%ld.png", (long)getpid());
-        snprintf(p_out, sizeof(p_out), "/tmp/q4img_v42_out_%ld.png", (long)getpid());
+        char tmp_dir[256];
+        v42_get_tmp_dir(tmp_dir, sizeof(tmp_dir));
+        char p_can[512], p_out[512];
+        snprintf(p_can, sizeof(p_can), "%s/q4img_v42_can_%ld.png", tmp_dir, (long)getpid());
+        snprintf(p_out, sizeof(p_out), "%s/q4img_v42_out_%ld.png", tmp_dir, (long)getpid());
         CHECK(q4_img_write_png_rgb(p_can, canvas, W, H, "v42-canvas") == Q4_IMG_OK &&
               q4_img_write_png_rgb(p_out, out_rgb, W, H, "v42-snapback") == Q4_IMG_OK,
               "8C: write canvas & Snapback output PNGs");
@@ -1141,6 +1171,71 @@ static void test_negative_boundaries(void) {
     CHECK(q4_img_vae_decode_blend_per_batch_f32(fdummy, 4u, 2u, 2u, 3u, &bad_bpb,
                                                 synth_vae_tile_bpb_cb, NULL, fdummy, NULL) == Q4_IMG_ERR_ARG,
           "neg: blend_per_batch scale_factor=0 rejected");
+
+    /* 64-bit off_t invariant (ILP32 >2 GiB .q4img safety) */
+    CHECK(sizeof(off_t) >= 8u, "neg: 64-bit off_t active for >2 GiB .q4img streaming");
+
+    /* Fail-closed runtime range checks on denoise_strength & facefix_denoise */
+    {
+        char tmp_dir[256];
+        v42_get_tmp_dir(tmp_dir, sizeof(tmp_dir));
+        char q4_path[512], out_png[512];
+        snprintf(q4_path, sizeof(q4_path), "%s/q4img_v42_neg_%ld.q4img", tmp_dir, (long)getpid());
+        snprintf(out_png, sizeof(out_png), "%s/q4img_v42_neg_%ld.png", tmp_dir, (long)getpid());
+        CHECK(write_synthetic_dit_q4img(q4_path, 2u, 4096u, NULL) == 0,
+              "neg: write synthetic container for runtime range-check test");
+        q4_img_open_cfg_t ecfg;
+        memset(&ecfg, 0, sizeof(ecfg));
+        ecfg.dit_path          = q4_path;
+        ecfg.verify_sha256     = true;
+        ecfg.force_cpu_ref     = true;
+        ecfg.stream_slot_bytes = 256u * 1024u;
+        q4_img_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_img_engine_open(&ecfg, &eng, err, sizeof(err)) == Q4_IMG_OK && eng != NULL,
+              "neg: open engine for runtime fail-closed range checks");
+        if (eng) {
+            q4_img_gen_req_t req;
+            memset(&req, 0, sizeof(req));
+            req.prompt       = "range check";
+            req.out_png_path = out_png;
+            req.width        = 64u;
+            req.height       = 64u;
+            req.steps        = 2u;
+
+            req.denoise_strength = -0.1f;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects negative denoise_strength");
+            req.denoise_strength = 1.5f;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects denoise_strength > 1.0");
+            req.denoise_strength = NAN;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects NaN denoise_strength");
+            req.denoise_strength = INFINITY;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects +Inf denoise_strength");
+
+            req.denoise_strength = 0.0f;
+            req.facefix          = true;
+            req.facefix_denoise  = -0.05f;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects negative facefix_denoise");
+            req.facefix_denoise  = 1.25f;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects facefix_denoise > 1.0");
+            req.facefix_denoise  = NAN;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects NaN facefix_denoise");
+            req.facefix_denoise  = -INFINITY;
+            CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+                  "neg: runtime rejects -Inf facefix_denoise");
+
+            q4_img_engine_close(eng);
+        }
+        (void)unlink(q4_path);
+        (void)unlink(out_png);
+    }
 }
 
 int main(void) {

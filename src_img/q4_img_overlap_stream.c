@@ -4,15 +4,23 @@
  *                           O_DIRECT DiT Block Streamer (0/N Resident, <= 220 MiB HWM)
  */
 
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "q4_img_overlap_stream.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+_Static_assert(sizeof(off_t) >= 8, "q4_img_overlap_stream requires 64-bit off_t for >2 GiB .q4img files");
 
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
@@ -215,6 +223,11 @@ static void ovl_read_posix_chunked(const q4_img_file_t *file,
 
     const uint64_t aligned_off = file_offset - (uint64_t)head_pad;
     const size_t   span_bytes  = head_pad + byte_size;
+    if (aligned_off > (uint64_t)INT64_MAX ||
+        (uint64_t)span_bytes > (uint64_t)INT64_MAX - aligned_off) {
+        out->rc = Q4_IMG_ERR_FORMAT;
+        return;
+    }
     size_t         od_len      = 0u;
     if ((aligned_off & 4095ULL) == 0ULL && (((uintptr_t)raw_dst & 4095u) == 0u) &&
         file->odirect_ok && file->odirect_fd >= 0) {
@@ -222,7 +235,8 @@ static void ovl_read_posix_chunked(const q4_img_file_t *file,
         const uint64_t avail_file = file->file_size - aligned_off;
         size_t want_al = 0u;
         if (ovl_align_up_checked(span_bytes, Q4_IMG_OVL_ALIGN_BYTES, &want_al) &&
-            want_al <= raw_cap && (uint64_t)want_al <= avail_file) {
+            want_al <= raw_cap && (uint64_t)want_al <= avail_file &&
+            (uint64_t)want_al <= (uint64_t)INT64_MAX - aligned_off) {
             od_len = want_al;
         } else {
             od_len = span_bytes & ~((size_t)4095u);
@@ -238,8 +252,13 @@ static void ovl_read_posix_chunked(const q4_img_file_t *file,
             if (step > chunk_bytes) step = chunk_bytes;
             step &= ~((size_t)4095u);
             if (step == 0u) break;
-            ssize_t r = pread(file->odirect_fd, raw_dst + done, step,
-                              (off_t)(aligned_off + (uint64_t)done));
+            if ((uint64_t)done > (uint64_t)INT64_MAX - aligned_off ||
+                (uint64_t)step > (uint64_t)INT64_MAX - (aligned_off + (uint64_t)done)) {
+                od_ok = false;
+                break;
+            }
+            const off_t pread_off = (off_t)(aligned_off + (uint64_t)done);
+            ssize_t r = pread(file->odirect_fd, raw_dst + done, step, pread_off);
             if (r < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EFAULT) { need_bounce = true; break; }
@@ -283,8 +302,13 @@ static void ovl_read_posix_chunked(const q4_img_file_t *file,
                         if (step > use_bcap) step = use_bcap;
                         step &= ~((size_t)4095u);
                         if (step == 0u) break;
-                        ssize_t r = pread(file->odirect_fd, bounce, step,
-                                          (off_t)(aligned_off + (uint64_t)done));
+                        if ((uint64_t)done > (uint64_t)INT64_MAX - aligned_off ||
+                            (uint64_t)step > (uint64_t)INT64_MAX - (aligned_off + (uint64_t)done)) {
+                            od_ok = false;
+                            break;
+                        }
+                        const off_t pread_off = (off_t)(aligned_off + (uint64_t)done);
+                        ssize_t r = pread(file->odirect_fd, bounce, step, pread_off);
                         if (r < 0) {
                             if (errno == EINTR) continue;
                             od_ok = false;
@@ -321,8 +345,13 @@ static void ovl_read_posix_chunked(const q4_img_file_t *file,
     while (done < span_bytes) {
         size_t step = span_bytes - done;
         if (step > chunk_bytes) step = chunk_bytes;
-        ssize_t r = pread(file->fd, raw_dst + done, step,
-                          (off_t)(aligned_off + (uint64_t)done));
+        if ((uint64_t)done > (uint64_t)INT64_MAX - aligned_off ||
+            (uint64_t)step > (uint64_t)INT64_MAX - (aligned_off + (uint64_t)done)) {
+            out->rc = Q4_IMG_ERR_FORMAT;
+            return;
+        }
+        const off_t pread_off = (off_t)(aligned_off + (uint64_t)done);
+        ssize_t r = pread(file->fd, raw_dst + done, step, pread_off);
         if (r < 0) {
             if (errno == EINTR) continue;
             out->rc = Q4_IMG_ERR_IO;
