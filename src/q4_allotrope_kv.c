@@ -1518,7 +1518,7 @@ uint32_t q4_allotrope_kv_policy_rebalance(q4_allotrope_kv_t *kv) {
     /* Pass 2: Rolling recent pages across active sequences (newest-first, round-robin interleaved). */
     const uint32_t recent_pages =
         (kv->cfg.policy.recent_tokens_per_seq > 0u)
-            ? ((kv->cfg.policy.recent_tokens_per_seq + kv->cfg.page_tokens - 1u) / kv->cfg.page_tokens)
+            ? (((kv->cfg.policy.recent_tokens_per_seq - 1u) / kv->cfg.page_tokens) + 1u)
             : 0u;
     if (kv->cfg.policy.fair_interleave) {
         for (uint32_t dist = 0u; dist < recent_pages && kept < keep_budget; dist++) {
@@ -1861,7 +1861,9 @@ int q4_allotrope_kv_attend_gqa(q4_allotrope_kv_t *kv,
             const uint32_t pos  = sel_positions ? sel_positions[i] : i;
             const uint32_t pidx = pos / kv->cfg.page_tokens;
             const uint32_t tinp = pos % kv->cfg.page_tokens;
+            if (pidx >= seq->n_pages) return -1;
             const uint32_t bid  = seq->block_ids[pidx];
+            if (bid == Q4_ALLOTROPE_NULL_BLOCK) return -1;
             const int32_t nslot = kv->native_slot_by_block[bid];
 
             if (nslot >= 0) {
@@ -1933,7 +1935,7 @@ static void allo_truncate_seq_to(q4_allotrope_kv_t *kv, uint32_t seq_id, uint32_
     allo_seq_state_t *seq = &kv->seqs[seq_id];
     const uint32_t old_len   = seq->seq_len;
     const uint32_t keep_pgs  = (new_seq_len > 0u)
-                                   ? ((new_seq_len + kv->cfg.page_tokens - 1u) / kv->cfg.page_tokens)
+                                   ? (((new_seq_len - 1u) / kv->cfg.page_tokens) + 1u)
                                    : 0u;
     /* Free trailing pages beyond keep_pgs (reclaiming both logical blocks & native slots!). */
     for (uint32_t p = keep_pgs; p < seq->n_pages; p++) {
@@ -2206,8 +2208,13 @@ int q4_allotrope_kv_snapshot_load(q4_allotrope_kv_t *kv,
     if (hdr.n_native_saved > 0u && hdr.native_fmt != (uint8_t)kv->cfg.native_fmt) return -1;
     if (hdr.n_native_saved > hdr.n_pages) return -1;
 
+    if (hdr.page_tokens == 0u) return -1;
+    const uint64_t max_seq_tokens =
+        (uint64_t)kv->seqs[seq_id].max_pages * (uint64_t)hdr.page_tokens;
+    if ((uint64_t)hdr.seq_len > max_seq_tokens) return -1;
+
     const uint32_t expect_pages =
-        (hdr.seq_len > 0u) ? ((hdr.seq_len + hdr.page_tokens - 1u) / hdr.page_tokens) : 0u;
+        (hdr.seq_len > 0u) ? (((hdr.seq_len - 1u) / hdr.page_tokens) + 1u) : 0u;
     if (hdr.n_pages != expect_pages) return -1;
 
     /* Verify exact overflow-safe payload length and CRC32. */

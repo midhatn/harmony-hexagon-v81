@@ -19,12 +19,28 @@
 #pragma GCC target("arch=armv8-a")
 #endif
 
+#define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
 #include "q4_quran_verify.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 
 /* =========================================================================
  * 1. Little-Endian Readers & Clean-Room FIPS 180-4 SHA-256
@@ -1285,20 +1301,32 @@ q4_quran_db_t *q4_quran_db_open_memory(const uint8_t *pack_bytes, size_t pack_le
 
 q4_quran_db_t *q4_quran_db_open(const char *path) {
     if (!path || !path[0]) return NULL;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (sz < (long)Q4_HQUR_HEADER_BYTES || (unsigned long)sz > (unsigned long)Q4_HQUR_MAX_FILE_BYTES) {
-        fclose(fp);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)Q4_HQUR_HEADER_BYTES ||
+        (uint64_t)st.st_size > (uint64_t)Q4_HQUR_MAX_FILE_BYTES) {
+        close(fd);
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t got = fread(buf, 1u, (size_t)sz, fp);
-    fclose(fp);
-    if (got != (size_t)sz) { free(buf); return NULL; }
+    const size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0u;
+    while (got < sz) {
+        ssize_t r = pread(fd, buf + got, sz - got, (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != sz) { free(buf); return NULL; }
     q4_quran_db_t *db = q4_quran_db_open_memory(buf, got);
     free(buf);
     return db;

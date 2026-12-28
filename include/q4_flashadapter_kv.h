@@ -444,6 +444,7 @@ typedef struct q4_fa_config_s {
     uint32_t           idx_ram_cap_blks_per_layer; /* 0 => Q4_FA_IDX_SPILL_RAM_CAP_128K (32768) */
     const char        *idx_spill_path;             /* Optional backing file path */
     bool               persistent_archive;         /* HKV v0.2.0: keep UFS files across close for ~20 ms cold resume */
+    const char        *spill_dir;                  /* Optional confinement dir for archive manifest attachment */
 } q4_fa_config_t;
 
 /* Per-layer async prefetch handle returned at precursor layer l-1 and consumed at QSA layer l. */

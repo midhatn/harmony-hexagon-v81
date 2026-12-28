@@ -31,6 +31,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -464,17 +466,53 @@ static bool j_validate_json_doc(const char *buf, size_t len) {
 static bool j_parse_number(jcur_t *c, double *out) {
     j_ws(c);
     if (c->p >= c->end) return false;
-    char tmp[64];
-    size_t n = 0;
-    while (c->p < c->end && n + 1 < sizeof(tmp) &&
-           (isdigit((unsigned char)*c->p) || *c->p == '-' || *c->p == '+' ||
-            *c->p == '.' || *c->p == 'e' || *c->p == 'E')) {
-        tmp[n++] = *c->p++;
+    const char *start = c->p;
+    const char *p = start;
+    if (*p == '-') {
+        p++;
+        if (p >= c->end || !isdigit((unsigned char)*p)) return false;
     }
-    if (n == 0) return false;
+    if (*p == '0') {
+        p++;
+    } else if (*p >= '1' && *p <= '9') {
+        while (p < c->end && isdigit((unsigned char)*p)) p++;
+    } else {
+        return false;
+    }
+    if (p < c->end && *p == '.') {
+        p++;
+        if (p >= c->end || !isdigit((unsigned char)*p)) return false;
+        while (p < c->end && isdigit((unsigned char)*p)) p++;
+    }
+    if (p < c->end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < c->end && (*p == '+' || *p == '-')) p++;
+        if (p >= c->end || !isdigit((unsigned char)*p)) return false;
+        while (p < c->end && isdigit((unsigned char)*p)) p++;
+    }
+    if (p < c->end && *p != ',' && *p != '}' && *p != ']' &&
+        *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        return false;
+    }
+    size_t n = (size_t)(p - start);
+    char tmp[128];
+    if (n == 0u || n >= sizeof(tmp)) return false;
+    memcpy(tmp, start, n);
     tmp[n] = '\0';
-    *out = strtod(tmp, NULL);
+    char *endp = NULL;
+    errno = 0;
+    double val = strtod(tmp, &endp);
+    if (!endp || endp != tmp + n || !isfinite(val)) return false;
+    c->p = p;
+    *out = val;
     return true;
+}
+
+static float j_clamp_f32(double d) {
+    if (!isfinite(d)) return 0.0f;
+    if (d > (double)FLT_MAX) return FLT_MAX;
+    if (d < -(double)FLT_MAX) return -FLT_MAX;
+    return (float)d;
 }
 
 static bool j_parse_bool(jcur_t *c, bool *out) {
@@ -1382,10 +1420,10 @@ static bool parse_chat_req_ex(const char *body, size_t len,
         } else if (strcmp(key, "top_logprobs") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
-                int iv = (int)d;
-                if (d < 0.0 || d > (double)Q4_MAX_TOP_LOGPROBS || (double)iv != d) {
+                if (!isfinite(d) || d < 0.0 || d > (double)Q4_MAX_TOP_LOGPROBS || floor(d) != d) {
                     req_set_err(r, "top_logprobs must be an integer in 0..5");
                 } else {
+                    int iv = (int)d;
                     r->top_logprobs    = (uint8_t)iv;
                     r->gp.top_logprobs = (uint8_t)iv;
                 }
@@ -1479,19 +1517,26 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "temperature") == 0) {
-            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.temperature = (float)d; else j_skip_value(&c, 1);
+            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.temperature = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "top_p") == 0) {
-            double d = 0.95; if (j_parse_number(&c, &d)) r->gp.sample.top_p = (float)d; else j_skip_value(&c, 1);
+            double d = 0.95; if (j_parse_number(&c, &d)) r->gp.sample.top_p = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "top_k") == 0) {
-            double d = 20.0; if (j_parse_number(&c, &d)) r->gp.sample.top_k = (int32_t)d; else j_skip_value(&c, 1);
+            double d = 20.0;
+            if (j_parse_number(&c, &d)) {
+                if (d < 0.0) d = 0.0;
+                if (d > (double)INT32_MAX) d = (double)INT32_MAX;
+                r->gp.sample.top_k = (int32_t)d;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "min_p") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.min_p = (float)d; else j_skip_value(&c, 1);
+            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.min_p = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "repetition_penalty") == 0) {
-            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.repetition_penalty = (float)d; else j_skip_value(&c, 1);
+            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.repetition_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "presence_penalty") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.presence_penalty = (float)d; else j_skip_value(&c, 1);
+            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.presence_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "frequency_penalty") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.frequency_penalty = (float)d; else j_skip_value(&c, 1);
+            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.frequency_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
         } else if (strcmp(key, "thinking_budget") == 0 || strcmp(key, "max_think_tokens") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
@@ -1621,14 +1666,23 @@ static bool parse_chat_req_ex(const char *body, size_t len,
         } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0 ||
                    strcmp(key, "max_output_tokens") == 0) {
             double d = 1024.0;
-            if (j_parse_number(&c, &d) && isfinite(d) && d > 0.0) {
-                const double clamped = (d > 65536.0) ? 65536.0 : d;
-                r->gp.max_tokens = (int32_t)clamped;
+            if (j_parse_number(&c, &d)) {
+                if (isfinite(d) && d > 0.0) {
+                    const double clamped = (d > 65536.0) ? 65536.0 : d;
+                    r->gp.max_tokens = (int32_t)clamped;
+                }
             } else {
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "draft_n") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.draft_n = (int32_t)d; else j_skip_value(&c, 1);
+            double d = 0.0;
+            if (j_parse_number(&c, &d)) {
+                if (d < 0.0) d = 0.0;
+                if (d > (double)INT32_MAX) d = (double)INT32_MAX;
+                r->gp.draft_n = (int32_t)d;
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "draft_adaptive") == 0) {
             bool b = false; if (j_parse_bool(&c, &b)) r->gp.draft_adaptive = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "draft_tree") == 0) {
@@ -1683,7 +1737,14 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "seed") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d) && d >= 0) r->gp.sample.seed = (uint64_t)d; else j_skip_value(&c, 1);
+            double d = 0.0;
+            if (j_parse_number(&c, &d)) {
+                if (isfinite(d) && d >= 0.0 && d < 18446744073709551616.0) {
+                    r->gp.sample.seed = (uint64_t)d;
+                }
+            } else {
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "stop") == 0 || strcmp(key, "stop_sequences") == 0) {
             if (c.p < c.end && *c.p == '"') {
                 char *s = j_parse_string(&c);
@@ -3481,10 +3542,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     }
 
     uint32_t slot_id = Q4_AGENT_SLOT_INVALID;
-    const bool have_slot = (srv->agent_pool != NULL) &&
-        (q4_agent_pool_register_or_get(srv->agent_pool,
-                                       has_agent_hdr ? agent_id_hdr : "default",
-                                       agent_prio, &slot_id) == Q4_AGENT_OK);
+    bool have_slot = false;
     bool turn_held = false;
 
     /* Step 3 BEFORE media harvest (processing_qwen4.py:657): stably reorder role=="tool" runs */
@@ -3676,9 +3734,14 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         pthread_rwlock_unlock(&srv->eng_rwlock);
 
         q4_http_cancel_prewarm(srv);
+        have_slot = (srv->agent_pool != NULL) &&
+            (q4_agent_pool_register_or_get(srv->agent_pool,
+                                           has_agent_hdr ? agent_id_hdr : NULL,
+                                           agent_prio, &slot_id) == Q4_AGENT_OK);
         if (have_slot) {
             int trc = q4_agent_pool_acquire_turn(srv->agent_pool, slot_id, agent_prio);
             if (trc == Q4_AGENT_ERR_CANCELLED) {
+                if (!has_agent_hdr) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
                 for (uint32_t k = 0; k < n_dec_img; k++) q4_vis_image_free(&dec_imgs[k]);
                 for (uint32_t k = 0; k < n_dec_vid; k++) { q4_vis_video_frames_free(&dec_vids[k]); free(vid_ts[k]); }
                 free(prompt_ids);
@@ -3692,6 +3755,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
             http_unlock_gen_and_drain_deferred(srv);
             if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+            if (!has_agent_hdr && have_slot) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
             for (uint32_t k = 0; k < n_dec_img; k++) q4_vis_image_free(&dec_imgs[k]);
             for (uint32_t k = 0; k < n_dec_vid; k++) { q4_vis_video_frames_free(&dec_vids[k]); free(vid_ts[k]); }
             free(prompt_ids);
@@ -3771,6 +3835,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             q4_adpf_hint_end_work(srv->adpf);
             http_unlock_gen_and_drain_deferred(srv);
             if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+            if (!has_agent_hdr && have_slot) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
             for (uint32_t r = 0u; r < n_dec_img; r++) q4_vis_image_free(&dec_imgs[r]);
             for (uint32_t r = 0u; r < n_dec_vid; r++) { q4_vis_video_frames_free(&dec_vids[r]); free(vid_ts[r]); }
             for (uint32_t r = 0u; r < n_enc_img; r++) q4_vis_emb_free(&img_embs[r]);
@@ -3830,6 +3895,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             http_unlock_gen_and_drain_deferred(srv);
         }
         if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+        if (!has_agent_hdr && have_slot) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
         free(vis_spans);
         for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
         for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -3850,9 +3916,14 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
 
     if (!gen_locked) {
         q4_http_cancel_prewarm(srv);
+        have_slot = (srv->agent_pool != NULL) &&
+            (q4_agent_pool_register_or_get(srv->agent_pool,
+                                           has_agent_hdr ? agent_id_hdr : NULL,
+                                           agent_prio, &slot_id) == Q4_AGENT_OK);
         if (have_slot) {
             int trc = q4_agent_pool_acquire_turn(srv->agent_pool, slot_id, agent_prio);
             if (trc == Q4_AGENT_ERR_CANCELLED) {
+                if (!has_agent_hdr) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
                 free(vis_spans);
                 for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
                 for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -3867,6 +3938,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         if (atomic_load_explicit(&srv->suspended, memory_order_acquire) || !srv->eng) {
             http_unlock_gen_and_drain_deferred(srv);
             if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+            if (!has_agent_hdr && have_slot) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
             free(vis_spans);
             for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
             for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -3918,6 +3990,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         q4_adpf_hint_end_work(srv->adpf);
         http_unlock_gen_and_drain_deferred(srv);
         if (turn_held) q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
+        if (!has_agent_hdr && have_slot) (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
         free(vis_spans);
         for (uint32_t k = 0u; k < n_enc_img; k++) q4_vis_emb_free(&img_embs[k]);
         for (uint32_t k = 0u; k < n_enc_vid; k++) q4_vis_emb_free(&vid_embs[k]);
@@ -4126,8 +4199,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             break;
         }
         tok = q4_engine_tokenizer(srv->eng);
-        sc.tok = tok;
-        sc.eng = srv->eng;
+        sc.tok  = tok;
+        sc.eng  = srv->eng;
+        sc.adpf = srv->adpf;
         const q4_hw_info_t *resume_hw = q4_engine_hw_info(srv->eng);
         snprintf(sc.backend, sizeof(sc.backend), "%s",
                  (resume_hw && resume_hw->backend[0]) ? resume_hw->backend : "cpu-ref");
@@ -4407,6 +4481,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
     } else if (turn_held && have_slot && srv->agent_pool) {
         (void)q4_agent_pool_release_turn(srv->agent_pool, slot_id, false);
     }
+    if (!has_agent_hdr && have_slot && srv->agent_pool) {
+        (void)q4_agent_pool_release_slot(srv->agent_pool, slot_id);
+    }
     q4_tool_detector_destroy(det);
     free(forced_pt);
     sbuf_free(&sc.resp_cur_fc_args);
@@ -4471,8 +4548,15 @@ static bool parse_prewarm_req(const char *body, size_t len,
         } else if (strcmp(key, "priority") == 0) {
             char *pv = j_parse_string(&c);
             if (pv) {
-                snprintf(pr->priority, sizeof(pr->priority), "%s", pv);
-                pr->is_typing = (strcmp(pv, "typing") == 0);
+                const char *canon = "normal";
+                if (strcmp(pv, "typing") == 0)          canon = "typing";
+                else if (strcmp(pv, "idle") == 0)       canon = "idle";
+                else if (strcmp(pv, "explicit") == 0)   canon = "explicit";
+                else if (strcmp(pv, "normal") == 0)     canon = "normal";
+                else if (strcmp(pv, "low") == 0)        canon = "low";
+                else if (strcmp(pv, "background") == 0) canon = "background";
+                snprintf(pr->priority, sizeof(pr->priority), "%s", canon);
+                pr->is_typing = (strcmp(canon, "typing") == 0);
                 free(pv);
             } else {
                 j_skip_value(&c, 1);
@@ -4806,20 +4890,29 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
     }
 
     const double elapsed_ms = (double)(q4_now_ns() - t0) * 1e-6;
-    char jresp[512];
     const char *status_s = cancelled ? "cancelled"
                          : (skip_reason ? "skipped"
                          : (already ? "already_cached" : "ok"));
-    snprintf(jresp, sizeof(jresp),
-             "{\"status\":\"%s\",\"priority\":\"%s\",\"reason\":\"%s\","
-             "\"raw_tokens\":%d,\"target_tokens\":%u,\"matched_tokens\":%u,"
+    sbuf_t jrb = {0};
+    sbuf_puts(&jrb, "{\"status\":");
+    sbuf_json_str(&jrb, status_s, strlen(status_s));
+    sbuf_puts(&jrb, ",\"priority\":");
+    sbuf_json_str(&jrb, pr.priority, strlen(pr.priority));
+    sbuf_puts(&jrb, ",\"reason\":");
+    sbuf_json_str(&jrb, skip_reason ? skip_reason : "", skip_reason ? strlen(skip_reason) : 0u);
+    char jtail[256];
+    snprintf(jtail, sizeof(jtail),
+             ",\"raw_tokens\":%d,\"target_tokens\":%u,\"matched_tokens\":%u,"
              "\"warmed_tokens\":%u,\"slices\":%u,\"disk_bytes_written\":0,"
              "\"elapsed_ms\":%.2f}",
-             status_s, pr.priority, skip_reason ? skip_reason : "",
              raw_n > 0 ? raw_n : 0, target_len, matched_len,
              warmed_toks, slices, elapsed_ms);
-    send_http_resp(fd, cancelled ? 202 : 200, cancelled ? "Accepted" : "OK",
-                   "application/json", jresp, strlen(jresp));
+    sbuf_puts(&jrb, jtail);
+    if (jrb.data) {
+        send_http_resp(fd, cancelled ? 202 : 200, cancelled ? "Accepted" : "OK",
+                       "application/json", jrb.data, jrb.len);
+    }
+    sbuf_free(&jrb);
 
     free(prompt_ids);
     prewarm_req_free(&pr);
@@ -4839,10 +4932,24 @@ static bool ct_api_key_eq(const char *got, size_t got_len, const char *expected,
     return (diff == 0u);
 }
 
+static bool http_headers_strict_crlf(const char *buf, size_t len) {
+    if (!buf) return false;
+    for (size_t i = 0u; i < len; i++) {
+        if (buf[i] == '\0') return false;
+        if (buf[i] == '\r') {
+            if (i + 1u >= len || buf[i + 1u] != '\n') return false;
+        } else if (buf[i] == '\n') {
+            if (i == 0u || buf[i - 1u] != '\r') return false;
+        }
+    }
+    return true;
+}
+
 static bool check_bearer_auth(const char *hdr_start, const char *hdr_end, const char *expected_key) {
     /* #442/#1469: When no --api-key is configured, accept any optional Authorization/x-api-key header. */
     if (!expected_key || !expected_key[0]) return true;
     if (!hdr_start || !hdr_end || hdr_end < hdr_start) return false;
+    if (!http_headers_strict_crlf(hdr_start, (size_t)(hdr_end - hdr_start))) return false;
     const size_t elen = strlen(expected_key);
     const char *h = hdr_start;
     while (h < hdr_end) {
@@ -4986,6 +5093,10 @@ static int http_validate_host_and_origin(const q4_http_server_t *srv,
                                          const char *hdr_start, const char *hdr_end,
                                          char *cors_out, size_t cors_cap) {
     if (cors_out && cors_cap > 0u) cors_out[0] = '\0';
+    if (!hdr_start || !hdr_end || hdr_end < hdr_start ||
+        !http_headers_strict_crlf(hdr_start, (size_t)(hdr_end - hdr_start))) {
+        return 400;
+    }
     int host_cnt = 0, orig_cnt = 0;
     const char *host_v = NULL; size_t host_l = 0u;
     const char *orig_v = NULL; size_t orig_l = 0u;
@@ -5002,19 +5113,19 @@ static int http_validate_host_and_origin(const q4_http_server_t *srv,
         if (llen >= 5u && strncasecmp(h, "Host:", 5) == 0) {
             const char *v = h + 5;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            const char *ve = line_end;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vl = (size_t)(line_end - v);
+            while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
             host_cnt++;
             host_v = v;
-            host_l = (size_t)(ve - v);
+            host_l = vl;
         } else if (llen >= 7u && strncasecmp(h, "Origin:", 7) == 0) {
             const char *v = h + 7;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            const char *ve = line_end;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t vl = (size_t)(line_end - v);
+            while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
             orig_cnt++;
             orig_v = v;
-            orig_l = (size_t)(ve - v);
+            orig_l = vl;
         }
         if (!nl) break;
         h = nl + 2u;
@@ -5053,8 +5164,9 @@ typedef struct chunk_dec {
 } chunk_dec_t;
 
 static size_t chunk_dec_feed_const(chunk_dec_t *cd, const char *raw, size_t rlen) {
+    if (!raw || rlen == 0u) return 0u;
     size_t pos = 0u;
-    while (cd->st < CHK_DONE) {
+    while (cd->st < CHK_DONE && pos < rlen) {
         if (cd->st == CHK_SIZE_LINE) {
             const char *eol = (const char *)memmem(raw + pos, rlen - pos, "\r\n", 2u);
             if (!eol) {
@@ -5165,6 +5277,10 @@ static int http_parse_framing_headers(const char *hdr_start, const char *hdr_end
                                       size_t max_req, size_t *out_cl, bool *out_chunked) {
     *out_cl = 0u;
     *out_chunked = false;
+    if (!hdr_start || !hdr_end || hdr_end < hdr_start ||
+        !http_headers_strict_crlf(hdr_start, (size_t)(hdr_end - hdr_start))) {
+        return 400;
+    }
     int cl_cnt = 0, te_cnt = 0;
 
     const char *h = (const char *)memmem(hdr_start, (size_t)(hdr_end - hdr_start), "\r\n", 2u);
@@ -5180,13 +5296,13 @@ static int http_parse_framing_headers(const char *hdr_start, const char *hdr_end
             if (cl_cnt > 1) return 400;
             const char *v = h + 15;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            const char *ve = line_end;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-            if (v >= ve) return 400;
+            size_t vl = (size_t)(line_end - v);
+            while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+            if (vl == 0u) return 400;
             uint64_t val = 0ULL;
-            for (const char *p = v; p < ve; p++) {
-                if (*p < '0' || *p > '9') return 400;
-                uint64_t d = (uint64_t)(*p - '0');
+            for (size_t i = 0u; i < vl; i++) {
+                if (v[i] < '0' || v[i] > '9') return 400;
+                uint64_t d = (uint64_t)(v[i] - '0');
                 if (val > (UINT64_MAX - d) / 10ULL) return 413;
                 val = val * 10ULL + d;
                 if (val > (uint64_t)max_req) return 413;
@@ -5196,9 +5312,8 @@ static int http_parse_framing_headers(const char *hdr_start, const char *hdr_end
             te_cnt++;
             const char *v = h + 18;
             while (v < line_end && (*v == ' ' || *v == '\t')) v++;
-            const char *ve = line_end;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-            size_t vl = (size_t)(ve - v);
+            size_t vl = (size_t)(line_end - v);
+            while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
             if (vl == 7u && strncasecmp(v, "chunked", 7) == 0) {
                 *out_chunked = true;
             } else {
@@ -5213,6 +5328,7 @@ static int http_parse_framing_headers(const char *hdr_start, const char *hdr_end
 }
 
 static void conn_handle_client(q4_http_server_t *srv, int fd) {
+    if (!srv) { close(fd); return; }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv = { 10, 0 };
@@ -5275,9 +5391,10 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
 
     if (!has_hdr) { free(buf); close(fd); return; }
 
-    /* Reject embedded NUL bytes inside HTTP headers */
-    if (memchr(buf, '\0', hdr_end_off) != NULL) {
-        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Invalid NUL in HTTP headers");
+    /* Reject embedded NUL bytes and bare CR/LF inside HTTP request line & headers (RFC 9112 §2.2/§5.5). */
+    if (!http_headers_strict_crlf(buf, hdr_end_off)) {
+        send_http_err_json(fd, 400, "Bad Request", "invalid_request_error",
+                           "Invalid NUL or bare CR/LF in HTTP headers");
         free(buf); close(fd); return;
     }
 
@@ -5290,13 +5407,37 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed request line");
             free(buf); close(fd); return;
         }
-        char rline[512];
-        memcpy(rline, buf, rl_len);
-        rline[rl_len] = '\0';
-        if (sscanf(rline, "%15s %255s %15s", method, path, http_ver) < 2) {
+        bool rl_ok = true;
+        for (size_t i = 0u; i < rl_len; i++) {
+            unsigned char ch = (unsigned char)buf[i];
+            if (ch < 0x20u || ch >= 0x7Fu) { rl_ok = false; break; }
+        }
+        const char *sp1 = rl_ok ? (const char *)memchr(buf, ' ', rl_len) : NULL;
+        const char *sp2 = (sp1 && (size_t)(sp1 - buf) + 1u < rl_len)
+                        ? (const char *)memchr(sp1 + 1, ' ', rl_len - (size_t)(sp1 - buf) - 1u)
+                        : NULL;
+        if (!rl_ok || !sp1 || !sp2) {
             send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed request line");
             free(buf); close(fd); return;
         }
+        const size_t mlen = (size_t)(sp1 - buf);
+        const size_t plen = (size_t)(sp2 - (sp1 + 1));
+        const char  *vptr = sp2 + 1;
+        const size_t vlen = rl_len - (size_t)(vptr - buf);
+        if (mlen == 0u || mlen >= sizeof(method) ||
+            plen == 0u || plen >= sizeof(path) ||
+            vlen < 5u  || vlen >= sizeof(http_ver) ||
+            memcmp(vptr, "HTTP/", 5u) != 0 ||
+            memchr(vptr, ' ', vlen) != NULL) {
+            send_http_err_json(fd, 400, "Bad Request", "invalid_request_error", "Malformed request line");
+            free(buf); close(fd); return;
+        }
+        memcpy(method, buf, mlen);
+        method[mlen] = '\0';
+        memcpy(path, sp1 + 1, plen);
+        path[plen] = '\0';
+        memcpy(http_ver, vptr, vlen);
+        http_ver[vlen] = '\0';
     }
     const char *query_str = "";
     char *q = strchr(path, '?');
@@ -5494,8 +5635,10 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         if (!raw) {
             g_tls_cors_origin = NULL; free(buf); close(fd); return;
         }
-        if (raw_len > 0u) memcpy(raw, buf + hbytes, raw_len);
-        chunk_dec_feed(&cd, raw, &raw_len);
+        if (raw_len > 0u) {
+            memcpy(raw, buf + hbytes, raw_len);
+            chunk_dec_feed(&cd, raw, &raw_len);
+        }
         while (cd.st < CHK_DONE) {
             if (q4_now_ns() - t_start_ns > REQ_DEADLINE_NS) {
                 cd.st = CHK_ERR_BAD;
@@ -5731,9 +5874,12 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                             } else {
                                 double dv = 0.0;
                                 if (j_parse_number(&tc, &dv)) {
-                                    int iv = (int)dv;
-                                    if (iv == Q4_TRIM_CRITICAL || iv == Q4_TRIM_UI_HIDDEN || iv == Q4_TRIM_MODERATE) {
-                                        trim_level = iv;
+                                    if (isfinite(dv) && dv >= (double)INT_MIN &&
+                                        dv <= (double)INT_MAX && floor(dv) == dv) {
+                                        int iv = (int)dv;
+                                        if (iv == Q4_TRIM_CRITICAL || iv == Q4_TRIM_UI_HIDDEN || iv == Q4_TRIM_MODERATE) {
+                                            trim_level = iv;
+                                        }
                                     }
                                 } else {
                                     j_skip_value(&tc, 1);
@@ -5823,15 +5969,19 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                         } else if (strcmp(sk, "target_bytes") == 0 ||
                                    strcmp(sk, "target_reclaim_bytes") == 0) {
                             double dv = 0.0;
-                            if (j_parse_number(&sc_j, &dv) && isfinite(dv) && dv >= 0.0) {
-                                req_target_bytes = (dv >= 1e18) ? 0ULL : (uint64_t)dv;
+                            if (j_parse_number(&sc_j, &dv)) {
+                                if (isfinite(dv) && dv >= 0.0) {
+                                    req_target_bytes = (dv >= 1e18) ? 0ULL : (uint64_t)dv;
+                                }
                             } else {
                                 j_skip_value(&sc_j, 1);
                             }
                         } else if (strcmp(sk, "min_base_chunks") == 0) {
                             double dv = 0.0;
-                            if (j_parse_number(&sc_j, &dv) && isfinite(dv) && dv >= 0.0) {
-                                req_min_chunks = (dv >= 64.0) ? 64u : (uint32_t)dv;
+                            if (j_parse_number(&sc_j, &dv)) {
+                                if (isfinite(dv) && dv >= 0.0) {
+                                    req_min_chunks = (dv >= 64.0) ? 64u : (uint32_t)dv;
+                                }
                             } else {
                                 j_skip_value(&sc_j, 1);
                             }
@@ -6586,9 +6736,13 @@ uint16_t q4_http_port(const q4_http_server_t *srv) {
 
 void q4_http_set_adpf(q4_http_server_t *srv, struct q4_adpf_hint *adpf) {
     if (!srv) return;
+    /* Strict canonical lock order (gen_mu -> eng_rwlock): synchronizes with both
+     * gen_mu readers (chat/idle handlers) and eng_rwlock readers (q4_http_get_adpf). */
+    pthread_mutex_lock(&srv->gen_mu);
     pthread_rwlock_wrlock(&srv->eng_rwlock);
     srv->adpf = adpf;
     pthread_rwlock_unlock(&srv->eng_rwlock);
+    pthread_mutex_unlock(&srv->gen_mu);
 }
 
 struct q4_adpf_hint *q4_http_get_adpf(const q4_http_server_t *srv) {

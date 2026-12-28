@@ -2154,9 +2154,222 @@ def run_audit(
         "missing_asm_symbols": missing_asm_syms,
         "failures": failures,
         "families": family_reports,
+        "arch": arch_label,
+        "all_functions": [
+            {
+                "name": f.name,
+                "stack_frame_bytes": f.allocframe_bytes,
+                "spills": f.inner_spills + f.outer_spills,
+                "inner_spills": f.inner_spills,
+                "hw_loops": len(f.hw_loops),
+                "is_hot": bool(f.families or f.from_asm_source),
+            }
+            for f in func_audits
+        ],
         "hot_functions": [asdict(f) for f in func_audits if f.families or f.from_asm_source or f.inner_vector_spills > 0 or f.status == "FAIL"],
     }
     return passed, report, md
+
+
+BASELINE_SCHEMA_VERSION = 1
+
+
+def _extract_symbol_metrics(report: Dict[str, object]) -> Dict[str, Dict[str, int]]:
+    """Build deterministic {symbol: {stack_frame_bytes, spills, hw_loops}} map from audit report."""
+    metrics: Dict[str, Dict[str, int]] = {}
+    all_funcs = report.get("all_functions", [])
+    if not isinstance(all_funcs, list):
+        return metrics
+    for fn in all_funcs:
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        metrics[name] = {
+            "stack_frame_bytes": int(fn.get("stack_frame_bytes", 0)),
+            "spills": int(fn.get("spills", 0)),
+            "hw_loops": int(fn.get("hw_loops", 0)),
+        }
+    return metrics
+
+
+def _load_baseline_file(baseline_path: Path) -> Tuple[Optional[Dict[str, object]], Optional[str]]:
+    if not baseline_path.is_file():
+        return None, f"FAIL(baseline-missing): baseline file not found: {baseline_path}"
+    try:
+        raw = baseline_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception as exc:
+        return None, f"FAIL(baseline-invalid): cannot parse baseline JSON {baseline_path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"FAIL(baseline-invalid): root of {baseline_path} must be a JSON object"
+    if data.get("schema_version") != BASELINE_SCHEMA_VERSION:
+        return None, (
+            f"FAIL(baseline-invalid): unsupported schema_version={data.get('schema_version')!r} "
+            f"(expected {BASELINE_SCHEMA_VERSION})"
+        )
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return None, f"FAIL(baseline-invalid): missing 'entries' object in {baseline_path}"
+    for arch_k, arch_v in entries.items():
+        if arch_k not in SUPPORTED_ARCHES or not isinstance(arch_v, dict):
+            return None, f"FAIL(baseline-invalid): invalid arch key {arch_k!r} (allowed: {sorted(SUPPORTED_ARCHES)})"
+    return data, None
+
+
+def evaluate_baseline_ratchet(
+    report: Dict[str, object],
+    baseline_path: Path,
+    arch: str,
+    object_name: str,
+    update: bool = False,
+    allow_growth: bool = False,
+) -> Tuple[bool, List[str], List[str], List[str]]:
+    """Evaluate (or monotonically ratchet) arch-scoped ASM metrics against baseline JSON.
+
+    Keyed strictly by (arch: v79|v81|v85, object, symbol) tracking:
+      - stack_frame_bytes (lower is better; growth => FAIL(regression))
+      - spills            (lower is better; growth => FAIL(regression))
+      - hw_loops          (higher is better; drop  => FAIL(regression))
+
+    Returns: (passed, failures, stale_hints, improvement_hints).
+    """
+    failures: List[str] = []
+    stale_hints: List[str] = []
+    improvement_hints: List[str] = []
+
+    if arch not in SUPPORTED_ARCHES:
+        failures.append(
+            f"FAIL(baseline-arch): arch {arch!r} is not in supported set {sorted(SUPPORTED_ARCHES)}"
+        )
+        return False, failures, stale_hints, improvement_hints
+
+    cur_syms = _extract_symbol_metrics(report)
+    data: Optional[Dict[str, object]] = None
+    if baseline_path.exists():
+        data, load_err = _load_baseline_file(baseline_path)
+        if load_err:
+            failures.append(load_err)
+            return False, failures, stale_hints, improvement_hints
+    elif not update:
+        failures.append(f"FAIL(baseline-missing): baseline file not found: {baseline_path}")
+        return False, failures, stale_hints, improvement_hints
+    else:
+        data = {
+            "schema_version": BASELINE_SCHEMA_VERSION,
+            "license": "Apache-2.0",
+            "entries": {},
+        }
+
+    assert data is not None
+    entries = data["entries"]
+    assert isinstance(entries, dict)
+    arch_map = entries.get(arch)
+    obj_base: Optional[Dict[str, Dict[str, int]]] = None
+    if isinstance(arch_map, dict) and isinstance(arch_map.get(object_name), dict):
+        obj_base = arch_map[object_name]
+
+    if obj_base is None:
+        if not update:
+            failures.append(
+                f"FAIL(baseline-missing): no baseline entry for (arch={arch}, object={object_name}) "
+                f"in {baseline_path} (run with --update-baseline to seed)"
+            )
+            return False, failures, stale_hints, improvement_hints
+        # First-time seed for this (arch, object)
+        new_obj = {k: cur_syms[k] for k in sorted(cur_syms)}
+        entries.setdefault(arch, {})[object_name] = new_obj
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        return True, failures, stale_hints, improvement_hints
+
+    # Compare every symbol in scanned (arch, object) against its baseline record
+    for sym in sorted(cur_syms):
+        cm = cur_syms[sym]
+        if sym in obj_base:
+            bm = obj_base[sym]
+            if not isinstance(bm, dict):
+                failures.append(f"FAIL(baseline-invalid): corrupt symbol record ({arch}, {object_name}, {sym})")
+                continue
+            b_frame = int(bm.get("stack_frame_bytes", 0))
+            b_spill = int(bm.get("spills", 0))
+            b_loops = int(bm.get("hw_loops", 0))
+
+            if cm["stack_frame_bytes"] > b_frame:
+                failures.append(
+                    f"FAIL(regression) [{arch}/{object_name}:{sym}] stack_frame_bytes grew "
+                    f"{b_frame} -> {cm['stack_frame_bytes']} B (+{cm['stack_frame_bytes'] - b_frame} B)"
+                )
+            elif cm["stack_frame_bytes"] < b_frame:
+                improvement_hints.append(
+                    f"IMPROVED [{arch}/{object_name}:{sym}] stack_frame_bytes {b_frame} -> {cm['stack_frame_bytes']} B"
+                )
+
+            if cm["spills"] > b_spill:
+                failures.append(
+                    f"FAIL(regression) [{arch}/{object_name}:{sym}] spills grew "
+                    f"{b_spill} -> {cm['spills']} (+{cm['spills'] - b_spill})"
+                )
+            elif cm["spills"] < b_spill:
+                improvement_hints.append(
+                    f"IMPROVED [{arch}/{object_name}:{sym}] spills {b_spill} -> {cm['spills']}"
+                )
+
+            if cm["hw_loops"] < b_loops:
+                failures.append(
+                    f"FAIL(regression) [{arch}/{object_name}:{sym}] hw_loops dropped "
+                    f"{b_loops} -> {cm['hw_loops']}"
+                )
+            elif cm["hw_loops"] > b_loops:
+                improvement_hints.append(
+                    f"IMPROVED [{arch}/{object_name}:{sym}] hw_loops {b_loops} -> {cm['hw_loops']}"
+                )
+        else:
+            # Fail-closed on any brand-new symbol introducing spills or oversized frame
+            if cm["spills"] > 0:
+                failures.append(
+                    f"FAIL(regression) [{arch}/{object_name}:{sym}] new symbol introduces {cm['spills']} spill(s)"
+                )
+            if cm["stack_frame_bytes"] >= HOT_ALLOCFRAME_LIMIT_BYTES:
+                failures.append(
+                    f"FAIL(regression) [{arch}/{object_name}:{sym}] new symbol stack_frame_bytes="
+                    f"{cm['stack_frame_bytes']} B >= {HOT_ALLOCFRAME_LIMIT_BYTES} B"
+                )
+
+    # Stale-pruning hints STRICTLY scoped to the scanned (arch, object) — never touch other arches!
+    for sym in sorted(obj_base):
+        if sym not in cur_syms:
+            stale_hints.append(
+                f"STALE-PRUNE [{arch}/{object_name}:{sym}] no longer present in scanned ELF "
+                "(re-run with --update-baseline to prune)"
+            )
+
+    if update:
+        if failures and not allow_growth:
+            failures.append(
+                "Refusing to overwrite baseline on regression (pass --allow-baseline-growth only with explicit approval)"
+            )
+            return False, failures, stale_hints, improvement_hints
+        # Monotonically shrink/ratchet ONLY this (arch, object), leaving all other arches untouched!
+        next_obj: Dict[str, Dict[str, int]] = {}
+        for sym in sorted(cur_syms):
+            cm = cur_syms[sym]
+            if sym in obj_base and not allow_growth:
+                bm = obj_base[sym]
+                next_obj[sym] = {
+                    "stack_frame_bytes": min(cm["stack_frame_bytes"], int(bm.get("stack_frame_bytes", cm["stack_frame_bytes"]))),
+                    "spills": min(cm["spills"], int(bm.get("spills", cm["spills"]))),
+                    "hw_loops": max(cm["hw_loops"], int(bm.get("hw_loops", cm["hw_loops"]))),
+                }
+            else:
+                next_obj[sym] = dict(cm)
+        entries.setdefault(arch, {})[object_name] = next_obj
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        baseline_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        return True, [], stale_hints, improvement_hints
+
+    return len(failures) == 0, failures, stale_hints, improvement_hints
 
 
 def run_self_test() -> int:
@@ -2550,7 +2763,71 @@ Disassembly of section .text:
         se_s, _ = audit_dsp_sources_errata(td_p, strict_vextract=True)
         assert len(se_s) == 3, se_s
 
-    print("[PASS] check_asm.py self-test: all 44 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76).")
+        # Track 4.2-9C: Arch-scoped ratcheting --baseline self-tests
+        base_p = td_p / "asm_baseline.json"
+        # 1. Fail-closed when baseline file missing (without --update-baseline)
+        b_ok, b_fail, _, _ = evaluate_baseline_ratchet(rep, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert not b_ok and any("FAIL(baseline-missing)" in f for f in b_fail), b_fail
+
+        # 2. Seed v81 and v79 independently via --update-baseline
+        ok_v79_seed, rep_v79_seed, _ = run_audit(clean_disasm, hdr_v79, "libq4_dsp_skel_v79.so", expected_arch="v79")
+        assert ok_v79_seed
+        s1_ok, s1_f, _, _ = evaluate_baseline_ratchet(rep, base_p, "v81", "libq4_dsp_skel.so", update=True)
+        s2_ok, s2_f, _, _ = evaluate_baseline_ratchet(rep_v79_seed, base_p, "v79", "libq4_dsp_skel_v79.so", update=True)
+        assert s1_ok and not s1_f and s2_ok and not s2_f, (s1_f, s2_f)
+
+        # 3. Clean verify against seeded baseline passes; missing v85 fails closed
+        v_ok, v_f, v_st, _ = evaluate_baseline_ratchet(rep, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert v_ok and not v_f and not v_st, (v_f, v_st)
+        m_ok, m_f, _, _ = evaluate_baseline_ratchet(rep, base_p, "v85", "libq4_dsp_skel_v85.so", update=False)
+        assert not m_ok and any("FAIL(baseline-missing)" in f for f in m_f), m_f
+
+        # 4. Frame growth => FAIL(regression); spill growth => FAIL(regression); hw_loops drop => FAIL(regression)
+        grown_disasm = clean_disasm.replace(
+            "00001000 <hvx_dequant_iq3xxs_gemv>:\n",
+            "00001000 <hvx_dequant_iq3xxs_gemv>:\n"
+            "    0ffc:\t00 c0 9d a0\ta09dc000 { \tallocframe(#0x100) }\n",
+        )
+        _, rep_grow, _ = run_audit(grown_disasm, hdr_v81, "libq4_dsp_skel.so", expected_arch="v81")
+        g_ok, g_f, _, _ = evaluate_baseline_ratchet(rep_grow, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert not g_ok and any("FAIL(regression)" in f and "stack_frame_bytes" in f for f in g_f), g_f
+        # Refuses --update-baseline on regression without --allow-baseline-growth
+        gu_ok, gu_f, _, _ = evaluate_baseline_ratchet(rep_grow, base_p, "v81", "libq4_dsp_skel.so", update=True)
+        assert not gu_ok and any("FAIL(regression)" in f for f in gu_f), gu_f
+
+        _, rep_os_b, _ = run_audit(outer_spill_disasm, hdr_v81, "libq4_dsp_skel.so", expected_arch="v81")
+        sp_ok, sp_f, _, _ = evaluate_baseline_ratchet(rep_os_b, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert not sp_ok and any("FAIL(regression)" in f and "spills" in f for f in sp_f), sp_f
+
+        nolp_disasm = clean_disasm.replace("loop0(0x1204,r2)", "nop").replace(":endloop0", "")
+        _, rep_nolp, _ = run_audit(nolp_disasm, hdr_v81, "libq4_dsp_skel.so", expected_arch="v81")
+        lp_ok, lp_f, _, _ = evaluate_baseline_ratchet(rep_nolp, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert not lp_ok and any("FAIL(regression)" in f and "hw_loops" in f for f in lp_f), lp_f
+
+        # 5. Stale-pruning hint strictly scoped to scanned arch (v79 entry untouched!) + monotonic shrink
+        # Allow growth once to seed 0x100 frame on v81, then verify shrinking back to 0 ratchets cleanly
+        ag_ok, ag_f, _, _ = evaluate_baseline_ratchet(
+            rep_grow, base_p, "v81", "libq4_dsp_skel.so", update=True, allow_growth=True
+        )
+        assert ag_ok and not ag_f, ag_f
+        # Inject a stale symbol into v81 ONLY and confirm v79 stays untouched when scanning v81
+        bdata = json.loads(base_p.read_text(encoding="utf-8"))
+        bdata["entries"]["v81"]["libq4_dsp_skel.so"]["obsolete_sym"] = {"stack_frame_bytes": 64, "spills": 0, "hw_loops": 0}
+        bdata["entries"]["v79"]["libq4_dsp_skel_v79.so"]["v79_only_sym"] = {"stack_frame_bytes": 64, "spills": 0, "hw_loops": 0}
+        base_p.write_text(json.dumps(bdata, indent=2) + "\n", encoding="utf-8", newline="\n")
+        sh_ok, sh_f, sh_st, sh_imp = evaluate_baseline_ratchet(rep, base_p, "v81", "libq4_dsp_skel.so", update=False)
+        assert sh_ok and not sh_f, sh_f
+        assert any("obsolete_sym" in h for h in sh_st) and not any("v79_only_sym" in h for h in sh_st), sh_st
+        assert any("stack_frame_bytes 256 -> 0" in h for h in sh_imp), sh_imp
+        # Monotonic ratchet update prunes obsolete_sym in v81 and shrinks frame 256->0 while preserving v79!
+        rt_ok, rt_f, _, _ = evaluate_baseline_ratchet(rep, base_p, "v81", "libq4_dsp_skel.so", update=True)
+        assert rt_ok and not rt_f, rt_f
+        bdata_after = json.loads(base_p.read_text(encoding="utf-8"))
+        assert "obsolete_sym" not in bdata_after["entries"]["v81"]["libq4_dsp_skel.so"]
+        assert bdata_after["entries"]["v81"]["libq4_dsp_skel.so"]["hvx_dequant_iq3xxs_gemv"]["stack_frame_bytes"] == 0
+        assert "v79_only_sym" in bdata_after["entries"]["v79"]["libq4_dsp_skel_v79.so"]
+
+    print("[PASS] check_asm.py self-test: all 55 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
     return 0
 
 
@@ -2573,6 +2850,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dump-disasm", help="Save raw disassembly output to this path")
     ap.add_argument("--json", dest="json_out", help="Write full JSON audit report to this path")
     ap.add_argument("--markdown", dest="md_out", help="Write Markdown audit summary to this path")
+    ap.add_argument("--baseline", help="Path to arch-scoped ratcheting baseline JSON (fail-closed on regression/missing)")
+    ap.add_argument("--update-baseline", action="store_true", help="Monotonically ratchet/update --baseline for scanned (arch, object) only")
+    ap.add_argument("--allow-baseline-growth", action="store_true", help="With --update-baseline: allow deliberate baseline growth")
+    ap.add_argument("--object-name", help="Override object filename key for --baseline (default: basename of ELF/--disasm)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit")
     args = ap.parse_args(argv)
 
@@ -2615,6 +2896,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_hot_patterns=args.hot,
         expected_arch=args.arch,
     )
+
+    if args.baseline:
+        obj_key = args.object_name if args.object_name else Path(target_label).name
+        arch_key = str(report.get("arch", "v81"))
+        b_ok, b_failures, b_stale, b_impr = evaluate_baseline_ratchet(
+            report,
+            Path(args.baseline),
+            arch=arch_key,
+            object_name=obj_key,
+            update=args.update_baseline,
+            allow_growth=args.allow_baseline_growth,
+        )
+        report["baseline"] = {
+            "path": args.baseline,
+            "arch": arch_key,
+            "object": obj_key,
+            "passed": b_ok,
+            "failures": b_failures,
+            "stale_hints": b_stale,
+            "improvement_hints": b_impr,
+        }
+        if b_stale:
+            md += "\n### Baseline Stale-Pruning Hints\n\n" + "\n".join(f"- {h}" for h in b_stale) + "\n"
+        if b_impr:
+            md += "\n### Baseline Ratchet Improvements\n\n" + "\n".join(f"- {h}" for h in b_impr) + "\n"
+        if not b_ok:
+            passed = False
+            report["passed"] = False
+            report["failures"].extend(b_failures)
 
     print(md)
     if report["failures"]:

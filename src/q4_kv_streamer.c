@@ -30,6 +30,9 @@
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 typedef struct kvs_gather_job {
     uint32_t        qsa_idx;
@@ -210,7 +213,7 @@ static const char *kvs_resolve_temp_dir(void) {
 
 static int kvs_open_exclusive_nofollow(const char *path, bool want_o_direct, bool *out_o_direct) {
     if (out_o_direct) *out_o_direct = false;
-    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
+    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
 #if O_DIRECT != 0
     if (want_o_direct) {
         int fd = open(path, base_flags | O_DIRECT, 0600);
@@ -639,10 +642,17 @@ int q4_kv_streamer_write_block(q4_kv_streamer_t *ks,
             rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
         } else if (!ks->unlinked_on_open) {
             close(ks->fd);
-            ks->fd = open(ks->backing_path, O_CREAT | O_RDWR, 0600);
+            ks->fd = -1;
             ks->o_direct_active = false;
-            if (ks->fd >= 0) {
-                rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
+            int nfd = open(ks->backing_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (nfd >= 0) {
+                struct stat st;
+                if (fstat(nfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    close(nfd);
+                } else {
+                    ks->fd = nfd;
+                    rc = kvs_pwrite_exact(ks->fd, ks->write_bounce, ks->blk8_disk_bytes, off);
+                }
             }
         }
 #endif

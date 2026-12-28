@@ -5155,7 +5155,11 @@ static int lsc_build_active_locked(const q4_lsc_t *lsc,
                                    uint32_t *out_n_tokens) {
     uint64_t total = 0ULL;
     for (uint32_t i = lsc->active_start_idx; i < lsc->n_recs; i++) {
-        total += lsc->recs[i].n_tokens;
+        total += (uint64_t)lsc->recs[i].n_tokens;
+        if (total > (uint64_t)UINT32_MAX ||
+            total > (uint64_t)(SIZE_MAX / sizeof(int32_t))) {
+            return -1;
+        }
     }
     if (total == 0ULL) {
         *out_tokens   = NULL;
@@ -5404,11 +5408,11 @@ void q4_lsc_get_stats(const q4_lsc_t *lsc, q4_lsc_stats_t *out) {
     out->needs_reprefill      = lsc->needs_reprefill;
     if (lsc->active_start_idx < lsc->n_recs) {
         out->active_epoch_records = lsc->n_recs - lsc->active_start_idx;
-        uint32_t toks = 0u;
+        uint64_t toks64 = 0ULL;
         for (uint32_t i = lsc->active_start_idx; i < lsc->n_recs; i++) {
-            toks += lsc->recs[i].n_tokens;
+            toks64 += (uint64_t)lsc->recs[i].n_tokens;
         }
-        out->active_epoch_tokens = toks;
+        out->active_epoch_tokens = (toks64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)toks64;
     }
     pthread_mutex_unlock((pthread_mutex_t *)&lsc->mu);
 }

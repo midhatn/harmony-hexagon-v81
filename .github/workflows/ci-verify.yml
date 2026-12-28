@@ -43,6 +43,9 @@ jobs:
           python3 -B tests/run_v30_release_gate.py --selftest
           python3 -B tests/run_v20_release_gate.py --selftest
           python3 -B tests/check_asm.py --self-test
+          python3 -B tests/check_harmony_perf_lint.py --self-test
+          python3 -B tests/check_harmony_perf_lint.py
+          python3 -B -m unittest -v tests/test_termux_launch.py
           python3 -B scripts/package_native_debug_symbols.py --selftest
           python3 -B tools/q4_fastpush.py --selftest
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
@@ -192,6 +195,7 @@ jobs:
           }
           fail=0
           run_suite "LLM Host"        "./src/build/test_host_unit"         bash src/build_host.sh cpu               || fail=1
+          run_suite "LLM Guard #300"  "./src/build/test_v42_srv_perf_guard" true                                    || fail=1
           run_suite "Image Studio"    "./src_img/build/test_img_host_unit" bash src_img/build_img_host.sh cpu       || fail=1
           run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"      bash src_ocr/build_ocr_host.sh cpu       || fail=1
           run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"  bash src_audio/build_audio.sh cpu        || fail=1
