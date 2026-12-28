@@ -1762,7 +1762,7 @@ static __attribute__((noinline)) float tq_hvx_exp32_store(HVX_Vector y_sf, float
     HVX_Vector t = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(y_sf, vlog2e));
     HVX_Vector kw = Q6_Vw_equals_Vsf(t); /* truncation toward zero; t >= 0 */
     HVX_Vector ksf = Q6_Vsf_equals_Vw(kw);
-    HVX_Vector f = Q6_Vsf_vsub_VsfVsf(t, ksf);
+    HVX_Vector f = tq_vsub_sf(t, ksf);
     HVX_Vector x = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(f, vln2));
     /* Horner degree 10 for exp(-x) = sum_{n=0}^{10} (-1)^n x^n / n!. */
     HVX_Vector p = tq_vsplat_f32(1.0f / 3628800.0f);
@@ -1815,7 +1815,8 @@ static void tq_online_softmax_tile(const float *scores,
         float ybuf[Q4_TQ_ATTN_TILE] __attribute__((aligned(128)));
         for (uint32_t i = 0u; i < cnt; ++i) {
             float y = m_new - scores[i];
-            if (y > 88.0f) y = 88.0f;
+            if (!(y >= 0.0f)) y = (y < 0.0f) ? 0.0f : 88.0f; /* clamps <0 to 0 and NaN to 88 */
+            else if (y > 88.0f) y = 88.0f;
             ybuf[i] = y;
         }
         l_tile = tq_hvx_exp32_store(tq_vload_u(ybuf), out_p);
@@ -1823,7 +1824,9 @@ static void tq_online_softmax_tile(const float *scores,
 #endif
     for (uint32_t i = 0u; i < cnt; ++i) {
         float d = scores[i] - m_new;
-        float p = (d < -88.0f) ? 0.0f : expf(d);
+        float p;
+        if (!(d <= 0.0f)) p = (d > 0.0f) ? 1.0f : 0.0f; /* clamps >0 to 1 and NaN to 0 */
+        else p = (d < -88.0f) ? 0.0f : expf(d);
         out_p[i] = p;
         l_tile += p;
     }
