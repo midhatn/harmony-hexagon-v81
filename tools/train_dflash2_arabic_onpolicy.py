@@ -491,6 +491,53 @@ def select_compute_dtype(device: "torch.device") -> "torch.dtype":
     return torch.bfloat16 if major >= 8 else torch.float16
 
 
+def resolve_transformer_layers(model: Any) -> Any:
+    """Resolve transformer decoder layers across Qwen4 VLM (`model.language_model.layers`) and CausalLM."""
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", inner)
+    layers = getattr(lm, "layers", None)
+    if layers is None:
+        raise AttributeError("Could not locate decoder layers on target model")
+    return layers
+
+
+def attach_post_hc_tap_hook(
+    layer: Any,
+    captured_taps: Dict[int, Any],
+    layer_idx: int,
+    *,
+    hidden_dim: int = 2048,
+) -> Any:
+    """
+    Attach a forward pre-hook capturing the exact post-`attn_hyper_connection` `block_input`
+    (`[B, S, hidden_dim]`) entering `linear_attn.in_proj_qkv` on GDN layers `[20,24,28,32,36]`
+    (or `self_attn.q_proj` on QSA layers), matching `gate4_dflash2_v5_ceiling.attach_block_input_tap_hook`
+    and `dsp/q4_engine.c` (never hooking the outer 4-stream `[B, S, 8192]` HC layer input).
+    """
+    target_mod = None
+    la = getattr(layer, "linear_attn", None)
+    sa = getattr(layer, "self_attn", None)
+    if la is not None:
+        target_mod = getattr(la, "in_proj_qkv", None) or la
+    elif sa is not None:
+        target_mod = getattr(sa, "q_proj", None) or sa
+    if target_mod is None:
+        raise AttributeError(
+            f"Layer {layer_idx} has neither linear_attn nor self_attn for post-HC block_input tap capture"
+        )
+
+    def _cap_pre_hook(_mod: Any, hook_args: Tuple[Any, ...], hook_kwargs: Dict[str, Any]) -> None:
+        x_blk = hook_args[0] if len(hook_args) > 0 else hook_kwargs["hidden_states"]
+        t = x_blk.detach().to(dtype=torch.bfloat16, device="cpu")
+        if int(t.shape[-1]) != int(hidden_dim):
+            raise ValueError(
+                f"Layer {layer_idx}: expected post-HC block_input dim {hidden_dim}, got {tuple(t.shape)}"
+            )
+        captured_taps[layer_idx] = t
+
+    return target_mod.register_forward_pre_hook(_cap_pre_hook, with_kwargs=True)
+
+
 def cmd_rollout(args: argparse.Namespace) -> int:
     if not HAVE_TORCH:
         raise RuntimeError("PyTorch is required for `rollout` subcommand")
@@ -528,19 +575,15 @@ def cmd_rollout(args: argparse.Namespace) -> int:
     )
     model.eval()
 
-    # Register exact block_input tap hooks at layers [20, 24, 28, 32, 36]
+    # Register exact post-HC `[B, S, hidden_dim]` block_input tap hooks at layers [20, 24, 28, 32, 36]
     captured_taps: Dict[int, torch.Tensor] = {}
     hooks = []
-    layers = model.model.layers
-
-    def _make_pre_hook(layer_idx: int):
-        def _hook(_module: Any, inputs: Tuple[Any, ...]) -> None:
-            h = inputs[0]
-            captured_taps[layer_idx] = h.detach().to(dtype=torch.bfloat16, device="cpu")
-        return _hook
+    layers = resolve_transformer_layers(model)
+    cfg_obj = getattr(getattr(model, "config", None), "text_config", getattr(model, "config", None))
+    hidden_dim = int(getattr(cfg_obj, "hidden_size", 2048))
 
     for li in TAP_LAYERS_0BASED:
-        hooks.append(layers[li].register_forward_pre_hook(_make_pre_hook(li)))
+        hooks.append(attach_post_hc_tap_hook(layers[li], captured_taps, li, hidden_dim=hidden_dim))
 
     mgr = StreamingShardManager(tmp_dir, shard_tokens=args.shard_tokens, min_free_gb=args.min_free_tmp_gb)
     shard_records: List[Dict[str, Any]] = []
@@ -829,6 +872,34 @@ def run_self_test() -> int:
         g1 = float(logits.grad[1].abs().sum().item())
         _assert(abs((g0 / g1) - 1.5) < 1e-4, f"Arabic 1.5x gradient weighting exact (ratio={g0 / g1:.5f})")
         _assert(abs(info["ar_frac"] - 0.5) < 1e-6, "ar_frac == 0.50")
+
+        # Post-HC `[B, S, 2048]` block_input tap hook test (rejects 4-stream `[B, S, 8192]`)
+        class _MockGdn(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.in_proj_qkv = nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.in_proj_qkv(x)
+
+        class _MockHcLayer(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.hc_down = nn.Linear(4 * d, d, bias=False)
+                self.linear_attn = _MockGdn(d)
+
+            def forward(self, x_4stream: torch.Tensor) -> torch.Tensor:
+                return self.linear_attn(self.hc_down(x_4stream))
+
+        mock_layer = _MockHcLayer(16)
+        taps_cap: Dict[int, torch.Tensor] = {}
+        hh = attach_post_hc_tap_hook(mock_layer, taps_cap, 20, hidden_dim=16)
+        try:
+            _ = mock_layer(torch.randn(1, 5, 64))
+        finally:
+            hh.remove()
+        _assert(20 in taps_cap and tuple(taps_cap[20].shape) == (1, 5, 16), "post-HC hook captures [B,S,D] not [B,S,4D]")
+        _assert(taps_cap[20].dtype == torch.bfloat16, "captured post-HC tap stored as bf16")
     else:
         base_st = {
             "layers.0.q_proj.weight": [0.0, 0.0, 0.0, 0.0],
