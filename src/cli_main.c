@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_perf_state.h"
 #include "q4_engram_hotpin.h"
 #include "q4_v8_orchestrator.h"
 #include "q4_v8_endpoints.h"
@@ -103,7 +104,8 @@ static void print_usage(const char *prog) {
         "  --serve                     Run HTTP server + embedded dark mobile UI\n"
         "  --host <ip>                 Bind address (default: 127.0.0.1)\n"
         "  --port <port>               Bind port (default: 8080)\n"
-        "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open)\n"
+        "  --api-key <key>             Opt-in Bearer API key for /v1/* endpoints (default: open; env HARMONY_API_KEY)\n"
+        "  --strict-fastpath           Fail non-zero on unexpected NPU/NEON slow-path fallback (env HARMONY_STRICT_FASTPATH=1)\n"
         "  --v8-reflex-fastpath        Opt-in Harmony V8 Tier-0 bilingual reflex bypass (<1 ms, 0 NPU; def: off)\n"
         "  --auto-effort               Opt-in Harmony V8 bilingual fail-upward auto reasoning_effort (def: off)\n"
         "  --v8-noise-gate             Opt-in Harmony V8 Regime-3 prefill ambient noise filter (def: off)\n"
@@ -289,6 +291,65 @@ static bool cli_tok_cb(void *user, int32_t token_id, int kind,
     }
     c->last_kind = kind;
     return !q4_signal_stop_requested();
+}
+
+/* Track 4.2-9A: Cold run-end typed [q4:perf] fast-path telemetry helper (zero hot-loop overhead). */
+static int cli_emit_llm_perf_state(const q4_engine_t *eng,
+                                   const q4_engine_config_t *ecfg,
+                                   bool strict_fastpath) {
+    if (!eng || !ecfg) return 0;
+    const q4_hw_info_t *hw = q4_engine_hw_info(eng);
+    q4_perf_state_t ps;
+    q4_perf_state_init(&ps, Q4_PERF_PILLAR_LLM, strict_fastpath);
+
+    const bool is_cpu_ref = ecfg->cpu_ref_mode || !hw ||
+                            strcmp(hw->backend, "cpu-ref") == 0;
+    if (is_cpu_ref) {
+        q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_OFF_CPU_REF);
+        q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_OFF_CPU_REF);
+        q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8, Q4_PERF_OFF_CPU_REF);
+        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC, Q4_PERF_OFF_CPU_REF);
+    } else if (ecfg->dsp_ref_c_kernels) {
+        q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_OFF_USER_FLAG);
+        q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_OFF_USER_FLAG);
+        q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8, Q4_PERF_OFF_USER_FLAG);
+        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC,
+                          ecfg->no_dmabuf_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG);
+    } else {
+        q4_perf_state_set(&ps, Q4_PERF_HMX_MOE,
+                          hw->hmx_enabled ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
+        q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE,
+                          hw->hmx_enabled ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
+        q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8,
+                          (hw->hvx_128b_units > 0u) ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
+        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC,
+                          ecfg->no_dmabuf_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG);
+    }
+
+    if (q4_engine_has_frspec(eng)) {
+        q4_perf_state_set(&ps, Q4_PERF_DF2_FRSPEC, Q4_PERF_ON);
+    } else {
+        q4_perf_state_set(&ps, Q4_PERF_DF2_FRSPEC, Q4_PERF_OFF_MISSING_SIDECAR);
+    }
+
+    q4_engine_moe_policy_telemetry_t mt;
+    memset(&mt, 0, sizeof(mt));
+    q4_engine_get_moe_policy_telemetry(eng, &mt);
+    q4_perf_state_set(&ps, Q4_PERF_PDLRU_GSP,
+                      (mt.ace_gsp_loaded || mt.pdlru_promotions > 0ULL || mt.ace_experts_skipped > 0ULL)
+                          ? Q4_PERF_ON : Q4_PERF_OFF_NOT_APPLICABLE);
+
+    uint64_t scalar_fb = 0ULL;
+    q4_expert_cache_t *ec = q4_engine_ecache((q4_engine_t *)eng);
+    if (ec) {
+        q4_expert_cache_stats_t ecs;
+        q4_ecache_get_stats(ec, &ecs);
+        if (!is_cpu_ref && !ecfg->dsp_ref_c_kernels) {
+            scalar_fb = ecs.t2_scalar_fallback_calls;
+        }
+    }
+    q4_perf_state_record_anomalies(&ps, scalar_fb, 0ULL, 0ULL, 0ULL);
+    return q4_perf_state_emit_and_check(&ps, stderr);
 }
 
 static void print_timings_line(const q4_turn_timings_t *t, bool color) {
@@ -989,6 +1050,7 @@ int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     uint16_t port = 8080;
     const char *api_key = NULL;
+    bool strict_fastpath = false;
     bool v8_reflex_explicit = false, v8_reflex_val = false;
     bool v8_auto_effort_explicit = false, v8_auto_effort_val = false;
     bool v8_noise_gate_explicit = false, v8_noise_gate_val = false;
@@ -1026,6 +1088,13 @@ int main(int argc, char **argv) {
     char env_frspec_buf[1024];
     env_frspec_buf[0] = '\0';
     {
+        const char *env_api_key = getenv("HARMONY_API_KEY");
+        if (env_api_key && env_api_key[0]) {
+            api_key = env_api_key;
+        }
+        if (q4_perf_strict_from_env()) {
+            strict_fastpath = true;
+        }
         const char *env_lru_mb = getenv("HARMONY_ENGRAM_LRU_MB");
         if (env_lru_mb && env_lru_mb[0]) {
             char *endp = NULL;
@@ -1589,6 +1658,7 @@ int main(int argc, char **argv) {
             port = (uint16_t)pv;
         }
         else if (strcmp(a, "--api-key") == 0) { NEED_ARG(); api_key = argv[++i]; }
+        else if (strcmp(a, "--strict-fastpath") == 0) { strict_fastpath = true; }
         else if (strcmp(a, "--v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = true; }
         else if (strcmp(a, "--no-v8-reflex-fastpath") == 0) { v8_reflex_explicit = true; v8_reflex_val = false; }
         else if (strcmp(a, "--auto-effort") == 0) { v8_auto_effort_explicit = true; v8_auto_effort_val = true; }
@@ -2129,6 +2199,7 @@ int main(int argc, char **argv) {
         }
     } else if (mode_bench) {
         rc = run_bench(eng, &gp, bench_prefill, bench_decode, bench_json);
+        if (cli_emit_llm_perf_state(eng, &ecfg, strict_fastpath) != 0) rc = 1;
     } else if (mode_serve) {
         if (gp.no_adaptive_spec) {
             (void)setenv("Q4_ADAPTIVE_SPEC", "0", 1);
@@ -2534,6 +2605,9 @@ int main(int argc, char **argv) {
             if (sc.last_kind == 1) fputs(use_color ? "\n</think>\033[0m" : "\n</think>", stdout);
             fputc('\n', stdout);
             print_timings_line(&tm, use_color);
+            if (cli_emit_llm_perf_state(eng, &ecfg, strict_fastpath) != 0) {
+                rc = 1;
+            }
             if (pfr == Q4_FINISH_ERROR) {
                 fprintf(stderr, "[q4-npu] ERROR: generation failed (Q4_FINISH_ERROR)\n");
                 rc = 1;

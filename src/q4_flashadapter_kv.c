@@ -58,6 +58,12 @@
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
 #ifndef M_PI
 #define M_PI 3.14159265358979323846264338327950288
 #endif
@@ -2342,6 +2348,7 @@ struct q4_flashadapter_kv {
     fa_layer_state_t  *layers;
 
     /* 4 KiB-aligned Backing UFS Spill File (lazily opened ONLY when seq_len >= min_spill_ctx!) */
+    char               spill_dir[512];
     char               spill_path[512];
     bool               owns_spill_file;
     bool               unlinked_on_open;
@@ -2617,7 +2624,7 @@ static const char *fa_resolve_temp_dir(void) {
 
 static int fa_open_exclusive_nofollow(const char *path, bool want_o_direct, bool *out_o_direct) {
     if (out_o_direct) *out_o_direct = false;
-    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW;
+    const int base_flags = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
 #if O_DIRECT != 0
     if (want_o_direct) {
         int fd = open(path, base_flags | O_DIRECT, 0600);
@@ -3184,6 +3191,8 @@ void q4_fa_config_default(q4_fa_config_t *cfg) {
     cfg->enable_idx_spill           = false;
     cfg->idx_ram_cap_blks_per_layer = 0u;
     cfg->idx_spill_path             = NULL;
+    cfg->persistent_archive         = false;
+    cfg->spill_dir                  = NULL;
 }
 
 int q4_fa_validate_config(const q4_fa_config_t *cfg) {
@@ -3304,6 +3313,9 @@ q4_flashadapter_kv_t *q4_fa_create(const q4_fa_config_t *cfg) {
     if (fa->ht_cap < 8u) fa->ht_cap = 8u;
     fa->ht_mask   = fa->ht_cap - 1u;
 
+    if (cfg->spill_dir && cfg->spill_dir[0]) {
+        snprintf(fa->spill_dir, sizeof(fa->spill_dir), "%s", cfg->spill_dir);
+    }
     if (cfg->spill_path && cfg->spill_path[0]) {
         snprintf(fa->spill_path, sizeof(fa->spill_path), "%s", cfg->spill_path);
         fa->owns_spill_file = !cfg->persistent_archive;
@@ -5490,26 +5502,123 @@ static bool fa_path_has_dotdot(const char *path) {
     return false;
 }
 
-static int fa_open_existing_archive_fd(const char *path,
+static bool fa_resolve_archive_root_dir(const q4_flashadapter_kv_t *fa,
+                                        bool is_idx,
+                                        char *out_dir,
+                                        size_t out_cap) {
+    if (!fa || !out_dir || out_cap < 2u) return false;
+    const char *src_dir = NULL;
+    char derived[512];
+    derived[0] = '\0';
+    if (fa->spill_dir[0]) {
+        src_dir = fa->spill_dir;
+    } else {
+        const char *ref_path = (is_idx && fa->cfg.idx_spill_path && fa->cfg.idx_spill_path[0])
+                             ? fa->cfg.idx_spill_path
+                             : ((fa->cfg.spill_path && fa->cfg.spill_path[0])
+                                ? fa->cfg.spill_path : NULL);
+        if (ref_path) {
+            const char *slash = strrchr(ref_path, '/');
+            if (!slash) {
+                src_dir = ".";
+            } else if (slash == ref_path) {
+                src_dir = "/";
+            } else {
+                size_t dlen = (size_t)(slash - ref_path);
+                if (dlen >= sizeof(derived)) return false;
+                memcpy(derived, ref_path, dlen);
+                derived[dlen] = '\0';
+                src_dir = derived;
+            }
+        } else {
+            src_dir = fa_resolve_temp_dir();
+        }
+    }
+    if (!src_dir || !src_dir[0]) return false;
+    char resolved[PATH_MAX];
+    if (!realpath(src_dir, resolved)) return false;
+    size_t rlen = strlen(resolved);
+    if (rlen == 0u || rlen >= out_cap) return false;
+    memcpy(out_dir, resolved, rlen + 1u);
+    return true;
+}
+
+static bool fa_dir_within_root(const char *dir_real, const char *root_real) {
+    if (!dir_real || !root_real || !dir_real[0] || !root_real[0]) return false;
+    size_t rlen = strlen(root_real);
+    if (rlen == 1u && root_real[0] == '/') return false; /* Never treat filesystem root '/' as confinement dir */
+    if (strncmp(dir_real, root_real, rlen) != 0) return false;
+    return (dir_real[rlen] == '\0' || dir_real[rlen] == '/');
+}
+
+static int fa_open_existing_archive_fd(const q4_flashadapter_kv_t *fa,
+                                       bool is_idx,
+                                       const char *path,
                                        bool want_o_direct,
                                        uint64_t min_bytes,
                                        int *out_fd,
                                        bool *out_o_direct) {
-    if (!path || !path[0] || !out_fd || !out_o_direct) return Q4_FA_ERR_INVALID_ARG;
-    if (fa_path_has_dotdot(path)) return Q4_FA_ERR_TORN_PAGE;
+    if (!fa || !path || !path[0] || !out_fd || !out_o_direct) return Q4_FA_ERR_INVALID_ARG;
+    if (fa_path_has_dotdot(path) || strchr(path, '\\') != NULL) return Q4_FA_ERR_TORN_PAGE;
+
+    char root_real[PATH_MAX];
+    if (!fa_resolve_archive_root_dir(fa, is_idx, root_real, sizeof(root_real))) {
+        return Q4_FA_ERR_TORN_PAGE;
+    }
+
+    char open_dir_real[PATH_MAX];
+    const char *base_name = NULL;
+    const char *last_slash = strrchr(path, '/');
+    if (!last_slash) {
+        /* Single basename: open strictly inside root_real via openat(). */
+        base_name = path;
+        snprintf(open_dir_real, sizeof(open_dir_real), "%s", root_real);
+    } else {
+        base_name = last_slash + 1;
+        size_t plen = (size_t)(last_slash - path);
+        char parent_raw[PATH_MAX];
+        if (plen == 0u || plen >= sizeof(parent_raw)) return Q4_FA_ERR_TORN_PAGE;
+        memcpy(parent_raw, path, plen);
+        parent_raw[plen] = '\0';
+        if (!realpath(parent_raw, open_dir_real)) return Q4_FA_ERR_TORN_PAGE;
+        if (!fa_dir_within_root(open_dir_real, root_real)) return Q4_FA_ERR_TORN_PAGE;
+    }
+
+    if (!base_name || !base_name[0] ||
+        strcmp(base_name, ".") == 0 || strcmp(base_name, "..") == 0 ||
+        strchr(base_name, '/') != NULL) {
+        return Q4_FA_ERR_TORN_PAGE;
+    }
+
+    int dir_fd = open(open_dir_real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) return Q4_FA_ERR_IO;
+    struct stat dst;
+    if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        close(dir_fd);
+        return Q4_FA_ERR_TORN_PAGE;
+    }
+
     int fd = -1;
     bool od = false;
 #if O_DIRECT != 0
     if (want_o_direct) {
-        fd = open(path, O_RDWR | O_DIRECT | O_NOFOLLOW);
+        fd = openat(dir_fd, base_name, O_RDWR | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) od = true;
     }
+#else
+    (void)want_o_direct;
 #endif
     if (fd < 0) {
-        fd = open(path, O_RDWR | O_NOFOLLOW);
-        if (fd < 0) return Q4_FA_ERR_IO;
+        fd = openat(dir_fd, base_name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            int saved_err = errno;
+            close(dir_fd);
+            return (saved_err == ELOOP) ? Q4_FA_ERR_TORN_PAGE : Q4_FA_ERR_IO;
+        }
         od = false;
     }
+    close(dir_fd);
+
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
         (uint64_t)st.st_size < min_bytes) {
@@ -5787,16 +5896,16 @@ int q4_fa_attach_archive_manifest(q4_flashadapter_kv_t *fa,
     int  new_kv_fd = -1, new_idx_fd = -1;
     bool new_kv_od = false, new_idx_od = false;
     if (hdr.next_disk_off > 0ULL) {
-        int orc = fa_open_existing_archive_fd(kv_path, fa->cfg.use_o_direct, hdr.next_disk_off,
-                                              &new_kv_fd, &new_kv_od);
+        int orc = fa_open_existing_archive_fd(fa, false, kv_path, fa->cfg.use_o_direct,
+                                              hdr.next_disk_off, &new_kv_fd, &new_kv_od);
         if (orc != Q4_FA_OK) {
             pthread_mutex_unlock(&fa->mu);
             return orc;
         }
     }
     if (hdr.idx_next_disk_off > 0ULL) {
-        int orc = fa_open_existing_archive_fd(idx_path, fa->cfg.use_o_direct, hdr.idx_next_disk_off,
-                                              &new_idx_fd, &new_idx_od);
+        int orc = fa_open_existing_archive_fd(fa, true, idx_path, fa->cfg.use_o_direct,
+                                              hdr.idx_next_disk_off, &new_idx_fd, &new_idx_od);
         if (orc != Q4_FA_OK) {
             if (new_kv_fd >= 0) close(new_kv_fd);
             pthread_mutex_unlock(&fa->mu);

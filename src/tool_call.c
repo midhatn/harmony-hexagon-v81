@@ -1798,10 +1798,9 @@ static bool find_embedded_func_end(const char *buf, size_t len, size_t fn_off,
     }
     size_t depth = 1u;
     size_t scan = (size_t)((gt + 2) - buf);
-    while (scan < len) {
-        const char *p_open  = find_mem(buf + scan, len - scan, "<function=", 10u);
-        const char *p_close = find_mem(buf + scan, len - scan, "</function>", 11u);
-        if (!p_close) return false;
+    const char *p_open  = (scan < len) ? find_mem(buf + scan, len - scan, "<function=", 10u) : NULL;
+    const char *p_close = (scan < len) ? find_mem(buf + scan, len - scan, "</function>", 11u) : NULL;
+    while (p_close) {
         if (p_open && p_open < p_close) {
             size_t o_off = (size_t)(p_open - buf);
             const char *ogt = NULL;
@@ -1809,20 +1808,26 @@ static bool find_embedded_func_end(const char *buf, size_t len, size_t fn_off,
                 find_tag_header_end(buf + o_off + 10u, len - (o_off + 10u), &ogt) == 1 && ogt) {
                 depth++;
                 scan = (size_t)((ogt + 2) - buf);
-                continue;
+            } else {
+                scan = o_off + 10u;
             }
-            scan = o_off + 10u;
-            continue;
-        }
-        size_t c_off = (size_t)(p_close - buf);
-        if (c_off == 0u || buf[c_off - 1u] == '\n') {
-            depth--;
-            if (depth == 0u) {
-                *out_after_close = c_off + 11u;
-                return true;
+        } else {
+            size_t c_off = (size_t)(p_close - buf);
+            if (c_off == 0u || buf[c_off - 1u] == '\n') {
+                depth--;
+                if (depth == 0u) {
+                    *out_after_close = c_off + 11u;
+                    return true;
+                }
             }
+            scan = c_off + 11u;
         }
-        scan = c_off + 11u;
+        if (p_open && (size_t)(p_open - buf) < scan) {
+            p_open = (scan < len) ? find_mem(buf + scan, len - scan, "<function=", 10u) : NULL;
+        }
+        if (p_close && (size_t)(p_close - buf) < scan) {
+            p_close = (scan < len) ? find_mem(buf + scan, len - scan, "</function>", 11u) : NULL;
+        }
     }
     return false;
 }
@@ -2449,8 +2454,13 @@ static void det_fsm_step_streaming_ex(q4_tool_detector_t *det, bool end_is_body_
             }
 
             /* Unified </parameter> boundary scanner: holds tentative </parameter>\n</function>
-             * (and inner </parameter>\n<parameter=...> when cur_str_fn_depth > 0) until resolved. */
+             * (and inner </parameter>\n<parameter=...> when cur_str_fn_depth > 0) until resolved.
+             * Maintains (si, sls, eff_depth) incrementally in strictly O(len) time across all
+             * candidates instead of rescanning buf[0..c_off) from 0 per candidate. */
             size_t scan = 0u;
+            size_t si = 0u;
+            bool sls = det->cur_str_at_line_start;
+            uint32_t eff_depth = det->cur_str_fn_depth;
             bool need_more = false;
             size_t hold_from = len;
             bool closed = false;
@@ -2460,35 +2470,44 @@ static void det_fsm_step_streaming_ex(q4_tool_detector_t *det, bool end_is_body_
                 if (!cand) break;
                 size_t c_off = (size_t)(cand - buf);
 
-                /* Compute effective nested <function=...> depth at c_off (including any
-                 * <function=...> / </function> already sitting in buf[0..c_off)). */
-                uint32_t eff_depth = det->cur_str_fn_depth;
-                {
-                    size_t si = 0u;
-                    bool sls = det->cur_str_at_line_start;
-                    while (si < c_off) {
-                        if (sls) {
-                            size_t r = c_off - si;
-                            if (r >= 12u && memcmp(buf + si, "<function=", 10u) == 0) {
-                                const char *gt = NULL;
-                                if (find_tag_header_end(buf + si + 10u, r - 10u, &gt) == 1 && gt) {
+                /* Advance incremental nested <function=...> depth state from si up to c_off. */
+                while (si < c_off) {
+                    if (sls) {
+                        size_t rem_all = len - si;
+                        if (rem_all >= 12u && memcmp(buf + si, "<function=", 10u) == 0) {
+                            const char *gt = NULL;
+                            int hst = find_tag_header_end(buf + si + 10u, rem_all - 10u, &gt);
+                            if (hst == 1 && gt) {
+                                size_t after_hdr = (size_t)((gt + 2) - buf);
+                                if (after_hdr <= c_off) {
                                     eff_depth++;
-                                    si = (size_t)((gt + 2) - buf);
+                                    si = after_hdr;
                                     sls = true;
                                     continue;
                                 }
-                            } else if (r >= 11u && memcmp(buf + si, "</function>", 11u) == 0) {
+                                break;
+                            }
+                            if (hst == 0) break;
+                            sls = false;
+                        } else if (rem_all >= 11u && memcmp(buf + si, "</function>", 11u) == 0) {
+                            if (si + 11u <= c_off) {
                                 if (eff_depth > 0u) eff_depth--;
                                 si += 11u;
                                 sls = false;
                                 continue;
                             }
+                            break;
+                        } else {
+                            sls = false;
                         }
-                        const char *nl = (const char *)memchr(buf + si, '\n', c_off - si);
-                        if (!nl) break;
-                        si = (size_t)((nl + 1) - buf);
-                        sls = true;
                     }
+                    const char *nl = (const char *)memchr(buf + si, '\n', c_off - si);
+                    if (!nl) {
+                        si = c_off;
+                        break;
+                    }
+                    si = (size_t)((nl + 1) - buf);
+                    sls = true;
                 }
 
                 size_t after = c_off + 12u;
@@ -2888,64 +2907,68 @@ static bool find_text_tool_call_end(const char *buf, size_t len, size_t open_pos
 
     size_t depth = 1u;
     size_t scan = body_start;
-    while (scan < len) {
-        const char *p_open  = find_mem(buf + scan, len - scan, "<tool_call>", 11u);
-        const char *p_close = find_mem(buf + scan, len - scan, "</tool_call>", 12u);
-        if (!p_close) return false;
+    const char *p_open  = find_mem(buf + scan, len - scan, "<tool_call>", 11u);
+    const char *p_close = find_mem(buf + scan, len - scan, "</tool_call>", 12u);
+    while (p_close) {
         if (p_open && p_open < p_close) {
             size_t o_off = (size_t)(p_open - buf);
             if (text_has_nested_tool_call_header(buf, len, o_off)) depth++;
             scan = o_off + 11u;
-            continue;
-        }
-        size_t c_off = (size_t)(p_close - buf);
-        if (text_close_has_fn_prefix(buf, body_start, c_off)) {
-            if (depth == 1u) {
-                /* BUG-3: If a bare embedded "</parameter>\n</function>\n</tool_call>" appears
-                 * inside a string arg without an inner "<tool_call>\n<function=", there will be
-                 * another "</parameter>" + "</function>\r?\n</tool_call>" before any next real
-                 * "<tool_call>\r?\n?<function=". Skip inner close when that tail exists! */
-                size_t probe = c_off + 12u;
-                const char *next_open = NULL;
-                size_t op_scan = probe;
-                while (op_scan < len) {
-                    const char *op_c = find_mem(buf + op_scan, len - op_scan, "<tool_call>", 11u);
-                    if (!op_c) break;
-                    size_t oo = (size_t)(op_c - buf);
-                    if (text_has_nested_tool_call_header(buf, len, oo)) {
-                        next_open = op_c;
-                        break;
-                    }
-                    op_scan = oo + 11u;
-                }
-                size_t seg_end = next_open ? (size_t)(next_open - buf) : len;
-                bool has_outer_tail = false;
-                if (seg_end > probe &&
-                    find_mem(buf + probe, seg_end - probe, "</parameter>", 12u) != NULL) {
-                    size_t cl_scan = probe;
-                    while (cl_scan < seg_end) {
-                        const char *cl2 = find_mem(buf + cl_scan, seg_end - cl_scan, "</tool_call>", 12u);
-                        if (!cl2) break;
-                        size_t c2 = (size_t)(cl2 - buf);
-                        if (text_close_has_fn_prefix(buf, probe, c2)) {
-                            has_outer_tail = true;
+        } else {
+            size_t c_off = (size_t)(p_close - buf);
+            if (text_close_has_fn_prefix(buf, body_start, c_off)) {
+                if (depth == 1u) {
+                    /* BUG-3: If a bare embedded "</parameter>\n</function>\n</tool_call>" appears
+                     * inside a string arg without an inner "<tool_call>\n<function=", there will be
+                     * another "</parameter>" + "</function>\r?\n</tool_call>" before any next real
+                     * "<tool_call>\r?\n?<function=". Skip inner close when that tail exists! */
+                    size_t probe = c_off + 12u;
+                    const char *next_open = NULL;
+                    size_t op_scan = probe;
+                    while (op_scan < len) {
+                        const char *op_c = find_mem(buf + op_scan, len - op_scan, "<tool_call>", 11u);
+                        if (!op_c) break;
+                        size_t oo = (size_t)(op_c - buf);
+                        if (text_has_nested_tool_call_header(buf, len, oo)) {
+                            next_open = op_c;
                             break;
                         }
-                        cl_scan = c2 + 12u;
+                        op_scan = oo + 11u;
                     }
+                    size_t seg_end = next_open ? (size_t)(next_open - buf) : len;
+                    bool has_outer_tail = false;
+                    if (seg_end > probe &&
+                        find_mem(buf + probe, seg_end - probe, "</parameter>", 12u) != NULL) {
+                        size_t cl_scan = probe;
+                        while (cl_scan < seg_end) {
+                            const char *cl2 = find_mem(buf + cl_scan, seg_end - cl_scan, "</tool_call>", 12u);
+                            if (!cl2) break;
+                            size_t c2 = (size_t)(cl2 - buf);
+                            if (text_close_has_fn_prefix(buf, probe, c2)) {
+                                has_outer_tail = true;
+                                break;
+                            }
+                            cl_scan = c2 + 12u;
+                        }
+                    }
+                    if (!has_outer_tail) {
+                        *out_body_start  = body_start;
+                        *out_body_end    = c_off; /* Includes </function>\r?\n */
+                        *out_after_close = c_off + 12u;
+                        return true;
+                    }
+                } else if (depth > 1u) {
+                    depth--;
                 }
-                if (has_outer_tail) {
-                    scan = c_off + 12u;
-                    continue;
-                }
-                *out_body_start  = body_start;
-                *out_body_end    = c_off; /* Includes </function>\r?\n */
-                *out_after_close = c_off + 12u;
-                return true;
             }
-            if (depth > 1u) depth--;
+            scan = c_off + 12u;
         }
-        scan = c_off + 12u;
+        if (p_open && (size_t)(p_open - buf) < scan) {
+            p_open = (scan < len) ? find_mem(buf + scan, len - scan, "<tool_call>", 11u) : NULL;
+        }
+        if (p_close && (size_t)(p_close - buf) < scan) {
+            p_close = (scan < len) ? find_mem(buf + scan, len - scan, "</tool_call>", 12u) : NULL;
+        }
     }
     return false;
 }
@@ -2959,7 +2982,233 @@ static void normalize_crlf_into(const char *src, size_t len, sb_t *dst) {
     }
 }
 
+typedef struct eof_tc_ev {
+    size_t  off;
+    size_t  fn_start;       /* CLOSE only: byte offset of preceding "</function>" */
+    uint8_t is_open;        /* 1 = <tool_call> with nested header, 0 = </tool_call> with </function>\r?\n */
+    uint8_t valid_start;    /* OPEN only: text_tool_open_state(..., true) == 1 */
+    uint8_t has_outer_tail; /* CLOSE only: BUG-3 embedded close before outer </parameter> + close */
+    uint8_t _pad;
+    size_t  match_idx;      /* OPEN only: index of matched CLOSE event, or SIZE_MAX */
+} eof_tc_ev_t;
+
+/* Linear-time O(N) EOF processor: matches nested <tool_call>...</tool_call> spans in a
+ * single stack pass and precomputes BUG-2b/BUG-3 lookaheads in O(N) instead of Theta(K^3). */
+static void det_process_text_buf_eof(q4_tool_detector_t *det) {
+    const char *buf = det->text_buf.data ? det->text_buf.data : "";
+    size_t len = det->text_buf.data ? det->text_buf.len : 0u;
+    if (det->parse_pos >= len || det->stopped_parallel || det->stopped_dup_loop) return;
+
+    eof_tc_ev_t *evs = NULL;
+    size_t n_ev = 0u, cap_ev = 0u;
+    bool oom = false;
+
+    /* Pass 1: Collect all candidate OPEN/CLOSE events in O(N) using cached search cursors. */
+    size_t pos = det->parse_pos;
+    const char *next_open  = find_mem(buf + pos, len - pos, "<tool_call>", 11u);
+    const char *next_close = find_mem(buf + pos, len - pos, "</tool_call>", 12u);
+    while (next_open || next_close) {
+        if (next_open && (!next_close || next_open < next_close)) {
+            size_t o_off = (size_t)(next_open - buf);
+            if (text_has_nested_tool_call_header(buf, len, o_off)) {
+                if (n_ev == cap_ev) {
+                    size_t nc = cap_ev ? (cap_ev * 2u) : 16u;
+                    eof_tc_ev_t *ne = (eof_tc_ev_t *)realloc(evs, nc * sizeof(eof_tc_ev_t));
+                    if (!ne) { oom = true; break; }
+                    evs = ne;
+                    cap_ev = nc;
+                }
+                evs[n_ev].off            = o_off;
+                evs[n_ev].fn_start       = 0u;
+                evs[n_ev].is_open        = 1u;
+                evs[n_ev].valid_start    = (text_tool_open_state(buf, len, o_off, true) == 1) ? 1u : 0u;
+                evs[n_ev].has_outer_tail = 0u;
+                evs[n_ev]._pad           = 0u;
+                evs[n_ev].match_idx      = SIZE_MAX;
+                n_ev++;
+            }
+            pos = o_off + 11u;
+        } else {
+            size_t c_off = (size_t)(next_close - buf);
+            size_t fn_end = c_off;
+            bool has_nl = false;
+            if (fn_end > 0u && buf[fn_end - 1u] == '\n') {
+                fn_end--;
+                has_nl = true;
+                if (fn_end > 0u && buf[fn_end - 1u] == '\r') fn_end--;
+            }
+            if (has_nl && fn_end >= 11u &&
+                memcmp(buf + fn_end - 11u, "</function>", 11u) == 0 &&
+                (fn_end == 11u || buf[fn_end - 12u] == '\n')) {
+                if (n_ev == cap_ev) {
+                    size_t nc = cap_ev ? (cap_ev * 2u) : 16u;
+                    eof_tc_ev_t *ne = (eof_tc_ev_t *)realloc(evs, nc * sizeof(eof_tc_ev_t));
+                    if (!ne) { oom = true; break; }
+                    evs = ne;
+                    cap_ev = nc;
+                }
+                evs[n_ev].off            = c_off;
+                evs[n_ev].fn_start       = fn_end - 11u;
+                evs[n_ev].is_open        = 0u;
+                evs[n_ev].valid_start    = 0u;
+                evs[n_ev].has_outer_tail = 0u;
+                evs[n_ev]._pad           = 0u;
+                evs[n_ev].match_idx      = SIZE_MAX;
+                n_ev++;
+            }
+            pos = c_off + 12u;
+        }
+        if (next_open && (size_t)(next_open - buf) < pos) {
+            next_open = (pos < len) ? find_mem(buf + pos, len - pos, "<tool_call>", 11u) : NULL;
+        }
+        if (next_close && (size_t)(next_close - buf) < pos) {
+            next_close = (pos < len) ? find_mem(buf + pos, len - pos, "</tool_call>", 12u) : NULL;
+        }
+    }
+
+    if (oom) {
+        free(evs);
+        det->incomplete = true;
+        return;
+    }
+
+    /* Pass 2: Precompute BUG-3 has_outer_tail per CLOSE run in O(N) total time. */
+    for (size_t i = 0u; i < n_ev; ) {
+        if (evs[i].is_open) { i++; continue; }
+        size_t run_s = i;
+        while (i < n_ev && !evs[i].is_open) i++;
+        size_t run_e = i;
+        if (run_e - run_s >= 2u) {
+            size_t seg_start = evs[run_s].off + 12u;
+            size_t seg_end   = (run_e < n_ev) ? evs[run_e].off : len;
+            size_t last_param = SIZE_MAX;
+            size_t ps = seg_start;
+            while (ps < seg_end) {
+                const char *pm = find_mem(buf + ps, seg_end - ps, "</parameter>", 12u);
+                if (!pm) break;
+                last_param = (size_t)(pm - buf);
+                ps = last_param + 12u;
+            }
+            if (last_param != SIZE_MAX) {
+                size_t last_fn_start = evs[run_e - 1u].fn_start;
+                for (size_t k = run_s; k + 1u < run_e; k++) {
+                    size_t probe = evs[k].off + 12u;
+                    if (last_param >= probe && last_fn_start >= probe) {
+                        evs[k].has_outer_tail = 1u;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Pass 3: Single linear stack pass to match every OPEN to its exact depth-balanced CLOSE. */
+    size_t *stack = (n_ev > 0u) ? (size_t *)malloc(n_ev * sizeof(size_t)) : NULL;
+    if (n_ev > 0u && !stack) {
+        free(evs);
+        det->incomplete = true;
+        return;
+    }
+    size_t sp = 0u;
+    for (size_t i = 0u; i < n_ev; i++) {
+        if (evs[i].is_open) {
+            if (sp == 0u && !evs[i].valid_start) continue;
+            stack[sp++] = i;
+        } else {
+            if (sp == 0u) continue;
+            size_t top = stack[sp - 1u];
+            if (evs[i].fn_start < evs[top].off + 11u) continue;
+            if (sp == 1u && evs[i].has_outer_tail) continue;
+            sp--;
+            evs[top].match_idx = i;
+        }
+    }
+    free(stack);
+
+    /* Pass 4: Compute last valid matched OPEN index for O(1) BUG-2b lookahead. */
+    bool   has_any_matched = false;
+    size_t last_valid_matched = 0u;
+    for (size_t i = 0u; i < n_ev; i++) {
+        if (evs[i].is_open && evs[i].valid_start && evs[i].match_idx != SIZE_MAX) {
+            has_any_matched = true;
+            last_valid_matched = i;
+        }
+    }
+
+    /* Pass 5: Emit normal text & parse matched calls linearly. */
+    for (size_t i = 0u; i < n_ev && !det->stopped_parallel && !det->stopped_dup_loop; i++) {
+        if (!evs[i].is_open || !evs[i].valid_start) continue;
+        size_t open_off = evs[i].off;
+        if (open_off < det->parse_pos) continue;
+
+        if (!det->seen_tool_open && open_off > det->normal_pos) {
+            det_emit_normal(det, buf + det->normal_pos, open_off - det->normal_pos);
+            det->normal_pos = open_off;
+        }
+        det->parse_pos = open_off;
+
+        if (evs[i].match_idx == SIZE_MAX) {
+            if (has_any_matched && i < last_valid_matched) {
+                if (!det->seen_tool_open) {
+                    det_emit_normal(det, buf + open_off, 11u);
+                    det->normal_pos = open_off + 11u;
+                }
+                det->parse_pos = open_off + 11u;
+                continue;
+            }
+            det->seen_tool_open = true;
+            det->incomplete = true;
+            free(evs);
+            return;
+        }
+
+        size_t b_start     = open_off + 11u;
+        size_t b_end       = evs[evs[i].match_idx].off;
+        size_t after_close = b_end + 12u;
+
+        sb_t norm_body;
+        sb_init(&norm_body);
+        normalize_crlf_into(buf + b_start, b_end - b_start, &norm_body);
+
+        char *fn_name = NULL;
+        sb_t args_json;
+        sb_init(&args_json);
+        if (parse_call_body_to_json(det,
+                                    norm_body.data ? norm_body.data : "",
+                                    norm_body.data ? norm_body.len : 0u,
+                                    &fn_name, &args_json)) {
+            det->seen_tool_open = true;
+            det_record_call(det, fn_name,
+                            args_json.data ? args_json.data : "{}",
+                            args_json.data ? args_json.len : 2u,
+                            true);
+            free(fn_name);
+        } else {
+            det->seen_tool_open = true;
+        }
+        sb_free(&args_json);
+        sb_free(&norm_body);
+
+        det->parse_pos = after_close;
+        if (!det->parallel_tool_calls && det->n_calls >= 1u) {
+            det->stopped_parallel = true;
+            break;
+        }
+    }
+
+    if (!det->seen_tool_open && !det->stopped_parallel && !det->stopped_dup_loop &&
+        len > det->normal_pos) {
+        det_emit_normal(det, buf + det->normal_pos, len - det->normal_pos);
+        det->normal_pos = len;
+        det->parse_pos  = len;
+    }
+    free(evs);
+}
+
 static void det_process_text_buf(q4_tool_detector_t *det, bool is_eof) {
+    if (is_eof) {
+        det_process_text_buf_eof(det);
+        return;
+    }
     const char *buf = det->text_buf.data ? det->text_buf.data : "";
     size_t len = det->text_buf.data ? det->text_buf.len : 0u;
 
@@ -2967,7 +3216,7 @@ static void det_process_text_buf(q4_tool_detector_t *det, bool is_eof) {
         const char *op = find_mem(buf + det->parse_pos, len - det->parse_pos, "<tool_call>", 11u);
         if (!op) {
             if (!det->seen_tool_open) {
-                size_t hold = is_eof ? 0u : q4_partial_open_suffix(buf, len);
+                size_t hold = q4_partial_open_suffix(buf, len);
                 size_t safe_end = len - hold;
                 if (safe_end > det->normal_pos) {
                     det_emit_normal(det, buf + det->normal_pos, safe_end - det->normal_pos);
@@ -2985,7 +3234,7 @@ static void det_process_text_buf(q4_tool_detector_t *det, bool is_eof) {
         }
         det->parse_pos = open_off;
 
-        int ostate = text_tool_open_state(buf, len, open_off, is_eof);
+        int ostate = text_tool_open_state(buf, len, open_off, false);
         if (ostate == 0) {
             return; /* Partial header ("<tool_call>\n<func...") — wait for more chunks */
         }
@@ -3001,33 +3250,6 @@ static void det_process_text_buf(q4_tool_detector_t *det, bool is_eof) {
 
         size_t b_start = 0u, b_end = 0u, after_close = 0u;
         if (!find_text_tool_call_end(buf, len, open_off, &b_start, &b_end, &after_close)) {
-            if (!is_eof) return;
-            /* BUG-2b: At EOF, if a later "<tool_call>" closes validly, do not let an unclosed
-             * prose example "<tool_call>\n<function=...>" capture across and drop the real call. */
-            bool later_real = false;
-            size_t probe = open_off + 11u;
-            while (probe < len) {
-                const char *op2 = find_mem(buf + probe, len - probe, "<tool_call>", 11u);
-                if (!op2) break;
-                size_t o2 = (size_t)(op2 - buf);
-                size_t bs2 = 0u, be2 = 0u, ac2 = 0u;
-                if (text_tool_open_state(buf, len, o2, true) == 1 &&
-                    find_text_tool_call_end(buf, len, o2, &bs2, &be2, &ac2)) {
-                    later_real = true;
-                    break;
-                }
-                probe = o2 + 11u;
-            }
-            if (later_real) {
-                if (!det->seen_tool_open) {
-                    det_emit_normal(det, buf + open_off, 11u);
-                    det->normal_pos = open_off + 11u;
-                }
-                det->parse_pos = open_off + 11u;
-                continue;
-            }
-            det->seen_tool_open = true;
-            det->incomplete = true;
             return;
         }
 

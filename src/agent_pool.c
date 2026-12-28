@@ -59,7 +59,8 @@ typedef struct agent_slot {
     q4_grammar_fsm_t     *grammar_fsm;
     bool                  owns_grammar_fsm;
 
-    bool                  waiting_turn;
+    uint32_t              waiter_count;
+    uint64_t              generation;
     uint32_t              wait_age_ticks;
     uint64_t              wait_enq_seq;
     _Atomic bool          cancelled;
@@ -77,6 +78,7 @@ struct q4_agent_pool {
     uint32_t             max_hot_slots;
     uint32_t             active_loaded_slot; /* slot currently mirrored in engine live state */
     uint64_t             wait_seq_gen;
+    uint64_t             next_slot_gen;
 
     agent_slot_t         slots[Q4_AGENT_POOL_MAX_SLOTS];
 
@@ -706,9 +708,12 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             agent_slot_t *s = &pool->slots[i];
             if (s->in_use && strcmp(s->agent_id, norm_id) == 0) {
-                slot_prio_store(s, priority);
+                /* Do not clobber priority/cancelled while another thread is RUNNING or waiting. */
+                if (s->state != Q4_HAGENT_RUNNING && s->waiter_count == 0u) {
+                    slot_prio_store(s, priority);
+                    atomic_store_explicit(&s->cancelled, false, memory_order_release);
+                }
                 s->last_active_ns = now;
-                atomic_store_explicit(&s->cancelled, false, memory_order_release);
                 *out_slot_id = i;
                 pthread_mutex_unlock(&pool->mu);
                 return Q4_AGENT_OK;
@@ -729,7 +734,7 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
     if (chosen < 0) {
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             const agent_slot_t *s = &pool->slots[i];
-            if (s->state == Q4_HAGENT_RUNNING || s->waiting_turn) continue;
+            if (s->state == Q4_HAGENT_RUNNING || s->waiter_count > 0u) continue;
             if (chosen < 0) {
                 chosen = (int)i;
             } else {
@@ -760,6 +765,7 @@ int q4_agent_pool_register_or_get(q4_agent_pool_t *pool,
         pool->active_loaded_slot = Q4_AGENT_SLOT_INVALID;
     }
     dst->in_use         = true;
+    dst->generation     = ++pool->next_slot_gen;
     slot_prio_store(dst, priority);
     dst->state          = Q4_HAGENT_IDLE;
     dst->last_active_ns = now;
@@ -799,7 +805,7 @@ int q4_agent_pool_find_by_agent_id(const q4_agent_pool_t *pool,
 int q4_agent_pool_release_slot(q4_agent_pool_t *pool, uint32_t slot_id) {
     if (!pool || slot_id >= Q4_AGENT_POOL_MAX_SLOTS) return Q4_AGENT_ERR_INVALID;
     pthread_mutex_lock(&pool->mu);
-    if (pool->slots[slot_id].state == Q4_HAGENT_RUNNING || pool->slots[slot_id].waiting_turn) {
+    if (pool->slots[slot_id].state == Q4_HAGENT_RUNNING || pool->slots[slot_id].waiter_count > 0u) {
         pthread_mutex_unlock(&pool->mu);
         return Q4_AGENT_ERR_INVALID;
     }
@@ -1029,7 +1035,7 @@ static bool is_next_waiter_locked(const q4_agent_pool_t *pool, uint32_t slot_id)
     for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
         if (i == slot_id) continue;
         const agent_slot_t *o = &pool->slots[i];
-        if (!o->in_use || !o->waiting_turn) continue;
+        if (!o->in_use || o->waiter_count == 0u) continue;
         if (atomic_load_explicit(&o->cancelled, memory_order_acquire)) continue;
         const uint32_t o_ep = effective_wait_prio_locked(o);
         if (o_ep < my_ep) return false;
@@ -1057,10 +1063,19 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
         return Q4_AGENT_ERR_CANCELLED;
     }
 
-    slot_prio_store(s, priority);
-    s->waiting_turn   = true;
-    s->wait_age_ticks = 0u;
-    s->wait_enq_seq   = ++pool->wait_seq_gen;
+    const uint64_t my_gen = s->generation;
+    const bool first_waiter = (s->waiter_count == 0u);
+    s->waiter_count++;
+    /* Never clobber an actively running turn's priority or overwrite an earlier waiter's order. */
+    if (s->state != Q4_HAGENT_RUNNING) {
+        if (first_waiter || (uint32_t)priority < (uint32_t)slot_prio_load(s)) {
+            slot_prio_store(s, priority);
+        }
+    }
+    if (first_waiter) {
+        s->wait_age_ticks = 0u;
+        s->wait_enq_seq   = ++pool->wait_seq_gen;
+    }
 
     const bool is_p0 = (priority == Q4_AGENT_PRIO_P0_USER_VOICE);
     if (is_p0) {
@@ -1082,8 +1097,20 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
     }
 
     for (;;) {
+        if (!s->in_use || s->generation != my_gen) {
+            if (s->generation == my_gen && s->waiter_count > 0u) s->waiter_count--;
+            if (is_p0) {
+                uint32_t rem = atomic_fetch_sub_explicit(&pool->p0_waiters, 1u, memory_order_acq_rel) - 1u;
+                if (rem == 0u) {
+                    atomic_store_explicit(&pool->p0_preempt_requested, false, memory_order_release);
+                }
+            }
+            pthread_cond_broadcast(&pool->cv);
+            pthread_mutex_unlock(&pool->mu);
+            return Q4_AGENT_ERR_NOT_FOUND;
+        }
         if (atomic_load_explicit(&s->cancelled, memory_order_acquire)) {
-            s->waiting_turn = false;
+            if (s->waiter_count > 0u) s->waiter_count--;
             if (is_p0) {
                 uint32_t rem = atomic_fetch_sub_explicit(&pool->p0_waiters, 1u, memory_order_acq_rel) - 1u;
                 if (rem == 0u) {
@@ -1095,15 +1122,21 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
             return Q4_AGENT_ERR_CANCELLED;
         }
         uint32_t cur_run = atomic_load_explicit(&pool->running_slot_id, memory_order_acquire);
-        if (cur_run == Q4_AGENT_SLOT_INVALID && is_next_waiter_locked(pool, slot_id)) {
+        if (cur_run == Q4_AGENT_SLOT_INVALID && s->state != Q4_HAGENT_RUNNING &&
+            is_next_waiter_locked(pool, slot_id)) {
             break;
         }
         pthread_cond_wait(&pool->cv, &pool->mu);
     }
 
     /* Claim execution turn and age all other waiting P1/P2 slots (starvation-free!) */
-    s->waiting_turn   = false;
-    s->wait_age_ticks = 0u;
+    if (s->waiter_count > 0u) s->waiter_count--;
+    slot_prio_store(s, priority);
+    if (s->waiter_count == 0u) {
+        s->wait_age_ticks = 0u;
+    } else {
+        s->wait_enq_seq = ++pool->wait_seq_gen;
+    }
     if (s->state == Q4_HAGENT_PREEMPTED) {
         s->resume_count++;
         pool->total_resumes++;
@@ -1120,7 +1153,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
         }
     } else {
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
-            if (i != slot_id && pool->slots[i].in_use && pool->slots[i].waiting_turn &&
+            if (i != slot_id && pool->slots[i].in_use && pool->slots[i].waiter_count > 0u &&
                 slot_prio_load(&pool->slots[i]) != Q4_AGENT_PRIO_P0_USER_VOICE) {
                 pool->slots[i].wait_age_ticks++;
             }
@@ -1225,7 +1258,7 @@ bool q4_agent_pool_should_interleave_p0_decode(const q4_agent_pool_t *pool,
         if (!s->in_use) continue;
         if (slot_prio_load(s) != Q4_AGENT_PRIO_P0_USER_VOICE) continue;
         if (atomic_load_explicit(&s->cancelled, memory_order_acquire)) continue;
-        if (s->waiting_turn ||
+        if (s->waiter_count > 0u ||
             (s->queued_k_tokens > 0u &&
              (s->state == Q4_HAGENT_HOT || s->state == Q4_HAGENT_PREEMPTED))) {
             p0_ready = true;
@@ -1666,7 +1699,7 @@ void q4_agent_pool_get_stats(const q4_agent_pool_t *pool, q4_agent_pool_stats_t 
         }
         if (s->state == Q4_HAGENT_PREEMPTED) out->preempted_slots++;
         if (s->state == Q4_HAGENT_SPILLED)   out->spilled_slots++;
-        if (s->waiting_turn)                     out->queue_depth++;
+        out->queue_depth += s->waiter_count;
     }
     pthread_mutex_unlock(&mp->mu);
 }

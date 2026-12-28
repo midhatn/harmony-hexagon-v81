@@ -301,6 +301,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_adaptive_spec.tmp.$$" "${BUILD_DIR}/test_adaptive_spec"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_v42_srv_perf_guard.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v42_srv_perf_guard.c" "${MOCK_CFLAGS[@]}"
+            SRV_GUARD_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v42_srv_perf_guard" "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${SRV_GUARD_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v42_srv_perf_guard.tmp.$$" "${BUILD_DIR}/test_v42_srv_perf_guard"
+            fi
+        fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
         ;;
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: Apache-2.0
-# termux_launch.sh - Harmony v3.0.0 Qwen4-35B-A3B Android 16 Termux & adb shell launcher
+# termux_launch.sh - Harmony v4.1+ Qwen4-35B-A3B Android 16 Termux & adb shell launcher
 #
 # Android 16 SELinux + native F2FS layout:
 #   - Executables (q4-npu, libq4_dsp_skel.so):  $HOME/harmony/
@@ -142,6 +142,25 @@ LMHEAD_W2_ORPHAN=""
 VISION_FILE=""
 PROFILE_FILE=""
 TOK_FILE=""
+EXPERT_PERM_FILE=""
+ACE_GSP_FILE=""
+FRSPEC_FILE=""
+WARMSEED_FILE=""
+QURAN_DB_FILE=""
+
+format_url_host() {
+    case "$1" in
+        *:*)
+            case "$1" in
+                \[*\]) printf '%s' "$1" ;;
+                *)     printf '[%s]' "$1" ;;
+            esac
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
+}
 
 q4sc_sidecar_ready() {
     [ -f "$1" ] && [ -r "$1" ] && [ -f "$1.json" ] && [ -s "$1.json" ] && [ -r "$1.json" ]
@@ -157,16 +176,24 @@ detect_assets() {
     VISION_FILE=""
     PROFILE_FILE=""
     TOK_FILE=""
+    EXPERT_PERM_FILE=""
+    ACE_GSP_FILE=""
+    FRSPEC_FILE=""
+    WARMSEED_FILE=""
+    QURAN_DB_FILE=""
     [ -d "${MODEL_DIR}" ] || return 0
 
-    # 1. Main .q4rm priority: Harmony V6-B AC -> V5-A -> V4 -> V3_bal_11g -> *.q4rm
-    MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V6B*.q4rm")"
-    if [ -z "${MODEL_FILE}" ]; then
-        MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V5A*.q4rm")"
-    fi
-    if [ -z "${MODEL_FILE}" ]; then
-        MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "Qwen4-35B-A3B-Harmony-V4*.q4rm")"
-    fi
+    # 1. Main .q4rm priority: Harmony V41 (v4.1) -> V8 -> V7 -> V6-B AC -> V5-A -> V4 -> V3_bal_11g -> *.q4rm
+    for _mpat in \
+        "Qwen4-35B-A3B-Harmony-V41*.q4rm" \
+        "Qwen4-35B-A3B-Harmony-V8*.q4rm" \
+        "Qwen4-35B-A3B-Harmony-V7*.q4rm" \
+        "Qwen4-35B-A3B-Harmony-V6B*.q4rm" \
+        "Qwen4-35B-A3B-Harmony-V5A*.q4rm" \
+        "Qwen4-35B-A3B-Harmony-V4*.q4rm"; do
+        MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "${_mpat}")"
+        [ -n "${MODEL_FILE}" ] && break
+    done
     if [ -z "${MODEL_FILE}" ] && [ -f "${MODEL_DIR}/qwen4_rm11_V3_bal_11g.q4rm" ]; then
         MODEL_FILE="${MODEL_DIR}/qwen4_rm11_V3_bal_11g.q4rm"
     fi
@@ -174,7 +201,7 @@ detect_assets() {
         MODEL_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4rm")"
     fi
 
-    # 2. Engram priority: engram_page4k_q4.q4e2 (v3.0.0 default) -> engram_page4k_i8.q4e2 -> engram_bf16.q4e
+    # 2. Engram priority: engram_page4k_q4.q4e2 -> engram_page4k_i8.q4e2 -> engram_bf16.q4e
     if [ -f "${MODEL_DIR}/engram_page4k_q4.q4e2" ]; then
         ENGRAM_FILE="${MODEL_DIR}/engram_page4k_q4.q4e2"
     elif [ -f "${MODEL_DIR}/engram_page4k_i8.q4e2" ]; then
@@ -188,6 +215,20 @@ detect_assets() {
     [ -n "${MODEL_FILE}" ] && _model_base="$(basename -- "${MODEL_FILE}")"
     _w2_cands=""
     case "${_model_base}" in
+        *V41*|*v41*|*V4.1*|*v4.1*)
+            _v41_w2_glob="$(pick_first_glob "${MODEL_DIR}" "lm_head_2bit_fwht128_v41*.q4sc")"
+            if [ -n "${_v41_w2_glob}" ]; then
+                if q4sc_sidecar_ready "${_v41_w2_glob}"; then
+                    LMHEAD_W2_FILE="${_v41_w2_glob}"
+                else
+                    LMHEAD_W2_ORPHAN="${_v41_w2_glob}"
+                fi
+            fi
+            _w2_cands="lm_head_2bit_fwht128_v41.q4sc lm_head_2bit_fwht128.q4sc"
+            ;;
+        *V8*|*v8*|*V7*|*v7*)
+            _w2_cands="lm_head_2bit_fwht128_v41.q4sc lm_head_2bit_fwht128_v8.q4sc lm_head_2bit_fwht128_v7.q4sc lm_head_2bit_fwht128.q4sc"
+            ;;
         *V6B*|*v6b*|*V6-B*|*v6-b*)
             _w2_cands="lm_head_2bit_fwht128_v6b.q4sc lm_head_2bit_fwht128.q4sc"
             ;;
@@ -195,31 +236,39 @@ detect_assets() {
             _w2_cands="lm_head_2bit_fwht128_v5a.q4sc lm_head_2bit_fwht128.q4sc"
             ;;
         *)
-            _w2_cands="lm_head_2bit_fwht128.q4sc"
+            _w2_cands="lm_head_2bit_fwht128_v41.q4sc lm_head_2bit_fwht128.q4sc"
             ;;
     esac
-    for _wc in ${_w2_cands}; do
-        _wp="${MODEL_DIR}/${_wc}"
-        if q4sc_sidecar_ready "${_wp}"; then
-            LMHEAD_W2_FILE="${_wp}"
-            break
-        elif [ -f "${_wp}" ] && [ -z "${LMHEAD_W2_ORPHAN}" ]; then
-            LMHEAD_W2_ORPHAN="${_wp}"
-        fi
-    done
-
-    # 4. DFlash2 drafter (--dflash2): V6-B W4Q8 -> V6-B FITQ -> OceanZ W4Q8 -> dflash2*.q4d
-    if [ -f "${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d" ]; then
-        DFLASH2_FILE="${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d"
-    elif [ -f "${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d" ]; then
-        DFLASH2_FILE="${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d"
-    elif [ -f "${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d" ]; then
-        DFLASH2_FILE="${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d"
-    else
-        DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "dflash2*.q4d")"
+    if [ -z "${LMHEAD_W2_FILE}" ]; then
+        for _wc in ${_w2_cands}; do
+            _wp="${MODEL_DIR}/${_wc}"
+            if q4sc_sidecar_ready "${_wp}"; then
+                LMHEAD_W2_FILE="${_wp}"
+                break
+            elif [ -f "${_wp}" ] && [ -z "${LMHEAD_W2_ORPHAN}" ]; then
+                LMHEAD_W2_ORPHAN="${_wp}"
+            fi
+        done
     fi
 
-    # 5. DFly2 zero-KV QSA drafter (--dfly2): Shisuiki v2 (primary v3.0.0) -> dfly2*.q4d
+    # 4. DFlash2 drafter (--dflash2): v4.1 OceanZ GU64 -> dflash2_v41* -> legacy V6-B -> OceanZ -> dflash2*.q4d
+    DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "dflash2_v41_oceanz_gu64*.q4d")"
+    if [ -z "${DFLASH2_FILE}" ]; then
+        DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "dflash2_v41*.q4d")"
+    fi
+    if [ -z "${DFLASH2_FILE}" ]; then
+        if [ -f "${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d" ]; then
+            DFLASH2_FILE="${MODEL_DIR}/dflash2_harmony_v6b_ac_swift_w4q8.q4d"
+        elif [ -f "${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d" ]; then
+            DFLASH2_FILE="${MODEL_DIR}/dflash2_v6b_ac_swift_fitq_t4_hmx20.q4d"
+        elif [ -f "${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d" ]; then
+            DFLASH2_FILE="${MODEL_DIR}/dflash2_oceanz_hvx_w4q8.q4d"
+        else
+            DFLASH2_FILE="$(pick_first_glob "${MODEL_DIR}" "dflash2*.q4d")"
+        fi
+    fi
+
+    # 5. DFly2 zero-KV QSA drafter (--dfly2): Shisuiki v2 -> dfly2*.q4d
     if [ -f "${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d" ]; then
         DFLY2_FILE="${MODEL_DIR}/dfly2_shisuiki_v2_hc3_w4.q4d"
     else
@@ -242,6 +291,25 @@ detect_assets() {
     if [ -f "${MODEL_DIR}/tokenizer.q4t" ]; then
         TOK_FILE="${MODEL_DIR}/tokenizer.q4t"
     fi
+
+    # 8. v4.1 Core Sidecars (.q4ep expert perm, q4ac_*.bin ACE GSP, .q4vp FR-Spec, .q4ws PLE warm-seed, .q4qr Quran DB)
+    _model_stem=""
+    if [ -n "${_model_base}" ]; then
+        _model_stem="${_model_base%.q4rm}"
+        if [ -f "${MODEL_DIR}/${_model_stem}.q4ep" ]; then
+            EXPERT_PERM_FILE="${MODEL_DIR}/${_model_stem}.q4ep"
+        fi
+    fi
+    if [ -z "${EXPERT_PERM_FILE}" ]; then
+        for _eppat in "expert_perm_v41*.q4ep" "expert_perm_v7*.q4ep" "expert_perm*.q4ep" "*.q4ep"; do
+            EXPERT_PERM_FILE="$(pick_first_glob "${MODEL_DIR}" "${_eppat}")"
+            [ -n "${EXPERT_PERM_FILE}" ] && break
+        done
+    fi
+    ACE_GSP_FILE="$(pick_first_glob "${MODEL_DIR}" "q4ac_*.bin")"
+    FRSPEC_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4vp")"
+    WARMSEED_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4ws")"
+    QURAN_DB_FILE="$(pick_first_glob "${MODEL_DIR}" "*.q4qr")"
 }
 
 run_q4_npu() {
@@ -257,6 +325,17 @@ run_q4_npu() {
         exit 1
     fi
 
+    # Export env-configured v4.1 sidecars only when not explicitly overridden by the caller
+    if [ -n "${EXPERT_PERM_FILE}" ] && [ -z "${Q4_EXPERT_PERM+x}" ]; then
+        export Q4_EXPERT_PERM="${EXPERT_PERM_FILE}"
+    fi
+    if [ -n "${ACE_GSP_FILE}" ] && [ -z "${Q4_ACE_GSP_PATH+x}" ]; then
+        export Q4_ACE_GSP_PATH="${ACE_GSP_FILE}"
+    fi
+    if [ -n "${QURAN_DB_FILE}" ] && [ -z "${HARMONY_QURAN_DB+x}" ]; then
+        export HARMONY_QURAN_DB="${QURAN_DB_FILE}"
+    fi
+
     # Build argument list safely preserving spaces via positional parameters
     _user_count=$#
     [ -n "${MODEL_FILE}" ]     && set -- "$@" --model "${MODEL_FILE}"
@@ -267,6 +346,8 @@ run_q4_npu() {
     [ -n "${DFLY2_FILE}" ]     && set -- "$@" --dfly2 "${DFLY2_FILE}"
     [ -n "${VISION_FILE}" ]    && set -- "$@" --vision "${VISION_FILE}"
     [ -n "${PROFILE_FILE}" ]   && set -- "$@" --expert-profile "${PROFILE_FILE}"
+    [ -n "${FRSPEC_FILE}" ]    && set -- "$@" --frspec-vocab "${FRSPEC_FILE}"
+    [ -n "${WARMSEED_FILE}" ]  && set -- "$@" --engram-warmseed "${WARMSEED_FILE}"
 
     # Rotate detected defaults BEFORE user args so user flags override defaults cleanly!
     _total=$#
@@ -388,6 +469,7 @@ cmd_serve() {
     fi
 
     detect_assets
+    URL_HOST="$(format_url_host "${HOST}")"
     echo "[harmony] Starting OpenAI API + Web UI"
     echo "[harmony]   Binary       : ${BIN:-<missing>}"
     echo "[harmony]   Model        : ${MODEL_FILE:-<missing>}"
@@ -396,11 +478,16 @@ cmd_serve() {
     echo "[harmony]   DFlash2      : ${DFLASH2_FILE:-none}"
     echo "[harmony]   DFly2        : ${DFLY2_FILE:-none}"
     echo "[harmony]   Vision       : ${VISION_FILE:-none}"
-    echo "[harmony]   Web UI       : http://${HOST}:${PORT}/"
+    echo "[harmony]   Expert Perm  : ${EXPERT_PERM_FILE:-none}"
+    echo "[harmony]   ACE GSP      : ${ACE_GSP_FILE:-none}"
+    echo "[harmony]   FR-Spec      : ${FRSPEC_FILE:-none}"
+    echo "[harmony]   PLE WarmSeed : ${WARMSEED_FILE:-none}"
+    echo "[harmony]   Quran DB     : ${QURAN_DB_FILE:-none}"
+    echo "[harmony]   Web UI       : http://${URL_HOST}:${PORT}/"
     if [ "${HOST}" = "0.0.0.0" ]; then
         echo "[harmony]   OpenAI Base  : http://127.0.0.1:${PORT}/v1  (LAN enabled on 0.0.0.0:${PORT})"
     else
-        echo "[harmony]   OpenAI Base  : http://${HOST}:${PORT}/v1"
+        echo "[harmony]   OpenAI Base  : http://${URL_HOST}:${PORT}/v1"
     fi
     if [ -n "${API_KEY}" ]; then
         if [ "${API_KEY_AUTO}" -eq 1 ]; then
@@ -412,12 +499,11 @@ cmd_serve() {
         echo "[harmony]   Auth         : open (loopback-only or explicit --allow-unauth-lan)"
     fi
 
-    # Append serve flags & run without exec if wake-lock trap must clean up on exit
+    # Pass API key via HARMONY_API_KEY env var (never in q4-npu argv / /proc/<pid>/cmdline!)
     if [ -n "${API_KEY}" ]; then
-        set -- --serve --host "${HOST}" --port "${PORT}" --api-key "${API_KEY}" "$@"
-    else
-        set -- --serve --host "${HOST}" --port "${PORT}" "$@"
+        export HARMONY_API_KEY="${API_KEY}"
     fi
+    set -- --serve --host "${HOST}" --port "${PORT}" "$@"
     if [ -n "${DFLASH2_FILE}" ] && [ -n "${DFLY2_FILE}" ]; then
         set -- --spec auto "$@"
     elif [ -n "${DFLASH2_FILE}" ]; then
@@ -466,23 +552,26 @@ cmd_status() {
             *) shift ;;
         esac
     done
-    URL="http://${HOST}:${PORT}/api/stats"
-    HURL="http://${HOST}:${PORT}/v1/health"
+    URL_HOST="$(format_url_host "${HOST}")"
+    URL="http://${URL_HOST}:${PORT}/api/stats"
+    HURL="http://${URL_HOST}:${PORT}/v1/health"
     if command -v curl >/dev/null 2>&1; then
         echo "[harmony] Health (${HURL}):"
-        curl -fsS --max-time 3 "${HURL}" || { echo "[harmony] Server not reachable at ${HOST}:${PORT}" >&2; exit 1; }
+        curl -fsS --max-time 3 "${HURL}" || { echo "[harmony] Server not reachable at ${URL_HOST}:${PORT}" >&2; exit 1; }
         echo ""
         echo "[harmony] Stats (${URL}):"
         if [ -n "${HARMONY_API_KEY:-}" ]; then
-            curl -fsS --max-time 3 -H "Authorization: Bearer ${HARMONY_API_KEY}" "${URL}"
+            _esc_key="$(printf '%s' "${HARMONY_API_KEY}" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            printf 'header = "Authorization: Bearer %s"\n' "${_esc_key}" | curl -fsS --max-time 3 -K - "${URL}"
         else
             curl -fsS --max-time 3 "${URL}"
         fi
         echo ""
     elif command -v python3 >/dev/null 2>&1; then
-        python3 - "${HURL}" "${URL}" "${HARMONY_API_KEY:-}" <<'PYEOF'
-import sys, urllib.request
-hurl, surl, key = sys.argv[1], sys.argv[2], sys.argv[3]
+        python3 - "${HURL}" "${URL}" <<'PYEOF'
+import os, sys, urllib.request
+hurl, surl = sys.argv[1], sys.argv[2]
+key = os.environ.get("HARMONY_API_KEY", "")
 hdrs = {"Authorization": f"Bearer {key}"} if key else {}
 for lbl, u in [("Health", hurl), ("Stats", surl)]:
     req = urllib.request.Request(u, headers=hdrs if lbl == "Stats" else {})
@@ -527,9 +616,22 @@ cmd_doctor() {
         OK=0
     fi
 
-    if [ -e "/dev/adsprpc-smd" ] || [ -e "/dev/fastrpc-cdsp" ] || [ -e "/dev/fastrpc-cdsp-secure" ]; then
-        DEV_NODE="/dev/adsprpc-smd"
-        [ -e "${DEV_NODE}" ] || DEV_NODE="/dev/fastrpc-cdsp"
+    DEV_NODE=""
+    for _dev in "/dev/adsprpc-smd" "/dev/fastrpc-cdsp" "/dev/fastrpc-cdsp-secure"; do
+        if [ -e "${_dev}" ] && [ -r "${_dev}" ] && [ -w "${_dev}" ]; then
+            DEV_NODE="${_dev}"
+            break
+        fi
+    done
+    if [ -z "${DEV_NODE}" ]; then
+        for _dev in "/dev/adsprpc-smd" "/dev/fastrpc-cdsp" "/dev/fastrpc-cdsp-secure"; do
+            if [ -e "${_dev}" ]; then
+                DEV_NODE="${_dev}"
+                break
+            fi
+        done
+    fi
+    if [ -n "${DEV_NODE}" ]; then
         if [ -r "${DEV_NODE}" ] && [ -w "${DEV_NODE}" ]; then
             echo "  [OK]   FastRPC device      : ${DEV_NODE} (rw)"
         else
@@ -580,6 +682,11 @@ cmd_doctor() {
     echo "  [INFO] Vision (.q4v)       : ${VISION_FILE:-not found}"
     echo "  [INFO] Profile (.q4p)      : ${PROFILE_FILE:-not found}"
     echo "  [INFO] Tokenizer (.q4t)    : ${TOK_FILE:-not found}"
+    echo "  [INFO] Expert Perm (.q4ep) : ${EXPERT_PERM_FILE:-not found}"
+    echo "  [INFO] ACE GSP (q4ac_*.bin): ${ACE_GSP_FILE:-not found}"
+    echo "  [INFO] FR-Spec (.q4vp)     : ${FRSPEC_FILE:-not found}"
+    echo "  [INFO] PLE WarmSeed (.q4ws): ${WARMSEED_FILE:-not found}"
+    echo "  [INFO] Quran DB (.q4qr)    : ${QURAN_DB_FILE:-not found}"
     echo ""
     echo "  OpenAI Base URL            : http://127.0.0.1:${PORT}/v1"
     echo "  Web UI URL                 : http://127.0.0.1:${PORT}/"
