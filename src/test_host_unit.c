@@ -38993,6 +38993,322 @@ static void test_v41_speed_bomb_d_lookahead_and_io(void) {
     (void)unlink(fpath);
 }
 
+/* #297 (PR #283): Cross-tier / cross-sink / legacy .q4pc fail-closed import,
+ * sink-preserving q4_engine_dflash2_rewind, and chunked/fallback BOS sink capture. */
+static void test_v41_297_df2_sink_kv_ring_fixes(void) {
+    printf("[test] #297 v4.1 DFlash2 Sink-Preserving KV Ring Hardening (.q4pc, rewind, BOS sinks)...\n");
+
+    /* 1. [P1-1] DSP q4_dsp_sync_export_state / q4_dsp_sync_import_state cross-tier & cross-sink */
+    {
+        const uint32_t rc     = 64u;
+        const uint32_t kv_fmt = Q4_KV_FMT_K8V4_G64;
+        const uint64_t kb = 512ULL, vb = 256ULL, sb = 32ULL;
+        const size_t kv_slab_b = (size_t)Q4_QSA_LAYERS * rc * (size_t)(kb + vb + sb) + 4096u;
+        const size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
+        const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t df_kv_2064 = (size_t)q4_df_kv_ring_bytes_for_cap(Q4_DF_RING_SIZE_DEFAULT);
+        const size_t df_tg_2064 = (size_t)q4_df_ring_tags_bytes_for_cap(Q4_DF_RING_SIZE_DEFAULT);
+        const size_t df_kv_1040 = (size_t)q4_df_kv_ring_bytes_for_cap(Q4_DF_RING_SIZE_8GB);
+        const size_t df_tg_1040 = (size_t)q4_df_ring_tags_bytes_for_cap(Q4_DF_RING_SIZE_8GB);
+        const size_t st_slab_b  = gs_b + gc_b + pc_b + df_kv_2064 + df_tg_2064 + 4096u;
+
+        uint8_t *kv_slab = (uint8_t *)calloc(1, kv_slab_b);
+        uint8_t *st_slab = (uint8_t *)calloc(1, st_slab_b);
+        uint8_t *aux_scr = (uint8_t *)calloc(1, 4096u);
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(*ring));
+        CHECK(kv_slab && st_slab && aux_scr && ring, "#297 alloc DSP sync slabs");
+        if (kv_slab && st_slab && aux_scr && ring) {
+            const uint64_t kv_va0 = 0x10000000ULL;
+            const uint64_t st_va0 = 0x20000000ULL;
+            const uint64_t ax_va0 = 0x30000000ULL;
+            size_t ko = 0u;
+            ring->state.qsa_k_vaddr        = kv_va0 + ko; ko += (size_t)Q4_QSA_LAYERS * rc * (size_t)kb;
+            ring->state.qsa_v_vaddr        = kv_va0 + ko; ko += (size_t)Q4_QSA_LAYERS * rc * (size_t)vb;
+            ring->state.qsa_kv_scale_vaddr = kv_va0 + ko;
+            size_t so = 0u;
+            ring->state.gdn_s_vaddr         = st_va0 + so; so += gs_b;
+            ring->state.gdn_conv_vaddr      = st_va0 + so; so += gc_b;
+            ring->state.ple_conv_hist_vaddr = st_va0 + so; so += pc_b;
+            const size_t df_kv_off          = so;
+            ring->state.df_kv_ring_vaddr    = st_va0 + so; so += df_kv_2064;
+            const size_t df_tg_off          = so;
+            ring->state.df_ring_tag_vaddr   = st_va0 + so;
+
+            ring->state.max_ctx_len         = rc;
+            ring->state.seq_len             = 16u;
+            ring->state.kv_format           = kv_fmt;
+            ring->state.gdn_state_dtype     = 0u;
+            ring->state.df_ctx_len          = 2500u; /* wrapped > 2064 */
+            ring->state.df_epoch            = 5u;
+            ring->state.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+
+            memset(st_slab + df_kv_off, 0x3C, df_kv_2064);
+            uint64_t *tg_ptr = (uint64_t *)(void *)(st_slab + df_tg_off);
+            for (uint32_t k = 0u; k < Q4_DF_RING_SIZE_DEFAULT; k++) {
+                tg_ptr[k] = (5ULL << 32) | (uint64_t)k;
+            }
+
+            mock_sync_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.aux_host   = aux_scr;
+            mc.aux_dsp_va = ax_va0;
+            mc.aux_cap    = 4096u;
+
+            q4_dsp_sync_env_t senv;
+            memset(&senv, 0, sizeof(senv));
+            senv.ring               = ring;
+            senv.submit_fn          = mock_dsp_sync_submit;
+            senv.submit_ctx         = &mc;
+            senv.kv_slab_host       = kv_slab;
+            senv.kv_slab_dsp_va     = kv_va0;
+            senv.kv_slab_bytes      = kv_slab_b;
+            senv.kv_slab_fd         = -1;
+            senv.state_slab_host    = st_slab;
+            senv.state_slab_dsp_va  = st_va0;
+            senv.state_slab_bytes   = st_slab_b;
+            senv.state_slab_fd      = -1;
+            senv.aux_scratch_host   = aux_scr;
+            senv.aux_scratch_dsp_va = ax_va0;
+            senv.aux_scratch_bytes  = 4096u;
+            senv.aux_scratch_fd     = -1;
+            senv.res_ctx_len        = rc;
+            senv.has_df_mapped      = true;
+            senv.no_dmabuf_sync     = true;
+
+            q4_prefix_state_t snap2064;
+            memset(&snap2064, 0, sizeof(snap2064));
+            int erc = q4_dsp_sync_export_state(&senv, &snap2064);
+            CHECK(erc == 0 && snap2064.aux_bytes == 32u + df_kv_2064 + df_tg_2064 &&
+                  snap2064.df_ctx_len == 2500u,
+                  "#297 P1-1 DSP export preserves 32B aux header with packed DF2 cfg");
+
+            /* Cross-tier import: cap=2064 snapshot -> cap=1040 8 GB session MUST fail closed on DF2 */
+            ring->state.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_8GB, 16u, Q4_DF_KV_CFG_FLAG_WIN_1024);
+            ring->state.df_ctx_len          = 777u;
+            memset(st_slab + df_kv_off, 0xAA, df_kv_1040);
+            memset(st_slab + df_tg_off, 0xBB, df_tg_1040);
+            int irc_8gb = q4_dsp_sync_import_state(&senv, &snap2064, NULL, NULL);
+            bool zero_8gb = true;
+            for (size_t i = 0u; i < df_kv_1040 && zero_8gb; i += 257u) {
+                if (st_slab[df_kv_off + i] != 0u) zero_8gb = false;
+            }
+            for (uint32_t k = 0u; k < Q4_DF_RING_SIZE_8GB && zero_8gb; k++) {
+                if (tg_ptr[k] != 0ULL) zero_8gb = false;
+            }
+            CHECK(irc_8gb == 0 && ring->state.seq_len == 16u &&
+                  ring->state.df_ctx_len == 0u && ring->state.df_epoch == 0u && zero_8gb,
+                  "#297 P1-1 DSP cross-tier (2064->1040) fails closed on DF2 ring/tags while preserving QSA/GDN");
+
+            /* Cross-sink wrapped import: n_sinks=16 wrapped -> n_sinks=32 MUST fail closed on DF2 */
+            ring->state.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 32u, 0u);
+            memset(st_slab + df_tg_off, 0xCC, df_tg_2064);
+            int irc_cs = q4_dsp_sync_import_state(&senv, &snap2064, NULL, NULL);
+            CHECK(irc_cs == 0 && ring->state.df_ctx_len == 0u && tg_ptr[0] == 0ULL && tg_ptr[15] == 0ULL,
+                  "#297 P1-1 DSP cross-sink wrapped (16->32) fails closed on DF2 ring/tags");
+
+            /* Legacy pre-PR-#283 wrapped snapshot (flags without HAS_DF_KV_CFG, df_tags_bytes=0) -> n_sinks=16 */
+            ring->state.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+            q4_prefix_state_t leg_snap = snap2064;
+            uint8_t *leg_aux = (uint8_t *)malloc(32u + df_kv_2064);
+            CHECK(leg_aux != NULL, "#297 alloc legacy untagged aux");
+            if (leg_aux) {
+                memcpy(leg_aux, snap2064.aux_data, 32u + df_kv_2064);
+                uint32_t zero_u32 = 0u;
+                memcpy(leg_aux + 12u, &zero_u32, sizeof(zero_u32)); /* df_tags_bytes = 0 */
+                memcpy(leg_aux + 20u, &zero_u32, sizeof(zero_u32)); /* flags = 0 (legacy pre-PR-#283) */
+                leg_snap.aux_data  = leg_aux;
+                leg_snap.aux_bytes = 32u + df_kv_2064;
+                memset(st_slab + df_tg_off, 0xDD, df_tg_2064);
+                int irc_leg = q4_dsp_sync_import_state(&senv, &leg_snap, NULL, NULL);
+                CHECK(irc_leg == 0 && ring->state.df_ctx_len == 0u &&
+                      tg_ptr[0] == 0ULL && tg_ptr[15] == 0ULL,
+                      "#297 P1-1 legacy wrapped untagged .q4pc fails closed (never stamps sink tags on mod-2064 ring)");
+                free(leg_aux);
+            }
+
+            /* Same-tier/same-sink wrapped import MUST succeed verbatim */
+            ring->state.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+            memset(st_slab + df_kv_off, 0, df_kv_2064);
+            memset(st_slab + df_tg_off, 0, df_tg_2064);
+            int irc_ok = q4_dsp_sync_import_state(&senv, &snap2064, NULL, NULL);
+            CHECK(irc_ok == 0 && ring->state.df_ctx_len == 2500u && ring->state.df_epoch == 5u &&
+                  st_slab[df_kv_off] == 0x3Cu && tg_ptr[0] == (5ULL << 32) &&
+                  tg_ptr[15] == ((5ULL << 32) | 15ULL),
+                  "#297 P1-1 DSP same-tier/same-sink wrapped round-trip restores exact DF2 ring & tags");
+
+            q4_prefix_state_free(&snap2064);
+        }
+        free(kv_slab); free(st_slab); free(aux_scr); free(ring);
+    }
+
+#if defined(Q4_USE_DSP_HOST_REF)
+    /* 2. [P1-1 + P1-2] Host-ref cross-tier .q4pc import & sink-preserving q4_engine_dflash2_rewind */
+    {
+        t1452_href_fixture_t fx;
+        const size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
+        const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const uint32_t ctx_cap = 64u;
+        const size_t df_kv_2064 = (size_t)q4_df_kv_ring_bytes_for_cap(Q4_DF_RING_SIZE_DEFAULT);
+        const size_t df_kv_1040 = (size_t)q4_df_kv_ring_bytes_for_cap(Q4_DF_RING_SIZE_8GB);
+        uint8_t *gdn_s    = (uint8_t *)calloc(1, gs_b);
+        uint8_t *gdn_conv = (uint8_t *)calloc(1, gc_b);
+        uint8_t *ple_conv = (uint8_t *)calloc(1, pc_b);
+        uint8_t *qsa_k    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 512u);
+        uint8_t *qsa_v    = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 256u);
+        uint8_t *qsa_sc   = (uint8_t *)calloc(1, (size_t)Q4_QSA_LAYERS * ctx_cap * 32u);
+        uint8_t *df_ring  = (uint8_t *)calloc(1, df_kv_2064);
+        q4_dflash2_header_t dfh;
+        memset(&dfh, 0, sizeof(dfh));
+        dfh.magic = Q4_MAGIC_DFLASH2;
+        dfh.n_layers = 5u;
+        if (t1452_href_fixture_init(&fx, 272u, ctx_cap) == Q4_OK &&
+            gdn_s && gdn_conv && ple_conv && qsa_k && qsa_v && qsa_sc && df_ring) {
+            fx.ctx.df_hdr             = &dfh;
+            fx.st.max_ctx_len         = ctx_cap;
+            fx.st.seq_len             = 16u;
+            fx.st.kv_format           = Q4_KV_FMT_K8V4_G64;
+            fx.st.gdn_state_dtype     = Q4_GDN_STATE_DTYPE_FP32;
+            fx.st.gdn_s_vaddr         = (uint64_t)(uintptr_t)gdn_s;
+            fx.st.gdn_conv_vaddr      = (uint64_t)(uintptr_t)gdn_conv;
+            fx.st.ple_conv_hist_vaddr = (uint64_t)(uintptr_t)ple_conv;
+            fx.st.qsa_k_vaddr         = (uint64_t)(uintptr_t)qsa_k;
+            fx.st.qsa_v_vaddr         = (uint64_t)(uintptr_t)qsa_v;
+            fx.st.qsa_kv_scale_vaddr  = (uint64_t)(uintptr_t)qsa_sc;
+            fx.st.df_header_vaddr     = (uint64_t)(uintptr_t)&dfh;
+            fx.st.df_kv_ring_vaddr    = (uint64_t)(uintptr_t)df_ring;
+
+            q4_engine_config_t hc;
+            q4_engine_config_default(&hc);
+            hc.cpu_ref_mode = true;
+            q4_engine_t *heng = q4_engine_open(&hc);
+            if (heng && q4_engine_href_attach_external_ctx(heng, &fx.ctx, &fx.hdr) == Q4_OK) {
+                /* Export cap=2064, n_sinks=16 wrapped snapshot with non-zero Layer-2 payload */
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+                fx.st.df_ctx_len          = 2500u;
+                fx.st.df_epoch            = 3u;
+                memset(df_ring, 0x5E, df_kv_2064);
+                for (uint32_t k = 0u; k < Q4_DF_RING_SIZE_DEFAULT; k++) {
+                    fx.ctx.df_ring_tags[k] = (3ULL << 32) | (uint64_t)k;
+                }
+                q4_prefix_state_t h2064;
+                memset(&h2064, 0, sizeof(h2064));
+                int e2064 = q4_engine_export_state(heng, NULL, 0u, &h2064);
+
+                /* Import cap=2064 -> cap=1040: MUST NOT overwrite df_ring_tags with Layer-2 0x5E payload! */
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_8GB, 16u, Q4_DF_KV_CFG_FLAG_WIN_1024);
+                memset(df_ring, 0xAB, df_kv_1040);
+                memset(fx.ctx.df_ring_tags, 0xCD, Q4_DF_RING_SIZE_DEFAULT * sizeof(uint64_t));
+                int i_down = q4_engine_import_state(heng, &h2064);
+                bool down_zero = (df_ring[0] == 0u && df_ring[df_kv_1040 - 1u] == 0u);
+                for (uint32_t k = 0u; k < Q4_DF_RING_SIZE_DEFAULT && down_zero; k++) {
+                    if (fx.ctx.df_ring_tags[k] != 0ULL) down_zero = false;
+                }
+                CHECK(e2064 == 0 && i_down == 0 && down_zero &&
+                      fx.st.df_ctx_len == 0u && q4_engine_dflash2_kv_pos(heng) == 0u,
+                      "#297 P1-1 host-ref cap=2064->1040 fails closed (zero tags, zero Layer-2 payload leak)");
+
+                /* Export cap=1040 -> import into cap=2064: MUST reset df_ctx_len & dflash2_kv_pos to 0 */
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_8GB, 16u, Q4_DF_KV_CFG_FLAG_WIN_1024);
+                fx.st.df_ctx_len          = 1200u;
+                fx.st.df_epoch            = 4u;
+                memset(df_ring, 0x77, df_kv_1040);
+                q4_prefix_state_t h1040;
+                memset(&h1040, 0, sizeof(h1040));
+                int e1040 = q4_engine_export_state(heng, NULL, 0u, &h1040);
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+                int i_up = q4_engine_import_state(heng, &h1040);
+                CHECK(e1040 == 0 && i_up == 0 &&
+                      fx.st.df_ctx_len == 0u && q4_engine_dflash2_kv_pos(heng) == 0u &&
+                      fx.ctx.df_ring_tags[0] == 0ULL,
+                      "#297 P1-1 host-ref cap=1040->2064 fails closed and resets df_ctx_len/dflash2_kv_pos=0");
+                q4_prefix_state_free(&h1040);
+                q4_prefix_state_free(&h2064);
+
+                /* [P1-2] q4_engine_dflash2_rewind: W=2048 post-wrap + W=1024 partial & bulk rewind */
+                const uint64_t ep = 9ULL << 32;
+                /* 2A: W=2048, n_sinks=16, old_len=2080 -> target=2060 clears wrapped slots [16..31] & keeps BOS [0..15] */
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_DEFAULT, 16u, 0u);
+                fx.st.df_epoch            = 9u;
+                fx.st.df_ctx_len          = 2080u;
+                memset(fx.ctx.df_ring_tags, 0, Q4_DF_RING_SIZE_DEFAULT * sizeof(uint64_t));
+                for (uint32_t p = 0u; p < 16u; p++) fx.ctx.df_ring_tags[p] = ep | (uint64_t)p;
+                for (uint32_t p = 32u; p < 2080u; p++) {
+                    fx.ctx.df_ring_tags[q4_df_ring_slot(p, Q4_DF_RING_SIZE_DEFAULT, 16u)] = ep | (uint64_t)p;
+                }
+                CHECK(q4_engine_dflash2_rewind(heng, 2060u) == 0 && fx.st.df_ctx_len == 2060u,
+                      "#297 P1-2 W=2048 post-wrap rewind updates df_ctx_len=2060");
+                bool rw_2048_ok = true;
+                for (uint32_t k = 0u; k < 16u; k++) {
+                    if (fx.ctx.df_ring_tags[k] != (ep | (uint64_t)k)) rw_2048_ok = false;
+                }
+                for (uint32_t p = 2060u; p < 2080u; p++) {
+                    const uint32_t sl = q4_df_ring_slot(p, Q4_DF_RING_SIZE_DEFAULT, 16u);
+                    if (fx.ctx.df_ring_tags[sl] != 0ULL) rw_2048_ok = false;
+                }
+                if (fx.ctx.df_ring_tags[q4_df_ring_slot(2059u, Q4_DF_RING_SIZE_DEFAULT, 16u)] != (ep | 2059ULL)) {
+                    rw_2048_ok = false;
+                }
+                CHECK(rw_2048_ok,
+                      "#297 P1-2 W=2048 post-wrap rewind clears wrapped slots [2060..2079] while keeping BOS [0..15] & 2059");
+
+                /* 2B: W=1024, n_sinks=16 bulk rewind (2500 -> 500, delta >= 1024) preserves BOS [0..15], clears [16..1039] */
+                fx.st.df_conv_state_vaddr = q4_df_kv_cfg_pack(Q4_DF_RING_SIZE_8GB, 16u, Q4_DF_KV_CFG_FLAG_WIN_1024);
+                fx.st.df_ctx_len          = 2500u;
+                for (uint32_t k = 0u; k < 16u; k++) fx.ctx.df_ring_tags[k] = ep | (uint64_t)k;
+                for (uint32_t k = 16u; k < Q4_DF_RING_SIZE_8GB; k++) fx.ctx.df_ring_tags[k] = ep | (uint64_t)(1476u + k);
+                CHECK(q4_engine_dflash2_rewind(heng, 500u) == 0 && fx.st.df_ctx_len == 500u,
+                      "#297 P1-2 W=1024 bulk rewind (2500->500) updates df_ctx_len=500");
+                bool rw_bulk_ok = true;
+                for (uint32_t k = 0u; k < 16u; k++) {
+                    if (fx.ctx.df_ring_tags[k] != (ep | (uint64_t)k)) rw_bulk_ok = false;
+                }
+                for (uint32_t k = 16u; k < Q4_DF_RING_SIZE_8GB; k++) {
+                    if (fx.ctx.df_ring_tags[k] != 0ULL) rw_bulk_ok = false;
+                }
+                CHECK(rw_bulk_ok,
+                      "#297 P1-2 W=1024 bulk rewind preserves BOS sinks [0..15] and clears tail [16..1039]");
+
+                /* 2C: Bulk rewind into BOS prefix (1500 -> 8) keeps [0..7] and clears [8..1039] */
+                fx.st.df_ctx_len = 1500u;
+                for (uint32_t k = 0u; k < 16u; k++) fx.ctx.df_ring_tags[k] = ep | (uint64_t)k;
+                CHECK(q4_engine_dflash2_rewind(heng, 8u) == 0 && fx.st.df_ctx_len == 8u &&
+                      fx.ctx.df_ring_tags[7] == (ep | 7ULL) && fx.ctx.df_ring_tags[8] == 0ULL &&
+                      fx.ctx.df_ring_tags[15] == 0ULL,
+                      "#297 P1-2 bulk rewind below n_sinks (1500->8) keeps [0..7] and clears [8..15]");
+
+                q4_engine_href_detach_external_ctx(heng);
+            }
+            if (heng) q4_engine_close(heng);
+        }
+        t1452_href_fixture_free(&fx);
+        free(gdn_s); free(gdn_conv); free(ple_conv);
+        free(qsa_k); free(qsa_v); free(qsa_sc); free(df_ring);
+    }
+#endif
+
+    /* 3. [P1-3] q4_engine_dflash2_sink_tokens policy + chunked prefill P > 2064 */
+    {
+        q4_engine_config_t cfg;
+        q4_engine_config_default(&cfg);
+        cfg.cpu_ref_mode = true;
+        cfg.max_context  = 4096u;
+        (void)unsetenv("Q4_DF2_KV_SINKS");
+        q4_engine_t *eng_def = q4_engine_open(&cfg);
+        CHECK(eng_def != NULL && q4_engine_dflash2_sink_tokens(eng_def) == Q4_DF_SINK_TOKENS_DEFAULT,
+              "#297 P1-3 q4_engine_dflash2_sink_tokens defaults to 16 BOS sinks");
+        if (eng_def) q4_engine_close(eng_def);
+
+        (void)setenv("Q4_DF2_KV_SINKS", "0", 1);
+        q4_engine_t *eng_off = q4_engine_open(&cfg);
+        CHECK(eng_off != NULL && q4_engine_dflash2_sink_tokens(eng_off) == 0u,
+              "#297 P1-3 q4_engine_dflash2_sink_tokens honors Q4_DF2_KV_SINKS=0 opt-out");
+        if (eng_off) q4_engine_close(eng_off);
+        (void)unsetenv("Q4_DF2_KV_SINKS");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -39111,6 +39427,7 @@ int main(void) {
     test_v41_cache_warm_budget_and_profile();
     test_v41_g10a_slru_q4ep_and_ghost();
     test_v41_speed_bomb_d_lookahead_and_io();
+    test_v41_297_df2_sink_kv_ring_fixes();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
