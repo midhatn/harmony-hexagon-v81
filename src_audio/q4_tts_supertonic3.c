@@ -56,6 +56,7 @@ extern __typeof__(q4_aud_gemm)            q4_aud_gemm            __attribute__((
 extern __typeof__(q4_aud_gemm_multi)      q4_aud_gemm_multi      __attribute__((weak));
 extern __typeof__(q4_aud_layernorm)       q4_aud_layernorm       __attribute__((weak));
 extern __typeof__(q4_aud_thread_set_pool) q4_aud_thread_set_pool __attribute__((weak));
+extern __typeof__(q4_aud_thread_get_pool) q4_aud_thread_get_pool __attribute__((weak));
 #endif
 
 #if defined(__aarch64__) && defined(__clang__)
@@ -5652,14 +5653,18 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+    int prev_pool = 0;
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) {
+        if (q4_aud_thread_get_pool != NULL) prev_pool = q4_aud_thread_get_pool();
+        q4_aud_thread_set_pool(1);
+    }
 #endif
 
     float dur = 0.0f;
     int rc = st3_run_duration_predictor(ctx, text_ids, n_text_ids, voice, speed, &dur);
     if (rc != Q4_AUD_OK) {
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -5673,7 +5678,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     if (!text_emb || !xt) {
         free(text_emb); free(xt);
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -5693,7 +5698,7 @@ int q4_tts_supertonic3_forward_parity(q4_tts_st3_ctx_t *ctx,
     free(text_emb);
     free(xt);
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
@@ -5845,7 +5850,11 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+    int prev_pool = 0;
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) {
+        if (q4_aud_thread_get_pool != NULL) prev_pool = q4_aud_thread_get_pool();
+        q4_aud_thread_set_pool(1);
+    }
 #endif
 
     float dur_sec = 0.0f;
@@ -5853,7 +5862,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     if (rc != Q4_AUD_OK) {
         free(ids);
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -5873,7 +5882,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -5892,7 +5901,7 @@ static int st3_synth_one_chunk_f32(q4_tts_st3_ctx_t *ctx,
     free(z0);
     free(text_emb);
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
@@ -6519,7 +6528,11 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     t_st3_abort_flag = &ctx->abort_requested;
     t_st3_active_ctx = ctx;
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(1);
+    int prev_pool = 0;
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) {
+        if (q4_aud_thread_get_pool != NULL) prev_pool = q4_aud_thread_get_pool();
+        q4_aud_thread_set_pool(1);
+    }
 #endif
 
     float dur_sec = 0.0f;
@@ -6527,7 +6540,7 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     if (rc != Q4_AUD_OK) {
         free(ids);
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -6547,7 +6560,7 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     if (!z0 || !text_emb) {
         free(ids); free(z0); free(text_emb);
 #if defined(__GNUC__) || defined(__clang__)
-        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+        if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
         t_st3_abort_flag = prev_abort;
         t_st3_active_ctx = prev_ctx;
@@ -6568,7 +6581,7 @@ static int st3_synth_one_chunk_stream(q4_tts_st3_ctx_t *ctx,
     free(z0);
     free(text_emb);
 #if defined(__GNUC__) || defined(__clang__)
-    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(0);
+    if (prev_ctx == NULL && q4_aud_thread_set_pool != NULL) q4_aud_thread_set_pool(prev_pool);
 #endif
     t_st3_abort_flag = prev_abort;
     t_st3_active_ctx = prev_ctx;
