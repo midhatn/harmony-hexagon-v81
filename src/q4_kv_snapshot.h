@@ -189,6 +189,11 @@ int q4_state_file_read_verified_v41(const char *path,
                                     int32_t **out_tokens,
                                     uint32_t *out_n_tokens);
 
+int q4_state_file_read_verified_v41_cb(const char *path,
+                                       const q4_cache_identity_t *expected_identity,
+                                       q4_state_visit_fn visit_fn,
+                                       void *visit_user);
+
 /* ---- Crash-Safe Bounded LRU Disk KV+GDN Snapshot Store (.q4ks) ---- */
 
 typedef struct q4_kv_snapshot_store q4_kv_snapshot_store_t;
@@ -203,6 +208,8 @@ typedef struct q4_kv_snapshot_stats {
     uint64_t pre_think_hits;
     uint64_t evictions;
     uint64_t corrupt_rejected;
+    uint64_t saves_skipped_budget;
+    uint64_t restore_zero_heap_hits;
 } q4_kv_snapshot_stats_t;
 
 /* Pure IEEE 802.3 CRC32 helper (matches zlib crc32 / Q4E2 CRC32). */
@@ -266,6 +273,22 @@ int q4_kv_snapshot_load_best(q4_kv_snapshot_store_t *store,
                              q4_prefix_state_t *out_state,
                              uint32_t *out_matched_len,
                              uint8_t *out_anchor_kind);
+
+int q4_kv_snapshot_load_exact_cb(q4_kv_snapshot_store_t *store,
+                                 const int32_t *tokens,
+                                 uint32_t n_tokens,
+                                 q4_prefix_visit_fn visit_fn,
+                                 void *visit_user,
+                                 uint8_t *out_anchor_kind);
+
+int q4_kv_snapshot_load_best_cb(q4_kv_snapshot_store_t *store,
+                                const int32_t *tokens,
+                                uint32_t n_tokens,
+                                uint32_t max_match_len,
+                                q4_prefix_visit_fn visit_fn,
+                                void *visit_user,
+                                uint32_t *out_matched_len,
+                                uint8_t *out_anchor_kind);
 
 void q4_kv_snapshot_get_stats(const q4_kv_snapshot_store_t *store,
                               q4_kv_snapshot_stats_t *out);

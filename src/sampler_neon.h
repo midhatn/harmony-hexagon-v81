@@ -48,10 +48,10 @@ int32_t q4_sampler_neon_argmax_penalized(const float *logits,
                                          size_t n_recent);
 
 /* Exact single-pass NEON direct-logits Top-K selection with fused repetition,
- * presence, and frequency penalties.
+ * presence, and frequency penalties (MNN#5339 NaN-last ordering).
  *
  * Writes min(k, vocab) entries into out_cands[0..returned-1] sorted strictly by
- * (val DESC, id ASC), NaN mapped to -FLT_MAX.
+ * (val DESC, id ASC), with NaN ranked strictly LAST (behind -INFINITY).
  * Requires out_cands capacity >= min(k, vocab). Returns count written. */
 size_t q4_sampler_neon_topk_fused(const float *logits,
                                   size_t vocab,
@@ -62,8 +62,8 @@ size_t q4_sampler_neon_topk_fused(const float *logits,
                                   q4_neon_cand_t *out_cands);
 
 /* Dynamic-threshold full-vocab pre-filter (used when top_k <= 0 / disabled):
- * finds exact penalized max_l in one 16-wide NEON pass, then collects all
- * tokens with penalized_logit > (max_l - margin) into out_cands (up to cap),
+ * finds exact penalized max_l in one 32-wide NEON pass, then collects all
+ * tokens with penalized_logit >= (max_l - margin) into out_cands (up to cap),
  * sorted by (val DESC, id ASC). Guarantees >= 1 candidate (max_l token).
  * Returns count written, or (size_t)-1 if surviving count exceeds out_cap. */
 size_t q4_sampler_neon_filter_above(const float *logits,
@@ -75,6 +75,60 @@ size_t q4_sampler_neon_filter_above(const float *logits,
                                     q4_neon_cand_t *out_cands,
                                     size_t out_cap,
                                     float *out_max_logit);
+
+/* Pre-computed max_l variant of q4_sampler_neon_filter_above (avoids redundant argmax pass). */
+size_t q4_sampler_neon_filter_above_with_max(const float *logits,
+                                             size_t vocab,
+                                             float max_l,
+                                             int32_t max_id,
+                                             float margin_below_max,
+                                             const q4_neon_penalty_cfg_t *pcfg,
+                                             const int32_t *recent,
+                                             size_t n_recent,
+                                             q4_neon_cand_t *out_cands,
+                                             size_t out_cap);
+
+/* v4.2 (ik#3277): Exact FP64 full-vocab softmax partition sum Z = sum exp((v - max_l)/T)
+ * with NEON exp-cutoff block skip (-88.0f*T) and O(1) sparse penalty fusion. */
+double q4_sampler_neon_softmax_sum_f64(const float *logits,
+                                       size_t vocab,
+                                       float max_l,
+                                       float temp,
+                                       const q4_neon_penalty_cfg_t *pcfg,
+                                       const int32_t *recent,
+                                       size_t n_recent);
+
+/* v4.2 (ik#3277): Zero-sort, zero-alloc pure temperature draw (top_k<=0, min_p<=0, top_p>=1). */
+int32_t q4_sampler_neon_sample_nosort(const float *logits,
+                                      size_t vocab,
+                                      float max_l,
+                                      float temp,
+                                      double z_sum,
+                                      float u_draw,
+                                      const q4_neon_penalty_cfg_t *pcfg,
+                                      const int32_t *recent,
+                                      size_t n_recent);
+
+/* v4.2 (ik#3277): Zero-sort, zero-alloc coupled Exponential-Race draw (top_k<=0, min_p<=0, top_p>=1). */
+int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
+                                              size_t vocab,
+                                              float max_l,
+                                              float temp,
+                                              uint64_t step_seed,
+                                              const q4_neon_penalty_cfg_t *pcfg,
+                                              const int32_t *recent,
+                                              size_t n_recent);
+
+/* v4.2 (ik#3277): Zero-sort, zero-alloc dense probability vector builder (top_k<=0, min_p<=0, top_p>=1). */
+void q4_sampler_neon_build_probs_nosort(const float *logits,
+                                        size_t vocab,
+                                        float max_l,
+                                        float temp,
+                                        double z_sum,
+                                        const q4_neon_penalty_cfg_t *pcfg,
+                                        const int32_t *recent,
+                                        size_t n_recent,
+                                        float *out_probs);
 
 /* Batched multi-row Top-K (e.g., B=1..8 speculative verify bursts):
  * logits_batch has row stride `vocab` floats (rows = n_rows).
