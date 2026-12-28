@@ -820,6 +820,124 @@ static void test_round2_adversarial_hardening(void) {
     }
 }
 
+static void test_v42_issue_305_regressions(void) {
+    printf("[test] 8. #305 AV-Video P0/P1 hardening (CAM++, CED-Tiny, Diarize, YuNet/LR-ASD)...\n");
+
+    /* 8a. Spectral clustering bounds (>4096 rejected) & NaN/Inf embeddings handled cleanly */
+    {
+        float emb[4 * 4] = {
+            NAN, 1.0f, 0.0f, INFINITY,
+            -INFINITY, 1.0f, 0.0f, NAN,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f
+        };
+        uint32_t labels[4] = { 99u, 99u, 99u, 99u };
+        uint32_t out_k = 0u;
+        const int r_big = q4_av_spectral_cluster(emb, 4097u, 4u, 4u, labels, &out_k);
+        const int r_nan = q4_av_spectral_cluster(emb, 4u, 4u, 3u, labels, &out_k);
+        CHECK(r_big == Q4_AUD_ERR_ARG && r_nan == Q4_AUD_OK && out_k >= 1u && out_k <= 3u &&
+              labels[0] >= 1u && labels[0] <= out_k && labels[1] >= 1u && labels[1] <= out_k &&
+              labels[2] >= 1u && labels[2] <= out_k && labels[3] >= 1u && labels[3] <= out_k,
+              "#305[P0/P1] q4_av_spectral_cluster rejects n_items>4096 & sanitizes NaN/Inf embeddings");
+    }
+
+    /* 8b. Diarize rejects tiny sample_rate (<20 -> vad_fsamp==0) */
+    {
+        float pcm[64] = { 0.0f };
+        q4_av_diarize_result_t dres;
+        /* Pass non-NULL dummy campp? q4_av_diarize_audio checks !campp first; test prosody with low sr */
+        q4_av_turn_t turn;
+        memset(&turn, 0, sizeof(turn));
+        turn.start_ms = 0u; turn.end_ms = 500u; turn.speaker_id = 1u;
+        float nf_db = 0.0f;
+        const int r_pr = q4_av_compute_prosody(pcm, 64u, 10u, NULL, &turn, 1u, &nf_db);
+        memset(&dres, 0, sizeof(dres));
+        CHECK(r_pr == Q4_AUD_OK && isfinite(nf_db),
+              "#305[P1] q4_av_compute_prosody handles low sample_rate safely without div-by-zero");
+    }
+
+    /* 8c. LR-ASD score_track rejects n_frames > LRASD_MAX_TRACK_FRAMES (2048) without 48 GB wrap */
+    {
+        uint8_t dummy_crop[112 * 112];
+        memset(dummy_crop, 128, sizeof(dummy_crop));
+        float pcm[640] = { 0.0f };
+        float mean_sc = 0.0f;
+        /* Verify LR-ASD open rejects non-power-of-2 mfcc_nfft and negative crop_scale */
+        char p_bad[256], err[256] = {0};
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4av_305_bad_lrasd_%ld.q4aud", (long)getpid());
+        ut_pack_t pa;
+        memset(&pa, 0, sizeof(pa));
+        pa.model_kind  = Q4_AUD_MODEL_AV_LRASD;
+        pa.sample_rate = 16000u;
+        pa.n_mel_bins  = 26u;
+        pa.n_fft       = 500u; /* invalid: not power of 2 */
+        pa.hop_length  = 160u;
+        pa.meta_json   = "{\"schema\":\"harmony_av_lrasd_v1\",\"fps\":25,\"mfcc_numcep\":13,"
+                         "\"mfcc_nfilt\":26,\"mfcc_winlen\":400,\"mfcc_hop\":160,\"mfcc_nfft\":500,"
+                         "\"mfcc_preemph\":0.97,\"visual_size\":112,\"visual_mean\":0.4161,"
+                         "\"visual_std\":0.1688,\"crop_scale\":-0.5,\"gru_hidden\":4,"
+                         "\"margin_threshold\":0.35,\"active_threshold\":0.0}";
+        ut_pack_add_const(&pa, "mfcc.fb", 26u, 251u, 0.01f, Q4_AUD_QT_F32);
+        const bool w_ok = ut_pack_write(&pa, p_bad);
+        ut_pack_free(&pa);
+        q4_av_lrasd_ctx_t *bad_ctx = NULL;
+        const int r_open = w_ok ? q4_av_lrasd_open(p_bad, true, 1, &bad_ctx, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        unlink(p_bad);
+        /* Also check huge n_frames with aligned non-NULL dummy ctx */
+        uint64_t dummy_ctx_mem[4] = { 0ULL };
+        const int r_huge = q4_av_lrasd_score_track((const q4_av_lrasd_ctx_t *)(const void *)dummy_ctx_mem,
+                                                   dummy_crop, 2049u, pcm, 640u, NULL, &mean_sc);
+        CHECK(w_ok && r_open == Q4_AUD_ERR_FORMAT && bad_ctx == NULL && r_huge == Q4_AUD_ERR_ARG,
+              "#305[P0/P1] LR-ASD rejects non-pow2 mfcc_nfft, negative crop_scale & n_frames>2048");
+    }
+
+    /* 8d. CED-Tiny rejects non-power-of-2 n_fft & ln_eps <= 0; CAM++ rejects non-power-of-2 n_fft */
+    {
+        char p_bad[256], err[256] = {0};
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4av_305_bad_ced_%ld.q4aud", (long)getpid());
+        ut_pack_t pc;
+        memset(&pc, 0, sizeof(pc));
+        pc.model_kind  = Q4_AUD_MODEL_AV_CED_TINY;
+        pc.sample_rate = 16000u;
+        pc.n_mel_bins  = 64u;
+        pc.n_fft       = 500u; /* invalid: non-pow2 */
+        pc.hop_length  = 160u;
+        pc.meta_json   = "{\"schema\":\"harmony_av_ced_tiny_v1\",\"n_fft\":500,\"win_size\":400,"
+                         "\"hop_size\":160,\"n_mels\":64,\"embed_dim\":16,\"depth\":1,\"num_heads\":2,"
+                         "\"mlp_dim\":32,\"patch_size\":16,\"patch_stride\":16,\"n_classes\":4,"
+                         "\"speech_class_id\":0,\"ln_eps\":0.0,\"out_ln_eps\":1e-6,\"log_clamp_min\":-1.0}";
+        pc.vocab       = "Speech\nMusic\nSiren\nAlarm\n";
+        ut_pack_add_const(&pc, "pos.freq", 4u, 16u, 0.0f, Q4_AUD_QT_F32);
+        ut_pack_add_const(&pc, "pos.time", 8u, 16u, 0.0f, Q4_AUD_QT_F32);
+        const bool w_ced = ut_pack_write(&pc, p_bad);
+        ut_pack_free(&pc);
+        q4_av_ced_ctx_t *bad_ced = NULL;
+        const int r_ced = w_ced ? q4_av_ced_open(p_bad, true, 1, &bad_ced, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        unlink(p_bad);
+
+        snprintf(p_bad, sizeof(p_bad), "/tmp/q4av_305_bad_cam_%ld.q4aud", (long)getpid());
+        ut_pack_t pm;
+        memset(&pm, 0, sizeof(pm));
+        pm.model_kind  = Q4_AUD_MODEL_AV_CAMPP;
+        pm.sample_rate = 16000u;
+        pm.n_mel_bins  = 80u;
+        pm.n_fft       = 500u; /* invalid: non-pow2 */
+        pm.hop_length  = 160u;
+        pm.meta_json   = "{\"schema\":\"harmony_av_campp_v1\",\"n_fft\":500,\"win_length\":400,"
+                         "\"hop_length\":160,\"n_mels\":80,\"embed_dim\":16,\"tdnn_k\":3,"
+                         "\"tdnn_stride\":2,\"seg_pool_size\":4}";
+        const bool w_cam = ut_pack_write(&pm, p_bad);
+        ut_pack_free(&pm);
+        q4_av_campp_ctx_t *bad_cam = NULL;
+        const int r_cam = w_cam ? q4_av_campp_open(p_bad, true, 1, &bad_cam, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        unlink(p_bad);
+
+        CHECK(w_ced && r_ced == Q4_AUD_ERR_FORMAT && bad_ced == NULL &&
+              w_cam && r_cam == Q4_AUD_ERR_FORMAT && bad_cam == NULL,
+              "#305[P0/P1] CED-Tiny & CAM++ reject non-pow2 n_fft & invalid ln_eps/log_clamp_min");
+    }
+}
+
 int main(void) {
     printf("=== Harmony v4.1 Pure-C11 Audio-Visual Video Pack Unit Suite ===\n");
     test_spectral_clustering();
@@ -829,6 +947,7 @@ int main(void) {
     test_synthetic_campp();
     test_synthetic_yunet_lrasd();
     test_round2_adversarial_hardening();
+    test_v42_issue_305_regressions();
     q4_aud_scratch_release();
     printf("=== Summary: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

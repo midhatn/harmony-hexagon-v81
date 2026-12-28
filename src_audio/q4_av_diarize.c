@@ -19,6 +19,14 @@
 #pragma GCC target("arch=armv8-a")
 #endif
 
+#define DIAR_MAX_CLUSTER_ITEMS 4096u
+
+static bool diar_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 void q4_av_diarize_cfg_default(q4_av_diarize_cfg_t *cfg) {
     if (!cfg) return;
     cfg->win_ms             = 1500u;
@@ -57,6 +65,7 @@ static int jacobi_eigen_sym(double *A, double *V, uint32_t n, double *evals) {
         for (uint32_t p = 0u; p < n; p++) {
             for (uint32_t q = p + 1u; q < n; q++) {
                 const double apq = A[(size_t)p * (size_t)n + (size_t)q];
+                if (!isfinite(apq)) return Q4_AUD_ERR_FORMAT;
                 if (fabs(apq) <= 1e-14) continue;
                 const double app = A[(size_t)p * (size_t)n + (size_t)p];
                 const double aqq = A[(size_t)q * (size_t)n + (size_t)q];
@@ -139,6 +148,7 @@ static int kmeans_rows(const double *U, uint32_t n, uint32_t k, uint32_t *best_a
         return Q4_AUD_ERR_OOM;
     }
 
+    memset(best_assign, 0, (size_t)n * sizeof(uint32_t));
     double best_inertia = DBL_MAX;
     const uint32_t n_starts = (n < 8u) ? n : 8u;
 
@@ -202,7 +212,7 @@ static int kmeans_rows(const double *U, uint32_t n, uint32_t k, uint32_t *best_a
         for (uint32_t i = 0u; i < n; i++) {
             inertia += sq_dist_d(U + (size_t)i * (size_t)k, centers + (size_t)cur[i] * (size_t)k, k);
         }
-        if (inertia < best_inertia) {
+        if (isfinite(inertia) && inertia < best_inertia) {
             best_inertia = inertia;
             memcpy(best_assign, cur, (size_t)n * sizeof(uint32_t));
         }
@@ -227,8 +237,13 @@ int q4_av_spectral_cluster(const float *embeddings,
         return Q4_AUD_OK;
     }
     if (max_k > n_items) max_k = n_items;
+    if (n_items > DIAR_MAX_CLUSTER_ITEMS) return Q4_AUD_ERR_ARG;
 
-    const size_t nn = (size_t)n_items * (size_t)n_items;
+    size_t nn = 0u, mat_bytes = 0u;
+    if (!diar_mul_size_ok((size_t)n_items, (size_t)n_items, &nn) ||
+        !diar_mul_size_ok(nn, sizeof(double), &mat_bytes)) {
+        return Q4_AUD_ERR_OOM;
+    }
     double *A     = (double *)calloc(nn, sizeof(double));
     double *L     = (double *)calloc(nn, sizeof(double));
     double *V     = (double *)calloc(nn, sizeof(double));
@@ -247,17 +262,22 @@ int q4_av_spectral_cluster(const float *embeddings,
     for (uint32_t i = 0u; i < n_items; i++) {
         const float *ei = embeddings + (size_t)i * (size_t)dim;
         double ni = 0.0;
-        for (uint32_t d = 0u; d < dim; d++) ni += (double)ei[d] * (double)ei[d];
+        for (uint32_t d = 0u; d < dim; d++) {
+            const double vi = isfinite(ei[d]) ? (double)ei[d] : 0.0;
+            ni += vi * vi;
+        }
         ni = sqrt(ni);
         for (uint32_t j = i + 1u; j < n_items; j++) {
             const float *ej = embeddings + (size_t)j * (size_t)dim;
             double nj = 0.0, dot = 0.0;
             for (uint32_t d = 0u; d < dim; d++) {
-                dot += (double)ei[d] * (double)ej[d];
-                nj  += (double)ej[d] * (double)ej[d];
+                const double vi = isfinite(ei[d]) ? (double)ei[d] : 0.0;
+                const double vj = isfinite(ej[d]) ? (double)ej[d] : 0.0;
+                dot += vi * vj;
+                nj  += vj * vj;
             }
             nj = sqrt(nj);
-            const double c = (ni > 1e-12 && nj > 1e-12) ? (dot / (ni * nj)) : 0.0;
+            const double c = (ni > 1e-12 && nj > 1e-12 && isfinite(dot)) ? (dot / (ni * nj)) : 0.0;
             cos_sum += c;
             cos_cnt++;
             if (c < cos_min) cos_min = c;
@@ -431,9 +451,12 @@ int q4_av_compute_prosody(const float *pcm_16k,
     if (!cfg) { q4_av_diarize_cfg_default(&dcfg); cfg = &dcfg; }
 
     /* Compute 20 ms frame RMS distribution across entire clip for 10th-percentile noise floor */
-    const size_t f_samp = ((size_t)sample_rate * 20u) / 1000u;
+    const uint64_t f_samp64 = ((uint64_t)sample_rate * 20ULL) / 1000ULL;
+    const size_t f_samp = (f_samp64 <= (uint64_t)SIZE_MAX) ? (size_t)f_samp64 : 0u;
     const size_t n_fr   = (f_samp > 0u && n_samples >= f_samp) ? (n_samples / f_samp) : 1u;
-    float *fr_db = (float *)malloc(n_fr * sizeof(float));
+    size_t fr_bytes = 0u;
+    if (!diar_mul_size_ok(n_fr, sizeof(float), &fr_bytes)) return Q4_AUD_ERR_OOM;
+    float *fr_db = (float *)malloc(fr_bytes);
     if (!fr_db) return Q4_AUD_ERR_OOM;
 
     for (size_t i = 0u; i < n_fr; i++) {
@@ -588,17 +611,28 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
     /* 2. Energy-VAD speech island segmentation (50 ms frames, bridges <=300 ms gaps)
      *    so 1.5 s / 0.75 s-hop speaker windows never straddle inter-turn silence pauses,
      *    then direct CED-Tiny Speech-VAD gating (p >= speech_prob_thr) on each exact window! */
-    const size_t win_samp = ((size_t)cfg.win_ms * (size_t)sample_rate) / 1000u;
-    const size_t hop_samp = ((size_t)cfg.hop_ms * (size_t)sample_rate) / 1000u;
-    if (win_samp == 0u || hop_samp == 0u) {
+    const uint64_t win_samp64  = ((uint64_t)cfg.win_ms * (uint64_t)sample_rate) / 1000ULL;
+    const uint64_t hop_samp64  = ((uint64_t)cfg.hop_ms * (uint64_t)sample_rate) / 1000ULL;
+    const uint64_t vad_fsamp64 = ((uint64_t)sample_rate * 50ULL) / 1000ULL;
+    const uint64_t min_seg64   = ((uint64_t)sample_rate * 45ULL) / 100ULL;
+    if (win_samp64 == 0ULL || hop_samp64 == 0ULL || vad_fsamp64 == 0ULL ||
+        win_samp64 > (uint64_t)SIZE_MAX || hop_samp64 > (uint64_t)SIZE_MAX ||
+        vad_fsamp64 > (uint64_t)SIZE_MAX || min_seg64 > (uint64_t)SIZE_MAX) {
         q4_av_ced_scan_result_free(&ced_scan);
         return Q4_AUD_ERR_ARG;
     }
-
-    const size_t vad_fsamp = ((size_t)sample_rate * 50u) / 1000u;
-    const size_t n_vfr     = (vad_fsamp > 0u && n_samples >= vad_fsamp) ? (n_samples / vad_fsamp) : 1u;
-    float *vfr_db  = (float *)malloc(n_vfr * sizeof(float));
-    float *vfr_srt = (float *)malloc(n_vfr * sizeof(float));
+    const size_t win_samp  = (size_t)win_samp64;
+    const size_t hop_samp  = (size_t)hop_samp64;
+    const size_t vad_fsamp = (size_t)vad_fsamp64;
+    const size_t min_seg_samp = (size_t)min_seg64;
+    const size_t n_vfr     = (n_samples >= vad_fsamp) ? (n_samples / vad_fsamp) : 1u;
+    size_t vfr_bytes = 0u;
+    if (!diar_mul_size_ok(n_vfr, sizeof(float), &vfr_bytes)) {
+        q4_av_ced_scan_result_free(&ced_scan);
+        return Q4_AUD_ERR_OOM;
+    }
+    float *vfr_db  = (float *)malloc(vfr_bytes);
+    float *vfr_srt = (float *)malloc(vfr_bytes);
     uint8_t *vact  = (uint8_t *)calloc(n_vfr, 1u);
     if (!vfr_db || !vfr_srt || !vact) {
         free(vfr_db); free(vfr_srt); free(vact);
@@ -641,6 +675,11 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
     }
 
     const uint32_t emb_dim = q4_av_campp_embed_dim(campp);
+    if (emb_dim == 0u) {
+        free(vact);
+        q4_av_ced_scan_result_free(&ced_scan);
+        return Q4_AUD_ERR_FORMAT;
+    }
     const uint32_t ced_nc  = ced_opt ? q4_av_ced_num_classes(ced_opt) : 0u;
     const uint32_t ced_sid = ced_opt ? q4_av_ced_speech_class_id(ced_opt) : 0u;
     float *ced_probs = ced_opt ? (float *)malloc((size_t)ced_nc * sizeof(float)) : NULL;
@@ -663,11 +702,11 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
         if (seg_s1 > n_samples) seg_s1 = n_samples;
         i = j;
         /* Skip very short non-speech bursts < 0.45 s */
-        if (seg_s1 <= seg_s0 || (seg_s1 - seg_s0) < ((size_t)sample_rate * 45u) / 100u) continue;
+        if (seg_s1 <= seg_s0 || (seg_s1 - seg_s0) < min_seg_samp) continue;
 
         /* Slide win_samp / hop_samp windows strictly inside [seg_s0, seg_s1) */
         for (size_t ws0 = seg_s0; ws0 < seg_s1; ) {
-            size_t ws1 = ws0 + win_samp;
+            size_t ws1 = (seg_s1 - ws0 > win_samp) ? (ws0 + win_samp) : seg_s1;
             bool last_in_seg = false;
             if (ws1 >= seg_s1) {
                 ws1 = seg_s1;
@@ -676,7 +715,7 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
                 }
                 last_in_seg = true;
             }
-            if (ws1 - ws0 >= ((size_t)sample_rate * 45u) / 100u) {
+            if (ws1 - ws0 >= min_seg_samp) {
                 float sp_prob = 1.0f;
                 if (ced_opt) {
                     int crc = q4_av_ced_infer_window(ced_opt, pcm_16k + ws0, ws1 - ws0, NULL, ced_probs);
@@ -688,17 +727,34 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
                     sp_prob = ced_probs[ced_sid];
                 }
                 if (sp_prob >= cfg.speech_prob_thr) {
+                    if (n_act >= DIAR_MAX_CLUSTER_ITEMS) {
+                        last_in_seg = true;
+                        break;
+                    }
                     if (n_act == cap_act) {
-                        const uint32_t nc = (cap_act == 0u) ? 32u : (cap_act * 2u);
-                        q4_av_diarize_window_t *nw = (q4_av_diarize_window_t *)realloc(wins, (size_t)nc * sizeof(*nw));
-                        float *ne = (float *)realloc(embs, (size_t)nc * (size_t)emb_dim * sizeof(float));
-                        if (!nw || !ne) {
-                            free(nw ? nw : wins); free(ne ? ne : embs);
-                            free(vact); free(ced_probs);
+                        uint32_t nc = (cap_act == 0u) ? 32u : (cap_act > DIAR_MAX_CLUSTER_ITEMS / 2u ? DIAR_MAX_CLUSTER_ITEMS : (cap_act * 2u));
+                        size_t nw_bytes = 0u, emb_elems = 0u, ne_bytes = 0u;
+                        if (nc <= cap_act ||
+                            !diar_mul_size_ok((size_t)nc, sizeof(*wins), &nw_bytes) ||
+                            !diar_mul_size_ok((size_t)nc, (size_t)emb_dim, &emb_elems) ||
+                            !diar_mul_size_ok(emb_elems, sizeof(float), &ne_bytes)) {
+                            free(wins); free(embs); free(vact); free(ced_probs);
+                            q4_av_ced_scan_result_free(&ced_scan);
+                            return Q4_AUD_ERR_OOM;
+                        }
+                        q4_av_diarize_window_t *nw = (q4_av_diarize_window_t *)realloc(wins, nw_bytes);
+                        if (!nw) {
+                            free(wins); free(embs); free(vact); free(ced_probs);
                             q4_av_ced_scan_result_free(&ced_scan);
                             return Q4_AUD_ERR_OOM;
                         }
                         wins = nw;
+                        float *ne = (float *)realloc(embs, ne_bytes);
+                        if (!ne) {
+                            free(wins); free(embs); free(vact); free(ced_probs);
+                            q4_av_ced_scan_result_free(&ced_scan);
+                            return Q4_AUD_ERR_OOM;
+                        }
                         embs = ne;
                         cap_act = nc;
                     }
@@ -759,7 +815,8 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
             uint32_t w1 = wins[i].end_ms;
             if (n_turns > 0u &&
                 turns[n_turns - 1u].speaker_id == wins[i].speaker_id &&
-                w0 <= turns[n_turns - 1u].end_ms + cfg.merge_gap_ms) {
+                (w0 <= turns[n_turns - 1u].end_ms ||
+                 (w0 - turns[n_turns - 1u].end_ms) <= cfg.merge_gap_ms)) {
                 if (w1 > turns[n_turns - 1u].end_ms) turns[n_turns - 1u].end_ms = w1;
                 if (wins[i].speech_prob > turns[n_turns - 1u].speech_prob) {
                     turns[n_turns - 1u].speech_prob = wins[i].speech_prob;
@@ -787,15 +844,18 @@ int q4_av_diarize_audio(const q4_av_ced_ctx_t *ced_opt,
         for (uint32_t ei = 0u; ei < ced_scan.n_events; ei++) {
             const q4_av_event_span_t *ev = &ced_scan.events[ei];
             if (ev->end_ms > turns[ti].start_ms && ev->start_ms < turns[ti].end_ms) {
+                const size_t rem = sizeof(turns[ti].events) - pos;
+                if (rem <= 1u) break;
                 int w = snprintf(turns[ti].events + pos,
-                                 sizeof(turns[ti].events) - pos,
+                                 rem,
                                  "%s%s (%.2f)",
                                  (pos > 0u) ? ", " : "",
                                  ev->label,
                                  ev->score);
-                if (w > 0 && pos + (size_t)w < sizeof(turns[ti].events)) {
-                    pos += (size_t)w;
+                if (w < 0 || (size_t)w >= rem) {
+                    break;
                 }
+                pos += (size_t)w;
             }
         }
     }

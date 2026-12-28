@@ -172,9 +172,14 @@ uint32_t q4_ocr_plan_width_buckets(const uint32_t *widths, uint32_t n_lines,
     if (!pw) return 0u;
 
     for (uint32_t i = 0u; i < n_lines; i++) {
-        uint32_t w = widths[i] + pad_right;
-        if (w < 4u) w = 4u;
-        pw[i] = ((w + 3u) / 4u) * 4u;
+        uint64_t w64 = (uint64_t)widths[i] + (uint64_t)pad_right;
+        if (w64 < 4ULL) w64 = 4ULL;
+        const uint64_t pw64 = ((w64 + 3ULL) / 4ULL) * 4ULL;
+        if (pw64 < (uint64_t)widths[i] || pw64 > 16384ULL) {
+            free(pw);
+            return 0u;
+        }
+        pw[i] = (uint32_t)pw64;
         out_order[i] = i;
     }
 

@@ -247,6 +247,14 @@ struct q4_img_flux2_dit {
     bool     dsp_t1_failed;
     bool     dsp_t1_dirty_poison;
 
+    /* Dedicated small DMA-BUF (32 KiB) for per-block CPU-written QK-norm vectors
+     * so per-block DMA_BUF_SYNC_WRITE never clobbers DSP-resident X in dsp_t1_buf. */
+    void    *dsp_norm_buf;
+    int32_t  dsp_norm_fd;
+    uint64_t dsp_norm_va;
+    size_t   dsp_norm_cap;
+    bool     dsp_norm_va40;
+
     /* Telemetry & init RAM snapshot for <10 GB auto Path-A-strict budgeting (#2020) */
     uint64_t init_mem_total_bytes;
     uint64_t init_mem_avail_bytes;
@@ -1275,9 +1283,10 @@ int q4_img_flux2_dit_create(const q4_img_file_t *dit_file,
 
     q4_img_flux2_dit_t *d = (q4_img_flux2_dit_t *)calloc(1u, sizeof(*d));
     if (!d) return Q4_IMG_ERR_OOM;
-    d->file      = dit_file;
-    d->rpc       = rpc;
-    d->dsp_t1_fd = -1;
+    d->file        = dit_file;
+    d->rpc         = rpc;
+    d->dsp_t1_fd   = -1;
+    d->dsp_norm_fd = -1;
     f2_slab_init(&d->ping[0]);
     f2_slab_init(&d->ping[1]);
     for (uint32_t i = 0u; i < FLUX2_DIT_CACHE_SLOTS; i++) f2_slab_init(&d->dma_cache[i]);
@@ -1344,6 +1353,13 @@ void q4_img_flux2_dit_destroy(q4_img_flux2_dit_t *d) {
     }
     f2_slab_free(d, &d->ping[0]);
     f2_slab_free(d, &d->ping[1]);
+    if (d->dsp_norm_buf) {
+        q4_img_fastrpc_free_buf(d->rpc, d->dsp_norm_buf, d->dsp_norm_fd, d->dsp_norm_cap, d->dsp_norm_va40);
+        d->dsp_norm_buf = NULL;
+        d->dsp_norm_fd  = -1;
+        d->dsp_norm_va  = 0ULL;
+        d->dsp_norm_cap = 0u;
+    }
     if (d->dsp_t1_buf) {
         q4_img_fastrpc_free_buf(d->rpc, d->dsp_t1_buf, d->dsp_t1_fd, d->dsp_t1_cap, d->dsp_t1_va40);
         d->dsp_t1_buf = NULL;
@@ -3894,17 +3910,19 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
             if (svd_dbl_scr > scr_bytes) scr_bytes = svd_dbl_scr;
         }
 
+        off_iqn = 0u;
+        off_ikn = off_iqn + f2_align_up(128u * sizeof(float), 128u);
+        off_tqn = off_ikn + f2_align_up(128u * sizeof(float), 128u);
+        off_tkn = off_tqn + f2_align_up(128u * sizeof(float), 128u);
+        const size_t need_norm = 32768u;
+
         off_x   = 0u;
         off_mi  = off_x   + f2_align_up((size_t)n_tot * H * sizeof(float), 128u);
         off_mt  = off_mi  + f2_align_up((size_t)6u * H * sizeof(float), 128u);
         off_ms  = off_mt  + f2_align_up((size_t)6u * H * sizeof(float), 128u);
         off_cos = off_ms  + f2_align_up((size_t)3u * H * sizeof(float), 128u);
         off_sin = off_cos + f2_align_up((size_t)n_tot * 64u * sizeof(float), 128u);
-        off_iqn = off_sin + f2_align_up((size_t)n_tot * 64u * sizeof(float), 128u);
-        off_ikn = off_iqn + f2_align_up(128u * sizeof(float), 128u);
-        off_tqn = off_ikn + f2_align_up(128u * sizeof(float), 128u);
-        off_tkn = off_tqn + f2_align_up(128u * sizeof(float), 128u);
-        off_scr = f2_align_up(off_tkn + f2_align_up(128u * sizeof(float), 128u), 4096u);
+        off_scr = f2_align_up(off_sin + f2_align_up((size_t)n_tot * 64u * sizeof(float), 128u), 4096u);
         const size_t need_t1 = f2_align_up(off_scr + scr_bytes, 4096u);
 
         if (need_t1 <= 512u * 1024u * 1024u) {
@@ -3929,11 +3947,29 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     if (d->dsp_t1_buf) {
                         q4_img_fastrpc_free_buf(d->rpc, d->dsp_t1_buf, d->dsp_t1_fd, need_t1, d->dsp_t1_va40);
                         d->dsp_t1_buf = NULL;
+                        d->dsp_t1_fd  = -1;
                     }
                     d->dsp_t1_failed = true;
                 }
             }
-            if (d->dsp_t1_buf) {
+            if (d->dsp_t1_buf && !d->dsp_norm_buf) {
+                if (q4_img_fastrpc_alloc_buf(d->rpc, need_norm, false,
+                                             &d->dsp_norm_buf, &d->dsp_norm_fd,
+                                             &d->dsp_norm_va, &d->dsp_norm_va40) == Q4_IMG_OK &&
+                    d->dsp_norm_buf && d->dsp_norm_va != 0ULL && !d->dsp_norm_va40) {
+                    d->dsp_norm_cap = need_norm;
+                } else {
+                    if (d->dsp_norm_buf) {
+                        q4_img_fastrpc_free_buf(d->rpc, d->dsp_norm_buf, d->dsp_norm_fd, need_norm, d->dsp_norm_va40);
+                        d->dsp_norm_buf = NULL;
+                        d->dsp_norm_fd  = -1;
+                        d->dsp_norm_va  = 0ULL;
+                        d->dsp_norm_cap = 0u;
+                    }
+                    d->dsp_t1_failed = true;
+                }
+            }
+            if (d->dsp_t1_buf && d->dsp_norm_buf) {
                 uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
                 memcpy(t1 + off_mi, mod_img, (size_t)6u * H * sizeof(float));
                 memcpy(t1 + off_mt, mod_txt, (size_t)6u * H * sizeof(float));
@@ -4139,8 +4175,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
         bool blk_done_fused = false;
         if (is_dbl) {
             const flux2_dbl_idx_t *db = &d->dbl[idx];
-            if (dsp_fused_ok && !db->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
+            if (dsp_fused_ok && !db->has_any_svd && d->dsp_t1_buf && d->dsp_norm_buf && s_va != 0ULL) {
                 uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
+                uint8_t *nb = (uint8_t *)d->dsp_norm_buf;
                 if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = true;
@@ -4148,12 +4185,13 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
-                f2_unpack_norm(d->file, db->span_off, s_host, db->img_q_norm, (float *)(t1 + off_iqn));
-                f2_unpack_norm(d->file, db->span_off, s_host, db->img_k_norm, (float *)(t1 + off_ikn));
-                f2_unpack_norm(d->file, db->span_off, s_host, db->txt_q_norm, (float *)(t1 + off_tqn));
-                f2_unpack_norm(d->file, db->span_off, s_host, db->txt_k_norm, (float *)(t1 + off_tkn));
+                f2_unpack_norm(d->file, db->span_off, s_host, db->img_q_norm, (float *)(nb + off_iqn));
+                f2_unpack_norm(d->file, db->span_off, s_host, db->img_k_norm, (float *)(nb + off_ikn));
+                f2_unpack_norm(d->file, db->span_off, s_host, db->txt_q_norm, (float *)(nb + off_tqn));
+                f2_unpack_norm(d->file, db->span_off, s_host, db->txt_k_norm, (float *)(nb + off_tkn));
+                q4_img_fastrpc_sync_dmabuf_write(d->dsp_norm_fd);
                 if (x_t1_cpu_dirty && !x_dsp_resident) {
-                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+                    q4_img_fastrpc_sync_dmabuf_rw(d->dsp_t1_fd);
                     x_t1_cpu_dirty = false;
                 }
 
@@ -4165,10 +4203,10 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 dp.mod_txt_va    = d->dsp_t1_va + off_mt;
                 dp.cos_va        = d->dsp_t1_va + off_cos;
                 dp.sin_va        = d->dsp_t1_va + off_sin;
-                dp.img_q_norm_va = d->dsp_t1_va + off_iqn;
-                dp.img_k_norm_va = d->dsp_t1_va + off_ikn;
-                dp.txt_q_norm_va = d->dsp_t1_va + off_tqn;
-                dp.txt_k_norm_va = d->dsp_t1_va + off_tkn;
+                dp.img_q_norm_va = d->dsp_norm_va + off_iqn;
+                dp.img_k_norm_va = d->dsp_norm_va + off_ikn;
+                dp.txt_q_norm_va = d->dsp_norm_va + off_tqn;
+                dp.txt_k_norm_va = d->dsp_norm_va + off_tkn;
                 dp.scratch_va    = d->dsp_t1_va + off_scr;
                 dp.scratch_bytes = (uint64_t)scr_bytes;
                 dp.n_img         = n_img_all;
@@ -4225,6 +4263,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                         d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         break;
                     }
+                    q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
+                } else if (x_in_t1 && !x_t1_cpu_dirty) {
+                    q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
                 } else if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1 = true;
@@ -4253,6 +4294,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     }
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
+                    if (!x_t1_cpu_dirty) q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = false;
                     x_t1_cpu_dirty    = false;
@@ -4265,8 +4307,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
             }
         } else {
             const flux2_sgl_idx_t *sb = &d->sgl[idx - FLUX2_DIT_N_DOUBLE];
-            if (dsp_fused_ok && !sb->has_any_svd && d->dsp_t1_buf && s_va != 0ULL) {
+            if (dsp_fused_ok && !sb->has_any_svd && d->dsp_t1_buf && d->dsp_norm_buf && s_va != 0ULL) {
                 uint8_t *t1 = (uint8_t *)d->dsp_t1_buf;
+                uint8_t *nb = (uint8_t *)d->dsp_norm_buf;
                 if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = true;
@@ -4274,10 +4317,11 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     x_dsp_resident    = false;
                     rope_dsp_resident = false;
                 }
-                f2_unpack_norm(d->file, sb->span_off, s_host, sb->q_norm, (float *)(t1 + off_iqn));
-                f2_unpack_norm(d->file, sb->span_off, s_host, sb->k_norm, (float *)(t1 + off_ikn));
+                f2_unpack_norm(d->file, sb->span_off, s_host, sb->q_norm, (float *)(nb + off_iqn));
+                f2_unpack_norm(d->file, sb->span_off, s_host, sb->k_norm, (float *)(nb + off_ikn));
+                q4_img_fastrpc_sync_dmabuf_write(d->dsp_norm_fd);
                 if (x_t1_cpu_dirty && !x_dsp_resident) {
-                    q4_img_fastrpc_sync_dmabuf_write(d->dsp_t1_fd);
+                    q4_img_fastrpc_sync_dmabuf_rw(d->dsp_t1_fd);
                     x_t1_cpu_dirty = false;
                 }
 
@@ -4287,8 +4331,8 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                 sp.mod_va        = d->dsp_t1_va + off_ms;
                 sp.cos_va        = d->dsp_t1_va + off_cos;
                 sp.sin_va        = d->dsp_t1_va + off_sin;
-                sp.q_norm_va     = d->dsp_t1_va + off_iqn;
-                sp.k_norm_va     = d->dsp_t1_va + off_ikn;
+                sp.q_norm_va     = d->dsp_norm_va + off_iqn;
+                sp.k_norm_va     = d->dsp_norm_va + off_ikn;
                 sp.scratch_va    = d->dsp_t1_va + off_scr;
                 sp.scratch_bytes = (uint64_t)scr_bytes;
                 sp.n_tot         = n_tot;
@@ -4339,6 +4383,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                         d->dsp_ms += (double)(q4_img_now_ns() - tc0) * 1e-6;
                         break;
                     }
+                    q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
+                } else if (x_in_t1 && !x_t1_cpu_dirty) {
+                    q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
                 } else if (!x_in_t1 && x_all) {
                     memcpy(t1 + off_x, x_all, (size_t)n_tot * H * sizeof(float));
                     x_in_t1 = true;
@@ -4369,6 +4416,7 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
                     }
                     if (!x_all) x_all = (float *)malloc((size_t)n_tot * H * sizeof(float));
                     if (!x_all) { rc = Q4_IMG_ERR_OOM; break; }
+                    if (!x_t1_cpu_dirty) q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
                     memcpy(x_all, (const uint8_t *)d->dsp_t1_buf + off_x, (size_t)n_tot * H * sizeof(float));
                     x_in_t1           = false;
                     x_t1_cpu_dirty    = false;
@@ -4408,6 +4456,9 @@ int q4_img_flux2_dit_step_vpred(q4_img_flux2_dit_t *d,
     /* 6. Pull target image tokens [n_txt .. n_txt + n_img_target - 1] -> AdaLNContinuous -> proj_out */
     if (rc == Q4_IMG_OK) {
         const uint64_t tf0 = q4_img_now_ns();
+        if (x_in_t1 && !x_t1_cpu_dirty) {
+            q4_img_fastrpc_sync_dmabuf_read(d->dsp_t1_fd);
+        }
         const float *h_img = x_in_t1
                            ? ((const float *)((const uint8_t *)d->dsp_t1_buf + off_x) + (size_t)n_txt * H)
                            : (x_all + (size_t)n_txt * H);

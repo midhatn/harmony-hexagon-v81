@@ -83,6 +83,21 @@ struct q4_av_campp_ctx_s {
     cam_conv_t  dense;
 };
 
+#define CAM_MAX_CH     4096u
+#define CAM_MAX_FRAMES 65536u
+
+static bool cam_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool cam_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+    if (a != 0u && b > UINT32_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 static void cam_set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0u) snprintf(buf, cap, "%s", msg ? msg : "campp error");
 }
@@ -112,7 +127,8 @@ static bool cam_load_conv(const q4_audio_file_t *f, const char *prefix,
     char nm[64];
     snprintf(nm, sizeof(nm), "%s.w", prefix);
     const q4_audio_tensor_entry_t *wte = q4_aud_find_tensor(f, nm);
-    if (!wte || wte->n_dims != 2u || wte->dims[0] == 0u || wte->dims[1] == 0u) return false;
+    if (!wte || wte->n_dims != 2u || wte->dims[0] == 0u || wte->dims[1] == 0u ||
+        !q4_aud_tensor_data(f, wte)) return false;
     out_c->w    = wte;
     out_c->co   = wte->dims[0];
     out_c->k_in = wte->dims[1];
@@ -256,11 +272,13 @@ int q4_av_campp_open(const char *q4aud_path,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    if (ctx->sample_rate == 0u || ctx->n_mels < 8u || (ctx->n_mels % 8u) != 0u ||
-        ctx->n_fft < 16u || ctx->win_length == 0u || ctx->win_length > ctx->n_fft ||
-        ctx->hop_length == 0u || ctx->embed_dim == 0u || ctx->embed_dim > 4096u ||
-        ctx->tdnn_k == 0u || (ctx->tdnn_k & 1u) == 0u || ctx->tdnn_stride == 0u ||
-        ctx->seg_pool_size == 0u) {
+    if (ctx->sample_rate == 0u || ctx->n_mels < 8u || ctx->n_mels > 512u || (ctx->n_mels % 8u) != 0u ||
+        ctx->n_fft < 16u || ctx->n_fft > 16384u || (ctx->n_fft & (ctx->n_fft - 1u)) != 0u ||
+        ctx->win_length == 0u || ctx->win_length > ctx->n_fft ||
+        ctx->hop_length == 0u || !isfinite(ctx->preemphasis) ||
+        ctx->embed_dim == 0u || ctx->embed_dim > CAM_MAX_CH ||
+        ctx->tdnn_k == 0u || ctx->tdnn_k > 63u || (ctx->tdnn_k & 1u) == 0u ||
+        ctx->tdnn_stride == 0u || ctx->seg_pool_size == 0u) {
         cam_set_err(err_buf, err_cap, "q4_av_campp_open: invalid geometry");
         q4_av_campp_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -283,13 +301,25 @@ int q4_av_campp_open(const char *q4aud_path,
               cam_load_conv(f, "head.c2", false, &ctx->head_c2) &&
               cam_load_conv(f, "tdnn", false, &ctx->tdnn) &&
               cam_load_conv(f, "dense", true, &ctx->dense);
+    uint32_t c0_k3 = 0u, fcm_flat = 0u, expect_tdnn_k = 0u;
+    const uint32_t h3_exp = ctx->n_mels / 8u;
     if (!ok || ctx->dense.co != ctx->embed_dim ||
-        ctx->head_l1_0_c1.co != ctx->head_c1.co || ctx->head_l1_0_c2.co != ctx->head_c1.co ||
-        ctx->head_l1_0_sc.co != ctx->head_c1.co || ctx->head_l1_1_c1.co != ctx->head_c1.co ||
-        ctx->head_l1_1_c2.co != ctx->head_c1.co || ctx->head_l2_0_c1.co != ctx->head_c1.co ||
-        ctx->head_l2_0_c2.co != ctx->head_c1.co || ctx->head_l2_0_sc.co != ctx->head_c1.co ||
-        ctx->head_l2_1_c1.co != ctx->head_c1.co || ctx->head_l2_1_c2.co != ctx->head_c1.co ||
-        ctx->head_c2.co != ctx->head_c1.co) {
+        ctx->head_c1.co == 0u || ctx->head_c1.co > 512u || ctx->head_c1.k_in != 9u ||
+        !cam_mul_u32_ok(ctx->head_c1.co, 9u, &c0_k3) ||
+        !cam_mul_u32_ok(ctx->head_c1.co, h3_exp, &fcm_flat) ||
+        !cam_mul_u32_ok(fcm_flat, ctx->tdnn_k, &expect_tdnn_k) ||
+        ctx->tdnn.co == 0u || ctx->tdnn.co > CAM_MAX_CH || ctx->tdnn.k_in != expect_tdnn_k ||
+        ctx->head_l1_0_c1.co != ctx->head_c1.co || ctx->head_l1_0_c1.k_in != c0_k3 ||
+        ctx->head_l1_0_c2.co != ctx->head_c1.co || ctx->head_l1_0_c2.k_in != c0_k3 ||
+        ctx->head_l1_0_sc.co != ctx->head_c1.co || ctx->head_l1_0_sc.k_in != ctx->head_c1.co ||
+        ctx->head_l1_1_c1.co != ctx->head_c1.co || ctx->head_l1_1_c1.k_in != c0_k3 ||
+        ctx->head_l1_1_c2.co != ctx->head_c1.co || ctx->head_l1_1_c2.k_in != c0_k3 ||
+        ctx->head_l2_0_c1.co != ctx->head_c1.co || ctx->head_l2_0_c1.k_in != c0_k3 ||
+        ctx->head_l2_0_c2.co != ctx->head_c1.co || ctx->head_l2_0_c2.k_in != c0_k3 ||
+        ctx->head_l2_0_sc.co != ctx->head_c1.co || ctx->head_l2_0_sc.k_in != ctx->head_c1.co ||
+        ctx->head_l2_1_c1.co != ctx->head_c1.co || ctx->head_l2_1_c1.k_in != c0_k3 ||
+        ctx->head_l2_1_c2.co != ctx->head_c1.co || ctx->head_l2_1_c2.k_in != c0_k3 ||
+        ctx->head_c2.co != ctx->head_c1.co || ctx->head_c2.k_in != c0_k3) {
         cam_set_err(err_buf, err_cap, "q4_av_campp_open: missing or mismatched FCM/TDNN/dense tensors");
         q4_av_campp_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -324,9 +354,13 @@ int q4_av_campp_open(const char *q4aud_path,
             lok = lok && cam_load_conv(f, p, false, &ly->c1);
             snprintf(p, sizeof(p), "b%d.d%u.c2", b + 1, j + 1u);
             lok = lok && cam_load_conv(f, p, false, &ly->c2);
+            uint32_t l1_k3 = 0u;
             if (!lok || ly->bn.c != run_c || ly->l1.k_in != ly->bn.c ||
-                ly->loc.k_in != ly->l1.co * 3u || ly->c1.k_in != ly->l1.co ||
-                ly->c2.k_in != ly->c1.co || ly->c2.co != ly->loc.co) {
+                ly->l1.co > CAM_MAX_CH || ly->loc.co > CAM_MAX_CH || ly->c1.co > CAM_MAX_CH ||
+                !cam_mul_u32_ok(ly->l1.co, 3u, &l1_k3) ||
+                ly->loc.k_in != l1_k3 || ly->c1.k_in != ly->l1.co ||
+                ly->c2.k_in != ly->c1.co || ly->c2.co != ly->loc.co ||
+                ly->loc.co > CAM_MAX_CH - run_c) {
                 cam_set_err(err_buf, err_cap, "q4_av_campp_open: invalid CAM layer shapes");
                 q4_av_campp_close(ctx);
                 return Q4_AUD_ERR_FORMAT;
@@ -341,12 +375,19 @@ int q4_av_campp_open(const char *q4aud_path,
             return Q4_AUD_ERR_FORMAT;
         }
         snprintf(tp, sizeof(tp), "tr%d", b + 1);
-        if (!cam_load_conv(f, tp, false, &blk->tr) || blk->tr.k_in != blk->tr_bn.c) {
+        if (!cam_load_conv(f, tp, false, &blk->tr) || blk->tr.k_in != blk->tr_bn.c ||
+            blk->tr.co == 0u || blk->tr.co > CAM_MAX_CH) {
             cam_set_err(err_buf, err_cap, "q4_av_campp_open: missing transit conv");
             q4_av_campp_close(ctx);
             return Q4_AUD_ERR_FORMAT;
         }
         expect_c = blk->tr.co;
+    }
+    uint32_t dense_in_exp = 0u;
+    if (!cam_mul_u32_ok(expect_c, 2u, &dense_in_exp) || ctx->dense.k_in != dense_in_exp) {
+        cam_set_err(err_buf, err_cap, "q4_av_campp_open: mismatched dense input channels");
+        q4_av_campp_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
     }
 
     *out_ctx = ctx;
@@ -366,14 +407,36 @@ static int cam_conv2d_chw(const q4_audio_file_t *f,
                           int n_threads,
                           float *out_chw,
                           size_t out_cap_elems) {
-    const uint32_t Ho = (H + 2u * pad - kh) / sh + 1u;
-    const uint32_t Wo = W + 2u * pad - kw + 1u;
-    const uint32_t M  = Ho * Wo;
-    const uint32_t K  = ci * kh * kw;
-    if (cv->k_in != K || (size_t)cv->co * (size_t)M > out_cap_elems) return Q4_AUD_ERR_FORMAT;
+    if (sh == 0u || kh == 0u || kw == 0u ||
+        (uint64_t)H + 2ULL * (uint64_t)pad < (uint64_t)kh ||
+        (uint64_t)W + 2ULL * (uint64_t)pad < (uint64_t)kw) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint64_t Ho64 = ((uint64_t)H + 2ULL * (uint64_t)pad - (uint64_t)kh) / (uint64_t)sh + 1ULL;
+    const uint64_t Wo64 = (uint64_t)W + 2ULL * (uint64_t)pad - (uint64_t)kw + 1ULL;
+    if (Ho64 == 0ULL || Ho64 > UINT32_MAX || Wo64 == 0ULL || Wo64 > UINT32_MAX) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint32_t Ho = (uint32_t)Ho64;
+    const uint32_t Wo = (uint32_t)Wo64;
+    uint32_t M = 0u, khw = 0u, K = 0u;
+    size_t out_need = 0u, mk_elems = 0u, im2col_b = 0u, y_b = 0u;
+    const uint8_t *w_ptr = q4_aud_tensor_data(f, cv->w);
+    if (!w_ptr ||
+        !cam_mul_u32_ok(Ho, Wo, &M) ||
+        !cam_mul_u32_ok(kh, kw, &khw) ||
+        !cam_mul_u32_ok(ci, khw, &K) ||
+        cv->k_in != K ||
+        !cam_mul_size_ok((size_t)cv->co, (size_t)M, &out_need) ||
+        out_need > out_cap_elems ||
+        !cam_mul_size_ok((size_t)M, (size_t)K, &mk_elems) ||
+        !cam_mul_size_ok(mk_elems, sizeof(float), &im2col_b) ||
+        !cam_mul_size_ok(out_need, sizeof(float), &y_b)) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
-    float *im2col = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
-    float *y_mc   = (float *)malloc((size_t)M * (size_t)cv->co * sizeof(float));
+    float *im2col = (float *)malloc(im2col_b);
+    float *y_mc   = (float *)malloc(y_b);
     if (!im2col || !y_mc) {
         free(im2col); free(y_mc);
         return Q4_AUD_ERR_OOM;
@@ -434,9 +497,10 @@ static int cam_gemm_f32act(const q4_audio_file_t *f,
                            size_t y_cap_elems) {
     const uint32_t N = cv->co;
     const uint32_t K = cv->k_in;
+    size_t mk_elems = 0u, mn_elems = 0u;
     if (M == 0u || N == 0u || K == 0u ||
-        (size_t)M * (size_t)K > x_cap_elems ||
-        (size_t)M * (size_t)N > y_cap_elems) {
+        !cam_mul_size_ok((size_t)M, (size_t)K, &mk_elems) || mk_elems > x_cap_elems ||
+        !cam_mul_size_ok((size_t)M, (size_t)N, &mn_elems) || mn_elems > y_cap_elems) {
         return Q4_AUD_ERR_FORMAT;
     }
     float *w_row = (float *)malloc((size_t)K * sizeof(float));
@@ -495,11 +559,19 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
     const uint32_t n_freqs = n_fft / 2u + 1u;
 
     /* 1. Exact Kaldi 80-Mel fbank (snip_edges=True; zero-pad short clips to >= win_len) */
-    const uint32_t T = (n_samples >= (size_t)win_len)
-                           ? (uint32_t)((n_samples - (size_t)win_len) / (size_t)hop + 1u)
-                           : 1u;
+    const uint64_t T64 = (n_samples >= (size_t)win_len)
+                             ? ((uint64_t)(n_samples - (size_t)win_len) / (uint64_t)hop + 1ULL)
+                             : 1ULL;
+    if (T64 == 0ULL || T64 > (uint64_t)CAM_MAX_FRAMES) return Q4_AUD_ERR_ARG;
+    const uint32_t T = (uint32_t)T64;
 
-    float *fbank_ft = (float *)malloc((size_t)n_mels * (size_t)T * sizeof(float));
+    size_t fbank_elems = 0u, fbank_bytes = 0u;
+    if (!cam_mul_size_ok((size_t)n_mels, (size_t)T, &fbank_elems) ||
+        !cam_mul_size_ok(fbank_elems, sizeof(float), &fbank_bytes)) {
+        return Q4_AUD_ERR_OOM;
+    }
+
+    float *fbank_ft = (float *)malloc(fbank_bytes);
     float *re       = (float *)malloc((size_t)n_fft * sizeof(float));
     float *im       = (float *)malloc((size_t)n_fft * sizeof(float));
     float *frame    = (float *)malloc((size_t)win_len * sizeof(float));
@@ -560,12 +632,21 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
     const uint32_t H2 = (H1 + 1u) / 2u; /* 20 */
     const uint32_t H3 = (H2 + 1u) / 2u; /* 10 */
 
-    const size_t cap_b0 = (size_t)C0 * (size_t)H0 * (size_t)T;
-    const size_t cap_b1 = (size_t)C0 * (size_t)H1 * (size_t)T;
-    float *b0 = (float *)malloc(cap_b0 * sizeof(float));
-    float *b1 = (float *)malloc(cap_b1 * sizeof(float));
-    float *b2 = (float *)malloc(cap_b1 * sizeof(float));
-    float *b3 = (float *)malloc(cap_b1 * sizeof(float));
+    size_t c0h0 = 0u, cap_b0 = 0u, b0_bytes = 0u;
+    size_t c0h1 = 0u, cap_b1 = 0u, b1_bytes = 0u;
+    if (!cam_mul_size_ok((size_t)C0, (size_t)H0, &c0h0) ||
+        !cam_mul_size_ok(c0h0, (size_t)T, &cap_b0) ||
+        !cam_mul_size_ok(cap_b0, sizeof(float), &b0_bytes) ||
+        !cam_mul_size_ok((size_t)C0, (size_t)H1, &c0h1) ||
+        !cam_mul_size_ok(c0h1, (size_t)T, &cap_b1) ||
+        !cam_mul_size_ok(cap_b1, sizeof(float), &b1_bytes)) {
+        free(fbank_ft);
+        return Q4_AUD_ERR_OOM;
+    }
+    float *b0 = (float *)malloc(b0_bytes);
+    float *b1 = (float *)malloc(b1_bytes);
+    float *b2 = (float *)malloc(b1_bytes);
+    float *b3 = (float *)malloc(b1_bytes);
     if (!b0 || !b1 || !b2 || !b3) {
         free(fbank_ft); free(b0); free(b1); free(b2); free(b3);
         return Q4_AUD_ERR_OOM;
@@ -644,12 +725,25 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
     const uint32_t tk   = ctx->tdnn_k;
     const uint32_t tpad = tk / 2u;
     const uint32_t ts   = ctx->tdnn_stride;
-    const uint32_t T2   = (T + 2u * tpad - tk) / ts + 1u;
-    const uint32_t td_k = C_fcm * tk;
-    if (ctx->tdnn.k_in != td_k) { free(b2); return Q4_AUD_ERR_FORMAT; }
+    if ((uint64_t)T + 2ULL * (uint64_t)tpad < (uint64_t)tk) { free(b2); return Q4_AUD_ERR_FORMAT; }
+    const uint64_t T2_64 = ((uint64_t)T + 2ULL * (uint64_t)tpad - (uint64_t)tk) / (uint64_t)ts + 1ULL;
+    uint32_t td_k = 0u;
+    if (T2_64 == 0ULL || T2_64 > UINT32_MAX || !cam_mul_u32_ok(C_fcm, tk, &td_k) || ctx->tdnn.k_in != td_k) {
+        free(b2);
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint32_t T2 = (uint32_t)T2_64;
 
-    float *td_col = (float *)malloc((size_t)T2 * (size_t)td_k * sizeof(float));
-    float *cur_tc = (float *)malloc((size_t)T2 * (size_t)ctx->tdnn.co * sizeof(float));
+    size_t td_col_e = 0u, td_col_b = 0u, cur_tc_e = 0u, cur_tc_b = 0u;
+    if (!cam_mul_size_ok((size_t)T2, (size_t)td_k, &td_col_e) ||
+        !cam_mul_size_ok(td_col_e, sizeof(float), &td_col_b) ||
+        !cam_mul_size_ok((size_t)T2, (size_t)ctx->tdnn.co, &cur_tc_e) ||
+        !cam_mul_size_ok(cur_tc_e, sizeof(float), &cur_tc_b)) {
+        free(b2);
+        return Q4_AUD_ERR_OOM;
+    }
+    float *td_col = (float *)malloc(td_col_b);
+    float *cur_tc = (float *)malloc(cur_tc_b);
     if (!td_col || !cur_tc) {
         free(b2); free(td_col); free(cur_tc);
         return Q4_AUD_ERR_OOM;
@@ -679,17 +773,19 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
 
     /* 4. Three Dense-TDNN CAM++ blocks + Transitions (time-major [T2, C]) */
     const uint32_t seg_sz = ctx->seg_pool_size;
-    const uint32_t n_segs = (T2 + seg_sz - 1u) / seg_sz;
+    const uint32_t n_segs = ((T2 - 1u) / seg_sz) + 1u;
 
     for (int bi = 0; bi < 3; bi++) {
         const cam_block_t *blk = &ctx->blocks[bi];
         const uint32_t c_final = blk->tr_bn.c;
-        if (cur_c > c_final) {
+        size_t dense_elems = 0u, dense_bytes = 0u;
+        if (cur_c > c_final ||
+            !cam_mul_size_ok((size_t)T2, (size_t)c_final, &dense_elems) ||
+            !cam_mul_size_ok(dense_elems, sizeof(float), &dense_bytes)) {
             free(cur_tc);
             return Q4_AUD_ERR_FORMAT;
         }
         /* Allocate single dense growth buffer [T2, c_final] */
-        const size_t dense_elems = (size_t)T2 * (size_t)c_final;
         float *dense_buf = (float *)calloc(dense_elems, sizeof(float));
         float *bn_tmp    = (float *)calloc(dense_elems, sizeof(float));
         if (!dense_buf || !bn_tmp) {
@@ -717,12 +813,28 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
                 return Q4_AUD_ERR_FORMAT;
             }
 
-            float *z_tc   = (float *)malloc((size_t)T2 * (size_t)bn_c * sizeof(float));
-            float *col3   = (float *)malloc((size_t)T2 * (size_t)(bn_c * 3u) * sizeof(float));
-            float *loc_tc = (float *)malloc((size_t)T2 * (size_t)out_c * sizeof(float));
-            float *ctx_s  = (float *)calloc((size_t)n_segs * (size_t)bn_c, sizeof(float));
-            float *c1_s   = (float *)calloc((size_t)n_segs * (size_t)mid_c, sizeof(float));
-            float *mask_s = (float *)calloc((size_t)n_segs * (size_t)out_c, sizeof(float));
+            uint32_t bn_c3 = 0u;
+            size_t z_e = 0u, z_b = 0u, col3_e = 0u, col3_b = 0u, loc_e = 0u, loc_b = 0u;
+            size_t ctx_e = 0u, c1_e = 0u, mask_e = 0u;
+            if (!cam_mul_u32_ok(bn_c, 3u, &bn_c3) ||
+                !cam_mul_size_ok((size_t)T2, (size_t)bn_c, &z_e) ||
+                !cam_mul_size_ok(z_e, sizeof(float), &z_b) ||
+                !cam_mul_size_ok((size_t)T2, (size_t)bn_c3, &col3_e) ||
+                !cam_mul_size_ok(col3_e, sizeof(float), &col3_b) ||
+                !cam_mul_size_ok((size_t)T2, (size_t)out_c, &loc_e) ||
+                !cam_mul_size_ok(loc_e, sizeof(float), &loc_b) ||
+                !cam_mul_size_ok((size_t)n_segs, (size_t)bn_c, &ctx_e) ||
+                !cam_mul_size_ok((size_t)n_segs, (size_t)mid_c, &c1_e) ||
+                !cam_mul_size_ok((size_t)n_segs, (size_t)out_c, &mask_e)) {
+                free(dense_buf); free(bn_tmp);
+                return Q4_AUD_ERR_OOM;
+            }
+            float *z_tc   = (float *)malloc(z_b);
+            float *col3   = (float *)malloc(col3_b);
+            float *loc_tc = (float *)malloc(loc_b);
+            float *ctx_s  = (float *)calloc(ctx_e, sizeof(float));
+            float *c1_s   = (float *)calloc(c1_e, sizeof(float));
+            float *mask_s = (float *)calloc(mask_e, sizeof(float));
             float *g_mean = (float *)calloc((size_t)bn_c, sizeof(float));
             if (!z_tc || !col3 || !loc_tc || !ctx_s || !c1_s || !mask_s || !g_mean) {
                 free(dense_buf); free(bn_tmp); free(z_tc); free(col3);
@@ -822,26 +934,33 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         free(dense_buf);
 
         cur_c  = blk->tr.co;
-        cur_tc = (float *)malloc((size_t)T2 * (size_t)cur_c * sizeof(float));
+        size_t tr_elems = 0u, tr_bytes = 0u;
+        if (!cam_mul_size_ok((size_t)T2, (size_t)cur_c, &tr_elems) ||
+            !cam_mul_size_ok(tr_elems, sizeof(float), &tr_bytes)) {
+            free(bn_tmp);
+            return Q4_AUD_ERR_OOM;
+        }
+        cur_tc = (float *)malloc(tr_bytes);
         if (!cur_tc) {
             free(bn_tmp);
             return Q4_AUD_ERR_OOM;
         }
-        int trc = cam_gemm_f32act(ctx->file, &blk->tr, T2, bn_tmp, dense_elems, cur_tc, (size_t)T2 * (size_t)cur_c);
+        int trc = cam_gemm_f32act(ctx->file, &blk->tr, T2, bn_tmp, dense_elems, cur_tc, tr_elems);
         free(bn_tmp);
         if (trc != Q4_AUD_OK) {
             free(cur_tc);
             return trc;
         }
-        if (bi == 2) relu_inplace(cur_tc, (size_t)T2 * (size_t)cur_c);
+        if (bi == 2) relu_inplace(cur_tc, tr_elems);
     }
 
     /* 5. Statistics Pooling: [mean(cur_c), unbiased_std(cur_c)] -> [2 * cur_c] */
-    if (ctx->dense.k_in != cur_c * 2u) {
+    uint32_t stats_c = 0u;
+    if (!cam_mul_u32_ok(cur_c, 2u, &stats_c) || ctx->dense.k_in != stats_c) {
         free(cur_tc);
         return Q4_AUD_ERR_FORMAT;
     }
-    float *stats = (float *)calloc((size_t)(cur_c * 2u), sizeof(float));
+    float *stats = (float *)calloc((size_t)stats_c, sizeof(float));
     if (!stats) {
         free(cur_tc);
         return Q4_AUD_ERR_OOM;

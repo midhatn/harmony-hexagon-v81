@@ -552,6 +552,39 @@ void q4_img_fastrpc_sync_dmabuf_write(int32_t fd) {
 #endif
 }
 
+void q4_img_fastrpc_sync_dmabuf_read(int32_t fd) {
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    if (fd >= 0) {
+        struct dma_buf_sync s;
+        s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    }
+#else
+    (void)fd;
+#endif
+}
+
+void q4_img_fastrpc_sync_dmabuf_rw(int32_t fd) {
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    if (fd >= 0) {
+        struct dma_buf_sync s;
+#ifdef DMA_BUF_SYNC_RW
+        const uint64_t rw = DMA_BUF_SYNC_RW;
+#else
+        const uint64_t rw = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
+#endif
+        s.flags = DMA_BUF_SYNC_START | rw;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+        s.flags = DMA_BUF_SYNC_END | rw;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    }
+#else
+    (void)fd;
+#endif
+}
+
 void q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
                              void *host_ptr,
                              int32_t fd,
@@ -627,6 +660,27 @@ int q4_img_fastrpc_get_scratch(q4_img_fastrpc_t *rpc,
     if (out_dsp_va)  *out_dsp_va  = va;
     if (out_is_va40) *out_is_va40 = is40;
     return Q4_IMG_OK;
+}
+
+void q4_img_fastrpc_sync_scratch_write(q4_img_fastrpc_t *rpc, int slot) {
+    if (!rpc || (slot != 0 && slot != 1)) return;
+    if (rpc->scratch[slot].fd >= 0) {
+        q4_img_fastrpc_sync_dmabuf_write(rpc->scratch[slot].fd);
+    }
+}
+
+void q4_img_fastrpc_sync_scratch_read(q4_img_fastrpc_t *rpc, int slot) {
+    if (!rpc || (slot != 0 && slot != 1)) return;
+    if (rpc->scratch[slot].fd >= 0) {
+        q4_img_fastrpc_sync_dmabuf_read(rpc->scratch[slot].fd);
+    }
+}
+
+void q4_img_fastrpc_sync_scratch_rw(q4_img_fastrpc_t *rpc, int slot) {
+    if (!rpc || (slot != 0 && slot != 1)) return;
+    if (rpc->scratch[slot].fd >= 0) {
+        q4_img_fastrpc_sync_dmabuf_rw(rpc->scratch[slot].fd);
+    }
 }
 
 void q4_img_fastrpc_release_scratch(q4_img_fastrpc_t *rpc) {

@@ -815,6 +815,8 @@ void              q4_img_fastrpc_free_host_dmabuf(q4_img_fastrpc_t *rpc,
                                                   void *host_ptr,
                                                   int32_t fd);
 void              q4_img_fastrpc_sync_dmabuf_write(int32_t fd);
+void              q4_img_fastrpc_sync_dmabuf_read(int32_t fd);
+void              q4_img_fastrpc_sync_dmabuf_rw(int32_t fd);
 void              q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
                                           void *host_ptr,
                                           int32_t fd,
@@ -829,6 +831,9 @@ int               q4_img_fastrpc_get_scratch(q4_img_fastrpc_t *rpc,
                                              void **out_host_ptr,
                                              uint64_t *out_dsp_va,
                                              bool *out_is_va40);
+void              q4_img_fastrpc_sync_scratch_write(q4_img_fastrpc_t *rpc, int slot);
+void              q4_img_fastrpc_sync_scratch_read(q4_img_fastrpc_t *rpc, int slot);
+void              q4_img_fastrpc_sync_scratch_rw(q4_img_fastrpc_t *rpc, int slot);
 void              q4_img_fastrpc_release_scratch(q4_img_fastrpc_t *rpc);
 int               q4_img_fastrpc_gemm(q4_img_fastrpc_t *rpc,
                                       const q4_img_gemm_params_t *p,

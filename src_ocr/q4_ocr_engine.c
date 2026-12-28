@@ -67,8 +67,9 @@ int q4_ocr_validate_header(const q4ocr_header_t *hdr, uint64_t file_size) {
         hdr->total_file_bytes != file_size ||
         (hdr->flags & Q4OCR_FLAG_HAS_SHA256) == 0u ||
         hdr->line_height == 0u || (hdr->line_height % 8u) != 0u ||
-        hdr->line_height > (UINT32_MAX / 16u) ||
-        hdr->max_width == 0u ||
+        hdr->line_height > 1024u ||
+        hdr->max_width == 0u || hdr->max_width > 8192u ||
+        hdr->pad_right > 256u ||
         hdr->d_model == 0u || hdr->d_model > (UINT32_MAX / 36u) ||
         hdr->ffn_dim == 0u ||
         hdr->n_heads == 0u || (hdr->d_model % hdr->n_heads) != 0u ||
@@ -163,6 +164,8 @@ typedef struct ocr_tensor_view {
     const int8_t *packed;
     const float  *scales;
     const float  *scales_pad;
+    uint32_t      packed_N;
+    uint32_t      packed_K;
     uint32_t      dtype;
     uint32_t      ndim;
     uint32_t      shape[4];
@@ -287,12 +290,13 @@ static bool validate_vec_fp32(const ocr_tensor_view_t *v, uint32_t len) {
 static bool validate_mat_linear(const ocr_tensor_view_t *v, uint32_t rows, uint32_t cols) {
     if (!v || !v->data || rows == 0u || cols == 0u) return false;
     if (v->shape[0] != rows || v->shape[1] != cols) return false;
+    const uint64_t elems = (uint64_t)rows * (uint64_t)cols;
     if (v->dtype == Q4OCR_DTYPE_FP32) {
-        return v->data_bytes >= (uint64_t)rows * (uint64_t)cols * (uint64_t)sizeof(float);
+        return v->data_bytes == elems * (uint64_t)sizeof(float);
     }
     if (v->dtype == Q4OCR_DTYPE_Q8_ROW) {
         return v->scales != NULL &&
-               v->data_bytes >= (uint64_t)rows * (uint64_t)cols &&
+               v->data_bytes == elems &&
                v->scale_bytes >= (uint64_t)rows * (uint64_t)sizeof(float);
     }
     return false;
@@ -305,11 +309,11 @@ static bool validate_conv3x3_weight(const ocr_tensor_view_t *v, uint32_t out_c, 
     }
     const uint64_t elems = (uint64_t)out_c * (uint64_t)in_c * 9ULL;
     if (v->dtype == Q4OCR_DTYPE_FP32) {
-        return v->data_bytes >= elems * (uint64_t)sizeof(float);
+        return v->data_bytes == elems * (uint64_t)sizeof(float);
     }
     if (v->dtype == Q4OCR_DTYPE_Q8_ROW) {
         return v->scales != NULL &&
-               v->data_bytes >= elems &&
+               v->data_bytes == elems &&
                v->scale_bytes >= (uint64_t)out_c * (uint64_t)sizeof(float);
     }
     return false;
@@ -603,7 +607,9 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
 
             poff = (poff + 63u) & ~(size_t)63u;
             int8_t *dst = eng->q8_pack_arena + poff;
-            eng->tensors[i].packed = dst;
+            eng->tensors[i].packed   = dst;
+            eng->tensors[i].packed_N = N;
+            eng->tensors[i].packed_K = K;
             if ((N & 7u) != 0u) {
                 float *sp = eng->q8_scale_arena + soff;
                 memcpy(sp, eng->tensors[i].scales, (size_t)N * sizeof(float));
@@ -968,9 +974,14 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 }
                 const ocr_tensor_view_t *wt = &eng->tensors[op->w_idx];
                 const uint64_t w_elem = (wt->dtype == Q4OCR_DTYPE_Q8_ROW) ? 1ULL : (uint64_t)sizeof(float);
-                const uint64_t w_need = (uint64_t)op->out_c * (uint64_t)(in0->c / grp) *
-                                        (uint64_t)op->kh * (uint64_t)op->kw * w_elem;
-                if (wt->data_bytes < w_need ||
+                const uint64_t k_op64 = (uint64_t)(in0->c / grp) * (uint64_t)op->kh * (uint64_t)op->kw;
+                if (k_op64 == 0ULL || k_op64 > (uint64_t)UINT32_MAX ||
+                    (uint64_t)op->out_c > (UINT64_MAX / w_elem) / k_op64) {
+                    rc = Q4_OCR_ERR_FORMAT; break;
+                }
+                const uint32_t k_op = (uint32_t)k_op64;
+                const uint64_t w_need = (uint64_t)op->out_c * k_op64 * w_elem;
+                if (wt->shape[0] != op->out_c || wt->data_bytes != w_need ||
                     (wt->dtype == Q4OCR_DTYPE_Q8_ROW &&
                      (!wt->scales || wt->scale_bytes < (uint64_t)op->out_c * sizeof(float)))) {
                     rc = Q4_OCR_ERR_FORMAT; break;
@@ -998,10 +1009,17 @@ static int run_dbnet_raw_ex(q4_ocr_engine_t *eng,
                 out.c = op->out_c; out.h = oh; out.w = ow;
                 out.data = db_pool_acquire(&db_pool, (size_t)out.c * oh * ow, &out.cap_floats);
                 if (!out.data) { rc = Q4_OCR_ERR_OOM; break; }
+                const bool pack_match = (wt->dtype == Q4OCR_DTYPE_Q8_ROW &&
+                                         wt->packed != NULL &&
+                                         wt->packed_N == op->out_c &&
+                                         wt->packed_K == k_op);
                 rc = q4_ocr_conv2d_ex(eng->pool, eng->backend,
                                       in0->data, in0->c, in0->h, in0->w,
                                       wt->data, (wt->dtype == Q4OCR_DTYPE_Q8_ROW),
-                                      wt->packed, wt->scales, wt->scales_pad, bias,
+                                      pack_match ? wt->packed : NULL,
+                                      wt->scales,
+                                      pack_match ? wt->scales_pad : NULL,
+                                      bias,
                                       op->out_c, op->kh, op->kw, op->sh, op->sw, op->pad_h, op->pad_w,
                                       grp,
                                       (q4_ocr_act_t)op->act, op->act_p0, op->act_p1,
@@ -1327,9 +1345,13 @@ static int run_linear_ex(q4_ocr_engine_t *eng,
     const uint32_t K = w->shape[1];
     const float *bias = b ? (const float *)b->data : NULL;
     if (w->dtype == Q4OCR_DTYPE_Q8_ROW) {
+        const bool pack_match = (w->packed != NULL && w->packed_N == N && w->packed_K == K);
         return q4_ocr_gemm_i8_f32_ex(eng->pool, eng->backend, X,
-                                     (const int8_t *)w->data, w->packed,
-                                     w->scales, w->scales_pad, bias,
+                                     (const int8_t *)w->data,
+                                     pack_match ? w->packed : NULL,
+                                     w->scales,
+                                     pack_match ? w->scales_pad : NULL,
+                                     bias,
                                      Y, M, N, K, N, act, add_to_c,
                                      a_scratch, a_scratch_bytes,
                                      asc_scratch, asc_scratch_cap);
@@ -1357,9 +1379,16 @@ static int run_stem_conv_fused(q4_ocr_engine_t *eng,
                                float *out) {
     const ocr_tensor_view_t *w = &eng->stem_w[stem_idx];
     const ocr_tensor_view_t *b = &eng->stem_b[stem_idx];
+    const bool pack_match = (w->dtype == Q4OCR_DTYPE_Q8_ROW &&
+                             w->packed != NULL &&
+                             w->packed_N == w->shape[0] &&
+                             w->packed_K == C_in * 9u);
     return q4_ocr_conv2d_ex(eng->pool, eng->backend, in, C_in, H, W,
                             w->data, (w->dtype == Q4OCR_DTYPE_Q8_ROW),
-                            w->packed, w->scales, w->scales_pad, (const float *)b->data,
+                            pack_match ? w->packed : NULL,
+                            w->scales,
+                            pack_match ? w->scales_pad : NULL,
+                            (const float *)b->data,
                             w->shape[0], 3u, 3u, sh, sw, 1u, 1u, 1u,
                             act, 0.0f, 0.0f, res_add, out, NULL, NULL);
 }
@@ -1803,8 +1832,13 @@ static int run_reader_batch(q4_ocr_engine_t *eng,
     for (uint32_t b = 0u; b < B; b++) {
         if (widths[b] > max_w) max_w = widths[b];
     }
-    const uint32_t W_pad = ((max_w + eng->hdr.pad_right + 3u) / 4u) * 4u;
+    const uint64_t w_pad64 = (((uint64_t)max_w + (uint64_t)eng->hdr.pad_right + 3ULL) / 4ULL) * 4ULL;
+    if (w_pad64 < (uint64_t)max_w || w_pad64 < 4ULL || w_pad64 > 16384ULL) {
+        return Q4_OCR_ERR_FORMAT;
+    }
+    const uint32_t W_pad = (uint32_t)w_pad64;
     const uint32_t T     = W_pad / 4u;
+    if (T == 0u || B > (UINT32_MAX - 7u) / T) return Q4_OCR_ERR_FORMAT;
     const uint32_t BT    = B * T;
     const uint32_t BT8   = (BT + 7u) & ~7u;
     const uint32_t max_k = (FFN > fdim) ? FFN : fdim;

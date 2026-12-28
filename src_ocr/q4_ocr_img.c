@@ -864,17 +864,27 @@ int q4_ocr_rotate_gray_deg_expand(const uint8_t *src, uint32_t w, uint32_t h,
     if (out_dst) *out_dst = NULL;
     if (out_w)   *out_w   = 0u;
     if (out_h)   *out_h   = 0u;
-    if (!src || w == 0u || h == 0u || !out_dst || !out_w || !out_h) return Q4_OCR_ERR_ARG;
+    if (!src || w == 0u || h == 0u || !out_dst || !out_w || !out_h || !isfinite(angle_deg_ccw)) {
+        return Q4_OCR_ERR_ARG;
+    }
 
-    const float rad = fabsf(angle_deg_ccw) * (3.14159265358979323846f / 180.0f);
-    const float cs  = cosf(rad);
-    const float sn  = sinf(rad);
-    uint32_t dw = (uint32_t)ceilf((float)w * cs + (float)h * sn);
-    uint32_t dh = (uint32_t)ceilf((float)w * sn + (float)h * cs);
+    const double rad = fabs((double)angle_deg_ccw) * (3.14159265358979323846 / 180.0);
+    const double cs  = fabs(cos(rad));
+    const double sn  = fabs(sin(rad));
+    const double dw_d = ceil((double)w * cs + (double)h * sn);
+    const double dh_d = ceil((double)w * sn + (double)h * cs);
+    if (!isfinite(dw_d) || !isfinite(dh_d) ||
+        dw_d < 1.0 || dh_d < 1.0 ||
+        dw_d > (double)UINT32_MAX || dh_d > (double)UINT32_MAX) {
+        return Q4_OCR_ERR_ARG;
+    }
+    uint32_t dw = (uint32_t)dw_d;
+    uint32_t dh = (uint32_t)dh_d;
     if (dw < w) dw = w;
     if (dh < h) dh = h;
 
-    uint8_t *dst = (uint8_t *)malloc((size_t)dw * dh);
+    if ((size_t)dw > SIZE_MAX / (size_t)dh) return Q4_OCR_ERR_OOM;
+    uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh);
     if (!dst) return Q4_OCR_ERR_OOM;
     rotate_gray_affine(src, w, h, dst, dw, dh, angle_deg_ccw, fill_val);
     *out_dst = dst;

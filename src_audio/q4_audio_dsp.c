@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,7 +233,11 @@ int q4_aud_resample_linear(const float *in,
     }
     *out_samples = NULL;
     *out_n = 0u;
+    const size_t cap_2g    = (size_t)0x20000000u; /* 536M samples = 2 GiB FP32 */
+    const size_t max_elems = (((SIZE_MAX / 2u) / sizeof(float)) < cap_2g)
+                           ? ((SIZE_MAX / 2u) / sizeof(float)) : cap_2g;
     if (sr_in == sr_out) {
+        if (n_in > max_elems) return Q4_AUD_ERR_OOM;
         float *cp = (float *)malloc(n_in * sizeof(float));
         if (!cp) return Q4_AUD_ERR_OOM;
         memcpy(cp, in, n_in * sizeof(float));
@@ -241,7 +246,15 @@ int q4_aud_resample_linear(const float *in,
         return Q4_AUD_OK;
     }
     const double ratio = (double)sr_in / (double)sr_out;
-    size_t n_o = (size_t)llround((double)n_in / ratio);
+    const double n_o_est = (double)n_in / ratio;
+    const size_t ll_cap = ((size_t)LLONG_MAX < max_elems) ? (size_t)LLONG_MAX : max_elems;
+    if (!isfinite(ratio) || ratio <= 0.0 || !isfinite(n_o_est) ||
+        n_o_est < 0.0 || n_o_est > (double)ll_cap) {
+        return Q4_AUD_ERR_OOM;
+    }
+    long long n_o_ll = llround(n_o_est);
+    if (n_o_ll < 0 || (uint64_t)n_o_ll > (uint64_t)max_elems) return Q4_AUD_ERR_OOM;
+    size_t n_o = (size_t)n_o_ll;
     if (n_o == 0u) n_o = 1u;
     float *dst = (float *)malloc(n_o * sizeof(float));
     if (!dst) return Q4_AUD_ERR_OOM;
@@ -1458,10 +1471,21 @@ int q4_aud_inc_streamer_push(q4_aud_inc_streamer_t *st,
     if (!st) return Q4_AUD_ERR_ARG;
     if (st->cancelled || st->finished) return Q4_AUD_OK;
 
+    const size_t cap_2g    = (size_t)0x20000000u; /* 536M samples = 2 GiB FP32 */
+    const size_t max_elems = (((SIZE_MAX / 2u) / sizeof(float)) < cap_2g)
+                           ? ((SIZE_MAX / 2u) / sizeof(float)) : cap_2g;
     if (pcm_f32 && n_samples > 0u) {
-        if (st->in_len + n_samples > st->in_cap) {
-            size_t ncap = (st->in_cap > 0u) ? (st->in_cap * 2u) : 8192u;
-            while (ncap < st->in_len + n_samples) ncap *= 2u;
+        if (n_samples > max_elems || st->in_len > max_elems - n_samples ||
+            st->in_base_idx > SIZE_MAX - st->in_len - n_samples) {
+            return Q4_AUD_ERR_OOM;
+        }
+        const size_t need = st->in_len + n_samples;
+        if (need > st->in_cap) {
+            size_t ncap = (st->in_cap > 0u) ? st->in_cap : 8192u;
+            if (ncap > max_elems) ncap = max_elems;
+            while (ncap < need) {
+                ncap = (ncap <= max_elems / 2u) ? (ncap * 2u) : need;
+            }
             float *nb = (float *)realloc(st->in_buf, ncap * sizeof(float));
             if (!nb) return Q4_AUD_ERR_OOM;
             st->in_buf = nb;
@@ -1479,7 +1503,15 @@ int q4_aud_inc_streamer_push(q4_aud_inc_streamer_t *st,
         if (st->mode == 0) {
             total_out_final = total_in;
         } else {
-            total_out_final = (size_t)llround((double)total_in / st->ratio);
+            const double est = (double)total_in / st->ratio;
+            const size_t ll_cap = ((size_t)LLONG_MAX < max_elems) ? (size_t)LLONG_MAX : max_elems;
+            if (!isfinite(st->ratio) || st->ratio <= 0.0 || !isfinite(est) ||
+                est < 0.0 || est > (double)ll_cap) {
+                return Q4_AUD_ERR_OOM;
+            }
+            long long out_ll = llround(est);
+            if (out_ll < 0 || (uint64_t)out_ll > (uint64_t)max_elems) return Q4_AUD_ERR_OOM;
+            total_out_final = (size_t)out_ll;
             if (total_out_final == 0u) total_out_final = 1u;
         }
     }

@@ -7093,6 +7093,148 @@ static void test_v41_flux2_speedup_parity_cv2_and_ocl_cache(void) {
     }
 }
 
+typedef struct png_mt_arg {
+    const char    *path;
+    const uint8_t *rgb;
+    int            rc;
+} png_mt_arg_t;
+
+static void *png_mt_writer_fn(void *arg) {
+    png_mt_arg_t *a = (png_mt_arg_t *)arg;
+    a->rc = Q4_IMG_OK;
+    for (int i = 0; i < 4; i++) {
+        int r = q4_img_write_png_rgb(a->path, a->rgb, 4u, 4u, "v42-test");
+        if (r != Q4_IMG_OK) { a->rc = r; break; }
+    }
+    return NULL;
+}
+
+static void test_v42_issue_302_regressions(void) {
+    printf("[test] 18. #302 FLUX.2 VAE BN bounds, DMA-BUF sync helpers, VAE alloc wrap & PNG temp race...\n");
+
+    /* 18a. [P0] FLUX.2 VAE header with Q4_IMG_FLAG_HAS_VAE_BN & vae_bn_channels < 128 rejected */
+    {
+        q4_img_header_t hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.magic            = Q4_MAGIC_IMG;
+        hdr.version          = Q4_IMG_FMT_VERSION;
+        hdr.header_bytes     = (uint32_t)sizeof(hdr);
+        hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_VAE_FLUX2;
+        hdr.component_kind   = (uint32_t)Q4_IMG_COMP_VAE;
+        hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_HAS_VAE_BN;
+        hdr.tensor_table_off = 4096ULL;
+        hdr.data_off         = 4096ULL;
+        hdr.vae_bn_off       = 4096ULL;
+        hdr.total_file_bytes = 4096ULL + 2048ULL;
+        snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "Apache-2.0");
+
+        char eb[128] = {0};
+        hdr.vae_bn_channels = 1u;
+        const int r_ch1 = q4_img_validate_header(&hdr, hdr.total_file_bytes, false, eb, sizeof(eb));
+        hdr.vae_bn_channels = 127u;
+        const int r_ch127 = q4_img_validate_header(&hdr, hdr.total_file_bytes, false, eb, sizeof(eb));
+        hdr.vae_bn_channels = 128u;
+        const int r_ch128 = q4_img_validate_header(&hdr, hdr.total_file_bytes, false, eb, sizeof(eb));
+        CHECK(r_ch1 == Q4_IMG_ERR_FORMAT && r_ch127 == Q4_IMG_ERR_FORMAT && r_ch128 == Q4_IMG_OK,
+              "#302[P0] q4_img_validate_header rejects FLUX.2 VAE vae_bn_channels != 128 (blocks 508B over-read)");
+
+        /* Direct decode API defense-in-depth with 1-float vae_bn_mean/var (ASan catches any 508B read!) */
+        q4_img_file_t fake_vae;
+        memset(&fake_vae, 0, sizeof(fake_vae));
+        fake_vae.fd = -1;
+        fake_vae.odirect_fd = -1;
+        fake_vae.hdr = hdr;
+        fake_vae.hdr.vae_bn_channels = 1u;
+        float *one_mean = (float *)calloc(1u, sizeof(float));
+        float *one_var  = (float *)calloc(1u, sizeof(float));
+        float *lat128   = (float *)calloc(128u, sizeof(float));
+        float *rgb_out  = (float *)calloc(3u * 16u * 16u, sizeof(float));
+        uint8_t *u8_out = (uint8_t *)calloc(3u * 16u * 16u, 1u);
+        if (one_mean && one_var && lat128 && rgb_out && u8_out) {
+            one_var[0] = 1.0f;
+            fake_vae.vae_bn_mean = one_mean;
+            fake_vae.vae_bn_var  = one_var;
+            const int rd1 = q4_img_flux2_vae_decode_rgb_f32_ex(
+                &fake_vae, NULL, lat128, 1u, 1u, true, true, rgb_out, NULL);
+            const int rd2 = q4_img_vae_decode_image_ex(
+                &fake_vae, NULL, lat128, 1u, 1u, 128u, 16u, 16u, u8_out);
+            CHECK(rd1 == Q4_IMG_ERR_FORMAT && rd2 == Q4_IMG_ERR_FORMAT,
+                  "#302[P0] FLUX.2 VAE decode rejects undersized vae_bn_channels < 128 without heap over-read");
+        }
+        free(one_mean); free(one_var); free(lat128); free(rgb_out); free(u8_out);
+    }
+
+    /* 18b. [P1] DMA-BUF read/rw & scratch sync helpers NULL/negative-fd safe */
+    {
+        q4_img_fastrpc_sync_dmabuf_read(-1);
+        q4_img_fastrpc_sync_dmabuf_rw(-1);
+        q4_img_fastrpc_sync_scratch_write(NULL, Q4_IMG_RPC_SCRATCH_ACT);
+        q4_img_fastrpc_sync_scratch_read(NULL, Q4_IMG_RPC_SCRATCH_ACT);
+        q4_img_fastrpc_sync_scratch_rw(NULL, Q4_IMG_RPC_SCRATCH_WEIGHT);
+        q4_img_dsp_caps_t caps;
+        q4_img_fastrpc_t *rpc = q4_img_fastrpc_open(NULL, &caps);
+        if (rpc) {
+            q4_img_fastrpc_sync_scratch_write(rpc, Q4_IMG_RPC_SCRATCH_ACT);
+            q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
+            q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_WEIGHT);
+            q4_img_fastrpc_close(rpc);
+        }
+        CHECK(rpc != NULL, "#302[P1] DMA-BUF read/rw & scratch sync helpers handle invalid/CPU slots safely");
+    }
+
+    /* 18c. [P2] FLUX.2 VAE dimension multiplication overflow guards */
+    {
+        q4_img_file_t dummy_vae;
+        memset(&dummy_vae, 0, sizeof(dummy_vae));
+        dummy_vae.fd = -1;
+        dummy_vae.odirect_fd = -1;
+        dummy_vae.hdr.arch_id = (uint32_t)Q4_IMG_ARCH_VAE_FLUX2;
+        float lat[128] = { 0.0f };
+        float out_f[16] = { 0.0f };
+        uint8_t out_u8[16] = { 0u };
+        const int r_ov1 = q4_img_vae_decode_image_ex(&dummy_vae, NULL, lat, 1u, 0x10000001u, 128u, 16u, 16u, out_u8);
+        const int r_ov2 = q4_img_flux2_vae_decode_rgb_f32_ex(&dummy_vae, NULL, lat, 0x10000001u, 1u, true, true, out_f, NULL);
+        const int r_ov3 = q4_img_flux2_vae_decode_rgb_f32_ex(&dummy_vae, NULL, lat, 1025u, 1u, true, true, out_f, NULL);
+        const int r_ov4 = q4_img_flux2_bn_unpatchify(lat, NULL, NULL, 1e-4f, 5000u, 1u, out_f);
+        CHECK(r_ov1 == Q4_IMG_ERR_ARG && r_ov2 == Q4_IMG_ERR_ARG &&
+              r_ov3 == Q4_IMG_ERR_ARG && r_ov4 == Q4_IMG_ERR_ARG,
+              "#302[P2] FLUX.2 VAE decode & bn_unpatchify reject overflowing/excessive latent dimensions");
+    }
+
+    /* 18d. [P2] PNG temp-file overlong path rejection & 4-thread concurrent write safety */
+    {
+        uint8_t rgb[4 * 4 * 3];
+        memset(rgb, 0x5Au, sizeof(rgb));
+        char long_path[700];
+        memset(long_path, 'a', sizeof(long_path) - 1u);
+        memcpy(long_path, "/tmp/", 5u);
+        long_path[sizeof(long_path) - 1u] = '\0';
+        const int r_long = q4_img_write_png_rgb(long_path, rgb, 4u, 4u, "v42-long");
+        CHECK(r_long == Q4_IMG_ERR_ARG, "#302[P2] write_png_common rejects >=640-byte path without silent truncation");
+
+        char mt_path[256];
+        snprintf(mt_path, sizeof(mt_path), "/tmp/q4img_png_mt_%ld.png", (long)getpid());
+        unlink(mt_path);
+        pthread_t th[4];
+        png_mt_arg_t args[4];
+        for (int i = 0; i < 4; i++) {
+            args[i].path = mt_path;
+            args[i].rgb  = rgb;
+            args[i].rc   = Q4_IMG_ERR_IO;
+            (void)pthread_create(&th[i], NULL, png_mt_writer_fn, &args[i]);
+        }
+        bool all_ok = true;
+        for (int i = 0; i < 4; i++) {
+            (void)pthread_join(th[i], NULL);
+            if (args[i].rc != Q4_IMG_OK) all_ok = false;
+        }
+        struct stat st;
+        const bool exists = (stat(mt_path, &st) == 0 && st.st_size > 32);
+        unlink(mt_path);
+        CHECK(all_ok && exists, "#302[P2] write_png_common concurrent 4-thread atomic writes succeed without tmp collision");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -7113,6 +7255,7 @@ int main(void) {
     test_community_img_bugfixes();
     test_v8_flux2_svd_lowrank_binding_and_math();
     test_v41_flux2_speedup_parity_cv2_and_ocl_cache();
+    test_v42_issue_302_regressions();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
