@@ -5254,7 +5254,13 @@ static void q4_pipe_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
                                            npc * (uint32_t)p->pair_bytes, 1);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 
     /* Prime global super-tile 0 into hslot=0, sc_slot=0 */
@@ -5262,7 +5268,13 @@ static void q4_pipe_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
         (void)q4_dma_wait_all(p->dma);
     }
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 
     uint32_t g_si = 0u;
     while (cur.valid) {
@@ -5297,7 +5309,13 @@ static void q4_pipe_i8_worker(void *arg, uint32_t wid, uint32_t nw) {
                 (void)q4_dma_wait_all(p->dma);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
         prev = cur;
@@ -5538,8 +5556,9 @@ static int q4_linear_try_hmx_i8_64c_ex(q4_engine_ctx_t *ctx, uint16_t qtype, uin
             if (use_udma) {
                 (void)q4_dma_wait_all(dma);
             }
-            if (pipe.hmx_err != Q4_OK) {
-                return 0; /* Clean HVX fallback on HMX lock failure! */
+            if (pipe.hmx_err != Q4_OK ||
+                __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+                return 0; /* Clean HVX fallback on HMX lock or barrier failure! */
             }
         }
     }
@@ -5833,19 +5852,37 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
                                            nbc * (uint32_t)p->blk64_bytes, 1);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 
     /* Prime global block 0 -> hslot=0, sc_slot=0 */
     {
         const uint8_t *v0 = p->use_udma ? p->vbuf[0] : (p->is_p12 ? NULL : p->src_base);
         q4_pipe_hf_prep_rows(p, v0, 0u, 0u, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         q4_pipe_hf_pack_crots(p, 0u, wid, nw);
         if (p->use_udma && p->chunk_b == 1u && n_tot > 1u && wid == 0u) {
             (void)q4_dma_wait_all(p->dma);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 
     uint32_t ci = 0u, bi = 0u, b0 = 0u;
@@ -5883,7 +5920,14 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
             q4_pipe_hf_prep_rows(p, vn, n_b0, n_bi, (g_bi + 1u) % 3u, wid, nw);
         }
         if (g_bi > 0u || has_next) {
-            if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                if (wid == 0u && sub_rc == Q4_OK) {
+                    (void)q4_session_hmx_wait(p->ctx->sess);
+                }
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
         }
         if (g_bi > 0u) {
             q4_pipe_hf_epi_rows(p, g_bi - 1u, (g_bi - 1u) % 3u, wid, nw);
@@ -5900,7 +5944,13 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
                 (void)q4_dma_wait_all(p->dma);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
         ci = n_ci;
@@ -5915,7 +5965,13 @@ static void q4_pipe_hf_worker(void *arg, uint32_t wid, uint32_t nw) {
             q4_hmx_unpack_out_32x64_hf_v81(p->out_crot[lslot] + (size_t)mi * 4096u,
                                            p->tmp_o_ddr[mi], 64u);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         q4_pipe_hf_epi_rows(p, n_tot - 1u, (n_tot - 1u) % 3u, wid, nw);
     }
 }
@@ -6157,7 +6213,8 @@ static __attribute__((noinline)) int q4_linear_try_hmx_bf16_p12_ex(
             if (use_udma) {
                 (void)q4_dma_wait_all(dma);
             }
-            if (pipe.hmx_err != Q4_OK) {
+            if (pipe.hmx_err != Q4_OK ||
+                __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
                 return 0;
             }
         }
@@ -6604,7 +6661,8 @@ int q4_linear_hc_up_mix4_hmx_i8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
         pipe.hmx_args[1].p  = &pipe; pipe.hmx_args[1].hslot = 1u; pipe.hmx_args[1].cur_bp = 16u;
         q4_submk_barrier_init(&pipe.bar);
         q4_pool_dispatch(ctx->sess, q4_pipe_i8_worker, &pipe);
-        if (pipe.hmx_err != Q4_OK) {
+        if (pipe.hmx_err != Q4_OK ||
+            __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
             free(x_rot_alloc);
             return 0;
         }
@@ -6729,7 +6787,13 @@ static inline void q4_hc_down_hf_prep_2p(q4_hc_down_hf_q8_pipe_t *p, uint32_t k0
             sw[idx] = q4_hvx_t32_q8_g64_to_f16_scaled_v81(qr, sr, dst_f16, 2048u) * p->hfp.inv_sh;
         }
     }
-    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, seq_io) != Q4_OK) return;
+    if (n_other > 0u) {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, seq_io);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hfp.hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     void *kt_tmp = (void *)(p->hfp.ctx->worker_dq + (size_t)wid * 12288u);
     for (uint32_t task = wid; task < 128u; task += nw) {
         const uint32_t bp   = task >> 6;
@@ -6779,7 +6843,13 @@ static void q4_hc_down_hf_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
         q4_hvx_memcpy_128b_v81(p->sr_ddr + (size_t)ti * 4096u,
                                p->w_base + (size_t)ti * tile_b + sr_off, 64u);
     }
-    if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    if (n_other > 0u) {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hfp.hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 
     if (n_other == 0u) {
         for (uint32_t k0i = 0u; k0i < 4u; k0i++) {
@@ -6803,7 +6873,13 @@ static void q4_hc_down_hf_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
     /* Continuous 8-step inter-k0i HMX/HVX streaming across (k0i=0..3, si=0..1):
      * collapses 4 primes + 4 drains into 1 prime + 1 drain (-6 barriers & -75% HMX bubbles, 0-ULP!). */
     q4_hc_down_hf_prep_2p(p, 0u, 0u, 0u, 0u, wid, nw, n_other, &seq);
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hfp.hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 
     for (uint32_t step = 0u; step < 8u; step++) {
         const uint32_t k0i = step >> 1;
@@ -6827,7 +6903,13 @@ static void q4_hc_down_hf_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
             int wrc = (sub_rc == Q4_OK) ? q4_session_hmx_wait(p->hfp.ctx->sess) : sub_rc;
             if (wrc != Q4_OK) __atomic_store_n(&p->hfp.hmx_err, wrc, __ATOMIC_RELEASE);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hfp.hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         if (__atomic_load_n(&p->hfp.hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
     }
 
@@ -6901,6 +6983,10 @@ int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
         aj.n_m          = n_m;
         q4_submk_barrier_init(&aj.bar);
         q4_pool_dispatch(ctx->sess, q4_hc_down_act_hf_worker, &aj);
+        if (__atomic_load_n(&aj.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+            if (did_udma) (void)q4_dma_wait_all(dma);
+            return 0;
+        }
         act_crot_all_4k0 = aj.act_crot_all;
         sx_all_4k0       = aj.sx_all;
     }
@@ -6938,7 +7024,8 @@ int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
     p.is_w4              = is_w4;
     q4_submk_barrier_init(&p.bar);
     q4_pool_dispatch(ctx->sess, q4_hc_down_hf_q8_worker, &p);
-    if (p.hfp.hmx_err != Q4_OK) return 0;
+    if (p.hfp.hmx_err != Q4_OK ||
+        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) return 0;
 
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
     return 1;
@@ -11080,7 +11167,13 @@ static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
                                            (uint32_t)((size_t)nrc * K), 1);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 
     /* Prime global step 0 -> hslot=0, sc_slot=0 */
@@ -11089,7 +11182,13 @@ static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
         (void)q4_dma_wait_all(p->dma);
     }
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 
     uint32_t g_si = 0u;
     while (cur.valid) {
@@ -11140,7 +11239,13 @@ static void q4_pipe_plain8_u8s8_worker(void *arg, uint32_t wid, uint32_t nw) {
                 (void)q4_dma_wait_all(p->dma);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
         prev = cur;
@@ -11408,7 +11513,8 @@ static __attribute__((noinline)) int q4_linear_fitq2_plain8_hmx_w8a8(
         if (use_udma) {
             (void)q4_dma_wait_all(dma);
         }
-        if (pipe.hmx_err != Q4_OK) {
+        if (pipe.hmx_err != Q4_OK ||
+            __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
             return 0;
         }
         if (has_rot_out) {
@@ -22876,14 +22982,26 @@ static void q4_w6_hmx_topk_worker(void *arg, uint32_t wid, uint32_t nw) {
                 }
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
     }
 
     q4_pipe_prep_super_slice(p, cur.vcur, cur.sp0, cur.sb, 0u, 0u, wid, nw);
     if (p->use_udma && next.valid && next.ci > cur.ci && wid == 0u) {
         (void)q4_dma_wait_all(p->dma);
     }
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) {
+            __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 
     uint32_t g_si = 0u;
     while (cur.valid) {
@@ -22925,7 +23043,13 @@ static void q4_w6_hmx_topk_worker(void *arg, uint32_t wid, uint32_t nw) {
                 (void)q4_dma_wait_all(p->dma);
             }
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) {
+                __atomic_store_n(&p->hmx_err, brc, __ATOMIC_RELEASE);
+                return;
+            }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
         prev = cur;
@@ -23645,7 +23769,8 @@ int q4_linear_t32_w6_topk_f32_frspec(q4_engine_ctx_t *ctx, const q4_tensor_view_
             }
             if (use_udma) (void)q4_dma_wait_all(dma);
             ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-            if (p->hmx_err == Q4_OK) {
+            if (p->hmx_err == Q4_OK &&
+                __atomic_load_n(&p->bar.err_code, __ATOMIC_ACQUIRE) == Q4_OK) {
                 ran_hmx = 1;
                 hmx_rows_covered = n_pairs << 6;
             }
