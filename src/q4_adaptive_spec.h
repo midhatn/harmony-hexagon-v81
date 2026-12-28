@@ -163,6 +163,8 @@ static inline uint64_t q4_df2_shrink_b_arg7_bit(uint32_t ndraft, bool enabled) {
          ? Q4_DF2_ARG7_SHRINK_B : 0ULL;
 }
 
+#define Q4_DF2_FULL_B8_MIN_POS 4096u
+
 static inline uint64_t q4_df2_shrink_b_arg7_for_ndraft(uint32_t ndraft) {
     return q4_df2_shrink_b_arg7_bit(ndraft, q4_df2_shrink_b_env_enabled());
 }
@@ -291,6 +293,22 @@ static inline q4_df2_kv_ring_policy_t q4_df2_resolve_kv_ring_policy_env(
     return q4_df2_resolve_kv_ring_policy(ram_budget_mb, sys_mem_total_mb,
                                          getenv("Q4_DF2_KV_WINDOW"),
                                          getenv("Q4_DF2_KV_SINKS"));
+}
+
+/* llama.cpp#35503 + H-OPT: Preserve full trained B=8 diffusion draft geometry under
+ * 8 GB UFS spill or deep context (>= 4096) when Q4_DF2_SHRINK_B is not explicitly forced,
+ * while verifying only the truncated K_v prefix and feeding K_v..7 into H-OPT lookahead. */
+static inline uint64_t q4_df2_shrink_b_arg7_for_ctx(uint32_t ndraft,
+                                                    uint32_t anchor_pos,
+                                                    bool ufs_spill_active) {
+    const char *env = getenv("Q4_DF2_SHRINK_B");
+    if (env && env[0]) {
+        return q4_df2_shrink_b_arg7_bit(ndraft, q4_adaptive_spec_parse_env_val(env));
+    }
+    if (ufs_spill_active || anchor_pos >= Q4_DF2_FULL_B8_MIN_POS) {
+        return 0ULL;
+    }
+    return q4_df2_shrink_b_arg7_bit(ndraft, true);
 }
 
 /* Compute decode-delta MoE cache hit rate strictly from lookups after prefill.

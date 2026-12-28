@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include "q4_kv_streamer.h"
+#include "q4_8gb_hopt_sota.h"
 #include "thermal_guard.h"
 #include "q4_prewake.h"
 
@@ -94,7 +95,8 @@ struct q4_kv_streamer {
     bool     want_unlink_on_open;
     bool     unlinked_on_open;
     int      fd;
-    uint8_t *write_bounce;       /* 4 KiB-aligned private host bounce buffer for writes */
+    uint8_t *write_bounce;       /* Page-aligned anonymous mmap O_DIRECT bounce (HKV#45) */
+    size_t   write_bounce_mapped;
 
     /* Background mt_pread worker pool (NEVER io_uring; pinned off Prime + nice(+4)!) */
     uint32_t         n_workers;
@@ -102,7 +104,8 @@ struct q4_kv_streamer {
     bool             pool_shutdown;
     pthread_t        workers[Q4_KV_STREAMER_MAX_WORKERS];
     kvs_worker_arg_t worker_args[Q4_KV_STREAMER_MAX_WORKERS];
-    uint8_t         *worker_bounce[Q4_KV_STREAMER_MAX_WORKERS]; /* Private 4 KiB-aligned bounce */
+    uint8_t         *worker_bounce[Q4_KV_STREAMER_MAX_WORKERS]; /* Page-aligned mmap bounce */
+    size_t           worker_bounce_mapped[Q4_KV_STREAMER_MAX_WORKERS];
     pthread_mutex_t  mu;
     pthread_cond_t   cv_done;
     q4_prewake_t     prewake;
@@ -458,15 +461,15 @@ static void *kvs_worker_main(void *arg) {
 
 static int kvs_ensure_pool_locked(q4_kv_streamer_t *ks) {
     if (ks->pool_started) return 0;
-    const size_t align = q4_page_align_bytes();
     for (uint32_t w = 0u; w < ks->n_workers; w++) {
         if (ks->worker_bounce[w] != NULL) continue;
-        void *p = NULL;
-        size_t sz = (ks->blk8_disk_bytes + align - 1u) & ~(align - 1u);
-        if (posix_memalign(&p, align, sz) != 0 || !p) {
+        size_t mapped = 0u;
+        uint8_t *p = q4_odirect_slab_alloc((size_t)ks->blk8_disk_bytes, &mapped);
+        if (!p) {
             return -1;
         }
-        ks->worker_bounce[w] = (uint8_t *)p;
+        ks->worker_bounce[w]        = p;
+        ks->worker_bounce_mapped[w] = mapped;
     }
     ks->pool_shutdown = false;
     uint32_t created = 0u;
@@ -535,19 +538,18 @@ q4_kv_streamer_t *q4_kv_streamer_create(const q4_kv_streamer_config_t *cfg) {
         for (size_t i = 0u; i < total_words; i++) atomic_init(&ks->alloc_bits[i], 0ULL);
     }
 
-    const size_t align = q4_page_align_bytes();
-    void *wb = NULL;
-    size_t wb_sz = (ks->blk8_disk_bytes + align - 1u) & ~(align - 1u);
-    if (!ks->alloc_bits || !ks->resident_bits || !ks->dirty_bits ||
-        posix_memalign(&wb, align, wb_sz) != 0 || !wb) {
-        free(wb);
+    size_t wb_mapped = 0u;
+    uint8_t *wb = q4_odirect_slab_alloc((size_t)ks->blk8_disk_bytes, &wb_mapped);
+    if (!ks->alloc_bits || !ks->resident_bits || !ks->dirty_bits || !wb) {
+        q4_odirect_slab_free(wb, wb_mapped);
         free(ks->alloc_bits);
         free(ks->resident_bits);
         free(ks->dirty_bits);
         free(ks);
         return NULL;
     }
-    ks->write_bounce = (uint8_t *)wb;
+    ks->write_bounce        = wb;
+    ks->write_bounce_mapped = wb_mapped;
 
     for (uint32_t s = 0u; s < Q4_KV_STREAMER_STAGE_SLOTS; s++) {
         ks->slots[s].loaded_qsa_idx = -1;
@@ -577,7 +579,9 @@ void q4_kv_streamer_destroy(q4_kv_streamer_t *ks) {
     pthread_mutex_unlock(&ks->mu);
 
     for (uint32_t w = 0u; w < Q4_KV_STREAMER_MAX_WORKERS; w++) {
-        free(ks->worker_bounce[w]);
+        q4_odirect_slab_free(ks->worker_bounce[w], ks->worker_bounce_mapped[w]);
+        ks->worker_bounce[w]        = NULL;
+        ks->worker_bounce_mapped[w] = 0u;
     }
     for (uint32_t s = 0u; s < Q4_KV_STREAMER_STAGE_SLOTS; s++) {
         free(ks->slots[s].buf);
@@ -590,7 +594,7 @@ void q4_kv_streamer_destroy(q4_kv_streamer_t *ks) {
     if (ks->owns_backing_file && !ks->unlinked_on_open && ks->backing_path[0]) {
         (void)unlink(ks->backing_path);
     }
-    free(ks->write_bounce);
+    q4_odirect_slab_free(ks->write_bounce, ks->write_bounce_mapped);
     free(ks->alloc_bits);
     free(ks->resident_bits);
     free(ks->dirty_bits);
@@ -837,6 +841,12 @@ uint64_t q4_kv_streamer_trim(q4_kv_streamer_t *ks, bool release_all_slots) {
     if (ks->fd >= 0) {
         (void)q4_fadvise_dontneed(ks->fd, 0, 0);
     }
+    /* HKV#45: Release physical RSS of mmap bounce slabs without VA unmap churn */
+    (void)q4_odirect_slab_dontneed(ks->write_bounce, ks->write_bounce_mapped);
+    for (uint32_t w = 0u; w < Q4_KV_STREAMER_MAX_WORKERS; w++) {
+        (void)q4_odirect_slab_dontneed(ks->worker_bounce[w], ks->worker_bounce_mapped[w]);
+    }
+    (void)q4_odirect_tls_trim();
     ks->stat_trims++;
     ks->stat_trim_reclaimed += reclaimed;
     pthread_mutex_unlock(&ks->mu);

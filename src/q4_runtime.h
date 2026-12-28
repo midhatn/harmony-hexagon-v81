@@ -2293,11 +2293,16 @@ uint32_t q4_mtp_catchup_safe_batch_k(uint32_t wave_cap, uint32_t top_k, uint32_t
 int      q4_ecache_preload_all_if_fits(q4_expert_cache_t *ec);
 int      q4_ecache_preload_all_if_fits_ex(q4_expert_cache_t *ec, bool async_t2);
 /* #1689 D6c (Strata v0.2.37): Seed hot-LRU priorities from Pass-B prompt routing histograms */
+struct q4_prefill_harvest;
 uint32_t q4_ecache_seed_from_pass_b_hist(q4_expert_cache_t *ec,
                                          uint32_t layer_id,
                                          const uint32_t *expert_counts,
                                          uint32_t n_experts,
                                          uint32_t top_m_promote);
+uint32_t q4_ecache_harvest_prefill_ring_zero_io(q4_expert_cache_t *ec,
+                                                const struct q4_prefill_harvest *hist,
+                                                uint32_t top_m_per_layer,
+                                                uint64_t *out_ufs_bytes_read);
 /* #1693 (Strata#8399): --kv-grow Hot MoE Expert Retention Guard (protects top-hot Zipf experts!) */
 typedef struct q4_ecache_kv_guard_result {
     uint32_t resident_before;
@@ -3864,6 +3869,11 @@ int                      q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
                                                       bool force_override_churn_guard,
                                                       q4_elastic_result_t *out);
 int                      q4_engine_check_memory_pressure(q4_engine_t *eng, q4_elastic_result_t *out);
+int                      q4_engine_request_urgent_reclaim(q4_engine_t *eng,
+                                                          uint64_t caller_low_kb,
+                                                          uint32_t need_mb,
+                                                          uint32_t cooldown_ms,
+                                                          q4_elastic_result_t *out);
 bool                     q4_engine_is_elastic_shrunk(const q4_engine_t *eng);
 int                      q4_engine_kv_stream_hint_layer(q4_engine_t *eng,
                                                         uint32_t trunk_layer,

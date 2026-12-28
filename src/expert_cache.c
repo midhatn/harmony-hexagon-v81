@@ -21,6 +21,7 @@
 #define _GNU_SOURCE
 #include "adpf_hint.h"
 #include "q4_runtime.h"
+#include "q4_8gb_hopt_sota.h"
 #include "q4_moe_lookahead.h"
 #include "thermal_guard.h"
 #include "../dsp/q4_smmu_quarantine.h"
@@ -9612,15 +9613,30 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
 
     if (min_base_chunks > ec->n_t2_chunks) min_base_chunks = ec->n_t2_chunks;
 
-    /* 3. Walk tail growth chunks in strict LIFO order [n_t2_chunks - 1 .. min_base_chunks] */
-    for (uint32_t rev = ec->n_t2_chunks; rev > min_base_chunks; rev--) {
-        if (target_reclaim_bytes > 0ULL && planned_bytes >= target_reclaim_bytes) break;
-        const uint32_t ch = rev - 1u;
-        ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
-        if (ck->state != EC_CHUNK_ACTIVE || !ck->is_dmabuf ||
-            !ck->desc.host_ptr || ck->desc.size_bytes == 0u) {
-            continue;
+    /* 3. Walk tail growth chunks in strict LIFO order [n_t2_chunks - 1 .. min_base_chunks].
+     *    MobiInfer#776 two-pass eviction-floor protection for targeted partial shrinks:
+     *      Pass 1 keeps auto_pressure_floor chunks intact when target_reclaim_bytes > 0;
+     *      Pass 2 relaxes down to min_base_chunks only if Pass 1 did not satisfy target. */
+    uint32_t pass1_floor = min_base_chunks;
+    if (target_reclaim_bytes > 0ULL && min_base_chunks > 0u && ec->n_t2_chunks > min_base_chunks + 1u) {
+        uint32_t auto_fl = q4_evict_floor_compute_auto(
+            ec->n_t2_chunks, 2u, min_base_chunks, ec->n_t2_chunks);
+        if (auto_fl > pass1_floor && auto_fl < ec->n_t2_chunks) {
+            pass1_floor = auto_fl;
         }
+    }
+    const uint32_t n_passes = (pass1_floor > min_base_chunks) ? 2u : 1u;
+
+    for (uint32_t pass = 0u; pass < n_passes; pass++) {
+        const uint32_t floor_ch = (pass == 0u) ? pass1_floor : min_base_chunks;
+        for (uint32_t rev = ec->n_t2_chunks; rev > floor_ch; rev--) {
+            if (target_reclaim_bytes > 0ULL && planned_bytes >= target_reclaim_bytes) break;
+            const uint32_t ch = rev - 1u;
+            ec_t2_chunk_t *ck = &ec->t2_chunks[ch];
+            if (ck->state != EC_CHUNK_ACTIVE || !ck->is_dmabuf ||
+                !ck->desc.host_ptr || ck->desc.size_bytes == 0u) {
+                continue;
+            }
 
         const uint32_t s_lo = ck->first_slot;
         const uint32_t s_hi = (s_lo + ck->slot_count <= ec->t2_total)
@@ -9776,6 +9792,8 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
         ck->desc.dsp_addr   = 0ULL;
         ck->desc.dmabuf_fd  = -1;
         ck->desc.size_bytes = 0u;
+        }
+        if (target_reclaim_bytes > 0ULL && planned_bytes >= target_reclaim_bytes) break;
     }
 
     if (n_plan > 0u) {
@@ -10059,6 +10077,7 @@ uint32_t q4_ecache_seed_from_pass_b_hist(q4_expert_cache_t *ec,
 
     uint32_t prom_lim = (top_m_promote == 0u || top_m_promote > n_nz) ? n_nz : top_m_promote;
     uint32_t seeded = 0u;
+    const bool is_outlier_layer = (ec->num_layers > 0u && layer_id + 1u == ec->num_layers);
 
     pthread_mutex_lock(&ec->mu);
     const double base_w = (ec->cur_freq_weight > 0.0) ? ec->cur_freq_weight : 1.0;
@@ -10068,8 +10087,12 @@ uint32_t q4_ecache_seed_from_pass_b_hist(q4_expert_cache_t *ec,
         const uint32_t key = layer_id * ec->experts_per_layer + e;
         if (key >= ec->num_experts_total) continue;
 
+        /* llama.cpp#34660 Item #6: rank-tiered 6/3/1/0 clock_ref weighting + blk.39 outlier boost */
+        const uint8_t cref = q4_prefill_harvest_clock_ref_for_rank(r, prom_lim, is_outlier_layer);
+        const double  tier_mult = 1.0 + 0.15 * (double)cref + (is_outlier_layer && cref >= Q4_HARVEST_CLOCK_TIER0 ? 0.5 : 0.0);
+
         ec->key_freq[key] += (uint64_t)cnt;
-        const double bonus = base_w * (0.5 + 0.5 * ((double)cnt / (double)max_cnt));
+        const double bonus = base_w * tier_mult * (0.5 + 0.5 * ((double)cnt / (double)max_cnt));
         if (ec->key_freq_w[key] < bonus) ec->key_freq_w[key] = bonus;
 
         if (r >= prom_lim) continue;
@@ -10139,6 +10162,26 @@ uint32_t q4_ecache_seed_from_pass_b_hist(q4_expert_cache_t *ec,
     }
     pthread_mutex_unlock(&ec->mu);
     return seeded;
+}
+
+/* llama.cpp#34660 Item #6 + MobiInfer#560: Zero-I/O prefill ring-to-cache harvest &
+ * RAM-to-RAM tail-hit preservation across a 40-layer routing histogram (strictly 0 B UFS!). */
+uint32_t q4_ecache_harvest_prefill_ring_zero_io(q4_expert_cache_t *ec,
+                                                const q4_prefill_harvest_t *hist,
+                                                uint32_t top_m_per_layer,
+                                                uint64_t *out_ufs_bytes_read) {
+    if (out_ufs_bytes_read) *out_ufs_bytes_read = 0ULL; /* Strict 0-byte Flash I/O invariant */
+    if (!ec || !hist) return 0u;
+    if (atomic_load_explicit(&ec->all_pinned_atomic, memory_order_relaxed) != 0u) return 0u;
+
+    uint32_t total_promoted = 0u;
+    const uint32_t nl = (hist->num_layers < ec->num_layers) ? hist->num_layers : ec->num_layers;
+    for (uint32_t l = 0u; l < nl && l < Q4_HARVEST_MAX_LAYERS; l++) {
+        if (hist->layer_total_routes[l] == 0ULL) continue;
+        total_promoted += q4_ecache_seed_from_pass_b_hist(
+            ec, l, hist->counts[l], hist->experts_per_layer, top_m_per_layer);
+    }
+    return total_promoted;
 }
 
 /* ============================================================================

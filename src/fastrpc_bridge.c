@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include "adpf_hint.h"
 #include "q4_runtime.h"
+#include "q4_8gb_hopt_sota.h"
 #include "q4_adaptive_spec.h"
 #include "q4_moe_lookahead.h"
 
@@ -14652,8 +14653,17 @@ int q4_engine_elastic_shrink_ex(q4_engine_t *eng,
         }
     }
 
-    /* 4. Spill dirty KV pages & MADV_DONTNEED released KV-spill RAM slots + scratch */
-    if (eng->kv_spill) {
+    /* 4. MobiInfer#721 KV-over-MoE pressure ladder:
+     *    Under targeted partial shrink (target_reclaim_bytes > 0 && min_base_chunks > 0),
+     *    preserve active KV pages if ephemeral + stateless MoE T2 shrink already satisfied
+     *    target_reclaim_bytes; under CRITICAL/EMERGENCY full shrink, spill KV immediately. */
+    const uint64_t pre_kv_reclaimed = res.prefix_ram_freed + res.kv_streamer_freed +
+                                      res.engram_cache_freed + res.t2_madvise_bytes +
+                                      res.t2_dmabuf_reclaimed_bytes + res.two_pass_dmabuf_freed;
+    const bool need_kv_spill = (target_reclaim_bytes == 0ULL) ||
+                               (min_base_chunks == 0u) ||
+                               (pre_kv_reclaimed < target_reclaim_bytes);
+    if (eng->kv_spill && need_kv_spill) {
         res.kv_spill_madvise_bytes = q4_kv_elastic_shrink(eng->kv_spill);
     }
 
@@ -14713,6 +14723,9 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
         eng->pressure_guard.sticky_floor_active = false;
     }
 
+    /* MobiInfer#721: Always restore unpinned/spilled KV residency BEFORE MoE chunk regrowth! */
+    if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
+
     bool still_shrunk = false;
     if (eng->ecache) {
         q4_ecache_elastic_dmabuf_result_t dres;
@@ -14724,7 +14737,6 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
                                     (res.t2_chunks_quarantined > 0u) ||
                                     q4_ecache_is_elastic_shrunk(eng->ecache);
     }
-    if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
     if (!still_shrunk && eng->engram && eng->saved_engram_cache_mb > 0u) {
         (void)q4_engram_set_cache_mb(eng->engram, eng->saved_engram_cache_mb);
         eng->saved_engram_cache_mb = 0u;
@@ -14806,6 +14818,55 @@ int q4_engine_check_memory_pressure(q4_engine_t *eng, q4_elastic_result_t *out) 
     }
     if (out) *out = res;
     return 0;
+}
+
+/* MobiInfer#777: Urgent allocation demand check using eff_low_kb = max(shrink_low_kb, caller_low_kb)
+ * and zero-cooldown bypass (cooldown_ms == 0 && need_mb > 0) without rewinding routine deadlines. */
+int q4_engine_request_urgent_reclaim(q4_engine_t *eng,
+                                     uint64_t caller_low_kb,
+                                     uint32_t need_mb,
+                                     uint32_t cooldown_ms,
+                                     q4_elastic_result_t *out) {
+    q4_elastic_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (!eng) {
+        if (out) *out = res;
+        return -1;
+    }
+
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    const uint64_t mem_avail_kb = (si.mem_avail_mb > 0.0)
+                                ? (uint64_t)(si.mem_avail_mb * 1024.0) : 0ULL;
+    const uint64_t shrink_low_kb = (eng->pressure_guard.low_avail_mb > 0.0)
+                                 ? (uint64_t)(eng->pressure_guard.low_avail_mb * 1024.0)
+                                 : ((uint64_t)Q4_MEM_PRESSURE_LOW_AVAIL_MB * 1024ULL);
+
+    q4_urgent_cooldown_t ucd;
+    q4_urgent_cooldown_init(&ucd, shrink_low_kb, eng->pressure_guard.regrow_cooldown_ms);
+    if (eng->pressure_guard.last_shrink_ns > 0ULL) {
+        ucd.next_routine_allowed_ns = eng->pressure_guard.last_shrink_ns + ucd.routine_cooldown_ns;
+    }
+    const uint64_t saved_last_shrink_ns = eng->pressure_guard.last_shrink_ns;
+    q4_urgent_decision_t dec;
+    q4_urgent_cooldown_eval(&ucd, q4_now_ns(), mem_avail_kb, caller_low_kb,
+                            need_mb, cooldown_ms, &dec);
+    if (!dec.should_shrink) {
+        res.shrunk = eng->elastic_shrunk;
+        if (out) *out = res;
+        return 0;
+    }
+
+    const uint64_t target_b = (dec.deficit_kb > 0ULL)
+                            ? (dec.deficit_kb * 1024ULL) : ((uint64_t)need_mb << 20);
+    const uint32_t min_base = (need_mb > 0u && cooldown_ms == 0u) ? 1u : 1u;
+    int rc = q4_engine_elastic_shrink_ex(eng, target_b, min_base, &res);
+    /* Preserve monotonic routine cooldown deadline on urgent bypass (never rewind!) */
+    if (dec.bypassed_cooldown && saved_last_shrink_ns > eng->pressure_guard.last_shrink_ns) {
+        eng->pressure_guard.last_shrink_ns = saved_last_shrink_ns;
+    }
+    if (out) *out = res;
+    return rc;
 }
 
 bool q4_engine_is_elastic_shrunk(const q4_engine_t *eng) {
@@ -23804,7 +23865,8 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
     if (!eng || (!out_logits && !out_sel_tokens) || n_draft == 0) return -1;
     const uint32_t max_d = q4_engine_dflash2_max_draft(eng);
     if (n_draft > max_d) n_draft = max_d;
-    const uint64_t shrink_bit = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+    const uint64_t shrink_bit = q4_df2_shrink_b_arg7_for_ctx(
+        n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
     uint32_t blk_sz = (n_draft + 1u <= Q4_DF_MAX_BLOCK_SIZE)
                     ? (n_draft + 1u) : Q4_DF_MAX_BLOCK_SIZE;
     if (shrink_bit == 0ULL && n_draft < Q4_DF_MAX_DRAFT && blk_sz < Q4_DF_BLOCK_SIZE) {
@@ -24020,7 +24082,8 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
         cmd.out_tokens_vaddr = eng->io_scratch_dsp + eng->io_lo.out_tokens_off;
         cmd.top16_vals_vaddr = eng->io_scratch_dsp + eng->io_lo.top16_vals_off;
         cmd.flags            = Q4_STEP_FLAG_HAS_EMBD_IN | Q4_STEP_FLAG_USE_HMX;
-        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ctx(
+            n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.nop_perturb)       cmd.flags |= Q4_STEP_FLAG_NOP_PERTURB;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
@@ -24092,7 +24155,8 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
         cmd.logits_out_vaddr = out_tail_tokens ? 0ULL : (uint64_t)(uintptr_t)full_logits;
         cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
         cmd.top16_vals_vaddr = out_tail_probs ? (uint64_t)(uintptr_t)dprobs : 0ULL;
-        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+        cmd.arg[7]           = q4_df2_shrink_b_arg7_for_ctx(
+            n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
@@ -25161,7 +25225,9 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         cmd.arg[1]           = eng->io_ctrl_mask_valid
                              ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+        cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16
+                             | q4_df2_shrink_b_arg7_for_ctx(
+                                   n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
             ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
             cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
@@ -25316,7 +25382,8 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
                              ? (eng->io_ctrl_dsp + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
         cmd.arg[7]           = Q4_DF2_ARG7_EMBD_BF16 | Q4_DF2_ARG7_ASTRA_TREE_K8
-                             | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+                             | q4_df2_shrink_b_arg7_for_ctx(
+                                   n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
             ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
             cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
@@ -25375,7 +25442,9 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
         }
         cmd.aux_vaddr        = (uint64_t)(uintptr_t)eng->io_ctrl_host;
         cmd.out_tokens_vaddr = (uint64_t)(uintptr_t)dtoks;
-        cmd.arg[7]           = Q4_DF2_ARG7_ASTRA_TREE_K8 | q4_df2_shrink_b_arg7_for_ndraft(n_draft);
+        cmd.arg[7]           = Q4_DF2_ARG7_ASTRA_TREE_K8
+                             | q4_df2_shrink_b_arg7_for_ctx(
+                                   n_draft, anchor_pos, q4_engine_is_ufs_spill_mode(eng));
         if (eng->cfg.dsp_ref_c_kernels) cmd.flags |= Q4_STEP_FLAG_REF_C_KERNELS;
         if (eng->cfg.lm_head_shortlist) cmd.flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
         if (eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
@@ -25448,8 +25517,10 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
 
     uint32_t max_k = 1u + n_draft;
     if (max_k > Q4_TREE_MAX_NODES) max_k = Q4_TREE_MAX_NODES;
-    if (q4_tree_build_astra_k8((uint32_t)anchor_token, cand_ids, cand_p,
-                               n_draft, 4u, max_k, 4u, out_tree) != 0) {
+    /* llama.cpp#36131: tau=1.5 calibrated best-first lattice tree (Q4_TREE_CALIB_TAU=1.0 fallback) */
+    if (q4_tree_build_calibrated_lattice_k8((uint32_t)anchor_token, cand_ids, cand_p, NULL,
+                                            n_draft, 4u, max_k, 4u,
+                                            q4_tree_calib_env_tau(), out_tree, NULL) != 0) {
         return -1;
     }
     if (out_has_astra) *out_has_astra = true;
