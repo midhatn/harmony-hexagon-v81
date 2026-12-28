@@ -518,6 +518,8 @@ static int lw_flush_open_page(q4_hkv_layerwise_prefill_t *ctx) {
 
     ctx->stats.pages_spilled++;
     ctx->stats.ufs_bytes_written += (uint64_t)Q4_FA_PAGE_BYTES;
+    memset(st->k_page, 0, sizeof(st->k_page));
+    memset(st->v_page, 0, sizeof(st->v_page));
     st->open_valid_toks = 0u;
     st->open_page_id    = UINT32_MAX;
     return Q4_HKV_OK;
@@ -555,6 +557,7 @@ int q4_hkv_layerwise_ingest(q4_hkv_layerwise_prefill_t *ctx,
     }
 
     lw_stage_buf_t *st = ctx->stage;
+    if (start_pos < st->expected_next_pos) return Q4_HKV_ERR_INVALID_ARG;
     for (uint32_t i = 0u; i < n_tokens; ++i) {
         const uint32_t pos = start_pos + i;
         const uint32_t pid = pos / Q4_FA_TOKENS_PER_PAGE;
@@ -575,6 +578,10 @@ int q4_hkv_layerwise_ingest(q4_hkv_layerwise_prefill_t *ctx,
             int fl = lw_flush_open_page(ctx);
             if (fl != Q4_HKV_OK) return fl;
         }
+        if (st->open_valid_toks == 0u) {
+            memset(st->k_page, 0, sizeof(st->k_page));
+            memset(st->v_page, 0, sizeof(st->v_page));
+        }
         st->open_page_id = pid;
         memcpy(st->k_page + (size_t)off * (size_t)Q4_HKV_THINK_KV_FLOATS,
                kt, (size_t)Q4_HKV_THINK_KV_FLOATS * sizeof(float));
@@ -583,6 +590,7 @@ int q4_hkv_layerwise_ingest(q4_hkv_layerwise_prefill_t *ctx,
         if ((uint16_t)(off + 1u) > st->open_valid_toks) {
             st->open_valid_toks = (uint16_t)(off + 1u);
         }
+        st->expected_next_pos = pos + 1u;
         ctx->stats.tokens_ingested++;
 
         if (st->open_valid_toks == Q4_FA_TOKENS_PER_PAGE) {
@@ -1885,6 +1893,9 @@ int q4_hkv_dlog_open(const char *path,
         return Q4_HKV_ERR_INVALID_ARG;
     }
     if (strlen(path) >= 512u) return Q4_HKV_ERR_INVALID_ARG;
+    if (aead_or_null && q4_kv_aead_session_is_shredded(aead_or_null)) {
+        return Q4_HKV_ERR_CRYPTO;
+    }
 
     uint8_t id_fp[32];
     memset(id_fp, 0, sizeof(id_fp));
@@ -1978,6 +1989,10 @@ int q4_hkv_dlog_open(const char *path,
         q4_hkv_dlog_close(log);
         return Q4_HKV_ERR_CORRUPT;
     }
+    if ((fh.flags & ~(uint16_t)(Q4_DLOG_FLAG_AEAD | Q4_DLOG_FLAG_IDENTITY)) != 0u) {
+        q4_hkv_dlog_close(log);
+        return Q4_HKV_ERR_CORRUPT;
+    }
     const bool file_has_id   = (fh.flags & Q4_DLOG_FLAG_IDENTITY) != 0u;
     const bool file_has_aead = (fh.flags & Q4_DLOG_FLAG_AEAD) != 0u;
     if (file_has_id != log->has_identity ||
@@ -2005,6 +2020,7 @@ int q4_hkv_dlog_open(const char *path,
         q4_dlog_rec_hdr_t rh;
         if (!dlog_parse_verify_rec_hdr(raw_rh, &rh)) break;
         if (rh.record_seq != log->next_record_seq) break;
+        if ((rh.flags & ~(uint16_t)Q4_DLOG_FLAG_AEAD) != 0u) break;
 
         uint64_t plain_b = 0ULL;
         if (!dlog_expected_plain_bytes(rh.n_delta_tokens, rh.n_kv_pages_delta,
@@ -2012,6 +2028,7 @@ int q4_hkv_dlog_open(const char *path,
             break;
         }
         const bool rec_aead = (rh.flags & Q4_DLOG_FLAG_AEAD) != 0u;
+        if (rec_aead != file_has_aead) break; /* Reject AEAD downgrade / plaintext injection! */
         const uint64_t exp_stored = rec_aead
                                   ? (plain_b + (uint64_t)Q4_AEAD_NONCE_BYTES + (uint64_t)Q4_AEAD_TAG_BYTES)
                                   : plain_b;
@@ -2528,7 +2545,16 @@ int q4_hkv_dlog_materialize_lineage(q4_hkv_dlog_t *log,
             break;
         }
 
-        if ((ir->flags & Q4_DLOG_FLAG_AEAD) != 0u) {
+        const bool rec_aead = (ir->flags & Q4_DLOG_FLAG_AEAD) != 0u;
+        if ((ir->flags & ~(uint16_t)Q4_DLOG_FLAG_AEAD) != 0u ||
+            rec_aead != (log->aead != NULL)) {
+            free(stored);
+            free(plain);
+            rc = Q4_HKV_ERR_CRYPTO;
+            break;
+        }
+
+        if (rec_aead) {
             if (!log->aead || !stored ||
                 (uint64_t)ir->stored_payload_bytes != plain_b + (uint64_t)Q4_AEAD_NONCE_BYTES + (uint64_t)Q4_AEAD_TAG_BYTES) {
                 free(stored);

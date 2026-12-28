@@ -1236,6 +1236,20 @@ int q4_kv_aead_open_file_verified(q4_kv_aead_session_t *sess,
         close(fd);
         return Q4_AEAD_ERR_FORMAT;
     }
+    /* Fast-reject shredded session or mismatched session_epoch before allocating payload */
+    pthread_mutex_lock(&sess->mu);
+    if (sess->shredded || !sess->slab) {
+        pthread_mutex_unlock(&sess->mu);
+        close(fd);
+        return Q4_AEAD_ERR_SHREDDED;
+    }
+    if (hdr.session_epoch != sess->session_epoch) {
+        sess->opens_auth_failed++;
+        pthread_mutex_unlock(&sess->mu);
+        close(fd);
+        return Q4_AEAD_ERR_AUTH_FAILED;
+    }
+    pthread_mutex_unlock(&sess->mu);
 #if SIZE_MAX < UINT64_MAX
     if (hdr.plaintext_len > (uint64_t)SIZE_MAX) {
         close(fd);

@@ -102,7 +102,13 @@ static void rm_tree(const char *dir) {
 }
 
 static int make_tmp_dir(char out[256], const char *tag) {
-    snprintf(out, 256u, "/tmp/q4_hkv051_%s_%d_XXXXXX", tag, (int)getpid());
+    const char *base = getenv("TMPDIR");
+    if (!base || !base[0]) base = "/tmp";
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') blen--;
+    int n = snprintf(out, 256u, "%.*s/q4_hkv051_%s_%d_XXXXXX",
+                     (int)blen, base, tag, (int)getpid());
+    if (n <= 0 || (size_t)n >= 256u) return -1;
     return (mkdtemp(out) != NULL) ? 0 : -1;
 }
 
@@ -373,6 +379,27 @@ static void test_02_layerwise_prefill_l4_spill(void) {
           st.peak_staging_bytes < 65536ULL &&
           cap.n_pages == 15u && cap.all_valid,
           "E2 spilled 15 verified AEAD 4 KiB pages across 3 layers at <64 KiB peak staging RAM");
+
+    /* P2 regression: non-contiguous forward start_pos zero-fills skipped slots (no stale float leak)
+     * and backward start_pos fails closed with Q4_HKV_ERR_INVALID_ARG. */
+    {
+        lw_sink_capture_t cap_gap;
+        memset(&cap_gap, 0, sizeof(cap_gap));
+        cap_gap.all_valid = true;
+        q4_hkv_layerwise_prefill_t *lw_gap = q4_hkv_layerwise_prefill_create(1u, 1ULL, NULL, NULL,
+                                                                             lw_test_sink, &cap_gap);
+        CHECK(lw_gap != NULL && q4_hkv_layerwise_begin_layer(lw_gap, 0u) == Q4_HKV_OK,
+              "E2 gap test begin layer");
+        CHECK(q4_hkv_layerwise_ingest(lw_gap, 0u, k_buf, v_buf, NULL, 8u) == Q4_HKV_OK,
+              "E2 gap test ingest page 0");
+        CHECK(q4_hkv_layerwise_ingest(lw_gap, 4u, k_buf, v_buf, NULL, 1u) == Q4_HKV_ERR_INVALID_ARG,
+              "E2 gap test rejects backward start_pos fail-closed");
+        CHECK(q4_hkv_layerwise_ingest(lw_gap, 11u, k_buf, v_buf, NULL, 2u) == Q4_HKV_OK &&
+              q4_hkv_layerwise_finish_layer(lw_gap) == Q4_HKV_OK &&
+              cap_gap.n_pages == 2u && cap_gap.all_valid,
+              "E2 gap test zero-fills skipped slots on page rollover cleanly");
+        q4_hkv_layerwise_prefill_destroy(lw_gap);
+    }
 
     free(k_buf);
     free(v_buf);
@@ -1003,6 +1030,23 @@ static void test_06_aes256_gcm_aead_and_shred(void) {
         CHECK(targs[t].ok, "E6 thread concurrent seal/open OK");
     }
 
+    /* Fast-reject session_epoch mismatch before allocating/reading payload */
+    {
+        int efd = open(p_pc, O_RDWR);
+        CHECK(efd >= 0, "E6 open .q4pc for session_epoch tamper test");
+        if (efd >= 0) {
+            uint8_t b = 0u;
+            CHECK(pread(efd, &b, 1u, 44) == 1, "E6 read session_epoch byte");
+            b ^= 0xFFu;
+            CHECK(pwrite(efd, &b, 1u, 44) == 1, "E6 tamper session_epoch byte");
+            close(efd);
+        }
+        CHECK(q4_kv_aead_open_file_verified(sess, p_pc, Q4_AEAD_KIND_Q4PC, 9ULL,
+                                            (const uint8_t *)aad_s, strlen(aad_s),
+                                            &got_pt, &got_len) == Q4_AEAD_ERR_AUTH_FAILED && got_pt == NULL,
+              "E6 fast-rejects mismatched session_epoch");
+    }
+
     /* 0 ms Crypto-Shredding! */
     CHECK(q4_kv_aead_session_shred(sess) == Q4_AEAD_OK && q4_kv_aead_session_is_shredded(sess),
           "E6 0 ms crypto-shredding succeeds");
@@ -1198,13 +1242,91 @@ static void test_07_generation_isolated_delta_log(void) {
                                   NULL, 0u, &g7) == Q4_HKV_OK && g7 == 7ULL,
           "E7 append turn 7 after crash recovery succeeds");
 
-    /* Crypto-shredding the session immediately locks out AEAD delta materialization! */
+    /* P1 regression: AEAD downgrade / forged plaintext record (flags=0, valid CRC32 chain)
+     * MUST be rejected and truncated fail-closed on AEAD-protected .q4state.dlog! */
+    q4_hkv_dlog_close(log);
+    log = NULL;
+    {
+        struct stat st_before;
+        CHECK(stat(path, &st_before) == 0 && st_before.st_size >= (off_t)(Q4_DLOG_HDR_BYTES + Q4_DLOG_TRAILER_BYTES),
+              "E7 stat AEAD log before downgrade attack");
+        int afd = open(path, O_RDWR);
+        CHECK(afd >= 0, "E7 open AEAD log to append forged plaintext record");
+        if (afd >= 0) {
+            /* Read previous record's chain_crc32 from final 4 bytes of log */
+            uint8_t prev_c_raw[4] = { 0, 0, 0, 0 };
+            CHECK(pread(afd, prev_c_raw, 4u, st_before.st_size - 4) == 4, "E7 read prev chain_crc32");
+            uint32_t prev_chain = (uint32_t)prev_c_raw[0] | ((uint32_t)prev_c_raw[1] << 8u) |
+                                  ((uint32_t)prev_c_raw[2] << 16u) | ((uint32_t)prev_c_raw[3] << 24u);
+
+            uint8_t forged_rec[Q4_DLOG_REC_HDR_BYTES + 8u + Q4_DLOG_TRAILER_BYTES];
+            memset(forged_rec, 0, sizeof(forged_rec));
+            /* Header: magic=Q4DR, ver=1, flags=0 (PLAINTEXT DOWNGRADE!), seq=8, gen=8, parent=0, branch=1, n_tok=2 */
+            uint32_t magic_r = Q4_DLOG_REC_MAGIC;
+            uint16_t ver1 = 1u, flags0 = 0u;
+            uint64_t seq8 = 8ULL, gen8 = 8ULL, par0 = 0ULL;
+            uint32_t br1 = 1u, pos0 = 0u, ntok2 = 2u, pay8 = 8u;
+            memcpy(forged_rec + 0,  &magic_r, 4u);
+            memcpy(forged_rec + 4,  &ver1,    2u);
+            memcpy(forged_rec + 6,  &flags0,  2u);
+            memcpy(forged_rec + 8,  &seq8,    8u);
+            memcpy(forged_rec + 16, &gen8,    8u);
+            memcpy(forged_rec + 24, &par0,    8u);
+            memcpy(forged_rec + 32, &br1,     4u);
+            memcpy(forged_rec + 36, &pos0,    4u);
+            memcpy(forged_rec + 40, &ntok2,   4u);
+            memcpy(forged_rec + 56, &pay8,    4u);
+            uint32_t hcrc = q4_fa_crc32(forged_rec, 60u);
+            memcpy(forged_rec + 60, &hcrc,    4u);
+
+            /* Attacker plaintext tokens {1337, 7331} */
+            int32_t atk_toks[2] = { 1337, 7331 };
+            memcpy(forged_rec + 64, atk_toks, 8u);
+            uint32_t pcrc = q4_fa_crc32(forged_rec + 64, 8u);
+
+            uint8_t ch_in[12];
+            memcpy(ch_in + 0, &prev_chain, 4u);
+            memcpy(ch_in + 4, &hcrc,       4u);
+            memcpy(ch_in + 8, &pcrc,       4u);
+            uint32_t ccrc = q4_fa_crc32(ch_in, 12u);
+
+            uint32_t magic_t = Q4_DLOG_TRAILER_MAGIC;
+            uint64_t tot_sz = (uint64_t)sizeof(forged_rec);
+            uint8_t *tr = forged_rec + 72;
+            memcpy(tr + 0,  &magic_t, 4u);
+            memcpy(tr + 4,  &br1,     4u);
+            memcpy(tr + 8,  &gen8,    8u);
+            memcpy(tr + 16, &tot_sz,  8u);
+            memcpy(tr + 24, &pcrc,    4u);
+            memcpy(tr + 28, &ccrc,    4u);
+
+            CHECK(pwrite(afd, forged_rec, sizeof(forged_rec), st_before.st_size) == (ssize_t)sizeof(forged_rec),
+                  "E7 write forged valid-CRC32 plaintext record into AEAD log");
+            close(afd);
+        }
+
+        /* Reopen with live AEAD session: MUST reject & truncate forged plaintext record! */
+        CHECK(q4_hkv_dlog_open(path, base_sha, 0ULL, &id_ok, aead, false, &log) == Q4_HKV_OK && log != NULL,
+              "E7 reopen AEAD log safely strips forged plaintext downgrade record");
+        q4_hkv_dlog_get_stats(log, &dst);
+        CHECK(dst.committed_records == 7u &&
+              dst.recovered_torn_tail_bytes == (uint64_t)(Q4_DLOG_REC_HDR_BYTES + 8u + Q4_DLOG_TRAILER_BYTES),
+              "E7 forged plaintext downgrade record truncated cleanly (committed_records stays 7)");
+        q4_hkv_dlog_lineage_t lin_atk;
+        CHECK(q4_hkv_dlog_materialize_lineage(log, 8ULL, &lin_atk) == Q4_HKV_ERR_NOT_FOUND,
+              "E7 forged gen 8 never accepted or materialized");
+    }
+
+    /* Crypto-shredding the session immediately locks out AEAD delta materialization AND reopen! */
     CHECK(q4_kv_aead_session_shred(aead) == Q4_AEAD_OK, "E7 shred AEAD session");
     q4_hkv_dlog_lineage_t lin_shred;
     CHECK(q4_hkv_dlog_materialize_lineage(log, g7, &lin_shred) == Q4_HKV_ERR_CRYPTO,
           "E7 shredded AEAD session cryptographically blocks delta log replay");
-
     q4_hkv_dlog_close(log);
+    log = NULL;
+    CHECK(q4_hkv_dlog_open(path, base_sha, 0ULL, &id_ok, aead, false, &log) == Q4_HKV_ERR_CRYPTO && log == NULL,
+          "E7 reopening AEAD delta log with shredded session fails closed with Q4_HKV_ERR_CRYPTO");
+
     q4_kv_aead_session_destroy(aead);
     rm_tree(dir);
     printf("[TEST 7] Append-Only .q4state Delta Log OK | 3 branches, 0 base rewrites, saved=%.1f MiB, torn_repaired=%llu B\n",
