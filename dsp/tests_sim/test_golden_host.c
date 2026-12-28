@@ -23586,6 +23586,168 @@ static int run_v41_df2_sink_kv_unit(void) {
     return fails;
 }
 
+static int run_v42_dsp_hardening_299_303_unit(void) {
+    printf("\n=== Unit-61 (#299/#303): VTCM 4 MiB HMX Safety, Agent Unbind Restore & Pre-Import Release ===\n");
+    int fails = 0;
+
+    /* 61A (#303-2): Verify 8 MiB & 12 MiB VTCM overlays across realistic base addresses have
+     * ZERO 4 MiB TLB crossings on EVERY HMX operand + >= 8 KiB tail guard, plus pick_hmx_and_scratch! */
+    {
+        int f_a = 0;
+        const uintptr_t bases[3] = {
+            (uintptr_t)0x10000000u,
+            (uintptr_t)0xD8000000u,
+            (uintptr_t)0xD8018000u
+        };
+        const size_t sizes[2] = { 8096u * 1024u, 12192u * 1024u };
+        for (int bi = 0; bi < 3; ++bi) {
+            for (int si = 0; si < 2; ++si) {
+                q4_vtcm_arena_t a;
+                memset(&a, 0, sizeof(a));
+                a.base          = (uint8_t *)bases[bi];
+                a.overlay_base  = (uint8_t *)(bases[bi] + 96u * 1024u);
+                a.overlay_bytes = sizes[si];
+                q4_vtcm_layout_overlays_impl(&a);
+                if (!a.hmx_a2.ready || !a.vis.ready) { f_a++; continue; }
+
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.act_crot[0], a.hmx_a2.act_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.act_crot[1], a.hmx_a2.act_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.wgt_crot[0], a.hmx_a2.wgt_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.wgt_crot[1], a.hmx_a2.wgt_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.out_crot[0], a.hmx_a2.out_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.hmx_a2.out_crot[1], a.hmx_a2.out_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.vis.wgt_crot[0], a.vis.wgt_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.vis.wgt_crot[1], a.vis.wgt_crot_bytes)) f_a++;
+                if (!q4_vtcm_hmx_range_safe(a.vis.act_crot, a.vis.act_crot_bytes)) f_a++;
+
+                uint8_t *hc_act = NULL, *hc_tmp = NULL;
+                if (!q4_vtcm_pick_hmx_and_scratch(a.hmx_a2.wgt_raw[1], a.hmx_a2.wgt_raw_bytes,
+                                                  1024u * 1024u, 1024u * 1024u,
+                                                  &hc_act, &hc_tmp)) {
+                    f_a++;
+                } else {
+                    if (!q4_vtcm_hmx_range_safe(hc_act, 1024u * 1024u)) f_a++;
+                    if (hc_act < a.hmx_a2.wgt_raw[1] ||
+                        hc_act + 1024u * 1024u > a.hmx_a2.wgt_raw[1] + a.hmx_a2.wgt_raw_bytes ||
+                        hc_tmp < a.hmx_a2.wgt_raw[1] ||
+                        hc_tmp + 1024u * 1024u > a.hmx_a2.wgt_raw[1] + a.hmx_a2.wgt_raw_bytes) {
+                        f_a++;
+                    }
+                    if (!(hc_act + 1024u * 1024u <= hc_tmp || hc_tmp + 1024u * 1024u <= hc_act)) {
+                        f_a++;
+                    }
+                }
+            }
+        }
+        /* Negative checks: 4 MiB boundary straddler & missing 8 KiB tail guard MUST fail! */
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x10380000u, 1024u * 1024u)) f_a++;
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FF000u, 4096u)) f_a++;
+        if (!q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FC000u, 8192u)) f_a++;
+        printf("  [%s] 61A #303-2 VTCM 8/12 MiB HMX 4 MiB page-safe planner & hc_act pick (fails=%d)\n",
+               f_a == 0 ? "PASS" : "FAIL", f_a);
+        fails += f_a;
+    }
+
+    /* 61B (#303-4): Agent slot bind -> unbind restores legacy *ctx->state, qsa_evicted_pages,
+     * gdn_s_* masks, and invalidates qsa_fp16_tail_epoch! */
+    {
+        int f_b = 0;
+        q4_engine_ctx_t ctx;
+        q4_state_desc_t st;
+        q4_agent_slot_desc_t slot;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&st, 0, sizeof(st));
+        memset(&slot, 0, sizeof(slot));
+
+        ctx.ready                  = 1;
+        ctx.state                  = &st;
+        ctx.agent_rt.active_slot_id = Q4_AGENT_SLOT_NONE;
+        st.gdn_s_vaddr             = 0x11110000ULL;
+        st.gdn_conv_vaddr          = 0x11120000ULL;
+        st.ple_conv_hist_vaddr     = 0x11130000ULL;
+        st.qsa_k_vaddr             = 0x11140000ULL;
+        st.qsa_v_vaddr             = 0x11150000ULL;
+        st.qsa_kv_scale_vaddr      = 0x11160000ULL;
+        st.seq_len                 = 77u;
+        st.mtp_seq_len             = 76u;
+        st.df_ctx_len              = 75u;
+        st.df_epoch                = 9u;
+        st.max_ctx_len             = 4096u;
+        st.kv_format               = Q4_KV_FMT_K8V4_G64;
+        ctx.qsa_evicted_pages[0]   = 3u;
+        ctx.qsa_evicted_pages[5]   = 7u;
+        ctx.gdn_s_l2_dirty         = 0x12345u;
+        ctx.gdn_s_dma_written      = 0x23456u;
+        ctx.gdn_s_f16_packed       = 0x55u;
+        ctx.gdn_s_f16_banned       = 0xAAu;
+        const q4_state_desc_t orig_st = st;
+
+        slot.slot_id               = 2u;
+        slot.state                 = Q4_AGENT_SLOT_HOT_RESIDENT;
+        slot.token_pos             = 12u;
+        slot.mtp_seq_len           = 11u;
+        slot.df_ctx_len            = 10u;
+        slot.df_epoch              = 2u;
+        slot.max_ctx_len           = 2048u;
+        slot.kv_format             = Q4_KV_FMT_FP16;
+        slot.gdn_s_vaddr           = 0x22210000ULL;
+        slot.conv_hist_vaddr       = 0x22220000ULL;
+        slot.conv_hist_bytes       = (uint64_t)(Q4_AGENT_GDN_CONV_BYTES + Q4_AGENT_PLE_CONV_BYTES);
+        slot.qsa_kv_vaddr          = 0x22240000ULL;
+        slot.qsa_kv_scale_vaddr    = 0x22260000ULL;
+
+        q4_cmd_t bcmd;
+        memset(&bcmd, 0, sizeof(bcmd));
+        bcmd.opcode    = Q4_OP_AGENT_SLOT_BIND;
+        bcmd.arg[0]    = 2u;
+        bcmd.aux_vaddr = (uint64_t)(uintptr_t)&slot;
+        if (q4_engine_agent_slot_bind(&ctx, &bcmd, NULL) != Q4_OK) f_b++;
+        if (st.gdn_s_vaddr != slot.gdn_s_vaddr || st.seq_len != 12u) f_b++;
+
+        /* Mutate active slot counters, then unbind -> slot gets 15u, legacy gets exact orig_st! */
+        st.seq_len = 15u;
+        const uint32_t ep_before = ctx.qsa_fp16_tail_epoch;
+        q4_cmd_t ucmd;
+        memset(&ucmd, 0, sizeof(ucmd));
+        ucmd.opcode = Q4_OP_AGENT_SLOT_BIND;
+        ucmd.arg[0] = (uint64_t)Q4_AGENT_SLOT_NONE;
+        if (q4_engine_agent_slot_bind(&ctx, &ucmd, NULL) != Q4_OK) f_b++;
+        if (slot.token_pos != 15u) f_b++;
+        if (memcmp(&st, &orig_st, sizeof(orig_st)) != 0) f_b++;
+        if (ctx.qsa_evicted_pages[0] != 3u || ctx.qsa_evicted_pages[5] != 7u ||
+            ctx.gdn_s_l2_dirty != 0x12345u ||
+            ctx.gdn_s_dma_written != 0x23456u || ctx.gdn_s_f16_packed != 0x55u ||
+            ctx.gdn_s_f16_banned != 0xAAu || ctx.qsa_fp16_tail_epoch == ep_before) {
+            f_b++;
+        }
+        free(ctx.agent_rt.slot_qsa_idx);
+        printf("  [%s] 61B #303-4 agent slot bind->unbind restores legacy q4_state_desc_t & masks (fails=%d)\n",
+               f_b == 0 ? "PASS" : "FAIL", f_b);
+        fails += f_b;
+    }
+
+    /* 61C (#303-1): Pre-import state release flushes/clears dirty masks without changing dir==2 error */
+    {
+        int f_c = 0;
+        q4_engine_ctx_t ctx;
+        q4_state_desc_t st;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&st, 0, sizeof(st));
+        ctx.ready             = 1;
+        ctx.state             = &st;
+        ctx.gdn_s_l2_dirty    = 0x3FFFFFFFu;
+        ctx.gdn_s_dma_written = 0x15555555u;
+        if (q4_engine_release_state_for_import(&ctx, 0u, 0u, NULL, 0u) != Q4_OK) f_c++;
+        if (ctx.gdn_s_l2_dirty != 0u || ctx.gdn_s_dma_written != 0u) f_c++;
+        if (q4_engine_sync_state(&ctx, 2u, NULL, 0u, NULL) != Q4_ERR_INVALID_ARG) f_c++;
+        printf("  [%s] 61C #303-1 q4_engine_release_state_for_import & dir==2 compat guard (fails=%d)\n",
+               f_c == 0 ? "PASS" : "FAIL", f_c);
+        fails += f_c;
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
@@ -23640,7 +23802,8 @@ int main(int argc, char **argv) {
                     + run_v7_phase_d_fitq2_unit()
                     + run_moonshot_tileweave_qsa_unit()
                     + run_wave2_dsp_lpm_fitq2_unit()
-                    + run_v41_df2_sink_kv_unit();
+                    + run_v41_df2_sink_kv_unit()
+                    + run_v42_dsp_hardening_299_303_unit();
     if (unit_only) {
         printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
         return (total_fails == 0) ? 0 : 1;

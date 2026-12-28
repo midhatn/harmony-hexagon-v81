@@ -1351,16 +1351,16 @@ static void df_gu64_swiglu_q8_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
-static __attribute__((noinline)) void df_gu64_swiglu_q8_run(q4_engine_ctx_t *ctx,
-                                                            const q4_tensor_view_t *w_gu,
-                                                            const q4_tensor_view_t *w_dn,
-                                                            const float *xc,
-                                                            float *x_rot_scratch,
-                                                            uint8_t *act_l1d_scratch,
-                                                            uint32_t B,
-                                                            uint32_t inter,
-                                                            uint32_t step_flags,
-                                                            uint32_t nw) {
+static __attribute__((noinline)) int df_gu64_swiglu_q8_run(q4_engine_ctx_t *ctx,
+                                                           const q4_tensor_view_t *w_gu,
+                                                           const q4_tensor_view_t *w_dn,
+                                                           const float *xc,
+                                                           float *x_rot_scratch,
+                                                           uint8_t *act_l1d_scratch,
+                                                           uint32_t B,
+                                                           uint32_t inter,
+                                                           uint32_t step_flags,
+                                                           uint32_t nw) {
     const uint32_t tbytes    = (uint32_t)q4_tile32_bytes(w_gu->qtype, Q4_HIDDEN_SIZE);
     const uint32_t blk_bytes = 4u * tbytes;
     const uint32_t n_blk64   = inter >> 6;
@@ -1433,13 +1433,20 @@ static __attribute__((noinline)) void df_gu64_swiglu_q8_run(q4_engine_ctx_t *ctx
     } else {
         df_gu64_swiglu_q8_worker(&job, 0u, 1u);
     }
-    if (job.use_udma && job.chain_vslot_out <= 1u) {
-        ctx->vtcm_preload.src_ptr   = job.chain_src;
-        ctx->vtcm_preload.src_va64  = 0ULL;
-        ctx->vtcm_preload.vslot_idx = job.chain_vslot_out;
-        ctx->vtcm_preload.bytes     = job.chain_bytes;
-        ctx->vtcm_preload.inflight  = 1u;
+    const int berr = __atomic_load_n(&job.bar.err_code, __ATOMIC_ACQUIRE);
+    if (job.use_udma) {
+        if (berr == Q4_OK && job.chain_vslot_out <= 1u) {
+            ctx->vtcm_preload.src_ptr   = job.chain_src;
+            ctx->vtcm_preload.src_va64  = 0ULL;
+            ctx->vtcm_preload.vslot_idx = job.chain_vslot_out;
+            ctx->vtcm_preload.bytes     = job.chain_bytes;
+            ctx->vtcm_preload.inflight  = 1u;
+        } else {
+            /* Always drain in-flight uDMA if barrier aborted or chained handoff did not occur (#303-6). */
+            (void)q4_dma_wait_all(dma);
+        }
     }
+    return berr;
 }
 
 typedef struct {
@@ -2496,6 +2503,10 @@ static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
             swj.ao       = ao;
             q4_submk_barrier_init(&swj.bar);
             q4_pool_dispatch(ctx->sess, df_swa_gqa8_worker, &swj);
+            {
+                const int berr = __atomic_load_n(&swj.bar.err_code, __ATOMIC_ACQUIRE);
+                if (berr != Q4_OK) return berr;
+            }
         } else
 #endif
         for (uint32_t b = 0u; b < B; b++) {
@@ -2633,8 +2644,9 @@ static int df_block_ref_impl(q4_engine_ctx_t *ctx, const float *blk_embd,
                 (w_gate->fwht_block_size == 0u || w_gate->fwht_block_size == 64u) &&
                 (w_dn->fwht_block_size == 0u || w_dn->fwht_block_size == 64u)) {
                 /* ao & o_proj are 128B-aligned and completely dead during Step 7! */
-                df_gu64_swiglu_q8_run(ctx, w_gate, w_dn, xc, ao, (uint8_t *)o_proj,
-                                      B, inter, step_flags, nw);
+                int grc = df_gu64_swiglu_q8_run(ctx, w_gate, w_dn, xc, ao, (uint8_t *)o_proj,
+                                                B, inter, step_flags, nw);
+                if (grc != Q4_OK) return grc;
                 q4_linear_t32_prequant_f32(ctx, w_dn, 0u, 2048u,
                                            ctx->act_q8_buf, ctx->act_d_buf, ctx->act_sum_buf,
                                            B, step_flags, o_proj, 2048u);

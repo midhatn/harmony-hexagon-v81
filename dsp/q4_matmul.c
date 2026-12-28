@@ -16,6 +16,7 @@
  *            exported in q4_prof_t.{scalar_fallbacks,tile32_scalar_fallbacks}.
  */
 #include "q4_dsp_internal.h"
+#include "q4_vtcm_layout.h"
 #include "q4_fitq_v81.h"
 #include "hvx_fitq2_v81.h"
 #include "q4_act_l1d.h"
@@ -6941,8 +6942,30 @@ int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
     const size_t total_w_b = 8u * (size_t)(is_w4 ? 139264u : 270336u); /* <= 2,162,688 B */
     if (total_w_b > (size_t)vtcm->hmx_a2.wgt_raw_bytes) return 0;
 
+    /* #303-2: Verify all HMX operands stay strictly within single 4 MiB VTCM TLB pages
+     * with >= 8 KiB tail guard BEFORE launching any async uDMA. */
+    const uint32_t n_m = (batch_k > 32u) ? 2u : 1u;
+    uint8_t *hc_act_crot = NULL;
+    uint8_t *hc_tmp_a    = NULL;
+    if (!act_crot_all_4k0 || !sx_all_4k0) {
+        if (!hn_flat_if_null) return 0;
+        if (!q4_vtcm_pick_hmx_and_scratch(vtcm->hmx_a2.wgt_raw[1],
+                                          vtcm->hmx_a2.wgt_raw_bytes,
+                                          1024u * 1024u, 1024u * 1024u,
+                                          &hc_act_crot, &hc_tmp_a)) {
+            return 0;
+        }
+    } else if (!q4_vtcm_hmx_range_safe(act_crot_all_4k0, 1024u * 1024u)) {
+        return 0;
+    }
+    if (!q4_vtcm_hmx_range_safe(vtcm->hmx_a2.wgt_crot[0], 512u * 1024u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.wgt_crot[1], 512u * 1024u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.out_crot[0], (size_t)n_m * 8192u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.out_crot[1], (size_t)n_m * 8192u)) {
+        return 0;
+    }
+
     const uint64_t hmx_c0 = q4_read_pcycles();
-    const uint32_t n_m    = (batch_k > 32u) ? 2u : 1u;
     q4_dma_ctx_t *dma     = q4_session_dma(ctx->sess);
     const int base_is_ddr = q4_ptr_is_ddr(vtcm, w_down->data);
     int did_udma = 0;
@@ -6968,16 +6991,12 @@ int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
     float *sw2       = (float    *)(l1_base + 67584u);      /* 512 B (128 f32) */
 
     if (!act_crot_all_4k0 || !sx_all_4k0) {
-        if (!hn_flat_if_null) {
-            if (did_udma) (void)q4_dma_wait_all(dma);
-            return 0;
-        }
         q4_hc_down_act_hf_job_t aj;
         aj.ctx          = ctx;
         aj.hn_flat      = hn_flat_if_null;
         aj.w_down       = w_down;
-        aj.act_crot_all = vtcm->hmx_a2.wgt_raw[1];
-        aj.tmp_a_all    = (uint16_t *)(vtcm->hmx_a2.wgt_raw[1] + 1024u * 1024u);
+        aj.act_crot_all = hc_act_crot;
+        aj.tmp_a_all    = (uint16_t *)hc_tmp_a;
         aj.sx_all       = sx_local;
         aj.batch_k      = batch_k;
         aj.n_m          = n_m;
@@ -7025,7 +7044,9 @@ int q4_linear_hc_down_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_
     q4_submk_barrier_init(&p.bar);
     q4_pool_dispatch(ctx->sess, q4_hc_down_hf_q8_worker, &p);
     if (p.hfp.hmx_err != Q4_OK ||
-        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) return 0;
+        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+        return 0;
+    }
 
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
     return 1;
@@ -7283,8 +7304,38 @@ int q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t 
     const size_t total_w_b = 256u * (size_t)(is_w4 ? 4352u : 8448u); /* <= 2,162,688 B */
     if (total_w_b > (size_t)vtcm->hmx_a2.wgt_raw_bytes) return 0;
 
+    /* #303-2: Select two 4 MiB-page-safe 1,024 KiB HMX weight-crouton slots + non-HMX
+     * >= 384 KiB tmp_w_base BEFORE launching any async uDMA (zero 4 MiB boundary crossings
+     * on both 8 MiB v81 and 12 MiB v85 VTCM layouts!). */
+    const uint32_t n_m = (batch_k > 32u) ? 2u : 1u;
+    const size_t tmp_w_need = (size_t)Q4_DSP_MAX_WORKERS * 32768u; /* <= 384 KiB */
+    uint8_t *wc0 = NULL;
+    uint8_t *wc1 = NULL;
+    uint8_t *tmp_w_base = vtcm->hmx_a2.epilogue_f32; /* dead after aj finishes; 512 KiB */
+    if (!tmp_w_base || vtcm->hmx_a2.epilogue_f32_bytes < tmp_w_need) return 0;
+    if (vtcm->hmx_a2.wgt_crot_bytes >= 1024u * 1024u &&
+        q4_vtcm_hmx_range_safe(vtcm->hmx_a2.wgt_crot[0], 1024u * 1024u) &&
+        q4_vtcm_hmx_range_safe(vtcm->hmx_a2.wgt_crot[1], 1024u * 1024u)) {
+        /* 12 MiB layout: dedicated 1,024 KiB wgt_crot[0..1] slots */
+        wc0 = vtcm->hmx_a2.wgt_crot[0];
+        wc1 = vtcm->hmx_a2.wgt_crot[1];
+    } else if (vtcm->hmx_a2.wgt_crot_bytes >= 512u * 1024u &&
+               vtcm->hmx_a2.wgt_crot[1] == vtcm->hmx_a2.wgt_crot[0] + vtcm->hmx_a2.wgt_crot_bytes &&
+               q4_vtcm_hmx_range_safe(vtcm->hmx_a2.wgt_crot[0], 1024u * 1024u)) {
+        /* 8 MiB layout: 1x page-safe 1,024 KiB slot in wgt_raw[1] + contiguous wgt_crot[0..1] */
+        wc0 = q4_vtcm_bump_hmx(vtcm->hmx_a2.wgt_raw[1],
+                               vtcm->hmx_a2.wgt_raw[1] + vtcm->hmx_a2.wgt_raw_bytes,
+                               1024u * 1024u, Q4_HMX_CROUTON_BYTES);
+        wc1 = vtcm->hmx_a2.wgt_crot[0];
+    }
+    if (!wc0 || !wc1 ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.act_crot[0], (size_t)n_m * 16384u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.out_crot[0], 32u * (size_t)n_m * 4096u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->hmx_a2.out_crot[1], 32u * (size_t)n_m * 4096u)) {
+        return 0;
+    }
+
     const uint64_t hmx_c0 = q4_read_pcycles();
-    const uint32_t n_m    = (batch_k > 32u) ? 2u : 1u;
 
     /* Arm 28a (B1): Reuse wgt_raw[0] directly across both 64-tok halves (-50% w_up DDR!). */
     q4_dma_ctx_t *dma     = q4_session_dma(ctx->sess);
@@ -7329,16 +7380,19 @@ int q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t 
 
     if (did_udma) {
         (void)q4_dma_wait_all(dma);
-        if (up_in_vtcm_io) *up_in_vtcm_io = 1;
     }
+    if (__atomic_load_n(&aj.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+        return 0;
+    }
+    if (did_udma && up_in_vtcm_io) *up_in_vtcm_io = 1;
 
     q4_hc_up_hf_q8_pipe_t p;
     memset(&p, 0, sizeof(p));
     p.hfp.ctx            = ctx;
     p.hfp.act_crot[0]    = vtcm->hmx_a2.act_crot[0];
     p.hfp.act_crot[1]    = vtcm->hmx_a2.act_crot[0] + 16384u;
-    p.hfp.wgt_crot[0]    = vtcm->hmx_a2.wgt_raw[1];                 /* 1,024 KiB (32 pairs!) */
-    p.hfp.wgt_crot[1]    = vtcm->hmx_a2.wgt_raw[1] + 1024u * 1024u; /* 1,024 KiB (32 pairs!) */
+    p.hfp.wgt_crot[0]    = wc0;                                     /* 1,024 KiB page-safe (32 pairs!) */
+    p.hfp.wgt_crot[1]    = wc1;                                     /* 1,024 KiB page-safe (32 pairs!) */
     p.hfp.out_crot[0]    = vtcm->hmx_a2.out_crot[0];                /* 256 KiB exact fit! */
     p.hfp.out_crot[1]    = vtcm->hmx_a2.out_crot[1];                /* 256 KiB exact fit! */
     p.hfp.bias_id        = vtcm->hmx_bias_id;
@@ -7360,14 +7414,17 @@ int q4_linear_hc_up_mix4_hmx_hf_q8(q4_engine_ctx_t *ctx, const q4_tensor_view_t 
     p.hfp.hmx_args[0].p  = &p.hfp; p.hfp.hmx_args[0].hslot = 0u; p.hfp.hmx_args[0].cur_bp = 32u;
     p.hfp.hmx_args[1].p  = &p.hfp; p.hfp.hmx_args[1].hslot = 1u; p.hfp.hmx_args[1].cur_bp = 32u;
     p.w_base             = w_src;
-    p.tmp_w_base         = vtcm->hmx_a2.wgt_crot[0]; /* 512 KiB -> 32 KiB/worker */
+    p.tmp_w_base         = tmp_w_base; /* 512 KiB epilogue_f32 -> 32 KiB/worker */
     p.hn_buf             = hn_buf;
     p.mixed_out          = mixed_out;
     p.hn_is_t32          = hn_is_t32;
     p.is_w4              = is_w4;
     q4_submk_barrier_init(&p.bar);
     q4_pool_dispatch(ctx->sess, q4_hc_up_hf_q8_worker, &p);
-    if (p.hfp.hmx_err != Q4_OK) return 0;
+    if (p.hfp.hmx_err != Q4_OK ||
+        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+        return 0;
+    }
 
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
     return 1;
@@ -9018,7 +9075,8 @@ static int q4_hc_read_ws_w8a8_hmx_ex_impl(q4_engine_ctx_t *ctx, float *R, uint32
         (void)q4_dma_wait_all(dma);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    return (p.hmx_err == Q4_OK) ? 1 : 0;
+    return (p.hmx_err == Q4_OK &&
+            __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) == Q4_OK) ? 1 : 0;
 }
 
 static int q4_hc_read_ws_w8a8_hmx_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
@@ -9256,7 +9314,10 @@ int q4_hc_read_ws_q8_hmx_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
     } else {
         q4_hc_ws_down_worker(&p, 0u, 1u);
     }
-    if (p.hmx_err != Q4_OK) return 0;
+    if (p.hmx_err != Q4_OK ||
+        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+        return 0;
+    }
 
     /* Pass 2: Kick 1x w_up uDMA (2,112 KiB) overlapped with 8T lo_all -> v_act[0/1] pack! */
     int up_udma = 0;
@@ -9279,7 +9340,10 @@ int q4_hc_read_ws_q8_hmx_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
     } else {
         q4_hc_ws_up_worker(&p, 0u, 1u);
     }
-    if (p.hmx_err != Q4_OK) return 0;
+    if (p.hmx_err != Q4_OK ||
+        __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
+        return 0;
+    }
 
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
     return 1;
@@ -10343,6 +10407,16 @@ static __attribute__((noinline)) void q4_linear_fitq_decode_f32(
                 q4_pool_dispatch(ctx->sess, q4_fitq_dec_worker, &dj);
             } else {
                 q4_fitq_dec_worker(&dj, 0u, 1u);
+            }
+            {
+                const int dj_berr = __atomic_load_n(&dj.bar.err_code, __ATOMIC_ACQUIRE);
+                if (dj_berr != Q4_OK) {
+                    q4_ctx_record_submk_err(ctx, dj_berr);
+#ifdef __hexagon__
+                    if (use_udma) (void)q4_dma_wait_all(dma);
+#endif
+                    return;
+                }
             }
             b0   += cb;
             slot ^= 1u;
@@ -12279,6 +12353,16 @@ static __attribute__((noinline)) void q4_linear_fitq2_f32(
             } else {
                 q4_fitq2_dec_worker(&dj, 0u, 1u);
             }
+            {
+                const int dj_berr = __atomic_load_n(&dj.bar.err_code, __ATOMIC_ACQUIRE);
+                if (dj_berr != Q4_OK) {
+                    q4_ctx_record_submk_err(ctx, dj_berr);
+#ifdef __hexagon__
+                    if (use_udma) (void)q4_dma_wait_all(dma);
+#endif
+                    return;
+                }
+            }
             b0   += cb;
             slot ^= 1u;
         }
@@ -13539,7 +13623,8 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16(
     free(host_tmp);
 #endif
 
-    if (pipe.hmx_err != Q4_OK) {
+    if (pipe.hmx_err != Q4_OK ||
+        __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
         return 0;
     }
     if (act_cache && !pipe.reuse_act) {
@@ -14758,7 +14843,8 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
     free(arena);
 #endif
 
-    if (pipe.hmx_err != Q4_OK) {
+    if (pipe.hmx_err != Q4_OK ||
+        __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
         if (ws_act) ws_act->valid = 0u;
         return 0;
     }
@@ -15424,7 +15510,8 @@ static int q4_linear_ws_tile32_hmx_u8s8_ex(q4_engine_ctx_t *ctx, const q4_tensor
         (void)q4_dma_wait_all(dma);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    if (pipe.hmx_err != Q4_OK) {
+    if (pipe.hmx_err != Q4_OK ||
+        __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
         if (ws_act) ws_act->valid = 0u;
         return 0;
     }
@@ -16037,7 +16124,8 @@ int q4_moe_router_ws_p12_hmx(q4_engine_ctx_t *ctx, const q4_tensor_view_t *w_rou
         q4_router_ws_p12_worker(&pipe, 0u, 1u);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    return (pipe.hmx_err == Q4_OK) ? 1 : 0;
+    return (pipe.hmx_err == Q4_OK &&
+            __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) == Q4_OK) ? 1 : 0;
 }
 
 typedef struct {
@@ -16596,7 +16684,8 @@ static int q4_linear_ws_bf16_p12_hmx(q4_engine_ctx_t *ctx, const q4_tensor_view_
         (void)q4_dma_wait_all(dma);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    if (pipe.hmx_err != Q4_OK) {
+    if (pipe.hmx_err != Q4_OK ||
+        __atomic_load_n(&pipe.bar.err_code, __ATOMIC_ACQUIRE) != Q4_OK) {
         if (ws_act) ws_act->valid = 0u;
         return 0;
     }
@@ -17619,7 +17708,8 @@ static __attribute__((noinline)) int q4_moe_eval_shared_ws_fused_fitq2_w8a8(
         (void)q4_dma_wait_all(dma);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    return (p.hmx_err == Q4_OK) ? 1 : 0;
+    return (p.hmx_err == Q4_OK &&
+            __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) == Q4_OK) ? 1 : 0;
 }
 
 int q4_moe_eval_shared_ws_fused_w8a8(q4_engine_ctx_t *ctx,
@@ -17783,7 +17873,8 @@ int q4_moe_eval_shared_ws_fused_w8a8(q4_engine_ctx_t *ctx,
         (void)q4_dma_wait_all(dma);
     }
     ctx->hmx_pcycles_acc += q4_read_pcycles() - hmx_c0;
-    return (p.hmx_err == Q4_OK) ? 1 : 0;
+    return (p.hmx_err == Q4_OK &&
+            __atomic_load_n(&p.bar.err_code, __ATOMIC_ACQUIRE) == Q4_OK) ? 1 : 0;
 }
 #else
 static inline void q4_sh_u8_quant_full_ref(float *v, uint32_t n) {

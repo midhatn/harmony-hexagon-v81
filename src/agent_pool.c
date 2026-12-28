@@ -33,6 +33,8 @@ typedef struct agent_slot {
     uint32_t              queued_k_tokens;
     uint32_t              preempted_at_layer;
     uint32_t              pending_k_tokens;
+    uint64_t              pending_extra_arg7;
+    uint64_t              pending_ple_emb_va;
     uint32_t              radix_node_id;
     uint32_t              age_ticks;
     uint64_t              l0_prefix_hash;
@@ -2087,6 +2089,56 @@ int q4_agent_pool_dsp_bind_slot(q4_agent_pool_t *pool,
     return Q4_OK;
 }
 
+int q4_agent_pool_dsp_resume_slot_ex(q4_agent_pool_t *pool,
+                                     q4_engine_t *eng,
+                                     uint32_t slot_id,
+                                     uint32_t step_flags,
+                                     uint64_t extra_arg7,
+                                     uint64_t ple_emb_va,
+                                     uint64_t logits_out_va,
+                                     uint64_t hidden_out_va,
+                                     uint64_t out_tokens_va,
+                                     q4_cpl_t *out_cpl) {
+    if (!pool || !eng || slot_id >= Q4_AGENT_POOL_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
+    refresh_dsp_ctrl_cache(pool, eng);
+
+    q4_agent_slot_desc_t *sd = q4_engine_agent_slot_desc(eng, slot_id, NULL);
+    if (!sd || sd->state != Q4_AGENT_SLOT_PREEMPTED) return Q4_ERR_INVALID_ARG;
+
+    uint32_t pending_k = sd->pending_k_tokens;
+    uint32_t pos_start = sd->token_pos;
+    int rc = q4_dsp_agent_resume_layer_ex(eng, slot_id, NULL, false,
+                                          pending_k, pos_start, 0u, step_flags,
+                                          extra_arg7, ple_emb_va,
+                                          logits_out_va, hidden_out_va, out_tokens_va, out_cpl);
+
+    pthread_mutex_lock(&pool->mu);
+    agent_slot_t *s = &pool->slots[slot_id];
+    if (s->in_use) {
+        if (rc == Q4_OK) {
+            s->token_pos          = sd->token_pos;
+            s->preempted_at_layer = Q4_AGENT_LAYER_NONE;
+            s->pending_k_tokens   = 0u;
+            s->pending_extra_arg7 = 0ULL;
+            s->pending_ple_emb_va = 0ULL;
+            if (s->state == Q4_HAGENT_PREEMPTED) s->state = Q4_HAGENT_HOT;
+            s->resume_count++;
+            s->last_active_ns     = q4_now_ns();
+            pool->total_resumes++;
+        } else if (rc == Q4_AGENT_STATUS_PREEMPTED) {
+            s->preempted_at_layer = sd->preempted_at_layer;
+            s->pending_k_tokens   = sd->pending_k_tokens;
+            s->pending_extra_arg7 = extra_arg7;
+            s->pending_ple_emb_va = ple_emb_va;
+            s->state              = Q4_HAGENT_PREEMPTED;
+            s->preempt_count++;
+            pool->total_preemptions++;
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return rc;
+}
+
 int q4_agent_pool_dsp_resume_slot(q4_agent_pool_t *pool,
                                   q4_engine_t *eng,
                                   uint32_t slot_id,
@@ -2096,38 +2148,17 @@ int q4_agent_pool_dsp_resume_slot(q4_agent_pool_t *pool,
                                   uint64_t out_tokens_va,
                                   q4_cpl_t *out_cpl) {
     if (!pool || !eng || slot_id >= Q4_AGENT_POOL_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
-    refresh_dsp_ctrl_cache(pool, eng);
-
-    q4_agent_slot_desc_t *sd = q4_engine_agent_slot_desc(eng, slot_id, NULL);
-    if (!sd || sd->state != Q4_AGENT_SLOT_PREEMPTED) return Q4_ERR_INVALID_ARG;
-
-    uint32_t pending_k = sd->pending_k_tokens;
-    uint32_t pos_start = sd->token_pos;
-    int rc = q4_dsp_agent_resume_layer(eng, slot_id, NULL, false,
-                                       pending_k, pos_start, 0u, step_flags,
-                                       logits_out_va, hidden_out_va, out_tokens_va, out_cpl);
-
+    uint64_t pend_arg7 = 0ULL;
+    uint64_t pend_ple  = 0ULL;
     pthread_mutex_lock(&pool->mu);
-    agent_slot_t *s = &pool->slots[slot_id];
-    if (s->in_use) {
-        if (rc == Q4_OK) {
-            s->token_pos          = sd->token_pos;
-            s->preempted_at_layer = Q4_AGENT_LAYER_NONE;
-            s->pending_k_tokens   = 0u;
-            if (s->state == Q4_HAGENT_PREEMPTED) s->state = Q4_HAGENT_HOT;
-            s->resume_count++;
-            s->last_active_ns     = q4_now_ns();
-            pool->total_resumes++;
-        } else if (rc == Q4_AGENT_STATUS_PREEMPTED) {
-            s->preempted_at_layer = sd->preempted_at_layer;
-            s->pending_k_tokens   = sd->pending_k_tokens;
-            s->state              = Q4_HAGENT_PREEMPTED;
-            s->preempt_count++;
-            pool->total_preemptions++;
-        }
+    if (pool->slots[slot_id].in_use) {
+        pend_arg7 = pool->slots[slot_id].pending_extra_arg7;
+        pend_ple  = pool->slots[slot_id].pending_ple_emb_va;
     }
     pthread_mutex_unlock(&pool->mu);
-    return rc;
+    return q4_agent_pool_dsp_resume_slot_ex(pool, eng, slot_id, step_flags,
+                                            pend_arg7, pend_ple,
+                                            logits_out_va, hidden_out_va, out_tokens_va, out_cpl);
 }
 
 int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
@@ -2180,6 +2211,7 @@ int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
             if (brc != Q4_OK) return brc;
             uint32_t fflags = opts->step_flags;
             if (io->embd_in_va != 0ULL) fflags |= Q4_STEP_FLAG_HAS_EMBD_IN;
+            if (io->ple_emb_va != 0ULL) fflags |= Q4_STEP_FLAG_HAS_PLE_EMB;
             if ((opts->req_flags & Q4_MB_REQ_FLAG_RUN_LM_HEAD) ||
                 (io->entry_flags & Q4_MB_ENTRY_FLAG_EMIT_LOGITS) || io->logits_out_va != 0ULL) {
                 fflags |= Q4_STEP_FLAG_COMPUTE_LOGITS;
@@ -2195,9 +2227,14 @@ int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
                 s->preempted_at_layer = stbl[sid].preempted_at_layer;
                 s->pending_k_tokens   = stbl[sid].pending_k_tokens;
                 if (last_rc == Q4_AGENT_STATUS_PREEMPTED) {
+                    s->pending_extra_arg7 = opts->extra_arg7;
+                    s->pending_ple_emb_va = io->ple_emb_va;
                     s->state = Q4_HAGENT_PREEMPTED;
                     s->preempt_count++;
                     pool->total_preemptions++;
+                } else if (last_rc == Q4_OK) {
+                    s->pending_extra_arg7 = 0ULL;
+                    s->pending_ple_emb_va = 0ULL;
                 }
             }
             pthread_mutex_unlock(&pool->mu);
@@ -2237,8 +2274,9 @@ int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
     }
 
     int rc = any_resume
-           ? q4_dsp_agent_resume_layer(eng, 0u, &mreq, true, 0u, 0u, 0u, opts->step_flags,
-                                       0ULL, opts->hidden_out_va, 0ULL, out_cpl)
+           ? q4_dsp_agent_resume_layer_ex(eng, 0u, &mreq, true, 0u, 0u, 0u, opts->step_flags,
+                                          opts->extra_arg7, 0ULL,
+                                          0ULL, opts->hidden_out_va, 0ULL, out_cpl)
            : q4_dsp_agent_microbatch(eng, &mreq, opts->step_flags, opts->extra_arg7,
                                      opts->hidden_out_va, out_cpl);
 
@@ -2253,6 +2291,8 @@ int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
         s->pending_k_tokens   = stbl[sid].pending_k_tokens;
         s->last_active_ns     = q4_now_ns();
         if (rc == Q4_OK) {
+            s->pending_extra_arg7 = 0ULL;
+            s->pending_ple_emb_va = 0ULL;
             if (s->state == Q4_HAGENT_PREEMPTED) {
                 s->state = Q4_HAGENT_HOT;
                 s->resume_count++;
@@ -2260,6 +2300,8 @@ int q4_agent_pool_dispatch_microbatch(q4_agent_pool_t *pool,
             }
         } else if (rc == Q4_AGENT_STATUS_PREEMPTED &&
                    stbl[sid].state == Q4_AGENT_SLOT_PREEMPTED) {
+            s->pending_extra_arg7 = opts->extra_arg7;
+            s->pending_ple_emb_va = slot_io[sid].ple_emb_va;
             s->state = Q4_HAGENT_PREEMPTED;
             s->preempt_count++;
             pool->total_preemptions++;

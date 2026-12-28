@@ -36,6 +36,7 @@ extern "C" {
 /* Return codes for verify_trunk callback */
 #define Q4_WAVE_VERIFY_OK         0
 #define Q4_WAVE_VERIFY_COLD_MISS  1
+#define Q4_WAVE_VERIFY_PREEMPTED  2
 
 /* Output of DSpark + BigMoMo ragged K scheduler */
 typedef struct q4_wave_k_plan_s {
@@ -116,6 +117,15 @@ typedef struct q4_spec_wave_ops_s {
 
     /* Optional Hexagon pcycle counter (NULL -> hexagon_sim / HAP_perf / 0) */
     uint64_t (*read_pcycles)(void *user);
+
+    /* Optional local K cap (0 = none; avoids mutating Host-owned shm->dspark_cfg in place!) */
+    uint32_t max_verify_k_cap;
+
+    /* 1 iff verify_trunk requires strict PLE mailbox sync (drain prior ack & fail closed!) */
+    uint32_t require_ple_sync;
+
+    /* Optional output receiving the exact ple_mb.req_seq posted for the current verify step. */
+    uint32_t *out_ple_expected_seq;
 } q4_spec_wave_ops_t;
 
 /* =========================================================================

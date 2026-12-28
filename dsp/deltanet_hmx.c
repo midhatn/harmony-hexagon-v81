@@ -4913,7 +4913,11 @@ int q4_deltanet_hmx_pp_run(q4_engine_ctx_t *ctx, float *layer_s_f32,
     (void)q4_session_hmx_wait(ctx->sess);
 #endif
     q4_session_set_diag_stage(ctx->sess, 0u);
-    if (pj.hmx_err != Q4_OK) return pj.hmx_err;
+    {
+        const int berr = __atomic_load_n(&pj.bar.err_code, __ATOMIC_ACQUIRE);
+        if (pj.hmx_err != Q4_OK) return pj.hmx_err;
+        if (berr != Q4_OK) return berr;
+    }
 #ifdef __hexagon__
     ctx->gdn_s_l2_dirty |= gbit;
 #endif
@@ -5952,7 +5956,11 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
 #endif
     free(cw_alloc);
     if (prof) prof->gdn_rec_pcycles += q4_read_pcycles() - c0;
-    if (sj->pp.hmx_err != Q4_OK) return sj->pp.hmx_err;
+    {
+        const int berr = __atomic_load_n(&sj->pp.bar.err_code, __ATOMIC_ACQUIRE);
+        if (sj->pp.hmx_err != Q4_OK) return sj->pp.hmx_err;
+        if (berr != Q4_OK) return berr;
+    }
     if (ctx->state->gdn_state_dtype == 0u) {
         if (s_out_f16) {
             if (sj->pp.s_f16_overflow != 0u) {

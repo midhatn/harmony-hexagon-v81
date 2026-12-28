@@ -436,6 +436,9 @@ uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot) {
         }
         (void)qurt_mem_cache_clean((qurt_addr_t)(uintptr_t)desc_line, (qurt_size_t)64u,
                                    QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+        /* NG-QURT-DCINVA-FLUSH (BUGS_AND_SILICON_ERRATA.md §A15):
+         * QURT_MEM_CACHE_INVALIDATE runs dcinva(r2) and returns WITHOUT syncht. */
+        __asm__ volatile("syncht" ::: "memory");
         if ((*w1 & 0x80000000u) != 0u) {
             /* Target slot completed (order=1 guarantees data visible before done=1) */
             break;
@@ -475,9 +478,12 @@ uint32_t q4_dma_wait_all(q4_dma_ctx_t *d) {
 
 static inline void q4_dcache_op_aligned(const void *ptr, size_t bytes, qurt_mem_cache_op_t op) {
     if (!ptr || bytes == 0u) return;
-    /* Round out to full 64B L1D/L2 cachelines; qurt_mem_cache_clean executes syncht on v60+.
+    /* Round out to full 64B L1D/L2 cachelines.
      * Note (NG-ISA-10 / #71): FASTRPC_MAP_FD + HAP_mmap_get maps DMA-BUFs WB-cached in
-     * Hexagon's non-snooped L1D/L2 even when allocated RPCMEM_FLAG_UNCACHED on ARM64! */
+     * Hexagon's non-snooped L1D/L2 even when allocated RPCMEM_FLAG_UNCACHED on ARM64!
+     * Note (NG-QURT-DCINVA-FLUSH / BUGS_AND_SILICON_ERRATA.md §A15): libqurt.a
+     * QURT_MEM_CACHE_INVALIDATE executes dcinva(r2) and returns WITHOUT syncht, so
+     * emit an explicit syncht immediately afterward before any post-op load/store. */
     uintptr_t raw   = (uintptr_t)ptr;
     uintptr_t start = raw & ~(uintptr_t)63u;
     uintptr_t end_r = raw + bytes;
@@ -486,6 +492,7 @@ static inline void q4_dcache_op_aligned(const void *ptr, size_t bytes, qurt_mem_
     if (end <= start) end = start + 64u;
     (void)qurt_mem_cache_clean((qurt_addr_t)start, (qurt_size_t)(end - start),
                                op, QURT_MEM_DCACHE);
+    __asm__ volatile("syncht" ::: "memory");
 }
 
 void q4_dcache_invalidate(const void *ptr, size_t bytes) {

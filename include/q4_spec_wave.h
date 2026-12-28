@@ -76,7 +76,7 @@ Q4_WAVE_STATIC_ASSERT(sizeof(Q4_WAVE_ATOMIC_U32) == 4u,
 #endif
 
 #define Q4_SPEC_WAVE_MAGIC               0x57533451u /* "Q4SW" little-endian */
-#define Q4_SPEC_WAVE_ABI_VERSION         0x00010000u /* v1.0 */
+#define Q4_SPEC_WAVE_ABI_VERSION         0x00010001u /* v1.1 (split 128B Host/DSP ctrl cachelines) */
 #define Q4_SPEC_WAVE_CACHELINE           128u        /* 2x ARM64 line = 1x HVX vector */
 
 #define Q4_SPEC_WAVE_MAX_STEPS           8u          /* 1..8 consecutive steps per CDSP wave */
@@ -327,9 +327,10 @@ Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_ple_mailbox_t) == 256u,
                       "q4_wave_ple_mailbox_t must be exact 256 bytes");
 
 typedef struct q4_wave_ctrl_s {
-    Q4_WAVE_ALIGNAS(Q4_SPEC_WAVE_CACHELINE) Q4_WAVE_ATOMIC_U32 host_preempt;
-    Q4_WAVE_ATOMIC_U32 dsp_active_step;
-    Q4_WAVE_ATOMIC_U32 dsp_state;
+    /* Host-owned control cacheline (Host writes, DSP reads ONLY — NEVER dirtied by DSP!) */
+    Q4_WAVE_ALIGNAS(Q4_SPEC_WAVE_CACHELINE) Q4_WAVE_ATOMIC_U32 host_preempt; /* @0 */
+    uint32_t host_ctrl_rsv0;                       /* @4   Reserved (disjoint from DSP status) */
+    uint32_t host_ctrl_rsv1;                       /* @8   Reserved (disjoint from DSP status) */
     uint32_t magic;                                /* @12  Q4_SPEC_WAVE_MAGIC */
     uint32_t version;                              /* @16  Q4_SPEC_WAVE_ABI_VERSION */
     uint32_t opcode;                               /* @20  Q4_OP_AUTONOMOUS_SPEC_WAVE (34) */
@@ -343,10 +344,19 @@ typedef struct q4_wave_ctrl_s {
     uint32_t target_tap_layers[Q4_SPEC_WAVE_NUM_TAPS]; /* @52..71 {2, 11, 20, 29, 37} */
     uint32_t flags;                                /* @72  Reserved (0) */
     uint32_t pad[13];                              /* @76..127 */
+
+    /* DSP-owned status cacheline (DSP writes, Host reads — disjoint 128B line from host_preempt!) */
+    Q4_WAVE_ALIGNAS(Q4_SPEC_WAVE_CACHELINE) Q4_WAVE_ATOMIC_U32 dsp_active_step; /* @128 */
+    Q4_WAVE_ATOMIC_U32 dsp_state;                  /* @132 */
+    uint32_t dsp_pad[30];                          /* @136..255 */
 } q4_wave_ctrl_t;
 
-Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_ctrl_t) == 128u,
-                      "q4_wave_ctrl_t must be exact 128 bytes");
+Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_ctrl_t) == 256u,
+                      "q4_wave_ctrl_t must be exact 256 bytes (2 x 128B Host/DSP lines)");
+Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_ctrl_t, dsp_active_step) == 128u,
+                      "dsp_active_step must sit on a separate 128B DSP-owned cacheline");
+Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_ctrl_t, dsp_state) == 132u,
+                      "dsp_state must sit on the DSP-owned cacheline");
 
 typedef struct q4_wave_step_trace_s {
     uint32_t step_idx;           /* @0  */
@@ -400,20 +410,20 @@ Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_result_t) == 640u,
                       "q4_wave_result_t must be exact 640 bytes");
 
 typedef struct q4_wave_shm_s {
-    q4_wave_ctrl_t        ctrl;        /* @0     128 B */
-    q4_wave_sample_cfg_t  sample_cfg;  /* @128   128 B */
-    q4_wave_dspark_cfg_t  dspark_cfg;  /* @256   64 B  */
-    uint8_t               pad_cfg[64]; /* @320   64 B -> 128 B boundary */
-    q4_wave_ple_mailbox_t ple_mb;      /* @384   256 B */
-    q4_wave_spsc_ring_t   spsc;        /* @640   4352 B */
-    q4_wave_result_t      result;      /* @4992  640 B */
+    q4_wave_ctrl_t        ctrl;        /* @0     256 B (Host @0 + DSP @128) */
+    q4_wave_sample_cfg_t  sample_cfg;  /* @256   128 B */
+    q4_wave_dspark_cfg_t  dspark_cfg;  /* @384   64 B  */
+    uint8_t               pad_cfg[64]; /* @448   64 B -> 128 B boundary */
+    q4_wave_ple_mailbox_t ple_mb;      /* @512   256 B */
+    q4_wave_spsc_ring_t   spsc;        /* @768   4352 B */
+    q4_wave_result_t      result;      /* @5120  640 B */
 } q4_wave_shm_t;
 
-Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_shm_t) == 5632u,
-                      "q4_wave_shm_t must be exact 5632 bytes (44 x 128B cachelines)");
-Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, ple_mb) == 384u, "ple_mb 128B-aligned");
-Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, spsc) == 640u, "spsc 128B-aligned");
-Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, result) == 4992u, "result 128B-aligned");
+Q4_WAVE_STATIC_ASSERT(sizeof(q4_wave_shm_t) == 5760u,
+                      "q4_wave_shm_t must be exact 5760 bytes (45 x 128B cachelines)");
+Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, ple_mb) == 512u, "ple_mb 128B-aligned");
+Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, spsc) == 768u, "spsc 128B-aligned");
+Q4_WAVE_STATIC_ASSERT(offsetof(q4_wave_shm_t, result) == 5120u, "result 128B-aligned");
 
 /* =========================================================================
  * 4. Shared Lock-Free SPSC Helpers & Config Initializers

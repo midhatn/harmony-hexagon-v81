@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "q4_dsp_internal.h"
+#include "q4_vtcm_layout.h"
 #include "q4_vision.h"
 
 #include <stdlib.h>
@@ -3220,6 +3221,10 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
         return 1;
     }
     if (!vtcm || !vtcm->vis.ready || !q4_session_hmx_available(sess)) return 1;
+    if (!q4_vtcm_hmx_range_safe(vtcm->vis.wgt_crot[0], vtcm->vis.wgt_crot_bytes) ||
+        !q4_vtcm_hmx_range_safe(vtcm->vis.wgt_crot[1], vtcm->vis.wgt_crot_bytes)) {
+        return 1;
+    }
     if (M_rows < 16u || N_out == 0u) return 1;
     if (tw->dtype != Q4_VDT_Q8_0 && tw->dtype != Q4_VDT_Q8_ROW) return 1;
 
@@ -3237,15 +3242,27 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
     }
     if (max_kc == 0u) return 1;
 
-    /* Dynamic contiguous post-wgt_crot VTCM region (4,000 KiB on 8 MiB v81, 5,824 KiB on 12 MiB v85!) */
+    /* Dynamic contiguous post-wgt_crot VTCM region (4,000 KiB on 8 MiB v81, 5,824 KiB on 12 MiB v85!).
+     * Accepts both 8 MiB order (act_crot -> out_f32 -> attn_tile -> misc) and 12 MiB 4 MiB-TLB-safe
+     * order (act_crot -> attn_tile -> out_f32 -> misc). */
     uint8_t *dyn_base  = vtcm->vis.act_crot;
     size_t   dyn_bytes = vtcm->vis.act_crot_bytes;
     int      dyn_contig = 0;
-    if (vtcm->vis.out_f32   == vtcm->vis.act_crot  + vtcm->vis.act_crot_bytes &&
-        vtcm->vis.attn_tile == vtcm->vis.out_f32   + vtcm->vis.out_f32_bytes  &&
-        vtcm->vis.misc      == vtcm->vis.attn_tile + vtcm->vis.attn_tile_bytes) {
+    if ((vtcm->vis.out_f32   == vtcm->vis.act_crot  + vtcm->vis.act_crot_bytes &&
+         vtcm->vis.attn_tile == vtcm->vis.out_f32   + vtcm->vis.out_f32_bytes  &&
+         vtcm->vis.misc      == vtcm->vis.attn_tile + vtcm->vis.attn_tile_bytes) ||
+        (vtcm->vis.attn_tile == vtcm->vis.act_crot  + vtcm->vis.act_crot_bytes &&
+         vtcm->vis.out_f32   == vtcm->vis.attn_tile + vtcm->vis.attn_tile_bytes &&
+         vtcm->vis.misc      == vtcm->vis.out_f32   + vtcm->vis.out_f32_bytes)) {
         dyn_bytes  = (size_t)vtcm->vis.act_crot_bytes + vtcm->vis.out_f32_bytes +
                      vtcm->vis.attn_tile_bytes + vtcm->vis.misc_bytes;
+        dyn_contig = 1;
+    } else if (vtcm->vis.misc     == vtcm->vis.attn_tile + vtcm->vis.attn_tile_bytes &&
+               vtcm->vis.act_crot == vtcm->vis.misc      + vtcm->vis.misc_bytes &&
+               vtcm->vis.out_f32  == vtcm->vis.act_crot  + vtcm->vis.act_crot_bytes) {
+        dyn_base   = vtcm->vis.attn_tile;
+        dyn_bytes  = (size_t)vtcm->vis.attn_tile_bytes + vtcm->vis.misc_bytes +
+                     vtcm->vis.act_crot_bytes + vtcm->vis.out_f32_bytes;
         dyn_contig = 1;
     }
     uint8_t *dyn_end = dyn_base + dyn_bytes;
@@ -3358,9 +3375,13 @@ static int vis_linear_try_hmx_v81(q4_dsp_session_t *sess, q4_vtcm_arena_t *vtcm,
             vis_plan_hmx_dyn_vtcm(dyn_base, dyn_end, n_m, tot_act_bytes,
                                   max_chunk_act_bytes, rm_total, &lay);
         if (!dyn_ok) {
-            /* Legacy Map 5.2B static layout strictly requires n_m <= 18 and single-chunk fit! */
+            /* Legacy Map 5.2B static layout strictly requires n_m <= 18, single-chunk fit,
+             * and 4 MiB VTCM TLB page safety on every HMX operand! */
             if (n_m > 18u || max_chunk_act_bytes > (size_t)vtcm->vis.act_crot_bytes ||
-                vtcm->vis.out_f32_bytes < 712u * 1024u) {
+                vtcm->vis.out_f32_bytes < 712u * 1024u ||
+                !q4_vtcm_hmx_range_safe(vtcm->vis.act_crot, max_chunk_act_bytes) ||
+                !q4_vtcm_hmx_range_safe(vtcm->vis.out_f32 + 128u * 1024u, 288u * 1024u) ||
+                !q4_vtcm_hmx_range_safe(vtcm->vis.out_f32 + 416u * 1024u, 288u * 1024u)) {
                 return (m_base == 0u) ? 1 : Q4_ERR_INTERNAL;
             }
             memset(&lay, 0, sizeof(lay));
