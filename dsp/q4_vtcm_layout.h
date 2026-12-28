@@ -184,7 +184,7 @@ static inline void q4_vtcm_layout_overlays_impl(q4_vtcm_arena_t *a) {
         uint32_t act_sz = (rem / 4u) & ~(Q4_HMX_CROUTON_BYTES - 1u);
         a->moe.x_moe             = p; p += act_sz; a->moe.x_moe_bytes = act_sz;
         a->moe.y_moe             = p; p += act_sz; a->moe.y_moe_bytes = act_sz;
-        a->moe.inter             = p; p += act_sz / 2u; a->moe.inter_bytes = act_sz / 2u;
+        a->moe.inter             = p; a->moe.inter_bytes = act_sz / 2u;
         a->moe.worker_scratch    = a->pinned_scratch;
         a->moe.worker_stride     = a->pinned_stride;
     }
