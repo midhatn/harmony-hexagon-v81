@@ -27,14 +27,29 @@ static void vasd_set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0u) snprintf(buf, cap, "%s", msg ? msg : "visual_asd error");
 }
 
-#define AV_MAX_FRAME_DIM    8192u
-#define AV_MAX_BURST_FRAMES 60000u
-#define YUNET_MAX_CH        64u
-#define LRASD_MAX_CH        512u
-#define LRASD_MAX_GRU_HID   1024u
+#define AV_MAX_FRAME_DIM       8192u
+#define AV_MAX_BURST_FRAMES    60000u
+#define LRASD_MAX_TRACK_FRAMES 2048u
+#define LRASD_MAX_MFCC_FRAMES  262144u
+#define YUNET_MAX_CH           64u
+#define LRASD_MAX_CH           512u
+#define LRASD_MAX_GRU_HID      1024u
 
 static bool av_mul_size_ok(size_t a, size_t b, size_t *out) {
     if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool av_mul_size4_ok(size_t a, size_t b, size_t c, size_t d, size_t *out) {
+    size_t t0 = 0u, t1 = 0u;
+    return av_mul_size_ok(a, b, &t0) &&
+           av_mul_size_ok(t0, c, &t1) &&
+           av_mul_size_ok(t1, d, out);
+}
+
+static bool av_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+    if (a != 0u && b > UINT32_MAX / a) return false;
     *out = a * b;
     return true;
 }
@@ -70,7 +85,8 @@ static bool av_load_conv(const q4_audio_file_t *f, const char *prefix, av_conv_w
     char nm[64];
     snprintf(nm, sizeof(nm), "%s.w", prefix);
     const q4_audio_tensor_entry_t *wte = q4_aud_find_tensor(f, nm);
-    if (!wte || wte->n_dims != 2u || wte->dims[0] == 0u || wte->dims[1] == 0u) return false;
+    if (!wte || wte->n_dims != 2u || wte->dims[0] == 0u || wte->dims[1] == 0u ||
+        !q4_aud_tensor_data(f, wte)) return false;
     out_c->w    = wte;
     out_c->co   = wte->dims[0];
     out_c->k_in = wte->dims[1];
@@ -226,7 +242,8 @@ int q4_av_yunet_open(const char *q4aud_path,
     if (ctx->pad_mult < 32u || ctx->pad_mult > 256u || (ctx->pad_mult % 32u) != 0u ||
         ctx->default_w == 0u || ctx->default_w > 4096u ||
         ctx->default_h == 0u || ctx->default_h > 4096u ||
-        ctx->strides[0] == 0u || ctx->strides[1] == 0u || ctx->strides[2] == 0u) {
+        ctx->strides[0] == 0u || ctx->strides[1] == 0u || ctx->strides[2] == 0u ||
+        !isfinite(ctx->score_thr) || !isfinite(ctx->nms_thr)) {
         vasd_set_err(err_buf, err_cap, "q4_av_yunet_open: invalid metadata dimensions");
         q4_av_yunet_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -315,13 +332,21 @@ static int yn_run_sep(const q4_av_yunet_ctx_t *ctx,
                       bool do_relu,
                       float *out_hwc) {
     if (sep->pw.k_in != Ci) return Q4_AUD_ERR_FORMAT;
-    const uint32_t M  = H * W;
+    uint32_t M = 0u;
     const uint32_t Co = sep->c;
+    size_t pw_elems = 0u, pw_bytes = 0u;
+    const uint8_t *w_ptr = q4_aud_tensor_data(ctx->file, sep->pw.w);
+    if (!w_ptr ||
+        !av_mul_u32_ok(H, W, &M) ||
+        !av_mul_size_ok((size_t)M, (size_t)Co, &pw_elems) ||
+        !av_mul_size_ok(pw_elems, sizeof(float), &pw_bytes)) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
-    float *pw_out = (float *)malloc((size_t)M * (size_t)Co * sizeof(float));
+    float *pw_out = (float *)malloc(pw_bytes);
     if (!pw_out) return Q4_AUD_ERR_OOM;
 
-    q4_aud_gemm(q4_aud_tensor_data(ctx->file, sep->pw.w), sep->pw.w->qtype,
+    q4_aud_gemm(w_ptr, sep->pw.w->qtype,
                 M, Co, Ci, sep->pw.b, in_hwc, pw_out, ctx->n_threads);
 
     /* 3x3 depthwise conv (pad=1, stride=1) on [H, W, Co] */
@@ -392,6 +417,11 @@ static void yn_upsample2x_add(const float *lo_hwc, uint32_t Hlo, uint32_t Wlo,
 static int cmp_det_desc(const void *a, const void *b) {
     const q4_av_face_det_t *da = (const q4_av_face_det_t *)a;
     const q4_av_face_det_t *db = (const q4_av_face_det_t *)b;
+    const bool na = isnan(da->score);
+    const bool nb = isnan(db->score);
+    if (na && nb) return 0;
+    if (na) return 1;
+    if (nb) return -1;
     return (da->score > db->score) ? -1 : ((da->score < db->score) ? 1 : 0);
 }
 
@@ -615,18 +645,39 @@ int q4_av_yunet_detect(const q4_av_yunet_ctx_t *ctx,
                 const float cs = av_sigmoidf(o_cls[idx]);
                 const float os = av_sigmoidf(o_obj[idx]);
                 const float sc = sqrtf(cs * os);
-                if (sc < score_thr) continue;
+                if (!isfinite(sc) || sc < score_thr) continue;
 
                 const float *bb = o_bbox + (size_t)idx * 4u;
                 const float *kp = o_kps + (size_t)idx * 10u;
+                if (!isfinite(bb[0]) || !isfinite(bb[1]) || !isfinite(bb[2]) || !isfinite(bb[3])) continue;
+                float bw_log = bb[2];
+                float bh_log = bb[3];
+                if (bw_log < -20.0f) bw_log = -20.0f;
+                if (bw_log >  20.0f) bw_log =  20.0f;
+                if (bh_log < -20.0f) bh_log = -20.0f;
+                if (bh_log >  20.0f) bh_log =  20.0f;
                 const float cx  = ((float)c + bb[0]) * (float)stride;
                 const float cy  = ((float)r + bb[1]) * (float)stride;
-                const float bw  = expf(bb[2]) * (float)stride;
-                const float bh  = expf(bb[3]) * (float)stride;
+                const float bw  = expf(bw_log) * (float)stride;
+                const float bh  = expf(bh_log) * (float)stride;
+                if (!isfinite(cx) || !isfinite(cy) || !isfinite(bw) || !isfinite(bh)) continue;
 
                 if (n_cands == cap_cands) {
-                    const uint32_t nc = (cap_cands == 0u) ? 32u : (cap_cands * 2u);
-                    q4_av_face_det_t *tmp = (q4_av_face_det_t *)realloc(cands, (size_t)nc * sizeof(*tmp));
+                    uint32_t nc = 0u;
+                    size_t cand_bytes = 0u;
+                    if (cap_cands == 0u) {
+                        nc = 32u;
+                    } else if (!av_mul_u32_ok(cap_cands, 2u, &nc)) {
+                        free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
+                        free(p5); free(p4); free(p3); free(cands);
+                        return Q4_AUD_ERR_OOM;
+                    }
+                    if (!av_mul_size_ok((size_t)nc, sizeof(*cands), &cand_bytes)) {
+                        free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
+                        free(p5); free(p4); free(p3); free(cands);
+                        return Q4_AUD_ERR_OOM;
+                    }
+                    q4_av_face_det_t *tmp = (q4_av_face_det_t *)realloc(cands, cand_bytes);
                     if (!tmp) {
                         free(o_cls); free(o_obj); free(o_bbox); free(o_kps);
                         free(p5); free(p4); free(p3); free(cands);
@@ -735,7 +786,10 @@ static bool lrasd_load_gru(const q4_audio_file_t *f, const char *prefix, lrasd_g
     g->wih = q4_aud_find_tensor(f, nm);
     snprintf(nm, sizeof(nm), "%s.whh", prefix);
     g->whh = q4_aud_find_tensor(f, nm);
-    if (!g->wih || !g->whh || g->wih->n_dims != 2u || g->whh->n_dims != 2u ||
+    if (!g->wih || !g->whh || !q4_aud_tensor_data(f, g->wih) || !q4_aud_tensor_data(f, g->whh) ||
+        g->wih->n_dims != 2u || g->whh->n_dims != 2u ||
+        g->wih->dims[0] == 0u || g->wih->dims[1] == 0u || g->whh->dims[1] == 0u ||
+        g->whh->dims[1] > LRASD_MAX_GRU_HID ||
         g->wih->dims[0] != g->whh->dims[0] || (g->whh->dims[0] % 3u) != 0u ||
         g->whh->dims[0] != g->whh->dims[1] * 3u) {
         return false;
@@ -833,12 +887,15 @@ int q4_av_lrasd_open(const char *q4aud_path,
 
     if (ctx->sample_rate == 0u || ctx->sample_rate > 48000u ||
         ctx->fps == 0u || ctx->fps > 120u ||
-        ctx->mfcc_nfft < 16u || ctx->mfcc_nfft > 4096u ||
+        ctx->mfcc_nfft < 16u || ctx->mfcc_nfft > 4096u || (ctx->mfcc_nfft & (ctx->mfcc_nfft - 1u)) != 0u ||
         ctx->mfcc_winlen == 0u || ctx->mfcc_winlen > ctx->mfcc_nfft ||
         ctx->mfcc_hop == 0u || ctx->mfcc_nfilt == 0u || ctx->mfcc_nfilt > 128u ||
         ctx->mfcc_numcep == 0u || ctx->mfcc_numcep > 64u ||
+        !isfinite(ctx->mfcc_preemph) ||
         ctx->visual_size != 112u || !isfinite(ctx->visual_mean) ||
-        !isfinite(ctx->visual_std) || ctx->visual_std <= 0.0f) {
+        !isfinite(ctx->visual_std) || ctx->visual_std <= 0.0f ||
+        !isfinite(ctx->crop_scale) || ctx->crop_scale < 0.0f || ctx->crop_scale > 4.0f ||
+        !isfinite(ctx->margin_thr) || !isfinite(ctx->active_thr)) {
         vasd_set_err(err_buf, err_cap, "q4_av_lrasd_open: invalid metadata");
         q4_av_lrasd_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -934,17 +991,32 @@ int q4_av_lrasd_extract_mfcc(const q4_av_lrasd_ctx_t *ctx,
     const uint32_t ncep  = ctx->mfcc_numcep;
     const double   pe_c  = (double)ctx->mfcc_preemph;
 
-    const uint32_t nframes = (n_samples <= (size_t)flen)
-                                 ? 1u
-                                 : (1u + (uint32_t)((n_samples - (size_t)flen + (size_t)fstep - 1u) / (size_t)fstep));
-    const size_t padlen = (size_t)(nframes - 1u) * (size_t)fstep + (size_t)flen;
+    uint64_t nframes64 = 1ULL;
+    if (n_samples > (size_t)flen) {
+        const uint64_t rem = (uint64_t)(n_samples - (size_t)flen);
+        nframes64 = ((rem - 1ULL) / (uint64_t)fstep) + 2ULL;
+    }
+    if (nframes64 == 0ULL || nframes64 > (uint64_t)LRASD_MAX_MFCC_FRAMES) return Q4_AUD_ERR_ARG;
+    const uint32_t nframes = (uint32_t)nframes64;
+    size_t step_span = 0u, padlen = 0u, pe_bytes = 0u, out_elems = 0u, out_bytes = 0u;
+    if (!av_mul_size_ok((size_t)(nframes - 1u), (size_t)fstep, &step_span) ||
+        step_span > SIZE_MAX - (size_t)flen) {
+        return Q4_AUD_ERR_OOM;
+    }
+    padlen = step_span + (size_t)flen;
+    if (padlen < n_samples ||
+        !av_mul_size_ok(padlen, sizeof(float), &pe_bytes) ||
+        !av_mul_size_ok((size_t)nframes, (size_t)ncep, &out_elems) ||
+        !av_mul_size_ok(out_elems, sizeof(float), &out_bytes)) {
+        return Q4_AUD_ERR_OOM;
+    }
 
     float *pe    = (float *)calloc(padlen, sizeof(float));
     float *re    = (float *)malloc((size_t)nfft * sizeof(float));
     float *im    = (float *)malloc((size_t)nfft * sizeof(float));
     float *pspec = (float *)malloc((size_t)nfreq * sizeof(float));
     float *lfe   = (float *)malloc((size_t)nfilt * sizeof(float));
-    float *out   = (float *)malloc((size_t)nframes * (size_t)ncep * sizeof(float));
+    float *out   = (float *)malloc(out_bytes);
     if (!pe || !re || !im || !pspec || !lfe || !out) {
         free(pe); free(re); free(im); free(pspec); free(lfe); free(out);
         return Q4_AUD_ERR_OOM;
@@ -1006,14 +1078,35 @@ static int lrasd_conv2d_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
                              const float *in_chw, uint32_t ci, uint32_t H, uint32_t W,
                              uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                              uint32_t ph, uint32_t pw, int n_threads, float *out_chw) {
-    const uint32_t Ho = (H + 2u * ph - kh) / sh + 1u;
-    const uint32_t Wo = (W + 2u * pw - kw) / sw + 1u;
-    const uint32_t M  = Ho * Wo;
-    const uint32_t K  = ci * kh * kw;
-    if (cv->k_in != K) return Q4_AUD_ERR_FORMAT;
+    if (sh == 0u || sw == 0u || kh == 0u || kw == 0u ||
+        (uint64_t)H + 2ULL * (uint64_t)ph < (uint64_t)kh ||
+        (uint64_t)W + 2ULL * (uint64_t)pw < (uint64_t)kw) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint64_t Ho64 = ((uint64_t)H + 2ULL * (uint64_t)ph - (uint64_t)kh) / (uint64_t)sh + 1ULL;
+    const uint64_t Wo64 = ((uint64_t)W + 2ULL * (uint64_t)pw - (uint64_t)kw) / (uint64_t)sw + 1ULL;
+    if (Ho64 == 0ULL || Ho64 > UINT32_MAX || Wo64 == 0ULL || Wo64 > UINT32_MAX) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    const uint32_t Ho = (uint32_t)Ho64;
+    const uint32_t Wo = (uint32_t)Wo64;
+    uint32_t M = 0u, khw = 0u, K = 0u;
+    size_t col_e = 0u, col_b = 0u, y_e = 0u, y_b = 0u;
+    const uint8_t *w_ptr = q4_aud_tensor_data(f, cv->w);
+    if (!w_ptr ||
+        !av_mul_u32_ok(Ho, Wo, &M) ||
+        !av_mul_u32_ok(kh, kw, &khw) ||
+        !av_mul_u32_ok(ci, khw, &K) ||
+        cv->k_in != K ||
+        !av_mul_size_ok((size_t)M, (size_t)K, &col_e) ||
+        !av_mul_size_ok(col_e, sizeof(float), &col_b) ||
+        !av_mul_size_ok((size_t)M, (size_t)cv->co, &y_e) ||
+        !av_mul_size_ok(y_e, sizeof(float), &y_b)) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
-    float *col = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
-    float *ymc = (float *)malloc((size_t)M * (size_t)cv->co * sizeof(float));
+    float *col = (float *)malloc(col_b);
+    float *ymc = (float *)malloc(y_b);
     if (!col || !ymc) { free(col); free(ymc); return Q4_AUD_ERR_OOM; }
 
     for (uint32_t oh = 0u; oh < Ho; oh++) {
@@ -1053,12 +1146,22 @@ static int lrasd_conv_temp_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
                                 const float *in_tchw, uint32_t T, uint32_t C, uint32_t H, uint32_t W,
                                 uint32_t kt, int n_threads, float *out_tchw) {
     const uint32_t pad = kt / 2u;
-    const uint32_t HW  = H * W;
-    const uint32_t K   = C * kt;
-    if (cv->k_in != K) return Q4_AUD_ERR_FORMAT;
+    uint32_t HW = 0u, K = 0u;
+    size_t col_e = 0u, col_b = 0u, y_e = 0u, y_b = 0u;
+    const uint8_t *w_ptr = q4_aud_tensor_data(f, cv->w);
+    if (!w_ptr ||
+        !av_mul_u32_ok(H, W, &HW) ||
+        !av_mul_u32_ok(C, kt, &K) ||
+        cv->k_in != K ||
+        !av_mul_size_ok((size_t)HW, (size_t)K, &col_e) ||
+        !av_mul_size_ok(col_e, sizeof(float), &col_b) ||
+        !av_mul_size_ok((size_t)HW, (size_t)cv->co, &y_e) ||
+        !av_mul_size_ok(y_e, sizeof(float), &y_b)) {
+        return Q4_AUD_ERR_FORMAT;
+    }
 
-    float *col = (float *)malloc((size_t)HW * (size_t)K * sizeof(float));
-    float *ymc = (float *)malloc((size_t)HW * (size_t)cv->co * sizeof(float));
+    float *col = (float *)malloc(col_b);
+    float *ymc = (float *)malloc(y_b);
     if (!col || !ymc) { free(col); free(ymc); return Q4_AUD_ERR_OOM; }
 
     for (uint32_t t = 0u; t < T; t++) {
@@ -1093,10 +1196,15 @@ static int lrasd_conv_temp_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
 static int lrasd_run_fusion(const q4_audio_file_t *f, const av_conv_w_t *cv,
                             const float *x1, const float *x2, uint32_t T, uint32_t c_half,
                             int n_threads, float *out_tc) {
-    const uint32_t C = c_half * 2u;
-    if (cv->co != C || cv->k_in != C) return Q4_AUD_ERR_FORMAT;
-    float *cat = (float *)malloc((size_t)T * (size_t)C * sizeof(float));
-    float *att = (float *)malloc((size_t)T * (size_t)C * sizeof(float));
+    uint32_t C = 0u;
+    size_t tc_e = 0u, tc_b = 0u;
+    if (!av_mul_u32_ok(c_half, 2u, &C) || cv->co != C || cv->k_in != C ||
+        !av_mul_size_ok((size_t)T, (size_t)C, &tc_e) ||
+        !av_mul_size_ok(tc_e, sizeof(float), &tc_b)) {
+        return Q4_AUD_ERR_FORMAT;
+    }
+    float *cat = (float *)malloc(tc_b);
+    float *att = (float *)malloc(tc_b);
     if (!cat || !att) { free(cat); free(att); return Q4_AUD_ERR_OOM; }
 
     for (uint32_t t = 0u; t < T; t++) {
@@ -1116,8 +1224,16 @@ static int lrasd_run_gru(const q4_audio_file_t *f, const lrasd_gru_t *g,
                          const float *in_tc, uint32_t T, bool reverse,
                          int n_threads, float *out_th) {
     const uint32_t H = g->hid;
-    float *ih_all = (float *)malloc((size_t)T * (size_t)(3u * H) * sizeof(float));
-    float *hh_cur = (float *)malloc((size_t)(3u * H) * sizeof(float));
+    uint32_t h3 = 0u;
+    size_t ih_e = 0u, ih_b = 0u, hh_b = 0u;
+    if (!av_mul_u32_ok(H, 3u, &h3) ||
+        !av_mul_size_ok((size_t)T, (size_t)h3, &ih_e) ||
+        !av_mul_size_ok(ih_e, sizeof(float), &ih_b) ||
+        !av_mul_size_ok((size_t)h3, sizeof(float), &hh_b)) {
+        return Q4_AUD_ERR_OOM;
+    }
+    float *ih_all = (float *)malloc(ih_b);
+    float *hh_cur = (float *)malloc(hh_b);
     float *h_prev = (float *)calloc((size_t)H, sizeof(float));
     if (!ih_all || !hh_cur || !h_prev) {
         free(ih_all); free(hh_cur); free(h_prev);
@@ -1153,7 +1269,7 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
                             size_t n_samples,
                             float *out_frame_scores_opt,
                             float *out_mean_score) {
-    if (!ctx || !luma_112x112_seq || n_frames == 0u || n_frames > AV_MAX_BURST_FRAMES ||
+    if (!ctx || !luma_112x112_seq || n_frames == 0u || n_frames > LRASD_MAX_TRACK_FRAMES ||
         !pcm_16k || n_samples == 0u || !out_mean_score) {
         return Q4_AUD_ERR_ARG;
     }
@@ -1260,9 +1376,17 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
         const uint32_t st = (blk == 0) ? 2u : 1u;
         const uint32_t h1 = (hv + 4u - 5u) / st + 1u;
         const uint32_t w1 = (wv + 4u - 5u) / st + 1u;
+        size_t b1_e = 0u, b1_b = 0u, b2_e = 0u, b2_b = 0u;
+        if (!av_mul_size4_ok((size_t)n_frames, (size_t)vb->c1.co, (size_t)h1, (size_t)w1, &b1_e) ||
+            !av_mul_size_ok(b1_e, sizeof(float), &b1_b) ||
+            !av_mul_size4_ok((size_t)n_frames, (size_t)vb->c2.co, (size_t)h1, (size_t)w1, &b2_e) ||
+            !av_mul_size_ok(b2_e, sizeof(float), &b2_b)) {
+            free(emb_a); free(xv);
+            return Q4_AUD_ERR_OOM;
+        }
 
-        float *b1 = (float *)malloc((size_t)n_frames * (size_t)vb->c1.co * (size_t)h1 * (size_t)w1 * sizeof(float));
-        float *b2 = (float *)malloc((size_t)n_frames * (size_t)vb->c2.co * (size_t)h1 * (size_t)w1 * sizeof(float));
+        float *b1 = (float *)malloc(b1_b);
+        float *b2 = (float *)malloc(b2_b);
         if (!b1 || !b2) { free(emb_a); free(xv); free(b1); free(b2); return Q4_AUD_ERR_OOM; }
 
         for (uint32_t t = 0u; t < n_frames; t++) {
@@ -1282,13 +1406,21 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
         if (rc != Q4_AUD_OK) { free(emb_a); free(b2); return rc; }
 
         /* Temporal 5x1x1 and 3x1x1 */
-        b1 = (float *)malloc((size_t)n_frames * (size_t)vb->t1.co * (size_t)h1 * (size_t)w1 * sizeof(float));
+        size_t t1_e = 0u, t1_b = 0u, t2_e = 0u, t2_b = 0u;
+        if (!av_mul_size4_ok((size_t)n_frames, (size_t)vb->t1.co, (size_t)h1, (size_t)w1, &t1_e) ||
+            !av_mul_size_ok(t1_e, sizeof(float), &t1_b) ||
+            !av_mul_size4_ok((size_t)n_frames, (size_t)vb->t2.co, (size_t)h1, (size_t)w1, &t2_e) ||
+            !av_mul_size_ok(t2_e, sizeof(float), &t2_b)) {
+            free(emb_a); free(b2);
+            return Q4_AUD_ERR_OOM;
+        }
+        b1 = (float *)malloc(t1_b);
         if (!b1) { free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
         rc = lrasd_conv_temp_relu(ctx->file, &vb->t1, b2, n_frames, vb->c2.co, h1, w1, 5u, ctx->n_threads, b1);
         free(b2);
         if (rc != Q4_AUD_OK) { free(emb_a); free(b1); return rc; }
 
-        b2 = (float *)malloc((size_t)n_frames * (size_t)vb->t2.co * (size_t)h1 * (size_t)w1 * sizeof(float));
+        b2 = (float *)malloc(t2_b);
         if (!b2) { free(emb_a); free(b1); return Q4_AUD_ERR_OOM; }
         rc = lrasd_conv_temp_relu(ctx->file, &vb->t2, b1, n_frames, vb->t1.co, h1, w1, 3u, ctx->n_threads, b2);
         free(b1);
@@ -1300,7 +1432,13 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
         if (blk < 2) {
             const uint32_t hn = (hv + 2u - 3u) / 2u + 1u;
             const uint32_t wn = (wv + 2u - 3u) / 2u + 1u;
-            xv = (float *)malloc((size_t)n_frames * (size_t)cv * (size_t)hn * (size_t)wn * sizeof(float));
+            size_t xv_e = 0u, xv_b = 0u;
+            if (!av_mul_size4_ok((size_t)n_frames, (size_t)cv, (size_t)hn, (size_t)wn, &xv_e) ||
+                !av_mul_size_ok(xv_e, sizeof(float), &xv_b)) {
+                free(emb_a); free(b2);
+                return Q4_AUD_ERR_OOM;
+            }
+            xv = (float *)malloc(xv_b);
             if (!xv) { free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
             for (uint32_t t = 0u; t < n_frames; t++) {
                 for (uint32_t c = 0u; c < cv; c++) {
@@ -1333,9 +1471,10 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
     }
 
     /* Spatial AdaptiveMaxPool2d((1,1)) -> emb_v [n_frames, cv] */
+    const size_t hw = (size_t)hv * (size_t)wv;
+    if (hw == 0u) { free(emb_a); free(xv); return Q4_AUD_ERR_FORMAT; }
     float *emb_v = (float *)malloc((size_t)n_frames * (size_t)cv * sizeof(float));
     if (!emb_v) { free(emb_a); free(xv); return Q4_AUD_ERR_OOM; }
-    const size_t hw = (size_t)hv * (size_t)wv;
     for (uint32_t t = 0u; t < n_frames; t++) {
         for (uint32_t c = 0u; c < cv; c++) {
             const float *sp = xv + ((size_t)t * (size_t)cv + (size_t)c) * hw;
@@ -1550,6 +1689,11 @@ static int cmp_burst_face_x_asc(const void *a, const void *b) {
     const q4_av_burst_face_t *fb = (const q4_av_burst_face_t *)b;
     const float xa = fa->det.x + fa->det.w * 0.5f;
     const float xb = fb->det.x + fb->det.w * 0.5f;
+    const bool na = isnan(xa);
+    const bool nb = isnan(xb);
+    if (na && nb) return 0;
+    if (na) return 1;
+    if (nb) return -1;
     return (xa < xb) ? -1 : ((xa > xb) ? 1 : 0);
 }
 
@@ -1620,9 +1764,13 @@ int q4_av_attribute_burst(const q4_av_yunet_ctx_t *yunet,
     out_res->n_faces = n_dets;
     for (uint32_t i = 0u; i < n_dets; i++) {
         out_res->faces[i].det = dets[i];
-        int32_t xp = (int32_t)lrintf(((dets[i].x + dets[i].w * 0.5f) / (float)width) * 100.0f);
-        if (xp < 0) xp = 0;
-        if (xp > 100) xp = 100;
+        const float pct_f = ((dets[i].x + dets[i].w * 0.5f) / (float)width) * 100.0f;
+        int32_t xp = 50;
+        if (isfinite(pct_f)) {
+            if (pct_f <= 0.0f) xp = 0;
+            else if (pct_f >= 100.0f) xp = 100;
+            else xp = (int32_t)lrintf(pct_f);
+        }
         out_res->faces[i].x_pct = xp;
     }
     qsort(out_res->faces, (size_t)n_dets, sizeof(out_res->faces[0]), cmp_burst_face_x_asc);
@@ -1632,13 +1780,18 @@ int q4_av_attribute_burst(const q4_av_yunet_ctx_t *yunet,
 
     /* Slice audio aligned to [sh_s, sh_e) @ fps */
     const uint32_t spf = (lrasd->fps > 0u) ? (lrasd->sample_rate / lrasd->fps) : 640u;
-    size_t a0 = (size_t)sh_s * (size_t)spf;
-    size_t a1 = (size_t)sh_e * (size_t)spf;
-    if (a0 >= n_samples) a0 = 0u;
-    if (a1 > n_samples)  a1 = n_samples;
-    if (a1 <= a0)        a1 = n_samples;
+    const uint64_t a0_64 = (uint64_t)sh_s * (uint64_t)spf;
+    const uint64_t a1_64 = (uint64_t)sh_e * (uint64_t)spf;
+    size_t a0 = (a0_64 < (uint64_t)n_samples) ? (size_t)a0_64 : 0u;
+    size_t a1 = (a1_64 < (uint64_t)n_samples) ? (size_t)a1_64 : n_samples;
+    if (a1 <= a0) a1 = n_samples;
 
-    uint8_t *crop_seq = (uint8_t *)malloc((size_t)sh_len * 112u * 112u);
+    size_t crop_bytes = 0u;
+    if (sh_len > LRASD_MAX_TRACK_FRAMES ||
+        !av_mul_size_ok((size_t)sh_len, 112u * 112u, &crop_bytes)) {
+        return Q4_AUD_ERR_ARG;
+    }
+    uint8_t *crop_seq = (uint8_t *)malloc(crop_bytes);
     if (!crop_seq) return Q4_AUD_ERR_OOM;
 
     int32_t best_i = -1;

@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
+#include "q4_tts_supertonic3.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -5789,6 +5790,44 @@ static void test_v41_cohere_fitq4_and_spec_verify(void) {
     }
 }
 
+static bool dummy_inc_cb(const int16_t *pcm, size_t n, uint32_t sr, bool is_final, void *user) {
+    (void)pcm; (void)n; (void)sr; (void)is_final; (void)user;
+    return true;
+}
+
+static void test_v42_issue_301_audio_regressions(void) {
+    printf("[test] 16. #301 Audio resampler & incremental streamer overflow/infinite-loop guards...\n");
+
+    float sample[4] = { 0.1f, -0.2f, 0.3f, -0.4f };
+    float *out_p = NULL;
+    size_t out_n = 0u;
+
+    /* 16a. q4_aud_resample_linear huge count / extreme ratio overflow */
+    const int r1 = q4_aud_resample_linear(sample, SIZE_MAX / 2u, 16000u, 16000u, &out_p, &out_n);
+    const int r2 = q4_aud_resample_linear(sample, (size_t)1u << 28, 1u, UINT32_MAX, &out_p, &out_n);
+    const int r3 = q4_aud_resample_linear(sample, SIZE_MAX / 4u, 1u, 1000000u, &out_p, &out_n);
+    CHECK(r1 == Q4_AUD_ERR_OOM && r2 == Q4_AUD_ERR_OOM && r3 == Q4_AUD_ERR_OOM && out_p == NULL,
+          "#301[P2] q4_aud_resample_linear rejects overflowing counts & ratios without llround UB");
+
+    /* 16b. q4_aud_inc_streamer_push near SIZE_MAX/2 rejects without wrap or infinite ncap*=2 loop */
+    q4_aud_inc_streamer_t *st = q4_aud_inc_streamer_create(24000u, 16000u, dummy_inc_cb, NULL);
+    CHECK(st != NULL, "#301[P2] create incremental streamer");
+    if (st) {
+        const int rs1 = q4_aud_inc_streamer_push(st, sample, SIZE_MAX / 2u, false);
+        const int rs2 = q4_aud_inc_streamer_push(st, sample, (SIZE_MAX / 2u) / sizeof(float) + 1u, false);
+        CHECK(rs1 == Q4_AUD_ERR_OOM && rs2 == Q4_AUD_ERR_OOM,
+              "#301[P2] q4_aud_inc_streamer_push rejects SIZE_MAX/2 n_samples cleanly (no infinite loop)");
+        q4_aud_inc_streamer_destroy(st);
+    }
+
+    /* 16c. q4_tts_supertonic3_resample_f32 overflow guards */
+    const int rt1 = q4_tts_supertonic3_resample_f32(sample, SIZE_MAX / 2u, 44100u, 44100u, &out_p, &out_n);
+    const int rt2 = q4_tts_supertonic3_resample_f32(sample, SIZE_MAX / 2u, 44100u, 24000u, &out_p, &out_n);
+    const int rt3 = q4_tts_supertonic3_resample_f32(sample, (size_t)1u << 28, 1u, UINT32_MAX, &out_p, &out_n);
+    CHECK(rt1 == Q4_AUD_ERR_OOM && rt2 == Q4_AUD_ERR_OOM && rt3 == Q4_AUD_ERR_OOM && out_p == NULL,
+          "#301[P2] q4_tts_supertonic3_resample_f32 rejects uint64_t & size_t allocation wraps");
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -5806,6 +5845,7 @@ int main(void) {
     test_v7_moonshot_audio_svei8mm_q5_async_stream_asr();
     test_community_audio_bugfixes();
     test_v41_cohere_fitq4_and_spec_verify();
+    test_v42_issue_301_audio_regressions();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

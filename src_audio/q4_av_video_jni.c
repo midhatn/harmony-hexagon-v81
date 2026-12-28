@@ -23,7 +23,11 @@
 #include "q4_av_diarize.h"
 #include "q4_av_visual_asd.h"
 
+#ifdef Q4_AV_JNI_MOCK_HEADER
+#include Q4_AV_JNI_MOCK_HEADER
+#else
 #include <jni.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -142,18 +146,126 @@ static void av_jni_destroy_engine(av_jni_engine_t *eng) {
     q4_aud_scratch_release();
 }
 
-static char *dup_jstr_opt(JNIEnv *env, jstring jstr) {
-    if (!jstr) return NULL;
-    const char *raw = (*env)->GetStringUTFChars(env, jstr, NULL);
-    if (!raw) return NULL;
-    char *copy = NULL;
-    if (raw[0] != '\0') {
-        const size_t n = strlen(raw);
-        copy = (char *)malloc(n + 1u);
-        if (copy) memcpy(copy, raw, n + 1u);
+static jstring av_jni_new_utf8(JNIEnv *env, const char *utf8) {
+    if (!env) return NULL;
+    if (!utf8 || utf8[0] == '\0') {
+        jchar empty = 0;
+        jstring jempty = (*env)->NewString(env, &empty, 0);
+        if (!jempty && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return jempty;
     }
-    (*env)->ReleaseStringUTFChars(env, jstr, raw);
-    return copy;
+    const uint8_t *s = (const uint8_t *)utf8;
+    const size_t slen = strlen(utf8);
+    if (slen > (size_t)INT32_MAX / 2u || slen > SIZE_MAX / sizeof(jchar)) return NULL;
+    jchar stack_u16[512];
+    jchar *u16 = (slen <= 512u) ? stack_u16 : (jchar *)malloc(slen * sizeof(jchar));
+    if (!u16) return NULL;
+
+    size_t u16_len = 0u;
+    size_t i = 0u;
+    while (i < slen) {
+        uint32_t cp = 0xFFFDu;
+        const uint8_t c0 = s[i];
+        if (c0 < 0x80u) {
+            cp = c0;
+            i += 1u;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1u < slen && (s[i + 1u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
+            if (v >= 0x80u) { cp = v; i += 2u; } else { i += 1u; }
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2u < slen &&
+                   (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                         ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) |
+                         (uint32_t)(s[i + 2u] & 0x3Fu);
+            if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) { cp = v; i += 3u; } else { i += 1u; }
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3u < slen &&
+                   (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u &&
+                   (s[i + 3u] & 0xC0u) == 0x80u) {
+            uint32_t v = ((uint32_t)(c0 & 0x07u) << 18) |
+                         ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
+                         ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) |
+                         (uint32_t)(s[i + 3u] & 0x3Fu);
+            if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; i += 4u; } else { i += 1u; }
+        } else {
+            i += 1u;
+        }
+        if (cp <= 0xFFFFu) {
+            u16[u16_len++] = (jchar)cp;
+        } else {
+            const uint32_t u = cp - 0x10000u;
+            u16[u16_len++] = (jchar)(0xD800u | (u >> 10));
+            u16[u16_len++] = (jchar)(0xDC00u | (u & 0x3FFu));
+        }
+    }
+
+    jstring jout = (*env)->NewString(env, u16, (jsize)u16_len);
+    if (!jout && (*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (u16 != stack_u16) free(u16);
+    return jout;
+}
+
+/* Convert Java UTF-16 jstring -> standard RFC 3629 UTF-8 (handles supplementary
+ * Unicode codepoints without Modified-UTF-8 / CESU-8 corruption and clears any
+ * pending ART JNI exception on OOM). Returns 0 on success (*out_str == NULL iff
+ * jstr is NULL or empty), or -1 on JNI/OOM error. */
+static int dup_jstr_opt(JNIEnv *env, jstring jstr, char **out_str) {
+    if (!out_str) return -1;
+    *out_str = NULL;
+    if (!env || !jstr) return 0;
+    const jsize u16_len = (*env)->GetStringLength(env, jstr);
+    if (u16_len <= 0) return 0;
+    if ((size_t)u16_len > (SIZE_MAX - 1u) / 3u) return -1;
+    const jchar *u16 = (*env)->GetStringChars(env, jstr, NULL);
+    if (!u16) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return -1;
+    }
+
+    const size_t cap = (size_t)u16_len * 3u + 1u;
+    char *copy = (char *)malloc(cap);
+    if (!copy) {
+        (*env)->ReleaseStringChars(env, jstr, u16);
+        return -1;
+    }
+
+    size_t n = 0u;
+    for (jsize i = 0; i < u16_len; i++) {
+        uint32_t cp = (uint32_t)u16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1 < u16_len && u16[i + 1] >= 0xDC00u && u16[i + 1] <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)u16[i + 1] - 0xDC00u));
+                i++;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+
+        if (cp < 0x80u) {
+            copy[n++] = (char)cp;
+        } else if (cp < 0x800u) {
+            copy[n++] = (char)(0xC0u | (cp >> 6));
+            copy[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            copy[n++] = (char)(0xE0u | (cp >> 12));
+            copy[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            copy[n++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            copy[n++] = (char)(0xF0u | (cp >> 18));
+            copy[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            copy[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            copy[n++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    copy[n] = '\0';
+    (*env)->ReleaseStringChars(env, jstr, u16);
+    if (n == 0u) {
+        free(copy);
+        return 0;
+    }
+    *out_str = copy;
+    return 0;
 }
 
 typedef struct sbuf_s {
@@ -165,9 +277,24 @@ typedef struct sbuf_s {
 
 static void sbuf_append_raw(sbuf_t *sb, const char *s, size_t n) {
     if (!sb || sb->oom || n == 0u) return;
-    if (sb->len + n + 1u > sb->cap) {
+    if (sb->len >= SIZE_MAX || n > SIZE_MAX - sb->len - 1u) {
+        sb->oom = true;
+        return;
+    }
+    const size_t need = sb->len + n + 1u;
+    if (need > (size_t)INT32_MAX / 2u) {
+        sb->oom = true;
+        return;
+    }
+    if (need > sb->cap) {
         size_t nc = (sb->cap == 0u) ? 512u : sb->cap;
-        while (nc < sb->len + n + 1u) nc *= 2u;
+        while (nc < need) {
+            if (nc > SIZE_MAX / 2u) {
+                nc = need;
+                break;
+            }
+            nc *= 2u;
+        }
         char *p = (char *)realloc(sb->data, nc);
         if (!p) { sb->oom = true; return; }
         sb->data = p;
@@ -205,10 +332,14 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeOpen(
     jstring cedPath, jstring camppPath, jstring yunetPath, jstring lrasdPath,
     jint nThreads) {
     (void)cls;
-    char *p_ced   = dup_jstr_opt(env, cedPath);
-    char *p_campp = dup_jstr_opt(env, camppPath);
-    char *p_yunet = dup_jstr_opt(env, yunetPath);
-    char *p_lrasd = dup_jstr_opt(env, lrasdPath);
+    char *p_ced = NULL, *p_campp = NULL, *p_yunet = NULL, *p_lrasd = NULL;
+    if (dup_jstr_opt(env, cedPath,   &p_ced)   != 0 ||
+        dup_jstr_opt(env, camppPath, &p_campp) != 0 ||
+        dup_jstr_opt(env, yunetPath, &p_yunet) != 0 ||
+        dup_jstr_opt(env, lrasdPath, &p_lrasd) != 0) {
+        free(p_ced); free(p_campp); free(p_yunet); free(p_lrasd);
+        return (jlong)0;
+    }
 
     av_jni_engine_t *eng = (av_jni_engine_t *)calloc(1u, sizeof(*eng));
     if (!eng) {
@@ -241,18 +372,31 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeClose(
     (void)env; (void)cls;
     pthread_mutex_lock(&g_av_jni_mu);
     av_jni_slot_t *s = av_jni_find_locked(handle);
-    if (!s || s->closing) {
+    if (!s) {
+        pthread_mutex_unlock(&g_av_jni_mu);
+        return;
+    }
+    if (s->closing) {
+        while (s->in_use && s->id == handle) {
+            pthread_cond_wait(&g_av_jni_cv, &g_av_jni_mu);
+        }
         pthread_mutex_unlock(&g_av_jni_mu);
         return;
     }
     s->closing = true;
     while (s->active_calls > 0u) pthread_cond_wait(&g_av_jni_cv, &g_av_jni_mu);
     av_jni_engine_t *eng = s->eng;
-    s->eng    = NULL;
-    s->in_use = false;
-    s->id     = 0;
+    s->eng = NULL;
     pthread_mutex_unlock(&g_av_jni_mu);
+
     av_jni_destroy_engine(eng);
+
+    pthread_mutex_lock(&g_av_jni_mu);
+    s->in_use  = false;
+    s->closing = false;
+    s->id      = 0;
+    pthread_cond_broadcast(&g_av_jni_cv);
+    pthread_mutex_unlock(&g_av_jni_mu);
 }
 
 JNIEXPORT jstring JNICALL
@@ -274,7 +418,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeGetCapabilities(
                  eng->ced ? q4_av_ced_num_classes(eng->ced) : 0u);
         av_jni_release(handle);
     }
-    return (*env)->NewStringUTF(env, buf);
+    return av_jni_new_utf8(env, buf);
 }
 
 JNIEXPORT jstring JNICALL
@@ -284,12 +428,13 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     av_jni_engine_t *eng = av_jni_acquire(handle);
     if (!eng || !eng->campp) {
         if (eng) av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"engine_not_ready\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"engine_not_ready\"}");
     }
-    char *wpath = dup_jstr_opt(env, wavPath);
-    if (!wpath) {
+    char *wpath = NULL;
+    if (dup_jstr_opt(env, wavPath, &wpath) != 0 || !wpath) {
+        free(wpath);
         av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"invalid_wav_path\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"invalid_wav_path\"}");
     }
 
     q4_aud_wav_t wav;
@@ -297,7 +442,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     free(wpath);
     if (rc != Q4_AUD_OK) {
         av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"wav_read_failed\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"wav_read_failed\"}");
     }
 
     float *pcm = wav.samples;
@@ -308,7 +453,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
         free(wav.samples);
         if (rc != Q4_AUD_OK) {
             av_jni_release(handle);
-            return (*env)->NewStringUTF(env, "{\"error\":\"resample_failed\"}");
+            return av_jni_new_utf8(env, "{\"error\":\"resample_failed\"}");
         }
         pcm = res;
         n_pcm = rn;
@@ -325,7 +470,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     av_jni_release(handle);
 
     if (rc != Q4_AUD_OK) {
-        return (*env)->NewStringUTF(env, "{\"error\":\"diarize_failed\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"diarize_failed\"}");
     }
 
     sbuf_t sb;
@@ -357,7 +502,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAnalyzeWavJson(
     sbuf_append(&sb, "]}");
     q4_av_diarize_result_free(&dres);
 
-    jstring out = (*env)->NewStringUTF(env, (sb.data && !sb.oom) ? sb.data : "{\"error\":\"oom\"}");
+    jstring out = av_jni_new_utf8(env, (sb.data && !sb.oom) ? sb.data : "{\"error\":\"oom\"}");
     free(sb.data);
     return out;
 }
@@ -375,7 +520,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
         height <= 0 || height > AV_JNI_MAX_DIM ||
         (channels != 1 && channels != 3) || sampleRate <= 0 || sampleRate > 192000) {
         if (eng) av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"invalid_args\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"invalid_args\"}");
     }
 
     const jsize f_len = (*env)->GetArrayLength(env, framesBytes);
@@ -386,24 +531,36 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
         !av_jni_mul_size_ok(t2, (size_t)channels, &need) ||
         f_len <= 0 || a_len <= 0 || (size_t)f_len < need) {
         av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"short_buffer\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"short_buffer\"}");
     }
 
-    jbyte *f_ptr  = (*env)->GetByteArrayElements(env, framesBytes, NULL);
-    jshort *a_ptr = (*env)->GetShortArrayElements(env, pcm16, NULL);
-    if (!f_ptr || !a_ptr) {
-        if (f_ptr) (*env)->ReleaseByteArrayElements(env, framesBytes, f_ptr, JNI_ABORT);
-        if (a_ptr) (*env)->ReleaseShortArrayElements(env, pcm16, a_ptr, JNI_ABORT);
+    jbyte *f_ptr = (*env)->GetByteArrayElements(env, framesBytes, NULL);
+    if (!f_ptr) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"jni_array_fail\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"jni_array_fail\"}");
+    }
+    jshort *a_ptr = (*env)->GetShortArrayElements(env, pcm16, NULL);
+    if (!a_ptr) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->ReleaseByteArrayElements(env, framesBytes, f_ptr, JNI_ABORT);
+        av_jni_release(handle);
+        return av_jni_new_utf8(env, "{\"error\":\"jni_array_fail\"}");
     }
 
-    float *pcm_f32 = (float *)malloc((size_t)a_len * sizeof(float));
+    size_t pcm_bytes = 0u;
+    if (!av_jni_mul_size_ok((size_t)a_len, sizeof(float), &pcm_bytes)) {
+        (*env)->ReleaseByteArrayElements(env, framesBytes, f_ptr, JNI_ABORT);
+        (*env)->ReleaseShortArrayElements(env, pcm16, a_ptr, JNI_ABORT);
+        av_jni_release(handle);
+        return av_jni_new_utf8(env, "{\"error\":\"oom\"}");
+    }
+    float *pcm_f32 = (float *)malloc(pcm_bytes);
     if (!pcm_f32) {
         (*env)->ReleaseByteArrayElements(env, framesBytes, f_ptr, JNI_ABORT);
         (*env)->ReleaseShortArrayElements(env, pcm16, a_ptr, JNI_ABORT);
         av_jni_release(handle);
-        return (*env)->NewStringUTF(env, "{\"error\":\"oom\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"oom\"}");
     }
     for (jsize i = 0; i < a_len; i++) pcm_f32[i] = (float)a_ptr[i] / 32768.0f;
 
@@ -417,7 +574,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
             (*env)->ReleaseByteArrayElements(env, framesBytes, f_ptr, JNI_ABORT);
             (*env)->ReleaseShortArrayElements(env, pcm16, a_ptr, JNI_ABORT);
             av_jni_release(handle);
-            return (*env)->NewStringUTF(env, "{\"error\":\"resample_failed\"}");
+            return av_jni_new_utf8(env, "{\"error\":\"resample_failed\"}");
         }
         pcm16k = res;
         n16k   = rn;
@@ -436,7 +593,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
     av_jni_release(handle);
 
     if (rc != Q4_AUD_OK) {
-        return (*env)->NewStringUTF(env, "{\"error\":\"burst_failed\"}");
+        return av_jni_new_utf8(env, "{\"error\":\"burst_failed\"}");
     }
 
     char out[512];
@@ -447,7 +604,7 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeAttributeBurstJson(
              av_jni_json_f32(bres.active_score), av_jni_json_f32(bres.margin),
              bres.abstained ? "true" : "false",
              bres.position, bres.x_pct);
-    return (*env)->NewStringUTF(env, out);
+    return av_jni_new_utf8(env, out);
 }
 
 #if defined(__aarch64__) && defined(__clang__)

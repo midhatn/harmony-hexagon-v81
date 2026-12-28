@@ -1156,6 +1156,7 @@ int q4_img_cv2_etn2_swiglu_f32(q4_img_fastrpc_t *rpc,
                 }
                 uint8_t *base = (uint8_t *)io_h;
                 memcpy(base, X + (size_t)m0 * K, x_bytes);
+                q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
 
                 q4_img_gemm_params_t gp;
                 memset(&gp, 0, sizeof(gp));
@@ -1179,6 +1180,7 @@ int q4_img_cv2_etn2_swiglu_f32(q4_img_fastrpc_t *rpc,
                 uint64_t pc = 0ULL;
                 int drc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
                 if (drc == Q4_IMG_OK) {
+                    q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
                     memcpy(Y_out + (size_t)m0 * y_stride, base + x_al, y_bytes);
                     if (io_pcycles) *io_pcycles += pc;
                     m_done = m0 + mc;
@@ -1304,6 +1306,7 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                     memcpy(base, X + (size_t)m0 * K, x_bytes);
                     if (accum) memcpy(base + x_al, Y + (size_t)m0 * y_stride, y_bytes);
                     if (bias_f32) memcpy(base + x_al + y_al, bias_f32, b_bytes);
+                    q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
 
                     q4_img_gemm_params_t gp;
                     memset(&gp, 0, sizeof(gp));
@@ -1328,6 +1331,7 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                     uint64_t pc = 0ULL;
                     int drc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
                     if (drc == Q4_IMG_OK) {
+                        q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
                         memcpy(Y + (size_t)m0 * y_stride, base + x_al, y_bytes);
                         if (io_pcycles) *io_pcycles += pc;
                         m_done = m0 + mc;
@@ -1390,6 +1394,7 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                 memcpy(base, X, x_bytes);
                 if (accum) memcpy(base + x_al, Y, y_bytes);
                 if (bias_f32) memcpy(base + x_al + y_al, bias_f32, b_bytes);
+                q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
 
                 q4_img_gemm_params_t gp;
                 memset(&gp, 0, sizeof(gp));
@@ -1413,6 +1418,7 @@ int q4_img_linear_q(q4_img_fastrpc_t *rpc,
                 uint64_t pc = 0ULL;
                 int drc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
                 if (drc == Q4_IMG_OK) {
+                    q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
                     memcpy(Y, base + x_al, y_bytes);
                     if (io_pcycles) *io_pcycles += pc;
                     return Q4_IMG_OK;
@@ -2006,6 +2012,7 @@ int q4_img_gqa_attention(q4_img_fastrpc_t *rpc,
                 memcpy(b, Q, q_b);
                 memcpy(b + q_al, K, k_b);
                 memcpy(b + q_al + k_al, V, k_b);
+                q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
                 q4_img_attn_params_t ap;
                 memset(&ap, 0, sizeof(ap));
                 ap.q_va       = va;
@@ -2023,6 +2030,7 @@ int q4_img_gqa_attention(q4_img_fastrpc_t *rpc,
                 uint64_t pc = 0ULL;
                 int arc = q4_img_fastrpc_attn(rpc, &ap, &pc);
                 if (arc == Q4_IMG_OK) {
+                    q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
                     memcpy(O, b + q_al + 2u * k_al, q_b);
                     if (io_pcycles) *io_pcycles += pc;
                     return Q4_IMG_OK;

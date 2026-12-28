@@ -577,8 +577,15 @@ int q4_reflex_open(const char *q4rf_path,
         return Q4_RF_ERR_FORMAT;
     }
 
-    /* 3. Load-time ARMv8-A HW SHA-256 payload integrity verification */
-    if (eng->cfg.verify_sha256 && (h->flags & Q4_RF_FLAG_HAS_PAYLOAD_SHA256) != 0u) {
+    /* 3. Load-time ARMv8-A HW SHA-256 payload integrity verification (fail-closed) */
+    if (eng->cfg.verify_sha256) {
+        if ((h->flags & Q4_RF_FLAG_HAS_PAYLOAD_SHA256) == 0u) {
+            snprintf(eng->last_err, sizeof(eng->last_err),
+                     "Q4RF payload SHA-256 required but header flag is absent");
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "%s", eng->last_err);
+            q4_reflex_close(eng);
+            return Q4_RF_ERR_SHA256;
+        }
         const uint64_t t_sha0 = q4_reflex_now_ns();
         uint8_t digest[32];
         q4_rf_sha256_buf(eng->file_buf + h->data_off,
@@ -1843,7 +1850,7 @@ int q4_reflex_prefill(q4_reflex_engine_t *eng,
         rf_exec_unlock(eng);
         return Q4_RF_ERR_STATE;
     }
-    if (eng->pos + n_tokens > eng->max_ctx) {
+    if (n_tokens > eng->max_ctx || eng->pos > eng->max_ctx - n_tokens) {
         rf_set_err(eng, "prefill exceeds max_context_len");
         rf_exec_unlock(eng);
         return Q4_RF_ERR_CTX;

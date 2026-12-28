@@ -33,6 +33,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -2922,6 +2923,324 @@ cleanup:
 #endif /* !Q4_HOTPIN_STANDALONE_ONLY */
 
 /* =========================================================================
+ * Test 12: v4.2 Issue #298 Hardening Regressions (q4_engram_hotpin)
+ *   - P1-5: 2-plane .q4rm plane_off[0/1] > file_bytes uint64 underflow guard
+ *   - P1-6: 1-plane .q4rm non-zero plane_off[0] offset honoring & OOB guard
+ *   - P1-8: O_NOFOLLOW symlink rejection across all 5 open() call sites
+ *   - P2-9: row_scale * 128.0f overflow guard + FP16 NaN/Inf scale guard
+ *   - P2-10: Q4E2 head_vocab == 0 / head_offsets + head_vocab > n_rows_active
+ *            validation + overflow-free q4_hotpin_ple_hash modular addition
+ * ========================================================================= */
+
+static bool test12_v42_issue_298_hardening(void) {
+    const long pid = (long)getpid();
+    char p_q4rm[192], p_q4e2[192], p_q4ws[192], p_raw[192], p_sym[192];
+    snprintf(p_q4rm, sizeof(p_q4rm), "/tmp/q4_hp_t12_%ld.q4rm", pid);
+    snprintf(p_q4e2, sizeof(p_q4e2), "/tmp/q4_hp_t12_%ld.q4e2", pid);
+    snprintf(p_q4ws, sizeof(p_q4ws), "/tmp/q4_hp_t12_%ld.q4ws", pid);
+    snprintf(p_raw,  sizeof(p_raw),  "/tmp/q4_hp_t12_%ld.bin",  pid);
+    snprintf(p_sym,  sizeof(p_sym),  "/tmp/q4_hp_t12_%ld.sym",  pid);
+
+    const uint32_t tv = 32u;
+    const uint32_t td = 64u;
+
+    /* 1. [P1-5] 2-plane .q4rm with plane_off[0] > file_bytes MUST fail closed (no u64 underflow) */
+    {
+        q4_rm_header_t rm;
+        memset(&rm, 0, sizeof(rm));
+        rm.magic            = Q4_MAGIC_RM;
+        rm.version          = Q4_FORMAT_VERSION;
+        rm.header_bytes     = (uint32_t)sizeof(rm);
+        rm.vocab_size       = tv;
+        rm.hidden_size      = td;
+        rm.tensor_dir_off   = 4096ULL;
+        rm.tensor_count     = 1ULL;
+        rm.embd_data_off    = 8192ULL;
+        rm.embd_data_bytes  = 4096ULL;
+        rm.total_file_bytes = rm.embd_data_off + rm.embd_data_bytes;
+        rm.header_crc32     = q4_hotpin_crc32(&rm, sizeof(rm));
+
+        q4_tensor_desc_t desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.file_offset    = rm.embd_data_off;
+        desc.byte_size      = rm.embd_data_bytes;
+        desc.dims[0]        = td;
+        desc.dims[1]        = tv;
+        desc.plane_off[0]   = 0x00100000u; /* > file_bytes (12288)! */
+        desc.plane_size[0]  = tv * td;
+        desc.plane_off[1]   = 2048u;
+        desc.plane_size[1]  = tv * 2u;
+        desc.tensor_id      = Q4_TID_TOKEN_EMBD;
+        desc.layer_id       = Q4_LAYER_GLOBAL;
+        desc.qtype          = Q4_QT_HVX_Q8_G64;
+        desc.n_dims         = 2u;
+        desc.n_planes       = 2u;
+        desc.scale_dtype    = Q4_SCALE_FP16;
+
+        int fd = open(p_q4rm, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        CHECK(fd >= 0, "create t12 p1-5 q4rm failed");
+        uint8_t zeros[4096];
+        memset(zeros, 0, sizeof(zeros));
+        CHECK(pwrite_all(fd, &rm, sizeof(rm), 0ULL) == 0, "write p1-5 hdr failed");
+        CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "write p1-5 td failed");
+        CHECK(pwrite_all(fd, zeros, sizeof(zeros), rm.embd_data_off) == 0, "write p1-5 tail failed");
+        close(fd);
+
+        int err = 0;
+        q4_embed_hotpin_t *eh = q4_embed_hotpin_open_q4rm(p_q4rm, 65536ULL, NULL, false, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_FORMAT,
+              "P1-5: plane_off[0] > file_bytes must fail closed, got eh=%p err=%d", (void *)eh, err);
+
+        /* Also test plane_off[1] > file_bytes */
+        desc.plane_off[0] = 0u;
+        desc.plane_off[1] = 0x00200000u;
+        fd = open(p_q4rm, O_RDWR);
+        CHECK(fd >= 0, "reopen p1-5 q4rm failed");
+        CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "rewrite p1-5 td failed");
+        close(fd);
+        eh = q4_embed_hotpin_open_q4rm(p_q4rm, 65536ULL, NULL, false, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_FORMAT,
+              "P1-5: plane_off[1] > file_bytes must fail closed, got eh=%p err=%d", (void *)eh, err);
+        unlink(p_q4rm);
+    }
+
+    /* 2. [P1-6] 1-plane F16 .q4rm with non-zero plane_off[0] honored + OOB rejected */
+    {
+        const uint32_t row_bytes = td * 2u;
+        const uint32_t p0_off    = 4096u;
+        const uint32_t data_len  = tv * row_bytes; /* 4096 B */
+
+        q4_rm_header_t rm;
+        memset(&rm, 0, sizeof(rm));
+        rm.magic            = Q4_MAGIC_RM;
+        rm.version          = Q4_FORMAT_VERSION;
+        rm.header_bytes     = (uint32_t)sizeof(rm);
+        rm.vocab_size       = tv;
+        rm.hidden_size      = td;
+        rm.tensor_dir_off   = 4096ULL;
+        rm.tensor_count     = 1ULL;
+        rm.embd_data_off    = 8192ULL;
+        rm.embd_data_bytes  = (uint64_t)p0_off + (uint64_t)data_len;
+        rm.total_file_bytes = rm.embd_data_off + rm.embd_data_bytes;
+        rm.header_crc32     = q4_hotpin_crc32(&rm, sizeof(rm));
+
+        q4_tensor_desc_t desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.file_offset    = rm.embd_data_off;
+        desc.byte_size      = rm.embd_data_bytes;
+        desc.dims[0]        = td;
+        desc.dims[1]        = tv;
+        desc.plane_off[0]   = p0_off;
+        desc.plane_size[0]  = data_len;
+        desc.tensor_id      = Q4_TID_TOKEN_EMBD;
+        desc.layer_id       = Q4_LAYER_GLOBAL;
+        desc.qtype          = Q4_QT_F16;
+        desc.n_dims         = 2u;
+        desc.n_planes       = 1u;
+
+        int fd = open(p_q4rm, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        CHECK(fd >= 0, "create t12 p1-6 q4rm failed");
+        CHECK(pwrite_all(fd, &rm, sizeof(rm), 0ULL) == 0, "write p1-6 hdr failed");
+        CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "write p1-6 td failed");
+
+        /* Fill [base_off .. base_off+4096) with 1.0f (0x3C00), and [base_off+4096 ..) with 2.0f (0x4000) */
+        uint8_t row_1[128], row_2[128];
+        for (uint32_t d = 0u; d < td; d++) {
+            wr_u16_le(row_1 + d * 2u, 0x3C00u);
+            wr_u16_le(row_2 + d * 2u, 0x4000u);
+        }
+        for (uint32_t v = 0u; v < tv; v++) {
+            CHECK(pwrite_all(fd, row_1, sizeof(row_1), rm.embd_data_off + (uint64_t)v * row_bytes) == 0,
+                  "write p1-6 decoy failed");
+            CHECK(pwrite_all(fd, row_2, sizeof(row_2),
+                             rm.embd_data_off + (uint64_t)p0_off + (uint64_t)v * row_bytes) == 0,
+                  "write p1-6 real failed");
+        }
+        close(fd);
+
+        int err = 0;
+        q4_embed_hotpin_t *eh = q4_embed_hotpin_open_q4rm(p_q4rm, 65536ULL, NULL, false, &err);
+        CHECK(eh != NULL && err == Q4_HOTPIN_OK, "P1-6: valid non-zero plane_off[0] open failed: %d", err);
+        float got[64];
+        CHECK(q4_embed_hotpin_lookup_fp32(eh, 0u, got, td) == Q4_HOTPIN_HIT, "P1-6 lookup miss");
+        CHECK(float_bits(got[0]) == float_bits(2.0f),
+              "P1-6: non-zero plane_off[0] ignored! got=%g expected=2.0", got[0]);
+        q4_embed_hotpin_destroy(eh);
+
+        /* Now set plane_off[0] past tail -> MUST fail closed */
+        desc.plane_off[0] = p0_off + 256u;
+        fd = open(p_q4rm, O_RDWR);
+        CHECK(fd >= 0, "reopen p1-6 failed");
+        CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "patch p1-6 oob failed");
+        close(fd);
+        eh = q4_embed_hotpin_open_q4rm(p_q4rm, 65536ULL, NULL, false, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_FORMAT,
+              "P1-6: OOB 1-plane plane_off[0] must fail closed, got eh=%p err=%d", (void *)eh, err);
+
+        /* Keep valid file briefly for symlink test below */
+        desc.plane_off[0] = p0_off;
+        fd = open(p_q4rm, O_RDWR);
+        CHECK(fd >= 0, "reopen p1-6 restore failed");
+        CHECK(pwrite_all(fd, &desc, sizeof(desc), rm.tensor_dir_off) == 0, "restore p1-6 failed");
+        close(fd);
+    }
+
+    /* 3. [P1-8] O_NOFOLLOW symlink rejection across all 5 open() sites */
+    {
+        q4_engram_q4e2_header_t hdr;
+        CHECK(write_synthetic_q4e2_file(p_q4e2, Q4_QT_ENGRAM_P4K_Q4_LLOYD, 128ULL, true, &hdr),
+              "write t12 q4e2 failed");
+        uint32_t ws_ids[4] = { 0u, 1u, 2u, 3u };
+        CHECK(q4_warmseed_v1_write_file(p_q4ws, ws_ids, 4u) == Q4_HOTPIN_OK, "write t12 q4ws failed");
+
+        int rfd = open(p_raw, O_CREAT | O_TRUNC | O_RDWR, 0600);
+        CHECK(rfd >= 0, "create t12 raw failed");
+        uint8_t raw_buf[4096];
+        memset(raw_buf, 0x3C, sizeof(raw_buf));
+        CHECK(pwrite_all(rfd, raw_buf, sizeof(raw_buf), 0ULL) == 0, "write t12 raw failed");
+        close(rfd);
+
+        int err = 0;
+        /* (a) q4_ple_row_lru_open_q4e2 on symlink */
+        unlink(p_sym);
+        CHECK(symlink(p_q4e2, p_sym) == 0, "symlink q4e2 failed");
+        q4_ple_row_lru_cfg_t lcfg;
+        q4_ple_row_lru_cfg_default(&lcfg);
+        lcfg.budget_bytes = 65536ULL;
+        q4_ple_row_lru_t *lru = q4_ple_row_lru_open_q4e2(p_sym, &lcfg, &err);
+        CHECK(lru == NULL && err == Q4_HOTPIN_ERR_IO,
+              "P1-8: q4_ple_row_lru_open_q4e2 followed symlink (err=%d)", err);
+
+        /* (b) q4_ple_row_lru_load_warmseed_file & q4_warmseed_v1_write_file on symlink */
+        q4_ple_row_lru_t *valid_lru = q4_ple_row_lru_open_q4e2(p_q4e2, &lcfg, &err);
+        CHECK(valid_lru != NULL && err == Q4_HOTPIN_OK, "open real q4e2 failed (err=%d)", err);
+        unlink(p_sym);
+        CHECK(symlink(p_q4ws, p_sym) == 0, "symlink q4ws failed");
+        CHECK(q4_ple_row_lru_load_warmseed_file(valid_lru, p_sym) == (int64_t)Q4_HOTPIN_ERR_IO,
+              "P1-8: q4_ple_row_lru_load_warmseed_file followed symlink");
+        q4_ple_row_lru_destroy(valid_lru);
+        CHECK(q4_warmseed_v1_write_file(p_sym, ws_ids, 4u) == Q4_HOTPIN_ERR_IO,
+              "P1-8: q4_warmseed_v1_write_file followed symlink");
+
+        /* (c) q4_embed_hotpin_open_file on symlink */
+        unlink(p_sym);
+        CHECK(symlink(p_raw, p_sym) == 0, "symlink raw failed");
+        q4_embed_hotpin_cfg_t ecfg;
+        q4_embed_hotpin_cfg_default(&ecfg);
+        ecfg.vocab_size   = tv;
+        ecfg.embd_dim     = td;
+        ecfg.qtype        = Q4_QT_BF16;
+        ecfg.budget_bytes = 65536ULL;
+        q4_embed_hotpin_t *eh = q4_embed_hotpin_open_file(p_sym, 0ULL, NULL, &ecfg, NULL, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_IO,
+              "P1-8: q4_embed_hotpin_open_file followed symlink (err=%d)", err);
+
+        /* (d) q4_embed_hotpin_open_q4rm on symlink */
+        unlink(p_sym);
+        CHECK(symlink(p_q4rm, p_sym) == 0, "symlink q4rm failed");
+        eh = q4_embed_hotpin_open_q4rm(p_sym, 65536ULL, NULL, false, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_IO,
+              "P1-8: q4_embed_hotpin_open_q4rm followed symlink (err=%d)", err);
+
+        unlink(p_sym);
+        unlink(p_q4e2);
+        unlink(p_q4ws);
+        unlink(p_q4rm);
+    }
+
+    /* 4. [P2-9] row_scale * 128.0f overflow rejection + FP16 Inf/NaN scale guard in dequant */
+    {
+        q4_embed_hotpin_cfg_t ecfg;
+        q4_embed_hotpin_cfg_default(&ecfg);
+        ecfg.vocab_size   = tv;
+        ecfg.embd_dim     = td;
+        ecfg.qtype        = Q4_QT_Q8_0;
+        ecfg.budget_bytes = 65536ULL;
+        int err = 0;
+        q4_embed_hotpin_t *eh = q4_embed_hotpin_create_empty(&ecfg, &err);
+        CHECK(eh != NULL && err == Q4_HOTPIN_OK, "create_empty Q8_0 failed");
+        uint8_t q8_row[64];
+        memset(q8_row, 0x80, sizeof(q8_row)); /* -128 */
+        const float huge_scale = FLT_MAX / 64.0f; /* finite, but huge_scale * 128.0f -> +Inf */
+        CHECK(q4_embed_hotpin_insert_token(eh, 0u, q8_row, huge_scale, false) == Q4_HOTPIN_ERR_ARG,
+              "P2-9: huge row_scale must be rejected by insert_token");
+        CHECK(q4_embed_hotpin_insert_token(eh, 0u, q8_row, NAN, false) == Q4_HOTPIN_ERR_ARG,
+              "P2-9: NaN row_scale must be rejected by insert_token");
+        CHECK(q4_embed_hotpin_insert_token(eh, 0u, q8_row, 0.25f, false) == Q4_HOTPIN_OK,
+              "P2-9: finite safe row_scale must succeed");
+        q4_embed_hotpin_destroy(eh);
+
+        /* Also reject huge scale in q4_embed_hotpin_open_file */
+        float bad_scales[32];
+        for (uint32_t i = 0u; i < tv; i++) bad_scales[i] = 0.25f;
+        bad_scales[5] = huge_scale;
+        eh = q4_embed_hotpin_open_file(p_raw, 0ULL, bad_scales, &ecfg, NULL, &err);
+        CHECK(eh == NULL && err == Q4_HOTPIN_ERR_FORMAT,
+              "P2-9: huge scale in open_file must fail closed with ERR_FORMAT, got err=%d", err);
+        unlink(p_raw);
+
+        /* q4_hotpin_dequant_row must reject FP16 +Inf (0x7C00) and NaN (0x7E00) scales */
+        uint8_t dummy_raw[Q4_ENGRAM_P4K_I8_ROW_BYTES];
+        memset(dummy_raw, 0, sizeof(dummy_raw));
+        float out_f32[Q4_ENGRAM_P4K_ROW_DIM];
+        CHECK(q4_hotpin_dequant_row(Q4_QT_ENGRAM_P4K_I8, dummy_raw, 0x7C00u, NULL, out_f32) ==
+              Q4_HOTPIN_ERR_FORMAT, "P2-9: FP16 +Inf scale must fail dequant");
+        CHECK(q4_hotpin_dequant_row(Q4_QT_ENGRAM_P4K_Q4_SYM, dummy_raw, 0x7E00u, NULL, out_f32) ==
+              Q4_HOTPIN_ERR_FORMAT, "P2-9: FP16 NaN scale must fail dequant");
+    }
+
+    /* 5. [P2-10] Q4E2 head_vocab == 0 / head_offsets OOB validation + wrap-safe PLE hash */
+    {
+        q4_engram_q4e2_header_t hdr;
+        fill_valid_q4e2_header(&hdr, Q4_QT_ENGRAM_P4K_Q4_LLOYD, 1024ULL, true);
+        CHECK(q4_hotpin_validate_q4e2_header(&hdr, hdr.total_file_bytes) == Q4_HOTPIN_OK,
+              "baseline Q4E2 header should validate");
+
+        /* head_vocab[3] == 0 -> must reject */
+        q4_engram_q4e2_header_t bad = hdr;
+        bad.head_vocab[3] = 0ULL;
+        bad.header_crc32  = 0u;
+        bad.header_crc32  = q4_hotpin_crc32(&bad, sizeof(bad));
+        CHECK(q4_hotpin_validate_q4e2_header(&bad, bad.total_file_bytes) == Q4_HOTPIN_ERR_FORMAT,
+              "P2-10: head_vocab == 0 must fail validation");
+
+        /* head_offsets[0] + head_vocab[0] > n_rows_active -> must reject */
+        bad = hdr;
+        bad.head_offsets[0] = bad.n_rows_active - 4ULL;
+        bad.head_vocab[0]   = 16ULL;
+        bad.header_crc32    = 0u;
+        bad.header_crc32    = q4_hotpin_crc32(&bad, sizeof(bad));
+        CHECK(q4_hotpin_validate_q4e2_header(&bad, bad.total_file_bytes) == Q4_HOTPIN_ERR_FORMAT,
+              "P2-10: head_offsets + head_vocab > n_rows_active must fail validation");
+
+        /* Overflowing head_offsets[0] = UINT64_MAX - 2 -> must reject */
+        bad = hdr;
+        bad.head_offsets[0] = UINT64_MAX - 2ULL;
+        bad.head_vocab[0]   = 16ULL;
+        bad.header_crc32    = 0u;
+        bad.header_crc32    = q4_hotpin_crc32(&bad, sizeof(bad));
+        CHECK(q4_hotpin_validate_q4e2_header(&bad, bad.total_file_bytes) == Q4_HOTPIN_ERR_FORMAT,
+              "P2-10: overflowing head_offsets must fail validation");
+
+        /* Wrap-safe q4_hotpin_ple_hash with huge head_vocab near UINT64_MAX */
+        q4_engram_q4e2_header_t huge = hdr;
+        for (uint32_t h = 0u; h < Q4_PLE_TOTAL_HEADS; h++) {
+            huge.head_offsets[h] = 0ULL;
+            huge.head_vocab[h]   = UINT64_MAX - 5ULL;
+        }
+        uint64_t rids[Q4_PLE_TOTAL_HEADS];
+        q4_hotpin_ple_hash(&huge, 248319, 248318, 248317, rids);
+        for (uint32_t h = 0u; h < Q4_PLE_TOTAL_HEADS; h++) {
+            CHECK(rids[h] < huge.head_vocab[h],
+                  "P2-10: ple_hash out of range for huge head_vocab");
+        }
+    }
+
+    printf("[PASS] test12_v42_issue_298_hardening: P1-5/P1-6/P1-8/P2-9/P2-10 verified\n");
+    return true;
+}
+
+/* =========================================================================
  * Main Entry Point
  * ========================================================================= */
 
@@ -2962,6 +3281,7 @@ int main(int argc, char **argv) {
     run_test("test10_live_concurrent_tsan_stress",        test10_live_concurrent_tsan_stress);
     run_test("test11_parallel_cancellable_warmseed_tsan", test11_parallel_cancellable_warmseed_tsan);
 #endif
+    run_test("test12_v42_issue_298_hardening",            test12_v42_issue_298_hardening);
 
     printf("SUMMARY: %d passed, %d failed\n", g_tests_passed, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

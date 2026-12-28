@@ -455,6 +455,7 @@ int q4_img_validate_header(const q4_img_header_t *hdr,
     if ((hdr->flags & Q4_IMG_FLAG_HAS_VAE_BN) != 0u) {
         if (hdr->vae_bn_channels == 0u ||
             hdr->vae_bn_channels > 1024u ||
+            (hdr->arch_id == (uint32_t)Q4_IMG_ARCH_VAE_FLUX2 && hdr->vae_bn_channels != 128u) ||
             hdr->vae_bn_off < hdr->data_off ||
             hdr->vae_bn_off < (uint64_t)sizeof(q4_img_header_t) ||
             hdr->vae_bn_off > hdr->total_file_bytes) {

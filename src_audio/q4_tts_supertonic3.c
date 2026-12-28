@@ -4976,9 +4976,15 @@ static int st3_stream_resampler_init(st3_stream_resampler_t *rs,
     rs->sr_in  = sr_in;
     rs->sr_out = sr_out;
     rs->ratio  = (double)sr_in / (double)sr_out;
-    const size_t n_out = (size_t)(((uint64_t)total_in_samples * (uint64_t)sr_out +
-                                   (uint64_t)(sr_in / 2u)) / (uint64_t)sr_in);
-    rs->n_out_total = (uint64_t)((n_out > 0u) ? n_out : 1u);
+    const size_t max_elems = (SIZE_MAX / 2u) / sizeof(float);
+    const uint64_t round_bias = (uint64_t)(sr_in / 2u);
+    if ((uint64_t)total_in_samples > (UINT64_MAX - round_bias) / (uint64_t)sr_out) {
+        return Q4_AUD_ERR_OOM;
+    }
+    const uint64_t n_out64 = ((uint64_t)total_in_samples * (uint64_t)sr_out + round_bias) /
+                             (uint64_t)sr_in;
+    if (n_out64 > (uint64_t)max_elems) return Q4_AUD_ERR_OOM;
+    rs->n_out_total = (n_out64 > 0ULL) ? n_out64 : 1ULL;
 
     if (sr_in == 44100u && sr_out == 24000u) {
         pthread_once(&g_st3_rs_once_24k, st3_rs_init_44k_24k);
@@ -5084,7 +5090,11 @@ static int st3_resample_f32(const float *in, size_t n_in, uint32_t sr_in,
     if (!in || n_in == 0u || sr_in == 0u || sr_out == 0u || !out_p || !out_n) return Q4_AUD_ERR_ARG;
     *out_p = NULL;
     *out_n = 0u;
+    const size_t cap_2g    = (size_t)0x20000000u; /* 536M samples = 2 GiB FP32 */
+    const size_t max_elems = (((SIZE_MAX / 2u) / sizeof(float)) < cap_2g)
+                           ? ((SIZE_MAX / 2u) / sizeof(float)) : cap_2g;
     if (sr_in == sr_out) {
+        if (n_in > max_elems) return Q4_AUD_ERR_OOM;
         float *cp = (float *)malloc(n_in * sizeof(float));
         if (!cp) return Q4_AUD_ERR_OOM;
         memcpy(cp, in, n_in * sizeof(float));
@@ -5095,6 +5105,10 @@ static int st3_resample_f32(const float *in, size_t n_in, uint32_t sr_in,
     st3_stream_resampler_t rs;
     int rc = st3_stream_resampler_init(&rs, sr_in, sr_out, n_in);
     if (rc != Q4_AUD_OK) return rc;
+    if (rs.n_out_total == 0ULL || rs.n_out_total > (uint64_t)max_elems) {
+        st3_stream_resampler_destroy(&rs);
+        return Q4_AUD_ERR_OOM;
+    }
     const size_t n_eff = (size_t)rs.n_out_total;
     float *buf = (float *)malloc(n_eff * sizeof(float));
     if (!buf) {

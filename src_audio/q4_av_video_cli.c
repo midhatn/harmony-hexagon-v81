@@ -135,8 +135,13 @@ static void json_escape_print(FILE *fp, const char *s) {
 }
 
 static void fmt_mmss(uint32_t ms, char out[16]) {
-    const uint32_t sec = (ms + 500u) / 1000u;
-    snprintf(out, 16u, "%02u:%02u", sec / 60u, sec % 60u);
+    const uint64_t sec = ((uint64_t)ms + 500ULL) / 1000ULL;
+    snprintf(out, 16u, "%02llu:%02llu", (unsigned long long)(sec / 60ULL), (unsigned long long)(sec % 60ULL));
+}
+
+static size_t av_cli_ms_to_16k(uint32_t ms, size_t max_samples) {
+    const uint64_t s = ((uint64_t)ms * 16000ULL) / 1000ULL;
+    return (s >= (uint64_t)max_samples) ? max_samples : (size_t)s;
 }
 
 static bool parse_wxhxc_path(const char *spec, uint32_t *w, uint32_t *h, uint32_t *c, const char **out_path) {
@@ -259,10 +264,13 @@ int main(int argc, char **argv) {
         if (!ced_path || !wav_path) { fprintf(stderr, "--probe-ced requires --ced and --wav\n"); return 2; }
         float *pcm = NULL; size_t n_pcm = 0u;
         if (!load_wav_16k(wav_path, &pcm, &n_pcm)) { fprintf(stderr, "Failed reading wav\n"); return 1; }
-        size_t s0 = ((size_t)start_ms * 16000u) / 1000u;
-        size_t s1 = (dur_ms > 0u) ? (s0 + ((size_t)dur_ms * 16000u) / 1000u) : n_pcm;
+        size_t s0 = av_cli_ms_to_16k(start_ms, n_pcm);
         if (s0 >= n_pcm) s0 = 0u;
-        if (s1 > n_pcm) s1 = n_pcm;
+        size_t s1 = n_pcm;
+        if (dur_ms > 0u) {
+            const uint64_t span = ((uint64_t)dur_ms * 16000ULL) / 1000ULL;
+            s1 = (span < (uint64_t)(n_pcm - s0)) ? (s0 + (size_t)span) : n_pcm;
+        }
         q4_av_ced_ctx_t *ced = NULL;
         if (q4_av_ced_open(ced_path, verify_sha, n_threads, &ced, err, sizeof(err)) != Q4_AUD_OK) {
             fprintf(stderr, "CED open error: %s\n", err);
@@ -270,6 +278,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         const uint32_t nc = q4_av_ced_num_classes(ced);
+        if (nc == 0u || nc > 8192u) {
+            fprintf(stderr, "Invalid CED class count: %u\n", nc);
+            free(pcm);
+            q4_av_ced_close(ced);
+            return 1;
+        }
         float *logits = (float *)calloc((size_t)nc, sizeof(float));
         float *probs  = (float *)calloc((size_t)nc, sizeof(float));
         int rc = (logits && probs) ? q4_av_ced_infer_window(ced, pcm + s0, s1 - s0, logits, probs) : Q4_AUD_ERR_OOM;
@@ -282,15 +296,17 @@ int main(int argc, char **argv) {
             printf("{\"n_classes\":%u,\"top5\":[", nc);
             bool used[8192];
             memset(used, 0, sizeof(used));
-            for (int k = 0; k < 5 && k < (int)nc; k++) {
-                uint32_t bi = 0u; float bp = -1.0f;
+            for (int k = 0; k < 5 && (uint32_t)k < nc; k++) {
+                uint32_t bi = UINT32_MAX; float bp = -1.0f;
                 for (uint32_t c = 0u; c < nc; c++) {
-                    if (c < 8192u && !used[c] && probs[c] > bp) { bp = probs[c]; bi = c; }
+                    const float pc = av_cli_json_f32(probs[c]);
+                    if (!used[c] && (bi == UINT32_MAX || pc > bp)) { bp = pc; bi = c; }
                 }
-                if (bi < 8192u) used[bi] = true;
+                if (bi == UINT32_MAX) break;
+                used[bi] = true;
                 printf("%s{\"id\":%u,\"label\":", k ? "," : "", bi);
                 json_escape_print(stdout, q4_av_ced_label(ced, bi));
-                printf(",\"prob\":%.6f,\"logit\":%.6f}", probs[bi], logits[bi]);
+                printf(",\"prob\":%.6f,\"logit\":%.6f}", av_cli_json_f32(probs[bi]), av_cli_json_f32(logits[bi]));
             }
             printf("]}\n");
         }
@@ -304,10 +320,13 @@ int main(int argc, char **argv) {
         if (!campp_path || !wav_path) { fprintf(stderr, "--probe-campp requires --campp and --wav\n"); return 2; }
         float *pcm = NULL; size_t n_pcm = 0u;
         if (!load_wav_16k(wav_path, &pcm, &n_pcm)) { fprintf(stderr, "Failed reading wav\n"); return 1; }
-        size_t s0 = ((size_t)start_ms * 16000u) / 1000u;
-        size_t s1 = (dur_ms > 0u) ? (s0 + ((size_t)dur_ms * 16000u) / 1000u) : n_pcm;
+        size_t s0 = av_cli_ms_to_16k(start_ms, n_pcm);
         if (s0 >= n_pcm) s0 = 0u;
-        if (s1 > n_pcm) s1 = n_pcm;
+        size_t s1 = n_pcm;
+        if (dur_ms > 0u) {
+            const uint64_t span = ((uint64_t)dur_ms * 16000ULL) / 1000ULL;
+            s1 = (span < (uint64_t)(n_pcm - s0)) ? (s0 + (size_t)span) : n_pcm;
+        }
         q4_av_campp_ctx_t *cam = NULL;
         if (q4_av_campp_open(campp_path, verify_sha, n_threads, &cam, err, sizeof(err)) != Q4_AUD_OK) {
             fprintf(stderr, "CAM++ open error: %s\n", err);
@@ -315,13 +334,23 @@ int main(int argc, char **argv) {
             return 1;
         }
         const uint32_t dim = q4_av_campp_embed_dim(cam);
+        if (dim == 0u) {
+            fprintf(stderr, "Invalid CAM++ embed_dim: 0\n");
+            free(pcm);
+            q4_av_campp_close(cam);
+            return 1;
+        }
         float *emb = (float *)calloc((size_t)dim, sizeof(float));
         int rc = emb ? q4_av_campp_embed(cam, pcm + s0, s1 - s0, true, emb, dim) : Q4_AUD_ERR_OOM;
         if (rc == Q4_AUD_OK) {
             if (dump_f32_path && !write_f32_file(dump_f32_path, emb, dim)) rc = Q4_AUD_ERR_IO;
             printf("{\"embed_dim\":%u,\"first5\":[%.6f,%.6f,%.6f,%.6f,%.6f]}\n",
-                   dim, emb[0], dim > 1u ? emb[1] : 0.0f, dim > 2u ? emb[2] : 0.0f,
-                   dim > 3u ? emb[3] : 0.0f, dim > 4u ? emb[4] : 0.0f);
+                   dim,
+                   av_cli_json_f32(emb[0]),
+                   dim > 1u ? av_cli_json_f32(emb[1]) : 0.0f,
+                   dim > 2u ? av_cli_json_f32(emb[2]) : 0.0f,
+                   dim > 3u ? av_cli_json_f32(emb[3]) : 0.0f,
+                   dim > 4u ? av_cli_json_f32(emb[4]) : 0.0f);
         }
         free(emb); free(pcm);
         q4_av_campp_close(cam);
@@ -365,9 +394,15 @@ int main(int argc, char **argv) {
             printf("{\"n_faces\":%u,\"faces\":[", nd);
             for (uint32_t i = 0u; i < nd; i++) {
                 printf("%s{\"x\":%.4f,\"y\":%.4f,\"w\":%.4f,\"h\":%.4f,\"score\":%.6f,\"lm\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]}",
-                       i ? "," : "", dets[i].x, dets[i].y, dets[i].w, dets[i].h, dets[i].score,
-                       dets[i].lm[0], dets[i].lm[1], dets[i].lm[2], dets[i].lm[3], dets[i].lm[4],
-                       dets[i].lm[5], dets[i].lm[6], dets[i].lm[7], dets[i].lm[8], dets[i].lm[9]);
+                       i ? "," : "",
+                       av_cli_json_f32(dets[i].x), av_cli_json_f32(dets[i].y),
+                       av_cli_json_f32(dets[i].w), av_cli_json_f32(dets[i].h),
+                       av_cli_json_f32(dets[i].score),
+                       av_cli_json_f32(dets[i].lm[0]), av_cli_json_f32(dets[i].lm[1]),
+                       av_cli_json_f32(dets[i].lm[2]), av_cli_json_f32(dets[i].lm[3]),
+                       av_cli_json_f32(dets[i].lm[4]), av_cli_json_f32(dets[i].lm[5]),
+                       av_cli_json_f32(dets[i].lm[6]), av_cli_json_f32(dets[i].lm[7]),
+                       av_cli_json_f32(dets[i].lm[8]), av_cli_json_f32(dets[i].lm[9]));
             }
             printf("]}\n");
         }
@@ -399,10 +434,10 @@ int main(int argc, char **argv) {
         }
         float *pcm = NULL; size_t n_pcm = 0u;
         if (!load_wav_16k(wav_path, &pcm, &n_pcm)) { free(crops); fprintf(stderr, "Failed reading wav\n"); return 1; }
-        size_t s0 = ((size_t)start_ms * 16000u) / 1000u;
-        size_t s1 = s0 + (size_t)nf * 640u;
+        size_t s0 = av_cli_ms_to_16k(start_ms, n_pcm);
         if (s0 >= n_pcm) s0 = 0u;
-        if (s1 > n_pcm) s1 = n_pcm;
+        const uint64_t span = (uint64_t)nf * 640ULL;
+        size_t s1 = (span < (uint64_t)(n_pcm - s0)) ? (s0 + (size_t)span) : n_pcm;
 
         q4_av_lrasd_ctx_t *asd = NULL;
         if (q4_av_lrasd_open(lrasd_path, verify_sha, n_threads, &asd, err, sizeof(err)) != Q4_AUD_OK) {
@@ -415,7 +450,7 @@ int main(int argc, char **argv) {
         int rc = fscores ? q4_av_lrasd_score_track(asd, crops, nf, pcm + s0, s1 - s0, fscores, &mean_sc) : Q4_AUD_ERR_OOM;
         if (rc == Q4_AUD_OK) {
             if (dump_f32_path && !write_f32_file(dump_f32_path, fscores, nf)) rc = Q4_AUD_ERR_IO;
-            printf("{\"n_frames\":%u,\"mean_score\":%.6f}\n", nf, mean_sc);
+            printf("{\"n_frames\":%u,\"mean_score\":%.6f}\n", nf, av_cli_json_f32(mean_sc));
         }
         free(fscores); free(crops); free(pcm);
         q4_av_lrasd_close(asd);
@@ -499,10 +534,10 @@ int main(int argc, char **argv) {
             size_t nf_sz = bsz / fbytes;
             if (nf_sz > (size_t)AV_CLI_MAX_FRAMES) nf_sz = (size_t)AV_CLI_MAX_FRAMES;
             const uint32_t nf = (uint32_t)nf_sz;
-            size_t a0 = ((size_t)bursts[bi].t_ms * 16000u) / 1000u;
-            size_t a1 = a0 + (size_t)nf * 640u;
+            size_t a0 = av_cli_ms_to_16k(bursts[bi].t_ms, n_pcm);
             if (a0 >= n_pcm) a0 = 0u;
-            if (a1 > n_pcm) a1 = n_pcm;
+            const uint64_t bspan = (uint64_t)nf * 640ULL;
+            size_t a1 = (bspan < (uint64_t)(n_pcm - a0)) ? (a0 + (size_t)bspan) : n_pcm;
             if (q4_av_attribute_burst(yn, asd, raw, nf, bursts[bi].w, bursts[bi].h, bursts[bi].ch, is_bgr,
                                       pcm + a0, a1 - a0, bursts[bi].speaker_id, &burst_res[n_burst_res]) == Q4_AUD_OK) {
                 n_burst_res++;
@@ -581,18 +616,23 @@ int main(int argc, char **argv) {
         fmt_mmss(t->start_ms, s_mm);
         fmt_mmss(t->end_ms, e_mm);
         char line[320];
-        size_t lp = (size_t)snprintf(line, sizeof(line), "[%s-%s | Speaker %u", s_mm, e_mm, t->speaker_id);
+        size_t lp = 0u;
+        int nw = snprintf(line, sizeof(line), "[%s-%s | Speaker %u", s_mm, e_mm, t->speaker_id);
+        lp = (nw > 0 && (size_t)nw < sizeof(line)) ? (size_t)nw : sizeof(line);
         if (t->visual_pos[0] && t->visual_x_pct >= 0 && lp < sizeof(line)) {
-            lp += (size_t)snprintf(line + lp, sizeof(line) - lp, " (%s, x=%d%%)", t->visual_pos, t->visual_x_pct);
+            nw = snprintf(line + lp, sizeof(line) - lp, " (%s, x=%d%%)", t->visual_pos, t->visual_x_pct);
+            lp = (nw > 0 && (size_t)nw < sizeof(line) - lp) ? (lp + (size_t)nw) : sizeof(line);
         }
         if (t->events[0] && lp < sizeof(line)) {
-            lp += (size_t)snprintf(line + lp, sizeof(line) - lp, " | event: %s", t->events);
+            nw = snprintf(line + lp, sizeof(line) - lp, " | event: %s", t->events);
+            lp = (nw > 0 && (size_t)nw < sizeof(line) - lp) ? (lp + (size_t)nw) : sizeof(line);
         }
         if (t->prosody.delivery[0] && lp < sizeof(line)) {
-            lp += (size_t)snprintf(line + lp, sizeof(line) - lp, " | prosody: %s (%.1f dB)",
-                                   t->prosody.delivery, av_cli_json_f32(t->prosody.snr_db));
+            nw = snprintf(line + lp, sizeof(line) - lp, " | prosody: %s (%.1f dB)",
+                          t->prosody.delivery, av_cli_json_f32(t->prosody.snr_db));
+            lp = (nw > 0 && (size_t)nw < sizeof(line) - lp) ? (lp + (size_t)nw) : sizeof(line);
         }
-        if (lp < sizeof(line)) snprintf(line + lp, sizeof(line) - lp, "]");
+        if (lp < sizeof(line)) (void)snprintf(line + lp, sizeof(line) - lp, "]");
 
         fprintf(jfp, "    {\"start_ms\":%u,\"end_ms\":%u,\"speaker_id\":%u,\"speech_prob\":%.4f,"
                      "\"rms_db\":%.2f,\"snr_db\":%.2f,\"z_score\":%.2f,\"snr_suppressed\":%s,"

@@ -4979,6 +4979,151 @@ static void test_v41_waraqa_stem_regression_and_parity(void) {
     q4_ocr_tpool_destroy(p4);
 }
 
+static void test_v42_issue_301_ocr_regressions(void) {
+    printf("[test] 4k. #301 OCR pad_right wrap, Q8 DBNet shape/K mismatch & rotate_expand UB...\n");
+
+    /* 4k-1. [P0] pad_right 32-bit wrap & header bounds */
+    {
+        q4ocr_header_t h;
+        memset(&h, 0, sizeof(h));
+        memcpy(h.magic, Q4OCR_MAGIC_STR, 8u);
+        h.version          = Q4OCR_VERSION_1;
+        h.flags            = Q4OCR_FLAG_HAS_SHA256 | Q4OCR_FLAG_HAS_READER;
+        h.line_height      = 64u;
+        h.max_width        = 2048u;
+        h.pad_right        = 16u;
+        h.d_model          = 256u;
+        h.n_heads          = 4u;
+        h.n_layers         = 1u;
+        h.ffn_dim          = 512u;
+        h.alphabet_count   = 3u;
+        h.n_classes        = 4u;
+        h.ln_eps           = 1e-5f;
+        h.db_std[0]        = 1.0f; h.db_std[1] = 1.0f; h.db_std[2] = 1.0f;
+        h.db_num_slots     = 4u;
+        h.db_output_slot   = 1u;
+        h.alphabet_offset  = sizeof(h);
+        h.alphabet_bytes   = 16u;
+        h.tensors_offset   = sizeof(h) + 16u;
+        h.db_ops_offset    = sizeof(h) + 16u;
+        h.total_file_bytes = sizeof(h) + 16u + Q4OCR_SHA256_BYTES;
+
+        CHECK(q4_ocr_validate_header(&h, h.total_file_bytes) == Q4_OCR_OK,
+              "#301[P0] baseline valid .q4ocr header passes validation");
+
+        h.pad_right = 0xFFFFFF3Cu;
+        const int r_wrap1 = q4_ocr_validate_header(&h, h.total_file_bytes);
+        h.pad_right = 0xFFFFFF38u;
+        const int r_wrap2 = q4_ocr_validate_header(&h, h.total_file_bytes);
+        h.pad_right = 257u;
+        const int r_hi    = q4_ocr_validate_header(&h, h.total_file_bytes);
+        h.pad_right = 16u;
+        h.max_width = 8193u;
+        const int r_mw    = q4_ocr_validate_header(&h, h.total_file_bytes);
+        h.max_width = 2048u;
+        h.line_height = 1032u;
+        const int r_lh    = q4_ocr_validate_header(&h, h.total_file_bytes);
+        CHECK(r_wrap1 == Q4_OCR_ERR_FORMAT && r_wrap2 == Q4_OCR_ERR_FORMAT &&
+              r_hi == Q4_OCR_ERR_FORMAT && r_mw == Q4_OCR_ERR_FORMAT &&
+              r_lh == Q4_OCR_ERR_FORMAT,
+              "#301[P0] q4_ocr_validate_header rejects wrapping/oversized pad_right, max_width & line_height");
+
+        uint32_t w_arr[2] = { 200u, 200u }, ord[2] = { 0u, 0u };
+        q4_ocr_width_bucket_t bks[2];
+        const uint32_t nb_w1 = q4_ocr_plan_width_buckets(w_arr, 2u, 0xFFFFFF3Cu, 64u, 256u, 512u,
+                                                         NULL, Q4_OCR_DSP_MAX_SCRATCH_BYTES, ord, bks, 2u);
+        const uint32_t nb_w2 = q4_ocr_plan_width_buckets(w_arr, 2u, 0xFFFFFF38u, 64u, 256u, 512u,
+                                                         NULL, Q4_OCR_DSP_MAX_SCRATCH_BYTES, ord, bks, 2u);
+        CHECK(nb_w1 == 0u && nb_w2 == 0u,
+              "#301[P0] q4_ocr_plan_width_buckets rejects wrapping pad_right without 32-bit overflow");
+    }
+
+    /* 4k-2. [P0] DBNet Conv2D Q8_ROW shape[0]/K mismatch rejected fail-closed (no packed arena over-read) */
+    {
+        char p_mod[256];
+        snprintf(p_mod, sizeof(p_mod), "/tmp/q4ocr_issue301_q8_%ld.q4ocr", (long)getpid());
+        synth_q4ocr_cfg_t cfg = { false, 4u, 1u, 1.0f, false, 0 };
+        bool ok_setup = write_synth_q4ocr(p_mod, &cfg);
+        bool mismatch_rejected = false;
+        if (ok_setup) {
+            /* Mutate db.w0 (3->1, 1x1) in-place to Q8_ROW with shape[0]=32 (mismatch vs op->out_c=1)
+             * and recompute trailing SHA-256 so file opens cleanly, then run DBNet! */
+            FILE *fp = fopen(p_mod, "rb");
+            uint8_t *buf = NULL;
+            long fsz = 0;
+            if (fp) {
+                fseek(fp, 0, SEEK_END);
+                fsz = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                if (fsz > (long)(sizeof(q4ocr_header_t) + Q4OCR_SHA256_BYTES)) {
+                    buf = (uint8_t *)malloc((size_t)fsz);
+                    if (buf && fread(buf, 1u, (size_t)fsz, fp) != (size_t)fsz) { free(buf); buf = NULL; }
+                }
+                fclose(fp);
+            }
+            if (buf) {
+                q4ocr_header_t hdr;
+                memcpy(&hdr, buf, sizeof(hdr));
+                q4ocr_tensor_desc_t *tds = (q4ocr_tensor_desc_t *)(buf + hdr.tensors_offset);
+                q4ocr_db_op_t *ops       = (q4ocr_db_op_t *)(buf + hdr.db_ops_offset);
+                if (hdr.db_op_count > 0u && ops[0].w_idx >= 0 && (uint32_t)ops[0].w_idx < hdr.tensor_count) {
+                    q4ocr_tensor_desc_t *wt = &tds[ops[0].w_idx];
+                    /* Original FP32 tensor had 3*4=12 bytes (>=3 bytes for Q8), make it Q8_ROW with
+                     * mismatched shape[0]=2 (op->out_c=1) & data_bytes=12 (w_need=3) */
+                    wt->dtype       = Q4OCR_DTYPE_Q8_ROW;
+                    wt->shape[0]    = 2u;
+                    wt->scale_off   = wt->data_off;
+                    wt->scale_bytes = 8u;
+                    /* Re-sign trailing SHA-256 */
+                    const size_t body_sz = (size_t)fsz - Q4OCR_SHA256_BYTES;
+                    q4_ocr_sha256(buf, body_sz, buf + body_sz);
+                    FILE *fw = fopen(p_mod, "wb");
+                    if (fw) { (void)fwrite(buf, 1u, (size_t)fsz, fw); fclose(fw); }
+                }
+                free(buf);
+
+                q4_ocr_engine_t *eng = NULL;
+                int irc = q4_ocr_init(p_mod, 2, &eng);
+                if (irc == Q4_OCR_OK && eng) {
+                    uint8_t pg[32 * 32 * 4];
+                    memset(pg, 220, sizeof(pg));
+                    q4_ocr_page_result_t pr;
+                    int prc = q4_ocr_recognize_page_rgba(eng, pg, 32u, 32u, false, &pr);
+                    mismatch_rejected = (prc == Q4_OCR_ERR_FORMAT);
+                    q4_ocr_page_result_free(&pr);
+                    q4_ocr_destroy(eng);
+                } else if (irc == Q4_OCR_ERR_FORMAT) {
+                    mismatch_rejected = true;
+                }
+            }
+            (void)remove(p_mod);
+        }
+        CHECK(ok_setup && mismatch_rejected,
+              "#301[P0] DBNet Q8_ROW shape[0]/data_bytes mismatch fails closed with Q4_OCR_ERR_FORMAT");
+    }
+
+    /* 4k-3. [P2] q4_ocr_rotate_gray_deg_expand: 135/180/225/-180 deg & NaN/Inf safe (0 float->uint UB) */
+    {
+        uint8_t src[16 * 12];
+        memset(src, 128, sizeof(src));
+        const float angles[5] = { 135.0f, 180.0f, 225.0f, 270.0f, -180.0f };
+        bool rot_ok = true;
+        for (int i = 0; i < 5; i++) {
+            uint8_t *dst = NULL;
+            uint32_t dw = 0u, dh = 0u;
+            int r = q4_ocr_rotate_gray_deg_expand(src, 16u, 12u, angles[i], 255u, &dst, &dw, &dh);
+            if (r != Q4_OCR_OK || !dst || dw < 16u || dh < 12u) rot_ok = false;
+            free(dst);
+        }
+        uint8_t *bad_dst = NULL;
+        uint32_t bw = 0u, bh = 0u;
+        const int r_nan = q4_ocr_rotate_gray_deg_expand(src, 16u, 12u, NAN, 0u, &bad_dst, &bw, &bh);
+        const int r_inf = q4_ocr_rotate_gray_deg_expand(src, 16u, 12u, INFINITY, 0u, &bad_dst, &bw, &bh);
+        CHECK(rot_ok && r_nan == Q4_OCR_ERR_ARG && r_inf == Q4_OCR_ERR_ARG && bad_dst == NULL,
+              "#301[P2] q4_ocr_rotate_gray_deg_expand handles 135/180/225/270/-180 deg & rejects NaN/Inf with 0 UB");
+    }
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -4994,6 +5139,7 @@ int main(void) {
     test_community_209_175_172_hardening();
     test_v41_lossless_zero_ulp_perf_parity();
     test_v41_waraqa_stem_regression_and_parity();
+    test_v42_issue_301_ocr_regressions();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

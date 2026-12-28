@@ -105,19 +105,19 @@ Q4_DF_FLAG_GATE_UP_INTERLEAVED_64: int = 1 << 8
 Q4_TFLAG_GATE_UP_INTERLEAVED_64: int = 1 << 12
 
 # Additive V8 tensor IDs for `.q4d` v8 directory (strictly disjoint from canonical
-# colab_quantize_qwen4_hvx._map_df_tid core IDs 100..120!)
-Q4_TID_DF_V8_TAP_NORMS: int = 121
-Q4_TID_DF_V8_TAP_GATE_W: int = 122
-Q4_TID_DF_V8_TAP_GATE_B: int = 123
-Q4_TID_DF_V8_FUSION_GATE_PROJ: int = 124
-Q4_TID_DF_V8_CONF_NORM: int = 125
-Q4_TID_DF_V8_CONF_IN_W: int = 126
-Q4_TID_DF_V8_CONF_IN_B: int = 127
-Q4_TID_DF_V8_CONF_OUT_W: int = 128
-Q4_TID_DF_V8_CONF_OUT_B: int = 129
-Q4_TID_DF_V8_CONF_CAL_TEMP: int = 130
-Q4_TID_DF_V8_CONF_CAL_BIAS: int = 131
-Q4_TID_DF_V8_MODE_EMBD: int = 132  # M=3 learned mode embeddings [3, D] (12 KiB FP16)
+# include/q4_format.h Q4_TID_DF_* 100..120 and optional 121/122 DRAFT_VOCAB_MAP / EMBED_TOKENS!)
+Q4_TID_DF_V8_TAP_NORMS: int = 123
+Q4_TID_DF_V8_TAP_GATE_W: int = 124
+Q4_TID_DF_V8_TAP_GATE_B: int = 125
+Q4_TID_DF_V8_FUSION_GATE_PROJ: int = 126
+Q4_TID_DF_V8_CONF_NORM: int = 127
+Q4_TID_DF_V8_CONF_IN_W: int = 128
+Q4_TID_DF_V8_CONF_IN_B: int = 129
+Q4_TID_DF_V8_CONF_OUT_W: int = 130
+Q4_TID_DF_V8_CONF_OUT_B: int = 131
+Q4_TID_DF_V8_CONF_CAL_TEMP: int = 132
+Q4_TID_DF_V8_CONF_CAL_BIAS: int = 133
+Q4_TID_DF_V8_MODE_EMBD: int = 134  # M=3 learned mode embeddings [3, D] (12 KiB FP16)
 
 # SM8850 V7 `fq1p5` (592 KiB/exp) real skewed unique-expert occupancy curve u(K)
 # Verbatim anchors from MOONSHOT_100X_CLEAN_SLATE_ARCHITECTURE.md §2.2:
@@ -636,7 +636,7 @@ class Eagle3DFlashV8Net(nn.Module):
         self.norm = nn.Parameter(torch.ones(cfg.hidden_size))
         self.candidate_selector = g4.CandidateSelector(base_cfg)
         self.conf_head = DSparkConfidenceHead(cfg)
-        # M=3 learned mode embeddings ([3, 2048] = 12 KiB FP16, Q4_TID_DF_V8_MODE_EMBD=132).
+        # M=3 learned mode embeddings ([3, 2048] = 12 KiB FP16, Q4_TID_DF_V8_MODE_EMBD=134).
         # Deterministic small symmetry-breaking init prevents mode collapse without perturbing global RNG.
         _gen = torch.Generator().manual_seed(Q4_TID_DF_V8_MODE_EMBD)
         _init_me = torch.randn((cfg.mfd_num_modes, cfg.hidden_size), generator=_gen) * 0.02
@@ -774,7 +774,7 @@ class Eagle3DFlashV8Net(nn.Module):
     ) -> MfdTreeDraftOutput:
         """
         Single-pass `1 + M*d` (`1 + 3x5 = 16`) Multi-Future Drafting forward pass:
-          - Adds learned `mode_embed[m]` (`[M, D]`, `Q4_TID_DF_V8_MODE_EMBD=132`) to each
+          - Adds learned `mode_embed[m]` (`[M, D]`, `Q4_TID_DF_V8_MODE_EMBD=134`) to each
             branch `m`'s `<MASK>` slots.
           - Uses tree-aligned RoPE positions (`anchor_pos + 1..d` per branch), tree-parent
             dynamic conv2 (every branch root taps `anchor`), and branch-isolated attention
@@ -1880,7 +1880,7 @@ def run_cli_self_test(*, interleave_gate_up_64: bool = False) -> int:
         assert man["readback_verification"]["status"] == "PASS"
         assert man["readback_verification"]["gate_up_interleaved_64"] == bool(interleave_gate_up_64)
         by_name = {t["name"]: t for t in man["tensors"]}
-        assert by_name["mode_embed"]["tensor_id"] == Q4_TID_DF_V8_MODE_EMBD == 132
+        assert by_name["mode_embed"]["tensor_id"] == Q4_TID_DF_V8_MODE_EMBD == 134
         if not interleave_gate_up_64:
             q4d_il = Path(td) / "eagle3_dflash_v8_gu64.q4d"
             man_il = export_q4d_v8_bundle(

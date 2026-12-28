@@ -9,12 +9,33 @@
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+#define Q4_IMG_VAE_MAX_LAT_DIM 4096u
+#define Q4_IMG_VAE_MAX_OUT_DIM 16384u
+#define Q4_IMG_VAE_MAX_CH      1024u
+
+static inline bool vae_f32_dims_ok(size_t a, size_t b, size_t c) {
+    if (a == 0u || b == 0u || c == 0u) return false;
+    if (a > SIZE_MAX / b) return false;
+    const size_t ab = a * b;
+    if (ab > SIZE_MAX / c) return false;
+    return (ab * c) <= (SIZE_MAX / sizeof(float));
+}
 
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
@@ -204,7 +225,10 @@ int q4_img_flux2_bn_unpatchify(const float *x_128,
                                uint32_t h,
                                uint32_t w,
                                float *out_32) {
-    if (!x_128 || !out_32 || h == 0u || w == 0u) return Q4_IMG_ERR_ARG;
+    if (!x_128 || !out_32 || h == 0u || w == 0u ||
+        h > Q4_IMG_VAE_MAX_LAT_DIM || w > Q4_IMG_VAE_MAX_LAT_DIM) {
+        return Q4_IMG_ERR_ARG;
+    }
     if (eps <= 0.0f) eps = 1e-4f;
 
     float std_v[128];
@@ -910,6 +934,7 @@ static int wan_conv2d_run(q4_img_fastrpc_t *rpc,
                                            &dsp_io_h, &dsp_io_va, &dsp_io_40) == Q4_IMG_OK &&
                 dsp_io_h && dsp_io_va != 0ULL && !dsp_io_40) {
                 memcpy(dsp_w_h, cw->w_bf16, w_bf16_bytes);
+                q4_img_fastrpc_sync_scratch_write(rpc, Q4_IMG_RPC_SCRATCH_WEIGHT);
                 if (cw->b_f32) memcpy((uint8_t *)dsp_io_h + xa + ya, cw->b_f32, (size_t)C_out * sizeof(float));
                 M_chunk = dsp_m;
                 x_al    = xa;
@@ -966,16 +991,18 @@ static int wan_conv2d_run(q4_img_fastrpc_t *rpc,
         const uint64_t t1 = tm ? q4_img_now_ns() : 0ULL;
 
         if (use_dsp) {
+            q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
             gp.m_tokens = mc;
             uint64_t pc = 0ULL;
             int grc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
-            if (grc == Q4_IMG_ERR_PREEMPTED || grc == Q4_IMG_ERR_YIELDED) {
+            if (grc == Q4_IMG_OK) {
+                q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
+            } else if (grc == Q4_IMG_ERR_PREEMPTED || grc == Q4_IMG_ERR_YIELDED) {
                 free(heap_x_col);
                 free(heap_y_blk);
                 free(w_f32);
                 return grc;
-            }
-            if (grc != Q4_IMG_OK) {
+            } else {
                 /* Seamless CPU fallback on DSP error */
                 use_dsp = false;
                 w_f32 = (float *)malloc((size_t)C_out * K * sizeof(float));
@@ -1066,17 +1093,21 @@ typedef struct wan_mid_attn_job {
     size_t       S;
     uint32_t     C;
     float        scale;
+    _Atomic int  err;
 } wan_mid_attn_job_t;
 
 static void wan_mid_attn_worker(void *arg, uint32_t tid, uint32_t nt) {
-    const wan_mid_attn_job_t *j = (const wan_mid_attn_job_t *)arg;
+    wan_mid_attn_job_t *j = (wan_mid_attn_job_t *)arg;
     const size_t S = j->S;
     const uint32_t C = j->C;
     const size_t q0 = (S * tid) / nt;
     const size_t q1 = (S * (tid + 1u)) / nt;
     if (q0 >= q1) return;
     float *scores = (float *)malloc(S * sizeof(float));
-    if (!scores) return;
+    if (!scores) {
+        atomic_store_explicit(&j->err, Q4_IMG_ERR_OOM, memory_order_release);
+        return;
+    }
 
     for (size_t qi = q0; qi < q1; qi++) {
         const float *qh = j->Q + qi * C;
@@ -1145,9 +1176,15 @@ static int wan_mid_attn_run(q4_img_fastrpc_t *rpc, const wan_attn_w_t *a,
     }
     free(qkv);
 
-    wan_mid_attn_job_t maj = { Q, K, V, O, S, C, 1.0f / sqrtf((float)C) };
+    wan_mid_attn_job_t maj = { Q, K, V, O, S, C, 1.0f / sqrtf((float)C), 0 };
+    atomic_init(&maj.err, Q4_IMG_OK);
     q4_img_parallel_run((S >= 64u) ? 8u : 1u, wan_mid_attn_worker, &maj);
     free(Q); free(K); free(V);
+    const int werr = atomic_load_explicit(&maj.err, memory_order_acquire);
+    if (werr != Q4_IMG_OK) {
+        free(O); free(o_ch);
+        return werr;
+    }
 
     for (uint32_t c = 0u; c < C; c++) {
         float *dst = o_ch + (size_t)c * S;
@@ -1623,6 +1660,7 @@ static int wan_downsample_2x_conv(q4_img_fastrpc_t *rpc,
                                            &dsp_io_h, &dsp_io_va, &dsp_io_40) == Q4_IMG_OK &&
                 dsp_io_h && dsp_io_va != 0ULL && !dsp_io_40) {
                 memcpy(dsp_w_h, cw->w_bf16, w_bf16_bytes);
+                q4_img_fastrpc_sync_scratch_write(rpc, Q4_IMG_RPC_SCRATCH_WEIGHT);
                 if (cw->b_f32) memcpy((uint8_t *)dsp_io_h + xa + ya, cw->b_f32, (size_t)C_out * sizeof(float));
                 M_chunk = dsp_m; x_al = xa; y_al = ya; b_al = ba; use_dsp = true;
             }
@@ -1669,14 +1707,16 @@ static int wan_downsample_2x_conv(q4_img_fastrpc_t *rpc,
         const uint64_t t1 = tm ? q4_img_now_ns() : 0ULL;
 
         if (use_dsp) {
+            q4_img_fastrpc_sync_scratch_rw(rpc, Q4_IMG_RPC_SCRATCH_ACT);
             gp.m_tokens = mc;
             uint64_t pc = 0ULL;
             int grc = q4_img_fastrpc_gemm(rpc, &gp, &pc);
-            if (grc == Q4_IMG_ERR_PREEMPTED || grc == Q4_IMG_ERR_YIELDED) {
+            if (grc == Q4_IMG_OK) {
+                q4_img_fastrpc_sync_scratch_read(rpc, Q4_IMG_RPC_SCRATCH_ACT);
+            } else if (grc == Q4_IMG_ERR_PREEMPTED || grc == Q4_IMG_ERR_YIELDED) {
                 free(w_f32); free(heap_xc); free(heap_yb); free(y_chw);
                 return grc;
-            }
-            if (grc != Q4_IMG_OK) {
+            } else {
                 /* Fallback cleanly to CPU SGEMM for remaining chunks */
                 use_dsp = false;
                 w_f32 = (float *)malloc((size_t)C_out * K * sizeof(float));
@@ -2459,9 +2499,15 @@ static int flux2_mid_attn_run(q4_img_fastrpc_t *rpc, const flux2_decoder_t *d,
     }
     free(q_chw); free(k_chw); free(v_chw);
 
-    wan_mid_attn_job_t maj = { Q, K, V, O, S, C, 1.0f / sqrtf((float)C) };
+    wan_mid_attn_job_t maj = { Q, K, V, O, S, C, 1.0f / sqrtf((float)C), 0 };
+    atomic_init(&maj.err, Q4_IMG_OK);
     q4_img_parallel_run((S >= 64u) ? 8u : 1u, wan_mid_attn_worker, &maj);
     free(Q); free(K); free(V);
+    const int werr = atomic_load_explicit(&maj.err, memory_order_acquire);
+    if (werr != Q4_IMG_OK) {
+        free(O);
+        return werr;
+    }
 
     float *o_chw = (float *)malloc((size_t)C * S * sizeof(float));
     if (!o_chw) { free(O); return Q4_IMG_ERR_OOM; }
@@ -2487,8 +2533,19 @@ int q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
                                        float *out_rgb_f32,
                                        q4_img_vae_timing_t *out_timing) {
     if (out_timing) memset(out_timing, 0, sizeof(*out_timing));
-    if (!vae_file || !latents_chw || !out_rgb_f32 || h_lat == 0u || w_lat == 0u) {
+    if (!vae_file || !latents_chw || !out_rgb_f32 || h_lat == 0u || w_lat == 0u ||
+        h_lat > Q4_IMG_VAE_MAX_LAT_DIM || w_lat > Q4_IMG_VAE_MAX_LAT_DIM) {
         return Q4_IMG_ERR_ARG;
+    }
+    const uint32_t max_in = apply_bn_unpatchify ? (Q4_IMG_VAE_MAX_OUT_DIM / 16u)
+                                                : (Q4_IMG_VAE_MAX_OUT_DIM / 8u);
+    if (h_lat > max_in || w_lat > max_in) {
+        return Q4_IMG_ERR_ARG;
+    }
+    if (apply_bn_unpatchify &&
+        (vae_file->vae_bn_mean != NULL || vae_file->vae_bn_var != NULL) &&
+        vae_file->hdr.vae_bn_channels < 128u) {
+        return Q4_IMG_ERR_FORMAT;
     }
 
     flux2_decoder_t *d = NULL;
@@ -2501,9 +2558,16 @@ int q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
 
     uint32_t H = apply_bn_unpatchify ? (h_lat * 2u) : h_lat;
     uint32_t W = apply_bn_unpatchify ? (w_lat * 2u) : w_lat;
-    const size_t sp0 = (size_t)H * (size_t)W;
+    if (!vae_f32_dims_ok(32u, (size_t)H, (size_t)W) ||
+        !vae_f32_dims_ok((size_t)C3, (size_t)H, (size_t)W)) {
+        flux2_decoder_free(d);
+        return Q4_IMG_ERR_OOM;
+    }
+    const size_t sp0       = (size_t)H * (size_t)W;
+    const size_t z32_bytes = 32u * sp0 * sizeof(float);
+    const size_t cur_bytes = (size_t)C3 * sp0 * sizeof(float);
 
-    float *z32 = (float *)malloc(32u * sp0 * sizeof(float));
+    float *z32 = (float *)malloc(z32_bytes);
     if (!z32) { flux2_decoder_free(d); return Q4_IMG_ERR_OOM; }
 
     if (apply_bn_unpatchify) {
@@ -2511,13 +2575,13 @@ int q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
                                         1e-4f, h_lat, w_lat, z32);
         if (rc != Q4_IMG_OK) { free(z32); flux2_decoder_free(d); return rc; }
     } else {
-        memcpy(z32, latents_chw, 32u * sp0 * sizeof(float));
+        memcpy(z32, latents_chw, z32_bytes);
     }
 
     /* Optional post_quant_conv (32 -> 32, 1x1) */
     float *z_post = z32;
     if (d->L.has_post_quant) {
-        z_post = (float *)malloc(32u * sp0 * sizeof(float));
+        z_post = (float *)malloc(z32_bytes);
         if (!z_post) { free(z32); flux2_decoder_free(d); return Q4_IMG_ERR_OOM; }
         rc = wan_conv2d_run(rpc, &d->post_quant, z32, NULL, z_post, H, W, out_timing);
         free(z32);
@@ -2525,8 +2589,8 @@ int q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
     }
 
     /* decoder.conv_in (32 -> C3, 3x3) */
-    float *cur = (float *)malloc((size_t)C3 * sp0 * sizeof(float));
-    float *nxt = (float *)malloc((size_t)C3 * sp0 * sizeof(float));
+    float *cur = (float *)malloc(cur_bytes);
+    float *nxt = (float *)malloc(cur_bytes);
     if (!cur || !nxt) {
         free(z_post); free(cur); free(nxt); flux2_decoder_free(d);
         return Q4_IMG_ERR_OOM;
@@ -2736,11 +2800,17 @@ int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
                                uint32_t out_h,
                                uint8_t *out_rgb_u8) {
     if (!latents_hwc || !out_rgb_u8 || w_lat == 0u || h_lat == 0u ||
-        c_lat == 0u || out_w == 0u || out_h == 0u) {
+        c_lat == 0u || out_w == 0u || out_h == 0u ||
+        w_lat > Q4_IMG_VAE_MAX_LAT_DIM || h_lat > Q4_IMG_VAE_MAX_LAT_DIM ||
+        c_lat > Q4_IMG_VAE_MAX_CH ||
+        out_w > Q4_IMG_VAE_MAX_OUT_DIM || out_h > Q4_IMG_VAE_MAX_OUT_DIM) {
         return Q4_IMG_ERR_ARG;
     }
 
     /* Convert HWC -> CHW */
+    if (!vae_f32_dims_ok((size_t)c_lat, (size_t)h_lat, (size_t)w_lat)) {
+        return Q4_IMG_ERR_OOM;
+    }
     const size_t lsp = (size_t)h_lat * (size_t)w_lat;
     float *chw = (float *)malloc((size_t)c_lat * lsp * sizeof(float));
     if (!chw) return Q4_IMG_ERR_OOM;
@@ -2755,9 +2825,22 @@ int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
     }
 
     if (c_lat == 128u && vae_file && q4_img_flux2_vae_file_valid(vae_file)) {
+        if ((vae_file->vae_bn_mean != NULL || vae_file->vae_bn_var != NULL) &&
+            vae_file->hdr.vae_bn_channels < 128u) {
+            free(chw);
+            return Q4_IMG_ERR_FORMAT;
+        }
+        if (h_lat > Q4_IMG_VAE_MAX_OUT_DIM / 16u || w_lat > Q4_IMG_VAE_MAX_OUT_DIM / 16u) {
+            free(chw);
+            return Q4_IMG_ERR_ARG;
+        }
         const uint32_t dec_h = h_lat * 16u;
         const uint32_t dec_w = w_lat * 16u;
-        const size_t   dsp   = (size_t)dec_h * (size_t)dec_w;
+        if (!vae_f32_dims_ok(3u, (size_t)dec_h, (size_t)dec_w)) {
+            free(chw);
+            return Q4_IMG_ERR_OOM;
+        }
+        const size_t dsp = (size_t)dec_h * (size_t)dec_w;
         float *rgb_f32 = (float *)malloc(3u * dsp * sizeof(float));
         if (!rgb_f32) { free(chw); return Q4_IMG_ERR_OOM; }
         int rc = q4_img_flux2_vae_decode_rgb_f32_ex(vae_file, rpc, chw, h_lat, w_lat,
@@ -2788,7 +2871,19 @@ int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
     uint32_t work_c = c_lat, work_h = h_lat, work_w = w_lat;
     bool flux2_unpatched = false;
     if (c_lat == 128u && vae_file && vae_file->hdr.arch_id == (uint32_t)Q4_IMG_ARCH_VAE_FLUX2) {
-        float *u32 = (float *)malloc((size_t)32u * (h_lat * 2u) * (w_lat * 2u) * sizeof(float));
+        if ((vae_file->vae_bn_mean != NULL || vae_file->vae_bn_var != NULL) &&
+            vae_file->hdr.vae_bn_channels < 128u) {
+            free(chw);
+            return Q4_IMG_ERR_FORMAT;
+        }
+        const uint32_t uh = h_lat * 2u;
+        const uint32_t uw = w_lat * 2u;
+        if (uh > Q4_IMG_VAE_MAX_OUT_DIM || uw > Q4_IMG_VAE_MAX_OUT_DIM ||
+            !vae_f32_dims_ok(32u, (size_t)uh, (size_t)uw)) {
+            free(chw);
+            return Q4_IMG_ERR_OOM;
+        }
+        float *u32 = (float *)malloc(32u * (size_t)uh * (size_t)uw * sizeof(float));
         if (!u32) { free(chw); return Q4_IMG_ERR_OOM; }
         int brc = q4_img_flux2_bn_unpatchify(chw, vae_file->vae_bn_mean, vae_file->vae_bn_var,
                                              1e-4f, h_lat, w_lat, u32);
@@ -2796,8 +2891,8 @@ int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
         if (brc != Q4_IMG_OK) { free(u32); return brc; }
         work_chw = u32;
         work_c   = 32u;
-        work_h   = h_lat * 2u;
-        work_w   = w_lat * 2u;
+        work_h   = uh;
+        work_w   = uw;
         flux2_unpatched = true;
     }
 
@@ -2805,9 +2900,19 @@ int q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
                    out_h >= work_h && (out_h % work_h) == 0u &&
                    (out_w / work_w) == (out_h / work_h))
                 ? (out_w / work_w) : 8u;
+    if (sf == 0u ||
+        work_h > Q4_IMG_VAE_MAX_OUT_DIM / sf ||
+        work_w > Q4_IMG_VAE_MAX_OUT_DIM / sf) {
+        free(work_chw);
+        return Q4_IMG_ERR_ARG;
+    }
     const uint32_t dec_h = work_h * sf;
     const uint32_t dec_w = work_w * sf;
-    float *rgb_f32 = (float *)malloc((size_t)3u * dec_h * dec_w * sizeof(float));
+    if (!vae_f32_dims_ok(3u, (size_t)dec_h, (size_t)dec_w)) {
+        free(work_chw);
+        return Q4_IMG_ERR_OOM;
+    }
+    float *rgb_f32 = (float *)malloc(3u * (size_t)dec_h * (size_t)dec_w * sizeof(float));
     if (!rgb_f32) {
         free(work_chw);
         return Q4_IMG_ERR_OOM;
@@ -3314,10 +3419,29 @@ static int write_png_common(const char *path,
     zpos += 4u;
     free(raw);
 
+    static _Atomic uint64_t g_png_tmp_seq = 0ULL;
     char tmp_path[640];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-    FILE *fp = fopen(tmp_path, "wb");
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        const uint64_t seq = atomic_fetch_add_explicit(&g_png_tmp_seq, 1ULL, memory_order_relaxed);
+        int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                          path, (long)getpid(), (unsigned long long)seq);
+        if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+            free(zbuf);
+            return Q4_IMG_ERR_ARG;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        free(zbuf);
+        return Q4_IMG_ERR_IO;
+    }
+    FILE *fp = fdopen(fd, "wb");
     if (!fp) {
+        close(fd);
+        (void)unlink(tmp_path);
         free(zbuf);
         return Q4_IMG_ERR_IO;
     }

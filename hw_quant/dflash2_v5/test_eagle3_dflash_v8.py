@@ -363,11 +363,12 @@ class TestEagle3DFlashV8(unittest.TestCase):
                 self.assertEqual(by_name["layers.0.mlp_conv.base_kernel"]["tensor_id"], 116)
                 self.assertEqual(by_name["layers.0.mlp_conv.kernel_projection.weight"]["tensor_id"], 117)
                 self.assertEqual(by_name["mode_embed"]["tensor_id"], e3v8.Q4_TID_DF_V8_MODE_EMBD)
-                self.assertEqual(by_name["mode_embed"]["tensor_id"], 132)
+                self.assertEqual(by_name["mode_embed"]["tensor_id"], 134)
+                self.assertEqual(by_name["fusion.tap_norms"]["tensor_id"], 123)
                 self.assertEqual(by_name["mode_embed"]["shape"], [3, cfg.hidden_size])
                 self.assertEqual(man["mfd_tree"]["num_modes"], 3)
                 self.assertEqual(man["mfd_tree"]["branch_depth"], 5)
-                self.assertEqual(man["mfd_tree"]["mode_embed_tid"], 132)
+                self.assertEqual(man["mfd_tree"]["mode_embed_tid"], 134)
 
                 # Ensure w4_g64 codebook pack is strictly smaller than q8_g64
                 if cb_qt == "w4_g64":
@@ -393,7 +394,8 @@ class TestEagle3DFlashV8(unittest.TestCase):
         self.assertEqual(full_cfg.mfd_num_modes, 3)
         self.assertEqual(full_cfg.mfd_branch_depth, 5)
         self.assertEqual(full_cfg.mfd_num_modes * full_cfg.hidden_size * 2, 12288)
-        self.assertEqual(e3v8.Q4_TID_DF_V8_MODE_EMBD, 132)
+        self.assertEqual(e3v8.Q4_TID_DF_V8_TAP_NORMS, 123)
+        self.assertEqual(e3v8.Q4_TID_DF_V8_MODE_EMBD, 134)
 
         cfg = _make_mini_cfg(block_size=16)
         net = _init_realistic_mini_net(cfg, seed=505)

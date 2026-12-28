@@ -3296,6 +3296,73 @@ static void test_community_reflex_bugfixes(void) {
     unlink(path);
 }
 
+static void test_v42_issue_301_reflex_regressions(void) {
+    printf("[test] 20. #301 Reflex mandatory SHA-256 fail-closed & prefill pos+n_tokens wrap...\n");
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/q4rf_issue301_%ld.q4rf", (long)getpid());
+    const tiny_q4rf_spec_t spec = { 200u, Q4_RF_QWEN35_EOS_TOKEN_ID, false, 0 };
+    uint32_t vmap[200];
+    CHECK(write_tiny_custom_q4rf(path, &spec, vmap) == 0, "#301 write Q4RF test model");
+
+    /* 20a. [P2] q4_reflex_prefill with n_tokens causing uint32_t wrap (pos + n_tokens == 0) */
+    {
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.num_threads   = 2u;
+        cfg.verify_sha256 = true;
+        q4_reflex_engine_t *eng = NULL;
+        char err[256] = {0};
+        CHECK(q4_reflex_open(path, &cfg, &eng, err, sizeof(err)) == Q4_RF_OK && eng != NULL,
+              "#301 open valid Q4RF for prefill wrap check");
+        if (eng) {
+            const int32_t prompt[2] = { (int32_t)vmap[1], (int32_t)vmap[2] };
+            CHECK(q4_reflex_prefill(eng, prompt, 2u, NULL, 0u) == Q4_RF_OK,
+                  "#301 initial 2-token prefill succeeds (pos == 2)");
+            /* n_tokens = UINT32_MAX - 1u => 2u + (UINT32_MAX - 1u) wraps to 0u <= max_ctx! */
+            const int r_wrap = q4_reflex_prefill(eng, prompt, UINT32_MAX - 1u, NULL, 0u);
+            /* Confirm live KV/GDN state was NOT mutated or desynced */
+            int32_t next_tok = -1;
+            const int r_step = q4_reflex_step(eng, prompt[0], NULL, NULL, 0u, &next_tok);
+            CHECK(r_wrap == Q4_RF_ERR_CTX && r_step == Q4_RF_OK && next_tok >= 0,
+                  "#301[P2] q4_reflex_prefill rejects pos+n_tokens wrap with ERR_CTX without mutating state");
+            q4_reflex_close(eng);
+        }
+    }
+
+    /* 20b. [P1] Clearing Q4_RF_FLAG_HAS_PAYLOAD_SHA256 & updating CRC32 must fail closed when verify_sha256=true */
+    {
+        FILE *fp = fopen(path, "r+b");
+        bool patched = false;
+        if (fp) {
+            q4_rf_header_t h;
+            if (fread(&h, 1u, sizeof(h), fp) == sizeof(h)) {
+                h.flags &= ~Q4_RF_FLAG_HAS_PAYLOAD_SHA256;
+                h.header_crc32 = 0u;
+                h.header_crc32 = q4_rf_crc32(0u, &h, offsetof(q4_rf_header_t, header_crc32));
+                if (fseek(fp, 0L, SEEK_SET) == 0 && fwrite(&h, 1u, sizeof(h), fp) == sizeof(h)) {
+                    patched = true;
+                }
+            }
+            fclose(fp);
+        }
+        q4_reflex_cfg_t cfg;
+        q4_reflex_cfg_default(&cfg);
+        cfg.verify_sha256 = true;
+        q4_reflex_engine_t *eng_req = NULL;
+        char err[256] = {0};
+        const int r_req = q4_reflex_open(path, &cfg, &eng_req, err, sizeof(err));
+
+        cfg.verify_sha256 = false;
+        q4_reflex_engine_t *eng_opt = NULL;
+        const int r_opt = q4_reflex_open(path, &cfg, &eng_opt, err, sizeof(err));
+        if (eng_opt) q4_reflex_close(eng_opt);
+        CHECK(patched && r_req == Q4_RF_ERR_SHA256 && eng_req == NULL && r_opt == Q4_RF_OK,
+              "#301[P1] missing Q4_RF_FLAG_HAS_PAYLOAD_SHA256 fails closed (ERR_SHA256) when verify_sha256=true");
+    }
+
+    unlink(path);
+}
+
 int main(void) {
     printf("=== q4-reflex bare-metal ARM64 Tier-0 Reflex Runtime unit tests ===\n");
     test_crc32_multithreaded_tsan();
@@ -3311,6 +3378,7 @@ int main(void) {
     test_fastpath_positive_bilingual_and_calendar();
     test_fastpath_adversarial_negative_and_fuzz();
     test_community_reflex_bugfixes();
+    test_v42_issue_301_reflex_regressions();
     test_live_q4rf_smoke_if_present();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -91,6 +91,21 @@ struct q4_av_ced_ctx_s {
     uint8_t  *alert_mask; /* [n_classes]: 1 if high-priority alert */
 };
 
+#define CED_MAX_FRAMES  65536u
+#define CED_MAX_WINDOWS 65536u
+
+static bool ced_mul_size_ok(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool ced_mul_u32_ok(uint32_t a, uint32_t b, uint32_t *out) {
+    if (a != 0u && b > UINT32_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 static void ced_set_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0u) snprintf(buf, cap, "%s", msg ? msg : "ced error");
 }
@@ -119,7 +134,8 @@ static bool ced_find_mat(const q4_audio_file_t *f, const char *name,
                          uint32_t rows, uint32_t cols,
                          const q4_audio_tensor_entry_t **out_te) {
     const q4_audio_tensor_entry_t *te = q4_aud_find_tensor(f, name);
-    if (!te || te->n_dims != 2u || te->dims[0] != rows || te->dims[1] != cols) return false;
+    if (!te || te->n_dims != 2u || te->dims[0] != rows || te->dims[1] != cols ||
+        !q4_aud_tensor_data(f, te)) return false;
     *out_te = te;
     return true;
 }
@@ -307,14 +323,25 @@ int q4_av_ced_open(const char *q4aud_path,
     ctx->freq_patches     = fpe_te->dims[0];
     ctx->max_time_patches = tpe_te->dims[0];
 
-    if (ctx->sample_rate == 0u || ctx->n_mels == 0u || ctx->n_fft < 16u ||
+    if (ctx->sample_rate == 0u || ctx->n_mels == 0u || ctx->n_mels > 512u ||
+        ctx->n_fft < 16u || ctx->n_fft > 16384u || (ctx->n_fft & (ctx->n_fft - 1u)) != 0u ||
         ctx->win_size == 0u || ctx->win_size > ctx->n_fft || ctx->hop_size == 0u ||
-        ctx->embed_dim == 0u || ctx->depth == 0u || ctx->depth > 64u ||
+        ctx->embed_dim == 0u || ctx->embed_dim > 4096u ||
+        ctx->mlp_dim == 0u || ctx->mlp_dim > 16384u ||
+        ctx->depth == 0u || ctx->depth > 64u ||
         ctx->num_heads == 0u || (ctx->embed_dim % ctx->num_heads) != 0u ||
-        ctx->patch_size == 0u || ctx->patch_stride == 0u ||
+        ctx->patch_size == 0u || ctx->patch_size > 256u || ctx->patch_stride == 0u ||
+        ctx->freq_patches == 0u || ctx->freq_patches > 4096u ||
+        ctx->max_time_patches == 0u || ctx->max_time_patches > 4096u ||
         ctx->n_mels / ctx->patch_size != ctx->freq_patches ||
         ctx->n_classes == 0u || ctx->n_classes > 8192u ||
-        ctx->speech_class_id >= ctx->n_classes) {
+        ctx->speech_class_id >= ctx->n_classes ||
+        !isfinite(ctx->ln_eps) || ctx->ln_eps <= 0.0f ||
+        !isfinite(ctx->out_ln_eps) || ctx->out_ln_eps <= 0.0f ||
+        !isfinite(ctx->log_clamp_min) || ctx->log_clamp_min <= 0.0f ||
+        !isfinite(ctx->speech_vad_threshold) ||
+        !isfinite(ctx->event_threshold) ||
+        !isfinite(ctx->alert_threshold)) {
         ced_set_err(err_buf, err_cap, "q4_av_ced_open: inconsistent geometry parameters");
         q4_av_ced_close(ctx);
         return Q4_AUD_ERR_FORMAT;
@@ -322,7 +349,13 @@ int q4_av_ced_open(const char *q4aud_path,
     ctx->head_dim = ctx->embed_dim / ctx->num_heads;
 
     const size_t n_freqs = (size_t)(ctx->n_fft / 2u + 1u);
-    const uint32_t patch_k = ctx->patch_size * ctx->patch_size;
+    uint32_t patch_k = 0u, qkv_rows = 0u;
+    if (!ced_mul_u32_ok(ctx->patch_size, ctx->patch_size, &patch_k) ||
+        !ced_mul_u32_ok(ctx->embed_dim, 3u, &qkv_rows)) {
+        ced_set_err(err_buf, err_cap, "q4_av_ced_open: geometry multiplication overflow");
+        q4_av_ced_close(ctx);
+        return Q4_AUD_ERR_FORMAT;
+    }
     if (!ced_load_f32(f, "mel.fb", (size_t)ctx->n_mels * n_freqs, &ctx->mel_fb) ||
         !ced_load_f32(f, "mel.window", (size_t)ctx->win_size, &ctx->mel_win) ||
         !ced_load_f32(f, "init_bn.scale", (size_t)ctx->n_mels, &ctx->init_bn_scale) ||
@@ -356,9 +389,9 @@ int q4_av_ced_open(const char *q4aud_path,
         snprintf(nm, sizeof(nm), "blk.%u.n1.b", i);
         ok = ok && ced_load_f32(f, nm, ctx->embed_dim, &b->n1_b);
         snprintf(nm, sizeof(nm), "blk.%u.qkv.w", i);
-        ok = ok && ced_find_mat(f, nm, ctx->embed_dim * 3u, ctx->embed_dim, &b->qkv_w);
+        ok = ok && ced_find_mat(f, nm, qkv_rows, ctx->embed_dim, &b->qkv_w);
         snprintf(nm, sizeof(nm), "blk.%u.qkv.b", i);
-        ok = ok && ced_load_f32(f, nm, (size_t)ctx->embed_dim * 3u, &b->qkv_b);
+        ok = ok && ced_load_f32(f, nm, (size_t)qkv_rows, &b->qkv_b);
         snprintf(nm, sizeof(nm), "blk.%u.proj.w", i);
         ok = ok && ced_find_mat(f, nm, ctx->embed_dim, ctx->embed_dim, &b->proj_w);
         snprintf(nm, sizeof(nm), "blk.%u.proj.b", i);
@@ -430,12 +463,16 @@ bool q4_av_ced_is_alert(const q4_av_ced_ctx_t *ctx, uint32_t class_id) {
 
 static size_t reflect_idx(int64_t idx, size_t n) {
     if (n <= 1u) return 0u;
-    int64_t m = (int64_t)n - 1;
-    while (idx < 0 || idx > m) {
-        if (idx < 0) idx = -idx;
-        if (idx > m) idx = 2 * m - idx;
+    if (n > (size_t)(INT64_MAX / 2)) {
+        if (idx < 0) return 0u;
+        return ((size_t)idx < n) ? (size_t)idx : (n - 1u);
     }
-    return (size_t)idx;
+    const int64_t m = (int64_t)n - 1;
+    const int64_t period = 2 * m;
+    int64_t r = idx % period;
+    if (r < 0) r += period;
+    if (r > m) r = period - r;
+    return (size_t)r;
 }
 
 static void gelu_exact_inplace(float *x, size_t n) {
@@ -461,12 +498,19 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
     const uint32_t n_mels   = ctx->n_mels;
     const uint32_t n_freqs  = n_fft / 2u + 1u;
     const uint32_t pad      = n_fft / 2u;
-    const uint32_t n_frames = (uint32_t)(n_samples / (size_t)hop) + 1u;
+    const uint64_t n_frames64 = (uint64_t)(n_samples / (size_t)hop) + 1ULL;
+    if (n_frames64 == 0ULL || n_frames64 > (uint64_t)CED_MAX_FRAMES) return Q4_AUD_ERR_ARG;
+    const uint32_t n_frames = (uint32_t)n_frames64;
     const uint32_t ps       = ctx->patch_size;
     const uint32_t pst      = ctx->patch_stride;
     const uint32_t mel_t    = (n_frames < ps) ? ps : n_frames;
 
-    float *mel   = (float *)calloc((size_t)n_mels * (size_t)mel_t, sizeof(float));
+    size_t mel_elems = 0u, mel_bytes = 0u;
+    if (!ced_mul_size_ok((size_t)n_mels, (size_t)mel_t, &mel_elems) ||
+        !ced_mul_size_ok(mel_elems, sizeof(float), &mel_bytes)) {
+        return Q4_AUD_ERR_OOM;
+    }
+    float *mel   = (float *)calloc(mel_elems, sizeof(float));
     float *re    = (float *)malloc((size_t)n_fft * sizeof(float));
     float *im    = (float *)malloc((size_t)n_fft * sizeof(float));
     float *pwr   = (float *)malloc((size_t)n_freqs * sizeof(float));
@@ -513,26 +557,39 @@ int q4_av_ced_infer_window(const q4_av_ced_ctx_t *ctx,
     uint32_t t_patches = (mel_t >= ps) ? ((mel_t - ps) / pst + 1u) : 1u;
     if (t_patches > ctx->max_time_patches) t_patches = ctx->max_time_patches;
     const uint32_t f_patches = ctx->freq_patches;
-    const uint32_t n_tok     = f_patches * t_patches;
+    uint32_t n_tok = 0u, patch_k = 0u;
     const uint32_t D         = ctx->embed_dim;
     const uint32_t M_mlp     = ctx->mlp_dim;
     const uint32_t H         = ctx->num_heads;
-    if (H == 0u || D == 0u || D > 4096u || (D % H) != 0u || n_tok == 0u || n_tok > 4096u) {
+    if (!ced_mul_u32_ok(f_patches, t_patches, &n_tok) ||
+        !ced_mul_u32_ok(ps, ps, &patch_k) ||
+        H == 0u || D == 0u || D > 4096u || (D % H) != 0u || n_tok == 0u || n_tok > 4096u) {
         free(mel);
         return Q4_AUD_ERR_FORMAT;
     }
     const uint32_t HD        = D / H;
-    const uint32_t patch_k   = ps * ps;
     const size_t qkv_stride  = 3u * (size_t)D;
-    const size_t qkv_elems   = (size_t)n_tok * qkv_stride;
+    size_t x_patch_e = 0u, x_patch_b = 0u, tok_e = 0u, tok_b = 0u;
+    size_t qkv_elems = 0u, qkv_b = 0u, mlp_e = 0u, mlp_b = 0u;
+    if (!ced_mul_size_ok((size_t)n_tok, (size_t)patch_k, &x_patch_e) ||
+        !ced_mul_size_ok(x_patch_e, sizeof(float), &x_patch_b) ||
+        !ced_mul_size_ok((size_t)n_tok, (size_t)D, &tok_e) ||
+        !ced_mul_size_ok(tok_e, sizeof(float), &tok_b) ||
+        !ced_mul_size_ok((size_t)n_tok, qkv_stride, &qkv_elems) ||
+        !ced_mul_size_ok(qkv_elems, sizeof(float), &qkv_b) ||
+        !ced_mul_size_ok((size_t)n_tok, (size_t)M_mlp, &mlp_e) ||
+        !ced_mul_size_ok(mlp_e, sizeof(float), &mlp_b)) {
+        free(mel);
+        return Q4_AUD_ERR_OOM;
+    }
 
-    float *x_patch  = (float *)malloc((size_t)n_tok * (size_t)patch_k * sizeof(float));
-    float *tokens   = (float *)malloc((size_t)n_tok * (size_t)D * sizeof(float));
-    float *h_buf    = (float *)malloc((size_t)n_tok * (size_t)D * sizeof(float));
-    float *qkv_buf  = (float *)malloc(qkv_elems * sizeof(float));
-    float *attn_out = (float *)malloc((size_t)n_tok * (size_t)D * sizeof(float));
-    float *proj_out = (float *)malloc((size_t)n_tok * (size_t)D * sizeof(float));
-    float *mlp_buf  = (float *)malloc((size_t)n_tok * (size_t)M_mlp * sizeof(float));
+    float *x_patch  = (float *)malloc(x_patch_b);
+    float *tokens   = (float *)malloc(tok_b);
+    float *h_buf    = (float *)malloc(tok_b);
+    float *qkv_buf  = (float *)malloc(qkv_b);
+    float *attn_out = (float *)malloc(tok_b);
+    float *proj_out = (float *)malloc(tok_b);
+    float *mlp_buf  = (float *)malloc(mlp_b);
     float *scores   = (float *)malloc((size_t)n_tok * sizeof(float));
     float *pooled   = (float *)malloc((size_t)D * sizeof(float));
     float *logits   = (float *)malloc((size_t)ctx->n_classes * sizeof(float));
@@ -674,14 +731,23 @@ int q4_av_ced_scan_audio(const q4_av_ced_ctx_t *ctx,
 
     if (window_ms == 0u) window_ms = 3000u;
     if (hop_ms == 0u)    hop_ms    = 1500u;
-    const size_t win_samp = ((size_t)window_ms * (size_t)ctx->sample_rate) / 1000u;
-    const size_t hop_samp = ((size_t)hop_ms * (size_t)ctx->sample_rate) / 1000u;
-    if (win_samp == 0u || hop_samp == 0u) return Q4_AUD_ERR_ARG;
-
-    uint32_t n_win = 1u;
-    if (n_samples > win_samp) {
-        n_win = (uint32_t)((n_samples - win_samp + hop_samp - 1u) / hop_samp) + 1u;
+    const uint64_t win_samp64 = ((uint64_t)window_ms * (uint64_t)ctx->sample_rate) / 1000ULL;
+    const uint64_t hop_samp64 = ((uint64_t)hop_ms * (uint64_t)ctx->sample_rate) / 1000ULL;
+    if (win_samp64 == 0ULL || hop_samp64 == 0ULL ||
+        win_samp64 > (uint64_t)SIZE_MAX || hop_samp64 > (uint64_t)SIZE_MAX) {
+        return Q4_AUD_ERR_ARG;
     }
+    const size_t win_samp = (size_t)win_samp64;
+    const size_t hop_samp = (size_t)hop_samp64;
+    const size_t min_tail_samp = (size_t)(((uint64_t)ctx->sample_rate * 2ULL) / 5ULL);
+
+    uint64_t n_win64 = 1ULL;
+    if (n_samples > win_samp) {
+        const uint64_t rem = (uint64_t)(n_samples - win_samp);
+        n_win64 = ((rem - 1ULL) / (uint64_t)hop_samp) + 2ULL;
+    }
+    if (n_win64 > (uint64_t)CED_MAX_WINDOWS) return Q4_AUD_ERR_ARG;
+    uint32_t n_win = (uint32_t)n_win64;
 
     q4_av_ced_window_t *wins = (q4_av_ced_window_t *)calloc((size_t)n_win, sizeof(*wins));
     float *probs = (float *)malloc((size_t)ctx->n_classes * sizeof(float));
@@ -700,10 +766,9 @@ int q4_av_ced_scan_audio(const q4_av_ced_ctx_t *ctx,
             n_win = wi;
             break;
         }
-        size_t s1 = s0 + win_samp;
-        if (s1 > n_samples) s1 = n_samples;
+        size_t s1 = (n_samples - s0 > win_samp) ? (s0 + win_samp) : n_samples;
         /* Avoid trailing micro-fragments shorter than 0.4 s if we already scanned earlier */
-        if (wi > 0u && (s1 - s0) < (size_t)(ctx->sample_rate * 2u / 5u)) {
+        if (wi > 0u && (s1 - s0) < min_tail_samp) {
             n_win = wi;
             break;
         }
@@ -712,8 +777,10 @@ int q4_av_ced_scan_audio(const q4_av_ced_ctx_t *ctx,
             free(wins); free(probs); free(events);
             return rc;
         }
-        const uint32_t t0_ms = (uint32_t)((s0 * 1000ULL) / (uint64_t)ctx->sample_rate);
-        const uint32_t t1_ms = (uint32_t)((s1 * 1000ULL) / (uint64_t)ctx->sample_rate);
+        const uint64_t t0_ms64 = ((uint64_t)s0 * 1000ULL) / (uint64_t)ctx->sample_rate;
+        const uint64_t t1_ms64 = ((uint64_t)s1 * 1000ULL) / (uint64_t)ctx->sample_rate;
+        const uint32_t t0_ms = (t0_ms64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)t0_ms64;
+        const uint32_t t1_ms = (t1_ms64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)t1_ms64;
         const float sp_prob  = probs[ctx->speech_class_id];
 
         uint32_t best_id = UINT32_MAX;
@@ -733,7 +800,8 @@ int q4_av_ced_scan_audio(const q4_av_ced_ctx_t *ctx,
                 bool merged = false;
                 for (uint32_t ei = n_events; ei > 0u; ei--) {
                     q4_av_event_span_t *ev = &events[ei - 1u];
-                    if (ev->class_id == c && t0_ms <= ev->end_ms + hop_ms) {
+                    if (ev->class_id == c &&
+                        (t0_ms <= ev->end_ms || (t0_ms - ev->end_ms) <= hop_ms)) {
                         if (t1_ms > ev->end_ms) ev->end_ms = t1_ms;
                         if (probs[c] > ev->score) ev->score = probs[c];
                         merged = true;
@@ -742,8 +810,19 @@ int q4_av_ced_scan_audio(const q4_av_ced_ctx_t *ctx,
                 }
                 if (!merged) {
                     if (n_events == cap_events) {
-                        uint32_t nc = (cap_events == 0u) ? 16u : (cap_events * 2u);
-                        q4_av_event_span_t *tmp = (q4_av_event_span_t *)realloc(events, (size_t)nc * sizeof(*tmp));
+                        uint32_t nc = 0u;
+                        size_t ev_bytes = 0u;
+                        if (cap_events == 0u) {
+                            nc = 16u;
+                        } else if (!ced_mul_u32_ok(cap_events, 2u, &nc)) {
+                            free(wins); free(probs); free(events);
+                            return Q4_AUD_ERR_OOM;
+                        }
+                        if (!ced_mul_size_ok((size_t)nc, sizeof(*events), &ev_bytes)) {
+                            free(wins); free(probs); free(events);
+                            return Q4_AUD_ERR_OOM;
+                        }
+                        q4_av_event_span_t *tmp = (q4_av_event_span_t *)realloc(events, ev_bytes);
                         if (!tmp) {
                             free(wins); free(probs); free(events);
                             return Q4_AUD_ERR_OOM;

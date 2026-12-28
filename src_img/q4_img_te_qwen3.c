@@ -617,12 +617,18 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
         return rc;
     }
 
-    /* Optional persistent 32-bit T1 activation + scratch workspace for fused DSP te_layer */
-    void    *t1_buf  = NULL;
-    int32_t  t1_fd   = -1;
-    uint64_t t1_va   = 0ULL;
-    size_t   t1_cap  = 0u;
-    bool     t1_va40 = false;
+    /* Optional persistent 32-bit T1 activation + scratch workspace for fused DSP te_layer
+     * and dedicated small DMA-BUF (32 KiB) for per-layer CPU-written norms. */
+    void    *t1_buf    = NULL;
+    int32_t  t1_fd     = -1;
+    uint64_t t1_va     = 0ULL;
+    size_t   t1_cap    = 0u;
+    bool     t1_va40   = false;
+    void    *norm_buf  = NULL;
+    int32_t  norm_fd   = -1;
+    uint64_t norm_va   = 0ULL;
+    size_t   norm_cap  = 0u;
+    bool     norm_va40 = false;
     size_t off_x = 0u, off_in_n = 0u, off_qn = 0u, off_kn = 0u, off_post = 0u;
     size_t off_cos = 0u, off_sin = 0u, off_scr = 0u, scr_bytes = 0u;
 
@@ -639,18 +645,24 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                     qwen3_align_up((size_t)n_tok * QWEN3_TE_Q_DIM * sizeof(float), 128u) +
                     qwen3_align_up((size_t)n_tok * QWEN3_TE_MLP_DIM * sizeof(float), 128u) +
                     qwen3_align_up((size_t)n_tok * QWEN3_TE_MLP_DIM * sizeof(float), 128u) + 4096u;
-        off_x    = 0u;
-        off_in_n = off_x    + x_b;
+        /* Keep per-layer CPU-written norms in a dedicated small DMA-BUF so per-layer
+         * DMA_BUF_SYNC_WRITE never clobbers DSP-resident X in t1_buf. */
+        off_in_n = 0u;
         off_qn   = off_in_n + n_b;
         off_kn   = off_qn   + qk_b;
         off_post = off_kn   + qk_b;
-        off_cos  = off_post + n_b;
+        const size_t norm_tot = qwen3_align_up(off_post + n_b, 4096u);
+        off_x    = 0u;
+        off_cos  = off_x    + x_b;
         off_sin  = off_cos  + cs_b;
         off_scr  = off_sin  + cs_b;
         const size_t tot = qwen3_align_up(off_scr + scr_bytes, 4096u);
         if (q4_img_fastrpc_alloc_buf(rpc, tot, false, &t1_buf, &t1_fd, &t1_va, &t1_va40) == Q4_IMG_OK &&
-            t1_buf && t1_va != 0ULL && !t1_va40) {
-            t1_cap = tot;
+            t1_buf && t1_va != 0ULL && !t1_va40 &&
+            q4_img_fastrpc_alloc_buf(rpc, norm_tot, false, &norm_buf, &norm_fd, &norm_va, &norm_va40) == Q4_IMG_OK &&
+            norm_buf && norm_va != 0ULL && !norm_va40) {
+            t1_cap   = tot;
+            norm_cap = norm_tot;
             memcpy((uint8_t *)t1_buf + off_x, X, x_elems * sizeof(float));
             /* Precompute 1D NeoX RoPE cos/sin [n_tok, 64] with theta = 1e6 */
             const double theta = (te_file->hdr.rope_theta > 10.0f)
@@ -668,10 +680,12 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                     st[(size_t)t * 64u + i] = (float)sin(ang);
                 }
             }
-            q4_img_fastrpc_sync_dmabuf_write(t1_fd);
+            q4_img_fastrpc_sync_dmabuf_rw(t1_fd);
         } else {
-            if (t1_buf) q4_img_fastrpc_free_buf(rpc, t1_buf, t1_fd, tot, t1_va40);
-            t1_buf = NULL;
+            if (norm_buf) q4_img_fastrpc_free_buf(rpc, norm_buf, norm_fd, norm_tot, norm_va40);
+            if (t1_buf)   q4_img_fastrpc_free_buf(rpc, t1_buf,   t1_fd,   tot,      t1_va40);
+            norm_buf = NULL; norm_fd = -1; norm_va = 0ULL; norm_cap = 0u; norm_va40 = false;
+            t1_buf   = NULL; t1_fd   = -1; t1_va   = 0ULL; t1_cap   = 0u; t1_va40   = false;
             can_fused_dsp = false;
         }
     }
@@ -716,19 +730,20 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
         const bool     s_va40 = slabs[cur_slot].is_va40;
 
         bool layer_done_dsp = false;
-        if (can_fused_dsp && x_lives_in_t1 && t1_buf && s_va != 0ULL) {
-            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->in_norm,   QWEN3_TE_DIM,      (float *)((uint8_t *)t1_buf + off_in_n));
-            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->q_norm,    QWEN3_TE_HEAD_DIM, (float *)((uint8_t *)t1_buf + off_qn));
-            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->k_norm,    QWEN3_TE_HEAD_DIM, (float *)((uint8_t *)t1_buf + off_kn));
-            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->post_norm, QWEN3_TE_DIM,      (float *)((uint8_t *)t1_buf + off_post));
+        if (can_fused_dsp && x_lives_in_t1 && t1_buf && norm_buf && s_va != 0ULL) {
+            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->in_norm,   QWEN3_TE_DIM,      (float *)((uint8_t *)norm_buf + off_in_n));
+            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->q_norm,    QWEN3_TE_HEAD_DIM, (float *)((uint8_t *)norm_buf + off_qn));
+            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->k_norm,    QWEN3_TE_HEAD_DIM, (float *)((uint8_t *)norm_buf + off_kn));
+            qwen3_unpack_bf16_vec(te_file, ly, s_host, ly->post_norm, QWEN3_TE_DIM,      (float *)((uint8_t *)norm_buf + off_post));
+            q4_img_fastrpc_sync_dmabuf_write(norm_fd);
 
             q4_img_te_layer_params_t tp;
             memset(&tp, 0, sizeof(tp));
             tp.x_va          = t1_va + off_x;
-            tp.in_norm_va    = t1_va + off_in_n;
-            tp.q_norm_va     = t1_va + off_qn;
-            tp.k_norm_va     = t1_va + off_kn;
-            tp.post_norm_va  = t1_va + off_post;
+            tp.in_norm_va    = norm_va + off_in_n;
+            tp.q_norm_va     = norm_va + off_qn;
+            tp.k_norm_va     = norm_va + off_kn;
+            tp.post_norm_va  = norm_va + off_post;
             tp.cos_va        = t1_va + off_cos;
             tp.sin_va        = t1_va + off_sin;
             tp.scratch_va    = t1_va + off_scr;
@@ -799,6 +814,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                     }
                     x_dsp_resident = false;
                 }
+                q4_img_fastrpc_sync_dmabuf_read(t1_fd);
                 memcpy(X, (uint8_t *)t1_buf + off_x, x_elems * sizeof(float));
                 can_fused_dsp     = false;
                 x_lives_in_t1     = false;
@@ -898,8 +914,13 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
         /* Tap post-layer hidden_states[9, 18, 27] (NO final model.norm!) -> [n_tok, 7680] */
         if (rc == Q4_IMG_OK) {
             const uint32_t hs_idx = l + 1u;
+            bool synced_tap_read = false;
             for (uint32_t k = 0u; k < 3u; k++) {
                 if (hs_idx == plan.tap_layers[k]) {
+                    if (x_lives_in_t1 && !synced_tap_read) {
+                        q4_img_fastrpc_sync_dmabuf_read(t1_fd);
+                        synced_tap_read = true;
+                    }
                     const float *src_x = x_lives_in_t1 ? (const float *)((uint8_t *)t1_buf + off_x) : X;
                     for (uint32_t t = 0u; t < n_tok; t++) {
                         memcpy(embeds + (size_t)t * (3u * QWEN3_TE_DIM) + (size_t)k * QWEN3_TE_DIM,
@@ -923,6 +944,7 @@ int q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
         }
     }
     free(h_buf); free(Q); free(K); free(V); free(O); free(G); free(U);
+    if (norm_buf) q4_img_fastrpc_free_buf(rpc, norm_buf, norm_fd, norm_cap, norm_va40);
     if (t1_buf) q4_img_fastrpc_free_buf(rpc, t1_buf, t1_fd, t1_cap, t1_va40);
     qwen3_slab_free(dsp_active ? rpc : NULL, &slabs[0]);
     qwen3_slab_free(dsp_active ? rpc : NULL, &slabs[1]);
