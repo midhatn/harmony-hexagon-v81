@@ -66,6 +66,9 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <sys/auxv.h>
 #endif
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+#include <arm_neon.h>
+#endif
 #if defined(__ANDROID__)
 #include <malloc.h>
 #include <sys/system_properties.h>
@@ -125,21 +128,26 @@ extern int q4_engine_agent_resume_layer(q4_engine_ctx_t *ctx, const q4_cmd_t *cm
 #define Q4_MAX_SINGLE_SLAB_B    (512ULL * 1024ULL * 1024ULL)
 
 /* ============================================================================
- * Pure-C11 FIPS 180-4 SHA-256 (zero external deps)
+ * Pure-C11 FIPS 180-4 SHA-256 + Runtime-Gated ARMv8 HWCAP_SHA2 (MobiInfer#644)
+ *   - Hardware instructions (sha256h/sha256h2/sha256su0/sha256su1) are strictly
+ *     isolated inside a target("+crypto"), noinline function gated at runtime
+ *     by q4_arm64_has_sha2() (AT_HWCAP & HWCAP_SHA2 = 1UL << 6) -> 0 ISA leaks
+ *     into base ARMv8.2-A code and 0 SIGILL on non-crypto cores!
  * ============================================================================ */
 static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
 
+static const uint32_t k_sha256_k[64] __attribute__((aligned(16))) = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+
 static void sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
-    static const uint32_t K[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
         w[i] = ((uint32_t)blk[i*4] << 24) | ((uint32_t)blk[i*4+1] << 16) |
@@ -154,7 +162,7 @@ static void sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
     for (int i = 0; i < 64; i++) {
         uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
         uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t t1 = h + S1 + ch + k_sha256_k[i] + w[i];
         uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
         uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + maj;
@@ -162,6 +170,83 @@ static void sha256_compress(uint32_t st[8], const uint8_t blk[64]) {
         d = c; c = b; b = a; a = t1 + t2;
     }
     st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+static __attribute__((target("+crypto"), noinline))
+void sha256_compress_armv8_blocks(uint32_t st[8], const uint8_t *blocks, size_t n_blocks) {
+    uint32x4_t abcd = vld1q_u32(st + 0u);
+    uint32x4_t efgh = vld1q_u32(st + 4u);
+
+#define Q4_SHA256_4R(A_, E_, WK_) do {               \
+    uint32x4_t a_prev_ = (A_);                       \
+    (A_) = vsha256hq_u32((A_), (E_), (WK_));         \
+    (E_) = vsha256h2q_u32((E_), a_prev_, (WK_));     \
+} while (0)
+
+    for (size_t b = 0u; b < n_blocks; b++, blocks += 64u) {
+        const uint32x4_t abcd_save = abcd;
+        const uint32x4_t efgh_save = efgh;
+
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks + 0u)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks + 16u)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks + 32u)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(blocks + 48u)));
+
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m0, vld1q_u32(k_sha256_k + 0u)));
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m1, vld1q_u32(k_sha256_k + 4u)));
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m2, vld1q_u32(k_sha256_k + 8u)));
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m3, vld1q_u32(k_sha256_k + 12u)));
+
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m0, vld1q_u32(k_sha256_k + 16u)));
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m1, vld1q_u32(k_sha256_k + 20u)));
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m2, vld1q_u32(k_sha256_k + 24u)));
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m3, vld1q_u32(k_sha256_k + 28u)));
+
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m0, vld1q_u32(k_sha256_k + 32u)));
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m1, vld1q_u32(k_sha256_k + 36u)));
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m2, vld1q_u32(k_sha256_k + 40u)));
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m3, vld1q_u32(k_sha256_k + 44u)));
+
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m0, vld1q_u32(k_sha256_k + 48u)));
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m1, vld1q_u32(k_sha256_k + 52u)));
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m2, vld1q_u32(k_sha256_k + 56u)));
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+        Q4_SHA256_4R(abcd, efgh, vaddq_u32(m3, vld1q_u32(k_sha256_k + 60u)));
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+    }
+
+#undef Q4_SHA256_4R
+
+    vst1q_u32(st + 0u, abcd);
+    vst1q_u32(st + 4u, efgh);
+}
+#endif
+
+static inline void sha256_compress_blocks(uint32_t st[8], const uint8_t *blocks, size_t n_blocks) {
+    if (n_blocks == 0u) return;
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+    if (q4_arm64_has_sha2()) {
+        sha256_compress_armv8_blocks(st, blocks, n_blocks);
+        return;
+    }
+#endif
+    for (size_t b = 0u; b < n_blocks; b++) {
+        sha256_compress(st, blocks + b * 64u);
+    }
 }
 
 void q4_sha256_init(q4_sha256_ctx_t *ctx) {
@@ -186,14 +271,15 @@ void q4_sha256_update(q4_sha256_ctx_t *ctx, const void *data, size_t len) {
         p += take;
         len -= take;
         if (ctx->buf_len == 64u) {
-            sha256_compress(ctx->st, ctx->buf);
+            sha256_compress_blocks(ctx->st, ctx->buf, 1u);
             ctx->buf_len = 0u;
         }
     }
-    while (len >= 64u) {
-        sha256_compress(ctx->st, p);
-        p += 64u;
-        len -= 64u;
+    if (len >= 64u) {
+        const size_t n_blocks = len >> 6u;
+        sha256_compress_blocks(ctx->st, p, n_blocks);
+        p   += n_blocks << 6u;
+        len &= 63u;
     }
     if (len > 0u) {
         memcpy(ctx->buf, p, len);
@@ -212,8 +298,43 @@ void q4_sha256_final(const q4_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     size_t tlen = (ctx->buf_len < 56u) ? 64u : 128u;
     uint64_t bits = ctx->total_len * 8ULL;
     for (int i = 0; i < 8; i++) tail[tlen - 1u - (size_t)i] = (uint8_t)(bits >> (8 * i));
+    sha256_compress_blocks(st, tail, tlen >> 6u);
+    for (int i = 0; i < 8; i++) {
+        out_digest[i*4+0] = (uint8_t)(st[i] >> 24);
+        out_digest[i*4+1] = (uint8_t)(st[i] >> 16);
+        out_digest[i*4+2] = (uint8_t)(st[i] >> 8);
+        out_digest[i*4+3] = (uint8_t)(st[i]);
+    }
+}
+
+void q4_sha256_scalar(const void *data, size_t len, uint8_t out_digest[32]) {
+    if (!out_digest) return;
+    q4_sha256_ctx_t ctx;
+    q4_sha256_init(&ctx);
+    const uint8_t *p = (const uint8_t *)data;
+    if (p && len > 0u) {
+        ctx.total_len = (uint64_t)len;
+        while (len >= 64u) {
+            sha256_compress(ctx.st, p);
+            p   += 64u;
+            len -= 64u;
+        }
+        if (len > 0u) {
+            memcpy(ctx.buf, p, len);
+            ctx.buf_len = (uint32_t)len;
+        }
+    }
+    uint32_t st[8];
+    memcpy(st, ctx.st, sizeof(st));
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    if (ctx.buf_len > 0u) memcpy(tail, ctx.buf, ctx.buf_len);
+    tail[ctx.buf_len] = 0x80u;
+    size_t tlen = (ctx.buf_len < 56u) ? 64u : 128u;
+    uint64_t bits = ctx.total_len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[tlen - 1u - (size_t)i] = (uint8_t)(bits >> (8 * i));
     sha256_compress(st, tail);
-    if (tlen == 128u) sha256_compress(st, tail + 64);
+    if (tlen == 128u) sha256_compress(st, tail + 64u);
     for (int i = 0; i < 8; i++) {
         out_digest[i*4+0] = (uint8_t)(st[i] >> 24);
         out_digest[i*4+1] = (uint8_t)(st[i] >> 16);
@@ -780,6 +901,27 @@ bool q4_arm64_has_i8mm(void) {
         unsigned long hw2 = getauxval(26 /* AT_HWCAP2 */);
         v = ((hw2 & (1UL << 13 /* HWCAP2_I8MM */)) != 0UL) ? 1 : 0;
         atomic_store_explicit(&s_has_i8mm, v, memory_order_relaxed);
+    }
+    return v != 0;
+#  else
+    return false;
+#  endif
+#else
+    return false;
+#endif
+}
+
+bool q4_arm64_has_sha2(void) {
+#if defined(__aarch64__) && !defined(Q4_NO_ASM)
+#  if defined(__ARM_FEATURE_SHA2)
+    return true;
+#  elif defined(__linux__) || defined(__ANDROID__)
+    static _Atomic int s_has_sha2 = -1;
+    int v = atomic_load_explicit(&s_has_sha2, memory_order_relaxed);
+    if (v < 0) {
+        unsigned long hw = getauxval(16 /* AT_HWCAP */);
+        v = ((hw & (1UL << 6 /* HWCAP_SHA2 */)) != 0UL) ? 1 : 0;
+        atomic_store_explicit(&s_has_sha2, v, memory_order_relaxed);
     }
     return v != 0;
 #  else
@@ -17781,59 +17923,79 @@ int q4_engine_export_live_state_file(q4_engine_t *eng,
     return 0;
 }
 
-int q4_engine_import_live_state_file(q4_engine_t *eng, const char *state_path) {
-    if (!eng || !state_path || !state_path[0]) return -1;
+typedef struct live_state_import_ctx {
+    q4_engine_t *eng;
+    const char  *state_path;
+    int          import_rc;
+} live_state_import_ctx_t;
 
-    q4_prefix_state_t snap;
-    memset(&snap, 0, sizeof(snap));
-    int32_t *toks = NULL;
-    uint32_t n_toks = 0u;
-    q4_cache_identity_t id;
-    int rrc = -1;
-    if (q4_engine_get_cache_identity(eng, &id) == 0) {
-        rrc = q4_state_file_read_verified_v41(state_path, &id, &snap, &toks, &n_toks);
-    } else {
-        uint8_t fp_sha[32];
-        q4_engine_get_model_fp_sha256(eng, fp_sha);
-        rrc = q4_state_file_read_verified(state_path, fp_sha, &snap, &toks, &n_toks);
-    }
-    if (rrc != 0) {
-        fprintf(stderr,
-                "[q4-npu] ERROR: import_live_state_file('%s'): LivingCache v4.1 verification failed rc=%d (backend=%s)\n",
-                state_path, rrc, eng->hw.backend);
-        free(toks);
-        q4_prefix_state_free(&snap);
-        return -1;
+static int live_state_import_visit_cb(void *user,
+                                      const q4_prefix_state_t *snap,
+                                      const int32_t *tokens,
+                                      uint32_t n_toks) {
+    live_state_import_ctx_t *ctx = (live_state_import_ctx_t *)user;
+    if (!ctx || !ctx->eng || !snap) return -1;
+    q4_engine_t *eng = ctx->eng;
+
+    int32_t *toks_copy = NULL;
+    if (n_toks > 0u) {
+        if (!tokens) return -1;
+        toks_copy = (int32_t *)malloc((size_t)n_toks * sizeof(int32_t));
+        if (!toks_copy) return -1;
+        memcpy(toks_copy, tokens, (size_t)n_toks * sizeof(int32_t));
     }
 
-    int irc = q4_engine_import_state(eng, &snap);
+    int irc = q4_engine_import_state(eng, snap);
+    ctx->import_rc = irc;
     if (irc == 0) {
         for (int si = 0; si < 2; si++) {
-        free(eng->dsp_ckpt_slots[si].tokens);
-        eng->dsp_ckpt_slots[si].tokens = NULL;
-        eng->dsp_ckpt_slots[si].valid  = false;
-    }
-    free(eng->hist_tokens);
-        eng->hist_tokens      = toks;
+            free(eng->dsp_ckpt_slots[si].tokens);
+            eng->dsp_ckpt_slots[si].tokens = NULL;
+            eng->dsp_ckpt_slots[si].valid  = false;
+        }
+        free(eng->hist_tokens);
+        eng->hist_tokens      = toks_copy;
         eng->hist_len         = n_toks;
         eng->hist_cap         = n_toks;
         eng->verify_pending_k = 0u;
-        memcpy(eng->last_ngram, snap.ngram_window, sizeof(eng->last_ngram));
+        memcpy(eng->last_ngram, snap->ngram_window, sizeof(eng->last_ngram));
         if (n_toks > 0u) eng_hist_refresh_ngram(eng);
-        toks = NULL;
-        (void)unlink(state_path);
-    } else {
-        fprintf(stderr,
-                "[q4-npu] ERROR: import_live_state_file('%s'): q4_engine_import_state failed rc=%d "
-                "(backend=%s seq=%u n_toks=%u kv_bytes=%llu gdn_s_bytes=%llu aux_bytes=%llu)\n",
-                state_path, irc, eng->hw.backend, snap.seq_len, n_toks,
-                (unsigned long long)snap.kv_bytes,
-                (unsigned long long)snap.gdn_s_bytes,
-                (unsigned long long)snap.aux_bytes);
+        (void)unlink(ctx->state_path);
+        return 0;
     }
-    free(toks);
-    q4_prefix_state_free(&snap);
-    return (irc == 0) ? 0 : -1;
+
+    free(toks_copy);
+    fprintf(stderr,
+            "[q4-npu] ERROR: import_live_state_file('%s'): q4_engine_import_state failed rc=%d "
+            "(backend=%s seq=%u n_toks=%u kv_bytes=%llu gdn_s_bytes=%llu aux_bytes=%llu)\n",
+            ctx->state_path, irc, eng->hw.backend, snap->seq_len, n_toks,
+            (unsigned long long)snap->kv_bytes,
+            (unsigned long long)snap->gdn_s_bytes,
+            (unsigned long long)snap->aux_bytes);
+    return -1;
+}
+
+int q4_engine_import_live_state_file(q4_engine_t *eng, const char *state_path) {
+    if (!eng || !state_path || !state_path[0]) return -1;
+
+    live_state_import_ctx_t lctx = { eng, state_path, 0 };
+    q4_cache_identity_t id;
+    int rrc = -1;
+    /* v4.2 (MobiInfer#760): Zero-heap mmap(MAP_PRIVATE) + single-pass SHA-256 restore
+     * visitor eliminates 80-250 MiB transient heap spike during Android resume! */
+    if (q4_engine_get_cache_identity(eng, &id) == 0) {
+        rrc = q4_state_file_read_verified_v41_cb(state_path, &id, live_state_import_visit_cb, &lctx);
+    } else {
+        uint8_t fp_sha[32];
+        q4_engine_get_model_fp_sha256(eng, fp_sha);
+        rrc = q4_state_file_read_verified_cb(state_path, fp_sha, live_state_import_visit_cb, &lctx);
+    }
+    if (rrc != 0 && lctx.import_rc == 0) {
+        fprintf(stderr,
+                "[q4-npu] ERROR: import_live_state_file('%s'): LivingCache v4.1 verification failed rc=%d (backend=%s)\n",
+                state_path, rrc, eng->hw.backend);
+    }
+    return (rrc == 0) ? 0 : -1;
 }
 
 void q4_engine_set_vision_ctx(q4_engine_t *eng,

@@ -38993,6 +38993,903 @@ static void test_v41_speed_bomb_d_lookahead_and_io(void) {
     (void)unlink(fpath);
 }
 
+/* ============================================================================
+ * Harmony v4.2 SOTA Host Speed Wins (5 clean-room Apache-2.0 wins):
+ *   1. MNN#5339: Strict NaN-last ordering & penalty-aware NEON top-k prefilter
+ *   2. ik#3277:  top_k=0 zero-sort pure-temp & exact min_p/top_p pre-drop (V=248K)
+ *   3. ik#3116:  Grammar-FSM descending-logit early-stop & sparse DFlash-2/DFly2 T>0 verify
+ *   4. MobiInfer#644: Runtime-gated ARMv8 HWCAP_SHA2 + single-pass L1-hot hashing
+ *   5. MobiInfer#760/#764: <=10 MiB zero-heap mmap restore, zero-I/O budget pre-reject,
+ *                          & adaptive prefix-cache resave delta
+ * ============================================================================ */
+typedef struct v42_ref_cand {
+    float   val;
+    int32_t id;
+} v42_ref_cand_t;
+
+static int v42_ref_cmp_desc(const void *a, const void *b) {
+    const v42_ref_cand_t *ca = (const v42_ref_cand_t *)a;
+    const v42_ref_cand_t *cb = (const v42_ref_cand_t *)b;
+    const bool na = isnan(ca->val);
+    const bool nb = isnan(cb->val);
+    if (na != nb) return na ? 1 : -1;
+    if (!na) {
+        if (ca->val > cb->val) return -1;
+        if (ca->val < cb->val) return 1;
+    }
+    return (ca->id < cb->id) ? -1 : (ca->id > cb->id ? 1 : 0);
+}
+
+/* Exact O(V log V) FP64 reference distribution for ik#3277 top_k=0 parity verification */
+static void v42_ref_build_probs_full_qsort(const float *logits, size_t vocab,
+                                           const q4_sample_params_t *p,
+                                           const int32_t *recent, size_t n_recent,
+                                           float *out_probs) {
+    memset(out_probs, 0, vocab * sizeof(float));
+    v42_ref_cand_t *c = (v42_ref_cand_t *)malloc(vocab * sizeof(v42_ref_cand_t));
+    if (!c) return;
+
+    int32_t  uniq[256];
+    uint32_t ucnt[256];
+    size_t   nu = 0u;
+    if (recent && n_recent > 0u) {
+        size_t start = (p->rep_window > 0 && n_recent > (size_t)p->rep_window)
+                       ? (n_recent - (size_t)p->rep_window) : 0u;
+        for (size_t i = n_recent; i-- > start; ) {
+            int32_t id = recent[i];
+            if (id < 0 || (size_t)id >= vocab) continue;
+            bool dup = false;
+            for (size_t j = 0u; j < nu; j++) {
+                if (uniq[j] == id) { ucnt[j]++; dup = true; break; }
+            }
+            if (!dup && nu < 256u) { uniq[nu] = id; ucnt[nu] = 1u; nu++; }
+        }
+    }
+
+    for (size_t i = 0u; i < vocab; i++) {
+        float v = logits[i];
+        for (size_t j = 0u; j < nu; j++) {
+            if (uniq[j] == (int32_t)i) {
+                if (!isnan(v)) {
+                    if (p->repetition_penalty != 1.0f && p->repetition_penalty > 0.0f) {
+                        v = (v > 0.0f) ? (v / p->repetition_penalty) : (v * p->repetition_penalty);
+                    }
+                    if (p->presence_penalty != 0.0f) v -= p->presence_penalty;
+                    if (p->frequency_penalty != 0.0f) v -= p->frequency_penalty * (float)ucnt[j];
+                }
+                break;
+            }
+        }
+        c[i].val = v;
+        c[i].id  = (int32_t)i;
+    }
+
+    qsort(c, vocab, sizeof(v42_ref_cand_t), v42_ref_cmp_desc);
+    const float max_l = c[0].val;
+    if (!isfinite(max_l) || p->temperature <= 0.0f) {
+        out_probs[c[0].id] = 1.0f;
+        free(c);
+        return;
+    }
+
+    const double inv_t = 1.0 / (double)p->temperature;
+    double z = 0.0;
+    for (size_t i = 0u; i < vocab; i++) {
+        double w = 0.0;
+        if (!isnan(c[i].val)) {
+            double x = ((double)c[i].val - (double)max_l) * inv_t;
+            w = (x > -88.0) ? exp(x) : 0.0;
+        }
+        c[i].val = (float)w;
+        z += w;
+    }
+    if (z <= 0.0 || !isfinite(z)) {
+        out_probs[c[0].id] = 1.0f;
+        free(c);
+        return;
+    }
+    const double inv_z = 1.0 / z;
+    for (size_t i = 0u; i < vocab; i++) c[i].val = (float)((double)c[i].val * inv_z);
+
+    size_t kept = vocab;
+    if (p->min_p > 0.0f && p->min_p < 1.0f) {
+        const float thresh = c[0].val * p->min_p;
+        size_t m = 1u;
+        while (m < kept && c[m].val >= thresh) m++;
+        kept = m;
+    }
+    if (p->top_p > 0.0f && p->top_p < 1.0f) {
+        double cum = 0.0;
+        size_t m = 0u;
+        for (size_t i = 0u; i < kept; i++) {
+            cum += (double)c[i].val;
+            m = i + 1u;
+            if (cum >= (double)p->top_p) break;
+        }
+        kept = m;
+    }
+    double z2 = 0.0;
+    for (size_t i = 0u; i < kept; i++) z2 += (double)c[i].val;
+    if (z2 > 0.0) {
+        for (size_t i = 0u; i < kept; i++) {
+            out_probs[c[i].id] = (float)((double)c[i].val / z2);
+        }
+    } else {
+        out_probs[c[0].id] = 1.0f;
+    }
+    free(c);
+}
+
+typedef struct v42_visit_check_ctx {
+    uint32_t visits;
+    bool     from_ram;
+    uint32_t matched_len;
+    uint8_t  anchor_kind;
+    bool     exact_match;
+    const q4_prefix_state_t *ref;
+} v42_visit_check_ctx_t;
+
+static bool v42_prefix_state_equal(const q4_prefix_state_t *a, const q4_prefix_state_t *b) {
+    if (!a || !b) return false;
+    if (a->kv_bytes != b->kv_bytes || a->gdn_s_bytes != b->gdn_s_bytes ||
+        a->gdn_conv_bytes != b->gdn_conv_bytes || a->ple_conv_bytes != b->ple_conv_bytes ||
+        a->aux_bytes != b->aux_bytes) return false;
+    if (a->kv_bytes > 0u && (!a->kv_data || !b->kv_data || memcmp(a->kv_data, b->kv_data, a->kv_bytes) != 0)) return false;
+    if (a->gdn_s_bytes > 0u && (!a->gdn_s_data || !b->gdn_s_data || memcmp(a->gdn_s_data, b->gdn_s_data, a->gdn_s_bytes) != 0)) return false;
+    if (a->gdn_conv_bytes > 0u && (!a->gdn_conv_data || !b->gdn_conv_data || memcmp(a->gdn_conv_data, b->gdn_conv_data, a->gdn_conv_bytes) != 0)) return false;
+    if (a->ple_conv_bytes > 0u && (!a->ple_conv_data || !b->ple_conv_data || memcmp(a->ple_conv_data, b->ple_conv_data, a->ple_conv_bytes) != 0)) return false;
+    if (a->aux_bytes > 0u && (!a->aux_data || !b->aux_data || memcmp(a->aux_data, b->aux_data, a->aux_bytes) != 0)) return false;
+    return true;
+}
+
+static int v42_prefix_visit_cb(void *user, const q4_prefix_state_t *st,
+                               uint32_t matched_len, uint8_t anchor_kind, bool from_ram) {
+    v42_visit_check_ctx_t *ctx = (v42_visit_check_ctx_t *)user;
+    ctx->visits++;
+    ctx->from_ram    = from_ram;
+    ctx->matched_len = matched_len;
+    ctx->anchor_kind = anchor_kind;
+    ctx->exact_match = v42_prefix_state_equal(st, ctx->ref);
+    return 0;
+}
+
+static int v42_state_visit_cb(void *user, const q4_prefix_state_t *st,
+                              const int32_t *tokens, uint32_t n_tokens) {
+    v42_visit_check_ctx_t *ctx = (v42_visit_check_ctx_t *)user;
+    ctx->visits++;
+    ctx->matched_len = n_tokens;
+    ctx->exact_match = (tokens != NULL && n_tokens > 0u && v42_prefix_state_equal(st, ctx->ref));
+    return 0;
+}
+
+static uint32_t v42_count_files_with_ext(const char *dir_path, const char *ext) {
+    DIR *d = opendir(dir_path);
+    if (!d) return 0u;
+    uint32_t cnt = 0u;
+    const size_t elen = strlen(ext);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const size_t nlen = strlen(de->d_name);
+        if (nlen >= elen && strcmp(de->d_name + nlen - elen, ext) == 0) cnt++;
+    }
+    closedir(d);
+    return cnt;
+}
+
+static void test_v42_sota_host_speed_wins(void) {
+    printf("[test] v4.2 SOTA Host Speed Wins (MNN#5339 / ik#3277 / ik#3116 / MobiInfer#644 / #760/#764)\n");
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+    const unsigned pid = (unsigned)getpid();
+
+    /* ======================================================================
+     * 1. MNN#5339: Strict NaN-last ordering & penalty-aware NEON top-k
+     * ====================================================================== */
+    {
+        float lg[256];
+        /* 1a. All NaN -> argmax returns 0, topk_fused(4) returns IDs 0,1,2,3 (all NaN) */
+        for (size_t i = 0u; i < 256u; i++) lg[i] = NAN;
+        q4_neon_cand_t top4[4];
+        size_t n4 = q4_sampler_neon_topk_fused(lg, 256u, 4u, NULL, NULL, 0u, top4);
+        CHECK(q4_sampler_neon_argmax(lg, 256u) == 0 && n4 == 4u &&
+              isnan(top4[0].val) && top4[0].id == 0 &&
+              isnan(top4[1].val) && top4[1].id == 1 &&
+              isnan(top4[2].val) && top4[2].id == 2 &&
+              isnan(top4[3].val) && top4[3].id == 3,
+              "MNN#5339-1a all-NaN logits tie-break deterministically by smallest id");
+
+        /* 1b. Single -INFINITY at index 77 among 255 NaNs -> -INFINITY MUST beat NaN! */
+        lg[77] = -INFINITY;
+        n4 = q4_sampler_neon_topk_fused(lg, 256u, 4u, NULL, NULL, 0u, top4);
+        CHECK(q4_sampler_neon_argmax(lg, 256u) == 77 && n4 == 4u &&
+              isinf(top4[0].val) && top4[0].val < 0.0f && top4[0].id == 77 &&
+              isnan(top4[1].val) && top4[1].id == 0 &&
+              isnan(top4[2].val) && top4[2].id == 1 &&
+              isnan(top4[3].val) && top4[3].id == 2,
+              "MNN#5339-1b -INFINITY strictly outranks NaN in argmax & topk_fused (even when NaN fills initial k slots!)");
+
+        /* 1c. Leading 32 NaNs + 8 -INFs + finite values + penalties on NaN token (MUST stay NaN!) */
+        for (size_t i = 0u; i < 256u; i++) lg[i] = NAN;
+        for (size_t i = 32u; i < 40u; i++) lg[i] = -INFINITY;
+        lg[100] = -5.0f;
+        lg[120] =  2.0f;
+        lg[125] =  2.0f;
+        q4_neon_penalty_cfg_t pcfg = { 1.25f, 0.50f, 0.25f, 64 };
+        const int32_t rec[3] = { 0, 120, 120 }; /* id 0 is NaN, id 120 penalized: 2.0/1.25 - 0.5 - 0.5 = 0.6 */
+        q4_neon_cand_t top16[16];
+        size_t n16 = q4_sampler_neon_topk_fused(lg, 256u, 16u, &pcfg, rec, 3u, top16);
+        bool pen_order_ok = (n16 == 16u &&
+            top16[0].id == 125 && fabsf(top16[0].val - 2.0f) < 1e-6f &&
+            top16[1].id == 120 && fabsf(top16[1].val - 0.6f) < 1e-5f &&
+            top16[2].id == 100 && fabsf(top16[2].val - (-5.0f)) < 1e-6f);
+        for (size_t i = 3u; i < 11u; i++) {
+            if (!isinf(top16[i].val) || top16[i].val > 0.0f || top16[i].id != (int32_t)(32u + (i - 3u))) {
+                pen_order_ok = false;
+            }
+        }
+        for (size_t i = 11u; i < 16u; i++) {
+            if (!isnan(top16[i].val) || top16[i].id != (int32_t)(i - 11u)) pen_order_ok = false;
+        }
+        CHECK(pen_order_ok && q4_sampler_neon_argmax_penalized(lg, 256u, &pcfg, rec, 3u) == 125,
+              "MNN#5339-1c penalized NaN stays NaN (never promoted ahead of -INFINITY) & exact fused ordering");
+
+        /* 1d. Masked fallback in q4_sample_token_masked: -INFINITY (id 9) beats NaN (id 5) */
+        uint64_t mask[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+        mask[0] = (1ULL << 5u) | (1ULL << 9u);
+        lg[5] = NAN;
+        lg[9] = -INFINITY;
+        q4_sample_params_t sp;
+        q4_sample_params_default(&sp);
+        sp.temperature = 0.0f;
+        q4_rng_t rng;
+        q4_rng_seed(&rng, 12345ULL);
+        int32_t m_tok = q4_sample_token_masked(lg, 256u, mask, &sp, NULL, 0u, &rng);
+        CHECK(m_tok == 9, "MNN#5339-1d masked fallback ranks -INFINITY strictly ahead of NaN");
+    }
+
+    /* ======================================================================
+     * 2. ik#3277: top_k=0 zero-sort pure-temp & exact min_p/top_p pre-drop (V=248,320)
+     * ====================================================================== */
+    {
+        const size_t V = 248320u;
+        float *logits   = (float *)malloc(V * sizeof(float));
+        float *p_fast   = (float *)malloc(V * sizeof(float));
+        float *p_ref    = (float *)malloc(V * sizeof(float));
+        CHECK(logits != NULL && p_fast != NULL && p_ref != NULL, "ik#3277 alloc 248K test buffers");
+        if (logits && p_fast && p_ref) {
+            /* Realistic peaked 248K distribution: background in [-12, -4], 25 peaks in [+1.0, +8.5] */
+            uint64_t s = 0x517cc1b727220a95ULL;
+            for (size_t i = 0u; i < V; i++) {
+                s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+                float u = (float)((s >> 40u) & 0xFFFFFFu) / (float)0x1000000u;
+                logits[i] = -12.0f + 8.0f * u;
+            }
+            const size_t peaks[25] = {
+                17u, 1024u, 8193u, 15001u, 32768u, 44444u, 65537u, 77777u, 99999u, 111111u,
+                123456u, 131072u, 148000u, 151643u, 160000u, 175000u, 190000u, 200001u,
+                210000u, 222222u, 230000u, 240000u, 245000u, 248000u, 248319u
+            };
+            for (size_t k = 0u; k < 25u; k++) {
+                logits[peaks[k]] = 1.0f + 0.3125f * (float)k; /* up to +8.5 */
+            }
+            int32_t rec[16];
+            for (size_t k = 0u; k < 16u; k++) rec[k] = (int32_t)peaks[(k * 3u) % 25u];
+
+            struct {
+                const char *label;
+                float temp, top_p, min_p;
+            } cases[4] = {
+                { "pure-temp (top_k=0,top_p=1,min_p=0)",   0.8f, 1.00f, 0.00f },
+                { "top_p=0.95 (top_k=0,min_p=0)",          0.8f, 0.95f, 0.00f },
+                { "min_p=0.05 (top_k=0,top_p=1)",          0.8f, 1.00f, 0.05f },
+                { "top_p=0.95+min_p=0.05 (top_k=0)",       0.8f, 0.95f, 0.05f }
+            };
+
+            for (int ci = 0; ci < 4; ci++) {
+                q4_sample_params_t sp;
+                q4_sample_params_default(&sp);
+                sp.temperature        = cases[ci].temp;
+                sp.top_k              = 0;
+                sp.top_p              = cases[ci].top_p;
+                sp.min_p              = cases[ci].min_p;
+                sp.repetition_penalty = 1.15f;
+                sp.presence_penalty   = 0.25f;
+                sp.frequency_penalty  = 0.10f;
+                sp.rep_window         = 64;
+
+                q4_build_probs(logits, V, &sp, rec, 16u, p_fast);
+                v42_ref_build_probs_full_qsort(logits, V, &sp, rec, 16u, p_ref);
+
+                float max_diff = 0.0f;
+                double sum_fast = 0.0;
+                size_t sup_mismatch = 0u;
+                for (size_t i = 0u; i < V; i++) {
+                    float d = fabsf(p_fast[i] - p_ref[i]);
+                    if (d > max_diff) max_diff = d;
+                    sum_fast += (double)p_fast[i];
+                    if ((p_fast[i] > 0.0f) != (p_ref[i] > 0.0f) && d > 1e-7f) sup_mismatch++;
+                }
+                char msg[160];
+                snprintf(msg, sizeof(msg), "ik#3277-2%c %s matches full-vocab 248K qsort ref (max_diff=%.2e)",
+                         'a' + ci, cases[ci].label, (double)max_diff);
+                CHECK(max_diff < 1e-6f && fabs(sum_fast - 1.0) < 1e-5 && sup_mismatch == 0u, msg);
+            }
+
+            /* 2e. Pure-temp coupled draw (nosort) matches exact dense coupled draw 16/16 seeds */
+            {
+                q4_sample_params_t sp;
+                q4_sample_params_default(&sp);
+                sp.temperature        = 0.8f;
+                sp.top_k              = 0;
+                sp.top_p              = 1.0f;
+                sp.min_p              = 0.0f;
+                sp.repetition_penalty = 1.15f;
+                sp.presence_penalty   = 0.25f;
+                sp.frequency_penalty  = 0.10f;
+                v42_ref_build_probs_full_qsort(logits, V, &sp, rec, 16u, p_ref);
+                int match_cnt = 0;
+                for (uint64_t sd = 1ULL; sd <= 16ULL; sd++) {
+                    int32_t t_fast = q4_sample_token_coupled(logits, V, NULL, &sp, rec, 16u, sd * 0x9E3779B97F4A7C15ULL);
+                    int32_t t_ref  = q4_spec_coupled_draw_probs(p_ref, V, sd * 0x9E3779B97F4A7C15ULL);
+                    if (t_fast == t_ref) match_cnt++;
+                }
+                CHECK(match_cnt == 16, "ik#3277-2e zero-sort coupled draw matches full-vocab reference 16/16 seeds");
+            }
+
+            /* 2f. Heap-overflow fallback on flat uniform logits (> 1024 stack survivors) */
+            {
+                const size_t VF = 2048u;
+                float flat[2048];
+                float pf[2048], pr[2048];
+                for (size_t i = 0u; i < VF; i++) flat[i] = 0.0f;
+                q4_sample_params_t sp;
+                q4_sample_params_default(&sp);
+                sp.temperature = 1.0f;
+                sp.top_k       = 0;
+                sp.top_p       = 0.90f;
+                sp.min_p       = 0.0f;
+                q4_build_probs(flat, VF, &sp, NULL, 0u, pf);
+                v42_ref_build_probs_full_qsort(flat, VF, &sp, NULL, 0u, pr);
+                float md = 0.0f;
+                for (size_t i = 0u; i < VF; i++) {
+                    float d = fabsf(pf[i] - pr[i]);
+                    if (d > md) md = d;
+                }
+                CHECK(md < 1e-6f, "ik#3277-2f flat-logit (>1024 survivors) heap fallback matches full qsort ref");
+            }
+
+            /* Wall-clock telemetry on V=248,320 (informational, not a flaky assertion) */
+            {
+                q4_sample_params_t sp;
+                q4_sample_params_default(&sp);
+                sp.temperature = 0.8f; sp.top_k = 0; sp.top_p = 0.95f; sp.min_p = 0.0f;
+                q4_rng_t rng; q4_rng_seed(&rng, 42ULL);
+                uint64_t t0 = q4_now_ns();
+                int32_t sink = 0;
+                for (int r = 0; r < 10; r++) sink ^= q4_sample_token(logits, V, &sp, rec, 16u, &rng);
+                double fast_us = (double)(q4_now_ns() - t0) / 10000.0;
+                uint64_t t1 = q4_now_ns();
+                v42_ref_build_probs_full_qsort(logits, V, &sp, rec, 16u, p_ref);
+                double ref_us = (double)(q4_now_ns() - t1) / 1000.0;
+                printf("  [bench] ik#3277 V=248320 top_k=0 top_p=0.95: fast=%.1f us vs qsort_ref=%.1f us (%.1fx, sink=%d)\n",
+                       fast_us, ref_us, (fast_us > 0.0) ? (ref_us / fast_us) : 0.0, sink);
+            }
+        }
+        free(logits);
+        free(p_fast);
+        free(p_ref);
+    }
+
+    /* ======================================================================
+     * 3. ik#3116: Grammar-FSM descending-logit early-stop & sparse T>0 verify
+     * ====================================================================== */
+    {
+        char tpath[256];
+        snprintf(tpath, sizeof(tpath), "%s/q4_v42_fsm_tok_%u.q4t", tmp_base, pid);
+        CHECK(write_test_1630_q4t(tpath) == 0, "ik#3116-3a create test .q4t tokenizer");
+        q4_tokenizer_t *tok = q4_tok_load(tpath);
+        CHECK(tok != NULL, "ik#3116-3b load test .q4t tokenizer");
+        if (tok) {
+            const size_t V = (size_t)q4_tok_vocab_size(tok);
+            float *t_lg = (float *)malloc(V * sizeof(float));
+            float *d_lg = (float *)malloc(V * sizeof(float));
+            float *p_ref = (float *)malloc(V * sizeof(float));
+            float *q_ref = (float *)malloc(V * sizeof(float));
+            CHECK(t_lg && d_lg && p_ref && q_ref, "ik#3116-3c alloc FSM parity buffers");
+            if (t_lg && d_lg && p_ref && q_ref) {
+                uint64_t s = 0xD1B54A32D192ED03ULL;
+                for (size_t i = 0u; i < V; i++) {
+                    s = s * 6364136223846793005ULL + 1ULL;
+                    t_lg[i] = -4.0f + 10.0f * (float)((s >> 40u) & 0xFFFFFFu) / (float)0x1000000u;
+                    s = s * 6364136223846793005ULL + 1ULL;
+                    d_lg[i] = -4.0f + 10.0f * (float)((s >> 40u) & 0xFFFFFFu) / (float)0x1000000u;
+                }
+                /* Put some illegal control tokens at the very top so early-stop skips them! */
+                t_lg[265] = 25.0f; /* <tool_call> */
+                t_lg[266] = 24.0f; /* </tool_call> */
+                t_lg[270] = 23.0f; /* foo<tool_call>bar */
+                d_lg[265] = 22.0f;
+                const int32_t rec[6] = { (int32_t)'a', (int32_t)'b', (int32_t)'"', (int32_t)'{', 260, (int32_t)'a' };
+
+                q4_sample_params_t p_greedy, p_stoch, p_draft;
+                q4_sample_params_default(&p_greedy);
+                p_greedy.temperature = 0.0f;
+                p_greedy.repetition_penalty = 1.15f;
+                p_greedy.presence_penalty   = 0.20f;
+                p_greedy.frequency_penalty  = 0.10f;
+
+                q4_sample_params_default(&p_stoch);
+                p_stoch.temperature        = 0.7f;
+                p_stoch.top_k              = 20;
+                p_stoch.top_p              = 0.95f;
+                p_stoch.min_p              = 0.02f;
+                p_stoch.repetition_penalty = 1.15f;
+                p_stoch.presence_penalty   = 0.20f;
+                p_stoch.frequency_penalty  = 0.10f;
+
+                p_draft = p_stoch;
+                p_draft.temperature = 0.85f;
+                p_draft.top_k       = 16;
+
+                q4_grammar_fsm_t *jfsm = q4_grammar_fsm_create(tok, Q4_GRAMMAR_JSON, true);
+                q4_grammar_fsm_t *cfsm = q4_grammar_fsm_create(tok, Q4_GRAMMAR_CUA, false);
+                CHECK(jfsm != NULL && cfsm != NULL, "ik#3116-3d create JSON & CUA FSMs");
+                if (jfsm && cfsm) {
+                    /* Sequence of JSON FSM transitions covering PRE_THINK -> ROOT -> KEY -> COLON -> VALUE -> IN_STR -> BUDGET=0 */
+                    const int32_t seq_toks[8] = { -1, 260, (int32_t)'{', (int32_t)'"', (int32_t)'k', (int32_t)'"', (int32_t)':', (int32_t)'"' };
+                    uint32_t sample_mismatches = 0u, coupled_mismatches = 0u, verify_mismatches = 0u;
+
+                    for (int step = 0; step < 9; step++) {
+                        if (step >= 1 && step <= 7) {
+                            (void)q4_grammar_fsm_advance_token(jfsm, seq_toks[step]);
+                        } else if (step == 8) {
+                            /* Exhaust max_tokens budget to test rem==0 stop-only state */
+                            q4_grammar_fsm_set_max_tokens(jfsm, 1u);
+                            (void)q4_grammar_fsm_advance_token(jfsm, (int32_t)'x');
+                        }
+                        q4_grammar_fsm_t *cur = jfsm;
+                        uint32_t n_al = 0u; int32_t single_t = -1;
+                        const uint64_t *mask = q4_grammar_fsm_build_mask(cur, &n_al, &single_t);
+
+                        /* Greedy parity */
+                        q4_rng_t r1, r2;
+                        q4_rng_seed(&r1, 1000ULL + (uint64_t)step);
+                        q4_rng_seed(&r2, 1000ULL + (uint64_t)step);
+                        int32_t g_fast = q4_sample_token_fsm(cur, t_lg, V, &p_greedy, rec, 6u, &r1);
+                        int32_t g_ref  = q4_sample_token_masked(t_lg, V, mask, &p_greedy, rec, 6u, &r2);
+                        if (g_fast != g_ref) sample_mismatches++;
+
+                        /* Stochastic T>0 parity + exact RNG state parity across 8 seeds */
+                        for (uint64_t sd = 0ULL; sd < 8ULL; sd++) {
+                            q4_rng_seed(&r1, 5000ULL + (uint64_t)step * 31ULL + sd);
+                            q4_rng_seed(&r2, 5000ULL + (uint64_t)step * 31ULL + sd);
+                            int32_t s_fast = q4_sample_token_fsm(cur, t_lg, V, &p_stoch, rec, 6u, &r1);
+                            int32_t s_ref  = q4_sample_token_masked(t_lg, V, mask, &p_stoch, rec, 6u, &r2);
+                            if (s_fast != s_ref || memcmp(&r1, &r2, sizeof(r1)) != 0) sample_mismatches++;
+
+                            uint64_t cseed = (sd + 1ULL) * 0xBF58476D1CE4E5B9ULL + (uint64_t)step;
+                            int32_t c_fast = q4_sample_token_coupled_fsm(cur, t_lg, V, &p_stoch, rec, 6u, cseed);
+                            int32_t c_ref  = q4_sample_token_coupled(t_lg, V, mask, &p_stoch, rec, 6u, cseed);
+                            if (c_fast != c_ref) coupled_mismatches++;
+                        }
+
+                        /* Speculative verify parity: DFlash-2 (draft_logits != NULL), DFly2 (NULL), & coupled */
+                        q4_build_probs_masked(t_lg, V, mask, &p_stoch, rec, 6u, p_ref);
+                        q4_build_probs_masked(d_lg, V, mask, &p_draft, rec, 6u, q_ref);
+                        int32_t test_drafts[4] = { g_ref, (int32_t)'a', (int32_t)'"', 258 };
+                        for (int di = 0; di < 4; di++) {
+                            const int32_t dt = test_drafts[di];
+                            for (int mode = 0; mode < 3; mode++) {
+                                const float *dl = (mode == 1) ? NULL : d_lg;
+                                const float *qr = (mode == 1) ? NULL : q_ref;
+                                const bool coupled = (mode == 2);
+                                const uint64_t cseed = 0x123456789ABCDEFULL + (uint64_t)(step * 17 + di * 3 + mode);
+                                q4_rng_seed(&r1, 9000ULL + (uint64_t)(step * 37 + di * 5 + mode));
+                                q4_rng_seed(&r2, 9000ULL + (uint64_t)(step * 37 + di * 5 + mode));
+                                int32_t o_fast = -1, o_ref = -1;
+                                bool a_fast = q4_spec_verify_logits_fsm(
+                                    cur, t_lg, dl, V, &p_stoch, &p_draft, rec, 6u,
+                                    dt, coupled, cseed, &r1, &o_fast);
+                                bool a_ref = coupled
+                                    ? q4_spec_coupled_sample(p_ref, qr, V, dt, cseed, &r2, &o_ref)
+                                    : q4_spec_reject_sample(p_ref, qr, V, dt, &r2, &o_ref);
+                                if (a_fast != a_ref || o_fast != o_ref ||
+                                    (!coupled && memcmp(&r1, &r2, sizeof(r1)) != 0)) {
+                                    verify_mismatches++;
+                                }
+                            }
+                        }
+                    }
+
+                    /* Also check CUA forced root token 267 ("{\"action\":\"") */
+                    {
+                        uint32_t n_al = 0u; int32_t st = -1;
+                        const uint64_t *cm = q4_grammar_fsm_build_mask(cfsm, &n_al, &st);
+                        q4_rng_t r1, r2; q4_rng_seed(&r1, 77ULL); q4_rng_seed(&r2, 77ULL);
+                        int32_t cf1 = q4_sample_token_fsm(cfsm, t_lg, V, &p_stoch, rec, 6u, &r1);
+                        int32_t cf2 = q4_sample_token_masked(t_lg, V, cm, &p_stoch, rec, 6u, &r2);
+                        if (cf1 != cf2) sample_mismatches++;
+                    }
+
+                    CHECK(sample_mismatches == 0u && coupled_mismatches == 0u && verify_mismatches == 0u,
+                          "ik#3116-3e 0 mismatches across ALL JSON/CUA FSM phases (greedy, T>0, coupled, DFlash-2, DFly2, rem=0)");
+
+                    q4_grammar_fsm_destroy(jfsm);
+                    q4_grammar_fsm_destroy(cfsm);
+                }
+            }
+            free(t_lg); free(d_lg); free(p_ref); free(q_ref);
+            q4_tok_free(tok);
+        }
+        (void)unlink(tpath);
+
+        /* 3f. Full 248,320-vocab sparse DFlash-2 T>0 verify parity + speedup telemetry (fsm == NULL) */
+        {
+            const size_t V = 248320u;
+            float *t_lg = (float *)malloc(V * sizeof(float));
+            float *d_lg = (float *)malloc(V * sizeof(float));
+            float *p_ref = (float *)malloc(V * sizeof(float));
+            float *q_ref = (float *)malloc(V * sizeof(float));
+            if (t_lg && d_lg && p_ref && q_ref) {
+                uint64_t s = 0xA5A5A5A55A5A5A5AULL;
+                for (size_t i = 0u; i < V; i++) {
+                    s = s * 6364136223846793005ULL + 1ULL;
+                    t_lg[i] = -10.0f + 8.0f * (float)((s >> 40u) & 0xFFFFFFu) / (float)0x1000000u;
+                    s = s * 6364136223846793005ULL + 1ULL;
+                    d_lg[i] = -10.0f + 8.0f * (float)((s >> 40u) & 0xFFFFFFu) / (float)0x1000000u;
+                }
+                for (size_t k = 0u; k < 30u; k++) {
+                    t_lg[k * 7919u + 13u] = 4.0f + 0.15f * (float)k;
+                    d_lg[k * 7919u + 13u] = 3.5f + 0.16f * (float)k;
+                }
+                q4_sample_params_t sp;
+                q4_sample_params_default(&sp);
+                sp.temperature = 0.7f; sp.top_k = 20; sp.top_p = 0.95f; sp.min_p = 0.0f;
+                const int32_t dt = (int32_t)(28u * 7919u + 13u);
+
+                q4_build_probs_masked(t_lg, V, NULL, &sp, NULL, 0u, p_ref);
+                q4_build_probs_masked(d_lg, V, NULL, &sp, NULL, 0u, q_ref);
+                uint32_t big_mm = 0u;
+                for (uint64_t sd = 0ULL; sd < 16ULL; sd++) {
+                    q4_rng_t r1, r2;
+                    q4_rng_seed(&r1, 0xCAFE0000ULL + sd);
+                    q4_rng_seed(&r2, 0xCAFE0000ULL + sd);
+                    int32_t o1 = -1, o2 = -1;
+                    bool a1 = q4_spec_verify_logits_fsm(NULL, t_lg, d_lg, V, &sp, &sp, NULL, 0u, dt, false, 0ULL, &r1, &o1);
+                    bool a2 = q4_spec_reject_sample(p_ref, q_ref, V, dt, &r2, &o2);
+                    if (a1 != a2 || o1 != o2 || memcmp(&r1, &r2, sizeof(r1)) != 0) big_mm++;
+                }
+                CHECK(big_mm == 0u, "ik#3116-3f 248K-vocab sparse DFlash-2 T>0 verify bit-exact vs 2x 1MiB dense probs (16/16)");
+
+                q4_rng_t r1, r2; q4_rng_seed(&r1, 777ULL); q4_rng_seed(&r2, 777ULL);
+                int32_t o_sink = 0;
+                uint64_t t0 = q4_now_ns();
+                for (int r = 0; r < 20; r++) {
+                    int32_t o = 0;
+                    (void)q4_spec_verify_logits_fsm(NULL, t_lg, d_lg, V, &sp, &sp, NULL, 0u, dt, false, 0ULL, &r1, &o);
+                    o_sink ^= o;
+                }
+                double sparse_us = (double)(q4_now_ns() - t0) / 20000.0;
+                uint64_t t1 = q4_now_ns();
+                for (int r = 0; r < 20; r++) {
+                    int32_t o = 0;
+                    q4_build_probs_masked(t_lg, V, NULL, &sp, NULL, 0u, p_ref);
+                    q4_build_probs_masked(d_lg, V, NULL, &sp, NULL, 0u, q_ref);
+                    (void)q4_spec_reject_sample(p_ref, q_ref, V, dt, &r2, &o);
+                    o_sink ^= o;
+                }
+                double dense_us = (double)(q4_now_ns() - t1) / 20000.0;
+                printf("  [bench] ik#3116 V=248320 DFlash-2 T=0.7 verify: sparse=%.1f us vs dense_2MiB=%.1f us (%.1fx, sink=%d)\n",
+                       sparse_us, dense_us, (sparse_us > 0.0) ? (dense_us / sparse_us) : 0.0, o_sink);
+            }
+            free(t_lg); free(d_lg); free(p_ref); free(q_ref);
+        }
+    }
+
+    /* ======================================================================
+     * 4. MobiInfer#644: Runtime-gated ARMv8 HWCAP_SHA2 + FIPS 180-4 KATs
+     * ====================================================================== */
+    {
+        char hex[65];
+        q4_sha256_hex("", 0u, hex);
+        CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0,
+              "MobiInfer#644-4a SHA-256 NIST KAT empty string");
+        q4_sha256_hex("abc", 3u, hex);
+        CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+              "MobiInfer#644-4b SHA-256 NIST KAT \"abc\"");
+        const char *nist2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        q4_sha256_hex(nist2, strlen(nist2), hex);
+        CHECK(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0,
+              "MobiInfer#644-4c SHA-256 NIST KAT 56-byte 2-block vector");
+
+        uint8_t *meg = (uint8_t *)malloc(1000000u);
+        CHECK(meg != NULL, "MobiInfer#644-4d alloc 1M NIST KAT buffer");
+        if (meg) {
+            memset(meg, 'a', 1000000u);
+            q4_sha256_hex(meg, 1000000u, hex);
+            uint8_t d_hw[32], d_sc[32];
+            q4_sha256(meg, 1000000u, d_hw);
+            q4_sha256_scalar(meg, 1000000u, d_sc);
+            CHECK(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0 &&
+                  memcmp(d_hw, d_sc, 32u) == 0,
+                  "MobiInfer#644-4e SHA-256 NIST 1,000,000x'a' KAT + scalar parity");
+
+            /* Edge lengths + odd-stride streaming parity against scalar reference */
+            const size_t lens[15] = { 0u, 1u, 55u, 56u, 63u, 64u, 65u, 119u, 120u, 127u, 128u, 129u, 512u, 4096u, 131073u };
+            for (size_t i = 0u; i < 131073u; i++) meg[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+            bool all_eq = true;
+            for (size_t li = 0u; li < 15u; li++) {
+                const size_t L = lens[li];
+                uint8_t d1[32], d2[32], d3[32];
+                q4_sha256(meg, L, d1);
+                q4_sha256_scalar(meg, L, d2);
+                q4_sha256_ctx_t sc;
+                q4_sha256_init(&sc);
+                size_t pos = 0u;
+                const size_t steps[5] = { 1u, 7u, 63u, 65u, 4097u };
+                size_t si = 0u;
+                while (pos < L) {
+                    size_t take = steps[si++ % 5u];
+                    if (take > L - pos) take = L - pos;
+                    q4_sha256_update(&sc, meg + pos, take);
+                    pos += take;
+                }
+                q4_sha256_final(&sc, d3);
+                if (memcmp(d1, d2, 32u) != 0 || memcmp(d1, d3, 32u) != 0) all_eq = false;
+            }
+            CHECK(all_eq, "MobiInfer#644-4f SHA-256 edge lengths (0..131073 B) & odd-chunk streaming match scalar");
+            printf("  [info] MobiInfer#644 q4_arm64_has_sha2()=%d\n", q4_arm64_has_sha2() ? 1 : 0);
+            free(meg);
+        }
+    }
+
+    /* ======================================================================
+     * 5. MobiInfer#760/#764: Adaptive resave delta, zero-I/O budget pre-reject,
+     *    & <=10 MiB zero-heap mmap(MAP_PRIVATE) verified visitor restore
+     * ====================================================================== */
+    {
+        /* 5a. Adaptive resave delta math */
+        CHECK(q4_prefix_adaptive_resave_delta(0u)      == 2048u &&
+              q4_prefix_adaptive_resave_delta(512u)    == 2048u &&
+              q4_prefix_adaptive_resave_delta(16384u)  == 2048u &&
+              q4_prefix_adaptive_resave_delta(32768u)  == 4096u &&
+              q4_prefix_adaptive_resave_delta(65536u)  == 8192u &&
+              q4_prefix_adaptive_resave_delta(131072u) == 16384u &&
+              q4_prefix_adaptive_resave_delta(262144u) == 32768u,
+              "MobiInfer#764-5a q4_prefix_adaptive_resave_delta = max(2048, n_tokens / 8)");
+
+        CHECK(q4_prefix_should_resave_disk(512u, 0u, Q4_PC_ANCHOR_EXACT) &&
+              q4_prefix_should_resave_disk(65537u, 65536u, Q4_PC_ANCHOR_SYSTEM) &&
+              q4_prefix_should_resave_disk(1024u, 512u, Q4_PC_ANCHOR_PRE_THINK) &&
+              !q4_prefix_should_resave_disk(1024u, 1024u, Q4_PC_ANCHOR_PRE_THINK) &&
+              !q4_prefix_should_resave_disk(65536u, 65000u, Q4_PC_ANCHOR_PRE_THINK) &&
+              !q4_prefix_should_resave_disk(73728u, 65536u, Q4_PC_ANCHOR_PRE_THINK) &&
+              q4_prefix_should_resave_disk(75000u, 65536u, Q4_PC_ANCHOR_PRE_THINK),
+              "MobiInfer#764-5b q4_prefix_should_resave_disk gates long-context thrashing while preserving initial & SYSTEM saves");
+
+        /* 5b. .q4state v2: zero-I/O over-budget pre-reject + zero-heap mmap visitor restore */
+        char pc_dir[256];
+        snprintf(pc_dir, sizeof(pc_dir), "%s/q4_v42_pc760_%u", tmp_base, pid);
+        rm_dir_flat(pc_dir);
+        uint8_t mfp[32];
+        for (int i = 0; i < 32; i++) mfp[i] = (uint8_t)(0x42u + i);
+
+        q4_prefix_cache_t *pc = q4_prefix_cache_open_v2(pc_dir, mfp, 16u, 1u /* 1 MiB budget */, 8u, 8u, 0u);
+        CHECK(pc != NULL, "MobiInfer#760-5c open 1 MiB .q4state v2 prefix cache");
+        if (pc) {
+            q4_prefix_cache_set_ram_slots(pc, 0u);
+            q4_prefix_cache_note_resave_delta_skip(pc);
+
+            /* Attempt 1.5 MiB save into 1 MiB budget -> MUST pre-reject with 0 disk files! */
+            const size_t big_sz = 1536u * 1024u;
+            uint8_t *big_kv = (uint8_t *)malloc(big_sz);
+            if (big_kv) {
+                memset(big_kv, 0x5Au, big_sz);
+                q4_prefix_state_t big_st;
+                memset(&big_st, 0, sizeof(big_st));
+                big_st.kv_format = Q4_KV_FMT_K8V4_G64;
+                big_st.seq_len   = 64u;
+                big_st.kv_data   = big_kv;
+                big_st.kv_bytes  = big_sz;
+                int32_t toks_big[16];
+                for (int i = 0; i < 16; i++) toks_big[i] = 100 + i;
+
+                int rc_big = q4_prefix_cache_save(pc, toks_big, 16u, Q4_PC_ANCHOR_EXACT, &big_st);
+                q4_prefix_cache_stats_t ps;
+                q4_prefix_cache_get_stats(pc, &ps);
+                uint32_t nf = v42_count_files_with_ext(pc_dir, ".q4state");
+                CHECK(rc_big < 0 && ps.disk_saves_skipped_budget == 1ULL &&
+                      ps.disk_saves_skipped_delta == 1ULL && ps.saves == 0ULL && nf == 0u,
+                      "MobiInfer#760-5d over-budget .q4state save pre-rejected with 0 files created on disk");
+                free(big_kv);
+            }
+
+            /* Valid 128 KiB state -> single-pass save + zero-heap mmap visitor restore! */
+            q4_prefix_state_t ok_st;
+            memset(&ok_st, 0, sizeof(ok_st));
+            ok_st.kv_format       = Q4_KV_FMT_K8V4_G64;
+            ok_st.gdn_state_dtype = 1u;
+            ok_st.seq_len         = 32u;
+            ok_st.kv_bytes        = 98304u;
+            ok_st.gdn_s_bytes     = 16384u;
+            ok_st.gdn_conv_bytes  = 8192u;
+            ok_st.ple_conv_bytes  = 4096u;
+            ok_st.aux_bytes       = 4096u;
+            ok_st.kv_data         = (uint8_t *)malloc(ok_st.kv_bytes);
+            ok_st.gdn_s_data      = (uint8_t *)malloc(ok_st.gdn_s_bytes);
+            ok_st.gdn_conv_data   = (uint8_t *)malloc(ok_st.gdn_conv_bytes);
+            ok_st.ple_conv_data   = (uint8_t *)malloc(ok_st.ple_conv_bytes);
+            ok_st.aux_data        = (uint8_t *)malloc(ok_st.aux_bytes);
+            if (ok_st.kv_data && ok_st.gdn_s_data && ok_st.gdn_conv_data && ok_st.ple_conv_data && ok_st.aux_data) {
+                for (size_t i = 0u; i < ok_st.kv_bytes; i++)       ok_st.kv_data[i]       = (uint8_t)((i * 29u + 3u) & 0xFFu);
+                for (size_t i = 0u; i < ok_st.gdn_s_bytes; i++)    ok_st.gdn_s_data[i]    = (uint8_t)((i * 17u + 5u) & 0xFFu);
+                for (size_t i = 0u; i < ok_st.gdn_conv_bytes; i++) ok_st.gdn_conv_data[i] = (uint8_t)((i * 11u + 7u) & 0xFFu);
+                for (size_t i = 0u; i < ok_st.ple_conv_bytes; i++) ok_st.ple_conv_data[i] = (uint8_t)((i * 7u + 13u) & 0xFFu);
+                for (size_t i = 0u; i < ok_st.aux_bytes; i++)      ok_st.aux_data[i]      = (uint8_t)(0xC3u ^ (uint8_t)i);
+
+                int32_t toks_ok[32], toks_q[40];
+                for (int i = 0; i < 32; i++) toks_ok[i] = 500 + i;
+                memcpy(toks_q, toks_ok, sizeof(toks_ok));
+                for (int i = 32; i < 40; i++) toks_q[i] = 900 + i;
+
+                CHECK(q4_prefix_cache_save(pc, toks_ok, 32u, Q4_PC_ANCHOR_PRE_THINK, &ok_st) == 0,
+                      "MobiInfer#760-5e save 128 KiB .q4state v2 succeeds within 1 MiB budget");
+
+                v42_visit_check_ctx_t vc;
+                memset(&vc, 0, sizeof(vc));
+                vc.ref = &ok_st;
+                uint32_t mlen = 0u; uint8_t ak = 0u; bool from_ram = true;
+                int lrc = q4_prefix_cache_load_best_cb(pc, toks_q, 40u, 39u, v42_prefix_visit_cb, &vc, &mlen, &ak, &from_ram);
+                q4_prefix_cache_stats_t ps;
+                q4_prefix_cache_get_stats(pc, &ps);
+                CHECK(lrc == 1 && mlen == 32u && ak == Q4_PC_ANCHOR_PRE_THINK && !from_ram &&
+                      vc.visits == 1u && !vc.from_ram && vc.exact_match &&
+                      ps.restore_zero_heap_hits >= 1ULL,
+                      "MobiInfer#760-5f zero-heap mmap visitor restores exact 5-section .q4state v2 (0-byte diff)");
+
+                /* Standalone v4.1 identity-bound .q4state visitor restore + tamper rejection */
+                q4_cache_identity_t cid;
+                memset(&cid, 0, sizeof(cid));
+                for (int i = 0; i < 32; i++) {
+                    cid.model_sha256[i]       = (uint8_t)(0x11u + i);
+                    cid.tokenizer_sha256[i]   = (uint8_t)(0x33u + i);
+                    cid.quant_profile_hash[i] = (uint8_t)(0x55u + i);
+                }
+                cid.rope_theta = 10000000.0;
+                cid.n_layers   = 40u;
+                cid.n_kv_heads = 2u;
+                cid.head_dim   = 256u;
+
+                char spath[256];
+                snprintf(spath, sizeof(spath), "%s/q4_v42_live_%u.q4state", tmp_base, pid);
+                uint64_t fbytes = 0ULL;
+                CHECK(q4_state_file_write_atomic_v41(spath, &cid, toks_ok, 32u, &ok_st, &fbytes) == 0 && fbytes > 4096ULL,
+                      "MobiInfer#760-5g write standalone v4.1 .q4state file");
+
+                memset(&vc, 0, sizeof(vc));
+                vc.ref = &ok_st;
+                int vrc = q4_state_file_read_verified_v41_cb(spath, &cid, v42_state_visit_cb, &vc);
+                CHECK(vrc == 0 && vc.visits == 1u && vc.matched_len == 32u && vc.exact_match,
+                      "MobiInfer#760-5h q4_state_file_read_verified_v41_cb zero-heap visitor verifies & restores exact state");
+
+                /* Wrong identity -> fail closed without calling visitor */
+                q4_cache_identity_t bad_cid = cid;
+                bad_cid.quant_profile_hash[0] ^= 0xFFu;
+                memset(&vc, 0, sizeof(vc));
+                vc.ref = &ok_st;
+                CHECK(q4_state_file_read_verified_v41_cb(spath, &bad_cid, v42_state_visit_cb, &vc) < 0 && vc.visits == 0u,
+                      "MobiInfer#760-5i q4_state_file_read_verified_v41_cb rejects mismatched identity before visitor");
+
+                /* 1-bit payload tamper -> fail closed before invoking visitor */
+                FILE *tf = fopen(spath, "r+b");
+                if (tf) {
+                    fseek(tf, 4096L + 512L, SEEK_SET);
+                    int ch = fgetc(tf);
+                    fseek(tf, 4096L + 512L, SEEK_SET);
+                    fputc(ch ^ 0x80, tf);
+                    fclose(tf);
+                }
+                memset(&vc, 0, sizeof(vc));
+                vc.ref = &ok_st;
+                CHECK(q4_state_file_read_verified_v41_cb(spath, &cid, v42_state_visit_cb, &vc) < 0 && vc.visits == 0u,
+                      "MobiInfer#760-5j q4_state_file_read_verified_v41_cb fails closed on 1-bit payload tamper");
+                (void)unlink(spath);
+            }
+            q4_prefix_state_free(&ok_st);
+            q4_prefix_cache_close(pc);
+        }
+        rm_dir_flat(pc_dir);
+
+        /* 5c. .q4ks snapshot store: over-budget pre-reject + single-pass CRC32+SHA256 + zero-heap mmap visitor */
+        char ks_dir[256];
+        snprintf(ks_dir, sizeof(ks_dir), "%s/q4_v42_ks760_%u", tmp_base, pid);
+        rm_dir_flat(ks_dir);
+
+        q4_kv_snapshot_store_t *ks = q4_kv_snapshot_open(ks_dir, mfp, 65536ULL /* 64 KiB cap */);
+        CHECK(ks != NULL, "MobiInfer#760-5k open 64 KiB .q4ks store");
+        if (ks) {
+            int32_t tks[16], tks_q[24];
+            for (int i = 0; i < 16; i++) tks[i] = 700 + i;
+            memcpy(tks_q, tks, sizeof(tks));
+            for (int i = 16; i < 24; i++) tks_q[i] = 800 + i;
+
+            /* 96 KiB snapshot > 64 KiB cap -> zero-I/O pre-reject! */
+            uint8_t *ov_buf = (uint8_t *)malloc(98304u);
+            if (ov_buf) {
+                memset(ov_buf, 0x3Cu, 98304u);
+                q4_prefix_state_t ov_st;
+                memset(&ov_st, 0, sizeof(ov_st));
+                ov_st.kv_format = Q4_KV_FMT_K8V4_G64;
+                ov_st.seq_len   = 16u;
+                ov_st.kv_data   = ov_buf;
+                ov_st.kv_bytes  = 98304u;
+                int ov_rc = q4_kv_snapshot_save(ks, tks, 16u, Q4_PC_ANCHOR_PRE_THINK, &ov_st);
+                q4_kv_snapshot_stats_t kst;
+                q4_kv_snapshot_get_stats(ks, &kst);
+                CHECK(ov_rc < 0 && kst.saves_skipped_budget == 1ULL && kst.saves == 0ULL &&
+                      v42_count_files_with_ext(ks_dir, ".q4ks") == 0u,
+                      "MobiInfer#760-5l over-budget .q4ks save pre-rejected with 0 files created on disk");
+                free(ov_buf);
+            }
+
+            /* 16 KiB snapshot -> single-pass CRC32+SHA256 save + exact/best zero-heap visitor restore */
+            uint8_t kv_small[12288], gdn_small[4096];
+            for (size_t i = 0u; i < sizeof(kv_small); i++)  kv_small[i]  = (uint8_t)((i * 23u + 1u) & 0xFFu);
+            for (size_t i = 0u; i < sizeof(gdn_small); i++) gdn_small[i] = (uint8_t)((i * 31u + 9u) & 0xFFu);
+            q4_prefix_state_t sm_st;
+            memset(&sm_st, 0, sizeof(sm_st));
+            sm_st.kv_format   = Q4_KV_FMT_K8V4_G64;
+            sm_st.seq_len     = 16u;
+            sm_st.kv_data     = kv_small;
+            sm_st.kv_bytes    = sizeof(kv_small);
+            sm_st.gdn_s_data  = gdn_small;
+            sm_st.gdn_s_bytes = sizeof(gdn_small);
+
+            CHECK(q4_kv_snapshot_save(ks, tks, 16u, Q4_PC_ANCHOR_PRE_THINK, &sm_st) == 0,
+                  "MobiInfer#760-5m save 16 KiB .q4ks with single-pass L1-hot CRC32+SHA256");
+
+            v42_visit_check_ctx_t vc1, vc2;
+            memset(&vc1, 0, sizeof(vc1)); vc1.ref = &sm_st;
+            memset(&vc2, 0, sizeof(vc2)); vc2.ref = &sm_st;
+            uint8_t ak1 = 0u, ak2 = 0u;
+            uint32_t mlen2 = 0u;
+            int er = q4_kv_snapshot_load_exact_cb(ks, tks, 16u, v42_prefix_visit_cb, &vc1, &ak1);
+            int br = q4_kv_snapshot_load_best_cb(ks, tks_q, 24u, 23u, v42_prefix_visit_cb, &vc2, &mlen2, &ak2);
+            q4_kv_snapshot_stats_t kst;
+            q4_kv_snapshot_get_stats(ks, &kst);
+            CHECK(er == 1 && vc1.visits == 1u && vc1.exact_match && ak1 == Q4_PC_ANCHOR_PRE_THINK &&
+                  br == 1 && vc2.visits == 1u && vc2.exact_match && mlen2 == 16u && ak2 == Q4_PC_ANCHOR_PRE_THINK &&
+                  kst.restore_zero_heap_hits >= 2ULL,
+                  "MobiInfer#760-5n .q4ks exact & best zero-heap mmap visitors restore 0-byte-diff payload");
+
+            /* 1-bit tamper on disk .q4ks -> visitor NOT called, rejected fail-closed */
+            uint8_t fp[32];
+            q4_kv_snapshot_fingerprint(mfp, tks, 16u, fp);
+            char fpath_ks[384], hex16[17];
+            static const char kH[] = "0123456789abcdef";
+            for (int i = 0; i < 8; i++) { hex16[i * 2] = kH[fp[i] >> 4]; hex16[i * 2 + 1] = kH[fp[i] & 0xFu]; }
+            hex16[16] = '\0';
+            snprintf(fpath_ks, sizeof(fpath_ks), "%s/ks_%s_16_prethink.q4ks", ks_dir, hex16);
+            FILE *kf = fopen(fpath_ks, "r+b");
+            CHECK(kf != NULL, "MobiInfer#760-5o locate .q4ks file for tamper test");
+            if (kf) {
+                fseek(kf, 4096L + 128L, SEEK_SET);
+                int ch = fgetc(kf);
+                fseek(kf, 4096L + 128L, SEEK_SET);
+                fputc(ch ^ 0x04, kf);
+                fclose(kf);
+            }
+            memset(&vc1, 0, sizeof(vc1)); vc1.ref = &sm_st;
+            int tr = q4_kv_snapshot_load_exact_cb(ks, tks, 16u, v42_prefix_visit_cb, &vc1, &ak1);
+            CHECK(tr < 0 && vc1.visits == 0u,
+                  "MobiInfer#760-5p .q4ks zero-heap visitor fails closed on 1-bit tamper before invoking callback");
+
+            q4_kv_snapshot_close(ks);
+        }
+        rm_dir_flat(ks_dir);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -39111,6 +40008,7 @@ int main(void) {
     test_v41_cache_warm_budget_and_profile();
     test_v41_g10a_slru_q4ep_and_ghost();
     test_v41_speed_bomb_d_lookahead_and_io();
+    test_v42_sota_host_speed_wins();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

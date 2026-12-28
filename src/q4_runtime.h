@@ -57,6 +57,7 @@ void     q4_sha256_update(q4_sha256_ctx_t *ctx, const void *data, size_t len);
 void     q4_sha256_final(const q4_sha256_ctx_t *ctx, uint8_t out_digest[32]);
 void     q4_sha256(const void *data, size_t len, uint8_t out_digest[32]);
 void     q4_sha256_hex(const void *data, size_t len, char out_hex[65]);
+void     q4_sha256_scalar(const void *data, size_t len, uint8_t out_digest[32]);
 
 /* ---- Human-readable qtype & layout helpers ---- */
 const char *q4_qtype_name(uint16_t qt);
@@ -172,6 +173,7 @@ uint32_t q4_resolve_kv_resident_toks(uint32_t requested_toks,
 
 /* ---- Platform hardware capability, 16 KB page alignment & APK device probe ---- */
 bool        q4_arm64_has_i8mm(void);
+bool        q4_arm64_has_sha2(void);
 bool        q4_arm64_has_evtstrm(void);
 bool        q4_arm64_has_wfxt(void);
 /* #1689 D6c (hyperflare#1293): ARM64 WFE/WFET + HWCAP_EVTSTRM low-power coherent mailbox wait */
@@ -942,6 +944,29 @@ bool     q4_spec_coupled_sample(const float *p_target_probs,
                                 uint64_t step_seed,
                                 q4_rng_t *rng,
                                 int32_t *out_tok);
+/* v4.2 (ik#3116): Grammar-FSM descending-logit early-stop & sparse T>0 verify (0-ULP exact!) */
+int32_t  q4_sample_token_fsm(q4_grammar_fsm_t *fsm,
+                             const float *logits, size_t vocab,
+                             const q4_sample_params_t *params,
+                             const int32_t *recent, size_t n_recent,
+                             q4_rng_t *rng);
+int32_t  q4_sample_token_coupled_fsm(q4_grammar_fsm_t *fsm,
+                                     const float *logits, size_t vocab,
+                                     const q4_sample_params_t *params,
+                                     const int32_t *recent, size_t n_recent,
+                                     uint64_t step_seed);
+bool     q4_spec_verify_logits_fsm(q4_grammar_fsm_t *fsm,
+                                   const float *target_logits,
+                                   const float *draft_logits_opt,
+                                   size_t vocab,
+                                   const q4_sample_params_t *target_params,
+                                   const q4_sample_params_t *draft_params_opt,
+                                   const int32_t *recent, size_t n_recent,
+                                   int32_t draft_tok,
+                                   bool coupled_sampling,
+                                   uint64_t step_seed,
+                                   q4_rng_t *rng,
+                                   int32_t *out_tok);
 /* #1693 (Strata#7148/#10013): Soft thinking-budget landing (<=32 tok) & think_eos_ban */
 #define Q4_THINK_SOFT_LANDING_WINDOW 32u
 void     q4_sampler_apply_think_eos_ban(float *logits, size_t vocab,
@@ -2612,7 +2637,20 @@ typedef struct q4_prefix_cache_stats {
     uint64_t coarse_saves;
     uint64_t coarse_hits;
     uint32_t coarse_stride;
+    /* v4.2 (MobiInfer#760/#764): zero-I/O over-budget pre-reject, adaptive resave & <=10 MiB restore */
+    uint64_t disk_saves_skipped_budget;
+    uint64_t disk_saves_skipped_delta;
+    uint64_t restore_zero_heap_hits;
 } q4_prefix_cache_stats_t;
+
+#define Q4_PREFIX_ADAPTIVE_RESAVE_MIN_DELTA 2048u
+#define Q4_PREFIX_MAX_RESTORE_STAGE_BYTES   (10u * 1024u * 1024u)
+
+uint32_t q4_prefix_adaptive_resave_delta(uint32_t n_tokens);
+bool     q4_prefix_should_resave_disk(uint32_t cur_tokens,
+                                      uint32_t prev_saved_tokens,
+                                      uint8_t anchor_kind);
+void     q4_prefix_cache_note_resave_delta_skip(q4_prefix_cache_t *pc);
 
 #define Q4_PREFIX_CACHE_MAX_RAM_SLOTS 4u
 #define Q4_PREFIX_RAM_MIN_TOTAL_MB    14500.0
@@ -2874,6 +2912,15 @@ int  q4_state_file_read_verified(const char *path,
                                  q4_prefix_state_t *out_st,
                                  int32_t **out_tokens,
                                  uint32_t *out_n_tokens);
+/* v4.2 (MobiInfer#760): Zero-heap mmap(MAP_PRIVATE) + single-pass SHA-256 visitor restore (<=10 MiB heap!) */
+typedef int (*q4_state_visit_fn)(void *user,
+                                 const q4_prefix_state_t *state,
+                                 const int32_t *tokens,
+                                 uint32_t n_tokens);
+int  q4_state_file_read_verified_cb(const char *path,
+                                    const uint8_t model_fp_sha256[32],
+                                    q4_state_visit_fn visit_fn,
+                                    void *visit_user);
 
 /* ============================================================================
  * 4d. v2.1 W4B-3 (#1381): Unified Radix .q4pc Prefix Tree + Append-Only LSC
