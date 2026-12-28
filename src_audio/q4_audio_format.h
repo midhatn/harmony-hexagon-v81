@@ -254,6 +254,7 @@ bool     q4_aud_verify_cache_record(const char *cache_dir, const char *pack_path
 /* Reusable GEMM scratch release (0 MB idle audio RAM on close) & disjoint worker pools */
 typedef void (*q4_aud_par_fn_t)(void *ctx, int tid, int nt);
 void     q4_aud_thread_set_pool(int pool_id); /* 0 = primary (LLM/ASR), 1 = disjoint secondary (NeuCodec) */
+int      q4_aud_thread_get_pool(void);
 void     q4_aud_parallel_for(q4_aud_par_fn_t fn, void *ctx, int n_threads);
 void     q4_aud_scratch_release(void);
 
