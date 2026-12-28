@@ -3605,7 +3605,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             take = mtp_start - pos;
         }
         bool is_last = (pos + take == n_prompt);
-        bool need_df_chunk  = want_df_taps && (pos >= df2_need_from);
+        const uint32_t df_sinks = want_df_taps ? q4_engine_dflash2_sink_tokens(eng) : 0u;
+        const bool need_df_tail = want_df_taps && (pos >= df2_need_from);
+        const bool need_df_sink = want_df_taps && (df_sinks > 0u && pos < df_sinks);
+        bool need_df_chunk  = need_df_tail || need_df_sink;
         bool need_mtp_chunk = want_mtp_r && (pos >= mtp_start);
         /* #401 Wave-4 §4.2: Double-buffered chunk c+1 2T Q4E2 O_DIRECT prefetch (eng_buf[2])
          * overlapped while Hexagon HMX runs chunk c (0 extra blocking on chunks 1..N-1!) */
@@ -3654,7 +3657,12 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             goto cleanup;
         }
         if (need_df_chunk) {
-            (void)q4_engine_dflash2_ingest(eng, take, pos);
+            uint32_t df_take = take;
+            if (!need_df_tail && need_df_sink) {
+                const uint32_t sink_rem = df_sinks - pos;
+                if (df_take > sink_rem) df_take = sink_rem;
+            }
+            (void)q4_engine_dflash2_ingest(eng, df_take, pos);
         }
         if (need_mtp_chunk) {
             /* Catch up blk.40 MTP KV for trailing mtp_window positions only */

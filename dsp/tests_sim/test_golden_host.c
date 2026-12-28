@@ -6171,14 +6171,24 @@ static int run_arm28a_k128_unit(void) {
         memset(ctx.df_ring_tags, 0, df_tag_b);
         int rc_imp2 = q4_engine_sync_state(&ctx, 1u, aux, aux_written, NULL);
         int synth_tags_ok = (rc_imp2 == Q4_OK && memcmp(ctx.df_ring_tags, ref_tags, df_tag_b) == 0);
+        /* #297 P1-1: Legacy untagged wrapped ring (df_conv_state_vaddr==0, df_ctx_len > df_cap) MUST fail closed! */
+        st.df_conv_state_vaddr = 0ULL;
+        st.df_ctx_len = Q4_DF_RING_SIZE + 64u;
+        st.df_epoch   = 7u;
+        memset(ctx.df_ring_tags, 0x5A, df_tag_b);
+        int rc_imp_leg = q4_engine_sync_state(&ctx, 1u, aux, aux_written, NULL);
+        int leg_fc_ok = (rc_imp_leg == Q4_OK && st.df_ctx_len == 0u && st.df_epoch == 0u);
+        for (uint32_t k = 0u; k < Q4_DF_SINK_TOKENS_DEFAULT && leg_fc_ok; k++) {
+            if (ctx.df_ring_tags[k] != 0ULL) leg_fc_ok = 0;
+        }
         int bad_dir_ok = (q4_engine_sync_state(&ctx, 2u, NULL, 0u, NULL) == Q4_ERR_INVALID_ARG);
 
         int sync_ok = (rc_exp == Q4_OK && rc_imp == Q4_OK && aux_written > 32768u &&
                        got_magic == Q4_SYNC_IDX_MAGIC && exp_tags_ok && slabs_intact &&
-                       rmtp_ok && imp_tags_ok && idx_ok && synth_tags_ok && bad_dir_ok);
-        printf("  [%s] BS-S1 Q4_OP_SYNC_STATE Export/Import (Q4IX v1, %u B): slabs=%d rmtp=%d tags=%d/%d idx=%d bad_dir=%d\n",
+                       rmtp_ok && imp_tags_ok && idx_ok && synth_tags_ok && leg_fc_ok && bad_dir_ok);
+        printf("  [%s] BS-S1 Q4_OP_SYNC_STATE Export/Import (Q4IX v1, %u B): slabs=%d rmtp=%d tags=%d/%d leg_fc=%d idx=%d bad_dir=%d\n",
                sync_ok ? "PASS" : "FAIL", aux_written, slabs_intact, rmtp_ok,
-               imp_tags_ok, synth_tags_ok, idx_ok, bad_dir_ok);
+               imp_tags_ok, synth_tags_ok, leg_fc_ok, idx_ok, bad_dir_ok);
         if (!sync_ok) fails++;
 
         q4_engine_destroy(&ctx);

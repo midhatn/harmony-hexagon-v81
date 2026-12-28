@@ -4905,6 +4905,7 @@ int          q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
                                                  float *out_tail_probs);
 int          q4_engine_dflash2_rewind(q4_engine_t *eng, uint32_t target_pos);
 uint32_t     q4_engine_dflash2_kv_pos(const q4_engine_t *eng);
+uint32_t     q4_engine_dflash2_sink_tokens(const q4_engine_t *eng);
 
 /* #1744 EG-B5: Q4DY DFly2 zero-KV QSA drafter host validation, sibling discovery, load/unload & draft */
 int          q4_dfly2_validate_header(const q4_dfly2_host_hdr_t *hdr, uint64_t file_bytes);
