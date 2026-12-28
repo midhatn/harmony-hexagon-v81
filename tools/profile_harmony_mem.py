@@ -220,6 +220,7 @@ class PolicyThresholds:
     max_rss_mb: Optional[float] = None
     min_mem_avail_mb: Optional[float] = None
     require_dmabuf_source: bool = False
+    max_system_swap_mb: Optional[float] = None
 
 
 @dataclass
@@ -455,6 +456,8 @@ def parse_dmabuf_buffers(text: str, source: str = "sysfs_dmabuf_buffers") -> Dma
         line = raw_line.strip()
         if not line:
             continue
+        if line.startswith("DMABUF_SYSFS_UNREADABLE"):
+            return DmaBufSnapshot(total_bytes=0, buffer_count=0, by_exporter={}, source="unavailable", observable=False)
         if line.startswith("DMABUF_SYSFS_EMPTY"):
             return DmaBufSnapshot(total_bytes=0, buffer_count=0, by_exporter={}, source=source, observable=True)
         if line.startswith("DMABUF_SYSFS_ENTRY"):
@@ -533,7 +536,7 @@ def parse_dumpsys_meminfo(text: str) -> DumpsysMeminfoSample:
     re_free_ram = re.compile(r"Free RAM:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
     re_used_ram = re.compile(r"Used RAM:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
     re_lost_ram = re.compile(r"Lost RAM:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
-    re_dmabuf_heap = re.compile(r"DMA-BUF\s+Heap:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
+    re_dmabuf_heap = re.compile(r"DMA-BUF\s+Heaps?:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
     re_dmabuf = re.compile(r"(?:^|\s)DMA-BUF:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
     re_ion = re.compile(r"(?:^|\s)ION:\s*([\d,]+)\s*([KMG]?B?)", re.IGNORECASE)
     re_zram = re.compile(
@@ -739,28 +742,33 @@ def read_local_dmabuf_snapshot() -> DmaBufSnapshot:
     sysfs_root = Path("/sys/kernel/dmabuf/buffers")
     if sysfs_root.is_dir():
         lines: list[str] = []
+        unreadable = False
         try:
             entries = sorted(sysfs_root.iterdir())
         except OSError:
             entries = []
-        for entry in entries:
-            if not entry.is_dir():
-                continue
-            sz_p = entry / "size"
-            exp_p = entry / "exporter_name"
-            try:
-                sz_txt = sz_p.read_text(encoding="utf-8", errors="replace").strip()
-                exp_txt = (
-                    exp_p.read_text(encoding="utf-8", errors="replace").strip()
-                    if exp_p.is_file()
-                    else "unknown"
-                )
-                lines.append(f"DMABUF_SYSFS_ENTRY {entry.name} {sz_txt} {exp_txt}")
-            except OSError:
-                continue
-        if not lines:
-            return DmaBufSnapshot(total_bytes=0, buffer_count=0, source="sysfs_dmabuf_buffers", observable=True)
-        return parse_dmabuf_buffers("\n".join(lines), source="sysfs_dmabuf_buffers")
+            unreadable = True
+        if not unreadable:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                sz_p = entry / "size"
+                exp_p = entry / "exporter_name"
+                try:
+                    sz_txt = sz_p.read_text(encoding="utf-8", errors="replace").strip()
+                    exp_txt = (
+                        exp_p.read_text(encoding="utf-8", errors="replace").strip()
+                        if exp_p.is_file()
+                        else "unknown"
+                    )
+                    lines.append(f"DMABUF_SYSFS_ENTRY {entry.name} {sz_txt} {exp_txt}")
+                except OSError:
+                    unreadable = True
+                    continue
+            if lines:
+                return parse_dmabuf_buffers("\n".join(lines), source="sysfs_dmabuf_buffers")
+            if not unreadable:
+                return DmaBufSnapshot(total_bytes=0, buffer_count=0, source="sysfs_dmabuf_buffers", observable=True)
 
     for table_path in (Path("/sys/kernel/dmabuf/buffers"), Path("/sys/kernel/debug/dma_buf/bufinfo")):
         if table_path.is_file():
@@ -881,15 +889,17 @@ def evaluate_iteration(
                 f"iter {it.iteration}: peak VmSwap {it.peak_vm_swap_mb:.2f} MiB "
                 f"> max_swap_mb {policy.max_swap_mb:.2f} MiB"
             )
-        if it.system_swap_delta_mb > policy.max_swap_mb + 1e-6:
-            violations.append(
-                f"iter {it.iteration}: system swap delta {it.system_swap_delta_mb:.2f} MiB "
-                f"> max_swap_mb {policy.max_swap_mb:.2f} MiB"
-            )
         if it.peak_swap_pss_mb is not None and it.peak_swap_pss_mb > policy.max_swap_mb + 1e-6:
             violations.append(
                 f"iter {it.iteration}: peak SwapPSS {it.peak_swap_pss_mb:.2f} MiB "
                 f"> max_swap_mb {policy.max_swap_mb:.2f} MiB"
+            )
+
+    if policy.max_system_swap_mb is not None and policy.max_system_swap_mb >= 0.0:
+        if it.system_swap_delta_mb > policy.max_system_swap_mb + 1e-6:
+            violations.append(
+                f"iter {it.iteration}: system swap delta {it.system_swap_delta_mb:.2f} MiB "
+                f"> max_system_swap_mb {policy.max_system_swap_mb:.2f} MiB"
             )
 
     if policy.max_dmabuf_leak_mb >= 0.0:
@@ -1381,6 +1391,7 @@ def run_adb_script(
     serial: Optional[str],
     script_body: str,
     timeout_sec: float = 600.0,
+    cleanup_glob: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Push a temporary POSIX sh script to Android, run it, and remove it cleanly."""
     base = build_adb_base_cmd(adb, serial)
@@ -1400,13 +1411,29 @@ def run_adb_script(
             timeout=30.0,
             check=True,
         )
-        return subprocess.run(
-            base + ["shell", f"sh {remote_sh}; _rc=$?; rm -f {remote_sh}; exit $_rc"],
-            text=True,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
+        try:
+            return subprocess.run(
+                base + ["shell", f"sh {remote_sh}; _rc=$?; rm -f {remote_sh}; exit $_rc"],
+                text=True,
+                capture_output=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            rm_targets = [shlex.quote(remote_sh)]
+            if cleanup_glob:
+                rm_targets.append(cleanup_glob)
+            try:
+                subprocess.run(
+                    base + ["shell", f"rm -f {' '.join(rm_targets)}"],
+                    text=True,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
     finally:
         try:
             os.unlink(local_sh)
@@ -1417,23 +1444,39 @@ def run_adb_script(
 _ADB_REMOTE_HELPERS = r"""
 emit_dmabuf() {
   if [ -d /sys/kernel/dmabuf/buffers ]; then
+    if ! ls /sys/kernel/dmabuf/buffers >/dev/null 2>&1; then
+      echo "DMABUF_SYSFS_UNREADABLE"
+      return 0
+    fi
     _cnt=0
+    _unreadable=0
     for _d in /sys/kernel/dmabuf/buffers/*; do
       [ -d "$_d" ] || continue
       _ino="${_d##*/}"
+      if [ ! -r "$_d/size" ]; then
+        _unreadable=1
+        continue
+      fi
       _sz=$(cat "$_d/size" 2>/dev/null)
-      [ -n "$_sz" ] || continue
+      if [ -z "$_sz" ]; then
+        _unreadable=1
+        continue
+      fi
       _exp=$(cat "$_d/exporter_name" 2>/dev/null || echo unknown)
       echo "DMABUF_SYSFS_ENTRY $_ino $_sz $_exp"
       _cnt=$(( _cnt + 1 ))
     done
     if [ "$_cnt" -eq 0 ]; then
-      echo "DMABUF_SYSFS_EMPTY"
+      if [ "$_unreadable" -ne 0 ]; then
+        echo "DMABUF_SYSFS_UNREADABLE"
+      else
+        echo "DMABUF_SYSFS_EMPTY"
+      fi
     fi
   elif [ -r /sys/kernel/dmabuf/buffers ]; then
-    cat /sys/kernel/dmabuf/buffers 2>/dev/null || true
+    cat /sys/kernel/dmabuf/buffers 2>/dev/null || echo "DMABUF_SYSFS_UNREADABLE"
   elif [ -r /sys/kernel/debug/dma_buf/bufinfo ]; then
-    cat /sys/kernel/debug/dma_buf/bufinfo 2>/dev/null || true
+    cat /sys/kernel/debug/dma_buf/bufinfo 2>/dev/null || echo "DMABUF_SYSFS_UNREADABLE"
   fi
 }
 
@@ -1445,14 +1488,15 @@ emit_tmp_inv() {
   _dir="$1"
   [ -d "$_dir" ] || return 0
   if command -v stat >/dev/null 2>&1; then
-    find "$_dir" -type f 2>/dev/null | while IFS= read -r _f; do
-      _b="${_f##*/}"
-      case "$_b" in
-        _q4mem_*) continue ;;
-      esac
-      _sz=$(stat -c '%s' "$_f" 2>/dev/null || wc -c < "$_f" 2>/dev/null || echo 0)
-      echo "$_sz $_f"
-    done
+    find "$_dir" -type f -exec stat -c '%s %n' {} + 2>/dev/null || \
+      find "$_dir" -type f 2>/dev/null | while IFS= read -r _f; do
+        _b="${_f##*/}"
+        case "$_b" in
+          _q4mem_*) continue ;;
+        esac
+        _sz=$(stat -c '%s' "$_f" 2>/dev/null || wc -c < "$_f" 2>/dev/null || echo 0)
+        echo "$_sz $_f"
+      done
   else
     find "$_dir" -type f 2>/dev/null | while IFS= read -r _f; do
       _b="${_f##*/}"
@@ -1472,15 +1516,23 @@ emit_proc_tree_tick() {
   echo "---MEMINFO---"
   grep -E "^(MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree|SwapCached|Dmabuf|ION|IonTotal|SUnreclaim):" /proc/meminfo 2>/dev/null || true
   if [ "$_root" -gt 0 ]; then
-    _pids="$_root"
-    for _p in /proc/[0-9]*; do
-      _pid="${_p##*/}"
-      [ "$_pid" = "$_root" ] && continue
-      _ppid=$(awk '/^PPid:/{print $2}' "$_p/status" 2>/dev/null)
-      if [ "$_ppid" = "$_root" ]; then
-        _pids="$_pids $_pid"
-      fi
-    done
+    _pids=$( (ps -A -o pid,ppid 2>/dev/null || ps -eo pid,ppid 2>/dev/null) | awk -v root="$_root" '
+      $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { pp[$1] = $2 }
+      END {
+        in_tree[root] = 1
+        changed = 1
+        while (changed) {
+          changed = 0
+          for (p in pp) {
+            if (!(p in in_tree) && (pp[p] in in_tree)) {
+              in_tree[p] = 1
+              changed = 1
+            }
+          }
+        }
+        for (p in in_tree) printf "%s ", p
+      }')
+    [ -n "$_pids" ] || _pids="$_root"
     for _pid in $_pids; do
       if [ -r "/proc/$_pid/status" ]; then
         echo "---PROC_STATUS $_pid---"
@@ -1504,13 +1556,15 @@ def build_adb_iteration_script(
     tmp_dir: str = "/data/local/tmp",
     dmabuf_reclaim_wait_sec: float = 3.0,
     env: Optional[dict[str, str]] = None,
+    tag: Optional[str] = None,
 ) -> str:
     """Build self-cleaning Android Toybox POSIX `sh` script for one profiled run."""
-    tag = f"{HARNESS_TMP_PREFIX}{os.getpid()}_{int(time.time() * 1000) & 0xFFFFF}"
-    out_file = f"/data/local/tmp/{tag}.out"
-    err_file = f"/data/local/tmp/{tag}.err"
-    tel_file = f"/data/local/tmp/{tag}.tel"
-    done_file = f"/data/local/tmp/{tag}.done"
+    eff_tag = tag or f"{HARNESS_TMP_PREFIX}{os.getpid()}_{int(time.time() * 1000) & 0xFFFFF}"
+    out_file = f"/data/local/tmp/{eff_tag}.out"
+    err_file = f"/data/local/tmp/{eff_tag}.err"
+    tel_file = f"/data/local/tmp/{eff_tag}.tel"
+    meta_file = f"/data/local/tmp/{eff_tag}.meta"
+    done_file = f"/data/local/tmp/{eff_tag}.done"
 
     env_exports = ""
     if env:
@@ -1522,8 +1576,14 @@ def build_adb_iteration_script(
             env_exports = "\n".join(lines) + "\n"
 
     inner_cmd = (
-        f"{env_exports}( {cmd_str} ) > {shlex.quote(out_file)} 2> {shlex.quote(err_file)}; "
-        f"_R=$?; touch {shlex.quote(done_file)}; exit $_R"
+        f"{env_exports}"
+        f"_CT0=$(date +%s%N 2>/dev/null || echo 0)\n"
+        f"(\n{cmd_str}\n) > {shlex.quote(out_file)} 2> {shlex.quote(err_file)}\n"
+        f"_R=$?\n"
+        f"_CT1=$(date +%s%N 2>/dev/null || echo 0)\n"
+        f"echo \"CHILD_RC=$_R CHILD_T0=$_CT0 CHILD_T1=$_CT1\" > {shlex.quote(meta_file)}\n"
+        f"touch {shlex.quote(done_file)}\n"
+        f"exit $_R"
     )
     reclaim_steps = max(0, int(round(dmabuf_reclaim_wait_sec / 0.5)))
 
@@ -1533,9 +1593,10 @@ def build_adb_iteration_script(
 _OUT={shlex.quote(out_file)}
 _ERR={shlex.quote(err_file)}
 _TEL={shlex.quote(tel_file)}
+_META={shlex.quote(meta_file)}
 _DONE={shlex.quote(done_file)}
 _TMPDIR={shlex.quote(tmp_dir)}
-rm -f "$_OUT" "$_ERR" "$_TEL" "$_DONE"
+rm -f "$_OUT" "$_ERR" "$_TEL" "$_META" "$_DONE"
 
 echo "===Q4MEM_PRE_MEMINFO==="
 grep -E "^(MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree|SwapCached|Dmabuf|ION|IonTotal|SUnreclaim):" /proc/meminfo 2>/dev/null || true
@@ -1559,6 +1620,7 @@ _RC=$?
 _T1=$(date +%s%N 2>/dev/null || echo 0)
 
 echo "===Q4MEM_META rc=${{_RC}} t0=${{_T0}} t1=${{_T1}}==="
+cat "$_META" 2>/dev/null || true
 echo "===Q4MEM_STDOUT_START==="
 cat "$_OUT" 2>/dev/null || true
 echo ""
@@ -1571,7 +1633,7 @@ echo "===Q4MEM_TICKS_START==="
 cat "$_TEL" 2>/dev/null || true
 echo "===Q4MEM_TICKS_END==="
 
-rm -f "$_OUT" "$_ERR" "$_TEL" "$_DONE"
+rm -f "$_OUT" "$_ERR" "$_TEL" "$_META" "$_DONE"
 
 _RI=0
 while [ "$_RI" -lt {reclaim_steps} ]; do
@@ -1630,7 +1692,17 @@ def parse_adb_iteration_output(
     ticks_txt = _extract_section(text, "===Q4MEM_TICKS_START===", "===Q4MEM_TICKS_END===")
 
     m_meta = re.search(r"===Q4MEM_META rc=(-?\d+) t0=([^\s=]+) t1=([^\s=]+)===", text)
-    if m_meta:
+    m_child = re.search(r"^CHILD_RC=(-?\d+)\s+CHILD_T0=([^\s]+)\s+CHILD_T1=([^\s]+)", text, re.MULTILINE)
+    if m_child:
+        exit_code = int(m_child.group(1))
+        ct0_s, ct1_s = m_child.group(2), m_child.group(3)
+        if ct0_s.isdigit() and ct1_s.isdigit() and int(ct0_s) > 0 and int(ct1_s) > int(ct0_s):
+            wall_ms = (int(ct1_s) - int(ct0_s)) / 1_000_000.0
+        elif m_meta and m_meta.group(2).isdigit() and m_meta.group(3).isdigit() and int(m_meta.group(3)) > int(m_meta.group(2)) > 0:
+            wall_ms = (int(m_meta.group(3)) - int(m_meta.group(2))) / 1_000_000.0
+        else:
+            wall_ms = fallback_wall_ms
+    elif m_meta:
         exit_code = int(m_meta.group(1))
         t0_s, t1_s = m_meta.group(2), m_meta.group(3)
         if t0_s.isdigit() and t1_s.isdigit():
@@ -1765,16 +1837,24 @@ def run_adb_iteration(
 ) -> IterationResult:
     """Execute one iteration on an ADB Android target."""
     cmd_str = spec.cmd if isinstance(spec.cmd, str) else " ".join(shlex.quote(str(x)) for x in spec.cmd)
+    run_tag = f"{HARNESS_TMP_PREFIX}{os.getpid()}_{int(time.time() * 1000) & 0xFFFFF}_{iteration}"
     script = build_adb_iteration_script(
         cmd_str,
         sample_interval_s=sample_interval_s,
         tmp_dir=tmp_dir,
         dmabuf_reclaim_wait_sec=dmabuf_reclaim_wait_sec,
         env=spec.env,
+        tag=run_tag,
     )
     t0 = time.monotonic()
     try:
-        cp = run_adb_script(adb, serial, script, timeout_sec=spec.timeout_sec + dmabuf_reclaim_wait_sec + 30.0)
+        cp = run_adb_script(
+            adb,
+            serial,
+            script,
+            timeout_sec=spec.timeout_sec + dmabuf_reclaim_wait_sec + 30.0,
+            cleanup_glob=f"/data/local/tmp/{run_tag}.*",
+        )
         wall_ms = (time.monotonic() - t0) * 1000.0
         return parse_adb_iteration_output(
             cp.stdout,
@@ -1851,6 +1931,7 @@ def build_modality_presets(
         env = {
             "LD_LIBRARY_PATH": f"/vendor/lib64:{bin_dir}",
             "ADSP_LIBRARY_PATH": f"{bin_dir};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp",
+            "CDSP_LIBRARY_PATH": f"{bin_dir};/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp",
         }
 
     q4_npu = f"{bin_dir}/q4-npu"
@@ -2151,7 +2232,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-swap-mb",
         type=float,
         default=0.0,
-        help="Maximum allowed VmSwap / system swap delta in MiB (default: 0; <0 disables)",
+        help="Maximum allowed target process-tree VmSwap/SwapPSS in MiB (default: 0; <0 disables)",
+    )
+    ap.add_argument(
+        "--max-system-swap-mb",
+        type=float,
+        default=None,
+        help="Optional cap on global /proc/meminfo SwapFree delta in MiB (default: informational only)",
+    )
+    ap.add_argument(
+        "--forbid-system-swap",
+        action="store_true",
+        help="Alias for --max-system-swap-mb 0 (gate on global Android/Linux swap growth)",
     )
     ap.add_argument(
         "--max-dmabuf-leak-mb",
@@ -2237,6 +2329,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_rss_mb=args.max_rss_mb,
         min_mem_avail_mb=args.min_mem_avail_mb,
         require_dmabuf_source=args.require_dmabuf_source,
+        max_system_swap_mb=(0.0 if args.forbid_system_swap else args.max_system_swap_mb),
     )
 
     use_adb = (args.target == "adb") or (args.target == "auto" and bool(args.adb_serial))

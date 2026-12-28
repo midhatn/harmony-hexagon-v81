@@ -249,18 +249,28 @@ class TestDeviceSmokeChecklists(unittest.TestCase):
             "  android.permission.RECORD_AUDIO\n"
             "  android.permission.FOREGROUND_SERVICE\n"
             "  com.android.alarm.permission.SET_ALARM\n"
+            "  com.harmony.qwen4.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION\n"
             "install permissions:\n"
         )
         pa = qa.audit_android_permissions(good_perms)
         self.assertTrue(pa["passed"])
         self.assertEqual(pa["forbidden_count"], 0)
-        self.assertEqual(pa["requested_count"], 4)
+        self.assertEqual(pa["requested_count"], 5)
         self.assertIn("com.android.alarm.permission.SET_ALARM", pa["requested_permissions"])
+        self.assertIn(
+            "com.harmony.qwen4.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+            pa["requested_permissions"],
+        )
 
-        bad_perms = "requested permissions:\n  android.permission.MANAGE_EXTERNAL_STORAGE\n"
+        bad_perms = (
+            "requested permissions:\n"
+            "  android.permission.MANAGE_EXTERNAL_STORAGE\n"
+            "  android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION\n"
+            "  android.permission.FOREGROUND_SERVICE_MICROPHONE\n"
+        )
         pb = qa.audit_android_permissions(bad_perms)
         self.assertFalse(pb["passed"])
-        self.assertEqual(pb["forbidden_count"], 1)
+        self.assertEqual(pb["forbidden_count"], 3)
 
         def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[Any]:
             joined = " ".join(cmd)

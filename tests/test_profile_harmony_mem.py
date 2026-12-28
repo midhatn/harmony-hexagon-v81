@@ -165,10 +165,33 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(snap2.buffer_count, 2)
         self.assertEqual(snap2.total_bytes, 1052672)
 
-        # Format 3: empty sysfs dir
+        # Format 3: empty sysfs dir vs SELinux unreadable sysfs dir (#3292 P0)
         snap_empty = pm.parse_dmabuf_buffers("DMABUF_SYSFS_EMPTY\n")
         self.assertTrue(snap_empty.observable)
         self.assertEqual(snap_empty.total_bytes, 0)
+
+        snap_unreadable = pm.parse_dmabuf_buffers("DMABUF_SYSFS_UNREADABLE\n")
+        self.assertFalse(snap_unreadable.observable)
+        self.assertEqual(snap_unreadable.source, "unavailable")
+
+        # Unreadable sysfs MUST fall through to dumpsys meminfo (plural 'DMA-BUF Heaps:', ignoring 'Heaps pool:')
+        ds_android16 = (
+            "Total RAM: 15,600,000K (status normal)\n"
+            "  DMA-BUF: 966,388K (295,832K mapped + 670,556K unmapped)\n"
+            "  DMA-BUF Heaps: 966,388K\n"
+            "  DMA-BUF Heaps pool: 12,345K\n"
+            "  ZRAM: 6,063,796K physical used for 18,000,000K in swap\n"
+        )
+        snap_fb1 = pm.dmabuf_from_sources(sysfs_text="DMABUF_SYSFS_UNREADABLE\n", dumpsys_text=ds_android16)
+        self.assertTrue(snap_fb1.observable)
+        self.assertEqual(snap_fb1.source, "dumpsys_meminfo_dmabuf")
+        self.assertEqual(snap_fb1.total_bytes, 966388 * 1024)
+
+        ds_heaps_only = "  DMA-BUF Heaps: 524,288K\n  DMA-BUF Heaps pool: 4,096K\n"
+        snap_fb2 = pm.dmabuf_from_sources(sysfs_text="DMABUF_SYSFS_UNREADABLE\n", dumpsys_text=ds_heaps_only)
+        self.assertTrue(snap_fb2.observable)
+        self.assertEqual(snap_fb2.source, "dumpsys_meminfo_dmabuf_heap")
+        self.assertEqual(snap_fb2.total_bytes, 524288 * 1024)
 
         # Format 4: dumpsys meminfo fallback (comma-separated K values)
         ds_txt = (
@@ -300,9 +323,15 @@ class TestPolicyAndScorecard(unittest.TestCase):
         it_swap = dataclasses.replace(self._clean_iter(1, hwm=900.0), peak_vm_swap_mb=4.0)
         self.assertFalse(pm.evaluate_workload(spec, [it_swap], pol).passed)
 
-        # System swap delta > 0
-        it_sysswap = dataclasses.replace(self._clean_iter(1, hwm=900.0), system_swap_delta_mb=2.5)
-        self.assertFalse(pm.evaluate_workload(spec, [it_sysswap], pol).passed)
+        # System swap delta alone (e.g., unrelated Android background zram) is
+        # informational by default when process VmSwap == 0, and fails ONLY when
+        # --max-system-swap-mb / --forbid-system-swap is opted in (#3289).
+        it_sysswap = dataclasses.replace(self._clean_iter(1, hwm=900.0), system_swap_delta_mb=18.75)
+        self.assertTrue(pm.evaluate_workload(spec, [it_sysswap], pol).passed)
+        pol_sys_swap = dataclasses.replace(pol, max_system_swap_mb=0.0)
+        wr_sys = pm.evaluate_workload(spec, [it_sysswap], pol_sys_swap)
+        self.assertFalse(wr_sys.passed)
+        self.assertTrue(any("system swap delta 18.75 MiB" in v for v in wr_sys.violations))
 
         # Cumulative DMA-BUF drift across repeats (even if per-iter threshold were 1.0 MiB)
         pol_1mb = dataclasses.replace(pol, max_dmabuf_leak_mb=1.0)
@@ -464,6 +493,62 @@ class TestAdbAndLocalEndToEnd(unittest.TestCase):
             mods = {s.modality for s in specs}
             self.assertEqual(mods, {"llm", "image", "voice", "ocr", "av_video"})
 
+        # Verify ADB presets export CDSP_LIBRARY_PATH alongside ADSP_LIBRARY_PATH (#3292 P2)
+        presets_adb = pm.build_modality_presets(
+            bin_dir="/data/local/tmp/q4",
+            model_dir="/data/local/tmp/q4/models",
+            assets_dir="/data/local/tmp/q4/assets",
+            out_dir="/data/local/tmp/q4/out",
+            ram_profile="16gb",
+            adb_target=True,
+        )
+        llm_env = presets_adb["llm"][0].env
+        self.assertIn("CDSP_LIBRARY_PATH", llm_env)
+        self.assertIn("ADSP_LIBRARY_PATH", llm_env)
+
+    def test_adb_timeout_cleans_up_remote_scratch_files(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if "push" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[-1].startswith("rm -f "):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise subprocess.TimeoutExpired(cmd, 1.0)
+
+        spec = pm.WorkloadSpec(label="hang", modality="llm", cmd="sleep 999", timeout_sec=1.0)
+        with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            it = pm.run_adb_iteration("adb", "MOCK_SER", spec, 1, dmabuf_reclaim_wait_sec=0.0)
+        self.assertTrue(it.timed_out)
+        self.assertEqual(it.exit_code, 124)
+        cleanup_calls = [c for c in calls if "shell" in c and c[-1].startswith("rm -f ")]
+        self.assertTrue(cleanup_calls, f"Expected remote scratch cleanup on TimeoutExpired; calls={calls}")
+        self.assertIn("_q4mem_", cleanup_calls[0][-1])
+
+    def test_adb_unreadable_sysfs_catches_real_dmabuf_leak_via_dumpsys(self) -> None:
+        raw = _make_mock_adb_output(
+            pre_dmabuf_bytes=966388 * 1024,
+            post_dmabuf_bytes=(966388 + 16384) * 1024,
+            use_dumpsys_only=False,
+        )
+        # Simulate unrooted Android 16 SELinux denying /sys/kernel/dmabuf/buffers listing
+        raw = raw.replace(
+            f"DMABUF_SYSFS_ENTRY 42 {966388 * 1024} qcom,system",
+            "DMABUF_SYSFS_UNREADABLE",
+        ).replace(
+            f"DMABUF_SYSFS_ENTRY 42 {(966388 + 16384) * 1024} qcom,system",
+            "DMABUF_SYSFS_UNREADABLE",
+        )
+        it = pm.parse_adb_iteration_output(raw, 1)
+        self.assertTrue(it.dmabuf_observable)
+        self.assertEqual(it.dmabuf_source, "dumpsys_meminfo_dmabuf")
+        self.assertAlmostEqual(it.dmabuf_leak_mb, 16.0, places=2)
+        pol = pm.PolicyThresholds(max_dmabuf_leak_mb=0.0, ram_profile="16gb")
+        wr = pm.evaluate_workload(pm.WorkloadSpec("llm_leak", "llm", "q4-npu"), [it], pol)
+        self.assertFalse(wr.passed)
+        self.assertTrue(any("DMA-BUF leak 16.000 MiB" in v for v in wr.violations))
+
         self.assertEqual(pm.main(["--selftest"]), 0)
 
     def test_adb_parser_handles_non_numeric_nanosecond_timestamps(self) -> None:
@@ -473,6 +558,38 @@ class TestAdbAndLocalEndToEnd(unittest.TestCase):
         it = pm.parse_adb_iteration_output(raw, 1, fallback_wall_ms=432.5)
         self.assertEqual(it.exit_code, 0)
         self.assertAlmostEqual(it.wall_ms, 432.5, places=1)
+
+    def test_adb_script_uses_single_ps_subtree_and_child_wall_ms(self) -> None:
+        # Regression for #3289 [P1]: single ps+awk full-subtree scan (zero per-/proc/[0-9]* awk loop)
+        # and exact CHILD_T0/CHILD_T1 timing inside the child wrapper.
+        script = pm.build_adb_iteration_script("sh -c 'sleep 1;'")
+        self.assertNotIn("for _p in /proc/[0-9]*", script)
+        self.assertIn("ps -A -o pid,ppid", script)
+        self.assertIn("while (changed)", script)
+        self.assertIn("CHILD_RC=$_R CHILD_T0=$_CT0 CHILD_T1=$_CT1", script)
+
+        # Verify parser prefers CHILD_T0/CHILD_T1 over inflated outer loop t0/t1
+        raw = _make_mock_adb_output(exit_code=0).replace(
+            "===Q4MEM_META rc=0 t0=1000000000 t1=1850000000===",
+            "===Q4MEM_META rc=0 t0=1000000000 t1=8500000000===\n"
+            "CHILD_RC=0 CHILD_T0=1000000000 CHILD_T1=2005000000",
+        )
+        it = pm.parse_adb_iteration_output(raw, 1, fallback_wall_ms=9999.0)
+        self.assertEqual(it.exit_code, 0)
+        self.assertAlmostEqual(it.wall_ms, 1005.0, places=1)
+
+    def test_adb_multi_pid_grandchild_tick_aggregation(self) -> None:
+        # Verify root + child + grandchild PROC_STATUS blocks in a single tick sum cleanly
+        raw = _make_mock_adb_output(vm_hwm_kb=4096, vm_rss_kb=2048).replace(
+            "---PROC_IO 1234---",
+            "---PROC_STATUS 1235---\nVmHWM:\t 12288 kB\nVmRSS:\t 8192 kB\nVmSwap:\t 0 kB\nThreads:\t 1\n"
+            "---PROC_STATUS 1236---\nVmHWM:\t 20480 kB\nVmRSS:\t 16384 kB\nVmSwap:\t 0 kB\nThreads:\t 4\n"
+            "---PROC_IO 1234---",
+        )
+        it = pm.parse_adb_iteration_output(raw, 1)
+        self.assertAlmostEqual(it.peak_vm_hwm_mb, (4096 + 12288 + 20480) / 1024.0, places=2)
+        self.assertAlmostEqual(it.peak_vm_rss_mb, (2048 + 8192 + 16384) / 1024.0, places=2)
+        self.assertEqual(it.peak_threads, 17)
 
     def test_remainder_argv_command(self) -> None:
         py_exe = sys.executable

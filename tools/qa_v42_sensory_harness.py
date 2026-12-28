@@ -97,6 +97,8 @@ FORBIDDEN_PLAY_PERMISSIONS: frozenset[str] = frozenset({
     "android.permission.PROCESS_OUTGOING_CALLS",
     "android.permission.PACKAGE_USAGE_STATS",
     "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
 })
 
 MAX_PLAY_PERMISSIONS = 12
@@ -1054,7 +1056,9 @@ def synthesize_bilingual_two_speaker_fixture(
 
 def audit_android_permissions(dumpsys_pkg_text: str) -> dict[str, Any]:
     """Audit requested Android permissions against Play policy (FORBIDDEN=0, PLAY<=12)."""
-    re_perm = re.compile(r"\b((?:[a-z][a-z0-9_]*\.)+permission\.[A-Z0-9_]+)\b")
+    re_perm = re.compile(
+        r"\b((?:[a-z][a-z0-9_]*\.)+(?:permission\.[A-Z0-9_]+|[A-Z][A-Z0-9_]*_PERMISSION))\b"
+    )
     requested: set[str] = set()
     in_req_section = False
     for line in dumpsys_pkg_text.splitlines():
@@ -1063,12 +1067,13 @@ def audit_android_permissions(dumpsys_pkg_text: str) -> dict[str, Any]:
             in_req_section = True
             continue
         if in_req_section:
-            if s.endswith(":") and ".permission." not in s:
-                in_req_section = False
-                continue
             m = re_perm.search(s)
             if m:
                 requested.add(m.group(1))
+                continue
+            if s.endswith(":"):
+                in_req_section = False
+                continue
 
     # Fallback if caller passed flat permission lines without section header.
     if not requested:
