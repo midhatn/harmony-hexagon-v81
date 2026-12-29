@@ -2707,6 +2707,34 @@ static bool spec_text_ends_sentence(const char *s, size_t n) {
     return (c == '.' || c == '!' || c == '?' || c == '\n');
 }
 
+/* sglang#60192: Detect whether the trailing open turn in prompt_ids already emitted </think>
+ * (e.g., assistant-prefill or direct CLI --prompt ending in "<think>...</think>..." while
+ * gp.think_effort != Q4_THINK_OFF). Scans strictly within the trailing turn (stops at
+ * <|im_start|> or <|im_end|> so prior turns' </think> tags never bleed into the current turn,
+ * and prompts without any </think> token keep default gp.think_effort semantics). */
+static bool spec_prompt_has_closed_think(const q4_tokenizer_t *tok,
+                                         const int32_t *prompt_ids,
+                                         uint32_t n_prompt,
+                                         uint32_t vocab) {
+    if (!prompt_ids || n_prompt == 0u) return false;
+    int32_t think_open_id  = tok ? q4_tok_special_id(tok, "<think>")     : -1;
+    int32_t think_close_id = tok ? q4_tok_special_id(tok, "</think>")    : -1;
+    int32_t im_start_id    = tok ? q4_tok_special_id(tok, "<|im_start|>") : -1;
+    int32_t im_end_id      = tok ? q4_tok_special_id(tok, "<|im_end|>")   : -1;
+    if (think_open_id  < 0 && vocab > Q4_TOK_THINK_OPEN)  think_open_id  = (int32_t)Q4_TOK_THINK_OPEN;
+    if (think_close_id < 0 && vocab > Q4_TOK_THINK_CLOSE) think_close_id = (int32_t)Q4_TOK_THINK_CLOSE;
+    if (im_start_id    < 0 && vocab > Q4_TOK_IM_START)    im_start_id    = (int32_t)Q4_TOK_IM_START;
+    if (im_end_id      < 0 && vocab > Q4_TOK_IM_END)      im_end_id      = (int32_t)Q4_TOK_IM_END;
+    if (think_close_id < 0) return false;
+
+    for (uint32_t i = n_prompt; i > 0u; i--) {
+        const int32_t tid = prompt_ids[i - 1u];
+        if (tid == think_close_id) return true;
+        if (tid == think_open_id || tid == im_start_id || tid == im_end_id) return false;
+    }
+    return false;
+}
+
 static void spec_apply_think_controls(float *row, size_t vocab,
                                       bool in_think, bool think_eos_ban,
                                       const int32_t *eos_ids, size_t n_eos,
@@ -3075,13 +3103,16 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         max_k = (size_t)(df2_max_d + 1u);
     }
 
-    q4_sam_t *sam = may_ngram ? q4_sam_create() : NULL;
+    /* MNN#5322: Skip building unused turn-local/prompt SAM & Suffix-Tree indices when
+     * max_tokens <= 1 (prefill emits token 0 and finishes before any speculative draft step). */
+    const bool can_draft_turn = (gp.max_tokens > 1);
+    q4_sam_t *sam = (can_draft_turn && may_ngram) ? q4_sam_create() : NULL;
     if (sam) {
         q4_sam_mark_prompt_end(sam, (size_t)n_prompt);
         q4_sam_push_batch(sam, hist, (size_t)n_prompt);
     }
     q4_sam_spec_t *sam_spec = NULL;
-    if (may_sam_spec) {
+    if (can_draft_turn && may_sam_spec) {
         uint32_t sam_cap_toks = (uint32_t)max_hist;
         if (sam_cap_toks < 1024u) sam_cap_toks = 1024u;
         if (sam_cap_toks > Q4_SAM_SPEC_MAX_CAP) sam_cap_toks = Q4_SAM_SPEC_MAX_CAP;
@@ -3089,7 +3120,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (sam_spec) (void)q4_sam_spec_extend(sam_spec, hist, (size_t)n_prompt);
     }
     /* #1689 D5: Session-persistent bounded 2-4 MiB cross-turn SAM owned by engine */
-    q4_sam_session_t *sam_sess = (may_sam_spec || may_ngram) ? q4_engine_sam_session(eng) : NULL;
+    q4_sam_session_t *sam_sess = (can_draft_turn && (may_sam_spec || may_ngram))
+                               ? q4_engine_sam_session(eng) : NULL;
     if (sam_sess) {
         q4_sam_session_begin_turn(sam_sess);
         (void)q4_sam_session_extend(sam_sess, hist, (size_t)n_prompt);
@@ -3098,8 +3130,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
      * FreeLong 128K selective span/anchor index + DraftBridge neural-suffix merger.
      * Read Q4_SUFFIX_TREE / Q4_DRAFTBRIDGE env ONCE per turn (never inside hot loops). */
     const bool suf_tree_on    = q4_suffix_tree_env_enabled();
-    const bool draftbridge_on = suf_tree_on && eff_sam_skip_df2 && q4_draftbridge_env_enabled();
-    q4_suffix_tree_t *suf_tree = (suf_tree_on && (may_sam_spec || may_ngram || may_model_spec))
+    const bool draftbridge_on = can_draft_turn && suf_tree_on && eff_sam_skip_df2 &&
+                                q4_draftbridge_env_enabled();
+    q4_suffix_tree_t *suf_tree = (can_draft_turn && suf_tree_on &&
+                                  (may_sam_spec || may_ngram || may_model_spec))
                                ? q4_engine_suffix_tree(eng) : NULL;
     if (suf_tree) {
         q4_suffix_tree_begin_turn(suf_tree);
@@ -3111,7 +3145,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
      * (direct q4_generate() callers) and always reset transient per-turn Grammar state cleanly! */
     if (v8_orch) {
         q4_v8_orchestrator_spec_turbo_reset_grammar(v8_orch);
-        if (q4_v8_orchestrator_pld_total_pushed(v8_orch) == 0ULL && n_prompt > 0u) {
+        if (can_draft_turn && q4_v8_orchestrator_pld_total_pushed(v8_orch) == 0ULL && n_prompt > 0u) {
             (void)q4_v8_orchestrator_pld_ingest(v8_orch, hist, (size_t)n_prompt,
                                                 Q4_SPEC_TURBO_SRC_PROMPT, 0u);
         }
@@ -3119,7 +3153,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         q4_spec_turbo_grammar_t *stg = q4_spec_turbo_get_grammar(spec_turbo_ext);
         if (stg) q4_spec_turbo_grammar_reset(stg);
         q4_spec_turbo_pld_t *stpld = q4_spec_turbo_get_pld(spec_turbo_ext);
-        if (stpld && q4_spec_turbo_pld_total_pushed(stpld) == 0ULL && n_prompt > 0u) {
+        if (can_draft_turn && stpld && q4_spec_turbo_pld_total_pushed(stpld) == 0ULL && n_prompt > 0u) {
             (void)q4_spec_turbo_ingest_context(spec_turbo_ext, hist, (size_t)n_prompt,
                                                Q4_SPEC_TURBO_SRC_PROMPT, 0u);
         }
@@ -3141,8 +3175,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_rng_t rng;
     q4_rng_seed(&rng, gp.sample.seed);
 
+    /* sglang#60192: Honor already-closed </think> in the trailing open turn of prompt_ids so
+     * grammar FSM, think stream, think_eos_ban, and loop-breaker start in answer mode. */
+    const bool start_in_think = (gp.think_effort != Q4_THINK_OFF) &&
+                                !spec_prompt_has_closed_think(tok, prompt_ids, n_prompt, vocab);
+
     q4_think_stream_t tstream;
-    q4_think_stream_init(&tstream, tok, gp.think_effort);
+    q4_think_stream_init(&tstream, tok, start_in_think ? gp.think_effort : Q4_THINK_OFF);
     q4_think_stream_set_auto_close_on_tool(&tstream, gp.think_eos_ban);
 
     q4_turn_timings_t tm;
@@ -3327,7 +3366,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     q4_8gb_adapt_k_init(&adapt_8gb, &adapt_8gb_cfg);
     /* v2.1 W4B-2: Opt-in zero-allocation JSON / CUA Action-FSM grammar sampler (default OFF = 0 overhead!) */
     q4_grammar_fsm_t *fsm = (gp.grammar_mode != Q4_GRAMMAR_OFF && tok)
-                          ? q4_grammar_fsm_create(tok, gp.grammar_mode, gp.think_effort != Q4_THINK_OFF)
+                          ? q4_grammar_fsm_create(tok, gp.grammar_mode, start_in_think)
                           : NULL;
     if (fsm && gp.max_tokens > 0) {
         q4_grammar_fsm_set_max_tokens(fsm, (uint32_t)gp.max_tokens);
@@ -3755,7 +3794,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
      * so think_eos_ban (blocking EOS AND real special token 248058/248059 inside <think>) &
      * soft landing apply uniformly across prefill, K=1, linear verify, and tree verify. */
     uint32_t think_toks = 0u;
-    bool in_think = (gp.think_effort != Q4_THINK_OFF);
+    bool in_think = start_in_think;
     uint32_t post_think_start_gen = 0u;
     bool post_think_started = !in_think;
     bool last_think_sent_end = false;
@@ -4108,7 +4147,30 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             cur_mode = Q4_SPEC_OFF; dn = 0;
         }
 
-        if (dn >= rem) dn = (rem > 1) ? (rem - 1) : 0;
+        /* LiteRT-LM#5322 / LiteRT#13531: Detect tail steps where remaining token/context budget
+         * artificially truncates the speculative draft width so adaptive policies are not skewed. */
+        bool budget_clamped_step = false;
+        if (dn > 0u) {
+            if (dn >= rem) {
+                budget_clamped_step = true;
+                dn = (rem > 1u) ? (rem - 1u) : 0u;
+            }
+            if (!budget_clamped_step && cur_mode == Q4_SPEC_DFLASH2) {
+                const uint32_t max_ctx_chk = q4_engine_max_context(eng);
+                const uint32_t ctx_rem_chk = (max_ctx_chk > pos) ? (max_ctx_chk - pos) : 0u;
+                if ((rem > 1u && dn == rem - 1u) || (ctx_rem_chk > 1u && dn == ctx_rem_chk - 1u)) {
+                    uint32_t unc_dn = q4_spec_choose_df2_draft_n(&gp, tree_cap_ok, &df2_adapt,
+                                                                  UINT32_MAX, UINT32_MAX,
+                                                                  ema_acc, cur_hit_pct, 3u);
+                    if (gp.draft_adaptive && !tree_cap_ok && gp.draft_n == 0) {
+                        const uint32_t occ = q4_hazard_k_occ_bucket(cur_hit_pct);
+                        unc_dn = q4_hazard_k_guard_choose_draft_n(&hazard_guard, occ, 7u,
+                                                                  UINT32_MAX, UINT32_MAX, 0u, NULL);
+                    }
+                    if (unc_dn > dn) budget_clamped_step = true;
+                }
+            }
+        }
         /* Wave-6 §2.3: Loop-Aware Strict margin draft gating when Q4LP loop is active */
         float eff_reach_min = gp.draft_reach_min;
         if (active_loop_mode != Q4_LOOP_OFF && cur_mode != Q4_SPEC_OFF && dn > 0u) {
@@ -4146,7 +4208,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         else if (has_forced_pt && in_think) dn = 0; /* stop cleanly on exact </think> boundary */
         else if (gp.thinking_budget > 0 && in_think) {
             uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
-            if (dn >= trem) dn = (trem > 1u) ? (trem - 1u) : 0u;
+            if (dn >= trem) {
+                budget_clamped_step = true;
+                dn = (trem > 1u) ? (trem - 1u) : 0u;
+            }
         }
         /* v2.0 M6: Lossless pre-verify MoE-Spec expert-union budget cap (only in auto/adaptive
          * budget mode when live cache telemetry is present; never overrides explicit --draft-n
@@ -5460,7 +5525,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     reason = Q4_FINISH_ERROR; break;
                 }
             } else {
-                q4_engine_state_checkpoint(eng, pos);
+                /* LiteRT-LM#5323: Fail closed if recurrent/state checkpoint cannot be saved */
+                if (q4_engine_state_checkpoint(eng, pos) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
                 if (q4_engine_forward_greedy(eng, verify_in, K, pos,
                                              hist, hist_len + actual_dn,
                                              true /* all_logits */, may_model_spec /* capture_taps */,
@@ -5476,7 +5544,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 reason = Q4_FINISH_ERROR; break;
             }
         } else {
-            q4_engine_state_checkpoint(eng, pos);
+            /* LiteRT-LM#5323: Fail closed if recurrent/state checkpoint cannot be saved */
+            if (q4_engine_state_checkpoint(eng, pos) != 0) {
+                reason = Q4_FINISH_ERROR; break;
+            }
             if (q4_engine_forward(eng, verify_in, K, pos,
                                   hist, hist_len + actual_dn,
                                   true /* all_logits */, may_model_spec /* capture_taps */,
@@ -5666,17 +5737,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 ngram_cooldown = 0u;
             }
         }
-        if (!used_ngram || cur_mode == Q4_SPEC_NGRAM || cur_mode == Q4_SPEC_SAM) {
-            double step_rate = (double)accepted / (double)actual_dn;
-            ema_acc = 0.7 * ema_acc + 0.3 * step_rate;
-        }
-        if (!used_ngram && !used_tier0 &&
-            ((use_dspark && cur_mode == Q4_SPEC_DFLASH2) ||
-             (active_loop_mode != Q4_LOOP_OFF && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)))) {
-            q4_adapt_spec_record(&adapt_ctrl, actual_dn, accepted);
-        }
-        if (gp.draft_adaptive && !used_ngram && !used_tier0 && !used_tree_verify && cur_mode == Q4_SPEC_DFLASH2) {
-            q4_df2_adapt_k_record(&df2_adapt, actual_dn, accepted);
+        if (!budget_clamped_step) {
+            if (!used_ngram || cur_mode == Q4_SPEC_NGRAM || cur_mode == Q4_SPEC_SAM) {
+                double step_rate = (double)accepted / (double)actual_dn;
+                ema_acc = 0.7 * ema_acc + 0.3 * step_rate;
+            }
+            if (!used_ngram && !used_tier0 &&
+                ((use_dspark && cur_mode == Q4_SPEC_DFLASH2) ||
+                 (active_loop_mode != Q4_LOOP_OFF && (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_MTP)))) {
+                q4_adapt_spec_record(&adapt_ctrl, actual_dn, accepted);
+            }
+            if (gp.draft_adaptive && !used_ngram && !used_tier0 && !used_tree_verify && cur_mode == Q4_SPEC_DFLASH2) {
+                q4_df2_adapt_k_record(&df2_adapt, actual_dn, accepted);
+            }
         }
 
         /* Commit strictly the `1 + emitted_drafts` verified & emitted tokens (0-byte-diff DeltaNet/QSA/PLE!) */
@@ -6011,7 +6084,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             }
         } else {
             if (emitted_drafts < actual_dn) {
-                q4_engine_state_rollback(eng, pos);
+                /* LiteRT-LM#5323: Fail closed if recurrent/state rollback cannot restore pos */
+                if (q4_engine_state_rollback(eng, pos) != 0) {
+                    reason = Q4_FINISH_ERROR; break;
+                }
                 if (q4_engine_forward(eng, verify_in, n_keep, pos,
                                       hist, pos + n_keep,
                                       false, may_model_spec, NULL) != 0) {
@@ -6039,7 +6115,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             q4_pred_carry_record(&pred_carry, actual_dn, accepted,
                                  used_tree_verify && tree_win.took_fork,
                                  had_fork_opp, rej_targ, rej_run);
-            if (!used_ngram && !used_tier0 &&
+            if (!budget_clamped_step && !used_ngram && !used_tier0 &&
                 (cur_mode == Q4_SPEC_DFLASH2 || cur_mode == Q4_SPEC_DFLY2 ||
                  cur_mode == Q4_SPEC_DMTP || cur_mode == Q4_SPEC_MTP)) {
                 if (gp.draft_adaptive && cur_mode == Q4_SPEC_DFLASH2) {
