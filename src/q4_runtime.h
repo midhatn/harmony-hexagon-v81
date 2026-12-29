@@ -6171,6 +6171,7 @@ struct q4_adpf_hint;
 struct q4_adpf_hint   *q4_engine_get_adpf(const q4_engine_t *eng);
 void                   q4_engine_attach_kv_aead_box(q4_engine_t *eng, struct q4_kv_aead_box *box);
 struct q4_kv_aead_box *q4_engine_get_kv_aead_box(q4_engine_t *eng);
+struct q4_kv_aead_box *q4_engine_retain_kv_aead_box(q4_engine_t *eng);
 bool                   q4_engine_no_dmabuf_sync(const q4_engine_t *eng);
 void                   q4_engine_get_perf_anomalies(const q4_engine_t *eng,
                                                     uint64_t *out_scalar_fallbacks,

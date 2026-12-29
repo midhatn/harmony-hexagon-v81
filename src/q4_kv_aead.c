@@ -1435,6 +1435,15 @@ int q4_kv_aead_box_set_enabled(q4_kv_aead_box_t *box, bool enabled) {
     return rc;
 }
 
+bool q4_kv_aead_box_is_enabled(const q4_kv_aead_box_t *box) {
+    if (!box) return false;
+    q4_kv_aead_box_t *m = (q4_kv_aead_box_t *)box;
+    pthread_mutex_lock(&m->mu);
+    bool en = m->enabled;
+    pthread_mutex_unlock(&m->mu);
+    return en;
+}
+
 bool q4_kv_aead_box_is_active(const q4_kv_aead_box_t *box) {
     if (!box) return false;
     q4_kv_aead_box_t *m = (q4_kv_aead_box_t *)box;

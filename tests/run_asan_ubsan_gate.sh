@@ -254,14 +254,14 @@ if suite_enabled "host"; then
     echo "--- [1/6] ASan+UBSan: src/test_host_unit ---"
     set +e
     build_host_objs
+    HOST_OBJS=()
+    for s in "${HOST_CORE_SRCS[@]}" "${DEQ_SRCS[@]}"; do
+        HOST_OBJS+=("${HOST_OBJ_DIR}/$(basename "${s}").o")
+    done
     # shellcheck disable=SC2086
     "${CC}" ${HOST_CFLAGS} -c "${ROOT_DIR}/src/test_host_unit.c" -o "${HOST_OBJ_DIR}/test_host_unit.c.o"
     BUILD_RC=$?
     if [[ ${BUILD_RC} -eq 0 ]]; then
-        HOST_OBJS=()
-        for s in "${HOST_CORE_SRCS[@]}" "${DEQ_SRCS[@]}"; do
-            HOST_OBJS+=("${HOST_OBJ_DIR}/$(basename "${s}").o")
-        done
         # shellcheck disable=SC2086
         "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJS[@]}" "${HOST_OBJ_DIR}/test_host_unit.c.o" \
             -o "${BUILD_DIR}/test_host_unit_asan" -pthread -lm -ldl

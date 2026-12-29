@@ -6964,10 +6964,10 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
                                      &bcfg.hkv_drift_tau,
                                      &bcfg.hkv_allow_ri16);
         }
-        /* Share any AEAD box already created on eng (or create & attach a shared one). */
-        q4_kv_aead_box_t *eng_box = q4_engine_get_kv_aead_box(eng);
+        /* Share any AEAD box already created on eng (retained atomically under flashkv_mu). */
+        q4_kv_aead_box_t *eng_box = q4_engine_retain_kv_aead_box(eng);
         if (eng_box) {
-            srv->kv_aead_box = q4_kv_aead_box_retain(eng_box);
+            srv->kv_aead_box = eng_box;
         } else {
             srv->kv_aead_box = q4_kv_aead_box_create(bcfg.kv_aead_enabled);
         }
@@ -7628,20 +7628,24 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
         hkv_peak_layers = q4_hkv_stagger_max_concurrent_layers(
             Q4_FA_QSA_LAYERS, v42_snap.hkv_refresh_interval, v42_snap.hkv_stagger);
         v42_snap.no_dmabuf_sync = q4_engine_no_dmabuf_sync(live_eng);
-        if (!aead_wired && q4_engine_get_kv_aead_box(live_eng) != NULL) {
-            q4_kv_aead_box_snapshot_t bsnap;
-            q4_kv_aead_box_get_snapshot(q4_engine_get_kv_aead_box(live_eng), &bsnap);
-            aead_wired          = true;
-            aead_shredded       = bsnap.shredded;
-            aead_epoch          = bsnap.session_epoch;
-            aead_backend        = bsnap.backend;
-            aead_hw_crypto      = bsnap.hw_crypto;
-            aead_shred_events   = bsnap.shred_events;
-            aead_last_shred_ns  = bsnap.last_shred_ns;
-            aead_sealed_files   = bsnap.sealed_files;
-            aead_opened_files   = bsnap.opened_files;
-            aead_shred_rejected = bsnap.shred_rejected_opens;
-            memcpy(aead_reason, bsnap.last_shred_reason, sizeof(aead_reason));
+        if (!aead_wired) {
+            q4_kv_aead_box_t *eng_box_ref = q4_engine_retain_kv_aead_box(live_eng);
+            if (eng_box_ref) {
+                q4_kv_aead_box_snapshot_t bsnap;
+                q4_kv_aead_box_get_snapshot(eng_box_ref, &bsnap);
+                q4_kv_aead_box_release(eng_box_ref);
+                aead_wired          = true;
+                aead_shredded       = bsnap.shredded;
+                aead_epoch          = bsnap.session_epoch;
+                aead_backend        = bsnap.backend;
+                aead_hw_crypto      = bsnap.hw_crypto;
+                aead_shred_events   = bsnap.shred_events;
+                aead_last_shred_ns  = bsnap.last_shred_ns;
+                aead_sealed_files   = bsnap.sealed_files;
+                aead_opened_files   = bsnap.opened_files;
+                aead_shred_rejected = bsnap.shred_rejected_opens;
+                memcpy(aead_reason, bsnap.last_shred_reason, sizeof(aead_reason));
+            }
         }
     }
 

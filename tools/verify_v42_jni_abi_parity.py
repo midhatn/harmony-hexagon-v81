@@ -1300,10 +1300,14 @@ def audit_arm64_jni_so(
     bad_align = [
         hex(seg["align"])
         for seg in loads
-        if seg["align"] < PAGE_ALIGN_16K or (seg["align"] % PAGE_ALIGN_16K) != 0
+        if seg["align"] < PAGE_ALIGN_16K
+        or (seg["align"] % PAGE_ALIGN_16K) != 0
+        or (seg["align"] & (seg["align"] - 1)) != 0
     ]
     if bad_align:
-        failures.append(f"Non-16KB PT_LOAD alignment: {bad_align} (expected >= 0x4000 and multiple of 0x4000)")
+        failures.append(
+            f"Non-16KB PT_LOAD alignment: {bad_align} (expected power-of-2 >= 0x4000 and multiple of 0x4000)"
+        )
     bad_congruence = [
         f"off=0x{seg['offset']:x},va=0x{seg['vaddr']:x}"
         for seg in loads
@@ -2717,14 +2721,24 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
             results.append(dres)
 
     # 4. Cross-repo environment-variable contract audit
-    if (args.check_env_contract or args.strict_env_contract) and android_root is not None:
-        results.append(
-            check_env_contract(
-                engine_root=engine_root,
-                android_root=android_root,
-                strict=args.strict_env_contract,
+    if args.check_env_contract or args.strict_env_contract:
+        if android_root is not None:
+            results.append(
+                check_env_contract(
+                    engine_root=engine_root,
+                    android_root=android_root,
+                    strict=args.strict_env_contract,
+                )
             )
-        )
+        elif args.strict_env_contract:
+            results.append(
+                CheckResult(
+                    name="env_contract",
+                    passed=False,
+                    summary="--strict-env-contract requires --android-root",
+                    failures=["--strict-env-contract passed without --android-root (fail-closed)"],
+                )
+            )
 
     overall_passed = all(r.passed for r in results)
     return overall_passed, results
