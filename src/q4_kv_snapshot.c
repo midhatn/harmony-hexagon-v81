@@ -27,6 +27,15 @@
 
 #define KVS_HASH_STRIPE_BYTES (32u * 1024u) /* 32 KiB L1-hot single-pass CRC32 + SHA-256 stripe */
 
+static inline void kvs_fadvise_dontneed(int fd) {
+    if (fd < 0) return;
+#if defined(POSIX_FADV_DONTNEED) && !defined(__APPLE__)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)fd;
+#endif
+}
+
 typedef struct q4_ks_hdr {
     uint32_t       magic;                 /* Q4_MAGIC_KV_SNAPSHOT ("Q4KS") */
     uint32_t       version;               /* Q4_KV_SNAPSHOT_VER (1) */
@@ -619,7 +628,7 @@ int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,
     if (rc == 0 && h.aux_bytes)      rc = kvs_write_all(fd, state->aux_data, (size_t)h.aux_bytes);
 
     if (rc == 0 && fsync(fd) != 0) rc = -1;
-    (void)q4_fadvise_dontneed(fd, 0, 0);
+    kvs_fadvise_dontneed(fd);
     if (close(fd) != 0) rc = -1;
 
     if (rc == 0) {
@@ -757,7 +766,7 @@ static int kvs_load_file_verified_cb(q4_kv_snapshot_store_t *store,
         }
     }
     (void)munmap(mapped, map_sz);
-    (void)q4_fadvise_dontneed(fd, 0, 0);
+    kvs_fadvise_dontneed(fd);
     close(fd);
     return rc;
 }
@@ -842,7 +851,7 @@ static int kvs_load_file_verified(q4_kv_snapshot_store_t *store,
     if (read_ok && h.ple_conv_bytes) { tmp.ple_conv_data = kvs_read_alloc(fd, h.ple_conv_bytes, &calc_crc, &psha); if (!tmp.ple_conv_data) read_ok = false; }
     if (read_ok && h.aux_bytes)      { tmp.aux_data      = kvs_read_alloc(fd, h.aux_bytes, &calc_crc, &psha);      if (!tmp.aux_data) read_ok = false; }
 
-    (void)q4_fadvise_dontneed(fd, 0, 0);
+    kvs_fadvise_dontneed(fd);
     close(fd);
 
     uint8_t got_payload_sha[32];
