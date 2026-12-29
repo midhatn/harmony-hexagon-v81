@@ -1312,6 +1312,30 @@ static void test_ocr03_waraqa_and_nuqta_prs(void) {
         CHECK(!q4_ocr_get_uthmani_normalize(NULL),
               "GAP-A09 q4_ocr_set/get_uthmani_normalize(NULL) safe no-op");
         free(n1); free(n2); free(n3); free(n4);
+
+        /* 4d-9. Full nuqta-ocr#6 + #223 rasm-level Uthmani -> Imla'i parity */
+        char *r1 = q4_ocr_normalize_uthmani_to_imlai("صِرَٰطٍ إِبْرَٰهِۦمَ ٱلنَّبِيِّۧنَ يُحْىِۦ ٱلتَّوْرَىٰةَ ٱلرِّبَوٰا۟");
+        char *r2 = q4_ocr_normalize_uthmani_to_imlai("ءَامَنُوا ٱلْقُرْءَانُ إِسْرَٰءِيلَ يَسْتَهْزِءُونَ أَرَءَيْتُمْ ءَأَنتُمْ");
+        char *r3 = q4_ocr_normalize_uthmani_to_imlai("يَسْـَٔلُونَ شَيْـًٔا بِـَٔايَٰتِ يَـُٔودُهُۥ خَطَـًٔا مِـَٔاتٍ سِيٓـَٔتْ");
+        char *r4 = q4_ocr_normalize_uthmani_to_imlai("يَٰٓأَيُّهَا وَيَٰقَوْمِ هَٰٓأَنتُمْ ٱلَّيْلِ ٱلَّٰتِى فِى ٱلَّذِى إِنِّى");
+        char *r5 = q4_ocr_normalize_uthmani_to_imlai("هَٰكَذَا هَٰٓؤُلَآءِ أُو۟لَٰٓئِكَ جَآءَ إِلَّآ ٱلضَّآلِّينَ ٱلْمَوْءُۥدَةُ يَسْتَوُۥنَ");
+        char *r6 = q4_ocr_normalize_uthmani_to_imlai("الْمَاءِ السَّمَاءِ الشَّيْءِ إِجْرَاءَات قِرَاءَات لِقَاءَات سَمَاءَان");
+        char *r7 = q4_ocr_normalize_uthmani_to_imlai("عَلِيم\xE0\xA3\xB1 حَكِيم\xE0\xA3\xB0 رَحِيم\xE0\xA3\xB2");
+        CHECK(r1 != NULL && strcmp(r1, "صِرَاطٍ إِبْرَاهِيمَ النَّبِيِّينَ يُحْيِي التَّوْرَاةَ الرِّبَا") == 0,
+              "nuqta-ocr#6 small high yeh (U+06E6/U+06E7), التورىٰة->التوراة & الربوٰا۟->الربا");
+        CHECK(r2 != NULL && strcmp(r2, "آمَنُوا الْقُرْآنُ إِسْرَائِيلَ يَسْتَهْزِئُونَ أَرَأَيْتُمْ أَأَنتُمْ") == 0,
+              "nuqta-ocr#6 hamza-on-line seating (ءامنوا, القرءان, إسراءيل, يستهزءون, أرءيتم, ءأنتم)");
+        CHECK(r3 != NULL && strcmp(r3, "يَسْأَلُونَ شَيْئًا بِآيَاتِ يَؤُودُهُ خَطَأً مِئَاتٍ سِيئَتْ") == 0,
+              "nuqta-ocr#6 + #223 tatweel-hamza (ـٔ) seating incl. خطأً, مئات & بآيات");
+        CHECK(r4 != NULL && strcmp(r4, "يَا أَيُّهَا وَيَا قَوْمِ هَا أَنتُمْ اللَّيْلِ اللَّاتِي فِي الَّذِي إِنِّي") == 0,
+              "nuqta-ocr#6 vocative split (يا أيها, ها أنتم), doubled lam (الليل, اللاتي) & dotless yeh (في, الذي)");
+        CHECK(r5 != NULL && strcmp(r5, "هَكَذَا هَؤُلَاءِ أُولَئِكَ جَاءَ إِلَّا الضَّالِّينَ الْمَوْءُودَةُ يَسْتَوُونَ") == 0,
+              "nuqta-ocr#6 + #223 closed dagger set (هكذا, هؤلاء, أولئك), maddah drop & medial U+06E5");
+        CHECK(r6 != NULL && strcmp(r6, "الْمَاءِ السَّمَاءِ الشَّيْءِ إِجْرَاءَات قِرَاءَات لِقَاءَات سَمَاءَان") == 0,
+              "#223 ordinary Imla'i word-final ءِ & ا/و plurals/duals remain 100% uncorrupted");
+        CHECK(r7 != NULL && strcmp(r7, "عَلِيمٌ حَكِيمً رَحِيمٍ") == 0,
+              "nuqta-ocr#6 KFGQPC open tanween U+08F0..U+08F2 -> standard tanween U+064B..U+064D");
+        free(r1); free(r2); free(r3); free(r4); free(r5); free(r6); free(r7);
     }
 }
 

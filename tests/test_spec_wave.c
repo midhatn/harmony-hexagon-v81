@@ -1311,6 +1311,61 @@ static void test_299_hardening_regressions(void) {
               atomic_load(&shm->ctrl.dsp_state) == Q4_WAVE_DSP_EXITED,
           "#299-3b maps Q4_WAVE_VERIFY_PREEMPTED to EXIT_PREEMPTED + DSP_EXITED (never FAULT)");
 
+    /* Model-Optimizer#3949: Fail-closed DFlash2 trained-vs-captured tap-layer-ID checks */
+    {
+        q4_dflash2_header_t dfh;
+        memset(&dfh, 0, sizeof(dfh));
+        dfh.n_target_layers = Q4_SPEC_WAVE_NUM_TAPS;
+        dfh.tap_style       = Q4_DF_TAP_BLOCK_INPUT;
+        dfh.target_layer_ids[0] = 19u;
+        dfh.target_layer_ids[1] = 23u;
+        dfh.target_layer_ids[2] = 27u;
+        dfh.target_layer_ids[3] = 31u;
+        dfh.target_layer_ids[4] = 35u;
+        CHECK(q4_dflash2_validate_tap_layers(&dfh, 40u) == 0,
+              "ModelOpt#3949 valid ascending Qwen4 {19,23,27,31,35} BLOCK_INPUT passes (40 layers)");
+        CHECK(q4_wave_host_bind_dflash2_taps(&hctx, &dfh, 40u) == Q4_WAVE_OK,
+              "ModelOpt#3949 host binds .q4d taps {19,23,27,31,35}");
+        const uint32_t cap_ok[5]  = { 19u, 23u, 27u, 31u, 35u };
+        const uint32_t cap_def[5] = { 2u, 11u, 20u, 29u, 37u };
+        CHECK(q4_wave_host_verify_captured_taps(&hctx, cap_ok, 5u) == Q4_WAVE_OK,
+              "ModelOpt#3949 exact trained==captured tap match passes");
+        CHECK(q4_wave_host_verify_captured_taps(&hctx, cap_def, 5u) == Q4_WAVE_ERR_INVALID_ARG,
+              "ModelOpt#3949 silent default-vs-trained tap drift fails closed");
+        CHECK(q4_wave_host_prepare_wave(&hctx, shm, 5, 310u, 1u, 16u, 0x3949ULL) == Q4_WAVE_OK &&
+              shm->ctrl.target_tap_layers[0] == 19u && shm->ctrl.target_tap_layers[4] == 35u,
+              "ModelOpt#3949 prepare_wave propagates bound .q4d tap IDs into shm->ctrl");
+
+        /* Unsorted, duplicate, and BLOCK_INPUT last-layer (id+1 >= 40) must all fail closed */
+        q4_dflash2_header_t bad_unsorted = dfh;
+        bad_unsorted.target_layer_ids[2] = 31u;
+        bad_unsorted.target_layer_ids[3] = 27u;
+        CHECK(q4_dflash2_validate_tap_layers(&bad_unsorted, 40u) != 0 &&
+              q4_wave_host_bind_dflash2_taps(&hctx, &bad_unsorted, 40u) == Q4_WAVE_ERR_INVALID_ARG,
+              "ModelOpt#3949 unsorted tap IDs fail closed");
+
+        q4_dflash2_header_t bad_dup = dfh;
+        bad_dup.target_layer_ids[3] = 27u;
+        CHECK(q4_dflash2_validate_tap_layers(&bad_dup, 40u) != 0,
+              "ModelOpt#3949 duplicate tap IDs fail closed");
+
+        q4_dflash2_header_t bad_oob_bi = dfh;
+        bad_oob_bi.target_layer_ids[4] = 39u; /* id+1 == 40 never captured on 40-layer trunk! */
+        CHECK(q4_dflash2_validate_tap_layers(&bad_oob_bi, 40u) != 0,
+              "ModelOpt#3949 BLOCK_INPUT id=39 (id+1==40 OOB) fails closed");
+        bad_oob_bi.tap_style = Q4_DF_TAP_BLOCK_OUTPUT;
+        CHECK(q4_dflash2_validate_tap_layers(&bad_oob_bi, 40u) == 0,
+              "ModelOpt#3949 BLOCK_OUTPUT id=39 is valid on 40-layer trunk");
+
+        /* DSP q4_spec_wave_execute must reject corrupted/unsorted ctrl.target_tap_layers fail-closed */
+        shm->ctrl.target_tap_layers[2] = 35u;
+        shm->ctrl.target_tap_layers[3] = 27u;
+        CHECK(q4_spec_wave_execute(shm, &ops, &mc, &scratch) == Q4_WAVE_ERR_INVALID_ARG &&
+              shm->result.exit_reason == Q4_WAVE_EXIT_ERROR &&
+              atomic_load(&shm->ctrl.dsp_state) == Q4_WAVE_DSP_FAULT,
+              "ModelOpt#3949 DSP q4_spec_wave_execute rejects unsorted target_tap_layers fail-closed");
+    }
+
     free(logits_buf);
     free(p_tmp);
     free(shm);

@@ -86,6 +86,11 @@ int q4_wave_host_init(q4_wave_host_ctx_t *ctx,
     ctx->default_max_steps = Q4_SPEC_WAVE_MAX_STEPS;
     ctx->default_deadline_us = Q4_SPEC_WAVE_DEFAULT_DEADLINE_US;
     ctx->hot_embd_vocab_limit = 0u; /* 0 = full vocab resident; caller sets 65536 for 64K slab */
+    ctx->target_tap_layers[0] = Q4_SPEC_WAVE_TAP_0;
+    ctx->target_tap_layers[1] = Q4_SPEC_WAVE_TAP_1;
+    ctx->target_tap_layers[2] = Q4_SPEC_WAVE_TAP_2;
+    ctx->target_tap_layers[3] = Q4_SPEC_WAVE_TAP_3;
+    ctx->target_tap_layers[4] = Q4_SPEC_WAVE_TAP_4;
     ctx->rtt_ms_per_step_est = (isfinite(rtt_ms_per_step_est) && rtt_ms_per_step_est >= 0.0f)
                                    ? rtt_ms_per_step_est
                                    : 3.5f;
@@ -142,6 +147,47 @@ int q4_wave_host_set_dspark(q4_wave_host_ctx_t *ctx,
     return Q4_WAVE_OK;
 }
 
+int q4_wave_host_set_target_taps(q4_wave_host_ctx_t *ctx,
+                                 const uint32_t taps[Q4_SPEC_WAVE_NUM_TAPS],
+                                 uint32_t tap_style,
+                                 uint32_t model_num_layers) {
+    if (!ctx || !ctx->initialized || !taps) return Q4_WAVE_ERR_INVALID_ARG;
+    if (q4_dflash2_validate_tap_layers_raw(taps, Q4_SPEC_WAVE_NUM_TAPS,
+                                           tap_style, model_num_layers) != 0) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < Q4_SPEC_WAVE_NUM_TAPS; i++) {
+        ctx->target_tap_layers[i] = taps[i];
+    }
+    return Q4_WAVE_OK;
+}
+
+int q4_wave_host_bind_dflash2_taps(q4_wave_host_ctx_t *ctx,
+                                   const q4_dflash2_header_t *df_hdr,
+                                   uint32_t model_num_layers) {
+    if (!ctx || !ctx->initialized || !df_hdr) return Q4_WAVE_ERR_INVALID_ARG;
+    if (df_hdr->n_target_layers != Q4_SPEC_WAVE_NUM_TAPS) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
+    if (q4_dflash2_validate_tap_layers(df_hdr, model_num_layers) != 0) {
+        return Q4_WAVE_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < Q4_SPEC_WAVE_NUM_TAPS; i++) {
+        ctx->target_tap_layers[i] = df_hdr->target_layer_ids[i];
+    }
+    return Q4_WAVE_OK;
+}
+
+int q4_wave_host_verify_captured_taps(const q4_wave_host_ctx_t *ctx,
+                                      const uint32_t *captured_ids,
+                                      uint32_t n_captured) {
+    if (!ctx || !ctx->initialized) return Q4_WAVE_ERR_INVALID_ARG;
+    return (q4_dflash2_tap_layers_match(ctx->target_tap_layers, Q4_SPEC_WAVE_NUM_TAPS,
+                                        captured_ids, n_captured) == 0)
+         ? Q4_WAVE_OK
+         : Q4_WAVE_ERR_INVALID_ARG;
+}
+
 int q4_wave_host_prepare_wave(q4_wave_host_ctx_t *ctx,
                               q4_wave_shm_t *shm,
                               int32_t anchor_token_id,
@@ -183,11 +229,12 @@ int q4_wave_host_prepare_wave(q4_wave_host_ctx_t *ctx,
     shm->ctrl.init_seq_pos = seq_pos;
     shm->ctrl.anchor_token_id = anchor_token_id;
     shm->ctrl.hot_embd_vocab_limit = ctx->hot_embd_vocab_limit;
-    shm->ctrl.target_tap_layers[0] = Q4_SPEC_WAVE_TAP_0;
-    shm->ctrl.target_tap_layers[1] = Q4_SPEC_WAVE_TAP_1;
-    shm->ctrl.target_tap_layers[2] = Q4_SPEC_WAVE_TAP_2;
-    shm->ctrl.target_tap_layers[3] = Q4_SPEC_WAVE_TAP_3;
-    shm->ctrl.target_tap_layers[4] = Q4_SPEC_WAVE_TAP_4;
+    for (uint32_t i = 0u; i < Q4_SPEC_WAVE_NUM_TAPS; i++) {
+        if (i > 0u && ctx->target_tap_layers[i] <= ctx->target_tap_layers[i - 1u]) {
+            return Q4_WAVE_ERR_INVALID_ARG;
+        }
+        shm->ctrl.target_tap_layers[i] = ctx->target_tap_layers[i];
+    }
 
     shm->sample_cfg = ctx->sample_cfg;
     if (seed_override != 0ULL) {

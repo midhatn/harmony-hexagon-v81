@@ -28,6 +28,7 @@
 #define Q4_SPEC_WAVE_HOST_H
 
 #include "../include/q4_spec_wave.h"
+#include "../include/q4_format.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,7 @@ typedef struct q4_wave_host_ctx_s {
     uint32_t             default_max_steps;
     uint32_t             default_deadline_us;
     uint32_t             hot_embd_vocab_limit;
+    uint32_t             target_tap_layers[Q4_SPEC_WAVE_NUM_TAPS];
     float                rtt_ms_per_step_est;
     q4_wave_sample_cfg_t sample_cfg;
     q4_wave_dspark_cfg_t dspark_cfg;
@@ -87,6 +89,22 @@ int q4_wave_host_set_sampling(q4_wave_host_ctx_t *ctx,
 /* Configure DSpark + BigMoMo policy (validated fail-closed). */
 int q4_wave_host_set_dspark(q4_wave_host_ctx_t *ctx,
                             const q4_wave_dspark_cfg_t *dspark_cfg);
+
+/* Configure & validate strictly ascending in-bounds target tap layers (Model-Optimizer#3949). */
+int q4_wave_host_set_target_taps(q4_wave_host_ctx_t *ctx,
+                                 const uint32_t taps[Q4_SPEC_WAVE_NUM_TAPS],
+                                 uint32_t tap_style,
+                                 uint32_t model_num_layers);
+
+/* Bind & validate DFlash2 .q4d header tap layers directly onto host wave coordinator. */
+int q4_wave_host_bind_dflash2_taps(q4_wave_host_ctx_t *ctx,
+                                   const q4_dflash2_header_t *df_hdr,
+                                   uint32_t model_num_layers);
+
+/* Fail-closed verification that engine-captured tap layer IDs match bound drafter taps 1:1. */
+int q4_wave_host_verify_captured_taps(const q4_wave_host_ctx_t *ctx,
+                                      const uint32_t *captured_ids,
+                                      uint32_t n_captured);
 
 /* Populate shared-memory descriptor for the next Q4_OP_AUTONOMOUS_SPEC_WAVE call. */
 int q4_wave_host_prepare_wave(q4_wave_host_ctx_t *ctx,
