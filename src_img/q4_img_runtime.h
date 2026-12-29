@@ -593,6 +593,14 @@ int  q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                                       bool clamp_neg1_pos1,
                                       float *out_rgba_f32,
                                       q4_img_vae_timing_t *out_timing);
+/* OpenCL device allocation limit pre-check (CL_DEVICE_MAX_MEM_ALLOC_SIZE / GLOBAL_MEM_SIZE).
+ * Returns false if single_buf_bytes exceeds max_mem_alloc_bytes or total_buf_bytes exceeds
+ * 87.5% of global_mem_bytes (leaving 12.5% headroom for weights & driver). Zero limits = unknown. */
+bool q4_img_ocl_alloc_within_limits(uint64_t single_buf_bytes,
+                                    uint64_t total_buf_bytes,
+                                    uint64_t max_mem_alloc_bytes,
+                                    uint64_t global_mem_bytes);
+
 int  q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                                         const q4_img_file_t *vae_file,
                                         const float *latents_chw,
