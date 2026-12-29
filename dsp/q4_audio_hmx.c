@@ -4134,8 +4134,12 @@ int q4_audio_st3_ve_step_exec(q4_cdsp_hypervisor_t *h,
                               const q4_audio_pool_t *pool_opt,
                               const q4_audio_st3_ve_step_desc_t *desc) {
     if (!desc || desc->magic != Q4_AUD_ST3_SUBGRAPH_MAGIC ||
-        desc->version != Q4_AUD_ST3_SUBGRAPH_VERSION ||
+        (desc->version != Q4_AUD_ST3_SUBGRAPH_VERSION &&
+         desc->version != Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2) ||
+        (desc->version == Q4_AUD_ST3_SUBGRAPH_VERSION &&
+         ((desc->flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) != 0u || desc->reserved_u64[0] > 1ULL)) ||
         desc->t_lat == 0u || desc->l_text == 0u || desc->tk_style == 0u ||
+        ((desc->flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) != 0u && desc->t_lat > UINT32_MAX / 2u) ||
         desc->dim == 0u || desc->inter == 0u || desc->c_lat == 0u ||
         desc->n_blocks == 0u || desc->n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
         desc->n_last_layers == 0u || desc->n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||

@@ -2468,8 +2468,13 @@ static __attribute__((noinline)) int q4_dsp_exec_st3_ve_step(
     if (drc != Q4_HYP_OK) return drc;
     memcpy(&vd, (const void *)(uintptr_t)desc->a_vaddr, sizeof(vd));
 
-    if (vd.magic != Q4_AUD_ST3_SUBGRAPH_MAGIC || vd.version != Q4_AUD_ST3_SUBGRAPH_VERSION ||
+    const int ver_ok = (vd.version == Q4_AUD_ST3_SUBGRAPH_VERSION ||
+                        vd.version == Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2);
+    const int v1_ext = (vd.version == Q4_AUD_ST3_SUBGRAPH_VERSION &&
+                        ((vd.flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) != 0u || vd.reserved_u64[0] > 1ULL));
+    if (vd.magic != Q4_AUD_ST3_SUBGRAPH_MAGIC || !ver_ok || v1_ext ||
         vd.t_lat == 0u || vd.l_text == 0u || vd.tk_style == 0u ||
+        ((vd.flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) != 0u && vd.t_lat > UINT32_MAX / 2u) ||
         vd.dim == 0u || vd.inter == 0u || vd.c_lat == 0u ||
         vd.n_blocks == 0u || vd.n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
         vd.n_last_layers == 0u || vd.n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||

@@ -514,8 +514,9 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_AUD_HMX_FLAG_IO_COHERENT    (1u << 6) /* Verified hardware IO-coherent DMA-BUF (skip redundant DDR dcache sync) */
 #define Q4_AUD_HMX_FLAG_CFG2_BATCHED   (1u << 7) /* Supertonic-3 VE CFG-batched M=2*T_lat (-50% DDR weight reads) */
 
-#define Q4_AUD_ST3_SUBGRAPH_MAGIC      0x47335453u /* "ST3G" LE */
-#define Q4_AUD_ST3_SUBGRAPH_VERSION    1u
+#define Q4_AUD_ST3_SUBGRAPH_MAGIC         0x47335453u /* "ST3G" LE */
+#define Q4_AUD_ST3_SUBGRAPH_VERSION       1u
+#define Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2 2u          /* v4.2.1: CFG2_BATCHED + multi-step reserved_u64[0] (fail-closed on v4.2.0 DSP) */
 #define Q4_AUD_ST3_MAX_CONV_LAYERS     32u
 #define Q4_AUD_ST3_MAX_VE_BLOCKS       16u
 
