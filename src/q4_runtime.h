@@ -1637,6 +1637,7 @@ void     q4_ecache_bind_shared_table(q4_expert_cache_t *ec,
 void     q4_ecache_set_tier2_mode(q4_expert_cache_t *ec, q4_tier2_mode_t mode);
 void     q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads);
 void     q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_status);
+int      q4_ecache_get_tier2_thermal_status(const q4_expert_cache_t *ec);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
 /* #281: O(1) multiplicative decayed frequency (H=8) & prefill (K>=32) cold-admission */
 void     q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable);
@@ -1764,9 +1765,11 @@ void               q4_tier2_set_thermal_status(q4_tier2_engine_t *eng, int andro
 int                q4_tier2_get_thermal_status(const q4_tier2_engine_t *eng);
 bool               q4_tier2_is_off_prime_active(const q4_tier2_engine_t *eng);
 int                q4_tier2_get_target_nice(const q4_tier2_engine_t *eng);
+bool               q4_tier2_can_restore_nice(const q4_tier2_engine_t *eng);
 uint64_t           q4_tier2_get_policy_applies(const q4_tier2_engine_t *eng);
 int32_t            q4_tier2_get_worker_applied_cpu(const q4_tier2_engine_t *eng, uint32_t wid);
 int32_t            q4_tier2_get_worker_applied_nice(const q4_tier2_engine_t *eng, uint32_t wid);
+/* Setup/idle-only: must not be called concurrently with q4_tier2_eval_batch(). */
 void               q4_tier2_configure_topology(q4_tier2_engine_t *eng,
                                                const uint64_t *max_freq_khz,
                                                uint32_t n_cpus);

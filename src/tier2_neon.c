@@ -2475,6 +2475,7 @@ struct q4_tier2_engine {
     cpu_set_t            initial_allowed;
     bool                 has_initial_allowed;
 #endif
+    bool                 can_restore_nice; /* True iff kernel permits recovering nice -> 0 */
     _Atomic int          thermal_status;
     _Atomic uint32_t     policy_gen;
     _Atomic uint64_t     stat_policy_applies;
@@ -2898,6 +2899,7 @@ static void t2_apply_worker_thermal_policy(q4_tier2_engine_t *eng,
     const uint64_t np_mask = eng->non_prime_mask;
     pthread_mutex_unlock(&eng->mu);
     int target_nice = q4_tier2_thermal_target_nice(thermal_status);
+    int applied_nice = 0;
 
 #if defined(__linux__) || defined(__ANDROID__)
     cpu_set_t cs;
@@ -2919,12 +2921,30 @@ static void t2_apply_worker_thermal_policy(q4_tier2_engine_t *eng,
         (void)sched_setaffinity(0, sizeof(cs), &cs);
     }
     if (wid >= 1u) {
-        (void)setpriority(PRIO_PROCESS, 0, target_nice);
+        if (eng->can_restore_nice) {
+            if (setpriority(PRIO_PROCESS, 0, target_nice) == 0) {
+                applied_nice = target_nice;
+            } else {
+                errno = 0;
+                int cur_n = getpriority(PRIO_PROCESS, 0);
+                applied_nice = (errno == 0) ? cur_n : 0;
+            }
+        } else {
+            /* Never irreversibly lower worker priority when RLIMIT_NICE < 20 forbids recovery to 0. */
+            errno = 0;
+            int cur_n = getpriority(PRIO_PROCESS, 0);
+            applied_nice = (errno == 0) ? cur_n : 0;
+        }
+    } else {
+        /* wid=0 is the caller thread; intentionally never alters caller nice. */
+        applied_nice = 0;
     }
+#else
+    (void)target_nice;
 #endif
     if (wid < Q4_T2_MAX_THREADS) {
         atomic_store_explicit(&eng->worker_applied_cpu[wid], (int32_t)target, memory_order_release);
-        atomic_store_explicit(&eng->worker_applied_nice[wid], (int32_t)target_nice, memory_order_release);
+        atomic_store_explicit(&eng->worker_applied_nice[wid], (int32_t)applied_nice, memory_order_release);
     }
     atomic_fetch_add_explicit(&eng->stat_policy_applies, 1ULL, memory_order_relaxed);
 }
@@ -3197,6 +3217,28 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     eng->has_initial_allowed = (sched_getaffinity(0, sizeof(eng->initial_allowed),
                                                   &eng->initial_allowed) == 0 &&
                                 CPU_COUNT(&eng->initial_allowed) > 0);
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur >= 20u) {
+            eng->can_restore_nice = true;
+        } else {
+            /* Only trust CAP_SYS_NICE (bit 23 in CapEff), NOT geteuid()==0 (Docker drops CAP_SYS_NICE!). */
+            FILE *sf = fopen("/proc/self/status", "r");
+            if (sf) {
+                char line[256];
+                while (fgets(line, sizeof(line), sf)) {
+                    if (strncmp(line, "CapEff:", 7u) == 0) {
+                        unsigned long long cap_eff = strtoull(line + 7, NULL, 16);
+                        if ((cap_eff & (1ULL << 23)) != 0ULL) {
+                            eng->can_restore_nice = true;
+                        }
+                        break;
+                    }
+                }
+                fclose(sf);
+            }
+        }
+    }
 #endif
     eng->cur_nw    = 1u;
     eng->inter_dim = inter_dim;
@@ -3314,6 +3356,10 @@ int q4_tier2_get_target_nice(const q4_tier2_engine_t *eng) {
         atomic_load_explicit(&eng->thermal_status, memory_order_acquire));
 }
 
+bool q4_tier2_can_restore_nice(const q4_tier2_engine_t *eng) {
+    return eng ? eng->can_restore_nice : false;
+}
+
 uint64_t q4_tier2_get_policy_applies(const q4_tier2_engine_t *eng) {
     if (!eng) return 0ULL;
     return atomic_load_explicit(&eng->stat_policy_applies, memory_order_relaxed);
@@ -3329,6 +3375,7 @@ int32_t q4_tier2_get_worker_applied_nice(const q4_tier2_engine_t *eng, uint32_t 
     return atomic_load_explicit(&eng->worker_applied_nice[wid], memory_order_acquire);
 }
 
+/* Setup/idle-only contract: must NOT be called concurrently with q4_tier2_eval_batch(). */
 void q4_tier2_configure_topology(q4_tier2_engine_t *eng,
                                  const uint64_t *max_freq_khz,
                                  uint32_t n_cpus) {
@@ -3447,8 +3494,8 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
         eng->caller_policy_inited = true;
         int c0_cpu = (eng->cur_topo->n_pool > 0u) ? (int)eng->cur_topo->pool_cpus[0] : -1;
         atomic_store_explicit(&eng->worker_applied_cpu[0], (int32_t)c0_cpu, memory_order_release);
-        atomic_store_explicit(&eng->worker_applied_nice[0],
-                              (int32_t)q4_tier2_thermal_target_nice(th), memory_order_release);
+        /* wid=0 is the caller thread; intentionally never alters caller nice. */
+        atomic_store_explicit(&eng->worker_applied_nice[0], 0, memory_order_release);
         atomic_fetch_add_explicit(&eng->stat_policy_applies, 1ULL, memory_order_relaxed);
     }
 #if defined(__linux__) || defined(__ANDROID__)

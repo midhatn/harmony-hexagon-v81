@@ -65,6 +65,7 @@
 #include <pthread.h>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
+#include <sys/resource.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -40617,8 +40618,19 @@ int main(void) {
 
                 q4_tier2_configure_topology(t2_th, sm8850_freqs, 8u);
                 const uint32_t live_nt = q4_tier2_get_active_threads(t2_th);
+                const bool can_restore = q4_tier2_can_restore_nice(t2_th);
+#if defined(__linux__) || defined(__ANDROID__)
+                errno = 0;
+                int init_nice = getpriority(PRIO_PROCESS, 0);
+                if (errno != 0) init_nice = 0;
+#else
+                int init_nice = 0;
+#endif
+                const int32_t exp_w_mod = can_restore ? 4 : (int32_t)init_nice;
+                const int32_t exp_w_sev = can_restore ? 8 : (int32_t)init_nice;
+                const int32_t exp_w_rec = can_restore ? 0 : (int32_t)init_nice;
 
-                /* Cool (thermal=0): Prime cores [7,6] active, nice=0 */
+                /* Cool (thermal=0): Prime cores [7,6] active, nice=0 (or inherited init_nice) */
                 q4_tier2_set_thermal_status(t2_th, 0);
                 CHECK(q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y0_t) == 0 &&
                       q4_tier2_get_thermal_status(t2_th) == 0 &&
@@ -40626,7 +40638,8 @@ int main(void) {
                       q4_tier2_get_target_nice(t2_th) == 0 &&
                       q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 7 &&
                       (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 6) &&
-                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0,
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == exp_w_rec),
                       "v4.2 [N1] live cool batch pins wid=0,1 to Prime [7,6] at nice=0");
 
                 /* LIGHT (thermal=1): unchanged off_prime=false, nice=0 */
@@ -40634,7 +40647,8 @@ int main(void) {
                 CHECK(!q4_tier2_is_off_prime_active(t2_th) && q4_tier2_get_target_nice(t2_th) == 0,
                       "v4.2 [N1] live LIGHT (1) keeps Prime cores & nice=0");
 
-                /* MODERATE (thermal=2, 4T): re-pins all workers off Prime [6,7] onto [5,4,3,2], nice=+4 */
+                /* MODERATE (thermal=2, 4T): re-pins all workers off Prime [6,7] onto [5,4,3,2];
+                 * wid>=1 applies nice=+4 ONLY if RLIMIT_NICE permits recovery to 0; wid=0 stays 0. */
                 uint64_t ap_before_mod = q4_tier2_get_policy_applies(t2_th);
                 q4_tier2_set_thermal_status(t2_th, 2);
                 int rc2 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y2_t);
@@ -40642,15 +40656,16 @@ int main(void) {
                 for (uint32_t w = 0u; w < live_nt; w++) {
                     int32_t c = q4_tier2_get_worker_applied_cpu(t2_th, w);
                     int32_t n = q4_tier2_get_worker_applied_nice(t2_th, w);
-                    if (c < 1 || c >= 6 || n != 4) all_off_prime_mod = false;
+                    int32_t exp_n = (w == 0u) ? 0 : exp_w_mod;
+                    if (c < 1 || c >= 6 || n != exp_n) all_off_prime_mod = false;
                 }
                 CHECK(all_off_prime_mod && q4_tier2_is_off_prime_active(t2_th) &&
                       q4_tier2_get_target_nice(t2_th) == 4 &&
                       q4_tier2_get_policy_applies(t2_th) > ap_before_mod &&
                       memcmp(y0_t, y2_t, dim_t * sizeof(float)) == 0,
-                      "v4.2 [N1] live MODERATE (2) repins all workers off Prime [6,7] at nice=+4 with bit-exact output");
+                      "v4.2 [N1] live MODERATE (2) repins all workers off Prime [6,7] with RLIMIT_NICE-safe nice & bit-exact output");
 
-                /* SEVERE (thermal=3, cap=2T): active workers [0,1] on Perf [5,4], nice=+8 */
+                /* SEVERE (thermal=3, cap=2T): active workers [0,1] on Perf [5,4], nice=+8 if reversible */
                 q4_tier2_set_active_threads(t2_th, 2u);
                 q4_tier2_set_thermal_status(t2_th, 3);
                 int rc3 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y3_t);
@@ -40658,10 +40673,10 @@ int main(void) {
                       q4_tier2_get_target_nice(t2_th) == 8 &&
                       q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 5 &&
                       (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 4) &&
-                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 8 &&
-                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == 8) &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == exp_w_sev) &&
                       memcmp(y0_t, y3_t, dim_t * sizeof(float)) == 0,
-                      "v4.2 [N1] live SEVERE (3, 2T) repins active workers [0,1] to Perf [5,4] at nice=+8");
+                      "v4.2 [N1] live SEVERE (3, 2T) repins active workers [0,1] to Perf [5,4] with truthful nice");
 
                 /* CRITICAL (thermal=4, cap=1T): caller thread scoped off-Prime & cleanly restored! */
 #if defined(__linux__) || defined(__ANDROID__)
@@ -40675,16 +40690,20 @@ int main(void) {
                 bool aff_restored = (!has_aff_chk) ||
                     (sched_getaffinity(0, sizeof(aff_after_crit), &aff_after_crit) == 0 &&
                      CPU_EQUAL(&aff_before_crit, &aff_after_crit));
+                errno = 0;
+                int after_crit_nice = getpriority(PRIO_PROCESS, 0);
+                bool nice_unchanged = (errno != 0) || (after_crit_nice == init_nice);
 #else
                 bool aff_restored = true;
+                bool nice_unchanged = true;
 #endif
-                CHECK(rc4 == 0 && aff_restored &&
+                CHECK(rc4 == 0 && aff_restored && nice_unchanged &&
                       q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 5 &&
-                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 8 &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0 &&
                       memcmp(y0_t, y4_t, dim_t * sizeof(float)) == 0,
-                      "v4.2 [N1] live CRITICAL (4, 1T) runs wid=0 on non-Prime [5] and restores caller affinity");
+                      "v4.2 [N1] live CRITICAL (4, 1T) runs wid=0 on non-Prime [5] and restores caller affinity without mutating caller nice");
 
-                /* Recovery (thermal=0, cap=live_nt): restores Prime [7,6] + nice=0 */
+                /* Recovery (thermal=0, cap=live_nt): restores Prime [7,6] + real kernel nice recovery (never wedged at +8!) */
                 q4_tier2_set_active_threads(t2_th, live_nt);
                 q4_tier2_set_thermal_status(t2_th, 0);
                 int rc0 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, yrec_t);
@@ -40693,9 +40712,37 @@ int main(void) {
                       q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 7 &&
                       (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 6) &&
                       q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0 &&
-                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == 0) &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == exp_w_rec) &&
                       memcmp(y0_t, yrec_t, dim_t * sizeof(float)) == 0,
-                      "v4.2 [N1] thermal recovery (0) restores Prime [7,6] affinity & nice=0 cleanly");
+                      "v4.2 [N1] thermal recovery (0) restores Prime [7,6] affinity & real worker nice cleanly");
+
+                /* [P2-1] Late-bound Tier-2 CPU engine inherits cached ec->cur_thermal_status on bind */
+                {
+                    char lt_path[128];
+                    snprintf(lt_path, sizeof(lt_path), "/tmp/q4_test_v42_late_th_%d.bin", (int)getpid());
+                    FILE *lf = fopen(lt_path, "wb");
+                    if (lf) {
+                        uint8_t zblk[4096];
+                        memset(zblk, 0, sizeof(zblk));
+                        (void)fwrite(zblk, 1u, sizeof(zblk), lf);
+                        fclose(lf);
+                        void *t1_lt = NULL;
+                        if (posix_memalign(&t1_lt, 4096u, 4096u) == 0 && t1_lt) {
+                            q4_expert_loc_t lloc = { 0ULL, 4096u, 4096u };
+                            q4_rpc_chunk_desc_t lc1 = { (uint8_t *)t1_lt, 0x10000000ULL, -1, 0u, 4096u };
+                            q4_expert_cache_t *ec_lt = q4_ecache_create(lt_path, 1u, 1u, &lloc, 4096u, &lc1, 1u, 1, NULL);
+                            if (ec_lt) {
+                                q4_ecache_set_thermal_status(ec_lt, 3);
+                                CHECK(q4_ecache_bind_offload(ec_lt, &ed_t, inter_t, xin_t, y0_t, -1) == 0 &&
+                                      q4_ecache_get_tier2_thermal_status(ec_lt) == 3,
+                                      "v4.2 [N1] late-bound Tier-2 engine inherits cached ec->cur_thermal_status (3)");
+                                q4_ecache_destroy(ec_lt);
+                            }
+                            free(t1_lt);
+                        }
+                        unlink(lt_path);
+                    }
+                }
             }
             free(ebuf_t); free(xin_t); free(y0_t); free(y2_t); free(y3_t); free(y4_t); free(yrec_t);
             q4_tier2_destroy(t2_th);
