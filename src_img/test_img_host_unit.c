@@ -10,6 +10,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -7235,6 +7236,256 @@ static void test_v42_issue_302_regressions(void) {
     }
 }
 
+typedef struct v421_canary_mock_ctx {
+    bool     stale_on_pass2;
+    uint32_t calls;
+    uint8_t  prev_in[128];
+} v421_canary_mock_ctx_t;
+
+static int v421_canary_mock_echo(void *user,
+                                 const uint8_t *host_128b,
+                                 uint8_t *dsp_readback_128b,
+                                 uint32_t len) {
+    v421_canary_mock_ctx_t *ctx = (v421_canary_mock_ctx_t *)user;
+    if (!host_128b || !dsp_readback_128b || len < 128u) return -1;
+    ctx->calls++;
+    if (ctx->stale_on_pass2 && ctx->calls >= 2u) {
+        /* Simulate non-coherent DSP reading stale Pass-1 bytes from DRAM */
+        memcpy(dsp_readback_128b, ctx->prev_in, 128u);
+        return Q4_IMG_OK;
+    }
+    memcpy(ctx->prev_in, host_128b, 128u);
+    memcpy(dsp_readback_128b, host_128b, 128u);
+    return Q4_IMG_OK;
+}
+
+static void test_v421_d1b_host_dma_and_ocl_vae(void) {
+    printf("[test] 19. v4.2.1 PR-D1B: IO-coherency canary, dbl-buf O_DIRECT bounce, arena pool, img2d 2x4 & fused Up2x+Conv3x3...\n");
+
+    /* 19a. CPU<->CDSP 128B IO-coherency startup canary & env overrides */
+    {
+        uint8_t buf128[128];
+        uint8_t orig128[128];
+        for (size_t i = 0u; i < sizeof(buf128); i++) {
+            buf128[i]  = (uint8_t)(i * 3u + 1u);
+            orig128[i] = buf128[i];
+        }
+
+        unsetenv("Q4_FORCE_DMABUF_SYNC");
+        unsetenv("HARMONY_IMG_FORCE_DMABUF_SYNC");
+        unsetenv("Q4_NO_DMABUF_SYNC");
+        unsetenv("HARMONY_IMG_NO_DMABUF_SYNC");
+        unsetenv("Q4_IOCOHERENT_CANARY");
+        unsetenv("HARMONY_IMG_IOCOHERENT_CANARY");
+
+        v421_canary_mock_ctx_t ok_ctx = { false, 0u, {0} };
+        const bool pass_coherent = q4_img_fastrpc_probe_iocoherent_canary_128b(
+            NULL, buf128, -1, sizeof(buf128), v421_canary_mock_echo, &ok_ctx);
+        const bool restored_ok = (memcmp(buf128, orig128, sizeof(buf128)) == 0);
+        const bool active_after_pass = q4_img_fastrpc_is_iocoherent_nosync(NULL);
+        /* Verify sync fast-path skips ioctl (fd >= 0 dummy) and increments skipped counter */
+        uint64_t s_io0 = 0ULL, s_sk0 = 0ULL, s_io1 = 0ULL, s_sk1 = 0ULL;
+        q4_img_fastrpc_get_sync_stats(&s_io0, &s_sk0);
+        q4_img_fastrpc_sync_dmabuf_write(99999);
+        q4_img_fastrpc_sync_dmabuf_read(99999);
+        q4_img_fastrpc_sync_dmabuf_rw(99999);
+        q4_img_fastrpc_get_sync_stats(&s_io1, &s_sk1);
+        const bool skip_ok = (s_io1 == s_io0 && s_sk1 == s_sk0 + 3ULL);
+
+        /* Non-coherent stale Pass-2 echo MUST fail closed */
+        v421_canary_mock_ctx_t stale_ctx = { true, 0u, {0} };
+        const bool fail_stale = !q4_img_fastrpc_probe_iocoherent_canary_128b(
+            NULL, buf128, -1, sizeof(buf128), v421_canary_mock_echo, &stale_ctx);
+
+        /* Q4_FORCE_DMABUF_SYNC=1 MUST fail closed even with coherent echo */
+        setenv("Q4_FORCE_DMABUF_SYNC", "1", 1);
+        v421_canary_mock_ctx_t force_ctx = { false, 0u, {0} };
+        const bool fail_force = !q4_img_fastrpc_probe_iocoherent_canary_128b(
+            NULL, buf128, -1, sizeof(buf128), v421_canary_mock_echo, &force_ctx);
+        unsetenv("Q4_FORCE_DMABUF_SYNC");
+
+        /* Q4_IOCOHERENT_CANARY=0 disables canary cleanly */
+        setenv("Q4_IOCOHERENT_CANARY", "0", 1);
+        v421_canary_mock_ctx_t dis_ctx = { false, 0u, {0} };
+        const bool fail_dis = !q4_img_fastrpc_probe_iocoherent_canary_128b(
+            NULL, buf128, -1, sizeof(buf128), v421_canary_mock_echo, &dis_ctx);
+        unsetenv("Q4_IOCOHERENT_CANARY");
+
+        /* Undersized buffer rejected fail-closed */
+        const bool fail_small = !q4_img_fastrpc_probe_iocoherent_canary_128b(
+            NULL, buf128, -1, 64u, v421_canary_mock_echo, &ok_ctx);
+
+        CHECK(pass_coherent && restored_ok && active_after_pass && ok_ctx.calls == 2u && skip_ok &&
+              fail_stale && fail_force && fail_dis && fail_small &&
+              !q4_img_fastrpc_is_iocoherent_nosync(NULL),
+              "[v421-19a] 128B IO-coherency canary passes coherent echo, skips sync, & fails closed on stale/force/disable");
+    }
+
+    /* 19b. Double-buffered parallel-memcpy bounce in q4_img_file_read_direct (>12 MiB, unaligned dst) */
+    {
+        char p_big[256];
+        snprintf(p_big, sizeof(p_big), "/tmp/q4img_v421_od_%ld.bin", (long)getpid());
+        const size_t total_sz = 12u * 1024u * 1024u + 12345u;
+        uint8_t *src = (uint8_t *)malloc(total_sz);
+        uint8_t *dst_raw = (uint8_t *)malloc(total_sz + 64u);
+        uint8_t *dst_aln = NULL;
+        bool od_ok = (src != NULL && dst_raw != NULL &&
+                      posix_memalign((void **)&dst_aln, 4096u, total_sz + 4096u) == 0 && dst_aln != NULL);
+        if (od_ok) {
+            for (size_t i = 0u; i < total_sz; i++) {
+                src[i] = (uint8_t)((i * 131u + (i >> 8) * 17u + 3u) & 0xFFu);
+            }
+            FILE *fp = fopen(p_big, "wb");
+            if (!fp || fwrite(src, 1u, total_sz, fp) != total_sz) od_ok = false;
+            if (fp) fclose(fp);
+        }
+        if (od_ok) {
+            q4_img_file_t f;
+            memset(&f, 0, sizeof(f));
+            f.fd         = open(p_big, O_RDONLY);
+            f.odirect_fd = open(p_big, O_RDONLY);
+            f.odirect_ok = (f.odirect_fd >= 0);
+            f.file_size  = (uint64_t)total_sz;
+            if (f.fd < 0 || f.odirect_fd < 0) {
+                od_ok = false;
+            } else {
+                /* Unaligned dst (+7) forces multi-chunk double-buffered 4T bounce path! */
+                uint8_t *dst_unaln = dst_raw + 7u;
+                memset(dst_unaln, 0xCC, total_sz);
+                int r1 = q4_img_file_read_direct(&f, 0ULL, dst_unaln, total_sz);
+                /* Non-4096 offset + aligned dst also exercises bounce path with lead/tail trim */
+                memset(dst_aln, 0xDD, total_sz);
+                const size_t sub_off = 4096u + 513u;
+                const size_t sub_len = 9u * 1024u * 1024u + 777u;
+                int r2 = q4_img_file_read_direct(&f, (uint64_t)sub_off, dst_aln, sub_len);
+                od_ok = (r1 == Q4_IMG_OK && r2 == Q4_IMG_OK &&
+                         memcmp(dst_unaln, src, total_sz) == 0 &&
+                         memcmp(dst_aln, src + sub_off, sub_len) == 0);
+            }
+            if (f.fd >= 0) close(f.fd);
+            if (f.odirect_fd >= 0) close(f.odirect_fd);
+        }
+        unlink(p_big);
+        free(src);
+        free(dst_raw);
+        free(dst_aln);
+        CHECK(od_ok, "[v421-19b] Double-buffered 2x4 MiB parallel-memcpy bounce in q4_img_file_read_direct bit-exact");
+    }
+
+    /* 19c. FLUX.2 persistent dma40 arena pool lifecycle & stats */
+    {
+        q4_img_flux2_arena_pool_t *pool = q4_img_flux2_arena_pool_create();
+        uint32_t na = 99u, nb = 99u;
+        uint64_t tb = 99ULL;
+        q4_img_flux2_arena_pool_get_stats(pool, &na, &nb, &tb);
+        q4_img_flux2_arena_pool_trim(pool, NULL);
+        q4_img_flux2_arena_pool_destroy(pool, NULL);
+        q4_img_flux2_arena_pool_destroy(NULL, NULL);
+        CHECK(pool != NULL && na == 0u && nb == 0u && tb == 0ULL,
+              "[v421-19c] q4_img_flux2_arena_pool create/stats/trim/destroy lifecycle clean");
+    }
+
+    /* 19d. OpenCL v10 image2d_t 2x4 / 1x4 Direct 3x3 Conv C11 reference parity vs scalar win6 ref */
+    {
+        const struct { uint32_t ci, co, h, w; bool has_bias, has_res; } cases[3] = {
+            { 12u,  8u, 7u, 11u, true,  true  }, /* 2D channel-tiling wrap + 2x4 + bias + res */
+            { 16u,  3u, 9u, 13u, true,  false }, /* C_out4==1 conv_out 1x4 + non-mult4 C_out  */
+            {  5u, 10u, 1u,  1u, false, true  }  /* 1x1 edge + odd C_in & odd C_out4==3       */
+        };
+        bool conv_ok = true;
+        float worst_err = 0.0f;
+        for (int tc = 0; tc < 3 && conv_ok; tc++) {
+            const uint32_t ci = cases[tc].ci, co = cases[tc].co, h = cases[tc].h, w = cases[tc].w;
+            const size_t sp = (size_t)h * w;
+            float *x   = (float *)malloc((size_t)ci * sp * sizeof(float));
+            float *wt  = (float *)malloc((size_t)co * ci * 9u * sizeof(float));
+            float *b   = (float *)malloc((size_t)co * sizeof(float));
+            float *res = (float *)malloc((size_t)co * sp * sizeof(float));
+            float *y_ref = (float *)calloc((size_t)co * sp, sizeof(float));
+            float *y_img = (float *)calloc((size_t)co * sp, sizeof(float));
+            if (!x || !wt || !b || !res || !y_ref || !y_img) {
+                conv_ok = false;
+            } else {
+                for (size_t i = 0u; i < (size_t)ci * sp; i++)      x[i]   = 0.4f * sinf((float)i * 0.13f + (float)tc);
+                for (size_t i = 0u; i < (size_t)co * ci * 9u; i++) wt[i]  = 0.25f * cosf((float)i * 0.09f - 0.3f);
+                for (size_t i = 0u; i < (size_t)co; i++)           b[i]   = 0.1f * sinf((float)i * 0.7f);
+                for (size_t i = 0u; i < (size_t)co * sp; i++)      res[i] = 0.3f * cosf((float)i * 0.17f);
+                int r1 = q4_img_ocl_conv3x3_win6_ref_f32(x, wt, cases[tc].has_bias ? b : NULL,
+                                                         cases[tc].has_res ? res : NULL,
+                                                         y_ref, ci, co, h, w, true);
+                int r2 = q4_img_ocl_conv3x3_img2d_2x4_ref_f32(x, wt, cases[tc].has_bias ? b : NULL,
+                                                              cases[tc].has_res ? res : NULL,
+                                                              y_img, ci, co, h, w);
+                if (r1 != Q4_IMG_OK || r2 != Q4_IMG_OK) {
+                    conv_ok = false;
+                } else {
+                    for (size_t i = 0u; i < (size_t)co * sp; i++) {
+                        float e = fabsf(y_ref[i] - y_img[i]);
+                        if (!isfinite(e) || e > 1e-5f) conv_ok = false;
+                        if (e > worst_err) worst_err = e;
+                    }
+                }
+            }
+            free(x); free(wt); free(b); free(res); free(y_ref); free(y_img);
+        }
+        CHECK(conv_ok && worst_err <= 1e-5f,
+              "[v421-19d] OpenCL v10 image2d_t 2x4 & 1x4 Direct 3x3 Conv ref matches scalar ref (0 bleed, max_err<=1e-5)");
+    }
+
+    /* 19e. Fused Up2x + Conv3x3 exact 2D 4-tap collapse parity vs naive Up2x -> Conv3x3 */
+    {
+        const struct { uint32_t ci, co, h, w; } cases[4] = {
+            {  8u, 12u,  1u,  1u }, /* 1x1 all-border corner case! */
+            { 12u,  4u,  2u,  3u }, /* c_in != c_out (WanVAE style) */
+            {  8u,  8u,  7u,  9u }, /* odd H,W (Flux2VAE style) */
+            {  6u, 10u, 16u, 17u }  /* non-mult4 channels + larger grid */
+        };
+        bool up_ok = true;
+        float worst_err = 0.0f;
+        for (int tc = 0; tc < 4 && up_ok; tc++) {
+            const uint32_t ci = cases[tc].ci, co = cases[tc].co, h = cases[tc].h, w = cases[tc].w;
+            const uint32_t h2 = h * 2u, w2 = w * 2u;
+            const size_t sp = (size_t)h * w, sp2 = (size_t)h2 * w2;
+            float *x     = (float *)malloc((size_t)ci * sp * sizeof(float));
+            float *x_up  = (float *)malloc((size_t)ci * sp2 * sizeof(float));
+            float *wt    = (float *)malloc((size_t)co * ci * 9u * sizeof(float));
+            float *b     = (float *)malloc((size_t)co * sizeof(float));
+            float *y_nav = (float *)calloc((size_t)co * sp2, sizeof(float));
+            float *y_fus = (float *)calloc((size_t)co * sp2, sizeof(float));
+            if (!x || !x_up || !wt || !b || !y_nav || !y_fus) {
+                up_ok = false;
+            } else {
+                for (size_t i = 0u; i < (size_t)ci * sp; i++)      x[i]  = 0.5f * sinf((float)i * 0.19f + (float)tc);
+                for (size_t i = 0u; i < (size_t)co * ci * 9u; i++) wt[i] = 0.2f * cosf((float)i * 0.11f + 0.2f);
+                for (size_t i = 0u; i < (size_t)co; i++)           b[i]  = -0.15f + 0.05f * (float)i;
+                /* Naive nearest-2x upsample */
+                for (uint32_t c = 0u; c < ci; c++) {
+                    for (uint32_t oy = 0u; oy < h2; oy++) {
+                        for (uint32_t ox = 0u; ox < w2; ox++) {
+                            x_up[(size_t)c * sp2 + (size_t)oy * w2 + ox] =
+                                x[(size_t)c * sp + (size_t)(oy >> 1u) * w + (ox >> 1u)];
+                        }
+                    }
+                }
+                int r1 = q4_img_ocl_conv3x3_win6_ref_f32(x_up, wt, b, NULL, y_nav, ci, co, h2, w2, true);
+                int r2 = q4_img_ocl_up2x_conv3x3_ref_f32(x, wt, b, y_fus, ci, co, h, w);
+                if (r1 != Q4_IMG_OK || r2 != Q4_IMG_OK) {
+                    up_ok = false;
+                } else {
+                    for (size_t i = 0u; i < (size_t)co * sp2; i++) {
+                        float e = fabsf(y_nav[i] - y_fus[i]);
+                        if (!isfinite(e) || e > 1e-5f) up_ok = false;
+                        if (e > worst_err) worst_err = e;
+                    }
+                }
+            }
+            free(x); free(x_up); free(wt); free(b); free(y_nav); free(y_fus);
+        }
+        CHECK(up_ok && worst_err <= 1e-5f,
+              "[v421-19e] Fused Up2x+Conv3x3 exact 2D 4-tap collapse matches naive Up2x->Conv3x3 across all borders (max_err<=1e-5)");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-img standalone host image engine unit tests ===\n");
@@ -7256,6 +7507,7 @@ int main(void) {
     test_v8_flux2_svd_lowrank_binding_and_math();
     test_v41_flux2_speedup_parity_cv2_and_ocl_cache();
     test_v42_issue_302_regressions();
+    test_v421_d1b_host_dma_and_ocl_vae();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

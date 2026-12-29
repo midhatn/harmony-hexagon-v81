@@ -633,6 +633,25 @@ int  q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
                                      uint32_t h,
                                      uint32_t w,
                                      bool horizontal_mode);
+/* Exact C11 reference parity mirrors for Adreno 840 2x4 image2d_t direct 3x3 conv and
+ * fused nearest-2x upsample + 3x3 pad=1 conv (4-tap algebraic collapse, 0 approximation). */
+int  q4_img_ocl_conv3x3_img2d_2x4_ref_f32(const float *x_chw,
+                                          const float *w_oihw,
+                                          const float *bias,
+                                          const float *res_chw,
+                                          float *y_chw,
+                                          uint32_t c_in,
+                                          uint32_t c_out,
+                                          uint32_t h,
+                                          uint32_t w);
+int  q4_img_ocl_up2x_conv3x3_ref_f32(const float *x_chw,
+                                     const float *w_oihw,
+                                     const float *bias,
+                                     float *y_chw,
+                                     uint32_t c_in,
+                                     uint32_t c_out,
+                                     uint32_t h,
+                                     uint32_t w);
 
 /* Extended VAE decode accepting optional Hexagon FastRPC handle */
 int  q4_img_vae_decode_image_ex(const q4_img_file_t *vae_file,
@@ -875,6 +894,20 @@ void              q4_img_fastrpc_free_host_dmabuf(q4_img_fastrpc_t *rpc,
 void              q4_img_fastrpc_sync_dmabuf_write(int32_t fd);
 void              q4_img_fastrpc_sync_dmabuf_read(int32_t fd);
 void              q4_img_fastrpc_sync_dmabuf_rw(int32_t fd);
+/* v4.2.1 Fail-closed 128 B CPU<->CDSP IO-coherency startup canary (keeps DSP q4_dcache intact). */
+typedef int (*q4_img_fastrpc_canary_echo_fn_t)(void *user,
+                                               const uint8_t *host_128b,
+                                               uint8_t *dsp_readback_128b,
+                                               uint32_t len);
+bool              q4_img_fastrpc_is_iocoherent_nosync(const q4_img_fastrpc_t *rpc);
+bool              q4_img_fastrpc_probe_iocoherent_canary_128b(q4_img_fastrpc_t *rpc,
+                                                              void *host_ptr,
+                                                              int32_t dmabuf_fd,
+                                                              size_t buf_bytes,
+                                                              q4_img_fastrpc_canary_echo_fn_t echo_fn,
+                                                              void *echo_user);
+void              q4_img_fastrpc_get_sync_stats(uint64_t *out_ioctl_calls,
+                                                uint64_t *out_skipped);
 void              q4_img_fastrpc_free_buf(q4_img_fastrpc_t *rpc,
                                           void *host_ptr,
                                           int32_t fd,
@@ -1220,12 +1253,25 @@ int  q4_img_qwen3_te_encode_ex(const q4_img_file_t *te_file,
                                uint64_t *io_pcycles,
                                q4_img_te_timing_t *out_timing);
 
-typedef struct q4_img_flux2_dit q4_img_flux2_dit_t;
+typedef struct q4_img_flux2_dit        q4_img_flux2_dit_t;
+typedef struct q4_img_flux2_arena_pool q4_img_flux2_arena_pool_t;
+
+q4_img_flux2_arena_pool_t *q4_img_flux2_arena_pool_create(void);
+void q4_img_flux2_arena_pool_destroy(q4_img_flux2_arena_pool_t *pool,
+                                     q4_img_fastrpc_t *rpc);
+void q4_img_flux2_arena_pool_trim(q4_img_flux2_arena_pool_t *pool,
+                                  q4_img_fastrpc_t *rpc);
+void q4_img_flux2_arena_pool_get_stats(const q4_img_flux2_arena_pool_t *pool,
+                                       uint32_t *out_n_arenas,
+                                       uint32_t *out_n_loaded_blocks,
+                                       uint64_t *out_total_bytes);
 
 bool q4_img_flux2_dit_file_valid(const q4_img_file_t *dit_file);
 int  q4_img_flux2_dit_create(const q4_img_file_t *dit_file,
                              q4_img_fastrpc_t *rpc,
                              q4_img_flux2_dit_t **out_dit);
+void q4_img_flux2_dit_attach_arena_pool(q4_img_flux2_dit_t *d,
+                                        q4_img_flux2_arena_pool_t *pool);
 void q4_img_flux2_dit_destroy(q4_img_flux2_dit_t *d);
 void q4_img_flux2_dit_set_cache_budget_mb(q4_img_flux2_dit_t *d, int32_t budget_mb);
 void q4_img_flux2_dit_get_timing(const q4_img_flux2_dit_t *d, q4_img_dit_timing_t *out);

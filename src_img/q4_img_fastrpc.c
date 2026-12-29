@@ -69,11 +69,133 @@ struct q4_img_fastrpc {
     _Atomic uint32_t  *preempt_ctrl_host_ptr;
     _Atomic int32_t    last_aee;
     _Atomic int32_t    last_dsp_status;
+    _Atomic bool       iocoherent_nosync;
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
     remote_handle64    handle;
     bool               handle_open;
 #endif
 };
+
+/* Process-level IO-coherency state (strictly fail-closed false until 128B startup canary passes).
+ * DSP-side q4_dcache_invalidate/clean remain 100% intact; only redundant host DMA_BUF_IOCTL_SYNC
+ * sweeps are replaced by an outer-shareable barrier (dsb osh) on hardware-coherent silicon. */
+static _Atomic bool     g_img_iocoherent_nosync  = false;
+static _Atomic int32_t  g_img_rpc_open_count     = 0;
+static _Atomic uint64_t g_img_dmabuf_sync_calls  = 0ULL;
+static _Atomic uint64_t g_img_dmabuf_sync_skip   = 0ULL;
+
+static inline void img_arm64_dsb_osh(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dsb osh" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+}
+
+static bool img_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0' && strcmp(v, "0") != 0 &&
+            strcmp(v, "false") != 0 && strcmp(v, "FALSE") != 0 &&
+            strcmp(v, "off") != 0 && strcmp(v, "OFF") != 0);
+}
+
+static bool img_env_falsy(const char *name) {
+    const char *v = getenv(name);
+    return (v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
+                  strcmp(v, "FALSE") == 0 || strcmp(v, "off") == 0 ||
+                  strcmp(v, "OFF") == 0));
+}
+
+static void img_raw_dmabuf_sync_write(int32_t fd) {
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    if (fd >= 0) {
+        struct dma_buf_sync s;
+        s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    }
+#else
+    (void)fd;
+#endif
+}
+
+#if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
+/* Live 2-pass CPU<->CDSP 128B/512B hardware IO-coherency round-trip canary:
+ *   Uses existing q4_img_dsp_mrope (is_neox=0, cos=0, sin=1 -> exact 90-deg rotation
+ *   x'[2p]=-x[2p+1], x'[2p+1]=x[2p] with 0-ULP integer floats) across 2 distinct passes
+ *   with ZERO host DMA_BUF_IOCTL_SYNC calls (only dsb osh on CPU, while DSP executes its
+ *   standard q4_dcache_invalidate + q4_dcache_clean). Pass 1 overwrites the exact CPU-cached
+ *   lines dirty from Pass 0: fails closed on any non-coherent CPU->CDSP or CDSP->CPU path! */
+static bool img_probe_live_cdsp_mrope_canary(q4_img_fastrpc_t *rpc) {
+    if (!rpc || !rpc->handle_open) return false;
+    void    *hp   = NULL;
+    int32_t  fd   = -1;
+    uint64_t va   = 0ULL;
+    bool     va40 = false;
+    if (q4_img_fastrpc_alloc_buf(rpc, 4096u, false, &hp, &fd, &va, &va40) != Q4_IMG_OK ||
+        !hp || fd < 0 || va == 0ULL || (va >> 32) != 0ULL) {
+        if (hp) q4_img_fastrpc_free_buf(rpc, hp, fd, 4096u, va40);
+        return false;
+    }
+
+    float *x_buf   = (float *)((uint8_t *)hp + 0u);
+    float *cos_buf = (float *)((uint8_t *)hp + 1024u);
+    float *sin_buf = (float *)((uint8_t *)hp + 2048u);
+    memset(hp, 0, 4096u);
+    for (uint32_t p = 0u; p < 64u; p++) {
+        cos_buf[p] = 0.0f;
+        sin_buf[p] = 1.0f;
+    }
+    /* One-time flush of constant cos/sin tables before the zero-sync round-trip passes. */
+    img_raw_dmabuf_sync_write(fd);
+
+    bool ok = true;
+    for (uint32_t pass = 0u; pass < 2u && ok; pass++) {
+        float exp_x[128];
+        for (uint32_t p = 0u; p < 64u; p++) {
+            const float a = (pass == 0u) ? (float)(100 + (int)(2u * p))
+                                         : (float)(-(500 + (int)(5u * p)));
+            const float b = (pass == 0u) ? (float)(-(300 + (int)(3u * p)))
+                                         : (float)(700 + (int)(7u * p));
+            x_buf[2u * p + 0u] = a;
+            x_buf[2u * p + 1u] = b;
+            exp_x[2u * p + 0u] = -b;
+            exp_x[2u * p + 1u] =  a;
+        }
+        img_arm64_dsb_osh();
+
+        q4_img_mrope_params_t mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.x_va    = va + 0ULL;
+        mp.cos_va  = va + 1024ULL;
+        mp.sin_va  = va + 2048ULL;
+        mp.n_tok   = 1u;
+        mp.n_heads = 1u;
+        mp.is_neox = 0u;
+        mp.flags   = Q4_IMG_OP_FLAG_REF_C;
+        int32  st  = -1;
+        uint64 pc  = 0ULL;
+        AEEResult r = q4_img_dsp_mrope(rpc->handle, (const unsigned char *)&mp,
+                                       (int)sizeof(mp), &st, &pc);
+        img_arm64_dsb_osh();
+        if (r != 0 || st != 0) {
+            ok = false;
+            break;
+        }
+        /* Verify bit-exact 128 B+ (512 B = 4 cache lines) round-trip with ZERO host ioctl! */
+        for (uint32_t i = 0u; i < 128u; i++) {
+            if (x_buf[i] != exp_x[i]) {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    q4_img_fastrpc_free_buf(rpc, hp, fd, 4096u, va40);
+    return ok;
+}
+#endif
 
 static void preempt_ctrl_word_store(q4_img_fastrpc_t *rpc, uint32_t val) {
     if (!rpc || !rpc->preempt_ctrl_host_ptr) return;
@@ -216,6 +338,8 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
     atomic_init(&rpc->preempt_flags, 0u);
     atomic_init(&rpc->last_aee, 0);
     atomic_init(&rpc->last_dsp_status, 0);
+    atomic_init(&rpc->iocoherent_nosync, false);
+    atomic_fetch_add_explicit(&g_img_rpc_open_count, 1, memory_order_acq_rel);
     snprintf(rpc->caps.backend_name, sizeof(rpc->caps.backend_name), "cpu-ref");
 
 #if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
@@ -309,6 +433,14 @@ q4_img_fastrpc_t *q4_img_fastrpc_open(const char *dsp_lib_dir, q4_img_dsp_caps_t
                         }
                     }
 #endif
+                    /* v4.2.1 Fail-closed startup 128 B CPU<->CDSP IO-coherency canary:
+                     * kills 200+ redundant host DMA_BUF_IOCTL_SYNC sweeps while keeping
+                     * all DSP-side q4_dcache_invalidate/clean intact. */
+                    if (q4_img_fastrpc_probe_iocoherent_canary_128b(rpc, NULL, -1, 0u, NULL, NULL)) {
+                        fprintf(stderr,
+                                "[q4-img] startup 128B CPU<->CDSP IO-coherency canary PASS -> "
+                                "auto no_dmabuf_sync (DSP q4_dcache intact)\n");
+                    }
                     break;
                 }
                 (void)q4_img_dsp_close(h);
@@ -351,6 +483,9 @@ void q4_img_fastrpc_close(q4_img_fastrpc_t *rpc) {
         rpc->handle_open = false;
     }
 #endif
+    if (atomic_fetch_sub_explicit(&g_img_rpc_open_count, 1, memory_order_acq_rel) <= 1) {
+        atomic_store_explicit(&g_img_iocoherent_nosync, false, memory_order_release);
+    }
     free(rpc);
 }
 
@@ -538,50 +673,127 @@ void q4_img_fastrpc_free_host_dmabuf(q4_img_fastrpc_t *rpc,
     free(host_ptr);
 }
 
-void q4_img_fastrpc_sync_dmabuf_write(int32_t fd) {
-#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
-    if (fd >= 0) {
-        struct dma_buf_sync s;
-        s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
-        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+bool q4_img_fastrpc_is_iocoherent_nosync(const q4_img_fastrpc_t *rpc) {
+    if (rpc) {
+        return atomic_load_explicit(&rpc->iocoherent_nosync, memory_order_acquire);
     }
+    return atomic_load_explicit(&g_img_iocoherent_nosync, memory_order_acquire);
+}
+
+bool q4_img_fastrpc_probe_iocoherent_canary_128b(q4_img_fastrpc_t *rpc,
+                                                 void *host_ptr,
+                                                 int32_t dmabuf_fd,
+                                                 size_t buf_bytes,
+                                                 q4_img_fastrpc_canary_echo_fn_t echo_fn,
+                                                 void *echo_user) {
+    (void)dmabuf_fd;
+    if (img_env_truthy("Q4_FORCE_DMABUF_SYNC") ||
+        img_env_truthy("HARMONY_IMG_FORCE_DMABUF_SYNC") ||
+        img_env_falsy("Q4_IOCOHERENT_CANARY") ||
+        img_env_falsy("HARMONY_IMG_IOCOHERENT_CANARY")) {
+        if (rpc) atomic_store_explicit(&rpc->iocoherent_nosync, false, memory_order_release);
+        atomic_store_explicit(&g_img_iocoherent_nosync, false, memory_order_release);
+        return false;
+    }
+    if (img_env_truthy("Q4_NO_DMABUF_SYNC") ||
+        img_env_truthy("HARMONY_IMG_NO_DMABUF_SYNC")) {
+        if (rpc) atomic_store_explicit(&rpc->iocoherent_nosync, true, memory_order_release);
+        atomic_store_explicit(&g_img_iocoherent_nosync, true, memory_order_release);
+        return true;
+    }
+
+    bool coherent = false;
+    if (echo_fn != NULL) {
+        if (host_ptr && buf_bytes >= 128u) {
+            uint8_t saved[128];
+            uint8_t pat[128];
+            uint8_t obs[128];
+            memcpy(saved, host_ptr, 128u);
+            coherent = true;
+            for (uint32_t pass = 0u; pass < 2u && coherent; pass++) {
+                for (uint32_t i = 0u; i < 128u; i++) {
+                    pat[i] = (pass == 0u) ? (uint8_t)(0xA5u ^ i) : (uint8_t)(0x5Au ^ (i * 13u));
+                }
+                memset(obs, 0, sizeof(obs));
+                memcpy(host_ptr, pat, 128u);
+                img_arm64_dsb_osh();
+                if (echo_fn(echo_user, (const uint8_t *)host_ptr, obs, 128u) != 0 ||
+                    memcmp(obs, pat, 128u) != 0) {
+                    coherent = false;
+                }
+            }
+            memcpy(host_ptr, saved, 128u);
+            img_arm64_dsb_osh();
+        }
+    } else {
+#if defined(__ANDROID__) && defined(Q4_IMG_HAVE_DSP_STUB)
+        coherent = img_probe_live_cdsp_mrope_canary(rpc);
 #else
-    (void)fd;
+        coherent = false;
 #endif
+    }
+
+    if (rpc) atomic_store_explicit(&rpc->iocoherent_nosync, coherent, memory_order_release);
+    atomic_store_explicit(&g_img_iocoherent_nosync, coherent, memory_order_release);
+    return coherent;
+}
+
+void q4_img_fastrpc_get_sync_stats(uint64_t *out_ioctl_calls, uint64_t *out_skipped) {
+    if (out_ioctl_calls) {
+        *out_ioctl_calls = atomic_load_explicit(&g_img_dmabuf_sync_calls, memory_order_acquire);
+    }
+    if (out_skipped) {
+        *out_skipped = atomic_load_explicit(&g_img_dmabuf_sync_skip, memory_order_acquire);
+    }
+}
+
+void q4_img_fastrpc_sync_dmabuf_write(int32_t fd) {
+    if (fd < 0) return;
+    if (atomic_load_explicit(&g_img_iocoherent_nosync, memory_order_acquire)) {
+        img_arm64_dsb_osh();
+        atomic_fetch_add_explicit(&g_img_dmabuf_sync_skip, 1ULL, memory_order_relaxed);
+        return;
+    }
+    atomic_fetch_add_explicit(&g_img_dmabuf_sync_calls, 1ULL, memory_order_relaxed);
+    img_raw_dmabuf_sync_write(fd);
 }
 
 void q4_img_fastrpc_sync_dmabuf_read(int32_t fd) {
-#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
-    if (fd >= 0) {
-        struct dma_buf_sync s;
-        s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
-        s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    if (fd < 0) return;
+    if (atomic_load_explicit(&g_img_iocoherent_nosync, memory_order_acquire)) {
+        img_arm64_dsb_osh();
+        atomic_fetch_add_explicit(&g_img_dmabuf_sync_skip, 1ULL, memory_order_relaxed);
+        return;
     }
-#else
-    (void)fd;
+    atomic_fetch_add_explicit(&g_img_dmabuf_sync_calls, 1ULL, memory_order_relaxed);
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    struct dma_buf_sync s;
+    s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+    while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
 #endif
 }
 
 void q4_img_fastrpc_sync_dmabuf_rw(int32_t fd) {
-#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
-    if (fd >= 0) {
-        struct dma_buf_sync s;
-#ifdef DMA_BUF_SYNC_RW
-        const uint64_t rw = DMA_BUF_SYNC_RW;
-#else
-        const uint64_t rw = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
-#endif
-        s.flags = DMA_BUF_SYNC_START | rw;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
-        s.flags = DMA_BUF_SYNC_END | rw;
-        while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    if (fd < 0) return;
+    if (atomic_load_explicit(&g_img_iocoherent_nosync, memory_order_acquire)) {
+        img_arm64_dsb_osh();
+        atomic_fetch_add_explicit(&g_img_dmabuf_sync_skip, 1ULL, memory_order_relaxed);
+        return;
     }
+    atomic_fetch_add_explicit(&g_img_dmabuf_sync_calls, 1ULL, memory_order_relaxed);
+#if defined(Q4_IMG_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_IOCTL_SYNC)
+    struct dma_buf_sync s;
+#ifdef DMA_BUF_SYNC_RW
+    const uint64_t rw = DMA_BUF_SYNC_RW;
 #else
-    (void)fd;
+    const uint64_t rw = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
+#endif
+    s.flags = DMA_BUF_SYNC_START | rw;
+    while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
+    s.flags = DMA_BUF_SYNC_END | rw;
+    while (ioctl((int)fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && errno == EINTR) {}
 #endif
 }
 
