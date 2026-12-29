@@ -538,6 +538,9 @@ static void f2_ensure_premapped_arenas(q4_img_flux2_dit_t *d, bool can_dma_cache
     int8_t   plan_ar[FLUX2_DIT_CACHE_SLOTS];
     size_t   plan_off[FLUX2_DIT_CACHE_SLOTS];
     size_t   plan_sz[FLUX2_DIT_CACHE_SLOTS];
+    memset(plan_ar, -1, sizeof(plan_ar));
+    memset(plan_off, 0, sizeof(plan_off));
+    memset(plan_sz, 0, sizeof(plan_sz));
     uint32_t n_ar = 0u;
     uint64_t tot_plan = 0ULL;
 

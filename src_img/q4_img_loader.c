@@ -519,18 +519,16 @@ int q4_img_file_read_exact(const q4_img_file_t *f,
  * NG-ODIR-DMABUF #91 EFAULT without page-cache bloat AND hides memcpy behind UFS!). */
 #define Q4_IMG_OD_BOUNCE_BYTES (4u * 1024u * 1024u)
 
-typedef struct od_par_copy_job {
+typedef struct od_par_copy_slice {
     uint8_t       *dst;
     const uint8_t *src;
     size_t         len;
-} od_par_copy_job_t;
+} od_par_copy_slice_t;
 
-static void od_par_copy_worker(void *arg, uint32_t tid, uint32_t nt) {
-    const od_par_copy_job_t *j = (const od_par_copy_job_t *)arg;
-    const size_t chunk = (j->len / nt) & ~(size_t)4095u;
-    const size_t off   = (size_t)tid * chunk;
-    const size_t len   = (tid + 1u == nt) ? (j->len - off) : chunk;
-    if (len > 0u) memcpy(j->dst + off, j->src + off, len);
+static void *od_par_copy_slice_fn(void *arg) {
+    const od_par_copy_slice_t *s = (const od_par_copy_slice_t *)arg;
+    if (s->len > 0u) memcpy(s->dst, s->src, s->len);
+    return NULL;
 }
 
 static void od_parallel_memcpy(uint8_t *dst, const uint8_t *src, size_t len) {
@@ -538,8 +536,31 @@ static void od_parallel_memcpy(uint8_t *dst, const uint8_t *src, size_t len) {
         memcpy(dst, src, len);
         return;
     }
-    od_par_copy_job_t job = { dst, src, len };
-    q4_img_parallel_run(4u, od_par_copy_worker, &job);
+    const size_t chunk = (len / 4u) & ~(size_t)4095u;
+    if (chunk == 0u) {
+        memcpy(dst, src, len);
+        return;
+    }
+    od_par_copy_slice_t slices[4];
+    pthread_t th[3];
+    bool spawned[3] = { false, false, false };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const size_t off = (size_t)i * chunk;
+        slices[i].dst = dst + off;
+        slices[i].src = src + off;
+        slices[i].len = (i == 3u) ? (len - off) : chunk;
+    }
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (pthread_create(&th[i], NULL, od_par_copy_slice_fn, &slices[i + 1u]) == 0) {
+            spawned[i] = true;
+        } else {
+            memcpy(slices[i + 1u].dst, slices[i + 1u].src, slices[i + 1u].len);
+        }
+    }
+    memcpy(slices[0].dst, slices[0].src, slices[0].len);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        if (spawned[i]) pthread_join(th[i], NULL);
+    }
 }
 
 typedef struct od_async_copier {

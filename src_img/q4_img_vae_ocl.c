@@ -510,7 +510,9 @@ int q4_img_ocl_conv3x3_img2d_2x4_ref_f32(const float *x_chw,
                                          uint32_t c_out,
                                          uint32_t h,
                                          uint32_t w) {
-    if (!x_chw || !w_oihw || !y_chw || c_in == 0u || c_out == 0u || h == 0u || w == 0u) {
+    if (!x_chw || !w_oihw || !y_chw ||
+        c_in == 0u || c_out == 0u || h == 0u || w == 0u ||
+        c_in > 16384u || c_out > 16384u || h > 8192u || w > 8192u) {
         return Q4_IMG_ERR_ARG;
     }
     const uint32_t c_in4  = (c_in  + 3u) >> 2u;
@@ -523,26 +525,35 @@ int q4_img_ocl_conv3x3_img2d_2x4_ref_f32(const float *x_chw,
     const uint32_t mask   = (1u << sh) - 1u;
     uint32_t img_w = 0u, img_h = 0u;
     ocl_img2d_dims_for_tensor(c_in4, h, w, max_iw, &img_w, &img_h);
+    if (img_w == 0u || img_h == 0u) return Q4_IMG_ERR_ARG;
 
     /* Deliberately oversize allocated image height by +2 rows to test strict iy clamp! */
-    const uint32_t alloc_h = img_h + 2u;
-    float *x_img = (float *)malloc((size_t)img_w * alloc_h * 4u * sizeof(float));
+    const size_t alloc_h     = (size_t)img_h + 2u;
+    const size_t x_img_elems = (size_t)img_w * alloc_h * 4u;
+    float *x_img = (float *)malloc(x_img_elems * sizeof(float));
     const size_t w_img_w = (size_t)c_in4 * 36u;
-    float *w_img = (float *)calloc(w_img_w * (size_t)c_out4 * 4u, sizeof(float));
+    const size_t w_img_elems = w_img_w * (size_t)c_out4 * 4u;
+    float *w_img = (float *)calloc(w_img_elems, sizeof(float));
     if (!x_img || !w_img) {
         free(x_img);
         free(w_img);
         return Q4_IMG_ERR_OOM;
     }
     /* Fill poison sentinel in unused image rows to verify clamp prevents bleed */
-    for (size_t i = 0u; i < (size_t)img_w * alloc_h * 4u; i++) x_img[i] = 9999.0f;
+    for (size_t i = 0u; i < x_img_elems; i++) x_img[i] = 9999.0f;
 
     for (uint32_t ci4 = 0u; ci4 < c_in4; ci4++) {
-        const uint32_t cx_off = (ci4 & mask) * w;
-        const uint32_t cy_off = (ci4 >> sh) * h;
+        const size_t cx_off = (size_t)(ci4 & mask) * (size_t)w;
+        const size_t cy_off = (size_t)(ci4 >> sh) * (size_t)h;
         for (uint32_t iy = 0u; iy < h; iy++) {
             for (uint32_t ix = 0u; ix < w; ix++) {
-                float *dst = x_img + ((size_t)(cy_off + iy) * img_w + (cx_off + ix)) * 4u;
+                const size_t dst_off = ((cy_off + (size_t)iy) * (size_t)img_w + (cx_off + (size_t)ix)) * 4u;
+                if (dst_off + 4u > x_img_elems) {
+                    free(x_img);
+                    free(w_img);
+                    return Q4_IMG_ERR_ARG;
+                }
+                float *dst = x_img + dst_off;
                 for (uint32_t k = 0u; k < 4u; k++) {
                     const uint32_t ci = ci4 * 4u + k;
                     dst[k] = (ci < c_in) ? x_chw[(size_t)ci * sp + (size_t)iy * w + ix] : 0.0f;
@@ -600,8 +611,13 @@ int q4_img_ocl_conv3x3_img2d_2x4_ref_f32(const float *x_chw,
                         float xv[6][4];
                         for (uint32_t s = 0u; s < 6u; s++) {
                             if (tx[s] >= 0) {
-                                const float *src = x_img + ((size_t)ty * img_w + (size_t)tx[s]) * 4u;
-                                for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = src[k];
+                                const size_t src_off = ((size_t)ty * (size_t)img_w + (size_t)tx[s]) * 4u;
+                                if (src_off + 4u <= x_img_elems) {
+                                    const float *src = x_img + src_off;
+                                    for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = src[k];
+                                } else {
+                                    for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = 0.0f;
+                                }
                             } else {
                                 for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = 0.0f;
                             }
