@@ -3561,6 +3561,39 @@ void q4_hkv_fdpool_get_stats(q4_hkv_fdpool_t *pool,
  * 8. HKV v0.8.2-v0.8.3 PR #47: Zero-Read-Amplification Layerwise L4 Prefill
  * ========================================================================= */
 
+/* Compute exact single-layer FP32 transient allocation bytes used by q4_hkv_zra_begin_layer(). */
+static int zra_compute_transient_bytes(uint32_t prefill_tokens,
+                                       bool track_idx_k,
+                                       uint64_t *out_kv_bytes,
+                                       uint64_t *out_ik_bytes,
+                                       uint64_t *out_total_bytes) {
+    uint64_t kv_floats = 0ULL;
+    uint64_t kv_bytes  = 0ULL;
+    if (!hkv_mul_u64((uint64_t)prefill_tokens, (uint64_t)Q4_HKV_THINK_KV_FLOATS, &kv_floats) ||
+        !hkv_mul_u64(kv_floats, (uint64_t)sizeof(float), &kv_bytes)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    uint64_t ik_bytes = 0ULL;
+    if (track_idx_k) {
+        uint64_t ik_floats = 0ULL;
+        if (!hkv_mul_u64((uint64_t)prefill_tokens, (uint64_t)Q4_FA_IDX_DIM, &ik_floats) ||
+            !hkv_mul_u64(ik_floats, (uint64_t)sizeof(float), &ik_bytes)) {
+            return Q4_HKV_ERR_OVERFLOW;
+        }
+    }
+
+    uint64_t total_transient = 0ULL;
+    if (!hkv_add_u64(kv_bytes, kv_bytes, &total_transient) ||
+        !hkv_add_u64(total_transient, ik_bytes, &total_transient)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    if (out_kv_bytes)    *out_kv_bytes    = kv_bytes;
+    if (out_ik_bytes)    *out_ik_bytes    = ik_bytes;
+    if (out_total_bytes) *out_total_bytes = total_transient;
+    return Q4_HKV_OK;
+}
+
 void q4_hkv_zra_config_default(q4_hkv_zra_config_t *out_cfg) {
     if (!out_cfg) return;
     memset(out_cfg, 0, sizeof(*out_cfg));
@@ -3570,7 +3603,8 @@ void q4_hkv_zra_config_default(q4_hkv_zra_config_t *out_cfg) {
     out_cfg->q_chunk                = Q4_HKV_ZRA_DEFAULT_Q_CHUNK;
     out_cfg->archive_chunk_tokens   = Q4_HKV_ZRA_DEFAULT_ARCHIVE_CHUNK;
     out_cfg->hot_window             = Q4_HKV_ZRA_DEFAULT_HOT_WINDOW;
-    out_cfg->kv_bytes_per_tok_layer = (uint32_t)(Q4_HKV_THINK_KV_FLOATS * 2u * sizeof(uint16_t)); /* 2048 B FP16 */
+    /* Exact FP32 single-layer K+V footprint (4096 B/tok); track_idx_k adds +512 B/tok in planner */
+    out_cfg->kv_bytes_per_tok_layer = (uint32_t)(Q4_HKV_THINK_KV_FLOATS * 2u * sizeof(float));
     out_cfg->existing_cached_tokens = 0u;
     out_cfg->ram_budget_bytes       = 0ULL;
     out_cfg->generation_id          = 1ULL;
@@ -3595,10 +3629,21 @@ int q4_hkv_zra_plan_compute(const q4_hkv_zra_config_t *cfg,
     }
     if (cfg->kv_bytes_per_tok_layer == 0u) return Q4_HKV_ERR_INVALID_ARG;
 
-    uint64_t single_layer_b = 0ULL;
-    uint64_t multi_layer_b  = 0ULL;
-    if (!hkv_mul_u64((uint64_t)cfg->prefill_tokens, (uint64_t)cfg->kv_bytes_per_tok_layer, &single_layer_b) ||
-        !hkv_mul_u64(single_layer_b, (uint64_t)cfg->n_qsa_layers, &multi_layer_b)) {
+    /* Budget the true FP32 transient footprint allocated by q4_hkv_zra_begin_layer()
+     * (4096 B/tok K+V + optional 512 B/tok idx_k_buf) so AUTO/LAYERWISE never disagree
+     * with begin_layer()! Respect larger caller kv_bytes_per_tok_layer if explicitly set. */
+    uint64_t actual_transient_b = 0ULL;
+    int trc = zra_compute_transient_bytes(cfg->prefill_tokens, cfg->track_idx_k,
+                                          NULL, NULL, &actual_transient_b);
+    if (trc != Q4_HKV_OK) return trc;
+
+    uint64_t cfg_layer_b = 0ULL;
+    if (!hkv_mul_u64((uint64_t)cfg->prefill_tokens, (uint64_t)cfg->kv_bytes_per_tok_layer, &cfg_layer_b)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    const uint64_t single_layer_b = (cfg_layer_b > actual_transient_b) ? cfg_layer_b : actual_transient_b;
+    uint64_t multi_layer_b = 0ULL;
+    if (!hkv_mul_u64(single_layer_b, (uint64_t)cfg->n_qsa_layers, &multi_layer_b)) {
         return Q4_HKV_ERR_OVERFLOW;
     }
 
@@ -3808,27 +3853,15 @@ int q4_hkv_zra_begin_layer(q4_hkv_zra_prefill_t *ctx, uint32_t qsa_slot) {
         return Q4_HKV_ERR_STATE;
     }
 
-    uint64_t kv_floats = 0ULL;
-    uint64_t kv_bytes  = 0ULL;
-    if (!hkv_mul_u64((uint64_t)ctx->cfg.prefill_tokens, (uint64_t)Q4_HKV_THINK_KV_FLOATS, &kv_floats) ||
-        !hkv_mul_u64(kv_floats, (uint64_t)sizeof(float), &kv_bytes) ||
-        !hkv_u64_fits_size(kv_bytes)) {
-        return Q4_HKV_ERR_OVERFLOW;
-    }
-
-    uint64_t ik_bytes = 0ULL;
-    if (ctx->cfg.track_idx_k) {
-        uint64_t ik_floats = 0ULL;
-        if (!hkv_mul_u64((uint64_t)ctx->cfg.prefill_tokens, (uint64_t)Q4_FA_IDX_DIM, &ik_floats) ||
-            !hkv_mul_u64(ik_floats, (uint64_t)sizeof(float), &ik_bytes) ||
-            !hkv_u64_fits_size(ik_bytes)) {
-            return Q4_HKV_ERR_OVERFLOW;
-        }
-    }
-
+    uint64_t kv_bytes        = 0ULL;
+    uint64_t ik_bytes        = 0ULL;
     uint64_t total_transient = 0ULL;
-    if (!hkv_add_u64(kv_bytes, kv_bytes, &total_transient) ||
-        !hkv_add_u64(total_transient, ik_bytes, &total_transient)) {
+    int trc = zra_compute_transient_bytes(ctx->cfg.prefill_tokens, ctx->cfg.track_idx_k,
+                                          &kv_bytes, &ik_bytes, &total_transient);
+    if (trc != Q4_HKV_OK ||
+        !hkv_u64_fits_size(kv_bytes) ||
+        !hkv_u64_fits_size(ik_bytes) ||
+        !hkv_u64_fits_size(total_transient)) {
         return Q4_HKV_ERR_OVERFLOW;
     }
     if (ctx->cfg.ram_budget_bytes > 0ULL && total_transient > ctx->cfg.ram_budget_bytes) {
@@ -4122,8 +4155,8 @@ int q4_hkv_zra_archive_and_release_layer(q4_hkv_zra_prefill_t *ctx,
     /* 3. Optional zero-disk-byte cold SBOX index build over archived R=4 indexer blocks */
     if (rc == Q4_HKV_OK && out_sbox_opt) {
         memset(out_sbox_opt, 0, sizeof(*out_sbox_opt));
-        if (ctx->idx_k_buf && cold_toks >= 4u) {
-            const uint32_t n_r4 = cold_toks / 4u;
+        if (ctx->idx_k_buf && cold_toks > 0u) {
+            const uint32_t n_r4 = (cold_toks + 3u) / 4u;
             const size_t r4_bytes = (size_t)n_r4 * (size_t)Q4_FA_IDX_DIM * sizeof(float);
             float *r4_bk = (float *)calloc(1u, r4_bytes);
             if (!r4_bk) {
@@ -4131,11 +4164,15 @@ int q4_hkv_zra_archive_and_release_layer(q4_hkv_zra_prefill_t *ctx,
             } else {
                 for (uint32_t b = 0u; b < n_r4; ++b) {
                     float *dst_b = r4_bk + (size_t)b * (size_t)Q4_FA_IDX_DIM;
-                    for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t base_t = b * 4u;
+                    const uint32_t rem_t  = cold_toks - base_t;
+                    const uint32_t cnt    = (rem_t < 4u) ? rem_t : 4u;
+                    const float    inv_c  = 1.0f / (float)cnt;
+                    for (uint32_t t = 0u; t < cnt; ++t) {
                         const float *src_t = ctx->idx_k_buf +
-                                             (size_t)(b * 4u + t) * (size_t)Q4_FA_IDX_DIM;
+                                             (size_t)(base_t + t) * (size_t)Q4_FA_IDX_DIM;
                         for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) {
-                            dst_b[d] += 0.25f * src_t[d];
+                            dst_b[d] += inv_c * src_t[d];
                         }
                     }
                 }

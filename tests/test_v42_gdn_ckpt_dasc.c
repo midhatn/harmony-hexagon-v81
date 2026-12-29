@@ -380,6 +380,26 @@ static void test_suite_a_cu_slow_decay_stall_proof(void) {
         q4_dasc_cu_apply_decay_step(&c, u_fp16, N, 1e-4f);
     }
     CHECK(isfinite(c) && c >= 0.0f, "A3: extreme decay underflow stays finite & non-negative");
+
+    /* #327 Item #3 [P1]: Small-magnitude head (c < 1e-12f, U = 16384.0) MUST NOT flush U to 0! */
+    c = 1.0e-8f / 16384.0f; /* ~6.1e-13 < 1e-12f */
+    for (size_t i = 0u; i < N; i++) u_fp16[i] = ref_f32_to_f16(16384.0f);
+    for (int s = 0; s < 100; s++) {
+        q4_dasc_cu_apply_decay_step(&c, u_fp16, N, g);
+    }
+    const double small_exact = 1.0e-8 * pow((double)g, 100.0);
+    const double small_got   = (double)c * (double)ref_f16_to_f32(u_fp16[0]);
+    CHECK(u_fp16[0] != 0u && fabs(small_got - small_exact) / small_exact < 1e-3,
+          "A3: [#327] small-magnitude head (c < 1e-12f) preserves exact decay without flushing U to 0");
+
+    /* #327 Item #3: Upward FP16-preserving renorm when max(|U|) < 1/256 while c has headroom */
+    c = 1.0f;
+    for (size_t i = 0u; i < N; i++) u_fp16[i] = ref_f32_to_f16(1.0f / 1024.0f);
+    q4_dasc_cu_apply_decay_step(&c, u_fp16, N, g);
+    const double up_exact = (1.0 / 1024.0) * (double)g;
+    const double up_got   = (double)c * (double)ref_f16_to_f32(u_fp16[0]);
+    CHECK(ref_f16_to_f32(u_fp16[0]) >= 0.20f && fabs(up_got - up_exact) / up_exact < 1e-3,
+          "A3: [#327] tiny-U upward renorm lifts U into normal FP16 while preserving c*U");
 }
 
 static void test_suite_a_q4rm_reader_and_security(void) {
@@ -488,6 +508,47 @@ static void test_suite_a_q4rm_reader_and_security(void) {
         CHECK(q4_dasc_profile_from_q4rm_file(fifo_path, &cfg, &p_bad) != 0,
               "A4: O_NONBLOCK + S_ISREG rejects FIFO without hanging");
         unlink(fifo_path);
+    }
+
+    /* #327 Item #6.3 [P2]: Truncated .q4rm missing last layer's SSM_A/DT_BIAS MUST fail closed! */
+    char trunc_path[384];
+    snprintf(trunc_path, sizeof(trunc_path), "%s/trunc.q4rm", tmp_dir);
+    FILE *tfp = fopen(trunc_path, "wb");
+    if (tfp) {
+        /* Write full header + tdir, but truncate data short of last layer's SSM_A! */
+        size_t partial_len = (size_t)vec_b * 2u; /* Only 1 of 3 layers present */
+        bool ok = (fwrite(&hdr, 1u, sizeof(hdr), tfp) == sizeof(hdr)) &&
+                  (fwrite(tdir, 1u, sizeof(tdir), tfp) == sizeof(tdir)) &&
+                  (fwrite(ssm_a, 1u, (size_t)vec_b, tfp) == (size_t)vec_b) &&
+                  (fwrite(dt_b,  1u, (size_t)vec_b, tfp) == (size_t)vec_b);
+        (void)partial_len;
+        CHECK(ok && fclose(tfp) == 0, "A4: write truncated .q4rm");
+        q4_dasc_profile_t p_trunc;
+        CHECK(q4_dasc_profile_from_q4rm_file(trunc_path, &cfg, &p_trunc) != 0 && !p_trunc.valid,
+              "A4: [#327] truncated .q4rm SSM_A descriptor rejected fail-closed (never valid=true)");
+        unlink(trunc_path);
+    }
+
+    /* Truncated DT_BIAS byte_size (< vec_b) on valid SSM_A MUST also fail closed! */
+    char bad_dt_path[384];
+    snprintf(bad_dt_path, sizeof(bad_dt_path), "%s/bad_dt.q4rm", tmp_dir);
+    q4_tensor_desc_t tdir_baddt[6];
+    memcpy(tdir_baddt, tdir, sizeof(tdir));
+    tdir_baddt[1].byte_size = vec_b - 4u; /* Truncated Q4_TID_SSM_DT_BIAS descriptor */
+    FILE *dfp = fopen(bad_dt_path, "wb");
+    if (dfp) {
+        bool ok = (fwrite(&hdr, 1u, sizeof(hdr), dfp) == sizeof(hdr)) &&
+                  (fwrite(tdir_baddt, 1u, sizeof(tdir_baddt), dfp) == sizeof(tdir_baddt));
+        for (uint32_t k = 0u; k < gdn_layers; k++) {
+            uint32_t gi = gdn_layers - 1u - k;
+            ok = ok && (fwrite(ssm_a + gi * n_heads, 1u, (size_t)vec_b, dfp) == (size_t)vec_b);
+            ok = ok && (fwrite(dt_b  + gi * n_heads, 1u, (size_t)vec_b, dfp) == (size_t)vec_b);
+        }
+        CHECK(ok && fclose(dfp) == 0, "A4: write truncated-dt_bias .q4rm");
+        q4_dasc_profile_t p_baddt;
+        CHECK(q4_dasc_profile_from_q4rm_file(bad_dt_path, &cfg, &p_baddt) != 0 && !p_baddt.valid,
+              "A4: [#327] truncated .q4rm DT_BIAS descriptor rejected fail-closed");
+        unlink(bad_dt_path);
     }
 
     unlink(q4rm_path);
@@ -917,6 +978,18 @@ static void test_suite_b_dasc_ring_ram_cap_and_engine_bridge(void) {
 
     CHECK(q4_engine_forward(eng, prompt1, 12u, 0u, prompt1, 12u, false, false, NULL) == 0,
           "B3: live engine forward 12 tokens");
+    /* #327 Item #4 [P1]: mismatched n_tokens != kv_pos / seq_len MUST fail closed! */
+    CHECK(q4_gdn_ckpt_ring_capture_engine(ering, eng, prompt1, 8u, Q4_CKPT_KIND_TAIL_T4) != 0,
+          "B3: [#327] capture_engine rejects n_tokens(8) != kv_pos(12) fail-closed");
+    {
+        q4_prefix_state_t bad_seq;
+        CHECK(make_synthetic_prefix_state(&bad_seq, 12u, 2u, 4u, 8u, 777u) == 0, "B3: synth bad_seq");
+        uint8_t *orig_s = bad_seq.gdn_s_data;
+        CHECK(q4_gdn_ckpt_ring_save_move(ering, fp, 9ULL, prompt1, 8u, Q4_CKPT_KIND_TAIL_T4, false, &bad_seq) != 0 &&
+              bad_seq.gdn_s_data == orig_s,
+              "B3: [#327] save_move rejects io_state->seq_len(12) != n_tokens(8) with untouched caller state");
+        q4_prefix_state_free(&bad_seq);
+    }
     CHECK(q4_gdn_ckpt_ring_capture_engine(ering, eng, prompt1, 12u, Q4_CKPT_KIND_PRE_THINK) == 0,
           "B3: capture_engine saves live q4_engine_t state into ring");
 
