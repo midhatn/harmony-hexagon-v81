@@ -12,8 +12,8 @@
  *   2. Two-Level Global-Mantissa + Per-Block E8M0 dynamic activation scaling
  *      (q4_fitq2_quant_blk128_e8m0_i8_sum / q4_hvx_fitq2_quant_blk128_e8m0_i8_sum_v81)
  *      + runtime A/B flag q4_fitq2_set_e8m0_act_mode().
- *   3. q4_hvx_gelu_tanh_f32_v81 (3x stripped .sf=.qf32) vs double-precision ref.
- *   4. q4_hvx_sincos_f32_v81 (Estrin parallel tree) vs double-precision sin/cos.
+ *   3. q4_hvx_gelu_tanh_f32_v81 (baseline regression check) vs double-precision ref.
+ *   4. q4_hvx_sincos_f32_v81 (baseline regression check) vs double-precision sin/cos.
  *   5. Verified v79/v81 HVX ISA pack: q4_hvx_scale_f32_rsf_v81,
  *      q4_hvx_f16_to_s8_rnd_v81, q4_hvx_vilog2_f32_v81, q4_hvx_vilog2_f16_v81,
  *      q4_hvx_recip_pos_f16_v81, plus inline wrappers in dsp/hvx_math_v81.h.
@@ -436,7 +436,7 @@ static void test_e8m0_two_level(void) {
 
 #ifdef __hexagon__
 static void test_hvx_nonlinearities_and_isa(void) {
-    printf("[3] Testing q4_hvx_gelu_tanh_f32_v81 (3x stripped .sf=.qf32)...\n");
+    printf("[3] Testing q4_hvx_gelu_tanh_f32_v81 (baseline regression check)...\n");
     const uint32_t lens[4] = {32u, 64u, 96u, 2048u};
     for (int li = 0; li < 4; ++li) {
         const uint32_t n = lens[li];
@@ -463,7 +463,7 @@ static void test_hvx_nonlinearities_and_isa(void) {
         free(x); free(r);
     }
 
-    printf("[4] Testing q4_hvx_sincos_f32_v81 (Estrin parallel tree)...\n");
+    printf("[4] Testing q4_hvx_sincos_f32_v81 (baseline regression check)...\n");
     {
         const uint32_t n = 4096u;
         float *ang = (float *)alloc128(n * sizeof(float));
@@ -493,10 +493,10 @@ static void test_hvx_nonlinearities_and_isa(void) {
                 if (u > max_ulp_s) max_ulp_s = u;
             }
         }
-        printf("    sincos Estrin n=%u: max_abs=(cos %.3e, sin %.3e) max_ulp(|v|>1e-3)=(%ld, %ld)\n",
+        printf("    sincos baseline n=%u: max_abs=(cos %.3e, sin %.3e) max_ulp(|v|>1e-3)=(%ld, %ld)\n",
                (unsigned)n, max_c, max_s, (long)max_ulp_c, (long)max_ulp_s);
-        CHK(max_c < 2.5e-7f && max_s < 2.5e-7f, "sincos Estrin max_abs < 2.5e-7");
-        CHK(max_ulp_c <= 2 && max_ulp_s <= 2, "sincos Estrin max_ulp <= 2");
+        CHK(max_c < 2.5e-7f && max_s < 2.5e-7f, "sincos baseline max_abs < 2.5e-7");
+        CHK(max_ulp_c <= 2 && max_ulp_s <= 2, "sincos baseline max_ulp <= 2");
         free(ang); free(co); free(so);
     }
 
