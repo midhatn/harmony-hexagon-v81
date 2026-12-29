@@ -759,6 +759,155 @@ static void test_coupled_sim_and_fuzz(void) {
     CHECK(fuzz_clean, "3,000-iteration NaN/Inf/OOB/overflow fuzzing stays 100% finite and in-bounds");
 }
 
+/* =========================================================================
+ * Suite 9: R1 Audit Regression Tests (P1-1..P1-3 & P2 Edge Hardening)
+ * ========================================================================= */
+
+static void test_r1_audit_regressions(void) {
+    printf("[S9] R1 audit regressions (64b fd, full-queue matroid, ceil floors, float-cast, extreme sums)\n");
+
+    /* [P1-1] 64-bit forward distance must never truncate mod 2^32 to bypass horizon */
+    {
+        q4_edf_sched_cfg_t cfg;
+        q4_edf_sched_cfg_default(&cfg, 40u, 256u);
+        cfg.cutoff_horizon = 2u;
+        cfg.b_cur_init     = 2u;
+        q4_edf_prefetch_sched_t edf;
+        CHECK(q4_edf_sched_init(&edf, &cfg) == 0, "R1 P1-1: EDF init");
+        CHECK(q4_edf_sched_submit(&edf, 0ULL, 1u, 10u, 0.90f, 100u), "R1 P1-1: real d=1 #1 admitted");
+        CHECK(q4_edf_sched_submit(&edf, 0ULL, 1u, 11u, 0.85f, 100u), "R1 P1-1: real d=1 #2 admitted");
+        /* pass=107374182, layer=17 -> fd = 107374182*40 + 17 = 4,294,967,297 = 2^32 + 1 */
+        bool bogus = q4_edf_sched_submit(&edf, 107374182ULL, 17u, 99u, 0.99f, 100u);
+        CHECK(!bogus && edf.count == 2u, "R1 P1-1: fd=2^32+1 rejected without evicting real d=1 tasks");
+    }
+
+    /* [P1-2] Full-queue (count==64) losing d=1 submit must NOT evict valid d=8 item */
+    {
+        q4_edf_sched_cfg_t cfg;
+        q4_edf_sched_cfg_default(&cfg, 40u, 256u);
+        cfg.cutoff_horizon = 8u;
+        cfg.b_cur_init     = 4u;
+        cfg.b_avg_init     = 10.0f; /* C(1)=4, C(8)=64 */
+        q4_edf_prefetch_sched_t edf;
+        CHECK(q4_edf_sched_init(&edf, &cfg) == 0, "R1 P1-2: EDF init");
+        for (uint16_t i = 0u; i < 4u; i++) {
+            (void)q4_edf_sched_submit(&edf, 0ULL, 1u, i, 0.96f + 0.01f * (float)i, 100u);
+        }
+        for (uint16_t i = 0u; i < 60u; i++) {
+            (void)q4_edf_sched_submit(&edf, 0ULL, 8u, (uint16_t)(10u + i),
+                                      0.10f + 0.001f * (float)i, 100u);
+        }
+        CHECK(edf.count == Q4_MDP_EDF_MAX_QUEUE, "R1 P1-2: queue filled cleanly to 64");
+        bool kept = q4_edf_sched_submit(&edf, 0ULL, 1u, 200u, 0.50f, 100u);
+        CHECK(!kept && edf.count == Q4_MDP_EDF_MAX_QUEUE,
+              "R1 P1-2: losing d=1 task rejected while preserving all 64 optimal matroid items");
+    }
+
+    /* [P1-3a] global_min_slots & outlier_min_slots use ceil division (never violated) */
+    {
+        q4_dp_knapsack_ws_t ws;
+        float freq[4u * 24u];
+        float curves[4u * 25u];
+        for (uint32_t l = 0u; l < 4u; l++) {
+            for (uint32_t e = 0u; e < 24u; e++) {
+                freq[l * 24u + e] = (l == 0u) ? 10.0f : 1.0f;
+            }
+            for (uint32_t k = 0u; k <= 24u; k++) {
+                curves[l * 25u + k] = 1.0f - (float)k / 24.0f;
+            }
+        }
+        q4_dp_knapsack_cfg_t cfg;
+        q4_dp_knapsack_cfg_default(&cfg, 4u, 24u, 40u);
+        cfg.quant_step         = 4u;
+        cfg.global_min_slots   = 6u;
+        cfg.outlier_layer_mask = (1ULL << 3u);
+        cfg.outlier_min_slots  = 10u;
+
+        q4_dp_knapsack_result_t res1, res2;
+        int rc1 = q4_dp_knapsack_solve(&ws, &cfg, freq, NULL, &res1);
+        int rc2 = q4_dp_knapsack_solve_from_curves(&ws, &cfg, curves, NULL, &res2);
+        CHECK(rc1 == 0 && res1.floors[0] >= 6u && res1.floors[1] >= 6u &&
+              res1.floors[2] >= 6u && res1.floors[3] >= 10u && res1.total_assigned == 40u,
+              "R1 P1-3a: solve() honors ceil global_min_slots=6 and outlier_min_slots=10");
+        CHECK(rc2 == 0 && res2.floors[0] >= 6u && res2.floors[1] >= 6u &&
+              res2.floors[2] >= 6u && res2.floors[3] >= 10u && res2.total_assigned == 40u,
+              "R1 P1-3a: solve_from_curves() honors ceil global_min_slots=6 and outlier_min_slots=10");
+    }
+
+    /* [P1-3b] Extreme UINT32_MAX inputs stay 100% free of float-cast-overflow UB */
+    {
+        q4_edf_sched_cfg_t ecfg;
+        q4_edf_sched_cfg_default(&ecfg, 40u, 256u);
+        q4_edf_prefetch_sched_t edf;
+        (void)q4_edf_sched_init(&edf, &ecfg);
+        uint32_t cap_max = q4_edf_capacity_for_dist(&edf, UINT32_MAX);
+        CHECK(cap_max == Q4_MDP_EDF_MAX_QUEUE,
+              "R1 P1-3b: q4_edf_capacity_for_dist(UINT32_MAX) saturates cleanly to 64 (0 UB)");
+
+        q4_ssam_nll_cfg_t scfg;
+        q4_ssam_nll_cfg_default(&scfg);
+        q4_ssam_nll_ctrl_t ssam;
+        (void)q4_ssam_nll_init(&ssam, &scfg);
+        q4_ssam_nll_plan_t pl;
+        q4_ssam_nll_plan(&ssam, UINT32_MAX, 16u, 16u, false, 0.0f, &pl);
+        CHECK(pl.bypass_neural_draft && pl.copy_width == 16u,
+              "R1 P1-3b: q4_ssam_nll_plan(UINT32_MAX) saturates cleanly to 16 (0 UB)");
+    }
+
+    /* [P2-1] Shrinking cutoff_horizon purges queued out-of-horizon tasks immediately */
+    {
+        q4_edf_sched_cfg_t ecfg;
+        q4_edf_sched_cfg_default(&ecfg, 40u, 256u);
+        ecfg.cutoff_horizon = 3u;
+        q4_edf_prefetch_sched_t edf;
+        (void)q4_edf_sched_init(&edf, &ecfg);
+        CHECK(q4_edf_sched_submit(&edf, 0ULL, 1u, 1u, 0.80f, 100u), "R1 P2-1: submit d=1");
+        CHECK(q4_edf_sched_submit(&edf, 0ULL, 3u, 2u, 0.90f, 100u), "R1 P2-1: submit d=3");
+        q4_edf_sched_set_horizon(&edf, 1u);
+        q4_edf_prefetch_task_t t;
+        CHECK(edf.count == 1u && q4_edf_sched_pop(&edf, false, 0u, &t) && t.target_layer == 1u &&
+              !q4_edf_sched_pop(&edf, false, 0u, &t),
+              "R1 P2-1: shrinking horizon 3->1 purges queued layer=3 task");
+    }
+
+    /* [P2-2] Extreme 1e38f row sums stay finite in double (no +INF remainder skip) */
+    {
+        q4_dp_knapsack_ws_t ws;
+        float freq[2u * 8u];
+        for (uint32_t i = 0u; i < 16u; i++) freq[i] = 1.0e38f;
+        q4_dp_knapsack_cfg_t cfg;
+        q4_dp_knapsack_cfg_default(&cfg, 2u, 8u, 15u);
+        cfg.quant_step         = 4u;
+        cfg.outlier_layer_mask = 0ULL;
+        q4_dp_knapsack_result_t res;
+        int rc = q4_dp_knapsack_solve(&ws, &cfg, freq, NULL, &res);
+        CHECK(rc == 0 && res.total_assigned == 15u && fabsf(res.expected_miss_cost - 0.125f) < 1e-4f,
+              "R1 P2-2: 8x1e38f frequency rows avoid FP32 sum overflow and assign 15/15 (miss=0.125)");
+    }
+
+    /* [P2-3] GoodPred min_samples=0 clamp & Coact num_experts>256 defensive clamp */
+    {
+        q4_goodpred_cfg_t gcfg;
+        q4_goodpred_cfg_default(&gcfg);
+        gcfg.min_samples = 0u;
+        q4_goodpred_ctrl_t gp;
+        CHECK(q4_goodpred_init(&gp, &gcfg) == 0 && gp.cfg.min_samples == 1u,
+              "R1 P2-3: GoodPred clamps min_samples=0 -> 1");
+        q4_goodpred_decision_t dec;
+        q4_goodpred_step(&gp, &dec);
+        CHECK(dec.prefetch_enabled && gp.stat_pauses == 0ULL,
+              "R1 P2-3: GoodPred does not pause at 0 observations");
+
+        q4_coact_layer_t cl;
+        q4_coact_layer_init(&cl, 16u);
+        cl.num_experts = 9999u; /* Malformed caller overwrite */
+        uint16_t eids[2] = { 1u, 2u };
+        q4_coact_layer_observe_topk(&cl, eids, 2u, 1.0f, 0.9f);
+        CHECK(cl.freq[1] > 0.0f && cl.freq[2] > 0.0f,
+              "R1 P2-3: Coact defensively clamps malformed num_experts > 256 without OOB");
+    }
+}
+
 int main(void) {
     printf("=== test_v421_moe_dp_sched (PR-M2 Clean-Room MoE Scheduling & sSAM Suite) ===\n");
     test_footprint_and_invalid_args();
@@ -769,6 +918,7 @@ int main(void) {
     test_sglang_coact_cluster_seeder();
     test_ssam_bounded_nll_and_qsa_pin();
     test_coupled_sim_and_fuzz();
+    test_r1_audit_regressions();
 
     printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

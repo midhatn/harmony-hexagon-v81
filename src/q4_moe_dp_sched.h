@@ -75,7 +75,7 @@ typedef struct q4_dp_knapsack_ws {
     float   dp_cur[Q4_MDP_DP_MAX_UNITS + 1u];
     float   cost_tbl[Q4_MDP_MAX_LAYERS][Q4_MDP_DP_MAX_LAYER_UNITS + 1u];
     float   sorted_tmp[Q4_MDP_MAX_EXPERTS];
-    float   layer_total[Q4_MDP_MAX_LAYERS];
+    double  layer_total[Q4_MDP_MAX_LAYERS];
     uint8_t choice[Q4_MDP_MAX_LAYERS][Q4_MDP_DP_MAX_UNITS + 1u];
 } q4_dp_knapsack_ws_t;
 
@@ -185,7 +185,7 @@ typedef struct q4_edf_prefetch_sched {
     float                  b_avg;
     uint64_t               next_seq;
     uint32_t               count;
-    q4_edf_prefetch_task_t items[Q4_MDP_EDF_MAX_QUEUE];
+    q4_edf_prefetch_task_t items[Q4_MDP_EDF_MAX_QUEUE + 1u]; /* +1 staging slot for exact matroid */
     q4_edf_sched_stats_t   stats;
 } q4_edf_prefetch_sched_t;
 
