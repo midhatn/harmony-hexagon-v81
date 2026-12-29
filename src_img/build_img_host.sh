@@ -52,7 +52,8 @@ COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/in
 ANDROID_API="${ANDROID_API:-31}"
 # Base ARMv8.0-A (zero SIGILL on base ARMv8.0 CPUs; arm64_img_neon.S uses standard ARMv8.0 NEON)
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
-ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+# Default cortex-x4 (Clang 21 -mtune=oryon-1 leaks sdot/ldadd/ldapr into armv8-a C TUs).
+ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
 Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)

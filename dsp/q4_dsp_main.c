@@ -4191,7 +4191,7 @@ static void q4_dispatch_cmd(q4_dsp_session_t *s, q4_ipc_ring_t *ring,
                 q4_idle_watch_nudge_locked(s);
             }
             (void)q4_dcvs_set_power_mode(&s->dcvs, cmd->power_mode, now_us);
-            if (cmd->power_mode == Q4_POWER_MODE_TURBO) {
+            if (q4_dcvs_mode_is_active_profile(cmd->power_mode)) {
                 q4_idle_watch_nudge_locked(s);
             }
             q4_session_sync_dcvs_mirrors_locked(s);
@@ -5159,7 +5159,7 @@ int q4_dsp_run_ring_loop(
          * stay open during power collapse and next command wakes CDSP via fresh FastRPC! */
         if (atomic_load_explicit(&s->dcvs_sleeping, memory_order_acquire) != 0u) break;
         if (cmd_local.opcode == Q4_OP_SET_POWER_MODE &&
-            cmd_local.power_mode != Q4_POWER_MODE_TURBO) break;
+            !q4_dcvs_mode_is_active_profile(cmd_local.power_mode)) break;
     }
 
     if (hvx_locked) (void)qurt_hvx_unlock();

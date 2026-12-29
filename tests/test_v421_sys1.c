@@ -67,6 +67,7 @@ typedef struct mock_dcvs_ctx {
     uint32_t hmx_pwr_on_calls;
     uint32_t hmx_pwr_off_calls;
     uint32_t hmx_clk_calls;
+    int      last_hmx_clk_turbo;
     uint32_t hmx_corner_calls;
     q4_dcvs_profile_t last_dcvs_prof;
     q4_dcvs_profile_t last_hmx_prof;
@@ -98,7 +99,10 @@ static int32_t mk_hmx_power(void *ctx, int up) {
     return 0;
 }
 static int32_t mk_hmx_clock(void *ctx, int turbo) {
-    (void)turbo; ((mock_dcvs_ctx_t *)ctx)->hmx_clk_calls++; return 0;
+    mock_dcvs_ctx_t *m = (mock_dcvs_ctx_t *)ctx;
+    m->hmx_clk_calls++;
+    m->last_hmx_clk_turbo = turbo;
+    return 0;
 }
 static int32_t mk_hmx_corner(void *ctx, const q4_dcvs_profile_t *p) {
     mock_dcvs_ctx_t *m = (mock_dcvs_ctx_t *)ctx;
@@ -467,8 +471,75 @@ static void test_smmu_2m_alignment_and_gdn_stride(void) {
           "GDN S +2 HVX-vector stagger breaks 2^16 aliasing while keeping 128B HVX alignment");
 }
 
+static void test_dcvs_fallback_hmx_clock_restore_and_active_modes(void) {
+    /* Active-profile classifier for DSP idle-watch nudge & FastRPC ring stay */
+    CHECK(q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_TURBO) == 1 &&
+          q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_DECODE_BW_OPT) == 1 &&
+          q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_THERMAL_T1) == 1 &&
+          q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_THERMAL_T2) == 1 &&
+          q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_THERMAL_T3) == 1,
+          "active power modes (TURBO, DECODE_BW_OPT, THERMAL_T1..T3) classify as active");
+    CHECK(q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_DEEP_SLEEP) == 0 &&
+          q4_dcvs_mode_is_active_profile(Q4_POWER_MODE_RELEASE_IDLE) == 0 &&
+          q4_dcvs_mode_is_active_profile(7u) == 0,
+          "sleep/release/invalid power modes classify as non-active");
+
+    /* Fallback HAP ops path: set_dcvs_profile == NULL and set_hmx_corner == NULL */
+    mock_dcvs_ctx_t mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.last_hmx_clk_turbo = -1;
+    q4_dcvs_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.quiesce_workers  = mk_quiesce;
+    ops.resume_workers   = mk_resume;
+    ops.set_dcvs_active  = mk_dcvs_active;
+    ops.set_dcvs_release = mk_dcvs_release;
+    ops.set_ceng_active  = mk_ceng_active;
+    ops.set_ceng_release = mk_ceng_release;
+    ops.set_hvx_power    = mk_hvx_power;
+    ops.set_hmx_power    = mk_hmx_power;
+    ops.set_hmx_clock    = mk_hmx_clock;
+
+    q4_dcvs_mgr_t mgr;
+    CHECK(q4_dcvs_init(&mgr, &ops, &mk, 0u, Q4_DCVS_DEFAULT_IDLE_TIMEOUT_MS, 1000ULL) == 0,
+          "fallback ops dcvs_init succeeds");
+    CHECK(mk.hmx_clk_calls == 0u && mgr.hmx_clock_voted == 1u,
+          "init attaches HMX power+clock once without redundant set_hmx_clock");
+
+    /* Transition TURBO -> THERMAL_T3 lowers HMX clock via pick_default (turbo=0) */
+    CHECK(q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_THERMAL_T3, 2000ULL) == 0 &&
+          mk.hmx_clk_calls == 1u &&
+          mk.last_hmx_clk_turbo == 0 &&
+          mgr.hmx_clock_voted == 1u,
+          "fallback TURBO -> THERMAL_T3 calls set_hmx_clock(0)");
+
+    /* Regression: transition THERMAL_T3 -> TURBO MUST restore set_hmx_clock(1) */
+    CHECK(q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_TURBO, 3000ULL) == 0 &&
+          mk.hmx_clk_calls == 2u &&
+          mk.last_hmx_clk_turbo == 1 &&
+          mk.hmx_pwr_on_calls == 1u && mk.hmx_pwr_off_calls == 0u &&
+          mk.quiesce_calls == 0u,
+          "fallback THERMAL_T3 -> TURBO restores set_hmx_clock(1) with 0 power toggle");
+
+    /* Idempotent TURBO -> TURBO still short-circuits with 0 extra clock calls */
+    CHECK(q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_TURBO, 3500ULL) == 0 &&
+          mk.hmx_clk_calls == 2u,
+          "idempotent fallback TURBO emits 0 redundant set_hmx_clock calls");
+
+    /* Transition TURBO -> THERMAL_T3 -> DECODE_BW_OPT also restores set_hmx_clock(1) */
+    CHECK(q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_THERMAL_T3, 4000ULL) == 0 &&
+          mk.hmx_clk_calls == 3u && mk.last_hmx_clk_turbo == 0,
+          "fallback TURBO -> THERMAL_T3 again lowers HMX clock");
+    CHECK(q4_dcvs_set_power_mode(&mgr, Q4_POWER_MODE_DECODE_BW_OPT, 5000ULL) == 0 &&
+          mk.hmx_clk_calls == 4u && mk.last_hmx_clk_turbo == 1 &&
+          q4_dcvs_vote_balance(&mgr) == 5u &&
+          q4_dcvs_session_power_balance(&mgr) == 2u,
+          "fallback THERMAL_T3 -> DECODE_BW_OPT restores set_hmx_clock(1) cleanly");
+}
+
 int main(void) {
     test_dcvs_decoupled_ladder();
+    test_dcvs_fallback_hmx_clock_restore_and_active_modes();
     test_thermal_4tier_ladder();
     test_mem_advise_and_hotpin_lifecycle();
     test_smmu_2m_alignment_and_gdn_stride();

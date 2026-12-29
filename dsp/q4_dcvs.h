@@ -293,13 +293,17 @@ static inline int32_t q4_dcvs_apply_active_profile(q4_dcvs_mgr_t *m, uint32_t ta
         }
         m->hmx_power_on    = 1u;
         m->hmx_clock_voted = 1u;
-        if (prof.power_mode != Q4_POWER_MODE_TURBO && m->ops.set_hmx_corner) {
-            (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
+        if (prof.power_mode != Q4_POWER_MODE_TURBO) {
+            if (m->ops.set_hmx_corner) {
+                (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
+            } else if (prof.hmx_pick_default && m->ops.set_hmx_clock) {
+                (void)m->ops.set_hmx_clock(m->ops_ctx, 0);
+            }
         }
     } else if (m->ops.set_hmx_corner) {
         (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
         m->hmx_clock_voted = 1u;
-    } else if (!m->hmx_clock_voted || prof.hmx_pick_default) {
+    } else {
         if (m->ops.set_hmx_clock) {
             (void)m->ops.set_hmx_clock(m->ops_ctx, prof.hmx_pick_default ? 0 : 1);
         }

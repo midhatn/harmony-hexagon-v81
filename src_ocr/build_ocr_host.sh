@@ -48,7 +48,8 @@ ANDROID_API="${ANDROID_API:-31}"
 # -march=armv8-a; -mtune=cortex-x4 provides wide-issue OoO scheduling with
 # verified 0 non-ARMv8.0 ISA leaks (override via ANDROID_MTUNE if needed).
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
-ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+# Default cortex-x4 (Clang 21 -mtune=oryon-1 leaks sdot/ldadd/ldapr into armv8-a C TUs).
+ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
 Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)

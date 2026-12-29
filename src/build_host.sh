@@ -228,7 +228,9 @@ if [[ -d "${ROOT_DIR}/include" ]]; then
 fi
 ANDROID_API="${ANDROID_API:-31}"
 ANDROID_MARCH="${ANDROID_MARCH:-armv8.2-a+fp16+dotprod}"
-ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+# Note: NDK r29 (Clang 21) -mtune=oryon-1 leaks ARMv8.3+ (ldapr) / dotprod / LSE
+# instructions into base -march C TUs; default to cortex-x4 (Play-safe, 0 ISA leaks).
+ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
 Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)
@@ -458,8 +460,8 @@ case "${MODE}" in
             echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback (-DQ4_CPU_REF)"
             FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
-        # Play-Store 2026 compliant build (#456 + v4.2.1 NDK r29 ThinLTO/oryon-1/RELR):
-        # - Base ARMv8.2+fp16+dotprod + -mtune=oryon-1 (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
+        # Play-Store 2026 compliant build (#456 + v4.2.1 NDK r29 ThinLTO/cortex-x4/RELR):
+        # - Base ARMv8.2+fp16+dotprod + -mtune=cortex-x4 (0 ISA leaks; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
         # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
         # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + -fvisibility=hidden + -Wl,-Bsymbolic-functions + android+relr
         # - Version script exporting ONLY Java_* / JNI_OnLoad / JNI_OnUnload symbols
