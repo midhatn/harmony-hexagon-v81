@@ -12109,11 +12109,11 @@ u37_cleanup:
  *        paired w/ reuse_act & y_stride=4160, plus ssm_out [2048,4096]) at
  *        K={1,4,12,32,64} + WS slab s_tok=160 (<1e-3 rel L2 vs K=1 & FP64 ref!).
  * ============================================================================ */
-static int u38_check_layout_ranges(const q4_fitq_hmx_vtcm_layout_t *L,
-                                   uintptr_t base_va, size_t budget,
-                                   uint32_t n_act, uint32_t act_b,
-                                   uint32_t wgt_b, uint32_t out_b,
-                                   uint32_t raw_b) {
+static int u38_check_layout_ranges_ex(const q4_fitq_hmx_vtcm_layout_t *L,
+                                      uintptr_t base_va, size_t budget,
+                                      uint32_t n_act, uint32_t act_b,
+                                      uint32_t wgt_b, uint32_t out_b,
+                                      uint32_t bias_b, uint32_t raw_b) {
     if (!L->valid || L->total_bytes > budget || L->hmx_end > budget) return 0;
     const uintptr_t pg_shift = 22u; /* 4 MiB = 1 << 22 */
     struct { size_t off; size_t len; size_t guard; int is_hmx; } segs[12];
@@ -12125,7 +12125,7 @@ static int u38_check_layout_ranges(const q4_fitq_hmx_vtcm_layout_t *L,
         segs[ns].off = L->off_out[i]; segs[ns].len = out_b; segs[ns].guard = 0x7Cu; segs[ns].is_hmx = 1; ns++;
     }
     for (uint32_t i = 0u; i < 2u; ++i) {
-        segs[ns].off = L->off_bias[i]; segs[ns].len = 4096u; segs[ns].guard = 0x7Cu; segs[ns].is_hmx = 1; ns++;
+        segs[ns].off = L->off_bias[i]; segs[ns].len = bias_b; segs[ns].guard = 0x7Cu; segs[ns].is_hmx = 1; ns++;
     }
     for (uint32_t i = 0u; i < 2u; ++i) {
         segs[ns].off = L->off_wgt[i]; segs[ns].len = wgt_b; segs[ns].guard = 0u; segs[ns].is_hmx = 1; ns++;
@@ -12153,6 +12153,14 @@ static int u38_check_layout_ranges(const q4_fitq_hmx_vtcm_layout_t *L,
         }
     }
     return 1;
+}
+
+static int u38_check_layout_ranges(const q4_fitq_hmx_vtcm_layout_t *L,
+                                   uintptr_t base_va, size_t budget,
+                                   uint32_t n_act, uint32_t act_b,
+                                   uint32_t wgt_b, uint32_t out_b,
+                                   uint32_t raw_b) {
+    return u38_check_layout_ranges_ex(L, base_va, budget, n_act, act_b, wgt_b, out_b, 4096u, raw_b);
 }
 
 static int run_v130_fitq_hmx_v5a_reg_unit(void) {
@@ -23851,8 +23859,8 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 const int r0 = q4_fitq_hmx_plan_vtcm_ex(&L0, bva, ov_budget, 4096u, 1u,
                                                         256u * 1024u, 32u * 1024u, 4096u, 0u, 0);
                 if (r1 && r0 &&
-                    u38_check_layout_ranges(&L1, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, raw_b[ci]) &&
-                    u38_check_layout_ranges(&L0, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, 0u)) {
+                    u38_check_layout_ranges_ex(&L1, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, 4096u, raw_b[ci]) &&
+                    u38_check_layout_ranges_ex(&L0, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, 4096u, 0u)) {
                     ok_b8++;
                     if (L1.use_udma) u_b8++;
                     if (L1.off_act[0] == L0.off_act[0]) inv_b8++;
@@ -23860,7 +23868,7 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 const int rw = q4_fitq_hmx_plan_vtcm_ex(&Lw, bva, ov_budget, 4096u, 2u,
                                                         256u * 1024u, 64u * 1024u, 8192u, raw_b[ci], 2);
                 if (rw &&
-                    u38_check_layout_ranges(&Lw, bva, ov_budget, 2u, 256u * 1024u, 2048u * 1024u, 64u * 1024u, raw_b[ci])) {
+                    u38_check_layout_ranges_ex(&Lw, bva, ov_budget, 2u, 256u * 1024u, 2048u * 1024u, 64u * 1024u, 8192u, raw_b[ci])) {
                     ok_ws++;
                     if (Lw.use_udma) u_ws++;
                 }
@@ -23951,6 +23959,15 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 int rc_df = q4_engine_lm_head_ex2(&ctx, x8, 2u, Q4_STEP_FLAG_LM_HEAD_SHORTLIST,
                                                   NULL, am_df, NULL, t16i, t16v, NULL, 1);
 
+                /* Dimension mismatch must fail closed with Q4_ERR_INVALID_ARG. */
+                uint32_t am_bad = 0u;
+                float    av_bad = 0.0f;
+                q4_tensor_view_t tv_bad = tv_lm;
+                tv_bad.k_cols = K / 2u;
+                int rc_bad = q4_lm_head_shortlist_w2_adaptive_greedy_f32(&ctx, &tv_bad, &tv_w2, x8, 1u, 0u,
+                                                                         256u, 1024u, &am_bad, &av_bad, 0u, 0u, NULL, 0u);
+                int bad_ok = (rc_bad == Q4_ERR_INVALID_ARG);
+
                 int eq8 = (rc_f == Q4_OK && rc_a == Q4_OK);
                 for (uint32_t r = 0u; r < 8u && eq8; ++r) {
                     if (am_adp[r] != am_full[r] || fabsf(av_adp[r] - av_full[r]) > 1e-6f) eq8 = 0;
@@ -23958,10 +23975,10 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 int eq1 = (rc_b1 == Q4_OK && am_b1 == am_full[0] && fabsf(av_b1 - av_full[0]) <= 1e-6f);
                 int df_ok = (rc_df == Q4_OK && am_df[0] == am_full[0] && am_df[1] == am_full[1] &&
                              t16i[0] == am_full[0] && t16i[16] == am_full[1] && t16v[0] >= t16v[15]);
-                printf("  [%s] B1-2 #3/#8a Single-Scan W2 Adaptive (B8 exact=%d, B1-no-VERIFY_NOMUT=%d, draft-top32=%d rc=%d am=%u/%u exp=%u/%u t16=%u/%u v0=%.3f v15=%.3f)\n",
-                       (eq8 && eq1 && df_ok) ? "PASS" : "FAIL", eq8, eq1, df_ok,
+                printf("  [%s] B1-2 #3/#8a Single-Scan W2 Adaptive (B8 exact=%d, B1-no-VERIFY_NOMUT=%d, draft-top32=%d, dim-guard=%d rc=%d am=%u/%u exp=%u/%u t16=%u/%u v0=%.3f v15=%.3f)\n",
+                       (eq8 && eq1 && df_ok && bad_ok) ? "PASS" : "FAIL", eq8, eq1, df_ok, bad_ok,
                        rc_df, am_df[0], am_df[1], am_full[0], am_full[1], t16i[0], t16i[16], t16v[0], t16v[15]);
-                if (!eq8 || !eq1 || !df_ok) f_lm++;
+                if (!eq8 || !eq1 || !df_ok || !bad_ok) f_lm++;
                 q4_engine_destroy(&ctx);
             }
         }
@@ -23970,7 +23987,7 @@ static int run_v421_dsp_wave_b1_unit(void) {
     }
 
     /* B1-3 (#1a): FITQ2 FQ4 blk128 B=8 wide-worker_dq path (splits>1 & splits==1) +
-     * paired FQ4+FQ4 B=8 + B=17 W8A8 cutoff parity vs REF_C! */
+     * paired FQ4+FQ4 B=8 (< Q4_FITQ2_HMX_W8A16_MIN_BK=12u) + B=17 W8A16 parity vs REF_C! */
     {
         uint32_t rng = 0x421B1003u;
         q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
@@ -24015,7 +24032,7 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 cmp_stat_t c0 = cmp_f32(y0_g, y0_r, 8u * N0);
                 cmp_stat_t c1 = cmp_f32(y1_g, y1_r, 8u * N1);
 
-                /* B=17 (hits Q4_FITQ_HMX_W8A8_MIN_BK == 17u!) */
+                /* B=17 (W8A16 path: 12 <= B < Q4_FITQ_HMX_W8A8_MIN_BK=33u) */
                 q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_REF_C_KERNELS, y0_r, N0);
                 q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_USE_HMX, y0_g, N0);
                 cmp_stat_t c17 = cmp_f32(y0_g, y0_r, 17u * N0);
@@ -24023,7 +24040,7 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 const int ok_fq = (c0.cos_sim > 0.999999 && c0.max_abs < 1e-4f &&
                                    c1.cos_sim > 0.999999 && c1.max_abs < 1e-4f &&
                                    c17.cos_sim > 0.999);
-                printf("  [%s] B1-3 #1a FQ4 blk128 B=8 pair (cos=%.7f/%.7f, max=%.2e) + B=17 W8A8 (cos=%.6f)\n",
+                printf("  [%s] B1-3 #1a FQ4 blk128 B=8 pair (cos=%.7f/%.7f, max=%.2e) + B=17 W8A16 (cos=%.6f)\n",
                        ok_fq ? "PASS" : "FAIL", c0.cos_sim, c1.cos_sim,
                        (c0.max_abs > c1.max_abs) ? c0.max_abs : c1.max_abs, c17.cos_sim);
                 if (!ok_fq) f_fq++;

@@ -1416,11 +1416,12 @@ static __attribute__((noinline)) int df_gu64_swiglu_q8_run(q4_engine_ctx_t *ctx,
                 job.chunk_blks = chunk_blks;
                 job.n_chunks   = (n_blk64 + chunk_blks - 1u) / chunk_blks;
                 job.use_udma   = 1u;
-                if (w_dn->data && ((uintptr_t)w_dn->data & 127u) == 0u &&
-                    df_ptr_is_ddr(vtcm, w_dn->data)) {
-                    const uint32_t cb = q4_udma_first_chunk_bytes(ctx, w_dn, Q4_HIDDEN_SIZE, B, step_flags);
-                    if (cb > 0u && cb <= slot_cap) {
-                        job.chain_src   = w_dn->data;
+                if (w_dn->data) {
+                    const uint8_t *chain_src = NULL;
+                    const uint32_t cb = q4_udma_first_chunk_ex(ctx, w_dn, Q4_HIDDEN_SIZE, B, step_flags, &chain_src);
+                    if (cb > 0u && cb <= slot_cap && chain_src &&
+                        ((uintptr_t)chain_src & 127u) == 0u && df_ptr_is_ddr(vtcm, chain_src)) {
+                        job.chain_src   = chain_src;
                         job.chain_bytes = cb;
                     }
                 }
