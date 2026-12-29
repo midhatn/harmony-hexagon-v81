@@ -1172,16 +1172,23 @@ static void test_326_1_live_wired_aead_all_artifacts_and_shred(void) {
         for (uint32_t t = 0u; t < 24u; ++t) {
             CHECK(q4_fa_ingest_token(fa, 0u, t, k_in, v_in, k_ix) == Q4_FA_OK, "#326-1 FA ingest token");
         }
-        /* Inspect raw 4 KiB page 0 on disk: MUST have Q4_FA_PAGE_FLAG_AEAD_GCM & non-zero tag! */
+        /* Inspect raw 4 KiB page 0 on disk: MUST have Q4_FA_PAGE_FLAG_AEAD_GCM & non-zero tag!
+         * Allocate 4 KiB-aligned because q4_fa_config_default() enables O_DIRECT (stack buffers
+         * fail pread() with EINVAL on ext4/O_DIRECT-capable filesystems). */
         uint64_t disk_off = 0ULL;
         int sfd = q4_fa_get_spill_fd(fa);
-        q4_fa_ufs_page_t raw_pg;
-        memset(&raw_pg, 0, sizeof(raw_pg));
-        CHECK(sfd >= 0 && q4_fa_get_page_disk_offset(fa, 0u, 0u, &disk_off) == Q4_FA_OK &&
-              pread(sfd, &raw_pg, sizeof(raw_pg), (off_t)disk_off) == (ssize_t)sizeof(raw_pg) &&
-              (raw_pg.hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) != 0u &&
-              raw_pg.hdr.reserved[7] != 0u,
+        q4_fa_ufs_page_t *raw_pg = NULL;
+        int raw_alloc_rc = posix_memalign((void **)&raw_pg, Q4_FA_PAGE_BYTES, sizeof(*raw_pg));
+        if (raw_alloc_rc == 0 && raw_pg != NULL) {
+            memset(raw_pg, 0, sizeof(*raw_pg));
+        }
+        CHECK(raw_alloc_rc == 0 && raw_pg != NULL &&
+              sfd >= 0 && q4_fa_get_page_disk_offset(fa, 0u, 0u, &disk_off) == Q4_FA_OK &&
+              pread(sfd, raw_pg, sizeof(*raw_pg), (off_t)disk_off) == (ssize_t)sizeof(*raw_pg) &&
+              (raw_pg->hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) != 0u &&
+              raw_pg->hdr.reserved[7] != 0u,
               "#326-1 4 KiB UFS spill page carries Q4_FA_PAGE_FLAG_AEAD_GCM + epoch on disk");
+        free(raw_pg);
         /* Pre-shred authenticated read succeeds */
         q4_fa_ufs_page_t dec_pg;
         CHECK(q4_fa_read_page4k_cached(fa, 0u, 0u, &dec_pg) == Q4_FA_OK &&
