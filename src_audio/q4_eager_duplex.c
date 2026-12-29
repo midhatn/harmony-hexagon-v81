@@ -38,6 +38,18 @@
 #include <arm_neon.h>
 #endif
 
+/* Weak hooks into q4_audio_loader.c bare-metal pre-packed SVE-I8MM / NEON-SMMLA /
+ * SDOT 8x8 tiled GEMM, NEON/6T LayerNorm, and spin-wait parallel_for thread pool.
+ * Bind automatically in libharmony_audio_engine.so / q4-audio / test_audio_unit
+ * while preserving zero-dependency standalone builds of test_eager_duplex.c. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+extern __typeof__(q4_aud_packed_w_create_i8_per_row) q4_aud_packed_w_create_i8_per_row __attribute__((weak));
+extern __typeof__(q4_aud_packed_w_destroy)           q4_aud_packed_w_destroy           __attribute__((weak));
+extern __typeof__(q4_aud_gemm_packed_multi)          q4_aud_gemm_packed_multi          __attribute__((weak));
+extern __typeof__(q4_aud_parallel_for)               q4_aud_parallel_for               __attribute__((weak));
+extern __typeof__(q4_aud_layernorm)                  q4_aud_layernorm                  __attribute__((weak));
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -1022,13 +1034,26 @@ static void st_fft_real_power(st_fft_plan_t *pl, const float *restrict x_win, fl
     }
 }
 
-/* Tensor handle pointing into mmap/buffer */
+/* Tensor handle pointing into mmap/buffer (with optional pre-packed B-tile cache) */
 typedef struct st_tref_s {
-    const uint8_t *data;
-    uint32_t       qtype;
-    uint32_t       rows;
-    uint32_t       k;
+    const uint8_t     *data;
+    uint32_t           qtype;
+    uint32_t           rows;
+    uint32_t           k;
+    q4_aud_packed_w_t *packed;
 } st_tref_t;
+
+static void st_free_tref(st_tref_t *ref) {
+    if (!ref || !ref->packed) return;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (q4_aud_packed_w_destroy) {
+        q4_aud_packed_w_destroy(ref->packed);
+    }
+#else
+    q4_aud_packed_w_destroy(ref->packed);
+#endif
+    ref->packed = NULL;
+}
 
 typedef struct st_layer_refs_s {
     const float *sa_ln_w;
@@ -1406,6 +1431,14 @@ static void st_gemm_exec_slice(const st_gemm_task_t *t) {
 
 static void st_pool_run_gemm(q4_smart_turn_ctx_t *ctx, const st_gemm_task_t *tasks, int n_tasks);
 
+static inline bool st_have_packed_gemm(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    return (q4_aud_gemm_packed_multi != NULL);
+#else
+    return true;
+#endif
+}
+
 static void st_linear(q4_smart_turn_ctx_t *ctx,
                       const st_tref_t *w,
                       const float *bias_opt,
@@ -1423,6 +1456,14 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
                                      M, N, K, bias_opt, X, Y, NULL) == Q4_AUD_NPU_OK) {
             return;
         }
+    }
+    /* Fast path: pre-packed SMMLA / SVE-I8MM / SDOT 8x8 tiled GEMM on 6T spin-wait aud_tpool_t */
+    if (M >= 2u && w->packed != NULL && st_have_packed_gemm()) {
+        const q4_aud_packed_w_t *pws[1] = { w->packed };
+        const float             *bs[1]  = { bias_opt };
+        float                   *ys[1]  = { Y };
+        q4_aud_gemm_packed_multi(1u, pws, bs, ys, M, X, ctx->n_threads);
+        return;
     }
     const uint32_t nb_act = (K + Q4_ST_ACT_BLK - 1u) / Q4_ST_ACT_BLK;
     const uint32_t k_pad  = nb_act * Q4_ST_ACT_BLK;
@@ -1514,6 +1555,51 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
     st_pool_run_gemm(ctx, tasks, n_actual);
 }
 
+/* Fused 3-projection GEMM (Q/K/V): packs/quantizes X ONCE across 3 pre-packed weights! */
+static void st_linear_multi3(q4_smart_turn_ctx_t *ctx,
+                             const st_tref_t *w0, const float *b0, float *Y0,
+                             const st_tref_t *w1, const float *b1, float *Y1,
+                             const st_tref_t *w2, const float *b2, float *Y2,
+                             const float *X, uint32_t M) {
+    if (M >= 2u && w0->packed && w1->packed && w2->packed && st_have_packed_gemm()) {
+        uint32_t npu_qt0 = (w0->qtype == Q4_ST_QT_I8_PER_ROW) ? Q4_AUD_NPU_QT_I8_PER_ROW : w0->qtype;
+        if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_DUPLEX, w0->data, npu_qt0,
+                                     M, w0->rows, w0->k, b0, X, Y0, NULL) == Q4_AUD_NPU_OK) {
+            st_linear(ctx, w1, b1, X, Y1, M);
+            st_linear(ctx, w2, b2, X, Y2, M);
+            return;
+        }
+        const q4_aud_packed_w_t *pws[3] = { w0->packed, w1->packed, w2->packed };
+        const float             *bs[3]  = { b0, b1, b2 };
+        float                   *ys[3]  = { Y0, Y1, Y2 };
+        q4_aud_gemm_packed_multi(3u, pws, bs, ys, M, X, ctx->n_threads);
+        return;
+    }
+    st_linear(ctx, w0, b0, X, Y0, M);
+    st_linear(ctx, w1, b1, X, Y1, M);
+    st_linear(ctx, w2, b2, X, Y2, M);
+}
+
+#if defined(__aarch64__)
+static inline float32x4_t st_exp_neg_f32x4(float32x4_t u) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t lim  = vdupq_n_f32(40.0f);
+    u = vmaxq_f32(u, zero);
+    const uint32x4_t under = vcgeq_f32(u, lim);
+    u = vminq_f32(u, lim);
+    const float32x4_t z = vmulq_f32(u, vdupq_n_f32(1.4426950408889634f));
+    const int32x4_t   k = vcvtq_s32_f32(vaddq_f32(z, vdupq_n_f32(0.5f)));
+    const float32x4_t r = vsubq_f32(vmulq_f32(vcvtq_f32_s32(k), vdupq_n_f32(0.6931471805599453f)), u);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.04166667f), r, vdupq_n_f32(0.00833333f));
+    p = vfmaq_f32(vdupq_n_f32(0.16666667f), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),        r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),        r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),        r, p);
+    const float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(vsubq_s32(vdupq_n_s32(127), k), 23));
+    return vbslq_f32(under, zero, vmulq_f32(p, scale));
+}
+#endif
+
 struct st_attn_head_task_s {
     const float *q_buf;
     const float *k_buf;
@@ -1545,7 +1631,18 @@ static void st_attn_exec_heads(const st_attn_head_task_t *at) {
                 if (s > mx) mx = s;
             }
             float denom = 0.0f;
-            for (uint32_t tk = 0u; tk < T; tk++) {
+            uint32_t tk = 0u;
+#if defined(__aarch64__)
+            const float32x4_t vmx = vdupq_n_f32(mx);
+            float32x4_t vsum = vdupq_n_f32(0.0f);
+            for (; tk + 4u <= T; tk += 4u) {
+                const float32x4_t ev = st_exp_neg_f32x4(vsubq_f32(vmx, vld1q_f32(scores + tk)));
+                vst1q_f32(scores + tk, ev);
+                vsum = vaddq_f32(vsum, ev);
+            }
+            denom = vaddvq_f32(vsum);
+#endif
+            for (; tk < T; tk++) {
                 const float e = expf(scores[tk] - mx);
                 scores[tk] = e;
                 denom += e;
@@ -1553,7 +1650,7 @@ static void st_attn_exec_heads(const st_attn_head_task_t *at) {
             const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
             float *restrict ovec = at->attn_out + (size_t)tq * D + h_off;
             memset(ovec, 0, (size_t)HD * sizeof(float));
-            for (uint32_t tk = 0u; tk < T; tk++) {
+            for (tk = 0u; tk < T; tk++) {
                 const float p = scores[tk] * inv_d;
                 const float *restrict vvec = at->v_buf + (size_t)tk * D + h_off;
                 uint32_t d = 0u;
@@ -1578,6 +1675,37 @@ static void st_attn_exec_heads(const st_attn_head_task_t *at) {
             }
         }
     }
+}
+
+typedef struct st_attn_par_ctx_s {
+    const float *q_buf;
+    const float *k_buf;
+    const float *v_buf;
+    float       *attn_out;
+    uint32_t     T;
+    uint32_t     D;
+    uint32_t     H;
+    uint32_t     HD;
+    float        inv_sqrt_hd;
+} st_attn_par_ctx_t;
+
+static void st_attn_aud_worker(void *arg, int tid, int nt) {
+    const st_attn_par_ctx_t *p = (const st_attn_par_ctx_t *)arg;
+    const uint32_t h0 = (uint32_t)(((uint64_t)p->H * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t h1 = (uint32_t)(((uint64_t)p->H * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    if (h0 >= h1) return;
+    st_attn_head_task_t at;
+    at.q_buf       = p->q_buf;
+    at.k_buf       = p->k_buf;
+    at.v_buf       = p->v_buf;
+    at.attn_out    = p->attn_out;
+    at.T           = p->T;
+    at.D           = p->D;
+    at.HD          = p->HD;
+    at.h_start     = h0;
+    at.h_end       = h1;
+    at.inv_sqrt_hd = p->inv_sqrt_hd;
+    st_attn_exec_heads(&at);
 }
 
 static void *st_pool_worker_main(void *arg) {
@@ -1744,6 +1872,15 @@ static void st_layernorm(const float *x, const float *w, const float *b,
                                       rows, dim, eps, y, NULL) == Q4_AUD_NPU_OK) {
         return;
     }
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (q4_aud_layernorm) {
+        q4_aud_layernorm(x, w, b, y, rows, dim, eps);
+        return;
+    }
+#else
+    q4_aud_layernorm(x, w, b, y, rows, dim, eps);
+    return;
+#endif
     for (uint32_t r = 0u; r < rows; r++) {
         const float *xr = x + (size_t)r * dim;
         float       *yr = y + (size_t)r * dim;
@@ -1764,7 +1901,7 @@ static void st_layernorm(const float *x, const float *w, const float *b,
 }
 
 /* Branchless range-reduced exp(-u) for u >= 0 (max rel err < 2e-7) + A&S 7.1.26 erf
- * (max abs err < 1.5e-7) — zero scalar erff/expf calls -> auto-vectorizes cleanly! */
+ * (max abs err < 1.5e-7) — NEON 4-wide fast path + 6T parallel_for on large tensors! */
 static inline float st_fast_exp_neg_f32(float u) {
     if (!isfinite(u) || u < 0.0f) return 1.0f;
     if (u >= 40.0f) return 0.0f;
@@ -1780,9 +1917,40 @@ static inline float st_fast_exp_neg_f32(float u) {
     return p * scale;
 }
 
-static void st_gelu_exact_inplace(float *x, size_t n) {
+static void st_gelu_range(float *x, size_t i0, size_t i1) {
     const float inv_sqrt2 = 0.7071067811865475244f;
-    for (size_t i = 0u; i < n; i++) {
+    size_t i = i0;
+#if defined(__aarch64__)
+    const float32x4_t v_isq2 = vdupq_n_f32(inv_sqrt2);
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_half = vdupq_n_f32(0.5f);
+    const float32x4_t v_one  = vdupq_n_f32(1.0f);
+    const float32x4_t v_six  = vdupq_n_f32(6.0f);
+    const float32x4_t v_p    = vdupq_n_f32(0.3275911f);
+    const float32x4_t v_a1   = vdupq_n_f32(0.254829592f);
+    const float32x4_t v_a2   = vdupq_n_f32(-0.284496736f);
+    const float32x4_t v_a3   = vdupq_n_f32(1.421413741f);
+    const float32x4_t v_a4   = vdupq_n_f32(-1.453152027f);
+    const float32x4_t v_a5   = vdupq_n_f32(1.061405429f);
+    for (; i + 4u <= i1; i += 4u) {
+        const float32x4_t v    = vld1q_f32(x + i);
+        const float32x4_t az   = vmulq_f32(vabsq_f32(v), v_isq2);
+        const float32x4_t az_c = vminq_f32(az, v_six);
+        const float32x4_t t    = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az_c));
+        float32x4_t poly = vfmaq_f32(v_a4, t, v_a5);
+        poly = vfmaq_f32(v_a3, t, poly);
+        poly = vfmaq_f32(v_a2, t, poly);
+        poly = vfmaq_f32(v_a1, t, poly);
+        poly = vmulq_f32(t, poly);
+        const float32x4_t e      = vmulq_f32(poly, st_exp_neg_f32x4(vmulq_f32(az_c, az_c)));
+        const float32x4_t half_e = vmulq_f32(v_half, e);
+        const float32x4_t cdf    = vbslq_f32(vcgeq_f32(v, v_zero), vsubq_f32(v_one, half_e), half_e);
+        const float32x4_t mid    = vmulq_f32(v, cdf);
+        const float32x4_t sat    = vbslq_f32(vcgtq_f32(v, v_zero), v, v_zero);
+        vst1q_f32(x + i, vbslq_f32(vcgeq_f32(az, v_six), sat, mid));
+    }
+#endif
+    for (; i < i1; i++) {
         const float v = x[i];
         if (!isfinite(v)) {
             x[i] = (v < 0.0f) ? 0.0f : v;
@@ -1800,6 +1968,50 @@ static void st_gelu_exact_inplace(float *x, size_t n) {
         const float cdf = (v >= 0.0f) ? (1.0f - 0.5f * e) : (0.5f * e);
         x[i] = v * cdf;
     }
+}
+
+typedef struct st_gelu_par_ctx_s {
+    float *x;
+    size_t n;
+} st_gelu_par_ctx_t;
+
+static void st_gelu_aud_worker(void *arg, int tid, int nt) {
+    const st_gelu_par_ctx_t *p = (const st_gelu_par_ctx_t *)arg;
+    const size_t i0 = ((p->n * (size_t)tid) / (size_t)nt) & ~(size_t)3u;
+    const size_t i1 = (tid + 1 == nt) ? p->n : (((p->n * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)3u);
+    if (i0 < i1) st_gelu_range(p->x, i0, i1);
+}
+
+static void st_gelu_exact_inplace(float *x, size_t n, int n_threads) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    if (q4_aud_parallel_for && n >= 16384u && n_threads > 1) {
+        st_gelu_par_ctx_t pc = { x, n };
+        q4_aud_parallel_for(st_gelu_aud_worker, &pc, n_threads);
+        return;
+    }
+#else
+    if (n >= 16384u && n_threads > 1) {
+        st_gelu_par_ctx_t pc = { x, n };
+        q4_aud_parallel_for(st_gelu_aud_worker, &pc, n_threads);
+        return;
+    }
+#endif
+    (void)n_threads;
+    st_gelu_range(x, 0u, n);
+}
+
+static inline void st_add_inplace_f32(float *restrict dst, const float *restrict src, size_t n) {
+    size_t i = 0u;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        vst1q_f32(dst + i + 0u, vaddq_f32(vld1q_f32(dst + i + 0u), vld1q_f32(src + i + 0u)));
+        vst1q_f32(dst + i + 4u, vaddq_f32(vld1q_f32(dst + i + 4u), vld1q_f32(src + i + 4u)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] += src[i];
 }
 
 static const q4_st_tensor_entry_t *st_find_entry(const q4_st_tensor_entry_t *tbl,
@@ -1878,10 +2090,21 @@ static bool st_bind_weight(const q4_smart_turn_ctx_t *ctx,
             if (!isfinite(fp[i])) return false;
         }
     }
-    out_ref->data  = ptr;
-    out_ref->qtype = te->qtype;
-    out_ref->rows  = exp_rows;
-    out_ref->k     = exp_k;
+    out_ref->data   = ptr;
+    out_ref->qtype  = te->qtype;
+    out_ref->rows   = exp_rows;
+    out_ref->k      = exp_k;
+    out_ref->packed = NULL;
+    /* Pre-pack I8_PER_ROW weights once at open() for zero-repack SMMLA/SVE-I8MM/SDOT GEMM */
+    if (te->qtype == Q4_ST_QT_I8_PER_ROW && exp_rows >= 8u && exp_k >= 32u) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+        if (q4_aud_packed_w_create_i8_per_row) {
+            out_ref->packed = q4_aud_packed_w_create_i8_per_row(ptr, exp_rows, exp_k);
+        }
+#else
+        out_ref->packed = q4_aud_packed_w_create_i8_per_row(ptr, exp_rows, exp_k);
+#endif
+    }
     return true;
 }
 
@@ -2032,15 +2255,15 @@ static int st_ctx_init_from_memory(uint8_t *base,
     ctx->is_mmap   = is_mmap;
     ctx->hdr       = hdr;
     ctx->geom      = g;
-    /* Rule-1 hardware-aware auto thread count: persistent st_pool_t scales cleanly to
-     * 4T on >=6-core Oryon/flagship ARM64 (215 ms vs 349 ms at 2T on SM8850), while
-     * keeping 2T on smaller <6-core devices to avoid oversubscription. */
+    /* Rule-1 hardware-aware auto thread count: 6T spin-wait aud_tpool_t on >=6-core
+     * flagship ARM64/Oryon (pinned to big/prime cores), scaling down cleanly on smaller SoCs. */
     const int st_max_thr = Q4_ST_MAX_POOL_WORKERS + 1;
     int auto_thr = 2;
 #ifdef _SC_NPROCESSORS_ONLN
     {
         const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        if (ncpu >= 6L)      auto_thr = 4;
+        if (ncpu >= 6L)      auto_thr = 6;
+        else if (ncpu >= 4L) auto_thr = 4;
         else if (ncpu >= 2L) auto_thr = 2;
         else if (ncpu == 1L) auto_thr = 1;
     }
@@ -2308,6 +2531,21 @@ void q4_smart_turn_close(q4_smart_turn_ctx_t *ctx) {
     if (!ctx) return;
     st_pool_destroy(&ctx->pool);
     if (ctx->score_mu_init) (void)pthread_mutex_destroy(&ctx->score_mu);
+    st_free_tref(&ctx->conv1_w);
+    st_free_tref(&ctx->conv2_w);
+    for (uint32_t l = 0u; l < Q4_ST_MAX_LAYERS; l++) {
+        st_free_tref(&ctx->layers[l].q_w);
+        st_free_tref(&ctx->layers[l].k_w);
+        st_free_tref(&ctx->layers[l].v_w);
+        st_free_tref(&ctx->layers[l].o_w);
+        st_free_tref(&ctx->layers[l].fc1_w);
+        st_free_tref(&ctx->layers[l].fc2_w);
+    }
+    st_free_tref(&ctx->pool_fc1_w);
+    st_free_tref(&ctx->pool_fc2_w);
+    st_free_tref(&ctx->cls_fc1_w);
+    st_free_tref(&ctx->cls_fc2_w);
+    st_free_tref(&ctx->cls_fc3_w);
     st_fft_plan_free(&ctx->fft_plan);
     free(ctx->pos_embed_f32);
     free(ctx->hann_win);
@@ -2357,6 +2595,15 @@ void q4_smart_turn_set_min_crop_frames(q4_smart_turn_ctx_t *ctx, uint32_t min_me
         ctx->min_crop_frames = aligned;
     }
     (void)pthread_mutex_unlock(&ctx->score_mu);
+}
+
+uint32_t q4_smart_turn_recommended_crop_frames(const q4_smart_turn_ctx_t *ctx) {
+    if (!ctx || ctx->geom.max_mel_frames < 8u) return 0u;
+    /* Calibrated 3.2 s trailing window (320 mel frames @ 100 Hz) preserves trailing prosody
+     * and intonation tail while cutting attention/FFN FLOPs ~2.5x when callers opt in. */
+    uint32_t rec = 320u;
+    if (rec > ctx->geom.max_mel_frames) rec = ctx->geom.max_mel_frames;
+    return rec & ~1u;
 }
 
 static void st_compute_whisper_mel_locked(q4_smart_turn_ctx_t *ctx,
@@ -2514,7 +2761,7 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 }
             }
             st_linear(ctx, &ctx->conv1_w, ctx->conv1_b, ctx->im2col, ctx->conv_tmp, n_comp);
-            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)n_comp * D);
+            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)n_comp * D, ctx->n_threads);
             /* Move tail to [c_const .. T_mel-1] and replicate canonical silence row 1 to [2 .. c_const-1] */
             memmove(ctx->conv_tmp + (size_t)c_const * D,
                     ctx->conv_tmp + (size_t)2u * D,
@@ -2535,7 +2782,7 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 }
             }
             st_linear(ctx, &ctx->conv1_w, ctx->conv1_b, ctx->im2col, ctx->conv_tmp, T_mel);
-            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)T_mel * D);
+            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)T_mel * D, ctx->n_threads);
         }
     }
 
@@ -2565,7 +2812,7 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 }
             }
             st_linear(ctx, &ctx->conv2_w, ctx->conv2_b, ctx->im2col, ctx->h_buf, n_comp);
-            st_gelu_exact_inplace(ctx->h_buf, (size_t)n_comp * D);
+            st_gelu_exact_inplace(ctx->h_buf, (size_t)n_comp * D, ctx->n_threads);
             memmove(ctx->h_buf + (size_t)c2_const * D,
                     ctx->h_buf + (size_t)2u * D,
                     (size_t)n_tail * D * sizeof(float));
@@ -2588,13 +2835,11 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 }
             }
             st_linear(ctx, &ctx->conv2_w, ctx->conv2_b, ctx->im2col, ctx->h_buf, T);
-            st_gelu_exact_inplace(ctx->h_buf, (size_t)T * D);
+            st_gelu_exact_inplace(ctx->h_buf, (size_t)T * D, ctx->n_threads);
         }
         const size_t n_td = (size_t)T * D;
         const float *pos_ptr = ctx->pos_embed_f32 + (size_t)pos_off * D;
-        for (size_t i = 0u; i < n_td; i++) {
-            ctx->h_buf[i] += pos_ptr[i];
-        }
+        st_add_inplace_f32(ctx->h_buf, pos_ptr, n_td);
     }
 
     /* 3. Whisper Encoder Transformer Layers (Pre-LN bidirectional MHA + Pre-LN GELU FFN) */
@@ -2603,9 +2848,11 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
         const st_layer_refs_t *lr = &ctx->layers[l];
 
         st_layernorm(ctx->h_buf, lr->sa_ln_w, lr->sa_ln_b, ctx->hn_buf, T, D, g->layer_norm_eps);
-        st_linear(ctx, &lr->q_w, lr->q_b, ctx->hn_buf, ctx->q_buf, T);
-        st_linear(ctx, &lr->k_w, NULL,    ctx->hn_buf, ctx->k_buf, T);
-        st_linear(ctx, &lr->v_w, lr->v_b, ctx->hn_buf, ctx->v_buf, T);
+        st_linear_multi3(ctx,
+                         &lr->q_w, lr->q_b, ctx->q_buf,
+                         &lr->k_w, NULL,    ctx->k_buf,
+                         &lr->v_w, lr->v_b, ctx->v_buf,
+                         ctx->hn_buf, T);
 
         if (H * HD != D ||
             q4_aud_npu_dispatch_mhsa(Q4_AUD_NPU_DOMAIN_DUPLEX, ctx->q_buf, ctx->k_buf, ctx->v_buf,
@@ -2623,34 +2870,56 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 at.inv_sqrt_hd = inv_sqrt_hd;
                 st_attn_exec_heads(&at);
             } else {
-                st_attn_head_task_t at[8];
-                const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
-                int n_actual = 0;
-                for (int t = 0; t < nt_h; t++) {
-                    const uint32_t hs = (uint32_t)t * hchunk;
-                    uint32_t he = hs + hchunk;
-                    if (hs >= H) break;
-                    if (he > H) he = H;
-                    at[n_actual].q_buf = ctx->q_buf; at[n_actual].k_buf = ctx->k_buf; at[n_actual].v_buf = ctx->v_buf;
-                    at[n_actual].attn_out = ctx->attn_out;
-                    at[n_actual].T = T; at[n_actual].D = D; at[n_actual].HD = HD;
-                    at[n_actual].h_start = hs; at[n_actual].h_end = he;
-                    at[n_actual].inv_sqrt_hd = inv_sqrt_hd;
-                    n_actual++;
+                bool ran_aud_pool = false;
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+                if (q4_aud_parallel_for) {
+                    st_attn_par_ctx_t pc = {
+                        ctx->q_buf, ctx->k_buf, ctx->v_buf, ctx->attn_out,
+                        T, D, H, HD, inv_sqrt_hd
+                    };
+                    q4_aud_parallel_for(st_attn_aud_worker, &pc, nt_h);
+                    ran_aud_pool = true;
                 }
-                st_pool_run_attn(ctx, at, n_actual);
+#else
+                {
+                    st_attn_par_ctx_t pc = {
+                        ctx->q_buf, ctx->k_buf, ctx->v_buf, ctx->attn_out,
+                        T, D, H, HD, inv_sqrt_hd
+                    };
+                    q4_aud_parallel_for(st_attn_aud_worker, &pc, nt_h);
+                    ran_aud_pool = true;
+                }
+#endif
+                if (!ran_aud_pool) {
+                    st_attn_head_task_t at[8];
+                    const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
+                    int n_actual = 0;
+                    for (int t = 0; t < nt_h; t++) {
+                        const uint32_t hs = (uint32_t)t * hchunk;
+                        uint32_t he = hs + hchunk;
+                        if (hs >= H) break;
+                        if (he > H) he = H;
+                        at[n_actual].q_buf = ctx->q_buf; at[n_actual].k_buf = ctx->k_buf; at[n_actual].v_buf = ctx->v_buf;
+                        at[n_actual].attn_out = ctx->attn_out;
+                        at[n_actual].T = T; at[n_actual].D = D; at[n_actual].HD = HD;
+                        at[n_actual].h_start = hs; at[n_actual].h_end = he;
+                        at[n_actual].inv_sqrt_hd = inv_sqrt_hd;
+                        n_actual++;
+                    }
+                    st_pool_run_attn(ctx, at, n_actual);
+                }
             }
         }
 
         st_linear(ctx, &lr->o_w, lr->o_b, ctx->attn_out, ctx->hn_buf, T);
         const size_t n_td = (size_t)T * D;
-        for (size_t i = 0u; i < n_td; i++) ctx->h_buf[i] += ctx->hn_buf[i];
+        st_add_inplace_f32(ctx->h_buf, ctx->hn_buf, n_td);
 
         st_layernorm(ctx->h_buf, lr->ff_ln_w, lr->ff_ln_b, ctx->hn_buf, T, D, g->layer_norm_eps);
         st_linear(ctx, &lr->fc1_w, lr->fc1_b, ctx->hn_buf, ctx->ff_buf, T);
-        st_gelu_exact_inplace(ctx->ff_buf, (size_t)T * g->ffn_dim);
+        st_gelu_exact_inplace(ctx->ff_buf, (size_t)T * g->ffn_dim, ctx->n_threads);
         st_linear(ctx, &lr->fc2_w, lr->fc2_b, ctx->ff_buf, ctx->hn_buf, T);
-        for (size_t i = 0u; i < n_td; i++) ctx->h_buf[i] += ctx->hn_buf[i];
+        st_add_inplace_f32(ctx->h_buf, ctx->hn_buf, n_td);
     }
 
     /* 4. Final Encoder LayerNorm */
@@ -2690,9 +2959,9 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
 
     st_linear(ctx, &ctx->cls_fc1_w, ctx->cls_fc1_b, pooled, c1, 1u);
     st_layernorm(c1, ctx->cls_ln_w, ctx->cls_ln_b, c1n, 1u, g->cls_h1, g->layer_norm_eps);
-    st_gelu_exact_inplace(c1n, g->cls_h1);
+    st_gelu_exact_inplace(c1n, g->cls_h1, 1);
     st_linear(ctx, &ctx->cls_fc2_w, ctx->cls_fc2_b, c1n, c2, 1u);
-    st_gelu_exact_inplace(c2, g->cls_h2);
+    st_gelu_exact_inplace(c2, g->cls_h2, 1);
     st_linear(ctx, &ctx->cls_fc3_w, ctx->cls_fc3_b, c2, &logit, 1u);
 
     if (!isfinite(logit)) return 0.5f;

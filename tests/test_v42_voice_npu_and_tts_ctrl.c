@@ -1256,8 +1256,8 @@ static void test_real_supertonic3_parity(const char *q4aud_path, const char *out
            (unsigned long long)total_rpcs, (unsigned long long)ve_rpcs, (unsigned long long)voc_rpcs);
     printf("    VE latent: cos=%.6f SNR=%.2f dB | PCM: cos=%.6f SNR=%.2f dB | 512-hop RMS env cos=%.6f\n",
            lat_cos, lat_snr, pcm_cos, pcm_snr, env_cos);
-    CHECK(total_rpcs == 6ULL && ve_rpcs == 5ULL && voc_rpcs == 1ULL,
-          "real ST3 executes in EXACTLY 6 FastRPC calls (5 VE + 1 Vocoder)");
+    CHECK(total_rpcs == 2ULL && ve_rpcs == 1ULL && voc_rpcs == 1ULL,
+          "real ST3 executes in EXACTLY 2 FastRPC calls (1 fused multi-step CFG-batched VE + 1 Vocoder)");
     CHECK(lat_cos >= 0.95 && env_cos >= 0.990,
           "real ST3 5-step CFG=3.0 VE lat_cos >= 0.95 & 512-hop RMS env cos >= 0.990");
 
@@ -1346,6 +1346,223 @@ static void test_real_smart_turn(const char *q4st_path, const char *wav_path) {
     free(wav.samples);
 }
 
+/* =========================================================================
+ * Test 5C: Wave V1 Fused Multi-Step CFG-Batched VE (1 RPC vs 5 RPC) Parity
+ *          + Smart Turn Recommended Crop API Check
+ * ========================================================================= */
+
+static void test_v421_wave_v1_ve_cfg2_multistep_parity(void) {
+    printf("[Test 5C] Wave V1 ST3 1-RPC multi-step CFG-batched VE vs 5-RPC unbatched parity...\n");
+    CHECK(q4_smart_turn_recommended_crop_frames(NULL) == 0u,
+          "q4_smart_turn_recommended_crop_frames(NULL) fails closed to 0");
+
+    dsp_sim_t sim;
+    dsp_sim_init(&sim, 8u);
+    q4_hyp_host_audio_runtime_set_test_transport(dsp_sim_submit_cmd, &sim, Q4_HYP_VTCM_8MB_BYTES);
+    void *br = NULL;
+    CHECK(q4_hyp_host_audio_runtime_acquire(&br) == Q4_HYP_OK && br != NULL,
+          "WaveV1 acquire runtime");
+
+    const uint32_t T_lat = 12u, L = 8u, Tk = 6u, D = 64u, inter = 128u, c_lat = 64u;
+    const uint32_t th = 4u, tu = 64u, sh = 2u, su = 64u, n_steps = 5u;
+    uint64_t rng = 0x57342100CAFEULL;
+
+    q4_hyp_audio_wgt_bank_t *wb = NULL, *sb = NULL;
+    CHECK(q4_hyp_audio_wgt_bank_create(br, 4u * 1024u * 1024u, &wb) == Q4_HYP_OK, "WaveV1 create wb");
+    CHECK(q4_hyp_audio_wgt_bank_create(br, 4u * 1024u * 1024u, &sb) == Q4_HYP_OK, "WaveV1 create sb");
+
+    /* Helper lambda-style packing using local FP32 matrices (exact, zero quant noise between paths) */
+    const uint32_t n_conv = 4u; /* b0.c0[0], b0.c1, b0.c2, last[0] */
+    float *dw_kc = (float *)malloc(3u * D * sizeof(float));
+    float *dw_b  = (float *)malloc(D * sizeof(float));
+    float *nw    = (float *)malloc(D * sizeof(float));
+    float *nb    = (float *)malloc(D * sizeof(float));
+    float *gam   = (float *)malloc(D * sizeof(float));
+    float *pw1_f = (float *)malloc((size_t)inter * D * sizeof(float));
+    float *pw1_b = (float *)malloc(inter * sizeof(float));
+    float *pw2_f = (float *)malloc((size_t)D * inter * sizeof(float));
+    float *pw2_b = (float *)malloc(D * sizeof(float));
+    float *sq_f  = (float *)malloc((size_t)D * D * sizeof(float));
+    float *sq_b  = (float *)malloc(D * sizeof(float));
+    uint8_t *pw1_q = (uint8_t *)malloc((size_t)inter * (D / 32u) * 34u);
+    uint8_t *pw2_q = (uint8_t *)malloc((size_t)D * (inter / 32u) * 34u);
+    uint8_t *sq_q  = (uint8_t *)malloc((size_t)D * (D / 32u) * 34u);
+
+    for (uint32_t i = 0u; i < 3u * D; ++i) dw_kc[i] = rng_f32(&rng, -0.25f, 0.25f);
+    for (uint32_t i = 0u; i < D; ++i) {
+        dw_b[i] = rng_f32(&rng, -0.05f, 0.05f);
+        nw[i]   = rng_f32(&rng, 0.8f, 1.2f);
+        nb[i]   = rng_f32(&rng, -0.05f, 0.05f);
+        gam[i]  = rng_f32(&rng, 0.2f, 0.6f);
+        pw2_b[i]= rng_f32(&rng, -0.05f, 0.05f);
+        sq_b[i] = rng_f32(&rng, -0.05f, 0.05f);
+    }
+    for (uint32_t i = 0u; i < inter; ++i) pw1_b[i] = rng_f32(&rng, -0.05f, 0.05f);
+    for (size_t i = 0u; i < (size_t)inter * D; ++i) {
+        pw1_f[i] = rng_f32(&rng, -0.2f, 0.2f);
+        pw2_f[i] = rng_f32(&rng, -0.2f, 0.2f);
+    }
+    for (size_t i = 0u; i < (size_t)D * D; ++i) sq_f[i] = rng_f32(&rng, -0.2f, 0.2f);
+    for (uint32_t r = 0u; r < inter; ++r) q4_aud_quantize_q8_0(pw1_f + (size_t)r * D, pw1_q + (size_t)r * (D / 32u) * 34u, D);
+    for (uint32_t r = 0u; r < D; ++r) {
+        q4_aud_quantize_q8_0(pw2_f + (size_t)r * inter, pw2_q + (size_t)r * (inter / 32u) * 34u, inter);
+        q4_aud_quantize_q8_0(sq_f  + (size_t)r * D,     sq_q  + (size_t)r * (D / 32u) * 34u,     D);
+    }
+
+    q4_audio_st3_conv_layer_t proto_cn;
+    memset(&proto_cn, 0, sizeof(proto_cn));
+    proto_cn.dw_kc_va  = q4_hyp_audio_wgt_bank_copy(wb, dw_kc, 3u * D * sizeof(float), 128u);
+    proto_cn.dw_b_va   = q4_hyp_audio_wgt_bank_copy(wb, dw_b, D * sizeof(float), 128u);
+    proto_cn.norm_w_va = q4_hyp_audio_wgt_bank_copy(wb, nw, D * sizeof(float), 128u);
+    proto_cn.norm_b_va = q4_hyp_audio_wgt_bank_copy(wb, nb, D * sizeof(float), 128u);
+    proto_cn.gamma_va  = q4_hyp_audio_wgt_bank_copy(wb, gam, D * sizeof(float), 128u);
+    CHECK(q4_hyp_audio_wgt_bank_pack_mat(wb, pw1_q, Q4_AUD_HMX_QT_Q8_0_G32, inter, D, 64u, pw1_b, &proto_cn.pw1) == Q4_HYP_OK, "WaveV1 pack pw1");
+    CHECK(q4_hyp_audio_wgt_bank_pack_mat(wb, pw2_q, Q4_AUD_HMX_QT_Q8_0_G32, D, inter, 64u, pw2_b, &proto_cn.pw2) == Q4_HYP_OK, "WaveV1 pack pw2");
+    proto_cn.dim = D; proto_cn.inter = inter; proto_cn.kernel_k = 3u; proto_cn.dilation = 1u;
+    proto_cn.flags = Q4_AUD_HMX_FLAG_EDGE_PAD; proto_cn.ln_eps = 1e-6f;
+
+    q4_audio_precrot_mat_t sq_mat;
+    CHECK(q4_hyp_audio_wgt_bank_pack_mat(wb, sq_q, Q4_AUD_HMX_QT_Q8_0_G32, D, D, 64u, sq_b, &sq_mat) == Q4_HYP_OK, "WaveV1 pack sq");
+    const uint64_t sq_q_va = q4_hyp_audio_wgt_bank_copy(wb, sq_q, (size_t)D * (D / 32u) * 34u, 128u);
+
+    uint64_t blocks_va = 0ULL, c0_va = 0ULL, last_va = 0ULL;
+    q4_audio_st3_ve_block_t *blk = (q4_audio_st3_ve_block_t *)q4_hyp_audio_wgt_bank_alloc(wb, sizeof(*blk), 128u, &blocks_va);
+    q4_audio_st3_conv_layer_t *c_arr = (q4_audio_st3_conv_layer_t *)q4_hyp_audio_wgt_bank_alloc(wb, 3u * sizeof(*c_arr), 128u, &c0_va);
+    q4_audio_st3_conv_layer_t *vl = (q4_audio_st3_conv_layer_t *)q4_hyp_audio_wgt_bank_alloc(wb, sizeof(*vl), 128u, &last_va);
+    CHECK(blk && c_arr && vl && sq_q_va != 0ULL && n_conv == 4u, "WaveV1 alloc blocks");
+    c_arr[0] = proto_cn; /* c0[0] */
+    c_arr[1] = proto_cn; /* c1 */
+    c_arr[2] = proto_cn; /* c2 */
+    *vl = proto_cn;
+    memset(blk, 0, sizeof(*blk));
+    blk->conv_layers_va = c0_va;
+    blk->n_c0 = 1u;
+    blk->tattn.q_w = sq_mat; blk->tattn.o_w = sq_mat;
+    blk->tattn.norm_w_va = proto_cn.norm_w_va; blk->tattn.norm_b_va = proto_cn.norm_b_va;
+    blk->tattn.n_heads = th; blk->tattn.units = tu;
+    blk->tattn.inv_scale = 1.0f / 16.0f; blk->tattn.ln_eps = 1e-6f;
+    blk->sattn.q_w = sq_mat; blk->sattn.o_w = sq_mat;
+    blk->sattn.norm_w_va = proto_cn.norm_w_va; blk->sattn.norm_b_va = proto_cn.norm_b_va;
+    blk->sattn.n_heads = sh; blk->sattn.units = su;
+    blk->sattn.inv_scale = 1.0f / 16.0f; blk->sattn.ln_eps = 1e-6f;
+    CHECK(q4_hyp_audio_wgt_bank_commit(wb) == Q4_HYP_OK, "WaveV1 commit wb");
+
+    /* Allocate shared KV/RoPE/t_add + dual xt buffers in scratch bank */
+    const size_t xt_b = (size_t)T_lat * c_lat * sizeof(float);
+    const size_t h2_b = (size_t)(2u * T_lat) * D * sizeof(float);
+    const size_t ti2_b = (size_t)(2u * T_lat) * inter * sizeof(float);
+    const size_t tk_b = (size_t)L * tu * sizeof(float);
+    const size_t sk_b = (size_t)Tk * su * sizeof(float);
+    const size_t sc_b = 16u * (size_t)((L > Tk) ? L : Tk) * sizeof(float);
+    const size_t half_r = (tu / th) / 2u;
+
+    uint64_t vd_va = 0ULL, xt1_va = 0ULL, xt2_va = 0ULL, vc_va = 0ULL, vu_va = 0ULL;
+    uint64_t h_va = 0ULL, tc_va = 0ULL, ti_va = 0ULL, qs_va = 0ULL, cs_va = 0ULL, sc_va = 0ULL;
+    uint64_t ta_va = 0ULL, rt_va = 0ULL, kv_va = 0ULL;
+    q4_audio_st3_ve_step_desc_t *vd = (q4_audio_st3_ve_step_desc_t *)q4_hyp_audio_wgt_bank_alloc(sb, sizeof(*vd), 128u, &vd_va);
+    float *xt_ref = (float *)q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &xt1_va);
+    float *xt_bat = (float *)q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &xt2_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &vc_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &vu_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &h_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &tc_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, ti2_b, 128u, &ti_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &qs_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &cs_va);
+    (void)q4_hyp_audio_wgt_bank_alloc(sb, sc_b, 128u, &sc_va);
+    float *t_add = (float *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)n_steps * D * sizeof(float), 128u, &ta_va);
+    float *rth   = (float *)q4_hyp_audio_wgt_bank_alloc(sb, half_r * sizeof(float), 128u, &rt_va);
+    q4_audio_st3_ve_kv_t *kv = (q4_audio_st3_ve_kv_t *)q4_hyp_audio_wgt_bank_alloc(sb, sizeof(*kv), 128u, &kv_va);
+    uint64_t tkc_va = 0ULL, tvc_va = 0ULL, tku_va = 0ULL, tvu_va = 0ULL;
+    uint64_t skc_va = 0ULL, svc_va = 0ULL, sku_va = 0ULL, svu_va = 0ULL;
+    float *tkc = (float *)q4_hyp_audio_wgt_bank_alloc(sb, tk_b, 128u, &tkc_va);
+    float *tvc = (float *)q4_hyp_audio_wgt_bank_alloc(sb, tk_b, 128u, &tvc_va);
+    float *tku = (float *)q4_hyp_audio_wgt_bank_alloc(sb, tk_b, 128u, &tku_va);
+    float *tvu = (float *)q4_hyp_audio_wgt_bank_alloc(sb, tk_b, 128u, &tvu_va);
+    float *skc = (float *)q4_hyp_audio_wgt_bank_alloc(sb, sk_b, 128u, &skc_va);
+    float *svc = (float *)q4_hyp_audio_wgt_bank_alloc(sb, sk_b, 128u, &svc_va);
+    float *sku = (float *)q4_hyp_audio_wgt_bank_alloc(sb, sk_b, 128u, &sku_va);
+    float *svu = (float *)q4_hyp_audio_wgt_bank_alloc(sb, sk_b, 128u, &svu_va);
+
+    for (size_t i = 0u; i < (size_t)T_lat * c_lat; ++i) {
+        xt_ref[i] = rng_f32(&rng, -1.0f, 1.0f);
+        xt_bat[i] = xt_ref[i];
+    }
+    for (size_t i = 0u; i < (size_t)n_steps * D; ++i) t_add[i] = rng_f32(&rng, -0.2f, 0.2f);
+    for (size_t i = 0u; i < half_r; ++i) rth[i] = 10.0f * powf(10000.0f, -2.0f * (float)i / (float)(tu / th));
+    for (size_t i = 0u; i < (size_t)L * tu; ++i) {
+        tkc[i] = rng_f32(&rng, -0.5f, 0.5f); tvc[i] = rng_f32(&rng, -0.5f, 0.5f);
+        tku[i] = rng_f32(&rng, -0.5f, 0.5f); tvu[i] = rng_f32(&rng, -0.5f, 0.5f);
+    }
+    for (size_t i = 0u; i < (size_t)Tk * su; ++i) {
+        skc[i] = rng_f32(&rng, -0.5f, 0.5f); svc[i] = rng_f32(&rng, -0.5f, 0.5f);
+        sku[i] = rng_f32(&rng, -0.5f, 0.5f); svu[i] = rng_f32(&rng, -0.5f, 0.5f);
+    }
+    memset(kv, 0, sizeof(*kv));
+    kv->tk_cond_va = tkc_va; kv->tv_cond_va = tvc_va; kv->tk_uncond_va = tku_va; kv->tv_uncond_va = tvu_va;
+    kv->sk_cond_va = skc_va; kv->sv_cond_va = svc_va; kv->sk_uncond_va = sku_va; kv->sv_uncond_va = svu_va;
+
+    memset(vd, 0, sizeof(*vd));
+    vd->magic = Q4_AUD_ST3_SUBGRAPH_MAGIC; vd->version = Q4_AUD_ST3_SUBGRAPH_VERSION;
+    vd->t_lat = T_lat; vd->l_text = L; vd->tk_style = Tk;
+    vd->dim = D; vd->inter = inter; vd->c_lat = c_lat;
+    vd->n_blocks = 1u; vd->n_last_layers = 1u;
+    vd->proj_in_qtype = Q4_AUD_HMX_QT_Q8_0_G32; vd->proj_out_qtype = Q4_AUD_HMX_QT_Q8_0_G32;
+    vd->dt = 0.2f; vd->w_cond = 4.0f; vd->w_uncond = 3.0f;
+    vd->blocks_va = blocks_va; vd->last_layers_va = last_va;
+    vd->kv_table_va = kv_va; vd->proj_in_w_va = sq_q_va; vd->proj_out_w_va = sq_q_va;
+    vd->rope_theta_va = rt_va;
+    vd->v_cond_va = vc_va; vd->v_uncond_va = vu_va;
+    vd->h_va = h_va; vd->tmp_c_va = tc_va; vd->tmp_i_va = ti_va;
+    vd->q_scratch_va = qs_va; vd->ctx_scratch_va = cs_va; vd->scores_scratch_va = sc_va;
+
+    /* Run A: 5 legacy unbatched single-step RPCs */
+    _Atomic bool ab = false;
+    atomic_store(&sim.ve_calls, 0ULL);
+    for (uint32_t s = 0u; s < n_steps; ++s) {
+        vd->flags           = 0u;
+        vd->reserved_u64[0] = 0ULL;
+        vd->xt_inout_va     = xt1_va;
+        vd->t_add_va        = ta_va + (uint64_t)s * (uint64_t)D * sizeof(float);
+        CHECK(q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt1_va, &ab) == 0, "WaveV1 unbatched VE step");
+    }
+    const uint64_t rpcs_unbatched = atomic_load(&sim.ve_calls);
+
+    /* Run B: 1 fused multi-step CFG-batched RPC */
+    atomic_store(&sim.ve_calls, 0ULL);
+    vd->flags           = Q4_AUD_HMX_FLAG_CFG2_BATCHED;
+    vd->reserved_u64[0] = (uint64_t)n_steps;
+    vd->xt_inout_va     = xt2_va;
+    vd->t_add_va        = ta_va;
+    const int brc = q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab);
+    const uint64_t rpcs_batched = atomic_load(&sim.ve_calls);
+
+    float max_err = 0.0f;
+    for (size_t i = 0u; i < (size_t)T_lat * c_lat; ++i) {
+        float d = fabsf(xt_ref[i] - xt_bat[i]);
+        if (d > max_err) max_err = d;
+    }
+    const double snr = compute_snr_db(xt_ref, xt_bat, (size_t)T_lat * c_lat);
+    printf("  VE 5-step: unbatched=%llu RPCs vs CFG2-batched=%llu RPC | max_err=%.2e SNR=%.2f dB\n",
+           (unsigned long long)rpcs_unbatched, (unsigned long long)rpcs_batched, (double)max_err, snr);
+    CHECK(brc == 0 && rpcs_unbatched == 5ULL && rpcs_batched == 1ULL && max_err < 1e-4f && snr >= 80.0,
+          "WaveV1 1-RPC multi-step CFG2 VE matches 5-RPC unbatched (max_err < 1e-4, SNR >= 80 dB)");
+
+    /* Run C: Barge-in abort mid multi-step loop returns ABORTED (-15) */
+    atomic_store(&sim.force_abort_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+    const int arc = q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab);
+    CHECK(arc == -15, "WaveV1 multi-step CFG2 VE honors <1ms barge-in abort (-15)");
+
+    q4_hyp_audio_wgt_bank_destroy(sb);
+    q4_hyp_audio_wgt_bank_destroy(wb);
+    q4_hyp_host_audio_runtime_release();
+    q4_hyp_host_audio_runtime_set_test_transport(NULL, NULL, 0u);
+    dsp_sim_destroy(&sim);
+    free(dw_kc); free(dw_b); free(nw); free(nb); free(gam);
+    free(pw1_f); free(pw1_b); free(pw2_f); free(pw2_b); free(sq_f); free(sq_b);
+    free(pw1_q); free(pw2_q); free(sq_q);
+}
+
 int main(int argc, char **argv) {
     const char *st3_path  = NULL;
     const char *st3_wav   = NULL;
@@ -1366,6 +1583,7 @@ int main(int argc, char **argv) {
     test_st3_fused_subgraphs_and_abort();
     test_arabic_tts_ctrl_parser();
     test_issue_328_regressions();
+    test_v421_wave_v1_ve_cfg2_multistep_parity();
 
     if (st3_path)  test_real_supertonic3_parity(st3_path, st3_wav);
     if (q4st_path && q4st_wav) test_real_smart_turn(q4st_path, q4st_wav);

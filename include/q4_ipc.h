@@ -512,6 +512,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_AUD_HMX_FLAG_AUTO_LEASE     (1u << 4) /* Acquire/release temporary modality lease around single op */
 #define Q4_AUD_HMX_FLAG_ROPE_NEOX      (1u << 5) /* Apply NeoX RoPE inside MHSA (cos/sin in aux) */
 #define Q4_AUD_HMX_FLAG_IO_COHERENT    (1u << 6) /* Verified hardware IO-coherent DMA-BUF (skip redundant DDR dcache sync) */
+#define Q4_AUD_HMX_FLAG_CFG2_BATCHED   (1u << 7) /* Supertonic-3 VE CFG-batched M=2*T_lat (-50% DDR weight reads) */
 
 #define Q4_AUD_ST3_SUBGRAPH_MAGIC      0x47335453u /* "ST3G" LE */
 #define Q4_AUD_ST3_SUBGRAPH_VERSION    1u
@@ -672,9 +673,9 @@ typedef struct q4_audio_st3_ve_step_desc_s {
     uint64_t v_cond_va;              /* @152 [T_lat, c_lat] FP32 scratch */
     uint64_t v_uncond_va;            /* @160 [T_lat, c_lat] FP32 scratch */
     uint64_t rope_theta_va;          /* @168 [t_dh / 2] FP32 */
-    uint64_t t_add_va;               /* @176 [n_blocks, dim] FP32 precomputed time_add */
+    uint64_t t_add_va;               /* @176 [n_steps, n_blocks, dim] FP32 precomputed time_add */
     uint64_t scores_scratch_va;      /* @184 [n_workers * max(l_text, tk_style)] FP32 scratch */
-    uint64_t reserved_u64[8];        /* @192..255 */
+    uint64_t reserved_u64[8];        /* @192..255 [0]=n_steps (0/1=single step; >=2=fused multi-step ODE loop) */
 } q4_audio_st3_ve_step_desc_t;
 
 Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_ve_step_desc_t) == 256, "q4_audio_st3_ve_step_desc_t must be 256 bytes");

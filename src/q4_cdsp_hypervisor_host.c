@@ -3343,19 +3343,25 @@ static int st3_npu_run_ve_all_steps_pinned(q4_st3_npu_session_t *sess,
     const uint32_t t_dh   = sess->ve_tattn_units / sess->ve_tattn_heads;
     const uint32_t s_max  = (L_text > Tk_style) ? L_text : Tk_style;
 
-    const size_t xt_b     = (size_t)T_lat * (size_t)c_lat * sizeof(float);
-    const size_t h_b      = (size_t)T_lat * (size_t)D * sizeof(float);
-    const size_t ti_b     = (size_t)T_lat * (size_t)inter * sizeof(float);
-    const size_t tkv_b    = (size_t)L_text * (size_t)sess->ve_tattn_units * sizeof(float);
-    const size_t skv_b    = (size_t)Tk_style * (size_t)sess->ve_sattn_units * sizeof(float);
-    const size_t rope_b   = (size_t)(t_dh >> 1) * sizeof(float);
+    if (total_steps == 0u || total_steps > 64u) {
+        return Q4_ST3_NPU_UNAVAIL;
+    }
+
+    const size_t xt_b        = (size_t)T_lat * (size_t)c_lat * sizeof(float);
+    const size_t h_b         = (size_t)T_lat * (size_t)D * sizeof(float);
+    const size_t h2_b        = 2u * h_b;
+    const size_t ti_b        = (size_t)T_lat * (size_t)inter * sizeof(float);
+    const size_t ti2_b       = 2u * ti_b;
+    const size_t tkv_b       = (size_t)L_text * (size_t)sess->ve_tattn_units * sizeof(float);
+    const size_t skv_b       = (size_t)Tk_style * (size_t)sess->ve_sattn_units * sizeof(float);
+    const size_t rope_b      = (size_t)(t_dh >> 1) * sizeof(float);
     const size_t tadd_step_b = (size_t)nb * (size_t)D * sizeof(float);
     const size_t tadd_all_b  = (size_t)total_steps * tadd_step_b;
-    const size_t scores_b = 16u * (size_t)s_max * sizeof(float);
+    const size_t scores_b    = 16u * (size_t)s_max * sizeof(float);
 
     const size_t need = sizeof(q4_audio_st3_ve_step_desc_t) +
                         (size_t)nb * sizeof(q4_audio_st3_ve_kv_t) +
-                        3u * xt_b + 4u * h_b + ti_b +
+                        3u * xt_b + 4u * h2_b + ti2_b +
                         (size_t)nb * (4u * tkv_b + 4u * skv_b) +
                         rope_b + tadd_all_b + scores_b + 65536u;
     if (!st3_npu_ensure_scratch_pinned(sess, need)) {
@@ -3373,11 +3379,11 @@ static int st3_npu_run_ve_all_steps_pinned(q4_st3_npu_session_t *sess,
     q4_audio_st3_ve_kv_t *kvt =
         (q4_audio_st3_ve_kv_t *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)nb * sizeof(*kvt), 128u, &kvt_va);
     float *xt_buf = (float *)q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &xt_va);
-    void  *h_buf  = q4_hyp_audio_wgt_bank_alloc(sb, h_b, 128u, &h_va);
-    void  *tc_buf = q4_hyp_audio_wgt_bank_alloc(sb, h_b, 128u, &tmpc_va);
-    void  *ti_buf = q4_hyp_audio_wgt_bank_alloc(sb, ti_b, 128u, &tmpi_va);
-    void  *qs_buf = q4_hyp_audio_wgt_bank_alloc(sb, h_b, 128u, &qscr_va);
-    void  *cs_buf = q4_hyp_audio_wgt_bank_alloc(sb, h_b, 128u, &cscr_va);
+    void  *h_buf  = q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &h_va);
+    void  *tc_buf = q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &tmpc_va);
+    void  *ti_buf = q4_hyp_audio_wgt_bank_alloc(sb, ti2_b, 128u, &tmpi_va);
+    void  *qs_buf = q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &qscr_va);
+    void  *cs_buf = q4_hyp_audio_wgt_bank_alloc(sb, h2_b, 128u, &cscr_va);
     void  *vc_buf = q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &vc_va);
     void  *vu_buf = q4_hyp_audio_wgt_bank_alloc(sb, xt_b, 128u, &vu_va);
     void  *ss_buf = q4_hyp_audio_wgt_bank_alloc(sb, scores_b, 128u, &sscr_va);
@@ -3428,6 +3434,7 @@ static int st3_npu_run_ve_all_steps_pinned(q4_st3_npu_session_t *sess,
     desc->dt                = dt;
     desc->w_cond            = w_cond;
     desc->w_uncond          = w_uncond;
+    desc->flags             = Q4_AUD_HMX_FLAG_CFG2_BATCHED;
     desc->blocks_va         = sess->ve_blocks_va;
     desc->last_layers_va    = sess->ve_last_va;
     desc->kv_table_va       = kvt_va;
@@ -3444,23 +3451,18 @@ static int st3_npu_run_ve_all_steps_pinned(q4_st3_npu_session_t *sess,
     desc->rope_theta_va     = rope_va;
     desc->scores_scratch_va = sscr_va;
     desc->t_add_va          = tadd_va;
+    desc->reserved_u64[0]   = (uint64_t)total_steps;
     aud_wgt_bank_cpu_write_end(sb);
 
-    for (uint32_t step = 0u; step < total_steps; ++step) {
-        if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
-            return Q4_ST3_NPU_ABORTED;
-        }
-        if (step > 0u) {
-            aud_wgt_bank_cpu_write_begin(sb);
-            desc->t_add_va = tadd_va + (uint64_t)step * (uint64_t)tadd_step_b;
-            aud_wgt_bank_cpu_write_end(sb);
-        }
-        const int brc = q4_hyp_host_audio_bridge_st3_ve_step(sess->bridge, desc_va, xt_va, abort_opt);
-        if (brc == Q4_HYP_BRIDGE_ABORTED)     return Q4_ST3_NPU_ABORTED;
-        if (brc == Q4_HYP_BRIDGE_PREEMPTED)   return Q4_ST3_NPU_PREEMPT;
-        if (brc == Q4_HYP_BRIDGE_UNSUPPORTED) return Q4_ST3_NPU_UNSUPPORTED;
-        if (brc != Q4_HYP_BRIDGE_OK)          return Q4_ST3_NPU_UNAVAIL;
+    if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
+        return Q4_ST3_NPU_ABORTED;
     }
+    /* Fused multi-step CFG-batched VE ODE execution (5 -> 1 FastRPC call, -50% DDR weight reads!) */
+    const int brc = q4_hyp_host_audio_bridge_st3_ve_step(sess->bridge, desc_va, xt_va, abort_opt);
+    if (brc == Q4_HYP_BRIDGE_ABORTED)     return Q4_ST3_NPU_ABORTED;
+    if (brc == Q4_HYP_BRIDGE_PREEMPTED)   return Q4_ST3_NPU_PREEMPT;
+    if (brc == Q4_HYP_BRIDGE_UNSUPPORTED) return Q4_ST3_NPU_UNSUPPORTED;
+    if (brc != Q4_HYP_BRIDGE_OK)          return Q4_ST3_NPU_UNAVAIL;
 
     aud_wgt_bank_cpu_read_begin(sb);
     memcpy(xt_inout, xt_buf, xt_b);

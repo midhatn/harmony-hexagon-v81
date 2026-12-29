@@ -26,6 +26,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,10 +188,10 @@ typedef struct coh2_dec_layer_s {
 } coh2_dec_layer_t;
 
 typedef struct coh2_cache_s {
-    float                         *pre_w0, *pre_b0;
-    float                         *pre_w2, *pre_b2;
+    float                         *pre_w0, *pre_w0_t, *pre_b0;
+    float                         *pre_w2, *pre_w2_t, *pre_b2;
     float                         *pre_w3, *pre_b3;
-    float                         *pre_w5, *pre_b5;
+    float                         *pre_w5, *pre_w5_t, *pre_b5;
     float                         *pre_w6, *pre_b6;
     const q4_audio_tensor_entry_t *pre_out_w;
     const uint8_t                 *pre_out_data;
@@ -206,17 +207,108 @@ typedef struct coh2_cache_s {
     float                         *dec_final_norm;
     coh2_dec_layer_t              *dec_layers;
     uint32_t                       n_dec_layers;
+    /* Immutable precomputed NeoX RoPE cos/sin tables (read-only after open -> TSan-clean) */
+    float                         *enc_rope_cos;
+    float                         *enc_rope_sin;
+    uint32_t                       enc_rope_max_pos;
+    float                         *dec_rope_cos;
+    float                         *dec_rope_sin;
+    uint32_t                       dec_rope_max_pos;
     bool                           ready;
 } coh2_cache_t;
 
+/* Reusable per-ctx Encoder scratch arena (eliminates 11 per-chunk malloc/free pairs) */
+typedef struct coh2_enc_scratch_s {
+    float   *xn;
+    float   *tmp_d;
+    float   *q_buf;
+    float   *k_buf;
+    float   *v_buf;
+    float   *ctx_b;
+    float   *scores_all;
+    float   *gate_b;
+    float   *up_b;
+    float   *pw1_b;
+    float   *dw_b;
+    uint32_t T_cap;
+    int      nt_cap;
+} coh2_enc_scratch_t;
+
+/* Reusable per-ctx Decoder batch workspace (eliminates 9 per-batch malloc/free pairs) */
+typedef struct coh2_dec_batch_ws_s {
+    float   *xn;
+    float   *q;
+    float   *k;
+    float   *v;
+    float   *att;
+    float   *proj;
+    float   *scores;
+    float   *gate;
+    float   *up;
+    uint32_t tok_cap;
+    uint32_t sc_cap;
+    int      nt_cap;
+} coh2_dec_batch_ws_t;
+
+/* Reusable per-ctx Decoder top-level arena (eliminates 15 per-chunk malloc/free pairs) */
+typedef struct coh2_dec_arena_s {
+    float              *sa_k;
+    float              *sa_v;
+    float              *ws_xn;
+    float              *ws_q;
+    float              *ws_k;
+    float              *ws_v;
+    float              *ws_att;
+    float              *ws_proj;
+    float              *ws_scores;
+    float              *ws_gate;
+    float              *ws_up;
+    float              *h_cur;
+    float              *h_norm;
+    float              *h_batch;
+    float              *logits;
+    uint32_t           *gids;
+    uint32_t            max_seq_cap;
+    uint32_t            max_sc_cap;
+    uint32_t            batch_rows_cap;
+    int                 ws_nt_cap;
+    coh2_dec_batch_ws_t bws;
+} coh2_dec_arena_t;
+
+/* < 24 KiB Model-Free Online Session Token-Map (Trigram -> up to 4 exact BPE tokens)
+ * for lossless greedy-verified speculative decoding (0% WER / 0% Sacred Quran drift). */
+#define COH2_SPEC_SLOTS 1024u
+#define COH2_SPEC_MAX_K 4u
+
+typedef struct coh2_spec_slot_s {
+    uint64_t key;
+    uint32_t cand[COH2_SPEC_MAX_K];
+    uint8_t  len;
+    uint8_t  conf;
+    uint16_t pad;
+} coh2_spec_slot_t;
+
+typedef struct coh2_spec_table_s {
+    coh2_spec_slot_t slots[COH2_SPEC_SLOTS];
+} coh2_spec_table_t;
+
 struct q4_asr_cohere2_ctx_s {
-    q4_audio_file_t *file;
-    coh2_cfg_t       cfg;
-    coh2_vocab_t     vocab;
-    coh2_cache_t     cache;
-    float           *fb;     /* [n_mel_bins, n_fft/2 + 1] or NULL */
-    float           *window; /* [win_length] or NULL */
-    int              n_threads;
+    q4_audio_file_t   *file;
+    coh2_cfg_t         cfg;
+    coh2_vocab_t       vocab;
+    coh2_cache_t       cache;
+    float             *fb;     /* [n_mel_bins, n_fft/2 + 1] or NULL */
+    float             *window; /* [win_length] or NULL */
+    int                n_threads;
+    pthread_mutex_t    enc_scratch_mu;
+    bool               enc_scratch_mu_init;
+    coh2_enc_scratch_t enc_scratch;
+    pthread_mutex_t    dec_arena_mu;
+    bool               dec_arena_mu_init;
+    coh2_dec_arena_t   dec_arena;
+    pthread_mutex_t    spec_mu;
+    bool               spec_mu_init;
+    coh2_spec_table_t  spec_tbl;
 };
 
 /* =========================================================================
@@ -751,6 +843,57 @@ static inline void coh2_mul_add_vec_f32(float *dst, const float *a, const float 
 #endif
 }
 
+typedef struct coh2_add_par_ctx_s {
+    float       *dst;
+    const float *src;
+    float        scale;
+    size_t       n;
+} coh2_add_par_ctx_t;
+
+static void coh2_add_inplace_worker(void *vctx, int tid, int nt) {
+    const coh2_add_par_ctx_t *p = (const coh2_add_par_ctx_t *)vctx;
+    const size_t i0 = ((p->n * (size_t)tid) / (size_t)nt) & ~(size_t)3u;
+    const size_t i1 = (tid + 1 == nt) ? p->n : (((p->n * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)3u);
+    if (i0 < i1) coh2_add_inplace_f32(p->dst + i0, p->src + i0, i1 - i0);
+}
+
+static void coh2_add_scaled_worker(void *vctx, int tid, int nt) {
+    const coh2_add_par_ctx_t *p = (const coh2_add_par_ctx_t *)vctx;
+    const size_t i0 = ((p->n * (size_t)tid) / (size_t)nt) & ~(size_t)3u;
+    const size_t i1 = (tid + 1 == nt) ? p->n : (((p->n * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)3u);
+    if (i0 < i1) coh2_add_scaled_f32(p->dst + i0, p->src + i0, p->scale, i1 - i0);
+}
+
+static inline void coh2_add_inplace_par_f32(float *dst, const float *src, size_t n, int n_threads) {
+    if (n_threads > 1 && n >= 32768u) {
+        coh2_add_par_ctx_t pc = { dst, src, 1.0f, n };
+        q4_aud_parallel_for(coh2_add_inplace_worker, &pc, n_threads);
+        return;
+    }
+    coh2_add_inplace_f32(dst, src, n);
+}
+
+static inline void coh2_add_scaled_par_f32(float *dst, const float *src, float scale, size_t n, int n_threads) {
+    if (n_threads > 1 && n >= 32768u) {
+        coh2_add_par_ctx_t pc = { dst, src, scale, n };
+        q4_aud_parallel_for(coh2_add_scaled_worker, &pc, n_threads);
+        return;
+    }
+    coh2_add_scaled_f32(dst, src, scale, n);
+}
+
+static inline void coh2_apply_rope_cached(float *x, uint32_t n_tok, uint32_t pos_offset,
+                                          uint32_t n_heads, uint32_t head_dim, float theta,
+                                          const float *cos_tbl, const float *sin_tbl,
+                                          uint32_t tbl_max_pos) {
+    if (cos_tbl && sin_tbl && (uint64_t)pos_offset + (uint64_t)n_tok <= (uint64_t)tbl_max_pos) {
+        q4_aud_apply_rope_neox_table(x, n_tok, pos_offset, n_heads, head_dim,
+                                     cos_tbl, sin_tbl, tbl_max_pos);
+        return;
+    }
+    q4_aud_apply_rope_neox(x, n_tok, pos_offset, n_heads, head_dim, theta);
+}
+
 static void coh2_rmsnorm_per_head(float *x,
                                   const float *gamma,
                                   uint32_t n_tok,
@@ -762,116 +905,72 @@ static void coh2_rmsnorm_per_head(float *x,
     q4_aud_rmsnorm(x, gamma, x, rows, head_dim, eps);
 }
 
-/* Parallel 2D Conv: [C_in, H, W] -> [C_out, H_o, W_o], k=3, s=2, p=1 + optional NEON SiLU */
-typedef struct coh2_conv2d_ctx_s {
-    const float *in;
-    const float *w;
-    const float *b;
-    float       *out;
-    uint32_t     c_in;
+/* NHWC Parallel 2D Conv (c_in==1 stem or depthwise C->C), k=3, s=2, p=1 + optional NEON SiLU.
+ * Eliminates 4 intermediate NCHW<->NHWC transposes & 4 calloc/free pairs in pre_encode! */
+typedef struct coh2_conv2d_nhwc_ctx_s {
+    const float *in;    /* [H_in, W_in] (c_in=1) or [H_in, W_in, C] (depthwise) */
+    const float *wt;    /* transposed [9, C] for unit-stride NEON FMA across C */
+    const float *b;     /* [C] or NULL */
+    float       *out;   /* [H_out, W_out, C] */
     uint32_t     h_in;
     uint32_t     w_in;
-    uint32_t     c_out;
+    uint32_t     C;
     uint32_t     h_out;
     uint32_t     w_out;
     bool         depthwise;
-} coh2_conv2d_ctx_t;
+} coh2_conv2d_nhwc_ctx_t;
 
-static void coh2_conv2d_worker(void *vctx, int tid, int nt) {
-    const coh2_conv2d_ctx_t *p = (const coh2_conv2d_ctx_t *)vctx;
-    const uint32_t oc0 = (uint32_t)(((uint64_t)p->c_out * (uint64_t)tid) / (uint64_t)nt);
-    const uint32_t oc1 = (uint32_t)(((uint64_t)p->c_out * (uint64_t)(tid + 1)) / (uint64_t)nt);
-    for (uint32_t oc = oc0; oc < oc1; oc++) {
-        const float bv = p->b ? p->b[oc] : 0.0f;
-        const uint32_t ic_start = p->depthwise ? oc : 0u;
-        const uint32_t ic_end   = p->depthwise ? (oc + 1u) : p->c_in;
-        const uint32_t w_c_in   = p->depthwise ? 1u : p->c_in;
-        const float *w_oc = p->w + (size_t)oc * w_c_in * 9u;
-        float *o_oc = p->out + (size_t)oc * p->h_out * p->w_out;
-
-        for (uint32_t oh = 0u; oh < p->h_out; oh++) {
-            const int ih0 = (int)oh * 2 - 1;
-            float *o_row = o_oc + (size_t)oh * p->w_out;
-            for (uint32_t ow = 0u; ow < p->w_out; ow++) {
-                const int iw0 = (int)ow * 2 - 1;
-                float acc = bv;
-                for (uint32_t ic = ic_start; ic < ic_end; ic++) {
-                    const float *in_ic = p->in + (size_t)ic * p->h_in * p->w_in;
-                    const float *wk    = w_oc + (size_t)(p->depthwise ? 0u : ic) * 9u;
-                    for (int kh = 0; kh < 3; kh++) {
-                        const int ih = ih0 + kh;
-                        if (ih < 0 || ih >= (int)p->h_in) continue;
-                        const float *in_row = in_ic + (size_t)ih * p->w_in;
-                        for (int kw = 0; kw < 3; kw++) {
-                            const int iw = iw0 + kw;
-                            if (iw < 0 || iw >= (int)p->w_in) continue;
-                            acc += in_row[iw] * wk[kh * 3 + kw];
-                        }
+static void coh2_conv2d_nhwc_worker(void *vctx, int tid, int nt) {
+    const coh2_conv2d_nhwc_ctx_t *p = (const coh2_conv2d_nhwc_ctx_t *)vctx;
+    const uint32_t oh0 = (uint32_t)(((uint64_t)p->h_out * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t oh1 = (uint32_t)(((uint64_t)p->h_out * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    const uint32_t C = p->C;
+    for (uint32_t oh = oh0; oh < oh1; oh++) {
+        const int ih0 = (int)oh * 2 - 1;
+        for (uint32_t ow = 0u; ow < p->w_out; ow++) {
+            const int iw0 = (int)ow * 2 - 1;
+            float *dst = p->out + ((size_t)oh * p->w_out + ow) * C;
+            if (p->b) memcpy(dst, p->b, (size_t)C * sizeof(float));
+            else      memset(dst, 0,    (size_t)C * sizeof(float));
+            for (int kh = 0; kh < 3; kh++) {
+                const int ih = ih0 + kh;
+                if (ih < 0 || ih >= (int)p->h_in) continue;
+                for (int kw = 0; kw < 3; kw++) {
+                    const int iw = iw0 + kw;
+                    if (iw < 0 || iw >= (int)p->w_in) continue;
+                    const float *wk = p->wt + (size_t)(kh * 3 + kw) * C;
+                    if (p->depthwise) {
+                        const float *src = p->in + ((size_t)ih * p->w_in + (size_t)iw) * C;
+                        coh2_mul_add_vec_f32(dst, src, wk, C);
+                    } else {
+                        const float v = p->in[(size_t)ih * p->w_in + (size_t)iw];
+                        coh2_axpy_f32(dst, wk, v, C);
                     }
                 }
-                o_row[ow] = acc;
             }
         }
     }
 }
 
-static void coh2_conv2d_k3s2p1(const float *in,
-                               uint32_t c_in, uint32_t h_in, uint32_t w_in,
-                               const float *w, const float *b,
-                               uint32_t c_out, bool depthwise, bool apply_silu,
-                               float *out, uint32_t h_out, uint32_t w_out,
-                               int n_threads) {
-    coh2_conv2d_ctx_t ctx = { in, w, b, out, c_in, h_in, w_in, c_out, h_out, w_out, depthwise };
-    if (n_threads > 1 && c_out >= 4u && (size_t)c_out * h_out * w_out >= 16384u) {
-        q4_aud_parallel_for(coh2_conv2d_worker, &ctx, n_threads);
+static void coh2_conv2d_nhwc_k3s2p1(const float *in,
+                                    uint32_t h_in, uint32_t w_in,
+                                    const float *wt, const float *b,
+                                    uint32_t C, bool depthwise, bool apply_silu,
+                                    float *out, uint32_t h_out, uint32_t w_out,
+                                    int n_threads) {
+    coh2_conv2d_nhwc_ctx_t ctx = { in, wt, b, out, h_in, w_in, C, h_out, w_out, depthwise };
+    if (n_threads > 1 && h_out >= 4u && (size_t)C * h_out * w_out >= 16384u) {
+        q4_aud_parallel_for(coh2_conv2d_nhwc_worker, &ctx, n_threads);
     } else {
-        coh2_conv2d_worker(&ctx, 0, 1);
+        coh2_conv2d_nhwc_worker(&ctx, 0, 1);
     }
     if (apply_silu) {
-        q4_aud_silu_inplace(out, (size_t)c_out * h_out * w_out);
-    }
-}
-
-/* Pointwise 1x1 2D Conv: [C, H, W] -> [C, H, W] + bias + SiLU */
-static void coh2_conv2d_pw1x1_silu(const float *in,
-                                   uint32_t C, uint32_t H, uint32_t W,
-                                   const float *w, const float *b,
-                                   float *out, int n_threads) {
-    /* Transpose [C, HW] -> [HW, C], call q4_aud_gemm(F32, HW, C, C), SiLU, transpose back */
-    const uint32_t hw = H * W;
-    if (C == 0u || hw == 0u) return;
-    float *xt = (float *)calloc((size_t)hw * C, sizeof(float));
-    float *yt = (float *)calloc((size_t)hw * C, sizeof(float));
-    if (xt && yt) {
-        for (uint32_t c = 0u; c < C; c++) {
-            const float *src = in + (size_t)c * hw;
-            for (uint32_t p = 0u; p < hw; p++) xt[(size_t)p * C + c] = src[p];
-        }
-        q4_aud_gemm((const uint8_t *)w, Q4_AUD_QT_F32, hw, C, C, b, xt, yt, n_threads);
-        q4_aud_silu_inplace(yt, (size_t)hw * C);
-        for (uint32_t c = 0u; c < C; c++) {
-            float *dst = out + (size_t)c * hw;
-            for (uint32_t p = 0u; p < hw; p++) dst[p] = yt[(size_t)p * C + c];
-        }
-        free(xt); free(yt);
-        return;
-    }
-    free(xt); free(yt);
-    /* OOM-safe fallback */
-    for (uint32_t oc = 0u; oc < C; oc++) {
-        const float bv = b ? b[oc] : 0.0f;
-        const float *w_oc = w + (size_t)oc * C;
-        float *o_oc = out + (size_t)oc * hw;
-        for (uint32_t p = 0u; p < hw; p++) {
-            float acc = bv;
-            for (uint32_t ic = 0u; ic < C; ic++) acc += w_oc[ic] * in[(size_t)ic * hw + p];
-            o_oc[p] = acc / (1.0f + expf(-acc));
-        }
+        q4_aud_silu_inplace(out, (size_t)C * h_out * w_out);
     }
 }
 
 /* =========================================================================
- * 3. Pre-Encode (2x/4x/8x dw_striding) + FastConformer Encoder
+ * 3. Pre-Encode (2x/4x/8x NHWC dw_striding) + FastConformer Encoder
  * ========================================================================= */
 
 static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
@@ -890,17 +989,22 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     else if (c->subsampling_factor <= 4u) n_stages = 2u;
     else                                  n_stages = 3u;
 
-    if (!cc->pre_w0 || !cc->pre_out_w || !cc->pre_out_data ||
-        (n_stages >= 2u && (!cc->pre_w2 || !cc->pre_w3)) ||
-        (n_stages >= 3u && (!cc->pre_w5 || !cc->pre_w6))) {
+    if (!cc->pre_w0_t || !cc->pre_out_w || !cc->pre_out_data ||
+        (n_stages >= 2u && (!cc->pre_w2_t || !cc->pre_w3)) ||
+        (n_stages >= 3u && (!cc->pre_w5_t || !cc->pre_w6))) {
         return Q4_AUD_ERR_NOTFOUND;
     }
 
     const uint32_t min_T0 = (1u << n_stages);
     const uint32_t T0 = (T_mel < min_T0) ? min_T0 : T_mel;
-    float *in0 = (float *)calloc((size_t)T0 * F0, sizeof(float));
-    if (!in0) return Q4_AUD_ERR_OOM;
-    memcpy(in0, mel_tm, (size_t)T_mel * F0 * sizeof(float));
+    float *in0 = NULL;
+    const float *in0_ptr = mel_tm;
+    if (T0 != T_mel) {
+        in0 = (float *)calloc((size_t)T0 * F0, sizeof(float));
+        if (!in0) return Q4_AUD_ERR_OOM;
+        memcpy(in0, mel_tm, (size_t)T_mel * F0 * sizeof(float));
+        in0_ptr = in0;
+    }
 
     const uint32_t T1 = (T0 + 2u - 3u) / 2u + 1u;
     const uint32_t F1 = (F0 + 2u - 3u) / 2u + 1u;
@@ -909,11 +1013,12 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t T3 = (n_stages >= 3u) ? ((T2 + 2u - 3u) / 2u + 1u) : T2;
     const uint32_t F3 = (n_stages >= 3u) ? ((F2 + 2u - 3u) / 2u + 1u) : F2;
 
-    float *y1  = (float *)calloc((size_t)C * T1 * F1, sizeof(float));
-    float *y2a = (n_stages >= 2u) ? (float *)calloc((size_t)C * T2 * F2, sizeof(float)) : NULL;
-    float *y2b = (n_stages >= 2u) ? (float *)calloc((size_t)C * T2 * F2, sizeof(float)) : NULL;
-    float *y3a = (n_stages >= 3u) ? (float *)calloc((size_t)C * T3 * F3, sizeof(float)) : NULL;
-    float *y3b = (n_stages >= 3u) ? (float *)calloc((size_t)C * T3 * F3, sizeof(float)) : NULL;
+    /* Ping-pong NHWC [T, F, C] buffers: y1 -> y2a -> y2b -> y3a -> y3b (0 extra PW transposes!) */
+    float *y1  = (float *)malloc((size_t)T1 * F1 * C * sizeof(float));
+    float *y2a = (n_stages >= 2u) ? (float *)malloc((size_t)T2 * F2 * C * sizeof(float)) : NULL;
+    float *y2b = (n_stages >= 2u) ? (float *)malloc((size_t)T2 * F2 * C * sizeof(float)) : NULL;
+    float *y3a = (n_stages >= 3u) ? (float *)malloc((size_t)T3 * F3 * C * sizeof(float)) : NULL;
+    float *y3b = (n_stages >= 3u) ? (float *)malloc((size_t)T3 * F3 * C * sizeof(float)) : NULL;
     float *flt = (float *)malloc((size_t)T3 * C * F3 * sizeof(float));
     float *enc = (float *)malloc((size_t)T3 * c->enc_dim * sizeof(float));
 
@@ -925,30 +1030,34 @@ static int coh2_run_pre_encode(const q4_asr_cohere2_ctx_t *ctx,
     }
 
     if (rc == Q4_AUD_OK) {
-        /* Stage 1 (2x): Conv2d(1, C, k=3, s=2, p=1) + parallel NEON SiLU */
-        coh2_conv2d_k3s2p1(in0, 1u, T0, F0, cc->pre_w0, cc->pre_b0, C, false, true, y1, T1, F1, ctx->n_threads);
+        /* Stage 1 (2x): Conv2d(1, C, k=3, s=2, p=1) in NHWC [T1, F1, C] + parallel NEON SiLU */
+        coh2_conv2d_nhwc_k3s2p1(in0_ptr, T0, F0, cc->pre_w0_t, cc->pre_b0, C, false, true, y1, T1, F1, ctx->n_threads);
         const float *final_y = y1;
         if (n_stages >= 2u) {
-            /* Stage 2 (4x): DW Conv2d(C, C, k=3, s=2, p=1) -> PW 1x1 + SiLU */
-            coh2_conv2d_k3s2p1(y1, C, T1, F1, cc->pre_w2, cc->pre_b2, C, true, false, y2a, T2, F2, ctx->n_threads);
-            coh2_conv2d_pw1x1_silu(y2a, C, T2, F2, cc->pre_w3, cc->pre_b3, y2b, ctx->n_threads);
+            /* Stage 2 (4x): NHWC DW Conv2d -> direct 0-transpose PW 1x1 F32 GEMM + SiLU */
+            coh2_conv2d_nhwc_k3s2p1(y1, T1, F1, cc->pre_w2_t, cc->pre_b2, C, true, false, y2a, T2, F2, ctx->n_threads);
+            q4_aud_gemm((const uint8_t *)cc->pre_w3, Q4_AUD_QT_F32, T2 * F2, C, C, cc->pre_b3, y2a, y2b, ctx->n_threads);
+            q4_aud_silu_inplace(y2b, (size_t)T2 * F2 * C);
             final_y = y2b;
         }
         if (n_stages >= 3u) {
-            /* Stage 3 (8x): DW Conv2d(C, C, k=3, s=2, p=1) -> PW 1x1 + SiLU */
-            coh2_conv2d_k3s2p1(y2b, C, T2, F2, cc->pre_w5, cc->pre_b5, C, true, false, y3a, T3, F3, ctx->n_threads);
-            coh2_conv2d_pw1x1_silu(y3a, C, T3, F3, cc->pre_w6, cc->pre_b6, y3b, ctx->n_threads);
+            /* Stage 3 (8x): NHWC DW Conv2d -> direct 0-transpose PW 1x1 F32 GEMM + SiLU */
+            coh2_conv2d_nhwc_k3s2p1(y2b, T2, F2, cc->pre_w5_t, cc->pre_b5, C, true, false, y3a, T3, F3, ctx->n_threads);
+            q4_aud_gemm((const uint8_t *)cc->pre_w6, Q4_AUD_QT_F32, T3 * F3, C, C, cc->pre_b6, y3a, y3b, ctx->n_threads);
+            q4_aud_silu_inplace(y3b, (size_t)T3 * F3 * C);
             final_y = y3b;
         }
 
-        /* Transpose [C, T3, F3] -> [T3, C * F3] (c outer, f inner) */
+        /* Flatten NHWC [T3, F3, C] -> [T3, C * F3] (c outer, f inner) */
         const uint32_t cf = C * F3;
         for (uint32_t t = 0u; t < T3; t++) {
-            float *dst = flt + (size_t)t * cf;
-            for (uint32_t ch = 0u; ch < C; ch++) {
-                memcpy(dst + (size_t)ch * F3,
-                       final_y + ((size_t)ch * T3 + t) * F3,
-                       (size_t)F3 * sizeof(float));
+            const float *src_t = final_y + (size_t)t * F3 * C;
+            float       *dst_t = flt     + (size_t)t * cf;
+            for (uint32_t f = 0u; f < F3; f++) {
+                const float *src_f = src_t + (size_t)f * C;
+                for (uint32_t ch = 0u; ch < C; ch++) {
+                    dst_t[(size_t)ch * F3 + f] = src_f[ch];
+                }
             }
         }
         rc = coh2_linear_cached(cc->pre_out_w, cc->pre_out_data, cc->pre_out_b, c->enc_dim, cf, flt, enc, T3, ctx->n_threads);
@@ -1078,6 +1187,35 @@ typedef struct coh2_glu_ctx_s {
     size_t       td;
 } coh2_glu_ctx_t;
 
+#if defined(__aarch64__)
+static inline float32x4_t coh2_exp_neg_f32x4(float32x4_t u) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t lim  = vdupq_n_f32(40.0f);
+    u = vmaxq_f32(u, zero);
+    const uint32x4_t under = vcgeq_f32(u, lim);
+    u = vminq_f32(u, lim);
+    const float32x4_t z = vmulq_f32(u, vdupq_n_f32(1.4426950408889634f));
+    const int32x4_t   k = vcvtq_s32_f32(vaddq_f32(z, vdupq_n_f32(0.5f)));
+    const float32x4_t r = vsubq_f32(vmulq_f32(vcvtq_f32_s32(k), vdupq_n_f32(0.6931471805599453f)), u);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.04166667f), r, vdupq_n_f32(0.00833333f));
+    p = vfmaq_f32(vdupq_n_f32(0.16666667f), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),        r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),        r, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),        r, p);
+    const float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(vsubq_s32(vdupq_n_s32(127), k), 23));
+    return vbslq_f32(under, zero, vmulq_f32(p, scale));
+}
+
+static inline float32x4_t coh2_sigmoid_f32x4(float32x4_t x) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    const float32x4_t e    = coh2_exp_neg_f32x4(vabsq_f32(x));
+    const float32x4_t spos = vdivq_f32(one, vaddq_f32(one, e));
+    const float32x4_t sneg = vmulq_f32(e, spos);
+    return vbslq_f32(vcgeq_f32(x, zero), spos, sneg);
+}
+#endif
+
 static void coh2_glu_worker(void *vctx, int tid, int nt) {
     const coh2_glu_ctx_t *g = (const coh2_glu_ctx_t *)vctx;
     const uint32_t t0 = (uint32_t)(((uint64_t)g->T * (uint64_t)tid) / (uint64_t)nt);
@@ -1088,7 +1226,15 @@ static void coh2_glu_worker(void *vctx, int tid, int nt) {
         if (t_off + D > g->td) break;
         const float *src = g->pw1_b + 2u * t_off;
         float *dst = g->out + t_off;
-        for (uint32_t d = 0u; d < D; d++) {
+        uint32_t d = 0u;
+#if defined(__aarch64__)
+        for (; d + 4u <= D; d += 4u) {
+            const float32x4_t a = vld1q_f32(src + d);
+            const float32x4_t b = vld1q_f32(src + d + D);
+            vst1q_f32(dst + d, vmulq_f32(a, coh2_sigmoid_f32x4(b)));
+        }
+#endif
+        for (; d < D; d++) {
             dst[d] = src[d] / (1.0f + expf(-src[d + D]));
         }
     }
@@ -1130,6 +1276,47 @@ static void coh2_dw1d_worker(void *vctx, int tid, int nt) {
     }
 }
 
+static void coh2_enc_scratch_free(coh2_enc_scratch_t *s) {
+    if (!s) return;
+    free(s->xn); free(s->tmp_d); free(s->q_buf); free(s->k_buf); free(s->v_buf);
+    free(s->ctx_b); free(s->scores_all); free(s->gate_b); free(s->up_b);
+    free(s->pw1_b); free(s->dw_b);
+    memset(s, 0, sizeof(*s));
+}
+
+static bool coh2_enc_scratch_ensure(coh2_enc_scratch_t *s,
+                                    uint32_t T,
+                                    uint32_t D,
+                                    uint32_t FFN,
+                                    int nt_mhsa) {
+    if (s->T_cap >= T && s->nt_cap >= nt_mhsa && s->xn) return true;
+    uint32_t new_T  = (T > s->T_cap) ? T : s->T_cap;
+    int      new_nt = (nt_mhsa > s->nt_cap) ? nt_mhsa : s->nt_cap;
+    if (new_T < 64u) new_T = 64u;
+    if (new_nt < 1)  new_nt = 1;
+    const size_t td = (size_t)new_T * (size_t)D;
+    coh2_enc_scratch_free(s);
+    s->xn         = (float *)malloc(td * sizeof(float));
+    s->tmp_d      = (float *)malloc(td * sizeof(float));
+    s->q_buf      = (float *)malloc(td * sizeof(float));
+    s->k_buf      = (float *)malloc(td * sizeof(float));
+    s->v_buf      = (float *)malloc(td * sizeof(float));
+    s->ctx_b      = (float *)malloc(td * sizeof(float));
+    s->scores_all = (float *)malloc((size_t)new_nt * new_T * sizeof(float));
+    s->gate_b     = (float *)malloc((size_t)new_T * FFN * sizeof(float));
+    s->up_b       = (float *)malloc((size_t)new_T * FFN * sizeof(float));
+    s->pw1_b      = (float *)malloc((2u * td) * sizeof(float));
+    s->dw_b       = (float *)malloc(td * sizeof(float));
+    if (!s->xn || !s->tmp_d || !s->q_buf || !s->k_buf || !s->v_buf || !s->ctx_b ||
+        !s->scores_all || !s->gate_b || !s->up_b || !s->pw1_b || !s->dw_b) {
+        coh2_enc_scratch_free(s);
+        return false;
+    }
+    s->T_cap  = new_T;
+    s->nt_cap = new_nt;
+    return true;
+}
+
 static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
                                const float *mel_tm,
                                uint32_t T_mel,
@@ -1166,24 +1353,34 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
     int nt_mhsa = (ctx->n_threads > 8) ? 8 : ((ctx->n_threads < 1) ? 1 : ctx->n_threads);
     if ((uint32_t)nt_mhsa > H) nt_mhsa = (int)H;
 
-    float *xn         = (float *)malloc(td * sizeof(float));
-    float *tmp_d      = (float *)malloc(td * sizeof(float));
-    float *q_buf      = (float *)malloc(td * sizeof(float));
-    float *k_buf      = (float *)malloc(td * sizeof(float));
-    float *v_buf      = (float *)malloc(td * sizeof(float));
-    float *ctx_b      = (float *)malloc(td * sizeof(float));
-    float *scores_all = (float *)malloc((size_t)nt_mhsa * T * sizeof(float));
-    float *gate_b     = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *up_b       = (float *)malloc((size_t)T * FFN * sizeof(float));
-    float *pw1_b      = (float *)malloc((2u * td) * sizeof(float));
-    float *dw_b       = (float *)malloc(td * sizeof(float));
+    q4_asr_cohere2_ctx_t *mctx = (q4_asr_cohere2_ctx_t *)(uintptr_t)ctx;
+    coh2_enc_scratch_t local_s;
+    memset(&local_s, 0, sizeof(local_s));
+    coh2_enc_scratch_t *es = &local_s;
+    bool borrowed_arena = false;
+    if (mctx->enc_scratch_mu_init && pthread_mutex_trylock(&mctx->enc_scratch_mu) == 0) {
+        borrowed_arena = true;
+        es = &mctx->enc_scratch;
+    }
 
-    if (!xn || !tmp_d || !q_buf || !k_buf || !v_buf || !ctx_b ||
-        !scores_all || !gate_b || !up_b || !pw1_b || !dw_b) {
-        free(x); free(xn); free(tmp_d); free(q_buf); free(k_buf); free(v_buf);
-        free(ctx_b); free(scores_all); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
+    if (!coh2_enc_scratch_ensure(es, T, D, FFN, nt_mhsa)) {
+        if (borrowed_arena) (void)pthread_mutex_unlock(&mctx->enc_scratch_mu);
+        else coh2_enc_scratch_free(&local_s);
+        free(x);
         return Q4_AUD_ERR_OOM;
     }
+
+    float *xn         = es->xn;
+    float *tmp_d      = es->tmp_d;
+    float *q_buf      = es->q_buf;
+    float *k_buf      = es->k_buf;
+    float *v_buf      = es->v_buf;
+    float *ctx_b      = es->ctx_b;
+    float *scores_all = es->scores_all;
+    float *gate_b     = es->gate_b;
+    float *up_b       = es->up_b;
+    float *pw1_b      = es->pw1_b;
+    float *dw_b       = es->dw_b;
 
     const float attn_scale = 1.0f / sqrtf((float)HD);
     const int   pad_k      = (int)(K / 2u);
@@ -1191,7 +1388,7 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
     for (uint32_t l = 0u; l < c->enc_layers && rc == Q4_AUD_OK; l++) {
         const coh2_enc_layer_t *L = &cc->enc_layers[l];
 
-        /* 1. Half-step SwiGLU ff1 (shared-A gate+up GEMM + NEON scaled residual) */
+        /* 1. Half-step SwiGLU ff1 (shared-A gate+up GEMM + parallel NEON scaled residual) */
         q4_aud_rmsnorm(x, L->norm_ff1, xn, T, D, eps);
 
         rc = coh2_run_encoder_swiglu_cached(
@@ -1200,9 +1397,9 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
             L->ff1_down_w, L->ff1_down_data, L->ff1_down_b,
             xn, gate_b, up_b, tmp_d, T, D, FFN, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        coh2_add_scaled_f32(x, tmp_d, fsc, td);
+        coh2_add_scaled_par_f32(x, tmp_d, fsc, td, ctx->n_threads);
 
-        /* 2. Multi-Head Self-Attention (shared-A QKV GEMM + per-head QK-RMSNorm + parallel SDPA) */
+        /* 2. Multi-Head Self-Attention (shared-A QKV GEMM + per-head QK-RMSNorm + cached RoPE + parallel SDPA) */
         q4_aud_rmsnorm(x, L->norm_attn, xn, T, D, eps);
 
         if (!L->attn_q_w || !L->attn_q_data || !L->attn_k_w || !L->attn_k_data ||
@@ -1243,8 +1440,10 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
         if (!L->attn_q_scale_folded) coh2_scale_inplace_f32(q_buf, td, attn_scale);
         if (L->attn_k_norm) coh2_rmsnorm_per_head(k_buf, L->attn_k_norm, T, H, HD, eps);
 
-        q4_aud_apply_rope_neox(q_buf, T, enc_pos_offset, H, HD, c->rope_theta);
-        q4_aud_apply_rope_neox(k_buf, T, enc_pos_offset, H, HD, c->rope_theta);
+        coh2_apply_rope_cached(q_buf, T, enc_pos_offset, H, HD, c->rope_theta,
+                               cc->enc_rope_cos, cc->enc_rope_sin, cc->enc_rope_max_pos);
+        coh2_apply_rope_cached(k_buf, T, enc_pos_offset, H, HD, c->rope_theta,
+                               cc->enc_rope_cos, cc->enc_rope_sin, cc->enc_rope_max_pos);
 
         /* q_buf already has 1/sqrt(HD) folded -> pass scale=1.0f to NPU MHSA */
         if (H * HD != D ||
@@ -1262,9 +1461,9 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
 
         rc = coh2_linear_cached(L->attn_o_w, L->attn_o_data, L->attn_o_b, D, D, ctx_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        coh2_add_inplace_f32(x, tmp_d, td);
+        coh2_add_inplace_par_f32(x, tmp_d, td, ctx->n_threads);
 
-        /* 3. Conformer Conv Module: norm -> pw1 -> parallel GLU -> parallel unit-stride NEON DW1D -> SiLU -> pw2 */
+        /* 3. Conformer Conv Module: norm -> pw1 -> parallel NEON GLU -> parallel unit-stride NEON DW1D -> SiLU -> pw2 */
         q4_aud_rmsnorm(x, L->norm_conv, xn, T, D, eps);
 
         rc = coh2_linear_cached(L->conv_pw1_w, L->conv_pw1_data, L->conv_pw1_b, 2u * D, D, xn, pw1_b, T, ctx->n_threads);
@@ -1291,7 +1490,7 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
 
         rc = coh2_linear_cached(L->conv_pw2_w, L->conv_pw2_data, L->conv_pw2_b, D, D, dw_b, tmp_d, T, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        coh2_add_inplace_f32(x, tmp_d, td);
+        coh2_add_inplace_par_f32(x, tmp_d, td, ctx->n_threads);
 
         /* 4. Half-step SwiGLU ff2 */
         q4_aud_rmsnorm(x, L->norm_ff2, xn, T, D, eps);
@@ -1302,15 +1501,18 @@ static int coh2_run_encoder_ex(const q4_asr_cohere2_ctx_t *ctx,
             L->ff2_down_w, L->ff2_down_data, L->ff2_down_b,
             xn, gate_b, up_b, tmp_d, T, D, FFN, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
-        coh2_add_scaled_f32(x, tmp_d, fsc, td);
+        coh2_add_scaled_par_f32(x, tmp_d, fsc, td, ctx->n_threads);
     }
 
     if (rc == Q4_AUD_OK) {
         q4_aud_rmsnorm(x, cc->enc_final_norm, x, T, D, eps);
     }
 
-    free(xn); free(tmp_d); free(q_buf); free(k_buf); free(v_buf);
-    free(ctx_b); free(scores_all); free(gate_b); free(up_b); free(pw1_b); free(dw_b);
+    if (borrowed_arena) {
+        (void)pthread_mutex_unlock(&mctx->enc_scratch_mu);
+    } else {
+        coh2_enc_scratch_free(&local_s);
+    }
 
     if (rc != Q4_AUD_OK) { free(x); return rc; }
     *out_enc = x;
@@ -1335,34 +1537,41 @@ typedef struct coh2_dec_caches_s {
 } coh2_dec_caches_t;
 
 typedef struct coh2_dec_ws_s {
-    float *xn;
-    float *q;
-    float *k;
-    float *v;
-    float *att;
-    float *proj;
-    float *scores; /* [max_grp_chunk * max_sc] */
-    float *gate;
-    float *up;
+    float   *xn;
+    float   *q;
+    float   *k;
+    float   *v;
+    float   *att;
+    float   *proj;
+    float   *scores; /* [nt_cap * 8 * max_sc] */
+    float   *gate;
+    float   *up;
     uint32_t max_sc;
+    int      nt_cap;
 } coh2_dec_ws_t;
 
-static bool coh2_dec_ws_alloc(coh2_dec_ws_t *ws, const coh2_cfg_t *c, uint32_t max_sc) {
+static bool coh2_dec_ws_alloc(coh2_dec_ws_t *ws, const coh2_cfg_t *c, uint32_t max_sc, int n_threads) {
     memset(ws, 0, sizeof(*ws));
-    const uint32_t D      = c->dec_dim;
-    const uint32_t Q_DIM  = c->dec_heads * c->dec_head_dim;
-    const uint32_t SA_DIM = c->dec_kv_heads * c->dec_head_dim;
-    const uint32_t FFN    = c->dec_ffn_dim;
+    if (!c || c->dec_dim == 0u || c->dec_heads == 0u || c->dec_heads > 256u ||
+        c->dec_kv_heads == 0u || c->dec_kv_heads > 256u ||
+        c->dec_head_dim == 0u || c->dec_head_dim > 1024u || c->dec_ffn_dim == 0u) {
+        return false;
+    }
+    const size_t   D      = (size_t)c->dec_dim;
+    const size_t   Q_DIM  = (size_t)c->dec_heads * (size_t)c->dec_head_dim;
+    const size_t   SA_DIM = (size_t)c->dec_kv_heads * (size_t)c->dec_head_dim;
+    const size_t   FFN    = (size_t)c->dec_ffn_dim;
     const uint32_t sc_len = (max_sc > 0u) ? max_sc : 1u;
-    ws->xn     = (float *)malloc((size_t)D * sizeof(float));
-    ws->q      = (float *)malloc((size_t)Q_DIM * sizeof(float));
-    ws->k      = (float *)malloc((size_t)SA_DIM * sizeof(float));
-    ws->v      = (float *)malloc((size_t)SA_DIM * sizeof(float));
-    ws->att    = (float *)malloc((size_t)Q_DIM * sizeof(float));
-    ws->proj   = (float *)malloc((size_t)D * sizeof(float));
-    ws->scores = (float *)malloc((size_t)8u * sc_len * sizeof(float));
-    ws->gate   = (float *)malloc((size_t)FFN * sizeof(float));
-    ws->up     = (float *)malloc((size_t)FFN * sizeof(float));
+    int nt = (n_threads > 8) ? 8 : ((n_threads < 1) ? 1 : n_threads);
+    ws->xn     = (float *)malloc(D * sizeof(float));
+    ws->q      = (float *)malloc(Q_DIM * sizeof(float));
+    ws->k      = (float *)malloc(SA_DIM * sizeof(float));
+    ws->v      = (float *)malloc(SA_DIM * sizeof(float));
+    ws->att    = (float *)malloc(Q_DIM * sizeof(float));
+    ws->proj   = (float *)malloc(D * sizeof(float));
+    ws->scores = (float *)malloc((size_t)nt * 8u * sc_len * sizeof(float));
+    ws->gate   = (float *)malloc(FFN * sizeof(float));
+    ws->up     = (float *)malloc(FFN * sizeof(float));
     if (!ws->xn || !ws->q || !ws->k || !ws->v || !ws->att ||
         !ws->proj || !ws->scores || !ws->gate || !ws->up) {
         free(ws->xn); free(ws->q); free(ws->k); free(ws->v); free(ws->att);
@@ -1371,6 +1580,7 @@ static bool coh2_dec_ws_alloc(coh2_dec_ws_t *ws, const coh2_cfg_t *c, uint32_t m
         return false;
     }
     ws->max_sc = sc_len;
+    ws->nt_cap = nt;
     return true;
 }
 
@@ -1379,6 +1589,63 @@ static void coh2_dec_ws_free(coh2_dec_ws_t *ws) {
     free(ws->xn); free(ws->q); free(ws->k); free(ws->v); free(ws->att);
     free(ws->proj); free(ws->scores); free(ws->gate); free(ws->up);
     memset(ws, 0, sizeof(*ws));
+}
+
+typedef struct coh2_gqa_par_ctx_s {
+    const float *q;
+    const float *k_base;
+    const float *v_base;
+    uint32_t     seq_len;
+    uint32_t     H;
+    uint32_t     KVH;
+    uint32_t     HD;
+    uint32_t     kv_dim;
+    uint32_t     grp;
+    uint32_t     sc_stride;
+    float       *scores_all;
+    float       *att;
+} coh2_gqa_par_ctx_t;
+
+static void coh2_gqa_par_worker(void *vctx, int tid, int nt) {
+    const coh2_gqa_par_ctx_t *p = (const coh2_gqa_par_ctx_t *)vctx;
+    const uint32_t seq_len = p->seq_len;
+    const uint32_t HD      = p->HD;
+    const uint32_t kv_dim  = p->kv_dim;
+    const uint32_t grp     = p->grp;
+    float *scores = p->scores_all + (size_t)tid * 8u * (size_t)p->sc_stride;
+
+    for (uint32_t kvh = (uint32_t)tid; kvh < p->KVH; kvh += (uint32_t)nt) {
+        const float *kh_base = p->k_base + (size_t)kvh * HD;
+        const float *vh_base = p->v_base + (size_t)kvh * HD;
+        const uint32_t h0 = kvh * grp;
+        for (uint32_t g0 = 0u; g0 < grp; g0 += 8u) {
+            uint32_t g_cnt = grp - g0;
+            if (g_cnt > 8u) g_cnt = 8u;
+            const float *qp[8];
+            float       *ap[8];
+            for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                const uint32_t h = h0 + g0 + gi;
+                qp[gi] = p->q   + (size_t)h * HD;
+                ap[gi] = p->att + (size_t)h * HD;
+                memset(ap[gi], 0, (size_t)HD * sizeof(float));
+            }
+            for (uint32_t t = 0u; t < seq_len; t++) {
+                const float *kt = kh_base + (size_t)t * kv_dim;
+                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                    scores[(size_t)gi * seq_len + t] = coh2_dot_f32(qp[gi], kt, HD);
+                }
+            }
+            for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                q4_aud_softmax_inplace(scores + (size_t)gi * seq_len, seq_len);
+            }
+            for (uint32_t t = 0u; t < seq_len; t++) {
+                const float *vt = vh_base + (size_t)t * kv_dim;
+                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
+                    coh2_axpy_f32(ap[gi], vt, scores[(size_t)gi * seq_len + t], HD);
+                }
+            }
+        }
+    }
 }
 
 static void coh2_dec_gqa_attend(const float *q,
@@ -1390,44 +1657,24 @@ static void coh2_dec_gqa_attend(const float *q,
                                 uint32_t HD,
                                 uint32_t kv_dim,
                                 float *scores,
-                                float *att) {
-    if (seq_len == 0u || H == 0u || KVH == 0u || HD == 0u || (size_t)KVH * HD > (size_t)kv_dim) {
+                                uint32_t sc_stride,
+                                float *att,
+                                int n_threads) {
+    if (seq_len == 0u || H == 0u || H > 256u || KVH == 0u || KVH > 256u ||
+        HD == 0u || HD > 1024u || (size_t)KVH * HD > (size_t)kv_dim) {
         return;
     }
-    const uint32_t grp = ((H % KVH) == 0u) ? (H / KVH) : 1u;
     if ((H % KVH) == 0u) {
-        for (uint32_t kvh = 0u; kvh < KVH; kvh++) {
-            const float *kh_base = k_base + (size_t)kvh * HD;
-            const float *vh_base = v_base + (size_t)kvh * HD;
-            const uint32_t h0 = kvh * grp;
-            for (uint32_t g0 = 0u; g0 < grp; g0 += 8u) {
-                uint32_t g_cnt = grp - g0;
-                if (g_cnt > 8u) g_cnt = 8u;
-                const float *qp[8];
-                float       *ap[8];
-                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
-                    const uint32_t h = h0 + g0 + gi;
-                    qp[gi] = q   + (size_t)h * HD;
-                    ap[gi] = att + (size_t)h * HD;
-                    memset(ap[gi], 0, (size_t)HD * sizeof(float));
-                }
-                /* q already has 1/sqrt(HD) folded into q_norm (whisper.cpp#4244) */
-                for (uint32_t t = 0u; t < seq_len; t++) {
-                    const float *kt = kh_base + (size_t)t * kv_dim;
-                    for (uint32_t gi = 0u; gi < g_cnt; gi++) {
-                        scores[(size_t)gi * seq_len + t] = coh2_dot_f32(qp[gi], kt, HD);
-                    }
-                }
-                for (uint32_t gi = 0u; gi < g_cnt; gi++) {
-                    q4_aud_softmax_inplace(scores + (size_t)gi * seq_len, seq_len);
-                }
-                for (uint32_t t = 0u; t < seq_len; t++) {
-                    const float *vt = vh_base + (size_t)t * kv_dim;
-                    for (uint32_t gi = 0u; gi < g_cnt; gi++) {
-                        coh2_axpy_f32(ap[gi], vt, scores[(size_t)gi * seq_len + t], HD);
-                    }
-                }
-            }
+        const uint32_t grp = H / KVH;
+        coh2_gqa_par_ctx_t pc = {
+            q, k_base, v_base, seq_len, H, KVH, HD, kv_dim, grp, sc_stride, scores, att
+        };
+        int nt = (n_threads > 8) ? 8 : ((n_threads < 1) ? 1 : n_threads);
+        if ((uint32_t)nt > KVH) nt = (int)KVH;
+        if (nt > 1 && KVH >= 4u && seq_len >= 32u) {
+            q4_aud_parallel_for(coh2_gqa_par_worker, &pc, nt);
+        } else {
+            coh2_gqa_par_worker(&pc, 0, 1);
         }
     } else {
         for (uint32_t hd = 0u; hd < H; hd++) {
@@ -1446,6 +1693,149 @@ static void coh2_dec_gqa_attend(const float *q,
     }
 }
 
+static void coh2_dec_batch_ws_free(coh2_dec_batch_ws_t *bws) {
+    if (!bws) return;
+    free(bws->xn);     bws->xn     = NULL;
+    free(bws->q);      bws->q      = NULL;
+    free(bws->k);      bws->k      = NULL;
+    free(bws->v);      bws->v      = NULL;
+    free(bws->att);    bws->att    = NULL;
+    free(bws->proj);   bws->proj   = NULL;
+    free(bws->scores); bws->scores = NULL;
+    free(bws->gate);   bws->gate   = NULL;
+    free(bws->up);     bws->up     = NULL;
+    bws->tok_cap = 0u;
+    bws->sc_cap  = 0u;
+    bws->nt_cap  = 0;
+}
+
+static bool coh2_dec_batch_ws_ensure(coh2_dec_batch_ws_t *bws,
+                                     const coh2_cfg_t *c,
+                                     uint32_t n_tok,
+                                     uint32_t max_sc,
+                                     int n_threads) {
+    int nt = (n_threads > 8) ? 8 : ((n_threads < 1) ? 1 : n_threads);
+    const uint32_t sc_len = (max_sc > 0u) ? max_sc : 1u;
+    if (bws->tok_cap >= n_tok && bws->sc_cap >= sc_len && bws->nt_cap >= nt && bws->xn) {
+        return true;
+    }
+    uint32_t new_tok = (n_tok > bws->tok_cap) ? n_tok : bws->tok_cap;
+    uint32_t new_sc  = (sc_len > bws->sc_cap) ? sc_len : bws->sc_cap;
+    int      new_nt  = (nt > bws->nt_cap)     ? nt     : bws->nt_cap;
+    if (new_tok < 8u) new_tok = 8u;
+    if (!c || c->dec_dim == 0u || c->dec_heads == 0u || c->dec_heads > 256u ||
+        c->dec_kv_heads == 0u || c->dec_kv_heads > 256u ||
+        c->dec_head_dim == 0u || c->dec_head_dim > 1024u || c->dec_ffn_dim == 0u) {
+        return false;
+    }
+    const size_t D      = (size_t)c->dec_dim;
+    const size_t Q_DIM  = (size_t)c->dec_heads * (size_t)c->dec_head_dim;
+    const size_t SA_DIM = (size_t)c->dec_kv_heads * (size_t)c->dec_head_dim;
+    const size_t FFN    = (size_t)c->dec_ffn_dim;
+    coh2_dec_batch_ws_free(bws);
+    bws->xn     = (float *)malloc((size_t)new_tok * D * sizeof(float));
+    bws->q      = (float *)malloc((size_t)new_tok * Q_DIM * sizeof(float));
+    bws->k      = (float *)malloc((size_t)new_tok * SA_DIM * sizeof(float));
+    bws->v      = (float *)malloc((size_t)new_tok * SA_DIM * sizeof(float));
+    bws->att    = (float *)malloc((size_t)new_tok * Q_DIM * sizeof(float));
+    bws->proj   = (float *)malloc((size_t)new_tok * D * sizeof(float));
+    bws->scores = (float *)malloc((size_t)new_nt * 8u * new_sc * sizeof(float));
+    bws->gate   = (float *)malloc((size_t)new_tok * FFN * sizeof(float));
+    bws->up     = (float *)malloc((size_t)new_tok * FFN * sizeof(float));
+    if (!bws->xn || !bws->q || !bws->k || !bws->v || !bws->att ||
+        !bws->proj || !bws->scores || !bws->gate || !bws->up) {
+        coh2_dec_batch_ws_free(bws);
+        return false;
+    }
+    bws->tok_cap = new_tok;
+    bws->sc_cap  = new_sc;
+    bws->nt_cap  = new_nt;
+    return true;
+}
+
+static void coh2_dec_arena_free(coh2_dec_arena_t *a) {
+    if (!a) return;
+    free(a->sa_k);      a->sa_k      = NULL;
+    free(a->sa_v);      a->sa_v      = NULL;
+    free(a->ws_xn);     a->ws_xn     = NULL;
+    free(a->ws_q);      a->ws_q      = NULL;
+    free(a->ws_k);      a->ws_k      = NULL;
+    free(a->ws_v);      a->ws_v      = NULL;
+    free(a->ws_att);    a->ws_att    = NULL;
+    free(a->ws_proj);   a->ws_proj   = NULL;
+    free(a->ws_scores); a->ws_scores = NULL;
+    free(a->ws_gate);   a->ws_gate   = NULL;
+    free(a->ws_up);     a->ws_up     = NULL;
+    free(a->h_cur);     a->h_cur     = NULL;
+    free(a->h_norm);    a->h_norm    = NULL;
+    free(a->h_batch);   a->h_batch   = NULL;
+    free(a->logits);    a->logits    = NULL;
+    free(a->gids);      a->gids      = NULL;
+    coh2_dec_batch_ws_free(&a->bws);
+    a->max_seq_cap    = 0u;
+    a->max_sc_cap     = 0u;
+    a->batch_rows_cap = 0u;
+    a->ws_nt_cap      = 0;
+}
+
+static bool coh2_dec_arena_ensure(coh2_dec_arena_t *a,
+                                  const coh2_cfg_t *c,
+                                  uint32_t max_seq,
+                                  uint32_t max_sc,
+                                  uint32_t batch_rows,
+                                  int n_threads) {
+    int nt = (n_threads > 8) ? 8 : ((n_threads < 1) ? 1 : n_threads);
+    const uint32_t sc_len = (max_sc > 0u) ? max_sc : 1u;
+    if (a->max_seq_cap >= max_seq && a->max_sc_cap >= sc_len &&
+        a->batch_rows_cap >= batch_rows && a->ws_nt_cap >= nt && a->sa_k) {
+        return coh2_dec_batch_ws_ensure(&a->bws, c, batch_rows, sc_len, nt);
+    }
+    const uint32_t new_seq  = (max_seq > a->max_seq_cap) ? max_seq : a->max_seq_cap;
+    const uint32_t new_sc   = (sc_len > a->max_sc_cap)   ? sc_len  : a->max_sc_cap;
+    const uint32_t new_rows = (batch_rows > a->batch_rows_cap) ? batch_rows : a->batch_rows_cap;
+    const int      new_nt   = (nt > a->ws_nt_cap) ? nt : a->ws_nt_cap;
+    if (!c || c->dec_dim == 0u || c->dec_heads == 0u || c->dec_heads > 256u ||
+        c->dec_kv_heads == 0u || c->dec_kv_heads > 256u ||
+        c->dec_head_dim == 0u || c->dec_head_dim > 1024u || c->dec_ffn_dim == 0u) {
+        return false;
+    }
+    const size_t D        = (size_t)c->dec_dim;
+    const size_t Q_DIM    = (size_t)c->dec_heads * (size_t)c->dec_head_dim;
+    const size_t SA_DIM   = (size_t)c->dec_kv_heads * (size_t)c->dec_head_dim;
+    const size_t FFN      = (size_t)c->dec_ffn_dim;
+    const size_t V        = (size_t)c->vocab_size;
+
+    coh2_dec_arena_free(a);
+    a->sa_k      = (float *)malloc((size_t)c->dec_layers * new_seq * SA_DIM * sizeof(float));
+    a->sa_v      = (float *)malloc((size_t)c->dec_layers * new_seq * SA_DIM * sizeof(float));
+    a->ws_xn     = (float *)malloc(D * sizeof(float));
+    a->ws_q      = (float *)malloc(Q_DIM * sizeof(float));
+    a->ws_k      = (float *)malloc(SA_DIM * sizeof(float));
+    a->ws_v      = (float *)malloc(SA_DIM * sizeof(float));
+    a->ws_att    = (float *)malloc(Q_DIM * sizeof(float));
+    a->ws_proj   = (float *)malloc(D * sizeof(float));
+    a->ws_scores = (float *)malloc((size_t)new_nt * 8u * new_sc * sizeof(float));
+    a->ws_gate   = (float *)malloc(FFN * sizeof(float));
+    a->ws_up     = (float *)malloc(FFN * sizeof(float));
+    a->h_cur     = (float *)malloc(D * sizeof(float));
+    a->h_norm    = (float *)malloc((size_t)new_rows * D * sizeof(float));
+    a->h_batch   = (float *)malloc((size_t)new_rows * D * sizeof(float));
+    a->logits    = (float *)malloc((size_t)new_rows * V * sizeof(float));
+    a->gids      = (uint32_t *)malloc((size_t)new_seq * sizeof(uint32_t));
+    if (!a->sa_k || !a->sa_v || !a->ws_xn || !a->ws_q || !a->ws_k || !a->ws_v ||
+        !a->ws_att || !a->ws_proj || !a->ws_scores || !a->ws_gate || !a->ws_up ||
+        !a->h_cur || !a->h_norm || !a->h_batch || !a->logits || !a->gids ||
+        !coh2_dec_batch_ws_ensure(&a->bws, c, new_rows, new_sc, new_nt)) {
+        coh2_dec_arena_free(a);
+        return false;
+    }
+    a->max_seq_cap    = new_seq;
+    a->max_sc_cap     = new_sc;
+    a->batch_rows_cap = new_rows;
+    a->ws_nt_cap      = new_nt;
+    return true;
+}
+
 static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
                          coh2_dec_caches_t *dc,
                          coh2_dec_ws_t *ws,
@@ -1461,6 +1851,10 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t KV_SA  = c->dec_kv_heads;
     const uint32_t KV_CA  = c->dec_ca_kv_heads;
     const uint32_t HD     = c->dec_head_dim;
+    if (D == 0u || H == 0u || H > 256u || HD == 0u || HD > 1024u ||
+        KV_SA == 0u || KV_SA > 256u || KV_CA == 0u || KV_CA > 256u) {
+        return Q4_AUD_ERR_FORMAT;
+    }
     const uint32_t Q_DIM  = H * HD;
     const uint32_t FFN    = c->dec_ffn_dim;
     const float    eps    = c->rms_norm_eps;
@@ -1519,15 +1913,18 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
         if (!L->sa_q_scale_folded) coh2_scale_inplace_f32(q, Q_DIM, scale);
         if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, 1u, KV_SA, HD, eps);
 
-        q4_aud_apply_rope_neox(q, 1u, pos, H, HD, c->rope_theta);
-        q4_aud_apply_rope_neox(k, 1u, pos, KV_SA, HD, c->rope_theta);
+        coh2_apply_rope_cached(q, 1u, pos, H, HD, c->rope_theta,
+                               cc->dec_rope_cos, cc->dec_rope_sin, cc->dec_rope_max_pos);
+        coh2_apply_rope_cached(k, 1u, pos, KV_SA, HD, c->rope_theta,
+                               cc->dec_rope_cos, cc->dec_rope_sin, cc->dec_rope_max_pos);
 
         float *lk_base = dc->sa_k + (size_t)l * dc->max_seq * dc->sa_kv_dim;
         float *lv_base = dc->sa_v + (size_t)l * dc->max_seq * dc->sa_kv_dim;
         memcpy(lk_base + (size_t)pos * dc->sa_kv_dim, k, (size_t)dc->sa_kv_dim * sizeof(float));
         memcpy(lv_base + (size_t)pos * dc->sa_kv_dim, v, (size_t)dc->sa_kv_dim * sizeof(float));
 
-        coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim, scores, att);
+        coh2_dec_gqa_attend(q, lk_base, lv_base, pos + 1u, H, KV_SA, HD, dc->sa_kv_dim,
+                            scores, ws->max_sc, att, ws->nt_cap);
 
         rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, D, Q_DIM, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
@@ -1543,7 +1940,8 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
 
         const float *ck_base = dc->ca_k + (size_t)l * dc->T_enc * dc->ca_kv_dim;
         const float *cv_base = dc->ca_v + (size_t)l * dc->T_enc * dc->ca_kv_dim;
-        coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim, scores, att);
+        coh2_dec_gqa_attend(q, ck_base, cv_base, dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim,
+                            scores, ws->max_sc, att, ws->nt_cap);
 
         rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, D, Q_DIM, att, proj, 1u, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
@@ -1595,10 +1993,11 @@ static int coh2_dec_step(const q4_asr_cohere2_ctx_t *ctx,
 }
 
 /* Batched M-token causal decoder step (used for 6-token prompt prefill & batched draft verify).
- * Mathematically equivalent to calling coh2_dec_step() serially at pos0 .. pos0 + n_tok - 1,
- * reading all decoder layer weights ONCE per batch via tiled GEMM instead of n_tok times. */
+ * Uses hoisted coh2_dec_batch_ws_t (0 mallocs per verify batch!) and reads all decoder
+ * layer weights ONCE per batch via tiled GEMM instead of n_tok times. */
 static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
                                coh2_dec_caches_t *dc,
+                               coh2_dec_batch_ws_t *bws_opt,
                                float *h_batch, /* [n_tok, dec_dim], updated in-place */
                                uint32_t pos0,
                                uint32_t n_tok) {
@@ -1617,6 +2016,10 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t KV_SA  = c->dec_kv_heads;
     const uint32_t KV_CA  = c->dec_ca_kv_heads;
     const uint32_t HD     = c->dec_head_dim;
+    if (D == 0u || H == 0u || H > 256u || HD == 0u || HD > 1024u ||
+        KV_SA == 0u || KV_SA > 256u || KV_CA == 0u || KV_CA > 256u) {
+        return Q4_AUD_ERR_FORMAT;
+    }
     const uint32_t Q_DIM  = H * HD;
     const uint32_t SA_DIM = dc->sa_kv_dim;
     const uint32_t FFN    = c->dec_ffn_dim;
@@ -1625,20 +2028,23 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
     const uint32_t seq_end = pos0 + n_tok;
     const uint32_t max_sc  = (seq_end > dc->T_enc) ? seq_end : ((dc->T_enc > 0u) ? dc->T_enc : 1u);
 
-    float *xn     = (float *)malloc((size_t)n_tok * D * sizeof(float));
-    float *q      = (float *)malloc((size_t)n_tok * Q_DIM * sizeof(float));
-    float *k      = (float *)malloc((size_t)n_tok * SA_DIM * sizeof(float));
-    float *v      = (float *)malloc((size_t)n_tok * SA_DIM * sizeof(float));
-    float *att    = (float *)malloc((size_t)n_tok * Q_DIM * sizeof(float));
-    float *proj   = (float *)malloc((size_t)n_tok * D * sizeof(float));
-    float *scores = (float *)malloc((size_t)8u * max_sc * sizeof(float));
-    float *gate   = (float *)malloc((size_t)n_tok * FFN * sizeof(float));
-    float *up     = (float *)malloc((size_t)n_tok * FFN * sizeof(float));
-    if (!xn || !q || !k || !v || !att || !proj || !scores || !gate || !up) {
-        free(xn); free(q); free(k); free(v); free(att);
-        free(proj); free(scores); free(gate); free(up);
+    coh2_dec_batch_ws_t local_bws;
+    memset(&local_bws, 0, sizeof(local_bws));
+    coh2_dec_batch_ws_t *bws = bws_opt ? bws_opt : &local_bws;
+    if (!coh2_dec_batch_ws_ensure(bws, c, n_tok, max_sc, ctx->n_threads)) {
+        if (!bws_opt) coh2_dec_batch_ws_free(&local_bws);
         return Q4_AUD_ERR_OOM;
     }
+
+    float *xn     = bws->xn;
+    float *q      = bws->q;
+    float *k      = bws->k;
+    float *v      = bws->v;
+    float *att    = bws->att;
+    float *proj   = bws->proj;
+    float *scores = bws->scores;
+    float *gate   = bws->gate;
+    float *up     = bws->up;
 
     int rc = Q4_AUD_OK;
     for (uint32_t l = 0u; l < c->dec_layers && rc == Q4_AUD_OK; l++) {
@@ -1672,8 +2078,10 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
         if (!L->sa_q_scale_folded) coh2_scale_inplace_f32(q, (size_t)n_tok * Q_DIM, scale);
         if (L->sa_k_norm) coh2_rmsnorm_per_head(k, L->sa_k_norm, n_tok, KV_SA, HD, eps);
 
-        q4_aud_apply_rope_neox(q, n_tok, pos0, H, HD, c->rope_theta);
-        q4_aud_apply_rope_neox(k, n_tok, pos0, KV_SA, HD, c->rope_theta);
+        coh2_apply_rope_cached(q, n_tok, pos0, H, HD, c->rope_theta,
+                               cc->dec_rope_cos, cc->dec_rope_sin, cc->dec_rope_max_pos);
+        coh2_apply_rope_cached(k, n_tok, pos0, KV_SA, HD, c->rope_theta,
+                               cc->dec_rope_cos, cc->dec_rope_sin, cc->dec_rope_max_pos);
 
         float *lk_base = dc->sa_k + (size_t)l * dc->max_seq * SA_DIM;
         float *lv_base = dc->sa_v + (size_t)l * dc->max_seq * SA_DIM;
@@ -1683,7 +2091,7 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
         for (uint32_t t = 0u; t < n_tok; t++) {
             coh2_dec_gqa_attend(q + (size_t)t * Q_DIM, lk_base, lv_base,
                                 pos0 + t + 1u, H, KV_SA, HD, SA_DIM,
-                                scores, att + (size_t)t * Q_DIM);
+                                scores, bws->sc_cap, att + (size_t)t * Q_DIM, bws->nt_cap);
         }
 
         rc = coh2_linear_cached(L->sa_o_w, L->sa_o_data, NULL, D, Q_DIM, att, proj, n_tok, ctx->n_threads);
@@ -1703,7 +2111,7 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
         for (uint32_t t = 0u; t < n_tok; t++) {
             coh2_dec_gqa_attend(q + (size_t)t * Q_DIM, ck_base, cv_base,
                                 dc->T_enc, H, KV_CA, HD, dc->ca_kv_dim,
-                                scores, att + (size_t)t * Q_DIM);
+                                scores, bws->sc_cap, att + (size_t)t * Q_DIM, bws->nt_cap);
         }
 
         rc = coh2_linear_cached(L->ca_o_w, L->ca_o_data, NULL, D, Q_DIM, att, proj, n_tok, ctx->n_threads);
@@ -1733,15 +2141,25 @@ static int coh2_dec_step_batch(const q4_asr_cohere2_ctx_t *ctx,
         }
         const size_t n_inter = (size_t)n_tok * FFN;
         q4_aud_silu_inplace(gate, n_inter);
+#if defined(__aarch64__)
+        {
+            size_t i = 0u;
+            for (; i + 8u <= n_inter; i += 8u) {
+                vst1q_f32(gate + i + 0u, vmulq_f32(vld1q_f32(gate + i + 0u), vld1q_f32(up + i + 0u)));
+                vst1q_f32(gate + i + 4u, vmulq_f32(vld1q_f32(gate + i + 4u), vld1q_f32(up + i + 4u)));
+            }
+            for (; i < n_inter; i++) gate[i] *= up[i];
+        }
+#else
         for (size_t i = 0u; i < n_inter; i++) gate[i] *= up[i];
+#endif
 
         rc = coh2_linear_cached(L->ffn_down_w, L->ffn_down_data, NULL, D, FFN, gate, proj, n_tok, ctx->n_threads);
         if (rc != Q4_AUD_OK) break;
         coh2_add_inplace_f32(h_batch, proj, (size_t)n_tok * D);
     }
 
-    free(xn); free(q); free(k); free(v); free(att);
-    free(proj); free(scores); free(gate); free(up);
+    if (!bws_opt) coh2_dec_batch_ws_free(&local_bws);
     return rc;
 }
 
@@ -2202,8 +2620,70 @@ static int coh2_compute_ca_kv_slice(const q4_asr_cohere2_ctx_t *ctx,
     return rc;
 }
 
-/* Shared 4L/8L autoregressive decoder from precomputed Cross-Attention K/V caches */
-static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
+static inline uint32_t coh2_spec_hash(uint64_t key) {
+    uint64_t x = key ^ (key >> 33);
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)(x & (uint64_t)(COH2_SPEC_SLOTS - 1u));
+}
+
+static inline uint64_t coh2_spec_make_key(uint32_t prev2, uint32_t prev1) {
+    return (((uint64_t)prev2 + 1ULL) << 32) | ((uint64_t)prev1 + 1ULL);
+}
+
+static uint32_t coh2_spec_lookup(const coh2_spec_table_t *tbl,
+                                 uint32_t prev2,
+                                 uint32_t prev1,
+                                 uint32_t vocab_size,
+                                 uint32_t out_cand[COH2_SPEC_MAX_K],
+                                 uint32_t max_k) {
+    if (!tbl || max_k == 0u) return 0u;
+    const uint64_t key = coh2_spec_make_key(prev2, prev1);
+    const coh2_spec_slot_t *sl = &tbl->slots[coh2_spec_hash(key)];
+    if (sl->key != key || sl->len == 0u || sl->conf == 0u) return 0u;
+    uint32_t n = sl->len;
+    if (n > COH2_SPEC_MAX_K) n = COH2_SPEC_MAX_K;
+    if (n > max_k)           n = max_k;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (sl->cand[i] >= vocab_size) return i;
+        out_cand[i] = sl->cand[i];
+    }
+    return n;
+}
+
+static void coh2_spec_record(coh2_spec_table_t *tbl,
+                             uint32_t prev2,
+                             uint32_t prev1,
+                             const uint32_t *next_toks,
+                             uint32_t n_next) {
+    if (!tbl || !next_toks || n_next == 0u) return;
+    if (n_next > COH2_SPEC_MAX_K) n_next = COH2_SPEC_MAX_K;
+    const uint64_t key = coh2_spec_make_key(prev2, prev1);
+    coh2_spec_slot_t *sl = &tbl->slots[coh2_spec_hash(key)];
+    if (sl->key == key && sl->len > 0u && sl->cand[0] == next_toks[0]) {
+        if (sl->conf < 255u) sl->conf++;
+        if (n_next >= sl->len) {
+            for (uint32_t i = 0u; i < n_next; i++) sl->cand[i] = next_toks[i];
+            sl->len = (uint8_t)n_next;
+        }
+    } else if (sl->key == key) {
+        /* First-token continuation changed -> update entry with conf=0 (needs confirmation) */
+        for (uint32_t i = 0u; i < n_next; i++) sl->cand[i] = next_toks[i];
+        sl->len  = (uint8_t)n_next;
+        sl->conf = 0u;
+    } else {
+        /* Brand new trigram -> ready to speculate on next occurrence */
+        sl->key  = key;
+        for (uint32_t i = 0u; i < n_next; i++) sl->cand[i] = next_toks[i];
+        sl->len  = (uint8_t)n_next;
+        sl->conf = 1u;
+    }
+}
+
+/* Shared 4L/8L autoregressive decoder from precomputed Cross-Attention K/V caches.
+ * Uses reusable per-ctx arena (0 per-chunk / 0 per-batch mallocs) + 24 KiB lossless
+ * online Token-Map speculative drafting verified via exact greedy argmax (0% WER drift). */
+static int coh2_decode_from_ca_kv(q4_asr_cohere2_ctx_t *ctx,
                                   const float *ca_k,      /* [dec_layers, T_enc, ca_kv_dim] */
                                   const float *ca_v,      /* [dec_layers, T_enc, ca_kv_dim] */
                                   uint32_t T_enc,
@@ -2233,10 +2713,28 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    const uint32_t max_new = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
-    const uint32_t max_seq = 6u + max_new;
-    const uint32_t sa_kv_d = c->dec_kv_heads * c->dec_head_dim;
-    const uint32_t ca_kv_d = c->dec_ca_kv_heads * c->dec_head_dim;
+    const uint32_t max_new    = (c->max_length > 0u && c->max_length <= 4096u) ? c->max_length : 512u;
+    const uint32_t max_seq    = 6u + max_new;
+    const uint32_t sa_kv_d    = c->dec_kv_heads * c->dec_head_dim;
+    const uint32_t ca_kv_d    = c->dec_ca_kv_heads * c->dec_head_dim;
+    const uint32_t D          = c->dec_dim;
+    const uint32_t V          = c->vocab_size;
+    const uint32_t max_sc     = (max_seq > T_enc) ? max_seq : ((T_enc > 0u) ? T_enc : 1u);
+    const uint32_t batch_rows = 6u; /* covers 6-token prompt prefill & B = 1 + COH2_SPEC_MAX_K (5) */
+
+    coh2_dec_arena_t local_arena;
+    memset(&local_arena, 0, sizeof(local_arena));
+    coh2_dec_arena_t *da = &local_arena;
+    bool borrowed_arena = false;
+    if (ctx->dec_arena_mu_init && pthread_mutex_trylock(&ctx->dec_arena_mu) == 0) {
+        borrowed_arena = true;
+        da = &ctx->dec_arena;
+    }
+    if (!coh2_dec_arena_ensure(da, c, max_seq, max_sc, batch_rows, ctx->n_threads)) {
+        if (borrowed_arena) (void)pthread_mutex_unlock(&ctx->dec_arena_mu);
+        else coh2_dec_arena_free(&local_arena);
+        return Q4_AUD_ERR_OOM;
+    }
 
     coh2_dec_caches_t dc;
     memset(&dc, 0, sizeof(dc));
@@ -2245,31 +2743,38 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
     dc.sa_kv_dim = sa_kv_d;
     dc.T_enc     = T_enc;
     dc.ca_kv_dim = ca_kv_d;
-    dc.sa_k = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
-    dc.sa_v = (float *)calloc((size_t)dc.n_layers * max_seq * sa_kv_d, sizeof(float));
-    dc.ca_k = (float *)(uintptr_t)ca_k; /* borrowed read-only during decode */
-    dc.ca_v = (float *)(uintptr_t)ca_v;
-    if (!dc.sa_k || !dc.sa_v) {
-        free(dc.sa_k); free(dc.sa_v);
-        return Q4_AUD_ERR_OOM;
-    }
+    dc.sa_k      = da->sa_k;
+    dc.sa_v      = da->sa_v;
+    dc.ca_k      = (float *)(uintptr_t)ca_k; /* borrowed read-only during decode */
+    dc.ca_v      = (float *)(uintptr_t)ca_v;
 
     coh2_dec_ws_t dec_ws;
-    const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
-    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
-        free(dc.sa_k); free(dc.sa_v);
-        return Q4_AUD_ERR_OOM;
-    }
+    dec_ws.xn     = da->ws_xn;
+    dec_ws.q      = da->ws_q;
+    dec_ws.k      = da->ws_k;
+    dec_ws.v      = da->ws_v;
+    dec_ws.att    = da->ws_att;
+    dec_ws.proj   = da->ws_proj;
+    dec_ws.scores = da->ws_scores;
+    dec_ws.gate   = da->ws_gate;
+    dec_ws.up     = da->ws_up;
+    dec_ws.max_sc = da->max_sc_cap;
+    dec_ws.nt_cap = da->ws_nt_cap;
 
-    float *h_cur   = (float *)malloc((size_t)c->dec_dim * sizeof(float));
-    float *h_norm  = (float *)malloc((size_t)c->dec_dim * sizeof(float));
-    float *logits  = (float *)malloc((size_t)c->vocab_size * sizeof(float));
-    uint32_t *gids = (uint32_t *)malloc((size_t)max_new * sizeof(uint32_t));
-    if (!h_cur || !h_norm || !logits || !gids) {
-        free(h_cur); free(h_norm); free(logits); free(gids);
-        coh2_dec_ws_free(&dec_ws);
-        free(dc.sa_k); free(dc.sa_v);
-        return Q4_AUD_ERR_OOM;
+    float    *h_cur   = da->h_cur;
+    float    *h_norm  = da->h_norm;
+    float    *h_batch = da->h_batch;
+    float    *logits  = da->logits;
+    uint32_t *gids    = da->gids;
+
+    /* Snapshot 24 KiB session token-map once (zero lock contention during decode!) */
+    coh2_spec_table_t local_spec;
+    if (ctx->spec_mu_init) {
+        (void)pthread_mutex_lock(&ctx->spec_mu);
+        local_spec = ctx->spec_tbl;
+        (void)pthread_mutex_unlock(&ctx->spec_mu);
+    } else {
+        memset(&local_spec, 0, sizeof(local_spec));
     }
 
     const double chunk_sec = (double)n_samples / (double)c->sample_rate;
@@ -2277,61 +2782,144 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
     coh2_select_prompt_tokens(c, lang_hint_opt, chunk_sec, prompt, out_prompt_lang_opt);
 
     int rc = Q4_AUD_OK;
-    uint32_t pos = 0u;
-    float *h_prompt6 = (float *)malloc((size_t)6u * c->dec_dim * sizeof(float));
-    if (h_prompt6) {
-        for (uint32_t i = 0u; i < 6u && rc == Q4_AUD_OK; i++) {
-            rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i],
-                                          h_prompt6 + (size_t)i * c->dec_dim, c->dec_dim);
-        }
-        if (rc == Q4_AUD_OK) {
-            rc = coh2_dec_step_batch(ctx, &dc, h_prompt6, 0u, 6u);
-        }
-        if (rc == Q4_AUD_OK) {
-            memcpy(h_cur, h_prompt6 + (size_t)5u * c->dec_dim, (size_t)c->dec_dim * sizeof(float));
-            pos = 6u;
-        }
-        free(h_prompt6);
-    } else {
-        for (int i = 0; i < 6 && rc == Q4_AUD_OK; i++) {
-            rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_cur, c->dec_dim);
-            if (rc != Q4_AUD_OK) break;
-            rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
-        }
+    for (uint32_t i = 0u; i < 6u && rc == Q4_AUD_OK; i++) {
+        rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_batch + (size_t)i * D, D);
+    }
+    if (rc == Q4_AUD_OK) {
+        rc = coh2_dec_step_batch(ctx, &dc, &da->bws, h_batch, 0u, 6u);
+    }
+    uint32_t pos = 6u;
+    if (rc == Q4_AUD_OK) {
+        memcpy(h_cur, h_batch + (size_t)5u * D, (size_t)D * sizeof(float));
     }
 
     uint32_t n_gen = 0u;
     bool hit_nospeech = false;
-    for (uint32_t step = 0u; step < max_new && rc == Q4_AUD_OK; step++) {
-        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, c->dec_dim, c->rms_norm_eps);
+    bool done = false;
+
+    /* First token from prompt[5] hidden state */
+    if (rc == Q4_AUD_OK && max_new > 0u) {
+        q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, D, c->rms_norm_eps);
         if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, cc->dec_lm_data, lm_te->qtype,
                                      1u, lm_te->dims[0], lm_te->dims[1],
                                      NULL, h_norm, logits, NULL) != Q4_AUD_NPU_OK) {
             q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
                         NULL, h_norm, logits, ctx->n_threads);
         }
-
-        const uint32_t best = coh2_argmax_f32(logits, c->vocab_size);
-        if (best == c->nospeech_id) {
+        const uint32_t first_tok = coh2_argmax_f32(logits, V);
+        if (first_tok == c->nospeech_id) {
             hit_nospeech = true;
-            break;
+            done = true;
+        } else if (first_tok == c->eos_id) {
+            done = true;
+        } else {
+            gids[n_gen++] = first_tok;
         }
-        if (best == c->eos_id) break;
-        gids[n_gen++] = best;
-        if (step + 1u >= max_new) break;
-
-        rc = q4_aud_tensor_row_to_f32(f, emb_te, best, h_cur, c->dec_dim);
-        if (rc != Q4_AUD_OK) break;
-        rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
     }
 
-    free(h_cur); free(h_norm); free(logits);
-    coh2_dec_ws_free(&dec_ws);
-    free(dc.sa_k); free(dc.sa_v);
-    if (rc != Q4_AUD_OK) { free(gids); return rc; }
+    /* Decode loop: zero-overhead 1-token GEMV on miss, lossless batched verify on Token-Map hit */
+    const bool allow_spec = !q4_aud_npu_dispatch_available();
+    while (!done && n_gen < max_new && rc == Q4_AUD_OK) {
+        const uint32_t cur_tok = gids[n_gen - 1u];
+        const uint32_t prev2   = (n_gen >= 2u) ? gids[n_gen - 2u] : prompt[5];
+        uint32_t cand[COH2_SPEC_MAX_K];
+        uint32_t k = 0u;
+        if (allow_spec && max_new - n_gen > 1u && pos + 2u <= max_seq) {
+            uint32_t max_k = COH2_SPEC_MAX_K;
+            if (max_k > max_new - n_gen - 1u) max_k = max_new - n_gen - 1u;
+            if (pos + 1u + max_k > max_seq)   max_k = max_seq - pos - 1u;
+            k = coh2_spec_lookup(&local_spec, prev2, cur_tok, V, cand, max_k);
+        }
+
+        if (k > 0u) {
+            const uint32_t B = 1u + k;
+            rc = q4_aud_tensor_row_to_f32(f, emb_te, cur_tok, h_batch, D);
+            for (uint32_t j = 0u; j < k && rc == Q4_AUD_OK; j++) {
+                rc = q4_aud_tensor_row_to_f32(f, emb_te, cand[j], h_batch + (size_t)(j + 1u) * D, D);
+            }
+            if (rc != Q4_AUD_OK) break;
+
+            rc = coh2_dec_step_batch(ctx, &dc, &da->bws, h_batch, pos, B);
+            if (rc != Q4_AUD_OK) break;
+
+            q4_aud_rmsnorm(h_batch, cc->dec_final_norm, h_norm, B, D, c->rms_norm_eps);
+            q4_aud_gemm(cc->dec_lm_data, lm_te->qtype, B, V, D, NULL, h_norm, logits, ctx->n_threads);
+
+            const uint32_t n_before = n_gen;
+            for (uint32_t j = 0u; j <= k; j++) {
+                const uint32_t pred = coh2_argmax_f32(logits + (size_t)j * V, V);
+                if (pred == c->nospeech_id || pred == c->eos_id) {
+                    done = true;
+                    break;
+                }
+                gids[n_gen++] = pred;
+                if (n_gen >= max_new) {
+                    done = true;
+                    break;
+                }
+                if (j < k && pred != cand[j]) {
+                    /* Exact KV rollback: slots [0 .. pos + j] remain valid */
+                    pos = pos + j + 1u;
+                    break;
+                }
+                if (j == k) {
+                    pos = pos + k + 1u;
+                }
+            }
+            /* Update intra-utterance token-map for newly committed tokens */
+            for (uint32_t idx = (n_before >= 2u ? n_before - 2u : 0u); idx + 2u < n_gen; idx++) {
+                const uint32_t avail = n_gen - (idx + 2u);
+                coh2_spec_record(&local_spec, gids[idx], gids[idx + 1u], &gids[idx + 2u], avail);
+            }
+        } else {
+            rc = q4_aud_tensor_row_to_f32(f, emb_te, cur_tok, h_cur, D);
+            if (rc != Q4_AUD_OK) break;
+            rc = coh2_dec_step(ctx, &dc, &dec_ws, h_cur, pos++);
+            if (rc != Q4_AUD_OK) break;
+
+            q4_aud_rmsnorm(h_cur, cc->dec_final_norm, h_norm, 1u, D, c->rms_norm_eps);
+            if (q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_ASR, cc->dec_lm_data, lm_te->qtype,
+                                         1u, lm_te->dims[0], lm_te->dims[1],
+                                         NULL, h_norm, logits, NULL) != Q4_AUD_NPU_OK) {
+                q4_aud_gemv(cc->dec_lm_data, lm_te->qtype, lm_te->dims[0], lm_te->dims[1],
+                            NULL, h_norm, logits, ctx->n_threads);
+            }
+            const uint32_t best = coh2_argmax_f32(logits, V);
+            if (best == c->nospeech_id) {
+                hit_nospeech = true;
+                break;
+            }
+            if (best == c->eos_id) break;
+            gids[n_gen++] = best;
+            if (n_gen >= 3u) {
+                const uint32_t start = (n_gen >= 6u) ? (n_gen - 6u) : 0u;
+                for (uint32_t idx = start; idx + 2u < n_gen; idx++) {
+                    const uint32_t avail = n_gen - (idx + 2u);
+                    coh2_spec_record(&local_spec, gids[idx], gids[idx + 1u], &gids[idx + 2u], avail);
+                }
+            }
+        }
+    }
+
+    /* Persist learned n-grams into session table for multi-turn / multi-chunk reuse */
+    if (rc == Q4_AUD_OK && n_gen >= 3u && ctx->spec_mu_init) {
+        (void)pthread_mutex_lock(&ctx->spec_mu);
+        for (uint32_t idx = 0u; idx + 2u < n_gen; idx++) {
+            const uint32_t avail = n_gen - (idx + 2u);
+            coh2_spec_record(&ctx->spec_tbl, gids[idx], gids[idx + 1u], &gids[idx + 2u], avail);
+        }
+        (void)pthread_mutex_unlock(&ctx->spec_mu);
+    }
+
+    if (rc != Q4_AUD_OK) {
+        if (borrowed_arena) (void)pthread_mutex_unlock(&ctx->dec_arena_mu);
+        else coh2_dec_arena_free(&local_arena);
+        return rc;
+    }
 
     if (hit_nospeech && n_gen == 0u) {
-        free(gids);
+        if (borrowed_arena) (void)pthread_mutex_unlock(&ctx->dec_arena_mu);
+        else coh2_dec_arena_free(&local_arena);
         char *empty = (char *)calloc(1u, 1u);
         if (!empty) return Q4_AUD_ERR_OOM;
         *out_text     = empty;
@@ -2348,7 +2936,11 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
         }
     }
     char *raw_txt = (char *)calloc(cap, 1u);
-    if (!raw_txt) { free(gids); return Q4_AUD_ERR_OOM; }
+    if (!raw_txt) {
+        if (borrowed_arena) (void)pthread_mutex_unlock(&ctx->dec_arena_mu);
+        else coh2_dec_arena_free(&local_arena);
+        return Q4_AUD_ERR_OOM;
+    }
     size_t tpos = 0u;
     for (uint32_t i = 0u; i < n_gen; i++) {
         const uint32_t id = gids[i];
@@ -2386,13 +2978,17 @@ static int coh2_decode_from_ca_kv(const q4_asr_cohere2_ctx_t *ctx,
         *out_n_segs = cn;
     }
 
-    free(gids);
+    if (borrowed_arena) {
+        (void)pthread_mutex_unlock(&ctx->dec_arena_mu);
+    } else {
+        coh2_dec_arena_free(&local_arena);
+    }
     *out_text     = raw_txt;
     *out_n_tokens = n_gen;
     return Q4_AUD_OK;
 }
 
-static int coh2_transcribe_chunk(const q4_asr_cohere2_ctx_t *ctx,
+static int coh2_transcribe_chunk(q4_asr_cohere2_ctx_t *ctx,
                                  const float *pcm_16k,
                                  size_t n_samples,
                                  uint32_t chunk_offset_ms,
@@ -2525,10 +3121,10 @@ static size_t coh2_find_quiet_split(const float *pcm, size_t search_start, size_
 static void coh2_cache_free(q4_asr_cohere2_ctx_t *ctx) {
     if (!ctx) return;
     coh2_cache_t *cc = &ctx->cache;
-    free(cc->pre_w0); free(cc->pre_b0);
-    free(cc->pre_w2); free(cc->pre_b2);
+    free(cc->pre_w0); free(cc->pre_w0_t); free(cc->pre_b0);
+    free(cc->pre_w2); free(cc->pre_w2_t); free(cc->pre_b2);
     free(cc->pre_w3); free(cc->pre_b3);
-    free(cc->pre_w5); free(cc->pre_b5);
+    free(cc->pre_w5); free(cc->pre_w5_t); free(cc->pre_b5);
     free(cc->pre_w6); free(cc->pre_b6);
     free(cc->pre_out_b);
     if (cc->enc_layers) {
@@ -2544,6 +3140,10 @@ static void coh2_cache_free(q4_asr_cohere2_ctx_t *ctx) {
     }
     free(cc->enc_final_norm);
     free(cc->dec_final_norm);
+    free(cc->enc_rope_cos);
+    free(cc->enc_rope_sin);
+    free(cc->dec_rope_cos);
+    free(cc->dec_rope_sin);
     if (cc->dec_layers) {
         for (uint32_t l = 0u; l < cc->n_dec_layers; l++) {
             coh2_dec_layer_t *L = &cc->dec_layers[l];
@@ -2554,6 +3154,54 @@ static void coh2_cache_free(q4_asr_cohere2_ctx_t *ctx) {
         free(cc->dec_layers);
     }
     memset(cc, 0, sizeof(*cc));
+}
+
+static float *coh2_transpose_c9(const float *w_c9, uint32_t C) {
+    if (!w_c9 || C == 0u) return NULL;
+    float *wt = (float *)malloc((size_t)9u * C * sizeof(float));
+    if (!wt) return NULL;
+    for (uint32_t oc = 0u; oc < C; oc++) {
+        for (uint32_t k = 0u; k < 9u; k++) {
+            wt[(size_t)k * C + oc] = w_c9[(size_t)oc * 9u + k];
+        }
+    }
+    return wt;
+}
+
+static void coh2_build_rope_tables(uint32_t head_dim,
+                                   float theta,
+                                   uint32_t max_pos,
+                                   float **out_cos,
+                                   float **out_sin,
+                                   uint32_t *out_max_pos) {
+    *out_cos     = NULL;
+    *out_sin     = NULL;
+    *out_max_pos = 0u;
+    if (head_dim < 2u || (head_dim & 1u) != 0u || max_pos == 0u) return;
+    const uint32_t half = head_dim / 2u;
+    float *ct = (float *)malloc((size_t)max_pos * half * sizeof(float));
+    float *st = (float *)malloc((size_t)max_pos * half * sizeof(float));
+    if (!ct || !st) { free(ct); free(st); return; }
+    const double step = pow((double)theta, -2.0 / (double)head_dim);
+    double inv_f[256];
+    double cur = 1.0;
+    for (uint32_t j = 0u; j < half && j < 256u; j++) {
+        inv_f[j] = cur;
+        cur *= step;
+    }
+    for (uint32_t p = 0u; p < max_pos; p++) {
+        float *cr = ct + (size_t)p * half;
+        float *sr = st + (size_t)p * half;
+        for (uint32_t j = 0u; j < half; j++) {
+            const double inv = (j < 256u) ? inv_f[j] : pow((double)theta, -(2.0 * (double)j) / (double)head_dim);
+            const double ang = (double)p * inv;
+            cr[j] = (float)cos(ang);
+            sr[j] = (float)sin(ang);
+        }
+    }
+    *out_cos     = ct;
+    *out_sin     = st;
+    *out_max_pos = max_pos;
 }
 
 static void coh2_resolve_lin(const q4_audio_file_t *f, const char *w_name, const char *b_name_opt,
@@ -2580,15 +3228,18 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
     else if (c->subsampling_factor <= 4u) n_stages = 2u;
 
     (void)coh2_load_vec_f32(f, "enc.pre.conv0.w", C * 9u, &cc->pre_w0);
+    cc->pre_w0_t = coh2_transpose_c9(cc->pre_w0, C);
     (void)coh2_load_vec_f32(f, "enc.pre.conv0.b", C,      &cc->pre_b0);
     if (n_stages >= 2u) {
         (void)coh2_load_vec_f32(f, "enc.pre.conv2.w", C * 9u, &cc->pre_w2);
+        cc->pre_w2_t = coh2_transpose_c9(cc->pre_w2, C);
         (void)coh2_load_vec_f32(f, "enc.pre.conv2.b", C,      &cc->pre_b2);
         (void)coh2_load_vec_f32(f, "enc.pre.conv3.w", C * C,  &cc->pre_w3);
         (void)coh2_load_vec_f32(f, "enc.pre.conv3.b", C,      &cc->pre_b3);
     }
     if (n_stages >= 3u) {
         (void)coh2_load_vec_f32(f, "enc.pre.conv5.w", C * 9u, &cc->pre_w5);
+        cc->pre_w5_t = coh2_transpose_c9(cc->pre_w5, C);
         (void)coh2_load_vec_f32(f, "enc.pre.conv5.b", C,      &cc->pre_b5);
         (void)coh2_load_vec_f32(f, "enc.pre.conv6.w", C * C,  &cc->pre_w6);
         (void)coh2_load_vec_f32(f, "enc.pre.conv6.b", C,      &cc->pre_b6);
@@ -2707,6 +3358,15 @@ static bool coh2_cache_init(q4_asr_cohere2_ctx_t *ctx) {
             snprintf(nw, sizeof(nw), "dec.L%u.ffn.down.w", l); coh2_resolve_lin(f, nw, NULL, &L->ffn_down_w, &L->ffn_down_data, NULL);
         }
     }
+
+    /* Precompute immutable NeoX RoPE cos/sin tables once at open (read-only -> TSan-clean) */
+    uint32_t enc_rmax = 1024u;
+    uint32_t dec_rmax = (c->max_length + 16u > 1024u) ? (c->max_length + 16u) : 1024u;
+    if (dec_rmax > 4096u) dec_rmax = 4096u;
+    coh2_build_rope_tables(c->enc_head_dim, c->rope_theta, enc_rmax,
+                           &cc->enc_rope_cos, &cc->enc_rope_sin, &cc->enc_rope_max_pos);
+    coh2_build_rope_tables(c->dec_head_dim, c->rope_theta, dec_rmax,
+                           &cc->dec_rope_cos, &cc->dec_rope_sin, &cc->dec_rope_max_pos);
 
     cc->ready = true;
     return true;
@@ -2996,12 +3656,21 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
         return Q4_AUD_ERR_OOM;
     }
 
+    if (pthread_mutex_init(&ctx->enc_scratch_mu, NULL) == 0) ctx->enc_scratch_mu_init = true;
+    if (pthread_mutex_init(&ctx->dec_arena_mu, NULL) == 0)   ctx->dec_arena_mu_init   = true;
+    if (pthread_mutex_init(&ctx->spec_mu, NULL) == 0)        ctx->spec_mu_init        = true;
+
     *out_ctx = ctx;
     return Q4_AUD_OK;
 }
 
 void q4_asr_cohere2_close(q4_asr_cohere2_ctx_t *ctx) {
     if (!ctx) return;
+    coh2_enc_scratch_free(&ctx->enc_scratch);
+    coh2_dec_arena_free(&ctx->dec_arena);
+    if (ctx->enc_scratch_mu_init) (void)pthread_mutex_destroy(&ctx->enc_scratch_mu);
+    if (ctx->dec_arena_mu_init)   (void)pthread_mutex_destroy(&ctx->dec_arena_mu);
+    if (ctx->spec_mu_init)        (void)pthread_mutex_destroy(&ctx->spec_mu);
     coh2_cache_free(ctx);
     free(ctx->fb);
     free(ctx->window);
@@ -3091,7 +3760,7 @@ static int coh2_decode_serial_ids(const q4_asr_cohere2_ctx_t *ctx,
 
     coh2_dec_ws_t dec_ws;
     const uint32_t max_sc = (max_seq > T_enc) ? max_seq : T_enc;
-    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc)) {
+    if (!coh2_dec_ws_alloc(&dec_ws, c, max_sc, ctx->n_threads)) {
         free(dc.sa_k); free(dc.sa_v);
         return Q4_AUD_ERR_OOM;
     }
@@ -3200,13 +3869,21 @@ static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
         return Q4_AUD_ERR_OOM;
     }
 
+    coh2_dec_batch_ws_t bws;
+    memset(&bws, 0, sizeof(bws));
+    const uint32_t max_sc_d = (max_seq > T_enc) ? max_seq : ((T_enc > 0u) ? T_enc : 1u);
+    if (!coh2_dec_batch_ws_ensure(&bws, c, h_rows, max_sc_d, ctx->n_threads)) {
+        free(dc.sa_k); free(dc.sa_v); free(h_batch); free(h_norm); free(logits);
+        return Q4_AUD_ERR_OOM;
+    }
+
     /* Prefill prompt[0..4] in one batch; prompt[5] becomes the initial anchor token */
     int rc = Q4_AUD_OK;
     for (uint32_t i = 0u; i < 5u && rc == Q4_AUD_OK; i++) {
         rc = q4_aud_tensor_row_to_f32(f, emb_te, prompt[i], h_batch + (size_t)i * D, D);
     }
     if (rc == Q4_AUD_OK) {
-        rc = coh2_dec_step_batch(ctx, &dc, h_batch, 0u, 5u);
+        rc = coh2_dec_step_batch(ctx, &dc, &bws, h_batch, 0u, 5u);
     }
 
     uint32_t pos        = 5u;
@@ -3240,7 +3917,7 @@ static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
         }
         if (rc != Q4_AUD_OK) break;
 
-        rc = coh2_dec_step_batch(ctx, &dc, h_batch, pos, B);
+        rc = coh2_dec_step_batch(ctx, &dc, &bws, h_batch, pos, B);
         if (rc != Q4_AUD_OK) break;
 
         q4_aud_rmsnorm(h_batch, cc->dec_final_norm, h_norm, B, D, c->rms_norm_eps);
@@ -3281,6 +3958,7 @@ static int coh2_decode_with_draft(const q4_asr_cohere2_ctx_t *ctx,
         }
     }
 
+    coh2_dec_batch_ws_free(&bws);
     free(dc.sa_k); free(dc.sa_v);
     free(h_batch); free(h_norm); free(logits);
     if (rc == Q4_AUD_OK) {

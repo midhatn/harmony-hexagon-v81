@@ -1013,12 +1013,14 @@ int q4_av_lrasd_extract_mfcc(const q4_av_lrasd_ctx_t *ctx,
 
     float *pe    = (float *)calloc(padlen, sizeof(float));
     float *re    = (float *)malloc((size_t)nfft * sizeof(float));
-    float *im    = (float *)malloc((size_t)nfft * sizeof(float));
+    float *pwr   = (float *)malloc((size_t)nfreq * sizeof(float));
     float *pspec = (float *)malloc((size_t)nfreq * sizeof(float));
     float *lfe   = (float *)malloc((size_t)nfilt * sizeof(float));
     float *out   = (float *)malloc(out_bytes);
-    if (!pe || !re || !im || !pspec || !lfe || !out) {
-        free(pe); free(re); free(im); free(pspec); free(lfe); free(out);
+    q4_aud_fft_plan_t *fft_plan = q4_aud_fft_plan_create(nfft, false);
+    if (!pe || !re || !pwr || !pspec || !lfe || !out || !fft_plan) {
+        free(pe); free(re); free(pwr); free(pspec); free(lfe); free(out);
+        q4_aud_fft_plan_destroy(fft_plan);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -1036,16 +1038,16 @@ int q4_av_lrasd_extract_mfcc(const q4_av_lrasd_ctx_t *ctx,
     const double eps = 2.2204460492503131e-16;
     for (uint32_t t = 0u; t < nframes; t++) {
         memset(re, 0, (size_t)nfft * sizeof(float));
-        memset(im, 0, (size_t)nfft * sizeof(float));
         memcpy(re, pe + (size_t)t * (size_t)fstep, (size_t)flen * sizeof(float));
-        int frc = q4_aud_fft_c2c(re, im, nfft, false);
+        int frc = q4_aud_fft_plan_r2c_power(fft_plan, re, pwr);
         if (frc != Q4_AUD_OK) {
-            free(pe); free(re); free(im); free(pspec); free(lfe); free(out);
+            free(pe); free(re); free(pwr); free(pspec); free(lfe); free(out);
+            q4_aud_fft_plan_destroy(fft_plan);
             return frc;
         }
         double energy = 0.0;
         for (uint32_t k = 0u; k < nfreq; k++) {
-            const double p = ((double)re[k] * (double)re[k] + (double)im[k] * (double)im[k]) * inv_nfft;
+            const double p = (double)pwr[k] * inv_nfft;
             pspec[k] = (float)p;
             energy += p;
         }
@@ -1067,17 +1069,34 @@ int q4_av_lrasd_extract_mfcc(const q4_av_lrasd_ctx_t *ctx,
         dst[0] = (float)log(energy);
     }
 
-    free(pe); free(re); free(im); free(pspec); free(lfe);
+    q4_aud_fft_plan_destroy(fft_plan);
+    free(pe); free(re); free(pwr); free(pspec); free(lfe);
     *out_mfcc     = out;
     *out_n_frames = nframes;
     return Q4_AUD_OK;
+}
+
+typedef struct lrasd_conv2d_ws_s {
+    float *col;
+    size_t col_cap;
+    float *ymc;
+    size_t ymc_cap;
+} lrasd_conv2d_ws_t;
+
+static void lrasd_conv2d_ws_free(lrasd_conv2d_ws_t *ws) {
+    if (!ws) return;
+    free(ws->col);
+    free(ws->ymc);
+    ws->col = NULL; ws->col_cap = 0u;
+    ws->ymc = NULL; ws->ymc_cap = 0u;
 }
 
 /* Generic 2D conv + ReLU on CHW [Ci, H, W] -> [Co, Ho, Wo], stride=(sh, sw), pad=(ph, pw) */
 static int lrasd_conv2d_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
                              const float *in_chw, uint32_t ci, uint32_t H, uint32_t W,
                              uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
-                             uint32_t ph, uint32_t pw, int n_threads, float *out_chw) {
+                             uint32_t ph, uint32_t pw, int n_threads, float *out_chw,
+                             lrasd_conv2d_ws_t *ws) {
     if (sh == 0u || sw == 0u || kh == 0u || kw == 0u ||
         (uint64_t)H + 2ULL * (uint64_t)ph < (uint64_t)kh ||
         (uint64_t)W + 2ULL * (uint64_t)pw < (uint64_t)kw) {
@@ -1105,9 +1124,28 @@ static int lrasd_conv2d_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    float *col = (float *)malloc(col_b);
-    float *ymc = (float *)malloc(y_b);
-    if (!col || !ymc) { free(col); free(ymc); return Q4_AUD_ERR_OOM; }
+    float *col = NULL;
+    float *ymc = NULL;
+    if (ws) {
+        if (col_e > ws->col_cap) {
+            float *p = (float *)malloc(col_b);
+            if (!p) return Q4_AUD_ERR_OOM;
+            free(ws->col);
+            ws->col = p; ws->col_cap = col_e;
+        }
+        if (y_e > ws->ymc_cap) {
+            float *p = (float *)malloc(y_b);
+            if (!p) return Q4_AUD_ERR_OOM;
+            free(ws->ymc);
+            ws->ymc = p; ws->ymc_cap = y_e;
+        }
+        col = ws->col;
+        ymc = ws->ymc;
+    } else {
+        col = (float *)malloc(col_b);
+        ymc = (float *)malloc(y_b);
+        if (!col || !ymc) { free(col); free(ymc); return Q4_AUD_ERR_OOM; }
+    }
 
     for (uint32_t oh = 0u; oh < Ho; oh++) {
         for (uint32_t ow = 0u; ow < Wo; ow++) {
@@ -1129,7 +1167,7 @@ static int lrasd_conv2d_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
     }
 
     q4_aud_gemm(q4_aud_tensor_data(f, cv->w), cv->w->qtype, M, cv->co, K, cv->b, col, ymc, n_threads);
-    free(col);
+    if (!ws) free(col);
     for (uint32_t m = 0u; m < M; m++) {
         const float *src = ymc + (size_t)m * (size_t)cv->co;
         for (uint32_t c = 0u; c < cv->co; c++) {
@@ -1137,7 +1175,7 @@ static int lrasd_conv2d_relu(const q4_audio_file_t *f, const av_conv_w_t *cv,
             out_chw[(size_t)c * (size_t)M + (size_t)m] = (v > 0.0f) ? v : 0.0f;
         }
     }
-    free(ymc);
+    if (!ws) free(ymc);
     return Q4_AUD_OK;
 }
 
@@ -1220,29 +1258,11 @@ static int lrasd_run_fusion(const q4_audio_file_t *f, const av_conv_w_t *cv,
     return Q4_AUD_OK;
 }
 
-static int lrasd_run_gru(const q4_audio_file_t *f, const lrasd_gru_t *g,
-                         const float *in_tc, uint32_t T, bool reverse,
-                         int n_threads, float *out_th) {
+static void lrasd_gru_recurrence(const q4_audio_file_t *f, const lrasd_gru_t *g,
+                                 const float *ih_all, uint32_t T, bool reverse,
+                                 float *hh_cur, float *h_prev, float *out_th) {
     const uint32_t H = g->hid;
-    uint32_t h3 = 0u;
-    size_t ih_e = 0u, ih_b = 0u, hh_b = 0u;
-    if (!av_mul_u32_ok(H, 3u, &h3) ||
-        !av_mul_size_ok((size_t)T, (size_t)h3, &ih_e) ||
-        !av_mul_size_ok(ih_e, sizeof(float), &ih_b) ||
-        !av_mul_size_ok((size_t)h3, sizeof(float), &hh_b)) {
-        return Q4_AUD_ERR_OOM;
-    }
-    float *ih_all = (float *)malloc(ih_b);
-    float *hh_cur = (float *)malloc(hh_b);
-    float *h_prev = (float *)calloc((size_t)H, sizeof(float));
-    if (!ih_all || !hh_cur || !h_prev) {
-        free(ih_all); free(hh_cur); free(h_prev);
-        return Q4_AUD_ERR_OOM;
-    }
-
-    q4_aud_gemm(q4_aud_tensor_data(f, g->wih), g->wih->qtype,
-                T, 3u * H, g->in_dim, g->bih, in_tc, ih_all, n_threads);
-
+    memset(h_prev, 0, (size_t)H * sizeof(float));
     for (uint32_t step = 0u; step < T; step++) {
         const uint32_t t = reverse ? (T - 1u - step) : step;
         q4_aud_gemv(q4_aud_tensor_data(f, g->whh), g->whh->qtype,
@@ -1258,7 +1278,71 @@ static int lrasd_run_gru(const q4_audio_file_t *f, const lrasd_gru_t *g,
             h_prev[j] = hn;
         }
     }
-    free(ih_all); free(hh_cur); free(h_prev);
+}
+
+typedef struct lrasd_bigru_par_s {
+    const q4_audio_file_t *f;
+    const lrasd_gru_t     *g[2];
+    const float           *ih[2];
+    float                 *hh_cur[2];
+    float                 *h_prev[2];
+    float                 *out_th[2];
+    uint32_t               T;
+} lrasd_bigru_par_t;
+
+static void lrasd_bigru_rec_worker(void *arg, int tid, int nt) {
+    const lrasd_bigru_par_t *p = (const lrasd_bigru_par_t *)arg;
+    for (int d = tid; d < 2; d += nt) {
+        lrasd_gru_recurrence(p->f, p->g[d], p->ih[d], p->T, (d == 1),
+                             p->hh_cur[d], p->h_prev[d], p->out_th[d]);
+    }
+}
+
+/* Parallel BiGRU: runs both wih GEMMs with full n_threads, then executes forward
+ * and backward sequential T-step recurrences concurrently on 2 threads! */
+static int lrasd_run_bigru(const q4_audio_file_t *f,
+                           const lrasd_gru_t *g_fw,
+                           const lrasd_gru_t *g_bw,
+                           const float *in_tc,
+                           uint32_t T,
+                           int n_threads,
+                           float *out_fw,
+                           float *out_bw) {
+    const uint32_t H = g_fw->hid;
+    uint32_t h3 = 0u;
+    size_t ih_e = 0u, ih_b = 0u, hh_b = 0u;
+    if (!av_mul_u32_ok(H, 3u, &h3) ||
+        !av_mul_size_ok((size_t)T, (size_t)h3, &ih_e) ||
+        !av_mul_size_ok(ih_e, sizeof(float), &ih_b) ||
+        !av_mul_size_ok((size_t)h3, sizeof(float), &hh_b)) {
+        return Q4_AUD_ERR_OOM;
+    }
+    float *ih_fw   = (float *)malloc(ih_b);
+    float *ih_bw   = (float *)malloc(ih_b);
+    float *hh_fw   = (float *)malloc(hh_b);
+    float *hh_bw   = (float *)malloc(hh_b);
+    float *hp_fw   = (float *)malloc((size_t)H * sizeof(float));
+    float *hp_bw   = (float *)malloc((size_t)H * sizeof(float));
+    if (!ih_fw || !ih_bw || !hh_fw || !hh_bw || !hp_fw || !hp_bw) {
+        free(ih_fw); free(ih_bw); free(hh_fw); free(hh_bw); free(hp_fw); free(hp_bw);
+        return Q4_AUD_ERR_OOM;
+    }
+
+    q4_aud_gemm(q4_aud_tensor_data(f, g_fw->wih), g_fw->wih->qtype,
+                T, 3u * H, g_fw->in_dim, g_fw->bih, in_tc, ih_fw, n_threads);
+    q4_aud_gemm(q4_aud_tensor_data(f, g_bw->wih), g_bw->wih->qtype,
+                T, 3u * H, g_bw->in_dim, g_bw->bih, in_tc, ih_bw, n_threads);
+
+    lrasd_bigru_par_t bp = {
+        f, { g_fw, g_bw }, { ih_fw, ih_bw }, { hh_fw, hh_bw }, { hp_fw, hp_bw }, { out_fw, out_bw }, T
+    };
+    if (n_threads >= 2 && T >= 4u) {
+        q4_aud_parallel_for(lrasd_bigru_rec_worker, &bp, 2);
+    } else {
+        lrasd_bigru_rec_worker(&bp, 0, 1);
+    }
+
+    free(ih_fw); free(ih_bw); free(hh_fw); free(hh_bw); free(hp_fw); free(hp_bw);
     return Q4_AUD_OK;
 }
 
@@ -1294,36 +1378,38 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
     free(mfcc_raw);
 
     /* 2. Audio Encoder: 3 Audio_Blocks + 2 temporal MaxPools (1x3, s=1x2, p=0x1) */
+    lrasd_conv2d_ws_t c2d_ws;
+    memset(&c2d_ws, 0, sizeof(c2d_ws));
     uint32_t ca = 1u, wa = Ta;
     for (int blk = 0; blk < 3; blk++) {
         const lrasd_blk_t *ab = &ctx->ae[blk];
         float *t1 = (float *)malloc((size_t)ab->c1.co * (size_t)ncep * (size_t)wa * sizeof(float));
         float *t2 = (float *)malloc((size_t)ab->c2.co * (size_t)ncep * (size_t)wa * sizeof(float));
-        if (!t1 || !t2) { free(xa); free(t1); free(t2); return Q4_AUD_ERR_OOM; }
+        if (!t1 || !t2) { lrasd_conv2d_ws_free(&c2d_ws); free(xa); free(t1); free(t2); return Q4_AUD_ERR_OOM; }
 
-        rc = lrasd_conv2d_relu(ctx->file, &ab->c1, xa, ca, ncep, wa, 5u, 1u, 1u, 1u, 2u, 0u, ctx->n_threads, t1);
+        rc = lrasd_conv2d_relu(ctx->file, &ab->c1, xa, ca, ncep, wa, 5u, 1u, 1u, 1u, 2u, 0u, ctx->n_threads, t1, &c2d_ws);
         free(xa); xa = NULL;
-        if (rc == Q4_AUD_OK) rc = lrasd_conv2d_relu(ctx->file, &ab->c2, t1, ab->c1.co, ncep, wa, 3u, 1u, 1u, 1u, 1u, 0u, ctx->n_threads, t2);
+        if (rc == Q4_AUD_OK) rc = lrasd_conv2d_relu(ctx->file, &ab->c2, t1, ab->c1.co, ncep, wa, 3u, 1u, 1u, 1u, 1u, 0u, ctx->n_threads, t2, &c2d_ws);
         free(t1);
-        if (rc != Q4_AUD_OK) { free(t2); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(t2); return rc; }
 
         t1 = (float *)malloc((size_t)ab->t1.co * (size_t)ncep * (size_t)wa * sizeof(float));
-        if (!t1) { free(t2); return Q4_AUD_ERR_OOM; }
-        rc = lrasd_conv2d_relu(ctx->file, &ab->t1, t2, ab->c2.co, ncep, wa, 1u, 5u, 1u, 1u, 0u, 2u, ctx->n_threads, t1);
+        if (!t1) { lrasd_conv2d_ws_free(&c2d_ws); free(t2); return Q4_AUD_ERR_OOM; }
+        rc = lrasd_conv2d_relu(ctx->file, &ab->t1, t2, ab->c2.co, ncep, wa, 1u, 5u, 1u, 1u, 0u, 2u, ctx->n_threads, t1, &c2d_ws);
         free(t2);
-        if (rc != Q4_AUD_OK) { free(t1); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(t1); return rc; }
 
         t2 = (float *)malloc((size_t)ab->t2.co * (size_t)ncep * (size_t)wa * sizeof(float));
-        if (!t2) { free(t1); return Q4_AUD_ERR_OOM; }
-        rc = lrasd_conv2d_relu(ctx->file, &ab->t2, t1, ab->t1.co, ncep, wa, 1u, 3u, 1u, 1u, 0u, 1u, ctx->n_threads, t2);
+        if (!t2) { lrasd_conv2d_ws_free(&c2d_ws); free(t1); return Q4_AUD_ERR_OOM; }
+        rc = lrasd_conv2d_relu(ctx->file, &ab->t2, t1, ab->t1.co, ncep, wa, 1u, 3u, 1u, 1u, 0u, 1u, ctx->n_threads, t2, &c2d_ws);
         free(t1);
-        if (rc != Q4_AUD_OK) { free(t2); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(t2); return rc; }
 
         ca = ab->t2.co;
         if (blk < 2) {
             const uint32_t wn = (wa + 2u - 3u) / 2u + 1u;
             xa = (float *)malloc((size_t)ca * (size_t)ncep * (size_t)wn * sizeof(float));
-            if (!xa) { free(t2); return Q4_AUD_ERR_OOM; }
+            if (!xa) { lrasd_conv2d_ws_free(&c2d_ws); free(t2); return Q4_AUD_ERR_OOM; }
             for (uint32_t c = 0u; c < ca; c++) {
                 for (uint32_t m = 0u; m < ncep; m++) {
                     const float *sr = t2 + ((size_t)c * (size_t)ncep + (size_t)m) * (size_t)wa;
@@ -1347,7 +1433,7 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
 
     /* Mean over MFCC dim (13) -> emb_a [n_frames, ca] */
     float *emb_a = (float *)malloc((size_t)n_frames * (size_t)ca * sizeof(float));
-    if (!emb_a) { free(xa); return Q4_AUD_ERR_OOM; }
+    if (!emb_a) { lrasd_conv2d_ws_free(&c2d_ws); free(xa); return Q4_AUD_ERR_OOM; }
     const float inv_ncep = 1.0f / (float)ncep;
     for (uint32_t t = 0u; t < n_frames; t++) {
         const uint32_t wt = (t < wa) ? t : (wa - 1u);
@@ -1364,7 +1450,7 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
     /* 3. Visual Encoder: [T, 1, 112, 112] -> 3 Visual_Blocks + 2 spatial MaxPools -> AdaptiveMaxPool */
     uint32_t hv = ctx->visual_size, wv = ctx->visual_size, cv = 1u;
     float *xv = (float *)malloc((size_t)n_frames * (size_t)hv * (size_t)wv * sizeof(float));
-    if (!xv) { free(emb_a); return Q4_AUD_ERR_OOM; }
+    if (!xv) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); return Q4_AUD_ERR_OOM; }
     const float inv255 = 1.0f / 255.0f;
     const float inv_std = 1.0f / ctx->visual_std;
     for (size_t i = 0u; i < (size_t)n_frames * (size_t)hv * (size_t)wv; i++) {
@@ -1381,29 +1467,31 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
             !av_mul_size_ok(b1_e, sizeof(float), &b1_b) ||
             !av_mul_size4_ok((size_t)n_frames, (size_t)vb->c2.co, (size_t)h1, (size_t)w1, &b2_e) ||
             !av_mul_size_ok(b2_e, sizeof(float), &b2_b)) {
-            free(emb_a); free(xv);
+            lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(xv);
             return Q4_AUD_ERR_OOM;
         }
 
         float *b1 = (float *)malloc(b1_b);
         float *b2 = (float *)malloc(b2_b);
-        if (!b1 || !b2) { free(emb_a); free(xv); free(b1); free(b2); return Q4_AUD_ERR_OOM; }
+        if (!b1 || !b2) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(xv); free(b1); free(b2); return Q4_AUD_ERR_OOM; }
 
         for (uint32_t t = 0u; t < n_frames; t++) {
             rc = lrasd_conv2d_relu(ctx->file, &vb->c1,
                                    xv + (size_t)t * (size_t)cv * (size_t)hv * (size_t)wv,
                                    cv, hv, wv, 5u, 5u, st, st, 2u, 2u, ctx->n_threads,
-                                   b1 + (size_t)t * (size_t)vb->c1.co * (size_t)h1 * (size_t)w1);
+                                   b1 + (size_t)t * (size_t)vb->c1.co * (size_t)h1 * (size_t)w1,
+                                   &c2d_ws);
             if (rc != Q4_AUD_OK) break;
             rc = lrasd_conv2d_relu(ctx->file, &vb->c2,
                                    b1 + (size_t)t * (size_t)vb->c1.co * (size_t)h1 * (size_t)w1,
                                    vb->c1.co, h1, w1, 3u, 3u, 1u, 1u, 1u, 1u, ctx->n_threads,
-                                   b2 + (size_t)t * (size_t)vb->c2.co * (size_t)h1 * (size_t)w1);
+                                   b2 + (size_t)t * (size_t)vb->c2.co * (size_t)h1 * (size_t)w1,
+                                   &c2d_ws);
             if (rc != Q4_AUD_OK) break;
         }
         free(xv); xv = NULL;
         free(b1);
-        if (rc != Q4_AUD_OK) { free(emb_a); free(b2); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2); return rc; }
 
         /* Temporal 5x1x1 and 3x1x1 */
         size_t t1_e = 0u, t1_b = 0u, t2_e = 0u, t2_b = 0u;
@@ -1411,20 +1499,20 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
             !av_mul_size_ok(t1_e, sizeof(float), &t1_b) ||
             !av_mul_size4_ok((size_t)n_frames, (size_t)vb->t2.co, (size_t)h1, (size_t)w1, &t2_e) ||
             !av_mul_size_ok(t2_e, sizeof(float), &t2_b)) {
-            free(emb_a); free(b2);
+            lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2);
             return Q4_AUD_ERR_OOM;
         }
         b1 = (float *)malloc(t1_b);
-        if (!b1) { free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
+        if (!b1) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
         rc = lrasd_conv_temp_relu(ctx->file, &vb->t1, b2, n_frames, vb->c2.co, h1, w1, 5u, ctx->n_threads, b1);
         free(b2);
-        if (rc != Q4_AUD_OK) { free(emb_a); free(b1); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b1); return rc; }
 
         b2 = (float *)malloc(t2_b);
-        if (!b2) { free(emb_a); free(b1); return Q4_AUD_ERR_OOM; }
+        if (!b2) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b1); return Q4_AUD_ERR_OOM; }
         rc = lrasd_conv_temp_relu(ctx->file, &vb->t2, b1, n_frames, vb->t1.co, h1, w1, 3u, ctx->n_threads, b2);
         free(b1);
-        if (rc != Q4_AUD_OK) { free(emb_a); free(b2); return rc; }
+        if (rc != Q4_AUD_OK) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2); return rc; }
 
         cv = vb->t2.co;
         hv = h1;
@@ -1435,11 +1523,11 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
             size_t xv_e = 0u, xv_b = 0u;
             if (!av_mul_size4_ok((size_t)n_frames, (size_t)cv, (size_t)hn, (size_t)wn, &xv_e) ||
                 !av_mul_size_ok(xv_e, sizeof(float), &xv_b)) {
-                free(emb_a); free(b2);
+                lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2);
                 return Q4_AUD_ERR_OOM;
             }
             xv = (float *)malloc(xv_b);
-            if (!xv) { free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
+            if (!xv) { lrasd_conv2d_ws_free(&c2d_ws); free(emb_a); free(b2); return Q4_AUD_ERR_OOM; }
             for (uint32_t t = 0u; t < n_frames; t++) {
                 for (uint32_t c = 0u; c < cv; c++) {
                     const float *sp = b2 + ((size_t)t * (size_t)cv + (size_t)c) * (size_t)hv * (size_t)wv;
@@ -1469,6 +1557,7 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
             xv = b2;
         }
     }
+    lrasd_conv2d_ws_free(&c2d_ws);
 
     /* Spatial AdaptiveMaxPool2d((1,1)) -> emb_v [n_frames, cv] */
     const size_t hw = (size_t)hv * (size_t)wv;
@@ -1501,8 +1590,7 @@ int q4_av_lrasd_score_track(const q4_av_lrasd_ctx_t *ctx,
 
     rc = lrasd_run_fusion(ctx->file, &ctx->fus, emb_a, emb_v, n_frames, ca, ctx->n_threads, fused);
     free(emb_a); free(emb_v);
-    if (rc == Q4_AUD_OK) rc = lrasd_run_gru(ctx->file, &ctx->gru_fw, fused, n_frames, false, ctx->n_threads, g_fw);
-    if (rc == Q4_AUD_OK) rc = lrasd_run_gru(ctx->file, &ctx->gru_bw, fused, n_frames, true, ctx->n_threads, g_bw);
+    if (rc == Q4_AUD_OK) rc = lrasd_run_bigru(ctx->file, &ctx->gru_fw, &ctx->gru_bw, fused, n_frames, ctx->n_threads, g_fw, g_bw);
     free(fused);
     if (rc == Q4_AUD_OK) rc = lrasd_run_fusion(ctx->file, &ctx->det_att, g_fw, g_bw, n_frames, ghid, ctx->n_threads, det_o);
     free(g_fw); free(g_bw);

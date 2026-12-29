@@ -60,9 +60,13 @@ extern void  q4aud_gemm_smmla_8x8_nb_aarch64(const int8_t *a_pk, const float *a_
 extern void  q4aud_gemm_smmla_4x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
                                              const int8_t *b_pk, const float *b_sc,
                                              uint32_t nb, float *acc_4x8);
+extern void  q4aud_gemm_smmla_6x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
+                                             const int8_t *b_pk, const float *b_sc,
+                                             uint32_t nb, float *acc_6x8);
 extern void  q4aud_gemm_svei8mm_4x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
                                                const int8_t *b_pk, const float *b_sc,
                                                uint32_t nb, float *acc_4x8);
+extern uint32_t q4aud_sve_vl_bytes_aarch64(void);
 extern void  q4aud_gemm_sdot_8x8_nb_aarch64(const int8_t *a_pk, const float *a_sc,
                                             const int8_t *b_pk, const float *b_sc,
                                             uint32_t nb, float *acc_8x8);
@@ -97,8 +101,11 @@ static void detect_arm64_hwcaps(void) {
     unsigned long hc2 = getauxval(AT_HWCAP2);
     g_has_sdot    = ((hc1 & HWCAP_ASIMDDP) != 0UL);
     g_has_i8mm    = ((hc2 & HWCAP2_I8MM)   != 0UL) && g_has_sdot;
-    g_has_svei8mm = ((hc1 & HWCAP_SVE)     != 0UL) &&
+    /* Use SVE-I8MM only when SVE VL >= 256-bit (32 B); on 128-bit SVE CPUs like
+     * SM8850 Oryon v3, 6x8 persistent-FP32 NEON SMMLA is strictly faster (-33% B reloads). */
+    bool sve_i8mm = ((hc1 & HWCAP_SVE)     != 0UL) &&
                     ((hc2 & HWCAP2_SVEI8MM) != 0UL) && g_has_i8mm;
+    g_has_svei8mm = sve_i8mm && (q4aud_sve_vl_bytes_aarch64() >= 32u);
     g_has_sha2    = ((hc1 & HWCAP_SHA2)    != 0UL);
 }
 
@@ -1320,11 +1327,102 @@ static inline void aud_cpu_relax(void) {
 #endif
 }
 
+#if defined(__linux__) && defined(__aarch64__)
+static pthread_once_t g_aud_aff_once = PTHREAD_ONCE_INIT;
+static cpu_set_t      g_aud_perf_mask;
+static int            g_aud_perf_count = 0;
+static cpu_set_t      g_aud_big_mask;
+static bool           g_aud_has_big_mask = false;
+
+static void aud_detect_big_cores_once(void) {
+    long n_online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n_online < 2L) return;
+    int max_cpus = (n_online > 64L) ? 64 : (int)n_online;
+    unsigned long freqs[64];
+    unsigned long top_freq = 0UL;
+    int valid = 0;
+    for (int cpu = 0; cpu < max_cpus; cpu++) {
+        freqs[cpu] = 0UL;
+        char path[96];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        FILE *fp = fopen(path, "r");
+        if (!fp) continue;
+        unsigned long f = 0UL;
+        if (fscanf(fp, "%lu", &f) == 1 && f > 0UL) {
+            freqs[cpu] = f;
+            if (f > top_freq) top_freq = f;
+            valid++;
+        }
+        fclose(fp);
+    }
+    if (valid < 2 || top_freq == 0UL) return;
+
+    /* 1. Optional single-cluster homogeneous Perf pinning (opt-in via
+     *    HARMONY_AUD_PIN_PERF=1; default 0 because excluding 4.6 GHz Prime cores
+     *    regresses multi-threaded GEMM on 2xPrime+6xPerf Oryon v3 silicon). */
+    const char *pin_env = getenv("HARMONY_AUD_PIN_PERF");
+    if (pin_env && strcmp(pin_env, "1") == 0) {
+        const unsigned long perf_min = (top_freq * 7UL) / 10UL;
+        unsigned long best_perf_freq = 0UL;
+        int best_perf_cnt = 0;
+        for (int cpu = 0; cpu < max_cpus; cpu++) {
+            const unsigned long f = freqs[cpu];
+            if (f < perf_min || f >= top_freq) continue;
+            int cnt = 0;
+            for (int c2 = 0; c2 < max_cpus; c2++) {
+                if (freqs[c2] == f) cnt++;
+            }
+            if (cnt >= 6 && (cnt > best_perf_cnt || (cnt == best_perf_cnt && f > best_perf_freq))) {
+                best_perf_cnt  = cnt;
+                best_perf_freq = f;
+            }
+        }
+        if (best_perf_cnt >= 6) {
+            cpu_set_t pmask;
+            CPU_ZERO(&pmask);
+            for (int cpu = 0; cpu < max_cpus && cpu < CPU_SETSIZE; cpu++) {
+                if (freqs[cpu] == best_perf_freq) CPU_SET(cpu, &pmask);
+            }
+            g_aud_perf_mask  = pmask;
+            g_aud_perf_count = best_perf_cnt;
+        }
+    }
+
+    /* 2. Fallback Prime+Perf mask (>= 75% top_freq) excluding slow LITTLE cores. */
+    const unsigned long thresh = (top_freq * 3UL) / 4UL;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    int n_big = 0;
+    for (int cpu = 0; cpu < max_cpus && cpu < CPU_SETSIZE; cpu++) {
+        if (freqs[cpu] >= thresh) {
+            CPU_SET(cpu, &mask);
+            n_big++;
+        }
+    }
+    if (n_big >= 2 && n_big < valid) {
+        g_aud_big_mask     = mask;
+        g_aud_has_big_mask = true;
+    }
+}
+
+static void aud_apply_worker_affinity(int wid) {
+    pthread_once(&g_aud_aff_once, aud_detect_big_cores_once);
+    if (g_aud_perf_count >= 6 && wid < (g_aud_perf_count - 1)) {
+        (void)sched_setaffinity(0, sizeof(g_aud_perf_mask), &g_aud_perf_mask);
+    } else if (g_aud_has_big_mask) {
+        (void)sched_setaffinity(0, sizeof(g_aud_big_mask), &g_aud_big_mask);
+    }
+}
+#else
+static void aud_apply_worker_affinity(int wid) { (void)wid; }
+#endif
+
 static void *aud_tpool_worker_main(void *arg) {
     const aud_tpool_worker_arg_t *wa = (const aud_tpool_worker_arg_t *)arg;
     aud_tpool_t *pool = wa->pool;
     const int wid     = wa->wid;
     uint64_t seen_gen = 0ULL;
+    aud_apply_worker_affinity(wid);
 
     for (;;) {
         uint64_t cur_gen = atomic_load_explicit(&pool->w_slot[wid].gen, memory_order_acquire);
@@ -2002,21 +2100,62 @@ static float dot_generic_row(const uint8_t *w_row, uint32_t qtype, uint32_t K,
         }
         return acc;
     } else if (qtype == (uint32_t)Q4_AUD_QT_F16) {
+        uint32_t k = 0u;
+#if defined(__aarch64__)
+        float32x4_t s0 = vdupq_n_f32(0.0f);
+        float32x4_t s1 = vdupq_n_f32(0.0f);
+        for (; k + 8u <= K; k += 8u) {
+            uint16_t h[8];
+            memcpy(h, w_row + (size_t)k * 2u, 16u);
+            float wf[8];
+            for (int j = 0; j < 8; j++) wf[j] = aud_fp16_fast(h[j]);
+            s0 = vfmaq_f32(s0, vld1q_f32(wf + 0), vld1q_f32(x + k + 0u));
+            s1 = vfmaq_f32(s1, vld1q_f32(wf + 4), vld1q_f32(x + k + 4u));
+        }
+        float sum = vaddvq_f32(vaddq_f32(s0, s1));
+        for (; k < K; k++) {
+            uint16_t h = 0u;
+            memcpy(&h, w_row + (size_t)k * 2u, 2u);
+            sum += aud_fp16_fast(h) * x[k];
+        }
+        return sum;
+#else
         double sum = 0.0;
-        for (uint32_t k = 0u; k < K; k++) {
+        for (; k < K; k++) {
             uint16_t h = 0u;
             memcpy(&h, w_row + (size_t)k * 2u, 2u);
             sum += (double)q4_aud_fp16_to_f32(h) * (double)x[k];
         }
         return (float)sum;
+#endif
     } else if (qtype == (uint32_t)Q4_AUD_QT_BF16) {
+        uint32_t k = 0u;
+#if defined(__aarch64__)
+        float32x4_t s0 = vdupq_n_f32(0.0f);
+        float32x4_t s1 = vdupq_n_f32(0.0f);
+        for (; k + 8u <= K; k += 8u) {
+            uint16x8_t raw = vld1q_u16((const uint16_t *)(const void *)(w_row + (size_t)k * 2u));
+            float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw),  16));
+            float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+            s0 = vfmaq_f32(s0, w0, vld1q_f32(x + k + 0u));
+            s1 = vfmaq_f32(s1, w1, vld1q_f32(x + k + 4u));
+        }
+        float sum = vaddvq_f32(vaddq_f32(s0, s1));
+        for (; k < K; k++) {
+            uint16_t b = 0u;
+            memcpy(&b, w_row + (size_t)k * 2u, 2u);
+            sum += q4_aud_bf16_to_f32(b) * x[k];
+        }
+        return sum;
+#else
         double sum = 0.0;
-        for (uint32_t k = 0u; k < K; k++) {
+        for (; k < K; k++) {
             uint16_t b = 0u;
             memcpy(&b, w_row + (size_t)k * 2u, 2u);
             sum += (double)q4_aud_bf16_to_f32(b) * (double)x[k];
         }
         return (float)sum;
+#endif
     }
     return 0.0f;
 }
@@ -2869,6 +3008,17 @@ static inline aud_pack_mode_t aud_select_pack_mode(void) {
 }
 
 #if defined(__aarch64__)
+static inline void pack_6x32_smmla(const int8_t raw[8][32], int8_t out_pack[192]) {
+    for (int k8 = 0; k8 < 4; k8++) {
+        const int koff = k8 * 8;
+        for (int rp = 0; rp < 3; rp++) {
+            int8_t *dst = out_pack + (k8 * 3 + rp) * 16;
+            memcpy(dst + 0, raw[rp * 2 + 0] + koff, 8u);
+            memcpy(dst + 8, raw[rp * 2 + 1] + koff, 8u);
+        }
+    }
+}
+
 static inline void pack_8x32_smmla(const int8_t raw[8][32], int8_t out_pack[256]) {
     for (int k8 = 0; k8 < 4; k8++) {
         const int koff = k8 * 8;
@@ -2968,10 +3118,12 @@ static void tiled_q_pack_a_worker(void *arg, int tid, int nt) {
     const uint32_t t1 = (uint32_t)(((uint64_t)p->mt * (uint64_t)(tid + 1)) / (uint64_t)nt);
     if (t0 >= t1) return;
 
+    const uint32_t mr       = (p->mode == AUD_PACK_SMMLA) ? 6u : 8u;
+    const size_t   pk_bytes = (p->mode == AUD_PACK_SMMLA) ? 192u : 256u;
     int8_t a_raw[8][32] __attribute__((aligned(16)));
     for (uint32_t mti = t0; mti < t1; mti++) {
-        const uint32_t m_off = mti * 8u;
-        const uint32_t mc    = (m_off + 8u <= p->m_len) ? 8u : (p->m_len - m_off);
+        const uint32_t m_off = mti * mr;
+        const uint32_t mc    = (m_off + mr <= p->m_len) ? mr : (p->m_len - m_off);
         const uint32_t m_abs = p->m_start + m_off;
         for (size_t b = 0u; b < p->nb; b++) {
             float *sc_dst = p->a_sc + ((size_t)mti * p->nb + b) * 8u;
@@ -2981,9 +3133,15 @@ static void tiled_q_pack_a_worker(void *arg, int tid, int nt) {
             }
             for (uint32_t r = mc; r < 8u; r++) {
                 sc_dst[r] = 0.0f;
-                memset(a_raw[r], 0, 32u);
+                if (r < mr) memset(a_raw[r], 0, 32u);
             }
-            int8_t *pk_dst = p->a_pack + ((size_t)mti * p->nb + b) * 256u;
+            int8_t *pk_dst = p->a_pack + ((size_t)mti * p->nb + b) * pk_bytes;
+#if defined(__aarch64__)
+            if (p->mode == AUD_PACK_SMMLA) {
+                pack_6x32_smmla(a_raw, pk_dst);
+                continue;
+            }
+#endif
             pack_8x32_for_mode(a_raw, pk_dst, p->mode);
         }
     }
@@ -3024,6 +3182,13 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
 #if defined(__aarch64__)
     const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
     const int8x16_t  sub8    = vdupq_n_s8(8);
+    const uint8x16_t bit16_v = vdupq_n_u8(16u);
+    const int8x16_t  sub16   = vdupq_n_s8(16);
+    static const uint8_t k_q5_bit_mask[16] = {
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u
+    };
+    const uint8x16_t q5_bmask = vld1q_u8(k_q5_bit_mask);
 #endif
 
     /* Step 1: Unpack & pack all nb blocks of this 8-row weight tile ONCE! */
@@ -3039,33 +3204,58 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
                 memcpy(&dh, sblk + (size_t)r4 * 2u, 2u);
                 bs_dst[c] = aud_fp16_fast(dh);
                 const uint8_t *qh = sblk + 8u + (size_t)r4 * 4u;
+                const uint8_t *qs = sblk + 24u + (size_t)r4 * 16u;
+#if defined(__aarch64__)
+                const uint8x16_t raw  = vld1q_u8(qs);
+                const uint8x16_t qhb0 = vcombine_u8(vdup_n_u8(qh[0]), vdup_n_u8(qh[1]));
+                const uint8x16_t qhb1 = vcombine_u8(vdup_n_u8(qh[2]), vdup_n_u8(qh[3]));
+                const uint8x16_t h0   = vandq_u8(vtstq_u8(qhb0, q5_bmask), bit16_v);
+                const uint8x16_t h1   = vandq_u8(vtstq_u8(qhb1, q5_bmask), bit16_v);
+                const int8x16_t  lo   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(raw, mask_lo), h0)), sub16);
+                const int8x16_t  hi   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(raw, 4),     h1)), sub16);
+                vst1q_s8(b_raw[c] +  0, lo);
+                vst1q_s8(b_raw[c] + 16, hi);
+#else
                 const uint32_t qh_bits = ((uint32_t)qh[0]) |
                                          ((uint32_t)qh[1] << 8) |
                                          ((uint32_t)qh[2] << 16) |
                                          ((uint32_t)qh[3] << 24);
-                const uint8_t *qs = sblk + 24u + (size_t)r4 * 16u;
                 for (int k = 0; k < 16; k++) {
                     const int hi0 = (int)((qh_bits >> k) & 1u) << 4;
                     const int hi1 = (int)((qh_bits >> (k + 16)) & 1u) << 4;
                     b_raw[c][k]      = (int8_t)(((int)(qs[k] & 0x0Fu) | hi0) - 16);
                     b_raw[c][k + 16] = (int8_t)(((int)(qs[k] >> 4)    | hi1) - 16);
                 }
+#endif
             } else if (qt == (uint32_t)Q4_AUD_QT_Q5_0_G32) {
                 const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * Q4_AUD_Q5_BLOCK_BYTES;
                 uint16_t dh = 0u;
                 memcpy(&dh, blk, 2u);
                 bs_dst[c] = aud_fp16_fast(dh);
-                const uint32_t qh_bits = ((uint32_t)blk[2]) |
-                                         ((uint32_t)blk[3] << 8) |
-                                         ((uint32_t)blk[4] << 16) |
-                                         ((uint32_t)blk[5] << 24);
+                const uint8_t *qh = blk + 2u;
                 const uint8_t *qs = blk + 6u;
+#if defined(__aarch64__)
+                const uint8x16_t raw  = vld1q_u8(qs);
+                const uint8x16_t qhb0 = vcombine_u8(vdup_n_u8(qh[0]), vdup_n_u8(qh[1]));
+                const uint8x16_t qhb1 = vcombine_u8(vdup_n_u8(qh[2]), vdup_n_u8(qh[3]));
+                const uint8x16_t h0   = vandq_u8(vtstq_u8(qhb0, q5_bmask), bit16_v);
+                const uint8x16_t h1   = vandq_u8(vtstq_u8(qhb1, q5_bmask), bit16_v);
+                const int8x16_t  lo   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(raw, mask_lo), h0)), sub16);
+                const int8x16_t  hi   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(raw, 4),     h1)), sub16);
+                vst1q_s8(b_raw[c] +  0, lo);
+                vst1q_s8(b_raw[c] + 16, hi);
+#else
+                const uint32_t qh_bits = ((uint32_t)qh[0]) |
+                                         ((uint32_t)qh[1] << 8) |
+                                         ((uint32_t)qh[2] << 16) |
+                                         ((uint32_t)qh[3] << 24);
                 for (int k = 0; k < 16; k++) {
                     const int hi0 = (int)((qh_bits >> k) & 1u) << 4;
                     const int hi1 = (int)((qh_bits >> (k + 16)) & 1u) << 4;
                     b_raw[c][k]      = (int8_t)(((int)(qs[k] & 0x0Fu) | hi0) - 16);
                     b_raw[c][k + 16] = (int8_t)(((int)(qs[k] >> 4)    | hi1) - 16);
                 }
+#endif
             } else if (qt == (uint32_t)Q4_AUD_QT_Q4_0_G32) {
                 const uint8_t *blk = j->w_data + (size_t)(nb0 + c) * j->rstride + b * Q4_AUD_Q4_BLOCK_BYTES;
                 uint16_t dh = 0u;
@@ -3100,12 +3290,14 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
     }
 
     /* Step 2: Sweep ALL M-tiles reusing pre-packed A and L1/L2-hot B! */
+    const uint32_t mr       = (j->mode == AUD_PACK_SMMLA) ? 6u : 8u;
+    const size_t   pk_bytes = (j->mode == AUD_PACK_SMMLA) ? 192u : 256u;
     for (uint32_t mti = 0u; mti < j->mt; mti++) {
-        const uint32_t m_off = mti * 8u;
-        const uint32_t mc    = (m_off + 8u <= j->m_len) ? 8u : (j->m_len - m_off);
+        const uint32_t m_off = mti * mr;
+        const uint32_t mc    = (m_off + mr <= j->m_len) ? mr : (j->m_len - m_off);
         const uint32_t m_abs = j->m_start + m_off;
 
-        const int8_t *a_tile_pk = j->a_pack + (size_t)mti * nb * 256u;
+        const int8_t *a_tile_pk = j->a_pack + (size_t)mti * nb * pk_bytes;
         const float  *a_tile_sc = j->a_sc   + (size_t)mti * nb * 8u;
 
 #if defined(__aarch64__)
@@ -3117,12 +3309,8 @@ static void tiled_q_gemm_run_tile(const tiled_q_gemm_ctx_t *j,
                                                   (uint32_t)nb, &acc[4][0]);
             }
         } else if (j->mode == AUD_PACK_SMMLA) {
-            q4aud_gemm_smmla_4x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+            q4aud_gemm_smmla_6x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
                                             (uint32_t)nb, &acc[0][0]);
-            if (mc > 4u) {
-                q4aud_gemm_smmla_4x8_nb_aarch64(a_tile_pk + 32u, a_tile_sc + 4u, b_pack, b_sc,
-                                                (uint32_t)nb, &acc[4][0]);
-            }
         } else if (j->mode == AUD_PACK_SDOT) {
             q4aud_gemm_sdot_8x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
                                            (uint32_t)nb, &acc[0][0]);
@@ -3278,13 +3466,15 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
     if (max_N < 32u) nt = 1;
 
     /* Cap A-pack scratch at <= 8 MiB per M-chunk so peak RAM stays tiny on 12 GB Android */
-    const size_t bytes_per_mt = nb * (256u + 8u * sizeof(float));
+    const uint32_t mr           = (mode == AUD_PACK_SMMLA) ? 6u : 8u;
+    const size_t   a_pk_bytes   = (mode == AUD_PACK_SMMLA) ? 192u : 256u;
+    const size_t   bytes_per_mt = nb * (a_pk_bytes + 8u * sizeof(float));
     size_t max_mt = (8u * 1024u * 1024u) / (bytes_per_mt ? bytes_per_mt : 1u);
     if (max_mt < 1u) max_mt = 1u;
-    const uint32_t total_mt = (M + 7u) / 8u;
+    const uint32_t total_mt = (M + mr - 1u) / mr;
     if (max_mt > (size_t)total_mt) max_mt = (size_t)total_mt;
 
-    const size_t need_a_pk = max_mt * nb * 256u;
+    const size_t need_a_pk = max_mt * nb * a_pk_bytes;
     const size_t need_a_sc = max_mt * nb * 8u * sizeof(float);
     const size_t need_b_pk = nb * 256u;
     const size_t need_b_sc = nb * 8u * sizeof(float);
@@ -3318,10 +3508,10 @@ static void tiled_q_gemm_multi_run(uint32_t n_proj,
         }
     }
 
-    const uint32_t m_chunk_cap = (uint32_t)(max_mt * 8u);
+    const uint32_t m_chunk_cap = (uint32_t)(max_mt * mr);
     for (uint32_t m_start = 0u; m_start < M; m_start += m_chunk_cap) {
         const uint32_t m_len = (m_start + m_chunk_cap <= M) ? m_chunk_cap : (M - m_start);
-        const uint32_t mt    = (m_len + 7u) / 8u;
+        const uint32_t mt    = (m_len + mr - 1u) / mr;
 
         pack_a_ctx_t pctx = { X, m_start, m_len, K, nb, mt, mode, a_pack, a_sc };
         const int nt_pack = (use_pool && mt >= 8u && nt > 1) ? nt : 1;
@@ -3413,6 +3603,348 @@ void q4_aud_gemm_q5_0(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
 void q4_aud_gemm_q5_0_4x4(const uint8_t *w_data, uint32_t M, uint32_t N, uint32_t K,
                           const float *bias_opt, const float *X, float *Y, int n_threads) {
     tiled_q_gemm_run(w_data, Q4_AUD_QT_Q5_0_4X4, M, N, K, bias_opt, X, Y, n_threads);
+}
+
+/* =========================================================================
+ * 5b-2. Persistent Pre-Packed SMMLA/SVE-I8MM/SDOT Weight Cache
+ *       - Eliminates per-call B-tile unpacking (Smart Turn I8_PER_ROW &
+ *         Supertonic-3 VE Q8_0 across all 5 ODE steps!)
+ * ========================================================================= */
+
+struct q4_aud_packed_w_s {
+    uint32_t        N;
+    uint32_t        K;
+    uint32_t        n_tiles;
+    size_t          nb;
+    aud_pack_mode_t mode;
+    int8_t         *b_pack; /* [n_tiles][nb][256] 64B aligned */
+    float          *b_sc;   /* [n_tiles][nb][8]   64B aligned */
+};
+
+static q4_aud_packed_w_t *aud_packed_w_alloc(uint32_t N, uint32_t K) {
+    if (N == 0u || K == 0u) return NULL;
+    const uint32_t n_tiles = (N + 7u) / 8u;
+    const size_t   nb      = ((size_t)K + 31u) / 32u;
+    if (nb == 0u || (size_t)n_tiles > (SIZE_MAX / 256u) / nb) return NULL;
+    q4_aud_packed_w_t *pw = (q4_aud_packed_w_t *)calloc(1u, sizeof(*pw));
+    if (!pw) return NULL;
+    pw->N       = N;
+    pw->K       = K;
+    pw->n_tiles = n_tiles;
+    pw->nb      = nb;
+    pw->mode    = aud_select_pack_mode();
+    pw->b_pack  = (int8_t *)aud_alloc_aligned64((size_t)n_tiles * nb * 256u);
+    pw->b_sc    = (float  *)aud_alloc_aligned64((size_t)n_tiles * nb * 8u * sizeof(float));
+    if (!pw->b_pack || !pw->b_sc) {
+        free(pw->b_pack);
+        free(pw->b_sc);
+        free(pw);
+        return NULL;
+    }
+    return pw;
+}
+
+q4_aud_packed_w_t *q4_aud_packed_w_create_q8_0(const uint8_t *w_data, uint32_t N, uint32_t K) {
+    if (!w_data || N == 0u || K == 0u) return NULL;
+    q4_aud_packed_w_t *pw = aud_packed_w_alloc(N, K);
+    if (!pw) return NULL;
+    const size_t nb      = pw->nb;
+    const size_t rstride = nb * Q4_AUD_Q8_BLOCK_BYTES;
+    int8_t b_raw[8][32] __attribute__((aligned(16)));
+    for (uint32_t ti = 0u; ti < pw->n_tiles; ti++) {
+        const uint32_t nb0 = ti * 8u;
+        const uint32_t nc  = (nb0 + 8u <= N) ? 8u : (N - nb0);
+        int8_t *tpk = pw->b_pack + (size_t)ti * nb * 256u;
+        float  *tsc = pw->b_sc   + (size_t)ti * nb * 8u;
+        for (size_t b = 0u; b < nb; b++) {
+            float *bs_dst = tsc + b * 8u;
+            for (uint32_t c = 0u; c < nc; c++) {
+                const uint8_t *blk = w_data + (size_t)(nb0 + c) * rstride + b * Q4_AUD_Q8_BLOCK_BYTES;
+                uint16_t dh = 0u;
+                memcpy(&dh, blk, 2u);
+                bs_dst[c] = aud_fp16_fast(dh);
+                memcpy(b_raw[c], blk + 2u, 32u);
+            }
+            for (uint32_t c = nc; c < 8u; c++) {
+                bs_dst[c] = 0.0f;
+                memset(b_raw[c], 0, 32u);
+            }
+            pack_8x32_for_mode(b_raw, tpk + b * 256u, pw->mode);
+        }
+    }
+    return pw;
+}
+
+q4_aud_packed_w_t *q4_aud_packed_w_create_i8_per_row(const uint8_t *w_i8_pr, uint32_t N, uint32_t K) {
+    if (!w_i8_pr || N == 0u || K == 0u) return NULL;
+    q4_aud_packed_w_t *pw = aud_packed_w_alloc(N, K);
+    if (!pw) return NULL;
+    const size_t nb      = pw->nb;
+    const size_t rstride = (size_t)(4u + ((K + 3u) & ~3u));
+    int8_t b_raw[8][32] __attribute__((aligned(16)));
+    for (uint32_t ti = 0u; ti < pw->n_tiles; ti++) {
+        const uint32_t nb0 = ti * 8u;
+        const uint32_t nc  = (nb0 + 8u <= N) ? 8u : (N - nb0);
+        float row_sc[8];
+        const int8_t *row_q[8];
+        for (uint32_t c = 0u; c < nc; c++) {
+            const uint8_t *rn = w_i8_pr + (size_t)(nb0 + c) * rstride;
+            float sc = 0.0f;
+            memcpy(&sc, rn, 4u);
+            row_sc[c] = sc;
+            row_q[c]  = (const int8_t *)(rn + 4u);
+        }
+        for (uint32_t c = nc; c < 8u; c++) {
+            row_sc[c] = 0.0f;
+            row_q[c]  = NULL;
+        }
+        int8_t *tpk = pw->b_pack + (size_t)ti * nb * 256u;
+        float  *tsc = pw->b_sc   + (size_t)ti * nb * 8u;
+        for (size_t b = 0u; b < nb; b++) {
+            const uint32_t off = (uint32_t)(b * 32u);
+            const uint32_t len = (off + 32u <= K) ? 32u : ((off < K) ? (K - off) : 0u);
+            float *bs_dst = tsc + b * 8u;
+            for (uint32_t c = 0u; c < nc; c++) {
+                bs_dst[c] = row_sc[c];
+                if (len > 0u) memcpy(b_raw[c], row_q[c] + off, (size_t)len);
+                if (len < 32u) memset(b_raw[c] + len, 0, (size_t)(32u - len));
+            }
+            for (uint32_t c = nc; c < 8u; c++) {
+                bs_dst[c] = 0.0f;
+                memset(b_raw[c], 0, 32u);
+            }
+            pack_8x32_for_mode(b_raw, tpk + b * 256u, pw->mode);
+        }
+    }
+    return pw;
+}
+
+void q4_aud_packed_w_destroy(q4_aud_packed_w_t *pw) {
+    if (!pw) return;
+    free(pw->b_pack);
+    free(pw->b_sc);
+    free(pw);
+}
+
+typedef struct packed_gemm_ctx_s {
+    const q4_aud_packed_w_t *pw;
+    uint32_t                 m_start;
+    uint32_t                 m_len;
+    uint32_t                 mt;
+    const float             *bias_opt;
+    const int8_t            *a_pack;
+    const float             *a_sc;
+    float                   *Y;
+    uint32_t                 chunk_tiles;
+    _Alignas(64) _Atomic uint32_t next_tile;
+} packed_gemm_ctx_t;
+
+static void packed_gemm_run_tile(const packed_gemm_ctx_t *j, uint32_t ti) {
+    const q4_aud_packed_w_t *pw = j->pw;
+    const uint32_t nb0    = ti * 8u;
+    const uint32_t nc     = (nb0 + 8u <= pw->N) ? 8u : (pw->N - nb0);
+    const size_t   nb     = pw->nb;
+    const int8_t  *b_pack = pw->b_pack + (size_t)ti * nb * 256u;
+    const float   *b_sc   = pw->b_sc   + (size_t)ti * nb * 8u;
+
+    int32_t c_i32[8][8] __attribute__((aligned(16)));
+    float   acc[8][8]   __attribute__((aligned(16)));
+    const uint32_t mr       = (pw->mode == AUD_PACK_SMMLA) ? 6u : 8u;
+    const size_t   pk_bytes = (pw->mode == AUD_PACK_SMMLA) ? 192u : 256u;
+
+    for (uint32_t mti = 0u; mti < j->mt; mti++) {
+        const uint32_t m_off = mti * mr;
+        const uint32_t mc    = (m_off + mr <= j->m_len) ? mr : (j->m_len - m_off);
+        const uint32_t m_abs = j->m_start + m_off;
+        const int8_t  *a_tile_pk = j->a_pack + (size_t)mti * nb * pk_bytes;
+        const float   *a_tile_sc = j->a_sc   + (size_t)mti * nb * 8u;
+
+#if defined(__aarch64__)
+        if (pw->mode == AUD_PACK_SVEI8MM) {
+            q4aud_gemm_svei8mm_4x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+                                              (uint32_t)nb, &acc[0][0]);
+            if (mc > 4u) {
+                q4aud_gemm_svei8mm_4x8_nb_aarch64(a_tile_pk + 32u, a_tile_sc + 4u, b_pack, b_sc,
+                                                  (uint32_t)nb, &acc[4][0]);
+            }
+        } else if (pw->mode == AUD_PACK_SMMLA) {
+            q4aud_gemm_smmla_6x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+                                            (uint32_t)nb, &acc[0][0]);
+        } else if (pw->mode == AUD_PACK_SDOT) {
+            q4aud_gemm_sdot_8x8_nb_aarch64(a_tile_pk, a_tile_sc, b_pack, b_sc,
+                                           (uint32_t)nb, &acc[0][0]);
+        } else {
+            memset(acc, 0, sizeof(acc));
+            for (size_t b = 0u; b < nb; b++) {
+                blk32_packed_8x8_dispatch(a_tile_pk + b * 256u, b_pack + b * 256u, pw->mode, c_i32);
+                const float *as = a_tile_sc + b * 8u;
+                const float *bs = b_sc + b * 8u;
+                const float32x4_t bsc0 = vld1q_f32(bs + 0);
+                const float32x4_t bsc1 = vld1q_f32(bs + 4);
+                for (uint32_t r = 0u; r < mc; r++) {
+                    const float32x4_t as_v = vdupq_n_f32(as[r]);
+                    const float32x4_t s0   = vmulq_f32(bsc0, as_v);
+                    const float32x4_t s1   = vmulq_f32(bsc1, as_v);
+                    const float32x4_t f0   = vcvtq_f32_s32(vld1q_s32(&c_i32[r][0]));
+                    const float32x4_t f1   = vcvtq_f32_s32(vld1q_s32(&c_i32[r][4]));
+                    vst1q_f32(&acc[r][0], vfmaq_f32(vld1q_f32(&acc[r][0]), s0, f0));
+                    vst1q_f32(&acc[r][4], vfmaq_f32(vld1q_f32(&acc[r][4]), s1, f1));
+                }
+            }
+        }
+#else
+        memset(acc, 0, sizeof(acc));
+        for (size_t b = 0u; b < nb; b++) {
+            blk32_packed_8x8_dispatch(a_tile_pk + b * 256u, b_pack + b * 256u, pw->mode, c_i32);
+            const float *as = a_tile_sc + b * 8u;
+            const float *bs = b_sc + b * 8u;
+            for (uint32_t r = 0u; r < mc; r++) {
+                const float asr = as[r];
+                for (uint32_t c = 0u; c < nc; c++) {
+                    acc[r][c] += (bs[c] * asr) * (float)c_i32[r][c];
+                }
+            }
+        }
+#endif
+
+        for (uint32_t r = 0u; r < mc; r++) {
+            float *yr = j->Y + (size_t)(m_abs + r) * pw->N + nb0;
+            if (j->bias_opt) {
+                const float *br = j->bias_opt + nb0;
+                for (uint32_t c = 0u; c < nc; c++) yr[c] = acc[r][c] + br[c];
+            } else {
+                memcpy(yr, acc[r], (size_t)nc * sizeof(float));
+            }
+        }
+    }
+}
+
+static void packed_gemm_tpool_worker(void *arg, int tid, int nt) {
+    packed_gemm_ctx_t *j = (packed_gemm_ctx_t *)arg;
+    const uint32_t n_tiles = j->pw->n_tiles;
+    if (j->chunk_tiles > 0u && nt > 1) {
+        for (;;) {
+            const uint32_t t0 = atomic_fetch_add_explicit(&j->next_tile, j->chunk_tiles, memory_order_relaxed);
+            if (t0 >= n_tiles) break;
+            uint32_t t1 = t0 + j->chunk_tiles;
+            if (t1 > n_tiles) t1 = n_tiles;
+            for (uint32_t ti = t0; ti < t1; ti++) packed_gemm_run_tile(j, ti);
+        }
+        return;
+    }
+    const uint32_t t0 = (uint32_t)(((uint64_t)n_tiles * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)n_tiles * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    for (uint32_t ti = t0; ti < t1; ti++) packed_gemm_run_tile(j, ti);
+}
+
+void q4_aud_gemm_packed_multi(uint32_t n_proj,
+                              const q4_aud_packed_w_t *const *pws,
+                              const float *const *biases_opt,
+                              float *const *Ys,
+                              uint32_t M,
+                              const float *X,
+                              int n_threads) {
+    if (n_proj == 0u || !pws || !Ys || !X || M == 0u) return;
+    const q4_aud_packed_w_t *ref = NULL;
+    uint32_t max_N = 0u;
+    for (uint32_t p = 0u; p < n_proj; p++) {
+        if (!pws[p] || !Ys[p]) continue;
+        if (!ref) ref = pws[p];
+        else if (pws[p]->K != ref->K || pws[p]->mode != ref->mode) return;
+        if (pws[p]->N > max_N) max_N = pws[p]->N;
+    }
+    if (!ref || max_N == 0u) return;
+
+    const uint32_t        K    = ref->K;
+    const size_t          nb   = ref->nb;
+    const aud_pack_mode_t mode = ref->mode;
+
+    int nt = (n_threads > 1) ? n_threads : 1;
+    if (nt > Q4_AUD_TPOOL_MAX_THREADS) nt = Q4_AUD_TPOOL_MAX_THREADS;
+    if (max_N < 32u) nt = 1;
+
+    const uint32_t mr           = (mode == AUD_PACK_SMMLA) ? 6u : 8u;
+    const size_t   a_pk_bytes   = (mode == AUD_PACK_SMMLA) ? 192u : 256u;
+    const size_t   bytes_per_mt = nb * (a_pk_bytes + 8u * sizeof(float));
+    size_t max_mt = (8u * 1024u * 1024u) / (bytes_per_mt ? bytes_per_mt : 1u);
+    if (max_mt < 1u) max_mt = 1u;
+    const uint32_t total_mt = (M + mr - 1u) / mr;
+    if (max_mt > (size_t)total_mt) max_mt = (size_t)total_mt;
+
+    const size_t need_a_pk = max_mt * nb * a_pk_bytes;
+    const size_t need_a_sc = max_mt * nb * 8u * sizeof(float);
+
+    aud_tpool_t *pool = aud_cur_tpool();
+    bool use_pool = false;
+    if (pthread_mutex_trylock(&pool->dispatch_mu) == 0) {
+        if (!pool->shutdown_done) {
+            int act_nt = (nt > 1) ? aud_tpool_ensure_workers_locked(pool, nt) : 1;
+            if (aud_tpool_ensure_gemm_scratch_locked(pool, need_a_pk, need_a_sc, 0u, 0u, act_nt)) {
+                use_pool = true;
+                nt = act_nt;
+            }
+        }
+        if (!use_pool) pthread_mutex_unlock(&pool->dispatch_mu);
+    }
+
+    int8_t *a_pack = NULL;
+    float  *a_sc   = NULL;
+    if (use_pool) {
+        a_pack = pool->gemm_a_pack;
+        a_sc   = pool->gemm_a_sc;
+    } else {
+        nt = 1;
+        a_pack = (int8_t *)aud_alloc_aligned64(need_a_pk);
+        a_sc   = (float  *)aud_alloc_aligned64(need_a_sc);
+        if (!a_pack || !a_sc) {
+            free(a_pack);
+            free(a_sc);
+            return;
+        }
+    }
+
+    const uint32_t m_chunk_cap = (uint32_t)(max_mt * mr);
+    for (uint32_t m_start = 0u; m_start < M; m_start += m_chunk_cap) {
+        const uint32_t m_len = (m_start + m_chunk_cap <= M) ? m_chunk_cap : (M - m_start);
+        const uint32_t mt    = (m_len + mr - 1u) / mr;
+
+        pack_a_ctx_t pctx = { X, m_start, m_len, K, nb, mt, mode, a_pack, a_sc };
+        const int nt_pack = (use_pool && mt >= 4u && nt > 1) ? nt : 1;
+        if (use_pool && nt_pack > 1) {
+            aud_tpool_run_locked(pool, tiled_q_pack_a_worker, &pctx, nt_pack);
+        } else {
+            tiled_q_pack_a_worker(&pctx, 0, 1);
+        }
+
+        for (uint32_t p = 0u; p < n_proj; p++) {
+            if (!pws[p] || !Ys[p] || pws[p]->N == 0u) continue;
+            const int nt_p = (use_pool && pws[p]->N >= 32u && nt > 1) ? nt : 1;
+            packed_gemm_ctx_t gctx;
+            memset(&gctx, 0, sizeof(gctx));
+            gctx.pw          = pws[p];
+            gctx.m_start     = m_start;
+            gctx.m_len       = m_len;
+            gctx.mt          = mt;
+            gctx.bias_opt    = biases_opt ? biases_opt[p] : NULL;
+            gctx.a_pack      = a_pack;
+            gctx.a_sc        = a_sc;
+            gctx.Y           = Ys[p];
+            gctx.chunk_tiles = (nt_p > 1 && pws[p]->n_tiles >= 24u) ? 4u : 0u;
+            atomic_init(&gctx.next_tile, 0u);
+            if (use_pool && nt_p > 1) {
+                aud_tpool_run_locked(pool, packed_gemm_tpool_worker, &gctx, nt_p);
+            } else {
+                packed_gemm_tpool_worker(&gctx, 0, 1);
+            }
+        }
+    }
+
+    if (use_pool) {
+        pthread_mutex_unlock(&pool->dispatch_mu);
+    } else {
+        free(a_pack);
+        free(a_sc);
+    }
 }
 
 /* =========================================================================
@@ -3953,12 +4485,22 @@ int q4_aud_linear_tensor(const q4_audio_file_t *f,
  *    GELU, SiLU, Softmax, RoPE)
  * ========================================================================= */
 
-void q4_aud_rmsnorm(const float *x, const float *gamma, float *y,
-                    uint32_t n_rows, uint32_t dim, float eps) {
-    if (!x || !y || n_rows == 0u || dim == 0u) return;
-    for (uint32_t r = 0u; r < n_rows; r++) {
-        const float *xr = x + (size_t)r * dim;
-        float       *yr = y + (size_t)r * dim;
+typedef struct rmsnorm_par_ctx_s {
+    const float *x;
+    const float *gamma;
+    float       *y;
+    uint32_t     n_rows;
+    uint32_t     dim;
+    float        eps;
+} rmsnorm_par_ctx_t;
+
+static void rmsnorm_run_range(const rmsnorm_par_ctx_t *p, uint32_t r0, uint32_t r1) {
+    const uint32_t dim   = p->dim;
+    const float   *gamma = p->gamma;
+    const float    eps   = p->eps;
+    for (uint32_t r = r0; r < r1; r++) {
+        const float *xr = p->x + (size_t)r * dim;
+        float       *yr = p->y + (size_t)r * dim;
 #if defined(__aarch64__)
         float32x4_t s0 = vdupq_n_f32(0.0f);
         float32x4_t s1 = vdupq_n_f32(0.0f);
@@ -4010,12 +4552,42 @@ void q4_aud_rmsnorm(const float *x, const float *gamma, float *y,
     }
 }
 
-void q4_aud_layernorm(const float *x, const float *gamma, const float *beta,
-                      float *y, uint32_t n_rows, uint32_t dim, float eps) {
+static void rmsnorm_worker(void *arg, int tid, int nt) {
+    const rmsnorm_par_ctx_t *p = (const rmsnorm_par_ctx_t *)arg;
+    const uint32_t r0 = (uint32_t)(((uint64_t)p->n_rows * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)p->n_rows * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    if (r0 < r1) rmsnorm_run_range(p, r0, r1);
+}
+
+void q4_aud_rmsnorm(const float *x, const float *gamma, float *y,
+                    uint32_t n_rows, uint32_t dim, float eps) {
     if (!x || !y || n_rows == 0u || dim == 0u) return;
-    for (uint32_t r = 0u; r < n_rows; r++) {
-        const float *xr = x + (size_t)r * dim;
-        float       *yr = y + (size_t)r * dim;
+    rmsnorm_par_ctx_t ctx = { x, gamma, y, n_rows, dim, eps };
+    if (n_rows >= 24u && (size_t)n_rows * (size_t)dim >= 8192u) {
+        aud_tpool_run(rmsnorm_worker, &ctx, 6);
+        return;
+    }
+    rmsnorm_run_range(&ctx, 0u, n_rows);
+}
+
+typedef struct layernorm_par_ctx_s {
+    const float *x;
+    const float *gamma;
+    const float *beta;
+    float       *y;
+    uint32_t     n_rows;
+    uint32_t     dim;
+    float        eps;
+} layernorm_par_ctx_t;
+
+static void layernorm_run_range(const layernorm_par_ctx_t *p, uint32_t r0, uint32_t r1) {
+    const uint32_t dim   = p->dim;
+    const float   *gamma = p->gamma;
+    const float   *beta  = p->beta;
+    const float    eps   = p->eps;
+    for (uint32_t r = r0; r < r1; r++) {
+        const float *xr = p->x + (size_t)r * dim;
+        float       *yr = p->y + (size_t)r * dim;
 #if defined(__aarch64__)
         float32x4_t m0 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
         uint32_t d = 0u;
@@ -4074,6 +4646,24 @@ void q4_aud_layernorm(const float *x, const float *gamma, const float *beta,
         }
 #endif
     }
+}
+
+static void layernorm_worker(void *arg, int tid, int nt) {
+    const layernorm_par_ctx_t *p = (const layernorm_par_ctx_t *)arg;
+    const uint32_t r0 = (uint32_t)(((uint64_t)p->n_rows * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t r1 = (uint32_t)(((uint64_t)p->n_rows * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    if (r0 < r1) layernorm_run_range(p, r0, r1);
+}
+
+void q4_aud_layernorm(const float *x, const float *gamma, const float *beta,
+                      float *y, uint32_t n_rows, uint32_t dim, float eps) {
+    if (!x || !y || n_rows == 0u || dim == 0u) return;
+    layernorm_par_ctx_t ctx = { x, gamma, beta, y, n_rows, dim, eps };
+    if (n_rows >= 24u && (size_t)n_rows * (size_t)dim >= 8192u) {
+        aud_tpool_run(layernorm_worker, &ctx, 6);
+        return;
+    }
+    layernorm_run_range(&ctx, 0u, n_rows);
 }
 
 typedef struct gn_par_ctx_s {
@@ -4217,9 +4807,9 @@ static void silu_worker(void *arg, int tid, int nt) {
 
 void q4_aud_silu_inplace(float *x, size_t n) {
     if (!x || n == 0u) return;
-    if (n >= 32768u) {
+    if (n >= 16384u) {
         silu_par_ctx_t ctx = { x, n };
-        aud_tpool_run(silu_worker, &ctx, 4);
+        aud_tpool_run(silu_worker, &ctx, 6);
         return;
     }
     silu_range(x, 0u, n);
@@ -4431,6 +5021,71 @@ void q4_aud_apply_rope_neox(float *x, uint32_t n_tok, uint32_t pos_offset,
             }
         }
     }
+}
+
+typedef struct rope_tbl_par_ctx_s {
+    float       *x;
+    const float *cos_tbl;
+    const float *sin_tbl;
+    uint32_t     n_tok;
+    uint32_t     pos_offset;
+    uint32_t     n_heads;
+    uint32_t     head_dim;
+    uint32_t     half;
+} rope_tbl_par_ctx_t;
+
+static void rope_tbl_run_range(const rope_tbl_par_ctx_t *p, uint32_t t0, uint32_t t1) {
+    const uint32_t half     = p->half;
+    const uint32_t n_heads  = p->n_heads;
+    const uint32_t head_dim = p->head_dim;
+    for (uint32_t t = t0; t < t1; t++) {
+        const size_t row_off = (size_t)(p->pos_offset + t) * (size_t)half;
+        const float *ct = p->cos_tbl + row_off;
+        const float *st = p->sin_tbl + row_off;
+        for (uint32_t h = 0u; h < n_heads; h++) {
+            float *vh = p->x + ((size_t)t * n_heads + h) * head_dim;
+            uint32_t j = 0u;
+#if defined(__aarch64__)
+            for (; j + 4u <= half; j += 4u) {
+                const float32x4_t x0 = vld1q_f32(vh + j);
+                const float32x4_t x1 = vld1q_f32(vh + j + half);
+                const float32x4_t cv = vld1q_f32(ct + j);
+                const float32x4_t sv = vld1q_f32(st + j);
+                vst1q_f32(vh + j,        vfmsq_f32(vmulq_f32(x0, cv), x1, sv));
+                vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(x1, cv), x0, sv));
+            }
+#endif
+            for (; j < half; j++) {
+                const float x0 = vh[j];
+                const float x1 = vh[j + half];
+                vh[j]        = x0 * ct[j] - x1 * st[j];
+                vh[j + half] = x1 * ct[j] + x0 * st[j];
+            }
+        }
+    }
+}
+
+static void rope_tbl_worker(void *arg, int tid, int nt) {
+    const rope_tbl_par_ctx_t *p = (const rope_tbl_par_ctx_t *)arg;
+    const uint32_t t0 = (uint32_t)(((uint64_t)p->n_tok * (uint64_t)tid) / (uint64_t)nt);
+    const uint32_t t1 = (uint32_t)(((uint64_t)p->n_tok * (uint64_t)(tid + 1)) / (uint64_t)nt);
+    if (t0 < t1) rope_tbl_run_range(p, t0, t1);
+}
+
+void q4_aud_apply_rope_neox_table(float *x, uint32_t n_tok, uint32_t pos_offset,
+                                  uint32_t n_heads, uint32_t head_dim,
+                                  const float *cos_tbl, const float *sin_tbl,
+                                  uint32_t tbl_max_pos) {
+    if (!x || !cos_tbl || !sin_tbl || n_tok == 0u || n_heads == 0u ||
+        (head_dim & 1u) != 0u || (uint64_t)pos_offset + (uint64_t)n_tok > (uint64_t)tbl_max_pos) {
+        return;
+    }
+    rope_tbl_par_ctx_t ctx = { x, cos_tbl, sin_tbl, n_tok, pos_offset, n_heads, head_dim, head_dim / 2u };
+    if (n_tok >= 32u && (size_t)n_tok * n_heads * head_dim >= 16384u) {
+        aud_tpool_run(rope_tbl_worker, &ctx, 6);
+        return;
+    }
+    rope_tbl_run_range(&ctx, 0u, n_tok);
 }
 
 void q4_aud_apply_rope_interleaved(float *x, uint32_t n_tok, uint32_t pos_offset,
