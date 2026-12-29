@@ -308,6 +308,16 @@ static void test_trec_fork_reanchoring(void) {
     CHECK(ro.probs[idx70] > 0.25f && ro.probs[idx70] <= 0.99f,
           "fork node 70 probability boosted cleanly within (0.25, 0.99]");
 
+    /* R1 [P1-1] regression: duplicate siblings under same parent must fail closed */
+    const int32_t dup_toks[3] = { 60, 60, 61 };
+    const int8_t  dup_pars[3] = { -1, -1,  1 };
+    const float   dup_pr[3]   = { 0.50f, 0.40f, 0.30f };
+    q4_trec_reanchor_out_t ro_dup;
+    CHECK(!q4_token_recycling_reanchor_forks(tr, anchor, dup_toks, dup_pars, dup_pr,
+                                             3u, 5u, 1000u, 0.05f, &ro_dup) &&
+          ro_dup.n_draft == 0u,
+          "reanchor_forks rejects duplicate sibling input fail-closed (no root reparent)");
+
     q4_token_recycling_destroy(tr);
 }
 
@@ -544,6 +554,20 @@ static void test_evict_tree_builder_and_ecospec_tiebreak(void) {
     uint32_t tw_k = 0u;
     CHECK(q4_evict_tree_to_treewy_parent(&t16, tw_par, &tw_k) == 0, "TreeWY export succeeds");
     CHECK(tw_k == t16.k_nodes && tw_par[0] == Q4_EVICT_NO_PARENT, "TreeWY root matches");
+
+    /* R1 [P1-2] regression: k_built < cfg.min_k (all zero-prob candidates) never leaves -1.0f */
+    float p_zero[7 * 4 * 4];
+    memset(p_zero, 0, sizeof(p_zero));
+    q4_evict_tree_cfg_t cfg_min4;
+    q4_evict_tree_cfg_default(&cfg_min4, false);
+    cfg_min4.min_k = 4u;
+    cfg_min4.max_k = 8u;
+    q4_evict_tree_t t_zero;
+    CHECK(q4_evict_build_tree(&cfg_min4, &cm16, 42, t_ids, p_zero, p_zero, NULL, S, K, V, &t_zero) == 0,
+          "build_tree succeeds cleanly when k_built < min_k");
+    CHECK(t_zero.k_nodes == 1u && t_zero.est_tok_per_ms > 0.0f &&
+          fabsf(t_zero.expected_al - 1.0f) < 1e-5f && t_zero.est_step_ms > 0.0f,
+          "k_built < min_k computes exact positive throughput & AL (never -1.0f)");
 }
 
 /* =========================================================================
@@ -694,6 +718,25 @@ static void test_zero_loss_greedy_and_stochastic_tv0(void) {
            tvd, emp_acc);
     CHECK(tvd < 0.004, "stochastic T>0 calibrated tree verify is strictly TV=0 lossless");
     CHECK(fabs(emp_acc - 0.59) < 0.004, "maximal multi-branch acceptance equals exact sum_{c in C} p(c)");
+
+    /* R1 [P2-1] regression: res_sum == 0.0 fallback picks highest-prob child (never 0-prob children[0]) */
+    float probs_edge[4 * 12];
+    memset(probs_edge, 0, sizeof(probs_edge));
+    /* Node 0 children are tokens {1, 4, 7}; set p[1]=0.0f, p[4]=0.3f, p[7]=0.0f, all other v=0.0f.
+     * Whenever u >= 0.3f, res_sum == 0.0 -> fallback MUST pick tok=4, never 0-prob tok=1! */
+    probs_edge[4] = 0.30f;
+    for (uint32_t n = 1u; n < 4u; n++) probs_edge[n * 12u + 5u] = 1.0f;
+    bool edge_ok = true;
+    uint64_t edge_rng = 0x1122334455667788ULL;
+    for (uint32_t it = 0u; it < 200u; it++) {
+        q4_evict_verify_result_t er;
+        if (q4_evict_verify_tree_stochastic(&st_tree, probs_edge, V, &edge_rng, &er) != 0 ||
+            er.emitted_toks[0] != 4) {
+            edge_ok = false;
+            break;
+        }
+    }
+    CHECK(edge_ok, "res_sum==0 edge fallback always picks highest-prob child (never 0-prob child 0)");
 }
 
 /* =========================================================================
