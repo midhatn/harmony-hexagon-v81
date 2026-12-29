@@ -1845,10 +1845,12 @@ static __attribute__((noinline)) void qsa_topk_merge_workers_hvx(
         return;
     }
 
-    const size_t n_pad   = ((size_t)n_tot + 31u) & ~(size_t)31u;
-    const size_t need_u32 = 3u * n_pad + 1548u + 2u * 544u;
+    const size_t n_pad    = ((size_t)n_tot + 63u) & ~(size_t)63u;
+    const size_t aux_u32  = ((n_pad >> 1) > 1548u) ? (n_pad >> 1) : 1548u;
+    const size_t em_cap   = n_pad + aux_u32;
+    const size_t need_u32 = 2u * n_pad + em_cap + 2u * 544u;
     uint32_t *buf = NULL;
-    /* Prefer L1D/L2 DDR scratch first (1-cycle scalar histogram + HVX, ZERO slow scalar VTCM!). */
+    /* Prefer L1D/L2 DDR scratch first (0 B extra permanent RAM; fits 8x516=4,128 inside 64 KiB!). */
     if (scratch_u32 && scratch_cap_u32 >= need_u32) {
         buf = scratch_u32;
     }
@@ -1876,8 +1878,8 @@ static __attribute__((noinline)) void qsa_topk_merge_workers_hvx(
     float    *in_sc  = (float    *)(buf);
     uint32_t *in_bk  = (uint32_t *)(buf + n_pad);
     uint32_t *em_scr = (uint32_t *)(buf + 2u * n_pad);
-    float    *out_sc = (float    *)(buf + 3u * n_pad + 1548u);
-    uint32_t *out_bk = (uint32_t *)(buf + 3u * n_pad + 1548u + 544u);
+    float    *out_sc = (float    *)(buf + 2u * n_pad + em_cap);
+    uint32_t *out_bk = (uint32_t *)(buf + 2u * n_pad + em_cap + 544u);
 
     uint32_t pos = 0u;
     const uint32_t prev = *dst_hsz;
@@ -1896,7 +1898,8 @@ static __attribute__((noinline)) void qsa_topk_merge_workers_hvx(
         }
     }
 
-    const uint32_t n_out = qsa_hvx_topk_emit_exact(in_sc, in_bk, pos, k_cap, em_scr, out_sc, out_bk);
+    const uint32_t n_out = qsa_hvx_topk_emit_exact_ex(
+        in_sc, in_bk, pos, k_cap, em_scr, em_cap, out_sc, out_bk);
 #ifdef __hexagon__
     qsa_m_hvx_pack4_vshuff_aos_leaf(out_sc, out_bk, n_out, dst_heap);
 #else
