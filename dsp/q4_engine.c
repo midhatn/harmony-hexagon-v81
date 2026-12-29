@@ -2590,6 +2590,141 @@ static void q4_hc_write_precomputed_ctx(q4_engine_ctx_t *ctx, float *R,
     q4_hc_write_precomputed_add2_ctx(ctx, R, block_out, NULL, g_pre, batch_k, use_ref);
 }
 
+/* v4.2.1 W3-1 (Track B #5c): BF16 R_all in-place add2 (+ optional BF16->FP32 exit decompress).
+ * Each token t stores its 4 BF16 streams in the lower 16 KiB of its 32 KiB slot [t*32K + c*4K].
+ * - out_bf16 == 0: fused single-pass BF16 -> FP32 (reverse stream c=3..0, 0 overlap, 0 stack!).
+ *   Also supports pure BF16 -> FP32 decompress when block_out == NULL && block_out2 == NULL.
+ * - out_bf16 == 1: BF16 -> BF16 update (used for intermediate non-deferred OP=18 in Ping-Pong/Stripe). */
+typedef struct {
+    q4_engine_ctx_t *ctx;
+    float           *R;
+    const float     *block_out;
+    const float     *block_out2;
+    const float     *g_pre;
+    uint32_t         batch_k;
+    int              use_ref;
+    int              out_bf16;
+} q4_hc_write_pre_bf16_job_t;
+
+static void q4_hc_write_pre_bf16_worker(void *arg, uint32_t wid, uint32_t nw) {
+    const q4_hc_write_pre_bf16_job_t *j = (const q4_hc_write_pre_bf16_job_t *)arg;
+    const uint32_t K        = j->batch_k;
+    const int      has_add  = ((j->block_out || j->block_out2) && j->g_pre) ? 1 : 0;
+#ifdef __hexagon__
+    float *wbase = (j->ctx && j->ctx->worker_dq && !j->use_ref)
+                 ? (j->ctx->worker_dq + (size_t)wid * 12288u) : NULL;
+#endif
+    for (uint32_t t = wid; t < K; t += nw) {
+        float       *rt_f32 = j->R + (size_t)t * 8192u;
+        uint16_t    *rt_bf  = (uint16_t *)rt_f32;
+        const float *bo1    = (has_add && j->block_out)  ? (j->block_out  + (size_t)t * Q4_HIDDEN_SIZE) : NULL;
+        const float *bo2    = (has_add && j->block_out2) ? (j->block_out2 + (size_t)t * Q4_HIDDEN_SIZE) : NULL;
+        const float *gp     = has_add ? (j->g_pre + (size_t)t * Q4_HC_STREAMS) : NULL;
+#ifdef __hexagon__
+        if (wbase && (((uintptr_t)rt_f32 & 127u) == 0u) &&
+            (!bo1 || (((uintptr_t)bo1 & 127u) == 0u)) &&
+            (!bo2 || (((uintptr_t)bo2 & 127u) == 0u))) {
+            float *l1_r   = wbase;          /*  8 KiB L1D-hot [2048] */
+            float *bo_sum = wbase + 2048u;  /*  8 KiB L1D-hot [2048] */
+            const float *bo_src = NULL;
+            if (bo1 && bo2) {
+                q4_hvx_vec_add_f32_v81(bo_sum, bo1, bo2, Q4_HIDDEN_SIZE);
+                bo_src = bo_sum;
+            } else {
+                bo_src = bo1 ? bo1 : bo2;
+            }
+            if (j->out_bf16) {
+                for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                    uint16_t *sc16 = rt_bf + (size_t)c * Q4_HIDDEN_SIZE;
+                    for (uint32_t o = 0u; o < Q4_HIDDEN_SIZE; o += 256u) {
+                        q4_hvx_bf16_to_f32_256_v81(sc16 + o, l1_r + o);
+                    }
+                    if (bo_src) {
+                        q4_hvx_vec_axpy_f32_v81(l1_r, bo_src, gp[c], Q4_HIDDEN_SIZE);
+                    }
+                    for (uint32_t o = 0u; o < Q4_HIDDEN_SIZE; o += 512u) {
+                        q4_hvx_f32_to_bf16_512_v81(l1_r + o, sc16 + o);
+                    }
+                }
+            } else {
+                /* Reverse c = 3, 2, 1 directly into disjoint FP32 slots, then c = 0 via L1D l1_r! */
+                for (uint32_t ci = Q4_HC_STREAMS; ci > 0u; --ci) {
+                    const uint32_t c = ci - 1u;
+                    const uint16_t *sc16 = rt_bf  + (size_t)c * Q4_HIDDEN_SIZE;
+                    float          *dc32 = rt_f32 + (size_t)c * Q4_HIDDEN_SIZE;
+                    float          *dst  = (c == 0u) ? l1_r : dc32;
+                    for (uint32_t o = 0u; o < Q4_HIDDEN_SIZE; o += 256u) {
+                        q4_hvx_bf16_to_f32_256_v81(sc16 + o, dst + o);
+                    }
+                    if (bo_src) {
+                        q4_hvx_vec_axpy_f32_v81(dst, bo_src, gp[c], Q4_HIDDEN_SIZE);
+                    }
+                    if (c == 0u) {
+                        memcpy(dc32, l1_r, Q4_HIDDEN_SIZE * sizeof(float));
+                    }
+                }
+            }
+            continue;
+        }
+#endif
+        if (j->out_bf16) {
+            for (uint32_t c = 0u; c < Q4_HC_STREAMS; ++c) {
+                uint16_t *sc16 = rt_bf + (size_t)c * Q4_HIDDEN_SIZE;
+                const float g  = gp ? gp[c] : 0.0f;
+                for (uint32_t d = 0u; d < Q4_HIDDEN_SIZE; ++d) {
+                    float v = q4_bf16_to_f32_bits(sc16[d]);
+                    if (bo1 && bo2)      v += (bo1[d] + bo2[d]) * g;
+                    else if (bo1)        v += bo1[d] * g;
+                    else if (bo2)        v += bo2[d] * g;
+                    sc16[d] = q4_f32_to_bf16_bits(v);
+                }
+            }
+        } else {
+            /* Reverse c=3..0 AND reverse d=2047..0: strictly aliasing-safe even for c==0 with 0 stack! */
+            for (uint32_t ci = Q4_HC_STREAMS; ci > 0u; --ci) {
+                const uint32_t c = ci - 1u;
+                const uint16_t *sc16 = rt_bf  + (size_t)c * Q4_HIDDEN_SIZE;
+                float          *dc32 = rt_f32 + (size_t)c * Q4_HIDDEN_SIZE;
+                const float     g    = gp ? gp[c] : 0.0f;
+                for (uint32_t di = Q4_HIDDEN_SIZE; di > 0u; --di) {
+                    const uint32_t d = di - 1u;
+                    float v = q4_bf16_to_f32_bits(sc16[d]);
+                    if (bo1 && bo2)      v += (bo1[d] + bo2[d]) * g;
+                    else if (bo1)        v += bo1[d] * g;
+                    else if (bo2)        v += bo2[d] * g;
+                    dc32[d] = v;
+                }
+            }
+        }
+    }
+}
+
+static void q4_hc_write_precomputed_add2_bf16_ctx(q4_engine_ctx_t *ctx, float *R,
+                                                  const float *block_out, const float *block_out2,
+                                                  const float *g_pre, uint32_t batch_k,
+                                                  int use_ref, int out_bf16) {
+    if (!R || batch_k == 0u) return;
+    if (out_bf16 && !block_out && !block_out2) return;
+    if (!block_out && block_out2) {
+        block_out  = block_out2;
+        block_out2 = NULL;
+    }
+    q4_hc_write_pre_bf16_job_t wj;
+    wj.ctx        = ctx;
+    wj.R          = R;
+    wj.block_out  = block_out;
+    wj.block_out2 = block_out2;
+    wj.g_pre      = g_pre;
+    wj.batch_k    = batch_k;
+    wj.use_ref    = use_ref;
+    wj.out_bf16   = out_bf16 ? 1 : 0;
+    if (!ctx || !ctx->sess || use_ref || q4_session_n_workers(ctx->sess) <= 1u) {
+        q4_hc_write_pre_bf16_worker(&wj, 0u, 1u);
+        return;
+    }
+    q4_pool_dispatch(ctx->sess, q4_hc_write_pre_bf16_worker, &wj);
+}
+
 /* =========================================================================
  * O(1) Region & Tensor Directory Resolver
  * ========================================================================= */
@@ -2990,6 +3125,7 @@ int q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
     ctx->tp_sh.valid        = 0u;
     ctx->tp_ep.valid        = 0u;
     ctx->tp_last_op26.valid = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
     ctx->tp_gdn_f16.valid   = 0u;
     ctx->tp_gdn_u8.valid    = 0u;
     ctx->act_q8_cap_k = (ctx->act_q8_buf && ctx->act_d_buf && ctx->act_sum_buf) ? (uint32_t)act_k : 0u;
@@ -3188,6 +3324,7 @@ int q4_engine_reset_state(q4_engine_ctx_t *ctx) {
     ctx->tp_sh.valid        = 0u;
     ctx->tp_ep.valid        = 0u;
     ctx->tp_last_op26.valid = 0u;
+    memset(ctx->tp_r_bf16, 0, sizeof(ctx->tp_r_bf16));
     ctx->tp_gdn_f16.valid   = 0u;
     ctx->tp_gdn_u8.valid    = 0u;
     if (st->gdn_conv_vaddr) {
@@ -8321,6 +8458,110 @@ int q4_engine_commit_state(q4_engine_ctx_t *ctx, uint32_t n_keep) {
  *     across s_tok<=2048 tokens + L39 seq_len / SAVE_R_TRUNK / output_hc / lm_head.
  * ========================================================================= */
 
+/* v4.2.1 W3-1 (Track B #5c): Two-pass prefill inter-op BF16 R_all state machine helpers. */
+static inline int q4_w3_bf16_rall_enabled(uint32_t step_flags, uint32_t accel_mask) {
+#if !Q4_W3_BF16_RALL_DEFAULT
+    (void)step_flags;
+    (void)accel_mask;
+    return 0;
+#else
+    if ((step_flags & (Q4_STEP_FLAG_REF_C_KERNELS | Q4_STEP_FLAG_VERIFY_NOMUT |
+                       Q4_STEP_FLAG_NO_BF16_RALL)) != 0u) return 0;
+    if (!(step_flags & Q4_STEP_FLAG_USE_HMX)) return 0;
+    if ((accel_mask & Q4_ACCEL_NO_BF16_RALL) != 0u) return 0;
+    return 1;
+#endif
+}
+
+static inline int q4_tp_bf16_slices_overlap(const float *a, uint32_t sa,
+                                            const float *b, uint32_t sb) {
+    if (!a || !b || sa == 0u || sb == 0u) return 0;
+    const uintptr_t a0 = (uintptr_t)a;
+    const uintptr_t a1 = a0 + (size_t)sa * 8192u * sizeof(float);
+    const uintptr_t b0 = (uintptr_t)b;
+    const uintptr_t b1 = b0 + (size_t)sb * 8192u * sizeof(float);
+    return (a0 < b1 && b0 < a1) ? 1 : 0;
+}
+
+static int q4_tp_bf16_find_exact(const q4_engine_ctx_t *ctx, const float *r_all, uint32_t s_tok) {
+    if (!ctx || !r_all || s_tok == 0u) return -1;
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (ctx->tp_r_bf16[i].active &&
+            ctx->tp_r_bf16[i].r_all == r_all &&
+            ctx->tp_r_bf16[i].s_tok == s_tok) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int q4_tp_bf16_has_free_slot(const q4_engine_ctx_t *ctx) {
+    if (!ctx) return 0;
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (!ctx->tp_r_bf16[i].active) return 1;
+    }
+    return 0;
+}
+
+static void q4_tp_bf16_set(q4_engine_ctx_t *ctx, float *r_all, uint32_t s_tok, uint32_t layer_id) {
+    if (!ctx || !r_all || s_tok == 0u) return;
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (ctx->tp_r_bf16[i].active &&
+            ctx->tp_r_bf16[i].r_all == r_all &&
+            ctx->tp_r_bf16[i].s_tok == s_tok) {
+            ctx->tp_r_bf16[i].layer_id = layer_id;
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (!ctx->tp_r_bf16[i].active) {
+            ctx->tp_r_bf16[i].r_all    = r_all;
+            ctx->tp_r_bf16[i].s_tok    = s_tok;
+            ctx->tp_r_bf16[i].layer_id = layer_id;
+            ctx->tp_r_bf16[i].active   = 1u;
+            return;
+        }
+    }
+}
+
+static inline void q4_tp_bf16_clear_idx(q4_engine_ctx_t *ctx, int idx) {
+    if (ctx && idx >= 0 && idx < (int)Q4_TP_BF16_MAX_SLICES) {
+        ctx->tp_r_bf16[idx].r_all    = NULL;
+        ctx->tp_r_bf16[idx].s_tok    = 0u;
+        ctx->tp_r_bf16[idx].layer_id = 0u;
+        ctx->tp_r_bf16[idx].active   = 0u;
+    }
+}
+
+/* On Layer 0 (fresh FP32 embed_init by host), safely drop stale prior-super-chunk entries
+ * (e.g. after L39_SKIP_ALL) without dereferencing potentially reused/freed pointers! */
+static void q4_tp_bf16_drop_for_new_super(q4_engine_ctx_t *ctx, const float *r_all, uint32_t s_tok) {
+    if (!ctx) return;
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (!ctx->tp_r_bf16[i].active) continue;
+        if (ctx->tp_r_bf16[i].layer_id >= 1u ||
+            q4_tp_bf16_slices_overlap(ctx->tp_r_bf16[i].r_all, ctx->tp_r_bf16[i].s_tok, r_all, s_tok)) {
+            q4_tp_bf16_clear_idx(ctx, (int)i);
+        }
+    }
+}
+
+static void q4_tp_bf16_ensure_f32_overlapping(q4_engine_ctx_t *ctx, const float *r_all,
+                                              uint32_t s_tok, int use_ref, q4_prof_t *prof) {
+    if (!ctx || !r_all || s_tok == 0u) return;
+    for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+        if (!ctx->tp_r_bf16[i].active) continue;
+        if (q4_tp_bf16_slices_overlap(ctx->tp_r_bf16[i].r_all, ctx->tp_r_bf16[i].s_tok, r_all, s_tok)) {
+            float   *sr = ctx->tp_r_bf16[i].r_all;
+            uint32_t sk = ctx->tp_r_bf16[i].s_tok;
+            q4_tp_bf16_clear_idx(ctx, (int)i);
+            uint64_t hc0 = q4_read_pcycles();
+            q4_hc_write_precomputed_add2_bf16_ctx(ctx, sr, NULL, NULL, NULL, sk, use_ref, 0);
+            if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
+        }
+    }
+}
+
 /* Wave 3A (H2): Safe flush helpers for deferred OP=26 y_shared and deferred OP=18 epilogue. */
 static void q4_tp_flush_sh(q4_engine_ctx_t *ctx, int use_ref, q4_prof_t *prof) {
     if (!ctx || !ctx->tp_sh.valid) return;
@@ -8329,8 +8570,15 @@ static void q4_tp_flush_sh(q4_engine_ctx_t *ctx, int use_ref, q4_prof_t *prof) {
     const float *hp_mlp   = ctx->tp_sh.hp_mlp;
     const uint32_t s_tok  = ctx->tp_sh.s_tok;
     ctx->tp_sh.valid      = 0u;
+    int bf_idx = q4_tp_bf16_find_exact(ctx, r_all, s_tok);
     uint64_t hc0 = q4_read_pcycles();
-    q4_hc_write_precomputed_ctx(ctx, r_all, y_shared, hp_mlp, s_tok, use_ref);
+    if (bf_idx >= 0) {
+        q4_tp_bf16_clear_idx(ctx, bf_idx);
+        q4_hc_write_precomputed_add2_bf16_ctx(ctx, r_all, y_shared, NULL, hp_mlp, s_tok, use_ref, 0);
+    } else {
+        q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref, prof);
+        q4_hc_write_precomputed_ctx(ctx, r_all, y_shared, hp_mlp, s_tok, use_ref);
+    }
     if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
 }
 
@@ -8342,8 +8590,15 @@ static void q4_tp_flush_ep(q4_engine_ctx_t *ctx, int use_ref, q4_prof_t *prof) {
     const float *hp_mlp   = ctx->tp_ep.hp_mlp;
     const uint32_t s_tok  = ctx->tp_ep.s_tok;
     ctx->tp_ep.valid      = 0u;
+    int bf_idx = q4_tp_bf16_find_exact(ctx, r_all, s_tok);
     uint64_t hc0 = q4_read_pcycles();
-    q4_hc_write_precomputed_add2_ctx(ctx, r_all, y_routed, y_gpu, hp_mlp, s_tok, use_ref);
+    if (bf_idx >= 0) {
+        q4_tp_bf16_clear_idx(ctx, bf_idx);
+        q4_hc_write_precomputed_add2_bf16_ctx(ctx, r_all, y_routed, y_gpu, hp_mlp, s_tok, use_ref, 0);
+    } else {
+        q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref, prof);
+        q4_hc_write_precomputed_add2_ctx(ctx, r_all, y_routed, y_gpu, hp_mlp, s_tok, use_ref);
+    }
     if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
 }
 
@@ -8382,8 +8637,14 @@ int q4_engine_two_pass_pass_a(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_
     float    *r_sub  = (float    *)(uintptr_t)cmd->arg[0];
     float    *x_moe  = (float    *)(uintptr_t)cmd->arg[1];
     if (!is_dense_batched) {
-        q4_tp_flush_pending(ctx, (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0,
-                            cpl ? &cpl->prof : NULL);
+        const int pa_ref = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+        if (l == 0u) {
+            q4_tp_bf16_drop_for_new_super(ctx, r_sub, sk);
+        }
+        q4_tp_flush_pending(ctx, pa_ref, cpl ? &cpl->prof : NULL);
+        if (l != 0u) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_sub, sk, pa_ref, cpl ? &cpl->prof : NULL);
+        }
         ctx->tp_last_op26.valid = 0u;
         ctx->tp_gdn_f16.valid   = 0u;
         ctx->tp_gdn_u8.valid    = 0u;
@@ -8714,10 +8975,28 @@ int q4_engine_two_pass_epilogue(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cp
     }
 
     /* 1. 8T/6T HVX merge R[t, c, :] += h_post_mlp[t, c] * (y_routed[t, :] + y_gpu[t, :])
-     *    When arg[3] == 0 (y_gpu == NULL): 100% bit-identical to v1.1.0 Solo-NPU path. */
-    uint64_t hc0 = q4_read_pcycles();
-    q4_hc_write_precomputed_add2_ctx(ctx, r_all, y_routed, y_gpu, h_post_mlp, s_tok, use_ref_l);
-    if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
+     *    When arg[3] == 0 (y_gpu == NULL): 100% bit-identical to v1.1.0 Solo-NPU path.
+     *    v4.2.1 W3-1: When slice is BF16-packed, either stay BF16 (intermediate non-deferred
+     *    Ping-Pong/Stripe) or fuse single-pass BF16->FP32 decompress on final layer / tap! */
+    {
+        uint64_t hc0 = q4_read_pcycles();
+        const int bf_idx = q4_tp_bf16_find_exact(ctx, r_all, s_tok);
+        if (bf_idx >= 0) {
+            const int keep_bf16 = (l + 1u < n_layers && !need_block_out_tap &&
+                                   q4_w3_bf16_rall_enabled(cmd->flags, cmd->accel_mask)) ? 1 : 0;
+            q4_hc_write_precomputed_add2_bf16_ctx(ctx, r_all, y_routed, y_gpu, h_post_mlp,
+                                                  s_tok, use_ref_l, keep_bf16);
+            if (keep_bf16) {
+                ctx->tp_r_bf16[bf_idx].layer_id = l;
+            } else {
+                q4_tp_bf16_clear_idx(ctx, bf_idx);
+            }
+        } else {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_l, prof);
+            q4_hc_write_precomputed_add2_ctx(ctx, r_all, y_routed, y_gpu, h_post_mlp, s_tok, use_ref_l);
+        }
+        if (prof) prof->hc_pcycles += q4_read_pcycles() - hc0;
+    }
 
     /* 2. Optional DFlash2 BLOCK_OUTPUT tap capture */
     if (cmd->flags & Q4_STEP_FLAG_CAPTURE_TAPS) {
@@ -8917,22 +9196,29 @@ int q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_c
                             ctx->layer_t[l][Q4_TID_PLE_KEY].data != NULL &&
                             ctx->layer_t[l][Q4_TID_PLE_VALUE].data != NULL) ? 1 : 0;
     uint64_t ple_va = 0ULL;
-    if (has_l1_ple) {
-        if (!(cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
-            return Q4_ERR_BAD_OPCODE;
-        }
-        ple_va = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : ctx->state->ple_emb_in_vaddr;
-        if (ple_va == 0ULL) {
-            return Q4_ERR_BAD_OPCODE;
-        }
-    }
-
     float     *r_all     = (float *)(uintptr_t)cmd->arg[0];
     float     *x_attn    = (float *)(uintptr_t)cmd->arg[1];
     float     *hp_attn   = (float *)(uintptr_t)cmd->arg[2];
     float     *dense_qkv = (float *)(uintptr_t)cmd->arg[3];
     float     *dense_aux = (float *)(uintptr_t)cmd->arg[4];
     q4_prof_t *prof      = cpl ? &cpl->prof : NULL;
+
+    const int use_ref_pre = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
+    if (l == 0u) {
+        q4_tp_bf16_drop_for_new_super(ctx, r_all, s_tok);
+    }
+
+    if (has_l1_ple) {
+        if (!(cmd->flags & Q4_STEP_FLAG_HAS_PLE_EMB)) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
+            return Q4_ERR_BAD_OPCODE;
+        }
+        ple_va = cmd->ple_emb_vaddr ? cmd->ple_emb_vaddr : ctx->state->ple_emb_in_vaddr;
+        if (ple_va == 0ULL) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
+            return Q4_ERR_BAD_OPCODE;
+        }
+    }
 
     const uint32_t max_ck = (ctx->max_batch_k > 0u && ctx->max_batch_k <= Q4_MAX_BATCH_K)
                           ? ctx->max_batch_k : Q4_MAX_BATCH_K;
@@ -8947,7 +9233,6 @@ int q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_c
 
     /* Wave 3A (H2): Flush any dangling OP=26 y_shared BEFORE dense_io is overwritten, and
      * extract matching deferred OP=18 (l-1) epilogue for 0-ULP fusion into mHC_attn Pass 1! */
-    const int use_ref_pre = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
     q4_tp_flush_sh(ctx, use_ref_pre, prof);
     const float *ep_bo1 = NULL;
     const float *ep_bo2 = NULL;
@@ -8970,6 +9255,7 @@ int q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_c
     const uint64_t qmask_pre = ctx->rm_hdr ? ctx->rm_hdr->qsa_layer_mask : Q4_QSA_LAYER_MASK_DEF;
     const int      is_qsa_pre = q4_layer_is_qsa(qmask_pre, l) ? 1 : 0;
     if (has_l1_ple && ple_va != 0ULL) {
+        q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
         const int is_bf16 = ((cmd->arg[7] & 2ULL) != 0ULL) ? 1 : 0;
         const int use_ref_ple = (cmd->flags & Q4_STEP_FLAG_REF_C_KERNELS) ? 1 : 0;
         if (s_tok > max_ck && !is_qsa_pre) {
@@ -9252,16 +9538,34 @@ int q4_engine_two_pass_dense_pre(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_c
     }
 
     /* 1. mHC_attn read across all s_tok -> x_attn [s_tok, 2048] & post-sigmoid hp_attn [s_tok, 4].
-     * #1037 + Wave 3A (H2): True WS Q8_G64 Deep-HMX fusing deferred OP=18(l-1) writeback (ep_bo1+ep_bo2)! */
+     * #1037 + Wave 3A (H2) + v4.2.1 W3-1: True WS Q8_G64/PLAIN8 Deep-HMX fusing deferred OP=18(l-1)
+     * writeback (ep_bo1+ep_bo2) directly on BF16 R_all when active (-50% LPDDR5X R+W)! */
     uint64_t hc0 = q4_read_pcycles();
     const float hc_eps_pre = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
     const int   hc_p1_attn = q4_is_norm_plus_one(ctx, &ctx->layer_t[l][Q4_TID_HC_ATTN_NORM]);
-    if (!q4_hc_read_ws_q8_hmx_ex(ctx, r_all, s_tok, ep_bo1, ep_bo2, ep_hp,
-                                 &ctx->layer_t[l][Q4_TID_HC_ATTN_NORM],
-                                 &ctx->layer_t[l][Q4_TID_HC_ATTN_DOWN],
-                                 &ctx->layer_t[l][Q4_TID_HC_ATTN_INJECT],
-                                 &ctx->layer_t[l][Q4_TID_HC_ATTN_UP],
-                                 hc_eps_pre, hc_p1_attn, cmd->flags, x_attn, hp_attn)) {
+    const int   bf16_ok_pre = (s_tok > max_ck &&
+                               q4_w3_bf16_rall_enabled(cmd->flags, cmd->accel_mask) &&
+                               (((uintptr_t)r_all & 127u) == 0u)) ? 1 : 0;
+    int bf_idx_pre = q4_tp_bf16_find_exact(ctx, r_all, s_tok);
+    if (bf_idx_pre >= 0 && !bf16_ok_pre) {
+        q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
+        bf_idx_pre = -1;
+    } else if (bf_idx_pre < 0) {
+        q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
+    }
+    const int run_bf16_pre = (bf_idx_pre >= 0) ? 1 : 0;
+    if (q4_hc_read_ws_q8_hmx_bf16_ex(ctx, r_all, s_tok, ep_bo1, ep_bo2, ep_hp,
+                                     &ctx->layer_t[l][Q4_TID_HC_ATTN_NORM],
+                                     &ctx->layer_t[l][Q4_TID_HC_ATTN_DOWN],
+                                     &ctx->layer_t[l][Q4_TID_HC_ATTN_INJECT],
+                                     &ctx->layer_t[l][Q4_TID_HC_ATTN_UP],
+                                     hc_eps_pre, hc_p1_attn, cmd->flags, x_attn, hp_attn,
+                                     run_bf16_pre, run_bf16_pre)) {
+        if (run_bf16_pre) ctx->tp_r_bf16[bf_idx_pre].layer_id = l;
+    } else {
+        if (run_bf16_pre) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_pre, prof);
+        }
         if ((ep_bo1 || ep_bo2) && ep_hp) {
             q4_hc_write_precomputed_add2_ctx(ctx, r_all, ep_bo1, ep_bo2, ep_hp, s_tok, use_ref_pre);
         }
@@ -9575,17 +9879,46 @@ int q4_engine_two_pass_dense_post(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_
     /* 2. Fused y_attn writeback (R_all += hp_attn * x_moe) + Weight-Stationary mHC_mlp read
      *    -> new x_moe [s_tok, 2048] & post-sigmoid hp_mlp [s_tok, 4].
      *    Aliasing-safe: Pass 1 reads prev_bo (x_moe = y_attn) and finishes across all s_tok
-     *    BEFORE Pass 2 writes mixed_out (new x_moe)! Eliminates 5.12 GB cold r_all sweep! */
+     *    BEFORE Pass 2 writes mixed_out (new x_moe)! Eliminates 5.12 GB cold r_all sweep!
+     *    v4.2.1 W3-1: Enter BF16 R_all at L1 OP=26 (or L0 if model has no L1 PLE) with 0 extra
+     *    write pass and stay BF16 through L39, cutting steady-state R_all DDR R+W by 50%! */
     {
         uint64_t hc0 = q4_read_pcycles();
         const float hc_eps_post = ctx->rm_hdr ? ctx->rm_hdr->rms_norm_eps : 1e-6f;
         const int   hc_p1_ffn   = q4_is_norm_plus_one(ctx, &ctx->layer_t[l][Q4_TID_HC_FFN_NORM]);
-        if (!q4_hc_read_ws_q8_hmx(ctx, r_all, s_tok, x_moe, hp_attn,
-                                  &ctx->layer_t[l][Q4_TID_HC_FFN_NORM],
-                                  &ctx->layer_t[l][Q4_TID_HC_FFN_DOWN],
-                                  &ctx->layer_t[l][Q4_TID_HC_FFN_INJECT],
-                                  &ctx->layer_t[l][Q4_TID_HC_FFN_UP],
-                                  hc_eps_post, hc_p1_ffn, cmd->flags, x_moe, hp_mlp)) {
+        const int   model_has_l1_ple = (ctx->layer_t[Q4_PLE_LAYER_ID][Q4_TID_PLE_KEY].data != NULL &&
+                                        ctx->layer_t[Q4_PLE_LAYER_ID][Q4_TID_PLE_VALUE].data != NULL) ? 1 : 0;
+        const int   bf16_ok_post = (s_tok > max_ck &&
+                                    q4_w3_bf16_rall_enabled(cmd->flags, cmd->accel_mask) &&
+                                    (((uintptr_t)r_all & 127u) == 0u)) ? 1 : 0;
+        int bf_idx_post = q4_tp_bf16_find_exact(ctx, r_all, s_tok);
+        if (bf_idx_post >= 0 && !bf16_ok_post) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_l, prof);
+            bf_idx_post = -1;
+        } else if (bf_idx_post < 0) {
+            q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_l, prof);
+        }
+        const int r_in_bf16  = (bf_idx_post >= 0) ? 1 : 0;
+        const int want_enter = (!r_in_bf16 && bf16_ok_post && (l + 1u < n_layers) &&
+                                (l >= 1u || !model_has_l1_ple) &&
+                                q4_tp_bf16_has_free_slot(ctx)) ? 1 : 0;
+        const int r_out_bf16 = (r_in_bf16 || want_enter) ? 1 : 0;
+        if (q4_hc_read_ws_q8_hmx_bf16_ex(ctx, r_all, s_tok, x_moe, NULL, hp_attn,
+                                         &ctx->layer_t[l][Q4_TID_HC_FFN_NORM],
+                                         &ctx->layer_t[l][Q4_TID_HC_FFN_DOWN],
+                                         &ctx->layer_t[l][Q4_TID_HC_FFN_INJECT],
+                                         &ctx->layer_t[l][Q4_TID_HC_FFN_UP],
+                                         hc_eps_post, hc_p1_ffn, cmd->flags, x_moe, hp_mlp,
+                                         r_in_bf16, r_out_bf16)) {
+            if (r_in_bf16) {
+                ctx->tp_r_bf16[bf_idx_post].layer_id = l;
+            } else if (want_enter) {
+                q4_tp_bf16_set(ctx, r_all, s_tok, l);
+            }
+        } else {
+            if (r_in_bf16) {
+                q4_tp_bf16_ensure_f32_overlapping(ctx, r_all, s_tok, use_ref_l, prof);
+            }
             q4_hc_write_precomputed_ctx(ctx, r_all, x_moe, hp_attn, s_tok, use_ref_l);
             float *inj_buf = ctx->hc_inj_buf;
             for (uint32_t off = 0u; off < s_tok; off += max_ck) {

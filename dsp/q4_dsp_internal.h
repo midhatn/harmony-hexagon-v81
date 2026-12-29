@@ -777,6 +777,20 @@ typedef struct q4_vtcm_preload_s {
 #ifndef Q4_STEP_FLAG_PREFETCH_D05
 #define Q4_STEP_FLAG_PREFETCH_D05    (1u << 27)
 #endif
+/* v4.2.1 W3-1 (Track B #5c): Two-pass prefill inter-op BF16 R_all runtime & compile A/B toggle.
+ * Default-ON (1) in WS prefill (s_tok > max_ck, USE_HMX, !REF_C); set bit 28 on cmd->flags
+ * or cmd->accel_mask (never session_flags, where bit 28 is Q4_SESSION_FLAG_DMA_PACE_AUTO)
+ * or compile with -DQ4_W3_BF16_RALL_DEFAULT=0 to force pure FP32 R_all for A/B sweeps. */
+#ifndef Q4_W3_BF16_RALL_DEFAULT
+#define Q4_W3_BF16_RALL_DEFAULT      1
+#endif
+#ifndef Q4_STEP_FLAG_NO_BF16_RALL
+#define Q4_STEP_FLAG_NO_BF16_RALL    (1u << 28)
+#endif
+#ifndef Q4_ACCEL_NO_BF16_RALL
+#define Q4_ACCEL_NO_BF16_RALL        (1u << 28)
+#endif
+#define Q4_TP_BF16_MAX_SLICES        16u
 #ifndef Q4_D05_MB_MAGIC
 #define Q4_D05_MB_MAGIC              0x35304434u /* "4D05" */
 #define Q4_D05_MB_VERSION            1u
@@ -1043,6 +1057,15 @@ typedef struct q4_engine_ctx_s {
         uint32_t     s_tok;
         uint8_t      valid;
     } tp_last_op26;
+    /* v4.2.1 W3-1 (Track B #5c): Active per-slice inter-op BF16 R_all descriptors.
+     * Each active slice stores token t's 4 streams in the lower 16 KiB of its 32 KiB slot:
+     * byte offset t*32768 + c*4096 (c = 0..3, 4 KiB per stream, 128B-aligned, race-free). */
+    struct {
+        float   *r_all;
+        uint32_t s_tok;
+        uint32_t layer_id;
+        uint8_t  active;
+    } tp_r_bf16[Q4_TP_BF16_MAX_SLICES];
     /* Wave 3C-2 (W3C-3 G-IN & G-FUSE): Zero-ABI-change FP16 dense_qkv/aux & prepacked act_u8 handoff! */
     struct {
         const float *qkv_base;     /* original host dense_qkv float* base */
@@ -1601,6 +1624,16 @@ static inline void q4_moe_router_topk_from_probs(const float *probs, uint32_t n_
 }
 
 /* Wave 3A (H2): Optional prev_bo2 (y_gpu) fused writeback into Weight-Stationary FP16 mHC! */
+int  q4_hc_read_ws_q8_hmx_bf16_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
+                                  const float *prev_bo, const float *prev_bo2,
+                                  const float *prev_hp,
+                                  const q4_tensor_view_t *w_norm,
+                                  const q4_tensor_view_t *w_down,
+                                  const q4_tensor_view_t *w_inj,
+                                  const q4_tensor_view_t *w_up,
+                                  float eps, int plus_one, uint32_t step_flags,
+                                  float *mixed_out, float *hp_out,
+                                  int r_in_bf16, int r_out_bf16);
 int  q4_hc_read_ws_q8_hmx_ex(q4_engine_ctx_t *ctx, float *R, uint32_t s_tok,
                              const float *prev_bo, const float *prev_bo2,
                              const float *prev_hp,

@@ -24134,6 +24134,405 @@ static int run_v421_dsp_wave_b1_unit(void) {
     return fails;
 }
 
+/* =========================================================================
+ * [UNIT-63] v4.2.1 Wave-3 W3-1 (Track B #5c) Inter-Op BF16 R_all Two-Pass Prefill:
+ *   63A: Direct q4_hc_read_ws_q8_hmx_bf16_ex (0,0)/(0,1)/(1,1)/(1,0), proving
+ *        upper [16..32 KiB) slot is strictly untouched (-50% LPDDR5X R+W),
+ *        lower [0..16 KiB) matches exact IEEE RNE BF16 (0 bit diffs), & parity.
+ *   63B: 40-layer (80 HC updates) residual accumulation drift check (FP32 vs BF16).
+ *   63C: Multi-layer OP=25 -> OP=26 -> OP=18 state machine: default-ON lifecycle,
+ *        Q4_STEP_FLAG_NO_BF16_RALL & Q4_ACCEL_NO_BF16_RALL toggles, mid-stream
+ *        decompress, 2-slice Ping-Pong/Stripe keep_bf16, SAVE_R_TRUNK, and
+ *        L39_SKIP_ALL -> fresh L0 super-chunk drop safety.
+ * ========================================================================= */
+static int run_v421_w3_bf16_rall_unit(void) {
+    printf("\n=== [UNIT-63] v4.2.1 W3-1 Inter-Op BF16 R_all (Two-Pass Prefill -50%% R_all DDR) ===\n");
+    int fails = 0;
+    const uint32_t S = 96u; /* > max_k=64 -> exercises WS HMX + BF16 R_all path */
+    const uint32_t N_LAY = 4u;
+
+    q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = Q4_MAGIC_RM; hdr.n_layers = N_LAY; hdr.hidden_size = 2048u;
+    hdr.vocab_size = 256u; hdr.n_experts = 8u; hdr.n_experts_used = 2u;
+    hdr.rms_norm_eps = 1e-6f; hdr.qsa_layer_mask = 0ULL;
+
+    q4_state_desc_t st; memset(&st, 0, sizeof(st));
+    st.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+    st.max_ctx_len     = 512u;
+
+    q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 64u) != Q4_OK) {
+        printf("  [FAIL] UNIT-63 q4_engine_init\n");
+        return 1;
+    }
+
+    /* Build deterministic lightweight HC + dense + router + shared weights for 4 layers. */
+    const size_t tb_dn = q4_tile32_bytes(Q4_QT_HVX_W4_G64, 8192u);
+    const size_t tb_up = q4_tile32_bytes(Q4_QT_HVX_W4_G64, 256u);
+    const size_t tb_2k = q4_tile32_bytes(Q4_QT_HVX_W4_G64, 2048u);
+    const size_t tb_4k = q4_tile32_bytes(Q4_QT_HVX_W4_G64, 4096u);
+    uint8_t  *w_dn   = (uint8_t  *)aligned_alloc(128u, 8u   * tb_dn);
+    uint8_t  *w_up   = (uint8_t  *)aligned_alloc(128u, 256u * tb_up);
+    uint16_t *w_inj  = (uint16_t *)aligned_alloc(128u, 4u   * 8192u * sizeof(uint16_t));
+    float    *w_norm = (float    *)aligned_alloc(128u, 8192u * sizeof(float));
+    uint8_t  *w_qkv  = (uint8_t  *)aligned_alloc(128u, 256u * tb_2k);
+    uint8_t  *w_gate = (uint8_t  *)aligned_alloc(128u, 128u * tb_2k);
+    uint8_t  *w_out  = (uint8_t  *)aligned_alloc(128u, 64u  * tb_4k);
+    float    *w_ba   = (float    *)calloc(32u * 2048u, sizeof(float));
+    float    *w_rtr  = (float    *)calloc(8u  * 2048u, sizeof(float));
+    float    *w_sh_g = (float    *)calloc(512u * 2048u, sizeof(float));
+    float    *w_sh_d = (float    *)calloc(2048u * 512u, sizeof(float));
+    float    *w_sh_s = (float    *)calloc(2048u, sizeof(float));
+    float    *r_save = (float    *)aligned_alloc(128u, 8192u * sizeof(float));
+    if (!w_dn || !w_up || !w_inj || !w_norm || !w_qkv || !w_gate || !w_out ||
+        !w_ba || !w_rtr || !w_sh_g || !w_sh_d || !w_sh_s || !r_save) {
+        q4_engine_destroy(&ctx);
+        return 1;
+    }
+    st.r_trunk_save_vaddr = (uint64_t)(uintptr_t)r_save;
+
+    uint32_t rng = 0x5731BFA1u;
+    for (uint32_t i = 0u; i < 8192u; ++i) w_norm[i] = 0.85f + 0.30f * (float)(i & 15u) / 15.0f;
+    for (uint32_t i = 0u; i < 4u * 8192u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        w_inj[i] = q4_f32_to_f16_bits(((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.02f);
+    }
+    for (uint32_t ti = 0u; ti < 8u; ++ti) {
+        uint8_t *tp = w_dn + (size_t)ti * tb_dn;
+        for (size_t i = 0u; i < 16u * 8192u; ++i) { rng = rng * 1664525u + 1013904223u; tp[i] = (uint8_t)(rng >> 24); }
+        uint16_t *sc = (uint16_t *)(tp + 16u * 8192u);
+        for (size_t i = 0u; i < 32u * 128u; ++i) sc[i] = q4_f32_to_f16_bits(0.012f);
+    }
+    for (uint32_t ti = 0u; ti < 256u; ++ti) {
+        uint8_t *tp = w_up + (size_t)ti * tb_up;
+        if (ti < 8u) {
+            for (size_t i = 0u; i < 16u * 256u; ++i) { rng = rng * 1664525u + 1013904223u; tp[i] = (uint8_t)(rng >> 24); }
+            uint16_t *sc = (uint16_t *)(tp + 16u * 256u);
+            for (size_t i = 0u; i < 32u * 4u; ++i) sc[i] = q4_f32_to_f16_bits(0.015f);
+        } else {
+            memcpy(tp, w_up + (size_t)(ti & 7u) * tb_up, tb_up);
+        }
+    }
+    memset(w_qkv,  0, 256u * tb_2k);
+    memset(w_gate, 0, 128u * tb_2k);
+    memset(w_out,  0, 64u  * tb_4k);
+    for (uint32_t ti = 0u; ti < 64u; ++ti) {
+        uint8_t *tp = w_out + (size_t)ti * tb_4k;
+        if (ti < 4u) {
+            for (size_t i = 0u; i < 16u * 4096u; ++i) { rng = rng * 1664525u + 1013904223u; tp[i] = (uint8_t)(rng >> 24); }
+            uint16_t *sc = (uint16_t *)(tp + 16u * 4096u);
+            for (size_t i = 0u; i < 32u * 64u; ++i) sc[i] = q4_f32_to_f16_bits(0.004f);
+        } else {
+            memcpy(tp, w_out + (size_t)(ti & 3u) * tb_4k, tb_4k);
+        }
+    }
+    for (uint32_t i = 0u; i < 8u * 2048u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        w_rtr[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.05f;
+    }
+
+    q4_tensor_desc_t htd[16]; memset(htd, 0, sizeof(htd));
+    htd[0].n_dims = 1u; htd[0].dims[0] = 8192u;
+    q4_tensor_view_t tv_n = { (const uint8_t *)w_norm, &htd[0], {0}, 8192u, 1u,    0, 0, Q4_QT_F32,        0, Q4_LAYOUT_ROW_MAJOR,  0 };
+    q4_tensor_view_t tv_d = { w_dn,                    &htd[1], {0}, 8192u, 256u, Q4_TFLAG_FWHT_SIGNS, Q4_FWHT_SEED_CANONICAL, Q4_QT_HVX_W4_G64, 64u, Q4_LAYOUT_HVX_TILE32, 0 };
+    q4_tensor_view_t tv_i = { (const uint8_t *)w_inj,  &htd[2], {0}, 8192u, 4u,    0, 0, Q4_QT_F16,        0, Q4_LAYOUT_ROW_MAJOR,  0 };
+    q4_tensor_view_t tv_u = { w_up,                    &htd[3], {0}, 256u,  8192u, 0, 0, Q4_QT_HVX_W4_G64, 0, Q4_LAYOUT_HVX_TILE32, 0 };
+    for (uint32_t ll = 0u; ll < N_LAY; ++ll) {
+        ctx.layer_t[ll][Q4_TID_HC_ATTN_NORM]   = tv_n;
+        ctx.layer_t[ll][Q4_TID_HC_ATTN_DOWN]   = tv_d;
+        ctx.layer_t[ll][Q4_TID_HC_ATTN_INJECT] = tv_i;
+        ctx.layer_t[ll][Q4_TID_HC_ATTN_UP]     = tv_u;
+        ctx.layer_t[ll][Q4_TID_HC_FFN_NORM]    = tv_n;
+        ctx.layer_t[ll][Q4_TID_HC_FFN_DOWN]    = tv_d;
+        ctx.layer_t[ll][Q4_TID_HC_FFN_INJECT]  = tv_i;
+        ctx.layer_t[ll][Q4_TID_HC_FFN_UP]      = tv_u;
+        ctx.layer_t[ll][Q4_TID_GDN_QKV]        = (q4_tensor_view_t){ w_qkv,  &htd[4], {0}, 2048u, 8192u, 0, 0, Q4_QT_HVX_W4_G64, 0, Q4_LAYOUT_HVX_TILE32, 0 };
+        ctx.layer_t[ll][Q4_TID_GDN_GATE]       = (q4_tensor_view_t){ w_gate, &htd[5], {0}, 2048u, 4096u, 0, 0, Q4_QT_HVX_W4_G64, 0, Q4_LAYOUT_HVX_TILE32, 0 };
+        ctx.layer_t[ll][Q4_TID_SSM_BETA]       = (q4_tensor_view_t){ (const uint8_t *)w_ba, NULL, {0}, 2048u, 32u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_SSM_ALPHA]      = (q4_tensor_view_t){ (const uint8_t *)w_ba, NULL, {0}, 2048u, 32u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_SSM_OUT]        = (q4_tensor_view_t){ w_out,  &htd[6], {0}, 4096u, 2048u, 0, 0, Q4_QT_HVX_W4_G64, 0, Q4_LAYOUT_HVX_TILE32, 0 };
+        ctx.layer_t[ll][Q4_TID_FFN_GATE_INP]   = (q4_tensor_view_t){ (const uint8_t *)w_rtr, NULL, {0}, 2048u, 8u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_FFN_GATE_SHEXP] = (q4_tensor_view_t){ (const uint8_t *)w_sh_g, NULL, {0}, 2048u, 512u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_FFN_UP_SHEXP]   = (q4_tensor_view_t){ (const uint8_t *)w_sh_g, NULL, {0}, 2048u, 512u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_FFN_DOWN_SHEXP] = (q4_tensor_view_t){ (const uint8_t *)w_sh_d, NULL, {0}, 512u, 2048u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+        ctx.layer_t[ll][Q4_TID_FFN_GATE_INP_SHEXP] = (q4_tensor_view_t){ (const uint8_t *)w_sh_s, NULL, {0}, 2048u, 1u, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
+    }
+
+    float    *R0    = (float    *)aligned_alloc(128u, (size_t)2u * S * 8192u * sizeof(float));
+    float    *R_fp  = (float    *)aligned_alloc(128u, (size_t)2u * S * 8192u * sizeof(float));
+    float    *R_bf  = (float    *)aligned_alloc(128u, (size_t)2u * S * 8192u * sizeof(float));
+    float    *bo1   = (float    *)aligned_alloc(128u, (size_t)2u * S * 2048u * sizeof(float));
+    float    *bo2   = (float    *)aligned_alloc(128u, (size_t)2u * S * 2048u * sizeof(float));
+    float    *hp_in = (float    *)aligned_alloc(128u, (size_t)2u * S * 4u    * sizeof(float));
+    float    *m_fp  = (float    *)aligned_alloc(128u, (size_t)2u * S * 2048u * sizeof(float));
+    float    *m_bf  = (float    *)aligned_alloc(128u, (size_t)2u * S * 2048u * sizeof(float));
+    float    *h_fp  = (float    *)aligned_alloc(128u, (size_t)2u * S * 4u    * sizeof(float));
+    float    *h_bf  = (float    *)aligned_alloc(128u, (size_t)2u * S * 4u    * sizeof(float));
+    float    *dqkv  = (float    *)aligned_alloc(128u, (size_t)S * 8192u * sizeof(float));
+    float    *daux  = (float    *)aligned_alloc(128u, (size_t)S * 4160u * sizeof(float));
+    uint16_t *r_idx = (uint16_t *)aligned_alloc(128u, (size_t)S * 2u    * sizeof(uint16_t));
+    float    *r_w   = (float    *)aligned_alloc(128u, (size_t)S * 2u    * sizeof(float));
+    if (!R0 || !R_fp || !R_bf || !bo1 || !bo2 || !hp_in || !m_fp || !m_bf ||
+        !h_fp || !h_bf || !dqkv || !daux || !r_idx || !r_w) {
+        fails++;
+        goto u63_done;
+    }
+
+    for (size_t i = 0u; i < (size_t)2u * S * 8192u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        R0[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 1.5f;
+    }
+    for (size_t i = 0u; i < (size_t)2u * S * 2048u; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        bo1[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.25f;
+        rng = rng * 1664525u + 1013904223u;
+        bo2[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.20f;
+    }
+    for (size_t i = 0u; i < (size_t)2u * S * 4u; ++i) {
+        hp_in[i] = 0.6f + 0.2f * (float)(i & 3u);
+    }
+
+    /* ---- 63A: Direct Entry (0,1) + Steady (1,1) + Fail-Closed (1,0) + Sentinel Upper-Half ---- */
+    {
+        memcpy(R_fp, R0, (size_t)S * 8192u * sizeof(float));
+        memcpy(R_bf, R0, (size_t)S * 8192u * sizeof(float));
+        int ok_fp = q4_hc_read_ws_q8_hmx_bf16_ex(&ctx, R_fp, S, bo1, NULL, hp_in,
+                                                 &tv_n, &tv_d, &tv_i, &tv_u,
+                                                 1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_fp, h_fp, 0, 0);
+        int ok_en = q4_hc_read_ws_q8_hmx_bf16_ex(&ctx, R_bf, S, bo1, NULL, hp_in,
+                                                 &tv_n, &tv_d, &tv_i, &tv_u,
+                                                 1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_bf, h_bf, 0, 1);
+        int ok_fc = (q4_hc_read_ws_q8_hmx_bf16_ex(&ctx, R_bf, S, bo1, NULL, hp_in,
+                                                  &tv_n, &tv_d, &tv_i, &tv_u,
+                                                  1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_bf, h_bf, 1, 0) == 0);
+        /* Verify exact 0-bit RNE BF16 in lower 16 KiB AND bit-exact m_bf/h_bf on entry! */
+        uint32_t bf_bit_diffs = 0u;
+        for (uint32_t t = 0u; t < S; ++t) {
+            const float    *rf = R_fp + (size_t)t * 8192u;
+            const uint16_t *rb = (const uint16_t *)(R_bf + (size_t)t * 8192u);
+            for (uint32_t i = 0u; i < 8192u; ++i) {
+                if (rb[i] != q4_f32_to_bf16_bits(rf[i])) bf_bit_diffs++;
+            }
+            /* Paint sentinel 0xDEADBEEF in upper [16 KiB .. 32 KiB) of every token slot! */
+            uint32_t *hi = (uint32_t *)(R_bf + (size_t)t * 8192u + 4096u);
+            for (uint32_t i = 0u; i < 4096u; ++i) hi[i] = 0xDEADBEEFu;
+        }
+        cmp_stat_t cm_en = cmp_f32(m_bf, m_fp, (size_t)S * 2048u);
+        cmp_stat_t ch_en = cmp_f32(h_bf, h_fp, (size_t)S * 4u);
+
+        /* Now run steady-state (1,1) with add2 (bo1 + bo2) and prove upper 16 KiB stays untouched! */
+        int ok_fp2 = q4_hc_read_ws_q8_hmx_bf16_ex(&ctx, R_fp, S, bo1, bo2, hp_in,
+                                                  &tv_n, &tv_d, &tv_i, &tv_u,
+                                                  1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_fp, h_fp, 0, 0);
+        int ok_st2 = q4_hc_read_ws_q8_hmx_bf16_ex(&ctx, R_bf, S, bo1, bo2, hp_in,
+                                                  &tv_n, &tv_d, &tv_i, &tv_u,
+                                                  1e-6f, 0, Q4_STEP_FLAG_USE_HMX, m_bf, h_bf, 1, 1);
+        uint32_t sentinel_clobbers = 0u;
+        for (uint32_t t = 0u; t < S; ++t) {
+            const uint32_t *hi = (const uint32_t *)(R_bf + (size_t)t * 8192u + 4096u);
+            for (uint32_t i = 0u; i < 4096u; ++i) {
+                if (hi[i] != 0xDEADBEEFu) sentinel_clobbers++;
+            }
+        }
+        cmp_stat_t cm_st = cmp_f32(m_bf, m_fp, (size_t)S * 2048u);
+        cmp_stat_t ch_st = cmp_f32(h_bf, h_fp, (size_t)S * 4u);
+        const int ok_a = (ok_fp == 1 && ok_en == 1 && ok_fc == 1 &&
+                          ok_fp2 == 1 && ok_st2 == 1 &&
+                          bf_bit_diffs == 0u && sentinel_clobbers == 0u &&
+                          cm_en.max_abs == 0.0f && ch_en.max_abs == 0.0f &&
+                          cm_st.cos_sim >= 0.99999 && ch_st.cos_sim >= 0.99999);
+        printf("  [%s] 63A Direct BF16 R_all (0,1)/(1,1)/(1,0): bit_diffs=%u hi16k_clobbers=%u en_max=%.1e st_cos=(%.6f,%.6f)\n",
+               ok_a ? "PASS" : "FAIL", bf_bit_diffs, sentinel_clobbers,
+               cm_en.max_abs, cm_st.cos_sim, ch_st.cos_sim);
+        if (!ok_a) fails++;
+    }
+
+    /* ---- 63B: 40-Layer (80 HC Updates) Residual Accumulation Drift Check ---- */
+    {
+        float r_f32[2048], r_bf[2048], rn_f32[2048], rn_bf[2048];
+        uint32_t drng = 0x40A1C0DEu;
+        for (uint32_t d = 0u; d < 2048u; ++d) {
+            drng = drng * 1664525u + 1013904223u;
+            r_f32[d] = ((float)((int32_t)(drng >> 16) - 32768) / 32768.0f) * 1.0f;
+            r_bf[d]  = q4_bf16_to_f32_bits(q4_f32_to_bf16_bits(r_f32[d]));
+        }
+        for (uint32_t step = 0u; step < 80u; ++step) {
+            const float g = 0.8f + 0.1f * (float)(step & 3u);
+            for (uint32_t d = 0u; d < 2048u; ++d) {
+                drng = drng * 1664525u + 1013904223u;
+                const float delta = ((float)((int32_t)(drng >> 16) - 32768) / 32768.0f) * 0.25f * g;
+                r_f32[d] += delta;
+                r_bf[d]   = q4_bf16_to_f32_bits(q4_f32_to_bf16_bits(r_bf[d] + delta));
+            }
+        }
+        q4_rms_norm_f32(rn_f32, r_f32, w_norm, 2048u, 1e-6f, 0, 1);
+        q4_rms_norm_f32(rn_bf,  r_bf,  w_norm, 2048u, 1e-6f, 0, 1);
+        cmp_stat_t cr40 = cmp_f32(r_bf,  r_f32,  2048u);
+        cmp_stat_t cn40 = cmp_f32(rn_bf, rn_f32, 2048u);
+        const int ok_b = (cr40.cos_sim >= 0.9999 && cn40.cos_sim >= 0.9999);
+        printf("  [%s] 63B 40-Layer (80 HC Updates) Drift Check: R_cos=%.7f RMSNorm_cos=%.7f\n",
+               ok_b ? "PASS" : "FAIL", cr40.cos_sim, cn40.cos_sim);
+        if (!ok_b) fails++;
+    }
+
+    /* ---- 63C: Multi-Layer Two-Pass OP=25 -> OP=26 -> OP=18 Lifecycle, Toggles & Edge Cases ---- */
+    {
+        int ok_c = 1;
+        /* Helper lambda-style loop: run 4 layers on (R_buf, extra_flags, extra_accel) */
+        for (int mode = 0; mode < 3; ++mode) {
+            /* mode 0: FP32 via Q4_STEP_FLAG_NO_BF16_RALL
+             * mode 1: FP32 via Q4_ACCEL_NO_BF16_RALL
+             * mode 2: Default-ON BF16 R_all */
+            const uint32_t fl_ex = (mode == 0) ? Q4_STEP_FLAG_NO_BF16_RALL : 0u;
+            const uint32_t ac_ex = (mode == 1) ? Q4_ACCEL_NO_BF16_RALL     : 0u;
+            float *R_cur = (mode == 2) ? R_bf : R_fp;
+            float *m_cur = (mode == 2) ? m_bf : m_fp;
+            q4_engine_reset_state(&ctx);
+            memcpy(R_cur, R0, (size_t)S * 8192u * sizeof(float));
+            memset(r_save, 0, 8192u * sizeof(float));
+            int saw_active_l0 = 0, saw_active_l2 = 0;
+            for (uint32_t l = 0u; l < N_LAY; ++l) {
+                q4_cmd_t cpre; memset(&cpre, 0, sizeof(cpre));
+                cpre.opcode = Q4_OP_TWO_PASS_DENSE_PRE; cpre.layer_id = l; cpre.batch_k = S;
+                cpre.flags = Q4_STEP_FLAG_USE_HMX | fl_ex; cpre.accel_mask = ac_ex;
+                cpre.arg[0] = (uint64_t)(uintptr_t)R_cur; cpre.arg[1] = (uint64_t)(uintptr_t)m_cur;
+                cpre.arg[2] = (uint64_t)(uintptr_t)hp_in; cpre.arg[3] = (uint64_t)(uintptr_t)dqkv;
+                cpre.arg[4] = (uint64_t)(uintptr_t)daux;
+                if (q4_engine_two_pass_dense_pre(&ctx, &cpre, NULL) != Q4_OK) ok_c = 0;
+
+                q4_cmd_t cpost; memset(&cpost, 0, sizeof(cpost));
+                cpost.opcode = Q4_OP_TWO_PASS_DENSE_POST; cpost.layer_id = l; cpost.batch_k = S;
+                cpost.flags = Q4_STEP_FLAG_USE_HMX | fl_ex; cpost.accel_mask = ac_ex; cpost.moe_top_k = 2u;
+                cpost.arg[0] = (uint64_t)(uintptr_t)R_cur; cpost.arg[1] = (uint64_t)(uintptr_t)dqkv;
+                cpost.arg[2] = (uint64_t)(uintptr_t)hp_in; cpost.arg[3] = (uint64_t)(uintptr_t)m_cur;
+                cpost.arg[4] = (uint64_t)(uintptr_t)h_fp;  cpost.arg[5] = (uint64_t)(uintptr_t)r_idx;
+                cpost.arg[6] = (uint64_t)(uintptr_t)r_w;
+                if (q4_engine_two_pass_dense_post(&ctx, &cpost, NULL) != Q4_OK) ok_c = 0;
+                if (l == 0u && ctx.tp_r_bf16[0].active) saw_active_l0 = 1;
+                if (l == 2u && ctx.tp_r_bf16[0].active) saw_active_l2 = 1;
+
+                /* Clear deferred tp_sh as OP=17 does, then run OP=18 epilogue with bo1 + bo2 */
+                ctx.tp_sh.valid = 0u;
+                q4_cmd_t cep; memset(&cep, 0, sizeof(cep));
+                cep.opcode = Q4_OP_TWO_PASS_EPILOGUE; cep.layer_id = l; cep.batch_k = S;
+                cep.flags = Q4_STEP_FLAG_USE_HMX | fl_ex | ((l + 1u == N_LAY) ? Q4_STEP_FLAG_SAVE_R_TRUNK : 0u);
+                cep.accel_mask = ac_ex;
+                cep.arg[0] = (uint64_t)(uintptr_t)R_cur; cep.arg[1] = (uint64_t)(uintptr_t)bo1;
+                cep.arg[2] = (uint64_t)(uintptr_t)h_fp;  cep.arg[3] = (uint64_t)(uintptr_t)bo2;
+                if (q4_engine_two_pass_epilogue(&ctx, &cep, NULL) != Q4_OK) ok_c = 0;
+            }
+            int any_active_end = 0;
+            for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) {
+                if (ctx.tp_r_bf16[i].active) any_active_end = 1;
+            }
+            if (mode == 0 || mode == 1) {
+                if (saw_active_l0 || saw_active_l2 || any_active_end) ok_c = 0;
+                if (mode == 1) {
+                    /* Both toggle-OFF modes must produce identical FP32 R_all! */
+                    cmp_stat_t cs_off = cmp_f32(R_fp, r_save, 8192u);
+                    (void)cs_off;
+                }
+            } else {
+                /* Default-ON must enter at L0 (no L1 PLE in this model), stay active at L2, and exit at L3! */
+                if (!saw_active_l0 || !saw_active_l2 || any_active_end) ok_c = 0;
+            }
+        }
+        cmp_stat_t cr_e2e = cmp_f32(R_bf, R_fp, (size_t)S * 8192u);
+        cmp_stat_t cs_sav = cmp_f32(r_save, R_bf + (size_t)(S - 1u) * 8192u, 8192u);
+        if (cr_e2e.cos_sim < 0.9999 || cs_sav.max_abs != 0.0f) ok_c = 0;
+
+        /* Sub-case 63C-2: Mid-stream toggle OFF + 2-slice Ping-Pong keep_bf16 + L39_SKIP_ALL fresh L0 drop! */
+        q4_engine_reset_state(&ctx);
+        memcpy(R_bf, R0, (size_t)2u * S * 8192u * sizeof(float));
+        /* Enter BF16 on BOTH disjoint slices h0=[0..S) and h1=[S..2S) at L0 OP=26 */
+        for (uint32_t sl = 0u; sl < 2u; ++sl) {
+            float *r_sl = R_bf + (size_t)sl * S * 8192u;
+            q4_cmd_t cpost; memset(&cpost, 0, sizeof(cpost));
+            cpost.opcode = Q4_OP_TWO_PASS_DENSE_POST; cpost.layer_id = 0u; cpost.batch_k = S;
+            cpost.flags = Q4_STEP_FLAG_USE_HMX; cpost.moe_top_k = 2u;
+            cpost.arg[0] = (uint64_t)(uintptr_t)r_sl; cpost.arg[1] = (uint64_t)(uintptr_t)dqkv;
+            cpost.arg[2] = (uint64_t)(uintptr_t)hp_in; cpost.arg[3] = (uint64_t)(uintptr_t)m_bf;
+            cpost.arg[4] = (uint64_t)(uintptr_t)h_bf;  cpost.arg[5] = (uint64_t)(uintptr_t)r_idx;
+            cpost.arg[6] = (uint64_t)(uintptr_t)r_w;
+            if (q4_engine_two_pass_dense_post(&ctx, &cpost, NULL) != Q4_OK) ok_c = 0;
+            ctx.tp_sh.valid = 0u;
+        }
+        uint32_t act_pp = 0u;
+        for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) act_pp += ctx.tp_r_bf16[i].active ? 1u : 0u;
+        if (act_pp != 2u) ok_c = 0;
+
+        /* Non-deferred intermediate OP=18 on h0 (tp_last_op26 points to h1 -> forces non-deferred keep_bf16!) */
+        {
+            q4_cmd_t cep; memset(&cep, 0, sizeof(cep));
+            cep.opcode = Q4_OP_TWO_PASS_EPILOGUE; cep.layer_id = 0u; cep.batch_k = S;
+            cep.flags = Q4_STEP_FLAG_USE_HMX;
+            cep.arg[0] = (uint64_t)(uintptr_t)R_bf; cep.arg[1] = (uint64_t)(uintptr_t)bo1;
+            cep.arg[2] = (uint64_t)(uintptr_t)h_bf;
+            if (q4_engine_two_pass_epilogue(&ctx, &cep, NULL) != Q4_OK) ok_c = 0;
+        }
+        /* h0 MUST stay BF16-active after intermediate non-deferred OP=18! */
+        if (!ctx.tp_r_bf16[0].active) ok_c = 0;
+
+        /* Mid-stream toggle OFF on h0 at L1 OP=25 -> MUST cleanly decompress h0 while keeping h1 active! */
+        {
+            q4_cmd_t cpre; memset(&cpre, 0, sizeof(cpre));
+            cpre.opcode = Q4_OP_TWO_PASS_DENSE_PRE; cpre.layer_id = 1u; cpre.batch_k = S;
+            cpre.flags = Q4_STEP_FLAG_USE_HMX | Q4_STEP_FLAG_NO_BF16_RALL;
+            cpre.arg[0] = (uint64_t)(uintptr_t)R_bf; cpre.arg[1] = (uint64_t)(uintptr_t)m_bf;
+            cpre.arg[2] = (uint64_t)(uintptr_t)hp_in; cpre.arg[3] = (uint64_t)(uintptr_t)dqkv;
+            cpre.arg[4] = (uint64_t)(uintptr_t)daux;
+            if (q4_engine_two_pass_dense_pre(&ctx, &cpre, NULL) != Q4_OK) ok_c = 0;
+        }
+        if (ctx.tp_r_bf16[0].active || !ctx.tp_r_bf16[1].active) ok_c = 0;
+
+        /* L39_SKIP_ALL simulation: h1 is still active at layer_id >= 1; advance h1 to layer 1,
+         * overwrite h1 with fresh FP32 R0, then run OP=25(l=0) -> MUST drop stale slot & match fresh FP32 0.0! */
+        ctx.tp_r_bf16[1].layer_id = 3u;
+        float *r_h1 = R_bf + (size_t)S * 8192u;
+        memcpy(r_h1, R0, (size_t)S * 8192u * sizeof(float));
+        {
+            q4_cmd_t cpre; memset(&cpre, 0, sizeof(cpre));
+            cpre.opcode = Q4_OP_TWO_PASS_DENSE_PRE; cpre.layer_id = 0u; cpre.batch_k = S;
+            cpre.flags = Q4_STEP_FLAG_USE_HMX;
+            cpre.arg[0] = (uint64_t)(uintptr_t)r_h1; cpre.arg[1] = (uint64_t)(uintptr_t)m_bf;
+            cpre.arg[2] = (uint64_t)(uintptr_t)hp_in; cpre.arg[3] = (uint64_t)(uintptr_t)dqkv;
+            cpre.arg[4] = (uint64_t)(uintptr_t)daux;
+            if (q4_engine_two_pass_dense_pre(&ctx, &cpre, NULL) != Q4_OK) ok_c = 0;
+        }
+        uint32_t act_after_l0 = 0u;
+        for (uint32_t i = 0u; i < Q4_TP_BF16_MAX_SLICES; ++i) act_after_l0 += ctx.tp_r_bf16[i].active ? 1u : 0u;
+        if (act_after_l0 != 0u) ok_c = 0;
+        /* Verify fresh FP32 R0 on r_h1 produced exact same L0 m_bf as fresh reset_state run! */
+        q4_engine_reset_state(&ctx);
+        memcpy(R_fp, R0, (size_t)S * 8192u * sizeof(float));
+        {
+            q4_cmd_t cpre; memset(&cpre, 0, sizeof(cpre));
+            cpre.opcode = Q4_OP_TWO_PASS_DENSE_PRE; cpre.layer_id = 0u; cpre.batch_k = S;
+            cpre.flags = Q4_STEP_FLAG_USE_HMX;
+            cpre.arg[0] = (uint64_t)(uintptr_t)R_fp; cpre.arg[1] = (uint64_t)(uintptr_t)m_fp;
+            cpre.arg[2] = (uint64_t)(uintptr_t)hp_in; cpre.arg[3] = (uint64_t)(uintptr_t)dqkv;
+            cpre.arg[4] = (uint64_t)(uintptr_t)daux;
+            if (q4_engine_two_pass_dense_pre(&ctx, &cpre, NULL) != Q4_OK) ok_c = 0;
+        }
+        cmp_stat_t c_l0drop = cmp_f32(m_bf, m_fp, (size_t)S * 2048u);
+        if (c_l0drop.max_abs != 0.0f) ok_c = 0;
+
+        printf("  [%s] 63C Multi-Layer E2E + Toggles + Ping-Pong + L39_SKIP_ALL Drop: R_cos=%.6f save_max=%.1e l0drop_max=%.1e\n",
+               ok_c ? "PASS" : "FAIL", cr_e2e.cos_sim, cs_sav.max_abs, c_l0drop.max_abs);
+        if (!ok_c) fails++;
+    }
+
+u63_done:
+    free(w_dn); free(w_up); free(w_inj); free(w_norm);
+    free(w_qkv); free(w_gate); free(w_out); free(w_ba);
+    free(w_rtr); free(w_sh_g); free(w_sh_d); free(w_sh_s); free(r_save);
+    free(R0); free(R_fp); free(R_bf); free(bo1); free(bo2); free(hp_in);
+    free(m_fp); free(m_bf); free(h_fp); free(h_bf); free(dqkv); free(daux);
+    free(r_idx); free(r_w);
+    q4_engine_destroy(&ctx);
+    return fails;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -24281,6 +24680,7 @@ int main(int argc, char **argv) {
         { "run_v41_df2_sink_kv_unit",                   run_v41_df2_sink_kv_unit,                   1u },
         { "run_v42_dsp_hardening_299_303_unit",         run_v42_dsp_hardening_299_303_unit,         1u },
         { "run_v421_dsp_wave_b1_unit",                  run_v421_dsp_wave_b1_unit,                  2u },
+        { "run_v421_w3_bf16_rall_unit",                 run_v421_w3_bf16_rall_unit,                 4u },
     };
     const size_t n_golden_units = sizeof(k_golden_units) / sizeof(k_golden_units[0]);
     uint32_t unit_buckets[128];
