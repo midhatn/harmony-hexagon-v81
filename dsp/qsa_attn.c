@@ -134,7 +134,7 @@ static inline void *qsa_alloc_128(size_t bytes) {
 #endif
 }
 
-#if defined(__hexagon__) && defined(__HVX__) && (__HVX__ == 128)
+#if defined(__hexagon__) && defined(__HVX__) && (__HVX_LENGTH__ == 128)
 /* Exact 0-ULP IEEE RNE FP32 -> BF16 conversion for 128 elements (4 HVX vecs -> 2 stores).
  * Bit-identical to q4_f32_to_bf16_bits across all finite, +/-Inf, +/-0, subnormal & NaN bits! */
 static inline HVX_Vector qsa_hvx_f32x2_to_bf16_rne(HVX_Vector u0, HVX_Vector u1) {
@@ -163,27 +163,22 @@ static __attribute__((noinline)) void qsa_f32_to_bf16_128(uint16_t *dst, const f
     *(qsa_m_hvx_u_t *)(dst + 64u) = qsa_hvx_f32x2_to_bf16_rne(u2, u3);
 }
 
-/* llama.cpp#34660 Item #5: Batched 4-head x 128-dim QSA Indexer HVX RMSNorm.
- * Loads shared iqnw[128] ONCE (applying optional +1.0f once), runs 4-way interleaved
- * NG-ISA-11 horizontal sum-of-squares, 4x inv_rms, and vectorized HVX scaling (0 spills!). */
-static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_128_hvx(
-        float *dst_4x128, const float *src_4x128, const float *iqnw_128,
-        float eps, int plus_one) {
-    const HVX_Vector v_one = qsa_m_vsplat_f32(1.0f);
-    HVX_Vector w0 = v_one, w1 = v_one, w2 = v_one, w3 = v_one;
-    if (iqnw_128 != NULL) {
-        w0 = *(const qsa_m_hvx_u_t *)(iqnw_128 +  0u);
-        w1 = *(const qsa_m_hvx_u_t *)(iqnw_128 + 32u);
-        w2 = *(const qsa_m_hvx_u_t *)(iqnw_128 + 64u);
-        w3 = *(const qsa_m_hvx_u_t *)(iqnw_128 + 96u);
-        if (plus_one) {
-            w0 = qsa_m_vadd_sf(w0, v_one);
-            w1 = qsa_m_vadd_sf(w1, v_one);
-            w2 = qsa_m_vadd_sf(w2, v_one);
-            w3 = qsa_m_vadd_sf(w3, v_one);
-        }
-    }
+/* llama.cpp#34660 Item #5: Batched 4-head x 128-dim QSA Indexer HVX RMSNorm split into
+ * two zero-spill, zero-branch HVX leaves (sumsq -> 4x scalar sqrtf -> branchless apply)
+ * so ZERO HVX registers stay live across sqrtf() calls and ZERO .qf32 regs cross branches! */
+static const float k_qsa_idx_ones_128[128] __attribute__((aligned(128))) = {
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,
+    1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f,1.0f
+};
 
+static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_sumsq_leaf(
+        const float *src_4x128, float out_sum[4]) {
     HVX_Vector s[4];
     #pragma unroll
     for (uint32_t ih = 0u; ih < 4u; ih++) {
@@ -199,14 +194,20 @@ static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_128_hvx(
         s[ih] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(q01, q23));
     }
     qsa_m_hsum_4x_sf(&s[0], &s[1], &s[2], &s[3]);
+    out_sum[0] = qsa_m_vextract_f32(s[0], 0);
+    out_sum[1] = qsa_m_vextract_f32(s[1], 0);
+    out_sum[2] = qsa_m_vextract_f32(s[2], 0);
+    out_sum[3] = qsa_m_vextract_f32(s[3], 0);
+}
 
-    const float inv_n = 1.0f / 128.0f;
-    float inv_rms[4];
-    inv_rms[0] = 1.0f / sqrtf(qsa_m_vextract_f32(s[0], 0) * inv_n + eps);
-    inv_rms[1] = 1.0f / sqrtf(qsa_m_vextract_f32(s[1], 0) * inv_n + eps);
-    inv_rms[2] = 1.0f / sqrtf(qsa_m_vextract_f32(s[2], 0) * inv_n + eps);
-    inv_rms[3] = 1.0f / sqrtf(qsa_m_vextract_f32(s[3], 0) * inv_n + eps);
-
+static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_apply_leaf(
+        float *dst_4x128, const float *src_4x128, const float *wp_128,
+        const float inv_rms[4], float w_add) {
+    const HVX_Vector va = qsa_m_vsplat_f32(w_add);
+    const HVX_Vector w0 = qsa_m_vadd_sf(*(const qsa_m_hvx_u_t *)(wp_128 +  0u), va);
+    const HVX_Vector w1 = qsa_m_vadd_sf(*(const qsa_m_hvx_u_t *)(wp_128 + 32u), va);
+    const HVX_Vector w2 = qsa_m_vadd_sf(*(const qsa_m_hvx_u_t *)(wp_128 + 64u), va);
+    const HVX_Vector w3 = qsa_m_vadd_sf(*(const qsa_m_hvx_u_t *)(wp_128 + 96u), va);
     #pragma clang loop unroll(disable)
     for (uint32_t ih = 0u; ih < 4u; ih++) {
         const float *xh = src_4x128 + (size_t)ih * 128u;
@@ -217,6 +218,22 @@ static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_128_hvx(
         *(qsa_m_hvx_u_t *)(dh + 64u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh + 64u), vr), w2);
         *(qsa_m_hvx_u_t *)(dh + 96u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh + 96u), vr), w3);
     }
+}
+
+static __attribute__((noinline)) void qsa_idx_rmsnorm_4h_128_hvx(
+        float *dst_4x128, const float *src_4x128, const float *iqnw_128,
+        float eps, int plus_one) {
+    float sums[4];
+    qsa_idx_rmsnorm_4h_sumsq_leaf(src_4x128, sums);
+    const float inv_n = 1.0f / 128.0f;
+    float inv_rms[4];
+    inv_rms[0] = 1.0f / sqrtf(sums[0] * inv_n + eps);
+    inv_rms[1] = 1.0f / sqrtf(sums[1] * inv_n + eps);
+    inv_rms[2] = 1.0f / sqrtf(sums[2] * inv_n + eps);
+    inv_rms[3] = 1.0f / sqrtf(sums[3] * inv_n + eps);
+    const float *wp = iqnw_128 ? iqnw_128 : k_qsa_idx_ones_128;
+    const float w_add = (iqnw_128 && plus_one) ? 1.0f : 0.0f;
+    qsa_idx_rmsnorm_4h_apply_leaf(dst_4x128, src_4x128, wp, inv_rms, w_add);
 }
 #else
 static inline void qsa_f32_to_bf16_128(uint16_t *dst, const float *src) {
@@ -235,6 +252,16 @@ static inline void qsa_idx_rmsnorm_4h_128_hvx(
     }
 }
 #endif
+
+/* Public test hooks exposing the exact compiled production symbols for hexagon-sim parity. */
+void q4_qsa_f32_to_bf16_128_pub(uint16_t *dst, const float *src) {
+    qsa_f32_to_bf16_128(dst, src);
+}
+
+void q4_qsa_idx_rmsnorm_4h_128_pub(float *dst_4x128, const float *src_4x128,
+                                   const float *iqnw_128, float eps, int plus_one) {
+    qsa_idx_rmsnorm_4h_128_hvx(dst_4x128, src_4x128, iqnw_128, eps, plus_one);
+}
 
 static inline float qsa_sigmoid(float x) {
     if (x >= 0.0f) {

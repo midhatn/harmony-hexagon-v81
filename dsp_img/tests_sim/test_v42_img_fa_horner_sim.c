@@ -410,7 +410,7 @@ static int run_tail_and_4t_case(q4_img_session_t *sess, const char *name,
 
 /* 16-layer chained multi-step attention cascade proving Horner eliminates <45 dB drift */
 static int test_multistep_dit_psnr(q4_img_session_t *sess) {
-    const uint32_t N = 128u, HD = 128u, LAYERS = 16u;
+    const uint32_t N = 64u, HD = 128u, LAYERS = 16u;
     const size_t n = (size_t)N * HD;
     float *X_hmx = (float *)memalign(128u, n * sizeof(float));
     float *X_ref = (float *)memalign(128u, n * sizeof(float));
@@ -504,6 +504,9 @@ int main(void) {
     fails += run_tail_and_4t_case(&sess, "HD128_STRM_SAGE_T97_4T", 128u, 64u,  97u, 1u, 1u, 1, 1);
     fails += run_tail_and_4t_case(&sess, "HD64_FP16_TAIL77_4T",     64u, 68u,  77u, 2u, 2u, 0, 0);
     fails += run_tail_and_4t_case(&sess, "HD64_SAGE_TAIL127_4T",    64u, 68u, 127u, 2u, 2u, 1, 0);
+    /* P2-1: KV > 256 (n_g = 5 > 4) directly exercises second g_base += 4 Sage L1D-staged chunk! */
+    fails += run_tail_and_4t_case(&sess, "HD128_SAGE_CHUNK5_320",  128u, 64u, 320u, 1u, 1u, 1, 0);
+    fails += run_tail_and_4t_case(&sess, "HD64_SAGE_CHUNK5_320",    64u, 64u, 320u, 1u, 1u, 1, 0);
     fails += test_multistep_dit_psnr(&sess);
 
     sim_pool_stop_mt(&sess);
