@@ -756,6 +756,32 @@ static inline float pen_table_lookup_val(const pen_table_t *pt, int32_t id, floa
     return raw_v;
 }
 
+#if Q4_HAVE_SAMPLER_NEON
+/* <= 1 ULP Base ARMv8.0-A NEON degree-7 Cody-Waite expf for z <= 0 */
+static inline float32x4_t sampler_exp_f32x4_neon(float32x4_t x) {
+    const float32x4_t v_lo  = vdupq_n_f32(-87.336544f);
+    const float32x4_t v_hi  = vdupq_n_f32(88.376262f);
+    const uint32x4_t  lt_lo = vcltq_f32(x, v_lo);
+    const float32x4_t xc    = vmaxq_f32(vminq_f32(x, v_hi), v_lo);
+    const float32x4_t fx    = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(1.4426950408889634f)));
+    float32x4_t r = vfmsq_f32(xc, fx, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, fx, vdupq_n_f32(1.428606765330187045e-6f));
+
+    float32x4_t p = vdupq_n_f32(1.98412698e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.38888889e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.16666667e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.66666667e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),           p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),           p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),           p, r);
+
+    const int32x4_t   ni  = vaddq_s32(vcvtnq_s32_f32(fx), vdupq_n_s32(127));
+    const float32x4_t p2n = vreinterpretq_f32_s32(vshlq_n_s32(ni, 23));
+    return vbslq_f32(lt_lo, vdupq_n_f32(0.0f), vmulq_f32(p, p2n));
+}
+#endif
+
 double q4_sampler_neon_softmax_sum_f64(const float *logits,
                                        size_t vocab,
                                        float max_l,
@@ -778,21 +804,35 @@ double q4_sampler_neon_softmax_sum_f64(const float *logits,
 
 #if Q4_HAVE_SAMPLER_NEON
     if (vocab >= 16u) {
-        float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vmaxl = vdupq_n_f32(max_l);
+        const float32x4_t vinvt = vdupq_n_f32(inv_t);
+        const float32x4_t vm88  = vdupq_n_f32(-88.0f);
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
         for (; i + 16u <= vocab; i += 16u) {
-            float32x4_t v0 = vld1q_f32(logits + i);
-            float32x4_t v1 = vld1q_f32(logits + i + 4u);
-            float32x4_t v2 = vld1q_f32(logits + i + 8u);
-            float32x4_t v3 = vld1q_f32(logits + i + 12u);
-            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+            float32x4_t vs[4] = {
+                vld1q_f32(logits + i),
+                vld1q_f32(logits + i + 4u),
+                vld1q_f32(logits + i + 8u),
+                vld1q_f32(logits + i + 12u)
+            };
+            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(vs[0], vs[1]), vmaxnmq_f32(vs[2], vs[3]));
             if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
-            for (size_t j = 0u; j < 16u; j++) {
-                int32_t id = (int32_t)(i + j);
-                float v = logits[id];
-                if (isnan(v) || v < min_v) continue;
-                if (has_pen && pen_table_contains(&pt, id)) continue;
-                float z = (v - max_l) * inv_t;
-                if (z > -88.0f) sum += (double)expf(z);
+            for (size_t g = 0u; g < 4u; g++) {
+                const uint32x4_t ge_min = vcgeq_f32(vs[g], vminv);
+                if (vmaxvq_u32(ge_min) == 0u) continue;
+                const float32x4_t zv  = vmulq_f32(vsubq_f32(vs[g], vmaxl), vinvt);
+                const uint32x4_t  ok  = vandq_u32(ge_min, vcgtq_f32(zv, vm88));
+                if (vmaxvq_u32(ok) == 0u) continue;
+                const float32x4_t ev  = vbslq_f32(ok, sampler_exp_f32x4_neon(zv), vzero);
+                float ea[4];
+                vst1q_f32(ea, ev);
+                const size_t base_id = i + g * 4u;
+                for (size_t k = 0u; k < 4u; k++) {
+                    if (ea[k] == 0.0f) continue;
+                    if (has_pen && pen_table_contains(&pt, (int32_t)(base_id + k))) continue;
+                    sum += (double)ea[k];
+                }
             }
         }
     }
@@ -854,25 +894,45 @@ int32_t q4_sampler_neon_sample_nosort(const float *logits,
         }
     }
     if (!any_pen_boost && vocab >= 16u) {
-        float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vmaxl = vdupq_n_f32(max_l);
+        const float32x4_t vinvt = vdupq_n_f32(inv_t);
+        const float32x4_t vm88  = vdupq_n_f32(-88.0f);
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
         for (; i + 16u <= vocab; i += 16u) {
-            float32x4_t v0 = vld1q_f32(logits + i);
-            float32x4_t v1 = vld1q_f32(logits + i + 4u);
-            float32x4_t v2 = vld1q_f32(logits + i + 8u);
-            float32x4_t v3 = vld1q_f32(logits + i + 12u);
-            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+            float32x4_t vs[4] = {
+                vld1q_f32(logits + i),
+                vld1q_f32(logits + i + 4u),
+                vld1q_f32(logits + i + 8u),
+                vld1q_f32(logits + i + 12u)
+            };
+            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(vs[0], vs[1]), vmaxnmq_f32(vs[2], vs[3]));
             if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
-            for (size_t j = 0u; j < 16u; j++) {
-                int32_t id = (int32_t)(i + j);
-                float v = has_pen ? pen_table_lookup_val(&pt, id, logits[id]) : logits[id];
-                if (isnan(v) || v < min_v) continue;
-                float z = (v - max_l) * inv_t;
-                if (z > -88.0f) {
-                    float e = expf(z);
-                    if (e > 0.0f) {
+            for (size_t g = 0u; g < 4u; g++) {
+                float32x4_t vg = vs[g];
+                const size_t base_id = i + g * 4u;
+                if (has_pen) {
+                    float tmp[4];
+                    vst1q_f32(tmp, vg);
+                    for (size_t k = 0u; k < 4u; k++) {
+                        tmp[k] = pen_table_lookup_val(&pt, (int32_t)(base_id + k), tmp[k]);
+                    }
+                    vg = vld1q_f32(tmp);
+                }
+                const uint32x4_t ge_min = vcgeq_f32(vg, vminv);
+                if (vmaxvq_u32(ge_min) == 0u) continue;
+                const float32x4_t zv = vmulq_f32(vsubq_f32(vg, vmaxl), vinvt);
+                const uint32x4_t  ok = vandq_u32(ge_min, vcgtq_f32(zv, vm88));
+                if (vmaxvq_u32(ok) == 0u) continue;
+                const float32x4_t ev = vbslq_f32(ok, sampler_exp_f32x4_neon(zv), vzero);
+                float ea[4];
+                vst1q_f32(ea, ev);
+                for (size_t k = 0u; k < 4u; k++) {
+                    if (ea[k] > 0.0f) {
+                        int32_t id = (int32_t)(base_id + k);
                         last_nz = id;
                         has_nz  = true;
-                        cum += (double)e;
+                        cum += (double)ea[k];
                         if (target < cum) return id;
                     }
                 }
@@ -942,29 +1002,39 @@ int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
 
 #if Q4_HAVE_SAMPLER_NEON
     if (vocab >= 16u) {
-        float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vmaxl = vdupq_n_f32(max_l);
+        const float32x4_t vinvt = vdupq_n_f32(inv_t);
+        const float32x4_t vm88  = vdupq_n_f32(-88.0f);
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
         for (; i + 16u <= vocab; i += 16u) {
-            float32x4_t v0 = vld1q_f32(logits + i);
-            float32x4_t v1 = vld1q_f32(logits + i + 4u);
-            float32x4_t v2 = vld1q_f32(logits + i + 8u);
-            float32x4_t v3 = vld1q_f32(logits + i + 12u);
-            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+            float32x4_t vs[4] = {
+                vld1q_f32(logits + i),
+                vld1q_f32(logits + i + 4u),
+                vld1q_f32(logits + i + 8u),
+                vld1q_f32(logits + i + 12u)
+            };
+            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(vs[0], vs[1]), vmaxnmq_f32(vs[2], vs[3]));
             if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
-            for (size_t j = 0u; j < 16u; j++) {
-                int32_t id = (int32_t)(i + j);
-                float v = logits[id];
-                if (isnan(v) || v < min_v) continue;
-                if (has_pen && pen_table_contains(&pt, id)) continue;
-                float z = (v - max_l) * inv_t;
-                if (z > -88.0f) {
-                    float e = expf(z);
-                    if (e > 0.0f) {
-                        double key = neon_coupled_exp1(step_seed, id) / (double)e;
-                        if (!found || key < best_key || (key == best_key && id < best_id)) {
-                            best_key = key;
-                            best_id  = id;
-                            found    = true;
-                        }
+            for (size_t g = 0u; g < 4u; g++) {
+                const uint32x4_t ge_min = vcgeq_f32(vs[g], vminv);
+                if (vmaxvq_u32(ge_min) == 0u) continue;
+                const float32x4_t zv = vmulq_f32(vsubq_f32(vs[g], vmaxl), vinvt);
+                const uint32x4_t  ok = vandq_u32(ge_min, vcgtq_f32(zv, vm88));
+                if (vmaxvq_u32(ok) == 0u) continue;
+                const float32x4_t ev = vbslq_f32(ok, sampler_exp_f32x4_neon(zv), vzero);
+                float ea[4];
+                vst1q_f32(ea, ev);
+                const size_t base_id = i + g * 4u;
+                for (size_t k = 0u; k < 4u; k++) {
+                    if (ea[k] <= 0.0f) continue;
+                    int32_t id = (int32_t)(base_id + k);
+                    if (has_pen && pen_table_contains(&pt, id)) continue;
+                    double key = neon_coupled_exp1(step_seed, id) / (double)ea[k];
+                    if (!found || key < best_key || (key == best_key && id < best_id)) {
+                        best_key = key;
+                        best_id  = id;
+                        found    = true;
                     }
                 }
             }
@@ -1040,21 +1110,42 @@ void q4_sampler_neon_build_probs_nosort(const float *logits,
 
 #if Q4_HAVE_SAMPLER_NEON
     if (vocab >= 16u) {
-        float32x4_t vminv = vdupq_n_f32(min_v);
+        const float32x4_t vminv  = vdupq_n_f32(min_v);
+        const float32x4_t vmaxl  = vdupq_n_f32(max_l);
+        const float32x4_t vinvt  = vdupq_n_f32(inv_t);
+        const float32x4_t vm88   = vdupq_n_f32(-88.0f);
+        const float32x4_t vinvs  = vdupq_n_f32(inv_sum);
         for (; i + 16u <= vocab; i += 16u) {
-            float32x4_t v0 = vld1q_f32(logits + i);
-            float32x4_t v1 = vld1q_f32(logits + i + 4u);
-            float32x4_t v2 = vld1q_f32(logits + i + 8u);
-            float32x4_t v3 = vld1q_f32(logits + i + 12u);
-            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+            float32x4_t vs[4] = {
+                vld1q_f32(logits + i),
+                vld1q_f32(logits + i + 4u),
+                vld1q_f32(logits + i + 8u),
+                vld1q_f32(logits + i + 12u)
+            };
+            float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(vs[0], vs[1]), vmaxnmq_f32(vs[2], vs[3]));
             if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
-            for (size_t j = 0u; j < 16u; j++) {
-                int32_t id = (int32_t)(i + j);
-                float v = logits[id];
-                if (isnan(v) || v < min_v) continue;
-                if (has_pen && pen_table_contains(&pt, id)) continue;
-                float z = (v - max_l) * inv_t;
-                if (z > -88.0f) out_probs[id] = expf(z) * inv_sum;
+            for (size_t g = 0u; g < 4u; g++) {
+                const uint32x4_t ge_min = vcgeq_f32(vs[g], vminv);
+                if (vmaxvq_u32(ge_min) == 0u) continue;
+                const float32x4_t zv = vmulq_f32(vsubq_f32(vs[g], vmaxl), vinvt);
+                const uint32x4_t  ok = vandq_u32(ge_min, vcgtq_f32(zv, vm88));
+                if (vmaxvq_u32(ok) == 0u) continue;
+                const float32x4_t pv = vmulq_f32(sampler_exp_f32x4_neon(zv), vinvs);
+                const size_t base_id = i + g * 4u;
+                if (!has_pen && vminvq_u32(ok) != 0u) {
+                    vst1q_f32(out_probs + base_id, pv);
+                } else {
+                    float pa[4];
+                    uint32_t oa[4];
+                    vst1q_f32(pa, pv);
+                    vst1q_u32(oa, ok);
+                    for (size_t k = 0u; k < 4u; k++) {
+                        if (!oa[k]) continue;
+                        int32_t id = (int32_t)(base_id + k);
+                        if (has_pen && pen_table_contains(&pt, id)) continue;
+                        out_probs[id] = pa[k];
+                    }
+                }
             }
         }
     }

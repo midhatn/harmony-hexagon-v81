@@ -723,6 +723,11 @@ void q4_vlocr_strip_opts_for_page(const q4_vlocr_header_t *hdr_opt,
 uint64_t    q4_vlocr_process_rss_bytes(void);
 const char *q4_vlocr_family_name(uint32_t model_family);
 
+/* Runtime W4_G64/Q8_ROW ARM64 SDOT/SMMLA precision toggle (default: 2=Split-16b,
+ * 1=1-pass Q8_G64, 0=FP32 ref, -1=reload HARMONY_VLOCR_W4_SDOT env). */
+void        q4_vlocr_set_w4_sdot_mode(int mode);
+int         q4_vlocr_get_w4_sdot_mode(void);
+
 /* Structured UTF-8 JSON serializers (NFC-safe Uthmani preservation + Waraqa lines compat) */
 char *q4_vlocr_format_result_json(const q4_vlocr_engine_t *eng_opt,
                                   const q4_vlocr_result_t *res,

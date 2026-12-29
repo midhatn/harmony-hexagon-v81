@@ -180,6 +180,9 @@ int q4_ocr_charlm6_load_file(const char *path,
         close(fd);
         return Q4_OCR_ERR_IO;
     }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(mp, fsize, MADV_HUGEPAGE);
+#endif
 
     q4_ocr_charlm6_t *lm = NULL;
     const int rc = q4_ocr_charlm6_parse_mem((const uint8_t *)mp, fsize, expected_n_classes, &lm);

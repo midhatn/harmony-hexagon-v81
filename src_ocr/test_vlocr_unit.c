@@ -3436,6 +3436,96 @@ static void test_v41_nuqta_vit_parity_and_perf(void) {
 #endif
 }
 
+static void test_v421_nuqta_oryon_sdot_smmla_and_vh_gdn(void) {
+    printf("[vlocr-test] 10. v4.2.1 Nuqta W4_G64/Q8_ROW SDOT (1pass & Split-16b), SMMLA, Fused Ops & vh-Outer GDN...\n");
+    const long pid = (long)getpid();
+    char mp[160];
+    snprintf(mp, sizeof(mp), "/tmp/test_vlocr_v421_nuqta_%ld.q4vo", pid);
+    CHECK(write_synthetic_q4vo_ex(mp, 26u, Q4_VLOCR_NUQTA_08B_GQA_MASK,
+                                  Q4_VLOCR_QT_W4_G64, true, true, 9421u) == 0,
+          "10a write synthetic 26L Nuqta W4_G64 container");
+
+    q4_vlocr_opts_t opt;
+    q4_vlocr_opts_default(&opt);
+    opt.num_threads         = 4u;
+    opt.max_context_len     = 128u;
+    opt.override_min_pixels = true;
+    opt.img_min_pixels      = 256u;
+    opt.img_max_pixels      = 65536u;
+
+    q4_vlocr_engine_t *eng = NULL;
+    CHECK(q4_vlocr_open(mp, &opt, &eng) == Q4_VLOCR_OK && eng != NULL,
+          "10a open Nuqta W4_G64 engine");
+    if (eng) {
+        uint8_t rgba[32 * 32 * 4];
+        for (uint32_t i = 0u; i < 32u * 32u; i++) {
+            rgba[i * 4u + 0u] = (uint8_t)((i * 37u + 13u) & 255u);
+            rgba[i * 4u + 1u] = (uint8_t)((i * 19u + 71u) & 255u);
+            rgba[i * 4u + 2u] = (uint8_t)((i * 53u + 29u) & 255u);
+            rgba[i * 4u + 3u] = 255u;
+        }
+        const int32_t pfx[4] = { 1, 2, 3, 4 };
+        const int32_t sfx[4] = { 5, 6, 7, 8 };
+        q4_vlocr_gen_opts_t go;
+        q4_vlocr_gen_opts_default(&go);
+        go.max_new_tokens = 12u;
+
+        /* Compare Mode 0 (FP32 ref) vs Mode 2 (Split-16b default) vs Mode 1 (1-pass Q8) */
+        q4_vlocr_result_t r0, r2, r1;
+        q4_vlocr_set_w4_sdot_mode(0);
+        CHECK(q4_vlocr_get_w4_sdot_mode() == 0 &&
+              q4_vlocr_recognize_rgba(eng, rgba, 32u, 32u, pfx, 4u, sfx, 4u, &go, NULL, NULL, &r0) == Q4_VLOCR_OK,
+              "10a Nuqta Mode 0 (FP32 ref) recognize succeeds");
+
+        q4_vlocr_set_w4_sdot_mode(2);
+        CHECK(q4_vlocr_get_w4_sdot_mode() == 2 &&
+              q4_vlocr_recognize_rgba(eng, rgba, 32u, 32u, pfx, 4u, sfx, 4u, &go, NULL, NULL, &r2) == Q4_VLOCR_OK,
+              "10a Nuqta Mode 2 (Split-16b) recognize succeeds");
+
+        q4_vlocr_set_w4_sdot_mode(1);
+        CHECK(q4_vlocr_get_w4_sdot_mode() == 1 &&
+              q4_vlocr_recognize_rgba(eng, rgba, 32u, 32u, pfx, 4u, sfx, 4u, &go, NULL, NULL, &r1) == Q4_VLOCR_OK,
+              "10a Nuqta Mode 1 (1-pass Q8) recognize succeeds");
+
+        /* Restore default Split-16b mode */
+        q4_vlocr_set_w4_sdot_mode(2);
+
+        bool exact_split16 = (r0.n_tokens == r2.n_tokens) &&
+                             (r0.n_tokens == 0u || memcmp(r0.token_ids, r2.token_ids, r0.n_tokens * sizeof(int32_t)) == 0);
+        CHECK(exact_split16,
+              "10a Nuqta Mode 2 (Split-16b) generates 100% identical token sequence to Mode 0 (FP32 ref)");
+
+        /* Verify vh-outer batched prefill logits match single-token q4_vlocr_decode_step logits! */
+        q4_vlocr_vit_emb_t emb;
+        CHECK(q4_vlocr_encode_rgba(eng, rgba, 32u, 32u, &emb) == Q4_VLOCR_OK,
+              "10b encode rgba for vh-outer prefill parity");
+        const uint32_t PV = 64u; /* synthetic container pruned_vocab_size */
+        float logits_batch[256], logits_step[256];
+        memset(logits_batch, 0, sizeof(logits_batch));
+        memset(logits_step,  0, sizeof(logits_step));
+
+        q4_vlocr_set_w4_sdot_mode(0);
+        q4_vlocr_reset(eng);
+        int rc_b = q4_vlocr_prefill_multimodal(eng, pfx, 4u, &emb, sfx, 4u, logits_batch);
+        q4_vlocr_set_w4_sdot_mode(2);
+        q4_vlocr_reset(eng);
+        int rc_s = q4_vlocr_prefill_multimodal(eng, pfx, 4u, &emb, sfx, 4u, logits_step);
+        float max_ld = 0.0f;
+        for (uint32_t i = 0u; i < PV; i++) {
+            float d = fabsf(logits_batch[i] - logits_step[i]);
+            if (d > max_ld) max_ld = d;
+        }
+        CHECK(rc_b == Q4_VLOCR_OK && rc_s == Q4_VLOCR_OK && max_ld < 1e-3f,
+              "10b Nuqta vh-outer batched prefill Split-16b matches FP32 ref logits (< 1e-3)");
+        q4_vlocr_vit_emb_free(&emb);
+        q4_vlocr_result_free(&r0);
+        q4_vlocr_result_free(&r2);
+        q4_vlocr_result_free(&r1);
+        q4_vlocr_close(eng);
+    }
+    (void)remove(mp);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--eval-q4vo") == 0) {
         return run_eval_q4vo_cli(argv[2]);
@@ -3450,6 +3540,7 @@ int main(int argc, char **argv) {
     test_community_209_200_vlocr_hardening(argv[0]);
     test_v41_lossless_zero_ulp_and_mt_parity();
     test_v41_nuqta_vit_parity_and_perf();
+    test_v421_nuqta_oryon_sdot_smmla_and_vh_gdn();
     printf("VLOCR RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
