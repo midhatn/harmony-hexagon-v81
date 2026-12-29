@@ -52,6 +52,17 @@
 _Static_assert(PC_V2_IO_CHUNK <= Q4_PREFIX_MAX_RESTORE_STAGE_BYTES,
                "PC_V2_IO_CHUNK must stay within <= 10 MiB transient restore cap");
 
+/* Self-contained POSIX_FADV_DONTNEED helper so prefix_cache.c links standalone
+ * (e.g., EG-B12 formal contracts) without depending on fastrpc_bridge.c. */
+static inline void pc_fadvise_dontneed(int fd) {
+    if (fd < 0) return;
+#if defined(POSIX_FADV_DONTNEED) && !defined(__APPLE__)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    (void)fd;
+#endif
+}
+
 typedef struct pc_index_entry {
     char     path[640];
     uint8_t  prefix_sha256[32];
@@ -3060,7 +3071,7 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                                 q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
                                 int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
                                 (void)munmap(mapped, map_sz);
-                                (void)q4_fadvise_dontneed(mfd, 0, 0);
+                                pc_fadvise_dontneed(mfd);
                                 close(mfd);
                                 if (vrc != 0) return 0;
                                 pthread_mutex_lock(&pc->mu);
@@ -3082,7 +3093,7 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                         }
                     }
                     (void)munmap(mapped, map_sz);
-                    (void)q4_fadvise_dontneed(mfd, 0, 0);
+                    pc_fadvise_dontneed(mfd);
                     close(mfd);
                     pthread_mutex_lock(&pc->mu);
                     pc->stat_corrupt_rejected++;
@@ -3311,7 +3322,7 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                                 q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
                                 int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
                                 (void)munmap(mapped, map_sz);
-                                (void)q4_fadvise_dontneed(fd, 0, 0);
+                                pc_fadvise_dontneed(fd);
                                 close(fd);
                                 if (vrc != 0) {
                                     return 0;
@@ -3335,7 +3346,7 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
                         }
                     }
                     (void)munmap(mapped, map_sz);
-                    (void)q4_fadvise_dontneed(fd, 0, 0);
+                    pc_fadvise_dontneed(fd);
                     close(fd);
                     pthread_mutex_lock(&pc->mu);
                     pc->stat_corrupt_rejected++;
@@ -4057,7 +4068,7 @@ static int state_file_read_verified_cb_common(const char *path,
         }
     }
     (void)munmap(mapped, map_sz);
-    (void)q4_fadvise_dontneed(fd, 0, 0);
+    pc_fadvise_dontneed(fd);
     close(fd);
     return rc;
 }
