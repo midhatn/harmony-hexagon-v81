@@ -1,6 +1,6 @@
-Harmony Ecosystem — Bare-Metal Engine (midhatn/harmony-hexagon-v81, v4.1.0),
-Android Client (midhatn/harmony-android), Universal MCP (midhatn/harmony_mcp),
-Official v4 Model Hub (MidhatN/Harmony-v4), and Legacy v3 Hub
+Harmony Ecosystem — Bare-Metal Engine (midhatn/harmony-hexagon-v81, v4.2.0),
+Android Client (midhatn/harmony-android, v4.2.0), Universal MCP (midhatn/harmony_mcp),
+Official v4 Model Hub (MidhatN/Harmony-v4 — v4.1.0 unchanged +0 B packs), and Legacy v3 Hub
 (MidhatN/Qwen4-35B-A3B-HexagonV81)
 Copyright 2026 MidhatN / Harmony Project Contributors
 
@@ -247,7 +247,8 @@ and AudarAI Open License v1.0 for Audar-TTS-V1-Flash).
     - OpenCV YuNet:   OpenCV Zoo (face_detection_yunet_2023mar.onnx — MIT)
     - LR-ASD:         Junhua-Liao/LR-ASD (pretrain_AVA.model — MIT)
 
-Algorithmic & Technical References (clean-room re-implementations; no copied code):
+Algorithmic & Technical References (100% clean-room Apache-2.0 re-implementations;
+zero copied third-party code, zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code):
 - GPTQ (Frantar et al., ICLR 2023, arXiv:2210.17323)
 - Fast Walsh-Hadamard incoherence processing (QuIP# / QuaRot)
 - Flash-Hadamard (https://github.com/latrixlabs/flash-hadamard, Apache-2.0) —
@@ -255,8 +256,40 @@ Algorithmic & Technical References (clean-room re-implementations; no copied cod
 - exl3-fast-quant (MiaAI-Lab/exl3-fast-quant, MIT) — closed-form post-LDLQ
   row-scale refit
 - abdelkareemkobo/hexengine (MIT) — 2-bit FWHT-128 nibble-LUT LM-head shortlist inspiration
-- IPADS-SAI/MobiInfer — adaptive SpecMD (Least-Stale) speculative decoding inspiration
-- ashhart/HKV (HorizonKV v0.2.0, MIT) — long-context KV refresh inspiration
+- IPADS-SAI/MobiInfer — adaptive SpecMD (Least-Stale) speculative decoding,
+  single-pass fused BLOCK_PICK, HVX Bulk4 vgather/K64 prefetch, 2-bit k16/k32
+  HVX top-K & fused dv==1 bitonic merge, v85 12 MiB small-M VTCM / nc0=128
+  bootstrap, check_asm.py qmem/allocframe guards, and 8 GB UFS O_DIRECT
+  per-layer floors & urgent bypass inspiration
+- ashhart/HKV (HorizonKV v0.2.0–v0.9.0, MIT) — staggered KV refresh, layerwise
+  L4 spill, SBOX pruning, active <think> GC, AES-256-GCM AEAD + 0 ms crypto-shred,
+  append-only .q4state delta log, bounded _L4FDPool, and zero-read-amp prefill
+  inspiration
+- IRIDIS — mobile off-Prime thermal affinity re-pinning with RLIMIT_NICE /
+  CAP_SYS_NICE guard, NDK --gc-sections/--icf=safe binary trimming, and Adreno
+  clSetPerfHintQCOM thermal step-down inspiration
+- ik_llama.cpp (MIT) — sparse top-p/min-p sampling, DFlash-2 sparse verify,
+  and strict HTTP/JSON validation inspiration
+- ggml-org/llama.cpp (MIT) — W8A8 DDR + <512 B strided output-burst 2D tile
+  cost model, 8 GB UFS zero-I/O harvest / blk.39 pin, and strict HTTP special-
+  token / prompt-boundary hardening inspiration
+- alibaba/MNN (Apache-2.0) — indirect vmem/vmemu live-qf32 ELF hazard check
+  (check_asm.py), speculative draft/budget guards, and ARM64 host math
+  optimizations inspiration
+- google-ai-edge/LiteRT-LM (Apache-2.0) — fail-closed checkpoint/rollback and
+  state corruption guard inspiration
+- SuffixDecoding / FreeLong / DraftBridge — zero-malloc arena suffix decoding,
+  128K adaptive-stride anchor indexing, and neural-suffix draft merging
+- sgl-project/sglang (Apache-2.0) — closed-</think> trailing-turn detection for
+  speculative/grammar state alignment inspiration
+- NVIDIA/Model-Optimizer (Apache-2.0) — fail-closed DFlash-2 trained-vs-captured
+  tap-layer-ID validation inspiration
+- ggml-org/whisper.cpp (MIT) — fail-closed non-finite/out-of-range audio float
+  metadata & CLI guard inspiration
+- NexaAI (Apache-2.0) — strict OpenAI/Anthropic HTTP parameter &
+  output_config.effort parsing inspiration
+- nuqta-ocr (Apache-2.0) — native C11 Uthmani-to-Modern-Imla'i rasm-level parity
+  (normalize_uthmani=false default preserving 100% verbatim Sacred Quran text)
 - Diamond v1-v3 bitplane layout, FP16 magic-bias unpacking, and subnormal
   exponent-bias auditing (https://github.com/midhatn/voltasm)
 - Snapdragon 8 Elite Gen 5 (SM8850) Hexagon v81 HVX / Deep-HMX public SDK
@@ -270,7 +303,10 @@ Harmony gratefully honors its founding community contributor:
 
 - Hashem Alamoudi (@abualhesh — https://github.com/abualhesh)
   * Role:   Founding Community Security, Concurrency, DSP, JNI & Quantization Auditor
-  * Impact: 28 community issues across the Harmony ecosystem (16 in
+  * Impact: 61 closed community audit issues across the Harmony ecosystem (32 in
             midhatn/harmony-hexagon-v81, including the P0 Tier-2 FITQ live
-            correctness/performance fix #205, plus 12 in midhatn/harmony-android).
+            correctness/performance fix #205, v4.2 Gate-Zero audits #294-#305,
+            and Round-2 deep audits #325-#328, plus 29 in midhatn/harmony-android,
+            including v4.2 Gate-Zero audits #198-#211 and Round-2 audits
+            #223, #225, #226).
   * Ledger: See CONTRIBUTORS.md in the repository root for the full issue roll.
