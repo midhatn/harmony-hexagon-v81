@@ -41115,6 +41115,288 @@ int main(void) {
         }
     }
 
+    /* =========================================================================
+     * Engine v4.2.1 PR-H1: V7 FITQ2 Adreno 840v2 Vulkan SINT8 CoopMat +
+     * 13.75 MiB HPM Pass-B + T1 Slab Import + MixMoMo Split Verification
+     * ========================================================================= */
+    {
+        /* 1. Bit-exact GLSL Barbell SWAR unpack across ALL 5 V7 FITQ2 codes vs fitq2_decode_tile32_lane() */
+        static const int k_fq2_codes[5] = {
+            FITQ2_CODE_FQ1P5, FITQ2_CODE_FQ2, FITQ2_CODE_FQ2P5, FITQ2_CODE_FQ3, FITQ2_CODE_FQ4
+        };
+        uint32_t swar_mism = 0u;
+        uint32_t swar_total = 0u;
+        uint32_t rng_h1 = 0x51434210u;
+        uint32_t *t32_buf = (uint32_t *)malloc(32u * 32u * sizeof(uint32_t));
+        int8_t   *got_s8  = (int8_t   *)malloc(512u * 16u);
+        CHECK(t32_buf != NULL && got_s8 != NULL, "v4.2.1 PR-H1 alloc FITQ2 SWAR buffers");
+        if (t32_buf && got_s8) {
+            for (int ci = 0; ci < 5; ci++) {
+                const int cid = k_fq2_codes[ci];
+                const uint32_t nw = fitq2_tile_words(cid);
+                for (uint32_t i = 0u; i < nw * 32u; i++) {
+                    rng_h1 ^= rng_h1 << 13u; rng_h1 ^= rng_h1 >> 17u; rng_h1 ^= rng_h1 << 5u;
+                    t32_buf[i] = rng_h1;
+                }
+                int urc = q4_tier2_gpu_vk_fitq2_glsl_unpack_ref(t32_buf, cid, got_s8);
+                if (urc != 0) swar_mism++;
+                uint8_t ref_u8[256];
+                int8_t  ref_s8[256];
+                for (uint32_t lane = 0u; lane < 32u; lane++) {
+                    (void)fitq2_decode_tile32_lane(t32_buf, lane, cid, ref_u8, ref_s8);
+                    for (uint32_t r = 0u; r < 16u; r++) {
+                        for (uint32_t c = 0u; c < 16u; c++) {
+                            const int8_t g = got_s8[(lane * 16u + r) * 16u + c];
+                            const int8_t e = ref_s8[r * 16u + c];
+                            if (g != e) swar_mism++;
+                            swar_total++;
+                        }
+                    }
+                }
+            }
+            CHECK(swar_mism == 0u && swar_total == 5u * 512u * 16u,
+                  "v4.2.1 PR-H1 GLSL FITQ2 Barbell SWAR bit-exact across FQ1P5/FQ2/FQ2P5/FQ3/FQ4 (0/40960 mism)");
+        }
+        free(t32_buf);
+        free(got_s8);
+
+        /* 2. End-to-end synthetic V7 FITQ2 expert (FQ1P5+FQ3, rot_in=2048, rot_out=128, blk128 + FP32 s_row)
+         *    AND whole-token (a8_block_size=0, FQ2P5+FQ4) vs fitq2_dot_factored_blocks_f64() golden ref! */
+        for (int mode = 0; mode < 2; mode++) {
+            const uint16_t a8_blk  = (mode == 0) ? 128u : 0u;
+            const int g_cid        = (mode == 0) ? FITQ2_CODE_FQ1P5 : FITQ2_CODE_FQ2P5;
+            const int u_cid        = (mode == 0) ? FITQ2_CODE_FQ3   : FITQ2_CODE_FQ2;
+            const int d_cid        = (mode == 0) ? FITQ2_CODE_FQ3   : FITQ2_CODE_FQ4;
+            const uint16_t g_rot   = (mode == 0) ? 2048u : 1024u;
+            const uint16_t d_rot   = 512u;
+            const uint16_t out_rot = 128u;
+
+            const uint32_t g_tb = (512u >> 9u) * (2048u >> 4u) * fitq2_tile_words(g_cid) * 128u;
+            const uint32_t u_tb = (512u >> 9u) * (2048u >> 4u) * fitq2_tile_words(u_cid) * 128u;
+            const uint32_t d_tb = (2048u >> 9u) * (512u >> 4u) * fitq2_tile_words(d_cid) * 128u;
+
+            const uint32_t g_sz = (128u + g_tb + 512u * 4u + 256u + 128u + 127u) & ~127u;
+            const uint32_t u_sz = (128u + u_tb + 512u * 4u + 256u + 128u + 127u) & ~127u;
+            const uint32_t d_sz = (128u + d_tb + 2048u * 4u + 128u + 256u + 127u) & ~127u;
+            const uint32_t tot  = g_sz + u_sz + d_sz;
+            uint8_t *ebuf = (uint8_t *)calloc(1u, tot);
+            float   *xin  = (float   *)malloc(4u * 2048u * sizeof(float));
+            float   *y_b  = (float   *)calloc(4u * 2048u, sizeof(float));
+            float   *y_64 = (float   *)calloc(4u * 2048u, sizeof(float));
+            if (ebuf && xin && y_b && y_64) {
+                uint32_t r2 = 0x13572468u + (uint32_t)mode * 997u;
+                for (uint32_t i = 0u; i < 4u * 2048u; i++) {
+                    r2 ^= r2 << 13u; r2 ^= r2 >> 17u; r2 ^= r2 << 5u;
+                    xin[i] = ((float)(int32_t)(r2 & 0xFFFFu) - 32768.0f) * (1.0f / 16384.0f);
+                }
+                const int      cids[3]  = { g_cid, u_cid, d_cid };
+                const uint32_t offs[3]  = { 0u, g_sz, g_sz + u_sz };
+                const uint32_t szs[3]   = { g_sz, u_sz, d_sz };
+                const uint32_t rows[3]  = { 512u, 512u, 2048u };
+                const uint32_t cols[3]  = { 2048u, 2048u, 512u };
+                const uint16_t rins[3]  = { g_rot, g_rot, d_rot };
+                const uint32_t tbs[3]   = { g_tb, u_tb, d_tb };
+                for (int m = 0; m < 3; m++) {
+                    uint8_t *mb = ebuf + offs[m];
+                    const uint32_t t_off  = 128u;
+                    const uint32_t sr_off = (t_off + tbs[m] + 127u) & ~127u;
+                    const uint32_t is_off = (sr_off + rows[m] * 4u + 127u) & ~127u;
+                    const uint32_t os_off = (is_off + (cols[m] >> 3u) + 127u) & ~127u;
+                    q4_fitq2_mat_hdr_t h;
+                    memset(&h, 0, sizeof(h));
+                    h.magic         = Q4_FITQ2_MAT_MAGIC;
+                    h.version       = Q4_FITQ2_MAT_VERSION;
+                    h.code_id       = (uint16_t)cids[m];
+                    h.flags         = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_IN_SIGNS | Q4_FITQ2_FLAG_OUT_SIGNS;
+                    h.a8_block_size = a8_blk;
+                    h.rot_in        = rins[m];
+                    h.rot_out       = out_rot;
+                    h.n_rows        = rows[m];
+                    h.n_cols        = cols[m];
+                    h.tile_words    = (uint16_t)fitq2_tile_words(cids[m]);
+                    h.unit_f32      = fitq2_default_unit_f32(fitq2_code_by_id(cids[m]));
+                    h.centre_f32    = fitq2_code_centre(cids[m]);
+                    h.tiles_off     = t_off;
+                    h.srow_off      = sr_off;
+                    h.insign_off    = is_off;
+                    h.outsign_off   = os_off;
+                    h.total_bytes   = szs[m];
+                    memcpy(mb, &h, sizeof(h));
+                    uint32_t *tw = (uint32_t *)(void *)(mb + t_off);
+                    for (uint32_t i = 0u; i < (tbs[m] >> 2u); i++) {
+                        r2 ^= r2 << 13u; r2 ^= r2 >> 17u; r2 ^= r2 << 5u;
+                        tw[i] = r2;
+                    }
+                    float *sr = (float *)(void *)(mb + sr_off);
+                    for (uint32_t r = 0u; r < rows[m]; r++) {
+                        r2 ^= r2 << 13u; r2 ^= r2 >> 17u; r2 ^= r2 << 5u;
+                        sr[r] = 0.02f + (float)(r2 & 1023u) * 0.0001f;
+                    }
+                    for (uint32_t i = 0u; i < (cols[m] >> 3u); i++) mb[is_off + i] = (uint8_t)(0xA5u ^ (i + m));
+                    for (uint32_t i = 0u; i < (rows[m] >> 3u); i++) mb[os_off + i] = (uint8_t)(0x5Au ^ (i + m));
+                }
+
+                q4_expert_desc_t ed2;
+                memset(&ed2, 0, sizeof(ed2));
+                ed2.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                ed2.gate_qtype  = (uint16_t)(Q4_QT_HVX_FITQ2_FQ0P5 + g_cid);
+                ed2.up_qtype    = (uint16_t)(Q4_QT_HVX_FITQ2_FQ0P5 + u_cid);
+                ed2.down_qtype  = (uint16_t)(Q4_QT_HVX_FITQ2_FQ0P5 + d_cid);
+                ed2.gate_off    = offs[0];
+                ed2.up_off      = offs[1];
+                ed2.down_off    = offs[2];
+                ed2.total_bytes = tot;
+
+                const uint16_t tids[3] = { 0u, 2u, 3u };
+                const float    rws[3]  = { 0.45f, 0.35f, 0.20f };
+                int rc2 = q4_tier2_gpu_vk_cpu_ref_fitq2_expert(&ed2, ebuf, xin, 4u, tids, rws, 3u, y_b, y_64);
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t i = 0u; i < 4u * 2048u; i++) {
+                    dot += (double)y_b[i] * (double)y_64[i];
+                    na  += (double)y_b[i] * (double)y_b[i];
+                    nb  += (double)y_64[i] * (double)y_64[i];
+                }
+                const double cos_f2 = (na > 0.0 && nb > 0.0) ? (dot / sqrt(na * nb)) : 0.0;
+                CHECK(rc2 == 0 && cos_f2 >= 0.999999,
+                      mode == 0
+                          ? "v4.2.1 PR-H1 V7 FITQ2 blk128 (FQ1P5+FQ3, FWHT-2048, FP32 s_row) matches FP64 golden ref (cos>=0.999999)"
+                          : "v4.2.1 PR-H1 V7 FITQ2 whole-tok (FQ2P5+FQ2+FQ4, FWHT-1024, FP32 s_row) matches FP64 golden ref (cos>=0.999999)");
+            }
+            free(ebuf); free(xin); free(y_b); free(y_64);
+        }
+
+        /* 3. Descriptor support, blk128 320 KiB HPM plan, and VK_QCOM_shader_multiple_wait_queues probe */
+        {
+            const uint16_t fq2_qts[5] = {
+                Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ2, Q4_QT_HVX_FITQ2_FQ2P5,
+                Q4_QT_HVX_FITQ2_FQ3, Q4_QT_HVX_FITQ2_FQ4
+            };
+            bool all_f2_ok = true;
+            for (int i = 0; i < 5; i++) {
+                q4_expert_desc_t ed;
+                memset(&ed, 0, sizeof(ed));
+                ed.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                ed.gate_qtype  = fq2_qts[i];
+                ed.up_qtype    = fq2_qts[(i + 1) % 5];
+                ed.down_qtype  = fq2_qts[(i + 3) % 5];
+                if (!q4_tier2_gpu_supports_desc(&ed, 512u)) all_f2_ok = false;
+                if (q4_tier2_gpu_supports_desc(&ed, 1024u)) all_f2_ok = false;
+            }
+            q4_expert_desc_t bad_f2;
+            memset(&bad_f2, 0, sizeof(bad_f2));
+            bad_f2.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            bad_f2.gate_qtype  = Q4_QT_HVX_FITQ2_FQ0P5;
+            bad_f2.up_qtype    = Q4_QT_HVX_FITQ2_FQ1P5;
+            bad_f2.down_qtype  = Q4_QT_HVX_FITQ2_FQ3;
+
+            q4_vk_pb_v2_slab_plan_t p_b128;
+            int rc_p = q4_tier2_gpu_vk_plan_pb_v2_slab_ex(13u * 1024u * 1024u + 768u * 1024u, true, true, &p_b128);
+            uint32_t ox = 0u, ogu = 0u, oh = 0u, odn = 0u;
+            bool fits_b128 = (rc_p == 0 && p_b128.sz_x_meta == 262144u && p_b128.sz_h_meta == 65536u &&
+                              p_b128.meta_end == 327680u &&
+                              q4_tier2_gpu_vk_pb_v2_subbatch_fits(&p_b128, 512u, 256u, &ox, &ogu, &oh, &odn) &&
+                              ox == p_b128.meta_end && odn == p_b128.meta_end);
+
+            const char *mwq_yes[2] = { "VK_KHR_cooperative_matrix", "VK_QCOM_shader_multiple_wait_queues" };
+            const char *mwq_no[1]  = { "VK_KHR_cooperative_matrix" };
+            CHECK(all_f2_ok && !q4_tier2_gpu_supports_desc(&bad_f2, 512u) && fits_b128 &&
+                  q4_tier2_gpu_vk_probe_multi_wait_queues_ext(mwq_yes, 2u) &&
+                  !q4_tier2_gpu_vk_probe_multi_wait_queues_ext(mwq_no, 1u) &&
+                  !q4_tier2_gpu_vk_probe_multi_wait_queues_ext(NULL, 0u) &&
+                  q4_tier2_gpu_vk_parse_pb_poll_us_env(NULL) == 0u &&
+                  q4_tier2_gpu_vk_parse_pb_poll_us_env("200") == 200u &&
+                  q4_tier2_gpu_vk_parse_pb_poll_us_env("5000") == 1000u &&
+                  q4_tier2_gpu_vk_parse_pb_poll_us_env("-5") == 0u &&
+                  Q4_GPU_PASS_B_MIN_M_FITQ2_COMP == 6u,
+                  "v4.2.1 PR-H1 FITQ2 desc gate, 320 KiB blk128 HPM slab plan, multi_wq probe & [CR-2] poll_us valid");
+        }
+
+        /* 4. MixMoMo precision/tier priority partition & T1+T2 FITQ2 ecache query/pin safety */
+        {
+            q4_two_pass_csr_t full_csr, npu_csr, gpu_csr;
+            memset(&full_csr, 0, sizeof(full_csr));
+            full_csr.k_tok = 64u; full_csr.top_k = 8u; full_csr.n_experts = 8u;
+            uint16_t f_tok[256], n_tok[256], g_tok[256];
+            float    f_w[256],   n_w[256],   g_w[256];
+            uint32_t cur = 0u;
+            for (uint32_t e = 0u; e < 8u; e++) {
+                full_csr.off[e] = cur;
+                for (uint32_t m = 0u; m < 32u; m++) {
+                    f_tok[cur] = (uint16_t)((e * 7u + m) & 63u);
+                    f_w[cur]   = 0.125f;
+                    cur++;
+                }
+            }
+            for (uint32_t e = 8u; e <= Q4_NUM_EXPERTS; e++) full_csr.off[e] = cur;
+            full_csr.total_pairs = cur;
+            full_csr.tok_idx = f_tok;
+            full_csr.weights = f_w;
+
+            /* e0,e1: T1 FQ1P5 (prio 120); e2,e3: T1 FQ3 (prio 300); e4,e5: T2 FQ1P5 (prio 520); e6,e7: T2 FQ3 (prio 700) */
+            const uint8_t  elig[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+            const uint32_t prio[8] = { 120, 120, 300, 300, 520, 520, 700, 700 };
+            q4_two_pass_gpu_partition_result_t pres;
+            int mrc = q4_two_pass_partition_csr_npu_gpu_mixmomo(
+                &full_csr, f_tok, f_w, elig, prio, 8u, 50u, 8u, true,
+                &npu_csr, n_tok, n_w, &gpu_csr, g_tok, g_w, &pres);
+            const bool gpu_got_top4 =
+                (gpu_csr.off[7] - gpu_csr.off[6] == 32u) &&
+                (gpu_csr.off[8] - gpu_csr.off[7] == 32u) &&
+                (gpu_csr.off[5] - gpu_csr.off[4] == 32u) &&
+                (gpu_csr.off[6] - gpu_csr.off[5] == 32u) &&
+                (gpu_csr.off[1] - gpu_csr.off[0] == 0u) &&
+                (gpu_csr.off[2] - gpu_csr.off[1] == 0u);
+            CHECK(mrc == 0 && pres.gpu_pairs + pres.npu_pairs == full_csr.total_pairs &&
+                  pres.gpu_experts == 4u && pres.npu_experts == 4u && gpu_got_top4,
+                  "v4.2.1 PR-H1 MixMoMo partition routes T2 FQ3/FQ4 > T2 FQ1P5 > T1 FQ3 > T1 FQ1P5 cleanly");
+
+            /* T1 FITQ2 query + Q4_ECACHE_GPU_SLOT_T1_BIT pin/unpin verification */
+            char t1_path[128];
+            snprintf(t1_path, sizeof(t1_path), "/tmp/q4_test_v421_t1_fitq2_%d.bin", (int)getpid());
+            FILE *tf = fopen(t1_path, "wb");
+            if (tf) {
+                uint8_t blk[8192];
+                memset(blk, 0x5Au, sizeof(blk));
+                (void)fwrite(blk, 1u, sizeof(blk), tf);
+                fclose(tf);
+                void *t1_mem = NULL;
+                if (posix_memalign(&t1_mem, 4096u, 8192u) == 0 && t1_mem) {
+                    q4_expert_loc_t locs[2] = { { 0ULL, 4096u, 4096u }, { 4096ULL, 4096u, 4096u } };
+                    q4_rpc_chunk_desc_t c1  = { (uint8_t *)t1_mem, 0x10000000ULL, 7, 0u, 8192u };
+                    q4_expert_desc_t eds[2];
+                    memset(eds, 0, sizeof(eds));
+                    eds[0].layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                    eds[1].layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                    q4_expert_cache_t *ec_f2 = q4_ecache_create(t1_path, 1u, 2u, locs, 4096u, &c1, 1u, 1, NULL);
+                    if (ec_f2) {
+                        const uint16_t eids[2] = { 0u, 1u };
+                        q4_expert_dispatch_entry_t ents[2];
+                        int prc = q4_ecache_prepare_layer(ec_f2, 0u, eids, 2u, ents);
+                        (void)q4_ecache_wait_layer(ec_f2, ents, 2u);
+                        q4_ecache_release_layer(ec_f2, ents, 2u);
+                        q4_ecache_t2_gpu_info_t info_no_t1[2], info_with_t1[2];
+                        uint32_t f_no  = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, false, info_no_t1);
+                        uint32_t f_yes = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true,  info_with_t1);
+                        uint32_t pin_id = info_with_t1[0].t2_slot_id;
+                        q4_ecache_pin_t2_slots(ec_f2, &pin_id, 1u);
+                        q4_ecache_t2_gpu_info_t info_pinned[2], info_unpinned[2];
+                        uint32_t f_pin = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_pinned);
+                        q4_ecache_unpin_t2_slots(ec_f2, &pin_id, 1u);
+                        uint32_t f_unp = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_unpinned);
+                        CHECK(prc == 0 && f_no == 0u && f_yes == 2u &&
+                              (pin_id & Q4_ECACHE_GPU_SLOT_T1_BIT) != 0u &&
+                              f_pin == 1u && !info_pinned[0].eligible && info_pinned[1].eligible &&
+                              f_unp == 2u && info_unpinned[0].eligible && info_unpinned[1].eligible,
+                              "v4.2.1 PR-H1 T1 FITQ2 query + Q4_ECACHE_GPU_SLOT_T1_BIT pin/unpin prevents eviction cleanly");
+                        q4_ecache_destroy(ec_f2);
+                    }
+                    free(t1_mem);
+                }
+                unlink(t1_path);
+            }
+        }
+    }
+
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

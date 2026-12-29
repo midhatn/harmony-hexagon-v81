@@ -5566,22 +5566,26 @@ bool q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
 typedef struct tp_gpu_cand_s {
     uint16_t expert_id;
     uint32_t m_cnt;
+    uint32_t prio;
 } tp_gpu_cand_t;
 
 static int cmp_tp_gpu_cand_desc(const void *a, const void *b) {
     const tp_gpu_cand_t *pa = (const tp_gpu_cand_t *)a;
     const tp_gpu_cand_t *pb = (const tp_gpu_cand_t *)b;
+    if (pa->prio != pb->prio) return (pa->prio > pb->prio) ? -1 : 1;
     if (pa->m_cnt != pb->m_cnt) return (pa->m_cnt > pb->m_cnt) ? -1 : 1;
     if (pa->expert_id != pb->expert_id) return (pa->expert_id < pb->expert_id) ? -1 : 1;
     return 0;
 }
 
 static int cmp_tp_gpu_cand_ksplit1(const void *a, const void *b) {
-    /* #1381 W4B-1: Prioritize single-strip (K_SPLIT=1: m <= 64, 1x zero-copy DMA-BUF weight read!)
-     * experts descending (64 -> 48 -> 32 -> 16) for Adreno CoopMat; heavy m > 64 outliers stay on
+    /* #1381 W4B-1 & v4.2.1 PR-H1 MixMoMo: Prioritize priority score (T2 + FQ3/FQ4 DDR savings),
+     * then single-strip (K_SPLIT=1: m <= 64, 1x zero-copy DMA-BUF weight read!) experts
+     * descending (64 -> 48 -> 32 -> 16) for Adreno CoopMat; heavy m > 64 outliers stay on
      * Hexagon NPU OP=17 which already streams each expert weight 1x in VTCM for any m! */
     const tp_gpu_cand_t *pa = (const tp_gpu_cand_t *)a;
     const tp_gpu_cand_t *pb = (const tp_gpu_cand_t *)b;
+    if (pa->prio != pb->prio) return (pa->prio > pb->prio) ? -1 : 1;
     const int sa = (pa->m_cnt <= 64u) ? 1 : 0;
     const int sb = (pb->m_cnt <= 64u) ? 1 : 0;
     if (sa != sb) return (sa > sb) ? -1 : 1;
@@ -5590,21 +5594,22 @@ static int cmp_tp_gpu_cand_ksplit1(const void *a, const void *b) {
     return 0;
 }
 
-int q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
-                                         const uint16_t *full_tok,
-                                         const float *full_w,
-                                         const uint8_t *gpu_eligible_mask,
-                                         uint32_t n_experts,
-                                         uint32_t gpu_frac_pct,
-                                         uint32_t min_m_gpu,
-                                         bool prefer_single_strip,
-                                         q4_two_pass_csr_t *out_npu_csr,
-                                         uint16_t *out_npu_tok,
-                                         float *out_npu_w,
-                                         q4_two_pass_csr_t *out_gpu_csr,
-                                         uint16_t *out_gpu_tok,
-                                         float *out_gpu_w,
-                                         q4_two_pass_gpu_partition_result_t *out_res) {
+int q4_two_pass_partition_csr_npu_gpu_mixmomo(const q4_two_pass_csr_t *full_csr,
+                                              const uint16_t *full_tok,
+                                              const float *full_w,
+                                              const uint8_t *gpu_eligible_mask,
+                                              const uint32_t *gpu_prio_score,
+                                              uint32_t n_experts,
+                                              uint32_t gpu_frac_pct,
+                                              uint32_t min_m_gpu,
+                                              bool prefer_single_strip,
+                                              q4_two_pass_csr_t *out_npu_csr,
+                                              uint16_t *out_npu_tok,
+                                              float *out_npu_w,
+                                              q4_two_pass_csr_t *out_gpu_csr,
+                                              uint16_t *out_gpu_tok,
+                                              float *out_gpu_w,
+                                              q4_two_pass_gpu_partition_result_t *out_res) {
     if (!full_csr || !full_tok || !full_w ||
         !out_npu_csr || !out_npu_tok || !out_npu_w ||
         !out_gpu_csr || !out_gpu_tok || !out_gpu_w ||
@@ -5627,6 +5632,7 @@ int q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
             if (m >= eff_min_m && gpu_eligible_mask[e] != 0u) {
                 cands[n_cands].expert_id = (uint16_t)e;
                 cands[n_cands].m_cnt     = m;
+                cands[n_cands].prio      = gpu_prio_score ? gpu_prio_score[e] : 0u;
                 n_cands++;
             }
         }
@@ -5713,6 +5719,28 @@ int q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
         out_res->gpu_pairs   = gpu_run;
     }
     return 0;
+}
+
+int q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
+                                         const uint16_t *full_tok,
+                                         const float *full_w,
+                                         const uint8_t *gpu_eligible_mask,
+                                         uint32_t n_experts,
+                                         uint32_t gpu_frac_pct,
+                                         uint32_t min_m_gpu,
+                                         bool prefer_single_strip,
+                                         q4_two_pass_csr_t *out_npu_csr,
+                                         uint16_t *out_npu_tok,
+                                         float *out_npu_w,
+                                         q4_two_pass_csr_t *out_gpu_csr,
+                                         uint16_t *out_gpu_tok,
+                                         float *out_gpu_w,
+                                         q4_two_pass_gpu_partition_result_t *out_res) {
+    return q4_two_pass_partition_csr_npu_gpu_mixmomo(
+        full_csr, full_tok, full_w, gpu_eligible_mask, NULL,
+        n_experts, gpu_frac_pct, min_m_gpu, prefer_single_strip,
+        out_npu_csr, out_npu_tok, out_npu_w,
+        out_gpu_csr, out_gpu_tok, out_gpu_w, out_res);
 }
 
 int q4_two_pass_partition_csr_npu_gpu(const q4_two_pass_csr_t *full_csr,
@@ -14180,13 +14208,46 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                                 ((eng->dsp_caps & Q4_DSP_CAP_TWO_PASS_GPU_FUSE) != 0u);
             if (cap_ok && eng->tp_ygpu_va_mapped &&
                 eng->two_pass_arena.dmabuf_fd >= 0 &&
-                eng->cfg.tier2_mode == Q4_T2_DMA40 &&
-                eng->n_t2_chunks > 0u) {
+                ((eng->cfg.tier2_mode == Q4_T2_DMA40 && eng->n_t2_chunks > 0u) ||
+                 eng->n_t1_chunks > 0u)) {
                 uint32_t inter = eng->rm_hdr.expert_inter_size
                                ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER;
+                /* Engine v4.2.1 PR-H1: Import both T2 dma40 slabs AND T1 rpcmem slabs zero-copy
+                 * (+0 B weight dup, <= QVK_MAX_CHUNKS=32) so Adreno reaches 100% of resident experts! */
+                q4_rpc_chunk_desc_t reg_chunks[32];
+                const uint32_t max_reg = (q4_tier2_gpu_vk_max_chunks() <= 32u)
+                                       ? q4_tier2_gpu_vk_max_chunks() : 32u;
+                uint32_t n_reg = 0u;
+                uint32_t n_reg_t1 = 0u;
+                for (uint32_t ci = 0u; ci < eng->n_t2_chunks && n_reg < max_reg; ci++) {
+                    if (eng->t2_chunks[ci].dmabuf_fd >= 0 &&
+                        eng->t2_chunks[ci].host_ptr && eng->t2_chunks[ci].size_bytes > 0u) {
+                        reg_chunks[n_reg++] = eng->t2_chunks[ci];
+                    }
+                }
+                for (uint32_t ci = 0u; ci < eng->n_t1_chunks && n_reg < max_reg; ci++) {
+                    const q4_rpc_chunk_desc_t *c1 = &eng->t1_chunks[ci];
+                    if (c1->dmabuf_fd < 0 || !c1->host_ptr || c1->size_bytes == 0u) continue;
+                    bool dup = false;
+                    for (uint32_t k = 0u; k < n_reg; k++) {
+                        if (reg_chunks[k].dmabuf_fd == c1->dmabuf_fd) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        reg_chunks[n_reg++] = *c1;
+                        n_reg_t1++;
+                    }
+                }
                 q4_tier2_gpu_t *gvk = q4_tier2_gpu_create(inter, local.verbose);
-                if (gvk && q4_tier2_gpu_supports_coop_pass_b(gvk) &&
-                    q4_tier2_gpu_register_chunks(gvk, eng->t2_chunks, eng->n_t2_chunks, local.verbose) > 0u &&
+                uint32_t reg_ok = 0u;
+                if (gvk && q4_tier2_gpu_supports_coop_pass_b(gvk) && n_reg > 0u) {
+                    reg_ok = q4_tier2_gpu_register_chunks(gvk, reg_chunks, n_reg, local.verbose);
+                    if (reg_ok == 0u && n_reg_t1 > 0u && eng->n_t2_chunks > 0u) {
+                        /* Graceful fallback to T2-only if driver caps total external DMA-BUF imports */
+                        reg_ok = q4_tier2_gpu_register_chunks(gvk, eng->t2_chunks, eng->n_t2_chunks, local.verbose);
+                        n_reg_t1 = 0u;
+                    }
+                }
+                if (gvk && reg_ok > 0u &&
                     q4_tier2_gpu_bind_pass_b_buffers(
                         gvk,
                         eng->two_pass_arena.dmabuf_fd,
@@ -14205,10 +14266,14 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                     if (local.verbose) {
                         fprintf(stderr,
-                                "[q4-npu] pass_b_gpu: ENABLED (CoopMat frac=%u%% [gdn=%u%% qsa=%u%%] y_gpu=%.2f MiB [%s] va=0x%08llx io_coh=%s)\n",
+                                "[q4-npu] pass_b_gpu: ENABLED (CoopMat frac=%u%% [gdn=%u%% qsa=%u%%] "
+                                "slabs=%u(t2=%u+t1=%u) y_gpu=%.2f MiB [%s] va=0x%08llx io_coh=%s)\n",
                                 eng->cfg.gpu_pass_b_frac,
                                 eff_gdn_init,
                                 eff_qsa_init,
+                                reg_ok,
+                                reg_ok - ((n_reg_t1 <= reg_ok) ? n_reg_t1 : 0u),
+                                (n_reg_t1 <= reg_ok) ? n_reg_t1 : 0u,
                                 (double)eng->tp_ygpu_bytes / (1024.0 * 1024.0),
                                 eng->tp_ygpu_aliases_dense_io ? "alias-dense_io" : "dedicated",
                                 (unsigned long long)eng->tp_ygpu_va,
@@ -23071,18 +23136,41 @@ static int tp_live_gpu_pass_b_launch_impl(void *vctx, uint32_t layer_id, uint32_
     const uint32_t inter = eng->rm_hdr.expert_inter_size ? eng->rm_hdr.expert_inter_size : Q4_EXPERT_INTER;
 
     q4_ecache_t2_gpu_info_t t2_info[Q4_NUM_EXPERTS];
-    if (q4_ecache_query_t2_fitq_layer(eng->ecache, layer_id, eng->rm_experts, n_exp, t2_info) == 0u) {
+    if (q4_ecache_query_t2_fitq_layer_ex(eng->ecache, layer_id, eng->rm_experts, n_exp,
+                                         true, t2_info) == 0u) {
         return 0;
     }
 
-    uint8_t elig[Q4_NUM_EXPERTS];
+    uint8_t  elig[Q4_NUM_EXPERTS];
+    uint32_t prio[Q4_NUM_EXPERTS];
     memset(elig, 0, sizeof(elig));
+    memset(prio, 0, sizeof(prio));
     const uint32_t base_key = layer_id * n_exp;
+    bool any_fitq2 = false;
     for (uint32_t e = 0u; e < n_exp; e++) {
         if (!t2_info[e].eligible) continue;
         const q4_expert_desc_t *ed = &eng->rm_experts[base_key + e];
         if (q4_tier2_gpu_supports_expert(eng->tp_gpu_vk, ed, t2_info[e].weights_ptr, inter)) {
             elig[e] = 1u;
+            /* Engine v4.2.1 PR-H1 MixMoMo + [CR-2] complementary precision/tier/M-aware priority:
+             *   1. Prefer T2-resident experts (+400) before tapping T1 hot experts
+             *   2. On V7 FITQ2, route heavier FQ3/FQ4 DDR-bound experts & complementary nt in [6..16]
+             *      (non-W8A8 Hexagon tier!) to Adreno 7.06 TOPS CoopMat while keeping nt >= 17 FQ1P5
+             *      on Hexagon 54.8 TOPS W8A8 Deep-HMX! */
+            uint32_t sc = ((t2_info[e].t2_slot_id & Q4_ECACHE_GPU_SLOT_T1_BIT) == 0u) ? 400u : 0u;
+            if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+                any_fitq2 = true;
+                const uint32_t qt_sum = (uint32_t)ed->gate_qtype + (uint32_t)ed->up_qtype + (uint32_t)ed->down_qtype;
+                if (qt_sum >= 3u * Q4_QT_HVX_FITQ2_FQ4)        sc += 300u;
+                else if (qt_sum >= 3u * Q4_QT_HVX_FITQ2_FQ3)   sc += 200u;
+                else if (qt_sum >= 3u * Q4_QT_HVX_FITQ2_FQ2P5) sc += 120u;
+                else if (qt_sum >= 3u * Q4_QT_HVX_FITQ2_FQ2)   sc += 80u;
+                else                                           sc += 20u;
+                const uint32_t em = full_csr->off[e + 1u] - full_csr->off[e];
+                if (em >= 6u && em <= 16u)       sc += 150u;
+                else if (em >= 17u && em <= 64u) sc += 60u;
+            }
+            prio[e] = sc;
         }
     }
 
@@ -23091,14 +23179,25 @@ static int tp_live_gpu_pass_b_launch_impl(void *vctx, uint32_t layer_id, uint32_
     memset(&pres, 0, sizeof(pres));
     const bool prefer_ksplit1 = (s_tok <= 1024u) &&
                                 q4_parse_gpu_pass_b_ksplit1_env(getenv("HARMONY_GPU_PASS_B_KSPLIT1"));
-    if (q4_two_pass_partition_csr_npu_gpu_ex(full_csr, full_csr_tok, full_csr_w,
-                                             elig, n_exp,
-                                             eff_frac,
-                                             Q4_GPU_PASS_B_MIN_M_DEFAULT,
-                                             prefer_ksplit1,
-                                             &npu_csr, c->pb_npu_tok, c->pb_npu_w,
-                                             &gpu_csr, c->pb_gpu_tok, c->pb_gpu_w,
-                                             &pres) != 0 ||
+    uint32_t eff_min_m = any_fitq2 ? Q4_GPU_PASS_B_MIN_M_FITQ2_COMP : Q4_GPU_PASS_B_MIN_M_DEFAULT;
+    {
+        const char *minm_env = getenv("HARMONY_GPU_PASS_B_MIN_M");
+        if (minm_env && minm_env[0]) {
+            char *ep = NULL;
+            long v = strtol(minm_env, &ep, 10);
+            if (ep && ep != minm_env && *ep == '\0' && v >= 1L && v <= 64L) {
+                eff_min_m = (uint32_t)v;
+            }
+        }
+    }
+    if (q4_two_pass_partition_csr_npu_gpu_mixmomo(full_csr, full_csr_tok, full_csr_w,
+                                                  elig, any_fitq2 ? prio : NULL, n_exp,
+                                                  eff_frac,
+                                                  eff_min_m,
+                                                  prefer_ksplit1,
+                                                  &npu_csr, c->pb_npu_tok, c->pb_npu_w,
+                                                  &gpu_csr, c->pb_gpu_tok, c->pb_gpu_w,
+                                                  &pres) != 0 ||
         pres.gpu_experts == 0u || pres.gpu_pairs == 0u) {
         return 0;
     }
