@@ -1928,20 +1928,25 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                                                           !req->diff_diffusion, latent_mask);
         }
         if (rc == Q4_IMG_OK) {
-            float *z_hwc = (float *)malloc(n_lat_el * sizeof(float));
-            if (!z_hwc) {
-                rc = Q4_IMG_ERR_OOM;
+            if (c_lat == 128u && q4_img_flux2_vae_file_has_encoder(eng->vae)) {
+                rc = q4_img_flux2_vae_encode_rgb_u8(eng->vae, eng->rpc, canvas_rgb, dec_w, dec_h,
+                                                    w_lat, h_lat, z_clean_chw, NULL);
             } else {
-                rc = q4_img_vae_encode_image(eng->vae, canvas_rgb, dec_w, dec_h,
-                                             w_lat, h_lat, c_lat, z_hwc);
-                if (rc == Q4_IMG_OK) {
-                    for (size_t pos = 0u; pos < (size_t)n_img_tok; pos++) {
-                        for (uint32_t c = 0u; c < c_lat; c++) {
-                            z_clean_chw[(size_t)c * n_img_tok + pos] = z_hwc[pos * c_lat + c];
+                float *z_hwc = (float *)malloc(n_lat_el * sizeof(float));
+                if (!z_hwc) {
+                    rc = Q4_IMG_ERR_OOM;
+                } else {
+                    rc = q4_img_vae_encode_image(eng->vae, canvas_rgb, dec_w, dec_h,
+                                                 w_lat, h_lat, c_lat, z_hwc);
+                    if (rc == Q4_IMG_OK) {
+                        for (size_t pos = 0u; pos < (size_t)n_img_tok; pos++) {
+                            for (uint32_t c = 0u; c < c_lat; c++) {
+                                z_clean_chw[(size_t)c * n_img_tok + pos] = z_hwc[pos * c_lat + c];
+                            }
                         }
                     }
+                    free(z_hwc);
                 }
-                free(z_hwc);
             }
         }
         if (rc != Q4_IMG_OK) {
@@ -2122,10 +2127,12 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
         if (rc != Q4_IMG_OK) break;
         if (has_mask && z_clean_chw && z_noise_chw && latent_mask) {
-            const float sig_cur  = sched.sigmas[step];
+            const float gate_t   = (sched.active_steps > 0u)
+                                 ? (1.0f - (float)step / (float)sched.active_steps)
+                                 : sched.sigmas[step];
             const float sig_next = sched.sigmas[step + 1u];
             rc = q4_img_inpaint_latent_step_lock(latents_chw, z_clean_chw, z_noise_chw, latent_mask,
-                                                 c_lat, h_lat, w_lat, sig_cur, sig_next,
+                                                 c_lat, h_lat, w_lat, gate_t, sig_next,
                                                  req->diff_diffusion, 0.0f);
             if (rc != Q4_IMG_OK) break;
         }
