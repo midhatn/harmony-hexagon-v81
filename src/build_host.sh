@@ -202,6 +202,8 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_v8_orchestrator.c"
     "${SCRIPT_DIR}/q4_v8_endpoints.c"
     "${SCRIPT_DIR}/visual_cache.c"
+    "${SCRIPT_DIR}/q4_token_recycling.c"
+    "${SCRIPT_DIR}/q4_evict_tree.c"
     "${SCRIPT_DIR}/spec_decode.c"
     "${SCRIPT_DIR}/q4_spec_wave_host.c"
     "${SCRIPT_DIR}/vision_enc.c"
