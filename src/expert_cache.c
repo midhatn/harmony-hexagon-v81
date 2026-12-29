@@ -23,6 +23,7 @@
 #include "q4_runtime.h"
 #include "q4_8gb_hopt_sota.h"
 #include "q4_moe_lookahead.h"
+#include "q4_moe_dp_sched.h"
 #include "thermal_guard.h"
 #include "../dsp/q4_smmu_quarantine.h"
 
@@ -262,6 +263,10 @@ typedef struct ec_mb_batch {
     const ec_preadv_plan_t *preadv_plan;
     ec_stripe_grp_t   *stripe_grps;
     uint32_t           n_stripe_grps;
+    bool               allow_bank_ab; /* W2-2 M1.6: true iff sh_slots ref_count Bank A/B pinning active */
+    uint32_t           ab_pins[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t           n_ab_pins;
+    uint32_t           ab_buddy_skips;
     bool               done;
 } ec_mb_batch_t;
 
@@ -275,6 +280,7 @@ typedef struct ec_io_task {
     uint8_t        kind;         /* EC_TASK_* */
     uint8_t        is_prefetch;  /* 1 = speculative/Pass-A prefetch (never delays demand!) */
     uint8_t        defer_dmabuf_sync; /* #843: 1 = defer DMA_BUF_IOCTL_SYNC to pre-OP=17 batch */
+    uint8_t        edf_has_deadline;  /* W2-2 SeqMoE: 1 = pre-pread stale abort via (edf_target_pass,layer) */
     uint32_t       slot_id;      /* T1 slot (or T2 slot for UFS_TO_T2) */
     uint32_t       t2_src_id;    /* For T2_TO_T1: source T2 slot to free/release */
     uint64_t       file_offset;
@@ -287,6 +293,8 @@ typedef struct ec_io_task {
     ec_mb_batch_t *mb_batch;
     uint32_t       mb_entry_idx;
     uint32_t       stg_gen;      /* #965: ABA generation guard for EC_TASK_UFS_TO_STG */
+    uint64_t       edf_target_pass;
+    uint32_t       edf_target_layer;
 } ec_io_task_t;
 
 /* v4.1: Lossless FlashMoE 8-Feature ML Replacement + AdapMoE Non-Uniform Layer Floors */
@@ -306,15 +314,25 @@ typedef struct ec_flashmoe {
 } ec_flashmoe_t;
 
 typedef struct ec_adapmoe {
-    bool     enabled;
-    uint32_t layer_res[Q4_EC_ADAPMOE_MAX_LAYERS];
-    uint32_t layer_floor[Q4_EC_ADAPMOE_MAX_LAYERS];
-    float    layer_miss_ema[Q4_EC_ADAPMOE_MAX_LAYERS];
-    uint64_t layer_hits[Q4_EC_ADAPMOE_MAX_LAYERS];
-    uint64_t layer_misses[Q4_EC_ADAPMOE_MAX_LAYERS];
-    uint32_t recompute_ctr;
-    uint64_t stat_floor_protections;
-    uint64_t stat_floor_recomputes;
+    bool                 enabled;
+    uint32_t             layer_res[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint32_t             layer_floor[Q4_EC_ADAPMOE_MAX_LAYERS];
+    float                layer_miss_ema[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint64_t             layer_hits[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint64_t             layer_misses[Q4_EC_ADAPMOE_MAX_LAYERS];
+    uint32_t             recompute_ctr;
+    uint64_t             stat_floor_protections;
+    uint64_t             stat_floor_recomputes;
+    /* W2-2: Exact 40-Layer Bellman DP Knapsack workspace (allocated once at create, 0 hot alloc!) */
+    q4_dp_knapsack_ws_t *dp_ws;
+    float               *dp_freq_buf;
+    _Atomic bool         recompute_pending;
+    bool                 dp_mu_init;
+    pthread_mutex_t      dp_mu;
+    uint64_t             stat_dp_solves;
+    float                last_dp_expected_miss;
+    float                last_dp_uniform_miss;
+    uint32_t             last_dp_total_assigned;
 } ec_adapmoe_t;
 
 struct q4_expert_cache {
@@ -532,7 +550,48 @@ struct q4_expert_cache {
     _Atomic uint32_t    demand_active;
     _Atomic uint64_t    stat_bg_warm_loaded;
     _Atomic uint64_t    stat_bg_warm_yields;
+
+    /* W2-2: Opt-in AdapMoE DP / SeqMoE Matroid-EDF / ProMoE GoodPred(Delta) /
+     * SGLang#61586 CoAct / M1.6 Host Bank A/B Pinning / Policy #1 8 GB T1_exp Guard.
+     * All 5 experimental schedulers default OFF -> 100% Wave C1 cache-hit & zero-overhead parity! */
+    bool                    adapmoe_dp_enabled;
+    bool                    seqmoe_edf_enabled;
+    bool                    promoe_gp_enabled;
+    bool                    coact_seed_enabled;
+    _Atomic uint64_t        cur_pass_layer_atomic; /* Packed (pass << 16) | (layer & 0xFFFF) */
+    q4_edf_prefetch_sched_t edf_sched;
+    q4_goodpred_ctrl_t      goodpred;
+    q4_goodpred_decision_t  goodpred_last_dec;
+    uint32_t                gp_issued_layer[Q4_MDP_MAX_LAYERS][Q4_MDP_GP_MAX_HORIZON];
+    _Atomic uint64_t        stat_edf_worker_stale_aborts;
+    q4_coact_layer_t       *coact_layers;
+    uint64_t                stat_coact_observations;
+    uint64_t                stat_coact_seeds_used;
+    bool                    bank_ab_pin_enabled;
+    uint32_t                bank_ab_last_layer;
+    uint32_t                bank_ab_prev_pins[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t                n_bank_ab_prev_pins;
+    uint32_t                bank_ab_cur_pins[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t                n_bank_ab_cur_pins;
+    uint32_t                bank_ab_step_pins[Q4_MAX_MISSES_PER_LAYER * 4u];
+    uint32_t                n_bank_ab_step_pins;
+    bool                    bank_ab_step_overflow;
+    uint64_t                stat_bank_ab_pinned;
+    uint64_t                stat_bank_ab_buddy_skips;
+    uint64_t                stat_bank_ab_quiescent_reclaims;
+    uint64_t                stat_t1_nctx_guard_triggers;
+    uint32_t                t1_min_viable_slots;
 };
+
+static inline uint64_t ec_pack_pass_layer(uint64_t pass_id, uint32_t layer_id) {
+    return (pass_id << 16) | (uint64_t)(layer_id & 0xFFFFu);
+}
+static inline uint64_t ec_unpack_pass(uint64_t packed) {
+    return packed >> 16;
+}
+static inline uint32_t ec_unpack_layer(uint64_t packed) {
+    return (uint32_t)(packed & 0xFFFFu);
+}
 
 _Static_assert(sizeof(_Atomic uint8_t) == 1u, "l1d_state must be exact 1 byte per expert");
 
@@ -1112,12 +1171,129 @@ static uint8_t *ec_ensure_bounce(uint8_t **buf, size_t *cap, size_t need_bytes) 
     return *buf;
 }
 
-/* #843/#850: Publish a batched group of completed demand miss_mb entries after flushing
- * each unique dirty slab fd ONCE.
- * Zero-race NG-ISA-10 invariant (#850): NEVER touch sh_slots[] or sh_lookup[] while DSP
- * is executing a miss wave (avoids 64B Hexagon L2 cacheline clobber vs moe_flush_unpins!).
- * Always pass assigned_slot = Q4_SLOT_INVALID; host pins slots in t1_wave_pins/t2_dma40_pins
- * and publishes pending_sh_pub[] cleanly once DSP is quiescent! */
+/* W2-2 M1.6 (PR #359 [P2-1]): Host Bank A/B Miss-Wave Pinning Helpers.
+ *
+ * Contract with dsp/moe_fused.c (do_pipe_ab + moe_flush_unpins):
+ *   - DSP checks me->assigned_slot < max_slots && me->slot_dsp_vaddr != 0ULL.
+ *   - When Host pins sh_slots[sh_sid].ref_count++ BEFORE setting assigned_slot &
+ *     host_ready_bitmap, DSP keeps Bank A pinned while pre-posting Bank B so Host
+ *     loads Bank B concurrently with DSP executing Bank A (zero UAF!).
+ *   - NG-ISA-10 64-byte cacheline safety: two 32B q4_exp_slot_t entries (sh_sid
+ *     and buddy = sh_sid ^ 1u) share one 64B Hexagon L2 cacheline. Host ONLY
+ *     writes sh_slots[sh_sid].ref_count when BOTH sh_sid AND its buddy have
+ *     ref_count == 0 (or buddy is being pinned in the SAME unpublished slice
+ *     before host_ready_bitmap is published), guaranteeing DSP cannot run
+ *     moe_flush_unpins on that 64B cacheline concurrently! Otherwise falls back
+ *     to assigned_slot = Q4_SLOT_INVALID cleanly. */
+static inline uint32_t ec_bank_ab_resolve_sh_sid(const q4_expert_cache_t *ec,
+                                                 bool is_t2,
+                                                 uint32_t slot_id) {
+    if (!ec || !ec->sh_slots || ec->sh_max_slots == 0u) return Q4_SLOT_INVALID;
+    if (!is_t2) {
+        return (slot_id < ec->t1_total && slot_id < ec->sh_max_slots) ? slot_id : Q4_SLOT_INVALID;
+    }
+    if (ec->t2_mode != Q4_T2_DMA40 || !ec->t2_slots || slot_id >= ec->t2_total) {
+        return Q4_SLOT_INVALID;
+    }
+    const uint32_t sh_sid = ec->t1_total + slot_id;
+    if (sh_sid >= ec->sh_max_slots || !q4_va_is_ext40(ec->t2_slots[slot_id].dsp_addr)) {
+        return Q4_SLOT_INVALID;
+    }
+    return sh_sid;
+}
+
+/* Caller holds ec->mu at dsp_quiescent==true. Reclaims any Host-originated Bank A/B
+ * ref_counts strictly at DSP quiescence (NEVER called mid-step -> zero NG-ISA-10 race!).
+ * Uses CAS loop so ref_count can never underflow if DSP already unpinned it. */
+static void ec_bank_ab_reclaim_pins_locked(q4_expert_cache_t *ec,
+                                           uint32_t *pins,
+                                           uint32_t *n_pins) {
+    if (!ec || !pins || !n_pins || *n_pins == 0u) return;
+    bool touched = false;
+    if (ec->sh_slots) {
+        for (uint32_t i = 0u; i < *n_pins; i++) {
+            const uint32_t sh_sid = pins[i];
+            if (sh_sid >= ec->sh_max_slots) continue;
+            uint32_t cur = __atomic_load_n(&ec->sh_slots[sh_sid].ref_count, __ATOMIC_ACQUIRE);
+            while (cur > 0u) {
+                if (__atomic_compare_exchange_n(&ec->sh_slots[sh_sid].ref_count,
+                                                &cur, cur - 1u, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    ec->stat_bank_ab_quiescent_reclaims++;
+                    touched = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (touched) ec_arm64_dsb_osh();
+    *n_pins = 0u;
+}
+
+/* Caller holds b->pub_mu. Atomically pins sh_slots[sh_sid].ref_count++ iff safe from
+ * 64B NG-ISA-10 buddy clobber; returns sh_sid or Q4_SLOT_INVALID on safe fallback.
+ * Checks 3 disjointness invariants on the 64B Hexagon L2 cacheline pair {sh_sid, sh_sid^1}:
+ *   1. Live ref_count == 0 on both sh_sid and buddy (unless buddy is in same_slice_pins).
+ *   2. Neither sh_sid nor buddy was pinned in Bank A (ec->bank_ab_prev_pins, which DSP
+ *      may concurrently unpin/dcache_flush_inv at spins==16 while Bank B is loading!).
+ *   3. Neither sh_sid nor buddy was already published to DSP in an earlier slice of this wave. */
+static uint32_t ec_bank_ab_try_pin_batch_pub(const q4_expert_cache_t *ec,
+                                             ec_mb_batch_t *b,
+                                             bool is_t2,
+                                             uint32_t slot_id,
+                                             uint32_t *same_slice_pins,
+                                             uint32_t *n_same_slice,
+                                             uint32_t same_slice_cap) {
+    if (!ec || !b || !b->allow_bank_ab || !ec->sh_slots) return Q4_SLOT_INVALID;
+    const uint32_t sh_sid = ec_bank_ab_resolve_sh_sid(ec, is_t2, slot_id);
+    if (sh_sid == Q4_SLOT_INVALID) return Q4_SLOT_INVALID;
+    if (__atomic_load_n(&ec->sh_slots[sh_sid].ref_count, __ATOMIC_ACQUIRE) > 0u) {
+        return Q4_SLOT_INVALID;
+    }
+    const uint32_t line_id = sh_sid >> 1;
+    for (uint32_t k = 0u; k < ec->n_bank_ab_prev_pins; k++) {
+        if ((ec->bank_ab_prev_pins[k] >> 1) == line_id) {
+            b->ab_buddy_skips++;
+            return Q4_SLOT_INVALID;
+        }
+    }
+    const uint32_t buddy = sh_sid ^ 1u;
+    bool buddy_in_slice = false;
+    if (same_slice_pins && n_same_slice) {
+        for (uint32_t k = 0u; k < *n_same_slice; k++) {
+            if (same_slice_pins[k] == sh_sid) return Q4_SLOT_INVALID;
+            if (same_slice_pins[k] == buddy)  buddy_in_slice = true;
+        }
+    }
+    if (!buddy_in_slice) {
+        for (uint32_t k = 0u; k < b->n_ab_pins; k++) {
+            if ((b->ab_pins[k] >> 1) == line_id) {
+                b->ab_buddy_skips++;
+                return Q4_SLOT_INVALID;
+            }
+        }
+        if (buddy < ec->sh_max_slots &&
+            __atomic_load_n(&ec->sh_slots[buddy].ref_count, __ATOMIC_ACQUIRE) > 0u) {
+            b->ab_buddy_skips++;
+            return Q4_SLOT_INVALID;
+        }
+    }
+    __atomic_fetch_add(&ec->sh_slots[sh_sid].ref_count, 1u, __ATOMIC_ACQ_REL);
+    if (b->n_ab_pins < Q4_MAX_MISSES_PER_LAYER) {
+        b->ab_pins[b->n_ab_pins++] = sh_sid;
+    }
+    if (same_slice_pins && n_same_slice && *n_same_slice < same_slice_cap) {
+        same_slice_pins[(*n_same_slice)++] = sh_sid;
+    }
+    return sh_sid;
+}
+
+/* #843/#850 + W2-2 M1.6: Publish a batched group of completed demand miss_mb entries
+ * after flushing each unique dirty slab fd ONCE.
+ * Zero-race NG-ISA-10 invariant (#850): NEVER mutate sh_slots[].state/packed_key or
+ * sh_lookup[] mid-wave (queued in pending_sh_pub[] for quiescence). For M1.6 Bank A/B
+ * pipelining, ec_bank_ab_try_pin_batch_pub() atomically pins sh_slots[sh_sid].ref_count++
+ * ONLY when both sh_sid and its 64B cacheline buddy (sh_sid^1) are disjoint from DSP! */
 static void ec_publish_mb_entries(q4_expert_cache_t *ec, ec_mb_batch_t *b,
                                   const ec_mb_pending_t *items, uint32_t count) {
     if (!ec || !b || !items || count == 0u) return;
@@ -1144,21 +1320,32 @@ static void ec_publish_mb_entries(q4_expert_cache_t *ec, ec_mb_batch_t *b,
         } else {
             atomic_store_explicit(&ec->ready_words[it->slot_id], it->ok ? 1u : 2u, memory_order_release);
         }
-        mb->entries[ei].assigned_slot = Q4_SLOT_INVALID;
         if (it->ok) {
             mb->entries[ei].slot_dsp_vaddr = it->dsp_vaddr;
             ready_or[ei >> 6]             |= (1ULL << (ei & 63u));
             sum_io_bytes                  += it->ufs_bytes;
         } else {
+            mb->entries[ei].assigned_slot = Q4_SLOT_INVALID;
             err_add++;
             last_err = it->err_no;
         }
     }
 
-    ec_arm64_dsb_osh();
-    /* Serialize final host_ack_seq + host_ready_bitmap ordering so host_ack_seq == req_seq
-     * is ALWAYS committed to DDR BEFORE DSP observes the final ready bit! */
+    /* Serialize Bank A/B ref_count++ + assigned_slot + host_ack_seq + host_ready_bitmap
+     * ordering so ref_count & assigned_slot & host_ack_seq are committed to DDR BEFORE
+     * DSP observes any ready bit! */
     pthread_mutex_lock(&b->pub_mu);
+    uint32_t slice_pins[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t n_slice = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        const ec_mb_pending_t *it = &items[i];
+        if (!it->ok) continue;
+        const uint32_t ei = it->mb_entry_idx;
+        const bool is_t2 = (it->kind == EC_TASK_UFS_TO_T2);
+        mb->entries[ei].assigned_slot = ec_bank_ab_try_pin_batch_pub(
+            ec, b, is_t2, it->slot_id, slice_pins, &n_slice, Q4_MAX_MISSES_PER_LAYER);
+    }
+    ec_arm64_dsb_osh();
     if (sum_io_bytes > 0ULL) {
         atomic_fetch_add_explicit(&b->io_bytes, sum_io_bytes, memory_order_relaxed);
     }
@@ -1592,23 +1779,81 @@ static void *ec_io_worker(void *arg) {
                 pthread_mutex_unlock(&ec->mu);
             }
         } else {
-            ssize_t r = -1;
-            bool used_bounce = false;
-            if (ec->o_direct && task.dmabuf_fd >= 0) {
-                uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
-                if (bb) {
-                    r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
-                    if (r == (ssize_t)task.read_bytes) {
-                        ec_copy_nt(task.dst_ptr, bb, (size_t)r);
-                        ec_arm64_dsb_osh();
+            /* W2-2 SeqMoE: Pre-pread stale-layer 0 B UFS abort for speculative EDF tasks!
+             * Uses single atomic packed (pass<<16)|layer read (0 torn pass-wrap state!) and
+             * checks in_flight <= 1u under ec->mu so an active pf_waits[] waiter NEVER sees
+             * a spurious ECANCELED/EIO abort. */
+            if (task.is_prefetch && task.edf_has_deadline && !task.mb_batch) {
+                const uint64_t pl_now = atomic_load_explicit(&ec->cur_pass_layer_atomic, memory_order_acquire);
+                const uint64_t c_pass = ec_unpack_pass(pl_now);
+                const uint32_t c_lay  = ec_unpack_layer(pl_now);
+                if (q4_edf_forward_distance(c_pass, c_lay,
+                                            task.edf_target_pass,
+                                            task.edf_target_layer,
+                                            ec->num_layers) < 0) {
+                    bool do_abort = false;
+                    pthread_mutex_lock(&ec->mu);
+                    if (task.kind == EC_TASK_UFS_TO_T2 && ec->t2_slots && task.slot_id < ec->t2_total) {
+                        ec_t2_slot_t *ts = &ec->t2_slots[task.slot_id];
+                        if (ts->in_flight <= 1u) {
+                            if (ts->in_flight > 0u) ts->in_flight--;
+                            if (ts->expert_key != EC_INVALID_KEY) {
+                                const uint32_t fk = ts->expert_key;
+                                if (ec->key_to_t2[fk] == task.slot_id) ec->key_to_t2[fk] = EC_INVALID_SLOT;
+                                ec_class_t *tcl = &ec->t2_cls[ts->size_class];
+                                if (ts->seg == EC_SEG_PROB) t2l_remove(ec->t2_slots, &tcl->prob, task.slot_id);
+                                else if (ts->seg == EC_SEG_PROT) t2l_remove(ec->t2_slots, &tcl->prot, task.slot_id);
+                                ts->seg = EC_SEG_NONE;
+                                ts->expert_key = EC_INVALID_KEY;
+                                ts->prefetched = 0u;
+                                ts->cold_admit = 0u;
+                                ts->needs_dmabuf_sync = 0u;
+                                ec_l1d_sync_key_locked(ec, fk);
+                                if (ec->t2_used > 0u) ec->t2_used--;
+                                if (ts->in_flight == 0u) t2l_push_back(ec->t2_slots, &tcl->free_list, task.slot_id);
+                            }
+                            atomic_store_explicit(&ec->t2_ready[task.slot_id], 2u, memory_order_release);
+                            do_abort = true;
+                        }
+                    } else if (ec->t1_slots && task.slot_id < ec->t1_total) {
+                        ec_slot_t *s = &ec->t1_slots[task.slot_id];
+                        if (s->in_flight <= 1u) {
+                            if (s->in_flight > 0u) s->in_flight--;
+                            if (s->expert_key != EC_INVALID_KEY) {
+                                const uint32_t fk = s->expert_key;
+                                if (ec->key_to_t1[fk] == task.slot_id) ec->key_to_t1[fk] = EC_INVALID_SLOT;
+                                ec_class_t *cl = &ec->t1_cls[s->size_class];
+                                if (s->seg == EC_SEG_PROB) t1l_remove(ec->t1_slots, &cl->prob, task.slot_id);
+                                else if (s->seg == EC_SEG_PROT) t1l_remove(ec->t1_slots, &cl->prot, task.slot_id);
+                                s->seg = EC_SEG_NONE;
+                                s->expert_key = EC_INVALID_KEY;
+                                s->prefetched = 0u;
+                                s->cold_admit = 0u;
+                                s->needs_dmabuf_sync = 0u;
+                                ec_l1d_sync_key_locked(ec, fk);
+                                if (ec->t1_used > 0u) ec->t1_used--;
+                                if (s->in_flight == 0u) t1l_push_back(ec->t1_slots, &cl->free_list, task.slot_id);
+                            }
+                            atomic_store_explicit(&ec->ready_words[task.slot_id], 2u, memory_order_release);
+                            do_abort = true;
+                        }
                     }
-                    used_bounce = true;
-                } else {
-                    errno = ENOMEM;
+                    pthread_mutex_unlock(&ec->mu);
+                    if (do_abort) {
+                        atomic_fetch_add_explicit(&ec->stat_edf_worker_stale_aborts, 1ULL, memory_order_relaxed);
+                        atomic_fetch_sub_explicit(&ec->prefetch_in_flight, 1u, memory_order_acq_rel);
+                        pthread_mutex_lock(&ec->done_mu);
+                        pthread_cond_broadcast(&ec->done_cv);
+                        pthread_mutex_unlock(&ec->done_mu);
+                        if (from_pf) ec_pf_worker_done(ec);
+                        continue;
+                    }
                 }
-            } else {
-                r = pread_full(ec->fd, task.dst_ptr, task.read_bytes, task.file_offset, ec->o_direct);
-                if (r < 0 && errno == EFAULT && ec->o_direct) {
+            }
+            {
+                ssize_t r = -1;
+                bool used_bounce = false;
+                if (ec->o_direct && task.dmabuf_fd >= 0) {
                     uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
                     if (bb) {
                         r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
@@ -1617,23 +1862,38 @@ static void *ec_io_worker(void *arg) {
                             ec_arm64_dsb_osh();
                         }
                         used_bounce = true;
+                    } else {
+                        errno = ENOMEM;
+                    }
+                } else {
+                    r = pread_full(ec->fd, task.dst_ptr, task.read_bytes, task.file_offset, ec->o_direct);
+                    if (r < 0 && errno == EFAULT && ec->o_direct) {
+                        uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
+                        if (bb) {
+                            r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
+                            if (r == (ssize_t)task.read_bytes) {
+                                ec_copy_nt(task.dst_ptr, bb, (size_t)r);
+                                ec_arm64_dsb_osh();
+                            }
+                            used_bounce = true;
+                        }
                     }
                 }
-            }
-            (void)used_bounce;
-            uint64_t dt = q4_now_ns() - t0;
-            atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, dt, memory_order_relaxed);
-            if (r == (ssize_t)task.read_bytes) {
-                ufs_bytes = (uint64_t)r;
-                atomic_fetch_add_explicit(&ec->stat_ufs_bytes, ufs_bytes, memory_order_relaxed);
-                ec_arm64_dsb_osh();
-                if (!task.mb_batch && !task.defer_dmabuf_sync &&
-                    ec_need_dmabuf_sync(ec) && task.dmabuf_fd >= 0) {
-                    ec_dmabuf_flush_write_counted(ec, task.dmabuf_fd);
+                (void)used_bounce;
+                uint64_t dt = q4_now_ns() - t0;
+                atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, dt, memory_order_relaxed);
+                if (r == (ssize_t)task.read_bytes) {
+                    ufs_bytes = (uint64_t)r;
+                    atomic_fetch_add_explicit(&ec->stat_ufs_bytes, ufs_bytes, memory_order_relaxed);
+                    ec_arm64_dsb_osh();
+                    if (!task.mb_batch && !task.defer_dmabuf_sync &&
+                        ec_need_dmabuf_sync(ec) && task.dmabuf_fd >= 0) {
+                        ec_dmabuf_flush_write_counted(ec, task.dmabuf_fd);
+                    }
+                    ok = true;
+                } else {
+                    err_no = (r < 0 && errno) ? errno : EIO;
                 }
-                ok = true;
-            } else {
-                err_no = (r < 0 && errno) ? errno : EIO;
             }
         }
 
@@ -1982,6 +2242,54 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     for (uint32_t l = 0u; l < Q4_EC_ADAPMOE_MAX_LAYERS; l++) {
         ec->adapmoe.layer_miss_ema[l] = 0.25f;
     }
+    /* W2-2 R3: Opt-in env gating (ALL default OFF -> 100% Wave C1 cache-hit & +0 B RAM parity!).
+     * Enable all via HARMONY_MOE_DP_SCHED=1, or individually via HARMONY_{ADAPMOE_DP,SEQMOE_EDF,
+     * PROMOE_GP,COACT_SEED}=1 (individual =0 overrides HARMONY_MOE_DP_SCHED=1 for A/B ablation). */
+    {
+        const bool w2_all = ec_env_truthy("HARMONY_MOE_DP_SCHED");
+        ec->adapmoe_dp_enabled = (w2_all && !ec_env_falsy("HARMONY_ADAPMOE_DP")) || ec_env_truthy("HARMONY_ADAPMOE_DP");
+        ec->seqmoe_edf_enabled = (w2_all && !ec_env_falsy("HARMONY_SEQMOE_EDF")) || ec_env_truthy("HARMONY_SEQMOE_EDF");
+        ec->promoe_gp_enabled  = (w2_all && !ec_env_falsy("HARMONY_PROMOE_GP"))  || ec_env_truthy("HARMONY_PROMOE_GP");
+        ec->coact_seed_enabled = (w2_all && !ec_env_falsy("HARMONY_COACT_SEED")) || ec_env_truthy("HARMONY_COACT_SEED");
+    }
+    if (num_layers <= Q4_MDP_MAX_LAYERS && experts_per_layer <= Q4_MDP_MAX_EXPERTS) {
+        if (ec->adapmoe_dp_enabled) {
+            ec->adapmoe.dp_ws       = (q4_dp_knapsack_ws_t *)calloc(1u, sizeof(q4_dp_knapsack_ws_t));
+            ec->adapmoe.dp_freq_buf = (float *)calloc((size_t)num_layers * (size_t)experts_per_layer, sizeof(float));
+        }
+        if (ec->coact_seed_enabled) {
+            ec->coact_layers = (q4_coact_layer_t *)calloc((size_t)num_layers, sizeof(q4_coact_layer_t));
+            if (ec->coact_layers) {
+                for (uint32_t cl_i = 0u; cl_i < num_layers; cl_i++) {
+                    q4_coact_layer_init(&ec->coact_layers[cl_i], experts_per_layer);
+                }
+            }
+        }
+    }
+    /* W2-2: Live SeqMoE Matroid-EDF + ProMoE GoodPred(Delta) + M1.6 Bank A/B pinning */
+    atomic_init(&ec->cur_pass_layer_atomic, ec_pack_pass_layer(1ULL, 0u));
+    atomic_init(&ec->stat_edf_worker_stale_aborts, 0ULL);
+    {
+        q4_edf_sched_cfg_t ecfg;
+        q4_edf_sched_cfg_default(&ecfg,
+                                 (num_layers <= Q4_MDP_MAX_LAYERS) ? num_layers : Q4_MDP_MAX_LAYERS,
+                                 (experts_per_layer <= Q4_MDP_MAX_EXPERTS) ? experts_per_layer : Q4_MDP_MAX_EXPERTS);
+        ecfg.cutoff_horizon      = 2u;
+        ecfg.pf_cap_idle         = (num_io_threads >= 2) ? (uint32_t)(num_io_threads / 2) : 1u;
+        ecfg.pf_cap_under_demand = 0u;
+        (void)q4_edf_sched_init(&ec->edf_sched, &ecfg);
+
+        q4_goodpred_cfg_t gcfg;
+        q4_goodpred_cfg_default(&gcfg);
+        (void)q4_goodpred_init(&ec->goodpred, &gcfg);
+        ec->goodpred_last_dec.prefetch_enabled   = true;
+        ec->goodpred_last_dec.best_horizon       = ec->goodpred.cur_horizon;
+        ec->goodpred_last_dec.max_cold_per_layer = ec->goodpred.cur_max_cold;
+    }
+    /* W2-2 R2 [P0-2b]: Default OFF on v4.2.0/main DSP (avoids 2x dcache_flush_inv per miss
+     * when DSP lacks M1.6 do_pipe_ab); enable via HARMONY_BANK_AB_PIN=1 or runtime API! */
+    ec->bank_ab_pin_enabled = ec_env_truthy("HARMONY_BANK_AB_PIN");
+    ec->bank_ab_last_layer  = UINT32_MAX;
     /* v4.1: SpecMD Least-Stale adaptive layer-sequential eviction (arXiv:2602.03921; 0.000 KLD lossless) */
     ec->specmd_enabled  = true;
     ec->specmd_miss_ema = 0.25f;
@@ -2215,6 +2523,9 @@ q4_expert_cache_t *q4_ecache_create(const char *model_path,
     pthread_mutex_init(&ec->bg_warm_mu, NULL);
     pthread_cond_init(&ec->bg_warm_cv, NULL);
     ec->bg_warm_sync_init = true;
+    pthread_mutex_init(&ec->adapmoe.dp_mu, NULL);
+    ec->adapmoe.dp_mu_init = true;
+    atomic_init(&ec->adapmoe.recompute_pending, false);
     atomic_init(&ec->bg_warm_stop, false);
     atomic_init(&ec->bg_warm_hint_layer, 0u);
     atomic_init(&ec->demand_active, 0u);
@@ -2951,6 +3262,10 @@ void q4_ecache_destroy(q4_expert_cache_t *ec) {
         pthread_cond_destroy(&ec->bg_warm_cv);
         ec->bg_warm_sync_init = false;
     }
+    if (ec->adapmoe.dp_mu_init) {
+        pthread_mutex_destroy(&ec->adapmoe.dp_mu);
+        ec->adapmoe.dp_mu_init = false;
+    }
     free(ec->deferred_slots);
     free(ec->pending_sh_pub);
     free(ec->bg_flush_slots);
@@ -2969,6 +3284,9 @@ void q4_ecache_destroy(q4_expert_cache_t *ec) {
     free(ec->key_evict_pass);
     free(ec->gsp_prior_q8);
     free(ec->key_coact_ema);
+    free(ec->adapmoe.dp_ws);
+    free(ec->adapmoe.dp_freq_buf);
+    free(ec->coact_layers);
     if (ec->fd >= 0) close(ec->fd);
     free(ec);
 }
@@ -3030,10 +3348,43 @@ static inline void ec_l1d_sync_key_locked(q4_expert_cache_t *ec, uint32_t key) {
     }
 }
 
-static void ec_adapmoe_recompute_floors_locked(q4_expert_cache_t *ec) {
-    if (!ec || ec->num_layers == 0u) return;
+/* W2-2 R2/R3 [P1-1]: Strictly out-of-lock AdapMoE floor recompute!
+ * - Default (adapmoe_dp_enabled==false): Wave C1 O(40) linear floor formula (~100 ns,
+ *   runs on both prefill & decode waves for 100% Wave C1 cache-hit parity).
+ * - Opt-in (adapmoe_dp_enabled==true): Exact 40-Layer Bellman DP Knapsack solved strictly
+ *   outside ec->mu (lock order dp_mu -> ec->mu -> unlock ec->mu -> solve -> commit; defers
+ *   prefill waves until quiescent step boundary!). */
+static void ec_adapmoe_recompute_floors_unlocked(q4_expert_cache_t *ec,
+                                                 bool force,
+                                                 bool is_prefill_wave) {
+    if (!ec || ec->num_layers == 0u || !ec->adapmoe.dp_mu_init) return;
+    if (!force && !atomic_load_explicit(&ec->adapmoe.recompute_pending, memory_order_acquire)) {
+        return;
+    }
+
+    pthread_mutex_lock(&ec->adapmoe.dp_mu);
+    pthread_mutex_lock(&ec->mu);
+    if (!force && !atomic_load_explicit(&ec->adapmoe.recompute_pending, memory_order_relaxed)) {
+        pthread_mutex_unlock(&ec->mu);
+        pthread_mutex_unlock(&ec->adapmoe.dp_mu);
+        return;
+    }
+    if (!force && is_prefill_wave && ec->adapmoe_dp_enabled) {
+        /* Defer heavier Bellman DP solve on prefill waves until quiescent end-of-step! */
+        pthread_mutex_unlock(&ec->mu);
+        pthread_mutex_unlock(&ec->adapmoe.dp_mu);
+        return;
+    }
+    atomic_store_explicit(&ec->adapmoe.recompute_pending, false, memory_order_release);
+
     const uint32_t nl = (ec->num_layers < Q4_EC_ADAPMOE_MAX_LAYERS)
                       ? ec->num_layers : Q4_EC_ADAPMOE_MAX_LAYERS;
+    if (nl == 0u) {
+        pthread_mutex_unlock(&ec->mu);
+        pthread_mutex_unlock(&ec->adapmoe.dp_mu);
+        return;
+    }
+    const uint32_t ne = ec->experts_per_layer;
     const uint32_t t1_dyn = (ec->t1_total > ec->t1_pinned) ? (ec->t1_total - ec->t1_pinned) : 0u;
     const uint32_t t2_dyn = (ec->t2_active_slots > ec->t2_pinned)
                           ? (ec->t2_active_slots - ec->t2_pinned) : 0u;
@@ -3041,41 +3392,110 @@ static void ec_adapmoe_recompute_floors_locked(q4_expert_cache_t *ec) {
     /* Cap total reserved floor <= 60% of dynamic slots so >= 40% are always evictable (0 deadlock!). */
     const uint32_t budget = (dyn_cap * 60u) / 100u;
 
-    double w[Q4_EC_ADAPMOE_MAX_LAYERS];
-    double sum_w = 0.0;
-    for (uint32_t l = 0u; l < nl; l++) {
-        float m = ec_clampf(ec->adapmoe.layer_miss_ema[l], 0.0f, 1.0f);
-        w[l] = 0.20 + 1.60 * (double)m;
-        sum_w += w[l];
-    }
-    if (sum_w <= 1e-12 || budget == 0u) {
+    if (budget == 0u) {
         for (uint32_t l = 0u; l < nl; l++) ec->adapmoe.layer_floor[l] = 0u;
         ec->adapmoe.stat_floor_recomputes++;
+        pthread_mutex_unlock(&ec->mu);
+        pthread_mutex_unlock(&ec->adapmoe.dp_mu);
         return;
     }
-    uint32_t assigned = 0u;
+
+    float miss_ema[Q4_EC_ADAPMOE_MAX_LAYERS];
     for (uint32_t l = 0u; l < nl; l++) {
-        uint32_t fl = (uint32_t)floor(((double)budget * w[l]) / sum_w);
-        if (fl > ec->experts_per_layer) fl = ec->experts_per_layer;
-        ec->adapmoe.layer_floor[l] = fl;
-        assigned += fl;
+        miss_ema[l] = ec_clampf(ec->adapmoe.layer_miss_ema[l], 0.0f, 1.0f);
     }
-    /* Distribute integer rounding remainder to highest miss-pressure layers first */
-    while (assigned < budget) {
-        uint32_t best_l = UINT32_MAX;
-        float best_m = -1.0f;
+
+    const bool use_dp = (ec->adapmoe_dp_enabled &&
+                         nl <= Q4_MDP_MAX_LAYERS && ne <= Q4_MDP_MAX_EXPERTS &&
+                         ec->adapmoe.dp_ws != NULL && ec->adapmoe.dp_freq_buf != NULL);
+    float l_wt[Q4_MDP_MAX_LAYERS];
+    if (use_dp) {
         for (uint32_t l = 0u; l < nl; l++) {
-            if (ec->adapmoe.layer_floor[l] >= ec->experts_per_layer) continue;
-            if (ec->adapmoe.layer_miss_ema[l] > best_m) {
-                best_m = ec->adapmoe.layer_miss_ema[l];
-                best_l = l;
+            const uint64_t obs_l = ec->adapmoe.layer_hits[l] + ec->adapmoe.layer_misses[l];
+            const float m = miss_ema[l];
+            /* Weight observed layers by squared miss pressure so high-miss thrashing layers
+             * dominate over low-miss already-saturated layers and unobserved cold layers. */
+            l_wt[l] = (obs_l == 0ULL) ? 0.05f : (0.02f + 2.0f * m * m);
+            float *dst_row = ec->adapmoe.dp_freq_buf + (size_t)l * (size_t)ne;
+            const uint32_t base = l * ne;
+            for (uint32_t e = 0u; e < ne; e++) {
+                const double fw = ec->key_freq_w[base + e];
+                dst_row[e] = (fw > 0.0) ? (float)fw : (float)ec->key_freq[base + e];
             }
         }
-        if (best_l == UINT32_MAX) break;
-        ec->adapmoe.layer_floor[best_l]++;
-        assigned++;
+    }
+    pthread_mutex_unlock(&ec->mu);
+
+    uint32_t out_floors[Q4_EC_ADAPMOE_MAX_LAYERS];
+    memset(out_floors, 0, sizeof(out_floors));
+    bool dp_ok = false;
+    q4_dp_knapsack_result_t dres;
+    memset(&dres, 0, sizeof(dres));
+
+    if (use_dp) {
+        q4_dp_knapsack_cfg_t dcfg;
+        q4_dp_knapsack_cfg_default(&dcfg, nl, ne, budget);
+        /* Protect blk.39 (last MoE outlier layer) when budget is at realistic scale (>=4/layer). */
+        if (budget >= nl * 4u && nl <= 64u) {
+            const uint32_t unif_l = budget / nl;
+            dcfg.outlier_layer_mask = (1ULL << (nl - 1u));
+            dcfg.outlier_min_slots  = (unif_l < ne) ? unif_l : ne;
+        } else {
+            dcfg.outlier_layer_mask = 0ULL;
+            dcfg.outlier_min_slots  = 0u;
+        }
+        if (q4_dp_knapsack_solve(ec->adapmoe.dp_ws, &dcfg,
+                                 ec->adapmoe.dp_freq_buf, l_wt, &dres) == 0) {
+            for (uint32_t l = 0u; l < nl; l++) out_floors[l] = dres.floors[l];
+            dp_ok = true;
+        }
+    }
+
+    if (!dp_ok) {
+        double w[Q4_EC_ADAPMOE_MAX_LAYERS];
+        double sum_w = 0.0;
+        for (uint32_t l = 0u; l < nl; l++) {
+            w[l] = 0.20 + 1.60 * (double)miss_ema[l];
+            sum_w += w[l];
+        }
+        if (sum_w > 1e-12) {
+            uint32_t assigned = 0u;
+            for (uint32_t l = 0u; l < nl; l++) {
+                uint32_t fl = (uint32_t)floor(((double)budget * w[l]) / sum_w);
+                if (fl > ne) fl = ne;
+                out_floors[l] = fl;
+                assigned += fl;
+            }
+            while (assigned < budget) {
+                uint32_t best_l = UINT32_MAX;
+                float best_m = -1.0f;
+                for (uint32_t l = 0u; l < nl; l++) {
+                    if (out_floors[l] >= ne) continue;
+                    if (miss_ema[l] > best_m) {
+                        best_m = miss_ema[l];
+                        best_l = l;
+                    }
+                }
+                if (best_l == UINT32_MAX) break;
+                out_floors[best_l]++;
+                assigned++;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&ec->mu);
+    for (uint32_t l = 0u; l < nl; l++) {
+        ec->adapmoe.layer_floor[l] = out_floors[l];
+    }
+    if (dp_ok) {
+        ec->adapmoe.stat_dp_solves++;
+        ec->adapmoe.last_dp_expected_miss  = dres.expected_miss_cost;
+        ec->adapmoe.last_dp_uniform_miss   = dres.uniform_miss_cost;
+        ec->adapmoe.last_dp_total_assigned = dres.total_assigned;
     }
     ec->adapmoe.stat_floor_recomputes++;
+    pthread_mutex_unlock(&ec->mu);
+    pthread_mutex_unlock(&ec->adapmoe.dp_mu);
 }
 
 static inline void ec_adapmoe_observe_locked(q4_expert_cache_t *ec,
@@ -3087,8 +3507,9 @@ static inline void ec_adapmoe_observe_locked(q4_expert_cache_t *ec,
     const float obs = is_miss ? 1.0f : 0.0f;
     ec->adapmoe.layer_miss_ema[layer_id] =
         0.85f * ec->adapmoe.layer_miss_ema[layer_id] + 0.15f * obs;
-    if ((++ec->adapmoe.recompute_ctr & 63u) == 0u) {
-        ec_adapmoe_recompute_floors_locked(ec);
+    const uint32_t ctr = ++ec->adapmoe.recompute_ctr;
+    if ((!ec->adapmoe_dp_enabled && ctr == 1u) || (ctr & 255u) == 0u) {
+        atomic_store_explicit(&ec->adapmoe.recompute_pending, true, memory_order_release);
     }
 }
 
@@ -3197,10 +3618,17 @@ static void ec_flashmoe_check_ghost_miss_locked(q4_expert_cache_t *ec, uint32_t 
     }
 }
 
-/* #281: O(1) multiplicative decayed-frequency advance (half-life H=8 passes: 2^(1/8) per pass) */
-static void ec_advance_pass_locked(q4_expert_cache_t *ec) {
+/* #281 + W2-2 R2 [P0-1]: O(1) multiplicative decayed-frequency advance (H=8 passes)
+ * with single-word packed (pass<<16)|layer publication so workers never see torn wrap state! */
+static void ec_advance_pass_impl_locked(q4_expert_cache_t *ec, bool publish_atomic) {
     static const double k_growth_h8 = 1.09050773266525765921; /* 2^(1/8) */
     ec->cur_pass_id++;
+    if (publish_atomic) {
+        const uint32_t cur_lay = (ec->last_layer_id != UINT32_MAX) ? ec->last_layer_id : 0u;
+        atomic_store_explicit(&ec->cur_pass_layer_atomic,
+                              ec_pack_pass_layer((uint64_t)ec->cur_pass_id, cur_lay),
+                              memory_order_release);
+    }
     ec->cur_freq_weight *= k_growth_h8;
     if (ec->cur_freq_weight > 1e30) {
         const double inv = 1e-30;
@@ -3211,11 +3639,22 @@ static void ec_advance_pass_locked(q4_expert_cache_t *ec) {
     }
 }
 
+static void ec_advance_pass_locked(q4_expert_cache_t *ec) {
+    ec_advance_pass_impl_locked(ec, true);
+}
+
 static void ec_note_layer_locked(q4_expert_cache_t *ec, uint32_t layer_id) {
     if (ec->last_layer_id != UINT32_MAX && layer_id < ec->last_layer_id) {
-        ec_advance_pass_locked(ec);
+        ec_advance_pass_impl_locked(ec, false);
     }
     ec->last_layer_id = layer_id;
+    atomic_store_explicit(&ec->cur_pass_layer_atomic,
+                          ec_pack_pass_layer((uint64_t)ec->cur_pass_id, layer_id),
+                          memory_order_release);
+    if (ec->seqmoe_edf_enabled && layer_id < ec->num_layers && ec->num_layers <= Q4_MDP_MAX_LAYERS) {
+        (void)q4_edf_sched_advance_layer(&ec->edf_sched, (uint64_t)ec->cur_pass_id, layer_id,
+                                         ec->edf_sched.b_cur, 0.0f);
+    }
 }
 
 static inline bool ec_cecar_evict_active_locked(const q4_expert_cache_t *ec) {
@@ -4847,6 +5286,28 @@ static void release_wave_pins_locked(q4_expert_cache_t *ec, bool dsp_quiescent) 
     ec->n_t2_dma40_pins = 0u;
 
     if (dsp_quiescent) {
+        /* W2-2 R2 [P0-2a]: Reclaim Host Bank A/B pins strictly at DSP quiescence! */
+        ec_bank_ab_reclaim_pins_locked(ec, ec->bank_ab_step_pins, &ec->n_bank_ab_step_pins);
+        if (ec->bank_ab_step_overflow && ec->sh_slots) {
+            bool touched = false;
+            for (uint32_t s = 0u; s < ec->sh_max_slots; s++) {
+                uint32_t cur = __atomic_load_n(&ec->sh_slots[s].ref_count, __ATOMIC_ACQUIRE);
+                while (cur > 0u) {
+                    if (__atomic_compare_exchange_n(&ec->sh_slots[s].ref_count,
+                                                    &cur, cur - 1u, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        ec->stat_bank_ab_quiescent_reclaims++;
+                        touched = true;
+                        break;
+                    }
+                }
+            }
+            if (touched) ec_arm64_dsb_osh();
+            ec->bank_ab_step_overflow = false;
+        }
+        ec->n_bank_ab_prev_pins = 0u;
+        ec->n_bank_ab_cur_pins  = 0u;
+        ec->bank_ab_last_layer  = UINT32_MAX;
         ec_publish_pending_sh_locked(ec);
     }
 }
@@ -4856,6 +5317,8 @@ void q4_ecache_release_dma40_pins(q4_expert_cache_t *ec) {
     pthread_mutex_lock(&ec->mu);
     release_wave_pins_locked(ec, true);
     pthread_mutex_unlock(&ec->mu);
+    /* W2-2 R2/R3 [P1-1]: Drain any deferred AdapMoE recompute at quiescent step boundary. */
+    ec_adapmoe_recompute_floors_unlocked(ec, false, false);
 }
 
 static int cmp_t2_job_eid_asc(const void *a, const void *b) {
@@ -5066,6 +5529,23 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
     uint64_t req_seq = __atomic_load_n(&mb->dsp_req_seq, __ATOMIC_ACQUIRE);
     uint64_t ack_seq = __atomic_load_n(&mb->host_ack_seq, __ATOMIC_RELAXED);
     if (req_seq == ack_seq) return 0;
+    /* W2-2 M1.6 (TSan-verified): Snapshot mb metadata strictly BEFORE ec_serve_mailbox_inner()
+     * publishes host_ack_seq == req_seq! Under Bank A/B pipelining, DSP immediately reuses mb
+     * for Bank B the instant host_ack_seq advances -> zero post-ack reads of mb->*! */
+    const uint32_t snap_layer_id = mb->layer_id;
+    const uint32_t snap_batch_k  = mb->batch_k;
+    uint16_t snap_obs_eids[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t snap_n_obs = 0u;
+    if (snap_batch_k <= Q4_D05_MAX_K && snap_layer_id < ec->num_layers) {
+        uint32_t n_mb = mb->n_misses;
+        if (n_mb > Q4_MAX_MISSES_PER_LAYER) n_mb = Q4_MAX_MISSES_PER_LAYER;
+        for (uint32_t i = 0u; i < n_mb; i++) {
+            if (mb->entries[i].layer_id == snap_layer_id &&
+                mb->entries[i].expert_id < ec->experts_per_layer) {
+                snap_obs_eids[snap_n_obs++] = mb->entries[i].expert_id;
+            }
+        }
+    }
     atomic_fetch_add_explicit(&ec->demand_active, 1u, memory_order_acq_rel);
     int rc = ec_serve_mailbox_inner(ec, mb, req_seq);
     if (atomic_fetch_sub_explicit(&ec->demand_active, 1u, memory_order_acq_rel) == 1u) {
@@ -5076,6 +5556,11 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         }
         pthread_mutex_unlock(&ec->q_mu);
     }
+    /* W2-2 R2/R3 [P1-1]: Run deferred AdapMoE floor recompute strictly AFTER demand_active==0
+     * & host_ack_seq publication, and strictly OUTSIDE ec->mu (opt-in Bellman DP defers prefill). */
+    if (rc == 0) {
+        ec_adapmoe_recompute_floors_unlocked(ec, false, snap_batch_k >= 32u);
+    }
     /* Wave C1 (v4.2.1): Wire live post-wave cross-layer lookahead dispatch (L+1/L+2 onto
      * free T2/T1 pf_queue) for decode/verify waves (batch_k <= Q4_D05_MAX_K) strictly AFTER
      * demand_active==0 so demand waves always preempt lookahead prefetch!
@@ -5083,11 +5568,14 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
      * 6-slot d05_stg) or when a small d05_stg ring (<= 8 slots) has < 4 free slots: live
      * SM8850 ABBA proved Markov lookahead otherwise floods d05_stg (4.9x expired, +3.1-5.6 GB
      * UFS, -3.4..-6.3% dec). Keep zero-I/O online observation active so Markov tables stay warm. */
-    if (rc == 0 && mb->batch_k <= Q4_D05_MAX_K && mb->layer_id < ec->num_layers &&
+    if (rc == 0 && snap_batch_k <= Q4_D05_MAX_K && snap_layer_id < ec->num_layers &&
         atomic_load_explicit(&ec->all_pinned_atomic, memory_order_acquire) == 0u) {
         pthread_mutex_lock(&ec->mu);
         q4_moe_lookahead_t *la = ec->lookahead;
-        bool can_dispatch = (la != NULL && ec->t2_slots != NULL && ec->t2_total > 0u);
+        /* Strictly preserve PR #343 R3's t2_slots==0 & <4 free d05_stg guard, AND honor
+         * opt-in ProMoE GoodPred(Delta) auto-pause when HARMONY_PROMOE_GP=1. */
+        bool can_dispatch = (la != NULL && ec->t2_slots != NULL && ec->t2_total > 0u &&
+                             (!ec->promoe_gp_enabled || ec->goodpred_last_dec.prefetch_enabled));
         if (can_dispatch && ec->d05_stg_count > 0u && ec->d05_stg_count <= 8u) {
             uint32_t stg_free = 0u;
             for (uint32_t g = 0u; g < ec->d05_stg_count; g++) {
@@ -5100,20 +5588,16 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
         uint32_t n_obs = 0u;
         if (la != NULL) {
-            uint32_t n_mb = mb->n_misses;
-            if (n_mb > Q4_MAX_MISSES_PER_LAYER) n_mb = Q4_MAX_MISSES_PER_LAYER;
-            for (uint32_t i = 0u; i < n_mb; i++) {
-                if (mb->entries[i].layer_id == mb->layer_id &&
-                    mb->entries[i].expert_id < ec->experts_per_layer) {
-                    obs_eids[n_obs++] = mb->entries[i].expert_id;
-                }
+            if (snap_n_obs > 0u) {
+                memcpy(obs_eids, snap_obs_eids, (size_t)snap_n_obs * sizeof(uint16_t));
+                n_obs = snap_n_obs;
             }
-            if (n_obs == 0u && can_dispatch && mb->layer_id < 64u) {
+            if (n_obs == 0u && can_dispatch && snap_layer_id < 64u) {
                 /* All-hit layer (n_misses == 0): seed lookahead from recent_exp[layer_id] */
-                uint32_t nh = ec->recent_cnt[mb->layer_id];
+                uint32_t nh = ec->recent_cnt[snap_layer_id];
                 if (nh > 8u) nh = 8u;
                 if (nh > 0u) {
-                    memcpy(obs_eids, ec->recent_exp[mb->layer_id], nh * sizeof(uint16_t));
+                    memcpy(obs_eids, ec->recent_exp[snap_layer_id], nh * sizeof(uint16_t));
                     n_obs = nh;
                 }
             }
@@ -5121,19 +5605,19 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         pthread_mutex_unlock(&ec->mu);
         if (can_dispatch) {
             (void)q4_ecache_dispatch_all_hit_lookahead(
-                ec, mb->layer_id, pass_pos,
+                ec, snap_layer_id, pass_pos,
                 n_obs > 0u ? obs_eids : NULL, NULL, n_obs,
                 NULL, NULL, NULL);
         } else if (la != NULL && n_obs > 0u) {
-            q4_moe_lookahead_observe_layer(la, mb->layer_id, pass_pos,
+            q4_moe_lookahead_observe_layer(la, snap_layer_id, pass_pos,
                                            obs_eids, NULL, n_obs, NULL);
         }
     }
     /* Stage-3b (#83/#476): Post-wave bounded cross-layer prefetch runs AFTER demand_active==0
      * and enqueues strictly onto pf_queue so demand misses always preempt it! */
     if (rc == 0 && ec->prefetch_max > 0u &&
-        mb->layer_id < ec->num_layers && mb->layer_id + 1u < ec->num_layers) {
-        uint32_t next_l = mb->layer_id + 1u;
+        snap_layer_id < ec->num_layers && snap_layer_id + 1u < ec->num_layers) {
+        uint32_t next_l = snap_layer_id + 1u;
         uint16_t hints[8];
         uint32_t nh = 0u;
         if (next_l < 64u) {
@@ -5150,8 +5634,25 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
 
 static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, uint64_t req_seq) {
     const uint64_t pf_hits_before = atomic_load_explicit(&ec->stat_prefetch_hits, memory_order_relaxed);
+    const uint64_t d05_rdy_before = atomic_load_explicit(&ec->stat_d05_hits_ready, memory_order_relaxed);
+    const uint64_t d05_inf_before = atomic_load_explicit(&ec->stat_d05_hits_inflight, memory_order_relaxed);
+    uint32_t imm_pf_ontime = 0u;
     uint32_t n = mb->n_misses;
     if (n > Q4_MAX_MISSES_PER_LAYER) n = Q4_MAX_MISSES_PER_LAYER;
+    /* W2-2 M1.6: Snapshot wave metadata strictly BEFORE any worker can publish host_ack_seq! */
+    const uint32_t wave_layer_id = mb->layer_id;
+    const uint32_t wave_batch_k  = mb->batch_k;
+    const uint32_t wave_n_hits   = mb->n_hits;
+    uint16_t wave_prefill_obs[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t n_wave_prefill_obs = 0u;
+    if (wave_batch_k > Q4_D05_MAX_K) {
+        for (uint32_t i = 0u; i < n; i++) {
+            if (mb->entries[i].layer_id == wave_layer_id &&
+                mb->entries[i].expert_id < ec->experts_per_layer) {
+                wave_prefill_obs[n_wave_prefill_obs++] = mb->entries[i].expert_id;
+            }
+        }
+    }
 
     for (uint32_t w = 0; w < Q4_MISS_BITMAP_WORDS; w++) {
         __atomic_store_n(&mb->host_ready_bitmap[w], 0ULL, __ATOMIC_RELAXED);
@@ -5191,6 +5692,13 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
     uint32_t total_enqueued = 0;
     uint32_t immediate_done = 0;
     uint64_t imm_ready_or[Q4_MISS_BITMAP_WORDS] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    typedef struct ec_ab_ref {
+        uint8_t  is_t2;
+        uint32_t slot_id;
+        uint32_t mb_entry_idx;
+    } ec_ab_ref_t;
+    ec_ab_ref_t imm_ab_refs[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t n_imm_ab_refs = 0u;
     typedef struct ec_strag_hit {
         uint8_t  is_t2;
         uint32_t slot_id;
@@ -5248,9 +5756,62 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
     pthread_mutex_lock(&ec->mu);
     const bool cold_prefill = ec->prefill_cold_admit && (mb->batch_k >= 32u);
     ec_note_layer_locked(ec, mb->layer_id);
-    /* DSP only advances dsp_req_seq after draining all uDMA reads of the prior wave.
-     * Keep dsp_quiescent=false so sh_slots[] is NEVER mutated while DSP may run hits! */
+    /* DSP only advances dsp_req_seq after draining all uDMA reads of the prior wave (or after
+     * snapshotting Bank A with sh_slots[assigned_slot].ref_count > 0 before posting Bank B!).
+     * Keep dsp_quiescent=false so sh_slots[].state/packed_key is NEVER mutated mid-wave. */
     release_wave_pins_locked(ec, false);
+    /* W2-2 M1.6 (R2 P0-2a): NEVER mutate sh_slots[].ref_count mid-step!
+     * Only rotate local buddy-guard tracking (cur_pins -> prev_pins) so Bank B never
+     * shares a 64B cacheline with Bank A while DSP unpins Bank A; actual quiescent
+     * reclaim of bank_ab_step_pins[] runs strictly at dsp_quiescent==true. */
+    if (ec->n_bank_ab_cur_pins > 0u) {
+        memcpy(ec->bank_ab_prev_pins, ec->bank_ab_cur_pins,
+               (size_t)ec->n_bank_ab_cur_pins * sizeof(uint32_t));
+        ec->n_bank_ab_prev_pins = ec->n_bank_ab_cur_pins;
+        ec->n_bank_ab_cur_pins  = 0u;
+    } else {
+        ec->n_bank_ab_prev_pins = 0u;
+    }
+    ec->bank_ab_last_layer = wave_layer_id;
+    /* W2-2 R2/R3 [P0-2b]: Fast-skip Bank A/B contract scan when disabled (default OFF -> 0 overhead);
+     * activate strictly for multi-wave prefill (wave_batch_k >= 32) when explicitly enabled and
+     * dynamic shared slot pool can hold >= 2 concurrent waves (Bank A + Bank B). */
+    batch.allow_bank_ab = false;
+    if (ec->bank_ab_pin_enabled && ec->sh_slots != NULL && ec->sh_max_slots > 0u &&
+        !ec->all_experts_pinned && wave_batch_k >= 32u && n > 0u) {
+        const uint32_t pinned_tot = ec->t1_pinned +
+            ((ec->t2_mode == Q4_T2_DMA40) ? ec->t2_pinned : 0u);
+        const uint32_t dyn_sh = (ec->sh_max_slots > pinned_tot)
+                              ? (ec->sh_max_slots - pinned_tot) : 0u;
+        if (dyn_sh >= 2u * n) {
+            bool dsp_ab_contract = true;
+            for (uint32_t ci = 0u; ci < n; ci++) {
+                if (mb->entries[ci].assigned_slot != Q4_SLOT_INVALID ||
+                    mb->entries[ci].total_bytes == 0u) {
+                    dsp_ab_contract = false;
+                    break;
+                }
+            }
+            batch.allow_bank_ab = dsp_ab_contract;
+        }
+    }
+    /* W2-2 SGLang#61586 (opt-in): Online co-activation observation for current layer wave (<=16 eids). */
+    if (ec->coact_seed_enabled && !ec->all_experts_pinned && ec->coact_layers &&
+        mb->layer_id < ec->num_layers) {
+        uint16_t co_eids[16];
+        uint32_t n_co = 0u;
+        for (uint32_t i = 0u; i < n && n_co < 16u; i++) {
+            if (mb->entries[i].layer_id == mb->layer_id &&
+                mb->entries[i].expert_id < ec->experts_per_layer) {
+                co_eids[n_co++] = mb->entries[i].expert_id;
+            }
+        }
+        if (n_co >= 2u) {
+            q4_coact_layer_observe_topk(&ec->coact_layers[mb->layer_id],
+                                        co_eids, n_co, 1.0f, 0.995f);
+            ec->stat_coact_observations++;
+        }
+    }
     /* Record informational DSP Tier-1 hits */
     ec->stat_t1_hits      += mb->n_hits;
     ec->stat_turn_t1_hits += mb->n_hits;
@@ -5373,6 +5934,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (es->prefetched) {
                 es->prefetched = 0;
                 atomic_fetch_add_explicit(&ec->stat_prefetch_hits, 1u, memory_order_relaxed);
+                imm_pf_ontime++;
             }
             if (es->cecar_saved) {
                 es->cecar_saved = 0u;
@@ -5428,6 +5990,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                 }
                 mb->entries[i].slot_dsp_vaddr = es->dsp_addr;
                 mb->entries[i].assigned_slot  = Q4_SLOT_INVALID;
+                if (n_imm_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                    imm_ab_refs[n_imm_ab_refs].is_t2        = 0u;
+                    imm_ab_refs[n_imm_ab_refs].slot_id      = existing;
+                    imm_ab_refs[n_imm_ab_refs].mb_entry_idx = i;
+                    n_imm_ab_refs++;
+                }
                 imm_ready_or[i >> 6]         |= (1ULL << (i & 63u));
             }
             immediate_done++;
@@ -5508,6 +6076,7 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             if (ts->prefetched) {
                 ts->prefetched = 0;
                 atomic_fetch_add_explicit(&ec->stat_prefetch_hits, 1u, memory_order_relaxed);
+                imm_pf_ontime++;
             }
             if (ts->cecar_saved) {
                 ts->cecar_saved = 0u;
@@ -5565,6 +6134,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                 }
                 mb->entries[i].slot_dsp_vaddr = ts->dsp_addr;
                 mb->entries[i].assigned_slot  = Q4_SLOT_INVALID;
+                if (n_imm_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                    imm_ab_refs[n_imm_ab_refs].is_t2        = 1u;
+                    imm_ab_refs[n_imm_ab_refs].slot_id      = t2id;
+                    imm_ab_refs[n_imm_ab_refs].mb_entry_idx = i;
+                    n_imm_ab_refs++;
+                }
                 imm_ready_or[i >> 6]         |= (1ULL << (i & 63u));
             }
             immediate_done++;
@@ -5669,6 +6244,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                         } else {
                             mb->entries[i].slot_dsp_vaddr = pdva;
                             mb->entries[i].assigned_slot  = Q4_SLOT_INVALID;
+                            if (n_imm_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                                imm_ab_refs[n_imm_ab_refs].is_t2        = pis_t2 ? 1u : 0u;
+                                imm_ab_refs[n_imm_ab_refs].slot_id      = pslot;
+                                imm_ab_refs[n_imm_ab_refs].mb_entry_idx = i;
+                                n_imm_ab_refs++;
+                            }
                             imm_ready_or[i >> 6]         |= (1ULL << (i & 63u));
                         }
                         immediate_done++;
@@ -5889,6 +6470,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                         } else {
                             mb->entries[sw.mb_entry_idx].slot_dsp_vaddr = pdva;
                             mb->entries[sw.mb_entry_idx].assigned_slot  = Q4_SLOT_INVALID;
+                            if (n_imm_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                                imm_ab_refs[n_imm_ab_refs].is_t2        = pis_t2 ? 1u : 0u;
+                                imm_ab_refs[n_imm_ab_refs].slot_id      = pslot;
+                                imm_ab_refs[n_imm_ab_refs].mb_entry_idx = sw.mb_entry_idx;
+                                n_imm_ab_refs++;
+                            }
                             imm_ready_or[sw.mb_entry_idx >> 6]         |= (1ULL << (sw.mb_entry_idx & 63u));
                         }
                         immediate_done++;
@@ -5928,6 +6515,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             }
             mb->entries[sh->mb_entry_idx].slot_dsp_vaddr = sh->dsp_vaddr;
             mb->entries[sh->mb_entry_idx].assigned_slot  = Q4_SLOT_INVALID;
+            if (n_imm_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                imm_ab_refs[n_imm_ab_refs].is_t2        = sh->is_t2;
+                imm_ab_refs[n_imm_ab_refs].slot_id      = sh->slot_id;
+                imm_ab_refs[n_imm_ab_refs].mb_entry_idx = sh->mb_entry_idx;
+                n_imm_ab_refs++;
+            }
             imm_ready_or[sh->mb_entry_idx >> 6]         |= (1ULL << (sh->mb_entry_idx & 63u));
         }
         pthread_mutex_unlock(&ec->mu);
@@ -5936,8 +6529,18 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
     /* Publish immediate hits BEFORE enqueueing UFS/offload so DSP overlaps hits || UFS!
      * When immediate_done completes the entire wave, commit host_ack_seq BEFORE ready bitmap! */
     if (immediate_done > 0u) {
-        ec_arm64_dsb_osh();
         pthread_mutex_lock(&batch.pub_mu);
+        if (batch.allow_bank_ab && n_imm_ab_refs > 0u) {
+            uint32_t slice_pins[Q4_MAX_MISSES_PER_LAYER];
+            uint32_t n_slice = 0u;
+            for (uint32_t k = 0u; k < n_imm_ab_refs; k++) {
+                const ec_ab_ref_t *ar = &imm_ab_refs[k];
+                mb->entries[ar->mb_entry_idx].assigned_slot = ec_bank_ab_try_pin_batch_pub(
+                    ec, &batch, ar->is_t2 != 0u, ar->slot_id,
+                    slice_pins, &n_slice, Q4_MAX_MISSES_PER_LAYER);
+            }
+        }
+        ec_arm64_dsb_osh();
         uint32_t d = atomic_fetch_add_explicit(&batch.completed, immediate_done, memory_order_acq_rel) + immediate_done;
         if (d == n) {
             mb->host_io_bytes = atomic_load_explicit(&batch.io_bytes, memory_order_relaxed);
@@ -6104,6 +6707,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
         uint64_t odt = q4_now_ns() - ot0;
         uint64_t off_or[Q4_MISS_BITMAP_WORDS] = { 0ULL, 0ULL, 0ULL, 0ULL };
         uint64_t fb_or[Q4_MISS_BITMAP_WORDS]  = { 0ULL, 0ULL, 0ULL, 0ULL };
+        ec_ab_ref_t fb_ab_refs[Q4_MAX_MISSES_PER_LAYER];
+        uint32_t n_fb_ab_refs = 0u;
         uint32_t off_err_add = 0u;
         if (orc == 0) {
             if (need_io_dmabuf_sync) dmabuf_flush_write(ec->io_dmabuf_fd);
@@ -6127,6 +6732,12 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                 if (tid < ec->t2_total && q4_va_is_ext40(ec->t2_slots[tid].dsp_addr)) {
                     mb->entries[ei].slot_dsp_vaddr = ec->t2_slots[tid].dsp_addr;
                     mb->entries[ei].assigned_slot  = Q4_SLOT_INVALID;
+                    if (n_fb_ab_refs < Q4_MAX_MISSES_PER_LAYER) {
+                        fb_ab_refs[n_fb_ab_refs].is_t2        = 1u;
+                        fb_ab_refs[n_fb_ab_refs].slot_id      = tid;
+                        fb_ab_refs[n_fb_ab_refs].mb_entry_idx = ei;
+                        n_fb_ab_refs++;
+                    }
                     if (ec->n_t2_dma40_pins < Q4_MAX_MISSES_PER_LAYER) {
                         /* Transfer existing in_flight pin to dma40_pins (skip release below) */
                         ec->t2_dma40_pins[ec->n_t2_dma40_pins++] = tid;
@@ -6141,8 +6752,18 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
         } else {
             off_err_add = n_off;
         }
-        ec_arm64_dsb_osh();
         pthread_mutex_lock(&batch.pub_mu);
+        if (batch.allow_bank_ab && n_fb_ab_refs > 0u) {
+            uint32_t slice_pins[Q4_MAX_MISSES_PER_LAYER];
+            uint32_t n_slice = 0u;
+            for (uint32_t k = 0u; k < n_fb_ab_refs; k++) {
+                const ec_ab_ref_t *ar = &fb_ab_refs[k];
+                mb->entries[ar->mb_entry_idx].assigned_slot = ec_bank_ab_try_pin_batch_pub(
+                    ec, &batch, ar->is_t2 != 0u, ar->slot_id,
+                    slice_pins, &n_slice, Q4_MAX_MISSES_PER_LAYER);
+            }
+        }
+        ec_arm64_dsb_osh();
         if (off_err_add > 0u) {
             atomic_fetch_add_explicit(&batch.err_count, off_err_add, memory_order_relaxed);
             __atomic_fetch_add(&mb->host_err_count, off_err_add, __ATOMIC_RELEASE);
@@ -6349,8 +6970,18 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
 
             const uint32_t n_batch_done = n_ok + n_err;
             if (n_batch_done > 0u) {
-                ec_arm64_dsb_osh();
                 pthread_mutex_lock(&batch.pub_mu);
+                if (batch.allow_bank_ab && n_ok > 0u) {
+                    uint32_t slice_pins[Q4_MAX_MISSES_PER_LAYER];
+                    uint32_t n_slice = 0u;
+                    for (uint32_t k = 0u; k < n_ok; k++) {
+                        const ec_pf_wait_t *pw = &pf_waits[rdy_ok[k]];
+                        mb->entries[pw->mb_entry_idx].assigned_slot = ec_bank_ab_try_pin_batch_pub(
+                            ec, &batch, pw->is_t2 != 0u, pw->slot_id,
+                            slice_pins, &n_slice, Q4_MAX_MISSES_PER_LAYER);
+                    }
+                }
+                ec_arm64_dsb_osh();
                 if (n_err > 0u) {
                     atomic_fetch_add_explicit(&batch.err_count, n_err, memory_order_relaxed);
                     atomic_store_explicit(&batch.last_errno, EIO, memory_order_relaxed);
@@ -6539,8 +7170,18 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                     sw_or[ei >> 6]                |= (1ULL << (ei & 63u));
                 }
                 atomic_fetch_add_explicit(&ec->stat_d05_hits_inflight, (uint64_t)n_rdy_sw, memory_order_relaxed);
-                ec_arm64_dsb_osh();
                 pthread_mutex_lock(&batch.pub_mu);
+                if (batch.allow_bank_ab && n_rdy_sw > 0u) {
+                    uint32_t slice_pins[Q4_D05_STAGING_SLOTS];
+                    uint32_t n_slice = 0u;
+                    for (uint32_t k = 0u; k < n_rdy_sw; k++) {
+                        uint32_t ei = rdy_sw[k].mb_entry_idx;
+                        mb->entries[ei].assigned_slot = ec_bank_ab_try_pin_batch_pub(
+                            ec, &batch, rdy_sw[k].is_t2, rdy_sw[k].slot_id,
+                            slice_pins, &n_slice, Q4_D05_STAGING_SLOTS);
+                    }
+                }
+                ec_arm64_dsb_osh();
                 uint32_t d = atomic_fetch_add_explicit(&batch.completed, n_rdy_sw, memory_order_acq_rel) + n_rdy_sw;
                 if (d == n) {
                     mb->host_io_bytes = atomic_load_explicit(&batch.io_bytes, memory_order_relaxed);
@@ -6645,21 +7286,54 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
     pthread_mutex_destroy(&batch.pub_mu);
     pthread_mutex_destroy(&batch.flush_mu);
 
+    /* W2-2 M1.6 (R2 P0-2a): Commit Bank A/B ref_count pin list (cur_pins for Bank B buddy
+     * guard + deduplicated step_pins for strictly quiescent end-of-step reclaim) & telemetry. */
+    if (batch.n_ab_pins > 0u || batch.ab_buddy_skips > 0u) {
+        pthread_mutex_lock(&ec->mu);
+        for (uint32_t k = 0u; k < batch.n_ab_pins; k++) {
+            const uint32_t sid = batch.ab_pins[k];
+            if (ec->n_bank_ab_cur_pins < Q4_MAX_MISSES_PER_LAYER) {
+                ec->bank_ab_cur_pins[ec->n_bank_ab_cur_pins++] = sid;
+            }
+            bool seen = false;
+            for (uint32_t j = 0u; j < ec->n_bank_ab_step_pins; j++) {
+                if (ec->bank_ab_step_pins[j] == sid) { seen = true; break; }
+            }
+            if (!seen) {
+                if (ec->n_bank_ab_step_pins < Q4_MAX_MISSES_PER_LAYER * 4u) {
+                    ec->bank_ab_step_pins[ec->n_bank_ab_step_pins++] = sid;
+                } else {
+                    ec->bank_ab_step_overflow = true;
+                }
+            }
+        }
+        ec->stat_bank_ab_pinned      += (uint64_t)batch.n_ab_pins;
+        ec->stat_bank_ab_buddy_skips += (uint64_t)batch.ab_buddy_skips;
+        pthread_mutex_unlock(&ec->mu);
+    }
+
     uint64_t wait_ns = q4_now_ns() - batch.start_ns;
     atomic_fetch_add_explicit(&ec->stat_miss_wait_ns, wait_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ec->stat_turn_miss_wait_ns, wait_ns, memory_order_relaxed);
 
-    /* v4.1: Feed observed layer misses + MobiInfer #592 saved-miss share telemetry into
-     * bound cross-layer MoE lookahead predictor (0-op when NULL/all_pinned), and update
-     * SpecMD adaptive global miss EMA. */
+    /* v4.1 + W2-2: Feed observed layer misses + MobiInfer #592 saved-miss share + ProMoE
+     * GoodPred(Delta) closed-loop telemetry into bound lookahead & GoodPred controller. */
     if (atomic_load_explicit(&ec->all_pinned_atomic, memory_order_acquire) == 0u) {
         const uint64_t pf_hits_after = atomic_load_explicit(&ec->stat_prefetch_hits, memory_order_relaxed);
+        const uint64_t d05_rdy_after = atomic_load_explicit(&ec->stat_d05_hits_ready, memory_order_relaxed);
+        const uint64_t d05_inf_after = atomic_load_explicit(&ec->stat_d05_hits_inflight, memory_order_relaxed);
+        const uint32_t d05_ontime    = (d05_rdy_after >= d05_rdy_before)
+                                     ? (uint32_t)(d05_rdy_after - d05_rdy_before) : 0u;
+        const uint32_t d05_late      = (d05_inf_after >= d05_inf_before)
+                                     ? (uint32_t)(d05_inf_after - d05_inf_before) : 0u;
         const uint32_t wave_pf_use   = (pf_hits_after >= pf_hits_before)
                                      ? (uint32_t)(pf_hits_after - pf_hits_before) : 0u;
+        const uint32_t gp_useful     = wave_pf_use + d05_ontime + d05_late;
+        const uint32_t gp_ontime     = imm_pf_ontime + d05_ontime;
         const uint64_t cur_pf_iss    = atomic_load_explicit(&ec->stat_prefetch_issued, memory_order_relaxed)
                                      + atomic_load_explicit(&ec->stat_d05_enqueued, memory_order_relaxed);
         const uint32_t wave_ufs_miss = total_enqueued;
-        const uint32_t wave_ram_hits = mb->n_hits +
+        const uint32_t wave_ram_hits = wave_n_hits +
                                        ((n > wave_ufs_miss + wave_pf_use) ? (n - wave_ufs_miss - wave_pf_use) : 0u);
         const uint32_t wave_total    = wave_ram_hits + wave_pf_use + wave_ufs_miss;
         pthread_mutex_lock(&ec->mu);
@@ -6667,31 +7341,64 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
             const float w_mr = (float)wave_ufs_miss / (float)wave_total;
             ec->specmd_miss_ema = 0.95f * ec->specmd_miss_ema + 0.05f * w_mr;
         }
+        /* W2-2 R2/R3 [P1-2]: Opt-in per-horizon ProMoE GoodPred(Delta) closed-loop attribution!
+         * Tracks H=1 (L+1) and H=2 (L+2) independently so L+1 never overwrites L+2. */
+        if (ec->promoe_gp_enabled && !cold_prefill && wave_layer_id < Q4_MDP_MAX_LAYERS) {
+            const uint32_t iss_h1 = ec->gp_issued_layer[wave_layer_id][0];
+            const uint32_t iss_h2 = ec->gp_issued_layer[wave_layer_id][1];
+            ec->gp_issued_layer[wave_layer_id][0] = 0u;
+            ec->gp_issued_layer[wave_layer_id][1] = 0u;
+            if (iss_h1 > 0u && iss_h2 == 0u) {
+                const uint32_t eff_iss1 = (gp_useful > iss_h1) ? gp_useful : iss_h1;
+                q4_goodpred_observe(&ec->goodpred, 1u, eff_iss1, gp_useful, gp_ontime);
+            } else if (iss_h1 == 0u && iss_h2 > 0u) {
+                const uint32_t eff_iss2 = (gp_useful > iss_h2) ? gp_useful : iss_h2;
+                q4_goodpred_observe(&ec->goodpred, 2u, eff_iss2, gp_useful, gp_ontime);
+            } else if (iss_h1 > 0u && iss_h2 > 0u) {
+                uint32_t u1 = 0u, o1 = 0u, u2 = 0u, o2 = 0u;
+                if (ec->d05_stg_count > 0u) {
+                    /* Exact structural attribution: L+1 uses d05_stg, L+2 uses free T2/T1 slots. */
+                    u1 = d05_ontime + d05_late;
+                    o1 = d05_ontime;
+                    u2 = wave_pf_use;
+                    o2 = (imm_pf_ontime <= wave_pf_use) ? imm_pf_ontime : wave_pf_use;
+                } else {
+                    /* Both horizons share free T2/T1 slots: proportional split by issued count. */
+                    const uint32_t iss_tot = iss_h1 + iss_h2;
+                    u1 = (uint32_t)(((uint64_t)gp_useful * (uint64_t)iss_h1 + (uint64_t)(iss_tot / 2u)) / (uint64_t)iss_tot);
+                    if (u1 > gp_useful) u1 = gp_useful;
+                    u2 = gp_useful - u1;
+                    o1 = (uint32_t)(((uint64_t)gp_ontime * (uint64_t)iss_h1 + (uint64_t)(iss_tot / 2u)) / (uint64_t)iss_tot);
+                    if (o1 > u1) o1 = u1;
+                    o2 = (gp_ontime >= o1) ? (gp_ontime - o1) : 0u;
+                    if (o2 > u2) o2 = u2;
+                }
+                const uint32_t eff_iss1 = (u1 > iss_h1) ? u1 : iss_h1;
+                const uint32_t eff_iss2 = (u2 > iss_h2) ? u2 : iss_h2;
+                q4_goodpred_observe(&ec->goodpred, 1u, eff_iss1, u1, o1);
+                q4_goodpred_observe(&ec->goodpred, 2u, eff_iss2, u2, o2);
+            }
+            q4_goodpred_decision_t gp_dec;
+            q4_goodpred_step(&ec->goodpred, &gp_dec);
+            ec->goodpred_last_dec = gp_dec;
+            q4_edf_sched_set_horizon(&ec->edf_sched, gp_dec.best_horizon);
+        }
         const uint32_t pf_iss_delta = (cur_pf_iss >= ec->last_sm_pf_issued)
                                     ? (uint32_t)(cur_pf_iss - ec->last_sm_pf_issued) : 0u;
         ec->last_sm_pf_issued = cur_pf_iss;
         q4_moe_lookahead_t *la = ec->lookahead;
         const uint32_t pass_pos = ec->cur_pass_id;
         pthread_mutex_unlock(&ec->mu);
-        if (la && mb->layer_id < ec->num_layers) {
+        if (la && wave_layer_id < ec->num_layers) {
             if (!cold_prefill && wave_total > 0u) {
                 (void)q4_moe_lookahead_observe_layer_outcome(
                     la, pass_pos, wave_pf_use, pf_iss_delta, wave_ufs_miss, wave_ram_hits);
             }
             /* Wave C1: Decode/verify waves (batch_k <= Q4_D05_MAX_K) observe & dispatch L+1/L+2
              * lookahead in q4_ecache_serve_mailbox() right after demand_active drops to 0 (no double-observe!). */
-            if (mb->batch_k > Q4_D05_MAX_K) {
-                uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
-                uint32_t n_obs = 0u;
-                for (uint32_t i = 0u; i < n; i++) {
-                    if (mb->entries[i].layer_id == mb->layer_id &&
-                        mb->entries[i].expert_id < ec->experts_per_layer) {
-                        obs_eids[n_obs++] = mb->entries[i].expert_id;
-                    }
-                }
-                if (n_obs > 0u) {
-                    q4_moe_lookahead_observe_layer(la, mb->layer_id, pass_pos, obs_eids, NULL, n_obs, NULL);
-                }
+            if (wave_batch_k > Q4_D05_MAX_K && n_wave_prefill_obs > 0u) {
+                q4_moe_lookahead_observe_layer(la, wave_layer_id, pass_pos,
+                                               wave_prefill_obs, NULL, n_wave_prefill_obs, NULL);
             }
         }
     }
@@ -6899,6 +7606,7 @@ int q4_ecache_prepare_layer(q4_expert_cache_t *ec,
             q4_moe_lookahead_observe_layer(la, layer, pass_pos, expert_ids, NULL, n_unique, NULL);
         }
     }
+    ec_adapmoe_recompute_floors_unlocked(ec, false, false);
     return (int)n_hit;
 }
 
@@ -8430,15 +9138,28 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
         atomic_fetch_add_explicit(&ec->stat_prefetch_skipped_busy, 1u, memory_order_relaxed);
         return 0u;
     }
-    /* MobiInfer #592: Honor saved-miss share auto-disable gate when lookahead is bound. */
+    /* MobiInfer #592 + W2-2 opt-in ProMoE GoodPred(Delta): Honor saved-miss & GoodPred gates. */
     pthread_mutex_lock(&ec->mu);
     q4_moe_lookahead_t *la_gate = ec->lookahead;
+    const bool use_gp     = ec->promoe_gp_enabled;
+    const bool gp_enabled = !use_gp || ec->goodpred_last_dec.prefetch_enabled;
+    const bool gp_warmed  = use_gp &&
+                            (ec->goodpred.stat_throttles > 0ULL ||
+                             ec->goodpred.stat_ramps > 0ULL ||
+                             ec->goodpred.stat_pauses > 0ULL ||
+                             ec->goodpred.h[0].total_issued >= (uint64_t)ec->goodpred.cfg.min_samples ||
+                             ec->goodpred.h[1].total_issued >= (uint64_t)ec->goodpred.cfg.min_samples);
+    const uint32_t gp_cap = ec->goodpred_last_dec.max_cold_per_layer;
     pthread_mutex_unlock(&ec->mu);
+    if (!gp_enabled) {
+        return 0u;
+    }
     if (la_gate && q4_moe_lookahead_is_auto_disabled(la_gate)) {
         return 0u;
     }
 
     uint32_t cap = ec->prefetch_max;
+    if (gp_warmed && gp_cap > 0u && gp_cap < cap) cap = gp_cap;
     if (cap > 8u) cap = 8u;
     if ((size_t)cap > pf_limit - pflen) cap = (uint32_t)(pf_limit - pflen);
     uint16_t chosen[8];
@@ -8446,6 +9167,9 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
     uint32_t base_key = target_layer * ec->experts_per_layer;
 
     pthread_mutex_lock(&ec->mu);
+    const uint64_t cur_pass = (uint64_t)ec->cur_pass_id;
+    const uint32_t cur_lay  = ec_unpack_layer(atomic_load_explicit(&ec->cur_pass_layer_atomic, memory_order_relaxed));
+    const uint64_t tgt_pass = (target_layer < cur_lay) ? (cur_pass + 1ULL) : cur_pass;
     /* 1. Caller hints first (recent-token history / MTP / DFlash2 lookahead) */
     if (hint_experts) {
         for (uint32_t i = 0; i < n_hints && n_ch < cap; i++) {
@@ -8456,6 +9180,30 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
             bool dup = false;
             for (uint32_t j = 0; j < n_ch; j++) if (chosen[j] == eid) { dup = true; break; }
             if (!dup) chosen[n_ch++] = eid;
+        }
+    }
+    /* 1b. W2-2 SGLang#61586 (opt-in): Online co-activation cluster prior seeder (lambda=2.0). */
+    if (ec->coact_seed_enabled && n_ch < cap && ec->coact_layers && target_layer < ec->num_layers &&
+        ec->coact_layers[target_layer].total_routes > 0ULL) {
+        uint16_t coact_seed[32];
+        const uint32_t seed_lim = (ec->experts_per_layer < 32u) ? ec->experts_per_layer : 32u;
+        const uint32_t n_cs = q4_coact_greedy_cluster_seed_sparse(
+            &ec->coact_layers[target_layer], seed_lim, 2.0f, false, coact_seed, NULL);
+        uint32_t added_cs = 0u;
+        for (uint32_t i = 0u; i < n_cs && n_ch < cap; i++) {
+            const uint16_t eid = coact_seed[i];
+            if (eid >= ec->experts_per_layer) continue;
+            const uint32_t key = base_key + (uint32_t)eid;
+            if (ec->key_to_t1[key] != EC_INVALID_SLOT || ec->key_to_t2[key] != EC_INVALID_SLOT) continue;
+            bool dup = false;
+            for (uint32_t j = 0u; j < n_ch; j++) if (chosen[j] == eid) { dup = true; break; }
+            if (!dup) {
+                chosen[n_ch++] = eid;
+                added_cs++;
+            }
+        }
+        if (added_cs > 0u) {
+            ec->stat_coact_seeds_used++;
         }
     }
     /* 2. Fill remaining slots with hottest cold experts:
@@ -8519,6 +9267,9 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
                 tk->kind              = EC_TASK_UFS_TO_T2;
                 tk->is_prefetch       = 1u;
                 tk->defer_dmabuf_sync = 1u;
+                tk->edf_has_deadline  = ec->seqmoe_edf_enabled ? 1u : 0u;
+                tk->edf_target_pass   = tgt_pass;
+                tk->edf_target_layer  = target_layer;
                 tk->slot_id           = tid;
                 tk->t2_src_id         = EC_INVALID_SLOT;
                 tk->file_offset       = ec->locs[key].file_offset;
@@ -8555,6 +9306,9 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
                 tk->kind              = EC_TASK_UFS_TO_T1;
                 tk->is_prefetch       = 1u;
                 tk->defer_dmabuf_sync = 1u;
+                tk->edf_has_deadline  = ec->seqmoe_edf_enabled ? 1u : 0u;
+                tk->edf_target_pass   = tgt_pass;
+                tk->edf_target_layer  = target_layer;
                 tk->slot_id           = sid;
                 tk->t2_src_id         = EC_INVALID_SLOT;
                 tk->file_offset       = ec->locs[key].file_offset;
@@ -8584,6 +9338,13 @@ uint32_t q4_ecache_prefetch_layer(q4_expert_cache_t *ec,
             return 0u;
         }
         atomic_fetch_add_explicit(&ec->stat_prefetch_issued, n_tasks, memory_order_relaxed);
+        if (use_gp && target_layer < Q4_MDP_MAX_LAYERS) {
+            pthread_mutex_lock(&ec->mu);
+            if (ec->promoe_gp_enabled) {
+                ec->gp_issued_layer[target_layer][0] += n_tasks;
+            }
+            pthread_mutex_unlock(&ec->mu);
+        }
     }
     return n_tasks;
 }
@@ -10862,6 +11623,8 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
     const bool want_ioctl = ec_need_dmabuf_sync(ec);
 
     pthread_mutex_lock(&ec->mu);
+    const uint64_t cur_pass = (uint64_t)ec->cur_pass_id;
+    const uint32_t cur_lay  = ec_unpack_layer(atomic_load_explicit(&ec->cur_pass_layer_atomic, memory_order_relaxed));
     for (uint32_t i = 0u; i < n_cands && n_tasks < max_enq; i++) {
         const uint32_t lid = (uint32_t)cands[i].layer_id;
         const uint32_t eid = (uint32_t)cands[i].expert_id;
@@ -10883,6 +11646,7 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
         if (in_stg) continue;
         const uint32_t ci = ec->key_class[key];
         if (ci >= ec->num_classes) continue;
+        const uint64_t tgt_pass = (lid < cur_lay) ? (cur_pass + 1ULL) : cur_pass;
         bool placed = false;
 
         /* Prefer FREE T2 slots at probationary tail (preserving demand headroom!) */
@@ -10912,6 +11676,9 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
                 tk->kind              = EC_TASK_UFS_TO_T2;
                 tk->is_prefetch       = 1u;
                 tk->defer_dmabuf_sync = 1u;
+                tk->edf_has_deadline  = ec->seqmoe_edf_enabled ? 1u : 0u;
+                tk->edf_target_pass   = tgt_pass;
+                tk->edf_target_layer  = lid;
                 tk->slot_id           = tid;
                 tk->t2_src_id         = EC_INVALID_SLOT;
                 tk->file_offset       = ec->locs[key].file_offset;
@@ -10949,6 +11716,9 @@ static uint32_t ec_lookahead_enqueue_free_slots(q4_expert_cache_t *ec,
                 tk->kind              = EC_TASK_UFS_TO_T1;
                 tk->is_prefetch       = 1u;
                 tk->defer_dmabuf_sync = 1u;
+                tk->edf_has_deadline  = ec->seqmoe_edf_enabled ? 1u : 0u;
+                tk->edf_target_pass   = tgt_pass;
+                tk->edf_target_layer  = lid;
                 tk->slot_id           = sid;
                 tk->t2_src_id         = EC_INVALID_SLOT;
                 tk->file_offset       = ec->locs[key].file_offset;
@@ -10997,6 +11767,16 @@ uint32_t q4_ecache_dispatch_all_hit_lookahead(struct q4_expert_cache *ec,
     pthread_mutex_lock(&ec->mu);
     q4_moe_lookahead_t *la = ec->lookahead;
     const uint32_t stg_cnt = ec->d05_stg_count;
+    const bool use_edf     = ec->seqmoe_edf_enabled;
+    const bool use_gp      = ec->promoe_gp_enabled;
+    const q4_goodpred_decision_t gp_dec = ec->goodpred_last_dec;
+    const bool gp_warmed = use_gp &&
+                           (ec->goodpred.stat_throttles > 0ULL ||
+                            ec->goodpred.stat_ramps > 0ULL ||
+                            ec->goodpred.stat_pauses > 0ULL ||
+                            ec->goodpred.h[0].total_issued >= (uint64_t)ec->goodpred.cfg.min_samples ||
+                            ec->goodpred.h[1].total_issued >= (uint64_t)ec->goodpred.cfg.min_samples);
+    const uint64_t cur_pass = (uint64_t)ec->cur_pass_id;
     pthread_mutex_unlock(&ec->mu);
     if (!la) return 0u;
 
@@ -11005,14 +11785,19 @@ uint32_t q4_ecache_dispatch_all_hit_lookahead(struct q4_expert_cache *ec,
         q4_moe_lookahead_observe_layer(la, cur_layer, token_pos, cur_eids,
                                        cur_weights_opt, n_cur, NULL);
     }
+    if (use_gp && !gp_dec.prefetch_enabled) return 0u;
     if (cur_layer + 1u >= ec->num_layers) return 0u;
 
-    /* 2. Snapshot live resident masks for L+1 and L+2 so only cold misses are prefetched */
+    /* 2. Snapshot live resident masks for L+1 and L+2 so only cold misses are prefetched.
+     *    When GoodPred is OFF or before warmup, keep full horizon=2 (L+1 + L+2) active. */
+    const uint32_t eff_horizon = gp_warmed
+                               ? ((gp_dec.best_horizon >= 1u) ? gp_dec.best_horizon : 1u)
+                               : Q4_MDP_GP_MAX_HORIZON;
     uint8_t mask_l1[256];
     uint8_t mask_l2[256];
     q4_ecache_d05_get_resident_mask(ec, cur_layer + 1u, mask_l1);
     const uint8_t *mask_l2_ptr = NULL;
-    if (cur_layer + 2u < ec->num_layers) {
+    if (cur_layer + 2u < ec->num_layers && eff_horizon >= 2u) {
         q4_ecache_d05_get_resident_mask(ec, cur_layer + 2u, mask_l2);
         mask_l2_ptr = mask_l2;
     }
@@ -11025,36 +11810,106 @@ uint32_t q4_ecache_dispatch_all_hit_lookahead(struct q4_expert_cache *ec,
     if (out_pred) *out_pred = pred;
     if (n_tot == 0u || pred.throttled) return 0u;
 
+    /* 2b. W2-2 opt-in SeqMoE Matroid-EDF feasibility pruning + earliest-deadline ordering */
+    q4_ml_candidate_t edf_l1[Q4_ML_TOP_K];
+    q4_ml_candidate_t edf_l2[Q4_ML_TOP_K];
+    uint32_t n_l1 = 0u;
+    uint32_t n_l2 = 0u;
+
+    if (use_edf && ec->num_layers <= Q4_MDP_MAX_LAYERS && ec->experts_per_layer <= Q4_MDP_MAX_EXPERTS) {
+        uint32_t b_cur_cap = Q4_ML_TOP_K;
+        if (gp_warmed && gp_dec.max_cold_per_layer > 0u && gp_dec.max_cold_per_layer < b_cur_cap) {
+            b_cur_cap = gp_dec.max_cold_per_layer;
+        }
+        pthread_mutex_lock(&ec->mu);
+        (void)q4_edf_sched_advance_layer(&ec->edf_sched, cur_pass, cur_layer, b_cur_cap, 0.0f);
+        q4_edf_sched_set_horizon(&ec->edf_sched, eff_horizon);
+        for (uint32_t i = 0u; i < pred.n_l1; i++) {
+            const uint32_t lid = (uint32_t)pred.l1_cands[i].layer_id;
+            const uint16_t eid = pred.l1_cands[i].expert_id;
+            if (lid != cur_layer + 1u || eid >= ec->experts_per_layer) continue;
+            const uint32_t key = lid * ec->experts_per_layer + (uint32_t)eid;
+            float conf = pred.l1_cands[i].score;
+            if (conf > 0.0f && conf < ec->edf_sched.cfg.min_confidence) conf = ec->edf_sched.cfg.min_confidence;
+            (void)q4_edf_sched_submit(&ec->edf_sched, cur_pass, lid, eid, conf,
+                                      (key < ec->num_experts_total && ec->locs) ? ec->locs[key].aligned_size : 0u);
+        }
+        if (eff_horizon >= 2u && cur_layer + 2u < ec->num_layers) {
+            for (uint32_t i = 0u; i < pred.n_l2; i++) {
+                const uint32_t lid = (uint32_t)pred.l2_cands[i].layer_id;
+                const uint16_t eid = pred.l2_cands[i].expert_id;
+                if (lid != cur_layer + 2u || eid >= ec->experts_per_layer) continue;
+                const uint32_t key = lid * ec->experts_per_layer + (uint32_t)eid;
+                float conf = pred.l2_cands[i].score;
+                if (conf > 0.0f && conf < ec->edf_sched.cfg.min_confidence) conf = ec->edf_sched.cfg.min_confidence;
+                (void)q4_edf_sched_submit(&ec->edf_sched, cur_pass, lid, eid, conf,
+                                          (key < ec->num_experts_total && ec->locs) ? ec->locs[key].aligned_size : 0u);
+            }
+        }
+        q4_edf_prefetch_task_t et;
+        const bool dem_now = (atomic_load_explicit(&ec->demand_active, memory_order_acquire) > 0u);
+        while (q4_edf_sched_pop(&ec->edf_sched, dem_now, 0u, &et)) {
+            q4_ml_candidate_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.layer_id  = (uint16_t)et.target_layer;
+            mc.expert_id = et.expert_id;
+            mc.score     = et.confidence;
+            if (et.target_layer == cur_layer + 1u && n_l1 < Q4_ML_TOP_K) {
+                edf_l1[n_l1++] = mc;
+            } else if (et.target_layer == cur_layer + 2u && n_l2 < Q4_ML_TOP_K) {
+                edf_l2[n_l2++] = mc;
+            }
+        }
+        pthread_mutex_unlock(&ec->mu);
+    } else {
+        for (uint32_t i = 0u; i < pred.n_l1 && n_l1 < Q4_ML_TOP_K; i++) edf_l1[n_l1++] = pred.l1_cands[i];
+        if (eff_horizon >= 2u && cur_layer + 2u < ec->num_layers) {
+            for (uint32_t i = 0u; i < pred.n_l2 && n_l2 < Q4_ML_TOP_K; i++) edf_l2[n_l2++] = pred.l2_cands[i];
+        }
+    }
+    if (n_l1 == 0u && n_l2 == 0u) return 0u;
+
     /* 3. Prefer non-evicting dedicated staging ring (d05_stg) when attached;
      *    note q4_ecache_d05_enqueue() expires staging slots from other layers, so
      *    route L+1 to d05_stg (and L+2 to free T2/T1 slots), or route L+2 directly
      *    to d05_stg when L+1 is already 100% resident in RAM! */
-    uint32_t dispatched = 0u;
+    uint32_t disp_l1 = 0u;
+    uint32_t disp_l2 = 0u;
     if (stg_cnt > 0u) {
-        if (pred.n_l1 > 0u) {
+        if (n_l1 > 0u) {
             uint16_t eids_l1[Q4_ML_TOP_K];
-            for (uint32_t i = 0u; i < pred.n_l1; i++) eids_l1[i] = pred.l1_cands[i].expert_id;
-            dispatched += q4_ecache_d05_enqueue(ec, cur_layer + 1u, eids_l1, pred.n_l1);
-            if (pred.n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
-                dispatched += ec_lookahead_enqueue_free_slots(ec, pred.l2_cands, pred.n_l2);
+            for (uint32_t i = 0u; i < n_l1; i++) eids_l1[i] = edf_l1[i].expert_id;
+            disp_l1 = q4_ecache_d05_enqueue(ec, cur_layer + 1u, eids_l1, n_l1);
+            if (n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
+                disp_l2 = ec_lookahead_enqueue_free_slots(ec, edf_l2, n_l2);
             }
-        } else if (pred.n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
+        } else if (n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
             uint16_t eids_l2[Q4_ML_TOP_K];
-            for (uint32_t i = 0u; i < pred.n_l2; i++) eids_l2[i] = pred.l2_cands[i].expert_id;
-            dispatched += q4_ecache_d05_enqueue(ec, cur_layer + 2u, eids_l2, pred.n_l2);
+            for (uint32_t i = 0u; i < n_l2; i++) eids_l2[i] = edf_l2[i].expert_id;
+            disp_l2 = q4_ecache_d05_enqueue(ec, cur_layer + 2u, eids_l2, n_l2);
         }
-        return dispatched;
+    } else {
+        if (n_l1 > 0u) {
+            disp_l1 = ec_lookahead_enqueue_free_slots(ec, edf_l1, n_l1);
+        }
+        if (n_l2 > 0u && cur_layer + 2u < ec->num_layers) {
+            disp_l2 = ec_lookahead_enqueue_free_slots(ec, edf_l2, n_l2);
+        }
     }
 
-    q4_ml_candidate_t combined[Q4_ML_TOP_K * 2u];
-    uint32_t nc = 0u;
-    for (uint32_t i = 0u; i < pred.n_l1 && nc < (Q4_ML_TOP_K * 2u); i++) {
-        combined[nc++] = pred.l1_cands[i];
+    if (use_gp && (disp_l1 > 0u || disp_l2 > 0u)) {
+        pthread_mutex_lock(&ec->mu);
+        if (ec->promoe_gp_enabled) {
+            if (disp_l1 > 0u && (cur_layer + 1u) < Q4_MDP_MAX_LAYERS) {
+                ec->gp_issued_layer[cur_layer + 1u][0] += disp_l1;
+            }
+            if (disp_l2 > 0u && (cur_layer + 2u) < Q4_MDP_MAX_LAYERS) {
+                ec->gp_issued_layer[cur_layer + 2u][1] += disp_l2;
+            }
+        }
+        pthread_mutex_unlock(&ec->mu);
     }
-    for (uint32_t i = 0u; i < pred.n_l2 && nc < (Q4_ML_TOP_K * 2u); i++) {
-        combined[nc++] = pred.l2_cands[i];
-    }
-    return ec_lookahead_enqueue_free_slots(ec, combined, nc);
+    return disp_l1 + disp_l2;
 }
 
 int q4_ecache_read_cold_misses_subchunked(struct q4_expert_cache *ec,
@@ -11135,15 +11990,13 @@ void q4_ecache_set_adapmoe_enabled(q4_expert_cache_t *ec, bool enable) {
     if (!ec) return;
     pthread_mutex_lock(&ec->mu);
     ec->adapmoe.enabled = enable;
-    if (enable) ec_adapmoe_recompute_floors_locked(ec);
     pthread_mutex_unlock(&ec->mu);
+    if (enable) ec_adapmoe_recompute_floors_unlocked(ec, true, false);
 }
 
 void q4_ecache_adapmoe_recompute_floors(q4_expert_cache_t *ec) {
     if (!ec) return;
-    pthread_mutex_lock(&ec->mu);
-    ec_adapmoe_recompute_floors_locked(ec);
-    pthread_mutex_unlock(&ec->mu);
+    ec_adapmoe_recompute_floors_unlocked(ec, true, false);
 }
 
 void q4_ecache_get_v41_policy_stats(const q4_expert_cache_t *ec,
@@ -12007,4 +12860,223 @@ uint32_t q4_ecache_reslice_t1_zipf(q4_expert_cache_t *ec,
     }
     pthread_mutex_unlock(&ec->mu);
     return cur_slot;
+}
+
+/* ============================================================================
+ * Engine v4.2.1 Wave-2 (W2-2): Live AdapMoE DP + SeqMoE Matroid-EDF + ProMoE
+ * GoodPred(Delta) + SGLang#61586 CoAct + M1.6 Host Bank A/B Pinning +
+ * Policy #1 8 GB Minimum Viable T1_exp Floor vs Auto-n_ctx Crossover Guard
+ * ============================================================================ */
+
+void q4_ecache_get_w2_moe_stats(const struct q4_expert_cache *ec,
+                                q4_ecache_w2_moe_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ec) return;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    out->w2_enabled_flags          = (ec->adapmoe_dp_enabled ? Q4_EC_W2_FLAG_ADAPMOE_DP : 0u)
+                                   | (ec->seqmoe_edf_enabled ? Q4_EC_W2_FLAG_SEQMOE_EDF : 0u)
+                                   | (ec->promoe_gp_enabled  ? Q4_EC_W2_FLAG_PROMOE_GP  : 0u)
+                                   | (ec->coact_seed_enabled ? Q4_EC_W2_FLAG_COACT_SEED : 0u);
+    out->dp_knapsack_solves        = ec->adapmoe.stat_dp_solves;
+    out->dp_last_expected_miss     = ec->adapmoe.last_dp_expected_miss;
+    out->dp_last_uniform_miss      = ec->adapmoe.last_dp_uniform_miss;
+    out->dp_last_total_assigned    = ec->adapmoe.last_dp_total_assigned;
+
+    out->edf_submitted             = ec->edf_sched.stats.submitted;
+    out->edf_enqueued              = ec->edf_sched.stats.enqueued;
+    out->edf_matroid_pruned        = ec->edf_sched.stats.matroid_pruned;
+    out->edf_stale_aborted         = ec->edf_sched.stats.stale_aborted_zero_io +
+                                     atomic_load_explicit(&ec->stat_edf_worker_stale_aborts,
+                                                          memory_order_relaxed);
+    out->edf_popped                = ec->edf_sched.stats.popped_edf;
+
+    out->goodpred_horizon          = ec->goodpred_last_dec.best_horizon;
+    out->goodpred_max_cold         = ec->goodpred_last_dec.max_cold_per_layer;
+    out->goodpred_paused           = ec->goodpred.paused;
+    out->goodpred_score            = ec->goodpred_last_dec.goodpred_score;
+    out->goodpred_pauses           = ec->goodpred.stat_pauses;
+    out->goodpred_switches         = ec->goodpred.stat_horizon_switches;
+    for (uint32_t h = 0u; h < Q4_MDP_GP_MAX_HORIZON; h++) {
+        out->goodpred_h_issued[h]  = ec->goodpred.h[h].total_issued;
+    }
+
+    out->coact_observations        = ec->stat_coact_observations;
+    out->coact_seeds_used          = ec->stat_coact_seeds_used;
+
+    out->bank_ab_enabled           = ec->bank_ab_pin_enabled;
+    out->bank_ab_pinned            = ec->stat_bank_ab_pinned;
+    out->bank_ab_buddy_skips       = ec->stat_bank_ab_buddy_skips;
+    out->bank_ab_quiescent_reclaims = ec->stat_bank_ab_quiescent_reclaims;
+
+    out->t1_nctx_guard_triggers    = ec->stat_t1_nctx_guard_triggers;
+    out->t1_min_viable_slots       = ec->t1_min_viable_slots;
+    pthread_mutex_unlock(&m->mu);
+}
+
+void q4_ecache_set_w2_moe_flags(struct q4_expert_cache *ec, uint32_t flags) {
+    if (!ec) return;
+    const uint32_t masked = flags & Q4_EC_W2_FLAG_ALL;
+    const bool want_dp    = (masked & Q4_EC_W2_FLAG_ADAPMOE_DP) != 0u;
+    const bool want_edf   = (masked & Q4_EC_W2_FLAG_SEQMOE_EDF) != 0u;
+    const bool want_gp    = (masked & Q4_EC_W2_FLAG_PROMOE_GP)  != 0u;
+    const bool want_coact = (masked & Q4_EC_W2_FLAG_COACT_SEED) != 0u;
+    /* Preserve strict lock order dp_mu -> ec->mu while lazily allocating DP/CoAct buffers! */
+    if (ec->adapmoe.dp_mu_init) pthread_mutex_lock(&ec->adapmoe.dp_mu);
+    pthread_mutex_lock(&ec->mu);
+    if (want_dp && ec->num_layers <= Q4_MDP_MAX_LAYERS && ec->experts_per_layer <= Q4_MDP_MAX_EXPERTS) {
+        if (!ec->adapmoe.dp_ws) {
+            ec->adapmoe.dp_ws = (q4_dp_knapsack_ws_t *)calloc(1u, sizeof(q4_dp_knapsack_ws_t));
+        }
+        if (!ec->adapmoe.dp_freq_buf) {
+            ec->adapmoe.dp_freq_buf = (float *)calloc(
+                (size_t)ec->num_layers * (size_t)ec->experts_per_layer, sizeof(float));
+        }
+    }
+    if (want_coact && !ec->coact_layers &&
+        ec->num_layers <= Q4_MDP_MAX_LAYERS && ec->experts_per_layer <= Q4_MDP_MAX_EXPERTS) {
+        ec->coact_layers = (q4_coact_layer_t *)calloc((size_t)ec->num_layers, sizeof(q4_coact_layer_t));
+        if (ec->coact_layers) {
+            for (uint32_t cl_i = 0u; cl_i < ec->num_layers; cl_i++) {
+                q4_coact_layer_init(&ec->coact_layers[cl_i], ec->experts_per_layer);
+            }
+        }
+    }
+    ec->adapmoe_dp_enabled = want_dp;
+    ec->seqmoe_edf_enabled = want_edf;
+    ec->promoe_gp_enabled  = want_gp;
+    ec->coact_seed_enabled = want_coact;
+    pthread_mutex_unlock(&ec->mu);
+    if (ec->adapmoe.dp_mu_init) pthread_mutex_unlock(&ec->adapmoe.dp_mu);
+}
+
+uint32_t q4_ecache_get_w2_moe_flags(const struct q4_expert_cache *ec) {
+    if (!ec) return 0u;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    const uint32_t f = (ec->adapmoe_dp_enabled ? Q4_EC_W2_FLAG_ADAPMOE_DP : 0u)
+                     | (ec->seqmoe_edf_enabled ? Q4_EC_W2_FLAG_SEQMOE_EDF : 0u)
+                     | (ec->promoe_gp_enabled  ? Q4_EC_W2_FLAG_PROMOE_GP  : 0u)
+                     | (ec->coact_seed_enabled ? Q4_EC_W2_FLAG_COACT_SEED : 0u);
+    pthread_mutex_unlock(&m->mu);
+    return f;
+}
+
+void q4_ecache_set_bank_ab_pin_enabled(struct q4_expert_cache *ec, bool enable) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    ec->bank_ab_pin_enabled = enable;
+    pthread_mutex_unlock(&ec->mu);
+}
+
+bool q4_ecache_get_bank_ab_pin_enabled(const struct q4_expert_cache *ec) {
+    if (!ec) return false;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    const bool en = ec->bank_ab_pin_enabled;
+    pthread_mutex_unlock(&m->mu);
+    return en;
+}
+
+void q4_ecache_get_goodpred_decision(const struct q4_expert_cache *ec,
+                                     q4_goodpred_decision_t *out_dec) {
+    if (!out_dec) return;
+    memset(out_dec, 0, sizeof(*out_dec));
+    if (!ec) return;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    *out_dec = ec->goodpred_last_dec;
+    pthread_mutex_unlock(&m->mu);
+}
+
+uint32_t q4_ecache_seed_layer_coact_cluster(const struct q4_expert_cache *ec,
+                                            uint32_t layer_id,
+                                            uint32_t seed_cap,
+                                            float lambda_coact,
+                                            uint16_t *out_seed,
+                                            float *out_scores_opt) {
+    if (!ec || !out_seed || seed_cap == 0u || layer_id >= ec->num_layers) return 0u;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    uint32_t n_written = 0u;
+    pthread_mutex_lock(&m->mu);
+    if (ec->coact_layers && ec->coact_layers[layer_id].total_routes > 0ULL) {
+        n_written = q4_coact_greedy_cluster_seed_sparse(
+            &ec->coact_layers[layer_id], seed_cap, lambda_coact, false, out_seed, out_scores_opt);
+        if (n_written > 0u) {
+            m->stat_coact_seeds_used++;
+        }
+    } else if (ec->key_freq && ec->experts_per_layer > 0u) {
+        /* Cold-start fallback before co-activation routes accumulate: rank by key_freq. */
+        const uint32_t ne = ec->experts_per_layer;
+        const uint32_t base = layer_id * ne;
+        const uint32_t cap = (seed_cap < ne) ? seed_cap : ne;
+        uint8_t used[Q4_MDP_MAX_EXPERTS];
+        memset(used, 0, sizeof(used));
+        const uint32_t lim = (ne <= Q4_MDP_MAX_EXPERTS) ? ne : Q4_MDP_MAX_EXPERTS;
+        for (uint32_t s = 0u; s < cap && s < lim; s++) {
+            uint64_t best_f = 0ULL;
+            uint32_t best_e = UINT32_MAX;
+            for (uint32_t e = 0u; e < lim; e++) {
+                if (used[e]) continue;
+                const uint64_t f = ec->key_freq[base + e];
+                if (f > best_f) {
+                    best_f = f;
+                    best_e = e;
+                }
+            }
+            if (best_e == UINT32_MAX) break;
+            used[best_e] = 1u;
+            out_seed[n_written] = (uint16_t)best_e;
+            if (out_scores_opt) out_scores_opt[n_written] = (float)best_f;
+            n_written++;
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+    return n_written;
+}
+
+int q4_ecache_plan_8gb_t1_nctx_guard(struct q4_expert_cache *ec,
+                                     uint32_t ram_budget_mb,
+                                     uint64_t effective_budget_bytes,
+                                     double sys_mem_total_mb,
+                                     uint64_t available_pool_bytes,
+                                     uint32_t requested_n_ctx,
+                                     uint32_t kv_bytes_per_tok,
+                                     bool explicit_n_ctx_override,
+                                     q4_t1_exp_floor_plan_t *out_plan) {
+    if (!ec || !out_plan) return -1;
+    pthread_mutex_lock(&ec->mu);
+    uint64_t sum_bytes = 0ULL;
+    uint64_t sum_slots = 0ULL;
+    for (uint32_t c = 0u; c < ec->num_classes && c < EC_MAX_CLASSES; c++) {
+        if (ec->t1_cls[c].total_slots > 0u && ec->t1_cls[c].stride_bytes > 0u) {
+            sum_bytes += (uint64_t)ec->t1_cls[c].total_slots * (uint64_t)ec->t1_cls[c].stride_bytes;
+            sum_slots += (uint64_t)ec->t1_cls[c].total_slots;
+        }
+    }
+    uint32_t avg_stride = (sum_slots > 0ULL) ? (uint32_t)(sum_bytes / sum_slots) : ec->slot_stride_bytes;
+    if (avg_stride == 0u) avg_stride = 524288u;
+
+    q4_t1_exp_floor_cfg_t cfg;
+    q4_t1_exp_floor_cfg_default(&cfg, ec->num_layers, ec->experts_per_layer, avg_stride);
+    const int rc = q4_t1_exp_floor_plan(&cfg,
+                                        ram_budget_mb,
+                                        effective_budget_bytes,
+                                        sys_mem_total_mb,
+                                        available_pool_bytes,
+                                        requested_n_ctx,
+                                        kv_bytes_per_tok,
+                                        explicit_n_ctx_override,
+                                        out_plan);
+    if (rc == 0) {
+        ec->t1_min_viable_slots = (out_plan->required_t1_floor_bytes > 0ULL && avg_stride > 0u)
+                                ? (uint32_t)(out_plan->required_t1_floor_bytes / (uint64_t)avg_stride)
+                                : 0u;
+        if (out_plan->guard_triggered) {
+            ec->stat_t1_nctx_guard_triggers++;
+        }
+    }
+    pthread_mutex_unlock(&ec->mu);
+    return rc;
 }

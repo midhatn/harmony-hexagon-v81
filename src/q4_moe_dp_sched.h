@@ -446,6 +446,135 @@ uint32_t q4_ssam_compute_qsa_pin_pages(q4_ssam_nll_ctrl_t *c,
                                        uint32_t local_window_tokens,
                                        q4_ssam_qsa_pin_t *out_pin);
 
+/* =========================================================================
+ * 6. 8 GB Minimum Viable T1_exp Floor vs Auto-n_ctx Crossover Guard
+ *    (ollama#21038 + #20883 Policy #1)
+ *
+ * Ensures long-context auto-n_ctx on 8 GB (and tight 12 GB) mobile RAM
+ * budgets never starves resident MoE Tier-1 experts below their thrashing
+ * cliff. Strictly zero mutation on 16 GB flagships or explicit user n_ctx!
+ * ========================================================================= */
+
+#define Q4_MDP_LOW_RAM_8GB_MB        3200u
+#define Q4_MDP_LOW_RAM_12GB_MB       4608u
+#define Q4_MDP_MIN_EXP_PER_LAYER_8GB   16u
+#define Q4_MDP_MIN_EXP_PER_LAYER_12GB  20u
+
+typedef struct q4_t1_exp_floor_cfg {
+    uint32_t num_layers;               /* MoE layers (e.g. 40 for Qwen4-35B-A3B) */
+    uint32_t experts_per_layer;        /* Experts per layer (e.g. 256) */
+    uint32_t avg_expert_stride_bytes;  /* Mean 4 KiB-aligned expert slot bytes */
+    uint32_t min_experts_per_layer_8gb;/* Minimum viable slots/layer on 8 GB (def 16) */
+    uint32_t min_experts_per_layer_12gb;/* Minimum viable slots/layer on 12 GB (def 20) */
+    uint64_t min_t1_bytes_override;    /* Optional explicit T1_exp floor bytes (0 => auto) */
+    uint32_t max_t1_pool_pct;          /* Cap T1 floor % of shared pool (def 75, <= 90) */
+    uint32_t min_n_ctx_8gb;            /* Minimum auto-n_ctx preserved on 8 GB (def 2048) */
+    uint32_t min_n_ctx_12gb;           /* Minimum auto-n_ctx preserved on 12 GB (def 4096) */
+    uint32_t kv_page_tokens;           /* KV page alignment in tokens (def 64) */
+} q4_t1_exp_floor_cfg_t;
+
+typedef struct q4_t1_exp_floor_plan {
+    uint32_t ram_tier_gb;              /* Classified tier: 8, 12, or 16 */
+    uint32_t requested_n_ctx;          /* Caller-requested n_ctx */
+    uint32_t effective_n_ctx;          /* Guarded n_ctx (== requested on 16 GB / explicit) */
+    uint64_t required_t1_floor_bytes;  /* Minimum viable T1_exp floor bytes */
+    uint64_t protected_t1_bytes;       /* Resulting T1_exp bytes after KV reservation */
+    uint32_t protected_t1_slots;       /* Resulting T1_exp slots (protected_t1_bytes / stride) */
+    uint64_t kv_bytes_trimmed;         /* Bytes reclaimed from auto-n_ctx to protect T1_exp */
+    bool     guard_triggered;          /* true iff auto-n_ctx was trimmed to save T1_exp */
+    bool     thrash_cliff_avoided;     /* true iff T1_exp would have dropped below floor */
+} q4_t1_exp_floor_plan_t;
+
+void q4_t1_exp_floor_cfg_default(q4_t1_exp_floor_cfg_t *cfg,
+                                 uint32_t num_layers,
+                                 uint32_t experts_per_layer,
+                                 uint32_t avg_expert_stride_bytes);
+
+int  q4_t1_exp_floor_plan(const q4_t1_exp_floor_cfg_t *cfg,
+                          uint32_t ram_budget_mb,
+                          uint64_t effective_budget_bytes,
+                          double sys_mem_total_mb,
+                          uint64_t available_pool_bytes,
+                          uint32_t requested_n_ctx,
+                          uint32_t kv_bytes_per_tok,
+                          bool explicit_n_ctx_override,
+                          q4_t1_exp_floor_plan_t *out);
+
+/* =========================================================================
+ * 7. Wave-2 Live q4_expert_cache_t Integration APIs & Telemetry
+ *    (Implemented in src/expert_cache.c; forward-declared opaque handle)
+ * ========================================================================= */
+
+struct q4_expert_cache;
+
+/* Opt-in Wave-2 MoE scheduler feature bitmask (ALL default OFF -> 100% Wave C1 parity;
+ * enable via HARMONY_MOE_DP_SCHED=1, per-feature env vars, or q4_ecache_set_w2_moe_flags()). */
+#define Q4_EC_W2_FLAG_ADAPMOE_DP   (1u << 0)  /* HARMONY_ADAPMOE_DP=1 */
+#define Q4_EC_W2_FLAG_SEQMOE_EDF   (1u << 1)  /* HARMONY_SEQMOE_EDF=1 */
+#define Q4_EC_W2_FLAG_PROMOE_GP    (1u << 2)  /* HARMONY_PROMOE_GP=1  */
+#define Q4_EC_W2_FLAG_COACT_SEED   (1u << 3)  /* HARMONY_COACT_SEED=1 */
+#define Q4_EC_W2_FLAG_ALL          (Q4_EC_W2_FLAG_ADAPMOE_DP | Q4_EC_W2_FLAG_SEQMOE_EDF | \
+                                    Q4_EC_W2_FLAG_PROMOE_GP  | Q4_EC_W2_FLAG_COACT_SEED)
+
+typedef struct q4_ecache_w2_moe_stats {
+    /* Active opt-in Wave-2 feature bitmask (Q4_EC_W2_FLAG_*) */
+    uint32_t w2_enabled_flags;
+    /* AdapMoE Bellman DP Knapsack */
+    uint64_t dp_knapsack_solves;
+    float    dp_last_expected_miss;
+    float    dp_last_uniform_miss;
+    uint32_t dp_last_total_assigned;
+    /* SeqMoE Matroid-EDF Prefetch Scheduler */
+    uint64_t edf_submitted;
+    uint64_t edf_enqueued;
+    uint64_t edf_matroid_pruned;
+    uint64_t edf_stale_aborted;
+    uint64_t edf_popped;
+    /* ProMoE GoodPred(Delta) Closed-Loop Auto-Tuner */
+    uint32_t goodpred_horizon;
+    uint32_t goodpred_max_cold;
+    bool     goodpred_paused;
+    float    goodpred_score;
+    uint64_t goodpred_pauses;
+    uint64_t goodpred_switches;
+    uint64_t goodpred_h_issued[Q4_MDP_GP_MAX_HORIZON];
+    /* SGLang#61586 Co-Activation Cluster Prior Seeder */
+    uint64_t coact_observations;
+    uint64_t coact_seeds_used;
+    /* M1.6 Host Bank A/B Miss-Wave Pinning */
+    bool     bank_ab_enabled;
+    uint64_t bank_ab_pinned;
+    uint64_t bank_ab_buddy_skips;
+    uint64_t bank_ab_quiescent_reclaims;
+    /* Policy #1: 8 GB T1_exp Floor vs Auto-n_ctx Crossover Guard */
+    uint64_t t1_nctx_guard_triggers;
+    uint32_t t1_min_viable_slots;
+} q4_ecache_w2_moe_stats_t;
+
+void     q4_ecache_get_w2_moe_stats(const struct q4_expert_cache *ec,
+                                    q4_ecache_w2_moe_stats_t *out);
+void     q4_ecache_set_w2_moe_flags(struct q4_expert_cache *ec, uint32_t flags);
+uint32_t q4_ecache_get_w2_moe_flags(const struct q4_expert_cache *ec);
+void     q4_ecache_set_bank_ab_pin_enabled(struct q4_expert_cache *ec, bool enable);
+bool     q4_ecache_get_bank_ab_pin_enabled(const struct q4_expert_cache *ec);
+void     q4_ecache_get_goodpred_decision(const struct q4_expert_cache *ec,
+                                         q4_goodpred_decision_t *out_dec);
+uint32_t q4_ecache_seed_layer_coact_cluster(const struct q4_expert_cache *ec,
+                                            uint32_t layer_id,
+                                            uint32_t seed_cap,
+                                            float lambda_coact,
+                                            uint16_t *out_seed,
+                                            float *out_scores_opt);
+int      q4_ecache_plan_8gb_t1_nctx_guard(struct q4_expert_cache *ec,
+                                          uint32_t ram_budget_mb,
+                                          uint64_t effective_budget_bytes,
+                                          double sys_mem_total_mb,
+                                          uint64_t available_pool_bytes,
+                                          uint32_t requested_n_ctx,
+                                          uint32_t kv_bytes_per_tok,
+                                          bool explicit_n_ctx_override,
+                                          q4_t1_exp_floor_plan_t *out_plan);
+
 #ifdef __cplusplus
 }
 #endif

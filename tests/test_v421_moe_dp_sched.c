@@ -5,6 +5,9 @@
  * test_v421_moe_dp_sched.c - Exhaustive unit, brute-force oracle, performance,
  *                            and adversarial fuzz tests for q4_moe_dp_sched.{h,c}.
  */
+#if defined(Q4_MDP_LIVE_ECACHE_TESTS) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "q4_moe_dp_sched.h"
 
 #include <float.h>
@@ -15,6 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef Q4_MDP_LIVE_ECACHE_TESTS
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include "q4_moe_lookahead.h"
+#include "q4_runtime.h"
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -240,11 +252,11 @@ static void test_dp_knapsack_oracle_and_perf(void) {
         CHECK((double)steep_sum / (double)steep_cnt < (double)flat_sum / (double)flat_cnt,
               "40Lx256E DP sheds slots from steep-Zipf layers to flatter mid layers");
 #if defined(__has_feature)
-#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#  if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer) || __has_feature(thread_sanitizer)
 #    define TEST_M2_HAS_SAN 1
 #  endif
 #endif
-#if !defined(TEST_M2_HAS_SAN) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || !defined(__OPTIMIZE__))
+#if !defined(TEST_M2_HAS_SAN) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__SANITIZE_THREAD__) || !defined(__OPTIMIZE__))
 #  define TEST_M2_HAS_SAN 1
 #endif
 #if defined(TEST_M2_HAS_SAN)
@@ -908,8 +920,905 @@ static void test_r1_audit_regressions(void) {
     }
 }
 
+/* =========================================================================
+ * Suite 10: 8 GB Minimum Viable T1_exp Floor vs Auto-n_ctx Crossover Guard
+ *           (ollama#21038 + #20883 Policy #1)
+ * ========================================================================= */
+
+static void test_8gb_t1_exp_floor_nctx_guard(void) {
+    printf("[S10] Policy #1: 8 GB Minimum Viable T1_exp Floor vs Auto-n_ctx Guard\n");
+
+    q4_t1_exp_floor_cfg_t cfg;
+    q4_t1_exp_floor_cfg_default(&cfg, 40u, 256u, 768u * 1024u);
+    q4_t1_exp_floor_plan_t pl;
+
+    /* 1. Invalid args fail cleanly */
+    CHECK(q4_t1_exp_floor_plan(NULL, 2800u, 0ULL, 8192.0, 1024ULL << 20, 65536u, 16384u, false, &pl) != 0 &&
+          q4_t1_exp_floor_plan(&cfg, 2800u, 0ULL, 8192.0, 1024ULL << 20, 65536u, 16384u, false, NULL) != 0,
+          "Policy #1 rejects NULL cfg/out");
+
+    /* 2. 8 GB thrash-cliff trigger: 1024 MiB shared pool, 65536 auto-n_ctx x 16 KiB/tok = 1024 MiB KV
+     *    would starve T1_exp to 0 slots -> guard trims auto-n_ctx and protects >= 640 T1 slots (480 MiB)! */
+    const uint64_t pool_1g = 1024ULL << 20;
+    CHECK(q4_t1_exp_floor_plan(&cfg, 2800u, 0ULL, 8192.0, pool_1g, 65536u, 16384u, false, &pl) == 0 &&
+          pl.ram_tier_gb == 8u &&
+          pl.guard_triggered && pl.thrash_cliff_avoided &&
+          pl.required_t1_floor_bytes == (40ULL * 16ULL * 768ULL * 1024ULL) &&
+          pl.protected_t1_bytes >= pl.required_t1_floor_bytes &&
+          pl.protected_t1_slots >= 640u &&
+          pl.effective_n_ctx >= 2048u && pl.effective_n_ctx < 65536u &&
+          (pl.effective_n_ctx % 64u) == 0u &&
+          pl.kv_bytes_trimmed > 0ULL,
+          "Policy #1 8 GB cliff guard trims auto-n_ctx to protect >= 640 T1_exp slots (480 MiB)");
+
+    /* 3. 8 GB short context (no starvation): 4096 tok x 16 KiB = 64 MiB KV leaves 960 MiB T1 -> 0 trim! */
+    CHECK(q4_t1_exp_floor_plan(&cfg, 2800u, 0ULL, 8192.0, pool_1g, 4096u, 16384u, false, &pl) == 0 &&
+          pl.ram_tier_gb == 8u && !pl.guard_triggered && !pl.thrash_cliff_avoided &&
+          pl.effective_n_ctx == 4096u && pl.kv_bytes_trimmed == 0ULL &&
+          pl.protected_t1_bytes == pool_1g - (4096ULL * 16384ULL),
+          "Policy #1 8 GB short-context leaves auto-n_ctx untouched when T1_exp exceeds floor");
+
+    /* 4. 12 GB tight budget: protects 40*20 = 800 T1 slots (600 MiB) and keeps n_ctx >= 4096 */
+    const uint64_t pool_1200m = 1200ULL << 20;
+    CHECK(q4_t1_exp_floor_plan(&cfg, 4096u, 0ULL, 12288.0, pool_1200m, 65536u, 16384u, false, &pl) == 0 &&
+          pl.ram_tier_gb == 12u && pl.guard_triggered &&
+          pl.protected_t1_slots >= 800u &&
+          pl.effective_n_ctx >= 4096u && pl.effective_n_ctx < 65536u &&
+          (pl.effective_n_ctx % 64u) == 0u,
+          "Policy #1 12 GB tight budget protects >= 800 T1_exp slots & >= 4096 n_ctx");
+
+    /* 5. 16 GB flagship: ZERO mutation regardless of n_ctx! */
+    CHECK(q4_t1_exp_floor_plan(&cfg, 0u, 0ULL, 16384.0, pool_1g, 131072u, 16384u, false, &pl) == 0 &&
+          pl.ram_tier_gb == 16u && !pl.guard_triggered && !pl.thrash_cliff_avoided &&
+          pl.effective_n_ctx == 131072u && pl.kv_bytes_trimmed == 0ULL,
+          "Policy #1 16 GB flagship never mutates n_ctx");
+
+    /* 6. Explicit user --n-ctx override on 8 GB: ZERO mutation! */
+    CHECK(q4_t1_exp_floor_plan(&cfg, 2800u, 0ULL, 8192.0, pool_1g, 65536u, 16384u, true, &pl) == 0 &&
+          pl.ram_tier_gb == 8u && !pl.guard_triggered && !pl.thrash_cliff_avoided &&
+          pl.effective_n_ctx == 65536u && pl.kv_bytes_trimmed == 0ULL,
+          "Policy #1 explicit user --n-ctx override never mutated even on 8 GB");
+
+    /* 7. Extreme tight 8 GB pool still preserves min_n_ctx_8gb = 2048 */
+    const uint64_t pool_256m = 256ULL << 20;
+    CHECK(q4_t1_exp_floor_plan(&cfg, 2800u, 0ULL, 8192.0, pool_256m, 16384u, 32768u, false, &pl) == 0 &&
+          pl.guard_triggered && pl.effective_n_ctx == 2048u &&
+          pl.protected_t1_bytes == (pool_256m - (2048ULL * 32768ULL)),
+          "Policy #1 preserves min_n_ctx_8gb=2048 under extreme 256 MiB pool");
+
+    /* 8. Extreme overflow & NaN safety */
+    q4_t1_exp_floor_cfg_t ocfg = cfg;
+    ocfg.num_layers              = UINT32_MAX;
+    ocfg.avg_expert_stride_bytes = 4096u;
+    CHECK(q4_t1_exp_floor_plan(&ocfg, 0u, 2800ULL << 20, NAN, UINT64_MAX,
+                               UINT32_MAX, UINT32_MAX, false, &pl) == 0 &&
+          pl.ram_tier_gb == 8u && pl.effective_n_ctx <= UINT32_MAX,
+          "Policy #1 overflow & NaN inputs stay finite and UB-free");
+}
+
+#ifdef Q4_MDP_LIVE_ECACHE_TESTS
+
+static int w2_create_mock_weights(const char *path,
+                                  uint32_t n_layers,
+                                  uint32_t n_exp,
+                                  uint32_t exp_sz,
+                                  q4_expert_loc_t *out_locs) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    uint8_t *buf = (uint8_t *)malloc(exp_sz);
+    if (!buf) { close(fd); return -1; }
+    uint64_t off = 0ULL;
+    for (uint32_t l = 0u; l < n_layers; l++) {
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            const uint32_t k = l * n_exp + e;
+            const uint8_t pat = (uint8_t)(((l * 31u + e * 7u + 13u) & 0xFEu) | 1u);
+            memset(buf, pat, exp_sz);
+            buf[0] = (uint8_t)(l & 0xFFu);
+            buf[1] = (uint8_t)(e & 0xFFu);
+            buf[exp_sz - 1u] = (uint8_t)(pat ^ 0x5Au);
+            if (pwrite(fd, buf, exp_sz, (off_t)off) != (ssize_t)exp_sz) {
+                free(buf);
+                close(fd);
+                return -1;
+            }
+            out_locs[k].file_offset  = off;
+            out_locs[k].byte_size    = exp_sz;
+            out_locs[k].aligned_size = exp_sz;
+            off += exp_sz;
+        }
+    }
+    free(buf);
+    close(fd);
+    return 0;
+}
+
+/* =========================================================================
+ * Suite 11: Live q4_expert_cache_t AdapMoE Bellman DP + Policy #1 Integration
+ * ========================================================================= */
+
+static void test_live_ecache_adapmoe_dp_and_policy1(void) {
+    printf("[S11] Live q4_expert_cache_t: AdapMoE Bellman DP + Policy #1 Guard\n");
+
+    char fpath[128];
+    snprintf(fpath, sizeof(fpath), "/tmp/q4_w2_s11_%d.bin", (int)getpid());
+    const uint32_t nl = 8u, ne = 64u, exp_sz = 4096u, t1_slots_n = 32u;
+    q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc((size_t)nl * ne, sizeof(*locs));
+    uint8_t *t1_mem = NULL;
+    CHECK(locs != NULL && w2_create_mock_weights(fpath, nl, ne, exp_sz, locs) == 0 &&
+          posix_memalign((void **)&t1_mem, 4096u, (size_t)t1_slots_n * exp_sz) == 0 && t1_mem != NULL,
+          "S11 setup mock 8x64 expert file + 32-slot T1 buffer");
+
+    if (locs && t1_mem) {
+        memset(t1_mem, 0, (size_t)t1_slots_n * exp_sz);
+        q4_rpc_chunk_desc_t ch;
+        memset(&ch, 0, sizeof(ch));
+        ch.host_ptr   = t1_mem;
+        ch.dsp_addr   = 0x10000000ULL;
+        ch.size_bytes = (size_t)t1_slots_n * exp_sz;
+        ch.dmabuf_fd  = -1;
+        ch.region_id  = 1u;
+
+        /* R3 Default-OFF Wave C1 Parity Check: ALL W2-2 experimental schedulers default OFF! */
+        (void)unsetenv("HARMONY_MOE_DP_SCHED");
+        (void)unsetenv("HARMONY_ADAPMOE_DP");
+        (void)unsetenv("HARMONY_SEQMOE_EDF");
+        (void)unsetenv("HARMONY_PROMOE_GP");
+        (void)unsetenv("HARMONY_COACT_SEED");
+        (void)unsetenv("HARMONY_BANK_AB_PIN");
+        {
+            q4_expert_cache_t *ec_def = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &ch, 1u, 2, NULL);
+            CHECK(ec_def != NULL && q4_ecache_get_w2_moe_flags(ec_def) == 0u &&
+                  !q4_ecache_get_bank_ab_pin_enabled(ec_def),
+                  "S11 R3 default-OFF: all W2-2 schedulers & Bank A/B default OFF (Wave C1 parity)");
+            if (ec_def) {
+                q4_expert_dispatch_entry_t de0[8];
+                const uint16_t l1_h[4] = { 0u, 1u, 2u, 3u };
+                for (uint32_t step = 0u; step < 80u; step++) {
+                    uint16_t l0_s[4];
+                    for (uint32_t j = 0u; j < 4u; j++) l0_s[j] = (uint16_t)((step * 4u + j) % 48u);
+                    if (q4_ecache_prepare_layer(ec_def, 0u, l0_s, 4u, de0) >= 0) {
+                        (void)q4_ecache_wait_layer(ec_def, de0, 4u);
+                        q4_ecache_release_layer(ec_def, de0, 4u);
+                    }
+                    if (q4_ecache_prepare_layer(ec_def, 1u, l1_h, 4u, de0) >= 0) {
+                        (void)q4_ecache_wait_layer(ec_def, de0, 4u);
+                        q4_ecache_release_layer(ec_def, de0, 4u);
+                    }
+                }
+                q4_ecache_w2_moe_stats_t wd;
+                q4_ecache_get_w2_moe_stats(ec_def, &wd);
+                q4_ecache_v41_policy_stats_t pd;
+                q4_ecache_get_v41_policy_stats(ec_def, &pd);
+                CHECK(wd.w2_enabled_flags == 0u && wd.dp_knapsack_solves == 0ULL &&
+                      pd.adapmoe_layer_floor[0] > pd.adapmoe_layer_floor[1],
+                      "S11 R3 default-OFF preserves Wave C1 linear floors with 0 Bellman DP solves");
+                q4_ecache_destroy(ec_def);
+            }
+            /* Verify master HARMONY_MOE_DP_SCHED=1 + per-feature =0 ablation override */
+            (void)setenv("HARMONY_MOE_DP_SCHED", "1", 1);
+            (void)setenv("HARMONY_COACT_SEED", "0", 1);
+            q4_expert_cache_t *ec_abl = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &ch, 1u, 2, NULL);
+            (void)unsetenv("HARMONY_MOE_DP_SCHED");
+            (void)unsetenv("HARMONY_COACT_SEED");
+            const uint32_t expected_abl = Q4_EC_W2_FLAG_ADAPMOE_DP | Q4_EC_W2_FLAG_SEQMOE_EDF | Q4_EC_W2_FLAG_PROMOE_GP;
+            CHECK(ec_abl != NULL && q4_ecache_get_w2_moe_flags(ec_abl) == expected_abl,
+                  "S11 R3 env parsing: HARMONY_MOE_DP_SCHED=1 + HARMONY_COACT_SEED=0 toggles cleanly");
+            if (ec_abl) q4_ecache_destroy(ec_abl);
+        }
+
+        /* Opt-in HARMONY_ADAPMOE_DP=1 enables exact 40-Layer Bellman DP Knapsack */
+        (void)setenv("HARMONY_ADAPMOE_DP", "1", 1);
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &ch, 1u, 2, NULL);
+        (void)unsetenv("HARMONY_ADAPMOE_DP");
+        CHECK(ec != NULL && q4_ecache_get_w2_moe_flags(ec) == Q4_EC_W2_FLAG_ADAPMOE_DP,
+              "S11 create live q4_expert_cache_t with HARMONY_ADAPMOE_DP=1 opt-in");
+        if (ec) {
+            /* Drive asymmetric layer skew on 32-slot T1: Layer 1 hits 4 hot experts repeatedly
+             * (m ~= 0.01); Layer 0 sweeps 48 distinct experts > 32 slots (m ~= 0.99) -> Bellman DP
+             * allocates strictly higher residency floor to thrashing Layer 0 than saturated Layer 1!
+             * Also verify R2 [P1-1]: Wave-0 (8 obs < 256) triggers 0 DP solves (no Wave-0 spike!). */
+            q4_expert_dispatch_entry_t de[8];
+            const uint16_t l1_hot[4] = { 0u, 1u, 2u, 3u };
+            uint64_t solves_after_step0 = UINT64_MAX;
+            for (uint32_t step = 0u; step < 80u; step++) {
+                uint16_t l0_sweep[4];
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    l0_sweep[j] = (uint16_t)((step * 4u + j) % 48u);
+                }
+                if (q4_ecache_prepare_layer(ec, 0u, l0_sweep, 4u, de) >= 0) {
+                    (void)q4_ecache_wait_layer(ec, de, 4u);
+                    q4_ecache_release_layer(ec, de, 4u);
+                }
+                if (q4_ecache_prepare_layer(ec, 1u, l1_hot, 4u, de) >= 0) {
+                    (void)q4_ecache_wait_layer(ec, de, 4u);
+                    q4_ecache_release_layer(ec, de, 4u);
+                }
+                if (step == 0u) {
+                    q4_ecache_w2_moe_stats_t w0;
+                    q4_ecache_get_w2_moe_stats(ec, &w0);
+                    solves_after_step0 = w0.dp_knapsack_solves;
+                }
+            }
+
+            q4_ecache_w2_moe_stats_t w2;
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            q4_ecache_v41_policy_stats_t ps;
+            q4_ecache_get_v41_policy_stats(ec, &ps);
+            CHECK(solves_after_step0 == 0ULL &&
+                  w2.dp_knapsack_solves >= 2ULL &&
+                  w2.dp_last_total_assigned > 0u &&
+                  w2.dp_last_expected_miss <= w2.dp_last_uniform_miss + 1e-4f &&
+                  ps.adapmoe_layer_floor[0] > ps.adapmoe_layer_floor[1],
+                  "S11 live AdapMoE Bellman DP (R2 P1-1: 0 Wave-0 spike, >=2 out-of-lock solves, floor[L0] > floor[L1])");
+
+            /* Live Policy #1 8 GB T1_exp Floor vs Auto-n_ctx Guard via q4_ecache_plan_8gb_t1_nctx_guard:
+             * 8L * 16 min = 128 slots = 512 KiB floor; 16384 n_ctx * 64 B/tok = 1 MiB KV (> pool) -> trims! */
+            q4_t1_exp_floor_plan_t lp;
+            const uint64_t tight_pool = 1024ULL * 1024ULL; /* 1 MiB pool for 8L x 4 KiB stride */
+            CHECK(q4_ecache_plan_8gb_t1_nctx_guard(ec, 2800u, 0ULL, 8192.0,
+                                                   tight_pool, 16384u, 64u, false, &lp) == 0 &&
+                  lp.guard_triggered && lp.effective_n_ctx < 16384u &&
+                  lp.effective_n_ctx >= 2048u && lp.protected_t1_slots >= 128u,
+                  "S11 live q4_ecache_plan_8gb_t1_nctx_guard trims auto-n_ctx on 8 GB cliff");
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(w2.t1_nctx_guard_triggers == 1ULL && w2.t1_min_viable_slots >= 128u,
+                  "S11 live Policy #1 records trigger counter & min_viable_slots");
+
+            /* Explicit override & 16 GB must leave n_ctx untouched and NOT bump trigger counter */
+            CHECK(q4_ecache_plan_8gb_t1_nctx_guard(ec, 2800u, 0ULL, 8192.0,
+                                                   tight_pool, 16384u, 64u, true, &lp) == 0 &&
+                  !lp.guard_triggered && lp.effective_n_ctx == 16384u,
+                  "S11 live Policy #1 honors explicit_n_ctx_override=true with 0 trim");
+            CHECK(q4_ecache_plan_8gb_t1_nctx_guard(ec, 0u, 0ULL, 16384.0,
+                                                   tight_pool, 16384u, 64u, false, &lp) == 0 &&
+                  !lp.guard_triggered && lp.effective_n_ctx == 16384u,
+                  "S11 live Policy #1 leaves 16 GB untouched");
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(w2.t1_nctx_guard_triggers == 1ULL,
+                  "S11 trigger counter unchanged after override & 16 GB checks");
+
+            q4_ecache_destroy(ec);
+        }
+    }
+    free(t1_mem);
+    free(locs);
+    (void)unlink(fpath);
+}
+
+/* =========================================================================
+ * Suite 12: Live SeqMoE Matroid-EDF + ProMoE GoodPred + SGLang#61586 CoAct
+ *           + PR #343 R3 (t2==0 & <4 free d05_stg) Guard Preservation
+ * ========================================================================= */
+
+static void test_live_ecache_edf_goodpred_coact_and_c1_guards(void) {
+    printf("[S12] Live SeqMoE EDF + ProMoE GoodPred + CoAct Seeder + PR #343 R3 Guards\n");
+
+    char fpath[128];
+    snprintf(fpath, sizeof(fpath), "/tmp/q4_w2_s12_%d.bin", (int)getpid());
+    const uint32_t nl = 4u, ne = 64u, exp_sz = 4096u;
+    q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc((size_t)nl * ne, sizeof(*locs));
+    uint8_t *t1_mem = NULL, *t2_mem = NULL, *stg_mem = NULL;
+    CHECK(locs != NULL && w2_create_mock_weights(fpath, nl, ne, exp_sz, locs) == 0 &&
+          posix_memalign((void **)&t1_mem,  4096u, (size_t)16u * exp_sz) == 0 &&
+          posix_memalign((void **)&t2_mem,  4096u, (size_t)32u * exp_sz) == 0 &&
+          posix_memalign((void **)&stg_mem, 4096u, (size_t)Q4_D05_STAGING_SLOTS * exp_sz) == 0,
+          "S12 setup mock 4x64 file + T1 + T2 + d05_stg buffers");
+
+    if (locs && t1_mem && t2_mem && stg_mem) {
+        memset(t1_mem,  0, (size_t)16u * exp_sz);
+        memset(t2_mem,  0, (size_t)32u * exp_sz);
+        memset(stg_mem, 0, (size_t)Q4_D05_STAGING_SLOTS * exp_sz);
+        q4_rpc_chunk_desc_t t1_ch = {0}, t2_ch = {0}, stg_ch = {0};
+        t1_ch.host_ptr = t1_mem;  t1_ch.dsp_addr = 0x10000000ULL; t1_ch.size_bytes = (size_t)16u * exp_sz; t1_ch.dmabuf_fd = -1; t1_ch.region_id = 1u;
+        t2_ch.host_ptr = t2_mem;  t2_ch.dsp_addr = 0x18000000ULL; t2_ch.size_bytes = (size_t)32u * exp_sz; t2_ch.dmabuf_fd = -1; t2_ch.region_id = 2u;
+        stg_ch.host_ptr = stg_mem; stg_ch.dsp_addr = 0x1C000000ULL; stg_ch.size_bytes = (size_t)Q4_D05_STAGING_SLOTS * exp_sz; stg_ch.dmabuf_fd = -1; stg_ch.region_id = 3u;
+
+        (void)unsetenv("HARMONY_MOE_DP_SCHED");
+        (void)unsetenv("HARMONY_ADAPMOE_DP");
+        (void)unsetenv("HARMONY_SEQMOE_EDF");
+        (void)unsetenv("HARMONY_PROMOE_GP");
+        (void)unsetenv("HARMONY_COACT_SEED");
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &t1_ch, 1u, 4, NULL);
+        q4_moe_lookahead_t *la = q4_moe_lookahead_create(NULL);
+        CHECK(ec != NULL && la != NULL && q4_ecache_get_w2_moe_flags(ec) == 0u,
+              "S12 create live ecache (default OFF Wave C1 parity) + lookahead");
+
+        if (ec && la) {
+            q4_ecache_bind_lookahead(ec, la);
+            q4_miss_mailbox_t mb;
+            uint64_t seq = 1ULL;
+
+            /* 1. PR #343 R3 Guard #1: t2_slots == 0 MUST keep mailbox lookahead dispatch OFF! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 1u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 2u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "S12 T2=0 mailbox serve succeeds");
+            q4_ecache_drain_prefetch(ec);
+            q4_ml_pred_stats_t lst0;
+            q4_moe_lookahead_get_stats(la, &lst0);
+            CHECK(lst0.observations == 1ULL && lst0.predictions_issued == 0ULL,
+                  "S12 PR #343 R3 guard preserved: t2_slots==0 keeps lookahead dispatch OFF");
+
+            /* 2. Attach T2 -> verify default-OFF Wave C1 parity first (lookahead dispatches directly
+             *    with 0 EDF/GoodPred/CoAct interference!), then opt-in via runtime toggle Q4_EC_W2_FLAG_ALL! */
+            CHECK(q4_ecache_attach_tier2(ec, &t2_ch, 1u) >= 24u, "S12 attach 24 T2 slots");
+            const uint16_t tr_l0[2] = { 1u, 2u };
+            const uint16_t tr_l1[2] = { 10u, 11u };
+            const uint16_t tr_l2[2] = { 20u, 21u };
+            for (uint32_t t = 0u; t < 4u; t++) {
+                q4_moe_lookahead_observe_layer(la, 0u, t, tr_l0, NULL, 2u, NULL);
+                q4_moe_lookahead_observe_layer(la, 1u, t, tr_l1, NULL, 2u, NULL);
+                q4_moe_lookahead_observe_layer(la, 2u, t, tr_l2, NULL, 2u, NULL);
+            }
+            /* Default-OFF Wave C1 parity probe on L0 with distinct cold target pair {30,31} */
+            const uint16_t tr_c1_l0[2] = { 5u, 6u };
+            const uint16_t tr_c1_l1[2] = { 30u, 31u };
+            for (uint32_t t = 0u; t < 4u; t++) {
+                q4_moe_lookahead_observe_layer(la, 0u, 10u + t, tr_c1_l0, NULL, 2u, NULL);
+                q4_moe_lookahead_observe_layer(la, 1u, 10u + t, tr_c1_l1, NULL, 2u, NULL);
+            }
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 5u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 6u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+            q4_ml_pred_stats_t lst_c1;
+            q4_moe_lookahead_get_stats(la, &lst_c1);
+            q4_ecache_w2_moe_stats_t w2;
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(lst_c1.predictions_issued >= 1ULL &&
+                  w2.w2_enabled_flags == 0u &&
+                  w2.edf_submitted == 0ULL &&
+                  w2.goodpred_h_issued[0] == 0ULL && w2.goodpred_h_issued[1] == 0ULL &&
+                  w2.coact_observations == 0ULL,
+                  "S12 R3 default-OFF Wave C1 parity: lookahead runs with 0 EDF/GoodPred/CoAct overhead");
+
+            /* Now enable all W2-2 schedulers dynamically via runtime API (exercises lazy allocs too!) */
+            q4_ecache_set_w2_moe_flags(ec, Q4_EC_W2_FLAG_ALL);
+            CHECK(q4_ecache_get_w2_moe_flags(ec) == Q4_EC_W2_FLAG_ALL,
+                  "S12 R3 runtime q4_ecache_set_w2_moe_flags(ALL) activates all 4 W2-2 schedulers");
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 1u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 2u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+            q4_ml_pred_stats_t lst1;
+            q4_moe_lookahead_get_stats(la, &lst1);
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(lst1.predictions_issued > lst_c1.predictions_issued &&
+                  w2.edf_submitted >= 2ULL && w2.edf_enqueued >= 2ULL && w2.edf_popped >= 2ULL,
+                  "S12 T2>0 opt-in live lookahead routes through SeqMoE Matroid-EDF (submitted/enqueued/popped >= 2)");
+
+            /* 2b. R2 [P1-2] Per-Horizon GoodPred(Delta) Attribution:
+             *     Serve L1 (consumes H=1 from L0 and also issues H=1 for L2!) then serve L2
+             *     (which received BOTH H=2 from L0 AND H=1 from L1!) -> BOTH h[0] & h[1] credited! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 10u;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 11u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 2u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 2u; mb.entries[0].expert_id = 20u;
+            mb.entries[1].layer_id = 2u; mb.entries[1].expert_id = 21u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(w2.goodpred_h_issued[0] > 0ULL && w2.goodpred_h_issued[1] > 0ULL,
+                  "S12 R2 [P1-2]: GoodPred credits both H=1 and H=2 independently (L+1 never overwrites L+2)");
+
+            /* 3. PR #343 R3 Guard #2: 6-slot d05_stg with <4 free slots MUST throttle lookahead OFF! */
+            q4_moe_lookahead_get_stats(la, &lst1);
+            const uint64_t pred_before_stg = lst1.predictions_issued;
+            CHECK(q4_ecache_attach_d05_staging(ec, &stg_ch) == Q4_D05_STAGING_SLOTS,
+                  "S12 attach 6-slot d05_stg");
+            const uint16_t occ_eids[3] = { 15u, 16u, 17u };
+            CHECK(q4_ecache_d05_enqueue(ec, 1u, occ_eids, 3u) == 3u, "S12 occupy 3/6 d05_stg slots");
+            q4_ecache_drain_prefetch(ec);
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 1u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 2u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+            q4_ml_pred_stats_t lst_stg;
+            q4_moe_lookahead_get_stats(la, &lst_stg);
+            CHECK(lst_stg.predictions_issued == pred_before_stg,
+                  "S12 PR #343 R3 guard preserved: <4 free d05_stg slots throttles lookahead OFF");
+            q4_ecache_d05_cancel_all(ec);
+
+            /* 4. Live SGLang#61586 Co-Activation Cluster Prior Seeder on Layer 3:
+             *    Clique {2, 3, 4, 5} co-activates together 12x; singleton {0} activates 11x with rotating partners. */
+            for (uint32_t r = 0u; r < 12u; r++) {
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 3u; mb.batch_k = 1u; mb.n_misses = 4u;
+                mb.entries[0].layer_id = 3u; mb.entries[0].expert_id = 2u;
+                mb.entries[1].layer_id = 3u; mb.entries[1].expert_id = 3u;
+                mb.entries[2].layer_id = 3u; mb.entries[2].expert_id = 4u;
+                mb.entries[3].layer_id = 3u; mb.entries[3].expert_id = 5u;
+                __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+                (void)q4_ecache_serve_mailbox(ec, &mb);
+
+                if (r < 11u) {
+                    memset(&mb, 0, sizeof(mb));
+                    mb.layer_id = 3u; mb.batch_k = 1u; mb.n_misses = 2u;
+                    mb.entries[0].layer_id = 3u; mb.entries[0].expert_id = 0u;
+                    mb.entries[1].layer_id = 3u; mb.entries[1].expert_id = (uint16_t)(16u + r);
+                    __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+                    (void)q4_ecache_serve_mailbox(ec, &mb);
+                }
+            }
+            uint16_t co_seed[4] = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+            float    co_sc[4]   = { 0.0f };
+            uint32_t n_cs = q4_ecache_seed_layer_coact_cluster(ec, 3u, 4u, 2.0f, co_seed, co_sc);
+            uint32_t clique_hits = 0u;
+            for (uint32_t i = 0u; i < n_cs; i++) {
+                if (co_seed[i] >= 2u && co_seed[i] <= 5u) clique_hits++;
+            }
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(n_cs == 4u && clique_hits == 4u && w2.coact_observations >= 23ULL && w2.coact_seeds_used >= 1ULL,
+                  "S12 live SGLang#61586 coact seeder ranks 4-expert clique {2,3,4,5} strictly above singleton");
+
+            /* 4b. R2 [P0-1] Packed (pass<<16)|layer pass-wrap safety (L3 -> L0):
+             *     Prefetch Layer 0 of next pass while at Layer 3, then immediately serve Layer 0
+             *     (triggering pass increment + layer wrap in one atomic release store) -> 0 spurious aborts! */
+            q4_ecache_bind_lookahead(ec, NULL);
+            q4_ecache_set_prefetch(ec, 4u);
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            const uint64_t aborts_before_wrap = w2.edf_stale_aborted;
+            const uint16_t wrap_l0_hints[2] = { 40u, 41u };
+            uint32_t pf_wrap = q4_ecache_prefetch_layer(ec, 0u, wrap_l0_hints, 2u);
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 40u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 41u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            int rc_wrap = q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_drain_prefetch(ec);
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(pf_wrap >= 1u && rc_wrap == 0 && w2.edf_stale_aborted == aborts_before_wrap,
+                  "S12 R2 [P0-1]: L3->L0 pass wrap has 0 spurious stale aborts & 0 pf_waits errors");
+
+            /* 5. Live ProMoE GoodPred(Delta) Closed-Loop Auto-Pause under 0% Useful Prefetch Regime:
+             *    Unbind lookahead, enable prefetch=4, prefetch 20+ distinct unused cold experts on Layer 2
+             *    while Layer 2 demand waves request only {6, 7} -> GoodPred drops to 0.0 and auto-pauses! */
+            q4_ecache_bind_lookahead(ec, NULL);
+            q4_ecache_set_prefetch(ec, 4u);
+            const uint16_t bad_hints[4] = { 56u, 57u, 58u, 59u };
+            for (uint32_t step = 0u; step < 12u; step++) {
+                uint16_t step_hints[4];
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    step_hints[j] = (uint16_t)(24u + ((step * 4u + j) % 32u));
+                }
+                (void)q4_ecache_prefetch_layer(ec, 2u, step_hints, 4u);
+                q4_ecache_drain_prefetch(ec);
+
+                memset(&mb, 0, sizeof(mb));
+                mb.layer_id = 2u; mb.batch_k = 1u; mb.n_misses = 2u;
+                mb.entries[0].layer_id = 2u; mb.entries[0].expert_id = 6u;
+                mb.entries[1].layer_id = 2u; mb.entries[1].expert_id = 7u;
+                __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+                (void)q4_ecache_serve_mailbox(ec, &mb);
+                q4_ecache_drain_prefetch(ec);
+
+                q4_goodpred_decision_t gchk;
+                q4_ecache_get_goodpred_decision(ec, &gchk);
+                if (!gchk.prefetch_enabled) break;
+            }
+            q4_goodpred_decision_t gdec;
+            q4_ecache_get_goodpred_decision(ec, &gdec);
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            uint32_t pf_while_paused = q4_ecache_prefetch_layer(ec, 2u, bad_hints, 4u);
+            CHECK(!gdec.prefetch_enabled && w2.goodpred_paused && w2.goodpred_pauses >= 1ULL &&
+                  pf_while_paused == 0u,
+                  "S12 live ProMoE GoodPred auto-pauses on 0%-hit regime and gates prefetch to 0 B UFS");
+
+            q4_ecache_destroy(ec);
+            q4_moe_lookahead_destroy(la);
+        } else {
+            if (ec) q4_ecache_destroy(ec);
+            if (la) q4_moe_lookahead_destroy(la);
+        }
+    }
+    free(stg_mem);
+    free(t2_mem);
+    free(t1_mem);
+    free(locs);
+    (void)unlink(fpath);
+}
+
+/* =========================================================================
+ * Suite 13: Live M1.6 Host Bank A/B Miss-Wave Pinning + NG-ISA-10 Buddy
+ *           Safety + Quiescent Reclaim + Concurrent Mock-DSP TSan Stress
+ * ========================================================================= */
+
+typedef struct w2_s13_host_arg {
+    q4_expert_cache_t *ec;
+    q4_miss_mailbox_t *mb;
+    _Atomic bool       stop;
+    uint32_t           waves_served;
+    int                err_rc;
+} w2_s13_host_arg_t;
+
+static void *w2_s13_host_poll_fn(void *arg) {
+    w2_s13_host_arg_t *ha = (w2_s13_host_arg_t *)arg;
+    while (!atomic_load_explicit(&ha->stop, memory_order_acquire)) {
+        uint64_t rseq = __atomic_load_n(&ha->mb->dsp_req_seq, __ATOMIC_ACQUIRE);
+        uint64_t aseq = __atomic_load_n(&ha->mb->host_ack_seq, __ATOMIC_ACQUIRE);
+        if (rseq != aseq) {
+            int rc = q4_ecache_serve_mailbox(ha->ec, ha->mb);
+            if (rc != 0) ha->err_rc = rc;
+            ha->waves_served++;
+        } else {
+            struct timespec ts = { 0, 50000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+static void test_live_ecache_bank_ab_pinning_and_tsan(void) {
+    printf("[S13] Live M1.6 Host Bank A/B Miss-Wave Pinning + NG-ISA-10 + TSan Stress\n");
+
+    char fpath[128];
+    snprintf(fpath, sizeof(fpath), "/tmp/q4_w2_s13_%d.bin", (int)getpid());
+    const uint32_t nl = 2u, ne = 32u, exp_sz = 4096u, n_slots = 16u;
+    q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc((size_t)nl * ne, sizeof(*locs));
+    uint8_t *t1_mem = NULL;
+    CHECK(locs != NULL && w2_create_mock_weights(fpath, nl, ne, exp_sz, locs) == 0 &&
+          posix_memalign((void **)&t1_mem, 4096u, (size_t)n_slots * exp_sz) == 0 && t1_mem != NULL,
+          "S13 setup mock 2x32 file + 16-slot T1 buffer");
+
+    if (locs && t1_mem) {
+        memset(t1_mem, 0, (size_t)n_slots * exp_sz);
+        q4_rpc_chunk_desc_t ch;
+        memset(&ch, 0, sizeof(ch));
+        ch.host_ptr   = t1_mem;
+        ch.dsp_addr   = 0x10000000ULL;
+        ch.size_bytes = (size_t)n_slots * exp_sz;
+        ch.dmabuf_fd  = -1;
+        ch.region_id  = 1u;
+
+        /* R2 [P0-2b]: Default OFF on v4.2.0/main DSP (avoids 2x dcache_flush_inv per miss
+         * when DSP lacks M1.6 do_pipe_ab); explicit HARMONY_BANK_AB_PIN=1 opts in! */
+        (void)unsetenv("HARMONY_BANK_AB_PIN");
+        q4_expert_cache_t *ec_def = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &ch, 1u, 4, NULL);
+        CHECK(ec_def != NULL && !q4_ecache_get_bank_ab_pin_enabled(ec_def),
+              "S13 R2 [P0-2b]: M1.6 Bank A/B pinning defaults OFF when HARMONY_BANK_AB_PIN unset");
+        if (ec_def) q4_ecache_destroy(ec_def);
+
+        (void)setenv("HARMONY_BANK_AB_PIN", "1", 1);
+        q4_expert_cache_t *ec = q4_ecache_create(fpath, nl, ne, locs, exp_sz, &ch, 1u, 4, NULL);
+        (void)unsetenv("HARMONY_BANK_AB_PIN");
+        CHECK(ec != NULL && q4_ecache_get_bank_ab_pin_enabled(ec),
+              "S13 R2 [P0-2b]: HARMONY_BANK_AB_PIN=1 enables M1.6 Bank A/B pinning cleanly");
+
+        if (ec) {
+            q4_exp_cache_hdr_t sh_hdr;
+            uint32_t           sh_lookup[64];
+            q4_exp_slot_t      sh_slots[16];
+            q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lookup, sh_slots);
+
+            q4_miss_mailbox_t mb;
+            uint64_t seq = 1ULL;
+
+            /* 1. Single-token decode (batch_k == 1) & B=8 verify decode (batch_k == 8 < 32)
+             *    must keep assigned_slot == Q4_SLOT_INVALID (R2 [P0-2b]) */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.entries[0].total_bytes = exp_sz; mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 1u;
+            mb.entries[1].total_bytes = exp_sz; mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                  mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+                  mb.entries[1].assigned_slot == Q4_SLOT_INVALID,
+                  "S13 batch_k==1 decode skips Bank A/B pinning (assigned_slot=INVALID)");
+
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 8u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u;
+            mb.entries[0].total_bytes = exp_sz; mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 1u;
+            mb.entries[1].total_bytes = exp_sz; mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                  mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+                  mb.entries[1].assigned_slot == Q4_SLOT_INVALID,
+                  "S13 R2 [P0-2b]: batch_k==8 decode skips Bank A/B pinning (gate batch_k>=32)");
+
+            /* 1b. Legacy zero-filled mock (total_bytes==0, assigned_slot==0) stays #850-safe INVALID */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 2u;
+            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 3u;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                  mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+                  mb.entries[1].assigned_slot == Q4_SLOT_INVALID,
+                  "S13 legacy zero-filled mock (non-DSP contract) skips Bank A/B pinning cleanly");
+
+            /* 2. Multi-wave prefill Bank A (batch_k=32, n=4, dyn_sh=16 >= 2*4): all 4 slots pinned ref_count==1! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                mb.entries[i].layer_id      = 0u;
+                mb.entries[i].expert_id     = (uint16_t)(4u + i);
+                mb.entries[i].total_bytes   = exp_sz;
+                mb.entries[i].assigned_slot = Q4_SLOT_INVALID;
+            }
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "S13 Wave A mailbox serve succeeds");
+
+            uint32_t ba_slots[4];
+            uint64_t ba_vas[4];
+            bool ba_ok = true;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                ba_slots[i] = mb.entries[i].assigned_slot;
+                ba_vas[i]   = mb.entries[i].slot_dsp_vaddr;
+                if (ba_slots[i] >= n_slots || ba_vas[i] == 0ULL ||
+                    __atomic_load_n(&sh_slots[ba_slots[i]].ref_count, __ATOMIC_ACQUIRE) != 1u) {
+                    ba_ok = false;
+                }
+            }
+            q4_ecache_w2_moe_stats_t w2;
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(ba_ok && w2.bank_ab_pinned == 4ULL,
+                  "S13 Wave A pins all 4 slots with assigned_slot<16 & sh_slots[].ref_count==1");
+
+            /* 3. Wave B on SAME layer while DSP still holds Bank A pinned:
+             *    Host MUST NOT evict Bank A slots, Bank A payloads stay 100% intact,
+             *    and Bank A ref_count remains == 1 until DSP unpins! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 32u; mb.n_misses = 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                mb.entries[i].layer_id      = 0u;
+                mb.entries[i].expert_id     = (uint16_t)(8u + i);
+                mb.entries[i].total_bytes   = exp_sz;
+                mb.entries[i].assigned_slot = Q4_SLOT_INVALID;
+            }
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "S13 Wave B concurrent-with-Bank-A serve succeeds");
+
+            bool bb_disjoint = true;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (__atomic_load_n(&sh_slots[ba_slots[i]].ref_count, __ATOMIC_ACQUIRE) != 1u) {
+                    bb_disjoint = false;
+                }
+                const uint8_t *p = t1_mem + (size_t)(ba_vas[i] - ch.dsp_addr);
+                if (p[0] != 0u || p[1] != (uint8_t)(4u + i)) bb_disjoint = false;
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    if (mb.entries[j].slot_dsp_vaddr == ba_vas[i]) bb_disjoint = false;
+                }
+            }
+            CHECK(bb_disjoint,
+                  "S13 Wave B never evicts pinned Bank A slots & Bank A payloads remain 100% intact");
+
+            /* 3b. R2 [P0-2a]: Mid-step layer transition MUST NOT mutate sh_slots[].ref_count!
+             *     Serve Layer 1 wave mid-step -> Bank A pins remain == 1 and reclaims == 0 until quiescence! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 32u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 16u;
+            mb.entries[0].total_bytes = exp_sz; mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 17u;
+            mb.entries[1].total_bytes = exp_sz; mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "S13 Wave C (Layer 1) mid-step serve succeeds");
+            bool mid_step_untouched = true;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (__atomic_load_n(&sh_slots[ba_slots[i]].ref_count, __ATOMIC_ACQUIRE) != 1u) {
+                    mid_step_untouched = false;
+                }
+            }
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(mid_step_untouched && w2.bank_ab_quiescent_reclaims == 0ULL,
+                  "S13 R2 [P0-2a]: zero mid-step ref_count decrements across waves & layer transitions");
+
+            /* 4. Quiescent reclaim clears ALL Host Bank A/B pins (0 leaked ref_counts!) */
+            q4_ecache_release_dma40_pins(ec);
+            bool all_zero = true;
+            for (uint32_t s = 0u; s < n_slots; s++) {
+                if (__atomic_load_n(&sh_slots[s].ref_count, __ATOMIC_ACQUIRE) != 0u) all_zero = false;
+            }
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(all_zero && w2.bank_ab_quiescent_reclaims >= 8ULL,
+                  "S13 q4_ecache_release_dma40_pins reclaims all step Bank A/B pins cleanly (0 leaks)");
+
+            /* 5. NG-ISA-10 64-Byte Cacheline Buddy Safety Check:
+             *    First fill remaining free T1 slots so all 16 slots are occupied (free_list empty).
+             *    Then pin every EVEN slot {0,2,4,6,8,10,12,14} as if DSP holds dynamic hit pins.
+             *    t1_slot_busy_dsp skips every pinned even slot, forcing eviction onto ODD slots
+             *    {1,3,5,7,9,11,13,15}; EVERY odd slot's buddy (sh_sid^1) has ref_count==1 ->
+             *    Host MUST skip writing sh_slots[odd].ref_count, return INVALID, & bump buddy_skips! */
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 4u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                mb.entries[i].layer_id  = 0u;
+                mb.entries[i].expert_id = (uint16_t)(12u + i);
+            }
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            (void)q4_ecache_serve_mailbox(ec, &mb);
+            q4_ecache_release_dma40_pins(ec);
+
+            for (uint32_t s = 0u; s < n_slots; s += 2u) {
+                __atomic_store_n(&sh_slots[s].ref_count, 1u, __ATOMIC_RELEASE);
+            }
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            const uint64_t skips_before = w2.bank_ab_buddy_skips;
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 32u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 20u;
+            mb.entries[0].total_bytes = exp_sz; mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 21u;
+            mb.entries[1].total_bytes = exp_sz; mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                  mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+                  mb.entries[1].assigned_slot == Q4_SLOT_INVALID,
+                  "S13 NG-ISA-10 64B buddy guard refuses to write odd slot when even buddy is DSP-pinned");
+            bool odds_untouched = true;
+            for (uint32_t s = 1u; s < n_slots; s += 2u) {
+                if (__atomic_load_n(&sh_slots[s].ref_count, __ATOMIC_ACQUIRE) != 0u) odds_untouched = false;
+            }
+            q4_ecache_get_w2_moe_stats(ec, &w2);
+            CHECK(odds_untouched && (w2.bank_ab_buddy_skips >= skips_before + 2ULL),
+                  "S13 NG-ISA-10 buddy guard leaves odd ref_counts==0 & increments bank_ab_buddy_skips");
+            for (uint32_t s = 0u; s < n_slots; s += 2u) {
+                __atomic_store_n(&sh_slots[s].ref_count, 0u, __ATOMIC_RELEASE);
+            }
+
+            /* 6. Runtime disable toggle forces assigned_slot == Q4_SLOT_INVALID even at batch_k=32 */
+            q4_ecache_set_bank_ab_pin_enabled(ec, false);
+            memset(&mb, 0, sizeof(mb));
+            mb.layer_id = 1u; mb.batch_k = 32u; mb.n_misses = 2u;
+            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 22u;
+            mb.entries[0].total_bytes = exp_sz; mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 23u;
+            mb.entries[1].total_bytes = exp_sz; mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+            __atomic_store_n(&mb.dsp_req_seq, seq++, __ATOMIC_RELEASE);
+            CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                  mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
+                  mb.entries[1].assigned_slot == Q4_SLOT_INVALID,
+                  "S13 runtime toggle Bank A/B OFF cleanly falls back to assigned_slot=INVALID");
+            q4_ecache_set_bank_ab_pin_enabled(ec, true);
+            q4_ecache_release_dma40_pins(ec);
+
+            /* 7. Concurrent Host + Mock-DSP Pipelined Bank A/B Stress (16 waves, batch_k=32 under TSan!) */
+            memset(&mb, 0, sizeof(mb));
+            w2_s13_host_arg_t harg;
+            harg.ec           = ec;
+            harg.mb           = &mb;
+            harg.waves_served = 0u;
+            harg.err_rc       = 0;
+            atomic_init(&harg.stop, false);
+            pthread_t hthr;
+            CHECK(pthread_create(&hthr, NULL, w2_s13_host_poll_fn, &harg) == 0,
+                  "S13 spawn concurrent Host mailbox worker for Bank A/B TSan stress");
+
+            uint32_t prev_unpin[4] = { Q4_SLOT_INVALID, Q4_SLOT_INVALID, Q4_SLOT_INVALID, Q4_SLOT_INVALID };
+            uint32_t n_prev_unpin  = 0u;
+            uint64_t prev_vas[4]   = { 0ULL };
+            uint16_t prev_lid[4]   = { 0u };
+            uint16_t prev_eid[4]   = { 0u };
+            bool tsan_payload_ok   = true;
+            uint32_t tsan_ab_waves = 0u;
+
+            for (uint32_t w = 0u; w < 16u; w++) {
+                const uint32_t lid = (w / 8u) % nl;
+                mb.layer_id = lid;
+                mb.batch_k  = 32u;
+                mb.n_misses = 2u;
+                mb.entries[0].layer_id      = (uint16_t)lid;
+                mb.entries[0].expert_id     = (uint16_t)((w * 2u) % ne);
+                mb.entries[0].total_bytes   = exp_sz;
+                mb.entries[0].assigned_slot = Q4_SLOT_INVALID;
+                mb.entries[1].layer_id      = (uint16_t)lid;
+                mb.entries[1].expert_id     = (uint16_t)((w * 2u + 1u) % ne);
+                mb.entries[1].total_bytes   = exp_sz;
+                mb.entries[1].assigned_slot = Q4_SLOT_INVALID;
+                __atomic_store_n(&mb.host_ready_bitmap[0], 0ULL, __ATOMIC_RELAXED);
+                const uint64_t wseq = (uint64_t)(w + 1u);
+                __atomic_store_n(&mb.dsp_req_seq, wseq, __ATOMIC_RELEASE);
+
+                /* While Host loads Wave w (Bank B), Mock DSP verifies Bank A payload & unpins! */
+                for (uint32_t k = 0u; k < n_prev_unpin; k++) {
+                    const uint8_t *p = t1_mem + (size_t)(prev_vas[k] - ch.dsp_addr);
+                    if (p[0] != (uint8_t)prev_lid[k] || p[1] != (uint8_t)prev_eid[k]) {
+                        tsan_payload_ok = false;
+                    }
+                    uint32_t si = prev_unpin[k];
+                    if (si < n_slots) {
+                        uint32_t cur = __atomic_load_n(&sh_slots[si].ref_count, __ATOMIC_ACQUIRE);
+                        while (cur > 0u) {
+                            if (__atomic_compare_exchange_n(&sh_slots[si].ref_count,
+                                                            &cur, cur - 1u, false,
+                                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                n_prev_unpin = 0u;
+
+                /* Canonical dsp/moe_fused.c order: wait for all host_ready_bitmap bits FIRST,
+                 * THEN wait for host_ack_seq == wseq before reusing mb for the next wave! */
+                while ((__atomic_load_n(&mb.host_ready_bitmap[0], __ATOMIC_ACQUIRE) & 0x3ULL) != 0x3ULL) {
+                    struct timespec ts = { 0, 50000L };
+                    nanosleep(&ts, NULL);
+                }
+                while (__atomic_load_n(&mb.host_ack_seq, __ATOMIC_ACQUIRE) != wseq) {
+                    struct timespec ts = { 0, 50000L };
+                    nanosleep(&ts, NULL);
+                }
+                bool all_pinned_wave = true;
+                for (uint32_t i = 0u; i < 2u; i++) {
+                    uint32_t as = mb.entries[i].assigned_slot;
+                    uint64_t va = mb.entries[i].slot_dsp_vaddr;
+                    if (va < ch.dsp_addr || va >= ch.dsp_addr + ch.size_bytes) {
+                        tsan_payload_ok = false;
+                    } else if (as < n_slots) {
+                        prev_unpin[n_prev_unpin] = as;
+                        prev_vas[n_prev_unpin]   = va;
+                        prev_lid[n_prev_unpin]   = mb.entries[i].layer_id;
+                        prev_eid[n_prev_unpin]   = mb.entries[i].expert_id;
+                        n_prev_unpin++;
+                    } else {
+                        all_pinned_wave = false;
+                    }
+                }
+                if (all_pinned_wave) tsan_ab_waves++;
+            }
+            /* Drain final wave unpins */
+            for (uint32_t k = 0u; k < n_prev_unpin; k++) {
+                uint32_t si = prev_unpin[k];
+                if (si < n_slots) {
+                    uint32_t cur = __atomic_load_n(&sh_slots[si].ref_count, __ATOMIC_ACQUIRE);
+                    while (cur > 0u) {
+                        if (__atomic_compare_exchange_n(&sh_slots[si].ref_count,
+                                                        &cur, cur - 1u, false,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            atomic_store_explicit(&harg.stop, true, memory_order_release);
+            pthread_join(hthr, NULL);
+            q4_ecache_release_dma40_pins(ec);
+
+            bool final_zero = true;
+            for (uint32_t s = 0u; s < n_slots; s++) {
+                if (__atomic_load_n(&sh_slots[s].ref_count, __ATOMIC_ACQUIRE) != 0u) final_zero = false;
+            }
+            CHECK(harg.err_rc == 0 && harg.waves_served == 16u &&
+                  tsan_payload_ok && tsan_ab_waves >= 8u && final_zero,
+                  "S13 concurrent 16-wave Host<->Mock-DSP Bank A/B TSan stress: 0 errors, bit-exact, 0 leaked pins");
+
+            q4_ecache_destroy(ec);
+        }
+    }
+    free(t1_mem);
+    free(locs);
+    (void)unlink(fpath);
+}
+
+#endif /* Q4_MDP_LIVE_ECACHE_TESTS */
+
 int main(void) {
-    printf("=== test_v421_moe_dp_sched (PR-M2 Clean-Room MoE Scheduling & sSAM Suite) ===\n");
+    printf("=== test_v421_moe_dp_sched (PR-M2 + W2-2 Live MoE Scheduling & Bank A/B Suite) ===\n");
     test_footprint_and_invalid_args();
     test_dp_knapsack_oracle_and_perf();
     test_layer_victim_selector();
@@ -919,6 +1828,12 @@ int main(void) {
     test_ssam_bounded_nll_and_qsa_pin();
     test_coupled_sim_and_fuzz();
     test_r1_audit_regressions();
+    test_8gb_t1_exp_floor_nctx_guard();
+#ifdef Q4_MDP_LIVE_ECACHE_TESTS
+    test_live_ecache_adapmoe_dp_and_policy1();
+    test_live_ecache_edf_goodpred_coact_and_c1_guards();
+    test_live_ecache_bank_ab_pinning_and_tsan();
+#endif
 
     printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

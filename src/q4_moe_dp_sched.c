@@ -1578,3 +1578,154 @@ uint32_t q4_ssam_compute_qsa_pin_pages(q4_ssam_nll_ctrl_t *c,
     c->stat_qsa_pins_emitted += (uint64_t)out_pin->n_pages;
     return out_pin->n_pages;
 }
+
+/* =========================================================================
+ * 6. 8 GB Minimum Viable T1_exp Floor vs Auto-n_ctx Crossover Guard
+ *    (ollama#21038 + #20883 Policy #1)
+ * ========================================================================= */
+
+static uint32_t mdp_classify_ram_tier_gb(uint32_t ram_budget_mb,
+                                         uint64_t effective_budget_bytes,
+                                         double sys_mem_total_mb) {
+    if (ram_budget_mb > 0u) {
+        if (ram_budget_mb <= Q4_MDP_LOW_RAM_8GB_MB)  return 8u;
+        if (ram_budget_mb <= Q4_MDP_LOW_RAM_12GB_MB) return 12u;
+        return 16u;
+    }
+    if (effective_budget_bytes > 0ULL) {
+        const uint64_t eff_mb = effective_budget_bytes >> 20;
+        if (eff_mb <= (uint64_t)Q4_MDP_LOW_RAM_8GB_MB)  return 8u;
+        if (eff_mb <= (uint64_t)Q4_MDP_LOW_RAM_12GB_MB) return 12u;
+    }
+    if (isfinite(sys_mem_total_mb) && sys_mem_total_mb > 0.0) {
+        if (sys_mem_total_mb < 9216.0)  return 8u;
+        if (sys_mem_total_mb < 13312.0) return 12u;
+    }
+    return 16u;
+}
+
+void q4_t1_exp_floor_cfg_default(q4_t1_exp_floor_cfg_t *cfg,
+                                 uint32_t num_layers,
+                                 uint32_t experts_per_layer,
+                                 uint32_t avg_expert_stride_bytes) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->num_layers                 = (num_layers > 0u) ? num_layers : Q4_MDP_MAX_LAYERS;
+    cfg->experts_per_layer          = (experts_per_layer > 0u) ? experts_per_layer : Q4_MDP_MAX_EXPERTS;
+    cfg->avg_expert_stride_bytes    = (avg_expert_stride_bytes > 0u) ? avg_expert_stride_bytes : (1024u * 1024u);
+    cfg->min_experts_per_layer_8gb  = Q4_MDP_MIN_EXP_PER_LAYER_8GB;
+    cfg->min_experts_per_layer_12gb = Q4_MDP_MIN_EXP_PER_LAYER_12GB;
+    cfg->min_t1_bytes_override      = 0ULL;
+    cfg->max_t1_pool_pct            = 75u;
+    cfg->min_n_ctx_8gb              = 2048u;
+    cfg->min_n_ctx_12gb             = 4096u;
+    cfg->kv_page_tokens             = 64u;
+}
+
+int q4_t1_exp_floor_plan(const q4_t1_exp_floor_cfg_t *cfg,
+                         uint32_t ram_budget_mb,
+                         uint64_t effective_budget_bytes,
+                         double sys_mem_total_mb,
+                         uint64_t available_pool_bytes,
+                         uint32_t requested_n_ctx,
+                         uint32_t kv_bytes_per_tok,
+                         bool explicit_n_ctx_override,
+                         q4_t1_exp_floor_plan_t *out) {
+    if (!cfg || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    const uint32_t tier = mdp_classify_ram_tier_gb(ram_budget_mb,
+                                                   effective_budget_bytes,
+                                                   sys_mem_total_mb);
+    const uint32_t stride = (cfg->avg_expert_stride_bytes > 0u)
+                          ? cfg->avg_expert_stride_bytes : 4096u;
+    const uint64_t req_kv_bytes = (uint64_t)requested_n_ctx * (uint64_t)kv_bytes_per_tok;
+    const uint64_t t1_if_full_kv = (available_pool_bytes > req_kv_bytes)
+                                 ? (available_pool_bytes - req_kv_bytes) : 0ULL;
+
+    out->ram_tier_gb     = tier;
+    out->requested_n_ctx = requested_n_ctx;
+    out->effective_n_ctx = requested_n_ctx;
+
+    uint32_t min_epl = (tier == 8u) ? cfg->min_experts_per_layer_8gb : cfg->min_experts_per_layer_12gb;
+    if (cfg->experts_per_layer > 0u && min_epl > cfg->experts_per_layer) {
+        min_epl = cfg->experts_per_layer;
+    }
+
+    uint64_t raw_floor_b = 0ULL;
+    if (cfg->min_t1_bytes_override > 0ULL) {
+        raw_floor_b = cfg->min_t1_bytes_override;
+    } else {
+        const uint64_t total_min_slots = (uint64_t)cfg->num_layers * (uint64_t)min_epl;
+        if (stride > 0u && total_min_slots <= UINT64_MAX / (uint64_t)stride) {
+            raw_floor_b = total_min_slots * (uint64_t)stride;
+        } else {
+            raw_floor_b = available_pool_bytes;
+        }
+    }
+
+    uint32_t max_pct = (cfg->max_t1_pool_pct > 0u && cfg->max_t1_pool_pct <= 90u)
+                     ? cfg->max_t1_pool_pct : 75u;
+    const uint64_t pool_cap_b = (available_pool_bytes / 100ULL) * (uint64_t)max_pct +
+                                ((available_pool_bytes % 100ULL) * (uint64_t)max_pct) / 100ULL;
+    if (raw_floor_b > pool_cap_b) raw_floor_b = pool_cap_b;
+
+    out->required_t1_floor_bytes = (tier < 16u) ? raw_floor_b : 0ULL;
+
+    /* Zero mutation on 16 GB flagship OR explicit user --n-ctx override! */
+    if (tier >= 16u || explicit_n_ctx_override || kv_bytes_per_tok == 0u || requested_n_ctx == 0u) {
+        const uint64_t slots64    = t1_if_full_kv / (uint64_t)stride;
+        out->protected_t1_bytes   = t1_if_full_kv;
+        out->protected_t1_slots   = (slots64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)slots64;
+        out->kv_bytes_trimmed     = 0ULL;
+        out->guard_triggered      = false;
+        out->thrash_cliff_avoided = false;
+        return 0;
+    }
+
+    uint32_t min_ctx = (tier == 8u) ? cfg->min_n_ctx_8gb : cfg->min_n_ctx_12gb;
+    if (min_ctx > requested_n_ctx) min_ctx = requested_n_ctx;
+    const uint64_t min_kv_bytes = (uint64_t)min_ctx * (uint64_t)kv_bytes_per_tok;
+    const uint64_t max_t1_with_min_kv = (available_pool_bytes > min_kv_bytes)
+                                      ? (available_pool_bytes - min_kv_bytes) : 0ULL;
+    const uint64_t target_t1_floor = (raw_floor_b < max_t1_with_min_kv)
+                                   ? raw_floor_b : max_t1_with_min_kv;
+    out->required_t1_floor_bytes = target_t1_floor;
+
+    if (t1_if_full_kv >= target_t1_floor) {
+        const uint64_t slots64    = t1_if_full_kv / (uint64_t)stride;
+        out->protected_t1_bytes   = t1_if_full_kv;
+        out->protected_t1_slots   = (slots64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)slots64;
+        out->kv_bytes_trimmed     = 0ULL;
+        out->guard_triggered      = false;
+        out->thrash_cliff_avoided = false;
+        return 0;
+    }
+
+    /* Crossover guard fires: clamp auto-n_ctx so T1_exp stays >= target_t1_floor. */
+    const uint64_t max_kv_b = (available_pool_bytes > target_t1_floor)
+                            ? (available_pool_bytes - target_t1_floor) : 0ULL;
+    uint64_t safe_ctx64 = max_kv_b / (uint64_t)kv_bytes_per_tok;
+    if (safe_ctx64 > (uint64_t)requested_n_ctx) safe_ctx64 = (uint64_t)requested_n_ctx;
+    uint32_t safe_ctx = (uint32_t)safe_ctx64;
+
+    const uint32_t page = (cfg->kv_page_tokens > 0u) ? cfg->kv_page_tokens : 64u;
+    if (page > 1u && safe_ctx >= page) {
+        safe_ctx = (safe_ctx / page) * page;
+    }
+    if (safe_ctx < min_ctx) safe_ctx = min_ctx;
+    if (safe_ctx > requested_n_ctx) safe_ctx = requested_n_ctx;
+
+    const uint64_t eff_kv_bytes = (uint64_t)safe_ctx * (uint64_t)kv_bytes_per_tok;
+    const uint64_t prot_t1_b    = (available_pool_bytes > eff_kv_bytes)
+                                ? (available_pool_bytes - eff_kv_bytes) : 0ULL;
+
+    const uint64_t slots64    = prot_t1_b / (uint64_t)stride;
+    out->effective_n_ctx      = safe_ctx;
+    out->protected_t1_bytes   = prot_t1_b;
+    out->protected_t1_slots   = (slots64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)slots64;
+    out->kv_bytes_trimmed     = (req_kv_bytes > eff_kv_bytes) ? (req_kv_bytes - eff_kv_bytes) : 0ULL;
+    out->guard_triggered      = (safe_ctx < requested_n_ctx);
+    out->thrash_cliff_avoided = out->guard_triggered;
+    return 0;
+}
