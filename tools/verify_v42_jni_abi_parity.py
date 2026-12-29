@@ -558,6 +558,21 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
     n = len(text)
     while i < n:
         ch = text[i]
+        if ch == "'":
+            # Skip Kotlin character literal (e.g. '"', '}', '\'', '\u0022')
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    break
+                i += 1
+            continue
+
         if ch == '"':
             # Skip string literal (handles triple-quoted strings too)
             if text[i : i + 3] == '"""':
@@ -607,21 +622,21 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
                         depth -= 1
                     j += 1
                 params_raw = text[p_start : j - 1]
-                # Parse optional return type `: Type` before newline / '{' / '='
+                # Parse optional return type `: Type` (including multiline `)\n    : Type`)
                 ret_jni = "void"
                 k = j
                 while k < n and text[k] in " \t\r\n":
-                    if text[k] == "\n":
-                        break
                     k += 1
                 if k < n and text[k] == ":":
                     k += 1
-                    while k < n and text[k] in " \t":
+                    while k < n and text[k] in " \t\r\n":
                         k += 1
                     r_start = k
                     while k < n and (text[k].isalnum() or text[k] in "_?.<>"):
                         k += 1
                     ret_jni = kotlin_type_to_jni(text[r_start:k])
+                else:
+                    k = j
 
                 param_types: List[str] = []
                 for p in _split_top_level_commas(params_raw):
@@ -861,7 +876,7 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
                 sym_name = cstr(str_off + st_name)
                 if not sym_name:
                     continue
-                if st_shndx != 0 and bind in (1, 2) and vis == 0:
+                if st_shndx != 0 and bind in (1, 2) and vis in (0, 3):
                     exported_syms.append(sym_name)
                 elif st_shndx == 0:
                     imported_syms.append(sym_name)
@@ -1247,12 +1262,34 @@ def validate_check_asm_receipt(
         failures.append("check_asm receipt missing hazard_summary dict")
     else:
         for k in CHECK_ASM_HAZARD_KEYS:
-            if k in hz and int(hz[k]) != 0:
-                failures.append(f"check_asm hazard {k}={hz[k]} != 0")
-        # Require at least the core 5 hazard counters to be present
-        for k in CHECK_ASM_HAZARD_KEYS[:5]:
             if k not in hz:
                 failures.append(f"check_asm receipt missing required hazard key '{k}'")
+            elif int(hz[k]) != 0:
+                failures.append(f"check_asm hazard {k}={hz[k]} != 0")
+
+    # Enforce target filename binding so an LLM receipt cannot validate an Image skel (or vice versa)
+    rec_target = rep.get("target")
+    if isinstance(rec_target, str) and rec_target.strip():
+        target_base = Path(rec_target.strip().replace("\\", "/")).name
+        allowed_bases = {spec.filename, Path(spec.stage_relpath).name}
+        if target_base not in allowed_bases:
+            failures.append(
+                f"check_asm receipt target mismatch: receipt={target_base!r}, "
+                f"expected one of {sorted(allowed_bases)}"
+            )
+
+    # Enforce <= 4096 B max stack frame across all_functions when emitted by check_asm.py
+    all_fns = rep.get("all_functions")
+    if isinstance(all_fns, list):
+        oversized = [
+            f"{fn.get('name', '?')}({fn.get('stack_frame_bytes')}B)"
+            for fn in all_fns
+            if isinstance(fn, dict) and int(fn.get("stack_frame_bytes") or 0) > 4096
+        ]
+        if oversized:
+            failures.append(
+                f"check_asm max stack frame > 4096B ({len(oversized)} funcs): {oversized[:5]}"
+            )
 
     # Optional cryptographic receipt binding if present
     rec_sha = rep.get("elf_sha256")
@@ -1523,13 +1560,16 @@ def check_engine_version_parity(
             failures=failures,
         )
 
-    # Check dual-copy assets/ENGINE_VERSION.json parity
+    # Check dual-copy assets/ENGINE_VERSION.json parity (main copy is strictly required)
     root_sha = sha256_bytes(root_manifest.read_bytes())
     variant_dirs = (
         "main", "play", "sideload", "debug", "release",
         "playDebug", "playRelease", "sideloadDebug", "sideloadRelease",
     )
     src_dir = android_root / "app" / "src"
+    main_assets_manifest = src_dir / "main" / "assets" / "ENGINE_VERSION.json"
+    if not main_assets_manifest.is_file():
+        failures.append("Missing required dual-copy app/src/main/assets/ENGINE_VERSION.json")
     for vd in variant_dirs:
         am = src_dir / vd / "assets" / "ENGINE_VERSION.json"
         if am.is_file():
@@ -2285,6 +2325,7 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
                 )
             )
 
+        used_receipt_paths: Dict[Path, str] = {}
         for dspec in DSP_SKEL_SPECS:
             so_path = None
             if android_root is not None and (android_root / dspec.stage_relpath).is_file():
@@ -2306,22 +2347,35 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
 
             rec_path: Optional[Path] = None
             if receipt_dir is not None:
+                # Strictly require unique per-artifact receipt names (never collide dsp vs img_dsp!)
                 cand1 = receipt_dir / f"{dspec.artifact_key}.json"
-                cand2 = receipt_dir / Path(dspec.receipt_relpath).name
+                cand2 = receipt_dir / f"check_asm_{dspec.artifact_key}.json"
                 rec_path = cand1 if cand1.is_file() else (cand2 if cand2.is_file() else cand1)
             else:
                 cand = engine_root / dspec.receipt_relpath
                 if cand.is_file() or args.require_check_asm:
                     rec_path = cand
 
-            results.append(
-                audit_hexagon_dsp_so(
-                    spec=dspec,
-                    so_path=so_path,
-                    receipt_path=rec_path,
-                    require_receipt=args.require_check_asm,
-                )
+            dup_owner: Optional[str] = None
+            if rec_path is not None and rec_path.is_file():
+                resolved_rec = rec_path.resolve()
+                if resolved_rec in used_receipt_paths:
+                    dup_owner = used_receipt_paths[resolved_rec]
+                else:
+                    used_receipt_paths[resolved_rec] = dspec.artifact_key
+
+            dres = audit_hexagon_dsp_so(
+                spec=dspec,
+                so_path=so_path,
+                receipt_path=rec_path,
+                require_receipt=args.require_check_asm,
             )
+            if dup_owner is not None:
+                dres.passed = False
+                dres.failures.append(
+                    f"Duplicate check_asm receipt reused across {dup_owner} and {dspec.artifact_key}: {rec_path}"
+                )
+            results.append(dres)
 
     # 4. Cross-repo environment-variable contract audit
     if args.check_env_contract and android_root is not None:
