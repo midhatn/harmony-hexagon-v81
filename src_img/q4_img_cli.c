@@ -66,6 +66,16 @@ static void print_usage(const char *prog) {
             "  --sigma <F>               Sigma value for --dit-single-block (default 0.9)\n"
             "  --prompt <text>           Generation or edit prompt (required unless --token-ids or --load-stage-bin)\n"
             "  --ref-image <in.png>      Optional reference PNG for photo editing\n"
+            "  --canvas <in.png>         Optional base canvas PNG for pixel-masked inpainting / img2img\n"
+            "  --mask <mask.png>         Optional edit mask PNG (0=Snapback locked bg, 255=edit)\n"
+            "  --denoise <F>             Denoising strength in (0, 1] for --canvas inpainting (default 1.0)\n"
+            "  --diff-diffusion          Enable continuous Differential Diffusion strength gating\n"
+            "  --mask-feather <N>        Inward zero-lock soft-mask feather radius in px (default 0)\n"
+            "  --facefix                 Enable localized face-crop refine pass (PSNR=inf outside crop)\n"
+            "  --facefix-denoise <F>     Denoise strength for --facefix crop pass (default 0.40)\n"
+            "  --stream-2slot            Force strict 0/N resident 2-slot DiT streaming (<=220 MiB HWM)\n"
+            "  --vae-tiled-bpb           Enable blend_per_batch streaming tiled VAE decode (-36..-42%% RAM)\n"
+            "  --vae-tile-px <N>         Tile size in output pixels for --vae-tiled-bpb (default auto)\n"
             "  --width <W>               Output width  (default 512, 64..2048)\n"
             "  --height <H>              Output height (default 512, 64..2048)\n"
             "  --steps <N>               Denoising steps (0 = container default)\n"
@@ -169,6 +179,26 @@ int main(int argc, char **argv) {
             greq.prompt = argv[++i];
         } else if (strcmp(argv[i], "--ref-image") == 0 && i + 1 < argc) {
             greq.ref_image_path = argv[++i];
+        } else if (strcmp(argv[i], "--canvas") == 0 && i + 1 < argc) {
+            greq.canvas_image_path = argv[++i];
+        } else if (strcmp(argv[i], "--mask") == 0 && i + 1 < argc) {
+            greq.mask_image_path = argv[++i];
+        } else if (strcmp(argv[i], "--denoise") == 0 && i + 1 < argc) {
+            greq.denoise_strength = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--diff-diffusion") == 0) {
+            greq.diff_diffusion = true;
+        } else if (strcmp(argv[i], "--mask-feather") == 0 && i + 1 < argc) {
+            greq.mask_feather_px = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--facefix") == 0) {
+            greq.facefix = true;
+        } else if (strcmp(argv[i], "--facefix-denoise") == 0 && i + 1 < argc) {
+            greq.facefix_denoise = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--stream-2slot") == 0) {
+            greq.strict_2slot_stream = true;
+        } else if (strcmp(argv[i], "--vae-tiled-bpb") == 0) {
+            greq.tiled_vae_blend_per_batch = true;
+        } else if (strcmp(argv[i], "--vae-tile-px") == 0 && i + 1 < argc) {
+            greq.vae_tile_px = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             greq.out_png_path = argv[++i];
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
@@ -438,7 +468,8 @@ int main(int argc, char **argv) {
            "\"stage1_te_ms\":%.2f,\"te_io_ms\":%.2f,\"te_compute_ms\":%.2f,"
            "\"stage2_dit_ms\":%.2f,\"dit_io_ms\":%.2f,\"dit_dsp_ms\":%.2f,\"dit_glue_ms\":%.2f,"
            "\"dit_cached_blocks\":%u,\"fbcache_hits\":%u,"
-           "\"stage3_vae_ms\":%.2f,\"vae_gpu\":%s,\"vae_im2col_ms\":%.2f,\"vae_gemm_ms\":%.2f,\"vae_other_ms\":%.2f,"
+           "\"stage3_vae_ms\":%.2f,\"vae_gpu\":%s,\"vae_tiled_bpb\":%s,\"vae_im2col_ms\":%.2f,\"vae_gemm_ms\":%.2f,\"vae_other_ms\":%.2f,"
+           "\"inpaint_snapback\":%s,\"facefix_regions\":%u,\"te_prefix_hit\":%s,\"te_prefix_reused\":%u,"
            "\"total_ms\":%.2f,\"stream_bytes\":%llu,\"peak_staging_mb\":%.2f,\"out\":\"",
            caps.backend_name,
            st.steps_completed,
@@ -449,7 +480,12 @@ int main(int argc, char **argv) {
            st.stage2_dit_ms, st.dit_io_ms, st.dit_dsp_ms, st.dit_glue_ms,
            st.dit_cached_blocks, st.fbcache_hits,
            st.stage3_vae_ms, st.vae_used_gpu ? "true" : "false",
+           st.vae_used_blend_per_batch ? "true" : "false",
            st.vae_im2col_ms, st.vae_gemm_ms, st.vae_other_ms,
+           st.inpaint_snapback_applied ? "true" : "false",
+           st.facefix_regions_refined,
+           st.te_prefix_cache_hit ? "true" : "false",
+           st.te_prefix_tokens_reused,
            st.total_ms,
            (unsigned long long)st.stream.bytes_read,
            (double)st.stream.peak_staging_bytes / (1024.0 * 1024.0));

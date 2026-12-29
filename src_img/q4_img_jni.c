@@ -312,13 +312,43 @@ static jint jni_image_generate_impl(JNIEnv  *env,
     req.out_png_path   = out_path;
     req.progress_cb    = has_cb ? jni_progress_trampoline : NULL;
     req.progress_user  = has_cb ? &jctx : NULL;
-    /* Honor Android 8 GB / memory-tier env overrides (HARMONY_IMG_DIT_CACHE_MB,
-     * HARMONY_IMG_DISABLE_GPU_VAE) end-to-end while keeping auto-detect fallback. */
+    /* Honor Android 8 GB / memory-tier & v4.2 FLUX.2 env overrides end-to-end while
+     * keeping all 5 frozen JNI exports 100% signature-untouched (LEGACY_JNI_SIG_DIFF=0). */
     q4_img_gen_req_apply_env_overrides(&req);
+
+    /* Defensively snapshot env-backed path pointers locally before releasing into C engine */
+    char *canvas_dup = NULL;
+    char *mask_dup   = NULL;
+    if (req.canvas_image_path && req.canvas_image_path[0]) {
+        canvas_dup = strdup(req.canvas_image_path);
+        if (!canvas_dup) {
+            free(prompt); free(ref_path); free(out_path);
+            pthread_mutex_lock(&g_img_mu);
+            g_img_generating = false;
+            pthread_cond_broadcast(&g_img_cv);
+            pthread_mutex_unlock(&g_img_mu);
+            return (jint)Q4_IMG_ERR_OOM;
+        }
+        req.canvas_image_path = canvas_dup;
+    }
+    if (req.mask_image_path && req.mask_image_path[0]) {
+        mask_dup = strdup(req.mask_image_path);
+        if (!mask_dup) {
+            free(canvas_dup); free(prompt); free(ref_path); free(out_path);
+            pthread_mutex_lock(&g_img_mu);
+            g_img_generating = false;
+            pthread_cond_broadcast(&g_img_cv);
+            pthread_mutex_unlock(&g_img_mu);
+            return (jint)Q4_IMG_ERR_OOM;
+        }
+        req.mask_image_path = mask_dup;
+    }
 
     q4_img_gen_stats_t stats;
     int rc = q4_img_engine_generate(eng, &req, &stats);
 
+    free(canvas_dup);
+    free(mask_dup);
     free(prompt);
     free(ref_path);
     free(out_path);
@@ -328,11 +358,16 @@ static jint jni_image_generate_impl(JNIEnv  *env,
     pthread_cond_broadcast(&g_img_cv);
     pthread_mutex_unlock(&g_img_mu);
 
-    IMG_LOGI("nativeImageGenerate rc=%d steps=%u layers=%u vis=%d cache_mb=%d no_gpu_vae=%d total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
+    IMG_LOGI("nativeImageGenerate rc=%d steps=%u layers=%u vis=%d cache_mb=%d no_gpu_vae=%d "
+             "stream2=%d bpb=%d snap=%d ff=%u total=%.1f ms (te=%.1f dit=%.1f vae=%.1f)",
              rc, stats.steps_completed,
              (stats.layers_generated > 0u) ? stats.layers_generated : 1u,
              stats.te_used_vision ? 1 : 0,
              (int)req.dit_cache_mb, req.disable_gpu_vae ? 1 : 0,
+             req.strict_2slot_stream ? 1 : 0,
+             stats.vae_used_blend_per_batch ? 1 : 0,
+             stats.inpaint_snapback_applied ? 1 : 0,
+             stats.facefix_regions_refined,
              stats.total_ms, stats.stage1_te_ms, stats.stage2_dit_ms, stats.stage3_vae_ms);
     return (jint)rc;
 }

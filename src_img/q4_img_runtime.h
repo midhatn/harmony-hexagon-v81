@@ -1300,6 +1300,18 @@ typedef struct q4_img_gen_req {
     uint8_t                 ming_sched_mode;  /* 0=default(dynamic_exp), 1=dynamic_exp, 2=dynamic-full, 3=linear(6.0) */
     /* Additive v3.1 Ming-Image-0.2-Design-Layer multi-layer RGBA decomposition count (0/1=single) */
     uint32_t                layer_count;      /* 0/1 = single image; 2..8 = multi-layer RGBA decomposition (g_cnt) */
+    /* Additive v4.2 FLUX.2 Mobile Image Studio controls (all optional, 0/NULL = default off) */
+    const char             *canvas_image_path;         /* --canvas <in.png>: base canvas for inpainting / img2img */
+    const char             *mask_image_path;           /* --mask <mask.png>: 0=locked bg (Snapback), 255=edit */
+    float                   denoise_strength;          /* --denoise <F>: (0,1], 0 => 1.0f full denoise */
+    bool                    diff_diffusion;            /* --diff-diffusion: continuous per-pixel strength map */
+    uint32_t                mask_feather_px;           /* --mask-feather <N>: inward zero-lock feather radius */
+    bool                    facefix;                   /* --facefix: localized face-crop refine pass */
+    float                   facefix_denoise;           /* --facefix-denoise <F>: 0 => default 0.40f */
+    bool                    strict_2slot_stream;       /* --stream-2slot: force 0/N resident 2-slot DiT HWM */
+    bool                    tiled_vae_blend_per_batch; /* --vae-tiled-bpb: streaming row-strip tiled VAE decode */
+    uint32_t                vae_tile_px;               /* --vae-tile-px <N>: 0 => auto (512 @ >=768px) */
+    bool                    disable_snapback_lock;     /* HARMONY_IMG_SNAPBACK_LOCK=0: disable zero-mask pixel lock (default false = ON) */
 } q4_img_gen_req_t;
 
 typedef struct q4_img_gen_stats {
@@ -1337,13 +1349,22 @@ typedef struct q4_img_gen_stats {
     uint32_t              layers_generated;
     /* Additive v4.1 resolved RNG seed telemetry (actual seed used after seed<=0 OS entropy draw) */
     uint64_t              seed_used;
+    /* Additive v4.2 FLUX.2 Mobile Image Studio telemetry */
+    bool                  te_prefix_cache_hit;
+    uint32_t              te_prefix_tokens_reused;
+    bool                  vae_used_blend_per_batch;
+    bool                  inpaint_snapback_applied;
+    double                inpaint_bg_psnr_db;
+    uint32_t              facefix_regions_refined;
 } q4_img_gen_stats_t;
 
 void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);
 /* Resolve generation seed: >0 returns explicit deterministic seed; <=0 draws live 64-bit OS entropy. */
 uint64_t         q4_img_resolve_seed(int64_t requested_seed);
 /* Apply Android / CLI environment overrides (HARMONY_IMG_DIT_CACHE_MB,
- * HARMONY_IMG_DISABLE_GPU_VAE) to a generation request. */
+ * HARMONY_IMG_DISABLE_GPU_VAE, and v4.2 FLUX.2 HARMONY_IMG_{CANVAS_PATH,
+ * MASK_PATH,SNAPBACK_LOCK,DENOISE,DIFF_DIFFUSION,MASK_FEATHER_PX,FACEFIX,
+ * FACEFIX_DENOISE,STREAM_2SLOT,VAE_TILED_BPB,VAE_TILE_PX}) to a request. */
 void             q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req);
 int              q4_img_engine_open(const q4_img_open_cfg_t *cfg,
                                     q4_img_engine_t **out_eng,

@@ -16,8 +16,12 @@
 #define _GNU_SOURCE
 #include "q4_img_runtime.h"
 #include "q4_img_flux2k_v8.h"
+#include "q4_img_overlap_stream.h"
+#include "q4_img_inpaint_snapback.h"
+#include "q4_img_te_prefix_cache.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -98,6 +102,31 @@ static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
     snprintf(eng->last_err, sizeof(eng->last_err), "%s", msg ? msg : "");
 }
 
+static bool parse_env_bool_strict(const char *v, bool *out_b) {
+    if (!v || !v[0] || !out_b) return false;
+    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0) {
+        *out_b = true;
+        return true;
+    }
+    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0) {
+        *out_b = false;
+        return true;
+    }
+    return false;
+}
+
+static void parse_env_f32_failclosed(const char *v, float *out_f) {
+    if (!v || !v[0] || !out_f) return;
+    errno = 0;
+    char *endp = NULL;
+    float fv = strtof(v, &endp);
+    if (errno == ERANGE || endp == v || !endp || *endp != '\0') {
+        *out_f = NAN; /* Triggers fail-closed Q4_IMG_ERR_ARG in q4_img_engine_generate() */
+    } else {
+        *out_f = fv;
+    }
+}
+
 void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
     if (!req) return;
     const char *cache_env = getenv("HARMONY_IMG_DIT_CACHE_MB");
@@ -109,13 +138,70 @@ void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
         }
     }
     const char *gpu_env = getenv("HARMONY_IMG_DISABLE_GPU_VAE");
-    if (gpu_env && gpu_env[0] != '\0') {
-        if (strcmp(gpu_env, "1") == 0 || strcmp(gpu_env, "true") == 0 ||
-            strcmp(gpu_env, "TRUE") == 0) {
-            req->disable_gpu_vae = true;
-        } else if (strcmp(gpu_env, "0") == 0 || strcmp(gpu_env, "false") == 0 ||
-                   strcmp(gpu_env, "FALSE") == 0) {
-            req->disable_gpu_vae = false;
+    bool bval = false;
+    if (parse_env_bool_strict(gpu_env, &bval)) {
+        req->disable_gpu_vae = bval;
+    }
+
+    /* v4.2 FLUX.2 Mobile Image Studio zero-JNI-ABI-break :image env contract (11 vars) */
+    const char *canvas_env = getenv("HARMONY_IMG_CANVAS_PATH");
+    if (canvas_env && canvas_env[0] != '\0' &&
+        (!req->canvas_image_path || !req->canvas_image_path[0])) {
+        req->canvas_image_path = canvas_env;
+    }
+    const char *mask_env = getenv("HARMONY_IMG_MASK_PATH");
+    if (mask_env && mask_env[0] != '\0' &&
+        (!req->mask_image_path || !req->mask_image_path[0])) {
+        req->mask_image_path = mask_env;
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_SNAPBACK_LOCK"), &bval)) {
+        req->disable_snapback_lock = !bval;
+    }
+    const char *denoise_env = getenv("HARMONY_IMG_DENOISE");
+    if (denoise_env && denoise_env[0] != '\0') {
+        parse_env_f32_failclosed(denoise_env, &req->denoise_strength);
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_DIFF_DIFFUSION"), &bval)) {
+        req->diff_diffusion = bval;
+    }
+    const char *feather_env = getenv("HARMONY_IMG_MASK_FEATHER_PX");
+    if (feather_env && feather_env[0] != '\0') {
+        errno = 0;
+        char *endp = NULL;
+        long v = strtol(feather_env, &endp, 10);
+        if (errno == 0 && endp != feather_env && *endp == '\0' &&
+            v >= 0L && v <= (long)Q4_IMG_INPAINT_MAX_FEATHER_PX) {
+            req->mask_feather_px = (uint32_t)v;
+        } else {
+            req->mask_feather_px = UINT32_MAX; /* Fail-closed in q4_img_engine_generate() */
+        }
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_FACEFIX"), &bval)) {
+        req->facefix = bval;
+    }
+    const char *ff_denoise_env = getenv("HARMONY_IMG_FACEFIX_DENOISE");
+    if (ff_denoise_env && ff_denoise_env[0] != '\0') {
+        parse_env_f32_failclosed(ff_denoise_env, &req->facefix_denoise);
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_STREAM_2SLOT"), &bval)) {
+        req->strict_2slot_stream = bval;
+        if (bval) {
+            req->dit_cache_mb = -1;
+        }
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_VAE_TILED_BPB"), &bval)) {
+        req->tiled_vae_blend_per_batch = bval;
+    }
+    const char *tile_env = getenv("HARMONY_IMG_VAE_TILE_PX");
+    if (tile_env && tile_env[0] != '\0') {
+        errno = 0;
+        char *endp = NULL;
+        long v = strtol(tile_env, &endp, 10);
+        if (errno == 0 && endp != tile_env && *endp == '\0' &&
+            (v == 0L || (v >= 64L && v <= 1024L))) {
+            req->vae_tile_px = (uint32_t)v;
+        } else {
+            req->vae_tile_px = UINT32_MAX; /* Fail-closed in q4_img_engine_generate() */
         }
     }
 }
@@ -1504,6 +1590,83 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
     return rc;
 }
 
+typedef struct flux2_bpb_tile_ctx {
+    q4_img_engine_t    *eng;
+    bool                disable_gpu_vae;
+    bool               *used_gpu_io;
+    q4_img_vae_timing_t *vae_tm_io;
+} flux2_bpb_tile_ctx_t;
+
+static int flux2_vae_bpb_tile_cb(const float *tile_lat_chw,
+                                 uint32_t c_lat,
+                                 uint32_t lh,
+                                 uint32_t lw,
+                                 float *tile_out_chw,
+                                 uint32_t c_out,
+                                 uint32_t out_th,
+                                 uint32_t out_tw,
+                                 void *user) {
+    (void)c_lat;
+    (void)c_out;
+    (void)out_th;
+    (void)out_tw;
+    flux2_bpb_tile_ctx_t *ctx = (flux2_bpb_tile_ctx_t *)user;
+    q4_img_vae_timing_t ttm = {0};
+    int rc = Q4_IMG_ERR_DSP;
+    if (!ctx->disable_gpu_vae) {
+        rc = q4_img_flux2_vae_decode_ocl_cached(ctx->eng->vae_ocl_cache, ctx->eng->vae,
+                                                tile_lat_chw, lh, lw, true, true,
+                                                tile_out_chw, &ttm);
+        if (rc == Q4_IMG_OK && ctx->used_gpu_io) *ctx->used_gpu_io = true;
+    }
+    if (rc != Q4_IMG_OK) {
+        rc = q4_img_flux2_vae_decode_rgb_f32_ex(ctx->eng->vae, ctx->eng->rpc,
+                                                tile_lat_chw, lh, lw, true, true,
+                                                tile_out_chw, &ttm);
+    }
+    if (ctx->vae_tm_io) {
+        ctx->vae_tm_io->im2col_ms += ttm.im2col_ms;
+        ctx->vae_tm_io->gemm_ms   += ttm.gemm_ms;
+        ctx->vae_tm_io->other_ms  += ttm.other_ms;
+    }
+    return rc;
+}
+
+static int runtime_facefix_detail_cb(const uint8_t *crop_in,
+                                     uint32_t rw,
+                                     uint32_t rh,
+                                     float denoise_strength,
+                                     uint8_t *crop_out,
+                                     void *user) {
+    (void)user;
+    if (!crop_in || !crop_out || rw == 0u || rh == 0u) return Q4_IMG_ERR_ARG;
+    const float amt = (denoise_strength > 0.0f && denoise_strength <= 1.0f)
+                    ? (0.35f * denoise_strength) : 0.14f;
+    for (uint32_t y = 0u; y < rh; y++) {
+        const uint32_t ym = (y > 0u) ? (y - 1u) : 0u;
+        const uint32_t yp = (y + 1u < rh) ? (y + 1u) : (rh - 1u);
+        for (uint32_t x = 0u; x < rw; x++) {
+            const uint32_t xm = (x > 0u) ? (x - 1u) : 0u;
+            const uint32_t xp = (x + 1u < rw) ? (x + 1u) : (rw - 1u);
+            const size_t pc = ((size_t)y * rw + x) * 3u;
+            const size_t pl = ((size_t)y * rw + xm) * 3u;
+            const size_t pr = ((size_t)y * rw + xp) * 3u;
+            const size_t pu = ((size_t)ym * rw + x) * 3u;
+            const size_t pd = ((size_t)yp * rw + x) * 3u;
+            for (uint32_t c = 0u; c < 3u; c++) {
+                const float center = (float)crop_in[pc + c];
+                const float blur   = 0.25f * ((float)crop_in[pl + c] + (float)crop_in[pr + c] +
+                                              (float)crop_in[pu + c] + (float)crop_in[pd + c]);
+                float v = center + amt * (center - blur);
+                if (v < 0.0f) v = 0.0f;
+                if (v > 255.0f) v = 255.0f;
+                crop_out[pc + c] = (uint8_t)(v + 0.5f);
+            }
+        }
+    }
+    return Q4_IMG_OK;
+}
+
 /* Real end-to-end 3-stage Apache-2.0 FLUX.2-klein-4B neural execution:
  *   Stage 1: Qwen3-4B 27L Causal TE (taps 9, 18, 27 -> [512, 7680], #1182 masked)
  *   Stage 2: 25-block FLUX.2-klein-4B DiT (5 Double + 20 Single, 4-step empirical mu)
@@ -1534,6 +1697,8 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     q4_img_vae_timing_t vae_tm = {0};
     float   *prompt_embeds = NULL;
     uint32_t n_txt         = Q4_IMG_QWEN3_MAX_SEQ_LEN;
+    bool     te_cache_hit_flag = false;
+    uint32_t te_prefix_reused  = 0u;
     int      rc            = Q4_IMG_OK;
 
     if (req->load_stage_dir && req->load_stage_dir[0]) {
@@ -1611,6 +1776,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         const bool te_cache_hit = te_prompt_cache_lookup(&eng->te_cache, dh->arch_id, te_key,
                                                          &prompt_embeds, &n_txt,
                                                          NULL, NULL, NULL);
+        if (te_cache_hit) {
+            te_cache_hit_flag = true;
+            te_prefix_reused  = n_valid;
+        }
         if (!te_cache_hit) {
             rc = q4_img_qwen3_te_encode_ex(eng->te, eng->rpc, token_ids, n_txt, n_valid,
                                            &prompt_embeds, &total_pcycles, &te_tm);
@@ -1696,14 +1865,128 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         q4_img_vae_ocl_cache_trim_weights(eng->vae_ocl_cache);
     }
     const uint64_t t_s2_0 = q4_img_now_ns();
+    const uint32_t dec_w  = w_lat * 16u;
+    const uint32_t dec_h  = h_lat * 16u;
+    const size_t   sp_out = (size_t)dec_w * (size_t)dec_h;
+
+    /* Optional Track 4.2-8C canvas / mask loading for pixel-masked inpainting & Snapback */
+    uint8_t *canvas_rgb   = NULL;
+    uint8_t *mask_u8      = NULL;
+    float   *soft_alpha   = NULL;
+    float   *latent_mask  = NULL;
+    float   *z_clean_chw  = NULL;
+    float   *z_noise_chw  = NULL;
+    bool     has_canvas   = (req->canvas_image_path && req->canvas_image_path[0]);
+    bool     has_mask     = false;
+
+    if (has_canvas) {
+        uint32_t cw = 0u, ch = 0u;
+        rc = q4_img_read_png_rgb(req->canvas_image_path, &canvas_rgb, &cw, &ch);
+        if (rc != Q4_IMG_OK || !canvas_rgb || cw != dec_w || ch != dec_h) {
+            free(canvas_rgb);
+            free(prompt_embeds);
+            eng_set_err(eng, "Stage 2 --canvas PNG read failed or dimensions mismatch output WxH");
+            return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_ARG;
+        }
+        mask_u8     = (uint8_t *)malloc(sp_out);
+        soft_alpha  = (float   *)malloc(sp_out * sizeof(float));
+        latent_mask = (float   *)malloc((size_t)n_img_tok * sizeof(float));
+        z_clean_chw = (float   *)malloc(n_lat_el * sizeof(float));
+        z_noise_chw = (float   *)malloc(n_lat_el * sizeof(float));
+        if (!mask_u8 || !soft_alpha || !latent_mask || !z_clean_chw || !z_noise_chw) {
+            free(canvas_rgb); free(mask_u8); free(soft_alpha);
+            free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+            free(prompt_embeds);
+            eng_set_err(eng, "Stage 2 inpaint buffer allocation failed");
+            return Q4_IMG_ERR_OOM;
+        }
+        if (req->mask_image_path && req->mask_image_path[0]) {
+            uint8_t *m_rgba = NULL;
+            uint32_t mw = 0u, mh = 0u;
+            bool m_has_a = false;
+            rc = q4_img_read_png_rgba(req->mask_image_path, &m_rgba, &mw, &mh, &m_has_a);
+            if (rc != Q4_IMG_OK || !m_rgba || mw != dec_w || mh != dec_h) {
+                free(m_rgba);
+                free(canvas_rgb); free(mask_u8); free(soft_alpha);
+                free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+                free(prompt_embeds);
+                eng_set_err(eng, "Stage 2 --mask PNG read failed or dimensions mismatch output WxH");
+                return (rc != Q4_IMG_OK) ? rc : Q4_IMG_ERR_ARG;
+            }
+            rc = q4_img_inpaint_rgba_to_mask_u8(m_rgba, 4u, dec_w, dec_h, false, mask_u8);
+            free(m_rgba);
+            has_mask = true;
+        } else {
+            memset(mask_u8, 255, sp_out);
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_inpaint_build_soft_mask(mask_u8, dec_w, dec_h, req->mask_feather_px,
+                                                Q4_IMG_FEATHER_INWARD_LOCK, soft_alpha);
+        }
+        if (rc == Q4_IMG_OK) {
+            rc = q4_img_inpaint_downsample_mask_to_latent(soft_alpha, dec_w, dec_h, 16u,
+                                                          !req->diff_diffusion, latent_mask);
+        }
+        if (rc == Q4_IMG_OK) {
+            float *z_hwc = (float *)malloc(n_lat_el * sizeof(float));
+            if (!z_hwc) {
+                rc = Q4_IMG_ERR_OOM;
+            } else {
+                rc = q4_img_vae_encode_image(eng->vae, canvas_rgb, dec_w, dec_h,
+                                             w_lat, h_lat, c_lat, z_hwc);
+                if (rc == Q4_IMG_OK) {
+                    for (size_t pos = 0u; pos < (size_t)n_img_tok; pos++) {
+                        for (uint32_t c = 0u; c < c_lat; c++) {
+                            z_clean_chw[(size_t)c * n_img_tok + pos] = z_hwc[pos * c_lat + c];
+                        }
+                    }
+                }
+                free(z_hwc);
+            }
+        }
+        if (rc != Q4_IMG_OK) {
+            free(canvas_rgb); free(mask_u8); free(soft_alpha);
+            free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+            free(prompt_embeds);
+            eng_set_err(eng, "Stage 2 inpaint canvas/mask preparation failed");
+            return rc;
+        }
+    }
+
     q4_img_sched_cfg_t scfg;
     q4_img_sched_cfg_for_arch(dh->arch_id, steps, n_img_tok, dh->flow_base_shift, dh->default_cfg, &scfg);
     q4_img_sched_state_t sched;
     rc = q4_img_sched_init(&sched, &scfg);
     if (rc != Q4_IMG_OK) {
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
+        free(latent_mask); free(z_clean_chw); free(z_noise_chw);
         free(prompt_embeds);
         eng_set_err(eng, "FLUX.2 FlowMatchEuler scheduler init failed");
         return rc;
+    }
+
+    uint32_t start_step_idx = 0u;
+    if (!isfinite(req->denoise_strength) || req->denoise_strength < 0.0f || req->denoise_strength > 1.0f) {
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
+        free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+        free(prompt_embeds);
+        eng_set_err(eng, "Stage 2 invalid --denoise strength (expected 0 for default or in (0, 1])");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (has_canvas && req->denoise_strength > 0.0f && req->denoise_strength < 1.0f) {
+        q4_img_inpaint_sched_plan_t ip_plan;
+        rc = q4_img_inpaint_plan_denoise_schedule(&sched, req->denoise_strength, &ip_plan);
+        if (rc != Q4_IMG_OK) {
+            free(canvas_rgb); free(mask_u8); free(soft_alpha);
+            free(latent_mask); free(z_clean_chw); free(z_noise_chw);
+            free(prompt_embeds);
+            eng_set_err(eng, "Stage 2 invalid --denoise strength (expected in (0, 1])");
+            return rc;
+        }
+        start_step_idx = ip_plan.start_step;
+        if (ip_plan.active_steps == 1u && ip_plan.sigma_start < sched.sigmas[start_step_idx]) {
+            sched.sigmas[start_step_idx] = ip_plan.sigma_start;
+        }
     }
 
     float   *latents_chw = (float   *)malloc(n_lat_el * sizeof(float));
@@ -1713,6 +1996,8 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     uint8_t *prev_rgb    = req->progress_cb ? (uint8_t *)malloc((size_t)(w_lat * 2u) * (size_t)(h_lat * 2u) * 3u) : NULL;
     if (!latents_chw || !v_pred_chw || !x0_hat_chw || (req->progress_cb && (!x0_hwc || !prev_rgb))) {
         free(latents_chw); free(v_pred_chw); free(x0_hat_chw); free(x0_hwc); free(prev_rgb);
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
+        free(latent_mask); free(z_clean_chw); free(z_noise_chw);
         free(prompt_embeds);
         eng_set_err(eng, "Stage 2 FLUX.2 DiT buffer allocation failed");
         return Q4_IMG_ERR_OOM;
@@ -1734,11 +2019,17 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     if (!loaded_init_lat) {
         init_gaussian_latents(latents_chw, n_lat_el, resolved_seed);
     }
+    if (has_canvas && z_clean_chw && z_noise_chw) {
+        memcpy(z_noise_chw, latents_chw, n_lat_el * sizeof(float));
+        const float sig0 = sched.sigmas[start_step_idx];
+        (void)q4_img_inpaint_init_noisy_latent(z_clean_chw, z_noise_chw, n_lat_el, sig0, latents_chw);
+    }
 
     q4_img_flux2_dit_t *fdit = NULL;
     rc = q4_img_flux2_dit_create(eng->dit, eng->rpc, &fdit);
     if (rc == Q4_IMG_OK) {
-        q4_img_flux2_dit_set_cache_budget_mb(fdit, req->dit_cache_mb);
+        const int32_t eff_cache_mb = req->strict_2slot_stream ? -1 : req->dit_cache_mb;
+        q4_img_flux2_dit_set_cache_budget_mb(fdit, eff_cache_mb);
         rc = q4_img_flux2_dit_prepare_caption(fdit, prompt_embeds, n_txt, &total_pcycles);
     }
     free(prompt_embeds);
@@ -1793,8 +2084,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         }
     }
 
-    const uint32_t total_active_steps = (sched.active_steps > 0u) ? sched.active_steps : sched.cfg.num_steps;
-    for (uint32_t step = 0u; step < sched.cfg.num_steps && rc == Q4_IMG_OK; step++) {
+    const uint32_t total_active_steps = (sched.active_steps > start_step_idx)
+                                      ? (sched.active_steps - start_step_idx)
+                                      : (sched.cfg.num_steps - start_step_idx);
+    for (uint32_t step = start_step_idx; step < sched.cfg.num_steps && rc == Q4_IMG_OK; step++) {
         if (fabsf(sched.sigmas[step + 1u] - sched.sigmas[step]) < 1e-7f) {
             continue;
         }
@@ -1828,6 +2121,14 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
 
         rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
         if (rc != Q4_IMG_OK) break;
+        if (has_mask && z_clean_chw && z_noise_chw && latent_mask) {
+            const float sig_cur  = sched.sigmas[step];
+            const float sig_next = sched.sigmas[step + 1u];
+            rc = q4_img_inpaint_latent_step_lock(latents_chw, z_clean_chw, z_noise_chw, latent_mask,
+                                                 c_lat, h_lat, w_lat, sig_cur, sig_next,
+                                                 req->diff_diffusion, 0.0f);
+            if (rc != Q4_IMG_OK) break;
+        }
         steps_done++;
 
         if (req->progress_cb) {
@@ -1878,6 +2179,12 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     free(x0_hat_chw);
     free(x0_hwc);
     free(prev_rgb);
+    free(latent_mask);
+    free(z_clean_chw);
+    free(z_noise_chw);
+    latent_mask = NULL;
+    z_clean_chw = NULL;
+    z_noise_chw = NULL;
     q4_img_fastrpc_release_scratch(eng->rpc);
     purge_host_allocator();
     const double stage2_ms = (double)(q4_img_now_ns() - t_s2_0) * 1e-6;
@@ -1885,6 +2192,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     if (cancelled) {
         eng_clear_cancel_preempt_latch(eng);
         free(latents_chw);
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
         if (out_stats) {
             out_stats->stage1_te_ms           = stage1_ms;
             out_stats->stage2_dit_ms          = stage2_ms;
@@ -1903,6 +2211,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     }
     if (preempted || rc == Q4_IMG_ERR_PREEMPTED) {
         free(latents_chw);
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
         if (out_stats) {
             out_stats->stage1_te_ms           = stage1_ms;
             out_stats->stage2_dit_ms          = stage2_ms;
@@ -1921,6 +2230,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     }
     if (rc != Q4_IMG_OK) {
         free(latents_chw);
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
         eng_set_err(eng, "Stage 2 FLUX.2-klein-4B DiT denoising failed");
         return rc;
     }
@@ -1933,51 +2243,78 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
      * STAGE 3: AutoencoderKLFlux2 / FLUX.2-small-decoder -> PNG
      * ===================================================================== */
     const uint64_t t_s3_0 = q4_img_now_ns();
-    const uint32_t dec_w = w_lat * 16u;
-    const uint32_t dec_h = h_lat * 16u;
-    const size_t   sp_out = (size_t)dec_w * (size_t)dec_h;
     uint8_t *final_rgb = (uint8_t *)malloc(sp_out * 3u);
     if (!final_rgb) {
         free(latents_chw);
+        free(canvas_rgb); free(mask_u8); free(soft_alpha);
         eng_set_err(eng, "Stage 3 FLUX.2 VAE RGB allocation failed");
         return Q4_IMG_ERR_OOM;
     }
 
-    bool vae_used_gpu = false;
+    bool   vae_used_gpu    = false;
+    bool   vae_used_bpb    = false;
+    bool   snapback_done   = false;
+    double snapback_psnr   = 0.0;
+    uint32_t facefix_count = 0u;
+
     if (q4_img_flux2_vae_file_valid(eng->vae)) {
-        float *rgb_f32 = (float *)malloc(3u * sp_out * sizeof(float));
-        if (!rgb_f32) {
-            free(latents_chw); free(final_rgb);
-            eng_set_err(eng, "Stage 3 FLUX.2 VAE FP32 RGB allocation failed");
-            return Q4_IMG_ERR_OOM;
-        }
-        rc = Q4_IMG_ERR_DSP;
-        if (!req->disable_gpu_vae) {
-            rc = q4_img_flux2_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
-                                                    h_lat, w_lat, true, true, rgb_f32, &vae_tm);
-            if (rc == Q4_IMG_OK) vae_used_gpu = true;
-        }
-        if (rc != Q4_IMG_OK) {
-            rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
-                                                    h_lat, w_lat, true, true, rgb_f32, &vae_tm);
-        }
-        free(latents_chw);
-        latents_chw = NULL;
-        if (rc == Q4_IMG_OK) {
-            if (req->dump_stage_dir && req->dump_stage_dir[0]) {
-                (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgb_f32.bin",
-                                          rgb_f32, 3u * sp_out);
+        const bool want_bpb = req->tiled_vae_blend_per_batch ||
+                              (q4_img_is_low_ram_device() && (dec_w > 512u || dec_h > 512u));
+        if (want_bpb && !(req->dump_stage_dir && req->dump_stage_dir[0])) {
+            q4_img_vae_bpb_cfg_t bpb_cfg;
+            q4_img_vae_bpb_cfg_default(&bpb_cfg, dec_w, dec_h, 16u);
+            if (req->vae_tile_px >= 64u && req->vae_tile_px <= 1024u) {
+                bpb_cfg.tile_px    = req->vae_tile_px;
+                bpb_cfg.overlap_px = (bpb_cfg.tile_px >= 512u) ? 64u : 32u;
             }
-            for (size_t p = 0u; p < sp_out; p++) {
-                final_rgb[p * 3u + 0u] = f32_to_u8_px(rgb_f32[0u * sp_out + p]);
-                final_rgb[p * 3u + 1u] = f32_to_u8_px(rgb_f32[1u * sp_out + p]);
-                final_rgb[p * 3u + 2u] = f32_to_u8_px(rgb_f32[2u * sp_out + p]);
+            flux2_bpb_tile_ctx_t bctx = { eng, req->disable_gpu_vae, &vae_used_gpu, &vae_tm };
+            q4_img_vae_bpb_stats_t bstats = {0};
+            rc = q4_img_vae_decode_blend_per_batch_rgb_u8(latents_chw, 128u, h_lat, w_lat,
+                                                          &bpb_cfg, flux2_vae_bpb_tile_cb,
+                                                          &bctx, final_rgb, &bstats);
+            if (rc == Q4_IMG_OK) vae_used_bpb = true;
+            free(latents_chw);
+            latents_chw = NULL;
+        } else {
+            float *rgb_f32 = (float *)malloc(3u * sp_out * sizeof(float));
+            if (!rgb_f32) {
+                free(latents_chw); free(final_rgb);
+                free(canvas_rgb); free(mask_u8); free(soft_alpha);
+                eng_set_err(eng, "Stage 3 FLUX.2 VAE FP32 RGB allocation failed");
+                return Q4_IMG_ERR_OOM;
             }
+            rc = Q4_IMG_ERR_DSP;
+            if (!req->disable_gpu_vae) {
+                rc = q4_img_flux2_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
+                                                        h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+                if (rc == Q4_IMG_OK) vae_used_gpu = true;
+            }
+            if (rc != Q4_IMG_OK) {
+                rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
+                                                        h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+            }
+            free(latents_chw);
+            latents_chw = NULL;
+            if (rc == Q4_IMG_OK) {
+                if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+                    (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgb_f32.bin",
+                                              rgb_f32, 3u * sp_out);
+                }
+                for (size_t p = 0u; p < sp_out; p++) {
+                    final_rgb[p * 3u + 0u] = f32_to_u8_px(rgb_f32[0u * sp_out + p]);
+                    final_rgb[p * 3u + 1u] = f32_to_u8_px(rgb_f32[1u * sp_out + p]);
+                    final_rgb[p * 3u + 2u] = f32_to_u8_px(rgb_f32[2u * sp_out + p]);
+                }
+            }
+            free(rgb_f32);
         }
-        free(rgb_f32);
     } else {
         float *lat_hwc = (float *)malloc(n_lat_el * sizeof(float));
-        if (!lat_hwc) { free(latents_chw); free(final_rgb); return Q4_IMG_ERR_OOM; }
+        if (!lat_hwc) {
+            free(latents_chw); free(final_rgb);
+            free(canvas_rgb); free(mask_u8); free(soft_alpha);
+            return Q4_IMG_ERR_OOM;
+        }
         for (size_t pos = 0u; pos < (size_t)n_img_tok; pos++) {
             float *dst = lat_hwc + pos * c_lat;
             for (uint32_t c = 0u; c < c_lat; c++) dst[c] = latents_chw[(size_t)c * n_img_tok + pos];
@@ -1987,6 +2324,44 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         rc = q4_img_vae_decode_image_ex(eng->vae, eng->rpc, lat_hwc,
                                         w_lat, h_lat, c_lat, dec_w, dec_h, final_rgb);
         free(lat_hwc);
+    }
+
+    /* Track 4.2-8C Zero-Mask Background Pixel Lock (Snapback: PSNR = +inf outside mask!) */
+    if (rc == Q4_IMG_OK && has_mask && !req->disable_snapback_lock && canvas_rgb && mask_u8) {
+        q4_img_snapback_metrics_t sbm = {0};
+        rc = q4_img_snapback_apply_rgb(canvas_rgb, final_rgb, mask_u8, soft_alpha,
+                                       dec_w, dec_h, true, final_rgb, &sbm);
+        if (rc == Q4_IMG_OK) {
+            snapback_done = true;
+            snapback_psnr = sbm.bg_psnr_db;
+        }
+    }
+    free(canvas_rgb);
+    free(mask_u8);
+    free(soft_alpha);
+    canvas_rgb = NULL;
+    mask_u8    = NULL;
+    soft_alpha = NULL;
+
+    /* Track 4.2-8C Localized --facefix crop refinement pass (PSNR = +inf outside crops) */
+    if (rc == Q4_IMG_OK &&
+        (!isfinite(req->facefix_denoise) || req->facefix_denoise < 0.0f || req->facefix_denoise > 1.0f)) {
+        free(final_rgb);
+        eng_set_err(eng, "Stage 3 invalid --facefix-denoise strength (expected 0 for default or in (0, 1])");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (rc == Q4_IMG_OK && req->facefix) {
+        q4_img_facefix_cfg_t ff_cfg;
+        q4_img_facefix_cfg_default(&ff_cfg);
+        if (req->facefix_denoise > 0.0f && req->facefix_denoise <= 1.0f) {
+            ff_cfg.denoise_strength = req->facefix_denoise;
+        }
+        q4_img_facefix_stats_t ff_st = {0};
+        rc = q4_img_facefix_run_rgb(final_rgb, dec_w, dec_h, NULL, 0u, &ff_cfg,
+                                    runtime_facefix_detail_cb, NULL, &ff_st);
+        if (rc == Q4_IMG_OK) {
+            facefix_count = ff_st.faces_refined;
+        }
     }
 
     if (rc == Q4_IMG_OK) {
@@ -2028,6 +2403,12 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         out_stats->output_is_rgba         = false;
         out_stats->sched_active_steps     = sched.active_steps;
         out_stats->seed_used              = resolved_seed;
+        out_stats->te_prefix_cache_hit      = te_cache_hit_flag;
+        out_stats->te_prefix_tokens_reused  = te_prefix_reused;
+        out_stats->vae_used_blend_per_batch = vae_used_bpb;
+        out_stats->inpaint_snapback_applied = snapback_done;
+        out_stats->inpaint_bg_psnr_db       = snapback_psnr;
+        out_stats->facefix_regions_refined  = facefix_count;
     }
     if (rc == Q4_IMG_ERR_PREEMPTED &&
         atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
@@ -2050,6 +2431,27 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!eng || !eng->dit || !req || !req->out_png_path || !req->out_png_path[0]) {
         if (eng) eng_set_err(eng, "q4_img_engine_generate: invalid arguments");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (!isfinite(req->denoise_strength) || req->denoise_strength < 0.0f || req->denoise_strength > 1.0f) {
+        eng_set_err(eng, "q4_img_engine_generate: denoise_strength must be 0 (default) or in (0, 1]");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (!isfinite(req->facefix_denoise) || req->facefix_denoise < 0.0f || req->facefix_denoise > 1.0f) {
+        eng_set_err(eng, "q4_img_engine_generate: facefix_denoise must be 0 (default) or in (0, 1]");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (req->mask_feather_px > Q4_IMG_INPAINT_MAX_FEATHER_PX) {
+        eng_set_err(eng, "q4_img_engine_generate: mask_feather_px exceeds supported range (0..256)");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (req->vae_tile_px != 0u && (req->vae_tile_px < 64u || req->vae_tile_px > 1024u)) {
+        eng_set_err(eng, "q4_img_engine_generate: vae_tile_px must be 0 (auto) or in 64..1024");
+        return Q4_IMG_ERR_ARG;
+    }
+    if ((req->mask_image_path && req->mask_image_path[0]) &&
+        (!req->canvas_image_path || !req->canvas_image_path[0])) {
+        eng_set_err(eng, "q4_img_engine_generate: mask_image_path requires canvas_image_path");
         return Q4_IMG_ERR_ARG;
     }
 
