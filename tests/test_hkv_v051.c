@@ -30,6 +30,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -37,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -70,6 +72,12 @@ static uint64_t rng_next(uint64_t *st) {
 static float rng_uniform(uint64_t *st) {
     uint32_t u = (uint32_t)(rng_next(st) >> 40);
     return ((float)u / (float)(1u << 24)) * 2.0f - 1.0f;
+}
+
+static void fill_rand_f32(float *dst, uint32_t n, uint64_t *st, float scale) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        dst[i] = rng_uniform(st) * scale;
+    }
 }
 
 static void hex_to_bytes(const char *hex, uint8_t *out, size_t n_bytes) {
@@ -1334,9 +1342,626 @@ static void test_07_generation_isolated_delta_log(void) {
            (unsigned long long)dst.recovered_torn_tail_bytes);
 }
 
+/* =========================================================================
+ * Test 8: HKV v0.8.3 PR #35 — Session refresh_phase / flush_phase Persistence
+ *         + Execution-Rank Rescaling + Legacy v1 Fallback + AEAD Shred Guard
+ * ========================================================================= */
+
+static void test_08_pr35_session_phase_persistence(void) {
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "hkv_v083_pr35") == 0, "E8 mkdtemp");
+
+    /* Non-sequential looped-depth QSA model (n_qsa=3, ri=12):
+     * flush_phase = [0, 2, 1], refresh_phase = [0, 8, 4] (exact HKV PR #35 vector!) */
+    q4_hkv_refresh_policy_t pol;
+    q4_hkv_refresh_policy_default(&pol);
+    pol.n_qsa_layers        = 3u;
+    pol.refresh_interval    = 12u;
+    pol.allow_extended_ri16 = true;
+    pol.has_drift_guard     = true;
+    pol.drift_cos_tau       = 0.55f;
+
+    q4_hkv_stagger_scheduler_t sched;
+    CHECK(q4_hkv_stagger_init(&sched, &pol) == Q4_HKV_OK, "E8 init 3-layer ri=12 scheduler");
+
+    const uint32_t custom_flush[3]   = { 0u, 2u, 1u };
+    const uint32_t custom_refresh[3] = { 0u, 8u, 4u };
+    CHECK(q4_hkv_stagger_set_phases(&sched, custom_flush, custom_refresh, 3u) == Q4_HKV_OK,
+          "E8 set custom non-sequential flush_phase=[0,2,1] refresh_phase=[0,8,4]");
+
+    /* Bad inputs fail closed */
+    const uint32_t bad_flush[3]   = { 0u, 3u, 1u };
+    const uint32_t bad_refresh[3] = { 0u, 12u, 4u };
+    CHECK(q4_hkv_stagger_set_phases(&sched, bad_flush, custom_refresh, 3u) == Q4_HKV_ERR_INVALID_ARG,
+          "E8 reject flush_phase >= n_layers");
+    CHECK(q4_hkv_stagger_set_phases(&sched, custom_flush, bad_refresh, 3u) == Q4_HKV_ERR_INVALID_ARG,
+          "E8 reject refresh_phase >= refresh_interval");
+
+    /* Verify q4_hkv_stagger_eval honors custom execution-order phases (slot 1 @ step 8, slot 2 @ step 4) */
+    uint64_t rng = 0x35080835ULL;
+    float q_anchor[Q4_FA_IDX_Q_FLOATS];
+    fill_rand_f32(q_anchor, Q4_FA_IDX_Q_FLOATS, &rng, 1.0f);
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        q4_hkv_refresh_decision_t d0;
+        CHECK(q4_hkv_stagger_eval(&sched, l, 0ULL, 1024u, q_anchor, &d0) == Q4_HKV_OK &&
+              d0.stagger_phase == custom_refresh[l] && d0.should_refresh,
+              "E8 step 0 cold init reports custom stagger_phase");
+        CHECK(q4_hkv_stagger_commit_refresh(&sched, l, 0ULL, 1024u, q_anchor, d0.reason) == Q4_HKV_OK,
+              "E8 commit cold init");
+    }
+    q4_hkv_refresh_decision_t d4_1, d4_2, d8_1;
+    CHECK(q4_hkv_stagger_eval(&sched, 1u, 4ULL, 1028u, q_anchor, &d4_1) == Q4_HKV_OK && !d4_1.should_refresh,
+          "E8 slot 1 (phase 8) NOT due at step 4");
+    CHECK(q4_hkv_stagger_eval(&sched, 2u, 4ULL, 1028u, q_anchor, &d4_2) == Q4_HKV_OK &&
+          d4_2.should_refresh && d4_2.reason == Q4_HKV_REFRESH_SCHEDULED,
+          "E8 slot 2 (phase 4) DUE at step 4");
+    CHECK(q4_hkv_stagger_eval(&sched, 1u, 8ULL, 1032u, q_anchor, &d8_1) == Q4_HKV_OK &&
+          d8_1.should_refresh && d8_1.reason == Q4_HKV_REFRESH_SCHEDULED,
+          "E8 slot 1 (phase 8) DUE at step 8");
+
+    /* Plaintext file save/reload (exact preservation + ri=15 rescaling -> [0, 10, 5]!) */
+    char plain_path[384];
+    snprintf(plain_path, sizeof(plain_path), "%s/phases_plain.q4ph", dir);
+    CHECK(q4_hkv_stagger_save_phase_file(&sched, plain_path, NULL) == Q4_HKV_OK,
+          "E8 save plaintext phase manifest");
+
+    q4_hkv_stagger_scheduler_t reloaded;
+    CHECK(q4_hkv_stagger_init(&reloaded, &pol) == Q4_HKV_OK, "E8 init target reload scheduler");
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, plain_path, NULL, 0u) == Q4_HKV_OK,
+          "E8 reload plaintext phase manifest (override=0)");
+    uint32_t out_fl[3] = { 99u, 99u, 99u }, out_rf[3] = { 99u, 99u, 99u };
+    CHECK(q4_hkv_stagger_get_phases(&reloaded, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          out_fl[0] == 0u && out_fl[1] == 2u && out_fl[2] == 1u &&
+          out_rf[0] == 0u && out_rf[1] == 8u && out_rf[2] == 4u,
+          "E8 exact custom flush_phase=[0,2,1] and refresh_phase=[0,8,4] preserved on reload");
+
+    /* Override refresh_interval=15: preserves flush_phase=[0,2,1] and rescales to [0,10,5]! */
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, plain_path, NULL, 15u) == Q4_HKV_OK,
+          "E8 reload plaintext phase manifest with override_ri=15");
+    CHECK(q4_hkv_stagger_get_phases(&reloaded, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          reloaded.policy.refresh_interval == 15u &&
+          out_fl[0] == 0u && out_fl[1] == 2u && out_fl[2] == 1u &&
+          out_rf[0] == 0u && out_rf[1] == 10u && out_rf[2] == 5u,
+          "E8 override_ri=15 rescales refresh_phase to [0,10,5] via preserved flush_phase=[0,2,1]");
+
+    /* Policy safety guard: reloading ri=12 into allow_extended_ri16=false scheduler fails closed */
+    q4_hkv_refresh_policy_t pol_strict = pol;
+    pol_strict.refresh_interval    = 8u;
+    pol_strict.allow_extended_ri16 = false;
+    q4_hkv_stagger_scheduler_t strict_sched;
+    CHECK(q4_hkv_stagger_init(&strict_sched, &pol_strict) == Q4_HKV_OK, "E8 init strict ri<=8 scheduler");
+    CHECK(q4_hkv_stagger_load_phase_file(&strict_sched, plain_path, NULL, 0u) == Q4_HKV_ERR_INVALID_ARG,
+          "E8 manifest with ri=12 rejected when allow_extended_ri16=false");
+    CHECK(q4_hkv_stagger_load_phase_file(&strict_sched, plain_path, NULL, 6u) == Q4_HKV_OK,
+          "E8 override_ri=6 accepted on strict scheduler");
+    CHECK(q4_hkv_stagger_get_phases(&strict_sched, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          out_fl[0] == 0u && out_fl[1] == 2u && out_fl[2] == 1u &&
+          out_rf[0] == 0u && out_rf[1] == 4u && out_rf[2] == 2u,
+          "E8 override_ri=6 rescales [0,2,1] -> [0,4,2]");
+
+    /* Legacy v1 manifest (no flush_phase & no refresh_phase): clean fallback to slot order [0,1,2] */
+    uint8_t legacy_buf[Q4_HKV_PHASE_MANIFEST_BYTES];
+    CHECK(q4_hkv_stagger_encode_phase_manifest(&sched, legacy_buf) == Q4_HKV_OK, "E8 encode base");
+    legacy_buf[4] = (uint8_t)Q4_HKV_PHASE_VER_LEGACY;
+    legacy_buf[5] = 0u;
+    legacy_buf[6] = 0u; /* flags=0: neither flush_phase nor refresh_phase present */
+    legacy_buf[7] = 0u;
+    uint32_t lcrc = q4_fa_crc32(legacy_buf, 108u);
+    memcpy(legacy_buf + 108u, &lcrc, 4u);
+
+    CHECK(q4_hkv_stagger_decode_phase_manifest(&reloaded, legacy_buf, 0u) == Q4_HKV_OK,
+          "E8 decode legacy v1 manifest succeeds");
+    CHECK(q4_hkv_stagger_get_phases(&reloaded, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          out_fl[0] == 0u && out_fl[1] == 1u && out_fl[2] == 2u &&
+          out_rf[0] == 0u && out_rf[1] == 4u && out_rf[2] == 8u,
+          "E8 legacy v1 falls back cleanly to slot order flush=[0,1,2] refresh=[0,4,8]");
+
+    /* Tampered CRC32 rejected fail-closed */
+    legacy_buf[20] ^= 0x01u;
+    CHECK(q4_hkv_stagger_decode_phase_manifest(&reloaded, legacy_buf, 0u) == Q4_HKV_ERR_CORRUPT,
+          "E8 corrupted manifest CRC32 rejected");
+
+    /* AEAD-encrypted phase persistence + override + crypto-shredding lockout */
+    q4_kv_aead_session_t *aead = q4_kv_aead_session_create();
+    CHECK(aead != NULL, "E8 create AEAD session");
+    char aead_path[384];
+    snprintf(aead_path, sizeof(aead_path), "%s/phases_aead.q4ph", dir);
+    CHECK(q4_hkv_stagger_save_phase_file(&sched, aead_path, aead) == Q4_HKV_OK,
+          "E8 save AEAD-encrypted phase manifest");
+    /* Plaintext open of AEAD file MUST fail closed */
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, aead_path, NULL, 0u) == Q4_HKV_ERR_CORRUPT,
+          "E8 plaintext open of AEAD phase file fails closed");
+    /* AEAD open restores exact custom phases and supports ri=15 rescaling */
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, aead_path, aead, 0u) == Q4_HKV_OK,
+          "E8 AEAD load exact custom phases");
+    CHECK(q4_hkv_stagger_get_phases(&reloaded, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          out_fl[0] == 0u && out_fl[1] == 2u && out_fl[2] == 1u &&
+          out_rf[0] == 0u && out_rf[1] == 8u && out_rf[2] == 4u,
+          "E8 AEAD restored flush=[0,2,1] refresh=[0,8,4]");
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, aead_path, aead, 15u) == Q4_HKV_OK,
+          "E8 AEAD load + rescale ri=15");
+    CHECK(q4_hkv_stagger_get_phases(&reloaded, out_fl, out_rf, 3u) == Q4_HKV_OK &&
+          out_rf[0] == 0u && out_rf[1] == 10u && out_rf[2] == 5u,
+          "E8 AEAD rescaled refresh=[0,10,5]");
+    /* Crypto-shred immediately locks out AEAD phase reload */
+    CHECK(q4_kv_aead_session_shred(aead) == Q4_AEAD_OK, "E8 shred AEAD session");
+    CHECK(q4_hkv_stagger_load_phase_file(&reloaded, aead_path, aead, 0u) == Q4_HKV_ERR_CRYPTO,
+          "E8 shredded AEAD session blocks phase manifest reload");
+
+    q4_kv_aead_session_destroy(aead);
+    rm_tree(dir);
+    printf("[TEST 8] PR #35 Session Phase Persistence OK | custom=[0,2,1]->[0,8,4], ri15->[0,10,5], legacy+AEAD+shred PASS\n");
+}
+
+/* =========================================================================
+ * Test 9: HKV v0.8.1-v0.8.3 — Bounded Thread-Safe _L4FDPool (EMFILE Guard)
+ * ========================================================================= */
+
+typedef struct fdpool_thr_arg_s {
+    q4_hkv_fdpool_t *pool;
+    const char      *dir;
+    uint32_t         tid;
+    uint32_t         n_files;
+    uint32_t         iters;
+} fdpool_thr_arg_t;
+
+static void *fdpool_worker_fn(void *arg) {
+    fdpool_thr_arg_t *a = (fdpool_thr_arg_t *)arg;
+    uint64_t rng = 0xFD009000ULL ^ ((uint64_t)a->tid * 0x9E3779B97F4A7C15ULL);
+    uint8_t rbuf[64];
+    for (uint32_t it = 0u; it < a->iters; ++it) {
+        uint32_t fid = (uint32_t)(rng_next(&rng) % a->n_files);
+        char fpath[384];
+        snprintf(fpath, sizeof(fpath), "%s/layer_%02u.q4ks", a->dir, (unsigned)fid);
+        int rc = q4_hkv_fdpool_pread_all(a->pool, fpath, rbuf, sizeof(rbuf), 0ULL);
+        CHECK(rc == Q4_HKV_OK, "E9 concurrent fdpool pread_all OK");
+        uint32_t got_fid = 0u;
+        memcpy(&got_fid, rbuf, 4u);
+        CHECK(got_fid == (0xA5000000u | fid), "E9 concurrent readback matches exact file tag");
+    }
+    return NULL;
+}
+
+static void test_09_bounded_l4_fdpool_emfile_guard(void) {
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "hkv_v083_fdpool") == 0, "E9 mkdtemp");
+
+    q4_hkv_fdpool_config_t cfg;
+    q4_hkv_fdpool_config_default(&cfg);
+    cfg.max_open_fds        = 4u;
+    cfg.root_dir_opt        = dir;
+    cfg.allow_create        = true;
+    cfg.enable_rlimit_clamp = true;
+
+    q4_hkv_fdpool_t *pool = q4_hkv_fdpool_create(&cfg);
+    CHECK(pool != NULL, "E9 create bounded _L4FDPool (max_open_fds=4)");
+
+    /* 1. Create & write 20 distinct L4 files -> verify strict bound peak_open_fds <= 4 */
+    const uint32_t n_files = 20u;
+    for (uint32_t i = 0u; i < n_files; ++i) {
+        char fpath[384];
+        snprintf(fpath, sizeof(fpath), "%s/layer_%02u.q4ks", dir, (unsigned)i);
+        uint8_t wbuf[64];
+        memset(wbuf, (int)(i & 0xFFu), sizeof(wbuf));
+        uint32_t tag = 0xA5000000u | i;
+        memcpy(wbuf, &tag, 4u);
+        CHECK(q4_hkv_fdpool_pwrite_all(pool, fpath, wbuf, sizeof(wbuf), 0ULL, false) == Q4_HKV_OK,
+              "E9 write L4 file via bounded fdpool");
+    }
+    q4_hkv_fdpool_stats_t st;
+    q4_hkv_fdpool_get_stats(pool, &st);
+    CHECK(st.peak_open_fds <= 4u && st.current_open_fds <= 4u && st.evictions >= 16u &&
+          st.pinned_fds == 0u && st.bytes_written == (uint64_t)n_files * 64ULL,
+          "E9 peak_open_fds strictly <= 4 with LRU evictions >= 16");
+
+    /* 2. Security confinement: reject traversal outside root_dir and symlinks */
+    char esc_path[384];
+    snprintf(esc_path, sizeof(esc_path), "%s/../escape_test.q4ks", dir);
+    uint8_t tmpb[16];
+    CHECK(q4_hkv_fdpool_pread_all(pool, esc_path, tmpb, sizeof(tmpb), 0ULL) == Q4_HKV_ERR_INVALID_ARG,
+          "E9 reject path traversal outside root_dir");
+
+    char target0[384], sym_path[384];
+    snprintf(target0, sizeof(target0), "%s/layer_00.q4ks", dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/symlink_00.q4ks", dir);
+    if (symlink(target0, sym_path) == 0) {
+        CHECK(q4_hkv_fdpool_pread_all(pool, sym_path, tmpb, sizeof(tmpb), 0ULL) == Q4_HKV_ERR_IO,
+              "E9 reject symlink via O_NOFOLLOW");
+        unlink(sym_path);
+    }
+
+    /* 3. Pin protection + deferred close on retire while pinned */
+    q4_hkv_fdpool_handle_t hs[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        char fpath[384];
+        snprintf(fpath, sizeof(fpath), "%s/layer_%02u.q4ks", dir, (unsigned)i);
+        CHECK(q4_hkv_fdpool_acquire(pool, fpath, false, &hs[i]) == Q4_HKV_OK && hs[i].fd >= 0,
+              "E9 pin 4 distinct L4 FDs");
+    }
+    /* All 4 slots pinned -> 5th acquire MUST fail closed with Q4_HKV_ERR_BUDGET (never close pinned FD!) */
+    char f4[384];
+    snprintf(f4, sizeof(f4), "%s/layer_04.q4ks", dir);
+    q4_hkv_fdpool_handle_t h5;
+    CHECK(q4_hkv_fdpool_acquire(pool, f4, false, &h5) == Q4_HKV_ERR_BUDGET,
+          "E9 fail closed with Q4_HKV_ERR_BUDGET when all max_open_fds slots are pinned");
+
+    /* Retire slot 0 while STILL pinned -> pread on pinned fd MUST still succeed, then release closes it! */
+    CHECK(q4_hkv_fdpool_retire(pool, target0) == Q4_HKV_OK, "E9 retire pinned path");
+    uint8_t pbuf[64];
+    CHECK(pread(hs[0].fd, pbuf, sizeof(pbuf), 0) == (ssize_t)sizeof(pbuf),
+          "E9 retired-while-pinned FD remains valid until release");
+    CHECK(q4_hkv_fdpool_release(pool, &hs[0]) == Q4_HKV_OK, "E9 release retired slot 0");
+    /* Now 1 slot is free -> 5th file acquires cleanly */
+    CHECK(q4_hkv_fdpool_acquire(pool, f4, false, &h5) == Q4_HKV_OK && h5.fd >= 0,
+          "E9 acquire succeeds immediately after retired pin released");
+    CHECK(q4_hkv_fdpool_release(pool, &h5) == Q4_HKV_OK, "E9 release h5");
+    for (uint32_t i = 1u; i < 4u; ++i) {
+        CHECK(q4_hkv_fdpool_release(pool, &hs[i]) == Q4_HKV_OK, "E9 release pinned handles 1..3");
+    }
+
+    /* 4. 4-thread concurrent stress over 20 files with max_open_fds=4 */
+    pthread_t thrs[4];
+    fdpool_thr_arg_t targs[4];
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        targs[t].pool    = pool;
+        targs[t].dir     = dir;
+        targs[t].tid     = t;
+        targs[t].n_files = n_files;
+        targs[t].iters   = 40u;
+        CHECK(pthread_create(&thrs[t], NULL, fdpool_worker_fn, &targs[t]) == 0,
+              "E9 spawn fdpool worker thread");
+    }
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        pthread_join(thrs[t], NULL);
+    }
+    q4_hkv_fdpool_get_stats(pool, &st);
+    CHECK(st.peak_open_fds <= 4u && st.pinned_fds == 0u && st.hits > 0u,
+          "E9 4-thread concurrent stress bounded peak<=4 with cache hits and 0 leaked pins");
+
+    uint32_t evicted_idle = q4_hkv_fdpool_evict_idle(pool, 0u);
+    q4_hkv_fdpool_get_stats(pool, &st);
+    CHECK(evicted_idle > 0u && st.current_open_fds == 0u,
+          "E9 evict_idle drains all unpinned FDs cleanly");
+    q4_hkv_fdpool_destroy(pool);
+
+    /* 5. Real OS kernel EMFILE recovery test (temporarily lowers soft RLIMIT_NOFILE, always restores!) */
+    uint64_t emfile_rec = 0ULL;
+    struct rlimit orig_rl;
+    if (getrlimit(RLIMIT_NOFILE, &orig_rl) == 0 && orig_rl.rlim_cur >= 32u) {
+        /* Probe highest currently open fd via dup(0) */
+        int probe_fd = dup(0);
+        if (probe_fd >= 0) {
+            close(probe_fd);
+            /* Create a pool with cap=8 (rlimit_clamp disabled so pool holds 5 idle FDs near soft cap) */
+            q4_hkv_fdpool_config_t ecfg;
+            q4_hkv_fdpool_config_default(&ecfg);
+            ecfg.max_open_fds        = 8u;
+            ecfg.root_dir_opt        = dir;
+            ecfg.allow_create        = false;
+            ecfg.enable_rlimit_clamp = false;
+            q4_hkv_fdpool_t *epool = q4_hkv_fdpool_create(&ecfg);
+            CHECK(epool != NULL, "E9 create EMFILE-test pool");
+
+            /* Populate 4 cached unpinned FDs in epool */
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                char fpath[384];
+                snprintf(fpath, sizeof(fpath), "%s/layer_%02u.q4ks", dir, (unsigned)i);
+                uint8_t rb[16];
+                CHECK(q4_hkv_fdpool_pread_all(epool, fpath, rb, sizeof(rb), 0ULL) == Q4_HKV_OK,
+                      "E9 prime epool cached FD");
+            }
+            /* Probe next free fd number, then clamp soft limit so NO free FDs remain */
+            int hi_fd = dup(0);
+            if (hi_fd >= 0) {
+                close(hi_fd);
+                struct rlimit tight_rl = orig_rl;
+                tight_rl.rlim_cur = (rlim_t)hi_fd;
+                if (setrlimit(RLIMIT_NOFILE, &tight_rl) == 0) {
+                    /* Opening layer_10 MUST hit real kernel EMFILE -> sweep 4 idle FDs -> succeed! */
+                    char f10[384];
+                    snprintf(f10, sizeof(f10), "%s/layer_10.q4ks", dir);
+                    uint8_t rb10[64];
+                    int erc = q4_hkv_fdpool_pread_all(epool, f10, rb10, sizeof(rb10), 0ULL);
+                    (void)setrlimit(RLIMIT_NOFILE, &orig_rl); /* Restore immediately! */
+                    uint32_t got10 = 0u;
+                    memcpy(&got10, rb10, 4u);
+                    q4_hkv_fdpool_stats_t est;
+                    q4_hkv_fdpool_get_stats(epool, &est);
+                    emfile_rec = est.emfile_recoveries;
+                    CHECK(erc == Q4_HKV_OK && got10 == (0xA5000000u | 10u) &&
+                          est.emfile_recoveries >= 1u,
+                          "E9 real OS EMFILE caught -> emergency LRU sweep -> retry succeeded!");
+                } else {
+                    (void)setrlimit(RLIMIT_NOFILE, &orig_rl);
+                }
+            }
+            q4_hkv_fdpool_destroy(epool);
+        }
+    }
+
+    rm_tree(dir);
+    printf("[TEST 9] Bounded _L4FDPool EMFILE Guard OK | peak<=4/20 files, 4-thr stress PASS, emfile_recoveries=%llu\n",
+           (unsigned long long)emfile_rec);
+}
+
+/* =========================================================================
+ * Test 10: HKV v0.8.2-v0.8.3 PR #47 — Zero-Read-Amp Layerwise L4 Prefill
+ *          (O(T^2) -> 0 B L4 Reads + Exact GQA Parity + _L4FDPool + AEAD)
+ * ========================================================================= */
+
+static void ref_causal_gqa_all(const float *q_all,
+                               const float *k_all,
+                               const float *v_all,
+                               uint32_t T,
+                               float attn_scale,
+                               float *out_all) {
+    const uint32_t q_heads  = 16u;
+    const uint32_t q_per_kv = 8u;
+    const size_t   q_stride = (size_t)q_heads * (size_t)Q4_FA_HEAD_DIM;
+    for (uint32_t pos = 0u; pos < T; ++pos) {
+        const float *q_tok = q_all + (size_t)pos * q_stride;
+        float       *o_tok = out_all + (size_t)pos * q_stride;
+        for (uint32_t qh = 0u; qh < q_heads; ++qh) {
+            const uint32_t kvh = qh / q_per_kv;
+            const float *qv = q_tok + (size_t)qh * (size_t)Q4_FA_HEAD_DIM;
+            float       *ov = o_tok + (size_t)qh * (size_t)Q4_FA_HEAD_DIM;
+            double max_s = -DBL_MAX;
+            for (uint32_t t = 0u; t <= pos; ++t) {
+                const float *kt = k_all + (size_t)t * (size_t)Q4_HKV_THINK_KV_FLOATS +
+                                  (size_t)kvh * (size_t)Q4_FA_HEAD_DIM;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) dot += (double)qv[d] * (double)kt[d];
+                double s = dot * (double)attn_scale;
+                if (s > max_s) max_s = s;
+            }
+            double sum_w = 0.0;
+            double acc[Q4_FA_HEAD_DIM];
+            memset(acc, 0, sizeof(acc));
+            for (uint32_t t = 0u; t <= pos; ++t) {
+                const float *kt = k_all + (size_t)t * (size_t)Q4_HKV_THINK_KV_FLOATS +
+                                  (size_t)kvh * (size_t)Q4_FA_HEAD_DIM;
+                const float *vt = v_all + (size_t)t * (size_t)Q4_HKV_THINK_KV_FLOATS +
+                                  (size_t)kvh * (size_t)Q4_FA_HEAD_DIM;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) dot += (double)qv[d] * (double)kt[d];
+                double w = exp(dot * (double)attn_scale - max_s);
+                sum_w += w;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) acc[d] += w * (double)vt[d];
+            }
+            for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                ov[d] = (float)(acc[d] / sum_w);
+            }
+        }
+    }
+}
+
+static void test_10_pr47_zero_read_amp_layerwise_l4_prefill(void) {
+    /* 1. Analytical O(T^2) read-amplification verification across 32K / 64K / 128K + AUTO 1M/8GB fallback */
+    const uint32_t ctx_lens[3] = { 32768u, 65536u, 131072u };
+    double amp_128k = 0.0;
+    double saved_gib_128k = 0.0;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        q4_hkv_zra_config_t pcfg;
+        q4_hkv_zra_config_default(&pcfg);
+        pcfg.mode                   = Q4_HKV_PREFILL_MODE_LAYERWISE;
+        pcfg.n_qsa_layers           = 10u;
+        pcfg.prefill_tokens         = ctx_lens[i];
+        pcfg.q_chunk                = 1024u;
+        pcfg.archive_chunk_tokens   = 1024u;
+        pcfg.hot_window             = 128u;
+        pcfg.kv_bytes_per_tok_layer = 2048u; /* FP16 [2, 256] K+V */
+
+        q4_hkv_zra_plan_t plan;
+        CHECK(q4_hkv_zra_plan_compute(&pcfg, &plan) == Q4_HKV_OK, "E10 ZRA plan compute");
+        CHECK(plan.effective_mode == Q4_HKV_PREFILL_MODE_LAYERWISE &&
+              plan.effective_l4_read_bytes == 0ULL &&
+              plan.streaming_baseline_l4_read_bytes > plan.archived_l4_bytes * 10ULL &&
+              plan.single_layer_transient_bytes * 10ULL == plan.multilayer_kv_bytes,
+              "E10 layerwise eliminates O(T^2) L4 reads to 0 B at 1/10th transient RAM");
+        if (ctx_lens[i] == 131072u) {
+            amp_128k       = plan.streaming_read_amp_factor;
+            saved_gib_128k = plan.ram_saved_vs_multilayer_gib;
+        }
+    }
+    CHECK(amp_128k >= 60.0 && saved_gib_128k >= 2.2,
+          "E10 128K read-amp >= 60x eliminated and >= 2.2 GiB transient RAM saved vs multi-layer");
+
+    /* PR #47 validation guards: non-empty cache, bad q_chunk/archive_chunk, AUTO 1M/8GB streaming fallback */
+    q4_hkv_zra_config_t guard_cfg;
+    q4_hkv_zra_config_default(&guard_cfg);
+    guard_cfg.mode                   = Q4_HKV_PREFILL_MODE_LAYERWISE;
+    guard_cfg.existing_cached_tokens = 64u;
+    q4_hkv_zra_plan_t gplan;
+    CHECK(q4_hkv_zra_plan_compute(&guard_cfg, &gplan) == Q4_HKV_ERR_STATE,
+          "E10 forced LAYERWISE fails closed on non-empty cache (existing_cached_tokens > 0)");
+    guard_cfg.mode = Q4_HKV_PREFILL_MODE_AUTO;
+    CHECK(q4_hkv_zra_plan_compute(&guard_cfg, &gplan) == Q4_HKV_OK &&
+          gplan.effective_mode == Q4_HKV_PREFILL_MODE_STREAMING,
+          "E10 AUTO falls back to STREAMING when cache is non-empty");
+
+    q4_hkv_zra_config_t m1_cfg;
+    q4_hkv_zra_config_default(&m1_cfg);
+    m1_cfg.mode             = Q4_HKV_PREFILL_MODE_AUTO;
+    m1_cfg.prefill_tokens   = 1048576u; /* 1M context: 1 layer FP16 = 2.0 GiB > 512 MiB 8 GB budget */
+    m1_cfg.ram_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+    CHECK(q4_hkv_zra_plan_compute(&m1_cfg, &gplan) == Q4_HKV_OK &&
+          gplan.effective_mode == Q4_HKV_PREFILL_MODE_STREAMING,
+          "E10 AUTO falls back to bounded STREAMING at 1M on 8 GB RAM budget");
+
+    q4_hkv_zra_config_t bad_cfg;
+    q4_hkv_zra_config_default(&bad_cfg);
+    bad_cfg.archive_chunk_tokens = 10u; /* Not multiple of 8 */
+    CHECK(q4_hkv_zra_plan_compute(&bad_cfg, &gplan) == Q4_HKV_ERR_INVALID_ARG,
+          "E10 reject non-page-aligned archive_chunk_tokens");
+    bad_cfg.archive_chunk_tokens = 1024u;
+    bad_cfg.q_chunk = 0u;
+    CHECK(q4_hkv_zra_plan_compute(&bad_cfg, &gplan) == Q4_HKV_ERR_INVALID_ARG,
+          "E10 reject q_chunk == 0");
+
+    /* 2. End-to-End Live Execution: 4 QSA layers x T=96 tokens, q_chunk=24, hot_window=32,
+     *    cold=64 tokens (8 pages/layer), bounded _L4FDPool (max_open_fds=2) + AES-256-GCM AEAD + SBOX! */
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "hkv_v083_zra") == 0, "E10 mkdtemp");
+
+    q4_hkv_fdpool_config_t fcfg;
+    q4_hkv_fdpool_config_default(&fcfg);
+    fcfg.max_open_fds = 2u; /* Strictly smaller than 4 QSA layers -> exercises LRU eviction too! */
+    fcfg.root_dir_opt = dir;
+    q4_hkv_fdpool_t *fdpool = q4_hkv_fdpool_create(&fcfg);
+    CHECK(fdpool != NULL, "E10 create bounded _L4FDPool (max_open_fds=2)");
+
+    q4_kv_aead_session_t *aead = q4_kv_aead_session_create();
+    CHECK(aead != NULL, "E10 create AEAD session");
+
+    const uint32_t n_layers = 4u;
+    const uint32_t T        = 96u;
+    const uint32_t q_chunk  = 24u;
+    const uint32_t hot_win  = 32u;
+    const float attn_scale  = 1.0f / sqrtf((float)Q4_FA_HEAD_DIM);
+
+    q4_hkv_zra_config_t zcfg;
+    q4_hkv_zra_config_default(&zcfg);
+    zcfg.mode                   = Q4_HKV_PREFILL_MODE_LAYERWISE;
+    zcfg.n_qsa_layers           = n_layers;
+    zcfg.prefill_tokens         = T;
+    zcfg.q_chunk                = q_chunk;
+    zcfg.archive_chunk_tokens   = 32u;
+    zcfg.hot_window             = hot_win;
+    zcfg.kv_bytes_per_tok_layer = (uint32_t)(Q4_HKV_THINK_KV_FLOATS * 2u * sizeof(float));
+    zcfg.generation_id          = 47ULL;
+    zcfg.track_idx_k            = true;
+
+    q4_hkv_zra_prefill_t *zra = q4_hkv_zra_prefill_create(&zcfg, aead, fdpool, dir, NULL, NULL);
+    CHECK(zra != NULL, "E10 create Zero-Read-Amp layerwise L4 prefill executor");
+
+    float *q_all   = (float *)malloc((size_t)T * 16u * Q4_FA_HEAD_DIM * sizeof(float));
+    float *k_all   = (float *)malloc((size_t)T * Q4_HKV_THINK_KV_FLOATS * sizeof(float));
+    float *v_all   = (float *)malloc((size_t)T * Q4_HKV_THINK_KV_FLOATS * sizeof(float));
+    float *ik_all  = (float *)malloc((size_t)T * Q4_FA_IDX_DIM * sizeof(float));
+    float *out_zra = (float *)malloc((size_t)T * 16u * Q4_FA_HEAD_DIM * sizeof(float));
+    float *out_ref = (float *)malloc((size_t)T * 16u * Q4_FA_HEAD_DIM * sizeof(float));
+    float *hot_k   = (float *)malloc((size_t)hot_win * Q4_HKV_THINK_KV_FLOATS * sizeof(float));
+    float *hot_v   = (float *)malloc((size_t)hot_win * Q4_HKV_THINK_KV_FLOATS * sizeof(float));
+    CHECK(q_all && k_all && v_all && ik_all && out_zra && out_ref && hot_k && hot_v,
+          "E10 allocate test buffers");
+
+    uint64_t rng = 0x47004747ULL;
+    float worst_attn_diff = 0.0f;
+
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        fill_rand_f32(q_all,  T * 16u * Q4_FA_HEAD_DIM, &rng, 0.5f);
+        fill_rand_f32(k_all,  T * Q4_HKV_THINK_KV_FLOATS, &rng, 0.5f);
+        fill_rand_f32(v_all,  T * Q4_HKV_THINK_KV_FLOATS, &rng, 0.5f);
+        fill_rand_f32(ik_all, T * Q4_FA_IDX_DIM, &rng, 0.5f);
+
+        CHECK(q4_hkv_zra_begin_layer(zra, l) == Q4_HKV_OK, "E10 begin layer");
+        /* Overlapping second layer MUST fail closed */
+        if (l + 1u < n_layers) {
+            CHECK(q4_hkv_zra_begin_layer(zra, l + 1u) == Q4_HKV_ERR_STATE,
+                  "E10 concurrent second layer blocked fail-closed");
+        }
+
+        /* Stream q_chunk tiles: append -> exact causal GQA attention with 0 B L4 reads! */
+        for (uint32_t pos = 0u; pos < T; pos += q_chunk) {
+            uint32_t n = (pos + q_chunk <= T) ? q_chunk : (T - pos);
+            CHECK(q4_hkv_zra_append_qchunk(
+                      zra, pos,
+                      k_all + (size_t)pos * Q4_HKV_THINK_KV_FLOATS,
+                      v_all + (size_t)pos * Q4_HKV_THINK_KV_FLOATS,
+                      ik_all + (size_t)pos * Q4_FA_IDX_DIM,
+                      n) == Q4_HKV_OK,
+                  "E10 append q_chunk");
+            CHECK(q4_hkv_zra_attend_qchunk_gqa(
+                      zra, pos,
+                      q_all + (size_t)pos * 16u * Q4_FA_HEAD_DIM,
+                      n, attn_scale,
+                      out_zra + (size_t)pos * 16u * Q4_FA_HEAD_DIM) == Q4_HKV_OK,
+                  "E10 attend q_chunk GQA (0 L4 reads)");
+        }
+
+        /* Verify exact causal GQA parity on layer 0 & layer 3 vs full reference */
+        if (l == 0u || l == n_layers - 1u) {
+            ref_causal_gqa_all(q_all, k_all, v_all, T, attn_scale, out_ref);
+            for (size_t k = 0u; k < (size_t)T * 16u * Q4_FA_HEAD_DIM; ++k) {
+                float d = fabsf(out_zra[k] - out_ref[k]);
+                if (d > worst_attn_diff) worst_attn_diff = d;
+            }
+        }
+
+        /* Archive cold tokens -> L4 AEAD pages via _L4FDPool, retain hot window, build SBOX, free transient RAM! */
+        uint32_t got_hot = 0u;
+        q4_hkv_sbox_index_t sbox;
+        CHECK(q4_hkv_zra_archive_and_release_layer(zra, hot_k, hot_v, hot_win, &got_hot, &sbox) == Q4_HKV_OK,
+              "E10 archive cold pages + release transient layer RAM");
+        CHECK(got_hot == hot_win, "E10 exact hot_window tokens retained");
+        CHECK(sbox.total_r4_blocks == (T - hot_win) / 4u && sbox.extra_disk_bytes == 0ULL,
+              "E10 cold SBOX built with 0 extra disk bytes");
+        q4_hkv_sbox_index_destroy(&sbox);
+
+        /* Verify hot window matches exact tail [T - hot_win .. T - 1] bit-for-bit */
+        const size_t hot_bytes = (size_t)hot_win * Q4_HKV_THINK_KV_FLOATS * sizeof(float);
+        CHECK(memcmp(hot_k, k_all + (size_t)(T - hot_win) * Q4_HKV_THINK_KV_FLOATS, hot_bytes) == 0 &&
+              memcmp(hot_v, v_all + (size_t)(T - hot_win) * Q4_HKV_THINK_KV_FLOATS, hot_bytes) == 0,
+              "E10 hot window K/V bit-exact match");
+
+        /* Immediately after release, transient RAM MUST be 0 B! */
+        q4_hkv_zra_stats_t zst;
+        q4_hkv_zra_get_stats(zra, &zst);
+        CHECK(zst.current_transient_kv_bytes == 0ULL && zst.prefill_l4_read_bytes == 0ULL,
+              "E10 transient RAM reclaimed to 0 B and prefill_l4_read_bytes strictly 0 B");
+    }
+
+    CHECK(worst_attn_diff <= 1e-6f, "E10 causal GQA parity <= 1e-6f vs full FP64 reference");
+
+    /* Verify post-prefill decode readback across all 4 layers x 8 cold pages via bounded _L4FDPool + AEAD */
+    for (uint32_t l = 0u; l < n_layers; ++l) {
+        for (uint32_t pid = 0u; pid < (T - hot_win) / Q4_FA_TOKENS_PER_PAGE; ++pid) {
+            q4_fa_ufs_page_t page;
+            CHECK(q4_hkv_zra_readback_archived_page(zra, l, pid, &page) == Q4_HKV_OK &&
+                  page.hdr.layer_slot == (uint16_t)l &&
+                  page.hdr.page_id == pid &&
+                  page.hdr.valid_tokens == Q4_FA_TOKENS_PER_PAGE,
+                  "E10 readback AEAD-verified cold TQ-K4V3 page via _L4FDPool");
+        }
+    }
+
+    q4_hkv_zra_stats_t zst;
+    q4_hkv_zra_get_stats(zra, &zst);
+    q4_hkv_fdpool_stats_t fst;
+    q4_hkv_fdpool_get_stats(fdpool, &fst);
+    CHECK(zst.layers_completed == n_layers &&
+          zst.cold_pages_archived == (uint64_t)n_layers * 8ULL &&
+          zst.aead_pages_sealed == (uint64_t)n_layers * 8ULL &&
+          zst.prefill_l4_read_bytes == 0ULL &&
+          zst.current_transient_kv_bytes == 0ULL &&
+          fst.peak_open_fds <= 2u && fst.evictions >= 2u,
+          "E10 full 4-layer stats: 0 B prefill L4 reads, 32 AEAD pages sealed, _L4FDPool peak<=2");
+
+    /* Crypto-shredding immediately locks out archived cold page readback! */
+    CHECK(q4_kv_aead_session_shred(aead) == Q4_AEAD_OK, "E10 shred AEAD session");
+    q4_fa_ufs_page_t blocked_page;
+    CHECK(q4_hkv_zra_readback_archived_page(zra, 0u, 0u, &blocked_page) == Q4_HKV_ERR_CRYPTO,
+          "E10 shredded AEAD session cryptographically locks out archived cold L4 pages");
+
+    free(q_all);
+    free(k_all);
+    free(v_all);
+    free(ik_all);
+    free(out_zra);
+    free(out_ref);
+    free(hot_k);
+    free(hot_v);
+    q4_hkv_zra_prefill_destroy(zra);
+    q4_hkv_fdpool_destroy(fdpool);
+    q4_kv_aead_session_destroy(aead);
+    rm_tree(dir);
+    printf("[TEST 10] PR #47 Zero-Read-Amp Layerwise L4 Prefill OK | 128K amp=%.1fx->0 B, saved=%.2f GiB, gqa_err=%.2e, fdpool_peak<=2\n",
+           amp_128k, saved_gib_128k, (double)worst_attn_diff);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    printf("=== Harmony v4.2 Track 4.2-5 HorizonKV v0.5.1 + AEAD Test Suite ===\n");
+    printf("=== Harmony v4.2 Track 4.2-5 HorizonKV v0.5.1 + v0.8.3 + AEAD Test Suite ===\n");
     test_01_staggered_refresh_and_ri16();
     test_02_layerwise_prefill_l4_spill();
     test_03_width_debiased_sbox_pruning();
@@ -1344,6 +1969,9 @@ int main(void) {
     test_05_adaptive_3tier_policy();
     test_06_aes256_gcm_aead_and_shred();
     test_07_generation_isolated_delta_log();
+    test_08_pr35_session_phase_persistence();
+    test_09_bounded_l4_fdpool_emfile_guard();
+    test_10_pr47_zero_read_amp_layerwise_l4_prefill();
     printf("HKV_V051 RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

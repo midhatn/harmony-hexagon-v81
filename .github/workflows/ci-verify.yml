@@ -197,6 +197,7 @@ jobs:
           run_suite "LLM Host"        "./src/build/test_host_unit"         bash src/build_host.sh cpu               || fail=1
           run_suite "LLM Guard #300"  "./src/build/test_v42_srv_perf_guard" true                                    || fail=1
           run_suite "SuffixTree v4.2" "./src/build/test_v42_suffix_tree"    true                                    || fail=1
+          run_suite "HorizonKV v0.8.3" "./src/build/test_hkv_v051"          true                                    || fail=1
           run_suite "Image Studio"    "./src_img/build/test_img_host_unit" bash src_img/build_img_host.sh cpu       || fail=1
           run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"      bash src_ocr/build_ocr_host.sh cpu       || fail=1
           run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"  bash src_audio/build_audio.sh cpu        || fail=1

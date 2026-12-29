@@ -2,10 +2,12 @@
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 Harmony Contributors
  *
- * src/q4_hkv_v051.c - Clean-Room C11 Implementation of HorizonKV v0.2.1-v0.5.1
- *                     Enhancements (Staggered Refresh, Layerwise L4 Spill,
- *                     Width-Debiased SBOX Stage-1a, Active <think> Draft GC,
- *                     3-Tier Auto-Tiering, and Append-Only .q4state Delta Log)
+ * src/q4_hkv_v051.c - Clean-Room C11 Implementation of HorizonKV v0.2.1-v0.8.3
+ *                     Enhancements (Staggered Refresh + PR #35 Phase Persistence,
+ *                     Layerwise L4 Spill, Width-Debiased SBOX Stage-1a, Active
+ *                     <think> Draft GC, 3-Tier Auto-Tiering, Append-Only .q4state
+ *                     Delta Log, Bounded _L4FDPool EMFILE Guard, and PR #47
+ *                     Zero-Read-Amplification Layerwise L4 Prefill)
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,8 +27,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+Q4_HKV_STATIC_ASSERT(sizeof(off_t) >= 8u,
+                     "q4_hkv_v051.c requires 64-bit off_t (_FILE_OFFSET_BITS=64)");
 
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
@@ -181,6 +187,40 @@ bool q4_hkv_stagger_phase_due(uint64_t decode_step,
     return (decode_step % r) == slot_phase;
 }
 
+static uint32_t stagger_compute_peak_from_phases(const q4_hkv_stagger_scheduler_t *sched) {
+    const uint32_t L = sched->policy.n_qsa_layers;
+    const uint32_t R = sched->policy.refresh_interval;
+    if (L == 0u) return 0u;
+    if (!sched->policy.stagger_by_layer || R <= 1u) return L;
+    uint32_t counts[Q4_HKV051_REFRESH_MAX];
+    memset(counts, 0, sizeof(counts));
+    uint32_t peak = 0u;
+    for (uint32_t j = 0u; j < L && j < Q4_FA_MAX_QSA_LAYERS; ++j) {
+        uint32_t ph = sched->refresh_phase[j] % R;
+        if (ph < Q4_HKV051_REFRESH_MAX) {
+            counts[ph]++;
+            if (counts[ph] > peak) peak = counts[ph];
+        }
+    }
+    return peak;
+}
+
+static void stagger_init_default_phases(q4_hkv_stagger_scheduler_t *sched) {
+    const uint32_t L = sched->policy.n_qsa_layers;
+    const uint32_t R = sched->policy.refresh_interval;
+    for (uint32_t j = 0u; j < Q4_FA_MAX_QSA_LAYERS; ++j) {
+        sched->flush_phase[j] = j;
+        if (j < L && R > 1u && sched->policy.stagger_by_layer) {
+            sched->refresh_phase[j] =
+                (uint32_t)((((uint64_t)j * (uint64_t)R) / (uint64_t)L) % (uint64_t)R);
+        } else {
+            sched->refresh_phase[j] = 0u;
+        }
+    }
+    sched->has_custom_phases = false;
+    sched->stats.theoretical_stagger_peak = stagger_compute_peak_from_phases(sched);
+}
+
 int q4_hkv_stagger_init(q4_hkv_stagger_scheduler_t *sched,
                         const q4_hkv_refresh_policy_t *policy) {
     if (!sched) return Q4_HKV_ERR_INVALID_ARG;
@@ -197,22 +237,25 @@ int q4_hkv_stagger_init(q4_hkv_stagger_scheduler_t *sched,
     if (sched->policy.recent_seq_window == 0u) {
         sched->policy.recent_seq_window = Q4_FA_RECENT_TOKENS;
     }
-    sched->stats.theoretical_stagger_peak = q4_hkv_stagger_max_concurrent_layers(
-        sched->policy.n_qsa_layers,
-        sched->policy.refresh_interval,
-        sched->policy.stagger_by_layer);
+    stagger_init_default_phases(sched);
     return Q4_HKV_OK;
 }
 
 void q4_hkv_stagger_reset(q4_hkv_stagger_scheduler_t *sched) {
     if (!sched) return;
-    q4_hkv_refresh_policy_t saved = sched->policy;
+    q4_hkv_refresh_policy_t saved_pol = sched->policy;
+    uint32_t saved_flush[Q4_FA_MAX_QSA_LAYERS];
+    uint32_t saved_refresh[Q4_FA_MAX_QSA_LAYERS];
+    bool saved_custom = sched->has_custom_phases;
+    memcpy(saved_flush, sched->flush_phase, sizeof(saved_flush));
+    memcpy(saved_refresh, sched->refresh_phase, sizeof(saved_refresh));
+
     memset(sched, 0, sizeof(*sched));
-    sched->policy = saved;
-    sched->stats.theoretical_stagger_peak = q4_hkv_stagger_max_concurrent_layers(
-        sched->policy.n_qsa_layers,
-        sched->policy.refresh_interval,
-        sched->policy.stagger_by_layer);
+    sched->policy            = saved_pol;
+    sched->has_custom_phases = saved_custom;
+    memcpy(sched->flush_phase, saved_flush, sizeof(saved_flush));
+    memcpy(sched->refresh_phase, saved_refresh, sizeof(saved_refresh));
+    sched->stats.theoretical_stagger_peak = stagger_compute_peak_from_phases(sched);
 }
 
 int q4_hkv_stagger_eval(q4_hkv_stagger_scheduler_t *sched,
@@ -225,14 +268,15 @@ int q4_hkv_stagger_eval(q4_hkv_stagger_scheduler_t *sched,
         return Q4_HKV_ERR_INVALID_ARG;
     }
     memset(out_dec, 0, sizeof(*out_dec));
-    out_dec->stagger_phase = (sched->policy.refresh_interval > 0u && sched->policy.n_qsa_layers > 0u)
-                           ? (uint32_t)(((uint64_t)qsa_slot * (uint64_t)sched->policy.refresh_interval)
-                                        / (uint64_t)sched->policy.n_qsa_layers) % sched->policy.refresh_interval
-                           : 0u;
+    const uint32_t eff_r = sched->policy.refresh_interval;
+    const uint32_t slot_phase = (sched->policy.stagger_by_layer && eff_r > 1u)
+                              ? (sched->refresh_phase[qsa_slot] % eff_r)
+                              : 0u;
+    out_dec->stagger_phase = slot_phase;
     sched->stats.total_evals++;
 
     const q4_hkv_stagger_layer_t *ls = &sched->layers[qsa_slot];
-    if (sched->policy.refresh_interval <= Q4_HKV051_REFRESH_MIN) {
+    if (eff_r <= Q4_HKV051_REFRESH_MIN) {
         out_dec->should_refresh = true;
         out_dec->reason         = ls->valid ? Q4_HKV_REFRESH_SCHEDULED : Q4_HKV_REFRESH_COLD_INIT;
         out_dec->query_cosine   = ls->valid ? q4_fa_query_cosine_512(q_ix_512, ls->last_q_ix) : 1.0f;
@@ -250,7 +294,7 @@ int q4_hkv_stagger_eval(q4_hkv_stagger_scheduler_t *sched,
 
     const uint64_t delta_steps = (decode_step >= ls->last_refresh_step)
                                ? (decode_step - ls->last_refresh_step)
-                               : (uint64_t)sched->policy.refresh_interval;
+                               : (uint64_t)eff_r;
     out_dec->steps_since_refresh = (delta_steps > (uint64_t)UINT32_MAX)
                                  ? UINT32_MAX : (uint32_t)delta_steps;
 
@@ -269,13 +313,10 @@ int q4_hkv_stagger_eval(q4_hkv_stagger_scheduler_t *sched,
         return Q4_HKV_OK;
     }
 
-    /* 3. Evenly-spaced staggered phase ((step % R) == (layer * R) / L) OR hard period cap >= R */
+    /* 3. Per-slot (or custom PR #35 execution-rank) stagger phase OR hard period cap >= R */
     const bool due_by_phase = (delta_steps > 0ULL) &&
-                              q4_hkv_stagger_phase_due(decode_step, qsa_slot,
-                                                       sched->policy.n_qsa_layers,
-                                                       sched->policy.refresh_interval,
-                                                       sched->policy.stagger_by_layer);
-    const bool due_by_cap   = (delta_steps >= (uint64_t)sched->policy.refresh_interval);
+                              ((decode_step % (uint64_t)eff_r) == (uint64_t)slot_phase);
+    const bool due_by_cap   = (delta_steps >= (uint64_t)eff_r);
     if (due_by_phase || due_by_cap) {
         out_dec->should_refresh = true;
         out_dec->reason         = Q4_HKV_REFRESH_SCHEDULED;
@@ -342,6 +383,289 @@ void q4_hkv_stagger_get_stats(const q4_hkv_stagger_scheduler_t *sched,
     memset(out_stats, 0, sizeof(*out_stats));
     if (!sched) return;
     *out_stats = sched->stats;
+}
+
+int q4_hkv_stagger_set_phases(q4_hkv_stagger_scheduler_t *sched,
+                              const uint32_t *flush_phase,
+                              const uint32_t *refresh_phase_opt,
+                              uint32_t n_layers) {
+    if (!sched || !flush_phase) return Q4_HKV_ERR_INVALID_ARG;
+    const uint32_t L = sched->policy.n_qsa_layers;
+    const uint32_t R = sched->policy.refresh_interval;
+    if (L == 0u || L > Q4_FA_MAX_QSA_LAYERS || n_layers != L || R == 0u) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    uint32_t new_flush[Q4_FA_MAX_QSA_LAYERS];
+    uint32_t new_refresh[Q4_FA_MAX_QSA_LAYERS];
+    memset(new_flush, 0, sizeof(new_flush));
+    memset(new_refresh, 0, sizeof(new_refresh));
+
+    for (uint32_t j = 0u; j < L; ++j) {
+        if (flush_phase[j] >= L) return Q4_HKV_ERR_INVALID_ARG;
+        new_flush[j] = flush_phase[j];
+        if (refresh_phase_opt) {
+            if (refresh_phase_opt[j] >= R) return Q4_HKV_ERR_INVALID_ARG;
+            new_refresh[j] = refresh_phase_opt[j];
+        } else if (R > 1u && sched->policy.stagger_by_layer) {
+            new_refresh[j] =
+                (uint32_t)((((uint64_t)flush_phase[j] * (uint64_t)R) / (uint64_t)L) % (uint64_t)R);
+        } else {
+            new_refresh[j] = 0u;
+        }
+    }
+
+    memcpy(sched->flush_phase, new_flush, sizeof(new_flush));
+    memcpy(sched->refresh_phase, new_refresh, sizeof(new_refresh));
+    sched->has_custom_phases = true;
+    sched->stats.theoretical_stagger_peak = stagger_compute_peak_from_phases(sched);
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_stagger_get_phases(const q4_hkv_stagger_scheduler_t *sched,
+                              uint32_t *out_flush_phase_opt,
+                              uint32_t *out_refresh_phase_opt,
+                              uint32_t n_layers) {
+    if (!sched) return Q4_HKV_ERR_INVALID_ARG;
+    const uint32_t L = sched->policy.n_qsa_layers;
+    if (L == 0u || L > Q4_FA_MAX_QSA_LAYERS || n_layers < L) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    for (uint32_t j = 0u; j < L; ++j) {
+        if (out_flush_phase_opt)   out_flush_phase_opt[j]   = sched->flush_phase[j];
+        if (out_refresh_phase_opt) out_refresh_phase_opt[j] = sched->refresh_phase[j];
+    }
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_stagger_encode_phase_manifest(const q4_hkv_stagger_scheduler_t *sched,
+                                         uint8_t out_buf[Q4_HKV_PHASE_MANIFEST_BYTES]) {
+    if (!sched || !out_buf) return Q4_HKV_ERR_INVALID_ARG;
+    const uint32_t L = sched->policy.n_qsa_layers;
+    const uint32_t R = sched->policy.refresh_interval;
+    if (L == 0u || L > Q4_FA_MAX_QSA_LAYERS ||
+        R < Q4_HKV051_REFRESH_MIN || R > Q4_HKV051_REFRESH_MAX) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    memset(out_buf, 0, Q4_HKV_PHASE_MANIFEST_BYTES);
+    hkv_wr_le32(out_buf + 0,  Q4_HKV_PHASE_MAGIC);
+    hkv_wr_le16(out_buf + 4,  (uint16_t)Q4_HKV_PHASE_VER_CURRENT);
+    hkv_wr_le16(out_buf + 6,  (uint16_t)(Q4_HKV_PHASE_FLAG_HAS_REFRESH | Q4_HKV_PHASE_FLAG_HAS_FLUSH));
+    hkv_wr_le32(out_buf + 8,  L);
+    hkv_wr_le32(out_buf + 12, R);
+    for (uint32_t j = 0u; j < Q4_FA_MAX_QSA_LAYERS; ++j) {
+        const uint32_t fl = (j < L) ? sched->flush_phase[j] : 0u;
+        const uint32_t rf = (j < L) ? sched->refresh_phase[j] : 0u;
+        hkv_wr_le32(out_buf + 16u + j * 4u, fl);
+        hkv_wr_le32(out_buf + 60u + j * 4u, rf);
+    }
+    hkv_wr_le32(out_buf + 104, 0u);
+    const uint32_t crc = q4_fa_crc32(out_buf, 108u);
+    hkv_wr_le32(out_buf + 108, crc);
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_stagger_decode_phase_manifest(q4_hkv_stagger_scheduler_t *sched,
+                                         const uint8_t buf[Q4_HKV_PHASE_MANIFEST_BYTES],
+                                         uint32_t override_refresh_interval_or_0) {
+    if (!sched || !buf) return Q4_HKV_ERR_INVALID_ARG;
+    if (hkv_rd_le32(buf + 0) != Q4_HKV_PHASE_MAGIC) return Q4_HKV_ERR_CORRUPT;
+    const uint16_t ver   = hkv_rd_le16(buf + 4);
+    const uint16_t flags = hkv_rd_le16(buf + 6);
+    if (ver != Q4_HKV_PHASE_VER_LEGACY && ver != Q4_HKV_PHASE_VER_CURRENT) {
+        return Q4_HKV_ERR_CORRUPT;
+    }
+    if ((flags & ~(uint16_t)(Q4_HKV_PHASE_FLAG_HAS_REFRESH | Q4_HKV_PHASE_FLAG_HAS_FLUSH)) != 0u) {
+        return Q4_HKV_ERR_CORRUPT;
+    }
+    const uint32_t exp_crc = hkv_rd_le32(buf + 108);
+    if (q4_fa_crc32(buf, 108u) != exp_crc) return Q4_HKV_ERR_CORRUPT;
+
+    const uint32_t L        = hkv_rd_le32(buf + 8);
+    const uint32_t saved_ri = hkv_rd_le32(buf + 12);
+    if (L == 0u || L > Q4_FA_MAX_QSA_LAYERS || L != sched->policy.n_qsa_layers) {
+        return Q4_HKV_ERR_CORRUPT;
+    }
+    if (saved_ri < Q4_HKV051_REFRESH_MIN || saved_ri > Q4_HKV051_REFRESH_MAX) {
+        return Q4_HKV_ERR_CORRUPT;
+    }
+
+    const uint32_t eff_ri = (override_refresh_interval_or_0 != 0u)
+                          ? override_refresh_interval_or_0
+                          : saved_ri;
+
+    q4_hkv_refresh_policy_t check_pol = sched->policy;
+    check_pol.refresh_interval = eff_ri;
+    int vrc = q4_hkv_refresh_policy_validate(&check_pol);
+    if (vrc != Q4_HKV_OK) return vrc;
+
+    const bool has_flush   = (ver >= Q4_HKV_PHASE_VER_CURRENT) &&
+                             ((flags & Q4_HKV_PHASE_FLAG_HAS_FLUSH) != 0u);
+    const bool has_refresh = ((flags & Q4_HKV_PHASE_FLAG_HAS_REFRESH) != 0u);
+
+    uint32_t new_flush[Q4_FA_MAX_QSA_LAYERS];
+    uint32_t new_refresh[Q4_FA_MAX_QSA_LAYERS];
+    memset(new_flush, 0, sizeof(new_flush));
+    memset(new_refresh, 0, sizeof(new_refresh));
+
+    for (uint32_t j = 0u; j < L; ++j) {
+        if (has_flush) {
+            uint32_t fl = hkv_rd_le32(buf + 16u + j * 4u);
+            if (fl >= L) return Q4_HKV_ERR_CORRUPT;
+            new_flush[j] = fl;
+        } else {
+            /* Legacy manifest fallback: sequential slot order */
+            new_flush[j] = j;
+        }
+
+        if (override_refresh_interval_or_0 == 0u && has_refresh) {
+            uint32_t rf = hkv_rd_le32(buf + 60u + j * 4u);
+            if (rf >= eff_ri) return Q4_HKV_ERR_CORRUPT;
+            new_refresh[j] = rf;
+        } else if (eff_ri > 1u && check_pol.stagger_by_layer) {
+            /* PR #35: Rescale refresh_phase using preserved execution rank flush_phase[j] */
+            new_refresh[j] =
+                (uint32_t)((((uint64_t)new_flush[j] * (uint64_t)eff_ri) / (uint64_t)L) % (uint64_t)eff_ri);
+        } else {
+            new_refresh[j] = 0u;
+        }
+    }
+
+    sched->policy.refresh_interval = eff_ri;
+    memcpy(sched->flush_phase, new_flush, sizeof(new_flush));
+    memcpy(sched->refresh_phase, new_refresh, sizeof(new_refresh));
+    sched->has_custom_phases = (has_flush || has_refresh);
+    sched->stats.theoretical_stagger_peak = stagger_compute_peak_from_phases(sched);
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_stagger_save_phase_file(const q4_hkv_stagger_scheduler_t *sched,
+                                   const char *path,
+                                   q4_kv_aead_session_t *aead_or_null) {
+    if (!sched || !path || path[0] == '\0' || strlen(path) >= 440u) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    uint8_t raw[Q4_HKV_PHASE_MANIFEST_BYTES];
+    int erc = q4_hkv_stagger_encode_phase_manifest(sched, raw);
+    if (erc != Q4_HKV_OK) return erc;
+
+    static const uint8_t PHASE_AAD[7] = { 'Q', '4', 'P', 'H', '_', 'V', '2' };
+    if (aead_or_null) {
+        int arc = q4_kv_aead_seal_file_atomic(aead_or_null, path,
+                                              Q4_AEAD_KIND_Q4STATE, 0ULL,
+                                              PHASE_AAD, sizeof(PHASE_AAD),
+                                              raw, sizeof(raw), NULL);
+        if (arc != Q4_AEAD_OK) {
+            return (arc == Q4_AEAD_ERR_IO) ? Q4_HKV_ERR_IO : Q4_HKV_ERR_CRYPTO;
+        }
+        return Q4_HKV_OK;
+    }
+
+    uint32_t rnd = 0u;
+    (void)q4_kv_aead_os_random((uint8_t *)&rnd, sizeof(rnd));
+    char tmp_path[512];
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%08x",
+                      path, (unsigned long)getpid(), (unsigned)rnd);
+    if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) return Q4_HKV_ERR_INVALID_ARG;
+
+    int fd = open(tmp_path, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_WRONLY, 0600);
+    if (fd < 0) return Q4_HKV_ERR_IO;
+
+    size_t done = 0u;
+    while (done < sizeof(raw)) {
+        ssize_t n = pwrite(fd, raw + done, sizeof(raw) - done, (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            return Q4_HKV_ERR_IO;
+        }
+        if (n == 0) {
+            close(fd);
+            unlink(tmp_path);
+            return Q4_HKV_ERR_IO;
+        }
+        done += (size_t)n;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        return Q4_HKV_ERR_IO;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return Q4_HKV_ERR_IO;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return Q4_HKV_ERR_IO;
+    }
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_stagger_load_phase_file(q4_hkv_stagger_scheduler_t *sched,
+                                   const char *path,
+                                   q4_kv_aead_session_t *aead_or_null,
+                                   uint32_t override_refresh_interval_or_0) {
+    if (!sched || !path || path[0] == '\0' || strlen(path) >= 440u) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    static const uint8_t PHASE_AAD[7] = { 'Q', '4', 'P', 'H', '_', 'V', '2' };
+    if (aead_or_null) {
+        uint8_t *pt = NULL;
+        size_t pt_len = 0u;
+        int arc = q4_kv_aead_open_file_verified(aead_or_null, path,
+                                                Q4_AEAD_KIND_Q4STATE, 0ULL,
+                                                PHASE_AAD, sizeof(PHASE_AAD),
+                                                &pt, &pt_len);
+        if (arc != Q4_AEAD_OK) {
+            if (pt) {
+                q4_kv_aead_secure_zero(pt, pt_len);
+                free(pt);
+            }
+            return (arc == Q4_AEAD_ERR_IO) ? Q4_HKV_ERR_IO : Q4_HKV_ERR_CRYPTO;
+        }
+        if (!pt || pt_len != Q4_HKV_PHASE_MANIFEST_BYTES) {
+            if (pt) {
+                q4_kv_aead_secure_zero(pt, pt_len);
+                free(pt);
+            }
+            return Q4_HKV_ERR_CORRUPT;
+        }
+        int drc = q4_hkv_stagger_decode_phase_manifest(sched, pt, override_refresh_interval_or_0);
+        q4_kv_aead_secure_zero(pt, pt_len);
+        free(pt);
+        return drc;
+    }
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return Q4_HKV_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)Q4_HKV_PHASE_MANIFEST_BYTES) {
+        close(fd);
+        return Q4_HKV_ERR_CORRUPT;
+    }
+
+    uint8_t raw[Q4_HKV_PHASE_MANIFEST_BYTES];
+    size_t done = 0u;
+    while (done < sizeof(raw)) {
+        ssize_t n = pread(fd, raw + done, sizeof(raw) - done, (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return Q4_HKV_ERR_IO;
+        }
+        if (n == 0) {
+            close(fd);
+            return Q4_HKV_ERR_CORRUPT;
+        }
+        done += (size_t)n;
+    }
+    close(fd);
+    return q4_hkv_stagger_decode_phase_manifest(sched, raw, override_refresh_interval_or_0);
 }
 
 /* =========================================================================
@@ -2693,4 +3017,1206 @@ void q4_hkv_dlog_get_stats(const q4_hkv_dlog_t *log,
         out_stats->bytes_saved_vs_rewrites = full_rewrite_cost - log->committed_end_off;
     }
     pthread_mutex_unlock(&m->mu);
+}
+
+/* =========================================================================
+ * 7. HKV v0.8.1-v0.8.3: Bounded Thread-Safe _L4FDPool (EMFILE Guard)
+ * ========================================================================= */
+
+typedef struct fdpool_entry_s {
+    char     path[Q4_HKV_FDPOOL_PATH_MAX];
+    int      fd;
+    bool     writable;
+    bool     retired;
+    uint32_t pin_count;
+    uint64_t lru_tick;
+    uint64_t generation;
+} fdpool_entry_t;
+
+struct q4_hkv_fdpool {
+    pthread_mutex_t        mu;
+    bool                   mu_init;
+    q4_hkv_fdpool_config_t cfg;
+    bool                   has_root_dir;
+    char                   root_dir[Q4_HKV_FDPOOL_PATH_MAX];
+    uint32_t               max_open_fds;
+    uint32_t               slot_cap;
+    fdpool_entry_t        *slots;
+    uint64_t               tick;
+    uint64_t               next_gen;
+    q4_hkv_fdpool_stats_t  stats;
+};
+
+void q4_hkv_fdpool_config_default(q4_hkv_fdpool_config_t *out_cfg) {
+    if (!out_cfg) return;
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    out_cfg->max_open_fds        = Q4_HKV_FDPOOL_DEFAULT_MAX_FDS;
+    out_cfg->root_dir_opt        = NULL;
+    out_cfg->allow_create        = true;
+    out_cfg->enable_rlimit_clamp = true;
+}
+
+static uint32_t fdpool_resolve_cap(uint32_t requested, bool enable_rlimit_clamp) {
+    uint32_t cap = (requested == 0u) ? Q4_HKV_FDPOOL_DEFAULT_MAX_FDS : requested;
+    if (cap < Q4_HKV_FDPOOL_MIN_FDS) cap = Q4_HKV_FDPOOL_MIN_FDS;
+    if (cap > Q4_HKV_FDPOOL_MAX_FDS) cap = Q4_HKV_FDPOOL_MAX_FDS;
+
+    if (enable_rlimit_clamp) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            /* Reserve at least 3/4 of RLIMIT_NOFILE for runtime/sockets/stdin/out/err */
+            uint64_t safe_budget = (uint64_t)rl.rlim_cur / 4ULL;
+            if (safe_budget < (uint64_t)Q4_HKV_FDPOOL_MIN_FDS) {
+                safe_budget = (uint64_t)Q4_HKV_FDPOOL_MIN_FDS;
+            }
+            if ((uint64_t)cap > safe_budget) {
+                cap = (uint32_t)safe_budget;
+            }
+        }
+    }
+    return cap;
+}
+
+static int fdpool_normalize_and_check_path(const q4_hkv_fdpool_t *pool,
+                                           const char *path,
+                                           char out_norm[Q4_HKV_FDPOOL_PATH_MAX]) {
+    if (!pool || !path || path[0] == '\0') return Q4_HKV_ERR_INVALID_ARG;
+    const size_t plen = strlen(path);
+    if (plen >= Q4_HKV_FDPOOL_PATH_MAX) return Q4_HKV_ERR_INVALID_ARG;
+
+    if (!pool->has_root_dir) {
+        memcpy(out_norm, path, plen + 1u);
+        return Q4_HKV_OK;
+    }
+
+    /* Separate parent directory and basename; reject ".", "..", empty basename */
+    const char *slash = strrchr(path, '/');
+    char parent_raw[Q4_HKV_FDPOOL_PATH_MAX];
+    const char *base = NULL;
+    if (!slash) {
+        parent_raw[0] = '.';
+        parent_raw[1] = '\0';
+        base = path;
+    } else if (slash == path) {
+        parent_raw[0] = '/';
+        parent_raw[1] = '\0';
+        base = slash + 1;
+    } else {
+        const size_t dlen = (size_t)(slash - path);
+        if (dlen >= sizeof(parent_raw)) return Q4_HKV_ERR_INVALID_ARG;
+        memcpy(parent_raw, path, dlen);
+        parent_raw[dlen] = '\0';
+        base = slash + 1;
+    }
+
+    if (!base || base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    char *canon_parent = realpath(parent_raw, NULL);
+    if (!canon_parent) return Q4_HKV_ERR_IO;
+
+    const size_t rlen = strlen(pool->root_dir);
+    const size_t cplen = strlen(canon_parent);
+    bool confined = false;
+    if (rlen == 1u && pool->root_dir[0] == '/') {
+        confined = (cplen >= 1u && canon_parent[0] == '/');
+    } else if (cplen >= rlen && memcmp(canon_parent, pool->root_dir, rlen) == 0) {
+        confined = (cplen == rlen || canon_parent[rlen] == '/');
+    }
+    if (!confined) {
+        free(canon_parent);
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    int wn = (cplen == 1u && canon_parent[0] == '/')
+           ? snprintf(out_norm, Q4_HKV_FDPOOL_PATH_MAX, "/%s", base)
+           : snprintf(out_norm, Q4_HKV_FDPOOL_PATH_MAX, "%s/%s", canon_parent, base);
+    free(canon_parent);
+    if (wn <= 0 || (size_t)wn >= Q4_HKV_FDPOOL_PATH_MAX) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    return Q4_HKV_OK;
+}
+
+static int fdpool_open_file_raw(const char *path,
+                                bool writable,
+                                bool allow_create,
+                                int *out_fd,
+                                int *out_errno) {
+    *out_fd    = -1;
+    *out_errno = 0;
+    int flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC;
+    if (writable && allow_create) flags |= O_CREAT;
+
+    int fd = open(path, flags, 0600);
+    if (fd < 0) {
+        *out_errno = errno;
+        return Q4_HKV_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        *out_errno = EINVAL;
+        return Q4_HKV_ERR_IO;
+    }
+    *out_fd = fd;
+    return Q4_HKV_OK;
+}
+
+static void fdpool_close_slot_locked(q4_hkv_fdpool_t *pool, fdpool_entry_t *e) {
+    if (e->fd >= 0) {
+        close(e->fd);
+        e->fd = -1;
+        if (pool->stats.current_open_fds > 0u) {
+            pool->stats.current_open_fds--;
+        }
+    }
+    e->path[0]    = '\0';
+    e->writable   = false;
+    e->retired    = false;
+    e->pin_count  = 0u;
+    e->lru_tick   = 0ULL;
+    e->generation = 0ULL;
+}
+
+static bool fdpool_evict_one_lru_locked(q4_hkv_fdpool_t *pool) {
+    uint32_t victim = UINT32_MAX;
+    uint64_t best_tick = UINT64_MAX;
+    for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+        const fdpool_entry_t *e = &pool->slots[i];
+        if (e->fd >= 0 && e->pin_count == 0u && e->lru_tick < best_tick) {
+            best_tick = e->lru_tick;
+            victim    = i;
+        }
+    }
+    if (victim == UINT32_MAX) return false;
+    fdpool_close_slot_locked(pool, &pool->slots[victim]);
+    pool->stats.evictions++;
+    return true;
+}
+
+static uint32_t fdpool_evict_idle_locked(q4_hkv_fdpool_t *pool, uint32_t max_close) {
+    uint32_t closed = 0u;
+    while (max_close == 0u || closed < max_close) {
+        if (!fdpool_evict_one_lru_locked(pool)) break;
+        closed++;
+    }
+    return closed;
+}
+
+static uint32_t fdpool_find_free_slot_locked(const q4_hkv_fdpool_t *pool) {
+    for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+        if (pool->slots[i].fd < 0 && pool->slots[i].pin_count == 0u) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+q4_hkv_fdpool_t *q4_hkv_fdpool_create(const q4_hkv_fdpool_config_t *cfg_opt) {
+    q4_hkv_fdpool_config_t cfg;
+    if (cfg_opt) {
+        cfg = *cfg_opt;
+    } else {
+        q4_hkv_fdpool_config_default(&cfg);
+    }
+
+    q4_hkv_fdpool_t *pool = (q4_hkv_fdpool_t *)calloc(1u, sizeof(*pool));
+    if (!pool) return NULL;
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) {
+        free(pool);
+        return NULL;
+    }
+    pool->mu_init = true;
+    pool->cfg     = cfg;
+
+    if (cfg.root_dir_opt && cfg.root_dir_opt[0] != '\0') {
+        struct stat st;
+        if (stat(cfg.root_dir_opt, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            q4_hkv_fdpool_destroy(pool);
+            return NULL;
+        }
+        char *canon = realpath(cfg.root_dir_opt, NULL);
+        if (!canon) {
+            q4_hkv_fdpool_destroy(pool);
+            return NULL;
+        }
+        const size_t clen = strlen(canon);
+        if (clen == 0u || clen >= sizeof(pool->root_dir)) {
+            free(canon);
+            q4_hkv_fdpool_destroy(pool);
+            return NULL;
+        }
+        memcpy(pool->root_dir, canon, clen + 1u);
+        free(canon);
+        pool->has_root_dir = true;
+    }
+
+    pool->max_open_fds       = fdpool_resolve_cap(cfg.max_open_fds, cfg.enable_rlimit_clamp);
+    pool->stats.max_open_fds = pool->max_open_fds;
+    pool->slot_cap           = pool->max_open_fds * 2u;
+    if (pool->slot_cap < 4u) pool->slot_cap = 4u;
+    pool->slots = (fdpool_entry_t *)calloc(pool->slot_cap, sizeof(*pool->slots));
+    if (!pool->slots) {
+        q4_hkv_fdpool_destroy(pool);
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+        pool->slots[i].fd = -1;
+    }
+    pool->next_gen = 1ULL;
+    return pool;
+}
+
+void q4_hkv_fdpool_destroy(q4_hkv_fdpool_t *pool) {
+    if (!pool) return;
+    if (pool->mu_init) {
+        pthread_mutex_lock(&pool->mu);
+        if (pool->slots) {
+            for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+                if (pool->slots[i].fd >= 0) {
+                    close(pool->slots[i].fd);
+                    pool->slots[i].fd = -1;
+                }
+            }
+            free(pool->slots);
+            pool->slots = NULL;
+        }
+        pthread_mutex_unlock(&pool->mu);
+        pthread_mutex_destroy(&pool->mu);
+    } else if (pool->slots) {
+        free(pool->slots);
+    }
+    free(pool);
+}
+
+int q4_hkv_fdpool_acquire(q4_hkv_fdpool_t *pool,
+                          const char *path,
+                          bool writable,
+                          q4_hkv_fdpool_handle_t *out_handle) {
+    if (!pool || !path || !out_handle) return Q4_HKV_ERR_INVALID_ARG;
+    out_handle->slot_idx   = UINT32_MAX;
+    out_handle->generation = 0ULL;
+    out_handle->fd         = -1;
+
+    char norm[Q4_HKV_FDPOOL_PATH_MAX];
+    int prc = fdpool_normalize_and_check_path(pool, path, norm);
+    if (prc != Q4_HKV_OK) return prc;
+
+    pthread_mutex_lock(&pool->mu);
+
+    /* 1. Lookup active (non-retired) cached descriptor */
+    for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+        fdpool_entry_t *e = &pool->slots[i];
+        if (e->fd >= 0 && !e->retired && strcmp(e->path, norm) == 0) {
+            if (!writable || e->writable) {
+                /* Compatible hit! */
+                e->lru_tick = ++pool->tick;
+                if (e->pin_count == 0u) pool->stats.pinned_fds++;
+                e->pin_count++;
+                pool->stats.hits++;
+                out_handle->slot_idx   = i;
+                out_handle->generation = e->generation;
+                out_handle->fd         = e->fd;
+                pthread_mutex_unlock(&pool->mu);
+                return Q4_HKV_OK;
+            }
+            /* Need RDWR upgrade from cached RDONLY */
+            if (e->pin_count == 0u) {
+                fdpool_close_slot_locked(pool, e);
+            } else {
+                e->retired = true;
+            }
+            break;
+        }
+    }
+
+    pool->stats.misses++;
+
+    /* 2. Enforce max_open_fds bound before opening */
+    while (pool->stats.current_open_fds >= pool->max_open_fds) {
+        if (!fdpool_evict_one_lru_locked(pool)) {
+            pthread_mutex_unlock(&pool->mu);
+            return Q4_HKV_ERR_BUDGET;
+        }
+    }
+
+    uint32_t slot = fdpool_find_free_slot_locked(pool);
+    if (slot == UINT32_MAX) {
+        if (!fdpool_evict_one_lru_locked(pool)) {
+            pthread_mutex_unlock(&pool->mu);
+            return Q4_HKV_ERR_BUDGET;
+        }
+        slot = fdpool_find_free_slot_locked(pool);
+        if (slot == UINT32_MAX) {
+            pthread_mutex_unlock(&pool->mu);
+            return Q4_HKV_ERR_BUDGET;
+        }
+    }
+
+    /* 3. Open descriptor with automatic EMFILE / ENFILE emergency sweep & retry */
+    int fd = -1;
+    int open_err = 0;
+    int orc = fdpool_open_file_raw(norm, writable, pool->cfg.allow_create, &fd, &open_err);
+    if (orc != Q4_HKV_OK && (open_err == EMFILE || open_err == ENFILE)) {
+        uint32_t swept = fdpool_evict_idle_locked(pool, 0u);
+        if (swept > 0u) {
+            orc = fdpool_open_file_raw(norm, writable, pool->cfg.allow_create, &fd, &open_err);
+            if (orc == Q4_HKV_OK) {
+                pool->stats.emfile_recoveries++;
+            }
+        }
+        if (orc != Q4_HKV_OK) {
+            pthread_mutex_unlock(&pool->mu);
+            return (open_err == EMFILE || open_err == ENFILE) ? Q4_HKV_ERR_BUDGET : Q4_HKV_ERR_IO;
+        }
+    } else if (orc != Q4_HKV_OK) {
+        pthread_mutex_unlock(&pool->mu);
+        return orc;
+    }
+
+    fdpool_entry_t *dst = &pool->slots[slot];
+    const size_t nlen = strlen(norm);
+    memcpy(dst->path, norm, nlen + 1u);
+    dst->fd         = fd;
+    dst->writable   = writable;
+    dst->retired    = false;
+    dst->pin_count  = 1u;
+    dst->lru_tick   = ++pool->tick;
+    dst->generation = pool->next_gen++;
+
+    pool->stats.current_open_fds++;
+    pool->stats.pinned_fds++;
+    if (pool->stats.current_open_fds > pool->stats.peak_open_fds) {
+        pool->stats.peak_open_fds = pool->stats.current_open_fds;
+    }
+
+    out_handle->slot_idx   = slot;
+    out_handle->generation = dst->generation;
+    out_handle->fd         = fd;
+    pthread_mutex_unlock(&pool->mu);
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_fdpool_release(q4_hkv_fdpool_t *pool,
+                          q4_hkv_fdpool_handle_t *handle) {
+    if (!pool || !handle) return Q4_HKV_ERR_INVALID_ARG;
+    if (handle->slot_idx == UINT32_MAX || handle->fd < 0) return Q4_HKV_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&pool->mu);
+    if (handle->slot_idx >= pool->slot_cap) {
+        pthread_mutex_unlock(&pool->mu);
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    fdpool_entry_t *e = &pool->slots[handle->slot_idx];
+    if (e->fd < 0 || e->generation != handle->generation || e->pin_count == 0u) {
+        pthread_mutex_unlock(&pool->mu);
+        return Q4_HKV_ERR_STATE;
+    }
+
+    e->pin_count--;
+    e->lru_tick = ++pool->tick;
+    if (e->pin_count == 0u) {
+        if (pool->stats.pinned_fds > 0u) pool->stats.pinned_fds--;
+        if (e->retired) {
+            fdpool_close_slot_locked(pool, e);
+        }
+    }
+    handle->slot_idx   = UINT32_MAX;
+    handle->generation = 0ULL;
+    handle->fd         = -1;
+    pthread_mutex_unlock(&pool->mu);
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_fdpool_retire(q4_hkv_fdpool_t *pool, const char *path) {
+    if (!pool || !path) return Q4_HKV_ERR_INVALID_ARG;
+    char norm[Q4_HKV_FDPOOL_PATH_MAX];
+    int prc = fdpool_normalize_and_check_path(pool, path, norm);
+    if (prc != Q4_HKV_OK) return prc;
+
+    pthread_mutex_lock(&pool->mu);
+    for (uint32_t i = 0u; i < pool->slot_cap; ++i) {
+        fdpool_entry_t *e = &pool->slots[i];
+        if (e->fd >= 0 && !e->retired && strcmp(e->path, norm) == 0) {
+            pool->stats.retires++;
+            if (e->pin_count == 0u) {
+                fdpool_close_slot_locked(pool, e);
+            } else {
+                e->retired = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return Q4_HKV_OK;
+}
+
+uint32_t q4_hkv_fdpool_evict_idle(q4_hkv_fdpool_t *pool,
+                                  uint32_t max_to_close_or_0_all) {
+    if (!pool) return 0u;
+    pthread_mutex_lock(&pool->mu);
+    uint32_t closed = fdpool_evict_idle_locked(pool, max_to_close_or_0_all);
+    pthread_mutex_unlock(&pool->mu);
+    return closed;
+}
+
+int q4_hkv_fdpool_pread_all(q4_hkv_fdpool_t *pool,
+                            const char *path,
+                            void *buf,
+                            size_t len,
+                            uint64_t offset) {
+    if (!pool || !path || (len > 0u && !buf)) return Q4_HKV_ERR_INVALID_ARG;
+    if (len == 0u) return Q4_HKV_OK;
+    if (offset > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - offset) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    q4_hkv_fdpool_handle_t h;
+    int arc = q4_hkv_fdpool_acquire(pool, path, false, &h);
+    if (arc != Q4_HKV_OK) return arc;
+
+    uint8_t *dst = (uint8_t *)buf;
+    size_t done = 0u;
+    int io_rc = Q4_HKV_OK;
+    while (done < len) {
+        ssize_t n = pread(h.fd, dst + done, len - done, (off_t)(offset + (uint64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            io_rc = Q4_HKV_ERR_IO;
+            break;
+        }
+        if (n == 0) {
+            io_rc = Q4_HKV_ERR_IO;
+            break;
+        }
+        done += (size_t)n;
+    }
+
+    if (io_rc == Q4_HKV_OK) {
+        pthread_mutex_lock(&pool->mu);
+        pool->stats.bytes_read += (uint64_t)done;
+        pthread_mutex_unlock(&pool->mu);
+    }
+    (void)q4_hkv_fdpool_release(pool, &h);
+    return io_rc;
+}
+
+int q4_hkv_fdpool_pwrite_all(q4_hkv_fdpool_t *pool,
+                             const char *path,
+                             const void *buf,
+                             size_t len,
+                             uint64_t offset,
+                             bool fsync_after) {
+    if (!pool || !path || (len > 0u && !buf)) return Q4_HKV_ERR_INVALID_ARG;
+    if (len == 0u) return Q4_HKV_OK;
+    if (offset > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - offset) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    q4_hkv_fdpool_handle_t h;
+    int arc = q4_hkv_fdpool_acquire(pool, path, true, &h);
+    if (arc != Q4_HKV_OK) return arc;
+
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0u;
+    int io_rc = Q4_HKV_OK;
+    while (done < len) {
+        ssize_t n = pwrite(h.fd, src + done, len - done, (off_t)(offset + (uint64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            io_rc = Q4_HKV_ERR_IO;
+            break;
+        }
+        if (n == 0) {
+            io_rc = Q4_HKV_ERR_IO;
+            break;
+        }
+        done += (size_t)n;
+    }
+    if (io_rc == Q4_HKV_OK && fsync_after && fsync(h.fd) != 0) {
+        io_rc = Q4_HKV_ERR_IO;
+    }
+
+    if (io_rc == Q4_HKV_OK) {
+        pthread_mutex_lock(&pool->mu);
+        pool->stats.bytes_written += (uint64_t)done;
+        pthread_mutex_unlock(&pool->mu);
+    }
+    (void)q4_hkv_fdpool_release(pool, &h);
+    return io_rc;
+}
+
+void q4_hkv_fdpool_get_stats(q4_hkv_fdpool_t *pool,
+                             q4_hkv_fdpool_stats_t *out_stats) {
+    if (!out_stats) return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (!pool) return;
+    pthread_mutex_lock(&pool->mu);
+    *out_stats = pool->stats;
+    pthread_mutex_unlock(&pool->mu);
+}
+
+/* =========================================================================
+ * 8. HKV v0.8.2-v0.8.3 PR #47: Zero-Read-Amplification Layerwise L4 Prefill
+ * ========================================================================= */
+
+void q4_hkv_zra_config_default(q4_hkv_zra_config_t *out_cfg) {
+    if (!out_cfg) return;
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    out_cfg->mode                   = Q4_HKV_PREFILL_MODE_AUTO;
+    out_cfg->n_qsa_layers           = Q4_FA_QSA_LAYERS;
+    out_cfg->prefill_tokens         = 32768u;
+    out_cfg->q_chunk                = Q4_HKV_ZRA_DEFAULT_Q_CHUNK;
+    out_cfg->archive_chunk_tokens   = Q4_HKV_ZRA_DEFAULT_ARCHIVE_CHUNK;
+    out_cfg->hot_window             = Q4_HKV_ZRA_DEFAULT_HOT_WINDOW;
+    out_cfg->kv_bytes_per_tok_layer = (uint32_t)(Q4_HKV_THINK_KV_FLOATS * 2u * sizeof(uint16_t)); /* 2048 B FP16 */
+    out_cfg->existing_cached_tokens = 0u;
+    out_cfg->ram_budget_bytes       = 0ULL;
+    out_cfg->generation_id          = 1ULL;
+    out_cfg->track_idx_k            = false;
+}
+
+int q4_hkv_zra_plan_compute(const q4_hkv_zra_config_t *cfg,
+                            q4_hkv_zra_plan_t *out_plan) {
+    if (!cfg || !out_plan) return Q4_HKV_ERR_INVALID_ARG;
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    if (cfg->mode > Q4_HKV_PREFILL_MODE_STREAMING) return Q4_HKV_ERR_INVALID_ARG;
+    if (cfg->n_qsa_layers == 0u || cfg->n_qsa_layers > Q4_FA_MAX_QSA_LAYERS) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    if (cfg->prefill_tokens == 0u || cfg->prefill_tokens > Q4_FA_MAX_CTX_TOKENS) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    if (cfg->q_chunk == 0u || cfg->archive_chunk_tokens == 0u ||
+        (cfg->archive_chunk_tokens % Q4_FA_TOKENS_PER_PAGE) != 0u) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    if (cfg->kv_bytes_per_tok_layer == 0u) return Q4_HKV_ERR_INVALID_ARG;
+
+    uint64_t single_layer_b = 0ULL;
+    uint64_t multi_layer_b  = 0ULL;
+    if (!hkv_mul_u64((uint64_t)cfg->prefill_tokens, (uint64_t)cfg->kv_bytes_per_tok_layer, &single_layer_b) ||
+        !hkv_mul_u64(single_layer_b, (uint64_t)cfg->n_qsa_layers, &multi_layer_b)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    const uint32_t cold_toks = (cfg->prefill_tokens > cfg->hot_window)
+                             ? (cfg->prefill_tokens - cfg->hot_window) : 0u;
+    const uint32_t hot_toks  = cfg->prefill_tokens - cold_toks;
+    const uint32_t cold_pages = (cold_toks > 0u)
+                              ? ((cold_toks + Q4_FA_TOKENS_PER_PAGE - 1u) / Q4_FA_TOKENS_PER_PAGE)
+                              : 0u;
+
+    uint64_t total_cold_pages = 0ULL;
+    uint64_t archived_bytes   = 0ULL;
+    if (!hkv_mul_u64((uint64_t)cold_pages, (uint64_t)cfg->n_qsa_layers, &total_cold_pages) ||
+        !hkv_mul_u64(total_cold_pages, (uint64_t)Q4_FA_PAGE_BYTES, &archived_bytes)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    /* Exact O(T^2) streaming chunked prefill L4 read amplification baseline */
+    uint64_t stream_pages_per_layer = 0ULL;
+    const uint32_t n_chunks = (cfg->prefill_tokens + cfg->q_chunk - 1u) / cfg->q_chunk;
+    for (uint32_t c = 0u; c < n_chunks; ++c) {
+        const uint64_t prefix = (uint64_t)c * (uint64_t)cfg->q_chunk;
+        if (prefix > (uint64_t)cfg->hot_window) {
+            const uint64_t cold_seen = prefix - (uint64_t)cfg->hot_window;
+            const uint64_t cp = (cold_seen + (uint64_t)Q4_FA_TOKENS_PER_PAGE - 1ULL)
+                              / (uint64_t)Q4_FA_TOKENS_PER_PAGE;
+            if (!hkv_add_u64(stream_pages_per_layer, cp, &stream_pages_per_layer)) {
+                return Q4_HKV_ERR_OVERFLOW;
+            }
+        }
+    }
+    uint64_t stream_pages_all = 0ULL;
+    uint64_t stream_read_bytes = 0ULL;
+    if (!hkv_mul_u64(stream_pages_per_layer, (uint64_t)cfg->n_qsa_layers, &stream_pages_all) ||
+        !hkv_mul_u64(stream_pages_all, (uint64_t)Q4_FA_PAGE_BYTES, &stream_read_bytes)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    const bool fits_budget = (cfg->ram_budget_bytes == 0ULL) ||
+                             (single_layer_b <= cfg->ram_budget_bytes);
+
+    q4_hkv_prefill_mode_t eff_mode = Q4_HKV_PREFILL_MODE_STREAMING;
+    if (cfg->mode == Q4_HKV_PREFILL_MODE_LAYERWISE) {
+        /* PR #47 non-empty cache validation guard: fresh layerwise requires empty cache! */
+        if (cfg->existing_cached_tokens > 0u) return Q4_HKV_ERR_STATE;
+        if (!fits_budget) return Q4_HKV_ERR_BUDGET;
+        eff_mode = Q4_HKV_PREFILL_MODE_LAYERWISE;
+    } else if (cfg->mode == Q4_HKV_PREFILL_MODE_STREAMING) {
+        eff_mode = Q4_HKV_PREFILL_MODE_STREAMING;
+    } else {
+        /* AUTO: use zero-read-amp layerwise whenever cache is fresh and single-layer
+         * transient KV fits the RAM budget (falls back to streaming on dirty cache or 1M/8GB). */
+        if (cfg->existing_cached_tokens == 0u && fits_budget) {
+            eff_mode = Q4_HKV_PREFILL_MODE_LAYERWISE;
+        } else {
+            eff_mode = Q4_HKV_PREFILL_MODE_STREAMING;
+        }
+    }
+
+    out_plan->effective_mode                   = eff_mode;
+    out_plan->n_qsa_layers                     = cfg->n_qsa_layers;
+    out_plan->prefill_tokens                   = cfg->prefill_tokens;
+    out_plan->q_chunk                          = cfg->q_chunk;
+    out_plan->archive_chunk_tokens             = cfg->archive_chunk_tokens;
+    out_plan->hot_window                       = cfg->hot_window;
+    out_plan->cold_tokens_per_layer            = cold_toks;
+    out_plan->cold_pages_per_layer             = cold_pages;
+    out_plan->hot_tokens_per_layer             = hot_toks;
+    out_plan->single_layer_transient_bytes     = single_layer_b;
+    out_plan->multilayer_kv_bytes              = multi_layer_b;
+    out_plan->archived_l4_bytes                = archived_bytes;
+    out_plan->streaming_baseline_l4_read_bytes = stream_read_bytes;
+    out_plan->effective_l4_read_bytes          = (eff_mode == Q4_HKV_PREFILL_MODE_LAYERWISE)
+                                               ? 0ULL : stream_read_bytes;
+    out_plan->streaming_read_amp_factor        = (archived_bytes > 0ULL)
+                                               ? ((double)stream_read_bytes / (double)archived_bytes)
+                                               : 0.0;
+    const uint64_t saved_b = (multi_layer_b > single_layer_b) ? (multi_layer_b - single_layer_b) : 0ULL;
+    out_plan->ram_saved_vs_multilayer_gib      = (double)saved_b / (1024.0 * 1024.0 * 1024.0);
+    out_plan->within_ram_budget                = (eff_mode == Q4_HKV_PREFILL_MODE_STREAMING) || fits_budget;
+    return Q4_HKV_OK;
+}
+
+typedef struct zra_archive_scratch_s {
+    float            k_page[Q4_FA_TOKENS_PER_PAGE * Q4_HKV_THINK_KV_FLOATS];
+    float            v_page[Q4_FA_TOKENS_PER_PAGE * Q4_HKV_THINK_KV_FLOATS];
+    q4_fa_ufs_page_t packed_page;
+    uint8_t          aead_rec[Q4_HKV_ZRA_AEAD_REC_BYTES];
+} zra_archive_scratch_t;
+
+struct q4_hkv_zra_prefill {
+    q4_hkv_zra_config_t    cfg;
+    q4_hkv_prefill_mode_t  effective_mode;
+    q4_kv_aead_session_t  *aead;
+    q4_hkv_fdpool_t       *fdpool;
+    char                   spill_dir[Q4_HKV_FDPOOL_PATH_MAX];
+    q4_hkv_l4_page_sink_fn sink_cb;
+    void                  *sink_user;
+    uint64_t               next_write_seq;
+    uint32_t               active_layer;
+    uint32_t               active_filled_tokens;
+    bool                   layer_done[Q4_FA_MAX_QSA_LAYERS];
+    uint32_t               layer_cold_pages[Q4_FA_MAX_QSA_LAYERS];
+    float                 *k_buf;
+    float                 *v_buf;
+    float                 *idx_k_buf;
+    size_t                 transient_kv_alloc_bytes;
+    zra_archive_scratch_t *scratch;
+    q4_hkv_zra_stats_t     stats;
+};
+
+static int zra_layer_file_path(const q4_hkv_zra_prefill_t *ctx,
+                               uint32_t qsa_slot,
+                               char out_path[Q4_HKV_FDPOOL_PATH_MAX]) {
+    if (!ctx || ctx->spill_dir[0] == '\0') return Q4_HKV_ERR_INVALID_ARG;
+    int wn = snprintf(out_path, Q4_HKV_FDPOOL_PATH_MAX, "%s/layer_%02u.q4ks",
+                      ctx->spill_dir, (unsigned)qsa_slot);
+    if (wn <= 0 || (size_t)wn >= Q4_HKV_FDPOOL_PATH_MAX) return Q4_HKV_ERR_INVALID_ARG;
+    return Q4_HKV_OK;
+}
+
+static void zra_release_transient_buffers(q4_hkv_zra_prefill_t *ctx) {
+    if (!ctx) return;
+    const size_t kv_bytes = (size_t)ctx->cfg.prefill_tokens *
+                            (size_t)Q4_HKV_THINK_KV_FLOATS * sizeof(float);
+    const size_t ik_bytes = (size_t)ctx->cfg.prefill_tokens *
+                            (size_t)Q4_FA_IDX_DIM * sizeof(float);
+    if (ctx->k_buf) {
+        q4_kv_aead_secure_zero(ctx->k_buf, kv_bytes);
+        free(ctx->k_buf);
+        ctx->k_buf = NULL;
+    }
+    if (ctx->v_buf) {
+        q4_kv_aead_secure_zero(ctx->v_buf, kv_bytes);
+        free(ctx->v_buf);
+        ctx->v_buf = NULL;
+    }
+    if (ctx->idx_k_buf) {
+        q4_kv_aead_secure_zero(ctx->idx_k_buf, ik_bytes);
+        free(ctx->idx_k_buf);
+        ctx->idx_k_buf = NULL;
+    }
+    ctx->transient_kv_alloc_bytes         = 0u;
+    ctx->active_layer                     = UINT32_MAX;
+    ctx->active_filled_tokens             = 0u;
+    ctx->stats.active_layer_slot          = UINT32_MAX;
+    ctx->stats.current_transient_kv_bytes = 0ULL;
+}
+
+q4_hkv_zra_prefill_t *q4_hkv_zra_prefill_create(const q4_hkv_zra_config_t *cfg,
+                                                q4_kv_aead_session_t *aead_opt,
+                                                q4_hkv_fdpool_t *fdpool_opt,
+                                                const char *spill_dir_opt,
+                                                q4_hkv_l4_page_sink_fn sink_cb_opt,
+                                                void *sink_user_opt) {
+    if (!cfg) return NULL;
+    q4_hkv_zra_plan_t plan;
+    if (q4_hkv_zra_plan_compute(cfg, &plan) != Q4_HKV_OK) return NULL;
+    if (plan.effective_mode != Q4_HKV_PREFILL_MODE_LAYERWISE) {
+        return NULL;
+    }
+    if (aead_opt && q4_kv_aead_session_is_shredded(aead_opt)) return NULL;
+    if (spill_dir_opt && spill_dir_opt[0] != '\0') {
+        if (!fdpool_opt || strlen(spill_dir_opt) >= Q4_HKV_FDPOOL_PATH_MAX - 24u) {
+            return NULL;
+        }
+    }
+
+    q4_hkv_zra_prefill_t *ctx = (q4_hkv_zra_prefill_t *)calloc(1u, sizeof(*ctx));
+    if (!ctx) return NULL;
+    ctx->scratch = (zra_archive_scratch_t *)calloc(1u, sizeof(*ctx->scratch));
+    if (!ctx->scratch) {
+        free(ctx);
+        return NULL;
+    }
+    ctx->cfg                     = *cfg;
+    ctx->effective_mode          = plan.effective_mode;
+    ctx->aead                    = aead_opt;
+    ctx->fdpool                  = fdpool_opt;
+    ctx->sink_cb                 = sink_cb_opt;
+    ctx->sink_user               = sink_user_opt;
+    ctx->next_write_seq          = 1ULL;
+    ctx->active_layer            = UINT32_MAX;
+    ctx->stats.effective_mode    = plan.effective_mode;
+    ctx->stats.active_layer_slot = UINT32_MAX;
+    if (spill_dir_opt && spill_dir_opt[0] != '\0') {
+        const size_t slen = strlen(spill_dir_opt);
+        memcpy(ctx->spill_dir, spill_dir_opt, slen + 1u);
+    }
+    return ctx;
+}
+
+void q4_hkv_zra_prefill_destroy(q4_hkv_zra_prefill_t *ctx) {
+    if (!ctx) return;
+    zra_release_transient_buffers(ctx);
+    if (ctx->scratch) {
+        q4_kv_aead_secure_zero(ctx->scratch, sizeof(*ctx->scratch));
+        free(ctx->scratch);
+        ctx->scratch = NULL;
+    }
+    free(ctx);
+}
+
+int q4_hkv_zra_begin_layer(q4_hkv_zra_prefill_t *ctx, uint32_t qsa_slot) {
+    if (!ctx || qsa_slot >= ctx->cfg.n_qsa_layers) return Q4_HKV_ERR_INVALID_ARG;
+    if (ctx->active_layer != UINT32_MAX || ctx->layer_done[qsa_slot]) {
+        return Q4_HKV_ERR_STATE;
+    }
+
+    uint64_t kv_floats = 0ULL;
+    uint64_t kv_bytes  = 0ULL;
+    if (!hkv_mul_u64((uint64_t)ctx->cfg.prefill_tokens, (uint64_t)Q4_HKV_THINK_KV_FLOATS, &kv_floats) ||
+        !hkv_mul_u64(kv_floats, (uint64_t)sizeof(float), &kv_bytes) ||
+        !hkv_u64_fits_size(kv_bytes)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    uint64_t ik_bytes = 0ULL;
+    if (ctx->cfg.track_idx_k) {
+        uint64_t ik_floats = 0ULL;
+        if (!hkv_mul_u64((uint64_t)ctx->cfg.prefill_tokens, (uint64_t)Q4_FA_IDX_DIM, &ik_floats) ||
+            !hkv_mul_u64(ik_floats, (uint64_t)sizeof(float), &ik_bytes) ||
+            !hkv_u64_fits_size(ik_bytes)) {
+            return Q4_HKV_ERR_OVERFLOW;
+        }
+    }
+
+    uint64_t total_transient = 0ULL;
+    if (!hkv_add_u64(kv_bytes, kv_bytes, &total_transient) ||
+        !hkv_add_u64(total_transient, ik_bytes, &total_transient)) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+    if (ctx->cfg.ram_budget_bytes > 0ULL && total_transient > ctx->cfg.ram_budget_bytes) {
+        return Q4_HKV_ERR_BUDGET;
+    }
+
+    ctx->k_buf = (float *)calloc(1u, (size_t)kv_bytes);
+    ctx->v_buf = (float *)calloc(1u, (size_t)kv_bytes);
+    if (ctx->cfg.track_idx_k) {
+        ctx->idx_k_buf = (float *)calloc(1u, (size_t)ik_bytes);
+    }
+    if (!ctx->k_buf || !ctx->v_buf || (ctx->cfg.track_idx_k && !ctx->idx_k_buf)) {
+        zra_release_transient_buffers(ctx);
+        return Q4_HKV_ERR_OOM;
+    }
+
+    ctx->transient_kv_alloc_bytes         = (size_t)total_transient;
+    ctx->active_layer                     = qsa_slot;
+    ctx->active_filled_tokens             = 0u;
+    ctx->stats.active_layer_slot          = qsa_slot;
+    ctx->stats.current_transient_kv_bytes = total_transient;
+    if (total_transient > ctx->stats.peak_transient_kv_bytes) {
+        ctx->stats.peak_transient_kv_bytes = total_transient;
+    }
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_zra_append_qchunk(q4_hkv_zra_prefill_t *ctx,
+                             uint32_t start_pos,
+                             const float *k_post_rope_nx512,
+                             const float *v_nx512,
+                             const float *idx_k_nx128_opt,
+                             uint32_t n_tokens) {
+    if (!ctx || ctx->active_layer == UINT32_MAX || !ctx->k_buf || !ctx->v_buf) {
+        return Q4_HKV_ERR_STATE;
+    }
+    if (n_tokens == 0u) return Q4_HKV_OK;
+    if (!k_post_rope_nx512 || !v_nx512) return Q4_HKV_ERR_INVALID_ARG;
+    if (start_pos != ctx->active_filled_tokens) return Q4_HKV_ERR_INVALID_ARG;
+    if ((uint64_t)start_pos + (uint64_t)n_tokens > (uint64_t)ctx->cfg.prefill_tokens) {
+        return Q4_HKV_ERR_OVERFLOW;
+    }
+
+    const uint64_t kv_cnt = (uint64_t)n_tokens * (uint64_t)Q4_HKV_THINK_KV_FLOATS;
+    if (kv_cnt > (uint64_t)UINT32_MAX ||
+        hkv_buf_nonfinite(k_post_rope_nx512, (uint32_t)kv_cnt) ||
+        hkv_buf_nonfinite(v_nx512, (uint32_t)kv_cnt)) {
+        return Q4_HKV_ERR_NONFINITE;
+    }
+    if (ctx->idx_k_buf && idx_k_nx128_opt) {
+        const uint64_t ik_cnt = (uint64_t)n_tokens * (uint64_t)Q4_FA_IDX_DIM;
+        if (ik_cnt > (uint64_t)UINT32_MAX ||
+            hkv_buf_nonfinite(idx_k_nx128_opt, (uint32_t)ik_cnt)) {
+            return Q4_HKV_ERR_NONFINITE;
+        }
+        memcpy(ctx->idx_k_buf + (size_t)start_pos * (size_t)Q4_FA_IDX_DIM,
+               idx_k_nx128_opt,
+               (size_t)ik_cnt * sizeof(float));
+    }
+
+    memcpy(ctx->k_buf + (size_t)start_pos * (size_t)Q4_HKV_THINK_KV_FLOATS,
+           k_post_rope_nx512,
+           (size_t)kv_cnt * sizeof(float));
+    memcpy(ctx->v_buf + (size_t)start_pos * (size_t)Q4_HKV_THINK_KV_FLOATS,
+           v_nx512,
+           (size_t)kv_cnt * sizeof(float));
+
+    ctx->active_filled_tokens += n_tokens;
+    ctx->stats.tokens_prefilled += (uint64_t)n_tokens;
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
+                                 uint32_t q_start_pos,
+                                 const float *q_post_rope_nx16x256,
+                                 uint32_t n_q_tokens,
+                                 float attn_scale,
+                                 float *out_ctx_nx16x256) {
+    if (!ctx || ctx->active_layer == UINT32_MAX || !ctx->k_buf || !ctx->v_buf) {
+        return Q4_HKV_ERR_STATE;
+    }
+    if (n_q_tokens == 0u) return Q4_HKV_OK;
+    if (!q_post_rope_nx16x256 || !out_ctx_nx16x256) return Q4_HKV_ERR_INVALID_ARG;
+    if (hkv_f32_nonfinite(attn_scale) || attn_scale <= 0.0f) return Q4_HKV_ERR_INVALID_ARG;
+    if ((uint64_t)q_start_pos + (uint64_t)n_q_tokens > (uint64_t)ctx->active_filled_tokens) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    const uint32_t q_heads   = 16u;
+    const uint32_t q_per_kv  = 8u;
+    const size_t   q_stride  = (size_t)q_heads * (size_t)Q4_FA_HEAD_DIM;
+
+    /* Zero L4 reads: attend strictly over transient in-memory single-layer KV [0..pos] */
+    for (uint32_t qi = 0u; qi < n_q_tokens; ++qi) {
+        const uint32_t pos = q_start_pos + qi;
+        const float *q_tok = q_post_rope_nx16x256 + (size_t)qi * q_stride;
+        float       *o_tok = out_ctx_nx16x256 + (size_t)qi * q_stride;
+        if (hkv_buf_nonfinite(q_tok, (uint32_t)q_stride)) return Q4_HKV_ERR_NONFINITE;
+
+        for (uint32_t qh = 0u; qh < q_heads; ++qh) {
+            const uint32_t kvh = qh / q_per_kv;
+            const float *qv = q_tok + (size_t)qh * (size_t)Q4_FA_HEAD_DIM;
+            float       *ov = o_tok + (size_t)qh * (size_t)Q4_FA_HEAD_DIM;
+
+            double m = -DBL_MAX;
+            double l = 0.0;
+            double acc[Q4_FA_HEAD_DIM];
+            memset(acc, 0, sizeof(acc));
+
+            for (uint32_t t = 0u; t <= pos; ++t) {
+                const float *kt = ctx->k_buf + (size_t)t * (size_t)Q4_HKV_THINK_KV_FLOATS +
+                                  (size_t)kvh * (size_t)Q4_FA_HEAD_DIM;
+                const float *vt = ctx->v_buf + (size_t)t * (size_t)Q4_HKV_THINK_KV_FLOATS +
+                                  (size_t)kvh * (size_t)Q4_FA_HEAD_DIM;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                    dot += (double)qv[d] * (double)kt[d];
+                }
+                const double s = dot * (double)attn_scale;
+                if (s > m) {
+                    const double rescale = (l > 0.0) ? exp(m - s) : 0.0;
+                    l = l * rescale + 1.0;
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                        acc[d] = acc[d] * rescale + (double)vt[d];
+                    }
+                    m = s;
+                } else {
+                    const double w = exp(s - m);
+                    l += w;
+                    for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                        acc[d] += w * (double)vt[d];
+                    }
+                }
+            }
+            const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+            for (uint32_t d = 0u; d < Q4_FA_HEAD_DIM; ++d) {
+                ov[d] = (float)(acc[d] * inv_l);
+            }
+        }
+    }
+
+    ctx->stats.q_chunks_attended++;
+    return Q4_HKV_OK;
+}
+
+int q4_hkv_zra_archive_and_release_layer(q4_hkv_zra_prefill_t *ctx,
+                                         float *out_hot_k_opt,
+                                         float *out_hot_v_opt,
+                                         uint32_t hot_cap_toks,
+                                         uint32_t *out_hot_n_toks_opt,
+                                         q4_hkv_sbox_index_t *out_sbox_opt) {
+    if (!ctx || ctx->active_layer == UINT32_MAX || !ctx->k_buf || !ctx->v_buf || !ctx->scratch) {
+        return Q4_HKV_ERR_STATE;
+    }
+
+    const uint32_t slot   = ctx->active_layer;
+    const uint32_t filled = ctx->active_filled_tokens;
+    const uint32_t cold_toks = (filled > ctx->cfg.hot_window)
+                             ? (filled - ctx->cfg.hot_window) : 0u;
+    const uint32_t hot_toks  = filled - cold_toks;
+
+    if ((out_hot_k_opt || out_hot_v_opt) && hot_cap_toks < hot_toks) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+
+    char layer_path[Q4_HKV_FDPOOL_PATH_MAX];
+    const bool write_to_fdpool = (ctx->fdpool != NULL && ctx->spill_dir[0] != '\0');
+    if (write_to_fdpool) {
+        int prc = zra_layer_file_path(ctx, slot, layer_path);
+        if (prc != Q4_HKV_OK) {
+            zra_release_transient_buffers(ctx);
+            return prc;
+        }
+    }
+
+    int rc = Q4_HKV_OK;
+    uint32_t pages_archived = 0u;
+
+    /* 1. Copy hot window [cold_toks .. filled - 1] for immediate post-prefill decode */
+    if (hot_toks > 0u) {
+        const size_t hot_bytes = (size_t)hot_toks * (size_t)Q4_HKV_THINK_KV_FLOATS * sizeof(float);
+        if (out_hot_k_opt) {
+            memcpy(out_hot_k_opt,
+                   ctx->k_buf + (size_t)cold_toks * (size_t)Q4_HKV_THINK_KV_FLOATS,
+                   hot_bytes);
+        }
+        if (out_hot_v_opt) {
+            memcpy(out_hot_v_opt,
+                   ctx->v_buf + (size_t)cold_toks * (size_t)Q4_HKV_THINK_KV_FLOATS,
+                   hot_bytes);
+        }
+    }
+    if (out_hot_n_toks_opt) *out_hot_n_toks_opt = hot_toks;
+
+    /* 2. Sequentially archive cold tokens [0 .. cold_toks - 1] in archive_chunk_tokens strides */
+    zra_archive_scratch_t *sc = ctx->scratch;
+    const uint32_t stride = ctx->cfg.archive_chunk_tokens;
+    for (uint32_t chunk_start = 0u; chunk_start < cold_toks && rc == Q4_HKV_OK; chunk_start += stride) {
+        uint32_t chunk_end = chunk_start + stride;
+        if (chunk_end > cold_toks) chunk_end = cold_toks;
+
+        for (uint32_t p_start = chunk_start; p_start < chunk_end && rc == Q4_HKV_OK;
+             p_start += Q4_FA_TOKENS_PER_PAGE) {
+            const uint32_t pid = p_start / Q4_FA_TOKENS_PER_PAGE;
+            uint32_t valid = chunk_end - p_start;
+            if (valid > Q4_FA_TOKENS_PER_PAGE) valid = Q4_FA_TOKENS_PER_PAGE;
+
+            memset(sc->k_page, 0, sizeof(sc->k_page));
+            memset(sc->v_page, 0, sizeof(sc->v_page));
+            const size_t copy_bytes = (size_t)valid * (size_t)Q4_HKV_THINK_KV_FLOATS * sizeof(float);
+            memcpy(sc->k_page,
+                   ctx->k_buf + (size_t)p_start * (size_t)Q4_HKV_THINK_KV_FLOATS,
+                   copy_bytes);
+            memcpy(sc->v_page,
+                   ctx->v_buf + (size_t)p_start * (size_t)Q4_HKV_THINK_KV_FLOATS,
+                   copy_bytes);
+
+            const uint64_t wseq = ctx->next_write_seq++;
+            int prc = q4_fa_pack_page4k_tq_k4v3((uint16_t)slot, pid, wseq,
+                                                sc->k_page, sc->v_page,
+                                                (uint16_t)valid, &sc->packed_page);
+            if (prc != Q4_FA_OK) {
+                rc = (prc == Q4_FA_ERR_NONFINITE) ? Q4_HKV_ERR_NONFINITE : Q4_HKV_ERR_INVALID_ARG;
+                break;
+            }
+
+            const uint8_t *ct_ptr    = NULL;
+            const uint8_t *nonce_ptr = NULL;
+            const uint8_t *tag_ptr   = NULL;
+
+            if (ctx->aead) {
+                uint8_t *rec_wseq  = sc->aead_rec + 0u;
+                uint8_t *rec_nonce = sc->aead_rec + 8u;
+                uint8_t *rec_tag   = sc->aead_rec + 8u + Q4_AEAD_NONCE_BYTES;
+                uint8_t *rec_ct    = sc->aead_rec + 8u + Q4_AEAD_NONCE_BYTES + Q4_AEAD_TAG_BYTES;
+                hkv_wr_le64(rec_wseq, wseq);
+                int arc = q4_kv_aead_seal_page4k(ctx->aead,
+                                                 (uint16_t)slot, pid, wseq,
+                                                 ctx->cfg.generation_id,
+                                                 (const uint8_t *)&sc->packed_page,
+                                                 rec_nonce, rec_ct, rec_tag);
+                if (arc != Q4_AEAD_OK) {
+                    rc = Q4_HKV_ERR_CRYPTO;
+                    break;
+                }
+                ct_ptr    = rec_ct;
+                nonce_ptr = rec_nonce;
+                tag_ptr   = rec_tag;
+                ctx->stats.aead_pages_sealed++;
+            }
+
+            if (write_to_fdpool) {
+                const bool is_last_page = (p_start + valid >= cold_toks);
+                if (ctx->aead) {
+                    const uint64_t off = (uint64_t)pid * (uint64_t)Q4_HKV_ZRA_AEAD_REC_BYTES;
+                    int wrc = q4_hkv_fdpool_pwrite_all(ctx->fdpool, layer_path,
+                                                       sc->aead_rec, sizeof(sc->aead_rec),
+                                                       off, is_last_page);
+                    if (wrc != Q4_HKV_OK) {
+                        rc = wrc;
+                        break;
+                    }
+                    ctx->stats.l4_bytes_written += (uint64_t)sizeof(sc->aead_rec);
+                } else {
+                    const uint64_t off = (uint64_t)pid * (uint64_t)Q4_FA_PAGE_BYTES;
+                    int wrc = q4_hkv_fdpool_pwrite_all(ctx->fdpool, layer_path,
+                                                       &sc->packed_page, sizeof(sc->packed_page),
+                                                       off, is_last_page);
+                    if (wrc != Q4_HKV_OK) {
+                        rc = wrc;
+                        break;
+                    }
+                    ctx->stats.l4_bytes_written += (uint64_t)Q4_FA_PAGE_BYTES;
+                }
+            } else {
+                ctx->stats.l4_bytes_written += (uint64_t)Q4_FA_PAGE_BYTES;
+            }
+
+            if (ctx->sink_cb) {
+                int src = ctx->sink_cb(ctx->sink_user, slot, pid,
+                                       &sc->packed_page, ct_ptr, nonce_ptr, tag_ptr);
+                if (src != 0) {
+                    rc = Q4_HKV_ERR_IO;
+                    break;
+                }
+            }
+            pages_archived++;
+        }
+    }
+
+    /* 3. Optional zero-disk-byte cold SBOX index build over archived R=4 indexer blocks */
+    if (rc == Q4_HKV_OK && out_sbox_opt) {
+        memset(out_sbox_opt, 0, sizeof(*out_sbox_opt));
+        if (ctx->idx_k_buf && cold_toks >= 4u) {
+            const uint32_t n_r4 = cold_toks / 4u;
+            const size_t r4_bytes = (size_t)n_r4 * (size_t)Q4_FA_IDX_DIM * sizeof(float);
+            float *r4_bk = (float *)calloc(1u, r4_bytes);
+            if (!r4_bk) {
+                rc = Q4_HKV_ERR_OOM;
+            } else {
+                for (uint32_t b = 0u; b < n_r4; ++b) {
+                    float *dst_b = r4_bk + (size_t)b * (size_t)Q4_FA_IDX_DIM;
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        const float *src_t = ctx->idx_k_buf +
+                                             (size_t)(b * 4u + t) * (size_t)Q4_FA_IDX_DIM;
+                        for (uint32_t d = 0u; d < Q4_FA_IDX_DIM; ++d) {
+                            dst_b[d] += 0.25f * src_t[d];
+                        }
+                    }
+                }
+                const uint32_t sbox_w = (n_r4 >= 16u) ? 16u : n_r4;
+                rc = q4_hkv_sbox_index_build_f32(out_sbox_opt, r4_bk, n_r4, sbox_w);
+                q4_kv_aead_secure_zero(r4_bk, r4_bytes);
+                free(r4_bk);
+            }
+        }
+    }
+
+    /* 4. Unconditionally secure-zero and free transient single-layer KV RAM immediately! */
+    zra_release_transient_buffers(ctx);
+
+    if (rc == Q4_HKV_OK) {
+        ctx->layer_done[slot]       = true;
+        ctx->layer_cold_pages[slot] = pages_archived;
+        ctx->stats.layers_completed++;
+        ctx->stats.cold_pages_archived += (uint64_t)pages_archived;
+        ctx->stats.hot_tokens_retained += (uint64_t)hot_toks;
+    }
+    return rc;
+}
+
+int q4_hkv_zra_readback_archived_page(q4_hkv_zra_prefill_t *ctx,
+                                      uint32_t qsa_slot,
+                                      uint32_t page_id,
+                                      q4_fa_ufs_page_t *out_page) {
+    if (!ctx || !out_page || qsa_slot >= ctx->cfg.n_qsa_layers) {
+        return Q4_HKV_ERR_INVALID_ARG;
+    }
+    if (!ctx->layer_done[qsa_slot] || page_id >= ctx->layer_cold_pages[qsa_slot]) {
+        return Q4_HKV_ERR_NOT_FOUND;
+    }
+    if (!ctx->fdpool || ctx->spill_dir[0] == '\0') {
+        return Q4_HKV_ERR_STATE;
+    }
+
+    char layer_path[Q4_HKV_FDPOOL_PATH_MAX];
+    int prc = zra_layer_file_path(ctx, qsa_slot, layer_path);
+    if (prc != Q4_HKV_OK) return prc;
+
+    if (ctx->aead) {
+        uint8_t rec[Q4_HKV_ZRA_AEAD_REC_BYTES];
+        const uint64_t off = (uint64_t)page_id * (uint64_t)Q4_HKV_ZRA_AEAD_REC_BYTES;
+        int rrc = q4_hkv_fdpool_pread_all(ctx->fdpool, layer_path, rec, sizeof(rec), off);
+        if (rrc != Q4_HKV_OK) return rrc;
+        ctx->stats.post_prefill_readback_bytes += (uint64_t)sizeof(rec);
+
+        const uint64_t wseq      = hkv_rd_le64(rec + 0u);
+        const uint8_t *rec_nonce = rec + 8u;
+        const uint8_t *rec_tag   = rec + 8u + Q4_AEAD_NONCE_BYTES;
+        const uint8_t *rec_ct    = rec + 8u + Q4_AEAD_NONCE_BYTES + Q4_AEAD_TAG_BYTES;
+        int arc = q4_kv_aead_open_page4k(ctx->aead,
+                                         (uint16_t)qsa_slot, page_id, wseq,
+                                         ctx->cfg.generation_id,
+                                         rec_nonce, rec_ct, rec_tag,
+                                         (uint8_t *)out_page);
+        if (arc != Q4_AEAD_OK) {
+            memset(out_page, 0, sizeof(*out_page));
+            return Q4_HKV_ERR_CRYPTO;
+        }
+    } else {
+        const uint64_t off = (uint64_t)page_id * (uint64_t)Q4_FA_PAGE_BYTES;
+        int rrc = q4_hkv_fdpool_pread_all(ctx->fdpool, layer_path,
+                                          out_page, sizeof(*out_page), off);
+        if (rrc != Q4_HKV_OK) return rrc;
+        ctx->stats.post_prefill_readback_bytes += (uint64_t)Q4_FA_PAGE_BYTES;
+    }
+
+    if (q4_fa_validate_page4k(out_page, (uint16_t)qsa_slot, page_id) != Q4_FA_OK) {
+        memset(out_page, 0, sizeof(*out_page));
+        return Q4_HKV_ERR_CORRUPT;
+    }
+    return Q4_HKV_OK;
+}
+
+void q4_hkv_zra_get_stats(const q4_hkv_zra_prefill_t *ctx,
+                          q4_hkv_zra_stats_t *out_stats) {
+    if (!out_stats) return;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (!ctx) return;
+    *out_stats = ctx->stats;
 }
