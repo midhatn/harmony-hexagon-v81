@@ -1596,6 +1596,107 @@ void q4_tier2_gpu_vk_i8_selftest_resolve(bool requested_i8,
     }
 }
 
+void q4_tier2_gpu_vk_i8_fq2_selftest_build_inputs(float *x_64x2048,
+                                                  uint32_t *fq1p5_tiles_128x384,
+                                                  float *c_ref_64x64) {
+    if (!x_64x2048 || !fq1p5_tiles_128x384 || !c_ref_64x64) return;
+    memset(x_64x2048, 0, 64u * QVK_DIM * sizeof(float));
+    memset(c_ref_64x64, 0, 64u * 64u * sizeof(float));
+
+    /* Populate 4 representative 128-elem blocks (0, 1, 7, 15) across all 64 columns (4 waves)
+     * with exact amax=127.0f (inv=1.0f, sc=1.0f exact -> 0-ULP CPU==GPU quantization!), while
+     * leaving remaining 12 blocks zero to also exercise the FITQ2 1e-8 amax floor path. */
+    static const uint32_t k_act_blks[4] = { 0u, 1u, 7u, 15u };
+    uint32_t rng = 0x51434219u;
+    int8_t  qx_blk[64][4][128];
+    int32_t qsum_blk[64][4];
+    for (uint32_t c = 0u; c < 64u; c++) {
+        float *row = x_64x2048 + (size_t)c * QVK_DIM;
+        for (uint32_t bi = 0u; bi < 4u; bi++) {
+            const uint32_t b_off = k_act_blks[bi] * 128u;
+            int32_t s = 0;
+            for (uint32_t i = 0u; i < 128u; i++) {
+                int32_t val;
+                if (i == ((c + bi) & 127u)) {
+                    val = ((c ^ bi) & 1u) ? -127 : 127;
+                } else {
+                    int32_t mag = (int32_t)(qvk_selftest_next_u32(&rng) % 111u) + 5;
+                    val = (qvk_selftest_next_u32(&rng) & 1u) ? -mag : mag;
+                }
+                row[b_off + i]    = (float)val;
+                qx_blk[c][bi][i]  = (int8_t)val;
+                s                += val;
+            }
+            qsum_blk[c][bi] = s;
+        }
+    }
+
+    /* Fill all 128 K=16 FQ1P5 tiles (128 * 384 u32 = 192 KiB) deterministically */
+    for (uint32_t i = 0u; i < 128u * 384u; i++) {
+        fq1p5_tiles_128x384[i] = qvk_selftest_next_u32(&rng);
+    }
+
+    /* Exact C11 reference matching vk_pb_coop_gemm_i8_fq2 (BLK128=1, M64, FQ1P5, tile_x=0):
+     * centre_f32 = 15.0f, sc = 1.0f on active blocks, 0.0f contribution on zero blocks. */
+    const float centre = fitq2_code_centre(FITQ2_CODE_FQ1P5);
+    uint8_t u8_tmp[256];
+    int8_t  s8_blk[8][256]; /* 8 x K=16 tiles = 128 cols */
+    for (uint32_t bi = 0u; bi < 4u; bi++) {
+        const uint32_t t_base = k_act_blks[bi] * 8u;
+        for (uint32_t lane = 0u; lane < 32u; lane++) {
+            for (uint32_t t = 0u; t < 8u; t++) {
+                (void)fitq2_decode_tile32_lane(
+                    fq1p5_tiles_128x384 + (size_t)(t_base + t) * 384u,
+                    lane, FITQ2_CODE_FQ1P5, u8_tmp, s8_blk[t]);
+            }
+            for (uint32_t r = 0u; r < 2u; r++) {
+                const uint32_t sw = r * 32u + lane; /* exact tile_x=0 swizzled row 0..63 */
+                for (uint32_t c = 0u; c < 64u; c++) {
+                    int32_t raw = 0;
+                    for (uint32_t t = 0u; t < 8u; t++) {
+                        const int8_t *wt = s8_blk[t] + r * 16u;
+                        const int8_t *xt = qx_blk[c][bi] + t * 16u;
+                        for (uint32_t k = 0u; k < 16u; k++) {
+                            raw += (int32_t)wt[k] * (int32_t)xt[k];
+                        }
+                    }
+                    const float bias = (float)qsum_blk[c][bi] * centre;
+                    c_ref_64x64[sw * 64u + c] += ((float)raw - bias) * 1.0f;
+                }
+            }
+        }
+    }
+}
+
+bool q4_tier2_gpu_vk_i8_fq2_selftest_eval(const float *gpu_c,
+                                          const float *cpu_ref,
+                                          uint32_t n,
+                                          double *out_cos,
+                                          float *out_max_err) {
+    if (out_cos)     *out_cos     = 0.0;
+    if (out_max_err) *out_max_err = 0.0f;
+    if (!gpu_c || !cpu_ref || n == 0u) return false;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_e = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (!isfinite(gpu_c[i]) || !isfinite(cpu_ref[i])) {
+            if (out_max_err) *out_max_err = INFINITY;
+            return false;
+        }
+        const double a = (double)gpu_c[i];
+        const double b = (double)cpu_ref[i];
+        dot += a * b;
+        na  += a * a;
+        nb  += b * b;
+        const float e = fabsf(gpu_c[i] - cpu_ref[i]);
+        if (e > max_e) max_e = e;
+    }
+    const double cos_v = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+    if (out_cos)     *out_cos     = cos_v;
+    if (out_max_err) *out_max_err = max_e;
+    return (na > 0.0 && nb > 0.0 && isfinite(cos_v) && cos_v >= 0.99999 && max_e <= 0.05f);
+}
+
 /* ============================================================================
  * #1693 (Strata#8193): Disk-Persisted VkPipelineCache Validation & Atomic I/O
  *   - Strict VkPipelineCacheHeaderVersionOne validation (headerSize, version=1,
@@ -2593,7 +2694,8 @@ typedef struct q4_tier2_gpu_vk {
     bool                             pipe_cache_dirty;
     VkPipelineLayout                 pipe_layout; /* Shared 64B push-constant, setLayoutCount=0 */
 
-    /* All 36 compute pipelines */
+    /* All 36 legacy DP4A compute pipelines (compiled lazily on first DP4A dispatch) */
+    bool                             dp4a_pipes_ready;
     VkPipeline                       p_quant_x;
     VkPipeline                       p_gu[4][4];   /* [code_id: 0..3][nt-1: 0..3] */
     VkPipeline                       p_swiglu_quant;
@@ -2610,6 +2712,15 @@ typedef struct q4_tier2_gpu_vk {
     int                              pb_audit_mode;
     uint32_t                         pb_poll_us; /* v4.2.1 PR-H1 [CR-2]: bounded microsecond timeline-sem poll (0..1000 us) */
     bool                             pb_audit_l0_done;
+    uint32_t                         pb_audit_fq2_slices;
+    uint32_t                         pb_audit_fq2_experts;
+    uint32_t                         pb_audit_fq2_fails;
+    uint32_t                         pb_audit_fq2_nans;
+    double                           pb_audit_fq2_min_cos;
+    double                           pb_audit_fq2_max_rel_l2;
+    float                            pb_audit_fq2_max_err;
+    uint32_t                         pb_audit_fq2_worst_layer;
+    uint32_t                         pb_audit_fq2_worst_xoff;
     q4_vk_pb_hpm_layout_t            pb_hpm_layout;
     q4_vk_pb_v2_slab_plan_t          pb_v2_plan;
     q4_vk_pb_v2_slab_plan_t          pb_v2_plan_fp16;
@@ -2733,6 +2844,7 @@ typedef struct q4_tier2_gpu_vk {
     VkPipeline                       qsa_p_prefill;
     VkPipeline                       qsa_p_splitkv;
     VkPipeline                       qsa_p_reduce;
+    bool                             qsa_pipes_ready;
     bool                             has_qsa_tile;
     VkBuffer                         qsa_io_buf;
     VkDeviceMemory                   qsa_io_mem;
@@ -3162,6 +3274,243 @@ static void qvk_release_pass_b_buffers(q4_tier2_gpu_vk_t *vk) {
     vk->h_pb_tok_slot    = NULL;
 }
 
+static void qvk_save_pipe_cache_if_dirty(q4_tier2_gpu_vk_t *vk,
+                                         bool verbose,
+                                         bool loaded_from_disk) {
+    if (!vk || !vk->pipe_cache_dirty || !vk->pipe_cache_disk_enabled || !vk->pipe_cache_path[0] ||
+        vk->pipe_cache == VK_NULL_HANDLE || !vk->GetPipelineCacheData || vk->device_lost) {
+        return;
+    }
+    size_t pc_out_sz = 0u;
+    if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, NULL) == VK_SUCCESS &&
+        pc_out_sz >= (size_t)Q4_VK_PIPELINE_CACHE_HDR_MIN &&
+        pc_out_sz <= (size_t)(64u * 1024u * 1024u)) {
+        uint8_t *pc_out = (uint8_t *)malloc(pc_out_sz);
+        if (pc_out) {
+            if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, pc_out) == VK_SUCCESS &&
+                q4_vk_pipeline_cache_hdr_valid(pc_out, pc_out_sz,
+                                               vk->props.vendorID,
+                                               vk->props.deviceID,
+                                               vk->props.pipelineCacheUUID)) {
+                int save_rc = q4_vk_pipeline_cache_save_file_atomic(vk->pipe_cache_path, pc_out, pc_out_sz);
+                if (verbose) {
+                    fprintf(stderr,
+                            "[q4-npu] tier2_gpu: VkPipelineCache %s (%zu B, loaded=%s, saved=%s)\n",
+                            vk->pipe_cache_path, pc_out_sz,
+                            loaded_from_disk ? "hit" : "miss",
+                            (save_rc == 0) ? "ok" : "skip");
+                }
+            }
+            free(pc_out);
+        }
+    }
+    vk->pipe_cache_dirty = false;
+}
+
+static bool qvk_ensure_dp4a_pipelines(q4_tier2_gpu_vk_t *vk) {
+    if (!vk || !vk->dev || !vk->pipe_layout) return false;
+    if (vk->dp4a_pipes_ready) return true;
+    const uint32_t *qx_spv = vk->use_sg_rotate ? spv_vk_fitq_quant_x_rot       : spv_vk_fitq_quant_x_xor;
+    const size_t    qx_sz  = vk->use_sg_rotate ? sizeof(spv_vk_fitq_quant_x_rot) : sizeof(spv_vk_fitq_quant_x_xor);
+    const uint32_t *sw_spv = vk->use_sg_rotate ? spv_vk_fitq_swiglu_quant_rot       : spv_vk_fitq_swiglu_quant_xor;
+    const size_t    sw_sz  = vk->use_sg_rotate ? sizeof(spv_vk_fitq_swiglu_quant_rot) : sizeof(spv_vk_fitq_swiglu_quant_xor);
+    const uint32_t *ep_spv = vk->use_sg_rotate ? spv_vk_fitq_down_epilogue_rot       : spv_vk_fitq_down_epilogue_xor;
+    const size_t    ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_fitq_down_epilogue_rot) : sizeof(spv_vk_fitq_down_epilogue_xor);
+    if (qvk_build_module_pipelines(vk, qx_spv, qx_sz, false, &vk->p_quant_x) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t2,   sizeof(spv_vk_fitq_gu_t2),   true, vk->p_gu[0]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t2p5, sizeof(spv_vk_fitq_gu_t2p5), true, vk->p_gu[1]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t3,   sizeof(spv_vk_fitq_gu_t3),   true, vk->p_gu[2]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t4,   sizeof(spv_vk_fitq_gu_t4),   true, vk->p_gu[3]) != 0 ||
+        qvk_build_module_pipelines(vk, sw_spv, sw_sz, false, &vk->p_swiglu_quant) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t2,   sizeof(spv_vk_fitq_down_t2),   true, vk->p_down[0]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t2p5, sizeof(spv_vk_fitq_down_t2p5), true, vk->p_down[1]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t3,   sizeof(spv_vk_fitq_down_t3),   true, vk->p_down[2]) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t4,   sizeof(spv_vk_fitq_down_t4),   true, vk->p_down[3]) != 0 ||
+        qvk_build_module_pipelines(vk, ep_spv, ep_sz, false, &vk->p_down_epi) != 0 ||
+        qvk_build_module_pipelines(vk, spv_vk_fitq_reduce_y, sizeof(spv_vk_fitq_reduce_y), false, &vk->p_reduce_y) != 0) {
+        return false;
+    }
+    vk->dp4a_pipes_ready = true;
+    vk->pipe_cache_dirty = true;
+    return true;
+}
+
+static bool qvk_ensure_qsa_pipelines(q4_tier2_gpu_vk_t *vk) {
+    if (!vk || !vk->dev || !vk->qsa_pipe_layout) return false;
+    if (vk->qsa_pipes_ready) return true;
+    if (qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
+                                          spv_vk_qsa_tile_unpack_kv, sizeof(spv_vk_qsa_tile_unpack_kv),
+                                          false, &vk->qsa_p_unpack_kv) != 0 ||
+        qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
+                                          spv_vk_qsa_tile_prefill, sizeof(spv_vk_qsa_tile_prefill),
+                                          false, &vk->qsa_p_prefill) != 0 ||
+        qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
+                                          spv_vk_qsa_tile_splitkv, sizeof(spv_vk_qsa_tile_splitkv),
+                                          false, &vk->qsa_p_splitkv) != 0 ||
+        qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
+                                          spv_vk_qsa_tile_reduce, sizeof(spv_vk_qsa_tile_reduce),
+                                          false, &vk->qsa_p_reduce) != 0) {
+        vk->has_qsa_tile = false;
+        return false;
+    }
+    vk->qsa_pipes_ready  = true;
+    vk->pipe_cache_dirty = true;
+    return true;
+}
+
+static bool qvk_ensure_pb_fp16_stage_pipes(q4_tier2_gpu_vk_t *vk) {
+    if (!vk || !vk->dev || !vk->pb_pipe_layout) return false;
+    if (vk->pb_p_prep_x == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_f16_rot       : spv_vk_pb_prep_x_f16_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_f16_rot) : sizeof(spv_vk_pb_prep_x_f16_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_prep_x) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (vk->pb_p_swiglu == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_f16_rot       : spv_vk_pb_swiglu_f16_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_f16_rot) : sizeof(spv_vk_pb_swiglu_f16_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_swiglu) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (vk->pb_p_down_epi == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_f16_rot       : spv_vk_pb_down_epi_f16_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_f16_rot) : sizeof(spv_vk_pb_down_epi_f16_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_down_epi) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    return true;
+}
+
+static VkPipeline qvk_get_pb_coop_fp16_pipe(q4_tier2_gpu_vk_t *vk, uint32_t m_tier, uint32_t code_id) {
+    if (!vk || !vk->dev || !vk->pb_pipe_layout || m_tier > 3u || code_id > 3u) return VK_NULL_HANDLE;
+    VkPipeline p = vk->pb_p_coop[m_tier][code_id];
+    if (p != VK_NULL_HANDLE) return p;
+    typedef struct qvk_spv_blob_s { const uint32_t *words; size_t bytes; } qvk_spv_blob_t;
+    static const qvk_spv_blob_t k_fp16_spv[4][4] = {
+        { { spv_vk_pb_coop_m16_t2,   sizeof(spv_vk_pb_coop_m16_t2)   },
+          { spv_vk_pb_coop_m16_t2p5, sizeof(spv_vk_pb_coop_m16_t2p5) },
+          { spv_vk_pb_coop_m16_t3,   sizeof(spv_vk_pb_coop_m16_t3)   },
+          { spv_vk_pb_coop_m16_t4,   sizeof(spv_vk_pb_coop_m16_t4)   } },
+        { { spv_vk_pb_coop_m32_t2,   sizeof(spv_vk_pb_coop_m32_t2)   },
+          { spv_vk_pb_coop_m32_t2p5, sizeof(spv_vk_pb_coop_m32_t2p5) },
+          { spv_vk_pb_coop_m32_t3,   sizeof(spv_vk_pb_coop_m32_t3)   },
+          { spv_vk_pb_coop_m32_t4,   sizeof(spv_vk_pb_coop_m32_t4)   } },
+        { { spv_vk_pb_coop_m48_t2,   sizeof(spv_vk_pb_coop_m48_t2)   },
+          { spv_vk_pb_coop_m48_t2p5, sizeof(spv_vk_pb_coop_m48_t2p5) },
+          { spv_vk_pb_coop_m48_t3,   sizeof(spv_vk_pb_coop_m48_t3)   },
+          { spv_vk_pb_coop_m48_t4,   sizeof(spv_vk_pb_coop_m48_t4)   } },
+        { { spv_vk_pb_coop_m64_t2,   sizeof(spv_vk_pb_coop_m64_t2)   },
+          { spv_vk_pb_coop_m64_t2p5, sizeof(spv_vk_pb_coop_m64_t2p5) },
+          { spv_vk_pb_coop_m64_t3,   sizeof(spv_vk_pb_coop_m64_t3)   },
+          { spv_vk_pb_coop_m64_t4,   sizeof(spv_vk_pb_coop_m64_t4)   } },
+    };
+    const qvk_spv_blob_t *b = &k_fp16_spv[m_tier][code_id];
+    if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, b->words, b->bytes, false, &p) != 0) {
+        return VK_NULL_HANDLE;
+    }
+    vk->pb_p_coop[m_tier][code_id] = p;
+    vk->pipe_cache_dirty = true;
+    return p;
+}
+
+static bool qvk_ensure_pb_i8_stage_pipes(q4_tier2_gpu_vk_t *vk, bool prep_only) {
+    if (!vk || !vk->dev || !vk->pb_pipe_layout) return false;
+    if (vk->pb_p_prep_x_i8 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_i8_rot       : spv_vk_pb_prep_x_i8_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_i8_rot) : sizeof(spv_vk_pb_prep_x_i8_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_prep_x_i8) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (prep_only) return true;
+    if (vk->pb_p_swiglu_i8 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_i8_rot       : spv_vk_pb_swiglu_i8_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_i8_rot) : sizeof(spv_vk_pb_swiglu_i8_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_swiglu_i8) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (vk->pb_p_down_epi_i8 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_i8_rot       : spv_vk_pb_down_epi_i8_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_i8_rot) : sizeof(spv_vk_pb_down_epi_i8_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_down_epi_i8) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    return true;
+}
+
+static VkPipeline qvk_get_pb_coop_i8_pipe(q4_tier2_gpu_vk_t *vk, uint32_t m_tier, uint32_t code_id) {
+    if (!vk || !vk->dev || !vk->pb_pipe_layout || m_tier > 3u || code_id > 3u) return VK_NULL_HANDLE;
+    VkPipeline p = vk->pb_p_coop_i8[m_tier][code_id];
+    if (p != VK_NULL_HANDLE) return p;
+    typedef struct qvk_spv_blob_s { const uint32_t *words; size_t bytes; } qvk_spv_blob_t;
+    static const qvk_spv_blob_t k_i8_spv[4][4] = {
+        { { spv_vk_pb_coop_i8_m16_t2,   sizeof(spv_vk_pb_coop_i8_m16_t2)   },
+          { spv_vk_pb_coop_i8_m16_t2p5, sizeof(spv_vk_pb_coop_i8_m16_t2p5) },
+          { spv_vk_pb_coop_i8_m16_t3,   sizeof(spv_vk_pb_coop_i8_m16_t3)   },
+          { spv_vk_pb_coop_i8_m16_t4,   sizeof(spv_vk_pb_coop_i8_m16_t4)   } },
+        { { spv_vk_pb_coop_i8_m32_t2,   sizeof(spv_vk_pb_coop_i8_m32_t2)   },
+          { spv_vk_pb_coop_i8_m32_t2p5, sizeof(spv_vk_pb_coop_i8_m32_t2p5) },
+          { spv_vk_pb_coop_i8_m32_t3,   sizeof(spv_vk_pb_coop_i8_m32_t3)   },
+          { spv_vk_pb_coop_i8_m32_t4,   sizeof(spv_vk_pb_coop_i8_m32_t4)   } },
+        { { spv_vk_pb_coop_i8_m48_t2,   sizeof(spv_vk_pb_coop_i8_m48_t2)   },
+          { spv_vk_pb_coop_i8_m48_t2p5, sizeof(spv_vk_pb_coop_i8_m48_t2p5) },
+          { spv_vk_pb_coop_i8_m48_t3,   sizeof(spv_vk_pb_coop_i8_m48_t3)   },
+          { spv_vk_pb_coop_i8_m48_t4,   sizeof(spv_vk_pb_coop_i8_m48_t4)   } },
+        { { spv_vk_pb_coop_i8_m64_t2,   sizeof(spv_vk_pb_coop_i8_m64_t2)   },
+          { spv_vk_pb_coop_i8_m64_t2p5, sizeof(spv_vk_pb_coop_i8_m64_t2p5) },
+          { spv_vk_pb_coop_i8_m64_t3,   sizeof(spv_vk_pb_coop_i8_m64_t3)   },
+          { spv_vk_pb_coop_i8_m64_t4,   sizeof(spv_vk_pb_coop_i8_m64_t4)   } },
+    };
+    const qvk_spv_blob_t *b = &k_i8_spv[m_tier][code_id];
+    if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, b->words, b->bytes, false, &p) != 0) {
+        return VK_NULL_HANDLE;
+    }
+    vk->pb_p_coop_i8[m_tier][code_id] = p;
+    vk->pipe_cache_dirty = true;
+    return p;
+}
+
+static bool qvk_ensure_pb_i8_fq2_stage_pipes(q4_tier2_gpu_vk_t *vk, bool prep_only) {
+    if (!vk || !vk->dev || !vk->pb_pipe_layout) return false;
+    if (vk->pb_p_prep_x_i8_fq2 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_i8_fq2_rot       : spv_vk_pb_prep_x_i8_fq2_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_i8_fq2_rot) : sizeof(spv_vk_pb_prep_x_i8_fq2_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_prep_x_i8_fq2) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (prep_only) return true;
+    if (vk->pb_p_swiglu_i8_fq2 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_i8_fq2_rot       : spv_vk_pb_swiglu_i8_fq2_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_i8_fq2_rot) : sizeof(spv_vk_pb_swiglu_i8_fq2_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_swiglu_i8_fq2) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    if (vk->pb_p_down_epi_i8_fq2 == VK_NULL_HANDLE) {
+        const uint32_t *spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_i8_fq2_rot       : spv_vk_pb_down_epi_i8_fq2_xor;
+        const size_t    sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_i8_fq2_rot) : sizeof(spv_vk_pb_down_epi_i8_fq2_xor);
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv, sz, false, &vk->pb_p_down_epi_i8_fq2) != 0) {
+            return false;
+        }
+        vk->pipe_cache_dirty = true;
+    }
+    return true;
+}
+
 static VkPipeline qvk_get_pb_coop_i8_fq2_pipe(q4_tier2_gpu_vk_t *vk,
                                               uint32_t blk128,
                                               uint32_t m_tier,
@@ -3320,6 +3669,18 @@ static void qvk_destroy_impl(void *impl) {
     q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
     if (!vk) return;
 
+    if (vk->pb_audit_fq2_slices > 0u) {
+        fprintf(stderr,
+                "[q4-npu] pb_audit_fitq2 SUMMARY: slices=%u experts=%u min_cos=%.6f "
+                "max_rel_l2=%.5f max_err=%.5f (worst L%u x_off=%u) nans=%u fails=%u -> %s\n",
+                vk->pb_audit_fq2_slices, vk->pb_audit_fq2_experts,
+                vk->pb_audit_fq2_min_cos, vk->pb_audit_fq2_max_rel_l2,
+                vk->pb_audit_fq2_max_err, vk->pb_audit_fq2_worst_layer,
+                vk->pb_audit_fq2_worst_xoff, vk->pb_audit_fq2_nans,
+                vk->pb_audit_fq2_fails,
+                (vk->pb_audit_fq2_fails == 0u && vk->pb_audit_fq2_nans == 0u) ? "PASS" : "FAIL");
+    }
+
     if (vk->dev) {
         if (vk->DeviceWaitIdle && !vk->device_lost) {
             (void)vk->DeviceWaitIdle(vk->dev);
@@ -3361,26 +3722,7 @@ static void qvk_destroy_impl(void *impl) {
             }
         }
         if (vk->pipe_layout && vk->DestroyPipelineLayout) vk->DestroyPipelineLayout(vk->dev, vk->pipe_layout, NULL);
-        if (vk->pipe_cache_dirty && vk->pipe_cache_disk_enabled && vk->pipe_cache_path[0] &&
-            vk->pipe_cache != VK_NULL_HANDLE && vk->GetPipelineCacheData && !vk->device_lost) {
-            size_t pc_out_sz = 0u;
-            if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, NULL) == VK_SUCCESS &&
-                pc_out_sz >= (size_t)Q4_VK_PIPELINE_CACHE_HDR_MIN &&
-                pc_out_sz <= (size_t)(64u * 1024u * 1024u)) {
-                uint8_t *pc_out = (uint8_t *)malloc(pc_out_sz);
-                if (pc_out) {
-                    if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, pc_out) == VK_SUCCESS &&
-                        q4_vk_pipeline_cache_hdr_valid(pc_out, pc_out_sz,
-                                                       vk->props.vendorID,
-                                                       vk->props.deviceID,
-                                                       vk->props.pipelineCacheUUID)) {
-                        (void)q4_vk_pipeline_cache_save_file_atomic(vk->pipe_cache_path, pc_out, pc_out_sz);
-                    }
-                    free(pc_out);
-                }
-            }
-            vk->pipe_cache_dirty = false;
-        }
+        qvk_save_pipe_cache_if_dirty(vk, false, false);
         if (vk->pipe_cache  && vk->DestroyPipelineCache)  vk->DestroyPipelineCache(vk->dev, vk->pipe_cache, NULL);
         if (vk->qpool       && vk->DestroyQueryPool)      vk->DestroyQueryPool(vk->dev, vk->qpool, NULL);
         if (vk->pb_qpool    && vk->DestroyQueryPool)      vk->DestroyQueryPool(vk->dev, vk->pb_qpool, NULL);
@@ -3791,6 +4133,10 @@ static int qvk_submit_async_impl(void *impl,
     }
 
     /* Direct write x_in -> persistent mapped type[6] d_fxin (0 copy command!) */
+    if (!qvk_ensure_dp4a_pipelines(vk)) {
+        atomic_fetch_add_explicit(&vk->stat_fallbacks, 1ULL, memory_order_relaxed);
+        return -1;
+    }
     const size_t fxin_bytes = (size_t)batch_k * QVK_DIM * sizeof(float);
     memcpy(vk->io_map + vk->io_off_fxin, x_in, fxin_bytes);
 
@@ -4564,6 +4910,12 @@ static bool qvk_supports_coop_pass_b_impl(const void *impl) {
     return vk && !vk->device_lost && vk->has_coop_pass_b;
 }
 
+static bool qvk_supports_coop_pass_b_fitq2_impl(const void *impl) {
+    const q4_tier2_gpu_vk_t *vk = (const q4_tier2_gpu_vk_t *)impl;
+    return vk && !vk->device_lost && vk->has_coop_pass_b &&
+           vk->has_coop_pass_b_i8 && vk->has_coop_pass_b_i8_fq2 && vk->pb_use_int8;
+}
+
 static int qvk_bind_pass_b_buffers_impl(void *impl,
                                         int32_t arena_dmabuf_fd,
                                         size_t  arena_size_bytes,
@@ -4964,6 +5316,13 @@ static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
     const bool is_fitq2_batch = (experts[0].desc != NULL &&
                                  experts[0].desc->layout_mode == Q4_LAYOUT_HVX_FITQ2_32);
     if (is_fitq2_batch && (!force_i8 || !vk->has_coop_pass_b_i8_fq2)) return -1;
+    if (is_fitq2_batch) {
+        if (!qvk_ensure_pb_i8_fq2_stage_pipes(vk, false)) return -1;
+    } else if (force_i8) {
+        if (!qvk_ensure_pb_i8_stage_pipes(vk, false)) return -1;
+    } else {
+        if (!qvk_ensure_pb_fp16_stage_pipes(vk)) return -1;
+    }
     for (uint32_t ei = 0u; ei < n_experts; ei++) {
         if (!experts[ei].desc) return -1;
         const bool e_fq2 = (experts[ei].desc->layout_mode == Q4_LAYOUT_HVX_FITQ2_32);
@@ -5536,9 +5895,11 @@ static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
                 for (uint32_t ci = 0u; ci < 4u; ci++) {
                     uint32_t bk = mt * 4u + ci;
                     if (gu_cnt[bk] == 0u) continue;
+                    VkPipeline pipe = use_i8 ? qvk_get_pb_coop_i8_pipe(vk, mt, ci)
+                                             : qvk_get_pb_coop_fp16_pipe(vk, mt, ci);
+                    if (pipe == VK_NULL_HANDLE) goto fail_record;
                     push.param4 = gu_off[bk];
-                    vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_i8 ? vk->pb_p_coop_i8[mt][ci] : vk->pb_p_coop[mt][ci]);
+                    vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                     vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                     vk->CmdDispatch(vk->cmd, 8u, gu_cnt[bk], 1u);
                 }
@@ -5599,9 +5960,11 @@ static int qvk_submit_pass_b_async_mode(q4_tier2_gpu_vk_t *vk,
                 for (uint32_t ci = 0u; ci < 4u; ci++) {
                     uint32_t bk = mt * 4u + ci;
                     if (dn_cnt[bk] == 0u) continue;
+                    VkPipeline pipe = use_i8 ? qvk_get_pb_coop_i8_pipe(vk, mt, ci)
+                                             : qvk_get_pb_coop_fp16_pipe(vk, mt, ci);
+                    if (pipe == VK_NULL_HANDLE) goto fail_record;
                     push.param4 = dn_off[bk];
-                    vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        use_i8 ? vk->pb_p_coop_i8[mt][ci] : vk->pb_p_coop[mt][ci]);
+                    vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                     vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                     vk->CmdDispatch(vk->cmd, 32u, dn_cnt[bk], 1u);
                 }
@@ -6160,6 +6523,12 @@ static void qvk_probe_i8_single_strip(q4_tier2_gpu_vk_t *vk,
     sm->u_unit       = ce->u_unit;       sm->u_c256_eff   = ce->u_c256_eff;
     sm->d_unit       = ce->d_unit;       sm->d_c256_eff   = ce->d_c256_eff;
 
+    if (!qvk_ensure_pb_i8_stage_pipes(vk, false)) return;
+    VkPipeline p_g = qvk_get_pb_coop_i8_pipe(vk, m_tier, ce->g_code_id & 3u);
+    VkPipeline p_u = qvk_get_pb_coop_i8_pipe(vk, m_tier, ce->u_code_id & 3u);
+    VkPipeline p_d = qvk_get_pb_coop_i8_pipe(vk, m_tier, ce->d_code_id & 3u);
+    if (p_g == VK_NULL_HANDLE || p_u == VK_NULL_HANDLE || p_d == VK_NULL_HANDLE) return;
+
     /* Compute C11 reference intermediates for Gate/Up/Down */
     const uint8_t *gb = ex->weights_ptr + ex->desc->gate_off;
     const uint8_t *ub = ex->weights_ptr + ex->desc->up_off;
@@ -6321,12 +6690,12 @@ static void qvk_probe_i8_single_strip(q4_tier2_gpu_vk_t *vk,
         push.param2   = 2048u;
         push.param3   = 8u * 4096u;
         push.param4   = 0u;
-        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->g_code_id & 3u]);
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_g);
         vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
         vk->CmdDispatch(vk->cmd, 8u, 1u, 1u);
         if (stage_cap >= 2) {
             push.param4 = 1u;
-            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->u_code_id & 3u]);
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_u);
             vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vk->CmdDispatch(vk->cmd, 8u, 1u, 1u);
         }
@@ -6458,7 +6827,7 @@ static void qvk_probe_i8_single_strip(q4_tier2_gpu_vk_t *vk,
         push.param2   = 512u;
         push.param3   = 32u * 4096u;
         push.param4   = 0u;
-        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_coop_i8[m_tier][ce->d_code_id & 3u]);
+        vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_d);
         vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
         vk->CmdDispatch(vk->cmd, 32u, 1u, 1u);
         qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -6670,6 +7039,201 @@ static bool qvk_run_pb_v2_int8_selftest(q4_tier2_gpu_vk_t *vk,
     return ok;
 }
 
+static bool qvk_run_pb_v2_int8_fq2_selftest(q4_tier2_gpu_vk_t *vk,
+                                            double *out_cos,
+                                            float *out_max_err) {
+    if (out_cos)     *out_cos     = 0.0;
+    if (out_max_err) *out_max_err = 0.0f;
+    if (!vk || !vk->io_map || vk->io_bda == 0ULL || vk->scratch_bda == 0ULL) return false;
+    if (!qvk_ensure_pb_i8_fq2_stage_pipes(vk, true)) return false;
+    VkPipeline p_m64_fq1p5 = qvk_get_pb_coop_i8_fq2_pipe(vk, 1u, 3u, 0u);
+    if (p_m64_fq1p5 == VK_NULL_HANDLE) return false;
+
+    uint32_t off_x_t = 0u, off_c_gu_t = 0u;
+    if (!q4_tier2_gpu_vk_pb_v2_subbatch_fits(&vk->pb_v2_plan_i8_fq2, 64u, 64u,
+                                             &off_x_t, &off_c_gu_t, NULL, NULL)) {
+        return false;
+    }
+    const size_t need_fxin  = 64u * QVK_DIM * sizeof(float);
+    const size_t need_fyout = 64u * 64u * sizeof(float);
+    const size_t need_fmeta = 512u + 128u * 384u * sizeof(uint32_t);
+    if ((VkDeviceSize)vk->io_off_fxin  + need_fxin  > vk->io_total_bytes ||
+        (VkDeviceSize)vk->io_off_fyout + need_fyout > vk->io_total_bytes ||
+        (VkDeviceSize)vk->io_off_fmeta + need_fmeta > vk->io_total_bytes) {
+        return false;
+    }
+
+    VkPipeline copy_pipe = vk->pb_p_audit_copy;
+    bool owned_copy_pipe = false;
+    if (copy_pipe == VK_NULL_HANDLE) {
+        if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
+                                              sizeof(spv_vk_pb_audit_copy_u32), false, &copy_pipe) != 0 ||
+            copy_pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+        owned_copy_pipe = true;
+    }
+
+    float *c_ref = (float *)malloc(64u * 64u * sizeof(float));
+    if (!c_ref) {
+        if (owned_copy_pipe && vk->DestroyPipeline) vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+        return false;
+    }
+
+    uint8_t  *mbase = vk->io_map + vk->io_off_fmeta;
+    uint64_t  mbda  = vk->io_bda + (uint64_t)vk->io_off_fmeta;
+    const uint32_t off_tids  = 0u;   /* 64 * 4 = 256 B */
+    const uint32_t off_xdesc = 256u; /* 32 B */
+    const uint32_t off_gt    = 320u; /* 32 B */
+    const uint32_t off_tiles = 512u; /* 128 * 384 * 4 = 196608 B */
+
+    float    *x_dst     = (float    *)(void *)(vk->io_map + vk->io_off_fxin);
+    uint32_t *tiles_dst = (uint32_t *)(void *)(mbase + off_tiles);
+    q4_tier2_gpu_vk_i8_fq2_selftest_build_inputs(x_dst, tiles_dst, c_ref);
+
+    uint32_t *tids_dst = (uint32_t *)(void *)(mbase + off_tids);
+    for (uint32_t c = 0u; c < 64u; c++) tids_dst[c] = c;
+
+    qvk_pb_xslot_desc_t *xd = (qvk_pb_xslot_desc_t *)(void *)(mbase + off_xdesc);
+    memset(xd, 0, sizeof(*xd));
+    xd->insign_bda  = 0ULL;
+    xd->tok_ids_bda = mbda + off_tids;
+    xd->m_cnt       = 64u;
+    xd->rot_in      = (64u << 16u) | (1u << 24u); /* rot_in = 0, strip_m = 64, blk128 = 1 */
+    xd->x_base_f16  = off_x_t >> 2u;
+    xd->x_meta_off  = 0u;
+
+    qvk_pb_gemm_task_t *gt = (qvk_pb_gemm_task_t *)(void *)(mbase + off_gt);
+    memset(gt, 0, sizeof(*gt));
+    gt->tiles_bda  = mbda + off_tiles;
+    gt->x_base_f16 = off_x_t >> 2u;
+    gt->c_base_f16 = off_c_gu_t >> 2u;
+    gt->pad[0]     = 0u;
+    gt->pad[1]     = (uint32_t)(int32_t)lrintf(fitq2_code_centre(FITQ2_CODE_FQ1P5) * 256.0f);
+
+    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+
+    bool ok = false;
+    if (!vk->io_coherent && vk->FlushMappedMemoryRanges) {
+        VkMappedMemoryRange rng;
+        memset(&rng, 0, sizeof(rng));
+        rng.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = vk->io_mem;
+        rng.offset = 0u;
+        rng.size   = VK_WHOLE_SIZE;
+        (void)vk->FlushMappedMemoryRanges(vk->dev, 1u, &rng);
+    }
+
+    if (vk->ResetCommandBuffer(vk->cmd, 0u) == VK_SUCCESS) {
+        VkCommandBufferBeginInfo cbbi;
+        memset(&cbbi, 0, sizeof(cbbi));
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vk->BeginCommandBuffer(vk->cmd, &cbbi) == VK_SUCCESS) {
+            if (vk->hpm_active && vk->CmdBindTileMemoryQCOM) {
+                VkTileMemoryBindInfoQCOM bi;
+                bi.sType  = VK_STRUCTURE_TYPE_TILE_MEMORY_BIND_INFO_QCOM;
+                bi.pNext  = NULL;
+                bi.memory = vk->scratch_mem;
+                vk->CmdBindTileMemoryQCOM(vk->cmd, &bi);
+            }
+            vk->CmdBindDescriptorSets(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_pipe_layout,
+                                      0u, 1u, &vk->pb_desc_set, 0u, NULL);
+
+            qvk_pb_push_t push;
+            memset(&push, 0, sizeof(push));
+            push.meta_bda = mbda + off_xdesc;
+            push.buf0_bda = vk->io_bda + (uint64_t)vk->io_off_fxin;
+            push.aux0_bda = vk->scratch_bda + (uint64_t)vk->pb_v2_plan_i8_fq2.off_x_meta;
+            push.param0   = 1u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pb_p_prep_x_i8_fq2);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 16u, 1u, 1u);
+            qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+            memset(&push, 0, sizeof(push));
+            push.meta_bda = mbda + off_gt;
+            push.aux0_bda = vk->scratch_bda + (uint64_t)vk->pb_v2_plan_i8_fq2.off_x_meta;
+            push.param0   = 64u;   /* n_ktiles = 64 (K = 2048 -> 16 blk128 blocks) */
+            push.param1   = 1u;    /* n_tiles_x = 1 (64 rows) */
+            push.param2   = 2048u; /* k_elems */
+            push.param3   = 4096u; /* c_stride = 64 * 64 */
+            push.param4   = 0u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_m64_fq1p5);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 1u, 1u, 1u);
+            qvk_cmd_barrier(vk, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+            memset(&push, 0, sizeof(push));
+            push.buf0_bda = vk->io_bda + (uint64_t)vk->io_off_fyout;
+            push.param0   = 4096u;
+            push.param1   = off_c_gu_t >> 2u;
+            vk->CmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, copy_pipe);
+            vk->CmdPushConstants(vk->cmd, vk->pb_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vk->CmdDispatch(vk->cmd, 64u, 1u, 1u);
+
+            if (vk->EndCommandBuffer(vk->cmd) == VK_SUCCESS) {
+                VkSubmitInfo si;
+                memset(&si, 0, sizeof(si));
+                si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1u;
+                si.pCommandBuffers    = &vk->cmd;
+                VkResult sr = VK_ERROR_UNKNOWN;
+                if (vk->has_timeline_sem && vk->tl_sem != VK_NULL_HANDLE) {
+                    uint64_t next_val = vk->tl_val + 1ULL;
+                    VkTimelineSemaphoreSubmitInfo tsi;
+                    memset(&tsi, 0, sizeof(tsi));
+                    tsi.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                    tsi.signalSemaphoreValueCount = 1u;
+                    tsi.pSignalSemaphoreValues    = &next_val;
+                    si.pNext                      = &tsi;
+                    si.signalSemaphoreCount       = 1u;
+                    si.pSignalSemaphores          = &vk->tl_sem;
+                    sr = vk->QueueSubmit(vk->queue, 1u, &si, VK_NULL_HANDLE);
+                    if (sr == VK_SUCCESS) {
+                        vk->tl_val = next_val;
+                        VkSemaphoreWaitInfo swi;
+                        memset(&swi, 0, sizeof(swi));
+                        swi.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+                        swi.semaphoreCount = 1u;
+                        swi.pSemaphores    = &vk->tl_sem;
+                        swi.pValues        = &vk->tl_val;
+                        sr = vk->WaitSemaphores(vk->dev, &swi, 10000000000ULL);
+                    }
+                } else {
+                    (void)vk->ResetFences(vk->dev, 1u, &vk->fence);
+                    sr = vk->QueueSubmit(vk->queue, 1u, &si, vk->fence);
+                    if (sr == VK_SUCCESS) {
+                        sr = vk->WaitForFences(vk->dev, 1u, &vk->fence, VK_TRUE, 10000000000ULL);
+                    }
+                }
+                if (sr == VK_SUCCESS) {
+                    if (!vk->io_coherent && vk->InvalidateMappedMemoryRanges) {
+                        VkMappedMemoryRange rng;
+                        memset(&rng, 0, sizeof(rng));
+                        rng.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                        rng.memory = vk->io_mem;
+                        rng.offset = 0u;
+                        rng.size   = VK_WHOLE_SIZE;
+                        (void)vk->InvalidateMappedMemoryRanges(vk->dev, 1u, &rng);
+                    }
+                    const float *g_c = (const float *)(const void *)(vk->io_map + vk->io_off_fyout);
+                    ok = q4_tier2_gpu_vk_i8_fq2_selftest_eval(g_c, c_ref, 4096u, out_cos, out_max_err);
+                }
+            }
+        }
+    }
+
+    memset(vk->io_map + vk->io_off_fxin,  0, need_fxin);
+    memset(vk->io_map + vk->io_off_fyout, 0, need_fyout);
+    memset(vk->io_map + vk->io_off_fmeta, 0, need_fmeta);
+    free(c_ref);
+    if (owned_copy_pipe && vk->DestroyPipeline) {
+        vk->DestroyPipeline(vk->dev, copy_pipe, NULL);
+    }
+    return ok;
+}
+
 static int qvk_audit_pass_b_ex_impl(void *impl,
                                     uint32_t layer_id,
                                     uint32_t s_tok,
@@ -6685,7 +7249,6 @@ static int qvk_audit_pass_b_ex_impl(void *impl,
                                     const float *csr_w) {
     q4_tier2_gpu_vk_t *vk = (q4_tier2_gpu_vk_t *)impl;
     if (!vk || vk->pb_audit_mode <= 0) return 0;
-    if (vk->pb_audit_mode == 1 && vk->pb_audit_l0_done) return 0;
     if (!vk->has_coop_pass_b || !vk->pb_buffers_bound ||
         !x_moe_host || !ygpu_host || !experts || n_experts == 0u || !csr_tok || !csr_w ||
         s_tok == 0u || s_tok > Q4_TWO_PASS_KSUPER_2048) {
@@ -6693,6 +7256,8 @@ static int qvk_audit_pass_b_ex_impl(void *impl,
     }
     const bool audit_fitq2 = (experts[0].desc != NULL &&
                               experts[0].desc->layout_mode == Q4_LAYOUT_HVX_FITQ2_32);
+    /* V4 audits Layer 0 once at mode=1; V7 FITQ2 audits ALL layers L0..L38 and ALL slices (h0 & h1)! */
+    if (!audit_fitq2 && vk->pb_audit_mode == 1 && vk->pb_audit_l0_done) return 0;
     if (audit_fitq2) {
         if (!vk->has_coop_pass_b_i8 || !vk->has_coop_pass_b_i8_fq2) {
             if (!vk->pb_audit_l0_done) {
@@ -6763,17 +7328,65 @@ static int qvk_audit_pass_b_ex_impl(void *impl,
         }
         if (n_ref_ok == n_experts) {
             const qvk_vec_cmp_t c = qvk_cmp_vecs(y_i8, y_f16, s_tok);
+            const bool slice_fail = (!isfinite(c.cos_sim) || c.cos_sim < 0.999 ||
+                                     c.nan_a > 0u || c.nan_b > 0u);
+            if (vk->pb_audit_fq2_slices == 0u || c.cos_sim < vk->pb_audit_fq2_min_cos) {
+                vk->pb_audit_fq2_min_cos     = c.cos_sim;
+                vk->pb_audit_fq2_worst_layer = layer_id;
+                vk->pb_audit_fq2_worst_xoff  = x_moe_tok_off;
+            }
+            if (c.rel_l2 > vk->pb_audit_fq2_max_rel_l2) vk->pb_audit_fq2_max_rel_l2 = c.rel_l2;
+            if (c.max_err > vk->pb_audit_fq2_max_err)   vk->pb_audit_fq2_max_err    = c.max_err;
+            vk->pb_audit_fq2_slices++;
+            vk->pb_audit_fq2_experts += n_experts;
+            vk->pb_audit_fq2_nans    += c.nan_a + c.nan_b;
+            if (slice_fail) vk->pb_audit_fq2_fails++;
             fprintf(stderr,
-                    "[q4-npu] pb_audit_fitq2 L%u (s_tok=%u exp=%u): gpu_vs_cpu_ref cos=%.6f rel_l2=%.5f "
-                    "max_err=%.5f at(t=%u,ch=%u) n_nan=(cpu:%u gpu:%u) norm=(cpu:%.3f gpu:%.3f)\n",
-                    layer_id, s_tok, n_experts, c.cos_sim, c.rel_l2, c.max_err,
-                    c.max_tok, c.max_ch, c.nan_b, c.nan_a, c.norm_b, c.norm_a);
+                    "[q4-npu] pb_audit_fitq2 L%u (x_off=%u s_tok=%u exp=%u): gpu_vs_cpu_ref "
+                    "cos=%.6f rel_l2=%.5f max_err=%.5f at(t=%u,ch=%u) n_nan=(cpu:%u gpu:%u) "
+                    "norm=(cpu:%.3f gpu:%.3f)%s\n",
+                    layer_id, x_moe_tok_off, s_tok, n_experts, c.cos_sim, c.rel_l2, c.max_err,
+                    c.max_tok, c.max_ch, c.nan_b, c.nan_a, c.norm_b, c.norm_a,
+                    slice_fail ? " [FAIL]" : "");
+            if (vk->pb_audit_mode >= 2 && (slice_fail || c.cos_sim < 0.9999 || layer_id == 0u)) {
+                for (uint32_t ei = 0u; ei < n_experts; ei++) {
+                    const q4_pass_b_gpu_expert_t *ex = &experts[ei];
+                    if (qvk_submit_pass_b_async_mode(vk, true, s_tok, x_moe_tok_off, ygpu_byte_off,
+                                                     ex, 1u, csr_tok, csr_w) != 0 ||
+                        qvk_wait_pass_b_impl(vk) != 0) {
+                        continue;
+                    }
+                    if (sync_dmabuf_read) sync_dmabuf_read(ygpu_dmabuf_fd);
+                    memcpy(y_i8, ygpu_host, vec_bytes);
+                    memset(y_f16, 0, vec_bytes);
+                    if (q4_tier2_gpu_vk_cpu_ref_fitq2_expert(
+                            ex->desc, ex->weights_ptr, x_moe_host, s_tok,
+                            csr_tok + ex->csr_off, csr_w + ex->csr_off, ex->csr_cnt,
+                            y_f16, NULL) != 0) {
+                        continue;
+                    }
+                    const qvk_vec_cmp_t ce_cmp = qvk_cmp_vecs(y_i8, y_f16, s_tok);
+                    if (ce_cmp.cos_sim < 0.9999 || ce_cmp.nan_a > 0u || ei < 4u) {
+                        const qvk_fitq_exp_cache_entry_t *ce = qvk_resolve_fitq_expert_pb(
+                            vk, ex->desc, ex->weights_ptr, NULL, NULL);
+                        uint32_t mt = 0u;
+                        const uint32_t mp = q4_tier2_gpu_vk_pb_v2_pick_strip_m(ex->csr_cnt, &mt);
+                        fprintf(stderr,
+                                "[q4-npu] pb_audit_fitq2_exp L%u x_off=%u e=%u m=%u(M%u) codes=(%s,%s,%s): "
+                                "cos=%.6f max=%.5f n_nan=(cpu:%u gpu:%u)\n",
+                                layer_id, x_moe_tok_off, (unsigned)ex->expert_id, ex->csr_cnt, mp,
+                                ce ? qvk_fitq2_slot_name(ce->g_code_id) : "?",
+                                ce ? qvk_fitq2_slot_name(ce->u_code_id) : "?",
+                                ce ? qvk_fitq2_slot_name(ce->d_code_id) : "?",
+                                ce_cmp.cos_sim, ce_cmp.max_err, ce_cmp.nan_b, ce_cmp.nan_a);
+                    }
+                }
+            }
         } else {
             fprintf(stderr,
-                    "[q4-npu] pb_audit_fitq2 WARN L%u: cpu_ref skipped (%u/%u experts validated)\n",
-                    layer_id, n_ref_ok, n_experts);
+                    "[q4-npu] pb_audit_fitq2 WARN L%u (x_off=%u): cpu_ref skipped (%u/%u experts validated)\n",
+                    layer_id, x_moe_tok_off, n_ref_ok, n_experts);
         }
-        vk->pb_audit_l0_done = true;
         goto done_audit;
     }
 
@@ -7144,6 +7757,7 @@ static int qvk_qsa_exec_on_slab(q4_tier2_gpu_vk_t *vk,
     if (out_gpu_ms) *out_gpu_ms = 0.0;
     if (!vk || !vk->has_qsa_tile || vk->device_lost ||
         vk->has_inflight || vk->pb_has_inflight || tile_bda == 0ULL) return -1;
+    if (!qvk_ensure_qsa_pipelines(vk)) return -1;
 
     q4_vk_qsa_tile_plan_t plan;
     if (q4_tier2_gpu_vk_qsa_plan_tile(m_tokens, n_kv, tile_bytes, &plan) != 0) return -2;
@@ -7386,6 +8000,7 @@ static const q4_tier2_gpu_ops_t k_qvk_ops = {
     qvk_set_active_impl,
     qvk_get_stats_impl,
     qvk_supports_coop_pass_b_impl,
+    qvk_supports_coop_pass_b_fitq2_impl,
     qvk_bind_pass_b_buffers_impl,
     qvk_submit_pass_b_async_impl,
     qvk_submit_pass_b_async_ex_impl,
@@ -8026,30 +8641,10 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         free(pc_data);
     }
 
-    /* Compile all 36 compute pipelines from embedded SPIR-V 1.6 modules */
-    const uint32_t *qx_spv  = vk->use_sg_rotate ? spv_vk_fitq_quant_x_rot       : spv_vk_fitq_quant_x_xor;
-    const size_t    qx_sz   = vk->use_sg_rotate ? sizeof(spv_vk_fitq_quant_x_rot) : sizeof(spv_vk_fitq_quant_x_xor);
-    const uint32_t *sw_spv  = vk->use_sg_rotate ? spv_vk_fitq_swiglu_quant_rot       : spv_vk_fitq_swiglu_quant_xor;
-    const size_t    sw_sz   = vk->use_sg_rotate ? sizeof(spv_vk_fitq_swiglu_quant_rot) : sizeof(spv_vk_fitq_swiglu_quant_xor);
-    const uint32_t *ep_spv  = vk->use_sg_rotate ? spv_vk_fitq_down_epilogue_rot       : spv_vk_fitq_down_epilogue_xor;
-    const size_t    ep_sz   = vk->use_sg_rotate ? sizeof(spv_vk_fitq_down_epilogue_rot) : sizeof(spv_vk_fitq_down_epilogue_xor);
-
-    if (qvk_build_module_pipelines(vk, qx_spv, qx_sz, false, &vk->p_quant_x) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t2,   sizeof(spv_vk_fitq_gu_t2),   true, vk->p_gu[0]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t2p5, sizeof(spv_vk_fitq_gu_t2p5), true, vk->p_gu[1]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t3,   sizeof(spv_vk_fitq_gu_t3),   true, vk->p_gu[2]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_gu_t4,   sizeof(spv_vk_fitq_gu_t4),   true, vk->p_gu[3]) != 0 ||
-        qvk_build_module_pipelines(vk, sw_spv, sw_sz, false, &vk->p_swiglu_quant) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t2,   sizeof(spv_vk_fitq_down_t2),   true, vk->p_down[0]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t2p5, sizeof(spv_vk_fitq_down_t2p5), true, vk->p_down[1]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t3,   sizeof(spv_vk_fitq_down_t3),   true, vk->p_down[2]) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_down_t4,   sizeof(spv_vk_fitq_down_t4),   true, vk->p_down[3]) != 0 ||
-        qvk_build_module_pipelines(vk, ep_spv, ep_sz, false, &vk->p_down_epi) != 0 ||
-        qvk_build_module_pipelines(vk, spv_vk_fitq_reduce_y, sizeof(spv_vk_fitq_reduce_y), false, &vk->p_reduce_y) != 0) {
-        if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: Vulkan pipeline creation failed\n");
-        qvk_destroy_impl(vk);
-        return NULL;
-    }
+    /* Lazy on-demand pipeline compilation: skip eager build of 36 legacy DP4A, 4 QSA, 19 V4 FP16,
+     * 17 unused V4 INT8, and 41 unused V7 FITQ2 SPIR-V modules at startup (cuts cold init from
+     * ~15s -> <1s!). Each path compiles ONLY the exact pipelines it actually dispatches, and
+     * persists them atomically into VkPipelineCache when disk caching is enabled. */
 
     /* Allocate Domain 2 (persistent mapped type[6] I/O) & Domain 3 (HPM up to 13.75 MiB or DEV_LOCAL) */
     if (qvk_alloc_io_arena(vk) != 0 || qvk_alloc_scratch_slab(vk, want_coop) != 0) {
@@ -8058,7 +8653,7 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         return NULL;
     }
 
-    /* #1718 EG-B11: Build 4 lightweight QSA Tile FlashAttention pipelines (31.6 KiB SPIR-V, cached) */
+    /* #1718 EG-B11: Lightweight QSA Tile pipeline layout only (4 QSA shaders compile lazily on first use) */
     {
         VkPushConstantRange qpcr;
         qpcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -8072,25 +8667,13 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
         qplci.pushConstantRangeCount = 1u;
         qplci.pPushConstantRanges    = &qpcr;
         if (vk->CreatePipelineLayout(vk->dev, &qplci, NULL, &vk->qsa_pipe_layout) == VK_SUCCESS) {
-            if (qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
-                                                  spv_vk_qsa_tile_unpack_kv, sizeof(spv_vk_qsa_tile_unpack_kv),
-                                                  false, &vk->qsa_p_unpack_kv) == 0 &&
-                qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
-                                                  spv_vk_qsa_tile_prefill, sizeof(spv_vk_qsa_tile_prefill),
-                                                  false, &vk->qsa_p_prefill) == 0 &&
-                qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
-                                                  spv_vk_qsa_tile_splitkv, sizeof(spv_vk_qsa_tile_splitkv),
-                                                  false, &vk->qsa_p_splitkv) == 0 &&
-                qvk_build_module_pipelines_layout(vk, vk->qsa_pipe_layout,
-                                                  spv_vk_qsa_tile_reduce, sizeof(spv_vk_qsa_tile_reduce),
-                                                  false, &vk->qsa_p_reduce) == 0) {
-                vk->has_qsa_tile = true;
-            }
+            vk->has_qsa_tile = true;
         }
     }
 
-    /* Engine v2.0 (#916/#939/#1247): Pass B v2 CoopMat FP16 + SINT8 pipelines (reuses vk->scratch_buf).
-     * Graceful non-fatal fallback: if SINT8 fails -> v2-FP16; if CoopMat fails -> Wave-11A DP4A. */
+    /* Engine v2.0 (#916/#939/#1247) + v4.2.1 PR-H1: Pass B CoopMat FP16 + SINT8 + V7 FITQ2 setup.
+     * Compiles ONLY the minimal core + self-test pipelines at startup (<= 7 shaders total vs 89!),
+     * building all remaining M-tier/code shaders lazily on first dispatch with VkPipelineCache! */
     if (want_coop &&
         vk->CreateDescriptorSetLayout && vk->DestroyDescriptorSetLayout &&
         vk->CreateDescriptorPool && vk->DestroyDescriptorPool &&
@@ -8177,90 +8760,30 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
                                                        sizeof(spv_vk_pb_zero_f32), false, &vk->pb_p_zero_y) == 0 &&
                      qvk_build_module_pipelines_layout(vk, vk->pipe_layout, spv_vk_pb_reduce_y_active,
                                                        sizeof(spv_vk_pb_reduce_y_active), false, &vk->pb_p_reduce_y_act) == 0);
+            if (pb_ok) vk->pipe_cache_dirty = true;
             if (pb_ok && vk->pb_audit_mode > 0) {
-                (void)qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
-                                                        sizeof(spv_vk_pb_audit_copy_u32), false, &vk->pb_p_audit_copy);
+                if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
+                                                      sizeof(spv_vk_pb_audit_copy_u32), false, &vk->pb_p_audit_copy) == 0) {
+                    vk->pipe_cache_dirty = true;
+                }
             }
         }
-        if (pb_ok && coop_fp16_ok) {
-            const uint32_t *pb_px_spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_f16_rot       : spv_vk_pb_prep_x_f16_xor;
-            const size_t    pb_px_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_f16_rot) : sizeof(spv_vk_pb_prep_x_f16_xor);
-            const uint32_t *pb_sw_spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_f16_rot       : spv_vk_pb_swiglu_f16_xor;
-            const size_t    pb_sw_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_f16_rot) : sizeof(spv_vk_pb_swiglu_f16_xor);
-            const uint32_t *pb_ep_spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_f16_rot       : spv_vk_pb_down_epi_f16_xor;
-            const size_t    pb_ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_f16_rot) : sizeof(spv_vk_pb_down_epi_f16_xor);
-
-            fp16_ok = (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_px_spv, pb_px_sz, false, &vk->pb_p_prep_x) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2,   sizeof(spv_vk_pb_coop_m16_t2),   false, &vk->pb_p_coop[0][0]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t2p5, sizeof(spv_vk_pb_coop_m16_t2p5), false, &vk->pb_p_coop[0][1]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t3,   sizeof(spv_vk_pb_coop_m16_t3),   false, &vk->pb_p_coop[0][2]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m16_t4,   sizeof(spv_vk_pb_coop_m16_t4),   false, &vk->pb_p_coop[0][3]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2,   sizeof(spv_vk_pb_coop_m32_t2),   false, &vk->pb_p_coop[1][0]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t2p5, sizeof(spv_vk_pb_coop_m32_t2p5), false, &vk->pb_p_coop[1][1]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t3,   sizeof(spv_vk_pb_coop_m32_t3),   false, &vk->pb_p_coop[1][2]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m32_t4,   sizeof(spv_vk_pb_coop_m32_t4),   false, &vk->pb_p_coop[1][3]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t2,   sizeof(spv_vk_pb_coop_m48_t2),   false, &vk->pb_p_coop[2][0]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t2p5, sizeof(spv_vk_pb_coop_m48_t2p5), false, &vk->pb_p_coop[2][1]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t3,   sizeof(spv_vk_pb_coop_m48_t3),   false, &vk->pb_p_coop[2][2]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m48_t4,   sizeof(spv_vk_pb_coop_m48_t4),   false, &vk->pb_p_coop[2][3]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2,   sizeof(spv_vk_pb_coop_m64_t2),   false, &vk->pb_p_coop[3][0]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t2p5, sizeof(spv_vk_pb_coop_m64_t2p5), false, &vk->pb_p_coop[3][1]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t3,   sizeof(spv_vk_pb_coop_m64_t3),   false, &vk->pb_p_coop[3][2]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_m64_t4,   sizeof(spv_vk_pb_coop_m64_t4),   false, &vk->pb_p_coop[3][3]) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_sw_spv, pb_sw_sz, false, &vk->pb_p_swiglu) == 0 &&
-                       qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, pb_ep_spv, pb_ep_sz, false, &vk->pb_p_down_epi) == 0);
-        }
-        if (pb_ok && want_coop_i8) {
-            const uint32_t *i8_px_spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_i8_rot       : spv_vk_pb_prep_x_i8_xor;
-            const size_t    i8_px_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_i8_rot) : sizeof(spv_vk_pb_prep_x_i8_xor);
-            const uint32_t *i8_sw_spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_i8_rot       : spv_vk_pb_swiglu_i8_xor;
-            const size_t    i8_sw_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_i8_rot) : sizeof(spv_vk_pb_swiglu_i8_xor);
-            const uint32_t *i8_ep_spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_i8_rot       : spv_vk_pb_down_epi_i8_xor;
-            const size_t    i8_ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_i8_rot) : sizeof(spv_vk_pb_down_epi_i8_xor);
-
-            i8_ok = (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_px_spv, i8_px_sz, false, &vk->pb_p_prep_x_i8) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t2,   sizeof(spv_vk_pb_coop_i8_m16_t2),   false, &vk->pb_p_coop_i8[0][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t2p5, sizeof(spv_vk_pb_coop_i8_m16_t2p5), false, &vk->pb_p_coop_i8[0][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t3,   sizeof(spv_vk_pb_coop_i8_m16_t3),   false, &vk->pb_p_coop_i8[0][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m16_t4,   sizeof(spv_vk_pb_coop_i8_m16_t4),   false, &vk->pb_p_coop_i8[0][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t2,   sizeof(spv_vk_pb_coop_i8_m32_t2),   false, &vk->pb_p_coop_i8[1][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t2p5, sizeof(spv_vk_pb_coop_i8_m32_t2p5), false, &vk->pb_p_coop_i8[1][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t3,   sizeof(spv_vk_pb_coop_i8_m32_t3),   false, &vk->pb_p_coop_i8[1][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m32_t4,   sizeof(spv_vk_pb_coop_i8_m32_t4),   false, &vk->pb_p_coop_i8[1][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t2,   sizeof(spv_vk_pb_coop_i8_m48_t2),   false, &vk->pb_p_coop_i8[2][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t2p5, sizeof(spv_vk_pb_coop_i8_m48_t2p5), false, &vk->pb_p_coop_i8[2][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t3,   sizeof(spv_vk_pb_coop_i8_m48_t3),   false, &vk->pb_p_coop_i8[2][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m48_t4,   sizeof(spv_vk_pb_coop_i8_m48_t4),   false, &vk->pb_p_coop_i8[2][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t2,   sizeof(spv_vk_pb_coop_i8_m64_t2),   false, &vk->pb_p_coop_i8[3][0]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t2p5, sizeof(spv_vk_pb_coop_i8_m64_t2p5), false, &vk->pb_p_coop_i8[3][1]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t3,   sizeof(spv_vk_pb_coop_i8_m64_t3),   false, &vk->pb_p_coop_i8[3][2]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_coop_i8_m64_t4,   sizeof(spv_vk_pb_coop_i8_m64_t4),   false, &vk->pb_p_coop_i8[3][3]) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_sw_spv, i8_sw_sz, false, &vk->pb_p_swiglu_i8) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, i8_ep_spv, i8_ep_sz, false, &vk->pb_p_down_epi_i8) == 0);
+        /* FP16 CoopMat pipelines compile lazily on first FP16 dispatch (0 startup cost when INT8 is active!) */
+        fp16_ok = (pb_ok && coop_fp16_ok);
+        if (pb_ok && want_coop_i8 && allow_pb_int8) {
+            /* Compile ONLY the 2 V4 SINT8 self-test pipelines (prep_x_i8 + m16_t2) at init */
+            i8_ok = (qvk_ensure_pb_i8_stage_pipes(vk, true) &&
+                     qvk_get_pb_coop_i8_pipe(vk, 0u, 0u) != VK_NULL_HANDLE);
             if (!i8_ok) {
                 qvk_destroy_pass_b_i8_pipelines(vk);
                 if (verbose) fprintf(stderr, "[q4-npu] tier2_gpu: CoopMat SINT8 Pass B pipelines unavailable (v2-FP16 active)\n");
             } else {
-                /* Engine v4.2.1 PR-H1: V7 FITQ2 stage shaders + eager hot v4.2.0 blk128 {FQ1P5, FQ3}
-                 * CoopMat pipelines (persisted into VkPipelineCache!); FQ2/FQ2P5/FQ4/whole-tok build lazily. */
-                const uint32_t *f2_px_spv = vk->use_sg_rotate ? spv_vk_pb_prep_x_i8_fq2_rot       : spv_vk_pb_prep_x_i8_fq2_xor;
-                const size_t    f2_px_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_prep_x_i8_fq2_rot) : sizeof(spv_vk_pb_prep_x_i8_fq2_xor);
-                const uint32_t *f2_sw_spv = vk->use_sg_rotate ? spv_vk_pb_swiglu_i8_fq2_rot       : spv_vk_pb_swiglu_i8_fq2_xor;
-                const size_t    f2_sw_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_swiglu_i8_fq2_rot) : sizeof(spv_vk_pb_swiglu_i8_fq2_xor);
-                const uint32_t *f2_ep_spv = vk->use_sg_rotate ? spv_vk_pb_down_epi_i8_fq2_rot       : spv_vk_pb_down_epi_i8_fq2_xor;
-                const size_t    f2_ep_sz  = vk->use_sg_rotate ? sizeof(spv_vk_pb_down_epi_i8_fq2_rot) : sizeof(spv_vk_pb_down_epi_i8_fq2_xor);
-                bool fq2_ok =
+                /* V7 FITQ2 plan + 2 self-test pipelines (prep_x_i8_fq2 + b128_m64_fq1p5); all other
+                 * stage/M-tier/code shaders compile lazily on first dispatch! */
+                vk->has_coop_pass_b_i8_fq2 =
                     (q4_tier2_gpu_vk_plan_pb_v2_slab_ex(vk->scratch_bytes, true, true, &vk->pb_v2_plan_i8_fq2) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, f2_px_spv, f2_px_sz, false, &vk->pb_p_prep_x_i8_fq2) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, f2_sw_spv, f2_sw_sz, false, &vk->pb_p_swiglu_i8_fq2) == 0 &&
-                     qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, f2_ep_spv, f2_ep_sz, false, &vk->pb_p_down_epi_i8_fq2) == 0);
-                for (uint32_t mt = 0u; fq2_ok && mt < 4u; mt++) {
-                    if (qvk_get_pb_coop_i8_fq2_pipe(vk, 1u, mt, 0u) == VK_NULL_HANDLE ||
-                        qvk_get_pb_coop_i8_fq2_pipe(vk, 1u, mt, 3u) == VK_NULL_HANDLE) {
-                        fq2_ok = false;
-                    }
-                }
-                vk->has_coop_pass_b_i8_fq2 = fq2_ok;
+                     qvk_ensure_pb_i8_fq2_stage_pipes(vk, true) &&
+                     qvk_get_pb_coop_i8_fq2_pipe(vk, 1u, 3u, 0u) != VK_NULL_HANDLE);
             }
         }
         const bool fp16_plan_ok = fp16_ok &&
@@ -8269,6 +8792,12 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             (q4_tier2_gpu_vk_plan_pb_v2_slab(vk->scratch_bytes, true,  &vk->pb_v2_plan_i8) == 0);
         bool chosen_i8    = pb_ok && i8_plan_ok && allow_pb_int8;
         if (chosen_i8 && vk->props.vendorID == 0x5143u) {
+            if (vk->pb_p_audit_copy == VK_NULL_HANDLE) {
+                if (qvk_build_module_pipelines_layout(vk, vk->pb_pipe_layout, spv_vk_pb_audit_copy_u32,
+                                                      sizeof(spv_vk_pb_audit_copy_u32), false, &vk->pb_p_audit_copy) == 0) {
+                    vk->pipe_cache_dirty = true;
+                }
+            }
             /* #1316: <0.5 ms live silicon M16 t2 SINT8 CoopMat self-test against exact C11 ref.
              * Fails closed to Khronos spec-exact v2-FP16 if a future Adreno 845/850+ driver
              * changes Guardrail G7's uint32[] CoopMat stride convention! */
@@ -8288,6 +8817,25 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
                 qvk_destroy_pass_b_i8_pipelines(vk);
                 i8_plan_ok = false;
                 chosen_i8  = false;
+            }
+            /* Engine v4.2.1 PR-H1: <0.5 ms live silicon 4-wave M64 FITQ2 BLK128=1 sC LDS
+             * staging self-test (16 blk128 blocks, 4096 FP32 outputs vs exact C11 reference). */
+            if (chosen_i8 && vk->has_coop_pass_b_i8_fq2) {
+                double f2_cos = 0.0;
+                float  f2_err = 0.0f;
+                if (qvk_run_pb_v2_int8_fq2_selftest(vk, &f2_cos, &f2_err)) {
+                    if (verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] vk_pb_v2_int8_fq2_selftest: PASS (M64 b128 fq1p5, cos=%.6f, max_err=%.5f)\n",
+                                f2_cos, f2_err);
+                    }
+                } else {
+                    fprintf(stderr,
+                            "[q4-npu] vk_pb_v2_int8_fq2_selftest: FAIL (M64 b128 fq1p5, cos=%.6f, max_err=%.5f) — "
+                            "disabling FITQ2 GPU Pass-B (Solo-NPU fail-closed)!\n",
+                            f2_cos, f2_err);
+                    vk->has_coop_pass_b_i8_fq2 = false;
+                }
             }
         }
         bool eff_use_i8 = false, eff_use_coop = false;
@@ -8310,32 +8858,7 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
     if (pcache_disk_enabled) {
         snprintf(vk->pipe_cache_path, sizeof(vk->pipe_cache_path), "%s", pcache_path);
     }
-    if (pcache_disk_enabled && vk->pipe_cache != VK_NULL_HANDLE && vk->GetPipelineCacheData) {
-        size_t pc_out_sz = 0u;
-        if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, NULL) == VK_SUCCESS &&
-            pc_out_sz >= (size_t)Q4_VK_PIPELINE_CACHE_HDR_MIN &&
-            pc_out_sz <= (size_t)(64u * 1024u * 1024u)) {
-            uint8_t *pc_out = (uint8_t *)malloc(pc_out_sz);
-            if (pc_out) {
-                if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, pc_out) == VK_SUCCESS &&
-                    q4_vk_pipeline_cache_hdr_valid(pc_out, pc_out_sz,
-                                                   vk->props.vendorID,
-                                                   vk->props.deviceID,
-                                                   vk->props.pipelineCacheUUID)) {
-                    int save_rc = q4_vk_pipeline_cache_save_file_atomic(pcache_path, pc_out, pc_out_sz);
-                    if (verbose) {
-                        fprintf(stderr,
-                                "[q4-npu] tier2_gpu: VkPipelineCache %s (%zu B, loaded=%s, saved=%s)\n",
-                                pcache_path, pc_out_sz,
-                                pcache_loaded_from_disk ? "hit" : "miss",
-                                (save_rc == 0) ? "ok" : "skip");
-                    }
-                }
-                free(pc_out);
-            }
-        }
-    }
-    vk->pipe_cache_dirty = false;
+    qvk_save_pipe_cache_if_dirty(vk, verbose, pcache_loaded_from_disk);
 
     /* Pre-allocate host prep scratch (0 heap allocations in hot path!) */
     vk->h_exp_cache = (qvk_fitq_exp_cache_entry_t *)calloc(QVK_FITQ_EXP_CACHE_SZ, sizeof(qvk_fitq_exp_cache_entry_t));

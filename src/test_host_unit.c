@@ -9835,8 +9835,8 @@ static void test_wave11a_vulkan_fitq32(void) {
     /* 7. #616 Release-polish checks: 16x512 MiB Vulkan slabs (8 GiB), HARMONY_PREFILL_GPU_SHARE,
      *    BS-A1 ADPF session lifecycle + thermal>=2 power-efficiency, BS-A2 HTTP SAM DFlash2 default */
     {
-        CHECK(q4_tier2_gpu_vk_max_chunks() == 16u,
-              "#616 Vulkan Domain-1 slab cap raised 12->16 (8.0 GiB zero-copy Tier-2 coverage)");
+        CHECK(q4_tier2_gpu_vk_max_chunks() == 32u,
+              "#616/v4.2.1 PR-H1 Vulkan Domain-1 slab cap raised 16->32 (T2 + T1 100% zero-copy coverage)");
 
         CHECK(q4_parse_prefill_gpu_share_env(NULL,  50u) == 50u &&
               q4_parse_prefill_gpu_share_env("",    50u) == 50u &&
@@ -16928,9 +16928,9 @@ static void test_v120_pass_b_gpu_916(void) {
     {
         uint32_t pb_spv_bytes = 0u;
         int rc_spv = q4_tier2_gpu_vk_verify_pb_spirv(&pb_spv_bytes);
-        CHECK(q4_tier2_gpu_vk_pb_shader_count() == 47u && rc_spv == 0 &&
-              pb_spv_bytes >= 300000u && pb_spv_bytes <= 1024u * 1024u,
-              "#916/#944/#1247 embedded 46 Pass B v2 (FP16 + SINT8) SPIR-V 1.6 modules valid (magic 0x07230203, v1.6)");
+        CHECK(q4_tier2_gpu_vk_pb_shader_count() == 93u && rc_spv == 0 &&
+              pb_spv_bytes >= 300000u && pb_spv_bytes <= 2560u * 1024u,
+              "#916/#944/#1247/v4.2.1 embedded 93 Pass B (FP16 + V4 INT8 + V7 FITQ2) SPIR-V 1.6 modules valid");
 
         CHECK(q4_tier2_gpu_vk_audit_pb_abi_sizes() == 0,
               "#916 Pass B C11<->GLSL std430 ABI sizes & field offsets (64/32/32/144 B)");
@@ -23501,8 +23501,8 @@ static void test_v210_1413_zram_df2_rollback_vk_audit(void) {
     {
         uint32_t mods_checked = 0u, bad_ops = 99u;
         int spv_rc = q4_tier2_gpu_vk_audit_all_spirv_no_8bit_pack(&mods_checked, &bad_ops);
-        CHECK(spv_rc == 0 && mods_checked == 62u && bad_ops == 0u,
-              "#1413-3 ALL 62 Vulkan SPIR-V 1.6 modules (15 FITQ + 47 Pass-B) pass zero unpack8/pack32/i8vec4 audit");
+        CHECK(spv_rc == 0 && mods_checked == 108u && bad_ops == 0u,
+              "#1413-3 ALL 108 Vulkan SPIR-V 1.6 modules (15 FITQ + 93 Pass-B) pass zero unpack8/pack32/i8vec4 audit");
 
         /* Synthetic SPIR-V regression check: GLSL.std.450 54/55/63/64 (8-bit pack/unpack) MUST fail,
          * while 58/62 (16-bit PackHalf2x16/UnpackHalf2x16) MUST pass! */
@@ -29998,9 +29998,9 @@ static void test_v320_1689_wave_1k150_host_vulkan(void) {
         printf("  [#1689-P3-PackedB] M16/M32/M48/M64 x K={2048,512}: min_cos=%.6f worst_diff=%d | SPIR-V=%u pb_mods (%u B), audited=%u mods bad_ops=%u\n",
                min_cos, worst_diff, q4_tier2_gpu_vk_pb_shader_count(), spv_bytes, mods_checked, bad_ops);
         CHECK(pb_all_exact && worst_diff == 0 && min_cos >= 0.9999995 &&
-              spv_rc == 0 && q4_tier2_gpu_vk_pb_shader_count() == 47u &&
-              aud_rc == 0 && mods_checked >= 47u && bad_ops == 0u,
-              "#1689-P3 Packed-B bijection & GEMM exact (cos=1.000000, max_diff=0) + 47/47 SPIR-V 0 violations");
+              spv_rc == 0 && q4_tier2_gpu_vk_pb_shader_count() == 93u &&
+              aud_rc == 0 && mods_checked >= 93u && bad_ops == 0u,
+              "#1689-P3/v4.2.1 Packed-B bijection & GEMM exact (cos=1.000000, max_diff=0) + 93/93 SPIR-V 0 violations");
 
         /* 5c. P3 (Anemll v0.2.1): Live adaptive thermal GPU-ratio shedding & recovery */
         q4_vk_thermal_gpu_ratio_t tr;
@@ -41410,6 +41410,59 @@ int main(void) {
                 }
                 unlink(t1_path);
             }
+        }
+
+        /* 5. R3 Silicon Fixes: Multi-wave M64 FITQ2 BLK128=1 selftest ref, deterministic FITQ2 adapt
+         *    default, Q4_GPU_PB_INT8=0 FITQ2 readiness gate, and P<1024 short-prompt crossover gate */
+        {
+            float    *st_x   = (float    *)malloc(64u * 2048u * sizeof(float));
+            uint32_t *st_t   = (uint32_t *)malloc(128u * 384u * sizeof(uint32_t));
+            float    *st_ref = (float    *)malloc(64u * 64u   * sizeof(float));
+            float    *st_bad = (float    *)malloc(64u * 64u   * sizeof(float));
+            CHECK(st_x != NULL && st_t != NULL && st_ref != NULL && st_bad != NULL,
+                  "v4.2.1 PR-H1 R3 alloc M64 FITQ2 BLK128 selftest buffers");
+            if (st_x && st_t && st_ref && st_bad) {
+                q4_tier2_gpu_vk_i8_fq2_selftest_build_inputs(st_x, st_t, st_ref);
+                memcpy(st_bad, st_ref, 64u * 64u * sizeof(float));
+                double c_ok = 0.0, c_bad = 0.0, c_nan = 0.0;
+                float  e_ok = 0.0f, e_bad = 0.0f, e_nan = 0.0f;
+                bool ok_exact = q4_tier2_gpu_vk_i8_fq2_selftest_eval(st_ref, st_ref, 4096u, &c_ok, &e_ok);
+                /* Corrupt single wave-3 element (simulating c_t race) -> MUST fail! */
+                st_bad[63u * 64u + 60u] += 50.0f;
+                bool ok_corrupt = q4_tier2_gpu_vk_i8_fq2_selftest_eval(st_bad, st_ref, 4096u, &c_bad, &e_bad);
+                st_bad[63u * 64u + 60u] = NAN;
+                bool ok_nan = q4_tier2_gpu_vk_i8_fq2_selftest_eval(st_bad, st_ref, 4096u, &c_nan, &e_nan);
+                CHECK(ok_exact && c_ok >= 0.999999 && e_ok == 0.0f &&
+                      !ok_corrupt && e_bad >= 49.0f && !ok_nan,
+                      "v4.2.1 PR-H1 R3 M64 FITQ2 BLK128=1 selftest ref passes exact & rejects corruption/NaN");
+            }
+            free(st_x); free(st_t); free(st_ref); free(st_bad);
+
+            CHECK(!q4_tier2_gpu_supports_coop_pass_b_fitq2(NULL),
+                  "v4.2.1 PR-H1 R3 q4_tier2_gpu_supports_coop_pass_b_fitq2(NULL) returns false");
+
+            /* Deterministic adaptive default: V4 defaults ON, V7 FITQ2 defaults OFF unless opted in */
+            CHECK(q4_parse_gpu_pass_b_adaptive_env_ex(NULL, NULL, false) &&
+                  !q4_parse_gpu_pass_b_adaptive_env_ex(NULL, NULL, true) &&
+                  q4_parse_gpu_pass_b_adaptive_env_ex("1", NULL, true) &&
+                  q4_parse_gpu_pass_b_adaptive_env_ex("on", NULL, true) &&
+                  !q4_parse_gpu_pass_b_adaptive_env_ex("1", "1", true) &&
+                  !q4_parse_gpu_pass_b_adaptive_env_ex("0", NULL, false),
+                  "v4.2.1 PR-H1 R3 FITQ2 defaults deterministic fixed frac while preserving V4 adaptive default");
+
+            /* Short-prompt crossover gate: V4=512, FITQ2=1024, env override, audit lowers to 256 */
+            const uint32_t m_v4    = q4_two_pass_gpu_resolve_min_prompt_toks(false, NULL, 0);
+            const uint32_t m_fq2   = q4_two_pass_gpu_resolve_min_prompt_toks(true,  NULL, 0);
+            const uint32_t m_aud   = q4_two_pass_gpu_resolve_min_prompt_toks(true,  NULL, 1);
+            const uint32_t m_env   = q4_two_pass_gpu_resolve_min_prompt_toks(true,  "512", 0);
+            const uint32_t m_env0  = q4_two_pass_gpu_resolve_min_prompt_toks(true,  "0", 0);
+            CHECK(m_v4 == 512u && m_fq2 == 1024u && m_aud == 256u && m_env == 512u && m_env0 == 0u &&
+                  !q4_two_pass_gpu_should_enable_for_prompt_ex(true, 30u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 512u, m_fq2) &&
+                  !q4_two_pass_gpu_should_enable_for_prompt_ex(true, 30u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 626u, m_fq2) &&
+                  q4_two_pass_gpu_should_enable_for_prompt_ex(true, 30u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 1024u, m_fq2) &&
+                  q4_two_pass_gpu_should_enable_for_prompt_ex(true, 30u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 2000u, m_fq2) &&
+                  q4_two_pass_gpu_should_enable_for_prompt_ex(true, 30u, Q4_DSP_CAP_TWO_PASS_GPU_FUSE, true, 0, 626u, m_aud),
+                  "v4.2.1 PR-H1 R3 FITQ2 gates P<1024 OFF (512/626 Solo-NPU) & P>=1024 ON (+audit/env overrides)");
         }
     }
 

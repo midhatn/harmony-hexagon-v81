@@ -2093,6 +2093,14 @@ void            q4_tier2_gpu_vk_i8_selftest_resolve(bool requested_i8,
                                                     bool has_fp16,
                                                     bool *out_use_int8,
                                                     bool *out_use_coop);
+void            q4_tier2_gpu_vk_i8_fq2_selftest_build_inputs(float *x_64x2048,
+                                                             uint32_t *fq1p5_tiles_128x384,
+                                                             float *c_ref_64x64);
+bool            q4_tier2_gpu_vk_i8_fq2_selftest_eval(const float *gpu_c,
+                                                     const float *cpu_ref,
+                                                     uint32_t n,
+                                                     double *out_cos,
+                                                     float *out_max_err);
 /* #1689 P3-PackedB (#34616): Packed-B [tile_n][K/32][32][16] layout & exact CPU ref verifier */
 size_t          q4_tier2_gpu_vk_pb_packed_b_byte_off(uint32_t row, uint32_t col, uint32_t k_elems);
 int             q4_tier2_gpu_vk_pb_packed_b_ref_gemm(const int8_t *a_64xk,
@@ -2244,6 +2252,7 @@ int             q4_tier2_gpu_vk_bench_qsa_tile(bool verbose,
                                                uint32_t max_rows,
                                                uint32_t *out_n_rows);
 bool            q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu);
+bool            q4_tier2_gpu_supports_coop_pass_b_fitq2(const q4_tier2_gpu_t *gpu);
 int             q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,
                                                  int32_t arena_dmabuf_fd,
                                                  size_t  arena_size_bytes,
@@ -4480,6 +4489,9 @@ uint32_t q4_parse_gpu_pass_b_frac_env(const char *env_val, uint32_t default_pct)
 uint32_t q4_resolve_gpu_pass_b_frac(uint32_t cfg_frac, bool frac_explicit,
                                     bool pingpong_active, const char *env_frac);
 bool     q4_parse_gpu_pass_b_adaptive_env(const char *adapt_env, const char *lock_env);
+bool     q4_parse_gpu_pass_b_adaptive_env_ex(const char *adapt_env,
+                                             const char *lock_env,
+                                             bool is_fitq2);
 void     q4_pb_gpu_adapt_init(q4_pb_gpu_adapt_ctrl_t *ctrl,
                               bool enabled,
                               uint32_t cfg_frac,
@@ -4534,8 +4546,19 @@ bool     q4_two_pass_gpu_should_enable(bool cfg_enabled,
                                        uint32_t dsp_caps,
                                        bool vk_coop_ready,
                                        int thermal_status);
-/* #1701 GAP-A04: Prompt-length-gated (P >= 512) Vulkan Pass-B enable helper */
-#define Q4_GPU_PASS_B_MIN_PROMPT_TOKS 512u
+/* #1701 GAP-A04: Prompt-length-gated (P >= 512 V4, P >= 1024 V7 FITQ2) Vulkan Pass-B enable */
+#define Q4_GPU_PASS_B_MIN_PROMPT_TOKS       512u
+#define Q4_GPU_PASS_B_MIN_PROMPT_TOKS_FITQ2 1024u
+uint32_t q4_two_pass_gpu_resolve_min_prompt_toks(bool is_fitq2,
+                                                 const char *env_val,
+                                                 int pb_audit_mode);
+bool     q4_two_pass_gpu_should_enable_for_prompt_ex(bool cfg_enabled,
+                                                     uint32_t frac_pct,
+                                                     uint32_t dsp_caps,
+                                                     bool vk_coop_ready,
+                                                     int thermal_status,
+                                                     uint32_t prompt_toks,
+                                                     uint32_t min_prompt_toks);
 bool     q4_two_pass_gpu_should_enable_for_prompt(bool cfg_enabled,
                                                   uint32_t frac_pct,
                                                   uint32_t dsp_caps,

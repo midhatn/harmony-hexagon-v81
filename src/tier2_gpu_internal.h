@@ -38,6 +38,8 @@ typedef struct q4_tier2_gpu_ops {
     void     (*get_stats)(const void *impl, q4_tier2_gpu_stats_t *out);
     /* Engine v1.2.0 (#916): Pass B Vulkan CoopMat FP16 co-executor hooks (NULL on OpenCL) */
     bool     (*supports_coop_pass_b)(const void *impl);
+    /* Engine v4.2.1 PR-H1: V7 FITQ2 SINT8 CoopMat readiness (false when Q4_GPU_PB_INT8=0) */
+    bool     (*supports_coop_pass_b_fitq2)(const void *impl);
     int      (*bind_pass_b_buffers)(void *impl,
                                     int32_t arena_dmabuf_fd,
                                     size_t  arena_size_bytes,

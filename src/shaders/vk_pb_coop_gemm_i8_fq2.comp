@@ -13,10 +13,11 @@
 // All 5 codes have needs_xor_s8 = 0 (q <= 57 <= 127) and use FITQ2_K0 / FITQ2_K1.
 //
 // BLK128 == 1 (normative a8_block_size = 128 = 4 x K=32 CoopMat tiles):
-//   Stays strictly at 4 KiB LDS (sW[1024], 0 extra LDS!) and +0 B HPM by staging each
-//   4-tile SINT32 mC block through wave-exclusive HPM c_t (178 GB/s SRAM) with coalesced
-//   64 B subgroup read-back (16 lanes x 1 col = 1 uvec2 x_meta load/lane/block!) and
-//   16 scalar FP32 register accumulators -> writes floatBitsToInt(y_swz) into c_t!
+//   Stages each 4-tile SINT32 mC block through wave-private shared int sC[NUM_WAVES * 1024]
+//   (4..16 KiB LDS -> total 6..20 KiB <= 32 KiB Adreno 840v2 WG limit; ZERO 8-bit storage,
+//   ZERO G7 stride mismatch because int==int, Workgroup Shared barrier!) with unit-stride
+//   bank-conflict-free LDS read-back (1 uvec2 x_meta load/lane/block!) and 16 scalar FP32
+//   register accumulators -> writes floatBitsToInt(y_swz) ONCE into writeonly HPM c_t!
 // BLK128 == 0 (whole-token A8):
 //   Accumulates full K into SINT32 mC and stores raw int32 C^T into c_t.
 //
@@ -97,20 +98,17 @@ layout(set = 0, binding = 0, std430) readonly buffer XTransU32Buf {
     uint x_t[];
 };
 
-#if BLK128 == 1
-layout(set = 0, binding = 1, std430) coherent buffer CTransI32Buf {
-    int c_t[];
-};
-#else
 layout(set = 0, binding = 1, std430) writeonly buffer CTransI32Buf {
     int c_t[];
 };
-#endif
 
 #if DBL_BUF == 1
 shared uint sW[1024]; /* 4 KiB double-buffered 64x32 int8 (512 uint32s/buf -> 1 barrier/K=32!) */
 #else
 shared uint sW[512];  /* 2 KiB single-buffered 64x32 int8 */
+#endif
+#if BLK128 == 1
+shared int sC[NUM_WAVES * 1024]; /* Wave-private 64x16 int32 staging (4..16 KiB LDS; 0 SSBO race!) */
 #endif
 
 layout(push_constant) uniform QvkPbPush {
@@ -696,13 +694,16 @@ void main() {
 
 #if BLK128 == 1
     /* Normative FITQ 2.0 blk128 loop: every 4 x K=32 CoopMat tiles (128 cols), flush SINT32 mC
-     * to wave-exclusive HPM c_t (0 extra LDS -> 4 KiB total!), fold exact bias & block scale into
-     * 16 coalesced FP32 accumulators (1 uvec2 x_meta load per lane per block!), then emit y_swz. */
+     * into wave-private LDS sC[sg * 1024] with a full Workgroup Shared barrier (eliminates the
+     * Adreno 840v2 async stgb/ldgb StorageBuffer Subgroup-barrier race!), fold exact bias &
+     * block scale into 16 FP32 register accumulators via bank-conflict-free unit-stride LDS loads,
+     * then emit floatBitsToInt(y_swz) ONCE into writeonly HPM c_t! */
     const uint c_off        = QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].c_base_i32
                             + tile_x * (64u * STRIP_M) + sg * uint(COOP_N);
     const uint n_blocks     = pc.n_ktiles >> 2u;
     const uint c_in         = row_loc & 15u;
     const uint r_blk        = row_loc >> 4u;
+    const uint sc_base      = sg * 1024u + r_blk * 16u + c_in;
     const uint r_base_off   = c_off + r_blk * STRIP_M + c_in;
     const uint r_step4      = 4u * STRIP_M;
     const uint xm_tile_base = (QvkPbGemmTaskBuf(pc.meta_bda).v[task_id].x_meta_off + sg * 16u)
@@ -747,34 +748,34 @@ void main() {
 #endif
         }
 
-        coopMatStore(mC, c_t, c_off, STRIP_M, gl_CooperativeMatrixLayoutRowMajor);
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                       gl_StorageSemanticsBuffer,
+        coopMatStore(mC, sC, sg * 1024u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
                        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 
         const uvec2 xm   = QvkPbUvec2Ro(pc.aux0_bda).v[xm_tile_base + (blk_i << 4u)];
         const float sc   = uintBitsToFloat(xm.x);
         const float bias = float(int(xm.y)) * centre_f32;
 
-        a0  += (float(c_t[r_base_off +  0u * r_step4]) - bias) * sc;
-        a1  += (float(c_t[r_base_off +  1u * r_step4]) - bias) * sc;
-        a2  += (float(c_t[r_base_off +  2u * r_step4]) - bias) * sc;
-        a3  += (float(c_t[r_base_off +  3u * r_step4]) - bias) * sc;
-        a4  += (float(c_t[r_base_off +  4u * r_step4]) - bias) * sc;
-        a5  += (float(c_t[r_base_off +  5u * r_step4]) - bias) * sc;
-        a6  += (float(c_t[r_base_off +  6u * r_step4]) - bias) * sc;
-        a7  += (float(c_t[r_base_off +  7u * r_step4]) - bias) * sc;
-        a8  += (float(c_t[r_base_off +  8u * r_step4]) - bias) * sc;
-        a9  += (float(c_t[r_base_off +  9u * r_step4]) - bias) * sc;
-        a10 += (float(c_t[r_base_off + 10u * r_step4]) - bias) * sc;
-        a11 += (float(c_t[r_base_off + 11u * r_step4]) - bias) * sc;
-        a12 += (float(c_t[r_base_off + 12u * r_step4]) - bias) * sc;
-        a13 += (float(c_t[r_base_off + 13u * r_step4]) - bias) * sc;
-        a14 += (float(c_t[r_base_off + 14u * r_step4]) - bias) * sc;
-        a15 += (float(c_t[r_base_off + 15u * r_step4]) - bias) * sc;
+        a0  += (float(sC[sc_base +  0u * 64u]) - bias) * sc;
+        a1  += (float(sC[sc_base +  1u * 64u]) - bias) * sc;
+        a2  += (float(sC[sc_base +  2u * 64u]) - bias) * sc;
+        a3  += (float(sC[sc_base +  3u * 64u]) - bias) * sc;
+        a4  += (float(sC[sc_base +  4u * 64u]) - bias) * sc;
+        a5  += (float(sC[sc_base +  5u * 64u]) - bias) * sc;
+        a6  += (float(sC[sc_base +  6u * 64u]) - bias) * sc;
+        a7  += (float(sC[sc_base +  7u * 64u]) - bias) * sc;
+        a8  += (float(sC[sc_base +  8u * 64u]) - bias) * sc;
+        a9  += (float(sC[sc_base +  9u * 64u]) - bias) * sc;
+        a10 += (float(sC[sc_base + 10u * 64u]) - bias) * sc;
+        a11 += (float(sC[sc_base + 11u * 64u]) - bias) * sc;
+        a12 += (float(sC[sc_base + 12u * 64u]) - bias) * sc;
+        a13 += (float(sC[sc_base + 13u * 64u]) - bias) * sc;
+        a14 += (float(sC[sc_base + 14u * 64u]) - bias) * sc;
+        a15 += (float(sC[sc_base + 15u * 64u]) - bias) * sc;
 
-        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                       gl_StorageSemanticsBuffer,
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared,
                        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
     }
 
