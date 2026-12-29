@@ -62,7 +62,7 @@ void main() {
                 hm.v[pb_xmeta_blk128_idx(sm.h_meta_off, col0 + c_rel, 4u, blk)] = uvec2(0u, 0u);
             }
         } else if (tid < 4u) {
-            hm.v[sm.h_meta_off + col0 + tid] = uvec2(0u, 0u);
+            hm.v[pb_xmeta_blk128_idx(sm.h_meta_off, col0 + tid, 4u, 0u)] = uvec2(0u, 0u);
         }
         return;
     }
@@ -158,7 +158,7 @@ void main() {
             glo = (intBitsToFloat(g_raw_lo) * sm.g_unit) * gs_lo;
             ghi = (intBitsToFloat(g_raw_hi) * sm.g_unit) * gs_hi;
         } else {
-            const uvec2   gxm    = xm_buf.v[sm.g_xmeta_off + col];
+            const uvec2   gxm    = xm_buf.v[pb_xmeta_blk128_idx(sm.g_xmeta_off, col, 16u, 0u)];
             const int64_t g_b256 = int64_t(int(gxm.y)) * int64_t(sm.g_c256_eff);
             const int     g_bri  = int(g_b256 & int64_t(255));
             const int     g_bq   = int((g_b256 - int64_t(g_bri)) >> 8);
@@ -181,7 +181,7 @@ void main() {
             ulo = (intBitsToFloat(u_raw_lo) * sm.u_unit) * us_lo;
             uhi = (intBitsToFloat(u_raw_hi) * sm.u_unit) * us_hi;
         } else {
-            const uvec2   uxm    = xm_buf.v[sm.u_xmeta_off + col];
+            const uvec2   uxm    = xm_buf.v[pb_xmeta_blk128_idx(sm.u_xmeta_off, col, 16u, 0u)];
             const int64_t u_b256 = int64_t(int(uxm.y)) * int64_t(sm.u_c256_eff);
             const int     u_bri  = int(u_b256 & int64_t(255));
             const int     u_bq   = int((u_b256 - int64_t(u_bri)) >> 8);
@@ -242,7 +242,7 @@ void main() {
         } else {
             QVK_SG_REDUCE_SUM_I32(my_sum)
             if (lane == 0u) {
-                hm.v[sm.h_meta_off + col] = uvec2(floatBitsToUint(sc), uint(my_sum));
+                hm.v[pb_xmeta_blk128_idx(sm.h_meta_off, col, 4u, 0u)] = uvec2(floatBitsToUint(sc), uint(my_sum));
             }
         }
 
@@ -261,7 +261,7 @@ void main() {
                 hm.v[pb_xmeta_blk128_idx(sm.h_meta_off, col, 4u, lane)] = uvec2(0u, 0u);
             }
         } else if (lane == 0u) {
-            hm.v[sm.h_meta_off + col] = uvec2(0u, 0u);
+            hm.v[pb_xmeta_blk128_idx(sm.h_meta_off, col, 4u, 0u)] = uvec2(0u, 0u);
         }
         s_tmp[sg][p_off + 0u] = 0; s_tmp[sg][p_off + 1u] = 0;
         s_tmp[sg][p_off + 2u] = 0; s_tmp[sg][p_off + 3u] = 0;

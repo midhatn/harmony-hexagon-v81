@@ -23191,7 +23191,7 @@ static int tp_live_gpu_pass_b_launch_impl(void *vctx, uint32_t layer_id, uint32_
         }
     }
     if (q4_two_pass_partition_csr_npu_gpu_mixmomo(full_csr, full_csr_tok, full_csr_w,
-                                                  elig, any_fitq2 ? prio : NULL, n_exp,
+                                                  elig, prio, n_exp,
                                                   eff_frac,
                                                   eff_min_m,
                                                   prefer_ksplit1,

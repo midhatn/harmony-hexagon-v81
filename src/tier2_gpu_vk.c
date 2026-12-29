@@ -1089,6 +1089,7 @@ int q4_tier2_gpu_vk_plan_pb_v2_slab_ex(uint32_t slab_bytes, bool mode_int8,
     out->max_strips   = QVK_PB_V2_MAX_STRIPS;
     out->max_xslots   = QVK_PB_V2_MAX_XSLOTS;
     out->mode_int8    = mode_int8;
+    out->blk128_meta  = blk128_meta;
 
     /* Place y_pair at the TOP of the slab, aliasing H^T (100% disjoint: H^T dies after Stage 3,
      * y_pair is written only in Stage 4a!). Use 2 MiB (256 pairs) when INT8 runs on < 11 MiB slab. */
@@ -1113,8 +1114,14 @@ bool q4_tier2_gpu_vk_pb_v2_subbatch_fits(const q4_vk_pb_v2_slab_plan_t *plan,
                                          uint32_t *out_off_c_dn_t) {
     if (!plan || plan->slab_bytes == 0u ||
         sum_xs_cols == 0u || sum_strip_cols == 0u ||
-        (sum_xs_cols & 15u) != 0u || (sum_strip_cols & 15u) != 0u ||
-        sum_xs_cols > 4096u || sum_strip_cols > 4096u) {
+        (sum_xs_cols & 15u) != 0u || (sum_strip_cols & 15u) != 0u) {
+        return false;
+    }
+    const uint32_t x_meta_col_bytes = plan->blk128_meta ? (16u * 8u) : 8u;
+    const uint32_t h_meta_col_bytes = plan->blk128_meta ? (4u  * 8u) : 8u;
+    const uint32_t max_xs_cols = (plan->sz_x_meta > 0u) ? (plan->sz_x_meta / x_meta_col_bytes) : 4096u;
+    const uint32_t max_st_cols = (plan->sz_h_meta > 0u) ? (plan->sz_h_meta / h_meta_col_bytes) : 4096u;
+    if (sum_xs_cols > max_xs_cols || sum_strip_cols > max_st_cols) {
         return false;
     }
     const uint64_t sz_x_t    = (uint64_t)sum_xs_cols    * (uint64_t)QVK_DIM * (uint64_t)plan->x_elem_bytes;
@@ -2581,6 +2588,9 @@ typedef struct q4_tier2_gpu_vk {
     uint64_t                         tl_val;
     VkQueryPool                      qpool;
     VkPipelineCache                  pipe_cache;
+    char                             pipe_cache_path[512];
+    bool                             pipe_cache_disk_enabled;
+    bool                             pipe_cache_dirty;
     VkPipelineLayout                 pipe_layout; /* Shared 64B push-constant, setLayoutCount=0 */
 
     /* All 36 compute pipelines */
@@ -3216,6 +3226,7 @@ static VkPipeline qvk_get_pb_coop_i8_fq2_pipe(q4_tier2_gpu_vk_t *vk,
         return VK_NULL_HANDLE;
     }
     vk->pb_p_coop_i8_fq2[blk128][m_tier][fq2_slot] = p;
+    vk->pipe_cache_dirty = true;
     return p;
 }
 
@@ -3350,6 +3361,26 @@ static void qvk_destroy_impl(void *impl) {
             }
         }
         if (vk->pipe_layout && vk->DestroyPipelineLayout) vk->DestroyPipelineLayout(vk->dev, vk->pipe_layout, NULL);
+        if (vk->pipe_cache_dirty && vk->pipe_cache_disk_enabled && vk->pipe_cache_path[0] &&
+            vk->pipe_cache != VK_NULL_HANDLE && vk->GetPipelineCacheData && !vk->device_lost) {
+            size_t pc_out_sz = 0u;
+            if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, NULL) == VK_SUCCESS &&
+                pc_out_sz >= (size_t)Q4_VK_PIPELINE_CACHE_HDR_MIN &&
+                pc_out_sz <= (size_t)(64u * 1024u * 1024u)) {
+                uint8_t *pc_out = (uint8_t *)malloc(pc_out_sz);
+                if (pc_out) {
+                    if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, pc_out) == VK_SUCCESS &&
+                        q4_vk_pipeline_cache_hdr_valid(pc_out, pc_out_sz,
+                                                       vk->props.vendorID,
+                                                       vk->props.deviceID,
+                                                       vk->props.pipelineCacheUUID)) {
+                        (void)q4_vk_pipeline_cache_save_file_atomic(vk->pipe_cache_path, pc_out, pc_out_sz);
+                    }
+                    free(pc_out);
+                }
+            }
+            vk->pipe_cache_dirty = false;
+        }
         if (vk->pipe_cache  && vk->DestroyPipelineCache)  vk->DestroyPipelineCache(vk->dev, vk->pipe_cache, NULL);
         if (vk->qpool       && vk->DestroyQueryPool)      vk->DestroyQueryPool(vk->dev, vk->qpool, NULL);
         if (vk->pb_qpool    && vk->DestroyQueryPool)      vk->DestroyQueryPool(vk->dev, vk->pb_qpool, NULL);
@@ -3601,7 +3632,8 @@ static bool qvk_supports_expert_impl(const void *impl,
     const q4_tier2_gpu_vk_t *vk = (const q4_tier2_gpu_vk_t *)impl;
     if (!vk || vk->device_lost || !ed || !weights_ptr || vk->n_chunks == 0u) return false;
     if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
-        if (!vk->has_coop_pass_b_i8 || !vk->has_coop_pass_b_i8_fq2 || !vk->pb_use_int8) return false;
+        if (!vk->pb_buffers_bound || !vk->has_coop_pass_b_i8 ||
+            !vk->has_coop_pass_b_i8_fq2 || !vk->pb_use_int8) return false;
     } else if (ed->layout_mode != Q4_LAYOUT_HVX_FITQ32) {
         return false;
     }
@@ -6736,6 +6768,10 @@ static int qvk_audit_pass_b_ex_impl(void *impl,
                     "max_err=%.5f at(t=%u,ch=%u) n_nan=(cpu:%u gpu:%u) norm=(cpu:%.3f gpu:%.3f)\n",
                     layer_id, s_tok, n_experts, c.cos_sim, c.rel_l2, c.max_err,
                     c.max_tok, c.max_ch, c.nan_b, c.nan_a, c.norm_b, c.norm_a);
+        } else {
+            fprintf(stderr,
+                    "[q4-npu] pb_audit_fitq2 WARN L%u: cpu_ref skipped (%u/%u experts validated)\n",
+                    layer_id, n_ref_ok, n_experts);
         }
         vk->pb_audit_l0_done = true;
         goto done_audit;
@@ -8270,6 +8306,10 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
     }
 
     /* #1693 (Strata#8193): Atomically persist compiled VkPipelineCache to disk (non-fatal if unwritable) */
+    vk->pipe_cache_disk_enabled = pcache_disk_enabled;
+    if (pcache_disk_enabled) {
+        snprintf(vk->pipe_cache_path, sizeof(vk->pipe_cache_path), "%s", pcache_path);
+    }
     if (pcache_disk_enabled && vk->pipe_cache != VK_NULL_HANDLE && vk->GetPipelineCacheData) {
         size_t pc_out_sz = 0u;
         if (vk->GetPipelineCacheData(vk->dev, vk->pipe_cache, &pc_out_sz, NULL) == VK_SUCCESS &&
@@ -8295,6 +8335,7 @@ void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
             }
         }
     }
+    vk->pipe_cache_dirty = false;
 
     /* Pre-allocate host prep scratch (0 heap allocations in hot path!) */
     vk->h_exp_cache = (qvk_fitq_exp_cache_entry_t *)calloc(QVK_FITQ_EXP_CACHE_SZ, sizeof(qvk_fitq_exp_cache_entry_t));

@@ -9110,9 +9110,11 @@ uint32_t q4_ecache_query_t2_fitq_layer_ex(q4_expert_cache_t *ec,
                 const ec_slot_t *s = &ec->t1_slots[sid];
                 const bool sh_busy = (ec->sh_slots != NULL &&
                                       __atomic_load_n(&ec->sh_slots[sid].ref_count, __ATOMIC_ACQUIRE) > 0u);
+                const bool t1_ready = (ec->ready_words != NULL &&
+                                       atomic_load_explicit(&ec->ready_words[sid], memory_order_acquire) == 1u);
                 if (s->expert_key == key && s->in_flight == 0u &&
                     s->needs_dmabuf_sync == 0u && s->is_staging == 0u &&
-                    !sh_busy && s->dmabuf_fd >= 0 && s->host_ptr != NULL) {
+                    !sh_busy && t1_ready && s->dmabuf_fd >= 0 && s->host_ptr != NULL) {
                     out_info[e].t2_slot_id  = Q4_ECACHE_GPU_SLOT_T1_BIT | sid;
                     out_info[e].weights_ptr = s->host_ptr;
                     out_info[e].eligible    = true;
