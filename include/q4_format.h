@@ -1327,6 +1327,64 @@ static inline uint32_t q4_layer_is_qsa(uint64_t qsa_layer_mask, uint32_t layer_i
     return (uint32_t)((qsa_layer_mask >> layer_id) & 1ULL);
 }
 
+/* NVIDIA/Model-Optimizer#3949: Fail-closed DFlash2 tap-layer-ID validation.
+ * Enforces strictly ascending, distinct, in-bounds target layer IDs so an
+ * unsorted or out-of-range drafter header can never silently collapse acceptance.
+ * For Q4_DF_TAP_BLOCK_INPUT (1), the engine captures mixed input of layer (id + 1),
+ * so every tap id MUST satisfy (id + 1u) < model_num_layers. */
+static inline int q4_dflash2_validate_tap_layers_raw(const uint32_t *tap_ids,
+                                                     uint32_t n_taps,
+                                                     uint32_t tap_style,
+                                                     uint32_t model_num_layers) {
+    if (!tap_ids || n_taps == 0u || n_taps > 8u || model_num_layers == 0u) {
+        return -1;
+    }
+    if (tap_style != Q4_DF_TAP_BLOCK_OUTPUT && tap_style != Q4_DF_TAP_BLOCK_INPUT) {
+        return -1;
+    }
+    if (tap_style == Q4_DF_TAP_BLOCK_INPUT && model_num_layers < 2u) {
+        return -1;
+    }
+    const uint32_t max_id_excl = (tap_style == Q4_DF_TAP_BLOCK_INPUT)
+                               ? (model_num_layers - 1u)
+                               : model_num_layers;
+    for (uint32_t i = 0u; i < n_taps; i++) {
+        if (tap_ids[i] >= max_id_excl) {
+            return -1;
+        }
+        if (i > 0u && tap_ids[i] <= tap_ids[i - 1u]) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int q4_dflash2_validate_tap_layers(const q4_dflash2_header_t *hdr,
+                                                 uint32_t model_num_layers) {
+    if (!hdr) return -1;
+    return q4_dflash2_validate_tap_layers_raw(hdr->target_layer_ids,
+                                              hdr->n_target_layers,
+                                              hdr->tap_style,
+                                              model_num_layers);
+}
+
+/* Exact 1:1 trained-vs-captured DFlash2 tap layer ID parity check (Model-Optimizer#3949). */
+static inline int q4_dflash2_tap_layers_match(const uint32_t *trained_ids,
+                                              uint32_t n_trained,
+                                              const uint32_t *captured_ids,
+                                              uint32_t n_captured) {
+    if (!trained_ids || !captured_ids || n_trained == 0u || n_trained > 8u ||
+        n_trained != n_captured) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < n_trained; i++) {
+        if (trained_ids[i] != captured_ids[i]) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 #undef Q4_FMT_STATIC_ASSERT
 
 #ifdef __cplusplus

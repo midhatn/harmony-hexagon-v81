@@ -1116,7 +1116,7 @@ bool q4_aud_meta_get_f32(const char *json, const char *key, float *out_val) {
     if (!v || !out_val) return false;
     char *endp = NULL;
     float val = strtof(v, &endp);
-    if (!endp || endp == v) return false;
+    if (!endp || endp == v || !isfinite(val)) return false;
     *out_val = val;
     return true;
 }

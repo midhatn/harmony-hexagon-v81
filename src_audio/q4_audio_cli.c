@@ -354,7 +354,13 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "--tts-style") == 0 || strcmp(argv[i], "--tts-voice") == 0) && i + 1 < argc) {
             tts_style = argv[++i];
         } else if ((strcmp(argv[i], "--speed") == 0 || strcmp(argv[i], "--tts-speed") == 0) && i + 1 < argc) {
-            speed = strtof(argv[++i], NULL);
+            const char *arg = argv[++i];
+            char *ep = NULL;
+            speed = strtof(arg, &ep);
+            if (!ep || ep == arg || *ep != '\0' || !(speed > 0.0f) || !isfinite(speed)) {
+                fprintf(stderr, "Invalid --speed value '%s' (must be finite > 0)\n", arg);
+                return 2;
+            }
             speed_set = true;
         } else if ((strcmp(argv[i], "--steps") == 0 || strcmp(argv[i], "--tts-steps") == 0) && i + 1 < argc) {
             steps = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -362,7 +368,13 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--out-sr") == 0 && i + 1 < argc) {
             out_sr = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--eot-thresh") == 0 && i + 1 < argc) {
-            eot_thresh = strtof(argv[++i], NULL);
+            const char *arg = argv[++i];
+            char *ep = NULL;
+            eot_thresh = strtof(arg, &ep);
+            if (!ep || ep == arg || *ep != '\0' || !(eot_thresh >= 0.0f && eot_thresh <= 1.0f) || !isfinite(eot_thresh)) {
+                fprintf(stderr, "Invalid --eot-thresh value '%s' (must be finite in [0, 1])\n", arg);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--midpoint") == 0) {

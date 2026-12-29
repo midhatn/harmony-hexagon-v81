@@ -1115,7 +1115,15 @@ static void test_v30_vad_sway_and_tiled_gemm(void) {
           "Tiled 8x8 M-batched q4_aud_gemm_q8_0 & q4_aud_gemm_q4_0 parity vs GEMV (aligned + odd tails)");
 }
 
-static bool build_mini_cohere2_q4aud_ex(const char *path, uint32_t subsampling_factor, bool add_aux_ctc) {
+static bool build_mini_cohere2_q4aud_opts(const char *path,
+                                          uint32_t subsampling_factor,
+                                          bool add_aux_ctc,
+                                          float preemphasis,
+                                          float max_audio_clip_s,
+                                          float overlap_chunk_second,
+                                          float rms_norm_eps,
+                                          float rope_theta,
+                                          float enc_ff_scale) {
     mock_q4au_t m;
     memset(&m, 0, sizeof(m));
     m.model_kind  = Q4_AUD_MODEL_COHERE_ASR2;
@@ -1126,19 +1134,20 @@ static bool build_mini_cohere2_q4aud_ex(const char *path, uint32_t subsampling_f
     m.hop_length  = 160u;
     char meta_buf[1024];
     snprintf(meta_buf, sizeof(meta_buf),
-        "{\"model_type\":\"cohere_asr_v2\",\"win_length\":400,\"preemphasis\":0.97,"
-        "\"max_audio_clip_s\":5.0,\"overlap_chunk_second\":1.0,"
+        "{\"model_type\":\"cohere_asr_v2\",\"win_length\":400,\"preemphasis\":%.6g,"
+        "\"max_audio_clip_s\":%.6g,\"overlap_chunk_second\":%.6g,"
         "\"subsampling_factor\":%u,\"subsampling_conv_ch\":8,"
         "\"enc_layers\":2,\"enc_dim\":64,\"enc_heads\":4,\"enc_ffn_dim\":128,"
-        "\"enc_conv_kernel\":9,\"enc_ff_scale\":0.5,"
+        "\"enc_conv_kernel\":9,\"enc_ff_scale\":%.6g,"
         "\"dec_layers\":2,\"dec_dim\":64,\"dec_heads\":4,\"dec_kv_heads\":2,"
         "\"dec_ca_kv_heads\":4,\"dec_head_dim\":16,\"dec_ffn_dim\":128,"
-        "\"vocab_size\":16,\"max_length\":12,\"rms_norm_eps\":2.44140625e-10,\"rope_theta\":10000.0,"
+        "\"vocab_size\":16,\"max_length\":12,\"rms_norm_eps\":%.10g,\"rope_theta\":%.6g,"
         "\"nospeech_id\":1,\"pad_id\":2,\"eos_id\":3,\"bos_id\":4,\"startoftranscript_id\":4,"
         "\"pnc_id\":5,\"nopnc_id\":6,\"startofcontext_id\":7,\"unklang_id\":8,"
         "\"ar_id\":9,\"en_id\":10,\"verbatim_id\":11,\"clean_id\":12,\"decoder_start_id\":13,"
         "\"lang_ids\":{\"ar\":9,\"en\":10,\"fr\":11}}",
-        subsampling_factor);
+        (double)preemphasis, (double)max_audio_clip_s, (double)overlap_chunk_second,
+        subsampling_factor, (double)enc_ff_scale, (double)rms_norm_eps, (double)rope_theta);
     m.meta_json = meta_buf;
     /* SentencePiece JSON string array vocab (16 tokens, U+2581 = \xe2\x96\x81) */
     m.vocab_utf8 =
@@ -1308,6 +1317,11 @@ static bool build_mini_cohere2_q4aud_ex(const char *path, uint32_t subsampling_f
     bool written = ok && mock_q4au_write(&m, path);
     mock_q4au_free(&m);
     return written;
+}
+
+static bool build_mini_cohere2_q4aud_ex(const char *path, uint32_t subsampling_factor, bool add_aux_ctc) {
+    return build_mini_cohere2_q4aud_opts(path, subsampling_factor, add_aux_ctc,
+                                         0.97f, 5.0f, 1.0f, 2.44140625e-10f, 10000.0f, 0.5f);
 }
 
 static bool build_mini_cohere2_q4aud(const char *path) {
@@ -5826,6 +5840,73 @@ static void test_v42_issue_301_audio_regressions(void) {
     const int rt3 = q4_tts_supertonic3_resample_f32(sample, (size_t)1u << 28, 1u, UINT32_MAX, &out_p, &out_n);
     CHECK(rt1 == Q4_AUD_ERR_OOM && rt2 == Q4_AUD_ERR_OOM && rt3 == Q4_AUD_ERR_OOM && out_p == NULL,
           "#301[P2] q4_tts_supertonic3_resample_f32 rejects uint64_t & size_t allocation wraps");
+
+    /* 16d. whisper.cpp#4283: q4_aud_meta_get_f32 & Cohere2 overlap/clip NaN/Inf/negative guards */
+    {
+        float v = 42.0f;
+        CHECK(!q4_aud_meta_get_f32("{\"overlap_chunk_second\":nan}", "overlap_chunk_second", &v) && v == 42.0f,
+              "whisper#4283 q4_aud_meta_get_f32 rejects NaN without mutating output");
+        CHECK(!q4_aud_meta_get_f32("{\"overlap_chunk_second\":inf}", "overlap_chunk_second", &v) && v == 42.0f,
+              "whisper#4283 q4_aud_meta_get_f32 rejects +Inf without mutating output");
+        CHECK(!q4_aud_meta_get_f32("{\"overlap_chunk_second\":-inf}", "overlap_chunk_second", &v) && v == 42.0f,
+              "whisper#4283 q4_aud_meta_get_f32 rejects -Inf without mutating output");
+        CHECK(!q4_aud_meta_get_f32("{\"overlap_chunk_second\":1e999}", "overlap_chunk_second", &v) && v == 42.0f,
+              "whisper#4283 q4_aud_meta_get_f32 rejects overflow HUGE_VALF without mutating output");
+        CHECK(q4_aud_meta_get_f32("{\"overlap_chunk_second\":2.5}", "overlap_chunk_second", &v) &&
+              fabsf(v - 2.5f) < 1e-6f,
+              "whisper#4283 q4_aud_meta_get_f32 preserves valid finite float");
+
+        /* Hostile negative/out-of-range float metadata in Cohere2 containers:
+         * Case A: max_audio_clip_s=1.5s, overlap=-2.5s, negative preemphasis/eps/rope_theta/ff_scale
+         *         exercising the multi-chunk splitter on a 2.5s clip (must NOT wrap negative overlap!).
+         * Case B: max_audio_clip_s=-5.0s, overlap=9999.0s, preemphasis=1.5f on a 0.25s clip. */
+        char bad_path_a[256], bad_path_b[256];
+        snprintf(bad_path_a, sizeof(bad_path_a), "/tmp/q4_test_whisper4283_coh2a_%d.q4aud", (int)getpid());
+        snprintf(bad_path_b, sizeof(bad_path_b), "/tmp/q4_test_whisper4283_coh2b_%d.q4aud", (int)getpid());
+        bool built_a = build_mini_cohere2_q4aud_opts(bad_path_a, 8u, false,
+                                                     -2.0f, 1.5f, -2.5f, -1.0f, -10.0f, -1.0f);
+        bool built_b = build_mini_cohere2_q4aud_opts(bad_path_b, 8u, false,
+                                                     1.5f, -5.0f, 9999.0f, 0.0f, 0.0f, 0.0f);
+        q4_asr_ctx_t *asr_a = NULL, *asr_b = NULL;
+        char errb[256] = {0};
+        const int rca = built_a ? q4_asr_open(bad_path_a, true, 2, &asr_a, errb, sizeof(errb)) : Q4_AUD_ERR_IO;
+        const int rcb = built_b ? q4_asr_open(bad_path_b, true, 2, &asr_b, errb, sizeof(errb)) : Q4_AUD_ERR_IO;
+        CHECK(built_a && rca == Q4_AUD_OK && asr_a != NULL &&
+              built_b && rcb == Q4_AUD_OK && asr_b != NULL,
+              "whisper#4283 Cohere2 opens hostile negative/out-of-range float metadata cleanly");
+        if (asr_a) {
+            const size_t n_25s = 16000u * 2u + 8000u;
+            int16_t *pcm = (int16_t *)calloc(n_25s, sizeof(int16_t));
+            if (pcm) {
+                for (size_t i = 0u; i < n_25s; i++) {
+                    pcm[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 350.0 * i / 16000.0)) * 32767.0f);
+                }
+                q4_asr_result_t ra;
+                memset(&ra, 0, sizeof(ra));
+                const int trc = q4_asr_transcribe_pcm16(asr_a, pcm, n_25s, 16000u, "en", &ra);
+                CHECK(trc == Q4_AUD_OK && ra.text != NULL && ra.text[0] != '\0',
+                      "whisper#4283 Cohere2 multi-chunk split sanitizes negative overlap_chunk_second without UB/wrap");
+                q4_asr_result_free(&ra);
+                free(pcm);
+            }
+            q4_asr_close(asr_a);
+        }
+        if (asr_b) {
+            int16_t pcm_s[4000];
+            for (size_t i = 0u; i < 4000u; i++) {
+                pcm_s[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0)) * 32767.0f);
+            }
+            q4_asr_result_t rb;
+            memset(&rb, 0, sizeof(rb));
+            const int trc = q4_asr_transcribe_pcm16(asr_b, pcm_s, 4000u, 16000u, "en", &rb);
+            CHECK(trc == Q4_AUD_OK && rb.text != NULL && strcmp(rb.text, "Harmony!") == 0,
+                  "whisper#4283 Cohere2 sanitizes negative max_audio_clip_s, huge overlap & out-of-range preemphasis");
+            q4_asr_result_free(&rb);
+            q4_asr_close(asr_b);
+        }
+        unlink(bad_path_a);
+        unlink(bad_path_b);
+    }
 }
 
 int main(void) {

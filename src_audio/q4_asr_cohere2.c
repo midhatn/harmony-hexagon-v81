@@ -2918,7 +2918,28 @@ int q4_asr_cohere2_open_from_file(q4_audio_file_t *f,
     if (c->dec_kv_heads == 0u || c->dec_kv_heads > c->dec_heads) c->dec_kv_heads = c->dec_heads;
     if (c->dec_ca_kv_heads == 0u || c->dec_ca_kv_heads > c->dec_heads) c->dec_ca_kv_heads = c->dec_heads;
     if (c->enc_conv_kernel == 0u || (c->enc_conv_kernel & 1u) == 0u) c->enc_conv_kernel = 9u;
-    if (c->max_audio_clip_s < 1.0f) c->max_audio_clip_s = 35.0f;
+    /* whisper.cpp#4283: reject NaN/Inf/negative/out-of-range float metadata fail-closed */
+    if (!(c->max_audio_clip_s >= 1.0f) || !isfinite(c->max_audio_clip_s) || c->max_audio_clip_s > 600.0f) {
+        c->max_audio_clip_s = 35.0f;
+    }
+    if (!(c->overlap_chunk_second >= 0.0f) || !isfinite(c->overlap_chunk_second)) {
+        c->overlap_chunk_second = 5.0f;
+    }
+    if (c->overlap_chunk_second > c->max_audio_clip_s * 0.5f) {
+        c->overlap_chunk_second = c->max_audio_clip_s * 0.5f;
+    }
+    if (!(c->preemphasis >= 0.0f) || c->preemphasis >= 1.0f || !isfinite(c->preemphasis)) {
+        c->preemphasis = 0.97f;
+    }
+    if (!(c->rms_norm_eps > 0.0f) || c->rms_norm_eps > 1.0f || !isfinite(c->rms_norm_eps)) {
+        c->rms_norm_eps = 2.44140625e-10f;
+    }
+    if (!(c->rope_theta > 0.0f) || !isfinite(c->rope_theta)) {
+        c->rope_theta = 10000.0f;
+    }
+    if (!(c->enc_ff_scale > 0.0f) || !isfinite(c->enc_ff_scale)) {
+        c->enc_ff_scale = 0.5f;
+    }
 
     const q4_audio_tensor_entry_t *ctc_w = NULL;
     coh2_find_aux_ctc(f, &ctc_w, NULL);
@@ -3373,8 +3394,14 @@ int q4_asr_cohere2_transcribe_f32(q4_asr_cohere2_ctx_t *ctx,
         pcm_use = sanitized_owned;
     }
 
-    const size_t max_clip = (size_t)llround((double)c->max_audio_clip_s * (double)c->sample_rate);
-    const double search_s = (c->overlap_chunk_second > 10.0f) ? (double)c->overlap_chunk_second : 10.0;
+    const double clip_s = (isfinite(c->max_audio_clip_s) && c->max_audio_clip_s >= 1.0f &&
+                           c->max_audio_clip_s <= 600.0f)
+                        ? (double)c->max_audio_clip_s : 35.0;
+    const double ov_s   = (isfinite(c->overlap_chunk_second) && c->overlap_chunk_second >= 0.0f)
+                        ? (double)c->overlap_chunk_second : 5.0;
+    const size_t max_clip = (size_t)llround(clip_s * (double)c->sample_rate);
+    double search_s = (ov_s > 10.0) ? ov_s : 10.0;
+    if (search_s > clip_s * 0.5) search_s = clip_s * 0.5;
     const size_t search_w = (size_t)llround(search_s * (double)c->sample_rate);
 
     size_t acc_cap = 256u;
