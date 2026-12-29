@@ -2641,18 +2641,18 @@ int q4_mb_serve_embd_fetch(q4_engram_ctx_t *engram, q4_miss_mailbox_t *mb) {
 /* ============================================================================
  * Persistent SPSC IPC Ring Submit + Concurrent Miss-Mailbox / KV / EmbD Pump
  * Used by BOTH live Hexagon DSP AND in-process unit-test loopback!
+ * Wave C1 (v4.2.1): Split into non-blocking submit + completion pump so
+ * fused OP=19 overlaps host timings & HTTP SSE streaming with Hexagon DSP!
  * ============================================================================ */
-int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
-                                     q4_expert_cache_t *ec,
-                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
-                                     q4_engram_ctx_t *engram,
-                                     const q4_cmd_t *cmd,
-                                     q4_cpl_t *out_cpl,
-                                     _Atomic bool *abort_flag,
-                                     const _Atomic bool *loop_exited,
-                                     const _Atomic int *loop_rc,
-                                     uint64_t timeout_ms) {
-    if (!ring || !cmd) return Q4_ERR_INVALID_ARG;
+int q4_ipc_ring_submit_async(q4_ipc_ring_t *ring,
+                             const q4_cmd_t *cmd,
+                             _Atomic bool *abort_flag,
+                             const _Atomic bool *loop_exited,
+                             const _Atomic int *loop_rc,
+                             uint64_t timeout_ms,
+                             uint64_t *out_seq) {
+    if (!ring || !cmd || !out_seq) return Q4_ERR_INVALID_ARG;
+    *out_seq = 0ULL;
     if (loop_exited && atomic_load_explicit(loop_exited, memory_order_acquire)) {
         int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
         fprintf(stderr, "[q4-npu] DSP ring already exited (op=%u ring_loop_rc=0x%x dsp_state=%u)\n",
@@ -2687,6 +2687,24 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
     q4_arm64_dsb_osh();
     __atomic_store_n(&ring->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
     q4_arm64_dsb_osh();
+    *out_seq = slot_cmd.seq;
+    return Q4_OK;
+}
+
+int q4_ipc_ring_wait_completion_full(q4_ipc_ring_t *ring,
+                                     q4_expert_cache_t *ec,
+                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                     q4_engram_ctx_t *engram,
+                                     uint64_t expected_seq,
+                                     uint32_t opcode,
+                                     q4_cpl_t *out_cpl,
+                                     _Atomic bool *abort_flag,
+                                     const _Atomic bool *loop_exited,
+                                     const _Atomic int *loop_rc,
+                                     uint64_t timeout_ms) {
+    if (!ring || expected_seq == 0ULL) return Q4_ERR_INVALID_ARG;
+    uint64_t t0_ns = q4_now_ns();
+    uint64_t limit_ns = (timeout_ms ? timeout_ms : 15000ULL) * 1000000ULL;
 
     /* Wait for matching completion while immediately servicing DSP miss_mb (MoE & 1M KV).
      * #1038: Prioritize blocked DSP demand miss_mb & step completion FIRST; run lock-free
@@ -2723,7 +2741,7 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
             q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
             __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
             q4_arm64_dsb_osh();
-            if (c.seq == slot_cmd.seq) {
+            if (c.seq == expected_seq) {
                 if (ec) {
                     q4_ecache_release_dma40_pins(ec);
                 }
@@ -2753,7 +2771,7 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
                 ctail++;
                 __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
                 q4_arm64_dsb_osh();
-                if (c.seq == slot_cmd.seq) {
+                if (c.seq == expected_seq) {
                     if (ec) q4_ecache_release_dma40_pins(ec);
                     if (out_cpl) *out_cpl = c;
                     return c.status;
@@ -2761,7 +2779,7 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
             }
             int lrc = loop_rc ? atomic_load_explicit(loop_rc, memory_order_acquire) : 0;
             fprintf(stderr, "[q4-npu] DSP ring loop exited (op=%u ring_loop_rc=0x%x dsp_state=%u)\n",
-                    slot_cmd.opcode, (unsigned)lrc,
+                    opcode, (unsigned)lrc,
                     __atomic_load_n(&ring->dsp_state, __ATOMIC_ACQUIRE));
             return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
         }
@@ -2769,7 +2787,7 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
             int lrc = atomic_load_explicit(loop_rc, memory_order_acquire);
             if (lrc != 0) {
                 fprintf(stderr, "[q4-npu] DSP ring loop error (op=%u ring_loop_rc=0x%x dsp_state=%u)\n",
-                        slot_cmd.opcode, (unsigned)lrc,
+                        opcode, (unsigned)lrc,
                         __atomic_load_n(&ring->dsp_state, __ATOMIC_ACQUIRE));
                 return ((unsigned)lrc == 0x8000040du) ? Q4_ERR_WATCHDOG : Q4_ERR_INTERNAL;
             }
@@ -2792,6 +2810,23 @@ int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
             }
         }
     }
+}
+
+int q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
+                                     q4_expert_cache_t *ec,
+                                     q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                     q4_engram_ctx_t *engram,
+                                     const q4_cmd_t *cmd,
+                                     q4_cpl_t *out_cpl,
+                                     _Atomic bool *abort_flag,
+                                     const _Atomic bool *loop_exited,
+                                     const _Atomic int *loop_rc,
+                                     uint64_t timeout_ms) {
+    uint64_t seq = 0ULL;
+    int rc = q4_ipc_ring_submit_async(ring, cmd, abort_flag, loop_exited, loop_rc, timeout_ms, &seq);
+    if (rc != Q4_OK) return rc;
+    return q4_ipc_ring_wait_completion_full(ring, ec, kv_mb_ctx, engram, seq, cmd->opcode,
+                                            out_cpl, abort_flag, loop_exited, loop_rc, timeout_ms);
 }
 
 int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
@@ -3030,6 +3065,17 @@ static void dmabuf_sync_dir(int fd, bool is_write) {
 #else
     (void)fd; (void)is_write;
 #endif
+}
+
+static inline void fb_sync_or_dsb(bool no_dmabuf_sync, int fd, bool is_write) {
+    if (!no_dmabuf_sync && fd >= 0) dmabuf_sync_dir(fd, is_write);
+    else q4_arm64_dsb_osh();
+}
+
+static bool fb_env_truthy(const char *name) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0' && strcmp(v, "0") != 0 &&
+            strcmp(v, "false") != 0 && strcmp(v, "off") != 0);
 }
 
 /* ============================================================================
@@ -8236,6 +8282,7 @@ struct q4_engine {
     _Atomic bool        ace_ar_auto_latched;
     _Atomic uint8_t     ace_ar_prev_lead;
     q4_cecar_cfg_t      cecar_cfg;
+    bool                cecar_host_only_auto;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
     bool                     hist_has_visual;
@@ -9419,9 +9466,13 @@ static void *dsp_ring_worker_fn(void *arg) {
     return NULL;
 }
 
-static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
-                           q4_cpl_t *out_cpl, uint64_t timeout_ms) {
-    if (!eng || !eng->ring || !cmd) return Q4_ERR_INVALID_ARG;
+static int eng_ring_submit_async(q4_engine_t *eng, const q4_cmd_t *cmd,
+                                 uint64_t timeout_ms, uint64_t *out_seq,
+                                 uint64_t *out_t0_ns, void **out_owned_adpf) {
+    if (out_seq) *out_seq = 0ULL;
+    if (out_t0_ns) *out_t0_ns = 0ULL;
+    if (out_owned_adpf) *out_owned_adpf = NULL;
+    if (!eng || !eng->ring || !cmd || !out_seq) return Q4_ERR_INVALID_ARG;
     if (atomic_load_explicit(&eng->ring_loop_exited, memory_order_acquire)) {
         int lrc = atomic_load_explicit(&eng->ring_loop_rc, memory_order_acquire);
         fprintf(stderr, "[q4-npu] DSP ring already exited (op=%u ring_loop_rc=0x%x)\n",
@@ -9444,9 +9495,36 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
     }
 
     const uint64_t t_sub0 = q4_now_ns();
-    int rc = q4_ipc_ring_submit_and_pump_full(
+    int rc = q4_ipc_ring_submit_async(
+        eng->ring, cmd, &eng->abort_flag,
+        &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms, out_seq);
+    if (rc != Q4_OK) {
+        pthread_mutex_lock(&eng->ring_mu);
+        if (eng->ring_active_waiters > 0u) eng->ring_active_waiters--;
+        const uint32_t rem_waiters = eng->ring_active_waiters;
+        pthread_mutex_unlock(&eng->ring_mu);
+        if (owned_adpf || rem_waiters == 0u) {
+            pthread_mutex_lock(&eng->stat_mu);
+            if (eng->adpf && eng->owns_adpf && rem_waiters == 0u) {
+                q4_adpf_hint_end_work(eng->adpf);
+            }
+            pthread_mutex_unlock(&eng->stat_mu);
+        }
+        return rc;
+    }
+    if (out_t0_ns) *out_t0_ns = t_sub0;
+    if (out_owned_adpf) *out_owned_adpf = (void *)owned_adpf;
+    return Q4_OK;
+}
+
+static int eng_ring_wait_async(q4_engine_t *eng, uint64_t expected_seq,
+                               uint32_t opcode, uint64_t t_sub0,
+                               void *owned_adpf_v, q4_cpl_t *out_cpl,
+                               uint64_t timeout_ms) {
+    if (!eng || !eng->ring || expected_seq == 0ULL) return Q4_ERR_INVALID_ARG;
+    int rc = q4_ipc_ring_wait_completion_full(
         eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL, eng->engram,
-        cmd, out_cpl, &eng->abort_flag,
+        expected_seq, opcode, out_cpl, &eng->abort_flag,
         &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms);
     const int64_t dur_ns = (int64_t)(q4_now_ns() - t_sub0);
     if (dur_ns >= 0) {
@@ -9458,6 +9536,7 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
     const uint32_t rem_waiters = eng->ring_active_waiters;
     pthread_mutex_unlock(&eng->ring_mu);
 
+    q4_adpf_hint_t *owned_adpf = (q4_adpf_hint_t *)owned_adpf_v;
     if (owned_adpf || rem_waiters == 0u) {
         pthread_mutex_lock(&eng->stat_mu);
         if (eng->adpf && eng->owns_adpf) {
@@ -9471,6 +9550,16 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
         pthread_mutex_unlock(&eng->stat_mu);
     }
     return rc;
+}
+
+static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
+                           q4_cpl_t *out_cpl, uint64_t timeout_ms) {
+    uint64_t seq = 0ULL;
+    uint64_t t_sub0 = 0ULL;
+    void *owned_adpf = NULL;
+    int rc = eng_ring_submit_async(eng, cmd, timeout_ms, &seq, &t_sub0, &owned_adpf);
+    if (rc != Q4_OK) return rc;
+    return eng_ring_wait_async(eng, seq, cmd->opcode, t_sub0, owned_adpf, out_cpl, timeout_ms);
 }
 
 static void log_ring_diag(const q4_engine_t *eng, const char *op, int prc, int cpl_st) {
@@ -11975,6 +12064,28 @@ static bool eng_dsp_is_quiescent(q4_engine_t *eng) {
     (void)eng;
     return true;
 }
+static int eng_ring_submit_async(q4_engine_t *eng, const q4_cmd_t *cmd,
+                                 uint64_t timeout_ms, uint64_t *out_seq,
+                                 uint64_t *out_t0_ns, void **out_owned_adpf) {
+    if (out_seq) *out_seq = 0ULL;
+    if (out_t0_ns) *out_t0_ns = q4_now_ns();
+    if (out_owned_adpf) *out_owned_adpf = NULL;
+    if (!eng || !eng->ring || !cmd || !out_seq) return Q4_ERR_INVALID_ARG;
+    return q4_ipc_ring_submit_async(eng->ring, cmd, &eng->abort_flag, NULL, NULL,
+                                    timeout_ms, out_seq);
+}
+static int eng_ring_wait_async(q4_engine_t *eng, uint64_t expected_seq,
+                               uint32_t opcode, uint64_t t_sub0,
+                               void *owned_adpf_v, q4_cpl_t *out_cpl,
+                               uint64_t timeout_ms) {
+    (void)t_sub0;
+    (void)owned_adpf_v;
+    if (!eng || !eng->ring || expected_seq == 0ULL) return Q4_ERR_INVALID_ARG;
+    return q4_ipc_ring_wait_completion_full(eng->ring, eng->ecache,
+                                            eng->kv_paged ? &eng->kv_mb_ctx : NULL,
+                                            eng->engram, expected_seq, opcode, out_cpl,
+                                            &eng->abort_flag, NULL, NULL, timeout_ms);
+}
 static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
                            q4_cpl_t *out_cpl, uint64_t timeout_ms) {
     if (!eng || !eng->ring || !cmd) return Q4_ERR_INVALID_ARG;
@@ -13649,6 +13760,20 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             if (eng->ecache) {
                 q4_ecache_set_tier2_mode(eng->ecache, eng->cfg.tier2_mode);
                 q4_ecache_set_dmabuf_sync(eng->ecache, !local.no_dmabuf_sync);
+                /* Wave C1 (v4.2.1): Propagate verified SM8850 128B IOCOHERENT canary to engine
+                 * cfg.no_dmabuf_sync & kv_mb_ctx (keeps DSP q4_dcache_* intact & dsb osh active;
+                 * strictly fail-closed on Q4_FORCE_DMABUF_SYNC=1 / Q4_IOCOHERENT_CANARY=0!). */
+                if (!eng->cfg.no_dmabuf_sync &&
+                    !fb_env_truthy("Q4_FORCE_DMABUF_SYNC") &&
+                    q4_ecache_is_canary_iocoherent(eng->ecache)) {
+                    eng->cfg.no_dmabuf_sync       = true;
+                    eng->kv_mb_ctx.no_dmabuf_sync = true;
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] canary_iocoherent PASS -> auto eng->cfg.no_dmabuf_sync=1 "
+                                "(DSP q4_dcache_* intact; dsb osh active; override: Q4_FORCE_DMABUF_SYNC=1)\n");
+                    }
+                }
                 q4_ecache_set_prefill_cold_admit(eng->ecache, local.prefill_cold_admit);
                 if (local.prefetch_experts > 0) {
                     q4_ecache_set_prefetch(eng->ecache, local.prefetch_experts);
@@ -13795,13 +13920,27 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 !q4_ecache_is_all_pinned(eng->ecache)) {
                 q4_cecar_cfg_t cecar_cfg;
                 if (q4_cecar_cfg_from_env(&cecar_cfg)) {
-                    eng->cecar_cfg = cecar_cfg;
+                    eng->cecar_cfg            = cecar_cfg;
+                    eng->cecar_host_only_auto = false;
                     q4_ecache_set_cecar_cfg(eng->ecache, &cecar_cfg);
                     if (local.verbose) {
                         fprintf(stderr,
                                 "[q4-npu] cecar: opt-in mode=%u beta=%.3f kappa=%.2f\n",
                                 (unsigned)cecar_cfg.mode,
                                 (double)cecar_cfg.beta, (double)cecar_cfg.kappa);
+                    }
+                } else if (q4_engine_is_ufs_spill_mode(eng) &&
+                           !q4_cecar_env_explicitly_disabled()) {
+                    /* Wave C1 (v4.2.1): Auto-enable lossless host eviction-only PD-LRU (kappa=2.5)
+                     * on constrained 8 GB UFS spill while keeping eng->cecar_cfg=OFF and
+                     * Q4_ACE_SKIP=OFF (0-ULP DSP routing, 0.000% Sacred Quran/all-language drift!). */
+                    q4_cecar_cfg_pdlru(&cecar_cfg, Q4_CECAR_PDLRU_KAPPA25);
+                    q4_ecache_set_cecar_cfg(eng->ecache, &cecar_cfg);
+                    eng->cecar_host_only_auto = true;
+                    if (local.verbose) {
+                        fprintf(stderr,
+                                "[q4-npu] cecar: auto host eviction-only PD-LRU (kappa=%.2f, 0%% routing drift; override: Q4_CECAR_MODE=0)\n",
+                                (double)cecar_cfg.kappa);
                     }
                 }
             }
@@ -21586,7 +21725,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 ple_synced = true;
             }
         }
-        if (!eng->cfg.no_dmabuf_sync && active_sync_fd >= 0) dmabuf_sync_dir(active_sync_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, active_sync_fd, true);
 
         const bool eff_taps_local = (capture_taps && verify_nomut && taps_dsp_local &&
                                      eng->has_df_mapped && !eng->spec_fused_unsupported &&
@@ -21647,7 +21786,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                     memcpy(eng->io_scratch_host + eng->io_lo.ple_emb_off,
                            eng_buf, (size_t)n_tok * Q4_PLE_TOTAL_DIM * sizeof(float));
                 }
-                if (!eng->cfg.no_dmabuf_sync && active_sync_fd >= 0) dmabuf_sync_dir(active_sync_fd, true);
+                fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, active_sync_fd, true);
                 ple_synced = true;
             }
 
@@ -21771,7 +21910,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 out_greedy_toks[0] = (int32_t)last_cpl.out_val[3];
             } else {
                 /* Older pre-Wave-9 DSP skeleton multi-row fallback via out_tokens (io_ctrl or io_scratch) */
-                if (!eng->cfg.no_dmabuf_sync && active_sync_fd >= 0) dmabuf_sync_dir(active_sync_fd, false);
+                fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, active_sync_fd, false);
                 const uint32_t *ot = use_io_ctrl
                                    ? eng->io_ctrl_host->out_tokens
                                    : (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
@@ -21780,7 +21919,7 @@ static int engine_forward_impl(q4_engine_t *eng,
                 }
             }
         } else if (out_logits && out_rows > 0) {
-            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
             memcpy(out_logits, eng->io_scratch_host + eng->io_lo.logits_out_off,
                    (size_t)out_rows * vocab * sizeof(float));
         }
@@ -25378,6 +25517,8 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
     /* Single 128 KiB pre-sync on io_ctrl_fd ONLY (NEVER 17.0 MiB io_scratch_fd!) */
     if (!tr->no_dmabuf_sync && tr->sync_fd && tr->io_ctrl_fd >= 0) {
         tr->sync_fd(tr->ctx, tr->io_ctrl_fd, true);
+    } else {
+        q4_arm64_dsb_osh();
     }
 
     q4_cmd_t cmd;
@@ -26174,6 +26315,272 @@ int q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
     } else {
         eng->spec_fused_fallback_calls++;
     }
+    return 0;
+}
+
+bool q4_engine_dflash2_commit_and_draft_astra_can_async(const q4_engine_t *eng) {
+    return (eng != NULL &&
+            eng->dsp_ring_active &&
+            eng->ring != NULL &&
+            eng->has_df_mapped &&
+            !eng->spec_fused_unsupported &&
+            eng->io_ctrl_host != NULL &&
+            eng->io_ctrl_dsp != 0ULL &&
+            ((eng->dsp_caps & Q4_DSP_CAP_SPEC_COMMIT_DRAFT) != 0u));
+}
+
+int q4_engine_dflash2_commit_and_draft_astra_begin(q4_engine_t *eng,
+                                                   uint32_t n_keep,
+                                                   uint32_t verify_k,
+                                                   uint32_t pos_start,
+                                                   int32_t next_anchor_tok,
+                                                   uint32_t next_draft_steps,
+                                                   bool taps_dsp_local,
+                                                   bool tree_verify,
+                                                   const uint8_t win_path[8],
+                                                   bool want_astra_tree,
+                                                   bool want_top2,
+                                                   int32_t *out_tok1,
+                                                   int32_t *out_tok2,
+                                                   float *out_p1,
+                                                   float *out_p2,
+                                                   q4_spec_tree_t *out_astra_tree,
+                                                   q4_spec_async_op19_t *out_async) {
+    if (!out_async) return -1;
+    memset(out_async, 0, sizeof(*out_async));
+    out_async->sync_rc = -1;
+    if (!eng || n_keep == 0u || n_keep > 8u || next_draft_steps > Q4_DF_MAX_DRAFT) return -1;
+    if (tree_verify && !win_path) return -1;
+
+    out_async->n_keep           = n_keep;
+    out_async->verify_k         = verify_k;
+    out_async->pos_start        = pos_start;
+    out_async->next_anchor_tok  = next_anchor_tok;
+    out_async->next_draft_steps = next_draft_steps;
+    out_async->taps_dsp_local   = taps_dsp_local;
+    out_async->tree_verify      = tree_verify;
+    out_async->want_astra_tree  = want_astra_tree;
+    out_async->want_top2        = want_top2;
+    if (tree_verify) memcpy(out_async->win_path, win_path, n_keep);
+
+    if (!q4_engine_dflash2_commit_and_draft_astra_can_async(eng)) {
+        out_async->sync_rc = q4_engine_dflash2_commit_and_draft_astra(
+            eng, n_keep, verify_k, pos_start, next_anchor_tok, next_draft_steps,
+            taps_dsp_local, tree_verify, win_path, want_astra_tree, want_top2,
+            out_tok1, out_tok2, out_p1, out_p2, out_astra_tree,
+            &out_async->sync_n_drafted, &out_async->sync_has_top2,
+            &out_async->sync_has_astra, &out_async->sync_used_fused);
+        return out_async->sync_rc;
+    }
+
+    uint32_t extra_flags = 0u;
+    if (eng->cfg.dsp_ref_c_kernels) extra_flags |= Q4_STEP_FLAG_REF_C_KERNELS;
+    if (eng->cfg.nop_perturb)       extra_flags |= Q4_STEP_FLAG_NOP_PERTURB;
+    if (eng->cfg.lm_head_shortlist) extra_flags |= Q4_STEP_FLAG_LM_HEAD_SHORTLIST;
+
+    const bool req_astra = (want_astra_tree && next_draft_steps > 0u &&
+                            ((eng->dsp_caps & Q4_DSP_CAP_ASTRA_TREE_K8) != 0u));
+    const bool req_top2  = (!req_astra && want_top2 && next_draft_steps > 0u);
+    out_async->req_astra = req_astra;
+    out_async->req_top2  = req_top2;
+
+    q4_io_ctrl_slab_t *ioc = eng->io_ctrl_host;
+    ioc->hdr.magic           = Q4_IO_CTRL_MAGIC;
+    ioc->hdr.version         = Q4_IO_CTRL_VER;
+    if (req_top2) ioc->hdr.flags |= Q4_IO_CTRL_FLAG_WANT_TOP2;
+    else          ioc->hdr.flags &= ~Q4_IO_CTRL_FLAG_WANT_TOP2;
+    ioc->hdr.commit_count    = n_keep;
+    ioc->hdr.draft_steps     = next_draft_steps;
+    ioc->hdr.taps_pos_start  = pos_start;
+    ioc->hdr.taps_flags      = (taps_dsp_local ? 1u : 0u) | (tree_verify ? 2u : 0u);
+    ioc->hdr.anchor_token_id = (uint32_t)next_anchor_tok;
+    if (tree_verify) {
+        memset(ioc->hdr.win_path, 0, sizeof(ioc->hdr.win_path));
+        memcpy(ioc->hdr.win_path, win_path, n_keep);
+    }
+    if (next_draft_steps > 0u) {
+        if (eng_spec_load_anchor_bf16(eng, next_anchor_tok, ioc->anchor_embd_bf16) != 0) {
+            return -1;
+        }
+    }
+    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, true);
+
+    if (q4_spec_build_cmd_commit_and_draft_tree(eng->io_ctrl_dsp, n_keep, pos_start,
+                                                next_draft_steps, next_anchor_tok,
+                                                taps_dsp_local, eng->io_ctrl_mask_valid,
+                                                tree_verify,
+                                                tree_verify ? win_path : NULL,
+                                                req_top2, extra_flags, &out_async->cmd) != 0) {
+        return -1;
+    }
+    {
+        const uint32_t next_anchor_pos = (pos_start <= UINT32_MAX - n_keep)
+                                       ? (pos_start + n_keep) : UINT32_MAX;
+        out_async->cmd.arg[7] = (out_async->cmd.arg[7] & ~Q4_DF2_ARG7_SHRINK_B)
+                              | q4_df2_shrink_b_arg7_for_ctx(next_draft_steps, next_anchor_pos,
+                                                             q4_engine_is_ufs_spill_mode(eng));
+    }
+    if (req_astra) {
+        out_async->cmd.arg[7] |= Q4_DF2_ARG7_ASTRA_TREE_K8;
+    }
+    if (next_draft_steps > 0u &&
+        eng->df_gmask_active && eng->df_gmask_active_va != 0ULL &&
+        ((eng->dsp_caps & Q4_DSP_CAP_DF2_GRAMMAR_MASK) != 0u)) {
+        out_async->cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
+        if (eng->df_gmask_pos0_only) {
+            out_async->cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
+        }
+    }
+
+    int s_rc = eng_ring_submit_async(eng, &out_async->cmd, 60000u,
+                                     &out_async->ring_seq,
+                                     &out_async->ring_t0_ns,
+                                     &out_async->ring_owned_adpf);
+    if (s_rc != Q4_OK) {
+        log_dsp_cmd_fail(eng, "Q4_OP_SPEC_COMMIT_AND_DRAFT(async_begin)", &out_async->cmd, s_rc, NULL);
+        return -1;
+    }
+    out_async->in_flight = true;
+    out_async->sync_rc   = 0;
+    return 0;
+}
+
+int q4_engine_dflash2_commit_and_draft_astra_end(q4_engine_t *eng,
+                                                 q4_spec_async_op19_t *async_op,
+                                                 int32_t *out_tok1,
+                                                 int32_t *out_tok2,
+                                                 float *out_p1,
+                                                 float *out_p2,
+                                                 q4_spec_tree_t *out_astra_tree,
+                                                 uint32_t *out_n_drafted,
+                                                 bool *out_has_top2,
+                                                 bool *out_has_astra,
+                                                 bool *out_used_fused) {
+    if (out_n_drafted)  *out_n_drafted  = 0u;
+    if (out_has_top2)   *out_has_top2   = false;
+    if (out_has_astra)  *out_has_astra  = false;
+    if (out_used_fused) *out_used_fused = false;
+    if (!eng || !async_op) return -1;
+
+    if (!async_op->in_flight) {
+        if (async_op->sync_rc == 0) {
+            if (out_n_drafted)  *out_n_drafted  = async_op->sync_n_drafted;
+            if (out_has_top2)   *out_has_top2   = async_op->sync_has_top2;
+            if (out_has_astra)  *out_has_astra  = async_op->sync_has_astra;
+            if (out_used_fused) *out_used_fused = async_op->sync_used_fused;
+        }
+        return async_op->sync_rc;
+    }
+
+    async_op->in_flight = false;
+    q4_cpl_t cpl;
+    memset(&cpl, 0, sizeof(cpl));
+    int prc = eng_ring_wait_async(eng, async_op->ring_seq, async_op->cmd.opcode,
+                                  async_op->ring_t0_ns, async_op->ring_owned_adpf,
+                                  &cpl, 60000u);
+
+    if (prc == Q4_ERR_BAD_OPCODE || cpl.status == Q4_ERR_BAD_OPCODE) {
+        eng->spec_fused_unsupported = true;
+        eng->spec_fused_fallback_calls++;
+        eng_spec_fb_ctx_t fc;
+        memset(&fc, 0, sizeof(fc));
+        fc.eng             = eng;
+        fc.tree_verify     = async_op->tree_verify;
+        fc.want_astra_tree = async_op->want_astra_tree;
+        fc.want_top2       = async_op->want_top2;
+        fc.out_tok2        = out_tok2;
+        fc.out_p2          = out_p2;
+        fc.out_astra_tree  = out_astra_tree;
+        fc.out_has_top2    = out_has_top2;
+        fc.out_has_astra   = out_has_astra;
+        if (async_op->tree_verify) memcpy(fc.win_path, async_op->win_path, async_op->n_keep);
+        return eng_spec_fallback_3op_tree(&fc, async_op->n_keep, async_op->verify_k,
+                                          async_op->pos_start, async_op->next_anchor_tok,
+                                          async_op->next_draft_steps,
+                                          out_tok1, out_p1, out_n_drafted);
+    }
+    if (prc != Q4_OK || cpl.status != Q4_OK) {
+        log_dsp_cmd_fail(eng, "Q4_OP_SPEC_COMMIT_AND_DRAFT(async_end)", &async_op->cmd, prc, &cpl);
+        return -1;
+    }
+
+    if (out_used_fused) *out_used_fused = true;
+    accum_dsp_prof(eng, &cpl.prof);
+    eng_hist_commit_verify(eng, async_op->tree_verify ? async_op->win_path : NULL, async_op->n_keep);
+    eng->kv_pos           = cpl.out_seq_len ? cpl.out_seq_len : (async_op->pos_start + async_op->n_keep);
+    eng->dflash2_kv_pos   = cpl.out_df_ctx_len ? cpl.out_df_ctx_len : (async_op->pos_start + async_op->n_keep);
+    eng->r_trunk_last_idx = async_op->n_keep - 1u;
+    if (async_op->n_keep < async_op->verify_k) eng->rollback_count++;
+    eng->spec_fused_calls++;
+    if (async_op->next_draft_steps == 0u) eng->spec_fused_zero_draft_calls++;
+
+    const uint32_t vocab = eng->hw.vocab_size;
+    if (async_op->next_draft_steps == 0u || cpl.n_out == 0u) {
+        if (out_n_drafted) *out_n_drafted = 0u;
+        return 0;
+    }
+
+    if (async_op->req_astra && out_astra_tree && ((cpl.flags & Q4_CPL_FLAG_ASTRA_TREE) != 0u)) {
+        q4_spec_tree_t atree;
+        if (q4_cpl_extract_astra_tree(&cpl, (uint32_t)async_op->next_anchor_tok,
+                                      Q4_TREE_MAX_NODES, vocab, &atree)) {
+            *out_astra_tree = atree;
+            if (out_has_astra) *out_has_astra = true;
+            uint32_t nd_a = (atree.k_nodes > 1u) ? (atree.k_nodes - 1u) : 0u;
+            for (uint32_t i = 0u; i < nd_a; i++) {
+                if (out_tok1) out_tok1[i] = atree.tokens[1u + i];
+                if (out_p1) {
+                    float p = spec_f16_bits_to_f32(cpl.greedy_top1_f16[i]);
+                    out_p1[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+                }
+            }
+            if (out_n_drafted) *out_n_drafted = nd_a;
+            return 0;
+        }
+    }
+
+    q4_io_ctrl_slab_t *ioc = eng->io_ctrl_host;
+    if (async_op->req_top2 && ((cpl.flags & Q4_CPL_FLAG_DRAFT_TOP2) != 0u)) {
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, false);
+        uint32_t max_n = (cpl.n_out < async_op->next_draft_steps) ? cpl.n_out : async_op->next_draft_steps;
+        uint32_t nd_out = 0u;
+        if (q4_io_ctrl_extract_draft_top2(ioc, max_n, vocab,
+                                          out_tok1, out_tok2, out_p1, out_p2, &nd_out)) {
+            if (out_has_top2) *out_has_top2 = true;
+            if (out_n_drafted) *out_n_drafted = nd_out;
+            return 0;
+        }
+    }
+
+    uint32_t nd_out = 0u;
+    if (q4_cpl_extract_draft_inline(&cpl, async_op->next_draft_steps, vocab,
+                                    out_tok1, out_p1, &nd_out)) {
+        if (out_tok2 && out_tok1) {
+            for (uint32_t i = 0u; i < nd_out; i++) out_tok2[i] = out_tok1[i];
+        }
+        if (out_p2) {
+            for (uint32_t i = 0u; i < nd_out; i++) out_p2[i] = 0.0f;
+        }
+        if (out_n_drafted) *out_n_drafted = nd_out;
+        return 0;
+    }
+
+    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, false);
+    uint32_t n = cpl.n_out;
+    if (n > async_op->next_draft_steps) n = async_op->next_draft_steps;
+    if (n > Q4_DF_MAX_DRAFT)            n = Q4_DF_MAX_DRAFT;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t t = ioc->draft_toks_top1[i];
+        if (t >= vocab) return -1;
+        if (out_tok1) out_tok1[i] = (int32_t)t;
+        if (out_tok2) out_tok2[i] = (int32_t)t;
+        if (out_p1) {
+            float p = spec_f16_bits_to_f32(ioc->draft_p1_f16[i]);
+            out_p1[i] = (isfinite(p) && p >= 0.0f && p <= 1.0f) ? p : 1.0f;
+        }
+        if (out_p2) out_p2[i] = 0.0f;
+    }
+    if (out_n_drafted) *out_n_drafted = n;
     return 0;
 }
 
@@ -27478,6 +27885,7 @@ int q4_engine_attach_ace_gsp(q4_engine_t *eng,
     if (!full_res) {
         if (!q4_cecar_env_explicitly_disabled() && eng->cecar_cfg.mode == Q4_CECAR_OFF) {
             q4_cecar_cfg_pdlru(&eng->cecar_cfg, Q4_CECAR_PDLRU_KAPPA25);
+            eng->cecar_host_only_auto = false;
             if (eng->ecache) {
                 q4_ecache_set_cecar_cfg(eng->ecache, &eng->cecar_cfg);
             }
@@ -27528,7 +27936,7 @@ static void eng_moe_fill_policy_desc(const q4_engine_t *eng,
 
     const bool full_res = eng_moe_is_full_resident(eng);
     q4_cecar_cfg_t ccfg = eng->cecar_cfg;
-    if (eng->ecache) {
+    if (eng->ecache && !(eng->cecar_host_only_auto && eng->cecar_cfg.mode == Q4_CECAR_OFF)) {
         q4_cecar_cfg_t ec_cfg;
         q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
         if (ec_cfg.mode != Q4_CECAR_OFF || ccfg.mode == Q4_CECAR_OFF) {
@@ -27587,7 +27995,7 @@ int q4_engine_sync_moe_policy_dsp(q4_engine_t *eng) {
     if (!eng) return -1;
     const bool full_res = eng_moe_is_full_resident(eng);
     q4_cecar_cfg_t ccfg = eng->cecar_cfg;
-    if (eng->ecache) {
+    if (eng->ecache && !(eng->cecar_host_only_auto && eng->cecar_cfg.mode == Q4_CECAR_OFF)) {
         q4_cecar_cfg_t ec_cfg;
         q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
         if (ec_cfg.mode != Q4_CECAR_OFF || ccfg.mode == Q4_CECAR_OFF) {
@@ -27720,7 +28128,8 @@ int q4_engine_set_cecar_cfg(q4_engine_t *eng, const q4_cecar_cfg_t *cfg) {
     if (eng_moe_is_full_resident(eng)) {
         q4_cecar_cfg_default(&next);
     }
-    eng->cecar_cfg = next;
+    eng->cecar_cfg            = next;
+    eng->cecar_host_only_auto = false;
     if (eng->ecache) {
         q4_ecache_set_cecar_cfg(eng->ecache, &next);
     }

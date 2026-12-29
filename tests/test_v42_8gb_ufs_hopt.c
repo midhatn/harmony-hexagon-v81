@@ -20,12 +20,14 @@
 #include "q4_8gb_stream.h"
 #include "q4_adaptive_spec.h"
 #include "q4_kv_streamer.h"
+#include "q4_moe_lookahead.h"
 #include "q4_runtime.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -757,16 +759,17 @@ static int test_fused_submit_capture(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *o
 static void test_pillar4_hopt_and_calibrated_lattice(void) {
     printf("[test] Pillar 4 (H-OPT + #36131 + #35503): B=8/K_v split, tau eviction & lossless T>0 tree...\n");
 
-    /* 1. #35503 Full-B=8 guard on 8 GB UFS & deep context (>=4096) */
+    /* 1. Wave C1 + #35503: Re-enable SHRINK_B on 8 GB UFS spill when anchor_pos < 4096
+     *    while keeping full trained B=8 guard on deep context (>=4096) and explicit overrides */
     (void)unsetenv("Q4_DF2_SHRINK_B");
     CHECK(q4_df2_shrink_b_arg7_for_ctx(3u, 128u, false) == Q4_DF2_ARG7_SHRINK_B &&
-          q4_df2_shrink_b_arg7_for_ctx(3u, 128u, true)  == 0ULL &&
+          q4_df2_shrink_b_arg7_for_ctx(3u, 128u, true)  == Q4_DF2_ARG7_SHRINK_B &&
           q4_df2_shrink_b_arg7_for_ctx(3u, 4096u, false) == 0ULL &&
           q4_df2_shrink_b_arg7_for_ctx(3u, 8192u, true)  == 0ULL &&
           q4_hopt_should_keep_full_b8(128u, true) &&
           q4_hopt_should_keep_full_b8(4096u, false) &&
           !q4_hopt_should_keep_full_b8(128u, false),
-          "#35503 auto-keeps full trained B=8 on 8 GB UFS spill & deep ctx (>=4096)");
+          "Wave C1 re-enables SHRINK_B on 8 GB short ctx while keeping full B=8 at deep ctx (>=4096)");
     /* Explicit Q4_DF2_SHRINK_B=1/0 overrides remain respected */
     (void)setenv("Q4_DF2_SHRINK_B", "1", 1);
     CHECK(q4_df2_shrink_b_arg7_for_ctx(3u, 8192u, true) == Q4_DF2_ARG7_SHRINK_B,
@@ -821,12 +824,12 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
                   used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL,
                   "[#327 P1-1] fused transport sets SHRINK_B on short non-UFS step");
 
-            /* Short ctx + 8 GB UFS spill (ufs_spill_active=true) -> SHRINK_B CLEARED (full B=8!) */
+            /* Short ctx + 8 GB UFS spill (ufs_spill_active=true) -> Wave C1 sets SHRINK_B! */
             ftr.ufs_spill_active = true;
             CHECK(q4_spec_commit_and_draft_via_transport(&ftr, 3u, 4u, 128u, 42, 3u,
                                                          out_toks, out_pr, &nd_out, &used_f, NULL) == 0 &&
-                  used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
-                  "[#327 P1-1] fused transport clears SHRINK_B (full B=8) under 8 GB UFS spill (K_v=3)");
+                  used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL,
+                  "[Wave C1] fused transport sets SHRINK_B under 8 GB UFS spill on short ctx (K_v=3)");
 
             /* Deep ctx (pos_start=4095 + n_keep=2 = 4097 >= 4096) even non-UFS -> SHRINK_B CLEARED */
             ftr.ufs_spill_active = false;
@@ -1136,12 +1139,347 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
     }
 }
 
+/* =========================================================================
+ * Pillar 5: Engine v4.2.1 Host Wave C1 Verification
+ *   1. Parallel EC_TASK_UFS_PREADV_RUN + singleton concurrency (QD8) & small-wave
+ *      4 KiB-aligned EC_TASK_UFS_STRIPE sub-chunking (bit-exact payload!)
+ *   2. q4_ecache_is_canary_iocoherent() + Q4_FORCE_DMABUF_SYNC=1 / CANARY=0 overrides
+ *   3. Live q4_ecache_dispatch_all_hit_lookahead() post-wave wiring (0 double-observe)
+ *   4. Split async OP=19 ring submit/wait overlap + begin/end parity
+ * ========================================================================= */
+typedef struct c1_ring_dsp_arg {
+    q4_ipc_ring_t *ring;
+    uint32_t       delay_ms;
+    _Atomic bool   seen_cmd;
+} c1_ring_dsp_arg_t;
+
+static void *c1_mock_dsp_op19_worker(void *arg) {
+    c1_ring_dsp_arg_t *a = (c1_ring_dsp_arg_t *)arg;
+    q4_ipc_ring_t *r = a->ring;
+    uint64_t t0 = q4_now_ns();
+    while (__atomic_load_n(&r->cmd_head, __ATOMIC_ACQUIRE) ==
+           __atomic_load_n(&r->cmd_tail, __ATOMIC_RELAXED)) {
+        if (q4_now_ns() - t0 > 2000000000ULL) return NULL;
+        struct timespec ts = { 0, 100000 };
+        nanosleep(&ts, NULL);
+    }
+    uint64_t tail = __atomic_load_n(&r->cmd_tail, __ATOMIC_RELAXED);
+    q4_cmd_t cmd = r->cmds[tail & Q4_IPC_RING_MASK];
+    __atomic_store_n(&r->cmd_tail, tail + 1ULL, __ATOMIC_RELEASE);
+    atomic_store_explicit(&a->seen_cmd, true, memory_order_release);
+
+    /* Simulate CDSP executing OP=19 commit + 5L DFlash-2 draft while host runs SSE */
+    struct timespec dts = { (time_t)(a->delay_ms / 1000u),
+                            (long)((a->delay_ms % 1000u) * 1000000u) };
+    nanosleep(&dts, NULL);
+
+    uint64_t chead = __atomic_load_n(&r->cpl_head, __ATOMIC_RELAXED);
+    q4_cpl_t cpl;
+    memset(&cpl, 0, sizeof(cpl));
+    cpl.seq             = cmd.seq;
+    cpl.status          = Q4_OK;
+    cpl.n_out           = cmd.draft_steps;
+    cpl.flags           = Q4_CPL_FLAG_GREEDY_INLINE;
+    cpl.out_seq_len     = cmd.pos_start + (uint32_t)(cmd.arg[0] & 0xFFu);
+    cpl.out_df_ctx_len  = cpl.out_seq_len;
+    for (uint32_t i = 0u; i < cmd.draft_steps && i < 8u; i++) {
+        cpl.greedy_toks[i]     = 100u + i;
+        cpl.greedy_top1_f16[i] = 0x3C00u; /* 1.0f */
+    }
+    r->cpls[chead & Q4_IPC_RING_MASK] = cpl;
+    __atomic_store_n(&r->cpl_head, chead + 1ULL, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_pillar5_wave_c1_host_unblockers(void) {
+    printf("[test] Pillar 5 (Wave C1): Parallel preadv + 4KiB stripes, canary, lookahead, async OP=19...\n");
+
+    /* 1 & 2 & 3. Build a 2-layer x 16-expert temp weight file with 512 KiB experts
+     * (large enough for >= 256 KiB small-wave striping AND mixed contiguous + scattered preadv!) */
+    char fpath[128];
+    snprintf(fpath, sizeof(fpath), "/tmp/q4_wave_c1_%d.bin", (int)getpid());
+    const uint32_t n_layers = 2u;
+    const uint32_t n_exp    = 16u;
+    const uint32_t exp_sz   = 512u * 1024u; /* 512 KiB (128 x 4 KiB pages) */
+    const uint32_t gap_sz   = 4096u;        /* 4 KiB gap to break contiguity between singletons */
+
+    int fd = open(fpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "[C1] create temp 512 KiB expert weight file");
+    if (fd >= 0) {
+        q4_expert_loc_t locs[32];
+        memset(locs, 0, sizeof(locs));
+        uint8_t *wbuf = (uint8_t *)malloc(exp_sz + gap_sz);
+        CHECK(wbuf != NULL, "[C1] alloc expert writer buffer");
+        if (wbuf) {
+            uint64_t off = 0ULL;
+            bool w_ok = true;
+            for (uint32_t l = 0u; l < n_layers && w_ok; l++) {
+                for (uint32_t e = 0u; e < n_exp && w_ok; e++) {
+                    const uint32_t k = l * n_exp + e;
+                    /* Experts 0,1,2 in each layer are strictly contiguous; 3..15 separated by 4 KiB gaps */
+                    if (e >= 3u) off += gap_sz;
+                    locs[k].file_offset  = off;
+                    locs[k].byte_size    = exp_sz;
+                    locs[k].aligned_size = exp_sz;
+                    for (uint32_t b = 0u; b < exp_sz; b += 4096u) {
+                        uint8_t tag = (uint8_t)((k * 37u + (b >> 12) * 13u + 5u) & 0xFFu);
+                        memset(wbuf, tag, 4096u);
+                        if (pwrite(fd, wbuf, 4096u, (off_t)(off + b)) != 4096) {
+                            w_ok = false;
+                            break;
+                        }
+                    }
+                    off += exp_sz;
+                }
+            }
+            CHECK(w_ok, "[C1] wrote 32 x 512 KiB test experts cleanly");
+            free(wbuf);
+            close(fd);
+            fd = -1;
+
+            /* 16 T1 slots = 8 MiB backing (holds 50% of 32 experts -> partial fit!) */
+            const size_t t1_bytes = (size_t)16u * exp_sz;
+            uint8_t *t1_mem = NULL;
+            CHECK(posix_memalign((void **)&t1_mem, 4096u, t1_bytes) == 0 && t1_mem != NULL,
+                  "[C1] alloc 16-slot 4KiB-aligned T1 chunk");
+            if (t1_mem) {
+                memset(t1_mem, 0, t1_bytes);
+                q4_rpc_chunk_desc_t ch;
+                memset(&ch, 0, sizeof(ch));
+                ch.host_ptr   = t1_mem;
+                ch.dsp_addr   = 0x10000000ULL;
+                ch.size_bytes = t1_bytes;
+                ch.dmabuf_fd  = -1;
+                ch.region_id  = 1u;
+
+                (void)unsetenv("Q4_NO_DMABUF_SYNC");
+                (void)unsetenv("Q4_FORCE_DMABUF_SYNC");
+                (void)unsetenv("Q4_IOCOHERENT_CANARY");
+                q4_expert_cache_t *ec = q4_ecache_create(fpath, n_layers, n_exp, locs, 0u, &ch, 1u, 8, NULL);
+                CHECK(ec != NULL, "[C1] create 8-thread expert cache");
+                if (ec) {
+                    /* C1-2: Default on Linux host is fail-closed (canary_iocoherent == false) */
+                    CHECK(!q4_ecache_is_canary_iocoherent(ec),
+                          "[C1-2] Linux host defaults fail-closed (canary_iocoherent=false)");
+
+                    /* C1-1a: Small-wave 2-miss non-contiguous wave -> triggers 4 KiB EC_TASK_UFS_STRIPE! */
+                    q4_miss_mailbox_t mb;
+                    memset(&mb, 0, sizeof(mb));
+                    mb.layer_id = 0u;
+                    mb.batch_k  = 1u;
+                    mb.n_misses = 2u;
+                    mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 4u;
+                    mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 7u;
+                    __atomic_store_n(&mb.dsp_req_seq, 1ULL, __ATOMIC_RELEASE);
+                    CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                          __atomic_load_n(&mb.host_ack_seq, __ATOMIC_ACQUIRE) == 1ULL &&
+                          (mb.host_ready_bitmap[0] & 0x3ULL) == 0x3ULL,
+                          "[C1-1b] small-wave 2x512KiB cold misses striped across 8T complete cleanly");
+
+                    bool stripe_exact = true;
+                    for (uint32_t m = 0u; m < 2u && stripe_exact; m++) {
+                        uint64_t dva = mb.entries[m].slot_dsp_vaddr;
+                        if (dva < ch.dsp_addr || dva >= ch.dsp_addr + t1_bytes) {
+                            stripe_exact = false; break;
+                        }
+                        const uint8_t *slot_p = t1_mem + (size_t)(dva - ch.dsp_addr);
+                        const uint32_t k = mb.entries[m].expert_id;
+                        for (uint32_t b = 0u; b < exp_sz; b += 4096u) {
+                            uint8_t want = (uint8_t)((k * 37u + (b >> 12) * 13u + 5u) & 0xFFu);
+                            if (slot_p[b] != want || slot_p[b + 4095u] != want) {
+                                stripe_exact = false;
+                                break;
+                            }
+                        }
+                    }
+                    CHECK(stripe_exact,
+                          "[C1-1b] 4 KiB-striped cold expert payloads are 100% bit-exact across all 128 pages");
+
+                    /* C1-1b: Mixed wave (3 contiguous experts {0,1,2} + 5 scattered {5,6,8,9,10}) ->
+                     * runs 1 parallel EC_TASK_UFS_PREADV_RUN + 5 parallel singletons across 8T! */
+                    memset(&mb, 0, sizeof(mb));
+                    mb.layer_id = 0u;
+                    mb.batch_k  = 1u;
+                    mb.n_misses = 8u;
+                    const uint16_t mix_eids[8] = { 2u, 9u, 0u, 5u, 1u, 10u, 6u, 8u };
+                    for (uint32_t i = 0u; i < 8u; i++) {
+                        mb.entries[i].layer_id  = 0u;
+                        mb.entries[i].expert_id = mix_eids[i];
+                    }
+                    __atomic_store_n(&mb.dsp_req_seq, 2ULL, __ATOMIC_RELEASE);
+                    CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0 &&
+                          __atomic_load_n(&mb.host_ack_seq, __ATOMIC_ACQUIRE) == 2ULL &&
+                          (mb.host_ready_bitmap[0] & 0xFFULL) == 0xFFULL,
+                          "[C1-1a] mixed contiguous+scattered 8-miss wave completes in parallel");
+
+                    bool mix_exact = true;
+                    for (uint32_t i = 0u; i < 8u && mix_exact; i++) {
+                        uint64_t dva = mb.entries[i].slot_dsp_vaddr;
+                        if (dva < ch.dsp_addr || dva >= ch.dsp_addr + t1_bytes) {
+                            mix_exact = false; break;
+                        }
+                        const uint8_t *slot_p = t1_mem + (size_t)(dva - ch.dsp_addr);
+                        const uint32_t k = mix_eids[i];
+                        for (uint32_t b = 0u; b < exp_sz; b += 4096u) {
+                            uint8_t want = (uint8_t)((k * 37u + (b >> 12) * 13u + 5u) & 0xFFu);
+                            if (slot_p[b] != want || slot_p[b + 4095u] != want) {
+                                mix_exact = false; break;
+                            }
+                        }
+                    }
+                    q4_ecache_v41_policy_stats_t vst;
+                    q4_ecache_get_v41_policy_stats(ec, &vst);
+                    CHECK(mix_exact && vst.preadv_runs >= 1ULL && vst.preadv_syscalls_saved >= 2ULL,
+                          "[C1-1a] parallel EC_TASK_UFS_PREADV_RUN coalesced {0,1,2} (2 syscalls saved) bit-exact");
+
+                    /* C1-3a: Bind lookahead and verify post-wave dispatch (1 observation/wave, 0 double-observe) */
+                    q4_moe_lookahead_t *la = q4_moe_lookahead_create(NULL);
+                    CHECK(la != NULL, "[C1-3a] create q4_moe_lookahead_t");
+                    if (la) {
+                        q4_ecache_bind_lookahead(ec, la);
+                        for (uint32_t pass = 0u; pass < 3u; pass++) {
+                            memset(&mb, 0, sizeof(mb));
+                            mb.layer_id = 0u;
+                            mb.batch_k  = 1u;
+                            mb.n_misses = 2u;
+                            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 11u;
+                            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
+                            __atomic_store_n(&mb.dsp_req_seq, 10ULL + pass * 2ULL, __ATOMIC_RELEASE);
+                            (void)q4_ecache_serve_mailbox(ec, &mb);
+
+                            memset(&mb, 0, sizeof(mb));
+                            mb.layer_id = 1u;
+                            mb.batch_k  = 1u;
+                            mb.n_misses = 2u;
+                            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 13u;
+                            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 14u;
+                            __atomic_store_n(&mb.dsp_req_seq, 11ULL + pass * 2ULL, __ATOMIC_RELEASE);
+                            (void)q4_ecache_serve_mailbox(ec, &mb);
+                        }
+                        q4_ecache_drain_prefetch(ec);
+                        q4_ml_pred_stats_t lst;
+                        q4_moe_lookahead_get_stats(la, &lst);
+                        CHECK(lst.observations == 6ULL && lst.predictions_issued >= 1ULL,
+                              "[C1-3a] live mailbox dispatches lookahead once per wave (6 obs, >=1 pred, 0 double-obs)");
+                        q4_ecache_bind_lookahead(ec, NULL);
+                        q4_moe_lookahead_destroy(la);
+                    }
+                    q4_ecache_destroy(ec);
+                }
+
+                /* C1-2: Verify Q4_NO_DMABUF_SYNC=1 sets canary_iocoherent & Q4_FORCE_DMABUF_SYNC=1 fails closed */
+                (void)setenv("Q4_NO_DMABUF_SYNC", "1", 1);
+                (void)unsetenv("Q4_FORCE_DMABUF_SYNC");
+                (void)unsetenv("Q4_IOCOHERENT_CANARY");
+                q4_expert_cache_t *ec_nc = q4_ecache_create(fpath, n_layers, n_exp, locs, 0u, &ch, 1u, 2, NULL);
+                CHECK(ec_nc != NULL && q4_ecache_is_canary_iocoherent(ec_nc) &&
+                      !q4_ecache_is_dmabuf_sync_enabled(ec_nc),
+                      "[C1-2] Q4_NO_DMABUF_SYNC=1 marks canary_iocoherent=true & disables dmabuf sync");
+                if (ec_nc) q4_ecache_destroy(ec_nc);
+
+                (void)setenv("Q4_FORCE_DMABUF_SYNC", "1", 1);
+                q4_expert_cache_t *ec_fc = q4_ecache_create(fpath, n_layers, n_exp, locs, 0u, &ch, 1u, 2, NULL);
+                CHECK(ec_fc != NULL && !q4_ecache_is_canary_iocoherent(ec_fc) &&
+                      q4_ecache_is_dmabuf_sync_enabled(ec_fc),
+                      "[C1-2] Q4_FORCE_DMABUF_SYNC=1 fails closed over Q4_NO_DMABUF_SYNC=1");
+                if (ec_fc) q4_ecache_destroy(ec_fc);
+                (void)unsetenv("Q4_FORCE_DMABUF_SYNC");
+                (void)unsetenv("Q4_NO_DMABUF_SYNC");
+
+                free(t1_mem);
+            }
+        }
+        if (fd >= 0) close(fd);
+        (void)unlink(fpath);
+    }
+
+    /* C1-3b: Verify q4_cecar_env_explicitly_disabled & q4_cecar_cfg_from_env OFF default */
+    (void)unsetenv("Q4_CECAR_MODE");
+    q4_cecar_cfg_t ccfg;
+    CHECK(!q4_cecar_env_explicitly_disabled() && !q4_cecar_cfg_from_env(&ccfg) &&
+          ccfg.mode == Q4_CECAR_OFF,
+          "[C1-3b] unset Q4_CECAR_MODE keeps q4_cecar_cfg_from_env OFF and allows 8GB host PD-LRU");
+    (void)setenv("Q4_CECAR_MODE", "0", 1);
+    CHECK(q4_cecar_env_explicitly_disabled() && !q4_cecar_cfg_from_env(&ccfg),
+          "[C1-3b] Q4_CECAR_MODE=0 explicitly disables auto host PD-LRU");
+    (void)unsetenv("Q4_CECAR_MODE");
+
+    /* C1-4a: Split async IPC ring submit/wait overlaps host work while simulated DSP runs OP=19 */
+    q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1u, sizeof(q4_ipc_ring_t));
+    CHECK(ring != NULL, "[C1-4a] alloc loopback q4_ipc_ring_t");
+    if (ring) {
+        c1_ring_dsp_arg_t darg;
+        darg.ring     = ring;
+        darg.delay_ms = 20u;
+        atomic_init(&darg.seen_cmd, false);
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, c1_mock_dsp_op19_worker, &darg) == 0,
+              "[C1-4a] spawn mock DSP OP=19 thread");
+
+        q4_cmd_t cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode      = Q4_OP_SPEC_COMMIT_AND_DRAFT;
+        cmd.pos_start   = 64u;
+        cmd.draft_steps = 4u;
+        cmd.arg[0]      = 3ULL;
+
+        uint64_t seq = 0ULL;
+        const uint64_t t_sub0 = q4_now_ns();
+        int src = q4_ipc_ring_submit_async(ring, &cmd, NULL, NULL, NULL, 2000u, &seq);
+        const uint64_t sub_ns = q4_now_ns() - t_sub0;
+
+        /* Do concurrent host work while DSP thread sleeps 20 ms */
+        volatile uint64_t host_acc = 0ULL;
+        for (uint32_t i = 0u; i < 4096u; i++) host_acc += (uint64_t)i * 3ULL;
+        (void)host_acc;
+
+        q4_cpl_t cpl;
+        memset(&cpl, 0, sizeof(cpl));
+        int wrc = q4_ipc_ring_wait_completion_full(ring, NULL, NULL, NULL, seq, cmd.opcode,
+                                                   &cpl, NULL, NULL, NULL, 2000u);
+        pthread_join(th, NULL);
+        CHECK(src == Q4_OK && seq == 1ULL && sub_ns < 10000000ULL &&
+              wrc == Q4_OK && cpl.seq == seq && cpl.n_out == 4u &&
+              cpl.greedy_toks[0] == 100u && cpl.greedy_toks[3] == 103u &&
+              atomic_load_explicit(&darg.seen_cmd, memory_order_acquire),
+              "[C1-4a] q4_ipc_ring_submit_async returns non-blocking (<10ms) and wait harvests exact OP=19 cpl");
+        free(ring);
+    }
+
+    /* C1-4b: Async OP=19 begin/end fallback parity on CPU-ref engine */
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    ecfg.max_context  = 256u;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL && !q4_engine_dflash2_commit_and_draft_astra_can_async(eng),
+          "[C1-4b] CPU-ref engine cleanly reports can_async=false");
+    if (eng) {
+        q4_spec_async_op19_t aop;
+        int32_t t1[8] = {0};
+        float   p1[8] = {0};
+        uint32_t nd = 0u;
+        bool ht2 = false, ha = false, uf = false;
+        int brc = q4_engine_dflash2_commit_and_draft_astra_begin(
+            eng, 1u, 1u, 0u, 10, 3u, false, false, NULL, false, false,
+            t1, NULL, p1, NULL, NULL, &aop);
+        int erc = (brc == 0)
+                ? q4_engine_dflash2_commit_and_draft_astra_end(
+                      eng, &aop, t1, NULL, p1, NULL, NULL, &nd, &ht2, &ha, &uf)
+                : -1;
+        CHECK(brc == 0 && erc == 0 && nd == 3u && !aop.in_flight,
+              "[C1-4b] begin/end fallback executes synchronously with exact 3 drafted tokens");
+        q4_engine_close(eng);
+    }
+}
+
 int main(void) {
     printf("=== test_v42_8gb_ufs_hopt (v4.2 8 GB UFS Streaming & H-OPT SOTA Suite) ===\n");
     test_pillar1_hkv45_tls_mmap_pool();
     test_pillar2_zero_io_prefill_harvest();
     test_pillar3_floor_ladder_urgent();
     test_pillar4_hopt_and_calibrated_lattice();
+    test_pillar5_wave_c1_host_unblockers();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

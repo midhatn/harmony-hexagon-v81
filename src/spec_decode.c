@@ -3887,6 +3887,83 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 in_think, in_think);
     uint32_t forced_pt_idx = 0u;
     const bool has_forced_pt = (gp.forced_post_think_ids != NULL && gp.n_forced_post_think > 0u && in_think);
+    /* Wave C1 (v4.2.1): Rate-limit /proc + /sys/class/thermal q4_read_sys_info() to <= 2 Hz
+     * (>= 500 ms wall interval, plus first token and final token in cleanup). */
+    uint64_t last_sys_read_ns = q4_now_ns();
+    typedef struct spec_pending_emit {
+        int32_t tid;
+        int     kind;
+        size_t  dlen;
+        char    delta[1024];
+    } spec_pending_emit_t;
+    #define STAGE_VERIFIED_TOKEN(TOK_ID) do { \
+        int32_t _tid = (TOK_ID); \
+        if (!gp.ignore_eos && q4_tok_is_stop(tok, _tid)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (out_tokens && n_gen < (uint32_t)gp.max_tokens) out_tokens[n_gen] = _tid; \
+        hist[hist_len++] = _tid; \
+        if (sam) q4_sam_push(sam, hist, hist_len); \
+        if (sam_spec) (void)q4_sam_spec_extend_one(sam_spec, _tid); \
+        if (sam_sess) (void)q4_sam_session_extend_one(sam_sess, _tid); \
+        if (suf_tree) q4_suffix_tree_extend_response_one(suf_tree, _tid); \
+        if (v8_orch) (void)q4_v8_orchestrator_spec_turbo_commit(v8_orch, &_tid, 1u); \
+        else if (spec_turbo_ext) (void)q4_spec_turbo_commit_tokens(spec_turbo_ext, &_tid, 1u); \
+        if (fsm) (void)q4_grammar_fsm_advance_token(fsm, _tid); \
+        if (frspec_on) (void)q4_engine_frspec_observe(eng, &_tid, 1u, false); \
+        n_gen++; \
+        size_t _dlen = 0; \
+        int _kind = q4_think_stream_push(&tstream, tok, _tid, delta_buf, sizeof(delta_buf), &_dlen); \
+        if (_tid == think_close_id || _kind == 2) { \
+            in_think = false; last_think_sent_end = false; \
+            if (!post_think_started) { \
+                post_think_started = true; \
+                post_think_start_gen = (_tid == think_close_id) ? n_gen : (n_gen - 1u); \
+            } \
+        } \
+        else if (_kind == 1) { think_toks++; if (_dlen > 0u) last_think_sent_end = spec_text_ends_sentence(delta_buf, _dlen); } \
+        (void)q4_tlb_push_token(&tlb, _tid, _kind); \
+        if (gp.num_stop_strs > 0 && _kind == 2 && _dlen > 0) { \
+            if (_dlen >= sizeof(stop_tail)) { \
+                memcpy(stop_tail, delta_buf + _dlen - (sizeof(stop_tail) - 1), sizeof(stop_tail) - 1); \
+                stop_tail_len = sizeof(stop_tail) - 1; \
+            } else { \
+                if (stop_tail_len + _dlen >= sizeof(stop_tail)) { \
+                    size_t drop = (stop_tail_len + _dlen) - (sizeof(stop_tail) - 1); \
+                    memmove(stop_tail, stop_tail + drop, stop_tail_len - drop); \
+                    stop_tail_len -= drop; \
+                } \
+                memcpy(stop_tail + stop_tail_len, delta_buf, _dlen); \
+                stop_tail_len += _dlen; \
+            } \
+        } \
+        if (n_pend_emit < (Q4_MAX_VERIFY_K + 1u)) { \
+            spec_pending_emit_t *_pe = &pend_emit[n_pend_emit++]; \
+            _pe->tid  = _tid; \
+            _pe->kind = _kind; \
+            _pe->dlen = (_dlen < sizeof(_pe->delta)) ? _dlen : (sizeof(_pe->delta) - 1u); \
+            if (_pe->dlen > 0u) memcpy(_pe->delta, delta_buf, _pe->dlen); \
+            _pe->delta[_pe->dlen] = '\0'; \
+        } \
+        if (gp.num_stop_strs > 0 && _kind == 2 && \
+            tail_matches_stop(stop_tail, stop_tail_len, gp.stop_strs, gp.num_stop_strs)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (gp.loop_guard >= 2u && \
+            q4_loop_guard_triggered(hist + n_prompt, n_gen, gp.loop_guard)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (gp.post_think_loop_guard >= 2u && !in_think && post_think_started && \
+            n_gen > post_think_start_gen && \
+            q4_post_think_loop_triggered(hist + n_prompt + post_think_start_gen, \
+                                         n_gen - post_think_start_gen, \
+                                         gp.post_think_loop_guard)) { \
+            reason = Q4_FINISH_STOP; finished = true; break; \
+        } \
+        if (n_gen >= (uint32_t)gp.max_tokens) { \
+            reason = Q4_FINISH_LENGTH; finished = true; break; \
+        } \
+    } while (0)
     #define EMIT_VERIFIED_TOKEN(TOK_ID, LOGITS_ROW) do { \
         int32_t _tid = (TOK_ID); \
         const float *_lrow = (LOGITS_ROW); \
@@ -3929,8 +4006,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 stop_tail_len += _dlen; \
             } \
         } \
-        double _gs = (double)(q4_now_ns() - td0) * 1e-9; \
-        bool _sys_tick = (n_gen == 1 || (n_gen & 7u) == 0); \
+        const uint64_t _now_ns = q4_now_ns(); \
+        double _gs = (double)(_now_ns - td0) * 1e-9; \
+        bool _sys_tick = (n_gen == 1u || (_now_ns >= last_sys_read_ns && (_now_ns - last_sys_read_ns) >= 500000000ULL)); \
+        if (_sys_tick) last_sys_read_ns = _now_ns; \
         populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, prefill_miss_wait_ns, cur_mode, \
                          spec_steps, spec_proposed, spec_accepted, _sys_tick); \
         tm.adaptive_k4_cycles = df2_adapt.k4_cycles; \
@@ -5709,11 +5788,20 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         const int32_t *accepted_seq = used_tree_verify ? tree_win.accepted_toks : drafts;
         uint32_t emitted_drafts = 0u;
         bool tlb_cut_batch = false;
+        const bool defer_emit_for_op19 = (use_nomut && use_fused_spec_cycle &&
+                                          !gp.want_logprobs &&
+                                          q4_engine_dflash2_commit_and_draft_astra_can_async(eng));
+        spec_pending_emit_t pend_emit[Q4_MAX_VERIFY_K + 1u];
+        uint32_t n_pend_emit = 0u;
         for (uint32_t d = 0; d < accepted && !finished; d++) {
             uint32_t prev_gen = n_gen;
             bool is_eos_draft = (!gp.ignore_eos && q4_tok_is_stop(tok, accepted_seq[d]));
             if (!is_eos_draft) spec_accepted++;
-            EMIT_VERIFIED_TOKEN(accepted_seq[d], target_logits + (size_t)d * vocab);
+            if (defer_emit_for_op19) {
+                STAGE_VERIFIED_TOKEN(accepted_seq[d]);
+            } else {
+                EMIT_VERIFIED_TOKEN(accepted_seq[d], target_logits + (size_t)d * vocab);
+            }
             if (n_gen > prev_gen) emitted_drafts++;
             if (q4_tlb_should_inject_close(&tlb)) {
                 tlb_cut_batch = true;
@@ -5773,12 +5861,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 q4_engine_engram(eng), bm2, bm1, next_tok, bonus_ple_buf, NULL);
         }
         if (use_nomut && use_fused_spec_cycle) {
-            /* Wave-15A-2: Emit replacement/bonus next_tok first so EOS/stop/max_tokens/SAM
-             * state is 100% finalized before predicting next_dn for fused OP=19! */
+            /* Wave-15A-2 + Wave C1: Finalize replacement/bonus next_tok state before predicting
+             * next_dn for fused OP=19; when async OP=19 is available, defer heavy timings +
+             * HTTP SSE cb() delivery until AFTER OP=19 is pushed onto eng->ring so Oryon CPU
+             * SSE streaming runs 100% in parallel with Hexagon DSP OP=19! */
             if (!finished) {
                 cur_tok = next_tok;
-                const size_t next_row_idx = tlb_cut_batch ? (size_t)emitted_drafts : (size_t)accepted;
-                EMIT_VERIFIED_TOKEN(cur_tok, target_logits + next_row_idx * vocab);
+                if (defer_emit_for_op19) {
+                    STAGE_VERIFIED_TOKEN(cur_tok);
+                } else {
+                    const size_t next_row_idx = tlb_cut_batch ? (size_t)emitted_drafts : (size_t)accepted;
+                    EMIT_VERIFIED_TOKEN(cur_tok, target_logits + next_row_idx * vocab);
+                }
             }
             next_tok_emitted = true;
 
@@ -6011,7 +6105,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             } else {
                 q4_engine_clear_df2_grammar_mask(eng);
             }
-            if (q4_engine_dflash2_commit_and_draft_astra(
+            int op19_rc = 0;
+            if (defer_emit_for_op19) {
+                q4_spec_async_op19_t async_op19;
+                op19_rc = q4_engine_dflash2_commit_and_draft_astra_begin(
                     eng, n_keep, K, pos, cur_tok, next_dn,
                     ver_greedy_inline /* taps_dsp_local */,
                     used_tree_verify,
@@ -6023,7 +6120,65 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     pf_df2_probs,
                     next_want_top2 ? pf_df2_probs2 : NULL,
                     next_want_astra ? &pf_df2_astra_tree : NULL,
-                    &pf_got, &pf_got_top2, &pf_got_astra, &used_fused) != 0) {
+                    &async_op19);
+                /* Wave C1: Execute ONCE-per-step populate_timings + live_timings + ALL staged
+                 * cb() HTTP SSE streaming on Oryon CPU in parallel with Hexagon DSP OP=19! */
+                if (n_pend_emit > 0u) {
+                    const uint64_t _now_ns = q4_now_ns();
+                    const double _gs = (double)(_now_ns - td0) * 1e-9;
+                    const bool _sys_tick = (n_gen == 1u ||
+                                            (_now_ns >= last_sys_read_ns &&
+                                             (_now_ns - last_sys_read_ns) >= 500000000ULL));
+                    if (_sys_tick) last_sys_read_ns = _now_ns;
+                    populate_timings(eng, &tm, n_prompt, prompt_s, n_gen, _gs, prefill_miss_wait_ns, cur_mode,
+                                     spec_steps, spec_proposed, spec_accepted, _sys_tick);
+                    tm.adaptive_k4_cycles = df2_adapt.k4_cycles;
+                    tm.adaptive_k6_cycles = df2_adapt.k6_cycles;
+                    tm.adaptive_k8_cycles = df2_adapt.k8_cycles;
+                    tm.ema_p_hat          = gp.draft_adaptive ? df2_adapt.p_hat : 0.0;
+                    tm.tree_cycles        = tree_cycles;
+                    tm.tree_fork_hits     = tree_fork_hits;
+                    tm.tree_mean_forks    = (tree_cycles > 0ULL) ? ((double)tree_forks_sum / (double)tree_cycles) : 0.0;
+                    tm.think_loop_broken  = tlb.broken;
+                    tm.dmtp_dual_anchor_steps = dmtp_dual_steps;
+                    tm.dmtp_fallback_steps    = dmtp_fb_steps;
+                    tm.dfly2_steps            = dfly2_steps;
+                    q4_engine_update_live_timings(eng, &tm, true);
+                    for (uint32_t _pe = 0u; _pe < n_pend_emit; _pe++) {
+                        if (cb && !cb(cb_user, pend_emit[_pe].tid, pend_emit[_pe].kind,
+                                      pend_emit[_pe].delta, pend_emit[_pe].dlen, &tm)) {
+                            reason = Q4_FINISH_ABORT;
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                if (op19_rc == 0) {
+                    op19_rc = q4_engine_dflash2_commit_and_draft_astra_end(
+                        eng, &async_op19,
+                        pf_df2_toks,
+                        next_want_top2 ? pf_df2_toks2 : NULL,
+                        pf_df2_probs,
+                        next_want_top2 ? pf_df2_probs2 : NULL,
+                        next_want_astra ? &pf_df2_astra_tree : NULL,
+                        &pf_got, &pf_got_top2, &pf_got_astra, &used_fused);
+                }
+            } else {
+                op19_rc = q4_engine_dflash2_commit_and_draft_astra(
+                    eng, n_keep, K, pos, cur_tok, next_dn,
+                    ver_greedy_inline /* taps_dsp_local */,
+                    used_tree_verify,
+                    used_tree_verify ? tree_win.win_path : NULL,
+                    next_want_astra,
+                    next_want_top2,
+                    pf_df2_toks,
+                    next_want_top2 ? pf_df2_toks2 : NULL,
+                    pf_df2_probs,
+                    next_want_top2 ? pf_df2_probs2 : NULL,
+                    next_want_astra ? &pf_df2_astra_tree : NULL,
+                    &pf_got, &pf_got_top2, &pf_got_astra, &used_fused);
+            }
+            if (op19_rc != 0) {
                 reason = Q4_FINISH_ERROR; break;
             }
             double fuse_ms = (double)(q4_now_ns() - t_fuse0) * 1e-6;
@@ -6169,6 +6324,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits + next_row_idx * vocab);
         }
     }
+    #undef STAGE_VERIFIED_TOKEN
     #undef EMIT_VERIFIED_TOKEN
 
     /* Flush any buffered incomplete UTF-8 bytes at end of stream */
