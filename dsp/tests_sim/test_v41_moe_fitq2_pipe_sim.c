@@ -460,38 +460,41 @@ static void run_code_suite(q4_dsp_session_t *sess, uint16_t qtype, const char *l
 
 #ifndef __hexagon__
     /* ---- Part 2: Deep-HMX Prefill CSR Sweep nt = 16 (W8A16), 20 (W8A8), 65 (stationary) ---- */
-    const uint32_t hmx_nts[3] = { 16u, 20u, 65u };
-    for (uint32_t hi = 0u; hi < 3u; ++hi) {
-        const uint32_t nt = hmx_nts[hi];
-        uint32_t csr_off[3];
-        uint16_t *csr_tok = (uint16_t *)xalloc128((size_t)N_EXP * nt * sizeof(uint16_t));
-        float    *csr_w   = (float *)xalloc128((size_t)N_EXP * nt * sizeof(float));
-        csr_off[0] = 0u;
-        for (uint32_t e = 0u; e < N_EXP; ++e) {
-            for (uint32_t i = 0u; i < nt; ++i) {
-                csr_tok[e * nt + i] = (uint16_t)i;
-                csr_w[e * nt + i]   = (e == 0u) ? 0.55f : 0.45f;
+    if (g_only_nt == 0u) {
+        const uint32_t hmx_nts[3] = { 16u, 20u, 65u };
+        for (uint32_t hi = 0u; hi < 3u; ++hi) {
+            const uint32_t nt = hmx_nts[hi];
+            if (nt > MAX_K) continue;
+            uint32_t csr_off[3];
+            uint16_t *csr_tok = (uint16_t *)xalloc128((size_t)N_EXP * nt * sizeof(uint16_t));
+            float    *csr_w   = (float *)xalloc128((size_t)N_EXP * nt * sizeof(float));
+            csr_off[0] = 0u;
+            for (uint32_t e = 0u; e < N_EXP; ++e) {
+                for (uint32_t i = 0u; i < nt; ++i) {
+                    csr_tok[e * nt + i] = (uint16_t)i;
+                    csr_w[e * nt + i]   = (e == 0u) ? 0.55f : 0.45f;
+                }
+                csr_off[e + 1u] = (e + 1u) * nt;
             }
-            csr_off[e + 1u] = (e + 1u) * nt;
+
+            memset(y_ref, 0, (size_t)nt * 2048u * sizeof(float));
+            int rc_r = q4_moe_layer_pass_b_csr_ex(&ctx, 0u, x_in, nt, csr_off, csr_tok, csr_w,
+                                                  Q4_STEP_FLAG_REF_C_KERNELS, NULL, y_ref, NULL);
+            MP_CHECK(rc_r == Q4_OK, "HMX prefill ref ok");
+
+            memset(y_got, 0, (size_t)nt * 2048u * sizeof(float));
+            int rc_h = q4_moe_layer_pass_b_csr_ex(&ctx, 0u, x_in, nt, csr_off, csr_tok, csr_w,
+                                                  Q4_STEP_FLAG_USE_HMX, NULL, y_got, NULL);
+            double ma = 0.0, rl = 0.0, cs = 0.0;
+            calc_err(y_got, y_ref, nt * 2048u, &ma, &rl, &cs);
+            MP_CHECK(rc_h == Q4_OK && cs >= 0.9995 && rl <= 0.025,
+                     "HMX prefill parity vs FP32 ref (standard & stationary)");
+            printf("  [%s HMX nw=%u nt=%2u] cos=%.6f rel_l2=%.4f ma=%.2e\n",
+                   label, (unsigned)q4_session_n_workers(sess), (unsigned)nt, cs, rl, ma);
+            fflush(stdout);
+            free(csr_tok);
+            free(csr_w);
         }
-
-        memset(y_ref, 0, (size_t)nt * 2048u * sizeof(float));
-        int rc_r = q4_moe_layer_pass_b_csr_ex(&ctx, 0u, x_in, nt, csr_off, csr_tok, csr_w,
-                                              Q4_STEP_FLAG_REF_C_KERNELS, NULL, y_ref, NULL);
-        MP_CHECK(rc_r == Q4_OK, "HMX prefill ref ok");
-
-        memset(y_got, 0, (size_t)nt * 2048u * sizeof(float));
-        int rc_h = q4_moe_layer_pass_b_csr_ex(&ctx, 0u, x_in, nt, csr_off, csr_tok, csr_w,
-                                              Q4_STEP_FLAG_USE_HMX, NULL, y_got, NULL);
-        double ma = 0.0, rl = 0.0, cs = 0.0;
-        calc_err(y_got, y_ref, nt * 2048u, &ma, &rl, &cs);
-        MP_CHECK(rc_h == Q4_OK && cs >= 0.9995 && rl <= 0.025,
-                 "HMX prefill parity vs FP32 ref (standard & stationary)");
-        printf("  [%s HMX nw=%u nt=%2u] cos=%.6f rel_l2=%.4f ma=%.2e\n",
-               label, (unsigned)q4_session_n_workers(sess), (unsigned)nt, cs, rl, ma);
-        fflush(stdout);
-        free(csr_tok);
-        free(csr_w);
     }
 #endif
 
