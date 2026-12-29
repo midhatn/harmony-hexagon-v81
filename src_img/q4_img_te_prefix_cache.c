@@ -798,12 +798,12 @@ int q4_img_vae_bpb_estimate_memory(uint32_t out_w,
     out_rep->total_bpb_bytes                 = bpb_tile_vae + bpb_stitch;
     if (out_rep->total_naive_bytes > 0u) {
         out_rep->scratch_reduction_pct =
-            100.0 * (double)(out_rep->total_naive_bytes - out_rep->total_bpb_bytes) /
+            100.0 * ((double)out_rep->total_naive_bytes - (double)out_rep->total_bpb_bytes) /
             (double)out_rep->total_naive_bytes;
     }
     if (naive_all_stitch > 0u) {
         out_rep->stitch_reduction_pct =
-            100.0 * (double)(naive_all_stitch - bpb_stitch) / (double)naive_all_stitch;
+            100.0 * ((double)naive_all_stitch - (double)bpb_stitch) / (double)naive_all_stitch;
     }
     return Q4_IMG_OK;
 }

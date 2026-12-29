@@ -3234,13 +3234,14 @@ int q4_engine_reset_state(q4_engine_ctx_t *ctx) {
             q4_dcache_flush_inv((const void *)(uintptr_t)st->r_trunk_save_vaddr,
                                 (size_t)ctx->max_batch_k * 8192u * sizeof(float));
         }
+        const uint32_t df_cap = q4_df_state_ring_cap(st);
         if (st->df_kv_ring_vaddr) {
             q4_dcache_flush_inv((const void *)(uintptr_t)st->df_kv_ring_vaddr,
-                                (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t));
+                                (size_t)q4_df_kv_ring_bytes_for_cap(df_cap));
         }
         if (st->df_ring_tag_vaddr) {
             q4_dcache_flush_inv((const void *)(uintptr_t)st->df_ring_tag_vaddr,
-                                (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t));
+                                (size_t)q4_df_ring_tags_bytes_for_cap(df_cap));
         }
     }
     for (uint32_t s = 0u; s <= Q4_QSA_LAYERS; s++) {
@@ -3355,8 +3356,9 @@ int q4_engine_release_state_for_import(q4_engine_ctx_t *ctx,
     const size_t gdn_conv_b  = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
     const size_t ple_conv_b  = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
     const size_t r_save_b    = (size_t)ctx->max_batch_k * 8192u * sizeof(float);
-    const size_t df_kv_b     = (size_t)Q4_DF_LAYERS * 2u * Q4_DF_RING_SIZE * Q4_DF_HEADS_KV * Q4_DF_HEAD_DIM * sizeof(uint16_t);
-    const size_t df_tag_b    = (size_t)Q4_DF_RING_SIZE * sizeof(uint64_t);
+    const uint32_t df_cap    = q4_df_state_ring_cap(st);
+    const size_t df_kv_b     = (size_t)q4_df_kv_ring_bytes_for_cap(df_cap);
+    const size_t df_tag_b    = (size_t)q4_df_ring_tags_bytes_for_cap(df_cap);
 
     if (st->qsa_k_vaddr && sl_want > 0u) {
         const uint8_t *qk = (const uint8_t *)(uintptr_t)st->qsa_k_vaddr;

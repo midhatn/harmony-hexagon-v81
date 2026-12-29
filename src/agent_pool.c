@@ -62,6 +62,7 @@ typedef struct agent_slot {
     bool                  owns_grammar_fsm;
 
     uint32_t              waiter_count;
+    uint32_t              waiters_by_prio[3];
     uint64_t              generation;
     uint32_t              wait_age_ticks;
     uint64_t              wait_enq_seq;
@@ -1019,10 +1020,17 @@ int q4_agent_pool_switch_to_slot(q4_agent_pool_t *pool,
  * P0-Preempting Turn Scheduler & Cooperative Yield / Resume
  * ========================================================================== */
 
+static uint32_t highest_waiter_prio_locked(const agent_slot_t *s) {
+    if (s->waiters_by_prio[0] > 0u) return 0u;
+    if (s->waiters_by_prio[1] > 0u) return 1u;
+    if (s->waiters_by_prio[2] > 0u) return 2u;
+    return (uint32_t)slot_prio_load(s);
+}
+
 static uint32_t effective_wait_prio_locked(const agent_slot_t *s) {
-    const q4_agent_prio_t pr = slot_prio_load(s);
-    if (pr == Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
-    uint32_t p = (uint32_t)pr;
+    const uint32_t wp = highest_waiter_prio_locked(s);
+    if (wp == (uint32_t)Q4_AGENT_PRIO_P0_USER_VOICE) return 0u;
+    uint32_t p = wp;
     uint32_t boost = s->wait_age_ticks / Q4_AGENT_AGING_THRESHOLD;
     if (boost > 0u && p > 1u) {
         p = (p > boost + 1u) ? (p - boost) : 1u; /* Aging can lift P2 -> P1, never beats P0 */
@@ -1052,7 +1060,12 @@ static bool is_next_waiter_locked(const q4_agent_pool_t *pool, uint32_t slot_id)
 int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
                                uint32_t slot_id,
                                q4_agent_prio_t priority) {
-    if (!pool || slot_id >= Q4_AGENT_POOL_MAX_SLOTS) return Q4_AGENT_ERR_INVALID;
+    if (!pool || slot_id >= Q4_AGENT_POOL_MAX_SLOTS ||
+        (uint32_t)priority > (uint32_t)Q4_AGENT_PRIO_P2_BACKGROUND) {
+        return Q4_AGENT_ERR_INVALID;
+    }
+
+    const uint32_t p_idx = (uint32_t)priority;
 
     pthread_mutex_lock(&pool->mu);
     agent_slot_t *s = &pool->slots[slot_id];
@@ -1068,11 +1081,10 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
     const uint64_t my_gen = s->generation;
     const bool first_waiter = (s->waiter_count == 0u);
     s->waiter_count++;
-    /* Never clobber an actively running turn's priority or overwrite an earlier waiter's order. */
+    s->waiters_by_prio[p_idx]++;
+    /* Never clobber an actively running turn's priority; effective wait priority uses waiters_by_prio[]. */
     if (s->state != Q4_HAGENT_RUNNING) {
-        if (first_waiter || (uint32_t)priority < (uint32_t)slot_prio_load(s)) {
-            slot_prio_store(s, priority);
-        }
+        slot_prio_store(s, (q4_agent_prio_t)highest_waiter_prio_locked(s));
     }
     if (first_waiter) {
         s->wait_age_ticks = 0u;
@@ -1100,7 +1112,10 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
 
     for (;;) {
         if (!s->in_use || s->generation != my_gen) {
-            if (s->generation == my_gen && s->waiter_count > 0u) s->waiter_count--;
+            if (s->generation == my_gen) {
+                if (s->waiter_count > 0u) s->waiter_count--;
+                if (s->waiters_by_prio[p_idx] > 0u) s->waiters_by_prio[p_idx]--;
+            }
             if (is_p0) {
                 uint32_t rem = atomic_fetch_sub_explicit(&pool->p0_waiters, 1u, memory_order_acq_rel) - 1u;
                 if (rem == 0u) {
@@ -1113,6 +1128,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
         }
         if (atomic_load_explicit(&s->cancelled, memory_order_acquire)) {
             if (s->waiter_count > 0u) s->waiter_count--;
+            if (s->waiters_by_prio[p_idx] > 0u) s->waiters_by_prio[p_idx]--;
             if (is_p0) {
                 uint32_t rem = atomic_fetch_sub_explicit(&pool->p0_waiters, 1u, memory_order_acq_rel) - 1u;
                 if (rem == 0u) {
@@ -1125,6 +1141,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
         }
         uint32_t cur_run = atomic_load_explicit(&pool->running_slot_id, memory_order_acquire);
         if (cur_run == Q4_AGENT_SLOT_INVALID && s->state != Q4_HAGENT_RUNNING &&
+            p_idx == highest_waiter_prio_locked(s) &&
             is_next_waiter_locked(pool, slot_id)) {
             break;
         }
@@ -1133,6 +1150,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
 
     /* Claim execution turn and age all other waiting P1/P2 slots (starvation-free!) */
     if (s->waiter_count > 0u) s->waiter_count--;
+    if (s->waiters_by_prio[p_idx] > 0u) s->waiters_by_prio[p_idx]--;
     slot_prio_store(s, priority);
     if (s->waiter_count == 0u) {
         s->wait_age_ticks = 0u;
@@ -1156,7 +1174,7 @@ int q4_agent_pool_acquire_turn(q4_agent_pool_t *pool,
     } else {
         for (uint32_t i = 0u; i < Q4_AGENT_POOL_MAX_SLOTS; i++) {
             if (i != slot_id && pool->slots[i].in_use && pool->slots[i].waiter_count > 0u &&
-                slot_prio_load(&pool->slots[i]) != Q4_AGENT_PRIO_P0_USER_VOICE) {
+                highest_waiter_prio_locked(&pool->slots[i]) != (uint32_t)Q4_AGENT_PRIO_P0_USER_VOICE) {
                 pool->slots[i].wait_age_ticks++;
             }
         }
@@ -1258,10 +1276,10 @@ bool q4_agent_pool_should_interleave_p0_decode(const q4_agent_pool_t *pool,
         if (i == prefill_slot_id) continue;
         const agent_slot_t *s = &mp->slots[i];
         if (!s->in_use) continue;
-        if (slot_prio_load(s) != Q4_AGENT_PRIO_P0_USER_VOICE) continue;
         if (atomic_load_explicit(&s->cancelled, memory_order_acquire)) continue;
-        if (s->waiter_count > 0u ||
-            (s->queued_k_tokens > 0u &&
+        if (s->waiters_by_prio[0] > 0u ||
+            (slot_prio_load(s) == Q4_AGENT_PRIO_P0_USER_VOICE &&
+             s->queued_k_tokens > 0u &&
              (s->state == Q4_HAGENT_HOT || s->state == Q4_HAGENT_PREEMPTED))) {
             p0_ready = true;
             break;

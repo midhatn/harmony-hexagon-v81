@@ -640,13 +640,20 @@ int q4_hkv_stagger_load_phase_file(q4_hkv_stagger_scheduler_t *sched,
         return drc;
     }
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return Q4_HKV_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size != (off_t)Q4_HKV_PHASE_MANIFEST_BYTES) {
         close(fd);
         return Q4_HKV_ERR_CORRUPT;
+    }
+    {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+            close(fd);
+            return Q4_HKV_ERR_IO;
+        }
     }
 
     uint8_t raw[Q4_HKV_PHASE_MANIFEST_BYTES];
@@ -2229,7 +2236,7 @@ int q4_hkv_dlog_open(const char *path,
         }
     }
 
-    int oflags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+    int oflags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     if (create_if_missing) oflags |= O_CREAT;
     int fd = open(path, oflags, 0600);
     if (fd < 0) return Q4_HKV_ERR_IO;
@@ -2238,6 +2245,13 @@ int q4_hkv_dlog_open(const char *path,
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
         return Q4_HKV_ERR_IO;
+    }
+    {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+            close(fd);
+            return Q4_HKV_ERR_IO;
+        }
     }
 
     q4_hkv_dlog_t *log = (q4_hkv_dlog_t *)calloc(1u, sizeof(*log));
@@ -3146,7 +3160,7 @@ static int fdpool_open_file_raw(const char *path,
                                 int *out_errno) {
     *out_fd    = -1;
     *out_errno = 0;
-    int flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC;
+    int flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
     if (writable && allow_create) flags |= O_CREAT;
 
     int fd = open(path, flags, 0600);
@@ -3159,6 +3173,14 @@ static int fdpool_open_file_raw(const char *path,
         close(fd);
         *out_errno = EINVAL;
         return Q4_HKV_ERR_IO;
+    }
+    {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+            *out_errno = errno;
+            close(fd);
+            return Q4_HKV_ERR_IO;
+        }
     }
     *out_fd = fd;
     return Q4_HKV_OK;

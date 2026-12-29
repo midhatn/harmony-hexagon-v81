@@ -972,6 +972,124 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
     q4_engine_close(eng);
 }
 
+/* ============================================================================
+ * 13. #325-3: agent_pool P0 preemption livelock & intra-slot P2-steals-from-P0
+ * ========================================================================== */
+typedef struct {
+    q4_agent_pool_t *pool;
+    uint32_t         slot_id;
+    q4_agent_prio_t  prio;
+    _Atomic int     *order_ctr;
+    int              my_order;
+    int              rc;
+} t325_waiter_arg_t;
+
+static void *t325_waiter_fn(void *arg) {
+    t325_waiter_arg_t *w = (t325_waiter_arg_t *)arg;
+    w->rc = q4_agent_pool_acquire_turn(w->pool, w->slot_id, w->prio);
+    if (w->rc == Q4_AGENT_OK) {
+        w->my_order = atomic_fetch_add(w->order_ctr, 1);
+        q4_agent_pool_release_turn(w->pool, w->slot_id, false);
+    }
+    return NULL;
+}
+
+static void test_325_3_agent_pool_p0_livelock_and_prio_theft(void) {
+    printf("[13/13] #325-3 agent_pool P0 preemption livelock & intra-slot priority theft...\n");
+
+    /* Case A: Slot 0 RUNNING at P2; Thread B waits on Slot 0 at P0; Thread C waits on Slot 1 at P1.
+     * Releasing Slot 0 MUST grant Slot 0 (P0) strictly before Slot 1 (P1) with ZERO livelock! */
+    {
+        q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+        CHECK(pool != NULL, "#325-3A pool created");
+        uint32_t s0 = 0u, s1 = 0u;
+        CHECK(q4_agent_pool_register_or_get(pool, "slot-0", Q4_AGENT_PRIO_P2_BACKGROUND, &s0) == Q4_AGENT_OK &&
+              q4_agent_pool_register_or_get(pool, "slot-1", Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &s1) == Q4_AGENT_OK,
+              "#325-3A registered slot 0 (P2) & slot 1 (P1)");
+
+        /* Invalid priority fails closed */
+        CHECK(q4_agent_pool_acquire_turn(pool, s0, (q4_agent_prio_t)99) == Q4_AGENT_ERR_INVALID,
+              "#325-3 invalid priority enum rejected fail-closed");
+
+        CHECK(q4_agent_pool_acquire_turn(pool, s0, Q4_AGENT_PRIO_P2_BACKGROUND) == Q4_AGENT_OK,
+              "#325-3A slot 0 acquires initial P2 turn");
+
+        _Atomic int order = 0;
+        t325_waiter_arg_t w_p1 = { pool, s1, Q4_AGENT_PRIO_P1_INTERACTIVE_CUA, &order, -1, -99 };
+        t325_waiter_arg_t w_p0 = { pool, s0, Q4_AGENT_PRIO_P0_USER_VOICE,      &order, -1, -99 };
+        pthread_t th_p1, th_p0;
+        CHECK(pthread_create(&th_p1, NULL, t325_waiter_fn, &w_p1) == 0, "#325-3A spawn P1 waiter on slot 1");
+        CHECK(pthread_create(&th_p0, NULL, t325_waiter_fn, &w_p0) == 0, "#325-3A spawn P0 waiter on slot 0");
+
+        /* Wait until both waiters are queued (queue_depth == 2, p0_waiters == 1) */
+        for (int i = 0; i < 400; i++) {
+            q4_agent_pool_stats_t st;
+            q4_agent_pool_get_stats(pool, &st);
+            if (st.queue_depth >= 2u && st.p0_waiters >= 1u) break;
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
+        CHECK(q4_agent_pool_should_yield(pool, s0),
+              "#325-3A running P2 slot sees p0_preempt_requested while P0 waits on same slot");
+
+        CHECK(q4_agent_pool_release_turn(pool, s0, false) == Q4_AGENT_OK, "#325-3A release slot 0");
+        pthread_join(th_p0, NULL);
+        pthread_join(th_p1, NULL);
+
+        CHECK(w_p0.rc == Q4_AGENT_OK && w_p1.rc == Q4_AGENT_OK &&
+              w_p0.my_order == 0 && w_p1.my_order == 1,
+              "#325-3A P0 waiter on slot 0 beats P1 waiter on slot 1 with zero livelock");
+        q4_agent_pool_destroy(pool);
+    }
+
+    /* Case B: Intra-slot priority theft: Slot 0 RUNNING at P2, BOTH a P2 waiter AND a P0 waiter
+     * wait on Slot 0 concurrently. Across 12 trials, P0 MUST ALWAYS beat P2 on Slot 0! */
+    {
+        q4_agent_pool_t *pool = q4_agent_pool_create(4u, NULL);
+        CHECK(pool != NULL, "#325-3B pool created");
+        uint32_t s0 = 0u;
+        CHECK(q4_agent_pool_register_or_get(pool, "slot-shared", Q4_AGENT_PRIO_P2_BACKGROUND, &s0) == Q4_AGENT_OK,
+              "#325-3B registered shared slot");
+        int thefts = 0;
+        for (int iter = 0; iter < 12; iter++) {
+            if (q4_agent_pool_acquire_turn(pool, s0, Q4_AGENT_PRIO_P2_BACKGROUND) != Q4_AGENT_OK) {
+                thefts++;
+                break;
+            }
+            _Atomic int order = 0;
+            t325_waiter_arg_t w_p2 = { pool, s0, Q4_AGENT_PRIO_P2_BACKGROUND, &order, -1, -99 };
+            t325_waiter_arg_t w_p0 = { pool, s0, Q4_AGENT_PRIO_P0_USER_VOICE, &order, -1, -99 };
+            pthread_t th_p2, th_p0;
+            /* Enqueue P2 FIRST so P2 is older, then enqueue P0 */
+            pthread_create(&th_p2, NULL, t325_waiter_fn, &w_p2);
+            for (int k = 0; k < 200; k++) {
+                q4_agent_pool_stats_t st;
+                q4_agent_pool_get_stats(pool, &st);
+                if (st.queue_depth >= 1u) break;
+                struct timespec ts = { 0, 500000 };
+                nanosleep(&ts, NULL);
+            }
+            pthread_create(&th_p0, NULL, t325_waiter_fn, &w_p0);
+            for (int k = 0; k < 200; k++) {
+                q4_agent_pool_stats_t st;
+                q4_agent_pool_get_stats(pool, &st);
+                if (st.queue_depth >= 2u && st.p0_waiters >= 1u) break;
+                struct timespec ts = { 0, 500000 };
+                nanosleep(&ts, NULL);
+            }
+            q4_agent_pool_release_turn(pool, s0, false);
+            pthread_join(th_p0, NULL);
+            pthread_join(th_p2, NULL);
+            if (w_p0.rc != Q4_AGENT_OK || w_p2.rc != Q4_AGENT_OK ||
+                w_p0.my_order != 0 || w_p2.my_order != 1) {
+                thefts++;
+            }
+        }
+        CHECK(thefts == 0, "#325-3B intra-slot P0 strictly beats earlier P2 waiter across 12/12 trials (0 thefts)");
+        q4_agent_pool_destroy(pool);
+    }
+}
+
 int main(void) {
     printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304) & Track 4.2-9A Guardrails Suite ===\n");
     test_300_1_q4al_uint32_wrap();
@@ -983,6 +1101,7 @@ int main(void) {
     test_300_10_fifo_and_symlink_hardening();
     test_42_9a_perf_state_telemetry();
     test_m2_engine_apk_hkv_aead_perf_bridge();
+    test_325_3_agent_pool_p0_livelock_and_prio_theft();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
