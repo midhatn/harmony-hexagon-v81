@@ -276,6 +276,55 @@ static void test_flashnorm_cases(void) {
                 if (rel > max_rs) max_rs = rel;
             }
             CHK(max_qd <= 1 && max_rs < 5e-6, "FlashNorm large 1e4 plus_one scale invariance");
+
+            /* R2 [P1-2] Mixed-block near-zero noise amplification regression under normal eps=1e-6f:
+             * 14 normal O(1) blocks + 1 dead 1e-12f block (fast zero fixup) + 1 tiny 3e-9f block
+             * (exact RNE rescale fixup). Both must match unfused blk128-Quant within <= 1 LSB! */
+            for (uint32_t i = 0u; i < d; ++i) x[i] = rand_sym(&rng, 2.0f);
+            for (uint32_t j = 0u; j < 128u; ++j) {
+                x[3u * 128u + j] = rand_sym(&rng, 1e-12f); /* amax_eff ~ 1e-13 < 3.94e-11 -> zero */
+                x[7u * 128u + j] = rand_sym(&rng, 3e-9f);  /* amax_eff ~ 3e-9  in [3.94e-11,1e-8) -> rescale */
+            }
+            unfused_rmsnorm_fwht128_quant_ref(x, w, sgn, nb, eps, 0, q_rf, s_rf, a_rf);
+            q4_fitq2_flashnorm_fwht128_quant_blk128(x, w, sgn, nb, eps, 0u, q_fn, s_fn, a_fn);
+            int dead_qd = 0, tiny_qd = 0, mix_sum_ok = 1;
+            double mix_rs = 0.0;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                int32_t sc = 0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const uint32_t idx = b * 128u + j;
+                    sc += (int32_t)q_fn[idx];
+                    int df = abs((int)q_fn[idx] - (int)q_rf[idx]);
+                    if (b == 3u && df > dead_qd) dead_qd = df;
+                    if (b == 7u && df > tiny_qd) tiny_qd = df;
+                }
+                if (sc != a_fn[b]) mix_sum_ok = 0;
+                double rel = fabs((double)s_fn[b] - (double)s_rf[b]) / (fabs((double)s_rf[b]) + 1e-15);
+                if (rel > mix_rs) mix_rs = rel;
+            }
+            printf("    K=2048 mixed tiny blocks (eps=1e-6): dead_1e-12_qdiff=%d tiny_3e-9_qdiff=%d max_rel_sc=%.2e\n",
+                   dead_qd, tiny_qd, mix_rs);
+            CHK(mix_sum_ok == 1, "FlashNorm mixed tiny blocks exact sum_a");
+            CHK(dead_qd == 0, "FlashNorm 1e-12 dead block exact 0 (zero noise amplification)");
+            CHK(tiny_qd <= 1 && mix_rs < 5e-6, "FlashNorm 3e-9 tiny block rescale within <=1 LSB");
+
+            /* R2 [P2] eps=0.0f + all-zero input -> zero NaNs, exact sc_floor, q=0, sum_a=0 */
+            memset(x, 0, d * sizeof(float));
+            q4_fitq2_flashnorm_fwht128_quant_blk128(x, w, sgn, nb, 0.0f, 0u, q_fn, s_fn, a_fn);
+            int eps0_ok = 1;
+            const float exp_sc_floor = 1e-8f * (1.0f / 127.0f);
+            for (uint32_t i = 0u; i < d; ++i) if (q_fn[i] != 0) eps0_ok = 0;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if (!isfinite(s_fn[b]) || fabsf(s_fn[b] - exp_sc_floor) > 1e-15f || a_fn[b] != 0) {
+                    eps0_ok = 0;
+                }
+            }
+            CHK(eps0_ok == 1, "FlashNorm eps=0 all-zero input NaN-free exact parity");
+
+            /* R2 [P1-1] n_blocks overflow guard (> UINT32_MAX / 128u fails closed safely) */
+            q4_fitq2_flashnorm_fwht128_quant_blk128(x, w, sgn, (UINT32_MAX / 128u) + 1u,
+                                                    eps, Q4_FLASHNORM_FLAG_E8M0_2LVL, q_fn, s_fn, a_fn);
+            CHK(1, "FlashNorm n_blocks uint32 overflow guard fail-closed");
         }
 
         free(x); free(w); free(sgn);

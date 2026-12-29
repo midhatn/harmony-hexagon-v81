@@ -99,22 +99,26 @@ void q4_hvx_fitq2_quant_blk128_e8m0_i8_sum_v81(
     float       *scale_out,
     int32_t     *sum_a_out);
 
-/* Scale FP32 vector by scalar via v79+ vmpy(v.sf, r.sf) (0 vsplat, 0 spills). */
+/* Scale FP32 vector by scalar via v79+ vmpy(v.sf, r.sf) (0 vsplat, 0 spills).
+ * Preconditions: dst and src must be 128 B aligned; n_elems must be a multiple of 32. */
 void q4_hvx_scale_f32_rsf_v81(float *dst, const float *src, float scale, uint32_t n_elems);
 
 /* Quantize 128-element-multiple FP16 vector to signed INT8 via v79+ vmpy(v.hf, r.hf),
- * v81+ v.h = v.hf:rnd (with exact v79 fallback), and v79+ vasr(hi, lo, 0):rnd:sat. */
+ * v81+ v.h = v.hf:rnd (with exact v79 fallback), and v79+ vasr(hi, lo, 0):rnd:sat + vdeal.
+ * Preconditions: dst_s8 and src_f16 must be 128 B aligned; n_elems must be a multiple of 128. */
 void q4_hvx_f16_to_s8_rnd_v81(int8_t *dst_s8, const uint16_t *src_f16,
                               uint16_t inv_scale_hf, uint32_t n_elems);
 
 /* Hardware floor(log2(|x|)) via v81+ vilog2 (exact IEEE fallback on v79).
  * Note: vilog2(sf) emits 32x int32_t (0.0 -> INT32_MIN);
- *       vilog2(hf) emits 64x int16_t (0.0 -> INT16_MIN). */
+ *       vilog2(hf) emits 64x int16_t (0.0 -> INT16_MIN).
+ * Preconditions: pointers must be 128 B aligned; n_elems must be a multiple of 32 (f32) or 64 (f16). */
 void q4_hvx_vilog2_f32_v81(int32_t *dst_i32, const float *src_f32, uint32_t n_elems);
 void q4_hvx_vilog2_f16_v81(int16_t *dst_i16, const uint16_t *src_f16, uint32_t n_elems);
 
 /* 4-instruction vlut4 + vmpa/vmps piecewise cubic FP16 reciprocal for positive
- * normal FP16 inputs in [1.0, 16384.0] (peak error 1.13e-4, < 0.5 ULP FP16). */
+ * normal FP16 inputs in [1.0, 16384.0] (peak error 1.13e-4, < 0.5 ULP FP16).
+ * Preconditions: dst_f16 and src_f16 must be 128 B aligned; n_elems must be a multiple of 64. */
 void q4_hvx_recip_pos_f16_v81(uint16_t *dst_f16, const uint16_t *src_f16, uint32_t n_elems);
 
 /* =========================================================================

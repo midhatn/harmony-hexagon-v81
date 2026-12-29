@@ -19,6 +19,7 @@
 #include "../hw_quant/v4/fitq2_ref.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1219,14 +1220,14 @@ int q4_fitq2_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
 
 /* Runtime A/B toggle for Two-Level Global-Mantissa + Per-Block E8M0 activation
  * scaling (default 0 = exact FP32 per-block; 1 = E8M0 two-level for Rule-1 A/B). */
-static int g_fitq2_e8m0_act_mode = 0;
+static _Atomic int g_fitq2_e8m0_act_mode = 0;
 
 void q4_fitq2_set_e8m0_act_mode(int enable) {
-    g_fitq2_e8m0_act_mode = (enable != 0) ? 1 : 0;
+    atomic_store_explicit(&g_fitq2_e8m0_act_mode, (enable != 0) ? 1 : 0, memory_order_release);
 }
 
 int q4_fitq2_get_e8m0_act_mode(void) {
-    return g_fitq2_e8m0_act_mode;
+    return atomic_load_explicit(&g_fitq2_e8m0_act_mode, memory_order_acquire);
 }
 
 static void fitq2_quant_blk128_e8m0_scalar(const float *x, uint32_t n_blocks,
@@ -1303,7 +1304,8 @@ static void fitq2_quant_blk128_e8m0_scalar(const float *x, uint32_t n_blocks,
 void q4_fitq2_quant_blk128_e8m0_i8_sum(const float *x, uint32_t n_blocks,
                                        int8_t *q_out, float *scale_out,
                                        int32_t *sum_a_out) {
-    if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
+    if (!x || n_blocks == 0u || n_blocks > (UINT32_MAX / 128u) ||
+        !q_out || !scale_out || !sum_a_out) return;
 #if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
     if ((((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
         q4_hvx_fitq2_quant_blk128_e8m0_i8_sum_v81(x, n_blocks, q_out, scale_out, sum_a_out);
@@ -1323,10 +1325,12 @@ void q4_fitq2_flashnorm_fwht128_quant_blk128(
     int8_t        *q_out,
     float         *scale_out,
     int32_t       *sum_a_out) {
-    if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
+    if (!x || n_blocks == 0u || n_blocks > (UINT32_MAX / 128u) ||
+        !q_out || !scale_out || !sum_a_out) return;
     const uint32_t d = n_blocks * 128u;
+    const float eff_eps = (eps > 0.0f && isfinite(eps)) ? eps : 0.0f;
     const int use_e8m0 = ((flags & Q4_FLASHNORM_FLAG_E8M0_2LVL) != 0u) ||
-                         (g_fitq2_e8m0_act_mode != 0);
+                         (atomic_load_explicit(&g_fitq2_e8m0_act_mode, memory_order_acquire) != 0);
 #if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
     if (!use_e8m0 &&
         (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u &&
@@ -1341,7 +1345,7 @@ void q4_fitq2_flashnorm_fwht128_quant_blk128(
         args.sum_a_out = sum_a_out;
         args.n_blocks  = n_blocks;
         args.inv_d     = 1.0f / (float)d;
-        args.eps       = eps;
+        args.eps       = eff_eps;
         args.flags     = flags;
         q4_hvx_flashnorm_fwht128_quant_blk128_v81(&args);
         return;
@@ -1354,7 +1358,9 @@ void q4_fitq2_flashnorm_fwht128_quant_blk128(
 
     if (use_e8m0) {
         /* Materialize unscaled rotated blocks, compute deferred inv_rms, then E8M0 quantize. */
-        float *tmp = (float *)fitq_alloc128((size_t)d * sizeof(float));
+        size_t tmp_bytes = 0u;
+        if (!fitq_mul_fits_size((uint64_t)d, sizeof(float), &tmp_bytes)) return;
+        float *tmp = (float *)fitq_alloc128(tmp_bytes);
         if (!tmp) return;
         for (uint32_t i = 0u; i < d; ++i) {
             const float xi = x[i];
@@ -1362,11 +1368,12 @@ void q4_fitq2_flashnorm_fwht128_quant_blk128(
             const float gi = w ? (plus_one ? (1.0f + w[i]) : w[i]) : 1.0f;
             tmp[i] = xi * gi;
         }
-        const float inv_rms = 1.0f / sqrtf(sum_sq * (1.0f / (float)d) + eps);
+        const float mean_sq = sum_sq * (1.0f / (float)d) + eff_eps;
+        const float inv_rms = (mean_sq > 0.0f && isfinite(mean_sq)) ? (1.0f / sqrtf(mean_sq)) : 0.0f;
         const float factor  = inv_rms * inv_sq128;
         fitq_apply_signs_scalar(tmp, in_signs, d);
-        for (uint32_t b = 0u; b < n_blocks; ++b) {
-            float *p = tmp + (size_t)b * 128u;
+        for (uint32_t base = 0u; base + 128u <= d; base += 128u) {
+            float *p = tmp + base;
             for (uint32_t h = 1u; h < 128u; h <<= 1) {
                 for (uint32_t i = 0u; i < 128u; i += (h << 1)) {
                     for (uint32_t j = 0u; j < h; ++j) {
@@ -1432,19 +1439,41 @@ void q4_fitq2_flashnorm_fwht128_quant_blk128(
         }
         sum_a_out[b] = sum;
     }
-    const float inv_rms = 1.0f / sqrtf(sum_sq * (1.0f / (float)d) + eps);
+    const float mean_sq = sum_sq * (1.0f / (float)d) + eff_eps;
+    const float inv_rms = (mean_sq > 0.0f && isfinite(mean_sq)) ? (1.0f / sqrtf(mean_sq)) : 0.0f;
     const float factor  = inv_rms * inv_sq128;
+    const float sc_floor = 1e-8f * (1.0f / 127.0f);
     for (uint32_t b = 0u; b < n_blocks; ++b) {
-        float amax_eff = scale_out[b] * factor;
-        if (amax_eff < 1e-8f) amax_eff = 1e-8f;
-        scale_out[b] = amax_eff * (1.0f / 127.0f);
+        const float amax_eff = scale_out[b] * factor;
+        if (amax_eff >= 1e-8f) {
+            scale_out[b] = amax_eff * (1.0f / 127.0f);
+        } else {
+            int8_t *qb = q_out + (size_t)b * 128u;
+            scale_out[b] = sc_floor;
+            if (!(amax_eff >= 3.9370078e-11f)) {
+                memset(qb, 0, 128u);
+                sum_a_out[b] = 0;
+            } else {
+                const float r = amax_eff * 1e8f;
+                int32_t sum = 0;
+                for (uint32_t i = 0u; i < 128u; ++i) {
+                    int32_t q = (int32_t)nearbyintf((float)qb[i] * r);
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    qb[i] = (int8_t)q;
+                    sum += q;
+                }
+                sum_a_out[b] = sum;
+            }
+        }
     }
 }
 
 void q4_fitq2_quant_blk128_i8_sum(const float *x, uint32_t n_blocks,
                                   int8_t *q_out, float *scale_out, int32_t *sum_a_out) {
-    if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
-    if (g_fitq2_e8m0_act_mode != 0) {
+    if (!x || n_blocks == 0u || n_blocks > (UINT32_MAX / 128u) ||
+        !q_out || !scale_out || !sum_a_out) return;
+    if (atomic_load_explicit(&g_fitq2_e8m0_act_mode, memory_order_acquire) != 0) {
         q4_fitq2_quant_blk128_e8m0_i8_sum(x, n_blocks, q_out, scale_out, sum_a_out);
         return;
     }
