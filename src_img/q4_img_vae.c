@@ -3001,11 +3001,14 @@ static int flux2_encoder_run_tile(const flux2_encoder_t *e,
     }
 
     /* 1. encoder.conv_in: 3 -> C0 */
-    int rc = wan_conv2d_run(rpc, &e->conv_in, rgb_chw_neg1_1, NULL, cur, H, W, tm);
+    int rc = Q4_IMG_OK;
+    if (rpc && q4_img_fastrpc_is_preempt_requested(rpc)) { rc = Q4_IMG_ERR_PREEMPTED; goto cleanup; }
+    rc = wan_conv2d_run(rpc, &e->conv_in, rgb_chw_neg1_1, NULL, cur, H, W, tm);
     if (rc != Q4_IMG_OK) goto cleanup;
 
     /* 2. 4 DownEncoderBlock2D stages: C0 -> C1 -> C2 -> C3 (3x stride-2 downsample -> H/8, W/8) */
     for (uint32_t s = 0u; s < 4u; s++) {
+        if (rpc && q4_img_fastrpc_is_preempt_requested(rpc)) { rc = Q4_IMG_ERR_PREEMPTED; goto cleanup; }
         const uint32_t cs = down_c[s];
         const size_t   sp = (size_t)H * (size_t)W;
         if (e->down_r[s][0].conv1.c_in != cs) {
@@ -3042,6 +3045,7 @@ static int flux2_encoder_run_tile(const flux2_encoder_t *e,
     }
 
     /* 3. mid_block: mid_r[0] -> spatial self-attn -> mid_r[1] */
+    if (rpc && q4_img_fastrpc_is_preempt_requested(rpc)) { rc = Q4_IMG_ERR_PREEMPTED; goto cleanup; }
     const size_t sp_v = (size_t)H * (size_t)W;
     if (!nxt) {
         nxt = (float *)malloc((size_t)C3 * sp_v * sizeof(float));
@@ -3056,6 +3060,7 @@ static int flux2_encoder_run_tile(const flux2_encoder_t *e,
     { float *sw = cur; cur = nxt; nxt = sw; }
 
     /* 4. conv_norm_out (GroupNorm32) -> SiLU -> conv_out (C3 -> 64) -> [quant_conv (64 -> 64)] */
+    if (rpc && q4_img_fastrpc_is_preempt_requested(rpc)) { rc = Q4_IMG_ERR_PREEMPTED; goto cleanup; }
     {
         const uint64_t tn0 = tm ? q4_img_now_ns() : 0ULL;
         flux2_groupnorm32_chw(cur, e->norm_out_g, e->norm_out_b, nxt, C3, H, W, true);
@@ -3153,6 +3158,10 @@ int q4_img_flux2_vae_encode_rgb_f32_ex(const q4_img_file_t *vae_file,
             const uint32_t th = ty1 - ty0;
             uint32_t tx0 = 0u;
             for (;;) {
+                if (rpc && q4_img_fastrpc_is_preempt_requested(rpc)) {
+                    rc = Q4_IMG_ERR_PREEMPTED;
+                    break;
+                }
                 uint32_t tx1 = tx0 + tile_px;
                 if (tx1 >= img_w) {
                     tx1 = img_w;
@@ -3241,7 +3250,9 @@ int q4_img_flux2_vae_encode_rgb_u8(const q4_img_file_t *vae_file,
                                    q4_img_vae_timing_t *out_timing) {
     if (!vae_file || !rgb_u8 || !out_latents_chw ||
         in_w == 0u || in_h == 0u || w_lat == 0u || h_lat == 0u ||
-        in_w != w_lat * 16u || in_h != h_lat * 16u) {
+        w_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 16u) || h_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 16u) ||
+        in_w != w_lat * 16u || in_h != h_lat * 16u ||
+        !vae_f32_dims_ok(128u, (size_t)h_lat, (size_t)w_lat)) {
         return Q4_IMG_ERR_ARG;
     }
     const size_t sp = (size_t)in_h * (size_t)in_w;
@@ -3581,21 +3592,26 @@ int q4_img_vae_encode_image(const q4_img_file_t *vae_file,
         return Q4_IMG_ERR_ARG;
     }
     /* Real 128-channel AutoencoderKLFlux2 Encoder whenever full encoder+decoder VAE is provided */
-    if (c_lat == 128u && in_w == w_lat * 16u && in_h == h_lat * 16u &&
-        q4_img_flux2_vae_file_has_encoder(vae_file)) {
-        const size_t sp_lat = (size_t)h_lat * (size_t)w_lat;
-        float *lat_chw = (float *)malloc(128u * sp_lat * sizeof(float));
-        if (!lat_chw) return Q4_IMG_ERR_OOM;
-        int rc = q4_img_flux2_vae_encode_rgb_u8(vae_file, NULL, rgb_u8, in_w, in_h,
-                                                w_lat, h_lat, lat_chw, NULL);
-        if (rc == Q4_IMG_OK) {
-            for (size_t pos = 0u; pos < sp_lat; pos++) {
-                float *dst = out_latents_hwc + pos * 128u;
-                for (uint32_t c = 0u; c < 128u; c++) dst[c] = lat_chw[(size_t)c * sp_lat + pos];
-            }
+    if (c_lat == 128u && q4_img_flux2_vae_file_has_encoder(vae_file)) {
+        if (w_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 16u) || h_lat > (Q4_IMG_VAE_MAX_OUT_DIM / 16u) ||
+            !vae_f32_dims_ok(128u, (size_t)h_lat, (size_t)w_lat)) {
+            return Q4_IMG_ERR_ARG;
         }
-        free(lat_chw);
-        return rc;
+        if (in_w == w_lat * 16u && in_h == h_lat * 16u) {
+            const size_t sp_lat = (size_t)h_lat * (size_t)w_lat;
+            float *lat_chw = (float *)malloc(128u * sp_lat * sizeof(float));
+            if (!lat_chw) return Q4_IMG_ERR_OOM;
+            int rc = q4_img_flux2_vae_encode_rgb_u8(vae_file, NULL, rgb_u8, in_w, in_h,
+                                                    w_lat, h_lat, lat_chw, NULL);
+            if (rc == Q4_IMG_OK) {
+                for (size_t pos = 0u; pos < sp_lat; pos++) {
+                    float *dst = out_latents_hwc + pos * 128u;
+                    for (uint32_t c = 0u; c < 128u; c++) dst[c] = lat_chw[(size_t)c * sp_lat + pos];
+                }
+            }
+            free(lat_chw);
+            return rc;
+        }
     }
     /* Real 4-channel WanVAE Encoder whenever a full 194-tensor WanVAE container is provided */
     if (c_lat == 16u && q4_img_wan_vae_file_has_encoder(vae_file)) {

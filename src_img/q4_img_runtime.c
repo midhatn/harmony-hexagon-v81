@@ -1949,10 +1949,53 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 }
             }
         }
+        if (rc == Q4_IMG_OK &&
+            (atomic_load_explicit(&eng->cancel_flag, memory_order_acquire) ||
+             eng_is_preempt_requested(eng))) {
+            rc = Q4_IMG_ERR_PREEMPTED;
+        }
         if (rc != Q4_IMG_OK) {
             free(canvas_rgb); free(mask_u8); free(soft_alpha);
             free(latent_mask); free(z_clean_chw); free(z_noise_chw);
             free(prompt_embeds);
+            const double s2_ms = (double)(q4_img_now_ns() - t_s2_0) * 1e-6;
+            const bool is_preempt_rc = (rc == Q4_IMG_ERR_PREEMPTED || rc == Q4_IMG_ERR_YIELDED);
+            if (is_preempt_rc &&
+                atomic_load_explicit(&eng->cancel_flag, memory_order_acquire)) {
+                eng_clear_cancel_preempt_latch(eng);
+                if (out_stats) {
+                    out_stats->stage1_te_ms            = stage1_ms;
+                    out_stats->stage2_dit_ms           = s2_ms;
+                    out_stats->total_ms                = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+                    out_stats->used_dsp                = eng->caps.dsp_active;
+                    out_stats->cancelled               = true;
+                    out_stats->te_io_ms                = te_tm.io_ms;
+                    out_stats->te_compute_ms           = te_tm.compute_ms;
+                    out_stats->te_prefix_cache_hit     = te_cache_hit_flag;
+                    out_stats->te_prefix_tokens_reused = te_prefix_reused;
+                }
+                eng_set_err(eng, "cancelled during Stage 2 FLUX.2 canvas VAE encode");
+                return Q4_IMG_ERR_CANCELLED;
+            }
+            if (is_preempt_rc) {
+                uint32_t yc = 0u; double yms = 0.0;
+                eng_maybe_yield_on_preempt(eng, req, &yc, &yms);
+                if (out_stats) {
+                    out_stats->stage1_te_ms            = stage1_ms;
+                    out_stats->stage2_dit_ms           = s2_ms;
+                    out_stats->total_ms                = (double)(q4_img_now_ns() - t_total0) * 1e-6;
+                    out_stats->used_dsp                = eng->caps.dsp_active;
+                    out_stats->preempted               = true;
+                    out_stats->vtcm_yield_count        = yc;
+                    out_stats->vtcm_yield_ms           = yms;
+                    out_stats->te_io_ms                = te_tm.io_ms;
+                    out_stats->te_compute_ms           = te_tm.compute_ms;
+                    out_stats->te_prefix_cache_hit     = te_cache_hit_flag;
+                    out_stats->te_prefix_tokens_reused = te_prefix_reused;
+                }
+                eng_set_err(eng, "preempted during Stage 2 FLUX.2 canvas VAE encode");
+                return (rc == Q4_IMG_ERR_YIELDED) ? Q4_IMG_ERR_YIELDED : Q4_IMG_ERR_PREEMPTED;
+            }
             eng_set_err(eng, "Stage 2 inpaint canvas/mask preparation failed");
             return rc;
         }
@@ -2127,9 +2170,11 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         rc = q4_img_sched_step(&sched, step, latents_chw, v_pred_chw, NULL, n_lat_el, x0_hat_chw);
         if (rc != Q4_IMG_OK) break;
         if (has_mask && z_clean_chw && z_noise_chw && latent_mask) {
-            const float gate_t   = (sched.active_steps > 0u)
-                                 ? (1.0f - (float)step / (float)sched.active_steps)
-                                 : sched.sigmas[step];
+            float gate_t = (sched.active_steps > 0u)
+                         ? (1.0f - (float)step / (float)sched.active_steps)
+                         : sched.sigmas[step];
+            if (gate_t < 0.0f) gate_t = 0.0f;
+            else if (gate_t > 1.0f) gate_t = 1.0f;
             const float sig_next = sched.sigmas[step + 1u];
             rc = q4_img_inpaint_latent_step_lock(latents_chw, z_clean_chw, z_noise_chw, latent_mask,
                                                  c_lat, h_lat, w_lat, gate_t, sig_next,

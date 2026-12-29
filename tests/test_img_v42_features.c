@@ -1754,13 +1754,52 @@ static void test_flux2_vae_encoder_and_patchify(void) {
         }
         CHECK(p_err < 1e-6f, "VAE-Enc: unpatchified + patchify_bn_norm matches fused encode to < 1e-6");
 
-        /* Fail-closed arg / BN channel guards */
+        /* Fail-closed arg / BN channel guards + #328 Finding #5 32-bit w_lat*16 wrap guards */
         CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 30u, 32u, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_ARG,
               "VAE-Enc: mismatched dims fail closed with Q4_IMG_ERR_ARG");
+        CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 16u, 16u, 0x10000001u, 1u, lat_chw, NULL) == Q4_IMG_ERR_ARG &&
+              q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 16u, 16u, 1u, 0x10000001u, lat_chw, NULL) == Q4_IMG_ERR_ARG,
+              "VAE-Enc: #328-5 32-bit w_lat*16 / h_lat*16 wrap rejected fail-closed in flux2_vae_encode_rgb_u8");
+        CHECK(q4_img_vae_encode_image(vf_full, rgb, 16u, 16u, 0x10000001u, 1u, 128u, lat_hwc) == Q4_IMG_ERR_ARG &&
+              q4_img_vae_encode_image(vf_full, rgb, 16u, 16u, 1u, 0x10000001u, 128u, lat_hwc) == Q4_IMG_ERR_ARG,
+              "VAE-Enc: #328-5 32-bit w_lat*16 / h_lat*16 wrap rejected fail-closed in q4_img_vae_encode_image");
         vf_full->hdr.vae_bn_channels = 16u;
         CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, IW, IH, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_FORMAT,
               "VAE-Enc: vae_bn_channels < 128 fails closed with Q4_IMG_ERR_FORMAT");
         vf_full->hdr.vae_bn_channels = 128u;
+
+        /* #328 Finding #4: FastRPC preemption returns Q4_IMG_ERR_PREEMPTED cleanly on untiled & >512px tiled paths */
+        {
+            const uint32_t TW = 528u, TH = 32u, TWL = 33u, THL = 2u;
+            uint8_t *trgb = (uint8_t *)calloc((size_t)TW * TH * 3u, 1u);
+            float   *tlat = (float   *)calloc((size_t)128u * TWL * THL, sizeof(float));
+            CHECK(trgb && tlat, "VAE-Enc: allocate >512px tiled encode buffers");
+            if (trgb && tlat) {
+                for (size_t i = 0u; i < (size_t)TW * TH * 3u; i++) trgb[i] = (uint8_t)((i * 17u) & 255u);
+                q4_img_dsp_caps_t rcaps;
+                q4_img_fastrpc_t *rpc = q4_img_fastrpc_open(NULL, &rcaps);
+                if (rpc) {
+                    CHECK(q4_img_fastrpc_request_preempt(rpc, true) == Q4_IMG_OK,
+                          "VAE-Enc: #328-4 arm FastRPC preemption flag");
+                    CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, rgb, IW, IH, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_PREEMPTED,
+                          "VAE-Enc: #328-4 untiled canvas encode returns Q4_IMG_ERR_PREEMPTED when preempted");
+                    CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, trgb, TW, TH, TWL, THL, tlat, NULL) == Q4_IMG_ERR_PREEMPTED,
+                          "VAE-Enc: #328-4 >512px tiled canvas encode returns Q4_IMG_ERR_PREEMPTED when preempted");
+                    CHECK(q4_img_fastrpc_clear_preempt(rpc) == Q4_IMG_OK,
+                          "VAE-Enc: #328-4 clear FastRPC preemption flag");
+                }
+                CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, trgb, TW, TH, TWL, THL, tlat, NULL) == Q4_IMG_OK,
+                      "VAE-Enc: >512px feathered tiled encode (528x32) succeeds after preempt clear");
+                bool tiled_finite = true;
+                for (size_t i = 0u; i < (size_t)128u * TWL * THL; i++) {
+                    if (!isfinite(tlat[i])) { tiled_finite = false; break; }
+                }
+                CHECK(tiled_finite, "VAE-Enc: >512px feathered tiled encode outputs 100% finite latents");
+                if (rpc) q4_img_fastrpc_close(rpc);
+            }
+            free(trgb);
+            free(tlat);
+        }
     }
 
     q4_img_file_close(vf_full);
