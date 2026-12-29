@@ -2837,108 +2837,9 @@ static void dn_conv_worker(void *arg, uint32_t wid, uint32_t nw) {
 
 #endif
 
-/* v4.2.1 PR-G1 (1c): Zero-spill HVX slice amax & RNE symmetric int8 quantizer
- * (0-ULP bit-identical to q4_hvx_quant_vec_i8_sum_asm_v81) + fused FITQ2 SSM_OUT
- * prequant in dn_gnorm_worker + uDMA-preserving dn_linear_fitq2_prequant_f32! */
-#ifdef __hexagon__
-static __attribute__((noinline)) float dn_hvx_amax_f32_slice(const float *x, uint32_t n_elems) {
-    const HVX_Vector *vp   = (const HVX_Vector *)x;
-    const uint32_t    nv   = n_elems >> 5;
-    const HVX_Vector vmask = Q6_V_vsplat_R(0x7FFFFFFF);
-    HVX_Vector vmax        = Q6_V_vzero();
-    #pragma nounroll
-    for (uint32_t i = 0u; i < nv; ++i) {
-        vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vand_VV(vp[i], vmask));
-    }
-    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 64));
-    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 32));
-    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 16));
-    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 8));
-    vmax = Q6_Vw_vmax_VwVw(vmax, Q6_V_vror_VR(vmax, 4));
-    uint32_t u = (uint32_t)Q6_R_vextract_VR(vmax, 0);
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-static __attribute__((noinline)) int32_t dn_hvx_quant_i8_sum_128_leaf(
-    const float *x128, float inv_scale, int8_t *q128) {
-    const HVX_Vector *vp = (const HVX_Vector *)x128;
-    uint32_t inv_u;
-    memcpy(&inv_u, &inv_scale, sizeof(inv_u));
-    const HVX_Vector vinv   = Q6_V_vsplat_R((int32_t)inv_u);
-    const HVX_Vector vmagic = Q6_V_vsplat_R(0x4B400000);
-    const HVX_Vector vhi    = Q6_V_vsplat_R(127);
-    const HVX_Vector vlo    = Q6_V_vsplat_R(-127);
-    const HVX_Vector vones  = Q6_V_vsplat_R(0x01010101);
-    HVX_Vector t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vp[0], vinv), vmagic));
-    HVX_Vector t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vp[1], vinv), vmagic));
-    HVX_Vector t2 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vp[2], vinv), vmagic));
-    HVX_Vector t3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(vp[3], vinv), vmagic));
-    t0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(t0, vmagic), vhi), vlo);
-    t1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(t1, vmagic), vhi), vlo);
-    t2 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(t2, vmagic), vhi), vlo);
-    t3 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(t3, vmagic), vhi), vlo);
-    const HVX_Vector h0 = Q6_Vh_vpacke_VwVw(t1, t0);
-    const HVX_Vector h1 = Q6_Vh_vpacke_VwVw(t3, t2);
-    const HVX_Vector qb = Q6_Vb_vpacke_VhVh(h1, h0);
-    *((HVX_Vector *)q128) = qb;
-    HVX_Vector vsum = Q6_Vw_vrmpy_VbVb(qb, vones);
-    vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 64));
-    vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 32));
-    vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 16));
-    vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 8));
-    vsum = Q6_Vw_vadd_VwVw(vsum, Q6_V_vror_VR(vsum, 4));
-    return Q6_R_vextract_VR(vsum, 0);
-}
-
-static __attribute__((noinline)) int32_t dn_hvx_quant_i8_sum_slice(
-    const float *x, uint32_t n_elems, float inv_scale, int8_t *q_out) {
-    const uint32_t ng = n_elems >> 7;
-    int32_t sum = 0;
-    #pragma nounroll
-    for (uint32_t g = 0u; g < ng; ++g) {
-        sum += dn_hvx_quant_i8_sum_128_leaf(x + (size_t)g * 128u, inv_scale, q_out + (size_t)g * 128u);
-    }
-    return sum;
-}
-#endif
-
-static inline float dn_amax_f32_slice(const float *x, uint32_t n_elems) {
-#ifdef __hexagon__
-    if ((((uintptr_t)x & 127u) == 0u) && ((n_elems & 31u) == 0u)) {
-        return dn_hvx_amax_f32_slice(x, n_elems);
-    }
-#endif
-    float amax = 0.0f;
-    for (uint32_t i = 0u; i < n_elems; ++i) {
-        const float a = fabsf(x[i]);
-        if (a > amax) amax = a;
-    }
-    return amax;
-}
-
-static inline int32_t dn_quant_i8_sum_slice(const float *x, uint32_t n_elems,
-                                            float inv_scale, int8_t *q_out) {
-#ifdef __hexagon__
-    if ((((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u && ((n_elems & 127u) == 0u)) {
-        return dn_hvx_quant_i8_sum_slice(x, n_elems, inv_scale, q_out);
-    }
-#endif
-    int32_t sum_a = 0;
-    for (uint32_t i = 0u; i < n_elems; ++i) {
-        int32_t q = (int32_t)nearbyintf(x[i] * inv_scale);
-        if (q >  127) q =  127;
-        if (q < -127) q = -127;
-        q_out[i] = (int8_t)q;
-        sum_a += q;
-    }
-    return sum_a;
-}
-
 /* Arm 21b (§3.1) + v4.2.1 PR-G1 (1c): 8-thread fused per-head gated RMSNorm + sigmoid_mul
  * + head-local activation rotation & quantizer for BOTH TILE32 (do_quant_wout==1) AND
- * FITQ2 (do_quant_wout==2, blk128 zero-barrier & whole-token 1-barrier) SSM_OUT! */
+ * FITQ2 (do_quant_wout==2, 0-ULP bit-exact blk128 zero-barrier & whole-token 1-barrier) SSM_OUT! */
 typedef struct {
     const float      *o_buf;
     float            *o_dst;
@@ -2960,8 +2861,7 @@ typedef struct {
     int8_t           *xq;
     float            *xd;
     int32_t          *xs;
-    float            *w_amax;         /* [batch_k * 16] scratch in ctx->worker_dq (whole-tok A8) */
-    int32_t          *w_sum;          /* [batch_k * 16] scratch in ctx->worker_dq (whole-tok A8) */
+    float            *xrot_pool;      /* [nw * 4096] scratch in ctx->worker_dq (whole-tok A8) */
     q4_submk_barrier_t bar;
 } dn_gnorm_job_t;
 
@@ -2970,7 +2870,7 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
     if (nw == 0u || wid >= nw) return;
     const int need_whole_bar = (j->do_quant_wout == 2 && j->fitq2_b_a8 == 4096u) ? 1 : 0;
     uint32_t h0, h1;
-    if (j->do_quant_wout == 2 && j->fitq2_rot_in > 128u) {
+    if (j->do_quant_wout == 2 && j->fitq2_b_a8 == 128u && j->fitq2_rot_in > 128u) {
         const uint32_t h_gran   = (uint32_t)(j->fitq2_rot_in >> 7); /* 2 or 4 heads */
         const uint32_t n_chunks = 32u / h_gran;
         const uint32_t c0       = (wid * n_chunks) / nw;
@@ -3020,57 +2920,45 @@ static void dn_gnorm_worker(void *arg, uint32_t wid, uint32_t nw) {
             for (uint32_t d = 0u; d < 128u; d++) od[d] *= dn_sigmoid(zh[d]);
 #endif
         }
-        if (j->do_quant_wout == 2) {
-            if (h0 < h1) {
-                float *od_sl = j->o_dst + (size_t)t * 4096u + (size_t)h0 * 128u;
-                const uint32_t sl_h  = h1 - h0;
-                const uint32_t sl_el = sl_h * 128u;
-                const uint8_t *ins_sl = j->fitq2_in_signs
-                                      ? (j->fitq2_in_signs + (size_t)h0 * 16u) : NULL;
-                if (j->fitq2_rot_in > 1u || ins_sl != NULL) {
-                    q4_fitq_rot_in_inplace(od_sl, sl_el, j->fitq2_rot_in, ins_sl);
-                }
-                if (j->fitq2_b_a8 == 128u) {
-                    q4_fitq2_quant_blk128_i8_sum(
-                        od_sl, sl_h,
-                        j->xq + (size_t)t * 4096u + (size_t)h0 * 128u,
-                        j->xd + (size_t)t * 32u + h0,
-                        j->xs + (size_t)t * 32u + h0);
-                } else {
-                    j->w_amax[(size_t)t * 16u + wid] = dn_amax_f32_slice(od_sl, sl_el);
-                }
-            } else if (need_whole_bar) {
-                j->w_amax[(size_t)t * 16u + wid] = 0.0f;
+        if (j->do_quant_wout == 2 && j->fitq2_b_a8 == 128u && h0 < h1) {
+            float *od_sl = j->o_dst + (size_t)t * 4096u + (size_t)h0 * 128u;
+            const uint32_t sl_h  = h1 - h0;
+            const uint32_t sl_el = sl_h * 128u;
+            const uint8_t *ins_sl = j->fitq2_in_signs
+                                  ? (j->fitq2_in_signs + (size_t)h0 * 16u) : NULL;
+            if (j->fitq2_rot_in > 1u || ins_sl != NULL) {
+                q4_fitq_rot_in_inplace(od_sl, sl_el, j->fitq2_rot_in, ins_sl);
             }
+            q4_fitq2_quant_blk128_i8_sum(
+                od_sl, sl_h,
+                j->xq + (size_t)t * 4096u + (size_t)h0 * 128u,
+                j->xd + (size_t)t * 32u + h0,
+                j->xs + (size_t)t * 32u + h0);
         }
     }
 
     if (need_whole_bar) {
         uint32_t seq = 0u;
         if (nw > 1u && q4_submk_barrier(&j->bar, wid, nw - 1u, &seq) != Q4_OK) return;
-        for (uint32_t t = 0u; t < j->batch_k; t++) {
-            float amax = 0.0f;
-            for (uint32_t w = 0u; w < nw; ++w) {
-                const float a = j->w_amax[(size_t)t * 16u + w];
-                if (a > amax) amax = a;
+        float *xrot_w = j->xrot_pool + (size_t)wid * 4096u;
+        for (uint32_t t = wid; t < j->batch_k; t += nw) {
+            float  *o_t  = j->o_dst + (size_t)t * 4096u;
+            int8_t *xq_t = j->xq    + (size_t)t * 4096u;
+#ifdef __hexagon__
+            /* 0-ULP bit-exact match to q4_fitq2_quant_act_row() in dsp/q4_matmul.c! */
+            if (!j->use_ref && j->fitq2_rot_in == 512u &&
+                (((uintptr_t)j->fitq2_in_signs & 3u) == 0u)) {
+                q4_hvx_fwht512_quant_i8_sum_v81(o_t, j->fitq2_in_signs, 8u, xrot_w,
+                                                xq_t, j->xd + t, j->xs + t);
+                continue;
             }
-            if (wid == 0u) {
-                j->xd[t] = amax * (1.0f / 127.0f);
+#else
+            (void)xrot_w;
+#endif
+            if (j->fitq2_rot_in > 1u || j->fitq2_in_signs != NULL) {
+                q4_fitq_rot_in_inplace(o_t, 4096u, j->fitq2_rot_in, j->fitq2_in_signs);
             }
-            if (h0 < h1) {
-                const float   *od_sl = j->o_dst + (size_t)t * 4096u + (size_t)h0 * 128u;
-                int8_t        *xq_sl = j->xq    + (size_t)t * 4096u + (size_t)h0 * 128u;
-                const uint32_t sl_el = (h1 - h0) * 128u;
-                if (amax > 0.0f) {
-                    const float inv = 127.0f / amax;
-                    j->w_sum[(size_t)t * 16u + wid] = dn_quant_i8_sum_slice(od_sl, sl_el, inv, xq_sl);
-                } else {
-                    memset(xq_sl, 0, sl_el);
-                    j->w_sum[(size_t)t * 16u + wid] = 0;
-                }
-            } else {
-                j->w_sum[(size_t)t * 16u + wid] = 0;
-            }
+            q4_fitq2_quant_a8_blocks(o_t, 4096u, 4096u, xq_t, j->xd + t, j->xs + t, !j->use_ref);
         }
     }
 }
@@ -7816,6 +7704,13 @@ static void dn_wy_pp_stream_worker_c128(void *arg, uint32_t wid, uint32_t nw) {
     }
 }
 
+/* Opt-in toggle for experimental C=128 Block-Schur UT-transform (default OFF = 0-ULP C=64 gs=16). */
+static int g_dn_c128_mode = 0;
+
+void q4_dn_set_c128_mode(int enable) {
+    __atomic_store_n(&g_dn_c128_mode, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                          const float *pre_qkv, const uint16_t *pre_qkv_f16,
                                          uint32_t qkv_stride_h,
@@ -8028,7 +7923,8 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
     memset(&L_solved, 0, sizeof(L_solved));
     uint32_t nh_grp = 8u, n_grp = 2u;
     int use_c128 = 0;
-    const int want_c128 = (batch_k >= 128u && grouped && ctx->max_batch_k >= 128u &&
+    const int want_c128 = (__atomic_load_n(&g_dn_c128_mode, __ATOMIC_ACQUIRE) != 0 &&
+                           batch_k >= 128u && grouped && ctx->max_batch_k >= 128u &&
                            (!(fuse_u8 || fuse_fitq) || ctx->buf_tmp_c != NULL)) ? 1 : 0;
     dn_wy_pp_stream_job_t *sj = NULL;
 #ifdef __hexagon__
@@ -9489,7 +9385,8 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
                 w_out->n_rows == Q4_HIDDEN_SIZE &&
                 batch_k <= 8u &&
                 (batch_k < 4u || !(step_flags & Q4_STEP_FLAG_USE_HMX)) &&
-                ctx->worker_dq != NULL && nw <= 16u) {
+                ctx->worker_dq != NULL && ((uintptr_t)ctx->worker_dq & 127u) == 0u &&
+                nw <= Q4_DSP_MAX_WORKERS) {
                 const uint32_t f2_cap = (w_out->desc && w_out->desc->byte_size > 0ULL &&
                                          w_out->desc->byte_size <= 0x7FFFFFFFULL)
                                       ? (uint32_t)w_out->desc->byte_size : 0x40000000u;
@@ -9538,8 +9435,7 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
             gj.xd             = ctx->act_d_buf;
             gj.xs             = ctx->act_sum_buf;
             if (fuse_mode == 2 && wout_fitq2_b_a8 == 4096u) {
-                gj.w_amax = ctx->worker_dq;
-                gj.w_sum  = (int32_t *)(ctx->worker_dq + 128u);
+                gj.xrot_pool = ctx->worker_dq;
                 q4_submk_barrier_init(&gj.bar);
             }
             if (nw > 1u) {
@@ -9558,13 +9454,6 @@ static int q4_deltanet_layer_impl(q4_engine_ctx_t *ctx, uint32_t layer_id,
 #endif
                     q4_ctx_record_submk_err(ctx, berr);
                     return berr;
-                }
-                for (uint32_t t = 0u; t < batch_k; ++t) {
-                    int32_t s_tot = 0;
-                    for (uint32_t w = 0u; w < nw; ++w) {
-                        s_tot += gj.w_sum[(size_t)t * 16u + w];
-                    }
-                    ctx->act_sum_buf[t] = s_tot;
                 }
             }
             wout_prequant = fuse_mode;
