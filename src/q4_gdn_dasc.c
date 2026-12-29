@@ -555,6 +555,10 @@ int q4_dasc_peek_header(const uint8_t *src, size_t src_bytes, q4_dasc_peek_info_
     q4_dasc_hdr_t hdr;
     memcpy(&hdr, src, sizeof(hdr));
     if (hdr.magic != Q4_DASC_MAGIC || hdr.version != (uint16_t)Q4_DASC_VERSION) return -1;
+    if (hdr.flags != 0u || hdr.reserved0 != 0u ||
+        hdr.reserved1[0] != 0u || hdr.reserved1[1] != 0u) {
+        return -1;
+    }
     if (hdr.codec != (uint8_t)Q4_DASC_CODEC_Q8_0 &&
         hdr.codec != (uint8_t)Q4_DASC_CODEC_FP16_CU &&
         hdr.codec != (uint8_t)Q4_DASC_CODEC_HYBRID_CU_Q8) {
@@ -754,9 +758,10 @@ static void dasc_unpack_head_q8_cu(const uint8_t *src, size_t n_elems,
         const int8_t *qsrc = (const int8_t *)(blk + 4u);
 #if defined(__aarch64__) && !defined(Q4_NO_ASM)
         if (bn == (size_t)Q4_DASC_Q8_BLOCK_ELEMS && (double)eff * 128.0 <= (double)FLT_MAX) {
-            const float32x4_t vs = vdupq_n_f32(eff);
+            const float32x4_t vs   = vdupq_n_f32(eff);
+            const int8x16_t   vmin = vdupq_n_s8(-127);
             for (size_t g = 0u; g < 64u; g += 16u) {
-                int8x16_t q    = vld1q_s8(qsrc + g);
+                int8x16_t q    = vmaxq_s8(vld1q_s8(qsrc + g), vmin);
                 int16x8_t lo16 = vmovl_s8(vget_low_s8(q));
                 int16x8_t hi16 = vmovl_s8(vget_high_s8(q));
                 vst1q_f32(dst + off + g + 0u,  vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))),  vs));
@@ -996,7 +1001,7 @@ int q4_dasc_compact_prefix_state(q4_prefix_state_t *st,
     free(st->gdn_s_data);
     st->gdn_s_data      = buf;
     st->gdn_s_bytes     = (uint64_t)written;
-    st->gdn_state_dtype = Q4_GDN_STATE_DTYPE_Q8_0;
+    st->gdn_state_dtype = Q4_GDN_STATE_DTYPE_DASC;
     return 0;
 }
 
@@ -1005,7 +1010,8 @@ int q4_dasc_expand_prefix_state(q4_prefix_state_t *st,
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!st) return -1;
     if (st->gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32) return 0;
-    if (!st->gdn_s_data || !q4_dasc_is_blob(st->gdn_s_data, (size_t)st->gdn_s_bytes)) {
+    if (st->gdn_state_dtype != Q4_GDN_STATE_DTYPE_DASC ||
+        !st->gdn_s_data || !q4_dasc_is_blob(st->gdn_s_data, (size_t)st->gdn_s_bytes)) {
         return -1;
     }
     q4_dasc_peek_info_t info;

@@ -122,7 +122,9 @@ int q4_prefill_evict_register_host_buf(q4_prefill_evict_ctx_t *ctx,
                                        const char *label);
 int q4_prefill_evict_unregister_host_buf(q4_prefill_evict_ctx_t *ctx, int handle);
 
-/* Stage 3: Register an ephemeral prefill-only runner/arena teardown callback. */
+/* Stage 3: Register an ephemeral prefill-only runner/arena teardown callback.
+ * Callbacks are invoked with the context mutex UNLOCKED so callbacks may safely query
+ * q4_prefill_evict_get_totals() or unregister handles without self-deadlock. */
 int q4_prefill_evict_register_runner(q4_prefill_evict_ctx_t *ctx,
                                      const char *name,
                                      q4_prefill_runner_evict_fn teardown_fn,
