@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_8gb_stream.h"
+#include "q4_8gb_hopt_sota.h"
 #include "q4_runtime.h"
 
 #include <errno.h>
@@ -543,18 +544,29 @@ static int preadv_exact_run(int fd,
     return (done == want) ? 0 : -1;
 }
 
-static int ensure_aligned_bounce(uint8_t **io_bounce, size_t *io_bounce_cap, size_t min_bytes) {
+static int ensure_aligned_bounce(uint8_t **io_bounce,
+                                 size_t *io_bounce_cap,
+                                 bool *io_bounce_ephemeral,
+                                 size_t min_bytes) {
     size_t need = (min_bytes + (size_t)(Q4_8GB_ODIRECT_ALIGN - 1u))
                 & ~(size_t)(Q4_8GB_ODIRECT_ALIGN - 1u);
     if (need < Q4_8GB_ODIRECT_ALIGN) need = Q4_8GB_ODIRECT_ALIGN;
     if (!(*io_bounce) || *io_bounce_cap < need) {
-        size_t palign = q4_page_align_bytes();
-        if (palign < Q4_8GB_ODIRECT_ALIGN) palign = Q4_8GB_ODIRECT_ALIGN;
-        void *nb = NULL;
-        if (posix_memalign(&nb, palign, need) != 0 || !nb) return -1;
-        free(*io_bounce);
-        *io_bounce     = (uint8_t *)nb;
-        *io_bounce_cap = need;
+        /* Release any prior ephemeral oversized slab before acquiring from TLS mmap pool (HKV#45).
+         * Immediately clear caller pointers so an acquire failure can never double-munmap. */
+        if (*io_bounce && *io_bounce_ephemeral) {
+            q4_odirect_tls_release(*io_bounce, *io_bounce_cap, true);
+            *io_bounce           = NULL;
+            *io_bounce_cap       = 0u;
+            *io_bounce_ephemeral = false;
+        }
+        size_t cap = 0u;
+        bool   eph = false;
+        uint8_t *nb = q4_odirect_tls_acquire(need, &cap, &eph);
+        if (!nb) return -1;
+        *io_bounce           = nb;
+        *io_bounce_cap       = cap;
+        *io_bounce_ephemeral = eph;
     }
     return 0;
 }
@@ -563,12 +575,14 @@ static int bounce_read_single(int fd,
                               bool o_direct,
                               const q4_8gb_io_req_t *rq,
                               uint8_t **io_bounce,
-                              size_t *io_bounce_cap) {
+                              size_t *io_bounce_cap,
+                              bool *io_bounce_ephemeral) {
     if (!rq || !rq->dst_ptr || rq->byte_len == 0u ||
         rq->byte_len > Q4_8GB_MAX_RUN_BYTES_CAP) {
         return -1;
     }
-    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, (size_t)rq->byte_len) != 0) {
+    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, io_bounce_ephemeral,
+                              (size_t)rq->byte_len) != 0) {
         return -1;
     }
     ssize_t r = pread_exact_loop(fd, *io_bounce, (size_t)rq->byte_len,
@@ -584,8 +598,10 @@ static int bounce_read_run(int fd,
                            const uint32_t *sorted_order,
                            const q4_8gb_preadv_run_t *run,
                            uint8_t **io_bounce,
-                           size_t *io_bounce_cap) {
-    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, (size_t)run->total_bytes) != 0) {
+                           size_t *io_bounce_cap,
+                           bool *io_bounce_ephemeral) {
+    if (ensure_aligned_bounce(io_bounce, io_bounce_cap, io_bounce_ephemeral,
+                              (size_t)run->total_bytes) != 0) {
         return -1;
     }
 
@@ -629,6 +645,7 @@ int q4_8gb_exec_preadv_runs(int fd,
 
     uint8_t *bounce = NULL;
     size_t   bounce_cap = 0u;
+    bool     bounce_ephemeral = false;
     int      rc = 0;
 
     for (uint32_t r = 0u; r < n_runs; r++) {
@@ -662,7 +679,8 @@ int q4_8gb_exec_preadv_runs(int fd,
         bool run_ok = false;
         if (o_direct && run->any_dmabuf) {
             /* Proactive NG-ODIR-DMABUF bounce: single aligned pread() + scatter memcpy */
-            if (bounce_read_run(fd, o_direct, reqs, sorted_order, run, &bounce, &bounce_cap) == 0) {
+            if (bounce_read_run(fd, o_direct, reqs, sorted_order, run,
+                                &bounce, &bounce_cap, &bounce_ephemeral) == 0) {
                 run_ok = true;
                 st.efault_bounces++;
                 st.bytes_read += (uint64_t)run->total_bytes;
@@ -676,7 +694,8 @@ int q4_8gb_exec_preadv_runs(int fd,
                 if (run->count > 1u) st.syscalls_saved += (run->count - 1u);
             } else if (o_direct && (pv_err == EFAULT || pv_err == EINVAL)) {
                 /* Automatic VM_PFNMAP / unaligned-dst O_DIRECT bounce recovery */
-                if (bounce_read_run(fd, o_direct, reqs, sorted_order, run, &bounce, &bounce_cap) == 0) {
+                if (bounce_read_run(fd, o_direct, reqs, sorted_order, run,
+                                    &bounce, &bounce_cap, &bounce_ephemeral) == 0) {
                     run_ok = true;
                     st.efault_bounces++;
                     st.bytes_read += (uint64_t)run->total_bytes;
@@ -692,7 +711,8 @@ int q4_8gb_exec_preadv_runs(int fd,
                 const q4_8gb_io_req_t *rq = &reqs[sorted_order[run->first_sorted + k]];
                 bool single_ok = false;
                 if (o_direct && rq->is_dmabuf) {
-                    if (bounce_read_single(fd, o_direct, rq, &bounce, &bounce_cap) == 0) {
+                    if (bounce_read_single(fd, o_direct, rq,
+                                           &bounce, &bounce_cap, &bounce_ephemeral) == 0) {
                         single_ok = true;
                         st.efault_bounces++;
                     }
@@ -703,7 +723,8 @@ int q4_8gb_exec_preadv_runs(int fd,
                     if (got == (ssize_t)rq->byte_len) {
                         single_ok = true;
                     } else if (o_direct && (pe == EFAULT || pe == EINVAL)) {
-                        if (bounce_read_single(fd, o_direct, rq, &bounce, &bounce_cap) == 0) {
+                        if (bounce_read_single(fd, o_direct, rq,
+                                               &bounce, &bounce_cap, &bounce_ephemeral) == 0) {
                             single_ok = true;
                             st.efault_bounces++;
                         }
@@ -720,7 +741,7 @@ int q4_8gb_exec_preadv_runs(int fd,
         }
     }
 
-    free(bounce);
+    q4_odirect_tls_release(bounce, bounce_cap, bounce_ephemeral);
     if (out_stats) *out_stats = st;
     return rc;
 }

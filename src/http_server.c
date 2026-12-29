@@ -6154,6 +6154,27 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             (void)q4_engine_trim_memory(srv->eng, trim_level, &tr);
         }
         pthread_rwlock_unlock(&srv->eng_rwlock);
+        bool urgent_reclaim_ran = false;
+        if (trim_level == Q4_TRIM_CRITICAL) {
+            /* V42_ENGINE_APK_ABI_CONTRACT [M4]: Q4_TRIM_CRITICAL triggers zero-cooldown
+             * KV-over-MoE urgent reclaim (strict gen_mu -> eng_rwlock lock order;
+             * defers cooperatively when active generation owns gen_mu). */
+            if (pthread_mutex_trylock(&srv->gen_mu) == 0) {
+                pthread_rwlock_rdlock(&srv->eng_rwlock);
+                if (srv->eng && !atomic_load_explicit(&srv->suspended, memory_order_acquire)) {
+                    q4_elastic_result_t uer;
+                    memset(&uer, 0, sizeof(uer));
+                    if (q4_engine_request_urgent_reclaim(srv->eng, 0ULL, 256u, 0u, &uer) == 0) {
+                        urgent_reclaim_ran = uer.shrunk;
+                        tr.bytes_reclaimed += uer.bytes_reclaimed;
+                    }
+                }
+                pthread_rwlock_unlock(&srv->eng_rwlock);
+                http_unlock_gen_and_drain_deferred(srv);
+            } else {
+                (void)http_queue_deferred_shrink(srv, (uint64_t)256ULL << 20, 1u);
+            }
+        }
         if (srv->vis_cache && (trim_level == Q4_TRIM_CRITICAL || trim_level == Q4_TRIM_UI_HIDDEN)) {
             q4_visual_cache_stats_t vcs;
             q4_visual_cache_get_stats(srv->vis_cache, &vcs);
@@ -6187,7 +6208,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           "\"visual_cache_freed\":%llu,\"engram_cache_freed\":%llu,"
                           "\"prefix_slots_evicted\":%u,\"kv_aead_shredded\":%s,"
                           "\"kv_aead_shred_ns\":%llu,\"kv_aead_shred_events\":%llu,"
-                          "\"elapsed_ms\":%.3f}",
+                          "\"urgent_reclaim\":%s,\"elapsed_ms\":%.3f}",
                           tr.level,
                           (unsigned long long)tr.bytes_reclaimed,
                           (unsigned long long)tr.prefix_ram_freed,
@@ -6198,6 +6219,7 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           kv_aead_shredded ? "true" : "false",
                           (unsigned long long)kv_aead_shred_ns,
                           (unsigned long long)kv_aead_shred_events,
+                          urgent_reclaim_ran ? "true" : "false",
                           tr.elapsed_ms);
         size_t tlen = 0u;
         if (tn > 0) {
