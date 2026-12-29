@@ -25,6 +25,8 @@
  *   12. q4aud_gemv_q5_0_4x4_sdot_aarch64 — Q5_0_4x4 88B single-stream repacked SDOT GEMV
  *   13. q4aud_gemm_smmla_4x8_nb_aarch64  — Zero-spill persistent-FP32 4x8 NEON SMMLA GEMM
  *   14. q4aud_gemm_svei8mm_4x8_nb_aarch64 — Zero-spill persistent-FP32 4x8 SVE I8MM GEMM (VL128+VL256+)
+ *   15. q4aud_gemm_smmla_6x8_nb_aarch64  — Zero-spill 4x-unrolled persistent-FP32 6x8 NEON SMMLA GEMM
+ *   16. q4aud_sve_vl_bytes_aarch64       — Runtime SVE vector length in bytes (guarded by HWCAP_SVE)
  */
 #if defined(__aarch64__)
 
@@ -207,8 +209,8 @@ q4aud_gemv_q8_0_sdot_aarch64:
 
     .p2align 4
 .Lq8_loop:
-    prfm    pldl1keep, [x0, #136]
-    prfm    pldl1keep, [x1, #128]
+    prfm    pldl1strm, [x0, #408]
+    prfm    pldl1keep, [x1, #256]
     ldr     h2, [x0], #2
     fcvt    s2, h2                      /* dw = fp16_to_f32(d) */
     ldp     q0, q1, [x0], #32           /* wq[0..15], wq[16..31] */
@@ -245,29 +247,28 @@ q4aud_gemv_q8_0_sdot_aarch64:
 q4aud_gemv_q4_0_sdot_aarch64:
     fmov    s16, wzr
     cbz     w3, .Lq4_done
-    movi    v6.16b, #0x0f               /* low-nibble mask */
-    movi    v7.16b, #8                  /* zero-point = 8 */
+    movi    v6.16b, #0x88               /* flip bit 3 of both lo/hi nibbles */
+    movi    v7.16b, #0xf0               /* upper-nibble mask */
 
     .p2align 4
 .Lq4_loop:
-    prfm    pldl1keep, [x0, #72]
-    prfm    pldl1keep, [x1, #128]
+    prfm    pldl1strm, [x0, #384]
+    prfm    pldl1keep, [x1, #256]
     ldr     h2, [x0], #2
     fcvt    s2, h2                      /* dw = fp16_to_f32(d) */
     ldr     q0, [x0], #16               /* 16 packed bytes = 32 nibbles */
     ldp     q3, q4, [x1], #32           /* xq[0..15], xq[16..31] */
     ldr     s5, [x2], #4                /* dx = xs[b] */
-    and     v1.16b, v0.16b, v6.16b      /* lo4 = qs[0..15] & 0xF */
-    ushr    v0.16b, v0.16b, #4          /* hi4 = qs[0..15] >> 4 */
-    sub     v1.16b, v1.16b, v7.16b      /* lo4 - 8 */
-    sub     v0.16b, v0.16b, v7.16b      /* hi4 - 8 */
+    eor     v0.16b, v0.16b, v6.16b      /* sign-flip both nibbles simultaneously */
+    shl     v1.16b, v0.16b, #4          /* (lo4 - 8) * 16 in signed int8 */
+    and     v0.16b, v0.16b, v7.16b      /* (hi4 - 8) * 16 in signed int8 */
     movi    v17.4s, #0
     movi    v18.4s, #0
     sdot    v17.4s, v1.16b, v3.16b
     sdot    v18.4s, v0.16b, v4.16b
     add     v17.4s, v17.4s, v18.4s
     addv    s17, v17.4s
-    scvtf   s17, s17
+    scvtf   s17, s17, #4                /* exact / 16.0f absorbed into scvtf (0-ULP) */
     fmul    s2, s2, s5
     fmadd   s16, s2, s17, s16
     subs    w3, w3, #1
@@ -350,11 +351,11 @@ q4aud_gemv_q8_0_4row_sdot_aarch64:
 
     .p2align 4
 .Lq8_4r_loop2:
-    prfm    pldl1strm, [x0, #272]
-    prfm    pldl1strm, [x1, #272]
-    prfm    pldl1strm, [x2, #272]
-    prfm    pldl1strm, [x3, #272]
-    prfm    pldl1keep, [x4, #192]
+    prfm    pldl1strm, [x0, #408]
+    prfm    pldl1strm, [x1, #408]
+    prfm    pldl1strm, [x2, #408]
+    prfm    pldl1strm, [x3, #408]
+    prfm    pldl1keep, [x4, #256]
 
     Q8_4ROW_ONE_BLOCK
     Q8_4ROW_ONE_BLOCK
@@ -402,25 +403,23 @@ q4aud_gemv_q8_0_4row_sdot_aarch64:
     ldr     q24, [x2], #16
     ldr     q26, [x3], #16
 
-    and     v5.16b,  v4.16b,  v30.16b
-    ushr    v4.16b,  v4.16b,  #4
-    sub     v5.16b,  v5.16b,  v29.16b
-    sub     v4.16b,  v4.16b,  v29.16b
+    /* Bit-exact 3-insn Q4_0 unpack: eor #0x88 + shl #4 + and #0xF0 -> 16*(q-8),
+     * with exact /16 absorbed into fixed-point scvtf #4 below (0-ULP). */
+    eor     v4.16b,  v4.16b,  v29.16b
+    shl     v5.16b,  v4.16b,  #4
+    and     v4.16b,  v4.16b,  v30.16b
 
-    and     v7.16b,  v6.16b,  v30.16b
-    ushr    v6.16b,  v6.16b,  #4
-    sub     v7.16b,  v7.16b,  v29.16b
-    sub     v6.16b,  v6.16b,  v29.16b
+    eor     v6.16b,  v6.16b,  v29.16b
+    shl     v7.16b,  v6.16b,  #4
+    and     v6.16b,  v6.16b,  v30.16b
 
-    and     v25.16b, v24.16b, v30.16b
-    ushr    v24.16b, v24.16b, #4
-    sub     v25.16b, v25.16b, v29.16b
-    sub     v24.16b, v24.16b, v29.16b
+    eor     v24.16b, v24.16b, v29.16b
+    shl     v25.16b, v24.16b, #4
+    and     v24.16b, v24.16b, v30.16b
 
-    and     v27.16b, v26.16b, v30.16b
-    ushr    v26.16b, v26.16b, #4
-    sub     v27.16b, v27.16b, v29.16b
-    sub     v26.16b, v26.16b, v29.16b
+    eor     v26.16b, v26.16b, v29.16b
+    shl     v27.16b, v26.16b, #4
+    and     v26.16b, v26.16b, v30.16b
 
     movi    v16.4s, #0
     movi    v17.4s, #0
@@ -446,7 +445,7 @@ q4aud_gemv_q8_0_4row_sdot_aarch64:
     addp    v16.4s, v16.4s, v18.4s
     addp    v20.4s, v20.4s, v22.4s
     addp    v16.4s, v16.4s, v20.4s
-    scvtf   v16.4s, v16.4s
+    scvtf   v16.4s, v16.4s, #4
     fmla    v31.4s, v3.4s,  v16.4s
     .endm
 
@@ -457,19 +456,19 @@ q4aud_gemv_q8_0_4row_sdot_aarch64:
 q4aud_gemv_q4_0_4row_sdot_aarch64:
     movi    v31.4s, #0                  /* 4-row FP32 accumulators = 0.0f */
     cbz     w6, .Lq4_4r_done
-    movi    v30.16b, #0x0f              /* low-nibble mask */
-    movi    v29.16b, #8                 /* zero-point = 8 */
+    movi    v29.16b, #0x88              /* flip bit 3 of both nibbles */
+    movi    v30.16b, #0xf0              /* upper-nibble mask */
 
     cmp     w6, #2
     b.lo    .Lq4_4r_tail
 
     .p2align 4
 .Lq4_4r_loop2:
-    prfm    pldl1strm, [x0, #144]
-    prfm    pldl1strm, [x1, #144]
-    prfm    pldl1strm, [x2, #144]
-    prfm    pldl1strm, [x3, #144]
-    prfm    pldl1keep, [x4, #192]
+    prfm    pldl1strm, [x0, #384]
+    prfm    pldl1strm, [x1, #384]
+    prfm    pldl1strm, [x2, #384]
+    prfm    pldl1strm, [x3, #384]
+    prfm    pldl1keep, [x4, #256]
 
     Q4_4ROW_ONE_BLOCK
     Q4_4ROW_ONE_BLOCK
@@ -1022,11 +1021,11 @@ q4aud_gemv_q5_0_4row_sdot_aarch64:
 
     .p2align 4
 .Lq5_4r_loop2:
-    prfm    pldl1strm, [x0, #176]
-    prfm    pldl1strm, [x1, #176]
-    prfm    pldl1strm, [x2, #176]
-    prfm    pldl1strm, [x3, #176]
-    prfm    pldl1keep, [x4, #192]
+    prfm    pldl1strm, [x0, #400]
+    prfm    pldl1strm, [x1, #400]
+    prfm    pldl1strm, [x2, #400]
+    prfm    pldl1strm, [x3, #400]
+    prfm    pldl1keep, [x4, #256]
 
     Q5_4ROW_ONE_BLOCK
     Q5_4ROW_ONE_BLOCK
@@ -1132,8 +1131,8 @@ q4aud_gemv_q5_0_4x4_sdot_aarch64:
 
     .p2align 4
 .Lq5_4x4_loop2:
-    prfm    pldl1strm, [x0, #352]
-    prfm    pldl1keep, [x1, #192]
+    prfm    pldl1strm, [x0, #440]
+    prfm    pldl1keep, [x1, #256]
 
     Q5_4X4_ONE_BLOCK
     Q5_4X4_ONE_BLOCK
@@ -1531,5 +1530,190 @@ q4aud_gemm_svei8mm_4x8_nb_aarch64:
     stp     q0, q0, [x5]
     ret
     .size q4aud_gemm_svei8mm_4x8_nb_aarch64, . - q4aud_gemm_svei8mm_4x8_nb_aarch64
+
+/* =========================================================================
+ * 15. void q4aud_gemm_smmla_6x8_nb_aarch64(
+ *         const int8_t *a_pk [x0],    // nb * 192 B pre-packed 6-row A (48B/k8, 3x64B cachelines)
+ *         const float  *a_sc [x1],    // nb * 8 floats A scales (a0..a5, 0, 0; stride 32B/blk)
+ *         const int8_t *b_pk [x2],    // nb * 256 B pre-packed 8-col B (64B/k8)
+ *         const float  *b_sc [x3],    // nb * 8 floats B scales (stride 32B/blk)
+ *         uint32_t      nb   [w4],    // number of 32-element blocks
+ *         float        *acc  [x5])    // [6][8] FP32 output (192 B, written ONCE at end!)
+ *
+ * Oryon v3 optimal 6x8 persistent-FP32 zero-spill NEON SMMLA microkernel:
+ *   - 12 persistent FP32 accumulators (v20..v31) + 12 per-block INT32 SMMLA
+ *     accumulators (v8..v19) + 7 A/B load regs (v0..v2, v4..v7) = 31/32 regs!
+ *   - Zero per-block L1D acc spills (critical on Oryon write-through L1D!)
+ *   - -33% B-tile reload traffic vs 4x8 + 0% wasted A cache-line stride!
+ *   - Full 4x k8 unroll (zero inner-loop branch overhead), 0-ULP bit-exact.
+ *   - Saves/restores AAPCS64 callee-saved d8..d15 ONCE in prologue/epilogue.
+ * ========================================================================= */
+    .macro SMMLA_6X8_K8
+    ldp     q0, q1, [x0], #32
+    ldr     q2,     [x0], #16
+    ldp     q4, q5, [x2], #32
+    ldp     q6, q7, [x2], #32
+
+    smmla   v8.4s,  v0.16b, v4.16b
+    smmla   v9.4s,  v0.16b, v5.16b
+    smmla   v10.4s, v0.16b, v6.16b
+    smmla   v11.4s, v0.16b, v7.16b
+
+    smmla   v12.4s, v1.16b, v4.16b
+    smmla   v13.4s, v1.16b, v5.16b
+    smmla   v14.4s, v1.16b, v6.16b
+    smmla   v15.4s, v1.16b, v7.16b
+
+    smmla   v16.4s, v2.16b, v4.16b
+    smmla   v17.4s, v2.16b, v5.16b
+    smmla   v18.4s, v2.16b, v6.16b
+    smmla   v19.4s, v2.16b, v7.16b
+    .endm
+
+    .arch armv8.2-a+dotprod+i8mm
+    .align 4
+    .global q4aud_gemm_smmla_6x8_nb_aarch64
+    .type   q4aud_gemm_smmla_6x8_nb_aarch64, %function
+q4aud_gemm_smmla_6x8_nb_aarch64:
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    movi    v20.4s, #0
+    movi    v21.4s, #0
+    movi    v22.4s, #0
+    movi    v23.4s, #0
+    movi    v24.4s, #0
+    movi    v25.4s, #0
+    movi    v26.4s, #0
+    movi    v27.4s, #0
+    movi    v28.4s, #0
+    movi    v29.4s, #0
+    movi    v30.4s, #0
+    movi    v31.4s, #0
+    cbz     w4, .Lsmmla_6x8_store
+
+    .p2align 4
+.Lsmmla_6x8_blk:
+    prfm    pldl1keep, [x0, #384]
+    prfm    pldl1keep, [x2, #512]
+
+    movi    v8.4s,  #0
+    movi    v9.4s,  #0
+    movi    v10.4s, #0
+    movi    v11.4s, #0
+    movi    v12.4s, #0
+    movi    v13.4s, #0
+    movi    v14.4s, #0
+    movi    v15.4s, #0
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+
+    SMMLA_6X8_K8
+    SMMLA_6X8_K8
+    SMMLA_6X8_K8
+    SMMLA_6X8_K8
+
+    ldp     q2, q3, [x1], #32           /* q2=[a0..a3], q3=[a4,a5,0,0] */
+    ldp     q6, q7, [x3], #32           /* q6=[b0..b3], q7=[b4..b7] */
+
+    trn1    v4.2d, v6.2d, v6.2d         /* [b0, b1, b0, b1] */
+    trn2    v5.2d, v6.2d, v6.2d         /* [b2, b3, b2, b3] */
+    trn1    v0.2d, v7.2d, v7.2d         /* [b4, b5, b4, b5] */
+    trn2    v1.2d, v7.2d, v7.2d         /* [b6, b7, b6, b7] */
+
+    scvtf   v8.4s,  v8.4s
+    scvtf   v9.4s,  v9.4s
+    scvtf   v10.4s, v10.4s
+    scvtf   v11.4s, v11.4s
+    scvtf   v12.4s, v12.4s
+    scvtf   v13.4s, v13.4s
+    scvtf   v14.4s, v14.4s
+    scvtf   v15.4s, v15.4s
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+
+    /* Row pair 0 (rows 0..1) */
+    zip1    v7.4s,  v2.4s, v2.4s        /* [a0, a0, a1, a1] */
+    fmul    v6.4s,  v4.4s, v7.4s
+    fmla    v20.4s, v6.4s, v8.4s
+    fmul    v6.4s,  v5.4s, v7.4s
+    fmla    v21.4s, v6.4s, v9.4s
+    fmul    v6.4s,  v0.4s, v7.4s
+    fmla    v22.4s, v6.4s, v10.4s
+    fmul    v6.4s,  v1.4s, v7.4s
+    fmla    v23.4s, v6.4s, v11.4s
+
+    /* Row pair 1 (rows 2..3) */
+    zip2    v7.4s,  v2.4s, v2.4s        /* [a2, a2, a3, a3] */
+    fmul    v6.4s,  v4.4s, v7.4s
+    fmla    v24.4s, v6.4s, v12.4s
+    fmul    v6.4s,  v5.4s, v7.4s
+    fmla    v25.4s, v6.4s, v13.4s
+    fmul    v6.4s,  v0.4s, v7.4s
+    fmla    v26.4s, v6.4s, v14.4s
+    fmul    v6.4s,  v1.4s, v7.4s
+    fmla    v27.4s, v6.4s, v15.4s
+
+    /* Row pair 2 (rows 4..5) */
+    zip1    v7.4s,  v3.4s, v3.4s        /* [a4, a4, a5, a5] */
+    fmul    v6.4s,  v4.4s, v7.4s
+    fmla    v28.4s, v6.4s, v16.4s
+    fmul    v6.4s,  v5.4s, v7.4s
+    fmla    v29.4s, v6.4s, v17.4s
+    fmul    v6.4s,  v0.4s, v7.4s
+    fmla    v30.4s, v6.4s, v18.4s
+    fmul    v6.4s,  v1.4s, v7.4s
+    fmla    v31.4s, v6.4s, v19.4s
+
+    subs    w4, w4, #1
+    b.ne    .Lsmmla_6x8_blk
+
+.Lsmmla_6x8_store:
+    trn1    v0.2d, v20.2d, v21.2d
+    trn1    v1.2d, v22.2d, v23.2d
+    trn2    v2.2d, v20.2d, v21.2d
+    trn2    v3.2d, v22.2d, v23.2d
+    stp     q0, q1, [x5], #32
+    stp     q2, q3, [x5], #32
+
+    trn1    v0.2d, v24.2d, v25.2d
+    trn1    v1.2d, v26.2d, v27.2d
+    trn2    v2.2d, v24.2d, v25.2d
+    trn2    v3.2d, v26.2d, v27.2d
+    stp     q0, q1, [x5], #32
+    stp     q2, q3, [x5], #32
+
+    trn1    v0.2d, v28.2d, v29.2d
+    trn1    v1.2d, v30.2d, v31.2d
+    trn2    v2.2d, v28.2d, v29.2d
+    trn2    v3.2d, v30.2d, v31.2d
+    stp     q0, q1, [x5], #32
+    stp     q2, q3, [x5]
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+    .size q4aud_gemm_smmla_6x8_nb_aarch64, . - q4aud_gemm_smmla_6x8_nb_aarch64
+
+/* =========================================================================
+ * 16. uint32_t q4aud_sve_vl_bytes_aarch64(void)
+ *     ONLY called after AT_HWCAP HWCAP_SVE check. Returns SVE VL in bytes.
+ * ========================================================================= */
+    .arch armv8.2-a+sve
+    .align 4
+    .global q4aud_sve_vl_bytes_aarch64
+    .type   q4aud_sve_vl_bytes_aarch64, %function
+q4aud_sve_vl_bytes_aarch64:
+    cntb    x0
+    ret
+    .size q4aud_sve_vl_bytes_aarch64, . - q4aud_sve_vl_bytes_aarch64
 
 #endif /* __aarch64__ */

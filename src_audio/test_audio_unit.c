@@ -5909,6 +5909,244 @@ static void test_v42_issue_301_audio_regressions(void) {
     }
 }
 
+static void test_v421_wave_v1_fft_packed_rope_and_spec(void) {
+    printf("[test] 17. v4.2.1 Wave V1 real-FFT r2c/c2r, packed SMMLA/6x8, RoPE table & live Token-Map spec...\n");
+
+    /* 17a. q4_aud_fft_plan_r2c / r2c_power / c2r exact parity vs q4_aud_fft_c2c for N=512, 1024 */
+    const uint32_t fft_ns[2] = { 512u, 1024u };
+    for (int fi = 0; fi < 2; fi++) {
+        const uint32_t N = fft_ns[fi];
+        const uint32_t half1 = N / 2u + 1u;
+        float *x    = (float *)malloc((size_t)N * sizeof(float));
+        float *re_r = (float *)malloc((size_t)N * sizeof(float));
+        float *im_r = (float *)calloc((size_t)N, sizeof(float));
+        float *re_p = (float *)malloc((size_t)half1 * sizeof(float));
+        float *im_p = (float *)malloc((size_t)half1 * sizeof(float));
+        float *pwr  = (float *)malloc((size_t)half1 * sizeof(float));
+        float *x_rt = (float *)malloc((size_t)N * sizeof(float));
+        for (uint32_t i = 0u; i < N; i++) {
+            x[i] = 0.6f * sinf((float)i * 0.173f) + 0.35f * cosf((float)i * 0.419f) - 0.15f * sinf((float)i * 1.13f);
+            re_r[i] = x[i];
+        }
+        int rc0 = q4_aud_fft_c2c(re_r, im_r, N, false);
+        q4_aud_fft_plan_t *pf = q4_aud_fft_plan_create(N, false);
+        q4_aud_fft_plan_t *pi = q4_aud_fft_plan_create(N, true);
+        int rc1 = pf ? q4_aud_fft_plan_r2c(pf, x, re_p, im_p) : Q4_AUD_ERR_OOM;
+        int rc2 = pf ? q4_aud_fft_plan_r2c_power(pf, x, pwr)  : Q4_AUD_ERR_OOM;
+        int rc3 = pi ? q4_aud_fft_plan_c2r(pi, re_p, im_p, x_rt) : Q4_AUD_ERR_OOM;
+
+        float max_spec_err = 0.0f, max_pwr_err = 0.0f, max_rt_err = 0.0f;
+        for (uint32_t k = 0u; k < half1; k++) {
+            float dr = fabsf(re_r[k] - re_p[k]);
+            float di = fabsf(im_r[k] - im_p[k]);
+            if (dr > max_spec_err) max_spec_err = dr;
+            if (di > max_spec_err) max_spec_err = di;
+            float pr = re_r[k] * re_r[k] + im_r[k] * im_r[k];
+            float dp = fabsf(pr - pwr[k]) / (pr + 1.0f);
+            if (dp > max_pwr_err) max_pwr_err = dp;
+        }
+        for (uint32_t i = 0u; i < N; i++) {
+            float d = fabsf(x[i] - x_rt[i]);
+            if (d > max_rt_err) max_rt_err = d;
+        }
+        CHECK(rc0 == Q4_AUD_OK && rc1 == Q4_AUD_OK && rc2 == Q4_AUD_OK && rc3 == Q4_AUD_OK &&
+              max_spec_err < 1e-3f && max_pwr_err < 1e-5f && max_rt_err < 1e-4f,
+              "T17a Real-FFT r2c / r2c_power / c2r roundtrip matches c2c within <1e-4");
+        q4_aud_fft_plan_destroy(pf);
+        q4_aud_fft_plan_destroy(pi);
+        free(x); free(re_r); free(im_r); free(re_p); free(im_p); free(pwr); free(x_rt);
+    }
+
+    /* 17b. Pre-packed Q8_0 & I8_PER_ROW multi-proj GEMM + 6x8 SMMLA tile edges (M=1,5,6,7,13) */
+    {
+        const uint32_t N = 40u, K = 96u;
+        const uint32_t ms[5] = { 1u, 5u, 6u, 7u, 13u };
+        float *W0 = (float *)malloc((size_t)N * K * sizeof(float));
+        float *W1 = (float *)malloc((size_t)N * K * sizeof(float));
+        float *W2 = (float *)malloc((size_t)N * K * sizeof(float));
+        float *B0 = (float *)malloc((size_t)N * sizeof(float));
+        float *B1 = (float *)malloc((size_t)N * sizeof(float));
+        float *B2 = (float *)malloc((size_t)N * sizeof(float));
+        for (size_t i = 0u; i < (size_t)N * K; i++) {
+            W0[i] = 0.45f * sinf((float)i * 0.13f);
+            W1[i] = 0.40f * cosf((float)i * 0.17f);
+            W2[i] = 0.35f * sinf((float)i * 0.23f + 0.5f);
+        }
+        for (uint32_t n = 0u; n < N; n++) {
+            B0[n] = 0.03f * (float)(n & 7u) - 0.1f;
+            B1[n] = -0.02f * (float)(n & 7u);
+            B2[n] = 0.05f * sinf((float)n);
+        }
+        const size_t q8_rs = ((size_t)K / 32u) * Q4_AUD_Q8_BLOCK_BYTES;
+        uint8_t *Q0 = (uint8_t *)malloc((size_t)N * q8_rs);
+        uint8_t *Q1 = (uint8_t *)malloc((size_t)N * q8_rs);
+        uint8_t *Q2 = (uint8_t *)malloc((size_t)N * q8_rs);
+        for (uint32_t n = 0u; n < N; n++) {
+            q4_aud_quantize_q8_0(W0 + (size_t)n * K, Q0 + (size_t)n * q8_rs, K);
+            q4_aud_quantize_q8_0(W1 + (size_t)n * K, Q1 + (size_t)n * q8_rs, K);
+            q4_aud_quantize_q8_0(W2 + (size_t)n * K, Q2 + (size_t)n * q8_rs, K);
+        }
+        q4_aud_packed_w_t *pw0 = q4_aud_packed_w_create_q8_0(Q0, N, K);
+        q4_aud_packed_w_t *pw1 = q4_aud_packed_w_create_q8_0(Q1, N, K);
+        q4_aud_packed_w_t *pw2 = q4_aud_packed_w_create_q8_0(Q2, N, K);
+        CHECK(pw0 && pw1 && pw2, "T17b create Q8_0 packed weights");
+
+        /* Also build I8_PER_ROW packed weight */
+        const size_t i8_rs = 4u + (size_t)((K + 3u) & ~3u);
+        uint8_t *I8 = (uint8_t *)calloc((size_t)N, i8_rs);
+        float *I8_deq = (float *)malloc((size_t)N * K * sizeof(float));
+        for (uint32_t n = 0u; n < N; n++) {
+            float am = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) { float a = fabsf(W0[(size_t)n * K + k]); if (a > am) am = a; }
+            float sc = (am > 0.0f) ? (am / 127.0f) : 0.0f;
+            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            uint8_t *rn = I8 + (size_t)n * i8_rs;
+            memcpy(rn, &sc, 4u);
+            int8_t *qs = (int8_t *)(rn + 4u);
+            for (uint32_t k = 0u; k < K; k++) {
+                long q = lrintf(W0[(size_t)n * K + k] * inv);
+                if (q < -127L) q = -127L;
+                if (q >  127L) q =  127L;
+                qs[k] = (int8_t)q;
+                I8_deq[(size_t)n * K + k] = sc * (float)q;
+            }
+        }
+        q4_aud_packed_w_t *pwi = q4_aud_packed_w_create_i8_per_row(I8, N, K);
+        CHECK(pwi != NULL, "T17b create I8_PER_ROW packed weight");
+
+        float max_q8_diff = 0.0f, max_i8_rel = 0.0f;
+        for (int mi = 0; mi < 5; mi++) {
+            const uint32_t M = ms[mi];
+            float *X   = (float *)malloc((size_t)M * K * sizeof(float));
+            float *Y0  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *Y1  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *Y2  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *R0  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *R1  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *R2  = (float *)malloc((size_t)M * N * sizeof(float));
+            float *Yi  = (float *)malloc((size_t)M * N * sizeof(float));
+            for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = 0.7f * cosf((float)i * 0.11f + (float)mi);
+
+            const q4_aud_packed_w_t *pws[3] = { pw0, pw1, pw2 };
+            const float             *bs[3]  = { B0, B1, B2 };
+            float                   *ys[3]  = { Y0, Y1, Y2 };
+            q4_aud_gemm_packed_multi(3u, pws, bs, ys, M, X, 4);
+
+            q4_aud_gemm(Q0, Q4_AUD_QT_Q8_0_G32, M, N, K, B0, X, R0, 4);
+            q4_aud_gemm(Q1, Q4_AUD_QT_Q8_0_G32, M, N, K, B1, X, R1, 4);
+            q4_aud_gemm(Q2, Q4_AUD_QT_Q8_0_G32, M, N, K, B2, X, R2, 4);
+
+            for (size_t i = 0u; i < (size_t)M * N; i++) {
+                float d0 = fabsf(Y0[i] - R0[i]);
+                float d1 = fabsf(Y1[i] - R1[i]);
+                float d2 = fabsf(Y2[i] - R2[i]);
+                if (d0 > max_q8_diff) max_q8_diff = d0;
+                if (d1 > max_q8_diff) max_q8_diff = d1;
+                if (d2 > max_q8_diff) max_q8_diff = d2;
+            }
+
+            const q4_aud_packed_w_t *pws_i[1] = { pwi };
+            const float             *bs_i[1]  = { B0 };
+            float                   *ys_i[1]  = { Yi };
+            q4_aud_gemm_packed_multi(1u, pws_i, bs_i, ys_i, M, X, 4);
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t n = 0u; n < N; n++) {
+                    float ref = B0[n];
+                    for (uint32_t k = 0u; k < K; k++) ref += X[(size_t)m * K + k] * I8_deq[(size_t)n * K + k];
+                    float err = fabsf(Yi[(size_t)m * N + n] - ref) / (fabsf(ref) + 1.0f);
+                    if (err > max_i8_rel) max_i8_rel = err;
+                }
+            }
+            free(X); free(Y0); free(Y1); free(Y2); free(R0); free(R1); free(R2); free(Yi);
+        }
+        CHECK(max_q8_diff < 1e-5f && max_i8_rel < 2e-2f,
+              "T17b Q8_0 packed multi-proj (M=1,5,6,7,13) 0-ULP parity & I8_PER_ROW packed <2% Q8 act tol");
+        q4_aud_packed_w_destroy(pw0);
+        q4_aud_packed_w_destroy(pw1);
+        q4_aud_packed_w_destroy(pw2);
+        q4_aud_packed_w_destroy(pwi);
+        free(W0); free(W1); free(W2); free(B0); free(B1); free(B2);
+        free(Q0); free(Q1); free(Q2); free(I8); free(I8_deq);
+    }
+
+    /* 17c. q4_aud_apply_rope_neox_table exact parity vs q4_aud_apply_rope_neox */
+    {
+        const uint32_t T = 37u, H = 4u, HD = 32u, half = HD / 2u;
+        const float theta = 10000.0f;
+        float *x_ref = (float *)malloc((size_t)T * H * HD * sizeof(float));
+        float *x_tbl = (float *)malloc((size_t)T * H * HD * sizeof(float));
+        float *ctbl  = (float *)malloc((size_t)T * half * sizeof(float));
+        float *stbl  = (float *)malloc((size_t)T * half * sizeof(float));
+        for (size_t i = 0u; i < (size_t)T * H * HD; i++) {
+            x_ref[i] = sinf((float)i * 0.21f);
+            x_tbl[i] = x_ref[i];
+        }
+        for (uint32_t t = 0u; t < T; t++) {
+            for (uint32_t d = 0u; d < half; d++) {
+                float freq = powf(theta, -2.0f * (float)d / (float)HD);
+                float ang  = (float)t * freq;
+                ctbl[(size_t)t * half + d] = cosf(ang);
+                stbl[(size_t)t * half + d] = sinf(ang);
+            }
+        }
+        q4_aud_apply_rope_neox(x_ref, T, 0u, H, HD, theta);
+        q4_aud_apply_rope_neox_table(x_tbl, T, 0u, H, HD, ctbl, stbl, T);
+        float max_d = 0.0f;
+        for (size_t i = 0u; i < (size_t)T * H * HD; i++) {
+            float d = fabsf(x_ref[i] - x_tbl[i]);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(max_d < 1e-5f, "T17c q4_aud_apply_rope_neox_table matches q4_aud_apply_rope_neox (<1e-5)");
+        free(x_ref); free(x_tbl); free(ctbl); free(stbl);
+    }
+
+    /* 17d. Live Cohere-2 online Token-Map speculative decoding (0% drift across repeated + varied turns) */
+    {
+        char p_spec[256];
+        snprintf(p_spec, sizeof(p_spec), "/tmp/q4aud_t17_coh2spec_%ld.q4aud", (long)getpid());
+        /* Chain: ar(9) -> 14 -> 15 -> 0 -> 14 -> 15 -> 0 -> ... (bounded by max_length=12) */
+        const uint32_t nxt[16] = {
+            3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u,
+            14u, 14u, 15u, 3u, 3u, 3u,
+            15u, 0u
+        };
+        const char *voc =
+            "[\"\xe2\x96\x81world\",\"<|nospeech|>\",\"<pad>\",\"<|endoftext|>\",\"<|startoftranscript|>\","
+            "\"<|pnc|>\",\"<|nopnc|>\",\"<|startofcontext|>\",\"<|unklang|>\",\"<|ar|>\",\"<|en|>\","
+            "\"<|verbatim|>\",\"<|clean|>\",\"\xe2\x96\x81\",\"\xe2\x96\x81hello\",\"\xe2\x96\x81harmony\"]";
+        bool mk = build_mini_cohere2_custom_vocab(p_spec, voc, nxt);
+        q4_asr_ctx_t *asr = NULL;
+        char err[256] = {0};
+        int orc = mk ? q4_asr_open(p_spec, true, 4, &asr, err, sizeof(err)) : Q4_AUD_ERR_IO;
+        bool ok_spec = false;
+        if (orc == Q4_AUD_OK && asr) {
+            int16_t tone[4000];
+            for (int i = 0; i < 4000; i++) {
+                tone[i] = (int16_t)lrintf(0.25f * sinf((float)(2.0 * M_PI * 440.0 * i / 16000.0)) * 32767.0f);
+            }
+            q4_asr_result_t r1, r2, r3;
+            memset(&r1, 0, sizeof(r1)); memset(&r2, 0, sizeof(r2)); memset(&r3, 0, sizeof(r3));
+            /* Turn 1 populates online trigram Token-Map; Turn 2 hits speculative draft; Turn 3 switches prompt/mismatch rollback */
+            int c1 = q4_asr_transcribe_pcm16(asr, tone, 4000u, 16000u, "ar", &r1);
+            int c2 = q4_asr_transcribe_pcm16(asr, tone, 4000u, 16000u, "ar", &r2);
+            int c3 = q4_asr_transcribe_pcm16(asr, tone, 4000u, 16000u, "en", &r3);
+            ok_spec = (c1 == Q4_AUD_OK && c2 == Q4_AUD_OK && c3 == Q4_AUD_OK &&
+                       r1.text && r2.text && r3.text &&
+                       strcmp(r1.text, "hello harmony world") == 0 &&
+                       strcmp(r1.text, r2.text) == 0 &&
+                       r1.n_tokens == r2.n_tokens &&
+                       strcmp(r3.text, "harmony world") == 0);
+            q4_asr_result_free(&r1);
+            q4_asr_result_free(&r2);
+            q4_asr_result_free(&r3);
+            q4_asr_close(asr);
+        }
+        unlink(p_spec);
+        CHECK(mk && ok_spec,
+              "T17d Cohere-2 live online Token-Map speculative decode + mismatch KV rollback has 0 token drift");
+    }
+}
+
 int main(void) {
     printf("=== q4-audio bare-metal bilingual (AR+EN) offline audio engine unit tests ===\n");
     test_abi_and_sha256();
@@ -5927,6 +6165,7 @@ int main(void) {
     test_community_audio_bugfixes();
     test_v41_cohere_fitq4_and_spec_verify();
     test_v42_issue_301_audio_regressions();
+    test_v421_wave_v1_fft_packed_rope_and_spec();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

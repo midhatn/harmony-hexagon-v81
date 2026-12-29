@@ -2472,7 +2472,8 @@ static __attribute__((noinline)) int q4_dsp_exec_st3_ve_step(
         vd.t_lat == 0u || vd.l_text == 0u || vd.tk_style == 0u ||
         vd.dim == 0u || vd.inter == 0u || vd.c_lat == 0u ||
         vd.n_blocks == 0u || vd.n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
-        vd.n_last_layers == 0u || vd.n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS) {
+        vd.n_last_layers == 0u || vd.n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
+        vd.reserved_u64[0] > 64ULL) {
         return Q4_HYP_ERR_ARG;
     }
 
@@ -2482,9 +2483,11 @@ static __attribute__((noinline)) int q4_dsp_exec_st3_ve_step(
 
     uint64_t blocks_b = 0ULL, last_b = 0ULL, kvt_b = 0ULL, pin_b = 0ULL, pout_b = 0ULL;
     uint64_t tl_c = 0ULL, xt_b = 0ULL, tl_d = 0ULL, h_b = 0ULL, tl_i = 0ULL, ti_b = 0ULL;
-    uint64_t nb_d = 0ULL, tadd_b = 0ULL, nw_s = 0ULL, sscr_b = 0ULL, dim_b = 0ULL;
+    uint64_t nb_d = 0ULL, tadd_step_b = 0ULL, tadd_b = 0ULL, nw_s = 0ULL, sscr_b = 0ULL, dim_b = 0ULL;
     const uint32_t nw       = (pool && pool->n_workers > 0u) ? pool->n_workers : 1u;
     const uint32_t s_stride = (vd.l_text > vd.tk_style) ? vd.l_text : vd.tk_style;
+    const uint64_t cfg_mul  = ((vd.flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) != 0u) ? 2ULL : 1ULL;
+    const uint64_t n_steps  = (vd.reserved_u64[0] > 1ULL) ? vd.reserved_u64[0] : 1ULL;
 
     if (!q4_audio_mul_u64((uint64_t)vd.n_blocks, (uint64_t)sizeof(q4_audio_st3_ve_block_t), &blocks_b) ||
         !q4_audio_mul_u64((uint64_t)vd.n_last_layers, (uint64_t)sizeof(q4_audio_st3_conv_layer_t), &last_b) ||
@@ -2493,12 +2496,13 @@ static __attribute__((noinline)) int q4_dsp_exec_st3_ve_step(
         !q4_audio_mul_u64((uint64_t)vd.c_lat, (uint64_t)pout_rs, &pout_b) ||
         !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.c_lat, &tl_c) ||
         !q4_audio_mul_u64(tl_c, sizeof(float), &xt_b) ||
-        !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.dim, &tl_d) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_lat * cfg_mul, (uint64_t)vd.dim, &tl_d) ||
         !q4_audio_mul_u64(tl_d, sizeof(float), &h_b) ||
-        !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.inter, &tl_i) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_lat * cfg_mul, (uint64_t)vd.inter, &tl_i) ||
         !q4_audio_mul_u64(tl_i, sizeof(float), &ti_b) ||
         !q4_audio_mul_u64((uint64_t)vd.n_blocks, (uint64_t)vd.dim, &nb_d) ||
-        !q4_audio_mul_u64(nb_d, sizeof(float), &tadd_b) ||
+        !q4_audio_mul_u64(nb_d, sizeof(float), &tadd_step_b) ||
+        !q4_audio_mul_u64(tadd_step_b, n_steps, &tadd_b) ||
         !q4_audio_mul_u64((uint64_t)nw, (uint64_t)s_stride, &nw_s) ||
         !q4_audio_mul_u64(nw_s, sizeof(float), &sscr_b) ||
         !q4_audio_mul_u64((uint64_t)vd.dim, sizeof(float), &dim_b) ||

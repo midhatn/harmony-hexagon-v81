@@ -258,7 +258,10 @@ bool q4_smart_turn_get_geom(const q4_smart_turn_ctx_t *ctx, q4_smart_turn_geom_t
  *     silent-prefix FFT + Conv1/Conv2 deduplication (0.000% EOT accuracy drift).
  *   - min_mel_frames > 0 (e.g. 256..798): crop trailing speech + left silence to
  *     >= min_mel_frames using right-aligned pos_embed[max_pos - T .. max_pos]. */
-void q4_smart_turn_set_min_crop_frames(q4_smart_turn_ctx_t *ctx, uint32_t min_mel_frames);
+void     q4_smart_turn_set_min_crop_frames(q4_smart_turn_ctx_t *ctx, uint32_t min_mel_frames);
+/* Return calibrated opt-in trailing mel-frame crop recommendation (e.g. 320 frames = 3.2 s,
+ * clamped to max_mel_frames; returns 0 if ctx == NULL). Default runtime remains 0 (0-ULP). */
+uint32_t q4_smart_turn_recommended_crop_frames(const q4_smart_turn_ctx_t *ctx);
 
 /* Score an audio buffer (<= 8 s; left-zero-padded or right-truncated to max_audio_sec).
  * Thread-safe across concurrent callers via internal context mutex. */

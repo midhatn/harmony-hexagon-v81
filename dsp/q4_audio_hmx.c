@@ -3337,6 +3337,75 @@ static int aud_st3_run_convnext_layer(q4_cdsp_hypervisor_t *h,
     return aud_poll_stop(h, lease);
 }
 
+/* CFG-batched ConvNeXt (`x_2inout` = `[h_cond; h_uncond]` of shape `[2*T, dim]`):
+ * Runs dwconv1d independently on each T-frame half (0-ULP edge-pad exact), then fuses
+ * LayerNorm + PW1+GELU + PW2 + gamma-residual at M=2*T (-50% HMX weight DDR traffic!). */
+static int aud_st3_run_convnext_layer_cfg2(q4_cdsp_hypervisor_t *h,
+                                           const q4_hyp_lease_t *lease,
+                                           const q4_audio_pool_t *pool_opt,
+                                           const q4_audio_st3_conv_layer_t *L,
+                                           uint32_t T,
+                                           uint32_t expected_dim,
+                                           uint32_t expected_inter,
+                                           float *x_2inout,
+                                           float *tmp_2c,
+                                           float *tmp_2i,
+                                           int use_nop) {
+    if (!L || !x_2inout || !tmp_2c || !tmp_2i || T == 0u || L->dim == 0u || L->inter == 0u ||
+        L->dim != expected_dim || L->inter != expected_inter ||
+        L->dw_kc_va == 0ULL || L->dw_b_va == 0ULL || L->norm_w_va == 0ULL ||
+        L->norm_b_va == 0ULL || L->gamma_va == 0ULL) {
+        return Q4_HYP_ERR_ARG;
+    }
+    q4_audio_hmx_wgt_t pw1_w, pw2_w;
+    const float *pw1_b = NULL;
+    const float *pw2_b = NULL;
+    int rc = aud_st3_bind_precrot_mat(&L->pw1, L->inter, L->dim, &pw1_w, &pw1_b);
+    if (rc != Q4_HYP_OK) return rc;
+    rc = aud_st3_bind_precrot_mat(&L->pw2, L->dim, L->inter, &pw2_w, &pw2_b);
+    if (rc != Q4_HYP_OK) return rc;
+
+    const float *dw_kc  = (const float *)(uintptr_t)L->dw_kc_va;
+    const float *dw_b   = (const float *)(uintptr_t)L->dw_b_va;
+    const float *norm_w = (const float *)(uintptr_t)L->norm_w_va;
+    const float *norm_b = (const float *)(uintptr_t)L->norm_b_va;
+    const float *gamma  = (const float *)(uintptr_t)L->gamma_va;
+    const float  eps    = (L->ln_eps > 0.0f && isfinite(L->ln_eps)) ? L->ln_eps : 1e-6f;
+    const int    causal = (L->flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0;
+    const int    ep     = (L->flags & Q4_AUD_HMX_FLAG_EDGE_PAD) ? 1 : 0;
+    const uint32_t T2   = 2u * T;
+    const size_t   half = (size_t)T * (size_t)L->dim;
+
+    rc = q4_audio_dwconv1d_dilated_exec_mt(h, lease, pool_opt, x_2inout, dw_kc, dw_b,
+                                           T, L->dim, L->kernel_k, L->dilation,
+                                           causal, ep, tmp_2c);
+    if (rc != Q4_HYP_OK) return rc;
+    rc = q4_audio_dwconv1d_dilated_exec_mt(h, lease, pool_opt, x_2inout + half, dw_kc, dw_b,
+                                           T, L->dim, L->kernel_k, L->dilation,
+                                           causal, ep, tmp_2c + half);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = q4_audio_layernorm_exec_mt(h, lease, pool_opt, tmp_2c, norm_w, norm_b,
+                                    T2, L->dim, eps, tmp_2c);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = q4_audio_hmx_linear_precrouton_mt(h, lease, pool_opt, &pw1_w, tmp_2c, T2, pw1_b,
+                                           tmp_2i, Q4_AUD_HMX_POST_GELU, 0.0f, use_nop);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = q4_audio_hmx_linear_precrouton_mt(h, lease, pool_opt, &pw2_w, tmp_2i, T2, pw2_b,
+                                           tmp_2c, Q4_AUD_HMX_POST_NONE, 0.0f, use_nop);
+    if (rc != Q4_HYP_OK) return rc;
+
+    aud_res_gamma_mt_args_t ra = { x_2inout, tmp_2c, gamma, T2, L->dim };
+    if (T2 >= 16u) {
+        aud_pool_run(pool_opt, aud_res_gamma_mt_worker, &ra);
+    } else {
+        aud_res_gamma_mt_worker(&ra, 0u, 1u);
+    }
+    return aud_poll_stop(h, lease);
+}
+
 int q4_audio_st3_convstack_exec(q4_cdsp_hypervisor_t *h,
                                 const q4_hyp_lease_t *lease,
                                 const q4_audio_pool_t *pool_opt,
@@ -3705,6 +3774,87 @@ static int aud_st3_run_xattn(q4_cdsp_hypervisor_t *h,
     return q4_audio_layernorm_exec_mt(h, lease, pool_opt, h_inout, nw, nb, Tq, dim, eps, h_inout);
 }
 
+/* CFG-batched cross-attention (`h_2inout` = `[h_cond; h_uncond]` of shape `[2*Tq, dim]`):
+ * Runs Q-proj, O-proj, residual add, and post-LN ONCE at M=2*Tq (-50% weight DDR reads!). */
+static int aud_st3_run_xattn_cfg2(q4_cdsp_hypervisor_t *h,
+                                  const q4_hyp_lease_t *lease,
+                                  const q4_audio_pool_t *pool_opt,
+                                  const q4_audio_st3_cross_attn_t *ca,
+                                  float *h_2inout,
+                                  uint32_t Tq,
+                                  uint32_t dim,
+                                  const float *k_cond,
+                                  const float *v_cond,
+                                  const float *k_uncond,
+                                  const float *v_uncond,
+                                  uint32_t Tkv,
+                                  const float *rope_theta_opt,
+                                  float *q_2scratch,
+                                  float *ctx_2scratch,
+                                  float *tmp_2c,
+                                  float *scores_scratch,
+                                  uint32_t scores_stride,
+                                  int use_nop) {
+    if (!ca || !h_2inout || !k_cond || !v_cond || !k_uncond || !v_uncond ||
+        !q_2scratch || !ctx_2scratch || !tmp_2c || !scores_scratch ||
+        ca->n_heads == 0u || ca->units == 0u || ca->units > dim ||
+        (ca->units % ca->n_heads) != 0u || ca->norm_w_va == 0ULL || ca->norm_b_va == 0ULL) {
+        return Q4_HYP_ERR_ARG;
+    }
+    const uint32_t dh  = ca->units / ca->n_heads;
+    const uint32_t Tq2 = 2u * Tq;
+    const size_t   q_half = (size_t)Tq * (size_t)ca->units;
+    if (rope_theta_opt && (dh & 1u) != 0u) return Q4_HYP_ERR_ARG;
+
+    q4_audio_hmx_wgt_t qw, ow;
+    const float *qb = NULL;
+    const float *ob = NULL;
+    int rc = aud_st3_bind_precrot_mat(&ca->q_w, ca->units, dim, &qw, &qb);
+    if (rc != Q4_HYP_OK) return rc;
+    rc = aud_st3_bind_precrot_mat(&ca->o_w, dim, ca->units, &ow, &ob);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = q4_audio_hmx_linear_precrouton_mt(h, lease, pool_opt, &qw, h_2inout, Tq2, qb,
+                                           q_2scratch, Q4_AUD_HMX_POST_NONE, 0.0f, use_nop);
+    if (rc != Q4_HYP_OK) return rc;
+
+    if (rope_theta_opt) {
+        aud_ve_len_rope_args_t ra0 = { q_2scratch,          rope_theta_opt, Tq, ca->n_heads, dh };
+        aud_ve_len_rope_args_t ra1 = { q_2scratch + q_half, rope_theta_opt, Tq, ca->n_heads, dh };
+        aud_pool_run(pool_opt, aud_ve_len_rope_worker, &ra0);
+        aud_pool_run(pool_opt, aud_ve_len_rope_worker, &ra1);
+    }
+
+    const float inv_sc = (ca->inv_scale > 0.0f && isfinite(ca->inv_scale)) ? ca->inv_scale : (1.0f / 16.0f);
+    aud_ve_xattn_mt_args_t xa0 = {
+        q_2scratch, k_cond, v_cond, ctx_2scratch, scores_scratch,
+        Tq, Tkv, ca->n_heads, ca->units, dh, scores_stride, inv_sc
+    };
+    aud_pool_run(pool_opt, aud_ve_xattn_mt_worker, &xa0);
+    rc = aud_poll_stop(h, lease);
+    if (rc != Q4_HYP_OK) return rc;
+
+    aud_ve_xattn_mt_args_t xa1 = {
+        q_2scratch + q_half, k_uncond, v_uncond, ctx_2scratch + q_half, scores_scratch,
+        Tq, Tkv, ca->n_heads, ca->units, dh, scores_stride, inv_sc
+    };
+    aud_pool_run(pool_opt, aud_ve_xattn_mt_worker, &xa1);
+    rc = aud_poll_stop(h, lease);
+    if (rc != Q4_HYP_OK) return rc;
+
+    rc = q4_audio_hmx_linear_precrouton_mt(h, lease, pool_opt, &ow, ctx_2scratch, Tq2, ob,
+                                           tmp_2c, Q4_AUD_HMX_POST_NONE, 0.0f, use_nop);
+    if (rc != Q4_HYP_OK) return rc;
+
+    aud_ve_bcast_add_args_t aa = { h_2inout, tmp_2c, Tq2, dim, 1 };
+    aud_pool_run(pool_opt, aud_ve_bcast_add_worker, &aa);
+
+    const float *nw = (const float *)(uintptr_t)ca->norm_w_va;
+    const float *nb = (const float *)(uintptr_t)ca->norm_b_va;
+    const float eps = (ca->ln_eps > 0.0f && isfinite(ca->ln_eps)) ? ca->ln_eps : 1e-6f;
+    return q4_audio_layernorm_exec_mt(h, lease, pool_opt, h_2inout, nw, nb, Tq2, dim, eps, h_2inout);
+}
+
 typedef struct aud_ve_cfg_update_args_s {
     float       *xt;
     const float *v_cond;
@@ -3729,6 +3879,7 @@ static int aud_st3_ve_single_pass_dsp(q4_cdsp_hypervisor_t *h,
                                       const q4_hyp_lease_t *lease,
                                       const q4_audio_pool_t *pool_opt,
                                       const q4_audio_st3_ve_step_desc_t *desc,
+                                      const float *t_add_step,
                                       int is_cond,
                                       float *v_out,
                                       uint32_t scores_stride,
@@ -3744,7 +3895,7 @@ static int aud_st3_ve_single_pass_dsp(q4_cdsp_hypervisor_t *h,
     float         *c_scr = (float *)(uintptr_t)desc->ctx_scratch_va;
     float         *s_scr = (float *)(uintptr_t)desc->scores_scratch_va;
     const float   *rope  = (const float *)(uintptr_t)desc->rope_theta_va;
-    const float   *t_add = (const float *)(uintptr_t)desc->t_add_va;
+    const float   *t_add = t_add_step;
 
     const size_t pin_rs = aud_row_stride_bytes(desc->proj_in_qtype, c_lat);
     const size_t pout_rs = aud_row_stride_bytes(desc->proj_out_qtype, D);
@@ -3840,6 +3991,144 @@ static int aud_st3_ve_single_pass_dsp(q4_cdsp_hypervisor_t *h,
     return aud_poll_stop(h, lease);
 }
 
+/* CFG-batched DSP VE pass (`M = 2 * T_lat`):
+ *   1. Shared Block-0 prefix (`proj_in` + `c0[]` + `t_add[0]` + `c1`) runs ONCE on `T_lat`,
+ *      then forks `h_cond -> h_uncond` before Block-0 `tattn` (0-ULP exact, -50% Block-0 prefix!).
+ *   2. Every subsequent ConvNeXt & cross-attn Q/O GEMM runs ONCE at `M = 2 * T_lat`, cutting
+ *      HMX weight DDR bandwidth in half across all 4 super-blocks + 4 last layers! */
+static int aud_st3_ve_cfg2_pass_dsp(q4_cdsp_hypervisor_t *h,
+                                    const q4_hyp_lease_t *lease,
+                                    const q4_audio_pool_t *pool_opt,
+                                    const q4_audio_st3_ve_step_desc_t *desc,
+                                    const float *t_add_step,
+                                    float *v_cond_out,
+                                    float *v_uncond_out,
+                                    uint32_t scores_stride,
+                                    int use_nop) {
+    const uint32_t T_lat = desc->t_lat;
+    const uint32_t T2    = 2u * T_lat;
+    const uint32_t D     = desc->dim;
+    const uint32_t c_lat = desc->c_lat;
+    const size_t   half  = (size_t)T_lat * (size_t)D;
+    const float   *xt    = (const float *)(uintptr_t)desc->xt_inout_va;
+    float         *hv    = (float *)(uintptr_t)desc->h_va;
+    float         *tmp_c = (float *)(uintptr_t)desc->tmp_c_va;
+    float         *tmp_i = (float *)(uintptr_t)desc->tmp_i_va;
+    float         *q_scr = (float *)(uintptr_t)desc->q_scratch_va;
+    float         *c_scr = (float *)(uintptr_t)desc->ctx_scratch_va;
+    float         *s_scr = (float *)(uintptr_t)desc->scores_scratch_va;
+    const float   *rope  = (const float *)(uintptr_t)desc->rope_theta_va;
+
+    const size_t pin_rs  = aud_row_stride_bytes(desc->proj_in_qtype, c_lat);
+    const size_t pout_rs = aud_row_stride_bytes(desc->proj_out_qtype, D);
+    if (pin_rs == 0u || pout_rs == 0u) return Q4_HYP_ERR_ARG;
+
+    /* 1. Shared proj_in ONCE for T_lat */
+    aud_raw_gemm_mt_args_t pin = {
+        (const uint8_t *)(uintptr_t)desc->proj_in_w_va, xt, hv,
+        desc->proj_in_qtype, T_lat, D, c_lat, pin_rs
+    };
+    aud_pool_run(pool_opt, aud_raw_gemm_mt_worker, &pin);
+
+    const q4_audio_st3_ve_block_t *blocks =
+        (const q4_audio_st3_ve_block_t *)(uintptr_t)desc->blocks_va;
+    const q4_audio_st3_ve_kv_t *kv_tbl =
+        (const q4_audio_st3_ve_kv_t *)(uintptr_t)desc->kv_table_va;
+    const uint32_t t_dh0 = (blocks[0].tattn.n_heads > 0u)
+                         ? (blocks[0].tattn.units / blocks[0].tattn.n_heads) : 0u;
+
+    /* 2. 4 Super-blocks */
+    for (uint32_t b = 0u; b < desc->n_blocks; ++b) {
+        int rc = aud_poll_stop(h, lease);
+        if (rc != Q4_HYP_OK) return rc;
+        const q4_audio_st3_ve_block_t *B = &blocks[b];
+        if (B->conv_layers_va == 0ULL || B->n_c0 == 0u || B->n_c0 > Q4_AUD_ST3_MAX_CONV_LAYERS - 2u ||
+            B->tattn.n_heads == 0u || B->tattn.units == 0u || B->tattn.units > D ||
+            (B->tattn.units % B->tattn.n_heads) != 0u ||
+            B->sattn.n_heads == 0u || B->sattn.units == 0u || B->sattn.units > D ||
+            (B->sattn.units % B->sattn.n_heads) != 0u) {
+            return Q4_HYP_ERR_ARG;
+        }
+        const uint32_t b_dh = B->tattn.units / B->tattn.n_heads;
+        if (b_dh == 0u || b_dh > t_dh0 || (b_dh & 1u) != 0u) {
+            return Q4_HYP_ERR_ARG;
+        }
+        const q4_audio_st3_conv_layer_t *cl =
+            (const q4_audio_st3_conv_layer_t *)(uintptr_t)B->conv_layers_va;
+
+        if (b == 0u) {
+            /* Shared cond/uncond prefix: run ONCE on T_lat, then fork before Block-0 tattn */
+            for (uint32_t ci = 0u; ci < B->n_c0; ++ci) {
+                rc = aud_st3_run_convnext_layer(h, lease, pool_opt, &cl[ci],
+                                                T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+                if (rc != Q4_HYP_OK) return rc;
+            }
+            aud_ve_bcast_add_args_t ta = { hv, t_add_step + (size_t)b * D, T_lat, D, 0 };
+            aud_pool_run(pool_opt, aud_ve_bcast_add_worker, &ta);
+            rc = aud_st3_run_convnext_layer(h, lease, pool_opt, &cl[B->n_c0],
+                                            T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+            if (rc != Q4_HYP_OK) return rc;
+            memcpy(hv + half, hv, half * sizeof(float));
+        } else {
+            for (uint32_t ci = 0u; ci < B->n_c0; ++ci) {
+                rc = aud_st3_run_convnext_layer_cfg2(h, lease, pool_opt, &cl[ci],
+                                                     T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+                if (rc != Q4_HYP_OK) return rc;
+            }
+            aud_ve_bcast_add_args_t ta = { hv, t_add_step + (size_t)b * D, T2, D, 0 };
+            aud_pool_run(pool_opt, aud_ve_bcast_add_worker, &ta);
+            rc = aud_st3_run_convnext_layer_cfg2(h, lease, pool_opt, &cl[B->n_c0],
+                                                 T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+            if (rc != Q4_HYP_OK) return rc;
+        }
+
+        const q4_audio_st3_ve_kv_t *kv = &kv_tbl[b];
+        rc = aud_st3_run_xattn_cfg2(h, lease, pool_opt, &B->tattn, hv, T_lat, D,
+                                    (const float *)(uintptr_t)kv->tk_cond_va,
+                                    (const float *)(uintptr_t)kv->tv_cond_va,
+                                    (const float *)(uintptr_t)kv->tk_uncond_va,
+                                    (const float *)(uintptr_t)kv->tv_uncond_va,
+                                    desc->l_text, rope,
+                                    q_scr, c_scr, tmp_c, s_scr, scores_stride, use_nop);
+        if (rc != Q4_HYP_OK) return rc;
+
+        rc = aud_st3_run_convnext_layer_cfg2(h, lease, pool_opt, &cl[B->n_c0 + 1u],
+                                             T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+        if (rc != Q4_HYP_OK) return rc;
+
+        rc = aud_st3_run_xattn_cfg2(h, lease, pool_opt, &B->sattn, hv, T_lat, D,
+                                    (const float *)(uintptr_t)kv->sk_cond_va,
+                                    (const float *)(uintptr_t)kv->sv_cond_va,
+                                    (const float *)(uintptr_t)kv->sk_uncond_va,
+                                    (const float *)(uintptr_t)kv->sv_uncond_va,
+                                    desc->tk_style, NULL,
+                                    q_scr, c_scr, tmp_c, s_scr, scores_stride, use_nop);
+        if (rc != Q4_HYP_OK) return rc;
+    }
+
+    /* 3. Last ConvNeXt layers at M = 2 * T_lat */
+    const q4_audio_st3_conv_layer_t *last_l =
+        (const q4_audio_st3_conv_layer_t *)(uintptr_t)desc->last_layers_va;
+    for (uint32_t li = 0u; li < desc->n_last_layers; ++li) {
+        int rc = aud_st3_run_convnext_layer_cfg2(h, lease, pool_opt, &last_l[li],
+                                                 T_lat, D, desc->inter, hv, tmp_c, tmp_i, use_nop);
+        if (rc != Q4_HYP_OK) return rc;
+    }
+
+    /* 4. proj_out for cond and uncond halves */
+    aud_raw_gemm_mt_args_t pout0 = {
+        (const uint8_t *)(uintptr_t)desc->proj_out_w_va, hv, v_cond_out,
+        desc->proj_out_qtype, T_lat, c_lat, D, pout_rs
+    };
+    aud_pool_run(pool_opt, aud_raw_gemm_mt_worker, &pout0);
+    aud_raw_gemm_mt_args_t pout1 = {
+        (const uint8_t *)(uintptr_t)desc->proj_out_w_va, hv + half, v_uncond_out,
+        desc->proj_out_qtype, T_lat, c_lat, D, pout_rs
+    };
+    aud_pool_run(pool_opt, aud_raw_gemm_mt_worker, &pout1);
+    return aud_poll_stop(h, lease);
+}
+
 int q4_audio_st3_ve_step_exec(q4_cdsp_hypervisor_t *h,
                               const q4_hyp_lease_t *lease,
                               const q4_audio_pool_t *pool_opt,
@@ -3850,6 +4139,7 @@ int q4_audio_st3_ve_step_exec(q4_cdsp_hypervisor_t *h,
         desc->dim == 0u || desc->inter == 0u || desc->c_lat == 0u ||
         desc->n_blocks == 0u || desc->n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
         desc->n_last_layers == 0u || desc->n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
+        desc->reserved_u64[0] > 64ULL ||
         !isfinite(desc->dt) || !isfinite(desc->w_cond) || !isfinite(desc->w_uncond) ||
         desc->blocks_va == 0ULL || desc->last_layers_va == 0ULL || desc->kv_table_va == 0ULL ||
         desc->proj_in_w_va == 0ULL || desc->proj_out_w_va == 0ULL ||
@@ -3866,22 +4156,39 @@ int q4_audio_st3_ve_step_exec(q4_cdsp_hypervisor_t *h,
     if (rc != Q4_HYP_OK) return rc;
 
     const uint32_t scores_stride = (desc->l_text > desc->tk_style) ? desc->l_text : desc->tk_style;
-    const int use_nop = (desc->flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0;
-    float *v_cond   = (float *)(uintptr_t)desc->v_cond_va;
-    float *v_uncond = (float *)(uintptr_t)desc->v_uncond_va;
-    float *xt       = (float *)(uintptr_t)desc->xt_inout_va;
+    const int use_nop            = (desc->flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0;
+    const int use_cfg2           = (desc->flags & Q4_AUD_HMX_FLAG_CFG2_BATCHED) ? 1 : 0;
+    const uint32_t n_steps       = (desc->reserved_u64[0] > 1ULL) ? (uint32_t)desc->reserved_u64[0] : 1u;
+    const size_t t_add_stride    = (size_t)desc->n_blocks * (size_t)desc->dim;
+    const float *t_add_base      = (const float *)(uintptr_t)desc->t_add_va;
+    float *v_cond                = (float *)(uintptr_t)desc->v_cond_va;
+    float *v_uncond              = (float *)(uintptr_t)desc->v_uncond_va;
+    float *xt                    = (float *)(uintptr_t)desc->xt_inout_va;
 
-    rc = aud_st3_ve_single_pass_dsp(h, lease, pool_opt, desc, 1, v_cond, scores_stride, use_nop);
-    if (rc != Q4_HYP_OK) return rc;
+    for (uint32_t step = 0u; step < n_steps; ++step) {
+        rc = aud_poll_stop(h, lease);
+        if (rc != Q4_HYP_OK) return rc;
+        const float *t_add_step = t_add_base + (size_t)step * t_add_stride;
 
-    rc = aud_st3_ve_single_pass_dsp(h, lease, pool_opt, desc, 0, v_uncond, scores_stride, use_nop);
-    if (rc != Q4_HYP_OK) return rc;
+        if (use_cfg2) {
+            rc = aud_st3_ve_cfg2_pass_dsp(h, lease, pool_opt, desc, t_add_step,
+                                          v_cond, v_uncond, scores_stride, use_nop);
+            if (rc != Q4_HYP_OK) return rc;
+        } else {
+            rc = aud_st3_ve_single_pass_dsp(h, lease, pool_opt, desc, t_add_step,
+                                            1, v_cond, scores_stride, use_nop);
+            if (rc != Q4_HYP_OK) return rc;
+            rc = aud_st3_ve_single_pass_dsp(h, lease, pool_opt, desc, t_add_step,
+                                            0, v_uncond, scores_stride, use_nop);
+            if (rc != Q4_HYP_OK) return rc;
+        }
 
-    /* Fused CFG Euler update: xt += dt * (w_cond * v_cond - w_uncond * v_uncond) */
-    aud_ve_cfg_update_args_t ua = {
-        xt, v_cond, v_uncond, (size_t)desc->t_lat * (size_t)desc->c_lat,
-        desc->dt, desc->w_cond, desc->w_uncond
-    };
-    aud_pool_run(pool_opt, aud_ve_cfg_update_worker, &ua);
+        /* Fused CFG Euler update: xt += dt * (w_cond * v_cond - w_uncond * v_uncond) */
+        aud_ve_cfg_update_args_t ua = {
+            xt, v_cond, v_uncond, (size_t)desc->t_lat * (size_t)desc->c_lat,
+            desc->dt, desc->w_cond, desc->w_uncond
+        };
+        aud_pool_run(pool_opt, aud_ve_cfg_update_worker, &ua);
+    }
     return Q4_HYP_OK;
 }

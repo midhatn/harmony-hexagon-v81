@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if defined(__aarch64__) && defined(__clang__)
 #pragma clang attribute push(__attribute__((target("no-dotprod,no-i8mm,no-fullfp16"))), apply_to = function)
 #elif defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
@@ -67,8 +71,10 @@ struct q4_av_campp_ctx_s {
     uint32_t seg_pool_size;
     uint32_t growth_rate;
 
-    float *fbank_fb;  /* [n_mels, n_fft/2 + 1] */
-    float *fbank_win; /* [win_length] */
+    float    *fbank_fb;  /* [n_mels, n_fft/2 + 1] */
+    float    *fbank_win; /* [win_length] */
+    uint32_t *mel_k_lo;  /* [n_mels] sparse nonzero Mel bin start */
+    uint32_t *mel_k_hi;  /* [n_mels] sparse nonzero Mel bin end (exclusive) */
 
     /* FCM head */
     cam_conv_t head_c1;
@@ -177,6 +183,8 @@ void q4_av_campp_close(q4_av_campp_ctx_t *ctx) {
     if (!ctx) return;
     free(ctx->fbank_fb);
     free(ctx->fbank_win);
+    free(ctx->mel_k_lo);
+    free(ctx->mel_k_hi);
     cam_free_conv(&ctx->head_c1);
     cam_free_conv(&ctx->head_l1_0_c1);
     cam_free_conv(&ctx->head_l1_0_c2);
@@ -390,12 +398,49 @@ int q4_av_campp_open(const char *q4aud_path,
         return Q4_AUD_ERR_FORMAT;
     }
 
+    ctx->mel_k_lo = (uint32_t *)calloc((size_t)ctx->n_mels, sizeof(uint32_t));
+    ctx->mel_k_hi = (uint32_t *)calloc((size_t)ctx->n_mels, sizeof(uint32_t));
+    if (!ctx->mel_k_lo || !ctx->mel_k_hi) {
+        cam_set_err(err_buf, err_cap, "q4_av_campp_open: OOM allocating Mel sparse bounds");
+        q4_av_campp_close(ctx);
+        return Q4_AUD_ERR_OOM;
+    }
+    for (uint32_t m = 0u; m < ctx->n_mels; m++) {
+        const float *row = ctx->fbank_fb + (size_t)m * n_freqs;
+        uint32_t lo = (uint32_t)n_freqs, hi = 0u;
+        for (uint32_t k = 0u; k < (uint32_t)n_freqs; k++) {
+            if (row[k] != 0.0f) {
+                if (lo == (uint32_t)n_freqs) lo = k;
+                hi = k + 1u;
+            }
+        }
+        ctx->mel_k_lo[m] = (lo < hi) ? lo : 0u;
+        ctx->mel_k_hi[m] = (lo < hi) ? hi : 0u;
+    }
+
     *out_ctx = ctx;
     return Q4_AUD_OK;
 }
 
 uint32_t q4_av_campp_embed_dim(const q4_av_campp_ctx_t *ctx) {
     return ctx ? ctx->embed_dim : 0u;
+}
+
+typedef struct cam_conv2d_ws_s {
+    float *im2col;
+    size_t im2col_cap;
+    float *y_mc;
+    size_t y_mc_cap;
+} cam_conv2d_ws_t;
+
+static void cam_conv2d_ws_free(cam_conv2d_ws_t *ws) {
+    if (!ws) return;
+    free(ws->im2col);
+    free(ws->y_mc);
+    ws->im2col     = NULL;
+    ws->im2col_cap = 0u;
+    ws->y_mc       = NULL;
+    ws->y_mc_cap   = 0u;
 }
 
 /* 2D Conv on CHW layout [Ci, H, W] -> [Co, Ho, Wo], k=3x3 pad=1 or k=1x1 pad=0, stride=(sh, 1) */
@@ -406,7 +451,8 @@ static int cam_conv2d_chw(const q4_audio_file_t *f,
                           uint32_t kh, uint32_t kw, uint32_t sh, uint32_t pad,
                           int n_threads,
                           float *out_chw,
-                          size_t out_cap_elems) {
+                          size_t out_cap_elems,
+                          cam_conv2d_ws_t *ws) {
     if (sh == 0u || kh == 0u || kw == 0u ||
         (uint64_t)H + 2ULL * (uint64_t)pad < (uint64_t)kh ||
         (uint64_t)W + 2ULL * (uint64_t)pad < (uint64_t)kw) {
@@ -435,11 +481,32 @@ static int cam_conv2d_chw(const q4_audio_file_t *f,
         return Q4_AUD_ERR_FORMAT;
     }
 
-    float *im2col = (float *)malloc(im2col_b);
-    float *y_mc   = (float *)malloc(y_b);
-    if (!im2col || !y_mc) {
-        free(im2col); free(y_mc);
-        return Q4_AUD_ERR_OOM;
+    float *im2col = NULL;
+    float *y_mc   = NULL;
+    if (ws) {
+        if (mk_elems > ws->im2col_cap) {
+            float *p = (float *)malloc(im2col_b);
+            if (!p) return Q4_AUD_ERR_OOM;
+            free(ws->im2col);
+            ws->im2col     = p;
+            ws->im2col_cap = mk_elems;
+        }
+        if (out_need > ws->y_mc_cap) {
+            float *p = (float *)malloc(y_b);
+            if (!p) return Q4_AUD_ERR_OOM;
+            free(ws->y_mc);
+            ws->y_mc     = p;
+            ws->y_mc_cap = out_need;
+        }
+        im2col = ws->im2col;
+        y_mc   = ws->y_mc;
+    } else {
+        im2col = (float *)malloc(im2col_b);
+        y_mc   = (float *)malloc(y_b);
+        if (!im2col || !y_mc) {
+            free(im2col); free(y_mc);
+            return Q4_AUD_ERR_OOM;
+        }
     }
 
     for (uint32_t oh = 0u; oh < Ho; oh++) {
@@ -465,7 +532,7 @@ static int cam_conv2d_chw(const q4_audio_file_t *f,
 
     q4_aud_gemm(q4_aud_tensor_data(f, cv->w), cv->w->qtype,
                 M, cv->co, K, cv->b, im2col, y_mc, n_threads);
-    free(im2col);
+    if (!ws) free(im2col);
 
     /* Transpose [M, Co] -> [Co, M] */
     for (uint32_t m = 0u; m < M; m++) {
@@ -474,12 +541,25 @@ static int cam_conv2d_chw(const q4_audio_file_t *f,
             out_chw[(size_t)c * (size_t)M + (size_t)m] = src[c];
         }
     }
-    free(y_mc);
+    if (!ws) free(y_mc);
     return Q4_AUD_OK;
 }
 
 static void relu_inplace(float *x, size_t n) {
-    for (size_t i = 0u; i < n; i++) {
+    size_t i = 0u;
+#if defined(__aarch64__)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 16u <= n; i += 16u) {
+        vst1q_f32(x + i +  0u, vmaxq_f32(vld1q_f32(x + i +  0u), zero));
+        vst1q_f32(x + i +  4u, vmaxq_f32(vld1q_f32(x + i +  4u), zero));
+        vst1q_f32(x + i +  8u, vmaxq_f32(vld1q_f32(x + i +  8u), zero));
+        vst1q_f32(x + i + 12u, vmaxq_f32(vld1q_f32(x + i + 12u), zero));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(x + i, vmaxq_f32(vld1q_f32(x + i), zero));
+    }
+#endif
+    for (; i < n; i++) {
         if (x[i] < 0.0f) x[i] = 0.0f;
     }
 }
@@ -532,10 +612,20 @@ static int cam_gemm_f32act(const q4_audio_file_t *f,
 static void bn_relu_tc(const float *in_tc, const cam_bn_t *bn, uint32_t T,
                        uint32_t in_stride, float *out_tc) {
     const uint32_t C = bn->c;
+#if defined(__aarch64__)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+#endif
     for (uint32_t t = 0u; t < T; t++) {
         const float *src = in_tc + (size_t)t * (size_t)in_stride;
         float *dst = out_tc + (size_t)t * (size_t)C;
-        for (uint32_t c = 0u; c < C; c++) {
+        uint32_t c = 0u;
+#if defined(__aarch64__)
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t v = vfmaq_f32(vld1q_f32(bn->b + c), vld1q_f32(src + c), vld1q_f32(bn->s + c));
+            vst1q_f32(dst + c, vmaxq_f32(v, zero));
+        }
+#endif
+        for (; c < C; c++) {
             float v = src[c] * bn->s[c] + bn->b[c];
             dst[c] = (v > 0.0f) ? v : 0.0f;
         }
@@ -573,11 +663,12 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
 
     float *fbank_ft = (float *)malloc(fbank_bytes);
     float *re       = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *im       = (float *)malloc((size_t)n_fft * sizeof(float));
     float *frame    = (float *)malloc((size_t)win_len * sizeof(float));
     float *pwr      = (float *)malloc((size_t)n_freqs * sizeof(float));
-    if (!fbank_ft || !re || !im || !frame || !pwr) {
-        free(fbank_ft); free(re); free(im); free(frame); free(pwr);
+    q4_aud_fft_plan_t *fft_plan = q4_aud_fft_plan_create(n_fft, false);
+    if (!fbank_ft || !re || !frame || !pwr || !fft_plan) {
+        free(fbank_ft); free(re); free(frame); free(pwr);
+        q4_aud_fft_plan_destroy(fft_plan);
         return Q4_AUD_ERR_OOM;
     }
 
@@ -595,26 +686,28 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         for (uint32_t i = 0u; i < win_len; i++) frame[i] -= fmean;
 
         memset(re, 0, (size_t)n_fft * sizeof(float));
-        memset(im, 0, (size_t)n_fft * sizeof(float));
         re[0] = (frame[0] - preemph * frame[0]) * ctx->fbank_win[0];
         for (uint32_t i = 1u; i < win_len; i++) {
             re[i] = (frame[i] - preemph * frame[i - 1u]) * ctx->fbank_win[i];
         }
-        int frc = q4_aud_fft_c2c(re, im, n_fft, false);
+        int frc = q4_aud_fft_plan_r2c_power(fft_plan, re, pwr);
         if (frc != Q4_AUD_OK) {
-            free(fbank_ft); free(re); free(im); free(frame); free(pwr);
+            free(fbank_ft); free(re); free(frame); free(pwr);
+            q4_aud_fft_plan_destroy(fft_plan);
             return frc;
         }
-        for (uint32_t k = 0u; k < n_freqs; k++) pwr[k] = re[k] * re[k] + im[k] * im[k];
         for (uint32_t m = 0u; m < n_mels; m++) {
-            const float *row = ctx->fbank_fb + (size_t)m * (size_t)n_freqs;
+            const float   *row = ctx->fbank_fb + (size_t)m * (size_t)n_freqs;
+            const uint32_t klo = ctx->mel_k_lo[m];
+            const uint32_t khi = ctx->mel_k_hi[m];
             float acc = 0.0f;
-            for (uint32_t k = 0u; k < n_freqs; k++) acc += row[k] * pwr[k];
+            for (uint32_t k = klo; k < khi; k++) acc += row[k] * pwr[k];
             if (acc < FLT_EPSILON) acc = FLT_EPSILON;
             fbank_ft[(size_t)m * (size_t)T + (size_t)t] = logf(acc);
         }
     }
-    free(re); free(im); free(frame); free(pwr);
+    q4_aud_fft_plan_destroy(fft_plan);
+    free(re); free(frame); free(pwr);
 
     /* Per-utterance CMN (mean subtraction per Mel bin) */
     for (uint32_t m = 0u; m < n_mels; m++) {
@@ -652,69 +745,73 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         return Q4_AUD_ERR_OOM;
     }
 
-    int rc = cam_conv2d_chw(ctx->file, &ctx->head_c1, fbank_ft, 1u, H0, T, 3u, 3u, 1u, 1u, ctx->n_threads, b0, cap_b0);
+    cam_conv2d_ws_t c2d_ws;
+    memset(&c2d_ws, 0, sizeof(c2d_ws));
+
+    int rc = cam_conv2d_chw(ctx->file, &ctx->head_c1, fbank_ft, 1u, H0, T, 3u, 3u, 1u, 1u, ctx->n_threads, b0, cap_b0, &c2d_ws);
     free(fbank_ft);
-    if (rc != Q4_AUD_OK) { free(b0); free(b1); free(b2); free(b3); return rc; }
+    if (rc != Q4_AUD_OK) { cam_conv2d_ws_free(&c2d_ws); free(b0); free(b1); free(b2); free(b3); return rc; }
     relu_inplace(b0, cap_b0);
 
     /* layer1.0: stride=(2,1) + shortcut */
-    rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_c1, b0, C0, H0, T, 3u, 3u, 2u, 1u, ctx->n_threads, b1, cap_b1);
+    rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_c1, b0, C0, H0, T, 3u, 3u, 2u, 1u, ctx->n_threads, b1, cap_b1, &c2d_ws);
     if (rc == Q4_AUD_OK) {
         relu_inplace(b1, cap_b1);
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_c2, b1, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_c2, b1, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1, &c2d_ws);
     }
     if (rc == Q4_AUD_OK) {
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_sc, b0, C0, H0, T, 1u, 1u, 2u, 0u, ctx->n_threads, b3, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_0_sc, b0, C0, H0, T, 1u, 1u, 2u, 0u, ctx->n_threads, b3, cap_b1, &c2d_ws);
     }
     free(b0);
-    if (rc != Q4_AUD_OK) { free(b1); free(b2); free(b3); return rc; }
+    if (rc != Q4_AUD_OK) { cam_conv2d_ws_free(&c2d_ws); free(b1); free(b2); free(b3); return rc; }
     for (size_t i = 0u; i < cap_b1; i++) {
         float v = b2[i] + b3[i];
         b1[i] = (v > 0.0f) ? v : 0.0f;
     }
 
     /* layer1.1: stride=(1,1) identity */
-    rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_1_c1, b1, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1);
+    rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_1_c1, b1, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1, &c2d_ws);
     if (rc == Q4_AUD_OK) {
         relu_inplace(b2, cap_b1);
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_1_c2, b2, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l1_1_c2, b2, C0, H1, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1, &c2d_ws);
     }
-    if (rc != Q4_AUD_OK) { free(b1); free(b2); free(b3); return rc; }
+    if (rc != Q4_AUD_OK) { cam_conv2d_ws_free(&c2d_ws); free(b1); free(b2); free(b3); return rc; }
     for (size_t i = 0u; i < cap_b1; i++) {
         float v = b1[i] + b3[i];
         b1[i] = (v > 0.0f) ? v : 0.0f;
     }
 
     /* layer2.0: stride=(2,1) + shortcut */
-    rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_c1, b1, C0, H1, T, 3u, 3u, 2u, 1u, ctx->n_threads, b2, cap_b1);
+    rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_c1, b1, C0, H1, T, 3u, 3u, 2u, 1u, ctx->n_threads, b2, cap_b1, &c2d_ws);
     if (rc == Q4_AUD_OK) {
         relu_inplace(b2, (size_t)C0 * (size_t)H2 * (size_t)T);
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_c2, b2, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_c2, b2, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1, &c2d_ws);
     }
     if (rc == Q4_AUD_OK) {
         /* reuse b2 for shortcut output */
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_sc, b1, C0, H1, T, 1u, 1u, 2u, 0u, ctx->n_threads, b2, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_0_sc, b1, C0, H1, T, 1u, 1u, 2u, 0u, ctx->n_threads, b2, cap_b1, &c2d_ws);
     }
-    if (rc != Q4_AUD_OK) { free(b1); free(b2); free(b3); return rc; }
+    if (rc != Q4_AUD_OK) { cam_conv2d_ws_free(&c2d_ws); free(b1); free(b2); free(b3); return rc; }
     for (size_t i = 0u; i < (size_t)C0 * (size_t)H2 * (size_t)T; i++) {
         float v = b3[i] + b2[i];
         b1[i] = (v > 0.0f) ? v : 0.0f;
     }
 
     /* layer2.1: stride=(1,1) identity */
-    rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_1_c1, b1, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1);
+    rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_1_c1, b1, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b2, cap_b1, &c2d_ws);
     if (rc == Q4_AUD_OK) {
         relu_inplace(b2, (size_t)C0 * (size_t)H2 * (size_t)T);
-        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_1_c2, b2, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1);
+        rc = cam_conv2d_chw(ctx->file, &ctx->head_l2_1_c2, b2, C0, H2, T, 3u, 3u, 1u, 1u, ctx->n_threads, b3, cap_b1, &c2d_ws);
     }
-    if (rc != Q4_AUD_OK) { free(b1); free(b2); free(b3); return rc; }
+    if (rc != Q4_AUD_OK) { cam_conv2d_ws_free(&c2d_ws); free(b1); free(b2); free(b3); return rc; }
     for (size_t i = 0u; i < (size_t)C0 * (size_t)H2 * (size_t)T; i++) {
         float v = b1[i] + b3[i];
         b1[i] = (v > 0.0f) ? v : 0.0f;
     }
 
     /* head.conv2: stride=(2,1) -> [32, 10, T] -> flatten [320, T] */
-    rc = cam_conv2d_chw(ctx->file, &ctx->head_c2, b1, C0, H2, T, 3u, 3u, 2u, 1u, ctx->n_threads, b2, cap_b1);
+    rc = cam_conv2d_chw(ctx->file, &ctx->head_c2, b1, C0, H2, T, 3u, 3u, 2u, 1u, ctx->n_threads, b2, cap_b1, &c2d_ws);
+    cam_conv2d_ws_free(&c2d_ws);
     free(b1); free(b3);
     if (rc != Q4_AUD_OK) { free(b2); return rc; }
     const uint32_t C_fcm = C0 * H3; /* 320 */
@@ -801,6 +898,43 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
         free(cur_tc);
         cur_tc = NULL;
 
+        /* Hoist reusable per-block scratch across all blk->depth dense layers
+         * (eliminates 7 * depth inner-loop malloc/calloc/free calls per block). */
+        uint32_t max_bn_c = 0u, max_out_c = 0u, max_mid_c = 0u;
+        for (uint32_t j = 0u; j < blk->depth; j++) {
+            if (blk->layers[j].l1.co  > max_bn_c)  max_bn_c  = blk->layers[j].l1.co;
+            if (blk->layers[j].loc.co > max_out_c) max_out_c = blk->layers[j].loc.co;
+            if (blk->layers[j].c1.co  > max_mid_c) max_mid_c = blk->layers[j].c1.co;
+        }
+        uint32_t max_bn_c3 = 0u;
+        size_t max_z_e = 0u, max_z_b = 0u, max_col3_e = 0u, max_col3_b = 0u;
+        size_t max_loc_e = 0u, max_loc_b = 0u, max_ctx_e = 0u, max_c1_e = 0u, max_mask_e = 0u;
+        if (!cam_mul_u32_ok(max_bn_c, 3u, &max_bn_c3) ||
+            !cam_mul_size_ok((size_t)T2, (size_t)max_bn_c, &max_z_e) ||
+            !cam_mul_size_ok(max_z_e, sizeof(float), &max_z_b) ||
+            !cam_mul_size_ok((size_t)T2, (size_t)max_bn_c3, &max_col3_e) ||
+            !cam_mul_size_ok(max_col3_e, sizeof(float), &max_col3_b) ||
+            !cam_mul_size_ok((size_t)T2, (size_t)max_out_c, &max_loc_e) ||
+            !cam_mul_size_ok(max_loc_e, sizeof(float), &max_loc_b) ||
+            !cam_mul_size_ok((size_t)n_segs, (size_t)max_bn_c, &max_ctx_e) ||
+            !cam_mul_size_ok((size_t)n_segs, (size_t)max_mid_c, &max_c1_e) ||
+            !cam_mul_size_ok((size_t)n_segs, (size_t)max_out_c, &max_mask_e)) {
+            free(dense_buf); free(bn_tmp);
+            return Q4_AUD_ERR_OOM;
+        }
+        float *z_tc   = (float *)malloc(max_z_b ? max_z_b : sizeof(float));
+        float *col3   = (float *)malloc(max_col3_b ? max_col3_b : sizeof(float));
+        float *loc_tc = (float *)malloc(max_loc_b ? max_loc_b : sizeof(float));
+        float *ctx_s  = (float *)malloc((max_ctx_e ? max_ctx_e : 1u) * sizeof(float));
+        float *c1_s   = (float *)malloc((max_c1_e ? max_c1_e : 1u) * sizeof(float));
+        float *mask_s = (float *)malloc((max_mask_e ? max_mask_e : 1u) * sizeof(float));
+        float *g_mean = (float *)malloc((max_bn_c ? (size_t)max_bn_c : 1u) * sizeof(float));
+        if (!z_tc || !col3 || !loc_tc || !ctx_s || !c1_s || !mask_s || !g_mean) {
+            free(dense_buf); free(bn_tmp); free(z_tc); free(col3);
+            free(loc_tc); free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
+            return Q4_AUD_ERR_OOM;
+        }
+
         uint32_t c_pos = cur_c;
         for (uint32_t j = 0u; j < blk->depth; j++) {
             const cam_tdnnd_layer_t *ly = &blk->layers[j];
@@ -809,38 +943,11 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
             const uint32_t mid_c  = ly->c1.co;
             const uint32_t dil    = blk->dilation;
             if (ly->bn.c > c_final || c_pos > c_final || out_c > c_final - c_pos) {
-                free(dense_buf); free(bn_tmp);
-                return Q4_AUD_ERR_FORMAT;
-            }
-
-            uint32_t bn_c3 = 0u;
-            size_t z_e = 0u, z_b = 0u, col3_e = 0u, col3_b = 0u, loc_e = 0u, loc_b = 0u;
-            size_t ctx_e = 0u, c1_e = 0u, mask_e = 0u;
-            if (!cam_mul_u32_ok(bn_c, 3u, &bn_c3) ||
-                !cam_mul_size_ok((size_t)T2, (size_t)bn_c, &z_e) ||
-                !cam_mul_size_ok(z_e, sizeof(float), &z_b) ||
-                !cam_mul_size_ok((size_t)T2, (size_t)bn_c3, &col3_e) ||
-                !cam_mul_size_ok(col3_e, sizeof(float), &col3_b) ||
-                !cam_mul_size_ok((size_t)T2, (size_t)out_c, &loc_e) ||
-                !cam_mul_size_ok(loc_e, sizeof(float), &loc_b) ||
-                !cam_mul_size_ok((size_t)n_segs, (size_t)bn_c, &ctx_e) ||
-                !cam_mul_size_ok((size_t)n_segs, (size_t)mid_c, &c1_e) ||
-                !cam_mul_size_ok((size_t)n_segs, (size_t)out_c, &mask_e)) {
-                free(dense_buf); free(bn_tmp);
-                return Q4_AUD_ERR_OOM;
-            }
-            float *z_tc   = (float *)malloc(z_b);
-            float *col3   = (float *)malloc(col3_b);
-            float *loc_tc = (float *)malloc(loc_b);
-            float *ctx_s  = (float *)calloc(ctx_e, sizeof(float));
-            float *c1_s   = (float *)calloc(c1_e, sizeof(float));
-            float *mask_s = (float *)calloc(mask_e, sizeof(float));
-            float *g_mean = (float *)calloc((size_t)bn_c, sizeof(float));
-            if (!z_tc || !col3 || !loc_tc || !ctx_s || !c1_s || !mask_s || !g_mean) {
                 free(dense_buf); free(bn_tmp); free(z_tc); free(col3);
                 free(loc_tc); free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
-                return Q4_AUD_ERR_OOM;
+                return Q4_AUD_ERR_FORMAT;
             }
+            memset(g_mean, 0, (size_t)bn_c * sizeof(float));
 
             /* BN + ReLU + 1x1 Conv1D + ReLU */
             bn_relu_tc(dense_buf, &ly->bn, T2, c_final, bn_tmp);
@@ -924,10 +1031,9 @@ int q4_av_campp_embed(const q4_av_campp_ctx_t *ctx,
                 for (uint32_t c = 0u; c < out_c; c++) dr[c] = lr[c] * mr[c];
             }
             c_pos += out_c;
-
-            free(z_tc); free(col3); free(loc_tc);
-            free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
         }
+        free(z_tc); free(col3); free(loc_tc);
+        free(ctx_s); free(c1_s); free(mask_s); free(g_mean);
 
         /* Transition: BN + ReLU + 1x1 Conv1D (+ ReLU on block 3 out_nonlinear) */
         bn_relu_tc(dense_buf, &blk->tr_bn, T2, c_final, bn_tmp);

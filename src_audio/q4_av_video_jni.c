@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define AV_JNI_MAX_DIM    8192
 #define AV_JNI_MAX_FRAMES 60000
@@ -346,7 +347,12 @@ Java_com_harmony_qwen4_service_HarmonyAvVideoNative_nativeOpen(
         free(p_ced); free(p_campp); free(p_yunet); free(p_lrasd);
         return (jlong)0;
     }
-    eng->n_threads = (nThreads > 0 && nThreads <= 16) ? (int)nThreads : 4;
+    int def_thr = 4;
+    {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 6L) def_thr = 6;
+    }
+    eng->n_threads = (nThreads > 0 && nThreads <= 16) ? (int)nThreads : def_thr;
 
     char err[256] = {0};
     bool ok = true;

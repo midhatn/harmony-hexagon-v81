@@ -1154,6 +1154,46 @@ static inline int q4_aud_npu_dispatch_layernorm(q4_audio_npu_domain_t domain,
 
 #undef Q4_AUD_NPU_WEAK_REF
 
+/* =========================================================================
+ * 3b. Pre-Packed Weight Cache (SMMLA/SVE-I8MM/SDOT Zero-Repack GEMM)
+ *     & Reusable NEON Real-FFT (r2c / c2r) Plan API
+ * ========================================================================= */
+
+typedef struct q4_aud_packed_w_s q4_aud_packed_w_t;
+
+q4_aud_packed_w_t *q4_aud_packed_w_create_q8_0(const uint8_t *w_data, uint32_t N, uint32_t K);
+q4_aud_packed_w_t *q4_aud_packed_w_create_i8_per_row(const uint8_t *w_i8_pr, uint32_t N, uint32_t K);
+void               q4_aud_packed_w_destroy(q4_aud_packed_w_t *pw);
+void               q4_aud_gemm_packed_multi(uint32_t n_proj,
+                                            const q4_aud_packed_w_t *const *pws,
+                                            const float *const *biases_opt,
+                                            float *const *Ys,
+                                            uint32_t M,
+                                            const float *X,
+                                            int n_threads);
+
+void q4_aud_apply_rope_neox_table(float *x, uint32_t n_tok, uint32_t pos_offset,
+                                  uint32_t n_heads, uint32_t head_dim,
+                                  const float *cos_tbl, const float *sin_tbl,
+                                  uint32_t tbl_max_pos);
+
+typedef struct q4_aud_fft_plan_s q4_aud_fft_plan_t;
+
+q4_aud_fft_plan_t *q4_aud_fft_plan_create(uint32_t n_fft, bool inverse);
+void               q4_aud_fft_plan_destroy(q4_aud_fft_plan_t *plan);
+int                q4_aud_fft_plan_exec(q4_aud_fft_plan_t *plan, float *re, float *im);
+int                q4_aud_fft_plan_r2c(q4_aud_fft_plan_t *plan,
+                                       const float *in_real,
+                                       float *out_re_bins,
+                                       float *out_im_bins);
+int                q4_aud_fft_plan_r2c_power(q4_aud_fft_plan_t *plan,
+                                             const float *in_real,
+                                             float *out_power_bins);
+int                q4_aud_fft_plan_c2r(q4_aud_fft_plan_t *plan,
+                                       const float *in_re_bins,
+                                       const float *in_im_bins,
+                                       float *out_real);
+
 #ifdef __cplusplus
 }
 #endif
