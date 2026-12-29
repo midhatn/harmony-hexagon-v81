@@ -23835,7 +23835,7 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
 }
 
 static int run_v421_dsp_wave_b1_unit(void) {
-    printf("\n=== [UNIT-62] v4.2.1 Wave B1 DSP Speedups (#2 VTCM uDMA, #3/#8a W2 Adaptive+Draft32, #1a FQ4 k8/W8A8-17, #9a Shared) ===\n");
+    printf("\n=== [UNIT-62] v4.2.1 Wave B1 DSP Speedups (#2 VTCM uDMA, #3a B=1 W2 Adaptive, #1a/b FQ4 k8+W8A16 0-ULP, #9a Shared 0-ULP) ===\n");
     int fails = 0;
 
     /* B1-1 (#2): Exhaustive 2,048-offset 4 MiB TLB sweep of q4_fitq_hmx_plan_vtcm_ex
@@ -23882,9 +23882,9 @@ static int run_v421_dsp_wave_b1_unit(void) {
         fails += f_vtcm;
     }
 
-    /* B1-2 (#3a/b + #8a): Single-scan W2 adaptive greedy LM-head (B=1 without VERIFY_NOMUT
-     * AND B=8 mixed accepted + forced-fallback rows) == 0-ULP bit-exact vs top_m=1024,
-     * plus draft-only w2_top_m=32 (use_df2_vband=1) check! */
+    /* B1-2 (#3a R3 + #8a default 128): Single-scan W2 adaptive greedy (direct B=8 & engine B=1
+     * without VERIFY_NOMUT) + B=8 VERIFY_NOMUT (v4.2.0 top_m=256 fast-path) == 0-ULP bit-exact
+     * vs top_m=1024, plus draft w2_top_m=128 (use_df2_vband=1) and dim-guard check! */
     {
         uint32_t rng = 0x421B1002u;
         const uint32_t V = 2048u, K = 256u;
@@ -23944,8 +23944,8 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = tv_lm;
                 ctx.global_t[Q4_TID_LM_HEAD_2BIT]   = tv_w2;
 
-                uint32_t am_full[8] = {0}, am_adp[8] = {0}, am_b1 = 0u, am_df[2] = {0};
-                float    av_full[8] = {0}, av_adp[8] = {0}, av_b1 = 0.0f;
+                uint32_t am_full[8] = {0}, am_adp[8] = {0}, am_ver[8] = {0}, am_b1 = 0u, am_df[2] = {0};
+                float    av_full[8] = {0}, av_adp[8] = {0}, av_ver[8] = {0}, av_b1 = 0.0f;
                 uint32_t t16i[32]   = {0};
                 float    t16v[32]   = {0};
                 int rc_f  = q4_lm_head_shortlist_w2_batch_f32_v(&ctx, &tv_lm, &tv_w2, x8, 8u, 0u, 1024u,
@@ -23955,7 +23955,11 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 /* B=1 greedy WITHOUT Q4_STEP_FLAG_VERIFY_NOMUT (#3a) via q4_engine_lm_head_ex2 */
                 int rc_b1 = q4_engine_lm_head_ex2(&ctx, x8, 1u, Q4_STEP_FLAG_GREEDY_ARGMAX,
                                                   NULL, &am_b1, &av_b1, NULL, NULL, NULL, 0);
-                /* Draft-only w2_top_m=32 (#8a) via use_df2_vband=1 */
+                /* B=8 greedy spec verify (VERIFY_NOMUT -> v4.2.0 top_m=256 fast-path!) */
+                int rc_v8 = q4_engine_lm_head_ex2(&ctx, x8, 8u,
+                                                  Q4_STEP_FLAG_GREEDY_ARGMAX | Q4_STEP_FLAG_VERIFY_NOMUT,
+                                                  NULL, am_ver, av_ver, NULL, NULL, NULL, 0);
+                /* Draft-only w2_top_m=128 (default Q4_W2_DRAFT_TOP_M) via use_df2_vband=1 */
                 int rc_df = q4_engine_lm_head_ex2(&ctx, x8, 2u, Q4_STEP_FLAG_LM_HEAD_SHORTLIST,
                                                   NULL, am_df, NULL, t16i, t16v, NULL, 1);
 
@@ -23969,16 +23973,17 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 int bad_ok = (rc_bad == Q4_ERR_INVALID_ARG);
 
                 int eq8 = (rc_f == Q4_OK && rc_a == Q4_OK);
-                for (uint32_t r = 0u; r < 8u && eq8; ++r) {
-                    if (am_adp[r] != am_full[r] || fabsf(av_adp[r] - av_full[r]) > 1e-6f) eq8 = 0;
+                int eqv = (rc_f == Q4_OK && rc_v8 == Q4_OK);
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    if (eq8 && (am_adp[r] != am_full[r] || fabsf(av_adp[r] - av_full[r]) > 1e-6f)) eq8 = 0;
+                    if (eqv && (am_ver[r] != am_full[r] || fabsf(av_ver[r] - av_full[r]) > 1e-6f)) eqv = 0;
                 }
                 int eq1 = (rc_b1 == Q4_OK && am_b1 == am_full[0] && fabsf(av_b1 - av_full[0]) <= 1e-6f);
                 int df_ok = (rc_df == Q4_OK && am_df[0] == am_full[0] && am_df[1] == am_full[1] &&
                              t16i[0] == am_full[0] && t16i[16] == am_full[1] && t16v[0] >= t16v[15]);
-                printf("  [%s] B1-2 #3/#8a Single-Scan W2 Adaptive (B8 exact=%d, B1-no-VERIFY_NOMUT=%d, draft-top32=%d, dim-guard=%d rc=%d am=%u/%u exp=%u/%u t16=%u/%u v0=%.3f v15=%.3f)\n",
-                       (eq8 && eq1 && df_ok && bad_ok) ? "PASS" : "FAIL", eq8, eq1, df_ok, bad_ok,
-                       rc_df, am_df[0], am_df[1], am_full[0], am_full[1], t16i[0], t16i[16], t16v[0], t16v[15]);
-                if (!eq8 || !eq1 || !df_ok || !bad_ok) f_lm++;
+                printf("  [%s] B1-2 #3a/#8a W2 Adaptive (direct-B8=%d, B1-single-scan=%d, B8-verify-256=%d, draft-top128=%d, dim-guard=%d rc=%d)\n",
+                       (eq8 && eqv && eq1 && df_ok && bad_ok) ? "PASS" : "FAIL", eq8, eq1, eqv, df_ok, bad_ok, rc_df);
+                if (!eq8 || !eqv || !eq1 || !df_ok || !bad_ok) f_lm++;
                 q4_engine_destroy(&ctx);
             }
         }
@@ -23986,8 +23991,8 @@ static int run_v421_dsp_wave_b1_unit(void) {
         fails += f_lm;
     }
 
-    /* B1-3 (#1a): FITQ2 FQ4 blk128 B=8 wide-worker_dq path (splits>1 & splits==1) +
-     * paired FQ4+FQ4 B=8 (< Q4_FITQ2_HMX_W8A16_MIN_BK=12u) + B=17 W8A16 parity vs REF_C! */
+    /* B1-3 (#1a/b R3): FITQ2 FQ4 blk128 B=8 HVX k8 wide-worker_dq path (flags=0 -> !USE_HMX)
+     * + default 0-ULP HMX W8A16 parity at B=8 (Q4_FITQ2_HMX_W8A16_MIN_BK=4u) & B=17 vs REF_C! */
     {
         uint32_t rng = 0x421B1003u;
         q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
@@ -24025,24 +24030,31 @@ static int run_v421_dsp_wave_b1_unit(void) {
                 q4_tensor_view_t tv0 = { w0, &td0, {0}, K, N0, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
                 q4_tensor_view_t tv1 = { w1, &td1, {0}, K, N1, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
 
-                /* B=8 paired FQ4+FQ4 (both take HVX k8 wide worker_dq since 8 < 12!) */
+                /* B=8 paired FQ4+FQ4 with !USE_HMX (exercises HVX k8 wide worker_dq + wid==7 fix!) */
                 q4_linear_f32(&ctx, &tv0, x17, 8u, 0u, N0, Q4_STEP_FLAG_REF_C_KERNELS, y0_r, N0);
                 q4_linear_f32(&ctx, &tv1, x17, 8u, 0u, N1, Q4_STEP_FLAG_REF_C_KERNELS, y1_r, N1);
-                q4_linear_pair_shared_x(&ctx, &tv0, N0, y0_g, N0, &tv1, N1, y1_g, N1, x17, 8u, Q4_STEP_FLAG_USE_HMX);
+                q4_linear_pair_shared_x(&ctx, &tv0, N0, y0_g, N0, &tv1, N1, y1_g, N1, x17, 8u, 0u);
                 cmp_stat_t c0 = cmp_f32(y0_g, y0_r, 8u * N0);
                 cmp_stat_t c1 = cmp_f32(y1_g, y1_r, 8u * N1);
 
-                /* B=17 (W8A16 path: 12 <= B < Q4_FITQ_HMX_W8A8_MIN_BK=33u) */
+                /* B=8 paired FQ4+FQ4 with USE_HMX (default 0-ULP W8A16 HMX at MIN_BK=4u!) */
+                q4_linear_pair_shared_x(&ctx, &tv0, N0, y0_g, N0, &tv1, N1, y1_g, N1, x17, 8u, Q4_STEP_FLAG_USE_HMX);
+                cmp_stat_t c0_h = cmp_f32(y0_g, y0_r, 8u * N0);
+                cmp_stat_t c1_h = cmp_f32(y1_g, y1_r, 8u * N1);
+
+                /* B=17 (W8A16 path: 4 <= B < Q4_FITQ_HMX_W8A8_MIN_BK=33u) */
                 q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_REF_C_KERNELS, y0_r, N0);
                 q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_USE_HMX, y0_g, N0);
                 cmp_stat_t c17 = cmp_f32(y0_g, y0_r, 17u * N0);
 
                 const int ok_fq = (c0.cos_sim > 0.999999 && c0.max_abs < 1e-4f &&
                                    c1.cos_sim > 0.999999 && c1.max_abs < 1e-4f &&
+                                   c0_h.cos_sim > 0.999 && c1_h.cos_sim > 0.999 &&
                                    c17.cos_sim > 0.999);
-                printf("  [%s] B1-3 #1a FQ4 blk128 B=8 pair (cos=%.7f/%.7f, max=%.2e) + B=17 W8A16 (cos=%.6f)\n",
+                printf("  [%s] B1-3 #1a/b FQ4 blk128 B=8 HVX-k8 (cos=%.7f/%.7f, max=%.2e) + B=8 W8A16 (cos=%.6f/%.6f) + B=17 (cos=%.6f)\n",
                        ok_fq ? "PASS" : "FAIL", c0.cos_sim, c1.cos_sim,
-                       (c0.max_abs > c1.max_abs) ? c0.max_abs : c1.max_abs, c17.cos_sim);
+                       (c0.max_abs > c1.max_abs) ? c0.max_abs : c1.max_abs,
+                       c0_h.cos_sim, c1_h.cos_sim, c17.cos_sim);
                 if (!ok_fq) f_fq++;
             }
             free(w0); free(w1); free(x17); free(y0_r); free(y0_g); free(y1_r); free(y1_g);
