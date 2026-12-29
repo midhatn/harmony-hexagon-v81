@@ -47,6 +47,9 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_kv_snapshot.h"
 #include "kv_spill.h"
 #include "q4_kv_aead.h"
+#include "q4_prefix_dual_anchor.h"
+#include "q4_cdsp_health_guard.h"
+#include "q4_moe_dp_sched.h"
 
 static _Atomic uint64_t g_fitq_rot_in_rejects    = 0ULL;
 static _Atomic uint64_t g_dmabuf_sync_fallbacks  = 0ULL;
@@ -2638,6 +2641,41 @@ int q4_mb_serve_embd_fetch(q4_engram_ctx_t *engram, q4_miss_mailbox_t *mb) {
     return rc;
 }
 
+#if !defined(__aarch64__)
+/* Host x86-64 tests may allocate q4_ipc_ring_t (alignas(128)) via 16B-aligned calloc().
+ * Route slot copies through a volatile memcpy pointer so neither GCC nor Clang emits
+ * 32B/64B aligned SIMD moves (vmovdqa) against 16B-aligned heap buffers. */
+typedef void *(*q4_ipc_memcpy_fn_t)(void *, const void *, size_t);
+static q4_ipc_memcpy_fn_t const volatile q4_ipc_memcpy_host = memcpy;
+
+static inline void q4_ipc_write_cmd_slot(q4_ipc_ring_t *ring, uint64_t idx,
+                                         const q4_cmd_t *src) {
+    uint8_t *dst = (uint8_t *)(void *)ring + offsetof(q4_ipc_ring_t, cmds) +
+                   (size_t)(idx & Q4_IPC_RING_MASK) * sizeof(q4_cmd_t);
+    q4_ipc_memcpy_fn_t fn = q4_ipc_memcpy_host;
+    if (fn) (void)fn(dst, src, sizeof(q4_cmd_t));
+}
+
+static inline void q4_ipc_read_cpl_slot(q4_cpl_t *dst, const q4_ipc_ring_t *ring,
+                                        uint64_t idx) {
+    const uint8_t *src = (const uint8_t *)(const void *)ring + offsetof(q4_ipc_ring_t, cpls) +
+                         (size_t)(idx & Q4_IPC_RING_MASK) * sizeof(q4_cpl_t);
+    memset(dst, 0, sizeof(q4_cpl_t));
+    q4_ipc_memcpy_fn_t fn = q4_ipc_memcpy_host;
+    if (fn) (void)fn(dst, src, sizeof(q4_cpl_t));
+}
+#else
+static inline void q4_ipc_write_cmd_slot(q4_ipc_ring_t *ring, uint64_t idx,
+                                         const q4_cmd_t *src) {
+    ring->cmds[idx & Q4_IPC_RING_MASK] = *src;
+}
+
+static inline void q4_ipc_read_cpl_slot(q4_cpl_t *dst, const q4_ipc_ring_t *ring,
+                                        uint64_t idx) {
+    *dst = ring->cpls[idx & Q4_IPC_RING_MASK];
+}
+#endif
+
 /* ============================================================================
  * Persistent SPSC IPC Ring Submit + Concurrent Miss-Mailbox / KV / EmbD Pump
  * Used by BOTH live Hexagon DSP AND in-process unit-test loopback!
@@ -2683,7 +2721,7 @@ int q4_ipc_ring_submit_async(q4_ipc_ring_t *ring,
 
     q4_cmd_t slot_cmd = *cmd;
     slot_cmd.seq = head + 1ULL;
-    ring->cmds[head & Q4_IPC_RING_MASK] = slot_cmd;
+    q4_ipc_write_cmd_slot(ring, head, &slot_cmd);
     q4_arm64_dsb_osh();
     __atomic_store_n(&ring->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
     q4_arm64_dsb_osh();
@@ -2738,7 +2776,8 @@ int q4_ipc_ring_wait_completion_full(q4_ipc_ring_t *ring,
         uint64_t ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
         uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
         if (chead > ctail) {
-            q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+            q4_cpl_t c;
+            q4_ipc_read_cpl_slot(&c, ring, ctail);
             __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
             q4_arm64_dsb_osh();
             if (c.seq == expected_seq) {
@@ -2767,7 +2806,8 @@ int q4_ipc_ring_wait_completion_full(q4_ipc_ring_t *ring,
             ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
             chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
             while (chead > ctail) {
-                q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+                q4_cpl_t c;
+                q4_ipc_read_cpl_slot(&c, ring, ctail);
                 ctail++;
                 __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
                 q4_arm64_dsb_osh();
@@ -2870,7 +2910,7 @@ int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
 
     q4_cmd_t slot_cmd = *cmd;
     slot_cmd.seq = head + 1ULL;
-    ring->cmds[head & Q4_IPC_RING_MASK] = slot_cmd;
+    q4_ipc_write_cmd_slot(ring, head, &slot_cmd);
     q4_arm64_dsb_osh();
     __atomic_store_n(&ring->cmd_head, head + 1ULL, __ATOMIC_RELEASE);
     q4_arm64_dsb_osh();
@@ -2930,7 +2970,8 @@ int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
         uint64_t ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
         uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
         if (chead > ctail) {
-            q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+            q4_cpl_t c;
+            q4_ipc_read_cpl_slot(&c, ring, ctail);
             __atomic_store_n(&ring->cpl_tail, ctail + 1ULL, __ATOMIC_RELEASE);
             q4_arm64_dsb_osh();
             if (c.seq == slot_cmd.seq) {
@@ -2968,7 +3009,8 @@ int q4_ipc_ring_submit_and_pump_wave(q4_ipc_ring_t *ring,
             ctail = __atomic_load_n(&ring->cpl_tail, __ATOMIC_RELAXED);
             chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
             while (chead > ctail) {
-                q4_cpl_t c = ring->cpls[ctail & Q4_IPC_RING_MASK];
+                q4_cpl_t c;
+                q4_ipc_read_cpl_slot(&c, ring, ctail);
                 ctail++;
                 __atomic_store_n(&ring->cpl_tail, ctail, __ATOMIC_RELEASE);
                 q4_arm64_dsb_osh();
@@ -8002,6 +8044,8 @@ typedef struct q4_slab {
     bool     is_rpcmem;
     bool     dsp_mapped;
     bool     dsp_va_mapped;
+    bool     arbiter_reserved;
+    bool     quarantined;
 } q4_slab_t;
 
 /* #401 Wave-4 §4.2 + v4.1: Double-buffered chunk, tree-verify & ViT-overlapped prompt PLE prefetch slot */
@@ -8097,6 +8141,7 @@ struct q4_engine {
     bool                t2_chunk_dsp_mapped[Q4_MAX_MEM_REGIONS];
     bool                t2_chunk_va_mapped[Q4_MAX_MEM_REGIONS];
     bool                t2_chunk_quarantined[Q4_MAX_MEM_REGIONS];
+    bool                t2_chunk_arbiter_reserved[Q4_MAX_MEM_REGIONS];
     uint32_t            n_t2_chunks;
     bool                t2_is_rpcmem;
     bool                prefill_gpu_ready; /* Wave-10 V5: Adreno 840 OpenCL FITQ32 prefill bound */
@@ -8471,7 +8516,126 @@ struct q4_engine {
 #ifdef Q4_ENABLE_TEST_MOCKS
     _Atomic uint64_t         mock_tile32_scalar_fb;
 #endif
+    /* Wave-2 W2-3: Live Dual-Anchor Prefix, sSAM->HorizonKV 2-Page Pin & CDSP Health Guard */
+    q4_prefix_dual_anchor_t *prefix_dual_anchor;
+    q4_prefill_evict_ctx_t  *prefill_evict;
+    q4_sam_hkv_hint_t        active_sam_hkv_hint;
+    bool                     has_active_sam_hkv_hint;
+    _Atomic uint64_t         sam_hkv_hints_applied;
+    _Atomic uint64_t         sam_hkv_pages_pinned;
+    uint64_t                 arbiter_llm_reserved_bytes;
+    q4_dmabuf_oem_policy_t   dmabuf_oem_policy;
+    bool                     cdsp_sentinel_active;
+    char                     cdsp_sentinel_path[512];
 };
+
+static void fb_set_open_error(const char *fmt, ...);
+
+static uint64_t fb_wall_ms_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0ULL;
+    if (ts.tv_sec < 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void fb_detect_and_apply_dmabuf_oem_policy(double sys_mem_total_mb,
+                                                  q4_dmabuf_oem_policy_t *out_pol) {
+    const char *brand = NULL;
+    const char *mfr   = NULL;
+    const char *hos   = NULL;
+    const char *miui  = NULL;
+#if defined(__ANDROID__)
+    char b_buf[PROP_VALUE_MAX];
+    char m_buf[PROP_VALUE_MAX];
+    char h_buf[PROP_VALUE_MAX];
+    char u_buf[PROP_VALUE_MAX];
+    memset(b_buf, 0, sizeof(b_buf));
+    memset(m_buf, 0, sizeof(m_buf));
+    memset(h_buf, 0, sizeof(h_buf));
+    memset(u_buf, 0, sizeof(u_buf));
+    if (__system_property_get("ro.product.brand", b_buf) > 0)        brand = b_buf;
+    if (__system_property_get("ro.product.manufacturer", m_buf) > 0) mfr   = m_buf;
+    if (__system_property_get("ro.mi.os.version.name", h_buf) > 0)   hos   = h_buf;
+    if (__system_property_get("ro.miui.ui.version.name", u_buf) > 0) miui  = u_buf;
+#endif
+    uint64_t def_cap = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (sys_mem_total_mb >= 14000.0) {
+        def_cap = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    } else if (sys_mem_total_mb > 0.0 && sys_mem_total_mb < 9216.0) {
+        def_cap = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+    }
+    uint64_t ovr_cap = 0ULL;
+    const char *env_cap = getenv("Q4_DMABUF_CAP_MB");
+    if (env_cap && env_cap[0]) {
+        char *endp = NULL;
+        unsigned long long mb = strtoull(env_cap, &endp, 10);
+        if (endp && endp != env_cap && *endp == '\0' && mb > 0ULL && mb <= 65536ULL) {
+            ovr_cap = (uint64_t)mb * 1024ULL * 1024ULL;
+        }
+    }
+    q4_dmabuf_oem_policy_t pol;
+    q4_dmabuf_detect_oem_policy(brand, mfr, hos, miui, def_cap, ovr_cap, &pol);
+    q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+    if (arb) (void)q4_dmabuf_arbiter_set_policy(arb, &pol);
+    if (out_pol) *out_pol = pol;
+}
+
+static bool fb_resolve_cdsp_sentinel_path(const q4_engine_config_t *cfg,
+                                          char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return false;
+    out[0] = '\0';
+    const char *env_en = getenv("Q4_CDSP_SENTINEL");
+    if (env_en && (strcmp(env_en, "0") == 0 || strcasecmp(env_en, "off") == 0 ||
+                   strcasecmp(env_en, "false") == 0)) {
+        return false;
+    }
+    const char *env_p = getenv("Q4_CDSP_SENTINEL_PATH");
+    if (env_p && env_p[0]) {
+        int n = snprintf(out, out_cap, "%s", env_p);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+    if (cfg && cfg->state_cache_dir && cfg->state_cache_dir[0]) {
+        int n = snprintf(out, out_cap, "%s/.q4_cdsp_sentinel", cfg->state_cache_dir);
+        return (n > 0 && (size_t)n < out_cap);
+    }
+    return false;
+}
+
+static int eng_arbiter_reserve_llm(q4_engine_t *eng, uint64_t bytes) {
+    if (!eng || bytes == 0ULL) return 0;
+    q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+    if (!arb) return 0;
+    q4_dmabuf_arbiter_snapshot_t snap;
+    int rc = q4_dmabuf_arbiter_try_reserve(arb, Q4_DMABUF_SLOT_LLM, bytes, &snap);
+    if (rc != Q4_CDSP_GUARD_OK) {
+        fb_set_open_error("HyperOS/OEM DMA-BUF cap exceeded (need=%.1f MiB, avail=%.1f MiB, cap=%.1f MiB, quarantined=%.1f MiB)",
+                          (double)bytes / 1048576.0,
+                          (double)snap.available_bytes / 1048576.0,
+                          (double)snap.cap_bytes / 1048576.0,
+                          (double)snap.quarantined_bytes / 1048576.0);
+        return -1;
+    }
+    eng->arbiter_llm_reserved_bytes += bytes;
+    return 0;
+}
+
+static void eng_arbiter_release_llm(q4_engine_t *eng, uint64_t bytes) {
+    if (!eng || bytes == 0ULL) return;
+    const uint64_t rel = (bytes <= eng->arbiter_llm_reserved_bytes)
+                       ? bytes : eng->arbiter_llm_reserved_bytes;
+    if (rel == 0ULL) return;
+    eng->arbiter_llm_reserved_bytes -= rel;
+    q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+    if (arb) (void)q4_dmabuf_arbiter_release(arb, Q4_DMABUF_SLOT_LLM, rel, NULL);
+}
+
+static void eng_quarantine_record_dmabuf(q4_engine_t *eng, uint64_t bytes, int32_t err) {
+    if (bytes == 0ULL) return;
+    /* Move bytes atomically from active LLM slot into process-global quarantine
+     * so total_used = reserved + quarantined never double-counts and survives close! */
+    (void)q4_cdsp_quarantine_record_bytes(bytes, err);
+    if (eng) eng_arbiter_release_llm(eng, bytes);
+}
 
 static inline __attribute__((unused)) void eng_record_fastrpc_rtt_ms_sample(q4_engine_t *eng, double rtt_ms) {
     if (!eng || !isfinite(rtt_ms) || rtt_ms < 0.0) return;
@@ -9689,8 +9853,17 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
         }
         return -1;
     }
+    if (eng_arbiter_reserve_llm(eng, (uint64_t)size_b) != 0) {
+        if (eng->cfg.verbose) {
+            fprintf(stderr, "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB): DMA-BUF arbiter refused\n",
+                    kind, (double)size_b / 1048576.0);
+        }
+        return -1;
+    }
     void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, rpc_flags, size_b);
     if (!p) {
+        eng_arbiter_release_llm(eng, (uint64_t)size_b);
+        fb_set_open_error("rpcmem_alloc2 failed for T1 slab (%.1f MiB)", (double)size_b / 1048576.0);
         if (eng->cfg.verbose) {
             fprintf(stderr, "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB): rpcmem_alloc2 returned NULL\n",
                     kind, (double)size_b / 1048576.0);
@@ -9703,11 +9876,14 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
         if (eng->va_ledger.initialized) {
             q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc);
         }
+        fb_set_open_error("fastrpc_mmap failed for T1 slab (rc=0x%x, %.1f MiB)",
+                          (unsigned)fmrc, (double)size_b / 1048576.0);
         if (eng->cfg.verbose) {
             fprintf(stderr, "[q4-npu] alloc_t1_slab(kind=%u, sz=%.1f MiB, fd=%d): fastrpc_mmap rc=0x%x (session poisoned)\n",
                     kind, (double)size_b / 1048576.0, fd, (unsigned)fmrc);
         }
         rpcmem_free(p);
+        eng_arbiter_release_llm(eng, (uint64_t)size_b);
         return -1;
     }
     int32_t mrc = -1;
@@ -9726,8 +9902,11 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
         if (umrc != 0) {
             fprintf(stderr, "[q4-npu] WARN: rollback fastrpc_munmap(kind=%u, fd=%d) rc=0x%x\n",
                     kind, fd, (unsigned)umrc);
+            eng_quarantine_record_dmabuf(eng, (uint64_t)size_b, umrc);
+        } else {
+            rpcmem_free(p);
+            eng_arbiter_release_llm(eng, (uint64_t)size_b);
         }
-        rpcmem_free(p);
         return -1;
     }
     uint32_t idx = eng->n_slabs++;
@@ -9739,9 +9918,11 @@ static int alloc_t1_slab(q4_engine_t *eng, uint32_t kind, size_t size_b,
     sl->dmabuf_fd     = fd;
     sl->kind          = kind;
     sl->flags         = rgn_flags | Q4_RGN_FLAG_VALID;
-    sl->is_rpcmem     = true;
-    sl->dsp_mapped    = true;
-    sl->dsp_va_mapped = true;
+    sl->is_rpcmem        = true;
+    sl->dsp_mapped       = true;
+    sl->dsp_va_mapped    = true;
+    sl->arbiter_reserved = true;
+    sl->quarantined      = false;
 
     if (eng->ring && idx < Q4_MAX_MEM_REGIONS) {
         q4_mem_region_t *mr = &eng->ring->regions[idx];
@@ -10061,6 +10242,27 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
     }
     eng->hw.unsigned_pd = true;
 
+    /* Wave-2 W2-3: Persistent CDSP boot-loop sentinel before touching libcdsprpc.so/q4_dsp_open */
+    char sentinel_fp[96];
+    memset(sentinel_fp, 0, sizeof(sentinel_fp));
+#if defined(__ANDROID__)
+    (void)__system_property_get("ro.build.fingerprint", sentinel_fp);
+#endif
+    if (sentinel_fp[0] == '\0') snprintf(sentinel_fp, sizeof(sentinel_fp), "harmony-v421");
+    if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
+        q4_cdsp_sentinel_decision_t sdec;
+        if (q4_cdsp_sentinel_begin_probe(eng->cdsp_sentinel_path, sentinel_fp,
+                                         fb_wall_ms_now(), 0u, 0ULL, &sdec) == Q4_CDSP_GUARD_OK &&
+            sdec.action == Q4_CDSP_PROBE_FALLBACK_SAFE_MODE) {
+            fb_set_open_error("CDSP crash-loop sentinel active (fails=%u; safe mode)",
+                              (unsigned)sdec.new_fail_count);
+            fprintf(stderr,
+                    "[q4-npu] WARN: CDSP crash-loop sentinel active (fails=%u) — skipping q4_dsp_open\n",
+                    (unsigned)sdec.new_fail_count);
+            return -1;
+        }
+    }
+
     bool used_alt_uri = false;
     const char *sel_skel = NULL;
     const char *uri = select_dsp_open_uri(probed_arch, probed_hvx, &used_alt_uri, &sel_skel);
@@ -10073,8 +10275,14 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         rc = q4_dsp_open(q4_dsp_URI "&_dom=cdsp", &eng->dsp_h);
     }
     if (rc != 0) {
+        if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
+            (void)q4_cdsp_sentinel_end_probe_err(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
+        }
         if (eng->cfg.verbose) fprintf(stderr, "[q4-npu] q4_dsp_open rc=0x%x\n", rc);
         return -1;
+    }
+    if (eng->cdsp_sentinel_active && eng->cdsp_sentinel_path[0]) {
+        (void)q4_cdsp_sentinel_end_probe_ok(eng->cdsp_sentinel_path, sentinel_fp, fb_wall_ms_now());
     }
     eng->dsp_open = true;
 
@@ -10471,6 +10679,43 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                              ? eng->cfg.max_context : eng->cfg.kv_resident_toks;
             if (res_ctx < 64u) res_ctx = 64u;
             res_ctx = (res_ctx + 63u) & ~63u;
+            /* ollama#21038/#20883 Policy #1 (PR #374): clamp auto-n_ctx BEFORE flat KV slab
+             * allocation on 8 GB tiers so T1_exp keeps its protected floor (strictly no-op on
+             * 16 GB flagships or when --kv-resident / --ctx override is explicit). */
+            {
+                const uint64_t t1_guard_res = tier1_staging_b + (24ULL << 20);
+                const uint64_t t1_rem_pool  = (t1_cap > t1_used + t1_guard_res)
+                                            ? (t1_cap - t1_used - t1_guard_res) : 0ULL;
+                const size_t probe_kv_b     = layout_kv_slab(NULL, 0ULL, res_ctx,
+                                                             eng->cfg.kv_format, eng->has_mtp_mapped);
+                const uint32_t kv_tok_b     = (res_ctx > 0u && probe_kv_b > 0u)
+                                            ? (uint32_t)(probe_kv_b / (size_t)res_ctx) : 20480u;
+                q4_t1_exp_floor_cfg_t fcfg;
+                q4_t1_exp_floor_plan_t fplan;
+                q4_t1_exp_floor_cfg_default(&fcfg,
+                                            eng->hw.n_layers ? eng->hw.n_layers : 40u,
+                                            eng->hw.n_experts ? eng->hw.n_experts : 256u,
+                                            768u * 1024u);
+                if (q4_t1_exp_floor_plan(&fcfg, eng->cfg.ram_budget_mb, total_budget_b,
+                                         eng->sys_mem_total_mb, t1_rem_pool, res_ctx,
+                                         kv_tok_b ? kv_tok_b : 20480u,
+                                         eng->cfg.kv_resident_toks_explicit, &fplan) == 0 &&
+                    fplan.guard_triggered && fplan.effective_n_ctx >= 256u &&
+                    fplan.effective_n_ctx < res_ctx) {
+                    uint32_t clamped = (fplan.effective_n_ctx + 63u) & ~63u;
+                    if (clamped < res_ctx) {
+                        if (eng->cfg.verbose) {
+                            fprintf(stderr,
+                                    "[q4-npu] policy1_8gb_floor: pre-alloc KV n_ctx %u -> %u "
+                                    "(t1_floor=%.1f MiB, slots=%u)\n",
+                                    (unsigned)res_ctx, (unsigned)clamped,
+                                    (double)fplan.required_t1_floor_bytes / 1048576.0,
+                                    (unsigned)fplan.protected_t1_slots);
+                        }
+                        res_ctx = clamped;
+                    }
+                }
+            }
             while (res_ctx >= 256u) {
                 kv_b = layout_kv_slab(NULL, 0ULL, res_ctx, eng->cfg.kv_format, eng->has_mtp_mapped);
                 if (t1_used + kv_b + tier1_staging_b + (24ULL << 20) <= t1_cap) {
@@ -10886,8 +11131,12 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
             while (tot_alloc + csz <= total_budget_b &&
                    trio_used + csz <= trio_ion_cap &&
                    eng->n_t2_chunks < 12u && eng->n_t2_chunks < Q4_MAX_MEM_REGIONS) {
+                if (eng_arbiter_reserve_llm(eng, csz) != 0) break;
                 void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
-                if (!p) break;
+                if (!p) {
+                    eng_arbiter_release_llm(eng, csz);
+                    break;
+                }
                 int fd = rpcmem_to_fd(p);
                 uint32_t idx = eng->n_t2_chunks++;
                 q4_rpc_chunk_desc_t *c2 = &eng->t2_chunks[idx];
@@ -10896,9 +11145,11 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 c2->dmabuf_fd  = fd;
                 c2->region_id  = 100u + idx;
                 c2->size_bytes = (size_t)csz;
-                eng->t2_chunk_is_rpcmem[idx]  = true;
-                eng->t2_chunk_dsp_mapped[idx] = false;
-                eng->t2_chunk_va_mapped[idx]  = false;
+                eng->t2_chunk_is_rpcmem[idx]        = true;
+                eng->t2_chunk_dsp_mapped[idx]       = false;
+                eng->t2_chunk_va_mapped[idx]        = false;
+                eng->t2_chunk_quarantined[idx]      = false;
+                eng->t2_chunk_arbiter_reserved[idx] = true;
                 eng->hw.t2_ecache_bytes += csz;
                 tot_alloc += csz;
                 trio_used += csz;
@@ -10923,8 +11174,12 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                     !q4_va_ledger_can_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE, csz, true, -1, NULL)) {
                     break;
                 }
+                if (eng_arbiter_reserve_llm(eng, csz) != 0) break;
                 void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, q4_t2_rpc_flags, (size_t)csz);
-                if (!p) break;
+                if (!p) {
+                    eng_arbiter_release_llm(eng, csz);
+                    break;
+                }
                 int fd = rpcmem_to_fd(p);
                 int mflags = try_wb_delayed ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_EXTENDED;
                 int alt_mflags = try_wb_delayed ? FASTRPC_MAP_FD_EXTENDED : FASTRPC_MAP_FD_DELAYED_EXTENDED;
@@ -10937,6 +11192,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                             q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc2);
                         }
                         rpcmem_free(p);
+                        eng_arbiter_release_llm(eng, csz);
                         break;
                     }
                 }
@@ -11005,6 +11261,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         }
                     }
                 }
+                bool smmu_mapped = true;
                 if (!mapped_ok && try_wb_delayed && t2_dma40_cnt == 0u &&
                     mflags == FASTRPC_MAP_FD_DELAYED_EXTENDED) {
                     /* Safe fallback to EXTENDED=17 if DELAYED_EXTENDED=18 fails on slab 0 */
@@ -11012,16 +11269,19 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         fprintf(stderr, "[q4-npu] WARN: --dma40-wb DELAYED_EXTENDED=18 failed (mrc=%d); falling back to EXTENDED=17\n",
                                 dmrc);
                     }
-                    (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz);
-                    try_wb_delayed = false;
-                    mflags = FASTRPC_MAP_FD_EXTENDED;
-                    if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0) {
-                        const bool fb_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
-                        if (fb_va_mapped && q4_va_is_ext40(dva)) {
-                            mapped_ok = true;
-                        } else if (fb_va_mapped) {
-                            int32_t urc = 0;
-                            (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                    if (fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz) == 0) {
+                        smmu_mapped = false;
+                        try_wb_delayed = false;
+                        mflags = FASTRPC_MAP_FD_EXTENDED;
+                        if (fastrpc_mmap(CDSP_DOMAIN_ID, fd, p, 0, (size_t)csz, mflags) == 0) {
+                            smmu_mapped = true;
+                            const bool fb_va_mapped = (q4_dsp_map_fd_va(eng->dsp_h, fd, &dmrc, &dva, &dpa) == 0 && dmrc == 0);
+                            if (fb_va_mapped && q4_va_is_ext40(dva)) {
+                                mapped_ok = true;
+                            } else if (fb_va_mapped) {
+                                int32_t urc = 0;
+                                (void)q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
+                            }
                         }
                     }
                 }
@@ -11030,8 +11290,13 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                         fprintf(stderr, "[q4-npu] dma40 map_fd_va(sz=%.0f MiB, flag=%d) mrc=%d dva=0x%llx\n",
                                 (double)csz / 1048576.0, mflags, dmrc, (unsigned long long)dva);
                     }
-                    (void)fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz);
-                    rpcmem_free(p);
+                    int umrc = smmu_mapped ? fastrpc_munmap(CDSP_DOMAIN_ID, fd, p, (size_t)csz) : 0;
+                    if (umrc != 0) {
+                        eng_quarantine_record_dmabuf(eng, csz, umrc);
+                    } else {
+                        rpcmem_free(p);
+                        eng_arbiter_release_llm(eng, csz);
+                    }
                     if (t2_dma40_cnt == 0u) goto dma40_fallback;
                     break;
                 }
@@ -11063,9 +11328,11 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
                 c2->dmabuf_fd  = fd;
                 c2->region_id  = rgn_id;
                 c2->size_bytes = (size_t)csz;
-                eng->t2_chunk_is_rpcmem[idx]  = true;
-                eng->t2_chunk_dsp_mapped[idx] = true;
-                eng->t2_chunk_va_mapped[idx]  = true;
+                eng->t2_chunk_is_rpcmem[idx]        = true;
+                eng->t2_chunk_dsp_mapped[idx]       = true;
+                eng->t2_chunk_va_mapped[idx]        = true;
+                eng->t2_chunk_quarantined[idx]      = false;
+                eng->t2_chunk_arbiter_reserved[idx] = true;
                 if (eng->va_ledger.initialized) {
                     (void)q4_va_ledger_record_map(&eng->va_ledger, Q4_RGN_EXPERT_CACHE, csz,
                                                   true, fd, dva, NULL);
@@ -11584,8 +11851,31 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
     }
     for (uint32_t i = 0; i < eng->n_slabs; i++) {
         if (eng->slabs[i].host_ptr) {
-            if (eng->slabs[i].is_rpcmem) { rpcmem_free(eng->slabs[i].host_ptr); free_rpc_cnt++; }
-            else free(eng->slabs[i].host_ptr);
+            if (eng->slabs[i].is_rpcmem) {
+                const bool t1_smmu_unsafe = eng->slabs[i].dsp_mapped ||
+                                            (!dsp_clean_close && eng->slabs[i].dsp_va_mapped);
+                if (!t1_smmu_unsafe) {
+                    if (eng->slabs[i].quarantined) {
+                        (void)q4_cdsp_quarantine_reclaim_bytes((uint64_t)eng->slabs[i].size_bytes);
+                    } else if (eng->slabs[i].arbiter_reserved) {
+                        eng_arbiter_release_llm(eng, (uint64_t)eng->slabs[i].size_bytes);
+                    }
+                    rpcmem_free(eng->slabs[i].host_ptr);
+                    free_rpc_cnt++;
+                } else {
+                    if (!eng->slabs[i].quarantined) {
+                        eng_quarantine_record_dmabuf(eng, (uint64_t)eng->slabs[i].size_bytes, -1);
+                    }
+                    fprintf(stderr,
+                            "[q4-npu] WARN: skipping rpcmem_free(t1_slab[%u:k%u] fd=%d) — SMMU/VA unmap failed (dsp_mapped=%d va_mapped=%d close_ok=%d)\n",
+                            i, eng->slabs[i].kind, eng->slabs[i].dmabuf_fd,
+                            eng->slabs[i].dsp_mapped ? 1 : 0,
+                            eng->slabs[i].dsp_va_mapped ? 1 : 0,
+                            dsp_clean_close ? 1 : 0);
+                }
+            } else {
+                free(eng->slabs[i].host_ptr);
+            }
         }
         memset(&eng->slabs[i], 0, sizeof(eng->slabs[i]));
         eng->slabs[i].dmabuf_fd = -1;
@@ -11598,9 +11888,17 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
                 const bool smmu_unsafe = eng->t2_chunk_dsp_mapped[i] ||
                                          (!dsp_clean_close && eng->t2_chunk_va_mapped[i]);
                 if (!smmu_unsafe) {
+                    if (eng->t2_chunk_quarantined[i]) {
+                        (void)q4_cdsp_quarantine_reclaim_bytes((uint64_t)eng->t2_chunks[i].size_bytes);
+                    } else if (eng->t2_chunk_arbiter_reserved[i]) {
+                        eng_arbiter_release_llm(eng, (uint64_t)eng->t2_chunks[i].size_bytes);
+                    }
                     rpcmem_free(eng->t2_chunks[i].host_ptr);
                     free_rpc_cnt++;
                 } else {
+                    if (!eng->t2_chunk_quarantined[i]) {
+                        eng_quarantine_record_dmabuf(eng, (uint64_t)eng->t2_chunks[i].size_bytes, -1);
+                    }
                     fprintf(stderr,
                             "[q4-npu] WARN: skipping rpcmem_free(t2_chunk[%u] fd=%d) — SMMU/VA unmap failed (dsp_mapped=%d va_mapped=%d close_ok=%d)\n",
                             i, eng->t2_chunks[i].dmabuf_fd,
@@ -11613,11 +11911,12 @@ static void unmap_and_free_dsp_slabs(q4_engine_t *eng,
             }
         }
         memset(&eng->t2_chunks[i], 0, sizeof(eng->t2_chunks[i]));
-        eng->t2_chunks[i].dmabuf_fd   = -1;
-        eng->t2_chunk_is_rpcmem[i]    = false;
-        eng->t2_chunk_dsp_mapped[i]   = false;
-        eng->t2_chunk_va_mapped[i]    = false;
-        eng->t2_chunk_quarantined[i]  = false;
+        eng->t2_chunks[i].dmabuf_fd         = -1;
+        eng->t2_chunk_is_rpcmem[i]          = false;
+        eng->t2_chunk_dsp_mapped[i]         = false;
+        eng->t2_chunk_va_mapped[i]          = false;
+        eng->t2_chunk_quarantined[i]        = false;
+        eng->t2_chunk_arbiter_reserved[i]   = false;
     }
     eng->n_t2_chunks = 0u;
     eng->n_t1_chunks = 0u;
@@ -11859,17 +12158,21 @@ static int eng_t2_chunk_unmap_and_free(void *user,
     }
 
     /* 2. Release DSP 40-bit VA (HAP_MEM_UNMAP) FIRST; quarantine & abort free on ANY error! */
+    const bool was_quarantined = eng->t2_chunk_quarantined[chunk_idx];
     if (eng->t2_chunk_va_mapped[chunk_idx]) {
         if (!eng->dsp_open || fd < 0) {
             if (out_unmap_rc) *out_unmap_rc = -1;
             eng->t2_chunk_quarantined[chunk_idx] = true;
+            if (!was_quarantined) eng_quarantine_record_dmabuf(eng, (uint64_t)slab_sz, -1);
             return -1;
         }
         int32_t urc = 0;
         int rpc_rc = q4_dsp_unmap_fd_va(eng->dsp_h, fd, &urc);
         if (rpc_rc != 0 || urc != 0) {
-            if (out_unmap_rc) *out_unmap_rc = (urc != 0) ? urc : rpc_rc;
+            const int32_t qerr = (urc != 0) ? urc : rpc_rc;
+            if (out_unmap_rc) *out_unmap_rc = qerr;
             eng->t2_chunk_quarantined[chunk_idx] = true;
+            if (!was_quarantined) eng_quarantine_record_dmabuf(eng, (uint64_t)slab_sz, qerr);
             return -1;
         }
         eng->t2_chunk_va_mapped[chunk_idx] = false;
@@ -11880,12 +12183,14 @@ static int eng_t2_chunk_unmap_and_free(void *user,
         if (fd < 0 || !host_p) {
             if (out_unmap_rc) *out_unmap_rc = -1;
             eng->t2_chunk_quarantined[chunk_idx] = true;
+            if (!was_quarantined) eng_quarantine_record_dmabuf(eng, (uint64_t)slab_sz, -1);
             return -1;
         }
         int fmrc = fastrpc_munmap(CDSP_DOMAIN_ID, fd, host_p, slab_sz);
         if (fmrc != 0) {
             if (out_unmap_rc) *out_unmap_rc = fmrc;
             eng->t2_chunk_quarantined[chunk_idx] = true;
+            if (!was_quarantined) eng_quarantine_record_dmabuf(eng, (uint64_t)slab_sz, fmrc);
             return -1;
         }
         eng->t2_chunk_dsp_mapped[chunk_idx] = false;
@@ -11895,11 +12200,17 @@ static int eng_t2_chunk_unmap_and_free(void *user,
     }
 
     /* 4. SMMU refcount is now guaranteed 0: return physical DMA-BUF pages to Linux kernel! */
+    if (was_quarantined) {
+        (void)q4_cdsp_quarantine_reclaim_bytes((uint64_t)slab_sz);
+    } else if (eng->t2_chunk_arbiter_reserved[chunk_idx]) {
+        eng_arbiter_release_llm(eng, (uint64_t)slab_sz);
+    }
     rpcmem_free(host_p);
-    eng->t2_chunks[chunk_idx].host_ptr   = NULL;
-    eng->t2_chunks[chunk_idx].dsp_addr   = 0ULL;
-    eng->t2_chunks[chunk_idx].dmabuf_fd  = -1;
-    eng->t2_chunk_quarantined[chunk_idx] = false;
+    eng->t2_chunks[chunk_idx].host_ptr        = NULL;
+    eng->t2_chunks[chunk_idx].dsp_addr        = 0ULL;
+    eng->t2_chunks[chunk_idx].dmabuf_fd       = -1;
+    eng->t2_chunk_quarantined[chunk_idx]      = false;
+    eng->t2_chunk_arbiter_reserved[chunk_idx] = false;
 
     eng_sub_u64_clamped(&eng->hw.t2_ecache_bytes, (uint64_t)slab_sz);
     eng_sub_u64_clamped(&eng->hw.ecache_bytes, (uint64_t)slab_sz);
@@ -11971,11 +12282,18 @@ static int eng_t2_chunk_alloc_and_map(void *user,
 #else
     const uint32_t rpc_flags = RPCMEM_DEFAULT_FLAGS;
 #endif
+    if (eng_arbiter_reserve_llm(eng, (uint64_t)alloc_sz) != 0) {
+        return -ENOMEM;
+    }
     void *p = rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, rpc_flags, alloc_sz);
-    if (!p) return -ENOMEM;
+    if (!p) {
+        eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
+        return -ENOMEM;
+    }
     int fd = rpcmem_to_fd(p);
     if (fd < 0) {
         rpcmem_free(p);
+        eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
         return -1;
     }
 
@@ -11996,6 +12314,7 @@ static int eng_t2_chunk_alloc_and_map(void *user,
                 eng->va_ledger.map_refused_count++;
                 eng->va_ledger.last_deny_reason = deny;
                 rpcmem_free(p);
+                eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
                 return -1;
             }
         }
@@ -12009,6 +12328,7 @@ static int eng_t2_chunk_alloc_and_map(void *user,
                     q4_va_ledger_mark_poisoned(&eng->va_ledger, fmrc_map);
                 }
                 rpcmem_free(p);
+                eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
                 return -1;
             }
         }
@@ -12042,6 +12362,7 @@ static int eng_t2_chunk_alloc_and_map(void *user,
             }
             if (!va_still_mapped && !mm_still_mapped) {
                 rpcmem_free(p);
+                eng_arbiter_release_llm(eng, (uint64_t)alloc_sz);
             } else {
                 const uint64_t q_va = va_still_mapped ? (uint64_t)dva_raw : 0ULL;
                 eng->t2_chunks[chunk_idx].host_ptr   = (uint8_t *)p;
@@ -12053,6 +12374,7 @@ static int eng_t2_chunk_alloc_and_map(void *user,
                 eng->t2_chunk_dsp_mapped[chunk_idx]  = mm_still_mapped;
                 eng->t2_chunk_va_mapped[chunk_idx]   = va_still_mapped;
                 eng->t2_chunk_quarantined[chunk_idx] = true;
+                eng_quarantine_record_dmabuf(eng, (uint64_t)alloc_sz, q_rc);
                 eng->hw.t2_ecache_bytes     += (uint64_t)alloc_sz;
                 eng->hw.ecache_bytes        += (uint64_t)alloc_sz;
                 eng->hw.dma_buf_t2_bytes    += (uint64_t)alloc_sz;
@@ -12100,10 +12422,11 @@ static int eng_t2_chunk_alloc_and_map(void *user,
     eng->t2_chunks[chunk_idx].dmabuf_fd  = fd;
     eng->t2_chunks[chunk_idx].region_id  = region_id;
     eng->t2_chunks[chunk_idx].size_bytes = alloc_sz;
-    eng->t2_chunk_is_rpcmem[chunk_idx]   = true;
-    eng->t2_chunk_dsp_mapped[chunk_idx]  = dsp_mapped;
-    eng->t2_chunk_va_mapped[chunk_idx]   = va_mapped;
-    eng->t2_chunk_quarantined[chunk_idx] = false;
+    eng->t2_chunk_is_rpcmem[chunk_idx]        = true;
+    eng->t2_chunk_dsp_mapped[chunk_idx]       = dsp_mapped;
+    eng->t2_chunk_va_mapped[chunk_idx]        = va_mapped;
+    eng->t2_chunk_quarantined[chunk_idx]      = false;
+    eng->t2_chunk_arbiter_reserved[chunk_idx] = true;
 
     eng->hw.t2_ecache_bytes     += (uint64_t)alloc_sz;
     eng->hw.ecache_bytes        += (uint64_t)alloc_sz;
@@ -13096,6 +13419,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     atomic_init(&eng->perf_tile32_scalar_fallbacks, 0ULL);
     atomic_init(&eng->rot_in_rejects, 0ULL);
     atomic_init(&eng->dmabuf_sync_fallbacks, 0ULL);
+    atomic_init(&eng->sam_hkv_hints_applied, 0ULL);
+    atomic_init(&eng->sam_hkv_pages_pinned, 0ULL);
+    g_last_open_error[0] = '\0';
     eng->rot_in_rejects_base = atomic_load_explicit(&g_fitq_rot_in_rejects, memory_order_relaxed);
     eng->dmabuf_sync_fb_base = atomic_load_explicit(&g_dmabuf_sync_fallbacks, memory_order_relaxed);
 #ifdef Q4_ENABLE_TEST_MOCKS
@@ -13149,12 +13475,59 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         local.ram_budget_mb,
         (uint64_t)(sys.mem_total_mb * 1024.0 * 1024.0),
         (uint64_t)(sys.mem_avail_mb * 1024.0 * 1024.0));
-    /* P0-1/P0-2: Initialize proactive MemAvailable+SwapFree pressure & HyperOS churn guard
-     * and resolve adaptive low-RAM fixed-floor sizing (16 GB flagship 100% untouched!). */
+    /* P0-1/P0-2 + W2-3: Initialize OEM HyperOS 1.5 GiB DMA-BUF arbiter, quarantined-budget
+     * deduction, boot-loop sentinel path, and adaptive low-RAM fixed-floor sizing
+     * (16 GB non-HyperOS flagship 100% untouched!). */
     {
+        fb_detect_and_apply_dmabuf_oem_policy(sys.mem_total_mb, &eng->dmabuf_oem_policy);
+        eng->cdsp_sentinel_active = fb_resolve_cdsp_sentinel_path(
+            &local, eng->cdsp_sentinel_path, sizeof(eng->cdsp_sentinel_path));
+        const uint64_t q_bytes = q4_cdsp_quarantine_get_bytes();
+        if (q_bytes > 0ULL) {
+            uint64_t eff_b = 0ULL;
+            if (q4_cdsp_quarantine_effective_budget(budget_b, 256ULL << 20, &eff_b) != Q4_CDSP_GUARD_OK) {
+                fb_set_open_error("quarantined DMA-BUF (%.1f MiB) leaves insufficient reload budget (%.1f MiB)",
+                                  (double)q_bytes / 1048576.0, (double)eff_b / 1048576.0);
+                q4_engine_close(eng);
+                return NULL;
+            }
+            budget_b = eff_b;
+        }
+        if (eng->dmabuf_oem_policy.cap_bytes > 0ULL &&
+            (eng->dmabuf_oem_policy.is_hyperos_or_miui || getenv("Q4_DMABUF_CAP_MB") != NULL)) {
+            q4_dmabuf_arbiter_snapshot_t asnap;
+            memset(&asnap, 0, sizeof(asnap));
+            q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+            if (arb) (void)q4_dmabuf_arbiter_snapshot(arb, &asnap);
+            const uint64_t cap_avail = arb ? asnap.available_bytes
+                                     : ((eng->dmabuf_oem_policy.cap_bytes > q_bytes)
+                                        ? (eng->dmabuf_oem_policy.cap_bytes - q_bytes) : 0ULL);
+            if (local.ram_budget_mb > 0u) {
+                const uint64_t req_b = (uint64_t)local.ram_budget_mb << 20;
+                if (req_b > cap_avail) {
+                    fb_set_open_error("HyperOS/OEM DMA-BUF cap exceeded (requested=%u MiB, avail=%.1f MiB)",
+                                      (unsigned)local.ram_budget_mb, (double)cap_avail / 1048576.0);
+                    q4_engine_close(eng);
+                    return NULL;
+                }
+            } else if (cap_avail > 0ULL && budget_b > cap_avail) {
+                budget_b = cap_avail;
+            }
+#if defined(Q4_CPU_REF)
+            /* On CPU-ref with explicit Q4_DMABUF_CAP_MB, reserve & track requested budget in
+             * Q4_DMABUF_SLOT_LLM so safe-fit retry & zero-leak teardown are live-exercised! */
+            if (getenv("Q4_DMABUF_CAP_MB") != NULL && local.ram_budget_mb > 0u) {
+                if (eng_arbiter_reserve_llm(eng, (uint64_t)local.ram_budget_mb << 20) != 0) {
+                    q4_engine_close(eng);
+                    return NULL;
+                }
+            }
+#endif
+        }
         const bool no_churn = local.elastic_no_regrow_churn_explicit
                             ? local.elastic_no_regrow_churn
-                            : q4_oem_detect_no_regrow_churn();
+                            : (q4_oem_detect_no_regrow_churn() ||
+                               eng->dmabuf_oem_policy.disable_elastic_resize != 0u);
         q4_mem_pressure_guard_init(&eng->pressure_guard, no_churn);
         local.engram_cache_mb = q4_resolve_engram_cache_mb(
             local.engram_cache_mb, local.engram_cache_mb_explicit,
@@ -13514,8 +13887,10 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
 #else
             /* #83: Never silently fall back to the hardcoded cpu-ref mock verification string
              * in production Android JNI builds; fail closed with an explicit error! */
-            fb_set_open_error("Hexagon v79/v81+ NPU init failed (check DSP skeleton and memory)");
-            fprintf(stderr, "[q4-npu] ERROR: Hexagon v79/v81+ NPU unavailable and no real CPU backend linked; failing closed (#83)\n");
+            if (g_last_open_error[0] == '\0') {
+                fb_set_open_error("Hexagon v79/v81+ NPU init failed (check DSP skeleton and memory)");
+            }
+            fprintf(stderr, "[q4-npu] ERROR: %s; failing closed (#83)\n", g_last_open_error);
             q4_engine_close(eng);
             return NULL;
 #endif
@@ -13761,6 +14136,32 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
             eng->ecache = q4_ecache_create(local.model_path, n_exp_layers, eng->hw.n_experts,
                                            locs, 0, init_ch, init_n, local.io_threads, NULL);
             free(locs);
+            /* ollama#21038/#20883 Policy #1 (PR #374): enforce 8 GB T1_exp floor vs auto-n_ctx
+             * crossover guard (strictly no-op on 16 GB flagships or explicit user override). */
+            if (eng->ecache) {
+                q4_t1_exp_floor_plan_t fplan;
+                const uint32_t kv_tok_b = (local.kv_resident_toks > 0u && eng->hw.kv_bytes > 0ULL)
+                                        ? (uint32_t)(eng->hw.kv_bytes / (uint64_t)local.kv_resident_toks)
+                                        : 20480u;
+                const uint64_t shared_pool_b = eng->hw.t1_ecache_bytes + eng->hw.kv_bytes;
+                if (q4_ecache_plan_8gb_t1_nctx_guard(eng->ecache,
+                                                     local.ram_budget_mb,
+                                                     budget_b,
+                                                     sys.mem_total_mb,
+                                                     shared_pool_b,
+                                                     local.kv_resident_toks,
+                                                     kv_tok_b ? kv_tok_b : 20480u,
+                                                     local.kv_resident_toks_explicit,
+                                                     &fplan) == 0 &&
+                    fplan.guard_triggered && local.verbose) {
+                    fprintf(stderr,
+                            "[q4-npu] policy1_8gb_floor: auto-n_ctx %u -> %u (t1_floor=%.1f MiB, slots=%u)\n",
+                            (unsigned)fplan.requested_n_ctx,
+                            (unsigned)fplan.effective_n_ctx,
+                            (double)fplan.required_t1_floor_bytes / 1048576.0,
+                            (unsigned)fplan.protected_t1_slots);
+                }
+            }
             /* v4.1 (Bug B-4 / Gate-10A): Seed key_freq & Zipf-reslice Tier-1 BEFORE staging/Tier-2
              * ONLY when a verified hotness prior exists (.q4p or non-uniform embedded freq_prob);
              * never distort T1/T2 class ratios from synthetic uniform-freq_prob fallback weights! */
@@ -14815,6 +15216,12 @@ uint64_t q4_engine_trim_memory(q4_engine_t *eng, int level, q4_trim_result_t *ou
             eng->prefix_cache, !is_critical, &pc_freed);
         res.prefix_ram_freed = pc_freed;
     }
+    if (eng->prefix_dual_anchor && is_critical) {
+        q4_pda_stats_t pda_pre;
+        q4_pda_get_stats(eng->prefix_dual_anchor, &pda_pre);
+        q4_pda_clear_ram(eng->prefix_dual_anchor);
+        res.prefix_ram_freed += pda_pre.total_ram_bytes;
+    }
 
     /* 2. Release 128K QSA KV streamer staging buffers (all slots on CRITICAL/UI_HIDDEN) */
     if (eng->kv_streamer) {
@@ -15837,6 +16244,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     eng->href_dfly2_blob = NULL;
 #endif
 
+    q4_pda_destroy(eng->prefix_dual_anchor);
+    eng->prefix_dual_anchor = NULL;
+    q4_prefill_evict_destroy(eng->prefill_evict);
+    eng->prefill_evict = NULL;
     q4_prefix_cache_close(eng->prefix_cache);
     q4_kv_snapshot_close(eng->kv_snapshot);
     eng->kv_snapshot = NULL;
@@ -15993,6 +16404,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
         pthread_mutex_destroy(&eng->flashkv_mu);
         eng->flashkv_mu_init = false;
     }
+    /* Release any remaining arbiter LLM slot reservation deterministically (0 leaks!). */
+    if (eng->arbiter_llm_reserved_bytes > 0ULL) {
+        eng_arbiter_release_llm(eng, eng->arbiter_llm_reserved_bytes);
+    }
     free(eng);
     q4_purge_allocator_memory();
 
@@ -16101,6 +16516,305 @@ q4_prefix_cache_t  *q4_engine_ensure_ram_prefix_cache(q4_engine_t *eng) {
     q4_prefix_cache_t *ret = eng->prefix_cache;
     pthread_mutex_unlock(&eng->stat_mu);
     return ret;
+}
+
+/* ============================================================================
+ * Wave-2 W2-3 Live Bridge APIs:
+ *   - Dual-Anchor Hybrid GDN+QSA Prefix Coordinator (PR #354)
+ *   - sSAM -> HorizonKV Exact 2-Page Pin Bridge (#3825, 0 B VRAM, TV=0)
+ *   - CDSP Health Guard & One-Shot Startup Safe-Fit Retry (PR #351 + ollama#21038)
+ * ============================================================================ */
+
+static uint64_t fb_pda_pre_restore_reclaim_cb(void *user, uint64_t est_bytes) {
+    q4_engine_t *eng = (q4_engine_t *)user;
+    if (!eng || est_bytes == 0ULL) return 0ULL;
+    q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+    if (!arb) return 0ULL;
+    const uint64_t cur_moe = eng->hw.t2_ecache_bytes;
+    const uint64_t floor_b = cur_moe / 2ULL;
+    uint64_t shrink_need = 0ULL;
+    int prc = q4_dmabuf_arbiter_plan_pre_snapshot_reclaim(
+        arb, est_bytes, cur_moe, cur_moe - floor_b, floor_b, &shrink_need);
+    if (prc == Q4_CDSP_GUARD_OK && shrink_need == 0ULL) return 0ULL;
+    q4_trim_result_t tres;
+    memset(&tres, 0, sizeof(tres));
+    return q4_engine_trim_memory(eng, Q4_TRIM_MODERATE, &tres);
+}
+
+q4_prefix_dual_anchor_t *q4_engine_dual_anchor(q4_engine_t *eng) {
+    if (!eng) return NULL;
+    pthread_mutex_lock(&eng->stat_mu);
+    q4_prefix_dual_anchor_t *ret = eng->prefix_dual_anchor;
+    pthread_mutex_unlock(&eng->stat_mu);
+    return ret;
+}
+
+q4_prefix_dual_anchor_t *q4_engine_ensure_dual_anchor(q4_engine_t *eng) {
+    if (!eng) return NULL;
+    const char *env_pda = getenv("Q4_PREFIX_DUAL_ANCHOR");
+    if (env_pda && (strcmp(env_pda, "0") == 0 || strcasecmp(env_pda, "off") == 0 ||
+                    strcasecmp(env_pda, "false") == 0)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&eng->stat_mu);
+    if (!eng->prefix_dual_anchor) {
+        if (!eng->prefill_evict) {
+            eng->prefill_evict = q4_prefill_evict_create(NULL);
+        }
+        q4_pda_cfg_t pcfg;
+        q4_pda_cfg_default(&pcfg);
+        pcfg.strict_quran_mode       = true; /* Fail-closed zero-drift default until non-Quran turns relax */
+        pcfg.enable_dasc_compaction  = false;
+        pcfg.pre_restore_reclaim_fn  = fb_pda_pre_restore_reclaim_cb;
+        pcfg.pre_restore_reclaim_ctx = eng;
+        const char *env_spill = getenv("Q4_PDA_DISK_SPILL");
+        const char *sdir = (eng->cfg.state_cache_dir && eng->cfg.state_cache_dir[0])
+                         ? eng->cfg.state_cache_dir : eng->cfg.prefix_cache_dir;
+        if (env_spill && fb_parse_bool_str(env_spill, false) && sdir && sdir[0]) {
+            pcfg.enable_disk_spill = true;
+            snprintf(pcfg.spill_dir, sizeof(pcfg.spill_dir), "%s", sdir);
+        }
+        eng->prefix_dual_anchor = q4_pda_create(&pcfg, NULL, eng->prefill_evict);
+    }
+    q4_prefix_dual_anchor_t *ret = eng->prefix_dual_anchor;
+    pthread_mutex_unlock(&eng->stat_mu);
+    return ret;
+}
+
+static uint32_t fb_sam_hint_to_fa_pages8(const q4_sam_hkv_hint_t *hint,
+                                         uint32_t max_fa_pages,
+                                         uint32_t out_pages[Q4_SAM_HKV_MAX_PIN_R4_BLOCKS]) {
+    if (!hint || !hint->active || max_fa_pages == 0u) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < hint->n_r4_blocks && n < Q4_SAM_HKV_MAX_PIN_R4_BLOCKS; ++i) {
+        /* Q4_FA_TOKENS_PER_PAGE == 8 == 2 * Q4_FA_IDX_R_BLOCK(4) -> fa_page8 = r4_blk / 2 */
+        const uint32_t pg8 = hint->r4_block_ids[i] / 2u;
+        if (pg8 >= max_fa_pages) continue;
+        bool dup = false;
+        for (uint32_t j = 0u; j < n; ++j) {
+            if (out_pages[j] == pg8) { dup = true; break; }
+        }
+        if (!dup) out_pages[n++] = pg8;
+    }
+    return n;
+}
+
+static int fb_sam_hkv_store_and_prefetch(q4_engine_t *eng,
+                                         const q4_sam_hkv_hint_t *hint,
+                                         q4_sam_hkv_hint_t *out_hint_opt) {
+    if (!eng || !eng->flashkv_mu_init || !hint) return Q4_PDA_ERR_INVALID_ARG;
+    if (out_hint_opt) *out_hint_opt = *hint;
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    eng->active_sam_hkv_hint     = *hint;
+    eng->has_active_sam_hkv_hint = hint->active;
+    q4_flashadapter_kv_t *fa     = eng->flashkv;
+    const uint32_t        n_qsa  = eng->flashkv_n_qsa_layers;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+
+    if (hint->active) {
+        atomic_fetch_add_explicit(&eng->sam_hkv_hints_applied, 1ULL, memory_order_relaxed);
+        if (fa && n_qsa > 0u) {
+            q4_fa_stats_t fst;
+            q4_fa_get_stats(fa, &fst);
+            const uint32_t max_pgs = (fst.max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) /
+                                     Q4_FA_TOKENS_PER_PAGE;
+            uint32_t fa_pgs[Q4_SAM_HKV_MAX_PIN_R4_BLOCKS];
+            const uint32_t n_fa = fb_sam_hint_to_fa_pages8(hint, max_pgs, fa_pgs);
+            if (n_fa > 0u) {
+                for (uint32_t ql = 0u; ql < n_qsa; ++ql) {
+                    uint32_t n_sub = 0u;
+                    if (q4_fa_prefetch_page_ids(fa, ql, fa_pgs, n_fa, &n_sub) == Q4_FA_OK &&
+                        n_sub > 0u) {
+                        atomic_fetch_add_explicit(&eng->sam_hkv_pages_pinned,
+                                                  (uint64_t)n_sub, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+    return Q4_PDA_OK;
+}
+
+int q4_engine_sam_hkv_update_hint(q4_engine_t *eng,
+                                  const q4_sam_spec_t *sam,
+                                  uint32_t ctx_len,
+                                  uint32_t total_r4_blocks_opt,
+                                  q4_sam_hkv_hint_t *out_hint_opt) {
+    if (!eng || !sam) return Q4_PDA_ERR_INVALID_ARG;
+    q4_sam_hkv_hint_t hint;
+    int rc = q4_sam_hkv_extract_hint(NULL, sam, ctx_len, total_r4_blocks_opt, 0u, &hint);
+    if (rc != Q4_PDA_OK) return rc;
+    return fb_sam_hkv_store_and_prefetch(eng, &hint, out_hint_opt);
+}
+
+int q4_engine_sam_hkv_update_hint_raw(q4_engine_t *eng,
+                                      uint32_t match_end_pos,
+                                      uint32_t match_len,
+                                      uint32_t ctx_len,
+                                      uint32_t total_r4_blocks_opt,
+                                      q4_sam_hkv_hint_t *out_hint_opt) {
+    if (!eng) return Q4_PDA_ERR_INVALID_ARG;
+    q4_sam_hkv_hint_t hint;
+    int rc = q4_sam_hkv_extract_hint_raw(NULL, match_end_pos, match_len, ctx_len,
+                                         total_r4_blocks_opt, 0u, &hint);
+    if (rc != Q4_PDA_OK) return rc;
+    return fb_sam_hkv_store_and_prefetch(eng, &hint, out_hint_opt);
+}
+
+void q4_engine_sam_hkv_clear_hint(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    memset(&eng->active_sam_hkv_hint, 0, sizeof(eng->active_sam_hkv_hint));
+    eng->has_active_sam_hkv_hint = false;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+}
+
+bool q4_engine_sam_hkv_get_hint(const q4_engine_t *eng, q4_sam_hkv_hint_t *out_hint) {
+    if (out_hint) memset(out_hint, 0, sizeof(*out_hint));
+    if (!eng || !eng->flashkv_mu_init) return false;
+    q4_engine_t *m = (q4_engine_t *)eng;
+    pthread_mutex_lock(&m->flashkv_mu);
+    const bool act = m->has_active_sam_hkv_hint && m->active_sam_hkv_hint.active;
+    if (act && out_hint) *out_hint = m->active_sam_hkv_hint;
+    pthread_mutex_unlock(&m->flashkv_mu);
+    return act;
+}
+
+void q4_engine_sam_hkv_get_stats(const q4_engine_t *eng,
+                                 uint64_t *out_hints_applied,
+                                 uint64_t *out_pages_pinned) {
+    if (out_hints_applied) {
+        *out_hints_applied = eng ? atomic_load_explicit(&eng->sam_hkv_hints_applied, memory_order_relaxed) : 0ULL;
+    }
+    if (out_pages_pinned) {
+        *out_pages_pinned = eng ? atomic_load_explicit(&eng->sam_hkv_pages_pinned, memory_order_relaxed) : 0ULL;
+    }
+}
+
+int q4_engine_sam_hkv_sbox_stage1a_topk(q4_engine_t *eng,
+                                        const q4_hkv_sbox_index_t *idx,
+                                        const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                                        uint32_t topk_blocks,
+                                        float debias_alpha,
+                                        q4_hkv_sbox_rank_mode_t rank_mode,
+                                        uint32_t max_sboxes_to_open,
+                                        q4_hkv_sbox_score_blocks_fn score_cb,
+                                        void *score_user,
+                                        uint32_t *out_blk_ids,
+                                        float *out_blk_scores_opt,
+                                        uint32_t *out_n_blocks,
+                                        q4_hkv_sbox_prune_stats_t *out_stats_opt) {
+    q4_sam_hkv_hint_t hint;
+    const bool have_hint = q4_engine_sam_hkv_get_hint(eng, &hint);
+    q4_sam_hkv_bridge_stats_t bstats;
+    memset(&bstats, 0, sizeof(bstats));
+    int rc = q4_sam_hkv_sbox_stage1a_topk(idx, q_ix_512, topk_blocks, debias_alpha,
+                                          rank_mode, max_sboxes_to_open, score_cb, score_user,
+                                          have_hint ? &hint : NULL,
+                                          out_blk_ids, out_blk_scores_opt, out_n_blocks,
+                                          out_stats_opt, &bstats);
+    if (rc == Q4_HKV_OK && eng && bstats.blocks_force_included > 0ULL) {
+        atomic_fetch_add_explicit(&eng->sam_hkv_pages_pinned,
+                                  bstats.blocks_force_included, memory_order_relaxed);
+    }
+    return rc;
+}
+
+q4_engine_t *q4_engine_open_with_safefit_retry(q4_engine_config_t *ecfg,
+                                               bool *out_frspec_dropped,
+                                               q4_safefit_retry_plan_t *out_plan_opt) {
+    if (out_plan_opt) memset(out_plan_opt, 0, sizeof(*out_plan_opt));
+    if (!ecfg) return NULL;
+
+    q4_engine_t *eng = q4_engine_open_with_frspec_fallback(ecfg, out_frspec_dropped);
+    if (eng) return eng;
+
+    const char *env_sf = getenv("Q4_SAFEFIT_RETRY");
+    if (env_sf && !fb_parse_bool_str(env_sf, true)) {
+        return NULL;
+    }
+
+    const char *err = q4_engine_last_open_error();
+    if (!q4_cdsp_open_err_is_safefit_retryable(err)) {
+        return NULL;
+    }
+
+    q4_sys_info_t si;
+    q4_read_sys_info(&si);
+    q4_dmabuf_oem_policy_t pol;
+    fb_detect_and_apply_dmabuf_oem_policy(si.mem_total_mb, &pol);
+    q4_dmabuf_arbiter_snapshot_t asnap;
+    memset(&asnap, 0, sizeof(asnap));
+    q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+    if (arb) (void)q4_dmabuf_arbiter_snapshot(arb, &asnap);
+
+    q4_safefit_retry_plan_t plan;
+    const bool can_shrink = q4_cdsp_plan_safefit_retry(
+        ecfg->ram_budget_mb,
+        ecfg->max_context,
+        ecfg->kv_resident_toks,
+        ecfg->engram_cache_mb,
+        si.mem_total_mb,
+        si.mem_avail_mb,
+        asnap.cap_bytes,
+        asnap.quarantined_bytes,
+        asnap.is_hyperos_or_miui != 0u,
+        ecfg->tier2_mode == Q4_T2_DMA40,
+        ecfg->flashkv_enable,
+        err,
+        &plan);
+    if (!can_shrink) {
+        if (out_plan_opt) *out_plan_opt = plan;
+        return NULL;
+    }
+
+    plan.attempted = 1u;
+    ecfg->ram_budget_mb            = plan.retry_ram_budget_mb;
+    ecfg->max_context              = plan.retry_max_context;
+    ecfg->kv_resident_toks         = plan.retry_kv_resident_toks;
+    ecfg->kv_resident_toks_explicit = true;
+    ecfg->engram_cache_mb          = plan.retry_engram_cache_mb;
+    ecfg->engram_cache_mb_explicit = true;
+    if (plan.drop_dma40 && ecfg->tier2_mode == Q4_T2_DMA40) {
+        ecfg->tier2_mode = Q4_T2_HYBRID_CPU;
+    }
+    if (plan.drop_flashkv) {
+        ecfg->flashkv_enable          = false;
+        ecfg->flashkv_enable_explicit = true;
+    }
+
+    fprintf(stderr,
+            "[q4-npu] WARN: startup hit DMA-BUF/OOM cap (%s); executing one-shot safe-fit retry "
+            "(ram=%u MiB, ctx=%u, kv_res=%u, engram=%u MiB, drop_dma40=%u)\n",
+            plan.reason,
+            (unsigned)plan.retry_ram_budget_mb,
+            (unsigned)plan.retry_max_context,
+            (unsigned)plan.retry_kv_resident_toks,
+            (unsigned)plan.retry_engram_cache_mb,
+            (unsigned)plan.drop_dma40);
+
+    eng = q4_engine_open_with_frspec_fallback(ecfg, out_frspec_dropped);
+    plan.succeeded = (eng != NULL) ? 1u : 0u;
+    if (out_plan_opt) *out_plan_opt = plan;
+    return eng;
+}
+
+void q4_engine_get_cdsp_health_snapshot(const q4_engine_t *eng,
+                                        q4_dmabuf_arbiter_snapshot_t *out_arb_snap,
+                                        q4_cdsp_quarantine_stats_t *out_q_stats,
+                                        uint64_t *out_engine_reserved_bytes) {
+    if (out_arb_snap) {
+        memset(out_arb_snap, 0, sizeof(*out_arb_snap));
+        q4_dmabuf_arbiter_t *arb = q4_dmabuf_arbiter_global();
+        if (arb) (void)q4_dmabuf_arbiter_snapshot(arb, out_arb_snap);
+    }
+    if (out_q_stats) {
+        q4_cdsp_quarantine_get_stats(out_q_stats);
+    }
+    if (out_engine_reserved_bytes) {
+        *out_engine_reserved_bytes = eng ? eng->arbiter_llm_reserved_bytes : 0ULL;
+    }
 }
 
 /* ============================================================================
@@ -16337,6 +17051,27 @@ int q4_engine_flashkv_retrieve_and_attend(q4_engine_t *eng,
         if (out_sivf_stats_opt) *out_sivf_stats_opt = agg;
     }
 
+    /* Wave-2 W2-3 (#3825): sSAM -> HorizonKV exact 2-page cold-KV prefetch (0 B VRAM, TV=0) */
+    {
+        q4_sam_hkv_hint_t shint;
+        if (q4_engine_sam_hkv_get_hint(eng, &shint)) {
+            q4_fa_stats_t fst;
+            q4_fa_get_stats(fa, &fst);
+            const uint32_t max_pgs = (fst.max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) /
+                                     Q4_FA_TOKENS_PER_PAGE;
+            uint32_t fa_pgs[Q4_SAM_HKV_MAX_PIN_R4_BLOCKS];
+            const uint32_t n_fa = fb_sam_hint_to_fa_pages8(&shint, max_pgs, fa_pgs);
+            if (n_fa > 0u) {
+                uint32_t n_sub = 0u;
+                if (q4_fa_prefetch_page_ids(fa, qsa_slot, fa_pgs, n_fa, &n_sub) == Q4_FA_OK &&
+                    n_sub > 0u) {
+                    atomic_fetch_add_explicit(&eng->sam_hkv_pages_pinned,
+                                              (uint64_t)n_sub, memory_order_relaxed);
+                }
+            }
+        }
+    }
+
     return q4_fa_verify_and_attend_d0(fa, qsa_slot, q_post_rope_16x256, exact_q_ix_512,
                                       attn_scale, ticket_opt, out_16x256, out_verify_opt);
 }
@@ -16360,12 +17095,46 @@ int q4_engine_flashkv_prefill_select_chunked(q4_engine_t *eng,
     pthread_mutex_unlock(&eng->flashkv_mu);
     if (!fa) return Q4_FA_ERR_OOM;
 
-    return q4_fa_select_topk_pages_prefill_chunked(
+    int rc = q4_fa_select_topk_pages_prefill_chunked(
         fa, qsa_slot, q_ix_sx512, n_queries,
         q_chunk ? q_chunk : Q4_FA_QSA_Q_CHUNK_DEFAULT,
         topk_pages, eng->cfg.flashkv_hkv_select_m1p4,
         out_page_ids_sxstride, out_stride_pages, out_n_pages_s,
         out_peak_scratch_bytes_opt);
+
+    /* Wave-2 W2-3 (#3825): Force-include cold sSAM 2-page continuation pin in the final
+     * query row (zero duplicates, <= topk_pages, TV=0 zero logit bias!). */
+    if (rc == Q4_FA_OK && n_queries > 0u && out_page_ids_sxstride && out_n_pages_s &&
+        out_stride_pages > 0u) {
+        q4_sam_hkv_hint_t shint;
+        if (q4_engine_sam_hkv_get_hint(eng, &shint)) {
+            q4_fa_stats_t fst;
+            q4_fa_get_stats(fa, &fst);
+            const uint32_t max_pgs = (fst.max_ctx_toks + Q4_FA_TOKENS_PER_PAGE - 1u) /
+                                     Q4_FA_TOKENS_PER_PAGE;
+            uint32_t fa_pgs[Q4_SAM_HKV_MAX_PIN_R4_BLOCKS];
+            const uint32_t n_fa = fb_sam_hint_to_fa_pages8(&shint, max_pgs, fa_pgs);
+            if (n_fa > 0u) {
+                q4_sam_hkv_hint_t fa_hint;
+                memset(&fa_hint, 0, sizeof(fa_hint));
+                fa_hint.active  = true;
+                fa_hint.n_pages = (n_fa <= Q4_SAM_HKV_MAX_PIN_PAGES) ? n_fa : Q4_SAM_HKV_MAX_PIN_PAGES;
+                for (uint32_t k = 0u; k < fa_hint.n_pages; ++k) fa_hint.page_ids[k] = fa_pgs[k];
+                const uint32_t last_q = n_queries - 1u;
+                const uint32_t lim = (topk_pages > 0u && topk_pages <= out_stride_pages)
+                                   ? topk_pages : out_stride_pages;
+                uint32_t newly = 0u;
+                if (q4_sam_hkv_merge_pinned_pages(
+                        &fa_hint,
+                        out_page_ids_sxstride + (size_t)last_q * (size_t)out_stride_pages,
+                        &out_n_pages_s[last_q], lim, &newly) == Q4_PDA_OK && newly > 0u) {
+                    atomic_fetch_add_explicit(&eng->sam_hkv_pages_pinned,
+                                              (uint64_t)newly, memory_order_relaxed);
+                }
+            }
+        }
+    }
+    return rc;
 }
 
 /* Envelope header embedded inside LivingCache LCV4 .q4state aux_data to bind the
@@ -20875,6 +21644,8 @@ int q4_engine_reset_kv(q4_engine_t *eng) {
         if (eng->sivf_acc_cnt && eng->flashkv_n_qsa_layers > 0u) {
             memset(eng->sivf_acc_cnt, 0, (size_t)eng->flashkv_n_qsa_layers * sizeof(uint32_t));
         }
+        memset(&eng->active_sam_hkv_hint, 0, sizeof(eng->active_sam_hkv_hint));
+        eng->has_active_sam_hkv_hint = false;
         pthread_mutex_unlock(&eng->flashkv_mu);
         if (fa)   q4_fa_reset(fa);
         if (sivf) q4_sivf_reset(sivf);

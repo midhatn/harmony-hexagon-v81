@@ -1568,6 +1568,9 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
                                      bool has_media,
                                      const uint8_t media_digest_opt[32],
                                      q4_prefix_state_t *io_state) {
+    if (max_slots == 0u || max_slots > Q4_PDA_MAX_SYS_SLOTS) {
+        return Q4_PDA_ERR_INVALID_ARG;
+    }
     uint64_t raw_bytes = 0ULL;
     if (!pda_state_total_bytes(io_state, n_tokens, &raw_bytes)) {
         return Q4_PDA_ERR_OVERFLOW;
@@ -1665,8 +1668,9 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
         }
     }
     if (target < 0) {
-        uint64_t best_lru = UINT64_MAX;
-        for (uint32_t i = 0u; i < max_slots; ++i) {
+        target = 0;
+        uint64_t best_lru = bank[0].lru_seq;
+        for (uint32_t i = 1u; i < max_slots; ++i) {
             if (bank[i].lru_seq < best_lru) {
                 best_lru = bank[i].lru_seq;
                 target   = (int)i;
@@ -1677,7 +1681,8 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
     /* Evict oldest other slots if combined RAM (sys_bank + media_bank + ring) exceeds ram_cap_bytes */
     if (pda->cfg.ram_cap_bytes > 0ULL) {
         pda_mem_slot_t *other_bank = (bank == pda->sys_bank) ? pda->media_bank : pda->sys_bank;
-        const uint32_t other_cap   = (bank == pda->sys_bank) ? Q4_PDA_MAX_SYS_SLOTS : pda->cfg.max_sys_slots;
+        const uint32_t raw_other_cap = (bank == pda->sys_bank) ? Q4_PDA_MAX_SYS_SLOTS : pda->cfg.max_sys_slots;
+        const uint32_t other_cap = (raw_other_cap <= Q4_PDA_MAX_SYS_SLOTS) ? raw_other_cap : Q4_PDA_MAX_SYS_SLOTS;
         q4_gdn_ckpt_ring_stats_t rstats;
         memset(&rstats, 0, sizeof(rstats));
         if (pda->ring) q4_gdn_ckpt_ring_get_stats(pda->ring, &rstats);
@@ -2694,4 +2699,145 @@ int q4_sam_hkv_sbox_stage1a_topk(const q4_hkv_sbox_index_t *idx,
     }
 
     return Q4_HKV_OK;
+}
+
+/* =========================================================================
+ * 4. Conservative Sacred Quran / Tajweed UTF-8 Verbatim Detector
+ * ========================================================================= */
+
+static bool pda_contains_bytes(const uint8_t *hay, size_t hlen,
+                               const uint8_t *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen == 0u || hlen < nlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        if (memcmp(hay + i, ndl, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool pda_contains_ascii_icase(const char *hay, size_t hlen, const char *ndl) {
+    if (!hay || !ndl || ndl[0] == '\0') return false;
+    const size_t nlen = strlen(ndl);
+    if (hlen < nlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; ++i) {
+        size_t j = 0u;
+        while (j < nlen) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)ndl[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+            if (a != b) break;
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+bool q4_pda_text_is_sacred_quran(const char *utf8, size_t len) {
+    if (!utf8 || len == 0u) return false;
+    const uint8_t *b = (const uint8_t *)utf8;
+
+    /* 1. UTF-8 Uthmani / Mushaf Qur'anic marks (matches include/q4_quran_tajweed.h):
+     *    - U+0610..U+061A (0xD8 0x90..0x9A): honorific/Qur'anic signs
+     *    - U+0670..U+0671 (0xD9 0xB0..0xB1): Dagger Alif & Alif Wasla
+     *    - U+06D6..U+06ED (0xDB 0x96..0xAD): Uthmani Waqf / Sajdah / small letters
+     *    - U+08F0..U+08F2 (0xE0 0xA3 0xB0..0xB2): Uthmani sequential open tanween
+     *    Plus conservative Arabic harakat/tashkeel density guard (>= 6 marks in
+     *    U+064B..U+0655 = 0xD9 0x8B..0x95) protecting vocalized verses from all 114 Surahs. */
+    uint32_t harakat_cnt = 0u;
+    for (size_t i = 0u; i + 1u < len; ++i) {
+        if (b[i] == 0xD8u && b[i + 1u] >= 0x90u && b[i + 1u] <= 0x9Au) return true;
+        if (b[i] == 0xD9u && (b[i + 1u] == 0xB0u || b[i + 1u] == 0xB1u)) return true;
+        if (b[i] == 0xDBu && b[i + 1u] >= 0x96u && b[i + 1u] <= 0xADu) return true;
+        if (b[i] == 0xD9u && b[i + 1u] >= 0x8Bu && b[i + 1u] <= 0x95u) {
+            if (++harakat_cnt >= 6u) return true;
+        }
+        if (i + 2u < len && b[i] == 0xE0u && b[i + 1u] == 0xA3u &&
+            b[i + 2u] >= 0xB0u && b[i + 2u] <= 0xB2u) {
+            return true;
+        }
+    }
+
+    /* 2. Exact UTF-8 Arabic Quran / Surah / Ayah / Mushaf / Bismillah markers AND
+     *    canonical plain-script (unvocalized) Quranic verse phrases (Al-Fatihah,
+     *    Al-Ikhlas, Al-Mu'awwidhatayn, Ayat al-Kursi, Al-Baqarah opening). */
+    static const uint8_t k_ar_quran[]   = { 0xD9,0x82,0xD8,0xB1,0xD8,0xA2,0xD9,0x86 };
+    static const uint8_t k_ar_surah[]   = { 0xD8,0xB3,0xD9,0x88,0xD8,0xB1,0xD8,0xA9 };
+    static const uint8_t k_ar_ayah[]    = { 0xD8,0xA2,0xD9,0x8A,0xD8,0xA9 };
+    static const uint8_t k_ar_ayaat[]   = { 0xD8,0xA2,0xD9,0x8A,0xD8,0xA7,0xD8,0xAA };
+    static const uint8_t k_ar_bism[]    = { 0xD8,0xA8,0xD8,0xB3,0xD9,0x85,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87 };
+    static const uint8_t k_ar_tajweed[] = { 0xD8,0xAA,0xD8,0xAC,0xD9,0x88,0xD9,0x8A,0xD8,0xAF };
+    static const uint8_t k_ar_mushaf[]  = { 0xD9,0x85,0xD8,0xB5,0xD8,0xAD,0xD9,0x81 };
+    static const uint8_t k_ar_tilawah[] = { 0xD8,0xAA,0xD9,0x84,0xD8,0xA7,0xD9,0x88,0xD8,0xA9 };
+    static const uint8_t k_ar_audhu[]   = { 0xD8,0xA3,0xD8,0xB9,0xD9,0x88,0xD8,0xB0,0x20,
+                                            0xD8,0xA8,0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87 };
+    static const uint8_t k_ar_fatiha1[] = { 0xD8,0xA7,0xD9,0x84,0xD8,0xAD,0xD9,0x85,0xD8,0xAF,0x20,
+                                            0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,0xD8,0xB1,0xD8,0xA8,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD8,0xB9,0xD8,0xA7,0xD9,0x84,0xD9,0x85,
+                                            0xD9,0x8A,0xD9,0x86 };
+    static const uint8_t k_ar_fatiha2[] = { 0xD8,0xA7,0xD9,0x84,0xD8,0xB1,0xD8,0xAD,0xD9,0x85,0xD9,0x86,
+                                            0x20,0xD8,0xA7,0xD9,0x84,0xD8,0xB1,0xD8,0xAD,0xD9,0x8A,0xD9,0x85 };
+    static const uint8_t k_ar_fatiha3[] = { 0xD9,0x85,0xD8,0xA7,0xD9,0x84,0xD9,0x83,0x20,
+                                            0xD9,0x8A,0xD9,0x88,0xD9,0x85,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD8,0xAF,0xD9,0x8A,0xD9,0x86 };
+    static const uint8_t k_ar_fatiha4[] = { 0xD8,0xA5,0xD9,0x8A,0xD8,0xA7,0xD9,0x83,0x20,
+                                            0xD9,0x86,0xD8,0xB9,0xD8,0xA8,0xD8,0xAF };
+    static const uint8_t k_ar_fatiha5[] = { 0xD8,0xA7,0xD9,0x87,0xD8,0xAF,0xD9,0x86,0xD8,0xA7,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD8,0xB5,0xD8,0xB1,0xD8,0xA7,0xD8,0xB7 };
+    static const uint8_t k_ar_ikhlas1[] = { 0xD9,0x82,0xD9,0x84,0x20,0xD9,0x87,0xD9,0x88,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,
+                                            0xD8,0xA3,0xD8,0xAD,0xD8,0xAF };
+    static const uint8_t k_ar_ikhlas1b[]= { 0xD9,0x82,0xD9,0x84,0x20,0xD9,0x87,0xD9,0x88,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,
+                                            0xD8,0xA7,0xD8,0xAD,0xD8,0xAF };
+    static const uint8_t k_ar_ikhlas2[] = { 0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD8,0xB5,0xD9,0x85,0xD8,0xAF };
+    static const uint8_t k_ar_muaw1[]   = { 0xD9,0x82,0xD9,0x84,0x20,0xD8,0xA3,0xD8,0xB9,0xD9,0x88,
+                                            0xD8,0xB0,0x20,0xD8,0xA8,0xD8,0xB1,0xD8,0xA8 };
+    static const uint8_t k_ar_muaw1b[]  = { 0xD9,0x82,0xD9,0x84,0x20,0xD8,0xA7,0xD8,0xB9,0xD9,0x88,
+                                            0xD8,0xB0,0x20,0xD8,0xA8,0xD8,0xB1,0xD8,0xA8 };
+    static const uint8_t k_ar_kursi[]   = { 0xD8,0xA7,0xD9,0x84,0xD8,0xAD,0xD9,0x8A,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x82,0xD9,0x8A,0xD9,0x88,0xD9,0x85 };
+    static const uint8_t k_ar_baqarah[] = { 0xD8,0xB0,0xD9,0x84,0xD9,0x83,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x83,0xD8,0xAA,0xD8,0xA7,0xD8,0xA8,
+                                            0x20,0xD9,0x84,0xD8,0xA7,0x20,0xD8,0xB1,0xD9,0x8A,0xD8,0xA8 };
+    static const uint8_t k_ar_sadaqa[]  = { 0xD8,0xB5,0xD8,0xAF,0xD9,0x82,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,
+                                            0xD8,0xA7,0xD9,0x84,0xD8,0xB9,0xD8,0xB8,0xD9,0x8A,0xD9,0x85 };
+    if (pda_contains_bytes(b, len, k_ar_quran,    sizeof(k_ar_quran))    ||
+        pda_contains_bytes(b, len, k_ar_surah,    sizeof(k_ar_surah))    ||
+        pda_contains_bytes(b, len, k_ar_ayah,     sizeof(k_ar_ayah))     ||
+        pda_contains_bytes(b, len, k_ar_ayaat,    sizeof(k_ar_ayaat))    ||
+        pda_contains_bytes(b, len, k_ar_bism,     sizeof(k_ar_bism))     ||
+        pda_contains_bytes(b, len, k_ar_tajweed,  sizeof(k_ar_tajweed))  ||
+        pda_contains_bytes(b, len, k_ar_mushaf,   sizeof(k_ar_mushaf))   ||
+        pda_contains_bytes(b, len, k_ar_tilawah,  sizeof(k_ar_tilawah))  ||
+        pda_contains_bytes(b, len, k_ar_audhu,    sizeof(k_ar_audhu))    ||
+        pda_contains_bytes(b, len, k_ar_fatiha1,  sizeof(k_ar_fatiha1))  ||
+        pda_contains_bytes(b, len, k_ar_fatiha2,  sizeof(k_ar_fatiha2))  ||
+        pda_contains_bytes(b, len, k_ar_fatiha3,  sizeof(k_ar_fatiha3))  ||
+        pda_contains_bytes(b, len, k_ar_fatiha4,  sizeof(k_ar_fatiha4))  ||
+        pda_contains_bytes(b, len, k_ar_fatiha5,  sizeof(k_ar_fatiha5))  ||
+        pda_contains_bytes(b, len, k_ar_ikhlas1,  sizeof(k_ar_ikhlas1))  ||
+        pda_contains_bytes(b, len, k_ar_ikhlas1b, sizeof(k_ar_ikhlas1b)) ||
+        pda_contains_bytes(b, len, k_ar_ikhlas2,  sizeof(k_ar_ikhlas2))  ||
+        pda_contains_bytes(b, len, k_ar_muaw1,    sizeof(k_ar_muaw1))    ||
+        pda_contains_bytes(b, len, k_ar_muaw1b,   sizeof(k_ar_muaw1b))   ||
+        pda_contains_bytes(b, len, k_ar_kursi,    sizeof(k_ar_kursi))    ||
+        pda_contains_bytes(b, len, k_ar_baqarah,  sizeof(k_ar_baqarah))  ||
+        pda_contains_bytes(b, len, k_ar_sadaqa,   sizeof(k_ar_sadaqa))) {
+        return true;
+    }
+
+    /* 3. Case-insensitive English / transliterated Sacred Quran markers */
+    static const char *const k_en_markers[] = {
+        "quran", "qur'an", "surah", "ayah", "tajweed", "bismillah",
+        "mushaf", "al-fatiha", "al-ikhlas", "al-baqarah", "ayat al-kursi"
+    };
+    for (size_t i = 0u; i < sizeof(k_en_markers) / sizeof(k_en_markers[0]); ++i) {
+        if (pda_contains_ascii_icase(utf8, len, k_en_markers[i])) return true;
+    }
+
+    return false;
 }

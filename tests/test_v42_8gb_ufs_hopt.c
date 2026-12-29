@@ -1554,7 +1554,9 @@ static void test_pillar5_wave_c1_host_unblockers(void) {
     (void)unsetenv("Q4_CECAR_MODE");
 
     /* C1-4a: Split async IPC ring submit/wait overlaps host work while simulated DSP runs OP=19 */
-    q4_ipc_ring_t *ring = (q4_ipc_ring_t *)calloc(1u, sizeof(q4_ipc_ring_t));
+    q4_ipc_ring_t *ring = NULL;
+    if (posix_memalign((void **)&ring, 128u, sizeof(q4_ipc_ring_t)) != 0) ring = NULL;
+    if (ring) memset(ring, 0, sizeof(*ring));
     CHECK(ring != NULL, "[C1-4a] alloc loopback q4_ipc_ring_t");
     if (ring) {
         c1_ring_dsp_arg_t darg;
