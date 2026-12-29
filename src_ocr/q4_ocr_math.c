@@ -1606,6 +1606,13 @@ void q4_ocr_blockmap_mng(uint32_t task_idx,
     *out_ng = (rm & 1u) ? (n_groups - 1u - rnc) : rnc;
 }
 
+/* Opt-in 8x12 SMMLA toggle (default OFF: SM8850 ABBA showed 8x8 SMMLA beats 8x12
+ * on Waraqa v1 N=192..768 shapes because 8-col B panels avoid half-panel re-reads). */
+static inline bool ocr_smmla_8x12_opt_in(void) {
+    const char *env = getenv("HARMONY_OCR_SMMLA_8X12");
+    return (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
 #if defined(__aarch64__)
 static inline void ocr_store_smmla_8x12_tile_neon(const float *c_tmp,
                                                   float *C_base, size_t ldc,
@@ -1681,13 +1688,6 @@ static inline void ocr_finish_smmla_8x12_i32_neon(const int32_t *c_i32,
         float *do_p = c_out_8x12 + (size_t)(rp * 2u + 1u) * 12u;
         vst1q_f32(do_p, o0); vst1q_f32(do_p + 4u, o1); vst1q_f32(do_p + 8u, o2);
     }
-}
-
-/* Opt-in 8x12 SMMLA toggle (default OFF: SM8850 ABBA showed 8x8 SMMLA beats 8x12
- * on Waraqa v1 N=192..768 shapes because 8-col B panels avoid half-panel re-reads). */
-static inline bool ocr_smmla_8x12_opt_in(void) {
-    const char *env = getenv("HARMONY_OCR_SMMLA_8X12");
-    return (env != NULL && env[0] == '1' && env[1] == '\0');
 }
 
 /* Dedicated pre-packed SMMLA 8x8 (default) / opt-in 8x12 + SDOT GEMM worker */
