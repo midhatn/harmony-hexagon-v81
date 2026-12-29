@@ -1528,8 +1528,9 @@ static void test_v421_wave_v1_ve_cfg2_multistep_parity(void) {
     }
     const uint64_t rpcs_unbatched = atomic_load(&sim.ve_calls);
 
-    /* Run B: 1 fused multi-step CFG-batched RPC */
+    /* Run B: 1 fused multi-step CFG-batched RPC (explicit v2 ABI for fail-closed skew safety) */
     atomic_store(&sim.ve_calls, 0ULL);
+    vd->version         = Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2;
     vd->flags           = Q4_AUD_HMX_FLAG_CFG2_BATCHED;
     vd->reserved_u64[0] = (uint64_t)n_steps;
     vd->xt_inout_va     = xt2_va;
@@ -1552,6 +1553,25 @@ static void test_v421_wave_v1_ve_cfg2_multistep_parity(void) {
     atomic_store(&sim.force_abort_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
     const int arc = q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab);
     CHECK(arc == -15, "WaveV1 multi-step CFG2 VE honors <1ms barge-in abort (-15)");
+    atomic_store(&sim.force_abort_on_call, 0u);
+
+    /* Run D: Fail-closed ABI skew guards (v1 rejects CFG2_BATCHED / n_steps>1; v2 rejects t_lat > UINT32_MAX/2) */
+    vd->version         = Q4_AUD_ST3_SUBGRAPH_VERSION;
+    vd->flags           = Q4_AUD_HMX_FLAG_CFG2_BATCHED;
+    vd->reserved_u64[0] = 1ULL;
+    CHECK(q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab) != 0,
+          "WaveV1 v1 VE descriptor rejects CFG2_BATCHED fail-closed");
+    vd->flags           = 0u;
+    vd->reserved_u64[0] = (uint64_t)n_steps;
+    CHECK(q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab) != 0,
+          "WaveV1 v1 VE descriptor rejects multi-step n_steps>1 fail-closed");
+    vd->version         = Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2;
+    vd->flags           = Q4_AUD_HMX_FLAG_CFG2_BATCHED;
+    vd->reserved_u64[0] = (uint64_t)n_steps;
+    vd->t_lat           = (UINT32_MAX / 2u) + 1u;
+    CHECK(q4_hyp_host_audio_bridge_st3_ve_step(br, vd_va, xt2_va, &ab) != 0,
+          "WaveV1 v2 CFG2_BATCHED VE rejects t_lat > UINT32_MAX/2 fail-closed");
+    vd->t_lat           = T_lat;
 
     q4_hyp_audio_wgt_bank_destroy(sb);
     q4_hyp_audio_wgt_bank_destroy(wb);

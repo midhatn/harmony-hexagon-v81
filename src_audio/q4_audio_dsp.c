@@ -665,7 +665,7 @@ static int aud_fft_plan_init(aud_fft_plan_t *p, uint32_t n, bool inverse) {
     return Q4_AUD_OK;
 }
 
-static int aud_fft_plan_exec(const aud_fft_plan_t *p, float *re, float *im) {
+static int aud_fft_plan_exec(aud_fft_plan_t *p, float *re, float *im) {
     if (!p || !re || !im) return Q4_AUD_ERR_ARG;
     const uint32_t n = p->n;
     if (n <= 1u) return Q4_AUD_OK;
@@ -745,7 +745,7 @@ static int aud_fft_plan_exec(const aud_fft_plan_t *p, float *re, float *im) {
     return q4_aud_fft_c2c(re, im, n, p->inverse);
 }
 
-static int aud_fft_plan_r2c_internal(const aud_fft_plan_t *p,
+static int aud_fft_plan_r2c_internal(aud_fft_plan_t *p,
                                      const float *restrict in_real,
                                      float *restrict out_re_bins,
                                      float *restrict out_im_bins) {
@@ -811,7 +811,7 @@ static int aud_fft_plan_r2c_internal(const aud_fft_plan_t *p,
     return rc;
 }
 
-static int aud_fft_plan_r2c_power_internal(const aud_fft_plan_t *p,
+static int aud_fft_plan_r2c_power_internal(aud_fft_plan_t *p,
                                            const float *restrict in_real,
                                            float *restrict out_power_bins) {
     if (!p || !in_real || !out_power_bins || p->inverse) return Q4_AUD_ERR_ARG;
@@ -875,7 +875,7 @@ static int aud_fft_plan_r2c_power_internal(const aud_fft_plan_t *p,
     return rc;
 }
 
-static int aud_fft_plan_c2r_internal(const aud_fft_plan_t *p,
+static int aud_fft_plan_c2r_internal(aud_fft_plan_t *p,
                                      const float *restrict in_re_bins,
                                      const float *restrict in_im_bins,
                                      float *restrict out_real) {
@@ -1244,6 +1244,11 @@ int q4_aud_stft(const float *pcm,
     }
 
     for (uint32_t f = 0u; f < n_frames; f++) {
+        if (plan.n != n_fft) {
+            aud_fft_plan_free(&plan);
+            free(padded); free(win); free(fre); free(fim); free(ore); free(oim);
+            return Q4_AUD_ERR_INTERNAL;
+        }
         const size_t start = (size_t)f * (size_t)hop_length;
         for (uint32_t k = 0u; k < n_fft; k++) {
             fre[k] = padded[start + k] * win[k];
@@ -1307,6 +1312,11 @@ int q4_aud_istft(const float *spec_re,
     }
 
     for (uint32_t f = 0u; f < n_frames; f++) {
+        if (plan.n != n_fft) {
+            aud_fft_plan_free(&plan);
+            free(win); free(fre); free(fim); free(acc); free(wsq);
+            return Q4_AUD_ERR_INTERNAL;
+        }
         const float *sr = spec_re + (size_t)f * n_bins;
         const float *si = spec_im + (size_t)f * n_bins;
         int rc = aud_fft_plan_c2r_internal(&plan, sr, si, fre);
@@ -1395,6 +1405,11 @@ int q4_aud_istft_same(const float *spec_re,
     }
 
     for (uint32_t f = 0u; f < n_frames; f++) {
+        if (plan.n != n_fft) {
+            aud_fft_plan_free(&plan);
+            free(win); free(fre); free(fim); free(acc); free(wsq);
+            return Q4_AUD_ERR_INTERNAL;
+        }
         const float *sr = spec_re + (size_t)f * n_bins;
         const float *si = spec_im + (size_t)f * n_bins;
         int rc = aud_fft_plan_c2r_internal(&plan, sr, si, fre);
@@ -1673,6 +1688,7 @@ int q4_aud_istft_same_stream_pcm16(const float *spec_re,
 
     size_t finalized = 0u;
     for (uint32_t f = 0u; f < n_frames && rc == Q4_AUD_OK && !st.cancelled; f++) {
+        if (plan.n != n_fft) { rc = Q4_AUD_ERR_INTERNAL; break; }
         const float *sr = spec_re + (size_t)f * n_bins;
         const float *si = spec_im + (size_t)f * n_bins;
         rc = aud_fft_plan_c2r_internal(&plan, sr, si, fre);

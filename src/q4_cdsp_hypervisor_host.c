@@ -3420,7 +3420,7 @@ static int st3_npu_run_ve_all_steps_pinned(q4_st3_npu_session_t *sess,
 
     memset(desc, 0, sizeof(*desc));
     desc->magic             = Q4_AUD_ST3_SUBGRAPH_MAGIC;
-    desc->version           = Q4_AUD_ST3_SUBGRAPH_VERSION;
+    desc->version           = Q4_AUD_ST3_VE_SUBGRAPH_VERSION_V2;
     desc->t_lat             = T_lat;
     desc->l_text            = L_text;
     desc->tk_style          = Tk_style;
