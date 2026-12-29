@@ -1386,18 +1386,19 @@ static int test_vtcm_tlb_stress(void) {
             base = (uintptr_t)(0x20000000u + ((seed >> 7) & 0x3FFF80u));
         }
 
-        /* 5a. FlashAttention + SageAttention layout (<= 512 KiB + 0 crossings + 0 overlaps!) */
+        /* 5a. FlashAttention + SageAttention layout (MobiInfer#727 S===P aliased, <= 512 KiB, 0 crossings!) */
         q4_img_attn_vtcm_layout_t al;
         if (q4_img_attn_plan_vtcm(&al, base, budget_8m)) {
             tested_attn++;
             if (al.total_bytes > 512u * 1024u && (base & 0x3FFFFFu) < 0x380000u) attn_over512k++;
-            size_t ao[10]   = { al.off_q_crot, al.off_k_crot[0], al.off_k_crot[1],
-                                al.off_v_crot[0], al.off_v_crot[1], al.off_s_crot,
-                                al.off_p_crot, al.off_o_crot, al.off_bias_id, al.off_bias_i8 };
-            size_t alen[10] = { 16384u, 16384u, 16384u, 16384u, 16384u, 16384u, 8192u, 16384u, 2048u, 2048u };
-            size_t aal[10]  = { 4096u,  4096u,  4096u,  4096u,  4096u,  2048u,  4096u, 2048u,  2048u, 2048u };
-            for (int i = 0; i < 10; i++) crossings += check_hmx_sec(base, ao[i], alen[i], aal[i]);
-            overlaps += check_disjoint(ao, alen, 10);
+            if (al.off_p_crot != al.off_s_crot) overlaps++; /* S===P alias invariant! */
+            size_t ao[9]   = { al.off_q_crot, al.off_k_crot[0], al.off_k_crot[1],
+                               al.off_v_crot[0], al.off_v_crot[1], al.off_s_crot,
+                               al.off_o_crot, al.off_bias_id, al.off_bias_i8 };
+            size_t alen[9] = { 16384u, 16384u, 16384u, 16384u, 16384u, 16384u, 16384u, 2048u, 2048u };
+            size_t aal[9]  = { 4096u,  4096u,  4096u,  4096u,  4096u,  4096u,  2048u,  2048u, 2048u };
+            for (int i = 0; i < 9; i++) crossings += check_hmx_sec(base, ao[i], alen[i], aal[i]);
+            overlaps += check_disjoint(ao, alen, 9);
         }
 
         /* 5b. GEMM layouts (W8A16+SVD_R128 k_tile=2048, BF16/FP8 k_tile=1024, AND WanVAE BF16 k_tile=864!) */
@@ -1517,14 +1518,9 @@ static int test_vtcm_tlb_stress(void) {
                     go[nsec] = rl->off_q_crot; glen[nsec++] = q_b;
                     for (uint32_t s = 0u; s < 2u; s++) {
                         for (uint32_t gi = 0u; gi < rl->batch_g; gi++) {
-                            crossings += check_hmx_sec(base, rl->off_s_crot[s][gi], 8192u, 2048u);
+                            if (rl->off_p_crot[s][gi] != rl->off_s_crot[s][gi]) overlaps++;
+                            crossings += check_hmx_sec(base, rl->off_s_crot[s][gi], 8192u, 4096u);
                             go[nsec] = rl->off_s_crot[s][gi]; glen[nsec++] = 8192u;
-                        }
-                    }
-                    for (uint32_t s = 0u; s < 2u; s++) {
-                        for (uint32_t gi = 0u; gi < rl->batch_g; gi++) {
-                            crossings += check_hmx_sec(base, rl->off_p_crot[s][gi], 8192u, 4096u);
-                            go[nsec] = rl->off_p_crot[s][gi]; glen[nsec++] = 8192u;
                         }
                     }
                     for (uint32_t s = 0u; s < 2u; s++) {
@@ -3312,8 +3308,8 @@ static int test_v21_shared_kernels(q4_img_session_t *sess) {
                 secs[ns].off = L.off_bias_id; secs[ns].sz = 2048u; ns++;
                 for (uint32_t s = 0u; s < 2u; s++) {
                     for (uint32_t gi = 0u; gi < bg; gi++) {
+                        if (L.off_p_crot[s][gi] != L.off_s_crot[s][gi]) ov_bad++;
                         secs[ns].off = L.off_s_crot[s][gi]; secs[ns].sz = 8192u; ns++;
-                        secs[ns].off = L.off_p_crot[s][gi]; secs[ns].sz = 8192u; ns++;
                         secs[ns].off = L.off_o_crot[s][gi]; secs[ns].sz = 8192u; ns++;
                     }
                 }
@@ -5604,6 +5600,66 @@ static int test_v7_moonshot_dsp_kernels(q4_img_session_t *sess) {
                         bad_pos == 0 && bad_under == 0 && max_rel <= 0.001);
         printf("[V7-I1] %-25s 65536-pat max_rel=%.5f%% nan=%d sub=%d pos=%d und=%d cyc/128=%.1f %s\n",
                "VLUT16_EXP2_F16_EXHAUST", max_rel * 100.0,
+               bad_nan, bad_sub, bad_pos, bad_under, (double)cyc_tot / 512.0,
+               ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+    }
+
+    /* 12a-Horner (MobiInfer#727): Exhaustive 65,536-pattern FP16 verification of exact deg-6 Minimax Horner
+     * q4_img_hvx_exp2_horner_f16_le0_x2_v81 -> 0-ULP bit-exact IEEE binary16 across ALL [-14.0, 0.0]! */
+    {
+        uint16_t x0[64] __attribute__((aligned(128)));
+        uint16_t x1[64] __attribute__((aligned(128)));
+        uint16_t p0[64] __attribute__((aligned(128)));
+        uint16_t p1[64] __attribute__((aligned(128)));
+        double max_rel = 0.0;
+        int bad_nan = 0, bad_neg = 0, bad_sub = 0, bad_pos = 0, bad_under = 0, bit_diff = 0;
+        unsigned long long cyc_tot = 0ULL;
+
+        for (uint32_t base = 0u; base < 65536u; base += 128u) {
+            for (uint32_t i = 0u; i < 64u; i++) {
+                x0[i] = (uint16_t)(base + i);
+                x1[i] = (uint16_t)(base + 64u + i);
+            }
+            unsigned long long c0 = hexagon_sim_read_pcycles();
+            q4_img_hvx_exp2_horner_f16_le0_x2_v81(x0, x1, p0, p1);
+            cyc_tot += hexagon_sim_read_pcycles() - c0;
+
+            for (uint32_t i = 0u; i < 128u; i++) {
+                const uint16_t xin = (uint16_t)(base + i);
+                const uint16_t pout = (i < 64u) ? p0[i] : p1[i - 64u];
+                const uint16_t exp_u = (pout >> 10) & 0x1Fu;
+                if (exp_u == 0x1Fu) bad_nan++;
+                if ((pout & 0x8000u) != 0u) bad_neg++;
+                if (pout != 0u && pout < 0x0400u) bad_sub++;
+
+                const uint16_t in_exp = (xin >> 10) & 0x1Fu;
+                const uint16_t in_man = xin & 0x03FFu;
+                if (in_exp == 0x1Fu && in_man != 0u) {
+                    if (pout != 0u) bad_nan++;
+                } else if (xin == 0xFC00u) {
+                    if (pout != 0u) bad_under++;
+                } else if ((xin & 0x8000u) == 0u || xin == 0x8000u) {
+                    if (pout != 0x3C00u) bad_pos++;
+                } else {
+                    const float xf = g_f16_lut[xin];
+                    if (xf >= -14.0f && xf <= 0.0f) {
+                        const double ref = pow(2.0, (double)xf);
+                        const uint16_t ref_h = q4_f32_to_f16_bits((float)ref);
+                        if (pout != ref_h) bit_diff++;
+                        const double got = (double)g_f16_lut[pout];
+                        const double rel = fabs(got - ref) / ref;
+                        if (rel > max_rel) max_rel = rel;
+                    } else if (xf < -14.0f) {
+                        if (pout != 0u) bad_under++;
+                    }
+                }
+            }
+        }
+        const int ok = (bad_nan == 0 && bad_neg == 0 && bad_sub == 0 &&
+                        bad_pos == 0 && bad_under == 0 && bit_diff == 0 && max_rel <= 0.0005);
+        printf("[V42-H] %-25s 65536-pat bit_diff=%d max_rel=%.5f%% nan=%d sub=%d pos=%d und=%d cyc/128=%.1f %s\n",
+               "HORNER6_EXP2_F16_EXHAUST", bit_diff, max_rel * 100.0,
                bad_nan, bad_sub, bad_pos, bad_under, (double)cyc_tot / 512.0,
                ok ? "PASS" : "FAIL");
         if (!ok) fails++;
