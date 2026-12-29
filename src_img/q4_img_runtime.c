@@ -77,24 +77,26 @@ typedef struct te_prompt_cache {
 } te_prompt_cache_t;
 
 struct q4_img_engine {
-    q4_img_file_t          *dit;
-    q4_img_file_t          *te;
-    q4_img_file_t          *vae;
-    q4_img_fastrpc_t       *rpc;
-    q4_img_stream_t        *stream;
-    q4_img_vae_ocl_cache_t *vae_ocl_cache;
-    flux2_mod_cache_t       f2_mod_cache;
-    te_prompt_cache_t       te_cache;
-    q4_img_dsp_caps_t       caps;
-    pthread_mutex_t         cancel_mu;
-    bool                    cancel_mu_inited;
-    bool                    dsp_active_init;
-    _Atomic bool            cancel_flag;
-    _Atomic bool            cancel_armed_preempt;
-    _Atomic bool            local_yielded;
-    _Atomic uint32_t        local_preempt_flags;
-    uint64_t                local_preempt_ctrl_va;
-    char                    last_err[256];
+    q4_img_file_t             *dit;
+    q4_img_file_t             *te;
+    q4_img_file_t             *vae;
+    q4_img_fastrpc_t          *rpc;
+    q4_img_stream_t           *stream;
+    q4_img_vae_ocl_cache_t    *vae_ocl_cache;
+    q4_img_flux2_arena_pool_t *f2_arena_pool;
+    flux2_mod_cache_t          f2_mod_cache;
+    te_prompt_cache_t          te_cache;
+    q4_img_dsp_caps_t          caps;
+    pthread_mutex_t            cancel_mu;
+    bool                       cancel_mu_inited;
+    bool                       dsp_active_init;
+    _Atomic bool               cancel_flag;
+    _Atomic bool               cancel_armed_preempt;
+    _Atomic bool               local_yielded;
+    _Atomic bool               cdsp_stage3_parked;
+    _Atomic uint32_t           local_preempt_flags;
+    uint64_t                   local_preempt_ctrl_va;
+    char                       last_err[256];
 };
 
 static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
@@ -419,6 +421,7 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
     atomic_init(&eng->cancel_flag, false);
     atomic_init(&eng->cancel_armed_preempt, false);
     atomic_init(&eng->local_yielded, false);
+    atomic_init(&eng->cdsp_stage3_parked, false);
     atomic_init(&eng->local_preempt_flags, 0u);
     eng->local_preempt_ctrl_va = 0ULL;
 
@@ -455,6 +458,9 @@ int q4_img_engine_open(const q4_img_open_cfg_t *cfg,
         eng->dsp_active_init = eng->caps.dsp_active;
         if (eng->vae) {
             eng->vae_ocl_cache = q4_img_vae_ocl_cache_create();
+        }
+        if (eng->dit && eng->dit->hdr.arch_id == (uint32_t)Q4_IMG_ARCH_FLUX2_KLEIN_4B) {
+            eng->f2_arena_pool = q4_img_flux2_arena_pool_create();
         }
     } else {
         eng->dsp_active_init = false;
@@ -523,6 +529,7 @@ int q4_img_engine_yield_vtcm(q4_img_engine_t *eng,
                              uint32_t *out_released_bytes) {
     if (out_released_bytes) *out_released_bytes = 0u;
     if (!eng) return Q4_IMG_ERR_ARG;
+    atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
     if (eng->rpc) {
         int rc = q4_img_fastrpc_yield_vtcm(eng->rpc, flags, out_released_bytes);
         q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
@@ -546,6 +553,7 @@ int q4_img_engine_resume_vtcm(q4_img_engine_t *eng,
     if (out_locked_bytes) *out_locked_bytes = 0u;
     if (out_hmx_lock_rc)  *out_hmx_lock_rc  = 0;
     if (!eng) return Q4_IMG_ERR_ARG;
+    atomic_store_explicit(&eng->cdsp_stage3_parked, false, memory_order_release);
     if (eng->rpc) {
         int rc = q4_img_fastrpc_resume_vtcm(eng->rpc, flags, out_locked_bytes, out_hmx_lock_rc);
         q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
@@ -558,6 +566,29 @@ int q4_img_engine_resume_vtcm(q4_img_engine_t *eng,
     atomic_store_explicit(&eng->local_yielded, false, memory_order_release);
     eng->caps.vtcm_yielded = false;
     return Q4_IMG_OK;
+}
+
+/* Drop CDSP immediately to POWER_SAVER_MODE / SVS2 + release VTCM/HMX after Stage-2 DiT
+ * before Stage-3 Adreno 840 OpenCL VAE so GPU gets full power/thermal/DDR headroom
+ * while keeping all persistent dma40 ext_maps[] intact (#3802). */
+static void eng_park_cdsp_for_gpu_vae(q4_img_engine_t *eng) {
+    if (!eng || !eng->rpc || !eng->dsp_active_init) return;
+    if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) return;
+    if (q4_img_fastrpc_is_yielded(eng->rpc)) return;
+    if (q4_img_fastrpc_yield_vtcm(eng->rpc, Q4_IMG_YIELD_FLAG_POWER_DOWN_COPR, NULL) == Q4_IMG_OK) {
+        atomic_store_explicit(&eng->cdsp_stage3_parked, true, memory_order_release);
+    }
+}
+
+static int eng_unpark_cdsp_from_gpu_vae(q4_img_engine_t *eng) {
+    if (!eng) return Q4_IMG_OK;
+    if (!atomic_exchange_explicit(&eng->cdsp_stage3_parked, false, memory_order_acq_rel)) {
+        return Q4_IMG_OK;
+    }
+    if (!eng->rpc) return Q4_IMG_OK;
+    int rc = q4_img_fastrpc_resume_vtcm(eng->rpc, 0u, NULL, NULL);
+    q4_img_fastrpc_get_caps(eng->rpc, &eng->caps);
+    return rc;
 }
 
 int q4_img_engine_set_preempt_ctrl(q4_img_engine_t *eng,
@@ -603,6 +634,7 @@ int q4_img_engine_clear_preempt(q4_img_engine_t *eng) {
 
 bool q4_img_engine_is_yielded(const q4_img_engine_t *eng) {
     if (!eng) return false;
+    if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) return false;
     if (eng->rpc) return q4_img_fastrpc_is_yielded(eng->rpc);
     return atomic_load_explicit(&eng->local_yielded, memory_order_acquire);
 }
@@ -701,10 +733,12 @@ static int eng_handle_step_boundary(q4_img_engine_t *eng,
 void q4_img_engine_close(q4_img_engine_t *eng) {
     if (!eng) return;
     atomic_store_explicit(&eng->cancel_flag, true, memory_order_release);
-    /* Free persistent GPU VAE cache, TE prompt cache & tiny FLUX.2 modulation cache BEFORE closing files! */
+    /* Free persistent GPU VAE cache, TE prompt cache, FLUX.2 dma40 arenas & mod cache BEFORE closing files! */
     te_prompt_cache_clear(&eng->te_cache);
     free(eng->f2_mod_cache.buf);
     memset(&eng->f2_mod_cache, 0, sizeof(eng->f2_mod_cache));
+    q4_img_flux2_arena_pool_destroy(eng->f2_arena_pool, eng->rpc);
+    eng->f2_arena_pool = NULL;
     q4_img_vae_ocl_cache_destroy(eng->vae_ocl_cache);
     eng->vae_ocl_cache = NULL;
     q4_img_stream_destroy(eng->stream);
@@ -735,6 +769,9 @@ void q4_img_engine_get_caps(const q4_img_engine_t *eng, q4_img_dsp_caps_t *out_c
     }
     if (eng->rpc) {
         q4_img_fastrpc_get_caps(eng->rpc, out_caps);
+        if (atomic_load_explicit(&eng->cdsp_stage3_parked, memory_order_acquire)) {
+            out_caps->vtcm_yielded = false;
+        }
         return;
     }
     *out_caps = eng->caps;
@@ -1117,6 +1154,10 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
     if (q4_img_is_low_ram_device()) {
         te_prompt_cache_clear(&eng->te_cache);
         q4_img_vae_ocl_cache_trim_weights(eng->vae_ocl_cache);
+        q4_img_flux2_arena_pool_trim(eng->f2_arena_pool, eng->rpc);
+    }
+    if (req->strict_2slot_stream || req->dit_cache_mb < 0) {
+        q4_img_flux2_arena_pool_trim(eng->f2_arena_pool, eng->rpc);
     }
     const uint64_t t_s2_0 = q4_img_now_ns();
     q4_img_sched_cfg_t scfg;
@@ -1406,6 +1447,9 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                         : (dh->quant_profile[0] ? dh->quant_profile
                                                 : (g_cnt > 1u ? "Ming-Image-0.2-Design-Layer"
                                                               : "Ming-Image-0.2-Design"));
+        if (!req->disable_gpu_vae) {
+            eng_park_cdsp_for_gpu_vae(eng);
+        }
         if (g_cnt == 1u) {
             rc = Q4_IMG_ERR_DSP;
             if (!req->disable_gpu_vae) {
@@ -1414,6 +1458,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                 if (rc == Q4_IMG_OK) vae_used_gpu = true;
             }
             if (rc != Q4_IMG_OK) {
+                (void)eng_unpark_cdsp_from_gpu_vae(eng);
                 rc = q4_img_wan_vae_decode_rgba_f32_ex(eng->vae, eng->rpc, latents_chw,
                                                        h_lat, w_lat, true, true, rgba_f32, &vae_tm);
             }
@@ -1478,6 +1523,7 @@ static int run_ming_image_02_generate(q4_img_engine_t *eng,
                     if (rc == Q4_IMG_OK) vae_used_gpu = true;
                 }
                 if (rc != Q4_IMG_OK) {
+                    (void)eng_unpark_cdsp_from_gpu_vae(eng);
                     rc = q4_img_wan_vae_decode_rgba_f32_ex(eng->vae, eng->rpc, g_lat,
                                                            h_lat, w_lat, true, true, rgba_f32, &gtm);
                 }
@@ -1620,6 +1666,7 @@ static int flux2_vae_bpb_tile_cb(const float *tile_lat_chw,
         if (rc == Q4_IMG_OK && ctx->used_gpu_io) *ctx->used_gpu_io = true;
     }
     if (rc != Q4_IMG_OK) {
+        (void)eng_unpark_cdsp_from_gpu_vae(ctx->eng);
         rc = q4_img_flux2_vae_decode_rgb_f32_ex(ctx->eng->vae, ctx->eng->rpc,
                                                 tile_lat_chw, lh, lw, true, true,
                                                 tile_out_chw, &ttm);
@@ -1863,6 +1910,10 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     if (q4_img_is_low_ram_device()) {
         te_prompt_cache_clear(&eng->te_cache);
         q4_img_vae_ocl_cache_trim_weights(eng->vae_ocl_cache);
+        q4_img_flux2_arena_pool_trim(eng->f2_arena_pool, eng->rpc);
+    }
+    if (req->strict_2slot_stream || req->dit_cache_mb < 0) {
+        q4_img_flux2_arena_pool_trim(eng->f2_arena_pool, eng->rpc);
     }
     const uint64_t t_s2_0 = q4_img_now_ns();
     const uint32_t dec_w  = w_lat * 16u;
@@ -2077,6 +2128,9 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     rc = q4_img_flux2_dit_create(eng->dit, eng->rpc, &fdit);
     if (rc == Q4_IMG_OK) {
         const int32_t eff_cache_mb = req->strict_2slot_stream ? -1 : req->dit_cache_mb;
+        if (eff_cache_mb >= 0 && eng->f2_arena_pool) {
+            q4_img_flux2_dit_attach_arena_pool(fdit, eng->f2_arena_pool);
+        }
         q4_img_flux2_dit_set_cache_budget_mb(fdit, eff_cache_mb);
         rc = q4_img_flux2_dit_prepare_caption(fdit, prompt_embeds, n_txt, &total_pcycles);
     }
@@ -2310,6 +2364,9 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     uint32_t facefix_count = 0u;
 
     if (q4_img_flux2_vae_file_valid(eng->vae)) {
+        if (!req->disable_gpu_vae) {
+            eng_park_cdsp_for_gpu_vae(eng);
+        }
         q4_img_flux2_vae_layout_t vae_lay;
         uint32_t vc0 = 128u, vc1 = 256u, vc2 = 512u, vc3 = 512u;
         if (q4_img_flux2_vae_parse_layout(eng->vae, &vae_lay)) {
@@ -2366,6 +2423,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
                 const bool ocl_oom_can_tile = (rc == Q4_IMG_ERR_OOM && can_bpb &&
                                                (dec_w > 256u || dec_h > 256u));
                 if (rc != Q4_IMG_OK && !ocl_oom_can_tile) {
+                    (void)eng_unpark_cdsp_from_gpu_vae(eng);
                     rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
                                                             h_lat, w_lat, true, true, rgb_f32, &vae_tm);
                 }
@@ -2551,6 +2609,15 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     if (q4_img_engine_is_yielded(eng)) {
         eng_set_err(eng, "compute rejected while VTCM is yielded (call resume_vtcm first)");
         return Q4_IMG_ERR_YIELDED;
+    }
+
+    /* Wake CDSP back up if the previous generation parked it in POWER_SAVER_MODE for GPU VAE. */
+    {
+        int urc = eng_unpark_cdsp_from_gpu_vae(eng);
+        if (urc != Q4_IMG_OK) {
+            eng_set_err(eng, "q4_img_engine_generate: failed to resume CDSP after Stage-3 GPU VAE park");
+            return urc;
+        }
     }
 
     const uint64_t t_total0 = q4_img_now_ns();

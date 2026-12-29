@@ -1,18 +1,25 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * q4_img_vae_ocl.c — Zero-DT_NEEDED Adreno 840v2/850 OpenCL v6 BN=32 Halo-LM
- *                    Direct NC4HW4 VAE Decoder (Persistent Cache + 1-Pass Norms)
+ * q4_img_vae_ocl.c — Zero-DT_NEEDED Adreno 840v2/850 OpenCL v10 Texture + Fused
+ *                    Up2x + Subgroup GN32 + SFU + Recordable-Queue VAE Decoder
  *
- * Combines proven Adreno 840v2 silicon wins (WanVAE & AutoencoderKLFlux2):
- *   - BN=32 (~28 GPRs) Direct Halo-LM k_vae_conv3x3_nc4hw4 + k_vae_conv1x1_nc4hw4
- *     (local={16,8,1}, 4 vertical px/fiber, 3.375 KiB LM, L1 broadcast W, native
- *     1-cycle mad(half4), ZERO fma(), ZERO size_t, ZERO Winograd/BN=64 occupancy
- *     cliffs -> 1,386 ms WanVAE / 1,811 ms FLUX.2-small!).
- *   - 2-Stage 512-WG (32x16) 1-Pass base_x0-Shifted FP32 GroupNorm32 (Chan's exact
- *     parallel merge) + 2D LM 1-Pass Register-Resident WanRMS_norm (local={32,4}).
- *   - Engine-lifetime persistent q4_img_vae_ocl_cache_t (~1.6 ms warm Stage-3 init,
- *     0% GPU contention during Stage-2 DiT) + pre-allocated mid_attn scratch +
- *     zero-alloc shortcut + single mid-way IB flush + fail-closed NaN audit.
+ * Adreno 840 (a8xx_gen2, reg_size_vec4=128) optimizations for WanVAE & Flux2VAE:
+ *   - 2x4 image2d_t Direct 3x3 Conv (k_vae_conv3x3_img2d_2x4) + dedicated 1x4
+ *     conv_out kernel (k_vae_conv3x3_img2d_1x4): L1 TP texture cache read_imageh
+ *     for both activations (2D channel-tiled to stay <=16384x16384) and weights
+ *     (64-way wave broadcast, 0 LM, 0 barriers, FP16 inner mad -> FP32 outer acc).
+ *   - Fused Nearest-2x Upsample + Conv3x3 via exact 2D 4-tap algebraic collapse
+ *     (k_vae_up2x_conv3x3_img2d / _buf): 2.25x fewer MACs (16 vs 36/isub) &
+ *     eliminates -416..576 MiB intermediate DRAM traffic.
+ *   - Div-free / mask-free Subgroup GroupNorm32 (C%128==0 unmasked + sub_group
+ *     reduce + zero-div shift/mul_hi affine) with direct write_imageh output.
+ *   - Single-cycle SFU native_exp2 + native_recip for SiLU & mid_attn softmax
+ *     (NaN-preserving so host fail-closed audit stays intact).
+ *   - cl_qcom_recordable_queues full-graph recording & replay (auto-chunked to
+ *     CL_DEVICE_RECORDABLE_QUEUE_MAX_SIZE, fail-closed live fallback).
+ *   - Persistent CL_MEM_HOST_NO_ACCESS GPU scratch cache inside
+ *     q4_img_vae_ocl_cache_t + zero redundant clFinish before blocking readback.
+ *   - clSetPerfHintQCOM(NORMAL) idle step-down after init & after Stage-3 VAE.
  *   - 0 vendor DT_NEEDED via dynamic dlopen("libOpenCL.so").
  */
 
@@ -39,9 +46,10 @@
 
 #define Q4_WAN_VAE_SCALING_FACTOR 8.0064f
 #define Q4_VAE_OCL_BIN_MAGIC      0x51345643u /* "Q4VC" */
-#define Q4_VAE_OCL_BIN_VERSION    9u          /* v9: preserve NaN across FP16 clamp & drop -cl-finite-math-only */
+#define Q4_VAE_OCL_BIN_VERSION    10u         /* v10: image2d_t 2x4 + fused up2x + sg GN32 + SFU + rec queues */
+#define Q4_OCL_MAX_RECS           16u
 
-/* ---- Minimal self-contained OpenCL 1.2 + QCOM hints ABI (zero <CL/cl.h> dep) ---- */
+/* ---- Minimal self-contained OpenCL 1.2 + QCOM extensions ABI (zero <CL/cl.h> dep) ---- */
 typedef int32_t   ocl_int;
 typedef uint32_t  ocl_uint;
 typedef uint64_t  ocl_ulong;
@@ -55,6 +63,25 @@ typedef void     *ocl_mem;
 typedef void     *ocl_program;
 typedef void     *ocl_kernel;
 typedef void     *ocl_event;
+typedef void     *ocl_recording_qcom;
+
+typedef struct ocl_image_format {
+    ocl_uint image_channel_order;
+    ocl_uint image_channel_data_type;
+} ocl_image_format_t;
+
+typedef struct ocl_image_desc {
+    ocl_uint image_type;
+    size_t   image_width;
+    size_t   image_height;
+    size_t   image_depth;
+    size_t   image_array_size;
+    size_t   image_row_pitch;
+    size_t   image_slice_pitch;
+    ocl_uint num_mip_levels;
+    ocl_uint num_samples;
+    ocl_mem  buffer;
+} ocl_image_desc_t;
 
 #define OCL_SUCCESS                    0
 #define OCL_FALSE                      0u
@@ -63,6 +90,9 @@ typedef void     *ocl_event;
 #define OCL_DEVICE_MAX_COMPUTE_UNITS   0x1002u
 #define OCL_DEVICE_MAX_WORK_GROUP_SIZE 0x1004u
 #define OCL_DEVICE_MAX_MEM_ALLOC_SIZE  0x1010u
+#define OCL_DEVICE_IMAGE2D_MAX_WIDTH   0x1011u
+#define OCL_DEVICE_IMAGE2D_MAX_HEIGHT  0x1012u
+#define OCL_DEVICE_IMAGE_SUPPORT       0x1016u
 #define OCL_DEVICE_GLOBAL_MEM_SIZE     0x101Fu
 #define OCL_DEVICE_NAME                0x102Bu
 #define OCL_DEVICE_EXTENSIONS          0x1030u
@@ -72,12 +102,25 @@ typedef void     *ocl_event;
 #define OCL_PROGRAM_BUILD_LOG          0x1183u
 #define OCL_CONTEXT_PLATFORM           0x1084
 #define OCL_CONTEXT_PERF_HINT_QCOM     0x40C2
-#define OCL_PERF_HINT_HIGH_QCOM        0x40C3
+#define OCL_PERF_HINT_HIGH_QCOM        0x40C3u
+#define OCL_PERF_HINT_NORMAL_QCOM      0x40C4u
+#define OCL_PERF_HINT_LOW_QCOM         0x40C5u
 #define OCL_CONTEXT_PRIORITY_HINT_QCOM 0x40C9
 #define OCL_PRIORITY_HINT_HIGH_QCOM    0x40CA
+#define OCL_QUEUE_RECORDABLE_QCOM      (1ULL << 30)
+#define OCL_DEVICE_RECORDABLE_MAX_QCOM 0x41DEu
+
 #define OCL_MEM_READ_WRITE             (1ULL << 0)
+#define OCL_MEM_WRITE_ONLY             (1ULL << 1)
 #define OCL_MEM_READ_ONLY              (1ULL << 2)
 #define OCL_MEM_COPY_HOST_PTR          (1ULL << 5)
+#define OCL_MEM_HOST_WRITE_ONLY        (1ULL << 7)
+#define OCL_MEM_HOST_READ_ONLY         (1ULL << 8)
+#define OCL_MEM_HOST_NO_ACCESS         (1ULL << 9)
+
+#define OCL_RGBA                       0x10B5u
+#define OCL_HALF_FLOAT                 0x10DDu
+#define OCL_MEM_OBJECT_IMAGE2D         0x10F1u
 
 typedef ocl_int (*fn_clGetPlatformIDs)(ocl_uint, ocl_platform_id *, ocl_uint *);
 typedef ocl_int (*fn_clGetDeviceIDs)(ocl_platform_id, ocl_bitfield, ocl_uint, ocl_device_id *, ocl_uint *);
@@ -89,6 +132,8 @@ typedef ocl_int (*fn_clReleaseContext)(ocl_context);
 typedef ocl_command_queue (*fn_clCreateCommandQueue)(ocl_context, ocl_device_id, ocl_bitfield, ocl_int *);
 typedef ocl_int (*fn_clReleaseCommandQueue)(ocl_command_queue);
 typedef ocl_mem (*fn_clCreateBuffer)(ocl_context, ocl_bitfield, size_t, void *, ocl_int *);
+typedef ocl_mem (*fn_clCreateImage)(ocl_context, ocl_bitfield, const ocl_image_format_t *,
+                                    const ocl_image_desc_t *, void *, ocl_int *);
 typedef ocl_int (*fn_clReleaseMemObject)(ocl_mem);
 typedef ocl_program (*fn_clCreateProgramWithSource)(ocl_context, ocl_uint, const char **, const size_t *, ocl_int *);
 typedef ocl_program (*fn_clCreateProgramWithBinary)(ocl_context, ocl_uint, const ocl_device_id *,
@@ -104,36 +149,57 @@ typedef ocl_int (*fn_clReleaseKernel)(ocl_kernel);
 typedef ocl_int (*fn_clSetKernelArg)(ocl_kernel, ocl_uint, size_t, const void *);
 typedef ocl_int (*fn_clEnqueueReadBuffer)(ocl_command_queue, ocl_mem, ocl_bool, size_t, size_t,
                                           void *, ocl_uint, const ocl_event *, ocl_event *);
+typedef ocl_int (*fn_clEnqueueWriteBuffer)(ocl_command_queue, ocl_mem, ocl_bool, size_t, size_t,
+                                           const void *, ocl_uint, const ocl_event *, ocl_event *);
 typedef ocl_int (*fn_clEnqueueNDRangeKernel)(ocl_command_queue, ocl_kernel, ocl_uint,
                                              const size_t *, const size_t *, const size_t *,
                                              ocl_uint, const ocl_event *, ocl_event *);
 typedef ocl_int (*fn_clFlush)(ocl_command_queue);
 typedef ocl_int (*fn_clFinish)(ocl_command_queue);
+typedef void *(*fn_clGetExtensionFunctionAddressForPlatform)(ocl_platform_id, const char *);
+typedef ocl_int (*fn_clSetPerfHintQCOM)(ocl_context, ocl_uint);
+typedef ocl_recording_qcom (*fn_clNewRecordingQCOM)(ocl_command_queue, ocl_int *);
+typedef ocl_int (*fn_clEndRecordingQCOM)(ocl_recording_qcom);
+typedef ocl_int (*fn_clReleaseRecordingQCOM)(ocl_recording_qcom);
+typedef ocl_int (*fn_clEnqueueRecordingQCOM)(ocl_command_queue, ocl_recording_qcom,
+                                             size_t, const void *,
+                                             size_t, const void *,
+                                             size_t, const void *,
+                                             size_t, const void *,
+                                             ocl_uint, const ocl_event *, ocl_event *);
 
 typedef struct ocl_api {
-    void                         *dl;
-    fn_clGetPlatformIDs           GetPlatformIDs;
-    fn_clGetDeviceIDs             GetDeviceIDs;
-    fn_clGetDeviceInfo            GetDeviceInfo;
-    fn_clCreateContext            CreateContext;
-    fn_clReleaseContext           ReleaseContext;
-    fn_clCreateCommandQueue       CreateCommandQueue;
-    fn_clReleaseCommandQueue      ReleaseCommandQueue;
-    fn_clCreateBuffer             CreateBuffer;
-    fn_clReleaseMemObject         ReleaseMemObject;
-    fn_clCreateProgramWithSource  CreateProgramWithSource;
-    fn_clCreateProgramWithBinary  CreateProgramWithBinary;
-    fn_clGetProgramInfo           GetProgramInfo;
-    fn_clBuildProgram             BuildProgram;
-    fn_clGetProgramBuildInfo      GetProgramBuildInfo;
-    fn_clReleaseProgram           ReleaseProgram;
-    fn_clCreateKernel             CreateKernel;
-    fn_clReleaseKernel            ReleaseKernel;
-    fn_clSetKernelArg             SetKernelArg;
-    fn_clEnqueueReadBuffer        EnqueueReadBuffer;
-    fn_clEnqueueNDRangeKernel     EnqueueNDRangeKernel;
-    fn_clFlush                    Flush;
-    fn_clFinish                   Finish;
+    void                                       *dl;
+    fn_clGetPlatformIDs                         GetPlatformIDs;
+    fn_clGetDeviceIDs                           GetDeviceIDs;
+    fn_clGetDeviceInfo                          GetDeviceInfo;
+    fn_clCreateContext                          CreateContext;
+    fn_clReleaseContext                         ReleaseContext;
+    fn_clCreateCommandQueue                     CreateCommandQueue;
+    fn_clReleaseCommandQueue                    ReleaseCommandQueue;
+    fn_clCreateBuffer                           CreateBuffer;
+    fn_clCreateImage                            CreateImage;
+    fn_clReleaseMemObject                       ReleaseMemObject;
+    fn_clCreateProgramWithSource                CreateProgramWithSource;
+    fn_clCreateProgramWithBinary                CreateProgramWithBinary;
+    fn_clGetProgramInfo                         GetProgramInfo;
+    fn_clBuildProgram                           BuildProgram;
+    fn_clGetProgramBuildInfo                    GetProgramBuildInfo;
+    fn_clReleaseProgram                         ReleaseProgram;
+    fn_clCreateKernel                           CreateKernel;
+    fn_clReleaseKernel                          ReleaseKernel;
+    fn_clSetKernelArg                           SetKernelArg;
+    fn_clEnqueueReadBuffer                      EnqueueReadBuffer;
+    fn_clEnqueueWriteBuffer                     EnqueueWriteBuffer;
+    fn_clEnqueueNDRangeKernel                   EnqueueNDRangeKernel;
+    fn_clFlush                                  Flush;
+    fn_clFinish                                 Finish;
+    fn_clGetExtensionFunctionAddressForPlatform GetExtAddr;
+    fn_clSetPerfHintQCOM                        SetPerfHintQCOM;
+    fn_clNewRecordingQCOM                       NewRecordingQCOM;
+    fn_clEndRecordingQCOM                       EndRecordingQCOM;
+    fn_clReleaseRecordingQCOM                   ReleaseRecordingQCOM;
+    fn_clEnqueueRecordingQCOM                   EnqueueRecordingQCOM;
 } ocl_api_t;
 
 static bool ocl_load_api(ocl_api_t *a) {
@@ -178,11 +244,36 @@ static bool ocl_load_api(ocl_api_t *a) {
     LOAD_SYM(EnqueueNDRangeKernel,    "clEnqueueNDRangeKernel");
     LOAD_SYM(Flush,                   "clFlush");
     LOAD_SYM(Finish,                  "clFinish");
+
+    LOAD_OPT(CreateImage,             "clCreateImage");
+    LOAD_OPT(EnqueueWriteBuffer,      "clEnqueueWriteBuffer");
     LOAD_OPT(CreateProgramWithBinary, "clCreateProgramWithBinary");
     LOAD_OPT(GetProgramInfo,          "clGetProgramInfo");
+    LOAD_OPT(GetExtAddr,              "clGetExtensionFunctionAddressForPlatform");
+    LOAD_OPT(SetPerfHintQCOM,         "clSetPerfHintQCOM");
+    LOAD_OPT(NewRecordingQCOM,        "clNewRecordingQCOM");
+    LOAD_OPT(EndRecordingQCOM,        "clEndRecordingQCOM");
+    LOAD_OPT(ReleaseRecordingQCOM,    "clReleaseRecordingQCOM");
+    LOAD_OPT(EnqueueRecordingQCOM,    "clEnqueueRecordingQCOM");
 #undef LOAD_SYM
 #undef LOAD_OPT
     return true;
+}
+
+static void ocl_resolve_qcom_ext_fns(ocl_api_t *a, ocl_platform_id plat) {
+    if (!a || !a->GetExtAddr || !plat) return;
+#define RESOLVE_EXT(field, name) do {                                   \
+    if (!a->field) {                                                    \
+        void *sym_ = a->GetExtAddr(plat, name);                         \
+        if (sym_) memcpy(&a->field, &sym_, sizeof(sym_));               \
+    }                                                                   \
+} while (0)
+    RESOLVE_EXT(SetPerfHintQCOM,      "clSetPerfHintQCOM");
+    RESOLVE_EXT(NewRecordingQCOM,     "clNewRecordingQCOM");
+    RESOLVE_EXT(EndRecordingQCOM,     "clEndRecordingQCOM");
+    RESOLVE_EXT(ReleaseRecordingQCOM, "clReleaseRecordingQCOM");
+    RESOLVE_EXT(EnqueueRecordingQCOM, "clEnqueueRecordingQCOM");
+#undef RESOLVE_EXT
 }
 
 /* Exact host IEEE-754 RNE FP32 -> FP16 (clamped finite +-65504, NaN -> 0) */
@@ -216,6 +307,46 @@ static inline uint16_t host_f32_to_fp16(float f) {
     return (uint16_t)(sign | ((uint32_t)he << 10) | hf);
 }
 
+/* Compute power-of-2 channel-columns shift for 2D channel-tiled activation image2d_t:
+ * packs up to (1 << sh) channels horizontally so width <= max_img_w for ALL layers! */
+static uint32_t ocl_img2d_c4_x_shift(uint32_t c4, uint32_t w, uint32_t max_img_w) {
+    if (w == 0u || max_img_w < w) return 0u;
+    const uint32_t max_cols = max_img_w / w;
+    uint32_t sh = 0u;
+    while ((1u << (sh + 1u)) <= max_cols && (1u << sh) < c4 && sh < 15u) {
+        sh++;
+    }
+    return sh;
+}
+
+static void ocl_img2d_dims_for_tensor(uint32_t c4, uint32_t h, uint32_t w,
+                                      uint32_t max_img_w,
+                                      uint32_t *out_iw, uint32_t *out_ih) {
+    const uint32_t sh   = ocl_img2d_c4_x_shift(c4, w, max_img_w);
+    const uint32_t cols = 1u << sh;
+    const uint32_t used_cols = (c4 < cols) ? c4 : cols;
+    const uint32_t rows = (c4 + cols - 1u) >> sh;
+    *out_iw = used_cols * w;
+    *out_ih = rows * h;
+}
+
+/* Compute GN32 g_shift for div-free apply kernel:
+ *   C=128 (Gc=4)  -> 0  (g = c4)
+ *   C=256 (Gc=8)  -> 1  (g = c4 >> 1)
+ *   C=512 (Gc=16) -> 2  (g = c4 >> 2)
+ *   other pow2>=4 -> log2(Gc/4)
+ *   non-pow2      -> 0xFFFFFFFFu (uses mul_hi for C=384 or generic fallback) */
+static uint32_t ocl_gn32_g_shift(uint32_t C) {
+    const uint32_t gc = C >> 5u;
+    if (gc >= 4u && (gc & (gc - 1u)) == 0u) {
+        uint32_t gc4 = gc >> 2u;
+        uint32_t sh  = 0u;
+        while (gc4 > 1u) { gc4 >>= 1u; sh++; }
+        return sh;
+    }
+    return 0xFFFFFFFFu;
+}
+
 /* Exact Winograd F(2x2, 3x3) filter transform U = G * g * G^T in FP32 */
 void q4_img_wino2x2_filter_transform_f32(const float g[9], float u[16]) {
     float t[12];
@@ -239,9 +370,7 @@ void q4_img_wino2x2_filter_transform_f32(const float g[9], float u[16]) {
     }
 }
 
-/* Adreno CU wave-round LWS/GWS planner: picks the largest power-of-2 multiple of
- * wave_sz (capped at min(max_wg, 256)) that still keeps >= 2 workgroups per CU
- * so all Adreno compute units stay saturated without under-occupying small dispatches. */
+/* Adreno CU wave-round LWS/GWS planner */
 void q4_img_ocl_plan_lws_cu(uint32_t max_cu,
                             uint32_t max_wg,
                             uint32_t wave_sz,
@@ -274,9 +403,7 @@ void q4_img_ocl_plan_lws_cu(uint32_t max_cu,
     if (out_gws) *out_gws = gws;
 }
 
-/* Exact C11 reference mirror of the 6-load-for-4-output 3x3 sliding-window OpenCL kernels:
- *   - horizontal_mode == false: vertical 6-load-4-out Halo-LM (k_vae_conv3x3_nc4hw4)
- *   - horizontal_mode == true:  horizontal 6-load-4-out W>=32 (k_vae_conv3x3_nc4hw4_win6_w32) */
+/* Exact C11 reference mirror of the 6-load-for-4-output 3x3 sliding-window OpenCL kernels */
 int q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
                                     const float *w_oihw,
                                     const float *bias,
@@ -306,7 +433,6 @@ int q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
                         for (uint32_t ci = 0u; ci < c_in; ci++) {
                             const float *x_ci = x_chw + (size_t)ci * sp;
                             const float *wc   = w_co + (size_t)ci * 9u;
-                            /* 6-load-for-4-output vertical sliding window */
                             float r[6];
                             for (uint32_t s = 0u; s < 6u; s++) {
                                 const int iy = (int)oy0 + (int)s - 1;
@@ -345,7 +471,6 @@ int q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
                         for (uint32_t ci = 0u; ci < c_in; ci++) {
                             const float *x_row = x_chw + (size_t)ci * sp + (size_t)iy * w;
                             const float *wc    = w_co + (size_t)ci * 9u + (size_t)ky * 3u;
-                            /* 6-load-for-4-output horizontal sliding window */
                             float r[6];
                             for (uint32_t s = 0u; s < 6u; s++) {
                                 const int ix = (int)ox0 + (int)s - 1;
@@ -372,8 +497,221 @@ int q4_img_ocl_conv3x3_win6_ref_f32(const float *x_chw,
     return Q4_IMG_OK;
 }
 
-/* ---- Embedded OpenCL C v6 NC4HW4 BN=32 Halo-LM + 1-Pass Norm Kernels ---- */
-static const char k_vae_nc4hw4_ocl_src[] =
+/* Exact C11 reference mirror of k_vae_conv3x3_img2d_2x4 / _1x4:
+ * exercises 2D channel-tiled image2d_t coordinate mapping (c4_x_shift/mask),
+ * branchless -1 out-of-bounds zero clamp, packed weight texture layout
+ * ((ci4*9 + ky*3 + kx)*4 + isub, co4), and 2x4 / 1x4 tile accumulation. */
+int q4_img_ocl_conv3x3_img2d_2x4_ref_f32(const float *x_chw,
+                                         const float *w_oihw,
+                                         const float *bias,
+                                         const float *res_chw,
+                                         float *y_chw,
+                                         uint32_t c_in,
+                                         uint32_t c_out,
+                                         uint32_t h,
+                                         uint32_t w) {
+    if (!x_chw || !w_oihw || !y_chw || c_in == 0u || c_out == 0u || h == 0u || w == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const uint32_t c_in4  = (c_in  + 3u) >> 2u;
+    const uint32_t c_out4 = (c_out + 3u) >> 2u;
+    const size_t   sp     = (size_t)h * (size_t)w;
+
+    /* Force 2D channel-tiling wrap in small tests too by choosing tight synthetic cap when C_in4 > 2 */
+    const uint32_t max_iw = (c_in4 > 2u) ? (2u * w) : (16384u);
+    const uint32_t sh     = ocl_img2d_c4_x_shift(c_in4, w, max_iw);
+    const uint32_t mask   = (1u << sh) - 1u;
+    uint32_t img_w = 0u, img_h = 0u;
+    ocl_img2d_dims_for_tensor(c_in4, h, w, max_iw, &img_w, &img_h);
+
+    /* Deliberately oversize allocated image height by +2 rows to test strict iy clamp! */
+    const uint32_t alloc_h = img_h + 2u;
+    float *x_img = (float *)malloc((size_t)img_w * alloc_h * 4u * sizeof(float));
+    const size_t w_img_w = (size_t)c_in4 * 36u;
+    float *w_img = (float *)calloc(w_img_w * (size_t)c_out4 * 4u, sizeof(float));
+    if (!x_img || !w_img) {
+        free(x_img);
+        free(w_img);
+        return Q4_IMG_ERR_OOM;
+    }
+    /* Fill poison sentinel in unused image rows to verify clamp prevents bleed */
+    for (size_t i = 0u; i < (size_t)img_w * alloc_h * 4u; i++) x_img[i] = 9999.0f;
+
+    for (uint32_t ci4 = 0u; ci4 < c_in4; ci4++) {
+        const uint32_t cx_off = (ci4 & mask) * w;
+        const uint32_t cy_off = (ci4 >> sh) * h;
+        for (uint32_t iy = 0u; iy < h; iy++) {
+            for (uint32_t ix = 0u; ix < w; ix++) {
+                float *dst = x_img + ((size_t)(cy_off + iy) * img_w + (cx_off + ix)) * 4u;
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    const uint32_t ci = ci4 * 4u + k;
+                    dst[k] = (ci < c_in) ? x_chw[(size_t)ci * sp + (size_t)iy * w + ix] : 0.0f;
+                }
+            }
+        }
+    }
+
+    for (uint32_t co4 = 0u; co4 < c_out4; co4++) {
+        for (uint32_t ci4 = 0u; ci4 < c_in4; ci4++) {
+            for (uint32_t tap = 0u; tap < 9u; tap++) {
+                for (uint32_t isub = 0u; isub < 4u; isub++) {
+                    const uint32_t ci = ci4 * 4u + isub;
+                    const size_t x_tex = ((size_t)ci4 * 9u + tap) * 4u + isub;
+                    float *dst = w_img + ((size_t)co4 * w_img_w + x_tex) * 4u;
+                    if (ci >= c_in) continue;
+                    for (uint32_t osub = 0u; osub < 4u; osub++) {
+                        const uint32_t co = co4 * 4u + osub;
+                        if (co < c_out) {
+                            dst[osub] = w_oihw[((size_t)co * c_in + ci) * 9u + tap];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint32_t step_co4 = (c_out4 == 1u) ? 1u : 2u;
+    for (uint32_t co4_0 = 0u; co4_0 < c_out4; co4_0 += step_co4) {
+        const uint32_t co4_1 = co4_0 + 1u;
+        const bool has_c1 = (step_co4 == 2u && co4_1 < c_out4);
+        for (uint32_t oy = 0u; oy < h; oy++) {
+            for (uint32_t ox0 = 0u; ox0 < w; ox0 += 4u) {
+                float a0[4][4], a1[4][4];
+                for (uint32_t dx = 0u; dx < 4u; dx++) {
+                    for (uint32_t k = 0u; k < 4u; k++) {
+                        const uint32_t c0 = co4_0 * 4u + k;
+                        const uint32_t c1 = co4_1 * 4u + k;
+                        a0[dx][k] = (bias && c0 < c_out) ? bias[c0] : 0.0f;
+                        a1[dx][k] = (has_c1 && bias && c1 < c_out) ? bias[c1] : 0.0f;
+                    }
+                }
+                const int ix0 = (int)ox0 - 1;
+                for (uint32_t ci4 = 0u; ci4 < c_in4; ci4++) {
+                    const uint32_t cx_off = (ci4 & mask) * w;
+                    const uint32_t cy_off = (ci4 >> sh) * h;
+                    int tx[6];
+                    for (uint32_t s = 0u; s < 6u; s++) {
+                        tx[s] = ((uint32_t)(ix0 + (int)s) < w) ? (int)(cx_off + (uint32_t)(ix0 + (int)s)) : -1;
+                    }
+                    for (uint32_t ky = 0u; ky < 3u; ky++) {
+                        const int iy = (int)oy + (int)ky - 1;
+                        if ((uint32_t)iy >= h) continue;
+                        const uint32_t ty = cy_off + (uint32_t)iy;
+                        float xv[6][4];
+                        for (uint32_t s = 0u; s < 6u; s++) {
+                            if (tx[s] >= 0) {
+                                const float *src = x_img + ((size_t)ty * img_w + (size_t)tx[s]) * 4u;
+                                for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = src[k];
+                            } else {
+                                for (uint32_t k = 0u; k < 4u; k++) xv[s][k] = 0.0f;
+                            }
+                        }
+                        for (uint32_t kx = 0u; kx < 3u; kx++) {
+                            const size_t wx0 = ((size_t)ci4 * 9u + ky * 3u + kx) * 4u;
+                            for (uint32_t isub = 0u; isub < 4u; isub++) {
+                                const float *wa = w_img + ((size_t)co4_0 * w_img_w + wx0 + isub) * 4u;
+                                const float *wb = has_c1
+                                                ? (w_img + ((size_t)co4_1 * w_img_w + wx0 + isub) * 4u)
+                                                : NULL;
+                                for (uint32_t dx = 0u; dx < 4u; dx++) {
+                                    const float xval = xv[kx + dx][isub];
+                                    for (uint32_t k = 0u; k < 4u; k++) {
+                                        a0[dx][k] += wa[k] * xval;
+                                        if (wb) a1[dx][k] += wb[k] * xval;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (uint32_t dx = 0u; dx < 4u && (ox0 + dx) < w; dx++) {
+                    const size_t pos = (size_t)oy * w + (size_t)(ox0 + dx);
+                    for (uint32_t k = 0u; k < 4u; k++) {
+                        const uint32_t c0 = co4_0 * 4u + k;
+                        if (c0 < c_out) {
+                            y_chw[(size_t)c0 * sp + pos] = a0[dx][k] + (res_chw ? res_chw[(size_t)c0 * sp + pos] : 0.0f);
+                        }
+                        if (has_c1) {
+                            const uint32_t c1 = co4_1 * 4u + k;
+                            if (c1 < c_out) {
+                                y_chw[(size_t)c1 * sp + pos] = a1[dx][k] + (res_chw ? res_chw[(size_t)c1 * sp + pos] : 0.0f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    free(x_img);
+    free(w_img);
+    return Q4_IMG_OK;
+}
+
+/* Exact C11 reference mirror of fused Nearest-2x Upsample + 3x3 pad=1 Conv
+ * using exact 2D 4-tap algebraic collapse (16 MACs/isub vs 36 naive). */
+int q4_img_ocl_up2x_conv3x3_ref_f32(const float *x_chw,
+                                    const float *w_oihw,
+                                    const float *bias,
+                                    float *y_chw,
+                                    uint32_t c_in,
+                                    uint32_t c_out,
+                                    uint32_t h,
+                                    uint32_t w) {
+    if (!x_chw || !w_oihw || !y_chw || c_in == 0u || c_out == 0u || h == 0u || w == 0u) {
+        return Q4_IMG_ERR_ARG;
+    }
+    const size_t   sp  = (size_t)h * (size_t)w;
+    const uint32_t h2  = h * 2u;
+    const uint32_t w2  = w * 2u;
+    const size_t   sp2 = (size_t)h2 * (size_t)w2;
+
+    for (uint32_t co = 0u; co < c_out; co++) {
+        const float b0 = bias ? bias[co] : 0.0f;
+        const float *w_co = w_oihw + (size_t)co * c_in * 9u;
+        float *y_co = y_chw + (size_t)co * sp2;
+        for (uint32_t iy = 0u; iy < h; iy++) {
+            for (uint32_t ix = 0u; ix < w; ix++) {
+                float a00 = b0, a01 = b0, a10 = b0, a11 = b0;
+                for (uint32_t ci = 0u; ci < c_in; ci++) {
+                    const float *x_ci = x_chw + (size_t)ci * sp;
+                    const float *wc   = w_co + (size_t)ci * 9u;
+                    const float w00 = wc[0], w01 = wc[1], w02 = wc[2];
+                    const float w10 = wc[3], w11 = wc[4], w12 = wc[5];
+                    const float w20 = wc[6], w21 = wc[7], w22 = wc[8];
+
+                    const float tL = (iy > 0u && ix > 0u)          ? x_ci[(size_t)(iy - 1u) * w + (ix - 1u)] : 0.0f;
+                    const float tC = (iy > 0u)                     ? x_ci[(size_t)(iy - 1u) * w + ix]        : 0.0f;
+                    const float tR = (iy > 0u && ix + 1u < w)      ? x_ci[(size_t)(iy - 1u) * w + (ix + 1u)] : 0.0f;
+                    const float mL = (ix > 0u)                     ? x_ci[(size_t)iy * w + (ix - 1u)]        : 0.0f;
+                    const float mC =                                 x_ci[(size_t)iy * w + ix];
+                    const float mR = (ix + 1u < w)                 ? x_ci[(size_t)iy * w + (ix + 1u)]        : 0.0f;
+                    const float bL = (iy + 1u < h && ix > 0u)      ? x_ci[(size_t)(iy + 1u) * w + (ix - 1u)] : 0.0f;
+                    const float bC = (iy + 1u < h)                 ? x_ci[(size_t)(iy + 1u) * w + ix]        : 0.0f;
+                    const float bR = (iy + 1u < h && ix + 1u < w)  ? x_ci[(size_t)(iy + 1u) * w + (ix + 1u)] : 0.0f;
+
+                    const float r0_01 = w00 + w01, r0_12 = w01 + w02;
+                    const float r1_01 = w10 + w11, r1_12 = w11 + w12;
+                    const float r2_01 = w20 + w21, r2_12 = w21 + w22;
+
+                    a00 += w00 * tL + r0_12 * tC + (w10 + w20) * mL + (r1_12 + r2_12) * mC;
+                    a01 += r0_01 * tC + w02 * tR + (r1_01 + r2_01) * mC + (w12 + w22) * mR;
+                    a10 += (w00 + w10) * mL + (r0_12 + r1_12) * mC + w20 * bL + r2_12 * bC;
+                    a11 += (r0_01 + r1_01) * mC + (w02 + w12) * mR + r2_01 * bC + w22 * bR;
+                }
+                const size_t row0 = (size_t)(iy * 2u) * w2 + (size_t)(ix * 2u);
+                y_co[row0 + 0u]      = a00;
+                y_co[row0 + 1u]      = a01;
+                y_co[row0 + w2 + 0u] = a10;
+                y_co[row0 + w2 + 1u] = a11;
+            }
+        }
+    }
+    return Q4_IMG_OK;
+}
+
+/* ---- Embedded OpenCL C v10 Kernels (Split cleanly into 3 source units) ---- */
+static const char k_vae_ocl_src_part1[] =
 "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
 "#ifdef Q4_USE_QCOM_SG64\n"
 "#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable\n"
@@ -391,12 +729,11 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    return (half4)((half)v.s0, (half)v.s1, (half)v.s2, (half)v.s3);\n"
 "}\n"
 "\n"
+"/* Fast SFU SiLU (native_exp2 + native_recip, NaN-preserving, finite-safe clamp <=88) */\n"
 "static inline float4 silu4(float4 v) {\n"
-"    return (float4)(\n"
-"        v.s0 / (1.0f + exp(-v.s0)),\n"
-"        v.s1 / (1.0f + exp(-v.s1)),\n"
-"        v.s2 / (1.0f + exp(-v.s2)),\n"
-"        v.s3 / (1.0f + exp(-v.s3)));\n"
+"    float4 e_arg = v * (float4)(-1.4426950408889634f);\n"
+"    e_arg = select(fmin(e_arg, (float4)(88.0f)), e_arg, isnan(v));\n"
+"    return v * native_recip((float4)(1.0f) + native_exp2(e_arg));\n"
 "}\n"
 "\n"
 "/* Input latent NCHW FP32 [C4*4, H, W] -> NC4HW4 half4 [C4, H, W] */\n"
@@ -430,10 +767,57 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    y[i] = f4_to_h4(x[i]);\n"
 "}\n"
 "\n"
-"/* #1218 S3-2: 2D LM Cooperative WanRMS_norm + optional SiLU (local={32,4}):\n"
-" *   - C4 <= 24 (C <= 96, 85% of traffic): 1-pass register-resident (6 float4 = 24 GPRs),\n"
-" *     ZERO second global read of x (2x less DDR, kills 4 MiB power-of-2 stride thrash!)\n"
-" *   - C4 > 24  (C = 192, 384): 4-way parallel channel-striped LM reduction. */\n"
+"#ifdef Q4_USE_IMG2D\n"
+"/* Input latent NCHW FP32 -> 2D channel-tiled image2d_t half4 (zero intermediate copy!) */\n"
+"Q4_SG64 __kernel void k_vae_nchw_to_img2d_f16(\n"
+"    __global const float    *x_nchw,\n"
+"    __write_only image2d_t   y_img,\n"
+"    const uint C4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask,\n"
+"    const float scale)\n"
+"{\n"
+"    const uint ox = get_global_id(0);\n"
+"    const uint oy = get_global_id(1);\n"
+"    const uint c4 = get_global_id(2);\n"
+"    if (ox >= W || oy >= H || c4 >= C4) return;\n"
+"    const uint sp = H * W;\n"
+"    const uint p  = oy * W + ox;\n"
+"    const uint c0 = c4 * 4u;\n"
+"    float4 v = (float4)(\n"
+"        x_nchw[(c0 + 0u) * sp + p],\n"
+"        x_nchw[(c0 + 1u) * sp + p],\n"
+"        x_nchw[(c0 + 2u) * sp + p],\n"
+"        x_nchw[(c0 + 3u) * sp + p]) * scale;\n"
+"    const int tx = (int)((c4 & c4_x_mask) * W + ox);\n"
+"    const int ty = (int)((c4 >> c4_x_shift) * H + oy);\n"
+"    write_imageh(y_img, (int2)(tx, ty), f4_to_h4(v));\n"
+"}\n"
+"\n"
+"/* Coalesced FP32 NC4HW4 -> 2D channel-tiled image2d_t half4 */\n"
+"Q4_SG64 __kernel void k_vae_f32_to_img2d(\n"
+"    __global const float4   *x,\n"
+"    __write_only image2d_t   y_img,\n"
+"    const uint C4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask)\n"
+"{\n"
+"    const uint ox = get_global_id(0);\n"
+"    const uint oy = get_global_id(1);\n"
+"    const uint c4 = get_global_id(2);\n"
+"    if (ox >= W || oy >= H || c4 >= C4) return;\n"
+"    const uint p  = oy * W + ox;\n"
+"    const int  tx = (int)((c4 & c4_x_mask) * W + ox);\n"
+"    const int  ty = (int)((c4 >> c4_x_shift) * H + oy);\n"
+"    write_imageh(y_img, (int2)(tx, ty), f4_to_h4(x[c4 * (H * W) + p]));\n"
+"}\n"
+"#endif\n"
+"\n"
+"/* 2D LM Cooperative WanRMS_norm + optional SFU SiLU (buffer output) */\n"
 "Q4_SG64 __kernel void k_wan_rmsnorm_silu_nc4hw4(\n"
 "    __global const float4 *x,\n"
 "    __global const float4 *gamma4,\n"
@@ -442,8 +826,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    const uint sp,\n"
 "    const int  do_silu)\n"
 "{\n"
-"    const uint lx   = get_local_id(0); /* 0..31 */\n"
-"    const uint ly   = get_local_id(1); /* 0..3  */\n"
+"    const uint lx   = get_local_id(0);\n"
+"    const uint ly   = get_local_id(1);\n"
 "    const uint p    = get_group_id(0) * 32u + lx;\n"
 "    const int  in_p = (p < sp);\n"
 "    __local float sm_sq[4][32];\n"
@@ -452,18 +836,18 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "        float4 r0 = (float4)(0.0f), r1 = r0, r2 = r0, r3 = r0, r4 = r0, r5 = r0;\n"
 "        float sq = 0.0f;\n"
 "        if (in_p) {\n"
-"            if (ly +  0u < C4) { r0 = x[(ly +  0u) * sp + p]; sq = mad(r0.s3, r0.s3, mad(r0.s2, r0.s2, mad(r0.s1, r0.s1, mad(r0.s0, r0.s0, sq)))); }\n"
-"            if (ly +  4u < C4) { r1 = x[(ly +  4u) * sp + p]; sq = mad(r1.s3, r1.s3, mad(r1.s2, r1.s2, mad(r1.s1, r1.s1, mad(r1.s0, r1.s0, sq)))); }\n"
-"            if (ly +  8u < C4) { r2 = x[(ly +  8u) * sp + p]; sq = mad(r2.s3, r2.s3, mad(r2.s2, r2.s2, mad(r2.s1, r2.s1, mad(r2.s0, r2.s0, sq)))); }\n"
-"            if (ly + 12u < C4) { r3 = x[(ly + 12u) * sp + p]; sq = mad(r3.s3, r3.s3, mad(r3.s2, r3.s2, mad(r3.s1, r3.s1, mad(r3.s0, r3.s0, sq)))); }\n"
-"            if (ly + 16u < C4) { r4 = x[(ly + 16u) * sp + p]; sq = mad(r4.s3, r4.s3, mad(r4.s2, r4.s2, mad(r4.s1, r4.s1, mad(r4.s0, r4.s0, sq)))); }\n"
-"            if (ly + 20u < C4) { r5 = x[(ly + 20u) * sp + p]; sq = mad(r5.s3, r5.s3, mad(r5.s2, r5.s2, mad(r5.s1, r5.s1, mad(r5.s0, r5.s0, sq)))); }\n"
+"            if (ly +  0u < C4) { r0 = x[(ly +  0u) * sp + p]; sq += dot(r0, r0); }\n"
+"            if (ly +  4u < C4) { r1 = x[(ly +  4u) * sp + p]; sq += dot(r1, r1); }\n"
+"            if (ly +  8u < C4) { r2 = x[(ly +  8u) * sp + p]; sq += dot(r2, r2); }\n"
+"            if (ly + 12u < C4) { r3 = x[(ly + 12u) * sp + p]; sq += dot(r3, r3); }\n"
+"            if (ly + 16u < C4) { r4 = x[(ly + 16u) * sp + p]; sq += dot(r4, r4); }\n"
+"            if (ly + 20u < C4) { r5 = x[(ly + 20u) * sp + p]; sq += dot(r5, r5); }\n"
 "        }\n"
 "        sm_sq[ly][lx] = sq;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        if (in_p) {\n"
 "            const float sum_sq = (sm_sq[0][lx] + sm_sq[1][lx]) + (sm_sq[2][lx] + sm_sq[3][lx]);\n"
-"            const float sc = sqrt((float)(C4 * 4u)) / fmax(sqrt(sum_sq), 1.0e-12f);\n"
+"            const float sc = sqrt((float)(C4 * 4u)) * native_recip(fmax(sqrt(sum_sq), 1.0e-12f));\n"
 "            if (ly +  0u < C4) { float4 v = r0 * (sc * gamma4[ly +  0u]); if (do_silu) v = silu4(v); y_f16[(ly +  0u) * sp + p] = f4_to_h4(v); }\n"
 "            if (ly +  4u < C4) { float4 v = r1 * (sc * gamma4[ly +  4u]); if (do_silu) v = silu4(v); y_f16[(ly +  4u) * sp + p] = f4_to_h4(v); }\n"
 "            if (ly +  8u < C4) { float4 v = r2 * (sc * gamma4[ly +  8u]); if (do_silu) v = silu4(v); y_f16[(ly +  8u) * sp + p] = f4_to_h4(v); }\n"
@@ -476,14 +860,14 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "        if (in_p) {\n"
 "            for (uint c4 = ly; c4 < C4; c4 += 4u) {\n"
 "                float4 v = x[c4 * sp + p];\n"
-"                sq = mad(v.s3, v.s3, mad(v.s2, v.s2, mad(v.s1, v.s1, mad(v.s0, v.s0, sq))));\n"
+"                sq += dot(v, v);\n"
 "            }\n"
 "        }\n"
 "        sm_sq[ly][lx] = sq;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        if (in_p) {\n"
 "            const float sum_sq = (sm_sq[0][lx] + sm_sq[1][lx]) + (sm_sq[2][lx] + sm_sq[3][lx]);\n"
-"            const float sc = sqrt((float)(C4 * 4u)) / fmax(sqrt(sum_sq), 1.0e-12f);\n"
+"            const float sc = sqrt((float)(C4 * 4u)) * native_recip(fmax(sqrt(sum_sq), 1.0e-12f));\n"
 "            for (uint c4 = ly; c4 < C4; c4 += 4u) {\n"
 "                float4 v = x[c4 * sp + p] * (sc * gamma4[c4]);\n"
 "                if (do_silu) v = silu4(v);\n"
@@ -493,16 +877,89 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    }\n"
 "}\n"
 "\n"
-"/* #1218 S3-2: FLUX.2 GroupNorm(32, eps=1e-6) Stage 1: 512 WGs (32x16), 1-pass shifted stats */\n"
+"#ifdef Q4_USE_IMG2D\n"
+"/* 2D LM Cooperative WanRMS_norm + optional SFU SiLU directly -> image2d_t */\n"
+"Q4_SG64 __kernel void k_wan_rmsnorm_silu_img2d(\n"
+"    __global const float4   *x,\n"
+"    __global const float4   *gamma4,\n"
+"    __write_only image2d_t   y_img,\n"
+"    const uint C4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask,\n"
+"    const int  do_silu)\n"
+"{\n"
+"    const uint lx   = get_local_id(0);\n"
+"    const uint ly   = get_local_id(1);\n"
+"    const uint ox   = get_group_id(0) * 32u + lx;\n"
+"    const uint oy   = get_group_id(1);\n"
+"    const int  in_p = (ox < W && oy < H);\n"
+"    const uint sp   = H * W;\n"
+"    const uint p    = oy * W + ox;\n"
+"    __local float sm_sq[4][32];\n"
+"\n"
+"    if (C4 <= 24u) {\n"
+"        float4 r0 = (float4)(0.0f), r1 = r0, r2 = r0, r3 = r0, r4 = r0, r5 = r0;\n"
+"        float sq = 0.0f;\n"
+"        if (in_p) {\n"
+"            if (ly +  0u < C4) { r0 = x[(ly +  0u) * sp + p]; sq += dot(r0, r0); }\n"
+"            if (ly +  4u < C4) { r1 = x[(ly +  4u) * sp + p]; sq += dot(r1, r1); }\n"
+"            if (ly +  8u < C4) { r2 = x[(ly +  8u) * sp + p]; sq += dot(r2, r2); }\n"
+"            if (ly + 12u < C4) { r3 = x[(ly + 12u) * sp + p]; sq += dot(r3, r3); }\n"
+"            if (ly + 16u < C4) { r4 = x[(ly + 16u) * sp + p]; sq += dot(r4, r4); }\n"
+"            if (ly + 20u < C4) { r5 = x[(ly + 20u) * sp + p]; sq += dot(r5, r5); }\n"
+"        }\n"
+"        sm_sq[ly][lx] = sq;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (in_p) {\n"
+"            const float sum_sq = (sm_sq[0][lx] + sm_sq[1][lx]) + (sm_sq[2][lx] + sm_sq[3][lx]);\n"
+"            const float sc = sqrt((float)(C4 * 4u)) * native_recip(fmax(sqrt(sum_sq), 1.0e-12f));\n"
+"#define WR_RMS_IMG(OFF, REG) do { \\\n"
+"    const uint c4_ = ly + (OFF); \\\n"
+"    if (c4_ < C4) { \\\n"
+"        float4 v_ = (REG) * (sc * gamma4[c4_]); \\\n"
+"        if (do_silu) v_ = silu4(v_); \\\n"
+"        write_imageh(y_img, (int2)((int)((c4_ & c4_x_mask) * W + ox), (int)((c4_ >> c4_x_shift) * H + oy)), f4_to_h4(v_)); \\\n"
+"    } \\\n"
+"} while (0)\n"
+"            WR_RMS_IMG( 0u, r0); WR_RMS_IMG( 4u, r1); WR_RMS_IMG( 8u, r2);\n"
+"            WR_RMS_IMG(12u, r3); WR_RMS_IMG(16u, r4); WR_RMS_IMG(20u, r5);\n"
+"#undef WR_RMS_IMG\n"
+"        }\n"
+"    } else {\n"
+"        float sq = 0.0f;\n"
+"        if (in_p) {\n"
+"            for (uint c4 = ly; c4 < C4; c4 += 4u) {\n"
+"                float4 v = x[c4 * sp + p];\n"
+"                sq += dot(v, v);\n"
+"            }\n"
+"        }\n"
+"        sm_sq[ly][lx] = sq;\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (in_p) {\n"
+"            const float sum_sq = (sm_sq[0][lx] + sm_sq[1][lx]) + (sm_sq[2][lx] + sm_sq[3][lx]);\n"
+"            const float sc = sqrt((float)(C4 * 4u)) * native_recip(fmax(sqrt(sum_sq), 1.0e-12f));\n"
+"            for (uint c4 = ly; c4 < C4; c4 += 4u) {\n"
+"                float4 v = x[c4 * sp + p] * (sc * gamma4[c4]);\n"
+"                if (do_silu) v = silu4(v);\n"
+"                write_imageh(y_img, (int2)((int)((c4 & c4_x_mask) * W + ox), (int)((c4 >> c4_x_shift) * H + oy)), f4_to_h4(v));\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n"
+"#endif\n"
+"\n"
+"/* Mask-free Subgroup FLUX.2 GroupNorm(32, eps=1e-6) Stage 1: 512 WGs (32x16), 1-pass shifted stats */\n"
 "Q4_SG64 __kernel void k_flux2_gn32_part_nc4hw4(\n"
 "    __global const float4 *x,\n"
 "    __global float4       *part_512,\n"
 "    const uint C,\n"
 "    const uint sp)\n"
 "{\n"
-"    const uint s   = get_group_id(0); /* 0..15 */\n"
-"    const uint g   = get_group_id(1); /* 0..31 */\n"
-"    const uint lid = get_local_id(0); /* 0..255 */\n"
+"    const uint s   = get_group_id(0);\n"
+"    const uint g   = get_group_id(1);\n"
+"    const uint lid = get_local_id(0);\n"
 "    const uint p0  = (s * sp) >> 4u;\n"
 "    const uint p1  = ((s + 1u) * sp) >> 4u;\n"
 "    if (p0 >= p1) {\n"
@@ -513,27 +970,62 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    const uint cs  = g * Gc;\n"
 "    const uint ce  = cs + Gc;\n"
 "    const uint c4s = cs >> 2u;\n"
-"    const uint c4e = (ce - 1u) >> 2u;\n"
 "    const float4 xv0 = x[c4s * sp + p0];\n"
 "    const uint   cl  = cs & 3u;\n"
 "    const float  x0  = (cl == 0u) ? xv0.s0 : ((cl == 1u) ? xv0.s1 : ((cl == 2u) ? xv0.s2 : xv0.s3));\n"
 "\n"
-"    __local float sm_s[256];\n"
-"    __local float sm_q[256];\n"
 "    float sum_d = 0.0f, sum_q = 0.0f;\n"
-"    for (uint c4 = c4s; c4 <= c4e; c4++) {\n"
-"        const uint  b  = c4 * 4u;\n"
-"        const float m0 = (b + 0u >= cs && b + 0u < ce) ? 1.0f : 0.0f;\n"
-"        const float m1 = (b + 1u >= cs && b + 1u < ce) ? 1.0f : 0.0f;\n"
-"        const float m2 = (b + 2u >= cs && b + 2u < ce) ? 1.0f : 0.0f;\n"
-"        const float m3 = (b + 3u >= cs && b + 3u < ce) ? 1.0f : 0.0f;\n"
-"        const uint base = c4 * sp;\n"
-"        for (uint p = p0 + lid; p < p1; p += 256u) {\n"
-"            float4 d = x[base + p] - (float4)(x0);\n"
-"            sum_d = mad(m3, d.s3, mad(m2, d.s2, mad(m1, d.s1, mad(m0, d.s0, sum_d))));\n"
-"            sum_q = mad(m3, d.s3 * d.s3, mad(m2, d.s2 * d.s2, mad(m1, d.s1 * d.s1, mad(m0, d.s0 * d.s0, sum_q))));\n"
+"    if ((Gc & 3u) == 0u) {\n"
+"        /* Fast unmasked path (C % 128 == 0 -> C = 128, 256, 384, 512): 0 lane masks! */\n"
+"        const uint c4_end = c4s + (Gc >> 2u);\n"
+"        const float4 vx0 = (float4)(x0);\n"
+"        for (uint c4 = c4s; c4 < c4_end; c4++) {\n"
+"            const uint base = c4 * sp;\n"
+"            for (uint p = p0 + lid; p < p1; p += 256u) {\n"
+"                float4 d = x[base + p] - vx0;\n"
+"                sum_d += (d.s0 + d.s1) + (d.s2 + d.s3);\n"
+"                sum_q += dot(d, d);\n"
+"            }\n"
+"        }\n"
+"    } else {\n"
+"        const uint c4e = (ce - 1u) >> 2u;\n"
+"        for (uint c4 = c4s; c4 <= c4e; c4++) {\n"
+"            const uint  b  = c4 * 4u;\n"
+"            const float m0 = (b + 0u >= cs && b + 0u < ce) ? 1.0f : 0.0f;\n"
+"            const float m1 = (b + 1u >= cs && b + 1u < ce) ? 1.0f : 0.0f;\n"
+"            const float m2 = (b + 2u >= cs && b + 2u < ce) ? 1.0f : 0.0f;\n"
+"            const float m3 = (b + 3u >= cs && b + 3u < ce) ? 1.0f : 0.0f;\n"
+"            const uint base = c4 * sp;\n"
+"            for (uint p = p0 + lid; p < p1; p += 256u) {\n"
+"                float4 d = x[base + p] - (float4)(x0);\n"
+"                sum_d = mad(m3, d.s3, mad(m2, d.s2, mad(m1, d.s1, mad(m0, d.s0, sum_d))));\n"
+"                sum_q = mad(m3, d.s3 * d.s3, mad(m2, d.s2 * d.s2, mad(m1, d.s1 * d.s1, mad(m0, d.s0 * d.s0, sum_q))));\n"
+"            }\n"
 "        }\n"
 "    }\n"
+"#ifdef Q4_USE_SG64_REDUCE\n"
+"    __local float sm_s[64];\n"
+"    __local float sm_q[64];\n"
+"    sum_d = sub_group_reduce_add(sum_d);\n"
+"    sum_q = sub_group_reduce_add(sum_q);\n"
+"    const uint nsg = get_num_sub_groups();\n"
+"    if (nsg > 1u && nsg <= 64u) {\n"
+"        if (get_sub_group_local_id() == 0u) {\n"
+"            sm_s[get_sub_group_id()] = sum_d;\n"
+"            sm_q[get_sub_group_id()] = sum_q;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (lid == 0u) {\n"
+"            float sd = 0.0f, sq = 0.0f;\n"
+"            for (uint sg = 0u; sg < nsg; sg++) { sd += sm_s[sg]; sq += sm_q[sg]; }\n"
+"            part_512[g * 16u + s] = (float4)(sd, sq, x0, (float)((p1 - p0) * Gc));\n"
+"        }\n"
+"    } else if (lid == 0u) {\n"
+"        part_512[g * 16u + s] = (float4)(sum_d, sum_q, x0, (float)((p1 - p0) * Gc));\n"
+"    }\n"
+"#else\n"
+"    __local float sm_s[256];\n"
+"    __local float sm_q[256];\n"
 "    sm_s[lid] = sum_d;\n"
 "    sm_q[lid] = sum_q;\n"
 "    barrier(CLK_LOCAL_MEM_FENCE);\n"
@@ -547,9 +1039,10 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    if (lid == 0u) {\n"
 "        part_512[g * 16u + s] = (float4)(sm_s[0], sm_q[0], x0, (float)((p1 - p0) * Gc));\n"
 "    }\n"
+"#endif\n"
 "}\n"
 "\n"
-"/* #1218 S3-2: FLUX.2 GroupNorm(32) Stage 2: 1-WG (32 fibers) base_x0-shifted Chan merge */\n"
+"/* FLUX.2 GroupNorm(32) Stage 2: 1-WG (32 fibers) base_x0-shifted Chan merge */\n"
 "Q4_SG64 __kernel void k_flux2_gn32_merge_nc4hw4(\n"
 "    __global const float4 *part_512,\n"
 "    __global float2       *stats_32)\n"
@@ -578,10 +1071,10 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "        }\n"
 "    }\n"
 "    float var = (n_tot > 0.0f) ? fmax(m2_tot / n_tot, 0.0f) : 0.0f;\n"
-"    stats_32[g] = (float2)(base_x0 + mu_rel, 1.0f / sqrt(var + 1.0e-6f));\n"
+"    stats_32[g] = (float2)(base_x0 + mu_rel, rsqrt(var + 1.0e-6f));\n"
 "}\n"
 "\n"
-"/* FLUX.2 GroupNorm(32) Pass 2: coalesced affine + optional FP32 SiLU -> half4 */\n"
+"/* Div-free FLUX.2 GroupNorm(32) Pass 2 -> half4 buffer */\n"
 "Q4_SG64 __kernel void k_flux2_gn32_apply_nc4hw4(\n"
 "    __global const float4 *x,\n"
 "    __global const float2 *stats_32,\n"
@@ -590,28 +1083,565 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    __global half4        *y_f16,\n"
 "    const uint C,\n"
 "    const uint sp,\n"
+"    const uint g_shift,\n"
 "    const int  do_silu)\n"
 "{\n"
 "    const uint p  = get_global_id(0);\n"
 "    const uint c4 = get_global_id(1);\n"
 "    const uint C4 = C >> 2u;\n"
 "    if (p >= sp || c4 >= C4) return;\n"
-"    const uint Gc = C >> 5u;\n"
-"    const uint b  = c4 * 4u;\n"
-"    float2 s0 = stats_32[(b + 0u) / Gc];\n"
-"    float2 s1 = stats_32[(b + 1u) / Gc];\n"
-"    float2 s2 = stats_32[(b + 2u) / Gc];\n"
-"    float2 s3 = stats_32[(b + 3u) / Gc];\n"
-"    float4 mean4 = (float4)(s0.x, s1.x, s2.x, s3.x);\n"
-"    float4 istd4 = (float4)(s0.y, s1.y, s2.y, s3.y);\n"
+"    float4 mean4, istd4;\n"
+"    if (g_shift != 0xFFFFFFFFu) {\n"
+"        float2 st = stats_32[c4 >> g_shift];\n"
+"        mean4 = (float4)(st.x); istd4 = (float4)(st.y);\n"
+"    } else {\n"
+"        const uint Gc = C >> 5u;\n"
+"        if (Gc == 12u) {\n"
+"            float2 st = stats_32[mul_hi(c4, 0x55555556u)];\n"
+"            mean4 = (float4)(st.x); istd4 = (float4)(st.y);\n"
+"        } else {\n"
+"            const uint b = c4 * 4u;\n"
+"            float2 s0 = stats_32[(b + 0u) / Gc];\n"
+"            float2 s1 = stats_32[(b + 1u) / Gc];\n"
+"            float2 s2 = stats_32[(b + 2u) / Gc];\n"
+"            float2 s3 = stats_32[(b + 3u) / Gc];\n"
+"            mean4 = (float4)(s0.x, s1.x, s2.x, s3.x);\n"
+"            istd4 = (float4)(s0.y, s1.y, s2.y, s3.y);\n"
+"        }\n"
+"    }\n"
 "    float4 v = (x[c4 * sp + p] - mean4) * istd4 * gamma4[c4] + beta4[c4];\n"
 "    if (do_silu) v = silu4(v);\n"
 "    y_f16[c4 * sp + p] = f4_to_h4(v);\n"
 "}\n"
 "\n"
-"/* #1187/#1191/#1234 NC4HW4 Halo-LM Direct 3x3 Conv: local={16,8,1}, 4 vertical px/fiber,\n"
-" * BN=32 (8 co4, ~28 GPRs -> max Adreno wave occupancy!), BK=16 (4 ci4), 3.375 KiB LM\n"
-" * (L1 broadcast W, 2 barriers/kb), native 1-cycle mad(half4), 0 fma(), 0 divs, 0 size_t! */\n"
+"#ifdef Q4_USE_IMG2D\n"
+"/* Div-free FLUX.2 GroupNorm(32) Pass 2 directly -> 2D channel-tiled image2d_t */\n"
+"Q4_SG64 __kernel void k_flux2_gn32_apply_img2d(\n"
+"    __global const float4   *x,\n"
+"    __global const float2   *stats_32,\n"
+"    __global const float4   *gamma4,\n"
+"    __global const float4   *beta4,\n"
+"    __write_only image2d_t   y_img,\n"
+"    const uint C,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask,\n"
+"    const uint g_shift,\n"
+"    const int  do_silu)\n"
+"{\n"
+"    const uint ox = get_global_id(0);\n"
+"    const uint oy = get_global_id(1);\n"
+"    const uint c4 = get_global_id(2);\n"
+"    const uint C4 = C >> 2u;\n"
+"    if (ox >= W || oy >= H || c4 >= C4) return;\n"
+"    float4 mean4, istd4;\n"
+"    if (g_shift != 0xFFFFFFFFu) {\n"
+"        float2 st = stats_32[c4 >> g_shift];\n"
+"        mean4 = (float4)(st.x); istd4 = (float4)(st.y);\n"
+"    } else {\n"
+"        const uint Gc = C >> 5u;\n"
+"        if (Gc == 12u) {\n"
+"            float2 st = stats_32[mul_hi(c4, 0x55555556u)];\n"
+"            mean4 = (float4)(st.x); istd4 = (float4)(st.y);\n"
+"        } else {\n"
+"            const uint b = c4 * 4u;\n"
+"            float2 s0 = stats_32[(b + 0u) / Gc];\n"
+"            float2 s1 = stats_32[(b + 1u) / Gc];\n"
+"            float2 s2 = stats_32[(b + 2u) / Gc];\n"
+"            float2 s3 = stats_32[(b + 3u) / Gc];\n"
+"            mean4 = (float4)(s0.x, s1.x, s2.x, s3.x);\n"
+"            istd4 = (float4)(s0.y, s1.y, s2.y, s3.y);\n"
+"        }\n"
+"    }\n"
+"    const uint p  = oy * W + ox;\n"
+"    float4 v = (x[c4 * (H * W) + p] - mean4) * istd4 * gamma4[c4] + beta4[c4];\n"
+"    if (do_silu) v = silu4(v);\n"
+"    const int tx = (int)((c4 & c4_x_mask) * W + ox);\n"
+"    const int ty = (int)((c4 >> c4_x_shift) * H + oy);\n"
+"    write_imageh(y_img, (int2)(tx, ty), f4_to_h4(v));\n"
+"}\n"
+"#endif\n";
+
+static const char k_vae_ocl_src_part2[] =
+"#ifdef Q4_USE_IMG2D\n"
+"/* Adreno 840 L1 TP 2x4 Direct 3x3 Conv (image2d_t X + image2d_t W, 0 LM, 0 barriers):\n"
+" *   local={16,4,1} = 1 full wave-64; ALL 64 fibers share (co4_0, co4_1) -> 64-way TP\n"
+" *   L1 weight broadcast! 6-load-for-4-out horizontal sliding window with branchless\n"
+" *   -1 CL_RGBA clamp (0 cross-channel bleed along X or Y, safe on oversized tmp_img!). */\n"
+"Q4_SG64 __kernel void k_vae_conv3x3_img2d_2x4(\n"
+"    __read_only image2d_t  x_img,\n"
+"    __read_only image2d_t  w_img,\n"
+"    __global const float4 *bias4,\n"
+"    __global const float4 *res4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask,\n"
+"    const int  has_res)\n"
+"{\n"
+"    const uint ox0   = get_global_id(0) * 4u;\n"
+"    const uint oy    = get_global_id(1);\n"
+"    const uint co4_0 = get_global_id(2) * 2u;\n"
+"    const uint co4_1 = co4_0 + 1u;\n"
+"    if (ox0 >= W || oy >= H || co4_0 >= C_out4) return;\n"
+"    const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;\n"
+"    const int has_c1 = (co4_1 < C_out4);\n"
+"\n"
+"    float4 a00 = bias4[co4_0], a01 = a00, a02 = a00, a03 = a00;\n"
+"    float4 a10 = has_c1 ? bias4[co4_1] : (float4)(0.0f), a11 = a10, a12 = a10, a13 = a10;\n"
+"    const int ix0 = (int)ox0 - 1;\n"
+"\n"
+"#define Q4_C2X4_ISUB(WX, COMP, A, B, C, D) do { \\\n"
+"    const half4 wa_ = read_imageh(w_img, smp, (int2)((WX), (int)co4_0)); \\\n"
+"    const half4 wb_ = read_imageh(w_img, smp, (int2)((WX), (int)co4_1)); \\\n"
+"    h00 = mad(wa_, (half4)((A).COMP), h00); h01 = mad(wa_, (half4)((B).COMP), h01); \\\n"
+"    h02 = mad(wa_, (half4)((C).COMP), h02); h03 = mad(wa_, (half4)((D).COMP), h03); \\\n"
+"    h10 = mad(wb_, (half4)((A).COMP), h10); h11 = mad(wb_, (half4)((B).COMP), h11); \\\n"
+"    h12 = mad(wb_, (half4)((C).COMP), h12); h13 = mad(wb_, (half4)((D).COMP), h13); \\\n"
+"} while (0)\n"
+"#define Q4_C2X4_TAP(WX0, A, B, C, D) do { \\\n"
+"    Q4_C2X4_ISUB((WX0) + 0, s0, A, B, C, D); \\\n"
+"    Q4_C2X4_ISUB((WX0) + 1, s1, A, B, C, D); \\\n"
+"    Q4_C2X4_ISUB((WX0) + 2, s2, A, B, C, D); \\\n"
+"    Q4_C2X4_ISUB((WX0) + 3, s3, A, B, C, D); \\\n"
+"} while (0)\n"
+"\n"
+"    for (uint ci4 = 0u; ci4 < C_in4; ci4++) {\n"
+"        const uint cx_off = (ci4 & c4_x_mask) * W;\n"
+"        const uint cy_off = (ci4 >> c4_x_shift) * H;\n"
+"        const int tx0 = ((uint)(ix0 + 0) < W) ? (int)(cx_off + (uint)(ix0 + 0)) : -1;\n"
+"        const int tx1 = ((uint)(ix0 + 1) < W) ? (int)(cx_off + (uint)(ix0 + 1)) : -1;\n"
+"        const int tx2 = ((uint)(ix0 + 2) < W) ? (int)(cx_off + (uint)(ix0 + 2)) : -1;\n"
+"        const int tx3 = ((uint)(ix0 + 3) < W) ? (int)(cx_off + (uint)(ix0 + 3)) : -1;\n"
+"        const int tx4 = ((uint)(ix0 + 4) < W) ? (int)(cx_off + (uint)(ix0 + 4)) : -1;\n"
+"        const int tx5 = ((uint)(ix0 + 5) < W) ? (int)(cx_off + (uint)(ix0 + 5)) : -1;\n"
+"        half4 h00 = (half4)(0.0h), h01 = h00, h02 = h00, h03 = h00;\n"
+"        half4 h10 = (half4)(0.0h), h11 = h10, h12 = h10, h13 = h10;\n"
+"        #pragma unroll\n"
+"        for (uint ky = 0u; ky < 3u; ky++) {\n"
+"            const int iy = (int)oy + (int)ky - 1;\n"
+"            if ((uint)iy >= H) continue;\n"
+"            const int ty  = (int)(cy_off + (uint)iy);\n"
+"            const int wx0 = (int)((ci4 * 9u + ky * 3u) * 4u);\n"
+"            half4 x0 = read_imageh(x_img, smp, (int2)(tx0, ty));\n"
+"            half4 x1 = read_imageh(x_img, smp, (int2)(tx1, ty));\n"
+"            half4 x2 = read_imageh(x_img, smp, (int2)(tx2, ty));\n"
+"            half4 x3 = read_imageh(x_img, smp, (int2)(tx3, ty));\n"
+"            Q4_C2X4_TAP(wx0 + 0, x0, x1, x2, x3);\n"
+"            x0 = read_imageh(x_img, smp, (int2)(tx4, ty));\n"
+"            Q4_C2X4_TAP(wx0 + 4, x1, x2, x3, x0);\n"
+"            x1 = read_imageh(x_img, smp, (int2)(tx5, ty));\n"
+"            Q4_C2X4_TAP(wx0 + 8, x2, x3, x0, x1);\n"
+"        }\n"
+"        a00 += convert_float4(h00); a01 += convert_float4(h01);\n"
+"        a02 += convert_float4(h02); a03 += convert_float4(h03);\n"
+"        a10 += convert_float4(h10); a11 += convert_float4(h11);\n"
+"        a12 += convert_float4(h12); a13 += convert_float4(h13);\n"
+"    }\n"
+"#undef Q4_C2X4_TAP\n"
+"#undef Q4_C2X4_ISUB\n"
+"\n"
+"    const uint sp = H * W;\n"
+"    const uint b0 = co4_0 * sp + oy * W + ox0;\n"
+"    if (has_res) {\n"
+"        if (ox0 + 0u < W) y4[b0 + 0u] = a00 + res4[b0 + 0u];\n"
+"        if (ox0 + 1u < W) y4[b0 + 1u] = a01 + res4[b0 + 1u];\n"
+"        if (ox0 + 2u < W) y4[b0 + 2u] = a02 + res4[b0 + 2u];\n"
+"        if (ox0 + 3u < W) y4[b0 + 3u] = a03 + res4[b0 + 3u];\n"
+"        if (has_c1) {\n"
+"            const uint b1 = co4_1 * sp + oy * W + ox0;\n"
+"            if (ox0 + 0u < W) y4[b1 + 0u] = a10 + res4[b1 + 0u];\n"
+"            if (ox0 + 1u < W) y4[b1 + 1u] = a11 + res4[b1 + 1u];\n"
+"            if (ox0 + 2u < W) y4[b1 + 2u] = a12 + res4[b1 + 2u];\n"
+"            if (ox0 + 3u < W) y4[b1 + 3u] = a13 + res4[b1 + 3u];\n"
+"        }\n"
+"    } else {\n"
+"        if (ox0 + 0u < W) y4[b0 + 0u] = a00;\n"
+"        if (ox0 + 1u < W) y4[b0 + 1u] = a01;\n"
+"        if (ox0 + 2u < W) y4[b0 + 2u] = a02;\n"
+"        if (ox0 + 3u < W) y4[b0 + 3u] = a03;\n"
+"        if (has_c1) {\n"
+"            const uint b1 = co4_1 * sp + oy * W + ox0;\n"
+"            if (ox0 + 0u < W) y4[b1 + 0u] = a10;\n"
+"            if (ox0 + 1u < W) y4[b1 + 1u] = a11;\n"
+"            if (ox0 + 2u < W) y4[b1 + 2u] = a12;\n"
+"            if (ox0 + 3u < W) y4[b1 + 3u] = a13;\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"/* Dedicated 1x4 image2d_t 3x3 Conv for C_out4 == 1 (conv_out): max wave occupancy, 0 idle ALU! */\n"
+"Q4_SG64 __kernel void k_vae_conv3x3_img2d_1x4(\n"
+"    __read_only image2d_t  x_img,\n"
+"    __read_only image2d_t  w_img,\n"
+"    __global const float4 *bias4,\n"
+"    __global const float4 *res4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const uint c4_x_shift,\n"
+"    const uint c4_x_mask,\n"
+"    const int  has_res)\n"
+"{\n"
+"    const uint ox0 = get_global_id(0) * 4u;\n"
+"    const uint oy  = get_global_id(1);\n"
+"    const uint co4 = get_global_id(2);\n"
+"    if (ox0 >= W || oy >= H || co4 >= C_out4) return;\n"
+"    const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;\n"
+"\n"
+"    float4 a0 = bias4[co4], a1 = a0, a2 = a0, a3 = a0;\n"
+"    const int ix0 = (int)ox0 - 1;\n"
+"\n"
+"#define Q4_C1X4_ISUB(WX, COMP, A, B, C, D) do { \\\n"
+"    const half4 wa_ = read_imageh(w_img, smp, (int2)((WX), (int)co4)); \\\n"
+"    h0 = mad(wa_, (half4)((A).COMP), h0); h1 = mad(wa_, (half4)((B).COMP), h1); \\\n"
+"    h2 = mad(wa_, (half4)((C).COMP), h2); h3 = mad(wa_, (half4)((D).COMP), h3); \\\n"
+"} while (0)\n"
+"#define Q4_C1X4_TAP(WX0, A, B, C, D) do { \\\n"
+"    Q4_C1X4_ISUB((WX0) + 0, s0, A, B, C, D); \\\n"
+"    Q4_C1X4_ISUB((WX0) + 1, s1, A, B, C, D); \\\n"
+"    Q4_C1X4_ISUB((WX0) + 2, s2, A, B, C, D); \\\n"
+"    Q4_C1X4_ISUB((WX0) + 3, s3, A, B, C, D); \\\n"
+"} while (0)\n"
+"\n"
+"    for (uint ci4 = 0u; ci4 < C_in4; ci4++) {\n"
+"        const uint cx_off = (ci4 & c4_x_mask) * W;\n"
+"        const uint cy_off = (ci4 >> c4_x_shift) * H;\n"
+"        const int tx0 = ((uint)(ix0 + 0) < W) ? (int)(cx_off + (uint)(ix0 + 0)) : -1;\n"
+"        const int tx1 = ((uint)(ix0 + 1) < W) ? (int)(cx_off + (uint)(ix0 + 1)) : -1;\n"
+"        const int tx2 = ((uint)(ix0 + 2) < W) ? (int)(cx_off + (uint)(ix0 + 2)) : -1;\n"
+"        const int tx3 = ((uint)(ix0 + 3) < W) ? (int)(cx_off + (uint)(ix0 + 3)) : -1;\n"
+"        const int tx4 = ((uint)(ix0 + 4) < W) ? (int)(cx_off + (uint)(ix0 + 4)) : -1;\n"
+"        const int tx5 = ((uint)(ix0 + 5) < W) ? (int)(cx_off + (uint)(ix0 + 5)) : -1;\n"
+"        half4 h0 = (half4)(0.0h), h1 = h0, h2 = h0, h3 = h0;\n"
+"        #pragma unroll\n"
+"        for (uint ky = 0u; ky < 3u; ky++) {\n"
+"            const int iy = (int)oy + (int)ky - 1;\n"
+"            if ((uint)iy >= H) continue;\n"
+"            const int ty  = (int)(cy_off + (uint)iy);\n"
+"            const int wx0 = (int)((ci4 * 9u + ky * 3u) * 4u);\n"
+"            half4 x0 = read_imageh(x_img, smp, (int2)(tx0, ty));\n"
+"            half4 x1 = read_imageh(x_img, smp, (int2)(tx1, ty));\n"
+"            half4 x2 = read_imageh(x_img, smp, (int2)(tx2, ty));\n"
+"            half4 x3 = read_imageh(x_img, smp, (int2)(tx3, ty));\n"
+"            Q4_C1X4_TAP(wx0 + 0, x0, x1, x2, x3);\n"
+"            x0 = read_imageh(x_img, smp, (int2)(tx4, ty));\n"
+"            Q4_C1X4_TAP(wx0 + 4, x1, x2, x3, x0);\n"
+"            x1 = read_imageh(x_img, smp, (int2)(tx5, ty));\n"
+"            Q4_C1X4_TAP(wx0 + 8, x2, x3, x0, x1);\n"
+"        }\n"
+"        a0 += convert_float4(h0); a1 += convert_float4(h1);\n"
+"        a2 += convert_float4(h2); a3 += convert_float4(h3);\n"
+"    }\n"
+"#undef Q4_C1X4_TAP\n"
+"#undef Q4_C1X4_ISUB\n"
+"\n"
+"    const uint base = co4 * (H * W) + oy * W + ox0;\n"
+"    if (has_res) {\n"
+"        if (ox0 + 0u < W) y4[base + 0u] = a0 + res4[base + 0u];\n"
+"        if (ox0 + 1u < W) y4[base + 1u] = a1 + res4[base + 1u];\n"
+"        if (ox0 + 2u < W) y4[base + 2u] = a2 + res4[base + 2u];\n"
+"        if (ox0 + 3u < W) y4[base + 3u] = a3 + res4[base + 3u];\n"
+"    } else {\n"
+"        if (ox0 + 0u < W) y4[base + 0u] = a0;\n"
+"        if (ox0 + 1u < W) y4[base + 1u] = a1;\n"
+"        if (ox0 + 2u < W) y4[base + 2u] = a2;\n"
+"        if (ox0 + 3u < W) y4[base + 3u] = a3;\n"
+"    }\n"
+"}\n"
+"\n"
+"/* Buffer-X + image2d_t W 2x4 Direct 3x3 Conv (zero weight duplication when tmp_img exceeds limits!) */\n"
+"Q4_SG64 __kernel void k_vae_conv3x3_bufx_wimg_2x4(\n"
+"    __global const half4  *x_f16,\n"
+"    __read_only image2d_t  w_img,\n"
+"    __global const float4 *bias4,\n"
+"    __global const float4 *res4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W,\n"
+"    const int  has_res)\n"
+"{\n"
+"    const uint ox0   = get_global_id(0) * 4u;\n"
+"    const uint oy    = get_global_id(1);\n"
+"    const uint co4_0 = get_global_id(2) * 2u;\n"
+"    const uint co4_1 = co4_0 + 1u;\n"
+"    if (ox0 >= W || oy >= H || co4_0 >= C_out4) return;\n"
+"    const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;\n"
+"    const int has_c1 = (co4_1 < C_out4);\n"
+"    const uint sp = H * W;\n"
+"\n"
+"    float4 a00 = bias4[co4_0], a01 = a00, a02 = a00, a03 = a00;\n"
+"    float4 a10 = has_c1 ? bias4[co4_1] : (float4)(0.0f), a11 = a10, a12 = a10, a13 = a10;\n"
+"    const int ix0 = (int)ox0 - 1;\n"
+"\n"
+"#define Q4_B2X4_ISUB(WX, COMP, A, B, C, D) do { \\\n"
+"    const half4 wa_ = read_imageh(w_img, smp, (int2)((WX), (int)co4_0)); \\\n"
+"    const half4 wb_ = read_imageh(w_img, smp, (int2)((WX), (int)co4_1)); \\\n"
+"    h00 = mad(wa_, (half4)((A).COMP), h00); h01 = mad(wa_, (half4)((B).COMP), h01); \\\n"
+"    h02 = mad(wa_, (half4)((C).COMP), h02); h03 = mad(wa_, (half4)((D).COMP), h03); \\\n"
+"    h10 = mad(wb_, (half4)((A).COMP), h10); h11 = mad(wb_, (half4)((B).COMP), h11); \\\n"
+"    h12 = mad(wb_, (half4)((C).COMP), h12); h13 = mad(wb_, (half4)((D).COMP), h13); \\\n"
+"} while (0)\n"
+"#define Q4_B2X4_TAP(WX0, A, B, C, D) do { \\\n"
+"    Q4_B2X4_ISUB((WX0) + 0, s0, A, B, C, D); \\\n"
+"    Q4_B2X4_ISUB((WX0) + 1, s1, A, B, C, D); \\\n"
+"    Q4_B2X4_ISUB((WX0) + 2, s2, A, B, C, D); \\\n"
+"    Q4_B2X4_ISUB((WX0) + 3, s3, A, B, C, D); \\\n"
+"} while (0)\n"
+"\n"
+"    for (uint ci4 = 0u; ci4 < C_in4; ci4++) {\n"
+"        half4 h00 = (half4)(0.0h), h01 = h00, h02 = h00, h03 = h00;\n"
+"        half4 h10 = (half4)(0.0h), h11 = h10, h12 = h10, h13 = h10;\n"
+"        const uint cbase = ci4 * sp;\n"
+"        #pragma unroll\n"
+"        for (uint ky = 0u; ky < 3u; ky++) {\n"
+"            const int iy = (int)oy + (int)ky - 1;\n"
+"            if ((uint)iy >= H) continue;\n"
+"            const uint rbase = cbase + (uint)iy * W;\n"
+"            const int  wx0   = (int)((ci4 * 9u + ky * 3u) * 4u);\n"
+"            half4 x0 = ((uint)(ix0 + 0) < W) ? x_f16[rbase + (uint)(ix0 + 0)] : (half4)(0.0h);\n"
+"            half4 x1 = ((uint)(ix0 + 1) < W) ? x_f16[rbase + (uint)(ix0 + 1)] : (half4)(0.0h);\n"
+"            half4 x2 = ((uint)(ix0 + 2) < W) ? x_f16[rbase + (uint)(ix0 + 2)] : (half4)(0.0h);\n"
+"            half4 x3 = ((uint)(ix0 + 3) < W) ? x_f16[rbase + (uint)(ix0 + 3)] : (half4)(0.0h);\n"
+"            Q4_B2X4_TAP(wx0 + 0, x0, x1, x2, x3);\n"
+"            x0 = ((uint)(ix0 + 4) < W) ? x_f16[rbase + (uint)(ix0 + 4)] : (half4)(0.0h);\n"
+"            Q4_B2X4_TAP(wx0 + 4, x1, x2, x3, x0);\n"
+"            x1 = ((uint)(ix0 + 5) < W) ? x_f16[rbase + (uint)(ix0 + 5)] : (half4)(0.0h);\n"
+"            Q4_B2X4_TAP(wx0 + 8, x2, x3, x0, x1);\n"
+"        }\n"
+"        a00 += convert_float4(h00); a01 += convert_float4(h01);\n"
+"        a02 += convert_float4(h02); a03 += convert_float4(h03);\n"
+"        a10 += convert_float4(h10); a11 += convert_float4(h11);\n"
+"        a12 += convert_float4(h12); a13 += convert_float4(h13);\n"
+"    }\n"
+"#undef Q4_B2X4_TAP\n"
+"#undef Q4_B2X4_ISUB\n"
+"\n"
+"    const uint b0 = co4_0 * sp + oy * W + ox0;\n"
+"    if (has_res) {\n"
+"        if (ox0 + 0u < W) y4[b0 + 0u] = a00 + res4[b0 + 0u];\n"
+"        if (ox0 + 1u < W) y4[b0 + 1u] = a01 + res4[b0 + 1u];\n"
+"        if (ox0 + 2u < W) y4[b0 + 2u] = a02 + res4[b0 + 2u];\n"
+"        if (ox0 + 3u < W) y4[b0 + 3u] = a03 + res4[b0 + 3u];\n"
+"        if (has_c1) {\n"
+"            const uint b1 = co4_1 * sp + oy * W + ox0;\n"
+"            if (ox0 + 0u < W) y4[b1 + 0u] = a10 + res4[b1 + 0u];\n"
+"            if (ox0 + 1u < W) y4[b1 + 1u] = a11 + res4[b1 + 1u];\n"
+"            if (ox0 + 2u < W) y4[b1 + 2u] = a12 + res4[b1 + 2u];\n"
+"            if (ox0 + 3u < W) y4[b1 + 3u] = a13 + res4[b1 + 3u];\n"
+"        }\n"
+"    } else {\n"
+"        if (ox0 + 0u < W) y4[b0 + 0u] = a00;\n"
+"        if (ox0 + 1u < W) y4[b0 + 1u] = a01;\n"
+"        if (ox0 + 2u < W) y4[b0 + 2u] = a02;\n"
+"        if (ox0 + 3u < W) y4[b0 + 3u] = a03;\n"
+"        if (has_c1) {\n"
+"            const uint b1 = co4_1 * sp + oy * W + ox0;\n"
+"            if (ox0 + 0u < W) y4[b1 + 0u] = a10;\n"
+"            if (ox0 + 1u < W) y4[b1 + 1u] = a11;\n"
+"            if (ox0 + 2u < W) y4[b1 + 2u] = a12;\n"
+"            if (ox0 + 3u < W) y4[b1 + 3u] = a13;\n"
+"        }\n"
+"    }\n"
+"}\n"
+"\n"
+"/* Fused Nearest-2x Upsample + 3x3 pad=1 Conv (image2d_t W, exact 2D 4-tap collapse):\n"
+" *   local={16,4,1} = 1 full wave-64 (64-way TP L1 W broadcast, 864 B LM halo);\n"
+" *   reads 4x smaller x4[H,W] directly -> 16 MACs/isub (2.25x fewer MACs, -416..576 MiB DRAM!). */\n"
+"Q4_SG64 __kernel void k_vae_up2x_conv3x3_img2d(\n"
+"    __global const float4 *x4,\n"
+"    __read_only image2d_t  w_img,\n"
+"    __global const float4 *bias4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W)\n"
+"{\n"
+"    const uint lx  = get_local_id(0);\n"
+"    const uint ly  = get_local_id(1);\n"
+"    const uint lid = ly * 16u + lx;\n"
+"    const uint ix0 = get_group_id(0) * 16u;\n"
+"    const uint iy0 = get_group_id(1) * 4u;\n"
+"    const uint ix  = ix0 + lx;\n"
+"    const uint iy  = iy0 + ly;\n"
+"    const uint co4 = get_group_id(2);\n"
+"    const uint sp  = H * W;\n"
+"    const sampler_t smp = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_CLAMP | CLK_FILTER_NEAREST;\n"
+"\n"
+"    __local half4 smX[6][18];\n"
+"\n"
+"    /* Precompute halo loader coordinates ONCE (0 divisions inside ci4 loop!) */\n"
+"    const uint sy0  = lid / 18u;\n"
+"    const uint sx0  = lid - sy0 * 18u;\n"
+"    const int  iya  = (int)iy0 + (int)sy0 - 1;\n"
+"    const int  ixa  = (int)ix0 + (int)sx0 - 1;\n"
+"    const int  ok_a = ((uint)iya < H && (uint)ixa < W);\n"
+"    const uint offa = ok_a ? ((uint)iya * W + (uint)ixa) : 0u;\n"
+"\n"
+"    const uint id1  = lid + 64u;\n"
+"    const uint sy1  = (lid < 44u) ? (id1 / 18u) : 0u;\n"
+"    const uint sx1  = (lid < 44u) ? (id1 - sy1 * 18u) : 0u;\n"
+"    const int  iyb  = (int)iy0 + (int)sy1 - 1;\n"
+"    const int  ixb  = (int)ix0 + (int)sx1 - 1;\n"
+"    const int  ok_b = (lid < 44u && (uint)iyb < H && (uint)ixb < W);\n"
+"    const uint offb = ok_b ? ((uint)iyb * W + (uint)ixb) : 0u;\n"
+"\n"
+"    float4 a00 = (co4 < C_out4) ? bias4[co4] : (float4)(0.0f);\n"
+"    float4 a01 = a00, a10 = a00, a11 = a00;\n"
+"\n"
+"#define Q4_UP2X_IMG_STEP(COMP, ISUB) do { \\\n"
+"    const int wb_ = (int)(ci4 * 36u + (ISUB)); \\\n"
+"    const half4 w00 = read_imageh(w_img, smp, (int2)(wb_ +  0, (int)co4)); \\\n"
+"    const half4 w01 = read_imageh(w_img, smp, (int2)(wb_ +  4, (int)co4)); \\\n"
+"    const half4 w02 = read_imageh(w_img, smp, (int2)(wb_ +  8, (int)co4)); \\\n"
+"    const half4 w10 = read_imageh(w_img, smp, (int2)(wb_ + 12, (int)co4)); \\\n"
+"    const half4 w11 = read_imageh(w_img, smp, (int2)(wb_ + 16, (int)co4)); \\\n"
+"    const half4 w12 = read_imageh(w_img, smp, (int2)(wb_ + 20, (int)co4)); \\\n"
+"    const half4 w20 = read_imageh(w_img, smp, (int2)(wb_ + 24, (int)co4)); \\\n"
+"    const half4 w21 = read_imageh(w_img, smp, (int2)(wb_ + 28, (int)co4)); \\\n"
+"    const half4 w22 = read_imageh(w_img, smp, (int2)(wb_ + 32, (int)co4)); \\\n"
+"    const half4 r0_01 = w00 + w01, r0_12 = w01 + w02; \\\n"
+"    const half4 r1_01 = w10 + w11, r1_12 = w11 + w12; \\\n"
+"    const half4 r2_01 = w20 + w21, r2_12 = w21 + w22; \\\n"
+"    h00 = mad(w00, (half4)(tL.COMP), mad(r0_12, (half4)(tC.COMP), mad(w10 + w20, (half4)(mL.COMP), mad(r1_12 + r2_12, (half4)(mC.COMP), h00)))); \\\n"
+"    h01 = mad(r0_01, (half4)(tC.COMP), mad(w02, (half4)(tR.COMP), mad(r1_01 + r2_01, (half4)(mC.COMP), mad(w12 + w22, (half4)(mR.COMP), h01)))); \\\n"
+"    h10 = mad(w00 + w10, (half4)(mL.COMP), mad(r0_12 + r1_12, (half4)(mC.COMP), mad(w20, (half4)(bL.COMP), mad(r2_12, (half4)(bC.COMP), h10)))); \\\n"
+"    h11 = mad(r0_01 + r1_01, (half4)(mC.COMP), mad(w02 + w12, (half4)(mR.COMP), mad(r2_01, (half4)(bC.COMP), mad(w22, (half4)(bR.COMP), h11)))); \\\n"
+"} while (0)\n"
+"\n"
+"    for (uint ci4 = 0u; ci4 < C_in4; ci4++) {\n"
+"        const uint xbase = ci4 * sp;\n"
+"        smX[sy0][sx0] = ok_a ? f4_to_h4(x4[xbase + offa]) : (half4)(0.0h);\n"
+"        if (lid < 44u) smX[sy1][sx1] = ok_b ? f4_to_h4(x4[xbase + offb]) : (half4)(0.0h);\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"\n"
+"        const half4 tL = smX[ly + 0u][lx + 0u], tC = smX[ly + 0u][lx + 1u], tR = smX[ly + 0u][lx + 2u];\n"
+"        const half4 mL = smX[ly + 1u][lx + 0u], mC = smX[ly + 1u][lx + 1u], mR = smX[ly + 1u][lx + 2u];\n"
+"        const half4 bL = smX[ly + 2u][lx + 0u], bC = smX[ly + 2u][lx + 1u], bR = smX[ly + 2u][lx + 2u];\n"
+"        half4 h00 = (half4)(0.0h), h01 = h00, h10 = h00, h11 = h00;\n"
+"        Q4_UP2X_IMG_STEP(s0, 0u);\n"
+"        Q4_UP2X_IMG_STEP(s1, 1u);\n"
+"        Q4_UP2X_IMG_STEP(s2, 2u);\n"
+"        Q4_UP2X_IMG_STEP(s3, 3u);\n"
+"        a00 += convert_float4(h00); a01 += convert_float4(h01);\n"
+"        a10 += convert_float4(h10); a11 += convert_float4(h11);\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"#undef Q4_UP2X_IMG_STEP\n"
+"\n"
+"    if (ix < W && iy < H && co4 < C_out4) {\n"
+"        const uint H2 = H * 2u, W2 = W * 2u;\n"
+"        const uint row0 = co4 * (H2 * W2) + (iy * 2u) * W2 + ix * 2u;\n"
+"        y4[row0 + 0u]      = a00;\n"
+"        y4[row0 + 1u]      = a01;\n"
+"        y4[row0 + W2 + 0u] = a10;\n"
+"        y4[row0 + W2 + 1u] = a11;\n"
+"    }\n"
+"}\n"
+"#endif\n"
+"\n"
+"/* Fused Nearest-2x Upsample + 3x3 pad=1 Conv (BN=32 buffer-weight fallback when !has_img2d) */\n"
+"Q4_SG64 __kernel void k_vae_up2x_conv3x3_buf(\n"
+"    __global const float4 *x4,\n"
+"    __global const half4  *w_f16,\n"
+"    __global const float4 *bias4,\n"
+"    __global float4       *y4,\n"
+"    const uint C_in4,\n"
+"    const uint C_out4,\n"
+"    const uint H,\n"
+"    const uint W)\n"
+"{\n"
+"    const uint lx   = get_local_id(0);\n"
+"    const uint ly   = get_local_id(1);\n"
+"    const uint lid  = ly * 16u + lx;\n"
+"    const uint ix0  = get_group_id(0) * 16u;\n"
+"    const uint iy0  = get_group_id(1) * 4u;\n"
+"    const uint ix   = ix0 + lx;\n"
+"    const uint iy   = iy0 + ly;\n"
+"    const uint co4  = get_group_id(2);\n"
+"    const uint sp   = H * W;\n"
+"    const uint n_kb = (C_in4 + 3u) >> 2u;\n"
+"    const uint cb   = co4 >> 3u;\n"
+"    const uint ly_w = co4 & 7u;\n"
+"\n"
+"    __local half4 smX[6][18];\n"
+"\n"
+"    const uint sy0  = lid / 18u;\n"
+"    const uint sx0  = lid - sy0 * 18u;\n"
+"    const int  iya  = (int)iy0 + (int)sy0 - 1;\n"
+"    const int  ixa  = (int)ix0 + (int)sx0 - 1;\n"
+"    const int  ok_a = ((uint)iya < H && (uint)ixa < W);\n"
+"    const uint offa = ok_a ? ((uint)iya * W + (uint)ixa) : 0u;\n"
+"\n"
+"    const uint id1  = lid + 64u;\n"
+"    const uint sy1  = (lid < 44u) ? (id1 / 18u) : 0u;\n"
+"    const uint sx1  = (lid < 44u) ? (id1 - sy1 * 18u) : 0u;\n"
+"    const int  iyb  = (int)iy0 + (int)sy1 - 1;\n"
+"    const int  ixb  = (int)ix0 + (int)sx1 - 1;\n"
+"    const int  ok_b = (lid < 44u && (uint)iyb < H && (uint)ixb < W);\n"
+"    const uint offb = ok_b ? ((uint)iyb * W + (uint)ixb) : 0u;\n"
+"\n"
+"    float4 a00 = (co4 < C_out4) ? bias4[co4] : (float4)(0.0f);\n"
+"    float4 a01 = a00, a10 = a00, a11 = a00;\n"
+"\n"
+"#define Q4_UP2X_BUF_STEP(COMP, ISUB) do { \\\n"
+"    const uint wb_ = w_ci_base + (ISUB); \\\n"
+"    const half4 w00 = w_f16[wb_ + 0u * 128u]; const half4 w01 = w_f16[wb_ + 1u * 128u]; const half4 w02 = w_f16[wb_ + 2u * 128u]; \\\n"
+"    const half4 w10 = w_f16[wb_ + 3u * 128u]; const half4 w11 = w_f16[wb_ + 4u * 128u]; const half4 w12 = w_f16[wb_ + 5u * 128u]; \\\n"
+"    const half4 w20 = w_f16[wb_ + 6u * 128u]; const half4 w21 = w_f16[wb_ + 7u * 128u]; const half4 w22 = w_f16[wb_ + 8u * 128u]; \\\n"
+"    const half4 r0_01 = w00 + w01, r0_12 = w01 + w02; \\\n"
+"    const half4 r1_01 = w10 + w11, r1_12 = w11 + w12; \\\n"
+"    const half4 r2_01 = w20 + w21, r2_12 = w21 + w22; \\\n"
+"    h00 = mad(w00, (half4)(tL.COMP), mad(r0_12, (half4)(tC.COMP), mad(w10 + w20, (half4)(mL.COMP), mad(r1_12 + r2_12, (half4)(mC.COMP), h00)))); \\\n"
+"    h01 = mad(r0_01, (half4)(tC.COMP), mad(w02, (half4)(tR.COMP), mad(r1_01 + r2_01, (half4)(mC.COMP), mad(w12 + w22, (half4)(mR.COMP), h01)))); \\\n"
+"    h10 = mad(w00 + w10, (half4)(mL.COMP), mad(r0_12 + r1_12, (half4)(mC.COMP), mad(w20, (half4)(bL.COMP), mad(r2_12, (half4)(bC.COMP), h10)))); \\\n"
+"    h11 = mad(r0_01 + r1_01, (half4)(mC.COMP), mad(w02 + w12, (half4)(mR.COMP), mad(r2_01, (half4)(bC.COMP), mad(w22, (half4)(bR.COMP), h11)))); \\\n"
+"} while (0)\n"
+"\n"
+"    for (uint ci4 = 0u; ci4 < C_in4; ci4++) {\n"
+"        const uint xbase = ci4 * sp;\n"
+"        smX[sy0][sx0] = ok_a ? f4_to_h4(x4[xbase + offa]) : (half4)(0.0h);\n"
+"        if (lid < 44u) smX[sy1][sx1] = ok_b ? f4_to_h4(x4[xbase + offb]) : (half4)(0.0h);\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"\n"
+"        const half4 tL = smX[ly + 0u][lx + 0u], tC = smX[ly + 0u][lx + 1u], tR = smX[ly + 0u][lx + 2u];\n"
+"        const half4 mL = smX[ly + 1u][lx + 0u], mC = smX[ly + 1u][lx + 1u], mR = smX[ly + 1u][lx + 2u];\n"
+"        const half4 bL = smX[ly + 2u][lx + 0u], bC = smX[ly + 2u][lx + 1u], bR = smX[ly + 2u][lx + 2u];\n"
+"        const uint kb = ci4 >> 2u;\n"
+"        const uint ki = ci4 & 3u;\n"
+"        const uint w_ci_base = (cb * n_kb + kb) * (9u * 128u) + ki * 32u + ly_w * 4u;\n"
+"        half4 h00 = (half4)(0.0h), h01 = h00, h10 = h00, h11 = h00;\n"
+"        Q4_UP2X_BUF_STEP(s0, 0u);\n"
+"        Q4_UP2X_BUF_STEP(s1, 1u);\n"
+"        Q4_UP2X_BUF_STEP(s2, 2u);\n"
+"        Q4_UP2X_BUF_STEP(s3, 3u);\n"
+"        a00 += convert_float4(h00); a01 += convert_float4(h01);\n"
+"        a10 += convert_float4(h10); a11 += convert_float4(h11);\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    }\n"
+"#undef Q4_UP2X_BUF_STEP\n"
+"\n"
+"    if (ix < W && iy < H && co4 < C_out4) {\n"
+"        const uint H2 = H * 2u, W2 = W * 2u;\n"
+"        const uint row0 = co4 * (H2 * W2) + (iy * 2u) * W2 + ix * 2u;\n"
+"        y4[row0 + 0u]      = a00;\n"
+"        y4[row0 + 1u]      = a01;\n"
+"        y4[row0 + W2 + 0u] = a10;\n"
+"        y4[row0 + W2 + 1u] = a11;\n"
+"    }\n"
+"}\n";
+
+static const char k_vae_ocl_src_part3[] =
+"/* Buffer-path BN=32 Halo-LM Direct 3x3 Conv (fallback when !has_img2d) */\n"
 "Q4_SG64 __kernel void k_vae_conv3x3_nc4hw4(\n"
 "    __global const half4  *x_f16,\n"
 "    __global const half4  *w_f16,\n"
@@ -624,8 +1654,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    const uint W,\n"
 "    const int  has_res)\n"
 "{\n"
-"    const uint lx   = get_local_id(0);  /* 0..15 */\n"
-"    const uint ly   = get_local_id(1);  /* 0..7  */\n"
+"    const uint lx   = get_local_id(0);\n"
+"    const uint ly   = get_local_id(1);\n"
 "    const uint ox0  = get_group_id(0) * 16u;\n"
 "    const uint oy0  = get_group_id(1) * 4u;\n"
 "    const uint cb   = get_group_id(2);\n"
@@ -638,17 +1668,16 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    float4 a0 = (co4 < C_out4) ? bias4[co4] : (float4)(0.0f);\n"
 "    float4 a1 = a0, a2 = a0, a3 = a0;\n"
 "\n"
-"    const uint h_ki  = ly >> 1u;         /* 0..3 */\n"
-"    const uint h_sy0 = (ly & 1u) * 3u;   /* 0 or 3 */\n"
+"    const uint h_ki  = ly >> 1u;\n"
+"    const uint h_sy0 = (ly & 1u) * 3u;\n"
 "    const uint h_ox  = ox0 + lx;\n"
 "    const int  b_ok  = (ly < 4u && lx < 12u);\n"
-"    const uint b_sy  = lx >> 1u;         /* 0..5 */\n"
+"    const uint b_sy  = lx >> 1u;\n"
 "    const uint b_sx  = (lx & 1u) ? 17u : 0u;\n"
 "    const int  b_ix  = (int)ox0 + ((lx & 1u) ? 16 : -1);\n"
 "    const int  b_iy  = (int)oy0 + (int)b_sy - 1;\n"
 "\n"
 "    for (uint kb = 0u; kb < n_kb; kb++) {\n"
-"        /* Pass 1: 100% coalesced 16-wide interior halo (sx = 1..16, 0 integer divs!) */\n"
 "        const uint ci4_i = kb * 4u + h_ki;\n"
 "        const int  in_cx = (ci4_i < C_in4 && h_ox < W);\n"
 "        const uint xbase = ci4_i * sp;\n"
@@ -659,7 +1688,6 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            smX[h_ki][sy][lx + 1u] = (in_cx && iy >= 0 && iy < (int)H)\n"
 "                                   ? x_f16[xbase + (uint)iy * W + h_ox] : (half4)(0.0h);\n"
 "        }\n"
-"        /* Pass 2: left/right 1px border (sx = 0 and 17, 48 fibers, 0 integer divs!) */\n"
 "        if (b_ok) {\n"
 "            const uint ci4_b = kb * 4u + ly;\n"
 "            smX[ly][b_sy][b_sx] = (ci4_b < C_in4 && b_iy >= 0 && b_iy < (int)H && b_ix >= 0 && b_ix < (int)W)\n"
@@ -677,17 +1705,14 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            #pragma unroll\n"
 "            for (uint ki = 0u; ki < 4u; ki++) {\n"
 "                const uint kio = ki * 32u;\n"
-"                /* 6-load-for-4-output vertical sliding window (-50% LM traffic, +0 GPRs!) */\n"
 "                half4 r0 = smX[ki][0u][sx];\n"
 "                half4 r1 = smX[ki][1u][sx];\n"
 "                half4 r2 = smX[ki][2u][sx];\n"
 "                half4 r3 = smX[ki][3u][sx];\n"
 "                {\n"
 "                    const uint  wb = w_kx0 + kio;\n"
-"                    const half4 w0 = w_f16[wb + 0u];\n"
-"                    const half4 w1 = w_f16[wb + 1u];\n"
-"                    const half4 w2 = w_f16[wb + 2u];\n"
-"                    const half4 w3 = w_f16[wb + 3u];\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
 "                    h0 = mad(w3, (half4)(r0.s3), mad(w2, (half4)(r0.s2), mad(w1, (half4)(r0.s1), mad(w0, (half4)(r0.s0), h0))));\n"
 "                    h1 = mad(w3, (half4)(r1.s3), mad(w2, (half4)(r1.s2), mad(w1, (half4)(r1.s1), mad(w0, (half4)(r1.s0), h1))));\n"
 "                    h2 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h2))));\n"
@@ -696,10 +1721,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "                r0 = smX[ki][4u][sx];\n"
 "                {\n"
 "                    const uint  wb = w_kx1 + kio;\n"
-"                    const half4 w0 = w_f16[wb + 0u];\n"
-"                    const half4 w1 = w_f16[wb + 1u];\n"
-"                    const half4 w2 = w_f16[wb + 2u];\n"
-"                    const half4 w3 = w_f16[wb + 3u];\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
 "                    h0 = mad(w3, (half4)(r1.s3), mad(w2, (half4)(r1.s2), mad(w1, (half4)(r1.s1), mad(w0, (half4)(r1.s0), h0))));\n"
 "                    h1 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h1))));\n"
 "                    h2 = mad(w3, (half4)(r3.s3), mad(w2, (half4)(r3.s2), mad(w1, (half4)(r3.s1), mad(w0, (half4)(r3.s0), h2))));\n"
@@ -708,10 +1731,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "                r1 = smX[ki][5u][sx];\n"
 "                {\n"
 "                    const uint  wb = w_kx2 + kio;\n"
-"                    const half4 w0 = w_f16[wb + 0u];\n"
-"                    const half4 w1 = w_f16[wb + 1u];\n"
-"                    const half4 w2 = w_f16[wb + 2u];\n"
-"                    const half4 w3 = w_f16[wb + 3u];\n"
+"                    const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"                    const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
 "                    h0 = mad(w3, (half4)(r2.s3), mad(w2, (half4)(r2.s2), mad(w1, (half4)(r2.s1), mad(w0, (half4)(r2.s0), h0))));\n"
 "                    h1 = mad(w3, (half4)(r3.s3), mad(w2, (half4)(r3.s2), mad(w1, (half4)(r3.s1), mad(w0, (half4)(r3.s0), h1))));\n"
 "                    h2 = mad(w3, (half4)(r0.s3), mad(w2, (half4)(r0.s2), mad(w1, (half4)(r0.s1), mad(w0, (half4)(r0.s0), h2))));\n"
@@ -743,9 +1764,7 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    }\n"
 "}\n"
 "\n"
-"/* W >= 32, C_out4 == 1 Direct 3x3 6-Load-for-4-Output Horizontal Window Reuse (conv_out):\n"
-" * Eliminates 87.5% idle fibers (ly=1..7) on 512x512 / 1024x1024 RGBA/RGB output convs!\n"
-" * local={16,4,1} = 1 full Adreno Q4_SG64 wave, 0 LM, 0 barriers, exact same w_f16 layout! */\n"
+"/* Buffer-path W >= 32, C_out4 == 1 Direct 3x3 6-load-4-out Horizontal Window */\n"
 "Q4_SG64 __kernel void k_vae_conv3x3_nc4hw4_win6_w32(\n"
 "    __global const half4  *x_f16,\n"
 "    __global const half4  *w_f16,\n"
@@ -879,10 +1898,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            const half4 x2 = smX[ki][lx + 32u];\n"
 "            const half4 x3 = smX[ki][lx + 48u];\n"
 "            const uint  wb = w_kb + ki * 32u;\n"
-"            const half4 w0 = w_f16[wb + 0u];\n"
-"            const half4 w1 = w_f16[wb + 1u];\n"
-"            const half4 w2 = w_f16[wb + 2u];\n"
-"            const half4 w3 = w_f16[wb + 3u];\n"
+"            const half4 w0 = w_f16[wb + 0u], w1 = w_f16[wb + 1u];\n"
+"            const half4 w2 = w_f16[wb + 2u], w3 = w_f16[wb + 3u];\n"
 "            h0 = mad(w3, (half4)(x0.s3), mad(w2, (half4)(x0.s2), mad(w1, (half4)(x0.s1), mad(w0, (half4)(x0.s0), h0))));\n"
 "            h1 = mad(w3, (half4)(x1.s3), mad(w2, (half4)(x1.s2), mad(w1, (half4)(x1.s1), mad(w0, (half4)(x1.s0), h1))));\n"
 "            h2 = mad(w3, (half4)(x2.s3), mad(w2, (half4)(x2.s2), mad(w1, (half4)(x2.s1), mad(w0, (half4)(x2.s0), h2))));\n"
@@ -911,7 +1928,7 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    }\n"
 "}\n"
 "\n"
-"/* Coalesced NC4HW4 2x nearest upsample + FP32 -> half4 */\n"
+"/* Coalesced NC4HW4 2x nearest upsample + FP32 -> half4 (fallback when fused up2x disabled) */\n"
 "Q4_SG64 __kernel void k_vae_upsample2x_nc4hw4(\n"
 "    __global const float4 *x4,\n"
 "    __global half4        *y_f16,\n"
@@ -942,7 +1959,7 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    dst_row[p * N_c4 + c4] = src_nc4[c4 * S + p];\n"
 "}\n"
 "\n"
-"/* Fast 2-query/WG coalesced online FlashAttention for mid_block.attentions.0 */\n"
+"/* Fast 2-query/WG coalesced online FlashAttention with folded log2(e) native_exp2 SFU */\n"
 "Q4_SG64 __kernel void k_vae_mid_attn_nc4hw4(\n"
 "    __global const float4 *qkv_row,\n"
 "    __global half4        *out_nc4_f16,\n"
@@ -953,12 +1970,13 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    const uint qi0   = get_group_id(0) * 2u;\n"
 "    const uint qi1   = (qi0 + 1u < S) ? (qi0 + 1u) : qi0;\n"
 "    const int  has_1 = (qi0 + 1u < S);\n"
-"    const uint lid   = get_local_id(0); /* 0..63 */\n"
+"    const uint lid   = get_local_id(0);\n"
 "    const uint c4_a  = lid;\n"
 "    const uint c4_b  = lid + 64u;\n"
 "    const int  has_a = (c4_a < C4);\n"
 "    const int  has_b = (c4_b < C4);\n"
 "    const uint rstr  = 3u * C4;\n"
+"    const float scale_l2 = scale * 1.4426950408889634f;\n"
 "\n"
 "    __local float sm0[64];\n"
 "    __local float sm1[64];\n"
@@ -991,8 +2009,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            for (uint sg = 0u; sg < nsg; sg++) { s0 += sm0[sg]; s1 += sm1[sg]; }\n"
 "            barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        }\n"
-"        float sc0 = s0 * scale;\n"
-"        float sc1 = s1 * scale;\n"
+"        float sc0 = s0 * scale_l2;\n"
+"        float sc1 = s1 * scale_l2;\n"
 "#else\n"
 "        sm0[lid] = d0; sm1[lid] = d1;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
@@ -1000,18 +2018,18 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "            if (lid < st) { sm0[lid] += sm0[lid + st]; sm1[lid] += sm1[lid + st]; }\n"
 "            barrier(CLK_LOCAL_MEM_FENCE);\n"
 "        }\n"
-"        float sc0 = sm0[0] * scale;\n"
-"        float sc1 = sm1[0] * scale;\n"
+"        float sc0 = sm0[0] * scale_l2;\n"
+"        float sc1 = sm1[0] * scale_l2;\n"
 "        barrier(CLK_LOCAL_MEM_FENCE);\n"
 "#endif\n"
 "        float m0n = (ki == 0u) ? sc0 : fmax(m0, sc0);\n"
-"        float a0  = (ki == 0u) ? 0.0f : exp(m0 - m0n);\n"
-"        float p0  = exp(sc0 - m0n);\n"
+"        float a0  = (ki == 0u) ? 0.0f : native_exp2(m0 - m0n);\n"
+"        float p0  = native_exp2(sc0 - m0n);\n"
 "        l0 = mad(l0, a0, p0); m0 = m0n;\n"
 "\n"
 "        float m1n = (ki == 0u) ? sc1 : fmax(m1, sc1);\n"
-"        float a1  = (ki == 0u) ? 0.0f : exp(m1 - m1n);\n"
-"        float p1  = exp(sc1 - m1n);\n"
+"        float a1  = (ki == 0u) ? 0.0f : native_exp2(m1 - m1n);\n"
+"        float p1  = native_exp2(sc1 - m1n);\n"
 "        l1 = mad(l1, a1, p1); m1 = m1n;\n"
 "\n"
 "        const uint vb = ki * rstr + 2u * C4;\n"
@@ -1022,8 +2040,8 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "        o1a = mad(o1a, (float4)(a1), va  * (float4)(p1));\n"
 "        o1b = mad(o1b, (float4)(a1), vbv * (float4)(p1));\n"
 "    }\n"
-"    const float il0 = (l0 > 1.0e-30f) ? (1.0f / l0) : 0.0f;\n"
-"    const float il1 = (l1 > 1.0e-30f) ? (1.0f / l1) : 0.0f;\n"
+"    const float il0 = (l0 > 1.0e-30f) ? native_recip(l0) : 0.0f;\n"
+"    const float il1 = (l1 > 1.0e-30f) ? native_recip(l1) : 0.0f;\n"
 "    if (has_a) out_nc4_f16[c4_a * S + qi0] = f4_to_h4(o0a * (float4)(il0));\n"
 "    if (has_b) out_nc4_f16[c4_b * S + qi0] = f4_to_h4(o0b * (float4)(il0));\n"
 "    if (has_1) {\n"
@@ -1032,8 +2050,7 @@ static const char k_vae_nc4hw4_ocl_src[] =
 "    }\n"
 "}\n"
 "\n"
-"/* Final NC4HW4 float4 [1, H, W] -> NCHW FP32 [out_ch (3 or 4), H, W]\n"
-" * NOTE: NEVER silently converts NaNs to 0.0 so host audit fails closed! */\n"
+"/* Final NC4HW4 float4 [1, H, W] -> NCHW FP32 [out_ch (3 or 4), H, W] (NaN-preserving!) */\n"
 "Q4_SG64 __kernel void k_vae_nc4hw4_to_nchw_out(\n"
 "    __global const float4 *x4,\n"
 "    __global float        *y_nchw,\n"
@@ -1060,25 +2077,42 @@ typedef struct ocl_vae_ctx {
     ocl_api_t         cl;
     ocl_context       ctx;
     ocl_command_queue q;
+    ocl_command_queue q_rec;
     ocl_program       prog;
     ocl_kernel        k_in_pack;
+    ocl_kernel        k_in_pack_img2d;
     ocl_kernel        k_f32_to_f16;
+    ocl_kernel        k_f32_to_img2d;
     ocl_kernel        k_wan_rms;
+    ocl_kernel        k_wan_rms_img2d;
     ocl_kernel        k_gn32_part;
     ocl_kernel        k_gn32_merge;
     ocl_kernel        k_gn32_apply;
+    ocl_kernel        k_gn32_apply_img2d;
     ocl_kernel        k_conv1x1;
     ocl_kernel        k_conv3x3;
     ocl_kernel        k_conv3x3_w32_co1;
+    ocl_kernel        k_conv3x3_img2d_2x4;
+    ocl_kernel        k_conv3x3_img2d_1x4;
+    ocl_kernel        k_conv3x3_bufx_wimg_2x4;
     ocl_kernel        k_up2x;
+    ocl_kernel        k_up2x_conv3x3_img2d;
+    ocl_kernel        k_up2x_conv3x3_buf;
     ocl_kernel        k_qkv_row;
     ocl_kernel        k_mid_attn;
     ocl_kernel        k_out_nchw;
     uint32_t          max_cu;
     uint32_t          max_wg;
     uint32_t          wave_sz;
+    uint32_t          max_img2d_w;
+    uint32_t          max_img2d_h;
+    uint32_t          rec_max_size;
     uint64_t          max_mem_alloc_bytes;
     uint64_t          global_mem_bytes;
+    bool              has_img2d;
+    bool              has_fused_up2x;
+    bool              has_recordable;
+    bool              has_qperf_fn;
     bool              cache_hit;
     bool              prof_on;
 } ocl_vae_ctx_t;
@@ -1098,25 +2132,77 @@ bool q4_img_ocl_alloc_within_limits(uint64_t single_buf_bytes,
     return true;
 }
 
+static void ocl_set_perf_hint(ocl_vae_ctx_t *o, ocl_uint hint) {
+    if (o && o->has_qperf_fn && o->cl.SetPerfHintQCOM && o->ctx) {
+        (void)o->cl.SetPerfHintQCOM(o->ctx, hint);
+    }
+}
+
+static ocl_mem ocl_create_buf_opt(ocl_vae_ctx_t *o, ocl_bitfield flags,
+                                  size_t bytes, void *host_ptr, ocl_int *out_err) {
+    ocl_int err = OCL_SUCCESS;
+    ocl_mem m = o->cl.CreateBuffer(o->ctx, flags, bytes, host_ptr, &err);
+    if ((!m || err != OCL_SUCCESS) &&
+        (flags & (OCL_MEM_HOST_NO_ACCESS | OCL_MEM_HOST_WRITE_ONLY | OCL_MEM_HOST_READ_ONLY)) != 0ULL) {
+        const ocl_bitfield base_flags = flags & ~(OCL_MEM_HOST_NO_ACCESS |
+                                                  OCL_MEM_HOST_WRITE_ONLY |
+                                                  OCL_MEM_HOST_READ_ONLY);
+        m = o->cl.CreateBuffer(o->ctx, base_flags, bytes, host_ptr, &err);
+    }
+    if (out_err) *out_err = err;
+    return m;
+}
+
+static ocl_mem ocl_create_img2d_opt(ocl_vae_ctx_t *o, ocl_bitfield flags,
+                                    size_t w, size_t h, void *host_ptr, ocl_int *out_err) {
+    if (!o->cl.CreateImage || w == 0u || h == 0u) {
+        if (out_err) *out_err = -1;
+        return NULL;
+    }
+    ocl_image_format_t fmt = { OCL_RGBA, OCL_HALF_FLOAT };
+    ocl_image_desc_t   desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.image_type   = OCL_MEM_OBJECT_IMAGE2D;
+    desc.image_width  = w;
+    desc.image_height = h;
+    ocl_int err = OCL_SUCCESS;
+    ocl_mem m = o->cl.CreateImage(o->ctx, flags, &fmt, &desc, host_ptr, &err);
+    if ((!m || err != OCL_SUCCESS) && (flags & OCL_MEM_HOST_NO_ACCESS) != 0ULL) {
+        m = o->cl.CreateImage(o->ctx, flags & ~OCL_MEM_HOST_NO_ACCESS, &fmt, &desc, host_ptr, &err);
+    }
+    if (out_err) *out_err = err;
+    return m;
+}
+
 static void ocl_ctx_destroy(ocl_vae_ctx_t *o) {
     if (!o) return;
     if (o->cl.dl) {
-        if (o->k_in_pack)         o->cl.ReleaseKernel(o->k_in_pack);
-        if (o->k_f32_to_f16)      o->cl.ReleaseKernel(o->k_f32_to_f16);
-        if (o->k_wan_rms)         o->cl.ReleaseKernel(o->k_wan_rms);
-        if (o->k_gn32_part)       o->cl.ReleaseKernel(o->k_gn32_part);
-        if (o->k_gn32_merge)      o->cl.ReleaseKernel(o->k_gn32_merge);
-        if (o->k_gn32_apply)      o->cl.ReleaseKernel(o->k_gn32_apply);
-        if (o->k_conv1x1)         o->cl.ReleaseKernel(o->k_conv1x1);
-        if (o->k_conv3x3)         o->cl.ReleaseKernel(o->k_conv3x3);
-        if (o->k_conv3x3_w32_co1) o->cl.ReleaseKernel(o->k_conv3x3_w32_co1);
-        if (o->k_up2x)            o->cl.ReleaseKernel(o->k_up2x);
-        if (o->k_qkv_row)         o->cl.ReleaseKernel(o->k_qkv_row);
-        if (o->k_mid_attn)        o->cl.ReleaseKernel(o->k_mid_attn);
-        if (o->k_out_nchw)        o->cl.ReleaseKernel(o->k_out_nchw);
-        if (o->prog)         o->cl.ReleaseProgram(o->prog);
-        if (o->q)            o->cl.ReleaseCommandQueue(o->q);
-        if (o->ctx)          o->cl.ReleaseContext(o->ctx);
+        if (o->k_in_pack)               o->cl.ReleaseKernel(o->k_in_pack);
+        if (o->k_in_pack_img2d)         o->cl.ReleaseKernel(o->k_in_pack_img2d);
+        if (o->k_f32_to_f16)            o->cl.ReleaseKernel(o->k_f32_to_f16);
+        if (o->k_f32_to_img2d)          o->cl.ReleaseKernel(o->k_f32_to_img2d);
+        if (o->k_wan_rms)               o->cl.ReleaseKernel(o->k_wan_rms);
+        if (o->k_wan_rms_img2d)         o->cl.ReleaseKernel(o->k_wan_rms_img2d);
+        if (o->k_gn32_part)             o->cl.ReleaseKernel(o->k_gn32_part);
+        if (o->k_gn32_merge)            o->cl.ReleaseKernel(o->k_gn32_merge);
+        if (o->k_gn32_apply)            o->cl.ReleaseKernel(o->k_gn32_apply);
+        if (o->k_gn32_apply_img2d)      o->cl.ReleaseKernel(o->k_gn32_apply_img2d);
+        if (o->k_conv1x1)               o->cl.ReleaseKernel(o->k_conv1x1);
+        if (o->k_conv3x3)               o->cl.ReleaseKernel(o->k_conv3x3);
+        if (o->k_conv3x3_w32_co1)       o->cl.ReleaseKernel(o->k_conv3x3_w32_co1);
+        if (o->k_conv3x3_img2d_2x4)     o->cl.ReleaseKernel(o->k_conv3x3_img2d_2x4);
+        if (o->k_conv3x3_img2d_1x4)     o->cl.ReleaseKernel(o->k_conv3x3_img2d_1x4);
+        if (o->k_conv3x3_bufx_wimg_2x4) o->cl.ReleaseKernel(o->k_conv3x3_bufx_wimg_2x4);
+        if (o->k_up2x)                  o->cl.ReleaseKernel(o->k_up2x);
+        if (o->k_up2x_conv3x3_img2d)    o->cl.ReleaseKernel(o->k_up2x_conv3x3_img2d);
+        if (o->k_up2x_conv3x3_buf)      o->cl.ReleaseKernel(o->k_up2x_conv3x3_buf);
+        if (o->k_qkv_row)               o->cl.ReleaseKernel(o->k_qkv_row);
+        if (o->k_mid_attn)              o->cl.ReleaseKernel(o->k_mid_attn);
+        if (o->k_out_nchw)              o->cl.ReleaseKernel(o->k_out_nchw);
+        if (o->prog)                    o->cl.ReleaseProgram(o->prog);
+        if (o->q_rec)                   o->cl.ReleaseCommandQueue(o->q_rec);
+        if (o->q)                       o->cl.ReleaseCommandQueue(o->q);
+        if (o->ctx)                     o->cl.ReleaseContext(o->ctx);
         dlclose(o->cl.dl);
     }
     memset(o, 0, sizeof(*o));
@@ -1195,17 +2281,12 @@ bool q4_img_ocl_resolve_cache_dir_for_file(const char *pack_path,
         return (n > 0 && (size_t)n < out_cap);
     }
 
-    /* Only accept TMPDIR if it is an app-private, uid-owned, non-world/group-writable dir
-     * (never /tmp, /var/tmp, or /data/local/tmp). */
     const char *td = getenv("TMPDIR");
     if (td && td[0] && ocl_dir_is_private(td, false)) {
         int n = snprintf(out_dir, out_cap, "%s", td);
         return (n > 0 && (size_t)n < out_cap);
     }
 
-    /* Sibling private cache directory next to the VAE .q4img (mirrors verify-cache policy):
-     * enables persistent on-disk OpenCL binary caching for AutoencoderKLFlux2 & WanVAE
-     * even when HARMONY_OCL_CACHE_DIR / TMPDIR are unset, while strictly rejecting shared tmp. */
     if (pack_path && pack_path[0]) {
         const char *slash = strrchr(pack_path, '/');
         if (slash && slash > pack_path) {
@@ -1233,13 +2314,15 @@ bool q4_img_ocl_resolve_cache_dir(char *out_dir, size_t out_cap) {
     return q4_img_ocl_resolve_cache_dir_for_file(NULL, out_dir, out_cap, false);
 }
 
-static void ocl_compute_meta_sha256(const char *src, size_t slen,
+static void ocl_compute_meta_sha256(const char *const *srcs, const size_t *lens, uint32_t n_srcs,
                                     const char *dev_name, const char *build_opts,
                                     uint8_t out_sha[32]) {
     static const uint8_t sep = 0u;
     q4_img_sha256_ctx_t ctx;
     q4_img_sha256_init(&ctx);
-    q4_img_sha256_update(&ctx, src, slen);
+    for (uint32_t i = 0u; i < n_srcs; i++) {
+        q4_img_sha256_update(&ctx, srcs[i], lens[i]);
+    }
     q4_img_sha256_update(&ctx, &sep, 1u);
     q4_img_sha256_update(&ctx, dev_name, strlen(dev_name));
     q4_img_sha256_update(&ctx, &sep, 1u);
@@ -1326,8 +2409,6 @@ static ocl_program ocl_try_load_cached_prog(const ocl_api_t *cl, ocl_context ctx
         if (prog) cl->ReleaseProgram(prog);
         return NULL;
     }
-    /* Precompiled binaries already embed build_opts (authenticated via meta_sha256);
-     * try empty options first because Adreno rejects -D / -cl-std flags on some binaries. */
     if (cl->BuildProgram(prog, 1u, &dev, NULL, NULL, NULL) != OCL_SUCCESS &&
         cl->BuildProgram(prog, 1u, &dev, build_opts, NULL, NULL) != OCL_SUCCESS) {
         cl->ReleaseProgram(prog);
@@ -1382,8 +2463,15 @@ static void ocl_try_save_cached_prog(const ocl_api_t *cl, ocl_program prog,
 
 static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     memset(o, 0, sizeof(*o));
-    const char *pf = getenv("Q4_OCL_PROF");
-    o->prof_on = (pf && pf[0] == '1');
+    const char *pf      = getenv("Q4_OCL_PROF");
+    const char *no_img  = getenv("Q4_OCL_NO_IMG2D");
+    const char *no_up2x = getenv("Q4_OCL_NO_FUSED_UP2X");
+    const char *no_rec  = getenv("Q4_OCL_NO_RECORDABLE");
+    o->prof_on          = (pf && pf[0] == '1');
+    const bool env_no_img  = (no_img  && no_img[0]  == '1');
+    const bool env_no_up2x = (no_up2x && no_up2x[0] == '1');
+    const bool env_no_rec  = (no_rec  && no_rec[0]  == '1');
+
     if (!ocl_load_api(&o->cl)) return false;
 
     ocl_platform_id plats[4];
@@ -1402,6 +2490,7 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
         }
     }
     if (!dev) { ocl_ctx_destroy(o); return false; }
+    ocl_resolve_qcom_ext_fns(&o->cl, chosen_plat);
 
     char ext_buf[4096], dev_name[256], cl_c_ver[128];
     memset(ext_buf, 0, sizeof(ext_buf));
@@ -1419,20 +2508,39 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
                               strstr(cl_c_ver, "OpenCL C 3.") != NULL);
     const bool has_subgrp  = (has_cl2 && strstr(ext_buf, "cl_khr_subgroups") != NULL);
     const bool has_qperf   = (strstr(ext_buf, "cl_qcom_perf_hint") != NULL);
+    const bool has_qrec    = (strstr(ext_buf, "cl_qcom_recordable_queues") != NULL);
 
     ocl_uint  max_cu    = 0u;
     size_t    max_wg    = 0u;
     ocl_ulong max_alloc = 0ULL;
     ocl_ulong glob_mem  = 0ULL;
+    ocl_bool  img_sup   = 0u;
+    size_t    img_mw    = 0u;
+    size_t    img_mh    = 0u;
+    ocl_uint  rec_max   = 0u;
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_COMPUTE_UNITS, sizeof(max_cu), &max_cu, NULL);
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_alloc), &max_alloc, NULL);
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_GLOBAL_MEM_SIZE, sizeof(glob_mem), &glob_mem, NULL);
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_IMAGE_SUPPORT, sizeof(img_sup), &img_sup, NULL);
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_IMAGE2D_MAX_WIDTH, sizeof(img_mw), &img_mw, NULL);
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_IMAGE2D_MAX_HEIGHT, sizeof(img_mh), &img_mh, NULL);
+    if (has_qrec) {
+        (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_RECORDABLE_MAX_QCOM, sizeof(rec_max), &rec_max, NULL);
+    }
+
     o->max_cu              = (max_cu > 0u) ? max_cu : 12u;
     o->max_wg              = (max_wg >= 64u && max_wg <= 4096u) ? (uint32_t)max_wg : 256u;
     o->wave_sz             = has_qcom_sg ? 64u : 32u;
     o->max_mem_alloc_bytes = (uint64_t)max_alloc;
     o->global_mem_bytes    = (uint64_t)glob_mem;
+    o->max_img2d_w         = (img_mw > 0u && img_mw <= 65536u) ? (uint32_t)img_mw : 16384u;
+    o->max_img2d_h         = (img_mh > 0u && img_mh <= 65536u) ? (uint32_t)img_mh : 16384u;
+    o->has_img2d           = (!env_no_img && img_sup != 0u && o->cl.CreateImage != NULL &&
+                              o->max_img2d_w >= 4608u && o->max_img2d_h >= 1024u);
+    o->has_fused_up2x      = !env_no_up2x;
+    o->has_qperf_fn        = (has_qperf && o->cl.SetPerfHintQCOM != NULL);
+    o->rec_max_size        = (rec_max > 0u) ? rec_max : 64u;
 
     intptr_t props[8];
     int pi = 0;
@@ -1440,9 +2548,9 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     props[pi++] = (intptr_t)chosen_plat;
     if (has_qperf) {
         props[pi++] = OCL_CONTEXT_PERF_HINT_QCOM;
-        props[pi++] = OCL_PERF_HINT_HIGH_QCOM;
+        props[pi++] = (intptr_t)OCL_PERF_HINT_HIGH_QCOM;
         props[pi++] = OCL_CONTEXT_PRIORITY_HINT_QCOM;
-        props[pi++] = OCL_PRIORITY_HINT_HIGH_QCOM;
+        props[pi++] = (intptr_t)OCL_PRIORITY_HINT_HIGH_QCOM;
     }
     props[pi++] = 0;
 
@@ -1456,17 +2564,34 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     o->q = o->cl.CreateCommandQueue(o->ctx, dev, 0ULL, &err);
     if (!o->q || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
 
-    char build_opts[192];
+    if (!env_no_rec && has_qrec &&
+        o->cl.NewRecordingQCOM && o->cl.EndRecordingQCOM &&
+        o->cl.ReleaseRecordingQCOM && o->cl.EnqueueRecordingQCOM &&
+        o->cl.EnqueueWriteBuffer) {
+        ocl_int rerr = OCL_SUCCESS;
+        o->q_rec = o->cl.CreateCommandQueue(o->ctx, dev, OCL_QUEUE_RECORDABLE_QCOM, &rerr);
+        if (o->q_rec && rerr == OCL_SUCCESS) {
+            o->has_recordable = true;
+        } else {
+            if (o->q_rec) o->cl.ReleaseCommandQueue(o->q_rec);
+            o->q_rec = NULL;
+        }
+    }
+
+    const char *srcs[3] = { k_vae_ocl_src_part1, k_vae_ocl_src_part2, k_vae_ocl_src_part3 };
+    const size_t lens[3] = { strlen(srcs[0]), strlen(srcs[1]), strlen(srcs[2]) };
+
+    char build_opts[256];
     const bool try_sg_reduce = (has_qcom_sg && has_subgrp);
-    snprintf(build_opts, sizeof(build_opts), "%s-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s%s",
+    snprintf(build_opts, sizeof(build_opts),
+             "%s-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s%s%s",
              try_sg_reduce ? "-cl-std=CL2.0 " : "",
              has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "",
-             try_sg_reduce ? " -DQ4_USE_SG64_REDUCE" : "");
+             try_sg_reduce ? " -DQ4_USE_SG64_REDUCE" : "",
+             o->has_img2d ? " -DQ4_USE_IMG2D" : "");
 
-    const char *src = k_vae_nc4hw4_ocl_src;
-    const size_t slen = strlen(src);
     uint8_t meta_sha[32];
-    ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
+    ocl_compute_meta_sha256(srcs, lens, 3u, dev_name, build_opts, meta_sha);
     char cache_path[512];
     bool has_cache_path = ocl_build_cache_path(pack_path, meta_sha, true, cache_path, sizeof(cache_path));
 
@@ -1476,15 +2601,17 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     if (o->prog) {
         o->cache_hit = true;
     } else {
-        o->prog = o->cl.CreateProgramWithSource(o->ctx, 1u, &src, &slen, &err);
+        o->prog = o->cl.CreateProgramWithSource(o->ctx, 3u, srcs, lens, &err);
         if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
         err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
         if (err != OCL_SUCCESS && try_sg_reduce) {
             o->cl.ReleaseProgram(o->prog);
             o->prog = NULL;
-            snprintf(build_opts, sizeof(build_opts), "-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s",
-                     has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "");
-            ocl_compute_meta_sha256(src, slen, dev_name, build_opts, meta_sha);
+            snprintf(build_opts, sizeof(build_opts),
+                     "-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s%s",
+                     has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "",
+                     o->has_img2d ? " -DQ4_USE_IMG2D" : "");
+            ocl_compute_meta_sha256(srcs, lens, 3u, dev_name, build_opts, meta_sha);
             has_cache_path = ocl_build_cache_path(pack_path, meta_sha, true, cache_path, sizeof(cache_path));
             o->prog = has_cache_path
                     ? ocl_try_load_cached_prog(&o->cl, o->ctx, dev, cache_path, meta_sha, build_opts)
@@ -1493,16 +2620,30 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
                 o->cache_hit = true;
                 err = OCL_SUCCESS;
             } else {
-                o->prog = o->cl.CreateProgramWithSource(o->ctx, 1u, &src, &slen, &err);
+                o->prog = o->cl.CreateProgramWithSource(o->ctx, 3u, srcs, lens, &err);
                 if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
                 err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
             }
+        }
+        if (err != OCL_SUCCESS && o->has_img2d) {
+            /* Graceful fallback: retry without image2d_t if driver rejects read_imageh/write_imageh */
+            o->cl.ReleaseProgram(o->prog);
+            o->prog = NULL;
+            o->has_img2d = false;
+            snprintf(build_opts, sizeof(build_opts),
+                     "-cl-mad-enable -cl-unsafe-math-optimizations -cl-no-signed-zeros%s",
+                     has_qcom_sg ? " -DQ4_USE_QCOM_SG64" : "");
+            ocl_compute_meta_sha256(srcs, lens, 3u, dev_name, build_opts, meta_sha);
+            has_cache_path = ocl_build_cache_path(pack_path, meta_sha, true, cache_path, sizeof(cache_path));
+            o->prog = o->cl.CreateProgramWithSource(o->ctx, 3u, srcs, lens, &err);
+            if (!o->prog || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; }
+            err = o->cl.BuildProgram(o->prog, 1u, &dev, build_opts, NULL, NULL);
         }
         if (err != OCL_SUCCESS) {
             char blog[2048];
             memset(blog, 0, sizeof(blog));
             (void)o->cl.GetProgramBuildInfo(o->prog, dev, OCL_PROGRAM_BUILD_LOG, sizeof(blog) - 1u, blog, NULL);
-            fprintf(stderr, "[q4-img] OpenCL v6 VAE build failed (err=%d): %.512s\n", err, blog);
+            fprintf(stderr, "[q4-img] OpenCL v10 VAE build failed (err=%d): %.512s\n", err, blog);
             ocl_ctx_destroy(o);
             return false;
         }
@@ -1515,36 +2656,52 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     o->field = o->cl.CreateKernel(o->prog, name, &err);          \
     if (!o->field || err != OCL_SUCCESS) { ocl_ctx_destroy(o); return false; } \
 } while (0)
-    MK_K(k_in_pack,    "k_vae_nchw_to_nc4hw4_f16");
-    MK_K(k_f32_to_f16, "k_vae_f32_to_f16");
-    MK_K(k_wan_rms,    "k_wan_rmsnorm_silu_nc4hw4");
-    MK_K(k_gn32_part,  "k_flux2_gn32_part_nc4hw4");
-    MK_K(k_gn32_merge, "k_flux2_gn32_merge_nc4hw4");
-    MK_K(k_gn32_apply, "k_flux2_gn32_apply_nc4hw4");
-    MK_K(k_conv1x1,         "k_vae_conv1x1_nc4hw4");
-    MK_K(k_conv3x3,         "k_vae_conv3x3_nc4hw4");
-    MK_K(k_conv3x3_w32_co1, "k_vae_conv3x3_nc4hw4_win6_w32");
-    MK_K(k_up2x,            "k_vae_upsample2x_nc4hw4");
-    MK_K(k_qkv_row,    "k_vae_qkv_nc4_to_row");
-    MK_K(k_mid_attn,   "k_vae_mid_attn_nc4hw4");
-    MK_K(k_out_nchw,   "k_vae_nc4hw4_to_nchw_out");
+    MK_K(k_in_pack,            "k_vae_nchw_to_nc4hw4_f16");
+    MK_K(k_f32_to_f16,         "k_vae_f32_to_f16");
+    MK_K(k_wan_rms,            "k_wan_rmsnorm_silu_nc4hw4");
+    MK_K(k_gn32_part,          "k_flux2_gn32_part_nc4hw4");
+    MK_K(k_gn32_merge,         "k_flux2_gn32_merge_nc4hw4");
+    MK_K(k_gn32_apply,         "k_flux2_gn32_apply_nc4hw4");
+    MK_K(k_conv1x1,            "k_vae_conv1x1_nc4hw4");
+    MK_K(k_conv3x3,            "k_vae_conv3x3_nc4hw4");
+    MK_K(k_conv3x3_w32_co1,    "k_vae_conv3x3_nc4hw4_win6_w32");
+    MK_K(k_up2x,               "k_vae_upsample2x_nc4hw4");
+    MK_K(k_up2x_conv3x3_buf,   "k_vae_up2x_conv3x3_buf");
+    MK_K(k_qkv_row,            "k_vae_qkv_nc4_to_row");
+    MK_K(k_mid_attn,           "k_vae_mid_attn_nc4hw4");
+    MK_K(k_out_nchw,           "k_vae_nc4hw4_to_nchw_out");
+    if (o->has_img2d) {
+        MK_K(k_in_pack_img2d,         "k_vae_nchw_to_img2d_f16");
+        MK_K(k_f32_to_img2d,          "k_vae_f32_to_img2d");
+        MK_K(k_wan_rms_img2d,         "k_wan_rmsnorm_silu_img2d");
+        MK_K(k_gn32_apply_img2d,      "k_flux2_gn32_apply_img2d");
+        MK_K(k_conv3x3_img2d_2x4,     "k_vae_conv3x3_img2d_2x4");
+        MK_K(k_conv3x3_img2d_1x4,     "k_vae_conv3x3_img2d_1x4");
+        MK_K(k_conv3x3_bufx_wimg_2x4, "k_vae_conv3x3_bufx_wimg_2x4");
+        MK_K(k_up2x_conv3x3_img2d,    "k_vae_up2x_conv3x3_img2d");
+    }
 #undef MK_K
+
+    /* Step GPU down to NORMAL perf hint while idle between generations */
+    ocl_set_perf_hint(o, OCL_PERF_HINT_NORMAL_QCOM);
     return true;
 }
 
-/* ---- 8-Thread Parallel BN=32 Weight Packing & Upload Helpers ---- */
+/* ---- 8-Thread Parallel Weight Packing (image2d_t for 3x3, BN=32 buf for 1x1 / fallback) ---- */
 typedef struct ocl_conv_w {
-    ocl_mem  w_f16;
+    ocl_mem  w_f16;     /* Non-NULL for 1x1 or !has_img2d 3x3 */
+    ocl_mem  w_img;     /* Non-NULL image2d_t for 3x3 when has_img2d */
     ocl_mem  b_f32;
-    uint32_t c_out;     /* logical channels */
-    uint32_t c_out4;    /* ceil(c_out / 4) */
-    uint32_t c_in4;     /* ceil(c_in / 4) */
+    uint32_t c_out;
+    uint32_t c_out4;
+    uint32_t c_in4;
     uint32_t k_h;
 } ocl_conv_w_t;
 
 static void ocl_free_conv(ocl_vae_ctx_t *o, ocl_conv_w_t *cw) {
     if (!cw) return;
     if (cw->w_f16) o->cl.ReleaseMemObject(cw->w_f16);
+    if (cw->w_img) o->cl.ReleaseMemObject(cw->w_img);
     if (cw->b_f32) o->cl.ReleaseMemObject(cw->b_f32);
     memset(cw, 0, sizeof(*cw));
 }
@@ -1567,7 +2724,7 @@ static ocl_mem ocl_upload_vec_bf16_as_f32_pad(ocl_vae_ctx_t *o, const q4_img_fil
     for (uint32_t i = 0u; i < len; i++) f32[i] = q4_img_bf16_to_f32(raw[i]);
     free(raw);
     ocl_int err = OCL_SUCCESS;
-    ocl_mem m = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
+    ocl_mem m = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR | OCL_MEM_HOST_NO_ACCESS,
                                    (size_t)pad_len * sizeof(float), f32, &err);
     free(f32);
     return (err == OCL_SUCCESS) ? m : NULL;
@@ -1584,7 +2741,6 @@ typedef struct ocl_pack_w_job {
     uint32_t        n_kb;
 } ocl_pack_w_job_t;
 
-/* Pack [C_out, C_in, k_t, k_h, k_w] BF16 -> [n_cb, n_kb, n_taps, 4_ki, 8_ly, 4_isub, 4_co] FP16 (BN=32) */
 static void ocl_pack_w_worker(void *arg, uint32_t tid, uint32_t nt) {
     const ocl_pack_w_job_t *j = (const ocl_pack_w_job_t *)arg;
     const uint32_t cb0 = (j->n_cb * tid) / nt;
@@ -1619,6 +2775,46 @@ static void ocl_pack_w_worker(void *arg, uint32_t tid, uint32_t nt) {
     }
 }
 
+typedef struct ocl_pack_wimg_job {
+    const uint16_t *raw;
+    uint16_t       *wpk;
+    uint32_t        c_out;
+    uint32_t        c_in;
+    uint32_t        c_out4;
+    uint32_t        c_in4;
+    uint32_t        k_t;
+    uint32_t        img_w;
+} ocl_pack_wimg_job_t;
+
+/* Pack 3x3 BF16 weights -> image2d_t [width = c_in4 * 36, height = c_out4] RGBA FP16 */
+static void ocl_pack_wimg_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const ocl_pack_wimg_job_t *j = (const ocl_pack_wimg_job_t *)arg;
+    const uint32_t r0 = (j->c_out4 * tid) / nt;
+    const uint32_t r1 = (j->c_out4 * (tid + 1u)) / nt;
+    const size_t kt_taps = (size_t)j->k_t * 9u;
+    const size_t last_t  = (size_t)(j->k_t - 1u) * 9u;
+
+    for (uint32_t co4 = r0; co4 < r1; co4++) {
+        for (uint32_t ci4 = 0u; ci4 < j->c_in4; ci4++) {
+            for (uint32_t tap = 0u; tap < 9u; tap++) {
+                for (uint32_t isub = 0u; isub < 4u; isub++) {
+                    const uint32_t ci = ci4 * 4u + isub;
+                    if (ci >= j->c_in) continue;
+                    const size_t x_tex = ((size_t)ci4 * 9u + tap) * 4u + isub;
+                    uint16_t *dst = j->wpk + ((size_t)co4 * j->img_w + x_tex) * 4u;
+                    for (uint32_t osub = 0u; osub < 4u; osub++) {
+                        const uint32_t co = co4 * 4u + osub;
+                        if (co < j->c_out) {
+                            const size_t sidx = ((size_t)co * j->c_in + ci) * kt_taps + last_t + tap;
+                            dst[osub] = host_f32_to_fp16(q4_img_bf16_to_f32(j->raw[sidx]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static bool ocl_upload_conv_ex(ocl_vae_ctx_t *o, const q4_img_file_t *f,
                                uint32_t b_idx, uint32_t w_idx,
                                uint32_t c_out, uint32_t c_in,
@@ -1643,30 +2839,49 @@ static bool ocl_upload_conv_ex(ocl_vae_ctx_t *o, const q4_img_file_t *f,
 
     const uint32_t c_out4 = (c_out + 3u) >> 2u;
     const uint32_t c_in4  = (c_in  + 3u) >> 2u;
-    const uint32_t n_cb   = (c_out4 + 7u) >> 3u; /* BN = 32 = 8 co4 */
-    const uint32_t n_kb   = (c_in4  + 3u) >> 2u; /* BK = 16 = 4 ci4 */
+    const uint32_t n_cb   = (c_out4 + 7u) >> 3u;
+    const uint32_t n_kb   = (c_in4  + 3u) >> 2u;
     const uint32_t n_taps = k_h * k_w;
 
     out->b_f32 = ocl_upload_vec_bf16_as_f32_pad(o, f, b_idx, c_out, n_cb * 32u);
     if (!out->b_f32) return false;
 
-    const size_t wpk_elems = (size_t)n_cb * n_kb * n_taps * 128u * 4u;
     uint16_t *raw = (uint16_t *)malloc((size_t)expected_elems * sizeof(uint16_t));
-    uint16_t *wpk = (uint16_t *)calloc(wpk_elems, sizeof(uint16_t));
-    if (!raw || !wpk) { free(raw); free(wpk); ocl_free_conv(o, out); return false; }
+    if (!raw) { ocl_free_conv(o, out); return false; }
     if (q4_img_file_read_exact(f, tw->file_offset, raw, (size_t)expected_elems * sizeof(uint16_t)) != Q4_IMG_OK) {
-        free(raw); free(wpk); ocl_free_conv(o, out); return false;
+        free(raw); ocl_free_conv(o, out); return false;
     }
 
-    ocl_pack_w_job_t pj = { raw, wpk, c_out, c_in, k_t, n_taps, n_cb, n_kb };
-    q4_img_parallel_run((n_cb >= 4u) ? 8u : 1u, ocl_pack_w_worker, &pj);
-    free(raw);
+    const bool use_w_img = (o->has_img2d && k_h == 3u && k_w == 3u &&
+                            (size_t)c_in4 * 36u <= (size_t)o->max_img2d_w &&
+                            (size_t)c_out4 <= (size_t)o->max_img2d_h);
 
     ocl_int err = OCL_SUCCESS;
-    out->w_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
-                                    wpk_elems * sizeof(uint16_t), wpk, &err);
-    free(wpk);
-    if (!out->w_f16 || err != OCL_SUCCESS) { ocl_free_conv(o, out); return false; }
+    if (use_w_img) {
+        const uint32_t img_w = c_in4 * 36u;
+        const size_t wpk_elems = (size_t)c_out4 * img_w * 4u;
+        uint16_t *wpk = (uint16_t *)calloc(wpk_elems, sizeof(uint16_t));
+        if (!wpk) { free(raw); ocl_free_conv(o, out); return false; }
+        ocl_pack_wimg_job_t pj = { raw, wpk, c_out, c_in, c_out4, c_in4, k_t, img_w };
+        q4_img_parallel_run((c_out4 >= 4u) ? 8u : 1u, ocl_pack_wimg_worker, &pj);
+        free(raw);
+        out->w_img = ocl_create_img2d_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR | OCL_MEM_HOST_NO_ACCESS,
+                                          img_w, c_out4, wpk, &err);
+        free(wpk);
+        if (!out->w_img || err != OCL_SUCCESS) { ocl_free_conv(o, out); return false; }
+    } else {
+        const size_t wpk_elems = (size_t)n_cb * n_kb * n_taps * 128u * 4u;
+        uint16_t *wpk = (uint16_t *)calloc(wpk_elems, sizeof(uint16_t));
+        if (!wpk) { free(raw); ocl_free_conv(o, out); return false; }
+        ocl_pack_w_job_t pj = { raw, wpk, c_out, c_in, k_t, n_taps, n_cb, n_kb };
+        q4_img_parallel_run((n_cb >= 4u) ? 8u : 1u, ocl_pack_w_worker, &pj);
+        free(raw);
+        out->w_f16 = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR | OCL_MEM_HOST_NO_ACCESS,
+                                        wpk_elems * sizeof(uint16_t), wpk, &err);
+        free(wpk);
+        if (!out->w_f16 || err != OCL_SUCCESS) { ocl_free_conv(o, out); return false; }
+    }
+
     out->c_out  = c_out;
     out->c_out4 = c_out4;
     out->c_in4  = c_in4;
@@ -1674,7 +2889,6 @@ static bool ocl_upload_conv_ex(ocl_vae_ctx_t *o, const q4_img_file_t *f,
     return true;
 }
 
-/* Fuse 3 separate 1x1 projections (Q, K, V) into one [3*C, C] 1x1 conv for FLUX.2 mid_attn */
 static bool ocl_upload_fused_qkv_1x1(ocl_vae_ctx_t *o, const q4_img_file_t *f,
                                      uint32_t qb, uint32_t qw,
                                      uint32_t kb, uint32_t kw,
@@ -1732,12 +2946,12 @@ static bool ocl_upload_fused_qkv_1x1(ocl_vae_ctx_t *o, const q4_img_file_t *f,
     free(raw);
 
     ocl_int err = OCL_SUCCESS;
-    out->b_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
+    out->b_f32 = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR | OCL_MEM_HOST_NO_ACCESS,
                                     (size_t)n_cb * 32u * sizeof(float), b_f32, &err);
     free(b_f32);
     if (!out->b_f32 || err != OCL_SUCCESS) { free(wpk); ocl_free_conv(o, out); return false; }
 
-    out->w_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
+    out->w_f16 = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR | OCL_MEM_HOST_NO_ACCESS,
                                     (size_t)n_cb * n_kb * 128u * 4u * sizeof(uint16_t), wpk, &err);
     free(wpk);
     if (!out->w_f16 || err != OCL_SUCCESS) { ocl_free_conv(o, out); return false; }
@@ -1754,7 +2968,7 @@ typedef struct ocl_resnet_w {
     bool         has_shortcut;
     ocl_conv_w_t shortcut;
     ocl_mem      norm1_g;
-    ocl_mem      norm1_b; /* NULL for WanVAE, non-NULL for FLUX.2 GroupNorm32 */
+    ocl_mem      norm1_b;
     ocl_mem      norm2_g;
     ocl_mem      norm2_b;
     uint32_t     c_in;
@@ -1810,7 +3024,7 @@ static bool ocl_upload_flux2_resnet(ocl_vae_ctx_t *o, const q4_img_file_t *f,
     return true;
 }
 
-/* ---- Persistent Weight Bundles & Engine-Lifetime OCL Cache (1.6 ms warm init!) ---- */
+/* ---- Persistent Weight Bundles, Cached Scratch & Recordable Queue Cache ---- */
 typedef struct ocl_wan_weights {
     ocl_conv_w_t   post_q, conv_in, conv_out;
     ocl_conv_w_t   mid_qkv, mid_proj;
@@ -1829,6 +3043,16 @@ typedef struct ocl_flux2_weights {
     ocl_conv_w_t   up_conv[3];
 } ocl_flux2_weights_t;
 
+typedef struct ocl_rec_key {
+    uint32_t arch;
+    uint32_t h_dim;
+    uint32_t w_dim;
+    bool     flag0;
+    bool     clamp;
+    bool     use_img2d_act;
+    bool     use_fused_up2x;
+} ocl_rec_key_t;
+
 struct q4_img_vae_ocl_cache {
     pthread_mutex_t     mu;
     bool                ctx_ready;
@@ -1839,6 +3063,29 @@ struct q4_img_vae_ocl_cache {
     ocl_mem             gn_part;
     ocl_mem             gn_stats;
 
+    /* Persistent GPU activation scratch (CL_MEM_HOST_NO_ACCESS; zero per-decode alloc!) */
+    ocl_mem             scr_cur;
+    ocl_mem             scr_nxt;
+    ocl_mem             scr_tmp_f32;
+    ocl_mem             scr_tmp_f16;
+    ocl_mem             scr_tmp_img;
+    ocl_mem             scr_d_in;
+    ocl_mem             scr_d_out;
+    size_t              scr_f32_bytes;
+    size_t              scr_f16_bytes;
+    size_t              scr_img_w;
+    size_t              scr_img_h;
+    size_t              scr_in_bytes;
+    size_t              scr_out_bytes;
+
+    /* cl_qcom_recordable_queues graph recording cache (auto-chunked) */
+    ocl_recording_qcom  recs[Q4_OCL_MAX_RECS];
+    uint32_t            n_recs;
+    bool                rec_valid;
+    bool                rec_capturing;
+    uint32_t            rec_chunk_dispatches;
+    ocl_rec_key_t       rec_key;
+
     /* Loaded weight cache key */
     uint32_t            loaded_arch;
     char                loaded_path[512];
@@ -1847,6 +3094,96 @@ struct q4_img_vae_ocl_cache {
     ocl_wan_weights_t   wan;
     ocl_flux2_weights_t flux2;
 };
+
+static void ocl_cache_clear_recordings(q4_img_vae_ocl_cache_t *c) {
+    if (!c) return;
+    if (c->ctx_ready && c->o.cl.ReleaseRecordingQCOM) {
+        for (uint32_t i = 0u; i < c->n_recs && i < Q4_OCL_MAX_RECS; i++) {
+            if (c->recs[i]) {
+                (void)c->o.cl.ReleaseRecordingQCOM(c->recs[i]);
+                c->recs[i] = NULL;
+            }
+        }
+    }
+    c->n_recs               = 0u;
+    c->rec_valid            = false;
+    c->rec_capturing        = false;
+    c->rec_chunk_dispatches = 0u;
+    memset(&c->rec_key, 0, sizeof(c->rec_key));
+}
+
+static void ocl_cache_clear_scratch(q4_img_vae_ocl_cache_t *c) {
+    if (!c || !c->ctx_ready) return;
+    ocl_cache_clear_recordings(c);
+    if (c->scr_cur)     { c->o.cl.ReleaseMemObject(c->scr_cur);     c->scr_cur     = NULL; }
+    if (c->scr_nxt)     { c->o.cl.ReleaseMemObject(c->scr_nxt);     c->scr_nxt     = NULL; }
+    if (c->scr_tmp_f32) { c->o.cl.ReleaseMemObject(c->scr_tmp_f32); c->scr_tmp_f32 = NULL; }
+    if (c->scr_tmp_f16) { c->o.cl.ReleaseMemObject(c->scr_tmp_f16); c->scr_tmp_f16 = NULL; }
+    if (c->scr_tmp_img) { c->o.cl.ReleaseMemObject(c->scr_tmp_img); c->scr_tmp_img = NULL; }
+    if (c->scr_d_in)    { c->o.cl.ReleaseMemObject(c->scr_d_in);    c->scr_d_in    = NULL; }
+    if (c->scr_d_out)   { c->o.cl.ReleaseMemObject(c->scr_d_out);   c->scr_d_out   = NULL; }
+    c->scr_f32_bytes = 0u;
+    c->scr_f16_bytes = 0u;
+    c->scr_img_w     = 0u;
+    c->scr_img_h     = 0u;
+    c->scr_in_bytes  = 0u;
+    c->scr_out_bytes = 0u;
+}
+
+static bool ocl_cache_ensure_scratch(q4_img_vae_ocl_cache_t *c,
+                                     size_t f32_bytes,
+                                     size_t f16_bytes,
+                                     size_t img_w,
+                                     size_t img_h,
+                                     size_t in_bytes,
+                                     size_t out_bytes) {
+    if (!c || !c->ctx_ready) return false;
+    const bool want_img = (img_w > 0u && img_h > 0u);
+    const bool img_ok   = !want_img || (c->scr_tmp_img != NULL && c->scr_img_w >= img_w && c->scr_img_h >= img_h);
+    if (c->scr_cur && c->scr_nxt && c->scr_tmp_f32 && c->scr_tmp_f16 &&
+        c->scr_d_in && c->scr_d_out && img_ok &&
+        c->scr_f32_bytes >= f32_bytes &&
+        c->scr_f16_bytes >= f16_bytes &&
+        c->scr_in_bytes  >= in_bytes &&
+        c->scr_out_bytes >= out_bytes) {
+        return true;
+    }
+
+    ocl_cache_clear_scratch(c);
+    ocl_vae_ctx_t *o = &c->o;
+    const ocl_bitfield gpu_priv = OCL_MEM_READ_WRITE | OCL_MEM_HOST_NO_ACCESS;
+    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS;
+    ocl_int e4 = OCL_SUCCESS, e5 = OCL_SUCCESS, e6 = OCL_SUCCESS;
+
+    c->scr_cur     = ocl_create_buf_opt(o, gpu_priv, f32_bytes, NULL, &e0);
+    c->scr_nxt     = ocl_create_buf_opt(o, gpu_priv, f32_bytes, NULL, &e1);
+    c->scr_tmp_f32 = ocl_create_buf_opt(o, gpu_priv, f32_bytes, NULL, &e2);
+    c->scr_tmp_f16 = ocl_create_buf_opt(o, gpu_priv, f16_bytes, NULL, &e3);
+    c->scr_d_in    = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY  | OCL_MEM_HOST_WRITE_ONLY, in_bytes,  NULL, &e4);
+    c->scr_d_out   = ocl_create_buf_opt(o, OCL_MEM_WRITE_ONLY | OCL_MEM_HOST_READ_ONLY,  out_bytes, NULL, &e5);
+    if (want_img) {
+        c->scr_tmp_img = ocl_create_img2d_opt(o, gpu_priv, img_w, img_h, NULL, &e6);
+    }
+
+    const bool ok = (c->scr_cur && e0 == OCL_SUCCESS &&
+                     c->scr_nxt && e1 == OCL_SUCCESS &&
+                     c->scr_tmp_f32 && e2 == OCL_SUCCESS &&
+                     c->scr_tmp_f16 && e3 == OCL_SUCCESS &&
+                     c->scr_d_in && e4 == OCL_SUCCESS &&
+                     c->scr_d_out && e5 == OCL_SUCCESS &&
+                     (!want_img || (c->scr_tmp_img && e6 == OCL_SUCCESS)));
+    if (!ok) {
+        ocl_cache_clear_scratch(c);
+        return false;
+    }
+    c->scr_f32_bytes = f32_bytes;
+    c->scr_f16_bytes = f16_bytes;
+    c->scr_img_w     = want_img ? img_w : 0u;
+    c->scr_img_h     = want_img ? img_h : 0u;
+    c->scr_in_bytes  = in_bytes;
+    c->scr_out_bytes = out_bytes;
+    return true;
+}
 
 static void ocl_free_wan_weights(ocl_vae_ctx_t *o, ocl_wan_weights_t *w) {
     ocl_free_conv(o, &w->post_q); ocl_free_conv(o, &w->conv_in); ocl_free_conv(o, &w->conv_out);
@@ -1879,6 +3216,7 @@ static void ocl_free_flux2_weights(ocl_vae_ctx_t *o, ocl_flux2_weights_t *w) {
 
 static void ocl_cache_clear_weights(q4_img_vae_ocl_cache_t *c) {
     if (!c || !c->ctx_ready) return;
+    ocl_cache_clear_recordings(c);
     if (c->loaded_arch == (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN) {
         ocl_free_wan_weights(&c->o, &c->wan);
     } else if (c->loaded_arch == (uint32_t)Q4_IMG_ARCH_VAE_FLUX2) {
@@ -1909,8 +3247,9 @@ static bool ocl_cache_ensure_loaded(q4_img_vae_ocl_cache_t *c, const q4_img_file
             return false;
         }
         ocl_int err1 = 0, err2 = 0;
-        c->gn_part  = c->o.cl.CreateBuffer(c->o.ctx, OCL_MEM_READ_WRITE, 512u * 4u * sizeof(float), NULL, &err1);
-        c->gn_stats = c->o.cl.CreateBuffer(c->o.ctx, OCL_MEM_READ_WRITE, 32u * 2u * sizeof(float),  NULL, &err2);
+        const ocl_bitfield gpu_priv = OCL_MEM_READ_WRITE | OCL_MEM_HOST_NO_ACCESS;
+        c->gn_part  = ocl_create_buf_opt(&c->o, gpu_priv, 512u * 4u * sizeof(float), NULL, &err1);
+        c->gn_stats = ocl_create_buf_opt(&c->o, gpu_priv, 32u * 2u * sizeof(float),  NULL, &err2);
         if (!c->gn_part || !c->gn_stats || err1 != OCL_SUCCESS || err2 != OCL_SUCCESS) {
             if (c->gn_part)  { c->o.cl.ReleaseMemObject(c->gn_part);  c->gn_part  = NULL; }
             if (c->gn_stats) { c->o.cl.ReleaseMemObject(c->gn_stats); c->gn_stats = NULL; }
@@ -2010,6 +3349,7 @@ void q4_img_vae_ocl_cache_destroy(q4_img_vae_ocl_cache_t *cache) {
     if (!cache) return;
     pthread_mutex_lock(&cache->mu);
     if (cache->ctx_ready) {
+        ocl_cache_clear_scratch(cache);
         ocl_cache_clear_weights(cache);
         if (cache->gn_part)  cache->o.cl.ReleaseMemObject(cache->gn_part);
         if (cache->gn_stats) cache->o.cl.ReleaseMemObject(cache->gn_stats);
@@ -2025,15 +3365,42 @@ void q4_img_vae_ocl_cache_trim_weights(q4_img_vae_ocl_cache_t *cache) {
     if (!cache) return;
     pthread_mutex_lock(&cache->mu);
     if (cache->ctx_ready) {
+        ocl_cache_clear_scratch(cache);
         ocl_cache_clear_weights(cache);
     }
     pthread_mutex_unlock(&cache->mu);
 }
 
+/* ---- Unified NDRange Enqueue (Live or Auto-Chunked Recordable Queue) ---- */
+static bool ocl_ndrange(q4_img_vae_ocl_cache_t *c, ocl_kernel k,
+                        ocl_uint dim, const size_t *g, const size_t *l) {
+    ocl_vae_ctx_t *o = &c->o;
+    if (c->rec_capturing) {
+        if (c->n_recs == 0u || c->rec_chunk_dispatches >= o->rec_max_size) {
+            if (c->n_recs > 0u) {
+                if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) != OCL_SUCCESS) return false;
+            }
+            if (c->n_recs >= Q4_OCL_MAX_RECS) return false;
+            ocl_int rerr = OCL_SUCCESS;
+            ocl_recording_qcom rec = o->cl.NewRecordingQCOM(o->q_rec, &rerr);
+            if (!rec || rerr != OCL_SUCCESS) return false;
+            c->recs[c->n_recs++]    = rec;
+            c->rec_chunk_dispatches = 0u;
+        }
+        if (o->cl.EnqueueNDRangeKernel(o->q_rec, k, dim, NULL, g, l, 0u, NULL, NULL) != OCL_SUCCESS) {
+            return false;
+        }
+        c->rec_chunk_dispatches++;
+        return true;
+    }
+    return (o->cl.EnqueueNDRangeKernel(o->q, k, dim, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
+}
+
 /* ---- Kernel Enqueue Helpers ---- */
 
-static bool ocl_enq_in_pack(ocl_vae_ctx_t *o, ocl_mem x_nchw, ocl_mem y_nc4_f16,
+static bool ocl_enq_in_pack(q4_img_vae_ocl_cache_t *c, ocl_mem x_nchw, ocl_mem y_nc4_f16,
                             uint32_t C4, uint32_t sp, float scale) {
+    ocl_vae_ctx_t *o = &c->o;
     bool ok = true;
     ok = ok && (o->cl.SetKernelArg(o->k_in_pack, 0, sizeof(ocl_mem),  &x_nchw)    == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_in_pack, 1, sizeof(ocl_mem),  &y_nc4_f16) == OCL_SUCCESS);
@@ -2044,77 +3411,154 @@ static bool ocl_enq_in_pack(ocl_vae_ctx_t *o, ocl_mem x_nchw, ocl_mem y_nc4_f16,
     q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp, &g0, &l0);
     size_t g[2] = { g0, C4 };
     size_t l[2] = { l0, 1u };
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_in_pack, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
-    return ok;
+    return ok && ocl_ndrange(c, o->k_in_pack, 2u, g, l);
 }
 
-static bool ocl_enq_f32_to_f16(ocl_vae_ctx_t *o, ocl_mem x_f32, ocl_mem y_f16, uint32_t n4) {
+static bool ocl_enq_in_pack_img2d(q4_img_vae_ocl_cache_t *c, ocl_mem x_nchw, ocl_mem y_img,
+                                  uint32_t C4, uint32_t H, uint32_t W, float scale) {
+    ocl_vae_ctx_t *o = &c->o;
+    const uint32_t sh   = ocl_img2d_c4_x_shift(C4, W, o->max_img2d_w);
+    const uint32_t mask = (1u << sh) - 1u;
+    bool ok = true;
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 0, sizeof(ocl_mem),  &x_nchw) == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 1, sizeof(ocl_mem),  &y_img)  == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 2, sizeof(ocl_uint), &C4)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 3, sizeof(ocl_uint), &H)      == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 4, sizeof(ocl_uint), &W)      == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 5, sizeof(ocl_uint), &sh)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 6, sizeof(ocl_uint), &mask)   == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_in_pack_img2d, 7, sizeof(float),    &scale)  == OCL_SUCCESS);
+    size_t g[3] = { ((size_t)W + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u, C4 };
+    size_t l[3] = { 16u, 4u, 1u };
+    return ok && ocl_ndrange(c, o->k_in_pack_img2d, 3u, g, l);
+}
+
+static bool ocl_enq_f32_to_f16(q4_img_vae_ocl_cache_t *c, ocl_mem x_f32, ocl_mem y_f16, uint32_t n4) {
+    ocl_vae_ctx_t *o = &c->o;
     bool ok = true;
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 0, sizeof(ocl_mem),  &x_f32) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 1, sizeof(ocl_mem),  &y_f16) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_f32_to_f16, 2, sizeof(ocl_uint), &n4)    == OCL_SUCCESS);
     size_t g = 0u, l = 0u;
     q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, n4, &g, &l);
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_f32_to_f16, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
-    return ok;
+    return ok && ocl_ndrange(c, o->k_f32_to_f16, 1u, &g, &l);
 }
 
-static bool ocl_enq_wan_rms(ocl_vae_ctx_t *o, ocl_mem x_f32, ocl_mem gamma, ocl_mem y_f16,
-                            uint32_t C, uint32_t H, uint32_t W, int do_silu) {
-    const uint32_t C4 = C >> 2u, sp = H * W;
+static bool ocl_enq_f32_to_img2d(q4_img_vae_ocl_cache_t *c, ocl_mem x_f32, ocl_mem y_img,
+                                 uint32_t C4, uint32_t H, uint32_t W) {
+    ocl_vae_ctx_t *o = &c->o;
+    const uint32_t sh   = ocl_img2d_c4_x_shift(C4, W, o->max_img2d_w);
+    const uint32_t mask = (1u << sh) - 1u;
     bool ok = true;
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 0, sizeof(ocl_mem),  &x_f32) == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 1, sizeof(ocl_mem),  &y_img) == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 2, sizeof(ocl_uint), &C4)    == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 3, sizeof(ocl_uint), &H)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 4, sizeof(ocl_uint), &W)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 5, sizeof(ocl_uint), &sh)    == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_f32_to_img2d, 6, sizeof(ocl_uint), &mask)  == OCL_SUCCESS);
+    size_t g[3] = { ((size_t)W + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u, C4 };
+    size_t l[3] = { 16u, 4u, 1u };
+    return ok && ocl_ndrange(c, o->k_f32_to_img2d, 3u, g, l);
+}
+
+static bool ocl_enq_wan_rms(q4_img_vae_ocl_cache_t *c, ocl_mem x_f32, ocl_mem gamma,
+                            ocl_mem y_out, bool to_img2d,
+                            uint32_t C, uint32_t H, uint32_t W, int do_silu) {
+    ocl_vae_ctx_t *o = &c->o;
+    const uint32_t C4 = C >> 2u;
+    bool ok = true;
+    if (to_img2d && o->k_wan_rms_img2d) {
+        const uint32_t sh   = ocl_img2d_c4_x_shift(C4, W, o->max_img2d_w);
+        const uint32_t mask = (1u << sh) - 1u;
+        ocl_kernel k = o->k_wan_rms_img2d;
+        ok = ok && (o->cl.SetKernelArg(k, 0, sizeof(ocl_mem),  &x_f32)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 1, sizeof(ocl_mem),  &gamma)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 2, sizeof(ocl_mem),  &y_out)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 3, sizeof(ocl_uint), &C4)      == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 4, sizeof(ocl_uint), &H)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 5, sizeof(ocl_uint), &W)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 6, sizeof(ocl_uint), &sh)      == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 7, sizeof(ocl_uint), &mask)    == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 8, sizeof(ocl_int),  &do_silu) == OCL_SUCCESS);
+        size_t g[2] = { ((size_t)W + 31u) & ~(size_t)31u, (size_t)H * 4u };
+        size_t l[2] = { 32u, 4u };
+        return ok && ocl_ndrange(c, k, 2u, g, l);
+    }
+    const uint32_t sp = H * W;
     ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 0, sizeof(ocl_mem),  &x_f32)   == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 1, sizeof(ocl_mem),  &gamma)   == OCL_SUCCESS);
-    ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 2, sizeof(ocl_mem),  &y_f16)   == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 2, sizeof(ocl_mem),  &y_out)   == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 3, sizeof(ocl_uint), &C4)      == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 4, sizeof(ocl_uint), &sp)      == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_wan_rms, 5, sizeof(ocl_int),  &do_silu) == OCL_SUCCESS);
     size_t g[2] = { ((size_t)sp + 31u) & ~(size_t)31u, 4u };
     size_t l[2] = { 32u, 4u };
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_wan_rms, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
-    return ok;
+    return ok && ocl_ndrange(c, o->k_wan_rms, 2u, g, l);
 }
 
 static bool ocl_enq_flux2_gn32(q4_img_vae_ocl_cache_t *c, ocl_mem x_f32,
-                               ocl_mem gamma, ocl_mem beta, ocl_mem y_f16,
+                               ocl_mem gamma, ocl_mem beta, ocl_mem y_out, bool to_img2d,
                                uint32_t C, uint32_t H, uint32_t W, int do_silu) {
     ocl_vae_ctx_t *o = &c->o;
-    const uint32_t sp = H * W, C4 = C >> 2u;
+    const uint32_t sp      = H * W;
+    const uint32_t C4      = C >> 2u;
+    const uint32_t g_shift = ocl_gn32_g_shift(C);
     bool ok = true;
-    /* Stage 1: 512 WGs (32 groups x 16 spatial tiles), 1-pass shifted stats */
+
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_part, 0, sizeof(ocl_mem),  &x_f32)      == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_part, 1, sizeof(ocl_mem),  &c->gn_part) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_part, 2, sizeof(ocl_uint), &C)          == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_part, 3, sizeof(ocl_uint), &sp)         == OCL_SUCCESS);
     size_t gp[2] = { 16u * 256u, 32u };
     size_t lp[2] = { 256u, 1u };
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_gn32_part, 2u, NULL, gp, lp, 0u, NULL, NULL) == OCL_SUCCESS);
+    ok = ok && ocl_ndrange(c, o->k_gn32_part, 2u, gp, lp);
 
-    /* Stage 2: 1 WG (32 fibers) exact Chan parallel merge */
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_merge, 0, sizeof(ocl_mem), &c->gn_part)  == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_merge, 1, sizeof(ocl_mem), &c->gn_stats) == OCL_SUCCESS);
     size_t gm = 32u, lm = 32u;
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_gn32_merge, 1u, NULL, &gm, &lm, 0u, NULL, NULL) == OCL_SUCCESS);
+    ok = ok && ocl_ndrange(c, o->k_gn32_merge, 1u, &gm, &lm);
 
-    /* Apply affine + optional SiLU -> half4 */
+    if (to_img2d && o->k_gn32_apply_img2d) {
+        const uint32_t sh   = ocl_img2d_c4_x_shift(C4, W, o->max_img2d_w);
+        const uint32_t mask = (1u << sh) - 1u;
+        ocl_kernel k = o->k_gn32_apply_img2d;
+        ok = ok && (o->cl.SetKernelArg(k,  0, sizeof(ocl_mem),  &x_f32)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  1, sizeof(ocl_mem),  &c->gn_stats) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  2, sizeof(ocl_mem),  &gamma)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  3, sizeof(ocl_mem),  &beta)        == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  4, sizeof(ocl_mem),  &y_out)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  5, sizeof(ocl_uint), &C)           == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  6, sizeof(ocl_uint), &H)           == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  7, sizeof(ocl_uint), &W)           == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  8, sizeof(ocl_uint), &sh)          == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  9, sizeof(ocl_uint), &mask)        == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 10, sizeof(ocl_uint), &g_shift)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 11, sizeof(ocl_int),  &do_silu)     == OCL_SUCCESS);
+        size_t g[3] = { ((size_t)W + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u, C4 };
+        size_t l[3] = { 16u, 4u, 1u };
+        return ok && ocl_ndrange(c, k, 3u, g, l);
+    }
+
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 0, sizeof(ocl_mem),  &x_f32)       == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 1, sizeof(ocl_mem),  &c->gn_stats) == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 2, sizeof(ocl_mem),  &gamma)       == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 3, sizeof(ocl_mem),  &beta)        == OCL_SUCCESS);
-    ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 4, sizeof(ocl_mem),  &y_f16)       == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 4, sizeof(ocl_mem),  &y_out)       == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 5, sizeof(ocl_uint), &C)           == OCL_SUCCESS);
     ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 6, sizeof(ocl_uint), &sp)          == OCL_SUCCESS);
-    ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 7, sizeof(ocl_int),  &do_silu)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 7, sizeof(ocl_uint), &g_shift)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_gn32_apply, 8, sizeof(ocl_int),  &do_silu)     == OCL_SUCCESS);
     size_t ga0 = 0u, la0 = 0u;
     q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp, &ga0, &la0);
     size_t ga[2] = { ga0, C4 };
     size_t la[2] = { la0, 1u };
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_gn32_apply, 2u, NULL, ga, la, 0u, NULL, NULL) == OCL_SUCCESS);
-    return ok;
+    return ok && ocl_ndrange(c, o->k_gn32_apply, 2u, ga, la);
 }
 
 static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
-                         ocl_mem x_f16, ocl_mem res_f32_opt, ocl_mem y_f32,
+                         ocl_mem x_in, bool x_is_img2d,
+                         ocl_mem res_f32_opt, ocl_mem y_f32,
                          uint32_t H, uint32_t W) {
     ocl_vae_ctx_t *o = &c->o;
     const uint32_t ci4  = cw->c_in4, co4 = cw->c_out4;
@@ -2125,7 +3569,7 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
 
     if (cw->k_h == 1u) {
         const uint32_t sp = H * W;
-        ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 0, sizeof(ocl_mem),  &x_f16)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
@@ -2136,11 +3580,59 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
         ok = ok && (o->cl.SetKernelArg(o->k_conv1x1, 8, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
         size_t g[2] = { ((size_t)(sp + 63u) / 64u) * 16u, (size_t)n_cb * 8u };
         size_t l[2] = { 16u, 8u };
-        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_conv1x1, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
-    } else if (W >= 32u && co4 == 1u && o->k_conv3x3_w32_co1) {
-        /* W >= 32, C_out4 == 1 (conv_out): 6-load-4-out horizontal window, 0 idle fibers! */
+        return ok && ocl_ndrange(c, o->k_conv1x1, 2u, g, l);
+    }
+
+    if (cw->w_img != NULL && x_is_img2d && o->k_conv3x3_img2d_2x4 && o->k_conv3x3_img2d_1x4) {
+        const uint32_t sh   = ocl_img2d_c4_x_shift(ci4, W, o->max_img2d_w);
+        const uint32_t mask = (1u << sh) - 1u;
+        const bool use_1x4  = (co4 == 1u);
+        ocl_kernel k = use_1x4 ? o->k_conv3x3_img2d_1x4 : o->k_conv3x3_img2d_2x4;
+        ok = ok && (o->cl.SetKernelArg(k,  0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  1, sizeof(ocl_mem),  &cw->w_img) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  4, sizeof(ocl_mem),  &y_f32)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  5, sizeof(ocl_uint), &ci4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  6, sizeof(ocl_uint), &co4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  7, sizeof(ocl_uint), &H)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  8, sizeof(ocl_uint), &W)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k,  9, sizeof(ocl_uint), &sh)        == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 10, sizeof(ocl_uint), &mask)      == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 11, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
+        size_t g[3] = {
+            (((size_t)(W + 3u) / 4u) + 15u) & ~(size_t)15u,
+            ((size_t)H + 3u) & ~(size_t)3u,
+            use_1x4 ? (size_t)co4 : (size_t)((co4 + 1u) >> 1u)
+        };
+        size_t l[3] = { 16u, 4u, 1u };
+        return ok && ocl_ndrange(c, k, 3u, g, l);
+    }
+
+    if (cw->w_img != NULL && !x_is_img2d && o->k_conv3x3_bufx_wimg_2x4) {
+        ocl_kernel k = o->k_conv3x3_bufx_wimg_2x4;
+        ok = ok && (o->cl.SetKernelArg(k, 0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 1, sizeof(ocl_mem),  &cw->w_img) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 4, sizeof(ocl_mem),  &y_f32)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 5, sizeof(ocl_uint), &ci4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 6, sizeof(ocl_uint), &co4)       == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 7, sizeof(ocl_uint), &H)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 8, sizeof(ocl_uint), &W)         == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k, 9, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
+        size_t g[3] = {
+            (((size_t)(W + 3u) / 4u) + 15u) & ~(size_t)15u,
+            ((size_t)H + 3u) & ~(size_t)3u,
+            (size_t)((co4 + 1u) >> 1u)
+        };
+        size_t l[3] = { 16u, 4u, 1u };
+        return ok && ocl_ndrange(c, k, 3u, g, l);
+    }
+
+    if (W >= 32u && co4 == 1u && o->k_conv3x3_w32_co1 && cw->w_f16 != NULL) {
         ocl_kernel k3 = o->k_conv3x3_w32_co1;
-        ok = ok && (o->cl.SetKernelArg(k3, 0, sizeof(ocl_mem),  &x_f16)     == OCL_SUCCESS);
+        ok = ok && (o->cl.SetKernelArg(k3, 0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(k3, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(k3, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(k3, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
@@ -2152,30 +3644,58 @@ static bool ocl_enq_conv(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *cw,
         ok = ok && (o->cl.SetKernelArg(k3, 9, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
         size_t g[2] = { (((size_t)(W + 3u) / 4u) + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u };
         size_t l[2] = { 16u, 4u };
-        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, k3, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
-    } else {
-        /* Proven BN=32 (~28 GPRs) Halo-LM Direct 3x3 Conv w/ 6-load-4-out vertical reuse */
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 0, sizeof(ocl_mem),  &x_f16)     == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 4, sizeof(ocl_mem),  &y_f32)     == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 5, sizeof(ocl_uint), &ci4)       == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 6, sizeof(ocl_uint), &co4)       == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 7, sizeof(ocl_uint), &H)         == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 8, sizeof(ocl_uint), &W)         == OCL_SUCCESS);
-        ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 9, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
-        size_t g[3] = { ((size_t)(W + 15u) / 16u) * 16u, ((size_t)(H + 3u) / 4u) * 8u, (size_t)n_cb };
-        size_t l[3] = { 16u, 8u, 1u };
-        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_conv3x3, 3u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
+        return ok && ocl_ndrange(c, k3, 2u, g, l);
     }
-    return ok;
+
+    if (cw->w_f16 == NULL) return false;
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 0, sizeof(ocl_mem),  &x_in)      == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 1, sizeof(ocl_mem),  &cw->w_f16) == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 2, sizeof(ocl_mem),  &cw->b_f32) == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 3, sizeof(ocl_mem),  &res_arg)   == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 4, sizeof(ocl_mem),  &y_f32)     == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 5, sizeof(ocl_uint), &ci4)       == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 6, sizeof(ocl_uint), &co4)       == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 7, sizeof(ocl_uint), &H)         == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 8, sizeof(ocl_uint), &W)         == OCL_SUCCESS);
+    ok = ok && (o->cl.SetKernelArg(o->k_conv3x3, 9, sizeof(ocl_int),  &has_res)   == OCL_SUCCESS);
+    size_t g[3] = { ((size_t)(W + 15u) / 16u) * 16u, ((size_t)(H + 3u) / 4u) * 8u, (size_t)n_cb };
+    size_t l[3] = { 16u, 8u, 1u };
+    return ok && ocl_ndrange(c, o->k_conv3x3, 3u, g, l);
 }
 
 static bool ocl_enq_upsample2x(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *conv,
                                ocl_mem x_f32, ocl_mem tmp_f16, ocl_mem y_f32,
-                               uint32_t C, uint32_t H, uint32_t W) {
+                               uint32_t C, uint32_t H, uint32_t W, bool use_fused_up2x) {
     ocl_vae_ctx_t *o = &c->o;
+    const uint32_t ci4 = conv->c_in4;
+    const uint32_t co4 = conv->c_out4;
+
+    if (use_fused_up2x) {
+        ocl_kernel k = NULL;
+        ocl_mem    w_arg = NULL;
+        if (conv->w_img != NULL && o->k_up2x_conv3x3_img2d != NULL) {
+            k     = o->k_up2x_conv3x3_img2d;
+            w_arg = conv->w_img;
+        } else if (conv->w_f16 != NULL && o->k_up2x_conv3x3_buf != NULL) {
+            k     = o->k_up2x_conv3x3_buf;
+            w_arg = conv->w_f16;
+        }
+        if (k && w_arg) {
+            bool ok = true;
+            ok = ok && (o->cl.SetKernelArg(k, 0, sizeof(ocl_mem),  &x_f32)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 1, sizeof(ocl_mem),  &w_arg)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 2, sizeof(ocl_mem),  &conv->b_f32) == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 3, sizeof(ocl_mem),  &y_f32)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 4, sizeof(ocl_uint), &ci4)         == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 5, sizeof(ocl_uint), &co4)         == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 6, sizeof(ocl_uint), &H)           == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(k, 7, sizeof(ocl_uint), &W)           == OCL_SUCCESS);
+            size_t g[3] = { ((size_t)W + 15u) & ~(size_t)15u, ((size_t)H + 3u) & ~(size_t)3u, co4 };
+            size_t l[3] = { 16u, 4u, 1u };
+            return ok && ocl_ndrange(c, k, 3u, g, l);
+        }
+    }
+
     const uint32_t C4 = C >> 2u, H2 = H * 2u, W2 = W * 2u;
     bool ok = true;
     ok = ok && (o->cl.SetKernelArg(o->k_up2x, 0, sizeof(ocl_mem),  &x_f32)   == OCL_SUCCESS);
@@ -2185,34 +3705,35 @@ static bool ocl_enq_upsample2x(q4_img_vae_ocl_cache_t *c, const ocl_conv_w_t *co
     ok = ok && (o->cl.SetKernelArg(o->k_up2x, 4, sizeof(ocl_uint), &W)       == OCL_SUCCESS);
     size_t g[3] = { ((size_t)W2 + 15u) & ~(size_t)15u, ((size_t)H2 + 3u) & ~(size_t)3u, C4 };
     size_t l[3] = { 16u, 4u, 1u };
-    ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_up2x, 3u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
-    if (ok) ok = ocl_enq_conv(c, conv, tmp_f16, NULL, y_f32, H2, W2);
+    ok = ok && ocl_ndrange(c, o->k_up2x, 3u, g, l);
+    if (ok) ok = ocl_enq_conv(c, conv, tmp_f16, false, NULL, y_f32, H2, W2);
     return ok;
 }
 
 static bool ocl_run_resnet_reused(q4_img_vae_ocl_cache_t *c, const ocl_resnet_w_t *r,
                                   ocl_mem x_f32, ocl_mem y_f32,
-                                  ocl_mem tmp_f32, ocl_mem tmp_f16,
-                                  uint32_t H, uint32_t W) {
-    ocl_vae_ctx_t *o = &c->o;
-    const uint32_t sp = H * W;
-    const bool is_gn = (r->norm1_b != NULL);
+                                  ocl_mem tmp_f32, ocl_mem tmp_f16, ocl_mem tmp_img,
+                                  bool use_img2d_act, uint32_t H, uint32_t W) {
+    const uint32_t sp    = H * W;
+    const bool     is_gn = (r->norm1_b != NULL);
+    const ocl_mem  act_t = use_img2d_act ? tmp_img : tmp_f16;
     bool ok = true;
-    if (is_gn) ok = ocl_enq_flux2_gn32(c, x_f32, r->norm1_g, r->norm1_b, tmp_f16, r->c_in, H, W, 1);
-    else       ok = ocl_enq_wan_rms(o, x_f32, r->norm1_g, tmp_f16, r->c_in, H, W, 1);
 
-    if (ok) ok = ocl_enq_conv(c, &r->conv1, tmp_f16, NULL, tmp_f32, H, W);
+    if (is_gn) ok = ocl_enq_flux2_gn32(c, x_f32, r->norm1_g, r->norm1_b, act_t, use_img2d_act, r->c_in, H, W, 1);
+    else       ok = ocl_enq_wan_rms(c, x_f32, r->norm1_g, act_t, use_img2d_act, r->c_in, H, W, 1);
+
+    if (ok) ok = ocl_enq_conv(c, &r->conv1, act_t, use_img2d_act, NULL, tmp_f32, H, W);
     if (ok) {
-        if (is_gn) ok = ocl_enq_flux2_gn32(c, tmp_f32, r->norm2_g, r->norm2_b, tmp_f16, r->c_out, H, W, 1);
-        else       ok = ocl_enq_wan_rms(o, tmp_f32, r->norm2_g, tmp_f16, r->c_out, H, W, 1);
+        if (is_gn) ok = ocl_enq_flux2_gn32(c, tmp_f32, r->norm2_g, r->norm2_b, act_t, use_img2d_act, r->c_out, H, W, 1);
+        else       ok = ocl_enq_wan_rms(c, tmp_f32, r->norm2_g, act_t, use_img2d_act, r->c_out, H, W, 1);
     }
     if (ok && r->has_shortcut) {
         /* Zero-alloc shortcut: y_f32 is dead until conv2 writes it (in-order queue) and
          * has capacity >= 2x sizeof(half) * c_in * sp -> alias y_f32 as x_h16 scratch! */
-        ok = ocl_enq_f32_to_f16(o, x_f32, y_f32, (r->c_in >> 2u) * sp);
-        if (ok) ok = ocl_enq_conv(c, &r->shortcut, y_f32, NULL, tmp_f32, H, W);
+        ok = ocl_enq_f32_to_f16(c, x_f32, y_f32, (r->c_in >> 2u) * sp);
+        if (ok) ok = ocl_enq_conv(c, &r->shortcut, y_f32, false, NULL, tmp_f32, H, W);
     }
-    if (ok) ok = ocl_enq_conv(c, &r->conv2, tmp_f16, r->has_shortcut ? tmp_f32 : x_f32, y_f32, H, W);
+    if (ok) ok = ocl_enq_conv(c, &r->conv2, act_t, use_img2d_act, r->has_shortcut ? tmp_f32 : x_f32, y_f32, H, W);
     return ok;
 }
 
@@ -2225,9 +3746,9 @@ static bool ocl_run_mid_attn(q4_img_vae_ocl_cache_t *c,
     ocl_vae_ctx_t *o = &c->o;
     const uint32_t C4 = C >> 2u, S = H * W, N_c4 = 3u * C4;
     bool ok = true;
-    if (norm_b_opt) ok = ocl_enq_flux2_gn32(c, x_f32, norm_g, norm_b_opt, tmp_f16, C, H, W, 0);
-    else            ok = ocl_enq_wan_rms(o, x_f32, norm_g, tmp_f16, C, H, W, 0);
-    if (ok) ok = ocl_enq_conv(c, qkv_w, tmp_f16, NULL, qkv_nc4, H, W);
+    if (norm_b_opt) ok = ocl_enq_flux2_gn32(c, x_f32, norm_g, norm_b_opt, tmp_f16, false, C, H, W, 0);
+    else            ok = ocl_enq_wan_rms(c, x_f32, norm_g, tmp_f16, false, C, H, W, 0);
+    if (ok) ok = ocl_enq_conv(c, qkv_w, tmp_f16, false, NULL, qkv_nc4, H, W);
     if (ok) {
         ok = ok && (o->cl.SetKernelArg(o->k_qkv_row, 0, sizeof(ocl_mem),  &qkv_nc4) == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_qkv_row, 1, sizeof(ocl_mem),  &qkv_row) == OCL_SUCCESS);
@@ -2237,7 +3758,7 @@ static bool ocl_run_mid_attn(q4_img_vae_ocl_cache_t *c,
         q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, S, &g0, &l0);
         size_t g[2] = { g0, N_c4 };
         size_t l[2] = { l0, 1u };
-        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_qkv_row, 2u, NULL, g, l, 0u, NULL, NULL) == OCL_SUCCESS);
+        ok = ok && ocl_ndrange(c, o->k_qkv_row, 2u, g, l);
     }
     if (ok) {
         const float sc = 1.0f / sqrtf((float)C);
@@ -2247,9 +3768,9 @@ static bool ocl_run_mid_attn(q4_img_vae_ocl_cache_t *c,
         ok = ok && (o->cl.SetKernelArg(o->k_mid_attn, 3, sizeof(ocl_uint), &C4)      == OCL_SUCCESS);
         ok = ok && (o->cl.SetKernelArg(o->k_mid_attn, 4, sizeof(float),    &sc)      == OCL_SUCCESS);
         size_t g = (size_t)((S + 1u) / 2u) * 64u, l = 64u;
-        ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_mid_attn, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
+        ok = ok && ocl_ndrange(c, o->k_mid_attn, 1u, &g, &l);
     }
-    if (ok) ok = ocl_enq_conv(c, proj_w, tmp_f16, x_f32, y_f32, H, W);
+    if (ok) ok = ocl_enq_conv(c, proj_w, tmp_f16, false, x_f32, y_f32, H, W);
     return ok;
 }
 
@@ -2260,24 +3781,130 @@ static bool ocl_audit_output_f32(const float *buf, size_t n, const char *tag) {
         else if (buf[i] != 0.0f) nz_cnt++;
     }
     if (nan_cnt > 0u || nz_cnt == 0u) {
-        fprintf(stderr, "[q4-img] %s OpenCL v6 fail-closed audit failed (nan=%zu nz=%zu/%zu); falling back\n",
+        fprintf(stderr, "[q4-img] %s OpenCL v10 fail-closed audit failed (nan=%zu nz=%zu/%zu); falling back\n",
                 tag, nan_cnt, nz_cnt, n);
         return false;
     }
     return true;
 }
 
-static void ocl_prof_mark(ocl_vae_ctx_t *o, const char *stage, uint64_t *t_last) {
-    if (!o->prof_on) return;
-    (void)o->cl.Finish(o->q);
+static void ocl_prof_mark(q4_img_vae_ocl_cache_t *c, const char *stage, uint64_t *t_last) {
+    if (!c->o.prof_on || c->rec_capturing) return;
+    (void)c->o.cl.Finish(c->o.q);
     uint64_t now = q4_img_now_ns();
     fprintf(stderr, "[q4-ocl-prof] %-10s %.2f ms\n", stage, (double)(now - *t_last) * 1e-6);
     *t_last = now;
 }
 
+static bool ocl_rec_key_eq(const ocl_rec_key_t *a, const ocl_rec_key_t *b) {
+    return (a->arch == b->arch &&
+            a->h_dim == b->h_dim &&
+            a->w_dim == b->w_dim &&
+            a->flag0 == b->flag0 &&
+            a->clamp == b->clamp &&
+            a->use_img2d_act == b->use_img2d_act &&
+            a->use_fused_up2x == b->use_fused_up2x);
+}
+
+static bool ocl_replay_recordings(q4_img_vae_ocl_cache_t *c) {
+    ocl_vae_ctx_t *o = &c->o;
+    if (!c->rec_valid || c->n_recs == 0u || !o->cl.EnqueueRecordingQCOM) return false;
+    for (uint32_t i = 0u; i < c->n_recs; i++) {
+        if (o->cl.EnqueueRecordingQCOM(o->q, c->recs[i],
+                                       0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL,
+                                       0u, NULL, NULL) != OCL_SUCCESS) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* =========================================================================
- * 1. AutoencoderKLQwenImage (WanVAE) OpenCL v6 GPU Decoder (Cached & Direct)
+ * 1. AutoencoderKLQwenImage (WanVAE) OpenCL v10 GPU Decoder (Cached & Direct)
  * ========================================================================= */
+
+static bool wan_vae_enqueue_graph(q4_img_vae_ocl_cache_t *c,
+                                  uint32_t h_lat,
+                                  uint32_t w_lat,
+                                  bool divide_by_scaling_factor,
+                                  bool clamp_neg1_pos1,
+                                  bool use_img2d_act,
+                                  bool use_fused_up2x,
+                                  uint64_t *t_prof) {
+    ocl_vae_ctx_t *o = &c->o;
+    const ocl_wan_weights_t *w = &c->wan;
+    ocl_mem cur = c->scr_cur, nxt = c->scr_nxt;
+    ocl_mem tmp_f32 = c->scr_tmp_f32, tmp_f16 = c->scr_tmp_f16, tmp_img = c->scr_tmp_img;
+    const uint32_t sp0 = h_lat * w_lat;
+    uint32_t H = h_lat, W = w_lat;
+    const float inv_s = divide_by_scaling_factor ? (1.0f / Q4_WAN_VAE_SCALING_FACTOR) : 1.0f;
+
+    bool ok = ocl_enq_in_pack(c, c->scr_d_in, tmp_f16, 4u, sp0, inv_s);
+    if (ok) ok = ocl_enq_conv(c, &w->post_q, tmp_f16, false, NULL, nxt, H, W);
+    if (ok) {
+        if (use_img2d_act) ok = ocl_enq_f32_to_img2d(c, nxt, tmp_img, 4u, H, W);
+        else               ok = ocl_enq_f32_to_f16(c, nxt, tmp_f16, 4u * sp0);
+    }
+    if (ok) ok = ocl_enq_conv(c, &w->conv_in, use_img2d_act ? tmp_img : tmp_f16, use_img2d_act, NULL, cur, H, W);
+
+    /* mid_block */
+    if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r0, cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    if (ok) { ok = ocl_run_mid_attn(c, w->mid_norm_g, NULL, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r1, cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    ocl_prof_mark(c, "mid", t_prof);
+
+    /* up_blocks.0 */
+    for (int i = 0; i < 3 && ok; i++) {
+        ok = ocl_run_resnet_reused(c, &w->up0_r[i], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W);
+        ocl_mem s = cur; cur = nxt; nxt = s;
+    }
+    if (ok) { ok = ocl_enq_upsample2x(c, &w->up0_rs, cur, tmp_f16, nxt, 384u, H, W, use_fused_up2x); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
+    ocl_prof_mark(c, "up0", t_prof);
+
+    /* up_blocks.1 */
+    for (int i = 0; i < 3 && ok; i++) {
+        ok = ocl_run_resnet_reused(c, &w->up1_r[i], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W);
+        ocl_mem s = cur; cur = nxt; nxt = s;
+    }
+    if (ok) { ok = ocl_enq_upsample2x(c, &w->up1_rs, cur, tmp_f16, nxt, 384u, H, W, use_fused_up2x); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
+    ocl_prof_mark(c, "up1", t_prof);
+    if (ok && !c->rec_capturing && (size_t)H * W >= 256u * 256u) (void)o->cl.Flush(o->q);
+
+    /* up_blocks.2 */
+    for (int i = 0; i < 3 && ok; i++) {
+        ok = ocl_run_resnet_reused(c, &w->up2_r[i], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W);
+        ocl_mem s = cur; cur = nxt; nxt = s;
+    }
+    if (ok) { ok = ocl_enq_upsample2x(c, &w->up2_rs, cur, tmp_f16, nxt, 192u, H, W, use_fused_up2x); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
+    ocl_prof_mark(c, "up2", t_prof);
+
+    /* up_blocks.3 + norm_out + conv_out -> NCHW [4, H, W] into scr_d_out */
+    for (int i = 0; i < 3 && ok; i++) {
+        ok = ocl_run_resnet_reused(c, &w->up3_r[i], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W);
+        ocl_mem s = cur; cur = nxt; nxt = s;
+    }
+    ocl_prof_mark(c, "up3", t_prof);
+
+    if (ok) {
+        const uint32_t sp3 = H * W;
+        const uint32_t out_ch = 4u;
+        const int do_clamp = clamp_neg1_pos1 ? 1 : 0;
+        const ocl_mem act_t = use_img2d_act ? tmp_img : tmp_f16;
+        ok = ocl_enq_wan_rms(c, cur, w->norm_out_g, act_t, use_img2d_act, 96u, H, W, 1);
+        if (ok) ok = ocl_enq_conv(c, &w->conv_out, act_t, use_img2d_act, NULL, nxt, H, W);
+        if (ok) {
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 0, sizeof(ocl_mem),  &nxt)          == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 1, sizeof(ocl_mem),  &c->scr_d_out) == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp3)          == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp)     == OCL_SUCCESS);
+            size_t g = 0u, l = 0u;
+            q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp3, &g, &l);
+            ok = ok && ocl_ndrange(c, o->k_out_nchw, 1u, &g, &l);
+        }
+    }
+    return ok;
+}
 
 static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
                                      bool warm_hit,
@@ -2291,22 +3918,45 @@ static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
                                      q4_img_vae_timing_t *out_timing,
                                      bool log_banner) {
     ocl_vae_ctx_t *o = &c->o;
-    const ocl_wan_weights_t *w = &c->wan;
-
     const uint64_t t_run0 = q4_img_now_ns();
     if (out_timing && log_banner) out_timing->other_ms += (double)(t_run0 - t_init0) * 1e-6;
     uint64_t t_prof = t_run0;
 
-    /* Pre-allocate ALL stage activations ONCE (alias mid_attn qkv_nc4 -> tmp_f32 and
-     * qkv_row -> nxt since max_f32_bytes = 6144*sp0*4 >= 5.33x mid_qkv_bytes = 1152*sp0*4:
-     * saves -36 MiB @ 512^2 / -144 MiB @ 1024^2 with 0-ULP bit-exact output!). */
     const size_t sp0           = (size_t)h_lat * (size_t)w_lat;
-    const size_t max_f32_bytes = 6144u  * sp0 * sizeof(float);
-    const size_t max_f16_bytes = 12288u * sp0 * sizeof(uint16_t);
-    const uint64_t wan_single_b = (max_f32_bytes >= max_f16_bytes)
-                                ? (uint64_t)max_f32_bytes : (uint64_t)max_f16_bytes;
-    const uint64_t wan_total_b  = 3ULL * (uint64_t)max_f32_bytes + (uint64_t)max_f16_bytes +
-                                  16ULL * (uint64_t)sp0 * (uint64_t)sizeof(float);
+    const size_t sp_out        = sp0 * 64u;
+    const size_t max_f32_bytes = 6144u * sp0 * sizeof(float);
+    const size_t in_bytes      = 16u * sp0 * sizeof(float);
+    const size_t out_bytes     = 4u * sp_out * sizeof(float);
+    const bool use_fused_up2x  = o->has_fused_up2x;
+
+    /* Compute required 2D activation image dimensions across all WanVAE 3x3 conv stages */
+    size_t req_img_w = 0u, req_img_h = 0u;
+    bool use_img2d_act = o->has_img2d;
+    if (use_img2d_act) {
+        const uint32_t c4s[4] = { 96u, 96u, 48u, 24u };
+        const uint32_t hs[4]  = { h_lat, h_lat * 2u, h_lat * 4u, h_lat * 8u };
+        const uint32_t ws[4]  = { w_lat, w_lat * 2u, w_lat * 4u, w_lat * 8u };
+        for (int i = 0; i < 4; i++) {
+            if (ws[i] > o->max_img2d_w) { use_img2d_act = false; break; }
+            uint32_t iw = 0u, ih = 0u;
+            ocl_img2d_dims_for_tensor(c4s[i], hs[i], ws[i], o->max_img2d_w, &iw, &ih);
+            if (iw > o->max_img2d_w || ih > o->max_img2d_h) { use_img2d_act = false; break; }
+            if (iw > req_img_w) req_img_w = iw;
+            if (ih > req_img_h) req_img_h = ih;
+        }
+    }
+    if (!use_img2d_act) { req_img_w = 0u; req_img_h = 0u; }
+
+    /* When image2d_t + fused up2x are active, tmp_f16 only serves post_q & mid_attn (384*sp0)! */
+    const size_t max_f16_bytes = (use_img2d_act && use_fused_up2x)
+                               ? (384u * sp0 * sizeof(uint16_t))
+                               : (12288u * sp0 * sizeof(uint16_t));
+    const uint64_t img_bytes   = (uint64_t)req_img_w * (uint64_t)req_img_h * 8ULL;
+    uint64_t wan_single_b      = (uint64_t)max_f32_bytes;
+    if ((uint64_t)max_f16_bytes > wan_single_b) wan_single_b = (uint64_t)max_f16_bytes;
+    if (img_bytes > wan_single_b)               wan_single_b = img_bytes;
+    const uint64_t wan_total_b = 3ULL * (uint64_t)max_f32_bytes + (uint64_t)max_f16_bytes +
+                                 img_bytes + (uint64_t)in_bytes + (uint64_t)out_bytes;
     if (!q4_img_ocl_alloc_within_limits(wan_single_b, wan_total_b,
                                         o->max_mem_alloc_bytes, o->global_mem_bytes)) {
         if (log_banner) {
@@ -2320,111 +3970,94 @@ static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
         }
         return Q4_IMG_ERR_OOM;
     }
-    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
-    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
-    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e0);
-    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e1);
-    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e2);
-    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f16_bytes, NULL, &e3);
-    d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
-                                 16u * sp0 * sizeof(float), (void *)latents_chw, &e6);
-    const bool alloc_ok = (cur && e0 == OCL_SUCCESS &&
-                           nxt && e1 == OCL_SUCCESS &&
-                           tmp_f32 && e2 == OCL_SUCCESS &&
-                           tmp_f16 && e3 == OCL_SUCCESS &&
-                           d_in && e6 == OCL_SUCCESS);
+
+    const bool alloc_ok = ocl_cache_ensure_scratch(c, max_f32_bytes, max_f16_bytes,
+                                                   req_img_w, req_img_h, in_bytes, out_bytes);
     bool ok = alloc_ok;
+    bool used_rec = false;
 
     if (ok) {
-        uint32_t H = h_lat, W = w_lat;
-        float inv_s = divide_by_scaling_factor ? (1.0f / Q4_WAN_VAE_SCALING_FACTOR) : 1.0f;
-        ok = ocl_enq_in_pack(o, d_in, tmp_f16, 4u, (uint32_t)sp0, inv_s);
-        if (ok) ok = ocl_enq_conv(c, &w->post_q, tmp_f16, NULL, nxt, H, W);
-        if (ok) ok = ocl_enq_f32_to_f16(o, nxt, tmp_f16, 4u * (uint32_t)sp0);
-        if (ok) ok = ocl_enq_conv(c, &w->conv_in, tmp_f16, NULL, cur, H, W);
-
-        /* mid_block (in-order queue: tmp_f32 dead throughout mid_attn; nxt dead until proj_w!) */
-        if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r0, cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_mid_attn(c, w->mid_norm_g, NULL, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r1, cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        ocl_prof_mark(o, "mid", &t_prof);
-
-        /* up_blocks.0 */
-        for (int i = 0; i < 3 && ok; i++) {
-            ok = ocl_run_resnet_reused(c, &w->up0_r[i], cur, nxt, tmp_f32, tmp_f16, H, W);
-            ocl_mem s = cur; cur = nxt; nxt = s;
+        if (o->cl.EnqueueWriteBuffer) {
+            ok = (o->cl.EnqueueWriteBuffer(o->q, c->scr_d_in, OCL_FALSE, 0u, in_bytes,
+                                           latents_chw, 0u, NULL, NULL) == OCL_SUCCESS);
+        } else {
+            /* Ultra-rare fallback if EnqueueWriteBuffer missing: recreate d_in with COPY_HOST_PTR */
+            ocl_cache_clear_recordings(c);
+            o->cl.ReleaseMemObject(c->scr_d_in);
+            ocl_int e = OCL_SUCCESS;
+            c->scr_d_in = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
+                                             in_bytes, (void *)latents_chw, &e);
+            ok = (c->scr_d_in != NULL && e == OCL_SUCCESS);
         }
-        if (ok) { ok = ocl_enq_upsample2x(c, &w->up0_rs, cur, tmp_f16, nxt, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
-        ocl_prof_mark(o, "up0", &t_prof);
-
-        /* up_blocks.1 */
-        for (int i = 0; i < 3 && ok; i++) {
-            ok = ocl_run_resnet_reused(c, &w->up1_r[i], cur, nxt, tmp_f32, tmp_f16, H, W);
-            ocl_mem s = cur; cur = nxt; nxt = s;
-        }
-        if (ok) { ok = ocl_enq_upsample2x(c, &w->up1_rs, cur, tmp_f16, nxt, 384u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
-        ocl_prof_mark(o, "up1", &t_prof);
-        if (ok && (size_t)H * W >= 256u * 256u) (void)o->cl.Flush(o->q); /* 1 mid-way IB break */
-
-        /* up_blocks.2 */
-        for (int i = 0; i < 3 && ok; i++) {
-            ok = ocl_run_resnet_reused(c, &w->up2_r[i], cur, nxt, tmp_f32, tmp_f16, H, W);
-            ocl_mem s = cur; cur = nxt; nxt = s;
-        }
-        if (ok) { ok = ocl_enq_upsample2x(c, &w->up2_rs, cur, tmp_f16, nxt, 192u, H, W); ocl_mem s = cur; cur = nxt; nxt = s; H *= 2u; W *= 2u; }
-        ocl_prof_mark(o, "up2", &t_prof);
-
-        /* up_blocks.3 + norm_out + conv_out -> NCHW [4, H, W] */
-        for (int i = 0; i < 3 && ok; i++) {
-            ok = ocl_run_resnet_reused(c, &w->up3_r[i], cur, nxt, tmp_f32, tmp_f16, H, W);
-            ocl_mem s = cur; cur = nxt; nxt = s;
-        }
-        ocl_prof_mark(o, "up3", &t_prof);
 
         if (ok) {
-            const uint32_t sp3 = H * W;
-            const uint32_t out_ch = 4u;
-            const int do_clamp = clamp_neg1_pos1 ? 1 : 0;
-            ok = ocl_enq_wan_rms(o, cur, w->norm_out_g, tmp_f16, 96u, H, W, 1);
-            if (ok) ok = ocl_enq_conv(c, &w->conv_out, tmp_f16, NULL, nxt, H, W);
-            if (ok) {
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 0, sizeof(ocl_mem),  &nxt)      == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 1, sizeof(ocl_mem),  &tmp_f32)  == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp3)      == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)   == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp) == OCL_SUCCESS);
-                size_t g = 0u, l = 0u;
-                q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp3, &g, &l);
-                ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_out_nchw, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
+            const ocl_rec_key_t want_key = {
+                (uint32_t)Q4_IMG_ARCH_VAE_QWEN_WAN, h_lat, w_lat,
+                divide_by_scaling_factor, clamp_neg1_pos1, use_img2d_act, use_fused_up2x
+            };
+            bool ran = false;
+            if (!o->prof_on && o->has_recordable) {
+                if (!c->rec_valid || !ocl_rec_key_eq(&c->rec_key, &want_key)) {
+                    ocl_cache_clear_recordings(c);
+                    c->rec_capturing = true;
+                    bool rok = wan_vae_enqueue_graph(c, h_lat, w_lat, divide_by_scaling_factor,
+                                                     clamp_neg1_pos1, use_img2d_act, use_fused_up2x, &t_prof);
+                    c->rec_capturing = false;
+                    if (rok && c->n_recs > 0u) {
+                        if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) == OCL_SUCCESS) {
+                            c->rec_valid = true;
+                            c->rec_key   = want_key;
+                        } else {
+                            rok = false;
+                        }
+                    }
+                    if (!rok) {
+                        ocl_cache_clear_recordings(c);
+                        o->has_recordable = false;
+                    }
+                }
+                if (c->rec_valid) {
+                    if (ocl_replay_recordings(c)) {
+                        ran      = true;
+                        used_rec = true;
+                    } else {
+                        ocl_cache_clear_recordings(c);
+                        o->has_recordable = false;
+                    }
+                }
             }
-            if (ok) ok = (o->cl.Finish(o->q) == OCL_SUCCESS);
-            if (ok) {
-                ok = (o->cl.EnqueueReadBuffer(o->q, tmp_f32, OCL_TRUE, 0u, 4u * (size_t)sp3 * sizeof(float),
-                                              out_rgba_f32, 0u, NULL, NULL) == OCL_SUCCESS);
+            if (!ran) {
+                ok = wan_vae_enqueue_graph(c, h_lat, w_lat, divide_by_scaling_factor,
+                                           clamp_neg1_pos1, use_img2d_act, use_fused_up2x, &t_prof);
             }
-            ocl_prof_mark(o, "head", &t_prof);
-            if (ok) ok = ocl_audit_output_f32(out_rgba_f32, 4u * (size_t)sp3, "WanVAE");
         }
+
+        /* Blocking readback on in-order queue: ZERO redundant clFinish needed before read! */
+        if (ok) {
+            ok = (o->cl.EnqueueReadBuffer(o->q, c->scr_d_out, OCL_TRUE, 0u, out_bytes,
+                                          out_rgba_f32, 0u, NULL, NULL) == OCL_SUCCESS);
+        }
+        if (!ok) {
+            (void)o->cl.Finish(o->q);
+        }
+        ocl_prof_mark(c, "head", &t_prof);
+        if (ok) ok = ocl_audit_output_f32(out_rgba_f32, 4u * sp_out, "WanVAE");
     }
 
     const double gpu_ms = (double)(q4_img_now_ns() - t_run0) * 1e-6;
     if (out_timing) out_timing->gemm_ms += gpu_ms;
     if (log_banner) {
         if (ok) {
-            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 BN32 GPU decode ok (%ux%u, bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
-                    w_lat * 8u, h_lat * 8u, o->cache_hit ? "hit" : "miss",
-                    warm_hit ? "hit" : "cold",
+            fprintf(stderr,
+                    "[q4-img] WanVAE OpenCL v10 GPU decode ok (%ux%u, img2d=%d, fup2x=%d, rec=%d, bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
+                    w_lat * 8u, h_lat * 8u, use_img2d_act ? 1 : 0, use_fused_up2x ? 1 : 0, used_rec ? 1 : 0,
+                    o->cache_hit ? "hit" : "miss", warm_hit ? "hit" : "cold",
                     (double)(t_run0 - t_init0) * 1e-6, gpu_ms);
         } else if (alloc_ok) {
-            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 GPU decode failed; falling back to Hexagon/CPU\n");
+            fprintf(stderr, "[q4-img] WanVAE OpenCL v10 GPU decode failed; falling back to Hexagon/CPU\n");
         }
     }
 
-    if (d_in)    o->cl.ReleaseMemObject(d_in);
-    if (cur)     o->cl.ReleaseMemObject(cur);
-    if (nxt)     o->cl.ReleaseMemObject(nxt);
-    if (tmp_f32) o->cl.ReleaseMemObject(tmp_f32);
-    if (tmp_f16) o->cl.ReleaseMemObject(tmp_f16);
     if (ok) return Q4_IMG_OK;
     return alloc_ok ? Q4_IMG_ERR_DSP : Q4_IMG_ERR_OOM;
 }
@@ -2486,6 +4119,8 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
         return Q4_IMG_ERR_DSP;
     }
 
+    ocl_set_perf_hint(&c->o, OCL_PERF_HINT_HIGH_QCOM);
+
     const size_t   sp0          = (size_t)h_lat * (size_t)w_lat;
     const uint64_t est_act_b    = 4ULL * 6144ULL * (uint64_t)sp0 * sizeof(float);
     const uint64_t avail_b      = q4_img_mem_available_bytes();
@@ -2500,8 +4135,6 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                                        out_rgba_f32, out_timing, true);
     }
     if ((prefer_tiled || rc == Q4_IMG_ERR_OOM) && (h_lat > 32u || w_lat > 32u)) {
-        /* OOM-safe / tight-RAM feathered 4-ch RGBA OpenCL tiling:
-         * 1024x1024 uses 512x512 tiles (-1.27 GiB GPU RAM!); 512x512 OOM uses 256x256 tiles! */
         const uint32_t tile_px = (h_lat > 64u || w_lat > 64u) ? 512u : 256u;
         const uint32_t ov_px   = (tile_px >= 512u) ? 64u : 32u;
         q4_img_vae_tile_params_t tp = { tile_px, ov_px, 8u };
@@ -2512,10 +4145,13 @@ int q4_img_wan_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
         rc = q4_img_vae_decode_tiled_rgba(latents_chw, 16u, h_lat, w_lat, &tp,
                                           wan_ocl_tile_cb, &tctx, out_rgba_f32);
         if (rc == Q4_IMG_OK) {
-            fprintf(stderr, "[q4-img] WanVAE OpenCL v6 tiled RGBA decode ok (%ux%u, tile=%u, ov=%u, gpu=%.1f ms)\n",
+            fprintf(stderr, "[q4-img] WanVAE OpenCL v10 tiled RGBA decode ok (%ux%u, tile=%u, ov=%u, gpu=%.1f ms)\n",
                     w_lat * 8u, h_lat * 8u, tile_px, ov_px, out_timing ? out_timing->gemm_ms : 0.0);
         }
     }
+
+    /* Release GPU high-clock perf hint immediately after Stage-3 VAE */
+    ocl_set_perf_hint(&c->o, OCL_PERF_HINT_NORMAL_QCOM);
 
     pthread_mutex_unlock(&c->mu);
     if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
@@ -2536,8 +4172,86 @@ int q4_img_wan_vae_decode_ocl_f32(const q4_img_file_t *vae_file,
 }
 
 /* =========================================================================
- * 2. AutoencoderKLFlux2 / FLUX.2-small-decoder OpenCL v6 GPU Decoder
+ * 2. AutoencoderKLFlux2 / FLUX.2-small-decoder OpenCL v10 GPU Decoder
  * ========================================================================= */
+
+static bool flux2_vae_enqueue_graph(q4_img_vae_ocl_cache_t *c,
+                                    uint32_t H0,
+                                    uint32_t W0,
+                                    bool clamp_neg1_pos1,
+                                    bool use_img2d_act,
+                                    bool use_fused_up2x,
+                                    uint64_t *t_prof) {
+    ocl_vae_ctx_t *o = &c->o;
+    const ocl_flux2_weights_t *w = &c->flux2;
+    const q4_img_flux2_vae_layout_t *L = &w->L;
+    const uint32_t C0 = L->c_stage[0], C1 = L->c_stage[1];
+    const uint32_t C2 = L->c_stage[2], C3 = L->c_stage[3];
+    const uint32_t up_c[4] = { C3, C2, C1, C0 };
+
+    ocl_mem cur = c->scr_cur, nxt = c->scr_nxt;
+    ocl_mem tmp_f32 = c->scr_tmp_f32, tmp_f16 = c->scr_tmp_f16, tmp_img = c->scr_tmp_img;
+    const uint32_t sp0 = H0 * W0;
+    uint32_t H = H0, W = W0;
+    bool ok = true;
+
+    if (L->has_post_quant) {
+        ok = ocl_enq_in_pack(c, c->scr_d_in, tmp_f16, 8u, sp0, 1.0f);
+        if (ok) ok = ocl_enq_conv(c, &w->post_q, tmp_f16, false, NULL, nxt, H, W);
+        if (ok) {
+            if (use_img2d_act) ok = ocl_enq_f32_to_img2d(c, nxt, tmp_img, 8u, H, W);
+            else               ok = ocl_enq_f32_to_f16(c, nxt, tmp_f16, 8u * sp0);
+        }
+    } else {
+        if (use_img2d_act) ok = ocl_enq_in_pack_img2d(c, c->scr_d_in, tmp_img, 8u, H, W, 1.0f);
+        else               ok = ocl_enq_in_pack(c, c->scr_d_in, tmp_f16, 8u, sp0, 1.0f);
+    }
+    if (ok) ok = ocl_enq_conv(c, &w->conv_in, use_img2d_act ? tmp_img : tmp_f16, use_img2d_act, NULL, cur, H, W);
+
+    /* mid_block */
+    if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[0], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    if (ok) { ok = ocl_run_mid_attn(c, w->mid_gn_g, w->mid_gn_b, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, C3, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[1], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
+    ocl_prof_mark(c, "f2_mid", t_prof);
+
+    /* 4 UpDecoderBlock2D stages */
+    for (uint32_t s = 0u; s < 4u && ok; s++) {
+        for (uint32_t r = 0u; r < L->n_resnets && ok; r++) {
+            ok = ocl_run_resnet_reused(c, &w->up_r[s][r], cur, nxt, tmp_f32, tmp_f16, tmp_img, use_img2d_act, H, W);
+            ocl_mem sw = cur; cur = nxt; nxt = sw;
+        }
+        if (s < 3u && ok) {
+            ok = ocl_enq_upsample2x(c, &w->up_conv[s], cur, tmp_f16, nxt, up_c[s], H, W, use_fused_up2x);
+            ocl_mem sw = cur; cur = nxt; nxt = sw;
+            H *= 2u; W *= 2u;
+        }
+        if (ok && !c->rec_capturing && s == 1u && (size_t)H * W >= 256u * 256u) (void)o->cl.Flush(o->q);
+        char tag[16];
+        snprintf(tag, sizeof(tag), "f2_up%u", s);
+        ocl_prof_mark(c, tag, t_prof);
+    }
+
+    /* conv_norm_out -> SiLU -> conv_out (C0 -> 3 RGB) -> NCHW FP32 [3, H, W] into scr_d_out */
+    if (ok) {
+        const uint32_t sp_out = H * W;
+        const uint32_t out_ch = 3u;
+        const int do_clamp = clamp_neg1_pos1 ? 1 : 0;
+        const ocl_mem act_t = use_img2d_act ? tmp_img : tmp_f16;
+        ok = ocl_enq_flux2_gn32(c, cur, w->norm_out_g, w->norm_out_b, act_t, use_img2d_act, C0, H, W, 1);
+        if (ok) ok = ocl_enq_conv(c, &w->conv_out, act_t, use_img2d_act, NULL, nxt, H, W);
+        if (ok) {
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 0, sizeof(ocl_mem),  &nxt)          == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 1, sizeof(ocl_mem),  &c->scr_d_out) == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp_out)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)       == OCL_SUCCESS);
+            ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp)     == OCL_SUCCESS);
+            size_t g = 0u, l = 0u;
+            q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp_out, &g, &l);
+            ok = ok && ocl_ndrange(c, o->k_out_nchw, 1u, &g, &l);
+        }
+    }
+    return ok;
+}
 
 int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                                        const q4_img_file_t *vae_file,
@@ -2574,12 +4288,12 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     const q4_img_flux2_vae_layout_t *L = &w->L;
     const uint32_t C0 = L->c_stage[0], C1 = L->c_stage[1];
     const uint32_t C2 = L->c_stage[2], C3 = L->c_stage[3];
-    const uint32_t up_c[4] = { C3, C2, C1, C0 };
 
     /* Host BN denorm (eps=1e-4) + exact 2x2 unpatchify (< 0.1 ms) */
     const uint32_t H0 = apply_bn_unpatchify ? (h_lat * 2u) : h_lat;
     const uint32_t W0 = apply_bn_unpatchify ? (w_lat * 2u) : w_lat;
     const size_t   sp0 = (size_t)H0 * (size_t)W0;
+    const size_t   sp_out = sp0 * 64u;
     float *z32_host = NULL;
     const float *z32_ptr = latents_chw;
     if (apply_bn_unpatchify) {
@@ -2600,11 +4314,13 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
         z32_ptr = z32_host;
     }
 
+    ocl_set_perf_hint(o, OCL_PERF_HINT_HIGH_QCOM);
+
     const uint64_t t_run0 = q4_img_now_ns();
     if (out_timing) out_timing->other_ms += (double)(t_run0 - t_init0) * 1e-6;
     uint64_t t_prof = t_run0;
 
-    /* Peak activation bytes across all 4 stages & 3 upsamples (pre-allocated ONCE!) */
+    /* Peak activation sizes across all 4 stages & 3 upsamples */
     size_t peak_f32_el = (size_t)C3 * sp0;
     size_t peak_f16_el = peak_f32_el;
     const size_t stage_el[4] = {
@@ -2626,13 +4342,46 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     if ((size_t)3u * C3 * sp0 > peak_f32_el) peak_f32_el = (size_t)3u * C3 * sp0;
     if (peak_f32_el > peak_f16_el) peak_f16_el = peak_f32_el;
 
-    /* Pre-check against CL_DEVICE_MAX_MEM_ALLOC_SIZE & CL_DEVICE_GLOBAL_MEM_SIZE before
-     * calling clCreateBuffer (guards Adreno 840 1,385 MiB / mid-tier 512 MiB driver limits!). */
-    const uint64_t f32_buf_b = (uint64_t)peak_f32_el * (uint64_t)sizeof(float);
-    const uint64_t f16_buf_b = (uint64_t)peak_f16_el * (uint64_t)sizeof(uint16_t);
-    const uint64_t in_buf_b  = 32ULL * (uint64_t)sp0 * (uint64_t)sizeof(float);
-    const uint64_t single_b  = (f32_buf_b >= f16_buf_b) ? f32_buf_b : f16_buf_b;
-    const uint64_t total_b   = 3ULL * f32_buf_b + f16_buf_b + in_buf_b;
+    const bool use_fused_up2x = o->has_fused_up2x;
+    size_t req_img_w = 0u, req_img_h = 0u;
+    bool use_img2d_act = o->has_img2d;
+    if (use_img2d_act) {
+        /* Scan EVERY actual 3x3 conv input shape (conv_in, mid, up_r[s][r].conv1/2, conv_out) */
+        const uint32_t stage_h[4] = { H0, H0 * 2u, H0 * 4u, H0 * 8u };
+        const uint32_t stage_w[4] = { W0, W0 * 2u, W0 * 4u, W0 * 8u };
+        const uint32_t c_scan[6][3] = {
+            { 8u,           H0,         W0         },
+            { C3 >> 2u,     stage_h[0], stage_w[0] },
+            { (C3 > C2 ? C3 : C2) >> 2u, stage_h[1], stage_w[1] },
+            { (C2 > C1 ? C2 : C1) >> 2u, stage_h[2], stage_w[2] },
+            { (C1 > C0 ? C1 : C0) >> 2u, stage_h[3], stage_w[3] },
+            { C0 >> 2u,     stage_h[3], stage_w[3] }
+        };
+        for (int i = 0; i < 6; i++) {
+            if (c_scan[i][2] > o->max_img2d_w) { use_img2d_act = false; break; }
+            uint32_t iw = 0u, ih = 0u;
+            ocl_img2d_dims_for_tensor(c_scan[i][0], c_scan[i][1], c_scan[i][2], o->max_img2d_w, &iw, &ih);
+            if (iw > o->max_img2d_w || ih > o->max_img2d_h) { use_img2d_act = false; break; }
+            if (iw > req_img_w) req_img_w = iw;
+            if (ih > req_img_h) req_img_h = ih;
+        }
+    }
+    if (!use_img2d_act) { req_img_w = 0u; req_img_h = 0u; }
+
+    /* With image2d_t + fused up2x, tmp_f16 is only used at H0xW0 (post_q & mid_attn)! */
+    const size_t f32_buf_b = peak_f32_el * sizeof(float);
+    const size_t f16_buf_b = (use_img2d_act && use_fused_up2x)
+                           ? (((size_t)C3 > 32u ? (size_t)C3 : 32u) * sp0 * sizeof(uint16_t))
+                           : (peak_f16_el * sizeof(uint16_t));
+    const size_t in_buf_b  = 32u * sp0 * sizeof(float);
+    const size_t out_buf_b = 3u * sp_out * sizeof(float);
+    const uint64_t img_b   = (uint64_t)req_img_w * (uint64_t)req_img_h * 8ULL;
+
+    uint64_t single_b = (uint64_t)f32_buf_b;
+    if ((uint64_t)f16_buf_b > single_b) single_b = (uint64_t)f16_buf_b;
+    if (img_b > single_b)               single_b = img_b;
+    const uint64_t total_b = 3ULL * (uint64_t)f32_buf_b + (uint64_t)f16_buf_b +
+                             img_b + (uint64_t)in_buf_b + (uint64_t)out_buf_b;
     if (!q4_img_ocl_alloc_within_limits(single_b, total_b,
                                         o->max_mem_alloc_bytes, o->global_mem_bytes)) {
         fprintf(stderr,
@@ -2642,104 +4391,102 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                 (double)total_b / (1024.0 * 1024.0),
                 (double)o->max_mem_alloc_bytes / (1024.0 * 1024.0),
                 (double)o->global_mem_bytes / (1024.0 * 1024.0));
+        ocl_set_perf_hint(o, OCL_PERF_HINT_NORMAL_QCOM);
         free(z32_host);
         pthread_mutex_unlock(&c->mu);
         if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
         return Q4_IMG_ERR_OOM;
     }
 
-    /* Alias mid_attn qkv_nc4 -> tmp_f32 and qkv_row -> nxt (in-order queue; -36/-144 MiB GPU RAM!). */
-    ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
-    ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
-    cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e0);
-    nxt     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e1);
-    tmp_f32 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f32_el * sizeof(float),    NULL, &e2);
-    tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f16_el * sizeof(uint16_t), NULL, &e3);
-    d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
-                                 32u * sp0 * sizeof(float), (void *)z32_ptr, &e6);
-    const bool alloc_ok = (cur && e0 == OCL_SUCCESS &&
-                           nxt && e1 == OCL_SUCCESS &&
-                           tmp_f32 && e2 == OCL_SUCCESS &&
-                           tmp_f16 && e3 == OCL_SUCCESS &&
-                           d_in && e6 == OCL_SUCCESS);
+    const bool alloc_ok = ocl_cache_ensure_scratch(c, f32_buf_b, f16_buf_b,
+                                                   req_img_w, req_img_h, in_buf_b, out_buf_b);
     bool ok = alloc_ok;
+    bool used_rec = false;
 
     if (ok) {
-        uint32_t H = H0, W = W0;
-        ok = ocl_enq_in_pack(o, d_in, tmp_f16, 8u, (uint32_t)sp0, 1.0f);
-        if (L->has_post_quant) {
-            if (ok) ok = ocl_enq_conv(c, &w->post_q, tmp_f16, NULL, nxt, H, W);
-            if (ok) ok = ocl_enq_f32_to_f16(o, nxt, tmp_f16, 8u * (uint32_t)sp0);
-        }
-        if (ok) ok = ocl_enq_conv(c, &w->conv_in, tmp_f16, NULL, cur, H, W);
-
-        /* mid_block */
-        if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[0], cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_mid_attn(c, w->mid_gn_g, w->mid_gn_b, &w->mid_qkv, &w->mid_proj, cur, nxt, tmp_f16, tmp_f32, nxt, C3, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        if (ok) { ok = ocl_run_resnet_reused(c, &w->mid_r[1], cur, nxt, tmp_f32, tmp_f16, H, W); ocl_mem s = cur; cur = nxt; nxt = s; }
-        ocl_prof_mark(o, "f2_mid", &t_prof);
-
-        /* 4 UpDecoderBlock2D stages */
-        for (uint32_t s = 0u; s < 4u && ok; s++) {
-            for (uint32_t r = 0u; r < L->n_resnets && ok; r++) {
-                ok = ocl_run_resnet_reused(c, &w->up_r[s][r], cur, nxt, tmp_f32, tmp_f16, H, W);
-                ocl_mem sw = cur; cur = nxt; nxt = sw;
-            }
-            if (s < 3u && ok) {
-                ok = ocl_enq_upsample2x(c, &w->up_conv[s], cur, tmp_f16, nxt, up_c[s], H, W);
-                ocl_mem sw = cur; cur = nxt; nxt = sw;
-                H *= 2u; W *= 2u;
-            }
-            if (ok && s == 1u && (size_t)H * W >= 256u * 256u) (void)o->cl.Flush(o->q); /* 1 mid-way IB break */
-            char tag[16];
-            snprintf(tag, sizeof(tag), "f2_up%u", s);
-            ocl_prof_mark(o, tag, &t_prof);
+        if (o->cl.EnqueueWriteBuffer) {
+            ok = (o->cl.EnqueueWriteBuffer(o->q, c->scr_d_in, OCL_FALSE, 0u, in_buf_b,
+                                           z32_ptr, 0u, NULL, NULL) == OCL_SUCCESS);
+        } else {
+            ocl_cache_clear_recordings(c);
+            o->cl.ReleaseMemObject(c->scr_d_in);
+            ocl_int e = OCL_SUCCESS;
+            c->scr_d_in = ocl_create_buf_opt(o, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
+                                             in_buf_b, (void *)z32_ptr, &e);
+            ok = (c->scr_d_in != NULL && e == OCL_SUCCESS);
         }
 
-        /* conv_norm_out -> SiLU -> conv_out (C0 -> 3 RGB) -> NCHW FP32 [3, H, W] */
         if (ok) {
-            const uint32_t sp_out = H * W;
-            const uint32_t out_ch = 3u;
-            const int do_clamp = clamp_neg1_pos1 ? 1 : 0;
-            ok = ocl_enq_flux2_gn32(c, cur, w->norm_out_g, w->norm_out_b, tmp_f16, C0, H, W, 1);
-            if (ok) ok = ocl_enq_conv(c, &w->conv_out, tmp_f16, NULL, nxt, H, W);
-            if (ok) {
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 0, sizeof(ocl_mem),  &nxt)      == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 1, sizeof(ocl_mem),  &tmp_f32)  == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 2, sizeof(ocl_uint), &sp_out)   == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 3, sizeof(ocl_uint), &out_ch)   == OCL_SUCCESS);
-                ok = ok && (o->cl.SetKernelArg(o->k_out_nchw, 4, sizeof(ocl_int),  &do_clamp) == OCL_SUCCESS);
-                size_t g = 0u, l = 0u;
-                q4_img_ocl_plan_lws_cu(o->max_cu, o->max_wg, o->wave_sz, sp_out, &g, &l);
-                ok = ok && (o->cl.EnqueueNDRangeKernel(o->q, o->k_out_nchw, 1u, NULL, &g, &l, 0u, NULL, NULL) == OCL_SUCCESS);
+            const ocl_rec_key_t want_key = {
+                (uint32_t)Q4_IMG_ARCH_VAE_FLUX2, H0, W0,
+                L->has_post_quant, clamp_neg1_pos1, use_img2d_act, use_fused_up2x
+            };
+            bool ran = false;
+            if (!o->prof_on && o->has_recordable) {
+                if (!c->rec_valid || !ocl_rec_key_eq(&c->rec_key, &want_key)) {
+                    ocl_cache_clear_recordings(c);
+                    c->rec_capturing = true;
+                    bool rok = flux2_vae_enqueue_graph(c, H0, W0, clamp_neg1_pos1,
+                                                       use_img2d_act, use_fused_up2x, &t_prof);
+                    c->rec_capturing = false;
+                    if (rok && c->n_recs > 0u) {
+                        if (o->cl.EndRecordingQCOM(c->recs[c->n_recs - 1u]) == OCL_SUCCESS) {
+                            c->rec_valid = true;
+                            c->rec_key   = want_key;
+                        } else {
+                            rok = false;
+                        }
+                    }
+                    if (!rok) {
+                        ocl_cache_clear_recordings(c);
+                        o->has_recordable = false;
+                    }
+                }
+                if (c->rec_valid) {
+                    if (ocl_replay_recordings(c)) {
+                        ran      = true;
+                        used_rec = true;
+                    } else {
+                        ocl_cache_clear_recordings(c);
+                        o->has_recordable = false;
+                    }
+                }
             }
-            if (ok) ok = (o->cl.Finish(o->q) == OCL_SUCCESS);
-            if (ok) {
-                ok = (o->cl.EnqueueReadBuffer(o->q, tmp_f32, OCL_TRUE, 0u, 3u * (size_t)sp_out * sizeof(float),
-                                              out_rgb_f32, 0u, NULL, NULL) == OCL_SUCCESS);
+            if (!ran) {
+                ok = flux2_vae_enqueue_graph(c, H0, W0, clamp_neg1_pos1,
+                                             use_img2d_act, use_fused_up2x, &t_prof);
             }
-            ocl_prof_mark(o, "f2_head", &t_prof);
-            if (ok) ok = ocl_audit_output_f32(out_rgb_f32, 3u * (size_t)sp_out, "Flux2VAE");
         }
+
+        /* Blocking readback on in-order queue: ZERO redundant clFinish before read! */
+        if (ok) {
+            ok = (o->cl.EnqueueReadBuffer(o->q, c->scr_d_out, OCL_TRUE, 0u, out_buf_b,
+                                          out_rgb_f32, 0u, NULL, NULL) == OCL_SUCCESS);
+        }
+        if (!ok) {
+            (void)o->cl.Finish(o->q);
+        }
+        ocl_prof_mark(c, "f2_head", &t_prof);
+        if (ok) ok = ocl_audit_output_f32(out_rgb_f32, 3u * sp_out, "Flux2VAE");
     }
+
+    /* Release GPU high-clock perf hint immediately after Stage-3 VAE */
+    ocl_set_perf_hint(o, OCL_PERF_HINT_NORMAL_QCOM);
 
     const double gpu_ms = (double)(q4_img_now_ns() - t_run0) * 1e-6;
     if (out_timing) out_timing->gemm_ms = gpu_ms;
     if (ok) {
-        fprintf(stderr, "[q4-img] Flux2VAE OpenCL v6 BN32 GPU decode ok (%ux%u, ch=[%u,%u,%u,%u], bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
-                W0 * 8u, H0 * 8u, C0, C1, C2, C3, o->cache_hit ? "hit" : "miss",
-                warm_hit ? "hit" : "cold",
+        fprintf(stderr,
+                "[q4-img] Flux2VAE OpenCL v10 GPU decode ok (%ux%u, ch=[%u,%u,%u,%u], img2d=%d, fup2x=%d, rec=%d, bin=%s, wcache=%s, init=%.1f ms, gpu=%.1f ms)\n",
+                W0 * 8u, H0 * 8u, C0, C1, C2, C3,
+                use_img2d_act ? 1 : 0, use_fused_up2x ? 1 : 0, used_rec ? 1 : 0,
+                o->cache_hit ? "hit" : "miss", warm_hit ? "hit" : "cold",
                 (double)(t_run0 - t_init0) * 1e-6, gpu_ms);
     } else if (alloc_ok) {
-        fprintf(stderr, "[q4-img] Flux2VAE OpenCL v6 GPU decode failed; falling back to Hexagon/CPU\n");
+        fprintf(stderr, "[q4-img] Flux2VAE OpenCL v10 GPU decode failed; falling back to Hexagon/CPU\n");
     }
 
     free(z32_host);
-    if (d_in)    o->cl.ReleaseMemObject(d_in);
-    if (cur)     o->cl.ReleaseMemObject(cur);
-    if (nxt)     o->cl.ReleaseMemObject(nxt);
-    if (tmp_f32) o->cl.ReleaseMemObject(tmp_f32);
-    if (tmp_f16) o->cl.ReleaseMemObject(tmp_f16);
     pthread_mutex_unlock(&c->mu);
     if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
     if (ok) return Q4_IMG_OK;

@@ -514,42 +514,150 @@ int q4_img_file_read_exact(const q4_img_file_t *f,
     return pread_all(f->fd, offset, dst, bytes);
 }
 
-/* Reusable 4 MiB 4096B-aligned anonymous bounce buffer for Android 16 VM_PFNMAP
- * DMA-BUF destinations (fixes NG-ODIR-DMABUF #91 EFAULT without page-cache bloat!). */
+/* Reusable double-buffered 2x4 MiB 4096B-aligned anonymous bounce buffers + async
+ * parallel-memcpy overlap for Android 16 VM_PFNMAP DMA-BUF destinations (fixes
+ * NG-ODIR-DMABUF #91 EFAULT without page-cache bloat AND hides memcpy behind UFS!). */
 #define Q4_IMG_OD_BOUNCE_BYTES (4u * 1024u * 1024u)
-static pthread_mutex_t g_od_bounce_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t        *g_od_bounce_buf = NULL;
 
-static uint8_t *od_acquire_bounce(bool *out_owned, size_t *out_cap) {
-    *out_owned = false;
-    *out_cap   = 0u;
+typedef struct od_par_copy_job {
+    uint8_t       *dst;
+    const uint8_t *src;
+    size_t         len;
+} od_par_copy_job_t;
+
+static void od_par_copy_worker(void *arg, uint32_t tid, uint32_t nt) {
+    const od_par_copy_job_t *j = (const od_par_copy_job_t *)arg;
+    const size_t chunk = (j->len / nt) & ~(size_t)4095u;
+    const size_t off   = (size_t)tid * chunk;
+    const size_t len   = (tid + 1u == nt) ? (j->len - off) : chunk;
+    if (len > 0u) memcpy(j->dst + off, j->src + off, len);
+}
+
+static void od_parallel_memcpy(uint8_t *dst, const uint8_t *src, size_t len) {
+    if (len < 1024u * 1024u) {
+        memcpy(dst, src, len);
+        return;
+    }
+    od_par_copy_job_t job = { dst, src, len };
+    q4_img_parallel_run(4u, od_par_copy_worker, &job);
+}
+
+typedef struct od_async_copier {
+    pthread_mutex_t mu;
+    pthread_cond_t  job_cv;
+    pthread_cond_t  done_cv;
+    pthread_t       th;
+    bool            started;
+    bool            busy;
+    bool            has_job;
+    uint8_t        *dst;
+    const uint8_t  *src;
+    size_t          len;
+} od_async_copier_t;
+
+static pthread_mutex_t   g_od_bounce_mu     = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t          *g_od_bounce_buf[2] = { NULL, NULL };
+static od_async_copier_t g_od_copier        = {
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER,
+    0, false, false, false, NULL, NULL, 0u
+};
+
+static void *od_copier_thread(void *arg) {
+    od_async_copier_t *c = (od_async_copier_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&c->mu);
+        while (!c->has_job) pthread_cond_wait(&c->job_cv, &c->mu);
+        uint8_t       *dst = c->dst;
+        const uint8_t *src = c->src;
+        const size_t   len = c->len;
+        c->has_job         = false;
+        pthread_mutex_unlock(&c->mu);
+
+        if (dst && src && len > 0u) {
+            od_parallel_memcpy(dst, src, len);
+        }
+
+        pthread_mutex_lock(&c->mu);
+        c->busy = false;
+        pthread_cond_broadcast(&c->done_cv);
+        pthread_mutex_unlock(&c->mu);
+    }
+    return NULL;
+}
+
+static bool od_copier_ensure(void) {
+    /* Caller holds g_od_bounce_mu. */
+    if (g_od_copier.started) return true;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    const bool ok = (pthread_create(&g_od_copier.th, &attr, od_copier_thread, &g_od_copier) == 0);
+    (void)pthread_attr_destroy(&attr);
+    if (ok) g_od_copier.started = true;
+    return ok;
+}
+
+static void od_copier_start(uint8_t *dst, const uint8_t *src, size_t len) {
+    pthread_mutex_lock(&g_od_copier.mu);
+    while (g_od_copier.busy) pthread_cond_wait(&g_od_copier.done_cv, &g_od_copier.mu);
+    g_od_copier.dst     = dst;
+    g_od_copier.src     = src;
+    g_od_copier.len     = len;
+    g_od_copier.has_job = true;
+    g_od_copier.busy    = true;
+    pthread_cond_signal(&g_od_copier.job_cv);
+    pthread_mutex_unlock(&g_od_copier.mu);
+}
+
+static void od_copier_wait(void) {
+    pthread_mutex_lock(&g_od_copier.mu);
+    while (g_od_copier.busy) pthread_cond_wait(&g_od_copier.done_cv, &g_od_copier.mu);
+    pthread_mutex_unlock(&g_od_copier.mu);
+}
+
+static bool od_acquire_bounce_pair(uint8_t *out_bufs[2], bool *out_owned, size_t *out_cap) {
+    out_bufs[0] = NULL;
+    out_bufs[1] = NULL;
+    *out_owned  = false;
+    *out_cap    = 0u;
     if (pthread_mutex_trylock(&g_od_bounce_mu) == 0) {
-        if (!g_od_bounce_buf) {
-            void *mem = NULL;
-            if (posix_memalign(&mem, 4096u, Q4_IMG_OD_BOUNCE_BYTES) == 0 && mem) {
-                g_od_bounce_buf = (uint8_t *)mem;
+        for (int i = 0; i < 2; i++) {
+            if (!g_od_bounce_buf[i]) {
+                void *mem = NULL;
+                if (posix_memalign(&mem, 4096u, Q4_IMG_OD_BOUNCE_BYTES) == 0 && mem) {
+                    g_od_bounce_buf[i] = (uint8_t *)mem;
+                }
             }
         }
-        if (g_od_bounce_buf) {
-            *out_cap = Q4_IMG_OD_BOUNCE_BYTES;
-            return g_od_bounce_buf;
+        if (g_od_bounce_buf[0]) {
+            out_bufs[0] = g_od_bounce_buf[0];
+            out_bufs[1] = g_od_bounce_buf[1]; /* may be NULL under OOM -> graceful single-buf */
+            *out_cap    = Q4_IMG_OD_BOUNCE_BYTES;
+            return true;
         }
         pthread_mutex_unlock(&g_od_bounce_mu);
     }
     void *tmp = NULL;
     const size_t fallback_sz = 2u * 1024u * 1024u;
     if (posix_memalign(&tmp, 4096u, fallback_sz) == 0 && tmp) {
-        *out_owned = true;
-        *out_cap   = fallback_sz;
-        return (uint8_t *)tmp;
+        out_bufs[0] = (uint8_t *)tmp;
+        out_bufs[1] = NULL;
+        *out_owned  = true;
+        *out_cap    = fallback_sz;
+        return true;
     }
-    return NULL;
+    return false;
 }
 
-static void od_release_bounce(uint8_t *buf, bool owned) {
-    if (!buf) return;
-    if (owned) free(buf);
-    else       pthread_mutex_unlock(&g_od_bounce_mu);
+static void od_release_bounce_pair(uint8_t *bufs[2], bool owned) {
+    if (owned) {
+        free(bufs[0]);
+        free(bufs[1]);
+    } else if (bufs[0]) {
+        pthread_mutex_unlock(&g_od_bounce_mu);
+    }
 }
 
 int q4_img_file_read_direct(const q4_img_file_t *f,
@@ -578,7 +686,7 @@ int q4_img_file_read_direct(const q4_img_file_t *f,
                 if (r < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EFAULT) {
-                        /* Android 16 VM_PFNMAP rpcmem DMA-BUF: switch to 4 MiB O_DIRECT bounce! */
+                        /* Android 16 VM_PFNMAP rpcmem DMA-BUF: switch to 2x4 MiB overlapped bounce! */
                         use_bounce = true;
                         break;
                     }
@@ -592,24 +700,38 @@ int q4_img_file_read_direct(const q4_img_file_t *f,
         if (use_bounce && done < full_aligned && (done & 4095u) == 0u) {
             bool owned = false;
             size_t bcap = 0u;
-            uint8_t *bounce = od_acquire_bounce(&owned, &bcap);
-            if (bounce && bcap >= 4096u) {
+            uint8_t *bounce[2] = { NULL, NULL };
+            if (od_acquire_bounce_pair(bounce, &owned, &bcap) && bounce[0] && bcap >= 4096u) {
+                const bool can_ovl = (!owned && bounce[1] != NULL &&
+                                      (full_aligned - done) > bcap &&
+                                      od_copier_ensure());
+                int  cur_slot    = 0;
+                bool copy_active = false;
                 while (done < full_aligned) {
                     size_t step = full_aligned - done;
                     if (step > bcap) step = bcap;
                     step &= ~((size_t)4095u);
                     if (step == 0u) break;
-                    ssize_t r = pread(f->odirect_fd, bounce, step, (off_t)(offset + (uint64_t)done));
+                    uint8_t *b = bounce[can_ovl ? cur_slot : 0];
+                    ssize_t r = pread(f->odirect_fd, b, step, (off_t)(offset + (uint64_t)done));
                     if (r < 0) {
                         if (errno == EINTR) continue;
                         break;
                     }
                     if (r == 0) break;
-                    memcpy(p + done, bounce, (size_t)r);
+                    if (can_ovl) {
+                        if (copy_active) od_copier_wait();
+                        od_copier_start(p + done, b, (size_t)r);
+                        copy_active = true;
+                        cur_slot ^= 1;
+                    } else {
+                        od_parallel_memcpy(p + done, b, (size_t)r);
+                    }
                     done += (size_t)r;
                     if ((done & 4095u) != 0u) break;
                 }
-                od_release_bounce(bounce, owned);
+                if (copy_active) od_copier_wait();
+                od_release_bounce_pair(bounce, owned);
             }
         }
     }
