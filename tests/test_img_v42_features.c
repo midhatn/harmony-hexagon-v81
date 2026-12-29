@@ -26,6 +26,7 @@
 #include "q4_img_te_prefix_cache.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1921,6 +1922,207 @@ static void test_flux2_live_ram_vae_decode_planner(void) {
           "VAE-OCL: zero/unknown device limits preserve fallback pass-through");
 }
 
+/* =========================================================================
+ * Test 8: #325 Regressions: overlap_stream IN_USE TOCTOU, VAE BPB underflow,
+ *         and facefix uint32 wrap + float-to-uint32 UB
+ * ========================================================================= */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             entered;
+    int             release;
+    uint8_t         fill_byte;
+    int             reads;
+} t325_ovl_gate_t;
+
+static int t325_gated_reader(uint64_t file_offset,
+                             uint8_t *dst_buf,
+                             size_t dst_cap,
+                             size_t head_pad,
+                             size_t payload_bytes,
+                             bool *out_used_odirect,
+                             void *user) {
+    t325_ovl_gate_t *g = (t325_ovl_gate_t *)user;
+    if (!g || !dst_buf || head_pad + payload_bytes > dst_cap) return Q4_IMG_ERR_ARG;
+    if (out_used_odirect) *out_used_odirect = false;
+    pthread_mutex_lock(&g->mu);
+    g->reads++;
+    const uint8_t b = (uint8_t)((file_offset >> 12) & 0xFFu);
+    if (g->reads == 1) {
+        g->entered = 1;
+        pthread_cond_broadcast(&g->cv);
+        while (!g->release) {
+            pthread_cond_wait(&g->cv, &g->mu);
+        }
+    }
+    pthread_mutex_unlock(&g->mu);
+    memset(dst_buf + head_pad, b, payload_bytes);
+    return Q4_IMG_OK;
+}
+
+typedef struct {
+    q4_img_overlap_stream_t      *st;
+    q4_img_overlap_block_desc_t   blk;
+    int                           rc;
+} t325_prefetch_arg_t;
+
+static void *t325_prefetch_thread(void *arg) {
+    t325_prefetch_arg_t *pa = (t325_prefetch_arg_t *)arg;
+    pa->rc = q4_img_overlap_stream_prefetch(pa->st, NULL, &pa->blk, 0u);
+    return NULL;
+}
+
+static void test_325_img_regressions(void) {
+    printf("[test] #325 Image Regressions (overlap IN_USE TOCTOU, BPB underflow, facefix wrap)...\n");
+
+    /* 1. #325-4: TOCTOU race between acquire() -> OVL_SLOT_IN_USE and waiting prefetch() */
+    {
+        int corruptions = 0;
+        int rejected_in_use = 0;
+        for (int iter = 0; iter < 16; iter++) {
+            t325_ovl_gate_t gate;
+            memset(&gate, 0, sizeof(gate));
+            pthread_mutex_init(&gate.mu, NULL);
+            pthread_cond_init(&gate.cv, NULL);
+
+            q4_img_overlap_cfg_t ocfg;
+            q4_img_overlap_cfg_default(&ocfg);
+            ocfg.max_block_bytes  = 4096u;
+            ocfg.custom_read_fn   = t325_gated_reader;
+            ocfg.custom_read_user = &gate;
+            q4_img_overlap_stream_t *st = NULL;
+            if (q4_img_overlap_stream_create(&ocfg, &st) != Q4_IMG_OK || !st) {
+                corruptions++;
+                pthread_cond_destroy(&gate.cv);
+                pthread_mutex_destroy(&gate.mu);
+                break;
+            }
+
+            q4_img_overlap_block_desc_t blk0 = {
+                .block_id = 0u, .file_offset = 0xA5000ULL, .byte_size = 4096u, .user_tag = 0xA5u
+            };
+            q4_img_overlap_block_desc_t blk1 = {
+                .block_id = 1u, .file_offset = 0x5A000ULL, .byte_size = 4096u, .user_tag = 0x5Au
+            };
+            if (q4_img_overlap_stream_prefetch(st, NULL, &blk0, 0u) != Q4_IMG_OK) {
+                corruptions++;
+            }
+
+            /* Wait until loader thread enters blk0 read (slot 0 is in OVL_SLOT_LOADING) */
+            pthread_mutex_lock(&gate.mu);
+            while (!gate.entered) {
+                pthread_cond_wait(&gate.cv, &gate.mu);
+            }
+            pthread_mutex_unlock(&gate.mu);
+
+            /* Spawn waiting prefetch(slot 0, blk1) while slot 0 is LOADING */
+            t325_prefetch_arg_t pa = { st, blk1, -99 };
+            pthread_t th_pf;
+            pthread_create(&th_pf, NULL, t325_prefetch_thread, &pa);
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+
+            /* Unblock loader and immediately acquire(slot 0) on consumer thread */
+            pthread_mutex_lock(&gate.mu);
+            gate.release = 1;
+            pthread_cond_broadcast(&gate.cv);
+            pthread_mutex_unlock(&gate.mu);
+
+            q4_img_overlap_slot_view_t view;
+            int acq_rc = q4_img_overlap_stream_acquire(st, 0u, &view);
+            if (acq_rc == Q4_IMG_OK) {
+                const uint8_t expect = (uint8_t)(view.user_tag & 0xFFu);
+                /* Hold slot IN_USE briefly to expose any concurrent overwrite under TSan/ASan */
+                nanosleep(&ts, NULL);
+                for (size_t i = 0u; i < view.valid_bytes; i++) {
+                    if (view.payload_ptr[i] != expect) {
+                        corruptions++;
+                        break;
+                    }
+                }
+                q4_img_overlap_stream_release(st, 0u);
+            } else {
+                corruptions++;
+            }
+            pthread_join(th_pf, NULL);
+            if (pa.rc == Q4_IMG_ERR_ARG) {
+                rejected_in_use++;
+            } else if (pa.rc != Q4_IMG_OK) {
+                corruptions++;
+            }
+            q4_img_overlap_stream_destroy(st);
+            pthread_cond_destroy(&gate.cv);
+            pthread_mutex_destroy(&gate.mu);
+        }
+        CHECK(corruptions == 0,
+              "#325-4 overlap_stream prefetch/acquire race: 0 buffer corruptions across 16 trials");
+        (void)rejected_in_use;
+
+        /* Direct post-acquire IN_USE check: prefetch on an IN_USE slot MUST fail closed */
+        q4_img_overlap_cfg_t ocfg;
+        q4_img_overlap_cfg_default(&ocfg);
+        ocfg.max_block_bytes = 4096u;
+        t325_ovl_gate_t g2;
+        memset(&g2, 0, sizeof(g2));
+        g2.release = 1;
+        pthread_mutex_init(&g2.mu, NULL);
+        pthread_cond_init(&g2.cv, NULL);
+        ocfg.custom_read_fn   = t325_gated_reader;
+        ocfg.custom_read_user = &g2;
+        q4_img_overlap_stream_t *st2 = NULL;
+        CHECK(q4_img_overlap_stream_create(&ocfg, &st2) == Q4_IMG_OK && st2 != NULL,
+              "#325-4 create direct IN_USE guard stream");
+        if (st2) {
+            q4_img_overlap_block_desc_t b0 = {
+                .block_id = 0u, .file_offset = 0x33000ULL, .byte_size = 4096u, .user_tag = 0x33u
+            };
+            q4_img_overlap_slot_view_t vw;
+            CHECK(q4_img_overlap_stream_prefetch(st2, NULL, &b0, 0u) == Q4_IMG_OK &&
+                  q4_img_overlap_stream_acquire(st2, 0u, &vw) == Q4_IMG_OK,
+                  "#325-4 acquire slot 0 into OVL_SLOT_IN_USE");
+            CHECK(q4_img_overlap_stream_prefetch(st2, NULL, &b0, 0u) == Q4_IMG_ERR_ARG,
+                  "#325-4 prefetch on OVL_SLOT_IN_USE returns Q4_IMG_ERR_ARG");
+            q4_img_overlap_stream_release(st2, 0u);
+            q4_img_overlap_stream_destroy(st2);
+        }
+        pthread_cond_destroy(&g2.cv);
+        pthread_mutex_destroy(&g2.mu);
+    }
+
+    /* 2. #325-7.2: Unsigned size_t underflow in q4_img_vae_bpb_estimate_memory when batch_tiles > n_tiles */
+    {
+        q4_img_vae_bpb_cfg_t cfg = { 512u, 64u, 16u, 2u, false };
+        q4_img_vae_bpb_mem_report_t rep;
+        CHECK(q4_img_vae_bpb_estimate_memory(512u, 512u, 128u, 3u, 96u, 192u, &cfg, &rep) == Q4_IMG_OK,
+              "#325-7.2 single-tile 512x512 batch_tiles=2 estimate succeeds");
+        CHECK(rep.total_tiles == 1u &&
+              isfinite(rep.scratch_reduction_pct) &&
+              rep.scratch_reduction_pct <= 100.0 && rep.scratch_reduction_pct >= -100.0 &&
+              isfinite(rep.stitch_reduction_pct) &&
+              rep.stitch_reduction_pct <= 100.0 && rep.stitch_reduction_pct >= -100.0,
+              "#325-7.2 batch_tiles > n_tiles produces signed finite pct (no ~1e14% size_t underflow)");
+    }
+
+    /* 3. #325-7.3: uint32_t addition wrap + float-to-uint32 UB in q4_img_facefix_plan_crop */
+    {
+        q4_img_face_bbox_t wrap_box = { 100u, 50u, UINT32_MAX, UINT32_MAX, 1.0f };
+        q4_img_facefix_cfg_t fcfg;
+        q4_img_facefix_cfg_default(&fcfg);
+        fcfg.pad_ratio = 2.0f;
+        q4_img_facefix_crop_t crop;
+        CHECK(q4_img_facefix_plan_crop(&wrap_box, 512u, 512u, &fcfg, &crop) == Q4_IMG_OK &&
+              crop.crop_w == 512u && crop.crop_h == 512u &&
+              crop.crop_x == 0u && crop.crop_y == 0u,
+              "#325-7.3 face->w/h = UINT32_MAX clamps safely without uint32 wraparound");
+
+        q4_img_face_bbox_t huge_box = { 0u, 0u, 4096u, 4096u, 1.0f };
+        CHECK(q4_img_facefix_plan_crop(&huge_box, 4096u, 4096u, &fcfg, &crop) == Q4_IMG_OK &&
+              crop.crop_w == 4096u && crop.crop_h == 4096u &&
+              crop.crop_x <= 4096u - crop.crop_w && crop.crop_y <= 4096u - crop.crop_h,
+              "#325-7.3 full-frame face with pad_ratio=2.0 clamps cleanly to image bounds");
+    }
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony v4.2 FLUX.2 Mobile Image Studio Clean-Room Unit & Parity Suite\n");
@@ -1934,6 +2136,7 @@ int main(void) {
     test_env_override_contract();
     test_flux2_vae_encoder_and_patchify();
     test_flux2_live_ram_vae_decode_planner();
+    test_325_img_regressions();
 
     printf("========================================================================\n");
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);

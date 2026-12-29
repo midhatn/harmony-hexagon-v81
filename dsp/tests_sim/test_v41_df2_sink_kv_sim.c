@@ -95,9 +95,25 @@ void q4_hmx_fill_bias_per_ch(uint32_t *dst_256b, const uint16_t *s, const uint16
     }
     for (uint32_t c = 32u; c < 64u; c++) dst_256b[c] = 0u;
 }
+static const void *g_spy_df_kv_ptr  = NULL;
+static const void *g_spy_df_tag_ptr = NULL;
+static size_t      g_spy_df_kv_max  = 0u;
+static size_t      g_spy_df_tag_max = 0u;
+static int         g_spy_df_kv_hits = 0;
+static int         g_spy_df_tag_hits = 0;
+
 void q4_dcache_invalidate(const void *p, size_t n) { (void)p; (void)n; }
 void q4_dcache_clean(const void *p, size_t n)      { (void)p; (void)n; }
-void q4_dcache_flush_inv(const void *p, size_t n)  { (void)p; (void)n; }
+void q4_dcache_flush_inv(const void *p, size_t n) {
+    if (g_spy_df_kv_ptr && p == g_spy_df_kv_ptr) {
+        g_spy_df_kv_hits++;
+        if (n > g_spy_df_kv_max) g_spy_df_kv_max = n;
+    }
+    if (g_spy_df_tag_ptr && p == g_spy_df_tag_ptr) {
+        g_spy_df_tag_hits++;
+        if (n > g_spy_df_tag_max) g_spy_df_tag_max = n;
+    }
+}
 void q4_dma_l2fetch_1d(const void *p, uint32_t n)  { (void)p; (void)n; }
 void q4_dma_l2fetch_2d(const void *p, uint32_t w, uint32_t h, uint32_t s) { (void)p; (void)w; (void)h; (void)s; }
 int q4_dma_copy_async_1d(q4_dma_ctx_t *d, uint32_t s, void *dst, const void *src, uint32_t n, int sb) {
@@ -646,6 +662,43 @@ int main(int argc, char **argv) {
                ing_ok ? "PASS" : "FAIL");
         if (!ing_ok) fails++;
         free(taps);
+
+        /* 6. #325-1: q4_engine_reset_state & q4_engine_release_state_for_import MUST sweep
+         *    EXACTLY 1040-slot ring (5,324,800 B) and tag slab (8,320 B) on 8 GB W=1024! */
+        uint64_t *df_tags_8gb = (uint64_t *)xmemalign(128u, (size_t)q4_df_ring_tags_bytes_for_cap(1040u));
+        memset(df_tags_8gb, 0, (size_t)q4_df_ring_tags_bytes_for_cap(1040u));
+        fx.state.df_ring_tag_vaddr = (uint64_t)(uintptr_t)df_tags_8gb;
+#ifdef __hexagon__
+        g_spy_df_kv_ptr   = (const void *)fx.df_kv_ring;
+        g_spy_df_tag_ptr  = (const void *)df_tags_8gb;
+        g_spy_df_kv_max   = 0u;
+        g_spy_df_tag_max  = 0u;
+        g_spy_df_kv_hits  = 0;
+        g_spy_df_tag_hits = 0;
+#endif
+        int r_rel = q4_engine_release_state_for_import(&fx.ctx, 16u, 16u, NULL, 0u);
+        int r_rst = q4_engine_reset_state(&fx.ctx);
+        int ok6 = (r_rel == Q4_OK && r_rst == Q4_OK);
+#ifdef __hexagon__
+        const size_t exp_kv_b  = (size_t)q4_df_kv_ring_bytes_for_cap(1040u);
+        const size_t exp_tag_b = (size_t)q4_df_ring_tags_bytes_for_cap(1040u);
+        if (g_spy_df_kv_hits != 2 || g_spy_df_tag_hits != 2 ||
+            g_spy_df_kv_max != exp_kv_b || g_spy_df_tag_max != exp_tag_b) {
+            ok6 = 0;
+        }
+        printf("  [%s] T6 #325-1 W=1024 dcache_flush_inv bounds: kv=%lu/%lu B (hits=%d) tag=%lu/%lu B (hits=%d)\n",
+               ok6 ? "PASS" : "FAIL",
+               (unsigned long)g_spy_df_kv_max, (unsigned long)exp_kv_b, g_spy_df_kv_hits,
+               (unsigned long)g_spy_df_tag_max, (unsigned long)exp_tag_b, g_spy_df_tag_hits);
+        g_spy_df_kv_ptr  = NULL;
+        g_spy_df_tag_ptr = NULL;
+#else
+        printf("  [%s] T6 #325-1 W=1024 reset+release_for_import ok (rc=%d,%d)\n",
+               ok6 ? "PASS" : "FAIL", r_rel, r_rst);
+#endif
+        if (!ok6) fails++;
+        fx.state.df_ring_tag_vaddr = 0ULL;
+        free(df_tags_8gb);
     }
 
     fixture_destroy(&fx);

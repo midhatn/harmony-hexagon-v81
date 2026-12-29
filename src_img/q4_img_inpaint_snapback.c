@@ -789,13 +789,21 @@ int q4_img_facefix_plan_crop(const q4_img_face_bbox_t *face,
 
     const float pad = (isfinite(cfg->pad_ratio) && cfg->pad_ratio >= 0.0f && cfg->pad_ratio <= 2.0f)
                     ? cfg->pad_ratio : 0.45f;
-    const uint32_t fw = (face->x + face->w <= img_w) ? face->w : (img_w - face->x);
-    const uint32_t fh = (face->y + face->h <= img_h) ? face->h : (img_h - face->y);
+    const uint32_t max_fw = img_w - face->x; /* safe: face->x < img_w checked above */
+    const uint32_t max_fh = img_h - face->y; /* safe: face->y < img_h checked above */
+    const uint32_t fw = (face->w <= max_fw) ? face->w : max_fw;
+    const uint32_t fh = (face->h <= max_fh) ? face->h : max_fh;
     const uint32_t base_side = (fw > fh) ? fw : fh;
-    uint32_t side = (uint32_t)((float)base_side * (1.0f + 2.0f * pad) + 0.5f);
-    if (side < base_side) side = base_side;
     const uint32_t min_img = (img_w < img_h) ? img_w : img_h;
-    if (side > min_img) side = min_img;
+    const double raw_side = floor((double)base_side * (1.0 + 2.0 * (double)pad) + 0.5);
+    uint32_t side;
+    if (!isfinite(raw_side) || raw_side >= (double)min_img) {
+        side = min_img;
+    } else if (raw_side <= (double)base_side) {
+        side = (base_side <= min_img) ? base_side : min_img;
+    } else {
+        side = (uint32_t)raw_side;
+    }
     if (side == 0u) side = 1u;
 
     const double cx = (double)face->x + 0.5 * (double)fw;
