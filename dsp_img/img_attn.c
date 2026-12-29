@@ -74,15 +74,12 @@ int q4_img_attn_plan_vtcm(q4_img_attn_vtcm_layout_t *L,
         off += 16384u;
     }
 
-    /* S = Q * K^T output crotons: FP16 8 KiB OR SageAttention U8xS8 (ng=2) 16 KiB */
-    off = q4_img_vtcm_sec_off(off, 16384u, 2048u, guard, base_va);
+    /* S = Q * K^T & P = softmax(S) aliased in-place (MobiInfer#727: S===P, 4096B HMX aligned!).
+     * Saves 8 KiB + alignment padding; FP16 writes in-place quad-for-quad, Sage stages via L1D. */
+    off = q4_img_vtcm_sec_off(off, 16384u, 4096u, guard, base_va);
     t.off_s_crot = off;
-    off += 16384u;
-
-    /* P = softmax(S) activation crotons: 2 halves x (32 x 64 x 2B) = 8 KiB */
-    off = q4_img_vtcm_sec_off(off, 8192u, 4096u, guard, base_va);
     t.off_p_crot = off;
-    off += 8192u;
+    off += 16384u;
 
     /* O = P * V output crotons: 2 halves x (32 x 128 x 2B) = 16 KiB */
     off = q4_img_vtcm_sec_off(off, 16384u, 2048u, guard, base_va);
@@ -129,19 +126,12 @@ int q4_img_attn_plan_vtcm_resident_g(q4_img_attn_res_vtcm_t *L,
     L->off_q_crot = off;
     off += qb_sz;
 
-    /* Batched double-buffered S = Q * K^T crotons: 2 x batch_g x 8 KiB (Sage G=128 & FP16!) */
-    for (uint32_t s = 0u; s < 2u; s++) {
-        for (uint32_t gi = 0u; gi < batch_g; gi++) {
-            off = q4_img_vtcm_sec_off(off, 8192u, 2048u, guard, base_va);
-            L->off_s_crot[s][gi] = off;
-            off += 8192u;
-        }
-    }
-
-    /* Batched double-buffered P = softmax(S) crotons: 2 x batch_g x 8 KiB */
+    /* Batched double-buffered S===P in-place aliased crotons (MobiInfer#727):
+     * 2 x batch_g x 8 KiB (4096B HMX activation aligned), saving 2*batch_g*8 KiB (128 KiB @ bg=8)! */
     for (uint32_t s = 0u; s < 2u; s++) {
         for (uint32_t gi = 0u; gi < batch_g; gi++) {
             off = q4_img_vtcm_sec_off(off, 8192u, 4096u, guard, base_va);
+            L->off_s_crot[s][gi] = off;
             L->off_p_crot[s][gi] = off;
             off += 8192u;
         }
@@ -221,19 +211,12 @@ int q4_img_attn_plan_vtcm_resident_hd64_g(q4_img_attn_res_vtcm_t *L,
     L->off_q_crot = off;
     off += qb_sz;
 
-    /* Batched double-buffered S = Q * K^T crotons: 2 x batch_g x 8 KiB */
-    for (uint32_t s = 0u; s < 2u; s++) {
-        for (uint32_t gi = 0u; gi < batch_g; gi++) {
-            off = q4_img_vtcm_sec_off(off, 8192u, 2048u, guard, base_va);
-            L->off_s_crot[s][gi] = off;
-            off += 8192u;
-        }
-    }
-
-    /* Batched double-buffered P = softmax(S) crotons: 2 x batch_g x 8 KiB */
+    /* Batched double-buffered S===P in-place aliased crotons (MobiInfer#727):
+     * 2 x batch_g x 8 KiB (4096B HMX activation aligned), saving 128 KiB @ bg=8! */
     for (uint32_t s = 0u; s < 2u; s++) {
         for (uint32_t gi = 0u; gi < batch_g; gi++) {
             off = q4_img_vtcm_sec_off(off, 8192u, 4096u, guard, base_va);
+            L->off_s_crot[s][gi] = off;
             L->off_p_crot[s][gi] = off;
             off += 8192u;
         }
@@ -511,6 +494,7 @@ typedef struct {
     uint16_t o_f16[64][128]  __attribute__((aligned(128))); /* 16 KiB */
     uint8_t  q_u8[64][128]   __attribute__((aligned(128))); /*  8 KiB (Sage Q U8) */
     int8_t   k_s8[64][128]   __attribute__((aligned(128))); /*  8 KiB (Sage K_c S8) */
+    uint8_t  p_sage_tmp[8192] __attribute__((aligned(128))); /* 8 KiB (MobiInfer#727 S===P Sage stage) */
     float    k_mean[128]     __attribute__((aligned(128))); /* 512 B  (Sage channel mean) */
     float    sc_k_eff[128]   __attribute__((aligned(128))); /* 512 B  (Sage U8xS8 scales) */
     float    sk_i8[2][64]    __attribute__((aligned(128))); /* 512 B: contiguous [g][r] for HVX! */
@@ -1019,82 +1003,181 @@ static void attn_xattn_select_worker(img_attn_res_kh_job_t *j, uint32_t qb_idx,
     if (n_other > 0u) (void)q4_submk_barrier(&j->bar, wid, n_other, seq_io);
 }
 
-/* Batched (n_g <= 8) fused 4-row softmax + direct VTCM p_crot[slot][gi] pack (0 L1D bounce!) */
-static inline void img_attn_res_sm_packp_batch(const img_attn_res_kh_job_t *j,
+/* Batched (n_g <= 8) fused 4-row exact deg-6 Horner softmax + direct VTCM S===P pack!
+ *   - FP16 (use_sage == 0): 100% quad-disjoint direct in-place S===P (0 barriers, 0 extra bytes!).
+ *   - Sage (use_sage == 1) with aliased s_crot == p_crot: stages worker's disjoint quads in L1D
+ *     worker_scr (+16 KiB, 4 x 8 KiB chunks <= 48 KiB free), syncs 1 spin barrier per <=4 blocks,
+ *     then writes worker-disjoint HVX vectors back into aliased p_crot (0 extra VTCM, 0 races!). */
+static inline void img_attn_res_sm_packp_batch(img_attn_res_kh_job_t *j,
                                                uint32_t qb, uint32_t qv,
                                                uint32_t g0, uint32_t n_g, uint32_t slot,
-                                               uint32_t wid, uint32_t nw) {
+                                               uint32_t wid, uint32_t nw,
+                                               uint32_t n_other, uint32_t *seq_io) {
     const uint32_t qpw = (16u + nw - 1u) / nw;
     const uint32_t q0  = wid * qpw;
-    if (q0 >= 16u) return;
     const uint32_t q1  = (q0 + qpw < 16u) ? (q0 + qpw) : 16u;
-    const uint32_t nq  = q1 - q0;
+    const uint32_t nq  = (q0 < 16u) ? (q1 - q0) : 0u;
 
     img_attn_res_ws_t *ws = j->ws;
     uint8_t *scr = q4_img_session_worker_scr(j->sess, wid);
-    const int partial_q_slice = (q1 * 4u > qv) ? 1 : 0;
+    const int partial_q_slice = (nq > 0u && q1 * 4u > qv) ? 1 : 0;
+    const int sage_aliased = (j->use_sage && n_g > 0u && j->s_crot[slot][0] == j->p_crot[slot][0]) ? 1 : 0;
 
-    for (uint32_t gi = 0u; gi < n_g; gi++) {
-        const uint32_t blk   = j->active_blks_ptr[g0 + gi];
-        const uint32_t kb    = blk << 6;
-        const uint32_t kv    = (kb + 64u <= j->total_kv) ? 64u : (j->total_kv - kb);
-        const uint32_t mkind = j->blk_mask_kind ? j->blk_mask_kind[blk] : 0u;
+    if (!sage_aliased) {
+        if (nq == 0u) return;
+        for (uint32_t gi = 0u; gi < n_g; gi++) {
+            const uint32_t blk   = j->active_blks_ptr[g0 + gi];
+            const uint32_t kb    = blk << 6;
+            const uint32_t kv    = (kb + 64u <= j->total_kv) ? 64u : (j->total_kv - kb);
+            const uint32_t mkind = j->blk_mask_kind ? j->blk_mask_kind[blk] : 0u;
 
-        int need_mask = (kv < 64u || mkind == 1u || partial_q_slice) ? 1 : 0;
-        if (!need_mask && j->mode == Q4_IMG_ATTN_CAUSAL) {
-            /* Causal masks only if the earliest row in [q0*4 .. q1*4-1] cannot see kb+63 */
-            int64_t min_lim = (int64_t)(qb + q0 * 4u) + (int64_t)j->causal_offset - (int64_t)kb + 1;
-            if (min_lim < 64) need_mask = 1;
-        }
+            int need_mask = (kv < 64u || mkind == 1u || partial_q_slice) ? 1 : 0;
+            if (!need_mask && j->mode == Q4_IMG_ATTN_CAUSAL) {
+                /* Causal masks only if the earliest row in [q0*4 .. q1*4-1] cannot see kb+63 */
+                int64_t min_lim = (int64_t)(qb + q0 * 4u) + (int64_t)j->causal_offset - (int64_t)kb + 1;
+                if (min_lim < 64) need_mask = 1;
+            }
 
-        const uint32_t *mask_ptr = NULL;
-        if (need_mask) {
-            uint32_t *mbuf = (uint32_t *)scr; /* nq * 4 * 64 * 4 B <= 16 KiB L1D */
-            const uint8_t *km = (mkind == 1u && j->kv_mask) ? (j->kv_mask + kb) : NULL;
-            for (uint32_t qi = 0u; qi < nq; qi++) {
-                const uint32_t r_base = (q0 + qi) * 4u;
-                for (uint32_t i = 0u; i < 4u; i++) {
-                    const uint32_t r = r_base + i;
-                    uint32_t *mrow = mbuf + (size_t)(qi * 4u + i) * 64u;
-                    if (r >= qv) {
-                        memset(mrow, 0xFF, 64u * sizeof(uint32_t));
-                        continue;
-                    }
-                    uint32_t vc = kv;
-                    if (j->mode == Q4_IMG_ATTN_CAUSAL) {
-                        int64_t lim = (int64_t)(qb + r) + (int64_t)j->causal_offset - (int64_t)kb + 1;
-                        if (lim <= 0) vc = 0u;
-                        else if ((uint64_t)lim < (uint64_t)vc) vc = (uint32_t)lim;
-                    }
-                    if (vc == 0u) {
-                        memset(mrow, 0xFF, 64u * sizeof(uint32_t));
-                    } else if (!km) {
-                        memset(mrow, 0, (size_t)vc * sizeof(uint32_t));
-                        if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
-                    } else {
-                        for (uint32_t k = 0u; k < vc; k++) mrow[k] = km[k] ? 0u : 0xFFFFFFFFu;
-                        if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+            const uint32_t *mask_ptr = NULL;
+            if (need_mask) {
+                uint32_t *mbuf = (uint32_t *)scr; /* nq * 4 * 64 * 4 B <= 16 KiB L1D */
+                const uint8_t *km = (mkind == 1u && j->kv_mask) ? (j->kv_mask + kb) : NULL;
+                for (uint32_t qi = 0u; qi < nq; qi++) {
+                    const uint32_t r_base = (q0 + qi) * 4u;
+                    for (uint32_t i = 0u; i < 4u; i++) {
+                        const uint32_t r = r_base + i;
+                        uint32_t *mrow = mbuf + (size_t)(qi * 4u + i) * 64u;
+                        if (r >= qv) {
+                            memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                            continue;
+                        }
+                        uint32_t vc = kv;
+                        if (j->mode == Q4_IMG_ATTN_CAUSAL) {
+                            int64_t lim = (int64_t)(qb + r) + (int64_t)j->causal_offset - (int64_t)kb + 1;
+                            if (lim <= 0) vc = 0u;
+                            else if ((uint64_t)lim < (uint64_t)vc) vc = (uint32_t)lim;
+                        }
+                        if (vc == 0u) {
+                            memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                        } else if (!km) {
+                            memset(mrow, 0, (size_t)vc * sizeof(uint32_t));
+                            if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+                        } else {
+                            for (uint32_t k = 0u; k < vc; k++) mrow[k] = km[k] ? 0u : 0xFFFFFFFFu;
+                            if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+                        }
                     }
                 }
+                mask_ptr = mbuf;
             }
-            mask_ptr = mbuf;
-        }
 
-        q4_img_attn_sm_arg_t sma;
-        sma.s_crot         = j->s_crot[slot][gi];
-        sma.p_crot         = j->p_crot[slot][gi];
-        sma.sc_k_64        = j->sc_k_all + (size_t)blk * 64u;
-        sma.sq_64          = ws->sq_1;
-        sma.m_state        = ws->m_state;
-        sma.l_state        = ws->l_state;
-        sma.alpha          = ws->alpha[slot][gi];
-        sma.beta           = ws->beta[slot][gi];
-        sma.mask_bits_4x64 = mask_ptr;
-        sma.q0             = q0;
-        sma.n_quads        = nq;
-        sma.qv             = qv;
-        if (j->use_sage) q4_img_hvx_attn_sm4_packp_sage_v81(&sma);
-        else             q4_img_hvx_attn_sm4_packp_fp16_v81(&sma);
+            q4_img_attn_sm_arg_t sma;
+            sma.s_crot         = j->s_crot[slot][gi];
+            sma.p_crot         = j->p_crot[slot][gi];
+            sma.sc_k_64        = j->sc_k_all + (size_t)blk * 64u;
+            sma.sq_64          = ws->sq_1;
+            sma.m_state        = ws->m_state;
+            sma.l_state        = ws->l_state;
+            sma.alpha          = ws->alpha[slot][gi];
+            sma.beta           = ws->beta[slot][gi];
+            sma.mask_bits_4x64 = mask_ptr;
+            sma.q0             = q0;
+            sma.n_quads        = nq;
+            sma.qv             = qv;
+            if (j->use_sage) q4_img_hvx_attn_sm4_packp_sage_v81(&sma);
+            else             q4_img_hvx_attn_sm4_packp_fp16_v81(&sma);
+        }
+        return;
+    }
+
+    /* Sage G=128 in-place S===P: chunk <=4 blocks in L1D scr[16 KiB .. 48 KiB] -> 1 barrier -> HVX VTCM store */
+    uint8_t *p_stage_base = scr + 16384u; /* 48 KiB free (>= 4 x 8 KiB) in 64 KiB worker_scr */
+    for (uint32_t g_base = 0u; g_base < n_g; g_base += 4u) {
+        const uint32_t g_end = (g_base + 4u <= n_g) ? (g_base + 4u) : n_g;
+        if (nq > 0u) {
+            for (uint32_t gi = g_base; gi < g_end; gi++) {
+                const uint32_t blk   = j->active_blks_ptr[g0 + gi];
+                const uint32_t kb    = blk << 6;
+                const uint32_t kv    = (kb + 64u <= j->total_kv) ? 64u : (j->total_kv - kb);
+                const uint32_t mkind = j->blk_mask_kind ? j->blk_mask_kind[blk] : 0u;
+
+                int need_mask = (kv < 64u || mkind == 1u || partial_q_slice) ? 1 : 0;
+                if (!need_mask && j->mode == Q4_IMG_ATTN_CAUSAL) {
+                    int64_t min_lim = (int64_t)(qb + q0 * 4u) + (int64_t)j->causal_offset - (int64_t)kb + 1;
+                    if (min_lim < 64) need_mask = 1;
+                }
+
+                const uint32_t *mask_ptr = NULL;
+                if (need_mask) {
+                    uint32_t *mbuf = (uint32_t *)scr;
+                    const uint8_t *km = (mkind == 1u && j->kv_mask) ? (j->kv_mask + kb) : NULL;
+                    for (uint32_t qi = 0u; qi < nq; qi++) {
+                        const uint32_t r_base = (q0 + qi) * 4u;
+                        for (uint32_t i = 0u; i < 4u; i++) {
+                            const uint32_t r = r_base + i;
+                            uint32_t *mrow = mbuf + (size_t)(qi * 4u + i) * 64u;
+                            if (r >= qv) {
+                                memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                                continue;
+                            }
+                            uint32_t vc = kv;
+                            if (j->mode == Q4_IMG_ATTN_CAUSAL) {
+                                int64_t lim = (int64_t)(qb + r) + (int64_t)j->causal_offset - (int64_t)kb + 1;
+                                if (lim <= 0) vc = 0u;
+                                else if ((uint64_t)lim < (uint64_t)vc) vc = (uint32_t)lim;
+                            }
+                            if (vc == 0u) {
+                                memset(mrow, 0xFF, 64u * sizeof(uint32_t));
+                            } else if (!km) {
+                                memset(mrow, 0, (size_t)vc * sizeof(uint32_t));
+                                if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+                            } else {
+                                for (uint32_t k = 0u; k < vc; k++) mrow[k] = km[k] ? 0u : 0xFFFFFFFFu;
+                                if (vc < 64u) memset(mrow + vc, 0xFF, (size_t)(64u - vc) * sizeof(uint32_t));
+                            }
+                        }
+                    }
+                    mask_ptr = mbuf;
+                }
+
+                q4_img_attn_sm_arg_t sma;
+                sma.s_crot         = j->s_crot[slot][gi];
+                sma.p_crot         = p_stage_base + (size_t)(gi - g_base) * 8192u;
+                sma.sc_k_64        = j->sc_k_all + (size_t)blk * 64u;
+                sma.sq_64          = ws->sq_1;
+                sma.m_state        = ws->m_state;
+                sma.l_state        = ws->l_state;
+                sma.alpha          = ws->alpha[slot][gi];
+                sma.beta           = ws->beta[slot][gi];
+                sma.mask_bits_4x64 = mask_ptr;
+                sma.q0             = q0;
+                sma.n_quads        = nq;
+                sma.qv             = qv;
+                q4_img_hvx_attn_sm4_packp_sage_v81(&sma);
+            }
+        }
+        /* Wait until ALL workers finish reading s_crot[slot][g_base..g_end-1] before overwriting! */
+        if (n_other > 0u && q4_submk_barrier(&j->bar, wid, n_other, seq_io) != Q4_OK) return;
+        if (nq > 0u) {
+            for (uint32_t gi = g_base; gi < g_end; gi++) {
+                const uint8_t *psrc = p_stage_base + (size_t)(gi - g_base) * 8192u;
+                uint8_t       *pdst = j->p_crot[slot][gi];
+                for (uint32_t q = q0; q < q1; q++) {
+                    const uint32_t half = q >> 3;
+                    if (half > 0u && qv <= 32u) continue;
+                    const size_t off_lo = (size_t)half * 4096u + (size_t)(q & 7u) * 256u;
+                    const size_t off_hi = off_lo + 2048u;
+                    HVX_Vector *dl = (HVX_Vector *)(pdst + off_lo);
+                    HVX_Vector *dh = (HVX_Vector *)(pdst + off_hi);
+                    const HVX_Vector *sl = (const HVX_Vector *)(psrc + off_lo);
+                    const HVX_Vector *sh = (const HVX_Vector *)(psrc + off_hi);
+                    dl[0] = sl[0];
+                    dl[1] = sl[1];
+                    dh[0] = sh[0];
+                    dh[1] = sh[1];
+                }
+            }
+        }
     }
 }
 
@@ -1447,7 +1530,7 @@ static void img_attn_res_kh_worker(void *arg, uint32_t wid, uint32_t nw) {
                                  j->use_sage ? img_attn_hmx_sage_qk_batch_cb : img_attn_hmx_qk_batch_cb,
                                  &j->ha_qk);
                 }
-                img_attn_res_sm_packp_batch(j, qb, qv, g0, n_g, cur, wid, nw);
+                img_attn_res_sm_packp_batch(j, qb, qv, g0, n_g, cur, wid, nw, n_other, &seq);
                 if (wid == 0u && grp + 1u < n_groups) {
                     int wrc = (sub_rc == Q4_OK) ? q4_img_session_hmx_wait(j->sess) : sub_rc;
                     if (wrc != Q4_OK) __atomic_store_n(&j->hmx_err, wrc, __ATOMIC_RELEASE);
@@ -1959,7 +2042,7 @@ static void img_attn_hd64_res_kh_worker(void *arg, uint32_t wid, uint32_t nw) {
                     img_attn_fill_qk_batch(j, n_halves, ng0_n, n_gn, nxt);
                     sub_rc = q4_img_session_hmx_submit(j->sess, qk_cb, &j->ha_qk);
                 }
-                img_attn_res_sm_packp_batch(j, qb, qv, g0, n_g, cur, wid, nw);
+                img_attn_res_sm_packp_batch(j, qb, qv, g0, n_g, cur, wid, nw, n_other, &seq);
                 if (wid == 0u && grp + 1u < n_groups) {
                     int wrc = (sub_rc == Q4_OK) ? q4_img_session_hmx_wait(j->sess) : sub_rc;
                     if (wrc != Q4_OK) __atomic_store_n(&j->hmx_err, wrc, __ATOMIC_RELEASE);
@@ -2357,12 +2440,12 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
                     if (rc == Q4_OK) rc = q4_img_session_hmx_wait(sess);
                     if (rc != Q4_OK) break;
 
-                    /* 2c. Direct-VTCM interleaved S->P paired vlut16 softmax (0 DDR scores/s_f16/p_f16!) */
+                    /* 2c. Direct-VTCM interleaved S===P exact deg-6 Horner softmax (0 DDR scores/s_f16/p_f16!) */
                     img_attn_sm_job_t smj;
                     smj.sess          = sess;
                     smj.ws            = ws;
                     smj.s_crot        = s_crot;
-                    smj.p_crot        = p_crot;
+                    smj.p_crot        = (use_sage && s_crot == p_crot) ? ws->p_sage_tmp : p_crot;
                     smj.sc_k_64       = use_sage ? (cblk ? cblk->sc_k_eff : ws->sc_k_eff) : ws->sk;
                     smj.qb            = qb;
                     smj.qv            = qv;
@@ -2373,6 +2456,9 @@ static int img_attn_hd128_hmx(q4_img_session_t *sess, const q4_img_attn_params_t
                     smj.use_sage      = use_sage;
                     smj.kv_mask       = kv_mask;
                     q4_img_pool_dispatch(sess, img_attn_stream_sm_packp_worker, &smj);
+                    if (use_sage && s_crot == p_crot) {
+                        q4_hvx_copy_vecs_v81(p_crot, ws->p_sage_tmp, (n_halves > 1u) ? 64u : 32u);
+                    }
 
                     /* 2d. Pure-HMX FP16 P * V on Thread 9 */
                     rc = q4_img_session_hmx_submit(sess, img_attn_hmx_pv_cb, &ha);

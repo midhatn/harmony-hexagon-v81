@@ -1223,7 +1223,8 @@ static __attribute__((noinline)) void q4_hc_plain8_mix4_128_hvx(float * restrict
     const HVX_Vector *h2 = (const HVX_Vector *)(hn_t_d0  + 4096u);
     const HVX_Vector *h3 = (const HVX_Vector *)(hn_t_d0  + 6144u);
     HVX_Vector       *dv = (HVX_Vector *)dst128;
-    const HVX_Vector  vq = Q6_V_vsplat_R((int32_t)0x3E800000u); /* 0.25f */
+    const HVX_Vector  vq    = Q6_V_vsplat_R((int32_t)0x3E800000u); /* 0.25f */
+    const HVX_Vector  vq_qf = Q6_Vqf32_vadd_VsfVsf(vq, Q6_V_vzero());
     #define Q4_HC_P8_MIX4_LANE(V) do {                                                 \
         HVX_Vector p01 = Q6_Vqf32_vadd_Vqf32Vqf32(                                     \
             Q6_Vqf32_vmpy_VsfVsf(s0[V], h0[V]),                                        \
@@ -1231,8 +1232,8 @@ static __attribute__((noinline)) void q4_hc_plain8_mix4_128_hvx(float * restrict
         HVX_Vector p23 = Q6_Vqf32_vadd_Vqf32Vqf32(                                     \
             Q6_Vqf32_vmpy_VsfVsf(s2[V], h2[V]),                                        \
             Q6_Vqf32_vmpy_VsfVsf(s3[V], h3[V]));                                       \
-        HVX_Vector sum_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(p01, p23));   \
-        dv[V] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sum_sf, vq));                 \
+        HVX_Vector sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(p01, p23);                        \
+        dv[V] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(sum_qf, vq_qf));          \
     } while (0)
     Q4_HC_P8_MIX4_LANE(0);
     Q4_HC_P8_MIX4_LANE(1);

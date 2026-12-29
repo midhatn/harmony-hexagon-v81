@@ -171,6 +171,16 @@ RE_VMEM_SPILL_STORE = re.compile(
     r"\bvmemu?\s*\(\s*(?:r29\b|r30\s*\+\s*#-)[^)]*\)\s*=\s*(v\d+)(\.new)?\b",
     re.IGNORECASE,
 )
+#    - MNN#5434: ANY vmem/vmemu store (stack OR indirect acc_buf ptr) of a live unnormalized qf32/qf16 reg
+RE_VMEM_ANY_STORE = re.compile(
+    r"\bvmemu?\s*\([^)]*\)\s*=\s*(v\d+)(\.new)?\b",
+    re.IGNORECASE,
+)
+#    - MobiInfer#579: HVX predicate register spill (qmem to stack) across ANY function
+RE_QMEM_STACK_SPILL = re.compile(
+    r"\bqmem\s*\(\s*(?:r29\b|r30\s*\+\s*#-)",
+    re.IGNORECASE,
+)
 RE_VREG_TOK = re.compile(r"\b(v\d+)(?::(\d+))?(?:\.[a-z0-9]+)?\b", re.IGNORECASE)
 #    - <v81 (v79) .cur -> .qf32 spill hazard
 RE_VCUR_LOAD = re.compile(r"\b(v\d+)\.cur\s*=\s*vmemu?\s*\(([^)]*)\)", re.IGNORECASE)
@@ -372,6 +382,7 @@ class FunctionAudit:
     dcache_missing_syncht: List[Dict[str, str]]
     hvx_stack_oob_loads: List[Dict[str, str]]
     use_after_deallocframe: List[Dict[str, str]]
+    hvx_predicate_spills: List[Dict[str, str]]
     qf32_branch_risks: int
     calls_mips_bw: bool
     inner_spills: int
@@ -1438,6 +1449,7 @@ def audit_function(
     xqf32_untyped_hazards: List[Dict[str, str]] = []
     cur_qf32_hazards: List[Dict[str, str]] = []
     raw_qf16_5082_traps: List[Dict[str, str]] = []
+    hvx_predicate_spills: List[Dict[str, str]] = []
     known_reg_imm: Dict[str, int] = {}
     live_qf32: set[str] = set()
     live_qf_any: set[str] = set()  # Intra-block live qf32/qf16 regs for XQF32 hazard audit
@@ -1536,7 +1548,12 @@ def audit_function(
             if RE_CALL_MIPS_BW.search(insn):
                 calls_mips_bw = True
 
-            # Hazard 2: XQF32 untyped ops reading pre-packet live qf32/qf16 regs
+            # MobiInfer#579: HVX predicate stack spill (qmem(r29/r30#-)) anywhere in function
+            if RE_QMEM_STACK_SPILL.search(insn):
+                hvx_predicate_spills.append({"addr": f"0x{iaddr:x}", "insn": insn})
+
+            # Hazard 2 (incl. MNN#5434): XQF32 untyped ops or ANY vmem/vmemu store (stack OR indirect acc_buf)
+            # reading pre-packet live unnormalized qf32/qf16 regs without .sf/.hf conversion!
             m_untyped = RE_UNTYPED_VOP_RHS.search(insn)
             if m_untyped:
                 src_regs = _expand_vregs(m_untyped.group(1))
@@ -1547,7 +1564,7 @@ def audit_function(
                         "regs": ",".join(sorted(set(bad_regs))),
                         "insn": insn,
                     })
-            m_vsp = RE_VMEM_SPILL_STORE.search(insn)
+            m_vsp = RE_VMEM_ANY_STORE.search(insn)
             if m_vsp:
                 sreg = m_vsp.group(1).lower()
                 is_new = bool(m_vsp.group(2))
@@ -1833,6 +1850,7 @@ def audit_function(
         dcache_missing_syncht=dcache_missing_syncht,
         hvx_stack_oob_loads=hvx_stack_oob_loads,
         use_after_deallocframe=use_after_deallocframe,
+        hvx_predicate_spills=hvx_predicate_spills,
         qf32_branch_risks=qf32_branch_risks,
         calls_mips_bw=calls_mips_bw,
         inner_spills=len(inner_spill_addrs),
@@ -1897,6 +1915,11 @@ def audit_function(
             f"{len(use_after_deallocframe)} Clang-21 USE_AFTER_DEALLOCFRAME hazard(s) — dead-frame memory access after deallocframe "
             f"(first @ {use_after_deallocframe[0]['addr']} [{use_after_deallocframe[0]['reg']}]: {use_after_deallocframe[0]['insn']})"
         )
+    if hvx_predicate_spills:
+        fa.issues.append(
+            f"{len(hvx_predicate_spills)} MobiInfer#579 HVX predicate stack spill(s) (qmem r29/r30#-) "
+            f"(first @ {hvx_predicate_spills[0]['addr']}: {hvx_predicate_spills[0]['insn']})"
+        )
     if calls_mips_bw:
         fa.issues.append(
             "Calls `HAP_power_set_mips_bw` — drops SM8850 core clock 2112 -> 1824 MHz (#25)!"
@@ -1929,6 +1952,12 @@ def audit_function(
         if fa.inner_vector_spills > 0:
             fa.issues.append(
                 f"{fa.inner_vector_spills} HVX vector stack spill(s) inside inner loop (vmem r29/r30#-)"
+            )
+        # MobiInfer#579: enforce allocframe < 0xf80 on ALL HVX-using functions (prevents prologue predicate spills!)
+        if (fa.total_hvx > 0 or fa.total_vmem > 0) and fa.allocframe_bytes >= HOT_ALLOCFRAME_LIMIT_BYTES:
+            fa.issues.append(
+                f"MobiInfer#579 HVX function allocframe=0x{fa.allocframe_bytes:x} ({fa.allocframe_bytes} B) "
+                f">= 0xf80 HVX predicate-spill guard"
             )
         fa.status = "FAIL" if fa.issues else "INFO"
 
@@ -2150,6 +2179,12 @@ def run_audit(
             "dcache_missing_syncht": sum(len(f.dcache_missing_syncht) for f in func_audits),
             "hvx_stack_oob_load": sum(len(f.hvx_stack_oob_loads) for f in func_audits),
             "use_after_deallocframe": sum(len(f.use_after_deallocframe) for f in func_audits),
+            "hvx_predicate_spills": sum(len(f.hvx_predicate_spills) for f in func_audits),
+            "hvx_allocframe_ge_0xf80": sum(
+                1 for f in func_audits
+                if (f.families or f.from_asm_source or f.total_hvx > 0 or f.total_vmem > 0)
+                and f.allocframe_bytes >= HOT_ALLOCFRAME_LIMIT_BYTES
+            ),
         },
         "missing_asm_symbols": missing_asm_syms,
         "failures": failures,
@@ -2551,6 +2586,47 @@ Disassembly of section .text:
     ok_h2nb, rep_h2nb, _ = run_audit(xqf_new_bad, hdr_v79, "synthetic_xqf32_new_bad.so", expected_arch="v79")
     assert not ok_h2nb and any("XQF32 untyped hazard" in f for f in rep_h2nb["failures"]), rep_h2nb["failures"]
 
+    # Hazard 2c (MNN#5434): Indirect acc_buf vmem(r4+#0) = v0 / v0.new of live qf32 MUST FAIL!
+    mnn_accbuf_bad = clean_disasm + (
+        "\n000016c0 <mnn5434_accbuf_spill>:\n"
+        "    16c0:\t00 00 00 00\t00000000 { \tv0.qf32 = vmpy(v1.sf,v2.sf) }\n"
+        "    16c4:\t00 00 00 00\t00000000 { \tvmem(r4+#0x0) = v0 }\n"
+        "    16c8:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_mnn1, rep_mnn1, _ = run_audit(mnn_accbuf_bad, hdr_v81, "synthetic_mnn5434.so", expected_arch="v81")
+    assert not ok_mnn1 and any("XQF32 untyped hazard" in f for f in rep_mnn1["failures"]), rep_mnn1["failures"]
+    mnn_accbuf_new_bad = clean_disasm + (
+        "\n000016d0 <mnn5434_accbuf_new_spill>:\n"
+        "    16d0:\t00 00 00 00\t00000000 { \tv0.qf32 = vmpy(v1.sf,v2.sf)\n"
+        "    16d4:\t00 00 00 00\t00000000   \tvmem(r4+#0x0) = v0.new }\n"
+        "    16d8:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_mnn2, rep_mnn2, _ = run_audit(mnn_accbuf_new_bad, hdr_v81, "synthetic_mnn5434_new.so", expected_arch="v81")
+    assert not ok_mnn2 and any("XQF32 untyped hazard" in f for f in rep_mnn2["failures"]), rep_mnn2["failures"]
+
+    # Hazard 2d (MobiInfer#579): Non-hot HVX function allocframe >= 0xf80 AND qmem predicate spills MUST FAIL!
+    m579_frame_bad = clean_disasm + (
+        "\n000016e0 <cold_hvx_big_frame>:\n"
+        "    16e0:\t00 c0 9d a0\ta09dc000 { \tallocframe(#0xf80) }\n"
+        "    16e4:\t00 00 00 00\t00000000 { \tv0 = vmem(r0+#0x0) }\n"
+        "    16e8:\t00 c0 9f 52\t529fc000 { \tdealloc_return }\n"
+    )
+    ok_m579f, rep_m579f, _ = run_audit(m579_frame_bad, hdr_v81, "synthetic_m579_frame.so", expected_arch="v81")
+    assert not ok_m579f and any("MobiInfer#579" in f for f in rep_m579f["failures"]), rep_m579f["failures"]
+    assert rep_m579f["hazard_summary"]["hvx_allocframe_ge_0xf80"] == 1
+    m579_frame_ok = m579_frame_bad.replace("allocframe(#0xf80)", "allocframe(#0x200)")
+    ok_m579fo, rep_m579fo, _ = run_audit(m579_frame_ok, hdr_v81, "synthetic_m579_frame_ok.so", expected_arch="v81")
+    assert ok_m579fo, f"Valid cold HVX allocframe(#0x200) falsely failed: {rep_m579fo['failures']}"
+    m579_qmem_bad = clean_disasm + (
+        "\n000016f0 <cold_hvx_qmem_spill>:\n"
+        "    16f0:\t00 c0 9d a0\ta09dc000 { \tallocframe(#0x100) }\n"
+        "    16f4:\t00 00 00 00\t00000000 { \tqmem(r29+#0x0) = q0 }\n"
+        "    16f8:\t00 c0 9f 52\t529fc000 { \tdealloc_return }\n"
+    )
+    ok_m579q, rep_m579q, _ = run_audit(m579_qmem_bad, hdr_v81, "synthetic_m579_qmem.so", expected_arch="v81")
+    assert not ok_m579q and any("predicate stack spill" in f for f in rep_m579q["failures"]), rep_m579q["failures"]
+    assert rep_m579q["hazard_summary"]["hvx_predicate_spills"] == 1
+
     # Hazard 3: <v81 (v79) .cur->.qf32 spill hazard MUST FAIL on v79 (both stack .cur->qf and any .cur->.qf32 input)!
     cur_bad = clean_disasm + (
         "\n00001700 <cur_qf32_bug>:\n"
@@ -2827,7 +2903,7 @@ Disassembly of section .text:
         assert bdata_after["entries"]["v81"]["libq4_dsp_skel.so"]["hvx_dequant_iq3xxs_gemv"]["stack_frame_bytes"] == 0
         assert "v79_only_sym" in bdata_after["entries"]["v79"]["libq4_dsp_skel_v79.so"]
 
-    print("[PASS] check_asm.py self-test: all 55 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
+    print("[PASS] check_asm.py self-test: all 62 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + MNN#5434 indirect qf32 + MobiInfer#579 allocframe/qmem + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
     return 0
 
 
