@@ -1068,7 +1068,150 @@ static void test_w2_live_q4_generate_wiring(void) {
     (void)unsetenv("Q4_TOKEN_RECYCLING");
     (void)unsetenv("Q4_TREE_CALIB_TAU");
 
+    /* 5. R1 [P1-1b] Regression: B16 + fused OP=19 / ver_greedy_inline strictly preserves K <= 8! */
+    q4_engine_set_mock_df2_block_size(eng, Q4_DF_MAX_BLOCK_SIZE);
+    gp.spec_mode   = Q4_SPEC_DFLASH2;
+    gp.draft_tree  = false;
+    gp.draft_n     = 4;
+    int32_t out_b16[40] = {0};
+    uint32_t n_b16 = 0u;
+    q4_turn_timings_t tm_b16;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_b16, &n_b16, &tm_b16) == Q4_FINISH_LENGTH &&
+          n_b16 == 32u && memcmp(ref_toks, out_b16, 32u * sizeof(int32_t)) == 0 &&
+          tm_b16.spec_steps > 0ULL &&
+          tm_b16.spec_proposed <= tm_b16.spec_steps * (uint64_t)(Q4_MAX_DRAFT_K - 1u),
+          "R1 [P1-1b]: B16 + fused OP=19/greedy_inline (draft_n=4) never stitches past K<=8 (32/32 exact)");
+    gp.draft_n = 7;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_b16, &n_b16, &tm_b16) == Q4_FINISH_LENGTH &&
+          n_b16 == 32u && memcmp(ref_toks, out_b16, 32u * sizeof(int32_t)) == 0 &&
+          tm_b16.spec_steps > 0ULL &&
+          tm_b16.spec_proposed <= tm_b16.spec_steps * (uint64_t)(Q4_MAX_DRAFT_K - 1u),
+          "R1 [P1-1b]: B16 + fused OP=19/greedy_inline (draft_n=7) never stitches past K<=8 (32/32 exact)");
+    q4_engine_set_mock_df2_block_size(eng, Q4_DF_BLOCK_SIZE);
+
+    /* 6. R1 [P2-1] Regression: greedy + repetition_penalty != 1.0 stays bit-exact under W2-1 */
+    q4_gen_params_t gp_pen;
+    q4_gen_params_default(&gp_pen);
+    gp_pen.spec_mode                 = Q4_SPEC_OFF;
+    gp_pen.max_tokens                = 32;
+    gp_pen.think_effort              = Q4_THINK_OFF;
+    gp_pen.ignore_eos                = true;
+    gp_pen.sample.temperature        = 0.0f;
+    gp_pen.sample.top_k              = 1;
+    gp_pen.sample.repetition_penalty = 1.15f;
+    gp_pen.sample.seed               = 42102ULL;
+    int32_t ref_pen[40] = {0}, out_pen[40] = {0};
+    uint32_t n_rpen = 0u, n_open = 0u;
+    q4_turn_timings_t tm_rpen, tm_open;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp_pen, NULL, NULL, ref_pen, &n_rpen, &tm_rpen) == Q4_FINISH_LENGTH &&
+          n_rpen == 32u,
+          "R1 [P2-1]: K=1 reference with repetition_penalty=1.15 generates 32 tokens");
+    gp_pen.spec_mode             = Q4_SPEC_DFLASH2;
+    gp_pen.draft_n               = 7;
+    gp_pen.draft_tree            = true;
+    gp_pen.draft_tree_mode       = Q4_DRAFT_TREE_ASTRA;
+    gp_pen.no_astra_tree         = false;
+    gp_pen.no_adaptive_spec      = false;
+    gp_pen.sam_skip_df2          = false;
+    gp_pen.sam_skip_df2_explicit = true;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp_pen, NULL, NULL, out_pen, &n_open, &tm_open) == Q4_FINISH_LENGTH &&
+          n_open == 32u && memcmp(ref_pen, out_pen, 32u * sizeof(int32_t)) == 0,
+          "R1 [P2-1]: repetition_penalty=1.15 + W2-1 stays 32/32 bit-exact");
+
     q4_engine_close(eng);
+
+    /* 7. R1 [P1-2] Regression: k=0 Token Recycling rescue (Path A) respects ctx_rem <= 1 */
+    q4_engine_config_t cfg_ctx;
+    q4_engine_config_default(&cfg_ctx);
+    cfg_ctx.cpu_ref_mode = true;
+    cfg_ctx.max_context  = 17u; /* 16 prompt -> step 0 has rem=2 > ctx_rem=1: Path A MUST draft 0! */
+    q4_engine_t *eng_ctx = q4_engine_open(&cfg_ctx);
+    CHECK(eng_ctx != NULL, "R1 [P1-2]: max_context=17 engine opens cleanly");
+    if (eng_ctx) {
+        q4_gen_params_t gp_ctx;
+        q4_gen_params_default(&gp_ctx);
+        gp_ctx.spec_mode          = Q4_SPEC_OFF;
+        gp_ctx.max_tokens         = 3; /* after prefill emit (n_gen=1): step 0 has rem=2 > ctx_rem=1 */
+        gp_ctx.think_effort       = Q4_THINK_OFF;
+        gp_ctx.ignore_eos         = true;
+        gp_ctx.sample.temperature = 0.0f;
+        gp_ctx.sample.top_k       = 1;
+        gp_ctx.sample.seed        = 42103ULL;
+
+        int32_t ref_ctx[8] = {0}, out_ctx_k0[8] = {0};
+        uint32_t n_rctx = 0u, n_k0ctx = 0u;
+        q4_turn_timings_t tm_rctx, tm_k0ctx;
+        q4_finish_reason_t fr_ref = q4_generate(eng_ctx, prompt, 16u, &gp_ctx, NULL, NULL,
+                                                ref_ctx, &n_rctx, &tm_rctx);
+        CHECK(fr_ref == Q4_FINISH_LENGTH && n_rctx == 3u,
+              "R1 [P1-2]: K=1 ref completes cleanly at max_context=17");
+
+        q4_engine_set_mock_fused_spec(eng_ctx, true);
+        q4_engine_set_mock_df2_block_size(eng_ctx, Q4_DF_MAX_BLOCK_SIZE);
+
+        /* Linear adaptive mode (draft_tree=false, draft_n=0) clamps dn=0 at ctx_rem=1 and enters Path A */
+        gp_ctx.spec_mode             = Q4_SPEC_DFLASH2;
+        gp_ctx.draft_n               = 0;
+        gp_ctx.draft_tree            = false;
+        gp_ctx.draft_adaptive        = true;
+        gp_ctx.no_adaptive_spec      = false;
+        gp_ctx.sam_skip_df2          = false;
+        gp_ctx.sam_skip_df2_explicit = true;
+        q4_engine_reset_kv(eng_ctx);
+        q4_finish_reason_t fr_k0 = q4_generate(eng_ctx, prompt, 16u, &gp_ctx, NULL, NULL,
+                                               out_ctx_k0, &n_k0ctx, &tm_k0ctx);
+        CHECK(fr_k0 == fr_ref && n_k0ctx == n_rctx &&
+              memcmp(ref_ctx, out_ctx_k0, (size_t)n_rctx * sizeof(int32_t)) == 0 &&
+              tm_k0ctx.spec_proposed == 0ULL,
+              "R1 [P1-2]: Adaptive/k=0 Token Recycling drafts 0 tokens when ctx_rem=1 < rem=2 (0 overrun)");
+
+        q4_engine_close(eng_ctx);
+    }
+
+    /* 7b. R1 [P1-1a] Regression: Path D tail stitching respects ctx_rem (even with B16 & OP=19 OFF!) */
+    cfg_ctx.max_context = 21u; /* prompt=16 -> ctx_rem=5 on step 0, then <=4: draft_n=4 MUST NEVER stitch! */
+    q4_engine_t *eng_ctx5 = q4_engine_open(&cfg_ctx);
+    CHECK(eng_ctx5 != NULL, "R1 [P1-1a]: max_context=21 engine opens cleanly");
+    if (eng_ctx5) {
+        q4_gen_params_t gp_c5;
+        q4_gen_params_default(&gp_c5);
+        gp_c5.spec_mode          = Q4_SPEC_OFF;
+        gp_c5.max_tokens         = 32;
+        gp_c5.think_effort       = Q4_THINK_OFF;
+        gp_c5.ignore_eos         = true;
+        gp_c5.sample.temperature = 0.0f;
+        gp_c5.sample.top_k       = 1;
+        gp_c5.sample.seed        = 42104ULL;
+
+        int32_t ref_c5[40] = {0}, out_c5[40] = {0};
+        uint32_t n_rc5 = 0u, n_oc5 = 0u;
+        q4_turn_timings_t tm_rc5, tm_oc5;
+        CHECK(q4_generate(eng_ctx5, prompt, 16u, &gp_c5, NULL, NULL, ref_c5, &n_rc5, &tm_rc5) == Q4_FINISH_LENGTH &&
+              n_rc5 == 32u,
+              "R1 [P1-1a]: K=1 ref completes cleanly at max_context=21");
+
+        /* Disable fused OP=19 & enable B16 + repetition_penalty so non-inline st_max_k would be 16 without ctx_rem! */
+        q4_engine_set_mock_fused_spec(eng_ctx5, false);
+        q4_engine_set_mock_df2_block_size(eng_ctx5, Q4_DF_MAX_BLOCK_SIZE);
+        gp_c5.spec_mode             = Q4_SPEC_DFLASH2;
+        gp_c5.draft_n               = 4;
+        gp_c5.draft_tree            = false;
+        gp_c5.draft_adaptive        = false;
+        gp_c5.no_adaptive_spec      = false;
+        gp_c5.sam_skip_df2          = false;
+        gp_c5.sam_skip_df2_explicit = true;
+        q4_engine_reset_kv(eng_ctx5);
+        CHECK(q4_generate(eng_ctx5, prompt, 16u, &gp_c5, NULL, NULL, out_c5, &n_oc5, &tm_oc5) == Q4_FINISH_LENGTH &&
+              n_oc5 == 32u && memcmp(ref_c5, out_c5, 32u * sizeof(int32_t)) == 0 &&
+              tm_oc5.spec_steps > 0ULL &&
+              tm_oc5.spec_proposed <= tm_oc5.spec_steps * 4ULL,
+              "R1 [P1-1a]: Linear B16 Path D tail-stitch never extends past ctx_rem=5 (0 overrun)");
+        q4_engine_close(eng_ctx5);
+    }
 }
 #endif /* Q4_W2_SPEC_LIVE_E2E */
 

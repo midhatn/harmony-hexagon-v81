@@ -4553,8 +4553,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (fb_cap > sam_cap) fb_cap = sam_cap;
             if (fb_cap > (uint32_t)(max_k - 1u)) fb_cap = (uint32_t)(max_k - 1u);
             if (fb_cap >= rem) fb_cap = (rem > 1u) ? (rem - 1u) : 0u;
+            {
+                const uint32_t max_ctx_k0 = q4_engine_max_context(eng);
+                const uint32_t ctx_rem_k0 = (max_ctx_k0 > pos) ? (max_ctx_k0 - pos) : 0u;
+                if (fb_cap >= ctx_rem_k0) fb_cap = (ctx_rem_k0 > 1u) ? (ctx_rem_k0 - 1u) : 0u;
+            }
             if (gp.thinking_budget > 0 && in_think) {
-                uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                uint32_t trem = ((uint32_t)gp.thinking_budget > think_toks)
+                              ? ((uint32_t)gp.thinking_budget - think_toks) : 0u;
                 if (fb_cap >= trem) fb_cap = (trem > 1u) ? (trem - 1u) : 0u;
             }
             if (fb_cap > 0u) {
@@ -4617,7 +4623,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         if (tr_ev_ok) {
                             tr_d.n_draft = tr_ev.optimal_k - 1u;
                             if (tr_d.is_tree && tree_cap_ok && !fsm &&
-                                tr_ev.optimal_k <= Q4_TREE_MAX_NODES) {
+                                tr_ev.optimal_k <= Q4_TREE_MAX_NODES &&
+                                q4_spec_can_use_greedy_inline(greedy, &gp.sample, false,
+                                                              gp.want_logprobs, tr_ev.optimal_k)) {
                                 q4_spec_tree_t tr_tree;
                                 memset(&tr_tree, 0, sizeof(tr_tree));
                                 uint32_t tk = 0u;
@@ -5842,13 +5850,28 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         actual_dn = ev_lin.n_keep_draft;
                         ev_lin_trimmed = true;
                     }
-                    if (!ev_lin_trimmed && trec && !fsm && !adapt_8gb.ufs_spill_active && actual_dn == cn) {
+                    if (!ev_lin_trimmed && !budget_clamped_step && trec && !fsm &&
+                        !adapt_8gb.ufs_spill_active && actual_dn == dn && actual_dn == cn) {
                         uint32_t st_max_k = (df2_max_d > Q4_DF_MAX_DRAFT)
                                           ? (1u + df2_max_d) : Q4_MAX_DRAFT_K;
+                        const bool keep_op19_or_inline =
+                            q4_spec_can_use_greedy_inline(greedy, &gp.sample, false,
+                                                          gp.want_logprobs, Q4_MAX_DRAFT_K) ||
+                            (q4_engine_supports_nomut_verify(eng) &&
+                             q4_engine_supports_spec_commit_and_draft(eng));
+                        if (keep_op19_or_inline && st_max_k > Q4_MAX_DRAFT_K) {
+                            st_max_k = Q4_MAX_DRAFT_K;
+                        }
                         if (st_max_k > (uint32_t)max_k) st_max_k = (uint32_t)max_k;
                         if (st_max_k > rem) st_max_k = rem;
+                        {
+                            const uint32_t max_ctx_st = q4_engine_max_context(eng);
+                            const uint32_t ctx_rem_st = (max_ctx_st > pos) ? (max_ctx_st - pos) : 0u;
+                            if (st_max_k > ctx_rem_st) st_max_k = ctx_rem_st;
+                        }
                         if (gp.thinking_budget > 0 && in_think) {
-                            uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                            uint32_t trem = ((uint32_t)gp.thinking_budget > think_toks)
+                                          ? ((uint32_t)gp.thinking_budget - think_toks) : 0u;
                             if (st_max_k > trem) st_max_k = trem;
                         }
                         if (st_max_k > Q4_EVICT_MAX_K) st_max_k = Q4_EVICT_MAX_K;
@@ -6420,7 +6443,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                         &tmp_ctrl, &tmp_reach, &nd);
                             }
                             if (gp.thinking_budget > 0 && in_think) {
-                                uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                                uint32_t trem = ((uint32_t)gp.thinking_budget > think_toks)
+                                              ? ((uint32_t)gp.thinking_budget - think_toks) : 0u;
                                 if (nd >= trem) nd = (trem > 1u) ? (trem - 1u) : 0u;
                             }
                             if (use_dspark && nd > 0u) {
