@@ -105,8 +105,25 @@ uint pb_unpack_rot_in(uint packed) {
 }
 
 uint pb_unpack_strip_m(uint packed) {
-    uint sm = packed >> 16u;
+    uint sm = (packed >> 16u) & 0xFFu;
     return (sm == 0u) ? 64u : sm;
+}
+
+bool pb_unpack_xslot_blk128(uint packed) {
+    return ((packed >> 24u) & 1u) != 0u;
+}
+
+/* Strip metadata flags stored in QvkPbStripMeta.pad1 (@136) for V7 FITQ2 */
+const uint QVK_PB_SFLAG_SROW_F32   = 1u;
+const uint QVK_PB_SFLAG_G_BLK128   = 2u;
+const uint QVK_PB_SFLAG_U_BLK128   = 4u;
+const uint QVK_PB_SFLAG_D_BLK128   = 8u;
+const uint QVK_PB_SFLAG_FITQ2_FLR  = 16u;
+
+/* Bijective 16-column-tiled index for blk128 activation metadata in HPM:
+ * col_base is a multiple of 16; lanes c_in=0..15 read 16 contiguous uvec2s (128 B line). */
+uint pb_xmeta_blk128_idx(uint col_base, uint col, uint n_blocks, uint blk) {
+    return (col_base + (col & ~15u)) * n_blocks + (blk << 4u) + (col & 15u);
 }
 
 /* ---- Exact Non-FTZ IEEE-754 Binary16 -> Binary32 ---- */
@@ -161,6 +178,21 @@ float pb_silu(float x) {
     (VAL) += subgroupShuffleXor((VAL),  4u); \
     (VAL) += subgroupShuffleXor((VAL),  2u); \
     (VAL) += subgroupShuffleXor((VAL),  1u); \
+}
+
+/* 16-lane (= exact 128-element block at 8 elems/lane) butterfly reductions (0 LDS, 0 barriers, G2 safe) */
+#define QVK_SG16_REDUCE_MAX_F32(VAL) { \
+    (VAL) = max((VAL), subgroupShuffleXor((VAL), 8u)); \
+    (VAL) = max((VAL), subgroupShuffleXor((VAL), 4u)); \
+    (VAL) = max((VAL), subgroupShuffleXor((VAL), 2u)); \
+    (VAL) = max((VAL), subgroupShuffleXor((VAL), 1u)); \
+}
+
+#define QVK_SG16_REDUCE_SUM_I32(VAL) { \
+    (VAL) += subgroupShuffleXor((VAL), 8u); \
+    (VAL) += subgroupShuffleXor((VAL), 4u); \
+    (VAL) += subgroupShuffleXor((VAL), 2u); \
+    (VAL) += subgroupShuffleXor((VAL), 1u); \
 }
 
 /* #944: Zero-LDS, Zero-Barrier Register + Wave64 FWHT(BLK_SZ) on 512 elements (vec4 pairs).

@@ -9078,18 +9078,19 @@ double q4_ecache_zero_miss_tps(uint64_t gen_tokens, double decode_s, uint64_t mi
     return (double)gen_tokens / net_s;
 }
 
-uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
-                                       uint32_t layer,
-                                       const q4_expert_desc_t *expert_dir,
-                                       uint32_t n_experts,
-                                       q4_ecache_t2_gpu_info_t *out_info) {
+uint32_t q4_ecache_query_t2_fitq_layer_ex(q4_expert_cache_t *ec,
+                                          uint32_t layer,
+                                          const q4_expert_desc_t *expert_dir,
+                                          uint32_t n_experts,
+                                          bool include_t1,
+                                          q4_ecache_t2_gpu_info_t *out_info) {
     if (!out_info || n_experts == 0u) return 0u;
     memset(out_info, 0, (size_t)n_experts * sizeof(*out_info));
-    if (!ec || layer >= ec->num_layers || ec->t2_mode != Q4_T2_DMA40 ||
-        ec->t2_total == 0u || !ec->t2_slots || !ec->t2_ready ||
-        !ec->key_to_t1 || !ec->key_to_t2) {
-        return 0u;
-    }
+    if (!ec || layer >= ec->num_layers || !ec->key_to_t1) return 0u;
+    const bool has_t2 = (ec->t2_mode == Q4_T2_DMA40 && ec->t2_total > 0u &&
+                         ec->t2_slots != NULL && ec->t2_ready != NULL && ec->key_to_t2 != NULL);
+    const bool has_t1 = (include_t1 && ec->t1_total > 0u && ec->t1_slots != NULL);
+    if (!has_t2 && !has_t1) return 0u;
 
     const uint32_t lim = (n_experts < ec->experts_per_layer) ? n_experts : ec->experts_per_layer;
     const uint32_t base_key = layer * ec->experts_per_layer;
@@ -9099,7 +9100,28 @@ uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
     for (uint32_t e = 0u; e < lim; e++) {
         const uint32_t key = base_key + e;
         if (key >= ec->num_experts_total) break;
-        if (ec->key_to_t1[key] != EC_INVALID_SLOT) continue;
+        if (expert_dir) {
+            const uint8_t lm = expert_dir[key].layout_mode;
+            if (lm != Q4_LAYOUT_HVX_FITQ32 && lm != Q4_LAYOUT_HVX_FITQ2_32) continue;
+        }
+        const uint32_t sid = ec->key_to_t1[key];
+        if (sid != EC_INVALID_SLOT) {
+            if (has_t1 && sid < ec->t1_total) {
+                const ec_slot_t *s = &ec->t1_slots[sid];
+                const bool sh_busy = (ec->sh_slots != NULL &&
+                                      __atomic_load_n(&ec->sh_slots[sid].ref_count, __ATOMIC_ACQUIRE) > 0u);
+                if (s->expert_key == key && s->in_flight == 0u &&
+                    s->needs_dmabuf_sync == 0u && s->is_staging == 0u &&
+                    !sh_busy && s->dmabuf_fd >= 0 && s->host_ptr != NULL) {
+                    out_info[e].t2_slot_id  = Q4_ECACHE_GPU_SLOT_T1_BIT | sid;
+                    out_info[e].weights_ptr = s->host_ptr;
+                    out_info[e].eligible    = true;
+                    found++;
+                }
+            }
+            continue;
+        }
+        if (!has_t2) continue;
         const uint32_t tid = ec->key_to_t2[key];
         if (tid == EC_INVALID_SLOT || tid >= ec->t2_total) continue;
         const ec_t2_slot_t *ts = &ec->t2_slots[tid];
@@ -9108,7 +9130,6 @@ uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
             continue;
         }
         if (atomic_load_explicit(&ec->t2_ready[tid], memory_order_acquire) != 1u) continue;
-        if (expert_dir && expert_dir[key].layout_mode != Q4_LAYOUT_HVX_FITQ32) continue;
         out_info[e].t2_slot_id  = tid;
         out_info[e].weights_ptr = ts->host_ptr;
         out_info[e].eligible    = true;
@@ -9118,12 +9139,25 @@ uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
     return found;
 }
 
+uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
+                                       uint32_t layer,
+                                       const q4_expert_desc_t *expert_dir,
+                                       uint32_t n_experts,
+                                       q4_ecache_t2_gpu_info_t *out_info) {
+    return q4_ecache_query_t2_fitq_layer_ex(ec, layer, expert_dir, n_experts, false, out_info);
+}
+
 void q4_ecache_pin_t2_slots(q4_expert_cache_t *ec, const uint32_t *t2_ids, uint32_t n_ids) {
-    if (!ec || !t2_ids || n_ids == 0u || !ec->t2_slots || ec->t2_total == 0u) return;
+    if (!ec || !t2_ids || n_ids == 0u) return;
     pthread_mutex_lock(&ec->mu);
     for (uint32_t i = 0u; i < n_ids; i++) {
         uint32_t tid = t2_ids[i];
-        if (tid < ec->t2_total) {
+        if ((tid & Q4_ECACHE_GPU_SLOT_T1_BIT) != 0u) {
+            uint32_t sid = tid & ~Q4_ECACHE_GPU_SLOT_T1_BIT;
+            if (ec->t1_slots && sid < ec->t1_total) {
+                ec->t1_slots[sid].in_flight++;
+            }
+        } else if (ec->t2_slots && tid < ec->t2_total) {
             ec->t2_slots[tid].in_flight++;
         }
     }
@@ -9131,11 +9165,16 @@ void q4_ecache_pin_t2_slots(q4_expert_cache_t *ec, const uint32_t *t2_ids, uint3
 }
 
 void q4_ecache_unpin_t2_slots(q4_expert_cache_t *ec, const uint32_t *t2_ids, uint32_t n_ids) {
-    if (!ec || !t2_ids || n_ids == 0u || !ec->t2_slots || ec->t2_total == 0u) return;
+    if (!ec || !t2_ids || n_ids == 0u) return;
     pthread_mutex_lock(&ec->mu);
     for (uint32_t i = 0u; i < n_ids; i++) {
         uint32_t tid = t2_ids[i];
-        if (tid < ec->t2_total && ec->t2_slots[tid].in_flight > 0u) {
+        if ((tid & Q4_ECACHE_GPU_SLOT_T1_BIT) != 0u) {
+            uint32_t sid = tid & ~Q4_ECACHE_GPU_SLOT_T1_BIT;
+            if (ec->t1_slots && sid < ec->t1_total && ec->t1_slots[sid].in_flight > 0u) {
+                ec->t1_slots[sid].in_flight--;
+            }
+        } else if (ec->t2_slots && tid < ec->t2_total && ec->t2_slots[tid].in_flight > 0u) {
             ec->t2_slots[tid].in_flight--;
         }
     }

@@ -1,0 +1,289 @@
+#version 460
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Harmony Contributors
+//
+// Pass B Stage-0 (v4.2.1 PR-H1 V7 FITQ2): vk_pb_prep_x_i8_fq2.comp
+//   grid = {(m_pad_max + 3) >> 2, n_xslots, 1}, local = {256, 1, 1} (4xWave64 = T=4 tokens/WG)
+// Supports full-dim FWHT up to rot_in=2048 (zero-LDS register stages h=512, 1024 on top of
+// pb_fwht_reg8!) + normative FITQ 2.0 blk128 dynamic INT8 activation quantization
+// (amax = max(amax, 1e-8), inv = 127.0 / amax, sc = amax / 127.0, RNE clamp [-127, 127])
+// via 4-step 16-lane subgroupShuffleXor butterflies (0 LDS, 0 barriers, Guardrail G2) as well
+// as whole-token (a8_block_size = 0) mode. Writes #34616 Packed-B X^T uint32s (Guardrail G1).
+
+#extension GL_GOOGLE_include_directive : require
+#include "vk_fitq_subgroup.glsl"
+#include "vk_pb_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer HpmU32Buf {
+    uint v[];
+} hpm_u32;
+
+/* 9.0 KiB bank-conflict-free transpose buffer (4 cols x 576 padded rows; 3 WGs/SP = 12 waves!) */
+shared uint s_xt[4][576];
+
+float vec4_max_abs(vec4 v) {
+    vec4 a = abs(v);
+    return max(max(a.x, a.y), max(a.z, a.w));
+}
+
+uint pb_quant_pack4_i8(vec4 v, float inv, inout int acc_sum) {
+    int q0 = clamp(int(roundEven(clamp(v.x * inv, -127.0, 127.0))), -127, 127);
+    int q1 = clamp(int(roundEven(clamp(v.y * inv, -127.0, 127.0))), -127, 127);
+    int q2 = clamp(int(roundEven(clamp(v.z * inv, -127.0, 127.0))), -127, 127);
+    int q3 = clamp(int(roundEven(clamp(v.w * inv, -127.0, 127.0))), -127, 127);
+    acc_sum += (q0 + q1) + (q2 + q3);
+    return (uint(q0) & 0xFFu)
+         | ((uint(q1) & 0xFFu) <<  8u)
+         | ((uint(q2) & 0xFFu) << 16u)
+         | ((uint(q3) & 0xFFu) << 24u);
+}
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint col0 = gl_WorkGroupID.x * 4u;
+    const uint xs   = gl_WorkGroupID.y;
+
+    QvkPbXSlotDescBuf descs = QvkPbXSlotDescBuf(pc.meta_bda);
+    QvkPbXSlotDesc    d     = descs.v[xs];
+
+    const uint strip_m   = pb_unpack_strip_m(d.rot_in);
+    if (col0 >= strip_m) return;
+    const uint rot_in    = pb_unpack_rot_in(d.rot_in);
+    const bool is_blk128 = pb_unpack_xslot_blk128(d.rot_in);
+
+    /* #34616 Packed-B [tile_n][K/32][32][16] (K=2048 -> 8192 uint32s/tile, fixed stride 4 uint32s = 16 B) */
+    const uint tile_n          = col0 >> 4u;
+    const uint col_u32_in_tile = (col0 & 15u) >> 2u;
+    const uint xt_base_u32     = d.x_base_f16 + tile_n * 8192u + col_u32_in_tile;
+
+    /* Workgroup-uniform fast path: all 4 tokens are padding columns (m_cnt <= col0 < strip_m) */
+    if (col0 >= d.m_cnt) {
+        for (uint k = 0u; k < 8u; k++) {
+            const uint row = k * 256u + tid;
+            hpm_u32.v[xt_base_u32 + (row << 2u)] = 0u;
+        }
+        QvkPbUvec2Wo xm = QvkPbUvec2Wo(pc.aux0_bda);
+        if (is_blk128) {
+            if (tid < 64u) {
+                const uint c_rel = tid >> 4u;   /* 0..3 */
+                const uint blk   = tid & 15u;   /* 0..15 */
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col0 + c_rel, 16u, blk)] = uvec2(0u, 0u);
+            }
+        } else if (tid < 4u) {
+            xm.v[d.x_meta_off + col0 + tid] = uvec2(0u, 0u);
+        }
+        return;
+    }
+
+    uint q0a = 0u, q0b = 0u;
+    uint q1a = 0u, q1b = 0u;
+    uint q2a = 0u, q2b = 0u;
+    uint q3a = 0u, q3b = 0u;
+
+    const uint col = col0 + sg; /* 100% subgroup-uniform */
+    if (col < d.m_cnt) {
+        QvkPbU32Ro tids = QvkPbU32Ro(d.tok_ids_bda);
+        const uint tok  = tids.v[col];
+        QvkPbVec4Ro x_in = QvkPbVec4Ro(pc.buf0_bda + uint64_t(tok) * uint64_t(2048u * 4u));
+        const bool has_ins = (d.insign_bda != uint64_t(0));
+        QvkPbU32Ro ins = QvkPbU32Ro(d.insign_bda);
+        const uint l_word = lane >> 2u;
+        const uint l_sh   = (lane & 3u) << 3u;
+        const uint lv     = lane * 2u;
+
+        vec4 a0 = x_in.v[0u   + lv + 0u], a1 = x_in.v[0u   + lv + 1u];
+        vec4 b0 = x_in.v[128u + lv + 0u], b1 = x_in.v[128u + lv + 1u];
+        vec4 c0 = x_in.v[256u + lv + 0u], c1 = x_in.v[256u + lv + 1u];
+        vec4 d0 = x_in.v[384u + lv + 0u], d1 = x_in.v[384u + lv + 1u];
+
+        if (has_ins) {
+            const uint sa = ins.v[0u  + l_word] >> l_sh;
+            const uint sb = ins.v[16u + l_word] >> l_sh;
+            const uint sc = ins.v[32u + l_word] >> l_sh;
+            const uint sd = ins.v[48u + l_word] >> l_sh;
+            a0 = pb_apply_sign4(a0, sa); a1 = pb_apply_sign4(a1, sa >> 4u);
+            b0 = pb_apply_sign4(b0, sb); b1 = pb_apply_sign4(b1, sb >> 4u);
+            c0 = pb_apply_sign4(c0, sc); c1 = pb_apply_sign4(c1, sc >> 4u);
+            d0 = pb_apply_sign4(d0, sd); d1 = pb_apply_sign4(d1, sd >> 4u);
+        }
+
+        const uint inner_rot = min(rot_in, 512u);
+        pb_fwht_reg8(a0, a1, inner_rot, lane);
+        pb_fwht_reg8(b0, b1, inner_rot, lane);
+        pb_fwht_reg8(c0, c1, inner_rot, lane);
+        pb_fwht_reg8(d0, d1, inner_rot, lane);
+
+        /* Zero-LDS outer register butterflies for rot_in=1024 and full-dim rot_in=2048! */
+        if (rot_in >= 1024u) {
+            vec4 ta0 = a0 + b0; b0 = a0 - b0; a0 = ta0;
+            vec4 ta1 = a1 + b1; b1 = a1 - b1; a1 = ta1;
+            vec4 tc0 = c0 + d0; d0 = c0 - d0; c0 = tc0;
+            vec4 tc1 = c1 + d1; d1 = c1 - d1; c1 = tc1;
+            if (rot_in == 1024u) {
+                const float inv_s2 = 0.7071067811865475;
+                a0 *= inv_s2; a1 *= inv_s2; b0 *= inv_s2; b1 *= inv_s2;
+                c0 *= inv_s2; c1 *= inv_s2; d0 *= inv_s2; d1 *= inv_s2;
+            } else if (rot_in == 2048u) {
+                vec4 t0 = (a0 + c0) * 0.5; c0 = (a0 - c0) * 0.5; a0 = t0;
+                vec4 t1 = (a1 + c1) * 0.5; c1 = (a1 - c1) * 0.5; a1 = t1;
+                vec4 t2 = (b0 + d0) * 0.5; d0 = (b0 - d0) * 0.5; b0 = t2;
+                vec4 t3 = (b1 + d1) * 0.5; d1 = (b1 - d1) * 0.5; b1 = t3;
+            }
+        }
+
+        QvkPbUvec2Wo xm = QvkPbUvec2Wo(pc.aux0_bda);
+        if (is_blk128) {
+            /* Each 16-lane group (sub = lane >> 4 in 0..3) holds 4 exact 128-element blocks:
+             *   a -> block (0 + sub), b -> block (4 + sub), c -> block (8 + sub), d -> block (12 + sub) */
+            float mxa = max(vec4_max_abs(a0), vec4_max_abs(a1));
+            float mxb = max(vec4_max_abs(b0), vec4_max_abs(b1));
+            float mxc = max(vec4_max_abs(c0), vec4_max_abs(c1));
+            float mxd = max(vec4_max_abs(d0), vec4_max_abs(d1));
+            QVK_SG16_REDUCE_MAX_F32(mxa)
+            QVK_SG16_REDUCE_MAX_F32(mxb)
+            QVK_SG16_REDUCE_MAX_F32(mxc)
+            QVK_SG16_REDUCE_MAX_F32(mxd)
+
+            mxa = max(mxa, 1e-8);
+            mxb = max(mxb, 1e-8);
+            mxc = max(mxc, 1e-8);
+            mxd = max(mxd, 1e-8);
+
+            const float inva = 127.0 / mxa, sca = mxa / 127.0;
+            const float invb = 127.0 / mxb, scb = mxb / 127.0;
+            const float invc = 127.0 / mxc, scc = mxc / 127.0;
+            const float invd = 127.0 / mxd, scd = mxd / 127.0;
+
+            int sa = 0, sb = 0, sc_sum = 0, sd = 0;
+            q0a = pb_quant_pack4_i8(a0, inva, sa);     q0b = pb_quant_pack4_i8(a1, inva, sa);
+            q1a = pb_quant_pack4_i8(b0, invb, sb);     q1b = pb_quant_pack4_i8(b1, invb, sb);
+            q2a = pb_quant_pack4_i8(c0, invc, sc_sum); q2b = pb_quant_pack4_i8(c1, invc, sc_sum);
+            q3a = pb_quant_pack4_i8(d0, invd, sd);     q3b = pb_quant_pack4_i8(d1, invd, sd);
+            QVK_SG16_REDUCE_SUM_I32(sa)
+            QVK_SG16_REDUCE_SUM_I32(sb)
+            QVK_SG16_REDUCE_SUM_I32(sc_sum)
+            QVK_SG16_REDUCE_SUM_I32(sd)
+
+            if ((lane & 15u) == 0u) {
+                const uint sub = lane >> 4u; /* 0..3 */
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u,  0u + sub)] = uvec2(floatBitsToUint(sca), uint(sa));
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u,  4u + sub)] = uvec2(floatBitsToUint(scb), uint(sb));
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u,  8u + sub)] = uvec2(floatBitsToUint(scc), uint(sc_sum));
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u, 12u + sub)] = uvec2(floatBitsToUint(scd), uint(sd));
+            }
+        } else {
+            float mx = max(max(max(vec4_max_abs(a0), vec4_max_abs(a1)),
+                               max(vec4_max_abs(b0), vec4_max_abs(b1))),
+                           max(max(vec4_max_abs(c0), vec4_max_abs(c1)),
+                               max(vec4_max_abs(d0), vec4_max_abs(d1))));
+            QVK_SG_REDUCE_MAX_F32(mx)
+            mx = max(mx, 1e-8);
+            const float inv = 127.0 / mx;
+            const float sc  = mx / 127.0;
+
+            int my_sum = 0;
+            q0a = pb_quant_pack4_i8(a0, inv, my_sum); q0b = pb_quant_pack4_i8(a1, inv, my_sum);
+            q1a = pb_quant_pack4_i8(b0, inv, my_sum); q1b = pb_quant_pack4_i8(b1, inv, my_sum);
+            q2a = pb_quant_pack4_i8(c0, inv, my_sum); q2b = pb_quant_pack4_i8(c1, inv, my_sum);
+            q3a = pb_quant_pack4_i8(d0, inv, my_sum); q3b = pb_quant_pack4_i8(d1, inv, my_sum);
+            QVK_SG_REDUCE_SUM_I32(my_sum)
+
+            if (lane == 0u) {
+                xm.v[d.x_meta_off + col] = uvec2(floatBitsToUint(sc), uint(my_sum));
+            }
+        }
+    } else {
+        QvkPbUvec2Wo xm = QvkPbUvec2Wo(pc.aux0_bda);
+        if (is_blk128) {
+            if (lane < 16u) {
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u, lane)] = uvec2(0u, 0u);
+            }
+        } else if (lane == 0u) {
+            xm.v[d.x_meta_off + col] = uvec2(0u, 0u);
+        }
+    }
+
+    const uint p0 = lane * 9u; /* (lane*8) + ((lane*8) >> 3) */
+
+    /* Chunk 0: rows 0..511 */
+    s_xt[sg][p0 + 0u] =  q0a         & 0xFFu;
+    s_xt[sg][p0 + 1u] = (q0a >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 2u] = (q0a >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 3u] = (q0a >> 24u) & 0xFFu;
+    s_xt[sg][p0 + 4u] =  q0b         & 0xFFu;
+    s_xt[sg][p0 + 5u] = (q0b >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 6u] = (q0b >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 7u] = (q0b >> 24u) & 0xFFu;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tid;
+        const uint idx = row + (row >> 3u);
+        hpm_u32.v[xt_base_u32 + (row << 2u)] =
+            s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* Chunk 1: rows 512..1023 */
+    s_xt[sg][p0 + 0u] =  q1a         & 0xFFu;
+    s_xt[sg][p0 + 1u] = (q1a >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 2u] = (q1a >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 3u] = (q1a >> 24u) & 0xFFu;
+    s_xt[sg][p0 + 4u] =  q1b         & 0xFFu;
+    s_xt[sg][p0 + 5u] = (q1b >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 6u] = (q1b >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 7u] = (q1b >> 24u) & 0xFFu;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tid;
+        const uint idx = row + (row >> 3u);
+        hpm_u32.v[xt_base_u32 + ((512u + row) << 2u)] =
+            s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* Chunk 2: rows 1024..1535 */
+    s_xt[sg][p0 + 0u] =  q2a         & 0xFFu;
+    s_xt[sg][p0 + 1u] = (q2a >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 2u] = (q2a >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 3u] = (q2a >> 24u) & 0xFFu;
+    s_xt[sg][p0 + 4u] =  q2b         & 0xFFu;
+    s_xt[sg][p0 + 5u] = (q2b >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 6u] = (q2b >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 7u] = (q2b >> 24u) & 0xFFu;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tid;
+        const uint idx = row + (row >> 3u);
+        hpm_u32.v[xt_base_u32 + ((1024u + row) << 2u)] =
+            s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    /* Chunk 3: rows 1536..2047 */
+    s_xt[sg][p0 + 0u] =  q3a         & 0xFFu;
+    s_xt[sg][p0 + 1u] = (q3a >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 2u] = (q3a >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 3u] = (q3a >> 24u) & 0xFFu;
+    s_xt[sg][p0 + 4u] =  q3b         & 0xFFu;
+    s_xt[sg][p0 + 5u] = (q3b >>  8u) & 0xFFu;
+    s_xt[sg][p0 + 6u] = (q3b >> 16u) & 0xFFu;
+    s_xt[sg][p0 + 7u] = (q3b >> 24u) & 0xFFu;
+    memoryBarrierShared();
+    barrier();
+    for (uint k = 0u; k < 2u; k++) {
+        const uint row = k * 256u + tid;
+        const uint idx = row + (row >> 3u);
+        hpm_u32.v[xt_base_u32 + ((1536u + row) << 2u)] =
+            s_xt[0][idx] | (s_xt[1][idx] << 8u) | (s_xt[2][idx] << 16u) | (s_xt[3][idx] << 24u);
+    }
+}

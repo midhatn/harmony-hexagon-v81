@@ -760,6 +760,7 @@ uint32_t q4_d05_filter_zero_shot_hints(const q4_d05_cand_t *cands,
 #define Q4_GPU_PASS_B_FRAC_PINGPONG_DEFAULT 65u     /* #1240 v2.0 C6 pingpong=1 default (65% GPU / 35% NPU) */
 #define Q4_GPU_PASS_B_FRAC_MAX              85u     /* #1240 lifted upper bound (0..85%) */
 #define Q4_GPU_PASS_B_MIN_M_DEFAULT      16u        /* Minimum expert batch M for CoopMat FP16 GPU lane */
+#define Q4_GPU_PASS_B_MIN_M_FITQ2_COMP    6u        /* v4.2.1 PR-H1 [CR-2]: Complementary nt in [6..16] peel for V7 FITQ2 */
 #define Q4_GPU_PASS_B_ADAPT_INIT_DEFAULT 30u        /* #1327 closed-loop adaptive initial GPU seed (30%) */
 #define Q4_GPU_PASS_B_ADAPT_MAX_DEFAULT  50u        /* #1327 closed-loop adaptive non-PP upper cap (50%) */
 #define Q4_GPU_PASS_B_ADAPT_MIN_ACTIVE    8u        /* #1327 below 8% -> cleanly drop to 0% (0 GPU overhead) */
@@ -1687,14 +1688,23 @@ int      q4_ecache_bind_prefill_gpu(q4_expert_cache_t *ec,
                                     bool verbose);
 void     q4_ecache_set_gpu_idle(q4_expert_cache_t *ec);
 
-/* Engine v1.2.0 (#916): Query layer experts resident in Tier-2 dma40 FITQ32 (disjoint from T1),
- * and pin/unpin selected T2 slots (in_flight++/--) across concurrent Vulkan Pass B execution. */
+/* Engine v1.2.0 (#916) / v4.2.1 PR-H1: Query layer experts resident in Tier-2 dma40 (and
+ * optionally Tier-1) FITQ32 / V7 FITQ2_32, and pin/unpin selected T2/T1 slots (in_flight++/--)
+ * across concurrent Vulkan Pass B execution. */
+#define Q4_ECACHE_GPU_SLOT_T1_BIT 0x80000000u
+
 typedef struct q4_ecache_t2_gpu_info {
-    uint32_t       t2_slot_id;   /* Tier-2 slot ID for eviction-safe pinning */
-    const uint8_t *weights_ptr;  /* In-place Tier-2 dma40 host pointer */
-    bool           eligible;     /* true iff NOT in T1, ready in T2 dma40, synced, dmabuf_fd>=0, FITQ32 */
+    uint32_t       t2_slot_id;   /* Tier-2 slot ID (or Q4_ECACHE_GPU_SLOT_T1_BIT | t1_sid) for pinning */
+    const uint8_t *weights_ptr;  /* In-place Tier-2 dma40 / Tier-1 host pointer */
+    bool           eligible;     /* true iff ready, synced, dmabuf_fd>=0, FITQ32 or FITQ2_32 */
 } q4_ecache_t2_gpu_info_t;
 
+uint32_t q4_ecache_query_t2_fitq_layer_ex(q4_expert_cache_t *ec,
+                                          uint32_t layer,
+                                          const q4_expert_desc_t *expert_dir,
+                                          uint32_t n_experts,
+                                          bool include_t1,
+                                          q4_ecache_t2_gpu_info_t *out_info);
 uint32_t q4_ecache_query_t2_fitq_layer(q4_expert_cache_t *ec,
                                        uint32_t layer,
                                        const q4_expert_desc_t *expert_dir,
@@ -2011,6 +2021,7 @@ int             q4_tier2_gpu_vk_plan_pb_hpm_layout(uint32_t cap_strips, uint32_t
                                                    uint32_t cap_pairs, q4_vk_pb_hpm_layout_t *out);
 bool            q4_tier2_gpu_vk_parse_pb_int8_env(const char *env_val, bool default_enable);
 int             q4_tier2_gpu_vk_parse_pb_audit_env(const char *env_val);
+uint32_t        q4_tier2_gpu_vk_parse_pb_poll_us_env(const char *env_val);
 int             q4_tier2_gpu_vk_cpu_ref_fitq_expert(const q4_expert_desc_t *ed,
                                                     const uint8_t *weights_ptr,
                                                     const float *x_moe_host,
@@ -2024,8 +2035,24 @@ int             q4_tier2_gpu_vk_cpu_ref_fitq_expert(const q4_expert_desc_t *ed,
 uint32_t        q4_tier2_gpu_vk_pb_v2_pick_strip_m(uint32_t s_m, uint32_t *out_m_tier);
 uint32_t        q4_tier2_gpu_vk_pb_v2_pick_split_m(uint32_t rem_m, bool prefer_balanced_k1024);
 uint32_t        q4_tier2_gpu_vk_pb_v2_target_hpm_bytes(uint64_t tile_heap_bytes, uint32_t min_bytes);
+int             q4_tier2_gpu_vk_plan_pb_v2_slab_ex(uint32_t slab_bytes, bool mode_int8,
+                                                   bool blk128_meta,
+                                                   q4_vk_pb_v2_slab_plan_t *out);
 int             q4_tier2_gpu_vk_plan_pb_v2_slab(uint32_t slab_bytes, bool mode_int8,
                                                 q4_vk_pb_v2_slab_plan_t *out);
+/* v4.2.1 PR-H1: V7 FITQ2 (FQ1P5/FQ2/FQ2P5/FQ3/FQ4) GLSL Barbell SWAR & blk128 CPU ref verifiers */
+int             q4_tier2_gpu_vk_fitq2_glsl_unpack_ref(const uint32_t *tile32_words,
+                                                      int code_id,
+                                                      int8_t *out_512x16);
+int             q4_tier2_gpu_vk_cpu_ref_fitq2_expert(const q4_expert_desc_t *ed,
+                                                     const uint8_t *weights_ptr,
+                                                     const float *x_moe_host,
+                                                     uint32_t s_tok,
+                                                     const uint16_t *tok_ids,
+                                                     const float *router_w,
+                                                     uint32_t m_cnt,
+                                                     float *accum_blk128,
+                                                     float *accum_fp64_ref);
 bool            q4_tier2_gpu_vk_pb_v2_subbatch_fits(const q4_vk_pb_v2_slab_plan_t *plan,
                                                     uint32_t sum_xs_cols,
                                                     uint32_t sum_strip_cols,
@@ -2073,8 +2100,9 @@ int             q4_tier2_gpu_vk_pb_packed_b_ref_gemm(const int8_t *a_64xk,
                                                      uint32_t strip_m,
                                                      uint32_t k_elems,
                                                      int32_t *out_c_mxn);
-/* #1689 P3 (#33390): Runtime probe helper for VK_QCOM_cooperative_matrix_conversion */
+/* #1689 P3 (#33390) & v4.2.1 PR-H1: Runtime probes for optional QCOM Vulkan extensions */
 bool            q4_tier2_gpu_vk_probe_coop_mat_conv_ext(const char *const *ext_names, uint32_t n_exts);
+bool            q4_tier2_gpu_vk_probe_multi_wait_queues_ext(const char *const *ext_names, uint32_t n_exts);
 /* #1689 P3 (Anemll v0.2.1): Live adaptive thermal GPU-ratio shedding based on gpu_ms / npu_ms */
 typedef struct q4_vk_thermal_gpu_ratio {
     uint32_t cur_frac_pct;
@@ -4527,6 +4555,22 @@ bool     q4_two_pass_gpu_layer_allowed(bool gpu_pass_b_active,
                                        uint32_t layer_id,
                                        uint32_t df2_min_tap_layer,
                                        q4_two_pass_l39_skip_mode_t l39_mode);
+int      q4_two_pass_partition_csr_npu_gpu_mixmomo(const q4_two_pass_csr_t *full_csr,
+                                                   const uint16_t *full_tok,
+                                                   const float *full_w,
+                                                   const uint8_t *gpu_eligible_mask,
+                                                   const uint32_t *gpu_prio_score,
+                                                   uint32_t n_experts,
+                                                   uint32_t gpu_frac_pct,
+                                                   uint32_t min_m_gpu,
+                                                   bool prefer_single_strip,
+                                                   q4_two_pass_csr_t *out_npu_csr,
+                                                   uint16_t *out_npu_tok,
+                                                   float *out_npu_w,
+                                                   q4_two_pass_csr_t *out_gpu_csr,
+                                                   uint16_t *out_gpu_tok,
+                                                   float *out_gpu_w,
+                                                   q4_two_pass_gpu_partition_result_t *out_res);
 int      q4_two_pass_partition_csr_npu_gpu_ex(const q4_two_pass_csr_t *full_csr,
                                               const uint16_t *full_tok,
                                               const float *full_w,

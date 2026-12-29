@@ -2056,6 +2056,19 @@ static inline bool gpu_qtype_is_fitq(uint16_t qt) {
     return qt >= Q4_QT_HVX_FITQ_T2 && qt <= Q4_QT_HVX_FITQ_T4;
 }
 
+static inline bool gpu_qtype_is_fitq2_vk(uint16_t qt) {
+    switch (qt) {
+        case Q4_QT_HVX_FITQ2_FQ1P5:
+        case Q4_QT_HVX_FITQ2_FQ2:
+        case Q4_QT_HVX_FITQ2_FQ2P5:
+        case Q4_QT_HVX_FITQ2_FQ3:
+        case Q4_QT_HVX_FITQ2_FQ4:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool gpu_tile32_qt_ok(uint16_t qt, uint8_t layout, uint32_t K) {
     if (layout == Q4_LAYOUT_HVX_FITQ32 && gpu_qtype_is_fitq(qt)) {
         return (K % 16u) == 0u;
@@ -2099,6 +2112,12 @@ bool q4_tier2_gpu_supports_desc(const q4_expert_desc_t *ed, uint32_t inter_dim) 
                gpu_qtype_is_fitq(ed->up_qtype) &&
                gpu_qtype_is_fitq(ed->down_qtype);
     }
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        if (inter_dim != 512u) return false;
+        return gpu_qtype_is_fitq2_vk(ed->gate_qtype) &&
+               gpu_qtype_is_fitq2_vk(ed->up_qtype) &&
+               gpu_qtype_is_fitq2_vk(ed->down_qtype);
+    }
     if (inter_dim == 0u || inter_dim > Q4_GPU_MAX_INTER || (inter_dim % 64u) != 0u) return false;
     return gpu_tile32_qt_ok(ed->gate_qtype, ed->layout_mode, Q4_GPU_DIM) &&
            gpu_tile32_qt_ok(ed->up_qtype,   ed->layout_mode, Q4_GPU_DIM) &&
@@ -2111,6 +2130,7 @@ static bool qcl_supports_expert_impl(const void *impl,
                                      uint32_t inter_dim) {
     const q4_tier2_gpu_cl_t *gpu = (const q4_tier2_gpu_cl_t *)impl;
     if (!gpu || !ed || !weights_ptr || gpu->n_chunks == 0u) return false;
+    if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) return false; /* V7 FITQ2 is Vulkan CoopMat-only */
     if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ32 && !gpu->fitq_ready) return false;
     if (!q4_tier2_gpu_supports_desc(ed, inter_dim)) return false;
     uint32_t off = 0u;
