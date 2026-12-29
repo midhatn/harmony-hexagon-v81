@@ -1959,6 +1959,103 @@ static void test_10_pr47_zero_read_amp_layerwise_l4_prefill(void) {
            amp_128k, saved_gib_128k, (double)worst_attn_diff);
 }
 
+static void test_11_issue_327_zra_budget_and_sbox_trailing(void) {
+    /* #327 Item #2 [P1]: ZRA planner MUST budget actual FP32 transient footprint (4096 B/tok
+     * + 512 B/tok idx_k_buf when track_idx_k=true) so AUTO/LAYERWISE match begin_layer() 1:1. */
+    const uint32_t T = 64u;
+    q4_hkv_zra_config_t cfg;
+    q4_hkv_zra_config_default(&cfg);
+    CHECK(cfg.kv_bytes_per_tok_layer == (uint32_t)(Q4_HKV_THINK_KV_FLOATS * 2u * sizeof(float)),
+          "E11 default kv_bytes_per_tok_layer equals exact FP32 K+V 4096 B/tok");
+
+    /* Even if caller passes legacy FP16 2048 B/tok, planner enforces true FP32 4096 B/tok! */
+    cfg.prefill_tokens         = T;
+    cfg.q_chunk                = 32u;
+    cfg.archive_chunk_tokens   = 32u;
+    cfg.hot_window             = 16u;
+    cfg.kv_bytes_per_tok_layer = 2048u;
+    cfg.track_idx_k            = false;
+    cfg.mode                   = Q4_HKV_PREFILL_MODE_AUTO;
+    cfg.ram_budget_bytes       = (uint64_t)T * 3072ULL; /* Between 2048*T and 4096*T */
+
+    q4_hkv_zra_plan_t plan;
+    CHECK(q4_hkv_zra_plan_compute(&cfg, &plan) == Q4_HKV_OK &&
+          plan.effective_mode == Q4_HKV_PREFILL_MODE_STREAMING &&
+          plan.single_layer_transient_bytes == (uint64_t)T * 4096ULL,
+          "E11 AUTO falls back to STREAMING for budget in [2048*T, 4096*T)");
+
+    cfg.mode = Q4_HKV_PREFILL_MODE_LAYERWISE;
+    CHECK(q4_hkv_zra_plan_compute(&cfg, &plan) == Q4_HKV_ERR_BUDGET,
+          "E11 forced LAYERWISE rejects budget < 4096*T upfront with Q4_HKV_ERR_BUDGET");
+
+    /* With track_idx_k=true, true transient is 4608 B/tok: 4096*T must fall back, 4608*T succeeds! */
+    cfg.track_idx_k      = true;
+    cfg.mode             = Q4_HKV_PREFILL_MODE_AUTO;
+    cfg.ram_budget_bytes = (uint64_t)T * 4096ULL;
+    CHECK(q4_hkv_zra_plan_compute(&cfg, &plan) == Q4_HKV_OK &&
+          plan.effective_mode == Q4_HKV_PREFILL_MODE_STREAMING &&
+          plan.single_layer_transient_bytes == (uint64_t)T * 4608ULL,
+          "E11 track_idx_k=true AUTO falls back to STREAMING when budget=4096*T < 4608*T");
+
+    cfg.ram_budget_bytes = (uint64_t)T * 4608ULL;
+    CHECK(q4_hkv_zra_plan_compute(&cfg, &plan) == Q4_HKV_OK &&
+          plan.effective_mode == Q4_HKV_PREFILL_MODE_LAYERWISE,
+          "E11 track_idx_k=true AUTO selects LAYERWISE at exact 4608*T budget");
+    q4_hkv_zra_prefill_t *z_fit = q4_hkv_zra_prefill_create(&cfg, NULL, NULL, NULL, NULL, NULL);
+    CHECK(z_fit != NULL && q4_hkv_zra_begin_layer(z_fit, 0u) == Q4_HKV_OK,
+          "E11 begin_layer() succeeds at exact 4608*T planned budget (0 mismatch!)");
+    q4_hkv_zra_prefill_destroy(z_fit);
+
+    /* #327 Item #6.2 [P2]: Cold SBOX covers trailing cold_toks % 4 tokens (incl. 1..3 and 10) */
+    const uint32_t cold_cases[2] = { 3u, 10u };
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        const uint32_t cold_n  = cold_cases[ci];
+        const uint32_t hot_n   = 16u;
+        const uint32_t tot_n   = cold_n + hot_n;
+        const uint32_t exp_r4  = (cold_n + 3u) / 4u;
+
+        q4_hkv_zra_config_t scfg;
+        q4_hkv_zra_config_default(&scfg);
+        scfg.mode                 = Q4_HKV_PREFILL_MODE_LAYERWISE;
+        scfg.n_qsa_layers         = 1u;
+        scfg.prefill_tokens       = tot_n;
+        scfg.q_chunk              = tot_n;
+        scfg.archive_chunk_tokens = 16u;
+        scfg.hot_window           = hot_n;
+        scfg.track_idx_k          = true;
+
+        q4_hkv_zra_prefill_t *z = q4_hkv_zra_prefill_create(&scfg, NULL, NULL, NULL, NULL, NULL);
+        CHECK(z != NULL && q4_hkv_zra_begin_layer(z, 0u) == Q4_HKV_OK, "E11 begin SBOX tail test");
+        float *kb  = (float *)calloc((size_t)tot_n * Q4_HKV_THINK_KV_FLOATS, sizeof(float));
+        float *vb  = (float *)calloc((size_t)tot_n * Q4_HKV_THINK_KV_FLOATS, sizeof(float));
+        float *ikb = (float *)calloc((size_t)tot_n * Q4_FA_IDX_DIM, sizeof(float));
+        CHECK(kb && vb && ikb, "E11 alloc SBOX tail buffers");
+        if (kb && vb && ikb && z) {
+            /* Set distinct values on trailing tokens so SBOX max reflects them */
+            for (uint32_t t = 0u; t < cold_n; ++t) {
+                ikb[(size_t)t * Q4_FA_IDX_DIM] = (t + 1u == cold_n) ? 10.0f : 1.0f;
+            }
+            CHECK(q4_hkv_zra_append_qchunk(z, 0u, kb, vb, ikb, tot_n) == Q4_HKV_OK,
+                  "E11 append SBOX tail tokens");
+            q4_hkv_sbox_index_t sbox;
+            memset(&sbox, 0, sizeof(sbox));
+            CHECK(q4_hkv_zra_archive_and_release_layer(z, NULL, NULL, 0u, NULL, &sbox) == Q4_HKV_OK,
+                  "E11 archive layer with non-multiple-of-4 cold_toks");
+            const float hi0 = (sbox.n_sboxes >= 1u)
+                            ? (sbox.boxes[0].min_val + sbox.boxes[0].scale * (float)sbox.boxes[0].hi_q[0])
+                            : 0.0f;
+            CHECK(sbox.total_r4_blocks == exp_r4 && sbox.n_sboxes >= 1u && hi0 >= 3.99f,
+                  "E11 cold SBOX covers trailing cold_toks % 4 tokens accurately");
+            q4_hkv_sbox_index_destroy(&sbox);
+        }
+        free(kb);
+        free(vb);
+        free(ikb);
+        q4_hkv_zra_prefill_destroy(z);
+    }
+    printf("[TEST 11] Issue #327 ZRA FP32 Budget Parity & Cold SBOX %% 4 Coverage OK\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== Harmony v4.2 Track 4.2-5 HorizonKV v0.5.1 + v0.8.3 + AEAD Test Suite ===\n");
@@ -1972,6 +2069,7 @@ int main(void) {
     test_08_pr35_session_phase_persistence();
     test_09_bounded_l4_fdpool_emfile_guard();
     test_10_pr47_zero_read_amp_layerwise_l4_prefill();
+    test_11_issue_327_zra_budget_and_sbox_trailing();
     printf("HKV_V051 RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
