@@ -26,6 +26,7 @@
 #include "q4_audio_format.h"
 #include "q4_audio_pipeline.h"
 #include "q4_tts_supertonic3.h"
+#include "q4_st3_npu_abi.h"
 #include "q4_ar_tts_ctrl.h"
 #include "q4_eager_duplex.h"
 
@@ -135,6 +136,11 @@ typedef struct dsp_sim_s {
     _Atomic uint64_t     convstack_calls;
     _Atomic uint32_t     force_preempt_on_call;
     _Atomic uint32_t     force_abort_on_call;
+    _Atomic uint32_t     force_status_on_call;
+    _Atomic int32_t      force_status_val;
+    _Atomic uint32_t     sleep_us_in_vocoder;
+    _Atomic uint32_t     in_submit;
+    _Atomic uint64_t     submit_entered_total;
 } dsp_sim_t;
 
 static void dsp_sim_init(dsp_sim_t *sim, uint32_t n_workers) {
@@ -153,6 +159,11 @@ static void dsp_sim_init(dsp_sim_t *sim, uint32_t n_workers) {
     atomic_init(&sim->convstack_calls, 0ULL);
     atomic_init(&sim->force_preempt_on_call, 0u);
     atomic_init(&sim->force_abort_on_call, 0u);
+    atomic_init(&sim->force_status_on_call, 0u);
+    atomic_init(&sim->force_status_val, 0);
+    atomic_init(&sim->sleep_us_in_vocoder, 0u);
+    atomic_init(&sim->in_submit, 0u);
+    atomic_init(&sim->submit_entered_total, 0ULL);
 }
 
 static void dsp_sim_destroy(dsp_sim_t *sim) {
@@ -184,12 +195,23 @@ static int dsp_sim_submit_cmd(void *transport_ctx, const q4_cmd_t *cmd, q4_cpl_t
     const uint64_t call_no = atomic_fetch_add_explicit(&sim->submit_count, 1ULL, memory_order_acq_rel) + 1ULL;
     const q4_audio_hmx_op_desc_t *desc = (const q4_audio_hmx_op_desc_t *)(uintptr_t)cmd->aux_vaddr;
 
+    atomic_fetch_add_explicit(&sim->in_submit, 1u, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&sim->submit_entered_total, 1ULL, memory_order_acq_rel);
+
+    const uint32_t fs_call = atomic_load_explicit(&sim->force_status_on_call, memory_order_acquire);
+    if (fs_call != 0u && call_no == (uint64_t)fs_call) {
+        out_cpl->status = atomic_load_explicit(&sim->force_status_val, memory_order_acquire);
+        atomic_fetch_sub_explicit(&sim->in_submit, 1u, memory_order_acq_rel);
+        return 0;
+    }
+
     q4_hyp_lease_t lease;
     memset(&lease, 0, sizeof(lease));
     const int lrc = q4_hyp_acquire_lease(&sim->hyp, Q4_HYP_MOD_AUDIO_TTS, 1u,
                                          Q4_HYP_PRIO_REALTIME, 1000ULL, &lease);
     if (lrc != Q4_HYP_OK) {
         out_cpl->status = Q4_ERR_HMX_LOCK;
+        atomic_fetch_sub_explicit(&sim->in_submit, 1u, memory_order_acq_rel);
         return Q4_ERR_HMX_LOCK;
     }
 
@@ -213,6 +235,13 @@ static int dsp_sim_submit_cmd(void *transport_ctx, const q4_cmd_t *cmd, q4_cpl_t
             (const q4_audio_st3_convstack_desc_t *)(uintptr_t)desc->a_vaddr);
     } else if (desc->op == Q4_AUD_HMX_OP_ST3_VOCODER) {
         atomic_fetch_add_explicit(&sim->voc_calls, 1ULL, memory_order_relaxed);
+        const uint32_t sus = atomic_load_explicit(&sim->sleep_us_in_vocoder, memory_order_acquire);
+        if (sus > 0u) {
+            struct timespec ts;
+            ts.tv_sec  = (time_t)(sus / 1000000u);
+            ts.tv_nsec = (long)((sus % 1000000u) * 1000u);
+            (void)nanosleep(&ts, NULL);
+        }
         hrc = q4_audio_st3_vocoder_exec(
             &sim->hyp, &lease, &sim->pool,
             (const q4_audio_st3_vocoder_desc_t *)(uintptr_t)desc->a_vaddr);
@@ -239,6 +268,11 @@ static int dsp_sim_submit_cmd(void *transport_ctx, const q4_cmd_t *cmd, q4_cpl_t
             &sim->hyp, &lease, &sim->pool, &W,
             (const float *)(uintptr_t)desc->a_vaddr, desc->m, B,
             (float *)(uintptr_t)desc->out_vaddr, desc->param0, desc->fparam0, 0);
+        /* Mirror dsp/q4_dsp_main.c q4_dsp_exec_gemm_precrot unconditional flush+inv on exit */
+        const int drc = q4_hyp_dcache_flush_inv(
+            &sim->hyp, (const void *)(uintptr_t)desc->out_vaddr,
+            (size_t)desc->m * (size_t)desc->n * sizeof(float));
+        if (hrc == Q4_HYP_OK && drc != Q4_HYP_OK) hrc = drc;
     } else if (desc->op == Q4_AUD_HMX_OP_GEMM || desc->op == Q4_AUD_HMX_OP_GEMV) {
         hrc = q4_audio_hmx_linear_stream(
             &sim->hyp, &lease,
@@ -253,6 +287,7 @@ static int dsp_sim_submit_cmd(void *transport_ctx, const q4_cmd_t *cmd, q4_cpl_t
     q4_hyp_clear_abort(&sim->hyp);
     q4_hyp_clear_preempt(&sim->hyp);
     (void)q4_hyp_release_lease(&sim->hyp, &lease, 1000ULL);
+    atomic_fetch_sub_explicit(&sim->in_submit, 1u, memory_order_acq_rel);
 
     if (hrc == Q4_HYP_OK)                 out_cpl->status = Q4_OK;
     else if (hrc == Q4_HYP_ERR_ABORTED)   out_cpl->status = Q4_ERR_AUDIO_ABORTED;
@@ -801,6 +836,291 @@ static void test_arabic_tts_ctrl_parser(void) {
 }
 
 /* =========================================================================
+ * Test 5B: Issue #328 [P1] Regressions — Abort Cache Flush+Inv, Concurrent
+ *          Runtime Teardown Inflight Drain (TSan+ASan), & Status Mapping
+ * ========================================================================= */
+
+typedef struct r3_voc_worker_s {
+    void        *sess;
+    const float *vh;
+    uint32_t     t_voc;
+    float       *pcm;
+    int          rc;
+} r3_voc_worker_t;
+
+static void *r3_voc_worker_entry(void *raw) {
+    r3_voc_worker_t *w = (r3_voc_worker_t *)raw;
+    _Atomic bool ab = false;
+    w->rc = q4_st3_npu_run_vocoder(w->sess, w->vh, w->t_voc, w->pcm, &ab);
+    return NULL;
+}
+
+typedef struct r3_tsan_arg_s {
+    const q4_st3_npu_model_view_t *mv;
+    const float                   *vh;
+    uint32_t                       t_voc;
+    uint32_t                       bcs;
+    bool                           ok;
+} r3_tsan_arg_t;
+
+static void *r3_tsan_stress_worker(void *raw) {
+    r3_tsan_arg_t *a = (r3_tsan_arg_t *)raw;
+    float *pcm = (float *)calloc((size_t)a->t_voc * (size_t)a->bcs, sizeof(float));
+    if (!pcm) {
+        a->ok = false;
+        return NULL;
+    }
+    void *sess = NULL;
+    _Atomic bool ab = false;
+    bool ok = true;
+    for (int it = 0; it < 8 && ok; ++it) {
+        void *br = NULL;
+        if (q4_hyp_host_audio_runtime_acquire(&br) != Q4_HYP_OK || !br) {
+            ok = false;
+            break;
+        }
+        const int erc = q4_st3_npu_session_ensure(&sess, a->mv);
+        if (erc == Q4_ST3_NPU_OK && sess != NULL) {
+            const int vrc = q4_st3_npu_run_vocoder(sess, a->vh, a->t_voc, pcm, &ab);
+            if (vrc != Q4_ST3_NPU_OK && vrc != Q4_ST3_NPU_UNAVAIL && vrc != Q4_ST3_NPU_PREEMPT) {
+                ok = false;
+            }
+        }
+        if ((it & 1) == 0) {
+            /* Release runtime BEFORE destroying session to exercise stale-gen teardown safety */
+            q4_hyp_host_audio_runtime_release();
+            q4_st3_npu_session_destroy(&sess);
+        } else {
+            /* Destroy session BEFORE releasing runtime */
+            q4_st3_npu_session_destroy(&sess);
+            q4_hyp_host_audio_runtime_release();
+        }
+    }
+    q4_st3_npu_session_destroy(&sess);
+    free(pcm);
+    a->ok = ok;
+    return NULL;
+}
+
+static void test_issue_328_regressions(void) {
+    printf("[Test 5B] Issue #328 [P1] regressions: GEMM_PRECROT abort flush_inv, "
+           "inflight teardown drain (TSan+ASan), & fused status mapping...\n");
+
+    dsp_sim_t sim;
+    dsp_sim_init(&sim, 4u);
+    q4_hyp_host_audio_runtime_set_test_transport(dsp_sim_submit_cmd, &sim, Q4_HYP_VTCM_8MB_BYTES);
+    void *br = NULL;
+    CHECK(q4_hyp_host_audio_runtime_acquire(&br) == Q4_HYP_OK && br != NULL,
+          "#328 acquire runtime");
+
+    /* (1) #328 Bug #1: GEMM_PRECROT unconditionally flushes+invalidates Y on abort & preempt */
+    {
+        const uint32_t M = 64u, N = 64u, K = 64u;
+        q4_hyp_audio_wgt_bank_t *wb = NULL, *sb = NULL;
+        CHECK(q4_hyp_audio_wgt_bank_create(br, 512u * 1024u, &wb) == Q4_HYP_OK && wb != NULL,
+              "#328-1 create wgt_bank");
+        CHECK(q4_hyp_audio_wgt_bank_create(br, 512u * 1024u, &sb) == Q4_HYP_OK && sb != NULL,
+              "#328-1 create scratch_bank");
+        float *wf = (float *)calloc((size_t)N * K, sizeof(float));
+        for (size_t i = 0u; i < (size_t)N * K; ++i) wf[i] = 0.05f;
+        uint64_t mat_va = 0ULL, x_va = 0ULL, y_va = 0ULL;
+        q4_audio_precrot_mat_t *mp = (q4_audio_precrot_mat_t *)q4_hyp_audio_wgt_bank_alloc(
+            wb, sizeof(*mp), 128u, &mat_va);
+        CHECK(mp != NULL && q4_hyp_audio_wgt_bank_pack_mat(wb, (const uint8_t *)wf, 0u, N, K, 64u, NULL, mp) == Q4_HYP_OK,
+              "#328-1 pack precrot mat");
+        CHECK(q4_hyp_audio_wgt_bank_commit(wb) == Q4_HYP_OK, "#328-1 commit wgt_bank");
+        float *xs = (float *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)M * K * sizeof(float), 128u, &x_va);
+        float *ys = (float *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)M * N * sizeof(float), 128u, &y_va);
+        CHECK(xs != NULL && ys != NULL, "#328-1 alloc X/Y scratch");
+        for (size_t i = 0u; i < (size_t)M * K; ++i) xs[i] = 0.1f;
+
+        _Atomic bool ab = false;
+        q4_hyp_shm_ctrl_t c0, c1, c2;
+        (void)q4_hyp_snapshot_ctrl(&sim.hyp, &c0);
+        atomic_store(&sim.force_abort_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        const int arc = q4_hyp_host_audio_bridge_gemm_precrot(
+            br, (uint32_t)Q4_HYP_MOD_AUDIO_TTS, x_va, mat_va, 0ULL, y_va, M, N, K, 0u, 0.0f, &ab);
+        (void)q4_hyp_snapshot_ctrl(&sim.hyp, &c1);
+        CHECK(arc == -15 && c1.dcache_clean_calls > c0.dcache_clean_calls &&
+              c1.dcache_inv_calls > c0.dcache_inv_calls,
+              "#328-1 GEMM_PRECROT unconditionally flushes+invalidates Y on barge-in abort");
+
+        atomic_store(&sim.force_abort_on_call, 0u);
+        atomic_store(&sim.force_preempt_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        const int prc = q4_hyp_host_audio_bridge_gemm_precrot(
+            br, (uint32_t)Q4_HYP_MOD_AUDIO_TTS, x_va, mat_va, 0ULL, y_va, M, N, K, 0u, 0.0f, &ab);
+        (void)q4_hyp_snapshot_ctrl(&sim.hyp, &c2);
+        CHECK(prc == -14 && c2.dcache_clean_calls > c1.dcache_clean_calls &&
+              c2.dcache_inv_calls > c1.dcache_inv_calls,
+              "#328-1 GEMM_PRECROT unconditionally flushes+invalidates Y on cooperative preempt");
+        atomic_store(&sim.force_preempt_on_call, 0u);
+
+        free(wf);
+        q4_hyp_audio_wgt_bank_destroy(sb);
+        q4_hyp_audio_wgt_bank_destroy(wb);
+    }
+
+    /* Minimal valid 64-aligned model_view for #328 Bug #2 (teardown drain) & Bug #3 (status codes) */
+    const uint32_t D = 64u, inter = 128u, c_lat = 16u, bcs = 64u, T = 8u;
+    float *dw_w = (float *)calloc((size_t)3u * D, sizeof(float));
+    float *vec  = (float *)calloc(D, sizeof(float));
+    float *ones = (float *)calloc(D, sizeof(float));
+    float *pw1  = (float *)calloc((size_t)inter * D, sizeof(float));
+    float *pw1b = (float *)calloc(inter, sizeof(float));
+    float *pw2  = (float *)calloc((size_t)D * inter, sizeof(float));
+    float *sq64 = (float *)calloc((size_t)D * D, sizeof(float));
+    float *pin  = (float *)calloc((size_t)D * c_lat, sizeof(float));
+    float *pout = (float *)calloc((size_t)c_lat * D, sizeof(float));
+    float *vh   = (float *)calloc((size_t)T * D, sizeof(float));
+    float *pcm  = (float *)calloc((size_t)T * bcs, sizeof(float));
+    for (uint32_t i = 0u; i < D; ++i) ones[i] = 1.0f;
+    for (size_t i = 0u; i < (size_t)T * D; ++i) vh[i] = 0.05f * (float)(i & 7u);
+    for (size_t i = 0u; i < (size_t)D * D; ++i) sq64[i] = 0.02f;
+    for (size_t i = 0u; i < (size_t)inter * D; ++i) { pw1[i] = 0.01f; pw2[i] = 0.01f; }
+
+    q4_st3_npu_conv_view_t cv;
+    memset(&cv, 0, sizeof(cv));
+    cv.dw_kc    = dw_w; cv.dw_b = vec; cv.norm_w = ones; cv.norm_b = vec;
+    cv.pw1_w    = (q4_st3_npu_mat_view_t){ (const uint8_t *)pw1, 0u, inter, D };
+    cv.pw1_b    = pw1b;
+    cv.pw2_w    = (q4_st3_npu_mat_view_t){ (const uint8_t *)pw2, 0u, D, inter };
+    cv.pw2_b    = vec;
+    cv.gamma    = ones;
+    cv.dim      = D; cv.inter = inter; cv.kernel_k = 3u; cv.dilation = 1u;
+
+    q4_st3_npu_xattn_view_t xa;
+    memset(&xa, 0, sizeof(xa));
+    xa.q_w    = (q4_st3_npu_mat_view_t){ (const uint8_t *)sq64, 0u, D, D };
+    xa.q_b    = vec;
+    xa.o_w    = (q4_st3_npu_mat_view_t){ (const uint8_t *)sq64, 0u, D, D };
+    xa.o_b    = vec;
+    xa.norm_w = ones; xa.norm_b = vec;
+
+    q4_st3_npu_model_view_t *mv = (q4_st3_npu_model_view_t *)calloc(1u, sizeof(*mv));
+    CHECK(mv != NULL, "#328 alloc model_view");
+    if (mv) {
+        mv->c_lat = c_lat; mv->ve_dim = D; mv->ve_inter = inter; mv->ve_n_blocks = 1u;
+        mv->ve_tattn_heads = 4u; mv->ve_tattn_units = D;
+        mv->ve_sattn_heads = 4u; mv->ve_sattn_units = D;
+        mv->ve_last_layers = 1u;
+        mv->ve_proj_in  = (q4_st3_npu_mat_view_t){ (const uint8_t *)pin, 0u, D, c_lat };
+        mv->ve_proj_out = (q4_st3_npu_mat_view_t){ (const uint8_t *)pout, 0u, c_lat, D };
+        mv->ve_blocks[0].n_c0  = 1u;
+        mv->ve_blocks[0].c0[0] = cv;
+        mv->ve_blocks[0].c1    = cv;
+        mv->ve_blocks[0].tattn = xa;
+        mv->ve_blocks[0].c2    = cv;
+        mv->ve_blocks[0].sattn = xa;
+        mv->ve_last[0]         = cv;
+        mv->voc_dim = D; mv->voc_inter = inter; mv->voc_conv_layers = 1u;
+        mv->voc_head1_k = 1u; mv->voc_head_hdim = D; mv->base_chunk_size = bcs;
+        mv->voc_conv[0] = cv;
+        mv->voc_bn_w = ones; mv->voc_bn_b = vec; mv->voc_bn_mean = vec; mv->voc_bn_var = ones;
+        mv->voc_head1_w = (q4_st3_npu_mat_view_t){ (const uint8_t *)sq64, 0u, D, D };
+        mv->voc_head1_b = vec;
+        mv->voc_head_prelu = 0.01f;
+        mv->voc_head2_w = (q4_st3_npu_mat_view_t){ (const uint8_t *)sq64, 0u, bcs, D };
+
+        void *sess = NULL;
+        _Atomic bool ab = false;
+        CHECK(q4_st3_npu_session_ensure(&sess, mv) == Q4_ST3_NPU_OK && sess != NULL,
+              "#328 session_ensure succeeds");
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_OK,
+              "#328 baseline fused vocoder succeeds");
+
+        /* (2) #328 Bug #3: Verify exact status distinction UNSUPPORTED vs PREEMPT vs UNAVAIL */
+        atomic_store(&sim.force_status_val, Q4_ERR_BAD_OPCODE);
+        atomic_store(&sim.force_status_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_UNSUPPORTED,
+              "#328-3 Q4_ERR_BAD_OPCODE maps to Q4_ST3_NPU_UNSUPPORTED (-3)");
+
+        atomic_store(&sim.force_status_val, Q4_ERR_INVALID_ARG);
+        atomic_store(&sim.force_status_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_UNSUPPORTED,
+              "#328-3 legacy v4.1 Q4_ERR_INVALID_ARG maps to Q4_ST3_NPU_UNSUPPORTED (-3)");
+
+        atomic_store(&sim.force_status_val, Q4_ERR_AUDIO_PREEMPTED);
+        atomic_store(&sim.force_status_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_PREEMPT,
+              "#328-3 Q4_ERR_AUDIO_PREEMPTED maps to Q4_ST3_NPU_PREEMPT (-14)");
+
+        atomic_store(&sim.force_status_val, Q4_ERR_INTERNAL);
+        atomic_store(&sim.force_status_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_UNAVAIL,
+              "#328-3 Q4_ERR_INTERNAL maps to Q4_ST3_NPU_UNAVAIL (-1)");
+        atomic_store(&sim.force_status_on_call, 0u);
+
+        /* (3) #328 Bug #2: Deterministic concurrent runtime_release() MUST wait for inflight vocoder */
+        const uint64_t before_enter = atomic_load(&sim.submit_entered_total);
+        atomic_store(&sim.sleep_us_in_vocoder, 25000u); /* 25 ms in-flight window */
+        r3_voc_worker_t vw = { sess, vh, T, pcm, -99 };
+        pthread_t vth;
+        CHECK(pthread_create(&vth, NULL, r3_voc_worker_entry, &vw) == 0,
+              "#328-2 spawn inflight vocoder thread");
+        /* Wait until worker has actually entered submit_cmd() */
+        for (int spin = 0; spin < 500 &&
+             atomic_load_explicit(&sim.submit_entered_total, memory_order_acquire) == before_enter; ++spin) {
+            struct timespec ts = { 0, 1000000L }; /* 1 ms */
+            (void)nanosleep(&ts, NULL);
+        }
+        CHECK(atomic_load_explicit(&sim.in_submit, memory_order_acquire) > 0u,
+              "#328-2 worker is actively inside submit_cmd() before release()");
+        /* Trigger concurrent teardown while worker is mid-submit_cmd! */
+        q4_hyp_host_audio_runtime_release();
+        /* Immediately after release() returns, in_submit MUST already be 0 (drained cleanly!). */
+        CHECK(atomic_load_explicit(&sim.in_submit, memory_order_acquire) == 0u,
+              "#328-2 runtime_release() drained all inflight ops before destroying coord/bridge");
+        (void)pthread_join(vth, NULL);
+        CHECK(vw.rc == Q4_ST3_NPU_OK,
+              "#328-2 inflight vocoder completed cleanly before teardown");
+
+        /* Post-release call on stale session MUST fail closed without UAF */
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_UNAVAIL,
+              "#328-2 post-teardown run_vocoder fails closed (0 UAF)");
+
+        /* Re-acquire (new runtime_gen): stale session rejected until ensure() rebuilds */
+        void *br2 = NULL;
+        CHECK(q4_hyp_host_audio_runtime_acquire(&br2) == Q4_HYP_OK && br2 != NULL,
+              "#328-2 re-acquire runtime after drain");
+        CHECK(q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_UNAVAIL,
+              "#328-2 stale runtime_gen session rejected after re-acquire");
+        atomic_store(&sim.sleep_us_in_vocoder, 0u);
+        CHECK(q4_st3_npu_session_ensure(&sess, mv) == Q4_ST3_NPU_OK &&
+              q4_st3_npu_run_vocoder(sess, vh, T, pcm, &ab) == Q4_ST3_NPU_OK,
+              "#328-2 session_ensure rebuilds cleanly on new runtime_gen");
+        q4_st3_npu_session_destroy(&sess);
+        q4_hyp_host_audio_runtime_release();
+
+        /* 4-thread TSan/ASan concurrent acquire/ensure/vocoder/release torture */
+        atomic_store(&sim.sleep_us_in_vocoder, 500u);
+        pthread_t st_th[4];
+        r3_tsan_arg_t st_args[4];
+        for (int i = 0; i < 4; ++i) {
+            st_args[i] = (r3_tsan_arg_t){ mv, vh, T, bcs, false };
+            CHECK(pthread_create(&st_th[i], NULL, r3_tsan_stress_worker, &st_args[i]) == 0,
+                  "#328-2 spawn TSan worker");
+        }
+        for (int i = 0; i < 4; ++i) {
+            (void)pthread_join(st_th[i], NULL);
+            CHECK(st_args[i].ok, "#328-2 TSan concurrent teardown worker passed");
+        }
+        atomic_store(&sim.sleep_us_in_vocoder, 0u);
+        CHECK(!q4_hyp_host_audio_runtime_is_active(), "#328-2 runtime cleanly idle after TSan stress");
+    }
+
+    q4_hyp_host_audio_runtime_set_test_transport(NULL, NULL, 0u);
+    dsp_sim_destroy(&sim);
+
+    q4_hyp_audio_bank_stats_t bstats;
+    q4_hyp_audio_wgt_bank_get_stats(&bstats);
+    CHECK(bstats.live_banks == 0ULL && bstats.live_bytes == 0ULL,
+          "#328 0 B bank leak after all teardown/TSan tests");
+
+    free(mv); free(dw_w); free(vec); free(ones); free(pw1); free(pw1b);
+    free(pw2); free(sq64); free(pin); free(pout); free(vh); free(pcm);
+}
+
+/* =========================================================================
  * Optional Test 6: Real Supertonic-3 Q8 End-to-End 6-RPC & >= 40 dB Parity
  * ========================================================================= */
 
@@ -1045,6 +1365,7 @@ int main(int argc, char **argv) {
     test_gemm_macro_and_mt_kernels();
     test_st3_fused_subgraphs_and_abort();
     test_arabic_tts_ctrl_parser();
+    test_issue_328_regressions();
 
     if (st3_path)  test_real_supertonic3_parity(st3_path, st3_wav);
     if (q4st_path && q4st_wav) test_real_smart_turn(q4st_path, q4st_wav);

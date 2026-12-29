@@ -2298,10 +2298,10 @@ static __attribute__((noinline)) int q4_dsp_exec_gemm_precrot(
     int rc = q4_audio_hmx_linear_precrouton_mt(&s->audio_hyp, lease, pool, &W, X, M, B, Y,
                                                desc->param0, desc->fparam0,
                                                (desc->flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0);
-    if (rc == Q4_HYP_OK) {
-        drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)y_b64);
-        if (drc != Q4_HYP_OK) rc = drc;
-    }
+    /* Unconditionally flush+inv output Y even on abort/preempt so partial writes never leave
+     * dirty Hexagon L1D/L2 lines behind in reused DMA-BUF scratch banks (NG-QURT-DCINVA-FLUSH). */
+    drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)y_b64);
+    if (rc == Q4_HYP_OK && drc != Q4_HYP_OK) rc = drc;
     return rc;
 }
 
@@ -2775,10 +2775,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
             hyp_rc = q4_audio_hmx_linear_stream(&s->audio_hyp, lease, W, desc.qtype,
                                               M, N, K, B, X, Y,
                                               (desc.flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)y_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)y_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_DWCONV1D: {
@@ -2822,10 +2820,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 &s->audio_hyp, lease, &aud_pool, X, W, B, T, D, K, dil,
                 (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0,
                 (desc.flags & Q4_AUD_HMX_FLAG_EDGE_PAD) ? 1 : 0, Y);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)xy_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_MHSA: {
@@ -2893,10 +2889,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
             hyp_rc = q4_audio_hmx_roformer_attn(
                 &s->audio_hyp, lease, Q, K, V, T, H, HD, desc.fparam0,
                 (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0, cos_t, sin_t, O);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, O, (size_t)qkv_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, O, (size_t)qkv_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_SWIGLU: {
@@ -2921,10 +2915,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 break;
             }
             hyp_rc = q4_audio_swiglu_exec(&s->audio_hyp, lease, G, U, ne, O);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, O, nb);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, O, nb);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_LAYERNORM: {
@@ -2961,10 +2953,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 break;
             }
             hyp_rc = q4_audio_layernorm_exec_mt(&s->audio_hyp, lease, &aud_pool, X, W, B, R, D, eps, Y);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)xy_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_GEMM_PRECROT:

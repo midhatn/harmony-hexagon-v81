@@ -22,10 +22,11 @@
 extern "C" {
 #endif
 
-#define Q4_ST3_NPU_OK        0
-#define Q4_ST3_NPU_UNAVAIL  -1
-#define Q4_ST3_NPU_PREEMPT -14
-#define Q4_ST3_NPU_ABORTED -15
+#define Q4_ST3_NPU_OK           0
+#define Q4_ST3_NPU_UNAVAIL     -1
+#define Q4_ST3_NPU_UNSUPPORTED -3
+#define Q4_ST3_NPU_PREEMPT    -14
+#define Q4_ST3_NPU_ABORTED    -15
 
 #define Q4_ST3_NPU_MAX_BLOCKS 16u
 #define Q4_ST3_NPU_MAX_LAYERS 32u

@@ -113,6 +113,7 @@ typedef struct inproc_cdsp_s {
     q4_cdsp_hypervisor_t hyp;
     _Atomic uint64_t     exec_ops;
     _Atomic uint64_t     ping_ops;
+    _Atomic int32_t      fused_override_status; /* 0 = legacy v4.1 ERR_INVALID_ARG on fused ops */
 } inproc_cdsp_t;
 
 static int inproc_cdsp_init(inproc_cdsp_t *cdsp) {
@@ -281,6 +282,14 @@ static int inproc_cdsp_submit_cmd(void *transport_ctx,
     atomic_fetch_add_explicit(&cdsp->exec_ops, 1ULL, memory_order_relaxed);
     const q4_audio_hmx_op_desc_t *desc =
         (const q4_audio_hmx_op_desc_t *)(uintptr_t)cmd->aux_vaddr;
+    const int32_t fov = atomic_load_explicit(&cdsp->fused_override_status, memory_order_acquire);
+    if (fov != 0 && desc->op >= Q4_AUD_HMX_OP_GEMM_PRECROT) {
+        out_cpl->status = fov;
+        out_cpl->out_val[0] = 500ULL;
+        out_cpl->prof.total_pcycles = 500ULL;
+        pthread_mutex_unlock(&cdsp->mu);
+        return 0;
+    }
     const int krc = inproc_cdsp_exec_desc(cdsp, desc, now_us);
 
     if (krc == Q4_HYP_OK) {
@@ -1499,6 +1508,107 @@ static void test_p0_1_pool_varying_nt_uaf_guard(void) {
     (void)unlink(narrow_path);
 }
 
+/* Regression for Issue #328 Bullet #3 [P1]: when Supertonic-3 fused NPU subgraph
+ * is preempted (Q4_ERR_AUDIO_PREEMPTED) or transiently unavailable (Q4_ERR_INTERNAL),
+ * fallback MUST execute directly on fast ARM64/CPU with ZERO legacy per-op NPU calls
+ * (eliminating the ~1,750-1,976 x 20 ms = ~35 s stall!), while legacy v4.1 CDSP
+ * returning Q4_ERR_INVALID_ARG still falls back cleanly to legacy per-op NPU. */
+static void test_v42_issue328_preempt_no_per_op_stall(const char *st3_path) {
+    q4_audio_npu_unregister_backend();
+    char err[256] = {0};
+    q4_tts_st3_ctx_t *st3 = NULL;
+    CHECK(q4_tts_supertonic3_open(st3_path, true, 2, &st3, err, sizeof(err)) == Q4_AUD_OK && st3 != NULL,
+          "#328-3 open Supertonic-3 pack: %s", err);
+
+    q4_tts_st3_params_t prm;
+    q4_tts_supertonic3_default_params(&prm);
+    prm.voice = "M1";
+    prm.lang  = "en";
+    prm.seed  = 3280ULL;
+
+    float *cpu_f32 = NULL;
+    size_t cpu_n = 0u;
+    uint32_t cpu_sr = 0u;
+    CHECK(st3 && q4_tts_supertonic3_synthesize_f32(st3, "Preempt zero stall check.", &prm,
+                                                   &cpu_f32, &cpu_n, &cpu_sr, NULL) == Q4_AUD_OK &&
+          cpu_f32 != NULL && cpu_n > 0u,
+          "#328-3 CPU reference synthesis succeeds");
+
+    inproc_cdsp_t cdsp;
+    CHECK(inproc_cdsp_init(&cdsp) == 0, "#328-3 init inproc CDSP");
+    setenv("HARMONY_VOICE_NPU_OFFLOAD", "1", 1);
+    q4_hyp_host_audio_runtime_set_test_transport(inproc_cdsp_submit_cmd, &cdsp, Q4_HYP_VTCM_8MB_BYTES);
+    CHECK(q4_audio_npu_auto_acquire() == true, "#328-3 auto_acquire live CDSP");
+
+    /* Case A: Fused VE preempted -> straight to CPU with ZERO per-op NPU calls! */
+    atomic_store(&cdsp.fused_override_status, Q4_ERR_AUDIO_PREEMPTED);
+    atomic_store(&cdsp.exec_ops, 0ULL);
+    q4_audio_npu_reset_stats();
+    float *pcm_p = NULL;
+    size_t n_p = 0u;
+    uint32_t sr_p = 0u;
+    CHECK(st3 && q4_tts_supertonic3_synthesize_f32(st3, "Preempt zero stall check.", &prm,
+                                                   &pcm_p, &n_p, &sr_p, NULL) == Q4_AUD_OK &&
+          pcm_p != NULL && n_p == cpu_n && memcmp(pcm_p, cpu_f32, cpu_n * sizeof(float)) == 0,
+          "#328-3 PREEMPT fallback produces 0-ULP bit-identical CPU audio");
+    q4_audio_npu_stats_t st;
+    q4_audio_npu_get_stats(&st);
+    CHECK(st.npu_calls_ok == 0ULL && st.cpu_fallbacks == 0ULL && st.preempt_fallbacks == 0ULL &&
+          st.gemm_ok == 0ULL && st.dwconv_ok == 0ULL && st.layernorm_ok == 0ULL &&
+          atomic_load(&cdsp.exec_ops) == 1ULL,
+          "#328-3 PREEMPT fallback emits 0 legacy per-op NPU calls (exec_ops=%llu, ok=%llu, fb=%llu, pf=%llu)",
+          (unsigned long long)atomic_load(&cdsp.exec_ops),
+          (unsigned long long)st.npu_calls_ok,
+          (unsigned long long)st.cpu_fallbacks,
+          (unsigned long long)st.preempt_fallbacks);
+    free(pcm_p);
+
+    /* Case B: Fused VE transient UNAVAIL -> straight to CPU with ZERO per-op NPU calls! */
+    atomic_store(&cdsp.fused_override_status, Q4_ERR_INTERNAL);
+    atomic_store(&cdsp.exec_ops, 0ULL);
+    q4_audio_npu_reset_stats();
+    float *pcm_u = NULL;
+    size_t n_u = 0u;
+    uint32_t sr_u = 0u;
+    CHECK(st3 && q4_tts_supertonic3_synthesize_f32(st3, "Preempt zero stall check.", &prm,
+                                                   &pcm_u, &n_u, &sr_u, NULL) == Q4_AUD_OK &&
+          pcm_u != NULL && n_u == cpu_n && memcmp(pcm_u, cpu_f32, cpu_n * sizeof(float)) == 0,
+          "#328-3 UNAVAIL fallback produces 0-ULP bit-identical CPU audio");
+    q4_audio_npu_get_stats(&st);
+    CHECK(st.npu_calls_ok == 0ULL && st.cpu_fallbacks == 0ULL && st.preempt_fallbacks == 0ULL &&
+          atomic_load(&cdsp.exec_ops) == 1ULL,
+          "#328-3 UNAVAIL fallback emits 0 legacy per-op NPU calls (exec_ops=%llu, ok=%llu, fb=%llu, pf=%llu)",
+          (unsigned long long)atomic_load(&cdsp.exec_ops),
+          (unsigned long long)st.npu_calls_ok,
+          (unsigned long long)st.cpu_fallbacks,
+          (unsigned long long)st.preempt_fallbacks);
+    free(pcm_u);
+
+    /* Case C: Legacy v4.1 CDSP (Q4_ERR_INVALID_ARG) still falls back cleanly to per-op NPU */
+    atomic_store(&cdsp.fused_override_status, 0);
+    atomic_store(&cdsp.exec_ops, 0ULL);
+    q4_audio_npu_reset_stats();
+    float *pcm_l = NULL;
+    size_t n_l = 0u;
+    uint32_t sr_l = 0u;
+    CHECK(st3 && q4_tts_supertonic3_synthesize_f32(st3, "Preempt zero stall check.", &prm,
+                                                   &pcm_l, &n_l, &sr_l, NULL) == Q4_AUD_OK &&
+          pcm_l != NULL && n_l == cpu_n,
+          "#328-3 Legacy v4.1 UNSUPPORTED fallback succeeds");
+    q4_audio_npu_get_stats(&st);
+    CHECK(st.npu_calls_ok > 0ULL && st.gemm_ok > 0ULL && st.dwconv_ok > 0ULL && st.layernorm_ok > 0ULL,
+          "#328-3 Legacy v4.1 UNSUPPORTED cleanly uses per-op NPU (ok=%llu)",
+          (unsigned long long)st.npu_calls_ok);
+    free(pcm_l);
+
+    q4_tts_supertonic3_close(st3);
+    q4_audio_npu_auto_release();
+    unsetenv("HARMONY_VOICE_NPU_OFFLOAD");
+    q4_hyp_host_audio_runtime_set_test_transport(NULL, NULL, 0u);
+    inproc_cdsp_destroy(&cdsp);
+    free(cpu_f32);
+}
+
 int main(void) {
     char st3_path[256];
     snprintf(st3_path, sizeof(st3_path), "/tmp/harmony_v41_gap1_st3_%ld.q4aud", (long)getpid());
@@ -1510,6 +1620,7 @@ int main(void) {
     test_p1_1_polyphase_resampler();
     test_p1_1_chunked_vocoder_streaming_and_bargein(st3_path);
     test_p0_1_pool_varying_nt_uaf_guard();
+    test_v42_issue328_preempt_no_per_op_stall(st3_path);
     test_tsan_concurrent_autowire_and_streaming(st3_path);
 
     (void)unlink(st3_path);

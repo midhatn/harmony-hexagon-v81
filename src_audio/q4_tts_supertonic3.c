@@ -651,7 +651,8 @@ struct q4_tts_st3_ctx_s {
 
     /* Optional v4.2 persistent-bank fused CDSP subgraph state (0 B when CPU-only / on close) */
     void           *npu_st3_sess;
-    bool            npu_fused_active;
+    bool            npu_fused_ready;
+    bool            npu_suppress_per_op;
 
     /* Last streaming utterance telemetry (TTFA, vocoder chunks, native 44.1 kHz bypass) */
     _Atomic uint64_t last_stream_ttfa_ns;
@@ -1090,7 +1091,7 @@ static int st3_gemm(const st3_mat_t *W,
     }
     const uint32_t N = W->rows;
     const uint32_t K = W->cols;
-    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_fused_active)) {
+    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_suppress_per_op)) {
         const int nrc = q4_aud_npu_dispatch_gemm(Q4_AUD_NPU_DOMAIN_TTS, W->data, W->qtype,
                                                  M, N, K, bias_opt, X, Y, t_st3_abort_flag);
         if (nrc == Q4_AUD_NPU_OK) return Q4_AUD_OK;
@@ -1252,7 +1253,9 @@ static int st3_gemm_multi(uint32_t n_proj,
         return Q4_AUD_ERR_ABORT;
     }
 #if defined(__GNUC__) || defined(__clang__)
-    if (q4_aud_gemm_multi != NULL && M >= 2u && !q4_aud_npu_dispatch_available()) {
+    if (q4_aud_gemm_multi != NULL && M >= 2u &&
+        (!q4_aud_npu_dispatch_available() ||
+         (t_st3_active_ctx && t_st3_active_ctx->npu_suppress_per_op))) {
         const uint8_t *w_ptrs[3] = { NULL, NULL, NULL };
         uint32_t       qts[3]    = { 0u, 0u, 0u };
         uint32_t       Ns[3]     = { 0u, 0u, 0u };
@@ -1319,7 +1322,7 @@ static int st3_dwconv1d_edge(const float *x_tc,
     if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
         return Q4_AUD_ERR_ABORT;
     }
-    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_fused_active)) {
+    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_suppress_per_op)) {
         const int nrc = q4_aud_npu_dispatch_dwconv1d(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w_kc, b_c,
                                                      T, C, k, dil, causal, true, y_tc,
                                                      t_st3_abort_flag);
@@ -1405,7 +1408,7 @@ static int st3_layernorm(float *x_tc, const float *w, const float *b,
     if (t_st3_abort_flag && atomic_load_explicit(t_st3_abort_flag, memory_order_acquire)) {
         return Q4_AUD_ERR_ABORT;
     }
-    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_fused_active)) {
+    if (!(t_st3_active_ctx && t_st3_active_ctx->npu_suppress_per_op)) {
         const int nrc = q4_aud_npu_dispatch_layernorm(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w, b,
                                                       T, C, eps, x_tc, t_st3_abort_flag);
         if (nrc == Q4_AUD_NPU_OK) return Q4_AUD_OK;
@@ -4046,7 +4049,8 @@ void q4_tts_supertonic3_close(q4_tts_st3_ctx_t *ctx) {
 
     st3_pool_destroy(&ctx->pool);
     q4_st3_npu_call_destroy(&ctx->npu_st3_sess);
-    ctx->npu_fused_active = false;
+    ctx->npu_fused_ready     = false;
+    ctx->npu_suppress_per_op = false;
 
     free(ctx->unicode_indexer);
     free(ctx->meta_json);
@@ -5158,7 +5162,7 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
 
     /* v4.2 Persistent-Bank Fused CDSP Subgraph Path (5 FastRPC calls total, 0 weight copies!) */
     bool ve_fused_done = false;
-    if (rc == Q4_AUD_OK && ctx->npu_fused_active && ctx->npu_st3_sess != NULL) {
+    if (rc == Q4_AUD_OK && ctx->npu_fused_ready && ctx->npu_st3_sess != NULL) {
         float *t_add_all = (float *)st3_calloc_checked((size_t)total_steps * ctx->ve_n_blocks * D, sizeof(float));
         if (t_add_all) {
             int trc = Q4_AUD_OK;
@@ -5203,8 +5207,14 @@ static int st3_run_vector_estimator(q4_tts_st3_ctx_t *ctx,
                     ve_fused_done = true;
                 } else if (nrc == Q4_ST3_NPU_ABORTED) {
                     rc = Q4_AUD_ERR_ABORT;
+                } else if (nrc == Q4_ST3_NPU_UNSUPPORTED) {
+                    /* Legacy v4.1 CDSP without fused opcodes: allow legacy per-op NPU fallback. */
+                    ctx->npu_fused_ready     = false;
+                    ctx->npu_suppress_per_op = false;
                 } else {
-                    ctx->npu_fused_active = false;
+                    /* Preempted or transient scratch/runtime fallback: keep per-op NPU suppressed
+                     * so fallback executes straight on fast ARM64 SMMLA/NEON CPU with 0 stalls! */
+                    ctx->npu_fused_ready = false;
                 }
             }
             free(t_add_all);
@@ -5289,14 +5299,17 @@ static int st3_run_vocoder(q4_tts_st3_ctx_t *ctx,
                                       &ctx->voc_embed_w, ctx->voc_embed_b, vh, ctx->n_threads);
     /* v4.2 Persistent-Bank Fused CDSP Vocoder (1 FastRPC call total, 0 weight copies!) */
     bool voc_fused_done = false;
-    if (rc == Q4_AUD_OK && ctx->npu_fused_active && ctx->npu_st3_sess != NULL) {
+    if (rc == Q4_AUD_OK && ctx->npu_fused_ready && ctx->npu_st3_sess != NULL) {
         const int nrc = q4_st3_npu_call_vocoder(ctx->npu_st3_sess, vh, T_voc, pcm, &ctx->abort_requested);
         if (nrc == Q4_ST3_NPU_OK) {
             voc_fused_done = true;
         } else if (nrc == Q4_ST3_NPU_ABORTED) {
             rc = Q4_AUD_ERR_ABORT;
+        } else if (nrc == Q4_ST3_NPU_UNSUPPORTED) {
+            ctx->npu_fused_ready     = false;
+            ctx->npu_suppress_per_op = false;
         } else {
-            ctx->npu_fused_active = false;
+            ctx->npu_fused_ready = false;
         }
     }
     for (uint32_t i = 0u; !voc_fused_done && i < ctx->voc_conv_layers && rc == Q4_AUD_OK; i++) {
@@ -5695,7 +5708,8 @@ static int st3_write_wav_pcm16(const char *path, const int16_t *pcm, size_t n_sa
 
 static void st3_npu_prepare_fused(q4_tts_st3_ctx_t *ctx) {
     if (!ctx) return;
-    ctx->npu_fused_active = false;
+    ctx->npu_fused_ready     = false;
+    ctx->npu_suppress_per_op = false;
     if (!q4_aud_npu_dispatch_available()) return;
 
     q4_st3_npu_model_view_t *mv = (q4_st3_npu_model_view_t *)calloc(1u, sizeof(*mv));
@@ -5781,7 +5795,8 @@ static void st3_npu_prepare_fused(q4_tts_st3_ctx_t *ctx) {
     mv->voc_head_prelu = ctx->voc_head_prelu;
     mv->voc_head2_w    = (q4_st3_npu_mat_view_t){ ctx->voc_head2_w.data, ctx->voc_head2_w.qtype, ctx->voc_head2_w.rows, ctx->voc_head2_w.cols };
     if (q4_st3_npu_call_ensure(&ctx->npu_st3_sess, mv) == Q4_ST3_NPU_OK) {
-        ctx->npu_fused_active = true;
+        ctx->npu_fused_ready     = true;
+        ctx->npu_suppress_per_op = true;
     }
     free(mv);
 }
@@ -6327,7 +6342,7 @@ static int st3_dwconv1d_causal_stream(const float *x_tc,
         }
     }
     /* Chunk 0 matches edge-padding identically so NPU DWConv1d dispatch is 0-ULP exact. */
-    if (is_first_chunk && !(t_st3_active_ctx && t_st3_active_ctx->npu_fused_active)) {
+    if (is_first_chunk && !(t_st3_active_ctx && t_st3_active_ctx->npu_suppress_per_op)) {
         const int nrc = q4_aud_npu_dispatch_dwconv1d(Q4_AUD_NPU_DOMAIN_TTS, x_tc, w_kc, b_c,
                                                      T, C, k, dil, true, true, y_tc,
                                                      t_st3_abort_flag);
