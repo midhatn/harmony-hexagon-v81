@@ -144,12 +144,28 @@ INC_FLAGS=(
     "-I${HEXAGON_SDK_ROOT}/libs/qhl_hmx/inc/qhblas_hmx"
 )
 
+# Optional LTO (Q4_DSP_LTO=1): Tools 21.0.04 monolithic/thin -flto currently causes
+# LLVM-21 cross-TU inlining HVX spills + 1 XQF32 hazard in qsa_attn.c/q4_matmul.c;
+# default off until those C kernels carry noinline/qf32 barriers. Always forward
+# -O3 ARCH_FLAGS -ffunction-sections -fdata-sections -Wl,--gc-sections on link.
+# Strictly NEVER pass -enable-global-sched (Tools 21.0.04 GSV2 miscompiles) and
+# NEVER pass -fno-math-errno (Clang 21 lowers cos/sin to @llvm.{cos,sin}.f64 ->
+# unresolved UND cos/sin instead of Dinkumware libm.a _Sin on Unsigned PD).
+Q4_DSP_LTO="${Q4_DSP_LTO:-0}"
+LTO_FLAGS=()
+if [[ "${Q4_DSP_LTO}" == "1" ]]; then
+    LTO_FLAGS=(-flto)
+fi
+
 CFLAGS=(
     "${ARCH_FLAGS[@]}"
     -O3
     -G0
     -std=gnu11
     -fPIC
+    "${LTO_FLAGS[@]}"
+    -ffunction-sections
+    -fdata-sections
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
     -D__V_DYNAMIC__
     "${INC_FLAGS[@]}"
@@ -223,7 +239,9 @@ done
 echo "[4/5] Extracting QuRT HMX & uDMA static shims and linking $(basename "${SKEL_SO}") (0 NEEDED libs)..."
 (cd "${OBJ_DIR}" && ar x "${QURT_LIB_PIC}" qurt_hmx_asm.o qurt_user_dma.o)
 
-"${CC}" "${ARCH_MFLAG}" -G0 -fPIC -shared -nodefaultlibs \
+"${CC}" -O3 "${ARCH_FLAGS[@]}" -G0 -fPIC -shared -nodefaultlibs \
+    "${LTO_FLAGS[@]}" -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections \
     -Wl,-soname,libq4_dsp_skel.so \
     -Wl,-Bsymbolic \
     -Wl,--build-id \
@@ -373,7 +391,7 @@ if bad_und_syms:
     errors += 1
 
 for obj in objs:
-    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", obj], text=True)
+    dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", "--mattr=+hvx-length128b,+hmx", obj], text=True)
     fn = "<unknown>"
     in_loop = False
     loop_count = 0
@@ -410,7 +428,7 @@ for obj in objs:
     lines_out.append(f"[OK={ok}] {obj}: hw_loops={loop_count}, spills={fn_spills}, calls={fn_calls}, banned_ieee={fn_ieee}")
 
 # Also audit the linked shared library for NG-ISA-01 banned .sf opcodes in C-compiled HVX helpers.
-skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", skel_so], text=True)
+skel_dis = subprocess.check_output([objdump, "-d", f"--mcpu=hexagon{arch_name}", "--mattr=+hvx-length128b,+hmx", skel_so], text=True)
 skel_fn = "<unknown>"
 skel_ieee = 0
 for line in skel_dis.splitlines():
@@ -494,7 +512,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_decode_regression_s
         "${OBJ_DIR}/hvx_fitq2_v81.o"
         "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
     )
-    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 "${LTO_FLAGS[@]}" -std=gnu11 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "-I${SCRIPT_DIR}" \
         "-I${ROOT_DIR}/include" \
@@ -531,7 +549,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" ]]; t
         "${OBJ_DIR}/hvx_fitq2_v81.o"
         "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
     )
-    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_TEST_TREEWY_LIVE_DELTANET=1 \
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 "${LTO_FLAGS[@]}" -std=gnu11 -DQ4_TEST_TREEWY_LIVE_DELTANET=1 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "${INC_FLAGS[@]}" \
         "${SCRIPT_DIR}/tests_sim/test_treewy_sim.c" \
@@ -583,7 +601,7 @@ if [[ "${MODE}" == "sim" && -f "${ROOT_DIR}/tests/test_flashadapter_sim.c" ]]; t
         "${OBJ_DIR}/hvx_fitq2_v81.o"
         "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
     )
-    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 -DQ4_TURBOQUANT_LINKED=1 \
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 "${LTO_FLAGS[@]}" -std=gnu11 -DQ4_TURBOQUANT_LINKED=1 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "${INC_FLAGS[@]}" \
         "${ROOT_DIR}/tests/test_flashadapter_sim.c" \
@@ -619,7 +637,7 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c"
         "${OBJ_DIR}/hvx_fitq2_v81.o"
         "${OBJ_DIR}/hvx_lmhead_w2_v81.o"
     )
-    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 "${LTO_FLAGS[@]}" -std=gnu11 \
         -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
         "${INC_FLAGS[@]}" \
         "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c" \
@@ -628,4 +646,18 @@ if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_v41_gap6_moe_sim.c"
     G6_OUT="$(timeout 600 "${SIM}" "${SIM_MFLAG}" "${G6_ELF}" 2>&1)"
     echo "${G6_OUT}"
     echo "${G6_OUT}" | grep -q "GAP6 MOE SIM SUMMARY:.*fails=0"
+fi
+
+if [[ "${MODE}" == "sim" && -f "${SCRIPT_DIR}/tests_sim/test_v421_dsp_b2_sim.c" ]]; then
+    echo "[sim-v421-b2] Building & running Hexagon ${SIM_MFLAG} PR-B2 Dual-Deep 64C + 4-bank bias + aligned-load suite..."
+    B2_ELF="${BUILD_DIR}/test_v421_dsp_b2_sim_${HEXAGON_ARCH}.elf"
+    "${CC}" "${ARCH_FLAGS[@]}" -O2 -G0 -std=gnu11 \
+        -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+        "${INC_FLAGS[@]}" \
+        "${SCRIPT_DIR}/tests_sim/test_v421_dsp_b2_sim.c" \
+        "${OBJ_DIR}/hmx_gemm_v81.o" \
+        -lhexagon -lm -o "${B2_ELF}"
+    B2_OUT="$(timeout 300 "${SIM}" "${SIM_MFLAG}" "${B2_ELF}" 2>&1)"
+    echo "${B2_OUT}"
+    echo "${B2_OUT}" | grep -q "SUMMARY: fails=0"
 fi

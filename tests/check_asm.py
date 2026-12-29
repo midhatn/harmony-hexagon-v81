@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Static Hexagon v79/v81/v85 assembly & ELF quality auditor for libq4_dsp_skel*.so.
 
 Disassembles a Hexagon ELF (`.so`, `.o`, `.a`) via `hexagon-llvm-objdump`
@@ -188,6 +189,16 @@ RE_QF_PRODUCER = re.compile(r"\.qf(?:32|16)\s*[+-]?=", re.IGNORECASE)
 RE_QF_CONSUMER = re.compile(r"\.qf(?:32|16)\b", re.IGNORECASE)
 #    - Raw 0x5082 qf16 constant miscompile trap (LLVM 21 V6_vmpy_qf16_mix_hf)
 RE_RAW_QF16_5082 = re.compile(r"#(?:#)?0x(?:50825082|0*5082)\b", re.IGNORECASE)
+#    - NG-ISA-13: V6_vconv_bf_qf32 / Q6_Vbf_equals_Wqf32 (0x1e0660e0) silently emits
+#      FP16 instead of BF16 on hexagon-sim --mv81 / Tools 21.0.04!
+RE_ERRATA_NG_ISA_13_DISASM = re.compile(r"\bv\d+\.bf\s*=\s*v\d+:\d+\.qf32\b", re.IGNORECASE)
+NG_ISA_13_OPCODE_MASK = 0xFFFF20E0
+NG_ISA_13_OPCODE_MATCH = 0x1E0620E0
+RE_INSN_RAW_WORD = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+"
+    r"(?:([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+)?"
+    r"(?:([0-9a-fA-F]{8})\s+)?"
+)
 RE_VREG_ZERO_INIT = re.compile(r"\b(v\d+)\s*=\s*#0\b", re.IGNORECASE)
 
 # 6. Hexagon 64 B L1D cache-line stride + syncht barrier guards (MobiInfer #635 §1.2)
@@ -312,6 +323,7 @@ class Packet:
     start_addr: int
     end_addr: int
     insns: List[Tuple[int, str]] = field(default_factory=list)
+    raw_words: Dict[int, int] = field(default_factory=dict)
     endloop0: bool = False
     endloop1: bool = False
 
@@ -378,6 +390,7 @@ class FunctionAudit:
     xqf32_untyped_hazards: List[Dict[str, str]]
     cur_qf32_hazards: List[Dict[str, str]]
     raw_qf16_5082_traps: List[Dict[str, str]]
+    ng_isa_13_bf_qf32: List[Dict[str, str]]
     dcache_stride_hazards: List[Dict[str, str]]
     dcache_missing_syncht: List[Dict[str, str]]
     hvx_stack_oob_loads: List[Dict[str, str]]
@@ -665,6 +678,11 @@ def audit_dsp_sources_errata(
     re_hmx_cap_gate = re.compile(r"\bHMX_SUPPORT_(?:DEPTH|SPATIAL)\b")
     re_wgt_ctrl_lit = re.compile(r"wgt_ctrl\s*=\s*(?:0x([0-9a-fA-F]+)|(\d+))")
     re_vtcm_desc = re.compile(r"dmstart\s*\([^)]*vtcm", re.IGNORECASE)
+    re_ng_isa_13_src = re.compile(
+        r"\b(?:Q6_Vbf_equals_Wqf32|__builtin_HEXAGON_V6_vconv_bf_qf32|V6_vconv_bf_qf32|0x1e0660e0)\b|"
+        r"\bv\d+\.bf\s*=\s*v\d+:\d+\.qf32\b",
+        re.IGNORECASE,
+    )
 
     files = sorted(
         p for p in src_dir.rglob("*")
@@ -711,6 +729,11 @@ def audit_dsp_sources_errata(
             errors.append(f"{rel}: appears to pass VTCM descriptor to `dmstart` (SM8850 errata #25: 0x8000040d — must be in DDR!)")
         if re_mips_bw.search(no_cmt):
             errors.append(f"{rel}: calls `HAP_power_set_mips_bw` (SM8850 errata #25: drops core 2112 -> 1824 MHz; use DCVS_v3 MAX + CENG_bus MAX + HMX_v2 EXP_MAX!)")
+        if re_ng_isa_13_src.search(no_cmt):
+            errors.append(
+                f"{rel}: uses forbidden NG-ISA-13 `Q6_Vbf_equals_Wqf32` / `V6_vconv_bf_qf32` / `0x1e0660e0` "
+                "(silently emits FP16 instead of BF16 in Tools 21.0.04 / hexagon-sim --mv81!)"
+            )
         if re_hmx_cap_gate.search(no_cmt):
             warnings.append(f"{rel}: references HMX_SUPPORT_DEPTH/SPATIAL (reads 0 on SM8850 even though HMX works per #25)")
         for mw in re_wgt_ctrl_lit.finditer(no_cmt):
@@ -801,6 +824,19 @@ def parse_disassembly(text: str) -> List[Tuple[str, int, List[Packet]]]:
         if not body or body.startswith("..."):
             continue
 
+        raw_word: Optional[int] = None
+        mrw = RE_INSN_RAW_WORD.match(line)
+        if mrw:
+            if mrw.group(5):
+                raw_word = int(mrw.group(5), 16)
+            elif mrw.group(1) and mrw.group(2) and mrw.group(3) and mrw.group(4):
+                raw_word = (
+                    int(mrw.group(1), 16)
+                    | (int(mrw.group(2), 16) << 8)
+                    | (int(mrw.group(3), 16) << 16)
+                    | (int(mrw.group(4), 16) << 24)
+                )
+
         starts_pkt = "{" in body
         ends_pkt = "}" in body
         has_el0 = bool(RE_ENDLOOP0.search(body))
@@ -821,6 +857,8 @@ def parse_disassembly(text: str) -> List[Tuple[str, int, List[Packet]]]:
             cur_pkt = Packet(start_addr=addr, end_addr=addr)
 
         cur_pkt.end_addr = addr
+        if raw_word is not None:
+            cur_pkt.raw_words[addr] = raw_word
         if clean:
             # Split semicolon-delimited multi-insn lines if someone passed simplified dump
             for part in clean.split(";"):
@@ -1449,6 +1487,7 @@ def audit_function(
     xqf32_untyped_hazards: List[Dict[str, str]] = []
     cur_qf32_hazards: List[Dict[str, str]] = []
     raw_qf16_5082_traps: List[Dict[str, str]] = []
+    ng_isa_13_bf_qf32: List[Dict[str, str]] = []
     hvx_predicate_spills: List[Dict[str, str]] = []
     known_reg_imm: Dict[str, int] = {}
     live_qf32: set[str] = set()
@@ -1529,6 +1568,16 @@ def audit_function(
             # Hazard 4: raw 0x5082 qf16 constant miscompile trap (LLVM 21 V6_vmpy_qf16_mix_hf)
             if RE_RAW_QF16_5082.search(insn):
                 raw_qf16_5082_traps.append({"addr": f"0x{iaddr:x}", "insn": insn})
+            # NG-ISA-13: V6_vconv_bf_qf32 / Q6_Vbf_equals_Wqf32 (0x1e0660e0 / vN.bf = vM:P.qf32)
+            raw_w = pkt.raw_words.get(iaddr)
+            if RE_ERRATA_NG_ISA_13_DISASM.search(insn) or (
+                raw_w is not None and (raw_w & NG_ISA_13_OPCODE_MASK) == NG_ISA_13_OPCODE_MATCH
+            ):
+                ng_isa_13_bf_qf32.append({
+                    "addr": f"0x{iaddr:x}",
+                    "word": f"0x{raw_w:08x}" if raw_w is not None else "n/a",
+                    "insn": insn,
+                })
             # Track simple constant loads into scalar regs to catch HMX wgt_ctrl > 65535 (#25)
             mr = RE_IMM_REG_LOAD.search(insn)
             if mr and "mem" not in insn.lower():
@@ -1846,6 +1895,7 @@ def audit_function(
         xqf32_untyped_hazards=xqf32_untyped_hazards,
         cur_qf32_hazards=cur_qf32_hazards,
         raw_qf16_5082_traps=raw_qf16_5082_traps,
+        ng_isa_13_bf_qf32=ng_isa_13_bf_qf32,
         dcache_stride_hazards=dcache_stride_hazards,
         dcache_missing_syncht=dcache_missing_syncht,
         hvx_stack_oob_loads=hvx_stack_oob_loads,
@@ -1894,6 +1944,12 @@ def audit_function(
         fa.issues.append(
             f"{len(raw_qf16_5082_traps)} raw 0x5082 qf16 constant miscompile trap(s) "
             f"(first @ {raw_qf16_5082_traps[0]['addr']}: {raw_qf16_5082_traps[0]['insn']})"
+        )
+    if ng_isa_13_bf_qf32:
+        fa.issues.append(
+            f"{len(ng_isa_13_bf_qf32)} forbidden NG-ISA-13 `V6_vconv_bf_qf32` / `Q6_Vbf_equals_Wqf32` "
+            f"opcode(s) (first @ {ng_isa_13_bf_qf32[0]['addr']} [{ng_isa_13_bf_qf32[0]['word']}]: "
+            f"{ng_isa_13_bf_qf32[0]['insn']})"
         )
     if dcache_stride_hazards:
         fa.issues.append(
@@ -2175,6 +2231,7 @@ def run_audit(
             "xqf32_untyped": sum(len(f.xqf32_untyped_hazards) for f in func_audits),
             "cur_qf32_lt_v81": sum(len(f.cur_qf32_hazards) for f in func_audits),
             "raw_qf16_5082": sum(len(f.raw_qf16_5082_traps) for f in func_audits),
+            "ng_isa_13_bf_qf32": sum(len(f.ng_isa_13_bf_qf32) for f in func_audits),
             "dcache_stride_gt64": sum(len(f.dcache_stride_hazards) for f in func_audits),
             "dcache_missing_syncht": sum(len(f.dcache_missing_syncht) for f in func_audits),
             "hvx_stack_oob_load": sum(len(f.hvx_stack_oob_loads) for f in func_audits),
@@ -2665,6 +2722,33 @@ Disassembly of section .text:
     assert not ok_h4 and any("0x5082" in f for f in rep_h4["failures"]), rep_h4["failures"]
     assert "Static Hexagon v85 Assembly Audit" in md_v85, md_v85
 
+    # Hazard NG-ISA-13: V6_vconv_bf_qf32 / Q6_Vbf_equals_Wqf32 (disasm AND raw 0x1e0660e0 word!) MUST FAIL!
+    ng13_disasm = clean_disasm + (
+        "\n00001840 <ng_isa_13_bf_bug>:\n"
+        "    1840:\te0 60 06 1e\t1e0660e0 { \tv0.bf = v1:0.qf32\n"
+        "    1844:\te1 66 06 1e\t1e0666e1   \tv1.bf = v7:6.qf32 }\n"
+        "    1848:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_ng13, rep_ng13, _ = run_audit(ng13_disasm, hdr_v81, "synthetic_ng13.so", expected_arch="v81")
+    assert not ok_ng13 and any("NG-ISA-13" in f for f in rep_ng13["failures"]), rep_ng13["failures"]
+    assert rep_ng13["hazard_summary"]["ng_isa_13_bf_qf32"] == 2, rep_ng13["hazard_summary"]
+    ng13_raw = clean_disasm + (
+        "\n00001880 <ng_isa_13_raw_word>:\n"
+        "    1880:\te2 e4 06 1e\t1e06e4e2 { \t<unknown> }\n"
+        "    1884:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_ng13r, rep_ng13r, _ = run_audit(ng13_raw, hdr_v81, "synthetic_ng13_raw.so", expected_arch="v81")
+    assert not ok_ng13r and any("NG-ISA-13" in f for f in rep_ng13r["failures"]), rep_ng13r["failures"]
+    assert rep_ng13r["hazard_summary"]["ng_isa_13_bf_qf32"] == 1, rep_ng13r["hazard_summary"]
+    # Valid: v0.hf = v1:0.qf32 (FP16) MUST NOT trigger NG-ISA-13!
+    ng13_ok = clean_disasm + (
+        "\n000018a0 <valid_hf_from_qf32>:\n"
+        "    18a0:\t00 00 00 00\t00000000 { \tv0.hf = v1:0.qf32 }\n"
+        "    18a4:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+    )
+    ok_ng13p, rep_ng13p, _ = run_audit(ng13_ok, hdr_v81, "synthetic_ng13_ok.so", expected_arch="v81")
+    assert ok_ng13p, f"Valid v0.hf = v1:0.qf32 falsely triggered NG-ISA-13: {rep_ng13p['failures']}"
+
     # Regression #136: decimal allocframe(#1000) must parse as 1000 B (< 0xf80), NOT 0x1000 (4096 B)!
     dec_frame = clean_disasm.replace(
         "00001000 <hvx_dequant_iq3xxs_gemv>:\n",
@@ -2838,6 +2922,13 @@ Disassembly of section .text:
         assert not se_w and len(sw_w) == 3, (se_w, sw_w)
         se_s, _ = audit_dsp_sources_errata(td_p, strict_vextract=True)
         assert len(se_s) == 3, se_s
+        (td_p / "bad_ng13.c").write_text(
+            "HVX_Vector h(HVX_VectorPair p) { return Q6_Vbf_equals_Wqf32(p); }\n",
+            encoding="utf-8",
+        )
+        se_ng13, _ = audit_dsp_sources_errata(td_p)
+        assert any("NG-ISA-13" in e for e in se_ng13), se_ng13
+        (td_p / "bad_ng13.c").unlink()
 
         # Track 4.2-9C: Arch-scoped ratcheting --baseline self-tests
         base_p = td_p / "asm_baseline.json"
@@ -2903,7 +2994,7 @@ Disassembly of section .text:
         assert bdata_after["entries"]["v81"]["libq4_dsp_skel.so"]["hvx_dequant_iq3xxs_gemv"]["stack_frame_bytes"] == 0
         assert "v79_only_sym" in bdata_after["entries"]["v79"]["libq4_dsp_skel_v79.so"]
 
-    print("[PASS] check_asm.py self-test: all 62 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + MNN#5434 indirect qf32 + MobiInfer#579 allocframe/qmem + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
+    print("[PASS] check_asm.py self-test: all 67 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + NG-ISA-13 V6_vconv_bf_qf32 + MNN#5434 indirect qf32 + MobiInfer#579 allocframe/qmem + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
     return 0
 
 
