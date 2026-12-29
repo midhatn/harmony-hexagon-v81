@@ -287,6 +287,7 @@ q4_kv_aead_box_t     *q4_kv_aead_box_create(bool enabled);
 q4_kv_aead_box_t     *q4_kv_aead_box_retain(q4_kv_aead_box_t *box);
 void                  q4_kv_aead_box_release(q4_kv_aead_box_t *box);
 int                   q4_kv_aead_box_set_enabled(q4_kv_aead_box_t *box, bool enabled);
+bool                  q4_kv_aead_box_is_enabled(const q4_kv_aead_box_t *box);
 bool                  q4_kv_aead_box_is_active(const q4_kv_aead_box_t *box);
 int                   q4_kv_aead_box_shred(q4_kv_aead_box_t *box,
                                            const char *reason,

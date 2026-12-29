@@ -1491,7 +1491,7 @@ static int pc_od_read_exact(pc_od_reader_t *r, void *dst, size_t len) {
     return 0;
 }
 
-static uint8_t *pc_od_alloc_and_read(pc_od_reader_t *r, uint64_t bytes) {
+static __attribute__((unused)) uint8_t *pc_od_alloc_and_read(pc_od_reader_t *r, uint64_t bytes) {
     if (bytes == 0ULL) return NULL;
     if (!pc_u64_fits_size(bytes)) return NULL;
     uint8_t *buf = (uint8_t *)malloc((size_t)bytes);
