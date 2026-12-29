@@ -183,6 +183,9 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_kv_streamer.c"
     "${SCRIPT_DIR}/prefix_cache.c"
     "${SCRIPT_DIR}/q4_kv_snapshot.c"
+    "${SCRIPT_DIR}/q4_gdn_dasc.c"
+    "${SCRIPT_DIR}/q4_gdn_ckpt_ring.c"
+    "${SCRIPT_DIR}/q4_prefill_evict.c"
     "${SCRIPT_DIR}/q4_mokv.c"
     "${SCRIPT_DIR}/q4_notes_mem.c"
     "${SCRIPT_DIR}/q4_quran_tajweed.c"
@@ -328,6 +331,14 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v42_suffix_tree" "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${SUF_TREE_OBJ}" "${SUF_TREE_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" -lm
                 mv -f "${BUILD_DIR}/test_v42_suffix_tree.tmp.$$" "${BUILD_DIR}/test_v42_suffix_tree"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v42_gdn_ckpt_dasc.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v42_gdn_ckpt_dasc.c" "${MOCK_CFLAGS[@]}"
+            GDN_CKPT_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v42_gdn_ckpt_dasc" "${TEST_CORE_OBJS[@]}" "${GDN_CKPT_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${GDN_CKPT_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_gdn_ckpt_dasc.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v42_gdn_ckpt_dasc.tmp.$$" "${BUILD_DIR}/test_v42_gdn_ckpt_dasc"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
