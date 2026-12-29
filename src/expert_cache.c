@@ -2570,6 +2570,18 @@ void q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads
     }
 }
 
+void q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_status) {
+    if (!ec) return;
+    pthread_mutex_lock(&ec->mu);
+    if (ec->t2_eng) {
+        q4_tier2_set_thermal_status(ec->t2_eng, android_thermal_status);
+    }
+    if (ec->t2_gpu) {
+        (void)q4_tier2_gpu_set_thermal_status(ec->t2_gpu, android_thermal_status);
+    }
+    pthread_mutex_unlock(&ec->mu);
+}
+
 void q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable) {
     if (!ec) return;
     atomic_store_explicit(&ec->dmabuf_sync, enable, memory_order_release);

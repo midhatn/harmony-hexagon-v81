@@ -136,9 +136,9 @@ case "${MODE}" in
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_ocr_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_ocr_engine.so.dbg"
         echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"
@@ -160,6 +160,8 @@ case "${MODE}" in
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_ocr_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--gc-sections \
+            -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -ldl -llog \
             -o "${BUILD_DIR}/libharmony_ocr_engine.so.tmp.$$"

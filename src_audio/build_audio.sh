@@ -228,9 +228,9 @@ case "${MODE}" in
         resolve_dsp_stub "${SDK}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_audio_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
         HYP_CFLAGS=("${CFLAGS[@]}" "${HYP_HOST_INC[@]}" "${RPC_INC[@]}" "${STUB_INC[@]}" "${STUB_DEF[@]}" -DQ4_AUDIO_FASTRPC_DLOPEN)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_audio_engine.so.dbg"
@@ -259,6 +259,8 @@ case "${MODE}" in
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_audio_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--gc-sections \
+            -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -ldl -llog \
             -o "${BUILD_DIR}/libharmony_audio_engine.so.tmp.$$"
@@ -283,7 +285,7 @@ case "${MODE}" in
         mkdir -p "${OBJ_DIR}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_av_video_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_av_video_engine.so.dbg"
@@ -304,6 +306,8 @@ case "${MODE}" in
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_av_video_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--gc-sections \
+            -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -llog \
             -o "${BUILD_DIR}/libharmony_av_video_engine.so.tmp.$$"

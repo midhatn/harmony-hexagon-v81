@@ -468,6 +468,7 @@ case "${MODE}" in
                 -Wl,--build-id=sha1 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
+                -Wl,--icf=safe \
                 -Wl,--exclude-libs,ALL \
                 "${OBJS[@]}" -lc -lm -ldl -llog -landroid \
                 -o "${BUILD_DIR}/libharmony_engine.so.tmp.$$"
