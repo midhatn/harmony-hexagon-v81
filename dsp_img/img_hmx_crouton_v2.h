@@ -137,6 +137,36 @@ int q4_img_crouton_v2_svd_branch_run(q4_img_session_t *sess,
                                      uint32_t y_stride,
                                      float epi_mul);
 
+/* v4.2.1 PR-D1A [F1+F4]: Native Q4C2 Full-K L2-Hot Multi-Destination Row-Split +
+ * Fused SwiGLU + Overlapped SVD-r32 Engine:
+ *   - mlp_dim == 0 (split3 QKV: FLUX.2 double_block w_txt_qkv / w_img_qkv):
+ *       N = 3 * qkv_dim -> direct write to y_q, y_k, y_v (ZERO qkv_tmp, ZERO slice copy!)
+ *   - mlp_dim > 0  (linear1: FLUX.2 single_block w_linear1):
+ *       N = 3 * qkv_dim + 2 * mlp_dim -> direct write to y_q, y_k, y_v AND
+ *       y_mlp = SiLU(Gate) * Up (ZERO lin1_tmp, ZERO slice copy, ZERO Gate/Up DDR!) */
+typedef struct q4_img_cv2_split_params_s {
+    uint64_t blob_va64;       /* 128B-aligned VA of Q4C2 blob (32-bit T1 or 40-bit dma40) */
+    uint64_t blob_bytes;      /* total valid byte capacity at blob_va64 */
+    uint64_t bias_ddr_va64;   /* optional FP32 additive bias[N] (0 if none) */
+    uint64_t x_va;            /* input FP32 [M, K] (128B aligned, 32-bit T1 VA) */
+    uint64_t y_q_va;          /* Q output FP32 [M, y_qkv_stride] (width qkv_dim) */
+    uint64_t y_k_va;          /* K output FP32 [M, y_qkv_stride] (width qkv_dim) */
+    uint64_t y_v_va;          /* V output FP32 [M, y_qkv_stride] (width qkv_dim) */
+    uint64_t y_mlp_va;        /* 0 for split3 QKV; else SwiGLU dst [M, y_mlp_stride] */
+    uint32_t m_tokens;        /* M >= 1 */
+    uint32_t qkv_dim;         /* H (positive multiple of 64) */
+    uint32_t y_qkv_stride;    /* >= qkv_dim (0 => qkv_dim) */
+    uint32_t mlp_dim;         /* 0 for split3 QKV; else M_mlp (positive multiple of 64) */
+    uint32_t y_mlp_stride;    /* >= mlp_dim when mlp_dim > 0 (0 => mlp_dim) */
+    uint32_t is_va40;         /* 1 = 40-bit dma40 uDMA, 0 = 32-bit VA */
+    uint32_t op_flags;        /* Q4_IMG_OP_FLAG_REF_C */
+    float    epilogue_mul;    /* 0.0f or 1.0f => identity; else scale factor */
+} q4_img_cv2_split_params_t;
+
+int q4_img_crouton_v2_gemm_run_split(q4_img_session_t *sess,
+                                     const q4_img_cv2_split_params_t *p,
+                                     q4_img_cv2_stats_t *out_stats);
+
 #ifdef __cplusplus
 }
 #endif

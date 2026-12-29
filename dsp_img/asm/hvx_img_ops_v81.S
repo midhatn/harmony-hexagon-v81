@@ -7512,3 +7512,213 @@ q4_img_hvx_svd_accum_a_4x64_v81:
     dealloc_return
 }
     .size q4_img_hvx_svd_accum_a_4x64_v81, .-q4_img_hvx_svd_accum_a_4x64_v81
+
+/* =========================================================================
+ * 33. v4.2.1 PR-D1A [F2]: Vectorized W4_G64_CROT 64-Channel Meta + Bias Rebuild
+ *
+ *   void q4_img_hvx_cv2_w4_prep_meta64_v81(
+ *       const void *meta_256b    [r0], // 128B-aligned VTCM/DDR: s_f16[64] || p_sum[64]
+ *       void       *bias_1k_vtcm [r1], // 128B-aligned VTCM bias_buf[hslot] + gl*1024
+ *       float      *sc_64_ddr    [r2], // 128B-aligned DDR sc_scratch[sc_slot] + gl*64
+ *       float       scale_base   [r3]);// inv_sh * epi_mul
+ *
+ *   Reads meta directly from VTCM/DDR via 128B HVX vmem (ZERO scalar VTCM, ZERO DDR
+ *   staging copies!), computes exact HMX bias_hilo for both 32-col halves directly to
+ *   VTCM, and converts non-FTZ IEEE FP16 scales * scale_base * 2^p to FP32 (0-ULP!).
+ *   0 B stack frame, 0 spills, 0 calls, 0 banned .sf ops, --strict-qf32-phi clean.
+ * ========================================================================= */
+    .p2align 5
+    .globl q4_img_hvx_cv2_w4_prep_meta64_v81
+    .type  q4_img_hvx_cv2_w4_prep_meta64_v81, @function
+q4_img_hvx_cv2_w4_prep_meta64_v81:
+{
+    v0 = vmem(r0+#0)                    /* s_f16[0..63] */
+    r4 = #-4                            /* vshuff stride for 32b de-interleave */
+    r5 = #14                            /* p_shift = meta >> 14 */
+    r6 = #18                            /* sum_w = (meta << 18) >> 18 */
+}
+{
+    v2 = vmem(r0+#1)                    /* p_sum[0..63] */
+    v1:0.uw = vzxt(v0.uh)               /* unpack s_f16[0..63] */
+    r7 = #7                             /* sum_w << 7 */
+    r8 = #1
+}
+{
+    v1:0 = vshuff(v1, v0, r4)           /* v0=s_f16[0..31], v1=s_f16[32..63] */
+    v3:2.uw = vzxt(v2.uh)               /* unpack p_sum[0..63] */
+    r9 = #16
+    r10 = #24
+}
+{
+    v3:2 = vshuff(v3, v2, r4)           /* v2=p_sum[0..31], v3=p_sum[32..63] */
+    v20 = vsplat(r9)                    /* 16 */
+    r11 = #10                           /* exp shift */
+}
+{
+    v4.uw = vlsr(v2.uw, r5)             /* p0 = p_sum0 >> 14 */
+    v5.uw = vlsr(v3.uw, r5)             /* p1 = p_sum1 >> 14 */
+    r12 = ##32768
+}
+{
+    v6.w = vasl(v2.w, r6)               /* p_sum0 << 18 */
+    v7.w = vasl(v3.w, r6)               /* p_sum1 << 18 */
+    r13 = #23
+}
+{
+    v6.w = vasr(v6.w, r6)               /* sum_w0 (signed 14-bit) */
+    v7.w = vasr(v7.w, r6)               /* sum_w1 (signed 14-bit) */
+}
+{
+    v6.w = vasl(v6.w, r7)               /* sum_w0 << 7 */
+    v7.w = vasl(v7.w, r7)               /* sum_w1 << 7 */
+    v21 = vsplat(r10)                   /* 24 */
+}
+{
+    v8.w = vsub(v20.w, v4.w)            /* 16 - p0 */
+    v9.w = vsub(v20.w, v5.w)            /* 16 - p1 */
+    v22 = vsplat(r8)                    /* 1 */
+}
+{
+    v10.w = vsub(v21.w, v4.w)           /* 24 - p0 */
+    v11.w = vsub(v21.w, v5.w)           /* 24 - p1 */
+    v23 = vsplat(r12)                   /* 32768 */
+}
+{
+    v12.w = vasl(v22.w, v4.w)           /* 1 << p0 */
+    v13.w = vasl(v22.w, v5.w)           /* 1 << p1 */
+}
+{
+    v14.w = vasl(v23.w, v4.w)           /* 32768 << p0 */
+    v15.w = vasl(v23.w, v5.w)           /* 32768 << p1 */
+}
+{
+    v8.w = vasl(v8.w, r11)              /* exp_hi0 = (16 - p0) << 10 */
+    v9.w = vasl(v9.w, r11)              /* exp_hi1 = (16 - p1) << 10 */
+}
+{
+    vmem(r1+#0) = v8                    /* bias_buf half0 exp_hi */
+    v12.w = vasr(v12.w, r8)             /* half_r0 = (1 << p0) >> 1 */
+    v13.w = vasr(v13.w, r8)             /* half_r1 = (1 << p1) >> 1 */
+}
+{
+    vmem(r1+#4) = v9                    /* bias_buf half1 exp_hi */
+    v10.w = vasl(v10.w, r11)            /* exp_lo0 = (24 - p0) << 10 */
+    v11.w = vasl(v11.w, r11)            /* exp_lo1 = (24 - p1) << 10 */
+}
+{
+    vmem(r1+#2) = v10                   /* bias_buf half0 exp_lo */
+    v14.w = vadd(v14.w, v12.w)          /* (32768 << p0) + half_r0 */
+    v15.w = vadd(v15.w, v13.w)          /* (32768 << p1) + half_r1 */
+}
+{
+    vmem(r1+#6) = v11                   /* bias_buf half1 exp_lo */
+    v14.w = vsub(v14.w, v6.w)           /* ib0 */
+    v15.w = vsub(v15.w, v7.w)           /* ib1 */
+}
+{
+    vmem(r1+#1) = v14                   /* bias_buf half0 ib (hi) */
+    v16.w = vasl(v4.w, r13)             /* p0 << 23 */
+    v17.w = vasl(v5.w, r13)             /* p1 << 23 */
+}
+{
+    vmem(r1+#3) = v14                   /* bias_buf half0 ib (lo) */
+    r14 = ##0x3F800000                  /* 1.0f */
+}
+{
+    v24 = vsplat(r14)                   /* 1.0f */
+    r4 = ##0x00008000                   /* FP16 sign mask */
+}
+{
+    vmem(r1+#5) = v15                   /* bias_buf half1 ib (hi) */
+    v16.w = vadd(v16.w, v24.w)          /* 2^p0 (IEEE FP32) */
+    v17.w = vadd(v17.w, v24.w)          /* 2^p1 (IEEE FP32) */
+}
+{
+    vmem(r1+#7) = v15                   /* bias_buf half1 ib (lo) */
+    v24 = vsplat(r4)                    /* 0x00008000 */
+    r5 = ##0x00007FFF                   /* FP16 exp+man mask */
+}
+{
+    v25 = vsplat(r5)                    /* 0x7FFF */
+    r6 = ##0x00000400                   /* min normal */
+}
+{
+    v26 = vsplat(r6)                    /* 0x0400 */
+    r7 = ##0x0001C000                   /* 112 << 10 */
+}
+{
+    v27 = vsplat(r7)                    /* 112 << 10 */
+    r8 = ##0x3F000000                   /* 0.5f Sterbenz bias */
+}
+{
+    v28 = vsplat(r8)                    /* 0.5f */
+    r14 = #16
+    r15 = #13
+}
+{
+    v29 = vsplat(r3)                    /* scale_base */
+    v2 = vand(v0, v24)                  /* sign0 */
+    v3 = vand(v0, v25)                  /* em0 */
+}
+{
+    v4 = vand(v1, v24)                  /* sign1 */
+    v5 = vand(v1, v25)                  /* em1 */
+}
+{
+    v2.w = vasl(v2.w, r14)              /* sign0 << 16 */
+    v6.w = vadd(v3.w, v27.w)            /* em0 + (112 << 10) */
+}
+{
+    v4.w = vasl(v4.w, r14)              /* sign1 << 16 */
+    v7.w = vadd(v5.w, v27.w)            /* em1 + (112 << 10) */
+}
+{
+    v6.w = vasl(v6.w, r15)              /* normal0 */
+    v8 = vor(v28, v3)                   /* 0.5f | subnorm0 */
+    q0 = vcmp.gt(v26.w, v3.w)           /* is_subnorm0 */
+}
+{
+    v7.w = vasl(v7.w, r15)              /* normal1 */
+    v9 = vor(v28, v5)                   /* 0.5f | subnorm1 */
+    q1 = vcmp.gt(v26.w, v5.w)           /* is_subnorm1 */
+}
+{
+    v8.qf32 = vsub(v8.sf, v28.sf)       /* exact subnormal0 */
+    v9.qf32 = vsub(v9.sf, v28.sf)       /* exact subnormal1 */
+}
+{
+    v8.sf = v8.qf32
+    v9.sf = v9.qf32
+}
+{
+    v10 = vmux(q0, v8, v6)
+    v11 = vmux(q1, v9, v7)
+}
+{
+    v10 = vor(v10, v2)                  /* exact IEEE FP32 s_f16[0..31] */
+    v11 = vor(v11, v4)                  /* exact IEEE FP32 s_f16[32..63] */
+}
+{
+    v10.qf32 = vmpy(v10.sf, v29.sf)     /* s_f16[0..31] * scale_base */
+}
+{
+    v11.qf32 = vmpy(v11.sf, v29.sf)     /* s_f16[32..63] * scale_base */
+    v10.sf = v10.qf32
+}
+{
+    v10.qf32 = vmpy(v10.sf, v16.sf)     /* (s_f16 * scale_base) * 2^p0 */
+    v11.sf = v11.qf32
+}
+{
+    v11.qf32 = vmpy(v11.sf, v17.sf)     /* (s_f16 * scale_base) * 2^p1 */
+    v10.sf = v10.qf32
+}
+{
+    vmem(r2+#0) = v10                   /* sc[0..31] */
+    v11.sf = v11.qf32
+}
+{
+    vmem(r2+#1) = v11                   /* sc[32..63] */
+    jumpr r31
+}
+    .size q4_img_hvx_cv2_w4_prep_meta64_v81, .-q4_img_hvx_cv2_w4_prep_meta64_v81
