@@ -4731,7 +4731,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 double k1_total_ms = adapt_al_real_timing ? ((double)(q4_now_ns() - t_k1_0) * 1e-6) : 0.0;
                 q4_adaptive_spec_observe_ar_step(&adapt_al, (float)k1_total_ms);
             }
-            if (adapt_al_real_timing && !force_think_close && !force_post_think && !soft_land_active) {
+            if (adapt_al_real_timing && !greedy &&
+                !force_think_close && !force_post_think && !soft_land_active) {
                 const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
                                    : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
                 q4_evict_cost_model_observe(&evict_cm, 1u, -1.0f, (float)k1_ms, ev_hit);
@@ -5522,9 +5523,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                     /* Wave-2 W2-1: Exact per-step EVICT/EcoSpec Astra-Tree prefix pruning:
                      * keeps high-confidence Code at K=8 while cutting 15..18 wasted MoE experts/L
-                     * on low-confidence EN/AR spans (tau_rank already applied in cal_draft_reach). */
+                     * on low-confidence EN/AR spans (tau_rank already applied in cal_draft_reach).
+                     * R3 [P2]: Preserve full K=8 on high-accept spans (al_ewma >= 5.0 -> CODE2 AL=5.82). */
+                    const bool high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 5.0f);
                     if (evict_on && have_cal_reach && adapt_al.enabled &&
-                        !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
+                        !high_al_keep_k8 && !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
                         q4_evict_tree_prefix_plan_t ev_p;
                         if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                         cal_draft_reach, step_tree.k_nodes,
@@ -5632,9 +5635,11 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                      &moe_budget, &pred_carry, cur_hit_pct, in_think,
                                                      &step_tree) == 0 &&
                         step_tree.k_nodes >= 2u) {
-                        /* Wave-2 W2-1: EVICT/EcoSpec prefix pruning on Spine trees too */
-                        if (evict_on && adapt_al.enabled && !adapt_al.k0_reprobe_pending &&
-                            step_tree.k_nodes > 2u) {
+                        /* Wave-2 W2-1: EVICT/EcoSpec prefix pruning on Spine trees too
+                         * (R3 [P2]: preserve full K=8 on high-accept spans, al_ewma >= 5.0). */
+                        const bool sp_high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 5.0f);
+                        if (evict_on && adapt_al.enabled && !sp_high_al_keep_k8 &&
+                            !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
                             float sp_reach[Q4_TREE_MAX_NODES];
                             float sp_raw[Q4_TREE_MAX_NODES];
                             sp_raw[0] = 1.0f;
@@ -5941,7 +5946,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 q4_spec_cost_record(&scost, Q4_SPEC_OFF, 0.0, fb_ms, 0u, 0u);
             }
-            if (adapt_al_real_timing) {
+            if (adapt_al_real_timing && !greedy) {
                 const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
                                    : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
                 q4_evict_cost_model_observe(&evict_cm, 1u, -1.0f, (float)fb_ms, ev_hit);
@@ -6775,7 +6780,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         adapt_al_real_timing ? (float)step_draft_ms : 0.0f,
                         adapt_al_real_timing ? (float)obs_ver_ms : 0.0f);
                 }
-                if (adapt_al_real_timing) {
+                if (adapt_al_real_timing && !greedy) {
                     const double obs_ver_ms = (use_nomut && use_fused_spec_cycle)
                                             ? step_ver_only_ms : step_ver_ms;
                     const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
@@ -6796,7 +6801,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (used_k0_sam_fb && adapt_al.enabled) {
                     q4_adaptive_spec_observe_k0_sam_step(&adapt_al, actual_dn, accepted);
                 }
-                if (adapt_al_real_timing) {
+                if (adapt_al_real_timing && !greedy) {
                     const double obs_ver_ms = (use_nomut && use_fused_spec_cycle)
                                             ? step_ver_only_ms : step_ver_ms;
                     const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
