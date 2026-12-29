@@ -26,6 +26,10 @@
 #include "q4_turboquant_kv.h"
 #include "q4_flashadapter_kv.h"
 
+extern void q4_qsa_f32_to_bf16_128_pub(uint16_t *dst, const float *src);
+extern void q4_qsa_idx_rmsnorm_4h_128_pub(float *dst_4x128, const float *src_4x128,
+                                          const float *iqnw_128, float eps, int plus_one);
+extern void q4_hc_plain8_mix4_128_pub(float *dst128, const float *hn_t_d0, const float *sig4x128);
 extern int q4_qsa_tq_k4v3_attend_pages_gqa8(
     const float *q_post_rope_16x256,
     const q4_fa_ufs_page_t *const *pages,
@@ -102,81 +106,8 @@ static inline float rng_f32(float lo, float hi) {
     return lo + ((float)((g_rng >> 8) & 0xFFFFFFu) / 16777216.0f) * (hi - lo);
 }
 
-/* Include exact inline/static implementations under test via clean local wrappers */
-static inline HVX_Vector t_hvx_f32x2_to_bf16_rne(HVX_Vector u0, HVX_Vector u1) {
-    const HVX_Vector v_abs  = Q6_V_vsplat_R(0x7FFFFFFF);
-    const HVX_Vector v_inf  = Q6_V_vsplat_R(0x7F800000);
-    const HVX_Vector v_7fff = Q6_V_vsplat_R(0x00007FFF);
-    const HVX_Vector v_one  = Q6_V_vsplat_R(1);
-    const HVX_Vector v_qnan = Q6_V_vsplat_R(0x00400000);
-    const HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(Q6_V_vand_VV(u0, v_abs), v_inf);
-    const HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(Q6_V_vand_VV(u1, v_abs), v_inf);
-    const HVX_Vector lsb0   = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(u0, 16), v_one);
-    const HVX_Vector lsb1   = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(u1, 16), v_one);
-    HVX_Vector r0 = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(u0, v_7fff), lsb0);
-    HVX_Vector r1 = Q6_Vw_vadd_VwVw(Q6_Vw_vadd_VwVw(u1, v_7fff), lsb1);
-    r0 = Q6_V_vmux_QVV(q0, Q6_V_vor_VV(u0, v_qnan), r0);
-    r1 = Q6_V_vmux_QVV(q1, Q6_V_vor_VV(u1, v_qnan), r1);
-    return Q6_Vh_vpacko_VwVw(r1, r0);
-}
-
-static __attribute__((noinline)) void t_f32_to_bf16_128_hvx(uint16_t *dst, const float *src) {
-    HVX_Vector u0 = *(const qsa_m_hvx_u_t *)(src +  0u);
-    HVX_Vector u1 = *(const qsa_m_hvx_u_t *)(src + 32u);
-    HVX_Vector u2 = *(const qsa_m_hvx_u_t *)(src + 64u);
-    HVX_Vector u3 = *(const qsa_m_hvx_u_t *)(src + 96u);
-    *(qsa_m_hvx_u_t *)(dst +  0u) = t_hvx_f32x2_to_bf16_rne(u0, u1);
-    *(qsa_m_hvx_u_t *)(dst + 64u) = t_hvx_f32x2_to_bf16_rne(u2, u3);
-}
-
 static __attribute__((noinline)) void t_f32_to_bf16_128_scalar(uint16_t *dst, const float *src) {
     for (uint32_t d = 0u; d < 128u; d++) dst[d] = q4_f32_to_bf16_bits(src[d]);
-}
-
-static __attribute__((noinline)) void t_rmsnorm_4h_128_hvx(
-        float *dst, const float *src, const float *w, float eps, int plus_one) {
-    const HVX_Vector v_one = qsa_m_vsplat_f32(1.0f);
-    HVX_Vector w0 = v_one, w1 = v_one, w2 = v_one, w3 = v_one;
-    if (w != NULL) {
-        w0 = *(const qsa_m_hvx_u_t *)(w +  0u);
-        w1 = *(const qsa_m_hvx_u_t *)(w + 32u);
-        w2 = *(const qsa_m_hvx_u_t *)(w + 64u);
-        w3 = *(const qsa_m_hvx_u_t *)(w + 96u);
-        if (plus_one) {
-            w0 = qsa_m_vadd_sf(w0, v_one);
-            w1 = qsa_m_vadd_sf(w1, v_one);
-            w2 = qsa_m_vadd_sf(w2, v_one);
-            w3 = qsa_m_vadd_sf(w3, v_one);
-        }
-    }
-    HVX_Vector s[4];
-    #pragma unroll
-    for (uint32_t ih = 0u; ih < 4u; ih++) {
-        const float *xh = src + (size_t)ih * 128u;
-        HVX_Vector x0 = *(const qsa_m_hvx_u_t *)(xh +  0u);
-        HVX_Vector x1 = *(const qsa_m_hvx_u_t *)(xh + 32u);
-        HVX_Vector x2 = *(const qsa_m_hvx_u_t *)(xh + 64u);
-        HVX_Vector x3 = *(const qsa_m_hvx_u_t *)(xh + 96u);
-        HVX_Vector q01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, x0),
-                                                 Q6_Vqf32_vmpy_VsfVsf(x1, x1));
-        HVX_Vector q23 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x2, x2),
-                                                 Q6_Vqf32_vmpy_VsfVsf(x3, x3));
-        s[ih] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(q01, q23));
-    }
-    qsa_m_hsum_4x_sf(&s[0], &s[1], &s[2], &s[3]);
-    const float inv_n = 1.0f / 128.0f;
-    float ir[4];
-    for (uint32_t ih = 0u; ih < 4u; ih++) ir[ih] = 1.0f / sqrtf(qsa_m_vextract_f32(s[ih], 0) * inv_n + eps);
-    #pragma clang loop unroll(disable)
-    for (uint32_t ih = 0u; ih < 4u; ih++) {
-        const float *xh = src + (size_t)ih * 128u;
-        float       *dh = dst + (size_t)ih * 128u;
-        const HVX_Vector vr = qsa_m_vsplat_f32(ir[ih]);
-        *(qsa_m_hvx_u_t *)(dh +  0u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh +  0u), vr), w0);
-        *(qsa_m_hvx_u_t *)(dh + 32u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh + 32u), vr), w1);
-        *(qsa_m_hvx_u_t *)(dh + 64u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh + 64u), vr), w2);
-        *(qsa_m_hvx_u_t *)(dh + 96u) = qsa_m_vmpy_sf(qsa_m_vmpy_sf(*(const qsa_m_hvx_u_t *)(xh + 96u), vr), w3);
-    }
 }
 
 static __attribute__((noinline)) void t_rmsnorm_4h_128_scalar(
@@ -191,30 +122,6 @@ static __attribute__((noinline)) void t_rmsnorm_4h_128_scalar(
             float wd = w ? (plus_one ? (w[d] + 1.0f) : w[d]) : 1.0f;
             dh[d] = (xh[d] * ir) * wd;
         }
-    }
-}
-
-static __attribute__((noinline)) void t_hc_mix4_128_hvx(
-        float * restrict dst128, const float * restrict hn_t_d0, const float * restrict sig4x128) {
-    const HVX_Vector *s0 = (const HVX_Vector *)(sig4x128 +   0u);
-    const HVX_Vector *s1 = (const HVX_Vector *)(sig4x128 + 128u);
-    const HVX_Vector *s2 = (const HVX_Vector *)(sig4x128 + 256u);
-    const HVX_Vector *s3 = (const HVX_Vector *)(sig4x128 + 384u);
-    const HVX_Vector *h0 = (const HVX_Vector *)(hn_t_d0  +    0u);
-    const HVX_Vector *h1 = (const HVX_Vector *)(hn_t_d0  + 2048u);
-    const HVX_Vector *h2 = (const HVX_Vector *)(hn_t_d0  + 4096u);
-    const HVX_Vector *h3 = (const HVX_Vector *)(hn_t_d0  + 6144u);
-    HVX_Vector       *dv = (HVX_Vector *)dst128;
-    const HVX_Vector  vq    = Q6_V_vsplat_R((int32_t)0x3E800000u);
-    const HVX_Vector  vq_qf = Q6_Vqf32_vadd_VsfVsf(vq, Q6_V_vzero());
-    #pragma unroll
-    for (uint32_t V = 0u; V < 4u; V++) {
-        HVX_Vector p01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0[V], h0[V]),
-                                                 Q6_Vqf32_vmpy_VsfVsf(s1[V], h1[V]));
-        HVX_Vector p23 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s2[V], h2[V]),
-                                                 Q6_Vqf32_vmpy_VsfVsf(s3[V], h3[V]));
-        HVX_Vector sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(p01, p23);
-        dv[V] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(sum_qf, vq_qf));
     }
 }
 
@@ -372,30 +279,33 @@ int main(void) {
         unsigned long long cyc_s = (hexagon_sim_read_pcycles() - c0) / 32ULL;
 
         c0 = hexagon_sim_read_pcycles();
-        for (int it = 0; it < 32; it++) t_f32_to_bf16_128_hvx(dh, src);
+        for (int it = 0; it < 32; it++) q4_qsa_f32_to_bf16_128_pub(dh, src);
         unsigned long long cyc_h = (hexagon_sim_read_pcycles() - c0) / 32ULL;
 
         int diffs = 0;
         for (uint32_t i = 0u; i < 128u; i++) if (dh[i] != ds[i]) diffs++;
-        int ok = (diffs == 0 && cyc_h < cyc_s);
-        printf("[T1-BF16]   qsa_f32_to_bf16_128: bit_diffs=%d/128 scalar=%llu HVX=%llu (%.2fx) %s\n",
+        int ok = (diffs == 0 && cyc_h * 5ULL < cyc_s);
+        printf("[T1-BF16]   LIVE qsa_f32_to_bf16_128: bit_diffs=%d/128 scalar=%llu HVX=%llu (%.2fx) %s\n",
                diffs, cyc_s, cyc_h, (double)cyc_s / (double)(cyc_h ? cyc_h : 1ULL), ok ? "PASS" : "FAIL");
         if (!ok) fails++;
     }
 
-    /* T2: qsa_idx_rmsnorm_4h_128_hvx vs 4x scalar */
-    for (int p1 = 0; p1 <= 1; p1++) {
+    /* T2: LIVE qsa_idx_rmsnorm_4h_128_hvx (compiled qsa_attn.o!) vs 4x scalar (p1=0, p1=1, iqnw=NULL) */
+    for (int mode = 0; mode < 3; mode++) {
+        const int p1 = (mode == 1) ? 1 : 0;
+        const int use_null_w = (mode == 2) ? 1 : 0;
         float src[512] __attribute__((aligned(128))), w[128] __attribute__((aligned(128)));
         float dh[512] __attribute__((aligned(128))), ds[512] __attribute__((aligned(128)));
         for (uint32_t i = 0u; i < 512u; i++) src[i] = rng_f32(-3.0f, 3.0f);
         for (uint32_t i = 0u; i < 128u; i++) w[i]   = rng_f32(-0.5f, 1.5f);
+        const float *wp = use_null_w ? NULL : w;
 
         unsigned long long c0 = hexagon_sim_read_pcycles();
-        for (int it = 0; it < 16; it++) t_rmsnorm_4h_128_scalar(ds, src, w, 1e-6f, p1);
+        for (int it = 0; it < 16; it++) t_rmsnorm_4h_128_scalar(ds, src, wp, 1e-6f, p1);
         unsigned long long cyc_s = (hexagon_sim_read_pcycles() - c0) / 16ULL;
 
         c0 = hexagon_sim_read_pcycles();
-        for (int it = 0; it < 16; it++) t_rmsnorm_4h_128_hvx(dh, src, w, 1e-6f, p1);
+        for (int it = 0; it < 16; it++) q4_qsa_idx_rmsnorm_4h_128_pub(dh, src, wp, 1e-6f, p1);
         unsigned long long cyc_h = (hexagon_sim_read_pcycles() - c0) / 16ULL;
 
         float merr = 0.0f;
@@ -403,16 +313,16 @@ int main(void) {
             float e = fabsf(dh[i] - ds[i]);
             if (e > merr) merr = e;
         }
-        int ok = (merr <= 3.0e-6f && cyc_h < cyc_s);
-        printf("[T2-RMS4H]  qsa_idx_rmsnorm_4h (p1=%d): max_err=%.2e scalar=%llu HVX=%llu (%.2fx) %s\n",
-               p1, merr, cyc_s, cyc_h, (double)cyc_s / (double)(cyc_h ? cyc_h : 1ULL), ok ? "PASS" : "FAIL");
+        int ok = (merr <= 3.0e-6f && cyc_h * 4ULL < cyc_s);
+        printf("[T2-RMS4H]  LIVE qsa_idx_rmsnorm_4h (p1=%d, null_w=%d): max_err=%.2e scalar=%llu HVX=%llu (%.2fx) %s\n",
+               p1, use_null_w, merr, cyc_s, cyc_h, (double)cyc_s / (double)(cyc_h ? cyc_h : 1ULL), ok ? "PASS" : "FAIL");
         if (!ok) fails++;
     }
 
     /* T3: Live qsa_tq_hvx_sidecar_gqa2_leaf (Q6_Wsf_vmpyacc_WsfVhfVhf) */
     fails += test_sidecar_vmpyacc_ab();
 
-    /* T4: q4_hc_plain8_mix4_128_hvx parity */
+    /* T4: LIVE q4_hc_plain8_mix4_128_hvx (compiled q4_engine.o!) parity */
     {
         static float hn[8192] __attribute__((aligned(128)));
         float sig[512] __attribute__((aligned(128)));
@@ -424,12 +334,12 @@ int main(void) {
                              sig[256u + d] * hn[4096u + d] + sig[384u + d] * hn[6144u + d]);
         }
         unsigned long long c0 = hexagon_sim_read_pcycles();
-        for (int it = 0; it < 32; it++) t_hc_mix4_128_hvx(dh, hn, sig);
+        for (int it = 0; it < 32; it++) q4_hc_plain8_mix4_128_pub(dh, hn, sig);
         unsigned long long cyc = (hexagon_sim_read_pcycles() - c0) / 32ULL;
         float merr = 0.0f;
         for (uint32_t d = 0u; d < 128u; d++) { float e = fabsf(dh[d] - dr[d]); if (e > merr) merr = e; }
         int ok = (merr <= 1.0e-6f);
-        printf("[T4-HCMIX4] q4_hc_plain8_mix4_128_hvx: max_err=%.2e cyc=%llu %s\n", merr, cyc, ok ? "PASS" : "FAIL");
+        printf("[T4-HCMIX4] LIVE q4_hc_plain8_mix4_128_hvx: max_err=%.2e cyc=%llu %s\n", merr, cyc, ok ? "PASS" : "FAIL");
         if (!ok) fails++;
     }
 
