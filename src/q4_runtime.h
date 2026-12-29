@@ -3533,6 +3533,9 @@ typedef struct q4_dsp_sync_env {
     uint32_t              logical_max_ctx;
     /* #1047 Phase A: skip 10 MiB DFlash2 ring on suspend spill (df_ctx_len=0 rebuilds <1 ms) */
     bool                  skip_df_ring;
+    /* #303-1 (NG-QURT-DCINVA-FLUSH): flush+invalidate DSP dirty lines on state/KV slabs
+     * BEFORE Host writes DDR during q4_dsp_sync_import_state(). */
+    bool                  pre_import_dsp_flush;
 } q4_dsp_sync_env_t;
 
 int          q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
@@ -5998,6 +6001,20 @@ int      q4_dsp_agent_resume_layer(q4_engine_t *eng,
                                    uint64_t hidden_out_va,
                                    uint64_t out_tokens_va,
                                    q4_cpl_t *out_cpl);
+int      q4_dsp_agent_resume_layer_ex(q4_engine_t *eng,
+                                      uint32_t slot_id,
+                                      const void *slot_or_mreq_opt,
+                                      bool is_microbatch,
+                                      uint32_t batch_k,
+                                      uint32_t pos_start,
+                                      uint32_t end_layer,
+                                      uint32_t step_flags,
+                                      uint64_t extra_arg7,
+                                      uint64_t ple_emb_va,
+                                      uint64_t logits_out_va,
+                                      uint64_t hidden_out_va,
+                                      uint64_t out_tokens_va,
+                                      q4_cpl_t *out_cpl);
 int      q4_dsp_agent_forward_bound(q4_engine_t *eng,
                                     uint32_t batch_k,
                                     uint32_t pos_start,

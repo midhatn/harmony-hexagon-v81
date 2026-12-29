@@ -1092,10 +1092,18 @@ typedef struct q4_engine_ctx_s {
         uint8_t               saved_legacy_valid;
         uint32_t              last_layer;
         q4_qsa_idx_state_t    saved_legacy_idx[Q4_QSA_LAYERS + 1u];
+        uint32_t              saved_legacy_qsa_evicted[Q4_QSA_LAYERS + 1u];
+        uint32_t              saved_legacy_gdn_l2_dirty;
+        uint32_t              saved_legacy_gdn_dma_written;
+        uint32_t              saved_legacy_gdn_f16_packed;
+        uint32_t              saved_legacy_gdn_f16_banned;
+        q4_state_desc_t       saved_legacy_state;
         q4_verify_shadow_t    slot_shadow[Q4_AGENT_MAX_SLOTS];
         q4_verify_shadow_t    saved_legacy_shadow;
         float                *mb_scratch;     /* [cap_k * (8192 + 4160 + 4096)] lazy microbatch scratch */
     } agent_rt;
+    /* Sticky first non-OK sub-megakernel barrier error captured by void-returning helpers (#303-7). */
+    int                     submk_err;
     /* EG-B5: Optional Q4DY DFly2 zero-KV QSA drafter runtime (0 B heap when unloaded!). */
     q4_dfly2_rt_t           dfly2;
     /* v4.1 GAP-6: Live On-DSP CECAR + Card-3 Primal-Dual LRU + ACE Eq. 4 MoE policy
@@ -1210,8 +1218,19 @@ int  q4_engine_init(q4_engine_ctx_t *ctx, q4_dsp_session_t *sess,
                     q4_miss_mailbox_t *miss_mb, uint32_t max_batch_k);
 void q4_engine_destroy(q4_engine_ctx_t *ctx);
 int  q4_engine_reset_state(q4_engine_ctx_t *ctx);
+int  q4_engine_release_state_for_import(q4_engine_ctx_t *ctx,
+                                        uint32_t import_sl,
+                                        uint32_t import_msl,
+                                        void *aux_ptr,
+                                        size_t aux_cap);
 int  q4_engine_sync_state(q4_engine_ctx_t *ctx, uint32_t dir,
                           void *aux_ptr, size_t aux_cap, uint32_t *out_written);
+
+static inline void q4_ctx_record_submk_err(q4_engine_ctx_t *ctx, int berr) {
+    if (ctx && berr != Q4_OK && ctx->submk_err == Q4_OK) {
+        ctx->submk_err = berr;
+    }
+}
 int  q4_engine_q4pc_slot_op(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);
 /* Wave 4E (W4E-3): Phase 3 Parallel Multi-Agent Core (opcodes 40, 41, 42 against q4_agent_pool.h). */
 int  q4_engine_agent_slot_bind(q4_engine_ctx_t *ctx, const q4_cmd_t *cmd, q4_cpl_t *cpl);

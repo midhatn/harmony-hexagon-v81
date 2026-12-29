@@ -5120,11 +5120,9 @@ q4_hvx_dot_scale_t32_w2_2048_tile_v81:
 {
     v0  = vmem(r2+#0)                  /* xsum[0..31] */
     v26 = vsplat(r12)                  /* 0x03 mask */
-    r13 = ##0x3C003C00                 /* 1.0h for native widening vmpy.hf */
 }
 {
     v28 = vmem(r3+#0)                  /* xd[0..31] hoisted ONCE per tile! */
-    v29 = vsplat(r13)                  /* 1.0h hoisted ONCE per tile! */
     v27.w = vadd(v0.w, v0.w)           /* 2 * xsum */
 }
 {
@@ -5156,11 +5154,36 @@ q4_hvx_dot_scale_t32_w2_2048_tile_v81:
 { v5:4 = vdeal(v2, v0, r7) }
 { v7:6 = vdeal(v3, v1, r7); v4.w = vadd(v4.w, v4.w); v5.w = vadd(v5.w, v5.w) }
 { v6.w = vadd(v6.w, v6.w);  v7.w = vadd(v7.w, v7.w); v4.w = vsub(v4.w, v27.w); v5.w = vsub(v5.w, v27.w) }
-{ v6.w = vsub(v6.w, v27.w); v7.w = vsub(v7.w, v27.w); v30.h = vshuff(v30.h); v4.sf = v4.w }
-{ v9:8.qf32 = vmpy(v30.hf, v29.hf); v5.sf = v5.w; v6.sf = v6.w }
-{ v31.h = vshuff(v31.h); v7.sf = v7.w }
-{ v11:10.qf32 = vmpy(v31.hf, v29.hf); v8.sf = v8.qf32; v9.sf = v9.qf32 }
-{ v8.qf32  = vmpy(v8.sf,  v28.sf); v10.sf = v10.qf32; v11.sf = v11.qf32 }
+{ v6.w = vsub(v6.w, v27.w); v7.w = vsub(v7.w, v27.w); r10 = ##0x00008000 }
+{ v4.sf = v4.w; v5.sf = v5.w; r11 = ##0x00007FFF }
+{ v6.sf = v6.w; v7.sf = v7.w; r12 = ##0x00000400 }
+{ v16 = vsplat(r10); r13 = ##0x0001C000; r8 = #16 }
+{ v17 = vsplat(r11); r14 = ##0x3F000000; r9 = #13 }
+{ v18 = vsplat(r12) }
+{ v19 = vsplat(r13) }
+{ v20 = vsplat(r14) }
+{ v13:12.uw = vzxt(v30.uh) }
+{ v15:14.uw = vzxt(v31.uh) }
+{ v9:8 = vshuff(v13, v12, r6) }
+{ v11:10 = vshuff(v15, v14, r6) }
+    /* Exact 0-ULP non-FTZ IEEE-754 FP16->FP32 decode (NG-ISA-11b: Sterbenz 0.5f, preserves all 2,046 subnormals!) */
+{ v21 = vand(v8, v16); v22 = vand(v8, v17); v25 = vand(v9, v16); v30 = vand(v9, v17) }
+{ q0 = vcmp.gt(v18.w, v22.w); q1 = vcmp.gt(v18.w, v30.w); v21.w = vasl(v21.w, r8); v25.w = vasl(v25.w, r8) }
+{ v23.w = vadd(v22.w, v19.w); v31.w = vadd(v30.w, v19.w); v24 = vor(v22, v20); v29 = vor(v30, v20) }
+{ v23.w = vasl(v23.w, r9); v31.w = vasl(v31.w, r9) }
+{ v24.qf32 = vsub(v24.sf, v20.sf); v29.qf32 = vsub(v29.sf, v20.sf) }
+{ v24.sf = v24.qf32; v29.sf = v29.qf32 }
+{ v8 = vmux(q0, v24, v23); v9 = vmux(q1, v29, v31) }
+{ v8 = vor(v8, v21); v9 = vor(v9, v25) }
+{ v21 = vand(v10, v16); v22 = vand(v10, v17); v25 = vand(v11, v16); v30 = vand(v11, v17) }
+{ q0 = vcmp.gt(v18.w, v22.w); q1 = vcmp.gt(v18.w, v30.w); v21.w = vasl(v21.w, r8); v25.w = vasl(v25.w, r8) }
+{ v23.w = vadd(v22.w, v19.w); v31.w = vadd(v30.w, v19.w); v24 = vor(v22, v20); v29 = vor(v30, v20) }
+{ v23.w = vasl(v23.w, r9); v31.w = vasl(v31.w, r9) }
+{ v24.qf32 = vsub(v24.sf, v20.sf); v29.qf32 = vsub(v29.sf, v20.sf) }
+{ v24.sf = v24.qf32; v29.sf = v29.qf32 }
+{ v10 = vmux(q0, v24, v23); v11 = vmux(q1, v29, v31) }
+{ v10 = vor(v10, v21); v11 = vor(v11, v25) }
+{ v8.qf32  = vmpy(v8.sf,  v28.sf) }
 { v9.qf32  = vmpy(v9.sf,  v28.sf); v8.sf  = v8.qf32 }
 { v10.qf32 = vmpy(v10.sf, v28.sf); v9.sf  = v9.qf32 }
 { v11.qf32 = vmpy(v11.sf, v28.sf); v10.sf = v10.qf32 }

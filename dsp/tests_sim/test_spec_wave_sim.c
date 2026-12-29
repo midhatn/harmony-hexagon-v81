@@ -466,9 +466,11 @@ int main(void) {
     printf("=== Hexagon Simulator V8 Spec-Wave Verification Suite ===\n");
 
     /* 1. ILP32 ABI parity check */
-    SIM_CHECK(sizeof(q4_wave_shm_t) == 5632u, "ILP32 sizeof(q4_wave_shm_t) == 5632");
+    SIM_CHECK(sizeof(q4_wave_shm_t) == 5760u, "ILP32 sizeof(q4_wave_shm_t) == 5760");
     SIM_CHECK(sizeof(q4_wave_result_t) == 640u, "ILP32 sizeof(q4_wave_result_t) == 640");
-    SIM_CHECK(sizeof(q4_wave_ctrl_t) == 128u, "ILP32 sizeof(q4_wave_ctrl_t) == 128");
+    SIM_CHECK(sizeof(q4_wave_ctrl_t) == 256u, "ILP32 sizeof(q4_wave_ctrl_t) == 256");
+    SIM_CHECK(offsetof(q4_wave_ctrl_t, dsp_active_step) == 128u, "ILP32 dsp_active_step @ 128");
+    SIM_CHECK(offsetof(q4_wave_ctrl_t, dsp_state) == 132u, "ILP32 dsp_state @ 132");
     SIM_CHECK(sizeof(q4_wave_spsc_ring_t) == 4352u, "ILP32 sizeof(q4_wave_spsc_ring_t) == 4352");
 
     /* 2. Deterministic xoshiro128** golden self-consistency */

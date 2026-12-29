@@ -39309,6 +39309,130 @@ static void test_v41_297_df2_sink_kv_ring_fixes(void) {
     }
 }
 
+typedef struct {
+    uint8_t *st_slab;
+    size_t   st_slab_len;
+    uint32_t pre_release_calls;
+    uint32_t import_calls;
+    uint8_t  seen_pre_release_byte;
+    uint8_t  seen_import_byte;
+    bool     fail_pre_release;
+} test_303_1_sync_ctx_t;
+
+static int test_303_1_sync_submit(void *vctx, const q4_cmd_t *cmd,
+                                  q4_cpl_t *out_cpl, uint64_t timeout_ms) {
+    (void)timeout_ms;
+    test_303_1_sync_ctx_t *mc = (test_303_1_sync_ctx_t *)vctx;
+    if (out_cpl) {
+        memset(out_cpl, 0, sizeof(*out_cpl));
+        out_cpl->status = Q4_OK;
+    }
+    if (!cmd || cmd->opcode != Q4_OP_SYNC_STATE) return Q4_ERR_BAD_OPCODE;
+    if (cmd->arg[0] == 0ULL && (cmd->arg[2] & 1ULL) != 0ULL) {
+        mc->pre_release_calls++;
+        if (mc->st_slab && mc->st_slab_len > 0u) {
+            mc->seen_pre_release_byte = mc->st_slab[0];
+        }
+        if (mc->fail_pre_release) {
+            if (out_cpl) out_cpl->status = Q4_ERR_INTERNAL;
+            return Q4_ERR_INTERNAL;
+        }
+        return Q4_OK;
+    }
+    if (cmd->arg[0] == 1ULL) {
+        mc->import_calls++;
+        if (mc->st_slab && mc->st_slab_len > 0u) {
+            mc->seen_import_byte = mc->st_slab[0];
+        }
+        return Q4_OK;
+    }
+    return Q4_OK;
+}
+
+static void test_v42_299_303_regressions(void) {
+    printf("\n--- #299/#303 Host Bridge & Agent Resume Regressions ---\n");
+
+    /* 1. #303-1: pre_import_dsp_flush submits Q4_OP_SYNC_STATE(dir=0, arg[2]=1) BEFORE
+     *    Host mutates any DMA-BUF slab byte, and fails closed without mutating slabs on error! */
+    {
+        const uint32_t rc = 256u;
+        const size_t gs_b = (size_t)Q4_GDN_LAYERS * Q4_GDN_HEADS_V * Q4_GDN_HEAD_DIM * Q4_GDN_HEAD_DIM * sizeof(float);
+        const size_t gc_b = (size_t)Q4_GDN_LAYERS * (Q4_GDN_CONV_KERNEL - 1u) * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t pc_b = (size_t)Q4_PLE_CONV_HIST * Q4_GDN_QKV_DIM * sizeof(float);
+        const size_t st_b = gs_b + gc_b + pc_b + 4096u;
+        uint8_t *kv_slab  = (uint8_t *)calloc(1u, 65536u);
+        uint8_t *st_slab  = (uint8_t *)calloc(1u, st_b);
+        uint8_t *aux_scr  = (uint8_t *)calloc(1u, 4096u);
+        q4_ipc_ring_t *ring = (q4_ipc_ring_t *)test_aligned_calloc(_Alignof(q4_ipc_ring_t), sizeof(*ring));
+        CHECK(kv_slab && st_slab && aux_scr && ring, "#303-1 alloc pre-import release slabs");
+        if (kv_slab && st_slab && aux_scr && ring) {
+            const uint64_t kv_va0 = 0x10000000ULL, st_va0 = 0x20000000ULL, ax_va0 = 0x30000000ULL;
+            ring->state.gdn_s_vaddr         = st_va0;
+            ring->state.gdn_conv_vaddr      = st_va0 + gs_b;
+            ring->state.ple_conv_hist_vaddr = st_va0 + gs_b + gc_b;
+            ring->state.max_ctx_len         = rc;
+            ring->state.kv_format           = Q4_KV_FMT_K8V4_G64;
+            ring->state.gdn_state_dtype     = Q4_GDN_STATE_DTYPE_FP32;
+
+            test_303_1_sync_ctx_t mc;
+            memset(&mc, 0, sizeof(mc));
+            mc.st_slab     = st_slab;
+            mc.st_slab_len = st_b;
+
+            q4_dsp_sync_env_t senv;
+            memset(&senv, 0, sizeof(senv));
+            senv.ring                 = ring;
+            senv.submit_fn            = test_303_1_sync_submit;
+            senv.submit_ctx           = &mc;
+            senv.kv_slab_host         = kv_slab; senv.kv_slab_dsp_va    = kv_va0; senv.kv_slab_bytes    = 65536u; senv.kv_slab_fd    = -1;
+            senv.state_slab_host      = st_slab; senv.state_slab_dsp_va = st_va0; senv.state_slab_bytes = st_b;   senv.state_slab_fd = -1;
+            senv.aux_scratch_host     = aux_scr; senv.aux_scratch_dsp_va = ax_va0; senv.aux_scratch_bytes = 4096u; senv.aux_scratch_fd = -1;
+            senv.res_ctx_len          = rc;
+            senv.no_dmabuf_sync       = true;
+            senv.pre_import_dsp_flush = true;
+
+            /* Export a valid snapshot (including valid q4_dsp_pc_aux_hdr_t), then import! */
+            st_slab[0] = 0x7Bu;
+            q4_prefix_state_t snap;
+            memset(&snap, 0, sizeof(snap));
+            int erc = q4_dsp_sync_export_state(&senv, &snap);
+            CHECK(erc == 0 && snap.gdn_s_data != NULL && snap.aux_data != NULL,
+                  "#303-1 export valid snapshot for pre-import release test");
+            if (erc == 0) {
+                st_slab[0]           = 0x2Au;
+                mc.pre_release_calls = 0u;
+                mc.import_calls      = 0u;
+
+                int irc = q4_dsp_sync_import_state(&senv, &snap, NULL, NULL);
+                CHECK(irc == 0 && mc.pre_release_calls == 1u && mc.import_calls == 1u &&
+                      mc.seen_pre_release_byte == 0x2Au && mc.seen_import_byte == 0x7Bu &&
+                      st_slab[0] == 0x7Bu,
+                      "#303-1 pre_import_dsp_flush runs Q4_OP_SYNC_STATE(dir=0,arg2=1) BEFORE Host overwrites slab");
+
+                /* Fail-closed: if pre-import release fails, slab MUST NOT be mutated! */
+                st_slab[0]          = 0x44u;
+                mc.fail_pre_release = true;
+                mc.import_calls     = 0u;
+                int frc = q4_dsp_sync_import_state(&senv, &snap, NULL, NULL);
+                CHECK(frc != 0 && mc.import_calls == 0u && st_slab[0] == 0x44u,
+                      "#303-1 pre_import_dsp_flush failure aborts import before mutating slabs");
+            }
+            q4_prefix_state_free(&snap);
+        }
+        free(ring); free(aux_scr); free(st_slab); free(kv_slab);
+    }
+
+    /* 2. #303-5: q4_dsp_agent_resume_layer_ex / q4_agent_pool_dsp_resume_slot_ex API validation */
+    {
+        CHECK(q4_dsp_agent_resume_layer_ex(NULL, 0u, NULL, false, 1u, 0u, 0u, 0u,
+                                           2ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == Q4_ERR_INVALID_ARG,
+              "#303-5 q4_dsp_agent_resume_layer_ex rejects NULL eng fail-closed");
+        CHECK(q4_agent_pool_dsp_resume_slot_ex(NULL, NULL, 0u, 0u,
+                                               2ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == Q4_ERR_INVALID_ARG,
+              "#303-5 q4_agent_pool_dsp_resume_slot_ex rejects NULL pool/eng fail-closed");
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== q4-npu host runtime unit tests (canonical ABI v1) ===\n");
@@ -39428,6 +39552,7 @@ int main(void) {
     test_v41_g10a_slru_q4ep_and_ghost();
     test_v41_speed_bomb_d_lookahead_and_io();
     test_v41_297_df2_sink_kv_ring_fixes();
+    test_v42_299_303_regressions();
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&

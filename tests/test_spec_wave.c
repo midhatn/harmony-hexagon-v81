@@ -58,14 +58,18 @@ static int g_fail = 0;
  * ========================================================================= */
 static void test_abi_and_rng(void) {
     CHECK(Q4_OP_AUTONOMOUS_SPEC_WAVE == 34u, "opcode Q4_OP_AUTONOMOUS_SPEC_WAVE == 34");
+    CHECK(Q4_SPEC_WAVE_ABI_VERSION == 0x00010001u, "ABI version bumped for split ctrl cachelines");
     CHECK(sizeof(q4_xoshiro128ss_t) == 16u, "xoshiro128ss == 16 B");
-    CHECK(sizeof(q4_wave_ctrl_t) == 128u, "ctrl == 128 B");
+    CHECK(sizeof(q4_wave_ctrl_t) == 256u, "ctrl == 256 B (2 isolated cachelines)");
+    CHECK(offsetof(q4_wave_ctrl_t, host_preempt) < 128u, "host_preempt on Host-owned cacheline 0");
+    CHECK(offsetof(q4_wave_ctrl_t, dsp_active_step) == 128u, "dsp_active_step on DSP-owned cacheline 1");
+    CHECK(offsetof(q4_wave_ctrl_t, dsp_state) == 132u, "dsp_state on DSP-owned cacheline 1");
     CHECK(sizeof(q4_wave_sample_cfg_t) == 128u, "sample_cfg == 128 B");
     CHECK(sizeof(q4_wave_dspark_cfg_t) == 64u, "dspark_cfg == 64 B");
     CHECK(sizeof(q4_wave_ple_mailbox_t) == 256u, "ple_mb == 256 B");
     CHECK(sizeof(q4_wave_spsc_ring_t) == 4352u, "spsc == 4352 B");
     CHECK(sizeof(q4_wave_result_t) == 640u, "result == 640 B");
-    CHECK(sizeof(q4_wave_shm_t) == 5632u, "shm == 5632 B");
+    CHECK(sizeof(q4_wave_shm_t) == 5760u, "shm == 5760 B");
 
     q4_xoshiro128ss_t r1, r2, r3;
     q4_xoshiro128ss_seed(&r1, 0x123456789ABCDEF0ULL, 1u, 0u);
@@ -1126,6 +1130,192 @@ static void test_exact_tree_verification_zero_tvd(void) {
           "OOV child token never mutates p_res (preserves exact 50/50 target distribution)");
 }
 
+typedef struct {
+    mock_backend_t *mb;
+    uint32_t        uniform_logits;
+    uint32_t        return_preempted_on_verify;
+    uint32_t        ple_expected_seq;
+    uint32_t        seen_ple_seq;
+} mock_299_ctx_t;
+
+static int mock_299_verify(void *user, const int32_t *tokens_k, uint32_t k,
+                           uint32_t seq_pos, uint32_t vocab_size, float *out_logits_k,
+                           uint32_t *out_miss_layer, uint32_t *out_miss_expert,
+                           uint32_t *out_cold_misses) {
+    mock_299_ctx_t *mc = (mock_299_ctx_t *)user;
+    mc->seen_ple_seq = mc->ple_expected_seq;
+    if (mc->return_preempted_on_verify) {
+        *out_cold_misses = 0u;
+        return Q4_WAVE_VERIFY_PREEMPTED;
+    }
+    if (mc->uniform_logits) {
+        mc->mb->last_verify_k = k;
+        mc->mb->fake_us += mc->mb->us_per_step;
+        mc->mb->fake_pcycles += 5000000ULL;
+        *out_cold_misses = 0u;
+        for (uint32_t i = 0u; i < k; ++i) {
+            float *row = out_logits_k + (size_t)i * (size_t)vocab_size;
+            for (uint32_t v = 0u; v < vocab_size; ++v) {
+                row[v] = (v >= 1u && v < vocab_size - 4u) ? 0.0f : -50.0f;
+            }
+        }
+        return Q4_WAVE_VERIFY_OK;
+    }
+    return mock_verify_trunk(mc->mb, tokens_k, k, seq_pos, vocab_size, out_logits_k,
+                             out_miss_layer, out_miss_expert, out_cold_misses);
+}
+
+static int mock_299_draft_s1(void *user, int32_t a, uint32_t sp, uint32_t md, uint32_t v,
+                             uint64_t ss, int32_t *dt, float *dc, float *qp, int *hq) {
+    return mock_draft_stage1(((mock_299_ctx_t *)user)->mb, a, sp, md, v, ss, dt, dc, qp, hq);
+}
+static int mock_299_draft_s2(void *user, int32_t a, uint32_t sp, uint32_t md, uint32_t v,
+                             uint64_t ss, int32_t *dt, float *dc, float *qp, int *hq) {
+    return mock_draft_stage2(((mock_299_ctx_t *)user)->mb, a, sp, md, v, ss, dt, dc, qp, hq);
+}
+static int mock_299_commit(void *user, uint32_t sp, uint32_t nk, int32_t na) {
+    return mock_commit_rollback(((mock_299_ctx_t *)user)->mb, sp, nk, na);
+}
+static uint64_t mock_299_now(void *user) {
+    mock_backend_t *mb = ((mock_299_ctx_t *)user)->mb;
+    mb->fake_us += 100ULL;
+    return mb->fake_us;
+}
+static uint64_t mock_299_pcyc(void *user) {
+    return ((mock_299_ctx_t *)user)->mb->fake_pcycles;
+}
+
+static void test_299_hardening_regressions(void) {
+    const uint32_t V = 128u;
+    float *logits_buf = (float *)calloc((size_t)Q4_SPEC_WAVE_MAX_K * V, sizeof(float));
+    float *p_tmp = (float *)calloc(V, sizeof(float));
+    q4_wave_shm_t *shm = (q4_wave_shm_t *)calloc(1u, sizeof(q4_wave_shm_t));
+    CHECK(logits_buf && p_tmp && shm, "#299 alloc regression buffers");
+    if (!logits_buf || !p_tmp || !shm) {
+        free(logits_buf); free(p_tmp); free(shm);
+        return;
+    }
+
+    q4_wave_scratch_t scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    scratch.vocab_cap = V;
+    scratch.target_logits = logits_buf;
+    scratch.p_probs_tmp = p_tmp;
+
+    q4_wave_host_ctx_t hctx;
+    CHECK(q4_wave_host_init(&hctx, V, true, 3.5f) == Q4_WAVE_OK, "#299 host init OK");
+
+    /* #299-1: Coupled Gumbel-Max with base_seed == 0 MUST use eff_base_seed (varies across ticks!) */
+    q4_wave_sample_cfg_t scfg;
+    q4_wave_sample_cfg_default(&scfg, V);
+    scfg.mode = (uint32_t)Q4_WAVE_SAMPLE_COUPLED_GUMBEL;
+    scfg.temperature = 1.0f;
+    scfg.top_p = 1.0f;
+    scfg.top_k = 0u;
+    scfg.min_p = 0.0f;
+    scfg.eos_token_id = V - 1u;
+    CHECK(q4_wave_host_set_sampling(&hctx, &scfg) == Q4_WAVE_OK, "#299-1 set coupled gumbel OK");
+
+    mock_backend_t mb;
+    mock_299_ctx_t mc;
+    q4_spec_wave_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.draft_stage1 = mock_299_draft_s1;
+    ops.draft_stage2 = mock_299_draft_s2;
+    ops.verify_trunk = mock_299_verify;
+    ops.commit_rollback = mock_299_commit;
+    ops.now_us = mock_299_now;
+    ops.read_pcycles = mock_299_pcyc;
+
+    int32_t run_toks[2][16];
+    uint32_t run_n[2] = { 0u, 0u };
+    for (int r = 0; r < 2; ++r) {
+        init_mock_backend(&mb, V);
+        mb.fake_us = 1000000ULL + (uint64_t)r * 777777ULL;
+        mb.fake_pcycles = 9000000ULL + (uint64_t)r * 31415926ULL;
+        memset(&mc, 0, sizeof(mc));
+        mc.mb = &mb;
+        mc.uniform_logits = 1u;
+        hctx.next_wave_id = 42u; /* Identical wave_id, base_seed == 0 -> must still differ! */
+        CHECK(q4_wave_host_prepare_wave(&hctx, shm, 5, 100u, 4u, 32u, 0ULL) == Q4_WAVE_OK,
+              "#299-1 prepare unseeded coupled gumbel wave");
+        CHECK(q4_spec_wave_execute(shm, &ops, &mc, &scratch) == Q4_WAVE_OK,
+              "#299-1 execute unseeded coupled gumbel wave");
+        q4_wave_spsc_entry_t dr[32];
+        uint32_t nd = 0u;
+        CHECK(q4_wave_host_reap_wave(&hctx, shm, dr, 32u, &nd) == Q4_WAVE_OK && nd >= 4u,
+              "#299-1 reap unseeded wave");
+        run_n[r] = (nd < 16u) ? nd : 16u;
+        for (uint32_t i = 0u; i < run_n[r]; ++i) run_toks[r][i] = dr[i].token_id;
+    }
+    bool differs = (run_n[0] != run_n[1]);
+    for (uint32_t i = 0u; !differs && i < run_n[0]; ++i) {
+        if (run_toks[0][i] != run_toks[1][i]) differs = true;
+    }
+    CHECK(differs, "#299-1 Coupled Gumbel with base_seed==0 varies across runtime entropy ticks (not locked to 0ULL)");
+
+    /* #299-2: ops.max_verify_k_cap clamps effective verify_k WITHOUT mutating shm->dspark_cfg */
+    scfg.mode = (uint32_t)Q4_WAVE_SAMPLE_GREEDY;
+    scfg.temperature = 0.0f;
+    CHECK(q4_wave_host_set_sampling(&hctx, &scfg) == Q4_WAVE_OK, "#299-2 set greedy OK");
+    init_mock_backend(&mb, V);
+    memset(&mc, 0, sizeof(mc));
+    mc.mb = &mb;
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 5, 200u, 2u, 32u, 0x2992ULL) == Q4_WAVE_OK,
+          "#299-2 prepare max_verify_k_cap wave");
+    const q4_wave_dspark_cfg_t orig_dcfg = shm->dspark_cfg;
+    ops.max_verify_k_cap = 4u;
+    ops.require_ple_sync = 1u;
+    ops.out_ple_expected_seq = &mc.ple_expected_seq;
+    CHECK(q4_spec_wave_execute(shm, &ops, &mc, &scratch) == Q4_WAVE_OK, "#299-2 execute capped wave");
+    CHECK(mb.last_verify_k <= 4u && shm->result.traces[0].planned_k <= 4u,
+          "#299-2 ops.max_verify_k_cap clamps effective verify K to <= 4");
+    CHECK(memcmp(&shm->dspark_cfg, &orig_dcfg, sizeof(orig_dcfg)) == 0,
+          "#299-2 shm->dspark_cfg is NEVER mutated in place");
+    CHECK(mc.seen_ple_seq == 1u && atomic_load(&shm->ple_mb.req_seq) == 1u,
+          "#299-3 require_ple_sync posts monotonic req_seq==1 and exposes out_ple_expected_seq");
+    q4_wave_spsc_entry_t drained[64];
+    uint32_t n_dr = 0u;
+    CHECK(q4_wave_host_reap_wave(&hctx, shm, drained, 64u, &n_dr) == Q4_WAVE_OK, "#299-2 reap");
+
+    /* #299-3a: Unacked prior PLE request under require_ple_sync=1 fails closed on host_preempt (NO stale PLE) */
+    init_mock_backend(&mb, V);
+    memset(&mc, 0, sizeof(mc));
+    mc.mb = &mb;
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 5, 250u, 2u, 32u, 0x2993ULL) == Q4_WAVE_OK,
+          "#299-3a prepare unacked-PLE wave");
+    atomic_store_explicit(&shm->ple_mb.req_seq, 7u, memory_order_release);
+    atomic_store_explicit(&shm->ple_mb.ack_seq, 6u, memory_order_release);
+    /* Trigger deadline expiry in mock_299_now -> clean DEADLINE exit without advancing or running stale PLE! */
+    shm->ctrl.deadline_us = 200ULL;
+    CHECK(q4_spec_wave_execute(shm, &ops, &mc, &scratch) == Q4_WAVE_OK,
+          "#299-3a unacked PLE exits cleanly without fault");
+    CHECK(shm->result.exit_reason == Q4_WAVE_EXIT_DEADLINE &&
+              atomic_load(&shm->ctrl.dsp_state) == Q4_WAVE_DSP_EXITED &&
+              mc.seen_ple_seq == 0u && atomic_load(&shm->ple_mb.req_seq) == 7u,
+          "#299-3a never silently skips PLE post or invokes verify_trunk on stale PLE");
+
+    /* #299-3b: Q4_WAVE_VERIFY_PREEMPTED maps cleanly to Q4_WAVE_EXIT_PREEMPTED + Q4_WAVE_DSP_EXITED + Q4_WAVE_OK */
+    init_mock_backend(&mb, V);
+    memset(&mc, 0, sizeof(mc));
+    mc.mb = &mb;
+    mc.return_preempted_on_verify = 1u;
+    ops.require_ple_sync = 0u;
+    ops.out_ple_expected_seq = NULL;
+    ops.max_verify_k_cap = 0u;
+    CHECK(q4_wave_host_prepare_wave(&hctx, shm, 5, 300u, 2u, 32u, 0x2994ULL) == Q4_WAVE_OK,
+          "#299-3b prepare verify-preempted wave");
+    CHECK(q4_spec_wave_execute(shm, &ops, &mc, &scratch) == Q4_WAVE_OK,
+          "#299-3b Q4_WAVE_VERIFY_PREEMPTED returns Q4_WAVE_OK (not error)");
+    CHECK(shm->result.exit_reason == Q4_WAVE_EXIT_PREEMPTED &&
+              atomic_load(&shm->ctrl.dsp_state) == Q4_WAVE_DSP_EXITED,
+          "#299-3b maps Q4_WAVE_VERIFY_PREEMPTED to EXIT_PREEMPTED + DSP_EXITED (never FAULT)");
+
+    free(logits_buf);
+    free(p_tmp);
+    free(shm);
+}
+
 int main(void) {
     printf("=== Harmony V8 Spec-Wave Host C11 Verification Suite ===\n");
     test_abi_and_rng();
@@ -1137,6 +1327,7 @@ int main(void) {
     test_2d_footprint_and_mfd_scheduler();
     test_48k_l0_lut_cold_miss_branch_pruning();
     test_exact_tree_verification_zero_tvd();
+    test_299_hardening_regressions();
     printf("SPEC WAVE HOST SUMMARY: pass=%d fail=%d\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

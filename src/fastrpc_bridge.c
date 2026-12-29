@@ -17273,6 +17273,28 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
         }
     }
 
+    /* #303-1 (NG-QURT-DCINVA-FLUSH): Flush+invalidate any dirty Hexagon L1D/L2 cachelines
+     * covering the shared state/KV/aux DMA-BUF slabs BEFORE Host writes DDR. Otherwise the
+     * subsequent dir==1u QURT_MEM_CACHE_INVALIDATE (dcinva) would evict stale dirty DSP lines
+     * back over Host's imported state in DDR! */
+    if (env->pre_import_dsp_flush || env->kv_slab_fd >= 0 || env->state_slab_fd >= 0) {
+        q4_cmd_t rcmd;
+        q4_cpl_t rcpl;
+        memset(&rcmd, 0, sizeof(rcmd));
+        memset(&rcpl, 0, sizeof(rcpl));
+        rcmd.opcode    = Q4_OP_SYNC_STATE;
+        rcmd.arg[0]    = 0ULL; /* dir = 0 (pre-import DSP release when arg[2] & 1) */
+        rcmd.arg[1]    = (uint64_t)ah.q4ix_bytes;
+        rcmd.arg[2]    = 1ULL; /* Q4_SYNC_STATE_FLAG_PRE_IMPORT_RELEASE */
+        rcmd.arg[3]    = (uint64_t)sl;
+        rcmd.arg[4]    = (uint64_t)msl;
+        rcmd.aux_vaddr = (ah.q4ix_bytes > 0u) ? env->aux_scratch_dsp_va : 0ULL;
+        if (env->submit_fn(env->submit_ctx, &rcmd, &rcpl, 120000u) != Q4_OK) {
+            return -1;
+        }
+        q4_arm64_dsb_osh();
+    }
+
     /* Copy validated buffers into DMA-BUF slabs (and 4KVP cold spill pages if sl > rc - 64) */
     if (env->kv_spill) q4_kv_reset(env->kv_spill);
     if (kv_tot > 0ULL) {
@@ -17643,6 +17665,7 @@ int q4_engine_import_state(q4_engine_t *eng, const q4_prefix_state_t *state) {
         senv.no_dmabuf_sync     = eng->cfg.no_dmabuf_sync;
         senv.kv_spill           = eng->kv_spill;
         senv.logical_max_ctx    = eng->cfg.max_context;
+        senv.pre_import_dsp_flush = true;
         int32_t  last_tok = eng->last_token;
         uint32_t r_idx    = eng->r_trunk_last_idx;
         if (q4_dsp_sync_import_state(&senv, state, &last_tok, &r_idx) != 0) {
@@ -28385,18 +28408,20 @@ int q4_dsp_agent_microbatch(q4_engine_t *eng,
     return rc;
 }
 
-int q4_dsp_agent_resume_layer(q4_engine_t *eng,
-                              uint32_t slot_id,
-                              const void *slot_or_mreq_opt,
-                              bool is_microbatch,
-                              uint32_t batch_k,
-                              uint32_t pos_start,
-                              uint32_t end_layer,
-                              uint32_t step_flags,
-                              uint64_t logits_out_va,
-                              uint64_t hidden_out_va,
-                              uint64_t out_tokens_va,
-                              q4_cpl_t *out_cpl) {
+int q4_dsp_agent_resume_layer_ex(q4_engine_t *eng,
+                                 uint32_t slot_id,
+                                 const void *slot_or_mreq_opt,
+                                 bool is_microbatch,
+                                 uint32_t batch_k,
+                                 uint32_t pos_start,
+                                 uint32_t end_layer,
+                                 uint32_t step_flags,
+                                 uint64_t extra_arg7,
+                                 uint64_t ple_emb_va,
+                                 uint64_t logits_out_va,
+                                 uint64_t hidden_out_va,
+                                 uint64_t out_tokens_va,
+                                 q4_cpl_t *out_cpl) {
     if (!eng) return Q4_ERR_INVALID_ARG;
     if (!is_microbatch && slot_id >= Q4_AGENT_MAX_SLOTS) return Q4_ERR_INVALID_ARG;
 
@@ -28407,11 +28432,13 @@ int q4_dsp_agent_resume_layer(q4_engine_t *eng,
     cmd.batch_k          = batch_k;
     cmd.pos_start        = pos_start;
     cmd.end_layer        = (uint16_t)end_layer;
-    cmd.flags            = step_flags;
+    cmd.flags            = step_flags | (ple_emb_va != 0ULL ? Q4_STEP_FLAG_HAS_PLE_EMB : 0u);
     cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
+    cmd.ple_emb_vaddr    = ple_emb_va;
     cmd.logits_out_vaddr = logits_out_va;
     cmd.hidden_out_vaddr = hidden_out_va;
     cmd.out_tokens_vaddr = out_tokens_va;
+    cmd.arg[7]           = extra_arg7;
     if (eng->moe_top_k != eng->moe_k_train || eng->moe_norm_cal != Q4_MOE_CAL_OFF ||
         eng->moe_k_train != (uint8_t)Q4_TOP_K_EXPERTS) {
         cmd.moe_top_k    = eng->moe_top_k;
@@ -28489,6 +28516,24 @@ int q4_dsp_agent_resume_layer(q4_engine_t *eng,
     return rc;
 }
 
+int q4_dsp_agent_resume_layer(q4_engine_t *eng,
+                              uint32_t slot_id,
+                              const void *slot_or_mreq_opt,
+                              bool is_microbatch,
+                              uint32_t batch_k,
+                              uint32_t pos_start,
+                              uint32_t end_layer,
+                              uint32_t step_flags,
+                              uint64_t logits_out_va,
+                              uint64_t hidden_out_va,
+                              uint64_t out_tokens_va,
+                              q4_cpl_t *out_cpl) {
+    return q4_dsp_agent_resume_layer_ex(eng, slot_id, slot_or_mreq_opt, is_microbatch,
+                                        batch_k, pos_start, end_layer, step_flags,
+                                        0ULL, 0ULL,
+                                        logits_out_va, hidden_out_va, out_tokens_va, out_cpl);
+}
+
 int q4_dsp_agent_forward_bound(q4_engine_t *eng,
                                uint32_t batch_k,
                                uint32_t pos_start,
@@ -28507,7 +28552,8 @@ int q4_dsp_agent_forward_bound(q4_engine_t *eng,
     cmd.opcode           = Q4_OP_FORWARD_TRUNK;
     cmd.batch_k          = batch_k;
     cmd.pos_start        = pos_start;
-    cmd.flags            = step_flags | (eng->cfg.hmx_dense_low_m ? Q4_STEP_FLAG_HMX_DENSE_LOW_M : 0u);
+    cmd.flags            = step_flags | (eng->cfg.hmx_dense_low_m ? Q4_STEP_FLAG_HMX_DENSE_LOW_M : 0u) |
+                           (ple_emb_va != 0ULL ? Q4_STEP_FLAG_HAS_PLE_EMB : 0u);
     cmd.accel_mask       = Q4_ACCEL_NPU_DEFAULT;
     cmd.tokens_vaddr     = tokens_va;
     cmd.embd_in_vaddr    = embd_in_va;
