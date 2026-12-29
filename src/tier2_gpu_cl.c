@@ -34,6 +34,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +77,9 @@ typedef void     *qcl_event;
 
 #define QCL_CONTEXT_PLATFORM            0x1084
 #define QCL_CONTEXT_PERF_HINT_QCOM      0x40C2  /* cl_qcom_perf_hint */
-#define QCL_PERF_HINT_HIGH_QCOM         0x40C3
+#define QCL_PERF_HINT_HIGH_QCOM         0x40C3u
+#define QCL_PERF_HINT_NORMAL_QCOM       0x40C4u
+#define QCL_PERF_HINT_LOW_QCOM          0x40C5u
 #define QCL_CONTEXT_PRIORITY_HINT_QCOM  0x40C9  /* cl_qcom_priority_hint */
 #define QCL_PRIORITY_HINT_HIGH_QCOM     0x40CA
 
@@ -151,6 +154,7 @@ typedef qcl_int (*pfn_clEnqueueRecordingQCOM)(qcl_command_queue, qcl_recording_q
                                             size_t, const void *, size_t, const void *,
                                             size_t, const void *, size_t, const void *,
                                             qcl_uint, const qcl_event *, qcl_event *);
+typedef qcl_int (*pfn_clSetPerfHintQCOM)(qcl_context, qcl_uint);
 
 #define Q4_GPU_MAX_CHUNKS        12u /* 12 x 512 MiB = 6.0 GiB (> 5.0 GiB verified SM8850 limit) */
 #define Q4_GPU_DIM               Q4_HIDDEN_SIZE /* 2048 */
@@ -310,6 +314,13 @@ typedef struct q4_tier2_gpu_cl {
     bool                          perf_hint_high;
     bool                          prio_hint_high;
     bool                          prof_enabled;
+    /* v4.2 [N3]: dynamic cl_qcom_perf_hint thermal step-down (0 new DT_NEEDED) */
+    pfn_clSetPerfHintQCOM         SetPerfHintQCOM;
+    pthread_mutex_t               hint_mu;
+    bool                          hint_mu_init;
+    _Atomic uint32_t              cur_perf_hint;
+    _Atomic int                   cur_thermal_status;
+    _Atomic uint64_t              stat_perf_hint_changes;
     /* #245: optional cl_qcom_recordable_queues (0 new DT_NEEDED, clean fallback!) */
     pfn_clNewRecordingQCOM        NewRecordingQCOM;
     pfn_clEndRecordingQCOM        EndRecordingQCOM;
@@ -2331,6 +2342,12 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
     g->dl_handle = dl;
     g->inter_dim = inter_dim;
     g->max_strip = q4_tier2_gpu_parse_max_strip(getenv("HARMONY_GPU_MAX_STRIP"));
+    if (pthread_mutex_init(&g->hint_mu, NULL) == 0) {
+        g->hint_mu_init = true;
+    }
+    atomic_init(&g->cur_perf_hint, 0u);
+    atomic_init(&g->cur_thermal_status, 0);
+    atomic_init(&g->stat_perf_hint_changes, 0ULL);
     atomic_init(&g->stat_calls, 0ULL);
     atomic_init(&g->stat_experts, 0ULL);
     atomic_init(&g->stat_bytes, 0ULL);
@@ -2499,6 +2516,19 @@ void *q4_tier2_gpu_cl_create_impl(uint32_t inter_dim, const char *opencl_so_path
         g->ctx = g->CreateContext(NULL, 1u, &dev, NULL, NULL, &err);
     }
     if (!g->ctx || err != QCL_SUCCESS) { gpu_pin_fast_cores_end(&ctx_aff); qcl_destroy_impl(g); return NULL; }
+    if (g->perf_hint_high) {
+        atomic_store_explicit(&g->cur_perf_hint, Q4_QCL_PERF_HINT_HIGH_QCOM, memory_order_release);
+    }
+    if (try_perf) {
+        pfn_clGetExtensionFunctionAddressForPlatform get_ext_ph = NULL;
+        void *sym_ext_ph = dlsym(dl, "clGetExtensionFunctionAddressForPlatform");
+        if (sym_ext_ph) memcpy(&get_ext_ph, &sym_ext_ph, sizeof(get_ext_ph));
+        void *fn_ph = get_ext_ph ? get_ext_ph(active_plat, "clSetPerfHintQCOM") : NULL;
+        if (!fn_ph) fn_ph = dlsym(dl, "clSetPerfHintQCOM");
+        if (fn_ph) {
+            memcpy(&g->SetPerfHintQCOM, &fn_ph, sizeof(fn_ph));
+        }
+    }
 
     /* Wave-10E: Opt-in zero-overhead OpenCL hardware event profiler (HARMONY_GPU_PROF=1) */
     const char *prof_env = getenv("HARMONY_GPU_PROF");
@@ -2840,6 +2870,7 @@ static void qcl_destroy_impl(void *impl) {
     if (g->queue && g->ReleaseCommandQueue)            (void)g->ReleaseCommandQueue(g->queue);
     if (g->ctx && g->ReleaseContext)                   (void)g->ReleaseContext(g->ctx);
     if (g->dl_handle)                                  (void)dlclose(g->dl_handle);
+    if (g->hint_mu_init)                               pthread_mutex_destroy(&g->hint_mu);
     free(g);
 }
 
@@ -4343,7 +4374,10 @@ static void qcl_get_stats_impl(const void *impl, q4_tier2_gpu_stats_t *out) {
     out->iocoherent        = g->iocoherent_active;
     out->fitq_dp4a         = g->fitq_dp4a;
     out->fitq_sg           = g->fitq_sg;
-    out->perf_hint_high    = g->perf_hint_high;
+    uint32_t cur_ph        = atomic_load_explicit(&g->cur_perf_hint, memory_order_acquire);
+    out->perf_hint_high    = (cur_ph != 0u) ? (cur_ph == Q4_QCL_PERF_HINT_HIGH_QCOM) : g->perf_hint_high;
+    out->perf_hint_qcom    = cur_ph;
+    out->perf_hint_changes = atomic_load_explicit(&g->stat_perf_hint_changes, memory_order_relaxed);
     out->prio_hint_high    = g->prio_hint_high;
     snprintf(out->slab_policy, sizeof(out->slab_policy), "%s",
              g->slab_policy[0] ? g->slab_policy : "none");
@@ -4361,6 +4395,30 @@ static void qcl_get_stats_impl(const void *impl, q4_tier2_gpu_stats_t *out) {
     out->rec_replays       = atomic_load_explicit(&g->stat_rec_replays, memory_order_relaxed);
     snprintf(out->device_name, sizeof(out->device_name), "%s", g->dev_name);
     snprintf(out->backend_name, sizeof(out->backend_name), "%s", "opencl-3.0");
+}
+
+static int qcl_set_thermal_status_impl(void *impl, int android_thermal_status) {
+    q4_tier2_gpu_cl_t *g = (q4_tier2_gpu_cl_t *)impl;
+    if (!g) return -1;
+    if (android_thermal_status < 0) android_thermal_status = 0;
+    const uint32_t want = q4_tier2_gpu_thermal_to_qcom_perf_hint(android_thermal_status);
+    if (g->hint_mu_init) pthread_mutex_lock(&g->hint_mu);
+    atomic_store_explicit(&g->cur_thermal_status, android_thermal_status, memory_order_release);
+    if (!g->SetPerfHintQCOM || !g->ctx) {
+        if (g->hint_mu_init) pthread_mutex_unlock(&g->hint_mu);
+        return 0;
+    }
+    if (atomic_load_explicit(&g->cur_perf_hint, memory_order_acquire) == want) {
+        if (g->hint_mu_init) pthread_mutex_unlock(&g->hint_mu);
+        return 0;
+    }
+    qcl_int rc = g->SetPerfHintQCOM(g->ctx, (qcl_uint)want);
+    if (rc == QCL_SUCCESS) {
+        atomic_store_explicit(&g->cur_perf_hint, want, memory_order_release);
+        atomic_fetch_add_explicit(&g->stat_perf_hint_changes, 1ULL, memory_order_relaxed);
+    }
+    if (g->hint_mu_init) pthread_mutex_unlock(&g->hint_mu);
+    return (rc == QCL_SUCCESS) ? 0 : -1;
 }
 
 static const q4_tier2_gpu_ops_t k_qcl_ops = {
@@ -4383,7 +4441,8 @@ static const q4_tier2_gpu_ops_t k_qcl_ops = {
     NULL,
     NULL,
     NULL,
-    NULL
+    NULL,
+    qcl_set_thermal_status_impl
 };
 
 /* ============================================================================
@@ -4487,6 +4546,18 @@ void q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu) {
 void q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu) {
     if (!gpu || !gpu->ops || !gpu->ops->set_active || !gpu->impl) return;
     gpu->ops->set_active(gpu->impl);
+}
+
+uint32_t q4_tier2_gpu_thermal_to_qcom_perf_hint(int android_thermal_status) {
+    if (android_thermal_status >= 3) return Q4_QCL_PERF_HINT_LOW_QCOM;
+    if (android_thermal_status == 2) return Q4_QCL_PERF_HINT_NORMAL_QCOM;
+    return Q4_QCL_PERF_HINT_HIGH_QCOM;
+}
+
+int q4_tier2_gpu_set_thermal_status(q4_tier2_gpu_t *gpu, int android_thermal_status) {
+    if (!gpu || !gpu->ops || !gpu->impl) return 0;
+    if (!gpu->ops->set_thermal_status) return 0;
+    return gpu->ops->set_thermal_status(gpu->impl, android_thermal_status);
 }
 
 bool q4_tier2_gpu_supports_expert(const q4_tier2_gpu_t *gpu,

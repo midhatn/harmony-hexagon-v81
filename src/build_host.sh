@@ -441,7 +441,7 @@ case "${MODE}" in
         # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
         # - Reproducible -g1 line tables + SHA-1 GNU Build-ID -> extracted to symbols/arm64-v8a/*.so.dbg before stripping
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
@@ -467,6 +467,8 @@ case "${MODE}" in
                 -Wl,--build-id=sha1 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
+                -Wl,--gc-sections \
+                -Wl,--icf=safe \
                 -Wl,--exclude-libs,ALL \
                 "${OBJS[@]}" -lc -lm -ldl -llog -landroid \
                 -o "${BUILD_DIR}/libharmony_engine.so.tmp.$$"

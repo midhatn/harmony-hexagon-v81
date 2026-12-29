@@ -94,6 +94,8 @@ typedef struct q4_tier2_gpu_ops {
                              float *o_f32,
                              double *out_gpu_ms,
                              bool *out_tile_heap_active);
+    /* v4.2 [N3]: Dynamic thermal GPU perf-hint step-down (OpenCL clSetPerfHintQCOM; NULL on Vulkan) */
+    int      (*set_thermal_status)(void *impl, int android_thermal_status);
 } q4_tier2_gpu_ops_t;
 
 struct q4_tier2_gpu {
