@@ -616,14 +616,14 @@ static uint32_t ocr_init_perf_cluster(uint32_t num_threads, uint32_t out_cpus[Q4
         if (env[0] == '0' && env[1] == '\0') return 0u;
         if (env[0] == '1' && env[1] == '\0') force_pin = true;
     }
-    uint32_t freqs[32];
+    uint32_t freqs[32] = { 0 };
     uint32_t n_cpus = 0u;
     uint32_t top_freq = 0u;
     for (uint32_t c = 0u; c < 32u; c++) {
         char path[96];
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
         FILE *fp = fopen(path, "r");
-        if (!fp) break;
+        if (!fp) continue;
         unsigned long f = 0UL;
         if (fscanf(fp, "%lu", &f) != 1) f = 0UL;
         fclose(fp);
@@ -666,10 +666,13 @@ static void *ocr_tpool_worker(void *p) {
 
 #if defined(__linux__) || defined(__ANDROID__)
     if (pool->n_pin_cpus > 0u) {
-        cpu_set_t cs;
-        CPU_ZERO(&cs);
-        CPU_SET(pool->pin_cpus[tid % pool->n_pin_cpus], &cs);
-        (void)sched_setaffinity(0, sizeof(cs), &cs);
+        const uint32_t cpu_id = pool->pin_cpus[tid % pool->n_pin_cpus];
+        if (cpu_id < (uint32_t)CPU_SETSIZE) {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            CPU_SET(cpu_id, &cs);
+            (void)sched_setaffinity(0, sizeof(cs), &cs);
+        }
     }
 #endif
 

@@ -8053,6 +8053,10 @@ static int vl_llm_prefill_chunk(q4_vlocr_engine_t *eng,
         else for (uint32_t t = 0u; t < B; t++) vl_rmsnorm_batch_worker(&rj1, t);
 
         if (!lw->is_gqa) {
+            if (HK == 0u || HV == 0u || DK == 0u || DV == 0u || CK == 0u) {
+                free(chunk_cos); free(chunk_sin);
+                return Q4_VLOCR_ERR_FORMAT;
+            }
             vl_linear_mt(eng->pool, ws->xnorm, lw->gdn_qkv.qtype,   lw->gdn_qkv.data,   NULL, ws->qkv,   B, C_ssm, H, false, VL_ACT_NONE);
             vl_linear_mt(eng->pool, ws->xnorm, lw->gdn_gate.qtype,  lw->gdn_gate.data,  NULL, ws->z,     B, V_dim, H, false, VL_ACT_NONE);
             vl_linear_mt(eng->pool, ws->xnorm, lw->gdn_beta.qtype,  lw->gdn_beta.data,  NULL, ws->beta,  B, HV,    H, false, VL_ACT_NONE);

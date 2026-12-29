@@ -2942,7 +2942,7 @@ static void t2_fitq2_mat_rows(const q4_fitq2_mat_hdr_t *hdr, const uint8_t *mat_
                         const float sa        = x_sc[(size_t)m * n_blocks + b];
                         const int64_t bias256 = (int64_t)x_sum[(size_t)m * n_blocks + b] * (int64_t)c256;
                         const int32_t b_ri    = (int32_t)(bias256 & 255LL);
-                        const int32_t b_q     = (int32_t)((bias256 - (int64_t)b_ri) >> 8);
+                        const int32_t b_q     = (int32_t)((bias256 - (int64_t)b_ri) / 256LL);
                         const float   b_r     = (float)b_ri * (1.0f / 256.0f);
                         const int32x4_t   vbq = vdupq_n_s32(b_q);
                         const float32x4_t vbr = vdupq_n_f32(b_r);
@@ -2995,7 +2995,7 @@ static void t2_fitq2_mat_rows(const q4_fitq2_mat_hdr_t *hdr, const uint8_t *mat_
                     const float sa        = x_sc[(size_t)m * n_blocks + b];
                     const int64_t bias256 = (int64_t)x_sum[(size_t)m * n_blocks + b] * (int64_t)c256;
                     const int32_t b_ri    = (int32_t)(bias256 & 255LL);
-                    const int32_t b_q     = (int32_t)((bias256 - (int64_t)b_ri) >> 8);
+                    const int32_t b_q     = (int32_t)((bias256 - (int64_t)b_ri) / 256LL);
                     const float   b_r     = (float)b_ri * (1.0f / 256.0f);
                     for (uint32_t r = 0u; r < 16u; r++) {
                         const float df = (float)(acc_l[m][r] - b_q) - b_r;
@@ -3017,9 +3017,16 @@ static void t2_fitq2_mat_rows(const q4_fitq2_mat_hdr_t *hdr, const uint8_t *mat_
 }
 
 static inline uint32_t t2_fitq2_mat_cap(const q4_expert_desc_t *ed, uint32_t off, uint32_t declared_bytes) {
-    if (declared_bytes >= 128u) return declared_bytes;
-    if (ed && ed->total_bytes > off) return ed->total_bytes - off;
-    return 0u;
+    if (!ed) return 0u;
+    if (ed->total_bytes > 0u) {
+        if (off >= ed->total_bytes) return 0u;
+        const uint32_t rem = ed->total_bytes - off;
+        if (declared_bytes >= 128u) {
+            return (declared_bytes <= rem) ? declared_bytes : 0u;
+        }
+        return rem;
+    }
+    return (declared_bytes >= 128u) ? declared_bytes : 0u;
 }
 
 static bool t2_fitq2_same_input_rot(const q4_fitq2_mat_hdr_t *hg, const uint8_t *gb,
@@ -4183,9 +4190,21 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
     }
     if (!jobs || n_jobs == 0u) return 0;
     for (uint32_t ji = 0u; ji < n_jobs; ji++) {
-        if (jobs[ji].desc && jobs[ji].weights_ptr &&
-            !q4_tier2_supports_expert(jobs[ji].desc, eng->inter_dim)) {
-            return -1;
+        const q4_expert_desc_t *ed = jobs[ji].desc;
+        const uint8_t *eb = jobs[ji].weights_ptr;
+        if (ed && eb) {
+            if (!q4_tier2_supports_expert(ed, eng->inter_dim)) return -1;
+            if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+                q4_fitq2_mat_hdr_t hchk;
+                const uint32_t cg = t2_fitq2_mat_cap(ed, ed->gate_off, ed->gate_bytes);
+                const uint32_t cu = t2_fitq2_mat_cap(ed, ed->up_off,   ed->up_bytes);
+                const uint32_t cd = t2_fitq2_mat_cap(ed, ed->down_off, ed->down_bytes);
+                if (!t2_fitq2_validate_hdr(eb + ed->gate_off, cg, ed->gate_qtype, eng->inter_dim, Q4_T2_DIM,      &hchk) ||
+                    !t2_fitq2_validate_hdr(eb + ed->up_off,   cu, ed->up_qtype,   eng->inter_dim, Q4_T2_DIM,      &hchk) ||
+                    !t2_fitq2_validate_hdr(eb + ed->down_off, cd, ed->down_qtype, Q4_T2_DIM,      eng->inter_dim, &hchk)) {
+                    return -1;
+                }
+            }
         }
     }
 #if defined(__ANDROID__)

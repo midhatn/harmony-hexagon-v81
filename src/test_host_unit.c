@@ -41046,6 +41046,25 @@ int main(void) {
                    worst_cos, worst_rel);
             CHECK(fitq2_all_ok,
                   "v4.2.1 [O1] Tier-2 FITQ2 (row-parallel + work-steal) matches fitq2_ref.h (cos>=0.999999, 0 scalar fallback)");
+            /* Fail-closed guard: corrupt FTQ2 magic or OOB declared_bytes must return -1 */
+            {
+                uint8_t bad_blob[512];
+                memset(bad_blob, 0, sizeof(bad_blob));
+                q4_expert_desc_t bad_ed;
+                memset(&bad_ed, 0, sizeof(bad_ed));
+                bad_ed.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                bad_ed.gate_qtype = bad_ed.up_qtype = bad_ed.down_qtype = Q4_QT_HVX_FITQ2_FQ2;
+                bad_ed.gate_off = 0u; bad_ed.gate_bytes = 256u;
+                bad_ed.up_off = 128u; bad_ed.up_bytes = 256u;
+                bad_ed.down_off = 256u; bad_ed.down_bytes = 512u; /* OOB past total_bytes=512 */
+                bad_ed.total_bytes = 512u;
+                float bx[2048] = { 0 }, bw[1] = { 1.0f }, by[2048] = { 0 };
+                q4_tier2_job_t bjob;
+                memset(&bjob, 0, sizeof(bjob));
+                bjob.desc = &bad_ed; bjob.weights_ptr = bad_blob; bjob.token_mask_lo = 1u;
+                CHECK(q4_tier2_eval_batch(t2f, bx, bw, 1u, &bjob, 1u, by) == -1,
+                      "v4.2.1 [O1] Tier-2 FITQ2 fails closed (-1) on corrupt header / OOB declared_bytes");
+            }
             q4_tier2_destroy(t2f);
         }
 
