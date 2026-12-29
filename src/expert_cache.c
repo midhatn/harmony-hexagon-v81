@@ -355,6 +355,7 @@ struct q4_expert_cache {
     _Atomic bool            canary_iocoherent; /* v4.1: startup 128B IOCOHERENT DMA-BUF canary -> auto no_dmabuf_sync */
     q4_tier2_engine_t      *t2_eng;
     q4_tier2_gpu_t         *t2_gpu;        /* #196: dynamic Adreno 840v2 OpenCL backend (trio) */
+    int                     cur_thermal_status; /* v4.2 [N1/N3]: cached for late-bound T2 CPU/GPU */
     uint32_t                gpu_share_pct; /* #196: % of eligible Tier-2 experts -> GPU (def 35) */
     const q4_expert_desc_t *expert_dir;
     uint32_t                expert_inter_dim;
@@ -2573,6 +2574,7 @@ void q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads
 void q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_status) {
     if (!ec) return;
     pthread_mutex_lock(&ec->mu);
+    ec->cur_thermal_status = android_thermal_status;
     if (ec->t2_eng) {
         q4_tier2_set_thermal_status(ec->t2_eng, android_thermal_status);
     }
@@ -2580,6 +2582,15 @@ void q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_sta
         (void)q4_tier2_gpu_set_thermal_status(ec->t2_gpu, android_thermal_status);
     }
     pthread_mutex_unlock(&ec->mu);
+}
+
+int q4_ecache_get_tier2_thermal_status(const q4_expert_cache_t *ec) {
+    if (!ec) return 0;
+    q4_expert_cache_t *m = (q4_expert_cache_t *)ec;
+    pthread_mutex_lock(&m->mu);
+    q4_tier2_engine_t *t2 = m->t2_eng;
+    pthread_mutex_unlock(&m->mu);
+    return t2 ? q4_tier2_get_thermal_status(t2) : 0;
 }
 
 void q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable) {
@@ -2629,6 +2640,9 @@ int q4_ecache_bind_offload(q4_expert_cache_t *ec,
     if (!ec->t2_eng) {
         ec->t2_eng = q4_tier2_create(expert_inter_dim, 6u); /* Locked #62/#64: 6T cores [2..7] */
     }
+    if (ec->t2_eng && ec->cur_thermal_status != 0) {
+        q4_tier2_set_thermal_status(ec->t2_eng, ec->cur_thermal_status);
+    }
     int ok = ec->t2_eng ? 0 : -1;
     pthread_mutex_unlock(&ec->mu);
     return ok;
@@ -2657,6 +2671,9 @@ int q4_ecache_bind_gpu_offload(q4_expert_cache_t *ec,
     if (ec->t2_gpu) q4_tier2_gpu_destroy(ec->t2_gpu);
     ec->t2_gpu        = gpu;
     ec->gpu_share_pct = gpu_share_pct;
+    if (ec->cur_thermal_status != 0) {
+        (void)q4_tier2_gpu_set_thermal_status(ec->t2_gpu, ec->cur_thermal_status);
+    }
     atomic_store_explicit(&ec->t2_gpu_iocoherent, q4_tier2_gpu_is_iocoherent(gpu), memory_order_release);
     pthread_mutex_unlock(&ec->mu);
     return 0;
@@ -2698,6 +2715,9 @@ int q4_ecache_bind_prefill_gpu(q4_expert_cache_t *ec,
     if (ec->t2_gpu) q4_tier2_gpu_destroy(ec->t2_gpu);
     ec->t2_gpu           = gpu;
     ec->gpu_share_pct    = prefill_gpu_share_pct;
+    if (ec->cur_thermal_status != 0) {
+        (void)q4_tier2_gpu_set_thermal_status(ec->t2_gpu, ec->cur_thermal_status);
+    }
     atomic_store_explicit(&ec->t2_gpu_iocoherent, q4_tier2_gpu_is_iocoherent(gpu), memory_order_release);
     pthread_mutex_unlock(&ec->mu);
     return 0;
