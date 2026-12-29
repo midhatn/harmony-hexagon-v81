@@ -44,7 +44,11 @@ COMMON_FLAGS=(-std=c11 -Wall -Wextra -Werror "-I${SCRIPT_DIR}" "-I${ROOT_DIR}/in
 ANDROID_API="${ANDROID_API:-31}"
 # Base ARMv8.0-A for C TUs (zero SIGILL on base ARMv8.0 CPUs); ocr_gemm_aarch64.S
 # uses per-function .arch directives gated at runtime via AT_HWCAP/AT_HWCAP2.
+# NOTE (NDK r29 / Clang 21): -mtune=oryon-1 leaks sdot/ldadd/ldapr even under
+# -march=armv8-a; -mtune=cortex-x4 provides wide-issue OoO scheduling with
+# verified 0 non-ARMv8.0 ISA leaks (override via ANDROID_MTUNE if needed).
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
+ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 
 case "${MODE}" in
@@ -92,9 +96,9 @@ case "${MODE}" in
             RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
             STUB_DEF=(-DQ4_OCR_HAVE_DSP_STUB)
         fi
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
-        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" -fPIE -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
         echo "[build_ocr] ARM64 Android API ${ANDROID_API} standalone CLI (q4-ocr, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_ocr_cli.c"; do
@@ -136,9 +140,9 @@ case "${MODE}" in
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_ocr_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
-        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" -fPIC -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_ocr_engine.so.dbg"
         echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"

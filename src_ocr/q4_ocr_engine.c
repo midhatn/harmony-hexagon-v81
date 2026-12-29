@@ -462,6 +462,9 @@ int q4_ocr_init_ex(const char *q4ocr_path, const q4_ocr_opts_t *opts_in, q4_ocr_
     }
     (void)madvise(mp, fsize, MADV_SEQUENTIAL);
     (void)madvise(mp, fsize, MADV_WILLNEED);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(mp, fsize, MADV_HUGEPAGE);
+#endif
 
     const uint8_t *base = (const uint8_t *)mp;
     q4ocr_header_t hdr;

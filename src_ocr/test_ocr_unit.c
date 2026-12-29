@@ -5148,6 +5148,93 @@ static void test_v42_issue_301_ocr_regressions(void) {
     }
 }
 
+static void test_v421_oryon_hilbert_and_smmla_8x12(void) {
+    printf("[test] 4l. v4.2.1 Oryon Hilbert BlockMap, 8x12 SMMLA & KC=1024 Blocking Parity...\n");
+
+    /* 4l-1. Exhaustive bijection check for q4_ocr_blockmap_mng across 1..24 x 1..24 */
+    {
+        bool bij_ok = true;
+        uint8_t seen[24 * 24];
+        for (uint32_t mg = 1u; mg <= 24u && bij_ok; mg++) {
+            for (uint32_t ng = 1u; ng <= 24u && bij_ok; ng++) {
+                const uint32_t tot = mg * ng;
+                memset(seen, 0, tot);
+                for (uint32_t t = 0u; t < tot; t++) {
+                    uint32_t r = 999u, c = 999u;
+                    q4_ocr_blockmap_mng(t, mg, ng, &r, &c);
+                    if (r >= mg || c >= ng || seen[r * ng + c] != 0u) {
+                        bij_ok = false;
+                        break;
+                    }
+                    seen[r * ng + c] = 1u;
+                }
+            }
+        }
+        CHECK(bij_ok, "v4.2.1 q4_ocr_blockmap_mng is an exact 2D bijection for all 1..24 x 1..24 grids");
+    }
+
+    /* 4l-2. Packed GEMM parity across 8x12 (N=12,24,36,48,60,100), tail N=16/20, and KC>1024 (K=1536) */
+    {
+        const q4_ocr_backend_t hw = q4_ocr_detect_cpu_backend();
+        q4_ocr_tpool_t *pool = q4_ocr_tpool_create(4u);
+        const struct { uint32_t M, N, K; bool add_c; q4_ocr_act_t act; } shapes[] = {
+            {  8u,  12u,   64u, false, Q4_OCR_ACT_NONE },
+            {  7u,  24u,  128u, false, Q4_OCR_ACT_RELU },
+            { 17u,  36u,  256u, true,  Q4_OCR_ACT_GELU },
+            { 33u,  48u, 1536u, false, Q4_OCR_ACT_NONE }, /* KC=1024 multi-slice! */
+            { 19u,  60u, 1280u, true,  Q4_OCR_ACT_NONE }, /* KC=1024 + 8x12 + add_to_c! */
+            { 16u, 100u,  512u, false, Q4_OCR_ACT_NONE }, /* 2x48 + 4 tail! */
+            {  9u,  16u,  128u, false, Q4_OCR_ACT_NONE }  /* 8x8 tail fallback! */
+        };
+        bool all_ok = true;
+        float worst_diff = 0.0f;
+        for (size_t si = 0u; si < sizeof(shapes) / sizeof(shapes[0]); si++) {
+            const uint32_t M = shapes[si].M, N = shapes[si].N, K = shapes[si].K;
+            float  *A   = (float  *)malloc((size_t)M * K * sizeof(float));
+            int8_t *Bq  = (int8_t *)malloc((size_t)N * K);
+            float  *bsc = (float  *)malloc((size_t)N * sizeof(float));
+            float  *bi  = (float  *)malloc((size_t)N * sizeof(float));
+            float  *Yr  = (float  *)malloc((size_t)M * N * sizeof(float));
+            float  *Yp  = (float  *)malloc((size_t)M * N * sizeof(float));
+            if (!A || !Bq || !bsc || !bi || !Yr || !Yp) {
+                free(A); free(Bq); free(bsc); free(bi); free(Yr); free(Yp);
+                all_ok = false; break;
+            }
+            for (uint32_t i = 0u; i < M * K; i++) A[i] = sinf((float)(i + si * 17u) * 0.13f);
+            for (uint32_t n = 0u; n < N; n++) {
+                bsc[n] = 0.005f + 0.001f * (float)(n % 11u);
+                bi[n]  = -0.25f + 0.03f * (float)(n % 9u);
+                for (uint32_t k = 0u; k < K; k++) {
+                    Bq[(size_t)n * K + k] = (int8_t)(((int)((n * 19u + k * 7u + (uint32_t)si * 13u) % 241u)) - 120);
+                }
+            }
+            for (uint32_t i = 0u; i < M * N; i++) {
+                Yr[i] = shapes[si].add_c ? (0.1f * (float)(i % 7u)) : 0.0f;
+                Yp[i] = Yr[i];
+            }
+            const size_t pb = q4_ocr_q8_packed_bytes(hw, N, K);
+            int8_t *Bp = pb ? (int8_t *)calloc(pb, 1u) : NULL;
+            if (Bp) q4_ocr_q8_pack_weights(hw, Bq, N, K, Bp);
+
+            int r0 = q4_ocr_gemm_i8_f32_ex(NULL, Q4_OCR_BACKEND_SCALAR, A, Bq, NULL, bsc, NULL, bi, Yr,
+                                           M, N, K, N, shapes[si].act, shapes[si].add_c, NULL, 0u, NULL, 0u);
+            int r1 = q4_ocr_gemm_i8_f32_ex(pool, hw, A, Bq, Bp, bsc, NULL, bi, Yp,
+                                           M, N, K, N, shapes[si].act, shapes[si].add_c, NULL, 0u, NULL, 0u);
+            if (r0 != Q4_OCR_OK || r1 != Q4_OCR_OK) all_ok = false;
+            for (uint32_t i = 0u; i < M * N; i++) {
+                const float d = fabsf(Yr[i] - Yp[i]);
+                if (d > worst_diff) worst_diff = d;
+                if (d > 1e-4f) all_ok = false;
+            }
+            free(Bp); free(A); free(Bq); free(bsc); free(bi); free(Yr); free(Yp);
+        }
+        q4_ocr_tpool_destroy(pool);
+        printf("       [4l] 8x12 SMMLA + KC=1024 + Hilbert (%s): worst_diff=%.3e\n",
+               q4_ocr_backend_name(hw), worst_diff);
+        CHECK(all_ok, "v4.2.1 packed Q8 GEMM 8x12 SMMLA + KC=1024 + Hilbert matches scalar ref (< 1e-4)");
+    }
+}
+
 int main(void) {
     printf("=== q4-ocr bare-metal Waraqa v1 Arabic OCR unit tests ===\n");
     test_gemm_and_ops();
@@ -5164,6 +5251,7 @@ int main(void) {
     test_v41_lossless_zero_ulp_perf_parity();
     test_v41_waraqa_stem_regression_and_parity();
     test_v42_issue_301_ocr_regressions();
+    test_v421_oryon_hilbert_and_smmla_8x12();
     test_real_golden_arabic_page();
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

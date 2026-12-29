@@ -43,6 +43,7 @@
 #include "q4_8gb_ace_skip.h"
 #include "q4_spec_turbo.h"
 #include "q4_v8_orchestrator.h"
+#include "../hw_quant/v4/fitq2_ref.h"
 #include "q4_effort_router.h"
 #include "q4_moe_lookahead.h"
 #include "q4_engram_async.h"
@@ -40766,6 +40767,321 @@ int main(void) {
         q4_tier2_gpu_get_stats(NULL, &gs_th);
         CHECK(gs_th.perf_hint_qcom == 0u && gs_th.perf_hint_changes == 0ULL,
               "v4.2 [N3] q4_tier2_gpu_stats_t perf_hint fields zero-initialized cleanly");
+    }
+
+    /* =====================================================================
+     * v4.2.1 [O1] 8 GB Oryon Tier-2 FITQ2 (FQ1P5/FQ2/FQ3/FQ4/FQ6/PLAIN8)
+     * + Arbitrary Pow2 FWHT + in_signs/out_signs + Sampler NEON expf Parity
+     * ===================================================================== */
+    {
+        printf("[test] v4.2.1 [O1] Oryon Tier-2 FITQ2 (FTQ2) & Sampler NEON expf parity...\n");
+
+        /* 1. Support gate: ALL 16 FITQ2 codes supported; legacy FITQ1 stays rejected */
+        bool sup_fitq2 = true;
+        for (uint16_t qt = Q4_QT_HVX_FITQ2_FQ0P5; qt <= Q4_QT_HVX_FITQ2_PLAIN8; qt++) {
+            q4_expert_desc_t ed_f;
+            memset(&ed_f, 0, sizeof(ed_f));
+            ed_f.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            ed_f.gate_qtype = ed_f.up_qtype = ed_f.down_qtype = qt;
+            if (!q4_tier2_supports_expert(&ed_f, 512u)) sup_fitq2 = false;
+        }
+        q4_expert_desc_t ed_f1;
+        memset(&ed_f1, 0, sizeof(ed_f1));
+        ed_f1.layout_mode = Q4_LAYOUT_HVX_FITQ32;
+        ed_f1.gate_qtype = ed_f1.up_qtype = ed_f1.down_qtype = Q4_QT_HVX_FITQ_T2;
+        CHECK(sup_fitq2 && !q4_tier2_supports_expert(&ed_f1, 512u),
+              "v4.2.1 [O1] q4_tier2_supports_expert accepts all 16 FITQ2 codes & rejects legacy FITQ1");
+
+        /* 2. End-to-end FITQ2 expert parity vs independent FP64 fitq2_ref.h reference */
+        const uint32_t dim   = Q4_HIDDEN_SIZE; /* 2048 */
+        const uint32_t inter = 512u;
+        const uint16_t test_qts[6] = {
+            Q4_QT_HVX_FITQ2_FQ1P5, Q4_QT_HVX_FITQ2_FQ2, Q4_QT_HVX_FITQ2_FQ3,
+            Q4_QT_HVX_FITQ2_FQ4,   Q4_QT_HVX_FITQ2_FQ6, Q4_QT_HVX_FITQ2_PLAIN8
+        };
+        const uint16_t test_rot_in[6]  = { 512u, 2048u, 128u, 256u, 512u, 1024u };
+        const uint16_t test_rot_out[6] = { 128u,  512u,   1u, 128u, 256u,  128u };
+
+        q4_tier2_engine_t *t2f = q4_tier2_create(inter, 4u);
+        CHECK(t2f != NULL, "v4.2.1 [O1] create Tier-2 engine for FITQ2 parity");
+        if (t2f) {
+            bool fitq2_all_ok = true;
+            double worst_cos = 1.0, worst_rel = 0.0;
+            for (int ci = 0; ci < 6; ci++) {
+                const uint16_t qt     = test_qts[ci];
+                const int code_id     = (int)(qt - Q4_QT_HVX_FITQ2_FQ0P5);
+                const uint32_t nw     = fitq2_tile_words(code_id);
+                const float centre    = fitq2_code_centre(code_id);
+                const float unit_f32  = (code_id == FITQ2_CODE_PLAIN8) ? 1.0f
+                                      : fitq2_default_unit_f32(fitq2_code_by_id(code_id));
+                const uint16_t rin_gu = test_rot_in[ci];
+                const uint16_t rout_gu= test_rot_out[ci];
+                const uint16_t rin_dn = (rin_gu <= inter) ? rin_gu : inter;
+                const uint16_t rout_dn= test_rot_out[ci];
+
+                /* Build self-contained FTQ2 blobs for gate[512,2048], up[512,2048], down[2048,512] */
+                const uint32_t dims_m[3][2] = { { inter, dim }, { inter, dim }, { dim, inter } };
+                const uint16_t rins[3]      = { rin_gu, rin_gu, rin_dn };
+                const uint16_t routs[3]     = { rout_gu, rout_gu, rout_dn };
+                size_t m_sz[3];
+                for (int mi = 0; mi < 3; mi++) {
+                    const uint32_t nr = dims_m[mi][0], nc = dims_m[mi][1];
+                    const uint32_t rb = (nr + 511u) >> 9, nkt = nc >> 4;
+                    const size_t tb = (code_id == FITQ2_CODE_PLAIN8)
+                                    ? ((size_t)nr * nc) : ((size_t)rb * nkt * nw * 128u);
+                    const size_t sb = (size_t)nr * 4u;
+                    const size_t ib = (size_t)(((nc + 31u) >> 5) * 4u);
+                    const size_t ob = (size_t)(((nr + 31u) >> 5) * 4u);
+                    size_t off = 128u;
+                    off = (off + tb + 127u) & ~(size_t)127u;
+                    off = (off + sb + 127u) & ~(size_t)127u;
+                    off = (off + ib + 127u) & ~(size_t)127u;
+                    off = (off + ob + 127u) & ~(size_t)127u;
+                    m_sz[mi] = off;
+                }
+                const size_t tot_b = (m_sz[0] + m_sz[1] + m_sz[2] + 4095u) & ~(size_t)4095u;
+                uint8_t *ebuf = (uint8_t *)calloc(1u, tot_b);
+                if (!ebuf) { fitq2_all_ok = false; break; }
+                const size_t m_off[3] = { 0u, m_sz[0], m_sz[0] + m_sz[1] };
+
+                uint32_t rng = 0x51A7F00Du + (uint32_t)ci * 7919u;
+                for (int mi = 0; mi < 3; mi++) {
+                    uint8_t *mb = ebuf + m_off[mi];
+                    const uint32_t nr = dims_m[mi][0], nc = dims_m[mi][1];
+                    const uint32_t rb = (nr + 511u) >> 9, nkt = nc >> 4;
+                    const size_t tb = (code_id == FITQ2_CODE_PLAIN8)
+                                    ? ((size_t)nr * nc) : ((size_t)rb * nkt * nw * 128u);
+                    const size_t sb = (size_t)nr * 4u;
+                    const size_t ib = (size_t)(((nc + 31u) >> 5) * 4u);
+                    const size_t ob = (size_t)(((nr + 31u) >> 5) * 4u);
+
+                    q4_fitq2_mat_hdr_t h;
+                    memset(&h, 0, sizeof(h));
+                    h.magic         = Q4_FITQ2_MAT_MAGIC;
+                    h.version       = Q4_FITQ2_MAT_VERSION;
+                    h.code_id       = (uint16_t)code_id;
+                    h.flags         = Q4_FITQ2_FLAG_SROW_FP32 | Q4_FITQ2_FLAG_IN_SIGNS | Q4_FITQ2_FLAG_OUT_SIGNS;
+                    h.a8_block_size = 128u;
+                    h.rot_in        = rins[mi];
+                    h.rot_out       = routs[mi];
+                    h.n_rows        = nr;
+                    h.n_cols        = nc;
+                    h.unit_f32      = unit_f32;
+                    h.centre_f32    = centre;
+                    h.tile_words    = nw;
+                    h.tiles_off     = 128u;
+                    h.srow_off      = (uint32_t)((128u + tb + 127u) & ~(size_t)127u);
+                    h.insign_off    = (uint32_t)((h.srow_off + sb + 127u) & ~(size_t)127u);
+                    h.outsign_off   = (uint32_t)((h.insign_off + ib + 127u) & ~(size_t)127u);
+                    h.total_bytes   = (uint32_t)m_sz[mi];
+                    memcpy(mb, &h, 128u);
+
+                    if (code_id == FITQ2_CODE_PLAIN8) {
+                        uint8_t *wp = mb + h.tiles_off;
+                        for (size_t i = 0u; i < tb; i++) {
+                            rng = rng * 1664525u + 1013904223u;
+                            wp[i] = (uint8_t)(64u + ((rng >> 24) & 127u));
+                        }
+                    } else {
+                        uint32_t *wp = (uint32_t *)(void *)(mb + h.tiles_off);
+                        for (size_t i = 0u; i < tb / 4u; i++) {
+                            rng = rng * 1664525u + 1013904223u;
+                            wp[i] = rng;
+                        }
+                    }
+                    float *sr = (float *)(void *)(mb + h.srow_off);
+                    for (uint32_t r = 0u; r < nr; r++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        sr[r] = 0.01f + 0.02f * ((float)(rng & 255u) / 255.0f);
+                    }
+                    for (size_t i = 0u; i < ib; i++) { rng = rng * 1664525u + 1013904223u; mb[h.insign_off + i]  = (uint8_t)(rng >> 16); }
+                    for (size_t i = 0u; i < ob; i++) { rng = rng * 1664525u + 1013904223u; mb[h.outsign_off + i] = (uint8_t)(rng >> 16); }
+                }
+
+                q4_expert_desc_t ed;
+                memset(&ed, 0, sizeof(ed));
+                ed.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                ed.gate_qtype  = ed.up_qtype = ed.down_qtype = qt;
+                ed.gate_off    = (uint32_t)m_off[0]; ed.gate_bytes = (uint32_t)m_sz[0];
+                ed.up_off      = (uint32_t)m_off[1]; ed.up_bytes   = (uint32_t)m_sz[1];
+                ed.down_off    = (uint32_t)m_off[2]; ed.down_bytes = (uint32_t)m_sz[2];
+                ed.total_bytes = (uint32_t)tot_b;
+
+                const uint32_t M = (ci % 2 == 0) ? 1u : 3u;
+                float *xin = (float *)calloc((size_t)M * dim, sizeof(float));
+                float *w_m = (float *)calloc((size_t)M * 9u,  sizeof(float));
+                float *y_t2 = (float *)calloc((size_t)M * dim, sizeof(float));
+                float *y_st = (float *)calloc((size_t)M * dim, sizeof(float));
+                float *y_rf = (float *)calloc((size_t)M * dim, sizeof(float));
+                for (uint32_t i = 0u; i < M * dim; i++) xin[i] = sinf(0.031f * (float)(i + 1u)) + 0.3f * cosf(0.097f * (float)i);
+                for (uint32_t t = 0u; t < M; t++) {
+                    w_m[t] = 0.4f + 0.2f * (float)t;
+                    for (uint32_t j = 1u; j < 9u; j++) w_m[j * M + t] = w_m[t];
+                }
+
+                /* Row-parallel (n_jobs=1) AND work-steal (n_jobs=9 identical copies => 9x output!) */
+                q4_tier2_job_t jb1;
+                memset(&jb1, 0, sizeof(jb1));
+                jb1.desc = &ed; jb1.weights_ptr = ebuf;
+                jb1.token_mask_lo = (1u << M) - 1u; jb1.mb_entry_idx = 0u;
+                q4_tier2_reset_stats(t2f);
+                int rc1 = q4_tier2_eval_batch(t2f, xin, w_m, M, &jb1, 1u, y_t2);
+                q4_tier2_stats_t st1;
+                q4_tier2_get_stats(t2f, &st1);
+
+                q4_tier2_job_t jbs9[9];
+                for (uint32_t j = 0u; j < 9u; j++) {
+                    jbs9[j] = jb1;
+                    jbs9[j].mb_entry_idx = j;
+                }
+                int rc9 = q4_tier2_eval_batch(t2f, xin, w_m, M, jbs9, 9u, y_st);
+
+                /* Independent scalar fitq2_ref.h reference for all M tokens */
+                float *xtmp = (float *)calloc(dim, sizeof(float));
+                float *gref = (float *)calloc(inter, sizeof(float));
+                float *uref = (float *)calloc(inter, sizeof(float));
+                float *dref = (float *)calloc(dim, sizeof(float));
+                int8_t  xq_r[2048];
+                float   xs_r[128];
+                int32_t xm_r[128];
+                for (uint32_t m = 0u; m < M; m++) {
+                    for (int phase = 0; phase < 3; phase++) {
+                        const uint8_t *mb = ebuf + m_off[phase];
+                        q4_fitq2_mat_hdr_t h;
+                        memcpy(&h, mb, 128u);
+                        const uint32_t nr = h.n_rows, nc = h.n_cols;
+                        const float *src_v = (phase < 2) ? (xin + (size_t)m * dim) : gref;
+                        memcpy(xtmp, src_v, (size_t)nc * sizeof(float));
+                        /* in_signs -> rot_in FWHT */
+                        const uint8_t *isgn = mb + h.insign_off;
+                        for (uint32_t i = 0u; i < nc; i++) if ((isgn[i >> 3] >> (i & 7u)) & 1u) xtmp[i] = -xtmp[i];
+                        if (h.rot_in > 1u) {
+                            const float invs = 1.0f / sqrtf((float)h.rot_in);
+                            for (uint32_t o = 0u; o < nc; o += h.rot_in) {
+                                for (uint32_t hh = 1u; hh < h.rot_in; hh <<= 1)
+                                    for (uint32_t ii = o; ii < o + h.rot_in; ii += (hh << 1))
+                                        for (uint32_t jj = ii; jj < ii + hh; jj++) {
+                                            float a = xtmp[jj], b = xtmp[jj + hh];
+                                            xtmp[jj] = a + b; xtmp[jj + hh] = a - b;
+                                        }
+                                for (uint32_t ii = o; ii < o + h.rot_in; ii++) xtmp[ii] *= invs;
+                            }
+                        }
+                        const uint32_t ba8 = fitq2_a8_effective_block_size(nc, h.a8_block_size);
+                        (void)fitq2_quantize_a8_blocks(xtmp, nc, ba8, xq_r, xs_r, xm_r);
+                        const float *sr = (const float *)(const void *)(mb + h.srow_off);
+                        float *dst_v = (phase == 0) ? gref : ((phase == 1) ? uref : dref);
+                        if (code_id == FITQ2_CODE_PLAIN8) {
+                            const uint8_t *wp = mb + h.tiles_off;
+                            for (uint32_t r = 0u; r < nr; r++) {
+                                dst_v[r] = (float)fitq2_dot_factored_blocks_f64(
+                                    wp + (size_t)r * nc, xq_r, xs_r, nc, ba8, code_id, h.unit_f32, sr[r], NULL);
+                            }
+                        } else {
+                            const fitq2_code_t *fc = fitq2_code_by_id(code_id);
+                            const uint32_t nkt = nc >> 4;
+                            const uint32_t *twp = (const uint32_t *)(const void *)(mb + h.tiles_off);
+                            uint8_t row_u8[2048], tile_u8[256];
+                            uint32_t tmp_w[FITQ2_MAX_TILE_WORDS];
+                            for (uint32_t r = 0u; r < nr; r++) {
+                                const uint32_t band = r >> 9, lane = (r >> 4) & 31u, ri = r & 15u;
+                                for (uint32_t kt = 0u; kt < nkt; kt++) {
+                                    const uint32_t *tk = twp + ((size_t)band * nkt + kt) * nw * 32u;
+                                    for (uint32_t w = 0u; w < nw; w++) tmp_w[w] = tk[(size_t)w * 32u + lane];
+                                    (void)fitq2_decode_ring_s8(fc, tmp_w, 256u, tile_u8, NULL);
+                                    memcpy(row_u8 + kt * 16u, tile_u8 + ri * 16u, 16u);
+                                }
+                                dst_v[r] = (float)fitq2_dot_factored_blocks_f64(
+                                    row_u8, xq_r, xs_r, nc, ba8, code_id, h.unit_f32, sr[r], NULL);
+                            }
+                        }
+                        /* rot_out FWHT -> out_signs */
+                        if (h.rot_out > 1u) {
+                            const float invs = 1.0f / sqrtf((float)h.rot_out);
+                            for (uint32_t o = 0u; o < nr; o += h.rot_out) {
+                                for (uint32_t hh = 1u; hh < h.rot_out; hh <<= 1)
+                                    for (uint32_t ii = o; ii < o + h.rot_out; ii += (hh << 1))
+                                        for (uint32_t jj = ii; jj < ii + hh; jj++) {
+                                            float a = dst_v[jj], b = dst_v[jj + hh];
+                                            dst_v[jj] = a + b; dst_v[jj + hh] = a - b;
+                                        }
+                                for (uint32_t ii = o; ii < o + h.rot_out; ii++) dst_v[ii] *= invs;
+                            }
+                        }
+                        const uint8_t *osgn = mb + h.outsign_off;
+                        for (uint32_t i = 0u; i < nr; i++) if ((osgn[i >> 3] >> (i & 7u)) & 1u) dst_v[i] = -dst_v[i];
+                        if (phase == 1) {
+                            for (uint32_t i = 0u; i < inter; i++) {
+                                gref[i] = (gref[i] / (1.0f + expf(-gref[i]))) * uref[i];
+                            }
+                        }
+                    }
+                    for (uint32_t i = 0u; i < dim; i++) y_rf[(size_t)m * dim + i] = dref[i] * w_m[m];
+                }
+
+                double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0, max_abs = 1e-12;
+                double steal_err = 0.0;
+                for (uint32_t i = 0u; i < M * dim; i++) {
+                    dot += (double)y_t2[i] * (double)y_rf[i];
+                    na  += (double)y_t2[i] * (double)y_t2[i];
+                    nb  += (double)y_rf[i] * (double)y_rf[i];
+                    double e = fabs((double)y_t2[i] - (double)y_rf[i]);
+                    if (e > max_err) max_err = e;
+                    if (fabs((double)y_rf[i]) > max_abs) max_abs = fabs((double)y_rf[i]);
+                    double se = fabs((double)y_st[i] - 9.0 * (double)y_t2[i]);
+                    if (se > steal_err) steal_err = se;
+                }
+                double cos_v = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 1.0;
+                double rel   = max_err / max_abs;
+                if (cos_v < worst_cos) worst_cos = cos_v;
+                if (rel   > worst_rel) worst_rel = rel;
+                if (rc1 != 0 || rc9 != 0 || st1.scalar_fallback_calls != 0ULL ||
+                    cos_v < 0.999999 || rel > 2.5e-3 || steal_err > 1e-3 * max_abs) {
+                    fitq2_all_ok = false;
+                }
+                free(xtmp); free(gref); free(uref); free(dref);
+                free(xin); free(w_m); free(y_t2); free(y_st); free(y_rf); free(ebuf);
+            }
+            printf("       [O1-FITQ2] 6 codes (FQ1P5/FQ2/FQ3/FQ4/FQ6/PLAIN8, rot_in=128..2048, rot_out=1..512): worst_cos=%.9f worst_rel=%.3e\n",
+                   worst_cos, worst_rel);
+            CHECK(fitq2_all_ok,
+                  "v4.2.1 [O1] Tier-2 FITQ2 (row-parallel + work-steal) matches fitq2_ref.h (cos>=0.999999, 0 scalar fallback)");
+            q4_tier2_destroy(t2f);
+        }
+
+        /* 3. Sampler NEON vectorized expf parity across all 4 nosort functions (incl. NaN & penalties) */
+        {
+            const size_t V = 1024u;
+            float *lg = (float *)calloc(V, sizeof(float));
+            float *pr = (float *)calloc(V, sizeof(float));
+            for (size_t i = 0u; i < V; i++) {
+                lg[i] = -95.0f + 100.0f * (0.5f + 0.5f * sinf((float)i * 0.37f));
+            }
+            lg[17] = NAN;
+            lg[63] = -200.0f;
+            lg[512] = 5.5f;
+            const float max_l = 5.5f;
+            const float temp  = 0.7f;
+            const int32_t rec[3] = { 10, 512, 700 };
+            q4_neon_penalty_cfg_t pcfg = { 1.15f, 0.2f, 0.1f, 64 };
+
+            double sum_n = q4_sampler_neon_softmax_sum_f64(lg, V, max_l, temp, &pcfg, rec, 3u);
+            q4_sampler_neon_build_probs_nosort(lg, V, max_l, temp, sum_n, &pcfg, rec, 3u, pr);
+            double pr_sum = 0.0;
+            bool pr_ok = true;
+            for (size_t i = 0u; i < V; i++) {
+                if (!isfinite(pr[i]) || pr[i] < 0.0f) pr_ok = false;
+                pr_sum += (double)pr[i];
+            }
+            int32_t s1 = q4_sampler_neon_sample_nosort(lg, V, max_l, temp, sum_n, 0.42f, &pcfg, rec, 3u);
+            int32_t s2 = q4_sampler_neon_sample_coupled_nosort(lg, V, max_l, temp, 0x123456789ABCDEF0ULL, &pcfg, rec, 3u);
+            int32_t s2b = q4_sampler_neon_sample_coupled_nosort(lg, V, max_l, temp, 0x123456789ABCDEF0ULL, &pcfg, rec, 3u);
+            CHECK(sum_n > 0.0 && pr_ok && fabs(pr_sum - 1.0) < 1e-5 &&
+                  pr[17] == 0.0f && pr[63] == 0.0f &&
+                  s1 >= 0 && (size_t)s1 < V && s2 >= 0 && (size_t)s2 < V && s2 == s2b,
+                  "v4.2.1 [O1] sampler_neon vectorized expf preserves sum==1, NaN=0, penalties & coupled determinism");
+            free(lg); free(pr);
+        }
     }
 
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);

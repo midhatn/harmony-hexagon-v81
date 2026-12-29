@@ -228,6 +228,10 @@ if [[ -d "${ROOT_DIR}/include" ]]; then
 fi
 ANDROID_API="${ANDROID_API:-31}"
 ANDROID_MARCH="${ANDROID_MARCH:-armv8.2-a+fp16+dotprod}"
+# NOTE (NDK r29 / Clang 21): -mtune=oryon-1 leaks ARMv8.3 ldapr even under
+# -march=armv8.2-a+fp16+dotprod; -mtune=cortex-x4 keeps 0 non-v8.2 ISA leaks
+# for Play-Store ARMv8.2 universality (override via ANDROID_MTUNE=oryon-1 for SM8850-only).
+ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
 
 case "${MODE}" in
@@ -357,7 +361,7 @@ case "${MODE}" in
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
         OBJ_DIR="${BUILD_DIR}/obj_android_cpu"
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE -DQ4_CPU_REF)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE -DQ4_CPU_REF)
         echo "[build] ARM64 Android API ${ANDROID_API} CPU-ref + NEON asm (${CC}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
         OBJS=()
@@ -393,7 +397,7 @@ case "${MODE}" in
             echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback (-DQ4_CPU_REF)"
             FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, -MMD -MP)"
         prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}"
@@ -441,7 +445,7 @@ case "${MODE}" in
         # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
         # - Reproducible -g1 line tables + SHA-1 GNU Build-ID -> extracted to symbols/arm64-v8a/*.so.dbg before stripping
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"

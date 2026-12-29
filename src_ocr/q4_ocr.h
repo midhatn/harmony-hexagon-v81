@@ -448,6 +448,72 @@ void q4ocr_q8_0_gemm_s23_sdot_aarch64(const int8_t *w_pack,
                                       const float *a_sc,
                                       uint32_t nblk,
                                       float *out_4x4);
+
+void q4ocr_gemm_i8_smmla_8x12_aarch64(const int8_t *a_pack,
+                                      const int8_t *bp0,
+                                      const int8_t *bp1,
+                                      const int8_t *bp2,
+                                      float *c_out,
+                                      uint32_t k_blocks8,
+                                      size_t ldc_floats,
+                                      const float *a_scales,
+                                      const float *b_scales,
+                                      const float *bias_opt);
+
+void q4ocr_gemm_i8_smmla_8x12_i32_aarch64(const int8_t *a_pack,
+                                          const int8_t *bp0,
+                                          const int8_t *bp1,
+                                          const int8_t *bp2,
+                                          int32_t *c_i32,
+                                          uint32_t k_blocks8,
+                                          uint32_t accum);
+
+void q4ocr_gemv_w4g64_sdot_1pass_aarch64(const uint8_t *w0,
+                                         const uint8_t *w1,
+                                         const uint8_t *w2,
+                                         const uint8_t *w3,
+                                         const int8_t *xq,
+                                         const float *xd,
+                                         uint32_t n_groups,
+                                         float out4[4]);
+
+void q4ocr_gemv_w4g64_sdot_s16_aarch64(const uint8_t *w0,
+                                       const uint8_t *w1,
+                                       const uint8_t *w2,
+                                       const uint8_t *w3,
+                                       const int8_t *xq_hi,
+                                       const int8_t *xq_lo,
+                                       const float *xd,
+                                       uint32_t n_groups,
+                                       float out4[4]);
+
+void q4ocr_gemv_q8row_sdot_1pass_aarch64(const int8_t *w0,
+                                         const int8_t *w1,
+                                         const int8_t *w2,
+                                         const int8_t *w3,
+                                         const int8_t *xq,
+                                         uint32_t k_vec16,
+                                         int32_t out4[4]);
+
+void q4ocr_gemv_q8row_sdot_s16_aarch64(const int8_t *w0,
+                                       const int8_t *w1,
+                                       const int8_t *w2,
+                                       const int8_t *w3,
+                                       const int8_t *xq_hi,
+                                       const int8_t *xq_lo,
+                                       uint32_t k_vec16,
+                                       int32_t out_hi4[4],
+                                       int32_t out_lo4[4]);
+
+void q4ocr_gemm_w4g64_smmla_8x4_aarch64(const uint8_t *w0,
+                                        const uint8_t *w1,
+                                        const uint8_t *w2,
+                                        const uint8_t *w3,
+                                        const int8_t *a_pack_hi,
+                                        const int8_t *a_pack_lo,
+                                        const float *a_sc,
+                                        uint32_t n_groups,
+                                        float *out_8x4);
 #endif
 
 /* =========================================================================
@@ -461,6 +527,13 @@ void   q4_ocr_q8_pack_weights(q4_ocr_backend_t backend,
                               uint32_t N,
                               uint32_t K,
                               int8_t *dst_packed);
+
+/* Branchless 2D Hilbert + U-order block-map bijection for L2-aware GEMM tiling */
+void   q4_ocr_blockmap_mng(uint32_t task_idx,
+                           uint32_t m_groups,
+                           uint32_t n_groups,
+                           uint32_t *out_mg,
+                           uint32_t *out_ng);
 
 /* Extended Q8_ROW GEMM with pre-packed B, reusable scratch, fused act & residual add */
 int  q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,

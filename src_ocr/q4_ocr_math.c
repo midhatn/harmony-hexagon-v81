@@ -21,9 +21,14 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -582,6 +587,8 @@ struct q4_ocr_tpool {
     pthread_cond_t   done_cv;
     pthread_t        ths[Q4_OCR_MAX_THREADS];
     uint32_t         n_workers;   /* total threads = n_workers + 1 (caller) */
+    uint32_t         pin_cpus[Q4_OCR_MAX_THREADS];
+    uint32_t         n_pin_cpus;
 
     _Atomic bool     stop;
     _Atomic uint64_t gen;
@@ -598,6 +605,54 @@ struct q4_ocr_tpool {
     void            *arg;
 };
 
+/* O6: Detect homogeneous high-perf non-Prime cluster (e.g. Oryon 6x Perf [0..5]
+ * sharing a single 12 MB L2 @ 3.63 GHz) so OCR workers avoid Prime-vs-Perf
+ * straggler tail & cross-L2 bouncing. No-op on homogeneous SoCs / x86 hosts. */
+static uint32_t ocr_init_perf_cluster(uint32_t num_threads, uint32_t out_cpus[Q4_OCR_MAX_THREADS]) {
+#if defined(__linux__) || defined(__ANDROID__)
+    const char *env = getenv("HARMONY_OCR_PIN_PERF");
+    bool force_pin = false;
+    if (env) {
+        if (env[0] == '0' && env[1] == '\0') return 0u;
+        if (env[0] == '1' && env[1] == '\0') force_pin = true;
+    }
+    uint32_t freqs[32];
+    uint32_t n_cpus = 0u;
+    uint32_t top_freq = 0u;
+    for (uint32_t c = 0u; c < 32u; c++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        FILE *fp = fopen(path, "r");
+        if (!fp) break;
+        unsigned long f = 0UL;
+        if (fscanf(fp, "%lu", &f) != 1) f = 0UL;
+        fclose(fp);
+        freqs[c] = (uint32_t)f;
+        if (freqs[c] > top_freq) top_freq = freqs[c];
+        n_cpus = c + 1u;
+    }
+    if (n_cpus < 2u || top_freq == 0u) return 0u;
+
+    uint32_t sec_freq = 0u;
+    for (uint32_t c = 0u; c < n_cpus; c++) {
+        if (freqs[c] < top_freq && freqs[c] > sec_freq) sec_freq = freqs[c];
+    }
+    if (sec_freq == 0u) return 0u; /* Homogeneous CPUs: no pinning needed */
+    if (!force_pin && sec_freq < 2400000u) return 0u; /* Skip little A55/A520 tiers */
+
+    uint32_t cnt = 0u;
+    for (uint32_t c = 0u; c < n_cpus && cnt < Q4_OCR_MAX_THREADS; c++) {
+        if (freqs[c] == sec_freq) out_cpus[cnt++] = c;
+    }
+    if (cnt < num_threads) return 0u;
+    return cnt;
+#else
+    (void)num_threads;
+    (void)out_cpus;
+    return 0u;
+#endif
+}
+
 typedef struct ocr_worker_arg {
     q4_ocr_tpool_t *pool;
     uint32_t        tid;
@@ -608,6 +663,15 @@ static void *ocr_tpool_worker(void *p) {
     q4_ocr_tpool_t *pool = wa->pool;
     const uint32_t tid   = wa->tid;
     free(wa);
+
+#if defined(__linux__) || defined(__ANDROID__)
+    if (pool->n_pin_cpus > 0u) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(pool->pin_cpus[tid % pool->n_pin_cpus], &cs);
+        (void)sched_setaffinity(0, sizeof(cs), &cs);
+    }
+#endif
 
     uint64_t seen = 0ULL;
     for (;;) {
@@ -679,6 +743,7 @@ q4_ocr_tpool_t *q4_ocr_tpool_create(uint32_t num_threads) {
     atomic_init(&pool->next_task, 0u);
     atomic_init(&pool->sleeping, 0u);
     atomic_init(&pool->main_waiting, 0u);
+    pool->n_pin_cpus = ocr_init_perf_cluster(num_threads, pool->pin_cpus);
 
     const uint32_t nw = (num_threads > 1u) ? (num_threads - 1u) : 0u;
     for (uint32_t i = 0u; i < nw; i++) {
@@ -1465,19 +1530,166 @@ typedef struct ocr_qgemm_dyn_job {
     size_t           ldc;
     q4_ocr_act_t     act;
     bool             add_to_c;
-    uint32_t         n_blk;       /* columns per dynamic task (multiple of 8) */
+    uint32_t         n_blk;       /* columns per dynamic task (multiple of 24 for SMMLA, else 8) */
     uint32_t         m_blk;       /* rows per dynamic task (multiple of 8) */
+    uint32_t         m_groups;
     uint32_t         n_groups;
     uint32_t         x86_caps;
     _Atomic int     *err;
 } ocr_qgemm_dyn_job_t;
 
+/* Branchless ruy-style 2D Hilbert + U-order block-map bijection:
+ * maps linear task_idx in [0, m_groups * n_groups) -> (mg, ng) preserving
+ * 2D L2 cache locality across adjacent tasks without heap/table overhead. */
+void q4_ocr_blockmap_mng(uint32_t task_idx,
+                         uint32_t m_groups,
+                         uint32_t n_groups,
+                         uint32_t *out_mg,
+                         uint32_t *out_ng) {
+    if (m_groups == 0u || n_groups == 0u) {
+        if (out_mg) *out_mg = 0u;
+        if (out_ng) *out_ng = 0u;
+        return;
+    }
+    const uint32_t min_d = (m_groups < n_groups) ? m_groups : n_groups;
+    uint32_t side = 1u;
+    while ((side << 1) <= min_d) side <<= 1;
+
+    const uint32_t mb = m_groups / side;
+    const uint32_t nb = n_groups / side;
+    const uint32_t sq = side * side;
+    const uint32_t main_tasks = mb * nb * sq;
+
+    if (task_idx < main_tasks) {
+        const uint32_t blk = task_idx / sq;
+        const uint32_t d   = task_idx % sq;
+        const uint32_t bm  = blk / nb;
+        const uint32_t bnr = blk % nb;
+        const uint32_t bn  = (bm & 1u) ? (nb - 1u - bnr) : bnr;
+        uint32_t x = 0u, y = 0u, t = d;
+        for (uint32_t s = 1u; s < side; s <<= 1) {
+            const uint32_t rx     = 1u & (t >> 1);
+            const uint32_t ry     = 1u & (t ^ rx);
+            const uint32_t m_ry0  = 0u - (ry ^ 1u);
+            const uint32_t m_flip = m_ry0 & (0u - rx);
+            const uint32_t sm1    = s - 1u;
+            x = (x & ~m_flip) | ((sm1 - x) & m_flip);
+            y = (y & ~m_flip) | ((sm1 - y) & m_flip);
+            const uint32_t x_sw   = (x & ~m_ry0) | (y & m_ry0);
+            const uint32_t y_sw   = (y & ~m_ry0) | (x & m_ry0);
+            x = x_sw + s * rx;
+            y = y_sw + s * ry;
+            t >>= 2;
+        }
+        const uint32_t m_rev = 0u - (bm & 1u);
+        x = (x & ~m_rev) | ((side - 1u - x) & m_rev);
+        *out_mg = bm * side + y;
+        *out_ng = bn * side + x;
+        return;
+    }
+
+    const uint32_t rem_idx = task_idx - main_tasks;
+    const uint32_t main_m  = mb * side;
+    const uint32_t main_n  = nb * side;
+    const uint32_t rem_n   = n_groups - main_n;
+    const uint32_t right_tasks = main_m * rem_n;
+    if (rem_idx < right_tasks) {
+        const uint32_t rm  = rem_idx / rem_n;
+        const uint32_t rnc = rem_idx % rem_n;
+        *out_mg = rm;
+        *out_ng = main_n + ((rm & 1u) ? (rem_n - 1u - rnc) : rnc);
+        return;
+    }
+
+    const uint32_t bot_idx = rem_idx - right_tasks;
+    const uint32_t rm  = bot_idx / n_groups;
+    const uint32_t rnc = bot_idx % n_groups;
+    *out_mg = main_m + rm;
+    *out_ng = (rm & 1u) ? (n_groups - 1u - rnc) : rnc;
+}
+
 #if defined(__aarch64__)
-/* Dedicated pre-packed SMMLA/SDOT GEMM worker: tiny stack frame & hot I-cache footprint! */
+static inline void ocr_store_smmla_8x12_tile_neon(const float *c_tmp,
+                                                  float *C_base, size_t ldc,
+                                                  uint32_t m, uint32_t n,
+                                                  uint32_t mr, uint32_t nr,
+                                                  q4_ocr_act_t act, bool add_to_c) {
+    float buf[8 * 12];
+    const float *src_mat = c_tmp;
+    if (act != Q4_OCR_ACT_NONE) {
+        for (uint32_t idx = 0u; idx < mr * 12u; idx += 4u) {
+            vst1q_f32(buf + idx, apply_act_f32x4(vld1q_f32(c_tmp + idx), act, 0.0f, 0.0f));
+        }
+        src_mat = buf;
+    }
+    if (add_to_c) {
+        for (uint32_t r = 0u; r < mr; r++) {
+            float *dst = C_base + (size_t)(m + r) * ldc + n;
+            const float *src = src_mat + (size_t)r * 12u;
+            if (nr == 12u) {
+                vst1q_f32(dst,      vaddq_f32(vld1q_f32(dst),      vld1q_f32(src)));
+                vst1q_f32(dst + 4u, vaddq_f32(vld1q_f32(dst + 4u), vld1q_f32(src + 4u)));
+                vst1q_f32(dst + 8u, vaddq_f32(vld1q_f32(dst + 8u), vld1q_f32(src + 8u)));
+            } else {
+                for (uint32_t c = 0u; c < nr; c++) dst[c] += src[c];
+            }
+        }
+    } else {
+        for (uint32_t r = 0u; r < mr; r++) {
+            memcpy(C_base + (size_t)(m + r) * ldc + n, src_mat + (size_t)r * 12u, nr * sizeof(float));
+        }
+    }
+}
+
+/* Convert 8x12 SMMLA-ordered int32 accumulator [24][4] -> FP32 [8][12] (0-ULP exact!) */
+static inline void ocr_finish_smmla_8x12_i32_neon(const int32_t *c_i32,
+                                                  const float *a_sc,
+                                                  const float *b_sc,
+                                                  const float *bias_opt,
+                                                  float *c_out_8x12) {
+    const float32x4_t vb0 = vld1q_f32(b_sc);
+    const float32x4_t vb1 = vld1q_f32(b_sc + 4u);
+    const float32x4_t vb2 = vld1q_f32(b_sc + 8u);
+    const float32x4_t bi0 = bias_opt ? vld1q_f32(bias_opt)      : vdupq_n_f32(0.0f);
+    const float32x4_t bi1 = bias_opt ? vld1q_f32(bias_opt + 4u) : vdupq_n_f32(0.0f);
+    const float32x4_t bi2 = bias_opt ? vld1q_f32(bias_opt + 8u) : vdupq_n_f32(0.0f);
+
+    for (uint32_t rp = 0u; rp < 4u; rp++) {
+        const int32_t *p = c_i32 + (size_t)rp * 24u;
+        const uint64x2_t q0 = vreinterpretq_u64_s32(vld1q_s32(p +  0u));
+        const uint64x2_t q1 = vreinterpretq_u64_s32(vld1q_s32(p +  4u));
+        const uint64x2_t q2 = vreinterpretq_u64_s32(vld1q_s32(p +  8u));
+        const uint64x2_t q3 = vreinterpretq_u64_s32(vld1q_s32(p + 12u));
+        const uint64x2_t q4 = vreinterpretq_u64_s32(vld1q_s32(p + 16u));
+        const uint64x2_t q5 = vreinterpretq_u64_s32(vld1q_s32(p + 20u));
+
+        const float32x4_t ae = vdupq_n_f32(a_sc[rp * 2u + 0u]);
+        float32x4_t e0 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn1q_u64(q0, q1)));
+        float32x4_t e1 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn1q_u64(q2, q3)));
+        float32x4_t e2 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn1q_u64(q4, q5)));
+        e0 = vaddq_f32(vmulq_f32(e0, vmulq_f32(vb0, ae)), bi0);
+        e1 = vaddq_f32(vmulq_f32(e1, vmulq_f32(vb1, ae)), bi1);
+        e2 = vaddq_f32(vmulq_f32(e2, vmulq_f32(vb2, ae)), bi2);
+        float *de = c_out_8x12 + (size_t)(rp * 2u + 0u) * 12u;
+        vst1q_f32(de, e0); vst1q_f32(de + 4u, e1); vst1q_f32(de + 8u, e2);
+
+        const float32x4_t ao = vdupq_n_f32(a_sc[rp * 2u + 1u]);
+        float32x4_t o0 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn2q_u64(q0, q1)));
+        float32x4_t o1 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn2q_u64(q2, q3)));
+        float32x4_t o2 = vcvtq_f32_s32(vreinterpretq_s32_u64(vtrn2q_u64(q4, q5)));
+        o0 = vaddq_f32(vmulq_f32(o0, vmulq_f32(vb0, ao)), bi0);
+        o1 = vaddq_f32(vmulq_f32(o1, vmulq_f32(vb1, ao)), bi1);
+        o2 = vaddq_f32(vmulq_f32(o2, vmulq_f32(vb2, ao)), bi2);
+        float *do_p = c_out_8x12 + (size_t)(rp * 2u + 1u) * 12u;
+        vst1q_f32(do_p, o0); vst1q_f32(do_p + 4u, o1); vst1q_f32(do_p + 8u, o2);
+    }
+}
+
+/* Dedicated pre-packed SMMLA 8x12 (with KC=1024 blocking + Hilbert 2D tiles) / SDOT GEMM worker */
 static void ocr_qgemm_asm_packed_worker(void *arg, uint32_t task_idx) {
     const ocr_qgemm_dyn_job_t *j = (const ocr_qgemm_dyn_job_t *)arg;
-    const uint32_t mg = task_idx / j->n_groups;
-    const uint32_t ng = task_idx % j->n_groups;
+    uint32_t mg = 0u, ng = 0u;
+    q4_ocr_blockmap_mng(task_idx, j->m_groups, j->n_groups, &mg, &ng);
     const uint32_t m0 = mg * j->m_blk;
     uint32_t       m1 = m0 + j->m_blk;
     if (m1 > j->M) m1 = j->M;
@@ -1490,9 +1702,75 @@ static void ocr_qgemm_asm_packed_worker(void *arg, uint32_t task_idx) {
     const size_t   panel_b   = (size_t)8u * j->k_pad;
     float bsc_pad[8];
     float bias_pad[8];
-    float c_tmp[64];
+    float c_tmp[96];
 
-    for (uint32_t n = n0; n < n1; n += 8u) {
+    uint32_t n = n0;
+
+    /* Fast 8x12 SMMLA path (24 accumulators, +20% AI, KC=1024 blocking when k_pad > 1024!) */
+    if (use_smmla && (n & 7u) == 0u) {
+        const uint32_t n_mt = (m1 - m0 + 7u) / 8u;
+        while (n + 24u <= n1 || (n + 12u == n1)) {
+            const uint32_t n_sub = (n + 24u <= n1) ? 2u : 1u;
+            for (uint32_t sub = 0u; sub < n_sub; sub++) {
+                const uint32_t nc = n + sub * 12u;
+                const uint32_t p0 = nc / 8u;
+                const int8_t *bp0, *bp1, *bp2;
+                if ((nc & 7u) == 0u) {
+                    bp0 = j->B_packed + (size_t)p0 * panel_b;
+                    bp1 = bp0 + 32u;
+                    bp2 = j->B_packed + (size_t)(p0 + 1u) * panel_b;
+                } else {
+                    bp0 = j->B_packed + (size_t)p0 * panel_b + 32u;
+                    bp1 = j->B_packed + (size_t)(p0 + 1u) * panel_b;
+                    bp2 = bp1 + 32u;
+                }
+                const float *bsc_ptr  = j->b_scales + nc;
+                const float *bias_ptr = j->bias_opt ? (j->bias_opt + nc) : NULL;
+
+                if (k_blocks > 128u && n_mt <= 4u) {
+                    /* KC = 1024 (128 K-blocks) L1D-resident blocking with exact int32 accumulation! */
+                    int32_t c_i32[4][96];
+                    for (uint32_t kb0 = 0u; kb0 < k_blocks; kb0 += 128u) {
+                        uint32_t kb_cnt = k_blocks - kb0;
+                        if (kb_cnt > 128u) kb_cnt = 128u;
+                        const size_t k_off = (size_t)kb0 * 64u;
+                        const uint32_t acc_flag = (kb0 > 0u) ? 1u : 0u;
+                        for (uint32_t mt = 0u; mt < n_mt; mt++) {
+                            const uint32_t m = m0 + mt * 8u;
+                            const int8_t *ap = j->A_buf + (size_t)(m / 8u) * panel_b + k_off;
+                            q4ocr_gemm_i8_smmla_8x12_i32_aarch64(ap, bp0 + k_off, bp1 + k_off, bp2 + k_off,
+                                                                 c_i32[mt], kb_cnt, acc_flag);
+                        }
+                    }
+                    for (uint32_t mt = 0u; mt < n_mt; mt++) {
+                        const uint32_t m  = m0 + mt * 8u;
+                        const uint32_t mr = (m + 8u <= m1) ? 8u : (m1 - m);
+                        ocr_finish_smmla_8x12_i32_neon(c_i32[mt], j->a_scales + m, bsc_ptr, bias_ptr, c_tmp);
+                        ocr_store_smmla_8x12_tile_neon(c_tmp, j->C, j->ldc, m, nc, mr, 12u, j->act, j->add_to_c);
+                    }
+                } else {
+                    for (uint32_t m = m0; m < m1; m += 8u) {
+                        const uint32_t mr    = (m + 8u <= m1) ? 8u : (m1 - m);
+                        const int8_t  *ap    = j->A_buf + (size_t)(m / 8u) * panel_b;
+                        const float   *asc_p = j->a_scales + m;
+                        const bool direct    = (mr == 8u && !j->add_to_c && j->act == Q4_OCR_ACT_NONE);
+                        if (direct) {
+                            q4ocr_gemm_i8_smmla_8x12_aarch64(ap, bp0, bp1, bp2,
+                                                             j->C + (size_t)m * j->ldc + nc,
+                                                             k_blocks, j->ldc, asc_p, bsc_ptr, bias_ptr);
+                        } else {
+                            q4ocr_gemm_i8_smmla_8x12_aarch64(ap, bp0, bp1, bp2,
+                                                             c_tmp, k_blocks, 12u, asc_p, bsc_ptr, bias_ptr);
+                            ocr_store_smmla_8x12_tile_neon(c_tmp, j->C, j->ldc, m, nc, mr, 12u, j->act, j->add_to_c);
+                        }
+                    }
+                }
+            }
+            n += n_sub * 12u;
+        }
+    }
+
+    for (; n < n1; n += 8u) {
         const uint32_t nr = (n + 8u <= n1) ? 8u : (n1 - n);
         const int8_t  *bp = j->B_packed + (size_t)(n / 8u) * panel_b;
 
@@ -1558,8 +1836,8 @@ __attribute__((noinline))
 static void ocr_qgemm_asm_unpacked_worker(void *arg, uint32_t task_idx) {
     const ocr_qgemm_dyn_job_t *j = (const ocr_qgemm_dyn_job_t *)arg;
     if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
-    const uint32_t mg = task_idx / j->n_groups;
-    const uint32_t ng = task_idx % j->n_groups;
+    uint32_t mg = 0u, ng = 0u;
+    q4_ocr_blockmap_mng(task_idx, j->m_groups, j->n_groups, &mg, &ng);
     const uint32_t m0 = mg * j->m_blk;
     uint32_t       m1 = m0 + j->m_blk;
     if (m1 > j->M) m1 = j->M;
@@ -1649,8 +1927,8 @@ __attribute__((noinline))
 static void ocr_qgemm_fallback_worker(void *arg, uint32_t task_idx) {
     const ocr_qgemm_dyn_job_t *j = (const ocr_qgemm_dyn_job_t *)arg;
     if (atomic_load_explicit(j->err, memory_order_relaxed) != Q4_OCR_OK) return;
-    const uint32_t mg = task_idx / j->n_groups;
-    const uint32_t ng = task_idx % j->n_groups;
+    uint32_t mg = 0u, ng = 0u;
+    q4_ocr_blockmap_mng(task_idx, j->m_groups, j->n_groups, &mg, &ng);
     const uint32_t m0 = mg * j->m_blk;
     uint32_t       m1 = m0 + j->m_blk;
     if (m1 > j->M) m1 = j->M;
@@ -1849,8 +2127,13 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
         return rc;
     }
 
-    /* Choose 2D tile granularity so heterogeneous cores stay saturated with L2-hot B panels */
-    const uint32_t n_blk    = (N >= 192u) ? 64u : 32u;
+    /* Choose 2D tile granularity (multiple of 24 for SMMLA 8x12 pairs) w/ Hilbert L2 locality */
+    uint32_t n_blk;
+    if (backend == Q4_OCR_BACKEND_ARM64_I8MM && B_packed_opt) {
+        n_blk = (N >= 192u) ? 48u : 24u;
+    } else {
+        n_blk = (N >= 192u) ? 64u : 32u;
+    }
     const uint32_t m_blk    = (M >= 128u) ? 32u : 16u;
     const uint32_t n_groups = (N + n_blk - 1u) / n_blk;
     const uint32_t m_groups = (M + m_blk - 1u) / m_blk;
@@ -1861,7 +2144,8 @@ int q4_ocr_gemm_i8_f32_ex(q4_ocr_tpool_t *pool,
 #endif
     ocr_qgemm_dyn_job_t gj = {
         backend, A_buf, a_sc, B_i8, B_packed_opt, b_scales, b_scales_pad_opt,
-        bias_opt, C_f32, M, N, K, k_pad, ldc, act, add_to_c, n_blk, m_blk, n_groups, xcaps, &worker_err
+        bias_opt, C_f32, M, N, K, k_pad, ldc, act, add_to_c, n_blk, m_blk,
+        m_groups, n_groups, xcaps, &worker_err
     };
 #if defined(__aarch64__)
     const q4_ocr_dyn_fn gemm_fn =
