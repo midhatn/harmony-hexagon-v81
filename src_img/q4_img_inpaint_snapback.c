@@ -366,37 +366,22 @@ int q4_img_inpaint_plan_denoise_schedule(const q4_img_sched_state_t *full_sched,
 
     memset(out_plan, 0, sizeof(*out_plan));
 
-    if (denoise_strength >= 0.9999f) {
-        out_plan->start_step   = 0u;
-        out_plan->active_steps = full_n;
-        out_plan->sigma_start  = full_sched->sigmas[0];
-        for (uint32_t i = 0u; i <= full_n; i++) {
-            out_plan->sigmas_eff[i] = full_sched->sigmas[i];
-        }
-        out_plan->sigmas_eff[full_n] = 0.0f;
-        return Q4_IMG_OK;
+    /* Plan active step count in unshifted linear time/step space (matching
+     * Diffusers FluxInpaintPipeline / SDEdit): exp(mu)-shifted sigmas for
+     * FLUX.2-klein-4B (e.g. [1.0, 0.958, 0.883, 0.716] at 512px or
+     * [1.0, 0.968, 0.910, 0.771] at 1024px) are steeply warped near 1.0,
+     * so comparing raw denoise_strength against shifted sigmas[s] would
+     * collapse default denoise=0.85 to 1 blurry step. */
+    uint32_t act = full_n;
+    if (denoise_strength < 0.9999f) {
+        const float scaled = (float)full_n * denoise_strength;
+        int32_t rounded = (int32_t)floorf(scaled + 0.5f);
+        if (rounded < 1) rounded = 1;
+        if ((uint32_t)rounded > full_n) rounded = (int32_t)full_n;
+        act = (uint32_t)rounded;
     }
 
-    /* Find the earliest active step whose sigma <= denoise_strength */
-    uint32_t start = full_n;
-    for (uint32_t s = 0u; s < full_n; s++) {
-        if (full_sched->sigmas[s] <= denoise_strength + 1e-6f) {
-            start = s;
-            break;
-        }
-    }
-
-    if (start >= full_n) {
-        /* denoise_strength is smaller than the smallest non-zero sigma: run 1 final tail step */
-        out_plan->start_step    = full_n - 1u;
-        out_plan->active_steps  = 1u;
-        out_plan->sigma_start   = denoise_strength;
-        out_plan->sigmas_eff[0] = denoise_strength;
-        out_plan->sigmas_eff[1] = 0.0f;
-        return Q4_IMG_OK;
-    }
-
-    const uint32_t act = full_n - start;
+    const uint32_t start = full_n - act;
     out_plan->start_step   = start;
     out_plan->active_steps = act;
     out_plan->sigma_start  = full_sched->sigmas[start];
