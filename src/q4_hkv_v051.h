@@ -2,13 +2,15 @@
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 Harmony Contributors
  *
- * src/q4_hkv_v051.h - Clean-Room C11 HorizonKV v0.2.1-v0.5.1 Enhancements
+ * src/q4_hkv_v051.h - Clean-Room C11 HorizonKV v0.2.1-v0.8.3 Enhancements
  *                     for Harmony Engine (Qwen4-35B-A3B 10-Layer QSA + GDN)
  *
  * Modular, zero-collision companion to include/q4_flashadapter_kv.h,
  * src/q4_kv_snapshot.h, and src/q4_kv_aead.h covering:
  *   1. layer % R Staggered QSA Block Refresh + cos < 0.55-Guarded ri=16 Policy
- *      (conservative default R=8; opt-in up to R=16 strictly drift-guarded)
+ *      + HKV v0.8.3 PR #35 refresh_phase / flush_phase Session Persistence
+ *      (conservative default R=8; opt-in up to R=16 strictly drift-guarded;
+ *       execution-order rank preserved across reload & interval rescaling)
  *   2. Layerwise Prefill L4 KV Spill Planner & Single-Layer Streaming Executor
  *      (spill KV pages layer-by-layer during 32K-1M prefill -> -3+ GiB peak RAM)
  *   3. Width-Debiased SBOX Upper-Bound Stage-1a Pruning (0 extra disk bytes,
@@ -20,6 +22,10 @@
  *   6. Ephemeral ARMv8 AES-256-GCM AEAD + 0 ms Crypto-Shredding (src/q4_kv_aead.h)
  *   7. Generation-Isolated Append-Only .q4state Delta Log (multi-branch edit,
  *      instant rollback, crash-safe CRC32-chained trailer, 0 base-state rewrites)
+ *   8. HKV v0.8.1-v0.8.3 Bounded Thread-Safe _L4FDPool (RLIMIT_NOFILE-aware LRU
+ *      FD cache with reference-counted pins, deferred retire, & EMFILE recovery)
+ *   9. HKV v0.8.2-v0.8.3 PR #47 Zero-Read-Amplification Layerwise L4 Prefill
+ *      (eliminates O(T^2) streaming L4 read amp -> 0 B prefill L4 reads!)
  *
  * Strictly valid ISO C11, binary-identical on-disk ABI across LP64 & ILP32.
  */
@@ -64,6 +70,26 @@ extern "C" {
 #define Q4_HKV051_REFRESH_MAX             16u    /* Opt-in max when drift-guarded (cos >= 0.55) */
 #define Q4_HKV051_DRIFT_TAU_MIN           0.55f  /* Mandatory minimum cosine threshold for R > 1 */
 #define Q4_HKV051_DRIFT_TAU_DEFAULT       0.55f
+
+/* HKV v0.8.3 PR #35: Session refresh_phase / flush_phase persistence ABI */
+#define Q4_HKV_PHASE_MAGIC                0x48503451u /* "Q4PH" LE */
+#define Q4_HKV_PHASE_VER_LEGACY           1u          /* Legacy manifest (may omit flush/refresh) */
+#define Q4_HKV_PHASE_VER_CURRENT          2u          /* PR #35: persists flush_phase + refresh_phase */
+#define Q4_HKV_PHASE_FLAG_HAS_REFRESH     (1u << 0)
+#define Q4_HKV_PHASE_FLAG_HAS_FLUSH       (1u << 1)
+#define Q4_HKV_PHASE_MANIFEST_BYTES       112u        /* Fixed LP64/ILP32-identical LE wire size */
+
+/* HKV v0.8.1-v0.8.3: Bounded _L4FDPool EMFILE guard constants */
+#define Q4_HKV_FDPOOL_DEFAULT_MAX_FDS     64u
+#define Q4_HKV_FDPOOL_MIN_FDS             1u
+#define Q4_HKV_FDPOOL_MAX_FDS             1024u
+#define Q4_HKV_FDPOOL_PATH_MAX            512u
+
+/* HKV v0.8.2-v0.8.3 PR #47: Zero-Read-Amp Layerwise L4 Prefill constants */
+#define Q4_HKV_ZRA_DEFAULT_Q_CHUNK        1024u
+#define Q4_HKV_ZRA_DEFAULT_ARCHIVE_CHUNK  1024u
+#define Q4_HKV_ZRA_DEFAULT_HOT_WINDOW     Q4_FA_RECENT_TOKENS /* 128 tokens */
+#define Q4_HKV_ZRA_AEAD_REC_BYTES         (8u + Q4_AEAD_NONCE_BYTES + Q4_AEAD_TAG_BYTES + Q4_FA_PAGE_BYTES)
 
 /* Enhancement 3: SBOX Stage-1a pruning constants (0 extra disk bytes!) */
 #define Q4_HKV_SBOX_IDX_DIM               Q4_FA_IDX_DIM    /* 128 */
@@ -140,6 +166,9 @@ typedef struct q4_hkv_stagger_stats_s {
 typedef struct q4_hkv_stagger_scheduler_s {
     q4_hkv_refresh_policy_t policy;
     q4_hkv_stagger_layer_t  layers[Q4_FA_MAX_QSA_LAYERS];
+    uint32_t                flush_phase[Q4_FA_MAX_QSA_LAYERS];   /* PR #35 execution-order rank */
+    uint32_t                refresh_phase[Q4_FA_MAX_QSA_LAYERS]; /* PR #35 per-slot phase [0..R-1] */
+    bool                    has_custom_phases;                   /* True when custom order active */
     uint64_t                cur_step_tracked;
     uint32_t                cur_step_refreshes;
     bool                    has_cur_step;
@@ -183,6 +212,43 @@ int  q4_hkv_stagger_commit_reuse(q4_hkv_stagger_scheduler_t *sched,
 
 void q4_hkv_stagger_get_stats(const q4_hkv_stagger_scheduler_t *sched,
                               q4_hkv_stagger_stats_t *out_stats);
+
+/* HKV v0.8.3 PR #35: Custom execution-order flush_phase & refresh_phase control
+ * (supports non-sequential looped-depth models where execution order != slot order).
+ * If refresh_phase_opt is NULL, derives refresh_phase[j] = (flush_phase[j] * R) / L. */
+int  q4_hkv_stagger_set_phases(q4_hkv_stagger_scheduler_t *sched,
+                               const uint32_t *flush_phase,
+                               const uint32_t *refresh_phase_opt,
+                               uint32_t n_layers);
+
+int  q4_hkv_stagger_get_phases(const q4_hkv_stagger_scheduler_t *sched,
+                               uint32_t *out_flush_phase_opt,
+                               uint32_t *out_refresh_phase_opt,
+                               uint32_t n_layers);
+
+/* Encode/decode fixed 112-byte little-endian CRC32-protected session phase manifest.
+ * On decode:
+ *   - Legacy v1 manifests missing flush_phase fall back cleanly to slot order [0..L-1].
+ *   - v2 manifests restore saved flush_phase and (when override_refresh_interval_or_0 == 0)
+ *     restore saved refresh_phase verbatim.
+ *   - When override_refresh_interval_or_0 > 0, rescales refresh_phase[j] =
+ *     (flush_phase[j] * eff_ri) / n_qsa_layers using the preserved execution rank! */
+int  q4_hkv_stagger_encode_phase_manifest(const q4_hkv_stagger_scheduler_t *sched,
+                                          uint8_t out_buf[Q4_HKV_PHASE_MANIFEST_BYTES]);
+
+int  q4_hkv_stagger_decode_phase_manifest(q4_hkv_stagger_scheduler_t *sched,
+                                          const uint8_t buf[Q4_HKV_PHASE_MANIFEST_BYTES],
+                                          uint32_t override_refresh_interval_or_0);
+
+/* Atomic plaintext or AES-256-GCM AEAD file persistence for session phase manifests. */
+int  q4_hkv_stagger_save_phase_file(const q4_hkv_stagger_scheduler_t *sched,
+                                    const char *path,
+                                    q4_kv_aead_session_t *aead_or_null);
+
+int  q4_hkv_stagger_load_phase_file(q4_hkv_stagger_scheduler_t *sched,
+                                    const char *path,
+                                    q4_kv_aead_session_t *aead_or_null,
+                                    uint32_t override_refresh_interval_or_0);
 
 /* =========================================================================
  * 2. Enhancement 2: Layerwise Prefill L4 KV Spill Planner & Executor
@@ -660,6 +726,204 @@ void q4_hkv_dlog_lineage_free(q4_hkv_dlog_lineage_t *lin);
 
 void q4_hkv_dlog_get_stats(const q4_hkv_dlog_t *log,
                            q4_hkv_dlog_stats_t *out_stats);
+
+/* =========================================================================
+ * 7. HKV v0.8.1-v0.8.3: Bounded Thread-Safe _L4FDPool (EMFILE Guard)
+ *    - RLIMIT_NOFILE-aware LRU descriptor pool with reference-counted pins
+ *    - Deferred close on retire while pinned (0 use-after-close races)
+ *    - Automatic emergency LRU sweep & retry on OS EMFILE / ENFILE
+ *    - Optional root_dir confinement + O_NOFOLLOW | O_CLOEXEC + S_ISREG
+ * ========================================================================= */
+
+typedef struct q4_hkv_fdpool_config_s {
+    uint32_t    max_open_fds;        /* 0 => auto (RLIMIT-clamped default 64); [1..1024] */
+    const char *root_dir_opt;        /* Optional directory confinement (NULL => unconfined) */
+    bool        allow_create;        /* Allow O_CREAT on writable opens (default true) */
+    bool        enable_rlimit_clamp; /* Clamp cap below RLIMIT_NOFILE headroom (default true) */
+} q4_hkv_fdpool_config_t;
+
+typedef struct q4_hkv_fdpool_handle_s {
+    uint32_t slot_idx;
+    uint64_t generation;
+    int      fd;
+} q4_hkv_fdpool_handle_t;
+
+typedef struct q4_hkv_fdpool_stats_s {
+    uint32_t max_open_fds;
+    uint32_t current_open_fds;
+    uint32_t peak_open_fds;
+    uint32_t pinned_fds;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t emfile_recoveries;
+    uint64_t retires;
+    uint64_t bytes_read;
+    uint64_t bytes_written;
+} q4_hkv_fdpool_stats_t;
+
+typedef struct q4_hkv_fdpool q4_hkv_fdpool_t;
+
+void             q4_hkv_fdpool_config_default(q4_hkv_fdpool_config_t *out_cfg);
+q4_hkv_fdpool_t *q4_hkv_fdpool_create(const q4_hkv_fdpool_config_t *cfg_opt);
+void             q4_hkv_fdpool_destroy(q4_hkv_fdpool_t *pool);
+
+/* Acquire a reference-counted pinned descriptor for path (LRU-evicts idle entries
+ * and auto-recovers from OS EMFILE/ENFILE). Caller MUST release via q4_hkv_fdpool_release(). */
+int      q4_hkv_fdpool_acquire(q4_hkv_fdpool_t *pool,
+                               const char *path,
+                               bool writable,
+                               q4_hkv_fdpool_handle_t *out_handle);
+int      q4_hkv_fdpool_release(q4_hkv_fdpool_t *pool,
+                               q4_hkv_fdpool_handle_t *handle);
+
+/* Retire path from pool (closes immediately if unpinned; defers close until final
+ * release if currently pinned). Call before unlink/crypto-shred/compaction. */
+int      q4_hkv_fdpool_retire(q4_hkv_fdpool_t *pool, const char *path);
+
+/* Proactively close up to max_to_close_or_0_all unpinned cached descriptors. */
+uint32_t q4_hkv_fdpool_evict_idle(q4_hkv_fdpool_t *pool,
+                                  uint32_t max_to_close_or_0_all);
+
+/* Lock-free I/O helpers: pin -> full pread/pwrite loop outside pool lock -> release. */
+int      q4_hkv_fdpool_pread_all(q4_hkv_fdpool_t *pool,
+                                 const char *path,
+                                 void *buf,
+                                 size_t len,
+                                 uint64_t offset);
+int      q4_hkv_fdpool_pwrite_all(q4_hkv_fdpool_t *pool,
+                                  const char *path,
+                                  const void *buf,
+                                  size_t len,
+                                  uint64_t offset,
+                                  bool fsync_after);
+
+void     q4_hkv_fdpool_get_stats(q4_hkv_fdpool_t *pool,
+                                 q4_hkv_fdpool_stats_t *out_stats);
+
+/* =========================================================================
+ * 8. HKV v0.8.2-v0.8.3 PR #47: Zero-Read-Amplification Layerwise L4 Prefill
+ *    - Eliminates O(T^2) chunked streaming L4 read amplification (0 B reads!)
+ *    - Single-layer transient in-memory KV across all q_chunk tiles (~1/10 RAM)
+ *    - Sequential L4 TQ-K4V3 (+ optional AEAD + _L4FDPool) archive & hot-window
+ *      retention followed by immediate secure zeroing + transient buffer free
+ * ========================================================================= */
+
+typedef enum q4_hkv_prefill_mode_e {
+    Q4_HKV_PREFILL_MODE_AUTO      = 0u, /* Layerwise when single-layer KV fits budget; else Streaming */
+    Q4_HKV_PREFILL_MODE_LAYERWISE = 1u, /* PR #47 zero-read-amp layerwise L4 prefill */
+    Q4_HKV_PREFILL_MODE_STREAMING = 2u  /* Bounded chunked streaming fallback (e.g. 1M on 8 GB) */
+} q4_hkv_prefill_mode_t;
+
+typedef struct q4_hkv_zra_config_s {
+    q4_hkv_prefill_mode_t mode;                   /* Default Q4_HKV_PREFILL_MODE_AUTO */
+    uint32_t              n_qsa_layers;           /* Default 10 (1..11) */
+    uint32_t              prefill_tokens;         /* Prompt length T (1..Q4_FA_MAX_CTX_TOKENS) */
+    uint32_t              q_chunk;                /* Query tile size (default 1024; >0) */
+    uint32_t              archive_chunk_tokens;   /* Sequential L4 archive stride (default 1024; mult of 8) */
+    uint32_t              hot_window;             /* Recent hot tokens kept in RAM (default 128) */
+    uint32_t              kv_bytes_per_tok_layer; /* Default 4096 (FP32) or 2048 (FP16) */
+    uint32_t              existing_cached_tokens; /* Non-zero => non-empty cache guard blocks fresh LAYERWISE */
+    uint64_t              ram_budget_bytes;       /* 0 => unlimited; else caps transient layer KV */
+    uint64_t              generation_id;          /* AEAD / page lineage generation ID */
+    bool                  track_idx_k;            /* Allocate transient idx_k[T,128] for SBOX build */
+} q4_hkv_zra_config_t;
+
+typedef struct q4_hkv_zra_plan_s {
+    q4_hkv_prefill_mode_t effective_mode;
+    uint32_t              n_qsa_layers;
+    uint32_t              prefill_tokens;
+    uint32_t              q_chunk;
+    uint32_t              archive_chunk_tokens;
+    uint32_t              hot_window;
+    uint32_t              cold_tokens_per_layer;
+    uint32_t              cold_pages_per_layer;
+    uint32_t              hot_tokens_per_layer;
+    uint64_t              single_layer_transient_bytes;
+    uint64_t              multilayer_kv_bytes;
+    uint64_t              archived_l4_bytes;
+    uint64_t              streaming_baseline_l4_read_bytes; /* O(T^2) redundant reads avoided */
+    uint64_t              effective_l4_read_bytes;          /* 0ULL in LAYERWISE mode! */
+    double                streaming_read_amp_factor;        /* e.g. 15.5x/31.5x/63.5x at 32K/64K/128K */
+    double                ram_saved_vs_multilayer_gib;
+    bool                  within_ram_budget;
+} q4_hkv_zra_plan_t;
+
+typedef struct q4_hkv_zra_stats_s {
+    q4_hkv_prefill_mode_t effective_mode;
+    uint32_t              layers_completed;
+    uint32_t              active_layer_slot;             /* UINT32_MAX when idle */
+    uint64_t              tokens_prefilled;
+    uint64_t              q_chunks_attended;
+    uint64_t              cold_pages_archived;
+    uint64_t              hot_tokens_retained;
+    uint64_t              prefill_l4_read_bytes;         /* ALWAYS 0ULL in LAYERWISE mode! */
+    uint64_t              l4_bytes_written;
+    uint64_t              post_prefill_readback_bytes;
+    uint64_t              aead_pages_sealed;
+    uint64_t              current_transient_kv_bytes;    /* 0ULL after archive_and_release! */
+    uint64_t              peak_transient_kv_bytes;       /* Strictly 1 layer! */
+} q4_hkv_zra_stats_t;
+
+typedef struct q4_hkv_zra_prefill q4_hkv_zra_prefill_t;
+
+void q4_hkv_zra_config_default(q4_hkv_zra_config_t *out_cfg);
+
+/* Validate PR #47 preconditions (non-empty cache guard, q_chunk/archive_chunk bounds),
+ * compute O(T^2) streaming read-amplification baseline, and dispatch AUTO/LAYERWISE/STREAMING. */
+int  q4_hkv_zra_plan_compute(const q4_hkv_zra_config_t *cfg,
+                             q4_hkv_zra_plan_t *out_plan);
+
+/* Create a Zero-Read-Amp Layerwise L4 Prefill executor.
+ * Optionally binds aead_opt (AES-256-GCM per-page seal) and fdpool_opt + spill_dir_opt
+ * (bounded _L4FDPool persistence to layer_<slot>.q4ks) and/or sink_cb_opt. */
+q4_hkv_zra_prefill_t *q4_hkv_zra_prefill_create(const q4_hkv_zra_config_t *cfg,
+                                                q4_kv_aead_session_t *aead_opt,
+                                                q4_hkv_fdpool_t *fdpool_opt,
+                                                const char *spill_dir_opt,
+                                                q4_hkv_l4_page_sink_fn sink_cb_opt,
+                                                void *sink_user_opt);
+void q4_hkv_zra_prefill_destroy(q4_hkv_zra_prefill_t *ctx);
+
+/* Begin layerwise prefill for qsa_slot (allocates single-layer transient KV buffer). */
+int  q4_hkv_zra_begin_layer(q4_hkv_zra_prefill_t *ctx, uint32_t qsa_slot);
+
+/* Append contiguous q_chunk tokens [start_pos .. start_pos+n_tokens-1] into transient
+ * single-layer KV RAM (0 L4 reads, 0 L4 writes during attention chunks!). */
+int  q4_hkv_zra_append_qchunk(q4_hkv_zra_prefill_t *ctx,
+                              uint32_t start_pos,
+                              const float *k_post_rope_nx512,
+                              const float *v_nx512,
+                              const float *idx_k_nx128_opt,
+                              uint32_t n_tokens);
+
+/* Exact causal GQA 8:1 (16 Q heads, 2 KV heads, d=256) attention over transient in-memory
+ * single-layer KV for q_chunk [q_start_pos .. q_start_pos+n_q_tokens-1] with 0 L4 reads. */
+int  q4_hkv_zra_attend_qchunk_gqa(q4_hkv_zra_prefill_t *ctx,
+                                  uint32_t q_start_pos,
+                                  const float *q_post_rope_nx16x256,
+                                  uint32_t n_q_tokens,
+                                  float attn_scale,
+                                  float *out_ctx_nx16x256);
+
+/* Sequentially archive cold tokens [0 .. filled-hot_window-1] in archive_chunk_tokens
+ * strides (TQ-K4V3 + optional AEAD + optional _L4FDPool + optional SBOX), retain hot
+ * window in out_hot_{k,v}_opt, and immediately secure-zero + free transient layer RAM! */
+int  q4_hkv_zra_archive_and_release_layer(q4_hkv_zra_prefill_t *ctx,
+                                          float *out_hot_k_opt,
+                                          float *out_hot_v_opt,
+                                          uint32_t hot_cap_toks,
+                                          uint32_t *out_hot_n_toks_opt,
+                                          q4_hkv_sbox_index_t *out_sbox_opt);
+
+/* Post-prefill decode readback of an archived cold 4 KiB page via _L4FDPool + AEAD. */
+int  q4_hkv_zra_readback_archived_page(q4_hkv_zra_prefill_t *ctx,
+                                       uint32_t qsa_slot,
+                                       uint32_t page_id,
+                                       q4_fa_ufs_page_t *out_page);
+
+void q4_hkv_zra_get_stats(const q4_hkv_zra_prefill_t *ctx,
+                          q4_hkv_zra_stats_t *out_stats);
 
 #ifdef __cplusplus
 }
