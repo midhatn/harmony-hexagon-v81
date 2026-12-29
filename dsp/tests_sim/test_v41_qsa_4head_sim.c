@@ -856,10 +856,12 @@ static int test_4vec_mask_and_nomask(int run_bench) {
 }
 
 /* =========================================================================
- * Suite 3: MobiInfer#391/#601 HVX TOP_K Emitter (100% Bit-Exact + Edge Ties)
+ * Suite 3: MobiInfer#391/#601/#806 HVX TOP_K Emitter (2-Bit Search + k16
+ *          Dual-Threshold Masks + Exact Bit-Parity on Edge Ties & NaN/Inf)
  * ========================================================================= */
-static int verify_topk_case(const char *tag, const float *sc, const uint32_t *bk,
-                            uint32_t n, uint32_t k_cap, uint32_t *scr) {
+static int verify_topk_case_ex(const char *tag, const float *sc, const uint32_t *bk,
+                               uint32_t n, uint32_t k_cap, uint32_t *scr, size_t scr_cap,
+                               int use_ex) {
     test_bscore_t *ref_h = (test_bscore_t *)sim_alloc128(520u * sizeof(test_bscore_t));
     float         *out_s = (float         *)sim_alloc128(520u * sizeof(float));
     uint32_t      *out_b = (uint32_t      *)sim_alloc128(520u * sizeof(uint32_t));
@@ -874,7 +876,9 @@ static int verify_topk_case(const char *tag, const float *sc, const uint32_t *bk
         test_bscore_t c = { sc[i], bk[i] };
         test_heap_push(ref_h, &ref_n, k_cap, c);
     }
-    uint32_t got_n = qsa_hvx_topk_emit_exact(sc, bk, n, k_cap, scr, out_s, out_b);
+    uint32_t got_n = use_ex
+        ? qsa_hvx_topk_emit_exact_ex(sc, bk, n, k_cap, scr, scr_cap, out_s, out_b)
+        : qsa_hvx_topk_emit_exact(sc, bk, n, k_cap, scr, out_s, out_b);
 
     int bad = (got_n != ref_n) ? 1 : 0;
     if (!bad) {
@@ -897,54 +901,123 @@ static int verify_topk_case(const char *tag, const float *sc, const uint32_t *bk
     return bad;
 }
 
+static int verify_topk_case(const char *tag, const float *sc, const uint32_t *bk,
+                            uint32_t n, uint32_t k_cap, uint32_t *scr, size_t scr_cap) {
+    return verify_topk_case_ex(tag, sc, bk, n, k_cap, scr, scr_cap, 1);
+}
+
 static int test_hvx_topk_emitter(int run_bench) {
     int fails = 0;
-    const uint32_t max_n = 8192u;
+    const uint32_t max_n   = 16384u;
+    const size_t   scr_cap = (size_t)max_n + (size_t)(max_n >> 1) + 2048u;
     float    *sc  = (float    *)sim_alloc128(max_n * sizeof(float));
     uint32_t *bk  = (uint32_t *)sim_alloc128(max_n * sizeof(uint32_t));
-    uint32_t *scr = (uint32_t *)sim_alloc128((max_n + 2048u) * sizeof(uint32_t));
+    uint32_t *scr = (uint32_t *)sim_alloc128(scr_cap * sizeof(uint32_t));
     if (!sc || !bk || !scr) return 1;
 
-    /* Case 1..5 parity checks (skip under --bench so --timing completes in <1s) */
+    /* Case 1..9 parity checks (skip under --bench so --timing completes fast) */
     if (!run_bench) {
-    /* Case 1: 8-worker merge (4,128 realistic sparse ReLU scores -> top 512) */
+    /* Case 1: 8-worker merge (4,128 realistic sparse ReLU scores -> top 512), both k16 & legacy k16==NULL */
     g_rng = 0x55AA33CCu;
     for (uint32_t i = 0u; i < 4128u; i++) {
         float v = rand_f32(-0.5f, 3.0f);
         sc[i] = (v > 0.0f) ? v : 0.0f;
         bk[i] = i;
     }
-    fails += verify_topk_case("merge_4128_k512", sc, bk, 4128u, 512u, scr);
+    fails += verify_topk_case("merge_4128_k512_k16", sc, bk, 4128u, 512u, scr, scr_cap);
+    fails += verify_topk_case_ex("merge_4128_k512_legacy", sc, bk, 4128u, 512u, scr, 4128u + 1548u, 0);
 
-    /* Case 2: 4K (1,024) & 32K (8,192) heavy-tail with ties */
-    for (uint32_t i = 0u; i < 8192u; i++) {
+    /* Case 2: 4K (1,024), odd tail (515), 32K (8,192), odd tail 64K (16,355), and 64K (16,384) */
+    for (uint32_t i = 0u; i < 16384u; i++) {
         sc[i] = (i % 7u == 0u) ? 0.0f : (float)(xorshift32() % 200u) * 0.05f;
         bk[i] = i;
     }
-    fails += verify_topk_case("ctx4k_1024_k512", sc, bk, 1024u, 512u, scr);
-    fails += verify_topk_case("ctx32k_8192_k516", sc, bk, 8192u, 516u, scr);
+    fails += verify_topk_case("odd_515_k171",    sc, bk,   515u, 171u, scr, scr_cap);
+    fails += verify_topk_case("ctx4k_1024_k512", sc, bk,  1024u, 512u, scr, scr_cap);
+    fails += verify_topk_case("ctx32k_8192_k516",sc, bk,  8192u, 516u, scr, scr_cap);
+    fails += verify_topk_case("odd_16355_k514",  sc, bk, 16355u, 514u, scr, scr_cap);
+    fails += verify_topk_case("ctx64k_16384_k514",sc,bk, 16384u, 514u, scr, scr_cap);
 
-    /* Case 3: Degenerate 100% exact-zero tie flood (4,096 x 0.0f & -0.0f!) */
+    /* Case 3: Narrow mantissa + negative uniform + sparse outlier distributions */
+    for (uint32_t i = 0u; i < 4128u; i++) {
+        sc[i] = 1.0f + (float)(xorshift32() & 0xFFFFu) * 1e-5f;
+        bk[i] = 4127u - i;
+    }
+    fails += verify_topk_case("narrow_mant_4128", sc, bk, 4128u, 512u, scr, scr_cap);
+    for (uint32_t i = 0u; i < 4128u; i++) {
+        sc[i] = -1.0f - (float)(xorshift32() & 0xFFFFFu) * (1.0f / 1048576.0f);
+        bk[i] = i;
+    }
+    fails += verify_topk_case("uniform_neg_4128", sc, bk, 4128u, 512u, scr, scr_cap);
+
+    /* Case 4: Degenerate 100% exact-zero tie flood (4,096 x 0.0f & -0.0f!) */
     for (uint32_t i = 0u; i < 4096u; i++) {
         sc[i] = (i & 1u) ? -0.0f : 0.0f;
         bk[i] = 4095u - i; /* reversed blk IDs stress tie-breaking! */
     }
-    fails += verify_topk_case("zero_flood_4096", sc, bk, 4096u, 512u, scr);
+    fails += verify_topk_case("zero_flood_4096", sc, bk, 4096u, 512u, scr, scr_cap);
 
-    /* Case 4: Partial zero flood + tail +1e9f + negative scores */
+    /* Case 5: Partial zero flood + tail +1e9f + negative scores + +/-Inf + NaN */
     for (uint32_t i = 0u; i < 4096u; i++) {
         sc[i] = (i < 100u) ? (1.0f + (float)i * 0.01f) : ((i == 4095u) ? 1e9f : 0.0f);
         bk[i] = i;
     }
-    fails += verify_topk_case("partial_zero_plus_tail", sc, bk, 4096u, 513u, scr);
+    fails += verify_topk_case("partial_zero_plus_tail", sc, bk, 4096u, 513u, scr, scr_cap);
+    for (uint32_t i = 0u; i < 1024u; i++) {
+        sc[i] = rand_f32(-10.0f, 10.0f);
+        bk[i] = i;
+    }
+    {
+        uint32_t qnan_bits = 0x7fc00001u, pinf_bits = 0x7f800000u, ninf_bits = 0xff800000u;
+        sc[17] = -0.0f; sc[19] = +0.0f;
+        memcpy(&sc[23], &qnan_bits, 4u);
+        memcpy(&sc[29], &pinf_bits, 4u);
+        memcpy(&sc[31], &ninf_bits, 4u);
+        float    *os_n = (float    *)sim_alloc128(520u * sizeof(float));
+        uint32_t *ob_n = (uint32_t *)sim_alloc128(520u * sizeof(uint32_t));
+        uint32_t nn = qsa_hvx_topk_emit_exact_ex(sc, bk, 1024u, 512u, scr, scr_cap, os_n, ob_n);
+        int found_pinf = 0, found_qnan = 0;
+        for (uint32_t j = 0u; j < nn; j++) {
+            if (ob_n[j] == 29u) found_pinf = 1;
+            if (ob_n[j] == 23u) found_qnan = 1;
+        }
+        if (nn != 512u || !found_pinf || found_qnan) {
+            printf("[FAIL] TOPK nan_inf: nn=%u pinf=%d qnan=%d\n", (unsigned)nn, found_pinf, found_qnan);
+            fails++;
+        }
+        free(os_n); free(ob_n);
+    }
 
-    /* Case 5: Small N <= k_cap */
-    fails += verify_topk_case("small_n200_k512", sc, bk, 200u, 512u, scr);
+    /* Case 6: Exact QSA_TOPK_BR_MAX == 32 bracket boundaries (span == 32 & span == 33) */
+    for (uint32_t span = 32u; span <= 33u; span++) {
+        for (uint32_t i = 0u; i < 1024u; i++) {
+            uint32_t ku;
+            if (i < 500u)             ku = 0x40200000u + i;
+            else if (i < 500u + span) ku = 0x40100000u + (i - 500u) * 0x00000400u;
+            else                      ku = 0x40000000u + i;
+            memcpy(&sc[i], &ku, 4u);
+            bk[i] = 1023u - i;
+        }
+        fails += verify_topk_case(span == 32u ? "bracket_span32" : "bracket_span33",
+                                  sc, bk, 1024u, 514u, scr, scr_cap);
+    }
+
+    /* Case 7: Small N <= k_cap & k_cap == 0 */
+    fails += verify_topk_case("small_n200_k512", sc, bk, 200u, 512u, scr, scr_cap);
+    {
+        float os0[4] = { 0.0f };
+        uint32_t ob0[4] = { 0x55555555u };
+        uint32_t n0 = qsa_hvx_topk_emit_exact_ex(sc, bk, 64u, 0u, scr, scr_cap, os0, ob0);
+        if (n0 != 0u || ob0[0] != 0x55555555u) {
+            printf("[FAIL] TOPK k=0 guard\n");
+            fails++;
+        }
+    }
     }
 
 #ifdef __hexagon__
     if (run_bench) {
-        /* Realistic 8-worker merge (4,128 ReLU scores -> top 512): BEFORE scalar heap vs AFTER HVX! */
+        /* Realistic 8-worker merge (4,128 ReLU scores -> top 512): BEFORE scalar heap vs AFTER 2-bit HVX! */
         g_rng = 0xBEEF2026u;
         for (uint32_t i = 0u; i < 4128u; i++) {
             float v = rand_f32(-1.0f, 4.0f);
@@ -965,11 +1038,11 @@ static int test_hvx_topk_emitter(int run_bench) {
             uint64_t cyc_scalar = sim_read_pcycles() - t0;
 
             t0 = sim_read_pcycles();
-            uint32_t n_em = qsa_hvx_topk_emit_exact(sc, bk, 4128u, 512u, scr, os, ob);
+            uint32_t n_em = qsa_hvx_topk_emit_exact_ex(sc, bk, 4128u, 512u, scr, scr_cap, os, ob);
             qsa_m_hvx_pack4_vshuff_aos_leaf(os, ob, n_em, aos);
             uint64_t cyc_hvx = sim_read_pcycles() - t0;
 
-            printf("[BENCH-391] TopK_Merge_4128->512: BEFORE_scalar_heap=%llu  AFTER_hvx_emit=%llu  speedup=%.2fx\n",
+            printf("[BENCH-806] TopK_Merge_4128->512: BEFORE_scalar_heap=%llu  AFTER_hvx_2bit=%llu  speedup=%.2fx\n",
                    (unsigned long long)cyc_scalar, (unsigned long long)cyc_hvx,
                    cyc_hvx ? ((double)cyc_scalar / (double)cyc_hvx) : 0.0);
 
@@ -983,10 +1056,10 @@ static int test_hvx_topk_emitter(int run_bench) {
             uint64_t cyc_s4k = sim_read_pcycles() - t0;
 
             t0 = sim_read_pcycles();
-            n_em = qsa_hvx_topk_emit_exact(sc, bk, 1024u, 512u, scr, os, ob);
+            n_em = qsa_hvx_topk_emit_exact_ex(sc, bk, 1024u, 512u, scr, scr_cap, os, ob);
             qsa_m_hvx_pack4_vshuff_aos_leaf(os, ob, n_em, aos);
             uint64_t cyc_h4k = sim_read_pcycles() - t0;
-            printf("[BENCH-391] TopK_4K_1024->512:    BEFORE_scalar_heap=%llu  AFTER_hvx_emit=%llu  speedup=%.2fx\n",
+            printf("[BENCH-806] TopK_4K_1024->512:    BEFORE_scalar_heap=%llu  AFTER_hvx_2bit=%llu  speedup=%.2fx\n",
                    (unsigned long long)cyc_s4k, (unsigned long long)cyc_h4k,
                    cyc_h4k ? ((double)cyc_s4k / (double)cyc_h4k) : 0.0);
         }
@@ -997,7 +1070,7 @@ static int test_hvx_topk_emitter(int run_bench) {
 #endif
 
     free(sc); free(bk); free(scr);
-    printf("[%s] Suite 3 (MobiInfer#391/#601 HVX TOP_K Emitter)\n", fails == 0 ? "PASS" : "FAIL");
+    printf("[%s] Suite 3 (MobiInfer#391/#601/#806 2-Bit HVX TOP_K Emitter)\n", fails == 0 ? "PASS" : "FAIL");
     return fails;
 }
 

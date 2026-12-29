@@ -27159,8 +27159,12 @@ q4_hvx_bitonic_sort_u32_asc_v81:
 {
     r20 = lsr(r19, #1)                 /* dv = kv >> 1 (cross-vector stride in vecs) */
 }
+{
+    p0 = cmp.gtu(r20, #1)              /* dv == 1 fused into .Lbsu_fuse_dv1! */
+    if (!p0.new) jump:nt .Lbsu_fuse_dv1
+}
 .Lbsu_dv_loop:
-    /* Cross-vector pass for stride dv: visit each vi with (vi & dv) == 0 */
+    /* Cross-vector pass for stride dv >= 2: visit each vi with (vi & dv) == 0 */
 {
     r3 = #0                            /* vi */
     r6 = asl(r20, #7)                  /* byte offset = dv * 128 */
@@ -27216,23 +27220,30 @@ q4_hvx_bitonic_sort_u32_asc_v81:
     r20 = lsr(r20, #1)
 }
 {
-    p0 = cmp.gtu(r20, #0)
+    p0 = cmp.gtu(r20, #1)
     if (p0.new) jump:t .Lbsu_dv_loop
 }
-    /* In-vector merge pass (j = 16, 8, 4, 2, 1) for all n_vecs with direction ((vi & kv) == 0) */
+.Lbsu_fuse_dv1:
+    /* Fused dv == 1 cross-vector CAS + in-vector merge (j = 16, 8, 4, 2, 1) on adjacent
+     * pairs (2*p, 2*p+1) in HVX registers (MobiInfer#805): eliminates 2x vmemu round-trips
+     * and shares direction/step predicates across both vectors of each pair! (0 spills!) */
 {
     r2 = r16
     r3 = #0
-    loop0(.Lbsu_invec_merge, r17)
+    r6 = lsr(r17, #1)
+}
+{
+    loop0(.Lbsu_fuse_pair, r6)
 }
     .falign
-.Lbsu_invec_merge:
+.Lbsu_fuse_pair:
 {
     v0 = vmemu(r2+#0)
     r9 = and(r3, r19)
     r8 = #64
 }
 {
+    v1 = vmemu(r2+#1)
     p1 = cmp.eq(r9, #0)
     r9 = #-1
 }
@@ -27242,14 +27253,19 @@ q4_hvx_bitonic_sort_u32_asc_v81:
 }
 {
     v9 = vsplat(r9)
+    v2.w = vmin(v0.w, v1.w)
+    v3.w = vmax(v0.w, v1.w)
 }
 {
     q1 = vcmp.gt(v22.w, v9.w)
 }
 {
+    v0 = vmux(q1, v3, v2)              /* dv==1 lo vector (stays in v0) */
+    v1 = vmux(q1, v2, v3)              /* dv==1 hi vector (stays in v1) */
     q2 = xor(q3, q1)
 }
     BITONIC_U32_INVEC v0, 64, 64, q3, q2
+    BITONIC_U32_INVEC v1, 64, 64, q3, q2
 {
     q3 = vcmp.eq(v13.w, v22.w)
 }
@@ -27257,6 +27273,7 @@ q4_hvx_bitonic_sort_u32_asc_v81:
     q2 = xor(q3, q1)
 }
     BITONIC_U32_INVEC v0, 32, 96, q3, q2
+    BITONIC_U32_INVEC v1, 32, 96, q3, q2
 {
     q3 = vcmp.eq(v12.w, v22.w)
 }
@@ -27264,6 +27281,7 @@ q4_hvx_bitonic_sort_u32_asc_v81:
     q2 = xor(q3, q1)
 }
     BITONIC_U32_INVEC v0, 16, 112, q3, q2
+    BITONIC_U32_INVEC v1, 16, 112, q3, q2
 {
     q3 = vcmp.eq(v11.w, v22.w)
 }
@@ -27271,6 +27289,7 @@ q4_hvx_bitonic_sort_u32_asc_v81:
     q2 = xor(q3, q1)
 }
     BITONIC_U32_INVEC v0, 8, 120, q3, q2
+    BITONIC_U32_INVEC v1, 8, 120, q3, q2
 {
     q0 = vcmp.eq(v10.w, v22.w)
 }
@@ -27278,9 +27297,13 @@ q4_hvx_bitonic_sort_u32_asc_v81:
     q2 = xor(q0, q1)
 }
     BITONIC_U32_INVEC v0, 4, 124, q0, q2
+    BITONIC_U32_INVEC v1, 4, 124, q0, q2
 {
     vmemu(r2++#1) = v0
-    r3 = add(r3, #1)
+}
+{
+    vmemu(r2++#1) = v1
+    r3 = add(r3, #2)
 }:endloop0
 {
     r19 = asl(r19, #1)
@@ -27548,6 +27571,10 @@ q4_hvx_bitonic_argsort_s32_v81:
 {
     r20 = lsr(r19, #1)
 }
+{
+    p0 = cmp.gtu(r20, #1)              /* dv == 1 fused into .Lbsa_fuse_dv1! */
+    if (!p0.new) jump:nt .Lbsa_fuse_dv1
+}
 .Lbsa_dv_loop:
 {
     r4 = #0
@@ -27614,32 +27641,61 @@ q4_hvx_bitonic_argsort_s32_v81:
     r20 = lsr(r20, #1)
 }
 {
-    p0 = cmp.gtu(r20, #0)
+    p0 = cmp.gtu(r20, #1)
     if (p0.new) jump:t .Lbsa_dv_loop
 }
-    /* In-vector merge pass (j = 16, 8, 4, 2, 1) */
+.Lbsa_fuse_dv1:
+    /* Fused dv == 1 cross-vector CAS + in-vector merge (j = 16, 8, 4, 2, 1) on adjacent
+     * pairs (2*p, 2*p+1) in HVX registers (MobiInfer#805): eliminates 4x vmemu loads &
+     * 4x vmemu stores per pair per outer stage, keeping 0 HVX spills and 48 B frame! */
 {
     r2 = r16
     r3 = r17
     r4 = #0
-    loop0(.Lbsa_invec_merge, r18)
+    r6 = lsr(r18, #1)
+}
+{
+    loop0(.Lbsa_fuse_pair, r6)
 }
     .falign
-.Lbsa_invec_merge:
+.Lbsa_fuse_pair:
 {
-    v0 = vmemu(r2+#0)
+    v0 = vmemu(r2+#0)                  /* ka */
     r9 = and(r4, r19)
     r13 = #-1
 }
 {
-    v1 = vmemu(r3+#0)
+    v1 = vmemu(r3+#0)                  /* va */
     p1 = cmp.eq(r9, #0)
 }
 {
+    v2 = vmemu(r2+#1)                  /* kb */
     if (p1) r13 = #0
 }
 {
+    v3 = vmemu(r3+#1)                  /* vb */
     v9 = vsplat(r13)
+}
+{
+    q1 = vcmp.gt(v0.w, v2.w)
+    q2 = vcmp.eq(v0.w, v2.w)
+    q3 = vcmp.gt(v3.w, v1.w)
+}
+{
+    q2 = and(q2, q3)
+}
+{
+    q0 = or(q1, q2)                    /* a_better */
+    q1 = vcmp.gt(v22.w, v9.w)          /* 0=asc, 1=desc */
+}
+{
+    q0 = xor(q0, q1)
+}
+{
+    v7 = vmux(q0, v2, v0)              /* hi_k (preserved across lo merge!) */
+    v8 = vmux(q0, v3, v1)              /* hi_v (preserved across lo merge!) */
+    v0 = vmux(q0, v0, v2)              /* lo_k */
+    v1 = vmux(q0, v1, v3)              /* lo_v */
 }
     BITONIC_ARG_STEP_P v0, v1, 64,  64, v14
     BITONIC_ARG_STEP_P v0, v1, 32,  96, v13
@@ -27651,7 +27707,18 @@ q4_hvx_bitonic_argsort_s32_v81:
 }
 {
     vmemu(r3++#1) = v1
-    r4 = add(r4, #1)
+}
+    BITONIC_ARG_STEP_P v7, v8, 64,  64, v14
+    BITONIC_ARG_STEP_P v7, v8, 32,  96, v13
+    BITONIC_ARG_STEP_P v7, v8, 16, 112, v12
+    BITONIC_ARG_STEP_P v7, v8,  8, 120, v11
+    BITONIC_ARG_STEP_P v7, v8,  4, 124, v10
+{
+    vmemu(r2++#1) = v7
+}
+{
+    vmemu(r3++#1) = v8
+    r4 = add(r4, #2)
 }:endloop0
 {
     r19 = asl(r19, #1)
