@@ -92,17 +92,44 @@ static void q4_vtcm_layout_overlays(q4_vtcm_arena_t *a) {
     q4_vtcm_layout_overlays_impl(a);
 }
 
+static unsigned int q4_vtcm_max_page_from_layout(const compute_res_vtcm_page_t *layout) {
+    if (!layout) return 0u;
+    unsigned int len = layout->page_list_len;
+    if (len > 8u) len = 8u;
+    unsigned int best = 0u;
+    for (unsigned int i = 0u; i < len; ++i) {
+        if (layout->page_list[i].num_pages > 0u &&
+            layout->page_list[i].page_size > best) {
+            best = layout->page_list[i].page_size;
+        }
+    }
+    return best;
+}
+
 int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes, int request_hmx) {
     memset(a, 0, sizeof(*a));
 
-    unsigned int avail = 0, max_page = 0, num_pages = 0;
-    unsigned int total_vtcm = 0, avail_vtcm_q = 0;
+    unsigned int avail = 0u, max_page = 0u, num_pages = 0u;
+    unsigned int total_vtcm = 0u, avail_vtcm_q = 0u;
+    unsigned int max_page_size = 0u;
+    compute_res_vtcm_page_t total_layout;
+    compute_res_vtcm_page_t avail_layout;
+    memset(&total_layout, 0, sizeof(total_layout));
+    memset(&avail_layout, 0, sizeof(avail_layout));
+
+    /* Always pass non-NULL total_layout & avail_layout: some cDSP images reject NULL layout ptrs,
+     * and scanning page_list exposes the maximum TLB page granularity (avoiding 4 MiB fragmentation). */
     if (HAP_compute_res_query_VTCM &&
-        HAP_compute_res_query_VTCM(0u, &total_vtcm, NULL, &avail_vtcm_q, NULL) == 0 &&
+        HAP_compute_res_query_VTCM(0u, &total_vtcm, &total_layout, &avail_vtcm_q, &avail_layout) == 0 &&
         avail_vtcm_q > 0u) {
         avail = avail_vtcm_q;
+        max_page_size = q4_vtcm_max_page_from_layout(&total_layout);
+        if (max_page_size == 0u) {
+            max_page_size = q4_vtcm_max_page_from_layout(&avail_layout);
+        }
     } else {
         HAP_query_avail_VTCM(&avail, &max_page, &num_pages);
+        max_page_size = max_page;
     }
     if (want_bytes == 0u) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 85)
@@ -118,20 +145,27 @@ int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes,
     if (min_bytes == 0u || min_bytes > want_bytes) {
         min_bytes = (want_bytes >= 1024u * 1024u) ? (1024u * 1024u) : want_bytes;
     }
-
-    compute_res_attr_t attr;
-    HAP_compute_res_attr_init(&attr);
-    HAP_compute_res_attr_set_vtcm_param_v2(&attr, want_bytes, min_bytes, 0);
-    if (request_hmx) {
-        HAP_compute_res_attr_set_hmx_param(&attr, 1);
+    if (max_page_size == 0u || max_page_size > want_bytes) {
+        max_page_size = 1u;
     }
 
-    /* Always pass timeout = 0 (TVM/HexSDK quirk: non-zero timeout can hang on acquire contention). */
-    uint32_t cid = HAP_compute_res_acquire(&attr, 0);
-    if (!cid && request_hmx) {
-        HAP_compute_res_attr_init(&attr);
-        HAP_compute_res_attr_set_vtcm_param_v2(&attr, want_bytes, min_bytes, 0);
-        cid = HAP_compute_res_acquire(&attr, 0);
+    /* Official SDK signature: HAP_compute_res_attr_set_vtcm_param_v2(attr, vtcm_size, min_page_size, min_vtcm_size).
+     * Request largest single-page TLB granularity first, then fall back to min_page_size=1 under fragmentation.
+     * Always pass timeout = 0 (TVM/HexSDK quirk: non-zero timeout can hang on acquire contention). */
+    compute_res_attr_t attr;
+    uint32_t cid = 0u;
+    const unsigned int page_tries[2] = { max_page_size, 1u };
+    const int n_page_tries = (max_page_size > 1u) ? 2 : 1;
+
+    for (int hmx_try = (request_hmx ? 1 : 0); hmx_try >= 0 && !cid; --hmx_try) {
+        for (int pi = 0; pi < n_page_tries && !cid; ++pi) {
+            HAP_compute_res_attr_init(&attr);
+            HAP_compute_res_attr_set_vtcm_param_v2(&attr, want_bytes, page_tries[pi], min_bytes);
+            if (hmx_try) {
+                HAP_compute_res_attr_set_hmx_param(&attr, 1);
+            }
+            cid = HAP_compute_res_acquire(&attr, 0);
+        }
     }
     if (!cid) return Q4_ERR_OOM_VTCM;
 
@@ -173,14 +207,16 @@ int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes,
     memcpy(a->benes_ctrls + 256u, q4_vrdelta_ctrl_out, 128u);
     memcpy(a->benes_ctrls + 384u, q4_vdelta_ctrl_out,  128u);
 
-    /* [40 KiB .. 56 KiB): uDMA descriptor ring (512 x 32 B = 16 KiB) */
-    a->udma_descs     = (q4_udma_desc0_t *)(a->base + 40u * 1024u);
-    a->udma_max_descs = (16u * 1024u) / sizeof(q4_udma_desc0_t);
-    memset(a->udma_descs, 0, 16u * 1024u);
+    /* Reclaimed [40 KiB .. 56 KiB): live uDMA descriptors MUST reside in DDR (NG-HW-04,
+     * VTCM-resident descriptors crash SM8850 PD with 0x8000040d). Reclaiming those 16 KiB
+     * doubles per-worker pinned scratch from 2 KiB -> 4 KiB (12 x 4 KiB = 48 KiB <= 56 KiB,
+     * exact 4096 B aligned at base + 40 KiB) while preserving Q4_VTCM_PINNED_BYTES = 96 KiB! */
+    a->udma_descs     = NULL;
+    a->udma_max_descs = 0u;
 
-    /* [56 KiB .. 96 KiB): Pinned per-thread scratch (12 x 2 KiB = 24 KiB + 16 KiB misc) */
-    a->pinned_scratch = a->base + 56u * 1024u;
-    a->pinned_stride  = 2048u;
+    /* [40 KiB .. 96 KiB): Pinned per-thread scratch (12 x 4 KiB = 48 KiB + 8 KiB headroom) */
+    a->pinned_scratch = a->base + 40u * 1024u;
+    a->pinned_stride  = 4096u;
 
     /* Overlay region [96 KiB .. usable_size) */
     a->overlay_base  = a->base + Q4_VTCM_PINNED_BYTES;
