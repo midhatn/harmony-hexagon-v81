@@ -5200,21 +5200,17 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                     q4_draftbridge_tree_t db_lin;
                     if (valid_n >= 1u &&
-                        q4_suffix_tree_draftbridge_merge(suf_tree, hist, hist_len,
-                                                         sel_toks, lin_pars, lin_probs,
-                                                         valid_n, dn, vocab, &db_lin)) {
-                        /* Extract primary linear spine of merged tree into sel_toks[]/sel_probs[] */
-                        int8_t wp = -1;
-                        uint32_t out_n = 0u;
+                        q4_suffix_tree_draftbridge_merge_ex(suf_tree, hist, hist_len,
+                                                            sel_toks, lin_pars, lin_probs,
+                                                            valid_n, dn, vocab, false, &db_lin)) {
+                        /* Linear mode returns a single highest-EV root-to-leaf chain (no forks). */
+                        uint32_t out_n = (db_lin.n_draft < dn) ? db_lin.n_draft : dn;
                         float prev_p = 1.0f;
-                        for (uint32_t di = 0u; di < db_lin.n_draft && out_n < dn; di++) {
-                            if (db_lin.parent[di] != wp) continue;
-                            sel_toks[out_n]  = db_lin.tokens[di];
-                            sel_probs[out_n] = (prev_p > 1e-6f) ? (db_lin.probs[di] / prev_p) : db_lin.probs[di];
-                            if (sel_probs[out_n] > 1.0f) sel_probs[out_n] = 1.0f;
+                        for (uint32_t di = 0u; di < out_n; di++) {
+                            sel_toks[di]  = db_lin.tokens[di];
+                            sel_probs[di] = (prev_p > 1e-6f) ? (db_lin.probs[di] / prev_p) : db_lin.probs[di];
+                            if (sel_probs[di] > 1.0f) sel_probs[di] = 1.0f;
                             prev_p = db_lin.probs[di];
-                            wp = (int8_t)di;
-                            out_n++;
                         }
                         if (out_n > 0u && out_n < dn) dn = out_n;
                     }

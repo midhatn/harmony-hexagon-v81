@@ -413,6 +413,13 @@ int q4_dasc_profile_from_q4rm_file(const char *q4rm_path,
         if (td->qtype != (uint16_t)Q4_QT_F32) continue;
         const uint32_t h = td->dims[0];
         if (h == 0u || h > Q4_DASC_MAX_HEADS) continue;
+        const uint64_t vb = (uint64_t)h * (uint64_t)sizeof(float);
+        if (td->byte_size < vb || td->file_offset > fbytes || vb > fbytes - td->file_offset) {
+            free(tdir);
+            (void)q4_fadvise_dontneed(fd, 0ULL, 0ULL);
+            close(fd);
+            return -1;
+        }
         if (n_heads == 0u) n_heads = h;
         else if (n_heads != h) {
             free(tdir);
@@ -453,6 +460,8 @@ int q4_dasc_profile_from_q4rm_file(const char *q4rm_path,
         return -1;
     }
 
+    bool layer_loaded[Q4_DASC_MAX_LAYERS];
+    memset(layer_loaded, 0, sizeof(layer_loaded));
     bool has_any_dt = false;
     const uint64_t vec_bytes = (uint64_t)n_heads * (uint64_t)sizeof(float);
     for (uint64_t ti = 0ULL; ti < hdr.tensor_count; ti++) {
@@ -460,9 +469,16 @@ int q4_dasc_profile_from_q4rm_file(const char *q4rm_path,
         if (td->layer_id >= 128u) continue;
         int32_t gi = gdn_idx_of_layer[td->layer_id];
         if (gi < 0 || td->qtype != (uint16_t)Q4_QT_F32) continue;
+        if (td->tensor_id != (uint16_t)Q4_TID_SSM_A &&
+            td->tensor_id != (uint16_t)Q4_TID_SSM_DT_BIAS) {
+            continue;
+        }
         if (td->byte_size < vec_bytes || td->file_offset > fbytes ||
             vec_bytes > fbytes - td->file_offset) {
-            continue;
+            free(ssm_a); free(dt_bias); free(tdir);
+            (void)q4_fadvise_dontneed(fd, 0ULL, 0ULL);
+            close(fd);
+            return -1;
         }
         if (td->tensor_id == (uint16_t)Q4_TID_SSM_A) {
             if (dasc_pread_exact(fd, ssm_a + (size_t)gi * n_heads, (size_t)vec_bytes, td->file_offset) != 0) {
@@ -471,10 +487,24 @@ int q4_dasc_profile_from_q4rm_file(const char *q4rm_path,
                 close(fd);
                 return -1;
             }
+            layer_loaded[gi] = true;
         } else if (td->tensor_id == (uint16_t)Q4_TID_SSM_DT_BIAS) {
-            if (dasc_pread_exact(fd, dt_bias + (size_t)gi * n_heads, (size_t)vec_bytes, td->file_offset) == 0) {
-                has_any_dt = true;
+            if (dasc_pread_exact(fd, dt_bias + (size_t)gi * n_heads, (size_t)vec_bytes, td->file_offset) != 0) {
+                free(ssm_a); free(dt_bias); free(tdir);
+                (void)q4_fadvise_dontneed(fd, 0ULL, 0ULL);
+                close(fd);
+                return -1;
             }
+            has_any_dt = true;
+        }
+    }
+
+    for (uint32_t gi = 0u; gi < gdn_layers; gi++) {
+        if (!layer_loaded[gi]) {
+            free(ssm_a); free(dt_bias); free(tdir);
+            (void)q4_fadvise_dontneed(fd, 0ULL, 0ULL);
+            close(fd);
+            return -1;
         }
     }
 
@@ -957,20 +987,34 @@ void q4_dasc_cu_apply_decay_step(float *c_inout,
                                  float g_decay) {
     if (!c_inout || !isfinite(*c_inout) || !isfinite(g_decay) || g_decay < 0.0f) return;
     /* Algorithm 1 (arXiv:2612.29580): absorb scalar decay g in exact FP32 into c!
-     * For slow-decay heads (g = 0.99996), U is NOT touched at all -> ZERO ULP stall! */
+     * For slow-decay heads (g = 0.99996), U is NOT touched at all -> ZERO ULP stall!
+     * Let wide FP32 c carry exponential decay down to FLT_MIN (~1.17e-38) rather than
+     * pushing dynamic range down into narrow FP16 U (which underflows below 2^-24). */
     float c_new = (*c_inout) * g_decay;
     if (!isfinite(c_new) || c_new <= 0.0f) {
         *c_inout = 0.0f;
         if (u_fp16 && n_elems > 0u) memset(u_fp16, 0, n_elems * sizeof(uint16_t));
         return;
     }
-    /* Power-of-two renormalization only when c drifts below 1e-12f so FP32 stays well-conditioned */
-    if (c_new < 1.0e-12f && u_fp16 && n_elems > 0u) {
-        const float factor = 1.0f / 256.0f;
-        c_new *= 256.0f;
+    /* Optional FP16-preserving upward renormalization ONLY when max(|U|) has shrunk
+     * near FP16 subnormal range (< 1/256) while FP32 c_new has headroom above FLT_MIN:
+     * rescale c /= scale, U *= scale so U stays well-conditioned in normal FP16. */
+    if (u_fp16 && n_elems > 0u && c_new >= 256.0f * FLT_MIN) {
+        float u_amax = 0.0f;
         for (size_t i = 0u; i < n_elems; i++) {
-            float u = dasc_f16_to_f32(u_fp16[i]) * factor;
-            u_fp16[i] = dasc_f32_to_f16(u);
+            float au = fabsf(dasc_f16_to_f32(u_fp16[i]));
+            if (au > u_amax) u_amax = au;
+        }
+        if (u_amax > 0.0f && u_amax < (1.0f / 256.0f)) {
+            float scale = 256.0f;
+            if (u_amax * scale > 16384.0f) scale = 16384.0f / u_amax;
+            if (scale > 1.0f && (c_new / scale) >= FLT_MIN) {
+                c_new /= scale;
+                for (size_t i = 0u; i < n_elems; i++) {
+                    float u = dasc_f16_to_f32(u_fp16[i]) * scale;
+                    u_fp16[i] = dasc_f32_to_f16(u);
+                }
+            }
         }
     }
     *c_inout = c_new;

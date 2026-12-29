@@ -170,6 +170,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/tier2_gpu_vk.c"
     "${SCRIPT_DIR}/d05_prefetch.c"
     "${SCRIPT_DIR}/q4_8gb_stream.c"
+    "${SCRIPT_DIR}/q4_8gb_hopt_sota.c"
     "${SCRIPT_DIR}/q4_8gb_ace_skip.c"
     "${SCRIPT_DIR}/q4_moe_lookahead.c"
     "${SCRIPT_DIR}/expert_cache.c"
@@ -339,6 +340,14 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v42_gdn_ckpt_dasc" "${TEST_CORE_OBJS[@]}" "${GDN_CKPT_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${GDN_CKPT_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_gdn_ckpt_dasc.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v42_gdn_ckpt_dasc.tmp.$$" "${BUILD_DIR}/test_v42_gdn_ckpt_dasc"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v42_8gb_ufs_hopt.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v42_8gb_ufs_hopt.c" "${MOCK_CFLAGS[@]}"
+            HOPT_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v42_8gb_ufs_hopt" "${TEST_CORE_OBJS[@]}" "${HOPT_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${HOPT_TEST_OBJ}" -o "${BUILD_DIR}/test_v42_8gb_ufs_hopt.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v42_8gb_ufs_hopt.tmp.$$" "${BUILD_DIR}/test_v42_8gb_ufs_hopt"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"

@@ -31,10 +31,11 @@
 
 #define ST_FL_HEAD_TOKS      1536u
 #define ST_FL_TAIL_TOKS      5120u
+#define ST_FL_TAIL_RECENT    2048u  /* Always-resident recency tail (incl. 96-tok user query) */
 #define ST_FL_QUERY_TOKS     96u
 #define ST_FL_SPAN_LEN       256u
 #define ST_FL_SPAN_STRIDE    128u
-#define ST_FL_MAX_SPANS      32u    /* 32 * 256 = 8,192 middle tokens */
+#define ST_FL_MAX_SPANS      32u    /* Up to 32 candidate spans, dynamically bounded to arena */
 #define ST_DB_POOL_CAP       64u
 
 /* UINT64_MAX cannot collide with any valid key ((uint64_t)parent << 32) | (uint32_t)tok
@@ -1080,33 +1081,106 @@ void q4_suffix_tree_extend_prompt_freelong(q4_suffix_tree_t *st,
         }
     }
 
-    /* Sort chosen spans by ascending start offset (insertion sort, n_best <= 32) */
+    /* Sort chosen spans by DESCENDING relevance score so highest-value query/QSA needles
+     * are always indexed first within the exact remaining node/HT/token budget! */
     for (uint32_t i = 1u; i < n_best; i++) {
         st_fl_span_t key = best[i];
         uint32_t j = i;
-        while (j > 0u && best[j - 1u].start > key.start) {
+        while (j > 0u &&
+               (best[j - 1u].score < key.score ||
+                (best[j - 1u].score == key.score && best[j - 1u].start > key.start))) {
             best[j] = best[j - 1u];
             j--;
         }
         best[j] = key;
     }
 
-    for (size_t i = 0u; i < head_n; i++) {
-        st_trie_append_one(&st->local, tokens[i]);
+    /* Strictly cap indexing below rotation thresholds (+ decode headroom) so FreeLong NEVER
+     * triggers st_trie_rotate_if_needed() and NEVER wipes head or middle-doc spans! */
+    const uint32_t rot_margin  = 2u * Q4_SUFFIX_TREE_MAX_DEPTH + 4u;
+    const uint32_t dec_reserve = 512u;
+    const uint32_t node_limit  = (st->local.max_nodes > rot_margin + dec_reserve)
+                               ? (st->local.max_nodes - rot_margin - dec_reserve) : 0u;
+    const uint32_t ht_max_safe = (st->local.ht_cap * 3u) / 4u;
+    const uint32_t ht_limit    = (ht_max_safe > rot_margin + dec_reserve)
+                               ? (ht_max_safe - rot_margin - dec_reserve) : 0u;
+    const uint32_t tok_limit   = (st->local.tok_cap > dec_reserve + 1u)
+                               ? (st->local.tok_cap - dec_reserve - 1u) : 0u;
+
+    /* Priority 1: Always-resident recent tail [n_tokens - recent_n .. n_tokens) */
+    const size_t recent_n = (tail_n > ST_FL_TAIL_RECENT) ? (size_t)ST_FL_TAIL_RECENT : tail_n;
+    st->local.active_len = 0u;
+    for (size_t i = n_tokens - recent_n; i < n_tokens; i++) {
+        if (st->local.node_len + rot_margin >= node_limit ||
+            st->local.ht_used + rot_margin >= ht_limit ||
+            st->local.tok_len >= tok_limit) {
+            break;
+        }
+        st_trie_append_one_norot(&st->local, tokens[i]);
     }
+
+    /* Priority 2: Leading system/header prefix [0 .. head_n), leaving >= 2048 nodes for spans */
+    const uint32_t head_node_cap = (node_limit > 2048u + rot_margin)
+                                 ? (node_limit - 2048u) : node_limit;
+    st->local.active_len = 0u;
+    for (size_t i = 0u; i < head_n; i++) {
+        if (st->local.node_len + rot_margin >= head_node_cap ||
+            st->local.ht_used + rot_margin >= ht_limit ||
+            st->local.tok_len >= tok_limit) {
+            break;
+        }
+        st_trie_append_one_norot(&st->local, tokens[i]);
+    }
+
+    /* Priority 3: Top-scored FreeLong middle-document spans (exact measured node budget!) */
+    uint32_t spans_indexed = 0u;
     for (uint32_t bi = 0u; bi < n_best; bi++) {
+        if (st->local.node_len + rot_margin + 64u >= node_limit ||
+            st->local.ht_used + rot_margin + 64u >= ht_limit ||
+            st->local.tok_len + 32u >= tok_limit) {
+            break;
+        }
         st->local.active_len = 0u;
         const size_t s0 = best[bi].start;
         const size_t sl = best[bi].len;
+        size_t pushed = 0u;
         for (size_t k = 0u; k < sl; k++) {
-            st_trie_append_one(&st->local, tokens[s0 + k]);
+            if (st->local.node_len + rot_margin >= node_limit ||
+                st->local.ht_used + rot_margin >= ht_limit ||
+                st->local.tok_len >= tok_limit) {
+                break;
+            }
+            st_trie_append_one_norot(&st->local, tokens[s0 + k]);
+            pushed++;
+        }
+        if (pushed >= 32u) spans_indexed++;
+    }
+    st->freelong_spans_indexed = spans_indexed;
+
+    /* Priority 4: Fill any spare budget with older tail [n_tokens - tail_n .. n_tokens - recent_n) */
+    if (tail_n > recent_n &&
+        st->local.node_len + rot_margin < node_limit &&
+        st->local.ht_used + rot_margin < ht_limit &&
+        st->local.tok_len < tok_limit) {
+        const size_t older_lo  = n_tokens - tail_n;
+        const size_t older_hi  = n_tokens - recent_n;
+        const size_t older_len = older_hi - older_lo;
+        const uint32_t rem_nodes = node_limit - (st->local.node_len + rot_margin);
+        const uint32_t rem_toks  = tok_limit - st->local.tok_len;
+        size_t take = older_len;
+        if (take > (size_t)rem_nodes) take = (size_t)rem_nodes;
+        if (take > (size_t)rem_toks)  take = (size_t)rem_toks;
+        st->local.active_len = 0u;
+        for (size_t i = older_hi - take; i < older_hi; i++) {
+            if (st->local.node_len + rot_margin >= node_limit ||
+                st->local.ht_used + rot_margin >= ht_limit ||
+                st->local.tok_len >= tok_limit) {
+                break;
+            }
+            st_trie_append_one_norot(&st->local, tokens[i]);
         }
     }
-    st->freelong_spans_indexed = n_best;
     st->local.active_len = 0u;
-    for (size_t i = n_tokens - tail_n; i < n_tokens; i++) {
-        st_trie_append_one(&st->local, tokens[i]);
-    }
 }
 
 void q4_suffix_tree_extend_prompt(q4_suffix_tree_t *st,
@@ -1275,16 +1349,17 @@ static st_db_heap_item_t st_db_heap_pop(st_db_heap_item_t *heap, uint32_t *io_le
     return top;
 }
 
-bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
-                                      const int32_t *hist,
-                                      size_t hist_len,
-                                      const int32_t *df_tokens,
-                                      const int8_t *df_parent,
-                                      const float *df_probs,
-                                      uint32_t df_n,
-                                      uint32_t max_draft,
-                                      uint32_t vocab_size,
-                                      q4_draftbridge_tree_t *out) {
+bool q4_suffix_tree_draftbridge_merge_ex(q4_suffix_tree_t *st,
+                                         const int32_t *hist,
+                                         size_t hist_len,
+                                         const int32_t *df_tokens,
+                                         const int8_t *df_parent,
+                                         const float *df_probs,
+                                         uint32_t df_n,
+                                         uint32_t max_draft,
+                                         uint32_t vocab_size,
+                                         bool allow_tree,
+                                         q4_draftbridge_tree_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!st || !hist || hist_len == 0u || !df_tokens || !df_parent || !df_probs ||
@@ -1298,6 +1373,7 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
     int8_t  pool_par[ST_DB_POOL_CAP];
     float   pool_prob[ST_DB_POOL_CAP];
     uint8_t pool_is_br[ST_DB_POOL_CAP];
+    uint8_t pool_dep[ST_DB_POOL_CAP];
     uint32_t pool_n = 0u;
 
     /* Seed unified candidate pool with valid DFlash-2 draft nodes */
@@ -1314,6 +1390,8 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
             mapped_par = df_to_pool[(uint32_t)pr];
             if (mapped_par < 0) continue;
         }
+        const uint8_t dep = (mapped_par < 0) ? 1u : (uint8_t)(pool_dep[(uint32_t)mapped_par] + 1u);
+        if (dep > max_draft) continue;
         if (pb > 1.0f) pb = 1.0f;
         if (mapped_par >= 0 && pb > pool_prob[(uint32_t)mapped_par]) {
             pb = pool_prob[(uint32_t)mapped_par];
@@ -1336,9 +1414,11 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
         pool_par[pid]    = mapped_par;
         pool_prob[pid]   = pb;
         pool_is_br[pid]  = 0u;
+        pool_dep[pid]    = dep;
         df_to_pool[i]    = (int8_t)pid;
     }
     if (pool_n == 0u) return false;
+    const uint32_t df_pool_n = pool_n;
 
     /* Extract highest-probability primary spine prefix (up to depth 3) of DFlash-2 tree */
     uint32_t spine[3];
@@ -1347,7 +1427,7 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
     while (spine_len < 3u) {
         int   best_i = -1;
         float best_p = -1.0f;
-        for (uint32_t i = 0u; i < pool_n; i++) {
+        for (uint32_t i = 0u; i < df_pool_n; i++) {
             if (pool_par[i] == want_par && pool_prob[i] > best_p) {
                 best_p = pool_prob[i];
                 best_i = (int)i;
@@ -1383,7 +1463,7 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
         if (!q4_suffix_tree_speculate(st, bctx, bctx_len, rem_cap,
                                       Q4_SUFFIX_TREE_DEFAULT_FACTOR,
                                       Q4_SUFFIX_TREE_DEFAULT_OFFSET,
-                                      0.15f, true, &sd)) {
+                                      0.15f, allow_tree, &sd)) {
             continue;
         }
         /* Anti-noise guard: reject 1-off short local matches (ml < 4, count < 2, !global)
@@ -1410,6 +1490,8 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
             } else {
                 continue;
             }
+            const uint8_t dep = (uint8_t)(pool_dep[(uint32_t)p_pool] + 1u);
+            if (dep > max_draft) continue;
             float p_br = anchor_prob * sd.probs[j] * br_base;
             if (br_damp && sd.depth[j] > 1u) {
                 for (uint32_t dk = 1u; dk < sd.depth[j]; dk++) p_br *= 0.90f;
@@ -1433,6 +1515,7 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
                 pool_par[nid]   = p_pool;
                 pool_prob[nid]  = p_br;
                 pool_is_br[nid] = 1u;
+                pool_dep[nid]   = dep;
                 sd_to_pool[j]   = (int8_t)nid;
                 any_bridge_cand = true;
             }
@@ -1440,6 +1523,70 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
     }
 
     if (!any_bridge_cand) return false;
+
+    if (!allow_tree) {
+        /* Linear-only mode (exact DP on rooted forest, 0 heap allocs):
+         * pick the single highest-EV root-to-leaf path of length <= max_draft so
+         * sibling forks NEVER displace tail nodes of DFlash-2's linear draft! */
+        float   best_ev[ST_DB_POOL_CAP];
+        int8_t  best_ch[ST_DB_POOL_CAP];
+        uint8_t best_len[ST_DB_POOL_CAP];
+
+        for (int32_t i = (int32_t)pool_n - 1; i >= 0; i--) {
+            best_ev[i]  = pool_prob[i];
+            best_ch[i]  = -1;
+            best_len[i] = 1u;
+            for (uint32_t c = (uint32_t)i + 1u; c < pool_n; c++) {
+                if (pool_par[c] != (int8_t)i) continue;
+                const float cand_ev = pool_prob[i] + best_ev[c];
+                const uint8_t cand_len = (uint8_t)(1u + best_len[c]);
+                if (cand_ev > best_ev[i] ||
+                    (cand_ev == best_ev[i] && cand_len > best_len[i])) {
+                    best_ev[i]  = cand_ev;
+                    best_ch[i]  = (int8_t)c;
+                    best_len[i] = cand_len;
+                }
+            }
+        }
+
+        int     best_root = -1;
+        float   best_root_ev = -1.0f;
+        uint8_t best_root_len = 0u;
+        for (uint32_t i = 0u; i < pool_n; i++) {
+            if (pool_par[i] != -1) continue;
+            if (best_root < 0 || best_ev[i] > best_root_ev ||
+                (best_ev[i] == best_root_ev && best_len[i] > best_root_len)) {
+                best_root     = (int)i;
+                best_root_ev  = best_ev[i];
+                best_root_len = best_len[i];
+            }
+        }
+        if (best_root < 0) return false;
+
+        float    score    = 0.0f;
+        uint32_t br_nodes = 0u;
+        int32_t  cur      = best_root;
+        while (cur >= 0 && out->n_draft < max_draft) {
+            const uint32_t oid = out->n_draft++;
+            out->tokens[oid]   = pool_tok[cur];
+            out->parent[oid]   = (int8_t)((int32_t)oid - 1);
+            out->depth[oid]    = (uint8_t)(oid + 1u);
+            out->probs[oid]    = pool_prob[cur];
+            score += pool_prob[cur];
+            if (pool_is_br[cur]) br_nodes++;
+            cur = best_ch[cur];
+        }
+        if (br_nodes == 0u) {
+            memset(out, 0, sizeof(*out));
+            return false;
+        }
+        out->score          = score;
+        out->is_tree        = false;
+        out->bridge_nodes   = br_nodes;
+        out->bridge_applied = true;
+        st->draftbridge_merges++;
+        return true;
+    }
 
     /* Best-first ancestor-closed selection of top `max_draft` nodes from unified pool */
     st_db_heap_item_t heap[ST_DB_POOL_CAP];
@@ -1494,6 +1641,22 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
     out->bridge_applied = (br_nodes > 0u);
     if (out->bridge_applied) st->draftbridge_merges++;
     return out->bridge_applied;
+}
+
+bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
+                                      const int32_t *hist,
+                                      size_t hist_len,
+                                      const int32_t *df_tokens,
+                                      const int8_t *df_parent,
+                                      const float *df_probs,
+                                      uint32_t df_n,
+                                      uint32_t max_draft,
+                                      uint32_t vocab_size,
+                                      q4_draftbridge_tree_t *out) {
+    return q4_suffix_tree_draftbridge_merge_ex(st, hist, hist_len,
+                                               df_tokens, df_parent, df_probs,
+                                               df_n, max_draft, vocab_size,
+                                               true, out);
 }
 
 int q4_draftbridge_to_astra_nodes(int32_t anchor_tok,
