@@ -7617,7 +7617,7 @@ static int run_arm31b_two_pass_unit(void) {
     q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
     if (q4_engine_init(&ctx, NULL, rgns, &st, NULL, MAX_K) != Q4_OK) return 1;
 
-    static q4_tensor_desc_t td_arr[40];
+    q4_tensor_desc_t td_arr[40];
     memset(td_arr, 0, sizeof(td_arr));
     td_arr[0].n_dims = 1; td_arr[0].dims[0] = 8192u;
     td_arr[1].n_dims = 1; td_arr[1].dims[0] = 128u;
@@ -8659,8 +8659,9 @@ static int run_arm32a_fused_spec_unit(void) {
     return fails;
 }
 
-static int run_arm32b_layer_major_dense_unit(void) {
-    printf("\n=== [UNIT-32B] Wave-13C Layer-Major Weight-Stationary Dense (25 PRE / 16 BATCHED / 26 POST) ===\n");
+static int run_arm32b_layer_major_dense_unit_ex(uint32_t part_mask) {
+    printf("\n=== [UNIT-32B] Wave-13C Layer-Major Weight-Stationary Dense (25 PRE / 16 BATCHED / 26 POST, mask=0x%x) ===\n",
+           part_mask);
     int fails = 0;
     uint32_t rng = 0x32B13C99u;
     const uint32_t nw        = q4_session_n_workers(NULL);
@@ -8935,7 +8936,7 @@ static int run_arm32b_layer_major_dense_unit(void) {
     q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
     if (q4_engine_init(&ctx, NULL, rgns, &st, NULL, MAX_K) != Q4_OK) return 1;
 
-    static q4_tensor_desc_t td_arr[40];
+    q4_tensor_desc_t td_arr[40];
     memset(td_arr, 0, sizeof(td_arr));
     td_arr[0].n_dims = 1; td_arr[0].dims[0] = 8192u;
     td_arr[1].n_dims = 1; td_arr[1].dims[0] = 128u;
@@ -9016,7 +9017,7 @@ static int run_arm32b_layer_major_dense_unit(void) {
     ctx.global_t[Q4_TID_OUTPUT_LM_HEAD]   = (q4_tensor_view_t){ (const uint8_t *)w_lm,    &td_arr[32], {0}, 2048u, V_SYN, 0, 0, Q4_QT_F32, 0, Q4_LAYOUT_ROW_MAJOR, 0 };
 
     /* ---- Part A: Standalone Weight-Stationary FITQ-t4 W8A16 HMX Parity (s_tok = 129, 512, 1024) ---- */
-    {
+    if (part_mask & 0x100u) {
         const uint32_t ws_ks[3] = { 129u, 512u, 1024u };
         int part_a_ok = 1;
         double min_ws_cos = 1.0;
@@ -9110,6 +9111,7 @@ static int run_arm32b_layer_major_dense_unit(void) {
         !qsa_k_13b || !qsa_v_13b || !qsa_sc_13b || !ix_13b || !ix_13c) return 1;
 
     for (uint32_t ci = 0u; ci < 5u; ++ci) {
+        if ((part_mask & (1u << ci)) == 0u) continue;
         const w13c_case_t *tc = &cases[ci];
         const uint32_t P = tc->P;
         const uint32_t common_f = tc->flags | Q4_STEP_FLAG_HAS_PLE_EMB | Q4_STEP_FLAG_CAPTURE_TAPS;
@@ -9426,17 +9428,21 @@ static int run_arm32b_layer_major_dense_unit(void) {
 
     /* Negative/bounds rejection + slot refcount=0 + sfb=0 */
     {
-        q4_cmd_t bad; memset(&bad, 0, sizeof(bad));
-        bad.opcode = Q4_OP_TWO_PASS_DENSE_PRE; bad.batch_k = 0u;
-        int r1 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
-        bad.batch_k = 2049u;
-        int r2 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
-        bad.batch_k = 16u; bad.flags = Q4_STEP_FLAG_VERIFY_NOMUT;
-        int r3 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
-        bad.opcode = Q4_OP_TWO_PASS_DENSE_POST; bad.flags = 0u;
-        int r4 = q4_engine_two_pass_dense_post(&ctx, &bad, NULL); /* NULL args */
-        bad.opcode = Q4_OP_TWO_PASS_PASS_A; bad.flags = Q4_STEP_FLAG_DENSE_BATCHED;
-        int r5 = q4_engine_two_pass_pass_a(&ctx, &bad, NULL);     /* NULL arg[3..5] */
+        int r1 = Q4_ERR_INVALID_ARG, r2 = Q4_ERR_INVALID_ARG, r3 = Q4_ERR_INVALID_ARG;
+        int r4 = Q4_ERR_INVALID_ARG, r5 = Q4_ERR_INVALID_ARG;
+        if (part_mask & 0x100u) {
+            q4_cmd_t bad; memset(&bad, 0, sizeof(bad));
+            bad.opcode = Q4_OP_TWO_PASS_DENSE_PRE; bad.batch_k = 0u;
+            r1 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
+            bad.batch_k = 2049u;
+            r2 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
+            bad.batch_k = 16u; bad.flags = Q4_STEP_FLAG_VERIFY_NOMUT;
+            r3 = q4_engine_two_pass_dense_pre(&ctx, &bad, NULL);
+            bad.opcode = Q4_OP_TWO_PASS_DENSE_POST; bad.flags = 0u;
+            r4 = q4_engine_two_pass_dense_post(&ctx, &bad, NULL); /* NULL args */
+            bad.opcode = Q4_OP_TWO_PASS_PASS_A; bad.flags = Q4_STEP_FLAG_DENSE_BATCHED;
+            r5 = q4_engine_two_pass_pass_a(&ctx, &bad, NULL);     /* NULL arg[3..5] */
+        }
 
         int ref0_ok = 1;
         for (uint32_t si = 0u; si < ch->max_slots; ++si) {
@@ -9447,8 +9453,8 @@ static int run_arm32b_layer_major_dense_unit(void) {
                       r5 == Q4_ERR_INVALID_ARG && ref0_ok &&
                       ctx.scalar_fallbacks == 0u && ctx.tile32_scalar_fallbacks == 0u);
         if (!neg_ok) part_b_ok = 0;
-        printf("  [%s] Wave-13C 4L FITQ-t4 E2E (P=17/128/512/1024, o_gated==dense_qkv alias, L1 PLE fb/dir, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) neg=%d ref0=%d sfb=%u/%u\n",
-               part_b_ok ? "PASS" : "FAIL", nw, worst_h_cos, worst_l_cos, worst_r_cos, worst_t_cos,
+        printf("  [%s] Wave-13C 4L FITQ-t4 E2E (mask=0x%x, o_gated==dense_qkv alias, L1 PLE fb/dir, nw=%u): min_cos=(%.7f,%.7f,%.7f,%.7f) neg=%d ref0=%d sfb=%u/%u\n",
+               part_b_ok ? "PASS" : "FAIL", part_mask, nw, worst_h_cos, worst_l_cos, worst_r_cos, worst_t_cos,
                neg_ok, ref0_ok, ctx.scalar_fallbacks, ctx.tile32_scalar_fallbacks);
         if (!part_b_ok) fails++;
     }
@@ -9471,6 +9477,19 @@ static int run_arm32b_layer_major_dense_unit(void) {
     free(hp_attn); free(hp_mlp); free(r_idx); free(r_w); free(csr_off); free(csr_tok); free(csr_w);
     free(hid_ref); free(hid_13b); free(hid_13c); free(log_ref); free(log_13b); free(log_13c);
     return fails;
+}
+
+static int run_arm32b_layer_major_dense_part_a_small(void) {
+    return run_arm32b_layer_major_dense_unit_ex(0x100u | (1u << 0) | (1u << 1));
+}
+static int run_arm32b_layer_major_dense_p512_refc(void) {
+    return run_arm32b_layer_major_dense_unit_ex(1u << 2);
+}
+static int run_arm32b_layer_major_dense_p512_hmx(void) {
+    return run_arm32b_layer_major_dense_unit_ex(1u << 3);
+}
+static int run_arm32b_layer_major_dense_p1024_hmx(void) {
+    return run_arm32b_layer_major_dense_unit_ex(1u << 4);
 }
 
 /* ============================================================================
@@ -23807,17 +23826,175 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
     return fails;
 }
 
+typedef struct {
+    const char *name;
+    int (*fn)(void);
+    uint32_t est_weight;
+} q4_golden_unit_entry_t;
+
+static int parse_shard_spec(const char *spec, uint32_t *out_k, uint32_t *out_n) {
+    if (!spec || !out_k || !out_n) return -1;
+    const char *slash = strchr(spec, '/');
+    if (!slash || slash == spec || slash[1] == '\0') return -1;
+    char *ep1 = NULL;
+    char *ep2 = NULL;
+    unsigned long k = strtoul(spec, &ep1, 10);
+    unsigned long n = strtoul(slash + 1, &ep2, 10);
+    if (ep1 != slash || !ep2 || *ep2 != '\0') return -1;
+    if (n < 1ul || n > 1024ul || k < 1ul || k > n) return -1;
+    *out_k = (uint32_t)k;
+    *out_n = (uint32_t)n;
+    return 0;
+}
+
+/* Deterministic greedy LPT shard assignment: guarantees every unit maps to
+ * exactly one shard in [0, shard_n) while balancing heavy suites evenly. */
+static void assign_golden_shards(const q4_golden_unit_entry_t *units,
+                                 size_t n_units,
+                                 uint32_t shard_n,
+                                 uint32_t *out_bucket) {
+    size_t order[128];
+    uint32_t load[1024];
+    if (n_units > 128u || shard_n == 0u || shard_n > 1024u) {
+        for (size_t i = 0u; i < n_units; i++) out_bucket[i] = (shard_n > 0u) ? (uint32_t)(i % shard_n) : 0u;
+        return;
+    }
+    for (size_t i = 0u; i < n_units; i++) order[i] = i;
+    for (size_t i = 1u; i < n_units; i++) {
+        size_t key = order[i];
+        uint32_t kw = units[key].est_weight;
+        size_t j = i;
+        while (j > 0u) {
+            size_t prev = order[j - 1u];
+            uint32_t pw = units[prev].est_weight;
+            if (pw > kw || (pw == kw && prev < key)) break;
+            order[j] = prev;
+            j--;
+        }
+        order[j] = key;
+    }
+    memset(load, 0, (size_t)shard_n * sizeof(uint32_t));
+    for (size_t i = 0u; i < n_units; i++) {
+        size_t u = order[i];
+        uint32_t best = 0u;
+        for (uint32_t b = 1u; b < shard_n; b++) {
+            if (load[b] < load[best]) best = b;
+        }
+        out_bucket[u] = best;
+        load[best] += units[u].est_weight;
+    }
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     const char *models_dir = "/work/models";
     int use_df_q4 = 0;
     int unit_only = 0;
     int unit_wave2 = 0;
+    int list_units = 0;
+    int print_unit_times = 0;
+    uint32_t shard_k = 0u;
+    uint32_t shard_n = 0u;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dflash-q4") == 0) use_df_q4 = 1;
         else if (strcmp(argv[i], "--unit-only") == 0) unit_only = 1;
         else if (strcmp(argv[i], "--unit-wave2") == 0) unit_wave2 = 1;
-        else models_dir = argv[i];
+        else if (strcmp(argv[i], "--list-units") == 0) list_units = 1;
+        else if (strcmp(argv[i], "--print-unit-times") == 0) print_unit_times = 1;
+        else if (strcmp(argv[i], "--shard") == 0) {
+            if (i + 1 >= argc || parse_shard_spec(argv[i + 1], &shard_k, &shard_n) != 0) {
+                fprintf(stderr, "Invalid --shard value (expected k/N with 1 <= k <= N)\n");
+                return 2;
+            }
+            i++;
+        } else if (strncmp(argv[i], "--shard=", 8) == 0) {
+            if (parse_shard_spec(argv[i] + 8, &shard_k, &shard_n) != 0) {
+                fprintf(stderr, "Invalid --shard value '%s' (expected k/N with 1 <= k <= N)\n", argv[i] + 8);
+                return 2;
+            }
+        } else models_dir = argv[i];
     }
+
+    static const q4_golden_unit_entry_t k_golden_units[] = {
+        { "run_unit_checks",                            run_unit_checks,                            1u },
+        { "run_hybrid_offload_unit",                    run_hybrid_offload_unit,                    1u },
+        { "run_wave_prefill_unit",                      run_wave_prefill_unit,                      1u },
+        { "run_ref_vs_fast_layers_unit",                run_ref_vs_fast_layers_unit,                1u },
+        { "run_pillar1_moe_topk_cal_unit",              run_pillar1_moe_topk_cal_unit,              1u },
+        { "run_pillar2_qsa_sparse_idx_unit",            run_pillar2_qsa_sparse_idx_unit,            1u },
+        { "run_pillar5_vision_vit_unit",                run_pillar5_vision_vit_unit,                2u },
+        { "run_arm21a_submk_unit",                      run_arm21a_submk_unit,                      8u },
+        { "run_arm21b_unit",                            run_arm21b_unit,                            1u },
+        { "run_arm22a_unit",                            run_arm22a_unit,                            9u },
+        { "run_arm23a_unit",                            run_arm23a_unit,                            3u },
+        { "run_arm23b_unit",                            run_arm23b_unit,                           15u },
+        { "run_arm24a_unit",                            run_arm24a_unit,                            1u },
+        { "run_arm25a_unit",                            run_arm25a_unit,                            3u },
+        { "run_arm26a_unit",                            run_arm26a_unit,                           45u },
+        { "run_arm27a_unit",                            run_arm27a_unit,                           13u },
+        { "run_arm27b_pad3to4_unit",                    run_arm27b_pad3to4_unit,                    8u },
+        { "run_arm28a_k128_unit",                       run_arm28a_k128_unit,                      65u },
+        { "run_arm29a_wave11b_unit",                    run_arm29a_wave11b_unit,                   11u },
+        { "run_arm30a_v5a_unit",                        run_arm30a_v5a_unit,                       21u },
+        { "run_arm31a_hmx_moe_unit",                    run_arm31a_hmx_moe_unit,                   30u },
+        { "run_arm31b_two_pass_unit",                   run_arm31b_two_pass_unit,                 112u },
+        { "run_arm32a_fused_spec_unit",                 run_arm32a_fused_spec_unit,                 3u },
+        { "run_arm32b_layer_major_dense_part_a_small",  run_arm32b_layer_major_dense_part_a_small,  64u },
+        { "run_arm32b_layer_major_dense_p512_refc",     run_arm32b_layer_major_dense_p512_refc,    408u },
+        { "run_arm32b_layer_major_dense_p512_hmx",      run_arm32b_layer_major_dense_p512_hmx,     116u },
+        { "run_arm32b_layer_major_dense_p1024_hmx",     run_arm32b_layer_major_dense_p1024_hmx,    161u },
+        { "run_arm32c_tree_verify_unit",                run_arm32c_tree_verify_unit,                7u },
+        { "run_arm32d_hmx_miss_drain_unit",             run_arm32d_hmx_miss_drain_unit,             7u },
+        { "run_v110_v5a_fitq_readiness_unit",           run_v110_v5a_fitq_readiness_unit,           2u },
+        { "run_v110_gdn_hmx_pp_unit",                   run_v110_gdn_hmx_pp_unit,                   2u },
+        { "run_v110_k2048_wave256_unit",                run_v110_k2048_wave256_unit,               65u },
+        { "run_v120_gpu_pass_b_hooks_unit",             run_v120_gpu_pass_b_hooks_unit,             4u },
+        { "run_v130_d05_prefetch_unit",                 run_v130_d05_prefetch_unit,                 1u },
+        { "run_v130_fitq_hmx_v5a_reg_unit",             run_v130_fitq_hmx_v5a_reg_unit,            10u },
+        { "run_v130_perf_1037_unit",                    run_v130_perf_1037_unit,                    1u },
+        { "run_v20_monster_unit",                       run_v20_monster_unit,                      30u },
+        { "run_w3c2_unit",                              run_w3c2_unit,                             29u },
+        { "run_w3d_unit",                               run_w3d_unit,                               4u },
+        { "run_w4a_unit",                               run_w4a_unit,                               1u },
+        { "run_w4c_unit",                               run_w4c_unit,                               2u },
+        { "run_w4e_unit",                               run_w4e_unit,                              11u },
+        { "run_wave_1493_mastery_unit",                 run_wave_1493_mastery_unit,                 1u },
+        { "run_v30_decode_and_w2_reg_unit",             run_v30_decode_and_w2_reg_unit,             1u },
+        { "run_wave_eg_unit",                           run_wave_eg_unit,                           1u },
+        { "run_wave_eg_b34_unit",                       run_wave_eg_b34_unit,                       9u },
+        { "run_wave_2a_unit",                           run_wave_2a_unit,                           3u },
+        { "run_wave_2b_unit",                           run_wave_2b_unit,                           8u },
+        { "run_eg_b5_dfly2_unit",                       run_eg_b5_dfly2_unit,                       1u },
+        { "run_v7_dsp_multimodal_opt_unit",             run_v7_dsp_multimodal_opt_unit,            27u },
+        { "run_v302_cdsp_sleep_gdn_unit",               run_v302_cdsp_sleep_gdn_unit,               1u },
+        { "run_v7_phase_d_fitq2_unit",                  run_v7_phase_d_fitq2_unit,                 51u },
+        { "run_moonshot_tileweave_qsa_unit",            run_moonshot_tileweave_qsa_unit,            2u },
+        { "run_wave2_dsp_lpm_fitq2_unit",               run_wave2_dsp_lpm_fitq2_unit,               1u },
+        { "run_v41_df2_sink_kv_unit",                   run_v41_df2_sink_kv_unit,                   1u },
+        { "run_v42_dsp_hardening_299_303_unit",         run_v42_dsp_hardening_299_303_unit,         1u },
+    };
+    const size_t n_golden_units = sizeof(k_golden_units) / sizeof(k_golden_units[0]);
+    uint32_t unit_buckets[128];
+    if (shard_n > 0u) {
+        assign_golden_shards(k_golden_units, n_golden_units, shard_n, unit_buckets);
+    }
+
+    if (list_units) {
+        size_t listed = 0u;
+        for (size_t ui = 0u; ui < n_golden_units; ui++) {
+            if (shard_n > 0u && unit_buckets[ui] != (shard_k - 1u)) continue;
+            printf("%zu:%s\n", ui, k_golden_units[ui].name);
+            listed++;
+        }
+        printf("UNIT_LIST_COUNT=%zu TOTAL=%zu\n", listed, n_golden_units);
+        return 0;
+    }
+
+    if (shard_n > 0u && !unit_only) {
+        fprintf(stderr, "ERROR: --shard k/N requires --unit-only\n");
+        return 2;
+    }
+
     if (unit_wave2) {
         int wf = run_v302_cdsp_sleep_gdn_unit()
                + run_v7_phase_d_fitq2_unit()
@@ -23826,45 +24003,26 @@ int main(int argc, char **argv) {
         return (wf == 0) ? 0 : 1;
     }
 
-    int total_fails = run_unit_checks() + run_hybrid_offload_unit() + run_wave_prefill_unit()
-                    + run_ref_vs_fast_layers_unit() + run_pillar1_moe_topk_cal_unit()
-                    + run_pillar2_qsa_sparse_idx_unit() + run_pillar5_vision_vit_unit()
-                    + run_arm21a_submk_unit() + run_arm21b_unit() + run_arm22a_unit()
-                    + run_arm23a_unit() + run_arm23b_unit() + run_arm24a_unit()
-                    + run_arm25a_unit() + run_arm26a_unit() + run_arm27a_unit() + run_arm27b_pad3to4_unit()
-                    + run_arm28a_k128_unit() + run_arm29a_wave11b_unit() + run_arm30a_v5a_unit()
-                    + run_arm31a_hmx_moe_unit() + run_arm31b_two_pass_unit()
-                    + run_arm32a_fused_spec_unit() + run_arm32b_layer_major_dense_unit()
-                    + run_arm32c_tree_verify_unit() + run_arm32d_hmx_miss_drain_unit()
-                    + run_v110_v5a_fitq_readiness_unit()
-                    + run_v110_gdn_hmx_pp_unit()
-                    + run_v110_k2048_wave256_unit()
-                    + run_v120_gpu_pass_b_hooks_unit()
-                    + run_v130_d05_prefetch_unit()
-                    + run_v130_fitq_hmx_v5a_reg_unit()
-                    + run_v130_perf_1037_unit()
-                    + run_v20_monster_unit()
-                    + run_w3c2_unit()
-                    + run_w3d_unit()
-                    + run_w4a_unit()
-                    + run_w4c_unit()
-                    + run_w4e_unit()
-                    + run_wave_1493_mastery_unit()
-                    + run_v30_decode_and_w2_reg_unit()
-                    + run_wave_eg_unit()
-                    + run_wave_eg_b34_unit()
-                    + run_wave_2a_unit()
-                    + run_wave_2b_unit()
-                    + run_eg_b5_dfly2_unit()
-                    + run_v7_dsp_multimodal_opt_unit()
-                    + run_v302_cdsp_sleep_gdn_unit()
-                    + run_v7_phase_d_fitq2_unit()
-                    + run_moonshot_tileweave_qsa_unit()
-                    + run_wave2_dsp_lpm_fitq2_unit()
-                    + run_v41_df2_sink_kv_unit()
-                    + run_v42_dsp_hardening_299_303_unit();
+    int total_fails = 0;
+    size_t units_run = 0u;
+    for (size_t ui = 0u; ui < n_golden_units; ui++) {
+        if (shard_n > 0u && unit_buckets[ui] != (shard_k - 1u)) continue;
+        double tu0 = print_unit_times ? now_sec() : 0.0;
+        int uf = k_golden_units[ui].fn();
+        if (print_unit_times) {
+            printf("  [UNIT-TIME] #%zu %s: %.2fs (fails=%d)\n",
+                   ui, k_golden_units[ui].name, now_sec() - tu0, uf);
+        }
+        total_fails += uf;
+        units_run++;
+    }
     if (unit_only) {
-        printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
+        if (shard_n > 0u) {
+            printf("UNIT SUMMARY [shard %u/%u, units=%zu/%zu]: total_fails=%d\n",
+                   shard_k, shard_n, units_run, n_golden_units, total_fails);
+        } else {
+            printf("UNIT SUMMARY: total_fails=%d\n", total_fails);
+        }
         return (total_fails == 0) ? 0 : 1;
     }
 

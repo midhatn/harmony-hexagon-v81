@@ -21,6 +21,63 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  changes:
+    name: Classify Changed Paths (Fail-Open)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_host: ${{ steps.classify.outputs.run_host }}
+      run_dsp: ${{ steps.classify.outputs.run_dsp }}
+      run_hw_quant: ${{ steps.classify.outputs.run_hw_quant }}
+      run_fuzz: ${{ steps.classify.outputs.run_fuzz }}
+    steps:
+      - name: Checkout merge commit for PR path diff
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Classify changed paths (100% unconditional on push/workflow_dispatch)
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            {
+              echo "run_host=true"
+              echo "run_dsp=true"
+              echo "run_hw_quant=true"
+              echo "run_fuzz=true"
+            } | tee -a "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          CHANGED=""
+          if git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD || true)"
+          elif [[ -n "${BASE_SHA}" ]]; then
+            git fetch --no-tags --depth=50 origin "${BASE_SHA}" >/dev/null 2>&1 || true
+            CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD" 2>/dev/null || true)"
+          fi
+
+          echo "Changed files detected:"
+          if [[ -n "${CHANGED}" ]]; then
+            while IFS= read -r f; do
+              [[ -n "${f}" ]] && echo "  ${f}"
+            done <<< "${CHANGED}"
+          else
+            echo "  (none/unavailable -> failing open to ALL suites)"
+          fi
+
+          printf '%s\n' "${CHANGED}" | python3 -B tests/ci_classify_changes.py \
+            --event "${EVENT_NAME}" \
+            --github-output "${GITHUB_OUTPUT}"
+
   hygiene-and-static:
     name: Hygiene, Ledger, Static Auditors & Vulkan SPIR-V Guardrails
     runs-on: ubuntu-latest
@@ -45,6 +102,7 @@ jobs:
           python3 -B tests/check_asm.py --self-test
           python3 -B tests/check_harmony_perf_lint.py --self-test
           python3 -B tests/check_harmony_perf_lint.py
+          python3 -B tests/ci_classify_changes.py --self-test
           python3 -B -m unittest -v tests/test_termux_launch.py
           python3 -B scripts/package_native_debug_symbols.py --selftest
           python3 -B tools/q4_fastpush.py --selftest
@@ -54,6 +112,26 @@ jobs:
           python3 -B tools/eval_arabic_expressive_tts.py --selftest
           python3 -B -m unittest -v tests/test_eval_arabic_expressive_tts.py
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
+
+      - name: Verify Static Analyzer 4-shard partition completeness (100% TU parity)
+        run: |
+          python3 -B - <<'PYEOF'
+          import re, subprocess
+          def list_tus(*extra):
+              out = subprocess.check_output(
+                  ["bash", "tests/run_static_analysis_gate.sh", "--no-docker", "--list-tus", *extra],
+                  text=True,
+              )
+              return [ln for ln in out.splitlines() if re.match(r"^\d+:[a-z]+:", ln)]
+          full = list_tus()
+          shards = [list_tus("--shard", f"{k}/4") for k in range(1, 5)]
+          combined = [t for s in shards for t in s]
+          assert len(full) >= 100, f"Unexpectedly few TUs: {len(full)}"
+          assert len(combined) == len(full), f"Count mismatch: {len(combined)} vs {len(full)}"
+          assert len(set(combined)) == len(full), "Duplicate TU across shards"
+          assert set(combined) == set(full), "Shard union differs from unsharded TU set"
+          print(f"Static analyzer 4-shard partition PASS: {[len(s) for s in shards]} sum={len(combined)}/{len(full)}")
+          PYEOF
 
       - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
         run: |
@@ -112,19 +190,49 @@ jobs:
           print(f"py_compile PASS: {count} Python files verified.")
           PYEOF
 
-  dsp-golden-host:
-    name: DSP Golden Reference Unit Suite (test_golden_host)
+  dsp-golden-shard:
+    name: DSP Golden Shard (${{ matrix.shard }}/4)
+    needs: [changes]
+    if: needs.changes.outputs.run_dsp == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build & run dsp/tests_sim/test_golden_host (--unit-only, parallel single-pass)
+      - name: Restore ccache (DSP golden)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-dsp-golden-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-dsp-golden-
+
+      - name: Enable ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
+
+      - name: Build & run dsp/tests_sim/test_golden_host (-O2, --unit-only --shard ${{ matrix.shard }}/4)
         run: |
           set -euo pipefail
           mkdir -p dsp/build/host_obj
@@ -149,31 +257,103 @@ jobs:
               -Idsp -Iinclude -c "${src}" -o "dsp/build/host_obj/${base}.o"
           ' _ {}
           ar rcs dsp/build/libq4_host_ref.a dsp/build/host_obj/*.o
-          clang -O1 -std=gnu11 -pthread \
+          clang -O2 -std=gnu11 -pthread \
             -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             -Idsp -Iinclude dsp/tests_sim/test_golden_host.c \
             dsp/build/libq4_host_ref.a -lm -o dsp/build/test_golden_host
-          ./dsp/build/test_golden_host --unit-only
+          ccache -s || true
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            python3 -B - <<'PYEOF'
+          import re, subprocess
+          def list_units(*extra):
+              out = subprocess.check_output(["./dsp/build/test_golden_host", "--list-units", *extra], text=True)
+              return [ln for ln in out.splitlines() if re.match(r"^\d+:run_", ln)]
+          full = list_units()
+          shards = [list_units("--shard", f"{k}/4") for k in range(1, 5)]
+          comb = [u for s in shards for u in s]
+          assert len(comb) == len(full) and set(comb) == set(full), f"Shard parity mismatch: {len(comb)} vs {len(full)}"
+          print(f"test_golden_host 4-shard parity PASS: {[len(s) for s in shards]} sum={len(comb)}/{len(full)}")
+          PYEOF
+          fi
+          ./dsp/build/test_golden_host --unit-only --shard "${{ matrix.shard }}/4"
 
-  host-c11-units:
-    name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts + Static Analyzer)
+  dsp-golden-host:
+    name: DSP Golden Reference Unit Suite (test_golden_host)
+    needs: [changes, dsp-golden-shard]
+    if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     permissions:
       contents: read
+    steps:
+      - name: Verify DSP golden shards result (fail-closed)
+        env:
+          CHANGES_RES: ${{ needs.changes.result }}
+          RUN_DSP: ${{ needs.changes.outputs.run_dsp }}
+          SHARD_RES: ${{ needs.dsp-golden-shard.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RES} run_dsp=${RUN_DSP} dsp-golden-shard=${SHARD_RES}"
+          if [[ "${CHANGES_RES}" != "success" ]]; then
+            echo "FAIL: changes classification job did not succeed (${CHANGES_RES})" >&2
+            exit 1
+          fi
+          if [[ "${RUN_DSP}" == "true" ]]; then
+            if [[ "${SHARD_RES}" != "success" ]]; then
+              echo "FAIL: dsp-golden-shard result=${SHARD_RES}" >&2
+              exit 1
+            fi
+            echo "PASS: All 4 DSP golden unit shards succeeded (100% coverage)."
+          else
+            if [[ "${SHARD_RES}" != "skipped" && "${SHARD_RES}" != "success" ]]; then
+              echo "FAIL: unexpected dsp-golden-shard result=${SHARD_RES}" >&2
+              exit 1
+            fi
+            echo "PASS: DSP golden shards cleanly skipped for non-DSP PR (runs 100% on main)."
+          fi
+
+  c11-llm-units:
+    name: Host C11 LLM Units + q4_recv ASan
+    needs: [changes]
+    if: needs.changes.outputs.run_host == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify host toolchains
+      - name: Restore ccache (C11 LLM)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-c11-llm-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-c11-llm-
+
+      - name: Enable ccache & verify host toolchains
         run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
           gcc --version | head -n 1
           clang --version | head -n 1
           python3 --version
 
-      - name: Build & run all 5 Host C11 Unit Suites (argv-safe, zero eval)
+      - name: Build & run LLM Host C11 Unit Suites (argv-safe, zero eval)
         run: |
           set -euo pipefail
           run_suite() {
@@ -199,18 +379,12 @@ jobs:
             return 0
           }
           fail=0
-          run_suite "LLM Host"        "./src/build/test_host_unit"         bash src/build_host.sh cpu               || fail=1
-          run_suite "LLM Guard #300"  "./src/build/test_v42_srv_perf_guard" true                                    || fail=1
-          run_suite "SuffixTree v4.2" "./src/build/test_v42_suffix_tree"    true                                    || fail=1
-          run_suite "HorizonKV v0.8.3" "./src/build/test_hkv_v051"          true                                    || fail=1
-          run_suite "GDN Ckpt+DASC"   "./src/build/test_v42_gdn_ckpt_dasc"  true                                    || fail=1
-          run_suite "8GB UFS + H-OPT" "./src/build/test_v42_8gb_ufs_hopt"   true                                    || fail=1
-          run_suite "Image Studio"    "./src_img/build/test_img_host_unit" bash src_img/build_img_host.sh cpu       || fail=1
-          run_suite "Image v4.2"      "./src_img/build/test_img_v42_features" true                                  || fail=1
-          run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"      bash src_ocr/build_ocr_host.sh cpu       || fail=1
-          run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"  bash src_audio/build_audio.sh cpu        || fail=1
-          run_suite "Voice NPU v4.2"  "./src_audio/build/test_v42_voice_npu_and_tts_ctrl" true                      || fail=1
-          run_suite "Tier-0 Reflex"   "./src_reflex/build/test_reflex_unit" bash src_reflex/build_reflex_host.sh cpu || fail=1
+          run_suite "LLM Host"         "./src/build/test_host_unit"         bash src/build_host.sh cpu || fail=1
+          run_suite "LLM Guard #300"   "./src/build/test_v42_srv_perf_guard" true                      || fail=1
+          run_suite "SuffixTree v4.2"  "./src/build/test_v42_suffix_tree"    true                      || fail=1
+          run_suite "HorizonKV v0.8.3" "./src/build/test_hkv_v051"           true                      || fail=1
+          run_suite "GDN Ckpt+DASC"    "./src/build/test_v42_gdn_ckpt_dasc"  true                      || fail=1
+          run_suite "8GB UFS + H-OPT"  "./src/build/test_v42_8gb_ufs_hopt"   true                      || fail=1
           exit "${fail}"
 
       - name: Run tools/q4_recv ASan+UBSan & wifi_fast_push loopback selftest
@@ -221,75 +395,290 @@ jobs:
             tools/q4_recv.c -o /tmp/q4_recv_ci_asan
           python3 -B tools/wifi_fast_push.py selftest --recv-bin /tmp/q4_recv_ci_asan --bench-mb 4
           rm -f /tmp/q4_recv_ci_asan
+          ccache -s || true
 
-      - name: Run EG-B12 Stage 1 Formal Contracts & Stage 3 Static Analyzer (STRICT_HIGH_BUGS=1)
-        run: |
-          bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc
-
-  hw-quant-python:
-    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
+  c11-multimodal-units:
+    name: Host C11 Multimodal Units (Image, OCR, Audio, Reflex)
+    needs: [changes]
+    if: needs.changes.outputs.run_host == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Restore ccache (C11 Multimodal)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-c11-mm-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-c11-mm-
+
+      - name: Enable ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
+
+      - name: Build & run Image, OCR, Audio & Reflex Host C11 Unit Suites (2 parallel lanes)
+        run: |
+          set -euo pipefail
+          LOG_DIR="$(mktemp -d /tmp/c11_mm_logs.XXXXXX)"
+          trap 'rm -rf "${LOG_DIR}"' EXIT
+
+          run_suite() {
+            local name="$1"
+            local bin="$2"
+            shift 2
+            echo "=== [${name}] $* ==="
+            "$@"
+            set +e
+            "${bin}"
+            local rc=$?
+            set -e
+            if [[ "${rc}" -ne 0 ]]; then
+              echo "FAIL [${name}]: ${bin} exited ${rc}"
+              if command -v gdb >/dev/null 2>&1; then
+                gdb -batch -ex "run" -ex "bt 25" -ex "x/5i \$pc" -ex "info registers" "${bin}" || true
+              fi
+              return "${rc}"
+            fi
+            return 0
+          }
+
+          (
+            f=0
+            run_suite "Image Studio" "./src_img/build/test_img_host_unit"    bash src_img/build_img_host.sh cpu || f=1
+            run_suite "Image v4.2"   "./src_img/build/test_img_v42_features" true                               || f=1
+            exit "${f}"
+          ) > "${LOG_DIR}/lane_img.log" 2>&1 &
+          pid_img=$!
+
+          (
+            f=0
+            run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"                     bash src_ocr/build_ocr_host.sh cpu       || f=1
+            run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"                 bash src_audio/build_audio.sh cpu        || f=1
+            run_suite "Voice NPU v4.2"  "./src_audio/build/test_v42_voice_npu_and_tts_ctrl" true                                     || f=1
+            run_suite "Tier-0 Reflex"   "./src_reflex/build/test_reflex_unit"               bash src_reflex/build_reflex_host.sh cpu || f=1
+            exit "${f}"
+          ) > "${LOG_DIR}/lane_other.log" 2>&1 &
+          pid_other=$!
+
+          set +e
+          wait "${pid_img}"; rc_img=$?
+          wait "${pid_other}"; rc_other=$?
+          set -e
+
+          echo "--- Lane 1: Image Studio + Image v4.2 (rc=${rc_img}) ---"
+          cat "${LOG_DIR}/lane_img.log"
+          echo "--- Lane 2: Waraqa OCR + Audio + Voice NPU + Reflex (rc=${rc_other}) ---"
+          cat "${LOG_DIR}/lane_other.log"
+          ccache -s || true
+          [[ "${rc_img}" -eq 0 && "${rc_other}" -eq 0 ]]
+
+  eg-b12-formal-contracts:
+    name: EG-B12 Stage 1 Formal Contracts (ASan + UBSan + Bounds + Overflow)
+    needs: [changes]
+    if: needs.changes.outputs.run_host == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore ccache (EG-B12 Stage 1)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-eg-b12-s1-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-eg-b12-s1-
+
+      - name: Enable ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
+
+      - name: Run EG-B12 Stage 1 Compiled Formal Contracts
+        run: |
+          bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc --skip-analyzer
+          ccache -s || true
+
+  clang-static-analyzer:
+    name: EG-B12 Stage 3 Clang Static Analyzer (${{ matrix.shard }}/4)
+    needs: [changes]
+    if: needs.changes.outputs.run_host == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run EG-B12 Stage 3 Static Analyzer shard ${{ matrix.shard }}/4 (STRICT_HIGH_BUGS=1)
+        run: |
+          bash tests/run_static_analysis_gate.sh \
+            --no-docker \
+            --skip-sanitizer \
+            --skip-cbmc \
+            --shard "${{ matrix.shard }}/4"
+
+  host-c11-units:
+    name: Host C11 Unit Suites (All 5 Pillars + Formal Contracts + Static Analyzer)
+    needs:
+      - changes
+      - c11-llm-units
+      - c11-multimodal-units
+      - eg-b12-formal-contracts
+      - clang-static-analyzer
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all Host C11 pillars, formal contracts & static analyzer shards (fail-closed)
+        env:
+          CHANGES_RES: ${{ needs.changes.result }}
+          RUN_HOST: ${{ needs.changes.outputs.run_host }}
+          LLM_RES: ${{ needs.c11-llm-units.result }}
+          MM_RES: ${{ needs.c11-multimodal-units.result }}
+          S1_RES: ${{ needs.eg-b12-formal-contracts.result }}
+          S3_RES: ${{ needs.clang-static-analyzer.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RES} run_host=${RUN_HOST} llm=${LLM_RES} mm=${MM_RES} s1=${S1_RES} s3=${S3_RES}"
+          if [[ "${CHANGES_RES}" != "success" ]]; then
+            echo "FAIL: changes classification job did not succeed (${CHANGES_RES})" >&2
+            exit 1
+          fi
+          if [[ "${RUN_HOST}" == "true" ]]; then
+            for pair in "c11-llm-units:${LLM_RES}" "c11-multimodal-units:${MM_RES}" "eg-b12-formal-contracts:${S1_RES}" "clang-static-analyzer:${S3_RES}"; do
+              job="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "${res}" != "success" ]]; then
+                echo "FAIL: required worker ${job} result=${res}" >&2
+                exit 1
+              fi
+            done
+            echo "PASS: All 5 Host C11 pillars, Stage 1 Formal Contracts & 4/4 Stage 3 Static Analyzer shards succeeded."
+          else
+            for pair in "c11-llm-units:${LLM_RES}" "c11-multimodal-units:${MM_RES}" "eg-b12-formal-contracts:${S1_RES}" "clang-static-analyzer:${S3_RES}"; do
+              job="${pair%%:*}"
+              res="${pair#*:}"
+              if [[ "${res}" != "skipped" && "${res}" != "success" ]]; then
+                echo "FAIL: unexpected ${job} result=${res}" >&2
+                exit 1
+              fi
+            done
+            echo "PASS: Host C11 workers cleanly skipped for docs/hw_quant-only PR (runs 100% on main)."
+          fi
+
+  hw-quant-python:
+    name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
+    needs: [changes]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Verify path classifier succeeded
+        env:
+          CHANGES_RES: ${{ needs.changes.result }}
+          RUN_HWQ: ${{ needs.changes.outputs.run_hw_quant }}
+        run: |
+          set -euo pipefail
+          if [[ "${CHANGES_RES}" != "success" ]]; then
+            echo "FAIL: changes job result=${CHANGES_RES}" >&2
+            exit 1
+          fi
+          if [[ "${RUN_HWQ}" != "true" ]]; then
+            echo "PASS: Python hw_quant suites cleanly skipped for non-hw_quant PR (runs 100% on main)."
+          fi
+
+      - name: Checkout repository
+        if: needs.changes.outputs.run_hw_quant == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Set up Python 3.12
+        if: needs.changes.outputs.run_hw_quant == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
+      - name: Restore pip wheel cache (requirements-ci + torch==2.6.0 CPU)
+        if: needs.changes.outputs.run_hw_quant == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/pip
+          key: pip-v1-${{ runner.os }}-py312-${{ hashFiles('.github/requirements-ci.txt') }}-torch2.6.0
+          restore-keys: |
+            pip-v1-${{ runner.os }}-py312-
+
       - name: Install pinned CPU-only Python test dependencies
+        if: needs.changes.outputs.run_hw_quant == 'true'
         run: |
-          python3 -m pip install --no-cache-dir -r .github/requirements-ci.txt
-          python3 -m pip install --no-cache-dir \
+          python3 -m pip install -r .github/requirements-ci.txt
+          python3 -m pip install \
             --index-url https://download.pytorch.org/whl/cpu \
             "torch==2.6.0"
 
-      - name: Run hw_quant/audio & lm_head W2 unit tests
+      - name: Run all hw_quant Python unit suites (4 parallel lanes, 100% coverage)
+        if: needs.changes.outputs.run_hw_quant == 'true'
         run: |
-          python3 -B -m unittest hw_quant/audio/test_q4aud_converters.py
-          python3 -B -m unittest hw_quant/test_lmhead_w2_packer.py
+          set -euo pipefail
+          LOG_DIR="$(mktemp -d /tmp/hwq_ci_logs.XXXXXX)"
+          trap 'rm -rf "${LOG_DIR}"' EXIT
 
-      - name: Run hw_quant/image & video unit tests
-        run: |
-          python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
-          python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
-
-      - name: Run hw_quant/dflash2_v5 & reflex unit tests
-        run: |
-          bash src_reflex/build_reflex_host.sh cpu
-          for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
-            echo "=== Running ${t} ==="
-            if grep -q "unittest.TestCase" "${t}"; then
-              python3 -B -m unittest "${t}"
+          (
+            set -euo pipefail
+            python3 -B -m unittest hw_quant/audio/test_q4aud_converters.py
+            python3 -B -m unittest hw_quant/test_lmhead_w2_packer.py
+            if [[ -n "${WARAQA_REF_DIR:-}" && -f "${WARAQA_REF_DIR}/v1.onnx" ]] || [[ -f "hw_quant/ocr/ref/v1.onnx" ]]; then
+              python3 -B hw_quant/ocr/test_waraqa_q4ocr.py
             else
-              python3 -B "${t}"
-            fi
-          done
-
-      - name: Run hw_quant/v6 & v7 unit tests
-        run: |
-          for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
-            echo "=== Running ${t} ==="
-            if grep -q "unittest.TestCase" "${t}"; then
-              python3 -B -m unittest "${t}"
-            else
-              python3 -B "${t}"
-            fi
-          done
-
-      - name: Run hw_quant/ocr unit & hygiene checks
-        run: |
-          if [[ -n "${WARAQA_REF_DIR:-}" && -f "${WARAQA_REF_DIR}/v1.onnx" ]] || [[ -f "hw_quant/ocr/ref/v1.onnx" ]]; then
-            python3 -B hw_quant/ocr/test_waraqa_q4ocr.py
-          else
-            echo "External ONNX reference weights not bundled in public git checkout; running headless OCR hygiene & CLI tests."
-            python3 -B - <<'PYEOF'
+              echo "External ONNX reference weights not bundled in public git checkout; running headless OCR hygiene & CLI tests."
+              python3 -B - <<'PYEOF'
           import pathlib, sys
           sys.path.insert(0, str(pathlib.Path("hw_quant/ocr").resolve()))
           import test_waraqa_q4ocr as tmod
@@ -297,20 +686,103 @@ jobs:
           case.test_hw_quant_ocr_hygiene_and_cli_help()
           print("hw_quant/ocr headless hygiene & CLI help check: PASS")
           PYEOF
-          fi
+            fi
+          ) > "${LOG_DIR}/lane_audio_ocr.log" 2>&1 &
+          pid_a=$!
+
+          (
+            set -euo pipefail
+            python3 -B -m unittest hw_quant/image/test_pack_image_q4img.py
+            python3 -B -m unittest hw_quant/video/test_ltx2b_pack.py
+          ) > "${LOG_DIR}/lane_img_vid.log" 2>&1 &
+          pid_b=$!
+
+          (
+            set -euo pipefail
+            bash src_reflex/build_reflex_host.sh cpu
+            for t in hw_quant/dflash2_v5/test_*.py hw_quant/reflex/test_*.py; do
+              echo "=== Running ${t} ==="
+              if grep -q "unittest.TestCase" "${t}"; then
+                python3 -B -m unittest "${t}"
+              else
+                python3 -B "${t}"
+              fi
+            done
+          ) > "${LOG_DIR}/lane_df2_reflex.log" 2>&1 &
+          pid_c=$!
+
+          (
+            set -euo pipefail
+            for t in hw_quant/v6/test_*.py hw_quant/v7/test_*.py; do
+              echo "=== Running ${t} ==="
+              if grep -q "unittest.TestCase" "${t}"; then
+                python3 -B -m unittest "${t}"
+              else
+                python3 -B "${t}"
+              fi
+            done
+          ) > "${LOG_DIR}/lane_v6_v7.log" 2>&1 &
+          pid_d=$!
+
+          set +e
+          wait "${pid_a}"; rc_a=$?
+          wait "${pid_b}"; rc_b=$?
+          wait "${pid_c}"; rc_c=$?
+          wait "${pid_d}"; rc_d=$?
+          set -e
+
+          echo "--- Lane A: audio + lm_head W2 + ocr (rc=${rc_a}) ---"
+          cat "${LOG_DIR}/lane_audio_ocr.log"
+          echo "--- Lane B: image + video (rc=${rc_b}) ---"
+          cat "${LOG_DIR}/lane_img_vid.log"
+          echo "--- Lane C: dflash2_v5 + reflex (rc=${rc_c}) ---"
+          cat "${LOG_DIR}/lane_df2_reflex.log"
+          echo "--- Lane D: v6 + v7 (rc=${rc_d}) ---"
+          cat "${LOG_DIR}/lane_v6_v7.log"
+
+          [[ "${rc_a}" -eq 0 && "${rc_b}" -eq 0 && "${rc_c}" -eq 0 && "${rc_d}" -eq 0 ]]
 
   asan-ubsan-fuzz:
     name: ASan + LSan + UBSan Adversarial Fuzz Suite (10 Targets)
+    needs: [changes]
+    if: needs.changes.outputs.run_fuzz == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: "1G"
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: "time_macros,include_file_mtime,pch_defines"
+      ASAN_BUILD_DIR: /tmp/harmony_asan_ci
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Restore ccache (ASan+UBSan Fuzz)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-asan-fuzz-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-asan-fuzz-
+
+      - name: Enable ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "${GITHUB_PATH}"
+          ccache --zero-stats || true
+
       - name: Run 10-target ASan + LSan + UBSan container, codec & HTTP fuzz harness
         run: |
+          mkdir -p "${ASAN_BUILD_DIR}"
           bash tests/run_asan_ubsan_gate.sh --cc clang --suites fuzz --fuzz-iters 2000
+          ccache -s || true
