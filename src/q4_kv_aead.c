@@ -1230,13 +1230,20 @@ int q4_kv_aead_open_file_verified(q4_kv_aead_session_t *sess,
         return Q4_AEAD_ERR_SHREDDED;
     }
 
-    int fd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(src_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return Q4_AEAD_ERR_IO;
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)Q4_AEAD_FILE_HDR_BYTES) {
         close(fd);
         return Q4_AEAD_ERR_FORMAT;
+    }
+    {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+            close(fd);
+            return Q4_AEAD_ERR_IO;
+        }
     }
     const uint64_t file_size = (uint64_t)st.st_size;
 

@@ -114,6 +114,7 @@ ROLLOUT_SAMPLED_TEMP: float = 0.60
 DEFAULT_DPACE_GAMMA: float = 4.0
 DEFAULT_ARABIC_LOSS_WEIGHT: float = 1.5
 DEFAULT_SELECTOR_LR_MULT: float = 2.5
+DEFAULT_SELECTOR_LOSS_WEIGHT: float = 1.0
 DEFAULT_WISEFT_BB_LAMBDAS: Tuple[float, ...] = (0.65, 0.74, 0.85, 1.00)
 DEFAULT_WISEFT_SEL_LAMBDA: float = 1.00
 DEFAULT_HOLDOUT_MOD: int = 100
@@ -691,7 +692,8 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     model = g4.DFlash2DraftNet(cfg).to(device=device, dtype=comp_dtype)
     model.load_hf_state_dict(base_sd)
-    base_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    # #325-6: Export canonical HuggingFace state dict (preserves `.weight` on all 22 RMSNorm tensors).
+    base_cpu = model.export_hf_state_dict(dtype=torch.float32)
 
     shared = torch.load(str(Path(args.shared_io)), map_location="cpu", weights_only=False)
     embed_w = shared["embed_tokens"].to(device=device, dtype=comp_dtype)
@@ -731,6 +733,8 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     step = 0
     ndraft = args.ndraft
+    sel_loss_weight = float(getattr(args, "selector_loss_weight", DEFAULT_SELECTOR_LOSS_WEIGHT))
+    slot_w_list = compute_dpace_slot_weights(ndraft=ndraft, gamma=args.dpace_gamma)
     t0 = time.perf_counter()
     for epoch in range(args.epochs):
         for sp in shards:
@@ -742,23 +746,70 @@ def cmd_train(args: argparse.Namespace) -> int:
                 if seq_len < ndraft + 16:
                     continue
                 pos = max(8, (seq_len - ndraft - 1) // 2)
-                ctx_taps = taps[:, : pos + 1, :].to(device=device, dtype=torch.float32)
-                anchor_emb = embed_w[ids[pos].to(device)].float()
+                if pos + 1 + ndraft > seq_len or pos + 1 > int(taps.shape[1]):
+                    continue
+                # #325-2: precompute_ctx_kv expects [S_ctx, num_taps * D] and
+                # forward_block_from_kv(ctx_kv, anchor_pos, blk_embs, ndraft=ndraft)
+                # expects blk_embs shaped [cfg.block_size, D].
+                ctx_taps = (
+                    taps[:, : pos + 1, :]
+                    .permute(1, 0, 2)
+                    .reshape(pos + 1, -1)
+                    .to(device=device, dtype=torch.float32)
+                )
+                anchor_tok = int(ids[pos].item())
+                blk_tok_ids = torch.tensor(
+                    [anchor_tok] + [cfg.mask_token_id] * (cfg.block_size - 1),
+                    dtype=torch.long,
+                    device=device,
+                )
+                blk_embs = embed_w[blk_tok_ids].float()  # [block_size, D]
                 gt_next = ids[pos + 1 : pos + 1 + ndraft].to(device=device)
                 is_ar = ar_tok_mask[gt_next]
 
                 opt.zero_grad(set_to_none=True)
                 ctx_kv = model.precompute_ctx_kv(ctx_taps)
-                fn = model.forward_block_from_kv(anchor_emb, ctx_kv, ndraft=ndraft)  # [ndraft, D]
-                logits = F.linear(fn.to(lm_w.dtype), lm_w).unsqueeze(0)  # [1, ndraft, V]
+                fn = model.forward_block_from_kv(ctx_kv, pos, blk_embs, ndraft=ndraft)  # [ndraft, D]
+                logits_2d = F.linear(fn.to(lm_w.dtype), lm_w).float()  # [ndraft, V]
                 loss, metrics = compute_onpolicy_dpace_loss_torch(
-                    logits,
+                    logits_2d.unsqueeze(0),
                     gt_next.unsqueeze(0),
                     is_ar.unsqueeze(0),
                     gamma=args.dpace_gamma,
                     arabic_weight=args.arabic_weight,
                     kl_alpha=0.0,
                 )
+
+                # #325-6 (P2): Train CandidateSelector conditional bigram reranker over top-K candidates
+                # when unfrozen so selector_lr_mult & lambda_sel=1.00 actually receive gradients.
+                loss_sel = torch.zeros((), device=device, dtype=torch.float32)
+                if (not args.freeze_selector) and sel_loss_weight > 0.0:
+                    topk = min(int(cfg.selector_top_k), int(logits_2d.shape[-1]))
+                    u_val, u_idx = torch.topk(logits_2d.detach(), k=topk, dim=-1, sorted=True)
+                    hp = model.candidate_selector.hidden_projection(fn).float()  # [ndraft, R]
+                    pred_cb = model.candidate_selector.predecessor_codebook
+                    succ_cb = model.candidate_selector.successor_codebook
+                    sel_terms = []
+                    prev_tok = anchor_tok
+                    for si in range(ndraft):
+                        y_true = int(gt_next[si].item())
+                        cands = u_idx[si]
+                        hits = (cands == y_true).nonzero(as_tuple=False)
+                        if hits.numel() > 0:
+                            lbl = hits[0, 0]
+                            vp = pred_cb[prev_tok].float() * hp[si]
+                            s_rows = succ_cb[cands].float()
+                            sc = u_val[si] + (s_rows @ vp)
+                            sel_w = float(slot_w_list[si]) * (
+                                float(args.arabic_weight) if bool(is_ar[si].item()) else 1.0
+                            )
+                            sel_terms.append(F.cross_entropy(sc.unsqueeze(0), lbl.unsqueeze(0)) * sel_w)
+                        prev_tok = y_true
+                    if sel_terms:
+                        loss_sel = torch.stack(sel_terms).sum()
+                        loss = loss + sel_loss_weight * loss_sel
+                metrics["sel_loss"] = float(loss_sel.detach().item())
+
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(bb_params + sel_params, 1.0)
                 opt.step()
@@ -766,13 +817,14 @@ def cmd_train(args: argparse.Namespace) -> int:
                 if step % 50 == 0:
                     print(
                         f"[train ep={epoch} step={step}] loss={metrics['loss']:.4f} "
-                        f"ar_frac={metrics['ar_frac']:.2f} elapsed={time.perf_counter() - t0:.1f}s",
+                        f"sel={metrics['sel_loss']:.4f} ar_frac={metrics['ar_frac']:.2f} "
+                        f"elapsed={time.perf_counter() - t0:.1f}s",
                         flush=True,
                     )
             if args.delete_shards_after_epoch and epoch == args.epochs - 1:
                 mgr.delete_shard(sp)
 
-    tuned_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    tuned_cpu = model.export_hf_state_dict(dtype=torch.float32)
     for lam_bb in DEFAULT_WISEFT_BB_LAMBDAS:
         merged = compute_decoupled_wiseft_weights(
             base_cpu,
@@ -902,6 +954,139 @@ def run_self_test() -> int:
             hh.remove()
         _assert(20 in taps_cap and tuple(taps_cap[20].shape) == (1, 5, 16), "post-HC hook captures [B,S,D] not [B,S,4D]")
         _assert(taps_cap[20].dtype == torch.bfloat16, "captured post-HC tap stored as bf16")
+
+        # 6b. #325-2 & #325-6 end-to-end cmd_train() regression test (ctx_taps rank,
+        # forward_block_from_kv signature, CandidateSelector gradient, and 22 RMSNorm `.weight` keys)
+        repo_root = Path(__file__).resolve().parent.parent
+        v5_dir = repo_root / "hw_quant" / "v5"
+        if str(v5_dir) not in sys.path:
+            sys.path.insert(0, str(v5_dir))
+        import gate4_dflash2_v5_ceiling as g4  # type: ignore
+
+        tiny_cfg_dict = {
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 32,
+            "sliding_window": 64,
+            "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-6,
+            "dflash_config": {
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "mask_token_id": 31,
+                "block_size": 8,
+                "conv_kernel_size": 2,
+                "conv_group_size": 4,
+                "selector_rank": 8,
+                "selector_top_k": 32,
+            },
+        }
+        tiny_cfg = g4.DFlash2Config.from_json_dict(tiny_cfg_dict)
+        torch.manual_seed(325)
+        tiny_model = g4.DFlash2DraftNet(tiny_cfg)
+        with torch.no_grad():
+            tiny_model.candidate_selector.predecessor_codebook.normal_(0.0, 0.1)
+            tiny_model.candidate_selector.successor_codebook.normal_(0.0, 0.1)
+        expected_norm_keys = {"hidden_norm.weight", "norm.weight"}
+        for li in range(5):
+            expected_norm_keys.add(f"layers.{li}.input_layernorm.weight")
+            expected_norm_keys.add(f"layers.{li}.post_attention_layernorm.weight")
+            expected_norm_keys.add(f"layers.{li}.self_attn.q_norm.weight")
+            expected_norm_keys.add(f"layers.{li}.self_attn.k_norm.weight")
+        _assert(len(expected_norm_keys) == 22, "22 canonical RMSNorm .weight keys enumerated")
+
+        try:
+            from safetensors.torch import load_file as st_load_file, save_file as st_save_file  # type: ignore
+            have_safetensors = True
+        except ImportError:
+            have_safetensors = False
+
+        if have_safetensors:
+            with tempfile.TemporaryDirectory(prefix="v42_df2_train_325_") as td_tr:
+                td_p = Path(td_tr)
+                dr_dir = td_p / "drafter"
+                sh_dir = td_p / "shards"
+                out_d = td_p / "out"
+                dr_dir.mkdir()
+                sh_dir.mkdir()
+                (dr_dir / "config.json").write_text(json.dumps(tiny_cfg_dict), encoding="utf-8")
+                base_hf = tiny_model.export_hf_state_dict(dtype=torch.bfloat16)
+                st_save_file(base_hf, str(dr_dir / "model.safetensors"))
+
+                shared_path = td_p / "shared_io.pt"
+                torch.save(
+                    {
+                        "embed_tokens": torch.randn(32, 32, dtype=torch.bfloat16),
+                        "lm_head": torch.randn(32, 32, dtype=torch.bfloat16),
+                        "arabic_token_mask": [(i % 2 == 0) for i in range(32)],
+                    },
+                    str(shared_path),
+                )
+                mgr_tr = StreamingShardManager(sh_dir, shard_tokens=1000, min_free_gb=0.01)
+                recs_tr = [
+                    {
+                        "prompt_id": 1,
+                        "domain": "ar_msa",
+                        "sampling": "greedy",
+                        "input_ids": torch.arange(28, dtype=torch.int32) % 30,
+                        "taps_bf16": torch.randn(5, 28, 32, dtype=torch.bfloat16),
+                    },
+                    {
+                        "prompt_id": 2,
+                        "domain": "code",
+                        "sampling": "greedy",
+                        "input_ids": (torch.arange(28, dtype=torch.int32) + 3) % 30,
+                        "taps_bf16": torch.randn(5, 28, 32, dtype=torch.bfloat16),
+                    },
+                ]
+                mgr_tr.write_shard_atomic(0, recs_tr, {"num_tokens": 56})
+
+                tr_ns = argparse.Namespace(
+                    drafter_dir=str(dr_dir),
+                    shared_io=str(shared_path),
+                    tmp_dir=str(sh_dir),
+                    out_dir=str(out_d),
+                    shard_tokens=1000,
+                    ndraft=7,
+                    epochs=1,
+                    lr=1e-2,
+                    selector_lr_mult=2.5,
+                    selector_loss_weight=1.0,
+                    freeze_selector=False,
+                    dpace_gamma=4.0,
+                    arabic_weight=1.5,
+                    min_free_tmp_gb=0.01,
+                    delete_shards_after_epoch=False,
+                    device="cpu",
+                )
+                _assert(cmd_train(tr_ns) == 0, "#325-2 cmd_train executes step-1+ without RuntimeError/TypeError")
+                exported_path = out_d / "dflash2_ar_wiseft_bb100_sel100.safetensors"
+                _assert(exported_path.exists(), "#325-6 WiSE-FT safetensors exported")
+                exp_sd = st_load_file(str(exported_path), device="cpu")
+                missing_norms = expected_norm_keys - set(exp_sd.keys())
+                _assert(not missing_norms, f"#325-6 all 22 RMSNorm .weight keys present (missing={missing_norms})")
+                # Verify CandidateSelector actually trained (non-zero delta vs base_hf)
+                sel_delta = float(
+                    (exp_sd["candidate_selector.hidden_projection.weight"].float()
+                     - base_hf["candidate_selector.hidden_projection.weight"].float()).abs().max().item()
+                )
+                _assert(sel_delta > 0.0, f"#325-6 candidate_selector weights trained (delta={sel_delta:.6f})")
+                # Verify exported checkpoint reloads cleanly via load_hf_state_dict(strict=True)
+                reload_model = g4.DFlash2DraftNet(tiny_cfg)
+                reload_model.load_hf_state_dict(exp_sd)
+                _assert(True, "#325-6 exported safetensors reloads cleanly via load_hf_state_dict")
+        else:
+            # Torch-only fallback (no safetensors): still exercise precompute_ctx_kv + forward_block_from_kv + export_hf_state_dict
+            taps_t = torch.randn(5, 24, 32, dtype=torch.bfloat16)
+            ctx_taps_t = taps_t[:, :12, :].permute(1, 0, 2).reshape(12, -1).float()
+            kvs_t = tiny_model.precompute_ctx_kv(ctx_taps_t)
+            fn_t = tiny_model.forward_block_from_kv(kvs_t, 11, torch.randn(8, 32), ndraft=7)
+            _assert(tuple(fn_t.shape) == (7, 32), "#325-2 forward_block_from_kv returns [ndraft, D]")
+            exp_hf = tiny_model.export_hf_state_dict(dtype=torch.float32)
+            _assert(expected_norm_keys.issubset(set(exp_hf.keys())), "#325-6 export_hf_state_dict keeps 22 RMSNorm .weight keys")
     else:
         base_st = {
             "layers.0.q_proj.weight": [0.0, 0.0, 0.0, 0.0],
@@ -967,6 +1152,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--epochs", type=int, default=1)
     p_tr.add_argument("--lr", type=float, default=1.2e-4)
     p_tr.add_argument("--selector-lr-mult", type=float, default=DEFAULT_SELECTOR_LR_MULT)
+    p_tr.add_argument("--selector-loss-weight", type=float, default=DEFAULT_SELECTOR_LOSS_WEIGHT)
     p_tr.add_argument("--freeze-selector", action="store_true")
     p_tr.add_argument("--dpace-gamma", type=float, default=DEFAULT_DPACE_GAMMA)
     p_tr.add_argument("--arabic-weight", type=float, default=DEFAULT_ARABIC_LOSS_WEIGHT)

@@ -2056,6 +2056,72 @@ static void test_11_issue_327_zra_budget_and_sbox_trailing(void) {
     printf("[TEST 11] Issue #327 ZRA FP32 Budget Parity & Cold SBOX %% 4 Coverage OK\n");
 }
 
+/* =========================================================================
+ * Test 12: #325-7.1 O_NONBLOCK FIFO-DoS Hardening across AEAD & HKV v0.8.3
+ * ========================================================================= */
+static void test_12_325_fifo_nonblock_hardening(void) {
+    char dir[256];
+    CHECK(make_tmp_dir(dir, "hkv_325_fifo") == 0, "E12 mkdtemp");
+
+    char fifo_path[384];
+    snprintf(fifo_path, sizeof(fifo_path), "%s/trap.fifo", dir);
+    CHECK(mkfifo(fifo_path, 0600) == 0, "E12 create POSIX FIFO");
+
+    q4_kv_aead_session_t *aead = q4_kv_aead_session_create();
+    CHECK(aead != NULL, "E12 create AEAD session");
+
+    /* 1. q4_kv_aead_open_file_verified MUST reject FIFO without blocking */
+    uint8_t *pt = NULL;
+    size_t pt_len = 0u;
+    int arc = q4_kv_aead_open_file_verified(aead, fifo_path, Q4_AEAD_KIND_Q4STATE,
+                                            1ULL, NULL, 0u, &pt, &pt_len);
+    CHECK(arc != Q4_AEAD_OK && pt == NULL && pt_len == 0u,
+          "E12 q4_kv_aead_open_file_verified rejects FIFO without hanging");
+
+    /* 2. q4_hkv_stagger_load_phase_file MUST reject FIFO without blocking */
+    q4_hkv_refresh_policy_t pol;
+    q4_hkv_refresh_policy_default(&pol);
+    q4_hkv_stagger_scheduler_t sched;
+    CHECK(q4_hkv_stagger_init(&sched, &pol) == Q4_HKV_OK, "E12 init stagger scheduler");
+    CHECK(q4_hkv_stagger_load_phase_file(&sched, fifo_path, NULL, 0u) != Q4_HKV_OK,
+          "E12 q4_hkv_stagger_load_phase_file rejects FIFO without hanging");
+
+    /* 3. q4_hkv_dlog_open MUST reject FIFO without blocking */
+    uint8_t fake_sha[32];
+    memset(fake_sha, 0x33, sizeof(fake_sha));
+    q4_hkv_dlog_t *dlog = NULL;
+    CHECK(q4_hkv_dlog_open(fifo_path, fake_sha, 1024ULL, NULL, NULL, false, &dlog) != Q4_HKV_OK &&
+          dlog == NULL,
+          "E12 q4_hkv_dlog_open rejects FIFO without hanging");
+
+    /* 4. q4_hkv_fdpool_pread_all MUST reject FIFO without blocking */
+    q4_hkv_fdpool_config_t fcfg;
+    q4_hkv_fdpool_config_default(&fcfg);
+    fcfg.max_open_fds = 4u;
+    fcfg.root_dir_opt = dir;
+    q4_hkv_fdpool_t *fdpool = q4_hkv_fdpool_create(&fcfg);
+    CHECK(fdpool != NULL, "E12 create fdpool");
+    if (fdpool) {
+        uint8_t rb[16];
+        CHECK(q4_hkv_fdpool_pread_all(fdpool, fifo_path, rb, sizeof(rb), 0ULL) != Q4_HKV_OK,
+              "E12 q4_hkv_fdpool_pread_all rejects FIFO without hanging");
+
+        /* Regular file still works cleanly after clearing O_NONBLOCK */
+        char reg_path[384];
+        snprintf(reg_path, sizeof(reg_path), "%s/ok.bin", dir);
+        const uint8_t payload[16] = "HARMONY_325_OK!";
+        CHECK(q4_hkv_fdpool_pwrite_all(fdpool, reg_path, payload, sizeof(payload), 0ULL, false) == Q4_HKV_OK &&
+              q4_hkv_fdpool_pread_all(fdpool, reg_path, rb, sizeof(rb), 0ULL) == Q4_HKV_OK &&
+              memcmp(rb, payload, sizeof(payload)) == 0,
+              "E12 fdpool regular file I/O succeeds cleanly after O_NONBLOCK clear");
+        q4_hkv_fdpool_destroy(fdpool);
+    }
+
+    q4_kv_aead_session_destroy(aead);
+    rm_tree(dir);
+    printf("[TEST 12] #325-7.1 O_NONBLOCK FIFO-DoS Hardening OK (all 4 open sites non-blocking)\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== Harmony v4.2 Track 4.2-5 HorizonKV v0.5.1 + v0.8.3 + AEAD Test Suite ===\n");
@@ -2070,6 +2136,7 @@ int main(void) {
     test_09_bounded_l4_fdpool_emfile_guard();
     test_10_pr47_zero_read_amp_layerwise_l4_prefill();
     test_11_issue_327_zra_budget_and_sbox_trailing();
+    test_12_325_fifo_nonblock_hardening();
     printf("HKV_V051 RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

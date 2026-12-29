@@ -23693,7 +23693,16 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
         if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x10380000u, 1024u * 1024u)) f_a++;
         if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FF000u, 4096u)) f_a++;
         if (!q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FC000u, 8192u)) f_a++;
-        printf("  [%s] 61A #303-2 VTCM 8/12 MiB HMX 4 MiB page-safe planner & hc_act pick (fails=%d)\n",
+        /* #325-5: Mode-A HMX fp16 buffer guard sizes (act 256K, wgt 512K, out 4K, bias 256B) */
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103C0000u, 256u * 1024u)) f_a++;
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x10390000u, 512u * 1024u)) f_a++;
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FE800u, 4096u)) f_a++;
+        if (q4_vtcm_hmx_range_safe((const void *)(uintptr_t)0x103FFF00u, 256u)) f_a++;
+        if (q4_vtcm_hmx_range_safe(NULL, 256u)) f_a++;
+        /* #325-1: Exact 8 GB W=1024 (df_cap=1040) ring/tag byte sizes for dcache flush-inv */
+        if (q4_df_kv_ring_bytes_for_cap(1040u) != 5324800ULL ||
+            q4_df_ring_tags_bytes_for_cap(1040u) != 8320ULL) f_a++;
+        printf("  [%s] 61A #303-2/#325 VTCM 8/12 MiB HMX 4 MiB page-safe planner, Mode-A guard & W=1024 bytes (fails=%d)\n",
                f_a == 0 ? "PASS" : "FAIL", f_a);
         fails += f_a;
     }

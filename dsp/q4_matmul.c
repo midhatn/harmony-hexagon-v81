@@ -6341,15 +6341,24 @@ static int q4_linear_try_hmx_fp16(q4_engine_ctx_t *ctx, uint16_t qtype, uint8_t 
     }
 
     q4_vtcm_arena_t *vtcm = q4_session_vtcm(ctx->sess);
-    if (!vtcm || !vtcm->moe.hmx_act || !vtcm->moe.hmx_wgt || !vtcm->moe.hmx_out ||
-        !vtcm->moe.x_moe || !vtcm->moe.y_moe) {
+    if (!vtcm || !vtcm->hmx_bias_id || !vtcm->moe.hmx_act || !vtcm->moe.hmx_wgt ||
+        !vtcm->moe.hmx_out || !vtcm->moe.x_moe || !vtcm->moe.y_moe) {
         return 0;
     }
     const uint32_t max_k_tile = (k_cols > 4096u) ? 4096u : k_cols;
-    if ((size_t)32u * max_k_tile * 2u > 256u * 1024u)          return 0; /* hmx_act = 256 KiB */
-    if ((size_t)max_k_tile * 64u * 2u > 512u * 1024u)          return 0; /* hmx_wgt = 512 KiB */
-    if ((size_t)32u * max_k_tile * 2u > vtcm->moe.x_moe_bytes) return 0; /* tmp_a_rm = 512 KiB */
-    if ((size_t)max_k_tile * 64u * 2u > vtcm->moe.y_moe_bytes) return 0; /* tmp_w_rm = 512 KiB */
+    const size_t act_need = (size_t)32u * max_k_tile * 2u;
+    const size_t wgt_need = (size_t)max_k_tile * 64u * 2u;
+    if (act_need > 256u * 1024u)          return 0; /* hmx_act = 256 KiB */
+    if (wgt_need > 512u * 1024u)          return 0; /* hmx_wgt = 512 KiB */
+    if (act_need > vtcm->moe.x_moe_bytes) return 0; /* tmp_a_rm = 512 KiB */
+    if (wgt_need > vtcm->moe.y_moe_bytes) return 0; /* tmp_w_rm = 512 KiB */
+    /* #325-5: Guard Mode-A HMX buffers + bias bank against 4 MiB TLB crossing & 8 KiB :deep tail. */
+    if (!q4_vtcm_hmx_range_safe((const uint8_t *)vtcm->hmx_bias_id, 256u) ||
+        !q4_vtcm_hmx_range_safe(vtcm->moe.hmx_act, act_need) ||
+        !q4_vtcm_hmx_range_safe(vtcm->moe.hmx_wgt, wgt_need) ||
+        !q4_vtcm_hmx_range_safe(vtcm->moe.hmx_out, 4096u)) {
+        return 0;
+    }
 
     q4_vtcm_preload_drain(ctx);
     if (q4_session_lock_hmx(ctx->sess) != Q4_OK) return 0;

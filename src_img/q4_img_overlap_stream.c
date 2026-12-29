@@ -613,9 +613,14 @@ int q4_img_overlap_stream_prefetch(q4_img_overlap_stream_t *st,
     while (sl->state == OVL_SLOT_QUEUED || sl->state == OVL_SLOT_LOADING) {
         pthread_cond_wait(&st->done_cv, &st->mu);
     }
-    if (st->cancel_req) {
+    if (st->cancel_req || st->stop_req) {
         pthread_mutex_unlock(&st->mu);
         return Q4_IMG_ERR_CANCELLED;
+    }
+    /* #325-4: Re-check slot state after waking from cond_wait to prevent TOCTOU overwrite of OVL_SLOT_IN_USE. */
+    if (sl->state != OVL_SLOT_FREE && sl->state != OVL_SLOT_READY && sl->state != OVL_SLOT_ERROR) {
+        pthread_mutex_unlock(&st->mu);
+        return Q4_IMG_ERR_ARG;
     }
     sl->job_file     = file;
     sl->job_blk      = *blk;
