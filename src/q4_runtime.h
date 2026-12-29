@@ -6294,6 +6294,7 @@ void                   q4_engine_attach_kv_aead_box(q4_engine_t *eng, struct q4_
 struct q4_kv_aead_box *q4_engine_get_kv_aead_box(q4_engine_t *eng);
 struct q4_kv_aead_box *q4_engine_retain_kv_aead_box(q4_engine_t *eng);
 bool                   q4_engine_no_dmabuf_sync(const q4_engine_t *eng);
+bool                   q4_engine_no_dmabuf_sync_auto_canary(const q4_engine_t *eng);
 void                   q4_engine_get_perf_anomalies(const q4_engine_t *eng,
                                                     uint64_t *out_scalar_fallbacks,
                                                     uint64_t *out_tile32_scalar_fallbacks,

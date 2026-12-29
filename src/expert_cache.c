@@ -5077,38 +5077,56 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
         pthread_mutex_unlock(&ec->q_mu);
     }
     /* Wave C1 (v4.2.1): Wire live post-wave cross-layer lookahead dispatch (L+1/L+2 onto
-     * d05_stg or free T2/T1 pf_queue) for decode/verify waves (batch_k <= Q4_D05_MAX_K)
-     * strictly AFTER demand_active==0 so demand waves always preempt lookahead prefetch! */
+     * free T2/T1 pf_queue) for decode/verify waves (batch_k <= Q4_D05_MAX_K) strictly AFTER
+     * demand_active==0 so demand waves always preempt lookahead prefetch!
+     * Gate prefetch dispatch OFF when Tier-2 is absent (t2_total == 0u, e.g. 8 GB T2=0 with
+     * 6-slot d05_stg) or when a small d05_stg ring (<= 8 slots) has < 4 free slots: live
+     * SM8850 ABBA proved Markov lookahead otherwise floods d05_stg (4.9x expired, +3.1-5.6 GB
+     * UFS, -3.4..-6.3% dec). Keep zero-I/O online observation active so Markov tables stay warm. */
     if (rc == 0 && mb->batch_k <= Q4_D05_MAX_K && mb->layer_id < ec->num_layers &&
         atomic_load_explicit(&ec->all_pinned_atomic, memory_order_acquire) == 0u) {
+        pthread_mutex_lock(&ec->mu);
+        q4_moe_lookahead_t *la = ec->lookahead;
+        bool can_dispatch = (la != NULL && ec->t2_slots != NULL && ec->t2_total > 0u);
+        if (can_dispatch && ec->d05_stg_count > 0u && ec->d05_stg_count <= 8u) {
+            uint32_t stg_free = 0u;
+            for (uint32_t g = 0u; g < ec->d05_stg_count; g++) {
+                uint64_t sg = atomic_load_explicit(&ec->d05_stg[g].state_gen, memory_order_acquire);
+                if (ec_stg_state(sg) == EC_STG_FREE) stg_free++;
+            }
+            if (stg_free < 4u) can_dispatch = false;
+        }
+        const uint32_t pass_pos = ec->cur_pass_id;
         uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
         uint32_t n_obs = 0u;
-        uint32_t n_mb  = mb->n_misses;
-        if (n_mb > Q4_MAX_MISSES_PER_LAYER) n_mb = Q4_MAX_MISSES_PER_LAYER;
-        for (uint32_t i = 0u; i < n_mb; i++) {
-            if (mb->entries[i].layer_id == mb->layer_id &&
-                mb->entries[i].expert_id < ec->experts_per_layer) {
-                obs_eids[n_obs++] = mb->entries[i].expert_id;
+        if (la != NULL) {
+            uint32_t n_mb = mb->n_misses;
+            if (n_mb > Q4_MAX_MISSES_PER_LAYER) n_mb = Q4_MAX_MISSES_PER_LAYER;
+            for (uint32_t i = 0u; i < n_mb; i++) {
+                if (mb->entries[i].layer_id == mb->layer_id &&
+                    mb->entries[i].expert_id < ec->experts_per_layer) {
+                    obs_eids[n_obs++] = mb->entries[i].expert_id;
+                }
             }
-        }
-        pthread_mutex_lock(&ec->mu);
-        const bool has_la = (ec->lookahead != NULL);
-        const uint32_t pass_pos = ec->cur_pass_id;
-        if (has_la && n_obs == 0u && mb->layer_id < 64u) {
-            /* All-hit layer (n_misses == 0): seed lookahead from recent_exp[layer_id] */
-            uint32_t nh = ec->recent_cnt[mb->layer_id];
-            if (nh > 8u) nh = 8u;
-            if (nh > 0u) {
-                memcpy(obs_eids, ec->recent_exp[mb->layer_id], nh * sizeof(uint16_t));
-                n_obs = nh;
+            if (n_obs == 0u && can_dispatch && mb->layer_id < 64u) {
+                /* All-hit layer (n_misses == 0): seed lookahead from recent_exp[layer_id] */
+                uint32_t nh = ec->recent_cnt[mb->layer_id];
+                if (nh > 8u) nh = 8u;
+                if (nh > 0u) {
+                    memcpy(obs_eids, ec->recent_exp[mb->layer_id], nh * sizeof(uint16_t));
+                    n_obs = nh;
+                }
             }
         }
         pthread_mutex_unlock(&ec->mu);
-        if (has_la) {
+        if (can_dispatch) {
             (void)q4_ecache_dispatch_all_hit_lookahead(
                 ec, mb->layer_id, pass_pos,
                 n_obs > 0u ? obs_eids : NULL, NULL, n_obs,
                 NULL, NULL, NULL);
+        } else if (la != NULL && n_obs > 0u) {
+            q4_moe_lookahead_observe_layer(la, mb->layer_id, pass_pos,
+                                           obs_eids, NULL, n_obs, NULL);
         }
     }
     /* Stage-3b (#83/#476): Post-wave bounded cross-layer prefetch runs AFTER demand_active==0

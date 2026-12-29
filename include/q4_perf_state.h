@@ -61,7 +61,8 @@ typedef enum q4_perf_reason {
     Q4_PERF_OFF_DMABUF_SYNC_FALLBACK  = 8,
     Q4_PERF_OFF_SCALAR_FALLBACK       = 9,
     Q4_PERF_OFF_CACHE_MISS_INIT       = 10,
-    Q4_PERF_OFF_ERROR                 = 11
+    Q4_PERF_OFF_ERROR                 = 11,
+    Q4_PERF_ON_AUTO_CANARY            = 12
 } q4_perf_reason_t;
 
 typedef struct q4_perf_state {
@@ -113,6 +114,7 @@ static inline const char *q4_perf_reason_name(q4_perf_reason_t reason) {
         case Q4_PERF_OFF_SCALAR_FALLBACK:      return "scalar_fallback";
         case Q4_PERF_OFF_CACHE_MISS_INIT:      return "cache_miss_init";
         case Q4_PERF_OFF_ERROR:                return "error";
+        case Q4_PERF_ON_AUTO_CANARY:           return "auto_canary";
         default:                               return "unknown";
     }
 }
@@ -237,6 +239,9 @@ static inline size_t q4_perf_state_format_line(const q4_perf_state_t *st,
         }
         int wn = (r == Q4_PERF_ON)
                ? snprintf(buf + pos, cap - pos, " %s=ON", q4_perf_path_name(pid))
+               : (r == Q4_PERF_ON_AUTO_CANARY)
+               ? snprintf(buf + pos, cap - pos, " %s=ON(%s)",
+                          q4_perf_path_name(pid), q4_perf_reason_name(r))
                : snprintf(buf + pos, cap - pos, " %s=OFF(%s)",
                           q4_perf_path_name(pid), q4_perf_reason_name(r));
         if (wn <= 0) break;

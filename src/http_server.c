@@ -7874,6 +7874,7 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
         have_live_perf = true;
         const bool is_cpu_ref = (!hw || strcmp(hw->backend, "cpu-ref") == 0);
         const bool no_sync    = v42_snap.no_dmabuf_sync;
+        const bool auto_nosync = q4_engine_no_dmabuf_sync_auto_canary(live_eng);
         if (is_cpu_ref) {
             q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_OFF_CPU_REF);
             q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_OFF_CPU_REF);
@@ -7887,7 +7888,8 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
             q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8,
                               (hw->hvx_128b_units > 0u) ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
             q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC,
-                              no_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG);
+                              auto_nosync ? Q4_PERF_ON_AUTO_CANARY
+                                          : (no_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG));
         }
         q4_perf_state_set(&ps, Q4_PERF_DF2_FRSPEC,
                           q4_engine_has_frspec(live_eng) ? Q4_PERF_ON : Q4_PERF_OFF_MISSING_SIDECAR);
@@ -7933,6 +7935,8 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
             char val_s[48];
             if (ps.reasons[pi] == Q4_PERF_ON) {
                 snprintf(val_s, sizeof(val_s), "ON");
+            } else if (ps.reasons[pi] == Q4_PERF_ON_AUTO_CANARY) {
+                snprintf(val_s, sizeof(val_s), "ON(%s)", q4_perf_reason_name(ps.reasons[pi]));
             } else {
                 snprintf(val_s, sizeof(val_s), "OFF(%s)", q4_perf_reason_name(ps.reasons[pi]));
             }
