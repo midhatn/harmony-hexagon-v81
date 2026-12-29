@@ -191,9 +191,12 @@ RE_QF_CONSUMER = re.compile(r"\.qf(?:32|16)\b", re.IGNORECASE)
 RE_RAW_QF16_5082 = re.compile(r"#(?:#)?0x(?:50825082|0*5082)\b", re.IGNORECASE)
 #    - NG-ISA-13: V6_vconv_bf_qf32 / Q6_Vbf_equals_Wqf32 (0x1e0660e0) silently emits
 #      FP16 instead of BF16 on hexagon-sim --mv81 / Tools 21.0.04!
+#      Require non-duplex parse bits (PP != 00, i.e. (raw_w & 0x0000C000) != 0) so legal
+#      scalar duplex words like 0x1e0620e0 ({ r6 = memub(r0+#14); r0 = memh(r22+#0) }) never FP!
 RE_ERRATA_NG_ISA_13_DISASM = re.compile(r"\bv\d+\.bf\s*=\s*v\d+:\d+\.qf32\b", re.IGNORECASE)
 NG_ISA_13_OPCODE_MASK = 0xFFFF20E0
 NG_ISA_13_OPCODE_MATCH = 0x1E0620E0
+NG_ISA_13_NON_DUPLEX_MASK = 0x0000C000
 RE_INSN_RAW_WORD = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+"
     r"(?:([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+([0-9a-fA-F]{2})\s+)?"
@@ -1571,7 +1574,9 @@ def audit_function(
             # NG-ISA-13: V6_vconv_bf_qf32 / Q6_Vbf_equals_Wqf32 (0x1e0660e0 / vN.bf = vM:P.qf32)
             raw_w = pkt.raw_words.get(iaddr)
             if RE_ERRATA_NG_ISA_13_DISASM.search(insn) or (
-                raw_w is not None and (raw_w & NG_ISA_13_OPCODE_MASK) == NG_ISA_13_OPCODE_MATCH
+                raw_w is not None
+                and (raw_w & NG_ISA_13_NON_DUPLEX_MASK) != 0
+                and (raw_w & NG_ISA_13_OPCODE_MASK) == NG_ISA_13_OPCODE_MATCH
             ):
                 ng_isa_13_bf_qf32.append({
                     "addr": f"0x{iaddr:x}",
@@ -2740,14 +2745,16 @@ Disassembly of section .text:
     ok_ng13r, rep_ng13r, _ = run_audit(ng13_raw, hdr_v81, "synthetic_ng13_raw.so", expected_arch="v81")
     assert not ok_ng13r and any("NG-ISA-13" in f for f in rep_ng13r["failures"]), rep_ng13r["failures"]
     assert rep_ng13r["hazard_summary"]["ng_isa_13_bf_qf32"] == 1, rep_ng13r["hazard_summary"]
-    # Valid: v0.hf = v1:0.qf32 (FP16) MUST NOT trigger NG-ISA-13!
+    # Valid: v0.hf = v1:0.qf32 (FP16) and legal scalar duplex 0x1e0620e0 (PP=00) MUST NOT trigger NG-ISA-13!
     ng13_ok = clean_disasm + (
-        "\n000018a0 <valid_hf_from_qf32>:\n"
+        "\n000018a0 <valid_hf_and_duplex>:\n"
         "    18a0:\t00 00 00 00\t00000000 { \tv0.hf = v1:0.qf32 }\n"
-        "    18a4:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
+        "    18a4:\te0 20 06 1e\t1e0620e0 { \tr6 = memub(r0+#14); r0 = memh(r22+#0) }\n"
+        "    18a8:\t00 c0 9f 52\t529fc000 { \tjumpr r31 }\n"
     )
     ok_ng13p, rep_ng13p, _ = run_audit(ng13_ok, hdr_v81, "synthetic_ng13_ok.so", expected_arch="v81")
-    assert ok_ng13p, f"Valid v0.hf = v1:0.qf32 falsely triggered NG-ISA-13: {rep_ng13p['failures']}"
+    assert ok_ng13p, f"Valid v0.hf/duplex 0x1e0620e0 falsely triggered NG-ISA-13: {rep_ng13p['failures']}"
+    assert rep_ng13p["hazard_summary"]["ng_isa_13_bf_qf32"] == 0, rep_ng13p["hazard_summary"]
 
     # Regression #136: decimal allocframe(#1000) must parse as 1000 B (< 0xf80), NOT 0x1000 (4096 B)!
     dec_frame = clean_disasm.replace(
@@ -2994,7 +3001,7 @@ Disassembly of section .text:
         assert bdata_after["entries"]["v81"]["libq4_dsp_skel.so"]["hvx_dequant_iq3xxs_gemv"]["stack_frame_bytes"] == 0
         assert "v79_only_sym" in bdata_after["entries"]["v79"]["libq4_dsp_skel_v79.so"]
 
-    print("[PASS] check_asm.py self-test: all 67 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + NG-ISA-13 V6_vconv_bf_qf32 + MNN#5434 indirect qf32 + MobiInfer#579 allocframe/qmem + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
+    print("[PASS] check_asm.py self-test: all 68 assertions passed (v79/v81/v85 + decimal allocframe + 4 LLVM-21 hazards + NG-ISA-13 V6_vconv_bf_qf32 non-duplex + MNN#5434 indirect qf32 + MobiInfer#579 allocframe/qmem + 64B dcache/syncht/sw-loop + HVX_STACK_OOB_LOAD + USE_AFTER_DEALLOCFRAME + #25/#71/#76 + arch-scoped --baseline ratchet).")
     return 0
 
 

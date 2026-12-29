@@ -510,6 +510,24 @@ int      q4_dma_link_2d_va64(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_
                              void *dst_vtcm, uint64_t src_va64, uint32_t row_size,
                              uint32_t nrows, uint32_t src_stride, uint32_t dst_stride,
                              int bypass_l2);
+/* Explicit NOORDER (order=0) link variants for disjoint same-wave wait_all bursts. */
+int      q4_dma_link_1d_relaxed(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
+                                void *dst_vtcm, const void *src_ddr, uint32_t bytes,
+                                int bypass_l2);
+int      q4_dma_link_1d_va64_relaxed(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
+                                     void *dst_vtcm, uint64_t src_va64, uint32_t bytes,
+                                     int bypass_l2);
+int      q4_dma_link_2d_va64_relaxed(q4_dma_ctx_t *d, uint32_t prev_slot, uint32_t next_slot,
+                                     void *dst_vtcm, uint64_t src_va64, uint32_t row_size,
+                                     uint32_t nrows, uint32_t src_stride, uint32_t dst_stride,
+                                     int bypass_l2);
+int      q4_dma_submit_chain_1d_va64(q4_dma_ctx_t *d, uint32_t base_slot, uint32_t count,
+                                     void *const *dsts_vtcm, const uint64_t *srcs_va64,
+                                     const uint32_t *bytes_arr, int bypass_l2);
+/* Worker-context DM2/DM4/DM5 diagnostics (caller MUST hold qurt_hvx_lock per NG-HW-04). */
+uint32_t q4_dma_audit_dm2(uint32_t *prio_out, uint32_t *ooo_disabled_out,
+                          uint32_t *max_rd_out, uint32_t *max_wr_out);
+void     q4_dma_read_fault_syndrome(uint32_t *dm4_out, uint32_t *dm5_out);
 uint32_t q4_dma_poll(const q4_dma_ctx_t *d);
 uint32_t q4_dma_wait_slot(q4_dma_ctx_t *d, uint32_t slot);
 uint32_t q4_dma_wait_all(q4_dma_ctx_t *d);
@@ -2635,6 +2653,34 @@ void     q4_hmx_gemm_64x64_k_u8s8_dual_nop_v81(const void *act_64xK_u8_vtcm,
                                                void *out_8k_vtcm,
                                                const void *bias_1k_vtcm,
                                                uint32_t k_dim);
+/* v4.2.1 PR-B2: v79+ Dual-Deep 64C (weight.b:deep) + 4-bank bias hoisting HMX kernels. */
+void     q4_hmx_interleave_wgt_64c_deep_v81(void *dst_il_vtcm, const void *src_L_vtcm,
+                                            const void *src_R_vtcm, uint32_t n_k32_tiles);
+void     q4_hmx_gemm_64x64_k_u8s8_deep64c_v81(const void *act_64xK_u8_vtcm,
+                                              const void *wgt_il_Kx64_s8_vtcm,
+                                              void *out_8k_vtcm,
+                                              const void *bias_1k_vtcm,
+                                              uint32_t k_dim);
+void     q4_hmx_gemm_64x64_k_u8s8_deep64c_nop_v81(const void *act_64xK_u8_vtcm,
+                                                  const void *wgt_il_Kx64_s8_vtcm,
+                                                  void *out_8k_vtcm,
+                                                  const void *bias_1k_vtcm,
+                                                  uint32_t k_dim);
+void     q4_hmx_gemm_Mx64_k_u8s8_deep64c_v81(const void *act_Mx64xK_u8_vtcm,
+                                             const void *wgt_il_Kx64_s8_vtcm,
+                                             void *out_Mx8k_vtcm,
+                                             const void *bias_1k_vtcm,
+                                             uint32_t k_dim, uint32_t n_m64);
+void     q4_hmx_gemm_Mx64_k_u8s8_deep64c_nop_v81(const void *act_Mx64xK_u8_vtcm,
+                                                 const void *wgt_il_Kx64_s8_vtcm,
+                                                 void *out_Mx8k_vtcm,
+                                                 const void *bias_1k_vtcm,
+                                                 uint32_t k_dim, uint32_t n_m64);
+void     q4_hmx_gemm_64x64_g64_u8s8_deep64c_v81(const void *act_vtcm,
+                                                const void *wgt_il_vtcm,
+                                                void *out_vtcm,
+                                                const void *bias_vtcm,
+                                                uint32_t n_groups);
 void     q4_hmx_fill_i8_bias_hilo_f32sc_v81(uint32_t *dst_512b, const int32_t *sum_w_32,
                                             const uint32_t *l1_w_32, float *sc_eff_32,
                                             const float *sc_f32_32);

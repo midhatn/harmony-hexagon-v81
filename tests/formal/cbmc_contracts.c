@@ -1124,23 +1124,27 @@ static void proof_vtcm_tier_exact(uint32_t usable_size) {
     memset(&a, 0, sizeof(a));
     a.base           = g_vtcm_backing;
     a.usable_size    = usable_size;
-    a.pinned_scratch = a.base + 56u * 1024u;
-    a.pinned_stride  = 2048u;
+    a.pinned_scratch = a.base + 40u * 1024u;
+    a.pinned_stride  = 4096u;
     a.overlay_base   = a.base + Q4_VTCM_PINNED_BYTES;
     a.overlay_bytes  = ov_sz;
 
-    /* E1: Pinned region [0 .. 96 KiB) pairwise non-overlap & alignments (vtcm_mgr.c:159-186) */
+    /* E1: Pinned region [0 .. 96 KiB) pairwise non-overlap & alignments (vtcm_mgr.c:195-225;
+     * [40..56 KiB) dead VTCM uDMA descs reclaimed into pinned scratch -> 12 x 4 KiB = 48 KiB <= 56 KiB). */
     const uintptr_t base_addr = (uintptr_t)a.base;
     FORMAL_ASSERT((base_addr & (Q4_HMX_CROUTON_BYTES - 1u)) == 0u,
                   "VTCM base is 2 KiB aligned");
-    const formal_region_t pinned[5] = {
+    FORMAL_ASSERT((((uintptr_t)a.pinned_scratch - base_addr) & 4095u) == 0u,
+                  "VTCM pinned_scratch offset is 4 KiB aligned");
+    FORMAL_ASSERT(12u * a.pinned_stride <= 56u * 1024u,
+                  "12 workers x 4 KiB pinned scratch fits inside [40..96 KiB)");
+    const formal_region_t pinned[4] = {
         { base_addr + 0u,              36u * 1024u }, /* IQ LUTs [0..36 KiB) */
         { base_addr + 36u * 1024u,      2u * 1024u }, /* HMX bias [36..38 KiB) */
         { base_addr + 38u * 1024u,      2u * 1024u }, /* Benes ctrls [38..40 KiB) */
-        { base_addr + 40u * 1024u,     16u * 1024u }, /* uDMA descs [40..56 KiB) */
-        { base_addr + 56u * 1024u,     40u * 1024u }  /* Pinned scratch [56..96 KiB) */
+        { base_addr + 40u * 1024u,     56u * 1024u }  /* Pinned scratch [40..96 KiB) */
     };
-    check_vtcm_mode_regions(pinned, 5, base_addr, base_addr + Q4_VTCM_PINNED_BYTES,
+    check_vtcm_mode_regions(pinned, 4, base_addr, base_addr + Q4_VTCM_PINNED_BYTES,
                             Q4_HMX_CROUTON_BYTES);
 
     /* Run REAL dsp/q4_vtcm_layout.h planner */

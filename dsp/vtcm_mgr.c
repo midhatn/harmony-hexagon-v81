@@ -117,15 +117,16 @@ int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes,
     memset(&total_layout, 0, sizeof(total_layout));
     memset(&avail_layout, 0, sizeof(avail_layout));
 
-    /* Always pass non-NULL total_layout & avail_layout: some cDSP images reject NULL layout ptrs,
-     * and scanning page_list exposes the maximum TLB page granularity (avoiding 4 MiB fragmentation). */
+    /* Always pass non-NULL total_layout & avail_layout: some cDSP images reject NULL layout ptrs.
+     * Scan avail_layout first (reflects actual free TLB page granularity under fragmentation),
+     * falling back to total_layout. */
     if (HAP_compute_res_query_VTCM &&
         HAP_compute_res_query_VTCM(0u, &total_vtcm, &total_layout, &avail_vtcm_q, &avail_layout) == 0 &&
         avail_vtcm_q > 0u) {
         avail = avail_vtcm_q;
-        max_page_size = q4_vtcm_max_page_from_layout(&total_layout);
+        max_page_size = q4_vtcm_max_page_from_layout(&avail_layout);
         if (max_page_size == 0u) {
-            max_page_size = q4_vtcm_max_page_from_layout(&avail_layout);
+            max_page_size = q4_vtcm_max_page_from_layout(&total_layout);
         }
     } else {
         HAP_query_avail_VTCM(&avail, &max_page, &num_pages);
@@ -145,17 +146,18 @@ int q4_vtcm_acquire(q4_vtcm_arena_t *a, uint32_t want_bytes, uint32_t min_bytes,
     if (min_bytes == 0u || min_bytes > want_bytes) {
         min_bytes = (want_bytes >= 1024u * 1024u) ? (1024u * 1024u) : want_bytes;
     }
-    if (max_page_size == 0u || max_page_size > want_bytes) {
-        max_page_size = 1u;
+    if (max_page_size < 4096u || max_page_size > want_bytes) {
+        max_page_size = 0u;
     }
 
     /* Official SDK signature: HAP_compute_res_attr_set_vtcm_param_v2(attr, vtcm_size, min_page_size, min_vtcm_size).
-     * Request largest single-page TLB granularity first, then fall back to min_page_size=1 under fragmentation.
+     * Valid min_page_size values per HAP_compute_res.h are {4 KB..16 MB} or 0 (best possible fit).
+     * Request largest available TLB page granularity first, then fall back to 0 under fragmentation.
      * Always pass timeout = 0 (TVM/HexSDK quirk: non-zero timeout can hang on acquire contention). */
     compute_res_attr_t attr;
     uint32_t cid = 0u;
-    const unsigned int page_tries[2] = { max_page_size, 1u };
-    const int n_page_tries = (max_page_size > 1u) ? 2 : 1;
+    const unsigned int page_tries[2] = { max_page_size, 0u };
+    const int n_page_tries = (max_page_size > 0u) ? 2 : 1;
 
     for (int hmx_try = (request_hmx ? 1 : 0); hmx_try >= 0 && !cid; --hmx_try) {
         for (int pi = 0; pi < n_page_tries && !cid; ++pi) {
