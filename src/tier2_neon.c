@@ -2848,7 +2848,9 @@ static void t2_fitq2_mat_rows(const q4_fitq2_mat_hdr_t *hdr, const uint8_t *mat_
                               uint32_t b_a8, uint32_t M, uint32_t r0, uint32_t r1,
                               float *out, uint32_t out_stride) {
     if (!hdr || !mat_base || !x_q || !x_sc || !x_sum || !out || M == 0u || r0 >= r1) return;
+    if (M > Q4_T2_MAX_BATCH_K) M = Q4_T2_MAX_BATCH_K;
     const uint32_t K        = hdr->n_cols;
+    if (b_a8 == 0u) return;
     const uint32_t n_blocks = K / b_a8;
     const float   *srow     = (const float *)(const void *)(mat_base + hdr->srow_off);
     const float    unit_f32 = hdr->unit_f32;
@@ -2966,8 +2968,8 @@ static void t2_fitq2_mat_rows(const q4_fitq2_mat_hdr_t *hdr, const uint8_t *mat_
         }
 #endif
         /* Exact fitq2_ref.h fallback for tail lanes (<4), non-barbell codes, TILE_INMAJOR, and x86_64 */
-        uint32_t tmp_w[FITQ2_MAX_TILE_WORDS];
-        uint8_t  tile_u8[256];
+        uint32_t tmp_w[FITQ2_MAX_TILE_WORDS] = { 0 };
+        uint8_t  tile_u8[256] = { 0 };
         for (; lane < l_end; lane++) {
             float y_lane[Q4_T2_MAX_BATCH_K][16];
             memset(y_lane, 0, (size_t)M * sizeof(y_lane[0]));
@@ -3610,6 +3612,7 @@ static void eval_whole_expert_steal(q4_tier2_engine_t *eng, const q4_tier2_job_t
         const uint32_t bg = fitq2_a8_effective_block_size(Q4_T2_DIM, hg.a8_block_size);
         const uint32_t bu = fitq2_a8_effective_block_size(Q4_T2_DIM, hu.a8_block_size);
         const uint32_t bd = fitq2_a8_effective_block_size(inter,     hd.a8_block_size);
+        if (bg == 0u || bu == 0u || bd == 0u) return;
         const uint32_t nbg = Q4_T2_DIM / bg, nbu = Q4_T2_DIM / bu, nbd = inter / bd;
         const bool shared_gu = t2_fitq2_same_input_rot(&hg, gb, &hu, ub);
         const uint8_t *gis = (hg.flags & Q4_FITQ2_FLAG_IN_SIGNS)  ? (gb + hg.insign_off)  : NULL;
@@ -4274,6 +4277,7 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
                 eng->rp_b_a8_g = fitq2_a8_effective_block_size(Q4_T2_DIM, eng->rp_hdr_g.a8_block_size);
                 eng->rp_b_a8_u = fitq2_a8_effective_block_size(Q4_T2_DIM, eng->rp_hdr_u.a8_block_size);
                 eng->rp_b_a8_d = fitq2_a8_effective_block_size(inter,     eng->rp_hdr_d.a8_block_size);
+                if (eng->rp_b_a8_g == 0u || eng->rp_b_a8_u == 0u || eng->rp_b_a8_d == 0u) continue;
                 eng->rp_fitq2_shared_gu = t2_fitq2_same_input_rot(&eng->rp_hdr_g, gb, &eng->rp_hdr_u, ub);
                 const uint32_t nbg = Q4_T2_DIM / eng->rp_b_a8_g;
                 const uint32_t nbu = Q4_T2_DIM / eng->rp_b_a8_u;
