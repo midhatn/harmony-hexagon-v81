@@ -3094,14 +3094,17 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         q4_sam_session_begin_turn(sam_sess);
         (void)q4_sam_session_extend(sam_sess, hist, (size_t)n_prompt);
     }
-    /* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie.
-     * Read Q4_SUFFIX_TREE env ONCE per turn (never inside hot decode loops). */
-    const bool suf_tree_on = q4_suffix_tree_env_enabled();
+    /* v4.2: Clean-room zero-VRAM <= 1.5 MiB dual Local+Global SuffixDecoding trie +
+     * FreeLong 128K selective span/anchor index + DraftBridge neural-suffix merger.
+     * Read Q4_SUFFIX_TREE / Q4_DRAFTBRIDGE env ONCE per turn (never inside hot loops). */
+    const bool suf_tree_on    = q4_suffix_tree_env_enabled();
+    const bool draftbridge_on = suf_tree_on && eff_sam_skip_df2 && q4_draftbridge_env_enabled();
     q4_suffix_tree_t *suf_tree = (suf_tree_on && (may_sam_spec || may_ngram || may_model_spec))
                                ? q4_engine_suffix_tree(eng) : NULL;
     if (suf_tree) {
         q4_suffix_tree_begin_turn(suf_tree);
         q4_suffix_tree_extend_prompt(suf_tree, hist, (size_t)n_prompt);
+        q4_suffix_tree_bind_long_prompt(suf_tree, hist, (size_t)n_prompt);
     }
     /* v4.1: Prepare live q4_spec_turbo Grammar/Tool-Call + multi-source PLD+ cascade for this turn.
      * Note: http_server.c already ingests prompt_ids into v8_orch; ingest here only if uningested
@@ -3128,6 +3131,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     float *draft_logits  = may_model_spec ? (float *)malloc(draft_logit_rows * (size_t)vocab * sizeof(float)) : NULL;
     if (!target_logits || (may_model_spec && !draft_logits)) {
         if (restored_loop_mode) (void)q4_engine_set_loop_mode(eng, prev_loop_mode);
+        if (suf_tree) q4_suffix_tree_unbind_long_prompt(suf_tree);
         q4_sam_spec_destroy(sam_spec);
         q4_sam_destroy(sam);
         free(hist); free(target_logits); free(draft_logits);
@@ -3258,6 +3262,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         if (!vis_rows || !vis_pos3d || rc_p3 != 0 || rc_mp < 0) {
             free((void *)vis_rows); free(vis_pos3d);
             if (restored_loop_mode) (void)q4_engine_set_loop_mode(eng, prev_loop_mode);
+            if (suf_tree) q4_suffix_tree_unbind_long_prompt(suf_tree);
             q4_sam_spec_destroy(sam_spec);
             q4_sam_destroy(sam);
             free(hist); free(target_logits); free(draft_logits);
@@ -4526,6 +4531,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     suf_max_d = Q4_TREE_MAX_NODES - 1u;
                 }
                 const double suf_hit_pct = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
+                const bool suf_has_pf_df2 = (cur_mode == Q4_SPEC_DFLASH2 && pf_df2_valid &&
+                                             pf_df2_anchor == cur_tok && pf_df2_pos == pos);
                 q4_suffix_draft_t suf_d;
                 if (q4_suffix_tree_speculate(suf_tree, hist, hist_len, suf_max_d,
                                              Q4_SUFFIX_TREE_DEFAULT_FACTOR,
@@ -4533,6 +4540,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                              Q4_SUFFIX_TREE_DEFAULT_MIN_P,
                                              suf_use_tree, &suf_d) &&
                     !(in_cooldown && suf_d.match_len < 6u) &&
+                    !(suf_has_pf_df2 &&
+                      (suf_d.match_len < 6u ||
+                       !(suf_d.from_global || suf_d.match_count >= 2u || suf_d.from_anchor) ||
+                       suf_d.score < 5.0f)) &&
                     q4_suffix_tree_should_admit(&suf_d, false,
                                                 adapt_al.al_ewma, adapt_al.has_ewma,
                                                 adapt_8gb.ufs_spill_active, suf_hit_pct)) {
@@ -4981,6 +4992,59 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                 }
                 if (got_astra && step_tree.k_nodes >= 2u) {
+                    /* v4.2 DraftBridge (arXiv:2612.23924): bridge DFlash-2 draft prefixes
+                     * into Local+Global+FreeLong suffix trie inside the same K<=8 Astra-Tree
+                     * before grammar FSM & stop-token clamping (+0 B DMA, 100% lossless!). */
+                    if (draftbridge_on && suf_tree && step_tree.k_nodes >= 2u &&
+                        step_tree.k_nodes <= Q4_TREE_MAX_NODES) {
+                        const uint32_t db_in_n = step_tree.k_nodes - 1u;
+                        int32_t db_toks[Q4_TREE_MAX_NODES];
+                        int8_t  db_pars[Q4_TREE_MAX_NODES];
+                        float   db_probs[Q4_TREE_MAX_NODES];
+                        for (uint32_t bi = 0u; bi < db_in_n; bi++) {
+                            const uint32_t tn = 1u + bi;
+                            db_toks[bi] = step_tree.tokens[tn];
+                            db_pars[bi] = (step_tree.parent_idx[tn] == 0u)
+                                        ? -1 : (int8_t)(step_tree.parent_idx[tn] - 1u);
+                            const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
+                            float pr = 1.0f;
+                            for (uint32_t di = 0u; di < dep; di++) pr *= 0.76f;
+                            if (step_tree.is_fork_child[tn]) pr *= 0.72f;
+                            db_probs[bi] = pr;
+                        }
+                        q4_draftbridge_tree_t db_out;
+                        uint32_t db_cap = (dn < Q4_TREE_MAX_NODES - 1u) ? dn : (Q4_TREE_MAX_NODES - 1u);
+                        if (q4_suffix_tree_draftbridge_merge(suf_tree, hist, hist_len,
+                                                             db_toks, db_pars, db_probs,
+                                                             db_in_n, db_cap, vocab, &db_out)) {
+                            q4_spec_tree_t db_tree;
+                            memset(&db_tree, 0, sizeof(db_tree));
+                            uint32_t dtk = 0u;
+                            if (q4_draftbridge_to_astra_nodes(cur_tok, &db_out,
+                                                              db_tree.tokens, db_tree.parent_idx,
+                                                              db_tree.depth, Q4_TREE_MAX_NODES, &dtk) == 0 &&
+                                dtk >= 2u) {
+                                db_tree.k_nodes     = dtk;
+                                db_tree.tree_kind   = Q4_TREE_KIND_ASTRA;
+                                db_tree.slot_idx[0] = 0xFFu;
+                                uint32_t nf = 0u;
+                                for (uint32_t ti = 1u; ti < dtk; ti++) {
+                                    db_tree.slot_idx[ti] = (uint8_t)(db_tree.depth[ti] > 0u ? (db_tree.depth[ti] - 1u) : 0u);
+                                    for (uint32_t tj = 1u; tj < ti; tj++) {
+                                        if (db_tree.parent_idx[tj] == db_tree.parent_idx[ti]) {
+                                            db_tree.is_fork_child[ti] = 1u;
+                                            nf++;
+                                            break;
+                                        }
+                                    }
+                                }
+                                db_tree.n_forks = nf;
+                                if (q4_tree_validate_general(&db_tree)) {
+                                    step_tree = db_tree;
+                                }
+                            }
+                        }
+                    }
                     /* Clamp max depth (max_tokens / thinking_budget / dn) & strip post-EOS descendants */
                     uint32_t max_d = dn;
                     if (max_d >= rem) max_d = (rem > 1u) ? (rem - 1u) : 0u;
@@ -5114,6 +5178,47 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 }
             }
             if (have_df2_draft && !used_tree_verify) {
+                /* v4.2 DraftBridge linear greedy splice when tree verification is disabled:
+                 * bridges DFlash-2 prefix [d_0..d_{p-1}] into Local+Global+FreeLong suffix trie
+                 * while strictly respecting linear-only verification & grammar-exact legality
+                 * (Astra-Tree steps run DraftBridge before q4_grammar_fsm_prune_tree). */
+                if (draftbridge_on && suf_tree && greedy && !fsm &&
+                    dn >= 2u && dn <= Q4_SUFFIX_TREE_MAX_DRAFT) {
+                    int8_t  lin_pars[Q4_SUFFIX_TREE_MAX_DRAFT];
+                    float   lin_probs[Q4_SUFFIX_TREE_MAX_DRAFT];
+                    float   lcum = 1.0f;
+                    uint32_t valid_n = 0u;
+                    for (uint32_t di = 0u; di < dn; di++) {
+                        if (sel_toks[di] < 0 || (uint32_t)sel_toks[di] >= vocab) break;
+                        lin_pars[di] = (int8_t)((int32_t)di - 1);
+                        float p_i = (use_reach || use_dspark || use_conf_cutoff || used_prefetched_df2)
+                                  ? sel_probs[di] : 0.76f;
+                        if (!isfinite(p_i) || p_i <= 0.0f || p_i > 1.0f) p_i = 0.76f;
+                        lcum *= p_i;
+                        lin_probs[di] = lcum;
+                        valid_n++;
+                    }
+                    q4_draftbridge_tree_t db_lin;
+                    if (valid_n >= 1u &&
+                        q4_suffix_tree_draftbridge_merge(suf_tree, hist, hist_len,
+                                                         sel_toks, lin_pars, lin_probs,
+                                                         valid_n, dn, vocab, &db_lin)) {
+                        /* Extract primary linear spine of merged tree into sel_toks[]/sel_probs[] */
+                        int8_t wp = -1;
+                        uint32_t out_n = 0u;
+                        float prev_p = 1.0f;
+                        for (uint32_t di = 0u; di < db_lin.n_draft && out_n < dn; di++) {
+                            if (db_lin.parent[di] != wp) continue;
+                            sel_toks[out_n]  = db_lin.tokens[di];
+                            sel_probs[out_n] = (prev_p > 1e-6f) ? (db_lin.probs[di] / prev_p) : db_lin.probs[di];
+                            if (sel_probs[out_n] > 1.0f) sel_probs[out_n] = 1.0f;
+                            prev_p = db_lin.probs[di];
+                            wp = (int8_t)di;
+                            out_n++;
+                        }
+                        if (out_n > 0u && out_n < dn) dn = out_n;
+                    }
+                }
                 double cum_prob = 1.0;
                 q4_gfsm_state_t df_fsm_saved;
                 uint32_t df_fsm_adv = 0u;
@@ -6079,6 +6184,7 @@ cleanup:
     }
 
     q4_engine_clear_df2_grammar_mask(eng);
+    if (suf_tree) q4_suffix_tree_unbind_long_prompt(suf_tree);
     q4_grammar_fsm_destroy(fsm);
     q4_sam_spec_destroy(sam_spec);
     q4_sam_destroy(sam);

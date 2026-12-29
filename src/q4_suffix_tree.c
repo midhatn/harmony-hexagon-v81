@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 Harmony Contributors
  *
- * q4_suffix_tree.c - Clean-Room Zero-VRAM C11 SuffixDecoding Compressed Trie
- *                    & Best-First Tree Drafter
+ * q4_suffix_tree.c - Clean-Room Zero-VRAM C11 SuffixDecoding Compressed Trie,
+ *                    DraftBridge (arXiv:2612.23924) Neural-Suffix K<=8 Merger,
+ *                    & FreeLong (arXiv:2612.03576) 128K Selective Span Indexer
  */
 #include "q4_suffix_tree.h"
 
@@ -12,9 +13,10 @@
 #include <string.h>
 
 /* Fixed static arena capacities sized strictly below Q4_SUFFIX_TREE_MAX_BYTES (1.50 MiB):
- *   Local : 12288 nodes (384 KiB) + 12288 tail (48 KiB) + 32768 HT (384 KiB) + 16384 tok (64 KiB) = 880 KiB
- *   Global:  8192 nodes (256 KiB) +  8192 tail (32 KiB) + 16384 HT (192 KiB) + 16384 tok (64 KiB) = 544 KiB
- *   Total : 1,424 KiB + structs (~1,426 KiB = 1.393 MiB < 1.50 MiB, 0 B VRAM/DMA-BUF). */
+ *   Local  : 12288 nodes (384 KiB) + 12288 tail (48 KiB) + 32768 HT (384 KiB) + 16384 tok (64 KiB) = 880 KiB
+ *   Global :  8192 nodes (256 KiB) +  8192 tail (32 KiB) + 16384 HT (192 KiB) + 16384 tok (64 KiB) = 544 KiB
+ *   Anchor :  8192 hash  ( 32 KiB) +  8192 pos  (32 KiB) (FreeLong 128K adaptive-stride 3-gram HT) =  64 KiB
+ *   Total  : 1,488 KiB + structs (~1,489 KiB = 1.454 MiB < 1.50 MiB, 0 B VRAM/DMA-BUF). */
 #define ST_LOCAL_MAX_NODES   12288u
 #define ST_LOCAL_HT_CAP      32768u /* power of 2; max load = 37.5% */
 #define ST_LOCAL_TOK_CAP     16384u
@@ -22,6 +24,18 @@
 #define ST_GLOBAL_MAX_NODES  8192u
 #define ST_GLOBAL_HT_CAP     16384u /* power of 2; max load = 50.0% */
 #define ST_GLOBAL_TOK_CAP    16384u
+
+#define ST_ANCHOR_HT_CAP     8192u  /* power of 2; max 6,144 entries (load <= 75%) */
+#define ST_ANCHOR_MAX_USED   6144u
+#define ST_ANCHOR_EMPTY      UINT32_MAX
+
+#define ST_FL_HEAD_TOKS      1536u
+#define ST_FL_TAIL_TOKS      5120u
+#define ST_FL_QUERY_TOKS     96u
+#define ST_FL_SPAN_LEN       256u
+#define ST_FL_SPAN_STRIDE    128u
+#define ST_FL_MAX_SPANS      32u    /* 32 * 256 = 8,192 middle tokens */
+#define ST_DB_POOL_CAP       64u
 
 /* UINT64_MAX cannot collide with any valid key ((uint64_t)parent << 32) | (uint32_t)tok
  * because parent < max_nodes <= 12,288 << 0xFFFFFFFFu. */
@@ -69,12 +83,23 @@ typedef struct st_trie {
 } st_trie_t;
 
 struct q4_suffix_tree {
-    st_trie_t local;
-    st_trie_t global;
-    size_t    alloc_bytes;
-    uint32_t  turn_count;
-    uint64_t  local_wins;
-    uint64_t  global_wins;
+    st_trie_t      local;
+    st_trie_t      global;
+    /* FreeLong 64 KiB adaptive-stride 128K long-prompt anchor table (caller-owned prompt_ref) */
+    uint32_t      *anchor_hash;   /* [ST_ANCHOR_HT_CAP] */
+    uint32_t      *anchor_pos;    /* [ST_ANCHOR_HT_CAP] */
+    const int32_t *prompt_ref;    /* non-owning prompt pointer (bound/unbound per turn) */
+    size_t         prompt_ref_len;
+    uint32_t       anchor_stride;
+    uint32_t       anchor_used;
+    uint32_t       freelong_spans_indexed;
+
+    size_t         alloc_bytes;
+    uint32_t       turn_count;
+    uint64_t       local_wins;
+    uint64_t       global_wins;
+    uint64_t       anchor_wins;
+    uint64_t       draftbridge_merges;
 };
 
 static inline uint64_t st_make_key(uint32_t parent, int32_t tok) {
@@ -88,6 +113,14 @@ static inline uint32_t st_hash64(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ULL;
     x ^= x >> 33;
     return (uint32_t)x;
+}
+
+static inline uint32_t st_hash3(int32_t a, int32_t b, int32_t c) {
+    uint64_t x = ((uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL)
+               ^ ((uint64_t)(uint32_t)b * 0xBF58476D1CE4E5B9ULL)
+               ^ ((uint64_t)(uint32_t)c * 0x94D049BB133111EBULL);
+    uint32_t h = st_hash64(x);
+    return (h == ST_ANCHOR_EMPTY) ? 0x9E3779B9u : h;
 }
 
 static size_t st_trie_calc_bytes(uint32_t max_nodes, uint32_t ht_cap, uint32_t tok_cap) {
@@ -644,6 +677,19 @@ static void st_speculate_tree(const st_trie_t *t,
     out->is_tree = has_fork;
 }
 
+/* Exact prior occurrence count of prefix (nid, off) with >= 1 observed continuation,
+ * including any in-flight mid-edge active suffix strictly past `off` (off < active.off < nlen). */
+static uint32_t st_effective_match_count(const st_trie_t *t, uint32_t nid, uint16_t off) {
+    uint32_t cnt = t->nodes[nid].count;
+    const uint16_t nlen = t->nodes[nid].len;
+    for (uint32_t ai = 0u; ai < t->active_len; ai++) {
+        if (t->active[ai].nid == nid && t->active[ai].off > off && t->active[ai].off < nlen) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
 static bool st_trie_speculate(const st_trie_t *t,
                               const int32_t *ctx,
                               size_t ctx_len,
@@ -673,9 +719,10 @@ static bool st_trie_speculate(const st_trie_t *t,
         if (!st_match_exact(t, ctx + (ctx_len - ml), ml, &nid, &off)) {
             break; /* no suffix of length >= ml can match if length ml missed */
         }
+        const uint32_t eff_cnt = st_effective_match_count(t, nid, off);
         /* Anti-false-positive guard: 2-token matches require >= 2 historical occurrences
          * so 1-off accidental bigrams in novel prose never emit bogus drafts. */
-        if (ml == ST_MIN_MATCH_LEN && t->nodes[nid].count < 2u) {
+        if (ml == ST_MIN_MATCH_LEN && eff_cnt < 2u) {
             continue;
         }
         float flim = (float)ml * factor + offset + 1e-6f;
@@ -691,10 +738,116 @@ static bool st_trie_speculate(const st_trie_t *t,
         }
         if (cand.n_draft > 0u && cand.score >= best->score) {
             *best = cand;
-            best->match_len = (uint32_t)ml;
+            best->match_len   = (uint32_t)ml;
+            best->match_count = eff_cnt;
         }
     }
     return (best->n_draft > 0u);
+}
+
+/* ---- FreeLong 64 KiB 128K Anchor Index Lookup ---- */
+
+static void st_anchor_clear(q4_suffix_tree_t *st) {
+    if (!st) return;
+    if (st->anchor_hash) {
+        memset(st->anchor_hash, 0xFF, (size_t)ST_ANCHOR_HT_CAP * sizeof(uint32_t));
+    }
+    if (st->anchor_pos) {
+        memset(st->anchor_pos, 0, (size_t)ST_ANCHOR_HT_CAP * sizeof(uint32_t));
+    }
+    st->prompt_ref     = NULL;
+    st->prompt_ref_len = 0u;
+    st->anchor_stride  = 0u;
+    st->anchor_used    = 0u;
+}
+
+static bool st_anchor_speculate(const q4_suffix_tree_t *st,
+                                const int32_t *ctx,
+                                size_t ctx_len,
+                                uint32_t max_draft,
+                                q4_suffix_draft_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!st || !st->prompt_ref || !st->anchor_hash || !st->anchor_pos ||
+        st->anchor_used == 0u || st->anchor_stride == 0u ||
+        !ctx || ctx_len < 4u || max_draft == 0u) {
+        return false;
+    }
+    if (max_draft > Q4_SUFFIX_TREE_MAX_DRAFT) max_draft = Q4_SUFFIX_TREE_MAX_DRAFT;
+
+    const int32_t *pbuf  = st->prompt_ref;
+    const size_t   plen  = st->prompt_ref_len;
+    const uint32_t mask  = ST_ANCHOR_HT_CAP - 1u;
+    uint32_t max_off     = st->anchor_stride;
+    if ((size_t)max_off > ctx_len - 3u) max_off = (uint32_t)(ctx_len - 3u);
+    if (max_off > 28u) max_off = 28u;
+
+    uint32_t best_ml    = 0u;
+    size_t   best_start = 0u;
+
+    for (uint32_t off = 0u; off < max_off; off++) {
+        const size_t   kstart = ctx_len - 3u - (size_t)off;
+        const int32_t  t0     = ctx[kstart];
+        const int32_t  t1     = ctx[kstart + 1u];
+        const int32_t  t2     = ctx[kstart + 2u];
+        const uint32_t h      = st_hash3(t0, t1, t2);
+        uint32_t idx          = h & mask;
+
+        for (uint32_t probe = 0u; probe < 64u; probe++) {
+            const uint32_t eh = st->anchor_hash[idx];
+            if (eh == ST_ANCHOR_EMPTY) break;
+            if (eh == h) {
+                const size_t p = (size_t)st->anchor_pos[idx];
+                if (p + 3u + (size_t)off < plen &&
+                    pbuf[p] == t0 && pbuf[p + 1u] == t1 && pbuf[p + 2u] == t2) {
+                    bool fwd_ok = true;
+                    for (uint32_t j = 0u; j < off; j++) {
+                        if (pbuf[p + 3u + (size_t)j] != ctx[kstart + 3u + (size_t)j]) {
+                            fwd_ok = false;
+                            break;
+                        }
+                    }
+                    if (fwd_ok) {
+                        uint32_t ml = 3u + off;
+                        size_t b = 1u;
+                        while (ml < Q4_SUFFIX_TREE_MAX_DEPTH && kstart >= b && p >= b) {
+                            if (pbuf[p - b] != ctx[kstart - b]) break;
+                            ml++;
+                            b++;
+                        }
+                        if (ml >= 4u && ml > best_ml) {
+                            best_ml    = ml;
+                            best_start = p + 3u + (size_t)off;
+                        }
+                    }
+                }
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    if (best_ml < 4u || best_start >= plen) return false;
+    uint32_t take = max_draft;
+    if ((size_t)take > plen - best_start) take = (uint32_t)(plen - best_start);
+    if (take == 0u) return false;
+
+    const float conf = (best_ml == 4u) ? 0.82f : ((best_ml == 5u) ? 0.90f : 0.95f);
+    float prob  = 1.0f;
+    float score = 0.0f;
+    for (uint32_t i = 0u; i < take; i++) {
+        prob *= conf;
+        out->tokens[i] = pbuf[best_start + (size_t)i];
+        out->parent[i] = (int8_t)((int32_t)i - 1);
+        out->depth[i]  = (uint8_t)(i + 1u);
+        out->probs[i]  = prob;
+        score += prob;
+    }
+    out->n_draft     = take;
+    out->match_len   = best_ml;
+    out->match_count = 1u;
+    out->score       = score;
+    out->from_anchor = true;
+    out->is_tree     = false;
+    return true;
 }
 
 /* ---- Public API ---- */
@@ -714,19 +867,29 @@ bool q4_suffix_tree_env_enabled(void) {
     return q4_suffix_tree_parse_env_val(getenv("Q4_SUFFIX_TREE"));
 }
 
+bool q4_draftbridge_env_enabled(void) {
+    return q4_suffix_tree_parse_env_val(getenv("Q4_DRAFTBRIDGE"));
+}
+
 q4_suffix_tree_t *q4_suffix_tree_create(void) {
-    const size_t total_b = sizeof(struct q4_suffix_tree)
-                         + st_trie_calc_bytes(ST_LOCAL_MAX_NODES, ST_LOCAL_HT_CAP, ST_LOCAL_TOK_CAP)
-                         + st_trie_calc_bytes(ST_GLOBAL_MAX_NODES, ST_GLOBAL_HT_CAP, ST_GLOBAL_TOK_CAP);
+    const size_t anchor_b = (size_t)ST_ANCHOR_HT_CAP * (sizeof(uint32_t) + sizeof(uint32_t));
+    const size_t total_b  = sizeof(struct q4_suffix_tree)
+                          + st_trie_calc_bytes(ST_LOCAL_MAX_NODES, ST_LOCAL_HT_CAP, ST_LOCAL_TOK_CAP)
+                          + st_trie_calc_bytes(ST_GLOBAL_MAX_NODES, ST_GLOBAL_HT_CAP, ST_GLOBAL_TOK_CAP)
+                          + anchor_b;
     if (total_b > Q4_SUFFIX_TREE_MAX_BYTES) return NULL;
 
     q4_suffix_tree_t *st = (q4_suffix_tree_t *)calloc(1, sizeof(*st));
     if (!st) return NULL;
-    if (!st_trie_init(&st->local, ST_LOCAL_MAX_NODES, ST_LOCAL_HT_CAP, ST_LOCAL_TOK_CAP) ||
+    st->anchor_hash = (uint32_t *)malloc((size_t)ST_ANCHOR_HT_CAP * sizeof(uint32_t));
+    st->anchor_pos  = (uint32_t *)calloc(ST_ANCHOR_HT_CAP, sizeof(uint32_t));
+    if (!st->anchor_hash || !st->anchor_pos ||
+        !st_trie_init(&st->local, ST_LOCAL_MAX_NODES, ST_LOCAL_HT_CAP, ST_LOCAL_TOK_CAP) ||
         !st_trie_init(&st->global, ST_GLOBAL_MAX_NODES, ST_GLOBAL_HT_CAP, ST_GLOBAL_TOK_CAP)) {
         q4_suffix_tree_destroy(st);
         return NULL;
     }
+    st_anchor_clear(st);
     st->alloc_bytes = total_b;
     return st;
 }
@@ -735,13 +898,17 @@ void q4_suffix_tree_destroy(q4_suffix_tree_t *st) {
     if (!st) return;
     st_trie_free(&st->local);
     st_trie_free(&st->global);
+    free(st->anchor_hash); st->anchor_hash = NULL;
+    free(st->anchor_pos);  st->anchor_pos  = NULL;
     free(st);
 }
 
 void q4_suffix_tree_begin_turn(q4_suffix_tree_t *st) {
     if (!st) return;
     st_trie_reset(&st->local);
-    st->global.active_len = 0u; /* break cross-turn suffix continuity cleanly */
+    st_anchor_clear(st);
+    st->freelong_spans_indexed = 0u;
+    st->global.active_len      = 0u; /* break cross-turn suffix continuity cleanly */
     st->turn_count++;
 }
 
@@ -749,33 +916,246 @@ void q4_suffix_tree_reset_all(q4_suffix_tree_t *st) {
     if (!st) return;
     st_trie_reset(&st->local);
     st_trie_reset(&st->global);
-    st->turn_count  = 0u;
-    st->local_wins  = 0ULL;
-    st->global_wins = 0ULL;
+    st_anchor_clear(st);
+    st->freelong_spans_indexed = 0u;
+    st->turn_count             = 0u;
+    st->local_wins             = 0ULL;
+    st->global_wins            = 0ULL;
+    st->anchor_wins            = 0ULL;
+    st->draftbridge_merges     = 0ULL;
+}
+
+typedef struct st_fl_span {
+    float  score;
+    size_t start;
+    size_t len;
+} st_fl_span_t;
+
+void q4_suffix_tree_extend_prompt_freelong(q4_suffix_tree_t *st,
+                                           const int32_t *tokens,
+                                           size_t n_tokens,
+                                           const uint32_t *hot_positions,
+                                           size_t n_hot_positions) {
+    if (!st || !tokens || n_tokens == 0u) return;
+    st->freelong_spans_indexed = 0u;
+    const size_t max_direct = (size_t)ST_LOCAL_TOK_CAP - 1024u;
+    if (n_tokens <= max_direct) {
+        for (size_t i = 0u; i < n_tokens; i++) {
+            st_trie_append_one(&st->local, tokens[i]);
+        }
+        return;
+    }
+
+    /* FreeLong host selective middle-document span indexing (0 heap allocs):
+     *   1. Keep leading system/header prefix (1,536 toks) + trailing recency tail (5,120 toks).
+     *   2. Score non-overlapping 256-tok spans across the middle [1536 .. n-5120) against the
+     *      trailing 96-tok user query (unigram + bigram overlap) plus optional QSA/HorizonKV
+     *      hot token positions, indexing up to 32 top spans (<= 8,192 middle tokens). */
+    const size_t head_n = ST_FL_HEAD_TOKS;
+    const size_t tail_n = ST_FL_TAIL_TOKS;
+    const size_t mid_lo = head_n;
+    const size_t mid_hi = (n_tokens > head_n + tail_n) ? (n_tokens - tail_n) : head_n;
+
+    /* Compact stack open-addressed unigram & bigram sets for trailing 96-tok user query */
+    int32_t  q_uni_k[256];
+    uint8_t  q_uni_id[256]; /* 1..96 slot index, 0 = empty */
+    uint64_t q_bi_k[256];
+    uint8_t  q_bi_used[256];
+    memset(q_uni_id, 0, sizeof(q_uni_id));
+    memset(q_bi_used, 0, sizeof(q_bi_used));
+
+    const size_t q_len   = (n_tokens > ST_FL_QUERY_TOKS) ? (size_t)ST_FL_QUERY_TOKS : n_tokens;
+    const size_t q_start = n_tokens - q_len;
+    uint8_t next_uid = 1u;
+    for (size_t i = 0u; i < q_len; i++) {
+        int32_t tk = tokens[q_start + i];
+        uint32_t slot = st_hash64((uint64_t)(uint32_t)tk) & 255u;
+        for (uint32_t p = 0u; p < 256u; p++) {
+            if (q_uni_id[slot] == 0u) {
+                q_uni_k[slot]  = tk;
+                q_uni_id[slot] = (next_uid <= 127u) ? next_uid++ : 127u;
+                break;
+            }
+            if (q_uni_k[slot] == tk) break;
+            slot = (slot + 1u) & 255u;
+        }
+        if (i + 1u < q_len) {
+            uint64_t bk = ((uint64_t)(uint32_t)tk << 32) | (uint64_t)(uint32_t)tokens[q_start + i + 1u];
+            uint32_t bslot = st_hash64(bk) & 255u;
+            for (uint32_t p = 0u; p < 256u; p++) {
+                if (!q_bi_used[bslot]) {
+                    q_bi_k[bslot]    = bk;
+                    q_bi_used[bslot] = 1u;
+                    break;
+                }
+                if (q_bi_k[bslot] == bk) break;
+                bslot = (bslot + 1u) & 255u;
+            }
+        }
+    }
+
+    st_fl_span_t best[ST_FL_MAX_SPANS];
+    uint32_t n_best = 0u;
+
+    for (size_t s0 = mid_lo; s0 + 32u <= mid_hi; s0 += ST_FL_SPAN_STRIDE) {
+        size_t s1 = s0 + ST_FL_SPAN_LEN;
+        if (s1 > mid_hi) s1 = mid_hi;
+        const size_t slen = s1 - s0;
+        if (slen < 32u) continue;
+
+        uint64_t seen_lo = 0ULL, seen_hi = 0ULL;
+        float sc = 0.0f;
+        for (size_t i = 0u; i < slen; i++) {
+            int32_t tk = tokens[s0 + i];
+            uint32_t slot = st_hash64((uint64_t)(uint32_t)tk) & 255u;
+            for (uint32_t p = 0u; p < 256u; p++) {
+                uint8_t uid = q_uni_id[slot];
+                if (uid == 0u) break;
+                if (q_uni_k[slot] == tk) {
+                    uint32_t bit = (uint32_t)(uid - 1u);
+                    if (bit < 64u) {
+                        if (!(seen_lo & (1ULL << bit))) { seen_lo |= (1ULL << bit); sc += 1.5f; }
+                    } else if (bit < 128u) {
+                        if (!(seen_hi & (1ULL << (bit - 64u)))) { seen_hi |= (1ULL << (bit - 64u)); sc += 1.5f; }
+                    }
+                    break;
+                }
+                slot = (slot + 1u) & 255u;
+            }
+            if (i + 1u < slen) {
+                uint64_t bk = ((uint64_t)(uint32_t)tk << 32) | (uint64_t)(uint32_t)tokens[s0 + i + 1u];
+                uint32_t bslot = st_hash64(bk) & 255u;
+                for (uint32_t p = 0u; p < 256u; p++) {
+                    if (!q_bi_used[bslot]) break;
+                    if (q_bi_k[bslot] == bk) { sc += 4.0f; break; }
+                    bslot = (bslot + 1u) & 255u;
+                }
+            }
+        }
+        if (hot_positions && n_hot_positions > 0u) {
+            for (size_t hi = 0u; hi < n_hot_positions; hi++) {
+                const size_t hp = (size_t)hot_positions[hi];
+                if (hp >= s0 && hp < s1) sc += 12.0f;
+            }
+        }
+        if (sc <= 0.0f) continue;
+
+        /* Skip overlap with an already-kept higher-or-equal span; replace overlapped weaker span */
+        bool blocked = false;
+        int  ov_idx  = -1;
+        for (uint32_t bi = 0u; bi < n_best; bi++) {
+            const size_t a0 = best[bi].start;
+            const size_t a1 = a0 + best[bi].len;
+            if (!(s1 <= a0 || s0 >= a1)) {
+                if (best[bi].score >= sc) {
+                    blocked = true;
+                    break;
+                }
+                ov_idx = (int)bi;
+                break;
+            }
+        }
+        if (blocked) continue;
+        if (ov_idx >= 0) {
+            best[ov_idx].score = sc;
+            best[ov_idx].start = s0;
+            best[ov_idx].len   = slen;
+            continue;
+        }
+        if (n_best < ST_FL_MAX_SPANS) {
+            best[n_best].score = sc;
+            best[n_best].start = s0;
+            best[n_best].len   = slen;
+            n_best++;
+        } else {
+            uint32_t min_i = 0u;
+            for (uint32_t bi = 1u; bi < n_best; bi++) {
+                if (best[bi].score < best[min_i].score) min_i = bi;
+            }
+            if (sc > best[min_i].score) {
+                best[min_i].score = sc;
+                best[min_i].start = s0;
+                best[min_i].len   = slen;
+            }
+        }
+    }
+
+    /* Sort chosen spans by ascending start offset (insertion sort, n_best <= 32) */
+    for (uint32_t i = 1u; i < n_best; i++) {
+        st_fl_span_t key = best[i];
+        uint32_t j = i;
+        while (j > 0u && best[j - 1u].start > key.start) {
+            best[j] = best[j - 1u];
+            j--;
+        }
+        best[j] = key;
+    }
+
+    for (size_t i = 0u; i < head_n; i++) {
+        st_trie_append_one(&st->local, tokens[i]);
+    }
+    for (uint32_t bi = 0u; bi < n_best; bi++) {
+        st->local.active_len = 0u;
+        const size_t s0 = best[bi].start;
+        const size_t sl = best[bi].len;
+        for (size_t k = 0u; k < sl; k++) {
+            st_trie_append_one(&st->local, tokens[s0 + k]);
+        }
+    }
+    st->freelong_spans_indexed = n_best;
+    st->local.active_len = 0u;
+    for (size_t i = n_tokens - tail_n; i < n_tokens; i++) {
+        st_trie_append_one(&st->local, tokens[i]);
+    }
 }
 
 void q4_suffix_tree_extend_prompt(q4_suffix_tree_t *st,
                                   const int32_t *tokens,
                                   size_t n_tokens) {
-    if (!st || !tokens || n_tokens == 0u) return;
-    /* For ultra-long prompts (> 32K), index the most relevant leading + trailing span
-     * without thrashing rotation multiple times. */
-    const size_t max_tail = (size_t)ST_LOCAL_TOK_CAP - 1024u;
-    if (n_tokens > max_tail) {
-        const size_t head_n = 2048u;
-        const size_t tail_n = max_tail - head_n;
-        for (size_t i = 0u; i < head_n; i++) {
-            st_trie_append_one(&st->local, tokens[i]);
-        }
-        st->local.active_len = 0u;
-        for (size_t i = n_tokens - tail_n; i < n_tokens; i++) {
-            st_trie_append_one(&st->local, tokens[i]);
-        }
+    q4_suffix_tree_extend_prompt_freelong(st, tokens, n_tokens, NULL, 0u);
+}
+
+void q4_suffix_tree_bind_long_prompt(q4_suffix_tree_t *st,
+                                     const int32_t *prompt_tokens,
+                                     size_t n_prompt) {
+    if (!st) return;
+    st_anchor_clear(st);
+    const size_t max_direct = (size_t)ST_LOCAL_TOK_CAP - 1024u;
+    if (!prompt_tokens || n_prompt <= max_direct || !st->anchor_hash || !st->anchor_pos) {
         return;
     }
-    for (size_t i = 0u; i < n_tokens; i++) {
-        st_trie_append_one(&st->local, tokens[i]);
+
+    uint32_t stride = (uint32_t)((n_prompt + (size_t)ST_ANCHOR_MAX_USED - 1u) / (size_t)ST_ANCHOR_MAX_USED);
+    if (stride < 2u) stride = 2u;
+    st->prompt_ref     = prompt_tokens;
+    st->prompt_ref_len = n_prompt;
+    st->anchor_stride  = stride;
+
+    const uint32_t mask = ST_ANCHOR_HT_CAP - 1u;
+    for (size_t p = 0u; p + 4u < n_prompt && st->anchor_used < ST_ANCHOR_MAX_USED; p += (size_t)stride) {
+        const uint32_t h = st_hash3(prompt_tokens[p], prompt_tokens[p + 1u], prompt_tokens[p + 2u]);
+        uint32_t idx     = h & mask;
+        uint32_t dup_cnt = 0u;
+        for (uint32_t probe = 0u; probe < ST_ANCHOR_HT_CAP; probe++) {
+            const uint32_t eh = st->anchor_hash[idx];
+            if (eh == ST_ANCHOR_EMPTY) {
+                st->anchor_hash[idx] = h;
+                st->anchor_pos[idx]  = (uint32_t)p;
+                st->anchor_used++;
+                break;
+            }
+            if (eh == h) {
+                dup_cnt++;
+                if (dup_cnt >= 4u) break; /* bound chain length on repetitive tokens */
+            }
+            idx = (idx + 1u) & mask;
+        }
     }
+}
+
+void q4_suffix_tree_unbind_long_prompt(q4_suffix_tree_t *st) {
+    if (!st) return;
+    st_anchor_clear(st);
 }
 
 void q4_suffix_tree_extend_response_one(q4_suffix_tree_t *st, int32_t token) {
@@ -807,24 +1187,343 @@ bool q4_suffix_tree_speculate(q4_suffix_tree_t *st,
     memset(out, 0, sizeof(*out));
     if (!st || !ctx || ctx_len < ST_MIN_MATCH_LEN || max_draft == 0u) return false;
 
-    q4_suffix_draft_t d_loc, d_glb;
+    q4_suffix_draft_t d_loc, d_glb, d_anc;
     bool ok_loc = st_trie_speculate(&st->local, ctx, ctx_len, max_draft,
                                     factor, offset, min_prob, use_tree, &d_loc);
     bool ok_glb = st_trie_speculate(&st->global, ctx, ctx_len, max_draft,
                                     factor, offset, min_prob, use_tree, &d_glb);
-    if (!ok_loc && !ok_glb) return false;
+    bool ok_anc = st_anchor_speculate(st, ctx, ctx_len, max_draft, &d_anc);
+    if (!ok_loc && !ok_glb && !ok_anc) return false;
 
-    /* Prefer Local on ties (fresher prompt/turn context), else Global when strictly higher score */
-    if (ok_glb && (!ok_loc || d_glb.score > d_loc.score)) {
+    /* Pick highest expected-token score across Local, Global, and FreeLong 128K Anchor Index.
+     * Prefer Local on ties, else Global, else Anchor when strictly higher score. */
+    int winner = 0; /* 1=local, 2=global, 3=anchor */
+    float best_sc = -1.0f;
+    if (ok_loc) {
+        winner  = 1;
+        best_sc = d_loc.score;
+    }
+    if (ok_glb && d_glb.score > best_sc) {
+        winner  = 2;
+        best_sc = d_glb.score;
+    }
+    if (ok_anc && d_anc.score > best_sc) {
+        winner  = 3;
+    }
+
+    if (winner == 3) {
+        *out             = d_anc;
+        out->from_anchor = true;
+        st->anchor_wins++;
+    } else if (winner == 2) {
         *out             = d_glb;
         out->from_global = true;
         st->global_wins++;
     } else {
-        *out             = d_loc;
-        out->from_global = false;
+        *out = d_loc;
         st->local_wins++;
     }
     return true;
+}
+
+/* ---- DraftBridge (arXiv:2612.23924) Neural-Suffix K<=8 Tree Merger ---- */
+
+typedef struct st_db_heap_item {
+    float    prob;
+    uint32_t seq;
+    uint8_t  pool_id;
+} st_db_heap_item_t;
+
+static inline bool st_db_heap_higher(const st_db_heap_item_t *a, const st_db_heap_item_t *b) {
+    if (a->prob != b->prob) return a->prob > b->prob;
+    return a->seq < b->seq;
+}
+
+static void st_db_heap_push(st_db_heap_item_t *heap, uint32_t *io_len, st_db_heap_item_t item) {
+    if (*io_len >= ST_DB_POOL_CAP) return;
+    uint32_t i = (*io_len)++;
+    heap[i] = item;
+    while (i > 0u) {
+        uint32_t p = (i - 1u) >> 1;
+        if (!st_db_heap_higher(&heap[i], &heap[p])) break;
+        st_db_heap_item_t tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+    }
+}
+
+static st_db_heap_item_t st_db_heap_pop(st_db_heap_item_t *heap, uint32_t *io_len) {
+    st_db_heap_item_t top = heap[0];
+    uint32_t n = --(*io_len);
+    if (n > 0u) {
+        heap[0] = heap[n];
+        uint32_t i = 0u;
+        for (;;) {
+            uint32_t l = (i << 1) + 1u;
+            uint32_t r = l + 1u;
+            uint32_t b = i;
+            if (l < n && st_db_heap_higher(&heap[l], &heap[b])) b = l;
+            if (r < n && st_db_heap_higher(&heap[r], &heap[b])) b = r;
+            if (b == i) break;
+            st_db_heap_item_t tmp = heap[i];
+            heap[i] = heap[b];
+            heap[b] = tmp;
+            i = b;
+        }
+    }
+    return top;
+}
+
+bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
+                                      const int32_t *hist,
+                                      size_t hist_len,
+                                      const int32_t *df_tokens,
+                                      const int8_t *df_parent,
+                                      const float *df_probs,
+                                      uint32_t df_n,
+                                      uint32_t max_draft,
+                                      uint32_t vocab_size,
+                                      q4_draftbridge_tree_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!st || !hist || hist_len == 0u || !df_tokens || !df_parent || !df_probs ||
+        df_n == 0u || max_draft == 0u || vocab_size == 0u) {
+        return false;
+    }
+    if (df_n > Q4_SUFFIX_TREE_MAX_DRAFT)      df_n      = Q4_SUFFIX_TREE_MAX_DRAFT;
+    if (max_draft > Q4_SUFFIX_TREE_MAX_DRAFT) max_draft = Q4_SUFFIX_TREE_MAX_DRAFT;
+
+    int32_t pool_tok[ST_DB_POOL_CAP];
+    int8_t  pool_par[ST_DB_POOL_CAP];
+    float   pool_prob[ST_DB_POOL_CAP];
+    uint8_t pool_is_br[ST_DB_POOL_CAP];
+    uint32_t pool_n = 0u;
+
+    /* Seed unified candidate pool with valid DFlash-2 draft nodes */
+    int8_t df_to_pool[Q4_SUFFIX_TREE_MAX_DRAFT];
+    for (uint32_t i = 0u; i < df_n; i++) {
+        df_to_pool[i] = -1;
+        int32_t tk = df_tokens[i];
+        int8_t  pr = df_parent[i];
+        float   pb = df_probs[i];
+        if (tk < 0 || (uint32_t)tk >= vocab_size || !isfinite(pb) || pb <= 0.0f) continue;
+        if (pr < -1 || pr >= (int8_t)i) continue;
+        int8_t mapped_par = -1;
+        if (pr >= 0) {
+            mapped_par = df_to_pool[(uint32_t)pr];
+            if (mapped_par < 0) continue;
+        }
+        if (pb > 1.0f) pb = 1.0f;
+        if (mapped_par >= 0 && pb > pool_prob[(uint32_t)mapped_par]) {
+            pb = pool_prob[(uint32_t)mapped_par];
+        }
+        /* Deduplicate identical (parent, token) edges even in malformed DFlash-2 inputs */
+        int dup_df = -1;
+        for (uint32_t e = 0u; e < pool_n; e++) {
+            if (pool_par[e] == mapped_par && pool_tok[e] == tk) {
+                dup_df = (int)e;
+                break;
+            }
+        }
+        if (dup_df >= 0) {
+            if (pb > pool_prob[dup_df]) pool_prob[dup_df] = pb;
+            df_to_pool[i] = (int8_t)dup_df;
+            continue;
+        }
+        uint32_t pid     = pool_n++;
+        pool_tok[pid]    = tk;
+        pool_par[pid]    = mapped_par;
+        pool_prob[pid]   = pb;
+        pool_is_br[pid]  = 0u;
+        df_to_pool[i]    = (int8_t)pid;
+    }
+    if (pool_n == 0u) return false;
+
+    /* Extract highest-probability primary spine prefix (up to depth 3) of DFlash-2 tree */
+    uint32_t spine[3];
+    uint32_t spine_len = 0u;
+    int8_t   want_par  = -1;
+    while (spine_len < 3u) {
+        int   best_i = -1;
+        float best_p = -1.0f;
+        for (uint32_t i = 0u; i < pool_n; i++) {
+            if (pool_par[i] == want_par && pool_prob[i] > best_p) {
+                best_p = pool_prob[i];
+                best_i = (int)i;
+            }
+        }
+        if (best_i < 0) break;
+        spine[spine_len++] = (uint32_t)best_i;
+        want_par = (int8_t)best_i;
+    }
+    if (spine_len == 0u) return false;
+
+    bool any_bridge_cand = false;
+    for (uint32_t plen = 1u; plen <= spine_len; plen++) {
+        const uint32_t anchor_pid  = spine[plen - 1u];
+        const float    anchor_prob = pool_prob[anchor_pid];
+        if (anchor_prob < 0.20f) break;
+        if (plen >= max_draft)   break;
+        const uint32_t rem_cap = max_draft - plen;
+
+        /* Build bridged context tail = [hist_tail .. df_spine[0..plen-1]] on stack */
+        int32_t bctx[Q4_SUFFIX_TREE_MAX_DEPTH];
+        size_t max_h = (size_t)Q4_SUFFIX_TREE_MAX_DEPTH - 1u - (size_t)plen;
+        size_t h_take = (hist_len > max_h) ? max_h : hist_len;
+        if (h_take > 0u) {
+            memcpy(bctx, hist + (hist_len - h_take), h_take * sizeof(int32_t));
+        }
+        for (uint32_t k = 0u; k < plen; k++) {
+            bctx[h_take + (size_t)k] = pool_tok[spine[k]];
+        }
+        const size_t bctx_len = h_take + (size_t)plen;
+
+        q4_suffix_draft_t sd;
+        if (!q4_suffix_tree_speculate(st, bctx, bctx_len, rem_cap,
+                                      Q4_SUFFIX_TREE_DEFAULT_FACTOR,
+                                      Q4_SUFFIX_TREE_DEFAULT_OFFSET,
+                                      0.15f, true, &sd)) {
+            continue;
+        }
+        /* Anti-noise guard: reject 1-off short local matches (ml < 4, count < 2, !global)
+         * so cold single-turn generations never evict valid DFlash-2 spine tokens. */
+        if (sd.match_len < 4u &&
+            !(sd.match_len >= 3u && (sd.match_count >= 2u || sd.from_global))) {
+            continue;
+        }
+        const float br_base = (sd.match_count >= 2u || sd.from_global) ? 0.92f
+                            : ((sd.match_len >= 6u) ? 0.88f : 0.65f);
+        const bool  br_damp = (sd.match_count < 2u && !sd.from_global && !sd.from_anchor);
+
+        int8_t sd_to_pool[Q4_SUFFIX_TREE_MAX_DRAFT];
+        for (uint32_t j = 0u; j < sd.n_draft; j++) {
+            sd_to_pool[j] = -1;
+            const int32_t tk = sd.tokens[j];
+            if (tk < 0 || (uint32_t)tk >= vocab_size) continue;
+            int8_t p_pool = -1;
+            if (sd.parent[j] < 0) {
+                p_pool = (int8_t)anchor_pid;
+            } else if ((uint32_t)sd.parent[j] < j) {
+                p_pool = sd_to_pool[(uint32_t)sd.parent[j]];
+                if (p_pool < 0) continue;
+            } else {
+                continue;
+            }
+            float p_br = anchor_prob * sd.probs[j] * br_base;
+            if (br_damp && sd.depth[j] > 1u) {
+                for (uint32_t dk = 1u; dk < sd.depth[j]; dk++) p_br *= 0.90f;
+            }
+            if (!isfinite(p_br) || p_br <= 0.0f) continue;
+
+            /* Deduplicate identical (parent, token) edge by taking max probability */
+            int existing = -1;
+            for (uint32_t e = 0u; e < pool_n; e++) {
+                if (pool_par[e] == p_pool && pool_tok[e] == tk) {
+                    existing = (int)e;
+                    break;
+                }
+            }
+            if (existing >= 0) {
+                if (p_br > pool_prob[existing]) pool_prob[existing] = p_br;
+                sd_to_pool[j] = (int8_t)existing;
+            } else if (pool_n < ST_DB_POOL_CAP) {
+                uint32_t nid    = pool_n++;
+                pool_tok[nid]   = tk;
+                pool_par[nid]   = p_pool;
+                pool_prob[nid]  = p_br;
+                pool_is_br[nid] = 1u;
+                sd_to_pool[j]   = (int8_t)nid;
+                any_bridge_cand = true;
+            }
+        }
+    }
+
+    if (!any_bridge_cand) return false;
+
+    /* Best-first ancestor-closed selection of top `max_draft` nodes from unified pool */
+    st_db_heap_item_t heap[ST_DB_POOL_CAP];
+    uint32_t heap_len = 0u;
+    uint32_t seq      = 0u;
+    int8_t   pool_to_out[ST_DB_POOL_CAP];
+    memset(pool_to_out, -1, sizeof(pool_to_out));
+    uint8_t  out_deg[Q4_SUFFIX_TREE_MAX_DRAFT + 1u];
+    memset(out_deg, 0, sizeof(out_deg));
+
+    for (uint32_t i = 0u; i < pool_n; i++) {
+        if (pool_par[i] == -1) {
+            st_db_heap_item_t it = { pool_prob[i], seq++, (uint8_t)i };
+            st_db_heap_push(heap, &heap_len, it);
+        }
+    }
+
+    float    score    = 0.0f;
+    uint32_t br_nodes = 0u;
+    while (out->n_draft < max_draft && heap_len > 0u) {
+        st_db_heap_item_t it = st_db_heap_pop(heap, &heap_len);
+        const uint32_t pid   = (uint32_t)it.pool_id;
+        const int8_t   ppar  = pool_par[pid];
+        const int8_t   opar  = (ppar < 0) ? -1 : pool_to_out[(uint32_t)ppar];
+        if (ppar >= 0 && opar < 0) continue;
+
+        const uint32_t oid  = out->n_draft++;
+        pool_to_out[pid]    = (int8_t)oid;
+        out->tokens[oid]    = pool_tok[pid];
+        out->parent[oid]    = opar;
+        out->depth[oid]     = (opar < 0) ? 1u : (uint8_t)(out->depth[(uint32_t)opar] + 1u);
+        out->probs[oid]     = it.prob;
+        score += it.prob;
+        out_deg[(uint32_t)(opar + 1)]++;
+        if (pool_is_br[pid]) br_nodes++;
+
+        for (uint32_t c = 0u; c < pool_n; c++) {
+            if (pool_par[c] == (int8_t)pid) {
+                st_db_heap_item_t ch = { pool_prob[c], seq++, (uint8_t)c };
+                st_db_heap_push(heap, &heap_len, ch);
+            }
+        }
+    }
+
+    bool has_fork = false;
+    for (uint32_t i = 0u; i <= out->n_draft; i++) {
+        if (out_deg[i] >= 2u) { has_fork = true; break; }
+    }
+    out->score          = score;
+    out->is_tree        = has_fork;
+    out->bridge_nodes   = br_nodes;
+    out->bridge_applied = (br_nodes > 0u);
+    if (out->bridge_applied) st->draftbridge_merges++;
+    return out->bridge_applied;
+}
+
+int q4_draftbridge_to_astra_nodes(int32_t anchor_tok,
+                                  const q4_draftbridge_tree_t *bridge,
+                                  int32_t *out_tokens,
+                                  uint8_t *out_parent,
+                                  uint8_t *out_depth,
+                                  uint32_t max_nodes,
+                                  uint32_t *out_k) {
+    if (!bridge || !out_tokens || !out_parent || !out_depth || !out_k || max_nodes < 2u) {
+        return -1;
+    }
+    if (bridge->n_draft == 0u || bridge->n_draft > Q4_SUFFIX_TREE_MAX_DRAFT) return -1;
+
+    uint32_t k = 1u + bridge->n_draft;
+    if (k > max_nodes) k = max_nodes;
+
+    out_tokens[0] = anchor_tok;
+    out_parent[0] = 0xFFu;
+    out_depth[0]  = 0u;
+    for (uint32_t i = 0u; i < k - 1u; i++) {
+        int8_t p = bridge->parent[i];
+        if (p < -1 || p >= (int8_t)i) return -1;
+        uint8_t par1 = (p < 0) ? 0u : (uint8_t)(p + 1);
+        out_tokens[1u + i] = bridge->tokens[i];
+        out_parent[1u + i] = par1;
+        out_depth[1u + i]  = (uint8_t)(out_depth[par1] + 1u);
+    }
+    *out_k = k;
+    return 0;
 }
 
 bool q4_suffix_tree_should_admit(const q4_suffix_draft_t *draft,
@@ -843,6 +1542,16 @@ bool q4_suffix_tree_should_admit(const q4_suffix_draft_t *draft,
 
     if (is_k0_bypass) {
         return (draft->score >= Q4_SUFFIX_TREE_K0_SCORE_GATE);
+    }
+
+    /* Cold single-turn neural-hot guard: 1-off or short local matches (count < 2 or ml < 6)
+     * produce inflated leaf probs=1.0 and can reject early, triggering DFlash-2 KV catch-up.
+     * Require BOTH a long verbatim match (ml >= 6) AND repeated/cross-turn/FreeLong-anchor
+     * provenance (from_global || match_count >= 2 || from_anchor) before standalone suffix
+     * replacement; shorter/1-off prefixes instead extend DFlash-2 losslessly via DraftBridge. */
+    if (draft->match_len < 6u ||
+        !(draft->from_global || draft->match_count >= 2u || draft->from_anchor)) {
+        return false;
     }
 
     float thresh = Q4_SUFFIX_TREE_HI_SCORE_FLOOR;
@@ -891,18 +1600,23 @@ void q4_suffix_tree_get_stats(const q4_suffix_tree_t *st, q4_suffix_tree_stats_t
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!st) return;
-    out->alloc_bytes      = st->alloc_bytes;
-    out->local_nodes      = st->local.node_len;
-    out->local_max_nodes  = st->local.max_nodes;
-    out->local_tokens     = st->local.tok_len;
-    out->local_rotations  = st->local.rotations;
-    out->global_nodes     = st->global.node_len;
-    out->global_max_nodes = st->global.max_nodes;
-    out->global_tokens    = st->global.tok_len;
-    out->global_rotations = st->global.rotations;
-    out->turn_count       = st->turn_count;
-    out->local_wins       = st->local_wins;
-    out->global_wins      = st->global_wins;
+    out->alloc_bytes            = st->alloc_bytes;
+    out->local_nodes            = st->local.node_len;
+    out->local_max_nodes        = st->local.max_nodes;
+    out->local_tokens           = st->local.tok_len;
+    out->local_rotations        = st->local.rotations;
+    out->global_nodes           = st->global.node_len;
+    out->global_max_nodes       = st->global.max_nodes;
+    out->global_tokens          = st->global.tok_len;
+    out->global_rotations       = st->global.rotations;
+    out->turn_count             = st->turn_count;
+    out->local_wins             = st->local_wins;
+    out->global_wins            = st->global_wins;
+    out->anchor_wins            = st->anchor_wins;
+    out->draftbridge_merges     = st->draftbridge_merges;
+    out->freelong_spans_indexed = st->freelong_spans_indexed;
+    out->anchor_stride          = st->anchor_stride;
+    out->anchor_used            = st->anchor_used;
 }
 
 static bool st_trie_verify_integrity(const st_trie_t *t) {
@@ -957,5 +1671,17 @@ static bool st_trie_verify_integrity(const st_trie_t *t) {
 
 bool q4_suffix_tree_verify_integrity(const q4_suffix_tree_t *st) {
     if (!st || st->alloc_bytes > Q4_SUFFIX_TREE_MAX_BYTES) return false;
+    if (!st->anchor_hash || !st->anchor_pos) return false;
+    if (st->anchor_used > ST_ANCHOR_MAX_USED) return false;
+    uint32_t occ = 0u;
+    for (uint32_t i = 0u; i < ST_ANCHOR_HT_CAP; i++) {
+        if (st->anchor_hash[i] != ST_ANCHOR_EMPTY) {
+            occ++;
+            if (!st->prompt_ref || (size_t)st->anchor_pos[i] + 3u >= st->prompt_ref_len) {
+                return false;
+            }
+        }
+    }
+    if (occ != st->anchor_used) return false;
     return st_trie_verify_integrity(&st->local) && st_trie_verify_integrity(&st->global);
 }
