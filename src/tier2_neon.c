@@ -293,9 +293,17 @@ static inline bool t2_is_fitq2_mat(uint16_t qt, uint8_t layout, uint32_t K) {
            (K >= 16u) && ((K & 15u) == 0u);
 }
 
+static inline bool t2_fitq2_neon_opt_in(void) {
+    const char *env = getenv("Q4_TIER2_NEON_FITQ2");
+    return (env != NULL && env[0] == '1' && env[1] == '\0');
+}
+
 bool q4_tier2_supports_expert(const q4_expert_desc_t *ed, uint32_t inter_dim) {
     if (!ed || inter_dim == 0u || inter_dim > Q4_T2_MAX_INTER) return false;
     if (ed->layout_mode == Q4_LAYOUT_HVX_FITQ2_32) {
+        /* Silicon ABBA: CPU NEON FITQ2 (~0.5 GB/s) is ~8x slower than staging T2 experts
+         * to Hexagon DSP under --tier2-mode hybrid-cpu; keep strictly opt-in via env. */
+        if (!t2_fitq2_neon_opt_in()) return false;
         return t2_is_fitq2_mat(ed->gate_qtype, ed->layout_mode, Q4_T2_DIM) &&
                t2_is_fitq2_mat(ed->up_qtype,   ed->layout_mode, Q4_T2_DIM) &&
                t2_is_fitq2_mat(ed->down_qtype, ed->layout_mode, inter_dim) &&

@@ -40776,7 +40776,18 @@ int main(void) {
     {
         printf("[test] v4.2.1 [O1] Oryon Tier-2 FITQ2 (FTQ2) & Sampler NEON expf parity...\n");
 
-        /* 1. Support gate: ALL 16 FITQ2 codes supported; legacy FITQ1 stays rejected */
+        /* 1. Support gate: FITQ2 defaults OFF (opt-in via Q4_TIER2_NEON_FITQ2=1 so hybrid-cpu
+         *    stages T2 experts to Hexagon DSP); when opt-in, all 16 codes accepted & FITQ1 rejected. */
+        unsetenv("Q4_TIER2_NEON_FITQ2");
+        {
+            q4_expert_desc_t ed_def;
+            memset(&ed_def, 0, sizeof(ed_def));
+            ed_def.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            ed_def.gate_qtype = ed_def.up_qtype = ed_def.down_qtype = Q4_QT_HVX_FITQ2_FQ2;
+            CHECK(!q4_tier2_supports_expert(&ed_def, 512u),
+                  "v4.2.1 [O1] q4_tier2_supports_expert defaults OFF for FITQ2 (opt-in via Q4_TIER2_NEON_FITQ2=1)");
+        }
+        setenv("Q4_TIER2_NEON_FITQ2", "1", 1);
         bool sup_fitq2 = true;
         for (uint16_t qt = Q4_QT_HVX_FITQ2_FQ0P5; qt <= Q4_QT_HVX_FITQ2_PLAIN8; qt++) {
             q4_expert_desc_t ed_f;
@@ -40790,7 +40801,7 @@ int main(void) {
         ed_f1.layout_mode = Q4_LAYOUT_HVX_FITQ32;
         ed_f1.gate_qtype = ed_f1.up_qtype = ed_f1.down_qtype = Q4_QT_HVX_FITQ_T2;
         CHECK(sup_fitq2 && !q4_tier2_supports_expert(&ed_f1, 512u),
-              "v4.2.1 [O1] q4_tier2_supports_expert accepts all 16 FITQ2 codes & rejects legacy FITQ1");
+              "v4.2.1 [O1] q4_tier2_supports_expert accepts all 16 FITQ2 codes when opted in & rejects legacy FITQ1");
 
         /* 2. End-to-end FITQ2 expert parity vs independent FP64 fitq2_ref.h reference */
         const uint32_t dim   = Q4_HIDDEN_SIZE; /* 2048 */
@@ -41067,6 +41078,7 @@ int main(void) {
             }
             q4_tier2_destroy(t2f);
         }
+        unsetenv("Q4_TIER2_NEON_FITQ2");
 
         /* 3. Sampler NEON vectorized expf parity across all 4 nosort functions (incl. NaN & penalties) */
         {

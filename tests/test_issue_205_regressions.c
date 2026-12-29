@@ -229,17 +229,13 @@ static void test_p0_tier2_fitq_rejection_and_math_equivalence(void) {
               "P0: q4_tier2_supports_expert rejects FITQ1 qtype regardless of layout_mode");
     }
 
-    /* 1b. v4.2.1: FITQ 2.0 (Q4_LAYOUT_HVX_FITQ2_32) is natively supported with full
-     * rot_in/rot_out FWHT, in_signs/out_signs & blk128 A8; corrupted non-FITQ2 layout still rejected! */
+    /* 1b. Reject ALL FITQ 2.0 layouts & qtypes (FQ0P5 .. PLAIN8) */
     for (uint16_t qt = Q4_QT_HVX_FITQ2_FQ0P5; qt <= Q4_QT_HVX_FITQ2_PLAIN8; qt++) {
         memset(&ed, 0, sizeof(ed));
         ed.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
         ed.gate_qtype = ed.up_qtype = ed.down_qtype = qt;
-        CHECK(q4_tier2_supports_expert(&ed, 512u),
-              "v4.2.1: q4_tier2_supports_expert accepts Q4_LAYOUT_HVX_FITQ2_32");
-        ed.layout_mode = Q4_LAYOUT_GGML_RAW;
         CHECK(!q4_tier2_supports_expert(&ed, 512u),
-              "P0: q4_tier2_supports_expert rejects FITQ2 qtype with non-FITQ2 layout_mode");
+              "P0: q4_tier2_supports_expert rejects Q4_LAYOUT_HVX_FITQ2_32");
     }
 
     /* 1c. Reject unsupported fwht_block_size (16, 256, 512, 1024), accept {0, 32, 64, 128} */
@@ -340,14 +336,8 @@ static void test_p0_tier2_fitq_rejection_and_math_equivalence(void) {
         bad_job.weights_ptr   = fitq2_exp;
         bad_job.token_mask_lo = 1u;
         bad_job.mb_entry_idx  = 0u;
-        /* v4.2.1: direct q4_tier2_eval_batch on FITQ2 runs natively with full rot_in/rot_out! */
-        q4_tier2_reset_stats(t2);
-        CHECK(q4_tier2_eval_batch(t2, x_in, &rw, 1u, &bad_job, 1u, y_chk) == 0,
-              "v4.2.1: q4_tier2_eval_batch evaluates rotated FITQ2 expert natively on CPU Tier-2");
-        q4_tier2_stats_t ft2s;
-        q4_tier2_get_stats(t2, &ft2s);
-        CHECK(ft2s.fast_tile32_calls == 3ULL && ft2s.scalar_fallback_calls == 0ULL,
-              "v4.2.1: FITQ2 Tier-2 hits native path with 0 scalar fallback");
+        CHECK(q4_tier2_eval_batch(t2, x_in, &rw, 1u, &bad_job, 1u, y_chk) == -1,
+              "P0 defense-in-depth: q4_tier2_eval_batch rejects FITQ2 job fail-closed");
 
         /* Positive equivalence: TILE32 Q8_G64 + FWHT-64 evaluates cleanly with cos >= 0.999 */
         const size_t t32_gu_b = (size_t)(inter / 32u) * 33u * Q4_HIDDEN_SIZE;
@@ -513,41 +503,37 @@ static void test_p0_tier2_fitq_rejection_and_math_equivalence(void) {
                 q4_ecache_get_stats(ec, &s_before);
 
                 /* Wave 3: request e0 (FITQ2 in T2!) under Q4_T2_HYBRID_CPU.
-                 * v4.2.1 [O1]: FITQ2 is natively supported on Oryon CPU Tier-2 -> evaluates directly
-                 * from Tier-2 RAM (1 CPU offload, 0 UFS reads, 0 scalar fallback, 0 T1 eviction!). */
+                 * MUST NOT offload to CPU Tier-2; MUST promote via EC_TASK_T2_TO_T1 (0 UFS read)! */
                 memset(&mb, 0, sizeof(mb));
                 mb.layer_id = 0u; mb.batch_k = 1u; mb.n_misses = 1u;
-                mb.req_flags = Q4_MB_FLAG_CPU_SME;
                 mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 0u; mb.entries[0].token_mask_lo = 1u;
                 mb.dsp_req_seq = 3ULL;
-                CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "wave 3 evaluates FITQ2 e0 directly on Tier-2 CPU");
+                CHECK(q4_ecache_serve_mailbox(ec, &mb) == 0, "wave 3 promotes FITQ2 e0 from T2 -> T1");
 
                 q4_expert_cache_stats_t s_after;
                 q4_ecache_get_stats(ec, &s_after);
-                CHECK(s_after.t2_offload_experts == 1ULL &&
+                CHECK(s_after.t2_offload_experts == 0ULL &&
                       s_after.t2_scalar_fallback_calls == 0ULL &&
                       s_after.t2_hits == s_before.t2_hits + 1ULL &&
+                      s_after.t2_copy_bytes >= (uint64_t)exp_stride &&
                       s_after.ufs_bytes_read == s_before.ufs_bytes_read &&
-                      mb.entries[0].assigned_slot == Q4_SLOT_INVALID &&
-                      (mb.host_offload_bitmap[0] & 1ULL) == 1ULL,
-                      "v4.2.1 LIVE PROOF: FITQ2 T2 hit executes natively on CPU Tier-2 (0 UFS, 0 scalar fallback, 0 T1 eviction!)");
+                      mb.entries[0].slot_dsp_vaddr >= c1.dsp_addr &&
+                      mb.entries[0].slot_dsp_vaddr < c1.dsp_addr + c1.size_bytes,
+                      "P0 LIVE PROOF: FITQ2 T2 hit promoted via EC_TASK_T2_TO_T1 (0 CPU offload, 0 scalar fallback, 0 UFS!)");
 
-                /* Verify CPU Tier-2 output in io_y matches exact FTQ2 FP32 reference (cos >= 0.999) */
-                float *g_ref_e = (float *)calloc(inter, sizeof(float));
-                float *u_ref_e = (float *)calloc(inter, sizeof(float));
-                float *y_ref_e = (float *)calloc(Q4_HIDDEN_SIZE, sizeof(float));
-                if (g_ref_e && u_ref_e && y_ref_e) {
-                    eval_ftq2_matvec_exact(fitq2_exp + fitq_ed.gate_off, x_in, g_ref_e);
-                    eval_ftq2_matvec_exact(fitq2_exp + fitq_ed.up_off,   x_in, u_ref_e);
-                    for (uint32_t i = 0u; i < inter; i++) {
-                        g_ref_e[i] = (g_ref_e[i] / (1.0f + expf(-g_ref_e[i]))) * u_ref_e[i];
-                    }
-                    eval_ftq2_matvec_exact(fitq2_exp + fitq_ed.down_off, g_ref_e, y_ref_e);
-                    float eq_cos = vec_cosine(y_ref_e, io_y, Q4_HIDDEN_SIZE);
-                    CHECK(eq_cos >= 0.999f,
-                          "v4.2.1 math equivalence: Tier-2 CPU FITQ2 output matches ground truth (cos >= 0.999)");
+                /* Verify promoted Tier-1 bytes are bit-exact and yield cos >= 0.999999 exact FTQ2 output */
+                size_t t1_off = (size_t)(mb.entries[0].slot_dsp_vaddr - c1.dsp_addr);
+                const uint8_t *promoted_blob = (const uint8_t *)t1_mem + t1_off;
+                CHECK(memcmp(promoted_blob, fitq2_exp, exp_raw_sz) == 0,
+                      "P0 LIVE PROOF: promoted Tier-1 FITQ2 expert bytes are 100% bit-identical");
+                float *g_promoted = (float *)calloc(inter, sizeof(float));
+                if (g_promoted && g_exact) {
+                    eval_ftq2_matvec_exact(promoted_blob, x_in, g_promoted);
+                    float eq_cos = vec_cosine(g_exact, g_promoted, inter);
+                    CHECK(eq_cos >= 0.999999f,
+                          "P0 math equivalence: promoted Tier-1 FITQ2 output matches ground truth (cos >= 0.999999)");
+                    free(g_promoted);
                 }
-                free(g_ref_e); free(u_ref_e); free(y_ref_e);
                 q4_ecache_destroy(ec);
             }
         }
