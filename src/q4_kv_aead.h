@@ -258,6 +258,89 @@ int q4_kv_aead_open_file_verified(q4_kv_aead_session_t *sess,
                                   uint8_t **out_pt,
                                   size_t *out_pt_len);
 
+/* =========================================================================
+ * 5. Refcounted Thread-Safe Shared AEAD Box (Engine <-> HTTP <-> Disk Persistence)
+ *    Allows q4_http_server_t, q4_engine_t, prefix_cache, kv_snapshot, and
+ *    FlashAdapter-KV to share one live ephemeral key across suspend/resume
+ *    and shred every sealed file on disk instantaneously (0 ms) under one lock.
+ * ========================================================================= */
+
+typedef struct q4_kv_aead_box q4_kv_aead_box_t;
+
+typedef struct q4_kv_aead_box_snapshot_s {
+    bool              enabled;
+    bool              shredded;
+    bool              hw_crypto;
+    q4_aead_backend_t backend;
+    uint32_t          session_epoch;
+    uint64_t          shred_events;
+    uint64_t          last_shred_ns;
+    char              last_shred_reason[32];
+    uint64_t          sealed_files;
+    uint64_t          opened_files;
+    uint64_t          shred_rejected_opens;
+    uint64_t          sealed_pages;
+    uint64_t          opened_pages;
+} q4_kv_aead_box_snapshot_t;
+
+q4_kv_aead_box_t     *q4_kv_aead_box_create(bool enabled);
+q4_kv_aead_box_t     *q4_kv_aead_box_retain(q4_kv_aead_box_t *box);
+void                  q4_kv_aead_box_release(q4_kv_aead_box_t *box);
+int                   q4_kv_aead_box_set_enabled(q4_kv_aead_box_t *box, bool enabled);
+bool                  q4_kv_aead_box_is_active(const q4_kv_aead_box_t *box);
+int                   q4_kv_aead_box_shred(q4_kv_aead_box_t *box,
+                                           const char *reason,
+                                           bool rearm_fresh_session,
+                                           uint64_t *out_elapsed_ns_opt,
+                                           bool *out_did_shred_opt,
+                                           uint64_t *out_total_events_opt);
+void                  q4_kv_aead_box_get_snapshot(const q4_kv_aead_box_t *box,
+                                                  q4_kv_aead_box_snapshot_t *out);
+q4_kv_aead_session_t *q4_kv_aead_box_peek_session(q4_kv_aead_box_t *box);
+
+int q4_kv_aead_box_seal_file_atomic(q4_kv_aead_box_t *box,
+                                    const char *dst_path,
+                                    uint16_t artifact_kind,
+                                    uint64_t generation_id,
+                                    const uint8_t *aad,
+                                    size_t aad_len,
+                                    const uint8_t *pt,
+                                    size_t pt_len,
+                                    uint64_t *out_file_bytes_opt);
+
+int q4_kv_aead_box_open_file_verified(q4_kv_aead_box_t *box,
+                                      const char *src_path,
+                                      uint16_t expected_kind,
+                                      uint64_t expected_generation_id,
+                                      const uint8_t *expected_aad,
+                                      size_t expected_aad_len,
+                                      uint8_t **out_pt,
+                                      size_t *out_pt_len);
+
+int q4_kv_aead_box_seal_buf(q4_kv_aead_box_t *box,
+                            const uint8_t *aad,
+                            size_t aad_len,
+                            const uint8_t *pt,
+                            size_t len,
+                            uint8_t out_nonce[Q4_AEAD_NONCE_BYTES],
+                            uint8_t *out_ct,
+                            uint8_t out_tag[Q4_AEAD_TAG_BYTES],
+                            uint32_t *out_epoch_opt);
+
+int q4_kv_aead_box_open_buf(q4_kv_aead_box_t *box,
+                            uint32_t expected_epoch,
+                            const uint8_t nonce[Q4_AEAD_NONCE_BYTES],
+                            const uint8_t *aad,
+                            size_t aad_len,
+                            const uint8_t *ct,
+                            size_t len,
+                            const uint8_t tag[Q4_AEAD_TAG_BYTES],
+                            uint8_t *out_pt);
+
+#ifdef Q4_ENABLE_TEST_MOCKS
+void q4_kv_aead_set_mock_create_fail(bool fail);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

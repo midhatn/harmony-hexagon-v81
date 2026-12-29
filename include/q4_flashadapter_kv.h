@@ -155,9 +155,11 @@ extern "C" {
 #define Q4_FA_HKV_SPAN_WIDTH            6u      /* {0, -1, +1, +2, +3, +4} */
 #define Q4_FA_HKV_REFRESH_MIN           1u
 #define Q4_FA_HKV_REFRESH_DEFAULT       8u
-#define Q4_FA_HKV_REFRESH_MAX           8u      /* Hard fail-closed upper cap (R>8 degrades needle!) */
+#define Q4_FA_HKV_REFRESH_MAX           8u      /* Default conservative upper cap without allow_ri16 */
+#define Q4_FA_HKV_REFRESH_EXT_MAX       16u     /* Opt-in guarded R=16 upper cap (Q4_HKV_ALLOW_RI16=1) */
 #define Q4_FA_HKV_DRIFT_TAU_MIN         0.55f   /* Mandatory minimum cosine threshold when R > 1 */
 #define Q4_FA_HKV_DRIFT_TAU_DEFAULT     0.55f
+#define Q4_FA_PAGE_FLAG_AEAD_GCM        (1u << 1) /* 3,776 B tokens[] sealed via ephemeral AES-256-GCM */
 
 #define Q4_FA_IDX_PAGE_MAGIC            0x49414634u /* "4FAI" LE */
 #define Q4_FA_IDX_PAGE_TAIL_MAGIC       0x34464149u /* Distinct trailing torn-read sentinel */
@@ -438,8 +440,10 @@ typedef struct q4_fa_config_s {
      *   - idx_ram_cap_blks_per_layer: Resident R=4 blocks/layer cap when enable_idx_spill==true (0 => 32768)
      *   - idx_spill_path: Optional cold indexer spill file path (NULL => TMPDIR/q4_fa_idx_spill_*) */
     bool               hkv_select_m1p4;            /* Default false */
-    uint32_t           hkv_refresh_interval;       /* Default 1 (enabled range 2..8) */
+    uint32_t           hkv_refresh_interval;       /* Default 1 (2..8 conservative, up to 16 iff hkv_allow_ri16) */
     float              hkv_drift_cos_tau;          /* Default 0.55f (mandatory >= 0.55f when R > 1) */
+    bool               hkv_allow_ri16;             /* Default false (opt-in guarded R <= 16 via Q4_HKV_ALLOW_RI16=1) */
+    bool               hkv_stagger;                /* Default true (layer-phased refresh stagger: peak <= ceil(L/R)) */
     bool               enable_idx_spill;           /* Default false (true bounds RAM past 128K via exact FP16!) */
     uint32_t           idx_ram_cap_blks_per_layer; /* 0 => Q4_FA_IDX_SPILL_RAM_CAP_128K (32768) */
     const char        *idx_spill_path;             /* Optional backing file path */
@@ -519,10 +523,15 @@ typedef struct q4_fa_stats_s {
     bool               hkv_select_m1p4_enabled;
     uint32_t           hkv_refresh_interval;
     float              hkv_drift_cos_tau;
+    bool               hkv_allow_ri16;
+    bool               hkv_stagger_enabled;
     uint64_t           hkv_working_set_reuses;
     uint64_t           hkv_refreshes;
     uint64_t           hkv_drift_invalidations;
     uint64_t           hkv_sync_iops_runs;
+    uint64_t           aead_pages_sealed;
+    uint64_t           aead_pages_opened;
+    uint64_t           aead_auth_rejects;
     bool               idx_spill_enabled;
     bool               idx_spill_exact_fp16;   /* True when cold O_DIRECT QSAIndexer stores exact FP16 bk (HKV v0.2.0) */
     bool               idx_spill_file_open;
@@ -777,8 +786,16 @@ float q4_fa_query_cosine_512(const float a[Q4_FA_IDX_Q_FLOATS],
 
 /* Fail-closed sanitizer/validator for HKV working-set reuse policy:
  *   - Rejects unguarded reuse (requested_r > 1 && !has_drift_guard) or non-finite tau.
- *   - Clamps/validates R strictly into [1..8] and drift_tau into [0.55f, 1.0f).
+ *   - Clamps/validates R strictly into [1..8] (or [1..16] iff allow_extended_ri16==true)
+ *     and drift_tau into [0.55f, 1.0f).
  * Returns Q4_FA_OK on valid policy, Q4_FA_ERR_INVALID_ARG on unguarded/out-of-range input. */
+int q4_fa_hkv_sanitize_refresh_policy_ex(uint32_t requested_r,
+                                         float requested_drift_tau,
+                                         bool has_drift_guard,
+                                         bool allow_extended_ri16,
+                                         uint32_t *out_r,
+                                         float *out_drift_tau);
+
 int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
                                       float requested_drift_tau,
                                       bool has_drift_guard,
@@ -958,6 +975,34 @@ int q4_fa_get_page_disk_offset(q4_flashadapter_kv_t *fa,
 
 /* Test/diagnostic hook: access backing spill file fd (read-only/fault injection in tests). */
 int q4_fa_get_spill_fd(const q4_flashadapter_kv_t *fa);
+
+/* Optional zero-link-dependency AEAD page hooks for 4 KiB UFS spill encryption. */
+typedef struct q4_fa_aead_hooks_s {
+    void *ctx;
+    bool (*is_active)(void *ctx);
+    int  (*seal_buf)(void *ctx, const uint8_t *aad, size_t aad_len,
+                     const uint8_t *pt, size_t len,
+                     uint8_t out_nonce[12], uint8_t *out_ct, uint8_t out_tag[16],
+                     uint32_t *out_epoch_opt);
+    int  (*open_buf)(void *ctx, uint32_t expected_epoch, const uint8_t nonce[12],
+                     const uint8_t *aad, size_t aad_len,
+                     const uint8_t *ct, size_t len, const uint8_t tag[16],
+                     uint8_t *out_pt);
+    void (*retain)(void *ctx);
+    void (*release)(void *ctx);
+} q4_fa_aead_hooks_t;
+
+void q4_fa_set_aead_hooks(q4_flashadapter_kv_t *fa, const q4_fa_aead_hooks_t *hooks_opt);
+int  q4_fa_set_hkv_policy(q4_flashadapter_kv_t *fa,
+                          uint32_t refresh_interval,
+                          bool stagger,
+                          float drift_cos_tau,
+                          bool allow_ri16);
+void q4_fa_get_hkv_policy(const q4_flashadapter_kv_t *fa,
+                          uint32_t *out_refresh_interval,
+                          bool *out_stagger,
+                          float *out_drift_cos_tau,
+                          bool *out_allow_ri16);
 
 void q4_fa_get_stats(const q4_flashadapter_kv_t *fa, q4_fa_stats_t *out_stats);
 

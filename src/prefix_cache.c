@@ -137,10 +137,65 @@ struct q4_prefix_cache {
     uint64_t            stat_restore_zero_heap_hits;
     /* #1689 D6c (nefon v0.5.1): 4-slot DFlash2 warm sliding KV ring LRU cache (~10 MiB/slot) */
     q4_df2_kv_ring_cache_t *df2_ring_cache;
+    /* v4.2 (#326): Optional zero-link-dep ephemeral AEAD hooks for at-rest .q4pc/.q4state */
+    q4_aead_file_hooks_t aead_hooks;
+    bool                 has_aead_hooks;
     uint64_t            last_ts_ns;
     _Atomic uint64_t    tmp_seq;
     pthread_mutex_t     mu;
 };
+
+static void pc_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0u) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0u; i < len; ++i) p[i] = 0u;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
+static inline uint32_t pc_rd_u32_le(const uint8_t p[4]) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) |
+           ((uint32_t)p[3] << 24u);
+}
+
+static int pc_pread_exact(int fd, void *buf, size_t n, uint64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0u;
+    while (done < n) {
+        ssize_t r = pread(fd, p + done, n - done, (off_t)(off + (uint64_t)done));
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+static void pc_aead_hooks_snap_locked(const q4_prefix_cache_t *pc,
+                                      q4_aead_file_hooks_t *out,
+                                      bool *out_has) {
+    memset(out, 0, sizeof(*out));
+    *out_has = false;
+    if (pc && pc->has_aead_hooks) {
+        *out     = pc->aead_hooks;
+        *out_has = true;
+        if (out->retain && out->ctx) out->retain(out->ctx);
+    }
+}
+
+static void pc_aead_hooks_release_snap(q4_aead_file_hooks_t *h, bool has) {
+    if (has && h && h->release && h->ctx) {
+        h->release(h->ctx);
+    }
+}
+
+static bool pc_aead_hooks_is_active(const q4_aead_file_hooks_t *h, bool has) {
+    return has && h && h->is_active && h->seal_file_atomic && h->is_active(h->ctx);
+}
 
 static inline bool pc_u64_fits_size(uint64_t v) {
 #if SIZE_MAX < UINT64_MAX
@@ -149,6 +204,48 @@ static inline bool pc_u64_fits_size(uint64_t v) {
     (void)v;
     return true;
 #endif
+}
+
+static uint8_t *pc_serialize_state_image(const q4_pc_hdr_t *h,
+                                         const int32_t *tokens,
+                                         uint32_t n_tokens,
+                                         const q4_prefix_state_t *st,
+                                         bool pad_v2_4k,
+                                         size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!h || !st || !out_len) return NULL;
+    uint64_t raw_sz = 0ULL;
+    const uint64_t tok_bytes = (uint64_t)n_tokens * (uint64_t)sizeof(int32_t);
+    const uint64_t secs[6] = {
+        tok_bytes, st->kv_bytes, st->gdn_s_bytes,
+        st->gdn_conv_bytes, st->ple_conv_bytes, st->aux_bytes
+    };
+    raw_sz = (uint64_t)sizeof(*h);
+    for (int i = 0; i < 6; ++i) {
+        if (secs[i] > UINT64_MAX - raw_sz) return NULL;
+        raw_sz += secs[i];
+    }
+    uint64_t total_sz = raw_sz;
+    if (pad_v2_4k) {
+        if (raw_sz > UINT64_MAX - (uint64_t)(Q4_STATE_V2_ALIGN - 1u)) return NULL;
+        total_sz = (raw_sz + (uint64_t)(Q4_STATE_V2_ALIGN - 1u)) & ~((uint64_t)(Q4_STATE_V2_ALIGN - 1u));
+    }
+    if (!pc_u64_fits_size(total_sz)) return NULL;
+    uint8_t *buf = (uint8_t *)malloc((size_t)total_sz);
+    if (!buf) return NULL;
+    size_t off = 0u;
+    memcpy(buf + off, h, sizeof(*h)); off += sizeof(*h);
+    if (tok_bytes > 0ULL && tokens) { memcpy(buf + off, tokens, (size_t)tok_bytes); off += (size_t)tok_bytes; }
+    if (st->kv_bytes > 0ULL)       { memcpy(buf + off, st->kv_data, (size_t)st->kv_bytes); off += (size_t)st->kv_bytes; }
+    if (st->gdn_s_bytes > 0ULL)    { memcpy(buf + off, st->gdn_s_data, (size_t)st->gdn_s_bytes); off += (size_t)st->gdn_s_bytes; }
+    if (st->gdn_conv_bytes > 0ULL) { memcpy(buf + off, st->gdn_conv_data, (size_t)st->gdn_conv_bytes); off += (size_t)st->gdn_conv_bytes; }
+    if (st->ple_conv_bytes > 0ULL) { memcpy(buf + off, st->ple_conv_data, (size_t)st->ple_conv_bytes); off += (size_t)st->ple_conv_bytes; }
+    if (st->aux_bytes > 0ULL)      { memcpy(buf + off, st->aux_data, (size_t)st->aux_bytes); off += (size_t)st->aux_bytes; }
+    if ((size_t)total_sz > off) {
+        memset(buf + off, 0, (size_t)total_sz - off);
+    }
+    *out_len = (size_t)total_sz;
+    return buf;
 }
 
 static inline bool pc_u64_add_checked(uint64_t a, uint64_t b, uint64_t *out) {
@@ -2238,11 +2335,44 @@ q4_prefix_cache_t *q4_prefix_cache_open(const char *dir_path,
                                    (uint8_t)Q4_TOP_K_EXPERTS, (uint8_t)Q4_TOP_K_EXPERTS, Q4_MOE_CAL_OFF);
 }
 
+void q4_prefix_cache_set_aead_hooks(q4_prefix_cache_t *pc,
+                                    const q4_aead_file_hooks_t *hooks_opt) {
+    if (!pc) return;
+    q4_aead_file_hooks_t old_hooks;
+    bool had_old = false;
+    memset(&old_hooks, 0, sizeof(old_hooks));
+
+    q4_aead_file_hooks_t new_hooks;
+    bool has_new = (hooks_opt != NULL && hooks_opt->is_active != NULL &&
+                    hooks_opt->seal_file_atomic != NULL &&
+                    hooks_opt->open_file_verified != NULL);
+    memset(&new_hooks, 0, sizeof(new_hooks));
+    if (has_new) {
+        new_hooks = *hooks_opt;
+        if (new_hooks.retain && new_hooks.ctx) new_hooks.retain(new_hooks.ctx);
+    }
+
+    pthread_mutex_lock(&pc->mu);
+    had_old            = pc->has_aead_hooks;
+    old_hooks          = pc->aead_hooks;
+    pc->has_aead_hooks = has_new;
+    pc->aead_hooks     = new_hooks;
+    pthread_mutex_unlock(&pc->mu);
+
+    if (had_old && old_hooks.release && old_hooks.ctx) {
+        old_hooks.release(old_hooks.ctx);
+    }
+}
+
 void q4_prefix_cache_close(q4_prefix_cache_t *pc) {
     if (!pc) return;
     (void)ram_evict_all_locked(pc, false);
     q4_df2_ring_cache_destroy(pc->df2_ring_cache);
     pc->df2_ring_cache = NULL;
+    if (pc->has_aead_hooks && pc->aead_hooks.release && pc->aead_hooks.ctx) {
+        pc->aead_hooks.release(pc->aead_hooks.ctx);
+    }
+    pc->has_aead_hooks = false;
     free(pc->entries);
     pthread_mutex_destroy(&pc->mu);
     free(pc);
@@ -2253,7 +2383,9 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
                         q4_pc_anchor_kind_t anchor_kind,
                         const q4_prefix_state_t *state_const,
                         q4_prefix_state_t *state_move,
-                        bool ram_only_override) {
+                        bool ram_only_override,
+                        uint32_t prev_restored_pos,
+                        bool force_disk_resave) {
     const q4_prefix_state_t *state = state_move ? (const q4_prefix_state_t *)state_move : state_const;
     if (!pc || !tokens || n_tokens == 0 || !state) {
         if (state_move) q4_prefix_state_free(state_move);
@@ -2278,7 +2410,7 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
         return -1;
     }
 
-    const bool skip_disk = ram_only_override || pc->ram_only_mode || pc->dir[0] == '\0';
+    const bool skip_disk_base = ram_only_override || pc->ram_only_mode || pc->dir[0] == '\0';
     uint8_t prefix_sha[32];
     q4_sha256(tokens, (size_t)n_tokens * sizeof(int32_t), prefix_sha);
 
@@ -2287,55 +2419,12 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
     norm_ng[1] = (n_tokens >= 2u) ? tokens[n_tokens - 2u] : state->ngram_window[1];
     norm_ng[2] = tokens[n_tokens - 1u];
 
-    if (skip_disk) {
-        /* Wave-15B RAM-only L1 save (0 B flash wear for POST /api/prewarm & RAM-only caches!) */
-        pthread_mutex_lock(&pc->mu);
-        uint64_t ts = pc_next_ts_locked(pc);
-        uint8_t sr_r = state->moe_top_k ? state->moe_top_k : pc->moe_top_k;
-        uint8_t sk_r = state->moe_k_train ? state->moe_k_train : pc->moe_k_train;
-        uint8_t sc_r = state->moe_top_k ? state->moe_norm_cal : pc->moe_norm_cal;
-        /* #1689 D6c: bind DFlash2 KV ring to current identity under pc->mu before state_move transfer */
-        if (pc->df2_ring_cache && state->df_ctx_len > 0u &&
-            state->aux_data && state->aux_bytes > 0ULL &&
-            pc_u64_fits_size(state->aux_bytes)) {
-            uint8_t df2_key[32];
-            pc_df2_ring_bind_key(pc->model_fp, prefix_sha, df2_key);
-            (void)q4_df2_ring_cache_put(pc->df2_ring_cache, df2_key, n_tokens,
-                                        state->df_ctx_len, state->df_epoch,
-                                        state->aux_data, (size_t)state->aux_bytes);
-        }
-        if (pc->ram_max_slots > 0u) {
-            if (state_move) {
-                memcpy(state_move->ngram_window, norm_ng, sizeof(norm_ng));
-                state_move->moe_top_k    = sr_r ? sr_r : (uint8_t)Q4_TOP_K_EXPERTS;
-                state_move->moe_k_train  = sk_r ? sk_r : (uint8_t)Q4_TOP_K_EXPERTS;
-                state_move->moe_norm_cal = sc_r;
-                ram_put_common_locked(pc, tokens, n_tokens, prefix_sha,
-                                      (uint8_t)anchor_kind, NULL, state_move, ts);
-            } else {
-                q4_prefix_state_t norm_st = *state;
-                memcpy(norm_st.ngram_window, norm_ng, sizeof(norm_ng));
-                norm_st.moe_top_k    = sr_r ? sr_r : (uint8_t)Q4_TOP_K_EXPERTS;
-                norm_st.moe_k_train  = sk_r ? sk_r : (uint8_t)Q4_TOP_K_EXPERTS;
-                norm_st.moe_norm_cal = sc_r;
-                ram_put_common_locked(pc, tokens, n_tokens, prefix_sha,
-                                      (uint8_t)anchor_kind, &norm_st, NULL, ts);
-            }
-        } else if (state_move) {
-            q4_prefix_state_free(state_move);
-        }
-        pc->stat_saves++;
-        if (anchor_kind == Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_saves++;
-        if (anchor_kind == Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_saves++;
-        if (anchor_kind == Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_saves++;
-        pthread_mutex_unlock(&pc->mu);
-        return 0;
-    }
-
-    /* Snapshot mutable cache policy & identity atomically under pc->mu (TSan-clean!). */
+    /* Snapshot mutable cache policy, identity & AEAD hooks atomically under pc->mu (TSan-clean!). */
     uint8_t snap_model_fp[32];
     q4_cache_identity_t snap_identity;
     memset(&snap_identity, 0, sizeof(snap_identity));
+    q4_aead_file_hooks_t snap_aead;
+    bool snap_has_aead = false;
 
     pthread_mutex_lock(&pc->mu);
     memcpy(snap_model_fp, pc->model_fp, 32u);
@@ -2347,15 +2436,22 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
     const q4_gdn_state_q8_mode_t snap_gdn_q8_mode = pc->gdn_q8_mode;
     const uint64_t snap_max_disk_bytes            = pc->max_disk_bytes;
     const uint64_t created_ns                     = pc_next_ts_locked(pc);
+    pc_aead_hooks_snap_locked(pc, &snap_aead, &snap_has_aead);
     pthread_mutex_unlock(&pc->mu);
 
-    uint8_t sr = state->moe_top_k ? state->moe_top_k : snap_moe_top_k;
-    uint8_t sk = state->moe_k_train ? state->moe_k_train : snap_moe_k_train;
-    uint8_t sc = state->moe_top_k ? state->moe_norm_cal : snap_moe_norm_cal;
+    const bool aead_active = !skip_disk_base && pc_aead_hooks_is_active(&snap_aead, snap_has_aead);
 
-    /* v4.2 (MobiInfer#760): Zero-I/O over-budget pre-reject BEFORE GDN compaction,
-     * SHA-256 hashing, or opening any file when a single entry exceeds max_disk_bytes! */
-    if (snap_max_disk_bytes > 0ULL) {
+    /* v4.2 (#326 Bullet 3): Gate adaptive disk resave strictly on disk-backed saves when
+     * n_tokens > prev_restored_pos and !force_disk_resave (exempting #1492 multi-turn
+     * <think> continuations & RAM-only/RAM-LRU caches!). */
+    const bool skip_disk_delta = !skip_disk_base && !force_disk_resave &&
+                                 prev_restored_pos > 0u && n_tokens > prev_restored_pos &&
+                                 !q4_prefix_should_resave_disk(n_tokens, prev_restored_pos, (uint8_t)anchor_kind);
+
+    /* v4.2 (MobiInfer#760 + #326 Bullet 3): Zero-I/O over-budget pre-reject skips ONLY disk
+     * persistence while STILL allowing RAM-LRU and DFlash2 ring cache updates! */
+    bool skip_disk_budget = false;
+    if (!skip_disk_base && !skip_disk_delta && snap_max_disk_bytes > 0ULL) {
         q4_prefix_state_t proj_st = *state;
         if (anchor_kind == Q4_PC_ANCHOR_COARSE &&
             snap_gdn_q8_mode != Q4_GDN_Q8_OFF &&
@@ -2370,25 +2466,95 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
         }
         uint64_t proj_raw = 0ULL;
         if (!pc_state_sizes_valid(n_tokens, &proj_st, &proj_raw)) {
+            pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
             if (state_move) q4_prefix_state_free(state_move);
             return -1;
         }
         uint64_t proj_fsz = proj_raw;
         if (pc->state_v2_mode) {
             if (proj_raw > UINT64_MAX - (uint64_t)(Q4_STATE_V2_ALIGN - 1u)) {
+                pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
                 if (state_move) q4_prefix_state_free(state_move);
                 return -1;
             }
             proj_fsz = pc_align_up_4k(proj_raw);
         }
+        if (aead_active) {
+            if (proj_fsz > UINT64_MAX - (uint64_t)Q4_AEAD_HOOK_HDR_BYTES) {
+                pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+                if (state_move) q4_prefix_state_free(state_move);
+                return -1;
+            }
+            proj_fsz += (uint64_t)Q4_AEAD_HOOK_HDR_BYTES;
+        }
         if (proj_fsz > snap_max_disk_bytes) {
-            pthread_mutex_lock(&pc->mu);
-            pc->stat_disk_saves_skipped_budget++;
-            pthread_mutex_unlock(&pc->mu);
-            if (state_move) q4_prefix_state_free(state_move);
-            return -1;
+            skip_disk_budget = true;
         }
     }
+
+    if (skip_disk_base || skip_disk_delta || skip_disk_budget) {
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+        pthread_mutex_lock(&pc->mu);
+        if (skip_disk_delta)  pc->stat_disk_saves_skipped_delta++;
+        if (skip_disk_budget) pc->stat_disk_saves_skipped_budget++;
+
+        const bool still_same_id = skip_disk_base ||
+            ((pc->has_identity == snap_has_identity) &&
+             q4_lc_ct_memeq(pc->model_fp, snap_model_fp, 32u) &&
+             (!snap_has_identity || q4_cache_identity_equal(&snap_identity, &pc->identity)));
+        bool stored_df2 = false;
+        bool stored_ram = false;
+        uint8_t sr_r = state->moe_top_k ? state->moe_top_k : pc->moe_top_k;
+        uint8_t sk_r = state->moe_k_train ? state->moe_k_train : pc->moe_k_train;
+        uint8_t sc_r = state->moe_top_k ? state->moe_norm_cal : pc->moe_norm_cal;
+        if (still_same_id && pc->df2_ring_cache && state->df_ctx_len > 0u &&
+            state->aux_data && state->aux_bytes > 0ULL &&
+            pc_u64_fits_size(state->aux_bytes)) {
+            uint8_t df2_key[32];
+            pc_df2_ring_bind_key(pc->model_fp, prefix_sha, df2_key);
+            if (q4_df2_ring_cache_put(pc->df2_ring_cache, df2_key, n_tokens,
+                                      state->df_ctx_len, state->df_epoch,
+                                      state->aux_data, (size_t)state->aux_bytes) == 0) {
+                stored_df2 = true;
+            }
+        }
+        if (still_same_id && pc->ram_max_slots > 0u) {
+            if (state_move) {
+                memcpy(state_move->ngram_window, norm_ng, sizeof(norm_ng));
+                state_move->moe_top_k    = sr_r ? sr_r : (uint8_t)Q4_TOP_K_EXPERTS;
+                state_move->moe_k_train  = sk_r ? sk_r : (uint8_t)Q4_TOP_K_EXPERTS;
+                state_move->moe_norm_cal = sc_r;
+                ram_put_common_locked(pc, tokens, n_tokens, prefix_sha,
+                                      (uint8_t)anchor_kind, NULL, state_move, created_ns);
+            } else {
+                q4_prefix_state_t norm_st = *state;
+                memcpy(norm_st.ngram_window, norm_ng, sizeof(norm_ng));
+                norm_st.moe_top_k    = sr_r ? sr_r : (uint8_t)Q4_TOP_K_EXPERTS;
+                norm_st.moe_k_train  = sk_r ? sk_r : (uint8_t)Q4_TOP_K_EXPERTS;
+                norm_st.moe_norm_cal = sc_r;
+                ram_put_common_locked(pc, tokens, n_tokens, prefix_sha,
+                                      (uint8_t)anchor_kind, &norm_st, NULL, created_ns);
+            }
+            stored_ram = true;
+        } else if (state_move) {
+            q4_prefix_state_free(state_move);
+        }
+        if (skip_disk_base || stored_ram || stored_df2) {
+            pc->stat_saves++;
+            if (anchor_kind == Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_saves++;
+            if (anchor_kind == Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_saves++;
+            if (anchor_kind == Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_saves++;
+            pthread_mutex_unlock(&pc->mu);
+            return 0;
+        }
+        pthread_mutex_unlock(&pc->mu);
+        /* Preserve fail-closed -1 return when disk budget rejected a save with no RAM/DF2 tier */
+        return skip_disk_budget ? -1 : 0;
+    }
+
+    uint8_t sr = state->moe_top_k ? state->moe_top_k : snap_moe_top_k;
+    uint8_t sk = state->moe_k_train ? state->moe_k_train : snap_moe_k_train;
+    uint8_t sc = state->moe_top_k ? state->moe_norm_cal : snap_moe_norm_cal;
 
     /* #1718 EG-B10: Persist Q4_PC_ANCHOR_COARSE snapshots with EG-B8 q8_0 GDN (~15.94 MiB vs 60 MiB)
      * on BOTH disk and RAM unless caller explicitly forced --no-gdn-state-q8 (Q4_GDN_Q8_OFF). */
@@ -2428,6 +2594,7 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
 
     uint64_t raw_fsz = 0ULL;
     if (!pc_state_sizes_valid(n_tokens, disk_state, &raw_fsz)) {
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
         free(tmp_q8_gdn);
         if (state_move) q4_prefix_state_free(state_move);
         return -1;
@@ -2470,6 +2637,7 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
     if (q4_lc_seal_hdr_4096(&h, SIZE_MAX,
                             snap_has_identity ? &snap_identity : NULL,
                             payload_stream_sha) != 0) {
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
         free(tmp_q8_gdn);
         if (state_move) q4_prefix_state_free(state_move);
         return -1;
@@ -2499,47 +2667,73 @@ static int pc_save_impl(q4_prefix_cache_t *pc,
     int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%llu",
                       final_path, (int)getpid(), (unsigned long long)tseq);
     if (fn <= 0 || (size_t)fn >= sizeof(final_path) || tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
         free(tmp_q8_gdn);
         if (state_move) q4_prefix_state_free(state_move);
         return -1;
     }
 
     uint64_t fsz = 0ULL;
-    int rc;
-    if (pc->state_v2_mode) {
-        rc = pc_write_v2_odirect(tmp_path, &h, tokens, n_tokens, disk_state, &fsz);
-    } else {
-        int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) {
+    int rc = -1;
+    if (aead_active) {
+        size_t img_len = 0u;
+        uint8_t *img = pc_serialize_state_image(&h, tokens, n_tokens, disk_state,
+                                                pc->state_v2_mode, &img_len);
+        if (img) {
+            uint8_t aad64[64];
+            memcpy(aad64, h.model_fp_sha256, 32u);
+            memcpy(aad64 + 32u, h.prefix_sha256, 32u);
+            const uint16_t akind_aead = pc->state_v2_mode ? Q4_AEAD_HOOK_KIND_Q4STATE
+                                                          : Q4_AEAD_HOOK_KIND_Q4PC;
+            rc = snap_aead.seal_file_atomic(snap_aead.ctx, final_path, akind_aead,
+                                            (uint64_t)n_tokens, aad64, sizeof(aad64),
+                                            img, img_len, &fsz);
+            pc_secure_zero(img, img_len);
+            free(img);
+        }
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+        if (rc != 0) {
             free(tmp_q8_gdn);
             if (state_move) q4_prefix_state_free(state_move);
             return -1;
         }
-        rc = fchmod(fd, 0600);
-        if (rc == 0) rc = write_all_fd(fd, &h, sizeof(h));
-        if (rc == 0) rc = write_all_fd(fd, tokens, (size_t)n_tokens * sizeof(int32_t));
-        if (rc == 0 && disk_state->kv_bytes)       rc = write_all_fd(fd, disk_state->kv_data, (size_t)disk_state->kv_bytes);
-        if (rc == 0 && disk_state->gdn_s_bytes)    rc = write_all_fd(fd, disk_state->gdn_s_data, (size_t)disk_state->gdn_s_bytes);
-        if (rc == 0 && disk_state->gdn_conv_bytes) rc = write_all_fd(fd, disk_state->gdn_conv_data, (size_t)disk_state->gdn_conv_bytes);
-        if (rc == 0 && disk_state->ple_conv_bytes) rc = write_all_fd(fd, disk_state->ple_conv_data, (size_t)disk_state->ple_conv_bytes);
-        if (rc == 0 && disk_state->aux_bytes)      rc = write_all_fd(fd, disk_state->aux_data, (size_t)disk_state->aux_bytes);
-        if (rc == 0 && fsync(fd) != 0) rc = -1;
+    } else {
+        pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+        if (pc->state_v2_mode) {
+            rc = pc_write_v2_odirect(tmp_path, &h, tokens, n_tokens, disk_state, &fsz);
+        } else {
+            int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                free(tmp_q8_gdn);
+                if (state_move) q4_prefix_state_free(state_move);
+                return -1;
+            }
+            rc = fchmod(fd, 0600);
+            if (rc == 0) rc = write_all_fd(fd, &h, sizeof(h));
+            if (rc == 0) rc = write_all_fd(fd, tokens, (size_t)n_tokens * sizeof(int32_t));
+            if (rc == 0 && disk_state->kv_bytes)       rc = write_all_fd(fd, disk_state->kv_data, (size_t)disk_state->kv_bytes);
+            if (rc == 0 && disk_state->gdn_s_bytes)    rc = write_all_fd(fd, disk_state->gdn_s_data, (size_t)disk_state->gdn_s_bytes);
+            if (rc == 0 && disk_state->gdn_conv_bytes) rc = write_all_fd(fd, disk_state->gdn_conv_data, (size_t)disk_state->gdn_conv_bytes);
+            if (rc == 0 && disk_state->ple_conv_bytes) rc = write_all_fd(fd, disk_state->ple_conv_data, (size_t)disk_state->ple_conv_bytes);
+            if (rc == 0 && disk_state->aux_bytes)      rc = write_all_fd(fd, disk_state->aux_data, (size_t)disk_state->aux_bytes);
+            if (rc == 0 && fsync(fd) != 0) rc = -1;
 #ifdef POSIX_FADV_DONTNEED
-        if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (rc == 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-        if (close(fd) != 0) rc = -1;
-        fsz = raw_fsz;
+            if (close(fd) != 0) rc = -1;
+            fsz = raw_fsz;
+        }
+        if (rc == 0 && pc_dst_is_symlink(final_path)) {
+            rc = -1;
+        }
+        if (rc != 0 || rename(tmp_path, final_path) != 0) {
+            (void)unlink(tmp_path);
+            free(tmp_q8_gdn);
+            if (state_move) q4_prefix_state_free(state_move);
+            return -1;
+        }
+        pc_fsync_dir(pc->dir);
     }
-    if (rc == 0 && pc_dst_is_symlink(final_path)) {
-        rc = -1;
-    }
-    if (rc != 0 || rename(tmp_path, final_path) != 0) {
-        (void)unlink(tmp_path);
-        free(tmp_q8_gdn);
-        if (state_move) q4_prefix_state_free(state_move);
-        return -1;
-    }
-    pc_fsync_dir(pc->dir);
 
     pthread_mutex_lock(&pc->mu);
     if (disk_q8_saved > 0ULL) {
@@ -2604,28 +2798,38 @@ int q4_prefix_cache_save(q4_prefix_cache_t *pc,
                          const int32_t *tokens, uint32_t n_tokens,
                          q4_pc_anchor_kind_t anchor_kind,
                          const q4_prefix_state_t *state) {
-    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, state, NULL, false);
+    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, state, NULL, false, 0u, false);
 }
 
 int q4_prefix_cache_save_move(q4_prefix_cache_t *pc,
                               const int32_t *tokens, uint32_t n_tokens,
                               q4_pc_anchor_kind_t anchor_kind,
                               q4_prefix_state_t *state) {
-    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, NULL, state, false);
+    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, NULL, state, false, 0u, false);
+}
+
+int q4_prefix_cache_save_move_ex(q4_prefix_cache_t *pc,
+                                 const int32_t *tokens, uint32_t n_tokens,
+                                 q4_pc_anchor_kind_t anchor_kind,
+                                 q4_prefix_state_t *state,
+                                 uint32_t prev_restored_pos,
+                                 bool force_disk_resave) {
+    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, NULL, state, false,
+                        prev_restored_pos, force_disk_resave);
 }
 
 int q4_prefix_cache_save_ram_only(q4_prefix_cache_t *pc,
                                   const int32_t *tokens, uint32_t n_tokens,
                                   q4_pc_anchor_kind_t anchor_kind,
                                   const q4_prefix_state_t *state) {
-    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, state, NULL, true);
+    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, state, NULL, true, 0u, false);
 }
 
 int q4_prefix_cache_save_move_ram_only(q4_prefix_cache_t *pc,
                                        const int32_t *tokens, uint32_t n_tokens,
                                        q4_pc_anchor_kind_t anchor_kind,
                                        q4_prefix_state_t *state) {
-    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, NULL, state, true);
+    return pc_save_impl(pc, tokens, n_tokens, anchor_kind, NULL, state, true, 0u, false);
 }
 
 bool q4_prefix_cache_has_exact(q4_prefix_cache_t *pc,
@@ -2988,6 +3192,9 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
     if (snap_has_id) snap_id = pc->identity;
     uint8_t        snap_model_fp[32];
     memcpy(snap_model_fp, pc->model_fp, 32u);
+    q4_aead_file_hooks_t snap_aead;
+    bool snap_has_aead = false;
+    pc_aead_hooks_snap_locked(pc, &snap_aead, &snap_has_aead);
 
     q4_pc_hdr_t h;
     uint8_t want_stream_sha[32];
@@ -2998,11 +3205,135 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
     bool data_ok = false;
     bool file_missing = false;
     bool hashes_verified = false;
+    bool visitor_aborted = false;
+
+    /* Peek first 4 bytes to detect Q4AE encrypted container (works for both v1 .q4pc & v2 .q4state
+     * and both visitor & owned-state load modes; zero file-backed mmap -> 0 SIGBUS!). */
+    {
+        int pfd = open(match_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        uint8_t magic4[4] = {0, 0, 0, 0};
+        bool is_q4ae = false;
+        if (pfd >= 0) {
+            if (pc_pread_exact(pfd, magic4, 4u, 0ULL) == 0 &&
+                pc_rd_u32_le(magic4) == Q4_AEAD_MAGIC_LE) {
+                is_q4ae = true;
+            }
+            close(pfd);
+        }
+        if (is_q4ae) {
+            pthread_mutex_unlock(&pc->mu);
+            uint8_t *pt = NULL;
+            size_t pt_len = 0u;
+            int orc = -1;
+            if (snap_has_aead && snap_aead.open_file_verified) {
+                uint8_t aad64[64];
+                memcpy(aad64, snap_model_fp, 32u);
+                memcpy(aad64 + 32u, match_hash, 32u);
+                const uint16_t akind_aead = state_v2_mode ? Q4_AEAD_HOOK_KIND_Q4STATE
+                                                          : Q4_AEAD_HOOK_KIND_Q4PC;
+                orc = snap_aead.open_file_verified(snap_aead.ctx, match_path, akind_aead,
+                                                   (uint64_t)match_len, aad64, sizeof(aad64),
+                                                   &pt, &pt_len);
+            }
+            pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
+            if (orc != 0 || !pt || pt_len < sizeof(q4_pc_hdr_t)) {
+                if (pt) { pc_secure_zero(pt, pt_len); free(pt); }
+                pthread_mutex_lock(&pc->mu);
+                pc->stat_corrupt_rejected++;
+                pthread_mutex_unlock(&pc->mu);
+                return 0;
+            }
+            memcpy(&h, pt, sizeof(h));
+            bool hdr_v2 = false;
+            uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
+            bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)pt_len, true, &hdr_v2) &&
+                          (hdr_v2 == state_v2_mode) &&
+                          h.n_tokens == match_len &&
+                          q4_lc_ct_memeq(h.model_fp_sha256, snap_model_fp, 32u) &&
+                          q4_lc_ct_memeq(h.prefix_sha256, match_hash, 32u) &&
+                          pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal) &&
+                          q4_lc_verify_hdr_4096(&h, SIZE_MAX,
+                                                snap_has_id ? &snap_id : NULL,
+                                                want_stream_sha);
+            if (hdr_ok && memcmp(pt + sizeof(h), tokens, (size_t)tok_bytes) == 0) {
+                const int32_t *mtoks = (const int32_t *)(const void *)(pt + sizeof(h));
+                q4_prefix_state_t view;
+                memset(&view, 0, sizeof(view));
+                view.kv_format       = h.kv_format;
+                view.gdn_state_dtype = h.gdn_state_dtype;
+                view.seq_len         = h.seq_len;
+                view.mtp_seq_len     = h.mtp_seq_len;
+                view.df_ctx_len      = h.df_ctx_len;
+                view.df_epoch        = h.df_epoch;
+                memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                view.has_rng         = (h.has_rng != 0u);
+                if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                view.moe_norm_cal    = h.moe_norm_cal;
+                uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
+                if (h.kv_bytes)       { view.kv_data       = pt + off; view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
+                if (h.gdn_s_bytes)    { view.gdn_s_data    = pt + off; view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
+                if (h.gdn_conv_bytes) { view.gdn_conv_data = pt + off; view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
+                if (h.ple_conv_bytes) { view.ple_conv_data = pt + off; view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
+                if (h.aux_bytes)      { view.aux_data      = pt + off; view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
+                bool pad_ok = true;
+                if (state_v2_mode) {
+                    const size_t pad_bytes = (pt_len >= (size_t)off) ? (pt_len - (size_t)off) : 0u;
+                    pad_ok = (off <= (uint64_t)pt_len) &&
+                             (pad_bytes < (size_t)Q4_STATE_V2_ALIGN) &&
+                             (pad_bytes == 0u || lc_is_all_zero(pt + off, pad_bytes));
+                }
+                uint8_t got_dig[32], got_stream[32];
+                if (pad_ok) {
+                    pc_compute_both_payload_digests(mtoks, h.n_tokens, &view, got_dig, got_stream);
+                }
+                if (pad_ok &&
+                    q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
+                    q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
+                    if (visit_fn != NULL && snap_ram_slots == 0u) {
+                        int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
+                        pc_secure_zero(pt, pt_len);
+                        free(pt);
+                        if (vrc != 0) return 0;
+                        pthread_mutex_lock(&pc->mu);
+                        uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+                        if (cur_idx != UINT32_MAX) {
+                            pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
+                        }
+                        pc->stat_hits++;
+                        pc->stat_restore_zero_heap_hits++;
+                        if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
+                        if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
+                        if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
+                        pthread_mutex_unlock(&pc->mu);
+                        if (out_matched_len) *out_matched_len = h.n_tokens;
+                        if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
+                        if (out_from_ram)    *out_from_ram    = false;
+                        return 1;
+                    }
+                    if (pc_state_clone(&view, &tmp) == 0) {
+                        data_ok = true;
+                    }
+                }
+            }
+            pc_secure_zero(pt, pt_len);
+            free(pt);
+            if (!data_ok) {
+                q4_prefix_state_free(&tmp);
+                pthread_mutex_lock(&pc->mu);
+                pc->stat_corrupt_rejected++;
+                pthread_mutex_unlock(&pc->mu);
+                return 0;
+            }
+            goto pc_disk_loaded;
+        }
+    }
+    pc_aead_hooks_release_snap(&snap_aead, snap_has_aead);
 
     if (state_v2_mode) {
-        /* v4.2 (MobiInfer#760/#644): Zero-heap mmap(MAP_PRIVATE) + MADV_SEQUENTIAL +
-         * single-pass dual SHA-256 visitor for .q4state v2 when not promoting to RAM LRU
-         * (eliminates 80-250 MiB transient malloc spike -> 0 B payload heap, <= 10 MiB!). */
+        /* v4.2 (#326 Bullet 6.2): SIGBUS-immune bounded-stripe pread() single-pass visitor
+         * for .q4state v2 when not promoting to RAM LRU (immune to concurrent truncate / EIO!). */
         if (visit_fn != NULL && snap_ram_slots == 0u) {
             int mfd = open(match_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (mfd < 0) {
@@ -3015,94 +3346,121 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
             if (fstat(mfd, &mst) == 0 && S_ISREG(mst.st_mode) &&
                 mst.st_size >= (off_t)sizeof(q4_pc_hdr_t) &&
                 pc_u64_fits_size((uint64_t)mst.st_size)) {
-                size_t map_sz = (size_t)mst.st_size;
-                void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, mfd, 0);
-                if (mapped != MAP_FAILED) {
-#ifdef MADV_SEQUENTIAL
-                    (void)madvise(mapped, map_sz, MADV_SEQUENTIAL);
-#endif
-                    const uint8_t *base = (const uint8_t *)mapped;
-                    memcpy(&h, base, sizeof(h));
-                    bool hdr_v2 = false;
-                    uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
-                    bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)map_sz, true, &hdr_v2) &&
-                                  hdr_v2 &&
-                                  h.n_tokens == match_len &&
-                                  q4_lc_ct_memeq(h.model_fp_sha256, snap_model_fp, 32u) &&
-                                  q4_lc_ct_memeq(h.prefix_sha256, match_hash, 32u) &&
-                                  pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal) &&
-                                  q4_lc_verify_hdr_4096(&h, SIZE_MAX,
-                                                        snap_has_id ? &snap_id : NULL,
-                                                        want_stream_sha);
-                    if (hdr_ok) {
-                        const int32_t *mtoks = (const int32_t *)(const void *)(base + sizeof(h));
-                        if (memcmp(mtoks, tokens, (size_t)tok_bytes) == 0) {
-                            q4_prefix_state_t view;
-                            memset(&view, 0, sizeof(view));
-                            view.kv_format       = h.kv_format;
-                            view.gdn_state_dtype = h.gdn_state_dtype;
-                            view.seq_len         = h.seq_len;
-                            view.mtp_seq_len     = h.mtp_seq_len;
-                            view.df_ctx_len      = h.df_ctx_len;
-                            view.df_epoch        = h.df_epoch;
-                            memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
-                            view.has_rng         = (h.has_rng != 0u);
-                            if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
-                            view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
-                            view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
-                            view.moe_norm_cal    = h.moe_norm_cal;
-                            uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
-                            if (h.kv_bytes)       { view.kv_data       = (uint8_t *)(uintptr_t)(base + off); view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
-                            if (h.gdn_s_bytes)    { view.gdn_s_data    = (uint8_t *)(uintptr_t)(base + off); view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
-                            if (h.gdn_conv_bytes) { view.gdn_conv_data = (uint8_t *)(uintptr_t)(base + off); view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
-                            if (h.ple_conv_bytes) { view.ple_conv_data = (uint8_t *)(uintptr_t)(base + off); view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
-                            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
-                            const size_t pad_bytes = (map_sz >= (size_t)off) ? (map_sz - (size_t)off) : 0u;
-                            bool pad_ok = (off <= (uint64_t)map_sz) &&
-                                          (pad_bytes < (size_t)Q4_STATE_V2_ALIGN) &&
-                                          (pad_bytes == 0u || lc_is_all_zero(base + off, pad_bytes));
-                            uint8_t got_dig[32], got_stream[32];
-                            if (pad_ok) {
-                                pc_compute_both_payload_digests(mtoks, h.n_tokens, &view,
-                                                                got_dig, got_stream);
+                const uint64_t fsz = (uint64_t)mst.st_size;
+                bool hdr_v2 = false;
+                bool hdr_ok = (pc_pread_exact(mfd, &h, sizeof(h), 0ULL) == 0) &&
+                              q4_pc_validate_header(&h, fsz, true, &hdr_v2) &&
+                              hdr_v2 &&
+                              h.n_tokens == match_len &&
+                              q4_lc_ct_memeq(h.model_fp_sha256, snap_model_fp, 32u) &&
+                              q4_lc_ct_memeq(h.prefix_sha256, match_hash, 32u) &&
+                              pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal) &&
+                              q4_lc_verify_hdr_4096(&h, SIZE_MAX,
+                                                    snap_has_id ? &snap_id : NULL,
+                                                    want_stream_sha);
+                if (hdr_ok) {
+                    const uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
+                    const uint64_t pay_bytes = h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes +
+                                               h.ple_conv_bytes + h.aux_bytes;
+                    int32_t *mtoks = (tok_bytes > 0ULL && pc_u64_fits_size(tok_bytes))
+                                   ? (int32_t *)malloc((size_t)tok_bytes) : NULL;
+                    bool tok_ok = (tok_bytes == 0ULL) ||
+                                  (mtoks != NULL &&
+                                   pc_pread_exact(mfd, mtoks, (size_t)tok_bytes, (uint64_t)sizeof(h)) == 0 &&
+                                   memcmp(mtoks, tokens, (size_t)tok_bytes) == 0);
+                    uint8_t *slab = NULL;
+                    bool read_ok = tok_ok && pc_u64_fits_size(pay_bytes);
+                    if (read_ok && pay_bytes > 0ULL) {
+                        slab = (uint8_t *)malloc((size_t)pay_bytes);
+                        if (!slab) read_ok = false;
+                    }
+                    uint64_t cur_off = (uint64_t)sizeof(h) + tok_bytes;
+                    if (read_ok && pay_bytes > 0ULL) {
+                        size_t done = 0u;
+                        const size_t total = (size_t)pay_bytes;
+                        while (done < total) {
+                            size_t chunk = total - done;
+                            if (chunk > (32u * 1024u)) chunk = 32u * 1024u;
+                            if (pc_pread_exact(mfd, slab + done, chunk, cur_off + (uint64_t)done) != 0) {
+                                read_ok = false;
+                                break;
                             }
-                            if (pad_ok &&
-                                q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
-                                q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
-                                int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
-                                (void)munmap(mapped, map_sz);
-                                pc_fadvise_dontneed(mfd);
-                                close(mfd);
-                                if (vrc != 0) return 0;
-                                pthread_mutex_lock(&pc->mu);
-                                uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
-                                if (cur_idx != UINT32_MAX) {
-                                    pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
-                                }
-                                pc->stat_hits++;
-                                pc->stat_restore_zero_heap_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
-                                pthread_mutex_unlock(&pc->mu);
-                                if (out_matched_len) *out_matched_len = h.n_tokens;
-                                if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
-                                if (out_from_ram)    *out_from_ram    = false;
-                                return 1;
+                            done += chunk;
+                        }
+                        cur_off += pay_bytes;
+                    }
+                    bool pad_ok = read_ok && (cur_off <= fsz);
+                    if (pad_ok) {
+                        const uint64_t pad_bytes = fsz - cur_off;
+                        if (pad_bytes >= (uint64_t)Q4_STATE_V2_ALIGN) {
+                            pad_ok = false;
+                        } else if (pad_bytes > 0ULL) {
+                            uint8_t pad_buf[Q4_STATE_V2_ALIGN];
+                            if (pc_pread_exact(mfd, pad_buf, (size_t)pad_bytes, cur_off) != 0 ||
+                                !lc_is_all_zero(pad_buf, (size_t)pad_bytes)) {
+                                pad_ok = false;
                             }
                         }
                     }
-                    (void)munmap(mapped, map_sz);
-                    pc_fadvise_dontneed(mfd);
-                    close(mfd);
-                    pthread_mutex_lock(&pc->mu);
-                    pc->stat_corrupt_rejected++;
-                    pthread_mutex_unlock(&pc->mu);
-                    return 0;
+                    if (pad_ok) {
+                        q4_prefix_state_t view;
+                        memset(&view, 0, sizeof(view));
+                        view.kv_format       = h.kv_format;
+                        view.gdn_state_dtype = h.gdn_state_dtype;
+                        view.seq_len         = h.seq_len;
+                        view.mtp_seq_len     = h.mtp_seq_len;
+                        view.df_ctx_len      = h.df_ctx_len;
+                        view.df_epoch        = h.df_epoch;
+                        memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                        view.has_rng         = (h.has_rng != 0u);
+                        if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                        view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                        view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                        view.moe_norm_cal    = h.moe_norm_cal;
+                        size_t soff = 0u;
+                        if (h.kv_bytes)       { view.kv_data       = slab + soff; view.kv_bytes       = h.kv_bytes;       soff += (size_t)h.kv_bytes; }
+                        if (h.gdn_s_bytes)    { view.gdn_s_data    = slab + soff; view.gdn_s_bytes    = h.gdn_s_bytes;    soff += (size_t)h.gdn_s_bytes; }
+                        if (h.gdn_conv_bytes) { view.gdn_conv_data = slab + soff; view.gdn_conv_bytes = h.gdn_conv_bytes; soff += (size_t)h.gdn_conv_bytes; }
+                        if (h.ple_conv_bytes) { view.ple_conv_data = slab + soff; view.ple_conv_bytes = h.ple_conv_bytes; soff += (size_t)h.ple_conv_bytes; }
+                        if (h.aux_bytes)      { view.aux_data      = slab + soff; view.aux_bytes      = h.aux_bytes; }
+                        uint8_t got_dig[32], got_stream[32];
+                        pc_compute_both_payload_digests(mtoks, h.n_tokens, &view,
+                                                        got_dig, got_stream);
+                        if (q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
+                            q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
+                            int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
+                            free(slab);
+                            free(mtoks);
+                            pc_fadvise_dontneed(mfd);
+                            close(mfd);
+                            if (vrc != 0) return 0;
+                            pthread_mutex_lock(&pc->mu);
+                            uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+                            if (cur_idx != UINT32_MAX) {
+                                pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
+                            }
+                            pc->stat_hits++;
+                            pc->stat_restore_zero_heap_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
+                            pthread_mutex_unlock(&pc->mu);
+                            if (out_matched_len) *out_matched_len = h.n_tokens;
+                            if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
+                            if (out_from_ram)    *out_from_ram    = false;
+                            return 1;
+                        }
+                    }
+                    free(slab);
+                    free(mtoks);
                 }
             }
+            pc_fadvise_dontneed(mfd);
             close(mfd);
             pthread_mutex_lock(&pc->mu);
+            pc->stat_corrupt_rejected++;
+            pthread_mutex_unlock(&pc->mu);
+            return 0;
         }
 
         int init_fd = -1;
@@ -3266,95 +3624,114 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
             return 0;
         }
         pthread_mutex_unlock(&pc->mu);
-        /* v2.0 BS-S1: Zero-copy mmap(MAP_PRIVATE) + MADV_SEQUENTIAL visitor read for v1 .q4pc
-         * when not promoting into RAM LRU (eliminates ~80-150 MiB malloc + double copy!). */
+        /* v4.2 (#326 Bullet 6.2): SIGBUS-immune bounded-stripe pread() visitor for v1 .q4pc
+         * when not promoting into RAM LRU (immune to concurrent truncate / UFS EIO!). */
         if (visit_fn != NULL && snap_ram_slots == 0u) {
             struct stat mst;
             if (fstat(fd, &mst) == 0 && S_ISREG(mst.st_mode) &&
                 mst.st_size >= (off_t)sizeof(q4_pc_hdr_t) &&
                 pc_u64_fits_size((uint64_t)mst.st_size)) {
-                size_t map_sz = (size_t)mst.st_size;
-                void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, fd, 0);
-                if (mapped != MAP_FAILED) {
-#ifdef MADV_SEQUENTIAL
-                    (void)madvise(mapped, map_sz, MADV_SEQUENTIAL);
-#endif
-                    const uint8_t *base = (const uint8_t *)mapped;
-                    memcpy(&h, base, sizeof(h));
-                    bool hdr_v2 = false;
-                    uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
-                    bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)map_sz, true, &hdr_v2) &&
-                                  !hdr_v2 &&
-                                  h.n_tokens == match_len &&
-                                  q4_lc_ct_memeq(h.model_fp_sha256, snap_model_fp, 32u) &&
-                                  q4_lc_ct_memeq(h.prefix_sha256, match_hash, 32u) &&
-                                  pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal) &&
-                                  q4_lc_verify_hdr_4096(&h, SIZE_MAX,
-                                                        snap_has_id ? &snap_id : NULL,
-                                                        want_stream_sha);
-                    if (hdr_ok) {
-                        const int32_t *mtoks = (const int32_t *)(const void *)(base + sizeof(h));
-                        if (memcmp(mtoks, tokens, (size_t)tok_bytes) == 0) {
-                            q4_prefix_state_t view;
-                            memset(&view, 0, sizeof(view));
-                            view.kv_format       = h.kv_format;
-                            view.gdn_state_dtype = h.gdn_state_dtype;
-                            view.seq_len         = h.seq_len;
-                            view.mtp_seq_len     = h.mtp_seq_len;
-                            view.df_ctx_len      = h.df_ctx_len;
-                            view.df_epoch        = h.df_epoch;
-                            memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
-                            view.has_rng         = (h.has_rng != 0u);
-                            if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
-                            view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
-                            view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
-                            view.moe_norm_cal    = h.moe_norm_cal;
-                            uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
-                            if (h.kv_bytes)       { view.kv_data       = (uint8_t *)(uintptr_t)(base + off); view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
-                            if (h.gdn_s_bytes)    { view.gdn_s_data    = (uint8_t *)(uintptr_t)(base + off); view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
-                            if (h.gdn_conv_bytes) { view.gdn_conv_data = (uint8_t *)(uintptr_t)(base + off); view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
-                            if (h.ple_conv_bytes) { view.ple_conv_data = (uint8_t *)(uintptr_t)(base + off); view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
-                            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes; }
-                            uint8_t got_dig[32], got_stream[32];
-                            pc_compute_both_payload_digests(mtoks, h.n_tokens, &view,
-                                                            got_dig, got_stream);
-                            if (q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
-                                q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
-                                int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
-                                (void)munmap(mapped, map_sz);
-                                pc_fadvise_dontneed(fd);
-                                close(fd);
-                                if (vrc != 0) {
-                                    return 0;
-                                }
-                                pthread_mutex_lock(&pc->mu);
-                                uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
-                                if (cur_idx != UINT32_MAX) {
-                                    pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
-                                }
-                                pc->stat_hits++;
-                                pc->stat_restore_zero_heap_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
-                                if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
-                                pthread_mutex_unlock(&pc->mu);
-                                if (out_matched_len) *out_matched_len = h.n_tokens;
-                                if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
-                                if (out_from_ram)    *out_from_ram    = false;
-                                return 1;
+                const uint64_t fsz = (uint64_t)mst.st_size;
+                bool hdr_v2 = false;
+                bool hdr_ok = (pc_pread_exact(fd, &h, sizeof(h), 0ULL) == 0) &&
+                              q4_pc_validate_header(&h, fsz, true, &hdr_v2) &&
+                              !hdr_v2 &&
+                              h.n_tokens == match_len &&
+                              q4_lc_ct_memeq(h.model_fp_sha256, snap_model_fp, 32u) &&
+                              q4_lc_ct_memeq(h.prefix_sha256, match_hash, 32u) &&
+                              pc_hdr_matches_moe_vals(&h, snap_moe_top_k, snap_moe_ktrain, snap_moe_cal) &&
+                              q4_lc_verify_hdr_4096(&h, SIZE_MAX,
+                                                    snap_has_id ? &snap_id : NULL,
+                                                    want_stream_sha);
+                if (hdr_ok) {
+                    const uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
+                    const uint64_t pay_bytes = h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes +
+                                               h.ple_conv_bytes + h.aux_bytes;
+                    int32_t *mtoks = (tok_bytes > 0ULL && pc_u64_fits_size(tok_bytes))
+                                   ? (int32_t *)malloc((size_t)tok_bytes) : NULL;
+                    bool tok_ok = (tok_bytes == 0ULL) ||
+                                  (mtoks != NULL &&
+                                   pc_pread_exact(fd, mtoks, (size_t)tok_bytes, (uint64_t)sizeof(h)) == 0 &&
+                                   memcmp(mtoks, tokens, (size_t)tok_bytes) == 0);
+                    uint8_t *slab = NULL;
+                    bool read_ok = tok_ok && pc_u64_fits_size(pay_bytes);
+                    if (read_ok && pay_bytes > 0ULL) {
+                        slab = (uint8_t *)malloc((size_t)pay_bytes);
+                        if (!slab) read_ok = false;
+                    }
+                    if (read_ok && pay_bytes > 0ULL) {
+                        const uint64_t base_off = (uint64_t)sizeof(h) + tok_bytes;
+                        size_t done = 0u;
+                        const size_t total = (size_t)pay_bytes;
+                        while (done < total) {
+                            size_t chunk = total - done;
+                            if (chunk > (32u * 1024u)) chunk = 32u * 1024u;
+                            if (pc_pread_exact(fd, slab + done, chunk, base_off + (uint64_t)done) != 0) {
+                                read_ok = false;
+                                break;
                             }
+                            done += chunk;
                         }
                     }
-                    (void)munmap(mapped, map_sz);
-                    pc_fadvise_dontneed(fd);
-                    close(fd);
-                    pthread_mutex_lock(&pc->mu);
-                    pc->stat_corrupt_rejected++;
-                    pthread_mutex_unlock(&pc->mu);
-                    return 0;
+                    if (read_ok) {
+                        q4_prefix_state_t view;
+                        memset(&view, 0, sizeof(view));
+                        view.kv_format       = h.kv_format;
+                        view.gdn_state_dtype = h.gdn_state_dtype;
+                        view.seq_len         = h.seq_len;
+                        view.mtp_seq_len     = h.mtp_seq_len;
+                        view.df_ctx_len      = h.df_ctx_len;
+                        view.df_epoch        = h.df_epoch;
+                        memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                        view.has_rng         = (h.has_rng != 0u);
+                        if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                        view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                        view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                        view.moe_norm_cal    = h.moe_norm_cal;
+                        size_t soff = 0u;
+                        if (h.kv_bytes)       { view.kv_data       = slab + soff; view.kv_bytes       = h.kv_bytes;       soff += (size_t)h.kv_bytes; }
+                        if (h.gdn_s_bytes)    { view.gdn_s_data    = slab + soff; view.gdn_s_bytes    = h.gdn_s_bytes;    soff += (size_t)h.gdn_s_bytes; }
+                        if (h.gdn_conv_bytes) { view.gdn_conv_data = slab + soff; view.gdn_conv_bytes = h.gdn_conv_bytes; soff += (size_t)h.gdn_conv_bytes; }
+                        if (h.ple_conv_bytes) { view.ple_conv_data = slab + soff; view.ple_conv_bytes = h.ple_conv_bytes; soff += (size_t)h.ple_conv_bytes; }
+                        if (h.aux_bytes)      { view.aux_data      = slab + soff; view.aux_bytes      = h.aux_bytes; }
+                        uint8_t got_dig[32], got_stream[32];
+                        pc_compute_both_payload_digests(mtoks, h.n_tokens, &view,
+                                                        got_dig, got_stream);
+                        if (q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
+                            q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
+                            int vrc = visit_fn(visit_user, &view, h.n_tokens, (uint8_t)h.anchor_kind, false);
+                            free(slab);
+                            free(mtoks);
+                            pc_fadvise_dontneed(fd);
+                            close(fd);
+                            if (vrc != 0) return 0;
+                            pthread_mutex_lock(&pc->mu);
+                            uint32_t cur_idx = pc_find_disk_entry_locked(pc, match_len, match_hash);
+                            if (cur_idx != UINT32_MAX) {
+                                pc->entries[cur_idx].last_used_ns = pc_next_ts_locked(pc);
+                            }
+                            pc->stat_hits++;
+                            pc->stat_restore_zero_heap_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_PRE_THINK) pc->stat_pre_think_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_SYSTEM)    pc->stat_system_hits++;
+                            if (h.anchor_kind == (uint32_t)Q4_PC_ANCHOR_COARSE)    pc->stat_coarse_hits++;
+                            pthread_mutex_unlock(&pc->mu);
+                            if (out_matched_len) *out_matched_len = h.n_tokens;
+                            if (out_anchor_kind) *out_anchor_kind = (uint8_t)h.anchor_kind;
+                            if (out_from_ram)    *out_from_ram    = false;
+                            return 1;
+                        }
+                    }
+                    free(slab);
+                    free(mtoks);
                 }
-                /* mmap failed -> fall through with already-open fd to portable read() path */
             }
+            pc_fadvise_dontneed(fd);
+            close(fd);
+            pthread_mutex_lock(&pc->mu);
+            pc->stat_corrupt_rejected++;
+            pthread_mutex_unlock(&pc->mu);
+            return 0;
         }
         struct stat bst;
         if (fstat(fd, &bst) != 0 || !S_ISREG(bst.st_mode) ||
@@ -3441,6 +3818,8 @@ static int pc_load_best_impl(q4_prefix_cache_t *pc,
     }
     free(stored_toks);
 
+pc_disk_loaded:
+    (void)visitor_aborted;
     if (!data_ok) {
         q4_prefix_state_free(&tmp);
         if (!file_missing) {
@@ -3610,12 +3989,13 @@ void q4_prefix_cache_get_stats(const q4_prefix_cache_t *pc, q4_prefix_cache_stat
  * rename->dir_fsync durability, O_NOFOLLOW/0600 symlink protection, and optional
  * strict cross-quant/cross-model v4.1 identity binding.
  * ============================================================================ */
-static int state_file_write_atomic_common(const char *path,
-                                          const uint8_t model_fp_sha256[32],
-                                          const q4_cache_identity_t *identity_or_null,
-                                          const int32_t *tokens, uint32_t n_tokens,
-                                          const q4_prefix_state_t *st,
-                                          uint64_t *out_file_bytes) {
+static int state_file_write_atomic_aead_common(const char *path,
+                                               const uint8_t model_fp_sha256[32],
+                                               const q4_cache_identity_t *identity_or_null,
+                                               const int32_t *tokens, uint32_t n_tokens,
+                                               const q4_prefix_state_t *st,
+                                               const q4_aead_file_hooks_t *aead_hooks_opt,
+                                               uint64_t *out_file_bytes) {
     if (out_file_bytes) *out_file_bytes = 0ULL;
     if (!path || !path[0] || !st) return -1;
     if (!identity_or_null && !model_fp_sha256) return -1;
@@ -3686,6 +4066,24 @@ static int state_file_write_atomic_common(const char *path,
         return -1;
     }
 
+    if (aead_hooks_opt && aead_hooks_opt->is_active && aead_hooks_opt->seal_file_atomic &&
+        aead_hooks_opt->is_active(aead_hooks_opt->ctx)) {
+        size_t img_len = 0u;
+        uint8_t *img = pc_serialize_state_image(&h, tokens, n_tokens, st, true, &img_len);
+        if (!img) return -1;
+        uint64_t fbytes = 0ULL;
+        int src = aead_hooks_opt->seal_file_atomic(aead_hooks_opt->ctx, path,
+                                                   Q4_AEAD_HOOK_KIND_Q4STATE,
+                                                   (uint64_t)n_tokens,
+                                                   eff_fp, 32u,
+                                                   img, img_len, &fbytes);
+        pc_secure_zero(img, img_len);
+        free(img);
+        if (src != 0) return -1;
+        if (out_file_bytes) *out_file_bytes = fbytes;
+        return 0;
+    }
+
     static _Atomic uint64_t g_state_tmp_seq = 0ULL;
     const uint64_t tseq = atomic_fetch_add_explicit(&g_state_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
     const size_t path_len = strlen(path);
@@ -3716,6 +4114,29 @@ static int state_file_write_atomic_common(const char *path,
     free(tmp_path);
     if (out_file_bytes) *out_file_bytes = fbytes;
     return 0;
+}
+
+static int state_file_write_atomic_common(const char *path,
+                                          const uint8_t model_fp_sha256[32],
+                                          const q4_cache_identity_t *identity_or_null,
+                                          const int32_t *tokens, uint32_t n_tokens,
+                                          const q4_prefix_state_t *st,
+                                          uint64_t *out_file_bytes) {
+    return state_file_write_atomic_aead_common(path, model_fp_sha256, identity_or_null,
+                                               tokens, n_tokens, st, NULL, out_file_bytes);
+}
+
+int q4_state_file_write_atomic_aead(const char *path,
+                                    const uint8_t model_fp_sha256[32],
+                                    const void *identity_or_null,
+                                    const int32_t *tokens, uint32_t n_tokens,
+                                    const q4_prefix_state_t *st,
+                                    const q4_aead_file_hooks_t *aead_hooks_opt,
+                                    uint64_t *out_file_bytes) {
+    return state_file_write_atomic_aead_common(path, model_fp_sha256,
+                                               (const q4_cache_identity_t *)identity_or_null,
+                                               tokens, n_tokens, st, aead_hooks_opt,
+                                               out_file_bytes);
 }
 
 int q4_state_file_write_atomic_ex(const char *path,
@@ -3963,13 +4384,14 @@ int q4_state_file_read_verified_v41(const char *path,
                                            out_st, out_tokens, out_n_tokens);
 }
 
-/* v4.2 (MobiInfer#760/#644): Zero-heap mmap(MAP_PRIVATE) + MADV_SEQUENTIAL + single-pass
- * dual SHA-256 verified .q4state v2 restore visitor (0 B payload heap, <= 10 MiB guaranteed!). */
-static int state_file_read_verified_cb_common(const char *path,
-                                              const uint8_t model_fp_sha256[32],
-                                              const q4_cache_identity_t *expected_identity_or_null,
-                                              q4_state_visit_fn visit_fn,
-                                              void *visit_user) {
+/* v4.2 (#326): SIGBUS-immune bounded-stripe pread() + Q4AE ephemeral AEAD verified
+ * .q4state v2 restore visitor (0 file-backed mmap -> immune to concurrent truncate/EIO!). */
+static int state_file_read_verified_aead_cb_common(const char *path,
+                                                   const uint8_t model_fp_sha256[32],
+                                                   const q4_cache_identity_t *expected_identity_or_null,
+                                                   const q4_aead_file_hooks_t *aead_hooks_opt,
+                                                   q4_state_visit_fn visit_fn,
+                                                   void *visit_user) {
     if (!path || !path[0] || !visit_fn) return -1;
     if (!expected_identity_or_null && !model_fp_sha256) return -1;
     if (expected_identity_or_null && !q4_cache_identity_validate(expected_identity_or_null)) return -1;
@@ -3986,38 +4408,104 @@ static int state_file_read_verified_cb_common(const char *path,
 
     struct stat st_stat;
     if (fstat(fd, &st_stat) != 0 || !S_ISREG(st_stat.st_mode) ||
-        st_stat.st_size < (off_t)sizeof(q4_pc_hdr_t) ||
+        st_stat.st_size < (off_t)Q4_AEAD_HOOK_HDR_BYTES ||
         !pc_u64_fits_size((uint64_t)st_stat.st_size)) {
         close(fd);
         return -1;
     }
-    const size_t map_sz = (size_t)st_stat.st_size;
-    void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mapped == MAP_FAILED) {
+
+    uint8_t raw_aead_hdr[24];
+    if (pc_pread_exact(fd, raw_aead_hdr, sizeof(raw_aead_hdr), 0ULL) != 0) {
         close(fd);
-        /* Portable fallback if mmap is disallowed on host filesystem */
-        q4_prefix_state_t tmp;
-        int32_t *toks = NULL;
-        uint32_t ntok = 0u;
-        if (state_file_read_verified_common(path, model_fp_sha256, expected_identity_or_null,
-                                            &tmp, &toks, &ntok) != 0) {
+        return -1;
+    }
+    if (pc_rd_u32_le(raw_aead_hdr) == Q4_AEAD_MAGIC_LE) {
+        /* Read generation_id (= n_tokens) stored in Q4AE header @16..23 (authenticated by GCM AAD!) */
+        uint64_t gen_id = 0ULL;
+        for (int b = 0; b < 8; ++b) {
+            gen_id |= ((uint64_t)raw_aead_hdr[16 + b]) << (uint32_t)(b * 8);
+        }
+        close(fd);
+        if (!aead_hooks_opt || !aead_hooks_opt->open_file_verified) {
             return -1;
         }
-        int vrc = visit_fn(visit_user, &tmp, toks, ntok);
-        free(toks);
-        q4_prefix_state_free(&tmp);
-        return vrc;
+        uint8_t *pt = NULL;
+        size_t pt_len = 0u;
+        if (aead_hooks_opt->open_file_verified(aead_hooks_opt->ctx, path,
+                                               Q4_AEAD_HOOK_KIND_Q4STATE, gen_id,
+                                               want_fp, 32u, &pt, &pt_len) != 0 ||
+            !pt || pt_len < sizeof(q4_pc_hdr_t)) {
+            if (pt) { pc_secure_zero(pt, pt_len); free(pt); }
+            return -1;
+        }
+        q4_pc_hdr_t h;
+        memcpy(&h, pt, sizeof(h));
+        uint8_t want_stream_sha[32];
+        memset(want_stream_sha, 0, sizeof(want_stream_sha));
+        bool is_v2 = false;
+        int rc = -1;
+        if (q4_pc_validate_header(&h, (uint64_t)pt_len, true, &is_v2) && is_v2 &&
+            (uint64_t)h.n_tokens == gen_id &&
+            q4_lc_ct_memeq(h.model_fp_sha256, want_fp, 32u) &&
+            q4_lc_verify_hdr_4096(&h, SIZE_MAX, expected_identity_or_null, want_stream_sha)) {
+            const uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
+            const int32_t *mtoks = (h.n_tokens > 0u)
+                                 ? (const int32_t *)(const void *)(pt + sizeof(h)) : NULL;
+            const uint8_t empty = 0u;
+            uint8_t got_pre[32];
+            q4_sha256(mtoks ? (const void *)mtoks : &empty, (size_t)tok_bytes, got_pre);
+            if (q4_lc_ct_memeq(got_pre, h.prefix_sha256, 32u)) {
+                q4_prefix_state_t view;
+                memset(&view, 0, sizeof(view));
+                view.kv_format       = h.kv_format;
+                view.gdn_state_dtype = h.gdn_state_dtype;
+                view.seq_len         = h.seq_len;
+                view.mtp_seq_len     = h.mtp_seq_len;
+                view.df_ctx_len      = h.df_ctx_len;
+                view.df_epoch        = h.df_epoch;
+                memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                view.has_rng         = (h.has_rng != 0u);
+                if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                view.moe_norm_cal    = h.moe_norm_cal;
+                uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
+                if (h.kv_bytes)       { view.kv_data       = pt + off; view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
+                if (h.gdn_s_bytes)    { view.gdn_s_data    = pt + off; view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
+                if (h.gdn_conv_bytes) { view.gdn_conv_data = pt + off; view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
+                if (h.ple_conv_bytes) { view.ple_conv_data = pt + off; view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
+                if (h.aux_bytes)      { view.aux_data      = pt + off; view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
+                const size_t pad_bytes = (pt_len >= (size_t)off) ? (pt_len - (size_t)off) : 0u;
+                bool pad_ok = (off <= (uint64_t)pt_len) &&
+                              (pad_bytes < (size_t)Q4_STATE_V2_ALIGN) &&
+                              (pad_bytes == 0u || lc_is_all_zero(pt + off, pad_bytes));
+                uint8_t got_dig[32], got_stream[32];
+                if (pad_ok) {
+                    pc_compute_both_payload_digests(mtoks, h.n_tokens, &view, got_dig, got_stream);
+                }
+                if (pad_ok &&
+                    q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
+                    q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
+                    rc = visit_fn(visit_user, &view, mtoks, h.n_tokens);
+                }
+            }
+        }
+        pc_secure_zero(pt, pt_len);
+        free(pt);
+        return rc;
     }
-#ifdef MADV_SEQUENTIAL
-    (void)madvise(mapped, map_sz, MADV_SEQUENTIAL);
-#endif
-    const uint8_t *base = (const uint8_t *)mapped;
+
+    if (st_stat.st_size < (off_t)sizeof(q4_pc_hdr_t)) {
+        close(fd);
+        return -1;
+    }
+    const uint64_t fsz = (uint64_t)st_stat.st_size;
     q4_pc_hdr_t h;
-    memcpy(&h, base, sizeof(h));
     uint8_t want_stream_sha[32];
     memset(want_stream_sha, 0, sizeof(want_stream_sha));
     bool is_v2 = false;
-    bool hdr_ok = q4_pc_validate_header(&h, (uint64_t)map_sz, true, &is_v2) && is_v2 &&
+    bool hdr_ok = (pc_pread_exact(fd, &h, sizeof(h), 0ULL) == 0) &&
+                  q4_pc_validate_header(&h, fsz, true, &is_v2) && is_v2 &&
                   q4_lc_ct_memeq(h.model_fp_sha256, want_fp, 32u) &&
                   q4_lc_verify_hdr_4096(&h, SIZE_MAX,
                                         expected_identity_or_null,
@@ -4025,59 +4513,108 @@ static int state_file_read_verified_cb_common(const char *path,
     int rc = -1;
     if (hdr_ok) {
         const uint64_t tok_bytes = (uint64_t)h.n_tokens * (uint64_t)sizeof(int32_t);
-        const int32_t *mtoks = (h.n_tokens > 0u)
-                             ? (const int32_t *)(const void *)(base + sizeof(h)) : NULL;
-        const uint8_t empty = 0u;
-        uint8_t got_pre[32];
-        q4_sha256(mtoks ? (const void *)mtoks : &empty, (size_t)tok_bytes, got_pre);
-        if (q4_lc_ct_memeq(got_pre, h.prefix_sha256, 32u)) {
-            q4_prefix_state_t view;
-            memset(&view, 0, sizeof(view));
-            view.kv_format       = h.kv_format;
-            view.gdn_state_dtype = h.gdn_state_dtype;
-            view.seq_len         = h.seq_len;
-            view.mtp_seq_len     = h.mtp_seq_len;
-            view.df_ctx_len      = h.df_ctx_len;
-            view.df_epoch        = h.df_epoch;
-            memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
-            view.has_rng         = (h.has_rng != 0u);
-            if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
-            view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
-            view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
-            view.moe_norm_cal    = h.moe_norm_cal;
-            uint64_t off = (uint64_t)sizeof(h) + tok_bytes;
-            if (h.kv_bytes)       { view.kv_data       = (uint8_t *)(uintptr_t)(base + off); view.kv_bytes       = h.kv_bytes;       off += h.kv_bytes; }
-            if (h.gdn_s_bytes)    { view.gdn_s_data    = (uint8_t *)(uintptr_t)(base + off); view.gdn_s_bytes    = h.gdn_s_bytes;    off += h.gdn_s_bytes; }
-            if (h.gdn_conv_bytes) { view.gdn_conv_data = (uint8_t *)(uintptr_t)(base + off); view.gdn_conv_bytes = h.gdn_conv_bytes; off += h.gdn_conv_bytes; }
-            if (h.ple_conv_bytes) { view.ple_conv_data = (uint8_t *)(uintptr_t)(base + off); view.ple_conv_bytes = h.ple_conv_bytes; off += h.ple_conv_bytes; }
-            if (h.aux_bytes)      { view.aux_data      = (uint8_t *)(uintptr_t)(base + off); view.aux_bytes      = h.aux_bytes;      off += h.aux_bytes; }
-
-            const size_t pad_bytes = (map_sz >= (size_t)off) ? (map_sz - (size_t)off) : 0u;
-            bool pad_ok = (off <= (uint64_t)map_sz) &&
-                          (pad_bytes < (size_t)Q4_STATE_V2_ALIGN) &&
-                          (pad_bytes == 0u || lc_is_all_zero(base + off, pad_bytes));
-            uint8_t got_dig[32], got_stream[32];
-            if (pad_ok) {
-                pc_compute_both_payload_digests(mtoks, h.n_tokens, &view, got_dig, got_stream);
-            }
-            if (pad_ok &&
-                q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
-                q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
-                rc = visit_fn(visit_user, &view, mtoks, h.n_tokens);
+        const uint64_t pay_bytes = h.kv_bytes + h.gdn_s_bytes + h.gdn_conv_bytes +
+                                   h.ple_conv_bytes + h.aux_bytes;
+        int32_t *mtoks = (tok_bytes > 0ULL && pc_u64_fits_size(tok_bytes))
+                       ? (int32_t *)malloc((size_t)tok_bytes) : NULL;
+        bool tok_ok = (tok_bytes == 0ULL) ||
+                      (mtoks != NULL &&
+                       pc_pread_exact(fd, mtoks, (size_t)tok_bytes, (uint64_t)sizeof(h)) == 0);
+        if (tok_ok) {
+            const uint8_t empty = 0u;
+            uint8_t got_pre[32];
+            q4_sha256(mtoks ? (const void *)mtoks : &empty, (size_t)tok_bytes, got_pre);
+            if (q4_lc_ct_memeq(got_pre, h.prefix_sha256, 32u)) {
+                uint8_t *slab = NULL;
+                bool read_ok = pc_u64_fits_size(pay_bytes);
+                if (read_ok && pay_bytes > 0ULL) {
+                    slab = (uint8_t *)malloc((size_t)pay_bytes);
+                    if (!slab) read_ok = false;
+                }
+                uint64_t cur_off = (uint64_t)sizeof(h) + tok_bytes;
+                if (read_ok && pay_bytes > 0ULL) {
+                    size_t done = 0u;
+                    const size_t total = (size_t)pay_bytes;
+                    while (done < total) {
+                        size_t chunk = total - done;
+                        if (chunk > (32u * 1024u)) chunk = 32u * 1024u;
+                        if (pc_pread_exact(fd, slab + done, chunk, cur_off + (uint64_t)done) != 0) {
+                            read_ok = false;
+                            break;
+                        }
+                        done += chunk;
+                    }
+                    cur_off += pay_bytes;
+                }
+                bool pad_ok = read_ok && (cur_off <= fsz);
+                if (pad_ok) {
+                    const uint64_t pad_bytes = fsz - cur_off;
+                    if (pad_bytes >= (uint64_t)Q4_STATE_V2_ALIGN) {
+                        pad_ok = false;
+                    } else if (pad_bytes > 0ULL) {
+                        uint8_t pad_buf[Q4_STATE_V2_ALIGN];
+                        if (pc_pread_exact(fd, pad_buf, (size_t)pad_bytes, cur_off) != 0 ||
+                            !lc_is_all_zero(pad_buf, (size_t)pad_bytes)) {
+                            pad_ok = false;
+                        }
+                    }
+                }
+                if (pad_ok) {
+                    q4_prefix_state_t view;
+                    memset(&view, 0, sizeof(view));
+                    view.kv_format       = h.kv_format;
+                    view.gdn_state_dtype = h.gdn_state_dtype;
+                    view.seq_len         = h.seq_len;
+                    view.mtp_seq_len     = h.mtp_seq_len;
+                    view.df_ctx_len      = h.df_ctx_len;
+                    view.df_epoch        = h.df_epoch;
+                    memcpy(view.ngram_window, h.ngram_window, sizeof(view.ngram_window));
+                    view.has_rng         = (h.has_rng != 0u);
+                    if (view.has_rng) memcpy(view.rng_state, h.rng_state, sizeof(view.rng_state));
+                    view.moe_top_k       = h.moe_top_k ? h.moe_top_k : (uint8_t)Q4_TOP_K_EXPERTS;
+                    view.moe_k_train     = h.moe_k_train ? h.moe_k_train : (uint8_t)Q4_TOP_K_EXPERTS;
+                    view.moe_norm_cal    = h.moe_norm_cal;
+                    size_t soff = 0u;
+                    if (h.kv_bytes)       { view.kv_data       = slab + soff; view.kv_bytes       = h.kv_bytes;       soff += (size_t)h.kv_bytes; }
+                    if (h.gdn_s_bytes)    { view.gdn_s_data    = slab + soff; view.gdn_s_bytes    = h.gdn_s_bytes;    soff += (size_t)h.gdn_s_bytes; }
+                    if (h.gdn_conv_bytes) { view.gdn_conv_data = slab + soff; view.gdn_conv_bytes = h.gdn_conv_bytes; soff += (size_t)h.gdn_conv_bytes; }
+                    if (h.ple_conv_bytes) { view.ple_conv_data = slab + soff; view.ple_conv_bytes = h.ple_conv_bytes; soff += (size_t)h.ple_conv_bytes; }
+                    if (h.aux_bytes)      { view.aux_data      = slab + soff; view.aux_bytes      = h.aux_bytes; }
+                    uint8_t got_dig[32], got_stream[32];
+                    pc_compute_both_payload_digests(mtoks, h.n_tokens, &view, got_dig, got_stream);
+                    if (q4_lc_ct_memeq(got_dig, h.payload_sha256, 32u) &&
+                        q4_lc_ct_memeq(got_stream, want_stream_sha, 32u)) {
+                        rc = visit_fn(visit_user, &view, mtoks, h.n_tokens);
+                    }
+                }
+                free(slab);
             }
         }
+        free(mtoks);
     }
-    (void)munmap(mapped, map_sz);
     pc_fadvise_dontneed(fd);
     close(fd);
     return rc;
+}
+
+int q4_state_file_read_verified_aead_cb(const char *path,
+                                        const uint8_t model_fp_sha256[32],
+                                        const void *expected_identity_or_null,
+                                        const q4_aead_file_hooks_t *aead_hooks_opt,
+                                        q4_state_visit_fn visit_fn,
+                                        void *visit_user) {
+    return state_file_read_verified_aead_cb_common(
+        path, model_fp_sha256,
+        (const q4_cache_identity_t *)expected_identity_or_null,
+        aead_hooks_opt, visit_fn, visit_user);
 }
 
 int q4_state_file_read_verified_cb(const char *path,
                                    const uint8_t model_fp_sha256[32],
                                    q4_state_visit_fn visit_fn,
                                    void *visit_user) {
-    return state_file_read_verified_cb_common(path, model_fp_sha256, NULL, visit_fn, visit_user);
+    return state_file_read_verified_aead_cb_common(path, model_fp_sha256, NULL, NULL,
+                                                   visit_fn, visit_user);
 }
 
 int q4_state_file_read_verified_v41_cb(const char *path,
@@ -4085,7 +4622,8 @@ int q4_state_file_read_verified_v41_cb(const char *path,
                                        q4_state_visit_fn visit_fn,
                                        void *visit_user) {
     if (!expected_identity || !q4_cache_identity_validate(expected_identity)) return -1;
-    return state_file_read_verified_cb_common(path, NULL, expected_identity, visit_fn, visit_user);
+    return state_file_read_verified_aead_cb_common(path, NULL, expected_identity, NULL,
+                                                   visit_fn, visit_user);
 }
 
 /* ============================================================================

@@ -245,7 +245,7 @@ case "${MODE}" in
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
-            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" ]]; then
+            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" || "$(basename "${s}")" == "q4_kv_aead.c" ]]; then
                 compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${s}" "${MOCK_CFLAGS[@]}"
                 TEST_CORE_OBJS+=("${COMPILED_OBJ}")
             else
@@ -441,7 +441,7 @@ case "${MODE}" in
         # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
         # - Reproducible -g1 line tables + SHA-1 GNU Build-ID -> extracted to symbols/arm64-v8a/*.so.dbg before stripping
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
@@ -464,6 +464,7 @@ case "${MODE}" in
             mkdir -p "${SYM_DIR}"
             "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
                 -Wl,-z,max-page-size=16384 \
+                -Wl,--gc-sections \
                 -Wl,--build-id=sha1 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
@@ -500,7 +501,7 @@ case "${MODE}" in
         for s in "${CORE_SRCS[@]}"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             CORE_OBJS+=("${COMPILED_OBJ}")
-            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" ]]; then
+            if [[ "$(basename "${s}")" == "fastrpc_bridge.c" || "$(basename "${s}")" == "q4_kv_aead.c" ]]; then
                 compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${s}" "${MOCK_CFLAGS[@]}"
                 TEST_CORE_OBJS+=("${COMPILED_OBJ}")
             else
