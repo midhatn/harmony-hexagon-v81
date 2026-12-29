@@ -337,6 +337,7 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
                                bool has_visual,
                                q4_prefix_state_t *io_state) {
     if (!ring || !model_fp_sha256 || !tokens || n_tokens == 0u || !io_state) return -1;
+    if (n_tokens > (UINT32_MAX / (uint32_t)sizeof(int32_t))) return -1;
 
     pthread_mutex_lock(&ring->mu);
     if (has_visual || q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) {
@@ -356,23 +357,43 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
                             ? ckpt_fnv1a_bytes(io_state->gdn_s_data, (size_t)io_state->gdn_s_bytes)
                             : 0ULL;
 
-    /* Optional DASC + S=c*U + q8_0 compaction on cold ring slot (0 ms live decode tax) */
-    bool     dasc_done   = false;
-    uint64_t dasc_saved  = 0ULL;
-    uint32_t rec_suffix  = 0u;
+    /* Optional DASC + S=c*U + q8_0 compaction into a temporary buffer BEFORE any
+     * error check so caller's *io_state remains 100% untouched if save_move fails! */
+    uint8_t *dasc_buf     = NULL;
+    size_t   dasc_written = 0u;
+    bool     dasc_done    = false;
+    uint64_t dasc_saved   = 0ULL;
+    uint32_t rec_suffix   = 0u;
     if (ring->cfg.compact_dasc && ring->has_dasc_profile &&
         io_state->gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
-        io_state->gdn_s_data && io_state->gdn_s_bytes > 0ULL) {
-        q4_dasc_stats_t dstats;
-        if (q4_dasc_compact_prefix_state(io_state, &ring->dasc_profile, &dstats) == 0) {
-            dasc_done  = true;
-            dasc_saved = dstats.bytes_saved;
-            rec_suffix = dstats.recommended_suffix_toks;
+        io_state->gdn_s_data && io_state->gdn_s_bytes > 0ULL &&
+        (io_state->gdn_s_bytes % (uint64_t)sizeof(float)) == 0ULL) {
+        const size_t n_floats = (size_t)(io_state->gdn_s_bytes / (uint64_t)sizeof(float));
+        const size_t need     = q4_dasc_packed_bytes(&ring->dasc_profile);
+        if (need > 0u && (uint64_t)need < io_state->gdn_s_bytes) {
+            uint8_t *tmp = (uint8_t *)malloc(need);
+            if (tmp) {
+                q4_dasc_stats_t dstats;
+                if (q4_dasc_pack_fp32((const float *)(const void *)io_state->gdn_s_data,
+                                      n_floats, &ring->dasc_profile,
+                                      tmp, need, &dasc_written, &dstats) == 0) {
+                    dasc_buf   = tmp;
+                    dasc_done  = true;
+                    dasc_saved = dstats.bytes_saved;
+                    rec_suffix = dstats.recommended_suffix_toks;
+                } else {
+                    free(tmp);
+                }
+            }
         }
     }
 
-    const uint64_t new_ram = ckpt_state_bytes(io_state, n_tokens);
+    uint64_t new_ram = ckpt_state_bytes(io_state, n_tokens);
+    if (dasc_done) {
+        new_ram = (new_ram - io_state->gdn_s_bytes) + (uint64_t)dasc_written;
+    }
     if (ring->cfg.ram_cap_bytes > 0ULL && new_ram > ring->cfg.ram_cap_bytes) {
+        free(dasc_buf);
         free(tok_copy);
         pthread_mutex_unlock(&ring->mu);
         return -1;
@@ -408,6 +429,7 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
     if (target < 0) {
         target = ckpt_select_gap_victim_locked(ring, false);
         if (target < 0) {
+            free(dasc_buf);
             free(tok_copy);
             pthread_mutex_unlock(&ring->mu);
             return -1;
@@ -429,7 +451,7 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
         }
     }
 
-    /* Zero-copy pointer ownership move (LiteRT-LM#4933) */
+    /* Zero-copy pointer ownership move (LiteRT-LM#4933) — atomic commit point */
     ckpt_slot_t *dst = &ring->slots[target];
     dst->valid                   = true;
     dst->pinned                  = (kind == Q4_CKPT_KIND_SYSTEM) && ring->cfg.pin_system_slot;
@@ -446,6 +468,12 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
     dst->dasc_saved_bytes        = dasc_saved;
     dst->save_seq                = ++ring->next_save_seq;
     dst->state                   = *io_state;
+    if (dasc_done) {
+        free(dst->state.gdn_s_data);
+        dst->state.gdn_s_data      = dasc_buf;
+        dst->state.gdn_s_bytes     = (uint64_t)dasc_written;
+        dst->state.gdn_state_dtype = Q4_GDN_STATE_DTYPE_DASC;
+    }
     memset(io_state, 0, sizeof(*io_state));
 
     ring->stats.saves++;
@@ -521,7 +549,8 @@ int q4_gdn_ckpt_ring_restore_best(q4_gdn_ckpt_ring_t *ring,
     if (expand_to_fp32 && cloned.gdn_state_dtype != Q4_GDN_STATE_DTYPE_FP32 &&
         cloned.gdn_s_data && cloned.gdn_s_bytes > 0ULL) {
         int erc = -1;
-        if (q4_dasc_is_blob(cloned.gdn_s_data, (size_t)cloned.gdn_s_bytes)) {
+        if (cloned.gdn_state_dtype == Q4_GDN_STATE_DTYPE_DASC ||
+            q4_dasc_is_blob(cloned.gdn_s_data, (size_t)cloned.gdn_s_bytes)) {
             erc = q4_dasc_expand_prefix_state(&cloned, NULL);
         } else {
             erc = q4_prefix_state_expand_gdn_fp32(&cloned);

@@ -352,24 +352,40 @@ int q4_prefill_evict_run(q4_prefill_evict_ctx_t *ctx,
         }
     }
 
-    /* Stage 3 (AGGRESSIVE — LiteRT#13339): Ephemeral prefill-only runner/arena teardown */
+    /* Stage 3 snapshot: capture active callbacks under ctx->mu so user callbacks
+     * execute with ctx->mu UNLOCKED (zero self-deadlock if callback calls
+     * q4_prefill_evict_get_totals() or q4_prefill_evict_unregister_*()!). */
+    struct {
+        q4_prefill_runner_evict_fn fn;
+        void                      *user_ctx;
+    } snap_runners[Q4_PREFILL_EVICT_MAX_RUNNERS];
+    uint32_t n_snap_runners = 0u;
     if (prompt_big_enough && policy == Q4_EVICT_POLICY_AGGRESSIVE) {
         for (uint32_t i = 0u; i < Q4_PREFILL_EVICT_MAX_RUNNERS; i++) {
             if (!ctx->runners[i].active || !ctx->runners[i].teardown_fn) continue;
-            uint64_t rel = ctx->runners[i].teardown_fn(ctx->runners[i].user_ctx);
-            if (rel > 0ULL) {
-                st.stage3_runners_evicted++;
-                st.stage3_bytes_released += rel;
-            }
+            snap_runners[n_snap_runners].fn       = ctx->runners[i].teardown_fn;
+            snap_runners[n_snap_runners].user_ctx = ctx->runners[i].user_ctx;
+            n_snap_runners++;
+        }
+    }
+    const uint64_t purge_min_bytes = ctx->cfg.purge_min_bytes;
+    pthread_mutex_unlock(&ctx->mu);
+
+    /* Stage 3 (AGGRESSIVE — LiteRT#13339): Ephemeral prefill-only runner/arena teardown (UNLOCKED) */
+    for (uint32_t i = 0u; i < n_snap_runners; i++) {
+        uint64_t rel = snap_runners[i].fn(snap_runners[i].user_ctx);
+        if (rel > 0ULL) {
+            st.stage3_runners_evicted++;
+            st.stage3_bytes_released += rel;
         }
     }
 
     st.total_bytes_reclaimed = st.stage2_bytes_released + st.stage3_bytes_released;
 
-    /* Stage 4 (BALANCED & AGGRESSIVE): Allocator purge gated on reclaimed threshold */
+    /* Stage 4 (BALANCED & AGGRESSIVE): Allocator purge gated on reclaimed threshold (UNLOCKED) */
     if (prompt_big_enough &&
         (policy == Q4_EVICT_POLICY_BALANCED || policy == Q4_EVICT_POLICY_AGGRESSIVE) &&
-        st.total_bytes_reclaimed >= ctx->cfg.purge_min_bytes) {
+        st.total_bytes_reclaimed >= purge_min_bytes) {
         q4_purge_allocator_memory();
 #if defined(__GLIBC__)
         (void)malloc_trim(0);
@@ -377,12 +393,12 @@ int q4_prefill_evict_run(q4_prefill_evict_ctx_t *ctx,
         st.stage4_allocator_purged = true;
     }
 
+    pthread_mutex_lock(&ctx->mu);
     ctx->totals.runs++;
     ctx->totals.stage1_calls       += (uint64_t)st.stage1_fds_advised;
     ctx->totals.stage2_bytes_total += st.stage2_bytes_released;
     ctx->totals.stage3_bytes_total += st.stage3_bytes_released;
     if (st.stage4_allocator_purged) ctx->totals.stage4_purges++;
-
     pthread_mutex_unlock(&ctx->mu);
 
     q4_sys_info_t si1;

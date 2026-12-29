@@ -553,12 +553,29 @@ static void test_suite_a_adversarial_and_prefix_state(void) {
     CHECK(dst[0] == 42.5f, "A5: dst untouched after payload CRC rejection");
     blob[out_b - 1u] ^= 0x80u;
 
-    /* 3) Truncation & wrong n_floats */
+    /* 3) Truncation, wrong n_floats & non-zero flags fail-closed */
     CHECK(q4_dasc_unpack_fp32(blob, out_b - 1u, dst, n_floats, NULL) != 0,
           "A5: rejects truncated blob");
     CHECK(q4_dasc_unpack_fp32(blob, out_b, dst, n_floats - 1u, NULL) != 0,
           "A5: rejects mismatched n_floats");
     CHECK(dst[0] == 42.5f, "A5: dst untouched after truncation/size rejection");
+
+    /* Recompute valid header_crc32 with non-zero flags -> must still fail closed! */
+    uint32_t saved_hcrc = 0u;
+    memcpy(&saved_hcrc, blob + 52u, sizeof(saved_hcrc));
+    blob[7] = 0x01u; /* hdr.flags = 1 */
+    uint32_t f_crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < 52u; i++) {
+        f_crc ^= (uint32_t)blob[i];
+        for (int b = 0; b < 8; b++) f_crc = (f_crc & 1u) ? ((f_crc >> 1) ^ 0xEDB88320u) : (f_crc >> 1);
+    }
+    f_crc = ~f_crc;
+    memcpy(blob + 52u, &f_crc, sizeof(f_crc));
+    q4_dasc_peek_info_t bad_peek;
+    CHECK(q4_dasc_peek_header(blob, out_b, &bad_peek) != 0,
+          "A5: peek_header rejects non-zero reserved/flags even with valid CRC32");
+    blob[7] = 0u;
+    memcpy(blob + 52u, &saved_hcrc, sizeof(saved_hcrc));
 
     /* In-place q4_prefix_state_t compact & expand */
     q4_prefix_state_t st;
@@ -571,10 +588,15 @@ static void test_suite_a_adversarial_and_prefix_state(void) {
     q4_dasc_stats_t cstats;
     CHECK(q4_dasc_compact_prefix_state(&st, &prof, &cstats) == 0,
           "A5: q4_dasc_compact_prefix_state succeeds");
-    CHECK(st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_Q8_0 &&
+    CHECK(st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_DASC &&
+          st.gdn_state_dtype != Q4_GDN_STATE_DTYPE_Q8_0 &&
           q4_dasc_is_blob(st.gdn_s_data, (size_t)st.gdn_s_bytes) &&
           st.gdn_s_bytes < orig_s_bytes,
-          "A5: compacted prefix state carries Q4DS blob & saves RAM");
+          "A5: compacted prefix state carries Q4_GDN_STATE_DTYPE_DASC (3u) & Q4DS blob");
+    /* Legacy Q4G8 expander MUST fail closed on Q4_GDN_STATE_DTYPE_DASC (zero misinterpretation!) */
+    CHECK(q4_prefix_state_expand_gdn_fp32(&st) != 0 &&
+          st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_DASC,
+          "A5: legacy q4_prefix_state_expand_gdn_fp32 fails closed on Q4_GDN_STATE_DTYPE_DASC");
 
     CHECK(q4_dasc_expand_prefix_state(&st, NULL) == 0,
           "A5: q4_dasc_expand_prefix_state succeeds");
@@ -820,6 +842,60 @@ static void test_suite_b_dasc_ring_ram_cap_and_engine_bridge(void) {
           restored.gdn_s_bytes == raw_gdn_bytes,
           "B3: restore_best transparently unpacks DASC back to exact FP32 (0 ms decode tax)");
     q4_prefix_state_free(&restored);
+
+    /* Restore without expansion returns Q4_GDN_STATE_DTYPE_DASC which expands cleanly via q4_dasc_expand_prefix_state */
+    hit = q4_gdn_ckpt_ring_restore_best(ring, fp, 9ULL, toks, 300u, 0u, false, false, &restored, &meta);
+    CHECK(hit == 1 && restored.gdn_state_dtype == Q4_GDN_STATE_DTYPE_DASC &&
+          q4_dasc_expand_prefix_state(&restored, NULL) == 0 &&
+          restored.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+          restored.gdn_s_bytes == raw_gdn_bytes,
+          "B3: restore_best(expand=false) returns Q4_GDN_STATE_DTYPE_DASC & expands cleanly");
+    q4_prefix_state_free(&restored);
+
+    /* Explicit ram_cap_evictions > 0 & zero-mutation-on-error proof ([P1-2]) */
+    q4_gdn_ckpt_ring_cfg_t tight_cfg;
+    q4_gdn_ckpt_ring_cfg_default(&tight_cfg);
+    tight_cfg.compact_dasc  = true;
+    tight_cfg.ram_cap_bytes = 32ULL * 1024ULL; /* Fits ~1 DASC slot (~24 KiB), forces ram_cap_eviction on 2nd! */
+    q4_gdn_ckpt_ring_t *tight_ring = q4_gdn_ckpt_ring_create(&tight_cfg, &prof);
+    CHECK(tight_ring != NULL, "B3: create tight ram_cap DASC ring");
+    if (tight_ring) {
+        q4_prefix_state_t s1, s2;
+        CHECK(make_synthetic_prefix_state(&s1, 64u,  L, H, D, 111u) == 0, "B3: synth s1");
+        CHECK(make_synthetic_prefix_state(&s2, 128u, L, H, D, 222u) == 0, "B3: synth s2");
+        CHECK(q4_gdn_ckpt_ring_save_move(tight_ring, fp, 9ULL, toks, 64u,  Q4_CKPT_KIND_PRE_THINK, false, &s1) == 0,
+              "B3: save s1 inside tight cap");
+        CHECK(q4_gdn_ckpt_ring_save_move(tight_ring, fp, 9ULL, toks, 128u, Q4_CKPT_KIND_TURN_END,  false, &s2) == 0,
+              "B3: save s2 triggers ram_cap_evictions");
+        q4_gdn_ckpt_ring_stats_t ts;
+        q4_gdn_ckpt_ring_get_stats(tight_ring, &ts);
+        CHECK(ts.ram_cap_evictions >= 1ULL && ts.total_ram_bytes <= tight_cfg.ram_cap_bytes,
+              "B3: ram_cap_evictions >= 1 and total_ram_bytes <= ram_cap_bytes");
+        q4_gdn_ckpt_ring_destroy(tight_ring);
+    }
+
+    /* Tiny cap that rejects even a single DASC-compacted slot -> caller FP32 *io_state MUST be 100% untouched! */
+    tight_cfg.ram_cap_bytes = 1024ULL;
+    q4_gdn_ckpt_ring_t *tiny_ring = q4_gdn_ckpt_ring_create(&tight_cfg, &prof);
+    CHECK(tiny_ring != NULL, "B3: create tiny ram_cap ring");
+    if (tiny_ring) {
+        q4_prefix_state_t s_err;
+        CHECK(make_synthetic_prefix_state(&s_err, 64u, L, H, D, 333u) == 0, "B3: synth s_err");
+        uint8_t *orig_ptr   = s_err.gdn_s_data;
+        uint64_t orig_bytes = s_err.gdn_s_bytes;
+        uint8_t  snap_head[64];
+        memcpy(snap_head, orig_ptr, sizeof(snap_head));
+        CHECK(q4_gdn_ckpt_ring_save_move(tiny_ring, fp, 9ULL, toks, 64u, Q4_CKPT_KIND_TURN_END, false, &s_err) != 0,
+              "B3: save_move rejects oversized state against ram_cap_bytes");
+        CHECK(s_err.gdn_state_dtype == Q4_GDN_STATE_DTYPE_FP32 &&
+              s_err.gdn_s_data == orig_ptr &&
+              s_err.gdn_s_bytes == orig_bytes &&
+              memcmp(s_err.gdn_s_data, snap_head, sizeof(snap_head)) == 0,
+              "B3: [P1-2] caller FP32 io_state 100% untouched on save_move error");
+        q4_prefix_state_free(&s_err);
+        q4_gdn_ckpt_ring_destroy(tiny_ring);
+    }
+
     q4_gdn_ckpt_ring_destroy(ring);
 
     /* Live q4_engine_t (cpu-ref) capture & restore E2E bridge */
@@ -930,14 +1006,29 @@ static void test_suite_b_tsan_concurrency(void) {
  *          (google-ai-edge/LiteRT#13339 + Morrowmake/fitq#131 + MNN#5060)
  * ========================================================================= */
 typedef struct mock_runner_ctx {
-    uint64_t arena_bytes;
-    uint32_t teardown_calls;
+    uint64_t                arena_bytes;
+    uint32_t                teardown_calls;
+    q4_prefill_evict_ctx_t *evict_ctx;
+    int                     self_handle;
+    bool                    reentrant_ok;
+    bool                    unregister_self;
 } mock_runner_ctx_t;
 
 static uint64_t mock_runner_teardown(void *user_ctx) {
     mock_runner_ctx_t *m = (mock_runner_ctx_t *)user_ctx;
     if (!m) return 0ULL;
     m->teardown_calls++;
+    /* [P1-3] Re-enter evict APIs from inside Stage 3 callback — must NEVER self-deadlock! */
+    if (m->evict_ctx) {
+        q4_prefill_evict_totals_t t;
+        q4_prefill_evict_get_totals(m->evict_ctx, &t);
+        m->reentrant_ok = true;
+        if (m->unregister_self && m->self_handle >= 0) {
+            if (q4_prefill_evict_unregister_runner(m->evict_ctx, m->self_handle) == 0) {
+                m->self_handle = -1;
+            }
+        }
+    }
     uint64_t freed = m->arena_bytes;
     m->arena_bytes = 0ULL;
     return freed;
@@ -1025,10 +1116,16 @@ static void test_suite_c_four_stage_execution_and_engine(void) {
     int h_b3 = q4_prefill_evict_register_host_buf(ctx, &buf_free, &sz_free_var, Q4_EVICT_BUF_FREE,    "repack_heap");
     CHECK(h_b1 >= 0 && h_b2 >= 0 && h_b3 >= 0, "C2: register 3 Stage 2 host buffers");
 
-    /* Stage 3: ephemeral prefill-only two-pass runner (64 MiB) */
-    mock_runner_ctx_t runner = { 64ULL * 1024ULL * 1024ULL, 0u };
+    /* Stage 3: ephemeral prefill-only two-pass runner (64 MiB) + reentrant self-deadlock proof */
+    mock_runner_ctx_t runner = { 64ULL * 1024ULL * 1024ULL, 0u, ctx, -1, false, false };
     int h_run = q4_prefill_evict_register_runner(ctx, "two_pass_k512", mock_runner_teardown, &runner);
+    runner.self_handle = h_run;
     CHECK(h_run >= 0, "C2: register Stage 3 runner");
+
+    mock_runner_ctx_t reent_runner = { 1024ULL, 0u, ctx, -1, false, true };
+    int h_reent = q4_prefill_evict_register_runner(ctx, "reentrant_self_unreg", mock_runner_teardown, &reent_runner);
+    reent_runner.self_handle = h_reent;
+    CHECK(h_reent >= 0, "C2: register reentrant Stage 3 runner");
 
     /* Run 1: STICKY_16GB -> Stage 1 ONLY; Stages 2, 3, 4 untouched! */
     q4_prefill_evict_run_stats_t rs;
@@ -1043,13 +1140,15 @@ static void test_suite_c_four_stage_execution_and_engine(void) {
     CHECK(rs.stage1_fds_advised == 1u && rs.stage2_bufs_evicted == 0u && !rs.stage4_allocator_purged,
           "C2: tiny prompt skips Stages 2-4");
 
-    /* Run 3: AGGRESSIVE with 256-tok prompt -> ALL 4 STAGES fire! */
+    /* Run 3: AGGRESSIVE with 256-tok prompt -> ALL 4 STAGES fire + reentrant callback succeeds! */
     CHECK(q4_prefill_evict_run(ctx, Q4_EVICT_POLICY_AGGRESSIVE, 256u, &rs) == 0, "C2: run AGGRESSIVE");
     CHECK(rs.stage1_fds_advised == 1u && rs.stage2_bufs_evicted == 3u &&
           buf_madv != NULL && buf_mmap == NULL && buf_free == NULL &&
-          rs.stage3_runners_evicted == 1u && rs.stage3_bytes_released == 64ULL * 1024ULL * 1024ULL &&
+          rs.stage3_runners_evicted == 2u &&
+          rs.stage3_bytes_released == (64ULL * 1024ULL * 1024ULL + 1024ULL) &&
+          runner.reentrant_ok && reent_runner.reentrant_ok && reent_runner.self_handle == -1 &&
           rs.stage4_allocator_purged && rs.total_bytes_reclaimed > 64ULL * 1024ULL * 1024ULL,
-          "C2: AGGRESSIVE executes all 4 stages, nulls munmap/free slots, purges allocator");
+          "C2: AGGRESSIVE executes all 4 stages, nulls munmap/free slots, no callback self-deadlock");
 
     /* Run 4: Immediate repeat AGGRESSIVE -> idempotent, zero double-free, Stage 4 skipped (<4 MiB) */
     CHECK(q4_prefill_evict_run(ctx, Q4_EVICT_POLICY_AGGRESSIVE, 256u, &rs) == 0, "C2: repeat AGGRESSIVE idempotent");
@@ -1075,7 +1174,7 @@ static void test_suite_c_four_stage_execution_and_engine(void) {
     q4_prefill_evict_totals_t tot;
     q4_prefill_evict_get_totals(ctx, &tot);
     CHECK(tot.runs == 5ULL && tot.stage4_purges == 1ULL &&
-          tot.stage3_bytes_total == 64ULL * 1024ULL * 1024ULL,
+          tot.stage3_bytes_total == (64ULL * 1024ULL * 1024ULL + 1024ULL),
           "C2: cumulative totals match exact 5 runs & 1 purge");
 
     CHECK(q4_prefill_evict_unregister_fd(ctx, h_fd) == 0, "C2: unregister FD");
