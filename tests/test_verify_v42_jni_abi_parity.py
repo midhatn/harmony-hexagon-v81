@@ -350,6 +350,118 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             rc = vabi.main(["--engine-root", str(eng)])
             self.assertEqual(rc, 1)
 
+    def test_13_check_asm_dir_rejects_colliding_basename_and_wrong_target(self) -> None:
+        """[P1-1] Verify --check-asm-dir cannot validate img_dsp_* using dsp_* receipts."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng, andr, _ = _build_full_synthetic_repos(root, stage_all_12=True)
+            rec_dir = root / "receipts"
+            rec_dir.mkdir()
+            # Plant ONLY the 3 colliding LLM receipts (check_asm_{v81,v79,v85}.json) — 0 image receipts!
+            for arch in ("v81", "v79", "v85"):
+                src_r = eng / f"dsp/build/check_asm_{arch}.json"
+                (rec_dir / f"check_asm_{arch}.json").write_text(src_r.read_text(encoding="utf-8"), encoding="utf-8")
+            rc = vabi.main([
+                "--engine-root", str(eng),
+                "--android-root", str(andr),
+                "--verify-binaries",
+                "--require-all-12",
+                "--require-check-asm",
+                "--check-asm-dir", str(rec_dir),
+            ])
+            self.assertEqual(rc, 1)
+
+            # Even if misnamed as img_dsp_v81.json, an LLM receipt ("target": "dsp/build/libq4_dsp_skel.so") MUST fail!
+            llm_rec = json.loads((eng / "dsp/build/check_asm_v81.json").read_text(encoding="utf-8"))
+            llm_rec.pop("elf_sha256", None)  # mimic real check_asm.py JSON output
+            dspec_img = vabi.DSP_SKEL_SPECS[3]  # img_dsp_v81
+            res = vabi.validate_check_asm_receipt(dspec_img, llm_rec)
+            self.assertFalse(res.passed)
+            self.assertTrue(any("target mismatch" in f for f in res.failures), res.failures)
+
+    def test_14_deleted_main_assets_engine_version_fails_closed(self) -> None:
+        """[P1-2] Deleting app/src/main/assets/ENGINE_VERSION.json MUST fail closed."""
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
+            (andr / "app/src/main/assets/ENGINE_VERSION.json").unlink()
+            res = vabi.check_engine_version_parity(
+                android_root=andr,
+                engine_root=eng,
+                verify_binaries=True,
+                require_all_12=True,
+                expected_tag="v4.2.0",
+            )
+            self.assertFalse(res.passed)
+            self.assertTrue(
+                any("Missing required dual-copy app/src/main/assets/ENGINE_VERSION.json" in f for f in res.failures),
+                res.failures,
+            )
+
+    def test_15_p2_stv_protected_export_kotlin_chars_multiline_and_9_hazards(self) -> None:
+        """[P2-1/2/3] Verify STV_PROTECTED export detection, Kotlin char literals/multiline return, 9 hazards & frame>4096."""
+        # P2-1: STV_PROTECTED (st_other=3) leaked export detected by pure-Python ELF64 parser
+        spec = vabi.JNI_BRIDGE_SPECS[0]
+        raw_so = bytearray(
+            vabi.build_synthetic_elf64_arm64(
+                soname=spec.so_filename,
+                exported_syms=[f"{spec.jni_symbol_prefix}nativePing", "leaked_protected_fn", "JNI_OnLoad", "JNI_OnUnload"],
+            )
+        )
+        # Patch st_other = 3 (STV_PROTECTED) on exported dynsym entry #2 (leaked_protected_fn)
+        # Section header 3 is .dynsym; read its sh_offset from ELF64 header
+        import struct
+        shoff = struct.unpack_from("<Q", raw_so, 40)[0]
+        dynsym_off = struct.unpack_from("<Q", raw_so, shoff + 3 * 64 + 24)[0]
+        # Entry 0=UNDEF, 1=nativePing, 2=leaked_protected_fn; st_other is at byte +5 of 24-byte entry
+        raw_so[dynsym_off + 2 * 24 + 5] = 3
+        with tempfile.TemporaryDirectory() as td:
+            p_so = Path(td) / "prot.so"
+            p_so.write_bytes(bytes(raw_so))
+            r_so = vabi.audit_arm64_jni_so(spec, p_so, {f"{spec.jni_symbol_prefix}nativePing"}, nm_bin=None)
+            self.assertFalse(r_so.passed)
+            self.assertTrue(any("leaked_protected_fn" in f for f in r_so.failures), r_so.failures)
+
+            # P2-2: Kotlin char literals ('"', '}') and multiline `: Long` return type
+            kt = Path(td) / "CharTest.kt"
+            _write(
+                kt,
+                'package com.harmony.qwen4.demo\n'
+                'object CharTest {\n'
+                '    private val q = \'"\'\n'
+                '    private val b = \'}\'\n'
+                '    init { System.loadLibrary("harmony_demo") }\n'
+                '    @JvmStatic external fun nativeMultiline(\n'
+                '        a: Int,\n'
+                '    )\n'
+                '        : Long\n'
+                '}\n',
+            )
+            kp = vabi.parse_kotlin_external_funs(kt)
+            self.assertEqual(len(kp["methods"]), 1)
+            self.assertEqual(kp["methods"][0].symbol, "Java_com_harmony_qwen4_demo_CharTest_nativeMultiline")
+            self.assertEqual(kp["methods"][0].return_jni_type, "jlong")
+            self.assertEqual(kp["methods"][0].param_jni_types, ("jint",))
+
+            # P2-3: Missing 9th hazard key & stack_frame_bytes > 4096 fail closed
+            dspec = vabi.DSP_SKEL_SPECS[0]
+            bad_hz = {k: 0 for k in vabi.CHECK_ASM_HAZARD_KEYS[:-1]}  # missing use_after_deallocframe
+            rep = {
+                "target": "dsp/build/libq4_dsp_skel.so",
+                "passed": True,
+                "elf_arch_code": "0x81",
+                "elf_needed_libs": [],
+                "src_errata_errors": [],
+                "missing_asm_symbols": [],
+                "total_functions": 100,
+                "hazard_summary": bad_hz,
+                "all_functions": [{"name": "huge_fn", "stack_frame_bytes": 4224}],
+            }
+            r_rec = vabi.validate_check_asm_receipt(dspec, rep)
+            self.assertFalse(r_rec.passed)
+            joined = "\n".join(r_rec.failures)
+            self.assertIn("use_after_deallocframe", joined)
+            self.assertIn("4096B", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
