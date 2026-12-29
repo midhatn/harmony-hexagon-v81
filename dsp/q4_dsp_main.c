@@ -4986,8 +4986,9 @@ int q4_dsp_run_ring_loop(
     uint64_t loop_t0_us   = HAP_perf_get_time_us();
     uint64_t last_act_us  = loop_t0_us;
     /* NG-FASTRPC-10S-WDOG (#104/#363): keep total RPC stay <= 1.5s and idle stay <= 250ms,
-     * and break immediately after any --ref-c or >= 250ms command so NO slow op=10 slice or
-     * unsliced K=3 verify ever inherits stale watchdog time toward SM8850's 10.0s PD kill! */
+     * and break immediately after any --ref-c or >= 1000ms command so NO slow op=10 slice or
+     * unsliced K=3 verify ever inherits stale watchdog time toward SM8850's 10.0s PD kill,
+     * while 250-999ms 8 GB spill decode waves avoid spurious FastRPC ring reentries. */
     const uint64_t slice_us     = 1500000ULL;
     uint64_t       idle_exit_us = 250000ULL;
     {
@@ -4998,7 +4999,7 @@ int q4_dsp_run_ring_loop(
             idle_exit_us = (cfg_us >= 5000ULL) ? cfg_us : 5000ULL;
         }
     }
-    const uint64_t slow_cmd_us  = 250000ULL;
+    const uint64_t slow_cmd_us  = 1000000ULL;
     int      is_shutdown = 0;
     uint64_t done       = 0u;
     uint32_t db_mode    = r->doorbell_mode;
