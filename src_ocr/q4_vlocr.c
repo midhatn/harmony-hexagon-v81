@@ -8081,7 +8081,7 @@ static int vl_llm_prefill_chunk(q4_vlocr_engine_t *eng,
                     ls->s_mat, ws->gdn_h, ws->z, ws->beta, ws->alpha,
                     lw->gdn_ssm_a, lw->gdn_dt_bias, lw->gdn_norm, ws->gdn_y,
                     B, HK, HV, DK, DV, q_dim, V_dim, C_ssm,
-                    (HV >= HK) ? (HV / HK) : 1u,
+                    (HK > 0u && HV >= HK) ? (HV / HK) : 1u,
                     eps, 1.0f / sqrtf((float)DK), gdn_s, gdn_g
                 };
                 if (eng->pool && HV >= 2u) {
