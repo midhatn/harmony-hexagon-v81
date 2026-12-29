@@ -10130,7 +10130,9 @@ uint32_t q4_udma_first_chunk_ex(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
 
 uint32_t q4_udma_first_chunk_bytes(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
                                    uint32_t row_count, uint32_t batch_k, uint32_t flags) {
-    return q4_udma_first_chunk_ex(ctx, W, row_count, batch_k, flags, NULL);
+    const uint8_t *src = NULL;
+    const uint32_t cb = q4_udma_first_chunk_ex(ctx, W, row_count, batch_k, flags, &src);
+    return (cb > 0u && W && src == W->data) ? cb : 0u;
 }
 
 /* Arm 8: Layer-shared FWHT + Q8_G512 pack (eliminates 15/16 redundant gate/up quantizations!). */
@@ -17513,9 +17515,8 @@ typedef struct __attribute__((aligned(64))) {
     float                  *sg_slab[2];
     float                  *sx_dn;
     float                  *dc_dn;
-    float                   w_l2[Q4_DSP_MAX_WORKERS];
-    float                   cur_l2_cap_gu;
-    float                   cur_l2_cap_dn;
+    float                   w_l2_gu[Q4_DSP_MAX_WORKERS];
+    float                   w_l2_dn[Q4_DSP_MAX_WORKERS];
     float                   unit[3];
     float                   dc_shift[3];
     uint32_t                nw_tile[3];
@@ -17533,10 +17534,10 @@ typedef struct __attribute__((aligned(64))) {
     q4_submk_barrier_t      bar;
 } q4_sh_fq2_pipe_t;
 
-static inline float q4_sh_fq2_max_l2(const q4_sh_fq2_pipe_t *p, uint32_t nw) {
+static inline float q4_sh_fq2_max_l2(const float *arr, uint32_t nw) {
     float m = 0.0f;
     for (uint32_t w = 0u; w < nw; ++w) {
-        if (p->w_l2[w] > m) m = p->w_l2[w];
+        if (arr[w] > m) m = arr[w];
     }
     return m;
 }
@@ -17629,7 +17630,7 @@ static inline void q4_sh_fq2_prelude(q4_sh_fq2_pipe_t *p, uint32_t sl, uint32_t 
         }
         q4_hmx_pack_act_quad_u8_v81(u8_q4, p->v_act_gu[slot] + (size_t)q * 128u, 2048u);
     }
-    p->w_l2[wid] = local_l2;
+    p->w_l2_gu[wid] = local_l2;
 }
 
 /* L1D-hot gate+up epilogue -> rot_out -> SiLU*u -> down rot_in -> U8 quant -> act_dn pack. */
@@ -17686,7 +17687,7 @@ static inline void q4_sh_fq2_gu_epi(q4_sh_fq2_pipe_t *p, uint32_t sl, uint32_t s
         }
         q4_hmx_pack_act_quad_u8_v81(u8_q4, p->v_act_dn + (size_t)q * 128u, 512u);
     }
-    p->w_l2[wid] = local_l2;
+    p->w_l2_dn[wid] = local_l2;
 }
 
 /* Down epilogue: (quad x band) tasks -> deswizzle -> rot_out(+out_signs) -> NT store to y. */
@@ -17802,14 +17803,13 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
     }
 
     /* Build gate/up bias once from slab-0 max_l2 with 1.44x (1.20x c_norm) HWM headroom!
-     * m=0,1 sw/l2/srow_p & w_l2(prelude 0) were already barrier-synchronized above. */
-    {
-        const float l2_gu0 = q4_sh_fq2_max_l2(p, nw);
-        const float cap_gu = 1.44f * l2_gu0;
-        q4_sh_fq2_build_bias(p, 0, cap_gu, wid, nw);
-        if (wid == 0u) p->cur_l2_cap_gu = cap_gu;
-        Q4_SH_FQ2_BAR();
-    }
+     * Thread-local HWM caps + disjoint w_l2_gu[] / w_l2_dn[] guarantee identical branching
+     * across all nw workers with zero data races and 0 extra barriers (cur_l2_cap_dn=-1.0f
+     * guarantees slab-0 down bias is always initialized even for all-zero activations). */
+    float cur_l2_cap_gu = 1.44f * q4_sh_fq2_max_l2(p->w_l2_gu, nw);
+    float cur_l2_cap_dn = -1.0f;
+    q4_sh_fq2_build_bias(p, 0, cur_l2_cap_gu, wid, nw);
+    Q4_SH_FQ2_BAR();
 
     /* Overlapped 2-HMX-submit/slab pipeline (3 barriers/slab in steady state):
      *   Submit 1: ALL 8 gate + ALL 8 up (K=2048) -> v_out[0] || HVX dn_epi(sl-1) from v_out[1]
@@ -17832,11 +17832,10 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
         q4_sh_fq2_gu_epi(p, sl, cur, wid, nw);
         Q4_SH_FQ2_BAR();
         {
-            const float l2_dn = q4_sh_fq2_max_l2(p, nw);
-            if (l2_dn > p->cur_l2_cap_dn) {
-                const float cap_dn = 1.44f * l2_dn;
-                q4_sh_fq2_build_bias(p, 1, cap_dn, wid, nw);
-                if (wid == 0u) p->cur_l2_cap_dn = cap_dn;
+            const float l2_dn = q4_sh_fq2_max_l2(p->w_l2_dn, nw);
+            if (l2_dn > cur_l2_cap_dn) {
+                cur_l2_cap_dn = 1.44f * l2_dn;
+                q4_sh_fq2_build_bias(p, 1, cur_l2_cap_dn, wid, nw);
                 Q4_SH_FQ2_BAR();
             }
         }
@@ -17850,11 +17849,10 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
         Q4_SH_FQ2_BAR();
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
         if (sl + 1u < p->n_slabs) {
-            const float l2_gu = q4_sh_fq2_max_l2(p, nw);
-            if (l2_gu > p->cur_l2_cap_gu) {
-                const float cap_gu = 1.44f * l2_gu;
-                q4_sh_fq2_build_bias(p, 0, cap_gu, wid, nw);
-                if (wid == 0u) p->cur_l2_cap_gu = cap_gu;
+            const float l2_gu = q4_sh_fq2_max_l2(p->w_l2_gu, nw);
+            if (l2_gu > cur_l2_cap_gu) {
+                cur_l2_cap_gu = 1.44f * l2_gu;
+                q4_sh_fq2_build_bias(p, 0, cur_l2_cap_gu, wid, nw);
                 Q4_SH_FQ2_BAR();
             }
         }
@@ -18019,8 +18017,6 @@ static __attribute__((noinline)) int q4_moe_eval_shared_ws_fused_fitq2_w8a8(
     p.has_sg        = has_sg;
     p.use_nop       = (step_flags & Q4_STEP_FLAG_NOP_PERTURB) ? 1 : 0;
     p.hmx_err       = Q4_OK;
-    p.cur_l2_cap_gu = -1.0f;
-    p.cur_l2_cap_dn = -1.0f;
     q4_submk_barrier_init(&p.bar);
 
     if (q4_session_n_workers(ctx->sess) > 1u) {
@@ -20486,7 +20482,7 @@ static void q4_rr_ftq2_batch_worker(void *arg, uint32_t wid, uint32_t nw) {
         const uint32_t vid = j->heaps[(size_t)r * j->top_m + i].id;
         if (g + 1u < g1) {
             uint32_t rn = r;
-            if (rn + 1u < j->n_rows && j->off[rn + 1u] <= g + 1u) rn++;
+            while (rn + 1u < j->n_rows && j->off[rn + 1u] <= g + 1u) rn++;
             const uint32_t nvid = j->heaps[(size_t)rn * j->top_m + (g + 1u - j->off[rn])].id;
             q4_fitq2_prefetch_fq4p5_row_head(j->mat_base, &j->hdr, nvid);
         }
@@ -22780,6 +22776,9 @@ int q4_lm_head_shortlist_w2_batch_f32(q4_engine_ctx_t *ctx, const q4_tensor_view
 }
 
 static inline int q4_cand_is_better(q4_cand_t a, q4_cand_t b) {
+    const int na = isnan(a.score) ? 1 : 0;
+    const int nb = isnan(b.score) ? 1 : 0;
+    if (na != nb) return nb;
     if (a.score > b.score) return 1;
     if (a.score < b.score) return 0;
     return (a.id < b.id) ? 1 : 0;
@@ -23033,7 +23032,7 @@ int q4_lm_head_shortlist_w2_adaptive_greedy_f32(q4_engine_ctx_t *ctx,
     if (W_2bit->qtype != Q4_QT_HVX_W2_LMHEAD ||
         W_2bit->layout_mode != Q4_LAYOUT_HVX_TILE128_W2 ||
         (V & 127u) != 0u || (K & 127u) != 0u || K < 128u || V < 128u ||
-        K > Q4_HIDDEN_SIZE || W_full->k_cols > Q4_HIDDEN_SIZE) {
+        K > Q4_HIDDEN_SIZE || W_full->k_cols != K || W_full->n_rows != V) {
         return Q4_ERR_INVALID_ARG;
     }
     if (full_top_m == 0u || full_top_m > V) full_top_m = (V < Q4_SHORTLIST_TOP_K) ? V : Q4_SHORTLIST_TOP_K;
@@ -23284,11 +23283,28 @@ int q4_lm_head_shortlist_w2_adaptive_greedy_f32(q4_engine_ctx_t *ctx,
                     for (uint32_t k = 0u; k < K; ++k) sum_sq += xr[k] * xr[k];
                 }
                 if (isfinite(sum_sq) && sum_sq >= 0.0f) {
-                    const float sigma_bound = 1.714f * alpha_max * sqrtf(sum_sq);
+                    const float x_norm      = sqrtf(sum_sq);
+                    const float sigma_bound = 1.714f * alpha_max * x_norm;
                     const float emp_bound   = 2.5f * max_err;
                     float err_bound = (sigma_bound > emp_bound) ? sigma_bound : emp_bound;
                     if (err_bound < 0.25f) err_bound = 0.25f;
-                    if (bv > tail_max_w2[r] + err_bound) accept = 1;
+                    if (bv > tail_max_w2[r] + err_bound) {
+                        /* Per-tail-candidate 5-sigma certificate using each tail row's own alpha[u]
+                         * (prevents a high-norm tail row with negative W2 noise from bypassing Pass 2). */
+                        int tail_safe = 1;
+                        const float k_sig_x = 1.714f * x_norm;
+                        const float emp_flr = (emp_bound > 0.25f) ? emp_bound : 0.25f;
+                        for (uint32_t i = fast_top_m; i < hsz_full[r]; ++i) {
+                            const uint32_t uid = hr[i].id;
+                            if (uid >= V || !isfinite(hr[i].score)) { tail_safe = 0; break; }
+                            const float au = q4_f16_to_f32_bits(alpha_f16[uid]);
+                            if (!isfinite(au) || au < 0.0f) { tail_safe = 0; break; }
+                            const float u_sig = k_sig_x * au;
+                            const float u_bnd = (u_sig > emp_flr) ? u_sig : emp_flr;
+                            if (hr[i].score + u_bnd >= bv) { tail_safe = 0; break; }
+                        }
+                        if (tail_safe) accept = 1;
+                    }
                 }
             }
         }
