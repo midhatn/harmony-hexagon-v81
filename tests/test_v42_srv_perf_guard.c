@@ -890,7 +890,10 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
               "M2 GET /health emits exact [q4:perf] line, structured q4_perf, R=16 hkv_policy & armed kv_aead");
     }
 
-    /* Live POST /api/trim {"level":"critical"} triggers real 0 ms AEAD crypto-shred + fresh key rotation! */
+    /* Live POST /api/trim {"level":"critical"} triggers real 0 ms AEAD crypto-shred +
+     * [M4] zero-cooldown KV-over-MoE urgent reclaim (q4_engine_request_urgent_reclaim)! */
+    CHECK(!q4_engine_is_elastic_shrunk(eng),
+          "M4 engine not elastic-shrunk before POST /api/trim critical");
     {
         const char *body = "{\"level\":\"critical\"}";
         char req[512];
@@ -901,8 +904,11 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
         int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
         CHECK(got > 0 && strstr(resp, "200 OK") != NULL &&
               strstr(resp, "\"kv_aead_shredded\":true") != NULL &&
-              strstr(resp, "\"kv_aead_shred_events\":1") != NULL,
-              "M2 POST /api/trim critical triggers live 0 ms AEAD crypto-shred");
+              strstr(resp, "\"kv_aead_shred_events\":1") != NULL &&
+              strstr(resp, "\"urgent_reclaim\":true") != NULL,
+              "M2+M4 POST /api/trim critical triggers 0 ms AEAD shred & zero-cooldown urgent reclaim");
+        CHECK(q4_engine_is_elastic_shrunk(eng),
+              "M4 POST /api/trim critical latches engine elastic_shrunk via q4_engine_request_urgent_reclaim");
     }
 
     /* Old ciphertext MUST be permanently unrecoverable under the rotated post-shred session! */
@@ -923,8 +929,9 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
                          (unsigned)port, strlen(body), body);
         int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
         CHECK(got > 0 && strstr(resp, "\"kv_aead_shredded\":true") != NULL &&
-              strstr(resp, "\"kv_aead_shred_events\":2") != NULL,
-              "M2 explicit shred_aead=true (incognito_exit) shreds & increments shred_events to 2");
+              strstr(resp, "\"kv_aead_shred_events\":2") != NULL &&
+              strstr(resp, "\"urgent_reclaim\":false") != NULL,
+              "M2+M4 moderate shred_aead=true shreds AEAD (events=2) without triggering critical urgent_reclaim");
     }
 
     /* Direct nativeStopServer teardown shred (rearm=false) permanently locks session */
