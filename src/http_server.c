@@ -2804,6 +2804,8 @@ typedef struct sse_cb_ctx {
     uint64_t              req_seq;
     long                  created;
     uint32_t              emitted;
+    uint32_t              last_timings_emitted;
+    uint64_t              last_timings_ns;
     bool                  ok;
     bool                  peer_disconnected;
     bool                  stream;
@@ -2938,9 +2940,19 @@ static void sse_send_delta_json(sse_cb_ctx_t *sc, const char *delta_body, size_t
         sbuf_puts(&b, "},\"finish_reason\":null}]");
     }
     sc->emitted++;
-    if (sc->cur_tm && (sc->emitted == 1 || (sc->emitted & 3u) == 0)) {
-        sbuf_puts(&b, ",\"timings\":");
-        format_timings_json(&b, sc->cur_tm, sc->backend, true, 1u);
+    if (sc->cur_tm) {
+        const uint64_t now_ns = q4_now_ns();
+        const bool emit_tm = (sc->emitted == 1u) ||
+                             (sc->emitted >= sc->last_timings_emitted + 16u) ||
+                             (sc->last_timings_ns == 0ULL) ||
+                             (now_ns >= sc->last_timings_ns &&
+                              (now_ns - sc->last_timings_ns) >= 250000000ULL);
+        if (emit_tm) {
+            sc->last_timings_emitted = sc->emitted;
+            sc->last_timings_ns      = now_ns;
+            sbuf_puts(&b, ",\"timings\":");
+            format_timings_json(&b, sc->cur_tm, sc->backend, true, 1u);
+        }
     }
     sbuf_puts(&b, "}\n\n");
     sc->ok = send_all(sc->fd, b.data, b.len);

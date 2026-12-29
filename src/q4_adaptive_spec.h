@@ -295,9 +295,9 @@ static inline q4_df2_kv_ring_policy_t q4_df2_resolve_kv_ring_policy_env(
                                          getenv("Q4_DF2_KV_SINKS"));
 }
 
-/* llama.cpp#35503 + H-OPT: Preserve full trained B=8 diffusion draft geometry under
- * 8 GB UFS spill or deep context (>= 4096) when Q4_DF2_SHRINK_B is not explicitly forced,
- * while verifying only the truncated K_v prefix and feeding K_v..7 into H-OPT lookahead. */
+/* Wave C1 (v4.2.1): Re-enable Q4_DF2_ARG7_SHRINK_B on 8 GB UFS spill when K_v < 8
+ * (anchor_pos < 4096) so DFlash-2 cuts draft compute ~45% at K=2..4 while keeping the
+ * deep-context (>= 4096) full-B=8 geometry guard and explicit Q4_DF2_SHRINK_B=0/1 overrides. */
 static inline uint64_t q4_df2_shrink_b_arg7_for_ctx(uint32_t ndraft,
                                                     uint32_t anchor_pos,
                                                     bool ufs_spill_active) {
@@ -305,7 +305,8 @@ static inline uint64_t q4_df2_shrink_b_arg7_for_ctx(uint32_t ndraft,
     if (env && env[0]) {
         return q4_df2_shrink_b_arg7_bit(ndraft, q4_adaptive_spec_parse_env_val(env));
     }
-    if (ufs_spill_active || anchor_pos >= Q4_DF2_FULL_B8_MIN_POS) {
+    (void)ufs_spill_active;
+    if (anchor_pos >= Q4_DF2_FULL_B8_MIN_POS) {
         return 0ULL;
     }
     return q4_df2_shrink_b_arg7_bit(ndraft, true);

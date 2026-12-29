@@ -85,11 +85,17 @@ extern bool q4_moe_lookahead_is_auto_disabled(const q4_moe_lookahead_t *la);
 #define EC_CHUNK_SHRUNK      1u
 #define EC_CHUNK_QUARANTINED 2u
 
-#define EC_TASK_UFS_TO_T1  0u   /* Cold UFS O_DIRECT pread -> Tier-1 slot */
-#define EC_TASK_T2_TO_T1   1u   /* Warm host RAM memcpy -> Tier-1 slot (zero UFS!) */
-#define EC_TASK_UFS_TO_T2  2u   /* Startup preload / direct dma40 stage into Tier-2 slot */
-#define EC_TASK_BG_FLUSH   3u   /* #850: Overlapped Pass A background DMA_BUF_IOCTL_SYNC */
-#define EC_TASK_UFS_TO_STG 4u   /* #963/#965: Engine v1.3.0 D0.5 non-evicting dma40 staging pread */
+#define EC_TASK_UFS_TO_T1      0u   /* Cold UFS O_DIRECT pread -> Tier-1 slot */
+#define EC_TASK_T2_TO_T1       1u   /* Warm host RAM memcpy -> Tier-1 slot (zero UFS!) */
+#define EC_TASK_UFS_TO_T2      2u   /* Startup preload / direct dma40 stage into Tier-2 slot */
+#define EC_TASK_BG_FLUSH       3u   /* #850: Overlapped Pass A background DMA_BUF_IOCTL_SYNC */
+#define EC_TASK_UFS_TO_STG     4u   /* #963/#965: Engine v1.3.0 D0.5 non-evicting dma40 staging pread */
+#define EC_TASK_UFS_PREADV_RUN 5u   /* Wave C1: Parallel multi-expert contiguous preadv run (QD8!) */
+#define EC_TASK_UFS_STRIPE     6u   /* Wave C1: Parallel 4 KiB-aligned sub-chunk stripe of 1 cold expert */
+
+#define EC_MAX_STRIPE_GROUPS   8u
+#define EC_STRIPE_MIN_EXP_B    (256u * 1024u) /* >= 256 KiB cold expert eligible for striping */
+#define EC_STRIPE_MIN_CHUNK_PG 16u            /* >= 64 KiB (16 x 4 KiB pages) per stripe */
 
 /* Engine v1.3.0 (#963/#965): Lock-free atomic staging slot state machine */
 #define EC_STG_FREE        0u
@@ -210,6 +216,32 @@ typedef struct ec_mb_pending {
     uint64_t ufs_bytes;
 } ec_mb_pending_t;
 
+typedef struct ec_preadv_item_meta {
+    uint8_t  kind;
+    int32_t  dmabuf_fd;
+    uint32_t slot_id;
+    uint32_t mb_entry_idx;
+    uint32_t read_bytes;
+    uint64_t dsp_vaddr;
+} ec_preadv_item_meta_t;
+
+typedef struct ec_preadv_plan {
+    q4_8gb_io_req_t       reqs[Q4_MAX_MISSES_PER_LAYER];
+    ec_preadv_item_meta_t meta[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t              sorted_order[Q4_MAX_MISSES_PER_LAYER];
+    q4_8gb_preadv_run_t   runs[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t              n_reqs;
+    uint32_t              n_runs;
+} ec_preadv_plan_t;
+
+typedef struct ec_stripe_grp {
+    ec_mb_pending_t  base_pend;
+    _Atomic uint32_t stripes_rem;
+    _Atomic uint32_t failed;
+    _Atomic int32_t  err_no;
+    _Atomic uint64_t bytes_done;
+} ec_stripe_grp_t;
+
 typedef struct ec_mb_batch {
     q4_miss_mailbox_t *mb;
     uint64_t           req_seq;
@@ -227,6 +259,9 @@ typedef struct ec_mb_batch {
     _Atomic uint32_t   err_count;
     _Atomic int32_t    last_errno;
     _Atomic uint64_t   io_bytes;
+    const ec_preadv_plan_t *preadv_plan;
+    ec_stripe_grp_t   *stripe_grps;
+    uint32_t           n_stripe_grps;
     bool               done;
 } ec_mb_batch_t;
 
@@ -772,6 +807,11 @@ bool q4_ecache_probe_iocoherent_canary_128b(q4_expert_cache_t *ec,
 
 bool q4_ecache_is_dmabuf_sync_enabled(const q4_expert_cache_t *ec) {
     return ec_need_dmabuf_sync(ec);
+}
+
+bool q4_ecache_is_canary_iocoherent(const q4_expert_cache_t *ec) {
+    if (!ec) return false;
+    return atomic_load_explicit(&ec->canary_iocoherent, memory_order_acquire);
 }
 
 static void ec_run_startup_iocoherent_canary(q4_expert_cache_t *ec,
@@ -1372,6 +1412,160 @@ static void *ec_io_worker(void *arg) {
             atomic_store_explicit(&ec->bg_flush_active, false, memory_order_release);
             pthread_cond_broadcast(&ec->done_cv);
             pthread_mutex_unlock(&ec->done_mu);
+            if (from_pf) ec_pf_worker_done(ec);
+            continue;
+        }
+
+        if (task.kind == EC_TASK_UFS_PREADV_RUN) {
+            /* Wave C1: Execute ONE multi-expert contiguous preadv run on this worker thread
+             * so remaining runs/singletons run concurrently at QD8 and stream incrementally! */
+            ec_mb_batch_t *b = task.mb_batch;
+            const ec_preadv_plan_t *pl = b ? b->preadv_plan : NULL;
+            if (b && pl && task.slot_id < pl->n_runs) {
+                const q4_8gb_preadv_run_t *run = &pl->runs[task.slot_id];
+                q4_8gb_preadv_stats_t pstats;
+                memset(&pstats, 0, sizeof(pstats));
+                const int erc = q4_8gb_exec_preadv_runs(
+                    ec->fd, ec->o_direct, pl->reqs, pl->n_reqs, pl->sorted_order,
+                    run, 1u, &pstats);
+                const uint64_t dt = q4_now_ns() - t0;
+                atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, dt, memory_order_relaxed);
+                if (pstats.bytes_read > 0ULL) {
+                    atomic_fetch_add_explicit(&ec->stat_ufs_bytes, pstats.bytes_read, memory_order_relaxed);
+                }
+                atomic_fetch_add_explicit(&ec->stat_preadv_runs, (uint64_t)pstats.total_runs, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ec->stat_preadv_syscalls_saved, (uint64_t)pstats.syscalls_saved, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ec->stat_preadv_reqs_coalesced, (uint64_t)run->count, memory_order_relaxed);
+                ec_arm64_dsb_osh();
+
+                ec_mb_pending_t run_items[Q4_8GB_MAX_RUN_IOV];
+                uint32_t n_ri = 0u;
+                for (uint32_t k = 0u; k < run->count && n_ri < Q4_8GB_MAX_RUN_IOV; k++) {
+                    const uint32_t s_idx = run->first_sorted + k;
+                    if (s_idx >= pl->n_reqs) break;
+                    const uint32_t rq_i = pl->sorted_order[s_idx];
+                    if (rq_i >= pl->n_reqs) break;
+                    const ec_preadv_item_meta_t *m = &pl->meta[rq_i];
+                    ec_mb_pending_t *pi = &run_items[n_ri++];
+                    pi->kind         = m->kind;
+                    pi->ok           = (erc == 0) ? 1u : 0u;
+                    pi->err_no       = (erc == 0) ? 0 : EIO;
+                    pi->dmabuf_fd    = m->dmabuf_fd;
+                    pi->slot_id      = m->slot_id;
+                    pi->mb_entry_idx = m->mb_entry_idx;
+                    pi->dsp_vaddr    = m->dsp_vaddr;
+                    pi->ufs_bytes    = (erc == 0) ? (uint64_t)m->read_bytes : 0ULL;
+                }
+                if (n_ri > 0u) {
+                    if (b->flush_thresh <= 1u) {
+                        ec_publish_mb_entries(ec, b, run_items, n_ri);
+                    } else {
+                        ec_mb_pending_t pre_flush[Q4_MAX_MISSES_PER_LAYER];
+                        uint32_t n_pre = 0u;
+                        ec_mb_pending_t local_items[Q4_MAX_MISSES_PER_LAYER];
+                        uint32_t n_local = 0u;
+                        pthread_mutex_lock(&b->flush_mu);
+                        if (b->pending_cnt + n_ri > Q4_MAX_MISSES_PER_LAYER && b->pending_cnt > 0u) {
+                            n_pre = b->pending_cnt;
+                            memcpy(pre_flush, b->pending, n_pre * sizeof(ec_mb_pending_t));
+                            b->pending_cnt = 0u;
+                        }
+                        memcpy(b->pending + b->pending_cnt, run_items, n_ri * sizeof(ec_mb_pending_t));
+                        b->pending_cnt    += n_ri;
+                        b->finished_tasks += n_ri;
+                        const bool bypass = atomic_load_explicit(&b->no_batch_flush, memory_order_acquire);
+                        if (bypass || b->pending_cnt >= b->flush_thresh || b->finished_tasks >= b->n_io_tasks) {
+                            n_local = b->pending_cnt;
+                            memcpy(local_items, b->pending, n_local * sizeof(ec_mb_pending_t));
+                            b->pending_cnt = 0u;
+                        }
+                        pthread_mutex_unlock(&b->flush_mu);
+                        if (n_pre > 0u)   ec_publish_mb_entries(ec, b, pre_flush, n_pre);
+                        if (n_local > 0u) ec_publish_mb_entries(ec, b, local_items, n_local);
+                    }
+                }
+            }
+            if (from_pf) ec_pf_worker_done(ec);
+            continue;
+        }
+
+        if (task.kind == EC_TASK_UFS_STRIPE) {
+            /* Wave C1: Parallel 4 KiB-aligned sub-chunk stripe of one cold expert (small-wave QD8!). */
+            ec_mb_batch_t *b = task.mb_batch;
+            ec_stripe_grp_t *grp = (b && b->stripe_grps && task.slot_id < b->n_stripe_grps)
+                                 ? &b->stripe_grps[task.slot_id] : NULL;
+            ssize_t r = -1;
+            if (ec->o_direct && task.dmabuf_fd >= 0) {
+                uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
+                if (bb) {
+                    r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
+                    if (r == (ssize_t)task.read_bytes) {
+                        ec_copy_nt(task.dst_ptr, bb, (size_t)r);
+                        ec_arm64_dsb_osh();
+                    }
+                } else {
+                    errno = ENOMEM;
+                }
+            } else {
+                r = pread_full(ec->fd, task.dst_ptr, task.read_bytes, task.file_offset, ec->o_direct);
+                if (r < 0 && errno == EFAULT && ec->o_direct) {
+                    uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
+                    if (bb) {
+                        r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
+                        if (r == (ssize_t)task.read_bytes) {
+                            ec_copy_nt(task.dst_ptr, bb, (size_t)r);
+                            ec_arm64_dsb_osh();
+                        }
+                    }
+                }
+            }
+            const uint64_t dt = q4_now_ns() - t0;
+            atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, dt, memory_order_relaxed);
+            if (r == (ssize_t)task.read_bytes) {
+                ufs_bytes = (uint64_t)r;
+                atomic_fetch_add_explicit(&ec->stat_ufs_bytes, ufs_bytes, memory_order_relaxed);
+                ec_arm64_dsb_osh();
+                ok = true;
+            } else {
+                err_no = (r < 0 && errno) ? errno : EIO;
+            }
+            if (grp) {
+                if (ok) {
+                    atomic_fetch_add_explicit(&grp->bytes_done, ufs_bytes, memory_order_relaxed);
+                } else {
+                    atomic_store_explicit(&grp->failed, 1u, memory_order_release);
+                    atomic_store_explicit(&grp->err_no, err_no ? err_no : EIO, memory_order_relaxed);
+                }
+                if (atomic_fetch_sub_explicit(&grp->stripes_rem, 1u, memory_order_acq_rel) == 1u) {
+                    ec_arm64_dsb_osh();
+                    ec_mb_pending_t pend = grp->base_pend;
+                    const bool g_ok = (atomic_load_explicit(&grp->failed, memory_order_acquire) == 0u);
+                    pend.ok        = g_ok ? 1u : 0u;
+                    pend.err_no    = g_ok ? 0 : atomic_load_explicit(&grp->err_no, memory_order_relaxed);
+                    pend.ufs_bytes = g_ok ? atomic_load_explicit(&grp->bytes_done, memory_order_relaxed) : 0ULL;
+
+                    ec_mb_pending_t local_items[Q4_MAX_MISSES_PER_LAYER];
+                    uint32_t n_local = 0u;
+                    if (b->flush_thresh <= 1u) {
+                        local_items[0] = pend;
+                        n_local = 1u;
+                    } else {
+                        pthread_mutex_lock(&b->flush_mu);
+                        b->pending[b->pending_cnt++] = pend;
+                        b->finished_tasks++;
+                        const bool bypass = atomic_load_explicit(&b->no_batch_flush, memory_order_acquire);
+                        if (bypass || b->pending_cnt >= b->flush_thresh || b->finished_tasks >= b->n_io_tasks) {
+                            n_local = b->pending_cnt;
+                            memcpy(local_items, b->pending, n_local * sizeof(ec_mb_pending_t));
+                            b->pending_cnt = 0u;
+                        }
+                        pthread_mutex_unlock(&b->flush_mu);
+                    }
+                    if (n_local > 0u) {
+                        ec_publish_mb_entries(ec, b, local_items, n_local);
+                    }
+                }
+            }
             if (from_pf) ec_pf_worker_done(ec);
             continue;
         }
@@ -4692,78 +4886,175 @@ uint32_t q4_ecache_compute_flush_thresh(uint32_t n_tasks,
 /* v4.1: Coalesce contiguous cold UFS tasks (clustered 2 MiB .q4rm runs) via q4_8gb_plan_preadv_runs
  * + q4_8gb_exec_preadv_runs when >= 2 cold UFS tasks merge into strictly fewer syscalls.
  * Preserves full 8-thread UFS QD8 parallelism when misses are non-contiguous random offsets! */
-static bool ec_try_coalesced_ufs_preadv(q4_expert_cache_t *ec,
-                                        ec_mb_batch_t *batch,
-                                        ec_io_task_t *tasks,
-                                        uint32_t *io_n_tasks) {
-    if (!ec || !batch || !tasks || !io_n_tasks || *io_n_tasks < 2u || ec->fd < 0) return false;
-    const uint32_t nt = *io_n_tasks;
-    uint32_t ufs_idx[Q4_MAX_MISSES_PER_LAYER];
-    q4_8gb_io_req_t reqs[Q4_MAX_MISSES_PER_LAYER];
-    uint32_t n_ufs = 0u;
-    for (uint32_t i = 0u; i < nt; i++) {
-        if ((tasks[i].kind == EC_TASK_UFS_TO_T1 || tasks[i].kind == EC_TASK_UFS_TO_T2) &&
-            tasks[i].dst_ptr != NULL && tasks[i].read_bytes > 0u) {
-            ufs_idx[n_ufs] = i;
-            reqs[n_ufs].file_offset = tasks[i].file_offset;
-            reqs[n_ufs].byte_len    = tasks[i].read_bytes;
-            reqs[n_ufs].req_id      = n_ufs;
-            reqs[n_ufs].dst_ptr     = tasks[i].dst_ptr;
-            reqs[n_ufs].is_dmabuf   = (tasks[i].dmabuf_fd >= 0);
-            n_ufs++;
+/* Wave C1 (v4.2.1): Parallel UFS preadv run-packing + small-wave 4 KiB-aligned sub-chunk
+ * striping. NEVER executes runs serially on the main thread (eliminates QD1 serialization!);
+ * every multi-expert contiguous run becomes 1 parallel EC_TASK_UFS_PREADV_RUN worker task,
+ * singleton misses remain parallel worker tasks, and small waves (1..4 cold misses with spare
+ * workers) stripe 4 KiB-aligned sub-chunks across workers for full QD8 UFS 4.1 concurrency. */
+static uint32_t ec_plan_parallel_ufs_tasks(q4_expert_cache_t *ec,
+                                           ec_mb_batch_t *batch,
+                                           ec_preadv_plan_t *plan,
+                                           ec_stripe_grp_t *stripe_grps,
+                                           const ec_io_task_t *in_tasks,
+                                           uint32_t n_in,
+                                           ec_io_task_t *out_tasks,
+                                           uint32_t out_cap) {
+    if (!ec || !batch || !in_tasks || !out_tasks || n_in == 0u || out_cap == 0u) return 0u;
+
+    ec_io_task_t stage[Q4_MAX_MISSES_PER_LAYER];
+    uint32_t n_stage = 0u;
+    uint8_t consumed[Q4_MAX_MISSES_PER_LAYER];
+    memset(consumed, 0, n_in);
+
+    /* Phase 1: Pack ONLY multi-expert contiguous UFS runs (count >= 2) into parallel
+     * EC_TASK_UFS_PREADV_RUN tasks; leave singletons & T2_TO_T1 tasks untouched! */
+    if (plan && n_in >= 2u && ec->fd >= 0) {
+        uint32_t ufs_idx[Q4_MAX_MISSES_PER_LAYER];
+        uint32_t n_ufs = 0u;
+        for (uint32_t i = 0u; i < n_in; i++) {
+            const ec_io_task_t *tk = &in_tasks[i];
+            if ((tk->kind == EC_TASK_UFS_TO_T1 || tk->kind == EC_TASK_UFS_TO_T2) &&
+                tk->mb_batch == batch && tk->dst_ptr != NULL && tk->read_bytes > 0u) {
+                ufs_idx[n_ufs]             = i;
+                plan->reqs[n_ufs].file_offset = tk->file_offset;
+                plan->reqs[n_ufs].byte_len    = tk->read_bytes;
+                plan->reqs[n_ufs].req_id      = n_ufs;
+                plan->reqs[n_ufs].dst_ptr     = tk->dst_ptr;
+                plan->reqs[n_ufs].is_dmabuf   = (tk->dmabuf_fd >= 0);
+                plan->meta[n_ufs].kind        = tk->kind;
+                plan->meta[n_ufs].dmabuf_fd   = tk->dmabuf_fd;
+                plan->meta[n_ufs].slot_id     = tk->slot_id;
+                plan->meta[n_ufs].mb_entry_idx= tk->mb_entry_idx;
+                plan->meta[n_ufs].read_bytes  = tk->read_bytes;
+                plan->meta[n_ufs].dsp_vaddr   = tk->dsp_vaddr;
+                n_ufs++;
+            }
+        }
+        if (n_ufs >= 2u) {
+            const int n_runs = q4_8gb_plan_preadv_runs(
+                plan->reqs, n_ufs, Q4_8GB_DEFAULT_MAX_RUN_BYTES, ec->o_direct,
+                plan->sorted_order, plan->runs, Q4_MAX_MISSES_PER_LAYER);
+            if (n_runs > 0 && (uint32_t)n_runs < n_ufs) {
+                plan->n_reqs = n_ufs;
+                plan->n_runs = (uint32_t)n_runs;
+                bool any_multi = false;
+                for (uint32_t r = 0u; r < (uint32_t)n_runs; r++) {
+                    const q4_8gb_preadv_run_t *run = &plan->runs[r];
+                    if (run->count < 2u) continue;
+                    bool ok_mark = true;
+                    for (uint32_t k = 0u; k < run->count; k++) {
+                        const uint32_t s_idx = run->first_sorted + k;
+                        if (s_idx >= n_ufs || plan->sorted_order[s_idx] >= n_ufs) {
+                            ok_mark = false;
+                            break;
+                        }
+                    }
+                    if (!ok_mark || n_stage >= Q4_MAX_MISSES_PER_LAYER) continue;
+                    for (uint32_t k = 0u; k < run->count; k++) {
+                        const uint32_t rq_i = plan->sorted_order[run->first_sorted + k];
+                        consumed[ufs_idx[rq_i]] = 1u;
+                    }
+                    ec_io_task_t rt;
+                    memset(&rt, 0, sizeof(rt));
+                    rt.kind        = EC_TASK_UFS_PREADV_RUN;
+                    rt.slot_id     = r;
+                    rt.t2_src_id   = EC_INVALID_SLOT;
+                    rt.file_offset = run->file_offset;
+                    rt.read_bytes  = run->total_bytes;
+                    rt.dmabuf_fd   = -1;
+                    rt.mb_batch    = batch;
+                    stage[n_stage++] = rt;
+                    any_multi = true;
+                }
+                if (any_multi) {
+                    batch->preadv_plan = plan;
+                }
+            }
         }
     }
-    if (n_ufs < 2u) return false;
 
-    uint32_t sorted_order[Q4_MAX_MISSES_PER_LAYER];
-    q4_8gb_preadv_run_t runs[Q4_MAX_MISSES_PER_LAYER];
-    const int n_runs = q4_8gb_plan_preadv_runs(
-        reqs, n_ufs, Q4_8GB_DEFAULT_MAX_RUN_BYTES, ec->o_direct,
-        sorted_order, runs, Q4_MAX_MISSES_PER_LAYER);
-    if (n_runs <= 0 || (uint32_t)n_runs >= n_ufs) {
-        return false; /* No contiguous merging possible -> keep 8T parallel worker QD8! */
+    for (uint32_t i = 0u; i < n_in && n_stage < Q4_MAX_MISSES_PER_LAYER; i++) {
+        if (!consumed[i]) stage[n_stage++] = in_tasks[i];
     }
 
-    q4_8gb_preadv_stats_t pstats;
-    memset(&pstats, 0, sizeof(pstats));
-    const uint64_t t0 = q4_now_ns();
-    const int erc = q4_8gb_exec_preadv_runs(
-        ec->fd, ec->o_direct, reqs, n_ufs, sorted_order, runs, (uint32_t)n_runs, &pstats);
-    const uint64_t dt = q4_now_ns() - t0;
-    atomic_fetch_add_explicit(&ec->stat_ufs_read_ns, dt, memory_order_relaxed);
-    if (pstats.bytes_read > 0ULL) {
-        atomic_fetch_add_explicit(&ec->stat_ufs_bytes, pstats.bytes_read, memory_order_relaxed);
+    /* Phase 2: Small-wave cold-miss sub-chunk striping (1..4 misses with spare I/O workers).
+     * Splits 4 KiB-aligned cold experts >= 256 KiB into 2..4 parallel 4 KiB-aligned stripes
+     * so small decode miss waves saturate 8-thread QD8 UFS 4.1 bandwidth! */
+    uint32_t n_out = 0u;
+    const uint32_t n_workers = (ec->num_threads > 0) ? (uint32_t)ec->num_threads : 1u;
+    uint32_t stripes_target = 1u;
+    if (stripe_grps && ec->fd >= 0 && n_workers >= 4u && n_stage > 0u && n_stage < n_workers) {
+        stripes_target = n_workers / n_stage;
+        if (stripes_target > 4u) stripes_target = 4u;
     }
-    atomic_fetch_add_explicit(&ec->stat_preadv_runs, (uint64_t)pstats.total_runs, memory_order_relaxed);
-    atomic_fetch_add_explicit(&ec->stat_preadv_syscalls_saved, (uint64_t)pstats.syscalls_saved, memory_order_relaxed);
-    atomic_fetch_add_explicit(&ec->stat_preadv_reqs_coalesced, (uint64_t)pstats.total_reqs, memory_order_relaxed);
-    ec_arm64_dsb_osh();
 
-    ec_mb_pending_t items[Q4_MAX_MISSES_PER_LAYER];
-    for (uint32_t j = 0u; j < n_ufs; j++) {
-        const ec_io_task_t *tk = &tasks[ufs_idx[j]];
-        items[j].kind         = tk->kind;
-        items[j].ok           = (erc == 0) ? 1u : 0u;
-        items[j].err_no       = (erc == 0) ? 0 : EIO;
-        items[j].dmabuf_fd    = tk->dmabuf_fd;
-        items[j].slot_id      = tk->slot_id;
-        items[j].mb_entry_idx = tk->mb_entry_idx;
-        items[j].dsp_vaddr    = tk->dsp_vaddr;
-        items[j].ufs_bytes    = (erc == 0) ? (uint64_t)tk->read_bytes : 0ULL;
-    }
-    ec_publish_mb_entries(ec, batch, items, n_ufs);
-
-    /* Compact tasks[] to leave only any non-UFS (e.g. T2_TO_T1) tasks for worker pool */
-    uint32_t keep = 0u;
-    for (uint32_t i = 0u; i < nt; i++) {
-        bool was_ufs = false;
-        for (uint32_t j = 0u; j < n_ufs; j++) {
-            if (ufs_idx[j] == i) { was_ufs = true; break; }
+    uint32_t n_grps = 0u;
+    for (uint32_t i = 0u; i < n_stage; i++) {
+        const ec_io_task_t *tk = &stage[i];
+        bool can_stripe = (stripes_target >= 2u &&
+                           n_grps < EC_MAX_STRIPE_GROUPS &&
+                           (tk->kind == EC_TASK_UFS_TO_T1 || tk->kind == EC_TASK_UFS_TO_T2) &&
+                           tk->mb_batch == batch &&
+                           tk->dst_ptr != NULL &&
+                           tk->read_bytes >= EC_STRIPE_MIN_EXP_B &&
+                           (tk->file_offset & 4095ULL) == 0ULL &&
+                           (tk->read_bytes & 4095u) == 0u);
+        uint32_t ns = 1u;
+        if (can_stripe) {
+            const uint32_t total_pages = tk->read_bytes >> 12;
+            ns = stripes_target;
+            if (total_pages < ns * EC_STRIPE_MIN_CHUNK_PG) {
+                ns = total_pages / EC_STRIPE_MIN_CHUNK_PG;
+            }
+            if (ns < 2u || n_out + ns > out_cap) {
+                can_stripe = false;
+            }
         }
-        if (!was_ufs) tasks[keep++] = tasks[i];
+        if (can_stripe) {
+            const uint32_t gidx = n_grps++;
+            ec_stripe_grp_t *grp = &stripe_grps[gidx];
+            memset(grp, 0, sizeof(*grp));
+            grp->base_pend.kind         = tk->kind;
+            grp->base_pend.ok           = 1u;
+            grp->base_pend.err_no       = 0;
+            grp->base_pend.dmabuf_fd    = tk->dmabuf_fd;
+            grp->base_pend.slot_id      = tk->slot_id;
+            grp->base_pend.mb_entry_idx = tk->mb_entry_idx;
+            grp->base_pend.dsp_vaddr    = tk->dsp_vaddr;
+            grp->base_pend.ufs_bytes    = 0ULL;
+            atomic_init(&grp->stripes_rem, ns);
+            atomic_init(&grp->failed, 0u);
+            atomic_init(&grp->err_no, 0);
+            atomic_init(&grp->bytes_done, 0ULL);
+
+            const uint32_t total_pages = tk->read_bytes >> 12;
+            const uint32_t base_pg     = total_pages / ns;
+            const uint32_t rem_pg      = total_pages % ns;
+            uint32_t off_bytes = 0u;
+            for (uint32_t s = 0u; s < ns; s++) {
+                const uint32_t len_bytes = (base_pg + ((s < rem_pg) ? 1u : 0u)) << 12;
+                ec_io_task_t st;
+                memset(&st, 0, sizeof(st));
+                st.kind        = EC_TASK_UFS_STRIPE;
+                st.slot_id     = gidx;
+                st.t2_src_id   = EC_INVALID_SLOT;
+                st.file_offset = tk->file_offset + (uint64_t)off_bytes;
+                st.read_bytes  = len_bytes;
+                st.dst_ptr     = tk->dst_ptr + off_bytes;
+                st.dmabuf_fd   = tk->dmabuf_fd;
+                st.mb_batch    = batch;
+                out_tasks[n_out++] = st;
+                off_bytes += len_bytes;
+            }
+        } else if (n_out < out_cap) {
+            out_tasks[n_out++] = *tk;
+        }
     }
-    *io_n_tasks = keep;
-    return true;
+    if (n_grps > 0u) {
+        batch->stripe_grps   = stripe_grps;
+        batch->n_stripe_grps = n_grps;
+    }
+    return n_out;
 }
 
 /* Serve canonical include/q4_ipc.h incremental miss mailbox */
@@ -4783,6 +5074,41 @@ int q4_ecache_serve_mailbox(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb) {
             pthread_cond_broadcast(&ec->q_cv);
         }
         pthread_mutex_unlock(&ec->q_mu);
+    }
+    /* Wave C1 (v4.2.1): Wire live post-wave cross-layer lookahead dispatch (L+1/L+2 onto
+     * d05_stg or free T2/T1 pf_queue) for decode/verify waves (batch_k <= Q4_D05_MAX_K)
+     * strictly AFTER demand_active==0 so demand waves always preempt lookahead prefetch! */
+    if (rc == 0 && mb->batch_k <= Q4_D05_MAX_K && mb->layer_id < ec->num_layers &&
+        atomic_load_explicit(&ec->all_pinned_atomic, memory_order_acquire) == 0u) {
+        uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
+        uint32_t n_obs = 0u;
+        uint32_t n_mb  = mb->n_misses;
+        if (n_mb > Q4_MAX_MISSES_PER_LAYER) n_mb = Q4_MAX_MISSES_PER_LAYER;
+        for (uint32_t i = 0u; i < n_mb; i++) {
+            if (mb->entries[i].layer_id == mb->layer_id &&
+                mb->entries[i].expert_id < ec->experts_per_layer) {
+                obs_eids[n_obs++] = mb->entries[i].expert_id;
+            }
+        }
+        pthread_mutex_lock(&ec->mu);
+        const bool has_la = (ec->lookahead != NULL);
+        const uint32_t pass_pos = ec->cur_pass_id;
+        if (has_la && n_obs == 0u && mb->layer_id < 64u) {
+            /* All-hit layer (n_misses == 0): seed lookahead from recent_exp[layer_id] */
+            uint32_t nh = ec->recent_cnt[mb->layer_id];
+            if (nh > 8u) nh = 8u;
+            if (nh > 0u) {
+                memcpy(obs_eids, ec->recent_exp[mb->layer_id], nh * sizeof(uint16_t));
+                n_obs = nh;
+            }
+        }
+        pthread_mutex_unlock(&ec->mu);
+        if (has_la) {
+            (void)q4_ecache_dispatch_all_hit_lookahead(
+                ec, mb->layer_id, pass_pos,
+                n_obs > 0u ? obs_eids : NULL, NULL, n_obs,
+                NULL, NULL, NULL);
+        }
     }
     /* Stage-3b (#83/#476): Post-wave bounded cross-layer prefetch runs AFTER demand_active==0
      * and enqueues strictly onto pf_queue so demand misses always preempt it! */
@@ -4826,6 +5152,8 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
 
     ec_mb_batch_t batch;
     memset(&batch, 0, sizeof(batch));
+    ec_preadv_plan_t preadv_plan;
+    ec_stripe_grp_t  stripe_grps[EC_MAX_STRIPE_GROUPS];
     batch.mb            = mb;
     batch.req_seq       = req_seq;
     batch.start_ns      = q4_now_ns();
@@ -5483,12 +5811,16 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
      * FIRST (~2 us) so 8-thread UFS 4.1 DMA overlaps 100% behind the strag_hits ioctl! */
     bool tasks_enqueued_early = false;
     if (n_tasks > 0u && n_strag_hits > 0u) {
+        ec_io_task_t planned[Q4_MAX_MISSES_PER_LAYER];
+        const uint32_t n_planned = ec_plan_parallel_ufs_tasks(
+            ec, &batch, &preadv_plan, stripe_grps,
+            tasks, n_tasks, planned, Q4_MAX_MISSES_PER_LAYER);
         batch.n_io_tasks   = n_tasks;
         batch.flush_thresh = q4_ecache_compute_flush_thresh(
             n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
             atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire));
-        if (n_tasks > 1u) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
-        (void)ec_enqueue_tasks(ec, tasks, n_tasks);
+        if (n_planned > 1u) qsort(planned, n_planned, sizeof(ec_io_task_t), cmp_task_prio);
+        (void)ec_enqueue_tasks(ec, planned, n_planned);
         total_enqueued += n_tasks;
         tasks_enqueued_early = true;
     }
@@ -5612,17 +5944,19 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
 
     /* Enqueue Tier-3 UFS reads FIRST so UFS 4.1 8T DMA overlaps our 6T NEON compute
      * AND overlaps Hexagon v81 uDMA on Tier-1 hits (3-way hardware concurrency!).
-     * #944 (#939 §0): Lift batch_k >= 16 gate so K=1..8 decode miss batches (n_tasks >= 2)
-     * ALSO coalesce DMA_BUF_IOCTL_SYNC instead of serializing per-expert on dma_buf->lock! */
+     * Wave C1: Parallel EC_TASK_UFS_PREADV_RUN + small-wave 4 KiB EC_TASK_UFS_STRIPE! */
     if (n_tasks > 0u && !tasks_enqueued_early) {
-        (void)ec_try_coalesced_ufs_preadv(ec, &batch, tasks, &n_tasks);
-        if (n_tasks > 0u) {
+        ec_io_task_t planned[Q4_MAX_MISSES_PER_LAYER];
+        const uint32_t n_planned = ec_plan_parallel_ufs_tasks(
+            ec, &batch, &preadv_plan, stripe_grps,
+            tasks, n_tasks, planned, Q4_MAX_MISSES_PER_LAYER);
+        if (n_planned > 0u) {
             batch.n_io_tasks   = n_tasks;
             batch.flush_thresh = q4_ecache_compute_flush_thresh(
                 n_tasks, ec->num_threads, ec_need_dmabuf_sync(ec),
                 atomic_load_explicit(&batch.no_batch_flush, memory_order_acquire));
-            if (n_tasks > 1u) qsort(tasks, n_tasks, sizeof(ec_io_task_t), cmp_task_prio);
-            (void)ec_enqueue_tasks(ec, tasks, n_tasks);
+            if (n_planned > 1u) qsort(planned, n_planned, sizeof(ec_io_task_t), cmp_task_prio);
+            (void)ec_enqueue_tasks(ec, planned, n_planned);
             total_enqueued += n_tasks;
         }
     }
@@ -6325,16 +6659,20 @@ static int ec_serve_mailbox_inner(q4_expert_cache_t *ec, q4_miss_mailbox_t *mb, 
                 (void)q4_moe_lookahead_observe_layer_outcome(
                     la, pass_pos, wave_pf_use, pf_iss_delta, wave_ufs_miss, wave_ram_hits);
             }
-            uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
-            uint32_t n_obs = 0u;
-            for (uint32_t i = 0u; i < n; i++) {
-                if (mb->entries[i].layer_id == mb->layer_id &&
-                    mb->entries[i].expert_id < ec->experts_per_layer) {
-                    obs_eids[n_obs++] = mb->entries[i].expert_id;
+            /* Wave C1: Decode/verify waves (batch_k <= Q4_D05_MAX_K) observe & dispatch L+1/L+2
+             * lookahead in q4_ecache_serve_mailbox() right after demand_active drops to 0 (no double-observe!). */
+            if (mb->batch_k > Q4_D05_MAX_K) {
+                uint16_t obs_eids[Q4_MAX_MISSES_PER_LAYER];
+                uint32_t n_obs = 0u;
+                for (uint32_t i = 0u; i < n; i++) {
+                    if (mb->entries[i].layer_id == mb->layer_id &&
+                        mb->entries[i].expert_id < ec->experts_per_layer) {
+                        obs_eids[n_obs++] = mb->entries[i].expert_id;
+                    }
                 }
-            }
-            if (n_obs > 0u) {
-                q4_moe_lookahead_observe_layer(la, mb->layer_id, pass_pos, obs_eids, NULL, n_obs, NULL);
+                if (n_obs > 0u) {
+                    q4_moe_lookahead_observe_layer(la, mb->layer_id, pass_pos, obs_eids, NULL, n_obs, NULL);
+                }
             }
         }
     }

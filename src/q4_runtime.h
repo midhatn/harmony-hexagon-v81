@@ -1639,6 +1639,8 @@ void     q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_thr
 void     q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_status);
 int      q4_ecache_get_tier2_thermal_status(const q4_expert_cache_t *ec);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
+bool     q4_ecache_is_dmabuf_sync_enabled(const q4_expert_cache_t *ec);
+bool     q4_ecache_is_canary_iocoherent(const q4_expert_cache_t *ec);
 /* #281: O(1) multiplicative decayed frequency (H=8) & prefill (K>=32) cold-admission */
 void     q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable);
 void     q4_ecache_advance_pass(q4_expert_cache_t *ec);
@@ -5031,6 +5033,64 @@ int          q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
                                                       bool *out_has_astra,
                                                       bool *out_used_fused);
 
+/* Wave C1 (v4.2.1): Split async OP=19 (Q4_OP_SPEC_COMMIT_AND_DRAFT) submit/wait so host
+ * timings + SSE JSON/TCP streaming execute on Oryon CPU in parallel with Hexagon DSP OP=19! */
+typedef struct q4_spec_async_op19 {
+    bool           in_flight;
+    int            sync_rc;
+    uint64_t       ring_seq;
+    uint64_t       ring_t0_ns;
+    void          *ring_owned_adpf;
+    uint32_t       n_keep;
+    uint32_t       verify_k;
+    uint32_t       pos_start;
+    int32_t        next_anchor_tok;
+    uint32_t       next_draft_steps;
+    bool           taps_dsp_local;
+    bool           tree_verify;
+    uint8_t        win_path[8];
+    bool           req_astra;
+    bool           req_top2;
+    bool           want_astra_tree;
+    bool           want_top2;
+    q4_cmd_t       cmd;
+    /* Stashed results when backend ran synchronously (href / cpu-ref / fallback) */
+    uint32_t       sync_n_drafted;
+    bool           sync_has_top2;
+    bool           sync_has_astra;
+    bool           sync_used_fused;
+} q4_spec_async_op19_t;
+
+bool         q4_engine_dflash2_commit_and_draft_astra_can_async(const q4_engine_t *eng);
+int          q4_engine_dflash2_commit_and_draft_astra_begin(q4_engine_t *eng,
+                                                            uint32_t n_keep,
+                                                            uint32_t verify_k,
+                                                            uint32_t pos_start,
+                                                            int32_t next_anchor_tok,
+                                                            uint32_t next_draft_steps,
+                                                            bool taps_dsp_local,
+                                                            bool tree_verify,
+                                                            const uint8_t win_path[8],
+                                                            bool want_astra_tree,
+                                                            bool want_top2,
+                                                            int32_t *out_tok1,
+                                                            int32_t *out_tok2,
+                                                            float *out_p1,
+                                                            float *out_p2,
+                                                            q4_spec_tree_t *out_astra_tree,
+                                                            q4_spec_async_op19_t *out_async);
+int          q4_engine_dflash2_commit_and_draft_astra_end(q4_engine_t *eng,
+                                                          q4_spec_async_op19_t *async_op,
+                                                          int32_t *out_tok1,
+                                                          int32_t *out_tok2,
+                                                          float *out_p1,
+                                                          float *out_p2,
+                                                          q4_spec_tree_t *out_astra_tree,
+                                                          uint32_t *out_n_drafted,
+                                                          bool *out_has_top2,
+                                                          bool *out_has_astra,
+                                                          bool *out_used_fused);
+
 int          q4_engine_mtp_catchup(q4_engine_t *eng,
                                    const int32_t *next_tokens,
                                    uint32_t n_tok,
@@ -5251,6 +5311,25 @@ int          q4_ipc_ring_submit_and_pump_full(q4_ipc_ring_t *ring,
                                               q4_kv_paging_host_ctx_t *kv_mb_ctx,
                                               q4_engram_ctx_t *engram,
                                               const q4_cmd_t *cmd,
+                                              q4_cpl_t *out_cpl,
+                                              _Atomic bool *abort_flag,
+                                              const _Atomic bool *loop_exited,
+                                              const _Atomic int *loop_rc,
+                                              uint64_t timeout_ms);
+/* Wave C1 (v4.2.1): Split non-blocking ring submit + completion/mailbox pump */
+int          q4_ipc_ring_submit_async(q4_ipc_ring_t *ring,
+                                      const q4_cmd_t *cmd,
+                                      _Atomic bool *abort_flag,
+                                      const _Atomic bool *loop_exited,
+                                      const _Atomic int *loop_rc,
+                                      uint64_t timeout_ms,
+                                      uint64_t *out_seq);
+int          q4_ipc_ring_wait_completion_full(q4_ipc_ring_t *ring,
+                                              q4_expert_cache_t *ec,
+                                              q4_kv_paging_host_ctx_t *kv_mb_ctx,
+                                              q4_engram_ctx_t *engram,
+                                              uint64_t expected_seq,
+                                              uint32_t opcode,
                                               q4_cpl_t *out_cpl,
                                               _Atomic bool *abort_flag,
                                               const _Atomic bool *loop_exited,
