@@ -21,6 +21,7 @@
 #include "q4_img_te_prefix_cache.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -101,6 +102,31 @@ static void eng_set_err(q4_img_engine_t *eng, const char *msg) {
     snprintf(eng->last_err, sizeof(eng->last_err), "%s", msg ? msg : "");
 }
 
+static bool parse_env_bool_strict(const char *v, bool *out_b) {
+    if (!v || !v[0] || !out_b) return false;
+    if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0) {
+        *out_b = true;
+        return true;
+    }
+    if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0) {
+        *out_b = false;
+        return true;
+    }
+    return false;
+}
+
+static void parse_env_f32_failclosed(const char *v, float *out_f) {
+    if (!v || !v[0] || !out_f) return;
+    errno = 0;
+    char *endp = NULL;
+    float fv = strtof(v, &endp);
+    if (errno == ERANGE || endp == v || !endp || *endp != '\0') {
+        *out_f = NAN; /* Triggers fail-closed Q4_IMG_ERR_ARG in q4_img_engine_generate() */
+    } else {
+        *out_f = fv;
+    }
+}
+
 void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
     if (!req) return;
     const char *cache_env = getenv("HARMONY_IMG_DIT_CACHE_MB");
@@ -112,13 +138,70 @@ void q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req) {
         }
     }
     const char *gpu_env = getenv("HARMONY_IMG_DISABLE_GPU_VAE");
-    if (gpu_env && gpu_env[0] != '\0') {
-        if (strcmp(gpu_env, "1") == 0 || strcmp(gpu_env, "true") == 0 ||
-            strcmp(gpu_env, "TRUE") == 0) {
-            req->disable_gpu_vae = true;
-        } else if (strcmp(gpu_env, "0") == 0 || strcmp(gpu_env, "false") == 0 ||
-                   strcmp(gpu_env, "FALSE") == 0) {
-            req->disable_gpu_vae = false;
+    bool bval = false;
+    if (parse_env_bool_strict(gpu_env, &bval)) {
+        req->disable_gpu_vae = bval;
+    }
+
+    /* v4.2 FLUX.2 Mobile Image Studio zero-JNI-ABI-break :image env contract (11 vars) */
+    const char *canvas_env = getenv("HARMONY_IMG_CANVAS_PATH");
+    if (canvas_env && canvas_env[0] != '\0' &&
+        (!req->canvas_image_path || !req->canvas_image_path[0])) {
+        req->canvas_image_path = canvas_env;
+    }
+    const char *mask_env = getenv("HARMONY_IMG_MASK_PATH");
+    if (mask_env && mask_env[0] != '\0' &&
+        (!req->mask_image_path || !req->mask_image_path[0])) {
+        req->mask_image_path = mask_env;
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_SNAPBACK_LOCK"), &bval)) {
+        req->disable_snapback_lock = !bval;
+    }
+    const char *denoise_env = getenv("HARMONY_IMG_DENOISE");
+    if (denoise_env && denoise_env[0] != '\0') {
+        parse_env_f32_failclosed(denoise_env, &req->denoise_strength);
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_DIFF_DIFFUSION"), &bval)) {
+        req->diff_diffusion = bval;
+    }
+    const char *feather_env = getenv("HARMONY_IMG_MASK_FEATHER_PX");
+    if (feather_env && feather_env[0] != '\0') {
+        errno = 0;
+        char *endp = NULL;
+        long v = strtol(feather_env, &endp, 10);
+        if (errno == 0 && endp != feather_env && *endp == '\0' &&
+            v >= 0L && v <= (long)Q4_IMG_INPAINT_MAX_FEATHER_PX) {
+            req->mask_feather_px = (uint32_t)v;
+        } else {
+            req->mask_feather_px = UINT32_MAX; /* Fail-closed in q4_img_engine_generate() */
+        }
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_FACEFIX"), &bval)) {
+        req->facefix = bval;
+    }
+    const char *ff_denoise_env = getenv("HARMONY_IMG_FACEFIX_DENOISE");
+    if (ff_denoise_env && ff_denoise_env[0] != '\0') {
+        parse_env_f32_failclosed(ff_denoise_env, &req->facefix_denoise);
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_STREAM_2SLOT"), &bval)) {
+        req->strict_2slot_stream = bval;
+        if (bval) {
+            req->dit_cache_mb = -1;
+        }
+    }
+    if (parse_env_bool_strict(getenv("HARMONY_IMG_VAE_TILED_BPB"), &bval)) {
+        req->tiled_vae_blend_per_batch = bval;
+    }
+    const char *tile_env = getenv("HARMONY_IMG_VAE_TILE_PX");
+    if (tile_env && tile_env[0] != '\0') {
+        errno = 0;
+        char *endp = NULL;
+        long v = strtol(tile_env, &endp, 10);
+        if (errno == 0 && endp != tile_env && *endp == '\0' &&
+            (v == 0L || (v >= 64L && v <= 1024L))) {
+            req->vae_tile_px = (uint32_t)v;
+        } else {
+            req->vae_tile_px = UINT32_MAX; /* Fail-closed in q4_img_engine_generate() */
         }
     }
 }
@@ -2244,7 +2327,7 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     }
 
     /* Track 4.2-8C Zero-Mask Background Pixel Lock (Snapback: PSNR = +inf outside mask!) */
-    if (rc == Q4_IMG_OK && has_mask && canvas_rgb && mask_u8) {
+    if (rc == Q4_IMG_OK && has_mask && !req->disable_snapback_lock && canvas_rgb && mask_u8) {
         q4_img_snapback_metrics_t sbm = {0};
         rc = q4_img_snapback_apply_rgb(canvas_rgb, final_rgb, mask_u8, soft_alpha,
                                        dec_w, dec_h, true, final_rgb, &sbm);
@@ -2356,6 +2439,19 @@ int q4_img_engine_generate(q4_img_engine_t *eng,
     }
     if (!isfinite(req->facefix_denoise) || req->facefix_denoise < 0.0f || req->facefix_denoise > 1.0f) {
         eng_set_err(eng, "q4_img_engine_generate: facefix_denoise must be 0 (default) or in (0, 1]");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (req->mask_feather_px > Q4_IMG_INPAINT_MAX_FEATHER_PX) {
+        eng_set_err(eng, "q4_img_engine_generate: mask_feather_px exceeds supported range (0..256)");
+        return Q4_IMG_ERR_ARG;
+    }
+    if (req->vae_tile_px != 0u && (req->vae_tile_px < 64u || req->vae_tile_px > 1024u)) {
+        eng_set_err(eng, "q4_img_engine_generate: vae_tile_px must be 0 (auto) or in 64..1024");
+        return Q4_IMG_ERR_ARG;
+    }
+    if ((req->mask_image_path && req->mask_image_path[0]) &&
+        (!req->canvas_image_path || !req->canvas_image_path[0])) {
+        eng_set_err(eng, "q4_img_engine_generate: mask_image_path requires canvas_image_path");
         return Q4_IMG_ERR_ARG;
     }
 

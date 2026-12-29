@@ -1238,6 +1238,149 @@ static void test_negative_boundaries(void) {
     }
 }
 
+/* =========================================================================
+ * 5. Android :image Process Option (A) Env Override ABI Contract (11 Vars)
+ * ========================================================================= */
+
+static void unset_all_v42_img_envs(void) {
+    static const char *const k_vars[] = {
+        "HARMONY_IMG_DIT_CACHE_MB",
+        "HARMONY_IMG_DISABLE_GPU_VAE",
+        "HARMONY_IMG_CANVAS_PATH",
+        "HARMONY_IMG_MASK_PATH",
+        "HARMONY_IMG_SNAPBACK_LOCK",
+        "HARMONY_IMG_DENOISE",
+        "HARMONY_IMG_DIFF_DIFFUSION",
+        "HARMONY_IMG_MASK_FEATHER_PX",
+        "HARMONY_IMG_FACEFIX",
+        "HARMONY_IMG_FACEFIX_DENOISE",
+        "HARMONY_IMG_STREAM_2SLOT",
+        "HARMONY_IMG_VAE_TILED_BPB",
+        "HARMONY_IMG_VAE_TILE_PX"
+    };
+    for (size_t i = 0u; i < sizeof(k_vars) / sizeof(k_vars[0]); i++) {
+        (void)unsetenv(k_vars[i]);
+    }
+}
+
+static void test_env_override_contract(void) {
+    printf("[test] Android :image Option (A) 11 HARMONY_IMG_* Env Override Contract...\n");
+    unset_all_v42_img_envs();
+
+    /* 1. Full valid v4.2 FLUX.2 env plan */
+    (void)setenv("HARMONY_IMG_CANVAS_PATH", "/data/user/0/app/cache/c.png", 1);
+    (void)setenv("HARMONY_IMG_MASK_PATH", "/data/user/0/app/cache/m.png", 1);
+    (void)setenv("HARMONY_IMG_SNAPBACK_LOCK", "0", 1);
+    (void)setenv("HARMONY_IMG_DENOISE", "0.750", 1);
+    (void)setenv("HARMONY_IMG_DIFF_DIFFUSION", "1", 1);
+    (void)setenv("HARMONY_IMG_MASK_FEATHER_PX", "16", 1);
+    (void)setenv("HARMONY_IMG_FACEFIX", "1", 1);
+    (void)setenv("HARMONY_IMG_FACEFIX_DENOISE", "0.400", 1);
+    (void)setenv("HARMONY_IMG_STREAM_2SLOT", "1", 1);
+    (void)setenv("HARMONY_IMG_VAE_TILED_BPB", "1", 1);
+    (void)setenv("HARMONY_IMG_VAE_TILE_PX", "384", 1);
+
+    q4_img_gen_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.dit_cache_mb = 2048; /* STREAM_2SLOT=1 must force -1 */
+    q4_img_gen_req_apply_env_overrides(&req);
+
+    CHECK(req.canvas_image_path && strcmp(req.canvas_image_path, "/data/user/0/app/cache/c.png") == 0,
+          "env: HARMONY_IMG_CANVAS_PATH applied");
+    CHECK(req.mask_image_path && strcmp(req.mask_image_path, "/data/user/0/app/cache/m.png") == 0,
+          "env: HARMONY_IMG_MASK_PATH applied");
+    CHECK(req.disable_snapback_lock == true,
+          "env: HARMONY_IMG_SNAPBACK_LOCK=0 sets disable_snapback_lock=true");
+    CHECK(fabsf(req.denoise_strength - 0.75f) < 1e-5f,
+          "env: HARMONY_IMG_DENOISE=0.750 applied");
+    CHECK(req.diff_diffusion == true,
+          "env: HARMONY_IMG_DIFF_DIFFUSION=1 applied");
+    CHECK(req.mask_feather_px == 16u,
+          "env: HARMONY_IMG_MASK_FEATHER_PX=16 applied");
+    CHECK(req.facefix == true && fabsf(req.facefix_denoise - 0.40f) < 1e-5f,
+          "env: HARMONY_IMG_FACEFIX=1 and HARMONY_IMG_FACEFIX_DENOISE=0.400 applied");
+    CHECK(req.strict_2slot_stream == true && req.dit_cache_mb == -1,
+          "env: HARMONY_IMG_STREAM_2SLOT=1 forces dit_cache_mb=-1");
+    CHECK(req.tiled_vae_blend_per_batch == true && req.vae_tile_px == 384u,
+          "env: HARMONY_IMG_VAE_TILED_BPB=1 and HARMONY_IMG_VAE_TILE_PX=384 applied");
+
+    /* 2. SNAPBACK_LOCK=1 re-enables hard lock */
+    (void)setenv("HARMONY_IMG_SNAPBACK_LOCK", "1", 1);
+    q4_img_gen_req_apply_env_overrides(&req);
+    CHECK(req.disable_snapback_lock == false,
+          "env: HARMONY_IMG_SNAPBACK_LOCK=1 enforces disable_snapback_lock=false");
+
+    /* 3. Fail-closed runtime rejection of malformed/out-of-range env values & orphaned mask */
+    char tmp_dir[256];
+    v42_get_tmp_dir(tmp_dir, sizeof(tmp_dir));
+    char q4_path[512], out_png[512];
+    snprintf(q4_path, sizeof(q4_path), "%s/q4img_v42_env_%ld.q4img", tmp_dir, (long)getpid());
+    snprintf(out_png, sizeof(out_png), "%s/q4img_v42_env_%ld.png", tmp_dir, (long)getpid());
+    CHECK(write_synthetic_dit_q4img(q4_path, 2u, 4096u, NULL) == 0,
+          "env: write synthetic container for fail-closed env tests");
+    q4_img_open_cfg_t ecfg;
+    memset(&ecfg, 0, sizeof(ecfg));
+    ecfg.dit_path          = q4_path;
+    ecfg.verify_sha256     = true;
+    ecfg.force_cpu_ref     = true;
+    ecfg.stream_slot_bytes = 256u * 1024u;
+    q4_img_engine_t *eng = NULL;
+    char err[256] = {0};
+    CHECK(q4_img_engine_open(&ecfg, &eng, err, sizeof(err)) == Q4_IMG_OK && eng != NULL,
+          "env: open engine for fail-closed env validation");
+    if (eng) {
+        /* Invalid HARMONY_IMG_DENOISE */
+        unset_all_v42_img_envs();
+        (void)setenv("HARMONY_IMG_DENOISE", "1.75", 1);
+        memset(&req, 0, sizeof(req));
+        req.prompt = "env test"; req.out_png_path = out_png;
+        q4_img_gen_req_apply_env_overrides(&req);
+        CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+              "env: out-of-range HARMONY_IMG_DENOISE fails closed with Q4_IMG_ERR_ARG");
+
+        /* Unparseable HARMONY_IMG_FACEFIX_DENOISE */
+        unset_all_v42_img_envs();
+        (void)setenv("HARMONY_IMG_FACEFIX_DENOISE", "not-a-float", 1);
+        memset(&req, 0, sizeof(req));
+        req.prompt = "env test"; req.out_png_path = out_png;
+        q4_img_gen_req_apply_env_overrides(&req);
+        CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+              "env: non-numeric HARMONY_IMG_FACEFIX_DENOISE fails closed with Q4_IMG_ERR_ARG");
+
+        /* Oversize HARMONY_IMG_MASK_FEATHER_PX */
+        unset_all_v42_img_envs();
+        (void)setenv("HARMONY_IMG_MASK_FEATHER_PX", "999", 1);
+        memset(&req, 0, sizeof(req));
+        req.prompt = "env test"; req.out_png_path = out_png;
+        q4_img_gen_req_apply_env_overrides(&req);
+        CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+              "env: oversize HARMONY_IMG_MASK_FEATHER_PX fails closed with Q4_IMG_ERR_ARG");
+
+        /* Out-of-range HARMONY_IMG_VAE_TILE_PX */
+        unset_all_v42_img_envs();
+        (void)setenv("HARMONY_IMG_VAE_TILE_PX", "16", 1);
+        memset(&req, 0, sizeof(req));
+        req.prompt = "env test"; req.out_png_path = out_png;
+        q4_img_gen_req_apply_env_overrides(&req);
+        CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+              "env: out-of-range HARMONY_IMG_VAE_TILE_PX fails closed with Q4_IMG_ERR_ARG");
+
+        /* Orphaned HARMONY_IMG_MASK_PATH without HARMONY_IMG_CANVAS_PATH */
+        unset_all_v42_img_envs();
+        (void)setenv("HARMONY_IMG_MASK_PATH", "/data/user/0/app/cache/m.png", 1);
+        memset(&req, 0, sizeof(req));
+        req.prompt = "env test"; req.out_png_path = out_png;
+        q4_img_gen_req_apply_env_overrides(&req);
+        CHECK(q4_img_engine_generate(eng, &req, NULL) == Q4_IMG_ERR_ARG,
+              "env: orphaned HARMONY_IMG_MASK_PATH without canvas fails closed with Q4_IMG_ERR_ARG");
+
+        q4_img_engine_close(eng);
+    }
+    unset_all_v42_img_envs();
+    (void)unlink(q4_path);
+    (void)unlink(out_png);
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony v4.2 FLUX.2 Mobile Image Studio Clean-Room Unit & Parity Suite\n");
@@ -1248,6 +1391,7 @@ int main(void) {
     test_track_8f_te_prefix_cache();
     test_track_8f_blend_per_batch_vae();
     test_negative_boundaries();
+    test_env_override_contract();
 
     printf("========================================================================\n");
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);

@@ -1311,6 +1311,7 @@ typedef struct q4_img_gen_req {
     bool                    strict_2slot_stream;       /* --stream-2slot: force 0/N resident 2-slot DiT HWM */
     bool                    tiled_vae_blend_per_batch; /* --vae-tiled-bpb: streaming row-strip tiled VAE decode */
     uint32_t                vae_tile_px;               /* --vae-tile-px <N>: 0 => auto (512 @ >=768px) */
+    bool                    disable_snapback_lock;     /* HARMONY_IMG_SNAPBACK_LOCK=0: disable zero-mask pixel lock (default false = ON) */
 } q4_img_gen_req_t;
 
 typedef struct q4_img_gen_stats {
@@ -1361,7 +1362,9 @@ void             q4_img_open_cfg_default(q4_img_open_cfg_t *cfg);
 /* Resolve generation seed: >0 returns explicit deterministic seed; <=0 draws live 64-bit OS entropy. */
 uint64_t         q4_img_resolve_seed(int64_t requested_seed);
 /* Apply Android / CLI environment overrides (HARMONY_IMG_DIT_CACHE_MB,
- * HARMONY_IMG_DISABLE_GPU_VAE) to a generation request. */
+ * HARMONY_IMG_DISABLE_GPU_VAE, and v4.2 FLUX.2 HARMONY_IMG_{CANVAS_PATH,
+ * MASK_PATH,SNAPBACK_LOCK,DENOISE,DIFF_DIFFUSION,MASK_FEATHER_PX,FACEFIX,
+ * FACEFIX_DENOISE,STREAM_2SLOT,VAE_TILED_BPB,VAE_TILE_PX}) to a request. */
 void             q4_img_gen_req_apply_env_overrides(q4_img_gen_req_t *req);
 int              q4_img_engine_open(const q4_img_open_cfg_t *cfg,
                                     q4_img_engine_t **out_eng,
