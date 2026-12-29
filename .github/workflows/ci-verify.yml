@@ -48,6 +48,9 @@ jobs:
           python3 -B -m unittest -v tests/test_termux_launch.py
           python3 -B scripts/package_native_debug_symbols.py --selftest
           python3 -B tools/q4_fastpush.py --selftest
+          python3 -B tools/verify_v42_jni_abi_parity.py --self-test
+          python3 -B tools/verify_v42_jni_abi_parity.py --engine-root .
+          python3 -B -m unittest -v tests/test_verify_v42_jni_abi_parity.py
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 
       - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
