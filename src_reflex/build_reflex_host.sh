@@ -98,7 +98,7 @@ case "${MODE}" in
         mkdir -p "${OBJ_DIR}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_reflex_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_reflex_engine.so.dbg"
@@ -117,6 +117,8 @@ case "${MODE}" in
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_reflex_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,--gc-sections \
+            -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
             "${OBJS[@]}" -lc -lm -llog \
             -o "${BUILD_DIR}/libharmony_reflex_engine.so.tmp.$$"

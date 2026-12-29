@@ -1636,6 +1636,7 @@ void     q4_ecache_bind_shared_table(q4_expert_cache_t *ec,
  * buffers for in-place 6T [2..7] ARM64 NEON vdotq_s32 Tier-2 evaluation via host_offload_bitmap. */
 void     q4_ecache_set_tier2_mode(q4_expert_cache_t *ec, q4_tier2_mode_t mode);
 void     q4_ecache_set_tier2_max_threads(q4_expert_cache_t *ec, uint32_t max_threads);
+void     q4_ecache_set_thermal_status(q4_expert_cache_t *ec, int android_thermal_status);
 void     q4_ecache_set_dmabuf_sync(q4_expert_cache_t *ec, bool enable);
 /* #281: O(1) multiplicative decayed frequency (H=8) & prefill (K>=32) cold-admission */
 void     q4_ecache_set_prefill_cold_admit(q4_expert_cache_t *ec, bool enable);
@@ -1759,6 +1760,16 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads);
 void               q4_tier2_destroy(q4_tier2_engine_t *eng);
 void               q4_tier2_set_active_threads(q4_tier2_engine_t *eng, uint32_t max_threads);
 uint32_t           q4_tier2_get_active_threads(const q4_tier2_engine_t *eng);
+void               q4_tier2_set_thermal_status(q4_tier2_engine_t *eng, int android_thermal_status);
+int                q4_tier2_get_thermal_status(const q4_tier2_engine_t *eng);
+bool               q4_tier2_is_off_prime_active(const q4_tier2_engine_t *eng);
+int                q4_tier2_get_target_nice(const q4_tier2_engine_t *eng);
+uint64_t           q4_tier2_get_policy_applies(const q4_tier2_engine_t *eng);
+int32_t            q4_tier2_get_worker_applied_cpu(const q4_tier2_engine_t *eng, uint32_t wid);
+int32_t            q4_tier2_get_worker_applied_nice(const q4_tier2_engine_t *eng, uint32_t wid);
+void               q4_tier2_configure_topology(q4_tier2_engine_t *eng,
+                                               const uint64_t *max_freq_khz,
+                                               uint32_t n_cpus);
 bool               q4_tier2_supports_expert(const q4_expert_desc_t *ed, uint32_t inter_dim);
 void               q4_tier2_get_stats(const q4_tier2_engine_t *eng, q4_tier2_stats_t *out);
 void               q4_tier2_reset_stats(q4_tier2_engine_t *eng);
@@ -1795,6 +1806,23 @@ void q4_tier2_compute_row_range(const q4_tier2_cpu_topo_t *topo,
                                 uint32_t nw,
                                 uint32_t *out_r0,
                                 uint32_t *out_r1);
+
+/* v4.2 [N1]: Live mid-generation off-Prime CPU affinity & nice thermal policy */
+typedef struct q4_tier2_thermal_policy {
+    int      thermal_status; /* Android PowerManager thermal status (0..6) */
+    bool     off_prime;      /* true when thermal_status >= 2 and distinct non-prime CPUs exist */
+    int      target_nice;    /* 0 (<2), +4 (MODERATE=2), +8 (SEVERE>=3) */
+    uint64_t affinity_mask;  /* Allowed CPU bitmask under this policy */
+    uint32_t worker_cpus[Q4_T2_MAX_TOPO_CPUS]; /* Per-wid target CPU under this policy */
+    uint32_t n_worker_cpus;
+} q4_tier2_thermal_policy_t;
+
+int  q4_tier2_thermal_target_nice(int android_thermal_status);
+void q4_tier2_plan_thermal_policy(const uint64_t *max_freq_khz,
+                                  uint32_t n_cpus,
+                                  uint32_t n_workers,
+                                  int android_thermal_status,
+                                  q4_tier2_thermal_policy_t *out);
 
 /* Dynamic Adreno 840v2 OpenCL Tier-2 Engine (src/tier2_gpu_cl.c, #196) */
 typedef struct q4_tier2_gpu q4_tier2_gpu_t;
@@ -1855,6 +1883,8 @@ typedef struct q4_tier2_gpu_stats {
     bool     hpm_active;         /* Wave-11A: VK_QCOM_tile_memory_heap active */
     uint32_t hpm_bytes;          /* Wave-11A: active HPM single-slab bytes */
     bool     sg_rotate;          /* Wave-11A: VK_KHR_shader_subgroup_rotate FWHT */
+    uint32_t perf_hint_qcom;     /* v4.2 [N3]: active cl_qcom_perf_hint (0x40C3..0x40C5 or 0) */
+    uint64_t perf_hint_changes;  /* v4.2 [N3]: successful clSetPerfHintQCOM transitions */
 } q4_tier2_gpu_stats_t;
 
 typedef struct q4_vk_hpm_layout {
@@ -1955,6 +1985,12 @@ uint32_t        q4_tier2_gpu_register_chunks(q4_tier2_gpu_t *gpu,
 bool            q4_tier2_gpu_is_iocoherent(const q4_tier2_gpu_t *gpu);
 void            q4_tier2_gpu_set_idle(q4_tier2_gpu_t *gpu);
 void            q4_tier2_gpu_set_active(q4_tier2_gpu_t *gpu);
+/* v4.2 [N3]: Adreno cl_qcom_perf_hint thermal step-down (HIGH -> NORMAL -> LOW, 0 DT_NEEDED) */
+#define Q4_QCL_PERF_HINT_HIGH_QCOM    0x40C3u
+#define Q4_QCL_PERF_HINT_NORMAL_QCOM  0x40C4u
+#define Q4_QCL_PERF_HINT_LOW_QCOM     0x40C5u
+uint32_t        q4_tier2_gpu_thermal_to_qcom_perf_hint(int android_thermal_status);
+int             q4_tier2_gpu_set_thermal_status(q4_tier2_gpu_t *gpu, int android_thermal_status);
 const char     *q4_tier2_gpu_parse_backend(const char *env_val);
 uint32_t        q4_parse_prefill_gpu_share_env(const char *env_val, uint32_t default_pct);
 int             q4_tier2_gpu_vk_plan_hpm_layout(uint32_t cap_xs, uint32_t cap_pairs,

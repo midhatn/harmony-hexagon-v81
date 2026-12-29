@@ -14442,6 +14442,7 @@ void q4_engine_set_thermal_status(q4_engine_t *eng, int android_thermal_status) 
     atomic_store_explicit(&eng->last_thermal_ns, now, memory_order_relaxed);
     if (eng->ecache) {
         q4_ecache_set_tier2_max_threads(eng->ecache, cap);
+        q4_ecache_set_thermal_status(eng->ecache, android_thermal_status);
     }
     pthread_mutex_lock(&eng->stat_mu);
     if (eng->adpf) {

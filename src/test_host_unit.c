@@ -63,6 +63,9 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40506,6 +40509,218 @@ int main(void) {
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T4), "HVX_FITQ_T4") == 0 &&
           strcmp(q4_layout_name(Q4_LAYOUT_HVX_FITQ32), "HVX_FITQ32") == 0,
           "#294 FITQ 1.0 ABI constants (128B FTQ1 hdr, qtype 60..63, layout 7) & name helpers");
+
+    /* =========================================================================
+     * v4.2 [N1] + [N3]: Live Mid-Generation Off-Prime Thermal Affinity & Nice
+     * Re-Pinning + Adreno clSetPerfHintQCOM Thermal Step-Down
+     * ========================================================================= */
+    {
+        /* 1. Pure nice mapping across Android PowerManager thermal statuses 0..6 */
+        CHECK(q4_tier2_thermal_target_nice(-1) == 0 &&
+              q4_tier2_thermal_target_nice(0)  == 0 &&
+              q4_tier2_thermal_target_nice(1)  == 0 &&
+              q4_tier2_thermal_target_nice(2)  == 4 &&
+              q4_tier2_thermal_target_nice(3)  == 8 &&
+              q4_tier2_thermal_target_nice(4)  == 8 &&
+              q4_tier2_thermal_target_nice(6)  == 8,
+              "v4.2 [N1] thermal_target_nice: NONE/LIGHT=0, MODERATE=+4, SEVERE/CRITICAL=+8");
+
+        /* 2. SM8850 asymmetric topology: 6x 3.6288 GHz [0..5] + 2x 4.608 GHz Prime [6,7] */
+        const uint64_t sm8850_freqs[8] = {
+            3628800ULL, 3628800ULL, 3628800ULL, 3628800ULL,
+            3628800ULL, 3628800ULL, 4608000ULL, 4608000ULL
+        };
+        q4_tier2_thermal_policy_t pol0, pol1, pol2, pol3, pol4;
+        q4_tier2_plan_thermal_policy(sm8850_freqs, 8u, 6u, 0, &pol0);
+        q4_tier2_plan_thermal_policy(sm8850_freqs, 8u, 6u, 1, &pol1);
+        q4_tier2_plan_thermal_policy(sm8850_freqs, 8u, 6u, 2, &pol2);
+        q4_tier2_plan_thermal_policy(sm8850_freqs, 8u, 6u, 3, &pol3);
+        q4_tier2_plan_thermal_policy(sm8850_freqs, 8u, 6u, 4, &pol4);
+
+        CHECK(!pol0.off_prime && pol0.target_nice == 0 &&
+              pol0.n_worker_cpus == 6u && pol0.worker_cpus[0] == 7u && pol0.worker_cpus[1] == 6u,
+              "v4.2 [N1] SM8850 thermal=0 keeps Prime cores [7,6] first at nice=0");
+        CHECK(!pol1.off_prime && pol1.target_nice == 0 &&
+              pol1.worker_cpus[0] == 7u && pol1.worker_cpus[1] == 6u,
+              "v4.2 [N1] SM8850 thermal=1 (LIGHT) never steps off Prime or lowers priority");
+        CHECK(pol2.off_prime && pol2.target_nice == 4 &&
+              (pol2.affinity_mask & ((1ULL << 6) | (1ULL << 7))) == 0ULL &&
+              (pol2.affinity_mask & 1ULL) == 0ULL &&
+              pol2.n_worker_cpus == 5u &&
+              pol2.worker_cpus[0] == 5u && pol2.worker_cpus[1] == 4u &&
+              pol2.worker_cpus[2] == 3u && pol2.worker_cpus[3] == 2u,
+              "v4.2 [N1] SM8850 thermal=2 (MODERATE) pins strictly off Prime [6,7] & cpu0 onto [5,4,3,2,1] at nice=+4");
+        CHECK(pol3.off_prime && pol3.target_nice == 8 &&
+              pol3.worker_cpus[0] == 5u && pol3.worker_cpus[1] == 4u &&
+              pol4.off_prime && pol4.target_nice == 8 &&
+              pol4.worker_cpus[0] == 5u,
+              "v4.2 [N1] SM8850 SEVERE(2T)/CRITICAL(1T) pin onto cool Perf cores [5,4], NEVER Prime [7,6]");
+
+        /* 3. 3-tier asymmetric SoC (1x3.3GHz Prime [7], 3x2.8GHz Big [4..6], 4x2.0GHz Little [0..3]) */
+        const uint64_t tri_freqs[8] = {
+            2000000ULL, 2000000ULL, 2000000ULL, 2000000ULL,
+            2800000ULL, 2800000ULL, 2800000ULL, 3300000ULL
+        };
+        q4_tier2_thermal_policy_t tri0, tri2;
+        q4_tier2_plan_thermal_policy(tri_freqs, 8u, 6u, 0, &tri0);
+        q4_tier2_plan_thermal_policy(tri_freqs, 8u, 6u, 2, &tri2);
+        CHECK(!tri0.off_prime && tri0.worker_cpus[0] == 7u &&
+              tri2.off_prime && (tri2.affinity_mask & (1ULL << 7)) == 0ULL &&
+              tri2.worker_cpus[0] == 6u && tri2.worker_cpus[1] == 5u && tri2.worker_cpus[2] == 4u,
+              "v4.2 [N1] 3-tier SoC thermal>=2 excludes Prime [7] and prefers Big [6,5,4] before Little");
+
+        /* 4. Homogeneous SoC: no Prime cluster to drop, but nice still steps +4 / +8 */
+        const uint64_t homo_freqs[8] = {
+            2400000ULL, 2400000ULL, 2400000ULL, 2400000ULL,
+            2400000ULL, 2400000ULL, 2400000ULL, 2400000ULL
+        };
+        q4_tier2_thermal_policy_t hm2, hm3;
+        q4_tier2_plan_thermal_policy(homo_freqs, 8u, 4u, 2, &hm2);
+        q4_tier2_plan_thermal_policy(homo_freqs, 8u, 4u, 3, &hm3);
+        CHECK(!hm2.off_prime && hm2.target_nice == 4 &&
+              !hm3.off_prime && hm3.target_nice == 8,
+              "v4.2 [N1] homogeneous SoC keeps off_prime=false while stepping nice +4/+8");
+
+        /* 5. Live multi-thread q4_tier2_engine_t mid-generation thermal state transitions */
+        q4_tier2_engine_t *t2_th = q4_tier2_create(512u, 4u);
+        CHECK(t2_th != NULL, "v4.2 [N1] create live 4T Tier-2 engine for thermal transition audit");
+        if (t2_th) {
+            const uint32_t dim_t = Q4_HIDDEN_SIZE;
+            const uint32_t inter_t = 512u;
+            const uint16_t qt_t = Q4_QT_HVX_W4_G64;
+            const size_t g_sz_t = (inter_t / 32u) * q4_tile32_bytes(qt_t, dim_t);
+            const size_t u_sz_t = g_sz_t;
+            const size_t d_sz_t = (dim_t / 32u) * q4_tile32_bytes(qt_t, inter_t);
+            const size_t tot_t  = g_sz_t + u_sz_t + d_sz_t;
+            uint8_t *ebuf_t = (uint8_t *)calloc(1u, tot_t);
+            float   *xin_t  = (float *)calloc(dim_t, sizeof(float));
+            float   *y0_t   = (float *)calloc(dim_t, sizeof(float));
+            float   *y2_t   = (float *)calloc(dim_t, sizeof(float));
+            float   *y3_t   = (float *)calloc(dim_t, sizeof(float));
+            float   *y4_t   = (float *)calloc(dim_t, sizeof(float));
+            float   *yrec_t = (float *)calloc(dim_t, sizeof(float));
+            if (ebuf_t && xin_t && y0_t && y2_t && y3_t && y4_t && yrec_t) {
+                for (uint32_t i = 0u; i < dim_t; i++) {
+                    xin_t[i] = 0.01f * (float)((int)(i % 17u) - 8);
+                }
+                q4_expert_desc_t ed_t;
+                memset(&ed_t, 0, sizeof(ed_t));
+                ed_t.gate_qtype = ed_t.up_qtype = ed_t.down_qtype = qt_t;
+                ed_t.layout_mode = Q4_LAYOUT_HVX_TILE32;
+                ed_t.scale_exp_bias = 7;
+                ed_t.gate_off = 0u;
+                ed_t.up_off   = (uint32_t)g_sz_t;
+                ed_t.down_off = (uint32_t)(g_sz_t + u_sz_t);
+                ed_t.total_bytes = (uint32_t)q4_align_up_u64(tot_t, 4096ULL);
+                float rw_t[1] = { 1.0f };
+                q4_tier2_job_t jb_t = { &ed_t, ebuf_t, 0u, 1u, 0u, 0u };
+
+                q4_tier2_configure_topology(t2_th, sm8850_freqs, 8u);
+                const uint32_t live_nt = q4_tier2_get_active_threads(t2_th);
+
+                /* Cool (thermal=0): Prime cores [7,6] active, nice=0 */
+                q4_tier2_set_thermal_status(t2_th, 0);
+                CHECK(q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y0_t) == 0 &&
+                      q4_tier2_get_thermal_status(t2_th) == 0 &&
+                      !q4_tier2_is_off_prime_active(t2_th) &&
+                      q4_tier2_get_target_nice(t2_th) == 0 &&
+                      q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 7 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 6) &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0,
+                      "v4.2 [N1] live cool batch pins wid=0,1 to Prime [7,6] at nice=0");
+
+                /* LIGHT (thermal=1): unchanged off_prime=false, nice=0 */
+                q4_tier2_set_thermal_status(t2_th, 1);
+                CHECK(!q4_tier2_is_off_prime_active(t2_th) && q4_tier2_get_target_nice(t2_th) == 0,
+                      "v4.2 [N1] live LIGHT (1) keeps Prime cores & nice=0");
+
+                /* MODERATE (thermal=2, 4T): re-pins all workers off Prime [6,7] onto [5,4,3,2], nice=+4 */
+                uint64_t ap_before_mod = q4_tier2_get_policy_applies(t2_th);
+                q4_tier2_set_thermal_status(t2_th, 2);
+                int rc2 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y2_t);
+                bool all_off_prime_mod = (rc2 == 0);
+                for (uint32_t w = 0u; w < live_nt; w++) {
+                    int32_t c = q4_tier2_get_worker_applied_cpu(t2_th, w);
+                    int32_t n = q4_tier2_get_worker_applied_nice(t2_th, w);
+                    if (c < 1 || c >= 6 || n != 4) all_off_prime_mod = false;
+                }
+                CHECK(all_off_prime_mod && q4_tier2_is_off_prime_active(t2_th) &&
+                      q4_tier2_get_target_nice(t2_th) == 4 &&
+                      q4_tier2_get_policy_applies(t2_th) > ap_before_mod &&
+                      memcmp(y0_t, y2_t, dim_t * sizeof(float)) == 0,
+                      "v4.2 [N1] live MODERATE (2) repins all workers off Prime [6,7] at nice=+4 with bit-exact output");
+
+                /* SEVERE (thermal=3, cap=2T): active workers [0,1] on Perf [5,4], nice=+8 */
+                q4_tier2_set_active_threads(t2_th, 2u);
+                q4_tier2_set_thermal_status(t2_th, 3);
+                int rc3 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y3_t);
+                CHECK(rc3 == 0 && q4_tier2_is_off_prime_active(t2_th) &&
+                      q4_tier2_get_target_nice(t2_th) == 8 &&
+                      q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 5 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 4) &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 8 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == 8) &&
+                      memcmp(y0_t, y3_t, dim_t * sizeof(float)) == 0,
+                      "v4.2 [N1] live SEVERE (3, 2T) repins active workers [0,1] to Perf [5,4] at nice=+8");
+
+                /* CRITICAL (thermal=4, cap=1T): caller thread scoped off-Prime & cleanly restored! */
+#if defined(__linux__) || defined(__ANDROID__)
+                cpu_set_t aff_before_crit, aff_after_crit;
+                bool has_aff_chk = (sched_getaffinity(0, sizeof(aff_before_crit), &aff_before_crit) == 0);
+#endif
+                q4_tier2_set_active_threads(t2_th, 1u);
+                q4_tier2_set_thermal_status(t2_th, 4);
+                int rc4 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, y4_t);
+#if defined(__linux__) || defined(__ANDROID__)
+                bool aff_restored = (!has_aff_chk) ||
+                    (sched_getaffinity(0, sizeof(aff_after_crit), &aff_after_crit) == 0 &&
+                     CPU_EQUAL(&aff_before_crit, &aff_after_crit));
+#else
+                bool aff_restored = true;
+#endif
+                CHECK(rc4 == 0 && aff_restored &&
+                      q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 5 &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 8 &&
+                      memcmp(y0_t, y4_t, dim_t * sizeof(float)) == 0,
+                      "v4.2 [N1] live CRITICAL (4, 1T) runs wid=0 on non-Prime [5] and restores caller affinity");
+
+                /* Recovery (thermal=0, cap=live_nt): restores Prime [7,6] + nice=0 */
+                q4_tier2_set_active_threads(t2_th, live_nt);
+                q4_tier2_set_thermal_status(t2_th, 0);
+                int rc0 = q4_tier2_eval_batch(t2_th, xin_t, rw_t, 1u, &jb_t, 1u, yrec_t);
+                CHECK(rc0 == 0 && !q4_tier2_is_off_prime_active(t2_th) &&
+                      q4_tier2_get_target_nice(t2_th) == 0 &&
+                      q4_tier2_get_worker_applied_cpu(t2_th, 0u) == 7 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_cpu(t2_th, 1u) == 6) &&
+                      q4_tier2_get_worker_applied_nice(t2_th, 0u) == 0 &&
+                      (live_nt < 2u || q4_tier2_get_worker_applied_nice(t2_th, 1u) == 0) &&
+                      memcmp(y0_t, yrec_t, dim_t * sizeof(float)) == 0,
+                      "v4.2 [N1] thermal recovery (0) restores Prime [7,6] affinity & nice=0 cleanly");
+            }
+            free(ebuf_t); free(xin_t); free(y0_t); free(y2_t); free(y3_t); free(y4_t); free(yrec_t);
+            q4_tier2_destroy(t2_th);
+        }
+
+        /* 6. [N3] Adreno cl_qcom_perf_hint thermal step-down mapping & NULL-safe wrappers */
+        CHECK(q4_tier2_gpu_thermal_to_qcom_perf_hint(-1) == Q4_QCL_PERF_HINT_HIGH_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(0)  == Q4_QCL_PERF_HINT_HIGH_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(1)  == Q4_QCL_PERF_HINT_HIGH_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(2)  == Q4_QCL_PERF_HINT_NORMAL_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(3)  == Q4_QCL_PERF_HINT_LOW_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(4)  == Q4_QCL_PERF_HINT_LOW_QCOM &&
+              q4_tier2_gpu_thermal_to_qcom_perf_hint(6)  == Q4_QCL_PERF_HINT_LOW_QCOM,
+              "v4.2 [N3] Adreno cl_qcom_perf_hint mapping: NONE/LIGHT=HIGH(0x40C3), MODERATE=NORMAL(0x40C4), SEVERE+=LOW(0x40C5)");
+        CHECK(q4_tier2_gpu_set_thermal_status(NULL, 0) == 0 &&
+              q4_tier2_gpu_set_thermal_status(NULL, 2) == 0 &&
+              q4_tier2_gpu_set_thermal_status(NULL, 3) == 0,
+              "v4.2 [N3] q4_tier2_gpu_set_thermal_status(NULL, ...) is a clean no-op");
+        q4_ecache_set_thermal_status(NULL, 2);
+        q4_tier2_gpu_stats_t gs_th;
+        q4_tier2_gpu_get_stats(NULL, &gs_th);
+        CHECK(gs_th.perf_hint_qcom == 0u && gs_th.perf_hint_changes == 0ULL,
+              "v4.2 [N3] q4_tier2_gpu_stats_t perf_hint fields zero-initialized cleanly");
+    }
+
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

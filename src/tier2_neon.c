@@ -27,6 +27,7 @@
 #define _GNU_SOURCE
 #include "q4_runtime.h"
 #include "q4_prewake.h"
+#include "thermal_guard.h"
 
 #include <errno.h>
 #include <math.h>
@@ -37,6 +38,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/resource.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
@@ -46,6 +50,7 @@ typedef struct APerformanceHintSession APerformanceHintSession;
 typedef APerformanceHintManager *(*q4_adpf_get_mgr_fn)(void);
 typedef APerformanceHintSession *(*q4_adpf_create_fn)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
 typedef void (*q4_adpf_close_fn)(APerformanceHintSession *);
+typedef int  (*q4_adpf_pref_eff_fn)(APerformanceHintSession *, bool);
 #endif
 
 #if defined(__aarch64__) && !defined(Q4_NO_ASM)
@@ -2462,6 +2467,21 @@ struct q4_tier2_engine {
     uint32_t             cur_nw;         /* Snapshotted active worker count for current batch */
     uint32_t             inter_dim;
     q4_tier2_cpu_topo_t  topo;           /* Dynamic cpufreq-ranked pool & proportional row weights */
+    q4_tier2_cpu_topo_t  topo_np;        /* v4.2 [N1]: non-Prime thermal fallback pool & weights */
+    const q4_tier2_cpu_topo_t *cur_topo; /* Snapshotted active topology for current batch */
+    _Atomic bool         has_non_prime_topo;
+    uint64_t             non_prime_mask;
+#if defined(__linux__) || defined(__ANDROID__)
+    cpu_set_t            initial_allowed;
+    bool                 has_initial_allowed;
+#endif
+    _Atomic int          thermal_status;
+    _Atomic uint32_t     policy_gen;
+    _Atomic uint64_t     stat_policy_applies;
+    _Atomic int32_t      worker_applied_cpu[Q4_T2_MAX_THREADS];
+    _Atomic int32_t      worker_applied_nice[Q4_T2_MAX_THREADS];
+    uint32_t             caller_seen_pgen;
+    bool                 caller_policy_inited;
     pthread_t            threads[Q4_T2_MAX_THREADS];
     uint32_t             wids[Q4_T2_MAX_THREADS];
     t2_worker_scratch_t *ws[Q4_T2_MAX_THREADS];
@@ -2513,6 +2533,7 @@ struct q4_tier2_engine {
     void                    *adpf_dl;
     APerformanceHintSession *adpf_sess;
     q4_adpf_close_fn         adpf_close;
+    q4_adpf_pref_eff_fn      adpf_pref_eff;
 #endif
 };
 
@@ -2651,8 +2672,174 @@ void q4_tier2_compute_row_range(const q4_tier2_cpu_topo_t *topo,
     *out_r1 = r1;
 }
 
-static void t2_probe_host_cpu_topology(uint32_t n_workers, q4_tier2_cpu_topo_t *out) {
-#if defined(__linux__)
+static bool t2_freqs_have_distinct_prime(const uint64_t *max_freq_khz,
+                                         uint32_t n_cpus,
+                                         uint64_t *out_np_mask) {
+    if (out_np_mask) *out_np_mask = 0ULL;
+    if (!max_freq_khz || n_cpus < 3u) return false;
+    if (n_cpus > Q4_T2_MAX_TOPO_CPUS) n_cpus = Q4_T2_MAX_TOPO_CPUS;
+    uint64_t max_f = 0ULL;
+    uint64_t min_f = UINT64_MAX;
+    uint32_t valid = 0u;
+    for (uint32_t c = 0u; c < n_cpus; c++) {
+        if (max_freq_khz[c] > 0ULL) {
+            if (max_freq_khz[c] > max_f) max_f = max_freq_khz[c];
+            if (max_freq_khz[c] < min_f) min_f = max_freq_khz[c];
+            valid++;
+        }
+    }
+    if (valid < 3u || max_f == 0ULL || max_f == min_f) return false;
+    uint64_t np_mask = q4_cpu_build_non_prime_mask(max_freq_khz, n_cpus);
+    if (np_mask == 0ULL) return false;
+    bool excludes_prime = false;
+    for (uint32_t c = 0u; c < n_cpus; c++) {
+        if (max_freq_khz[c] == max_f && (np_mask & (1ULL << c)) == 0ULL) {
+            excludes_prime = true;
+            break;
+        }
+    }
+    if (!excludes_prime) return false;
+    if (out_np_mask) *out_np_mask = np_mask;
+    return true;
+}
+
+static void t2_rank_subset_topology(const uint64_t *max_freq_khz,
+                                    uint32_t n_cpus,
+                                    uint64_t allowed_mask,
+                                    uint32_t n_workers,
+                                    q4_tier2_cpu_topo_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (n_cpus == 0u) return;
+    if (n_cpus > Q4_T2_MAX_TOPO_CPUS) n_cpus = Q4_T2_MAX_TOPO_CPUS;
+    out->n_cpus = n_cpus;
+
+    struct { uint32_t cpu; uint64_t freq; } cinfo[Q4_T2_MAX_TOPO_CPUS];
+    uint32_t cnt = 0u;
+    for (uint32_t c = 0u; c < n_cpus; c++) {
+        if ((allowed_mask & (1ULL << c)) != 0ULL) {
+            cinfo[cnt].cpu  = c;
+            cinfo[cnt].freq = max_freq_khz ? max_freq_khz[c] : 0ULL;
+            cnt++;
+        }
+    }
+    if (cnt == 0u) return;
+
+    /* Descending sort by cpuinfo_max_freq; tie-break higher CPU index first */
+    for (uint32_t i = 0u; i < cnt; i++) {
+        for (uint32_t j = i + 1u; j < cnt; j++) {
+            if (cinfo[j].freq > cinfo[i].freq ||
+                (cinfo[j].freq == cinfo[i].freq && cinfo[j].cpu > cinfo[i].cpu)) {
+                uint32_t tc = cinfo[i].cpu; uint64_t tf = cinfo[i].freq;
+                cinfo[i] = cinfo[j];
+                cinfo[j].cpu = tc; cinfo[j].freq = tf;
+            }
+        }
+    }
+
+    uint32_t pool_n = cnt;
+    if (n_workers > 0u && n_workers < pool_n) pool_n = n_workers;
+    if (pool_n > Q4_T2_MAX_TOPO_CPUS) pool_n = Q4_T2_MAX_TOPO_CPUS;
+    out->n_pool = pool_n;
+
+    uint64_t min_f = UINT64_MAX;
+    bool all_have_freq = (pool_n > 0u);
+    for (uint32_t i = 0u; i < pool_n; i++) {
+        out->pool_cpus[i]     = cinfo[i].cpu;
+        out->pool_freq_khz[i] = cinfo[i].freq;
+        if (cinfo[i].freq == 0ULL) {
+            all_have_freq = false;
+        } else if (cinfo[i].freq < min_f) {
+            min_f = cinfo[i].freq;
+        }
+    }
+
+    out->cum_weight[0] = 0u;
+    for (uint32_t i = 0u; i < pool_n; i++) {
+        uint32_t w = 1000u;
+        if (all_have_freq && min_f > 0ULL) {
+            uint64_t scaled = (out->pool_freq_khz[i] * 1000ULL + (min_f / 2ULL)) / min_f;
+            if (scaled < 1000ULL) scaled = 1000ULL;
+            if (scaled > 4000ULL) scaled = 4000ULL;
+            w = (uint32_t)scaled;
+        }
+        out->cum_weight[i + 1u] = out->cum_weight[i] + w;
+    }
+}
+
+int q4_tier2_thermal_target_nice(int android_thermal_status) {
+    if (android_thermal_status >= 3) return 8; /* SEVERE / CRITICAL / EMERGENCY / SHUTDOWN */
+    if (android_thermal_status == 2) return 4; /* MODERATE */
+    return 0;                                  /* NONE / LIGHT */
+}
+
+void q4_tier2_plan_thermal_policy(const uint64_t *max_freq_khz,
+                                  uint32_t n_cpus,
+                                  uint32_t n_workers,
+                                  int android_thermal_status,
+                                  q4_tier2_thermal_policy_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (android_thermal_status < 0) android_thermal_status = 0;
+    out->thermal_status = android_thermal_status;
+    out->target_nice    = q4_tier2_thermal_target_nice(android_thermal_status);
+    if (n_cpus == 0u) return;
+    if (n_cpus > Q4_T2_MAX_TOPO_CPUS) n_cpus = Q4_T2_MAX_TOPO_CPUS;
+
+    q4_tier2_cpu_topo_t base_topo;
+    q4_tier2_rank_cpu_topology(max_freq_khz, n_cpus, n_workers, &base_topo);
+
+    uint64_t np_mask = 0ULL;
+    const bool has_np = t2_freqs_have_distinct_prime(max_freq_khz, n_cpus, &np_mask);
+    if (android_thermal_status >= 2 && has_np && np_mask != 0ULL) {
+        q4_tier2_cpu_topo_t np_topo;
+        t2_rank_subset_topology(max_freq_khz, n_cpus, np_mask, n_workers, &np_topo);
+        if (np_topo.n_pool > 0u) {
+            out->off_prime     = true;
+            out->affinity_mask = np_mask;
+            out->n_worker_cpus = np_topo.n_pool;
+            for (uint32_t i = 0u; i < np_topo.n_pool; i++) {
+                out->worker_cpus[i] = np_topo.pool_cpus[i];
+            }
+            return;
+        }
+    }
+
+    out->off_prime     = false;
+    out->n_worker_cpus = base_topo.n_pool;
+    uint64_t mask = 0ULL;
+    for (uint32_t i = 0u; i < base_topo.n_pool; i++) {
+        out->worker_cpus[i] = base_topo.pool_cpus[i];
+        if (base_topo.pool_cpus[i] < 64u) mask |= (1ULL << base_topo.pool_cpus[i]);
+    }
+    if (mask == 0ULL) {
+        mask = (n_cpus >= 64u) ? UINT64_MAX : ((1ULL << n_cpus) - 1ULL);
+    }
+    out->affinity_mask = mask;
+}
+
+static void t2_build_topologies_from_freqs(q4_tier2_engine_t *eng,
+                                           const uint64_t *freqs,
+                                           uint32_t ncpu,
+                                           uint32_t n_workers) {
+    if (!eng) return;
+    q4_tier2_rank_cpu_topology(freqs, ncpu, n_workers, &eng->topo);
+    uint64_t np_mask = 0ULL;
+    if (t2_freqs_have_distinct_prime(freqs, ncpu, &np_mask)) {
+        t2_rank_subset_topology(freqs, ncpu, np_mask, n_workers, &eng->topo_np);
+        if (eng->topo_np.n_pool > 0u) {
+            eng->non_prime_mask = np_mask;
+            atomic_store_explicit(&eng->has_non_prime_topo, true, memory_order_release);
+            return;
+        }
+    }
+    memset(&eng->topo_np, 0, sizeof(eng->topo_np));
+    eng->non_prime_mask = 0ULL;
+    atomic_store_explicit(&eng->has_non_prime_topo, false, memory_order_release);
+}
+
+static void t2_probe_host_cpu_topology(q4_tier2_engine_t *eng, uint32_t n_workers) {
+#if defined(__linux__) || defined(__ANDROID__)
     long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t ncpu = (ncpu_l > 0) ? (uint32_t)ncpu_l : 0u;
     if (ncpu > Q4_T2_MAX_TOPO_CPUS) ncpu = Q4_T2_MAX_TOPO_CPUS;
@@ -2670,25 +2857,76 @@ static void t2_probe_host_cpu_topology(uint32_t n_workers, q4_tier2_cpu_topo_t *
             fclose(f);
         }
     }
-    q4_tier2_rank_cpu_topology(freqs, ncpu, n_workers, out);
+    t2_build_topologies_from_freqs(eng, freqs, ncpu, n_workers);
+    /* Fallback to thermal_guard's cached non-prime mask if sysfs wasn't parsed here */
+    if (!atomic_load_explicit(&eng->has_non_prime_topo, memory_order_acquire)) {
+        uint32_t np_ncpus = 0u;
+        uint64_t np_mask  = q4_cpu_detect_non_prime_mask(&np_ncpus);
+        uint64_t full     = (np_ncpus >= 64u) ? UINT64_MAX :
+                            ((np_ncpus > 0u) ? ((1ULL << np_ncpus) - 1ULL) : 0ULL);
+        if (np_ncpus >= 3u && np_mask != 0ULL && np_mask != full && (np_mask | 1ULL) != full) {
+            t2_rank_subset_topology(freqs, np_ncpus, np_mask, n_workers, &eng->topo_np);
+            if (eng->topo_np.n_pool > 0u) {
+                eng->non_prime_mask = np_mask;
+                atomic_store_explicit(&eng->has_non_prime_topo, true, memory_order_release);
+            }
+        }
+    }
 #else
     (void)n_workers;
-    if (out) memset(out, 0, sizeof(*out));
+    if (eng) {
+        memset(&eng->topo, 0, sizeof(eng->topo));
+        memset(&eng->topo_np, 0, sizeof(eng->topo_np));
+        eng->non_prime_mask = 0ULL;
+        atomic_store_explicit(&eng->has_non_prime_topo, false, memory_order_release);
+    }
 #endif
 }
 
-static void pin_worker_core(const q4_tier2_engine_t *eng, uint32_t wid) {
-#if defined(__linux__)
-    if (!eng || eng->topo.n_pool == 0u) return;
-    int target = (int)eng->topo.pool_cpus[wid % eng->topo.n_pool];
+static void t2_apply_worker_thermal_policy(q4_tier2_engine_t *eng,
+                                           uint32_t wid,
+                                           int thermal_status) {
+    if (!eng) return;
+    /* Cold path (worker spawn + rare policy_gen transitions only): serialize topology
+     * snapshot against q4_tier2_configure_topology() under eng->mu (0 locks on hot path). */
+    pthread_mutex_lock(&eng->mu);
+    const bool use_np = (thermal_status >= 2 &&
+                         atomic_load_explicit(&eng->has_non_prime_topo, memory_order_acquire) &&
+                         eng->topo_np.n_pool > 0u);
+    const q4_tier2_cpu_topo_t *t = use_np ? &eng->topo_np : &eng->topo;
+    int target = (t->n_pool > 0u) ? (int)t->pool_cpus[wid % t->n_pool] : -1;
+    const uint64_t np_mask = eng->non_prime_mask;
+    pthread_mutex_unlock(&eng->mu);
+    int target_nice = q4_tier2_thermal_target_nice(thermal_status);
+
+#if defined(__linux__) || defined(__ANDROID__)
     cpu_set_t cs;
     CPU_ZERO(&cs);
-    CPU_SET(target, &cs);
-    (void)sched_setaffinity(0, sizeof(cs), &cs);
-#else
-    (void)eng;
-    (void)wid;
+    if (target >= 0 && target < CPU_SETSIZE &&
+        (!eng->has_initial_allowed || CPU_ISSET(target, &eng->initial_allowed))) {
+        CPU_SET(target, &cs);
+    } else if (use_np && np_mask != 0ULL) {
+        for (int c = 0; c < 64 && c < CPU_SETSIZE; c++) {
+            if ((np_mask & (1ULL << (unsigned)c)) != 0ULL &&
+                (!eng->has_initial_allowed || CPU_ISSET(c, &eng->initial_allowed))) {
+                CPU_SET(c, &cs);
+            }
+        }
+    } else if (eng->has_initial_allowed) {
+        cs = eng->initial_allowed;
+    }
+    if (CPU_COUNT(&cs) > 0) {
+        (void)sched_setaffinity(0, sizeof(cs), &cs);
+    }
+    if (wid >= 1u) {
+        (void)setpriority(PRIO_PROCESS, 0, target_nice);
+    }
 #endif
+    if (wid < Q4_T2_MAX_THREADS) {
+        atomic_store_explicit(&eng->worker_applied_cpu[wid], (int32_t)target, memory_order_release);
+        atomic_store_explicit(&eng->worker_applied_nice[wid], (int32_t)target_nice, memory_order_release);
+    }
+    atomic_fetch_add_explicit(&eng->stat_policy_applies, 1ULL, memory_order_relaxed);
 }
 
 static uint32_t gather_active_tokens(const q4_tier2_job_t *j, const float *w_in,
@@ -2777,13 +3015,14 @@ static void run_worker_phase(q4_tier2_engine_t *eng, uint32_t wid) {
                                     : atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     if (wid >= nw) return;
     t2_worker_scratch_t *ws = eng->ws[wid];
+    const q4_tier2_cpu_topo_t *active_topo = eng->cur_topo ? eng->cur_topo : &eng->topo;
     switch (eng->phase) {
         case T2_PH_GATE_UP: {
             const q4_expert_desc_t *ed = eng->cur_job->desc;
             const uint8_t *eb = eng->cur_job->weights_ptr;
             const uint32_t inter = eng->inter_dim;
             uint32_t r0 = 0u, r1 = 0u;
-            q4_tier2_compute_row_range(&eng->topo, inter, wid, nw, &r0, &r1);
+            q4_tier2_compute_row_range(active_topo, inter, wid, nw, &r0, &r1);
             if (r0 >= r1) break;
             t2_dispatch_mat_rows(eng->cur_kind_g, ed->gate_qtype, ed->layout_mode, ed->flags,
                                  ed->scale_exp_bias, eb + ed->gate_off, ed->gate_plane_off,
@@ -2805,7 +3044,7 @@ static void run_worker_phase(q4_tier2_engine_t *eng, uint32_t wid) {
             const uint8_t *eb = eng->cur_job->weights_ptr;
             const uint32_t inter = eng->inter_dim;
             uint32_t r0 = 0u, r1 = 0u;
-            q4_tier2_compute_row_range(&eng->topo, Q4_T2_DIM, wid, nw, &r0, &r1);
+            q4_tier2_compute_row_range(active_topo, Q4_T2_DIM, wid, nw, &r0, &r1);
             if (r0 >= r1) break;
             t2_dispatch_mat_rows(eng->cur_kind_d, ed->down_qtype, ed->layout_mode, ed->flags,
                                  ed->scale_exp_bias, eb + ed->down_off, ed->down_plane_off,
@@ -2856,7 +3095,9 @@ static void *t2_worker_entry(void *vp) {
     t2_warg_t a = *(const t2_warg_t *)vp;
     free(vp);
     q4_tier2_engine_t *eng = a.eng;
-    pin_worker_core(eng, a.wid);
+    uint32_t seen_pgen = atomic_load_explicit(&eng->policy_gen, memory_order_acquire);
+    t2_apply_worker_thermal_policy(eng, a.wid,
+                                   atomic_load_explicit(&eng->thermal_status, memory_order_acquire));
 #if defined(__ANDROID__)
     if (a.wid < Q4_T2_MAX_THREADS) {
         atomic_store_explicit(&eng->worker_tids[a.wid], (int32_t)syscall(SYS_gettid), memory_order_release);
@@ -2885,6 +3126,12 @@ static void *t2_worker_entry(void *vp) {
             cur = atomic_load_explicit(&eng->epoch, memory_order_acquire);
         }
         seen = cur;
+        uint32_t cur_pgen = atomic_load_explicit(&eng->policy_gen, memory_order_acquire);
+        if (__builtin_expect(cur_pgen != seen_pgen, 0)) {
+            seen_pgen = cur_pgen;
+            int th = atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+            t2_apply_worker_thermal_policy(eng, a.wid, th);
+        }
         run_worker_phase(eng, a.wid);
         uint32_t d = atomic_fetch_add_explicit(&eng->done_cnt, 1u, memory_order_acq_rel) + 1u;
         uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
@@ -2937,9 +3184,24 @@ q4_tier2_engine_t *q4_tier2_create(uint32_t inter_dim, uint32_t n_threads) {
     if (!eng) return NULL;
     atomic_init(&eng->n_threads, 1u);
     atomic_init(&eng->active_threads, 1u);
+    atomic_init(&eng->has_non_prime_topo, false);
+    atomic_init(&eng->thermal_status, 0);
+    atomic_init(&eng->policy_gen, 0u);
+    atomic_init(&eng->stat_policy_applies, 0ULL);
+    for (uint32_t i = 0u; i < Q4_T2_MAX_THREADS; i++) {
+        atomic_init(&eng->worker_applied_cpu[i], -1);
+        atomic_init(&eng->worker_applied_nice[i], 0);
+    }
+#if defined(__linux__) || defined(__ANDROID__)
+    CPU_ZERO(&eng->initial_allowed);
+    eng->has_initial_allowed = (sched_getaffinity(0, sizeof(eng->initial_allowed),
+                                                  &eng->initial_allowed) == 0 &&
+                                CPU_COUNT(&eng->initial_allowed) > 0);
+#endif
     eng->cur_nw    = 1u;
     eng->inter_dim = inter_dim;
-    t2_probe_host_cpu_topology(n_threads, &eng->topo);
+    t2_probe_host_cpu_topology(eng, n_threads);
+    eng->cur_topo  = &eng->topo;
     pthread_mutex_init(&eng->mu, NULL);
     pthread_cond_init(&eng->cv_done, NULL);
     q4_prewake_init(&eng->prewake);
@@ -3018,6 +3280,66 @@ uint32_t q4_tier2_get_active_threads(const q4_tier2_engine_t *eng) {
     return (v == 0u || v > nt) ? nt : v;
 }
 
+void q4_tier2_set_thermal_status(q4_tier2_engine_t *eng, int android_thermal_status) {
+    if (!eng) return;
+    if (android_thermal_status < 0) android_thermal_status = 0;
+    int prev = atomic_exchange_explicit(&eng->thermal_status, android_thermal_status,
+                                        memory_order_acq_rel);
+    if (prev != android_thermal_status) {
+        atomic_fetch_add_explicit(&eng->policy_gen, 1u, memory_order_release);
+#if defined(__ANDROID__)
+        pthread_mutex_lock(&eng->mu);
+        if (eng->adpf_sess && eng->adpf_pref_eff) {
+            (void)eng->adpf_pref_eff(eng->adpf_sess, android_thermal_status >= 2);
+        }
+        pthread_mutex_unlock(&eng->mu);
+#endif
+    }
+}
+
+int q4_tier2_get_thermal_status(const q4_tier2_engine_t *eng) {
+    if (!eng) return 0;
+    return atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+}
+
+bool q4_tier2_is_off_prime_active(const q4_tier2_engine_t *eng) {
+    if (!eng) return false;
+    return (atomic_load_explicit(&eng->thermal_status, memory_order_acquire) >= 2) &&
+           atomic_load_explicit(&eng->has_non_prime_topo, memory_order_acquire);
+}
+
+int q4_tier2_get_target_nice(const q4_tier2_engine_t *eng) {
+    if (!eng) return 0;
+    return q4_tier2_thermal_target_nice(
+        atomic_load_explicit(&eng->thermal_status, memory_order_acquire));
+}
+
+uint64_t q4_tier2_get_policy_applies(const q4_tier2_engine_t *eng) {
+    if (!eng) return 0ULL;
+    return atomic_load_explicit(&eng->stat_policy_applies, memory_order_relaxed);
+}
+
+int32_t q4_tier2_get_worker_applied_cpu(const q4_tier2_engine_t *eng, uint32_t wid) {
+    if (!eng || wid >= Q4_T2_MAX_THREADS) return -1;
+    return atomic_load_explicit(&eng->worker_applied_cpu[wid], memory_order_acquire);
+}
+
+int32_t q4_tier2_get_worker_applied_nice(const q4_tier2_engine_t *eng, uint32_t wid) {
+    if (!eng || wid >= Q4_T2_MAX_THREADS) return 0;
+    return atomic_load_explicit(&eng->worker_applied_nice[wid], memory_order_acquire);
+}
+
+void q4_tier2_configure_topology(q4_tier2_engine_t *eng,
+                                 const uint64_t *max_freq_khz,
+                                 uint32_t n_cpus) {
+    if (!eng || !max_freq_khz || n_cpus == 0u) return;
+    uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
+    pthread_mutex_lock(&eng->mu);
+    t2_build_topologies_from_freqs(eng, max_freq_khz, n_cpus, nt);
+    atomic_fetch_add_explicit(&eng->policy_gen, 1u, memory_order_release);
+    pthread_mutex_unlock(&eng->mu);
+}
+
 void q4_tier2_get_stats(const q4_tier2_engine_t *eng, q4_tier2_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -3055,15 +3377,20 @@ static void t2_adpf_maybe_init(q4_tier2_engine_t *eng) {
     if (!atomic_load_explicit(&eng->adpf_tried, memory_order_relaxed)) {
         void *dl = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
         if (dl) {
-            q4_adpf_get_mgr_fn get_mgr = (q4_adpf_get_mgr_fn)(uintptr_t)dlsym(dl, "APerformanceHint_getManager");
-            q4_adpf_create_fn  create  = (q4_adpf_create_fn)(uintptr_t)dlsym(dl, "APerformanceHint_createSession");
-            q4_adpf_close_fn   close_f = (q4_adpf_close_fn)(uintptr_t)dlsym(dl, "APerformanceHint_closeSession");
+            q4_adpf_get_mgr_fn  get_mgr  = (q4_adpf_get_mgr_fn)(uintptr_t)dlsym(dl, "APerformanceHint_getManager");
+            q4_adpf_create_fn   create   = (q4_adpf_create_fn)(uintptr_t)dlsym(dl, "APerformanceHint_createSession");
+            q4_adpf_close_fn    close_f  = (q4_adpf_close_fn)(uintptr_t)dlsym(dl, "APerformanceHint_closeSession");
+            q4_adpf_pref_eff_fn pref_eff = (q4_adpf_pref_eff_fn)(uintptr_t)dlsym(dl, "APerformanceHint_setPreferPowerEfficiency");
             APerformanceHintManager *mgr = (get_mgr && create && close_f) ? get_mgr() : NULL;
             APerformanceHintSession *sess = mgr ? create(mgr, tids, (size_t)nt, 10000000LL) : NULL;
             if (sess) {
-                eng->adpf_dl    = dl;
-                eng->adpf_sess  = sess;
-                eng->adpf_close = close_f;
+                eng->adpf_dl       = dl;
+                eng->adpf_sess     = sess;
+                eng->adpf_close    = close_f;
+                eng->adpf_pref_eff = pref_eff;
+                if (pref_eff && atomic_load_explicit(&eng->thermal_status, memory_order_acquire) >= 2) {
+                    (void)pref_eff(sess, true);
+                }
             } else {
                 dlclose(dl);
             }
@@ -3099,13 +3426,54 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
     uint32_t nt = atomic_load_explicit(&eng->n_threads, memory_order_acquire);
     uint32_t anw = atomic_load_explicit(&eng->active_threads, memory_order_acquire);
     if (anw == 0u || anw > nt) anw = nt;
-    eng->cur_nw  = anw;
-    eng->jobs    = jobs;
-    eng->n_jobs  = n_jobs;
-    eng->x_in    = x_in;
-    eng->w_in    = weights_in;
-    eng->batch_k = batch_k;
-    eng->y_out   = y_out;
+    const int th = atomic_load_explicit(&eng->thermal_status, memory_order_acquire);
+    const bool use_np = (th >= 2 &&
+                         atomic_load_explicit(&eng->has_non_prime_topo, memory_order_acquire) &&
+                         eng->topo_np.n_pool > 0u);
+    eng->cur_topo = use_np ? &eng->topo_np : &eng->topo;
+    eng->cur_nw   = anw;
+    eng->jobs     = jobs;
+    eng->n_jobs   = n_jobs;
+    eng->x_in     = x_in;
+    eng->w_in     = weights_in;
+    eng->batch_k  = batch_k;
+    eng->y_out    = y_out;
+
+    /* Scoped caller-thread (wid=0) off-Prime affinity guard for thermal >= 2 (incl. 1T CRITICAL).
+     * Restores original caller affinity on return so HTTP/test caller threads are never altered. */
+    const uint32_t cur_pgen = atomic_load_explicit(&eng->policy_gen, memory_order_acquire);
+    if (!eng->caller_policy_inited || eng->caller_seen_pgen != cur_pgen) {
+        eng->caller_seen_pgen     = cur_pgen;
+        eng->caller_policy_inited = true;
+        int c0_cpu = (eng->cur_topo->n_pool > 0u) ? (int)eng->cur_topo->pool_cpus[0] : -1;
+        atomic_store_explicit(&eng->worker_applied_cpu[0], (int32_t)c0_cpu, memory_order_release);
+        atomic_store_explicit(&eng->worker_applied_nice[0],
+                              (int32_t)q4_tier2_thermal_target_nice(th), memory_order_release);
+        atomic_fetch_add_explicit(&eng->stat_policy_applies, 1ULL, memory_order_relaxed);
+    }
+#if defined(__linux__) || defined(__ANDROID__)
+    cpu_set_t caller_prev_aff;
+    bool caller_aff_saved = false;
+    if (use_np && sched_getaffinity(0, sizeof(caller_prev_aff), &caller_prev_aff) == 0) {
+        cpu_set_t c0_set;
+        CPU_ZERO(&c0_set);
+        int c0_cpu = (int)eng->topo_np.pool_cpus[0];
+        if (c0_cpu >= 0 && c0_cpu < CPU_SETSIZE &&
+            (!eng->has_initial_allowed || CPU_ISSET(c0_cpu, &eng->initial_allowed))) {
+            CPU_SET(c0_cpu, &c0_set);
+        } else if (eng->non_prime_mask != 0ULL) {
+            for (int c = 0; c < 64 && c < CPU_SETSIZE; c++) {
+                if ((eng->non_prime_mask & (1ULL << (unsigned)c)) != 0ULL &&
+                    (!eng->has_initial_allowed || CPU_ISSET(c, &eng->initial_allowed))) {
+                    CPU_SET(c, &c0_set);
+                }
+            }
+        }
+        if (CPU_COUNT(&c0_set) > 0 && sched_setaffinity(0, sizeof(c0_set), &c0_set) == 0) {
+            caller_aff_saved = true;
+        }
+    }
+#endif
 
     if (n_jobs <= 8u) {
         /* Low-N decode regime (K=1 top_k=8): deterministic ascending row-parallel across all workers (#62/#204) */
@@ -3159,5 +3527,10 @@ int q4_tier2_eval_batch(q4_tier2_engine_t *eng,
         t2_dispatch(eng, T2_PH_STEAL_FULL);
         t2_dispatch(eng, T2_PH_REDUCE);
     }
+#if defined(__linux__) || defined(__ANDROID__)
+    if (caller_aff_saved) {
+        (void)sched_setaffinity(0, sizeof(caller_prev_aff), &caller_prev_aff);
+    }
+#endif
     return 0;
 }

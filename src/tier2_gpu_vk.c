@@ -6704,7 +6704,8 @@ static const q4_tier2_gpu_ops_t k_qvk_ops = {
     qvk_get_pass_b_prof_impl,
     qvk_reset_pass_b_prof_impl,
     qvk_supports_qsa_tile_impl,
-    qvk_run_qsa_attn_impl
+    qvk_run_qsa_attn_impl,
+    NULL
 };
 
 void *q4_tier2_gpu_vk_create_impl(uint32_t inter_dim, bool verbose,
