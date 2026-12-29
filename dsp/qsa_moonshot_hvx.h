@@ -3361,6 +3361,183 @@ static inline uint32_t qsa_ref_classify_tw64_tile(
 }
 
 /* =========================================================================
+ * v4.2 (`MobiInfer#751` + `#736`): 4-Way Bulk4 HVX `Q6_vgather_ARMVw` VTCM
+ * Gather + 4-Way Software-Pipelined Sparse K64/Scale Gather (0 spills, 0 calls!)
+ * ========================================================================= */
+#ifdef __hexagon__
+/* Genuine 4-way pipelined VTCM `Q6_vgather_ARMVw` bulk4 word gather:
+ *   - `src_vtcm` MUST reside in VTCM, `region_len_bytes` = byte size of `src_vtcm` (>= 4).
+ *   - `vtcm_dst4` MUST be a 128B-aligned 512-byte (4-vector) staging buffer in VTCM.
+ *   - `idx_in[0..n_elems-1]` holds 32-bit element indices (< region_len_bytes / 4).
+ *   - `dst_out[0..n_elems-1]` receives exact `src_vtcm[idx_in[i]]` (may be DDR or VTCM).
+ * Issues 4 independent `Q6_vgather_ARMVw` instructions to `vtcm_dst4[0..3]` before
+ * draining `vtcm_dst4[0..3]` -> hides VTCM gather pipeline latency across 4 vectors! */
+static __attribute__((noinline, unused)) void qsa_m_hvx_vgather_bulk4_u32_vtcm_leaf(
+    uint32_t *dst_out, HVX_Vector *vtcm_dst4,
+    const uint32_t *src_vtcm, uint32_t region_len_bytes,
+    const uint32_t *idx_in, uint32_t n_elems) {
+    if (!dst_out || !src_vtcm || !idx_in || n_elems == 0u || region_len_bytes < 4u) {
+        return;
+    }
+    const int32_t rt_base = (int32_t)(uintptr_t)src_vtcm;
+    const int32_t mu_mask = (int32_t)(region_len_bytes - 1u);
+    const uint32_t max_idx = (region_len_bytes >> 2) - 1u;
+    const HVX_Vector v_max = Q6_V_vsplat_R((int32_t)max_idx);
+    uint32_t i = 0u;
+
+    if (vtcm_dst4 == NULL) {
+        /* Direct-to-VTCM 4-way pipelined gather (dst_out is 128B-aligned VTCM, zero copy-back!). */
+        for (; i + 128u <= n_elems; i += 128u) {
+            HVX_Vector i0 = *(const qsa_m_hvx_u_t *)(idx_in + i +  0u);
+            HVX_Vector i1 = *(const qsa_m_hvx_u_t *)(idx_in + i + 32u);
+            HVX_Vector i2 = *(const qsa_m_hvx_u_t *)(idx_in + i + 64u);
+            HVX_Vector i3 = *(const qsa_m_hvx_u_t *)(idx_in + i + 96u);
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(i0, v_max);
+            HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(i1, v_max);
+            HVX_VectorPred q2 = Q6_Q_vcmp_gt_VuwVuw(i2, v_max);
+            HVX_VectorPred q3 = Q6_Q_vcmp_gt_VuwVuw(i3, v_max);
+            i0 = Q6_V_vmux_QVV(q0, v_max, i0);
+            i1 = Q6_V_vmux_QVV(q1, v_max, i1);
+            i2 = Q6_V_vmux_QVV(q2, v_max, i2);
+            i3 = Q6_V_vmux_QVV(q3, v_max, i3);
+            HVX_Vector o0 = Q6_Vw_vasl_VwR(i0, 2);
+            HVX_Vector o1 = Q6_Vw_vasl_VwR(i1, 2);
+            HVX_Vector o2 = Q6_Vw_vasl_VwR(i2, 2);
+            HVX_Vector o3 = Q6_Vw_vasl_VwR(i3, 2);
+            Q6_vgather_ARMVw((HVX_Vector *)(dst_out + i +  0u), rt_base, mu_mask, o0);
+            Q6_vgather_ARMVw((HVX_Vector *)(dst_out + i + 32u), rt_base, mu_mask, o1);
+            Q6_vgather_ARMVw((HVX_Vector *)(dst_out + i + 64u), rt_base, mu_mask, o2);
+            Q6_vgather_ARMVw((HVX_Vector *)(dst_out + i + 96u), rt_base, mu_mask, o3);
+        }
+        for (; i + 32u <= n_elems; i += 32u) {
+            HVX_Vector i0 = *(const qsa_m_hvx_u_t *)(idx_in + i);
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(i0, v_max);
+            i0 = Q6_V_vmux_QVV(q0, v_max, i0);
+            HVX_Vector o0 = Q6_Vw_vasl_VwR(i0, 2);
+            Q6_vgather_ARMVw((HVX_Vector *)(dst_out + i), rt_base, mu_mask, o0);
+        }
+    } else {
+        /* DDR/L2 destination via 4-vector VTCM staging (volatile reload preserves 4-way issue!). */
+        const volatile HVX_Vector *vtmp_r = (const volatile HVX_Vector *)vtcm_dst4;
+        for (; i + 128u <= n_elems; i += 128u) {
+            HVX_Vector i0 = *(const qsa_m_hvx_u_t *)(idx_in + i +  0u);
+            HVX_Vector i1 = *(const qsa_m_hvx_u_t *)(idx_in + i + 32u);
+            HVX_Vector i2 = *(const qsa_m_hvx_u_t *)(idx_in + i + 64u);
+            HVX_Vector i3 = *(const qsa_m_hvx_u_t *)(idx_in + i + 96u);
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(i0, v_max);
+            HVX_VectorPred q1 = Q6_Q_vcmp_gt_VuwVuw(i1, v_max);
+            HVX_VectorPred q2 = Q6_Q_vcmp_gt_VuwVuw(i2, v_max);
+            HVX_VectorPred q3 = Q6_Q_vcmp_gt_VuwVuw(i3, v_max);
+            i0 = Q6_V_vmux_QVV(q0, v_max, i0);
+            i1 = Q6_V_vmux_QVV(q1, v_max, i1);
+            i2 = Q6_V_vmux_QVV(q2, v_max, i2);
+            i3 = Q6_V_vmux_QVV(q3, v_max, i3);
+            HVX_Vector o0 = Q6_Vw_vasl_VwR(i0, 2);
+            HVX_Vector o1 = Q6_Vw_vasl_VwR(i1, 2);
+            HVX_Vector o2 = Q6_Vw_vasl_VwR(i2, 2);
+            HVX_Vector o3 = Q6_Vw_vasl_VwR(i3, 2);
+            Q6_vgather_ARMVw(&vtcm_dst4[0], rt_base, mu_mask, o0);
+            Q6_vgather_ARMVw(&vtcm_dst4[1], rt_base, mu_mask, o1);
+            Q6_vgather_ARMVw(&vtcm_dst4[2], rt_base, mu_mask, o2);
+            Q6_vgather_ARMVw(&vtcm_dst4[3], rt_base, mu_mask, o3);
+            HVX_Vector r0 = vtmp_r[0];
+            HVX_Vector r1 = vtmp_r[1];
+            HVX_Vector r2 = vtmp_r[2];
+            HVX_Vector r3 = vtmp_r[3];
+            *(qsa_m_hvx_u_t *)(dst_out + i +  0u) = r0;
+            *(qsa_m_hvx_u_t *)(dst_out + i + 32u) = r1;
+            *(qsa_m_hvx_u_t *)(dst_out + i + 64u) = r2;
+            *(qsa_m_hvx_u_t *)(dst_out + i + 96u) = r3;
+        }
+        for (; i + 32u <= n_elems; i += 32u) {
+            HVX_Vector i0 = *(const qsa_m_hvx_u_t *)(idx_in + i);
+            HVX_VectorPred q0 = Q6_Q_vcmp_gt_VuwVuw(i0, v_max);
+            i0 = Q6_V_vmux_QVV(q0, v_max, i0);
+            HVX_Vector o0 = Q6_Vw_vasl_VwR(i0, 2);
+            Q6_vgather_ARMVw(&vtcm_dst4[0], rt_base, mu_mask, o0);
+            *(qsa_m_hvx_u_t *)(dst_out + i) = vtmp_r[0];
+        }
+    }
+    for (; i < n_elems; i++) {
+        uint32_t ix = idx_in[i];
+        if (ix > max_idx) ix = max_idx;
+        dst_out[i] = src_vtcm[ix];
+    }
+}
+
+/* 2-way pipelined sparse 64B K-row + FP16 scale gather with L1D/L2 dcfetch lookahead
+ * (used in `qsa_hmx_kv_prep_slice` for TileWeave Br=64 32K-64K sparse KV tile packing!).
+ * Prefetches upcoming sparse K rows via `Q6_dcfetch_A`, copies 64B rows via aligned 64-bit
+ * memd pairs (0 reg spills, 0 calls), and zero-pads tail rows with 128B HVX stores! */
+typedef uint64_t __attribute__((may_alias)) qsa_m_u64_a_t;
+
+static __attribute__((noinline, unused)) void qsa_m_hvx_gather_k64_bulk4_leaf(
+    int8_t *k_sub_2048b, uint32_t *h32_32,
+    const int8_t *const *k_ptrs_32, const uint16_t *const *s_ptrs_32,
+    uint32_t valid_cnt) {
+    if (valid_cnt > 32u) valid_cnt = 32u;
+    const HVX_Vector v_zero = Q6_V_vzero();
+    uint32_t c = 0u;
+    if (valid_cnt > 0u) {
+        Q6_dcfetch_A((void *)(uintptr_t)k_ptrs_32[0]);
+        if (valid_cnt > 1u) Q6_dcfetch_A((void *)(uintptr_t)k_ptrs_32[1]);
+    }
+    for (; c < valid_cnt; c++) {
+        if (c + 2u < valid_cnt) {
+            Q6_dcfetch_A((void *)(uintptr_t)k_ptrs_32[c + 2u]);
+        }
+        const qsa_m_u64_a_t *p0 = (const qsa_m_u64_a_t *)k_ptrs_32[c];
+        qsa_m_u64_a_t       *d0 = (qsa_m_u64_a_t *)(k_sub_2048b + (size_t)c * 64u);
+        h32_32[c] = (uint32_t)(*s_ptrs_32[c]);
+        uint64_t a0 = p0[0], a1 = p0[1], a2 = p0[2], a3 = p0[3];
+        d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
+        uint64_t a4 = p0[4], a5 = p0[5], a6 = p0[6], a7 = p0[7];
+        d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
+    }
+    if (c < 32u) {
+        if ((c & 1u) != 0u) {
+            memset(k_sub_2048b + (size_t)c * 64u, 0, 64u);
+            h32_32[c] = 0u;
+            c++;
+        }
+        for (; c < 32u; c += 2u) {
+            *(HVX_Vector *)(k_sub_2048b + (size_t)c * 64u) = v_zero;
+            h32_32[c]      = 0u;
+            h32_32[c + 1u] = 0u;
+        }
+    }
+}
+#endif
+
+static inline void qsa_ref_vgather_bulk4_u32(
+    uint32_t *dst_out, const uint32_t *src_tbl, uint32_t region_len_bytes,
+    const uint32_t *idx_in, uint32_t n_elems) {
+    if (!dst_out || !src_tbl || !idx_in || n_elems == 0u || region_len_bytes < 4u) return;
+    const uint32_t max_idx = (region_len_bytes >> 2) - 1u;
+    for (uint32_t i = 0u; i < n_elems; i++) {
+        uint32_t ix = idx_in[i];
+        if (ix > max_idx) ix = max_idx;
+        dst_out[i] = src_tbl[ix];
+    }
+}
+
+static inline void qsa_ref_gather_k64_bulk4(
+    int8_t *k_sub_2048b, uint32_t *h32_32,
+    const int8_t *const *k_ptrs_32, const uint16_t *const *s_ptrs_32,
+    uint32_t valid_cnt) {
+    if (valid_cnt > 32u) valid_cnt = 32u;
+    for (uint32_t c = 0u; c < 32u; c++) {
+        if (c < valid_cnt) {
+            memcpy(k_sub_2048b + (size_t)c * 64u, k_ptrs_32[c], 64u);
+            h32_32[c] = (uint32_t)(*s_ptrs_32[c]);
+        } else {
+            memset(k_sub_2048b + (size_t)c * 64u, 0, 64u);
+            h32_32[c] = 0u;
+        }
+    }
+}
+
+/* =========================================================================
  * Portable C11 Reference Implementations (Host-Ref + Sim Unit-Test Oracles!)
  * ========================================================================= */
 static inline void qsa_m_fwht64_ref(float *x) {

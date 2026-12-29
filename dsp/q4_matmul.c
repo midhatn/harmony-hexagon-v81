@@ -28,6 +28,7 @@
 #include <string.h>
 #include <math.h>
 #include <float.h>
+#include "q4_w8a8_tile_solver.h"
 
 static inline uint32_t q4_fitq_max_bytes(const q4_tensor_view_t *W) {
     if (W && W->desc && W->desc->byte_size > 0ULL && W->desc->byte_size <= 0x7FFFFFFFULL) {
@@ -3404,34 +3405,41 @@ int q4_hc_ws_plan_vtcm(q4_hc_ws_vtcm_layout_t *L, uintptr_t base_va, size_t budg
     return 1;
 }
 
-/* Drop 2C (G1): 4 MiB TLB page-safe VTCM planner for WS W8A8 64xK TILE32 slab (54.8 TOPS).
- * Prefers the largest p_blk fitting ALL HMX banks (act[0..1], out[0..1], bias, wgt) PLUS
- * raw weight uDMA staging vbuf (1.0x uDMA even for K=4096!); falls back to cached DDR if needed. */
-int q4_t32_ws_u8_plan_vtcm(q4_t32_ws_u8_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes,
-                           uint32_t k_tile, uint32_t n_pairs, size_t pair_bytes, int want_udma) {
+/* Drop 2C (G1) + v4.2 (`llama.cpp#36059` + `MobiInfer#639`): 4 MiB TLB page-safe VTCM planner
+ * for WS W8A8 64xK TILE32 slab with DDR + `<512 B` strided output-burst cost model.
+ * Evaluates ALL feasible `p_blk` layouts across 4M/8M/12M VTCM and selects the global minimum
+ * DDR traffic `(w_bytes + a_bytes + o_bytes + burst_pen)` rather than stopping greedily at
+ * the first fitting `p_blk`. */
+int q4_t32_ws_u8_plan_vtcm_ex(q4_t32_ws_u8_vtcm_layout_t *L, uintptr_t base_va,
+                              size_t budget_bytes, uint32_t k_tile, uint32_t n_pairs,
+                              size_t pair_bytes, int want_udma,
+                              uint32_t m_rows, uint32_t out_elem_bytes, int is_glu) {
     if (!L || k_tile == 0u || (k_tile & 127u) != 0u || k_tile > 2048u || n_pairs == 0u) {
         if (L) memset(L, 0, sizeof(*L));
         return 0;
     }
+    const uint32_t eff_m  = (m_rows > 0u) ? m_rows : 256u;
+    const uint32_t eff_es = (out_elem_bytes > 0u) ? out_elem_bytes : 4u;
+    q4_w8a8_tile_query_t tq;
+    memset(&tq, 0, sizeof(tq));
+    tq.m_rows            = eff_m;
+    tq.n_rows            = n_pairs * 64u;
+    tq.k_cols            = k_tile;
+    tq.out_elem_bytes    = eff_es;
+    tq.w_bytes_per_row   = (pair_bytes >= 64u) ? (uint32_t)(pair_bytes / 64u) : k_tile;
+    tq.a_bytes_per_row   = k_tile;
+    tq.vtcm_budget_bytes = budget_bytes;
+    tq.is_glu            = is_glu ? 1u : 0u;
+    tq.is_v85_12mb       = (budget_bytes >= (12000u * 1024u)) ? 1u : 0u;
+    tq.act_reloads_per_n = 1u;
+    tq.wgt_reloads_per_m = 0u;
+
+    const size_t cap_budget = q4_w8a8_effective_vtcm_budget(&tq);
+    const size_t budgets[2] = { cap_budget, budget_bytes };
+    const int    n_bpass    = (cap_budget < budget_bytes) ? 2 : 1;
+
     const uintptr_t page_sz  = (uintptr_t)(4u * 1024u * 1024u);
     const size_t    guard_8k = 8192u;
-    size_t iv_s[4], iv_e[4];
-    uint32_t n_iv = 0u;
-    if (base_va == 0u) {
-        iv_s[0] = 0u; iv_e[0] = budget_bytes; n_iv = 1u;
-    } else {
-        size_t cur = 0u;
-        while (cur < budget_bytes && n_iv < 4u) {
-            const uintptr_t va = base_va + (uintptr_t)cur;
-            const size_t rem_p = (size_t)(page_sz - (va & (page_sz - 1u)));
-            const size_t end   = (cur + rem_p < budget_bytes) ? (cur + rem_p) : budget_bytes;
-            iv_s[n_iv] = cur;
-            iv_e[n_iv] = end;
-            n_iv++;
-            cur = end;
-        }
-    }
-
     const uint32_t k_acc     = ((k_tile & 2047u) == 0u) ? 2048u
                              : (((k_tile & 511u) == 0u) ? 512u
                              : (((k_tile & 255u) == 0u) ? 256u : 128u));
@@ -3444,164 +3452,207 @@ int q4_t32_ws_u8_plan_vtcm(q4_t32_ws_u8_vtcm_layout_t *L, uintptr_t base_va, siz
     if (b_out_max == 0u) b_out_max = 1u;
 
     static const uint32_t cands[8] = { 32u, 16u, 12u, 8u, 6u, 4u, 2u, 1u };
-    /* Maximize p_blk first (so G-OUT/Q-OUT ALWAYS hit p_blk=16, b_out=16, k_acc=2048!),
-     * then test low-pack / high-pack / best-fit placements to maximize contiguous free gap for full_udma vbuf! */
-    for (uint32_t ci = 0u; ci < 8u; ++ci) {
-        uint32_t pb = cands[ci];
-        if (pb > n_pairs) pb = n_pairs;
-        if (ci > 0u && pb == ((cands[ci - 1u] > n_pairs) ? n_pairs : cands[ci - 1u])) continue;
-        const uint32_t bo       = (b_out_max < pb) ? b_out_max : pb;
-        const size_t   out_slot = (size_t)bo * out_pair;
-        const size_t   bias_sec = (size_t)pb * bias_pair;
-        const size_t   wgt_sec  = (size_t)pb * wgt_pair;
-        if (wgt_sec > 2048u * 1024u) continue;
-        const size_t sec_sz[6] = { wgt_sec, out_slot, out_slot, act_slot, act_slot, bias_sec };
-        const size_t sec_al[6] = { 4096u,   4096u,    4096u,    4096u,    4096u,    2048u    };
-        uint32_t ord[6] = { 0u, 1u, 2u, 3u, 4u, 5u };
-        for (uint32_t a = 0u; a < 6u; ++a) {
-            for (uint32_t b = a + 1u; b < 6u; ++b) {
-                if (sec_sz[ord[b]] > sec_sz[ord[a]]) {
-                    uint32_t tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
-                }
+
+    for (int bp = 0; bp < n_bpass; ++bp) {
+        const size_t cur_budget = budgets[bp];
+        size_t iv_s[4], iv_e[4];
+        uint32_t n_iv = 0u;
+        if (base_va == 0u) {
+            iv_s[0] = 0u; iv_e[0] = cur_budget; n_iv = 1u;
+        } else {
+            size_t cur = 0u;
+            while (cur < cur_budget && n_iv < 4u) {
+                const uintptr_t va = base_va + (uintptr_t)cur;
+                const size_t rem_p = (size_t)(page_sz - (va & (page_sz - 1u)));
+                const size_t end   = (cur + rem_p < cur_budget) ? (cur + rem_p) : cur_budget;
+                iv_s[n_iv] = cur;
+                iv_e[n_iv] = end;
+                n_iv++;
+                cur = end;
             }
         }
-        q4_t32_ws_u8_vtcm_layout_t best_t;
-        memset(&best_t, 0, sizeof(best_t));
-        /* Strategies: 0=first-fit low (g=8K), 1=top-down high (g=8K), 2=best-fit (g=8K),
-         *             3=first-fit low (wgt_g=0), 4=top-down high (wgt_g=0), 5=best-fit (wgt_g=0). */
-        for (int strat = 0; strat < 6; ++strat) {
-            const size_t wgt_guard = (strat < 3) ? guard_8k : 0u;
-            const int    mode      = strat % 3; /* 0=low, 1=high, 2=best-fit */
-            size_t iv_c[4], iv_hi[4];
-            for (uint32_t i = 0u; i < n_iv; ++i) { iv_c[i] = iv_s[i]; iv_hi[i] = iv_e[i]; }
-            size_t placed[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-            int ok = 1;
-            for (uint32_t k = 0u; k < 6u; ++k) {
-                const uint32_t s = ord[k];
-                const size_t   g = (s == 0u) ? wgt_guard : guard_8k;
-                int best_iv = -1;
-                size_t best_slack = (size_t)-1;
-                size_t best_off = 0u;
-                if (mode == 1) {
-                    /* Top-down from highest interval to leave a giant contiguous free head! */
-                    for (int ii = (int)n_iv - 1; ii >= 0; --ii) {
-                        const uint32_t i = (uint32_t)ii;
-                        if (iv_hi[i] <= iv_s[i] + sec_sz[s] + g) continue;
-                        const size_t max_start = iv_hi[i] - sec_sz[s] - g;
-                        const uintptr_t va_ms  = base_va + (uintptr_t)max_start;
-                        const size_t rem_al    = (size_t)(va_ms & (sec_al[s] - 1u));
-                        if (max_start < rem_al) continue;
-                        const size_t ao = max_start - rem_al;
-                        if (ao >= iv_s[i] && ao + sec_sz[s] + g <= iv_hi[i]) {
-                            best_iv  = (int)i;
-                            best_off = ao;
-                            break;
-                        }
+
+        q4_t32_ws_u8_vtcm_layout_t best_global;
+        memset(&best_global, 0, sizeof(best_global));
+        uint64_t best_cost = UINT64_MAX;
+        uint32_t best_bar  = UINT32_MAX;
+
+        for (uint32_t ci = 0u; ci < 8u; ++ci) {
+            uint32_t pb = cands[ci];
+            if (pb > n_pairs) pb = n_pairs;
+            if (ci > 0u && pb == ((cands[ci - 1u] > n_pairs) ? n_pairs : cands[ci - 1u])) continue;
+            const uint32_t bo       = (b_out_max < pb) ? b_out_max : pb;
+            const size_t   out_slot = (size_t)bo * out_pair;
+            const size_t   bias_sec = (size_t)pb * bias_pair;
+            const size_t   wgt_sec  = (size_t)pb * wgt_pair;
+            if (wgt_sec > 2048u * 1024u) continue;
+            const size_t sec_sz[6] = { wgt_sec, out_slot, out_slot, act_slot, act_slot, bias_sec };
+            const size_t sec_al[6] = { 4096u,   4096u,    4096u,    4096u,    4096u,    2048u    };
+            uint32_t ord[6] = { 0u, 1u, 2u, 3u, 4u, 5u };
+            for (uint32_t a = 0u; a < 6u; ++a) {
+                for (uint32_t b = a + 1u; b < 6u; ++b) {
+                    if (sec_sz[ord[b]] > sec_sz[ord[a]]) {
+                        uint32_t tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
                     }
-                    if (best_iv < 0) { ok = 0; break; }
-                    placed[s]      = best_off;
-                    iv_hi[best_iv] = best_off;
-                } else {
-                    for (uint32_t i = 0u; i < n_iv; ++i) {
-                        const size_t ao = q4_hmx_vtcm_align_va(iv_c[i], sec_al[s], base_va);
-                        if (ao + sec_sz[s] + g <= iv_e[i]) {
-                            const size_t slack = iv_e[i] - (ao + sec_sz[s]);
-                            if (mode == 0 || slack < best_slack) {
-                                best_slack = slack;
-                                best_iv    = (int)i;
-                                best_off   = ao;
-                                if (mode == 0) break;
+                }
+            }
+            q4_t32_ws_u8_vtcm_layout_t best_t;
+            memset(&best_t, 0, sizeof(best_t));
+            /* Strategies: 0=first-fit low (g=8K), 1=top-down high (g=8K), 2=best-fit (g=8K),
+             *             3=first-fit low (wgt_g=0), 4=top-down high (wgt_g=0), 5=best-fit (wgt_g=0). */
+            for (int strat = 0; strat < 6; ++strat) {
+                const size_t wgt_guard = (strat < 3) ? guard_8k : 0u;
+                const int    mode      = strat % 3; /* 0=low, 1=high, 2=best-fit */
+                size_t iv_c[4], iv_hi[4];
+                for (uint32_t i = 0u; i < n_iv; ++i) { iv_c[i] = iv_s[i]; iv_hi[i] = iv_e[i]; }
+                size_t placed[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+                int ok = 1;
+                for (uint32_t k = 0u; k < 6u; ++k) {
+                    const uint32_t s = ord[k];
+                    const size_t   g = (s == 0u) ? wgt_guard : guard_8k;
+                    int best_iv = -1;
+                    size_t best_slack = (size_t)-1;
+                    size_t best_off = 0u;
+                    if (mode == 1) {
+                        /* Top-down from highest interval to leave a giant contiguous free head! */
+                        for (int ii = (int)n_iv - 1; ii >= 0; --ii) {
+                            const uint32_t i = (uint32_t)ii;
+                            if (iv_hi[i] <= iv_s[i] + sec_sz[s] + g) continue;
+                            const size_t max_start = iv_hi[i] - sec_sz[s] - g;
+                            const uintptr_t va_ms  = base_va + (uintptr_t)max_start;
+                            const size_t rem_al    = (size_t)(va_ms & (sec_al[s] - 1u));
+                            if (max_start < rem_al) continue;
+                            const size_t ao = max_start - rem_al;
+                            if (ao >= iv_s[i] && ao + sec_sz[s] + g <= iv_hi[i]) {
+                                best_iv  = (int)i;
+                                best_off = ao;
+                                break;
                             }
                         }
-                    }
-                    if (best_iv < 0) { ok = 0; break; }
-                    placed[s]     = best_off;
-                    iv_c[best_iv] = best_off + sec_sz[s];
-                }
-            }
-            if (!ok) continue;
-
-            size_t hmx_end = 0u;
-            for (uint32_t s = 0u; s < 6u; ++s) {
-                if (placed[s] + sec_sz[s] > hmx_end) hmx_end = placed[s] + sec_sz[s];
-            }
-            if (hmx_end > budget_bytes) continue;
-
-            size_t voff = 0u, vsz = 0u;
-            uint32_t vbuf_p = 0u;
-            int use_u = 0;
-            if (want_udma && pair_bytes > 0u) {
-                size_t hs[6], he[6];
-                for (uint32_t s = 0u; s < 6u; ++s) { hs[s] = placed[s]; he[s] = placed[s] + sec_sz[s]; }
-                for (uint32_t a = 0u; a < 6u; ++a) {
-                    for (uint32_t b = a + 1u; b < 6u; ++b) {
-                        if (hs[b] < hs[a]) {
-                            size_t ts = hs[a]; hs[a] = hs[b]; hs[b] = ts;
-                            size_t te = he[a]; he[a] = he[b]; he[b] = te;
-                        }
-                    }
-                }
-                const uint32_t vp_cands[5] = { pb, 8u, 4u, 2u, 1u };
-                for (uint32_t vi = 0u; vi < 5u && !use_u; ++vi) {
-                    uint32_t vp = vp_cands[vi];
-                    if (vp > pb || vp == 0u) continue;
-                    if (vi > 0u && vp == vp_cands[vi - 1u]) continue;
-                    const size_t cand_sz = (size_t)vp * pair_bytes;
-                    size_t best_sl = (size_t)-1;
-                    size_t g_prev = 0u;
-                    for (uint32_t s = 0u; s <= 6u; ++s) {
-                        const size_t g_end = (s < 6u) ? hs[s] : budget_bytes;
-                        if (g_prev < g_end) {
-                            const size_t ao = q4_hmx_vtcm_align_va(g_prev, 128u, base_va);
-                            if (ao + cand_sz <= g_end) {
-                                const size_t sl = g_end - (ao + cand_sz);
-                                if (sl < best_sl) {
-                                    best_sl = sl;
-                                    voff    = ao;
-                                    vsz     = cand_sz;
-                                    vbuf_p  = vp;
-                                    use_u   = 1;
+                        if (best_iv < 0) { ok = 0; break; }
+                        placed[s]      = best_off;
+                        iv_hi[best_iv] = best_off;
+                    } else {
+                        for (uint32_t i = 0u; i < n_iv; ++i) {
+                            const size_t ao = q4_hmx_vtcm_align_va(iv_c[i], sec_al[s], base_va);
+                            if (ao + sec_sz[s] + g <= iv_e[i]) {
+                                const size_t slack = iv_e[i] - (ao + sec_sz[s]);
+                                if (mode == 0 || slack < best_slack) {
+                                    best_slack = slack;
+                                    best_iv    = (int)i;
+                                    best_off   = ao;
+                                    if (mode == 0) break;
                                 }
                             }
                         }
-                        if (s < 6u && he[s] > g_prev) g_prev = he[s];
+                        if (best_iv < 0) { ok = 0; break; }
+                        placed[s]     = best_off;
+                        iv_c[best_iv] = best_off + sec_sz[s];
                     }
                 }
-            }
+                if (!ok) continue;
 
-            q4_t32_ws_u8_vtcm_layout_t t;
-            memset(&t, 0, sizeof(t));
-            t.off_wgt     = placed[0];
-            t.off_out[0]  = placed[1];
-            t.off_out[1]  = placed[2];
-            t.off_act[0]  = placed[3];
-            t.off_act[1]  = placed[4];
-            t.off_bias    = placed[5];
-            t.off_vbuf    = use_u ? voff : 0u;
-            t.hmx_end     = hmx_end;
-            t.total_bytes = (use_u && voff + vsz > hmx_end) ? (voff + vsz) : hmx_end;
-            t.p_blk       = pb;
-            t.b_out       = bo;
-            t.k_acc       = k_acc;
-            t.n_kblk      = n_kblk;
-            t.vbuf_p      = vbuf_p;
-            t.use_udma    = use_u;
-            t.valid       = 1;
-            if (!best_t.valid || t.vbuf_p > best_t.vbuf_p) {
-                best_t = t;
+                size_t hmx_end = 0u;
+                for (uint32_t s = 0u; s < 6u; ++s) {
+                    if (placed[s] + sec_sz[s] > hmx_end) hmx_end = placed[s] + sec_sz[s];
+                }
+                if (hmx_end > cur_budget) continue;
+
+                size_t voff = 0u, vsz = 0u;
+                uint32_t vbuf_p = 0u;
+                int use_u = 0;
+                if (want_udma && pair_bytes > 0u) {
+                    size_t hs[6], he[6];
+                    for (uint32_t s = 0u; s < 6u; ++s) { hs[s] = placed[s]; he[s] = placed[s] + sec_sz[s]; }
+                    for (uint32_t a = 0u; a < 6u; ++a) {
+                        for (uint32_t b = a + 1u; b < 6u; ++b) {
+                            if (hs[b] < hs[a]) {
+                                size_t ts = hs[a]; hs[a] = hs[b]; hs[b] = ts;
+                                size_t te = he[a]; he[a] = he[b]; he[b] = te;
+                            }
+                        }
+                    }
+                    const uint32_t vp_cands[5] = { pb, 8u, 4u, 2u, 1u };
+                    for (uint32_t vi = 0u; vi < 5u && !use_u; ++vi) {
+                        uint32_t vp = vp_cands[vi];
+                        if (vp > pb || vp == 0u) continue;
+                        if (vi > 0u && vp == vp_cands[vi - 1u]) continue;
+                        const size_t cand_sz = (size_t)vp * pair_bytes;
+                        size_t best_sl = (size_t)-1;
+                        size_t g_prev = 0u;
+                        for (uint32_t s = 0u; s <= 6u; ++s) {
+                            const size_t g_end = (s < 6u) ? hs[s] : cur_budget;
+                            if (g_prev < g_end) {
+                                const size_t ao = q4_hmx_vtcm_align_va(g_prev, 128u, base_va);
+                                if (ao + cand_sz <= g_end) {
+                                    const size_t sl = g_end - (ao + cand_sz);
+                                    if (sl < best_sl) {
+                                        best_sl = sl;
+                                        voff    = ao;
+                                        vsz     = cand_sz;
+                                        vbuf_p  = vp;
+                                        use_u   = 1;
+                                    }
+                                }
+                            }
+                            if (s < 6u && he[s] > g_prev) g_prev = he[s];
+                        }
+                    }
+                }
+
+                q4_t32_ws_u8_vtcm_layout_t t;
+                memset(&t, 0, sizeof(t));
+                t.off_wgt     = placed[0];
+                t.off_out[0]  = placed[1];
+                t.off_out[1]  = placed[2];
+                t.off_act[0]  = placed[3];
+                t.off_act[1]  = placed[4];
+                t.off_bias    = placed[5];
+                t.off_vbuf    = use_u ? voff : 0u;
+                t.hmx_end     = hmx_end;
+                t.total_bytes = (use_u && voff + vsz > hmx_end) ? (voff + vsz) : hmx_end;
+                t.p_blk       = pb;
+                t.b_out       = bo;
+                t.k_acc       = k_acc;
+                t.n_kblk      = n_kblk;
+                t.vbuf_p      = vbuf_p;
+                t.use_udma    = use_u;
+                t.valid       = 1;
+                if (!best_t.valid || t.vbuf_p > best_t.vbuf_p) {
+                    best_t = t;
+                }
+                if (!want_udma || pair_bytes == 0u || best_t.vbuf_p == pb) {
+                    break;
+                }
             }
-            if (!want_udma || pair_bytes == 0u || best_t.vbuf_p == pb) {
-                *L = best_t;
-                return 1;
+            if (best_t.valid) {
+                uint32_t bar = 0u;
+                const uint32_t nt = best_t.p_blk * 64u;
+                const uint64_t cost = q4_w8a8_eval_tile_cost(
+                    &tq, 64u, nt, (want_udma && pair_bytes > 0u) ? best_t.use_udma : 1,
+                    NULL, NULL, NULL, NULL, &bar);
+                if (!best_global.valid ||
+                    q4_w8a8_plan_is_better(cost, bar, nt, 64u,
+                                           best_cost, best_bar, best_global.p_blk * 64u, 64u)) {
+                    best_global = best_t;
+                    best_cost   = cost;
+                    best_bar    = bar;
+                }
             }
         }
-        if (best_t.valid) {
-            *L = best_t;
+        if (best_global.valid) {
+            *L = best_global;
             return 1;
         }
     }
     memset(L, 0, sizeof(*L));
     return 0;
+}
+
+int q4_t32_ws_u8_plan_vtcm(q4_t32_ws_u8_vtcm_layout_t *L, uintptr_t base_va, size_t budget_bytes,
+                           uint32_t k_tile, uint32_t n_pairs, size_t pair_bytes, int want_udma) {
+    return q4_t32_ws_u8_plan_vtcm_ex(L, base_va, budget_bytes, k_tile, n_pairs,
+                                     pair_bytes, want_udma, 256u, 4u, 0);
 }
 
 /* Wave 3C (R3+P3): 4 MiB TLB page-safe VTCM planner for WS Scaled-FP16 Deep-HMX (P12_BF16 / BF16).
@@ -14572,8 +14623,9 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
 
     const uint32_t raw_sub_bytes = n_kt * nw_tile * 128u; /* 128 * nw_tile * n_kt B per 512-row band */
 
-    /* Wave 3C-2 (G-IN): Try 1024-row (band_mult=2) W8A8 first when K==2048 & even n_bands_512!
-     * Halves act_crot_ddr uDMA reloads (5.76 -> 2.88 GB) & halves barriers on GDN_QKV/GATE/QSA_Q! */
+    /* v4.2 (`llama.cpp#36059` + `MobiInfer#639`): Evaluate ALL feasible (band_mult, tile_m32_cap)
+     * 2D VTCM plans through the DDR + `<512 B` output-burst cost model instead of greedily
+     * locking into bm2 before checking bm1 uDMA / barrier / activation-reload cost! */
     const int try_bm2 = (use_w8a8 && K == 2048u && (row_count & 1023u) == 0u &&
                          n_bands_512 >= 2u && (n_bands_512 & 1u) == 0u) ? 1 : 0;
     uint32_t band_mult      = 1u;
@@ -14582,6 +14634,7 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
     uint32_t n_tiles_use    = 0u;
 
     q4_fitq_hmx_vtcm_layout_t vlay;
+    memset(&vlay, 0, sizeof(vlay));
     uint8_t *arena = NULL;
     q4_dma_ctx_t *dma = NULL;
     int use_udma = 0;
@@ -14594,31 +14647,77 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
     dma = q4_session_dma(ctx->sess);
     const int can_dma_hw = (!ctx->dma_busy_moe && dma && dma->udma_enabled &&
                             (raw_sub_bytes & 127u) == 0u) ? 1 : 0;
+    const uintptr_t ov_va = (uintptr_t)vtcm->overlay_base;
+    const size_t    ov_sz = vtcm->overlay_bytes;
+#else
+    const int       can_dma_hw = 0;
+    const uintptr_t ov_va      = 0u;
+    const size_t    ov_sz      = 8096u * 1024u;
+#endif
+    q4_w8a8_tile_query_t fq_tq;
+    memset(&fq_tq, 0, sizeof(fq_tq));
+    fq_tq.m_rows            = s_tok;
+    fq_tq.n_rows            = row_count;
+    fq_tq.k_cols            = K;
+    fq_tq.out_elem_bytes    = 4u;
+    fq_tq.w_bytes_per_row   = (raw_sub_bytes >= 512u) ? (raw_sub_bytes / 512u) : (K >> 2);
+    fq_tq.a_bytes_per_row   = act_m_b / 32u;
+    fq_tq.vtcm_budget_bytes = ov_sz;
+    fq_tq.is_glu            = 0u;
+    fq_tq.is_v85_12mb       = (ov_sz >= (12000u * 1024u)) ? 1u : 0u;
+    fq_tq.act_reloads_per_n = 1u;
+    fq_tq.wgt_reloads_per_m = 0u;
+
+    const size_t eff_ov_sz = q4_w8a8_effective_vtcm_budget(&fq_tq);
+    const size_t ov_pass[2] = { eff_ov_sz, ov_sz };
+    const int    n_ov_pass  = (eff_ov_sz < ov_sz) ? 2 : 1;
     int planned = 0;
-    if (try_bm2) {
-        const uint32_t raw2  = raw_sub_bytes * 2u;
-        const uint32_t bias2 = bias_b_1 * 2u;
-        const uint32_t caps2[2] = { (n_m32 >= 4u) ? 2u : 0u, 1u };
-        for (int ci = 0; ci < 2 && !planned; ++ci) {
-            const uint32_t c = caps2[ci];
-            if (c == 0u) continue;
-            const uint32_t nt = (n_m32 + c - 1u) / c;
-            if (nt < 2u) continue;
-            const uint32_t ab = c * act_m_b;
-            const uint32_t ob = c * (out_m_b_1 * 2u);
-            const int want_u = (can_dma_hw && raw2 <= 0x00F00000u && ab <= 0x00F00000u) ? 1 : 0;
-            if (q4_fitq_hmx_plan_vtcm_1024(&vlay, (uintptr_t)vtcm->overlay_base, vtcm->overlay_bytes,
-                                           K, ab, ob, bias2, raw2, want_u) &&
-                (!want_u || vlay.use_udma)) {
-                band_mult      = 2u;
-                tile_m32_cap   = c;
-                act_tile_bytes = ab;
-                n_tiles_use    = nt;
-                planned        = 1;
+
+    for (int op = 0; op < n_ov_pass && !planned; ++op) {
+        const size_t cur_ov_sz = ov_pass[op];
+        uint64_t best_cost = UINT64_MAX;
+        uint32_t best_bar  = UINT32_MAX;
+        uint32_t best_nt   = 0u;
+        uint32_t best_mt   = 0u;
+
+        if (try_bm2) {
+            const uint32_t bias2 = bias_b_1 * 2u;
+            const uint32_t caps2[2] = { (n_m32 >= 4u) ? 2u : 0u, 1u };
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint32_t c = caps2[ci];
+                if (c == 0u) continue;
+                const uint32_t nt = (n_m32 + c - 1u) / c;
+                if (nt < 2u) continue;
+                const uint32_t ab = c * act_m_b;
+                const uint32_t ob = c * (out_m_b_1 * 2u);
+                const int want_u = (can_dma_hw && (raw_sub_bytes * 2u) <= 0x00F00000u && ab <= 0x00F00000u) ? 1 : 0;
+                q4_fitq_hmx_vtcm_layout_t cand_l;
+                if (q4_fitq_hmx_plan_vtcm_1024(&cand_l, ov_va, cur_ov_sz,
+                                               K, ab, ob, bias2, want_u ? (raw_sub_bytes * 2u) : 0u, want_u) &&
+                    (!want_u || cand_l.use_udma)) {
+                    uint32_t cbar = 0u;
+                    const uint32_t mt_c = c * 32u;
+                    const uint32_t nt_c = 1024u;
+                    const uint64_t ccost = q4_w8a8_eval_tile_cost(
+                        &fq_tq, mt_c, nt_c, want_u ? cand_l.use_udma : 1,
+                        NULL, NULL, NULL, NULL, &cbar);
+                    if (!planned || q4_w8a8_plan_is_better(ccost, cbar, nt_c, mt_c,
+                                                           best_cost, best_bar, best_nt, best_mt)) {
+                        vlay           = cand_l;
+                        band_mult      = 2u;
+                        tile_m32_cap   = c;
+                        act_tile_bytes = ab;
+                        n_tiles_use    = nt;
+                        best_cost      = ccost;
+                        best_bar       = cbar;
+                        best_nt        = nt_c;
+                        best_mt        = mt_c;
+                        planned        = 1;
+                    }
+                }
             }
         }
-    }
-    if (!planned) {
+
         uint32_t caps_try[3];
         if (use_w8a8) {
             caps_try[0] = (K <= 2048u && n_m32 >= 8u) ? 4u : 0u;
@@ -14629,7 +14728,7 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
             caps_try[1] = 2u;
             caps_try[2] = 0u;
         }
-        for (int ci = 0; ci < 3 && !planned; ++ci) {
+        for (int ci = 0; ci < 3; ++ci) {
             const uint32_t c = caps_try[ci];
             if (c == 0u) continue;
             const uint32_t nt = (n_m32 + c - 1u) / c;
@@ -14638,18 +14737,34 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
             const uint32_t ob = c * out_m_b_1;
             const int want_u = (can_dma_hw && raw_sub_bytes <= 0x00F00000u && ab <= 0x00F00000u) ? 1 : 0;
             const int is_last = (ci == 2 || (ci == 1 && caps_try[2] == 0u)) ? 1 : 0;
-            if (q4_fitq_hmx_plan_vtcm_ex(&vlay, (uintptr_t)vtcm->overlay_base, vtcm->overlay_bytes,
-                                         K, 2u, ab, ob, bias_b_1, raw_sub_bytes, want_u) &&
-                (is_last || !want_u || vlay.use_udma)) {
-                band_mult      = 1u;
-                tile_m32_cap   = c;
-                act_tile_bytes = ab;
-                n_tiles_use    = nt;
-                planned        = 1;
+            q4_fitq_hmx_vtcm_layout_t cand_l;
+            if (q4_fitq_hmx_plan_vtcm_ex(&cand_l, ov_va, cur_ov_sz,
+                                         K, 2u, ab, ob, bias_b_1, want_u ? raw_sub_bytes : 0u, want_u) &&
+                ((is_last && !planned) || !want_u || cand_l.use_udma)) {
+                uint32_t cbar = 0u;
+                const uint32_t mt_c = c * 32u;
+                const uint32_t nt_c = 512u;
+                const uint64_t ccost = q4_w8a8_eval_tile_cost(
+                    &fq_tq, mt_c, nt_c, want_u ? cand_l.use_udma : 1,
+                    NULL, NULL, NULL, NULL, &cbar);
+                if (!planned || q4_w8a8_plan_is_better(ccost, cbar, nt_c, mt_c,
+                                                       best_cost, best_bar, best_nt, best_mt)) {
+                    vlay           = cand_l;
+                    band_mult      = 1u;
+                    tile_m32_cap   = c;
+                    act_tile_bytes = ab;
+                    n_tiles_use    = nt;
+                    best_cost      = ccost;
+                    best_bar       = cbar;
+                    best_nt        = nt_c;
+                    best_mt        = mt_c;
+                    planned        = 1;
+                }
             }
         }
     }
     if (!planned) return 0;
+#ifdef __hexagon__
     q4_vtcm_preload_drain(ctx);
     if (ctx->hmx_i8_verified == 0) {
         float me = 0.0f;
@@ -14666,55 +14781,6 @@ static __attribute__((noinline)) int q4_linear_fitq_t4_hmx_w8a16_ws_slab_ex(
     use_udma     = vlay.use_udma;
     use_act_udma = (can_dma_hw && act_tile_bytes <= 0x00F00000u && (act_tile_bytes & 127u) == 0u) ? 1 : 0;
 #else
-    int planned = 0;
-    if (try_bm2) {
-        const uint32_t caps2[2] = { (n_m32 >= 4u) ? 2u : 0u, 1u };
-        for (int ci = 0; ci < 2 && !planned; ++ci) {
-            const uint32_t c = caps2[ci];
-            if (c == 0u) continue;
-            const uint32_t nt = (n_m32 + c - 1u) / c;
-            if (nt < 2u) continue;
-            const uint32_t ab = c * act_m_b;
-            const uint32_t ob = c * (out_m_b_1 * 2u);
-            if (q4_fitq_hmx_plan_vtcm_1024(&vlay, 0u, 8096u * 1024u,
-                                           K, ab, ob, bias_b_1 * 2u, 0u, 0)) {
-                band_mult      = 2u;
-                tile_m32_cap   = c;
-                act_tile_bytes = ab;
-                n_tiles_use    = nt;
-                planned        = 1;
-            }
-        }
-    }
-    if (!planned) {
-        uint32_t caps_try[3];
-        if (use_w8a8) {
-            caps_try[0] = (K <= 2048u && n_m32 >= 8u) ? 4u : 0u;
-            caps_try[1] = (n_m32 >= 4u) ? 2u : 0u;
-            caps_try[2] = 1u;
-        } else {
-            caps_try[0] = (K <= 2048u && n_m32 >= 8u) ? 4u : 0u;
-            caps_try[1] = 2u;
-            caps_try[2] = 0u;
-        }
-        for (int ci = 0; ci < 3 && !planned; ++ci) {
-            const uint32_t c = caps_try[ci];
-            if (c == 0u) continue;
-            const uint32_t nt = (n_m32 + c - 1u) / c;
-            if (nt < 2u) continue;
-            const uint32_t ab = c * act_m_b;
-            const uint32_t ob = c * out_m_b_1;
-            if (q4_fitq_hmx_plan_vtcm_ex(&vlay, 0u, 8096u * 1024u,
-                                         K, 2u, ab, ob, bias_b_1, 0u, 0)) {
-                band_mult      = 1u;
-                tile_m32_cap   = c;
-                act_tile_bytes = ab;
-                n_tiles_use    = nt;
-                planned        = 1;
-            }
-        }
-    }
-    if (!planned) return 0;
     arena = (uint8_t *)malloc(vlay.total_bytes);
     if (!arena) return 0;
     (void)act_tile_bytes;
@@ -15422,8 +15488,8 @@ static int q4_linear_ws_tile32_hmx_u8s8_ex(q4_engine_ctx_t *ctx, const q4_tensor
     const int want_udma   = (!ctx->dma_busy_moe && dma && dma->udma_enabled &&
                              base_is_ddr && (pair_bytes & 127u) == 0u) ? 1 : 0;
     q4_t32_ws_u8_vtcm_layout_t vlay;
-    if (!q4_t32_ws_u8_plan_vtcm(&vlay, (uintptr_t)vtcm->overlay_base, vtcm->overlay_bytes,
-                                k_tile_max, n_pairs, pair_bytes, want_udma)) {
+    if (!q4_t32_ws_u8_plan_vtcm_ex(&vlay, (uintptr_t)vtcm->overlay_base, vtcm->overlay_bytes,
+                                   k_tile_max, n_pairs, pair_bytes, want_udma, s_tok, 4u, 0)) {
         return 0;
     }
 
@@ -15519,8 +15585,8 @@ static int q4_linear_ws_tile32_hmx_u8s8_ex(q4_engine_ctx_t *ctx, const q4_tensor
     (void)grp_chunk;
     (void)act_already_cleaned;
     q4_t32_ws_u8_vtcm_layout_t vlay;
-    if (!q4_t32_ws_u8_plan_vtcm(&vlay, (uintptr_t)0x00018000u, 8096u * 1024u,
-                                k_tile_max, n_pairs, pair_bytes, 1)) {
+    if (!q4_t32_ws_u8_plan_vtcm_ex(&vlay, (uintptr_t)0x00018000u, 8096u * 1024u,
+                                   k_tile_max, n_pairs, pair_bytes, 1, s_tok, 4u, 0)) {
         return 0;
     }
     const size_t act_bytes = (size_t)n_m64 * 64u * K;
