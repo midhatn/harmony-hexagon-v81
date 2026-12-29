@@ -4462,6 +4462,7 @@ static const q4_tier2_gpu_ops_t k_qcl_ops = {
     NULL,
     NULL,
     NULL,
+    NULL,
     qcl_set_thermal_status_impl
 };
 
@@ -4623,6 +4624,11 @@ void q4_tier2_gpu_get_stats(const q4_tier2_gpu_t *gpu, q4_tier2_gpu_stats_t *out
 bool q4_tier2_gpu_supports_coop_pass_b(const q4_tier2_gpu_t *gpu) {
     if (!gpu || !gpu->ops || !gpu->ops->supports_coop_pass_b || !gpu->impl) return false;
     return gpu->ops->supports_coop_pass_b(gpu->impl);
+}
+
+bool q4_tier2_gpu_supports_coop_pass_b_fitq2(const q4_tier2_gpu_t *gpu) {
+    if (!gpu || !gpu->ops || !gpu->ops->supports_coop_pass_b_fitq2 || !gpu->impl) return false;
+    return gpu->ops->supports_coop_pass_b_fitq2(gpu->impl);
 }
 
 int q4_tier2_gpu_bind_pass_b_buffers(q4_tier2_gpu_t *gpu,

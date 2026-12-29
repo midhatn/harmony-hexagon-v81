@@ -5056,9 +5056,9 @@ uint32_t q4_resolve_gpu_pass_b_frac(uint32_t cfg_frac, bool frac_explicit,
     return base_def;
 }
 
-bool q4_parse_gpu_pass_b_adaptive_env(const char *adapt_env, const char *lock_env) {
-    /* #1327: Closed-loop adaptive Pass-B GPU frac defaults ON unless explicitly disabled via
-     * HARMONY_GPU_PASS_B_ADAPTIVE=0/off/false/no or HARMONY_GPU_PASS_B_LOCK_FRAC=1/on/true/yes. */
+bool q4_parse_gpu_pass_b_adaptive_env_ex(const char *adapt_env,
+                                         const char *lock_env,
+                                         bool is_fitq2) {
     if (lock_env && lock_env[0]) {
         if (strcmp(lock_env, "1") == 0 ||
             strcasecmp(lock_env, "true") == 0 ||
@@ -5074,8 +5074,22 @@ bool q4_parse_gpu_pass_b_adaptive_env(const char *adapt_env, const char *lock_en
             strcasecmp(adapt_env, "no") == 0) {
             return false;
         }
+        if (strcmp(adapt_env, "1") == 0 ||
+            strcasecmp(adapt_env, "true") == 0 ||
+            strcasecmp(adapt_env, "on") == 0 ||
+            strcasecmp(adapt_env, "yes") == 0) {
+            return true;
+        }
     }
-    return true;
+    /* V7 FITQ2 defaults deterministic fixed frac (0 wall-clock jitter across runs!) unless
+     * HARMONY_GPU_PASS_B_ADAPTIVE=1 is explicitly requested; V4 retains #1327 adaptive default. */
+    return !is_fitq2;
+}
+
+bool q4_parse_gpu_pass_b_adaptive_env(const char *adapt_env, const char *lock_env) {
+    /* #1327: Closed-loop adaptive Pass-B GPU frac defaults ON unless explicitly disabled via
+     * HARMONY_GPU_PASS_B_ADAPTIVE=0/off/false/no or HARMONY_GPU_PASS_B_LOCK_FRAC=1/on/true/yes. */
+    return q4_parse_gpu_pass_b_adaptive_env_ex(adapt_env, lock_env, false);
 }
 
 void q4_pb_gpu_adapt_init(q4_pb_gpu_adapt_ctrl_t *ctrl,
@@ -5267,14 +5281,44 @@ bool q4_two_pass_gpu_should_enable(bool cfg_enabled,
     return true;
 }
 
+uint32_t q4_two_pass_gpu_resolve_min_prompt_toks(bool is_fitq2,
+                                                 const char *env_val,
+                                                 int pb_audit_mode) {
+    uint32_t min_toks = is_fitq2 ? Q4_GPU_PASS_B_MIN_PROMPT_TOKS_FITQ2
+                                 : Q4_GPU_PASS_B_MIN_PROMPT_TOKS;
+    if (env_val && env_val[0]) {
+        char *ep = NULL;
+        long v = strtol(env_val, &ep, 10);
+        if (ep && ep != env_val && *ep == '\0' && v >= 0L && v <= 65536L) {
+            return (uint32_t)v;
+        }
+    }
+    if (pb_audit_mode > 0 && min_toks > 256u) {
+        return 256u;
+    }
+    return min_toks;
+}
+
+bool q4_two_pass_gpu_should_enable_for_prompt_ex(bool cfg_enabled,
+                                                 uint32_t frac_pct,
+                                                 uint32_t dsp_caps,
+                                                 bool vk_coop_ready,
+                                                 int thermal_status,
+                                                 uint32_t prompt_toks,
+                                                 uint32_t min_prompt_toks) {
+    if (prompt_toks < min_prompt_toks) return false;
+    return q4_two_pass_gpu_should_enable(cfg_enabled, frac_pct, dsp_caps, vk_coop_ready, thermal_status);
+}
+
 bool q4_two_pass_gpu_should_enable_for_prompt(bool cfg_enabled,
                                               uint32_t frac_pct,
                                               uint32_t dsp_caps,
                                               bool vk_coop_ready,
                                               int thermal_status,
                                               uint32_t prompt_toks) {
-    if (prompt_toks < Q4_GPU_PASS_B_MIN_PROMPT_TOKS) return false;
-    return q4_two_pass_gpu_should_enable(cfg_enabled, frac_pct, dsp_caps, vk_coop_ready, thermal_status);
+    return q4_two_pass_gpu_should_enable_for_prompt_ex(
+        cfg_enabled, frac_pct, dsp_caps, vk_coop_ready, thermal_status,
+        prompt_toks, Q4_GPU_PASS_B_MIN_PROMPT_TOKS);
 }
 
 static bool fb_contains_ci(const char *hay, const char *needle) {
@@ -14238,8 +14282,12 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                     }
                 }
                 q4_tier2_gpu_t *gvk = q4_tier2_gpu_create(inter, local.verbose);
+                const bool gvk_pb_ready = gvk &&
+                    (eng->hw.has_fitq2_experts
+                     ? q4_tier2_gpu_supports_coop_pass_b_fitq2(gvk)
+                     : q4_tier2_gpu_supports_coop_pass_b(gvk));
                 uint32_t reg_ok = 0u;
-                if (gvk && q4_tier2_gpu_supports_coop_pass_b(gvk) && n_reg > 0u) {
+                if (gvk_pb_ready && n_reg > 0u) {
                     reg_ok = q4_tier2_gpu_register_chunks(gvk, reg_chunks, n_reg, local.verbose);
                     if (reg_ok == 0u && n_reg_t1 > 0u && eng->n_t2_chunks > 0u) {
                         /* Graceful fallback to T2-only if driver caps total external DMA-BUF imports */
@@ -14247,7 +14295,7 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                         n_reg_t1 = 0u;
                     }
                 }
-                if (gvk && reg_ok > 0u &&
+                if (gvk_pb_ready && reg_ok > 0u &&
                     q4_tier2_gpu_bind_pass_b_buffers(
                         gvk,
                         eng->two_pass_arena.dmabuf_fd,
@@ -23125,9 +23173,12 @@ static int tp_live_gpu_pass_b_launch_impl(void *vctx, uint32_t layer_id, uint32_
     const uint32_t eff_frac = q4_two_pass_resolve_layer_gpu_frac(
         is_qsa_l, base_frac, eng->gpu_pass_b_frac_gdn, eng->gpu_pass_b_frac_qsa);
     const int cur_therm = atomic_load_explicit(&eng->thermal_status, memory_order_relaxed);
+    const bool vk_pb_ready = eng->hw.has_fitq2_experts
+                           ? q4_tier2_gpu_supports_coop_pass_b_fitq2(eng->tp_gpu_vk)
+                           : q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk);
     if (!q4_two_pass_gpu_should_enable(eng->cfg.gpu_pass_b, eff_frac,
                                        eng->dsp_caps,
-                                       q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk),
+                                       vk_pb_ready,
                                        cur_therm)) {
         return 0;
     }
@@ -23636,14 +23687,21 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
             true, eng->cfg.gpu_pass_b_frac, eng->gpu_pass_b_frac_gdn, eng->gpu_pass_b_frac_qsa);
         const uint32_t live_max_frac = (live_gdn_frac > live_qsa_frac) ? live_gdn_frac : live_qsa_frac;
         const int cur_therm = atomic_load_explicit(&eng->thermal_status, memory_order_relaxed);
+        const bool is_fitq2_model = eng->hw.has_fitq2_experts;
+        const bool vk_pb_ready = is_fitq2_model
+                               ? q4_tier2_gpu_supports_coop_pass_b_fitq2(eng->tp_gpu_vk)
+                               : q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk);
+        const int pb_audit_mode = q4_tier2_gpu_vk_parse_pb_audit_env(getenv("Q4_GPU_PB_AUDIT"));
+        const uint32_t pb_min_prompt = q4_two_pass_gpu_resolve_min_prompt_toks(
+            is_fitq2_model, getenv("HARMONY_GPU_PASS_B_MIN_PROMPT"), pb_audit_mode);
         const bool live_gpu_pb = live_dsp_ok && eng->tp_gpu_pass_b_ready && eng->tp_gpu_vk &&
                                  eng->tp_ygpu_va_mapped && eng->tp_ygpu_va != 0ULL &&
                                  eng->tp_ygpu_bytes >= (size_t)k_super * Q4_HIDDEN_SIZE * sizeof(float) &&
-                                 q4_two_pass_gpu_should_enable_for_prompt(
+                                 q4_two_pass_gpu_should_enable_for_prompt_ex(
                                      eng->cfg.gpu_pass_b, live_max_frac,
                                      eng->dsp_caps,
-                                     q4_tier2_gpu_supports_coop_pass_b(eng->tp_gpu_vk),
-                                     cur_therm, total_tok);
+                                     vk_pb_ready,
+                                     cur_therm, total_tok, pb_min_prompt);
         if (live_gpu_pb) {
             const size_t cap_pairs = (size_t)eng->two_pass_arena.csr_cap_pairs;
             lctx.pb_npu_tok = (uint16_t *)malloc(cap_pairs * sizeof(uint16_t));
@@ -23653,9 +23711,10 @@ static int engine_prefill_two_pass_impl(q4_engine_t *eng,
             if (lctx.pb_npu_tok && lctx.pb_npu_w && lctx.pb_gpu_tok && lctx.pb_gpu_w) {
                 const bool pp_on = q4_parse_gpu_pass_b_pingpong_env(
                     getenv("HARMONY_GPU_PASS_B_PINGPONG"));
-                const bool adapt_on = q4_parse_gpu_pass_b_adaptive_env(
+                const bool adapt_on = q4_parse_gpu_pass_b_adaptive_env_ex(
                     getenv("HARMONY_GPU_PASS_B_ADAPTIVE"),
-                    getenv("HARMONY_GPU_PASS_B_LOCK_FRAC"));
+                    getenv("HARMONY_GPU_PASS_B_LOCK_FRAC"),
+                    is_fitq2_model);
                 q4_pb_gpu_adapt_init(&lctx.pb_adapt, adapt_on,
                                      eng->cfg.gpu_pass_b_frac, eng->gpu_pass_b_frac_locked, pp_on);
                 q4_vk_thermal_gpu_ratio_init(&lctx.pb_therm_ratio,
