@@ -690,23 +690,115 @@ q4_hvx_flashnorm_fwht128_quant_blk128_v81:
     r11 = ##0x3DB504F3                 /* 1 / sqrt(128) */
 }
 {
+    r0 = vextract(v0, r13)             /* y = ss * inv_d + eps (isSolo!) */
+}
+{
     r10 = vextract(v10, r13)           /* inv_rms (isSolo!) */
 }
 {
+    r1 = #0
+    r2 = asl(r22, #7)                  /* n_blocks * 128 */
+    r3 = asl(r22, #2)                  /* n_blocks * 4 */
+}
+{
+    p0  = sfcmp.gt(r0, r1)             /* y > 0.0f? (guards eps<=0 && ss==0 / NaN!) */
+    r19 = sub(r19, r2)                 /* rewind q_out ptr to base */
+    r21 = sub(r21, r3)                 /* rewind sum_a_out ptr to base */
+    r6  = r22                          /* block countdown = n_blocks */
+}
+{
+    if (!p0) r10 = #0                  /* inv_rms = 0.0f if !(y > 0.0f) */
     r14 = ##0x3C010204                 /* 1 / 127.0f */
 }
 {
     r15 = ##0x322BCC77                 /* 1e-8f floor */
     r10 = sfmpy(r10, r11)              /* factor = inv_rms / sqrt(128) */
-    loop0(.Lfn_scale_fold, r22)
 }
     .falign
 .Lfn_scale_fold:
 { r5 = memw(r24+#0) }                  /* amax_raw */
 { r5 = sfmpy(r5, r10) }                /* amax_eff = amax_raw * inv_rms / sqrt(128) */
-{ r5 = max(r5, r15) }                  /* clamp >= 1e-8f (exact parity w/ blk128 quant!) */
+{ p0 = sfcmp.ge(r5, r15) }             /* amax_eff >= 1e-8f? (false on tiny OR NaN!) */
+{ if (!p0) jump:nt .Lfn_cold_tiny_blk }
 { r5 = sfmpy(r5, r14) }                /* scale_out[b] = amax_eff / 127.0f */
-{ memw(r24++#4) = r5 }:endloop0
+{
+    memw(r24++#4) = r5
+    r19 = add(r19, #128)
+    r21 = add(r21, #4)
+    r6  = add(r6, #-1)
+}
+{
+    p1 = cmp.gtu(r6, #0)
+    if (p1.new) jump:t .Lfn_scale_fold
+}
+{ jump .Lfn_epilog_restore }
+
+    /* Cold fixup for amax_eff < 1e-8f (or NaN): prevents noise amplification on
+     * near-zero blocks under normal eps. Zeroes block if < 3.937e-11f, else
+     * exact ties-to-even in-place rescale + sum_a update (0 .qf32 live!). */
+    .p2align 5
+.Lfn_cold_tiny_blk:
+{
+    r7 = ##0x2E2D24A8                  /* 3.9370078e-11f (0.5 / 1.27e10) */
+    r8 = sfmpy(r15, r14)               /* sc_floor = 1e-8f / 127.0f */
+}
+{
+    p0 = sfcmp.ge(r5, r7)              /* amax_eff >= 3.937e-11f? (false on tiny/NaN) */
+    memw(r24++#4) = r8                 /* store sc_floor */
+}
+{
+    if (p0) jump:nt .Lfn_cold_rescale
+    v0 = #0
+    r7 = #0
+}
+{
+    vmem(r19++#1) = v0                 /* zero all 128 bytes of q_out[b] */
+    memw(r21++#4) = r7                 /* sum_a_out[b] = 0 */
+    r6 = add(r6, #-1)
+}
+{
+    p1 = cmp.gtu(r6, #0)
+    if (p1.new) jump:t .Lfn_scale_fold
+}
+{ jump .Lfn_epilog_restore }
+
+    .p2align 5
+.Lfn_cold_rescale:
+{
+    r7  = ##0x4CBEBC20                 /* 1e8f */
+    r12 = #0                           /* exact sum_a accumulator */
+}
+{
+    r9  = sfmpy(r5, r7)                /* r = amax_eff * 1e8f in [0.003937, 1.0) */
+    r11 = ##0x4B400000                 /* 1.5 * 2^23 exact IEEE RNE magic */
+}
+{
+    r2 = #127
+    r3 = #-127
+    loop0(.Lfn_cold_rs_loop, #128)
+}
+    .falign
+.Lfn_cold_rs_loop:
+{ r8 = memb(r19+#0) }                  /* sign-extended int8_t in [-127, 127] */
+{ r8 = convert_w2sf(r8) }
+{ r8 = sfmpy(r8, r9) }                 /* q_old * r */
+{ r8 = sfadd(r8, r11) }                /* + 1.5 * 2^23 (exact ties-to-even!) */
+{ r8 = sub(r8, r11) }                  /* int32_t */
+{ r8 = min(r8, r2) }
+{ r8 = max(r8, r3) }
+{
+    memb(r19++#1) = r8                 /* store rescaled int8_t */
+    r12 = add(r12, r8)                 /* update exact sum_a */
+}:endloop0
+{
+    memw(r21++#4) = r12
+    r6 = add(r6, #-1)
+}
+{
+    p1 = cmp.gtu(r6, #0)
+    if (p1.new) jump:t .Lfn_scale_fold
+}
+.Lfn_epilog_restore:
 
 {
     r27:26 = memd(r29+#40)
