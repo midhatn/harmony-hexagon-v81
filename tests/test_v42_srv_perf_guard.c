@@ -26,6 +26,8 @@
 #include "q4_kv_streamer.h"
 #include "q4_quran_verify.h"
 #include "q4_perf_state.h"
+#include "q4_hkv_v051.h"
+#include "q4_kv_aead.h"
 #include "agent_pool.h"
 #include "adpf_hint.h"
 
@@ -783,6 +785,165 @@ static void test_42_9a_perf_state_telemetry(void) {
           "4.2-9A img_ocl_bin_cache cache_miss_init triggers unexpected slowpath");
 }
 
+/* =========================================================================
+ * 12. v4.2 [M2]: Engine <-> Android APK HorizonKV + AEAD + [q4:perf] Bridge
+ * ========================================================================= */
+static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
+    printf("[12/12] v4.2 [M2] Engine <-> APK env vars, /health [q4:perf] JSON & 0 ms AEAD shred...\n");
+
+    /* 1. Pure 6-env parser: defaults + Rule-1 fail-closed ri=16 & tau<0.55 guards */
+    q4_http_v42_bridge_cfg_t cfg;
+    q4_http_v42_bridge_cfg_parse(&cfg, NULL, NULL, NULL, NULL, NULL, NULL);
+    CHECK(cfg.hkv_refresh_interval == 8u && cfg.hkv_stagger &&
+          cfg.hkv_drift_tau >= 0.549f && cfg.hkv_drift_tau <= 0.551f &&
+          !cfg.hkv_allow_ri16 && cfg.kv_aead_enabled && !cfg.strict_fastpath,
+          "M2 default 6-env config: R=8, stagger=true, tau=0.55, ri16=false, aead=true, strict=false");
+
+    /* Unguarded R=16 without Q4_HKV_ALLOW_RI16=1 MUST clamp fail-closed to 8! */
+    q4_http_v42_bridge_cfg_parse(&cfg, "16", "1", "0.20", "0", "1", "0");
+    CHECK(cfg.hkv_refresh_interval == 8u && cfg.hkv_drift_tau >= 0.549f && !cfg.hkv_allow_ri16,
+          "M2 unguarded R=16 clamped fail-closed to 8 and tau<0.55 floored to 0.55");
+
+    /* Explicit opt-in Q4_HKV_ALLOW_RI16=1 enables guarded R=16 + wire aliases + strict=1 */
+    q4_http_v42_bridge_cfg_parse(&cfg, "r16_staggered_guarded", "1", "0.62", "1", "1", "1");
+    CHECK(cfg.hkv_refresh_interval == 16u && cfg.hkv_stagger &&
+          cfg.hkv_drift_tau > 0.61f && cfg.hkv_drift_tau < 0.63f &&
+          cfg.hkv_allow_ri16 && cfg.kv_aead_enabled && cfg.strict_fastpath,
+          "M2 opt-in R=16 + tau=0.62 + AEAD=1 + HARMONY_STRICT_FASTPATH=1 parsed accurately");
+
+    /* Strict R=1 & AEAD=0 + non-finite tau fail-closed */
+    q4_http_v42_bridge_cfg_parse(&cfg, "r1_strict", "0", "nan", "0", "0", "false");
+    CHECK(cfg.hkv_refresh_interval == 1u && !cfg.hkv_stagger &&
+          cfg.hkv_drift_tau >= 0.549f && !cfg.kv_aead_enabled && !cfg.strict_fastpath,
+          "M2 R=1 + stagger=0 + AEAD=0 + NaN tau sanitized fail-closed");
+
+    /* 2. Stopped telemetry (srv==NULL, eng==NULL) returns valid Standby JSON */
+    char tbuf[4096];
+    int tn0 = q4_http_format_telemetry_json(NULL, NULL, "", tbuf, sizeof(tbuf));
+    CHECK(tn0 > 0 && strstr(tbuf, "\"q4_perf_line\":\"\"") != NULL &&
+          strstr(tbuf, "\"q4_perf\":{\"pillar\":\"llm\"") != NULL &&
+          strstr(tbuf, "\"hkv_policy\":{\"refresh_interval\":8") != NULL &&
+          strstr(tbuf, "\"kv_aead\":{\"enabled\":true") != NULL,
+          "M2 stopped telemetry emits standby q4_perf_line + structured q4_perf + hkv_policy + kv_aead");
+
+    /* 3. Live loopback HTTP server with explicit M2 config: GET /health + POST /api/trim shred */
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "M2 open cpu-ref engine");
+    if (!eng) return;
+
+    q4_http_v42_bridge_cfg_t live_cfg;
+    q4_http_v42_bridge_cfg_parse(&live_cfg, "16", "1", "0.55", "1", "1", "1");
+
+    q4_http_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.host          = "127.0.0.1";
+    hcfg.port          = 0;
+    hcfg.default_think = Q4_THINK_OFF;
+    hcfg.default_spec  = Q4_SPEC_OFF;
+    hcfg.idle_power_ms = 50u;
+
+    q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+    CHECK(srv != NULL, "M2 start live HTTP server with R=16 + AEAD + strict_fastpath");
+    if (!srv) { q4_engine_close(eng); return; }
+    q4_http_apply_v42_bridge_cfg(srv, &live_cfg);
+
+    const uint16_t port = q4_http_port(srv);
+    srv_thread_arg_t sa = { srv };
+    pthread_t srv_th;
+    pthread_create(&srv_th, NULL, srv_run_fn, &sa);
+    usleep(30000);
+
+    /* Seal real ciphertext under live server's active AEAD session before shred! */
+    q4_kv_aead_session_t *s_before = q4_http_get_kv_aead(srv);
+    CHECK(s_before != NULL && !q4_kv_aead_session_is_shredded(s_before),
+          "M2 active AEAD session armed on server start");
+    const uint8_t pt_msg[16] = "HARMONY_V42_M2!";
+    const uint8_t aad_msg[4] = { 'M', '2', 'A', 'D' };
+    uint8_t nonce[Q4_AEAD_NONCE_BYTES], ct[16], tag[Q4_AEAD_TAG_BYTES], pt_dec[16];
+    CHECK(s_before && q4_kv_aead_seal_buf(s_before, aad_msg, sizeof(aad_msg),
+                                          pt_msg, sizeof(pt_msg), nonce, ct, tag) == Q4_AEAD_OK,
+          "M2 seal ciphertext with live server AEAD session");
+    CHECK(s_before && q4_kv_aead_open_buf(s_before, nonce, aad_msg, sizeof(aad_msg),
+                                          ct, sizeof(ct), tag, pt_dec) == Q4_AEAD_OK &&
+          memcmp(pt_dec, pt_msg, sizeof(pt_msg)) == 0,
+          "M2 decrypt succeeds prior to crypto-shred");
+
+    /* Live GET /health emits exact [q4:perf] line + structured q4_perf + hkv_policy + kv_aead */
+    char resp[8192];
+    {
+        char req[256];
+        int n = snprintf(req, sizeof(req),
+                         "GET /health HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                         (unsigned)port);
+        int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
+        CHECK(got > 0 && strstr(resp, "200 OK") != NULL &&
+              strstr(resp, "\"q4_perf_line\":\"[q4:perf] pillar=llm") != NULL &&
+              strstr(resp, "hmx_moe=OFF(cpu_ref)") != NULL &&
+              strstr(resp, "strict=1\"") != NULL &&
+              strstr(resp, "\"q4_perf\":{\"pillar\":\"llm\",\"strict\":true,\"warn\":false,\"paths\":{") != NULL &&
+              strstr(resp, "\"hkv_policy\":{\"refresh_interval\":16,\"stagger\":true,\"drift_cos_tau\":0.55,\"allow_ri16\":true,\"theoretical_peak_layers\":1}") != NULL &&
+              strstr(resp, "\"kv_aead\":{\"enabled\":true") != NULL &&
+              strstr(resp, "\"shredded\":false,\"shred_events\":0") != NULL,
+              "M2 GET /health emits exact [q4:perf] line, structured q4_perf, R=16 hkv_policy & armed kv_aead");
+    }
+
+    /* Live POST /api/trim {"level":"critical"} triggers real 0 ms AEAD crypto-shred + fresh key rotation! */
+    {
+        const char *body = "{\"level\":\"critical\"}";
+        char req[512];
+        int n = snprintf(req, sizeof(req),
+                         "POST /api/trim HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         (unsigned)port, strlen(body), body);
+        int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
+        CHECK(got > 0 && strstr(resp, "200 OK") != NULL &&
+              strstr(resp, "\"kv_aead_shredded\":true") != NULL &&
+              strstr(resp, "\"kv_aead_shred_events\":1") != NULL,
+              "M2 POST /api/trim critical triggers live 0 ms AEAD crypto-shred");
+    }
+
+    /* Old ciphertext MUST be permanently unrecoverable under the rotated post-shred session! */
+    q4_kv_aead_session_t *s_after = q4_http_get_kv_aead(srv);
+    CHECK(s_after != NULL && !q4_kv_aead_session_is_shredded(s_after),
+          "M2 live server re-armed fresh CSPRNG AEAD session after trim_critical shred");
+    CHECK(s_after && q4_kv_aead_open_buf(s_after, nonce, aad_msg, sizeof(aad_msg),
+                                         ct, sizeof(ct), tag, pt_dec) == Q4_AEAD_ERR_AUTH_FAILED,
+          "M2 pre-shred ciphertext cryptographically unrecoverable after POST /api/trim critical");
+
+    /* Live POST /api/trim {"level":"moderate","shred_aead":true,"reason":"incognito_exit"} */
+    {
+        const char *body = "{\"level\":\"moderate\",\"shred_aead\":true,\"reason\":\"incognito_exit\"}";
+        char req[512];
+        int n = snprintf(req, sizeof(req),
+                         "POST /api/trim HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         (unsigned)port, strlen(body), body);
+        int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
+        CHECK(got > 0 && strstr(resp, "\"kv_aead_shredded\":true") != NULL &&
+              strstr(resp, "\"kv_aead_shred_events\":2") != NULL,
+              "M2 explicit shred_aead=true (incognito_exit) shreds & increments shred_events to 2");
+    }
+
+    /* Direct nativeStopServer teardown shred (rearm=false) permanently locks session */
+    uint64_t stop_shred_ns = 0ULL;
+    CHECK(q4_http_shred_kv_aead(srv, "native_stop", false, &stop_shred_ns) == 0,
+          "M2 native_stop permanent crypto-shred succeeds");
+    CHECK(q4_kv_aead_session_is_shredded(q4_http_get_kv_aead(srv)),
+          "M2 AEAD session stays permanently shredded after native_stop");
+    int tn1 = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+    CHECK(tn1 > 0 && strstr(tbuf, "\"shredded\":true,\"shred_events\":3") != NULL &&
+          strstr(tbuf, "\"last_shred_reason\":\"native_stop\"") != NULL,
+          "M2 telemetry reflects permanent native_stop shred state and event count");
+
+    q4_http_stop(srv);
+    pthread_join(srv_th, NULL);
+    q4_http_destroy(srv);
+    q4_engine_close(eng);
+}
+
 int main(void) {
     printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304) & Track 4.2-9A Guardrails Suite ===\n");
     test_300_1_q4al_uint32_wrap();
@@ -793,6 +954,7 @@ int main(void) {
     test_300_9_flashadapter_archive_confinement();
     test_300_10_fifo_and_symlink_hardening();
     test_42_9a_perf_state_telemetry();
+    test_m2_engine_apk_hkv_aead_perf_bridge();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
