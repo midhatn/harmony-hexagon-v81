@@ -79,6 +79,14 @@ struct q4_thermal_guard {
     _Atomic uint64_t             stat_sleep_ms;
     _Atomic uint64_t             stat_headroom_polls;
     _Atomic uint64_t             stat_proactive_events;
+
+    /* v4.2.1 decoupled Bus-MAX / Core-Stepped 4-tier CDSP ladder state */
+    pthread_mutex_t              cdsp_cb_mu;
+    q4_thermal_cdsp_mode_cb_t    cdsp_cb;
+    void                        *cdsp_cb_user;
+    _Atomic uint32_t             last_cdsp_tier;
+    _Atomic uint32_t             last_cdsp_power_mode;
+    _Atomic uint64_t             stat_cdsp_transitions;
 };
 
 static void tg_sleep_ms(uint32_t ms) {
@@ -96,6 +104,7 @@ q4_thermal_guard_t *q4_thermal_guard_create(void) {
     if (!g) return NULL;
 
     pthread_mutex_init(&g->headroom_mu, NULL);
+    pthread_mutex_init(&g->cdsp_cb_mu, NULL);
 
     atomic_init(&g->poll_interval_ms,    Q4_THERMAL_DEFAULT_POLL_MS);
     atomic_init(&g->severe_ms,           Q4_THERMAL_SEVERE_COOLDOWN_MS);
@@ -121,6 +130,9 @@ q4_thermal_guard_t *q4_thermal_guard_create(void) {
     atomic_init(&g->stat_sleep_ms, 0ULL);
     atomic_init(&g->stat_headroom_polls, 0ULL);
     atomic_init(&g->stat_proactive_events, 0ULL);
+    atomic_init(&g->last_cdsp_tier, (uint32_t)Q4_THERMAL_CDSP_TIER_0_BURST);
+    atomic_init(&g->last_cdsp_power_mode, Q4_THERMAL_CDSP_MODE_TURBO);
+    atomic_init(&g->stat_cdsp_transitions, 0ULL);
 
     /* Strictly runtime dlopen("libandroid.so") -> ZERO extra DT_NEEDED on any binary! */
     void *h = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
@@ -160,6 +172,7 @@ void q4_thermal_guard_destroy(q4_thermal_guard_t *g) {
     if (g->dl_handle) {
         dlclose(g->dl_handle);
     }
+    pthread_mutex_destroy(&g->cdsp_cb_mu);
     pthread_mutex_destroy(&g->headroom_mu);
     free(g);
 }
@@ -320,6 +333,127 @@ uint32_t q4_thermal_guard_proactive_cooldown_ms(const q4_thermal_guard_t *g,
     return 0u;
 }
 
+q4_thermal_cdsp_tier_t q4_thermal_guard_eval_cdsp_tier(int32_t thermal_status,
+                                                       float headroom_10s,
+                                                       q4_thermal_cdsp_tier_t prev_tier) {
+    q4_thermal_cdsp_tier_t st_floor = Q4_THERMAL_CDSP_TIER_0_BURST;
+    if (thermal_status >= Q4_THERMAL_SEVERE) {
+        st_floor = Q4_THERMAL_CDSP_TIER_3_CLIFF;
+    } else if (thermal_status >= Q4_THERMAL_MODERATE) {
+        st_floor = Q4_THERMAL_CDSP_TIER_1_WARM;
+    }
+
+    if (!isfinite(headroom_10s) || headroom_10s < 0.0f) {
+        return st_floor;
+    }
+
+    const float t1_up   = Q4_THERMAL_LADDER_T1_THRESH;
+    const float t2_up   = Q4_THERMAL_LADDER_T2_THRESH;
+    const float t3_up   = Q4_THERMAL_LADDER_T3_THRESH;
+    const float t1_down = Q4_THERMAL_LADDER_T1_THRESH - Q4_THERMAL_LADDER_HYSTERESIS;
+    const float t2_down = Q4_THERMAL_LADDER_T2_THRESH - Q4_THERMAL_LADDER_HYSTERESIS;
+    const float t3_down = Q4_THERMAL_LADDER_T3_THRESH - Q4_THERMAL_LADDER_HYSTERESIS;
+
+    q4_thermal_cdsp_tier_t hr_tier = Q4_THERMAL_CDSP_TIER_0_BURST;
+    if (headroom_10s >= t3_up ||
+        (prev_tier >= Q4_THERMAL_CDSP_TIER_3_CLIFF && headroom_10s >= t3_down)) {
+        hr_tier = Q4_THERMAL_CDSP_TIER_3_CLIFF;
+    } else if (headroom_10s >= t2_up ||
+               (prev_tier >= Q4_THERMAL_CDSP_TIER_2_HOT && headroom_10s >= t2_down)) {
+        hr_tier = Q4_THERMAL_CDSP_TIER_2_HOT;
+    } else if (headroom_10s >= t1_up ||
+               (prev_tier >= Q4_THERMAL_CDSP_TIER_1_WARM && headroom_10s >= t1_down)) {
+        hr_tier = Q4_THERMAL_CDSP_TIER_1_WARM;
+    }
+
+    return (hr_tier >= st_floor) ? hr_tier : st_floor;
+}
+
+void q4_thermal_guard_set_cdsp_cb(q4_thermal_guard_t *g,
+                                  q4_thermal_cdsp_mode_cb_t cb,
+                                  void *user) {
+    if (!g) return;
+    pthread_mutex_lock(&g->cdsp_cb_mu);
+    g->cdsp_cb      = cb;
+    g->cdsp_cb_user = user;
+    pthread_mutex_unlock(&g->cdsp_cb_mu);
+}
+
+void q4_thermal_guard_plan_cdsp(q4_thermal_guard_t *g,
+                                bool is_decode_phase,
+                                q4_thermal_cdsp_plan_t *out) {
+    q4_thermal_cdsp_plan_t local;
+    memset(&local, 0, sizeof(local));
+    local.tier            = Q4_THERMAL_CDSP_TIER_0_BURST;
+    local.cdsp_power_mode = is_decode_phase ? Q4_THERMAL_CDSP_MODE_DECODE_BW_OPT
+                                            : Q4_THERMAL_CDSP_MODE_TURBO;
+    if (!g) {
+        if (out) *out = local;
+        return;
+    }
+
+    const int32_t st = q4_thermal_guard_status(g);
+    const float   hr = q4_thermal_guard_headroom_10s(g);
+
+    const q4_thermal_cdsp_tier_t prev_tier =
+        (q4_thermal_cdsp_tier_t)atomic_load_explicit(&g->last_cdsp_tier, memory_order_acquire);
+    const q4_thermal_cdsp_tier_t next_tier =
+        q4_thermal_guard_eval_cdsp_tier(st, hr, prev_tier);
+
+    uint32_t mode = Q4_THERMAL_CDSP_MODE_TURBO;
+    uint32_t fallback_sleep = 0u;
+    switch (next_tier) {
+        case Q4_THERMAL_CDSP_TIER_3_CLIFF:
+            mode = Q4_THERMAL_CDSP_MODE_T3;
+            if (st >= Q4_THERMAL_EMERGENCY) {
+                fallback_sleep = atomic_load_explicit(&g->emergency_ms, memory_order_relaxed);
+            } else if (st >= Q4_THERMAL_CRITICAL) {
+                fallback_sleep = atomic_load_explicit(&g->critical_ms, memory_order_relaxed);
+            } else if (st >= Q4_THERMAL_SEVERE) {
+                fallback_sleep = atomic_load_explicit(&g->severe_ms, memory_order_relaxed);
+            } else {
+                fallback_sleep = q4_thermal_guard_proactive_cooldown_ms(g, hr);
+            }
+            break;
+        case Q4_THERMAL_CDSP_TIER_2_HOT:
+            mode = Q4_THERMAL_CDSP_MODE_T2;
+            break;
+        case Q4_THERMAL_CDSP_TIER_1_WARM:
+            mode = Q4_THERMAL_CDSP_MODE_T1;
+            break;
+        case Q4_THERMAL_CDSP_TIER_0_BURST:
+        default:
+            mode = is_decode_phase ? Q4_THERMAL_CDSP_MODE_DECODE_BW_OPT
+                                   : Q4_THERMAL_CDSP_MODE_TURBO;
+            break;
+    }
+
+    const uint32_t prev_mode = atomic_exchange_explicit(&g->last_cdsp_power_mode, mode, memory_order_acq_rel);
+    atomic_store_explicit(&g->last_cdsp_tier, (uint32_t)next_tier, memory_order_release);
+    const bool changed = (prev_mode != mode) || (prev_tier != next_tier);
+
+    if (changed) {
+        atomic_fetch_add_explicit(&g->stat_cdsp_transitions, 1ULL, memory_order_relaxed);
+        q4_thermal_cdsp_mode_cb_t cb = NULL;
+        void *cb_user = NULL;
+        pthread_mutex_lock(&g->cdsp_cb_mu);
+        cb      = g->cdsp_cb;
+        cb_user = g->cdsp_cb_user;
+        pthread_mutex_unlock(&g->cdsp_cb_mu);
+        if (cb) {
+            (void)cb(mode, cb_user);
+        }
+    }
+
+    local.tier              = next_tier;
+    local.cdsp_power_mode   = mode;
+    local.fallback_sleep_ms = fallback_sleep;
+    local.prefer_non_prime  = (next_tier >= Q4_THERMAL_CDSP_TIER_2_HOT);
+    local.release_gpu_peel  = (next_tier >= Q4_THERMAL_CDSP_TIER_2_HOT);
+    local.tier_changed      = changed;
+    if (out) *out = local;
+}
+
 static inline bool tg_is_cancelled(const _Atomic bool *cancel_flag,
                                    q4_thermal_cancel_cb_t cancel_cb,
                                    void *cancel_user) {
@@ -404,8 +538,11 @@ void q4_thermal_guard_get_stats(const q4_thermal_guard_t *g,
     out->total_sleep_ms      = atomic_load_explicit(&g->stat_sleep_ms, memory_order_relaxed);
     out->headroom_ndk_loaded = g->headroom_ndk_loaded;
     out->last_headroom_10s   = tg_u32_to_f32(atomic_load_explicit(&g->cached_headroom_bits, memory_order_acquire));
-    out->headroom_polls      = atomic_load_explicit(&g->stat_headroom_polls, memory_order_relaxed);
-    out->proactive_events    = atomic_load_explicit(&g->stat_proactive_events, memory_order_relaxed);
+    out->headroom_polls        = atomic_load_explicit(&g->stat_headroom_polls, memory_order_relaxed);
+    out->proactive_events      = atomic_load_explicit(&g->stat_proactive_events, memory_order_relaxed);
+    out->last_cdsp_tier        = atomic_load_explicit(&g->last_cdsp_tier, memory_order_acquire);
+    out->last_cdsp_power_mode  = atomic_load_explicit(&g->last_cdsp_power_mode, memory_order_acquire);
+    out->cdsp_tier_transitions = atomic_load_explicit(&g->stat_cdsp_transitions, memory_order_relaxed);
 }
 
 /* ============================================================================

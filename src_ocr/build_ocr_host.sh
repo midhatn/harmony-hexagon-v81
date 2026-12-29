@@ -48,8 +48,16 @@ ANDROID_API="${ANDROID_API:-31}"
 # -march=armv8-a; -mtune=cortex-x4 provides wide-issue OoO scheduling with
 # verified 0 non-ARMv8.0 ISA leaks (override via ANDROID_MTUNE if needed).
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
-ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
+ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
+ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)
+ANDROID_LTO_CFLAGS=()
+ANDROID_LTO_LDFLAGS=()
+if [[ "${Q4_THINLTO}" == "1" ]]; then
+    ANDROID_LTO_CFLAGS=(-flto=thin)
+    ANDROID_LTO_LDFLAGS=(-flto=thin -Wl,-mllvm,-unroll-runtime=true)
+fi
 
 case "${MODE}" in
     cpu)
@@ -96,10 +104,10 @@ case "${MODE}" in
             RPC_INC+=("-I${ROOT_DIR}/dsp_img/build")
             STUB_DEF=(-DQ4_OCR_HAVE_DSP_STUB)
         fi
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE)
-        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" -fPIE -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
-        echo "[build_ocr] ARM64 Android API ${ANDROID_API} standalone CLI (q4-ocr, -Wall -Wextra -Werror)"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        echo "[build_ocr] ARM64 Android API ${ANDROID_API} standalone CLI (q4-ocr, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_ocr_cli.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -112,7 +120,8 @@ case "${MODE}" in
             "${CC}" "${STUB_CFLAGS[@]}" -c "${STUB_SRC}" -o "${OBJ_DIR}/q4_img_dsp_stub.c.o"
             OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
         fi
-        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+            -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr \
             "${OBJS[@]}" -lm -ldl -o "${BUILD_DIR}/q4-ocr.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-ocr.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-ocr.tmp.$$" "${BUILD_DIR}/q4-ocr"
@@ -140,12 +149,12 @@ case "${MODE}" in
         fi
         VERSION_MAP="${SCRIPT_DIR}/harmony_ocr_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC)
-        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" -fPIC -Wall -Wextra -Werror)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${RPC_INC[@]}" "${STUB_DEF[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_ocr_engine.so.dbg"
-        echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, -Wall -Wextra -Werror)"
+        echo "[build_ocr] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_ocr_engine.so, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/harmony_ocr_jni.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -159,11 +168,13 @@ case "${MODE}" in
             OBJS+=("${OBJ_DIR}/q4_img_dsp_stub.c.o")
         fi
         mkdir -p "${SYM_DIR}"
-        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_ocr_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,-Bsymbolic-functions \
+            -Wl,--pack-dyn-relocs=android+relr \
             -Wl,--gc-sections \
             -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \

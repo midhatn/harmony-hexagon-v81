@@ -228,11 +228,16 @@ if [[ -d "${ROOT_DIR}/include" ]]; then
 fi
 ANDROID_API="${ANDROID_API:-31}"
 ANDROID_MARCH="${ANDROID_MARCH:-armv8.2-a+fp16+dotprod}"
-# NOTE (NDK r29 / Clang 21): -mtune=oryon-1 leaks ARMv8.3 ldapr even under
-# -march=armv8.2-a+fp16+dotprod; -mtune=cortex-x4 keeps 0 non-v8.2 ISA leaks
-# for Play-Store ARMv8.2 universality (override via ANDROID_MTUNE=oryon-1 for SM8850-only).
-ANDROID_MTUNE="${ANDROID_MTUNE:-cortex-x4}"
+ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
+ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)
+ANDROID_LTO_CFLAGS=()
+ANDROID_LTO_LDFLAGS=()
+if [[ "${Q4_THINLTO}" == "1" ]]; then
+    ANDROID_LTO_CFLAGS=(-flto=thin)
+    ANDROID_LTO_LDFLAGS=(-flto=thin -Wl,-mllvm,-unroll-runtime=true)
+fi
 
 case "${MODE}" in
     cpu)
@@ -354,6 +359,14 @@ case "${MODE}" in
                 mv -f "${BUILD_DIR}/test_v42_8gb_ufs_hopt.tmp.$$" "${BUILD_DIR}/test_v42_8gb_ufs_hopt"
             fi
         fi
+        if [[ -f "${ROOT_DIR}/tests/test_v421_sys1.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v421_sys1.c" "${MOCK_CFLAGS[@]}"
+            SYS1_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v421_sys1" "${TEST_CORE_OBJS[@]}" "${SYS1_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${SYS1_TEST_OBJ}" -o "${BUILD_DIR}/test_v421_sys1.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v421_sys1.tmp.$$" "${BUILD_DIR}/test_v421_sys1"
+            fi
+        fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"
         ;;
 
@@ -361,17 +374,20 @@ case "${MODE}" in
         NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk-r29}"
         CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
         OBJ_DIR="${BUILD_DIR}/obj_android_cpu"
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE -DQ4_CPU_REF)
-        echo "[build] ARM64 Android API ${ANDROID_API} CPU-ref + NEON asm (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}"
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE -DQ4_CPU_REF)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
+        echo "[build] ARM64 Android API ${ANDROID_API} CPU-ref + NEON asm (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${ASM_FLAGS[*]}"
         OBJS=()
-        for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/engram_neon.S" "${SCRIPT_DIR}/cli_main.c"; do
+        for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/cli_main.c"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/engram_neon.S" "${ASM_FLAGS[@]}"
+        OBJS+=("${COMPILED_OBJ}")
         if link_needs_rebuild "${BUILD_DIR}/q4-npu-arm64-cpu" "${OBJS[@]}"; then
-            "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie \
-                -Wl,-z,max-page-size=16384 "${OBJS[@]}" \
+            "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+                -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr "${OBJS[@]}" \
                 -o "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" -lm -ldl
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" || true
             mv -f "${BUILD_DIR}/q4-npu-arm64-cpu.tmp.$$" "${BUILD_DIR}/q4-npu-arm64-cpu"
@@ -397,22 +413,25 @@ case "${MODE}" in
             echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling FastRPC bridge in cpu-ref fallback (-DQ4_CPU_REF)"
             FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIE)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE)
+        ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
-        echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}"
+        echo "[build] ARM64 Android API ${ANDROID_API} Hexagon v81 binary (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${ASM_FLAGS[*]}|${STUB_SRC}"
         OBJS=()
-        for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/engram_neon.S" "${SCRIPT_DIR}/cli_main.c"; do
+        for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" "${SCRIPT_DIR}/cli_main.c"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/engram_neon.S" "${ASM_FLAGS[@]}"
+        OBJS+=("${COMPILED_OBJ}")
         if [[ -n "${STUB_SRC}" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${STUB_SRC}" "${STUB_CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         fi
         if link_needs_rebuild "${BUILD_DIR}/q4-npu" "${OBJS[@]}"; then
-            "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie \
-                -Wl,-z,max-page-size=16384 -Wl,--rpath,/vendor/lib64 \
+            "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+                -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr -Wl,--rpath,/vendor/lib64 \
                 "${OBJS[@]}" -L"${RPC_LIB_DIR}" -lcdsprpc -ldl -lm \
                 -o "${BUILD_DIR}/q4-npu.tmp.$$"
             "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-npu.tmp.$$" || true
@@ -439,39 +458,44 @@ case "${MODE}" in
             echo "[warn] dsp/build/q4_dsp_stub.c not found yet; compiling libharmony_engine.so in cpu-ref fallback (-DQ4_CPU_REF)"
             FALLBACK_DEFS=(-DQ4_CPU_REF)
         fi
-        # Play-Store 2026 compliant build (#456):
-        # - Base ARMv8.2+fp16+dotprod (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
+        # Play-Store 2026 compliant build (#456 + v4.2.1 NDK r29 ThinLTO/oryon-1/RELR):
+        # - Base ARMv8.2+fp16+dotprod + -mtune=oryon-1 (zero SIGILL on ARMv8.2; i8mm isolated via target("+i8mm") + HWCAP2_I8MM)
         # - Runtime dlopen("libcdsprpc.so") via fastrpc_dl.c (ZERO libcdsprpc.so in DT_NEEDED, ZERO RUNPATH!)
-        # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + version script exporting ONLY 11 Java_* / 13 total JNI symbols
+        # - 16 KB page alignment (-Wl,-z,max-page-size=16384) + -fvisibility=hidden + -Wl,-Bsymbolic-functions + android+relr
+        # - Version script exporting ONLY Java_* / JNI_OnLoad / JNI_OnUnload symbols
         # - Reproducible -g1 line tables + SHA-1 GNU Build-ID -> extracted to symbols/arm64-v8a/*.so.dbg before stripping
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        CFLAGS=("${COMMON_FLAGS[@]}" "${DEQ_FLAGS[@]}" "${RPC_INC[@]}" "${FALLBACK_DEFS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC -DQ4_ANDROID_APK_DLOPEN)
+        ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         STUB_CFLAGS=("${CFLAGS[@]}" -Wno-error -Wno-unused-parameter -Wno-incompatible-pointer-types)
         VERSION_MAP="${SCRIPT_DIR}/harmony_jni.map"
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_engine.so.dbg"
-        echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, -MMD -MP)"
-        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${STUB_SRC}|${VERSION_MAP}"
+        echo "[build] ARM64 Android API ${ANDROID_API} 16KB-aligned Play-Store JNI shared library (${CC}, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -MMD -MP)"
+        prepare_obj_dir "${OBJ_DIR}" "${CC}|${CFLAGS[*]}|${ASM_FLAGS[*]}|${STUB_SRC}|${VERSION_MAP}"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${DEQ_SRCS[@]}" \
-                 "${SCRIPT_DIR}/engram_neon.S" \
                  "${SCRIPT_DIR}/fastrpc_dl.c" \
                  "${SCRIPT_DIR}/android_jni.c"; do
             compile_tu "${CC}" "${OBJ_DIR}" "${s}" "${CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         done
+        compile_tu "${CC}" "${OBJ_DIR}" "${SCRIPT_DIR}/engram_neon.S" "${ASM_FLAGS[@]}"
+        OBJS+=("${COMPILED_OBJ}")
         if [[ -n "${STUB_SRC}" ]]; then
             compile_tu "${CC}" "${OBJ_DIR}" "${STUB_SRC}" "${STUB_CFLAGS[@]}"
             OBJS+=("${COMPILED_OBJ}")
         fi
         if [[ ! -f "${DBG_OUT}" ]] || link_needs_rebuild "${BUILD_DIR}/libharmony_engine.so" "${OBJS[@]}" "${VERSION_MAP}"; then
             mkdir -p "${SYM_DIR}"
-            "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+            "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong \
                 -Wl,-z,max-page-size=16384 \
                 -Wl,--gc-sections \
                 -Wl,--build-id=sha1 \
                 -Wl,--soname,libharmony_engine.so \
                 -Wl,--version-script="${VERSION_MAP}" \
+                -Wl,-Bsymbolic-functions \
+                -Wl,--pack-dyn-relocs=android+relr \
                 -Wl,--icf=safe \
                 -Wl,--exclude-libs,ALL \
                 "${OBJS[@]}" -lc -lm -ldl -llog -landroid \

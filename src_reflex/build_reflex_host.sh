@@ -38,7 +38,16 @@ ANDROID_API="${ANDROID_API:-31}"
 # Base ARMv8.0-A for C TUs (zero SIGILL on base ARMv8.0 CPUs); reflex_gemm_aarch64.S
 # uses per-function .arch directives gated at runtime via AT_HWCAP/AT_HWCAP2.
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
+ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
+ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)
+ANDROID_LTO_CFLAGS=()
+ANDROID_LTO_LDFLAGS=()
+if [[ "${Q4_THINLTO}" == "1" ]]; then
+    ANDROID_LTO_CFLAGS=(-flto=thin)
+    ANDROID_LTO_LDFLAGS=(-flto=thin -Wl,-mllvm,-unroll-runtime=true)
+fi
 
 case "${MODE}" in
     cpu)
@@ -69,9 +78,9 @@ case "${MODE}" in
         OBJ_DIR="${BUILD_DIR}/obj_android"
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE)
         ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
-        echo "[build_reflex] ARM64 Android API ${ANDROID_API} standalone CLI (q4-reflex, -Wall -Wextra -Werror)"
+        echo "[build_reflex] ARM64 Android API ${ANDROID_API} standalone CLI (q4-reflex, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_reflex_cli.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -80,7 +89,8 @@ case "${MODE}" in
         done
         "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/reflex_gemm_aarch64.S" -o "${OBJ_DIR}/reflex_gemm_aarch64.S.o"
         OBJS+=("${OBJ_DIR}/reflex_gemm_aarch64.S.o")
-        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+            -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr \
             "${OBJS[@]}" -lm -o "${BUILD_DIR}/q4-reflex.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-reflex.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-reflex.tmp.$$" "${BUILD_DIR}/q4-reflex"
@@ -98,11 +108,11 @@ case "${MODE}" in
         mkdir -p "${OBJ_DIR}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_reflex_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_reflex_engine.so.dbg"
-        echo "[build_reflex] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_reflex_engine.so, -Wall -Wextra -Werror)"
+        echo "[build_reflex] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_reflex_engine.so, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/harmony_reflex_jni.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -112,11 +122,13 @@ case "${MODE}" in
         "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/reflex_gemm_aarch64.S" -o "${OBJ_DIR}/reflex_gemm_aarch64.S.o"
         OBJS+=("${OBJ_DIR}/reflex_gemm_aarch64.S.o")
         mkdir -p "${SYM_DIR}"
-        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_reflex_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,-Bsymbolic-functions \
+            -Wl,--pack-dyn-relocs=android+relr \
             -Wl,--gc-sections \
             -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \

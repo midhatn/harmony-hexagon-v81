@@ -52,6 +52,40 @@ extern "C" {
 #define Q4_THERMAL_PROACTIVE_WARN_MS         10u
 #define Q4_THERMAL_PROACTIVE_CLIFF_MS        25u
 
+/* v4.2.1 4-Tier Decoupled CDSP Thermal Headroom Ladder (Bus-MAX / Core-Stepped):
+ *   Steps CDSP core & HMX clocks smoothly via Q4_OP_SET_POWER_MODE (set_power=FALSE,
+ *   set_clock=TRUE) while keeping LPDDR5X bus_params=MAX + CENG=MAX BEFORE hitting
+ *   thermal-engine cliff throttling. Downward hysteresis prevents tier ping-pong. */
+#define Q4_THERMAL_LADDER_T1_THRESH          0.72f
+#define Q4_THERMAL_LADDER_T2_THRESH          0.85f
+#define Q4_THERMAL_LADDER_T3_THRESH          0.96f
+#define Q4_THERMAL_LADDER_HYSTERESIS         0.04f
+
+/* Portable CDSP power_mode mirror values (kept 1:1 with dsp/q4_dcvs.h Q4_POWER_MODE_*) */
+#define Q4_THERMAL_CDSP_MODE_TURBO           1u
+#define Q4_THERMAL_CDSP_MODE_DECODE_BW_OPT   3u
+#define Q4_THERMAL_CDSP_MODE_T1              4u
+#define Q4_THERMAL_CDSP_MODE_T2              5u
+#define Q4_THERMAL_CDSP_MODE_T3              6u
+
+typedef enum q4_thermal_cdsp_tier {
+    Q4_THERMAL_CDSP_TIER_0_BURST = 0, /* hr < 0.72: MAX (prefill) or DECODE_BW_OPT (decode) */
+    Q4_THERMAL_CDSP_TIER_1_WARM  = 1, /* 0.72..0.85: Bus=MAX, Core=TURBO, HMX=NOM_PLUS (0 sleep) */
+    Q4_THERMAL_CDSP_TIER_2_HOT   = 2, /* 0.85..0.96: Bus=MAX, Core=NOM_PLUS, HMX=NOM (off-Prime) */
+    Q4_THERMAL_CDSP_TIER_3_CLIFF = 3  /* >=0.96 or SEVERE: Bus=TURBO, Core=NOM, sleep safety floor */
+} q4_thermal_cdsp_tier_t;
+
+typedef struct q4_thermal_cdsp_plan {
+    q4_thermal_cdsp_tier_t tier;
+    uint32_t               cdsp_power_mode;   /* Maps 1:1 to dsp/q4_dcvs.h Q4_POWER_MODE_* */
+    uint32_t               fallback_sleep_ms; /* 0 ms on T0..T2 when decoupled CDSP active; safety floor on T3 */
+    bool                   prefer_non_prime;  /* true on T2/T3: keep Oryon workers off Prime cores */
+    bool                   release_gpu_peel;  /* true on T2/T3: shed Adreno Pass-B before thermal cliff */
+    bool                   tier_changed;      /* true iff tier or power_mode changed since previous plan */
+} q4_thermal_cdsp_plan_t;
+
+typedef int32_t (*q4_thermal_cdsp_mode_cb_t)(uint32_t cdsp_power_mode, void *user);
+
 typedef enum q4_thermal_wait_rc {
     Q4_THERMAL_OK        = 0, /* Below SEVERE (0 ms) or cooldown completed cleanly */
     Q4_THERMAL_COOLED    = 1, /* Slept full cooldown window cleanly */
@@ -74,6 +108,10 @@ typedef struct q4_thermal_guard_stats {
     float    last_headroom_10s;   /* Last observed 10s headroom (>=0.0f), or NAN if unavailable */
     uint64_t headroom_polls;      /* Number of live/mock 10s headroom queries executed */
     uint64_t proactive_events;    /* Number of proactive pacing sleeps triggered by headroom alone */
+    /* v4.2.1 additive 4-tier decoupled CDSP ladder telemetry */
+    uint32_t last_cdsp_tier;       /* Last q4_thermal_cdsp_tier_t (0..3) */
+    uint32_t last_cdsp_power_mode; /* Last planned/dispatched Q4_POWER_MODE_* */
+    uint64_t cdsp_tier_transitions;/* Number of CDSP thermal-ladder mode changes */
 } q4_thermal_guard_stats_t;
 
 q4_thermal_guard_t *q4_thermal_guard_create(void);
@@ -122,6 +160,25 @@ float q4_thermal_guard_headroom_10s(q4_thermal_guard_t *g);
  * or below warn_thresh. */
 uint32_t q4_thermal_guard_proactive_cooldown_ms(const q4_thermal_guard_t *g,
                                                 float headroom_10s);
+
+/* Pure helper (v4.2.1): evaluate 4-tier decoupled CDSP thermal headroom ladder with
+ * 0.04f downward hysteresis and reactive AThermalStatus floors (MODERATE >= T1,
+ * SEVERE >= T3). Cleanly degrades to reactive status alone when headroom_10s is NAN. */
+q4_thermal_cdsp_tier_t q4_thermal_guard_eval_cdsp_tier(int32_t thermal_status,
+                                                       float headroom_10s,
+                                                       q4_thermal_cdsp_tier_t prev_tier);
+
+/* Bind optional callback invoked on CDSP thermal-ladder mode transitions (pass NULL to unbind). */
+void q4_thermal_guard_set_cdsp_cb(q4_thermal_guard_t *g,
+                                  q4_thermal_cdsp_mode_cb_t cb,
+                                  void *user);
+
+/* Evaluate live/mock thermal status + 10s headroom and compute the decoupled CDSP
+ * Bus-MAX / Core-Stepped plan. Invokes the bound CDSP callback ONLY when the target
+ * power_mode changes (zero RPC spam). */
+void q4_thermal_guard_plan_cdsp(q4_thermal_guard_t *g,
+                                bool is_decode_phase,
+                                q4_thermal_cdsp_plan_t *out);
 
 /* Check reactive thermal status AND proactive 10s thermal headroom; returns Q4_THERMAL_OK
  * immediately (0 ms) if status < SEVERE and headroom is unavailable (NaN) or below warn_thresh.

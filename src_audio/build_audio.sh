@@ -64,7 +64,16 @@ ANDROID_API="${ANDROID_API:-31}"
 # Base ARMv8.0-A for C TUs (zero SIGILL on base ARMv8.0 CPUs); audio_gemm_aarch64.S
 # enables per-function .arch directives gated at runtime via AT_HWCAP/AT_HWCAP2.
 ANDROID_MARCH="${ANDROID_MARCH:-armv8-a}"
+ANDROID_MTUNE="${ANDROID_MTUNE:-oryon-1}"
+Q4_THINLTO="${Q4_THINLTO:-1}"
 ANDROID_HARDEN=(-fstack-protector-strong -D_FORTIFY_SOURCE=2)
+ANDROID_PERF_CFLAGS=("-mtune=${ANDROID_MTUNE}" -fvisibility=hidden -fno-math-errno -fno-trapping-math -mllvm -unroll-runtime=true)
+ANDROID_LTO_CFLAGS=()
+ANDROID_LTO_LDFLAGS=()
+if [[ "${Q4_THINLTO}" == "1" ]]; then
+    ANDROID_LTO_CFLAGS=(-flto=thin)
+    ANDROID_LTO_LDFLAGS=(-flto=thin -Wl,-mllvm,-unroll-runtime=true)
+fi
 
 resolve_dsp_stub() {
     local sdk="$1"
@@ -167,11 +176,11 @@ case "${MODE}" in
         [[ "${CLEAN}" == "1" ]] && rm -rf "${OBJ_DIR}"
         mkdir -p "${OBJ_DIR}"
         resolve_dsp_stub "${SDK}"
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE)
         HYP_CFLAGS=("${CFLAGS[@]}" "${HYP_HOST_INC[@]}" "${RPC_INC[@]}" "${STUB_INC[@]}" "${STUB_DEF[@]}" -DQ4_AUDIO_FASTRPC_DLOPEN)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIE -Wno-unused-parameter -Wno-incompatible-pointer-types)
         ASM_FLAGS=(-O3 "-march=${ANDROID_MARCH}" -fPIE -Wall -Wextra -Werror)
-        echo "[build_audio] ARM64 Android API ${ANDROID_API} standalone CLI (q4-audio, -Wall -Wextra -Werror, cdsp_stub=${STUB_SRC:+yes})"
+        echo "[build_audio] ARM64 Android API ${ANDROID_API} standalone CLI (q4-audio, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror, cdsp_stub=${STUB_SRC:+yes})"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_audio_cli.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -190,7 +199,8 @@ case "${MODE}" in
             "${CC}" "${ASM_FLAGS[@]}" -c "${SCRIPT_DIR}/asm/audio_gemm_aarch64.S" -o "${OBJ_DIR}/audio_gemm_aarch64.S.o"
             OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
         fi
-        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+            -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr \
             "${OBJS[@]}" -lm -ldl -llog -o "${BUILD_DIR}/q4-audio.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-audio.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-audio.tmp.$$" "${BUILD_DIR}/q4-audio"
@@ -207,7 +217,8 @@ case "${MODE}" in
         if [[ -f "${OBJ_DIR}/audio_gemm_aarch64.S.o" ]]; then
             AV_OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
         fi
-        "${CC}" -O3 "-march=${ANDROID_MARCH}" -fstack-protector-strong -fPIE -pie -Wl,-z,max-page-size=16384 \
+        "${CC}" -O3 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong -fPIE -pie \
+            -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--pack-dyn-relocs=android+relr \
             "${AV_OBJS[@]}" -lm -llog -o "${BUILD_DIR}/q4-av-video.tmp.$$"
         "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" -s "${BUILD_DIR}/q4-av-video.tmp.$$" || true
         mv -f "${BUILD_DIR}/q4-av-video.tmp.$$" "${BUILD_DIR}/q4-av-video"
@@ -228,13 +239,13 @@ case "${MODE}" in
         resolve_dsp_stub "${SDK}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_audio_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC)
         HYP_CFLAGS=("${CFLAGS[@]}" "${HYP_HOST_INC[@]}" "${RPC_INC[@]}" "${STUB_INC[@]}" "${STUB_DEF[@]}" -DQ4_AUDIO_FASTRPC_DLOPEN)
-        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
+        STUB_CFLAGS=(-std=c11 "${RPC_INC[@]}" "${STUB_INC[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC -Wno-unused-parameter -Wno-incompatible-pointer-types)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_audio_engine.so.dbg"
-        echo "[build_audio] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_audio_engine.so, -Wall -Wextra -Werror, cdsp_stub=${STUB_SRC:+yes})"
+        echo "[build_audio] ARM64 Android API ${ANDROID_API} 16KB JNI (libharmony_audio_engine.so, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror, cdsp_stub=${STUB_SRC:+yes})"
         OBJS=()
         for s in "${CORE_SRCS[@]}" "${SCRIPT_DIR}/q4_audio_jni.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -254,11 +265,13 @@ case "${MODE}" in
             OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
         fi
         mkdir -p "${SYM_DIR}"
-        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_audio_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,-Bsymbolic-functions \
+            -Wl,--pack-dyn-relocs=android+relr \
             -Wl,--gc-sections \
             -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
@@ -285,11 +298,11 @@ case "${MODE}" in
         mkdir -p "${OBJ_DIR}"
         VERSION_MAP="${SCRIPT_DIR}/harmony_av_video_jni.map"
         DEBUG_FLAGS=(-g1 "-fdebug-prefix-map=${ROOT_DIR}=." -fdebug-compilation-dir=.)
-        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections -fno-math-errno -fno-trapping-math "-march=${ANDROID_MARCH}" "${ANDROID_HARDEN[@]}" -fPIC)
+        CFLAGS=("${COMMON_FLAGS[@]}" -O3 "${DEBUG_FLAGS[@]}" -ffunction-sections -fdata-sections "-march=${ANDROID_MARCH}" "${ANDROID_PERF_CFLAGS[@]}" "${ANDROID_LTO_CFLAGS[@]}" "${ANDROID_HARDEN[@]}" -fPIC)
         ASM_FLAGS=(-O3 "${DEBUG_FLAGS[@]}" "-march=${ANDROID_MARCH}" -fPIC -Wall -Wextra -Werror)
         SYM_DIR="${BUILD_DIR}/symbols/arm64-v8a"
         DBG_OUT="${SYM_DIR}/libharmony_av_video_engine.so.dbg"
-        echo "[build_audio] ARM64 Android API ${ANDROID_API} 16KB AV Video JNI (libharmony_av_video_engine.so, -Wall -Wextra -Werror)"
+        echo "[build_audio] ARM64 Android API ${ANDROID_API} 16KB AV Video JNI (libharmony_av_video_engine.so, mtune=${ANDROID_MTUNE}, thinlto=${Q4_THINLTO}, -Wall -Wextra -Werror)"
         OBJS=()
         for s in "${AV_VIDEO_SRCS[@]}" "${SCRIPT_DIR}/q4_av_video_jni.c"; do
             obj="${OBJ_DIR}/$(basename "${s}").o"
@@ -301,11 +314,13 @@ case "${MODE}" in
             OBJS+=("${OBJ_DIR}/audio_gemm_aarch64.S.o")
         fi
         mkdir -p "${SYM_DIR}"
-        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" -fstack-protector-strong \
+        "${CC}" -shared -fPIC -O3 -g1 "-march=${ANDROID_MARCH}" "-mtune=${ANDROID_MTUNE}" "${ANDROID_LTO_LDFLAGS[@]}" -fstack-protector-strong \
             -Wl,-z,max-page-size=16384 \
             -Wl,--build-id=sha1 \
             -Wl,--soname,libharmony_av_video_engine.so \
             -Wl,--version-script="${VERSION_MAP}" \
+            -Wl,-Bsymbolic-functions \
+            -Wl,--pack-dyn-relocs=android+relr \
             -Wl,--gc-sections \
             -Wl,--icf=safe \
             -Wl,--exclude-libs,ALL \
