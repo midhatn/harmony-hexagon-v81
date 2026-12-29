@@ -399,6 +399,15 @@ int  q4_img_flux2_bn_unpatchify(const float *x_128,      /* [128, H, W] */
                                 uint32_t w,
                                 float *out_32);          /* [32, 2*H, 2*W] */
 
+/* Exact algebraic inverse: 2x2 spatial patchify + 128-ch FP32 BN normalize -> [128, H, W] */
+int  q4_img_flux2_patchify_bn_norm(const float *in_32,   /* [32, 2*H, 2*W] */
+                                   const float *bn_mean, /* optional [128] */
+                                   const float *bn_var,  /* optional [128] */
+                                   float eps,
+                                   uint32_t h,
+                                   uint32_t w,
+                                   float *out_128);      /* [128, H, W] */
+
 /* Per-tile decode callback used by feathered 256x256 tile stitcher */
 typedef int (*q4_img_vae_tile_fn)(const float *tile_lat,  /* [C, lh, lw] */
                                   uint32_t c,
@@ -495,6 +504,47 @@ typedef struct q4_img_flux2_vae_layout {
 bool q4_img_flux2_vae_parse_layout(const q4_img_file_t *vae_file,
                                    q4_img_flux2_vae_layout_t *out);
 bool q4_img_flux2_vae_file_valid(const q4_img_file_t *vae_file);
+
+/* Real AutoencoderKLFlux2 Encoder layout & forward pass (uses the encoder.* + quant_conv
+ * weights already packed inside vae_flux2_v8_bf16.q4img -> +0 B model downloads!) */
+typedef struct q4_img_flux2_vae_enc_layout {
+    uint32_t                      c_stage[4]; /* [C0, C1, C2, C3] e.g. [128,256,512,512] */
+    uint32_t                      n_resnets;  /* resnets per down_block (typically 2) */
+    bool                          has_quant_conv;
+    uint32_t                      quant_b, quant_w;
+    uint32_t                      conv_in_b, conv_in_w;
+    uint32_t                      norm_out_b, norm_out_w;
+    uint32_t                      conv_out_b, conv_out_w;
+    uint32_t                      mid_gn_b, mid_gn_w;
+    uint32_t                      mid_k_b, mid_k_w;
+    uint32_t                      mid_out_b, mid_out_w;
+    uint32_t                      mid_q_b, mid_q_w;
+    uint32_t                      mid_v_b, mid_v_w;
+    q4_img_flux2_vae_resnet_idx_t mid_r[2];
+    q4_img_flux2_vae_resnet_idx_t down_r[4][4];
+    uint32_t                      down_conv_b[3], down_conv_w[3];
+} q4_img_flux2_vae_enc_layout_t;
+
+bool q4_img_flux2_vae_parse_enc_layout(const q4_img_file_t *vae_file,
+                                       q4_img_flux2_vae_enc_layout_t *out);
+bool q4_img_flux2_vae_file_has_encoder(const q4_img_file_t *vae_file);
+int  q4_img_flux2_vae_encode_rgb_f32_ex(const q4_img_file_t *vae_file,
+                                        q4_img_fastrpc_t *rpc,
+                                        const float *rgb_chw_neg1_1, /* [3, img_h, img_w] in [-1, 1] */
+                                        uint32_t img_h,
+                                        uint32_t img_w,
+                                        bool apply_patchify_bn_norm,
+                                        float *out_latents_chw,      /* [128, h/16, w/16] or [32, h/8, w/8] */
+                                        q4_img_vae_timing_t *out_timing);
+int  q4_img_flux2_vae_encode_rgb_u8(const q4_img_file_t *vae_file,
+                                    q4_img_fastrpc_t *rpc,
+                                    const uint8_t *rgb_u8,           /* [in_h, in_w, 3] */
+                                    uint32_t in_w,
+                                    uint32_t in_h,
+                                    uint32_t w_lat,
+                                    uint32_t h_lat,
+                                    float *out_latents_chw,          /* [128, h_lat, w_lat] */
+                                    q4_img_vae_timing_t *out_timing);
 int  q4_img_flux2_vae_decode_rgb_f32_ex(const q4_img_file_t *vae_file,
                                         q4_img_fastrpc_t *rpc,
                                         const float *latents_chw,  /* [128, h, w] if unpatch else [32, h, w] */
