@@ -36,6 +36,9 @@ extern "C" {
 #define Q4_DASC_MAX_TOTAL_HEADS       (Q4_DASC_MAX_LAYERS * Q4_DASC_MAX_HEADS)
 #define Q4_DASC_Q8_BLOCK_ELEMS        64u
 #define Q4_DASC_Q8_BLOCK_BYTES        68u         /* 4 B FP32 block scale + 64 B int8_t */
+/* Distinct q4_prefix_state_t.gdn_state_dtype discriminator for "Q4DS" blobs
+ * (never overloads legacy 0=FP32, 1=FP16, or 2=Q8_0 "Q4G8", so legacy importers fail closed). */
+#define Q4_GDN_STATE_DTYPE_DASC       3u
 
 typedef enum q4_dasc_codec {
     Q4_DASC_CODEC_Q8_0         = 1, /* Per-head FP32 c_h + block64 q8_0 (~7.8-9.8 MiB @ 50-61% keep) */
@@ -165,8 +168,10 @@ void q4_dasc_cu_apply_decay_step(float *c_inout,
                                  float g_decay);
 
 /* Compact / expand a q4_prefix_state_t's gdn_s_data in place using DASC + S=c*U + q8_0.
- * Zero live B=1 decode impact; stores Q4DS blob under Q4_GDN_STATE_DTYPE_Q8_0 with "Q4DS"
- * magic so existing prefix_cache expanders cleanly auto-detect and unpack back to FP32. */
+ * Zero live B=1 decode impact; tags compacted states with Q4_GDN_STATE_DTYPE_DASC (3u)
+ * distinct from legacy Q4_GDN_STATE_DTYPE_Q8_0 (2u / "Q4G8") so legacy .q4state importers
+ * fail closed until unpacked back to exact FP32 via q4_dasc_expand_prefix_state() (or
+ * transparently via q4_gdn_ckpt_ring_restore_best(..., expand_to_fp32=true, ...)). */
 int q4_dasc_compact_prefix_state(q4_prefix_state_t *st,
                                  const q4_dasc_profile_t *profile,
                                  q4_dasc_stats_t *out_stats);
