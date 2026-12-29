@@ -23,6 +23,7 @@
 #   bash tests/run_static_analysis_gate.sh --modules host,img,ocr,reflex,audio
 #   bash tests/run_static_analysis_gate.sh --modules img,ocr,reflex,audio --cbmc-timeout 45
 #   bash tests/run_static_analysis_gate.sh --no-docker --skip-cbmc
+#   bash tests/run_static_analysis_gate.sh --no-docker --skip-sanitizer --skip-cbmc --shard 1/4
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,6 +41,10 @@ CBMC_DOCKER_IMAGE="${HARMONY_CBMC_IMAGE:-ubuntu:24.04}"
 CBMC_CACHE_VOL="${HARMONY_CBMC_VOL:-}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 KEEP_TMP=0
+SHARD_SPEC=""
+SHARD_K=0
+SHARD_N=0
+LIST_TUS=0
 
 ORIG_ARGS=("$@")
 
@@ -55,8 +60,11 @@ while [[ $# -gt 0 ]]; do
         --no-strict-high)   STRICT_HIGH_BUGS=0; shift ;;
         --keep-tmp)         KEEP_TMP=1; shift ;;
         --jobs)             JOBS="$2"; shift 2 ;;
+        --shard)            SHARD_SPEC="$2"; shift 2 ;;
+        --shard=*)          SHARD_SPEC="${1#*=}"; shift ;;
+        --list-tus)         LIST_TUS=1; RUN_SANITIZER=0; RUN_CBMC=0; shift ;;
         -h|--help)
-            sed -n '2,23p' "$0"
+            sed -n '2,24p' "$0"
             exit 0
             ;;
         *)
@@ -65,6 +73,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "${SHARD_SPEC}" ]]; then
+    if [[ ! "${SHARD_SPEC}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+        echo "ERROR: Invalid --shard '${SHARD_SPEC}' (expected k/N with 1 <= k <= N)" >&2
+        exit 2
+    fi
+    SHARD_K="${BASH_REMATCH[1]}"
+    SHARD_N="${BASH_REMATCH[2]}"
+    if (( SHARD_K < 1 || SHARD_K > SHARD_N || SHARD_N > 1024 )); then
+        echo "ERROR: Invalid --shard '${SHARD_SPEC}' (expected 1 <= k <= N <= 1024)" >&2
+        exit 2
+    fi
+fi
 
 # Auto-delegate to the Snapdragon toolchain Docker image when clang is not installed
 # locally (e.g., WSL Ubuntu host) and docker is available. Optional local cache volume
@@ -386,57 +407,204 @@ PYEOF
 
         ANALYZE_LOG_DIR="${TMP_DIR}/analyze_logs"
         mkdir -p "${ANALYZE_LOG_DIR}"
+        TU_MANIFEST="${TMP_DIR}/stage3_tus.tsv"
+        : > "${TU_MANIFEST}"
 
-        run_module_analyze() {
+        append_module_tus() {
             local mod_name="$1"
             local cflags="$2"
             shift 2
-            local srcs=("$@")
-            local mod_dir="${ANALYZE_LOG_DIR}/${mod_name}"
-            mkdir -p "${mod_dir}"
-
-            local pids=()
-            for s in "${srcs[@]}"; do
-                local base="$(basename "${s}")"
-                local out_log="${mod_dir}/${base}.log"
-                local rc_file="${mod_dir}/${base}.rc"
-                (
-                    set +e
-                    if [[ "${ANALYZER_MODE}" == "clang" ]]; then
-                        # shellcheck disable=SC2086
-                        "${CLANG_BIN}" --analyze \
-                            -Xanalyzer -analyzer-output=text \
-                            -Xanalyzer "-analyzer-checker=core,unix,security,deadcode${ARRAY_BOUND_CHECKER}" \
-                            ${cflags} "${s}" -o "${mod_dir}/${base}.plist" \
-                            > "${out_log}" 2>&1
-                    else
-                        # shellcheck disable=SC2086
-                        "${GCC_BIN}" -fanalyzer -c -o /dev/null \
-                            ${cflags} "${s}" \
-                            > "${out_log}" 2>&1
-                    fi
-                    echo "$?" > "${rc_file}"
-                ) &
-                pids+=($!)
-                if [[ ${#pids[@]} -ge ${JOBS} ]]; then
-                    wait "${pids[0]}" || true
-                    pids=("${pids[@]:1}")
-                fi
+            local s
+            for s in "$@"; do
+                printf '%s\t%s\t%s\n' "${mod_name}" "${cflags}" "${s}" >> "${TU_MANIFEST}"
             done
-            for p in "${pids[@]}"; do
-                wait "${p}" || true
+        }
+
+        if module_enabled "host"; then
+            mapfile -t HOST_SRCS < <(extract_core_srcs "${ROOT_DIR}/src/build_host.sh" "${ROOT_DIR}/src")
+            [[ -f "${ROOT_DIR}/src/cli_main.c" ]] && HOST_SRCS+=("${ROOT_DIR}/src/cli_main.c")
+            DEQ_FLAGS=""
+            if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.c" ]]; then
+                HOST_SRCS+=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
+                DEQ_FLAGS="-DQ4_HAVE_DEQUANT_REF -I${ROOT_DIR}/dsp"
+            fi
+            HOST_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
+            append_module_tus "host" "${HOST_FLAGS}" "${HOST_SRCS[@]}"
+        fi
+
+        if module_enabled "img"; then
+            mapfile -t IMG_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_img/build_img_host.sh" "${ROOT_DIR}/src_img")
+            [[ -f "${ROOT_DIR}/src_img/q4_img_cli.c" ]] && IMG_SRCS+=("${ROOT_DIR}/src_img/q4_img_cli.c")
+            IMG_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_img -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
+            append_module_tus "img" "${IMG_FLAGS}" "${IMG_SRCS[@]}"
+        fi
+
+        if module_enabled "ocr"; then
+            mapfile -t OCR_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_ocr/build_ocr_host.sh" "${ROOT_DIR}/src_ocr")
+            [[ -f "${ROOT_DIR}/src_ocr/q4_ocr_cli.c" ]] && OCR_SRCS+=("${ROOT_DIR}/src_ocr/q4_ocr_cli.c")
+            OCR_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
+            append_module_tus "ocr" "${OCR_FLAGS}" "${OCR_SRCS[@]}"
+        fi
+
+        if module_enabled "reflex"; then
+            mapfile -t REFLEX_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_reflex/build_reflex_host.sh" "${ROOT_DIR}/src_reflex")
+            [[ -f "${ROOT_DIR}/src_reflex/q4_reflex_cli.c" ]] && REFLEX_SRCS+=("${ROOT_DIR}/src_reflex/q4_reflex_cli.c")
+            REFLEX_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_reflex"
+            append_module_tus "reflex" "${REFLEX_FLAGS}" "${REFLEX_SRCS[@]}"
+        fi
+
+        if module_enabled "audio"; then
+            mapfile -t AUDIO_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
+            [[ -f "${ROOT_DIR}/src_audio/q4_audio_cli.c" ]] && AUDIO_SRCS+=("${ROOT_DIR}/src_audio/q4_audio_cli.c")
+            AUDIO_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_audio"
+            append_module_tus "audio" "${AUDIO_FLAGS}" "${AUDIO_SRCS[@]}"
+        fi
+
+        if module_enabled "tools"; then
+            TOOLS_SRCS=()
+            for tf in \
+                "${ROOT_DIR}/tools/q4_recv.c" \
+                "${ROOT_DIR}/tools/q4_fastrecv.c" \
+                "${ROOT_DIR}/tools/pack_engram.c" \
+                "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c"; do
+                [[ -f "${tf}" ]] && TOOLS_SRCS+=("${tf}")
             done
+            if [[ ${#TOOLS_SRCS[@]} -gt 0 ]]; then
+                TOOLS_FLAGS="-std=c11 -O1 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/tools -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                append_module_tus "tools" "${TOOLS_FLAGS}" "${TOOLS_SRCS[@]}"
+            fi
+        fi
 
-            # Aggregate findings cleanly via Python
-            python3 -B - "${mod_name}" "${mod_dir}" "${ROOT_DIR}" "${STRICT_HIGH_BUGS}" "${ANALYZER_MODE}" <<'PYEOF'
-import collections, os, re, sys
+        if module_enabled "dsp"; then
+            DSP_SRCS=()
+            for df in \
+                "${ROOT_DIR}/dsp/deltanet_hmx.c" \
+                "${ROOT_DIR}/dsp/moe_fused.c" \
+                "${ROOT_DIR}/dsp/q4_dequant_ref.c" \
+                "${ROOT_DIR}/dsp/q4_engine.c" \
+                "${ROOT_DIR}/dsp/q4_fitq_ops.c" \
+                "${ROOT_DIR}/dsp/q4_iq_tables.c" \
+                "${ROOT_DIR}/dsp/q4_matmul.c" \
+                "${ROOT_DIR}/dsp/qsa_attn.c" \
+                "${ROOT_DIR}/dsp/spec_dfly2.c" \
+                "${ROOT_DIR}/dsp/spec_draft.c" \
+                "${ROOT_DIR}/dsp/vision_vit.c" \
+                "${ROOT_DIR}/dsp_img/img_attn.c" \
+                "${ROOT_DIR}/dsp_img/img_gemm.c" \
+                "${ROOT_DIR}/dsp_img/img_ocr_reader.c" \
+                "${ROOT_DIR}/dsp_img/img_s3_block.c" \
+                "${ROOT_DIR}/dsp_img/img_video_dit.c"; do
+                [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
+            done
+            if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then
+                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
+                append_module_tus "dsp" "${DSP_FLAGS}" "${DSP_SRCS[@]}"
+            fi
+        fi
 
-mod_name, mod_dir, root_dir, strict_high, mode = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
-logs = sorted(f for f in os.listdir(mod_dir) if f.endswith(".log"))
-compile_errs = 0
-total_warns = 0
-by_checker = collections.Counter()
-high_findings = []
+        # Execute all selected TUs across modules in one LPT-scheduled worker pool
+        # (largest TUs launch first; eliminates cross-module and FIFO head-of-line stalls).
+        python3 -B - \
+            "${TU_MANIFEST}" "${ANALYZE_LOG_DIR}" "${ROOT_DIR}" "${STRICT_HIGH_BUGS}" \
+            "${ANALYZER_MODE}" "${CLANG_BIN}" "${GCC_BIN}" "${ARRAY_BOUND_CHECKER}" \
+            "${JOBS}" "${SHARD_K}" "${SHARD_N}" "${LIST_TUS}" <<'PYEOF' || TOTAL_FAILS=$((TOTAL_FAILS + 1))
+import collections
+import concurrent.futures
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+(
+    manifest_path,
+    log_root,
+    root_dir,
+    strict_high_s,
+    mode,
+    clang_bin,
+    gcc_bin,
+    ab_checker,
+    jobs_s,
+    shard_k_s,
+    shard_n_s,
+    list_only_s,
+) = sys.argv[1:13]
+
+strict_high = int(strict_high_s)
+jobs = max(1, int(jobs_s))
+shard_k = int(shard_k_s)
+shard_n = int(shard_n_s)
+list_only = int(list_only_s)
+
+all_items = []
+mod_order = []
+with open(manifest_path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        raw = raw.rstrip("\n")
+        if not raw:
+            continue
+        mod_name, cflags, src_path = raw.split("\t", 2)
+        if mod_name not in mod_order:
+            mod_order.append(mod_name)
+        all_items.append((len(all_items), mod_name, cflags, src_path))
+
+total_tus = len(all_items)
+# Deterministic size-ranked snake sharding: guarantees zero overlap, 100% coverage
+# across 1/N..N/N, and balances the largest TUs (fastrpc_bridge.c, q4_matmul.c,
+# q4_engine.c, http_server.c) evenly across shards so no single shard stalls.
+ranked = sorted(
+    all_items,
+    key=lambda it: (-(os.path.getsize(it[3]) if os.path.isfile(it[3]) else 0), it[1], it[0]),
+)
+if shard_n > 0:
+    selected = []
+    for rank, it in enumerate(ranked):
+        bucket = (rank % shard_n) if ((rank // shard_n) % 2 == 0) else (shard_n - 1 - (rank % shard_n))
+        if bucket == (shard_k - 1):
+            selected.append(it)
+else:
+    selected = list(ranked)
+
+if list_only:
+    for idx, mod_name, _cflags, src_path in sorted(selected, key=lambda it: it[0]):
+        rel = os.path.relpath(src_path, root_dir).replace("\\", "/") if src_path.startswith(root_dir) else src_path
+        print(f"{idx}:{mod_name}:{rel}")
+    print(f"STAGE3_TU_LIST_COUNT={len(selected)} TOTAL={total_tus}")
+    sys.exit(0)
+
+# Already in descending file-size order (LPT scheduling) so largest TUs launch first.
+scheduled = selected
+
+def analyze_one(item):
+    _idx, mod_name, cflags, src_path = item
+    mod_dir = os.path.join(log_root, mod_name)
+    os.makedirs(mod_dir, exist_ok=True)
+    base = os.path.basename(src_path)
+    out_log = os.path.join(mod_dir, base + ".log")
+    rc_file = os.path.join(mod_dir, base + ".rc")
+    flag_argv = shlex.split(cflags)
+    if mode == "clang":
+        cmd = [
+            clang_bin,
+            "--analyze",
+            "-Xanalyzer", "-analyzer-output=text",
+            "-Xanalyzer", f"-analyzer-checker=core,unix,security,deadcode{ab_checker}",
+            *flag_argv,
+            src_path,
+            "-o", os.path.join(mod_dir, base + ".plist"),
+        ]
+    else:
+        cmd = [gcc_bin, "-fanalyzer", "-c", "-o", "/dev/null", *flag_argv, src_path]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    with open(out_log, "w", encoding="utf-8", newline="\n") as lfh:
+        lfh.write(proc.stdout or "")
+    with open(rc_file, "w", encoding="utf-8", newline="\n") as rfh:
+        rfh.write(str(proc.returncode) + "\n")
+    return (mod_name, base, proc.returncode)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+    results = list(pool.map(analyze_one, scheduled))
 
 CLANG_HIGH_PREFIXES = (
     "core.NullDereference",
@@ -466,131 +634,65 @@ GCC_HIGH_PREFIXES = (
     "-Wanalyzer-use-of-uninitialized-value",
     "-Wanalyzer-shift-count-overflow",
 )
-
 warn_re = re.compile(r'^(.+?):(\d+):(\d+): warning: (.+?) \[([^\]]+)\]$')
 
-for lf in logs:
-    base = lf[:-4]
-    rc_path = os.path.join(mod_dir, base + ".rc")
-    rc = int(open(rc_path).read().strip()) if os.path.isfile(rc_path) else 1
-    txt = open(os.path.join(mod_dir, lf), "r", encoding="utf-8", errors="replace").read()
-    if rc != 0:
-        compile_errs += 1
-        print(f"  [ERR] {mod_name}/{base} failed {mode} analyzer (rc={rc})")
-        for line in txt.splitlines()[:10]:
-            print("       ", line)
+by_mod = collections.defaultdict(list)
+for mod_name, base, rc in results:
+    by_mod[mod_name].append((base, rc))
+
+any_fail = 0
+for mod_name in mod_order:
+    entries = sorted(by_mod.get(mod_name, []))
+    if not entries:
         continue
-    for line in txt.splitlines():
-        m = warn_re.match(line)
-        if not m:
+    mod_dir = os.path.join(log_root, mod_name)
+    compile_errs = 0
+    total_warns = 0
+    by_checker = collections.Counter()
+    high_findings = []
+    for base, rc in entries:
+        txt = open(os.path.join(mod_dir, base + ".log"), "r", encoding="utf-8", errors="replace").read()
+        if rc != 0:
+            compile_errs += 1
+            print(f"  [ERR] {mod_name}/{base} failed {mode} analyzer (rc={rc})")
+            for line in txt.splitlines()[:10]:
+                print("       ", line)
             continue
-        fpath, lno, col, msg, checker = m.groups()
-        if mode == "clang":
-            if "." not in checker:
+        for line in txt.splitlines():
+            m = warn_re.match(line)
+            if not m:
                 continue
-            is_high = any(checker.startswith(p) for p in CLANG_HIGH_PREFIXES)
-        else:
-            if not checker.startswith("-Wanalyzer-"):
-                continue
-            is_high = any(checker.startswith(p) for p in GCC_HIGH_PREFIXES)
-        total_warns += 1
-        by_checker[checker] += 1
-        rel = os.path.relpath(fpath, root_dir).replace("\\", "/") if fpath.startswith(root_dir) else fpath
-        if is_high:
-            high_findings.append(f"{rel}:{lno}:{col} [{checker}] {msg}")
+            fpath, lno, col, msg, checker = m.groups()
+            if mode == "clang":
+                if "." not in checker:
+                    continue
+                is_high = any(checker.startswith(p) for p in CLANG_HIGH_PREFIXES)
+            else:
+                if not checker.startswith("-Wanalyzer-"):
+                    continue
+                is_high = any(checker.startswith(p) for p in GCC_HIGH_PREFIXES)
+            total_warns += 1
+            by_checker[checker] += 1
+            rel = os.path.relpath(fpath, root_dir).replace("\\", "/") if fpath.startswith(root_dir) else fpath
+            if is_high:
+                high_findings.append(f"{rel}:{lno}:{col} [{checker}] {msg}")
+    top_str = ", ".join(f"{k}={v}" for k, v in by_checker.most_common(6)) or "none"
+    status = "FAIL" if (compile_errs > 0 or (strict_high and len(high_findings) > 0)) else "PASS"
+    print(f"  [{status}] {mod_name:6s} | TUs={len(entries):2d} | compile_errs={compile_errs} | analyzer_warns={total_warns:3d} | high={len(high_findings):2d} | checkers: {top_str}")
+    for hf in high_findings[:60]:
+        print(f"    [HIGH] {hf}")
+    if len(high_findings) > 60:
+        print(f"    ... ({len(high_findings) - 60} more high findings; see {mod_dir})")
+    if status == "FAIL":
+        any_fail += 1
 
-top_str = ", ".join(f"{k}={v}" for k, v in by_checker.most_common(6)) or "none"
-status = "FAIL" if (compile_errs > 0 or (strict_high and len(high_findings) > 0)) else "PASS"
-print(f"  [{status}] {mod_name:6s} | TUs={len(logs):2d} | compile_errs={compile_errs} | analyzer_warns={total_warns:3d} | high={len(high_findings):2d} | checkers: {top_str}")
-for hf in high_findings[:60]:
-    print(f"    [HIGH] {hf}")
-if len(high_findings) > 60:
-    print(f"    ... ({len(high_findings) - 60} more high findings; see {mod_dir})")
-sys.exit(1 if status == "FAIL" else 0)
+shard_label = f"{shard_k}/{shard_n}" if shard_n > 0 else "all"
+print(f"[static-gate] STAGE 3 SUMMARY: shard={shard_label} tus_analyzed={len(results)}/{total_tus}")
+if len(results) != len(selected):
+    print(f"  [FAIL] TU count mismatch: analyzed={len(results)} expected={len(selected)}")
+    any_fail += 1
+sys.exit(1 if any_fail > 0 else 0)
 PYEOF
-        }
-
-        if module_enabled "host"; then
-            mapfile -t HOST_SRCS < <(extract_core_srcs "${ROOT_DIR}/src/build_host.sh" "${ROOT_DIR}/src")
-            [[ -f "${ROOT_DIR}/src/cli_main.c" ]] && HOST_SRCS+=("${ROOT_DIR}/src/cli_main.c")
-            DEQ_FLAGS=""
-            if [[ -f "${ROOT_DIR}/dsp/q4_dequant_ref.c" && -f "${ROOT_DIR}/dsp/q4_iq_tables.c" ]]; then
-                HOST_SRCS+=("${ROOT_DIR}/dsp/q4_dequant_ref.c" "${ROOT_DIR}/dsp/q4_iq_tables.c")
-                DEQ_FLAGS="-DQ4_HAVE_DEQUANT_REF -I${ROOT_DIR}/dsp"
-            fi
-            HOST_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src -I${GEN_INC} -I${ROOT_DIR}/include ${DEQ_FLAGS} -DQ4_CPU_REF -DQ4_NO_ASM"
-            run_module_analyze "host" "${HOST_FLAGS}" "${HOST_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-        fi
-
-        if module_enabled "img"; then
-            mapfile -t IMG_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_img/build_img_host.sh" "${ROOT_DIR}/src_img")
-            [[ -f "${ROOT_DIR}/src_img/q4_img_cli.c" ]] && IMG_SRCS+=("${ROOT_DIR}/src_img/q4_img_cli.c")
-            IMG_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_img -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
-            run_module_analyze "img" "${IMG_FLAGS}" "${IMG_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-        fi
-
-        if module_enabled "ocr"; then
-            mapfile -t OCR_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_ocr/build_ocr_host.sh" "${ROOT_DIR}/src_ocr")
-            [[ -f "${ROOT_DIR}/src_ocr/q4_ocr_cli.c" ]] && OCR_SRCS+=("${ROOT_DIR}/src_ocr/q4_ocr_cli.c")
-            OCR_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_ocr -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp_img"
-            run_module_analyze "ocr" "${OCR_FLAGS}" "${OCR_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-        fi
-
-        if module_enabled "reflex"; then
-            mapfile -t REFLEX_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_reflex/build_reflex_host.sh" "${ROOT_DIR}/src_reflex")
-            [[ -f "${ROOT_DIR}/src_reflex/q4_reflex_cli.c" ]] && REFLEX_SRCS+=("${ROOT_DIR}/src_reflex/q4_reflex_cli.c")
-            REFLEX_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_reflex"
-            run_module_analyze "reflex" "${REFLEX_FLAGS}" "${REFLEX_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-        fi
-
-        if module_enabled "audio"; then
-            mapfile -t AUDIO_SRCS < <(extract_core_srcs "${ROOT_DIR}/src_audio/build_audio.sh" "${ROOT_DIR}/src_audio")
-            [[ -f "${ROOT_DIR}/src_audio/q4_audio_cli.c" ]] && AUDIO_SRCS+=("${ROOT_DIR}/src_audio/q4_audio_cli.c")
-            AUDIO_FLAGS="-std=c11 -O1 -I${ROOT_DIR}/src_audio"
-            run_module_analyze "audio" "${AUDIO_FLAGS}" "${AUDIO_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-        fi
-
-        if module_enabled "tools"; then
-            TOOLS_SRCS=()
-            for tf in \
-                "${ROOT_DIR}/tools/q4_recv.c" \
-                "${ROOT_DIR}/tools/q4_fastrecv.c" \
-                "${ROOT_DIR}/tools/pack_engram.c" \
-                "${ROOT_DIR}/tools/hf_intelligence_eval/q4_dequant_bridge.c"; do
-                [[ -f "${tf}" ]] && TOOLS_SRCS+=("${tf}")
-            done
-            if [[ ${#TOOLS_SRCS[@]} -gt 0 ]]; then
-                TOOLS_FLAGS="-std=c11 -O1 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/tools -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
-                run_module_analyze "tools" "${TOOLS_FLAGS}" "${TOOLS_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-            fi
-        fi
-
-        if module_enabled "dsp"; then
-            DSP_SRCS=()
-            for df in \
-                "${ROOT_DIR}/dsp/deltanet_hmx.c" \
-                "${ROOT_DIR}/dsp/moe_fused.c" \
-                "${ROOT_DIR}/dsp/q4_dequant_ref.c" \
-                "${ROOT_DIR}/dsp/q4_engine.c" \
-                "${ROOT_DIR}/dsp/q4_fitq_ops.c" \
-                "${ROOT_DIR}/dsp/q4_iq_tables.c" \
-                "${ROOT_DIR}/dsp/q4_matmul.c" \
-                "${ROOT_DIR}/dsp/qsa_attn.c" \
-                "${ROOT_DIR}/dsp/spec_dfly2.c" \
-                "${ROOT_DIR}/dsp/spec_draft.c" \
-                "${ROOT_DIR}/dsp/vision_vit.c" \
-                "${ROOT_DIR}/dsp_img/img_attn.c" \
-                "${ROOT_DIR}/dsp_img/img_gemm.c" \
-                "${ROOT_DIR}/dsp_img/img_ocr_reader.c" \
-                "${ROOT_DIR}/dsp_img/img_s3_block.c" \
-                "${ROOT_DIR}/dsp_img/img_video_dit.c"; do
-                [[ -f "${df}" ]] && DSP_SRCS+=("${df}")
-            done
-            if [[ ${#DSP_SRCS[@]} -gt 0 ]]; then
-                DSP_FLAGS="-std=c11 -O1 -D_POSIX_C_SOURCE=200809L -DQ4_HOST_REF -I${ROOT_DIR}/include -I${ROOT_DIR}/dsp -I${ROOT_DIR}/dsp_img -I${ROOT_DIR}/hw_quant/v4 -I${ROOT_DIR}/hw_quant/engram"
-                run_module_analyze "dsp" "${DSP_FLAGS}" "${DSP_SRCS[@]}" || TOTAL_FAILS=$((TOTAL_FAILS + 1))
-            fi
-        fi
     fi
 fi
 
