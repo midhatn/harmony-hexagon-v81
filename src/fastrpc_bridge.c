@@ -8283,6 +8283,7 @@ struct q4_engine {
     _Atomic uint8_t     ace_ar_prev_lead;
     q4_cecar_cfg_t      cecar_cfg;
     bool                cecar_host_only_auto;
+    _Atomic bool        deferred_shrink_pending;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
     bool                     hist_has_visual;
@@ -9520,11 +9521,12 @@ static int eng_ring_submit_async(q4_engine_t *eng, const q4_cmd_t *cmd,
 static int eng_ring_wait_async(q4_engine_t *eng, uint64_t expected_seq,
                                uint32_t opcode, uint64_t t_sub0,
                                void *owned_adpf_v, q4_cpl_t *out_cpl,
-                               uint64_t timeout_ms) {
+                               uint64_t timeout_ms, bool ignore_abort) {
     if (!eng || !eng->ring || expected_seq == 0ULL) return Q4_ERR_INVALID_ARG;
     int rc = q4_ipc_ring_wait_completion_full(
         eng->ring, eng->ecache, eng->kv_paged ? &eng->kv_mb_ctx : NULL, eng->engram,
-        expected_seq, opcode, out_cpl, &eng->abort_flag,
+        expected_seq, opcode, out_cpl,
+        ignore_abort ? NULL : &eng->abort_flag,
         &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms);
     const int64_t dur_ns = (int64_t)(q4_now_ns() - t_sub0);
     if (dur_ns >= 0) {
@@ -9559,7 +9561,7 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
     void *owned_adpf = NULL;
     int rc = eng_ring_submit_async(eng, cmd, timeout_ms, &seq, &t_sub0, &owned_adpf);
     if (rc != Q4_OK) return rc;
-    return eng_ring_wait_async(eng, seq, cmd->opcode, t_sub0, owned_adpf, out_cpl, timeout_ms);
+    return eng_ring_wait_async(eng, seq, cmd->opcode, t_sub0, owned_adpf, out_cpl, timeout_ms, false);
 }
 
 static void log_ring_diag(const q4_engine_t *eng, const char *op, int prc, int cpl_st) {
@@ -10429,7 +10431,7 @@ static int init_hexagon_v81_session(q4_engine_t *eng, uint64_t total_budget_b) {
         /* Pre-register Path-3 (#62/#64/#68) hybrid CPU Tier-2 offload buffers in miss_mb */
         eng->ring->miss_mb.cpu_x_moe_dsp_vaddr = eng->io_scratch_dsp + eng->io_lo.cpu_x_moe_off;
         eng->ring->miss_mb.cpu_y_out_dsp_vaddr = eng->io_scratch_dsp + eng->io_lo.cpu_y_out_off;
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
 
         /* 2h2. Wave-15A-2: 128 KiB fast-sync Q4_RGN_IO_CTRL slab (0.125 MiB Tier-1 VA) */
         int sioc = alloc_t1_slab(eng, Q4_RGN_IO_CTRL, Q4_IO_CTRL_TOTAL_BYTES, 0ULL,
@@ -12077,14 +12079,15 @@ static int eng_ring_submit_async(q4_engine_t *eng, const q4_cmd_t *cmd,
 static int eng_ring_wait_async(q4_engine_t *eng, uint64_t expected_seq,
                                uint32_t opcode, uint64_t t_sub0,
                                void *owned_adpf_v, q4_cpl_t *out_cpl,
-                               uint64_t timeout_ms) {
+                               uint64_t timeout_ms, bool ignore_abort) {
     (void)t_sub0;
     (void)owned_adpf_v;
     if (!eng || !eng->ring || expected_seq == 0ULL) return Q4_ERR_INVALID_ARG;
     return q4_ipc_ring_wait_completion_full(eng->ring, eng->ecache,
                                             eng->kv_paged ? &eng->kv_mb_ctx : NULL,
                                             eng->engram, expected_seq, opcode, out_cpl,
-                                            &eng->abort_flag, NULL, NULL, timeout_ms);
+                                            ignore_abort ? NULL : &eng->abort_flag,
+                                            NULL, NULL, timeout_ms);
 }
 static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
                            q4_cpl_t *out_cpl, uint64_t timeout_ms) {
@@ -12096,6 +12099,20 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
                                             &eng->abort_flag, NULL, NULL, timeout_ms);
 }
 #endif
+
+bool q4_engine_is_dsp_quiescent(q4_engine_t *eng) {
+    return eng_dsp_is_quiescent(eng);
+}
+
+void q4_engine_set_deferred_shrink_pending(q4_engine_t *eng, bool pending) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->deferred_shrink_pending, pending, memory_order_release);
+}
+
+bool q4_engine_has_deferred_shrink_pending(const q4_engine_t *eng) {
+    if (!eng) return false;
+    return atomic_load_explicit(&eng->deferred_shrink_pending, memory_order_acquire);
+}
 
 static void build_engine_model_fp_sha256(const q4_engine_t *eng, uint8_t out_fp_sha[32]) {
     uint8_t fp_in[256];
@@ -17692,6 +17709,8 @@ int q4_dsp_sync_export_state(const q4_dsp_sync_env_t *env,
         if (q4ix_raw_b > 0ULL && env->aux_scratch_fd >= 0) {
             dmabuf_sync_dir(env->aux_scratch_fd, false);
         }
+    } else {
+        q4_arm64_dsb_osh();
     }
 
     /* Wave-15B: validate Q4IX (v1 FP32 or v2 BF16); transcode structured v1 -> compact v2 BF16 */
@@ -18163,6 +18182,8 @@ int q4_dsp_sync_import_state(q4_dsp_sync_env_t *env,
         if (ah.q4ix_bytes > 0u && env->aux_scratch_fd >= 0) {
             dmabuf_flush_write_only(env->aux_scratch_fd);
         }
+    } else {
+        q4_arm64_dsb_osh();
     }
 
     env->ring->state.seq_len          = sl;
@@ -19761,9 +19782,9 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
         return Q4_ERR_MISS_IO_FAIL;
     }
     if (c->w_sz > (size_t)file_bytes) {
-        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->w_fd, false);
+        fb_sync_or_dsb(c->no_dmabuf_sync, c->w_fd, false);
         memset(c->w_ptr + (size_t)file_bytes, 0, c->w_sz - (size_t)file_bytes);
-        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->w_fd, true);
+        fb_sync_or_dsb(c->no_dmabuf_sync, c->w_fd, true);
     }
     const uint64_t t_read1 = q4_now_ns();
 
@@ -19873,7 +19894,7 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
     if (c->io_borrowed) {
         if (patches) memcpy(c->io_ptr, patches, patches_bytes);
         memset(c->io_ptr + c->out_off, 0, out_emb_bytes);
-        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+        fb_sync_or_dsb(c->no_dmabuf_sync, c->io_fd, true);
     } else {
         if (c->eng && c->eng->va_ledger.initialized) {
             q4_va_deny_reason_t deny = Q4_VA_ALLOW;
@@ -19891,7 +19912,7 @@ static int and_vis_map_cb(void *vctx, const char *q4v_path, uint64_t file_bytes,
         if (c->io_fd < 0) return Q4_ERR_OOM_VTCM;
         if (patches) memcpy(c->io_ptr, patches, patches_bytes);
         memset(c->io_ptr + c->out_off, 0, out_emb_bytes);
-        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+        fb_sync_or_dsb(c->no_dmabuf_sync, c->io_fd, true);
 
         int io_fmrc = fastrpc_mmap(CDSP_DOMAIN_ID, c->io_fd, c->io_ptr, 0, c->io_sz, FASTRPC_MAP_FD);
         if (io_fmrc != 0) {
@@ -19959,7 +19980,7 @@ static int and_vis_load_patches_cb(void *vctx, const float *patches, size_t patc
         return Q4_ERR_INVALID_ARG;
     }
     memcpy(c->io_ptr, patches, patches_bytes);
-    if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, true);
+    fb_sync_or_dsb(c->no_dmabuf_sync, c->io_fd, true);
     return Q4_OK;
 }
 
@@ -19968,7 +19989,7 @@ static int and_vis_submit_cb(void *vctx, const q4_cmd_t *cmd, float *out_emb,
     and_vis_npu_ctx_t *c = (and_vis_npu_ctx_t *)vctx;
     int st = and_vis_submit_cmd(c, cmd, out_cpl, 15000u);
     if (st == Q4_OK && out_cpl->status == Q4_OK) {
-        if (!c->no_dmabuf_sync) dmabuf_sync_dir(c->io_fd, false);
+        fb_sync_or_dsb(c->no_dmabuf_sync, c->io_fd, false);
         memcpy(out_emb, c->io_ptr + c->out_off, out_emb_bytes);
     }
     return st;
@@ -22415,7 +22436,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
                     ple_ready = true;
                 }
             }
-            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
 
             q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
             cmd.opcode           = Q4_OP_FORWARD_TRUNK;
@@ -22486,7 +22507,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
                 break;
             }
             if (!is_last) {
-                if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+                fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
                 memcpy(H_all + (size_t)off * r_row_floats,
                        eng->io_scratch_host + eng->io_lo.residual_io_off,
                        (size_t)tk * r_row_floats * sizeof(float));
@@ -22500,7 +22521,7 @@ int q4_engine_prefill_layer_major(q4_engine_t *eng,
                     }
                 }
                 if (is_last_chunk && out_logits && vocab > 0u) {
-                    if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+                    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
                     memcpy(out_logits, eng->io_scratch_host + eng->io_lo.logits_out_off,
                            (size_t)vocab * sizeof(float));
                 }
@@ -22844,6 +22865,8 @@ static int tp_live_prepare_pass_a_sub(void *vctx, uint32_t layer_id, uint32_t to
             if (!eng->cfg.no_dmabuf_sync) {
                 dmabuf_sync_dir(eng->io_scratch_fd, true);
                 eng->two_pass_stats.two_pass_io_scratch_sync_calls++;
+            } else {
+                q4_arm64_dsb_osh();
             }
         }
     } else {
@@ -22933,15 +22956,19 @@ static int tp_live_submit_cmd(void *vctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl
 static void tp_live_sync_arena(void *vctx, bool to_device) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
-    if (!c->is_href && !eng->cfg.no_dmabuf_sync && eng->two_pass_arena.dmabuf_fd >= 0) {
-        dmabuf_sync_dir(eng->two_pass_arena.dmabuf_fd, to_device);
+    if (!c->is_href) {
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->two_pass_arena.dmabuf_fd, to_device);
     }
 }
 
 static void tp_live_sync_ctrl(void *vctx, bool to_device) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
-    if (c->is_href || eng->cfg.no_dmabuf_sync) return;
+    if (c->is_href) return;
+    if (eng->cfg.no_dmabuf_sync) {
+        q4_arm64_dsb_osh();
+        return;
+    }
     if (eng->two_pass_arena.ctrl_va_mapped && eng->two_pass_arena.ctrl_dmabuf_fd >= 0) {
         dmabuf_sync_dir(eng->two_pass_arena.ctrl_dmabuf_fd, to_device);
     } else if (eng->two_pass_arena.dmabuf_fd >= 0) {
@@ -23248,9 +23275,7 @@ static int tp_live_read_greedy_tok(void *vctx, int32_t *out_tok) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c ? c->eng : NULL;
     if (!c || !eng || !out_tok || c->is_href || !eng->io_scratch_host) return -1;
-    if (!eng->cfg.no_dmabuf_sync && eng->io_scratch_fd >= 0) {
-        dmabuf_sync_dir(eng->io_scratch_fd, false);
-    }
+    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
     const uint32_t vocab = eng->hw.vocab_size ? eng->hw.vocab_size : Q4_VOCAB_SIZE;
     const uint32_t tok_u = *(const uint32_t *)(const void *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
     *out_tok = (tok_u < vocab) ? (int32_t)tok_u : 0;
@@ -23261,7 +23286,7 @@ static int tp_live_read_logits(void *vctx, float *out_logits) {
     tp_live_run_ctx_t *c = (tp_live_run_ctx_t *)vctx;
     q4_engine_t *eng = c->eng;
     if (!out_logits || c->is_href) return 0;
-    if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
     memcpy(out_logits, eng->io_scratch_host + eng->io_lo.logits_out_off,
            (size_t)eng->hw.vocab_size * sizeof(float));
     return 0;
@@ -23967,7 +23992,7 @@ static int engine_mtp_catchup_at(q4_engine_t *eng,
                     use_mtp_mrope = true;
                 }
             }
-            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
             q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
             cmd.opcode        = Q4_OP_MTP_CATCHUP;
             cmd.batch_k       = take;
@@ -24102,7 +24127,7 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
         if (!eng->engram || q4_engram_read_token_embd(eng->engram, &prev_token, 1, e_dst, NULL) != 0) {
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode           = Q4_OP_MTP_DRAFT;
         cmd.draft_steps      = 1u;
@@ -24125,7 +24150,7 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
             int32_t sp = (int32_t)mtp_pos + eng->vis_mrope_delta;
             if (sp < 0) sp = 0;
             p3[0] = p3[1] = p3[2] = sp;
-            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
             cmd.mrope_mode   = 1u;
             cmd.pos_3d_vaddr = eng->io_scratch_dsp + eng->io_lo.pos_3d_off;
             cmd.flags       |= Q4_STEP_FLAG_MROPE_3D;
@@ -24138,7 +24163,7 @@ int q4_engine_mtp_draft(q4_engine_t *eng,
             log_dsp_cmd_fail(eng, "Q4_OP_MTP_DRAFT", &cmd, prc, &cpl);
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
         memcpy(out_logits, eng->io_scratch_host + eng->io_lo.logits_out_off,
                (size_t)eng->hw.vocab_size * sizeof(float));
         return 0;
@@ -24384,9 +24409,7 @@ int q4_engine_set_df2_grammar_mask(q4_engine_t *eng,
     if (need_b > copy_b) {
         memset((uint8_t *)eng->df_gmask_host + copy_b, 0, need_b - copy_b);
     }
-    if (eng->df_gmask_fd >= 0 && !eng->cfg.no_dmabuf_sync) {
-        dmabuf_sync_dir(eng->df_gmask_fd, true);
-    }
+    fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->df_gmask_fd, true);
 #if !defined(Q4_CPU_REF) && defined(__ANDROID__) && defined(Q4_HAVE_FASTRPC_HDR) && defined(Q4_HAVE_DSP_STUB)
     if (eng->dsp_ring_active) q4_arm64_dsb_osh();
 #endif
@@ -24486,7 +24509,7 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
             float *op_init = (float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
             for (uint32_t i = 0; i < n_draft; i++) op_init[i] = 1.0f;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
 
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
@@ -24514,7 +24537,7 @@ int q4_engine_dflash2_draft_ex(q4_engine_t *eng,
             log_dsp_cmd_fail(eng, "Q4_OP_DFLASH2_DRAFT", &cmd, prc, &cpl);
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
         if (out_sel_tokens) {
             const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
             for (uint32_t i = 0; i < n_draft; i++) out_sel_tokens[i] = (int32_t)ot[i];
@@ -24665,7 +24688,7 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
             float *op_init = (float *)(eng->io_scratch_host + eng->io_lo.top16_vals_off);
             for (uint32_t i = 0u; i < n_draft; i++) op_init[i] = 1.0f;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
 
         q4_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
         cmd.opcode           = Q4_OP_DFLASH2_DRAFT;
@@ -24694,7 +24717,7 @@ int q4_engine_dflash2_draft_dual_anchor(q4_engine_t *eng,
             log_dsp_cmd_fail(eng, "Q4_OP_DFLASH2_DRAFT(DMTP)", &cmd, prc, &cpl);
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
         if (out_tail_tokens) {
             const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
             for (uint32_t i = 0u; i < n_tail; i++) out_tail_tokens[i] = (int32_t)ot[1u + i];
@@ -24950,9 +24973,7 @@ int q4_engine_dfly2_load_buffer(q4_engine_t *eng,
         if (eng->dfly2_alloc_bytes > q4dy_bytes) {
             memset(eng->dfly2_host + q4dy_bytes, 0, eng->dfly2_alloc_bytes - q4dy_bytes);
         }
-        if (!eng->cfg.no_dmabuf_sync && eng->dfly2_fd >= 0) {
-            dmabuf_sync_dir(eng->dfly2_fd, true);
-        }
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->dfly2_fd, true);
         q4_cmd_t cmd; q4_cpl_t cpl;
         memset(&cmd, 0, sizeof(cmd));
         memset(&cpl, 0, sizeof(cpl));
@@ -25061,8 +25082,8 @@ int q4_engine_dfly2_draft(q4_engine_t *eng,
             cmd.grammar_mask_vaddr = eng->df_gmask_active_va;
             if (eng->df_gmask_pos0_only) cmd.arg[7] |= Q4_DF2_ARG7_GMASK_POS0_ONLY;
         }
-        if (need_io_pre_sync && !eng->cfg.no_dmabuf_sync) {
-            dmabuf_sync_dir(eng->io_scratch_fd, true);
+        if (need_io_pre_sync) {
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
         }
 
         q4_cpl_t cpl; memset(&cpl, 0, sizeof(cpl));
@@ -25080,7 +25101,7 @@ int q4_engine_dfly2_draft(q4_engine_t *eng,
             nd_in == n_draft) {
             return 0;
         }
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, false);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, false);
         const uint32_t *ot = (const uint32_t *)(eng->io_scratch_host + eng->io_lo.out_tokens_off);
         for (uint32_t i = 0u; i < n_draft; i++) out_sel_tokens[i] = (int32_t)ot[i];
         if (out_sel_probs) {
@@ -25598,6 +25619,8 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
     if (req_top2 && ((cpl.flags & Q4_CPL_FLAG_DRAFT_TOP2) != 0u)) {
         if (!tr->no_dmabuf_sync && tr->sync_fd && tr->io_ctrl_fd >= 0) {
             tr->sync_fd(tr->ctx, tr->io_ctrl_fd, false);
+        } else {
+            q4_arm64_dsb_osh();
         }
         uint32_t max_n = (cpl.n_out < next_draft_steps) ? cpl.n_out : next_draft_steps;
         uint32_t nd_out = 0u;
@@ -25627,6 +25650,8 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
     /* Defensive fallback if a skeleton did not set Q4_CPL_FLAG_GREEDY_INLINE: sync 128 KiB io_ctrl_fd only */
     if (!tr->no_dmabuf_sync && tr->sync_fd && tr->io_ctrl_fd >= 0) {
         tr->sync_fd(tr->ctx, tr->io_ctrl_fd, false);
+    } else {
+        q4_arm64_dsb_osh();
     }
     uint32_t n = cpl.n_out;
     if (n > next_draft_steps) n = next_draft_steps;
@@ -25816,9 +25841,7 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
                                            ioc->anchor_embd_bf16) != 0) {
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync && eng->io_ctrl_fd >= 0) {
-            dmabuf_sync_dir(eng->io_ctrl_fd, true);
-        }
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, true);
 
         q4_cmd_t cmd;
         memset(&cmd, 0, sizeof(cmd));
@@ -25854,9 +25877,7 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
             return -1;
         }
         if ((cpl.flags & Q4_CPL_FLAG_DRAFT_TOP2) != 0u) {
-            if (!eng->cfg.no_dmabuf_sync && eng->io_ctrl_fd >= 0) {
-                dmabuf_sync_dir(eng->io_ctrl_fd, false);
-            }
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, false);
             uint32_t got_n = 0u;
             if (q4_io_ctrl_extract_draft_top2(ioc, n_draft, vocab,
                                               out_tok1, out_tok2, out_p1, out_p2, &got_n) &&
@@ -25868,9 +25889,7 @@ int q4_engine_dflash2_draft_top2(q4_engine_t *eng,
         /* Graceful fallback if DSP omitted Q4_CPL_FLAG_DRAFT_TOP2 */
         uint32_t got_n = 0u;
         if (!q4_cpl_extract_draft_inline(&cpl, n_draft, vocab, out_tok1, out_p1, &got_n)) {
-            if (!eng->cfg.no_dmabuf_sync && eng->io_ctrl_fd >= 0) {
-                dmabuf_sync_dir(eng->io_ctrl_fd, false);
-            }
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, false);
             for (uint32_t i = 0u; i < n_draft; i++) {
                 out_tok1[i] = (int32_t)ioc->out_tokens[i];
                 if (out_p1) out_p1[i] = 1.0f;
@@ -25972,9 +25991,7 @@ int q4_engine_dflash2_draft_astra(q4_engine_t *eng,
                                            ioc->anchor_embd_bf16) != 0) {
             return -1;
         }
-        if (!eng->cfg.no_dmabuf_sync && eng->io_ctrl_fd >= 0) {
-            dmabuf_sync_dir(eng->io_ctrl_fd, true);
-        }
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_ctrl_fd, true);
 
         q4_cmd_t cmd;
         memset(&cmd, 0, sizeof(cmd));
@@ -26475,9 +26492,12 @@ int q4_engine_dflash2_commit_and_draft_astra_end(q4_engine_t *eng,
     async_op->in_flight = false;
     q4_cpl_t cpl;
     memset(&cpl, 0, sizeof(cpl));
+    /* Wave C1 [P1-1a]: ALWAYS drain the already-submitted OP=19 completion (ignore_abort=true)
+     * so client disconnect/abort during overlapped cb() never orphans a completion on the SPSC
+     * ring, never latches ring->abort_miss_wait=1, and keeps kv_pos/dflash2_kv_pos coherent! */
     int prc = eng_ring_wait_async(eng, async_op->ring_seq, async_op->cmd.opcode,
                                   async_op->ring_t0_ns, async_op->ring_owned_adpf,
-                                  &cpl, 60000u);
+                                  &cpl, 60000u, true);
 
     if (prc == Q4_ERR_BAD_OPCODE || cpl.status == Q4_ERR_BAD_OPCODE) {
         eng->spec_fused_unsupported = true;
@@ -27152,7 +27172,7 @@ int q4_engine_dsp_set_df2_frspec(q4_engine_t *eng,
             const size_t copy_b = (size_t)n_extra * sizeof(uint32_t);
             if (copy_b > 256u * 1024u) return -1; /* Guaranteed <= 22,144 B for 5536 slots */
             memcpy(eng->io_scratch_host + eng->io_lo.dump_off, extra_ids, copy_b);
-            if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+            fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
             q4_arm64_dsb_osh();
             extra_va = eng->io_scratch_dsp + eng->io_lo.dump_off;
         }
@@ -28047,7 +28067,7 @@ int q4_engine_sync_moe_policy_dsp(q4_engine_t *eng) {
         q4_moe_policy_desc_t desc;
         eng_moe_fill_policy_desc(eng, &desc, q4ac_va, q4ac_b);
         memcpy(eng->io_scratch_host + eng->io_lo.dump_off, &desc, sizeof(desc));
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(eng->io_scratch_fd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, eng->io_scratch_fd, true);
         q4_arm64_dsb_osh();
 
         const uint64_t desc_va = eng->io_scratch_dsp + eng->io_lo.dump_off;
@@ -28175,7 +28195,7 @@ static bool eng_moe_policy_needs_token_flags(const q4_engine_t *eng) {
     if (!eng || eng_moe_is_full_resident(eng)) return false;
     if (atomic_load_explicit(&eng->ace_skip_enabled, memory_order_acquire)) return true;
     if (eng->cecar_cfg.mode != Q4_CECAR_OFF) return true;
-    if (eng->ecache) {
+    if (eng->ecache && !(eng->cecar_host_only_auto && eng->cecar_cfg.mode == Q4_CECAR_OFF)) {
         q4_cecar_cfg_t ec_cfg;
         q4_ecache_get_cecar_cfg(eng->ecache, &ec_cfg);
         if (ec_cfg.mode != Q4_CECAR_OFF) return true;
@@ -28889,7 +28909,7 @@ int q4_engine_agent_slot_alloc(q4_engine_t *eng,
                                           (uint64_t)total_b, false, rfd, sva, NULL);
         }
         memset(rp, 0, total_b);
-        if (!eng->cfg.no_dmabuf_sync) dmabuf_sync_dir(rfd, true);
+        fb_sync_or_dsb(eng->cfg.no_dmabuf_sync, rfd, true);
         host_p = (uint8_t *)rp;
         dsp_va = (uint64_t)sva;
         fd     = rfd;

@@ -5062,6 +5062,9 @@ typedef struct q4_spec_async_op19 {
 } q4_spec_async_op19_t;
 
 bool         q4_engine_dflash2_commit_and_draft_astra_can_async(const q4_engine_t *eng);
+bool         q4_engine_is_dsp_quiescent(q4_engine_t *eng);
+void         q4_engine_set_deferred_shrink_pending(q4_engine_t *eng, bool pending);
+bool         q4_engine_has_deferred_shrink_pending(const q4_engine_t *eng);
 int          q4_engine_dflash2_commit_and_draft_astra_begin(q4_engine_t *eng,
                                                             uint32_t n_keep,
                                                             uint32_t verify_k,

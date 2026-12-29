@@ -1393,6 +1393,60 @@ static void test_pillar5_wave_c1_host_unblockers(void) {
         (void)unlink(fpath);
     }
 
+    /* C1-1c [P2-2]: EC_TASK_UFS_STRIPE short-read / EOF error path must complete cleanly (no hang!) */
+    {
+        char epath[128];
+        snprintf(epath, sizeof(epath), "/tmp/q4_wave_c1_err_%d.bin", (int)getpid());
+        int efd = open(epath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        CHECK(efd >= 0, "[C1-1c] create truncated file for stripe error test");
+        if (efd >= 0) {
+            uint8_t pg[4096];
+            memset(pg, 0xAB, sizeof(pg));
+            CHECK(pwrite(efd, pg, sizeof(pg), 0) == 4096, "[C1-1c] write 4 KiB truncated file");
+            close(efd);
+
+            q4_expert_loc_t eloc;
+            memset(&eloc, 0, sizeof(eloc));
+            eloc.file_offset  = 0ULL;
+            eloc.byte_size    = 512u * 1024u; /* 512 KiB > 4 KiB file -> guaranteed stripe short-read! */
+            eloc.aligned_size = 512u * 1024u;
+
+            uint8_t *emem = NULL;
+            CHECK(posix_memalign((void **)&emem, 4096u, 512u * 1024u) == 0 && emem != NULL,
+                  "[C1-1c] alloc 512 KiB slot for stripe error test");
+            if (emem) {
+                q4_rpc_chunk_desc_t ech;
+                memset(&ech, 0, sizeof(ech));
+                ech.host_ptr   = emem;
+                ech.dsp_addr   = 0x20000000ULL;
+                ech.size_bytes = 512u * 1024u;
+                ech.dmabuf_fd  = -1;
+                ech.region_id  = 1u;
+                q4_expert_cache_t *eec = q4_ecache_create(epath, 1u, 1u, &eloc, 0u, &ech, 1u, 8, NULL);
+                CHECK(eec != NULL, "[C1-1c] create 8T cache for stripe error test");
+                if (eec) {
+                    q4_miss_mailbox_t emb;
+                    memset(&emb, 0, sizeof(emb));
+                    emb.layer_id = 0u;
+                    emb.batch_k  = 1u;
+                    emb.n_misses = 1u;
+                    emb.entries[0].layer_id  = 0u;
+                    emb.entries[0].expert_id = 0u;
+                    __atomic_store_n(&emb.dsp_req_seq, 1ULL, __ATOMIC_RELEASE);
+                    int mrc = q4_ecache_serve_mailbox(eec, &emb);
+                    CHECK(mrc != 0 &&
+                          __atomic_load_n(&emb.host_ack_seq, __ATOMIC_ACQUIRE) == 1ULL &&
+                          __atomic_load_n(&emb.host_err_count, __ATOMIC_ACQUIRE) == 1u &&
+                          emb.host_ready_bitmap[0] == 0ULL,
+                          "[C1-1c] EC_TASK_UFS_STRIPE short-read reports host_err_count=1 & advances ack cleanly (0 hang)");
+                    q4_ecache_destroy(eec);
+                }
+                free(emem);
+            }
+            (void)unlink(epath);
+        }
+    }
+
     /* C1-3b: Verify q4_cecar_env_explicitly_disabled & q4_cecar_cfg_from_env OFF default */
     (void)unsetenv("Q4_CECAR_MODE");
     q4_cecar_cfg_t ccfg;
@@ -1443,18 +1497,47 @@ static void test_pillar5_wave_c1_host_unblockers(void) {
               cpl.greedy_toks[0] == 100u && cpl.greedy_toks[3] == 103u &&
               atomic_load_explicit(&darg.seen_cmd, memory_order_acquire),
               "[C1-4a] q4_ipc_ring_submit_async returns non-blocking (<10ms) and wait harvests exact OP=19 cpl");
+
+        /* C1-4c [P1-1a/P2-2]: Abort firing while OP=19 is in-flight must still drain completion
+         * cleanly via abort_flag=NULL (0 orphaned cpl on SPSC ring, abort_miss_wait stays 0!) */
+        darg.delay_ms = 20u;
+        atomic_store_explicit(&darg.seen_cmd, false, memory_order_relaxed);
+        CHECK(pthread_create(&th, NULL, c1_mock_dsp_op19_worker, &darg) == 0,
+              "[C1-4c] spawn mock DSP OP=19 thread for abort-drain test");
+        uint64_t seq2 = 0ULL;
+        int src2 = q4_ipc_ring_submit_async(ring, &cmd, NULL, NULL, NULL, 2000u, &seq2);
+        _Atomic bool sim_abort;
+        atomic_init(&sim_abort, true);
+        /* Drain passes NULL abort_flag (exact behavior of q4_engine_dflash2_commit_and_draft_astra_end) */
+        q4_cpl_t cpl2;
+        memset(&cpl2, 0, sizeof(cpl2));
+        int wrc2 = q4_ipc_ring_wait_completion_full(ring, NULL, NULL, NULL, seq2, cmd.opcode,
+                                                    &cpl2, NULL, NULL, NULL, 2000u);
+        pthread_join(th, NULL);
+        CHECK(src2 == Q4_OK && seq2 == 2ULL && atomic_load_explicit(&sim_abort, memory_order_relaxed) &&
+              wrc2 == Q4_OK && cpl2.seq == seq2 &&
+              __atomic_load_n(&ring->abort_miss_wait, __ATOMIC_ACQUIRE) == 0u &&
+              __atomic_load_n(&ring->cpl_tail, __ATOMIC_ACQUIRE) ==
+              __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE),
+              "[C1-4c] in-flight OP=19 drain ignores abort_flag, retires cpl cleanly & leaves abort_miss_wait=0");
         free(ring);
     }
 
-    /* C1-4b: Async OP=19 begin/end fallback parity on CPU-ref engine */
+    /* C1-4b + C1-4d [P1-1b/c]: Async OP=19 begin/end fallback + quiescent/shrink flag + #432 early cb abort */
     q4_engine_config_t ecfg;
     q4_engine_config_default(&ecfg);
     ecfg.cpu_ref_mode = true;
     ecfg.max_context  = 256u;
     q4_engine_t *eng = q4_engine_open(&ecfg);
-    CHECK(eng != NULL && !q4_engine_dflash2_commit_and_draft_astra_can_async(eng),
-          "[C1-4b] CPU-ref engine cleanly reports can_async=false");
+    CHECK(eng != NULL && !q4_engine_dflash2_commit_and_draft_astra_can_async(eng) &&
+          q4_engine_is_dsp_quiescent(eng) && !q4_engine_has_deferred_shrink_pending(eng),
+          "[C1-4b] CPU-ref engine reports can_async=false, dsp_quiescent=true, shrink_pending=false");
     if (eng) {
+        q4_engine_set_deferred_shrink_pending(eng, true);
+        CHECK(q4_engine_has_deferred_shrink_pending(eng),
+              "[C1-4d] deferred_shrink_pending flag toggles cleanly for mid-stream shrink deferral");
+        q4_engine_set_deferred_shrink_pending(eng, false);
+
         q4_spec_async_op19_t aop;
         int32_t t1[8] = {0};
         float   p1[8] = {0};

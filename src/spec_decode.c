@@ -5788,8 +5788,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
         const int32_t *accepted_seq = used_tree_verify ? tree_win.accepted_toks : drafts;
         uint32_t emitted_drafts = 0u;
         bool tlb_cut_batch = false;
+        /* Wave C1 [P1-1b/c]: Emit accepted draft tokens BEFORE OP=19 so #432 n_keep stop/abort
+         * accounting is 100% exact on early cb() abort/yield/disconnect, and defer ONLY the bonus
+         * next_tok (which OP=19 does NOT commit to trunk GDN/QSA) + timings + SSE behind OP=19!
+         * Also yield to synchronous quiescent emit whenever a deferred elastic shrink is pending. */
         const bool defer_emit_for_op19 = (use_nomut && use_fused_spec_cycle &&
                                           !gp.want_logprobs &&
+                                          !q4_engine_has_deferred_shrink_pending(eng) &&
                                           q4_engine_dflash2_commit_and_draft_astra_can_async(eng));
         spec_pending_emit_t pend_emit[Q4_MAX_VERIFY_K + 1u];
         uint32_t n_pend_emit = 0u;
@@ -5797,11 +5802,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             uint32_t prev_gen = n_gen;
             bool is_eos_draft = (!gp.ignore_eos && q4_tok_is_stop(tok, accepted_seq[d]));
             if (!is_eos_draft) spec_accepted++;
-            if (defer_emit_for_op19) {
-                STAGE_VERIFIED_TOKEN(accepted_seq[d]);
-            } else {
-                EMIT_VERIFIED_TOKEN(accepted_seq[d], target_logits + (size_t)d * vocab);
-            }
+            EMIT_VERIFIED_TOKEN(accepted_seq[d], target_logits + (size_t)d * vocab);
             if (n_gen > prev_gen) emitted_drafts++;
             if (q4_tlb_should_inject_close(&tlb)) {
                 tlb_cut_batch = true;
@@ -6179,7 +6180,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     &pf_got, &pf_got_top2, &pf_got_astra, &used_fused);
             }
             if (op19_rc != 0) {
-                reason = Q4_FINISH_ERROR; break;
+                if (reason != Q4_FINISH_ABORT) reason = Q4_FINISH_ERROR;
+                break;
             }
             double fuse_ms = (double)(q4_now_ns() - t_fuse0) * 1e-6;
             if (!finished && next_dn > 0u && pf_got > 0u) {
