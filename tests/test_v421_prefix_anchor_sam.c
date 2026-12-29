@@ -565,6 +565,66 @@ static void test_suite5_dasc_and_quran_latch(void) {
     q4_prefix_state_free(&orig);
     q4_prefix_state_free(&q_ref);
     q4_pda_destroy(pda);
+
+    /* R2 [P1-1] + [P2-1] regression: dynamically attach DASC profile after create,
+     * save pruned DASC TURN_END into rolling ring, then engage strict_quran_mode ->
+     * expand_to_fp32=true MUST reject the pruned rolling-ring checkpoint fail-closed! */
+    {
+        q4_pda_cfg_t rcfg;
+        q4_pda_cfg_default(&rcfg);
+        rcfg.enable_dasc_compaction = true;
+        rcfg.strict_quran_mode      = false;
+        q4_prefix_dual_anchor_t *rpda = q4_pda_create(&rcfg, NULL, NULL);
+        CHECK(rpda != NULL, "R2 [P2-1] create DASC coordinator with deferred profile");
+        q4_pda_set_dasc_profile(rpda, &prof);
+
+        q4_prefix_state_t rmv = make_mock_state(200u, 512u, n_gdn_f, 0x991ULL);
+        CHECK(q4_pda_save_anchor_move(rpda, fp, 3ULL, 0ULL, prompt, 200u,
+                                      Q4_PDA_ANCHOR_TURN_END, false, NULL, &rmv) == Q4_PDA_OK,
+              "R2 [P2-1] save pruned DASC TURN_END into rolling ring after deferred profile attach");
+        q4_pda_stats_t rps;
+        q4_pda_get_stats(rpda, &rps);
+        CHECK(rps.total_dasc_bytes_saved > (n_gdn_f * sizeof(float)) / 2u,
+              "R2 [P2-1] deferred profile enabled rolling-ring DASC compaction");
+
+        /* Normal mode restores expanded FP32 */
+        q4_prefix_state_t rrst;
+        q4_pda_restore_info_t rinfo;
+        CHECK(q4_pda_restore_best(rpda, fp, 3ULL, 0ULL, prompt, 256u, 0u, false, NULL, true,
+                                  &rrst, &rinfo) == 1 &&
+              rinfo.source == Q4_PDA_SRC_GDN_RING && rinfo.expanded_from_dasc,
+              "R2 [P1-1] rolling-ring pruned DASC hits when strict_quran_mode=false");
+        q4_prefix_state_free(&rrst);
+
+        /* Strict Quran mode MUST reject pruned DASC ring slot even with expand_to_fp32=true! */
+        q4_pda_set_strict_quran_mode(rpda, true);
+        CHECK(q4_pda_restore_best(rpda, fp, 3ULL, 0ULL, prompt, 256u, 0u, false, NULL, true,
+                                  &rrst, &rinfo) == 0,
+              "R2 [P1-1] strict_quran_mode rejects pruned rolling-ring DASC with expand_to_fp32=true");
+        q4_pda_destroy(rpda);
+    }
+
+    /* R2 [P2-2] regression: Q4_PDA_ERR_BUDGET after DASC compaction MUST leave *io_state unmutated */
+    {
+        q4_pda_cfg_t bcfg;
+        q4_pda_cfg_default(&bcfg);
+        bcfg.enable_dasc_compaction = true;
+        bcfg.strict_quran_mode      = false;
+        bcfg.ram_cap_bytes          = 1024ULL; /* smaller than compacted DASC state (~8 KiB) */
+        q4_prefix_dual_anchor_t *bpda = q4_pda_create(&bcfg, &prof, NULL);
+        CHECK(bpda != NULL, "R2 [P2-2] create tight-budget DASC coordinator");
+
+        q4_prefix_state_t bref = make_mock_state(128u, 512u, n_gdn_f, 0x554ULL);
+        q4_prefix_state_t bmv  = make_mock_state(128u, 512u, n_gdn_f, 0x554ULL);
+        CHECK(q4_pda_save_anchor_move(bpda, fp, 4ULL, 0ULL, prompt, 128u,
+                                      Q4_PDA_ANCHOR_SYS_TOOLS, false, NULL, &bmv) == Q4_PDA_ERR_BUDGET,
+              "R2 [P2-2] tight ram_cap_bytes returns Q4_PDA_ERR_BUDGET");
+        CHECK(bmv.gdn_state_dtype == 0u && states_byte_equal(&bmv, &bref),
+              "R2 [P2-2] caller io_state 100% unmutated on Q4_PDA_ERR_BUDGET");
+        q4_prefix_state_free(&bmv);
+        q4_prefix_state_free(&bref);
+        q4_pda_destroy(bpda);
+    }
 }
 
 /* =========================================================================
@@ -762,6 +822,15 @@ static void test_suite7_disk_spill_and_corruption(void) {
     q4_pda_stats_t s3;
     q4_pda_get_stats(pda3, &s3);
     CHECK(s3.corrupt_spill_rejections >= 1ULL, "corrupt_spill_rejections telemetry incremented");
+    /* R2 [P1-2] regression: corrupt spill files invalidated during restore are unlinked
+     * and compacted out of total_spill_bytes & spill_files_tracked (0 phantom bytes!).
+     * Trigger restore for Model B too so all 3 payload-corrupt files are swept. */
+    CHECK(q4_pda_restore_best(pda3, fp_b, 1ULL, 0ULL, prompt, 300u, 0u, false, NULL, true,
+                              &rst, &info) == 0,
+          "R2 [P1-2] Model B corrupt payload file also rejected fail-closed");
+    q4_pda_get_stats(pda3, &s3);
+    CHECK(s3.total_spill_bytes == 0ULL && s3.spill_files_tracked == 0u,
+          "R2 [P1-2] corrupt spill invalidation compacts total_spill_bytes=0 & spill_files_tracked=0");
     q4_pda_destroy(pda3);
 
     /* Bounded max_spill_bytes LRU eviction: must preserve P_sys+tools and evict P_end first */
@@ -932,6 +1001,16 @@ static void test_suite9_sam_hkv_hint_extraction(void) {
           !h_local.active, "local-window match does not waste cold pin");
     CHECK(q4_sam_hkv_extract_hint_raw(NULL, 4090u, 3u, CTX_LEN, 0u, 64u, &h_short) == Q4_PDA_OK &&
           !h_short.active, "match_len=3 < 4 does not pin");
+
+    /* R2 [P2-3] regression: ctx_len == UINT32_MAX with local_window_tokens == 0 & total_r4_blocks_opt == 0
+     * must not wrap 32-bit max_r4 to 0! */
+    q4_sam_hkv_cfg_t big_cfg;
+    q4_sam_hkv_cfg_default(&big_cfg);
+    big_cfg.local_window_tokens = 0u;
+    q4_sam_hkv_hint_t h_big;
+    CHECK(q4_sam_hkv_extract_hint_raw(&big_cfg, 4091u, 9u, UINT32_MAX, 0u, 64u, &h_big) == Q4_PDA_OK &&
+          h_big.active && h_big.n_pages == 2u && h_big.page_ids[0] == 63u && h_big.page_ids[1] == 64u,
+          "R2 [P2-3] UINT32_MAX ctx_len with local_window=0 computes max_r4 in u64 without wrap");
 
     /* Page-list merge helper: ensures {63, 64} present, <= topk, zero duplicates */
     uint32_t pages[8] = { 10u, 20u, 30u, 63u, 40u, 50u, 60u, 70u };

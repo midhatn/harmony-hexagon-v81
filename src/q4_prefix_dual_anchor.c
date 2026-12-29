@@ -176,11 +176,11 @@ static bool pda_state_total_bytes(const q4_prefix_state_t *st, uint32_t n_tokens
 
 static bool pda_state_validate_ptrs(const q4_prefix_state_t *st) {
     if (!st) return false;
-    if (st->kv_bytes       > 0ULL && !st->kv_data)       return false;
-    if (st->gdn_s_bytes    > 0ULL && !st->gdn_s_data)    return false;
-    if (st->gdn_conv_bytes > 0ULL && !st->gdn_conv_data) return false;
-    if (st->ple_conv_bytes > 0ULL && !st->ple_conv_data) return false;
-    if (st->aux_bytes      > 0ULL && !st->aux_data)      return false;
+    if (st->kv_bytes       > 0ULL && (!st->kv_data       || !pda_u64_fits_size(st->kv_bytes)))       return false;
+    if (st->gdn_s_bytes    > 0ULL && (!st->gdn_s_data    || !pda_u64_fits_size(st->gdn_s_bytes)))    return false;
+    if (st->gdn_conv_bytes > 0ULL && (!st->gdn_conv_data || !pda_u64_fits_size(st->gdn_conv_bytes))) return false;
+    if (st->ple_conv_bytes > 0ULL && (!st->ple_conv_data || !pda_u64_fits_size(st->ple_conv_bytes))) return false;
+    if (st->aux_bytes      > 0ULL && (!st->aux_data      || !pda_u64_fits_size(st->aux_bytes)))      return false;
     return true;
 }
 
@@ -844,6 +844,35 @@ static bool pda_filename_is_spill(const char *name) {
     return true;
 }
 
+static void pda_spill_compact_invalid_locked(q4_prefix_dual_anchor_t *pda) {
+    if (!pda || pda->n_spill_entries == 0u) return;
+    uint32_t write_idx = 0u;
+    const uint32_t old_n = pda->n_spill_entries;
+    for (uint32_t i = 0u; i < old_n; ++i) {
+        if (!pda->spill_entries[i].valid) {
+            if (pda->spill_entries[i].path[0] != '\0') {
+                (void)unlink(pda->spill_entries[i].path);
+            }
+            if (pda->total_spill_bytes >= pda->spill_entries[i].file_bytes) {
+                pda->total_spill_bytes -= pda->spill_entries[i].file_bytes;
+            } else {
+                pda->total_spill_bytes = 0ULL;
+            }
+            continue;
+        }
+        if (write_idx != i) {
+            pda->spill_entries[write_idx] = pda->spill_entries[i];
+        }
+        write_idx++;
+    }
+    if (write_idx < old_n) {
+        memset(&pda->spill_entries[write_idx], 0,
+               (size_t)(old_n - write_idx) * sizeof(pda->spill_entries[0]));
+        pda->n_spill_entries = write_idx;
+        pda_sync_stats_locked(pda);
+    }
+}
+
 static void pda_spill_evict_locked(q4_prefix_dual_anchor_t *pda, const char *keep_path_opt) {
     if (!pda || pda->cfg.max_spill_bytes == 0ULL) return;
     while (pda->total_spill_bytes > pda->cfg.max_spill_bytes && pda->n_spill_entries > 0u) {
@@ -1452,11 +1481,11 @@ q4_prefix_dual_anchor_t *q4_pda_create(const q4_pda_cfg_t *cfg_in,
     rcfg.max_slots       = cfg.ring_max_slots;
     rcfg.tail_backoff    = cfg.tail_backoff;
     rcfg.pin_system_slot = true;
-    rcfg.compact_dasc    = (!cfg.strict_quran_mode && cfg.enable_dasc_compaction && pda->has_dasc_profile);
+    rcfg.compact_dasc    = cfg.enable_dasc_compaction;
     rcfg.ram_cap_bytes   = cfg.ram_cap_bytes;
 
-    pda->ring = q4_gdn_ckpt_ring_create(&rcfg,
-                                        rcfg.compact_dasc ? &pda->dasc_profile : NULL);
+    pda->ring = q4_gdn_ckpt_ring_create(
+        &rcfg, pda_can_compact_dasc_locked(pda) ? &pda->dasc_profile : NULL);
     if (!pda->ring) {
         pthread_mutex_destroy(&pda->mu);
         free(pda);
@@ -1552,8 +1581,10 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
     if (!tok_cp) return Q4_PDA_ERR_OOM;
     memcpy(tok_cp, tokens, (size_t)n_tokens * sizeof(int32_t));
 
-    /* Optional DASC compaction on a safe working state (never mutates caller on failure!) */
+    /* Optional DASC compaction into a separate buffer so *io_state is NEVER mutated on error! */
     q4_prefix_state_t staged = *io_state;
+    uint8_t *packed_dasc = NULL;
+    uint64_t packed_dasc_bytes = 0ULL;
     bool dasc_applied = false;
     uint64_t dasc_saved = 0ULL;
 
@@ -1577,12 +1608,10 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
                                           &pda->dasc_profile,
                                           packed, packed_need, &out_b, &dstats) == 0 &&
                         out_b > 0u && out_b < staged.gdn_s_bytes) {
-                        free(staged.gdn_s_data);
-                        staged.gdn_s_data      = packed;
-                        staged.gdn_s_bytes     = (uint64_t)out_b;
-                        staged.gdn_state_dtype = Q4_GDN_STATE_DTYPE_DASC;
-                        dasc_applied           = true;
-                        dasc_saved             = dstats.bytes_saved;
+                        packed_dasc       = packed;
+                        packed_dasc_bytes = (uint64_t)out_b;
+                        dasc_applied      = true;
+                        dasc_saved        = dstats.bytes_saved;
                     } else {
                         free(packed);
                     }
@@ -1591,17 +1620,31 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
         }
     }
 
+    q4_prefix_state_t sized_view = staged;
+    if (dasc_applied) {
+        sized_view.gdn_s_data      = packed_dasc;
+        sized_view.gdn_s_bytes     = packed_dasc_bytes;
+        sized_view.gdn_state_dtype = Q4_GDN_STATE_DTYPE_DASC;
+    }
+
     uint64_t final_bytes = 0ULL;
-    if (!pda_state_total_bytes(&staged, n_tokens, &final_bytes)) {
-        /* If DASC already replaced gdn_s_data, update caller pointer before returning err */
-        *io_state = staged;
+    if (!pda_state_total_bytes(&sized_view, n_tokens, &final_bytes)) {
+        free(packed_dasc);
         free(tok_cp);
         return Q4_PDA_ERR_OVERFLOW;
     }
     if (pda->cfg.ram_cap_bytes > 0ULL && final_bytes > pda->cfg.ram_cap_bytes) {
-        *io_state = staged;
+        free(packed_dasc);
         free(tok_cp);
         return Q4_PDA_ERR_BUDGET;
+    }
+
+    /* Committed: safe to replace gdn_s_data with DASC-compacted buffer */
+    if (dasc_applied) {
+        free(staged.gdn_s_data);
+        staged.gdn_s_data      = packed_dasc;
+        staged.gdn_s_bytes     = packed_dasc_bytes;
+        staged.gdn_state_dtype = Q4_GDN_STATE_DTYPE_DASC;
     }
 
     /* Check for exact in-place update or empty slot, else LRU victim */
@@ -1631,15 +1674,44 @@ static int pda_save_into_bank_locked(q4_prefix_dual_anchor_t *pda,
         }
     }
 
-    /* Evict oldest other slots if ram_cap_bytes would be exceeded */
+    /* Evict oldest other slots if combined RAM (sys_bank + media_bank + ring) exceeds ram_cap_bytes */
     if (pda->cfg.ram_cap_bytes > 0ULL) {
+        pda_mem_slot_t *other_bank = (bank == pda->sys_bank) ? pda->media_bank : pda->sys_bank;
+        const uint32_t other_cap   = (bank == pda->sys_bank) ? Q4_PDA_MAX_SYS_SLOTS : pda->cfg.max_sys_slots;
+        q4_gdn_ckpt_ring_stats_t rstats;
+        memset(&rstats, 0, sizeof(rstats));
+        if (pda->ring) q4_gdn_ckpt_ring_get_stats(pda->ring, &rstats);
+
         for (;;) {
-            uint64_t used = 0ULL;
+            uint64_t used_bank = 0ULL;
             for (uint32_t i = 0u; i < max_slots; ++i) {
-                if (bank[i].valid && (int)i != target) used += bank[i].ram_bytes;
+                if (bank[i].valid && (int)i != target) used_bank += bank[i].ram_bytes;
             }
-            if (used + final_bytes <= pda->cfg.ram_cap_bytes) break;
+            const uint64_t used_other = pda_bank_ram_bytes_locked(other_bank, other_cap);
+            uint64_t total_needed = 0ULL;
+            if (!pda_u64_add_checked(used_bank, used_other, &total_needed) ||
+                !pda_u64_add_checked(total_needed, rstats.total_ram_bytes, &total_needed) ||
+                !pda_u64_add_checked(total_needed, final_bytes, &total_needed)) {
+                total_needed = UINT64_MAX;
+            }
+            if (total_needed <= pda->cfg.ram_cap_bytes) break;
+
+            /* Prefer evicting non-sys media_bank slots first when saving into sys_bank,
+             * then oldest non-target slot in the active bank. */
             int ev = -1;
+            if (bank == pda->sys_bank) {
+                uint64_t oldest_m = UINT64_MAX;
+                for (uint32_t i = 0u; i < other_cap; ++i) {
+                    if (other_bank[i].valid && other_bank[i].lru_seq < oldest_m) {
+                        oldest_m = other_bank[i].lru_seq;
+                        ev       = (int)i;
+                    }
+                }
+                if (ev >= 0) {
+                    pda_mem_slot_clear(&other_bank[(uint32_t)ev]);
+                    continue;
+                }
+            }
             uint64_t oldest = UINT64_MAX;
             for (uint32_t i = 0u; i < max_slots; ++i) {
                 if (bank[i].valid && (int)i != target && bank[i].lru_seq < oldest) {
@@ -1953,12 +2025,22 @@ int q4_pda_restore_best(q4_prefix_dual_anchor_t *pda,
     pthread_mutex_lock(&pda->mu);
     if (!has_media && pda->ring) {
         const uint64_t eff_epoch = pda_mix_epochs(owner_epoch, fold_epoch);
+        /* Under strict_quran_mode, defer FP32 expansion until AFTER checking DASC header
+         * for pruned heads (ring expand resets gdn_state_dtype to 0u). */
+        const bool ring_expand = (expand_to_fp32 && !pda->cfg.strict_quran_mode);
         int rrc = q4_gdn_ckpt_ring_restore_best(pda->ring, model_fp_sha256, eff_epoch,
                                                 prompt_ids, n_prompt, cap_len, false,
-                                                expand_to_fp32, &ring_st, &ring_meta);
+                                                ring_expand, &ring_st, &ring_meta);
         if (rrc == 1) {
             if (pda->cfg.strict_quran_mode && pda_dasc_has_pruned_heads(&ring_st)) {
                 q4_prefix_state_free(&ring_st);
+            } else if (expand_to_fp32 && !ring_expand &&
+                       ring_st.gdn_state_dtype == Q4_GDN_STATE_DTYPE_DASC) {
+                if (q4_dasc_expand_prefix_state(&ring_st, NULL) != 0) {
+                    q4_prefix_state_free(&ring_st);
+                } else {
+                    have_ring_hit = true;
+                }
             } else {
                 have_ring_hit = true;
             }
@@ -1997,6 +2079,7 @@ int q4_pda_restore_best(q4_prefix_dual_anchor_t *pda,
          * the longest exact token-verified match is found (never stops on unrelated-chat miss). */
         bool spill_tried[Q4_PDA_SPILL_MAX_ENTRIES];
         memset(spill_tried, 0, sizeof(spill_tried));
+        bool saw_corrupt = false;
         for (;;) {
             int cand = -1;
             uint32_t cand_len = best_ram_len;
@@ -2032,7 +2115,11 @@ int q4_pda_restore_best(q4_prefix_dual_anchor_t *pda,
             if (was_corrupt) {
                 pda->stats.corrupt_spill_rejections++;
                 pda->spill_entries[(uint32_t)cand].valid = false;
+                saw_corrupt = true;
             }
+        }
+        if (saw_corrupt) {
+            pda_spill_compact_invalid_locked(pda);
         }
     }
 
@@ -2305,9 +2392,11 @@ int q4_sam_hkv_extract_hint_raw(const q4_sam_hkv_cfg_t *cfg_opt,
 
     /* Derive exact R=4 QSA indexer block IDs covering [match_end_pos .. pos1]
      * (plus boundary blocks of the 1..2 pinned pages up to cfg.max_pin_r4_blocks). */
-    const uint32_t max_r4 = (total_r4_blocks_opt > 0u)
-                          ? total_r4_blocks_opt
-                          : ((cold_limit + Q4_FA_IDX_R_BLOCK - 1u) / Q4_FA_IDX_R_BLOCK);
+    const uint64_t max_r4_u64 = (total_r4_blocks_opt > 0u)
+                              ? (uint64_t)total_r4_blocks_opt
+                              : (((uint64_t)cold_limit + (uint64_t)Q4_FA_IDX_R_BLOCK - 1ULL) /
+                                 (uint64_t)Q4_FA_IDX_R_BLOCK);
+    const uint32_t max_r4 = (max_r4_u64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)max_r4_u64;
     if (max_r4 == 0u) {
         out_hint->n_pages = 0u;
         return Q4_PDA_OK;
