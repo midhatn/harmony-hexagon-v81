@@ -591,6 +591,11 @@ static inline uint16_t qsa_f32_to_f16_down(float x, uint32_t *out_nf) {
             h = 0xFC00u;
         }
     }
+    /* Avoid FP16 subnormals (|x| < 2^-14): Hexagon HVX Q6_Wqf32_vmpy_VhfVhf flushes
+     * subnormals to 0.0f (NG-ISA-11b), which would break Quest outward soundness. */
+    if ((h & 0x7FFFu) != 0u && (h & 0x7C00u) == 0u) {
+        h = (h & 0x8000u) ? 0x8400u : 0x0000u;
+    }
     return h;
 }
 
@@ -615,6 +620,10 @@ static inline uint16_t qsa_f32_to_f16_up(float x, uint32_t *out_nf) {
         } else {
             h = (uint16_t)(h - 1u);
         }
+    }
+    /* Avoid FP16 subnormals (|x| < 2^-14): snap outward to +2^-14 / 0.0f for HVX FTZ safety. */
+    if ((h & 0x7FFFu) != 0u && (h & 0x7C00u) == 0u) {
+        h = (h & 0x8000u) ? 0x0000u : 0x0400u;
     }
     return h;
 }
@@ -751,12 +760,18 @@ static __attribute__((noinline)) void qsa_quest_build_page_f16(
 static void qsa_quest_invalidate_all(void) {
     qsa_quest_lock_acquire();
     for (uint32_t i = 0u; i < QSA_QUEST_SLOTS; i++) {
-        if (g_qsa_quest_slots[i].pin_cnt == 0u) {
-            g_qsa_quest_slots[i].valid_pages = 0u;
-            g_qsa_quest_slots[i].dirty       = 0u;
-            g_qsa_quest_slots[i].kb_ptr      = NULL;
+        qsa_quest_slot_t *s = &g_qsa_quest_slots[i];
+        if (s->pin_cnt == 0u) {
+            free(s->pages);
+            s->pages       = NULL;
+            s->cap_pages   = 0u;
+            s->valid_pages = 0u;
+            s->dirty       = 0u;
+            s->ix_key      = NULL;
+            s->kb_ptr      = NULL;
+            s->fp0         = 0ULL;
         } else {
-            g_qsa_quest_slots[i].dirty = 1u;
+            s->dirty = 1u;
         }
     }
     qsa_quest_lock_release();
@@ -867,9 +882,14 @@ static inline void qsa_quest_unpin(const qsa_quest_slot_t *sl_c) {
     qsa_quest_lock_acquire();
     if (sl->pin_cnt > 0u) sl->pin_cnt--;
     if (sl->pin_cnt == 0u && sl->dirty) {
+        free(sl->pages);
+        sl->pages       = NULL;
+        sl->cap_pages   = 0u;
         sl->valid_pages = 0u;
         sl->dirty       = 0u;
+        sl->ix_key      = NULL;
         sl->kb_ptr      = NULL;
+        sl->fp0         = 0ULL;
     }
     qsa_quest_lock_release();
 }
@@ -4465,7 +4485,6 @@ struct __attribute__((aligned(64))) qsa_hmx_pipe_s {
 #define QSA_HMX_KV_TILE_BYTES      (104u * 1024u) /* G=64: 16K*2 K_wgt + 4K*2 K_bias + 32K*2 V_crot */
 #define QSA_HMX_KV_TILE_K256_BYTES (100u * 1024u) /* K=256: 16K*2 K_wgt + 1K*2 K_bias + 2K pad + 32K*2 V_crot */
 #define QSA_LOG2E_F32              1.4426950408889634f
-#define QSA_STEP_FLAG_SAGE_PV      (1u << 28)
 
     /* VTCM pointers (2 KiB aligned; pure HVX vmem / HMX mxmem ONLY!) */
     uint8_t               *q_crot_u8;          /* [n_tiles_tot * 16 KiB] (<= 1,024 KiB) */
@@ -4509,8 +4528,7 @@ void q4_qsa_set_sage_pv_mode(int enable) {
     __atomic_store_n(&g_qsa_sage_pv_mode, enable ? 1 : 0, __ATOMIC_RELEASE);
 }
 
-static inline int qsa_sage_pv_enabled(uint32_t step_flags) {
-    if ((step_flags & QSA_STEP_FLAG_SAGE_PV) != 0u) return 1;
+static inline int qsa_sage_pv_enabled(void) {
     if (__atomic_load_n(&g_qsa_sage_pv_mode, __ATOMIC_ACQUIRE) != 0) return 1;
 #ifndef __hexagon__
     {
@@ -7139,7 +7157,7 @@ static __attribute__((noinline, unused)) int qsa_hmx_prepack_kv_all(
     const float *v_center, uint32_t n_kv_cells, float scale,
     int use_k256, uint8_t *dst_banks, float *dst_sc_w, float *dst_sc_v) {
     return qsa_hmx_prepack_kv_all_ex(ctx, ws, slot, v_center, n_kv_cells, scale,
-                                     use_k256, qsa_sage_pv_enabled(0u), dst_banks, dst_sc_w, dst_sc_v);
+                                     use_k256, qsa_sage_pv_enabled(), dst_banks, dst_sc_w, dst_sc_v);
 }
 
 #ifdef __hexagon__
@@ -7325,7 +7343,7 @@ static int qsa_attn_hmx_run_core_sp(q4_engine_ctx_t *ctx, qsa_u8_ws_t *ws, uint3
     pipe.scale_bits         = qsa_bs2_f32_bits(pipe.scale);
     pipe.use_nop            = (step_flags & Q4_STEP_FLAG_NOP_PERTURB) ? 1 : 0;
     pipe.use_k256           = k256_ok;
-    pipe.use_sage_pv        = qsa_sage_pv_enabled(step_flags);
+    pipe.use_sage_pv        = qsa_sage_pv_enabled();
     pipe.kv_tile_bytes      = k256_ok ? QSA_HMX_KV_TILE_K256_BYTES : QSA_HMX_KV_TILE_BYTES;
     pipe.kv_prepacked       = (!pipe.is_sparse) ? kv_prepacked : NULL;
     pipe.kv_prepacked_sc_w  = (!pipe.is_sparse) ? kv_prepacked_sc_w : NULL;
@@ -7471,7 +7489,7 @@ static int qsa_attn_hmx_run_core_host_sp(q4_engine_ctx_t *ctx, uint32_t slot,
     pipe.scale              = scale * QSA_LOG2E_F32;
     pipe.scale_bits         = qsa_bs2_f32_bits(pipe.scale);
     pipe.use_k256           = k256_ok;
-    pipe.use_sage_pv        = qsa_sage_pv_enabled(0u);
+    pipe.use_sage_pv        = qsa_sage_pv_enabled();
     pipe.kv_tile_bytes      = (uint32_t)kv_b;
     pipe.kv_prepacked       = (!pipe.is_sparse) ? kv_prepacked : NULL;
     pipe.kv_prepacked_sc_w  = (!pipe.is_sparse) ? kv_prepacked_sc_w : NULL;
@@ -7639,7 +7657,8 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
     const float *iqnw, float eps, int iqnp1,
     uint32_t pos_start, const int32_t *pos_3d_slab, const float *rope_cs_slab, int is_mr,
     uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
-    uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt);
+    uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt,
+    uint32_t step_flags);
 
 /* Wave 4E (W4E-1): Host-ref verifier for batched sparse slab indexer + K_acc=256 HMX! */
 int q4_qsa_w4e1_host_verify_sparse(q4_engine_ctx_t *ctx, uint32_t layer_id,
@@ -7750,7 +7769,8 @@ int q4_qsa_w4e1_host_verify_sparse(q4_engine_ctx_t *ctx, uint32_t layer_id,
                                          1664u, 1024u, iqnw, eps, iqnp1,
                                          pos_start + t0, NULL, NULL, 0,
                                          bk, budget, n_kv_tot,
-                                         slab_mask, qt_active, act_kts, &n_act);
+                                         slab_mask, qt_active, act_kts, &n_act,
+                                         Q4_STEP_FLAG_USE_HMX);
                 sp.slab_mask   = slab_mask;
                 sp.qt_active   = qt_active;
                 sp.act_kts     = act_kts;
@@ -8858,7 +8878,7 @@ static __attribute__((noinline)) void qsa_idx_hmx_out32_bounds_leaf(
     const HVX_Vector v_inf    = Q6_V_vsplat_R(0x7F800000);
     const HVX_Vector v_zero   = Q6_V_vzero();
     const HVX_Vector v_c1_d   = qsa_m_vsplat_f32(0.00055f); /* > FP16 output u = 2^-11 = 4.88e-4 */
-    const HVX_Vector v_c1_n   = qsa_m_vsplat_f32(0.00110f); /* > FP16 input 2u+u^2 = 9.77e-4 + accum margin */
+    const HVX_Vector v_c1_n   = qsa_m_vsplat_f32(0.00135f); /* > sqrt((2u)^2 + (sqrt(127)*2^-14)^2) = 0.001195 */
     const HVX_Vector v_c2     = qsa_m_vsplat_f32(0.00050f); /* > subnormal/accum floor */
     const HVX_Vector v_upmul  = qsa_m_vsplat_f32(1.0001f);
     const HVX_Vector v_lomul  = qsa_m_vsplat_f32(0.9999f);
@@ -9287,8 +9307,8 @@ static void qsa_idx_hmx_worker(void *arg, uint32_t wid, uint32_t nw) {
      *     f16_pad[256]      =    512 B (+10,496)
      *     f32_pad[256]      =  1,024 B (+11,008 -> ends at 12,032!)
      *   Phase 2c (Exact 2-threshold filter + tiny border re-score):
-     *     heap_a[516]       =  4,224 B (+0)
-     *     heap_b[517]       =  4,224 B (+4,224)
+     *     hist_L[258]       =    516 B (+0)
+     *     hist_U[258]       =    516 B (+640)
      *     heap_amb[516]     =  4,224 B (+8,448)
      *     l_l1[64], u_l1[64]=    512 B (+12,672)
      *     qi_tmp[512]       =  2,048 B (+13,184)
@@ -9328,6 +9348,7 @@ static void qsa_idx_hmx_worker(void *arg, uint32_t wid, uint32_t nw) {
                 float amax = 0.0f, sumsq = 0.0f;
                 uint32_t nf = 0u;
                 qsa_idx_f32_128_stats_leaf(f32_tmp, &amax, &sumsq, &nf);
+                if (amax > 0.0f && (amax < 1.0e-30f || amax > 1.0e30f)) nf = 1u;
                 if (nf) nf_m32 |= (1u << c);
                 float inv_sk = 0.0f;
                 const float sk = qsa_idx_pow2_scale(amax, &inv_sk);
@@ -9371,6 +9392,7 @@ static void qsa_idx_hmx_worker(void *arg, uint32_t wid, uint32_t nw) {
                         float amax = 0.0f, sumsq = 0.0f;
                         uint32_t nf = 0u;
                         qsa_idx_f32_128_stats_leaf(qh, &amax, &sumsq, &nf);
+                        if (amax > 0.0f && (amax < 1.0e-30f || amax > 1.0e30f)) nf = 1u;
                         q_any_nf |= nf;
                         float inv_sq = 0.0f;
                         const float sq = qsa_idx_pow2_scale(amax, &inv_sq);
@@ -9501,12 +9523,14 @@ static void qsa_idx_hmx_worker(void *arg, uint32_t wid, uint32_t nw) {
                 if (fallback_exact) {
                     /* Guaranteed bit-exact single-query HVX fallback! */
                     memset(def_bits, 0, (size_t)n_w * sizeof(uint32_t));
-                    qsa_idx_hmx_compute_qi(j, q_idx, qi_tmp, rc_p2, rs_p2);
-                    for (uint32_t b = 0u; b < nb_q; b += 64u) {
-                        const uint32_t nb = (b + 64u <= nb_q) ? 64u : (nb_q - b);
-                        q4_hvx_qsa_idx_score_4h_bf16_v81(qi_tmp, j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM, nb, l_l1);
-                        if (drop_m) qsa_heap_push_worst_chunk64_hvx(heap_amb, &amb_hsz, k_cap, l_l1, nb, b);
-                        else        qsa_heap_push_chunk64_hvx(heap_amb, &amb_hsz, k_cap, l_l1, nb, b);
+                    if (k_cap > 0u) {
+                        qsa_idx_hmx_compute_qi(j, q_idx, qi_tmp, rc_p2, rs_p2);
+                        for (uint32_t b = 0u; b < nb_q; b += 64u) {
+                            const uint32_t nb = (b + 64u <= nb_q) ? 64u : (nb_q - b);
+                            q4_hvx_qsa_idx_score_4h_bf16_v81(qi_tmp, j->kb_bf16 + (size_t)b * Q4_QSA_IDX_DIM, nb, l_l1);
+                            if (drop_m) qsa_heap_push_worst_chunk64_hvx(heap_amb, &amb_hsz, k_cap, l_l1, nb, b);
+                            else        qsa_heap_push_chunk64_hvx(heap_amb, &amb_hsz, k_cap, l_l1, nb, b);
+                        }
                     }
                 } else if (n_def < k_cap) {
                     const uint32_t rem_k = k_cap - n_def;
@@ -9542,7 +9566,9 @@ static __attribute__((noinline)) int qsa_idx_hmx_exact_select_run(
     float eps, int iqnp1, int is_mr, int use_fast_rms,
     uint64_t *slab_mask, uint8_t *qt_active, uint32_t n_kv_tot,
     uint32_t n_kt_chunks, uint32_t use_fast_any, uint32_t fuse_classify,
-    qsa_tw64_ws_hdr_t *tw) {
+    qsa_tw64_ws_hdr_t *tw, uint32_t step_flags) {
+    if ((step_flags & Q4_STEP_FLAG_REF_C_KERNELS) != 0u ||
+        (step_flags & Q4_STEP_FLAG_USE_HMX) == 0u) return 0;
     if (!ctx || !kb_bf16 || !ctx->worker_dq || n_q < 8u || n_q > 256u) return 0;
     if ((budget & 3u) != 0u || budget == 0u || budget > 2048u) return 0;
     if (ctx->dma_busy_moe || ctx->hmx_qsa_verified < 0 || !q4_session_hmx_available(ctx->sess)) return 0;
@@ -9646,7 +9672,7 @@ static __attribute__((noinline)) int qsa_idx_hmx_exact_select_run(
     hj.iqnp1         = iqnp1;
     hj.is_mr         = is_mr;
     hj.use_fast_rms  = use_fast_rms;
-    hj.use_nop       = 0;
+    hj.use_nop       = (step_flags & Q4_STEP_FLAG_NOP_PERTURB) ? 1 : 0;
     hj.n_sp          = n_sp;
     hj.max_nb        = max_nb;
     hj.nb_pad        = nb_pad;
@@ -10144,7 +10170,7 @@ static __attribute__((noinline)) int qsa_prefill_tileweave64_group(
             iqnw, pos_3d ? (pos_3d + (size_t)t0 * 3u) : NULL, NULL,
             pos_start + t0, q_cnt, budget, qsa_dense_exact_max_nkv(budget),
             eps, iqnp1, is_mr, 1,
-            NULL, NULL, 0u, 0u, 0u, 0u, tw);
+            NULL, NULL, 0u, 0u, 0u, 0u, tw, hmx_flags);
     }
 #endif
     if (!tw_hmx_done) {
@@ -12376,6 +12402,7 @@ qsa_idx_done: ;
         memcpy(ix->ix_tail_pos3d, ix->snap_tail_pos3d, sizeof(ix->ix_tail_pos3d));
         ix->ix_tail_pos3d_valid = ix->snap_tail_pos3d_valid;
         ix->ix_len = ix->snap_len;
+        qsa_quest_invalidate_ix(ix, ix->snap_len >> 2);
     }
 
     /* Wave-9 Pillar 1: Evict oldest 64-tok ring pages strictly on committed (!nomut) steps! */
@@ -12904,7 +12931,8 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
     const float *iqnw, float eps, int iqnp1,
     uint32_t pos_start, const int32_t *pos_3d_slab, const float *rope_cs_slab, int is_mr,
     uint32_t bk, uint32_t budget, uint32_t n_kv_tot,
-    uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt) {
+    uint64_t *slab_mask, uint8_t *qt_active, uint16_t *act_kts, uint32_t *out_n_act_kt,
+    uint32_t step_flags) {
     const uint32_t n_qt        = (bk + 7u) >> 3;
     const uint32_t n_kt_chunks = (n_kv_tot + 63u) >> 6;
     const uint32_t use_fast_any = (n_kt_chunks <= 256u) ? 1u : 0u;
@@ -12942,7 +12970,7 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
         iqnw, pos_3d_slab, rope_cs_slab,
         pos_start, bk, budget, sj.dense_max,
         eps, iqnp1, is_mr, 0,
-        slab_mask, qt_active, n_kv_tot, n_kt_chunks, use_fast_any, 1u, NULL);
+        slab_mask, qt_active, n_kv_tot, n_kt_chunks, use_fast_any, 1u, NULL, step_flags);
     if (hmx_slab_done && qt_active != NULL) {
         if (eff_nw > 1u) {
             q4_pool_dispatch(ctx->sess, qsa_idx_slab_post_classify_worker, &sj);
@@ -12950,6 +12978,8 @@ static __attribute__((noinline)) void qsa_idx_build_slab_masks(
             qsa_idx_slab_post_classify_worker(&sj, 0u, 1u);
         }
     }
+#else
+    (void)step_flags;
 #endif
     if (!hmx_slab_done) {
         uint32_t sl_np = 0u;
@@ -13363,7 +13393,7 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
             uint64_t pc0 = q4_read_pcycles();
             uint8_t *base = (uint8_t *)ctx->buf_qkvz;
             if (qsa_hmx_prepack_kv_all_ex(ctx, ws, slot, v_center, max_n_kv, scale, 1,
-                                          qsa_sage_pv_enabled(step_flags), base,
+                                          qsa_sage_pv_enabled(), base,
                                           (float *)(base + banks_b),
                                           (float *)(base + banks_b + scw_b)) == Q4_OK) {
                 kv_pre_banks = base;
@@ -13465,7 +13495,7 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
                     iqnw, p3_slab, rc_slab,
                     pos_start + t0, bk, budget, dense_max,
                     eps, iqnp1, is_mr, 1,
-                    NULL, NULL, 0u, 0u, 0u, 0u, tw);
+                    NULL, NULL, 0u, 0u, 0u, 0u, tw, step_flags);
             }
             if (!tw_hmx_ok) {
                 uint32_t tw_np = 0u;
@@ -13516,7 +13546,8 @@ static __attribute__((noinline)) int qsa_layer_causal_full_stok(
                                      1664u, 1024u, iqnw, eps, iqnp1,
                                      pos_start + t0, p3_slab, rc_slab, is_mr,
                                      bk, budget, n_kv_tot,
-                                     sp_slab_mask, sp_qt_active, sp_act_kts, &n_act_kt);
+                                     sp_slab_mask, sp_qt_active, sp_act_kts, &n_act_kt,
+                                     step_flags);
             sp_slab.slab_mask   = sp_slab_mask;
             sp_slab.qt_active   = sp_qt_active;
             sp_slab.act_kts     = sp_act_kts;
@@ -15829,7 +15860,8 @@ int q4_qsa_v42_block_pick_verify(
     uint64_t c2 = rdcyc_fn ? rdcyc_fn() : q4_read_pcycles();
     qsa_idx_build_slab_masks(ctx, ix, pre_aux_slab, aux_stride, iq_off, iqnw, eps, iqnp1,
                              pos_start, NULL, NULL, 0, bk, budget, n_kv_tot,
-                             slab_mask_fused, qt_act_fused, act_kts_fused, n_act_fused);
+                             slab_mask_fused, qt_act_fused, act_kts_fused, n_act_fused,
+                             Q4_STEP_FLAG_USE_HMX);
     uint64_t c3 = rdcyc_fn ? rdcyc_fn() : q4_read_pcycles();
 
     if (out_pcyc_twopass) *out_pcyc_twopass = c1 - c0;
