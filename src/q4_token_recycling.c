@@ -613,6 +613,12 @@ bool q4_token_recycling_reanchor_forks(q4_token_recycling_t *tr,
         if (p < -1 || p >= (int8_t)i || !trec_tok_valid(df_tokens[i], vocab_size)) {
             return false;
         }
+        /* Reject duplicate siblings under the same parent fail-closed */
+        for (uint32_t j = 0u; j < i; j++) {
+            if (df_parent[j] == p && df_tokens[j] == df_tokens[i]) {
+                return false;
+            }
+        }
         orig_depth[i] = (p < 0) ? 1u : (uint8_t)(orig_depth[(uint32_t)p] + 1u);
         const uint32_t ps = (p < 0) ? 0u : (uint32_t)(p + 1);
         orig_children[ps]++;
@@ -704,7 +710,9 @@ bool q4_token_recycling_reanchor_forks(q4_token_recycling_t *tr,
         for (uint32_t i = 0u; i < n_pool; i++) {
             if (pool[i].selected) continue;
             const int8_t p = pool[i].parent;
-            if (p >= 0 && !pool[(uint32_t)p].selected) continue; /* Parent must already be selected */
+            if (p >= 0 && (!pool[(uint32_t)p].selected || pool_to_out[(uint32_t)p] < 0)) {
+                continue; /* Parent must already be emitted into output */
+            }
             if (best_i < 0) {
                 best_i = (int)i;
             } else {

@@ -651,7 +651,8 @@ int q4_evict_build_tree(const q4_evict_tree_cfg_t *cfg,
     /* Exact global EVICT/CaDDTree throughput selection over the ancestor-closed prefix [min_k..k_built].
      * Because parent[i] < i for all i >= 1, trimming to any prefix k* <= k_built automatically
      * preserves 100% ancestor closure without rebuilding the tree! */
-    const uint32_t k_built = out_tree->k_nodes;
+    const uint32_t k_built   = out_tree->k_nodes;
+    const uint32_t eff_min_k = (min_k <= k_built) ? min_k : k_built;
     uint32_t best_k = k_built;
     double best_theta = -1.0;
     double best_eal   = 1.0;
@@ -660,7 +661,7 @@ int q4_evict_build_tree(const q4_evict_tree_cfg_t *cfg,
     double cum_eal = 0.0;
     for (uint32_t k = 1u; k <= k_built; k++) {
         cum_eal += (double)out_tree->reach_prob_exact[k - 1u];
-        if (k < min_k) continue;
+        if (k < eff_min_k) continue;
         const double step_ms = (double)t_draft + (double)t_ver[k] + (double)out_tree->extra_cold_ms[k - 1u];
         const double theta   = (step_ms > 1.0e-6) ? (cum_eal / step_ms) : 0.0;
         if (!cfg->enable_evict_stop) {
@@ -984,8 +985,21 @@ int q4_evict_verify_tree_stochastic(const q4_evict_tree_t *tree,
             }
             if (last_nz >= 0) sampled = last_nz;
         } else if (n_ch > 0u) {
-            /* Numerical edge case: C(cur) already holds 100% of mass -> pick max child */
-            sampled = tree->tokens[children[0]];
+            /* Numerical edge case: C(cur) holds all non-zero mass -> pick highest-prob child */
+            uint32_t best_cid = children[0];
+            float best_p = -1.0f;
+            for (uint32_t ci = 0u; ci < n_ch; ci++) {
+                const uint32_t cid = children[ci];
+                const int32_t ctok = tree->tokens[cid];
+                if (ctok >= 0 && (uint32_t)ctok < vocab_size) {
+                    const float pv = p_row[(uint32_t)ctok];
+                    if (isfinite(pv) && pv > best_p) {
+                        best_p   = pv;
+                        best_cid = cid;
+                    }
+                }
+            }
+            sampled = tree->tokens[best_cid];
         }
 
         out->emitted_toks[out->n_emitted++] = sampled;
