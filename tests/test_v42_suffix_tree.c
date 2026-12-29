@@ -1070,6 +1070,125 @@ static void test_cold_single_turn_anti_preemption(void) {
     q4_suffix_tree_destroy(st);
 }
 
+/* =========================================================================
+ * Test 15: Issue #327 — FreeLong Zero-Rotation Head/Span Survival & Linear
+ *          DraftBridge (allow_tree=false) Anti-Truncation Proof
+ * ========================================================================= */
+static void test_issue_327_freelong_no_rotation_and_linear_draftbridge(void) {
+    printf("[test 15] Issue #327: FreeLong Zero-Rotation Head/Span Survival & Linear DraftBridge\n");
+
+    /* Part 1 (#327 Item #5 [P1]): 40K doc with >= 32 query-matching middle spans
+     * previously exceeded 12,288 nodes (14,848 tokens) and triggered rotation during
+     * tail_n, wiping 100% of head_n and 100% of FreeLong middle spans! */
+    q4_suffix_tree_t *st = q4_suffix_tree_create();
+    CHECK(st != NULL, "create succeeds");
+    if (!st) return;
+
+    const size_t N = 40000u;
+    int32_t *doc = (int32_t *)malloc(N * sizeof(int32_t));
+    CHECK(doc != NULL, "malloc 40K FreeLong stress doc");
+    if (!doc) {
+        q4_suffix_tree_destroy(st);
+        return;
+    }
+
+    /* Realistic code-like corpus with moderate repetition + query cue tokens spread across
+     * >40 middle spans so n_best saturates ST_FL_MAX_SPANS (32). */
+    for (size_t i = 0u; i < N; i++) {
+        doc[i] = 1000 + (int32_t)((i * 37u + (i >> 5) * 13u) % 4096u);
+    }
+    /* Cue bigram [61001, 61002] in the trailing 96-tok query AND in 40 middle spans */
+    doc[N - 60u] = 61001; doc[N - 59u] = 61002;
+    for (uint32_t k = 0u; k < 40u; k++) {
+        size_t pos = 2000u + (size_t)k * 768u;
+        if (pos + 2u < N - 5120u) {
+            doc[pos]      = 61001;
+            doc[pos + 1u] = 61002;
+        }
+    }
+
+    /* Plant 3 unique retrievable needles in head, top-scored middle span, and recent tail */
+    const int32_t head_needle[12] = { 71001,71002,71003,71004,71005,71006,71007,71008,71009,71010,71011,71012 };
+    const int32_t mid_needle[12]  = { 72001,72002,72003,72004,72005,72006,72007,72008,72009,72010,72011,72012 };
+    const int32_t tail_needle[12] = { 73001,73002,73003,73004,73005,73006,73007,73008,73009,73010,73011,73012 };
+    memcpy(doc + 200u,         head_needle, sizeof(head_needle));
+    memcpy(doc + 18000u,       mid_needle,  sizeof(mid_needle));
+    memcpy(doc + (N - 500u),   tail_needle, sizeof(tail_needle));
+    /* Give the middle needle span high query overlap + QSA hot boost */
+    doc[N - 30u] = 72001; doc[N - 29u] = 72002; doc[N - 28u] = 72003;
+    const uint32_t hot_mid[2] = { 18000u, 18004u };
+
+    q4_suffix_tree_begin_turn(st);
+    q4_suffix_tree_extend_prompt_freelong(st, doc, N, hot_mid, 2u);
+    CHECK(q4_suffix_tree_verify_integrity(st), "40K saturated-span FreeLong passes integrity");
+
+    q4_suffix_tree_stats_t s;
+    q4_suffix_tree_get_stats(st, &s);
+    CHECK(s.local_rotations == 0u,
+          "[#327] FreeLong indexing triggers 0 rotations even with 40 matching spans");
+    CHECK(s.freelong_spans_indexed >= 1u,
+          "[#327] FreeLong reports truthful non-zero resident middle spans");
+
+    q4_suffix_draft_t dh, dm, dt;
+    CHECK(q4_suffix_tree_speculate(st, head_needle, 4u, 7u, 1.5f, 0.0f, 0.1f, true, &dh) &&
+          dh.n_draft >= 6u && dh.tokens[0] == 71005 && dh.tokens[5] == 71010,
+          "[#327] head_n needle survives FreeLong indexing intact (not wiped by rotation!)");
+    CHECK(q4_suffix_tree_speculate(st, mid_needle, 4u, 7u, 1.5f, 0.0f, 0.1f, true, &dm) &&
+          dm.n_draft >= 6u && dm.tokens[0] == 72005 && dm.tokens[5] == 72010,
+          "[#327] top-scored middle FreeLong span survives intact");
+    CHECK(q4_suffix_tree_speculate(st, tail_needle, 4u, 7u, 1.5f, 0.0f, 0.1f, true, &dt) &&
+          dt.n_draft >= 6u && dt.tokens[0] == 73005 && dt.tokens[5] == 73010,
+          "[#327] recent tail needle survives intact alongside head & spans");
+    free(doc);
+
+    /* Part 2 (#327 Item #6.4 [P2]): Linear DraftBridge (allow_tree=false) MUST NOT
+     * truncate a dn=7 linear DFlash-2 draft down to 2 via sibling forks! */
+    q4_suffix_tree_reset_all(st);
+    /* Seed trie with 2 short high-prob 1-token forks after [800, 801, 802, 803]:
+     *   [800, 801, 802, 803, 901] (3x) and [800, 801, 802, 803, 902] (3x) -> leaf forks! */
+    const int32_t fork_a[] = { 800, 801, 802, 803, 901 };
+    const int32_t fork_b[] = { 800, 801, 802, 803, 902 };
+    for (int i = 0; i < 3; i++) {
+        q4_suffix_tree_begin_turn(st);
+        q4_suffix_tree_extend_response(st, fork_a, 5u);
+        q4_suffix_tree_extend_response(st, fork_b, 5u);
+    }
+    const int32_t lin_hist[]  = { 700, 800, 801 };
+    const int32_t df7_toks[]  = { 802, 803, 804, 805, 806, 807, 808 };
+    const int8_t  df7_pars[]  = {  -1,   0,   1,   2,   3,   4,   5 };
+    const float   df7_probs[] = { 0.90f, 0.80f, 0.70f, 0.60f, 0.50f, 0.40f, 0.30f }; /* EV = 4.20 */
+
+    q4_draftbridge_tree_t db_lin;
+    CHECK(!q4_suffix_tree_draftbridge_merge_ex(st, lin_hist, 3u, df7_toks, df7_pars, df7_probs,
+                                               7u, 7u, 248077u, false, &db_lin),
+          "[#327] linear DraftBridge rejects short sibling forks that would truncate dn=7 DFlash-2 draft");
+
+    /* Now seed a genuine 5-token continuation [802, 803, 950, 951, 952, 953, 954] (6x)
+     * alongside fork [802, 803, 960] (2x): linear DraftBridge must output full 7-token chain! */
+    const int32_t long_br[] = { 800, 801, 802, 803, 950, 951, 952, 953, 954 };
+    const int32_t alt_br[]  = { 800, 801, 802, 803, 960, 961 };
+    for (int i = 0; i < 6; i++) q4_suffix_tree_extend_response(st, long_br, 9u);
+    for (int i = 0; i < 2; i++) q4_suffix_tree_extend_response(st, alt_br, 6u);
+
+    const float df7_weak[] = { 0.90f, 0.82f, 0.25f, 0.15f, 0.10f, 0.08f, 0.05f };
+    CHECK(q4_suffix_tree_draftbridge_merge_ex(st, lin_hist, 3u, df7_toks, df7_pars, df7_weak,
+                                              7u, 7u, 248077u, false, &db_lin),
+          "[#327] linear DraftBridge adopts higher-EV 5-token bridged continuation");
+    CHECK(!db_lin.is_tree && db_lin.n_draft == 7u &&
+          db_lin.tokens[0] == 802 && db_lin.tokens[1] == 803 &&
+          db_lin.tokens[2] == 950 && db_lin.tokens[6] == 954,
+          "[#327] linear DraftBridge emits full 7-token fork-free chain [802,803,950..954]");
+    bool strict_chain = true;
+    for (uint32_t i = 0u; i < db_lin.n_draft; i++) {
+        if (db_lin.parent[i] != (int8_t)((int32_t)i - 1) || db_lin.depth[i] != (uint8_t)(i + 1u)) {
+            strict_chain = false;
+        }
+    }
+    CHECK(strict_chain, "[#327] linear DraftBridge output is strictly parent[i] == i-1");
+
+    q4_suffix_tree_destroy(st);
+}
+
 int main(void) {
     printf("=== Harmony v4.2 Track 4.2-5B: q4_suffix_tree + DraftBridge + FreeLong Suite ===\n");
     test_lifecycle_and_budget();
@@ -1086,6 +1205,7 @@ int main(void) {
     test_draftbridge_adversarial_and_anti_noise();
     test_128k_scale_and_draftbridge_latency();
     test_cold_single_turn_anti_preemption();
+    test_issue_327_freelong_no_rotation_and_linear_draftbridge();
 
     printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

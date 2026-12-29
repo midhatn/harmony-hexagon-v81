@@ -155,6 +155,22 @@ bool q4_suffix_tree_draftbridge_merge(q4_suffix_tree_t *st,
                                       uint32_t vocab_size,
                                       q4_draftbridge_tree_t *out);
 
+/* Extended DraftBridge merger with explicit `allow_tree` mode:
+ *   - allow_tree == true:  builds optimal ancestor-closed K<=max_draft tree (Astra-Tree).
+ *   - allow_tree == false: selects the single highest-EV root-to-leaf linear chain
+ *                          of length <= max_draft without sibling forks displacing tail nodes. */
+bool q4_suffix_tree_draftbridge_merge_ex(q4_suffix_tree_t *st,
+                                         const int32_t *hist,
+                                         size_t hist_len,
+                                         const int32_t *df_tokens,
+                                         const int8_t *df_parent,
+                                         const float *df_probs,
+                                         uint32_t df_n,
+                                         uint32_t max_draft,
+                                         uint32_t vocab_size,
+                                         bool allow_tree,
+                                         q4_draftbridge_tree_t *out);
+
 /* Adaptive zero-regression admission gate:
  *   - k=0 bypass: admit iff score >= 1.25 (rescues repetitive spans at 0 ms draft).
  *   - neural-hot: requires match_len >= 6 AND (from_global || match_count >= 2 || from_anchor)

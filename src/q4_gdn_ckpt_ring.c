@@ -338,6 +338,7 @@ int q4_gdn_ckpt_ring_save_move(q4_gdn_ckpt_ring_t *ring,
                                q4_prefix_state_t *io_state) {
     if (!ring || !model_fp_sha256 || !tokens || n_tokens == 0u || !io_state) return -1;
     if (n_tokens > (UINT32_MAX / (uint32_t)sizeof(int32_t))) return -1;
+    if (io_state->seq_len != n_tokens) return -1;
 
     pthread_mutex_lock(&ring->mu);
     if (has_visual || q4_prefix_tokens_have_visual_pad(tokens, n_tokens)) {
@@ -579,6 +580,7 @@ int q4_gdn_ckpt_ring_capture_engine(q4_gdn_ckpt_ring_t *ring,
                                     uint32_t n_tokens,
                                     q4_gdn_ckpt_kind_t kind) {
     if (!ring || !eng || !prompt_ids || n_tokens == 0u) return -1;
+    if (q4_engine_kv_pos(eng) != n_tokens) return -1;
     const bool has_vis = q4_prefix_tokens_have_visual_pad(prompt_ids, n_tokens);
     if (has_vis) return -1;
 
