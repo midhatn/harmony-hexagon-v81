@@ -161,6 +161,7 @@ typedef struct q4_img_cv2_split_params_s {
     uint32_t is_va40;         /* 1 = 40-bit dma40 uDMA, 0 = 32-bit VA */
     uint32_t op_flags;        /* Q4_IMG_OP_FLAG_REF_C */
     float    epilogue_mul;    /* 0.0f or 1.0f => identity; else scale factor */
+    uint32_t expected_k_cols; /* 0 = unchecked; non-zero = fail-closed require hdr->k_cols == expected_k_cols */
 } q4_img_cv2_split_params_t;
 
 int q4_img_crouton_v2_gemm_run_split(q4_img_session_t *sess,

@@ -1016,6 +1016,7 @@ static inline int img_wref_is_cv2_etn2(const q4_img_weight_ref_t *w, uint32_t m_
 
 static inline int img_resolve_cv2_blob_bytes(const q4_img_weight_ref_t *w, uint64_t *out_bytes) {
     if (!w || !out_bytes || w->base_va64 == 0ULL || (w->base_va64 & 127ULL) != 0ULL) return 0;
+    if (w->is_va40 == 0u && (w->base_va64 >> 32) != 0ULL) return 0;
     uint64_t blob_b = (uint64_t)w->reserved1;
     if (blob_b == 0ULL) {
         if (w->is_va40 != 0u) return 0;
@@ -1090,8 +1091,10 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
     const int txt_etn2 = (n_txt > 0u) ? img_wref_is_cv2_etn2(&p->w_txt_mlp_up, M_mlp) : 0;
     const int img_etn2 = (n_img > 0u) ? img_wref_is_cv2_etn2(&p->w_img_mlp_up, M_mlp) : 0;
     const int need_mlp_up = ((n_txt > 0u && !txt_etn2) || (n_img > 0u && !img_etn2)) ? 1 : 0;
-    const int txt_split3_ok = (n_txt > 0u && (H & 63u) == 0u && p->w_txt_qkv.n_rows == 3u * H) ? 1 : 0;
-    const int img_split3_ok = (n_img > 0u && (H & 63u) == 0u && p->w_img_qkv.n_rows == 3u * H) ? 1 : 0;
+    const int txt_split3_ok = (n_txt > 0u && (H & 63u) == 0u &&
+                               p->w_txt_qkv.n_rows == 3u * H && p->w_txt_qkv.k_cols == H) ? 1 : 0;
+    const int img_split3_ok = (n_img > 0u && (H & 63u) == 0u &&
+                               p->w_img_qkv.n_rows == 3u * H && p->w_img_qkv.k_cols == H) ? 1 : 0;
     const int need_qkv_tmp  = ((n_txt > 0u && !txt_split3_ok) || (n_img > 0u && !img_split3_ok)) ? 1 : 0;
 
     const size_t scr_cap = ((uint64_t)p->scratch_bytes > (uint64_t)SIZE_MAX)
@@ -1141,9 +1144,10 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                 sp.m_tokens      = n_txt;
                 sp.qkv_dim       = H;
                 sp.y_qkv_stride  = H;
-                sp.is_va40       = p->w_txt_qkv.is_va40;
-                sp.op_flags      = op_f;
-                sp.epilogue_mul  = 1.0f;
+                sp.is_va40         = p->w_txt_qkv.is_va40;
+                sp.op_flags        = op_f;
+                sp.epilogue_mul    = 1.0f;
+                sp.expected_k_cols = H;
                 rc = q4_img_crouton_v2_gemm_run_split(s, &sp, NULL);
                 if (rc == Q4_OK) txt_qkv_done = 1;
                 else if (rc != Q4_ERR_OOM_VTCM) return rc;
@@ -1207,9 +1211,10 @@ static int img_exec_double_block(q4_img_session_t *s, const q4_img_double_block_
                 sp.m_tokens      = n_img;
                 sp.qkv_dim       = H;
                 sp.y_qkv_stride  = H;
-                sp.is_va40       = p->w_img_qkv.is_va40;
-                sp.op_flags      = op_f;
-                sp.epilogue_mul  = 1.0f;
+                sp.is_va40         = p->w_img_qkv.is_va40;
+                sp.op_flags        = op_f;
+                sp.epilogue_mul    = 1.0f;
+                sp.expected_k_cols = H;
                 rc = q4_img_crouton_v2_gemm_run_split(s, &sp, NULL);
                 if (rc == Q4_OK) img_qkv_done = 1;
                 else if (rc != Q4_ERR_OOM_VTCM) return rc;
@@ -1471,9 +1476,10 @@ static int img_exec_single_block(q4_img_session_t *s, const q4_img_single_block_
             sp.y_qkv_stride  = H;
             sp.mlp_dim       = M_mlp;
             sp.y_mlp_stride  = lin2_k;
-            sp.is_va40       = p->w_linear1.is_va40;
-            sp.op_flags      = op_f;
-            sp.epilogue_mul  = 1.0f;
+            sp.is_va40         = p->w_linear1.is_va40;
+            sp.op_flags        = op_f;
+            sp.epilogue_mul    = 1.0f;
+            sp.expected_k_cols = H;
             rc = q4_img_crouton_v2_gemm_run_split(s, &sp, NULL);
             if (rc == Q4_OK) lin1_done = 1;
             else if (rc != Q4_ERR_OOM_VTCM) return rc;

@@ -1147,9 +1147,23 @@ static int test_v421_prd1a_f1_f4(q4_img_session_t *sess) {
         sp.y_qkv_stride = H;
         sp.mlp_dim      = M_mlp;
         sp.y_mlp_stride = cat_str;
-        sp.is_va40      = 1u;
-        sp.epilogue_mul = 1.0f;
+        sp.is_va40         = 1u;
+        sp.epilogue_mul    = 1.0f;
+        sp.expected_k_cols = K;
         int rc_sp = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        /* [D1A-R2] Fail-closed expected_k_cols mismatch & is_va40==0 high-32-bit VA guards */
+        q4_img_cv2_split_params_t bad_k = sp;
+        bad_k.expected_k_cols = K + 64u;
+        int rc_bad_k = q4_img_crouton_v2_gemm_run_split(sess, &bad_k, NULL);
+        q4_img_cv2_split_params_t bad_va = sp;
+        bad_va.is_va40   = 0u;
+        bad_va.blob_va64 = (1ULL << 32) | (uint64_t)(uintptr_t)blob;
+        int rc_bad_va = q4_img_crouton_v2_gemm_run_split(sess, &bad_va, NULL);
+        int ok_r2 = (rc_bad_k == Q4_ERR_INVALID_ARG && rc_bad_va == Q4_ERR_INVALID_ARG);
+        printf("[D1A-R2] Fail-closed expected_k_cols=%d hi32_va=%d %s\n",
+               rc_bad_k, rc_bad_va, ok_r2 ? "PASS" : "FAIL");
+        if (!ok_r2) fails++;
 
         q4_img_cv2_gemm_params_t gp;
         memset(&gp, 0, sizeof(gp));
