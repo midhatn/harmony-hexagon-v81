@@ -4849,6 +4849,8 @@ typedef struct q4_spec_fused_transport {
     bool               want_astra_tree;
     q4_spec_tree_t    *out_astra_tree;
     bool              *out_has_astra_tree;
+    /* #327 / #35503: true when 8 GB UFS spill is active (keeps full trained B=8 on fused OP=19) */
+    bool               ufs_spill_active;
 } q4_spec_fused_transport_t;
 int          q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                                     uint32_t n_keep,

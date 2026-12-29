@@ -14864,12 +14864,12 @@ int q4_engine_request_urgent_reclaim(q4_engine_t *eng,
     const uint64_t target_b = (dec.deficit_kb > 0ULL)
                             ? (dec.deficit_kb * 1024ULL) : ((uint64_t)need_mb << 20);
     const uint32_t min_base = 1u;
+    const bool is_urgent    = (cooldown_ms == 0u && need_mb > 0u);
     int rc = q4_engine_elastic_shrink_ex(eng, target_b, min_base, &res);
-    /* Preserve monotonic routine cooldown deadline on urgent bypass (never push out or rewind!) */
-    if (dec.bypassed_cooldown) {
-        if (saved_last_shrink_ns > 0ULL) {
-            eng->pressure_guard.last_shrink_ns = saved_last_shrink_ns;
-        }
+    /* Preserve monotonic routine cooldown state on urgent shrink (never arm a fresh
+     * routine cooldown, push out, or rewind existing deadlines! MobiInfer#777 / #327) */
+    if (is_urgent || dec.bypassed_cooldown) {
+        eng->pressure_guard.last_shrink_ns         = saved_last_shrink_ns;
         eng->pressure_guard.next_routine_shrink_ns = saved_next_routine_ns;
     } else if (dec.next_routine_allowed_ns > eng->pressure_guard.next_routine_shrink_ns) {
         eng->pressure_guard.next_routine_shrink_ns = dec.next_routine_allowed_ns;
@@ -24743,7 +24743,10 @@ int q4_spec_build_cmd_commit_and_draft_tree(uint64_t io_ctrl_dsp_va,
     out_cmd->arg[1]          = mask_embd_valid
                              ? (io_ctrl_dsp_va + (uint64_t)offsetof(q4_io_ctrl_slab_t, mask_embd_bf16))
                              : 0ULL;
-    out_cmd->arg[7]          = Q4_DF2_ARG7_EMBD_BF16 | q4_df2_shrink_b_arg7_for_ndraft(draft_steps);
+    const uint32_t next_anchor_pos = (pos_start <= UINT32_MAX - n_keep)
+                                   ? (pos_start + n_keep) : UINT32_MAX;
+    out_cmd->arg[7]          = Q4_DF2_ARG7_EMBD_BF16
+                             | q4_df2_shrink_b_arg7_for_ctx(draft_steps, next_anchor_pos, false);
     return 0;
 }
 
@@ -24939,6 +24942,13 @@ int q4_spec_commit_and_draft_via_transport(const q4_spec_fused_transport_t *tr,
                                                 req_top2,
                                                 tr->base_step_flags, &cmd) != 0) {
         return -1;
+    }
+    {
+        const uint32_t next_anchor_pos = (pos_start <= UINT32_MAX - n_keep)
+                                       ? (pos_start + n_keep) : UINT32_MAX;
+        cmd.arg[7] = (cmd.arg[7] & ~Q4_DF2_ARG7_SHRINK_B)
+                   | q4_df2_shrink_b_arg7_for_ctx(next_draft_steps, next_anchor_pos,
+                                                  tr->ufs_spill_active);
     }
     if (req_astra) {
         cmd.arg[7] |= Q4_DF2_ARG7_ASTRA_TREE_K8;
@@ -25598,6 +25608,7 @@ int q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
         tr.mask_embd_valid      = eng->io_ctrl_mask_valid;
         tr.taps_dsp_local       = taps_dsp_local;
         tr.no_dmabuf_sync       = eng->cfg.no_dmabuf_sync;
+        tr.ufs_spill_active     = q4_engine_is_ufs_spill_mode(eng);
         tr.io_fused_unsupported = &eng->spec_fused_unsupported;
         tr.tree_verify          = tree_verify;
         if (tree_verify) memcpy(tr.win_path, win_path, n_keep);
@@ -25657,6 +25668,7 @@ int q4_engine_dflash2_commit_and_draft_astra(q4_engine_t *eng,
         tr.mask_embd_valid      = eng->io_ctrl_mask_valid;
         tr.taps_dsp_local       = taps_dsp_local;
         tr.no_dmabuf_sync       = true;
+        tr.ufs_spill_active     = q4_engine_is_ufs_spill_mode(eng);
         tr.io_fused_unsupported = &eng->spec_fused_unsupported;
         tr.tree_verify          = tree_verify;
         if (tree_verify) memcpy(tr.win_path, win_path, n_keep);

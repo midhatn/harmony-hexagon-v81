@@ -614,13 +614,17 @@ static void test_pillar3_floor_ladder_urgent(void) {
     q4_engine_t *eng = q4_engine_open(&ecfg);
     CHECK(eng != NULL, "#721/#777 open cpu-ref engine for live elastic tests");
     if (eng) {
-        /* [P1-3] Routine shrink arms persistent 30s deadline; 2nd routine is blocked;
-         * urgent (cooldown_ms=0, need_mb=64) bypasses immediately WITHOUT pushing out or
-         * rewinding the routine deadline (3rd routine right after is STILL blocked)! */
-        q4_elastic_result_t r_rout1, r_rout2, r_urg, r_rout3;
+        /* [#327 P2-6.1] Urgent shrink BEFORE any routine cooldown MUST NOT falsely arm
+         * a routine cooldown that blocks the very next routine shrink! */
+        q4_elastic_result_t r_urg0, r_rout1, r_rout2, r_urg, r_rout3;
+        CHECK(q4_engine_request_urgent_reclaim(eng, 0ULL, 64u, 0u, &r_urg0) == 0 &&
+              r_urg0.shrunk && r_urg0.elapsed_ms > 0.0,
+              "[#327 P2-6.1] initial urgent (cooldown_ms=0, need_mb=64) fires with no prior cooldown");
+        /* [P1-3] Routine shrink right after initial urgent MUST NOT be blocked, then arms 30s deadline;
+         * 2nd routine is blocked; urgent bypasses WITHOUT pushing out or rewinding routine deadline! */
         CHECK(q4_engine_request_urgent_reclaim(eng, UINT64_MAX / 4ULL, 0u, 30000u, &r_rout1) == 0 &&
               r_rout1.shrunk && r_rout1.elapsed_ms > 0.0,
-              "[P1-3] routine urgent_reclaim triggers when mem_avail < caller_low_kb and arms 30s deadline");
+              "[#327 P2-6.1 / P1-3] routine urgent_reclaim triggers immediately after prior urgent shrink and arms 30s deadline");
         CHECK(q4_engine_request_urgent_reclaim(eng, UINT64_MAX / 4ULL, 0u, 30000u, &r_rout2) == 0 &&
               r_rout2.elapsed_ms == 0.0,
               "[P1-3] second routine call inside 30s cooldown is blocked");
@@ -728,6 +732,28 @@ static void test_pillar3_floor_ladder_urgent(void) {
 /* =========================================================================
  * Pillar 4: H-OPT (arXiv:2612.35846) + llama.cpp#36131 + llama.cpp#35503
  * ========================================================================= */
+typedef struct test_fused_cmd_cap {
+    q4_cmd_t last_cmd;
+    uint32_t calls;
+} test_fused_cmd_cap_t;
+
+static int test_fused_load_anchor_noop(void *ctx, int32_t anchor_tok, uint16_t *dst_2048) {
+    (void)ctx;
+    (void)anchor_tok;
+    memset(dst_2048, 0, 2048u * sizeof(uint16_t));
+    return 0;
+}
+
+static int test_fused_submit_capture(void *ctx, const q4_cmd_t *cmd, q4_cpl_t *out_cpl) {
+    test_fused_cmd_cap_t *cap = (test_fused_cmd_cap_t *)ctx;
+    cap->last_cmd = *cmd;
+    cap->calls++;
+    memset(out_cpl, 0, sizeof(*out_cpl));
+    out_cpl->status = Q4_OK;
+    out_cpl->n_out  = 0u; /* clean 0-token abort -> exits transport cleanly */
+    return Q4_OK;
+}
+
 static void test_pillar4_hopt_and_calibrated_lattice(void) {
     printf("[test] Pillar 4 (H-OPT + #36131 + #35503): B=8/K_v split, tau eviction & lossless T>0 tree...\n");
 
@@ -749,6 +775,68 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
     CHECK(q4_df2_shrink_b_arg7_for_ctx(3u, 64u, false) == 0ULL,
           "#35503 honors explicit Q4_DF2_SHRINK_B=0 override");
     (void)unsetenv("Q4_DF2_SHRINK_B");
+
+    /* 1b. [#327 P1-1] Fused DSP Q4_OP_SPEC_COMMIT_AND_DRAFT full-B=8 guard (8 GB UFS & ctx >= 4096) */
+    {
+        q4_cmd_t fcmd_short, fcmd_deep;
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x200000ULL, 3u, 128u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u,
+                                                      &fcmd_short) == 0 &&
+              (fcmd_short.arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL,
+              "[#327 P1-1] fused commit+draft sets SHRINK_B on short non-UFS ctx (pos=131)");
+        CHECK(q4_spec_build_cmd_commit_and_draft_tree(0x200000ULL, 3u, 4093u, 3u, 42,
+                                                      true, true, false, NULL, false, 0u,
+                                                      &fcmd_deep) == 0 &&
+              (fcmd_deep.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+              "[#327 P1-1] fused commit+draft clears SHRINK_B (keeps full B=8) at deep ctx (4093+3=4096)");
+
+        q4_io_ctrl_slab_t *fslab = (q4_io_ctrl_slab_t *)calloc(1u, sizeof(*fslab));
+        CHECK(fslab != NULL, "[#327 P1-1] alloc mock io_ctrl slab");
+        if (fslab) {
+            test_fused_cmd_cap_t cap;
+            memset(&cap, 0, sizeof(cap));
+            q4_spec_fused_transport_t ftr;
+            memset(&ftr, 0, sizeof(ftr));
+            ftr.ctx              = &cap;
+            ftr.io_ctrl_host     = fslab;
+            ftr.io_ctrl_dsp_va   = 0x200000ULL;
+            ftr.io_ctrl_fd       = -1;
+            ftr.vocab_size       = 1024u;
+            ftr.dsp_caps         = Q4_DSP_CAP_SPEC_COMMIT_DRAFT;
+            ftr.mask_embd_valid  = true;
+            ftr.taps_dsp_local   = true;
+            ftr.no_dmabuf_sync   = true;
+            ftr.load_anchor_bf16 = test_fused_load_anchor_noop;
+            ftr.submit_cmd       = test_fused_submit_capture;
+
+            int32_t out_toks[8] = {0};
+            float   out_pr[8]   = {0};
+            uint32_t nd_out = 0u;
+            bool used_f = false;
+
+            /* Short ctx + 16 GB RAM (ufs_spill_active=false) -> SHRINK_B set */
+            ftr.ufs_spill_active = false;
+            CHECK(q4_spec_commit_and_draft_via_transport(&ftr, 3u, 4u, 128u, 42, 3u,
+                                                         out_toks, out_pr, &nd_out, &used_f, NULL) == 0 &&
+                  used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) != 0ULL,
+                  "[#327 P1-1] fused transport sets SHRINK_B on short non-UFS step");
+
+            /* Short ctx + 8 GB UFS spill (ufs_spill_active=true) -> SHRINK_B CLEARED (full B=8!) */
+            ftr.ufs_spill_active = true;
+            CHECK(q4_spec_commit_and_draft_via_transport(&ftr, 3u, 4u, 128u, 42, 3u,
+                                                         out_toks, out_pr, &nd_out, &used_f, NULL) == 0 &&
+                  used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+                  "[#327 P1-1] fused transport clears SHRINK_B (full B=8) under 8 GB UFS spill (K_v=3)");
+
+            /* Deep ctx (pos_start=4095 + n_keep=2 = 4097 >= 4096) even non-UFS -> SHRINK_B CLEARED */
+            ftr.ufs_spill_active = false;
+            CHECK(q4_spec_commit_and_draft_via_transport(&ftr, 2u, 4u, 4095u, 42, 4u,
+                                                         out_toks, out_pr, &nd_out, &used_f, NULL) == 0 &&
+                  used_f && (cap.last_cmd.arg[7] & Q4_DF2_ARG7_SHRINK_B) == 0ULL,
+                  "[#327 P1-1] fused transport clears SHRINK_B (full B=8) on deep ctx >= 4096");
+            free(fslab);
+        }
+    }
 
     /* 2. H-OPT decoupled K_d=8 vs K_v in [2..5] + finite-horizon tau + 3-tier eviction + overrun */
     q4_hopt_ctrl_t ho;
