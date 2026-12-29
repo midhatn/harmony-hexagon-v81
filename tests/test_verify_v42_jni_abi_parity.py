@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Harmony Contributors
+"""Unit test suite for tools/verify_v42_jni_abi_parity.py.
+
+Verifies every fail-closed check in isolation with synthetic Android/Engine
+worktrees, ELF64 ARM64 .so libraries, ELF32 Hexagon DSP skeletons, check_asm
+JSON receipts, and ENGINE_VERSION.json manifests (plus live engine-side C/.map
+parity on the current checkout).
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "tools"))
+
+import verify_v42_jni_abi_parity as vabi  # noqa: E402
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _build_full_synthetic_repos(root: Path, stage_all_12: bool = True) -> tuple[Path, Path, dict]:
+    """Create a complete synthetic Engine + Android 2-repo fixture passing all checks."""
+    eng = root / "engine"
+    andr = root / "android"
+    eng.mkdir()
+    andr.mkdir()
+
+    artifacts: dict = {}
+
+    # 6 JNI bridges (Kotlin + C + .map + optional ARM64 ELF64 .so)
+    for spec in vabi.JNI_BRIDGE_SPECS:
+        pkg, cls = spec.kotlin_class_fqn.rsplit(".", 1)
+        kt_rel = Path("app/src/main/java") / Path(*pkg.split(".")) / f"{cls}.kt"
+        _write(
+            andr / kt_rel,
+            f"// SPDX-License-Identifier: Apache-2.0\n"
+            f"package {pkg}\n"
+            f"object {cls} {{\n"
+            f'    private const val LIB = "{spec.lib_name}"\n'
+            f"    init {{ System.loadLibrary(LIB) }}\n"
+            f"    @JvmStatic external fun nativePing(path: String?, count: Int, flag: Boolean): Long\n"
+            f"    @JvmStatic external fun nativeClose(handle: Long)\n"
+            f"}}\n",
+        )
+
+        sym_ping = f"{spec.jni_symbol_prefix}nativePing"
+        sym_close = f"{spec.jni_symbol_prefix}nativeClose"
+        onload_src = ""
+        map_onload = ""
+        if spec.require_onload_unload:
+            onload_src = (
+                "JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *r) { return 0x00010006; }\n"
+                "JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *r) {}\n"
+            )
+            map_onload = "    JNI_OnLoad;\n    JNI_OnUnload;\n"
+
+        _write(
+            eng / spec.c_relpath,
+            "/* SPDX-License-Identifier: Apache-2.0 */\n"
+            f"{onload_src}"
+            f"JNIEXPORT jlong JNICALL {sym_ping}(JNIEnv *env, jclass c, jstring path, jint count, jboolean flag) {{ return 0; }}\n"
+            f"JNIEXPORT void JNICALL {sym_close}(JNIEnv *env, jclass c, jlong handle) {{}}\n",
+        )
+        _write(
+            eng / spec.map_relpath,
+            "{\n  global:\n"
+            f"    {sym_ping};\n"
+            f"    {sym_close};\n"
+            f"{map_onload}"
+            "  local:\n    *;\n};\n",
+        )
+
+        exp_syms = [sym_ping, sym_close]
+        if spec.require_onload_unload:
+            exp_syms.extend(["JNI_OnLoad", "JNI_OnUnload"])
+        so_bytes = vabi.build_synthetic_elf64_arm64(
+            soname=spec.so_filename,
+            exported_syms=exp_syms,
+        )
+        _write_bytes(eng / spec.local_relpath, so_bytes)
+        if stage_all_12:
+            _write_bytes(andr / spec.stage_relpath, so_bytes)
+        artifacts[spec.artifact_key] = {
+            "filename": spec.so_filename,
+            "local_relpath": spec.local_relpath,
+            "stage_relpath": spec.stage_relpath,
+            "size_bytes": len(so_bytes),
+            "sha256": vabi.sha256_bytes(so_bytes),
+            "required": spec.required_artifact,
+        }
+
+    # 6 Hexagon DSP skeletons + passing check_asm JSON receipts
+    for dspec in vabi.DSP_SKEL_SPECS:
+        dsp_bytes = vabi.build_synthetic_elf32_hexagon(
+            e_flags=dspec.expected_eflags,
+            needed=(),
+            soname=dspec.filename,
+        )
+        _write_bytes(eng / dspec.local_relpath, dsp_bytes)
+        if stage_all_12:
+            _write_bytes(andr / dspec.stage_relpath, dsp_bytes)
+        rec = {
+            "target": dspec.local_relpath,
+            "passed": True,
+            "elf_arch_code": dspec.expected_arch_code,
+            "elf_needed_libs": [],
+            "src_errata_errors": [],
+            "missing_asm_symbols": [],
+            "total_functions": 300,
+            "elf_sha256": vabi.sha256_bytes(dsp_bytes),
+            "hazard_summary": {k: 0 for k in vabi.CHECK_ASM_HAZARD_KEYS},
+            "failures": [],
+        }
+        _write(eng / dspec.receipt_relpath, json.dumps(rec, indent=2) + "\n")
+        artifacts[dspec.artifact_key] = {
+            "filename": dspec.filename,
+            "local_relpath": dspec.local_relpath,
+            "stage_relpath": dspec.stage_relpath,
+            "size_bytes": len(dsp_bytes),
+            "sha256": vabi.sha256_bytes(dsp_bytes),
+            "required": dspec.required_artifact,
+        }
+
+    manifest = {
+        "engine_release_tag": "v4.2.0",
+        "engine_commit": "a" * 40,
+        "engine_release_url": "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.0",
+        "engine_repo": "https://github.com/midhatn/harmony-hexagon-v81",
+        "android_repo": "https://github.com/midhatn/harmony-android",
+        "model_hub": "https://huggingface.co/MidhatN/Harmony-v4",
+        "artifacts": artifacts,
+    }
+    manifest_txt = json.dumps(manifest, indent=2) + "\n"
+    _write(andr / "ENGINE_VERSION.json", manifest_txt)
+    _write(andr / "app/src/main/assets/ENGINE_VERSION.json", manifest_txt)
+    return eng, andr, manifest
+
+
+class TestVerifyV42JniAbiParity(unittest.TestCase):
+    def test_01_builtin_self_test_passes(self) -> None:
+        self.assertEqual(vabi.run_self_test(), 0)
+
+    def test_02_full_12_binary_synthetic_repos_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
+            rc = vabi.main([
+                "--engine-root", str(eng),
+                "--android-root", str(andr),
+                "--verify-binaries",
+                "--require-all-12",
+                "--require-check-asm",
+                "--expected-tag", "v4.2.0",
+            ])
+            self.assertEqual(rc, 0)
+
+    def test_03_detects_kotlin_c_param_type_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            c_file = eng / "src_img/q4_img_jni.c"
+            c_file.write_text(
+                c_file.read_text(encoding="utf-8").replace("jint count", "jlong count"),
+                encoding="utf-8",
+            )
+            results, _ = vabi.check_static_jni_3way_parity(eng, andr)
+            img_res = [r for r in results if r.name == "jni_3way:harmony_image_engine"][0]
+            self.assertFalse(img_res.passed)
+            self.assertTrue(any("param[1] mismatch" in f for f in img_res.failures), img_res.failures)
+
+    def test_04_detects_map_hiding_symbol_and_stale_map_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            map_file = eng / "src_ocr/harmony_ocr_jni.map"
+            txt = map_file.read_text(encoding="utf-8")
+            txt = txt.replace("nativeClose;", "nativeOldGhost;")
+            map_file.write_text(txt, encoding="utf-8")
+            results, _ = vabi.check_static_jni_3way_parity(eng, andr)
+            ocr_res = [r for r in results if r.name == "jni_3way:harmony_ocr_engine"][0]
+            self.assertFalse(ocr_res.passed)
+            self.assertTrue(any("hides required Kotlin export" in f for f in ocr_res.failures), ocr_res.failures)
+            self.assertTrue(any("Stale explicit export" in f for f in ocr_res.failures), ocr_res.failures)
+
+    def test_05_detects_undocumented_7th_native_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            _write(
+                andr / "app/src/main/java/com/harmony/qwen4/extra/RogueNative.kt",
+                'package com.harmony.qwen4.extra\n'
+                'object RogueNative {\n'
+                '  init { System.loadLibrary("rogue_unpinned") }\n'
+                '  external fun nativeBoom(): Int\n'
+                '}\n',
+            )
+            results, _ = vabi.check_static_jni_3way_parity(eng, andr)
+            disc = [r for r in results if r.name == "jni_discovery"]
+            self.assertEqual(len(disc), 1)
+            self.assertFalse(disc[0].passed)
+            self.assertTrue(any("rogue_unpinned" in f for f in disc[0].failures), disc[0].failures)
+
+    def test_06_detects_arm64_4kb_align_vendor_needed_and_missing_canary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
+            spec = vabi.JNI_BRIDGE_SPECS[5]  # av_video_jni_arm64
+            bad = vabi.build_synthetic_elf64_arm64(
+                soname="libwrong_soname.so",
+                exported_syms=[f"{spec.jni_symbol_prefix}nativePing", f"{spec.jni_symbol_prefix}nativeClose"],
+                needed=("libc.so", "libOpenCL.so"),
+                imported_syms=(),  # missing __stack_chk_fail
+                pt_load_align=0x1000,
+                runpath="/data/local/tmp",
+            )
+            p = andr / spec.stage_relpath
+            p.write_bytes(bad)
+            r = vabi.audit_arm64_jni_so(
+                spec,
+                p,
+                {f"{spec.jni_symbol_prefix}nativePing", f"{spec.jni_symbol_prefix}nativeClose"},
+            )
+            self.assertFalse(r.passed)
+            joined = "\n".join(r.failures)
+            self.assertIn("Non-16KB PT_LOAD", joined)
+            self.assertIn("libOpenCL.so", joined)
+            self.assertIn("DT_RUNPATH", joined)
+            self.assertIn("DT_SONAME mismatch", joined)
+            self.assertIn("__stack_chk_fail", joined)
+
+    def test_07_detects_manifest_tamper_stale_assets_and_unpinned_so(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
+            # 1) Stale assets/ENGINE_VERSION.json
+            (andr / "app/src/main/assets/ENGINE_VERSION.json").write_text('{"stale":true}\n', encoding="utf-8")
+            # 2) Unexpected unpinned .so
+            _write_bytes(andr / "app/src/main/jniLibs/arm64-v8a/libunexpected.so", b"\x7fELF" + b"\x00" * 64)
+            # 3) Tamper one staged binary relative to ENGINE_VERSION.json
+            p_eng = andr / "app/src/main/jniLibs/arm64-v8a/libharmony_engine.so"
+            p_eng.write_bytes(p_eng.read_bytes() + b"\x00")
+
+            res = vabi.check_engine_version_parity(
+                android_root=andr,
+                engine_root=eng,
+                verify_binaries=True,
+                require_all_12=True,
+                expected_tag="v4.2.0",
+            )
+            self.assertFalse(res.passed)
+            joined = "\n".join(res.failures)
+            self.assertIn("Stale app/src/main/assets/ENGINE_VERSION.json", joined)
+            self.assertIn("Unexpected staged binary not pinned", joined)
+            self.assertIn("SHA-256 mismatch", joined)
+            self.assertIn("Engine-vs-staged drift", joined)
+
+    def test_08_detects_check_asm_sha256_mismatch_and_missing_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=True)
+            dspec = vabi.DSP_SKEL_SPECS[3]  # img_dsp_v81
+            rec_path = eng / dspec.receipt_relpath
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            rec["elf_sha256"] = "0" * 64
+            rec_path.write_text(json.dumps(rec), encoding="utf-8")
+            r = vabi.audit_hexagon_dsp_so(
+                dspec, andr / dspec.stage_relpath, receipt_path=rec_path, require_receipt=True
+            )
+            self.assertFalse(r.passed)
+            self.assertTrue(any("sha256 mismatch" in f for f in r.failures), r.failures)
+
+            rec_path.unlink()
+            r2 = vabi.audit_hexagon_dsp_so(
+                dspec, andr / dspec.stage_relpath, receipt_path=rec_path, require_receipt=True
+            )
+            self.assertFalse(r2.passed)
+            self.assertTrue(any("Missing required check_asm" in f for f in r2.failures), r2.failures)
+
+    def test_09_env_contract_flags_one_sided_android_env_var(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            _write(
+                andr / "app/src/main/java/com/harmony/qwen4/service/EnvCaller.kt",
+                'val k = "HARMONY_IMG_CANVAS_PATH"\n',
+            )
+            r_warn = vabi.check_env_contract(eng, andr, strict=False)
+            self.assertTrue(r_warn.passed)
+            self.assertTrue(any("HARMONY_IMG_CANVAS_PATH" in w for w in r_warn.warnings))
+            r_strict = vabi.check_env_contract(eng, andr, strict=True)
+            self.assertFalse(r_strict.passed)
+            self.assertTrue(any("HARMONY_IMG_CANVAS_PATH" in f for f in r_strict.failures))
+
+    def test_10_live_engine_checkout_c_and_map_parity(self) -> None:
+        """Verify live current harmony-hexagon-v81 checkout passes engine-only C <-> .map audit."""
+        rc = vabi.main(["--engine-root", str(_REPO_ROOT)])
+        self.assertEqual(rc, 0)
+
+    def test_11_emit_engine_version_and_json_markdown_reports(self) -> None:
+        """Verify --emit-engine-version, --json, and --markdown emit valid 12-binary outputs."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            eng, andr, _ = _build_full_synthetic_repos(root, stage_all_12=True)
+            emitted = root / "out" / "emitted_manifest.json"
+            json_out = root / "out" / "parity.json"
+            md_out = root / "out" / "parity.md"
+            rc = vabi.main([
+                "--engine-root", str(eng),
+                "--android-root", str(andr),
+                "--verify-binaries",
+                "--require-all-12",
+                "--require-check-asm",
+                "--expected-tag", "v4.2.0",
+                "--emit-engine-version", str(emitted),
+                "--release-tag", "v4.2.0",
+                "--engine-commit", "b" * 40,
+                "--json", str(json_out),
+                "--markdown", str(md_out),
+            ])
+            self.assertEqual(rc, 0)
+            em = json.loads(emitted.read_text(encoding="utf-8"))
+            self.assertEqual(em["engine_release_tag"], "v4.2.0")
+            self.assertEqual(em["engine_commit"], "b" * 40)
+            self.assertEqual(len(em["artifacts"]), 12)
+            rep = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(rep["passed"])
+            self.assertEqual(len(rep["checks"]), 19)
+            self.assertIn("`PASS`", md_out.read_text(encoding="utf-8"))
+
+    def test_12_engine_only_detects_stale_map_symbol(self) -> None:
+        """Verify engine-only mode (CI without Android checkout) catches stale .map exports."""
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            map_file = eng / "src/harmony_jni.map"
+            map_file.write_text(
+                map_file.read_text(encoding="utf-8").replace(
+                    "JNI_OnUnload;",
+                    "JNI_OnUnload;\n    Java_com_harmony_qwen4_engine_HarmonyNative_staleGhost;",
+                ),
+                encoding="utf-8",
+            )
+            rc = vabi.main(["--engine-root", str(eng)])
+            self.assertEqual(rc, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
