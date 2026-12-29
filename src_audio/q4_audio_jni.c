@@ -1052,7 +1052,7 @@ Java_com_harmony_qwen4_service_HarmonyAudioNative_nativeSmartTurnLoad(
 
     q4_smart_turn_ctx_t *ctx = NULL;
     char err[256] = {0};
-    const int nt = (nThreads > 0) ? (int)nThreads : 2;
+    const int nt = (nThreads > 0) ? (int)nThreads : 0;
     int rc = q4_smart_turn_open(model_path, true, nt, &ctx, err, sizeof(err));
     free(model_path);
     if (rc != Q4_DUPLEX_OK || !ctx) {

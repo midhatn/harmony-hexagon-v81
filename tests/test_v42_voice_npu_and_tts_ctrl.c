@@ -595,6 +595,56 @@ static void test_st3_fused_subgraphs_and_abort(void) {
     CHECK(vrc == 0 && atomic_load(&sim.voc_calls) == 1ULL && voc_snr >= 38.0,
           "fused Vocoder 1-RPC SNR >= 38 dB (6 cascaded W8A8 layers vs FP32 ref)");
 
+    /* Round-2 [P0] Turn-2 same-session scratch_bank reuse bit-exact check */
+    float *pcm_turn1 = (float *)malloc((size_t)T * bcs * sizeof(float));
+    CHECK(pcm_turn1 != NULL, "alloc pcm_turn1");
+    if (pcm_turn1) {
+        memcpy(pcm_turn1, pcm_s, (size_t)T * bcs * sizeof(float));
+        q4_hyp_audio_wgt_bank_reset(sb);
+        uint64_t vd2_va = 0ULL, vh2_va = 0ULL, tc2_va = 0ULL, ti2_va = 0ULL;
+        uint64_t hc2_va = 0ULL, ho2_va = 0ULL, pcm2_va = 0ULL;
+        q4_audio_st3_vocoder_desc_t *vd2 = (q4_audio_st3_vocoder_desc_t *)q4_hyp_audio_wgt_bank_alloc(sb, sizeof(*vd2), 128u, &vd2_va);
+        float *vh2_s = (float *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * D * sizeof(float), 128u, &vh2_va);
+        (void)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * D * sizeof(float), 128u, &tc2_va);
+        (void)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * inter * sizeof(float), 128u, &ti2_va);
+        (void)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * h1_k * D * sizeof(float), 128u, &hc2_va);
+        (void)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * hdim * sizeof(float), 128u, &ho2_va);
+        float *pcm2_s = (float *)q4_hyp_audio_wgt_bank_alloc(sb, (size_t)T * bcs * sizeof(float), 128u, &pcm2_va);
+        memcpy(vh2_s, vh_in, (size_t)T * D * sizeof(float));
+        memset(pcm2_s, 0xA5, (size_t)T * bcs * sizeof(float));
+        *vd2 = *vd;
+        vd2->vh_inout_va = vh2_va; vd2->tmp_c_va = tc2_va; vd2->tmp_i_va = ti2_va;
+        vd2->head1_cols_va = hc2_va; vd2->head1_out_va = ho2_va; vd2->pcm_out_va = pcm2_va;
+        const int vrc2 = q4_hyp_host_audio_bridge_st3_vocoder(br, vd2_va, pcm2_va, &ab);
+        CHECK(vrc2 == 0 && memcmp(pcm_turn1, pcm2_s, (size_t)T * bcs * sizeof(float)) == 0,
+              "Turn-2 same-session scratch_bank reuse bit-exact vs Turn-1");
+        free(pcm_turn1);
+    }
+
+    /* Round-2 [P1-1] Mismatched layer dim/inter fails closed with ERR_ARG */
+    {
+        q4_audio_st3_conv_layer_t *layers_ptr = (q4_audio_st3_conv_layer_t *)(uintptr_t)layers_va;
+        const uint32_t saved_dim = layers_ptr[0].dim;
+        layers_ptr[0].dim = D + 64u;
+        const int mrc = q4_hyp_host_audio_bridge_st3_vocoder(br, vd_va, pcm_va, &ab);
+        layers_ptr[0].dim = saved_dim;
+        CHECK(mrc != 0, "[P1-1] mismatched conv layer dim rejected fail-closed");
+    }
+
+    /* Round-2 [P2-1] NaN / +/-Inf through GELU executes with 0 UB under UBSan */
+    {
+        float bad_v[4] = { NAN, INFINITY, -INFINITY, -0.5f };
+        q4_hyp_lease_t gl;
+        memset(&gl, 0, sizeof(gl));
+        if (q4_hyp_acquire_lease(&sim.hyp, Q4_HYP_MOD_AUDIO_TTS, 1u, Q4_HYP_PRIO_REALTIME, 1000ULL, &gl) == Q4_HYP_OK) {
+            const int grc = q4_audio_gelu_exec_mt(&sim.hyp, &gl, NULL, bad_v, 4u);
+            CHECK(grc == Q4_HYP_OK && isnan(bad_v[0]) && isinf(bad_v[1]) && bad_v[1] > 0.0f &&
+                  bad_v[2] == 0.0f && isfinite(bad_v[3]),
+                  "[P2-1] aud_fast_gelu_f32 NaN/Inf safe (0 UB)");
+            (void)q4_hyp_release_lease(&sim.hyp, &gl, 1001ULL);
+        }
+    }
+
     /* Test < 1 ms Barge-In Abort & <= 20 ms Preemption mid-subgraph */
     memcpy(vh_s, vh_in, (size_t)T * D * sizeof(float));
     atomic_store(&sim.force_abort_on_call, (uint32_t)(atomic_load(&sim.submit_count) + 1ULL));
@@ -702,6 +752,32 @@ static void test_arabic_tts_ctrl_parser(void) {
               "Quran format succeeds");
         CHECK(strstr(out, "<|ar_") == NULL && strcmp(out, body) == 0,
               "Quran format emits zero control tags and preserves body verbatim");
+    }
+
+    /* 5d-2. Round-2 [P2-2] Long plain-script (> 2.5 KB) Sacred Quran phrase & context word past byte 1023 */
+    {
+        char long_q[3200];
+        size_t pos = 0u;
+        const char *pad_word = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 "; /* مرحبا  */
+        const size_t pw_len = strlen(pad_word);
+        while (pos + pw_len + 128u < 2600u) {
+            memcpy(long_q + pos, pad_word, pw_len);
+            pos += pw_len;
+        }
+        const char *tail_phrase = "\xD8\xB5\xD8\xAF\xD9\x82 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xB8\xD9\x8A\xD9\x85"; /* صدق الله العظيم */
+        memcpy(long_q + pos, tail_phrase, strlen(tail_phrase) + 1u);
+        CHECK(q4_ar_tts_is_sacred_quran(long_q, strlen(long_q)),
+              "[P2-2] plain-script Sacred Quran phrase detected past byte 2500");
+
+        const char *tail_word = "\xD8\xB3\xD9\x88\xD8\xB1\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xA5\xD8\xAE\xD9\x84\xD8\xA7\xD8\xB5"; /* سورة الإخلاص */
+        memcpy(long_q + pos, tail_word, strlen(tail_word) + 1u);
+        CHECK(q4_ar_tts_is_sacred_quran(long_q, strlen(long_q)),
+              "[P2-2] plain-script Sacred Quran context word detected past byte 2500");
+
+        const char *tail_clean = "\xD9\x83\xD9\x8A\xD9\x81 \xD8\xAD\xD8\xA7\xD9\x84\xD9\x83"; /* كيف حالك */
+        memcpy(long_q + pos, tail_clean, strlen(tail_clean) + 1u);
+        CHECK(!q4_ar_tts_is_sacred_quran(long_q, strlen(long_q)),
+              "[P2-2] long non-Quran Arabic text does not false-positive");
     }
 
     /* 5e. 256-iteration deterministic malformed UTF-8 / truncated tag fuzzing */

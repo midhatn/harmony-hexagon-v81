@@ -207,10 +207,65 @@ static bool ctrl_contains_word_utf8(const char *hay, size_t hay_len, const char 
  * 3. Mandatory Sacred Quran & Uthmani Guardrail (100% Bypass)
  * ========================================================================= */
 
+static bool ctrl_quran_check_window(const char *norm_buf, size_t n_pos,
+                                    const char *strip_buf, size_t s_pos) {
+    /* Pass 2: Canonical Sacred Quran phrases (aligned with Harmony ArabicAsrItn guard) */
+    static const char *const k_quran_phrases[] = {
+        "\xD8\xA8\xD8\xB3\xD9\x85 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x85\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x8A\xD9\x85", /* بسم الله الرحمن الرحيم */
+        "\xD8\xA7\xD8\xB9\xD9\x88\xD8\xB0 \xD8\xA8\xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD9\x85\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB4\xD9\x8A\xD8\xB7\xD8\xA7\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAC\xD9\x8A\xD9\x85", /* اعوذ بالله من الشيطان الرجيم */
+        "\xD8\xB5\xD8\xAF\xD9\x82 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xB8\xD9\x8A\xD9\x85", /* صدق الله العظيم */
+        "\xD9\x82\xD8\xA7\xD9\x84 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قال تعالي */
+        "\xD9\x82\xD9\x88\xD9\x84\xD9\x87 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قوله تعالي */
+        "\xD9\x82\xD8\xA7\xD9\x84 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قال الله تعالي */
+        "\xD8\xA7\xD9\x84\xD9\x82\xD8\xB1\xD8\xA7\xD9\x86 \xD8\xA7\xD9\x84\xD9\x83\xD8\xB1\xD9\x8A\xD9\x85", /* القران الكريم */
+        "\xD9\x82\xD9\x84 \xD9\x87\xD9\x88 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD8\xAD\xD8\xAF", /* قل هو الله احد */
+        "\xD8\xA7\xD9\x84\xD8\xAD\xD9\x85\xD8\xAF \xD9\x84\xD9\x84\xD9\x87 \xD8\xB1\xD8\xA8 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85\xD9\x8A\xD9\x86", /* الحمد لله رب العالمين */
+        "\xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD9\x84\xD8\xA7 \xD8\xA7\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xA7 \xD9\x87\xD9\x88 \xD8\xA7\xD9\x84\xD8\xAD\xD9\x8A \xD8\xA7\xD9\x84\xD9\x82\xD9\x8A\xD9\x88\xD9\x85" /* الله لا اله الا هو الحي القيوم */
+    };
+    if (n_pos > 0u) {
+        for (size_t i = 0u; i < sizeof(k_quran_phrases) / sizeof(k_quran_phrases[0]); ++i) {
+            if (strstr(norm_buf, k_quran_phrases[i]) != NULL) return true;
+        }
+    }
+
+    /* Pass 3: Sacred Quran context words (checked on un-folded strip_buf so "آية"
+     * never collides with spoken Egyptian "إيه") */
+    static const char *const k_quran_words[] = {
+        "\xD8\xB3\xD9\x88\xD8\xB1\xD8\xA9", /* سورة */
+        "\xD8\xA7\xD9\x84\xD8\xB3\xD9\x88\xD8\xB1\xD8\xA9", /* السورة */
+        "\xD8\xA2\xD9\x8A\xD8\xA9", /* آية */
+        "\xD8\xA7\xD9\x84\xD8\xA2\xD9\x8A\xD8\xA9", /* الآية */
+        "\xD8\xA2\xD9\x8A\xD8\xA7\xD8\xAA", /* آيات */
+        "\xD8\xA7\xD9\x84\xD8\xA2\xD9\x8A\xD8\xA7\xD8\xAA", /* الآيات */
+        "\xD8\xA7\xD9\x84\xD9\x82\xD8\xB1\xD8\xA2\xD9\x86", /* القرآن */
+        "\xD8\xA7\xD9\x84\xD9\x85\xD8\xB5\xD8\xAD\xD9\x81"  /* المصحف */
+    };
+    if (s_pos > 0u) {
+        for (size_t i = 0u; i < sizeof(k_quran_words) / sizeof(k_quran_words[0]); ++i) {
+            if (ctrl_contains_word_utf8(strip_buf, s_pos, k_quran_words[i])) return true;
+        }
+    }
+    return false;
+}
+
+static size_t ctrl_slide_window(char *buf, size_t len, size_t keep_max) {
+    if (len <= keep_max) return len;
+    size_t cut = len - keep_max;
+    /* Advance to the next word boundary so overlap never splits a UTF-8 char or word */
+    while (cut < len && buf[cut] != ' ') cut++;
+    if (cut < len && buf[cut] == ' ') cut++;
+    if (cut >= len) return 0u;
+    const size_t rem = len - cut;
+    memmove(buf, buf + cut, rem);
+    return rem;
+}
+
 bool q4_ar_tts_is_sacred_quran(const char *utf8_text, size_t len) {
     if (!utf8_text || len == 0u) return false;
 
-    /* Pass 1: Direct Uthmani / Quranic script codepoint check (O(N), 0 false positives) */
+    /* Zero-alloc sliding-window full-length scan: Pass 1 checks every codepoint directly;
+     * Pass 2/3 flush with 128 B word-aligned overlap whenever norm_buf/strip_buf fills so
+     * arbitrarily long plain-script inputs (> 1023 B) never miss Quranic phrases/words. */
     char norm_buf[1024];
     char strip_buf[1024];
     size_t n_pos = 0u;
@@ -238,6 +293,17 @@ bool q4_ar_tts_is_sacred_quran(const char *utf8_text, size_t len) {
         if (ctrl_is_ar_diacritic_or_tatweel(cp)) continue;
 
         if (ctrl_is_utf8_word_sep(cp)) {
+            if (n_pos >= sizeof(norm_buf) - 64u || s_pos >= sizeof(strip_buf) - 64u) {
+                while (n_pos > 0u && norm_buf[n_pos - 1u] == ' ') n_pos--;
+                while (s_pos > 0u && strip_buf[s_pos - 1u] == ' ') s_pos--;
+                norm_buf[n_pos]  = '\0';
+                strip_buf[s_pos] = '\0';
+                if (ctrl_quran_check_window(norm_buf, n_pos, strip_buf, s_pos)) return true;
+                n_pos = ctrl_slide_window(norm_buf, n_pos, 128u);
+                s_pos = ctrl_slide_window(strip_buf, s_pos, 128u);
+                prev_space_n = (n_pos == 0u);
+                prev_space_s = (s_pos == 0u);
+            }
             if (!prev_space_n && n_pos + 1u < sizeof(norm_buf)) {
                 norm_buf[n_pos++] = ' ';
                 prev_space_n = true;
@@ -251,6 +317,17 @@ bool q4_ar_tts_is_sacred_quran(const char *utf8_text, size_t len) {
 
         char enc[4];
         const size_t sb = ctrl_utf8_encode(cp, enc);
+        if (s_pos + sb + 1u >= sizeof(strip_buf)) {
+            while (n_pos > 0u && norm_buf[n_pos - 1u] == ' ') n_pos--;
+            while (s_pos > 0u && strip_buf[s_pos - 1u] == ' ') s_pos--;
+            norm_buf[n_pos]  = '\0';
+            strip_buf[s_pos] = '\0';
+            if (ctrl_quran_check_window(norm_buf, n_pos, strip_buf, s_pos)) return true;
+            n_pos = ctrl_slide_window(norm_buf, n_pos, 128u);
+            s_pos = ctrl_slide_window(strip_buf, s_pos, 128u);
+            prev_space_n = (n_pos == 0u);
+            prev_space_s = (s_pos == 0u);
+        }
         if (s_pos + sb < sizeof(strip_buf)) {
             memcpy(strip_buf + s_pos, enc, sb);
             s_pos += sb;
@@ -259,6 +336,17 @@ bool q4_ar_tts_is_sacred_quran(const char *utf8_text, size_t len) {
 
         const uint32_t ncp = ctrl_norm_ar_cp(cp);
         const size_t nb = ctrl_utf8_encode(ncp, enc);
+        if (n_pos + nb + 1u >= sizeof(norm_buf)) {
+            while (n_pos > 0u && norm_buf[n_pos - 1u] == ' ') n_pos--;
+            while (s_pos > 0u && strip_buf[s_pos - 1u] == ' ') s_pos--;
+            norm_buf[n_pos]  = '\0';
+            strip_buf[s_pos] = '\0';
+            if (ctrl_quran_check_window(norm_buf, n_pos, strip_buf, s_pos)) return true;
+            n_pos = ctrl_slide_window(norm_buf, n_pos, 128u);
+            s_pos = ctrl_slide_window(strip_buf, s_pos, 128u);
+            prev_space_n = (n_pos == 0u);
+            prev_space_s = (s_pos == 0u);
+        }
         if (n_pos + nb < sizeof(norm_buf)) {
             memcpy(norm_buf + n_pos, enc, nb);
             n_pos += nb;
@@ -270,40 +358,7 @@ bool q4_ar_tts_is_sacred_quran(const char *utf8_text, size_t len) {
     norm_buf[n_pos]  = '\0';
     strip_buf[s_pos] = '\0';
 
-    /* Pass 2: Canonical Sacred Quran phrases (aligned with Harmony ArabicAsrItn guard) */
-    static const char *const k_quran_phrases[] = {
-        "\xD8\xA8\xD8\xB3\xD9\x85 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x85\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAD\xD9\x8A\xD9\x85", /* بسم الله الرحمن الرحيم */
-        "\xD8\xA7\xD8\xB9\xD9\x88\xD8\xB0 \xD8\xA8\xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD9\x85\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB4\xD9\x8A\xD8\xB7\xD8\xA7\xD9\x86 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xAC\xD9\x8A\xD9\x85", /* اعوذ بالله من الشيطان الرجيم */
-        "\xD8\xB5\xD8\xAF\xD9\x82 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xB8\xD9\x8A\xD9\x85", /* صدق الله العظيم */
-        "\xD9\x82\xD8\xA7\xD9\x84 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قال تعالي */
-        "\xD9\x82\xD9\x88\xD9\x84\xD9\x87 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قوله تعالي */
-        "\xD9\x82\xD8\xA7\xD9\x84 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xAA\xD8\xB9\xD8\xA7\xD9\x84\xD9\x8A", /* قال الله تعالي */
-        "\xD8\xA7\xD9\x84\xD9\x82\xD8\xB1\xD8\xA7\xD9\x86 \xD8\xA7\xD9\x84\xD9\x83\xD8\xB1\xD9\x8A\xD9\x85", /* القران الكريم */
-        "\xD9\x82\xD9\x84 \xD9\x87\xD9\x88 \xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD8\xA7\xD8\xAD\xD8\xAF", /* قل هو الله احد */
-        "\xD8\xA7\xD9\x84\xD8\xAD\xD9\x85\xD8\xAF \xD9\x84\xD9\x84\xD9\x87 \xD8\xB1\xD8\xA8 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85\xD9\x8A\xD9\x86", /* الحمد لله رب العالمين */
-        "\xD8\xA7\xD9\x84\xD9\x84\xD9\x87 \xD9\x84\xD8\xA7 \xD8\xA7\xD9\x84\xD9\x87 \xD8\xA7\xD9\x84\xD8\xA7 \xD9\x87\xD9\x88 \xD8\xA7\xD9\x84\xD8\xAD\xD9\x8A \xD8\xA7\xD9\x84\xD9\x82\xD9\x8A\xD9\x88\xD9\x85" /* الله لا اله الا هو الحي القيوم */
-    };
-    for (size_t i = 0u; i < sizeof(k_quran_phrases) / sizeof(k_quran_phrases[0]); ++i) {
-        if (strstr(norm_buf, k_quran_phrases[i]) != NULL) return true;
-    }
-
-    /* Pass 3: Sacred Quran context words (checked on un-folded strip_buf so "آية"
-     * never collides with spoken Egyptian "إيه") */
-    static const char *const k_quran_words[] = {
-        "\xD8\xB3\xD9\x88\xD8\xB1\xD8\xA9", /* سورة */
-        "\xD8\xA7\xD9\x84\xD8\xB3\xD9\x88\xD8\xB1\xD8\xA9", /* السورة */
-        "\xD8\xA2\xD9\x8A\xD8\xA9", /* آية */
-        "\xD8\xA7\xD9\x84\xD8\xA2\xD9\x8A\xD8\xA9", /* الآية */
-        "\xD8\xA2\xD9\x8A\xD8\xA7\xD8\xAA", /* آيات */
-        "\xD8\xA7\xD9\x84\xD8\xA2\xD9\x8A\xD8\xA7\xD8\xAA", /* الآيات */
-        "\xD8\xA7\xD9\x84\xD9\x82\xD8\xB1\xD8\xA2\xD9\x86", /* القرآن */
-        "\xD8\xA7\xD9\x84\xD9\x85\xD8\xB5\xD8\xAD\xD9\x81"  /* المصحف */
-    };
-    for (size_t i = 0u; i < sizeof(k_quran_words) / sizeof(k_quran_words[0]); ++i) {
-        if (ctrl_contains_word_utf8(strip_buf, s_pos, k_quran_words[i])) return true;
-    }
-
-    return false;
+    return ctrl_quran_check_window(norm_buf, n_pos, strip_buf, s_pos);
 }
 
 /* =========================================================================

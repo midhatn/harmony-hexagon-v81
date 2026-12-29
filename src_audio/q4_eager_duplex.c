@@ -1766,6 +1766,7 @@ static void st_layernorm(const float *x, const float *w, const float *b,
 /* Branchless range-reduced exp(-u) for u >= 0 (max rel err < 2e-7) + A&S 7.1.26 erf
  * (max abs err < 1.5e-7) — zero scalar erff/expf calls -> auto-vectorizes cleanly! */
 static inline float st_fast_exp_neg_f32(float u) {
+    if (!isfinite(u) || u < 0.0f) return 1.0f;
     if (u >= 40.0f) return 0.0f;
     const float inv_ln2 = 1.4426950408889634f;
     const float ln2     = 0.6931471805599453f;
@@ -1783,6 +1784,10 @@ static void st_gelu_exact_inplace(float *x, size_t n) {
     const float inv_sqrt2 = 0.7071067811865475244f;
     for (size_t i = 0u; i < n; i++) {
         const float v = x[i];
+        if (!isfinite(v)) {
+            x[i] = (v < 0.0f) ? 0.0f : v;
+            continue;
+        }
         const float az = fabsf(v) * inv_sqrt2;
         if (az >= 6.0f) {
             x[i] = (v > 0.0f) ? v : 0.0f;
@@ -2027,9 +2032,20 @@ static int st_ctx_init_from_memory(uint8_t *base,
     ctx->is_mmap   = is_mmap;
     ctx->hdr       = hdr;
     ctx->geom      = g;
-    /* Default auto thread count = 2 (matches pipecat-ai/smart-turn#48 optimal ARM64 p50/p95). */
+    /* Rule-1 hardware-aware auto thread count: persistent st_pool_t scales cleanly to
+     * 4T on >=6-core Oryon/flagship ARM64 (215 ms vs 349 ms at 2T on SM8850), while
+     * keeping 2T on smaller <6-core devices to avoid oversubscription. */
     const int st_max_thr = Q4_ST_MAX_POOL_WORKERS + 1;
-    ctx->n_threads = (n_threads > 0) ? ((n_threads > st_max_thr) ? st_max_thr : n_threads) : 2;
+    int auto_thr = 2;
+#ifdef _SC_NPROCESSORS_ONLN
+    {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 6L)      auto_thr = 4;
+        else if (ncpu >= 2L) auto_thr = 2;
+        else if (ncpu == 1L) auto_thr = 1;
+    }
+#endif
+    ctx->n_threads = (n_threads > 0) ? ((n_threads > st_max_thr) ? st_max_thr : n_threads) : auto_thr;
 
     if (pthread_mutex_init(&ctx->score_mu, NULL) != 0) {
         free(tbl);

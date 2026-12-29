@@ -2605,7 +2605,7 @@ int q4_hyp_audio_wgt_bank_pack_mat(q4_hyp_audio_wgt_bank_t *bank,
     return Q4_HYP_OK;
 }
 
-void q4_hyp_audio_wgt_bank_sync_to_dsp(q4_hyp_audio_wgt_bank_t *bank) {
+static void aud_wgt_bank_cpu_write_begin(q4_hyp_audio_wgt_bank_t *bank) {
     if (!bank) return;
 #if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
     if (bank->is_dmabuf && bank->dmabuf_fd >= 0) {
@@ -2615,15 +2615,13 @@ void q4_hyp_audio_wgt_bank_sync_to_dsp(q4_hyp_audio_wgt_bank_t *bank) {
         if (!s || !s->iocoherent) {
 #if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_START)
             aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_END   | DMA_BUF_SYNC_WRITE);
 #endif
         }
-        aud_cdsp_dsb_osh();
     }
 #endif
 }
 
-void q4_hyp_audio_wgt_bank_sync_from_dsp(q4_hyp_audio_wgt_bank_t *bank) {
+static void aud_wgt_bank_cpu_write_end(q4_hyp_audio_wgt_bank_t *bank) {
     if (!bank) return;
 #if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
     if (bank->is_dmabuf && bank->dmabuf_fd >= 0) {
@@ -2631,14 +2629,56 @@ void q4_hyp_audio_wgt_bank_sync_from_dsp(q4_hyp_audio_wgt_bank_t *bank) {
             (bank->bridge && bank->bridge->submit_cmd == aud_cdsp_submit_cmd)
             ? (const aud_cdsp_fastrpc_t *)bank->bridge->transport_ctx : NULL;
         if (!s || !s->iocoherent) {
-#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_START)
-            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_END   | DMA_BUF_SYNC_READ);
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_END)
+            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 #endif
         }
         aud_cdsp_dsb_osh();
     }
 #endif
+}
+
+static void aud_wgt_bank_cpu_read_begin(q4_hyp_audio_wgt_bank_t *bank) {
+    if (!bank) return;
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+    if (bank->is_dmabuf && bank->dmabuf_fd >= 0) {
+        const aud_cdsp_fastrpc_t *s =
+            (bank->bridge && bank->bridge->submit_cmd == aud_cdsp_submit_cmd)
+            ? (const aud_cdsp_fastrpc_t *)bank->bridge->transport_ctx : NULL;
+        aud_cdsp_dsb_osh();
+        if (!s || !s->iocoherent) {
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_START)
+            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+#endif
+        }
+    }
+#endif
+}
+
+static void aud_wgt_bank_cpu_read_end(q4_hyp_audio_wgt_bank_t *bank) {
+    if (!bank) return;
+#if defined(__ANDROID__) && defined(Q4_AUDIO_FASTRPC_DLOPEN) && defined(Q4_AUDIO_HAVE_DSP_STUB)
+    if (bank->is_dmabuf && bank->dmabuf_fd >= 0) {
+        const aud_cdsp_fastrpc_t *s =
+            (bank->bridge && bank->bridge->submit_cmd == aud_cdsp_submit_cmd)
+            ? (const aud_cdsp_fastrpc_t *)bank->bridge->transport_ctx : NULL;
+        if (!s || !s->iocoherent) {
+#if defined(Q4_HYP_HAVE_DMABUF_IOCTL) && defined(DMA_BUF_SYNC_END)
+            aud_cdsp_dmabuf_sync(bank->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+#endif
+        }
+        aud_cdsp_dsb_osh();
+    }
+#endif
+}
+
+void q4_hyp_audio_wgt_bank_sync_to_dsp(q4_hyp_audio_wgt_bank_t *bank) {
+    aud_wgt_bank_cpu_write_end(bank);
+}
+
+void q4_hyp_audio_wgt_bank_sync_from_dsp(q4_hyp_audio_wgt_bank_t *bank) {
+    aud_wgt_bank_cpu_read_begin(bank);
+    aud_wgt_bank_cpu_read_end(bank);
 }
 
 int q4_hyp_audio_wgt_bank_commit(q4_hyp_audio_wgt_bank_t *bank) {
@@ -2938,8 +2978,10 @@ int q4_st3_npu_session_ensure(void **io_session,
         view->ve_inter == 0u || (view->ve_inter & 63u) != 0u ||
         view->ve_n_blocks == 0u || view->ve_n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
         view->ve_last_layers == 0u || view->ve_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
-        view->ve_tattn_heads == 0u || view->ve_tattn_units == 0u || (view->ve_tattn_units & 63u) != 0u ||
-        view->ve_sattn_heads == 0u || view->ve_sattn_units == 0u || (view->ve_sattn_units & 63u) != 0u ||
+        view->ve_tattn_heads == 0u || view->ve_tattn_units == 0u ||
+        view->ve_tattn_units > view->ve_dim || (view->ve_tattn_units & 63u) != 0u ||
+        view->ve_sattn_heads == 0u || view->ve_sattn_units == 0u ||
+        view->ve_sattn_units > view->ve_dim || (view->ve_sattn_units & 63u) != 0u ||
         view->voc_dim == 0u || (view->voc_dim & 63u) != 0u ||
         view->voc_inter == 0u || (view->voc_inter & 63u) != 0u ||
         view->voc_conv_layers == 0u || view->voc_conv_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
@@ -3022,6 +3064,7 @@ int q4_st3_npu_session_ensure(void **io_session,
 
     q4_hyp_audio_wgt_bank_t *wb = sess->wgt_bank;
     int rc = Q4_HYP_OK;
+    aud_wgt_bank_cpu_write_begin(wb);
 
     sess->ve_proj_in_va  = q4_hyp_audio_wgt_bank_copy(wb, view->ve_proj_in.data,
                                                       (size_t)view->ve_dim * pin_rs, 128u);
@@ -3113,6 +3156,8 @@ int q4_st3_npu_session_ensure(void **io_session,
     }
     if (rc == Q4_HYP_OK) {
         rc = q4_hyp_audio_wgt_bank_commit(wb);
+    } else {
+        aud_wgt_bank_cpu_write_end(wb);
     }
     if (rc != Q4_HYP_OK) {
         void *tmp = sess;
@@ -3145,7 +3190,8 @@ int q4_st3_npu_run_ve_all_steps(void *session,
         total_steps == 0u) {
         return Q4_ST3_NPU_UNAVAIL;
     }
-    if (sess->bridge != q4_hyp_host_audio_runtime_get_bridge()) {
+    if (sess->bridge != q4_hyp_host_audio_runtime_get_bridge() ||
+        sess->runtime_gen == 0ULL || sess->runtime_gen != hc_audio_runtime_gen()) {
         return Q4_ST3_NPU_UNAVAIL;
     }
 
@@ -3180,6 +3226,7 @@ int q4_st3_npu_run_ve_all_steps(void *session,
     uint64_t tmpi_va = 0ULL, qscr_va = 0ULL, cscr_va = 0ULL, vc_va = 0ULL, vu_va = 0ULL;
     uint64_t sscr_va = 0ULL;
 
+    aud_wgt_bank_cpu_write_begin(sb);
     q4_audio_st3_ve_step_desc_t *desc =
         (q4_audio_st3_ve_step_desc_t *)q4_hyp_audio_wgt_bank_alloc(sb, sizeof(*desc), 128u, &desc_va);
     q4_audio_st3_ve_kv_t *kvt =
@@ -3198,6 +3245,7 @@ int q4_st3_npu_run_ve_all_steps(void *session,
 
     if (!desc || !kvt || !xt_buf || !h_buf || !tc_buf || !ti_buf ||
         !qs_buf || !cs_buf || !vc_buf || !vu_buf || !ss_buf || !rope_va || !tadd_va) {
+        aud_wgt_bank_cpu_write_end(sb);
         return Q4_ST3_NPU_UNAVAIL;
     }
 
@@ -3205,6 +3253,7 @@ int q4_st3_npu_run_ve_all_steps(void *session,
     for (uint32_t b = 0u; b < nb; ++b) {
         if (!kv->tk_cond[b] || !kv->tv_cond[b] || !kv->tk_uncond[b] || !kv->tv_uncond[b] ||
             !kv->sk_cond[b] || !kv->sv_cond[b] || !kv->sk_uncond[b] || !kv->sv_uncond[b]) {
+            aud_wgt_bank_cpu_write_end(sb);
             return Q4_ST3_NPU_UNAVAIL;
         }
         kvt[b].tk_cond_va   = q4_hyp_audio_wgt_bank_copy(sb, kv->tk_cond[b],   tkv_b, 128u);
@@ -3217,6 +3266,7 @@ int q4_st3_npu_run_ve_all_steps(void *session,
         kvt[b].sv_uncond_va = q4_hyp_audio_wgt_bank_copy(sb, kv->sv_uncond[b], skv_b, 128u);
         if (!kvt[b].tk_cond_va || !kvt[b].tv_cond_va || !kvt[b].tk_uncond_va || !kvt[b].tv_uncond_va ||
             !kvt[b].sk_cond_va || !kvt[b].sv_cond_va || !kvt[b].sk_uncond_va || !kvt[b].sv_uncond_va) {
+            aud_wgt_bank_cpu_write_end(sb);
             return Q4_ST3_NPU_UNAVAIL;
         }
     }
@@ -3252,21 +3302,27 @@ int q4_st3_npu_run_ve_all_steps(void *session,
     desc->v_uncond_va       = vu_va;
     desc->rope_theta_va     = rope_va;
     desc->scores_scratch_va = sscr_va;
+    desc->t_add_va          = tadd_va;
+    aud_wgt_bank_cpu_write_end(sb);
 
     for (uint32_t step = 0u; step < total_steps; ++step) {
         if (abort_opt && atomic_load_explicit(abort_opt, memory_order_acquire)) {
             return Q4_ST3_NPU_ABORTED;
         }
-        desc->t_add_va = tadd_va + (uint64_t)step * (uint64_t)tadd_step_b;
-        q4_hyp_audio_wgt_bank_sync_to_dsp(sb);
+        if (step > 0u) {
+            aud_wgt_bank_cpu_write_begin(sb);
+            desc->t_add_va = tadd_va + (uint64_t)step * (uint64_t)tadd_step_b;
+            aud_wgt_bank_cpu_write_end(sb);
+        }
         const int brc = q4_hyp_host_audio_bridge_st3_ve_step(sess->bridge, desc_va, xt_va, abort_opt);
         if (brc == Q4_HYP_BRIDGE_ABORTED)   return Q4_ST3_NPU_ABORTED;
         if (brc == Q4_HYP_BRIDGE_PREEMPTED) return Q4_ST3_NPU_PREEMPT;
         if (brc != Q4_HYP_BRIDGE_OK)        return Q4_ST3_NPU_UNAVAIL;
     }
 
-    q4_hyp_audio_wgt_bank_sync_from_dsp(sb);
+    aud_wgt_bank_cpu_read_begin(sb);
     memcpy(xt_inout, xt_buf, xt_b);
+    aud_wgt_bank_cpu_read_end(sb);
     return Q4_ST3_NPU_OK;
 }
 
@@ -3279,7 +3335,8 @@ int q4_st3_npu_run_vocoder(void *session,
     if (!sess || !sess->bridge || !sess->wgt_bank || !vh_post_embed || !pcm_out || T_voc == 0u) {
         return Q4_ST3_NPU_UNAVAIL;
     }
-    if (sess->bridge != q4_hyp_host_audio_runtime_get_bridge()) {
+    if (sess->bridge != q4_hyp_host_audio_runtime_get_bridge() ||
+        sess->runtime_gen == 0ULL || sess->runtime_gen != hc_audio_runtime_gen()) {
         return Q4_ST3_NPU_UNAVAIL;
     }
 
@@ -3298,6 +3355,7 @@ int q4_st3_npu_run_vocoder(void *session,
     uint64_t desc_va = 0ULL, vh_va = 0ULL, tc_va = 0ULL, ti_va = 0ULL;
     uint64_t cols_va = 0ULL, h1_va = 0ULL, pcm_va = 0ULL;
 
+    aud_wgt_bank_cpu_write_begin(sb);
     q4_audio_st3_vocoder_desc_t *desc =
         (q4_audio_st3_vocoder_desc_t *)q4_hyp_audio_wgt_bank_alloc(sb, sizeof(*desc), 128u, &desc_va);
     float *vh_buf  = (float *)q4_hyp_audio_wgt_bank_alloc(sb, vh_b, 128u, &vh_va);
@@ -3307,6 +3365,7 @@ int q4_st3_npu_run_vocoder(void *session,
     void  *h1_buf  = q4_hyp_audio_wgt_bank_alloc(sb, h1_b, 128u, &h1_va);
     float *pcm_buf = (float *)q4_hyp_audio_wgt_bank_alloc(sb, pcm_b, 128u, &pcm_va);
     if (!desc || !vh_buf || !tc_buf || !ti_buf || !col_buf || !h1_buf || !pcm_buf) {
+        aud_wgt_bank_cpu_write_end(sb);
         return Q4_ST3_NPU_UNAVAIL;
     }
 
@@ -3333,15 +3392,16 @@ int q4_st3_npu_run_vocoder(void *session,
     desc->bn_sh_va        = sess->voc_bn_sh_va;
     desc->head1_w         = sess->voc_head1_w;
     desc->head2_w         = sess->voc_head2_w;
+    aud_wgt_bank_cpu_write_end(sb);
 
-    q4_hyp_audio_wgt_bank_sync_to_dsp(sb);
     const int brc = q4_hyp_host_audio_bridge_st3_vocoder(sess->bridge, desc_va, pcm_va, abort_opt);
     if (brc == Q4_HYP_BRIDGE_ABORTED)   return Q4_ST3_NPU_ABORTED;
     if (brc == Q4_HYP_BRIDGE_PREEMPTED) return Q4_ST3_NPU_PREEMPT;
     if (brc != Q4_HYP_BRIDGE_OK)        return Q4_ST3_NPU_UNAVAIL;
 
-    q4_hyp_audio_wgt_bank_sync_from_dsp(sb);
+    aud_wgt_bank_cpu_read_begin(sb);
     memcpy(pcm_out, pcm_buf, pcm_b);
+    aud_wgt_bank_cpu_read_end(sb);
     return Q4_ST3_NPU_OK;
 }
 
