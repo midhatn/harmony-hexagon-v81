@@ -95,7 +95,7 @@ void main() {
         vhi = (intBitsToFloat(d_hi) * sm.d_unit) * ds_hi;
     } else {
         QvkPbUvec2Ro hm_buf = QvkPbUvec2Ro(pc.aux0_bda);
-        const uvec2   hxm   = hm_buf.v[sm.h_meta_off + col];
+        const uvec2   hxm   = hm_buf.v[pb_xmeta_blk128_idx(sm.h_meta_off, col, 4u, 0u)];
         const int64_t b256  = int64_t(int(hxm.y)) * int64_t(sm.d_c256_eff);
         const int     br_i  = int(b256 & int64_t(255));
         const int     bq    = int((b256 - int64_t(br_i)) >> 8);

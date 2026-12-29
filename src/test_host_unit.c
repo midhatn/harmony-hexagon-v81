@@ -41289,13 +41289,18 @@ int main(void) {
             bad_f2.up_qtype    = Q4_QT_HVX_FITQ2_FQ1P5;
             bad_f2.down_qtype  = Q4_QT_HVX_FITQ2_FQ3;
 
-            q4_vk_pb_v2_slab_plan_t p_b128;
+            q4_vk_pb_v2_slab_plan_t p_b128, p_b128_huge;
             int rc_p = q4_tier2_gpu_vk_plan_pb_v2_slab_ex(13u * 1024u * 1024u + 768u * 1024u, true, true, &p_b128);
+            int rc_ph = q4_tier2_gpu_vk_plan_pb_v2_slab_ex(64u * 1024u * 1024u, true, true, &p_b128_huge);
             uint32_t ox = 0u, ogu = 0u, oh = 0u, odn = 0u;
-            bool fits_b128 = (rc_p == 0 && p_b128.sz_x_meta == 262144u && p_b128.sz_h_meta == 65536u &&
-                              p_b128.meta_end == 327680u &&
+            bool fits_b128 = (rc_p == 0 && p_b128.blk128_meta && p_b128.sz_x_meta == 262144u &&
+                              p_b128.sz_h_meta == 65536u && p_b128.meta_end == 327680u &&
                               q4_tier2_gpu_vk_pb_v2_subbatch_fits(&p_b128, 512u, 256u, &ox, &ogu, &oh, &odn) &&
-                              ox == p_b128.meta_end && odn == p_b128.meta_end);
+                              ox == p_b128.meta_end && odn == p_b128.meta_end &&
+                              rc_ph == 0 &&
+                              q4_tier2_gpu_vk_pb_v2_subbatch_fits(&p_b128_huge, 2048u, 2048u, NULL, NULL, NULL, NULL) &&
+                              !q4_tier2_gpu_vk_pb_v2_subbatch_fits(&p_b128_huge, 2064u, 2048u, NULL, NULL, NULL, NULL) &&
+                              !q4_tier2_gpu_vk_pb_v2_subbatch_fits(&p_b128_huge, 2048u, 2064u, NULL, NULL, NULL, NULL));
 
             const char *mwq_yes[2] = { "VK_KHR_cooperative_matrix", "VK_QCOM_shader_multiple_wait_queues" };
             const char *mwq_no[1]  = { "VK_KHR_cooperative_matrix" };
@@ -41367,7 +41372,10 @@ int main(void) {
                     memset(eds, 0, sizeof(eds));
                     eds[0].layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
                     eds[1].layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
-                    q4_expert_cache_t *ec_f2 = q4_ecache_create(t1_path, 1u, 2u, locs, 4096u, &c1, 1u, 1, NULL);
+                    _Atomic uint32_t sh_rdy[2];
+                    atomic_init(&sh_rdy[0], 0u);
+                    atomic_init(&sh_rdy[1], 0u);
+                    q4_expert_cache_t *ec_f2 = q4_ecache_create(t1_path, 1u, 2u, locs, 4096u, &c1, 1u, 1, sh_rdy);
                     if (ec_f2) {
                         const uint16_t eids[2] = { 0u, 1u };
                         q4_expert_dispatch_entry_t ents[2];
@@ -41379,15 +41387,23 @@ int main(void) {
                         uint32_t f_yes = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true,  info_with_t1);
                         uint32_t pin_id = info_with_t1[0].t2_slot_id;
                         q4_ecache_pin_t2_slots(ec_f2, &pin_id, 1u);
-                        q4_ecache_t2_gpu_info_t info_pinned[2], info_unpinned[2];
+                        q4_ecache_t2_gpu_info_t info_pinned[2], info_unpinned[2], info_rdy_fail[2];
                         uint32_t f_pin = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_pinned);
                         q4_ecache_unpin_t2_slots(ec_f2, &pin_id, 1u);
                         uint32_t f_unp = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_unpinned);
+                        /* R2 [P1-1]: T1 slots with ready_words != 1u (0=pending or 2=failed) MUST be rejected! */
+                        const uint32_t sid0 = pin_id & ~Q4_ECACHE_GPU_SLOT_T1_BIT;
+                        atomic_store_explicit(&sh_rdy[sid0], 2u, memory_order_release);
+                        uint32_t f_rdy2 = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_rdy_fail);
+                        atomic_store_explicit(&sh_rdy[sid0], 0u, memory_order_release);
+                        uint32_t f_rdy0 = q4_ecache_query_t2_fitq_layer_ex(ec_f2, 0u, eds, 2u, true, info_rdy_fail);
+                        atomic_store_explicit(&sh_rdy[sid0], 1u, memory_order_release);
                         CHECK(prc == 0 && f_no == 0u && f_yes == 2u &&
                               (pin_id & Q4_ECACHE_GPU_SLOT_T1_BIT) != 0u &&
                               f_pin == 1u && !info_pinned[0].eligible && info_pinned[1].eligible &&
-                              f_unp == 2u && info_unpinned[0].eligible && info_unpinned[1].eligible,
-                              "v4.2.1 PR-H1 T1 FITQ2 query + Q4_ECACHE_GPU_SLOT_T1_BIT pin/unpin prevents eviction cleanly");
+                              f_unp == 2u && info_unpinned[0].eligible && info_unpinned[1].eligible &&
+                              f_rdy2 == 1u && f_rdy0 == 1u && !info_rdy_fail[0].eligible && info_rdy_fail[1].eligible,
+                              "v4.2.1 PR-H1 T1 FITQ2 query + ready_words==1u guard + Q4_ECACHE_GPU_SLOT_T1_BIT pin/unpin");
                         q4_ecache_destroy(ec_f2);
                     }
                     free(t1_mem);

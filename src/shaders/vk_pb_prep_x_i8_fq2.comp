@@ -74,7 +74,7 @@ void main() {
                 xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col0 + c_rel, 16u, blk)] = uvec2(0u, 0u);
             }
         } else if (tid < 4u) {
-            xm.v[d.x_meta_off + col0 + tid] = uvec2(0u, 0u);
+            xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col0 + tid, 16u, 0u)] = uvec2(0u, 0u);
         }
         return;
     }
@@ -193,7 +193,7 @@ void main() {
             QVK_SG_REDUCE_SUM_I32(my_sum)
 
             if (lane == 0u) {
-                xm.v[d.x_meta_off + col] = uvec2(floatBitsToUint(sc), uint(my_sum));
+                xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u, 0u)] = uvec2(floatBitsToUint(sc), uint(my_sum));
             }
         }
     } else {
@@ -203,7 +203,7 @@ void main() {
                 xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u, lane)] = uvec2(0u, 0u);
             }
         } else if (lane == 0u) {
-            xm.v[d.x_meta_off + col] = uvec2(0u, 0u);
+            xm.v[pb_xmeta_blk128_idx(d.x_meta_off, col, 16u, 0u)] = uvec2(0u, 0u);
         }
     }
 

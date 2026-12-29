@@ -1978,6 +1978,7 @@ typedef struct q4_vk_pb_v2_slab_plan {
     uint32_t max_strips;
     uint32_t max_xslots;
     bool     mode_int8;
+    bool     blk128_meta;      /* v4.2.1 PR-H1: true when 320 KiB blk128 metadata layout is active */
 } q4_vk_pb_v2_slab_plan_t;
 
 /* Engine v1.2.0 (#916): GPU Pass B per-expert job for CoopMat FP16 co-execution */
