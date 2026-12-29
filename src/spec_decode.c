@@ -22,6 +22,8 @@
 #include "think_loop_breaker.h"
 #include "sam_spec.h"
 #include "q4_suffix_tree.h"
+#include "q4_token_recycling.h"
+#include "q4_evict_tree.h"
 #include "thermal_guard.h"
 
 #include <float.h>
@@ -3017,6 +3019,190 @@ static uint32_t spec_adapt_8gb_eff_dn(bool used_tree_verify,
     return (max_d > 0u && max_d < actual_dn) ? max_d : actual_dn;
 }
 
+/* Wave-2 W2-1: Prune an ancestor-closed q4_spec_tree_t to its optimal EVICT prefix [0..new_k-1],
+ * recomputing is_fork_child[]/n_forks and validating tree invariants fail-closed. */
+static bool spec_evict_prune_tree_prefix(q4_spec_tree_t *tree, uint32_t new_k) {
+    if (!tree || new_k < 2u || new_k >= tree->k_nodes || tree->k_nodes > Q4_TREE_MAX_NODES) {
+        return false;
+    }
+    q4_spec_tree_t pruned = *tree;
+    pruned.k_nodes = new_k;
+    uint32_t nf = 0u;
+    pruned.is_fork_child[0] = 0u;
+    for (uint32_t ti = 1u; ti < new_k; ti++) {
+        pruned.is_fork_child[ti] = 0u;
+        for (uint32_t tj = 1u; tj < ti; tj++) {
+            if (pruned.parent_idx[tj] == pruned.parent_idx[ti]) {
+                pruned.is_fork_child[ti] = 1u;
+                nf++;
+                break;
+            }
+        }
+    }
+    for (uint32_t ti = new_k; ti < Q4_TREE_MAX_NODES; ti++) {
+        pruned.tokens[ti]        = 0;
+        pruned.parent_idx[ti]    = 0xFFu;
+        pruned.depth[ti]         = 0u;
+        pruned.is_fork_child[ti] = 0u;
+        pruned.slot_idx[ti]      = 0xFFu;
+    }
+    pruned.n_forks = nf;
+    const bool ok = (pruned.tree_kind == Q4_TREE_KIND_SPINE)
+                  ? q4_tree_validate(&pruned)
+                  : q4_tree_validate_general(&pruned);
+    if (!ok) return false;
+    *tree = pruned;
+    return true;
+}
+
+/* Wave-2 W2-1: Re-anchor forked branches of an Astra/Spine tree using live 512 KiB L2
+ * Token Recycling target-logit adjacency priors (+0 B DMA, 0.000% target verification drift). */
+static bool spec_trec_apply_reanchor_to_tree(q4_token_recycling_t *trec,
+                                             int32_t anchor_tok,
+                                             uint32_t max_draft,
+                                             uint32_t vocab,
+                                             q4_spec_tree_t *io_tree,
+                                             float io_draft_reach[Q4_TREE_MAX_NODES]) {
+    if (!trec || !io_tree || !io_draft_reach || io_tree->n_forks == 0u ||
+        io_tree->k_nodes < 3u || io_tree->k_nodes > Q4_TREE_MAX_NODES) {
+        return false;
+    }
+    const uint32_t df_n = io_tree->k_nodes - 1u;
+    int32_t df_toks[Q4_TREE_MAX_NODES];
+    int8_t  df_pars[Q4_TREE_MAX_NODES];
+    float   df_probs[Q4_TREE_MAX_NODES];
+    for (uint32_t bi = 0u; bi < df_n; bi++) {
+        const uint32_t tn = 1u + bi;
+        df_toks[bi]  = io_tree->tokens[tn];
+        df_pars[bi]  = (io_tree->parent_idx[tn] == 0u)
+                     ? -1 : (int8_t)(io_tree->parent_idx[tn] - 1u);
+        df_probs[bi] = io_draft_reach[bi];
+    }
+    uint32_t cap = (max_draft < (Q4_TREE_MAX_NODES - 1u)) ? max_draft : (Q4_TREE_MAX_NODES - 1u);
+    if (cap < df_n) cap = df_n;
+    q4_trec_reanchor_out_t re_out;
+    if (!q4_token_recycling_reanchor_forks(trec, anchor_tok, df_toks, df_pars, df_probs,
+                                           df_n, cap, vocab, 0.35f, &re_out) ||
+        !re_out.applied || re_out.n_draft == 0u || re_out.n_draft >= Q4_TREE_MAX_NODES) {
+        return false;
+    }
+
+    q4_spec_tree_t cand;
+    memset(&cand, 0, sizeof(cand));
+    cand.tokens[0]        = anchor_tok;
+    cand.parent_idx[0]    = 0xFFu;
+    cand.depth[0]         = 0u;
+    cand.is_fork_child[0] = 0u;
+    cand.slot_idx[0]      = 0xFFu;
+    cand.tree_kind        = io_tree->tree_kind;
+    uint32_t nf = 0u;
+    const uint32_t tk = 1u + re_out.n_draft;
+    for (uint32_t i = 0u; i < re_out.n_draft; i++) {
+        const uint32_t nid = 1u + i;
+        const uint8_t  par = (re_out.parent[i] < 0) ? 0u : (uint8_t)(re_out.parent[i] + 1);
+        if (par >= nid || re_out.tokens[i] < 0 || (uint32_t)re_out.tokens[i] >= vocab) {
+            return false;
+        }
+        cand.tokens[nid]     = re_out.tokens[i];
+        cand.parent_idx[nid] = par;
+        cand.depth[nid]      = (uint8_t)(cand.depth[par] + 1u);
+        cand.slot_idx[nid]   = (uint8_t)(cand.depth[nid] > 0u ? (cand.depth[nid] - 1u) : 0u);
+        for (uint32_t tj = 1u; tj < nid; tj++) {
+            if (cand.parent_idx[tj] == par) {
+                cand.is_fork_child[nid] = 1u;
+                nf++;
+                break;
+            }
+        }
+    }
+    for (uint32_t ti = tk; ti < Q4_TREE_MAX_NODES; ti++) {
+        cand.parent_idx[ti] = 0xFFu;
+        cand.slot_idx[ti]   = 0xFFu;
+    }
+    cand.k_nodes = tk;
+    cand.n_forks = nf;
+    const bool ok = (cand.tree_kind == Q4_TREE_KIND_SPINE)
+                  ? q4_tree_validate(&cand)
+                  : q4_tree_validate_general(&cand);
+    if (!ok) return false;
+
+    *io_tree = cand;
+    for (uint32_t i = 0u; i < re_out.n_draft; i++) {
+        io_draft_reach[i] = re_out.probs[i];
+    }
+    return true;
+}
+
+/* Wave-2 W2-1: Zero-draft-cost EVICT tail stitching (up to K<=16 on linear/non-fused paths,
+ * K<=8 on fused OP=19) extending high-confidence chains strictly when theta(k) improves. */
+static uint32_t spec_evict_stitch_linear_tail(const q4_evict_cost_model_t *cm,
+                                              q4_token_recycling_t *trec,
+                                              const q4_tokenizer_t *tok,
+                                              bool ignore_eos,
+                                              int32_t anchor_tok,
+                                              int32_t *drafts,
+                                              const float *cal_slot_probs,
+                                              uint32_t actual_dn,
+                                              uint32_t max_verify_k,
+                                              uint32_t vocab) {
+    if (!cm || !trec || !drafts || !cal_slot_probs || actual_dn == 0u ||
+        (1u + actual_dn) >= max_verify_k || max_verify_k > Q4_EVICT_MAX_K) {
+        return actual_dn;
+    }
+    if (!ignore_eos && tok && q4_tok_is_stop(tok, drafts[actual_dn - 1u])) {
+        return actual_dn;
+    }
+
+    const uint32_t room = max_verify_k - (1u + actual_dn);
+    int32_t tail_toks[Q4_EVICT_MAX_DRAFT];
+    float   tail_probs[Q4_EVICT_MAX_DRAFT];
+    uint32_t n_tail = 0u;
+    int32_t cur_k = drafts[actual_dn - 1u];
+    for (uint32_t s = 0u; s < room && s < Q4_EVICT_MAX_DRAFT; s++) {
+        int32_t nxt[Q4_TREC_TOP_K];
+        if (q4_token_recycling_lookup(trec, cur_k, nxt) == 0u) break;
+        if (nxt[0] < 0 || (uint32_t)nxt[0] >= vocab) break;
+        tail_toks[n_tail]  = nxt[0];
+        tail_probs[n_tail] = 0.62f;
+        n_tail++;
+        cur_k = nxt[0];
+        if (!ignore_eos && tok && q4_tok_is_stop(tok, cur_k)) break;
+    }
+    if (n_tail == 0u) return actual_dn;
+
+    q4_evict_tree_t ev_chain;
+    memset(&ev_chain, 0, sizeof(ev_chain));
+    ev_chain.k_nodes             = 1u + actual_dn;
+    ev_chain.tokens[0]           = anchor_tok;
+    ev_chain.parent[0]           = Q4_EVICT_NO_PARENT;
+    ev_chain.depth[0]            = 0u;
+    ev_chain.reach_prob_exact[0] = 1.0f;
+    ev_chain.edge_prob_exact[0]  = 1.0f;
+    ev_chain.reach_prob_rank[0]  = 1.0f;
+    double cum = 1.0;
+    for (uint32_t d = 0u; d < actual_dn; d++) {
+        const uint32_t nid = 1u + d;
+        float p = cal_slot_probs[d];
+        if (!isfinite(p) || p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        cum *= (double)p;
+        ev_chain.tokens[nid]           = drafts[d];
+        ev_chain.parent[nid]           = (uint8_t)d;
+        ev_chain.depth[nid]            = (uint8_t)nid;
+        ev_chain.edge_prob_exact[nid]  = p;
+        ev_chain.reach_prob_exact[nid] = (float)cum;
+        ev_chain.reach_prob_rank[nid]  = (float)cum;
+    }
+
+    const uint32_t added = q4_evict_stitch_tail(cm, &ev_chain, actual_dn,
+                                                tail_toks, tail_probs, n_tail,
+                                                max_verify_k, vocab);
+    for (uint32_t s = 0u; s < added; s++) {
+        drafts[actual_dn + s] = ev_chain.tokens[1u + actual_dn + s];
+    }
+    return actual_dn + added;
+}
+
 q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                const int32_t *prompt_ids,
                                uint32_t n_prompt,
@@ -3421,6 +3607,20 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
     /* Real hardware/model timing gate: synthetic cpu-ref without a loaded .q4rm runs an O(K)
      * vocab memset loop with zero weight-bandwidth amortization; keep pure AL-only K=8/4/2 there. */
     const bool adapt_al_real_timing = (strcmp(hw->backend, "cpu-ref") != 0 || hw->has_rm_file);
+    /* Wave-2 W2-1: Clean-room EVICT/EcoSpec cost model + 512 KiB L2 Token Recycling matrix.
+     * Env checked ONCE per turn (Q4_EVICT_TREE=0 / Q4_TREE_CALIB_TAU / Q4_TOKEN_RECYCLING=0);
+     * 0 B heap when spec_mode==OFF or max_tokens<=1, 0.000% Sacred Quran / greedy drift! */
+    const bool  evict_on  = (!gp.no_adaptive_spec && q4_evict_env_enabled());
+    const float evict_tau = q4_evict_env_tau();
+    const bool  trec_on   = (can_draft_turn && may_spec && greedy && q4_token_recycling_env_enabled());
+    q4_evict_cost_model_t evict_cm;
+    q4_evict_cost_model_init(&evict_cm, adapt_8gb.ufs_spill_active);
+    q4_token_recycling_t *trec = trec_on ? q4_token_recycling_create() : NULL;
+    if (trec && n_prompt >= 2u) {
+        (void)q4_token_recycling_seed_prompt(trec, hist, (size_t)n_prompt, vocab);
+    }
+    uint64_t evict_pruned_steps = 0ULL, evict_pruned_toks = 0ULL;
+    uint64_t trec_k0_steps = 0ULL, trec_reanchors = 0ULL;
     if (q4_engine_is_verbose(eng) && gp.draft_n > 0 && (tree_cap_ok || gp.draft_adaptive) &&
         (gp.spec_mode == Q4_SPEC_DFLASH2 || gp.spec_mode == Q4_SPEC_AUTO)) {
         if (gp.draft_n == 3) {
@@ -4393,6 +4593,84 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     actual_dn++;
                     if (!gp.ignore_eos && q4_tok_is_stop(tok, drafts[d])) break; /* B6 */
                 }
+                /* Wave-2 W2-1: Zero-draft-cost (<1 us) Token Recycling k=0 neural-bypass rescue
+                 * gated strictly by EcoSpec/EVICT (admit ONLY if theta(K*) > 1.02 * theta(1)!). */
+                if (actual_dn == 0u && trec && fb_cap >= 1u) {
+                    const double k0_hit_pct = (adapt_8gb_hit_pct >= 0.0) ? adapt_8gb_hit_pct : cur_hit_pct;
+                    const uint32_t tr_cap = (fb_cap < Q4_TREE_MAX_NODES - 1u)
+                                          ? fb_cap : (Q4_TREE_MAX_NODES - 1u);
+                    q4_trec_draft_t tr_d;
+                    if (q4_token_recycling_draft_tree(trec, cur_tok, tr_cap, 4u, 3u, vocab, &tr_d) &&
+                        q4_token_recycling_should_admit_k0(&tr_d, true,
+                                                           adapt_8gb.ufs_spill_active, k0_hit_pct)) {
+                        uint8_t tr_par[Q4_TREE_MAX_NODES];
+                        tr_par[0] = Q4_EVICT_NO_PARENT;
+                        for (uint32_t ti = 0u; ti < tr_d.n_draft && (1u + ti) < Q4_TREE_MAX_NODES; ti++) {
+                            tr_par[1u + ti] = (tr_d.parent[ti] < 0) ? 0u : (uint8_t)(tr_d.parent[ti] + 1);
+                        }
+                        q4_evict_tree_prefix_plan_t tr_ev;
+                        const bool tr_ev_ok = (q4_evict_choose_tree_prefix(
+                                                   &evict_cm, tr_par, tr_d.probs, 1u + tr_d.n_draft,
+                                                   1.0f, 1u, 0.0f /* 0 ms CPU draft! */, &tr_ev) == 0 &&
+                                               tr_ev.optimal_k >= 2u &&
+                                               tr_ev.best_tok_per_ms > tr_ev.k1_tok_per_ms * 1.02f);
+                        if (tr_ev_ok) {
+                            tr_d.n_draft = tr_ev.optimal_k - 1u;
+                            if (tr_d.is_tree && tree_cap_ok && !fsm &&
+                                tr_ev.optimal_k <= Q4_TREE_MAX_NODES) {
+                                q4_spec_tree_t tr_tree;
+                                memset(&tr_tree, 0, sizeof(tr_tree));
+                                uint32_t tk = 0u;
+                                if (q4_token_recycling_to_astra_nodes(cur_tok, &tr_d,
+                                                                      tr_tree.tokens, tr_tree.parent_idx,
+                                                                      tr_tree.depth, Q4_TREE_MAX_NODES, &tk) == 0 &&
+                                    tk >= 2u) {
+                                    tr_tree.k_nodes     = tk;
+                                    tr_tree.tree_kind   = astra_cap_ok ? Q4_TREE_KIND_ASTRA : Q4_TREE_KIND_SPINE;
+                                    tr_tree.slot_idx[0] = 0xFFu;
+                                    uint32_t nf = 0u;
+                                    for (uint32_t ti = 1u; ti < tk; ti++) {
+                                        tr_tree.slot_idx[ti] = (uint8_t)(tr_tree.depth[ti] > 0u ? (tr_tree.depth[ti] - 1u) : 0u);
+                                        for (uint32_t tj = 1u; tj < ti; tj++) {
+                                            if (tr_tree.parent_idx[tj] == tr_tree.parent_idx[ti]) {
+                                                tr_tree.is_fork_child[ti] = 1u;
+                                                nf++;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    tr_tree.n_forks = nf;
+                                    if (q4_tree_validate_general(&tr_tree) &&
+                                        q4_tree_clamp_stop_and_depth(&tr_tree, fb_cap,
+                                                                     gp.ignore_eos ? NULL : tree_tok_is_stop_cb,
+                                                                     (void *)tok, &tr_tree) == 0 &&
+                                        tr_tree.k_nodes >= 2u &&
+                                        (astra_cap_ok ? q4_tree_validate_general(&tr_tree)
+                                                      : q4_tree_validate(&tr_tree))) {
+                                        step_tree        = tr_tree;
+                                        used_tree_verify = true;
+                                        had_fork_opp     = (tr_tree.n_forks > 0u);
+                                        actual_dn        = tr_tree.k_nodes - 1u;
+                                        for (uint32_t d = 0u; d < actual_dn; d++) {
+                                            drafts[d] = tr_tree.tokens[1u + d];
+                                        }
+                                    }
+                                }
+                            }
+                            if (actual_dn == 0u) {
+                                int8_t want_par = -1;
+                                for (uint32_t ti = 0u; ti < tr_d.n_draft && actual_dn < fb_cap; ti++) {
+                                    if (tr_d.parent[ti] != want_par) continue;
+                                    if (tr_d.tokens[ti] < 0 || (uint32_t)tr_d.tokens[ti] >= vocab) break;
+                                    drafts[actual_dn++] = tr_d.tokens[ti];
+                                    want_par = (int8_t)ti;
+                                    if (!gp.ignore_eos && q4_tok_is_stop(tok, tr_d.tokens[ti])) break;
+                                }
+                            }
+                            if (actual_dn > 0u) trec_k0_steps++;
+                        }
+                    }
+                }
                 if (actual_dn > 0u) {
                     used_ngram       = true;
                     used_k0_sam_fb   = true;
@@ -4445,9 +4723,15 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 double k1_total_ms = adapt_al_real_timing ? ((double)(q4_now_ns() - t_k1_0) * 1e-6) : 0.0;
                 q4_adaptive_spec_observe_ar_step(&adapt_al, (float)k1_total_ms);
             }
+            if (adapt_al_real_timing && !force_think_close && !force_post_think && !soft_land_active) {
+                const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
+                                   : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
+                q4_evict_cost_model_observe(&evict_cm, 1u, -1.0f, (float)k1_ms, ev_hit);
+            }
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 q4_spec_cost_record(&scost, Q4_SPEC_OFF, 0.0, k1_ms, 0u, 0u);
             }
+            const int32_t k1_prev_tok = cur_tok;
             pos += 1;
             spec_steps++;
             if (force_think_close) {
@@ -4473,6 +4757,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           think_toks, gp.thinking_budget,
                                           gp.think_soft_landing_window, last_think_sent_end);
                 cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
+            }
+            if (trec && cur_tok >= 0 && (uint32_t)cur_tok < vocab) {
+                (void)q4_token_recycling_update_topk(trec, k1_prev_tok, &cur_tok, 1u, vocab, false);
             }
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
             continue;
@@ -5090,6 +5377,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             const bool use_conf_cutoff = (greedy && !use_reach && !use_dspark &&
                                           adapt_al.enabled && adapt_al.conf_cutoff_active &&
                                           !adapt_al.k0_reprobe_pending);
+            const bool use_evict_linear = (evict_on && greedy && !use_reach && !use_dspark &&
+                                           adapt_al.enabled && !adapt_al.k0_reprobe_pending);
             const float reach_temp = (draft_sample.temperature > 0.0f) ? draft_sample.temperature
                                    : ((gp.sample.temperature > 0.0f) ? gp.sample.temperature : 1.0f);
             double ds_t_draft = 15.0;
@@ -5110,11 +5399,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (want_tree_step && astra_cap_ok) {
                 dn = tree_dn;
                 bool got_astra = false;
+                bool have_astra_reach = false;
+                float astra_reach[Q4_TREE_MAX_NODES];
+                for (uint32_t ri = 0u; ri < Q4_TREE_MAX_NODES; ri++) astra_reach[ri] = 0.0f;
                 if (pf_df2_valid && pf_df2_has_astra &&
                     pf_df2_anchor == cur_tok && pf_df2_pos == pos &&
                     pf_df2_astra_tree.k_nodes >= 2u &&
                     pf_df2_astra_tree.k_nodes <= 1u + dn) {
                     step_tree           = pf_df2_astra_tree;
+                    const uint32_t nd_a = step_tree.k_nodes - 1u;
+                    for (uint32_t ri = 0u; ri < nd_a && ri < Q4_TREE_MAX_NODES; ri++) {
+                        astra_reach[ri] = pf_df2_probs[ri];
+                    }
+                    have_astra_reach    = true;
                     got_astra           = true;
                     used_prefetched_df2 = true;
                     have_df2_draft      = true;
@@ -5132,6 +5429,31 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                 }
                 if (got_astra && step_tree.k_nodes >= 2u) {
+                    /* Wave-2 W2-1: Calibrate real DSP Astra-Tree reach probabilities (tau_rank=1.5)
+                     * before DraftBridge / Token Recycling fork re-anchoring / EVICT prefix pruning! */
+                    float cal_draft_reach[Q4_TREE_MAX_NODES];
+                    bool  have_cal_reach = false;
+                    if (have_astra_reach) {
+                        q4_evict_tree_prefix_plan_t cal_p;
+                        if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
+                                                        astra_reach, step_tree.k_nodes,
+                                                        evict_tau, 2u, -1.0f, &cal_p) == 0) {
+                            for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
+                                cal_draft_reach[ri] = cal_p.cal_reach[1u + ri];
+                            }
+                            have_cal_reach = true;
+                        }
+                    }
+                    if (!have_cal_reach) {
+                        for (uint32_t bi = 0u; bi + 1u < step_tree.k_nodes; bi++) {
+                            const uint32_t tn = 1u + bi;
+                            const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
+                            float pr = 1.0f;
+                            for (uint32_t di = 0u; di < dep; di++) pr *= 0.76f;
+                            if (step_tree.is_fork_child[tn]) pr *= 0.72f;
+                            cal_draft_reach[bi] = pr;
+                        }
+                    }
                     /* v4.2 DraftBridge (arXiv:2612.23924): bridge DFlash-2 draft prefixes
                      * into Local+Global+FreeLong suffix trie inside the same K<=8 Astra-Tree
                      * before grammar FSM & stop-token clamping (+0 B DMA, 100% lossless!). */
@@ -5143,14 +5465,10 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         float   db_probs[Q4_TREE_MAX_NODES];
                         for (uint32_t bi = 0u; bi < db_in_n; bi++) {
                             const uint32_t tn = 1u + bi;
-                            db_toks[bi] = step_tree.tokens[tn];
-                            db_pars[bi] = (step_tree.parent_idx[tn] == 0u)
-                                        ? -1 : (int8_t)(step_tree.parent_idx[tn] - 1u);
-                            const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
-                            float pr = 1.0f;
-                            for (uint32_t di = 0u; di < dep; di++) pr *= 0.76f;
-                            if (step_tree.is_fork_child[tn]) pr *= 0.72f;
-                            db_probs[bi] = pr;
+                            db_toks[bi]  = step_tree.tokens[tn];
+                            db_pars[bi]  = (step_tree.parent_idx[tn] == 0u)
+                                         ? -1 : (int8_t)(step_tree.parent_idx[tn] - 1u);
+                            db_probs[bi] = cal_draft_reach[bi];
                         }
                         q4_draftbridge_tree_t db_out;
                         uint32_t db_cap = (dn < Q4_TREE_MAX_NODES - 1u) ? dn : (Q4_TREE_MAX_NODES - 1u);
@@ -5181,7 +5499,34 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 db_tree.n_forks = nf;
                                 if (q4_tree_validate_general(&db_tree)) {
                                     step_tree = db_tree;
+                                    for (uint32_t ri = 0u; ri + 1u < dtk && ri < db_out.n_draft; ri++) {
+                                        cal_draft_reach[ri] = db_out.probs[ri];
+                                    }
                                 }
+                            }
+                        }
+                    }
+                    /* Wave-2 W2-1: Token Recycling fork re-anchoring on forked Astra-Tree nodes */
+                    if (trec && !fsm && step_tree.n_forks > 0u &&
+                        spec_trec_apply_reanchor_to_tree(trec, cur_tok, dn, vocab,
+                                                         &step_tree, cal_draft_reach)) {
+                        trec_reanchors++;
+                    }
+                    /* Wave-2 W2-1: Exact per-step EVICT/EcoSpec Astra-Tree prefix pruning:
+                     * keeps high-confidence Code at K=8 while cutting 15..18 wasted MoE experts/L
+                     * on low-confidence EN/AR spans (tau_rank already applied in cal_draft_reach). */
+                    if (evict_on && have_cal_reach && adapt_al.enabled &&
+                        !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
+                        q4_evict_tree_prefix_plan_t ev_p;
+                        if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
+                                                        cal_draft_reach, step_tree.k_nodes,
+                                                        1.0f, 2u, -1.0f, &ev_p) == 0 &&
+                            ev_p.trimmed && ev_p.optimal_k >= 2u &&
+                            ev_p.optimal_k < step_tree.k_nodes) {
+                            const uint32_t old_k = step_tree.k_nodes;
+                            if (spec_evict_prune_tree_prefix(&step_tree, ev_p.optimal_k)) {
+                                evict_pruned_steps++;
+                                evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
                             }
                         }
                     }
@@ -5279,6 +5624,33 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                      &moe_budget, &pred_carry, cur_hit_pct, in_think,
                                                      &step_tree) == 0 &&
                         step_tree.k_nodes >= 2u) {
+                        /* Wave-2 W2-1: EVICT/EcoSpec prefix pruning on Spine trees too */
+                        if (evict_on && adapt_al.enabled && !adapt_al.k0_reprobe_pending &&
+                            step_tree.k_nodes > 2u) {
+                            float sp_reach[Q4_TREE_MAX_NODES];
+                            float sp_raw[Q4_TREE_MAX_NODES];
+                            sp_raw[0] = 1.0f;
+                            for (uint32_t ti = 1u; ti < step_tree.k_nodes; ti++) {
+                                const uint8_t sl = step_tree.slot_idx[ti];
+                                const float ep = (sl < 7u)
+                                               ? (step_tree.is_fork_child[ti] ? p2_arr[sl] : p1_arr[sl])
+                                               : 0.5f;
+                                sp_raw[ti]         = sp_raw[step_tree.parent_idx[ti]] * ep;
+                                sp_reach[ti - 1u]  = sp_raw[ti];
+                            }
+                            q4_evict_tree_prefix_plan_t sp_ev;
+                            if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
+                                                            sp_reach, step_tree.k_nodes,
+                                                            evict_tau, 2u, -1.0f, &sp_ev) == 0 &&
+                                sp_ev.trimmed && sp_ev.optimal_k >= 2u &&
+                                sp_ev.optimal_k < step_tree.k_nodes) {
+                                const uint32_t old_k = step_tree.k_nodes;
+                                if (spec_evict_prune_tree_prefix(&step_tree, sp_ev.optimal_k)) {
+                                    evict_pruned_steps++;
+                                    evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
+                                }
+                            }
+                        }
                         if (fsm) {
                             if (q4_grammar_fsm_prune_tree(fsm, &step_tree, tree_max_nodes, &step_tree) != 0) {
                                 step_tree.k_nodes = 1u;
@@ -5314,7 +5686,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           eng, cur_tok, pos, dn,
                                           greedy ? NULL : draft_logits,
                                           greedy ? sel_toks : NULL,
-                                          (greedy && (use_reach || use_dspark || use_conf_cutoff)) ? sel_probs : NULL) == 0);
+                                          (greedy && (use_reach || use_dspark || use_conf_cutoff || use_evict_linear))
+                                              ? sel_probs : NULL) == 0);
                 }
             }
             if (have_df2_draft && !used_tree_verify) {
@@ -5331,7 +5704,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     for (uint32_t di = 0u; di < dn; di++) {
                         if (sel_toks[di] < 0 || (uint32_t)sel_toks[di] >= vocab) break;
                         lin_pars[di] = (int8_t)((int32_t)di - 1);
-                        float p_i = (use_reach || use_dspark || use_conf_cutoff || used_prefetched_df2)
+                        float p_i = (use_reach || use_dspark || use_conf_cutoff || use_evict_linear || used_prefetched_df2)
                                   ? sel_probs[di] : 0.76f;
                         if (!isfinite(p_i) || p_i <= 0.0f || p_i > 1.0f) p_i = 0.76f;
                         lcum *= p_i;
@@ -5447,6 +5820,45 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                 if (use_conf_cutoff && actual_dn > 1u) {
                     actual_dn = q4_adaptive_spec_conf_cutoff_len(&adapt_al, sel_probs, actual_dn);
                 }
+                /* Wave-2 W2-1: Exact per-step EVICT/EcoSpec linear pruning (16 GB & 8 GB) +
+                 * zero-draft-cost Token Recycling tail stitching on high-confidence unpruned chains. */
+                if (use_evict_linear && actual_dn > 1u) {
+                    float cal_p[Q4_EVICT_MAX_DRAFT];
+                    const bool apply_tau = (fabsf(evict_tau - 1.0f) > 1.0e-4f);
+                    const uint32_t cn = (actual_dn <= Q4_EVICT_MAX_DRAFT) ? actual_dn : Q4_EVICT_MAX_DRAFT;
+                    for (uint32_t di = 0u; di < cn; di++) {
+                        float p = sel_probs[di];
+                        if (!isfinite(p) || p < 0.0f) p = 0.0f;
+                        if (p > 1.0f) p = 1.0f;
+                        if (apply_tau && p > 0.0f && p < 1.0f) p = powf(p, evict_tau);
+                        cal_p[di] = p;
+                    }
+                    q4_evict_linear_plan_t ev_lin;
+                    bool ev_lin_trimmed = false;
+                    if (q4_evict_choose_k_linear(&evict_cm, cal_p, cn, 2u, 1u + cn, &ev_lin) == 0 &&
+                        ev_lin.trimmed && ev_lin.n_keep_draft >= 1u && ev_lin.n_keep_draft < actual_dn) {
+                        evict_pruned_steps++;
+                        evict_pruned_toks += (uint64_t)(actual_dn - ev_lin.n_keep_draft);
+                        actual_dn = ev_lin.n_keep_draft;
+                        ev_lin_trimmed = true;
+                    }
+                    if (!ev_lin_trimmed && trec && !fsm && !adapt_8gb.ufs_spill_active && actual_dn == cn) {
+                        uint32_t st_max_k = (df2_max_d > Q4_DF_MAX_DRAFT)
+                                          ? (1u + df2_max_d) : Q4_MAX_DRAFT_K;
+                        if (st_max_k > (uint32_t)max_k) st_max_k = (uint32_t)max_k;
+                        if (st_max_k > rem) st_max_k = rem;
+                        if (gp.thinking_budget > 0 && in_think) {
+                            uint32_t trem = (uint32_t)gp.thinking_budget - think_toks;
+                            if (st_max_k > trem) st_max_k = trem;
+                        }
+                        if (st_max_k > Q4_EVICT_MAX_K) st_max_k = Q4_EVICT_MAX_K;
+                        if (1u + actual_dn < st_max_k) {
+                            actual_dn = spec_evict_stitch_linear_tail(
+                                &evict_cm, trec, tok, gp.ignore_eos, cur_tok,
+                                drafts, cal_p, actual_dn, st_max_k, vocab);
+                        }
+                    }
+                }
                 /* HeteroSpec (#134) + Wave-9 A3 K in {2,4,8} HMX-tile quantization (lossless verify!) */
                 if (gp.spec_mode == Q4_SPEC_AUTO && !use_reach && !use_dspark && !gp.draft_adaptive && actual_dn > 0u) {
                     uint32_t hk = q4_heterospec_choose_k(greedy ? NULL : draft_logits, vocab,
@@ -5506,12 +5918,18 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (gp.spec_mode == Q4_SPEC_AUTO) {
                 q4_spec_cost_record(&scost, Q4_SPEC_OFF, 0.0, fb_ms, 0u, 0u);
             }
+            if (adapt_al_real_timing) {
+                const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
+                                   : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
+                q4_evict_cost_model_observe(&evict_cm, 1u, -1.0f, (float)fb_ms, ev_hit);
+            }
             if (use_dspark && cur_mode == Q4_SPEC_DFLASH2) {
                 q4_dspark_record_timing(&scost, 1u, step_draft_ms, fb_ms);
                 if (adapt_ctrl.backoff_rem > 0u) {
                     q4_adapt_spec_record(&adapt_ctrl, 0u, 0u);
                 }
             }
+            const int32_t fb_prev_tok = cur_tok;
             pos += 1;
             spec_steps++;
             if (used_fb_inline) {
@@ -5527,6 +5945,9 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           think_toks, gp.thinking_budget,
                                           gp.think_soft_landing_window, last_think_sent_end);
                 cur_tok = spec_sample_row_fsm(fsm, target_logits, vocab, &gp.sample, hist, hist_len, &rng, greedy);
+            }
+            if (trec && cur_tok >= 0 && (uint32_t)cur_tok < vocab) {
+                (void)q4_token_recycling_update_topk(trec, fb_prev_tok, &cur_tok, 1u, vocab, false);
             }
             EMIT_VERIFIED_TOKEN(cur_tok, target_logits);
             continue;
@@ -5778,6 +6199,40 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             if (fsm) {
                 if (!q4_grammar_fsm_rollback(fsm, ver_fsm_adv)) {
                     q4_grammar_fsm_set_state(fsm, &ver_fsm_saved);
+                }
+            }
+        }
+
+        /* Wave-2 W2-1: Harvest target predictions across ALL K verified & rejected nodes into
+         * the 512 KiB L2 Token Recycling matrix (<1 us CPU, 0 extra DSP cycles, 0 vocab scan!). */
+        if (trec) {
+            if ((used_tree_verify && fsm == NULL) || (!used_tree_verify && ver_greedy_inline)) {
+                uint32_t acc_mask = 0u;
+                if (used_tree_verify) {
+                    for (uint32_t wi = 0u; wi < tree_win.n_keep && wi < Q4_TREE_MAX_NODES; wi++) {
+                        const uint32_t nid = tree_win.win_path[wi];
+                        if (nid < 32u) acc_mask |= (1u << nid);
+                    }
+                } else {
+                    const uint32_t n_acc_nodes = (accepted + 1u < K) ? (accepted + 1u) : K;
+                    for (uint32_t ai = 0u; ai < n_acc_nodes && ai < 32u; ai++) {
+                        acc_mask |= (1u << ai);
+                    }
+                }
+                (void)q4_token_recycling_observe_verify(trec, verify_in, ver_greedy_toks,
+                                                        K, 1u, 1u, acc_mask, vocab);
+            } else {
+                const int32_t *harv_seq = used_tree_verify ? tree_win.accepted_toks : drafts;
+                int32_t prev_t = cur_tok;
+                for (uint32_t d = 0u; d < accepted; d++) {
+                    int32_t tok_d = harv_seq[d];
+                    if (tok_d >= 0 && (uint32_t)tok_d < vocab) {
+                        (void)q4_token_recycling_update_topk(trec, prev_t, &tok_d, 1u, vocab, false);
+                        prev_t = tok_d;
+                    }
+                }
+                if (next_tok >= 0 && (uint32_t)next_tok < vocab) {
+                    (void)q4_token_recycling_update_topk(trec, prev_t, &next_tok, 1u, vocab, rejected);
                 }
             }
         }
@@ -6296,6 +6751,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                         adapt_al_real_timing ? (float)step_draft_ms : 0.0f,
                         adapt_al_real_timing ? (float)obs_ver_ms : 0.0f);
                 }
+                if (adapt_al_real_timing) {
+                    const double obs_ver_ms = (use_nomut && use_fused_spec_cycle)
+                                            ? step_ver_only_ms : step_ver_ms;
+                    const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
+                                       : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
+                    q4_evict_cost_model_observe(&evict_cm, K, (float)step_draft_ms,
+                                                (float)obs_ver_ms, ev_hit);
+                }
                 if (gp.spec_mode == Q4_SPEC_AUTO) {
                     q4_spec_cost_record(&scost, cur_mode, step_draft_ms, step_ver_ms, actual_dn, accepted);
                     if (cur_mode != Q4_SPEC_DFLY2) {
@@ -6308,6 +6771,13 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
             } else if (used_ngram) {
                 if (used_k0_sam_fb && adapt_al.enabled) {
                     q4_adaptive_spec_observe_k0_sam_step(&adapt_al, actual_dn, accepted);
+                }
+                if (adapt_al_real_timing) {
+                    const double obs_ver_ms = (use_nomut && use_fused_spec_cycle)
+                                            ? step_ver_only_ms : step_ver_ms;
+                    const float ev_hit = (adapt_8gb_hit_pct >= 0.0) ? (float)adapt_8gb_hit_pct
+                                       : ((cur_hit_pct > 0.0) ? (float)cur_hit_pct : -1.0f);
+                    q4_evict_cost_model_observe(&evict_cm, K, -1.0f, (float)obs_ver_ms, ev_hit);
                 }
                 q4_sam_ev_gate_record_sam(&sam_ev_gate, accepted, step_ver_ms);
                 if (used_codepld_n6 && spec_turbo_ext) {
@@ -6401,6 +6871,17 @@ cleanup:
             fprintf(stderr, "[q4-npu] sam-skip-df2: skipped %llu neural DFlash2 draft pass(es) (suffix>=%u)\n",
                     (unsigned long long)sam_df2_skips, Q4_SAM_SKIP_DF2_MIN_LEN);
         }
+        if ((evict_pruned_steps > 0ULL || trec_k0_steps > 0ULL || trec_reanchors > 0ULL) &&
+            q4_engine_is_verbose(eng)) {
+            fprintf(stderr,
+                    "[q4-npu] evict_trec: evict_pruned=%llu (toks=%llu tau=%.2f) "
+                    "trec_k0=%llu trec_reanchors=%llu\n",
+                    (unsigned long long)evict_pruned_steps,
+                    (unsigned long long)evict_pruned_toks,
+                    (double)evict_tau,
+                    (unsigned long long)trec_k0_steps,
+                    (unsigned long long)trec_reanchors);
+        }
         q4_engine_update_live_timings(eng, &tm, false);
         if (out_timings) *out_timings = tm;
         if (out_n_tokens) *out_n_tokens = n_gen;
@@ -6411,6 +6892,7 @@ cleanup:
 
     q4_engine_clear_df2_grammar_mask(eng);
     if (suf_tree) q4_suffix_tree_unbind_long_prompt(suf_tree);
+    q4_token_recycling_destroy(trec);
     q4_grammar_fsm_destroy(fsm);
     q4_sam_spec_destroy(sam_spec);
     q4_sam_destroy(sam);

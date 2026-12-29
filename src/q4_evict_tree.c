@@ -302,6 +302,89 @@ int q4_evict_choose_k_linear(const q4_evict_cost_model_t *cm,
     return 0;
 }
 
+int q4_evict_choose_tree_prefix(const q4_evict_cost_model_t *cm,
+                                const uint8_t *parent_idx,
+                                const float *reach_probs_draft,
+                                uint32_t k_nodes,
+                                float tau_rank,
+                                uint32_t min_k,
+                                float draft_ms_override,
+                                q4_evict_tree_prefix_plan_t *out_plan) {
+    if (!cm || !parent_idx || !out_plan || k_nodes == 0u || k_nodes > Q4_EVICT_MAX_K) {
+        return -1;
+    }
+    if (k_nodes > 1u && !reach_probs_draft) return -1;
+    if (parent_idx[0] != Q4_EVICT_NO_PARENT) return -1;
+    for (uint32_t i = 1u; i < k_nodes; i++) {
+        if ((uint32_t)parent_idx[i] >= i) return -1;
+    }
+
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    const float eff_tau = (isfinite(tau_rank) && tau_rank > 1.0e-4f)
+                        ? ev_clampf(tau_rank, 0.25f, 4.0f) : 1.0f;
+    const bool apply_tau = (fabsf(eff_tau - 1.0f) > 1.0e-4f);
+
+    float raw_reach[Q4_EVICT_MAX_K];
+    raw_reach[0]           = 1.0f;
+    out_plan->cal_reach[0] = 1.0f;
+    for (uint32_t i = 1u; i < k_nodes; i++) {
+        const uint8_t p = parent_idx[i];
+        float r_i = ev_clampf(reach_probs_draft[i - 1u], 0.0f, 1.0f);
+        const float r_p = raw_reach[p];
+        if (r_i > r_p) r_i = r_p;
+        raw_reach[i] = r_i;
+        float e_i = (r_p > 1.0e-7f) ? ev_clampf(r_i / r_p, 0.0f, 1.0f) : 0.0f;
+        if (apply_tau && e_i > 0.0f && e_i < 1.0f) {
+            e_i = powf(e_i, eff_tau);
+        }
+        out_plan->cal_reach[i] = out_plan->cal_reach[p] * e_i;
+    }
+
+    uint32_t eff_min_k = (min_k < 1u) ? 1u : min_k;
+    if (eff_min_k > k_nodes) eff_min_k = k_nodes;
+
+    float t_ver[Q4_EVICT_MAX_K + 1u];
+    q4_evict_build_verify_curve(cm, t_ver);
+    float t_draft = 0.0f;
+    if (isfinite(draft_ms_override) && draft_ms_override >= 0.0f) {
+        t_draft = draft_ms_override;
+    } else if (isfinite(cm->draft_ms_ema) && cm->draft_ms_ema >= 0.0f) {
+        t_draft = cm->draft_ms_ema;
+    }
+
+    const float denom_k1    = t_draft + t_ver[1];
+    out_plan->k1_tok_per_ms = (denom_k1 > 1.0e-6f) ? (1.0f / denom_k1) : 0.0f;
+
+    double cum_eal    = 0.0;
+    double best_theta = -1.0;
+    double best_eal   = 1.0;
+    double best_ms    = (double)denom_k1;
+    uint32_t best_k   = eff_min_k;
+    double full_theta = 0.0;
+
+    for (uint32_t k = 1u; k <= k_nodes; k++) {
+        cum_eal += (double)out_plan->cal_reach[k - 1u];
+        const double step_ms = (double)t_draft + (double)t_ver[k];
+        const double theta   = (step_ms > 1.0e-6) ? (cum_eal / step_ms) : 0.0;
+        if (k == k_nodes) full_theta = theta;
+        if (k >= eff_min_k && theta > best_theta) {
+            best_theta = theta;
+            best_k     = k;
+            best_eal   = cum_eal;
+            best_ms    = step_ms;
+        }
+    }
+
+    out_plan->optimal_k       = best_k;
+    out_plan->expected_al     = (float)best_eal;
+    out_plan->est_step_ms     = (float)best_ms;
+    out_plan->best_tok_per_ms = (float)best_theta;
+    out_plan->full_tok_per_ms = (float)full_theta;
+    out_plan->trimmed         = (best_k < k_nodes);
+    return 0;
+}
+
 /* =========================================================================
  * 4. Calibrated Edge Scoring (tau_rank + beta0/deep + Full-Vocab rest_mass)
  * ========================================================================= */

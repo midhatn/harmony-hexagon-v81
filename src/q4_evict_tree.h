@@ -95,6 +95,18 @@ typedef struct q4_evict_linear_plan {
     bool     trimmed;          /* true iff n_keep_draft < n_draft */
 } q4_evict_linear_plan_t;
 
+/* Ancestor-closed tree prefix EVICT/EcoSpec optimization plan (for live Astra/Spine/TRec trees) */
+typedef struct q4_evict_tree_prefix_plan {
+    uint32_t optimal_k;                      /* Optimal ancestor-closed prefix K* in [min_k..k_nodes] */
+    float    expected_al;                    /* Calibrated 1 + sum_{i=1}^{K*-1} cal_reach[i] */
+    float    est_step_ms;                    /* T_draft + T_verify(K*) */
+    float    best_tok_per_ms;                /* Maximal throughput theta(K*) (tokens/ms) */
+    float    full_tok_per_ms;                /* Unpruned throughput theta(k_nodes) (tokens/ms) */
+    float    k1_tok_per_ms;                  /* Baseline K=1 throughput 1 / (T_draft + T_verify(1)) */
+    float    cal_reach[Q4_EVICT_MAX_K];      /* Calibrated per-node reach probs [0..k_nodes-1] */
+    bool     trimmed;                        /* true iff optimal_k < k_nodes */
+} q4_evict_tree_prefix_plan_t;
+
 /* Calibrated tree builder configuration */
 typedef struct q4_evict_tree_cfg {
     uint32_t min_k;            /* Minimum total nodes K in [1..16] (default 2) */
@@ -191,6 +203,25 @@ int q4_evict_choose_k_linear(const q4_evict_cost_model_t *cm,
                              uint32_t min_k,
                              uint32_t max_k,
                              q4_evict_linear_plan_t *out_plan);
+
+/* Exact per-step EVICT/EcoSpec prefix pruning over an already-ordered ancestor-closed tree
+ * (e.g. live DSP Astra-Tree, Spine tree, or Token Recycling BFS tree):
+ *   - Reconstructs calibrated edge probabilities e_cal = (reach[i] / reach[parent[i]])^tau_rank
+ *     (correcting DSP top-16 uncalibrated softmax inflation on low-confidence EN/AR spans while
+ *      leaving high-confidence Code chains untouched).
+ *   - Finds global argmax K* in [min_k..k_nodes] maximizing
+ *       theta(K) = (1 + sum_{i=1}^{K-1} cal_reach[i]) / (T_draft + T_verify(K)).
+ *   - Pass draft_ms_override < 0.0f to use cm->draft_ms_ema (neural drafter), or 0.0f for
+ *     zero-draft-cost CPU drafters (Token Recycling / SAM / SuffixTree).
+ * Returns 0 on success, -1 on invalid arguments. */
+int q4_evict_choose_tree_prefix(const q4_evict_cost_model_t *cm,
+                                const uint8_t *parent_idx,
+                                const float *reach_probs_draft,
+                                uint32_t k_nodes,
+                                float tau_rank,
+                                uint32_t min_k,
+                                float draft_ms_override,
+                                q4_evict_tree_prefix_plan_t *out_plan);
 
 /* =========================================================================
  * 6. Calibrated Transition Scoring (tau_rank + beta0/deep + Full-Vocab rest_mass)

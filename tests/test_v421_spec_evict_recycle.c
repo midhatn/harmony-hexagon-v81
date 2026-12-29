@@ -11,6 +11,10 @@
 #include "q4_token_recycling.h"
 #include "q4_evict_tree.h"
 
+#ifdef Q4_W2_SPEC_LIVE_E2E
+#include "q4_runtime.h"
+#endif
+
 #include <float.h>
 #include <math.h>
 #include <stdbool.h>
@@ -879,8 +883,197 @@ static void test_adversarial_fuzz(void) {
     q4_token_recycling_destroy(tr);
 }
 
+/* =========================================================================
+ * Suite 12: Wave-2 W2-1 Live EVICT Tree Prefix + q4_generate() Wiring E2E
+ * ========================================================================= */
+
+static void test_w2_evict_tree_prefix(void) {
+    printf("[S12] Wave-2 W2-1 q4_evict_choose_tree_prefix (Code vs EN/AR & k=0 gate)...\n");
+
+    q4_evict_cost_model_t cm16, cm8;
+    q4_evict_cost_model_init(&cm16, false);
+    q4_evict_cost_model_init(&cm8,  true);
+
+    const uint8_t par_k8[8] = { Q4_EVICT_NO_PARENT, 0u, 1u, 2u, 3u, 4u, 5u, 6u };
+    const uint8_t bad_par[4] = { 0u, 0u, 1u, 2u };
+    const uint8_t cyc_par[4] = { Q4_EVICT_NO_PARENT, 0u, 2u, 1u };
+    const float   dummy_r[7] = { 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f };
+    q4_evict_tree_prefix_plan_t pl;
+
+    /* Invalid-argument fail-closed checks */
+    CHECK(q4_evict_choose_tree_prefix(NULL, par_k8, dummy_r, 8u, 1.5f, 2u, -1.0f, &pl) == -1,
+          "tree_prefix rejects NULL cm");
+    CHECK(q4_evict_choose_tree_prefix(&cm16, NULL, dummy_r, 8u, 1.5f, 2u, -1.0f, &pl) == -1,
+          "tree_prefix rejects NULL parent");
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, NULL, 8u, 1.5f, 2u, -1.0f, &pl) == -1,
+          "tree_prefix rejects NULL reach_probs for k>1");
+    CHECK(q4_evict_choose_tree_prefix(&cm16, bad_par, dummy_r, 4u, 1.5f, 2u, -1.0f, &pl) == -1,
+          "tree_prefix rejects non-0xFF root parent");
+    CHECK(q4_evict_choose_tree_prefix(&cm16, cyc_par, dummy_r, 4u, 1.5f, 2u, -1.0f, &pl) == -1,
+          "tree_prefix rejects non-ancestor parent[i] >= i");
+
+    /* 1. High-confidence Code (e_i=0.94): stays 100% full K=8 with tau=1.5! */
+    float code_reach[7];
+    float cur = 1.0f;
+    for (uint32_t i = 0u; i < 7u; i++) { cur *= 0.94f; code_reach[i] = cur; }
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, code_reach, 8u, 1.5f, 2u, -1.0f, &pl) == 0 &&
+          pl.optimal_k == 8u && !pl.trimmed && pl.best_tok_per_ms >= pl.full_tok_per_ms - 1e-6f,
+          "Code (e=0.94) keeps full K=8 with tau=1.5 (zero Code regression)");
+
+    /* 2. Low-confidence EN prose: trims K=8 -> K<=3, strictly beating full K=8 tok/ms! */
+    const float en_edges[7] = { 0.60f, 0.35f, 0.25f, 0.20f, 0.15f, 0.12f, 0.10f };
+    float en_reach[7];
+    cur = 1.0f;
+    for (uint32_t i = 0u; i < 7u; i++) { cur *= en_edges[i]; en_reach[i] = cur; }
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, en_reach, 8u, 1.5f, 2u, -1.0f, &pl) == 0 &&
+          pl.trimmed && pl.optimal_k >= 2u && pl.optimal_k <= 3u &&
+          pl.best_tok_per_ms > pl.full_tok_per_ms * 1.15f,
+          "EN prose trims K=8 -> K<=3 on 16 GB (>15% step tok/ms gain vs full K=8)");
+
+    /* 3. Low-confidence AR prose: trims K=8 -> K=2 on both 16 GB and 8 GB! */
+    const float ar_edges[7] = { 0.35f, 0.20f, 0.15f, 0.12f, 0.10f, 0.08f, 0.08f };
+    float ar_reach[7];
+    cur = 1.0f;
+    for (uint32_t i = 0u; i < 7u; i++) { cur *= ar_edges[i]; ar_reach[i] = cur; }
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, ar_reach, 8u, 1.5f, 2u, -1.0f, &pl) == 0 &&
+          pl.trimmed && pl.optimal_k == 2u && pl.best_tok_per_ms > pl.full_tok_per_ms * 1.25f,
+          "AR prose trims K=8 -> K=2 on 16 GB (>25% step tok/ms gain vs full K=8)");
+    CHECK(q4_evict_choose_tree_prefix(&cm8, par_k8, ar_reach, 8u, 1.5f, 2u, -1.0f, &pl) == 0 &&
+          pl.trimmed && pl.optimal_k == 2u && pl.best_tok_per_ms > pl.full_tok_per_ms * 1.50f,
+          "AR prose trims K=8 -> K=2 on 8 GB UFS spill (>50% step tok/ms gain vs full K=8)");
+
+    /* 4. Calibrated tau=1.5 vs uncalibrated tau=1.0 check on forked tree */
+    const uint8_t fork_par[5] = { Q4_EVICT_NO_PARENT, 0u, 0u, 1u, 2u };
+    const float   fork_r[4]   = { 0.50f, 0.40f, 0.25f, 0.16f };
+    q4_evict_tree_prefix_plan_t pl_t1, pl_t15;
+    CHECK(q4_evict_choose_tree_prefix(&cm16, fork_par, fork_r, 5u, 1.0f, 2u, -1.0f, &pl_t1) == 0 &&
+          q4_evict_choose_tree_prefix(&cm16, fork_par, fork_r, 5u, 1.5f, 2u, -1.0f, &pl_t15) == 0 &&
+          pl_t15.cal_reach[1] < pl_t1.cal_reach[1] && pl_t15.cal_reach[3] < pl_t1.cal_reach[3],
+          "tau=1.5 calibration strictly discounts uncertain forked edges vs tau=1.0");
+
+    /* 5. Zero-draft-cost k=0 EcoSpec admission gate (draft_ms_override = 0.0f) */
+    const float strong_k0[3] = { 0.85f, 0.72f, 0.55f };
+    const float weak_k0[3]   = { 0.06f, 0.02f, 0.01f };
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, strong_k0, 4u, 1.0f, 1u, 0.0f, &pl) == 0 &&
+          pl.optimal_k >= 2u && pl.best_tok_per_ms > pl.k1_tok_per_ms * 1.02f,
+          "Zero-cost k=0 EcoSpec gate admits strong Token Recycling tree (>1.02x K=1)");
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, weak_k0, 4u, 1.0f, 1u, 0.0f, &pl) == 0 &&
+          pl.optimal_k == 1u && fabsf(pl.best_tok_per_ms - pl.k1_tok_per_ms) < 1e-6f,
+          "Zero-cost k=0 EcoSpec gate rejects weak Token Recycling tree (keeps K=1)");
+}
+
+#ifdef Q4_W2_SPEC_LIVE_E2E
+static void test_w2_live_q4_generate_wiring(void) {
+    printf("[S12-E2E] Live q4_generate() W2-1 parity, determinism, opt-outs & Token Recycling...\n");
+
+    q4_engine_config_t cfg;
+    q4_engine_config_default(&cfg);
+    cfg.cpu_ref_mode = true;
+    cfg.max_context  = 1024u;
+    q4_engine_t *eng = q4_engine_open(&cfg);
+    CHECK(eng != NULL, "E2E engine opens cleanly");
+    if (!eng) return;
+
+    /* Prompt with repeated spans to exercise prefill seeding, harvesting & fork re-anchoring */
+    const int32_t prompt[16] = {
+        42, 77, 88, 99, 42, 77, 88, 105,
+        12, 34, 56, 78, 42, 77, 88, 99
+    };
+
+    q4_gen_params_t gp;
+    q4_gen_params_default(&gp);
+    gp.spec_mode          = Q4_SPEC_OFF;
+    gp.max_tokens         = 32;
+    gp.think_effort       = Q4_THINK_OFF;
+    gp.ignore_eos         = true;
+    gp.sample.temperature = 0.0f;
+    gp.sample.top_k       = 1;
+    gp.sample.seed        = 42101ULL;
+
+    int32_t ref_toks[40] = {0};
+    uint32_t n_ref = 0u;
+    q4_turn_timings_t tm_ref;
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, ref_toks, &n_ref, &tm_ref) == Q4_FINISH_LENGTH &&
+          n_ref == 32u,
+          "E2E K=1 (--spec off) reference generates exact 32 tokens");
+
+    /* 1. DFlash-2 Astra-Tree + fused OP=19 + live EVICT + Token Recycling: 0-tok-diff! */
+    q4_engine_set_mock_fused_spec(eng, true);
+    q4_engine_set_mock_tree_verify(eng, true, true);
+    q4_engine_set_mock_astra_tree(eng, true);
+
+    gp.spec_mode             = Q4_SPEC_DFLASH2;
+    gp.draft_n               = 7;
+    gp.draft_tree            = true;
+    gp.draft_tree_mode       = Q4_DRAFT_TREE_ASTRA;
+    gp.no_astra_tree         = false;
+    gp.no_adaptive_spec      = false;
+    gp.sam_skip_df2          = false;
+    gp.sam_skip_df2_explicit = true;
+
+    int32_t out_astra1[40] = {0}, out_astra2[40] = {0};
+    uint32_t n_a1 = 0u, n_a2 = 0u;
+    q4_turn_timings_t tm_a1, tm_a2;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_astra1, &n_a1, &tm_a1) == Q4_FINISH_LENGTH &&
+          n_a1 == 32u && memcmp(ref_toks, out_astra1, 32u * sizeof(int32_t)) == 0 &&
+          tm_a1.tree_cycles > 0ULL,
+          "E2E Astra-Tree + live EVICT + Token Recycling matches K=1 32/32 bit-exact");
+
+    /* Repeat turn (--serve determinism check) */
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_astra2, &n_a2, &tm_a2) == Q4_FINISH_LENGTH &&
+          n_a2 == 32u && memcmp(ref_toks, out_astra2, 32u * sizeof(int32_t)) == 0 &&
+          tm_a2.tree_cycles == tm_a1.tree_cycles &&
+          tm_a2.spec_proposed == tm_a1.spec_proposed,
+          "E2E Astra-Tree + EVICT + Token Recycling is 100% deterministic across turns");
+
+    /* 2. DFlash-2 Linear + live EVICT + tail stitching: 0-tok-diff! */
+    gp.draft_tree = false;
+    int32_t out_lin[40] = {0};
+    uint32_t n_lin = 0u;
+    q4_turn_timings_t tm_lin;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_lin, &n_lin, &tm_lin) == Q4_FINISH_LENGTH &&
+          n_lin == 32u && memcmp(ref_toks, out_lin, 32u * sizeof(int32_t)) == 0 &&
+          tm_lin.spec_proposed > 0ULL,
+          "E2E Linear DFlash-2 + live EVICT + tail stitch matches K=1 32/32 bit-exact");
+
+    /* 3. Spine-Tree + live EVICT: 0-tok-diff! */
+    gp.draft_tree      = true;
+    gp.draft_tree_mode = Q4_DRAFT_TREE_SPINE;
+    gp.no_astra_tree   = true;
+    int32_t out_sp[40] = {0};
+    uint32_t n_sp = 0u;
+    q4_turn_timings_t tm_sp;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_sp, &n_sp, &tm_sp) == Q4_FINISH_LENGTH &&
+          n_sp == 32u && memcmp(ref_toks, out_sp, 32u * sizeof(int32_t)) == 0,
+          "E2E Spine-Tree + live EVICT matches K=1 32/32 bit-exact");
+
+    /* 4. Env opt-outs (Q4_EVICT_TREE=0, Q4_TOKEN_RECYCLING=0, Q4_TREE_CALIB_TAU=1.0): 0-tok-diff! */
+    gp.draft_tree_mode = Q4_DRAFT_TREE_ASTRA;
+    gp.no_astra_tree   = false;
+    (void)setenv("Q4_EVICT_TREE", "0", 1);
+    (void)setenv("Q4_TOKEN_RECYCLING", "0", 1);
+    (void)setenv("Q4_TREE_CALIB_TAU", "1.0", 1);
+    int32_t out_opt[40] = {0};
+    uint32_t n_opt = 0u;
+    q4_turn_timings_t tm_opt;
+    q4_engine_reset_kv(eng);
+    CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_opt, &n_opt, &tm_opt) == Q4_FINISH_LENGTH &&
+          n_opt == 32u && memcmp(ref_toks, out_opt, 32u * sizeof(int32_t)) == 0,
+          "E2E env opt-outs (EVICT=0, TREC=0, TAU=1.0) stay 32/32 bit-exact");
+    (void)unsetenv("Q4_EVICT_TREE");
+    (void)unsetenv("Q4_TOKEN_RECYCLING");
+    (void)unsetenv("Q4_TREE_CALIB_TAU");
+
+    q4_engine_close(eng);
+}
+#endif /* Q4_W2_SPEC_LIVE_E2E */
+
 int main(void) {
-    printf("=== Harmony v4.2.1 PR-S1 Speculative Modules Test Suite ===\n");
+    printf("=== Harmony v4.2.1 PR-S1 + Wave-2 W2-1 Speculative Modules Test Suite ===\n");
     test_trec_lifecycle_and_budget();
     test_trec_harvest_and_lru();
     test_trec_k0_bfs_and_latency();
@@ -892,6 +1085,10 @@ int main(void) {
     test_evict_k16_tail_stitching();
     test_zero_loss_greedy_and_stochastic_tv0();
     test_adversarial_fuzz();
+    test_w2_evict_tree_prefix();
+#ifdef Q4_W2_SPEC_LIVE_E2E
+    test_w2_live_q4_generate_wiring();
+#endif
 
     printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
