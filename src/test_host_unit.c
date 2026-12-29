@@ -39111,6 +39111,55 @@ int main(void) {
     test_v41_cache_warm_budget_and_profile();
     test_v41_g10a_slru_q4ep_and_ghost();
     test_v41_speed_bomb_d_lookahead_and_io();
+    /* v4.2 Cold Single-Turn Anti-Preemption Regression (SM8850 DFlash-2 Prefetch Guard):
+     * On a fresh single-turn 128-token DFlash-2 generation with non-repeating prompt,
+     * standalone suffix preemption MUST NOT fire (sam_df2_skips == 0) and output stays
+     * 100% bit-exact lossless! */
+    {
+        q4_engine_config_t ec;
+        q4_engine_config_default(&ec);
+        ec.cpu_ref_mode = true;
+        q4_engine_t *eng = q4_engine_open(&ec);
+        CHECK(eng != NULL, "v4.2 cold-turn DFlash-2 anti-preemption: open cpu-ref engine");
+        if (eng) {
+            int32_t prompt[32];
+            for (int i = 0; i < 32; i++) prompt[i] = 100 + i * 7;
+            int32_t out_toks[140];
+            uint32_t n_out = 0u;
+            q4_turn_timings_t tm;
+            memset(&tm, 0, sizeof(tm));
+
+            q4_gen_params_t gp;
+            q4_gen_params_default(&gp);
+            gp.spec_mode          = Q4_SPEC_DFLASH2;
+            gp.draft_n            = 7u;
+            gp.sample.temperature = 0.0f;
+            gp.sample.top_k       = 1;
+            gp.sample.seed        = 4201ULL;
+            gp.max_tokens         = 128u;
+            gp.think_effort       = Q4_THINK_OFF;
+            gp.ignore_eos         = true;
+            q4_generate(eng, prompt, 32u, &gp, NULL, NULL, out_toks, &n_out, &tm);
+            CHECK(n_out == 128u && tm.sam_df2_skips == 0ULL,
+                  "v4.2 cold single-turn 128-tok DFlash-2 produces sam_df2_skips == 0");
+
+            /* Confirm 100% bit-exact lossless parity against isolated pure neural DFlash-2 */
+            q4_engine_t *eng_ref = q4_engine_open(&ec);
+            if (eng_ref) {
+                int32_t ref_toks[140];
+                uint32_t n_ref = 0u;
+                q4_turn_timings_t tm_ref;
+                memset(&tm_ref, 0, sizeof(tm_ref));
+                gp.sam_skip_df2          = false;
+                gp.sam_skip_df2_explicit = true;
+                q4_generate(eng_ref, prompt, 32u, &gp, NULL, NULL, ref_toks, &n_ref, &tm_ref);
+                CHECK(n_ref == 128u && memcmp(out_toks, ref_toks, 128u * sizeof(int32_t)) == 0,
+                      "v4.2 DraftBridge + SuffixTree cold single-turn 128-tok 100% bit-exact vs pure DFlash-2");
+                q4_engine_close(eng_ref);
+            }
+            q4_engine_close(eng);
+        }
+    }
     CHECK(sizeof(q4_fitq_mat_hdr_t) == 128u && Q4_QT_HVX_FITQ_T2 == 60 &&
           Q4_QT_HVX_FITQ_T4 == 63 && Q4_LAYOUT_HVX_FITQ32 == 7 &&
           strcmp(q4_qtype_name(Q4_QT_HVX_FITQ_T2), "HVX_FITQ_T2") == 0 &&
