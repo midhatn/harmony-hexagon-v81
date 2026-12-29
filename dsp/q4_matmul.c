@@ -9967,11 +9967,12 @@ void q4_lin_t32_vtcm_slice(q4_engine_ctx_t *ctx, const q4_tensor_view_t *W,
     q4_lin_worker(&job, wid, nw);
 }
 
-/* v4.2.1 Wave B1 (#1a): Minimum batch_k for dense FTQ2 HMX W8A16 when native single-pass
- * k8 HVX is available (FQ4 blk128 or whole-K barbell); keeps FQ5/FQ6 blk128 at 4u so they
- * use the #2 100%-uDMA HMX 1x-weight-read path until Wave B2 adds FQ5/FQ6 blk128_k8 ASM! */
+/* v4.2.1 Wave B1 (#1a, R3 0-ULP default): Minimum batch_k for dense FTQ2 HMX W8A16.
+ *   Default 4u preserves 100% 0-ULP W8A16 HMX parity at B=4..11 (including B=8 DFlash2 verify).
+ *   Opt-in -DQ4_FITQ2_HMX_W8A16_MIN_BK=12u routes B=4..11 FQ4 blk128 / whole-K barbell onto
+ *   8-bit HVX k8+uDMA (faster per-call, but trades W8A16->W8A8 ~1e-3 FP32 delta). */
 #ifndef Q4_FITQ2_HMX_W8A16_MIN_BK
-#define Q4_FITQ2_HMX_W8A16_MIN_BK 12u
+#define Q4_FITQ2_HMX_W8A16_MIN_BK 4u
 #endif
 
 static inline uint32_t q4_fitq2_hmx_min_bk_for_hdr(const q4_fitq2_mat_hdr_t *hdr,
@@ -12360,9 +12361,9 @@ static __attribute__((noinline)) void q4_linear_fitq2_f32(
         }
     }
 
-    /* v4.2.1 Wave B1 (#1a): Route FQ4 blk128 & whole-K barbell at B=4..11 to 1x-weight-read
-     * HVX k8+uDMA (eliminates 75% zero-padded M=32 W8A16 HMX unpack/bias/barrier overhead!);
-     * keep FQ5/FQ6 blk128 at M>=4 on our #2 100%-uDMA HMX path until Wave B2 FQ5/FQ6 k8 ASM. */
+    /* v4.2.1 Wave B1 (#1a, R3 0-ULP default): Use HMX W8A16 for batch_k >= hmx_min_bk
+     * (default 4u for 100% 0-ULP parity; opt-in 12u routes FQ4 blk128 / whole-K barbell
+     * B=4..11 to 1x-weight-read HVX k8+uDMA). */
     const uint32_t hmx_min_bk = q4_fitq2_hmx_min_bk_for_hdr(&hdr, K, n_workers);
     if (!use_ref && !is_plain8 && !is_inmajor && X &&
         (flags & Q4_STEP_FLAG_USE_HMX) &&
@@ -17748,6 +17749,13 @@ static inline void q4_sh_fq2_hmx_wait(q4_sh_fq2_pipe_t *p, int sub_rc) {
     if (wrc != Q4_OK) __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
 }
 
+/* v4.2.1 Wave B1 (#9a, R3 0-ULP default): Gate 1.44x HWM bias-rebuild skip opt-in (default 0)
+ * because 1.20x c_norm can bump the integer shift exponent p by +1 on ~26% of channels (non-0-ULP).
+ * The 0-ULP cold raw_g uDMA || prelude(0) setup overlap remains ON unconditionally! */
+#ifndef Q4_SH_FQ2_HWM_BIAS
+#define Q4_SH_FQ2_HWM_BIAS 0
+#endif
+
 static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
     q4_sh_fq2_pipe_t *p = (q4_sh_fq2_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
@@ -17759,9 +17767,8 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
     do { if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return; } while (0)
 
     /* 1x Setup: uDMA-overlapped unpack + sum/l2 reduce + s_row permute for ALL 3 mats!
-     *   Wave B1 (#9a): Overlap slab-0 prelude(0) behind the cold raw_g uDMA (hides DMA wait
-     *   + cuts 1 setup barrier), then maintain monotonic 1.44x high-water-mark L2 caps so
-     *   ~95%+ of slabs skip per-slab build_bias and cut 5 -> 3 barriers/slab (-2,640/prefill)! */
+     *   Wave B1 (#9a 0-ULP): Overlap slab-0 prelude(0) behind the cold raw_g uDMA (hides DMA wait
+     *   + cuts 1 setup barrier with 100% bit-exact v_act_gu[0] and w_l2_gu[]!). */
     if (p->udma[0] && wid == 0u) {
         (void)q4_dma_copy_async_1d(p->dma, 0u, p->v_wgt[1], p->tiles[0], raw_g, 1);
     }
@@ -17802,21 +17809,23 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (b + 1u < 4u) Q4_SH_FQ2_BAR();
     }
 
-    /* Build gate/up bias once from slab-0 max_l2 with 1.44x (1.20x c_norm) HWM headroom!
-     * Thread-local HWM caps + disjoint w_l2_gu[] / w_l2_dn[] guarantee identical branching
-     * across all nw workers with zero data races and 0 extra barriers (cur_l2_cap_dn=-1.0f
-     * guarantees slab-0 down bias is always initialized even for all-zero activations). */
+#if Q4_SH_FQ2_HWM_BIAS
+    /* Opt-in 1.44x (1.20x c_norm) HWM L2 caps: skips ~95%+ per-slab bias rebuilds (5 -> 3 bar/slab).
+     * Thread-local HWM caps + disjoint w_l2_gu[] / w_l2_dn[] guarantee identical branching across
+     * all nw workers with zero data races (cur_l2_cap_dn=-1.0f always initializes slab-0 dn bias). */
     float cur_l2_cap_gu = 1.44f * q4_sh_fq2_max_l2(p->w_l2_gu, nw);
     float cur_l2_cap_dn = -1.0f;
     q4_sh_fq2_build_bias(p, 0, cur_l2_cap_gu, wid, nw);
+#else
+    /* Exact slab-0 gate/up bias (0-ULP bit-exact; w_l2_gu[] already synchronized during setup!). */
+    q4_sh_fq2_build_bias(p, 0, q4_sh_fq2_max_l2(p->w_l2_gu, nw), wid, nw);
+#endif
     Q4_SH_FQ2_BAR();
 
-    /* Overlapped 2-HMX-submit/slab pipeline (3 barriers/slab in steady state):
+    /* Overlapped 2-HMX-submit/slab pipeline:
      *   Submit 1: ALL 8 gate + ALL 8 up (K=2048) -> v_out[0] || HVX dn_epi(sl-1) from v_out[1]
-     *   HVX mid:  L1D gate+up epi -> rot_out -> SiLU*u -> down rot_in -> U8 quant+pack
-     *             (+ rare HWM dn bias rebuild iff slab l2 > cur_l2_cap_dn!)
-     *   Submit 2: ALL 32 down (K=512) -> v_out[1]            || HVX prelude(sl+1)
-     *             (+ rare HWM gu bias rebuild iff next slab l2 > cur_l2_cap_gu!) */
+     *   HVX mid:  L1D gate+up epi -> rot_out -> SiLU*u -> down rot_in -> U8 quant+pack + dn bias
+     *   Submit 2: ALL 32 down (K=512) -> v_out[1]            || HVX prelude(sl+1) (+ gu bias) */
     for (uint32_t sl = 0u; sl < p->n_slabs; ++sl) {
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
         const uint32_t cur = sl & 1u;
@@ -17831,6 +17840,7 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
 
         q4_sh_fq2_gu_epi(p, sl, cur, wid, nw);
         Q4_SH_FQ2_BAR();
+#if Q4_SH_FQ2_HWM_BIAS
         {
             const float l2_dn = q4_sh_fq2_max_l2(p->w_l2_dn, nw);
             if (l2_dn > cur_l2_cap_dn) {
@@ -17839,9 +17849,14 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
                 Q4_SH_FQ2_BAR();
             }
         }
+#else
+        q4_sh_fq2_build_bias(p, 1, q4_sh_fq2_max_l2(p->w_l2_dn, nw), wid, nw);
+        Q4_SH_FQ2_BAR();
+#endif
 
         sub_rc = Q4_OK;
         if (wid == 0u) sub_rc = q4_sh_fq2_hmx_submit(p, 1, p->v_act_dn);
+#if Q4_SH_FQ2_HWM_BIAS
         if (sl + 1u < p->n_slabs) {
             q4_sh_fq2_prelude(p, sl + 1u, nxt, wid, nw);
         }
@@ -17856,6 +17871,19 @@ static void q4_sh_fq2_worker(void *arg, uint32_t wid, uint32_t nw) {
                 Q4_SH_FQ2_BAR();
             }
         }
+#else
+        if (sl + 1u < p->n_slabs) {
+            q4_sh_fq2_prelude(p, sl + 1u, nxt, wid, nw);
+            if (n_other > 0u && q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) {
+                if (wid == 0u && sub_rc == Q4_OK) (void)q4_session_hmx_wait(p->ctx->sess);
+                return;
+            }
+            q4_sh_fq2_build_bias(p, 0, q4_sh_fq2_max_l2(p->w_l2_gu, nw), wid, nw);
+        }
+        if (wid == 0u) q4_sh_fq2_hmx_wait(p, sub_rc);
+        Q4_SH_FQ2_BAR();
+        if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
+#endif
     }
     q4_sh_fq2_dn_epi(p, p->n_slabs - 1u, wid, nw);
 #undef Q4_SH_FQ2_BAR
