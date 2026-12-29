@@ -563,8 +563,49 @@ static void test_track_8c_inpaint_snapback_facefix(void) {
               "8C: invert_mask flips 0 <-> 255 cleanly");
     }
 
-    /* 5. FlowMatch partial-denoise schedule + Differential Diffusion latent gating */
+    /* 5. FlowMatch partial-denoise schedule (unshifted linear step space) + Differential Diffusion */
     {
+        /* 5a. Regression lock for #3495: 4-step FLUX.2-klein-4B exp(mu)-shifted schedules
+         * at BOTH 512x512 (seq=1024) and 1024x1024 (seq=4096) MUST NOT collapse denoise=0.85
+         * to 1 step! */
+        const uint32_t seq_lens[2] = { 1024u, 4096u };
+        for (uint32_t si = 0u; si < 2u; si++) {
+            q4_img_sched_cfg_t f4_cfg;
+            q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_FLUX2_KLEIN_4B, 4u, seq_lens[si], 0.5f, 1.0f, &f4_cfg);
+            q4_img_sched_state_t f4_sched;
+            CHECK(q4_img_sched_init(&f4_sched, &f4_cfg) == Q4_IMG_OK && f4_sched.active_steps == 4u,
+                  "8C: init 4-step FLUX.2 exp(mu)-shifted scheduler");
+
+            q4_img_inpaint_sched_plan_t p100, p85, p75, p50, p25, p10;
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 1.00f, &p100) == Q4_IMG_OK &&
+                  p100.start_step == 0u && p100.active_steps == 4u &&
+                  fabsf(p100.sigma_start - f4_sched.sigmas[0]) < 1e-6f &&
+                  p100.sigmas_eff[4] == 0.0f,
+                  "8C: FLUX.2 4-step denoise=1.00 runs 4/4 steps");
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 0.85f, &p85) == Q4_IMG_OK &&
+                  p85.start_step == 1u && p85.active_steps == 3u &&
+                  fabsf(p85.sigma_start - f4_sched.sigmas[1]) < 1e-6f &&
+                  p85.sigmas_eff[3] == 0.0f,
+                  "8C: #3495 regression — FLUX.2 4-step denoise=0.85 runs 3 real steps (start=1), not 1!");
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 0.75f, &p75) == Q4_IMG_OK &&
+                  p75.start_step == 1u && p75.active_steps == 3u &&
+                  fabsf(p75.sigma_start - f4_sched.sigmas[1]) < 1e-6f,
+                  "8C: FLUX.2 4-step denoise=0.75 runs 3 steps (start=1)");
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 0.50f, &p50) == Q4_IMG_OK &&
+                  p50.start_step == 2u && p50.active_steps == 2u &&
+                  fabsf(p50.sigma_start - f4_sched.sigmas[2]) < 1e-6f,
+                  "8C: FLUX.2 4-step denoise=0.50 runs 2 steps (start=2)");
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 0.25f, &p25) == Q4_IMG_OK &&
+                  p25.start_step == 3u && p25.active_steps == 1u &&
+                  fabsf(p25.sigma_start - f4_sched.sigmas[3]) < 1e-6f,
+                  "8C: FLUX.2 4-step denoise=0.25 runs 1 step (start=3)");
+            CHECK(q4_img_inpaint_plan_denoise_schedule(&f4_sched, 0.10f, &p10) == Q4_IMG_OK &&
+                  p10.start_step == 3u && p10.active_steps == 1u &&
+                  fabsf(p10.sigma_start - f4_sched.sigmas[3]) < 1e-6f,
+                  "8C: FLUX.2 4-step tiny denoise=0.10 clamps to 1 on-manifold tail step");
+        }
+
+        /* 5b. 8-step linear step-space schedule checks */
         q4_img_sched_cfg_t scfg;
         q4_img_sched_cfg_for_arch(Q4_IMG_ARCH_FLUX2_KLEIN_4B, 8u, 1024u, 0.5f, 1.0f, &scfg);
         q4_img_sched_state_t sched;
@@ -575,12 +616,14 @@ static void test_track_8c_inpaint_snapback_facefix(void) {
               p_full.start_step == 0u && p_full.active_steps == 8u,
               "8C: denoise=1.0 uses full 8-step schedule");
         CHECK(q4_img_inpaint_plan_denoise_schedule(&sched, 0.55f, &p_half) == Q4_IMG_OK &&
-              p_half.start_step > 0u && p_half.active_steps < 8u &&
-              p_half.sigma_start <= 0.55001f && p_half.sigmas_eff[p_half.active_steps] == 0.0f,
-              "8C: denoise=0.55 truncates schedule cleanly with sigma_start <= 0.55");
+              p_half.start_step == 4u && p_half.active_steps == 4u &&
+              fabsf(p_half.sigma_start - sched.sigmas[4]) < 1e-6f &&
+              p_half.sigmas_eff[p_half.active_steps] == 0.0f,
+              "8C: 8-step denoise=0.55 runs 4 linear steps starting at on-manifold sigmas[4]");
         CHECK(q4_img_inpaint_plan_denoise_schedule(&sched, 0.05f, &p_tiny) == Q4_IMG_OK &&
-              p_tiny.active_steps == 1u && fabsf(p_tiny.sigma_start - 0.05f) < 1e-6f,
-              "8C: tiny denoise=0.05 runs 1 tail step starting at 0.05");
+              p_tiny.start_step == 7u && p_tiny.active_steps == 1u &&
+              fabsf(p_tiny.sigma_start - sched.sigmas[7]) < 1e-6f,
+              "8C: 8-step tiny denoise=0.05 clamps to 1 on-manifold tail step");
 
         /* Differential Diffusion: 3 latent patches with M = {0.0, 0.45, 1.0} */
         const uint32_t C = 4u, hL = 1u, wL = 3u;
@@ -1381,6 +1424,390 @@ static void test_env_override_contract(void) {
     (void)unlink(out_png);
 }
 
+/* =========================================================================
+ * Test 7: AutoencoderKLFlux2 Real Encoder (250-Tensor Layout + Patchify/BN)
+ * ========================================================================= */
+
+static uint16_t v42_f32_to_bf16(float x) {
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return (uint16_t)(u >> 16u);
+}
+
+static void v42_f2_add_td(q4_img_tensor_desc_t *tds, uint32_t *n, uint64_t *off,
+                          int16_t bid, uint32_t role, uint16_t qt,
+                          uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    q4_img_tensor_desc_t *td = &tds[(*n)++];
+    memset(td, 0, sizeof(*td));
+    td->role_id  = role;
+    td->block_id = bid;
+    td->qtype    = qt;
+    td->dims[0]  = d0;
+    td->dims[1]  = d1;
+    td->dims[2]  = d2;
+    td->dims[3]  = d3;
+    uint64_t elems = (uint64_t)d0;
+    if (d1 > 0u) elems *= (uint64_t)d1;
+    if (d2 > 0u) elems *= (uint64_t)d2;
+    if (d3 > 0u) elems *= (uint64_t)d3;
+    const uint64_t elem_b = (qt == (uint16_t)Q4_QT_F32) ? 4ULL : 2ULL;
+    td->byte_size   = elems * elem_b;
+    td->file_offset = *off;
+    *off = (*off + td->byte_size + 4095ULL) & ~4095ULL;
+}
+
+static void v42_f2_add_resnet(q4_img_tensor_desc_t *tds, uint32_t *n, uint64_t *off,
+                              int16_t bid, uint32_t ci, uint32_t co) {
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, 0u, 0u, 0u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, ci, 3u, 3u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, 0u, 0u, 0u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, co, 3u, 3u);
+    if (ci != co) {
+        v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, 0u, 0u, 0u);
+        v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, ci, 1u, 1u);
+    }
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, ci, 0u, 0u, 0u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, ci, 0u, 0u, 0u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, 0u, 0u, 0u);
+    v42_f2_add_td(tds, n, off, bid, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, co, 0u, 0u, 0u);
+}
+
+static bool v42_write_mock_flux2_vae_q4img(const char *path, bool include_encoder,
+                                           uint32_t C0, uint32_t C1, uint32_t C2, uint32_t C3) {
+    q4_img_tensor_desc_t tds[260];
+    uint32_t n = 0u;
+    const uint64_t table_off = 4096ULL;
+    const uint64_t data_off  = 36864ULL;
+    uint64_t off = data_off;
+
+    /* blk -1: decoder (6) + [encoder (6)] + post_quant (2) + [quant (2)] + bn (2) */
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 32u, 3u, 3u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 3u, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 3u, C0, 3u, 3u);
+    if (include_encoder) {
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, 3u, 3u, 3u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 64u, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 64u, C3, 3u, 3u);
+    }
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 32u, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 32u, 32u, 1u, 1u);
+    if (include_encoder) {
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 64u, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, 64u, 64u, 1u, 1u);
+    }
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_BN_MEAN, Q4_QT_F32, 128u, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, -1, Q4_IMG_ROLE_VAE_BN_VAR,  Q4_QT_F32, 128u, 0u, 0u, 0u);
+
+    /* blk 0: decoder (mid_attn, mid_r0, up0_r0..2, up0_conv) + [encoder (down0_ds, down0_r0..1, mid_attn, mid_r0)] */
+    v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+    for (int k = 0; k < 4; k++) {
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, C3, 0u, 0u);
+    }
+    v42_f2_add_resnet(tds, &n, &off, 0, C3, C3);
+    for (int r = 0; r < 3; r++) v42_f2_add_resnet(tds, &n, &off, 0, C3, C3);
+    v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, C3, 3u, 3u);
+    if (include_encoder) {
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C0, C0, 3u, 3u);
+        v42_f2_add_resnet(tds, &n, &off, 0, C0, C0);
+        v42_f2_add_resnet(tds, &n, &off, 0, C0, C0);
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+        for (int k = 0; k < 4; k++) {
+            v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, 0u, 0u, 0u);
+            v42_f2_add_td(tds, &n, &off, 0, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C3, C3, 0u, 0u);
+        }
+        v42_f2_add_resnet(tds, &n, &off, 0, C3, C3);
+    }
+
+    /* blk 1: decoder (mid_r1, up1_r0..2, up1_conv) + [encoder (down1_ds, down1_r0..1, mid_r1)] */
+    v42_f2_add_resnet(tds, &n, &off, 1, C3, C3);
+    v42_f2_add_resnet(tds, &n, &off, 1, C3, C2);
+    v42_f2_add_resnet(tds, &n, &off, 1, C2, C2);
+    v42_f2_add_resnet(tds, &n, &off, 1, C2, C2);
+    v42_f2_add_td(tds, &n, &off, 1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C2, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, 1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C2, C2, 3u, 3u);
+    if (include_encoder) {
+        v42_f2_add_td(tds, &n, &off, 1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C1, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, 1, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C1, C1, 3u, 3u);
+        v42_f2_add_resnet(tds, &n, &off, 1, C0, C1);
+        v42_f2_add_resnet(tds, &n, &off, 1, C1, C1);
+        v42_f2_add_resnet(tds, &n, &off, 1, C3, C3);
+    }
+
+    /* blk 2: decoder (up2_r0..2, up2_conv) + [encoder (down2_ds, down2_r0..1)] */
+    v42_f2_add_resnet(tds, &n, &off, 2, C2, C1);
+    v42_f2_add_resnet(tds, &n, &off, 2, C1, C1);
+    v42_f2_add_resnet(tds, &n, &off, 2, C1, C1);
+    v42_f2_add_td(tds, &n, &off, 2, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C1, 0u, 0u, 0u);
+    v42_f2_add_td(tds, &n, &off, 2, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C1, C1, 3u, 3u);
+    if (include_encoder) {
+        v42_f2_add_td(tds, &n, &off, 2, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C2, 0u, 0u, 0u);
+        v42_f2_add_td(tds, &n, &off, 2, Q4_IMG_ROLE_VAE_GENERIC, Q4_QT_BF16, C2, C2, 3u, 3u);
+        v42_f2_add_resnet(tds, &n, &off, 2, C1, C2);
+        v42_f2_add_resnet(tds, &n, &off, 2, C2, C2);
+    }
+
+    /* blk 3: decoder (up3_r0..2) + [encoder (down3_r0..1)] */
+    v42_f2_add_resnet(tds, &n, &off, 3, C1, C0);
+    v42_f2_add_resnet(tds, &n, &off, 3, C0, C0);
+    v42_f2_add_resnet(tds, &n, &off, 3, C0, C0);
+    if (include_encoder) {
+        v42_f2_add_resnet(tds, &n, &off, 3, C2, C3);
+        v42_f2_add_resnet(tds, &n, &off, 3, C3, C3);
+    }
+
+    const uint64_t bn_off = (off + 4095ULL) & ~4095ULL;
+    const uint64_t total_b = bn_off + 256ULL * sizeof(float);
+
+    uint8_t *file_buf = (uint8_t *)calloc(1u, (size_t)total_b);
+    if (!file_buf) return false;
+
+    q4_img_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic            = Q4_MAGIC_IMG;
+    hdr.version          = Q4_IMG_FMT_VERSION;
+    hdr.header_bytes     = (uint32_t)sizeof(hdr);
+    hdr.arch_id          = (uint32_t)Q4_IMG_ARCH_VAE_FLUX2;
+    hdr.component_kind   = (uint32_t)Q4_IMG_COMP_VAE;
+    hdr.flags            = Q4_IMG_FLAG_COMMERCIAL_OK | Q4_IMG_FLAG_HAS_VAE_BN;
+    hdr.in_channels      = 128u;
+    hdr.tensor_table_off = table_off;
+    hdr.tensor_count     = n;
+    hdr.data_off         = data_off;
+    hdr.vae_bn_channels  = 128u;
+    hdr.vae_bn_off       = bn_off;
+    hdr.total_file_bytes = total_b;
+    snprintf(hdr.license_spdx, sizeof(hdr.license_spdx), "Apache-2.0");
+
+    /* Fill deterministic non-zero BF16 weights so encoder outputs non-trivial real activations */
+    for (uint32_t i = 0u; i < n; i++) {
+        if (tds[i].qtype == (uint16_t)Q4_QT_BF16) {
+            const size_t cnt = (size_t)(tds[i].byte_size / 2ULL);
+            uint16_t *dst = (uint16_t *)(file_buf + tds[i].file_offset);
+            const bool is_norm_w = (tds[i].dims[1] == 0u && (i & 1u) == 1u);
+            for (size_t k = 0u; k < cnt; k++) {
+                float v = is_norm_w
+                        ? (1.0f + 0.01f * (float)((k + i) % 7u))
+                        : (((float)((int)((k * 13u + i * 7u) % 19u) - 9)) * 0.015f);
+                dst[k] = v42_f32_to_bf16(v);
+            }
+        }
+    }
+    /* Non-trivial FP32 BN mean/var in both table and trailing vae_bn_off block */
+    float bn_stats[256];
+    for (uint32_t c = 0u; c < 128u; c++) {
+        bn_stats[c]        = -0.25f + 0.004f * (float)c;
+        bn_stats[128u + c] =  0.75f + 0.010f * (float)(c % 17u);
+    }
+    memcpy(file_buf + bn_off, bn_stats, sizeof(bn_stats));
+    memcpy(file_buf, &hdr, sizeof(hdr));
+    memcpy(file_buf + table_off, tds, (size_t)n * sizeof(tds[0]));
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { free(file_buf); return false; }
+    const bool ok = (fwrite(file_buf, 1u, (size_t)total_b, fp) == (size_t)total_b);
+    fclose(fp);
+    free(file_buf);
+    return ok;
+}
+
+static void test_flux2_vae_encoder_and_patchify(void) {
+    printf("[TEST 7] AutoencoderKLFlux2 Real Encoder (250-Tensor Layout + Patchify/BN)\n");
+
+    /* 7a. Exact algebraic inverse: patchify_bn_norm <-> bn_unpatchify */
+    {
+        const uint32_t H = 4u, W = 6u;
+        float bn_mean[128], bn_var[128];
+        for (uint32_t c = 0u; c < 128u; c++) {
+            bn_mean[c] = -0.35f + 0.006f * (float)c;
+            bn_var[c]  =  0.50f + 0.020f * (float)(c % 13u);
+        }
+        const size_t n_el = 128u * (size_t)H * (size_t)W;
+        float *z32_in  = (float *)malloc(n_el * sizeof(float));
+        float *z128    = (float *)malloc(n_el * sizeof(float));
+        float *z32_out = (float *)malloc(n_el * sizeof(float));
+        CHECK(z32_in && z128 && z32_out, "VAE-Enc: allocate patchify/BN round-trip buffers");
+        if (z32_in && z128 && z32_out) {
+            for (size_t i = 0u; i < n_el; i++) {
+                z32_in[i] = sinf((float)i * 0.137f) * 1.75f;
+            }
+            CHECK(q4_img_flux2_patchify_bn_norm(z32_in, bn_mean, bn_var, 1e-4f, H, W, z128) == Q4_IMG_OK &&
+                  q4_img_flux2_bn_unpatchify(z128, bn_mean, bn_var, 1e-4f, H, W, z32_out) == Q4_IMG_OK,
+                  "VAE-Enc: patchify_bn_norm + bn_unpatchify execute cleanly");
+            float max_err = 0.0f;
+            for (size_t i = 0u; i < n_el; i++) {
+                float d = fabsf(z32_in[i] - z32_out[i]);
+                if (d > max_err) max_err = d;
+            }
+            CHECK(max_err < 1e-5f, "VAE-Enc: patchify_bn_norm <-> bn_unpatchify round-trip max_err < 1e-5");
+            CHECK(q4_img_flux2_patchify_bn_norm(NULL, bn_mean, bn_var, 1e-4f, H, W, z128) == Q4_IMG_ERR_ARG &&
+                  q4_img_flux2_patchify_bn_norm(z32_in, bn_mean, bn_var, 1e-4f, 0u, W, z128) == Q4_IMG_ERR_ARG,
+                  "VAE-Enc: patchify_bn_norm rejects invalid args fail-closed");
+        }
+        free(z32_in); free(z128); free(z32_out);
+    }
+
+    /* 7b. Exact 250-tensor container ([32,64,96,96], 1:1 isomorphic to shipped vae_flux2_v8_bf16.q4img) */
+    char tmp_dir[256];
+    v42_get_tmp_dir(tmp_dir, sizeof(tmp_dir));
+    char full_path[512], deconly_path[512];
+    snprintf(full_path, sizeof(full_path), "%s/q4img_v42_f2vae_full_%ld.q4img", tmp_dir, (long)getpid());
+    snprintf(deconly_path, sizeof(deconly_path), "%s/q4img_v42_f2vae_dec_%ld.q4img", tmp_dir, (long)getpid());
+
+    CHECK(v42_write_mock_flux2_vae_q4img(full_path, true, 32u, 64u, 96u, 96u),
+          "VAE-Enc: write 250-tensor mock AutoencoderKLFlux2 container");
+    CHECK(v42_write_mock_flux2_vae_q4img(deconly_path, false, 32u, 64u, 96u, 96u),
+          "VAE-Enc: write decoder-only mock AutoencoderKLFlux2 container");
+
+    q4_img_file_t *vf_full = NULL;
+    q4_img_file_t *vf_dec  = NULL;
+    char eb[256] = {0};
+    CHECK(q4_img_file_open(full_path, false, false, &vf_full, eb, sizeof(eb)) == Q4_IMG_OK &&
+          vf_full != NULL && vf_full->tensor_count == 250u,
+          "VAE-Enc: open 250-tensor AutoencoderKLFlux2 container cleanly");
+    CHECK(q4_img_file_open(deconly_path, false, false, &vf_dec, eb, sizeof(eb)) == Q4_IMG_OK &&
+          vf_dec != NULL,
+          "VAE-Enc: open decoder-only AutoencoderKLFlux2 container cleanly");
+
+    if (vf_full && vf_dec) {
+        q4_img_flux2_vae_enc_layout_t el;
+        CHECK(q4_img_flux2_vae_file_valid(vf_full) &&
+              q4_img_flux2_vae_parse_enc_layout(vf_full, &el) &&
+              q4_img_flux2_vae_file_has_encoder(vf_full),
+              "VAE-Enc: full 250-tensor pack passes both decoder & encoder layout validation");
+        CHECK(el.n_resnets == 2u && el.has_quant_conv &&
+              el.conv_in_b == 6u && el.conv_in_w == 7u &&
+              el.norm_out_b == 8u && el.norm_out_w == 9u &&
+              el.conv_out_b == 10u && el.conv_out_w == 11u &&
+              el.quant_b == 14u && el.quant_w == 15u &&
+              el.down_conv_b[0] == 62u && el.mid_gn_b == 80u && el.mid_r[0].conv1_b == 90u &&
+              el.down_conv_b[1] == 132u && el.down_r[1][0].has_shortcut && el.mid_r[1].conv1_b == 152u &&
+              el.down_conv_b[2] == 188u && el.down_r[2][0].has_shortcut &&
+              el.down_r[3][0].conv1_b == 234u && !el.down_r[3][0].has_shortcut &&
+              el.down_r[3][1].norm2_w == 249u,
+              "VAE-Enc: exact 250-tensor indices match shipped vae_flux2_v8_bf16.q4img 1:1");
+        CHECK(q4_img_flux2_vae_file_valid(vf_dec) && !q4_img_flux2_vae_file_has_encoder(vf_dec),
+              "VAE-Enc: decoder-only pack cleanly reports has_encoder=false");
+
+        /* Run full real forward encode on 32x32 RGB -> [128, 2, 2] */
+        const uint32_t IW = 32u, IH = 32u, WL = 2u, HL = 2u;
+        uint8_t rgb[32u * 32u * 3u];
+        for (uint32_t y = 0u; y < IH; y++) {
+            for (uint32_t x = 0u; x < IW; x++) {
+                const size_t p = ((size_t)y * IW + x) * 3u;
+                rgb[p + 0u] = (uint8_t)((x * 7u + y * 3u) & 255u);
+                rgb[p + 1u] = (uint8_t)((x * 5u + y * 11u + 40u) & 255u);
+                rgb[p + 2u] = (uint8_t)((x * 13u + y * 2u + 90u) & 255u);
+            }
+        }
+        float lat_chw[128u * 2u * 2u];
+        float lat_hwc[128u * 2u * 2u];
+        float lat_stub[128u * 2u * 2u];
+        CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, IW, IH, WL, HL, lat_chw, NULL) == Q4_IMG_OK,
+              "VAE-Enc: real AutoencoderKLFlux2 encode succeeds on 32x32 RGB");
+        CHECK(q4_img_vae_encode_image(vf_full, rgb, IW, IH, WL, HL, 128u, lat_hwc) == Q4_IMG_OK,
+              "VAE-Enc: q4_img_vae_encode_image(c_lat=128) dispatches to real FLUX.2 encoder");
+        CHECK(q4_img_vae_encode_image(vf_dec, rgb, IW, IH, WL, HL, 128u, lat_stub) == Q4_IMG_OK,
+              "VAE-Enc: decoder-only fallback still succeeds cleanly");
+
+        bool all_finite = true, exact_match = true;
+        float diff_vs_stub = 0.0f;
+        for (size_t pos = 0u; pos < 4u; pos++) {
+            for (uint32_t c = 0u; c < 128u; c++) {
+                const float a = lat_chw[(size_t)c * 4u + pos];
+                const float b = lat_hwc[pos * 128u + c];
+                if (!isfinite(a) || !isfinite(b)) all_finite = false;
+                if (fabsf(a - b) > 1e-6f) exact_match = false;
+                float ds = fabsf(b - lat_stub[pos * 128u + c]);
+                if (ds > diff_vs_stub) diff_vs_stub = ds;
+            }
+        }
+        CHECK(all_finite && exact_match && diff_vs_stub > 1e-3f,
+              "VAE-Enc: real CHW/HWC outputs match bit-for-bit, are finite, and replace fake RGB stub");
+
+        /* Pre-patchify [32, 4, 4] + manual patchify_bn_norm must match apply_patchify_bn_norm=true */
+        float rgb_chw[3u * 32u * 32u];
+        for (size_t i = 0u; i < 32u * 32u; i++) {
+            rgb_chw[0u * 1024u + i] = ((float)rgb[i * 3u + 0u] / 127.5f) - 1.0f;
+            rgb_chw[1u * 1024u + i] = ((float)rgb[i * 3u + 1u] / 127.5f) - 1.0f;
+            rgb_chw[2u * 1024u + i] = ((float)rgb[i * 3u + 2u] / 127.5f) - 1.0f;
+        }
+        float z32_raw[32u * 4u * 4u];
+        float z128_man[128u * 2u * 2u];
+        CHECK(q4_img_flux2_vae_encode_rgb_f32_ex(vf_full, NULL, rgb_chw, IH, IW, false, z32_raw, NULL) == Q4_IMG_OK &&
+              q4_img_flux2_patchify_bn_norm(z32_raw, vf_full->vae_bn_mean, vf_full->vae_bn_var, 1e-4f, HL, WL, z128_man) == Q4_IMG_OK,
+              "VAE-Enc: unpatchified [32,4,4] + manual patchify_bn_norm succeeds");
+        float p_err = 0.0f;
+        for (size_t i = 0u; i < 512u; i++) {
+            float d = fabsf(z128_man[i] - lat_chw[i]);
+            if (d > p_err) p_err = d;
+        }
+        CHECK(p_err < 1e-6f, "VAE-Enc: unpatchified + patchify_bn_norm matches fused encode to < 1e-6");
+
+        /* Fail-closed arg / BN channel guards + #328 Finding #5 32-bit w_lat*16 wrap guards */
+        CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 30u, 32u, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_ARG,
+              "VAE-Enc: mismatched dims fail closed with Q4_IMG_ERR_ARG");
+        CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 16u, 16u, 0x10000001u, 1u, lat_chw, NULL) == Q4_IMG_ERR_ARG &&
+              q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, 16u, 16u, 1u, 0x10000001u, lat_chw, NULL) == Q4_IMG_ERR_ARG,
+              "VAE-Enc: #328-5 32-bit w_lat*16 / h_lat*16 wrap rejected fail-closed in flux2_vae_encode_rgb_u8");
+        CHECK(q4_img_vae_encode_image(vf_full, rgb, 16u, 16u, 0x10000001u, 1u, 128u, lat_hwc) == Q4_IMG_ERR_ARG &&
+              q4_img_vae_encode_image(vf_full, rgb, 16u, 16u, 1u, 0x10000001u, 128u, lat_hwc) == Q4_IMG_ERR_ARG,
+              "VAE-Enc: #328-5 32-bit w_lat*16 / h_lat*16 wrap rejected fail-closed in q4_img_vae_encode_image");
+        vf_full->hdr.vae_bn_channels = 16u;
+        CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, NULL, rgb, IW, IH, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_FORMAT,
+              "VAE-Enc: vae_bn_channels < 128 fails closed with Q4_IMG_ERR_FORMAT");
+        vf_full->hdr.vae_bn_channels = 128u;
+
+        /* #328 Finding #4: FastRPC preemption returns Q4_IMG_ERR_PREEMPTED cleanly on untiled & >512px tiled paths */
+        {
+            const uint32_t TW = 528u, TH = 32u, TWL = 33u, THL = 2u;
+            uint8_t *trgb = (uint8_t *)calloc((size_t)TW * TH * 3u, 1u);
+            float   *tlat = (float   *)calloc((size_t)128u * TWL * THL, sizeof(float));
+            CHECK(trgb && tlat, "VAE-Enc: allocate >512px tiled encode buffers");
+            if (trgb && tlat) {
+                for (size_t i = 0u; i < (size_t)TW * TH * 3u; i++) trgb[i] = (uint8_t)((i * 17u) & 255u);
+                q4_img_dsp_caps_t rcaps;
+                q4_img_fastrpc_t *rpc = q4_img_fastrpc_open(NULL, &rcaps);
+                if (rpc) {
+                    CHECK(q4_img_fastrpc_request_preempt(rpc, true) == Q4_IMG_OK,
+                          "VAE-Enc: #328-4 arm FastRPC preemption flag");
+                    CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, rgb, IW, IH, WL, HL, lat_chw, NULL) == Q4_IMG_ERR_PREEMPTED,
+                          "VAE-Enc: #328-4 untiled canvas encode returns Q4_IMG_ERR_PREEMPTED when preempted");
+                    CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, trgb, TW, TH, TWL, THL, tlat, NULL) == Q4_IMG_ERR_PREEMPTED,
+                          "VAE-Enc: #328-4 >512px tiled canvas encode returns Q4_IMG_ERR_PREEMPTED when preempted");
+                    CHECK(q4_img_fastrpc_clear_preempt(rpc) == Q4_IMG_OK,
+                          "VAE-Enc: #328-4 clear FastRPC preemption flag");
+                }
+                CHECK(q4_img_flux2_vae_encode_rgb_u8(vf_full, rpc, trgb, TW, TH, TWL, THL, tlat, NULL) == Q4_IMG_OK,
+                      "VAE-Enc: >512px feathered tiled encode (528x32) succeeds after preempt clear");
+                bool tiled_finite = true;
+                for (size_t i = 0u; i < (size_t)128u * TWL * THL; i++) {
+                    if (!isfinite(tlat[i])) { tiled_finite = false; break; }
+                }
+                CHECK(tiled_finite, "VAE-Enc: >512px feathered tiled encode outputs 100% finite latents");
+                if (rpc) q4_img_fastrpc_close(rpc);
+            }
+            free(trgb);
+            free(tlat);
+        }
+    }
+
+    q4_img_file_close(vf_full);
+    q4_img_file_close(vf_dec);
+    (void)unlink(full_path);
+    (void)unlink(deconly_path);
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony v4.2 FLUX.2 Mobile Image Studio Clean-Room Unit & Parity Suite\n");
@@ -1392,6 +1819,7 @@ int main(void) {
     test_track_8f_blend_per_batch_vae();
     test_negative_boundaries();
     test_env_override_contract();
+    test_flux2_vae_encoder_and_patchify();
 
     printf("========================================================================\n");
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
