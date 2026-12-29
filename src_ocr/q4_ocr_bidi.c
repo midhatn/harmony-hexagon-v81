@@ -814,11 +814,16 @@ void q4_ocr_normalize_arabic_decimals(char *utf8_inplace) {
 }
 
 /* =========================================================================
- * Opt-in Uthmani -> Imla'i Arabic Script Normalizer (nuqta-ocr#6)
+ * Opt-in Uthmani -> Imla'i Arabic Script Normalizer (nuqta-ocr#6 + #223)
  * ========================================================================= */
 
+static bool is_arabic_base_letter_cp(uint32_t cp) {
+    return (cp >= 0x0621u && cp <= 0x064Au) || cp == 0x0671u;
+}
+
 static bool is_arabic_diacritic_cp(uint32_t cp) {
-    return (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u;
+    return (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u ||
+           (cp >= 0x08F0u && cp <= 0x08F2u);
 }
 
 static bool is_uthmani_ignorable_mark(uint32_t cp) {
@@ -829,17 +834,23 @@ static bool is_uthmani_ignorable_mark(uint32_t cp) {
     return false;
 }
 
+static bool is_haraka_or_quran_mark_cp(uint32_t cp) {
+    return (cp >= 0x064Bu && cp <= 0x065Fu) || (cp >= 0x06D6u && cp <= 0x06EDu) ||
+           (cp >= 0x08F0u && cp <= 0x08F2u);
+}
+
 static bool is_arabic_word_cp(uint32_t cp) {
     return (cp >= 0x0621u && cp <= 0x064Au) ||
            (cp >= 0x064Bu && cp <= 0x065Fu) ||
            cp == 0x0670u || cp == 0x0671u ||
            cp == 0x06A9u || cp == 0x06C0u || cp == 0x06C1u || cp == 0x06C3u || cp == 0x06CCu ||
-           (cp >= 0x06D6u && cp <= 0x06EDu);
+           (cp >= 0x06D6u && cp <= 0x06EDu) ||
+           (cp >= 0x08F0u && cp <= 0x08F2u);
 }
 
 /* Strip diacritics & tatweel from a normalized word skeleton to check defective-alef
- * modern Imla'i spellings (where U+0670 dagger alef is silent/omitted in Imla'i,
- * e.g. الرحمن, هذا, هذه, هؤلاء, ذلك, لكن, اله, الله, طه). */
+ * modern Imla'i spellings (where U+0670 dagger alef is silent/omitted in Imla'i:
+ * الرحمن, رحمن, هذا, هذه, هذن, هكذا, هؤلاء, ذلك, ذلكم, أولئك, لكن, إله, الله, لله, طه). */
 static bool is_defective_alef_imlai_word(const uint32_t *word, size_t wlen) {
     uint32_t skel[32];
     size_t sl = 0u;
@@ -852,33 +863,32 @@ static bool is_defective_alef_imlai_word(const uint32_t *word, size_t wlen) {
         if (c == 0x0623u || c == 0x0625u || c == 0x0622u) c = 0x0627u;
         skel[sl++] = c;
     }
-    /* Optional single-letter prefixed clitics: و (0648), ف (0641), ب (0628), ك (0643), ل (0644) */
-    size_t off = 0u;
-    if (sl >= 3u && (skel[0] == 0x0648u || skel[0] == 0x0641u || skel[0] == 0x0628u ||
-                     skel[0] == 0x0643u || skel[0] == 0x0644u)) {
-        /* Check both raw and clitic-stripped forms below */
-    }
-    static const uint32_t k_rhmn[]  = { 0x0627u, 0x0644u, 0x0631u, 0x062Du, 0x0645u, 0x0646u }; /* الرحمن */
-    static const uint32_t k_rhmn2[] = { 0x0631u, 0x062Du, 0x0645u, 0x0646u };                   /* رحمن */
-    static const uint32_t k_haza[]  = { 0x0647u, 0x0630u, 0x0627u };                            /* هذا */
-    static const uint32_t k_hazi[]  = { 0x0647u, 0x0630u, 0x0647u };                            /* هذه */
-    static const uint32_t k_hzn[]   = { 0x0647u, 0x0630u, 0x0646u };                            /* هذن */
-    static const uint32_t k_haul[]  = { 0x0647u, 0x0624u, 0x0644u, 0x0627u, 0x0621u };          /* هؤلاء */
-    static const uint32_t k_zalik[] = { 0x0630u, 0x0644u, 0x0643u };                            /* ذلك */
-    static const uint32_t k_zalkm[] = { 0x0630u, 0x0644u, 0x0643u, 0x0645u };                   /* ذلكم */
-    static const uint32_t k_lkn[]   = { 0x0644u, 0x0643u, 0x0646u };                            /* لكن */
-    static const uint32_t k_ilah[]  = { 0x0627u, 0x0644u, 0x0647u };                            /* اله */
-    static const uint32_t k_allah[] = { 0x0627u, 0x0644u, 0x0644u, 0x0647u };                   /* الله */
-    static const uint32_t k_lilah[] = { 0x0644u, 0x0644u, 0x0647u };                            /* لله */
-    static const uint32_t k_taha[]  = { 0x0637u, 0x0647u };                                     /* طه */
+    static const uint32_t k_rhmn[]   = { 0x0627u, 0x0644u, 0x0631u, 0x062Du, 0x0645u, 0x0646u }; /* الرحمن */
+    static const uint32_t k_rhmn2[]  = { 0x0631u, 0x062Du, 0x0645u, 0x0646u };                   /* رحمن */
+    static const uint32_t k_haza[]   = { 0x0647u, 0x0630u, 0x0627u };                            /* هذا */
+    static const uint32_t k_hazi[]   = { 0x0647u, 0x0630u, 0x0647u };                            /* هذه */
+    static const uint32_t k_hzn[]    = { 0x0647u, 0x0630u, 0x0646u };                            /* هذن */
+    static const uint32_t k_hazan[]  = { 0x0647u, 0x0630u, 0x0627u, 0x0646u };                   /* هذان */
+    static const uint32_t k_hkza[]   = { 0x0647u, 0x0643u, 0x0630u, 0x0627u };                   /* هكذا */
+    static const uint32_t k_haul[]   = { 0x0647u, 0x0624u, 0x0644u, 0x0627u, 0x0621u };          /* هؤلاء */
+    static const uint32_t k_ulaik[]  = { 0x0627u, 0x0648u, 0x0644u, 0x0626u, 0x0643u };          /* أولئك */
+    static const uint32_t k_zalik[]  = { 0x0630u, 0x0644u, 0x0643u };                            /* ذلك */
+    static const uint32_t k_zalkm[]  = { 0x0630u, 0x0644u, 0x0643u, 0x0645u };                   /* ذلكم */
+    static const uint32_t k_lkn[]    = { 0x0644u, 0x0643u, 0x0646u };                            /* لكن */
+    static const uint32_t k_ilah[]   = { 0x0627u, 0x0644u, 0x0647u };                            /* اله */
+    static const uint32_t k_allah[]  = { 0x0627u, 0x0644u, 0x0644u, 0x0647u };                   /* الله */
+    static const uint32_t k_lilah[]  = { 0x0644u, 0x0644u, 0x0647u };                            /* لله */
+    static const uint32_t k_taha[]   = { 0x0637u, 0x0647u };                                     /* طه */
 
     struct { const uint32_t *seq; size_t len; } tbl[] = {
         { k_rhmn, 6u }, { k_rhmn2, 4u }, { k_haza, 3u }, { k_hazi, 3u }, { k_hzn, 3u },
-        { k_haul, 5u }, { k_zalik, 3u }, { k_zalkm, 4u }, { k_lkn, 3u },
-        { k_ilah, 3u }, { k_allah, 4u }, { k_lilah, 3u }, { k_taha, 2u }
+        { k_hazan, 4u }, { k_hkza, 4u }, { k_haul, 5u }, { k_ulaik, 5u }, { k_zalik, 3u },
+        { k_zalkm, 4u }, { k_lkn, 3u }, { k_ilah, 3u }, { k_allah, 4u }, { k_lilah, 3u },
+        { k_taha, 2u }
     };
 
     for (int pass = 0; pass < 2; pass++) {
+        size_t off = 0u;
         if (pass == 1) {
             if (sl >= 3u && (skel[0] == 0x0648u || skel[0] == 0x0641u || skel[0] == 0x0628u ||
                              skel[0] == 0x0643u || skel[0] == 0x0644u)) {
@@ -897,15 +907,449 @@ static bool is_defective_alef_imlai_word(const uint32_t *word, size_t wlen) {
     return false;
 }
 
+/* Pass 1: KFGQPC open tanween, Farsi/Urdu variants & NFC combining-mark composition
+ * (leaving tatweel U+0640 + U+0654 intact for Pass 2 hamza-seat resolution). */
+static size_t ocr_uth_pass1_nfc(const uint32_t *in, size_t n, uint32_t *out) {
+    size_t m = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t cp = in[i];
+        if (cp == 0x08F0u) { out[m++] = 0x064Bu; continue; }
+        if (cp == 0x08F1u) { out[m++] = 0x064Cu; continue; }
+        if (cp == 0x08F2u) { out[m++] = 0x064Du; continue; }
+        if (cp == 0x06A9u) { out[m++] = 0x0643u; continue; }
+        if (cp == 0x06C0u || cp == 0x06C1u) { out[m++] = 0x0647u; continue; }
+        if (cp == 0x06C3u) { out[m++] = 0x0629u; continue; }
+        if (cp == 0x06CCu) {
+            const bool next_dagger = (i + 1u < n && in[i + 1u] == 0x0670u);
+            out[m++] = next_dagger ? 0x0649u : 0x064Au;
+            continue;
+        }
+        if (cp == 0x0656u) { out[m++] = 0x0650u; continue; }
+        if (cp == 0x0657u) { out[m++] = 0x064Fu; continue; }
+
+        if (cp == 0x0653u && m > 0u) {
+            if (out[m - 1u] == 0x0627u || out[m - 1u] == 0x0623u) {
+                out[m - 1u] = 0x0622u; /* آ / أٓ -> آ */
+                continue;
+            }
+            if (m >= 2u && out[m - 2u] == 0x0623u && out[m - 1u] == 0x064Eu) {
+                out[m - 2u] = 0x0622u; /* أَٓ -> آ */
+                m--;
+                continue;
+            }
+        }
+        if (cp == 0x0654u && m > 0u) {
+            if (out[m - 1u] == 0x0627u) { out[m - 1u] = 0x0623u; continue; }
+            if (out[m - 1u] == 0x0648u) { out[m - 1u] = 0x0624u; continue; }
+            if (out[m - 1u] == 0x0649u || out[m - 1u] == 0x064Au) { out[m - 1u] = 0x0626u; continue; }
+        }
+        if (cp == 0x0655u && m > 0u && out[m - 1u] == 0x0627u) {
+            out[m - 1u] = 0x0625u;
+            continue;
+        }
+        out[m++] = cp;
+    }
+    return m;
+}
+
+/* Pass 2: Tatweel-hamza (ـٔ = U+0640 [marks] U+0654) seat resolution (nuqta-ocr#6 + #223):
+ *   يسـٔلون -> يسألون, شيـٔا -> شيئا, يـٔوده -> يؤوده, بـٔايٰت -> بآيات,
+ *   خطـٔا -> خطأً, متكـٔا -> متكأً, مـٔات -> مئات, سيٓـٔت -> سيئت. */
+static size_t ocr_uth_pass2_tatweel_hamza(const uint32_t *in, size_t n, uint32_t *out) {
+    size_t m = 0u;
+    size_t i = 0u;
+    while (i < n) {
+        if (is_arabic_base_letter_cp(in[i])) {
+            const size_t base_idx = i;
+            const uint32_t prev = in[i];
+            size_t j = i + 1u;
+            while (j < n && is_haraka_or_quran_mark_cp(in[j]) && in[j] != 0x0654u) j++;
+            if (j < n && in[j] == 0x0640u) {
+                size_t k = j + 1u;
+                while (k < n && is_haraka_or_quran_mark_cp(in[k]) && in[k] != 0x0654u) k++;
+                if (k < n && in[k] == 0x0654u) {
+                    const size_t m1_s = j + 1u, m1_e = k;
+                    size_t m2_s = k + 1u, m2_e = k + 1u;
+                    while (m2_e < n && is_haraka_or_quran_mark_cp(in[m2_e]) && in[m2_e] != 0x0654u) {
+                        m2_e++;
+                    }
+                    const bool next_alef = (m2_e < n && in[m2_e] == 0x0627u);
+
+                    bool prev_kasra = false, prev_fatha = false, prev_damma = false;
+                    for (size_t q = i + 1u; q < j; q++) {
+                        if (in[q] == 0x0650u) prev_kasra = true;
+                        if (in[q] == 0x064Eu) prev_fatha = true;
+                        if (in[q] == 0x064Fu) prev_damma = true;
+                    }
+                    bool own_kasra = false, own_damma = false, own_tanween_fath = false;
+                    for (size_t q = m1_s; q < m1_e; q++) {
+                        if (in[q] == 0x0650u || in[q] == 0x064Du) own_kasra = true;
+                        if (in[q] == 0x064Fu || in[q] == 0x064Cu) own_damma = true;
+                        if (in[q] == 0x064Bu) own_tanween_fath = true;
+                    }
+                    for (size_t q = m2_s; q < m2_e; q++) {
+                        if (in[q] == 0x0650u || in[q] == 0x064Du) own_kasra = true;
+                        if (in[q] == 0x064Fu || in[q] == 0x064Cu) own_damma = true;
+                        if (in[q] == 0x064Bu) own_tanween_fath = true;
+                    }
+
+                    const bool is_word_start = (base_idx == 0u || !is_arabic_word_cp(in[base_idx - 1u]));
+                    const bool is_init_bi = (prev == 0x0628u && is_word_start);
+                    const bool prev_yeh_vowel = (prev == 0x064Au || prev == 0x0649u) &&
+                                                !prev_fatha && !prev_damma;
+                    out[m++] = prev;
+                    for (size_t q = i + 1u; q < j; q++) {
+                        if (in[q] != 0x0653u) out[m++] = in[q];
+                    }
+
+                    if (next_alef && !own_tanween_fath &&
+                        !prev_yeh_vowel &&
+                        (!prev_kasra || is_init_bi)) {
+                        /* Long-a after hamza (بـٔايٰت -> بآيات) */
+                        out[m++] = 0x0622u;
+                        for (size_t q = m1_s; q < m1_e; q++) {
+                            if (in[q] != 0x064Eu && in[q] != 0x0653u) out[m++] = in[q];
+                        }
+                        for (size_t q = m2_s; q < m2_e; q++) {
+                            if (in[q] != 0x064Eu && in[q] != 0x0653u) out[m++] = in[q];
+                        }
+                        i = m2_e + 1u; /* consume trailing U+0627 */
+                    } else {
+                        uint32_t seat = 0x0623u;
+                        if (prev_yeh_vowel || prev_kasra || own_kasra) {
+                            seat = 0x0626u;
+                        } else if (own_damma) {
+                            seat = 0x0624u;
+                        }
+                        out[m++] = seat;
+                        for (size_t q = m1_s; q < m1_e; q++) {
+                            if (in[q] != 0x0653u) out[m++] = in[q];
+                        }
+                        for (size_t q = m2_s; q < m2_e; q++) {
+                            if (in[q] != 0x0653u) out[m++] = in[q];
+                        }
+                        if (next_alef) {
+                            /* Drop redundant tanween alef after أً (خطأً, متكأً); keep after ئً (شيئًا) */
+                            if (!(seat == 0x0623u && own_tanween_fath)) {
+                                out[m++] = 0x0627u;
+                            }
+                            i = m2_e + 1u;
+                        } else {
+                            i = m2_e;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out[m++] = in[i++];
+    }
+    return m;
+}
+
+static bool ocr_next_base_letter(const uint32_t *w, size_t n, size_t from, uint32_t *out_cp, size_t *out_idx) {
+    for (size_t k = from; k < n; k++) {
+        if (w[k] == 0x0640u || is_haraka_or_quran_mark_cp(w[k]) || w[k] == 0x0670u) continue;
+        if (is_arabic_base_letter_cp(w[k])) {
+            if (out_cp) *out_cp = w[k];
+            if (out_idx) *out_idx = k;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool ocr_prev_base_letter(const uint32_t *out, size_t m, uint32_t *out_cp, size_t *out_idx) {
+    size_t k = m;
+    while (k > 0u) {
+        k--;
+        if (out[k] == 0x0640u || is_haraka_or_quran_mark_cp(out[k]) || out[k] == 0x0670u) continue;
+        if (is_arabic_base_letter_cp(out[k])) {
+            if (out_cp) *out_cp = out[k];
+            if (out_idx) *out_idx = k;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* Pass 3: Word-level rasm -> Imla'i transforms (vocative split, doubled lam, maddah
+ * reduction, hamza-on-line seating with #223 anti-corruption guards, وٰ/ىٰ long-a,
+ * small high yeh/waw, dotless yeh). */
+static size_t ocr_uth_pass3_rasm(const uint32_t *w, size_t n, uint32_t *out) {
+    size_t m = 0u;
+    size_t i = 0u;
+    size_t sub_start = 0u;
+
+    /* 3a. Vocative call joined at start of word: يٰٓأيها / ويٰقوم / هٰٓأنتم */
+    if (n >= 3u) {
+        size_t p = 0u;
+        bool has_conj = false;
+        uint32_t conj_cp = 0u;
+        bool conj_fatha = false;
+        if (w[0] == 0x0648u || w[0] == 0x0641u) {
+            has_conj = true;
+            conj_cp = w[0];
+            p = 1u;
+            if (p < n && w[p] == 0x064Eu) { conj_fatha = true; p++; }
+        }
+        if (p < n && w[p] == 0x064Au) {
+            size_t q = p + 1u;
+            bool y_fatha = false;
+            if (q < n && w[q] == 0x064Eu) { y_fatha = true; q++; }
+            if (q < n && w[q] == 0x0640u) q++;
+            if (q < n && w[q] == 0x0670u) {
+                q++;
+                if (q < n && w[q] == 0x0653u) q++;
+                uint32_t rem_cp = 0u;
+                if (q < n && ocr_next_base_letter(w, n, q, &rem_cp, NULL)) {
+                    if (has_conj) {
+                        out[m++] = conj_cp;
+                        if (conj_fatha) out[m++] = 0x064Eu;
+                    }
+                    out[m++] = 0x064Au;
+                    if (y_fatha) out[m++] = 0x064Eu;
+                    out[m++] = 0x0627u;
+                    out[m++] = ' ';
+                    i = q;
+                    sub_start = m;
+                }
+            }
+        } else if (!has_conj && w[0] == 0x0647u) {
+            size_t q = 1u;
+            bool h_fatha = false;
+            if (q < n && w[q] == 0x064Eu) { h_fatha = true; q++; }
+            if (q < n && w[q] == 0x0640u) q++;
+            if (q < n && w[q] == 0x0670u) {
+                q++;
+                if (q < n && w[q] == 0x0653u) q++;
+                if (q < n && w[q] == 0x0623u) {
+                    out[m++] = 0x0647u;
+                    if (h_fatha) out[m++] = 0x064Eu;
+                    out[m++] = 0x0627u;
+                    out[m++] = ' ';
+                    i = q;
+                    sub_start = m;
+                }
+            }
+        }
+    }
+
+    /* 3b. Single lam written for double lam in ٱلَّيْل / ٱلَّٰتِى */
+    if (i + 2u < n && w[i] == 0x0671u && w[i + 1u] == 0x0644u) {
+        size_t q = i + 2u;
+        while (q < n && is_haraka_or_quran_mark_cp(w[q])) q++;
+        bool dbl = false;
+        if (q < n && w[q] == 0x064Au) {
+            size_t q2 = q + 1u;
+            while (q2 < n && is_haraka_or_quran_mark_cp(w[q2])) q2++;
+            if (q2 < n && w[q2] == 0x0644u) dbl = true;
+        } else if (q < n && (w[q] == 0x0670u || (w[q] == 0x0640u && q + 1u < n && w[q + 1u] == 0x0670u))) {
+            dbl = true;
+        }
+        if (dbl) {
+            out[m++] = 0x0671u;
+            out[m++] = 0x0644u;
+            out[m++] = 0x0644u;
+            i += 2u;
+        }
+    }
+
+    while (i < n) {
+        const uint32_t cp = w[i];
+
+        /* 3c. Maddah U+0653 & recitation-mark آ reduction (جآء->جاء, إلّآ->إلا, الضّآلّين->الضالين) */
+        if (cp == 0x0653u) {
+            i++;
+            continue;
+        }
+        if (cp == 0x0622u && m > sub_start) {
+            bool reduce_madd = false;
+            if (i + 1u >= n) {
+                reduce_madd = true;
+            } else {
+                uint32_t nxt = w[i + 1u];
+                if (nxt == 0x0621u || (nxt >= 0x0623u && nxt <= 0x0626u)) {
+                    reduce_madd = true;
+                } else if (nxt >= 0x0621u && nxt <= 0x064Au) {
+                    size_t q = i + 2u;
+                    if (q < n && w[q] >= 0x064Bu && w[q] <= 0x0650u) q++;
+                    if (q < n && (w[q] == 0x0651u || w[q] == 0x0652u || w[q] == 0x06E1u)) {
+                        reduce_madd = true;
+                    }
+                }
+            }
+            out[m++] = reduce_madd ? 0x0627u : 0x0622u;
+            i++;
+            continue;
+        }
+
+        /* 3d. Hamza on the line (ء = U+0621) -> آ / ئ / أ / إ with #223 anti-corruption guards */
+        if (cp == 0x0621u) {
+            uint32_t prev_b = 0u;
+            const bool has_prev = (m > sub_start) && ocr_prev_base_letter(out, m, &prev_b, NULL);
+            /* ء + [َ]? + ا followed by remaining word chars (ءامنوا->آمنوا, القرءان->القرآن;
+             * NOT after ي/ى/ا/و so إجراءَات/قراءَات/لقاءَات/سماءَان stay untouched per #223!) */
+            {
+                size_t q = i + 1u;
+                if (q < n && w[q] == 0x064Eu) q++;
+                if (q < n && w[q] == 0x0627u && (q + 1u < n) &&
+                    (!has_prev || (prev_b != 0x064Au && prev_b != 0x0649u &&
+                                   prev_b != 0x0627u && prev_b != 0x0648u))) {
+                    out[m++] = 0x0622u;
+                    i = q + 1u;
+                    continue;
+                }
+            }
+            /* Word-initial ء + vowel -> أ / إ (ءأنتم, ءإن) */
+            if (!has_prev && i + 1u < n) {
+                if (w[i + 1u] == 0x064Eu || w[i + 1u] == 0x064Fu) {
+                    out[m++] = 0x0623u;
+                    i++;
+                    continue;
+                }
+                if (w[i + 1u] == 0x0650u) {
+                    out[m++] = 0x0625u;
+                    i++;
+                    continue;
+                }
+            }
+            /* Medial ء followed by another Arabic letter (word-final الْمَاءِ/السَّمَاءِ/الشَّيْءِ untouched!) */
+            if (has_prev) {
+                uint32_t nxt_b = 0u;
+                if (ocr_next_base_letter(w, n, i + 1u, &nxt_b, NULL)) {
+                    const bool prev_is_kasra = (m > sub_start && out[m - 1u] == 0x0650u);
+                    const bool prev_is_fatha = (m > sub_start && out[m - 1u] == 0x064Eu);
+                    if (i + 1u < n && w[i + 1u] == 0x0650u) {
+                        out[m++] = 0x0626u; /* إسراءيل -> إسرائيل */
+                        i++;
+                        continue;
+                    }
+                    if (prev_is_kasra && i + 1u < n && w[i + 1u] == 0x064Fu) {
+                        out[m++] = 0x0626u; /* يستهزءون -> يستهزئون */
+                        i++;
+                        continue;
+                    }
+                    if (prev_is_fatha && prev_b != 0x0627u &&
+                        i + 2u < n && w[i + 1u] == 0x064Eu && is_arabic_base_letter_cp(w[i + 2u])) {
+                        out[m++] = 0x0623u; /* أرءيتم -> أرأيتم */
+                        i++;
+                        continue;
+                    }
+                }
+            }
+            out[m++] = cp;
+            i++;
+            continue;
+        }
+
+        /* 3e. Long-a written with waw (الصلوٰة, الزكوٰة, الربوٰا۟) or medial yeh (التورىٰة) */
+        if (cp == 0x0648u && i + 1u < n && w[i + 1u] == 0x0670u) {
+            out[m++] = 0x0627u;
+            i += 2u;
+            if (i + 1u < n && w[i] == 0x0627u && w[i + 1u] == 0x06DFu) i += 2u;
+            continue;
+        }
+        if (cp == 0x0649u && i + 1u < n && w[i + 1u] == 0x0670u) {
+            uint32_t nxt_b = 0u;
+            if (ocr_next_base_letter(w, n, i + 2u, &nxt_b, NULL)) {
+                out[m++] = 0x0627u; /* التورىٰة -> التوراة */
+            } else {
+                out[m++] = 0x0649u; /* موسىٰ -> موسى */
+            }
+            i += 2u;
+            continue;
+        }
+
+        /* 3f. Small high yeh (U+06E6/U+06E7 -> ي) & medial small high waw (U+06E5 -> و per #223) */
+        if (cp == 0x06E6u || cp == 0x06E7u) {
+            uint32_t nxt_b = 0u;
+            const bool has_nxt = ocr_next_base_letter(w, n, i + 1u, &nxt_b, NULL);
+            const bool after_yi = (m >= sub_start + 2u && out[m - 1u] == 0x0650u &&
+                                   (out[m - 2u] == 0x064Au || out[m - 2u] == 0x0649u));
+            if (has_nxt || after_yi) {
+                out[m++] = 0x064Au;
+                i++;
+                continue;
+            }
+        }
+        if (cp == 0x06E5u) {
+            uint32_t nxt_b = 0u;
+            if (ocr_next_base_letter(w, n, i + 1u, &nxt_b, NULL)) {
+                out[m++] = 0x0648u; /* ٱلْمَوْءُۥدَةُ -> الْمَوْءُودَةُ, يَسْتَوُۥنَ -> يَسْتَوُونَ */
+                i++;
+                continue;
+            }
+        }
+
+        /* 3g. Dotless yeh (ى = U+0649) read as i (فى, الذى, إنّى, شىء) -> ي */
+        if (cp == 0x0649u) {
+            const bool prev_kasra = (m > sub_start && out[m - 1u] == 0x0650u);
+            const bool prev_ks_sh = (m >= sub_start + 2u &&
+                                     ((out[m - 2u] == 0x0650u && out[m - 1u] == 0x0651u) ||
+                                      (out[m - 2u] == 0x0651u && out[m - 1u] == 0x0650u)));
+            const bool next_haraka = (i + 1u < n && w[i + 1u] >= 0x064Bu && w[i + 1u] <= 0x0652u);
+            if (prev_kasra || prev_ks_sh || next_haraka) {
+                out[m++] = 0x064Au;
+                i++;
+                continue;
+            }
+        }
+
+        out[m++] = cp;
+        i++;
+    }
+    return m;
+}
+
+/* Pass 4: Context-aware dagger alef expansion (per sub-word) & Uthmani mark cleanup. */
+static size_t ocr_uth_pass4_finalize_subword(const uint32_t *w, size_t wlen, uint32_t *out) {
+    const bool keep_defective = is_defective_alef_imlai_word(w, wlen);
+    size_t m = 0u;
+    for (size_t k = 0u; k < wlen; k++) {
+        const uint32_t cp = w[k];
+        if (is_uthmani_ignorable_mark(cp) || cp == 0x0640u || cp == 0x0653u) continue;
+        if (cp == 0x06E1u) { out[m++] = 0x0652u; continue; }
+        if (cp == 0x0671u) { out[m++] = 0x0627u; continue; }
+        if (cp == 0x0670u) {
+            uint32_t prev_base = 0u;
+            (void)ocr_prev_base_letter(out, m, &prev_base, NULL);
+            if (prev_base == 0x0649u || prev_base == 0x0627u || keep_defective) {
+                continue;
+            }
+            out[m++] = 0x0627u;
+            continue;
+        }
+        out[m++] = cp;
+    }
+    return m;
+}
+
 char *q4_ocr_normalize_uthmani_to_imlai(const char *utf8) {
     if (!utf8) return NULL;
     size_t n = 0u;
     uint32_t *cps = utf8_to_cps(utf8, &n);
     if (!cps) return NULL;
+    if (n > (SIZE_MAX - 16u) / 3u) {
+        free(cps);
+        return NULL;
+    }
 
-    uint32_t *out = (uint32_t *)malloc((n * 2u + 4u) * sizeof(uint32_t));
+    const size_t out_cap = n * 3u + 16u;
+    uint32_t *out = (uint32_t *)malloc(out_cap * sizeof(uint32_t));
     if (!out) { free(cps); return NULL; }
     size_t m = 0u;
+
+    size_t tmp_cap = 64u;
+    uint32_t *buf_a = (uint32_t *)malloc(tmp_cap * sizeof(uint32_t));
+    uint32_t *buf_b = (uint32_t *)malloc(tmp_cap * sizeof(uint32_t));
+    uint32_t *buf_c = (uint32_t *)malloc(tmp_cap * sizeof(uint32_t));
+    if (!buf_a || !buf_b || !buf_c) {
+        free(buf_a); free(buf_b); free(buf_c); free(out); free(cps);
+        return NULL;
+    }
 
     size_t i = 0u;
     while (i < n) {
@@ -922,80 +1366,43 @@ char *q4_ocr_normalize_uthmani_to_imlai(const char *utf8) {
         const size_t wstart = i;
         while (i < n && is_arabic_word_cp(cps[i])) i++;
         const size_t wlen = i - wstart;
-        const uint32_t *w = cps + wstart;
-        const bool keep_defective = is_defective_alef_imlai_word(w, wlen);
+        const size_t need = wlen * 3u + 16u;
+        if (need > tmp_cap) {
+            uint32_t *na = (uint32_t *)realloc(buf_a, need * sizeof(uint32_t));
+            uint32_t *nb = (uint32_t *)realloc(buf_b, need * sizeof(uint32_t));
+            uint32_t *nc = (uint32_t *)realloc(buf_c, need * sizeof(uint32_t));
+            if (!na || !nb || !nc) {
+                free(na ? na : buf_a);
+                free(nb ? nb : buf_b);
+                free(nc ? nc : buf_c);
+                free(out);
+                free(cps);
+                return NULL;
+            }
+            buf_a = na; buf_b = nb; buf_c = nc;
+            tmp_cap = need;
+        }
 
-        for (size_t k = 0u; k < wlen; k++) {
-            uint32_t cp = w[k];
-            if (is_uthmani_ignorable_mark(cp)) continue;
-            if (cp == 0x0640u) continue; /* Tatweel / kashida carrier */
+        const size_t l1 = ocr_uth_pass1_nfc(cps + wstart, wlen, buf_a);
+        const size_t l2 = ocr_uth_pass2_tatweel_hamza(buf_a, l1, buf_b);
+        const size_t l3 = ocr_uth_pass3_rasm(buf_b, l2, buf_c);
 
-            /* Uthmani small-high-khah sukun -> standard Imla'i sukun */
-            if (cp == 0x06E1u) { out[m++] = 0x0652u; continue; }
-            /* Alef Wasla -> standard Alef */
-            if (cp == 0x0671u) { out[m++] = 0x0627u; continue; }
-            /* Persian/Uthmani variants -> standard Arabic */
-            if (cp == 0x06A9u) { out[m++] = 0x0643u; continue; }
-            if (cp == 0x06C0u || cp == 0x06C1u) { out[m++] = 0x0647u; continue; }
-            if (cp == 0x06C3u) { out[m++] = 0x0629u; continue; }
-            if (cp == 0x06CCu) {
-                /* Farsi/dotless yeh: if followed by U+0670 -> Alef Maksura, else Yeh */
-                const bool next_dagger = (k + 1u < wlen && w[k + 1u] == 0x0670u);
-                out[m++] = next_dagger ? 0x0649u : 0x064Au;
+        /* Finalize each space-separated sub-word produced by Pass 3 (e.g. يَا أَيُّهَا) */
+        size_t s = 0u;
+        while (s < l3) {
+            if (buf_c[s] == ' ') {
+                if (m > 0u && out[m - 1u] != ' ') out[m++] = ' ';
+                s++;
                 continue;
             }
-            if (cp == 0x0656u) { out[m++] = 0x0650u; continue; } /* subscript alef -> kasra */
-            if (cp == 0x0657u) { out[m++] = 0x064Fu; continue; } /* inverted damma -> damma */
-
-            /* Combining Maddah / Hamza above / Hamza below composition onto previous carrier */
-            if (cp == 0x0653u && m > 0u && out[m - 1u] == 0x0627u) {
-                out[m - 1u] = 0x0622u; /* ا + ٓ -> آ */
-                continue;
+            size_t e = s;
+            while (e < l3 && buf_c[e] != ' ') e++;
+            const size_t lf = ocr_uth_pass4_finalize_subword(buf_c + s, e - s, buf_a);
+            if (lf > 0u) {
+                memcpy(out + m, buf_a, lf * sizeof(uint32_t));
+                m += lf;
             }
-            if (cp == 0x0654u && m > 0u) {
-                if (out[m - 1u] == 0x0627u) { out[m - 1u] = 0x0623u; continue; }
-                if (out[m - 1u] == 0x0648u) { out[m - 1u] = 0x0624u; continue; }
-                if (out[m - 1u] == 0x0649u || out[m - 1u] == 0x064Au) { out[m - 1u] = 0x0626u; continue; }
-            }
-            if (cp == 0x0655u && m > 0u && out[m - 1u] == 0x0627u) {
-                out[m - 1u] = 0x0625u; /* ا + ٕ -> إ */
-                continue;
-            }
-
-            /* Superscript Dagger Alef (U+0670) context-aware Imla'i resolution */
-            if (cp == 0x0670u) {
-                /* Find most recent base letter before diacritics in out[] */
-                size_t pb = m;
-                while (pb > 0u && is_arabic_diacritic_cp(out[pb - 1u])) pb--;
-                const uint32_t prev_base = (pb > 0u) ? out[pb - 1u] : 0u;
-
-                /* Find next base letter in w[] */
-                size_t nb = k + 1u;
-                while (nb < wlen && (is_arabic_diacritic_cp(w[nb]) || w[nb] == 0x0640u ||
-                                     is_uthmani_ignorable_mark(w[nb]))) {
-                    nb++;
-                }
-                const uint32_t next_base = (nb < wlen) ? w[nb] : 0u;
-
-                if (prev_base == 0x0649u || prev_base == 0x0627u) {
-                    /* مُوسَىٰ -> مُوسَى : keep Alef Maksura / Alef, drop dagger alef */
-                    continue;
-                }
-                if (prev_base == 0x0648u && (next_base == 0x0629u || next_base == 0x062Au)) {
-                    /* صَلَوٰة -> صَلَاة : replace carrier Waw with Alef */
-                    out[pb - 1u] = 0x0627u;
-                    continue;
-                }
-                if (keep_defective) {
-                    /* Defective-alef modern Imla'i word (الرحمن, هذا, ذلك, الله, etc.): drop dagger alef */
-                    continue;
-                }
-                /* General Uthmani dagger alef (العـٰلمين -> العالمين, كتـٰب -> كتاب, مـٰلك -> مالك) */
-                out[m++] = 0x0627u;
-                continue;
-            }
-
-            out[m++] = cp;
+            s = e;
         }
     }
 
@@ -1005,6 +1412,7 @@ char *q4_ocr_normalize_uthmani_to_imlai(const char *utf8) {
     while (m > s0 && out[m - 1u] == ' ') m--;
 
     char *res = cps_to_utf8(out + s0, m - s0);
+    free(buf_a); free(buf_b); free(buf_c);
     free(out);
     free(cps);
     return res;

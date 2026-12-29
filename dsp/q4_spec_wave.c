@@ -879,7 +879,16 @@ int q4_spec_wave_execute(q4_wave_shm_t *shm,
     }
 
     const uint32_t vocab = shm->sample_cfg.vocab_size;
-    if (vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB || vocab > scratch->vocab_cap ||
+    /* NVIDIA/Model-Optimizer#3949: fail-closed strictly ascending tap-layer check */
+    bool taps_valid = true;
+    for (uint32_t ti = 0u; ti < Q4_SPEC_WAVE_NUM_TAPS; ++ti) {
+        if (shm->ctrl.target_tap_layers[ti] >= 256u ||
+            (ti > 0u && shm->ctrl.target_tap_layers[ti] <= shm->ctrl.target_tap_layers[ti - 1u])) {
+            taps_valid = false;
+            break;
+        }
+    }
+    if (!taps_valid || vocab == 0u || vocab > Q4_SPEC_WAVE_MAX_VOCAB || vocab > scratch->vocab_cap ||
         (vocab > 256u && (!scratch->work_vals || !scratch->work_ids)) ||
         shm->ctrl.anchor_token_id < 0 ||
         (uint32_t)shm->ctrl.anchor_token_id >= vocab) {
