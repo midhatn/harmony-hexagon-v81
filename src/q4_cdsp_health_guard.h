@@ -244,6 +244,68 @@ int q4_cdsp_sentinel_end_probe_err(const char *sentinel_path,
 /* Manual user reset ("Re-enable Hexagon NPU"): unlinks sentinel file if present. */
 int q4_cdsp_sentinel_reset(const char *sentinel_path);
 
+/* =========================================================================
+ * 4. One-Shot Startup Safe-Fit Retry Policy (ollama#21038 Policy #2)
+ * ========================================================================= */
+
+typedef struct q4_safefit_retry_plan_s {
+    uint32_t orig_ram_budget_mb;
+    uint32_t orig_max_context;
+    uint32_t orig_kv_resident_toks;
+    uint32_t orig_engram_cache_mb;
+    uint32_t retry_ram_budget_mb;
+    uint32_t retry_max_context;
+    uint32_t retry_kv_resident_toks;
+    uint32_t retry_engram_cache_mb;
+    uint64_t arbiter_cap_bytes;
+    uint64_t quarantined_bytes;
+    uint8_t  attempted;              /* 1 if safe-fit retry was executed */
+    uint8_t  succeeded;              /* 1 if safe-fit retry succeeded    */
+    uint8_t  drop_dma40;             /* 1 to fall back DMA40 -> hybrid   */
+    uint8_t  drop_flashkv;           /* 1 to disable eager flashkv alloc */
+    uint8_t  pad[4];
+    char     reason[128];
+} q4_safefit_retry_plan_t;
+
+/* Classify whether an engine-open failure message indicates OEM DMA-BUF / OOM /
+ * FastRPC VA exhaustion (retryable once under a leaner safe-fit profile) versus
+ * a deterministic non-retryable error (corrupt file, bad CLI arg, unsupported SoC). */
+bool q4_cdsp_open_err_is_safefit_retryable(const char *open_err);
+
+/* Compute a strictly leaner one-shot startup safe-fit profile bounded by the
+ * OEM DMA-BUF arbiter cap and live quarantined bytes.
+ * Returns true iff at least one resource knob strictly shrank (guarantees
+ * bounded one-shot termination; never loops). */
+bool q4_cdsp_plan_safefit_retry(uint32_t                 cur_ram_budget_mb,
+                                uint32_t                 cur_max_context,
+                                uint32_t                 cur_kv_resident_toks,
+                                uint32_t                 cur_engram_cache_mb,
+                                double                   sys_mem_total_mb,
+                                double                   sys_mem_avail_mb,
+                                uint64_t                 arbiter_cap_bytes,
+                                uint64_t                 quarantined_bytes,
+                                bool                     is_hyperos_or_miui,
+                                bool                     cur_tier2_is_dma40,
+                                bool                     cur_flashkv_enable,
+                                const char              *open_err_opt,
+                                q4_safefit_retry_plan_t *out_plan);
+
+/* Forward-declared live engine open wrapper (implemented in src/fastrpc_bridge.c):
+ * Calls q4_engine_open_with_frspec_fallback(), and if startup fails on a
+ * retryable OEM DMA-BUF / OOM error (and Q4_SAFEFIT_RETRY != "0"), drops ONCE
+ * to the leaner safe-fit profile and retries with 0 FD/DMA-BUF leaks. */
+struct q4_engine;
+struct q4_engine_config;
+struct q4_engine *q4_engine_open_with_safefit_retry(struct q4_engine_config *ecfg,
+                                                    bool                    *out_frspec_dropped,
+                                                    q4_safefit_retry_plan_t *out_plan_opt);
+
+/* Retrieve live CDSP health-guard arbiter + quarantine telemetry from an engine. */
+void q4_engine_get_cdsp_health_snapshot(const struct q4_engine       *eng,
+                                        q4_dmabuf_arbiter_snapshot_t *out_arb_snap,
+                                        q4_cdsp_quarantine_stats_t   *out_q_stats,
+                                        uint64_t                     *out_engine_reserved_bytes);
+
 #ifdef __cplusplus
 }
 #endif

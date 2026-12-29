@@ -23,6 +23,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+
+static _Atomic uint64_t g_sentinel_tmp_seq = 0ULL;
+
 /* =========================================================================
  * 1. Process-Global Atomic Quarantined DMA-BUF / rpcmem Ledger
  * ========================================================================= */
@@ -487,10 +493,35 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+static void fsync_parent_dir_best_effort(const char *file_path) {
+    if (!file_path || file_path[0] == '\0') return;
+    const char *slash = strrchr(file_path, '/');
+    char dir_buf[Q4_SENTINEL_PATH_MAX];
+    if (!slash) {
+        dir_buf[0] = '.';
+        dir_buf[1] = '\0';
+    } else if (slash == file_path) {
+        dir_buf[0] = '/';
+        dir_buf[1] = '\0';
+    } else {
+        const size_t dlen = (size_t)(slash - file_path);
+        if (dlen >= sizeof(dir_buf)) return;
+        memcpy(dir_buf, file_path, dlen);
+        dir_buf[dlen] = '\0';
+    }
+    int dfd = open(dir_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return;
+    /* Ignore EINVAL/EROFS on filesystems without directory fsync support. */
+    (void)fsync(dfd);
+    (void)close(dfd);
+}
+
 static int save_sentinel_atomic(const char *path, const sentinel_state_t *st) {
     char tmp_path[Q4_SENTINEL_PATH_MAX];
     const long pid = (long)getpid();
-    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, pid);
+    const uint64_t seq = atomic_fetch_add_explicit(&g_sentinel_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%llu",
+                      path, pid, (unsigned long long)seq);
     if (pn <= 0 || (size_t)pn >= sizeof(tmp_path)) {
         return Q4_CDSP_GUARD_ERR_INVALID;
     }
@@ -509,7 +540,7 @@ static int save_sentinel_atomic(const char *path, const sentinel_state_t *st) {
         return Q4_CDSP_GUARD_ERR_INVALID;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         return Q4_CDSP_GUARD_ERR_IO;
     }
@@ -526,6 +557,7 @@ static int save_sentinel_atomic(const char *path, const sentinel_state_t *st) {
         (void)unlink(tmp_path);
         return Q4_CDSP_GUARD_ERR_IO;
     }
+    fsync_parent_dir_best_effort(path);
     return Q4_CDSP_GUARD_OK;
 }
 
@@ -641,4 +673,145 @@ int q4_cdsp_sentinel_reset(const char *sentinel_path) {
         return Q4_CDSP_GUARD_ERR_IO;
     }
     return Q4_CDSP_GUARD_OK;
+}
+
+/* =========================================================================
+ * 4. One-Shot Startup Safe-Fit Retry Policy (ollama#21038 Policy #2)
+ * ========================================================================= */
+
+bool q4_cdsp_open_err_is_safefit_retryable(const char *open_err) {
+    if (!open_err || open_err[0] == '\0') return false;
+
+    /* Non-retryable deterministic failures always fail fast without retry. */
+    static const char *const k_non_retryable[] = {
+        "invalid or unreadable",
+        "invalid or rejected",
+        "invalid or corrupt",
+        "corrupt",
+        "requires --loop",
+        "unsupported hexagon",
+        "crash-loop sentinel",
+        "not found",
+        "no such file"
+    };
+    for (size_t i = 0u; i < sizeof(k_non_retryable) / sizeof(k_non_retryable[0]); ++i) {
+        if (str_contains_icase(open_err, k_non_retryable[i])) return false;
+    }
+
+    static const char *const k_retryable[] = {
+        "dma-buf",
+        "dmabuf",
+        "rpcmem",
+        "fastrpc_mmap",
+        "out of memory",
+        "oom",
+        "enomem",
+        "cap exceeded",
+        "hyperos",
+        "budget",
+        "va ledger",
+        "dsp va",
+        "slab",
+        "flashadapter-kv",
+        "alloc"
+    };
+    for (size_t i = 0u; i < sizeof(k_retryable) / sizeof(k_retryable[0]); ++i) {
+        if (str_contains_icase(open_err, k_retryable[i])) return true;
+    }
+    return false;
+}
+
+bool q4_cdsp_plan_safefit_retry(uint32_t                 cur_ram_budget_mb,
+                                uint32_t                 cur_max_context,
+                                uint32_t                 cur_kv_resident_toks,
+                                uint32_t                 cur_engram_cache_mb,
+                                double                   sys_mem_total_mb,
+                                double                   sys_mem_avail_mb,
+                                uint64_t                 arbiter_cap_bytes,
+                                uint64_t                 quarantined_bytes,
+                                bool                     is_hyperos_or_miui,
+                                bool                     cur_tier2_is_dma40,
+                                bool                     cur_flashkv_enable,
+                                const char              *open_err_opt,
+                                q4_safefit_retry_plan_t *out_plan) {
+    if (!out_plan) return false;
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    out_plan->orig_ram_budget_mb    = cur_ram_budget_mb;
+    out_plan->orig_max_context      = cur_max_context;
+    out_plan->orig_kv_resident_toks = cur_kv_resident_toks;
+    out_plan->orig_engram_cache_mb  = cur_engram_cache_mb;
+    out_plan->arbiter_cap_bytes     = arbiter_cap_bytes;
+    out_plan->quarantined_bytes     = quarantined_bytes;
+
+    /* Start from effective baseline values when caller left fields at 0 (auto). */
+    uint32_t base_ram = cur_ram_budget_mb;
+    if (base_ram == 0u) {
+        if (sys_mem_avail_mb > 1024.0) {
+            base_ram = (uint32_t)(sys_mem_avail_mb * 0.85);
+        } else if (sys_mem_total_mb > 2048.0) {
+            base_ram = (uint32_t)(sys_mem_total_mb * 0.65);
+        } else {
+            base_ram = 4096u;
+        }
+    }
+    const uint32_t base_ctx = (cur_max_context > 0u) ? cur_max_context : 8192u;
+    const uint32_t base_kv  = (cur_kv_resident_toks > 0u) ? cur_kv_resident_toks : base_ctx;
+
+    /* Step-down #1: RAM / DMA-BUF budget bounded by arbiter headroom (cap - quarantined). */
+    uint32_t next_ram = (base_ram * 7u) / 10u; /* -30% conservative step-down */
+    if (next_ram < 1024u) next_ram = 1024u;
+    if (arbiter_cap_bytes > 0ULL) {
+        const uint64_t avail_b = (arbiter_cap_bytes > quarantined_bytes)
+                               ? (arbiter_cap_bytes - quarantined_bytes) : 0ULL;
+        const uint64_t safe_cap_mb = ((avail_b * 85ULL) / 100ULL) >> 20;
+        if (safe_cap_mb >= 512ULL && safe_cap_mb < (uint64_t)next_ram) {
+            next_ram = (uint32_t)safe_cap_mb;
+        }
+    }
+    if (is_hyperos_or_miui && next_ram > 1280u) {
+        next_ram = 1280u; /* Safe margin under HyperOS 1.5 GiB DMA-BUF cap */
+    }
+    if (cur_ram_budget_mb > 0u && next_ram >= cur_ram_budget_mb) {
+        next_ram = (cur_ram_budget_mb > 1024u) ? (cur_ram_budget_mb - 512u) : cur_ram_budget_mb;
+    }
+
+    /* Step-down #2: Context & resident KV window (halved, floor 2048). */
+    uint32_t next_ctx = base_ctx;
+    if (base_ctx > 4096u) {
+        next_ctx = base_ctx / 2u;
+        if (next_ctx < 4096u) next_ctx = 4096u;
+    } else if (base_ctx > 2048u) {
+        next_ctx = 2048u;
+    }
+    uint32_t next_kv = base_kv;
+    if (next_kv > next_ctx) next_kv = next_ctx;
+    if (next_kv > 2048u)    next_kv = 2048u;
+
+    /* Step-down #3: Engram LRU cap (<= 8 MiB on retry) & optional eager DMA-BUF consumers. */
+    uint32_t next_engram = (cur_engram_cache_mb > 8u) ? 8u : cur_engram_cache_mb;
+    const bool drop_dma40   = cur_tier2_is_dma40;
+    const bool drop_flashkv = cur_flashkv_enable;
+
+    out_plan->retry_ram_budget_mb    = next_ram;
+    out_plan->retry_max_context      = next_ctx;
+    out_plan->retry_kv_resident_toks = next_kv;
+    out_plan->retry_engram_cache_mb  = next_engram;
+    out_plan->drop_dma40             = drop_dma40 ? 1u : 0u;
+    out_plan->drop_flashkv           = drop_flashkv ? 1u : 0u;
+
+    const bool shrank =
+        (cur_ram_budget_mb == 0u || next_ram < cur_ram_budget_mb) ||
+        (next_ctx < base_ctx) ||
+        (next_kv < base_kv) ||
+        (next_engram < cur_engram_cache_mb) ||
+        drop_dma40 ||
+        drop_flashkv;
+
+    if (open_err_opt && open_err_opt[0]) {
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "%s", open_err_opt);
+    } else {
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "oem_dmabuf_or_oom_cap");
+    }
+    return shrank;
 }

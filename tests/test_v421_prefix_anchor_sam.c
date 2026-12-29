@@ -13,6 +13,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "q4_prefix_dual_anchor.h"
+#include "q4_cdsp_health_guard.h"
 #include "q4_gdn_ckpt_ring.h"
 #include "q4_gdn_dasc.h"
 #include "q4_hkv_v051.h"
@@ -1320,8 +1321,329 @@ static void test_suite12_adversarial_fuzz(void) {
     free(bk);
 }
 
+/* =========================================================================
+ * Suite 13: W2-3 Sacred Quran Verbatim Detector + Live Engine Dual-Anchor
+ *           & sSAM -> HorizonKV Bridge
+ * ========================================================================= */
+static void test_suite13_w2_live_dual_anchor_and_sam_hkv(void) {
+    printf("[Suite 13] W2-3 Sacred Quran Latch + Live Engine Dual-Anchor & sSAM->HorizonKV\n");
+
+    /* 1. Conservative Sacred Quran UTF-8 verbatim detector */
+    static const char k_plain[] = "Explain how to optimize a C11 ring buffer on ARM64.";
+    static const char k_en_q[]  = "Recite Surah Al-Fatiha with Tajweed rules.";
+    static const uint8_t k_ar_bism[] = {
+        0xD8,0xA8,0xD8,0xB3,0xD9,0x85,0x20,0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87
+    };
+    static const uint8_t k_uthmani_mark[] = { 'a', 0xDB, 0x96, 'b' }; /* U+06D6 */
+    /* Plain-script (unvocalized) Al-Fatihah & Al-Ikhlas ayahs + ordinary Arabic chat */
+    static const uint8_t k_ar_fatiha_plain[] = {
+        0xD8,0xA7,0xD9,0x84,0xD8,0xAD,0xD9,0x85,0xD8,0xAF,0x20,
+        0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,0xD8,0xB1,0xD8,0xA8,0x20,
+        0xD8,0xA7,0xD9,0x84,0xD8,0xB9,0xD8,0xA7,0xD9,0x84,0xD9,0x85,0xD9,0x8A,0xD9,0x86
+    };
+    static const uint8_t k_ar_ikhlas_plain[] = {
+        0xD9,0x82,0xD9,0x84,0x20,0xD9,0x87,0xD9,0x88,0x20,
+        0xD8,0xA7,0xD9,0x84,0xD9,0x84,0xD9,0x87,0x20,0xD8,0xA3,0xD8,0xAD,0xD8,0xAF
+    };
+    static const uint8_t k_ar_harakat_dense[] = {
+        0xD9,0x8E,0xD9,0x8F,0xD9,0x90,0xD9,0x91,0xD9,0x92,0xD9,0x8E
+    };
+    static const uint8_t k_ar_normal_chat[] = {
+        0xD9,0x85,0xD8,0xB1,0xD8,0xAD,0xD8,0xA8,0xD8,0xA7,0x20,
+        0xD9,0x83,0xD9,0x8A,0xD9,0x81,0x20,0xD8,0xAD,0xD8,0xA7,0xD9,0x84,0xD9,0x83,0x20,
+        0xD8,0xA7,0xD9,0x84,0xD9,0x8A,0xD9,0x88,0xD9,0x85
+    };
+
+    CHECK(!q4_pda_text_is_sacred_quran(NULL, 0u), "NULL text is not Quran");
+    CHECK(!q4_pda_text_is_sacred_quran(k_plain, sizeof(k_plain) - 1u), "normal technical prompt not flagged");
+    CHECK(!q4_pda_text_is_sacred_quran((const char *)k_ar_normal_chat, sizeof(k_ar_normal_chat)),
+          "ordinary unvocalized Arabic chat not flagged");
+    CHECK(q4_pda_text_is_sacred_quran(k_en_q, sizeof(k_en_q) - 1u), "English Surah/Tajweed flagged");
+    CHECK(q4_pda_text_is_sacred_quran((const char *)k_ar_bism, sizeof(k_ar_bism)), "Arabic Bismillah flagged");
+    CHECK(q4_pda_text_is_sacred_quran((const char *)k_uthmani_mark, sizeof(k_uthmani_mark)),
+          "Uthmani Qur'anic annotation mark U+06D6 flagged");
+    CHECK(q4_pda_text_is_sacred_quran((const char *)k_ar_fatiha_plain, sizeof(k_ar_fatiha_plain)),
+          "plain-script Al-Fatihah ayah flagged (P1-3c)");
+    CHECK(q4_pda_text_is_sacred_quran((const char *)k_ar_ikhlas_plain, sizeof(k_ar_ikhlas_plain)),
+          "plain-script Al-Ikhlas ayah flagged (P1-3c)");
+    CHECK(q4_pda_text_is_sacred_quran((const char *)k_ar_harakat_dense, sizeof(k_ar_harakat_dense)),
+          "dense Arabic harakat/tashkeel flagged (P1-3c)");
+
+    /* 1b. Sticky Landmark reuse across repeated folded turns keeps fold_epoch invariant (P1-3a) */
+    {
+        q4_landmark_cfg_t lcfg;
+        q4_landmark_cfg_default(&lcfg, 512u);
+        q4_sticky_landmark_t *lm = q4_landmark_create(&lcfg);
+        CHECK(lm != NULL, "create landmark for fold_epoch stability check");
+        if (lm) {
+            int32_t t1[600], t2[700];
+            for (uint32_t i = 0u; i < 600u; ++i) t1[i] = (int32_t)(500u + i);
+            memcpy(t2, t1, 600u * sizeof(int32_t));
+            for (uint32_t i = 600u; i < 700u; ++i) t2[i] = (int32_t)(500u + i);
+            const int32_t sep = t1[64];
+            CHECK(q4_landmark_commit_fold(lm, t1, 64u, &sep, 1u, 300u, NULL) == Q4_PDA_OK,
+                  "commit initial landmark fold");
+            q4_landmark_stats_t s1, s2;
+            q4_landmark_get_stats(lm, &s1);
+            uint32_t lm_end = 0u;
+            int32_t rebuilt[512];
+            uint32_t rebuilt_len = 0u;
+            CHECK(q4_landmark_verify_prefix_immutable(lm, t2, 700u, &lm_end) == 1 &&
+                  lm_end == 65u &&
+                  q4_landmark_build_folded_prompt(lm, t2 + 500u, 200u,
+                                                  rebuilt, 512u, &rebuilt_len) == Q4_PDA_OK &&
+                  rebuilt_len == 265u,
+                  "reuse frozen landmark prefix without refolding (P1-3a)");
+            q4_landmark_get_stats(lm, &s2);
+            CHECK(s2.fold_epoch == s1.fold_epoch && s2.total_folds == 1ULL && s2.prefix_hits >= 1ULL,
+                  "landmark reuse preserves fold_epoch (0 refold churn)");
+            q4_landmark_destroy(lm);
+        }
+    }
+
+#ifndef Q4_TEST_STANDALONE_PDA
+    /* 2. Live q4_engine_t Dual-Anchor lazy init, strict Quran latch & sSAM -> HorizonKV */
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode    = true;
+    ecfg.max_context     = 4096u;
+    ecfg.flashkv_enable  = true;
+    ecfg.flashkv_enable_explicit = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "W2-3 open live CPU-ref q4_engine_t");
+    if (!eng) return;
+
+    /* Zero extra RAM before first ensure_dual_anchor call */
+    CHECK(q4_engine_dual_anchor(eng) == NULL, "W2-3 dual_anchor starts NULL (+0 B lazy)");
+    q4_prefix_dual_anchor_t *pda = q4_engine_ensure_dual_anchor(eng);
+    CHECK(pda != NULL && q4_engine_dual_anchor(eng) == pda, "W2-3 lazy ensure_dual_anchor creates coordinator");
+
+    /* Save P_sys+tools & P_end on live engine owner_epoch / model_fp and restore byte-exact */
+    uint8_t fp[32];
+    q4_engine_get_model_fp_sha256(eng, fp);
+    const uint64_t oep = q4_engine_get_owner_epoch(eng);
+    int32_t prompt[256];
+    for (uint32_t i = 0u; i < 256u; ++i) prompt[i] = (int32_t)(1000u + i);
+
+    q4_prefix_state_t sys_ref = make_mock_state(128u, 512u, 128u, 0xCAFE1ULL);
+    q4_prefix_state_t sys_mv  = make_mock_state(128u, 512u, 128u, 0xCAFE1ULL);
+    CHECK(q4_pda_save_anchor_move(pda, fp, oep, 0ULL, prompt, 128u,
+                                  Q4_PDA_ANCHOR_SYS_TOOLS, false, NULL, &sys_mv) == Q4_PDA_OK,
+          "W2-3 live engine P_sys+tools anchor save");
+    q4_prefix_state_t rst;
+    q4_pda_restore_info_t rinfo;
+    CHECK(q4_pda_restore_best(pda, fp, oep, 0ULL, prompt, 256u, 255u, false, NULL, true,
+                              &rst, &rinfo) == 1 &&
+          rinfo.source == Q4_PDA_SRC_SYS_BANK && rinfo.matched_tokens == 128u &&
+          states_byte_equal(&rst, &sys_ref),
+          "W2-3 live engine P_sys+tools restore byte-exact");
+    q4_prefix_state_free(&rst);
+    q4_prefix_state_free(&sys_ref);
+
+    /* 3. Live sSAM -> HorizonKV hint update, prefetch, and reset_kv clear */
+    q4_sam_hkv_hint_t live_hint;
+    CHECK(q4_engine_sam_hkv_update_hint_raw(eng, 1024u, 8u, 4096u, 1024u, &live_hint) == Q4_PDA_OK &&
+          live_hint.active && live_hint.n_pages >= 1u,
+          "W2-3 live engine sSAM->HorizonKV hint update activates cold pin");
+    q4_sam_hkv_hint_t got_hint;
+    CHECK(q4_engine_sam_hkv_get_hint(eng, &got_hint) &&
+          got_hint.page_ids[0] == live_hint.page_ids[0],
+          "W2-3 live engine stores & returns active sSAM->HorizonKV hint");
+    uint64_t h_applied = 0ULL, p_pinned = 0ULL;
+    q4_engine_sam_hkv_get_stats(eng, &h_applied, &p_pinned);
+    CHECK(h_applied >= 1ULL, "W2-3 live engine increments sam_hkv_hints_applied");
+
+    /* Engine reset_kv clears stale sSAM hint cleanly */
+    CHECK(q4_engine_reset_kv(eng) == 0, "W2-3 q4_engine_reset_kv succeeds");
+    CHECK(!q4_engine_sam_hkv_get_hint(eng, &got_hint), "W2-3 reset_kv clears stale sSAM->HorizonKV hint");
+
+    /* 4. Live P1-1 regression: post-generation P_end save with [prompt || gen] tape (n_gen > 0)
+     *    and subsequent Turn-2 q4_pda_restore_best() hit on real cpu-ref q4_generate()! */
+    {
+        int32_t gen_prompt[48];
+        for (uint32_t i = 0u; i < 48u; ++i) gen_prompt[i] = (int32_t)(2000u + i);
+        q4_gen_params_t gp;
+        q4_gen_params_default(&gp);
+        gp.sample.temperature = 0.0f;
+        gp.sample.top_k       = 1;
+        gp.max_tokens         = 8;
+        gp.ignore_eos         = true;
+        gp.spec_mode          = Q4_SPEC_OFF;
+        int32_t gen_out[16];
+        memset(gen_out, 0, sizeof(gen_out));
+        uint32_t n_gen = 0u;
+        q4_turn_timings_t gtm;
+        memset(&gtm, 0, sizeof(gtm));
+        q4_finish_reason_t gfr = q4_generate(eng, gen_prompt, 48u, &gp, NULL, NULL,
+                                             gen_out, &n_gen, &gtm);
+        const uint32_t kv_now = q4_engine_kv_pos(eng);
+        if (!(gfr != Q4_FINISH_ERROR && n_gen > 0u && kv_now >= 48u && kv_now <= 48u + n_gen)) {
+            fprintf(stderr, "  [diag P1-1] gfr=%d n_gen=%u kv_now=%u\n",
+                    (int)gfr, (unsigned)n_gen, (unsigned)kv_now);
+        }
+        CHECK(gfr != Q4_FINISH_ERROR && n_gen > 0u && kv_now >= 48u && kv_now <= 48u + n_gen,
+              "W2-3 live q4_generate produces n_gen>0 and bounded kv_pos (P1-1)");
+        if (n_gen > 0u && kv_now > 0u && kv_now <= 48u + n_gen) {
+            int32_t full_tape[64];
+            memcpy(full_tape, gen_prompt, 48u * sizeof(int32_t));
+            if (kv_now > 48u) {
+                memcpy(full_tape + 48u, gen_out, (size_t)(kv_now - 48u) * sizeof(int32_t));
+            }
+            q4_prefix_state_t end_st;
+            memset(&end_st, 0, sizeof(end_st));
+            CHECK(q4_engine_export_state(eng, full_tape, kv_now, &end_st) == 0 &&
+                  end_st.seq_len == kv_now,
+                  "W2-3 live post-gen export_state matches exact kv_now tape length (P1-1)");
+            int sv_rc = q4_pda_save_anchor_move(pda, fp, oep, 0ULL, full_tape, kv_now,
+                                                Q4_PDA_ANCHOR_TURN_END, false, NULL, &end_st);
+            if (sv_rc != Q4_PDA_OK) q4_prefix_state_free(&end_st);
+            q4_pda_stats_t pda_st;
+            q4_pda_get_stats(pda, &pda_st);
+            CHECK(sv_rc == Q4_PDA_OK && pda_st.saves_ring >= 1ULL,
+                  "W2-3 live post-gen P_end save succeeds with saves_ring>=1 (P1-1)");
+
+            /* Turn-2 follow-up reusing [full_tape || 16 new user tokens] hits P_end ring! */
+            CHECK(q4_engine_reset_kv(eng) == 0, "W2-3 reset_kv before Turn-2 P_end restore");
+            int32_t turn2[80];
+            memcpy(turn2, full_tape, (size_t)kv_now * sizeof(int32_t));
+            for (uint32_t i = 0u; i < 16u; ++i) turn2[kv_now + i] = (int32_t)(9000u + i);
+            q4_prefix_state_t t2_rst;
+            q4_pda_restore_info_t t2_info;
+            int r2 = q4_pda_restore_best(pda, fp, oep, 0ULL, turn2, kv_now + 16u,
+                                         kv_now + 15u, false, NULL, true, &t2_rst, &t2_info);
+            q4_pda_get_stats(pda, &pda_st);
+            CHECK(r2 == 1 && t2_info.source == Q4_PDA_SRC_GDN_RING &&
+                  t2_info.matched_tokens == kv_now && pda_st.hits_ring >= 1ULL,
+                  "W2-3 Turn-2 restores saved post-gen P_end snapshot with hits_ring>=1 (P1-1)");
+            if (r2 == 1) q4_prefix_state_free(&t2_rst);
+        }
+    }
+
+    q4_engine_close(eng);
+#endif
+}
+
+/* =========================================================================
+ * Suite 14: W2-3 CDSP Health Guard, HyperOS 1.5 GiB Arbiter &
+ *           ollama#21038 One-Shot Startup Safe-Fit Retry
+ * ========================================================================= */
+static void test_suite14_w2_cdsp_guard_and_safefit_retry(void) {
+    printf("[Suite 14] W2-3 CDSP Health Guard, HyperOS Arbiter & One-Shot Safe-Fit Retry\n");
+
+    /* 1. Error classifier: DMA-BUF/OOM retryable vs corrupt/sentinel non-retryable */
+    CHECK(q4_cdsp_open_err_is_safefit_retryable("HyperOS/OEM DMA-BUF cap exceeded"),
+          "DMA-BUF cap error is retryable");
+    CHECK(q4_cdsp_open_err_is_safefit_retryable("rpcmem_alloc2 failed for T1 slab"),
+          "rpcmem OOM is retryable");
+    CHECK(q4_cdsp_open_err_is_safefit_retryable("out of memory allocating engine context"),
+          "OOM is retryable");
+    CHECK(!q4_cdsp_open_err_is_safefit_retryable("invalid or unreadable .q4rm '/tmp/x.q4rm'"),
+          "corrupt/missing .q4rm is NOT retryable");
+    CHECK(!q4_cdsp_open_err_is_safefit_retryable("CDSP crash-loop sentinel active (fails=2)"),
+          "crash-loop sentinel is NOT retryable");
+    CHECK(!q4_cdsp_open_err_is_safefit_retryable("Unsupported Hexagon CDSP arch 0x0075"),
+          "unsupported pre-v79 arch is NOT retryable");
+
+    /* 2. Safe-fit step-down planner respects HyperOS 1.5 GiB cap & quarantined bytes */
+    q4_safefit_retry_plan_t plan;
+    CHECK(q4_cdsp_plan_safefit_retry(4096u, 16384u, 8192u, 64u, 8192.0, 4096.0,
+                                     Q4_HYPEROS_DMABUF_CAP_BYTES, 256ULL << 20,
+                                     true, true, true, "HyperOS DMA-BUF cap exceeded", &plan),
+          "HyperOS safe-fit plan shrinks profile");
+    CHECK(plan.retry_ram_budget_mb <= 1280u &&
+          plan.retry_ram_budget_mb < 4096u &&
+          plan.retry_max_context == 8192u &&
+          plan.retry_kv_resident_toks == 2048u &&
+          plan.retry_engram_cache_mb == 8u &&
+          plan.drop_dma40 == 1u &&
+          plan.drop_flashkv == 1u,
+          "HyperOS safe-fit drops budget<=1280 MiB, halves ctx, caps kv<=2048/engram<=8, drops DMA40/flashkv");
+
+    /* 3. Sentinel R1 [P2-1] atomic save + dir-fsync + unique tmp seq round-trip */
+    {
+        char sdir_tmpl[128];
+        snprintf(sdir_tmpl, sizeof(sdir_tmpl), "/tmp/q4_w2_sent_%lu_XXXXXX", (unsigned long)getpid());
+        char *sdir = mkdtemp(sdir_tmpl);
+        CHECK(sdir != NULL, "create temp sentinel dir");
+        if (sdir) {
+            char spath[256];
+            snprintf(spath, sizeof(spath), "%s/cdsp.sentinel", sdir);
+            q4_cdsp_sentinel_decision_t dec;
+            CHECK(q4_cdsp_sentinel_begin_probe(spath, "build-fp-1", 1000ULL, 2u, 60000ULL, &dec) ==
+                  Q4_CDSP_GUARD_OK && dec.action == Q4_CDSP_PROBE_ALLOW,
+                  "sentinel begin_probe #1 allows CDSP");
+            CHECK(q4_cdsp_sentinel_end_probe_ok(spath, "build-fp-1", 1050ULL) == Q4_CDSP_GUARD_OK,
+                  "sentinel end_probe_ok clears in_progress");
+            CHECK(q4_cdsp_sentinel_reset(spath) == Q4_CDSP_GUARD_OK, "sentinel reset cleans file");
+            rm_rf_temp_dir(sdir);
+        }
+    }
+
+#ifndef Q4_TEST_STANDALONE_PDA
+    /* 4. Live end-to-end One-Shot Startup Safe-Fit Retry against explicit Q4_DMABUF_CAP_MB=1536!
+     *    Attempt 1 asks for ram_budget_mb=3072 -> FAILS on 1536 MiB HyperOS cap (0 leaks!)
+     *    One-shot retry automatically steps down to <= 1305 MiB & SUCCEEDS!
+     *    Close releases 100% of arbiter LLM slot reservation (0 leaked bytes!). */
+    q4_cdsp_quarantine_reset_for_test();
+    CHECK(setenv("Q4_DMABUF_CAP_MB", "1536", 1) == 0, "set Q4_DMABUF_CAP_MB=1536");
+
+    q4_engine_config_t sf_cfg;
+    q4_engine_config_default(&sf_cfg);
+    sf_cfg.cpu_ref_mode             = true;
+    sf_cfg.ram_budget_mb            = 3072u;
+    sf_cfg.max_context              = 8192u;
+    sf_cfg.kv_resident_toks         = 4096u;
+    sf_cfg.kv_resident_toks_explicit = true;
+    sf_cfg.engram_cache_mb          = 32u;
+    sf_cfg.engram_cache_mb_explicit = true;
+
+    q4_safefit_retry_plan_t live_plan;
+    bool fr_dropped = false;
+    q4_engine_t *sf_eng = q4_engine_open_with_safefit_retry(&sf_cfg, &fr_dropped, &live_plan);
+    CHECK(sf_eng != NULL && live_plan.attempted == 1u && live_plan.succeeded == 1u,
+          "W2-3 live one-shot safe-fit retry recovers from 1536 MiB OEM DMA-BUF cap");
+    CHECK(live_plan.retry_ram_budget_mb <= 1536u &&
+          live_plan.retry_max_context == 4096u &&
+          live_plan.retry_kv_resident_toks == 2048u &&
+          live_plan.retry_engram_cache_mb == 8u,
+          "W2-3 live safe-fit retry shrunk ram/ctx/kv/engram deterministically");
+
+    if (sf_eng) {
+        q4_dmabuf_arbiter_snapshot_t asnap;
+        q4_cdsp_quarantine_stats_t   qstat;
+        uint64_t eng_res = 0ULL;
+        q4_engine_get_cdsp_health_snapshot(sf_eng, &asnap, &qstat, &eng_res);
+        CHECK(eng_res == ((uint64_t)live_plan.retry_ram_budget_mb << 20) &&
+              asnap.slot_bytes[Q4_DMABUF_SLOT_LLM] == eng_res,
+              "W2-3 live engine tracks exact arbiter LLM slot reservation");
+        q4_engine_close(sf_eng);
+    }
+
+    /* Confirm ZERO leaked DMA-BUF arbiter reservation bytes after close! */
+    q4_dmabuf_arbiter_snapshot_t post_snap;
+    q4_engine_get_cdsp_health_snapshot(NULL, &post_snap, NULL, NULL);
+    CHECK(post_snap.slot_bytes[Q4_DMABUF_SLOT_LLM] == 0ULL &&
+          post_snap.total_reserved_bytes == 0ULL,
+          "W2-3 zero leaked arbiter bytes after failed attempt + safe-fit retry + close");
+
+    /* Confirm deterministic non-retryable error (missing .q4rm) does NOT trigger safe-fit retry! */
+    q4_engine_config_t bad_cfg;
+    q4_engine_config_default(&bad_cfg);
+    bad_cfg.cpu_ref_mode  = true;
+    bad_cfg.model_path    = "/tmp/nonexistent_w2_safefit_test_file.q4rm";
+    bad_cfg.ram_budget_mb = 512u;
+    q4_safefit_retry_plan_t bad_plan;
+    q4_engine_t *bad_eng = q4_engine_open_with_safefit_retry(&bad_cfg, NULL, &bad_plan);
+    CHECK(bad_eng == NULL && bad_plan.attempted == 0u,
+          "W2-3 non-retryable missing .q4rm fails fast with 0 retry attempts");
+
+    unsetenv("Q4_DMABUF_CAP_MB");
+    q4_cdsp_quarantine_reset_for_test();
+#endif
+}
+
 int main(void) {
-    printf("=== Harmony v4.2.1 PR-W1 Unit, Parity, Spill, Recall & Fuzz Suite ===\n");
+    printf("=== Harmony v4.2.1 PR-W1 + W2-3 Unit, Live-Wiring, Parity, Spill, Recall & Fuzz Suite ===\n");
     test_suite1_sticky_landmark();
     test_suite2_anchor_planning();
     test_suite3_4_dual_anchor_isolation_and_rollback();
@@ -1333,6 +1655,8 @@ int main(void) {
     test_suite10_sbox_needle_recall_rescue();
     test_suite11_concurrency();
     test_suite12_adversarial_fuzz();
+    test_suite13_w2_live_dual_anchor_and_sam_hkv();
+    test_suite14_w2_cdsp_guard_and_safefit_retry();
 
     printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

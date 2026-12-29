@@ -432,6 +432,59 @@ int q4_sam_hkv_sbox_stage1a_topk(const q4_hkv_sbox_index_t *idx,
                                  q4_hkv_sbox_prune_stats_t *out_stats_opt,
                                  q4_sam_hkv_bridge_stats_t *io_bridge_stats_opt);
 
+/* =========================================================================
+ * 4. Sacred Quran Verbatim Detector & Live q4_engine_t Bridge (W2-3)
+ * ========================================================================= */
+
+/* Conservative fail-closed UTF-8 Sacred Quran / Tajweed detector:
+ * returns true if `utf8[0..len)` contains Qur'anic annotation signs
+ * (U+06D6..U+06ED, U+0610..U+061A), Bismillah/Surah/Ayah/Quran Arabic or
+ * English markers, so Sticky Landmark Folding & DASC compaction latch
+ * strict_no_fold / strict_quran_mode (0.000% Quran drift!). */
+bool q4_pda_text_is_sacred_quran(const char *utf8, size_t len);
+
+/* Live q4_engine_t integration hooks (implemented in src/fastrpc_bridge.c):
+ * - Zero extra RAM (+0 B) until q4_engine_ensure_dual_anchor() is called.
+ * - Pre-restore reclaim hooks into q4_dmabuf_arbiter_global() cleanly. */
+q4_prefix_dual_anchor_t *q4_engine_dual_anchor(q4_engine_t *eng);
+q4_prefix_dual_anchor_t *q4_engine_ensure_dual_anchor(q4_engine_t *eng);
+
+/* Update / query / clear the live sSAM -> HorizonKV cold 2-page pin hint on `eng`.
+ * When `eng->flashkv` is active, immediately queues async 0-wait prefetch of the
+ * pinned 1-2 cold pages; `q4_engine_flashkv_retrieve_and_attend()` and
+ * `q4_engine_flashkv_prefill_select_chunked()` automatically force-include them
+ * with 0 B extra VRAM and TV=0 unmodified scores! */
+int  q4_engine_sam_hkv_update_hint(q4_engine_t *eng,
+                                   const q4_sam_spec_t *sam,
+                                   uint32_t ctx_len,
+                                   uint32_t total_r4_blocks_opt,
+                                   q4_sam_hkv_hint_t *out_hint_opt);
+int  q4_engine_sam_hkv_update_hint_raw(q4_engine_t *eng,
+                                       uint32_t match_end_pos,
+                                       uint32_t match_len,
+                                       uint32_t ctx_len,
+                                       uint32_t total_r4_blocks_opt,
+                                       q4_sam_hkv_hint_t *out_hint_opt);
+void q4_engine_sam_hkv_clear_hint(q4_engine_t *eng);
+bool q4_engine_sam_hkv_get_hint(const q4_engine_t *eng, q4_sam_hkv_hint_t *out_hint);
+void q4_engine_sam_hkv_get_stats(const q4_engine_t *eng,
+                                 uint64_t *out_hints_applied,
+                                 uint64_t *out_pages_pinned);
+
+int  q4_engine_sam_hkv_sbox_stage1a_topk(q4_engine_t *eng,
+                                         const q4_hkv_sbox_index_t *idx,
+                                         const float q_ix_512[Q4_FA_IDX_Q_FLOATS],
+                                         uint32_t topk_blocks,
+                                         float debias_alpha,
+                                         q4_hkv_sbox_rank_mode_t rank_mode,
+                                         uint32_t max_sboxes_to_open,
+                                         q4_hkv_sbox_score_blocks_fn score_cb,
+                                         void *score_user,
+                                         uint32_t *out_blk_ids,
+                                         float *out_blk_scores_opt,
+                                         uint32_t *out_n_blocks,
+                                         q4_hkv_sbox_prune_stats_t *out_stats_opt);
+
 #ifdef __cplusplus
 }
 #endif

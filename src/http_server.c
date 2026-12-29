@@ -26,6 +26,8 @@
 #include "q4_v8_orchestrator.h"
 #include "q4_v8_endpoints.h"
 #include "q4_quran_verify.h"
+#include "q4_prefix_dual_anchor.h"
+#include "q4_cdsp_health_guard.h"
 #include "adpf_hint.h"
 #include "agent_pool.h"
 #include "visual_cache.h"
@@ -2291,7 +2293,26 @@ struct q4_http_server {
     q4_http_v42_bridge_cfg_t  v42_cfg;
     q4_hkv_stagger_scheduler_t hkv_sched;
     q4_kv_aead_box_t         *kv_aead_box;
+    /* Wave-2 W2-3: Sticky Landmark Context Folder (guarded by gen_mu) */
+    q4_sticky_landmark_t     *sticky_landmark;
 };
+
+static bool http_chat_req_is_sacred_quran(const chat_req_t *req) {
+    if (!req || !req->msgs) return false;
+    for (size_t i = 0u; i < req->n_msgs; ++i) {
+        const owned_msg_t *m = &req->msgs[i];
+        if (m->content && q4_pda_text_is_sacred_quran(m->content, strlen(m->content))) return true;
+        if (m->reasoning && q4_pda_text_is_sacred_quran(m->reasoning, strlen(m->reasoning))) return true;
+        for (size_t j = 0u; j < m->n_parts; ++j) {
+            if (m->parts[j].kind == Q4_PART_TEXT && m->parts[j].text_or_uri &&
+                q4_pda_text_is_sacred_quran(m->parts[j].text_or_uri,
+                                            strlen(m->parts[j].text_or_uri))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 static bool v42_parse_bool_env(const char *val, bool default_val) {
     if (!val || !val[0]) return default_val;
@@ -4408,9 +4429,8 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
     }
 
-    /* #643: L0 system-prompt boundary anchor for >=64-tok system (or tool-schema) blocks so
-     * follow-up turns / Hermes tool loops / RSI rollouts with the SAME system prompt +
-     * DIFFERENT user questions hit the RAM LRU automatically instead of cold-prefilling! */
+    /* #643 + W2-3: L0 system+tools boundary anchor & Sacred Quran verbatim latch */
+    const bool is_sacred_quran = http_chat_req_is_sacred_quran(&req);
     {
         uint32_t n_lead_sys = 0u;
         for (size_t i = 0u; i < req.n_msgs; i++) {
@@ -4427,14 +4447,135 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             if (im_start_id < 0) im_start_id = (int32_t)Q4_TOK_IM_START;
             /* Qwen4 chat template always emits 1 mandatory effort(+tools) system turn
              * followed by n_lead_sys explicit system/developer turns before user turns. */
-            req.gp.system_anchor_pos = q4_prefix_find_system_boundary(
+            req.gp.system_anchor_pos = q4_pda_find_sys_tools_boundary(
                 prompt_ids, (uint32_t)n_prompt, im_start_id, 1u + n_lead_sys, 64u);
         }
     }
     const q4_hw_info_t *hw = q4_engine_hw_info(srv->eng);
     /* Validate n_prompt against engine max_context BEFORE transmitting HTTP 200 OK SSE headers
-     * so oversized prompts fail closed with 400 Bad Request JSON context_length_exceeded. */
+     * so oversized prompts either apply Sticky Landmark Folding (multi-turn non-Quran chats
+     * with max_ctx >= 512, preserving frozen [sys_tools || summary] prefix verbatim!) or fail
+     * closed with 400 Bad Request JSON context_length_exceeded (Sacred Quran NEVER folded!). */
     const uint32_t max_ctx_cap = q4_engine_max_context(srv->eng);
+    if (srv->sticky_landmark) {
+        (void)q4_landmark_set_strict_no_fold(srv->sticky_landmark, is_sacred_quran);
+    }
+    if (max_ctx_cap >= 512u && (uint32_t)n_prompt >= max_ctx_cap &&
+        n_vis_spans == 0u && srv->sticky_landmark &&
+        req.n_msgs >= 3u &&
+        v42_parse_bool_env(getenv("Q4_STICKY_LANDMARK_FOLD"), true)) {
+        q4_landmark_stats_t lm_st;
+        q4_landmark_get_stats(srv->sticky_landmark, &lm_st);
+        uint32_t lm_end = 0u;
+        bool lm_reuse_ok = false;
+        if (lm_st.has_landmark) {
+            if (q4_landmark_verify_prefix_immutable(srv->sticky_landmark, prompt_ids,
+                                                    (uint32_t)n_prompt, &lm_end) == 1 &&
+                lm_end > 0u && lm_end < (uint32_t)n_prompt) {
+                lm_reuse_ok = true;
+            } else {
+                q4_landmark_reset(srv->sticky_landmark);
+                lm_st.has_landmark = false;
+            }
+        }
+        const uint32_t target_cap = (max_ctx_cap > 64u) ? (max_ctx_cap - 64u) : (max_ctx_cap - 1u);
+        if (lm_reuse_ok) {
+            /* Already-folded chat with immutable [sys_tools || summary] prefix:
+             * reuse existing landmark directly (0 refold -> fold_epoch stays invariant
+             * so cached P_sys+tools / P_end Dual-Anchor snapshots stay 100% hot!). */
+            if (is_sacred_quran) {
+                q4_landmark_fold_plan_t blocked_plan;
+                (void)q4_landmark_plan_fold(srv->sticky_landmark, (uint32_t)n_prompt,
+                                            lm_st.sys_tools_tokens, &blocked_plan);
+            } else if (lm_end < target_cap && lm_end < (uint32_t)n_prompt) {
+                uint32_t keep_tail = target_cap - lm_end;
+                if (keep_tail > (uint32_t)n_prompt - lm_end) {
+                    keep_tail = (uint32_t)n_prompt - lm_end;
+                }
+                const uint32_t tail_start = (uint32_t)n_prompt - keep_tail;
+                if (keep_tail > 0u && lm_end + keep_tail < max_ctx_cap &&
+                    lm_end + keep_tail < (uint32_t)n_prompt) {
+                    uint32_t req_len = 0u;
+                    if (q4_landmark_build_folded_prompt(srv->sticky_landmark,
+                                                        prompt_ids + tail_start, keep_tail,
+                                                        NULL, 0u, &req_len) == Q4_PDA_OK &&
+                        req_len > 0u && req_len < max_ctx_cap) {
+                        int32_t *folded = (int32_t *)malloc((size_t)req_len * sizeof(int32_t));
+                        uint32_t built_len = 0u;
+                        if (folded &&
+                            q4_landmark_build_folded_prompt(srv->sticky_landmark,
+                                                            prompt_ids + tail_start, keep_tail,
+                                                            folded, req_len, &built_len) == Q4_PDA_OK &&
+                            built_len > 0u && built_len < max_ctx_cap) {
+                            free(prompt_ids);
+                            prompt_ids = folded;
+                            n_prompt   = (int)built_len;
+                            if (req.gp.system_anchor_pos >= (uint32_t)n_prompt) {
+                                req.gp.system_anchor_pos = lm_st.sys_tools_tokens;
+                            }
+                        } else {
+                            free(folded);
+                        }
+                    }
+                }
+            }
+        } else {
+            const uint32_t sys_end = (req.gp.system_anchor_pos > 0u &&
+                                      req.gp.system_anchor_pos < (uint32_t)n_prompt)
+                                   ? req.gp.system_anchor_pos : 0u;
+            q4_landmark_fold_plan_t fplan;
+            if (q4_landmark_plan_fold(srv->sticky_landmark, (uint32_t)n_prompt,
+                                      sys_end, &fplan) == Q4_PDA_OK &&
+                fplan.decision == Q4_LANDMARK_SHOULD_FOLD) {
+                const uint32_t f_pre = fplan.sys_tools_end;
+                uint32_t tail_start  = fplan.recent_tail_start;
+                if (tail_start < f_pre) tail_start = f_pre;
+                if (tail_start < (uint32_t)n_prompt) {
+                    uint32_t keep_tail = (uint32_t)n_prompt - tail_start;
+                    if (f_pre < target_cap && keep_tail > target_cap - f_pre) {
+                        keep_tail  = target_cap - f_pre;
+                        tail_start = (uint32_t)n_prompt - keep_tail;
+                    }
+                    const uint32_t orig_span = (fplan.fold_src_end > fplan.fold_src_start)
+                                             ? (fplan.fold_src_end - fplan.fold_src_start) : 0u;
+                    if (f_pre < (uint32_t)n_prompt && keep_tail > 0u &&
+                        f_pre + keep_tail < max_ctx_cap &&
+                        f_pre + keep_tail < (uint32_t)n_prompt) {
+                        /* Preserve frozen [sys_tools || 1-token landmark separator] + recent tail */
+                        const int32_t sep_tok = prompt_ids[fplan.fold_src_start];
+                        const uint32_t n_sum  = (f_pre + 1u + keep_tail < max_ctx_cap) ? 1u : 0u;
+                        if (q4_landmark_commit_fold(srv->sticky_landmark,
+                                                    f_pre > 0u ? prompt_ids : NULL, f_pre,
+                                                    n_sum > 0u ? &sep_tok : NULL, n_sum,
+                                                    orig_span, NULL) == Q4_PDA_OK) {
+                            uint32_t req_len = 0u;
+                            if (q4_landmark_build_folded_prompt(srv->sticky_landmark,
+                                                                prompt_ids + tail_start, keep_tail,
+                                                                NULL, 0u, &req_len) == Q4_PDA_OK &&
+                                req_len > 0u && req_len < max_ctx_cap) {
+                                int32_t *folded = (int32_t *)malloc((size_t)req_len * sizeof(int32_t));
+                                uint32_t built_len = 0u;
+                                if (folded &&
+                                    q4_landmark_build_folded_prompt(srv->sticky_landmark,
+                                                                    prompt_ids + tail_start, keep_tail,
+                                                                    folded, req_len, &built_len) == Q4_PDA_OK &&
+                                    built_len > 0u && built_len < max_ctx_cap) {
+                                    free(prompt_ids);
+                                    prompt_ids = folded;
+                                    n_prompt   = (int)built_len;
+                                    if (req.gp.system_anchor_pos >= (uint32_t)n_prompt) {
+                                        req.gp.system_anchor_pos = f_pre;
+                                    }
+                                } else {
+                                    free(folded);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (max_ctx_cap > 0u && (uint32_t)n_prompt >= max_ctx_cap) {
         q4_engine_ple_prefetch_clear(srv->eng);
         q4_adpf_hint_end_work(srv->adpf);
@@ -4586,13 +4727,44 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         orig_max_tokens = max_ctx_cap - (uint32_t)n_prompt;
     }
     uint32_t cur_n_prompt = (uint32_t)n_prompt;
-    int32_t *slice_out = (turn_held && have_slot && agent_prio != Q4_AGENT_PRIO_P0_USER_VOICE)
-                       ? (int32_t *)malloc((size_t)orig_max_tokens * sizeof(int32_t))
-                       : NULL;
     if (have_slot && srv->agent_pool) {
         (void)q4_agent_pool_set_prefix_lineage(srv->agent_pool, slot_id,
                                                q4_agent_hash_l0_prefix(prompt_ids, cur_n_prompt),
                                                0u, cur_n_prompt);
+    }
+    /* Wave-2 W2-3: Live Dual-Anchor (P_sys+tools + P_end) prefix restore before q4_generate()
+     * (enforces strict_quran_mode latch; skips when live KV already holds a longer prefix). */
+    uint64_t pda_fold_epoch = 0ULL;
+    if (srv->sticky_landmark) {
+        q4_landmark_stats_t lm_ep_st;
+        q4_landmark_get_stats(srv->sticky_landmark, &lm_ep_st);
+        pda_fold_epoch = lm_ep_st.fold_epoch;
+    }
+    q4_prefix_dual_anchor_t *chat_pda = (n_vis_spans == 0u)
+                                      ? q4_engine_ensure_dual_anchor(srv->eng) : NULL;
+    int32_t *slice_out = ((turn_held && have_slot && agent_prio != Q4_AGENT_PRIO_P0_USER_VOICE) ||
+                          chat_pda != NULL)
+                       ? (int32_t *)malloc((size_t)orig_max_tokens * sizeof(int32_t))
+                       : NULL;
+    uint32_t last_slice_gen = 0u;
+    if (chat_pda) {
+        q4_pda_set_strict_quran_mode(chat_pda, is_sacred_quran);
+        if (cur_n_prompt > 1u && q4_engine_kv_pos(srv->eng) == 0u) {
+            uint8_t fp_sha[32];
+            q4_engine_get_model_fp_sha256(srv->eng, fp_sha);
+            q4_prefix_state_t pda_st;
+            q4_pda_restore_info_t pda_info;
+            if (q4_pda_restore_best(chat_pda, fp_sha, q4_engine_get_owner_epoch(srv->eng),
+                                    pda_fold_epoch, prompt_ids, cur_n_prompt,
+                                    cur_n_prompt - 1u, false, NULL, true,
+                                    &pda_st, &pda_info) == 1 &&
+                pda_info.matched_tokens > 0u && pda_info.matched_tokens < cur_n_prompt) {
+                if (q4_engine_import_state(srv->eng, &pda_st) == 0) {
+                    q4_engine_sync_live_hist(srv->eng, prompt_ids, pda_info.matched_tokens);
+                }
+                q4_prefix_state_free(&pda_st);
+            }
+        }
     }
     for (;;) {
         uint32_t rem_toks = (orig_max_tokens > n_gen) ? (orig_max_tokens - n_gen) : 0u;
@@ -4607,6 +4779,7 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
                              chat_token_cb, &sc, slice_out, &slice_gen, &slice_tm);
         }
         n_gen += slice_gen;
+        last_slice_gen = slice_gen;
         tm = slice_tm;
         tm.gen_tokens          = n_gen;
         tm.visual_cache_hits   = req_vis_hits;
@@ -4623,8 +4796,9 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
             int32_t *grown = (int32_t *)realloc(prompt_ids, (size_t)(cur_n_prompt + slice_gen) * sizeof(int32_t));
             if (!grown) break;
             memcpy(grown + cur_n_prompt, slice_out, (size_t)slice_gen * sizeof(int32_t));
-            prompt_ids    = grown;
-            cur_n_prompt += slice_gen;
+            prompt_ids     = grown;
+            cur_n_prompt  += slice_gen;
+            last_slice_gen = 0u;
         }
         q4_prefix_state_t pre_snap;
         memset(&pre_snap, 0, sizeof(pre_snap));
@@ -4661,7 +4835,6 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         q4_engine_touch_activity(srv->eng);
         q4_adpf_hint_begin_work(srv->adpf, q4_adpf_current_tid());
     }
-    free(slice_out);
     const uint32_t end_pmode = (gen_still_locked && srv->eng) ? q4_engine_get_power_mode(srv->eng) : 0u;
     if (det) {
         q4_tool_detector_finish(det, fr == Q4_FINISH_LENGTH);
@@ -4697,6 +4870,54 @@ static void handle_chat_ex(q4_http_server_t *srv, int fd, const char *body, size
         (void)q4_v8_orchestrator_radix_insert(srv->v8_orch, prompt_ids, NULL,
                                               cur_n_prompt, 0ULL, NULL);
     }
+    if (!is_engine_fault && chat_pda && gen_still_locked && srv->eng &&
+        prompt_ids && cur_n_prompt > 0u && n_vis_spans == 0u &&
+        !sc.peer_disconnected && fr != Q4_FINISH_ERROR && fr != Q4_FINISH_ABORT) {
+        const uint32_t kv_now   = q4_engine_kv_pos(srv->eng);
+        const uint32_t gen_tail = (slice_out && last_slice_gen > 0u) ? last_slice_gen : 0u;
+        const uint32_t full_len = cur_n_prompt + gen_tail;
+        /* Gate kv_now against materialized [prompt || gen] tape BEFORE DSP state export
+         * so seq_len == n_tokens holds for q4_gdn_ckpt_ring_save_move (0 wasted exports!). */
+        if (kv_now > 0u && kv_now <= full_len) {
+            const int32_t *save_toks = prompt_ids;
+            int32_t *tape_buf = NULL;
+            if (kv_now > cur_n_prompt) {
+                if (slice_out && (kv_now - cur_n_prompt) <= gen_tail) {
+                    tape_buf = (int32_t *)malloc((size_t)kv_now * sizeof(int32_t));
+                    if (tape_buf) {
+                        memcpy(tape_buf, prompt_ids, (size_t)cur_n_prompt * sizeof(int32_t));
+                        memcpy(tape_buf + cur_n_prompt, slice_out,
+                               (size_t)(kv_now - cur_n_prompt) * sizeof(int32_t));
+                        save_toks = tape_buf;
+                    } else {
+                        save_toks = NULL;
+                    }
+                } else {
+                    save_toks = NULL;
+                }
+            }
+            if (save_toks) {
+                q4_prefix_state_t end_pda_st;
+                memset(&end_pda_st, 0, sizeof(end_pda_st));
+                if (q4_engine_export_state(srv->eng, save_toks, kv_now, &end_pda_st) == 0 &&
+                    end_pda_st.seq_len == kv_now) {
+                    uint8_t fp_sha[32];
+                    q4_engine_get_model_fp_sha256(srv->eng, fp_sha);
+                    if (q4_pda_save_anchor_move(chat_pda, fp_sha,
+                                                q4_engine_get_owner_epoch(srv->eng),
+                                                pda_fold_epoch, save_toks, kv_now,
+                                                Q4_PDA_ANCHOR_TURN_END, false, NULL,
+                                                &end_pda_st) != Q4_PDA_OK) {
+                        q4_prefix_state_free(&end_pda_st);
+                    }
+                } else {
+                    q4_prefix_state_free(&end_pda_st);
+                }
+            }
+            free(tape_buf);
+        }
+    }
+    free(slice_out);
 
     if (is_engine_fault && sc.ok) {
         if (req.stream) {
@@ -5318,6 +5539,30 @@ static void handle_prewarm(q4_http_server_t *srv, int fd, const char *body, size
                     if (q4_engine_export_state(srv->eng, prompt_ids, target_len, &st) == 0) {
                         (void)q4_prefix_cache_save_move_ram_only(pc, prompt_ids, target_len,
                                                                  Q4_PC_ANCHOR_EXACT, &st);
+                    }
+                    q4_prefix_dual_anchor_t *pw_pda = q4_engine_ensure_dual_anchor(srv->eng);
+                    if (pw_pda) {
+                        q4_prefix_state_t pda_st;
+                        memset(&pda_st, 0, sizeof(pda_st));
+                        if (q4_engine_export_state(srv->eng, prompt_ids, target_len, &pda_st) == 0) {
+                            uint8_t fp_sha[32];
+                            q4_engine_get_model_fp_sha256(srv->eng, fp_sha);
+                            uint64_t f_ep = 0ULL;
+                            if (srv->sticky_landmark) {
+                                q4_landmark_stats_t pw_lm_st;
+                                q4_landmark_get_stats(srv->sticky_landmark, &pw_lm_st);
+                                f_ep = pw_lm_st.fold_epoch;
+                            }
+                            const q4_pda_anchor_kind_t ak = (target_len <= 1024u && !pr.is_typing)
+                                                          ? Q4_PDA_ANCHOR_SYS_TOOLS
+                                                          : Q4_PDA_ANCHOR_TURN_END;
+                            if (q4_pda_save_anchor_move(pw_pda, fp_sha,
+                                                        q4_engine_get_owner_epoch(srv->eng),
+                                                        f_ep, prompt_ids, target_len, ak,
+                                                        false, NULL, &pda_st) != Q4_PDA_OK) {
+                                q4_prefix_state_free(&pda_st);
+                            }
+                        }
                     }
                 }
             }
@@ -6261,13 +6506,34 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
             const uint32_t dsh_done = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_acquire);
             const uint64_t dsh_exec = atomic_load_explicit(&srv->deferred_shrink_executions, memory_order_acquire);
             const uint64_t dsh_last = atomic_load_explicit(&srv->deferred_shrink_last_bytes, memory_order_acquire);
-            char tail_act[512];
+            q4_pda_stats_t pda_st_snap;
+            memset(&pda_st_snap, 0, sizeof(pda_st_snap));
+            uint64_t sh_hints = 0ULL, sh_pins = 0ULL;
+            q4_dmabuf_arbiter_snapshot_t arb_snap;
+            memset(&arb_snap, 0, sizeof(arb_snap));
+            q4_cdsp_quarantine_stats_t q_snap;
+            memset(&q_snap, 0, sizeof(q_snap));
+            pthread_rwlock_rdlock(&srv->eng_rwlock);
+            q4_engine_t *st_eng = (!is_susp && srv->eng) ? srv->eng : NULL;
+            if (st_eng) {
+                q4_prefix_dual_anchor_t *st_pda = q4_engine_dual_anchor(st_eng);
+                if (st_pda) q4_pda_get_stats(st_pda, &pda_st_snap);
+                q4_engine_sam_hkv_get_stats(st_eng, &sh_hints, &sh_pins);
+            }
+            q4_engine_get_cdsp_health_snapshot(st_eng, &arb_snap, &q_snap, NULL);
+            pthread_rwlock_unlock(&srv->eng_rwlock);
+            char tail_act[768];
             snprintf(tail_act, sizeof(tail_act),
                      ",\"status\":\"%s\",\"suspended\":%s,\"engine_fault\":%s,"
                      "\"active_requests\":%u,\"last_activity_ms\":%llu,\"idle_ms\":%llu,"
                      "\"deferred_shrink_pending\":%s,\"deferred_shrink_gen\":%u,"
                      "\"deferred_shrink_done_gen\":%u,\"deferred_shrink_executions\":%llu,"
-                     "\"deferred_shrink_last_bytes\":%llu}",
+                     "\"deferred_shrink_last_bytes\":%llu,"
+                     "\"pda_hits\":%llu,\"pda_tokens_reused\":%llu,"
+                     "\"sam_hkv_hints\":%llu,\"sam_hkv_pins\":%llu,"
+                     "\"dmabuf_quarantined_bytes\":%llu,"
+                     "\"dmabuf_arbiter_reserved_bytes\":%llu,"
+                     "\"dmabuf_arbiter_cap_bytes\":%llu}",
                      is_susp ? "suspended" : (efault ? "error" : "ok"),
                      is_susp ? "true" : "false",
                      efault ? "true" : "false",
@@ -6278,7 +6544,14 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                      dsh_gen,
                      dsh_done,
                      (unsigned long long)dsh_exec,
-                     (unsigned long long)dsh_last);
+                     (unsigned long long)dsh_last,
+                     (unsigned long long)(pda_st_snap.hits_sys + pda_st_snap.hits_ring + pda_st_snap.hits_spill),
+                     (unsigned long long)pda_st_snap.total_tokens_reused,
+                     (unsigned long long)sh_hints,
+                     (unsigned long long)sh_pins,
+                     (unsigned long long)q_snap.live_bytes,
+                     (unsigned long long)arb_snap.total_reserved_bytes,
+                     (unsigned long long)arb_snap.cap_bytes);
             sbuf_puts(&b, tail_act);
         }
         send_http_resp(fd, 200, "OK", "application/json", b.data, b.len);
@@ -7265,6 +7538,13 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
         srv->v8_ep = q4_v8_endpoints_create(&epcfg);
         q4_v8_endpoints_apply_quran_env(srv->v8_ep);
     }
+    {
+        q4_landmark_cfg_t lm_cfg;
+        uint32_t lm_ctx = eng ? q4_engine_max_context(eng) : 8192u;
+        if (lm_ctx == 0u) lm_ctx = 8192u;
+        q4_landmark_cfg_default(&lm_cfg, lm_ctx);
+        srv->sticky_landmark = q4_landmark_create(&lm_cfg);
+    }
     return srv;
 }
 
@@ -7583,6 +7863,14 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
     if (srv->v8_orch) {
         q4_v8_orchestrator_reset_session(srv->v8_orch);
         http_bind_v8_orch_to_engine(srv, new_eng);
+    }
+    if (srv->sticky_landmark) {
+        q4_landmark_destroy(srv->sticky_landmark);
+        q4_landmark_cfg_t lm_cfg;
+        uint32_t lm_ctx = new_eng ? q4_engine_max_context(new_eng) : 8192u;
+        if (lm_ctx == 0u) lm_ctx = 8192u;
+        q4_landmark_cfg_default(&lm_cfg, lm_ctx);
+        srv->sticky_landmark = q4_landmark_create(&lm_cfg);
     }
     http_unlock_gen_and_drain_deferred(srv);
     if (srv->agent_pool) {
@@ -8008,6 +8296,10 @@ void q4_http_destroy(q4_http_server_t *srv) {
     if (srv->wake_pipe[1] >= 0) close(srv->wake_pipe[1]);
     if (srv->eng && srv->v8_orch && q4_engine_v8_orchestrator(srv->eng) == srv->v8_orch) {
         q4_engine_set_v8_orchestrator(srv->eng, NULL);
+    }
+    if (srv->sticky_landmark) {
+        q4_landmark_destroy(srv->sticky_landmark);
+        srv->sticky_landmark = NULL;
     }
     q4_v8_endpoints_destroy(srv->v8_ep);
     srv->v8_ep = NULL;

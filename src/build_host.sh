@@ -188,6 +188,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_gdn_dasc.c"
     "${SCRIPT_DIR}/q4_gdn_ckpt_ring.c"
     "${SCRIPT_DIR}/q4_prefill_evict.c"
+    "${SCRIPT_DIR}/q4_prefix_dual_anchor.c"
     "${SCRIPT_DIR}/q4_mokv.c"
     "${SCRIPT_DIR}/q4_notes_mem.c"
     "${SCRIPT_DIR}/q4_quran_tajweed.c"
@@ -210,6 +211,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/adpf_hint.c"
     "${SCRIPT_DIR}/q4_fastrpc_va_ledger.c"
     "${SCRIPT_DIR}/q4_cdsp_hypervisor_host.c"
+    "${SCRIPT_DIR}/q4_cdsp_health_guard.c"
     "${SCRIPT_DIR}/fastrpc_bridge.c"
     "${SCRIPT_DIR}/http_server.c"
 )
@@ -370,6 +372,22 @@ case "${MODE}" in
             if link_needs_rebuild "${BUILD_DIR}/test_v421_sys1" "${TEST_CORE_OBJS[@]}" "${SYS1_TEST_OBJ}"; then
                 "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${SYS1_TEST_OBJ}" -o "${BUILD_DIR}/test_v421_sys1.tmp.$$" -pthread -lm -ldl
                 mv -f "${BUILD_DIR}/test_v421_sys1.tmp.$$" "${BUILD_DIR}/test_v421_sys1"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v421_prefix_anchor_sam.c" ]]; then
+            compile_tu "${CC}" "${MOCK_OBJ_DIR}" "${ROOT_DIR}/tests/test_v421_prefix_anchor_sam.c" "${MOCK_CFLAGS[@]}"
+            PDA_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v421_prefix_anchor_sam" "${TEST_CORE_OBJS[@]}" "${PDA_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${TEST_CORE_OBJS[@]}" "${PDA_TEST_OBJ}" -o "${BUILD_DIR}/test_v421_prefix_anchor_sam.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v421_prefix_anchor_sam.tmp.$$" "${BUILD_DIR}/test_v421_prefix_anchor_sam"
+            fi
+        fi
+        if [[ -f "${ROOT_DIR}/tests/test_v421_cdsp_health_guard.c" ]]; then
+            compile_tu "${CC}" "${OBJ_DIR}" "${ROOT_DIR}/tests/test_v421_cdsp_health_guard.c" "${CFLAGS[@]}"
+            CDSP_HG_TEST_OBJ="${COMPILED_OBJ}"
+            if link_needs_rebuild "${BUILD_DIR}/test_v421_cdsp_health_guard" "${CORE_OBJS[@]}" "${CDSP_HG_TEST_OBJ}"; then
+                "${CC}" -O2 -g "${CORE_OBJS[@]}" "${CDSP_HG_TEST_OBJ}" -o "${BUILD_DIR}/test_v421_cdsp_health_guard.tmp.$$" -pthread -lm -ldl
+                mv -f "${BUILD_DIR}/test_v421_cdsp_health_guard.tmp.$$" "${BUILD_DIR}/test_v421_cdsp_health_guard"
             fi
         fi
         ls -lh "${BUILD_DIR}/q4-npu-cpu" "${BUILD_DIR}/test_host_unit"

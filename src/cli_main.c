@@ -16,6 +16,8 @@
 #include "q4_engram_hotpin.h"
 #include "q4_v8_orchestrator.h"
 #include "q4_v8_endpoints.h"
+#include "q4_prefix_dual_anchor.h"
+#include "q4_cdsp_health_guard.h"
 #include "cli_file_attach.h"
 #include "thermal_guard.h"
 
@@ -879,7 +881,7 @@ static int run_test_suspend_resume(const q4_engine_config_t *ecfg,
         const uint64_t t_r0 = q4_now_ns();
         q4_engine_config_t rcfg = *ecfg;
         rcfg.fast_resume_async_t2 = true;
-        eng = q4_engine_open(&rcfg);
+        eng = q4_engine_open_with_safefit_retry(&rcfg, NULL, NULL);
         *io_eng = eng;
         if (!eng) {
             fprintf(stderr, "[q4-npu] ERROR: iter %u q4_engine_open failed on resume (mem_avail=%.1f MB)\n",
@@ -1963,7 +1965,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    q4_engine_t *eng = q4_engine_open(&ecfg);
+    bool frspec_dropped = false;
+    q4_safefit_retry_plan_t sf_plan;
+    q4_engine_t *eng = q4_engine_open_with_safefit_retry(&ecfg, &frspec_dropped, &sf_plan);
+    if (eng && sf_plan.attempted && sf_plan.succeeded) {
+        fprintf(stderr,
+                "[q4-npu] info: one-shot safe-fit retry recovered startup "
+                "(ram=%u MiB, ctx=%u, kv_res=%u, engram=%u MiB)\n",
+                (unsigned)sf_plan.retry_ram_budget_mb,
+                (unsigned)sf_plan.retry_max_context,
+                (unsigned)sf_plan.retry_kv_resident_toks,
+                (unsigned)sf_plan.retry_engram_cache_mb);
+    }
     if (!eng) {
         fprintf(stderr, "[q4-npu] FATAL: failed to initialize engine\n");
         free(attached_prefix);
