@@ -960,6 +960,66 @@ static void test_w2_evict_tree_prefix(void) {
     CHECK(q4_evict_choose_tree_prefix(&cm16, par_k8, weak_k0, 4u, 1.0f, 1u, 0.0f, &pl) == 0 &&
           pl.optimal_k == 1u && fabsf(pl.best_tok_per_ms - pl.k1_tok_per_ms) < 1e-6f,
           "Zero-cost k=0 EcoSpec gate rejects weak Token Recycling tree (keeps K=1)");
+
+    /* Suite 12B: CODE2 high-confidence Astra-Tree (strong trunk + depth-2 fork at node 7)
+     * vs EN low-confidence Astra-Tree step_cal_eal separation (>= 4.25 vs < 4.25) */
+    const uint8_t par_code2_fork[8] = {
+        Q4_EVICT_NO_PARENT, 0u, 1u, 2u, 3u, 4u, 5u, 1u /* node 7 is depth-2 fork */
+    };
+    const float reach_code2_fork[7] = { 0.95f, 0.90f, 0.85f, 0.80f, 0.74f, 0.68f, 0.22f };
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_code2_fork, reach_code2_fork, 8u, 1.5f, 2u, -1.0f, &pl) == 0,
+          "CODE2 forked Astra-Tree calibration succeeds");
+    float code2_cal_eal = 1.0f;
+    for (uint32_t i = 1u; i < 8u; i++) code2_cal_eal += pl.cal_reach[i];
+    CHECK(code2_cal_eal >= 4.25f,
+          "CODE2 forked Astra-Tree step_cal_eal >= 4.25 triggers high_al_keep_k8 (preserves K=8 & fork)");
+
+    const float reach_en_low[7] = { 0.65f, 0.42f, 0.25f, 0.14f, 0.08f, 0.05f, 0.03f };
+    CHECK(q4_evict_choose_tree_prefix(&cm16, par_code2_fork, reach_en_low, 8u, 1.5f, 2u, -1.0f, &pl) == 0,
+          "EN low-conf forked Astra-Tree calibration succeeds");
+    float en_cal_eal = 1.0f;
+    for (uint32_t i = 1u; i < 8u; i++) en_cal_eal += pl.cal_reach[i];
+    CHECK(en_cal_eal < 4.25f && pl.trimmed && pl.optimal_k <= 4u,
+          "EN low-conf Astra-Tree stays < 4.25 and still prunes aggressively (K<=4)");
+
+    /* Raw un-squashed reach protects strong neural depth-5..7 CODE2 trunk from 1-gram trec eviction,
+     * whereas tau=1.5-squashed reach lets a shallow 1-gram bigram evict deep trunk node 60! */
+    q4_token_recycling_t *tr = q4_token_recycling_create();
+    CHECK(tr != NULL, "trec created for un-squashed fork reanchor guard");
+    if (tr) {
+        const int32_t seed_seq[6] = { 10, 21, 99, 10, 21, 99 };
+        q4_token_recycling_seed_prompt(tr, seed_seq, 6u, 1000u);
+        const int32_t df_t[7] = { 10, 20, 30, 40, 50, 60, 21 }; /* distinct fork sibling 21 under #0 (tok 10) */
+        const int8_t  df_p[7] = { -1,  0,  1,  2,  3,  4,  0 };
+        const float   raw_r[7] = { 0.95f, 0.90f, 0.85f, 0.80f, 0.74f, 0.68f, 0.55f };
+        q4_trec_reanchor_out_t ro_raw;
+        const bool ok_raw = q4_token_recycling_reanchor_forks(
+            tr, 5, df_t, df_p, raw_r, 7u, 7u, 1000u, 0.35f, &ro_raw);
+        /* pool[6] (tok 21) boosts 0.55*1.35=0.7425 -> recycled 99 has rp=0.7425*0.58=0.43065 > 0.35,
+         * which is < 0.68 (tok 60) under raw reach -> ro_raw.applied MUST be true & 50/60 survive! */
+        bool raw_has50 = false, raw_has60 = false;
+        for (uint32_t i = 0u; i < ro_raw.n_draft; i++) {
+            if (ro_raw.tokens[i] == 50) raw_has50 = true;
+            if (ro_raw.tokens[i] == 60) raw_has60 = true;
+        }
+        CHECK(ok_raw && ro_raw.applied && ro_raw.nodes_boosted >= 1u &&
+              raw_has50 && raw_has60 && ro_raw.nodes_injected == 0u,
+              "Raw un-squashed reach activates trec boost without evicting strong neural depth-5..6 trunk");
+
+        /* Contrast: squashed reach (e.g. depth-6 node dropped to 0.38 < rp=0.43065) lets 99 evict 60 */
+        const float sq_r[7] = { 0.95f, 0.82f, 0.68f, 0.55f, 0.46f, 0.38f, 0.55f };
+        q4_trec_reanchor_out_t ro_sq;
+        const bool ok_sq = q4_token_recycling_reanchor_forks(
+            tr, 5, df_t, df_p, sq_r, 7u, 7u, 1000u, 0.35f, &ro_sq);
+        bool sq_has60 = false, sq_has99 = false;
+        for (uint32_t i = 0u; i < ro_sq.n_draft; i++) {
+            if (ro_sq.tokens[i] == 60) sq_has60 = true;
+            if (ro_sq.tokens[i] == 99) sq_has99 = true;
+        }
+        CHECK(ok_sq && ro_sq.applied && ro_sq.nodes_injected >= 1u && sq_has99 && !sq_has60,
+              "Contrast confirms squashed depth-6 reach (0.38) would have been evicted by 1-gram tok 99");
+        q4_token_recycling_destroy(tr);
+    }
 }
 
 #ifdef Q4_W2_SPEC_LIVE_E2E
@@ -1025,7 +1085,9 @@ static void test_w2_live_q4_generate_wiring(void) {
     CHECK(q4_generate(eng, prompt, 16u, &gp, NULL, NULL, out_astra2, &n_a2, &tm_a2) == Q4_FINISH_LENGTH &&
           n_a2 == 32u && memcmp(ref_toks, out_astra2, 32u * sizeof(int32_t)) == 0 &&
           tm_a2.tree_cycles == tm_a1.tree_cycles &&
-          tm_a2.spec_proposed == tm_a1.spec_proposed,
+          tm_a2.spec_proposed == tm_a1.spec_proposed &&
+          tm_a2.spec_accepted == tm_a1.spec_accepted &&
+          fabs(tm_a2.tree_mean_forks - tm_a1.tree_mean_forks) < 1e-9,
           "E2E Astra-Tree + EVICT + Token Recycling is 100% deterministic across turns");
 
     /* 2. DFlash-2 Linear + live EVICT + tail stitching: 0-tok-diff! */

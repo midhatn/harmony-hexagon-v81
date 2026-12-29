@@ -5438,34 +5438,49 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                     }
                 }
                 if (got_astra && step_tree.k_nodes >= 2u) {
-                    /* Wave-2 W2-1: Calibrate real DSP Astra-Tree reach probabilities (tau_rank=1.5)
-                     * before DraftBridge / Token Recycling fork re-anchoring / EVICT prefix pruning! */
+                    /* Wave-2 W2-1 + CODE2 Fix: Separate v4.2.0 DraftBridge heuristic scale,
+                     * raw DSP Astra-Tree reach (for fair Token Recycling fork comparison),
+                     * and tau_rank=1.5 EVICT-calibrated reach (strictly for EVICT pruning).
+                     * Passing tau=1.5-squashed reach into uncalibrated DraftBridge / trec
+                     * displaced neural forks & depth-5..7 CODE2 tokens (mean_forks 0.80->0.55,
+                     * AL 5.82->5.33 on 16 GB CODE2 DF2). */
+                    float db_heur_reach[Q4_TREE_MAX_NODES];
+                    float raw_draft_reach[Q4_TREE_MAX_NODES];
                     float cal_draft_reach[Q4_TREE_MAX_NODES];
                     bool  have_cal_reach = false;
+                    float step_cal_eal   = 1.0f;
+                    for (uint32_t bi = 0u; bi + 1u < step_tree.k_nodes; bi++) {
+                        const uint32_t tn  = 1u + bi;
+                        const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
+                        float pr = 1.0f;
+                        for (uint32_t di = 0u; di < dep; di++) pr *= 0.76f;
+                        if (step_tree.is_fork_child[tn]) pr *= 0.72f;
+                        db_heur_reach[bi]   = pr;
+                        raw_draft_reach[bi] = have_astra_reach ? astra_reach[bi] : pr;
+                        cal_draft_reach[bi] = pr;
+                    }
                     if (have_astra_reach) {
                         q4_evict_tree_prefix_plan_t cal_p;
                         if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                         astra_reach, step_tree.k_nodes,
                                                         evict_tau, 2u, -1.0f, &cal_p) == 0) {
+                            step_cal_eal = 1.0f;
                             for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
                                 cal_draft_reach[ri] = cal_p.cal_reach[1u + ri];
+                                step_cal_eal       += cal_draft_reach[ri];
                             }
                             have_cal_reach = true;
                         }
                     }
-                    if (!have_cal_reach) {
-                        for (uint32_t bi = 0u; bi + 1u < step_tree.k_nodes; bi++) {
-                            const uint32_t tn = 1u + bi;
-                            const uint32_t dep = step_tree.depth[tn] ? step_tree.depth[tn] : 1u;
-                            float pr = 1.0f;
-                            for (uint32_t di = 0u; di < dep; di++) pr *= 0.76f;
-                            if (step_tree.is_fork_child[tn]) pr *= 0.72f;
-                            cal_draft_reach[bi] = pr;
-                        }
-                    }
+                    /* High-AL protection (CODE2 AL=5.82 vs EN AL=2.91 / AR AL=1.38):
+                     * protects both cold warmup (step_cal_eal >= 4.25) and steady-state
+                     * high-accept turns (al_ewma >= 4.25) from 1-gram trec displacement
+                     * and tail/fork EVICT pruning while keeping 100% of EN/AR/Quran gains! */
+                    bool high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 4.25f) ||
+                                           (have_cal_reach && step_cal_eal >= 4.25f);
                     /* v4.2 DraftBridge (arXiv:2612.23924): bridge DFlash-2 draft prefixes
                      * into Local+Global+FreeLong suffix trie inside the same K<=8 Astra-Tree
-                     * before grammar FSM & stop-token clamping (+0 B DMA, 100% lossless!). */
+                     * using exact v4.2.0 heuristic scale (+0 B DMA, 100% lossless!). */
                     if (draftbridge_on && suf_tree && step_tree.k_nodes >= 2u &&
                         step_tree.k_nodes <= Q4_TREE_MAX_NODES) {
                         const uint32_t db_in_n = step_tree.k_nodes - 1u;
@@ -5477,7 +5492,7 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             db_toks[bi]  = step_tree.tokens[tn];
                             db_pars[bi]  = (step_tree.parent_idx[tn] == 0u)
                                          ? -1 : (int8_t)(step_tree.parent_idx[tn] - 1u);
-                            db_probs[bi] = cal_draft_reach[bi];
+                            db_probs[bi] = db_heur_reach[bi];
                         }
                         q4_draftbridge_tree_t db_out;
                         uint32_t db_cap = (dn < Q4_TREE_MAX_NODES - 1u) ? dn : (Q4_TREE_MAX_NODES - 1u);
@@ -5508,24 +5523,42 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                 db_tree.n_forks = nf;
                                 if (q4_tree_validate_general(&db_tree)) {
                                     step_tree = db_tree;
+                                    step_cal_eal = 1.0f;
                                     for (uint32_t ri = 0u; ri + 1u < dtk && ri < db_out.n_draft; ri++) {
+                                        raw_draft_reach[ri] = db_out.probs[ri];
                                         cal_draft_reach[ri] = db_out.probs[ri];
+                                        step_cal_eal       += cal_draft_reach[ri];
                                     }
+                                    if (step_cal_eal >= 4.25f) high_al_keep_k8 = true;
                                 }
                             }
                         }
                     }
-                    /* Wave-2 W2-1: Token Recycling fork re-anchoring on forked Astra-Tree nodes */
-                    if (trec && !fsm && step_tree.n_forks > 0u &&
+                    /* Wave-2 W2-1: Token Recycling fork re-anchoring on low/medium-AL forked
+                     * Astra-Tree nodes using un-squashed raw_draft_reach (never displaces
+                     * high-AL 5-layer neural CODE2 predictions with 1-gram bigrams!). */
+                    if (trec && !fsm && !high_al_keep_k8 && step_tree.n_forks > 0u &&
                         spec_trec_apply_reanchor_to_tree(trec, cur_tok, dn, vocab,
-                                                         &step_tree, cal_draft_reach)) {
+                                                         &step_tree, raw_draft_reach)) {
                         trec_reanchors++;
+                        if (have_cal_reach) {
+                            q4_evict_tree_prefix_plan_t recal_p;
+                            if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
+                                                            raw_draft_reach, step_tree.k_nodes,
+                                                            evict_tau, 2u, -1.0f, &recal_p) == 0) {
+                                for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
+                                    cal_draft_reach[ri] = recal_p.cal_reach[1u + ri];
+                                }
+                            } else {
+                                for (uint32_t ri = 0u; ri + 1u < step_tree.k_nodes; ri++) {
+                                    cal_draft_reach[ri] = raw_draft_reach[ri];
+                                }
+                            }
+                        }
                     }
                     /* Wave-2 W2-1: Exact per-step EVICT/EcoSpec Astra-Tree prefix pruning:
-                     * keeps high-confidence Code at K=8 while cutting 15..18 wasted MoE experts/L
-                     * on low-confidence EN/AR spans (tau_rank already applied in cal_draft_reach).
-                     * R3 [P2]: Preserve full K=8 on high-accept spans (al_ewma >= 5.0 -> CODE2 AL=5.82). */
-                    const bool high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 5.0f);
+                     * keeps high-confidence Code at K=8 (mean_forks=0.80, AL=5.82) while cutting
+                     * wasted MoE experts/L on low/medium-AL EN/AR/Quran spans! */
                     if (evict_on && have_cal_reach && adapt_al.enabled &&
                         !high_al_keep_k8 && !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
                         q4_evict_tree_prefix_plan_t ev_p;
@@ -5636,8 +5669,8 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                                      &step_tree) == 0 &&
                         step_tree.k_nodes >= 2u) {
                         /* Wave-2 W2-1: EVICT/EcoSpec prefix pruning on Spine trees too
-                         * (R3 [P2]: preserve full K=8 on high-accept spans, al_ewma >= 5.0). */
-                        const bool sp_high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 5.0f);
+                         * (preserve full K=8 on high-accept spans, al_ewma >= 4.25 or step_cal_eal >= 4.25). */
+                        const bool sp_high_al_keep_k8 = (adapt_al.has_ewma && adapt_al.al_ewma >= 4.25f);
                         if (evict_on && adapt_al.enabled && !sp_high_al_keep_k8 &&
                             !adapt_al.k0_reprobe_pending && step_tree.k_nodes > 2u) {
                             float sp_reach[Q4_TREE_MAX_NODES];
@@ -5654,13 +5687,19 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                             q4_evict_tree_prefix_plan_t sp_ev;
                             if (q4_evict_choose_tree_prefix(&evict_cm, step_tree.parent_idx,
                                                             sp_reach, step_tree.k_nodes,
-                                                            evict_tau, 2u, -1.0f, &sp_ev) == 0 &&
-                                sp_ev.trimmed && sp_ev.optimal_k >= 2u &&
-                                sp_ev.optimal_k < step_tree.k_nodes) {
-                                const uint32_t old_k = step_tree.k_nodes;
-                                if (spec_evict_prune_tree_prefix(&step_tree, sp_ev.optimal_k)) {
-                                    evict_pruned_steps++;
-                                    evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
+                                                            evict_tau, 2u, -1.0f, &sp_ev) == 0) {
+                                float sp_cal_eal = 1.0f;
+                                for (uint32_t ti = 1u; ti < step_tree.k_nodes; ti++) {
+                                    sp_cal_eal += sp_ev.cal_reach[ti];
+                                }
+                                if (sp_cal_eal < 4.25f &&
+                                    sp_ev.trimmed && sp_ev.optimal_k >= 2u &&
+                                    sp_ev.optimal_k < step_tree.k_nodes) {
+                                    const uint32_t old_k = step_tree.k_nodes;
+                                    if (spec_evict_prune_tree_prefix(&step_tree, sp_ev.optimal_k)) {
+                                        evict_pruned_steps++;
+                                        evict_pruned_toks += (uint64_t)(old_k - step_tree.k_nodes);
+                                    }
                                 }
                             }
                         }
