@@ -38,6 +38,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_tts_silma.c"
     "${SCRIPT_DIR}/q4_tts_audar.c"
     "${SCRIPT_DIR}/q4_tts_supertonic3.c"
+    "${SCRIPT_DIR}/q4_ar_tts_ctrl.c"
     "${SCRIPT_DIR}/q4_eager_duplex.c"
 )
 

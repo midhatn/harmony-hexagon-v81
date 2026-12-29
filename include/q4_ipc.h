@@ -490,6 +490,7 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_AUD_HYP_ACT_IDLE_MIN        5u /* Enter #2095-safe DCVS/CENG MIN idle (0 HMX power-off calls) */
 #define Q4_AUD_HYP_ACT_TRIGGER_ABORT   6u /* Set < 1 ms barge-in abort flag (immediate TTS/ASR stop) */
 #define Q4_AUD_HYP_ACT_CLEAR_ABORT     7u /* Clear barge-in abort flag */
+#define Q4_AUD_HYP_ACT_DCACHE_INV      8u /* 1-shot CDSP L2 invalidate for newly committed persistent weight bank (aux_vaddr=va, arg[1]=bytes) */
 
 /* Q4_OP_AUDIO_HMX_EXEC desc->op sub-operations */
 #define Q4_AUD_HMX_OP_GEMM             1u /* Y[M, N] = bias + X[M, K] @ W[N, K]^T (HMX/HVX tiled) */
@@ -498,6 +499,10 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_AUD_HMX_OP_MHSA             4u /* O[T, D] = MHSA(Q, K, V, H, HD, scale, causal, optional RoPE) */
 #define Q4_AUD_HMX_OP_SWIGLU           5u /* out[n]  = silu(gate[n]) * up[n] */
 #define Q4_AUD_HMX_OP_LAYERNORM        6u /* Y[R, D] = ((X - mu) / sqrt(var + eps)) * gamma + beta */
+#define Q4_AUD_HMX_OP_GEMM_PRECROT     7u /* Pre-croutonized persistent-weight 8-HVX+HMX GEMM (b_vaddr=q4_audio_precrot_mat_t*) */
+#define Q4_AUD_HMX_OP_ST3_CONVSTACK    8u /* Fused N-layer Supertonic-3 ConvNeXt stack (a_vaddr=q4_audio_st3_convstack_desc_t*) */
+#define Q4_AUD_HMX_OP_ST3_VOCODER      9u /* Fused Supertonic-3 Vocoder: 10L ConvNeXt+BN+head1+PReLU+head2 (a_vaddr=q4_audio_st3_vocoder_desc_t*) */
+#define Q4_AUD_HMX_OP_ST3_VE_STEP     10u /* Fused Supertonic-3 VE Euler CFG step (a_vaddr=q4_audio_st3_ve_step_desc_t*) */
 
 /* Q4_OP_AUDIO_HMX_EXEC desc->flags bitmask */
 #define Q4_AUD_HMX_FLAG_NOP            (1u << 0) /* NOP-padded HMX hazard-check variant */
@@ -506,6 +511,173 @@ Q4_IPC_STATIC_ASSERT(sizeof(q4_kv_paging_desc_t) == 128, "q4_kv_paging_desc_t mu
 #define Q4_AUD_HMX_FLAG_PLANAR         (1u << 3) /* Planar 128B-aligned weight layout */
 #define Q4_AUD_HMX_FLAG_AUTO_LEASE     (1u << 4) /* Acquire/release temporary modality lease around single op */
 #define Q4_AUD_HMX_FLAG_ROPE_NEOX      (1u << 5) /* Apply NeoX RoPE inside MHSA (cos/sin in aux) */
+#define Q4_AUD_HMX_FLAG_IO_COHERENT    (1u << 6) /* Verified hardware IO-coherent DMA-BUF (skip redundant DDR dcache sync) */
+
+#define Q4_AUD_ST3_SUBGRAPH_MAGIC      0x47335453u /* "ST3G" LE */
+#define Q4_AUD_ST3_SUBGRAPH_VERSION    1u
+#define Q4_AUD_ST3_MAX_CONV_LAYERS     32u
+#define Q4_AUD_ST3_MAX_VE_BLOCKS       16u
+
+/* Persistent pre-croutonized HMX matrix descriptor (48 B, LP64/ILP32 identical) */
+typedef struct q4_audio_precrot_mat_s {
+    uint64_t crot_va;    /* @0   2048B-aligned pre-croutonized int8 weights DSP VA */
+    uint64_t bias_va;    /* @8   256B-aligned HMX int32 bias bank DSP VA */
+    uint64_t sc_va;      /* @16  128B-aligned FP32 effective scales DSP VA */
+    uint32_t n;          /* @24  out_features (multiple of 64) */
+    uint32_t k;          /* @28  in_features (multiple of k_chunk) */
+    uint32_t k_chunk;    /* @32  64..1024 (64 for Q8_0_g32) */
+    uint32_t qtype;      /* @36  Q4_AUD_HMX_QT_* */
+    uint64_t f_bias_va;  /* @40  Optional FP32 bias[n] DSP VA (0 if absent) */
+} q4_audio_precrot_mat_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_precrot_mat_t) == 48, "q4_audio_precrot_mat_t must be 48 bytes");
+
+/* Fused Supertonic-3 ConvNeXt layer descriptor (192 B, LP64/ILP32 identical) */
+typedef struct q4_audio_st3_conv_layer_s {
+    uint64_t dw_kc_va;               /* @0   [kernel_k, dim] FP32 128B-aligned */
+    uint64_t dw_b_va;                /* @8   [dim] FP32 128B-aligned */
+    uint64_t norm_w_va;              /* @16  [dim] FP32 128B-aligned */
+    uint64_t norm_b_va;              /* @24  [dim] FP32 128B-aligned */
+    uint64_t gamma_va;               /* @32  [dim] FP32 128B-aligned */
+    q4_audio_precrot_mat_t pw1;      /* @40..87  (48 B) [inter, dim] + pw1_b */
+    q4_audio_precrot_mat_t pw2;      /* @88..135 (48 B) [dim, inter] + pw2_b */
+    uint32_t dim;                    /* @136 channel dim (e.g. 512) */
+    uint32_t inter;                  /* @140 PW hidden dim (e.g. 2048) */
+    uint32_t kernel_k;               /* @144 depthwise tap width (5 or 7) */
+    uint32_t dilation;               /* @148 dilation factor (1..16) */
+    uint32_t flags;                  /* @152 Q4_AUD_HMX_FLAG_CAUSAL | EDGE_PAD */
+    float    ln_eps;                 /* @156 1e-6f */
+    uint32_t reserved[8];            /* @160..191 */
+} q4_audio_st3_conv_layer_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_conv_layer_t) == 192, "q4_audio_st3_conv_layer_t must be 192 bytes");
+
+/* Fused Supertonic-3 ConvNeXt Stack descriptor (64 B, LP64/ILP32 identical) */
+typedef struct q4_audio_st3_convstack_desc_s {
+    uint32_t magic;                  /* @0   Q4_AUD_ST3_SUBGRAPH_MAGIC */
+    uint32_t version;                /* @4   Q4_AUD_ST3_SUBGRAPH_VERSION */
+    uint32_t n_layers;               /* @8   1..32 */
+    uint32_t t_frames;               /* @12  sequence frames T */
+    uint32_t dim;                    /* @16  channel dim */
+    uint32_t inter;                  /* @20  PW hidden dim */
+    uint32_t flags;                  /* @24  Q4_AUD_HMX_FLAG_* */
+    uint32_t reserved0;              /* @28  0 */
+    uint64_t layers_va;              /* @32  q4_audio_st3_conv_layer_t[n_layers] */
+    uint64_t x_inout_va;             /* @40  [T, dim] FP32 in-place */
+    uint64_t tmp_c_va;               /* @48  [T, dim] FP32 scratch */
+    uint64_t tmp_i_va;               /* @56  [T, inter] FP32 scratch */
+} q4_audio_st3_convstack_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_convstack_desc_t) == 64, "q4_audio_st3_convstack_desc_t must be 64 bytes");
+
+/* Fused Supertonic-3 Vocoder Subgraph descriptor (256 B, 1 FastRPC call!) */
+typedef struct q4_audio_st3_vocoder_desc_s {
+    uint32_t magic;                  /* @0   Q4_AUD_ST3_SUBGRAPH_MAGIC */
+    uint32_t version;                /* @4   Q4_AUD_ST3_SUBGRAPH_VERSION */
+    uint32_t t_voc;                  /* @8   T_lat * chunk_compress_factor */
+    uint32_t dim;                    /* @12  512 */
+    uint32_t inter;                  /* @16  2048 */
+    uint32_t n_conv_layers;          /* @20  10 */
+    uint32_t head1_k;                /* @24  3 */
+    uint32_t head_hdim;              /* @28  2048 */
+    uint32_t base_chunk_size;        /* @32  512 */
+    uint32_t flags;                  /* @36  Q4_AUD_HMX_FLAG_* */
+    float    head_prelu;             /* @40  voc_head_prelu */
+    uint32_t reserved0;              /* @44  0 */
+    uint64_t conv_layers_va;         /* @48  q4_audio_st3_conv_layer_t[n_conv_layers] */
+    uint64_t vh_inout_va;            /* @56  [T_voc, dim] FP32 post-embed input (mutated) */
+    uint64_t tmp_c_va;               /* @64  [T_voc, dim] FP32 scratch */
+    uint64_t tmp_i_va;               /* @72  [T_voc, inter] FP32 scratch */
+    uint64_t head1_cols_va;          /* @80  [T_voc, head1_k * dim] FP32 scratch */
+    uint64_t head1_out_va;           /* @88  [T_voc, head_hdim] FP32 scratch */
+    uint64_t pcm_out_va;             /* @96  [T_voc, base_chunk_size] FP32 output */
+    uint64_t bn_sc_va;               /* @104 [dim] FP32 precomputed BN scale */
+    uint64_t bn_sh_va;               /* @112 [dim] FP32 precomputed BN shift */
+    q4_audio_precrot_mat_t head1_w;  /* @120..167 (48 B) [head_hdim, head1_k*dim] + head1_b */
+    q4_audio_precrot_mat_t head2_w;  /* @168..215 (48 B) [base_chunk_size, head_hdim] */
+    uint64_t reserved_u64[5];        /* @216..255 */
+} q4_audio_st3_vocoder_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_vocoder_desc_t) == 256, "q4_audio_st3_vocoder_desc_t must be 256 bytes");
+
+/* Fused Supertonic-3 VE Cross-Attention descriptor (128 B) */
+typedef struct q4_audio_st3_cross_attn_s {
+    q4_audio_precrot_mat_t q_w;      /* @0..47   [units, dim] + q_b */
+    q4_audio_precrot_mat_t o_w;      /* @48..95  [dim, units] + o_b */
+    uint64_t norm_w_va;              /* @96      [dim] post-LN weight */
+    uint64_t norm_b_va;              /* @104     [dim] post-LN bias */
+    uint32_t n_heads;                /* @112     8 (tattn) or 2 (sattn) */
+    uint32_t units;                  /* @116     512 */
+    float    inv_scale;              /* @120     1.0f / 16.0f */
+    float    ln_eps;                 /* @124     1e-6f */
+} q4_audio_st3_cross_attn_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_cross_attn_t) == 128, "q4_audio_st3_cross_attn_t must be 128 bytes");
+
+/* Fused Supertonic-3 VE Super-Block descriptor (320 B) */
+typedef struct q4_audio_st3_ve_block_s {
+    uint64_t conv_layers_va;         /* @0   q4_audio_st3_conv_layer_t[n_c0 + 2]: c0[0..n_c0-1], c1, c2 */
+    uint32_t n_c0;                   /* @8   4 */
+    uint32_t reserved0;              /* @12  0 */
+    uint64_t reserved_va[6];         /* @16..63 */
+    q4_audio_st3_cross_attn_t tattn; /* @64..191  (128 B) */
+    q4_audio_st3_cross_attn_t sattn; /* @192..319 (128 B) */
+} q4_audio_st3_ve_block_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_ve_block_t) == 320, "q4_audio_st3_ve_block_t must be 320 bytes");
+
+/* Precomputed per-block VE K/V pointers (64 B) */
+typedef struct q4_audio_st3_ve_kv_s {
+    uint64_t tk_cond_va;             /* @0  [L_text, tattn_units] */
+    uint64_t tv_cond_va;             /* @8  [L_text, tattn_units] */
+    uint64_t tk_uncond_va;           /* @16 [L_text, tattn_units] */
+    uint64_t tv_uncond_va;           /* @24 [L_text, tattn_units] */
+    uint64_t sk_cond_va;             /* @32 [Tk_style, sattn_units] */
+    uint64_t sv_cond_va;             /* @40 [Tk_style, sattn_units] */
+    uint64_t sk_uncond_va;           /* @48 [Tk_style, sattn_units] */
+    uint64_t sv_uncond_va;           /* @56 [Tk_style, sattn_units] */
+} q4_audio_st3_ve_kv_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_ve_kv_t) == 64, "q4_audio_st3_ve_kv_t must be 64 bytes");
+
+/* Fused Supertonic-3 VE Full Euler CFG Step descriptor (256 B, 1 FastRPC call per step!) */
+typedef struct q4_audio_st3_ve_step_desc_s {
+    uint32_t magic;                  /* @0   Q4_AUD_ST3_SUBGRAPH_MAGIC */
+    uint32_t version;                /* @4   Q4_AUD_ST3_SUBGRAPH_VERSION */
+    uint32_t t_lat;                  /* @8   latent frames T_lat */
+    uint32_t l_text;                 /* @12  text token length L */
+    uint32_t tk_style;               /* @16  style tokens (50) */
+    uint32_t dim;                    /* @20  512 */
+    uint32_t inter;                  /* @24  2048 */
+    uint32_t c_lat;                  /* @28  144 (24 * 6) */
+    uint32_t n_blocks;               /* @32  4 */
+    uint32_t n_last_layers;          /* @36  4 */
+    uint32_t proj_in_qtype;          /* @40  raw qtype of proj_in [dim, c_lat] */
+    uint32_t proj_out_qtype;         /* @44  raw qtype of proj_out [c_lat, dim] */
+    float    dt;                     /* @48  1.0f / total_steps */
+    float    w_cond;                 /* @52  cfg_scale + 1.0f */
+    float    w_uncond;               /* @56  cfg_scale */
+    uint32_t flags;                  /* @60  Q4_AUD_HMX_FLAG_* */
+    uint64_t blocks_va;              /* @64  q4_audio_st3_ve_block_t[n_blocks] */
+    uint64_t last_layers_va;         /* @72  q4_audio_st3_conv_layer_t[n_last_layers] */
+    uint64_t kv_table_va;            /* @80  q4_audio_st3_ve_kv_t[n_blocks] */
+    uint64_t proj_in_w_va;           /* @88  raw Q8_0 [dim, c_lat] */
+    uint64_t proj_out_w_va;          /* @96  raw Q8_0 [c_lat, dim] */
+    uint64_t xt_inout_va;            /* @104 [T_lat, c_lat] FP32 updated in-place */
+    uint64_t h_va;                   /* @112 [T_lat, dim] FP32 scratch */
+    uint64_t tmp_c_va;               /* @120 [T_lat, dim] FP32 scratch */
+    uint64_t tmp_i_va;               /* @128 [T_lat, inter] FP32 scratch */
+    uint64_t q_scratch_va;           /* @136 [T_lat, dim] FP32 scratch */
+    uint64_t ctx_scratch_va;         /* @144 [T_lat, dim] FP32 scratch */
+    uint64_t v_cond_va;              /* @152 [T_lat, c_lat] FP32 scratch */
+    uint64_t v_uncond_va;            /* @160 [T_lat, c_lat] FP32 scratch */
+    uint64_t rope_theta_va;          /* @168 [t_dh / 2] FP32 */
+    uint64_t t_add_va;               /* @176 [n_blocks, dim] FP32 precomputed time_add */
+    uint64_t scores_scratch_va;      /* @184 [n_workers * max(l_text, tk_style)] FP32 scratch */
+    uint64_t reserved_u64[8];        /* @192..255 */
+} q4_audio_st3_ve_step_desc_t;
+
+Q4_IPC_STATIC_ASSERT(sizeof(q4_audio_st3_ve_step_desc_t) == 256, "q4_audio_st3_ve_step_desc_t must be 256 bytes");
 
 typedef struct q4_audio_hmx_op_desc_s {
     uint32_t magic;            /* @0   Q4_AUD_HMX_DESC_MAGIC ("AHMX") */

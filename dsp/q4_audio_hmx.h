@@ -22,6 +22,7 @@
 #define Q4_DSP_AUDIO_HMX_H
 
 #include "q4_cdsp_hypervisor.h"
+#include "../include/q4_ipc.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -270,6 +271,88 @@ int q4_audio_layernorm_exec(q4_cdsp_hypervisor_t *h,
                             uint32_t D,
                             float eps,
                             float *Y);
+
+/* Optional 8-HVX parallel worker pool dispatch hook (binds q4_pool_dispatch on Hexagon
+ * cDSP, or pthread test pool on host; NULL or n_workers <= 1 executes inline).
+ * Rule: worker callbacks execute HVX/scalar work ONLY (never HMX instructions!). */
+typedef void (*q4_audio_work_fn_t)(void *arg, uint32_t worker_id, uint32_t n_workers);
+
+typedef struct q4_audio_pool_s {
+    void     (*dispatch)(void *pool_ctx, q4_audio_work_fn_t fn, void *arg);
+    void      *pool_ctx;
+    uint32_t   n_workers;
+} q4_audio_pool_t;
+
+/* Optional fused post-epilogue activation for pre-croutonized HMX GEMM */
+#define Q4_AUD_HMX_POST_NONE  0u
+#define Q4_AUD_HMX_POST_GELU  1u /* Branchless A&S 7.1.26 fast GELU (|err| < 2e-6, 0 erff calls) */
+#define Q4_AUD_HMX_POST_PRELU 2u /* Negative-slope PReLU (slope passed via post_param) */
+
+/* 1c. 8-HVX parallel pre-croutonized W8A16 Deep-HMX GEMM with optional fused epilogue
+ *     (bias + GELU/PReLU) and m0-outer single-pass activation quantization. */
+int q4_audio_hmx_linear_precrouton_mt(q4_cdsp_hypervisor_t *h,
+                                      const q4_hyp_lease_t *lease,
+                                      const q4_audio_pool_t *pool_opt,
+                                      const q4_audio_hmx_wgt_t *W,
+                                      const float *X,
+                                      uint32_t M,
+                                      const float *bias_opt,
+                                      float *Y,
+                                      uint32_t post_op,
+                                      float post_param,
+                                      int use_nop);
+
+/* 3c. 8-HVX parallel dilated depthwise Conv1d, LayerNorm, and branchless fast GELU. */
+int q4_audio_dwconv1d_dilated_exec_mt(q4_cdsp_hypervisor_t *h,
+                                      const q4_hyp_lease_t *lease,
+                                      const q4_audio_pool_t *pool_opt,
+                                      const float *X,
+                                      const float *W_kd,
+                                      const float *bias_opt,
+                                      uint32_t T,
+                                      uint32_t D,
+                                      uint32_t K_tap,
+                                      uint32_t dilation,
+                                      int causal,
+                                      int edge_pad,
+                                      float *Y);
+
+int q4_audio_layernorm_exec_mt(q4_cdsp_hypervisor_t *h,
+                               const q4_hyp_lease_t *lease,
+                               const q4_audio_pool_t *pool_opt,
+                               const float *X,
+                               const float *weight,
+                               const float *bias_opt,
+                               uint32_t n_rows,
+                               uint32_t D,
+                               float eps,
+                               float *Y);
+
+int q4_audio_gelu_exec_mt(q4_cdsp_hypervisor_t *h,
+                          const q4_hyp_lease_t *lease,
+                          const q4_audio_pool_t *pool_opt,
+                          float *x_inout,
+                          size_t n_elems);
+
+/* 6. Fused Supertonic-3 8-HVX+HMX Subgraph Executors (<= 6 FastRPC calls total!):
+ *    - q4_audio_st3_convstack_exec: N-layer ConvNeXt stack in 1 call
+ *    - q4_audio_st3_vocoder_exec:   10L causal ConvNeXt + BN + causal k=3 head1 + PReLU + head2
+ *    - q4_audio_st3_ve_step_exec:   Full Euler CFG step (cond + uncond + CFG update) in 1 call
+ *    Every executor polls < 1 ms barge-in abort & <= 20 ms cooperative yield between layers. */
+int q4_audio_st3_convstack_exec(q4_cdsp_hypervisor_t *h,
+                                const q4_hyp_lease_t *lease,
+                                const q4_audio_pool_t *pool_opt,
+                                const q4_audio_st3_convstack_desc_t *desc);
+
+int q4_audio_st3_vocoder_exec(q4_cdsp_hypervisor_t *h,
+                              const q4_hyp_lease_t *lease,
+                              const q4_audio_pool_t *pool_opt,
+                              const q4_audio_st3_vocoder_desc_t *desc);
+
+int q4_audio_st3_ve_step_exec(q4_cdsp_hypervisor_t *h,
+                              const q4_hyp_lease_t *lease,
+                              const q4_audio_pool_t *pool_opt,
+                              const q4_audio_st3_ve_step_desc_t *desc);
 
 /* Helper IEEE-754 FP16 <-> FP32 bit-exact conversions (non-FTZ). */
 float    q4_audio_f16_to_f32(uint16_t h);
