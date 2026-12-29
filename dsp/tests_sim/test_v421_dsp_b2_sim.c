@@ -2,8 +2,9 @@
 /* test_v421_dsp_b2_sim.c - Offline Hexagon v79/v81/v85 simulator parity & A/B pcycle suite
  * for Harmony v4.2.1 PR-B2:
  *   1. v79+ Dual-Deep 64C (weight.b:deep) + 4-bank bias hoisting (0-diff vs dual-32C + pcycle A/B)
- *   2. Arbitrary-alignment (off in {0, 4, 16, 64, 124}) torture parity on aligned vmem + valign kernels
- *   3. DMA relaxed-chain / DM2 audit register read probe (under HVX lock)
+ *   2. Multi-M Mx64 edge coverage (M=0, M=1 K=32, M=1/2 K=1536, M=4 K=256/1024/2048) &
+ *      G=64 cross-check against both 4-bank dual_v81 and legacy bank-0 dual_nop_v81
+ *   3. Arbitrary-alignment (off in {0, 4, 16, 64, 124}) torture parity on aligned vmem + valign kernels
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -14,30 +15,11 @@
 #include <hexagon_sim_timer.h>
 #include "q4_dsp_internal.h"
 
-extern void q4_hmx_interleave_wgt_64c_deep_v81(void *dst_il, const void *src_L,
-                                               const void *src_R, uint32_t n_k32_tiles);
-extern void q4_hmx_gemm_64x64_k_u8s8_dual_v81(const void *act, const void *wgt_lr,
-                                              void *out_8k, const void *bias_1k, uint32_t k_dim);
-extern void q4_hmx_gemm_64x64_k_u8s8_dual_nop_v81(const void *act, const void *wgt_lr,
-                                                  void *out_8k, const void *bias_1k, uint32_t k_dim);
-extern void q4_hmx_gemm_64x64_k_u8s8_deep64c_v81(const void *act, const void *wgt_il,
-                                                 void *out_8k, const void *bias_1k, uint32_t k_dim);
-extern void q4_hmx_gemm_64x64_k_u8s8_deep64c_nop_v81(const void *act, const void *wgt_il,
-                                                     void *out_8k, const void *bias_1k, uint32_t k_dim);
-extern void q4_hmx_gemm_Mx64_k_u8s8_deep64c_v81(const void *act, const void *wgt_il,
-                                                void *out_mx8k, const void *bias_1k,
-                                                uint32_t k_dim, uint32_t n_m64);
-extern void q4_hmx_gemm_Mx64_k_u8s8_deep64c_nop_v81(const void *act, const void *wgt_il,
-                                                    void *out_mx8k, const void *bias_1k,
-                                                    uint32_t k_dim, uint32_t n_m64);
 extern void q4_hmx_gemm_64x64_g64_u8s8_dual_v81(const void *act, const void *wgt,
                                                 void *out, const void *bias, uint32_t n_groups);
-extern void q4_hmx_gemm_64x64_g64_u8s8_deep64c_v81(const void *act, const void *wgt_il,
-                                                   void *out, const void *bias, uint32_t n_groups);
-
+extern void q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(const void *act, const void *wgt,
+                                                    void *out, const void *bias, uint32_t n_groups);
 extern void q4_hvx_copy_vecs_v81(void *dst, const void *src, uint32_t n_vecs);
-extern void q4_hmx_quant_act_u8_full_v81(const float *src, uint32_t k, uint8_t *dst,
-                                         float *sx, int32_t *sum_a8, float *l2_a);
 extern void q4_hmx_quant_act_u8_nosum_v81(const float *src, uint32_t k, uint8_t *dst, float *sx);
 extern void q4_hmx_quant_act_u8_given_amax_v81(const float *src, uint32_t k, uint8_t *dst,
                                                float *sx, float amax);
@@ -189,11 +171,69 @@ int main(void) {
                (double)cyc_m_dual / (double)(cyc_m_deep ? cyc_m_deep : 1ULL), (dm1 || dm2) ? 1 : 0);
     }
 
-    /* ---- Test 3: G=64 Dual-Deep 64C vs Dual-32C (n_groups = 4) ---- */
+    /* ---- Test 2b: Mx64 Edge Cases (M=0 no-op, M=1 K=32, M=1/2 K=1536 multi-chunk + tail) ---- */
+    memset(v_out_b, 0x77, 8192u);
+    memset(v_out_n, 0x77, 8192u);
+    q4_hmx_gemm_Mx64_k_u8s8_deep64c_v81(v_act, v_wgt_il, v_out_b, v_bias, 256u, 0u);
+    q4_hmx_gemm_Mx64_k_u8s8_deep64c_nop_v81(v_act, v_wgt_il, v_out_n, v_bias, 256u, 0u);
+    if (memcmp(v_out_b, v_out_n, 8192u) != 0 || v_out_b[0] != 0x77u || v_out_b[8191] != 0x77u) {
+        printf("FAIL Mx64 M=0 guard\n");
+        fails++;
+    }
+    /* K=32 edge: dual_v81 requires K>=64, so compare deep64c/Mx64(K=32) against dual_v81(K=64)
+     * with the second K-tile [32..63] zero-padded (exact mathematical identity!). */
+    memset(v_wgt_rf, 0, 64u * 64u);
+    memcpy(v_wgt_rf + 0u,    v_wgt_lr + 0u,    1024u); /* L k=[0..31], L k=[32..63]=0 */
+    memcpy(v_wgt_rf + 2048u, v_wgt_lr + 1024u, 1024u); /* R k=[0..31], R k=[32..63]=0 */
+    q4_hmx_interleave_wgt_64c_deep_v81(v_wgt_il, v_wgt_lr, v_wgt_lr + 1024u, 1u);
+    memset(v_out_a, 0xAA, 8192u);
+    memset(v_out_b, 0x55, 8192u);
+    memset(v_out_n, 0x33, 8192u);
+    q4_hmx_gemm_64x64_k_u8s8_dual_v81(v_act, v_wgt_rf, v_out_a, v_bias, 64u);
+    q4_hmx_gemm_64x64_k_u8s8_deep64c_v81(v_act, v_wgt_il, v_out_b, v_bias, 32u);
+    if (memcmp(v_out_a, v_out_b, 8192u) != 0) {
+        printf("FAIL deep64c edge K=32\n");
+        fails++;
+    }
+    memset(v_out_b, 0x55, 8192u);
+    q4_hmx_gemm_Mx64_k_u8s8_deep64c_v81(v_act, v_wgt_il, v_out_b, v_bias, 32u, 1u);
+    q4_hmx_gemm_Mx64_k_u8s8_deep64c_nop_v81(v_act, v_wgt_il, v_out_n, v_bias, 32u, 1u);
+    if (memcmp(v_out_a, v_out_b, 8192u) != 0 || memcmp(v_out_b, v_out_n, 8192u) != 0) {
+        printf("FAIL Mx64 edge M=1 K=32\n");
+        fails++;
+    }
+
+    static const uint32_t edge_k[2] = { 1536u, 1536u };
+    static const uint32_t edge_m[2] = { 1u,    2u };
+    for (int ei = 0; ei < 2; ++ei) {
+        const uint32_t K = edge_k[ei];
+        const uint32_t M = edge_m[ei];
+        const uint32_t n_kt = K / 32u;
+        q4_hmx_interleave_wgt_64c_deep_v81(v_wgt_il, v_wgt_lr, v_wgt_lr + n_kt * 1024u, n_kt);
+        memset(v_out_a, 0xAA, (size_t)M * 8192u);
+        memset(v_out_b, 0x55, (size_t)M * 8192u);
+        memset(v_out_n, 0x33, (size_t)M * 8192u);
+        for (uint32_t m = 0u; m < M; ++m) {
+            q4_hmx_gemm_64x64_k_u8s8_dual_v81(v_act + m * K * 64u, v_wgt_lr,
+                                              v_out_a + m * 8192u, v_bias, K);
+        }
+        q4_hmx_gemm_Mx64_k_u8s8_deep64c_v81(v_act, v_wgt_il, v_out_b, v_bias, K, M);
+        q4_hmx_gemm_Mx64_k_u8s8_deep64c_nop_v81(v_act, v_wgt_il, v_out_n, v_bias, K, M);
+        if (memcmp(v_out_a, v_out_b, (size_t)M * 8192u) != 0 ||
+            memcmp(v_out_b, v_out_n, (size_t)M * 8192u) != 0) {
+            printf("FAIL Mx64 edge M=%lu K=%lu\n", (unsigned long)M, (unsigned long)K);
+            fails++;
+        }
+    }
+
+    /* ---- Test 3: G=64 Dual-Deep 64C vs 4-Bank Dual-32C & Legacy Bank-0 Dual-NOP (n_groups = 4) ---- */
     for (uint32_t g = 0u; g < 4u; ++g) {
         const uint8_t *wg = v_wgt_lr + g * 4096u;
         q4_hmx_interleave_wgt_64c_deep_v81(v_wgt_il + g * 4096u, wg, wg + 2048u, 2u);
     }
+    memset(v_out_n, 0x33, 4u * 8192u);
+    q4_hmx_gemm_64x64_g64_u8s8_dual_nop_v81(v_act, v_wgt_lr, v_out_n, v_bias, 4u);
+
     c0 = hexagon_sim_read_pcycles();
     q4_hmx_gemm_64x64_g64_u8s8_dual_v81(v_act, v_wgt_lr, v_out_a, v_bias, 4u);
     c1 = hexagon_sim_read_pcycles();
@@ -205,13 +245,14 @@ int main(void) {
     unsigned long long cyc_g_deep = c1 - c0;
 
     int dg = memcmp(v_out_a, v_out_b, 4u * 8192u);
-    if (dg != 0) {
-        printf("FAIL g64_deep64c diff=%d\n", dg);
+    int dg_nop = memcmp(v_out_n, v_out_b, 4u * 8192u);
+    if (dg != 0 || dg_nop != 0) {
+        printf("FAIL g64_deep64c diff=%d diff_legacy_nop=%d\n", dg, dg_nop);
         fails++;
     }
     printf("[HMX G64 x4]       dual32=%4llu pcyc  deep64c=%4llu pcyc  speedup=%.2fx  diff=%d\n",
            cyc_g_dual, cyc_g_deep,
-           (double)cyc_g_dual / (double)(cyc_g_deep ? cyc_g_deep : 1ULL), dg ? 1 : 0);
+           (double)cyc_g_dual / (double)(cyc_g_deep ? cyc_g_deep : 1ULL), (dg || dg_nop) ? 1 : 0);
 
     /* ---- Test 4: Arbitrary-Alignment Torture on Upgraded Aligned vmem+valign Kernels ---- */
     static float   fbuf[1024 + 64]  __attribute__((aligned(128)));
