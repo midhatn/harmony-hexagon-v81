@@ -2695,6 +2695,33 @@ void     q4_hmx_gemm_64x64_g64_u8s8_deep64c_v81(const void *act_vtcm,
                                                 void *out_vtcm,
                                                 const void *bias_vtcm,
                                                 uint32_t n_groups);
+/* v4.2.1 Wave-2 (W2-4A): Zero-copy Dual-Deep 64C packers, fused PLAIN8 packer, strided Mx64. */
+void     q4_hmx_pack_wgt_32x64_s8_acc_deep64c_v81(const int8_t *src_32x64_128b,
+                                                  void *dst_deep64c_128b,
+                                                  int32_t *sum_32_inout,
+                                                  uint32_t *l1_32_inout);
+void     q4_hmx_pack_wgt_plain8_32x128_s8_acc_v81(const uint8_t *src_32x128_128b,
+                                                  uint32_t row_stride_bytes,
+                                                  void *dst_4k_128b,
+                                                  int32_t *sum_32_inout,
+                                                  uint32_t *l1_32_inout);
+void     q4_hmx_pack_wgt_plain8_32x128_s8_acc_deep64c_v81(const uint8_t *src_32x128_128b,
+                                                          uint32_t row_stride_bytes,
+                                                          void *dst_deep64c_128b,
+                                                          int32_t *sum_32_inout,
+                                                          uint32_t *l1_32_inout);
+void     q4_hmx_gemm_Mx64_k_u8s8_deep64c_strided_v81(const void *act_Mx64xK_u8_vtcm,
+                                                     const void *wgt_il_Kx64_s8_vtcm,
+                                                     void *out_M_strided_vtcm,
+                                                     const void *bias_1k_vtcm,
+                                                     uint32_t k_dim,
+                                                     uint32_t n_m64_and_ostride8k);
+void     q4_hmx_gemm_Mx64_k_u8s8_deep64c_strided_nop_v81(const void *act_Mx64xK_u8_vtcm,
+                                                         const void *wgt_il_Kx64_s8_vtcm,
+                                                         void *out_M_strided_vtcm,
+                                                         const void *bias_1k_vtcm,
+                                                         uint32_t k_dim,
+                                                         uint32_t n_m64_and_ostride8k);
 void     q4_hmx_fill_i8_bias_hilo_f32sc_v81(uint32_t *dst_512b, const int32_t *sum_w_32,
                                             const uint32_t *l1_w_32, float *sc_eff_32,
                                             const float *sc_f32_32);
