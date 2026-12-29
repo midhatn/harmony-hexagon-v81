@@ -6124,6 +6124,7 @@ int                       q4_http_shred_kv_aead(q4_http_server_t *srv,
                                                 const char *reason,
                                                 bool rearm_fresh_session,
                                                 uint64_t *out_elapsed_ns_opt);
+/* Quiescent/test-only accessor: never dereference across concurrent /api/trim or apply_v42_bridge_cfg. */
 struct q4_kv_aead_session *q4_http_get_kv_aead(q4_http_server_t *srv);
 
 /* #260: helper exposed for unit-testing OpenAI multimodal content[] JSON extraction */

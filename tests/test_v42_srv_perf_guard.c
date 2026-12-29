@@ -817,14 +817,14 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
           cfg.hkv_drift_tau >= 0.549f && !cfg.kv_aead_enabled && !cfg.strict_fastpath,
           "M2 R=1 + stagger=0 + AEAD=0 + NaN tau sanitized fail-closed");
 
-    /* 2. Stopped telemetry (srv==NULL, eng==NULL) returns valid Standby JSON */
+    /* 2. Stopped telemetry (srv==NULL, eng==NULL) returns valid Standby JSON (empty pillar!) */
     char tbuf[4096];
     int tn0 = q4_http_format_telemetry_json(NULL, NULL, "", tbuf, sizeof(tbuf));
     CHECK(tn0 > 0 && strstr(tbuf, "\"q4_perf_line\":\"\"") != NULL &&
-          strstr(tbuf, "\"q4_perf\":{\"pillar\":\"llm\"") != NULL &&
+          strstr(tbuf, "\"q4_perf\":{\"pillar\":\"\",\"strict\":") != NULL &&
           strstr(tbuf, "\"hkv_policy\":{\"refresh_interval\":8") != NULL &&
           strstr(tbuf, "\"kv_aead\":{\"enabled\":true") != NULL,
-          "M2 stopped telemetry emits standby q4_perf_line + structured q4_perf + hkv_policy + kv_aead");
+          "M2 stopped telemetry emits standby q4_perf_line + empty q4_perf.pillar + hkv_policy + kv_aead");
 
     /* 3. Live loopback HTTP server with explicit M2 config: GET /health + POST /api/trim shred */
     q4_engine_config_t ecfg;
@@ -933,10 +933,31 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
           "M2 native_stop permanent crypto-shred succeeds");
     CHECK(q4_kv_aead_session_is_shredded(q4_http_get_kv_aead(srv)),
           "M2 AEAD session stays permanently shredded after native_stop");
+    /* Repeated no-op shred on already-shredded session MUST NOT double-count or overwrite reason */
+    CHECK(q4_http_shred_kv_aead(srv, "http_destroy", false, NULL) == 0,
+          "M2 repeated shred on already-shredded session is idempotent no-op");
     int tn1 = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
     CHECK(tn1 > 0 && strstr(tbuf, "\"shredded\":true,\"shred_events\":3") != NULL &&
           strstr(tbuf, "\"last_shred_reason\":\"native_stop\"") != NULL,
-          "M2 telemetry reflects permanent native_stop shred state and event count");
+          "M2 telemetry reflects permanent native_stop shred state, count=3, and preserved reason");
+
+    /* Disable AEAD -> POST /api/trim critical MUST report kv_aead_shredded=false (no false positive!) */
+    q4_http_v42_bridge_cfg_t off_cfg = live_cfg;
+    off_cfg.kv_aead_enabled = false;
+    q4_http_apply_v42_bridge_cfg(srv, &off_cfg);
+    {
+        const char *body = "{\"level\":\"critical\"}";
+        char req[512];
+        int n = snprintf(req, sizeof(req),
+                         "POST /api/trim HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         (unsigned)port, strlen(body), body);
+        int got = http_raw_exchange(port, req, (size_t)n, resp, sizeof(resp));
+        CHECK(got > 0 && strstr(resp, "200 OK") != NULL &&
+              strstr(resp, "\"kv_aead_shredded\":false") != NULL &&
+              strstr(resp, "\"kv_aead_shred_events\":3") != NULL,
+              "M2 POST /api/trim with AEAD disabled reports kv_aead_shredded=false and unchanged events=3");
+    }
 
     q4_http_stop(srv);
     pthread_join(srv_th, NULL);

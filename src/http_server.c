@@ -2291,14 +2291,18 @@ int q4_http_shred_kv_aead(q4_http_server_t *srv,
     uint64_t elapsed_ns = 0ULL;
     int rc = 0;
     if (srv->kv_aead) {
-        int src = q4_kv_aead_session_shred(srv->kv_aead);
-        q4_kv_aead_stats_t ast;
-        q4_kv_aead_session_get_stats(srv->kv_aead, &ast);
-        elapsed_ns = ast.shred_elapsed_ns;
-        srv->kv_aead_shred_events++;
-        srv->kv_aead_last_shred_ns = elapsed_ns;
-        memcpy(srv->kv_aead_last_shred_reason, clean_reason, sizeof(clean_reason));
-        if (src != Q4_AEAD_OK) rc = -1;
+        if (!q4_kv_aead_session_is_shredded(srv->kv_aead)) {
+            int src = q4_kv_aead_session_shred(srv->kv_aead);
+            q4_kv_aead_stats_t ast;
+            q4_kv_aead_session_get_stats(srv->kv_aead, &ast);
+            elapsed_ns = ast.shred_elapsed_ns;
+            srv->kv_aead_shred_events++;
+            srv->kv_aead_last_shred_ns = elapsed_ns;
+            memcpy(srv->kv_aead_last_shred_reason, clean_reason, sizeof(clean_reason));
+            if (src != Q4_AEAD_OK) rc = -1;
+        } else {
+            elapsed_ns = srv->kv_aead_last_shred_ns;
+        }
         if (rearm_fresh_session && srv->v42_cfg.kv_aead_enabled) {
             q4_kv_aead_session_destroy(srv->kv_aead);
             srv->kv_aead = q4_kv_aead_session_create();
@@ -6165,10 +6169,13 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         uint64_t kv_aead_shred_events = 0ULL;
         if (trim_level == Q4_TRIM_CRITICAL || req_shred_aead) {
             const char *sreason = req_shred_reason[0] ? req_shred_reason : "trim_critical";
+            pthread_mutex_lock(&srv->aead_mu);
+            const uint64_t events_before = srv->kv_aead_shred_events;
+            pthread_mutex_unlock(&srv->aead_mu);
             if (q4_http_shred_kv_aead(srv, sreason, true, &kv_aead_shred_ns) == 0) {
                 pthread_mutex_lock(&srv->aead_mu);
                 kv_aead_shred_events = srv->kv_aead_shred_events;
-                kv_aead_shredded = (kv_aead_shred_events > 0ULL);
+                kv_aead_shredded = (kv_aead_shred_events > events_before);
                 pthread_mutex_unlock(&srv->aead_mu);
             }
         }
@@ -6192,7 +6199,11 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
                           (unsigned long long)kv_aead_shred_ns,
                           (unsigned long long)kv_aead_shred_events,
                           tr.elapsed_ms);
-        send_http_resp(fd, 200, "OK", "application/json", tjson, (tn > 0) ? (size_t)tn : 0u);
+        size_t tlen = 0u;
+        if (tn > 0) {
+            tlen = ((size_t)tn < sizeof(tjson)) ? (size_t)tn : (sizeof(tjson) - 1u);
+        }
+        send_http_resp(fd, 200, "OK", "application/json", tjson, tlen);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/harmony/shrink") == 0 || strcmp(path, "/v1/harmony/reclaim") == 0)) {
         bool is_reclaim = (strcmp(path, "/v1/harmony/reclaim") == 0);
@@ -7585,7 +7596,8 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
 
     sbuf_puts(&b, ",\"q4_perf_line\":");
     sbuf_json_str(&b, perf_line, strlen(perf_line));
-    sbuf_puts(&b, ",\"q4_perf\":{\"pillar\":\"llm\",\"strict\":");
+    sbuf_puts(&b, have_live_perf ? ",\"q4_perf\":{\"pillar\":\"llm\",\"strict\":"
+                                 : ",\"q4_perf\":{\"pillar\":\"\",\"strict\":");
     sbuf_puts(&b, ps.strict_fastpath ? "true" : "false");
     sbuf_puts(&b, ",\"warn\":");
     sbuf_puts(&b, perf_warn ? "true" : "false");
