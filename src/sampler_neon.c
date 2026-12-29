@@ -785,11 +785,11 @@ double q4_sampler_neon_softmax_sum_f64(const float *logits,
             float32x4_t v2 = vld1q_f32(logits + i + 8u);
             float32x4_t v3 = vld1q_f32(logits + i + 12u);
             float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
-            if (vmaxvq_u32(vcgtq_f32(mall, vminv)) == 0u) continue;
+            if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
             for (size_t j = 0u; j < 16u; j++) {
                 int32_t id = (int32_t)(i + j);
                 float v = logits[id];
-                if (isnan(v) || v <= min_v) continue;
+                if (isnan(v) || v < min_v) continue;
                 if (has_pen && pen_table_contains(&pt, id)) continue;
                 float z = (v - max_l) * inv_t;
                 if (z > -88.0f) sum += (double)expf(z);
@@ -800,7 +800,7 @@ double q4_sampler_neon_softmax_sum_f64(const float *logits,
     for (; i < vocab; i++) {
         int32_t id = (int32_t)i;
         float v = logits[i];
-        if (isnan(v) || v <= min_v) continue;
+        if (isnan(v) || v < min_v) continue;
         if (has_pen && pen_table_contains(&pt, id)) continue;
         float z = (v - max_l) * inv_t;
         if (z > -88.0f) sum += (double)expf(z);
@@ -808,7 +808,7 @@ double q4_sampler_neon_softmax_sum_f64(const float *logits,
     if (has_pen) {
         for (size_t j = 0u; j < pt.n_uniq; j++) {
             float v = pt.vals[j];
-            if (isnan(v) || v <= min_v) continue;
+            if (isnan(v) || v < min_v) continue;
             float z = (v - max_l) * inv_t;
             if (z > -88.0f) sum += (double)expf(z);
         }
@@ -838,6 +838,7 @@ int32_t q4_sampler_neon_sample_nosort(const float *logits,
     const double target = (double)u_draw * z_sum;
     double  cum     = 0.0;
     int32_t last_nz = 0;
+    bool    has_nz  = false;
     size_t  i       = 0u;
 
 #if Q4_HAVE_SAMPLER_NEON
@@ -846,7 +847,7 @@ int32_t q4_sampler_neon_sample_nosort(const float *logits,
         for (size_t j = 0u; j < pt.n_uniq; j++) {
             float pv = pt.vals[j];
             float rv = logits[pt.ids[j]];
-            if (!isnan(pv) && pv > min_v && (isnan(rv) || rv <= min_v)) {
+            if (!isnan(pv) && pv >= min_v && (isnan(rv) || rv < min_v)) {
                 any_pen_boost = true;
                 break;
             }
@@ -860,16 +861,17 @@ int32_t q4_sampler_neon_sample_nosort(const float *logits,
             float32x4_t v2 = vld1q_f32(logits + i + 8u);
             float32x4_t v3 = vld1q_f32(logits + i + 12u);
             float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
-            if (vmaxvq_u32(vcgtq_f32(mall, vminv)) == 0u) continue;
+            if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
             for (size_t j = 0u; j < 16u; j++) {
                 int32_t id = (int32_t)(i + j);
                 float v = has_pen ? pen_table_lookup_val(&pt, id, logits[id]) : logits[id];
-                if (isnan(v) || v <= min_v) continue;
+                if (isnan(v) || v < min_v) continue;
                 float z = (v - max_l) * inv_t;
                 if (z > -88.0f) {
                     float e = expf(z);
                     if (e > 0.0f) {
                         last_nz = id;
+                        has_nz  = true;
                         cum += (double)e;
                         if (target < cum) return id;
                     }
@@ -881,16 +883,22 @@ int32_t q4_sampler_neon_sample_nosort(const float *logits,
     for (; i < vocab; i++) {
         int32_t id = (int32_t)i;
         float v = has_pen ? pen_table_lookup_val(&pt, id, logits[id]) : logits[id];
-        if (isnan(v) || v <= min_v) continue;
+        if (isnan(v) || v < min_v) continue;
         float z = (v - max_l) * inv_t;
         if (z > -88.0f) {
             float e = expf(z);
             if (e > 0.0f) {
                 last_nz = id;
+                has_nz  = true;
                 cum += (double)e;
                 if (target < cum) return id;
             }
         }
+    }
+    if (!has_nz) {
+        return has_pen
+             ? q4_sampler_neon_argmax_penalized(logits, vocab, pcfg, recent, n_recent)
+             : q4_sampler_neon_argmax(logits, vocab);
     }
     return last_nz;
 }
@@ -941,11 +949,11 @@ int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
             float32x4_t v2 = vld1q_f32(logits + i + 8u);
             float32x4_t v3 = vld1q_f32(logits + i + 12u);
             float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
-            if (vmaxvq_u32(vcgtq_f32(mall, vminv)) == 0u) continue;
+            if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
             for (size_t j = 0u; j < 16u; j++) {
                 int32_t id = (int32_t)(i + j);
                 float v = logits[id];
-                if (isnan(v) || v <= min_v) continue;
+                if (isnan(v) || v < min_v) continue;
                 if (has_pen && pen_table_contains(&pt, id)) continue;
                 float z = (v - max_l) * inv_t;
                 if (z > -88.0f) {
@@ -966,7 +974,7 @@ int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
     for (; i < vocab; i++) {
         int32_t id = (int32_t)i;
         float v = logits[i];
-        if (isnan(v) || v <= min_v) continue;
+        if (isnan(v) || v < min_v) continue;
         if (has_pen && pen_table_contains(&pt, id)) continue;
         float z = (v - max_l) * inv_t;
         if (z > -88.0f) {
@@ -984,7 +992,7 @@ int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
     if (has_pen) {
         for (size_t j = 0u; j < pt.n_uniq; j++) {
             float v = pt.vals[j];
-            if (isnan(v) || v <= min_v) continue;
+            if (isnan(v) || v < min_v) continue;
             float z = (v - max_l) * inv_t;
             if (z > -88.0f) {
                 float e = expf(z);
@@ -999,6 +1007,11 @@ int32_t q4_sampler_neon_sample_coupled_nosort(const float *logits,
                 }
             }
         }
+    }
+    if (!found) {
+        best_id = has_pen
+                ? q4_sampler_neon_argmax_penalized(logits, vocab, pcfg, recent, n_recent)
+                : q4_sampler_neon_argmax(logits, vocab);
     }
     return best_id;
 }
@@ -1034,11 +1047,11 @@ void q4_sampler_neon_build_probs_nosort(const float *logits,
             float32x4_t v2 = vld1q_f32(logits + i + 8u);
             float32x4_t v3 = vld1q_f32(logits + i + 12u);
             float32x4_t mall = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
-            if (vmaxvq_u32(vcgtq_f32(mall, vminv)) == 0u) continue;
+            if (vmaxvq_u32(vcgeq_f32(mall, vminv)) == 0u) continue;
             for (size_t j = 0u; j < 16u; j++) {
                 int32_t id = (int32_t)(i + j);
                 float v = logits[id];
-                if (isnan(v) || v <= min_v) continue;
+                if (isnan(v) || v < min_v) continue;
                 if (has_pen && pen_table_contains(&pt, id)) continue;
                 float z = (v - max_l) * inv_t;
                 if (z > -88.0f) out_probs[id] = expf(z) * inv_sum;
@@ -1049,7 +1062,7 @@ void q4_sampler_neon_build_probs_nosort(const float *logits,
     for (; i < vocab; i++) {
         int32_t id = (int32_t)i;
         float v = logits[i];
-        if (isnan(v) || v <= min_v) continue;
+        if (isnan(v) || v < min_v) continue;
         if (has_pen && pen_table_contains(&pt, id)) continue;
         float z = (v - max_l) * inv_t;
         if (z > -88.0f) out_probs[id] = expf(z) * inv_sum;
@@ -1057,7 +1070,7 @@ void q4_sampler_neon_build_probs_nosort(const float *logits,
     if (has_pen) {
         for (size_t j = 0u; j < pt.n_uniq; j++) {
             float v = pt.vals[j];
-            if (isnan(v) || v <= min_v) continue;
+            if (isnan(v) || v < min_v) continue;
             float z = (v - max_l) * inv_t;
             if (z > -88.0f) out_probs[pt.ids[j]] = expf(z) * inv_sum;
         }

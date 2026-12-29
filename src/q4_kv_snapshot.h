@@ -238,6 +238,10 @@ q4_kv_snapshot_store_t *q4_kv_snapshot_open_v41(const char *dir_path,
 
 void q4_kv_snapshot_close(q4_kv_snapshot_store_t *store);
 
+/* Attach/detach optional zero-link-dependency ephemeral AEAD hooks for at-rest .q4ks sealing. */
+void q4_kv_snapshot_set_aead_hooks(q4_kv_snapshot_store_t *store,
+                                   const q4_aead_file_hooks_t *hooks_opt);
+
 /* Atomic save (tmp -> fsync -> rename -> dir fsync) with LRU byte-cap eviction.
  * Returns 0 on success, -1 on error (never leaves partial files behind). */
 int q4_kv_snapshot_save(q4_kv_snapshot_store_t *store,

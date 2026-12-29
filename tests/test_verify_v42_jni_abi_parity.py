@@ -462,6 +462,186 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             self.assertIn("use_after_deallocframe", joined)
             self.assertIn("4096B", joined)
 
+    def test_16_strict_env_contract_standalone_include_comments_and_missing_both(self) -> None:
+        """[#326-5.1] --strict-env-contract runs standalone, strips comments, scans include/, fails on missing_both & engine-only."""
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            # Standalone --strict-env-contract WITHOUT --check-env-contract MUST run and fail on unwired vars!
+            rc_missing = vabi.main([
+                "--engine-root", str(eng),
+                "--android-root", str(andr),
+                "--strict-env-contract",
+            ])
+            self.assertEqual(rc_missing, 1)
+
+            # Comments containing env-var names MUST be ignored; include/*.h MUST be scanned!
+            all_vars = [v for vs in vabi.V42_ENV_CONTRACT.values() for v in vs]
+            _write(
+                eng / "include/v42_env_keys.h",
+                "\n".join(f'static const char *k_{i} = "{v}";' for i, v in enumerate(all_vars)) + "\n",
+            )
+            # Comment out the last variable in Android -> MUST STILL FAIL strict check (engine-only)!
+            _write(
+                andr / "app/src/main/java/com/harmony/qwen4/service/AllEnvs.kt",
+                "\n".join(
+                    (f'// val k{i} = "{v}"' if i == len(all_vars) - 1 else f'val k{i} = "{v}"')
+                    for i, v in enumerate(all_vars)
+                ) + "\n",
+            )
+            r_commented = vabi.check_env_contract(eng, andr, strict=True)
+            self.assertFalse(r_commented.passed)
+            self.assertTrue(
+                any(all_vars[-1] in f and "read in Engine, NOT set in Android" in f for f in r_commented.failures),
+                r_commented.failures,
+            )
+
+            # Uncomment all vars -> strict passes 100% (proving include/ was scanned!).
+            _write(
+                andr / "app/src/main/java/com/harmony/qwen4/service/AllEnvs.kt",
+                "\n".join(f'val k{i} = "{v}"' for i, v in enumerate(all_vars)) + "\n",
+            )
+            rc_ok = vabi.main([
+                "--engine-root", str(eng),
+                "--android-root", str(andr),
+                "--strict-env-contract",
+            ])
+            self.assertEqual(rc_ok, 0)
+
+    def test_17_section_stripped_elf_uses_pt_dynamic_and_fails_closed_without_dynamic(self) -> None:
+        """[#326-5.2] Stripped ELFs (e_shnum=0) parse PT_DYNAMIC cleanly and fail closed when PT_DYNAMIC is absent."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            spec = vabi.JNI_BRIDGE_SPECS[0]
+            exp_java = {f"{spec.jni_symbol_prefix}nativePing"}
+
+            # 1) Valid section-stripped ELF64 with PT_DYNAMIC + DT_HASH passes!
+            stripped_ok = tmp / "stripped_ok.so"
+            stripped_ok.write_bytes(
+                vabi.build_synthetic_elf64_arm64(
+                    soname=spec.so_filename,
+                    exported_syms=[f"{spec.jni_symbol_prefix}nativePing", "JNI_OnLoad", "JNI_OnUnload"],
+                    strip_sections=True,
+                )
+            )
+            r_ok = vabi.audit_arm64_jni_so(spec, stripped_ok, exp_java, nm_bin=None)
+            self.assertTrue(r_ok.passed, r_ok.failures)
+
+            # 2) Section-stripped ELF64 with vendor DT_NEEDED caught via PT_DYNAMIC!
+            stripped_vendor = tmp / "stripped_vendor.so"
+            stripped_vendor.write_bytes(
+                vabi.build_synthetic_elf64_arm64(
+                    soname=spec.so_filename,
+                    exported_syms=[f"{spec.jni_symbol_prefix}nativePing", "JNI_OnLoad", "JNI_OnUnload"],
+                    needed=("libc.so", "libcdsprpc.so"),
+                    strip_sections=True,
+                )
+            )
+            r_v = vabi.audit_arm64_jni_so(spec, stripped_vendor, exp_java, nm_bin=None)
+            self.assertFalse(r_v.passed)
+            self.assertTrue(any("libcdsprpc.so" in f for f in r_v.failures), r_v.failures)
+
+            # 3) Section-stripped ELF64 with NO PT_DYNAMIC MUST fail closed!
+            stripped_nodyn = tmp / "stripped_nodyn.so"
+            stripped_nodyn.write_bytes(
+                vabi.build_synthetic_elf64_arm64(
+                    soname=spec.so_filename,
+                    exported_syms=[f"{spec.jni_symbol_prefix}nativePing", "JNI_OnLoad", "JNI_OnUnload"],
+                    strip_sections=True,
+                    omit_pt_dynamic=True,
+                )
+            )
+            r_nd = vabi.audit_arm64_jni_so(spec, stripped_nodyn, exp_java, nm_bin=None)
+            self.assertFalse(r_nd.passed)
+            self.assertTrue(any("missing dynamic table" in f for f in r_nd.failures), r_nd.failures)
+
+            # 4) Section-stripped ELF32 Hexagon: PT_DYNAMIC catches DT_NEEDED; omitting PT_DYNAMIC fails closed!
+            dspec = vabi.DSP_SKEL_SPECS[0]
+            dsp_ok = tmp / "dsp_stripped_ok.so"
+            dsp_ok.write_bytes(vabi.build_synthetic_elf32_hexagon(e_flags=0x81, needed=(), strip_sections=True))
+            self.assertTrue(vabi.audit_hexagon_dsp_so(dspec, dsp_ok).passed)
+
+            dsp_bad = tmp / "dsp_stripped_needed.so"
+            dsp_bad.write_bytes(vabi.build_synthetic_elf32_hexagon(e_flags=0x81, needed=("libc.so",), strip_sections=True))
+            r_db = vabi.audit_hexagon_dsp_so(dspec, dsp_bad)
+            self.assertFalse(r_db.passed)
+            self.assertTrue(any("0 DT_NEEDED" in f for f in r_db.failures), r_db.failures)
+
+            dsp_nodyn = tmp / "dsp_stripped_nodyn.so"
+            dsp_nodyn.write_bytes(
+                vabi.build_synthetic_elf32_hexagon(e_flags=0x81, needed=(), strip_sections=True, omit_pt_dynamic=True)
+            )
+            r_dn = vabi.audit_hexagon_dsp_so(dspec, dsp_nodyn)
+            self.assertFalse(r_dn.passed)
+            self.assertTrue(any("missing dynamic table" in f for f in r_dn.failures), r_dn.failures)
+
+    def test_18_forbids_bare_star_wildcard_in_map_global(self) -> None:
+        """[#326-5.3] Bare '*' in version script global: MUST fail closed in both cross-repo and engine-only modes."""
+        with tempfile.TemporaryDirectory() as td:
+            eng, andr, _ = _build_full_synthetic_repos(Path(td), stage_all_12=False)
+            _write(eng / "src/harmony_jni.map", "{\n  global:\n    *;\n  local:\n    *;\n};\n")
+            results, _ = vabi.check_static_jni_3way_parity(eng, andr)
+            eng_res = [r for r in results if r.name == "jni_3way:harmony_engine"][0]
+            self.assertFalse(eng_res.passed)
+            self.assertTrue(any("bare '*'" in f for f in eng_res.failures), eng_res.failures)
+            self.assertEqual(vabi.main(["--engine-root", str(eng)]), 1)
+
+    def test_19_16kb_pt_load_multiples_and_offset_vaddr_congruence(self) -> None:
+        """[#326-5.4] Accept 0x10000 (64KB multiple of 16KB), reject non-multiples & p_offset % 16K != p_vaddr % 16K."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            spec = vabi.JNI_BRIDGE_SPECS[0]
+            exp_java = {f"{spec.jni_symbol_prefix}nativePing"}
+            syms = [f"{spec.jni_symbol_prefix}nativePing", "JNI_OnLoad", "JNI_OnUnload"]
+
+            # 0x10000 (64KB) with congruent offset/vaddr passes!
+            so_64k = tmp / "ok_64k.so"
+            so_64k.write_bytes(vabi.build_synthetic_elf64_arm64(spec.so_filename, syms, pt_load_align=0x10000))
+            self.assertTrue(vabi.audit_arm64_jni_so(spec, so_64k, exp_java, nm_bin=None).passed)
+
+            # 0x6000 (not a multiple of 0x4000) fails!
+            so_24k = tmp / "bad_24k.so"
+            so_24k.write_bytes(vabi.build_synthetic_elf64_arm64(spec.so_filename, syms, pt_load_align=0x6000))
+            r_24k = vabi.audit_arm64_jni_so(spec, so_24k, exp_java, nm_bin=None)
+            self.assertFalse(r_24k.passed)
+            self.assertTrue(any("Non-16KB PT_LOAD alignment" in f for f in r_24k.failures), r_24k.failures)
+
+            # p_align=0x4000 but p_offset=0, p_vaddr=0x1000 (non-congruent mod 16KB!) MUST fail!
+            so_incong = tmp / "bad_congruence.so"
+            so_incong.write_bytes(
+                vabi.build_synthetic_elf64_arm64(
+                    spec.so_filename, syms, pt_load_align=0x4000, pt_load_offset=0, pt_load_vaddr=0x1000
+                )
+            )
+            r_ic = vabi.audit_arm64_jni_so(spec, so_incong, exp_java, nm_bin=None)
+            self.assertFalse(r_ic.passed)
+            self.assertTrue(any("congruence mismatch" in f for f in r_ic.failures), r_ic.failures)
+
+    def test_20_kotlin_external_modifiers_and_braceless_class_pending_scope_reset(self) -> None:
+        """[#326-5.5] Modifier-tolerant `external` parsing + brace-less class does not hijack following scope."""
+        with tempfile.TemporaryDirectory() as td:
+            andr = Path(td)
+            kt = andr / "app/src/main/java/com/harmony/qwen4/demo/ModNative.kt"
+            _write(
+                kt,
+                'package com.harmony.qwen4.demo\n'
+                'data class PlainDto(val x: Int, val y: String)\n'
+                'object ModNative {\n'
+                '    private const val LIB = "harmony_mod"\n'
+                '    init { System.loadLibrary(LIB) }\n'
+                '    data class InnerDto(val id: Long)\n'
+                '    @JvmStatic external synchronized fun nativeSync(a: Int): Long\n'
+                '    external private fun nativePriv(s: String?): Boolean\n'
+                '}\n',
+            )
+            by_lib, errs = vabi.discover_android_kotlin_bridges(andr)
+            self.assertEqual(errs, [])
+            self.assertIn("harmony_mod", by_lib)
+            syms = {m.symbol: m for m in by_lib["harmony_mod"]["methods"]}
+            self.assertIn("Java_com_harmony_qwen4_demo_ModNative_nativeSync", syms)
+            self.assertIn("Java_com_harmony_qwen4_demo_ModNative_nativePriv", syms)
+            self.assertEqual(syms["Java_com_harmony_qwen4_demo_ModNative_nativeSync"].return_jni_type, "jlong")
+            self.assertEqual(syms["Java_com_harmony_qwen4_demo_ModNative_nativePriv"].param_jni_types, ("jstring",))
+
 
 if __name__ == "__main__":
     unittest.main()

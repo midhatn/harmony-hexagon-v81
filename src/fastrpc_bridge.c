@@ -46,6 +46,10 @@ extern int q4_engram_bind_adpf(q4_engram_ctx_t *ctx, q4_adpf_hint_t *adpf);
 #include "q4_spherical_ivf.h"
 #include "q4_kv_snapshot.h"
 #include "kv_spill.h"
+#include "q4_kv_aead.h"
+
+static _Atomic uint64_t g_fitq_rot_in_rejects    = 0ULL;
+static _Atomic uint64_t g_dmabuf_sync_fallbacks  = 0ULL;
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1192,6 +1196,7 @@ int q4_host_fitq_validate_hdr(const q4_fitq_mat_hdr_t *hdr,
     if (hdr->rot_in > 1u) {
         if ((hdr->rot_in & (hdr->rot_in - 1u)) != 0u ||
             hdr->rot_in > hdr->n_cols || (hdr->n_cols % hdr->rot_in) != 0u) {
+            atomic_fetch_add_explicit(&g_fitq_rot_in_rejects, 1ULL, memory_order_relaxed);
             return Q4_ERR_INVALID_ARG;
         }
     }
@@ -1302,6 +1307,7 @@ int q4_host_fitq2_validate_hdr(const q4_fitq2_mat_hdr_t *hdr,
     if (hdr->rot_in > 1u) {
         if ((hdr->rot_in & (hdr->rot_in - 1u)) != 0u ||
             hdr->rot_in > hdr->n_cols || (hdr->n_cols % hdr->rot_in) != 0u) {
+            atomic_fetch_add_explicit(&g_fitq_rot_in_rejects, 1ULL, memory_order_relaxed);
             return Q4_ERR_INVALID_ARG;
         }
     }
@@ -1590,10 +1596,12 @@ int q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t c
         return -1;
     }
 
+    const double ping_rtt = (isfinite(r->ping_rtt_ms) && r->ping_rtt_ms >= 0.0) ? r->ping_rtt_ms : 0.0;
     int n2 = snprintf(tmp, sizeof(tmp),
                       ",\"has_cdsprpc\":%s,\"dsp_device_present\":%s,\"dsp_skel_found\":%s,"
                       "\"unsigned_pd_ok\":%s,\"ping_ok\":%s,\"vtcm_mb\":%.2f,\"dma40_ok\":%s,"
-                      "\"mem_total_mb\":%.1f,\"mem_avail_mb\":%.1f,\"swap_total_mb\":%.1f",
+                      "\"mem_total_mb\":%.1f,\"mem_avail_mb\":%.1f,\"swap_total_mb\":%.1f,"
+                      "\"ping_rtt_ms\":%.3f",
                       r->has_cdsprpc ? "true" : "false",
                       r->dsp_device_present ? "true" : "false",
                       r->dsp_skel_found ? "true" : "false",
@@ -1603,7 +1611,8 @@ int q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t c
                       r->dma40_ok ? "true" : "false",
                       r->mem_total_mb,
                       r->mem_avail_mb,
-                      r->swap_total_mb);
+                      r->swap_total_mb,
+                      ping_rtt);
     if (n2 < 0 || (size_t)n2 >= sizeof(tmp) || !q4_json_append_raw(out, cap, &pos, tmp)) return -1;
     if (r->arch_ver != 0u) {
         int n3 = snprintf(tmp, sizeof(tmp), ",\"arch_ver\":\"0x%04x\"", r->arch_ver);
@@ -1865,7 +1874,9 @@ int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
         q4_arm64_dsb_osh();
 
         uint64 done = 0ULL, pcyc = 0ULL;
+        const uint64_t t_ping0 = q4_now_ns();
         rc = q4_dsp_run_ring_loop(h, 0u, 1u, &done, &pcyc);
+        const uint64_t t_ping1 = q4_now_ns();
         q4_arm64_dsb_osh();
         uint64_t chead = __atomic_load_n(&ring->cpl_head, __ATOMIC_ACQUIRE);
         if (rc != 0 || chead < 1ULL || ring->cpls[0].status != Q4_OK) {
@@ -1876,7 +1887,8 @@ int q4_probe_npu_fastrpc(const char *dsp_lib_dir, char *out, size_t cap) {
         }
         __atomic_store_n(&ring->cpl_tail, 1ULL, __ATOMIC_RELEASE);
         q4_arm64_dsb_osh();
-        r.ping_ok = true;
+        r.ping_ok     = true;
+        r.ping_rtt_ms = (t_ping1 >= t_ping0) ? ((double)(t_ping1 - t_ping0) * 1e-6) : 0.0;
 
         uint32_t drev = __atomic_load_n(&ring->dsp_arch_rev, __ATOMIC_ACQUIRE);
         if (!probe_is_v79 && q4_arch_is_v79(drev, hvx ? hvx : probe_hvx)) {
@@ -2042,6 +2054,11 @@ void q4_engine_config_default(q4_engine_config_t *cfg) {
     cfg->flashkv_hkv_refresh_explicit     = false;
     cfg->flashkv_hkv_drift_cos_tau        = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
     cfg->flashkv_hkv_drift_explicit       = false;
+    cfg->flashkv_hkv_allow_ri16           = false;
+    cfg->flashkv_hkv_allow_ri16_explicit  = false;
+    cfg->flashkv_hkv_stagger              = true;
+    cfg->flashkv_hkv_stagger_explicit     = false;
+    cfg->kv_aead_box                      = NULL;
     cfg->flashkv_idx_spill                = false;
     cfg->flashkv_idx_spill_explicit       = false;
     cfg->flashkv_idx_ram_cap_blks         = 0u;
@@ -3002,10 +3019,14 @@ static void dmabuf_sync_dir(int fd, bool is_write) {
     if (fd < 0) return;
     struct dma_buf_sync s;
     uint64_t dir = is_write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ;
+    bool ioctl_err = false;
     s.flags = DMA_BUF_SYNC_START | dir;
-    (void)ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+    if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0) ioctl_err = true;
     s.flags = DMA_BUF_SYNC_END | dir;
-    (void)ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+    if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0) ioctl_err = true;
+    if (ioctl_err) {
+        atomic_fetch_add_explicit(&g_dmabuf_sync_fallbacks, 1ULL, memory_order_relaxed);
+    }
 #else
     (void)fd; (void)is_write;
 #endif
@@ -8312,7 +8333,34 @@ struct q4_engine {
     _Atomic uint64_t         sivf_queries_total;
     _Atomic uint64_t         sivf_blocks_indexed_total;
     _Atomic uint64_t         sivf_prefetched_pages_total;
+    /* v4.2 (#326): Shared refcounted ephemeral AEAD box wired across prefix_cache,
+     * kv_snapshot, flashkv 4 KiB spill pages, and .q4state suspend/resume files. */
+    q4_kv_aead_box_t        *kv_aead_box;
+    /* v4.2 (#326/#226): Thread-safe [q4:perf] anomaly & rolling FastRPC RTT telemetry. */
+    _Atomic uint64_t         perf_scalar_fallbacks;
+    _Atomic uint64_t         perf_tile32_scalar_fallbacks;
+    _Atomic uint64_t         rot_in_rejects;
+    _Atomic uint64_t         dmabuf_sync_fallbacks;
+    uint64_t                 rot_in_rejects_base;
+    uint64_t                 dmabuf_sync_fb_base;
+    double                   fastrpc_rtt_ring_ms[64];
+    uint32_t                 fastrpc_rtt_head;
+    uint32_t                 fastrpc_rtt_count;
+    double                   fastrpc_last_rtt_ms;
+#ifdef Q4_ENABLE_TEST_MOCKS
+    _Atomic uint64_t         mock_tile32_scalar_fb;
+#endif
 };
+
+static inline void eng_record_fastrpc_rtt_ms_sample(q4_engine_t *eng, double rtt_ms) {
+    if (!eng || !isfinite(rtt_ms) || rtt_ms < 0.0) return;
+    pthread_mutex_lock(&eng->stat_mu);
+    eng->fastrpc_rtt_ring_ms[eng->fastrpc_rtt_head] = rtt_ms;
+    eng->fastrpc_rtt_head = (eng->fastrpc_rtt_head + 1u) & 63u;
+    if (eng->fastrpc_rtt_count < 64u) eng->fastrpc_rtt_count++;
+    eng->fastrpc_last_rtt_ms = rtt_ms;
+    pthread_mutex_unlock(&eng->stat_mu);
+}
 
 static bool eng_ace_arabic_hard_disable_default(void);
 static void eng_ace_observe_tokens(q4_engine_t *eng, const int32_t *tokens, uint32_t n_tok);
@@ -9401,6 +9449,9 @@ static int eng_ring_submit(q4_engine_t *eng, const q4_cmd_t *cmd,
         cmd, out_cpl, &eng->abort_flag,
         &eng->ring_loop_exited, &eng->ring_loop_rc, timeout_ms);
     const int64_t dur_ns = (int64_t)(q4_now_ns() - t_sub0);
+    if (dur_ns >= 0) {
+        eng_record_fastrpc_rtt_ms_sample(eng, (double)dur_ns * 1e-6);
+    }
 
     pthread_mutex_lock(&eng->ring_mu);
     if (eng->ring_active_waiters > 0u) eng->ring_active_waiters--;
@@ -12222,6 +12273,95 @@ static void eng_hist_commit_verify(q4_engine_t *eng,
     eng->verify_pending_k = 0u;
 }
 
+static bool fb_aead_box_is_active_cb(void *ctx) {
+    return q4_kv_aead_box_is_active((const q4_kv_aead_box_t *)ctx);
+}
+
+static int fb_aead_box_seal_file_cb(void *ctx,
+                                    const char *dst_path,
+                                    uint16_t artifact_kind,
+                                    uint64_t generation_id,
+                                    const uint8_t *aad,
+                                    size_t aad_len,
+                                    const uint8_t *pt,
+                                    size_t pt_len,
+                                    uint64_t *out_file_bytes_opt) {
+    return q4_kv_aead_box_seal_file_atomic((q4_kv_aead_box_t *)ctx, dst_path,
+                                           artifact_kind, generation_id,
+                                           aad, aad_len, pt, pt_len,
+                                           out_file_bytes_opt);
+}
+
+static int fb_aead_box_open_file_cb(void *ctx,
+                                    const char *src_path,
+                                    uint16_t expected_kind,
+                                    uint64_t expected_generation_id,
+                                    const uint8_t *expected_aad,
+                                    size_t expected_aad_len,
+                                    uint8_t **out_pt,
+                                    size_t *out_pt_len) {
+    return q4_kv_aead_box_open_file_verified((q4_kv_aead_box_t *)ctx, src_path,
+                                             expected_kind, expected_generation_id,
+                                             expected_aad, expected_aad_len,
+                                             out_pt, out_pt_len);
+}
+
+static int fb_aead_box_seal_buf_cb(void *ctx,
+                                   const uint8_t *aad,
+                                   size_t aad_len,
+                                   const uint8_t *pt,
+                                   size_t len,
+                                   uint8_t out_nonce[12],
+                                   uint8_t *out_ct,
+                                   uint8_t out_tag[16],
+                                   uint32_t *out_epoch_opt) {
+    return q4_kv_aead_box_seal_buf((q4_kv_aead_box_t *)ctx, aad, aad_len,
+                                   pt, len, out_nonce, out_ct, out_tag, out_epoch_opt);
+}
+
+static int fb_aead_box_open_buf_cb(void *ctx,
+                                   uint32_t expected_epoch,
+                                   const uint8_t nonce[12],
+                                   const uint8_t *aad,
+                                   size_t aad_len,
+                                   const uint8_t *ct,
+                                   size_t len,
+                                   const uint8_t tag[16],
+                                   uint8_t *out_pt) {
+    return q4_kv_aead_box_open_buf((q4_kv_aead_box_t *)ctx, expected_epoch, nonce,
+                                   aad, aad_len, ct, len, tag, out_pt);
+}
+
+static void fb_aead_box_retain_cb(void *ctx) {
+    (void)q4_kv_aead_box_retain((q4_kv_aead_box_t *)ctx);
+}
+
+static void fb_aead_box_release_cb(void *ctx) {
+    q4_kv_aead_box_release((q4_kv_aead_box_t *)ctx);
+}
+
+static void fb_make_file_aead_hooks(q4_kv_aead_box_t *box, q4_aead_file_hooks_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!box) return;
+    out->ctx                = box;
+    out->is_active          = fb_aead_box_is_active_cb;
+    out->seal_file_atomic   = fb_aead_box_seal_file_cb;
+    out->open_file_verified = fb_aead_box_open_file_cb;
+    out->retain             = fb_aead_box_retain_cb;
+    out->release            = fb_aead_box_release_cb;
+}
+
+static void fb_make_fa_aead_hooks(q4_kv_aead_box_t *box, q4_fa_aead_hooks_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!box) return;
+    out->ctx       = box;
+    out->is_active = fb_aead_box_is_active_cb;
+    out->seal_buf  = fb_aead_box_seal_buf_cb;
+    out->open_buf  = fb_aead_box_open_buf_cb;
+    out->retain    = fb_aead_box_retain_cb;
+    out->release   = fb_aead_box_release_cb;
+}
+
 static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t *local) {
     if (!eng || !local) return;
     const bool use_v2 = (local->state_cache_dir && local->state_cache_dir[0]);
@@ -12251,6 +12391,11 @@ static void init_engine_prefix_cache(q4_engine_t *eng, const q4_engine_config_t 
         q4_prefix_cache_set_coarse_stride(eng->prefix_cache, local->prefix_coarse_stride);
         if (local->prefix_cache_ram_slots > 0u) {
             q4_prefix_cache_set_ram_slots(eng->prefix_cache, local->prefix_cache_ram_slots);
+        }
+        if (eng->kv_aead_box) {
+            q4_aead_file_hooks_t ah;
+            fb_make_file_aead_hooks(eng->kv_aead_box, &ah);
+            q4_prefix_cache_set_aead_hooks(eng->prefix_cache, &ah);
         }
     } else if (local->verbose) {
         fprintf(stderr, "[q4-npu] WARN: failed to open LivingCache %s dir '%s'\n",
@@ -12337,6 +12482,8 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
     fac.hkv_select_m1p4        = eng->cfg.flashkv_hkv_select_m1p4;
     fac.hkv_refresh_interval   = eng->cfg.flashkv_hkv_refresh_interval;
     fac.hkv_drift_cos_tau      = eng->cfg.flashkv_hkv_drift_cos_tau;
+    fac.hkv_allow_ri16         = eng->cfg.flashkv_hkv_allow_ri16;
+    fac.hkv_stagger            = eng->cfg.flashkv_hkv_stagger;
     fac.enable_idx_spill       = eng->cfg.flashkv_idx_spill;
     fac.idx_ram_cap_blks_per_layer = eng->cfg.flashkv_idx_ram_cap_blks;
     fac.idx_spill_path         = eng->cfg.flashkv_idx_spill_path;
@@ -12344,6 +12491,11 @@ static int eng_flashkv_activate_locked(q4_engine_t *eng) {
 
     q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
     if (!fa) return -1;
+    if (eng->kv_aead_box) {
+        q4_fa_aead_hooks_t fa_hooks;
+        fb_make_fa_aead_hooks(eng->kv_aead_box, &fa_hooks);
+        q4_fa_set_aead_hooks(fa, &fa_hooks);
+    }
 
     q4_sivf_index_t *sivf = NULL;
     float           *acc_k = NULL;
@@ -12599,28 +12751,65 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
         const char *env_m1 = fb_env_first("Q4_FLASHKV_HKV_M1P4", "HARMONY_FLASHKV_HKV_M1P4");
         local.flashkv_hkv_select_m1p4 = env_m1 ? fb_parse_bool_str(env_m1, true) : true;
     }
+    if (!local.flashkv_hkv_allow_ri16_explicit) {
+        const char *env_ri16 = fb_env_first("Q4_HKV_ALLOW_RI16", "HARMONY_HKV_ALLOW_RI16");
+        if (env_ri16) {
+            local.flashkv_hkv_allow_ri16 = fb_parse_bool_str(env_ri16, false);
+        }
+    }
+    if (!local.flashkv_hkv_stagger_explicit) {
+        const char *env_st = fb_env_first("Q4_HKV_STAGGER", "HARMONY_HKV_STAGGER");
+        if (env_st) {
+            local.flashkv_hkv_stagger = fb_parse_bool_str(env_st, true);
+        }
+    }
     if (!local.flashkv_hkv_refresh_explicit) {
-        const char *env_r = fb_env_first("Q4_FLASHKV_HKV_REFRESH", "HARMONY_FLASHKV_HKV_REFRESH");
-        if (env_r) {
-            char *endp = NULL;
-            long rv = strtol(env_r, &endp, 10);
-            if (!endp || endp == env_r || *endp != '\0' || rv < 1L || rv > (long)Q4_FA_HKV_REFRESH_MAX) {
-                fb_set_open_error("invalid Q4_FLASHKV_HKV_REFRESH='%s' (must be in [1..%u])",
-                                  env_r, Q4_FA_HKV_REFRESH_MAX);
+        const char *env_r = fb_env_first("Q4_HKV_REFRESH_INTERVAL", "Q4_FLASHKV_HKV_REFRESH");
+        if (!env_r) env_r = getenv("HARMONY_FLASHKV_HKV_REFRESH");
+        if (env_r && env_r[0]) {
+            uint32_t parsed_r = 0u;
+            bool parsed_ok = false;
+            if (strcasecmp(env_r, "r16") == 0 || strcasecmp(env_r, "r16_staggered") == 0 ||
+                strcasecmp(env_r, "r16_staggered_guarded") == 0 ||
+                strcasecmp(env_r, "extended_r16") == 0) {
+                parsed_r  = 16u;
+                parsed_ok = true;
+            } else if (strcasecmp(env_r, "r8") == 0 || strcasecmp(env_r, "r8_staggered") == 0 ||
+                       strcasecmp(env_r, "default") == 0) {
+                parsed_r  = 8u;
+                parsed_ok = true;
+            } else if (strcasecmp(env_r, "r1") == 0 || strcasecmp(env_r, "strict") == 0 ||
+                       strcasecmp(env_r, "r1_strict") == 0) {
+                parsed_r  = 1u;
+                parsed_ok = true;
+            } else {
+                char *endp = NULL;
+                long rv = strtol(env_r, &endp, 10);
+                if (endp && endp != env_r && *endp == '\0' &&
+                    rv >= 1L && rv <= (long)Q4_FA_HKV_REFRESH_EXT_MAX) {
+                    parsed_r  = (uint32_t)rv;
+                    parsed_ok = true;
+                }
+            }
+            if (!parsed_ok) {
+                fb_set_open_error("invalid HKV refresh interval='%s' (must be in [1..%u])",
+                                  env_r,
+                                  local.flashkv_hkv_allow_ri16 ? Q4_FA_HKV_REFRESH_EXT_MAX : Q4_FA_HKV_REFRESH_MAX);
                 return NULL;
             }
-            local.flashkv_hkv_refresh_interval = (uint32_t)rv;
+            local.flashkv_hkv_refresh_interval = parsed_r;
         } else if (local.flashkv_hkv_refresh_interval == 0u) {
             local.flashkv_hkv_refresh_interval = Q4_FA_HKV_REFRESH_DEFAULT;
         }
     }
     if (!local.flashkv_hkv_drift_explicit) {
-        const char *env_dt = fb_env_first("Q4_FLASHKV_HKV_DRIFT_TAU", "HARMONY_FLASHKV_HKV_DRIFT_TAU");
-        if (env_dt) {
+        const char *env_dt = fb_env_first("Q4_HKV_DRIFT_TAU", "Q4_FLASHKV_HKV_DRIFT_TAU");
+        if (!env_dt) env_dt = getenv("HARMONY_FLASHKV_HKV_DRIFT_TAU");
+        if (env_dt && env_dt[0]) {
             char *endp = NULL;
             float dv = strtof(env_dt, &endp);
             if (!endp || endp == env_dt || *endp != '\0' || !isfinite(dv)) {
-                fb_set_open_error("invalid Q4_FLASHKV_HKV_DRIFT_TAU='%s'", env_dt);
+                fb_set_open_error("invalid HKV drift tau='%s'", env_dt);
                 return NULL;
             }
             local.flashkv_hkv_drift_cos_tau = dv;
@@ -12631,12 +12820,16 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     {
         uint32_t san_r = Q4_FA_HKV_REFRESH_MIN;
         float    san_t = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
-        if (q4_fa_hkv_sanitize_refresh_policy(local.flashkv_hkv_refresh_interval,
-                                              local.flashkv_hkv_drift_cos_tau,
-                                              true, &san_r, &san_t) != Q4_FA_OK) {
-            fb_set_open_error("rejected unguarded or out-of-range HKV refresh policy (R=%u, drift_tau=%.3f; requires R in [1..8] and drift_tau in [0.55,1.0))",
+        if (q4_fa_hkv_sanitize_refresh_policy_ex(local.flashkv_hkv_refresh_interval,
+                                                 local.flashkv_hkv_drift_cos_tau,
+                                                 true,
+                                                 local.flashkv_hkv_allow_ri16,
+                                                 &san_r, &san_t) != Q4_FA_OK) {
+            fb_set_open_error("rejected unguarded or out-of-range HKV refresh policy (R=%u, allow_ri16=%d, drift_tau=%.3f; requires R in [1..%u] and drift_tau in [0.55,1.0))",
                               local.flashkv_hkv_refresh_interval,
-                              (double)local.flashkv_hkv_drift_cos_tau);
+                              local.flashkv_hkv_allow_ri16 ? 1 : 0,
+                              (double)local.flashkv_hkv_drift_cos_tau,
+                              local.flashkv_hkv_allow_ri16 ? Q4_FA_HKV_REFRESH_EXT_MAX : Q4_FA_HKV_REFRESH_MAX);
             return NULL;
         }
         local.flashkv_hkv_refresh_interval = san_r;
@@ -12695,6 +12888,23 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
     atomic_init(&eng->sivf_queries_total, 0ULL);
     atomic_init(&eng->sivf_blocks_indexed_total, 0ULL);
     atomic_init(&eng->sivf_prefetched_pages_total, 0ULL);
+    atomic_init(&eng->perf_scalar_fallbacks, 0ULL);
+    atomic_init(&eng->perf_tile32_scalar_fallbacks, 0ULL);
+    atomic_init(&eng->rot_in_rejects, 0ULL);
+    atomic_init(&eng->dmabuf_sync_fallbacks, 0ULL);
+    eng->rot_in_rejects_base = atomic_load_explicit(&g_fitq_rot_in_rejects, memory_order_relaxed);
+    eng->dmabuf_sync_fb_base = atomic_load_explicit(&g_dmabuf_sync_fallbacks, memory_order_relaxed);
+#ifdef Q4_ENABLE_TEST_MOCKS
+    atomic_init(&eng->mock_tile32_scalar_fb, 0ULL);
+#endif
+    if (local.kv_aead_box) {
+        eng->kv_aead_box = q4_kv_aead_box_retain(local.kv_aead_box);
+    } else {
+        const char *env_aead = getenv("Q4_KV_AEAD");
+        if (env_aead && env_aead[0] && fb_parse_bool_str(env_aead, false)) {
+            eng->kv_aead_box = q4_kv_aead_box_create(true);
+        }
+    }
     eng->gpu_pass_b_frac_locked = gpu_frac_locked;
     eng->gpu_pass_b_frac_gdn    = q4_parse_gpu_pass_b_layer_frac_env(getenv("Q4_GPU_PASS_B_FRAC_GDN"));
     eng->gpu_pass_b_frac_qsa    = q4_parse_gpu_pass_b_layer_frac_env(getenv("Q4_GPU_PASS_B_FRAC_QSA"));
@@ -14946,6 +15156,12 @@ static void accum_dsp_prof(q4_engine_t *eng, const q4_prof_t *p) {
     }
     c->scalar_fallbacks        += p->scalar_fallbacks;
     c->tile32_scalar_fallbacks += p->tile32_scalar_fallbacks;
+    if (p->scalar_fallbacks > 0u) {
+        atomic_fetch_add_explicit(&eng->perf_scalar_fallbacks, (uint64_t)p->scalar_fallbacks, memory_order_relaxed);
+    }
+    if (p->tile32_scalar_fallbacks > 0u) {
+        atomic_fetch_add_explicit(&eng->perf_tile32_scalar_fallbacks, (uint64_t)p->tile32_scalar_fallbacks, memory_order_relaxed);
+    }
     {
         uint32_t lp = 0u, ep1 = 0u, ep2 = 0u;
         q4_host_prof_get_loop(p, &lp, &ep1, &ep2);
@@ -15355,6 +15571,10 @@ void q4_engine_close_with_proof(q4_engine_t *eng, q4_release_proof_t *out_proof)
     }
     q4_fa_destroy(eng->flashkv);
     eng->flashkv = NULL;
+    if (eng->kv_aead_box) {
+        q4_kv_aead_box_release(eng->kv_aead_box);
+        eng->kv_aead_box = NULL;
+    }
     q4_sivf_destroy(eng->sivf);
     eng->sivf = NULL;
     free(eng->sivf_acc_k);
@@ -16346,6 +16566,11 @@ int q4_engine_rebind_cache_identity(q4_engine_t *eng,
     if (had_ks) {
         q4_kv_snapshot_store_t *nks = q4_kv_snapshot_open_v41(ks_dir, new_id, ks_max);
         pthread_mutex_lock(&eng->flashkv_mu);
+        if (nks && eng->kv_aead_box) {
+            q4_aead_file_hooks_t ah;
+            fb_make_file_aead_hooks(eng->kv_aead_box, &ah);
+            q4_kv_snapshot_set_aead_hooks(nks, &ah);
+        }
         eng->kv_snapshot = nks;
         pthread_mutex_unlock(&eng->flashkv_mu);
         if (!nks) return -1;
@@ -16371,6 +16596,11 @@ int q4_engine_open_kv_snapshot(q4_engine_t *eng,
     if (!ks) return -1;
 
     pthread_mutex_lock(&eng->flashkv_mu);
+    if (eng->kv_aead_box) {
+        q4_aead_file_hooks_t ah;
+        fb_make_file_aead_hooks(eng->kv_aead_box, &ah);
+        q4_kv_snapshot_set_aead_hooks(ks, &ah);
+    }
     q4_kv_snapshot_store_t *old_ks = eng->kv_snapshot;
     eng->kv_snapshot               = ks;
     snprintf(eng->kv_snapshot_dir_buf, sizeof(eng->kv_snapshot_dir_buf), "%s", dir_path);
@@ -16379,6 +16609,190 @@ int q4_engine_open_kv_snapshot(q4_engine_t *eng,
     if (old_ks) q4_kv_snapshot_close(old_ks);
     return 0;
 }
+
+void q4_engine_attach_kv_aead_box(q4_engine_t *eng, struct q4_kv_aead_box *box) {
+    if (!eng || !eng->flashkv_mu_init) return;
+    q4_kv_aead_box_t *new_ref = box ? q4_kv_aead_box_retain(box) : NULL;
+    q4_aead_file_hooks_t file_hooks;
+    q4_fa_aead_hooks_t   fa_hooks;
+    fb_make_file_aead_hooks(new_ref, &file_hooks);
+    fb_make_fa_aead_hooks(new_ref, &fa_hooks);
+
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_kv_aead_box_t *old_box = eng->kv_aead_box;
+    eng->kv_aead_box = new_ref;
+    if (eng->prefix_cache) {
+        q4_prefix_cache_set_aead_hooks(eng->prefix_cache, new_ref ? &file_hooks : NULL);
+    }
+    if (eng->kv_snapshot) {
+        q4_kv_snapshot_set_aead_hooks(eng->kv_snapshot, new_ref ? &file_hooks : NULL);
+    }
+    if (eng->flashkv) {
+        q4_fa_set_aead_hooks(eng->flashkv, new_ref ? &fa_hooks : NULL);
+    }
+    pthread_mutex_unlock(&eng->flashkv_mu);
+
+    if (old_box) q4_kv_aead_box_release(old_box);
+}
+
+struct q4_kv_aead_box *q4_engine_get_kv_aead_box(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return NULL;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_kv_aead_box_t *b = eng->kv_aead_box;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return b;
+}
+
+bool q4_engine_no_dmabuf_sync(const q4_engine_t *eng) {
+    return eng ? eng->cfg.no_dmabuf_sync : false;
+}
+
+void q4_engine_get_perf_anomalies(const q4_engine_t *eng,
+                                  uint64_t *out_scalar_fallbacks,
+                                  uint64_t *out_tile32_scalar_fallbacks,
+                                  uint64_t *out_rot_in_rejects,
+                                  uint64_t *out_dmabuf_sync_fallbacks) {
+    uint64_t sfb  = 0ULL;
+    uint64_t t32  = 0ULL;
+    uint64_t rot  = 0ULL;
+    uint64_t dmab = 0ULL;
+    if (eng) {
+        const q4_engine_t *ce = eng;
+        const bool is_cpu_ref = (strcmp(ce->hw.backend, "cpu-ref") == 0);
+        if (ce->ecache && !is_cpu_ref) {
+            q4_expert_cache_stats_t ecs;
+            q4_ecache_get_stats(ce->ecache, &ecs);
+            sfb += ecs.t2_scalar_fallback_calls;
+        }
+        sfb += atomic_load_explicit(&((q4_engine_t *)ce)->perf_scalar_fallbacks, memory_order_relaxed);
+        t32 += atomic_load_explicit(&((q4_engine_t *)ce)->perf_tile32_scalar_fallbacks, memory_order_relaxed);
+#ifdef Q4_ENABLE_TEST_MOCKS
+        t32 += atomic_load_explicit(&((q4_engine_t *)ce)->mock_tile32_scalar_fb, memory_order_relaxed);
+#endif
+        const uint64_t g_rot = atomic_load_explicit(&g_fitq_rot_in_rejects, memory_order_relaxed);
+        const uint64_t g_dma = atomic_load_explicit(&g_dmabuf_sync_fallbacks, memory_order_relaxed);
+        rot  = atomic_load_explicit(&((q4_engine_t *)ce)->rot_in_rejects, memory_order_relaxed)
+             + ((g_rot >= ce->rot_in_rejects_base) ? (g_rot - ce->rot_in_rejects_base) : 0ULL);
+        dmab = atomic_load_explicit(&((q4_engine_t *)ce)->dmabuf_sync_fallbacks, memory_order_relaxed)
+             + ((g_dma >= ce->dmabuf_sync_fb_base) ? (g_dma - ce->dmabuf_sync_fb_base) : 0ULL);
+    }
+    if (out_scalar_fallbacks)        *out_scalar_fallbacks        = sfb;
+    if (out_tile32_scalar_fallbacks) *out_tile32_scalar_fallbacks = t32;
+    if (out_rot_in_rejects)          *out_rot_in_rejects          = rot;
+    if (out_dmabuf_sync_fallbacks)   *out_dmabuf_sync_fallbacks   = dmab;
+}
+
+int q4_engine_set_hkv_policy(q4_engine_t *eng,
+                             uint32_t refresh_interval,
+                             bool stagger,
+                             float drift_cos_tau,
+                             bool allow_ri16) {
+    if (!eng || !eng->flashkv_mu_init) return -1;
+    uint32_t san_r = Q4_FA_HKV_REFRESH_MIN;
+    float    san_t = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+    if (q4_fa_hkv_sanitize_refresh_policy_ex(refresh_interval, drift_cos_tau,
+                                             true, allow_ri16, &san_r, &san_t) != Q4_FA_OK) {
+        return -1;
+    }
+    pthread_mutex_lock(&eng->flashkv_mu);
+    eng->cfg.flashkv_hkv_refresh_interval    = san_r;
+    eng->cfg.flashkv_hkv_refresh_explicit    = true;
+    eng->cfg.flashkv_hkv_drift_cos_tau       = san_t;
+    eng->cfg.flashkv_hkv_drift_explicit      = true;
+    eng->cfg.flashkv_hkv_allow_ri16          = allow_ri16;
+    eng->cfg.flashkv_hkv_allow_ri16_explicit = true;
+    eng->cfg.flashkv_hkv_stagger             = stagger;
+    eng->cfg.flashkv_hkv_stagger_explicit    = true;
+    int rc = 0;
+    if (eng->flashkv) {
+        if (q4_fa_set_hkv_policy(eng->flashkv, san_r, stagger, san_t, allow_ri16) != Q4_FA_OK) {
+            rc = -1;
+        }
+    }
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return rc;
+}
+
+void q4_engine_get_hkv_policy(const q4_engine_t *eng,
+                              uint32_t *out_refresh_interval,
+                              bool *out_stagger,
+                              float *out_drift_cos_tau,
+                              bool *out_allow_ri16) {
+    uint32_t r = Q4_FA_HKV_REFRESH_DEFAULT;
+    bool     st = true;
+    float    tau = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+    bool     ri16 = false;
+    if (eng && eng->flashkv_mu_init) {
+        q4_engine_t *m = (q4_engine_t *)eng;
+        pthread_mutex_lock(&m->flashkv_mu);
+        if (m->flashkv) {
+            q4_fa_get_hkv_policy(m->flashkv, &r, &st, &tau, &ri16);
+        } else {
+            r    = m->cfg.flashkv_hkv_refresh_interval;
+            st   = m->cfg.flashkv_hkv_stagger;
+            tau  = m->cfg.flashkv_hkv_drift_cos_tau;
+            ri16 = m->cfg.flashkv_hkv_allow_ri16;
+        }
+        pthread_mutex_unlock(&m->flashkv_mu);
+    }
+    if (out_refresh_interval) *out_refresh_interval = r;
+    if (out_stagger)          *out_stagger          = st;
+    if (out_drift_cos_tau)    *out_drift_cos_tau    = tau;
+    if (out_allow_ri16)       *out_allow_ri16       = ri16;
+}
+
+void q4_engine_get_fastrpc_rtt_ms(const q4_engine_t *eng,
+                                  double *out_last_rtt_ms,
+                                  double *out_p95_rtt_ms) {
+    double last_ms = 0.0;
+    double p95_ms  = 0.0;
+    if (eng) {
+        q4_engine_t *m = (q4_engine_t *)eng;
+        double samples[64];
+        uint32_t cnt = 0u;
+        pthread_mutex_lock(&m->stat_mu);
+        cnt     = m->fastrpc_rtt_count;
+        last_ms = m->fastrpc_last_rtt_ms;
+        if (cnt > 64u) cnt = 64u;
+        if (cnt > 0u) {
+            memcpy(samples, m->fastrpc_rtt_ring_ms, (size_t)cnt * sizeof(double));
+        }
+        pthread_mutex_unlock(&m->stat_mu);
+        if (cnt > 0u) {
+            for (uint32_t i = 1u; i < cnt; ++i) {
+                double key = samples[i];
+                uint32_t j = i;
+                while (j > 0u && samples[j - 1u] > key) {
+                    samples[j] = samples[j - 1u];
+                    j--;
+                }
+                samples[j] = key;
+            }
+            uint32_t idx = (95u * cnt + 99u) / 100u;
+            if (idx > 0u) idx--;
+            if (idx >= cnt) idx = cnt - 1u;
+            p95_ms = samples[idx];
+        }
+    }
+    if (out_last_rtt_ms) *out_last_rtt_ms = last_ms;
+    if (out_p95_rtt_ms)  *out_p95_rtt_ms  = p95_ms;
+}
+
+#ifdef Q4_ENABLE_TEST_MOCKS
+void q4_engine_record_fastrpc_rtt_ms(q4_engine_t *eng, double rtt_ms) {
+    eng_record_fastrpc_rtt_ms_sample(eng, rtt_ms);
+}
+
+void q4_engine_set_mock_perf_anomalies(q4_engine_t *eng,
+                                       uint64_t tile32_scalar_fb,
+                                       uint64_t rot_in_rejects,
+                                       uint64_t dmabuf_sync_fb) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->mock_tile32_scalar_fb, tile32_scalar_fb, memory_order_relaxed);
+    atomic_store_explicit(&eng->rot_in_rejects, rot_in_rejects, memory_order_relaxed);
+    atomic_store_explicit(&eng->dmabuf_sync_fallbacks, dmabuf_sync_fb, memory_order_relaxed);
+}
+#endif
 
 uint32_t q4_engine_prefix_coarse_stride(const q4_engine_t *eng) {
     if (!eng) return Q4_PREFIX_COARSE_STRIDE_DEFAULT;
@@ -18189,19 +18603,29 @@ int q4_engine_export_live_state_file(q4_engine_t *eng,
 
     uint64_t file_bytes = 0ULL;
     const uint32_t saved_seq = snap.seq_len;
-    q4_cache_identity_t id;
-    int wrc = -1;
-    if (q4_engine_get_cache_identity(eng, &id) == 0) {
-        wrc = q4_state_file_write_atomic_v41(state_path, &id,
-                                             eng->hist_tokens, eng->hist_len,
-                                             &snap, &file_bytes);
-    } else {
-        uint8_t fp_sha[32];
-        q4_engine_get_model_fp_sha256(eng, fp_sha);
-        wrc = q4_state_file_write_atomic_ex(state_path, fp_sha,
-                                            eng->hist_tokens, eng->hist_len,
-                                            &snap, &file_bytes);
+    q4_kv_aead_box_t *aead_ref = NULL;
+    if (eng->flashkv_mu_init) {
+        pthread_mutex_lock(&eng->flashkv_mu);
+        if (eng->kv_aead_box) aead_ref = q4_kv_aead_box_retain(eng->kv_aead_box);
+        pthread_mutex_unlock(&eng->flashkv_mu);
     }
+    q4_aead_file_hooks_t ah;
+    fb_make_file_aead_hooks(aead_ref, &ah);
+    q4_cache_identity_t id;
+    uint8_t fp_sha[32];
+    const bool has_id = (q4_engine_get_cache_identity(eng, &id) == 0);
+    if (!has_id) {
+        q4_engine_get_model_fp_sha256(eng, fp_sha);
+    } else {
+        memset(fp_sha, 0, sizeof(fp_sha));
+    }
+    int wrc = q4_state_file_write_atomic_aead(state_path, fp_sha,
+                                              has_id ? &id : NULL,
+                                              eng->hist_tokens, eng->hist_len,
+                                              &snap,
+                                              aead_ref ? &ah : NULL,
+                                              &file_bytes);
+    if (aead_ref) q4_kv_aead_box_release(aead_ref);
     /* Immediately free whole-state snapshot so 0 B stays pinned in RAM! */
     q4_prefix_state_free(&snap);
     if (wrc != 0) return -1;
@@ -18275,17 +18699,28 @@ int q4_engine_import_live_state_file(q4_engine_t *eng, const char *state_path) {
     if (!eng || !state_path || !state_path[0]) return -1;
 
     live_state_import_ctx_t lctx = { eng, state_path, 0 };
-    q4_cache_identity_t id;
-    int rrc = -1;
-    /* v4.2 (MobiInfer#760): Zero-heap mmap(MAP_PRIVATE) + single-pass SHA-256 restore
-     * visitor eliminates 80-250 MiB transient heap spike during Android resume! */
-    if (q4_engine_get_cache_identity(eng, &id) == 0) {
-        rrc = q4_state_file_read_verified_v41_cb(state_path, &id, live_state_import_visit_cb, &lctx);
-    } else {
-        uint8_t fp_sha[32];
-        q4_engine_get_model_fp_sha256(eng, fp_sha);
-        rrc = q4_state_file_read_verified_cb(state_path, fp_sha, live_state_import_visit_cb, &lctx);
+    q4_kv_aead_box_t *aead_ref = NULL;
+    if (eng->flashkv_mu_init) {
+        pthread_mutex_lock(&eng->flashkv_mu);
+        if (eng->kv_aead_box) aead_ref = q4_kv_aead_box_retain(eng->kv_aead_box);
+        pthread_mutex_unlock(&eng->flashkv_mu);
     }
+    q4_aead_file_hooks_t ah;
+    fb_make_file_aead_hooks(aead_ref, &ah);
+    q4_cache_identity_t id;
+    uint8_t fp_sha[32];
+    const bool has_id = (q4_engine_get_cache_identity(eng, &id) == 0);
+    if (!has_id) {
+        q4_engine_get_model_fp_sha256(eng, fp_sha);
+    } else {
+        memset(fp_sha, 0, sizeof(fp_sha));
+    }
+    /* v4.2 (#326): SIGBUS-immune bounded-stripe pread() + Q4AE ephemeral AEAD restore visitor. */
+    int rrc = q4_state_file_read_verified_aead_cb(state_path, fp_sha,
+                                                  has_id ? &id : NULL,
+                                                  aead_ref ? &ah : NULL,
+                                                  live_state_import_visit_cb, &lctx);
+    if (aead_ref) q4_kv_aead_box_release(aead_ref);
     if (rrc != 0 && lctx.import_rc == 0) {
         fprintf(stderr,
                 "[q4-npu] ERROR: import_live_state_file('%s'): LivingCache v4.1 verification failed rc=%d (backend=%s)\n",

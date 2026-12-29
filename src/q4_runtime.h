@@ -205,6 +205,7 @@ typedef struct q4_npu_probe_result {
     double mem_avail_mb;
     double swap_total_mb;
     uint32_t arch_ver;
+    double ping_rtt_ms; /* #226 Bug #7: measured live CDSP Q4_OP_PING round-trip ms */
 } q4_npu_probe_result_t;
 
 int  q4_format_npu_probe_json(const q4_npu_probe_result_t *r, char *out, size_t cap);
@@ -2804,6 +2805,51 @@ int  q4_prefix_cache_save_move(q4_prefix_cache_t *pc,
                                q4_pc_anchor_kind_t anchor_kind,
                                q4_prefix_state_t *state);
 
+/* v4.2 (#326): Adaptive disk-resave-aware move save that ALWAYS updates RAM-LRU and
+ * DFlash2 ring cache even when disk persistence is skipped by delta or disk budget,
+ * and exempts multi-turn <think> continuations (`force_disk_resave=true`). */
+int  q4_prefix_cache_save_move_ex(q4_prefix_cache_t *pc,
+                                  const int32_t *tokens, uint32_t n_tokens,
+                                  q4_pc_anchor_kind_t anchor_kind,
+                                  q4_prefix_state_t *state,
+                                  uint32_t prev_restored_pos,
+                                  bool force_disk_resave);
+
+/* Zero-link-dependency ephemeral AEAD persistence hooks (keeps standalone prefix_cache.c
+ * linkable in EG-B12 formal contracts without pulling q4_kv_aead.o). */
+#define Q4_AEAD_MAGIC_LE            0x45413451u /* "Q4AE" LE */
+#define Q4_AEAD_HOOK_HDR_BYTES      64u
+#define Q4_AEAD_HOOK_KIND_Q4STATE   1u
+#define Q4_AEAD_HOOK_KIND_Q4KS      2u
+#define Q4_AEAD_HOOK_KIND_Q4PC      3u
+
+typedef struct q4_aead_file_hooks {
+    void *ctx;
+    bool (*is_active)(void *ctx);
+    int  (*seal_file_atomic)(void *ctx,
+                             const char *dst_path,
+                             uint16_t artifact_kind,
+                             uint64_t generation_id,
+                             const uint8_t *aad,
+                             size_t aad_len,
+                             const uint8_t *pt,
+                             size_t pt_len,
+                             uint64_t *out_file_bytes_opt);
+    int  (*open_file_verified)(void *ctx,
+                               const char *src_path,
+                               uint16_t expected_kind,
+                               uint64_t expected_generation_id,
+                               const uint8_t *expected_aad,
+                               size_t expected_aad_len,
+                               uint8_t **out_pt,
+                               size_t *out_pt_len);
+    void (*retain)(void *ctx);
+    void (*release)(void *ctx);
+} q4_aead_file_hooks_t;
+
+void q4_prefix_cache_set_aead_hooks(q4_prefix_cache_t *pc,
+                                    const q4_aead_file_hooks_t *hooks_opt);
+
 /* #643: Fast O(n) check whether exact prefix tokens[0..n_tokens-1] is already cached in
  * RAM LRU or disk index (touches LRU timestamp on hit so callers skip redundant re-saves). */
 bool q4_prefix_cache_has_exact(q4_prefix_cache_t *pc,
@@ -2927,6 +2973,19 @@ int  q4_state_file_read_verified_cb(const char *path,
                                     const uint8_t model_fp_sha256[32],
                                     q4_state_visit_fn visit_fn,
                                     void *visit_user);
+int  q4_state_file_write_atomic_aead(const char *path,
+                                     const uint8_t model_fp_sha256[32],
+                                     const void *identity_or_null,
+                                     const int32_t *tokens, uint32_t n_tokens,
+                                     const q4_prefix_state_t *st,
+                                     const q4_aead_file_hooks_t *aead_hooks_opt,
+                                     uint64_t *out_file_bytes);
+int  q4_state_file_read_verified_aead_cb(const char *path,
+                                         const uint8_t model_fp_sha256[32],
+                                         const void *expected_identity_or_null,
+                                         const q4_aead_file_hooks_t *aead_hooks_opt,
+                                         q4_state_visit_fn visit_fn,
+                                         void *visit_user);
 
 /* ============================================================================
  * 4d. v2.1 W4B-3 (#1381): Unified Radix .q4pc Prefix Tree + Append-Only LSC
@@ -3223,10 +3282,15 @@ typedef struct q4_engine_config {
     bool                   flashkv_xnor_1b_explicit;
     bool                   flashkv_hkv_select_m1p4;         /* Task V41-5 SELECT_M1P4 budget-neutral span (default true) */
     bool                   flashkv_hkv_select_m1p4_explicit;
-    uint32_t               flashkv_hkv_refresh_interval;    /* Guarded working-set reuse R in [1..8] (default 8; >8 fails closed) */
+    uint32_t               flashkv_hkv_refresh_interval;    /* Guarded reuse R in [1..8] (or <=16 iff allow_ri16) */
     bool                   flashkv_hkv_refresh_explicit;
     float                  flashkv_hkv_drift_cos_tau;       /* Mandatory query-drift tau in [0.55, 1.0) (default 0.55f) */
     bool                   flashkv_hkv_drift_explicit;
+    bool                   flashkv_hkv_allow_ri16;          /* Opt-in guarded R <= 16 (Q4_HKV_ALLOW_RI16=1) */
+    bool                   flashkv_hkv_allow_ri16_explicit;
+    bool                   flashkv_hkv_stagger;             /* Layer-phased refresh stagger (Q4_HKV_STAGGER, def true) */
+    bool                   flashkv_hkv_stagger_explicit;
+    struct q4_kv_aead_box *kv_aead_box;                     /* Optional shared refcounted AEAD box (retains ref) */
     bool                   flashkv_idx_spill;               /* Optional O_DIRECT cold QSAIndexer spill (>128K auto) */
     bool                   flashkv_idx_spill_explicit;
     uint32_t               flashkv_idx_ram_cap_blks;        /* 0 = default 32,768 blks/layer (128K) */
@@ -6100,6 +6164,39 @@ void     q4_engine_href_detach_external_ctx(q4_engine_t *eng);
  * ============================================================================ */
 typedef struct q4_http_server q4_http_server_t;
 struct q4_kv_aead_session;
+struct q4_kv_aead_box;
+
+/* Engine-side live AEAD, HKV policy, [q4:perf] anomaly & FastRPC RTT getters/setters (#326/#226) */
+struct q4_adpf_hint;
+struct q4_adpf_hint   *q4_engine_get_adpf(const q4_engine_t *eng);
+void                   q4_engine_attach_kv_aead_box(q4_engine_t *eng, struct q4_kv_aead_box *box);
+struct q4_kv_aead_box *q4_engine_get_kv_aead_box(q4_engine_t *eng);
+bool                   q4_engine_no_dmabuf_sync(const q4_engine_t *eng);
+void                   q4_engine_get_perf_anomalies(const q4_engine_t *eng,
+                                                    uint64_t *out_scalar_fallbacks,
+                                                    uint64_t *out_tile32_scalar_fallbacks,
+                                                    uint64_t *out_rot_in_rejects,
+                                                    uint64_t *out_dmabuf_sync_fallbacks);
+int                    q4_engine_set_hkv_policy(q4_engine_t *eng,
+                                                uint32_t refresh_interval,
+                                                bool stagger,
+                                                float drift_cos_tau,
+                                                bool allow_ri16);
+void                   q4_engine_get_hkv_policy(const q4_engine_t *eng,
+                                                uint32_t *out_refresh_interval,
+                                                bool *out_stagger,
+                                                float *out_drift_cos_tau,
+                                                bool *out_allow_ri16);
+void                   q4_engine_get_fastrpc_rtt_ms(const q4_engine_t *eng,
+                                                    double *out_last_rtt_ms,
+                                                    double *out_p95_rtt_ms);
+#ifdef Q4_ENABLE_TEST_MOCKS
+void                   q4_engine_record_fastrpc_rtt_ms(q4_engine_t *eng, double rtt_ms);
+void                   q4_engine_set_mock_perf_anomalies(q4_engine_t *eng,
+                                                         uint64_t tile32_scalar_fb,
+                                                         uint64_t rot_in_rejects,
+                                                         uint64_t dmabuf_sync_fb);
+#endif
 
 /* v4.2 Engine <-> Android APK Lock-Step Bridge Configuration ([M2]):
  * Maps 1:1 to Android HarmonyEngineService.kt ENV_* variables:
@@ -6203,6 +6300,13 @@ int                       q4_http_shred_kv_aead(q4_http_server_t *srv,
                                                 const char *reason,
                                                 bool rearm_fresh_session,
                                                 uint64_t *out_elapsed_ns_opt);
+int                       q4_http_shred_kv_aead_ex(q4_http_server_t *srv,
+                                                   const char *reason,
+                                                   bool rearm_fresh_session,
+                                                   uint64_t *out_elapsed_ns_opt,
+                                                   bool *out_did_shred_opt,
+                                                   uint64_t *out_total_events_opt);
+struct q4_kv_aead_box    *q4_http_get_kv_aead_box(q4_http_server_t *srv);
 /* Quiescent/test-only accessor: never dereference across concurrent /api/trim or apply_v42_bridge_cfg. */
 struct q4_kv_aead_session *q4_http_get_kv_aead(q4_http_server_t *srv);
 

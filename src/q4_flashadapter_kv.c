@@ -1935,15 +1935,17 @@ float q4_fa_query_cosine_512(const float a[Q4_FA_IDX_Q_FLOATS],
     return (float)c;
 }
 
-int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
-                                      float requested_drift_tau,
-                                      bool has_drift_guard,
-                                      uint32_t *out_r,
-                                      float *out_drift_tau) {
+int q4_fa_hkv_sanitize_refresh_policy_ex(uint32_t requested_r,
+                                         float requested_drift_tau,
+                                         bool has_drift_guard,
+                                         bool allow_extended_ri16,
+                                         uint32_t *out_r,
+                                         float *out_drift_tau) {
     if (!out_r || !out_drift_tau) return Q4_FA_ERR_INVALID_ARG;
     *out_r         = Q4_FA_HKV_REFRESH_MIN;
     *out_drift_tau = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
 
+    const uint32_t max_r = allow_extended_ri16 ? Q4_FA_HKV_REFRESH_EXT_MAX : Q4_FA_HKV_REFRESH_MAX;
     const uint32_t eff_r = (requested_r == 0u) ? Q4_FA_HKV_REFRESH_MIN : requested_r;
     if (eff_r == Q4_FA_HKV_REFRESH_MIN) {
         *out_r         = Q4_FA_HKV_REFRESH_MIN;
@@ -1954,7 +1956,7 @@ int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
         return Q4_FA_OK;
     }
 
-    /* Fail-closed: NEVER allow unguarded working-set reuse or R > 8! */
+    /* Fail-closed: NEVER allow unguarded working-set reuse or R > max_r! */
     if (!has_drift_guard) {
         *out_r         = Q4_FA_HKV_REFRESH_MIN;
         *out_drift_tau = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
@@ -1963,18 +1965,28 @@ int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
     if (fa_f32_nonfinite(requested_drift_tau) ||
         requested_drift_tau < Q4_FA_HKV_DRIFT_TAU_MIN ||
         requested_drift_tau >= 1.0f) {
-        *out_r         = (eff_r > Q4_FA_HKV_REFRESH_MAX) ? Q4_FA_HKV_REFRESH_MAX : eff_r;
+        *out_r         = (eff_r > max_r) ? max_r : eff_r;
         *out_drift_tau = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
         return Q4_FA_ERR_INVALID_ARG;
     }
-    if (eff_r > Q4_FA_HKV_REFRESH_MAX) {
-        *out_r         = Q4_FA_HKV_REFRESH_MAX;
+    if (eff_r > max_r) {
+        *out_r         = max_r;
         *out_drift_tau = requested_drift_tau;
         return Q4_FA_ERR_INVALID_ARG;
     }
     *out_r         = eff_r;
     *out_drift_tau = requested_drift_tau;
     return Q4_FA_OK;
+}
+
+int q4_fa_hkv_sanitize_refresh_policy(uint32_t requested_r,
+                                      float requested_drift_tau,
+                                      bool has_drift_guard,
+                                      uint32_t *out_r,
+                                      float *out_drift_tau) {
+    return q4_fa_hkv_sanitize_refresh_policy_ex(requested_r, requested_drift_tau,
+                                                has_drift_guard, false,
+                                                out_r, out_drift_tau);
 }
 
 int q4_fa_select_topk_pages_from_r4_hkv(const float *r4_scores,
@@ -2287,13 +2299,14 @@ typedef struct fa_layer_state_s {
     float                   idx_tail_acc[Q4_FA_IDX_DIM];
     uint32_t                idx_tail_cnt;
 
-    /* v4.1 Task V41-5 HKV Guarded Working-Set Reuse (R in [1..8] + mandatory cos < 0.55 guard) */
+    /* v4.1/v4.2 HKV Guarded Working-Set Reuse (R in [1..8] or guarded R<=16 + layer stagger) */
     uint32_t                hkv_cached_pages[Q4_FA_MAX_PREFETCH_PAGES];
     uint32_t                hkv_cached_n_pages;
     uint32_t                hkv_steps_since_refresh;
     uint32_t                hkv_cached_seq_len;
     float                   hkv_last_q_ix[Q4_FA_IDX_Q_FLOATS];
     bool                    hkv_working_set_valid;
+    bool                    hkv_stagger_seeded;
 
     /* v4.1 Card 3 Primal-Dual LRU Controller (allocated only when enable_pd_lru) */
     q4_fa_pd_lru_t       *pd_lru;
@@ -2396,9 +2409,103 @@ struct q4_flashadapter_kv {
     pthread_cond_t     cv_slot;
     bool               sync_init;
 
+    /* Optional zero-link-dep ephemeral AEAD hooks for 4 KiB UFS page encryption */
+    q4_fa_aead_hooks_t aead_hooks;
+    bool               has_aead_hooks;
+
     /* Telemetry */
     q4_fa_stats_t      stats;
 };
+
+static inline void fa_aead_hooks_snapshot_locked(const q4_flashadapter_kv_t *fa,
+                                                 q4_fa_aead_hooks_t *out,
+                                                 bool *out_has) {
+    memset(out, 0, sizeof(*out));
+    *out_has = false;
+    if (fa && fa->has_aead_hooks) {
+        *out     = fa->aead_hooks;
+        *out_has = true;
+        if (out->retain && out->ctx) out->retain(out->ctx);
+    }
+}
+
+static inline void fa_aead_hooks_release_snap(q4_fa_aead_hooks_t *h, bool has) {
+    if (has && h && h->release && h->ctx) {
+        h->release(h->ctx);
+    }
+}
+
+/* Seal page->tokens[8] (3,776 B) in-place with AES-256-GCM using hdr.reserved[0..7]
+ * for (nonce[12], tag[16], epoch[4]) + Q4_FA_PAGE_FLAG_AEAD_GCM, then refresh CRCs. */
+static int fa_aead_seal_page_inplace(const q4_fa_aead_hooks_t *hooks,
+                                     bool has_hooks,
+                                     q4_fa_ufs_page_t *page,
+                                     bool *out_sealed) {
+    if (out_sealed) *out_sealed = false;
+    if (!has_hooks || !hooks || !hooks->is_active || !hooks->seal_buf || !page) {
+        return Q4_FA_OK;
+    }
+    if (!hooks->is_active(hooks->ctx)) return Q4_FA_OK;
+
+    uint16_t orig_flags = page->hdr.flags;
+    page->hdr.flags = (uint16_t)(orig_flags | Q4_FA_PAGE_FLAG_AEAD_GCM);
+    /* Bind immutable header fields [0..23] (magic, ver, layer_slot, page_id, valid_tokens, flags, write_seq) */
+    uint8_t aad[24];
+    memcpy(aad, &page->hdr, sizeof(aad));
+    uint8_t nonce[12], tag[16];
+    uint32_t epoch = 0u;
+    int rc = hooks->seal_buf(hooks->ctx, aad, sizeof(aad),
+                             (const uint8_t *)page->tokens, sizeof(page->tokens),
+                             nonce, (uint8_t *)page->tokens, tag, &epoch);
+    if (rc != 0) {
+        page->hdr.flags = orig_flags;
+        return Q4_FA_ERR_IO;
+    }
+    memcpy(&page->hdr.reserved[0], nonce, 12u);
+    memcpy(&page->hdr.reserved[3], tag, 16u);
+    page->hdr.reserved[7]   = epoch;
+    page->hdr.payload_crc32 = q4_fa_crc32(page->tokens, sizeof(page->tokens));
+    page->hdr.header_crc32  = q4_fa_crc32(&page->hdr, offsetof(q4_fa_page_hdr_t, header_crc32));
+    if (out_sealed) *out_sealed = true;
+    return Q4_FA_OK;
+}
+
+/* Authenticate & decrypt an AEAD-sealed 4 KiB page in-place back to plaintext TQ-K4V3. */
+static int fa_aead_open_page_inplace(const q4_fa_aead_hooks_t *hooks,
+                                     bool has_hooks,
+                                     q4_fa_ufs_page_t *page,
+                                     bool *out_opened,
+                                     bool *out_auth_rejected) {
+    if (out_opened) *out_opened = false;
+    if (out_auth_rejected) *out_auth_rejected = false;
+    if (!page) return Q4_FA_ERR_INVALID_ARG;
+    if ((page->hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) == 0u) return Q4_FA_OK;
+    if (!has_hooks || !hooks || !hooks->open_buf) {
+        memset(page->tokens, 0, sizeof(page->tokens));
+        if (out_auth_rejected) *out_auth_rejected = true;
+        return Q4_FA_ERR_TORN_PAGE;
+    }
+    uint8_t aad[24];
+    memcpy(aad, &page->hdr, sizeof(aad));
+    uint8_t nonce[12], tag[16];
+    memcpy(nonce, &page->hdr.reserved[0], 12u);
+    memcpy(tag, &page->hdr.reserved[3], 16u);
+    uint32_t epoch = page->hdr.reserved[7];
+    int rc = hooks->open_buf(hooks->ctx, epoch, nonce, aad, sizeof(aad),
+                             (const uint8_t *)page->tokens, sizeof(page->tokens),
+                             tag, (uint8_t *)page->tokens);
+    if (rc != 0) {
+        memset(page->tokens, 0, sizeof(page->tokens));
+        if (out_auth_rejected) *out_auth_rejected = true;
+        return Q4_FA_ERR_TORN_PAGE;
+    }
+    page->hdr.flags = (uint16_t)(page->hdr.flags & (uint16_t)(~Q4_FA_PAGE_FLAG_AEAD_GCM));
+    memset(page->hdr.reserved, 0, sizeof(page->hdr.reserved));
+    page->hdr.payload_crc32 = q4_fa_crc32(page->tokens, sizeof(page->tokens));
+    page->hdr.header_crc32  = q4_fa_crc32(&page->hdr, offsetof(q4_fa_page_hdr_t, header_crc32));
+    if (out_opened) *out_opened = true;
+    return Q4_FA_OK;
+}
 
 /* =========================================================================
  * 7. Two-Tier Hit-Priority LRU & Backward-Shift Hash Table Internals
@@ -3099,17 +3206,27 @@ static void *fa_prefetch_worker_fn(void *arg) {
         fa->job_head = (fa->job_head + 1u) & Q4_FA_JOB_Q_MASK;
         const int  fd       = fa->spill_fd;
         const bool o_direct = fa->spill_o_direct;
+        q4_fa_aead_hooks_t ah;
+        bool has_ah = false;
+        fa_aead_hooks_snapshot_locked(fa, &ah, &has_ah);
         pthread_mutex_unlock(&fa->mu);
 
         int rc = Q4_FA_ERR_OOM;
+        bool aead_opened = false, aead_rej = false;
         if (bounce) {
             rc = fa_pread_page4k(fd, o_direct, job.disk_off, bounce);
             if (rc == Q4_FA_OK) {
                 rc = q4_fa_validate_page4k(bounce, job.layer_slot, job.page_id);
             }
+            if (rc == Q4_FA_OK) {
+                rc = fa_aead_open_page_inplace(&ah, has_ah, bounce, &aead_opened, &aead_rej);
+            }
         }
+        fa_aead_hooks_release_snap(&ah, has_ah);
 
         pthread_mutex_lock(&fa->mu);
+        if (aead_opened) fa->stats.aead_pages_opened++;
+        if (aead_rej)    fa->stats.aead_auth_rejects++;
         fa_cache_slot_t *sl = &fa->slots[job.slot_idx];
         if (rc == Q4_FA_OK && bounce) {
             memcpy(&fa->cache_slab[job.slot_idx], bounce, sizeof(q4_fa_ufs_page_t));
@@ -3188,6 +3305,8 @@ void q4_fa_config_default(q4_fa_config_t *cfg) {
     cfg->hkv_select_m1p4            = false;
     cfg->hkv_refresh_interval       = Q4_FA_HKV_REFRESH_MIN;
     cfg->hkv_drift_cos_tau          = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+    cfg->hkv_allow_ri16             = false;
+    cfg->hkv_stagger                = true;
     cfg->enable_idx_spill           = false;
     cfg->idx_ram_cap_blks_per_layer = 0u;
     cfg->idx_spill_path             = NULL;
@@ -3215,8 +3334,10 @@ int q4_fa_validate_config(const q4_fa_config_t *cfg) {
     if (cfg->sink_tokens > 1024u || cfg->recent_tokens > 4096u) return Q4_FA_ERR_INVALID_ARG;
     if (cfg->io_backend > Q4_FA_IO_PREAD_SYNC) return Q4_FA_ERR_INVALID_ARG;
     if (cfg->idx_mode > Q4_FA_IDX_MODE_XNOR1B) return Q4_FA_ERR_INVALID_ARG;
-    /* Task V41-5 HKV fail-closed guardrails: reject R > 8 or unguarded working-set reuse (tau < 0.55f)! */
-    if (cfg->hkv_refresh_interval > Q4_FA_HKV_REFRESH_MAX) {
+    /* Task V41-5 / v4.2 HKV fail-closed guardrails: reject R > 8 (or > 16 iff hkv_allow_ri16)
+     * or unguarded working-set reuse (tau < 0.55f)! */
+    const uint32_t max_r = cfg->hkv_allow_ri16 ? Q4_FA_HKV_REFRESH_EXT_MAX : Q4_FA_HKV_REFRESH_MAX;
+    if (cfg->hkv_refresh_interval > max_r) {
         return Q4_FA_ERR_INVALID_ARG;
     }
     if (cfg->hkv_refresh_interval > Q4_FA_HKV_REFRESH_MIN) {
@@ -3617,6 +3738,9 @@ void q4_fa_destroy(q4_flashadapter_kv_t *fa) {
         pthread_cond_destroy(&fa->cv_work);
         pthread_mutex_destroy(&fa->mu);
     }
+    if (fa->has_aead_hooks && fa->aead_hooks.release && fa->aead_hooks.ctx) {
+        fa->aead_hooks.release(fa->aead_hooks.ctx);
+    }
     free(fa);
 }
 
@@ -3690,6 +3814,7 @@ void q4_fa_reset(q4_flashadapter_kv_t *fa) {
         ls->hkv_steps_since_refresh = 0u;
         ls->hkv_cached_seq_len      = 0u;
         ls->hkv_working_set_valid   = false;
+        ls->hkv_stagger_seeded      = false;
         memset(ls->idx_tail_acc, 0, sizeof(ls->idx_tail_acc));
         memset(ls->hkv_last_q_ix, 0, sizeof(ls->hkv_last_q_ix));
         if (ls->idx_tq4b && ls->idx_ram_cap > 0u) {
@@ -3790,11 +3915,19 @@ static int fa_flush_page_to_spill_locked(q4_flashadapter_kv_t *fa,
         off = fa->next_disk_off;
     }
     memcpy(fa->sync_io_buf, packed_page, sizeof(q4_fa_ufs_page_t));
+    bool page_sealed = false;
+    int seal_rc = fa_aead_seal_page_inplace(&fa->aead_hooks, fa->has_aead_hooks,
+                                            fa->sync_io_buf, &page_sealed);
+    if (seal_rc != Q4_FA_OK) {
+        fa->stats.io_errors++;
+        return seal_rc;
+    }
     int rc = fa_pwrite_page4k(fa->spill_fd, fa->spill_o_direct, off, fa->sync_io_buf);
     if (rc != Q4_FA_OK) {
         fa->stats.io_errors++;
         return rc;
     }
+    if (page_sealed) fa->stats.aead_pages_sealed++;
     if (is_new) {
         ls->page_disk_off[page_id] = off;
         fa->next_disk_off += (uint64_t)Q4_FA_PAGE_BYTES;
@@ -3909,10 +4042,16 @@ static int fa_persist_and_commit_page_locked(q4_flashadapter_kv_t *fa,
                 if (cs != Q4_FA_INVALID_U32 && fa->slots[cs].state == FA_SLOT_READY) {
                     old_pg = &fa->cache_slab[cs];
                 } else if (ls->page_disk_off[page_id] != UINT64_MAX && fa->spill_fd >= 0) {
+                    bool aead_op = false, aead_rj = false;
                     if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
                                         ls->page_disk_off[page_id], fa->sync_io_buf) == Q4_FA_OK &&
-                        q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, page_id) == Q4_FA_OK) {
+                        q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, page_id) == Q4_FA_OK &&
+                        fa_aead_open_page_inplace(&fa->aead_hooks, fa->has_aead_hooks,
+                                                  fa->sync_io_buf, &aead_op, &aead_rj) == Q4_FA_OK) {
+                        if (aead_op) fa->stats.aead_pages_opened++;
                         old_pg = fa->sync_io_buf;
+                    } else if (aead_rj) {
+                        fa->stats.aead_auth_rejects++;
                     }
                 }
             }
@@ -4215,11 +4354,19 @@ static void fa_submit_prefetch_list_locked(q4_flashadapter_kv_t *fa,
             sl->pin_cnt = 1u;
             const int  fd = fa->spill_fd;
             const bool od = fa->spill_o_direct;
+            q4_fa_aead_hooks_t ah;
+            bool has_ah = false;
+            fa_aead_hooks_snapshot_locked(fa, &ah, &has_ah);
             pthread_mutex_unlock(&fa->mu);
             q4_fa_ufs_page_t *tmp = (q4_fa_ufs_page_t *)fa_alloc_aligned(Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
             int rrc = tmp ? fa_pread_page4k(fd, od, disk_off, tmp) : Q4_FA_ERR_OOM;
+            bool aead_op = false, aead_rj = false;
             if (rrc == Q4_FA_OK) rrc = q4_fa_validate_page4k(tmp, (uint16_t)qsa_slot, pid);
+            if (rrc == Q4_FA_OK) rrc = fa_aead_open_page_inplace(&ah, has_ah, tmp, &aead_op, &aead_rj);
+            fa_aead_hooks_release_snap(&ah, has_ah);
             pthread_mutex_lock(&fa->mu);
+            if (aead_op) fa->stats.aead_pages_opened++;
+            if (aead_rj) fa->stats.aead_auth_rejects++;
             if (rrc == Q4_FA_OK && tmp) {
                 memcpy(&fa->cache_slab[ns], tmp, sizeof(q4_fa_ufs_page_t));
                 sl->state = FA_SLOT_READY;
@@ -4364,16 +4511,26 @@ int q4_fa_read_page4k_cached(q4_flashadapter_kv_t *fa,
 
     const int  fd = fa->spill_fd;
     const bool od = fa->spill_o_direct;
+    q4_fa_aead_hooks_t ah;
+    bool has_ah = false;
+    fa_aead_hooks_snapshot_locked(fa, &ah, &has_ah);
     pthread_mutex_unlock(&fa->mu);
 
     q4_fa_ufs_page_t *tmp = (q4_fa_ufs_page_t *)fa_alloc_aligned(
         Q4_FA_PAGE_BYTES, sizeof(q4_fa_ufs_page_t));
     int rrc = tmp ? fa_pread_page4k(fd, od, disk_off, tmp) : Q4_FA_ERR_OOM;
+    bool aead_op = false, aead_rj = false;
     if (rrc == Q4_FA_OK) {
         rrc = q4_fa_validate_page4k(tmp, (uint16_t)qsa_slot, page_id);
     }
+    if (rrc == Q4_FA_OK) {
+        rrc = fa_aead_open_page_inplace(&ah, has_ah, tmp, &aead_op, &aead_rj);
+    }
+    fa_aead_hooks_release_snap(&ah, has_ah);
 
     pthread_mutex_lock(&fa->mu);
+    if (aead_op) fa->stats.aead_pages_opened++;
+    if (aead_rj) fa->stats.aead_auth_rejects++;
     if (rrc == Q4_FA_OK && tmp) {
         fa->stats.ufs_bytes_read_sync += Q4_FA_PAGE_BYTES;
         if (reserved_s != Q4_FA_INVALID_U32) {
@@ -4687,7 +4844,15 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
             memcpy(ls->hkv_cached_pages, exact_pages, (size_t)n_store * sizeof(uint32_t));
             ls->hkv_cached_n_pages      = n_store;
             memcpy(ls->hkv_last_q_ix, exact_q_ix_512, sizeof(ls->hkv_last_q_ix));
-            ls->hkv_steps_since_refresh = 1u;
+            if (fa->cfg.hkv_stagger && !ls->hkv_stagger_seeded) {
+                const uint32_t r_int = fa->cfg.hkv_refresh_interval;
+                const uint32_t n_lay = fa->cfg.n_qsa_layers ? fa->cfg.n_qsa_layers : 1u;
+                const uint32_t phase = (qsa_slot * r_int) / n_lay;
+                ls->hkv_steps_since_refresh = (phase == 0u) ? 1u : (r_int - phase + 1u);
+                ls->hkv_stagger_seeded      = true;
+            } else {
+                ls->hkv_steps_since_refresh = 1u;
+            }
             ls->hkv_cached_seq_len      = n_kv;
             ls->hkv_working_set_valid   = (n_store > 0u);
         }
@@ -4906,9 +5071,13 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
 
             const int  fd = fa->spill_fd;
             const bool od = fa->spill_o_direct;
+            q4_fa_aead_hooks_t ah;
+            bool has_ah = false;
+            fa_aead_hooks_snapshot_locked(fa, &ah, &has_ah);
             pthread_mutex_unlock(&fa->mu);
 
             uint32_t sync_iops_runs = 0u;
+            uint64_t cold_aead_opened = 0ULL, cold_aead_rej = 0ULL;
             int first_io_err = Q4_FA_OK;
             uint32_t r0 = 0u;
             while (r0 < n_cold) {
@@ -4927,13 +5096,22 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                         jrc = q4_fa_validate_page4k(&temp_sync_pages[j],
                                                     (uint16_t)qsa_slot, cold_reqs[j].pid);
                     }
+                    if (jrc == Q4_FA_OK) {
+                        bool aop = false, arj = false;
+                        jrc = fa_aead_open_page_inplace(&ah, has_ah, &temp_sync_pages[j], &aop, &arj);
+                        if (aop) cold_aead_opened++;
+                        if (arj) cold_aead_rej++;
+                    }
                     cold_reqs[j].err = jrc;
                     if (jrc != Q4_FA_OK && first_io_err == Q4_FA_OK) first_io_err = jrc;
                 }
                 r0 = r1;
             }
+            fa_aead_hooks_release_snap(&ah, has_ah);
 
             pthread_mutex_lock(&fa->mu);
+            fa->stats.aead_pages_opened += cold_aead_opened;
+            fa->stats.aead_auth_rejects += cold_aead_rej;
             vr.hkv_sync_iops_runs = sync_iops_runs;
             fa->stats.hkv_sync_iops_runs += (uint64_t)sync_iops_runs;
 
@@ -5048,10 +5226,16 @@ int q4_fa_verify_and_attend_d0(q4_flashadapter_kv_t *fa,
                                     if (cs != Q4_FA_INVALID_U32 && fa->slots[cs].state == FA_SLOT_READY) {
                                         sub_pg = &fa->cache_slab[cs];
                                     } else if (ls->page_disk_off[pid] != UINT64_MAX && fa->spill_fd >= 0) {
+                                        bool aop = false, arj = false;
                                         if (fa_pread_page4k(fa->spill_fd, fa->spill_o_direct,
                                                             ls->page_disk_off[pid], fa->sync_io_buf) == Q4_FA_OK &&
-                                            q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, pid) == Q4_FA_OK) {
+                                            q4_fa_validate_page4k(fa->sync_io_buf, (uint16_t)qsa_slot, pid) == Q4_FA_OK &&
+                                            fa_aead_open_page_inplace(&fa->aead_hooks, fa->has_aead_hooks,
+                                                                      fa->sync_io_buf, &aop, &arj) == Q4_FA_OK) {
+                                            if (aop) fa->stats.aead_pages_opened++;
                                             sub_pg = fa->sync_io_buf;
+                                        } else if (arj) {
+                                            fa->stats.aead_auth_rejects++;
                                         }
                                     }
                                 }
@@ -5218,12 +5402,90 @@ void q4_fa_get_stats(const q4_flashadapter_kv_t *fa, q4_fa_stats_t *out_stats) {
     out_stats->hkv_select_m1p4_enabled     = m->cfg.hkv_select_m1p4;
     out_stats->hkv_refresh_interval        = m->cfg.hkv_refresh_interval;
     out_stats->hkv_drift_cos_tau           = m->cfg.hkv_drift_cos_tau;
+    out_stats->hkv_allow_ri16              = m->cfg.hkv_allow_ri16;
+    out_stats->hkv_stagger_enabled         = m->cfg.hkv_stagger;
     out_stats->idx_spill_enabled           = m->cfg.enable_idx_spill;
     out_stats->idx_spill_exact_fp16        = m->cfg.enable_idx_spill;
     out_stats->idx_spill_file_open         = (m->idx_spill_fd >= 0);
     out_stats->idx_spill_o_direct_active   = m->idx_spill_o_direct;
     out_stats->persistent_archive          = m->cfg.persistent_archive;
     out_stats->idx_ram_cap_blks_per_layer  = m->cfg.idx_ram_cap_blks_per_layer;
+    pthread_mutex_unlock(&m->mu);
+}
+
+void q4_fa_set_aead_hooks(q4_flashadapter_kv_t *fa, const q4_fa_aead_hooks_t *hooks_opt) {
+    if (!fa) return;
+    q4_fa_aead_hooks_t old_hooks;
+    bool had_old = false;
+    memset(&old_hooks, 0, sizeof(old_hooks));
+
+    q4_fa_aead_hooks_t new_hooks;
+    bool has_new = (hooks_opt != NULL && hooks_opt->is_active != NULL &&
+                    hooks_opt->seal_buf != NULL && hooks_opt->open_buf != NULL);
+    memset(&new_hooks, 0, sizeof(new_hooks));
+    if (has_new) {
+        new_hooks = *hooks_opt;
+        if (new_hooks.retain && new_hooks.ctx) new_hooks.retain(new_hooks.ctx);
+    }
+
+    pthread_mutex_lock(&fa->mu);
+    had_old          = fa->has_aead_hooks;
+    old_hooks        = fa->aead_hooks;
+    fa->has_aead_hooks = has_new;
+    fa->aead_hooks     = new_hooks;
+    pthread_mutex_unlock(&fa->mu);
+
+    if (had_old && old_hooks.release && old_hooks.ctx) {
+        old_hooks.release(old_hooks.ctx);
+    }
+}
+
+int q4_fa_set_hkv_policy(q4_flashadapter_kv_t *fa,
+                         uint32_t refresh_interval,
+                         bool stagger,
+                         float drift_cos_tau,
+                         bool allow_ri16) {
+    if (!fa) return Q4_FA_ERR_INVALID_ARG;
+    uint32_t san_r = Q4_FA_HKV_REFRESH_MIN;
+    float    san_t = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+    int rc = q4_fa_hkv_sanitize_refresh_policy_ex(refresh_interval, drift_cos_tau,
+                                                  true, allow_ri16, &san_r, &san_t);
+    if (rc != Q4_FA_OK) return rc;
+
+    pthread_mutex_lock(&fa->mu);
+    fa->cfg.hkv_refresh_interval = san_r;
+    fa->cfg.hkv_stagger          = stagger;
+    fa->cfg.hkv_drift_cos_tau    = san_t;
+    fa->cfg.hkv_allow_ri16       = allow_ri16;
+    if (fa->layers) {
+        for (uint32_t l = 0u; l < fa->cfg.n_qsa_layers; ++l) {
+            fa->layers[l].hkv_working_set_valid   = false;
+            fa->layers[l].hkv_stagger_seeded      = false;
+            fa->layers[l].hkv_steps_since_refresh = 0u;
+        }
+    }
+    pthread_mutex_unlock(&fa->mu);
+    return Q4_FA_OK;
+}
+
+void q4_fa_get_hkv_policy(const q4_flashadapter_kv_t *fa,
+                          uint32_t *out_refresh_interval,
+                          bool *out_stagger,
+                          float *out_drift_cos_tau,
+                          bool *out_allow_ri16) {
+    if (!fa) {
+        if (out_refresh_interval) *out_refresh_interval = Q4_FA_HKV_REFRESH_MIN;
+        if (out_stagger)          *out_stagger          = false;
+        if (out_drift_cos_tau)    *out_drift_cos_tau    = Q4_FA_HKV_DRIFT_TAU_DEFAULT;
+        if (out_allow_ri16)       *out_allow_ri16       = false;
+        return;
+    }
+    q4_flashadapter_kv_t *m = (q4_flashadapter_kv_t *)fa;
+    pthread_mutex_lock(&m->mu);
+    if (out_refresh_interval) *out_refresh_interval = m->cfg.hkv_refresh_interval;
+    if (out_stagger)          *out_stagger          = m->cfg.hkv_stagger;
+    if (out_drift_cos_tau)    *out_drift_cos_tau    = m->cfg.hkv_drift_cos_tau;
+    if (out_allow_ri16)       *out_allow_ri16       = m->cfg.hkv_allow_ri16;
     pthread_mutex_unlock(&m->mu);
 }
 

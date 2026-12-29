@@ -77,13 +77,20 @@ ET_DYN = 3
 EM_AARCH64 = 183
 EM_HEXAGON = 164
 PT_LOAD = 1
+PT_DYNAMIC = 2
 SHT_DYNAMIC = 6
 SHT_DYNSYM = 11
 DT_NULL = 0
 DT_NEEDED = 1
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_STRSZ = 10
+DT_SYMENT = 11
 DT_SONAME = 14
 DT_RPATH = 15
 DT_RUNPATH = 29
+DT_GNU_HASH = 0x6FFFFEF5
 PAGE_ALIGN_16K = 0x4000
 
 NDK_ALLOWED_NEEDED: Set[str] = {
@@ -525,7 +532,16 @@ RE_KT_LOAD_LIB = re.compile(r"\bSystem\.loadLibrary\s*\(\s*([^)]+?)\s*\)")
 RE_KT_DECL = re.compile(
     r"\b(?:(companion\s+object)|(object|class|interface)\s+([A-Za-z_][A-Za-z0-9_]*))\b"
 )
-RE_KT_EXT_FUN = re.compile(r"\bexternal\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+RE_KT_EXT_FUN = re.compile(
+    r"\bexternal\b"
+    r"(?:\s+(?:(?:public|private|internal|protected|inline|tailrec|operator|infix|suspend|"
+    r"actual|expect|override|final|open|synchronized)\b|"
+    r"@[A-Za-z_][A-Za-z0-9_.]*(?:\s*\([^)]*\))?))*"
+    r"\s+fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+)
+RE_KT_NON_BODY_DECL = re.compile(
+    r"\b(?:fun|val|var|typealias|import|package)\b"
+)
 
 
 def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
@@ -552,6 +568,7 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
     scope_stack: List[Tuple[int, Optional[str]]] = []
     pending_scope: Optional[Tuple[bool, Optional[str]]] = None  # (is_companion, name)
     brace_depth = 0
+    paren_depth = 0
     methods: List[JniMethodDecl] = []
 
     i = 0
@@ -590,6 +607,21 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
                     i += 1
             continue
 
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+
+        if ch in (";", "=") and paren_depth == 0:
+            pending_scope = None
+            i += 1
+            continue
+
         if ch == "{":
             brace_depth += 1
             if pending_scope is not None:
@@ -603,13 +635,21 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
             while scope_stack and scope_stack[-1][0] >= brace_depth:
                 scope_stack.pop()
             brace_depth = max(0, brace_depth - 1)
+            pending_scope = None
             i += 1
             continue
 
-        # Check for external fun
-        if text[i : i + 8] == "external":
+        # Check for external fun (modifier-tolerant, e.g. `external synchronized fun`, `external private fun`)
+        if (
+            ch == "e"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+            and text[i : i + 8] == "external"
+        ):
             m_ef = RE_KT_EXT_FUN.match(text, i)
             if m_ef:
+                # Any brace-less class/object header before `external ... fun` has ended.
+                if paren_depth == 0:
+                    pending_scope = None
                 line_no = text.count("\n", 0, i) + 1
                 fname = m_ef.group(1)
                 p_start = m_ef.end()
@@ -667,6 +707,19 @@ def parse_kotlin_external_funs(kt_path: Path) -> Dict[str, Any]:
                     )
                 )
                 i = k
+                continue
+
+        # Reset brace-less pending_scope if another declaration starts outside constructor parens
+        if (
+            pending_scope is not None
+            and paren_depth == 0
+            and ch in ("f", "v", "t", "i", "p")
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            m_nb = RE_KT_NON_BODY_DECL.match(text, i)
+            if m_nb:
+                pending_scope = None
+                i = m_nb.end()
                 continue
 
         # Check for class / object / companion object headers
@@ -785,8 +838,22 @@ def symbol_matched_by_map(sym: str, global_patterns: Sequence[str]) -> bool:
 # Layer 2 & Layer 3: Pure-Python ELF64 (ARM64) & ELF32 (Hexagon) Auditors
 # ---------------------------------------------------------------------------
 
+def _vaddr_to_offset(vaddr: int, pt_loads: Sequence[Dict[str, int]]) -> Optional[int]:
+    """Map an ELF virtual address to a file offset using PT_LOAD segments."""
+    for seg in pt_loads:
+        seg_va = seg["vaddr"]
+        seg_fsz = seg["filesz"]
+        if seg_va <= vaddr < seg_va + seg_fsz:
+            return seg["offset"] + (vaddr - seg_va)
+    return None
+
+
 def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
-    """Parse an ARM64 Android ELF64 little-endian shared library cleanly without external tools."""
+    """Parse an ARM64 Android ELF64 little-endian shared library cleanly without external tools.
+
+    Supports both section-headered and section-header-stripped (PT_DYNAMIC-only) ELFs,
+    failing closed when neither SHT_DYNAMIC nor PT_DYNAMIC is present.
+    """
     if len(data) < 64 or data[:4] != ELF_MAGIC:
         raise ValueError("Not an ELF file")
     if data[4] != ELFCLASS64 or data[5] != ELFDATA2LSB:
@@ -809,6 +876,7 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
     ) = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
 
     pt_loads: List[Dict[str, int]] = []
+    pt_dynamics: List[Dict[str, int]] = []
     for idx in range(e_phnum):
         off = e_phoff + idx * e_phentsize
         if off + 56 > len(data):
@@ -816,15 +884,18 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
         p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = (
             struct.unpack_from("<IIQQQQQQ", data, off)
         )
+        seg_info = {
+            "flags": p_flags,
+            "offset": p_offset,
+            "vaddr": p_vaddr,
+            "filesz": p_filesz,
+            "memsz": p_memsz,
+            "align": p_align,
+        }
         if p_type == PT_LOAD:
-            pt_loads.append({
-                "flags": p_flags,
-                "offset": p_offset,
-                "vaddr": p_vaddr,
-                "filesz": p_filesz,
-                "memsz": p_memsz,
-                "align": p_align,
-            })
+            pt_loads.append(seg_info)
+        elif p_type == PT_DYNAMIC:
+            pt_dynamics.append(seg_info)
 
     sections: List[Tuple[int, ...]] = []
     for idx in range(e_shnum):
@@ -833,12 +904,15 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
             raise ValueError(f"Truncated ELF64 section header {idx}")
         sections.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
 
-    def cstr(offset: int) -> str:
+    def cstr(offset: int, limit: Optional[int] = None) -> str:
         if offset < 0 or offset >= len(data):
             return ""
-        end = data.find(b"\x00", offset)
+        hi = len(data) if limit is None else min(len(data), limit)
+        if offset >= hi:
+            return ""
+        end = data.find(b"\x00", offset, hi)
         if end < 0:
-            end = len(data)
+            end = hi
         return data[offset:end].decode("utf-8", "replace")
 
     needed: List[str] = []
@@ -846,11 +920,15 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
     runpath: List[str] = []
     exported_syms: List[str] = []
     imported_syms: List[str] = []
+    has_dynamic = False
+    has_dynsym = False
 
     for sh in sections:
         _nm, sh_type, _fl, _ad, sh_off, sh_sz, sh_link, _inf, _al, sh_ent = sh
         if sh_type == SHT_DYNAMIC and sh_ent >= 16 and 0 <= sh_link < len(sections):
+            has_dynamic = True
             str_off = sections[sh_link][4]
+            str_lim = str_off + sections[sh_link][5]
             for pos in range(sh_off, sh_off + sh_sz, sh_ent):
                 if pos + 16 > len(data):
                     break
@@ -858,13 +936,15 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
                 if d_tag == DT_NULL:
                     break
                 if d_tag == DT_NEEDED:
-                    needed.append(cstr(str_off + d_val))
+                    needed.append(cstr(str_off + d_val, str_lim))
                 elif d_tag == DT_SONAME:
-                    soname = cstr(str_off + d_val)
+                    soname = cstr(str_off + d_val, str_lim)
                 elif d_tag in (DT_RPATH, DT_RUNPATH):
-                    runpath.append(cstr(str_off + d_val))
+                    runpath.append(cstr(str_off + d_val, str_lim))
         elif sh_type == SHT_DYNSYM and sh_ent >= 24 and 0 <= sh_link < len(sections):
+            has_dynsym = True
             str_off = sections[sh_link][4]
+            str_lim = str_off + sections[sh_link][5]
             for pos in range(sh_off, sh_off + sh_sz, sh_ent):
                 if pos + 24 > len(data):
                     break
@@ -873,13 +953,131 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
                 )
                 bind = st_info >> 4
                 vis = st_other & 0x3
-                sym_name = cstr(str_off + st_name)
+                sym_name = cstr(str_off + st_name, str_lim)
                 if not sym_name:
                     continue
                 if st_shndx != 0 and bind in (1, 2) and vis in (0, 3):
                     exported_syms.append(sym_name)
                 elif st_shndx == 0:
                     imported_syms.append(sym_name)
+
+    # Fallback to PT_DYNAMIC when section headers are stripped (e_shnum == 0 or SHT_DYNAMIC absent)
+    if (not has_dynamic or not has_dynsym) and pt_dynamics:
+        dyn_seg = pt_dynamics[0]
+        dyn_off = dyn_seg["offset"]
+        dyn_end = min(len(data), dyn_off + dyn_seg["filesz"])
+        raw_needed: List[int] = []
+        raw_runpath: List[int] = []
+        raw_soname: Optional[int] = None
+        dt_strtab_va: Optional[int] = None
+        dt_strsz: Optional[int] = None
+        dt_symtab_va: Optional[int] = None
+        dt_syment: int = 24
+        dt_hash_va: Optional[int] = None
+        dt_gnu_hash_va: Optional[int] = None
+
+        for pos in range(dyn_off, dyn_end, 16):
+            if pos + 16 > len(data):
+                break
+            d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+            if d_tag == DT_NULL:
+                break
+            if d_tag == DT_NEEDED:
+                raw_needed.append(d_val)
+            elif d_tag == DT_SONAME:
+                raw_soname = d_val
+            elif d_tag in (DT_RPATH, DT_RUNPATH):
+                raw_runpath.append(d_val)
+            elif d_tag == DT_STRTAB:
+                dt_strtab_va = d_val
+            elif d_tag == DT_STRSZ:
+                dt_strsz = d_val
+            elif d_tag == DT_SYMTAB:
+                dt_symtab_va = d_val
+            elif d_tag == DT_SYMENT and d_val >= 24:
+                dt_syment = d_val
+            elif d_tag == DT_HASH:
+                dt_hash_va = d_val
+            elif d_tag == DT_GNU_HASH:
+                dt_gnu_hash_va = d_val
+
+        if dt_strtab_va is None:
+            raise ValueError("ELF64 PT_DYNAMIC missing DT_STRTAB")
+        str_off = _vaddr_to_offset(dt_strtab_va, pt_loads)
+        if str_off is None:
+            raise ValueError(f"ELF64 PT_DYNAMIC DT_STRTAB VA 0x{dt_strtab_va:x} not mapped by PT_LOAD")
+        str_lim = (str_off + dt_strsz) if dt_strsz is not None else len(data)
+
+        if not has_dynamic:
+            has_dynamic = True
+            for off_v in raw_needed:
+                needed.append(cstr(str_off + off_v, str_lim))
+            if raw_soname is not None:
+                soname = cstr(str_off + raw_soname, str_lim)
+            for off_v in raw_runpath:
+                runpath.append(cstr(str_off + off_v, str_lim))
+
+        if not has_dynsym and dt_symtab_va is not None:
+            sym_off = _vaddr_to_offset(dt_symtab_va, pt_loads)
+            if sym_off is None:
+                raise ValueError(f"ELF64 PT_DYNAMIC DT_SYMTAB VA 0x{dt_symtab_va:x} not mapped by PT_LOAD")
+            sym_count: Optional[int] = None
+            if dt_hash_va is not None:
+                h_off = _vaddr_to_offset(dt_hash_va, pt_loads)
+                if h_off is not None and h_off + 8 <= len(data):
+                    _nbucket, nchain = struct.unpack_from("<II", data, h_off)
+                    sym_count = nchain
+            if sym_count is None and dt_gnu_hash_va is not None:
+                gh_off = _vaddr_to_offset(dt_gnu_hash_va, pt_loads)
+                if gh_off is not None and gh_off + 16 <= len(data):
+                    nbuckets, symoffset, bloom_sz, _bloom_shift = struct.unpack_from("<IIII", data, gh_off)
+                    buckets_off = gh_off + 16 + bloom_sz * 8
+                    chains_off = buckets_off + nbuckets * 4
+                    if buckets_off + nbuckets * 4 <= len(data):
+                        max_sym = 0
+                        for bi in range(nbuckets):
+                            bv = struct.unpack_from("<I", data, buckets_off + bi * 4)[0]
+                            if bv > max_sym:
+                                max_sym = bv
+                        if max_sym >= symoffset:
+                            cur = max_sym
+                            while True:
+                                c_off = chains_off + (cur - symoffset) * 4
+                                if c_off + 4 > len(data):
+                                    break
+                                cv = struct.unpack_from("<I", data, c_off)[0]
+                                if (cv & 1) != 0:
+                                    break
+                                cur += 1
+                            sym_count = cur + 1
+                        else:
+                            sym_count = symoffset
+            if sym_count is None and dt_strtab_va > dt_symtab_va:
+                sym_count = (dt_strtab_va - dt_symtab_va) // dt_syment
+
+            if sym_count is not None:
+                has_dynsym = True
+                for si in range(sym_count):
+                    pos = sym_off + si * dt_syment
+                    if pos + 24 > len(data):
+                        break
+                    st_name, st_info, st_other, st_shndx, _st_val, _st_sz = struct.unpack_from(
+                        "<IBBHQQ", data, pos
+                    )
+                    bind = st_info >> 4
+                    vis = st_other & 0x3
+                    sym_name = cstr(str_off + st_name, str_lim)
+                    if not sym_name:
+                        continue
+                    if st_shndx != 0 and bind in (1, 2) and vis in (0, 3):
+                        exported_syms.append(sym_name)
+                    elif st_shndx == 0:
+                        imported_syms.append(sym_name)
+
+    if not has_dynamic:
+        raise ValueError("ELF64 missing dynamic table (neither SHT_DYNAMIC nor PT_DYNAMIC present)")
+    if not has_dynsym:
+        raise ValueError("ELF64 missing dynamic symbol table (neither SHT_DYNSYM nor DT_SYMTAB present)")
 
     return {
         "e_type": e_type,
@@ -895,7 +1093,11 @@ def parse_elf64_arm64(data: bytes) -> Dict[str, Any]:
 
 
 def parse_elf32_hexagon(data: bytes) -> Dict[str, Any]:
-    """Parse a Hexagon DSP ELF32 little-endian shared skeleton without external tools."""
+    """Parse a Hexagon DSP ELF32 little-endian shared skeleton without external tools.
+
+    Supports both section-headered and section-header-stripped (PT_DYNAMIC-only) ELFs,
+    failing closed when neither SHT_DYNAMIC nor PT_DYNAMIC is present.
+    """
     if len(data) < 52 or data[:4] != ELF_MAGIC:
         raise ValueError("Not an ELF file")
     if data[4] != ELFCLASS32 or data[5] != ELFDATA2LSB:
@@ -906,16 +1108,38 @@ def parse_elf32_hexagon(data: bytes) -> Dict[str, Any]:
         e_machine,
         _e_version,
         _e_entry,
-        _e_phoff,
+        e_phoff,
         e_shoff,
         e_flags,
         _e_ehsize,
-        _e_phentsize,
-        _e_phnum,
+        e_phentsize,
+        e_phnum,
         e_shentsize,
         e_shnum,
         _e_shstrndx,
     ) = struct.unpack_from("<HHIIIIIHHHHHH", data, 16)
+
+    pt_loads: List[Dict[str, int]] = []
+    pt_dynamics: List[Dict[str, int]] = []
+    for idx in range(e_phnum):
+        off = e_phoff + idx * e_phentsize
+        if off + 32 > len(data):
+            raise ValueError(f"Truncated ELF32 program header {idx}")
+        p_type, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_flags, p_align = (
+            struct.unpack_from("<IIIIIIII", data, off)
+        )
+        seg_info = {
+            "flags": p_flags,
+            "offset": p_offset,
+            "vaddr": p_vaddr,
+            "filesz": p_filesz,
+            "memsz": p_memsz,
+            "align": p_align,
+        }
+        if p_type == PT_LOAD:
+            pt_loads.append(seg_info)
+        elif p_type == PT_DYNAMIC:
+            pt_dynamics.append(seg_info)
 
     sections: List[Tuple[int, ...]] = []
     for idx in range(e_shnum):
@@ -924,22 +1148,28 @@ def parse_elf32_hexagon(data: bytes) -> Dict[str, Any]:
             raise ValueError(f"Truncated ELF32 section header {idx}")
         sections.append(struct.unpack_from("<IIIIIIIIII", data, off))
 
-    def cstr(offset: int) -> str:
+    def cstr(offset: int, limit: Optional[int] = None) -> str:
         if offset < 0 or offset >= len(data):
             return ""
-        end = data.find(b"\x00", offset)
+        hi = len(data) if limit is None else min(len(data), limit)
+        if offset >= hi:
+            return ""
+        end = data.find(b"\x00", offset, hi)
         if end < 0:
-            end = len(data)
+            end = hi
         return data[offset:end].decode("utf-8", "replace")
 
     needed: List[str] = []
     soname: Optional[str] = None
     runpath: List[str] = []
+    has_dynamic = False
 
     for sh in sections:
         _nm, sh_type, _fl, _ad, sh_off, sh_sz, sh_link, _inf, _al, sh_ent = sh
         if sh_type == SHT_DYNAMIC and sh_ent >= 8 and 0 <= sh_link < len(sections):
+            has_dynamic = True
             str_off = sections[sh_link][4]
+            str_lim = str_off + sections[sh_link][5]
             for pos in range(sh_off, sh_off + sh_sz, sh_ent):
                 if pos + 8 > len(data):
                     break
@@ -947,11 +1177,53 @@ def parse_elf32_hexagon(data: bytes) -> Dict[str, Any]:
                 if d_tag == DT_NULL:
                     break
                 if d_tag == DT_NEEDED:
-                    needed.append(cstr(str_off + d_val))
+                    needed.append(cstr(str_off + d_val, str_lim))
                 elif d_tag == DT_SONAME:
-                    soname = cstr(str_off + d_val)
+                    soname = cstr(str_off + d_val, str_lim)
                 elif d_tag in (DT_RPATH, DT_RUNPATH):
-                    runpath.append(cstr(str_off + d_val))
+                    runpath.append(cstr(str_off + d_val, str_lim))
+
+    if not has_dynamic and pt_dynamics:
+        dyn_seg = pt_dynamics[0]
+        dyn_off = dyn_seg["offset"]
+        dyn_end = min(len(data), dyn_off + dyn_seg["filesz"])
+        raw_needed: List[int] = []
+        raw_runpath: List[int] = []
+        raw_soname: Optional[int] = None
+        dt_strtab_va: Optional[int] = None
+        dt_strsz: Optional[int] = None
+        for pos in range(dyn_off, dyn_end, 8):
+            if pos + 8 > len(data):
+                break
+            d_tag, d_val = struct.unpack_from("<iI", data, pos)
+            if d_tag == DT_NULL:
+                break
+            if d_tag == DT_NEEDED:
+                raw_needed.append(d_val)
+            elif d_tag == DT_SONAME:
+                raw_soname = d_val
+            elif d_tag in (DT_RPATH, DT_RUNPATH):
+                raw_runpath.append(d_val)
+            elif d_tag == DT_STRTAB:
+                dt_strtab_va = d_val
+            elif d_tag == DT_STRSZ:
+                dt_strsz = d_val
+        if dt_strtab_va is None:
+            raise ValueError("ELF32 PT_DYNAMIC missing DT_STRTAB")
+        str_off = _vaddr_to_offset(dt_strtab_va, pt_loads)
+        if str_off is None:
+            raise ValueError(f"ELF32 PT_DYNAMIC DT_STRTAB VA 0x{dt_strtab_va:x} not mapped by PT_LOAD")
+        str_lim = (str_off + dt_strsz) if dt_strsz is not None else len(data)
+        has_dynamic = True
+        for off_v in raw_needed:
+            needed.append(cstr(str_off + off_v, str_lim))
+        if raw_soname is not None:
+            soname = cstr(str_off + raw_soname, str_lim)
+        for off_v in raw_runpath:
+            runpath.append(cstr(str_off + off_v, str_lim))
+
+    if not has_dynamic:
+        raise ValueError("ELF32 Hexagon missing dynamic table (neither SHT_DYNAMIC nor PT_DYNAMIC present)")
 
     return {
         "e_type": e_type,
@@ -1025,9 +1297,22 @@ def audit_arm64_jni_so(
     loads = info["pt_loads"]
     if not loads:
         failures.append("No PT_LOAD segments found")
-    bad_align = [hex(seg["align"]) for seg in loads if seg["align"] != PAGE_ALIGN_16K]
+    bad_align = [
+        hex(seg["align"])
+        for seg in loads
+        if seg["align"] < PAGE_ALIGN_16K or (seg["align"] % PAGE_ALIGN_16K) != 0
+    ]
     if bad_align:
-        failures.append(f"Non-16KB PT_LOAD alignment: {bad_align} (expected 0x4000)")
+        failures.append(f"Non-16KB PT_LOAD alignment: {bad_align} (expected >= 0x4000 and multiple of 0x4000)")
+    bad_congruence = [
+        f"off=0x{seg['offset']:x},va=0x{seg['vaddr']:x}"
+        for seg in loads
+        if (seg["offset"] % PAGE_ALIGN_16K) != (seg["vaddr"] % PAGE_ALIGN_16K)
+    ]
+    if bad_congruence:
+        failures.append(
+            f"Non-16KB PT_LOAD offset/vaddr congruence mismatch (offset % 0x4000 != vaddr % 0x4000): {bad_congruence}"
+        )
 
     disallowed_needed = [lib for lib in info["needed"] if lib not in NDK_ALLOWED_NEEDED]
     if disallowed_needed:
@@ -1324,7 +1609,7 @@ def discover_android_kotlin_bridges(android_root: Path) -> Tuple[Dict[str, Dict[
     errors: List[str] = []
     for kt_file in sorted(java_root.rglob("*.kt")):
         raw = kt_file.read_text(encoding="utf-8", errors="replace")
-        if "external fun" not in raw and "external\n" not in raw:
+        if "external" not in raw:
             continue
         parsed = parse_kotlin_external_funs(kt_file)
         if not parsed["methods"]:
@@ -1459,6 +1744,8 @@ def check_static_jni_3way_parity(
             gpats = minfo["global_patterns"]
             if not minfo["hides_local_star"]:
                 failures.append(f"{spec.map_relpath} missing 'local: *;' symbol-hiding rule")
+            if any(pat == "*" for pat in gpats):
+                failures.append(f"{spec.map_relpath} contains forbidden bare '*' global export wildcard")
             for sym in sorted(kt_methods.keys()):
                 if not symbol_matched_by_map(sym, gpats):
                     failures.append(f"{spec.map_relpath} hides required Kotlin export: {sym}")
@@ -1716,22 +2003,26 @@ def check_env_contract(
     android_root: Path,
     strict: bool = False,
 ) -> CheckResult:
-    """Audit v4.2 Engine <-> APK environment variables across C and Kotlin sources."""
-    engine_dirs = ("src", "src_img", "src_ocr", "src_reflex", "src_audio")
+    """Audit v4.2 Engine <-> APK environment variables across C and Kotlin sources (comments stripped)."""
+    engine_dirs = ("src", "include", "src_img", "src_ocr", "src_reflex", "src_audio")
     engine_corpus_parts: List[str] = []
     for d in engine_dirs:
         p = engine_root / d
         if p.is_dir():
             for f in p.rglob("*"):
                 if f.is_file() and f.suffix in (".c", ".h"):
-                    engine_corpus_parts.append(f.read_text(encoding="utf-8", errors="replace"))
+                    engine_corpus_parts.append(
+                        strip_c_like_comments(f.read_text(encoding="utf-8", errors="replace"))
+                    )
     engine_corpus = "\n".join(engine_corpus_parts)
 
     kt_root = android_root / "app" / "src" / "main" / "java"
     android_corpus_parts: List[str] = []
     if kt_root.is_dir():
         for f in kt_root.rglob("*.kt"):
-            android_corpus_parts.append(f.read_text(encoding="utf-8", errors="replace"))
+            android_corpus_parts.append(
+                strip_c_like_comments(f.read_text(encoding="utf-8", errors="replace"))
+            )
     android_corpus = "\n".join(android_corpus_parts)
 
     matrix: Dict[str, Dict[str, Dict[str, bool]]] = {}
@@ -1746,11 +2037,14 @@ def check_env_contract(
             matrix[domain][var] = {"engine": in_eng, "android": in_and}
             if in_and and not in_eng:
                 one_sided.append(f"{domain}:{var} (set in Android, NOT read in Engine)")
+            elif in_eng and not in_and:
+                one_sided.append(f"{domain}:{var} (read in Engine, NOT set in Android)")
             elif not in_and and not in_eng:
-                missing_both.append(f"{domain}:{var}")
+                missing_both.append(f"{domain}:{var} (unwired in both Android and Engine)")
 
-    failures = list(one_sided) if strict else []
-    warnings = [] if strict else list(one_sided)
+    all_issues = list(one_sided) + list(missing_both)
+    failures = all_issues if strict else []
+    warnings = [] if strict else all_issues
     total_vars = sum(len(v) for v in V42_ENV_CONTRACT.values())
     both_ok = sum(
         1
@@ -1759,7 +2053,7 @@ def check_env_contract(
         if st["engine"] and st["android"]
     )
     summary = (
-        f"locked={both_ok}/{total_vars} one_sided_android_only={len(one_sided)} "
+        f"locked={both_ok}/{total_vars} one_sided={len(one_sided)} "
         f"not_yet_wired={len(missing_both)} strict={strict}"
     )
     return CheckResult(
@@ -1831,6 +2125,10 @@ def build_synthetic_elf64_arm64(
     runpath: Optional[str] = None,
     e_machine: int = EM_AARCH64,
     e_type: int = ET_DYN,
+    strip_sections: bool = False,
+    omit_pt_dynamic: bool = False,
+    pt_load_offset: int = 0,
+    pt_load_vaddr: int = 0,
 ) -> bytes:
     """Construct a valid minimal ELF64 little-endian shared library in memory for testing."""
     # Build .shstrtab section name table so GNU binutils nm -D & llvm-nm -D both parse cleanly
@@ -1856,13 +2154,14 @@ def build_synthetic_elf64_arm64(
 
     # Layout offsets before building .dynamic (so DT_STRTAB/DT_SYMTAB have exact addresses):
     # [0..64): ELF64 header
-    # [64..120): 1x PT_LOAD program header (56 bytes)
-    # [128..144): .text (16 bytes of AArch64 RET instructions)
-    # [144..): .dynstr, .dynsym, .dynamic, .shstrtab, 6 section headers
+    # [64..176): up to 2 program headers (PT_LOAD + optional PT_DYNAMIC, 56 bytes each)
+    # [192..208): .text (16 bytes of AArch64 RET instructions)
+    # [208..): .dynstr, .dynsym, .hash, .dynamic, .shstrtab, 6 section headers
     phoff = 64
-    text_off = 128
+    phnum = 1 if omit_pt_dynamic else 2
+    text_off = 192
     text_bytes = b"\xc0\x03\x5f\xd6" * 4  # 4x AArch64 `ret`
-    dynstr_off = 144
+    dynstr_off = 208
 
     # Build .dynsym entries (24 bytes each): STN_UNDEF + exported (shndx=1=.text) + imported (shndx=0)
     dynsym = bytearray(24)  # STN_UNDEF
@@ -1874,9 +2173,14 @@ def build_synthetic_elf64_arm64(
         nm_off = add_str(sym)
         # STB_GLOBAL (1) << 4 | STT_FUNC (2) = 0x12, st_shndx = 0 (SHN_UNDEF)
         dynsym.extend(struct.pack("<IBBHQQ", nm_off, 0x12, 0, 0, 0, 0))
+    n_syms = len(dynsym) // 24
 
     dynsym_off = (dynstr_off + len(dynstr) + 7) & ~7
+    hash_off = (dynsym_off + len(dynsym) + 7) & ~7
+    # Minimal SysV DT_HASH table (nbucket=1, nchain=n_syms)
+    sysv_hash = struct.pack("<II", 1, n_syms) + b"\x00" * ((1 + n_syms) * 4)
 
+    va_bias = pt_load_vaddr - pt_load_offset
     # Build .dynamic entries (16 bytes each)
     dynamic = bytearray()
     for off in needed_offs:
@@ -1885,17 +2189,19 @@ def build_synthetic_elf64_arm64(
         dynamic.extend(struct.pack("<qQ", DT_SONAME, soname_off))
     if runpath_off >= 0:
         dynamic.extend(struct.pack("<qQ", DT_RUNPATH, runpath_off))
-    dynamic.extend(struct.pack("<qQ", 5, dynstr_off))   # DT_STRTAB
-    dynamic.extend(struct.pack("<qQ", 6, dynsym_off))   # DT_SYMTAB
-    dynamic.extend(struct.pack("<qQ", 10, len(dynstr))) # DT_STRSZ
-    dynamic.extend(struct.pack("<qQ", 11, 24))          # DT_SYMENT
+    dynamic.extend(struct.pack("<qQ", DT_HASH, hash_off + va_bias))
+    dynamic.extend(struct.pack("<qQ", DT_STRTAB, dynstr_off + va_bias))
+    dynamic.extend(struct.pack("<qQ", DT_SYMTAB, dynsym_off + va_bias))
+    dynamic.extend(struct.pack("<qQ", DT_STRSZ, len(dynstr)))
+    dynamic.extend(struct.pack("<qQ", DT_SYMENT, 24))
     dynamic.extend(struct.pack("<qQ", DT_NULL, 0))
 
-    dynamic_off = (dynsym_off + len(dynsym) + 7) & ~7
+    dynamic_off = (hash_off + len(sysv_hash) + 7) & ~7
     shstrtab_off = (dynamic_off + len(dynamic) + 7) & ~7
     shoff = (shstrtab_off + len(shstrtab) + 7) & ~7
 
-    buf = bytearray(shoff + 6 * 64)
+    total_len = shoff if strip_sections else (shoff + 6 * 64)
+    buf = bytearray(total_len)
     # ELF header
     buf[0:16] = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
     struct.pack_into(
@@ -1907,46 +2213,63 @@ def build_synthetic_elf64_arm64(
         1,          # e_version
         0,          # e_entry
         phoff,
-        shoff,
+        0 if strip_sections else shoff,
         0,          # e_flags
         64,         # e_ehsize
         56,         # e_phentsize
-        1,          # e_phnum
+        phnum,      # e_phnum
         64,         # e_shentsize
-        6,          # e_shnum
-        5,          # e_shstrndx = .shstrtab
+        0 if strip_sections else 6,
+        0 if strip_sections else 5,
     )
     # PT_LOAD
+    load_filesz = max(shoff - pt_load_offset, 0)
     struct.pack_into(
         "<IIQQQQQQ",
         buf,
         phoff,
         PT_LOAD,
         5,          # PF_R | PF_X
-        0,
-        0,
-        0,
-        shoff,
-        shoff,
+        pt_load_offset,
+        pt_load_vaddr,
+        pt_load_vaddr,
+        load_filesz,
+        load_filesz,
         pt_load_align,
     )
+    if not omit_pt_dynamic:
+        struct.pack_into(
+            "<IIQQQQQQ",
+            buf,
+            phoff + 56,
+            PT_DYNAMIC,
+            6,          # PF_R | PF_W
+            dynamic_off,
+            dynamic_off + va_bias,
+            dynamic_off + va_bias,
+            len(dynamic),
+            len(dynamic),
+            8,
+        )
     buf[text_off : text_off + len(text_bytes)] = text_bytes
     buf[dynstr_off : dynstr_off + len(dynstr)] = dynstr
     buf[dynsym_off : dynsym_off + len(dynsym)] = dynsym
+    buf[hash_off : hash_off + len(sysv_hash)] = sysv_hash
     buf[dynamic_off : dynamic_off + len(dynamic)] = dynamic
     buf[shstrtab_off : shstrtab_off + len(shstrtab)] = shstrtab
 
-    # Section 0: SHT_NULL (already zeros)
-    # Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
-    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 64, sh_name_offs[".text"], 1, 6, text_off, text_off, len(text_bytes), 0, 0, 4, 0)
-    # Section 2: .dynstr (SHT_STRTAB=3, SHF_ALLOC=2)
-    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 128, sh_name_offs[".dynstr"], 3, 2, dynstr_off, dynstr_off, len(dynstr), 0, 0, 1, 0)
-    # Section 3: .dynsym (SHT_DYNSYM=11, SHF_ALLOC=2, link=2, info=1, entsize=24)
-    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 192, sh_name_offs[".dynsym"], SHT_DYNSYM, 2, dynsym_off, dynsym_off, len(dynsym), 2, 1, 8, 24)
-    # Section 4: .dynamic (SHT_DYNAMIC=6, SHF_WRITE|SHF_ALLOC=3, link=2, entsize=16)
-    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 256, sh_name_offs[".dynamic"], SHT_DYNAMIC, 3, dynamic_off, dynamic_off, len(dynamic), 2, 0, 8, 16)
-    # Section 5: .shstrtab (SHT_STRTAB=3, flags=0)
-    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 320, sh_name_offs[".shstrtab"], 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
+    if not strip_sections:
+        # Section 0: SHT_NULL (already zeros)
+        # Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 64, sh_name_offs[".text"], 1, 6, text_off, text_off, len(text_bytes), 0, 0, 4, 0)
+        # Section 2: .dynstr (SHT_STRTAB=3, SHF_ALLOC=2)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 128, sh_name_offs[".dynstr"], 3, 2, dynstr_off, dynstr_off, len(dynstr), 0, 0, 1, 0)
+        # Section 3: .dynsym (SHT_DYNSYM=11, SHF_ALLOC=2, link=2, info=1, entsize=24)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 192, sh_name_offs[".dynsym"], SHT_DYNSYM, 2, dynsym_off, dynsym_off, len(dynsym), 2, 1, 8, 24)
+        # Section 4: .dynamic (SHT_DYNAMIC=6, SHF_WRITE|SHF_ALLOC=3, link=2, entsize=16)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 256, sh_name_offs[".dynamic"], SHT_DYNAMIC, 3, dynamic_off, dynamic_off, len(dynamic), 2, 0, 8, 16)
+        # Section 5: .shstrtab (SHT_STRTAB=3, flags=0)
+        struct.pack_into("<IIQQQQIIQQ", buf, shoff + 320, sh_name_offs[".shstrtab"], 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
     return bytes(buf)
 
 
@@ -1956,6 +2279,8 @@ def build_synthetic_elf32_hexagon(
     soname: str = "libq4_dsp_skel.so",
     e_machine: int = EM_HEXAGON,
     e_type: int = ET_DYN,
+    strip_sections: bool = False,
+    omit_pt_dynamic: bool = False,
 ) -> bytes:
     """Construct a valid minimal ELF32 little-endian Hexagon DSP skeleton in memory."""
     dynstr = bytearray(b"\x00")
@@ -1970,18 +2295,24 @@ def build_synthetic_elf32_hexagon(
     soname_off = add_str(soname) if soname else -1
     needed_offs = [add_str(lib) for lib in needed]
 
+    phoff = 52
+    phnum = 1 if omit_pt_dynamic else 2
+    dynstr_off = 128
+
     dynamic = bytearray()
     for off in needed_offs:
         dynamic.extend(struct.pack("<iI", DT_NEEDED, off))
     if soname_off >= 0:
         dynamic.extend(struct.pack("<iI", DT_SONAME, soname_off))
+    dynamic.extend(struct.pack("<iI", DT_STRTAB, dynstr_off))
+    dynamic.extend(struct.pack("<iI", DT_STRSZ, len(dynstr)))
     dynamic.extend(struct.pack("<iI", DT_NULL, 0))
 
-    dynstr_off = 64
     dynamic_off = (dynstr_off + len(dynstr) + 3) & ~3
     shoff = (dynamic_off + len(dynamic) + 3) & ~3
 
-    buf = bytearray(shoff + 3 * 40)
+    total_len = shoff if strip_sections else (shoff + 3 * 40)
+    buf = bytearray(total_len)
     buf[0:16] = ELF_MAGIC + bytes([ELFCLASS32, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
     struct.pack_into(
         "<HHIIIIIHHHHHH",
@@ -1991,23 +2322,29 @@ def build_synthetic_elf32_hexagon(
         e_machine,
         1,          # e_version
         0,          # e_entry
-        0,          # e_phoff
-        shoff,
+        phoff,
+        0 if strip_sections else shoff,
         e_flags,
         52,         # e_ehsize
         32,         # e_phentsize
-        0,          # e_phnum
+        phnum,      # e_phnum
         40,         # e_shentsize
-        3,          # e_shnum
+        0 if strip_sections else 3,
         0,          # e_shstrndx
     )
+    # PT_LOAD
+    struct.pack_into("<IIIIIIII", buf, phoff, PT_LOAD, 0, 0, 0, shoff, shoff, 5, 0x1000)
+    if not omit_pt_dynamic:
+        struct.pack_into("<IIIIIIII", buf, phoff + 32, PT_DYNAMIC, dynamic_off, dynamic_off, dynamic_off, len(dynamic), len(dynamic), 6, 4)
+
     buf[dynstr_off : dynstr_off + len(dynstr)] = dynstr
     buf[dynamic_off : dynamic_off + len(dynamic)] = dynamic
 
-    # Section 1: SHT_STRTAB (3)
-    struct.pack_into("<IIIIIIIIII", buf, shoff + 40, 0, 3, 2, dynstr_off, dynstr_off, len(dynstr), 0, 0, 1, 0)
-    # Section 2: SHT_DYNAMIC (6), link=1, entsize=8
-    struct.pack_into("<IIIIIIIIII", buf, shoff + 80, 0, SHT_DYNAMIC, 3, dynamic_off, dynamic_off, len(dynamic), 1, 0, 4, 8)
+    if not strip_sections:
+        # Section 1: SHT_STRTAB (3)
+        struct.pack_into("<IIIIIIIIII", buf, shoff + 40, 0, 3, 2, dynstr_off, dynstr_off, len(dynstr), 0, 0, 1, 0)
+        # Section 2: SHT_DYNAMIC (6), link=1, entsize=8
+        struct.pack_into("<IIIIIIIIII", buf, shoff + 80, 0, SHT_DYNAMIC, 3, dynamic_off, dynamic_off, len(dynamic), 1, 0, 4, 8)
     return bytes(buf)
 
 
@@ -2264,6 +2601,8 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
                 gpats = mi["global_patterns"]
                 if not mi["hides_local_star"]:
                     failures.append(f"{spec.map_relpath} missing 'local: *;'")
+                if any(pat == "*" for pat in gpats):
+                    failures.append(f"{spec.map_relpath} contains forbidden bare '*' global export wildcard")
                 for sym in sorted(c_methods.keys()):
                     if not symbol_matched_by_map(sym, gpats):
                         failures.append(f"{spec.map_relpath} hides C export: {sym}")
@@ -2378,7 +2717,7 @@ def run_verification(args: argparse.Namespace) -> Tuple[bool, List[CheckResult]]
             results.append(dres)
 
     # 4. Cross-repo environment-variable contract audit
-    if args.check_env_contract and android_root is not None:
+    if (args.check_env_contract or args.strict_env_contract) and android_root is not None:
         results.append(
             check_env_contract(
                 engine_root=engine_root,

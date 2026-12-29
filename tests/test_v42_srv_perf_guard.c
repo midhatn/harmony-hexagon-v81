@@ -24,16 +24,20 @@
 #include "q4_allotrope_kv.h"
 #include "q4_flashadapter_kv.h"
 #include "q4_kv_streamer.h"
+#include "q4_kv_snapshot.h"
 #include "q4_quran_verify.h"
 #include "q4_perf_state.h"
 #include "q4_hkv_v051.h"
 #include "q4_kv_aead.h"
+#include "sampler_neon.h"
 #include "agent_pool.h"
 #include "adpf_hint.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -972,8 +976,695 @@ static void test_m2_engine_apk_hkv_aead_perf_bridge(void) {
     q4_engine_close(eng);
 }
 
+/* ============================================================================
+ * Issue #326 + #226 Bug #7 Regression Suite
+ * ============================================================================ */
+
+static void test_rm_tree(const char *dir) {
+    if (!dir || !dir[0]) return;
+    DIR *d = opendir(dir);
+    if (!d) { (void)unlink(dir); return; }
+    struct dirent *ent;
+    char path[768];
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path)) continue;
+        struct stat st;
+        if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            test_rm_tree(path);
+        } else {
+            (void)unlink(path);
+        }
+    }
+    closedir(d);
+    (void)rmdir(dir);
+}
+
+static bool test_read_file_magic(const char *path, uint32_t *out_magic) {
+    if (out_magic) *out_magic = 0u;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    uint32_t m = 0u;
+    ssize_t n = read(fd, &m, sizeof(m));
+    close(fd);
+    if (n != (ssize_t)sizeof(m)) return false;
+    if (out_magic) *out_magic = m;
+    return true;
+}
+
+static bool test_find_first_file_with_ext(const char *dir, const char *ext,
+                                          char *out_path, size_t out_cap) {
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    const size_t elen = strlen(ext);
+    struct dirent *ent;
+    bool found = false;
+    while ((ent = readdir(d)) != NULL) {
+        size_t nl = strlen(ent->d_name);
+        if (nl > elen && strcmp(ent->d_name + nl - elen, ext) == 0) {
+            int wn = snprintf(out_path, out_cap, "%s/%s", dir, ent->d_name);
+            if (wn > 0 && (size_t)wn < out_cap) {
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool test_fa_aead_is_active_cb(void *ctx) {
+    return q4_kv_aead_box_is_active((const q4_kv_aead_box_t *)ctx);
+}
+static int test_fa_aead_seal_cb(void *ctx, const uint8_t *aad, size_t aad_len,
+                                const uint8_t *pt, size_t len,
+                                uint8_t out_nonce[12], uint8_t *out_ct,
+                                uint8_t out_tag[16], uint32_t *out_epoch_opt) {
+    return q4_kv_aead_box_seal_buf((q4_kv_aead_box_t *)ctx, aad, aad_len,
+                                   pt, len, out_nonce, out_ct, out_tag, out_epoch_opt);
+}
+static int test_fa_aead_open_cb(void *ctx, uint32_t expected_epoch,
+                                const uint8_t nonce[12],
+                                const uint8_t *aad, size_t aad_len,
+                                const uint8_t *ct, size_t len,
+                                const uint8_t tag[16], uint8_t *out_pt) {
+    return q4_kv_aead_box_open_buf((q4_kv_aead_box_t *)ctx, expected_epoch, nonce,
+                                   aad, aad_len, ct, len, tag, out_pt);
+}
+static void test_fa_aead_retain_cb(void *ctx) { (void)q4_kv_aead_box_retain((q4_kv_aead_box_t *)ctx); }
+static void test_fa_aead_release_cb(void *ctx) { q4_kv_aead_box_release((q4_kv_aead_box_t *)ctx); }
+
+static void test_make_dummy_prefix_state(q4_prefix_state_t *st, uint32_t seq_len,
+                                         size_t kv_bytes, size_t df_aux_bytes) {
+    memset(st, 0, sizeof(*st));
+    st->seq_len     = seq_len;
+    st->kv_bytes    = kv_bytes;
+    st->kv_data     = (uint8_t *)malloc(kv_bytes);
+    st->gdn_s_bytes = 256u;
+    st->gdn_s_data  = (uint8_t *)malloc(256u);
+    if (st->kv_data) {
+        for (size_t i = 0u; i < kv_bytes; ++i) st->kv_data[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    }
+    if (st->gdn_s_data) memset(st->gdn_s_data, 0x5A, 256u);
+    if (df_aux_bytes > 0u) {
+        st->df_ctx_len = seq_len;
+        st->df_epoch   = 7u;
+        st->aux_bytes  = df_aux_bytes;
+        st->aux_data   = (uint8_t *)malloc(df_aux_bytes);
+        if (st->aux_data) memset(st->aux_data, 0x3C, df_aux_bytes);
+    } else {
+        st->aux_bytes = 64u;
+        st->aux_data  = (uint8_t *)malloc(64u);
+        if (st->aux_data) memset(st->aux_data, 0xA5, 64u);
+    }
+}
+
+static void test_326_1_live_wired_aead_all_artifacts_and_shred(void) {
+    printf("[#326-1] Live wired AEAD across .q4state / .q4pc / .q4ks / 4KiB spill + 0ms crypto-shred...\n");
+    char root_dir[256];
+    snprintf(root_dir, sizeof(root_dir), "/tmp/harmony_326_aead_%ld_%llu",
+             (long)getpid(), (unsigned long long)now_ms());
+    char pc_dir[320], ks_dir[320], live_path[320], live_path2[320], fa_path[320];
+    snprintf(pc_dir, sizeof(pc_dir), "%s/pc", root_dir);
+    snprintf(ks_dir, sizeof(ks_dir), "%s/ks", root_dir);
+    snprintf(live_path, sizeof(live_path), "%s/live1.q4state", root_dir);
+    snprintf(live_path2, sizeof(live_path2), "%s/live2.q4state", root_dir);
+    snprintf(fa_path, sizeof(fa_path), "%s/fa_spill.bin", root_dir);
+    CHECK(mkdir(root_dir, 0700) == 0 && mkdir(pc_dir, 0700) == 0 && mkdir(ks_dir, 0700) == 0,
+          "#326-1 create temp AEAD test dirs");
+
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode             = true;
+    ecfg.state_cache_dir          = pc_dir;
+    ecfg.state_cache_max_mb       = 32u;
+    ecfg.prefix_cache_ram_slots   = 1u;
+    ecfg.kv_snapshot_dir          = ks_dir;
+    ecfg.kv_snapshot_max_bytes    = 32ULL * 1024ULL * 1024ULL;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "#326-1 open engine with state_cache_dir + kv_snapshot_dir");
+    if (!eng) { test_rm_tree(root_dir); return; }
+
+    q4_http_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.host          = "127.0.0.1";
+    hcfg.port          = 0;
+    hcfg.default_think = Q4_THINK_OFF;
+    hcfg.default_spec  = Q4_SPEC_OFF;
+    q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+    CHECK(srv != NULL, "#326-1 start HTTP server wiring shared AEAD box into engine");
+    if (!srv) { q4_engine_close(eng); test_rm_tree(root_dir); return; }
+
+    q4_kv_aead_box_t *box = q4_http_get_kv_aead_box(srv);
+    CHECK(box != NULL && q4_engine_get_kv_aead_box(eng) == box && q4_kv_aead_box_is_active(box),
+          "#326-1 server and engine share one active refcounted q4_kv_aead_box_t");
+
+    /* 1) Export real live .q4state file -> verify Q4AE magic on disk */
+    q4_suspend_stats_t sstats;
+    CHECK(q4_engine_export_live_state_file(eng, live_path, &sstats) == 0,
+          "#326-1 export live .q4state succeeds under active AEAD");
+    uint32_t magic = 0u;
+    CHECK(test_read_file_magic(live_path, &magic) && magic == Q4_AEAD_MAGIC_LE,
+          "#326-1 live .q4state starts with Q4AE magic (not plaintext Q4ST)");
+
+    /* 2) Save prefix cache .q4state file -> verify Q4AE magic on disk */
+    const int32_t toks[8] = { 101, 202, 303, 404, 505, 606, 707, 808 };
+    q4_prefix_state_t ps_save;
+    test_make_dummy_prefix_state(&ps_save, 8u, 512u, 0u);
+    CHECK(q4_prefix_cache_save(q4_engine_prefix_cache(eng), toks, 8u, Q4_PC_ANCHOR_EXACT, &ps_save) == 0,
+          "#326-1 prefix_cache save succeeds under active AEAD");
+    char pc_file[512];
+    CHECK(test_find_first_file_with_ext(pc_dir, ".q4state", pc_file, sizeof(pc_file)) &&
+          test_read_file_magic(pc_file, &magic) && magic == Q4_AEAD_MAGIC_LE,
+          "#326-1 prefix_cache disk file starts with Q4AE magic");
+
+    /* 3) Save .q4ks snapshot -> verify Q4AE magic on disk */
+    CHECK(q4_kv_snapshot_save(q4_engine_kv_snapshot(eng), toks, 8u, Q4_PC_ANCHOR_EXACT, &ps_save) == 0,
+          "#326-1 kv_snapshot save succeeds under active AEAD");
+    char ks_file[512];
+    CHECK(test_find_first_file_with_ext(ks_dir, ".q4ks", ks_file, sizeof(ks_file)) &&
+          test_read_file_magic(ks_file, &magic) && magic == Q4_AEAD_MAGIC_LE,
+          "#326-1 kv_snapshot disk file starts with Q4AE magic");
+
+    /* 4) Spill 4 KiB FlashAdapter-KV page under the SAME shared AEAD box */
+    q4_fa_config_t fac;
+    q4_fa_config_default(&fac);
+    fac.n_qsa_layers         = 1u;
+    fac.active_ring_layers   = 1u;
+    fac.max_ctx_toks         = 64u;
+    fac.min_spill_ctx_toks   = 8u;
+    fac.topk_tokens          = 8u;
+    fac.cache_capacity_pages = 2u;
+    fac.spill_path           = fa_path;
+    q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
+    CHECK(fa != NULL, "#326-1 create FlashAdapter-KV spill store");
+    if (fa) {
+        q4_fa_aead_hooks_t fhooks = {
+            box, test_fa_aead_is_active_cb, test_fa_aead_seal_cb, test_fa_aead_open_cb,
+            test_fa_aead_retain_cb, test_fa_aead_release_cb
+        };
+        q4_fa_set_aead_hooks(fa, &fhooks);
+        float k_in[512], v_in[512], k_ix[128];
+        for (uint32_t i = 0u; i < 512u; ++i) { k_in[i] = 0.01f * (float)(i + 1u); v_in[i] = -0.02f * (float)(i + 1u); }
+        for (uint32_t i = 0u; i < 128u; ++i) k_ix[i] = 0.05f * (float)(i + 1u);
+        for (uint32_t t = 0u; t < 24u; ++t) {
+            CHECK(q4_fa_ingest_token(fa, 0u, t, k_in, v_in, k_ix) == Q4_FA_OK, "#326-1 FA ingest token");
+        }
+        /* Inspect raw 4 KiB page 0 on disk: MUST have Q4_FA_PAGE_FLAG_AEAD_GCM & non-zero tag! */
+        uint64_t disk_off = 0ULL;
+        int sfd = q4_fa_get_spill_fd(fa);
+        q4_fa_ufs_page_t raw_pg;
+        memset(&raw_pg, 0, sizeof(raw_pg));
+        CHECK(sfd >= 0 && q4_fa_get_page_disk_offset(fa, 0u, 0u, &disk_off) == Q4_FA_OK &&
+              pread(sfd, &raw_pg, sizeof(raw_pg), (off_t)disk_off) == (ssize_t)sizeof(raw_pg) &&
+              (raw_pg.hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) != 0u &&
+              raw_pg.hdr.reserved[7] != 0u,
+              "#326-1 4 KiB UFS spill page carries Q4_FA_PAGE_FLAG_AEAD_GCM + epoch on disk");
+        /* Pre-shred authenticated read succeeds */
+        q4_fa_ufs_page_t dec_pg;
+        CHECK(q4_fa_read_page4k_cached(fa, 0u, 0u, &dec_pg) == Q4_FA_OK &&
+              (dec_pg.hdr.flags & Q4_FA_PAGE_FLAG_AEAD_GCM) == 0u,
+              "#326-1 4 KiB UFS spill page decrypts cleanly prior to shred");
+    }
+
+    /* 5) Verify /health reports wired=true and sealed_files >= 3 */
+    char tbuf[4096];
+    int tn = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+    CHECK(tn > 0 && strstr(tbuf, "\"wired\":true") != NULL &&
+          strstr(tbuf, "\"sealed_files\":3") != NULL,
+          "#326-1 /health emits wired=true and sealed_files=3");
+
+    /* 6) Pre-shred verified opens succeed (including suspend/resume reopen sharing box!) */
+    q4_engine_config_t ecfg2;
+    q4_engine_config_default(&ecfg2);
+    ecfg2.cpu_ref_mode = true;
+    ecfg2.kv_aead_box  = box;
+    q4_engine_t *eng2 = q4_engine_open(&ecfg2);
+    CHECK(eng2 != NULL && q4_engine_import_live_state_file(eng2, live_path) == 0,
+          "#326-1 suspend/resume engine sharing srv kv_aead_box decrypts Q4AE .q4state");
+
+    /* Export second live state file (import unlinked live_path) to test post-shred rejection */
+    CHECK(q4_engine_export_live_state_file(eng, live_path2, NULL) == 0,
+          "#326-1 export second live .q4state prior to shred");
+
+    q4_prefix_state_t ks_out;
+    memset(&ks_out, 0, sizeof(ks_out));
+    CHECK(q4_kv_snapshot_load_exact(q4_engine_kv_snapshot(eng), toks, 8u, &ks_out, NULL) == 1 &&
+          ks_out.kv_bytes == 512u && memcmp(ks_out.kv_data, ps_save.kv_data, 512u) == 0,
+          "#326-1 pre-shred Q4AE .q4ks decrypts bit-exact");
+    q4_prefix_state_free(&ks_out);
+
+    /* Evict prefix_cache RAM so next lookup MUST hit encrypted disk file */
+    q4_prefix_cache_set_ram_slots(q4_engine_prefix_cache(eng), 0u);
+    q4_prefix_state_t pc_out;
+    uint32_t mlen = 0u;
+    q4_prefix_cache_stats_t pc_st_before, pc_st_after;
+    q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &pc_st_before);
+    memset(&pc_out, 0, sizeof(pc_out));
+    CHECK(q4_prefix_cache_load_best(q4_engine_prefix_cache(eng), toks, 8u, 8u, &pc_out, &mlen, NULL) == 1 &&
+          mlen == 8u && pc_out.kv_bytes == 512u &&
+          memcmp(pc_out.kv_data, ps_save.kv_data, 512u) == 0,
+          "#326-1 pre-shred Q4AE prefix_cache disk file decrypts bit-exact");
+    q4_prefix_cache_get_stats(q4_engine_prefix_cache(eng), &pc_st_after);
+    CHECK(pc_st_after.ram_hits == pc_st_before.ram_hits,
+          "#326-1 prefix_cache restore came from encrypted disk (not RAM)");
+    q4_prefix_state_free(&pc_out);
+
+    /* 7) Trigger 0 ms crypto-shred -> EVERY pre-shred file MUST fail closed immediately! */
+    bool did_shred = false;
+    uint64_t ev_cnt = 0ULL;
+    CHECK(q4_http_shred_kv_aead_ex(srv, "trim_critical", true, NULL, &did_shred, &ev_cnt) == 0 &&
+          did_shred && ev_cnt == 1ULL,
+          "#326-1 0 ms crypto-shred succeeds atomically");
+
+    CHECK(q4_engine_import_live_state_file(eng2, live_path2) != 0,
+          "#326-1 post-shred Q4AE live .q4state FAILS CLOSED");
+    memset(&ks_out, 0, sizeof(ks_out));
+    CHECK(q4_kv_snapshot_load_exact(q4_engine_kv_snapshot(eng), toks, 8u, &ks_out, NULL) != 1,
+          "#326-1 post-shred Q4AE .q4ks FAILS CLOSED");
+    memset(&pc_out, 0, sizeof(pc_out));
+    CHECK(q4_prefix_cache_load_best(q4_engine_prefix_cache(eng), toks, 8u, 8u, &pc_out, &mlen, NULL) <= 0,
+          "#326-1 post-shred Q4AE prefix_cache .q4state FAILS CLOSED");
+    if (fa) {
+        /* Page 1 (tokens 8..15) was spilled to disk prior to shred and never cached in RAM;
+         * reading it post-shred hits spill_fd -> AES-256-GCM open -> MUST FAIL CLOSED! */
+        q4_fa_ufs_page_t dec_pg;
+        CHECK(q4_fa_read_page4k_cached(fa, 0u, 1u, &dec_pg) != Q4_FA_OK,
+              "#326-1 post-shred 4 KiB UFS spill page FAILS CLOSED on disk read");
+    }
+
+    q4_kv_aead_box_snapshot_t bsnap;
+    q4_kv_aead_box_get_snapshot(box, &bsnap);
+    CHECK(bsnap.shred_rejected_opens >= 3ULL,
+          "#326-1 shred_rejected_opens tracks >= 3 post-shred auth failures");
+    tn = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+    CHECK(tn > 0 && strstr(tbuf, "\"wired\":true,\"active\":true") != NULL &&
+          strstr(tbuf, "\"shred_rejected_opens\":") != NULL &&
+          strstr(tbuf, "\"shred_rejected_opens\":0") == NULL,
+          "#326-1 /health emits wired+active + non-zero shred_rejected_opens after re-armed shred");
+
+    q4_prefix_state_free(&ps_save);
+    if (fa) q4_fa_destroy(fa);
+    if (eng2) q4_engine_close(eng2);
+    q4_http_destroy(srv);
+    q4_engine_close(eng);
+    test_rm_tree(root_dir);
+}
+
+static void test_326_2_sampler_neon_float32_underflow_small_temp(void) {
+    printf("[#326-2] Sampler float32 min_v == max_l small-temp & multi-way tie safety...\n");
+    float logits[64];
+    for (size_t i = 0u; i < 64u; ++i) logits[i] = -5.0f;
+    logits[0]  = -INFINITY;
+    logits[1]  = NAN;
+    logits[17] = 20.0f;
+    logits[42] = 20.0f;
+
+    /* Verify exact float32 rounding condition: 20.0f - 88.0f * 1e-8f == 20.0f */
+    const float temp_tiny = 1e-8f;
+    CHECK((float)(20.0f - 88.0f * temp_tiny) == 20.0f,
+          "#326-2 confirms float32 min_v rounds to max_l");
+
+    double z = q4_sampler_neon_softmax_sum_f64(logits, 64u, 20.0f, temp_tiny, NULL, NULL, 0u);
+    CHECK(isfinite(z) && fabs(z - 2.0) < 1e-6,
+          "#326-2 softmax_sum_f64 returns ~2.0 for two-way tie at min_v==max_l (not 0.0)");
+
+    int32_t t_lo = q4_sampler_neon_sample_nosort(logits, 64u, 20.0f, temp_tiny, z, 0.25f, NULL, NULL, 0u);
+    int32_t t_hi = q4_sampler_neon_sample_nosort(logits, 64u, 20.0f, temp_tiny, z, 0.75f, NULL, NULL, 0u);
+    CHECK(t_lo == 17 && t_hi == 42,
+          "#326-2 sample_nosort selects tied argmax tokens 17 and 42 (never token 0 / -INF)");
+
+    int32_t tc = q4_sampler_neon_sample_coupled_nosort(logits, 64u, 20.0f, temp_tiny, 0x12345678ULL, NULL, NULL, 0u);
+    CHECK(tc == 17 || tc == 42,
+          "#326-2 sample_coupled_nosort selects tied argmax 17 or 42 (never token 0 / -INF)");
+
+    float probs[64];
+    memset(probs, 0, sizeof(probs));
+    q4_sampler_neon_build_probs_nosort(logits, 64u, 20.0f, temp_tiny, z, NULL, NULL, 0u, probs);
+    CHECK(probs[0] == 0.0f && probs[1] == 0.0f &&
+          fabsf(probs[17] - 0.5f) < 1e-5f && fabsf(probs[42] - 0.5f) < 1e-5f,
+          "#326-2 build_probs_nosort assigns 0.5/0.5 to tied argmax tokens & 0.0 to -INF/NaN");
+
+    /* High-level q4_sample_token / coupled / build_probs with max_l=50.0f, temp=2e-8f */
+    logits[42] = -3.0f;
+    logits[17] = 50.0f;
+    q4_sample_params_t sp;
+    q4_sample_params_default(&sp);
+    sp.temperature = 2e-8f;
+    sp.top_k       = 0;
+    sp.top_p       = 1.0f;
+    sp.min_p       = 0.0f;
+    q4_rng_t rng;
+    q4_rng_seed(&rng, 0xCAFEBABEULL);
+    CHECK(q4_sample_token(logits, 64u, &sp, NULL, 0u, &rng) == 17,
+          "#326-2 q4_sample_token returns argmax 17 (not 0) at max_l=50, temp=2e-8");
+    CHECK(q4_sample_token_coupled(logits, 64u, NULL, &sp, NULL, 0u, 0xBEEFULL) == 17,
+          "#326-2 q4_sample_token_coupled returns argmax 17 at max_l=50, temp=2e-8");
+    q4_build_probs(logits, 64u, &sp, NULL, 0u, probs);
+    CHECK(fabsf(probs[17] - 1.0f) < 1e-5f && probs[0] == 0.0f,
+          "#326-2 q4_build_probs assigns 1.0 to argmax 17 at max_l=50, temp=2e-8");
+
+    /* Penalized token boosted to max_l (repetition_penalty < 1 boosts positive logit) */
+    logits[17] = 10.0f;
+    logits[33] = 10.0f;
+    q4_neon_penalty_cfg_t pcfg = { 0.5f, 0.0f, 0.0f, 64 }; /* boosts token 33 from 10.0 -> 20.0! */
+    int32_t rec[1] = { 33 };
+    double zp = q4_sampler_neon_softmax_sum_f64(logits, 64u, 20.0f, temp_tiny, &pcfg, rec, 1u);
+    int32_t tp = q4_sampler_neon_sample_nosort(logits, 64u, 20.0f, temp_tiny, zp, 0.5f, &pcfg, rec, 1u);
+    CHECK(isfinite(zp) && fabs(zp - 1.0) < 1e-6 && tp == 33,
+          "#326-2 penalty-boosted token at exact min_v==max_l is included via any_pen_boost");
+}
+
+static void test_326_3_prefix_cache_resave_delta_and_budget_ram_df2(void) {
+    printf("[#326-3] Prefix cache adaptive disk resave & over-budget RAM-LRU / DF2 ring preservation...\n");
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/harmony_326_pc_%ld_%llu",
+             (long)getpid(), (unsigned long long)now_ms());
+    CHECK(mkdir(dir, 0700) == 0, "#326-3 create prefix cache temp dir");
+
+    uint8_t fp[32];
+    memset(fp, 0x42, sizeof(fp));
+    q4_prefix_cache_t *pc = q4_prefix_cache_open_v2(dir, fp, 16u, 1u /* 1 MiB disk cap */, 8u, 8u, 0u);
+    CHECK(pc != NULL, "#326-3 open 1 MiB v2 prefix cache");
+    if (!pc) { test_rm_tree(dir); return; }
+    q4_prefix_cache_set_ram_slots(pc, 2u);
+
+    int32_t toks_big[16];
+    for (int i = 0; i < 16; ++i) toks_big[i] = 1000 + i;
+    /* 1) Over-budget state (> 1 MiB disk cap) MUST skip disk ONLY while populating RAM-LRU + DF2 ring! */
+    q4_prefix_state_t big_st;
+    test_make_dummy_prefix_state(&big_st, 16u, 2u * 1024u * 1024u, 4096u);
+    CHECK(q4_prefix_cache_save_move_ex(pc, toks_big, 16u, Q4_PC_ANCHOR_EXACT, &big_st, 0u, false) == 0,
+          "#326-3 over-budget save succeeds into RAM-LRU + DF2 ring");
+    q4_prefix_cache_stats_t pcs;
+    q4_prefix_cache_get_stats(pc, &pcs);
+    CHECK(pcs.disk_saves_skipped_budget == 1ULL && pcs.ram_entries == 1u && pcs.entries == 0u,
+          "#326-3 over-budget skips disk (budget=1, disk_entries=0) while populating RAM (ram_entries=1)");
+
+    q4_prefix_state_t loaded;
+    uint32_t mlen = 0u;
+    memset(&loaded, 0, sizeof(loaded));
+    CHECK(q4_prefix_cache_load_best(pc, toks_big, 16u, 16u, &loaded, &mlen, NULL) == 1 &&
+          mlen == 16u && loaded.kv_bytes == 2u * 1024u * 1024u,
+          "#326-3 over-budget state hits RAM-LRU cleanly");
+    q4_prefix_cache_get_stats(pc, &pcs);
+    CHECK(pcs.ram_hits == 1ULL, "#326-3 over-budget load recorded a RAM-LRU hit");
+    q4_prefix_state_free(&loaded);
+
+    uint8_t df_out[4096];
+    uint32_t df_ctx = 0u, df_ep = 0u;
+    size_t df_got = 0u;
+    CHECK(q4_prefix_cache_restore_df2_ring(pc, toks_big, 16u, &df_ctx, &df_ep, df_out, sizeof(df_out), &df_got) == 1 &&
+          df_ctx == 16u && df_ep == 7u && df_got == 4096u && df_out[0] == 0x3C,
+          "#326-3 over-budget save preserved DFlash2 warm KV ring cache");
+
+    /* 2) Delta-throttled save (prev_restored=3000, n_tokens=3100, force=false) skips disk ONLY, keeps RAM & DF2 */
+    int32_t *toks_long = (int32_t *)malloc(3200u * sizeof(int32_t));
+    for (uint32_t i = 0u; i < 3200u; ++i) toks_long[i] = (int32_t)(5000u + i);
+    q4_prefix_state_t small1;
+    test_make_dummy_prefix_state(&small1, 3100u, 1024u, 2048u);
+    CHECK(q4_prefix_cache_save_move_ex(pc, toks_long, 3100u, Q4_PC_ANCHOR_EXACT, &small1, 3000u, false) == 0,
+          "#326-3 delta-throttled save succeeds into RAM & DF2");
+    q4_prefix_cache_get_stats(pc, &pcs);
+    CHECK(pcs.disk_saves_skipped_delta == 1ULL && pcs.entries == 0u && pcs.ram_entries == 2u,
+          "#326-3 delta throttle skips disk (delta=1, entries=0) while populating RAM-LRU");
+
+    /* 3) Multi-turn <think> continuation (force_disk_resave=true) persists to BOTH RAM and disk! */
+    q4_prefix_state_t small2;
+    test_make_dummy_prefix_state(&small2, 3120u, 1024u, 0u);
+    CHECK(q4_prefix_cache_save_move_ex(pc, toks_long, 3120u, Q4_PC_ANCHOR_POST_THINK, &small2, 3000u, true) == 0,
+          "#326-3 force_disk_resave=true (multi_turn_think_cont) saves to disk");
+    q4_prefix_cache_get_stats(pc, &pcs);
+    CHECK(pcs.disk_saves_skipped_delta == 1ULL && pcs.entries == 1u,
+          "#326-3 multi_turn_think_cont exempt from delta throttle (entries=1 on disk)");
+
+    /* 4) n_tokens <= prev_restored_pos is exempt from delta throttle */
+    q4_prefix_state_t small3;
+    test_make_dummy_prefix_state(&small3, 2500u, 1024u, 0u);
+    CHECK(q4_prefix_cache_save_move_ex(pc, toks_long, 2500u, Q4_PC_ANCHOR_PRE_THINK, &small3, 3000u, false) == 0,
+          "#326-3 pos <= prev_restored_pos saves to disk");
+    q4_prefix_cache_get_stats(pc, &pcs);
+    CHECK(pcs.disk_saves_skipped_delta == 1ULL && pcs.entries == 2u,
+          "#326-3 pos <= prev_restored_pos exempt from delta throttle (entries=2 on disk)");
+
+    /* 5) RAM-only cache NEVER increments disk_saves_skipped_delta */
+    q4_prefix_cache_t *pc_ram = q4_prefix_cache_open_ram_only(fp, 2u, 8u, 8u, 0u);
+    CHECK(pc_ram != NULL, "#326-3 open RAM-only prefix cache");
+    if (pc_ram) {
+        q4_prefix_state_t r_st;
+        test_make_dummy_prefix_state(&r_st, 3100u, 1024u, 0u);
+        CHECK(q4_prefix_cache_save_move_ex(pc_ram, toks_long, 3100u, Q4_PC_ANCHOR_EXACT, &r_st, 3000u, false) == 0,
+              "#326-3 RAM-only save_move_ex succeeds");
+        q4_prefix_cache_get_stats(pc_ram, &pcs);
+        CHECK(pcs.disk_saves_skipped_delta == 0ULL && pcs.ram_entries == 1u,
+              "#326-3 RAM-only cache never increments disk_saves_skipped_delta");
+        q4_prefix_cache_close(pc_ram);
+    }
+
+    free(toks_long);
+    q4_prefix_cache_close(pc);
+    test_rm_tree(dir);
+}
+
+static void test_326_4_hkv_ri16_and_stagger_live_engine_and_health(void) {
+    printf("[#326-4] HKV R=16 guarded policy & per-layer stagger live engine + /health parity...\n");
+    /* 1) Unguarded R=16 without Q4_HKV_ALLOW_RI16=1 MUST fail closed on q4_engine_open */
+    setenv("Q4_HKV_REFRESH_INTERVAL", "16", 1);
+    setenv("Q4_HKV_ALLOW_RI16", "0", 1);
+    setenv("Q4_HKV_STAGGER", "1", 1);
+    setenv("Q4_HKV_DRIFT_TAU", "0.55", 1);
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode = true;
+    CHECK(q4_engine_open(&ecfg) == NULL,
+          "#326-4 q4_engine_open rejects R=16 when Q4_HKV_ALLOW_RI16=0");
+
+    /* 2) Guarded R=16 with Q4_HKV_ALLOW_RI16=1 + Q4_HKV_STAGGER=1 succeeds & reflects in /health */
+    setenv("Q4_HKV_ALLOW_RI16", "1", 1);
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL, "#326-4 q4_engine_open accepts guarded R=16 with Q4_HKV_ALLOW_RI16=1");
+    unsetenv("Q4_HKV_REFRESH_INTERVAL");
+    unsetenv("Q4_HKV_ALLOW_RI16");
+    unsetenv("Q4_HKV_STAGGER");
+    unsetenv("Q4_HKV_DRIFT_TAU");
+    if (!eng) return;
+
+    uint32_t eff_r = 0u;
+    bool eff_st = false, eff_16 = false;
+    float eff_tau = 0.0f;
+    q4_engine_get_hkv_policy(eng, &eff_r, &eff_st, &eff_tau, &eff_16);
+    CHECK(eff_r == 16u && eff_st && eff_16 && fabsf(eff_tau - 0.55f) < 1e-4f,
+          "#326-4 engine effective HKV policy is R=16, stagger=true, allow_ri16=true, tau=0.55");
+
+    q4_http_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+    CHECK(srv != NULL, "#326-4 start HTTP server inheriting engine R=16 policy");
+    if (srv) {
+        char tbuf[4096];
+        int tn = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+        CHECK(tn > 0 &&
+              strstr(tbuf, "\"hkv_policy\":{\"refresh_interval\":16,\"stagger\":true,\"drift_cos_tau\":0.55,\"allow_ri16\":true,\"theoretical_peak_layers\":1}") != NULL,
+              "#326-4 /health reports engine's actual effective R=16 staggered policy");
+        /* Directly mutate engine policy to R=4 unstaggered -> /health MUST reflect engine truth! */
+        CHECK(q4_engine_set_hkv_policy(eng, 4u, false, 0.60f, false) == 0,
+              "#326-4 q4_engine_set_hkv_policy updates live engine to R=4 unstaggered");
+        tn = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+        CHECK(tn > 0 &&
+              strstr(tbuf, "\"hkv_policy\":{\"refresh_interval\":4,\"stagger\":false,\"drift_cos_tau\":0.60,\"allow_ri16\":false,\"theoretical_peak_layers\":10}") != NULL,
+              "#326-4 /health reflects live engine HKV policy truth (R=4, stagger=false, peak=10)");
+        q4_http_destroy(srv);
+    }
+    q4_engine_close(eng);
+
+    /* 3) Direct FlashAdapter-KV 10-layer stagger vs unstagger peak concurrent refreshes @ R=16 */
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool stagger = (mode == 1);
+        q4_fa_config_t fac;
+        q4_fa_config_default(&fac);
+        fac.n_qsa_layers         = 10u;
+        fac.max_ctx_toks         = 64u;
+        fac.min_spill_ctx_toks   = 8u;
+        fac.topk_tokens          = 16u;
+        fac.hkv_refresh_interval = 16u;
+        fac.hkv_allow_ri16       = true;
+        fac.hkv_stagger          = stagger;
+        fac.hkv_drift_cos_tau    = 0.55f;
+        q4_flashadapter_kv_t *fa = q4_fa_create(&fac);
+        CHECK(fa != NULL, stagger ? "#326-4 FA create staggered R=16" : "#326-4 FA create unstaggered R=16");
+        if (!fa) continue;
+
+        float k_in[512], v_in[512], k_ix[128], q_in[16 * 256], q_ix[512], out_buf[16 * 256];
+        for (uint32_t i = 0u; i < 512u; ++i) { k_in[i] = 0.01f; v_in[i] = 0.02f; q_ix[i] = (i == 0u) ? 1.0f : 0.0f; }
+        for (uint32_t i = 0u; i < 128u; ++i) k_ix[i] = (i == 0u) ? 1.0f : 0.0f;
+        for (uint32_t i = 0u; i < 16u * 256u; ++i) q_in[i] = 0.01f;
+        for (uint32_t l = 0u; l < 10u; ++l) {
+            for (uint32_t t = 0u; t < 24u; ++t) {
+                (void)q4_fa_ingest_token(fa, l, t, k_in, v_in, k_ix);
+            }
+        }
+        uint32_t peak_steady = 0u;
+        for (uint32_t step = 0u; step < 32u; ++step) {
+            uint64_t ref_before = 0ULL;
+            q4_fa_stats_t st0, st1;
+            q4_fa_get_stats(fa, &st0);
+            ref_before = st0.hkv_refreshes;
+            for (uint32_t l = 0u; l < 10u; ++l) {
+                (void)q4_fa_verify_and_attend_d0(fa, l, q_in, q_ix, 0.1f, NULL, out_buf, NULL);
+            }
+            q4_fa_get_stats(fa, &st1);
+            uint32_t step_refs = (uint32_t)(st1.hkv_refreshes - ref_before);
+            /* Step 0 is cold start (all 10 layers seed working set); steps 1..31 are steady-state! */
+            if (step >= 1u && step_refs > peak_steady) peak_steady = step_refs;
+        }
+        q4_fa_stats_t st_end;
+        q4_fa_get_stats(fa, &st_end);
+        if (stagger) {
+            CHECK(st_end.hkv_refresh_interval == 16u && st_end.hkv_allow_ri16 && st_end.hkv_stagger_enabled &&
+                  peak_steady <= 1u && st_end.hkv_working_set_reuses > 200ULL,
+                  "#326-4 staggered R=16 keeps steady-state peak refreshes <= 1 layer/step");
+        } else {
+            CHECK(st_end.hkv_refresh_interval == 16u && st_end.hkv_allow_ri16 && !st_end.hkv_stagger_enabled &&
+                  peak_steady == 10u,
+                  "#326-4 unstaggered R=16 exhibits synchronized 10-layer spike (baseline control)");
+        }
+        q4_fa_destroy(fa);
+    }
+}
+
+static int test_abort_kvs_visitor(void *user, const q4_prefix_state_t *st,
+                                  uint32_t matched_len, uint8_t kind, bool from_ram) {
+    (void)st; (void)matched_len; (void)kind; (void)from_ram;
+    int *calls = (int *)user;
+    if (calls) (*calls)++;
+    return -1; /* Intentional caller abort — NOT disk corruption! */
+}
+
+static void test_326_6_p2_hardening_and_bug7_telemetry(void) {
+    printf("[#326-6 + #226-7] Re-arm OOM, real perf anomalies, visitor abort vs corrupt, pread safety & RTT/ADPF telemetry...\n");
+    q4_engine_config_t ecfg;
+    q4_engine_config_default(&ecfg);
+    ecfg.cpu_ref_mode   = true;
+    ecfg.no_dmabuf_sync = true;
+    q4_engine_t *eng = q4_engine_open(&ecfg);
+    CHECK(eng != NULL && q4_engine_no_dmabuf_sync(eng),
+          "#326-6.1 engine exposes real no_dmabuf_sync=true");
+    if (!eng) return;
+
+    q4_http_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    q4_http_server_t *srv = q4_http_start(eng, &hcfg);
+    CHECK(srv != NULL, "#326-6.1 start HTTP server for P2 hardening tests");
+    if (!srv) { q4_engine_close(eng); return; }
+
+    /* 1) Re-arm session_create() == NULL MUST return -1 cleanly */
+    q4_kv_aead_set_mock_create_fail(true);
+    bool did_shred = false;
+    uint64_t ev_cnt = 0ULL;
+    CHECK(q4_http_shred_kv_aead_ex(srv, "oom_rearm", true, NULL, &did_shred, &ev_cnt) == -1 &&
+          did_shred && ev_cnt == 1ULL,
+          "#326-6.1 q4_http_shred_kv_aead_ex returns -1 when re-arm session_create fails");
+    q4_kv_aead_set_mock_create_fail(false);
+
+    /* 2) Real [q4:perf] anomalies (incl. live invalid rot_in counter + mock counters) & Bug #7 RTT/ADPF telemetry */
+    q4_engine_set_mock_perf_anomalies(eng, 3ULL, 2ULL, 1ULL);
+    /* Trigger a real invalid rot_in rejection in q4_host_fitq_validate_hdr (+1 -> total 3) */
+    q4_fitq_mat_hdr_t bad_fh;
+    memset(&bad_fh, 0, sizeof(bad_fh));
+    bad_fh.magic    = Q4_FITQ_MAT_MAGIC;
+    bad_fh.code_id  = 0u;
+    bad_fh.n_rows   = 512u;
+    bad_fh.n_cols   = 64u;
+    bad_fh.unit_f32 = 1.0f;
+    bad_fh.rot_in   = 3u; /* Non-power-of-two invalid rot_in! */
+    CHECK(q4_host_fitq_validate_hdr(&bad_fh, 65536u, Q4_QT_HVX_FITQ_T2, 512u, 64u) == Q4_ERR_INVALID_ARG,
+          "#326-6.1 invalid rot_in rejected by q4_host_fitq_validate_hdr");
+
+    /* Record 20 FastRPC RTT samples: 1.0 .. 20.0 ms -> last=20.000, p95=19.000 */
+    for (int i = 1; i <= 20; ++i) {
+        q4_engine_record_fastrpc_rtt_ms(eng, (double)i);
+    }
+    char tbuf[4096];
+    int tn = q4_http_format_telemetry_json(srv, eng, "", tbuf, sizeof(tbuf));
+    CHECK(tn > 0 &&
+          strstr(tbuf, "\"wired\":true,\"active\":false") != NULL &&
+          strstr(tbuf, "\"tile32_scalar_fallbacks\":3") != NULL &&
+          strstr(tbuf, "\"rot_in_rejects\":3") != NULL &&
+          strstr(tbuf, "\"dmabuf_sync_fallbacks\":1") != NULL &&
+          strstr(tbuf, "\"fastrpc_rtt_ms\":20.000") != NULL &&
+          strstr(tbuf, "\"fastrpc_p95_ms\":19.000") != NULL &&
+          strstr(tbuf, "\"adpf_active\":false") != NULL,
+          "#326-6.1 + #226-7 /health emits active=false on shred + real anomalies + fastrpc_rtt_ms/p95_ms/adpf_active");
+
+    /* FastRPC probe JSON emits ping_rtt_ms matching Android FastRpcProbeResult.fromJson() */
+    q4_npu_probe_result_t pr;
+    memset(&pr, 0, sizeof(pr));
+    pr.ok          = true;
+    pr.ping_ok     = true;
+    pr.ping_rtt_ms = 0.425;
+    snprintf(pr.stage, sizeof(pr.stage), "ok");
+    char pbuf[1024];
+    int pn = q4_format_npu_probe_json(&pr, pbuf, sizeof(pbuf));
+    CHECK(pn > 0 && strstr(pbuf, "\"ping_rtt_ms\":0.425") != NULL,
+          "#226-7 q4_format_npu_probe_json emits top-level ping_rtt_ms");
+
+    /* 3) #326-6.2 Visitor abort MUST NOT increment corrupt_rejected; truncated file fails closed (0 SIGBUS) */
+    char ks_dir[256];
+    snprintf(ks_dir, sizeof(ks_dir), "/tmp/harmony_326_kvs_%ld_%llu",
+             (long)getpid(), (unsigned long long)now_ms());
+    CHECK(mkdir(ks_dir, 0700) == 0, "#326-6.2 create kv_snapshot temp dir");
+    uint8_t fp[32];
+    memset(fp, 0x77, sizeof(fp));
+    q4_kv_snapshot_store_t *ks = q4_kv_snapshot_open(ks_dir, fp, 16ULL * 1024ULL * 1024ULL);
+    CHECK(ks != NULL, "#326-6.2 open kv_snapshot store");
+    if (ks) {
+        const int32_t toks[4] = { 11, 22, 33, 44 };
+        q4_prefix_state_t st;
+        test_make_dummy_prefix_state(&st, 4u, 8192u, 0u);
+        CHECK(q4_kv_snapshot_save(ks, toks, 4u, Q4_PC_ANCHOR_EXACT, &st) == 0,
+              "#326-6.2 save valid .q4ks snapshot");
+        q4_prefix_state_free(&st);
+
+        int vcalls = 0;
+        CHECK(q4_kv_snapshot_load_exact_cb(ks, toks, 4u, test_abort_kvs_visitor, &vcalls, NULL) == 0 &&
+              vcalls == 1,
+              "#326-6.2 exact_cb propagates visitor abort cleanly as non-corrupt miss");
+        uint32_t matched = 0u;
+        CHECK(q4_kv_snapshot_load_best_cb(ks, toks, 4u, 4u, test_abort_kvs_visitor, &vcalls, &matched, NULL) == 0 &&
+              vcalls == 2,
+              "#326-6.2 best_cb propagates visitor abort cleanly as non-corrupt miss");
+        q4_kv_snapshot_stats_t kss;
+        q4_kv_snapshot_get_stats(ks, &kss);
+        CHECK(kss.corrupt_rejected == 0ULL,
+              "#326-6.2 visitor abort leaves corrupt_rejected == 0");
+
+        /* Truncate .q4ks file mid-payload -> bounded pread() fails closed with 0 SIGBUS and increments corrupt_rejected! */
+        char ks_file[512];
+        CHECK(test_find_first_file_with_ext(ks_dir, ".q4ks", ks_file, sizeof(ks_file)) &&
+              truncate(ks_file, 4500) == 0,
+              "#326-6.2 truncate .q4ks file mid-payload");
+        vcalls = 0;
+        CHECK(q4_kv_snapshot_load_exact_cb(ks, toks, 4u, test_abort_kvs_visitor, &vcalls, NULL) == -1 &&
+              vcalls == 0,
+              "#326-6.2 truncated .q4ks fails closed without invoking visitor or SIGBUS");
+        q4_kv_snapshot_get_stats(ks, &kss);
+        CHECK(kss.corrupt_rejected == 1ULL,
+              "#326-6.2 genuine truncated .q4ks increments corrupt_rejected to 1");
+        q4_kv_snapshot_close(ks);
+    }
+
+    q4_http_destroy(srv);
+    q4_engine_close(eng);
+    test_rm_tree(ks_dir);
+}
+
 int main(void) {
-    printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304) & Track 4.2-9A Guardrails Suite ===\n");
+    printf("=== Harmony v4.2 Server/Parsers/Scripts (#300/#304/#326) & Track 4.2-9A Guardrails Suite ===\n");
     test_300_1_q4al_uint32_wrap();
     test_300_2_agent_pool_shared_slot_races();
     test_300_4_tool_call_linear_complexity();
@@ -983,6 +1674,11 @@ int main(void) {
     test_300_10_fifo_and_symlink_hardening();
     test_42_9a_perf_state_telemetry();
     test_m2_engine_apk_hkv_aead_perf_bridge();
+    test_326_1_live_wired_aead_all_artifacts_and_shred();
+    test_326_2_sampler_neon_float32_underflow_small_temp();
+    test_326_3_prefix_cache_resave_delta_and_budget_ram_df2();
+    test_326_4_hkv_ri16_and_stagger_live_engine_and_health();
+    test_326_6_p2_hardening_and_bug7_telemetry();
 
     printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
