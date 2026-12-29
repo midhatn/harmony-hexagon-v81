@@ -372,6 +372,85 @@ void q4_hyp_host_audio_runtime_set_test_transport(q4_hyp_host_submit_cmd_fn_t su
                                                   void *transport_ctx,
                                                   uint32_t vtcm_bytes);
 
+/* Return active process-wide bridge pointer (NULL if runtime is inactive) &
+ * verified IO-coherency canary state (false when fail-closed or unavailable). */
+void *q4_hyp_host_audio_runtime_get_bridge(void);
+bool  q4_hyp_host_audio_runtime_is_iocoherent(void);
+
+/* =========================================================================
+ * v4.2 Track 4.2-7: Persistent Pre-Croutonized DMA-BUF Weight & Scratch Bank
+ *                   + Zero-Weight-Copy Fused Supertonic-3 Subgraph Dispatch
+ *
+ * Eliminates 1,976 -> 6 FastRPC calls and 900+ MiB/utt weight staging copies:
+ *   - Weights are pre-croutonized ONCE into a single 2048B-aligned persistent
+ *     32-bit T1 CDSP DMA-BUF (or aligned host slab under test transport).
+ *   - Reusable activation scratch bank avoids per-inference rpcmem_alloc/mmap.
+ *   - Strict atomic live_banks / live_bytes accounting verifies 0 B leak on close.
+ * ========================================================================= */
+
+typedef struct q4_hyp_audio_wgt_bank_s q4_hyp_audio_wgt_bank_t;
+
+typedef struct q4_hyp_audio_bank_stats_s {
+    uint64_t live_banks;
+    uint64_t live_bytes;
+    uint64_t total_created;
+    uint64_t total_destroyed;
+} q4_hyp_audio_bank_stats_t;
+
+int    q4_hyp_audio_wgt_bank_create(void *bridge_ctx,
+                                    size_t capacity_bytes,
+                                    q4_hyp_audio_wgt_bank_t **out_bank);
+void   q4_hyp_audio_wgt_bank_destroy(q4_hyp_audio_wgt_bank_t *bank);
+void   q4_hyp_audio_wgt_bank_reset(q4_hyp_audio_wgt_bank_t *bank);
+void  *q4_hyp_audio_wgt_bank_alloc(q4_hyp_audio_wgt_bank_t *bank,
+                                   size_t bytes,
+                                   size_t align,
+                                   uint64_t *out_dsp_va);
+uint64_t q4_hyp_audio_wgt_bank_copy(q4_hyp_audio_wgt_bank_t *bank,
+                                    const void *src,
+                                    size_t bytes,
+                                    size_t align);
+int    q4_hyp_audio_wgt_bank_pack_mat(q4_hyp_audio_wgt_bank_t *bank,
+                                      const uint8_t *raw_w,
+                                      uint32_t qtype,
+                                      uint32_t N,
+                                      uint32_t K,
+                                      uint32_t k_chunk,
+                                      const float *f_bias_opt,
+                                      q4_audio_precrot_mat_t *out_mat);
+int    q4_hyp_audio_wgt_bank_commit(q4_hyp_audio_wgt_bank_t *bank);
+void   q4_hyp_audio_wgt_bank_sync_to_dsp(q4_hyp_audio_wgt_bank_t *bank);
+void   q4_hyp_audio_wgt_bank_sync_from_dsp(q4_hyp_audio_wgt_bank_t *bank);
+size_t q4_hyp_audio_wgt_bank_used_bytes(const q4_hyp_audio_wgt_bank_t *bank);
+size_t q4_hyp_audio_wgt_bank_capacity_bytes(const q4_hyp_audio_wgt_bank_t *bank);
+void   q4_hyp_audio_wgt_bank_get_stats(q4_hyp_audio_bank_stats_t *out_stats);
+
+/* Direct zero-weight-copy bridge entrypoints for persistent-bank ops (7..10) */
+int  q4_hyp_host_audio_bridge_gemm_precrot(void *ctx,
+                                           uint32_t domain,
+                                           uint64_t x_dsp_va,
+                                           uint64_t mat_dsp_va,
+                                           uint64_t bias_dsp_va_opt,
+                                           uint64_t y_dsp_va,
+                                           uint32_t M,
+                                           uint32_t N,
+                                           uint32_t K,
+                                           uint32_t post_op,
+                                           float post_param,
+                                           const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_st3_convstack(void *ctx,
+                                            uint64_t desc_dsp_va,
+                                            uint64_t x_inout_dsp_va,
+                                            const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_st3_vocoder(void *ctx,
+                                          uint64_t desc_dsp_va,
+                                          uint64_t pcm_out_dsp_va,
+                                          const _Atomic bool *abort_opt);
+int  q4_hyp_host_audio_bridge_st3_ve_step(void *ctx,
+                                          uint64_t desc_dsp_va,
+                                          uint64_t xt_inout_dsp_va,
+                                          const _Atomic bool *abort_opt);
+
 #ifdef Q4_AUDIO_FORMAT_H
 static inline int q4_hyp_host_audio_thunk_gemm(void *ctx, q4_audio_npu_domain_t domain,
                                                const uint8_t *w_data, uint32_t qtype,

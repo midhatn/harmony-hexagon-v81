@@ -2143,6 +2143,16 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hyp_ctrl(
             q4_hyp_clear_abort(&s->audio_hyp);
             hyp_rc = Q4_HYP_OK;
             break;
+        case Q4_AUD_HYP_ACT_DCACHE_INV: {
+            const uint64_t va = cmd->aux_vaddr;
+            const uint64_t nb = cmd->arg[1];
+            if (va == 0ULL || nb == 0ULL || nb > (256ULL * 1024ULL * 1024ULL) ||
+                !q4_audio_b64_ok(nb) || !q4_audio_range32_ok(va, nb)) {
+                return Q4_ERR_INVALID_ARG;
+            }
+            hyp_rc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)va, (size_t)nb);
+            break;
+        }
         default:
             return Q4_ERR_INVALID_ARG;
     }
@@ -2165,6 +2175,454 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hyp_ctrl(
         if (drc != Q4_HYP_OK) return q4_audio_hyp_rc_to_status(drc);
     }
     return q4_audio_hyp_rc_to_status(hyp_rc);
+}
+
+typedef struct {
+    q4_audio_work_fn_t fn;
+    void              *arg;
+} q4_audio_pool_tramp_t;
+
+static void q4_audio_pool_worker_tramp(void *raw, uint32_t wid, uint32_t nw) {
+    const q4_audio_pool_tramp_t *t = (const q4_audio_pool_tramp_t *)raw;
+    t->fn(t->arg, wid, nw);
+}
+
+static void q4_audio_pool_thunk(void *ctx, q4_audio_work_fn_t fn, void *arg) {
+    q4_audio_pool_tramp_t t = { fn, arg };
+    q4_pool_dispatch((q4_dsp_session_t *)ctx, q4_audio_pool_worker_tramp, &t);
+}
+
+static int q4_audio_validate_precrot_mat(const q4_audio_precrot_mat_t *m) {
+    if (!m || m->n == 0u || (m->n & 63u) != 0u || m->k == 0u ||
+        m->k_chunk == 0u || (m->k % m->k_chunk) != 0u) {
+        return 0;
+    }
+    const size_t cb = q4_audio_hmx_wgt_crot_bytes(m->n, m->k);
+    const size_t bb = q4_audio_hmx_wgt_bias_bytes(m->n, m->k, m->k_chunk);
+    const size_t sb = q4_audio_hmx_wgt_sc_bytes(m->n, m->k, m->k_chunk);
+    if (cb == 0u || bb == 0u || sb == 0u) return 0;
+    if (!q4_audio_range32_ok(m->crot_va, (uint64_t)cb) ||
+        !q4_audio_range32_ok(m->bias_va, (uint64_t)bb) ||
+        !q4_audio_range32_ok(m->sc_va,   (uint64_t)sb)) {
+        return 0;
+    }
+    if (m->f_bias_va != 0ULL && !q4_audio_range32_ok(m->f_bias_va, (uint64_t)m->n * sizeof(float))) {
+        return 0;
+    }
+    return 1;
+}
+
+static int q4_audio_validate_conv_layer(const q4_audio_st3_conv_layer_t *L) {
+    if (!L || L->dim == 0u || L->inter == 0u || L->kernel_k == 0u || L->dilation == 0u) {
+        return 0;
+    }
+    uint64_t kd = 0ULL, dw_b = 0ULL;
+    const uint64_t vec_b = (uint64_t)L->dim * sizeof(float);
+    if (!q4_audio_mul_u64((uint64_t)L->kernel_k, (uint64_t)L->dim, &kd) ||
+        !q4_audio_mul_u64(kd, sizeof(float), &dw_b) ||
+        !q4_audio_range32_ok(L->dw_kc_va, dw_b) ||
+        !q4_audio_range32_ok(L->dw_b_va, vec_b) ||
+        !q4_audio_range32_ok(L->norm_w_va, vec_b) ||
+        !q4_audio_range32_ok(L->norm_b_va, vec_b) ||
+        !q4_audio_range32_ok(L->gamma_va, vec_b)) {
+        return 0;
+    }
+    if (L->pw1.n != L->inter || L->pw1.k != L->dim ||
+        L->pw2.n != L->dim   || L->pw2.k != L->inter ||
+        !q4_audio_validate_precrot_mat(&L->pw1) ||
+        !q4_audio_validate_precrot_mat(&L->pw2)) {
+        return 0;
+    }
+    return 1;
+}
+
+static __attribute__((noinline)) int q4_dsp_exec_gemm_precrot(
+    q4_dsp_session_t *s,
+    const q4_hyp_lease_t *lease,
+    const q4_audio_pool_t *pool,
+    const q4_audio_hmx_op_desc_t *desc) {
+    const uint32_t M = desc->m;
+    const uint32_t N = desc->n;
+    const uint32_t K = desc->k;
+    if (M == 0u || N == 0u || K == 0u || desc->b_vaddr == 0ULL ||
+        !q4_audio_range32_ok(desc->b_vaddr, sizeof(q4_audio_precrot_mat_t))) {
+        return Q4_HYP_ERR_ARG;
+    }
+    q4_audio_precrot_mat_t mat;
+    int drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)desc->b_vaddr, sizeof(mat));
+    if (drc != Q4_HYP_OK) return drc;
+    memcpy(&mat, (const void *)(uintptr_t)desc->b_vaddr, sizeof(mat));
+    if (mat.n != N || mat.k != K || !q4_audio_validate_precrot_mat(&mat)) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    uint64_t mk = 0ULL, mn = 0ULL, x_b64 = 0ULL, y_b64 = 0ULL;
+    const uint64_t b_b64 = (uint64_t)N * sizeof(float);
+    if (!q4_audio_mul_u64((uint64_t)M, (uint64_t)K, &mk) ||
+        !q4_audio_mul_u64(mk, sizeof(float), &x_b64) ||
+        !q4_audio_mul_u64((uint64_t)M, (uint64_t)N, &mn) ||
+        !q4_audio_mul_u64(mn, sizeof(float), &y_b64) ||
+        !q4_audio_b64_ok(x_b64) || !q4_audio_b64_ok(y_b64) || !q4_audio_b64_ok(b_b64) ||
+        !q4_audio_range32_ok(desc->a_vaddr, x_b64) ||
+        !q4_audio_range32_ok(desc->out_vaddr, y_b64) ||
+        (desc->c_vaddr != 0ULL && !q4_audio_range32_ok(desc->c_vaddr, b_b64))) {
+        return Q4_HYP_ERR_ARG;
+    }
+    const float *X = (const float *)(uintptr_t)desc->a_vaddr;
+    const float *B = desc->c_vaddr ? (const float *)(uintptr_t)desc->c_vaddr
+                                   : (mat.f_bias_va ? (const float *)(uintptr_t)mat.f_bias_va : NULL);
+    float *Y = (float *)(uintptr_t)desc->out_vaddr;
+
+    drc = q4_hyp_dcache_invalidate(&s->audio_hyp, X, (size_t)x_b64);
+    if (drc == Q4_HYP_OK && desc->c_vaddr != 0ULL) {
+        drc = q4_hyp_dcache_invalidate(&s->audio_hyp, B, (size_t)b_b64);
+    }
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)y_b64);
+    if (drc != Q4_HYP_OK) return drc;
+
+    q4_audio_hmx_wgt_t W;
+    memset(&W, 0, sizeof(W));
+    W.N          = mat.n;
+    W.K          = mat.k;
+    W.k_chunk    = mat.k_chunk;
+    W.n_tiles    = mat.n >> 6;
+    W.n_chunks   = mat.k / mat.k_chunk;
+    W.src_qtype  = mat.qtype;
+    W.crot_s8    = (uint8_t  *)(uintptr_t)mat.crot_va;
+    W.bias_hmx   = (uint32_t *)(uintptr_t)mat.bias_va;
+    W.sc_eff     = (float    *)(uintptr_t)mat.sc_va;
+    W.crot_bytes = q4_audio_hmx_wgt_crot_bytes(mat.n, mat.k);
+    W.bias_bytes = q4_audio_hmx_wgt_bias_bytes(mat.n, mat.k, mat.k_chunk);
+    W.sc_bytes   = q4_audio_hmx_wgt_sc_bytes(mat.n, mat.k, mat.k_chunk);
+
+    int rc = q4_audio_hmx_linear_precrouton_mt(&s->audio_hyp, lease, pool, &W, X, M, B, Y,
+                                               desc->param0, desc->fparam0,
+                                               (desc->flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0);
+    /* Unconditionally flush+inv output Y even on abort/preempt so partial writes never leave
+     * dirty Hexagon L1D/L2 lines behind in reused DMA-BUF scratch banks (NG-QURT-DCINVA-FLUSH). */
+    drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)y_b64);
+    if (rc == Q4_HYP_OK && drc != Q4_HYP_OK) rc = drc;
+    return rc;
+}
+
+static void q4_dsp_discard_scratch_range(q4_cdsp_hypervisor_t *h, uint64_t va, uint64_t bytes) {
+    if (!h || va == 0ULL || bytes == 0ULL) return;
+    const void *ptr = (const void *)(uintptr_t)va;
+    /* Pure invalidate (dcinva, 0 DDR writeback) when 64B cacheline-aligned at both ends;
+     * otherwise flush+invalidate so partial boundary lines never corrupt neighbors while
+     * still guaranteeing 0 dirty Hexagon L1D/L2 lines survive across Turn-2+ scratch reuse. */
+    if (((va & 63ULL) == 0ULL) && ((bytes & 63ULL) == 0ULL)) {
+        (void)q4_hyp_dcache_invalidate(h, ptr, (size_t)bytes);
+    } else {
+        (void)q4_hyp_dcache_flush_inv(h, ptr, (size_t)bytes);
+    }
+}
+
+static __attribute__((noinline)) int q4_dsp_exec_st3_convstack(
+    q4_dsp_session_t *s,
+    const q4_hyp_lease_t *lease,
+    const q4_audio_pool_t *pool,
+    const q4_audio_hmx_op_desc_t *desc) {
+    if (!q4_audio_range32_ok(desc->a_vaddr, sizeof(q4_audio_st3_convstack_desc_t))) {
+        return Q4_HYP_ERR_ARG;
+    }
+    q4_audio_st3_convstack_desc_t cd;
+    int drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)desc->a_vaddr, sizeof(cd));
+    if (drc != Q4_HYP_OK) return drc;
+    memcpy(&cd, (const void *)(uintptr_t)desc->a_vaddr, sizeof(cd));
+
+    if (cd.magic != Q4_AUD_ST3_SUBGRAPH_MAGIC || cd.version != Q4_AUD_ST3_SUBGRAPH_VERSION ||
+        cd.n_layers == 0u || cd.n_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
+        cd.t_frames == 0u || cd.dim == 0u || cd.inter == 0u) {
+        return Q4_HYP_ERR_ARG;
+    }
+    uint64_t layers_b = 0ULL;
+    uint64_t td = 0ULL, ti = 0ULL, x_b = 0ULL, tmpi_b = 0ULL;
+    if (!q4_audio_mul_u64((uint64_t)cd.n_layers, (uint64_t)sizeof(q4_audio_st3_conv_layer_t), &layers_b) ||
+        !q4_audio_mul_u64((uint64_t)cd.t_frames, (uint64_t)cd.dim, &td) ||
+        !q4_audio_mul_u64(td, sizeof(float), &x_b) ||
+        !q4_audio_mul_u64((uint64_t)cd.t_frames, (uint64_t)cd.inter, &ti) ||
+        !q4_audio_mul_u64(ti, sizeof(float), &tmpi_b) ||
+        !q4_audio_b64_ok(layers_b) || !q4_audio_b64_ok(x_b) || !q4_audio_b64_ok(tmpi_b) ||
+        !q4_audio_range32_ok(cd.layers_va, layers_b) ||
+        !q4_audio_range32_ok(cd.x_inout_va, x_b) ||
+        !q4_audio_range32_ok(cd.tmp_c_va, x_b) ||
+        !q4_audio_range32_ok(cd.tmp_i_va, tmpi_b)) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)cd.layers_va, (size_t)layers_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)cd.x_inout_va, (size_t)x_b);
+    if (drc != Q4_HYP_OK) return drc;
+
+    const q4_audio_st3_conv_layer_t *layers =
+        (const q4_audio_st3_conv_layer_t *)(uintptr_t)cd.layers_va;
+    for (uint32_t i = 0u; i < cd.n_layers; ++i) {
+        if (!q4_audio_validate_conv_layer(&layers[i]) ||
+            layers[i].dim != cd.dim || layers[i].inter != cd.inter) {
+            return Q4_HYP_ERR_ARG;
+        }
+    }
+
+    int rc = q4_audio_st3_convstack_exec(&s->audio_hyp, lease, pool, &cd);
+    /* Unconditionally flush+inv output and discard DSP-written scratch so 0 dirty Hexagon
+     * L1D/L2 lines survive across Turn-2+ scratch_bank reuse (even on abort/error). */
+    drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, (const void *)(uintptr_t)cd.x_inout_va, (size_t)x_b);
+    if (rc == Q4_HYP_OK && drc != Q4_HYP_OK) rc = drc;
+    q4_dsp_discard_scratch_range(&s->audio_hyp, cd.tmp_c_va, x_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, cd.tmp_i_va, tmpi_b);
+    return rc;
+}
+
+static __attribute__((noinline)) int q4_dsp_exec_st3_vocoder(
+    q4_dsp_session_t *s,
+    const q4_hyp_lease_t *lease,
+    const q4_audio_pool_t *pool,
+    const q4_audio_hmx_op_desc_t *desc) {
+    if (!q4_audio_range32_ok(desc->a_vaddr, sizeof(q4_audio_st3_vocoder_desc_t))) {
+        return Q4_HYP_ERR_ARG;
+    }
+    q4_audio_st3_vocoder_desc_t vd;
+    int drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)desc->a_vaddr, sizeof(vd));
+    if (drc != Q4_HYP_OK) return drc;
+    memcpy(&vd, (const void *)(uintptr_t)desc->a_vaddr, sizeof(vd));
+
+    if (vd.magic != Q4_AUD_ST3_SUBGRAPH_MAGIC || vd.version != Q4_AUD_ST3_SUBGRAPH_VERSION ||
+        vd.t_voc == 0u || vd.dim == 0u || vd.inter == 0u ||
+        vd.n_conv_layers == 0u || vd.n_conv_layers > Q4_AUD_ST3_MAX_CONV_LAYERS ||
+        vd.head1_k == 0u || vd.head_hdim == 0u || vd.base_chunk_size == 0u ||
+        !q4_audio_validate_precrot_mat(&vd.head1_w) ||
+        !q4_audio_validate_precrot_mat(&vd.head2_w)) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    uint64_t layers_b = 0ULL, bn_b = 0ULL;
+    uint64_t td = 0ULL, vh_b = 0ULL, ti = 0ULL, tmpi_b = 0ULL;
+    uint64_t kc = 0ULL, tkc = 0ULL, cols_b = 0ULL, th1 = 0ULL, h1_b = 0ULL, tpcm = 0ULL, pcm_b = 0ULL;
+    if (!q4_audio_mul_u64((uint64_t)vd.n_conv_layers, (uint64_t)sizeof(q4_audio_st3_conv_layer_t), &layers_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.dim, sizeof(float), &bn_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_voc, (uint64_t)vd.dim, &td) ||
+        !q4_audio_mul_u64(td, sizeof(float), &vh_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_voc, (uint64_t)vd.inter, &ti) ||
+        !q4_audio_mul_u64(ti, sizeof(float), &tmpi_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.head1_k, (uint64_t)vd.dim, &kc) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_voc, kc, &tkc) ||
+        !q4_audio_mul_u64(tkc, sizeof(float), &cols_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_voc, (uint64_t)vd.head_hdim, &th1) ||
+        !q4_audio_mul_u64(th1, sizeof(float), &h1_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_voc, (uint64_t)vd.base_chunk_size, &tpcm) ||
+        !q4_audio_mul_u64(tpcm, sizeof(float), &pcm_b) ||
+        !q4_audio_b64_ok(layers_b) || !q4_audio_b64_ok(bn_b) || !q4_audio_b64_ok(vh_b) ||
+        !q4_audio_b64_ok(tmpi_b) || !q4_audio_b64_ok(cols_b) || !q4_audio_b64_ok(h1_b) ||
+        !q4_audio_b64_ok(pcm_b) ||
+        !q4_audio_range32_ok(vd.conv_layers_va, layers_b) ||
+        !q4_audio_range32_ok(vd.vh_inout_va, vh_b) ||
+        !q4_audio_range32_ok(vd.tmp_c_va, vh_b) ||
+        !q4_audio_range32_ok(vd.tmp_i_va, tmpi_b) ||
+        !q4_audio_range32_ok(vd.head1_cols_va, cols_b) ||
+        !q4_audio_range32_ok(vd.head1_out_va, h1_b) ||
+        !q4_audio_range32_ok(vd.pcm_out_va, pcm_b) ||
+        !q4_audio_range32_ok(vd.bn_sc_va, bn_b) ||
+        !q4_audio_range32_ok(vd.bn_sh_va, bn_b)) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.conv_layers_va, (size_t)layers_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.vh_inout_va, (size_t)vh_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.bn_sc_va, (size_t)bn_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.bn_sh_va, (size_t)bn_b);
+    if (drc != Q4_HYP_OK) return drc;
+
+    const q4_audio_st3_conv_layer_t *layers =
+        (const q4_audio_st3_conv_layer_t *)(uintptr_t)vd.conv_layers_va;
+    for (uint32_t i = 0u; i < vd.n_conv_layers; ++i) {
+        if (!q4_audio_validate_conv_layer(&layers[i]) ||
+            layers[i].dim != vd.dim || layers[i].inter != vd.inter) {
+            return Q4_HYP_ERR_ARG;
+        }
+    }
+
+    int rc = q4_audio_st3_vocoder_exec(&s->audio_hyp, lease, pool, &vd);
+    /* Flush+inv PCM output and discard ALL DSP-written scratch buffers unconditionally so
+     * Turn-2+ ARM writes into reused scratch_bank never race dirty Hexagon L2 evictions. */
+    drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, (const void *)(uintptr_t)vd.pcm_out_va, (size_t)pcm_b);
+    if (rc == Q4_HYP_OK && drc != Q4_HYP_OK) rc = drc;
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.vh_inout_va,   vh_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.tmp_c_va,      vh_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.tmp_i_va,      tmpi_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.head1_cols_va, cols_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.head1_out_va,  h1_b);
+    return rc;
+}
+
+static __attribute__((noinline)) int q4_dsp_exec_st3_ve_step(
+    q4_dsp_session_t *s,
+    const q4_hyp_lease_t *lease,
+    const q4_audio_pool_t *pool,
+    const q4_audio_hmx_op_desc_t *desc) {
+    if (!q4_audio_range32_ok(desc->a_vaddr, sizeof(q4_audio_st3_ve_step_desc_t))) {
+        return Q4_HYP_ERR_ARG;
+    }
+    q4_audio_st3_ve_step_desc_t vd;
+    int drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)desc->a_vaddr, sizeof(vd));
+    if (drc != Q4_HYP_OK) return drc;
+    memcpy(&vd, (const void *)(uintptr_t)desc->a_vaddr, sizeof(vd));
+
+    if (vd.magic != Q4_AUD_ST3_SUBGRAPH_MAGIC || vd.version != Q4_AUD_ST3_SUBGRAPH_VERSION ||
+        vd.t_lat == 0u || vd.l_text == 0u || vd.tk_style == 0u ||
+        vd.dim == 0u || vd.inter == 0u || vd.c_lat == 0u ||
+        vd.n_blocks == 0u || vd.n_blocks > Q4_AUD_ST3_MAX_VE_BLOCKS ||
+        vd.n_last_layers == 0u || vd.n_last_layers > Q4_AUD_ST3_MAX_CONV_LAYERS) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    const size_t pin_rs  = q4_audio_wgt_row_bytes(vd.proj_in_qtype, vd.c_lat);
+    const size_t pout_rs = q4_audio_wgt_row_bytes(vd.proj_out_qtype, vd.dim);
+    if (pin_rs == 0u || pout_rs == 0u) return Q4_HYP_ERR_ARG;
+
+    uint64_t blocks_b = 0ULL, last_b = 0ULL, kvt_b = 0ULL, pin_b = 0ULL, pout_b = 0ULL;
+    uint64_t tl_c = 0ULL, xt_b = 0ULL, tl_d = 0ULL, h_b = 0ULL, tl_i = 0ULL, ti_b = 0ULL;
+    uint64_t nb_d = 0ULL, tadd_b = 0ULL, nw_s = 0ULL, sscr_b = 0ULL, dim_b = 0ULL;
+    const uint32_t nw       = (pool && pool->n_workers > 0u) ? pool->n_workers : 1u;
+    const uint32_t s_stride = (vd.l_text > vd.tk_style) ? vd.l_text : vd.tk_style;
+
+    if (!q4_audio_mul_u64((uint64_t)vd.n_blocks, (uint64_t)sizeof(q4_audio_st3_ve_block_t), &blocks_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.n_last_layers, (uint64_t)sizeof(q4_audio_st3_conv_layer_t), &last_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.n_blocks, (uint64_t)sizeof(q4_audio_st3_ve_kv_t), &kvt_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.dim, (uint64_t)pin_rs, &pin_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.c_lat, (uint64_t)pout_rs, &pout_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.c_lat, &tl_c) ||
+        !q4_audio_mul_u64(tl_c, sizeof(float), &xt_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.dim, &tl_d) ||
+        !q4_audio_mul_u64(tl_d, sizeof(float), &h_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.t_lat, (uint64_t)vd.inter, &tl_i) ||
+        !q4_audio_mul_u64(tl_i, sizeof(float), &ti_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.n_blocks, (uint64_t)vd.dim, &nb_d) ||
+        !q4_audio_mul_u64(nb_d, sizeof(float), &tadd_b) ||
+        !q4_audio_mul_u64((uint64_t)nw, (uint64_t)s_stride, &nw_s) ||
+        !q4_audio_mul_u64(nw_s, sizeof(float), &sscr_b) ||
+        !q4_audio_mul_u64((uint64_t)vd.dim, sizeof(float), &dim_b) ||
+        !q4_audio_b64_ok(blocks_b) || !q4_audio_b64_ok(last_b) || !q4_audio_b64_ok(kvt_b) ||
+        !q4_audio_b64_ok(pin_b) || !q4_audio_b64_ok(pout_b) ||
+        !q4_audio_b64_ok(xt_b) || !q4_audio_b64_ok(h_b) || !q4_audio_b64_ok(ti_b) ||
+        !q4_audio_b64_ok(tadd_b) || !q4_audio_b64_ok(sscr_b) || !q4_audio_b64_ok(dim_b) ||
+        !q4_audio_range32_ok(vd.blocks_va, blocks_b) ||
+        !q4_audio_range32_ok(vd.last_layers_va, last_b) ||
+        !q4_audio_range32_ok(vd.kv_table_va, kvt_b) ||
+        !q4_audio_range32_ok(vd.proj_in_w_va, pin_b) ||
+        !q4_audio_range32_ok(vd.proj_out_w_va, pout_b) ||
+        !q4_audio_range32_ok(vd.xt_inout_va, xt_b) ||
+        !q4_audio_range32_ok(vd.h_va, h_b) ||
+        !q4_audio_range32_ok(vd.tmp_c_va, h_b) ||
+        !q4_audio_range32_ok(vd.tmp_i_va, ti_b) ||
+        !q4_audio_range32_ok(vd.q_scratch_va, h_b) ||
+        !q4_audio_range32_ok(vd.ctx_scratch_va, h_b) ||
+        !q4_audio_range32_ok(vd.v_cond_va, xt_b) ||
+        !q4_audio_range32_ok(vd.v_uncond_va, xt_b) ||
+        !q4_audio_range32_ok(vd.t_add_va, tadd_b) ||
+        !q4_audio_range32_ok(vd.scores_scratch_va, sscr_b)) {
+        return Q4_HYP_ERR_ARG;
+    }
+
+    drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.blocks_va, (size_t)blocks_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.last_layers_va, (size_t)last_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.kv_table_va, (size_t)kvt_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.xt_inout_va, (size_t)xt_b);
+    if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.t_add_va, (size_t)tadd_b);
+    if (drc != Q4_HYP_OK) return drc;
+
+    const q4_audio_st3_ve_block_t *blocks = (const q4_audio_st3_ve_block_t *)(uintptr_t)vd.blocks_va;
+    const q4_audio_st3_ve_kv_t    *kv_tbl = (const q4_audio_st3_ve_kv_t    *)(uintptr_t)vd.kv_table_va;
+    const uint32_t t_dh = (blocks[0].tattn.n_heads > 0u) ? (blocks[0].tattn.units / blocks[0].tattn.n_heads) : 0u;
+    uint64_t rope_b = 0ULL;
+    if (t_dh == 0u || (t_dh & 1u) != 0u ||
+        !q4_audio_mul_u64((uint64_t)(t_dh >> 1), sizeof(float), &rope_b) ||
+        !q4_audio_b64_ok(rope_b) ||
+        !q4_audio_range32_ok(vd.rope_theta_va, rope_b)) {
+        return Q4_HYP_ERR_ARG;
+    }
+    drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)vd.rope_theta_va, (size_t)rope_b);
+    if (drc != Q4_HYP_OK) return drc;
+
+    for (uint32_t b = 0u; b < vd.n_blocks; ++b) {
+        const q4_audio_st3_ve_block_t *B = &blocks[b];
+        if (B->n_c0 == 0u || B->n_c0 > Q4_AUD_ST3_MAX_CONV_LAYERS - 2u ||
+            B->tattn.n_heads == 0u || B->tattn.units == 0u || B->tattn.units > vd.dim ||
+            (B->tattn.units % B->tattn.n_heads) != 0u ||
+            B->sattn.n_heads == 0u || B->sattn.units == 0u || B->sattn.units > vd.dim ||
+            (B->sattn.units % B->sattn.n_heads) != 0u ||
+            !q4_audio_range32_ok(B->tattn.norm_w_va, dim_b) || !q4_audio_range32_ok(B->tattn.norm_b_va, dim_b) ||
+            !q4_audio_range32_ok(B->sattn.norm_w_va, dim_b) || !q4_audio_range32_ok(B->sattn.norm_b_va, dim_b) ||
+            !q4_audio_validate_precrot_mat(&B->tattn.q_w) || !q4_audio_validate_precrot_mat(&B->tattn.o_w) ||
+            !q4_audio_validate_precrot_mat(&B->sattn.q_w) || !q4_audio_validate_precrot_mat(&B->sattn.o_w)) {
+            return Q4_HYP_ERR_ARG;
+        }
+        const uint32_t b_dh = B->tattn.units / B->tattn.n_heads;
+        if (b_dh == 0u || b_dh > t_dh || (b_dh & 1u) != 0u) {
+            return Q4_HYP_ERR_ARG;
+        }
+        uint64_t bc_b = 0ULL;
+        if (!q4_audio_mul_u64((uint64_t)(B->n_c0 + 2u), (uint64_t)sizeof(q4_audio_st3_conv_layer_t), &bc_b) ||
+            !q4_audio_b64_ok(bc_b) ||
+            !q4_audio_range32_ok(B->conv_layers_va, bc_b)) {
+            return Q4_HYP_ERR_ARG;
+        }
+        drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)B->conv_layers_va, (size_t)bc_b);
+        if (drc != Q4_HYP_OK) return drc;
+        const q4_audio_st3_conv_layer_t *cl = (const q4_audio_st3_conv_layer_t *)(uintptr_t)B->conv_layers_va;
+        for (uint32_t ci = 0u; ci < B->n_c0 + 2u; ++ci) {
+            if (!q4_audio_validate_conv_layer(&cl[ci]) ||
+                cl[ci].dim != vd.dim || cl[ci].inter != vd.inter) {
+                return Q4_HYP_ERR_ARG;
+            }
+        }
+        uint64_t lt_u = 0ULL, tkv_b = 0ULL, ts_u = 0ULL, skv_b = 0ULL;
+        if (!q4_audio_mul_u64((uint64_t)vd.l_text, (uint64_t)B->tattn.units, &lt_u) ||
+            !q4_audio_mul_u64(lt_u, sizeof(float), &tkv_b) ||
+            !q4_audio_mul_u64((uint64_t)vd.tk_style, (uint64_t)B->sattn.units, &ts_u) ||
+            !q4_audio_mul_u64(ts_u, sizeof(float), &skv_b) ||
+            !q4_audio_b64_ok(tkv_b) || !q4_audio_b64_ok(skv_b)) {
+            return Q4_HYP_ERR_ARG;
+        }
+        const q4_audio_st3_ve_kv_t *kv = &kv_tbl[b];
+        if (!q4_audio_range32_ok(kv->tk_cond_va, tkv_b)   || !q4_audio_range32_ok(kv->tv_cond_va, tkv_b)   ||
+            !q4_audio_range32_ok(kv->tk_uncond_va, tkv_b) || !q4_audio_range32_ok(kv->tv_uncond_va, tkv_b) ||
+            !q4_audio_range32_ok(kv->sk_cond_va, skv_b)   || !q4_audio_range32_ok(kv->sv_cond_va, skv_b)   ||
+            !q4_audio_range32_ok(kv->sk_uncond_va, skv_b) || !q4_audio_range32_ok(kv->sv_uncond_va, skv_b)) {
+            return Q4_HYP_ERR_ARG;
+        }
+        drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->tk_cond_va, (size_t)tkv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->tv_cond_va, (size_t)tkv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->tk_uncond_va, (size_t)tkv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->tv_uncond_va, (size_t)tkv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->sk_cond_va, (size_t)skv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->sv_cond_va, (size_t)skv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->sk_uncond_va, (size_t)skv_b);
+        if (drc == Q4_HYP_OK) drc = q4_hyp_dcache_invalidate(&s->audio_hyp, (const void *)(uintptr_t)kv->sv_uncond_va, (size_t)skv_b);
+        if (drc != Q4_HYP_OK) return drc;
+    }
+    const q4_audio_st3_conv_layer_t *last_l = (const q4_audio_st3_conv_layer_t *)(uintptr_t)vd.last_layers_va;
+    for (uint32_t li = 0u; li < vd.n_last_layers; ++li) {
+        if (!q4_audio_validate_conv_layer(&last_l[li]) ||
+            last_l[li].dim != vd.dim || last_l[li].inter != vd.inter) {
+            return Q4_HYP_ERR_ARG;
+        }
+    }
+
+    int rc = q4_audio_st3_ve_step_exec(&s->audio_hyp, lease, pool, &vd);
+    /* Flush+inv updated xt_inout and discard ALL DSP-written scratch buffers unconditionally
+     * so 0 dirty Hexagon L1D/L2 lines survive across VE steps or Turn-2+ scratch_bank reuse. */
+    drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, (const void *)(uintptr_t)vd.xt_inout_va, (size_t)xt_b);
+    if (rc == Q4_HYP_OK && drc != Q4_HYP_OK) rc = drc;
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.h_va,              h_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.tmp_c_va,          h_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.tmp_i_va,          ti_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.q_scratch_va,      h_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.ctx_scratch_va,    h_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.v_cond_va,         xt_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.v_uncond_va,       xt_b);
+    q4_dsp_discard_scratch_range(&s->audio_hyp, vd.scores_scratch_va, sscr_b);
+    return rc;
 }
 
 static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
@@ -2198,10 +2656,20 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
     if (!have_hvx_lock) {
         return Q4_ERR_HMX_LOCK;
     }
-    const int needs_hmx = (desc.op == Q4_AUD_HMX_OP_GEMM || desc.op == Q4_AUD_HMX_OP_MHSA);
+    const int needs_hmx = (desc.op == Q4_AUD_HMX_OP_GEMM         ||
+                           desc.op == Q4_AUD_HMX_OP_MHSA         ||
+                           desc.op == Q4_AUD_HMX_OP_GEMM_PRECROT ||
+                           desc.op == Q4_AUD_HMX_OP_ST3_CONVSTACK||
+                           desc.op == Q4_AUD_HMX_OP_ST3_VOCODER  ||
+                           desc.op == Q4_AUD_HMX_OP_ST3_VE_STEP);
     if (needs_hmx && !s->hmx_available) {
         return Q4_ERR_HMX_LOCK;
     }
+    const q4_audio_pool_t aud_pool = {
+        q4_audio_pool_thunk,
+        (void *)s,
+        q4_session_n_workers(s)
+    };
 
     const uint64_t now_us = HAP_perf_get_time_us();
     q4_hyp_lease_t temp_lease;
@@ -2307,10 +2775,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
             hyp_rc = q4_audio_hmx_linear_stream(&s->audio_hyp, lease, W, desc.qtype,
                                               M, N, K, B, X, Y,
                                               (desc.flags & Q4_AUD_HMX_FLAG_NOP) ? 1 : 0);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)y_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)y_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_DWCONV1D: {
@@ -2350,14 +2816,12 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 break;
             }
 
-            hyp_rc = q4_audio_dwconv1d_dilated_exec(
-                &s->audio_hyp, lease, X, W, B, T, D, K, dil,
+            hyp_rc = q4_audio_dwconv1d_dilated_exec_mt(
+                &s->audio_hyp, lease, &aud_pool, X, W, B, T, D, K, dil,
                 (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0,
                 (desc.flags & Q4_AUD_HMX_FLAG_EDGE_PAD) ? 1 : 0, Y);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)xy_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_MHSA: {
@@ -2425,10 +2889,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
             hyp_rc = q4_audio_hmx_roformer_attn(
                 &s->audio_hyp, lease, Q, K, V, T, H, HD, desc.fparam0,
                 (desc.flags & Q4_AUD_HMX_FLAG_CAUSAL) ? 1 : 0, cos_t, sin_t, O);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, O, (size_t)qkv_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, O, (size_t)qkv_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_SWIGLU: {
@@ -2453,10 +2915,8 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 break;
             }
             hyp_rc = q4_audio_swiglu_exec(&s->audio_hyp, lease, G, U, ne, O);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, O, nb);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, O, nb);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
         case Q4_AUD_HMX_OP_LAYERNORM: {
@@ -2492,13 +2952,23 @@ static __attribute__((noinline)) int32_t q4_dsp_exec_audio_hmx(
                 hyp_rc = drc;
                 break;
             }
-            hyp_rc = q4_audio_layernorm_exec(&s->audio_hyp, lease, X, W, B, R, D, eps, Y);
-            if (hyp_rc == Q4_HYP_OK) {
-                drc = q4_hyp_dcache_clean(&s->audio_hyp, Y, (size_t)xy_b64);
-                if (drc != Q4_HYP_OK) hyp_rc = drc;
-            }
+            hyp_rc = q4_audio_layernorm_exec_mt(&s->audio_hyp, lease, &aud_pool, X, W, B, R, D, eps, Y);
+            drc = q4_hyp_dcache_flush_inv(&s->audio_hyp, Y, (size_t)xy_b64);
+            if (hyp_rc == Q4_HYP_OK && drc != Q4_HYP_OK) hyp_rc = drc;
             break;
         }
+        case Q4_AUD_HMX_OP_GEMM_PRECROT:
+            hyp_rc = q4_dsp_exec_gemm_precrot(s, lease, &aud_pool, &desc);
+            break;
+        case Q4_AUD_HMX_OP_ST3_CONVSTACK:
+            hyp_rc = q4_dsp_exec_st3_convstack(s, lease, &aud_pool, &desc);
+            break;
+        case Q4_AUD_HMX_OP_ST3_VOCODER:
+            hyp_rc = q4_dsp_exec_st3_vocoder(s, lease, &aud_pool, &desc);
+            break;
+        case Q4_AUD_HMX_OP_ST3_VE_STEP:
+            hyp_rc = q4_dsp_exec_st3_ve_step(s, lease, &aud_pool, &desc);
+            break;
         default:
             hyp_rc = Q4_HYP_ERR_ARG;
             break;

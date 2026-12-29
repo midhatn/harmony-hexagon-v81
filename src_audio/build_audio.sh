@@ -38,6 +38,7 @@ CORE_SRCS=(
     "${SCRIPT_DIR}/q4_tts_silma.c"
     "${SCRIPT_DIR}/q4_tts_audar.c"
     "${SCRIPT_DIR}/q4_tts_supertonic3.c"
+    "${SCRIPT_DIR}/q4_ar_tts_ctrl.c"
     "${SCRIPT_DIR}/q4_eager_duplex.c"
 )
 
@@ -131,6 +132,19 @@ case "${MODE}" in
         "${CC}" "${CFLAGS[@]}" -c "${SCRIPT_DIR}/q4_av_video_cli.c" -o "${OBJ_DIR}/q4_av_video_cli.c.o"
         "${CC}" -O2 -g "${AV_OBJS[@]}" "${OBJ_DIR}/q4_av_video_cli.c.o" \
             -o "${BUILD_DIR}/q4-av-video-host" -pthread -lm
+        if [[ -f "${ROOT_DIR}/tests/test_v42_voice_npu_and_tts_ctrl.c" && -f "${ROOT_DIR}/dsp/q4_audio_hmx.c" ]]; then
+            "${CC}" "${CFLAGS[@]}" "${HYP_HOST_INC[@]}" -c "${ROOT_DIR}/dsp/q4_cdsp_hypervisor.c" \
+                -o "${OBJ_DIR}/q4_cdsp_hypervisor.c.o"
+            "${CC}" "${CFLAGS[@]}" "${HYP_HOST_INC[@]}" -c "${ROOT_DIR}/dsp/q4_audio_hmx.c" \
+                -o "${OBJ_DIR}/q4_audio_hmx.c.o"
+            "${CC}" "${CFLAGS[@]}" "${HYP_HOST_INC[@]}" -c "${ROOT_DIR}/tests/test_v42_voice_npu_and_tts_ctrl.c" \
+                -o "${OBJ_DIR}/test_v42_voice_npu_and_tts_ctrl.c.o"
+            "${CC}" -O2 -g "${OBJS[@]}" \
+                "${OBJ_DIR}/q4_cdsp_hypervisor.c.o" \
+                "${OBJ_DIR}/q4_audio_hmx.c.o" \
+                "${OBJ_DIR}/test_v42_voice_npu_and_tts_ctrl.c.o" \
+                -o "${BUILD_DIR}/test_v42_voice_npu_and_tts_ctrl" -pthread -lm
+        fi
         if [[ -f "${ROOT_DIR}/tests/test_v41_av_video_pack.c" ]]; then
             "${CC}" "${CFLAGS[@]}" -c "${ROOT_DIR}/tests/test_v41_av_video_pack.c" \
                 -o "${OBJ_DIR}/test_v41_av_video_pack.c.o"

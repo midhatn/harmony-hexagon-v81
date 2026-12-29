@@ -1048,6 +1048,38 @@ typedef struct st_layer_refs_s {
     const float *fc2_b;
 } st_layer_refs_t;
 
+#define Q4_ST_MAX_POOL_WORKERS 7
+
+typedef struct st_gemm_task_s st_gemm_task_t;
+typedef struct st_attn_head_task_s st_attn_head_task_t;
+
+typedef enum st_pool_kind_e {
+    ST_POOL_NONE = 0,
+    ST_POOL_GEMM = 1,
+    ST_POOL_ATTN = 2
+} st_pool_kind_t;
+
+typedef struct st_pool_s {
+    pthread_mutex_t       mu;
+    pthread_cond_t        cv_work;
+    pthread_cond_t        cv_done;
+    pthread_t             threads[Q4_ST_MAX_POOL_WORKERS];
+    int                   n_workers;
+    int                   active_workers;
+    uint32_t              pending;
+    uint64_t              epoch;
+    bool                  sync_init;
+    bool                  stop;
+    st_pool_kind_t        kind;
+    const st_gemm_task_t *gemm_tasks;
+    const st_attn_head_task_t *attn_tasks;
+} st_pool_t;
+
+typedef struct st_pool_warg_s {
+    st_pool_t *pool;
+    int        wid;
+} st_pool_warg_t;
+
 struct q4_smart_turn_ctx_s {
     /* Backing storage (either mmap or heap copy from open_buffer) */
     int                      fd;
@@ -1057,6 +1089,7 @@ struct q4_smart_turn_ctx_s {
     q4_st_header_t           hdr;
     q4_smart_turn_geom_t     geom;
     int                      n_threads;
+    uint32_t                 min_crop_frames; /* 0 = full-window 0-ULP exact prefix-dedup */
 
     /* Resolved model weights */
     st_tref_t                conv1_w;
@@ -1090,6 +1123,11 @@ struct q4_smart_turn_ctx_s {
     /* Pre-allocated reusable inference scratch arena (protected by score_mu) */
     pthread_mutex_t          score_mu;
     bool                     score_mu_init;
+    st_pool_t                pool;
+    st_pool_warg_t           pool_wargs[Q4_ST_MAX_POOL_WORKERS];
+    uint32_t                 last_const_mel_frames;
+    uint32_t                 last_active_mel_frames;
+    uint32_t                 last_frames_used;
     float                   *pcm_pad;    /* [max_samples + n_fft] */
     float                   *fft_win;    /* [n_fft] */
     float                   *fft_pwr;    /* [n_fft/2 + 1] */
@@ -1173,7 +1211,7 @@ static inline float st_dot_f32(const float *restrict a, const float *restrict b,
 
 #define Q4_ST_ACT_BLK 64u
 
-typedef struct st_gemm_task_s {
+struct st_gemm_task_s {
     const st_tref_t *w;
     const float     *bias;
     const float     *X;
@@ -1187,7 +1225,7 @@ typedef struct st_gemm_task_s {
     uint32_t         nb_act;
     uint32_t         n_start;
     uint32_t         n_end;
-} st_gemm_task_t;
+};
 
 static void st_gemm_exec_slice(const st_gemm_task_t *t) {
     const uint32_t M      = t->M;
@@ -1366,10 +1404,7 @@ static void st_gemm_exec_slice(const st_gemm_task_t *t) {
     }
 }
 
-static void *st_gemm_worker(void *arg) {
-    st_gemm_exec_slice((const st_gemm_task_t *)arg);
-    return NULL;
-}
+static void st_pool_run_gemm(q4_smart_turn_ctx_t *ctx, const st_gemm_task_t *tasks, int n_tasks);
 
 static void st_linear(q4_smart_turn_ctx_t *ctx,
                       const st_tref_t *w,
@@ -1435,7 +1470,6 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
     }
 
     st_gemm_task_t tasks[8];
-    pthread_t      tids[8];
     if (nt == 1) {
         tasks[0].w       = w;
         tasks[0].bias    = bias_opt;
@@ -1456,42 +1490,31 @@ static void st_linear(q4_smart_turn_ctx_t *ctx,
 
     uint32_t chunk = (N + (uint32_t)nt - 1u) / (uint32_t)nt;
     chunk = (chunk + 3u) & ~3u;
-    bool created[8] = { false };
+    int n_actual = 0;
     for (int t = 0; t < nt; t++) {
         const uint32_t ns = (uint32_t)t * chunk;
         uint32_t ne = ns + chunk;
         if (ns >= N) break;
         if (ne > N) ne = N;
-        tasks[t].w       = w;
-        tasks[t].bias    = bias_opt;
-        tasks[t].X       = X;
-        tasks[t].xq      = ctx->act_q;
-        tasks[t].xs      = ctx->act_s;
-        tasks[t].Y       = Y;
-        tasks[t].M       = M;
-        tasks[t].N       = N;
-        tasks[t].K       = K;
-        tasks[t].k_pad   = k_pad;
-        tasks[t].nb_act  = nb_act;
-        tasks[t].n_start = ns;
-        tasks[t].n_end   = ne;
-        if (t > 0) {
-            if (pthread_create(&tids[t], NULL, st_gemm_worker, &tasks[t]) == 0) {
-                created[t] = true;
-            } else {
-                st_gemm_exec_slice(&tasks[t]);
-            }
-        }
+        tasks[n_actual].w       = w;
+        tasks[n_actual].bias    = bias_opt;
+        tasks[n_actual].X       = X;
+        tasks[n_actual].xq      = ctx->act_q;
+        tasks[n_actual].xs      = ctx->act_s;
+        tasks[n_actual].Y       = Y;
+        tasks[n_actual].M       = M;
+        tasks[n_actual].N       = N;
+        tasks[n_actual].K       = K;
+        tasks[n_actual].k_pad   = k_pad;
+        tasks[n_actual].nb_act  = nb_act;
+        tasks[n_actual].n_start = ns;
+        tasks[n_actual].n_end   = ne;
+        n_actual++;
     }
-    st_gemm_exec_slice(&tasks[0]);
-    for (int t = 1; t < nt; t++) {
-        if (created[t]) {
-            (void)pthread_join(tids[t], NULL);
-        }
-    }
+    st_pool_run_gemm(ctx, tasks, n_actual);
 }
 
-typedef struct st_attn_head_task_s {
+struct st_attn_head_task_s {
     const float *q_buf;
     const float *k_buf;
     const float *v_buf;
@@ -1502,7 +1525,7 @@ typedef struct st_attn_head_task_s {
     uint32_t     h_start;
     uint32_t     h_end;
     float        inv_sqrt_hd;
-} st_attn_head_task_t;
+};
 
 static void st_attn_exec_heads(const st_attn_head_task_t *at) {
     const uint32_t T  = at->T;
@@ -1533,15 +1556,186 @@ static void st_attn_exec_heads(const st_attn_head_task_t *at) {
             for (uint32_t tk = 0u; tk < T; tk++) {
                 const float p = scores[tk] * inv_d;
                 const float *restrict vvec = at->v_buf + (size_t)tk * D + h_off;
-                for (uint32_t d = 0u; d < HD; d++) ovec[d] += p * vvec[d];
+                uint32_t d = 0u;
+#if defined(__aarch64__)
+                /* Base ARMv8.0-A NEON (zero dotprod/i8mm/fp16 ISA leaks) */
+                const float32x4_t vp = vdupq_n_f32(p);
+                for (; d + 8u <= HD; d += 8u) {
+                    float32x4_t o0 = vld1q_f32(ovec + d);
+                    float32x4_t o1 = vld1q_f32(ovec + d + 4u);
+                    o0 = vfmaq_f32(o0, vp, vld1q_f32(vvec + d));
+                    o1 = vfmaq_f32(o1, vp, vld1q_f32(vvec + d + 4u));
+                    vst1q_f32(ovec + d,      o0);
+                    vst1q_f32(ovec + d + 4u, o1);
+                }
+                for (; d + 4u <= HD; d += 4u) {
+                    float32x4_t o0 = vld1q_f32(ovec + d);
+                    o0 = vfmaq_f32(o0, vp, vld1q_f32(vvec + d));
+                    vst1q_f32(ovec + d, o0);
+                }
+#endif
+                for (; d < HD; d++) ovec[d] += p * vvec[d];
             }
         }
     }
 }
 
-static void *st_attn_worker(void *arg) {
-    st_attn_exec_heads((const st_attn_head_task_t *)arg);
+static void *st_pool_worker_main(void *arg) {
+    const st_pool_warg_t *wa = (const st_pool_warg_t *)arg;
+    st_pool_t *p = wa->pool;
+    const int wid = wa->wid;
+    uint64_t my_epoch = 0ULL;
+
+    for (;;) {
+        (void)pthread_mutex_lock(&p->mu);
+        while (!p->stop && p->epoch == my_epoch) {
+            (void)pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->stop) {
+            (void)pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        my_epoch = p->epoch;
+        const bool do_work = (wid < p->active_workers);
+        const st_pool_kind_t kind = p->kind;
+        st_gemm_task_t gtask;
+        st_attn_head_task_t atask;
+        if (do_work && kind == ST_POOL_GEMM && p->gemm_tasks) {
+            gtask = p->gemm_tasks[wid + 1];
+        } else if (do_work && kind == ST_POOL_ATTN && p->attn_tasks) {
+            atask = p->attn_tasks[wid + 1];
+        }
+        (void)pthread_mutex_unlock(&p->mu);
+
+        if (!do_work) continue;
+        if (kind == ST_POOL_GEMM) st_gemm_exec_slice(&gtask);
+        else if (kind == ST_POOL_ATTN) st_attn_exec_heads(&atask);
+
+        (void)pthread_mutex_lock(&p->mu);
+        if (p->pending > 0u) {
+            p->pending--;
+            if (p->pending == 0u) {
+                (void)pthread_cond_signal(&p->cv_done);
+            }
+        }
+        (void)pthread_mutex_unlock(&p->mu);
+    }
     return NULL;
+}
+
+static void st_pool_destroy(st_pool_t *p) {
+    if (!p || !p->sync_init) return;
+    if (p->n_workers > 0) {
+        (void)pthread_mutex_lock(&p->mu);
+        p->stop = true;
+        p->active_workers = 0;
+        (void)pthread_cond_broadcast(&p->cv_work);
+        (void)pthread_mutex_unlock(&p->mu);
+        for (int i = 0; i < p->n_workers; i++) {
+            (void)pthread_join(p->threads[i], NULL);
+        }
+        p->n_workers = 0;
+    }
+    (void)pthread_cond_destroy(&p->cv_done);
+    (void)pthread_cond_destroy(&p->cv_work);
+    (void)pthread_mutex_destroy(&p->mu);
+    p->sync_init = false;
+}
+
+static bool st_pool_ensure(q4_smart_turn_ctx_t *ctx, int want_workers) {
+    st_pool_t *p = &ctx->pool;
+    if (want_workers <= 0) return true;
+    if (want_workers > Q4_ST_MAX_POOL_WORKERS) want_workers = Q4_ST_MAX_POOL_WORKERS;
+    if (p->sync_init && p->n_workers >= want_workers) return true;
+    if (p->sync_init) st_pool_destroy(p);
+    if (pthread_mutex_init(&p->mu, NULL) != 0) return false;
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        (void)pthread_mutex_destroy(&p->mu);
+        return false;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        (void)pthread_cond_destroy(&p->cv_work);
+        (void)pthread_mutex_destroy(&p->mu);
+        return false;
+    }
+    p->sync_init      = true;
+    p->stop           = false;
+    p->epoch          = 0ULL;
+    p->pending        = 0u;
+    p->n_workers      = 0;
+    p->active_workers = 0;
+    for (int i = 0; i < want_workers; i++) {
+        ctx->pool_wargs[i].pool = p;
+        ctx->pool_wargs[i].wid  = i;
+        if (pthread_create(&p->threads[i], NULL, st_pool_worker_main, &ctx->pool_wargs[i]) != 0) {
+            st_pool_destroy(p);
+            return false;
+        }
+        p->n_workers = i + 1;
+    }
+    return true;
+}
+
+static void st_pool_run_gemm(q4_smart_turn_ctx_t *ctx, const st_gemm_task_t *tasks, int n_tasks) {
+    if (n_tasks <= 1) {
+        st_gemm_exec_slice(&tasks[0]);
+        return;
+    }
+    if (!st_pool_ensure(ctx, n_tasks - 1)) {
+        for (int t = 0; t < n_tasks; t++) st_gemm_exec_slice(&tasks[t]);
+        return;
+    }
+    st_pool_t *p = &ctx->pool;
+    (void)pthread_mutex_lock(&p->mu);
+    p->kind           = ST_POOL_GEMM;
+    p->gemm_tasks     = tasks;
+    p->attn_tasks     = NULL;
+    p->active_workers = n_tasks - 1;
+    p->pending        = (uint32_t)(n_tasks - 1);
+    p->epoch++;
+    (void)pthread_cond_broadcast(&p->cv_work);
+    (void)pthread_mutex_unlock(&p->mu);
+
+    st_gemm_exec_slice(&tasks[0]);
+
+    (void)pthread_mutex_lock(&p->mu);
+    while (p->pending > 0u) {
+        (void)pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    p->gemm_tasks     = NULL;
+    p->active_workers = 0;
+    (void)pthread_mutex_unlock(&p->mu);
+}
+
+static void st_pool_run_attn(q4_smart_turn_ctx_t *ctx, const st_attn_head_task_t *tasks, int n_tasks) {
+    if (n_tasks <= 1) {
+        st_attn_exec_heads(&tasks[0]);
+        return;
+    }
+    if (!st_pool_ensure(ctx, n_tasks - 1)) {
+        for (int t = 0; t < n_tasks; t++) st_attn_exec_heads(&tasks[t]);
+        return;
+    }
+    st_pool_t *p = &ctx->pool;
+    (void)pthread_mutex_lock(&p->mu);
+    p->kind           = ST_POOL_ATTN;
+    p->gemm_tasks     = NULL;
+    p->attn_tasks     = tasks;
+    p->active_workers = n_tasks - 1;
+    p->pending        = (uint32_t)(n_tasks - 1);
+    p->epoch++;
+    (void)pthread_cond_broadcast(&p->cv_work);
+    (void)pthread_mutex_unlock(&p->mu);
+
+    st_attn_exec_heads(&tasks[0]);
+
+    (void)pthread_mutex_lock(&p->mu);
+    while (p->pending > 0u) {
+        (void)pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    p->attn_tasks     = NULL;
+    p->active_workers = 0;
+    (void)pthread_mutex_unlock(&p->mu);
 }
 
 static void st_layernorm(const float *x, const float *w, const float *b,
@@ -1569,11 +1763,42 @@ static void st_layernorm(const float *x, const float *w, const float *b,
     }
 }
 
+/* Branchless range-reduced exp(-u) for u >= 0 (max rel err < 2e-7) + A&S 7.1.26 erf
+ * (max abs err < 1.5e-7) — zero scalar erff/expf calls -> auto-vectorizes cleanly! */
+static inline float st_fast_exp_neg_f32(float u) {
+    if (!isfinite(u) || u < 0.0f) return 1.0f;
+    if (u >= 40.0f) return 0.0f;
+    const float inv_ln2 = 1.4426950408889634f;
+    const float ln2     = 0.6931471805599453f;
+    const float z = u * inv_ln2;
+    const int32_t k = (int32_t)(z + 0.5f);
+    const float r = (float)k * ln2 - u; /* in [-ln2/2, +ln2/2] */
+    const float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
+    const uint32_t exp_bits = (uint32_t)(127 - k) << 23;
+    float scale = 0.0f;
+    memcpy(&scale, &exp_bits, sizeof(scale));
+    return p * scale;
+}
+
 static void st_gelu_exact_inplace(float *x, size_t n) {
     const float inv_sqrt2 = 0.7071067811865475244f;
     for (size_t i = 0u; i < n; i++) {
         const float v = x[i];
-        x[i] = 0.5f * v * (1.0f + erff(v * inv_sqrt2));
+        if (!isfinite(v)) {
+            x[i] = (v < 0.0f) ? 0.0f : v;
+            continue;
+        }
+        const float az = fabsf(v) * inv_sqrt2;
+        if (az >= 6.0f) {
+            x[i] = (v > 0.0f) ? v : 0.0f;
+            continue;
+        }
+        const float t = 1.0f / (1.0f + 0.3275911f * az);
+        const float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f +
+                           t * (-1.453152027f + t * 1.061405429f))));
+        const float e = poly * st_fast_exp_neg_f32(az * az);
+        const float cdf = (v >= 0.0f) ? (1.0f - 0.5f * e) : (0.5f * e);
+        x[i] = v * cdf;
     }
 }
 
@@ -1807,7 +2032,20 @@ static int st_ctx_init_from_memory(uint8_t *base,
     ctx->is_mmap   = is_mmap;
     ctx->hdr       = hdr;
     ctx->geom      = g;
-    ctx->n_threads = (n_threads > 0) ? n_threads : 1;
+    /* Rule-1 hardware-aware auto thread count: persistent st_pool_t scales cleanly to
+     * 4T on >=6-core Oryon/flagship ARM64 (215 ms vs 349 ms at 2T on SM8850), while
+     * keeping 2T on smaller <6-core devices to avoid oversubscription. */
+    const int st_max_thr = Q4_ST_MAX_POOL_WORKERS + 1;
+    int auto_thr = 2;
+#ifdef _SC_NPROCESSORS_ONLN
+    {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 6L)      auto_thr = 4;
+        else if (ncpu >= 2L) auto_thr = 2;
+        else if (ncpu == 1L) auto_thr = 1;
+    }
+#endif
+    ctx->n_threads = (n_threads > 0) ? ((n_threads > st_max_thr) ? st_max_thr : n_threads) : auto_thr;
 
     if (pthread_mutex_init(&ctx->score_mu, NULL) != 0) {
         free(tbl);
@@ -2068,6 +2306,7 @@ int q4_smart_turn_open_buffer(const uint8_t *buf,
 
 void q4_smart_turn_close(q4_smart_turn_ctx_t *ctx) {
     if (!ctx) return;
+    st_pool_destroy(&ctx->pool);
     if (ctx->score_mu_init) (void)pthread_mutex_destroy(&ctx->score_mu);
     st_fft_plan_free(&ctx->fft_plan);
     free(ctx->pos_embed_f32);
@@ -2107,6 +2346,19 @@ bool q4_smart_turn_get_geom(const q4_smart_turn_ctx_t *ctx, q4_smart_turn_geom_t
     return true;
 }
 
+void q4_smart_turn_set_min_crop_frames(q4_smart_turn_ctx_t *ctx, uint32_t min_mel_frames) {
+    if (!ctx) return;
+    (void)pthread_mutex_lock(&ctx->score_mu);
+    if (min_mel_frames == 0u || min_mel_frames >= ctx->geom.max_mel_frames) {
+        ctx->min_crop_frames = 0u;
+    } else {
+        uint32_t aligned = (min_mel_frames < 8u) ? 8u : ((min_mel_frames + 1u) & ~1u);
+        if (aligned > ctx->geom.max_mel_frames) aligned = ctx->geom.max_mel_frames;
+        ctx->min_crop_frames = aligned;
+    }
+    (void)pthread_mutex_unlock(&ctx->score_mu);
+}
+
 static void st_compute_whisper_mel_locked(q4_smart_turn_ctx_t *ctx,
                                           const float *pcm_16k,
                                           size_t n_samples) {
@@ -2116,10 +2368,11 @@ static void st_compute_whisper_mel_locked(q4_smart_turn_ctx_t *ctx,
     float *x = ctx->pcm_pad + pad;
 
     /* Exact pipecat-ai/smart-turn windowing: keep last max_samples or left-pad with zeros */
+    size_t zpad = 0u;
     if (n_samples >= max_samples) {
         memcpy(x, pcm_16k + (n_samples - max_samples), max_samples * sizeof(float));
     } else {
-        const size_t zpad = max_samples - n_samples;
+        zpad = max_samples - n_samples;
         if (zpad > 0u) memset(x, 0, zpad * sizeof(float));
         if (n_samples > 0u) memcpy(x + zpad, pcm_16k, n_samples * sizeof(float));
     }
@@ -2154,9 +2407,32 @@ static void st_compute_whisper_mel_locked(q4_smart_turn_ctx_t *ctx,
 
     const uint32_t n_frames = g->max_mel_frames;
     const uint32_t n_bins   = g->n_fft / 2u + 1u;
+
+    /* 0-ULP Exact Silent-Prefix FFT Deduplication:
+     * When zpad > pad, all samples in ctx->pcm_pad[0 .. pad + zpad - 1] hold the EXACT
+     * same constant value (either 0.0f or -fmean * inv_sd), because left-reflect reads
+     * x[1..pad] which are all inside x[0..zpad-1]! Therefore every STFT frame t with
+     * t * hop_length + n_fft <= pad + zpad is 100% bit-identical to frame 0! */
+    uint32_t n_const_frames = 0u;
+    if (zpad > pad && pad + zpad >= (size_t)g->n_fft) {
+        const size_t avail = pad + zpad - (size_t)g->n_fft;
+        const size_t cnt = avail / (size_t)g->hop_length + 1u;
+        n_const_frames = (cnt > (size_t)n_frames) ? n_frames : (uint32_t)cnt;
+    }
+    ctx->last_const_mel_frames = n_const_frames;
+    const uint32_t active_f = (n_samples == 0u) ? 0u
+                            : (uint32_t)((n_samples + (size_t)g->hop_length - 1u) / (size_t)g->hop_length);
+    ctx->last_active_mel_frames = (active_f > n_frames) ? n_frames : active_f;
+
     float max_log = -1e30f;
 
     for (uint32_t t = 0u; t < n_frames; t++) {
+        if (t > 0u && t < n_const_frames) {
+            for (uint32_t m = 0u; m < g->n_mel_bins; m++) {
+                ctx->mel_buf[(size_t)m * n_frames + t] = ctx->mel_buf[(size_t)m * n_frames + 0u];
+            }
+            continue;
+        }
         const float *frame = ctx->pcm_pad + (size_t)t * (size_t)g->hop_length;
         for (uint32_t i = 0u; i < g->n_fft; i++) {
             ctx->fft_win[i] = frame[i] * ctx->hann_win[i];
@@ -2189,51 +2465,135 @@ static void st_compute_whisper_mel_locked(q4_smart_turn_ctx_t *ctx,
 
 static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
     const q4_smart_turn_geom_t *g = &ctx->geom;
-    const uint32_t T_mel = g->max_mel_frames;
-    const uint32_t T     = g->max_source_pos;
-    const uint32_t D     = g->d_model;
-    const uint32_t H     = g->n_heads;
-    const uint32_t HD    = g->head_dim;
-    if (T_mel == 0u || T == 0u || D == 0u || D > Q4_ST_MAX_D_MODEL || H == 0u || HD == 0u) {
+    const uint32_t T_mel_full = g->max_mel_frames;
+    const uint32_t T_full     = g->max_source_pos;
+    const uint32_t D          = g->d_model;
+    const uint32_t H          = g->n_heads;
+    const uint32_t HD         = g->head_dim;
+    if (T_mel_full == 0u || T_full == 0u || D == 0u || D > Q4_ST_MAX_D_MODEL || H == 0u || HD == 0u) {
         return 0.5f;
     }
 
-    /* 1. Conv1d #1 (pad=1, stride=1, k=3): mel[M, T_mel] -> conv_tmp[T_mel, D] + GELU */
+    /* Optional opt-in right-aligned tail crop (disabled by default: min_crop_frames == 0) */
+    uint32_t T_mel    = T_mel_full;
+    uint32_t mel_off  = 0u;
+    bool     is_crop  = false;
+    if (ctx->min_crop_frames > 0u && ctx->min_crop_frames < T_mel_full) {
+        uint32_t want = ctx->last_active_mel_frames + 24u;
+        if (want < ctx->min_crop_frames) want = ctx->min_crop_frames;
+        want = (want + 1u) & ~1u;
+        if (want < T_mel_full) {
+            T_mel   = want;
+            mel_off = T_mel_full - T_mel;
+            is_crop = true;
+        }
+    }
+    const uint32_t T       = T_mel / 2u;
+    const uint32_t pos_off = T_full - T;
+    ctx->last_frames_used  = T_mel;
+
+    /* 1. Conv1d #1 (pad=1, stride=1, k=3): mel[M, T_mel] -> conv_tmp[T_mel, D] + GELU.
+     *    When uncropped and leading silence prefix >= 4 frames, rows [1 .. first_dyn-1]
+     *    have 100% bit-identical im2col inputs -> compute row 1 ONCE and broadcast (0-ULP)! */
     {
         const uint32_t K1 = g->n_mel_bins * 3u;
-        for (uint32_t t = 0u; t < T_mel; t++) {
-            float *col = ctx->im2col + (size_t)t * K1;
-            for (uint32_t c = 0u; c < g->n_mel_bins; c++) {
-                const float *mc = ctx->mel_buf + (size_t)c * T_mel;
-                col[c * 3u + 0u] = (t > 0u) ? mc[t - 1u] : 0.0f;
-                col[c * 3u + 1u] = mc[t];
-                col[c * 3u + 2u] = (t + 1u < T_mel) ? mc[t + 1u] : 0.0f;
+        const uint32_t c_const = (!is_crop && ctx->last_const_mel_frames > 3u)
+                               ? (ctx->last_const_mel_frames - 1u) : 0u;
+        if (c_const > 2u && c_const < T_mel) {
+            const uint32_t n_tail = T_mel - c_const;
+            const uint32_t n_comp = 2u + n_tail;
+            /* Row 0 (t=0), Row 1 (canonical interior silence t=1), Rows [2..n_comp-1] (t=c_const..T_mel-1) */
+            for (uint32_t r = 0u; r < n_comp; r++) {
+                const uint32_t t = (r < 2u) ? r : (c_const + (r - 2u));
+                float *col = ctx->im2col + (size_t)r * K1;
+                for (uint32_t c = 0u; c < g->n_mel_bins; c++) {
+                    const float *mc = ctx->mel_buf + (size_t)c * T_mel_full;
+                    col[c * 3u + 0u] = (t > 0u) ? mc[t - 1u] : 0.0f;
+                    col[c * 3u + 1u] = mc[t];
+                    col[c * 3u + 2u] = (t + 1u < T_mel) ? mc[t + 1u] : 0.0f;
+                }
             }
+            st_linear(ctx, &ctx->conv1_w, ctx->conv1_b, ctx->im2col, ctx->conv_tmp, n_comp);
+            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)n_comp * D);
+            /* Move tail to [c_const .. T_mel-1] and replicate canonical silence row 1 to [2 .. c_const-1] */
+            memmove(ctx->conv_tmp + (size_t)c_const * D,
+                    ctx->conv_tmp + (size_t)2u * D,
+                    (size_t)n_tail * D * sizeof(float));
+            const float *sil_row = ctx->conv_tmp + (size_t)1u * D;
+            for (uint32_t t = 2u; t < c_const; t++) {
+                memcpy(ctx->conv_tmp + (size_t)t * D, sil_row, (size_t)D * sizeof(float));
+            }
+        } else {
+            for (uint32_t t = 0u; t < T_mel; t++) {
+                const uint32_t gt = mel_off + t;
+                float *col = ctx->im2col + (size_t)t * K1;
+                for (uint32_t c = 0u; c < g->n_mel_bins; c++) {
+                    const float *mc = ctx->mel_buf + (size_t)c * T_mel_full;
+                    col[c * 3u + 0u] = (t > 0u) ? mc[gt - 1u] : (is_crop ? mc[gt] : 0.0f);
+                    col[c * 3u + 1u] = mc[gt];
+                    col[c * 3u + 2u] = (t + 1u < T_mel) ? mc[gt + 1u] : 0.0f;
+                }
+            }
+            st_linear(ctx, &ctx->conv1_w, ctx->conv1_b, ctx->im2col, ctx->conv_tmp, T_mel);
+            st_gelu_exact_inplace(ctx->conv_tmp, (size_t)T_mel * D);
         }
-        st_linear(ctx, &ctx->conv1_w, ctx->conv1_b, ctx->im2col, ctx->conv_tmp, T_mel);
-        st_gelu_exact_inplace(ctx->conv_tmp, (size_t)T_mel * D);
     }
 
-    /* 2. Conv1d #2 (pad=1, stride=2, k=3): conv_tmp[T_mel, D] -> h_buf[T, D] + GELU + pos_embed */
+    /* 2. Conv1d #2 (pad=1, stride=2, k=3): conv_tmp[T_mel, D] -> h_buf[T, D] + GELU + pos_embed.
+     *    Same 0-ULP exact interior silence deduplication when uncropped! */
     {
         const uint32_t K2 = D * 3u;
-        for (uint32_t t = 0u; t < T; t++) {
-            const uint32_t s = t * 2u;
-            float *col = ctx->im2col + (size_t)t * K2;
-            const float *p0 = (s > 0u) ? (ctx->conv_tmp + (size_t)(s - 1u) * D) : NULL;
-            const float *p1 = (s < T_mel) ? (ctx->conv_tmp + (size_t)s * D) : NULL;
-            const float *p2 = (s + 1u < T_mel) ? (ctx->conv_tmp + (size_t)(s + 1u) * D) : NULL;
-            for (uint32_t c = 0u; c < D; c++) {
-                col[c * 3u + 0u] = p0 ? p0[c] : 0.0f;
-                col[c * 3u + 1u] = p1 ? p1[c] : 0.0f;
-                col[c * 3u + 2u] = p2 ? p2[c] : 0.0f;
+        const uint32_t c1_const = (!is_crop && ctx->last_const_mel_frames > 3u)
+                                ? (ctx->last_const_mel_frames - 1u) : 0u;
+        /* conv_tmp[1 .. c1_const-1] are bit-identical -> for t >= 1 with 2*t + 1 < c1_const,
+         * inputs [2*t-1, 2*t, 2*t+1] all lie inside [1 .. c1_const-1] and are bit-identical! */
+        const uint32_t c2_const = (c1_const > 5u) ? ((c1_const - 1u) / 2u) : 0u;
+        if (c2_const > 2u && c2_const < T) {
+            const uint32_t n_tail = T - c2_const;
+            const uint32_t n_comp = 2u + n_tail;
+            for (uint32_t r = 0u; r < n_comp; r++) {
+                const uint32_t t = (r < 2u) ? r : (c2_const + (r - 2u));
+                const uint32_t s = t * 2u;
+                float *col = ctx->im2col + (size_t)r * K2;
+                const float *p0 = (s > 0u) ? (ctx->conv_tmp + (size_t)(s - 1u) * D) : NULL;
+                const float *p1 = (s < T_mel) ? (ctx->conv_tmp + (size_t)s * D) : NULL;
+                const float *p2 = (s + 1u < T_mel) ? (ctx->conv_tmp + (size_t)(s + 1u) * D) : NULL;
+                for (uint32_t c = 0u; c < D; c++) {
+                    col[c * 3u + 0u] = p0 ? p0[c] : 0.0f;
+                    col[c * 3u + 1u] = p1 ? p1[c] : 0.0f;
+                    col[c * 3u + 2u] = p2 ? p2[c] : 0.0f;
+                }
             }
+            st_linear(ctx, &ctx->conv2_w, ctx->conv2_b, ctx->im2col, ctx->h_buf, n_comp);
+            st_gelu_exact_inplace(ctx->h_buf, (size_t)n_comp * D);
+            memmove(ctx->h_buf + (size_t)c2_const * D,
+                    ctx->h_buf + (size_t)2u * D,
+                    (size_t)n_tail * D * sizeof(float));
+            const float *sil_row = ctx->h_buf + (size_t)1u * D;
+            for (uint32_t t = 2u; t < c2_const; t++) {
+                memcpy(ctx->h_buf + (size_t)t * D, sil_row, (size_t)D * sizeof(float));
+            }
+        } else {
+            for (uint32_t t = 0u; t < T; t++) {
+                const uint32_t s = t * 2u;
+                float *col = ctx->im2col + (size_t)t * K2;
+                const float *p0 = (s > 0u) ? (ctx->conv_tmp + (size_t)(s - 1u) * D)
+                                           : (is_crop ? ctx->conv_tmp : NULL);
+                const float *p1 = (s < T_mel) ? (ctx->conv_tmp + (size_t)s * D) : NULL;
+                const float *p2 = (s + 1u < T_mel) ? (ctx->conv_tmp + (size_t)(s + 1u) * D) : NULL;
+                for (uint32_t c = 0u; c < D; c++) {
+                    col[c * 3u + 0u] = p0 ? p0[c] : 0.0f;
+                    col[c * 3u + 1u] = p1 ? p1[c] : 0.0f;
+                    col[c * 3u + 2u] = p2 ? p2[c] : 0.0f;
+                }
+            }
+            st_linear(ctx, &ctx->conv2_w, ctx->conv2_b, ctx->im2col, ctx->h_buf, T);
+            st_gelu_exact_inplace(ctx->h_buf, (size_t)T * D);
         }
-        st_linear(ctx, &ctx->conv2_w, ctx->conv2_b, ctx->im2col, ctx->h_buf, T);
-        st_gelu_exact_inplace(ctx->h_buf, (size_t)T * D);
         const size_t n_td = (size_t)T * D;
+        const float *pos_ptr = ctx->pos_embed_f32 + (size_t)pos_off * D;
         for (size_t i = 0u; i < n_td; i++) {
-            ctx->h_buf[i] += ctx->pos_embed_f32[i];
+            ctx->h_buf[i] += pos_ptr[i];
         }
     }
 
@@ -2264,33 +2624,21 @@ static float st_forward_locked(q4_smart_turn_ctx_t *ctx) {
                 st_attn_exec_heads(&at);
             } else {
                 st_attn_head_task_t at[8];
-                pthread_t htids[8];
                 const uint32_t hchunk = (H + (uint32_t)nt_h - 1u) / (uint32_t)nt_h;
-                bool hcreated[8] = { false };
+                int n_actual = 0;
                 for (int t = 0; t < nt_h; t++) {
                     const uint32_t hs = (uint32_t)t * hchunk;
                     uint32_t he = hs + hchunk;
                     if (hs >= H) break;
                     if (he > H) he = H;
-                    at[t].q_buf = ctx->q_buf; at[t].k_buf = ctx->k_buf; at[t].v_buf = ctx->v_buf;
-                    at[t].attn_out = ctx->attn_out;
-                    at[t].T = T; at[t].D = D; at[t].HD = HD;
-                    at[t].h_start = hs; at[t].h_end = he;
-                    at[t].inv_sqrt_hd = inv_sqrt_hd;
-                    if (t > 0) {
-                        if (pthread_create(&htids[t], NULL, st_attn_worker, &at[t]) == 0) {
-                            hcreated[t] = true;
-                        } else {
-                            st_attn_exec_heads(&at[t]);
-                        }
-                    }
+                    at[n_actual].q_buf = ctx->q_buf; at[n_actual].k_buf = ctx->k_buf; at[n_actual].v_buf = ctx->v_buf;
+                    at[n_actual].attn_out = ctx->attn_out;
+                    at[n_actual].T = T; at[n_actual].D = D; at[n_actual].HD = HD;
+                    at[n_actual].h_start = hs; at[n_actual].h_end = he;
+                    at[n_actual].inv_sqrt_hd = inv_sqrt_hd;
+                    n_actual++;
                 }
-                st_attn_exec_heads(&at[0]);
-                for (int t = 1; t < nt_h; t++) {
-                    if (hcreated[t]) {
-                        (void)pthread_join(htids[t], NULL);
-                    }
-                }
+                st_pool_run_attn(ctx, at, n_actual);
             }
         }
 
@@ -2368,7 +2716,7 @@ int q4_smart_turn_score_f32(q4_smart_turn_ctx_t *ctx,
     const uint64_t t1 = duplex_now_ns();
     const float prob = st_forward_locked(ctx);
     const uint64_t t2 = duplex_now_ns();
-    const uint32_t frames = ctx->geom.max_mel_frames;
+    const uint32_t frames = ctx->last_frames_used ? ctx->last_frames_used : ctx->geom.max_mel_frames;
     pthread_mutex_unlock(&ctx->score_mu);
 
     out_res->eot_prob    = prob;

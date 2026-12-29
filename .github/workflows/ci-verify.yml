@@ -51,6 +51,8 @@ jobs:
           python3 -B tools/verify_v42_jni_abi_parity.py --self-test
           python3 -B tools/verify_v42_jni_abi_parity.py --engine-root .
           python3 -B -m unittest -v tests/test_verify_v42_jni_abi_parity.py
+          python3 -B tools/eval_arabic_expressive_tts.py --selftest
+          python3 -B -m unittest -v tests/test_eval_arabic_expressive_tts.py
           python3 -B -m unittest -v tools/test_harmony_rsi.py tools/test_eval_harmony_suite.py
 
       - name: Run v3.0 repository hygiene gate (SPDX, CRLF, tracked binaries, leak scan)
@@ -207,6 +209,7 @@ jobs:
           run_suite "Image v4.2"      "./src_img/build/test_img_v42_features" true                                  || fail=1
           run_suite "Waraqa OCR"      "./src_ocr/build/test_ocr_unit"      bash src_ocr/build_ocr_host.sh cpu       || fail=1
           run_suite "Full-Duplex Aud" "./src_audio/build/test_audio_unit"  bash src_audio/build_audio.sh cpu        || fail=1
+          run_suite "Voice NPU v4.2"  "./src_audio/build/test_v42_voice_npu_and_tts_ctrl" true                      || fail=1
           run_suite "Tier-0 Reflex"   "./src_reflex/build/test_reflex_unit" bash src_reflex/build_reflex_host.sh cpu || fail=1
           exit "${fail}"
 
