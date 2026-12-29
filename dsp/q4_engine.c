@@ -1242,6 +1242,10 @@ static __attribute__((noinline)) void q4_hc_plain8_mix4_128_hvx(float * restrict
     #undef Q4_HC_P8_MIX4_LANE
 }
 
+void q4_hc_plain8_mix4_128_pub(float *dst128, const float *hn_t_d0, const float *sig4x128) {
+    q4_hc_plain8_mix4_128_hvx(dst128, hn_t_d0, sig4x128);
+}
+
 typedef struct __attribute__((aligned(64))) {
     q4_engine_ctx_t        *ctx;
     q4_dma_ctx_t           *dma;
