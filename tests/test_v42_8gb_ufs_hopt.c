@@ -21,6 +21,7 @@
 #include "q4_adaptive_spec.h"
 #include "q4_kv_streamer.h"
 #include "q4_moe_lookahead.h"
+#include "q4_perf_state.h"
 #include "q4_runtime.h"
 
 #include <errno.h>
@@ -1332,39 +1333,133 @@ static void test_pillar5_wave_c1_host_unblockers(void) {
                     CHECK(mix_exact && vst.preadv_runs >= 1ULL && vst.preadv_syscalls_saved >= 2ULL,
                           "[C1-1a] parallel EC_TASK_UFS_PREADV_RUN coalesced {0,1,2} (2 syscalls saved) bit-exact");
 
-                    /* C1-3a: Bind lookahead and verify post-wave dispatch (1 observation/wave, 0 double-observe) */
+                    /* C1-3a: Bind lookahead and verify [SILICON-P1] 8 GB T2=0 gate-OFF vs T2>0 live dispatch */
                     q4_moe_lookahead_t *la = q4_moe_lookahead_create(NULL);
                     CHECK(la != NULL, "[C1-3a] create q4_moe_lookahead_t");
                     if (la) {
                         q4_ecache_bind_lookahead(ec, la);
-                        for (uint32_t pass = 0u; pass < 3u; pass++) {
-                            memset(&mb, 0, sizeof(mb));
-                            mb.layer_id = 0u;
-                            mb.batch_k  = 1u;
-                            mb.n_misses = 2u;
-                            mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 11u;
-                            mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
-                            __atomic_store_n(&mb.dsp_req_seq, 10ULL + pass * 2ULL, __ATOMIC_RELEASE);
-                            (void)q4_ecache_serve_mailbox(ec, &mb);
-
-                            memset(&mb, 0, sizeof(mb));
-                            mb.layer_id = 1u;
-                            mb.batch_k  = 1u;
-                            mb.n_misses = 2u;
-                            mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 13u;
-                            mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 14u;
-                            __atomic_store_n(&mb.dsp_req_seq, 11ULL + pass * 2ULL, __ATOMIC_RELEASE);
-                            (void)q4_ecache_serve_mailbox(ec, &mb);
-                        }
+                        /* Without Tier-2 (t2_total == 0u, 8 GB T2=0 mode): mailbox MUST keep
+                         * all_hit_lookahead gated OFF so 6-slot d05_stg is never thrashed! */
+                        memset(&mb, 0, sizeof(mb));
+                        mb.layer_id = 0u;
+                        mb.batch_k  = 1u;
+                        mb.n_misses = 2u;
+                        mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 11u;
+                        mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
+                        __atomic_store_n(&mb.dsp_req_seq, 9ULL, __ATOMIC_RELEASE);
+                        (void)q4_ecache_serve_mailbox(ec, &mb);
                         q4_ecache_drain_prefetch(ec);
-                        q4_ml_pred_stats_t lst;
-                        q4_moe_lookahead_get_stats(la, &lst);
-                        CHECK(lst.observations == 6ULL && lst.predictions_issued >= 1ULL,
-                              "[C1-3a] live mailbox dispatches lookahead once per wave (6 obs, >=1 pred, 0 double-obs)");
-                        q4_ecache_bind_lookahead(ec, NULL);
-                        q4_moe_lookahead_destroy(la);
+                        q4_ml_pred_stats_t lst0;
+                        q4_moe_lookahead_get_stats(la, &lst0);
+                        CHECK(lst0.observations == 1ULL && lst0.predictions_issued == 0ULL,
+                              "[C1-3a] 8 GB T2=0 keeps online observe active while gating prefetch dispatch OFF (0 d05_stg thrash)");
+
+                        /* With Tier-2 attached (t2_total > 0u): mailbox dispatches lookahead once/wave! */
+                        const size_t t2_bytes = (size_t)8u * exp_sz;
+                        uint8_t *t2_mem = NULL;
+                        CHECK(posix_memalign((void **)&t2_mem, 4096u, t2_bytes) == 0 && t2_mem != NULL,
+                              "[C1-3a] alloc 8-slot T2 chunk for lookahead dispatch test");
+                        if (t2_mem) {
+                            memset(t2_mem, 0, t2_bytes);
+                            q4_rpc_chunk_desc_t t2_ch;
+                            memset(&t2_ch, 0, sizeof(t2_ch));
+                            t2_ch.host_ptr   = t2_mem;
+                            t2_ch.dsp_addr   = 0x18000000ULL;
+                            t2_ch.size_bytes = t2_bytes;
+                            t2_ch.dmabuf_fd  = -1;
+                            t2_ch.region_id  = 2u;
+                            uint32_t t2_slots_n = q4_ecache_attach_tier2(ec, &t2_ch, 1u);
+                            CHECK(t2_slots_n >= 8u, "[C1-3a] attached Tier-2 slots for lookahead");
+                            for (uint32_t pass = 0u; pass < 3u; pass++) {
+                                memset(&mb, 0, sizeof(mb));
+                                mb.layer_id = 0u;
+                                mb.batch_k  = 1u;
+                                mb.n_misses = 2u;
+                                mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 11u;
+                                mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
+                                __atomic_store_n(&mb.dsp_req_seq, 10ULL + pass * 2ULL, __ATOMIC_RELEASE);
+                                (void)q4_ecache_serve_mailbox(ec, &mb);
+
+                                memset(&mb, 0, sizeof(mb));
+                                mb.layer_id = 1u;
+                                mb.batch_k  = 1u;
+                                mb.n_misses = 2u;
+                                mb.entries[0].layer_id = 1u; mb.entries[0].expert_id = 13u;
+                                mb.entries[1].layer_id = 1u; mb.entries[1].expert_id = 14u;
+                                __atomic_store_n(&mb.dsp_req_seq, 11ULL + pass * 2ULL, __ATOMIC_RELEASE);
+                                (void)q4_ecache_serve_mailbox(ec, &mb);
+                            }
+                            q4_ecache_drain_prefetch(ec);
+                            q4_ml_pred_stats_t lst;
+                            q4_moe_lookahead_get_stats(la, &lst);
+                            CHECK(lst.observations == 7ULL && lst.predictions_issued >= 1ULL,
+                                  "[C1-3a] T2>0 live mailbox dispatches lookahead once/wave (7 obs, >=1 pred, 0 double-obs)");
+
+                            /* C1-3b: When 6-slot d05_stg is attached and has < 4 free slots (3 occupied),
+                             * serve_mailbox MUST throttle lookahead prefetch OFF to preserve active D0.5 slots! */
+                            const uint64_t pred_before = lst.predictions_issued;
+                            const size_t stg_bytes = (size_t)Q4_D05_STAGING_SLOTS * exp_sz;
+                            uint8_t *stg_mem = NULL;
+                            if (posix_memalign((void **)&stg_mem, 4096u, stg_bytes) == 0 && stg_mem != NULL) {
+                                memset(stg_mem, 0, stg_bytes);
+                                q4_rpc_chunk_desc_t stg_ch;
+                                memset(&stg_ch, 0, sizeof(stg_ch));
+                                stg_ch.host_ptr   = stg_mem;
+                                stg_ch.dsp_addr   = 0x1C000000ULL;
+                                stg_ch.size_bytes = stg_bytes;
+                                stg_ch.dmabuf_fd  = -1;
+                                stg_ch.region_id  = 3u;
+                                uint32_t n_stg = q4_ecache_attach_d05_staging(ec, &stg_ch);
+                                const uint16_t d05_eids[3] = { 1u, 2u, 3u };
+                                uint32_t enq_d05 = q4_ecache_d05_enqueue(ec, 1u, d05_eids, 3u);
+                                q4_ecache_drain_prefetch(ec);
+                                memset(&mb, 0, sizeof(mb));
+                                mb.layer_id = 0u;
+                                mb.batch_k  = 1u;
+                                mb.n_misses = 2u;
+                                mb.entries[0].layer_id = 0u; mb.entries[0].expert_id = 11u;
+                                mb.entries[1].layer_id = 0u; mb.entries[1].expert_id = 12u;
+                                __atomic_store_n(&mb.dsp_req_seq, 20ULL, __ATOMIC_RELEASE);
+                                (void)q4_ecache_serve_mailbox(ec, &mb);
+                                q4_ecache_drain_prefetch(ec);
+                                q4_ml_pred_stats_t lst_th;
+                                q4_moe_lookahead_get_stats(la, &lst_th);
+                                CHECK(n_stg == Q4_D05_STAGING_SLOTS && enq_d05 == 3u &&
+                                      lst_th.observations == 8ULL && lst_th.predictions_issued == pred_before,
+                                      "[C1-3b] 6-slot d05_stg with <4 free slots throttles mailbox lookahead prefetch OFF");
+                                q4_ecache_bind_lookahead(ec, NULL);
+                                q4_moe_lookahead_destroy(la);
+                                la = NULL;
+                                q4_ecache_destroy(ec);
+                                ec = NULL;
+                                free(stg_mem);
+                            }
+                        }
+                        if (ec) {
+                            q4_ecache_bind_lookahead(ec, NULL);
+                            q4_ecache_destroy(ec);
+                            ec = NULL;
+                        }
+                        if (la) q4_moe_lookahead_destroy(la);
+                        free(t2_mem);
                     }
-                    q4_ecache_destroy(ec);
+                    if (ec) q4_ecache_destroy(ec);
+                }
+
+                /* C1-2b [P2]: Verify [q4:perf] formats iocoherent_nosync=ON(auto_canary) cleanly */
+                {
+                    q4_perf_state_t ps;
+                    q4_perf_state_init(&ps, Q4_PERF_PILLAR_LLM, true);
+                    q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_ON);
+                    q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_ON);
+                    q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8, Q4_PERF_ON);
+                    q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC, Q4_PERF_ON_AUTO_CANARY);
+                    char pline[512];
+                    CHECK(q4_perf_state_format_line(&ps, pline, sizeof(pline)) > 0u &&
+                          strstr(pline, "iocoherent_nosync=ON(auto_canary)") != NULL &&
+                          !q4_perf_state_has_unexpected_slowpath(&ps) &&
+                          q4_perf_state_emit_and_check(&ps, NULL) == 0,
+                          "[C1-2b] [q4:perf] formats iocoherent_nosync=ON(auto_canary) & passes strict");
                 }
 
                 /* C1-2: Verify Q4_NO_DMABUF_SYNC=1 sets canary_iocoherent & Q4_FORCE_DMABUF_SYNC=1 fails closed */

@@ -304,6 +304,12 @@ static int cli_emit_llm_perf_state(const q4_engine_t *eng,
 
     const bool is_cpu_ref = ecfg->cpu_ref_mode || !hw ||
                             strcmp(hw->backend, "cpu-ref") == 0;
+    const q4_perf_reason_t nosync_reason =
+        q4_engine_no_dmabuf_sync_auto_canary(eng)
+            ? Q4_PERF_ON_AUTO_CANARY
+            : ((ecfg->no_dmabuf_sync || q4_engine_no_dmabuf_sync(eng))
+                   ? Q4_PERF_ON
+                   : Q4_PERF_OFF_USER_FLAG);
     if (is_cpu_ref) {
         q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_OFF_CPU_REF);
         q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_OFF_CPU_REF);
@@ -313,8 +319,7 @@ static int cli_emit_llm_perf_state(const q4_engine_t *eng,
         q4_perf_state_set(&ps, Q4_PERF_HMX_MOE, Q4_PERF_OFF_USER_FLAG);
         q4_perf_state_set(&ps, Q4_PERF_HMX_DENSE, Q4_PERF_OFF_USER_FLAG);
         q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8, Q4_PERF_OFF_USER_FLAG);
-        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC,
-                          ecfg->no_dmabuf_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG);
+        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC, nosync_reason);
     } else {
         q4_perf_state_set(&ps, Q4_PERF_HMX_MOE,
                           hw->hmx_enabled ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
@@ -322,8 +327,7 @@ static int cli_emit_llm_perf_state(const q4_engine_t *eng,
                           hw->hmx_enabled ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
         q4_perf_state_set(&ps, Q4_PERF_HVX_PLAIN8,
                           (hw->hvx_128b_units > 0u) ? Q4_PERF_ON : Q4_PERF_OFF_HW_UNSUPPORTED);
-        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC,
-                          ecfg->no_dmabuf_sync ? Q4_PERF_ON : Q4_PERF_OFF_USER_FLAG);
+        q4_perf_state_set(&ps, Q4_PERF_IOCOHERENT_NOSYNC, nosync_reason);
     }
 
     if (q4_engine_has_frspec(eng)) {

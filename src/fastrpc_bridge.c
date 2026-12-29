@@ -8283,6 +8283,7 @@ struct q4_engine {
     _Atomic uint8_t     ace_ar_prev_lead;
     q4_cecar_cfg_t      cecar_cfg;
     bool                cecar_host_only_auto;
+    bool                no_dmabuf_sync_auto_canary;
     _Atomic bool        deferred_shrink_pending;
 
     /* v2.0 BS-S1 & M6: Live-session token-tape reuse, DSP Q4PC slot mirror, & Tier-0 proposer */
@@ -13783,8 +13784,9 @@ q4_engine_t *q4_engine_open(const q4_engine_config_t *cfg) {
                 if (!eng->cfg.no_dmabuf_sync &&
                     !fb_env_truthy("Q4_FORCE_DMABUF_SYNC") &&
                     q4_ecache_is_canary_iocoherent(eng->ecache)) {
-                    eng->cfg.no_dmabuf_sync       = true;
-                    eng->kv_mb_ctx.no_dmabuf_sync = true;
+                    eng->cfg.no_dmabuf_sync        = true;
+                    eng->kv_mb_ctx.no_dmabuf_sync  = true;
+                    eng->no_dmabuf_sync_auto_canary = true;
                     if (local.verbose) {
                         fprintf(stderr,
                                 "[q4-npu] canary_iocoherent PASS -> auto eng->cfg.no_dmabuf_sync=1 "
@@ -16813,6 +16815,10 @@ struct q4_kv_aead_box *q4_engine_retain_kv_aead_box(q4_engine_t *eng) {
 
 bool q4_engine_no_dmabuf_sync(const q4_engine_t *eng) {
     return eng ? eng->cfg.no_dmabuf_sync : false;
+}
+
+bool q4_engine_no_dmabuf_sync_auto_canary(const q4_engine_t *eng) {
+    return eng ? eng->no_dmabuf_sync_auto_canary : false;
 }
 
 void q4_engine_get_perf_anomalies(const q4_engine_t *eng,
