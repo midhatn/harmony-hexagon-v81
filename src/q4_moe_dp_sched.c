@@ -319,7 +319,7 @@ int q4_dp_knapsack_solve(q4_dp_knapsack_ws_t *ws,
             sum_f += (double)v;
         }
         mdp_sort_desc_f32(ws->sorted_tmp, ne);
-        ws->layer_total[l] = (float)sum_f;
+        ws->layer_total[l] = sum_f;
 
         float lw = 1.0f;
         if (layer_weights_opt) {
@@ -367,7 +367,7 @@ int q4_dp_knapsack_solve(q4_dp_knapsack_ws_t *ws,
             min_s = cfg->outlier_min_slots;
         }
         if (min_s > gmax_slots) min_s = gmax_slots;
-        uint32_t ul = min_s / q;
+        uint32_t ul = (min_s + q - 1u) / q;
         uint32_t uh = gmax_slots / q;
         if (uh > max_u_layer) uh = max_u_layer;
         if (ul > uh) ul = uh;
@@ -413,9 +413,9 @@ int q4_dp_knapsack_solve(q4_dp_knapsack_ws_t *ws,
             const float *row = freq_w_flat + (size_t)l * (size_t)ne;
             for (uint32_t e = 0u; e < ne; e++) ws->sorted_tmp[e] = mdp_sanitize_nonneg(row[e]);
             mdp_sort_desc_f32(ws->sorted_tmp, ne);
-            const float tot = ws->layer_total[l];
-            next_gain[l] = (tot > 1e-30f)
-                         ? (l_wt[l] * (ws->sorted_tmp[f] / tot))
+            const double tot = ws->layer_total[l];
+            next_gain[l] = (tot > 1e-30)
+                         ? (l_wt[l] * (float)((double)ws->sorted_tmp[f] / tot))
                          : (l_wt[l] / (float)ne);
         }
 
@@ -440,9 +440,9 @@ int q4_dp_knapsack_solve(q4_dp_knapsack_ws_t *ws,
                 const float *row = freq_w_flat + (size_t)best_l * (size_t)ne;
                 for (uint32_t e = 0u; e < ne; e++) ws->sorted_tmp[e] = mdp_sanitize_nonneg(row[e]);
                 mdp_sort_desc_f32(ws->sorted_tmp, ne);
-                const float tot = ws->layer_total[best_l];
-                next_gain[best_l] = (tot > 1e-30f)
-                                  ? (l_wt[best_l] * (ws->sorted_tmp[nf] / tot))
+                const double tot = ws->layer_total[best_l];
+                next_gain[best_l] = (tot > 1e-30)
+                                  ? (l_wt[best_l] * (float)((double)ws->sorted_tmp[nf] / tot))
                                   : (l_wt[best_l] / (float)ne);
             }
         }
@@ -460,11 +460,11 @@ int q4_dp_knapsack_solve(q4_dp_knapsack_ws_t *ws,
         for (uint32_t e = 0u; e < ne; e++) ws->sorted_tmp[e] = mdp_sanitize_nonneg(row[e]);
         mdp_sort_desc_f32(ws->sorted_tmp, ne);
         const uint32_t f = (out->floors[l] > ne) ? ne : out->floors[l];
-        const float tot = ws->layer_total[l];
-        if (tot > 1e-30f) {
+        const double tot = ws->layer_total[l];
+        if (tot > 1e-30) {
             double pref = 0.0;
             for (uint32_t e = 0u; e < f; e++) pref += (double)ws->sorted_tmp[e];
-            double hit = pref / (double)tot;
+            double hit = pref / tot;
             if (hit > 1.0) hit = 1.0;
             final_cost += l_wt[l] * (float)(1.0 - hit);
         } else {
@@ -547,7 +547,7 @@ int q4_dp_knapsack_solve_from_curves(q4_dp_knapsack_ws_t *ws,
             min_s = cfg->outlier_min_slots;
         }
         if (min_s > gmax_slots) min_s = gmax_slots;
-        uint32_t ul = min_s / q;
+        uint32_t ul = (min_s + q - 1u) / q;
         uint32_t uh = gmax_slots / q;
         if (uh > max_u_layer) uh = max_u_layer;
         if (ul > uh) ul = uh;
@@ -747,19 +747,32 @@ bool q4_edf_task_is_stale(const q4_edf_prefetch_task_t *task,
 uint32_t q4_edf_capacity_for_dist(const q4_edf_prefetch_sched_t *s, uint32_t fwd_dist) {
     if (!s || fwd_dist == 0u) return 0u;
     const uint32_t base = (s->b_cur > 1u) ? s->b_cur : 1u;
-    const float extra_f = s->b_avg * (float)(fwd_dist - 1u);
-    uint32_t extra = (isfinite(extra_f) && extra_f > 0.0f) ? (uint32_t)floorf(extra_f) : 0u;
-    uint32_t cap = base + extra;
-    if (cap > Q4_MDP_EDF_MAX_QUEUE) cap = Q4_MDP_EDF_MAX_QUEUE;
-    return cap;
+    if (base >= Q4_MDP_EDF_MAX_QUEUE) return Q4_MDP_EDF_MAX_QUEUE;
+    const uint32_t rem = Q4_MDP_EDF_MAX_QUEUE - base;
+    const double extra_d = (double)s->b_avg * (double)(fwd_dist - 1u);
+    uint32_t extra = 0u;
+    if (isfinite(extra_d) && extra_d > 0.0) {
+        if (extra_d >= (double)rem) return Q4_MDP_EDF_MAX_QUEUE;
+        extra = (uint32_t)floor(extra_d);
+    }
+    return base + extra;
 }
 
 static uint32_t edf_purge_stale_internal(q4_edf_prefetch_sched_t *s) {
     uint32_t dst = 0u;
     uint32_t purged = 0u;
+    const int64_t max_h = (int64_t)s->cfg.cutoff_horizon;
     for (uint32_t i = 0u; i < s->count; i++) {
-        if (q4_edf_task_is_stale(&s->items[i], s->cur_pass_id, s->cur_layer, s->cfg.num_layers)) {
+        const int64_t fd = q4_edf_forward_distance(s->cur_pass_id, s->cur_layer,
+                                                   s->items[i].pass_id,
+                                                   s->items[i].target_layer,
+                                                   s->cfg.num_layers);
+        if (fd <= 0) {
             purged++;
+            continue;
+        }
+        if (fd > max_h) {
+            s->stats.rejected_horizon++;
             continue;
         }
         if (dst != i) s->items[dst] = s->items[i];
@@ -792,6 +805,7 @@ void q4_edf_sched_set_horizon(q4_edf_prefetch_sched_t *s, uint32_t cutoff_horizo
     if (cutoff_horizon == 0u) cutoff_horizon = 1u;
     if (cutoff_horizon > Q4_MDP_EDF_MAX_HORIZON) cutoff_horizon = Q4_MDP_EDF_MAX_HORIZON;
     s->cfg.cutoff_horizon = cutoff_horizon;
+    (void)edf_purge_stale_internal(s);
 }
 
 /* Enforce Matroid capacity invariant across every deadline prefix d = 1..cutoff_horizon:
@@ -814,7 +828,7 @@ static bool edf_enforce_matroid(q4_edf_prefetch_sched_t *s, uint64_t track_seq) 
                                                            s->items[i].pass_id,
                                                            s->items[i].target_layer,
                                                            s->cfg.num_layers);
-                if (fd > 0 && (uint32_t)fd <= d) {
+                if (fd > 0 && fd <= (int64_t)d) {
                     cnt++;
                     const float c = s->items[i].confidence;
                     const uint64_t sq = s->items[i].seq_id;
@@ -863,7 +877,7 @@ bool q4_edf_sched_submit(q4_edf_prefetch_sched_t *s,
         s->stats.rejected_stale++;
         return false;
     }
-    if ((uint32_t)fd > s->cfg.cutoff_horizon) {
+    if (fd > (int64_t)s->cfg.cutoff_horizon) {
         s->stats.rejected_horizon++;
         return false;
     }
@@ -884,20 +898,9 @@ bool q4_edf_sched_submit(q4_edf_prefetch_sched_t *s,
         }
     }
 
-    /* If queue is completely full, evict globally weakest task only if new conf is higher. */
-    if (s->count >= Q4_MDP_EDF_MAX_QUEUE) {
-        uint32_t widx = 0u;
-        for (uint32_t i = 1u; i < s->count; i++) {
-            if (s->items[i].confidence < s->items[widx].confidence) widx = i;
-        }
-        if (conf <= s->items[widx].confidence) {
-            s->stats.matroid_pruned++;
-            return false;
-        }
-        s->items[widx] = s->items[s->count - 1u];
-        s->count--;
-        s->stats.matroid_pruned++;
-    }
+    /* Defensive invariant guard: queue holds <= Q4_MDP_EDF_MAX_QUEUE resident tasks,
+     * so items[Q4_MDP_EDF_MAX_QUEUE] provides an exact staging slot before Matroid pruning. */
+    if (s->count > Q4_MDP_EDF_MAX_QUEUE) s->count = Q4_MDP_EDF_MAX_QUEUE;
 
     const uint64_t seq = ++s->next_seq;
     q4_edf_prefetch_task_t *dst = &s->items[s->count++];
@@ -1001,6 +1004,8 @@ int q4_goodpred_init(q4_goodpred_ctrl_t *gp, const q4_goodpred_cfg_t *cfg) {
     if (gp->cfg.init_max_cold > gp->cfg.hard_max_cold) {
         gp->cfg.init_max_cold = gp->cfg.hard_max_cold;
     }
+    if (gp->cfg.min_samples == 0u) gp->cfg.min_samples = 1u;
+    if (gp->cfg.pause_cooldown_layers == 0u) gp->cfg.pause_cooldown_layers = 1u;
     gp->cfg.ewma_decay         = mdp_clampf(gp->cfg.ewma_decay, 0.50f, 0.999f);
     gp->cfg.pause_thresh       = mdp_clampf(gp->cfg.pause_thresh, 0.0f, 0.95f);
     gp->cfg.ontime_low_thresh  = mdp_clampf(gp->cfg.ontime_low_thresh, 0.05f, 0.99f);
@@ -1223,11 +1228,14 @@ void q4_coact_layer_observe_topk(q4_coact_layer_t *cl,
     const float rw = mdp_sanitize_nonneg(route_weight);
     if (rw <= 0.0f) return;
 
-    const uint32_t ne = cl->num_experts;
+    const uint32_t ne = (cl->num_experts > Q4_MDP_MAX_EXPERTS)
+                      ? Q4_MDP_MAX_EXPERTS : cl->num_experts;
+    if (ne == 0u) return;
     if (isfinite(decay_opt) && decay_opt > 0.0f && decay_opt < 1.0f) {
         for (uint32_t e = 0u; e < ne; e++) {
             cl->freq[e] *= decay_opt;
-            const uint8_t c = cl->nbr_cnt[e];
+            uint8_t c = cl->nbr_cnt[e];
+            if (c > Q4_MDP_COACT_MAX_NBRS) c = Q4_MDP_COACT_MAX_NBRS;
             for (uint8_t j = 0u; j < c; j++) cl->nbr_w[e][j] *= decay_opt;
         }
     }
@@ -1295,7 +1303,8 @@ uint32_t q4_coact_greedy_cluster_seed_sparse(const q4_coact_layer_t *cl,
         n_out++;
 
         if (lam > 0.0f) {
-            const uint8_t nc = cl->nbr_cnt[best_e];
+            uint8_t nc = cl->nbr_cnt[best_e];
+            if (nc > Q4_MDP_COACT_MAX_NBRS) nc = Q4_MDP_COACT_MAX_NBRS;
             for (uint8_t j = 0u; j < nc; j++) {
                 const uint32_t nb = (uint32_t)cl->nbr_id[best_e][j];
                 if (nb < ne && !picked[nb]) {
@@ -1505,13 +1514,25 @@ void q4_ssam_nll_plan(q4_ssam_nll_ctrl_t *c,
     if (regime_cap > hard_max_k) regime_cap = hard_max_k;
     if (regime_cap > avail_continuation) regime_cap = avail_continuation;
 
-    float scale = 1.0f;
-    if (c->has_nll) {
-        scale = expf(-c->cfg.nll_gamma * c->nll_ewma);
+    if (regime_cap == 0u) {
+        c->stat_rejected_nll++;
+        out->reject_reason = 2u;
+        return;
     }
-    const float raw_f = (float)match_len * scale;
-    uint32_t width = (isfinite(raw_f) && raw_f >= 1.0f) ? (uint32_t)floorf(raw_f) : 0u;
-    if (width > regime_cap) width = regime_cap;
+
+    double scale = 1.0;
+    if (c->has_nll) {
+        scale = exp(-(double)c->cfg.nll_gamma * (double)c->nll_ewma);
+    }
+    const double raw_d = (double)match_len * scale;
+    uint32_t width = 0u;
+    if (isfinite(raw_d) && raw_d >= 1.0) {
+        if (raw_d >= (double)regime_cap) {
+            width = regime_cap;
+        } else {
+            width = (uint32_t)floor(raw_d);
+        }
+    }
 
     if (width == 0u) {
         c->stat_rejected_nll++;
