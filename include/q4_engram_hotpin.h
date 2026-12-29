@@ -358,6 +358,13 @@ uint64_t           q4_ple_row_lru_shrink_to_zero(q4_ple_row_lru_t *lru);
 uint64_t           q4_ple_row_lru_shrink_ex(q4_ple_row_lru_t *lru, bool keep_vma_dontneed);
 int                q4_ple_row_lru_regrow(q4_ple_row_lru_t *lru, uint64_t new_budget_bytes);
 
+/* Android 16 MGLRU / mTHP lifecycle hints on live anonymous mmap VMA (0 data loss):
+ *   - advise_idle(lru, false) -> MADV_COLD (oldest MGLRU generation)
+ *   - advise_idle(lru, true)  -> MADV_PAGEOUT (proactive zRAM compression before lmkd)
+ *   - prefault(lru, headroom) -> MemAvailable-gated MADV_POPULATE_READ (0 page-fault jitter) */
+int                q4_ple_row_lru_advise_idle(q4_ple_row_lru_t *lru, bool pageout_to_zram);
+int                q4_ple_row_lru_prefault(q4_ple_row_lru_t *lru, uint64_t min_avail_headroom_bytes);
+
 void               q4_ple_row_lru_get_stats(const q4_ple_row_lru_t *lru,
                                             q4_ple_row_lru_stats_t *out);
 void               q4_ple_row_lru_reset_counters(q4_ple_row_lru_t *lru);
@@ -521,6 +528,10 @@ int                q4_embed_hotpin_regrow(q4_embed_hotpin_t *eh, uint64_t new_bu
 int                q4_embed_hotpin_regrow_ex(q4_embed_hotpin_t *eh,
                                              uint64_t new_budget_bytes,
                                              const q4_hotpin_priority_t *prio_opt);
+
+/* Android 16 MGLRU / mTHP lifecycle hints on live anonymous mmap VMA (0 data loss). */
+int                q4_embed_hotpin_advise_idle(q4_embed_hotpin_t *eh, bool pageout_to_zram);
+int                q4_embed_hotpin_prefault(q4_embed_hotpin_t *eh, uint64_t min_avail_headroom_bytes);
 
 bool               q4_embed_hotpin_contains(const q4_embed_hotpin_t *eh, uint32_t token_id);
 void               q4_embed_hotpin_get_stats(const q4_embed_hotpin_t *eh,

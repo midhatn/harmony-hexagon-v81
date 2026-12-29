@@ -24,6 +24,7 @@
 #define _GNU_SOURCE
 
 #include "q4_engram_hotpin.h"
+#include "q4_mem_advise.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -179,6 +180,9 @@ static void *hp_alloc_region(size_t bytes, bool use_mmap) {
     if (use_mmap) {
         void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return NULL;
+        /* Android 16 mTHP (64 KiB ARM64 CONT-PTE / 2 MiB folio): cuts TLB misses on
+         * random 8-way hash probes across 16-64 MiB hotpin arenas (0-ULP, anonymous only). */
+        (void)q4_madvise_hugepage(p, bytes, false);
         return p;
     }
 #else
@@ -2193,6 +2197,30 @@ int q4_ple_row_lru_regrow(q4_ple_row_lru_t *lru, uint64_t new_budget_bytes) {
     return Q4_HOTPIN_OK;
 }
 
+int q4_ple_row_lru_advise_idle(q4_ple_row_lru_t *lru, bool pageout_to_zram) {
+    if (!lru) return Q4_HOTPIN_ERR_ARG;
+    const uint32_t shard = hp_thread_shard();
+    (void)pthread_rwlock_rdlock(&lru->slab_shards[shard].rw);
+    if (lru->slab.vma_base && lru->slab.vma_alloc_bytes > 0u && lru->slab.using_mmap) {
+        (void)q4_madvise_demote_idle(lru->slab.vma_base, lru->slab.vma_alloc_bytes,
+                                     pageout_to_zram, false);
+    }
+    (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
+    return Q4_HOTPIN_OK;
+}
+
+int q4_ple_row_lru_prefault(q4_ple_row_lru_t *lru, uint64_t min_avail_headroom_bytes) {
+    if (!lru) return Q4_HOTPIN_ERR_ARG;
+    const uint32_t shard = hp_thread_shard();
+    (void)pthread_rwlock_rdlock(&lru->slab_shards[shard].rw);
+    if (lru->slab.vma_base && lru->slab.vma_alloc_bytes > 0u && lru->slab.using_mmap) {
+        (void)q4_madvise_populate_read_guarded(lru->slab.vma_base, lru->slab.vma_alloc_bytes,
+                                               min_avail_headroom_bytes, false);
+    }
+    (void)pthread_rwlock_unlock(&lru->slab_shards[shard].rw);
+    return Q4_HOTPIN_OK;
+}
+
 void q4_ple_row_lru_get_stats(const q4_ple_row_lru_t *lru, q4_ple_row_lru_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -3656,6 +3684,30 @@ int q4_embed_hotpin_regrow_ex(q4_embed_hotpin_t *eh,
 
 int q4_embed_hotpin_regrow(q4_embed_hotpin_t *eh, uint64_t new_budget_bytes) {
     return q4_embed_hotpin_regrow_ex(eh, new_budget_bytes, NULL);
+}
+
+int q4_embed_hotpin_advise_idle(q4_embed_hotpin_t *eh, bool pageout_to_zram) {
+    if (!eh) return Q4_HOTPIN_ERR_ARG;
+    const uint32_t shard = hp_thread_shard();
+    (void)pthread_rwlock_rdlock(&eh->shards[shard].rw);
+    if (eh->slab.vma_base && eh->slab.vma_live_bytes > 0u && eh->slab.using_mmap) {
+        (void)q4_madvise_demote_idle(eh->slab.vma_base, eh->slab.vma_live_bytes,
+                                     pageout_to_zram, false);
+    }
+    (void)pthread_rwlock_unlock(&eh->shards[shard].rw);
+    return Q4_HOTPIN_OK;
+}
+
+int q4_embed_hotpin_prefault(q4_embed_hotpin_t *eh, uint64_t min_avail_headroom_bytes) {
+    if (!eh) return Q4_HOTPIN_ERR_ARG;
+    const uint32_t shard = hp_thread_shard();
+    (void)pthread_rwlock_rdlock(&eh->shards[shard].rw);
+    if (eh->slab.vma_base && eh->slab.vma_live_bytes > 0u && eh->slab.using_mmap) {
+        (void)q4_madvise_populate_read_guarded(eh->slab.vma_base, eh->slab.vma_live_bytes,
+                                               min_avail_headroom_bytes, false);
+    }
+    (void)pthread_rwlock_unlock(&eh->shards[shard].rw);
+    return Q4_HOTPIN_OK;
 }
 
 bool q4_embed_hotpin_contains(const q4_embed_hotpin_t *eh, uint32_t token_id) {

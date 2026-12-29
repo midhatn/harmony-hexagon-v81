@@ -48,8 +48,16 @@ extern "C" {
 
 /* Q4_OP_SET_POWER_MODE cmd->power_mode values (zero FastRPC ABI breaks) */
 #define Q4_POWER_MODE_DEEP_SLEEP         0u /* Immediate full CDSP/HVX/HMX/DDR deep sleep */
-#define Q4_POWER_MODE_TURBO              1u /* Active turbo DCVS_v3 MAX + CENG + HVX + HMX */
+#define Q4_POWER_MODE_TURBO              1u /* Active turbo: bus=MAX, CENG=MAX, core=MAX, hmx=EXP_MAX */
 #define Q4_POWER_MODE_RELEASE_IDLE       2u /* Explicit Voice/Audio turn-taking release_idle hook */
+/* v4.2.1 decoupled Bus-MAX / Core-Stepped DCVS_v3 thermal-ladder profiles:
+ *   Keep LPDDR5X bus_params=MAX + CENG_bus=MAX (100% of 75.36 GB/s uDMA) while
+ *   stepping Q6/HVX core_params and HMX_v2 (set_power=FALSE, set_clock=TRUE ONLY)
+ *   to lower dynamic V^2*f core heat before Android thermal-engine cliff-throttles. */
+#define Q4_POWER_MODE_DECODE_BW_OPT      3u /* BW-bound decode knee: bus=MAX, CENG=MAX, core=TURBO, hmx=NOM */
+#define Q4_POWER_MODE_THERMAL_T1         4u /* Thermal tier 1 (0.72..0.85): bus=MAX, CENG=MAX, core=TURBO, hmx=NOM_PLUS */
+#define Q4_POWER_MODE_THERMAL_T2         5u /* Thermal tier 2 (0.85..0.96): bus=MAX, CENG=MAX, core=NOM_PLUS, hmx=NOM */
+#define Q4_POWER_MODE_THERMAL_T3         6u /* Thermal tier 3 (>=0.96/SEVERE): bus=TURBO, CENG=MAX, core=NOM, hmx=default */
 
 /* Optional Q4_OP_SET_POWER_MODE idle timeout control tag:
  *   cmd->arg[2] == Q4_DCVS_IDLE_CTRL_MAGIC
@@ -61,8 +69,91 @@ extern "C" {
 
 /* Canonical HAP_DCVS_VCORNER numeric equivalents for portable state reporting */
 #define Q4_DCVS_CORNER_DISABLE           0u
+#define Q4_DCVS_CORNER_SVS_PLUS          96u
+#define Q4_DCVS_CORNER_NOM               128u
+#define Q4_DCVS_CORNER_NOM_PLUS          160u
+#define Q4_DCVS_CORNER_TURBO             192u
 #define Q4_DCVS_CORNER_MAX               255u
 #define Q4_DCVS_SLEEP_LATENCY_DEFAULT_US 65535u
+
+/* Decoupled rail target descriptor for DCVS_v3 + HMX_v2 (set_power=FALSE, set_clock=TRUE) */
+typedef struct q4_dcvs_profile_s {
+    uint32_t power_mode;       /* Q4_POWER_MODE_TURBO / DECODE_BW_OPT / THERMAL_T1..T3 */
+    uint32_t bus_corner;       /* LPDDR5X bus_params target/min corner (MAX on T0..T2, TURBO on T3) */
+    uint32_t core_corner;      /* Q6/HVX core_params target/min corner (MAX -> TURBO -> NOM_PLUS -> NOM) */
+    uint32_t hmx_corner;       /* HMX_v2 clock corner (0 when hmx_pick_default == 1) */
+    uint8_t  ceng_max;         /* 1 = keep CENG_bus=MAX (preserves 75.36 GB/s uDMA) */
+    uint8_t  ddr_perf_mode;    /* 1 = keep HAP_set_ddr_perf_mode(1) */
+    uint8_t  hmx_pick_default; /* 1 = HMX tracks Q6 core corner (target_corner=0, min=MIN) */
+    uint8_t  thermal_tier;     /* 0=burst/decode-opt, 1=warm, 2=hot, 3=cliff */
+} q4_dcvs_profile_t;
+
+static inline int q4_dcvs_mode_is_active_profile(uint32_t power_mode) {
+    return (power_mode == Q4_POWER_MODE_TURBO ||
+            power_mode == Q4_POWER_MODE_DECODE_BW_OPT ||
+            power_mode == Q4_POWER_MODE_THERMAL_T1 ||
+            power_mode == Q4_POWER_MODE_THERMAL_T2 ||
+            power_mode == Q4_POWER_MODE_THERMAL_T3) ? 1 : 0;
+}
+
+/* Pure deterministic resolver from Q4_POWER_MODE_* to decoupled bus/core/HMX rail targets. */
+static inline void q4_dcvs_profile_for_mode(uint32_t power_mode, q4_dcvs_profile_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    switch (power_mode) {
+        case Q4_POWER_MODE_DECODE_BW_OPT:
+            out->power_mode       = Q4_POWER_MODE_DECODE_BW_OPT;
+            out->bus_corner       = Q4_DCVS_CORNER_MAX;
+            out->core_corner      = Q4_DCVS_CORNER_TURBO;
+            out->hmx_corner       = Q4_DCVS_CORNER_NOM;
+            out->ceng_max         = 1u;
+            out->ddr_perf_mode    = 1u;
+            out->hmx_pick_default = 0u;
+            out->thermal_tier     = 0u;
+            break;
+        case Q4_POWER_MODE_THERMAL_T1:
+            out->power_mode       = Q4_POWER_MODE_THERMAL_T1;
+            out->bus_corner       = Q4_DCVS_CORNER_MAX;
+            out->core_corner      = Q4_DCVS_CORNER_TURBO;
+            out->hmx_corner       = Q4_DCVS_CORNER_NOM_PLUS;
+            out->ceng_max         = 1u;
+            out->ddr_perf_mode    = 1u;
+            out->hmx_pick_default = 0u;
+            out->thermal_tier     = 1u;
+            break;
+        case Q4_POWER_MODE_THERMAL_T2:
+            out->power_mode       = Q4_POWER_MODE_THERMAL_T2;
+            out->bus_corner       = Q4_DCVS_CORNER_MAX;
+            out->core_corner      = Q4_DCVS_CORNER_NOM_PLUS;
+            out->hmx_corner       = Q4_DCVS_CORNER_NOM;
+            out->ceng_max         = 1u;
+            out->ddr_perf_mode    = 1u;
+            out->hmx_pick_default = 0u;
+            out->thermal_tier     = 2u;
+            break;
+        case Q4_POWER_MODE_THERMAL_T3:
+            out->power_mode       = Q4_POWER_MODE_THERMAL_T3;
+            out->bus_corner       = Q4_DCVS_CORNER_TURBO;
+            out->core_corner      = Q4_DCVS_CORNER_NOM;
+            out->hmx_corner       = 0u;
+            out->ceng_max         = 1u;
+            out->ddr_perf_mode    = 1u;
+            out->hmx_pick_default = 1u;
+            out->thermal_tier     = 3u;
+            break;
+        case Q4_POWER_MODE_TURBO:
+        default:
+            out->power_mode       = Q4_POWER_MODE_TURBO;
+            out->bus_corner       = Q4_DCVS_CORNER_MAX;
+            out->core_corner      = Q4_DCVS_CORNER_MAX;
+            out->hmx_corner       = Q4_DCVS_CORNER_MAX;
+            out->ceng_max         = 1u;
+            out->ddr_perf_mode    = 1u;
+            out->hmx_pick_default = 0u;
+            out->thermal_tier     = 0u;
+            break;
+    }
+}
 
 typedef enum q4_dcvs_state_e {
     Q4_DCVS_STATE_UNINIT     = 0,
@@ -96,6 +187,12 @@ typedef struct q4_dcvs_ops_s {
     int32_t (*set_hvx_power)(void *ctx, int power_up);
     int32_t (*set_hmx_power)(void *ctx, int power_up);
     int32_t (*set_hmx_clock)(void *ctx, int turbo);
+    /* Optional v4.2.1 decoupled Bus-MAX / Core-Stepped callbacks (NULL => fallback to
+     * set_dcvs_active / set_hmx_clock; 100% backwards-compatible with existing ops tables!).
+     * set_hmx_corner MUST set HAP_power_set_HMX_v2(set_power=FALSE, set_clock=TRUE) ONLY! */
+    int32_t (*set_dcvs_profile)(void *ctx, uint32_t session_flags, int want_latency,
+                                const q4_dcvs_profile_t *prof);
+    int32_t (*set_hmx_corner)(void *ctx, const q4_dcvs_profile_t *prof);
 } q4_dcvs_ops_t;
 
 typedef struct q4_dcvs_mgr_s {
@@ -105,6 +202,12 @@ typedef struct q4_dcvs_mgr_s {
     uint32_t        session_flags;
     uint32_t        dcvs_corner;
     int32_t         last_power_rc;
+    /* v4.2.1 decoupled Bus-MAX / Core-Stepped rail state (0 in DEEP_SLEEP/UNINIT) */
+    uint32_t        active_power_mode;
+    uint32_t        bus_corner;
+    uint32_t        core_corner;
+    uint32_t        hmx_corner;
+    uint32_t        profile_switches;
 
     /* Active sleep-releasable turbo vote flags (5 total w/ latency; sum == 0 strictly in
      * DEEP_SLEEP and UNINIT; verified by q4_dcvs_vote_balance()). */
@@ -141,15 +244,24 @@ static inline int q4_dcvs_want_latency(uint32_t session_flags) {
     return ((session_flags & Q4_DSP_SFLAG_NO_DCVS_LATENCY) == 0u) ? 1 : 0;
 }
 
-static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
+static inline int32_t q4_dcvs_apply_active_profile(q4_dcvs_mgr_t *m, uint32_t target_mode) {
     const int want_latency = q4_dcvs_want_latency(m->session_flags);
+    q4_dcvs_profile_t prof;
+    q4_dcvs_profile_for_mode(target_mode, &prof);
     int32_t rc = 0;
 
-    if (m->ops.set_dcvs_active) {
+    if (m->ops.set_dcvs_profile) {
+        rc = m->ops.set_dcvs_profile(m->ops_ctx, m->session_flags, want_latency, &prof);
+    } else if (m->ops.set_dcvs_active) {
         rc = m->ops.set_dcvs_active(m->ops_ctx, m->session_flags, want_latency);
     }
-    m->dcvs_active = 1u;
-    m->dcvs_corner = Q4_DCVS_CORNER_MAX;
+    m->dcvs_active       = 1u;
+    m->active_power_mode = prof.power_mode;
+    m->bus_corner        = prof.bus_corner;
+    m->core_corner       = prof.core_corner;
+    m->hmx_corner        = prof.hmx_corner;
+    m->dcvs_corner       = prof.core_corner;
+
     if (want_latency) {
         m->dcvs_latency_voted = 1u;
     } else if (m->dcvs_latency_voted) {
@@ -159,14 +271,15 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
         m->dcvs_latency_voted = 0u;
     }
 
-    if (!m->ceng_voted) {
+    if (!m->ceng_voted && prof.ceng_max) {
         if (m->ops.set_ceng_active) {
             (void)m->ops.set_ceng_active(m->ops_ctx);
         }
         m->ceng_voted = 1u;
     }
 
-    /* Session-lifetime HVX & HMX power attachment: acquire ONCE on init, NEVER re-toggle on wake. */
+    /* Session-lifetime HVX & HMX power attachment: acquire ONCE on init, NEVER re-toggle on wake
+     * or thermal-tier stepping (SM8850 VTCM safety invariant). */
     if (!m->hvx_power_on) {
         if (m->ops.set_hvx_power) {
             (void)m->ops.set_hvx_power(m->ops_ctx, 1);
@@ -180,9 +293,15 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
         }
         m->hmx_power_on    = 1u;
         m->hmx_clock_voted = 1u;
-    } else if (!m->hmx_clock_voted) {
+        if (prof.power_mode != Q4_POWER_MODE_TURBO && m->ops.set_hmx_corner) {
+            (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
+        }
+    } else if (m->ops.set_hmx_corner) {
+        (void)m->ops.set_hmx_corner(m->ops_ctx, &prof);
+        m->hmx_clock_voted = 1u;
+    } else if (!m->hmx_clock_voted || prof.hmx_pick_default) {
         if (m->ops.set_hmx_clock) {
-            (void)m->ops.set_hmx_clock(m->ops_ctx, 1);
+            (void)m->ops.set_hmx_clock(m->ops_ctx, prof.hmx_pick_default ? 0 : 1);
         }
         m->hmx_clock_voted = 1u;
     }
@@ -197,6 +316,13 @@ static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
     m->state         = Q4_DCVS_STATE_ACTIVE;
     m->last_power_rc = rc;
     return rc;
+}
+
+static inline int32_t q4_dcvs_apply_active_votes(q4_dcvs_mgr_t *m) {
+    const uint32_t mode = q4_dcvs_mode_is_active_profile(m->active_power_mode)
+                        ? m->active_power_mode
+                        : Q4_POWER_MODE_TURBO;
+    return q4_dcvs_apply_active_profile(m, mode);
 }
 
 static inline int32_t q4_dcvs_apply_release_votes(q4_dcvs_mgr_t *m) {
@@ -228,6 +354,9 @@ static inline int32_t q4_dcvs_apply_release_votes(q4_dcvs_mgr_t *m) {
         m->dcvs_active = 0u;
     }
     m->dcvs_corner = Q4_DCVS_CORNER_DISABLE;
+    m->bus_corner  = Q4_DCVS_CORNER_DISABLE;
+    m->core_corner = Q4_DCVS_CORNER_DISABLE;
+    m->hmx_corner  = Q4_DCVS_CORNER_DISABLE;
 
     if (m->dcvs_latency_voted) {
         if (m->ops.reset_sleep_latency) {
@@ -362,17 +491,50 @@ static inline int32_t q4_dcvs_reacquire_active(q4_dcvs_mgr_t *m, uint64_t now_us
     return rc;
 }
 
-/* Handle Q4_OP_SET_POWER_MODE transitions cleanly (0=DEEP_SLEEP, 1=TURBO, 2=RELEASE_IDLE).
- * Caller must drop ring-loop active_cmds/HVX lock before calling for sleep modes (0/2). */
+/* Handle Q4_OP_SET_POWER_MODE transitions cleanly:
+ *   - 0 (DEEP_SLEEP) / 2 (RELEASE_IDLE): enter CDSP deep sleep (caller drops ring active_cmds).
+ *   - 1 (TURBO) / 3 (DECODE_BW_OPT) / 4..6 (THERMAL_T1..T3): wake if asleep, or switch active
+ *     decoupled bus/core/HMX profile in-place (0 worker quiesce, 0 HVX/HMX power toggle!). */
 static inline int32_t q4_dcvs_set_power_mode(q4_dcvs_mgr_t *m,
                                              uint32_t power_mode,
                                              uint64_t now_us) {
     if (!m || m->state == Q4_DCVS_STATE_UNINIT) return -1;
-    if (power_mode == Q4_POWER_MODE_TURBO) {
-        return q4_dcvs_reacquire_active(m, now_us);
+    if (q4_dcvs_mode_is_active_profile(power_mode)) {
+        m->last_activity_us = now_us;
+        if (m->state == Q4_DCVS_STATE_ACTIVE) {
+            if (m->active_power_mode == power_mode) {
+                return 0; /* Idempotent: already at exact requested active profile */
+            }
+            int32_t rc = q4_dcvs_apply_active_profile(m, power_mode);
+            m->profile_switches++;
+            return rc;
+        }
+        int32_t rc = q4_dcvs_apply_active_profile(m, power_mode);
+        m->deep_sleep_wakeups++;
+        m->profile_switches++;
+        return rc;
     }
     const int is_explicit = (power_mode == Q4_POWER_MODE_RELEASE_IDLE) ? 1 : 0;
     return q4_dcvs_enter_deep_sleep(m, now_us, is_explicit);
+}
+
+/* Convenience wrapper: map 4-tier thermal headroom ladder (0..3) + decode-phase flag to
+ * decoupled Bus-MAX / Core-Stepped Q4_POWER_MODE_* and apply cleanly. */
+static inline int32_t q4_dcvs_set_thermal_tier(q4_dcvs_mgr_t *m,
+                                               uint32_t thermal_tier,
+                                               int is_decode_phase,
+                                               uint64_t now_us) {
+    uint32_t mode = Q4_POWER_MODE_TURBO;
+    if (thermal_tier >= 3u) {
+        mode = Q4_POWER_MODE_THERMAL_T3;
+    } else if (thermal_tier == 2u) {
+        mode = Q4_POWER_MODE_THERMAL_T2;
+    } else if (thermal_tier == 1u) {
+        mode = Q4_POWER_MODE_THERMAL_T1;
+    } else if (is_decode_phase) {
+        mode = Q4_POWER_MODE_DECODE_BW_OPT;
+    }
+    return q4_dcvs_set_power_mode(m, mode, now_us);
 }
 
 /* Returns 1 when CDSP is in DEEP_SLEEP and q4_dsp_run_ring_loop MUST exit immediately
