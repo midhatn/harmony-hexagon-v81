@@ -12,6 +12,7 @@
  */
 #include "q4_fitq_v81.h"
 #include "hvx_fitq2_v81.h"
+#include "hvx_math_v81.h"
 #include "q4_format.h"
 #include "q4_ipc.h"
 #include "../hw_quant/v4/fitq_ref.h"
@@ -1216,9 +1217,237 @@ int q4_fitq2_read_validate_hdr(const uint8_t *mat_base, uint32_t mat_max_bytes,
     return Q4_OK;
 }
 
+/* Runtime A/B toggle for Two-Level Global-Mantissa + Per-Block E8M0 activation
+ * scaling (default 0 = exact FP32 per-block; 1 = E8M0 two-level for Rule-1 A/B). */
+static int g_fitq2_e8m0_act_mode = 0;
+
+void q4_fitq2_set_e8m0_act_mode(int enable) {
+    g_fitq2_e8m0_act_mode = (enable != 0) ? 1 : 0;
+}
+
+int q4_fitq2_get_e8m0_act_mode(void) {
+    return g_fitq2_e8m0_act_mode;
+}
+
+static void fitq2_quant_blk128_e8m0_scalar(const float *x, uint32_t n_blocks,
+                                           int8_t *q_out, float *scale_out,
+                                           int32_t *sum_a_out) {
+    float amax_row = 0.0f;
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const float *xb = x + (size_t)b * 128u;
+        float ab = 0.0f;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const float v = xb[i];
+            if (isfinite(v)) {
+                const float av = fabsf(v);
+                if (av > ab) ab = av;
+            }
+        }
+        scale_out[b] = ab;
+        if (ab > amax_row) amax_row = ab;
+    }
+    const float floor_a = 1e-8f;
+    const float sc_floor = floor_a * (1.0f / 127.0f);
+    if (amax_row < floor_a) amax_row = floor_a;
+    const float sc_row  = amax_row * (1.0f / 127.0f);
+    const float inv_row = 127.0f / amax_row;
+
+    uint32_t row_bits = 0u, sc_bits = 0u, inv_bits = 0u;
+    memcpy(&row_bits, &amax_row, 4u);
+    memcpy(&sc_bits,  &sc_row,   4u);
+    memcpy(&inv_bits, &inv_row,  4u);
+    const uint32_t exp_row  = (row_bits >> 23) & 0xFFu;
+    const uint32_t mant_row = row_bits & 0x007FFFFFu;
+
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const float *xb = x + (size_t)b * 128u;
+        int8_t *qb      = q_out + (size_t)b * 128u;
+        const float ab  = scale_out[b];
+        if (!(ab >= floor_a)) {
+            memset(qb, 0, 128u);
+            scale_out[b] = sc_floor;
+            sum_a_out[b] = 0;
+            continue;
+        }
+        uint32_t ab_bits = 0u;
+        memcpy(&ab_bits, &ab, 4u);
+        const uint32_t exp_b  = (ab_bits >> 23) & 0xFFu;
+        const uint32_t mant_b = ab_bits & 0x007FFFFFu;
+        int32_t de = (int32_t)exp_row - (int32_t)exp_b - ((mant_b > mant_row) ? 1 : 0);
+        if (de < 0) de = 0;
+        if (de > 24) de = 24;
+        const uint32_t shift = (uint32_t)de << 23;
+        uint32_t inv_b_u = inv_bits + shift;
+        uint32_t sc_b_u  = sc_bits  - shift;
+        float inv_b = 0.0f, sc_b = 0.0f;
+        memcpy(&inv_b, &inv_b_u, 4u);
+        memcpy(&sc_b,  &sc_b_u,  4u);
+        scale_out[b] = sc_b;
+        int32_t sum = 0;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const float v = xb[i];
+            float s = isfinite(v) ? (v * inv_b) : 0.0f;
+            if (!isfinite(s)) s = 0.0f;
+            if (s > 127.0f) s = 127.0f;
+            if (s < -127.0f) s = -127.0f;
+            int32_t q = (int32_t)nearbyintf(s);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            qb[i] = (int8_t)q;
+            sum += q;
+        }
+        sum_a_out[b] = sum;
+    }
+}
+
+void q4_fitq2_quant_blk128_e8m0_i8_sum(const float *x, uint32_t n_blocks,
+                                       int8_t *q_out, float *scale_out,
+                                       int32_t *sum_a_out) {
+    if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
+#if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
+    if ((((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
+        q4_hvx_fitq2_quant_blk128_e8m0_i8_sum_v81(x, n_blocks, q_out, scale_out, sum_a_out);
+        return;
+    }
+#endif
+    fitq2_quant_blk128_e8m0_scalar(x, n_blocks, q_out, scale_out, sum_a_out);
+}
+
+void q4_fitq2_flashnorm_fwht128_quant_blk128(
+    const float   *x,
+    const float   *w,
+    const uint8_t *in_signs,
+    uint32_t       n_blocks,
+    float          eps,
+    uint32_t       flags,
+    int8_t        *q_out,
+    float         *scale_out,
+    int32_t       *sum_a_out) {
+    if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
+    const uint32_t d = n_blocks * 128u;
+    const int use_e8m0 = ((flags & Q4_FLASHNORM_FLAG_E8M0_2LVL) != 0u) ||
+                         (g_fitq2_e8m0_act_mode != 0);
+#if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
+    if (!use_e8m0 &&
+        (((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u &&
+        (w == NULL || (((uintptr_t)w) & 127u) == 0u) &&
+        (in_signs == NULL || (((uintptr_t)in_signs) & 3u) == 0u)) {
+        q4_flashnorm_blk128_args_t args;
+        args.x         = x;
+        args.w         = w;
+        args.in_signs  = in_signs;
+        args.q_out     = q_out;
+        args.scale_out = scale_out;
+        args.sum_a_out = sum_a_out;
+        args.n_blocks  = n_blocks;
+        args.inv_d     = 1.0f / (float)d;
+        args.eps       = eps;
+        args.flags     = flags;
+        q4_hvx_flashnorm_fwht128_quant_blk128_v81(&args);
+        return;
+    }
+#endif
+    /* Portable exact FlashNorm reference (also handles E8M0 two-level mode & unaligned ptrs). */
+    const int plus_one = ((flags & Q4_FLASHNORM_FLAG_PLUS_ONE) != 0u) ? 1 : 0;
+    const float inv_sq128 = 0.08838834764831845f; /* 1 / sqrt(128) */
+    float sum_sq = 0.0f;
+
+    if (use_e8m0) {
+        /* Materialize unscaled rotated blocks, compute deferred inv_rms, then E8M0 quantize. */
+        float *tmp = (float *)fitq_alloc128((size_t)d * sizeof(float));
+        if (!tmp) return;
+        for (uint32_t i = 0u; i < d; ++i) {
+            const float xi = x[i];
+            sum_sq += xi * xi;
+            const float gi = w ? (plus_one ? (1.0f + w[i]) : w[i]) : 1.0f;
+            tmp[i] = xi * gi;
+        }
+        const float inv_rms = 1.0f / sqrtf(sum_sq * (1.0f / (float)d) + eps);
+        const float factor  = inv_rms * inv_sq128;
+        fitq_apply_signs_scalar(tmp, in_signs, d);
+        for (uint32_t b = 0u; b < n_blocks; ++b) {
+            float *p = tmp + (size_t)b * 128u;
+            for (uint32_t h = 1u; h < 128u; h <<= 1) {
+                for (uint32_t i = 0u; i < 128u; i += (h << 1)) {
+                    for (uint32_t j = 0u; j < h; ++j) {
+                        const float u = p[i + j];
+                        const float v = p[i + j + h];
+                        p[i + j]     = u + v;
+                        p[i + j + h] = u - v;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < 128u; ++i) p[i] *= factor;
+        }
+        q4_fitq2_quant_blk128_e8m0_i8_sum(tmp, n_blocks, q_out, scale_out, sum_a_out);
+        free(tmp);
+        return;
+    }
+
+    /* Single-pass FlashNorm: 128-float L1D-hot working block (zero heap alloc!). */
+    float blk[128];
+    const float raw_floor = 7.888609052210118e-31f; /* 2^-100 */
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        const float *xb = x + (size_t)b * 128u;
+        const float *wb = w ? (w + (size_t)b * 128u) : NULL;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const float xi = xb[i];
+            sum_sq += xi * xi;
+            const float gi = wb ? (plus_one ? (1.0f + wb[i]) : wb[i]) : 1.0f;
+            blk[i] = xi * gi;
+        }
+        if (in_signs) {
+            fitq_apply_signs_scalar(blk, in_signs + (size_t)b * 16u, 128u);
+        }
+        for (uint32_t h = 1u; h < 128u; h <<= 1) {
+            for (uint32_t i = 0u; i < 128u; i += (h << 1)) {
+                for (uint32_t j = 0u; j < h; ++j) {
+                    const float u = blk[i + j];
+                    const float v = blk[i + j + h];
+                    blk[i + j]     = u + v;
+                    blk[i + j + h] = u - v;
+                }
+            }
+        }
+        float amax_raw = 0.0f;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const float a = fabsf(blk[i]);
+            if (a > amax_raw) amax_raw = a;
+        }
+        scale_out[b] = amax_raw;
+        const float denom = (amax_raw > raw_floor) ? amax_raw : raw_floor;
+        const float inv   = 127.0f / denom;
+        int8_t *qb = q_out + (size_t)b * 128u;
+        int32_t sum = 0;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            float s = blk[i] * inv;
+            if (!isfinite(s)) s = 0.0f;
+            if (s > 127.0f) s = 127.0f;
+            if (s < -127.0f) s = -127.0f;
+            int32_t q = (int32_t)nearbyintf(s);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            qb[i] = (int8_t)q;
+            sum += q;
+        }
+        sum_a_out[b] = sum;
+    }
+    const float inv_rms = 1.0f / sqrtf(sum_sq * (1.0f / (float)d) + eps);
+    const float factor  = inv_rms * inv_sq128;
+    for (uint32_t b = 0u; b < n_blocks; ++b) {
+        float amax_eff = scale_out[b] * factor;
+        if (amax_eff < 1e-8f) amax_eff = 1e-8f;
+        scale_out[b] = amax_eff * (1.0f / 127.0f);
+    }
+}
+
 void q4_fitq2_quant_blk128_i8_sum(const float *x, uint32_t n_blocks,
                                   int8_t *q_out, float *scale_out, int32_t *sum_a_out) {
     if (!x || n_blocks == 0u || !q_out || !scale_out || !sum_a_out) return;
+    if (g_fitq2_e8m0_act_mode != 0) {
+        q4_fitq2_quant_blk128_e8m0_i8_sum(x, n_blocks, q_out, scale_out, sum_a_out);
+        return;
+    }
 #if defined(__hexagon__) && !defined(Q4_FITQ_STANDALONE_SIM)
     if ((((uintptr_t)x | (uintptr_t)q_out) & 127u) == 0u) {
         q4_hvx_fitq2_quant_blk128_i8_sum_v81(x, n_blocks, q_out, scale_out, sum_a_out);
