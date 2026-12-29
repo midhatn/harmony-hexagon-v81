@@ -961,6 +961,22 @@ static CV2_NOINLINE void cv2_epi_g64_rows(const cv2_pipe_t *p, uint32_t b,
 }
 
 /* Overlapped Direct-uDMA + HMX + HVX Epilogue Worker (ZERO online weight-pack!) */
+static inline void cv2_pipe_record_err(cv2_pipe_t *p, int err) {
+    if (err == Q4_OK) return;
+    int expected = Q4_OK;
+    (void)__atomic_compare_exchange_n(&p->hmx_err, &expected, err, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+static inline int cv2_pipe_collect_err(const cv2_pipe_t *p) {
+    int err = __atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE);
+    if (err == Q4_OK) {
+        int berr = (int)__atomic_load_n(&p->bar.err_code, __ATOMIC_ACQUIRE);
+        if (berr != Q4_OK) err = berr;
+    }
+    return err;
+}
+
 static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
     cv2_pipe_t    *p       = (cv2_pipe_t *)arg;
     const uint32_t n_other = (nw > 1u) ? (nw - 1u) : 0u;
@@ -1011,15 +1027,20 @@ static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     /* Multi-worker overlapped pipeline: uDMA(st+1) || HMX(st) || HVX_Epi(st-1)! */
     if (wid == 0u && p->use_udma) (void)q4_dma_wait_all(p->dma);
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); return; }
+    }
     if (is_w4) {
         cv2_w4_prep_groups(p, 0u, 0u, 0u, wid, nw);
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); return; }
     }
 
     uint32_t b = 0u, ki = 0u;
     uint32_t b_p = 0u, ki_p = 0u;
     uint32_t sc_cur_idx = 0u, sc_next_idx = 1u;
+    uint32_t st_done = 0u;
     const float *sc_prev_ptr = NULL;
 
     for (uint32_t st = 0u; st < total; st++) {
@@ -1051,7 +1072,7 @@ static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
             }
             if (st + 1u < total) {
                 int drc = cv2_dma_kick_unit(p, nxt, b_n, ki_n);
-                if (drc != Q4_OK) __atomic_store_n(&p->hmx_err, drc, __ATOMIC_RELEASE);
+                if (drc != Q4_OK) cv2_pipe_record_err(p, drc);
             }
             p->hmx_args[cur].ki           = ki;
             p->hmx_args[cur].out_bank     = cur;
@@ -1074,6 +1095,7 @@ static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
          * Cuts w4_prep AND 1 full barrier off the HMX critical path! */
         if (is_w4 && st + 1u < total) {
             const uint32_t target_seq = st + 1u;
+            int timed_out = 0;
             if (wid == 0u) {
                 if (p->use_udma) (void)q4_dma_wait_all(p->dma);
                 __atomic_store_n(&p->dma_done_seq, target_seq, __ATOMIC_RELEASE);
@@ -1081,23 +1103,28 @@ static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
                 uint32_t spins = 0u;
                 while (__atomic_load_n(&p->dma_done_seq, __ATOMIC_ACQUIRE) < target_seq) {
                     if (++spins > 50000000u) {
+                        timed_out = 1;
+                        cv2_pipe_record_err(p, Q4_ERR_WATCHDOG);
                         q4_submk_barrier_set_err(&p->bar, Q4_ERR_WATCHDOG);
                         break;
                     }
                     __asm__ volatile("pause(#4)" ::: "memory");
                 }
             }
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
+            if (!timed_out && __atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
                 cv2_w4_prep_groups(p, b_n, nxt, sc_next_idx, wid, nw);
             }
         }
 
         if (wid == 0u) {
             int wrc = (sub_rc == Q4_OK) ? q4_img_session_hmx_wait(p->sess) : sub_rc;
-            if (wrc != Q4_OK) __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            if (wrc != Q4_OK) cv2_pipe_record_err(p, wrc);
             if (!is_w4 && p->use_udma && st + 1u < total) (void)q4_dma_wait_all(p->dma);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); break; }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
 
         sc_prev_ptr = sc_cur_ptr;
@@ -1105,9 +1132,11 @@ static void cv2_pipe_worker(void *arg, uint32_t wid, uint32_t nw) {
         b = b_n; ki = ki_n;
         sc_cur_idx  = sc_next_idx;
         sc_next_idx = (sc_next_idx == 2u) ? 0u : (sc_next_idx + 1u);
+        st_done = st + 1u;
     }
 
-    if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK && total > 0u) {
+    if (st_done == total && total > 0u && sc_prev_ptr != NULL &&
+        __atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
         if (p->fmt == (uint32_t)Q4_HMX_CV2_FMT_S8_CHAINED) {
             cv2_epi_chained_rows(p, b_p, (total - 1u) & 1u, sc_prev_ptr, ki_p, wid, nw);
         } else {
@@ -1696,7 +1725,11 @@ static CV2_NOINLINE void cv2_fullk_prep_unit(const cv2_pipe_t *p, uint32_t tile_
 
         for (uint32_t s = wid; s < 4u; s += nw) {
             const uint16_t *as = NULL;
-            if (p->is_va40 && p->svd_a_vtcm[hslot] && raw_tmp) {
+            if (p->is_va40) {
+                if (!p->svd_a_vtcm[hslot] || !raw_tmp) {
+                    cv2_pipe_record_err((cv2_pipe_t *)p, Q4_ERR_DMA_FAULT);
+                    return;
+                }
                 /* NG-HW-VTCM-SCALAR: 128B HVX copy of this worker's 16-row strip VTCM -> L1D! */
                 q4_hvx_copy_vecs_v81(raw_tmp,
                                      p->svd_a_vtcm[hslot] + (size_t)s * strip_raw_b,
@@ -1900,13 +1933,21 @@ static void cv2_pipe_fullk_worker(void *arg, uint32_t wid, uint32_t nw) {
 
     /* Multi-worker overlapped pipeline: uDMA(st+1) || HMX(st) || (epi(st-1) + prep(st+1))! */
     if (wid == 0u && p->use_udma) (void)q4_dma_wait_all(p->dma);
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); return; }
+    }
     cv2_fullk_prep_unit(p, 0u, 0u, 0u, 0u, 0u, wid, nw);
-    if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) return;
+    {
+        int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+        if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); return; }
+    }
+    if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) return;
 
     uint32_t tile = 0u, ki = 0u;
     uint32_t tile_p = 0u, ki_p = 0u;
     uint32_t sc_cur_idx = 0u, sc_next_idx = 1u;
+    uint32_t st_done = 0u;
     const float *sc_prev_ptr = NULL;
     const float *ap_prev_ptr = NULL;
 
@@ -1923,7 +1964,7 @@ static void cv2_pipe_fullk_worker(void *arg, uint32_t wid, uint32_t nw) {
         if (wid == 0u) {
             if (st + 1u < total) {
                 int drc = cv2_fullk_dma_kick(p, nxt, tile_n, ki_n);
-                if (drc != Q4_OK) __atomic_store_n(&p->hmx_err, drc, __ATOMIC_RELEASE);
+                if (drc != Q4_OK) cv2_pipe_record_err(p, drc);
             }
             p->hmx_args[cur].ki           = ki;
             p->hmx_args[cur].out_bank     = cur;
@@ -1937,6 +1978,7 @@ static void cv2_pipe_fullk_worker(void *arg, uint32_t wid, uint32_t nw) {
 
         if (st + 1u < total) {
             const uint32_t target_seq = st + 1u;
+            int timed_out = 0;
             if (wid == 0u) {
                 if (p->use_udma) (void)q4_dma_wait_all(p->dma);
                 __atomic_store_n(&p->dma_done_seq, target_seq, __ATOMIC_RELEASE);
@@ -1944,22 +1986,27 @@ static void cv2_pipe_fullk_worker(void *arg, uint32_t wid, uint32_t nw) {
                 uint32_t spins = 0u;
                 while (__atomic_load_n(&p->dma_done_seq, __ATOMIC_ACQUIRE) < target_seq) {
                     if (++spins > 50000000u) {
+                        timed_out = 1;
+                        cv2_pipe_record_err(p, Q4_ERR_WATCHDOG);
                         q4_submk_barrier_set_err(&p->bar, Q4_ERR_WATCHDOG);
                         break;
                     }
                     __asm__ volatile("pause(#4)" ::: "memory");
                 }
             }
-            if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
+            if (!timed_out && __atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
                 cv2_fullk_prep_unit(p, tile_n, ki_n, nxt, sc_next_idx, sc_next_idx, wid, nw);
             }
         }
 
         if (wid == 0u) {
             int wrc = (sub_rc == Q4_OK) ? q4_img_session_hmx_wait(p->sess) : sub_rc;
-            if (wrc != Q4_OK) __atomic_store_n(&p->hmx_err, wrc, __ATOMIC_RELEASE);
+            if (wrc != Q4_OK) cv2_pipe_record_err(p, wrc);
         }
-        if (q4_submk_barrier(&p->bar, wid, n_other, &seq) != Q4_OK) break;
+        {
+            int brc = q4_submk_barrier(&p->bar, wid, n_other, &seq);
+            if (brc != Q4_OK) { cv2_pipe_record_err(p, brc); break; }
+        }
         if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) != Q4_OK) break;
 
         sc_prev_ptr = sc_cur_ptr;
@@ -1968,9 +2015,11 @@ static void cv2_pipe_fullk_worker(void *arg, uint32_t wid, uint32_t nw) {
         tile = tile_n; ki = ki_n;
         sc_cur_idx  = sc_next_idx;
         sc_next_idx = (sc_next_idx == 2u) ? 0u : (sc_next_idx + 1u);
+        st_done = st + 1u;
     }
 
-    if (__atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK && total > 0u) {
+    if (st_done == total && total > 0u && sc_prev_ptr != NULL &&
+        __atomic_load_n(&p->hmx_err, __ATOMIC_ACQUIRE) == Q4_OK) {
         cv2_fullk_epi_step(p, tile_p, ki_p, (total - 1u) & 1u, sc_prev_ptr, ap_prev_ptr, wid, nw);
     }
 }
@@ -2084,6 +2133,18 @@ static CV2_NOINLINE int cv2_run_fullk_pipeline(q4_img_session_t *sess,
                             : ((split_mode == 1u) ? (3u * b_qkv) : (3u * b_qkv + 2u * b_mlp));
     const uint8_t *sidecar_ptr = (!is_va40)
                                ? (const uint8_t *)(uintptr_t)(blob_va64 + hdr->sceff_off) : NULL;
+
+    if (is_va40 && R > 0u) {
+        const uint32_t need_scr = 16u * R * (uint32_t)sizeof(uint16_t);
+        const uint32_t nw_chk   = q4_img_session_n_workers(sess);
+        if (svd_a_off[0] == 0u || svd_a_off[1] == 0u ||
+            q4_img_session_worker_scr_bytes(sess) < need_scr) {
+            return Q4_ERR_DMA_FAULT;
+        }
+        for (uint32_t wi = 0u; wi < (nw_chk ? nw_chk : 1u); wi++) {
+            if (!q4_img_session_worker_scr(sess, wi)) return Q4_ERR_DMA_FAULT;
+        }
+    }
 
     float *sx_all     = (float *)cv2_alloc_aligned(128u, (size_t)nkt_max * nm64_max * 64u * ng_max * sizeof(float));
     float *sc_scr     = (float *)cv2_alloc_aligned(128u, (size_t)3u * ng_max * 64u * sizeof(float));
@@ -2247,7 +2308,10 @@ static CV2_NOINLINE int cv2_run_fullk_pipeline(q4_img_session_t *sess,
         q4_img_pool_dispatch(sess, cv2_pipe_fullk_worker, pipe);
         if (use_udma) (void)q4_dma_wait_all(dma);
         total_dmas += pipe->dma_transfers;
-        if (pipe->hmx_err != Q4_OK) rc = pipe->hmx_err;
+        {
+            int perr = cv2_pipe_collect_err(pipe);
+            if (perr != Q4_OK) rc = perr;
+        }
 
         if (M - m_base <= m_step) break;
         m_base += m_step;
@@ -2619,7 +2683,10 @@ int q4_img_crouton_v2_gemm_run(q4_img_session_t *sess,
             q4_img_pool_dispatch(sess, cv2_pipe_worker, pipe);
             if (use_udma) (void)q4_dma_wait_all(dma);
             total_dmas += pipe->dma_transfers;
-            if (pipe->hmx_err != Q4_OK) rc = pipe->hmx_err;
+            {
+                int perr = cv2_pipe_collect_err(pipe);
+                if (perr != Q4_OK) rc = perr;
+            }
         }
         if (M - m_base <= m_step) break;
         m_base += m_step;
@@ -3454,7 +3521,10 @@ static CV2_NOINLINE int cv2_swiglu_l2_stream_m(const cv2_swiglu_exec_t *e,
             q4_img_pool_dispatch(e->sess, cv2_pipe_worker, pipe);
             if (e->use_udma) (void)q4_dma_wait_all(e->dma);
             *total_dmas_io += pipe->dma_transfers;
-            if (pipe->hmx_err != Q4_OK) rc = pipe->hmx_err;
+            {
+                int perr = cv2_pipe_collect_err(pipe);
+                if (perr != Q4_OK) rc = perr;
+            }
         }
         if (rc != Q4_OK) break;
 
@@ -3605,7 +3675,10 @@ static CV2_NOINLINE int cv2_swiglu_l2_fallback_m(const cv2_swiglu_exec_t *e,
             q4_img_pool_dispatch(e->sess, cv2_pipe_worker, pipe);
             if (e->use_udma) (void)q4_dma_wait_all(e->dma);
             *total_dmas_io += pipe->dma_transfers;
-            if (pipe->hmx_err != Q4_OK) rc = pipe->hmx_err;
+            {
+                int perr = cv2_pipe_collect_err(pipe);
+                if (perr != Q4_OK) rc = perr;
+            }
         }
         if (rc != Q4_OK) break;
 
@@ -4017,6 +4090,16 @@ int q4_img_crouton_v2_gemm_run_split(q4_img_session_t *sess,
         (p->mlp_dim & 63u) != 0u || (p->mlp_dim > 0u && p->y_mlp_va == 0ULL)) {
         return Q4_ERR_INVALID_ARG;
     }
+    if (p->is_va40 == 0u && (p->blob_va64 >> 32) != 0ULL) {
+        return Q4_ERR_INVALID_ARG;
+    }
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    if ((p->bias_ddr_va64 >> 32) != 0ULL || (p->x_va >> 32) != 0ULL ||
+        (p->y_q_va >> 32) != 0ULL || (p->y_k_va >> 32) != 0ULL || (p->y_v_va >> 32) != 0ULL ||
+        (p->mlp_dim > 0u && (p->y_mlp_va >> 32) != 0ULL)) {
+        return Q4_ERR_INVALID_ARG;
+    }
+#endif
 
     const uint32_t qkv_dim      = p->qkv_dim;
     const uint32_t mlp_dim      = p->mlp_dim;
@@ -4042,6 +4125,7 @@ int q4_img_crouton_v2_gemm_run_split(q4_img_session_t *sess,
 
     if (q4_hmx_cv2_validate_hdr(hdr, p->blob_bytes) != 0 ||
         hdr->n_rows != (uint32_t)exp_n64 ||
+        (p->expected_k_cols != 0u && hdr->k_cols != p->expected_k_cols) ||
         (hdr->flags & Q4_HMX_CV2_FLAG_ETN2_SWIGLU) != 0u) {
         free(hdr);
         return Q4_ERR_INVALID_ARG;
