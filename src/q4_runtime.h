@@ -6039,6 +6039,21 @@ void     q4_engine_href_detach_external_ctx(q4_engine_t *eng);
  * 7. OpenAI-Compatible HTTP / SSE Server (src/http_server.c)
  * ============================================================================ */
 typedef struct q4_http_server q4_http_server_t;
+struct q4_kv_aead_session;
+
+/* v4.2 Engine <-> Android APK Lock-Step Bridge Configuration ([M2]):
+ * Maps 1:1 to Android HarmonyEngineService.kt ENV_* variables:
+ *   Q4_HKV_REFRESH_INTERVAL, Q4_HKV_STAGGER, Q4_HKV_DRIFT_TAU,
+ *   Q4_HKV_ALLOW_RI16, Q4_KV_AEAD, HARMONY_STRICT_FASTPATH. */
+typedef struct q4_http_v42_bridge_cfg {
+    uint32_t hkv_refresh_interval; /* 1..8 default; up to 16 when hkv_allow_ri16 */
+    bool     hkv_stagger;          /* true: evenly-spaced layer % R stagger */
+    float    hkv_drift_tau;        /* mandatory >= 0.55f whenever R > 1 */
+    bool     hkv_allow_ri16;       /* false (conservative <=8); true enables guarded R<=16 */
+    bool     kv_aead_enabled;      /* true: ephemeral AES-256-GCM + 0 ms crypto-shredding */
+    bool     strict_fastpath;      /* false; true when HARMONY_STRICT_FASTPATH=1 */
+    bool     no_dmabuf_sync;       /* mirrors ecfg.no_dmabuf_sync for [q4:perf] */
+} q4_http_v42_bridge_cfg_t;
 
 typedef struct q4_http_config {
     const char        *host;          /* default "127.0.0.1" */
@@ -6053,6 +6068,16 @@ typedef struct q4_http_config {
     bool               default_draft_adaptive; /* Wave-14C-1 (v0.9.0): default --draft-adaptive */
     bool               default_draft_tree;     /* Wave-14C-2: default --draft-tree */
 } q4_http_config_t;
+
+void q4_http_v42_bridge_cfg_default(q4_http_v42_bridge_cfg_t *out);
+void q4_http_v42_bridge_cfg_parse(q4_http_v42_bridge_cfg_t *out,
+                                  const char *ri_env,
+                                  const char *stagger_env,
+                                  const char *tau_env,
+                                  const char *allow_ri16_env,
+                                  const char *aead_env,
+                                  const char *strict_env);
+void q4_http_v42_bridge_cfg_from_env(q4_http_v42_bridge_cfg_t *out);
 
 /* Wave-15B (v1.0.0): RAM-only POST /api/prewarm telemetry (0 B flash wear!) */
 typedef struct q4_http_prewarm_stats {
@@ -6108,6 +6133,17 @@ int               q4_http_format_telemetry_json(const q4_http_server_t *srv,
                                                 q4_engine_t *eng,
                                                 const char *error_msg,
                                                 char *out, size_t cap);
+
+/* v4.2 [M2]: Apply HorizonKV/AEAD/[q4:perf] config and execute 0 ms crypto-shredding. */
+void                      q4_http_apply_v42_bridge_cfg(q4_http_server_t *srv,
+                                                       const q4_http_v42_bridge_cfg_t *cfg);
+void                      q4_http_get_v42_bridge_cfg(const q4_http_server_t *srv,
+                                                     q4_http_v42_bridge_cfg_t *out);
+int                       q4_http_shred_kv_aead(q4_http_server_t *srv,
+                                                const char *reason,
+                                                bool rearm_fresh_session,
+                                                uint64_t *out_elapsed_ns_opt);
+struct q4_kv_aead_session *q4_http_get_kv_aead(q4_http_server_t *srv);
 
 /* #260: helper exposed for unit-testing OpenAI multimodal content[] JSON extraction */
 int q4_http_extract_image_uris(const char *json_body, size_t json_len,

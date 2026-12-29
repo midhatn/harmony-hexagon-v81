@@ -21,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include "q4_runtime.h"
+#include "q4_flashadapter_kv.h"
 #include "q4_engram_hotpin.h"
 #include "adpf_hint.h"
 #include "thermal_guard.h"
@@ -368,7 +369,15 @@ static void stop_server_internal_ex(bool caller_holds_starting) {
     atomic_store_explicit(&g_running, false, memory_order_release);
     pthread_mutex_unlock(&g_jni_mu);
 
-    if (srv) q4_http_stop(srv);
+    if (srv) {
+        uint64_t shred_ns = 0ULL;
+        (void)q4_http_shred_kv_aead(srv, "native_stop", false, &shred_ns);
+        if (shred_ns > 0ULL) {
+            LOGI("nativeStopServer: 0 ms KV AEAD crypto-shred complete (%llu ns)",
+                 (unsigned long long)shred_ns);
+        }
+        q4_http_stop(srv);
+    }
     /* Strictly cancel + join background warm-seed thread BEFORE closing eng! */
     if (has_ws) (void)pthread_join(ws_th, NULL);
     if (has_th) (void)pthread_join(th, NULL);
@@ -639,7 +648,17 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%)",
+    /* v4.2 [M2]: Read all 6 Android HorizonKV / AEAD / [q4:perf] env vars once at cold start. */
+    q4_http_v42_bridge_cfg_t v42_cfg;
+    q4_http_v42_bridge_cfg_from_env(&v42_cfg);
+    ecfg.flashkv_hkv_refresh_interval = (v42_cfg.hkv_refresh_interval > Q4_FA_HKV_REFRESH_MAX)
+                                      ? Q4_FA_HKV_REFRESH_MAX
+                                      : v42_cfg.hkv_refresh_interval;
+    ecfg.flashkv_hkv_refresh_explicit = true;
+    ecfg.flashkv_hkv_drift_cos_tau    = v42_cfg.hkv_drift_tau;
+    ecfg.flashkv_hkv_drift_explicit   = true;
+
+    LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%, hkv_r=%u(stagger=%d,tau=%.2f,ri16=%d), kv_aead=%d, strict_fp=%d)",
          ecfg.max_context, ecfg.kv_resident_toks,
          ecfg.kv_spill_file ? "lazy" : "off",
          ecfg.prefix_cache_dir ? "on(8)" : "off",
@@ -658,7 +677,13 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
          q4_prefill_mode_to_str(ecfg.prefill_mode),
          ecfg.k_super,
          ecfg.gpu_pass_b ? "on" : "off",
-         ecfg.prefill_chunk, ecfg.prefill_gpu_share);
+         ecfg.prefill_chunk, ecfg.prefill_gpu_share,
+         (unsigned)v42_cfg.hkv_refresh_interval,
+         v42_cfg.hkv_stagger ? 1 : 0,
+         (double)v42_cfg.hkv_drift_tau,
+         v42_cfg.hkv_allow_ri16 ? 1 : 0,
+         v42_cfg.kv_aead_enabled ? 1 : 0,
+         v42_cfg.strict_fastpath ? 1 : 0);
 
     q4_engine_t *eng = open_engine_drop_bad_frspec(&ecfg, &ocfg.frspec_vocab_path, "nativeStartServer");
     if (!eng && ecfg.lm_head_w2_path && lm_head_w2_auto_discovered) {
@@ -747,6 +772,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
     }
     hcfg.idle_power_ms = 15000u;
     hcfg.api_key       = ocfg.api_key;
+    v42_cfg.no_dmabuf_sync = ecfg.no_dmabuf_sync;
 
     q4_http_server_t *srv = q4_http_start(eng, &hcfg);
     if (!srv) {
@@ -760,6 +786,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         harmony_owned_cfg_free(&ocfg);
         return -4;
     }
+    q4_http_apply_v42_bridge_cfg(srv, &v42_cfg);
 
     bool has_gpu = false;
     if (q4_engine_ecache(eng)) {
@@ -869,7 +896,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeIsBusy(JNIEnv *env, jclass cla
 JNIEXPORT jstring JNICALL
 Java_com_harmony_qwen4_engine_HarmonyNative_nativeGetTelemetryJson(JNIEnv *env, jclass clazz) {
     (void)clazz;
-    char buf[2048];
+    char buf[4096];
     buf[0] = '\0';
     pthread_mutex_lock(&g_jni_mu);
     int n = q4_http_format_telemetry_json(g_srv, g_eng, g_error_msg, buf, sizeof(buf));
@@ -1197,6 +1224,16 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         ecfg.engram_cache_mb_explicit = false;
     }
 
+    /* v4.2 [M2]: Re-read the 6 Android HorizonKV / AEAD / [q4:perf] env vars on resume. */
+    q4_http_v42_bridge_cfg_t resume_v42_cfg;
+    q4_http_v42_bridge_cfg_from_env(&resume_v42_cfg);
+    ecfg.flashkv_hkv_refresh_interval = (resume_v42_cfg.hkv_refresh_interval > Q4_FA_HKV_REFRESH_MAX)
+                                      ? Q4_FA_HKV_REFRESH_MAX
+                                      : resume_v42_cfg.hkv_refresh_interval;
+    ecfg.flashkv_hkv_refresh_explicit = true;
+    ecfg.flashkv_hkv_drift_cos_tau    = resume_v42_cfg.hkv_drift_tau;
+    ecfg.flashkv_hkv_drift_explicit   = true;
+
     /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
     ecfg.fast_resume_async_t2 = true;
     bool w2_dropped = false;
@@ -1274,6 +1311,8 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
     }
 
     q4_http_set_adpf(srv, adpf);
+    resume_v42_cfg.no_dmabuf_sync = ecfg.no_dmabuf_sync;
+    q4_http_apply_v42_bridge_cfg(srv, &resume_v42_cfg);
     (void)q4_http_rebind_engine(srv, eng);
     (void)q4_http_set_suspended(srv, false, 0u);
 
