@@ -11094,65 +11094,67 @@ q4_hvx_sincos_f32_v81:
     v0.sf = v0.qf32
     v8.w = vasl(v8.w, r11)             /* c_sgn = ((k + 1) & 2) << 30 */
 }
-    /* PR-F1 Estrin parallel tree:
-     *   s = t * (1 + t2 * ((s3 + s5*t2) + t4 * (s7 + s9*t2)))
-     *   c = 1 + t2 * ((c2 + c4*t2) + t4 * (c6 + c8*t2))
-     * Cuts serial RAW dependency chain in half & trims 2 pkts/vec (0 XQF32 hazards!). */
+    /* Dual-interleaved Horner: s = t * (1 + t2*(s3 + t2*(s5 + t2*(s7 + t2*s9))))
+     *                          c = 1 + t2*(c2 + t2*(c4 + t2*(c6 + t2*c8))) */
 {
-    v1.qf32 = vmpy(v0.sf, v0.sf)       /* t2 = t * t (qf32) */
+    v1.qf32 = vmpy(v0.sf, v0.sf)       /* t2 = t * t */
 }
 {
-    v2.qf32 = vmpy(v1.qf32, v1.qf32)   /* t4 = t2 * t2 (qf32) */
-    v1.sf   = v1.qf32                  /* t2 (sf) */
+    v1.sf = v1.qf32
 }
 {
     v9.qf32 = vmpy(v24.sf, v1.sf)      /* s9 * t2 */
-    v2.sf   = v2.qf32                  /* t4 (sf) */
 }
 {
     v10.qf32 = vmpy(v28.sf, v1.sf)     /* c8 * t2 */
-    v9.qf32  = vadd(v9.qf32, v23.sf)   /* s_hi = s7 + s9*t2 */
+    v9.qf32 = vadd(v9.qf32, v23.sf)    /* s7 + s9*t2 */
 }
 {
-    v11.qf32 = vmpy(v22.sf, v1.sf)     /* s5 * t2 */
-    v10.qf32 = vadd(v10.qf32, v27.sf)  /* c_hi = c6 + c8*t2 */
-    v9.sf    = v9.qf32
+    v10.qf32 = vadd(v10.qf32, v27.sf)  /* c6 + c8*t2 */
+    v9.sf = v9.qf32
 }
 {
-    v12.qf32 = vmpy(v26.sf, v1.sf)     /* c4 * t2 */
-    v11.qf32 = vadd(v11.qf32, v21.sf)  /* s_lo = s3 + s5*t2 */
-    v10.sf   = v10.qf32
+    v9.qf32 = vmpy(v9.sf, v1.sf)       /* * t2 */
+    v10.sf = v10.qf32
 }
 {
-    v9.qf32  = vmpy(v9.sf, v2.sf)      /* t4 * s_hi */
-    v12.qf32 = vadd(v12.qf32, v25.sf)  /* c_lo = c2 + c4*t2 */
+    v10.qf32 = vmpy(v10.sf, v1.sf)     /* * t2 */
+    v9.qf32 = vadd(v9.qf32, v22.sf)    /* + s5 */
 }
 {
-    v10.qf32 = vmpy(v10.sf, v2.sf)     /* t4 * c_hi */
-    v9.qf32  = vadd(v9.qf32, v11.qf32) /* p_s = s_lo + t4*s_hi */
+    v10.qf32 = vadd(v10.qf32, v26.sf)  /* + c4 */
+    v9.sf = v9.qf32
 }
 {
-    v10.qf32 = vadd(v10.qf32, v12.qf32)/* p_c = c_lo + t4*c_hi */
-    v9.sf    = v9.qf32
+    v9.qf32 = vmpy(v9.sf, v1.sf)       /* * t2 */
+    v10.sf = v10.qf32
 }
 {
-    v9.qf32  = vmpy(v9.sf, v1.sf)      /* t2 * p_s */
-    v10.sf   = v10.qf32
+    v10.qf32 = vmpy(v10.sf, v1.sf)     /* * t2 */
+    v9.qf32 = vadd(v9.qf32, v21.sf)    /* + s3 */
 }
 {
-    v10.qf32 = vmpy(v10.sf, v1.sf)     /* t2 * p_c */
-    v9.qf32  = vadd(v9.qf32, v20.sf)   /* 1 + t2*p_s */
+    v10.qf32 = vadd(v10.qf32, v25.sf)  /* + c2 */
+    v9.sf = v9.qf32
 }
 {
-    v10.qf32 = vadd(v10.qf32, v20.sf)  /* c = 1 + t2*p_c */
-    v9.sf    = v9.qf32
+    v9.qf32 = vmpy(v9.sf, v1.sf)       /* * t2 */
+    v10.sf = v10.qf32
 }
 {
-    v9.qf32  = vmpy(v9.sf, v0.sf)      /* s = t * (1 + t2*p_s) */
-    v10.sf   = v10.qf32
+    v10.qf32 = vmpy(v10.sf, v1.sf)     /* * t2 */
+    v9.qf32 = vadd(v9.qf32, v20.sf)    /* + 1.0f */
 }
 {
-    v9.sf    = v9.qf32
+    v10.qf32 = vadd(v10.qf32, v20.sf)  /* c = 1 + ... */
+    v9.sf = v9.qf32
+}
+{
+    v9.qf32 = vmpy(v9.sf, v0.sf)       /* s = t * (...) */
+    v10.sf = v10.qf32
+}
+{
+    v9.sf = v9.qf32
 }
     /* Quadrant swap + sign flip -> exact cos & sin! */
 {
@@ -13655,7 +13657,7 @@ q4_hvx_gelu_tanh_f32_v81:
     p1 = tstbit(r3, #0)
     if (!p1.new) jump:t .Lgelu_even_loop
 }
-    /* Odd leading vector (PR-F1: strip 3x redundant .sf=.qf32 via native qf32 chaining!) */
+    /* Odd leading vector */
 {
     v14 = vmemu(r0++#1)
 }
@@ -13670,21 +13672,28 @@ q4_hvx_gelu_tanh_f32_v81:
     v0 = vmux(q1, v17, v0)
 }
 {
-    v1.qf32 = vmpy(v0.sf, v0.sf)       /* x^2 (norm qf32) */
-    v2.qf32 = vadd(v19.sf, v31.sf)     /* c1  (norm qf32, 0 extra pkt!) */
+    v1.qf32 = vmpy(v0.sf, v0.sf)
 }
 {
-    v1.qf32 = vmpy(v1.qf32, v2.qf32)   /* c1*x^2 (0 .sf cvt!) */
-    v3.qf32 = vadd(v0.sf, v31.sf)      /* x (norm qf32, 0 extra pkt!) */
+    v1.sf = v1.qf32
 }
 {
-    v1.qf32 = vadd(v1.qf32, v18.sf)    /* c0 + c1*x^2 (>0, norm qf32, 0 .sf cvt!) */
+    v1.qf32 = vmpy(v1.sf, v19.sf)
 }
 {
-    v0.qf32 = vmpy(v3.qf32, v1.qf32)   /* x*(c0 + c1*x^2) (0 .sf cvt!) */
+    v1.sf = v1.qf32
 }
 {
-    v0.sf = v0.qf32                    /* single .sf norm (3x stripped!) */
+    v1.qf32 = vadd(v1.sf, v18.sf)
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vmpy(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
 }
     Q4_HVX_SIGMOID_1V v0
 {
@@ -13703,9 +13712,7 @@ q4_hvx_gelu_tanh_f32_v81:
     vmemu(r2++#1) = v2
 }
 .Lgelu_even_loop:
-    /* Convert c1 -> qf32 ONCE after all conditional branches (--strict-qf32-phi clean!) */
 {
-    v19.qf32 = vadd(v19.sf, v31.sf)
     loop0(.Lgelu_loop2, r4)
 }
     .falign
@@ -13727,29 +13734,36 @@ q4_hvx_gelu_tanh_f32_v81:
     v0 = vmux(q1, v17, v0)
     v13 = vmux(q2, v16, v15)
 }
-    /* PR-F1: strip 3x redundant .sf=.qf32 per stream (6x per 2V iter!) */
 {
     v13 = vmux(q3, v17, v13)
-    v1.qf32 = vmpy(v0.sf, v0.sf)       /* xA^2 */
+    v1.qf32 = vmpy(v0.sf, v0.sf)
 }
 {
-    v2.qf32 = vmpy(v13.sf, v13.sf)     /* xB^2 */
-    v3.qf32 = vadd(v0.sf, v31.sf)      /* xA (norm qf32) */
+    v2.qf32 = vmpy(v13.sf, v13.sf)
+    v1.sf = v1.qf32
 }
 {
-    v1.qf32 = vmpy(v1.qf32, v19.qf32)  /* c1*xA^2 */
-    v4.qf32 = vadd(v13.sf, v31.sf)     /* xB (norm qf32) */
+    v1.qf32 = vmpy(v1.sf, v19.sf)
+    v2.sf = v2.qf32
 }
 {
-    v2.qf32 = vmpy(v2.qf32, v19.qf32)  /* c1*xB^2 */
-    v1.qf32 = vadd(v1.qf32, v18.sf)    /* c0 + c1*xA^2 */
+    v2.qf32 = vmpy(v2.sf, v19.sf)
+    v1.sf = v1.qf32
 }
 {
-    v0.qf32 = vmpy(v3.qf32, v1.qf32)   /* uA = xA*(c0 + c1*xA^2) */
-    v2.qf32 = vadd(v2.qf32, v18.sf)    /* c0 + c1*xB^2 */
+    v1.qf32 = vadd(v1.sf, v18.sf)
+    v2.sf = v2.qf32
 }
 {
-    v13.qf32 = vmpy(v4.qf32, v2.qf32)  /* uB = xB*(c0 + c1*xB^2) */
+    v2.qf32 = vadd(v2.sf, v18.sf)
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vmpy(v0.sf, v1.sf)
+    v2.sf = v2.qf32
+}
+{
+    v13.qf32 = vmpy(v13.sf, v2.sf)
     v0.sf = v0.qf32
 }
 {
@@ -13796,21 +13810,28 @@ q4_hvx_gelu_tanh_f32_v81:
     v0 = vmux(q1, v17, v0)
 }
 {
-    v1.qf32 = vmpy(v0.sf, v0.sf)       /* x^2 */
-    v2.qf32 = vadd(v19.sf, v31.sf)     /* c1 */
+    v1.qf32 = vmpy(v0.sf, v0.sf)
 }
 {
-    v1.qf32 = vmpy(v1.qf32, v2.qf32)   /* c1*x^2 */
-    v3.qf32 = vadd(v0.sf, v31.sf)      /* x */
+    v1.sf = v1.qf32
 }
 {
-    v1.qf32 = vadd(v1.qf32, v18.sf)    /* c0 + c1*x^2 */
+    v1.qf32 = vmpy(v1.sf, v19.sf)
 }
 {
-    v0.qf32 = vmpy(v3.qf32, v1.qf32)   /* x*(c0 + c1*x^2) */
+    v1.sf = v1.qf32
 }
 {
-    v0.sf = v0.qf32                    /* single .sf norm */
+    v1.qf32 = vadd(v1.sf, v18.sf)
+}
+{
+    v1.sf = v1.qf32
+}
+{
+    v0.qf32 = vmpy(v0.sf, v1.sf)
+}
+{
+    v0.sf = v0.qf32
 }
     Q4_HVX_SIGMOID_1V v0
 {
