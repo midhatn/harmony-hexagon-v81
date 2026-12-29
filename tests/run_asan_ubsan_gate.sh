@@ -280,6 +280,41 @@ if suite_enabled "host"; then
     else
         record_result "test_host_unit" "${BUILD_RC}" "compile/link failed"
     fi
+
+    # v4.2 (#326): Also execute the 4 v4.2 host regression binaries under ASan+LSan+UBSan
+    for v42_t in test_hkv_v051 test_v42_srv_perf_guard test_v42_suffix_tree test_v42_gdn_ckpt_dasc; do
+        v42_src="${ROOT_DIR}/tests/${v42_t}.c"
+        if [[ ! -f "${v42_src}" ]]; then continue; fi
+        echo "--- [1/6] ASan+UBSan: tests/${v42_t}.c ---"
+        # shellcheck disable=SC2086
+        "${CC}" ${HOST_CFLAGS} -c "${v42_src}" -o "${HOST_OBJ_DIR}/${v42_t}.c.o"
+        V42_BRC=$?
+        if [[ ${V42_BRC} -eq 0 ]]; then
+            if [[ "${v42_t}" == "test_v42_suffix_tree" ]]; then
+                # shellcheck disable=SC2086
+                "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJ_DIR}/q4_suffix_tree.c.o" "${HOST_OBJ_DIR}/${v42_t}.c.o" \
+                    -o "${BUILD_DIR}/${v42_t}_asan" -lm
+            else
+                # shellcheck disable=SC2086
+                "${CC}" ${LINK_SAN_FLAGS} "${HOST_OBJS[@]}" "${HOST_OBJ_DIR}/${v42_t}.c.o" \
+                    -o "${BUILD_DIR}/${v42_t}_asan" -pthread -lm -ldl
+            fi
+            V42_BRC=$?
+        fi
+        if [[ ${V42_BRC} -eq 0 ]]; then
+            "${BUILD_DIR}/${v42_t}_asan" > "${BUILD_DIR}/${v42_t}.log" 2>&1
+            V42_RRC=$?
+            if [[ ${V42_RRC} -eq 0 ]]; then
+                tail -n 10 "${BUILD_DIR}/${v42_t}.log"
+            else
+                grep -n -E "ERROR:|SUMMARY:|runtime error:|#[0-9]+ |FAIL" "${BUILD_DIR}/${v42_t}.log" | head -n 45 || true
+            fi
+            V42_SUM="$(grep -E "passed|failed|PASS|FAIL|ERROR:|runtime error:" "${BUILD_DIR}/${v42_t}.log" | tail -n 3 | tr '\n' ' ')"
+            record_result "${v42_t}" "${V42_RRC}" "${V42_SUM}"
+        else
+            record_result "${v42_t}" "${V42_BRC}" "compile/link failed"
+        fi
+    done
     set -e
 fi
 

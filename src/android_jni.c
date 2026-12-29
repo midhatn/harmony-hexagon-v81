@@ -648,15 +648,18 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeStartServer(
         }
     }
 
-    /* v4.2 [M2]: Read all 6 Android HorizonKV / AEAD / [q4:perf] env vars once at cold start. */
+    /* v4.2 [M2] + #326: Read all 6 Android HorizonKV / AEAD / [q4:perf] env vars once at cold start.
+     * Forward allow_ri16 + stagger directly to q4_engine_open so R=16 is NOT silently clamped to 8! */
     q4_http_v42_bridge_cfg_t v42_cfg;
     q4_http_v42_bridge_cfg_from_env(&v42_cfg);
-    ecfg.flashkv_hkv_refresh_interval = (v42_cfg.hkv_refresh_interval > Q4_FA_HKV_REFRESH_MAX)
-                                      ? Q4_FA_HKV_REFRESH_MAX
-                                      : v42_cfg.hkv_refresh_interval;
-    ecfg.flashkv_hkv_refresh_explicit = true;
-    ecfg.flashkv_hkv_drift_cos_tau    = v42_cfg.hkv_drift_tau;
-    ecfg.flashkv_hkv_drift_explicit   = true;
+    ecfg.flashkv_hkv_refresh_interval    = v42_cfg.hkv_refresh_interval;
+    ecfg.flashkv_hkv_refresh_explicit    = true;
+    ecfg.flashkv_hkv_drift_cos_tau       = v42_cfg.hkv_drift_tau;
+    ecfg.flashkv_hkv_drift_explicit      = true;
+    ecfg.flashkv_hkv_allow_ri16          = v42_cfg.hkv_allow_ri16;
+    ecfg.flashkv_hkv_allow_ri16_explicit = true;
+    ecfg.flashkv_hkv_stagger             = v42_cfg.hkv_stagger;
+    ecfg.flashkv_hkv_stagger_explicit    = true;
 
     LOGI("Opening Harmony engine (ctx=%u, kv_res=%u, kv_spill=%s, prefix_cache=%s, state_cache=%s(%u MiB), dense_overlay=%s, lm_head_w2=%s, dfly2=%s, frspec=%s, engram_lru=%u MiB, warmseed=%s, moe_top_k=%u, ram_budget=%u MiB, shortlist=%d, tier2=%s, prefetch_d05=%s, prefill_mode=%s(K=%u, gpu_pb=%s), prefill_chunk=%u, prefill_gpu_share=%u%%, hkv_r=%u(stagger=%d,tau=%.2f,ri16=%d), kv_aead=%d, strict_fp=%d)",
          ecfg.max_context, ecfg.kv_resident_toks,
@@ -1224,15 +1227,20 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeResumeEngine(
         ecfg.engram_cache_mb_explicit = false;
     }
 
-    /* v4.2 [M2]: Re-read the 6 Android HorizonKV / AEAD / [q4:perf] env vars on resume. */
+    /* v4.2 [M2] + #326: Re-read the 6 Android HorizonKV / AEAD / [q4:perf] env vars on resume
+     * and share srv's live ephemeral AEAD box BEFORE q4_engine_open/import_live_state_file so
+     * encrypted Q4AE .q4state files decrypt cleanly (and fail closed if shredded while suspended!). */
     q4_http_v42_bridge_cfg_t resume_v42_cfg;
     q4_http_v42_bridge_cfg_from_env(&resume_v42_cfg);
-    ecfg.flashkv_hkv_refresh_interval = (resume_v42_cfg.hkv_refresh_interval > Q4_FA_HKV_REFRESH_MAX)
-                                      ? Q4_FA_HKV_REFRESH_MAX
-                                      : resume_v42_cfg.hkv_refresh_interval;
-    ecfg.flashkv_hkv_refresh_explicit = true;
-    ecfg.flashkv_hkv_drift_cos_tau    = resume_v42_cfg.hkv_drift_tau;
-    ecfg.flashkv_hkv_drift_explicit   = true;
+    ecfg.flashkv_hkv_refresh_interval    = resume_v42_cfg.hkv_refresh_interval;
+    ecfg.flashkv_hkv_refresh_explicit    = true;
+    ecfg.flashkv_hkv_drift_cos_tau       = resume_v42_cfg.hkv_drift_tau;
+    ecfg.flashkv_hkv_drift_explicit      = true;
+    ecfg.flashkv_hkv_allow_ri16          = resume_v42_cfg.hkv_allow_ri16;
+    ecfg.flashkv_hkv_allow_ri16_explicit = true;
+    ecfg.flashkv_hkv_stagger             = resume_v42_cfg.hkv_stagger;
+    ecfg.flashkv_hkv_stagger_explicit    = true;
+    ecfg.kv_aead_box                     = q4_http_get_kv_aead_box(srv);
 
     /* Step 2 (§A.3): Fast resume with async T2 warm expert preload */
     ecfg.fast_resume_async_t2 = true;

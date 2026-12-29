@@ -717,9 +717,36 @@ struct q4_kv_aead_session {
     uint64_t           bytes_sealed;
     uint64_t           bytes_opened;
     uint64_t           shred_elapsed_ns;
+    _Atomic uint32_t   refcnt;
     _Atomic uint64_t   tmp_seq;
     pthread_mutex_t    mu;
 };
+
+#ifdef Q4_ENABLE_TEST_MOCKS
+static _Atomic bool g_aead_mock_create_fail = false;
+void q4_kv_aead_set_mock_create_fail(bool fail) {
+    atomic_store_explicit(&g_aead_mock_create_fail, fail, memory_order_release);
+}
+#endif
+
+static void aead_session_retain(q4_kv_aead_session_t *sess) {
+    if (!sess) return;
+    atomic_fetch_add_explicit(&sess->refcnt, 1u, memory_order_relaxed);
+}
+
+static void aead_session_release(q4_kv_aead_session_t *sess) {
+    if (!sess) return;
+    if (atomic_fetch_sub_explicit(&sess->refcnt, 1u, memory_order_acq_rel) == 1u) {
+        (void)q4_kv_aead_session_shred(sess);
+        pthread_mutex_destroy(&sess->mu);
+        if (sess->slab) {
+            q4_kv_aead_secure_zero(sess->slab, sess->slab_alloc_sz);
+            free(sess->slab);
+            sess->slab = NULL;
+        }
+        free(sess);
+    }
+}
 
 static q4_kv_aead_session_t *aead_session_alloc_init(const uint8_t key_32[Q4_AEAD_KEY_BYTES],
                                                      const uint8_t salt_4[4],
@@ -771,11 +798,17 @@ static q4_kv_aead_session_t *aead_session_alloc_init(const uint8_t key_32[Q4_AEA
     sess->session_epoch = (epoch != 0u) ? epoch : 1u;
     sess->nonce_counter = 1ULL;
     sess->shredded      = false;
+    atomic_init(&sess->refcnt, 1u);
     atomic_init(&sess->tmp_seq, 0ULL);
     return sess;
 }
 
 q4_kv_aead_session_t *q4_kv_aead_session_create(void) {
+#ifdef Q4_ENABLE_TEST_MOCKS
+    if (atomic_load_explicit(&g_aead_mock_create_fail, memory_order_acquire)) {
+        return NULL;
+    }
+#endif
     uint8_t rnd[Q4_AEAD_KEY_BYTES + 8u];
     if (q4_kv_aead_os_random(rnd, sizeof(rnd)) != Q4_AEAD_OK) {
         return NULL;
@@ -821,13 +854,7 @@ int q4_kv_aead_session_shred(q4_kv_aead_session_t *sess) {
 void q4_kv_aead_session_destroy(q4_kv_aead_session_t *sess) {
     if (!sess) return;
     (void)q4_kv_aead_session_shred(sess);
-    pthread_mutex_destroy(&sess->mu);
-    if (sess->slab) {
-        q4_kv_aead_secure_zero(sess->slab, sess->slab_alloc_sz);
-        free(sess->slab);
-        sess->slab = NULL;
-    }
-    free(sess);
+    aead_session_release(sess);
 }
 
 bool q4_kv_aead_session_is_shredded(const q4_kv_aead_session_t *sess) {
@@ -1298,4 +1325,371 @@ int q4_kv_aead_open_file_verified(q4_kv_aead_session_t *sess,
     *out_pt     = pt;
     *out_pt_len = pt_len;
     return Q4_AEAD_OK;
+}
+
+/* =========================================================================
+ * 8. Refcounted Thread-Safe Shared AEAD Box (Engine <-> HTTP <-> Disk)
+ * ========================================================================= */
+
+struct q4_kv_aead_box {
+    pthread_mutex_t       mu;
+    _Atomic uint32_t      refcnt;
+    q4_kv_aead_session_t *sess;
+    bool                  enabled;
+    uint64_t              shred_events;
+    uint64_t              last_shred_ns;
+    char                  last_shred_reason[32];
+    uint64_t              sealed_files;
+    uint64_t              opened_files;
+    uint64_t              shred_rejected_opens;
+    uint64_t              sealed_pages;
+    uint64_t              opened_pages;
+};
+
+static void aead_box_sanitize_reason(const char *raw, char out[32]) {
+    size_t j = 0u;
+    if (raw && raw[0]) {
+        for (size_t i = 0u; raw[i] && j + 1u < 32u; ++i) {
+            unsigned char c = (unsigned char)raw[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                out[j++] = (char)c;
+            } else {
+                out[j++] = '_';
+            }
+        }
+    }
+    if (j == 0u) {
+        memcpy(out, "manual", 7u);
+    } else {
+        out[j] = '\0';
+    }
+}
+
+q4_kv_aead_box_t *q4_kv_aead_box_create(bool enabled) {
+    q4_kv_aead_box_t *box = (q4_kv_aead_box_t *)calloc(1u, sizeof(*box));
+    if (!box) return NULL;
+    if (pthread_mutex_init(&box->mu, NULL) != 0) {
+        free(box);
+        return NULL;
+    }
+    atomic_init(&box->refcnt, 1u);
+    box->enabled = enabled;
+    memcpy(box->last_shred_reason, "none", 5u);
+    if (enabled) {
+        box->sess = q4_kv_aead_session_create();
+        if (!box->sess) {
+            pthread_mutex_destroy(&box->mu);
+            free(box);
+            return NULL;
+        }
+    }
+    return box;
+}
+
+q4_kv_aead_box_t *q4_kv_aead_box_retain(q4_kv_aead_box_t *box) {
+    if (!box) return NULL;
+    atomic_fetch_add_explicit(&box->refcnt, 1u, memory_order_relaxed);
+    return box;
+}
+
+void q4_kv_aead_box_release(q4_kv_aead_box_t *box) {
+    if (!box) return;
+    if (atomic_fetch_sub_explicit(&box->refcnt, 1u, memory_order_acq_rel) == 1u) {
+        pthread_mutex_lock(&box->mu);
+        q4_kv_aead_session_t *s = box->sess;
+        box->sess = NULL;
+        pthread_mutex_unlock(&box->mu);
+        if (s) {
+            (void)q4_kv_aead_session_shred(s);
+            aead_session_release(s);
+        }
+        pthread_mutex_destroy(&box->mu);
+        free(box);
+    }
+}
+
+int q4_kv_aead_box_set_enabled(q4_kv_aead_box_t *box, bool enabled) {
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+    q4_kv_aead_session_t *to_release = NULL;
+    int rc = Q4_AEAD_OK;
+    pthread_mutex_lock(&box->mu);
+    box->enabled = enabled;
+    if (enabled) {
+        if (!box->sess || q4_kv_aead_session_is_shredded(box->sess)) {
+            q4_kv_aead_session_t *fresh = q4_kv_aead_session_create();
+            if (!fresh) {
+                rc = Q4_AEAD_ERR_ENTROPY;
+            } else {
+                to_release = box->sess;
+                box->sess  = fresh;
+            }
+        }
+    } else if (box->sess) {
+        (void)q4_kv_aead_session_shred(box->sess);
+        to_release = box->sess;
+        box->sess  = NULL;
+    }
+    pthread_mutex_unlock(&box->mu);
+    if (to_release) aead_session_release(to_release);
+    return rc;
+}
+
+bool q4_kv_aead_box_is_active(const q4_kv_aead_box_t *box) {
+    if (!box) return false;
+    q4_kv_aead_box_t *m = (q4_kv_aead_box_t *)box;
+    pthread_mutex_lock(&m->mu);
+    bool active = m->enabled && m->sess != NULL && !q4_kv_aead_session_is_shredded(m->sess);
+    pthread_mutex_unlock(&m->mu);
+    return active;
+}
+
+int q4_kv_aead_box_shred(q4_kv_aead_box_t *box,
+                         const char *reason,
+                         bool rearm_fresh_session,
+                         uint64_t *out_elapsed_ns_opt,
+                         bool *out_did_shred_opt,
+                         uint64_t *out_total_events_opt) {
+    if (out_elapsed_ns_opt)   *out_elapsed_ns_opt   = 0ULL;
+    if (out_did_shred_opt)    *out_did_shred_opt    = false;
+    if (out_total_events_opt) *out_total_events_opt = 0ULL;
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+
+    char clean_reason[32];
+    aead_box_sanitize_reason(reason, clean_reason);
+
+    q4_kv_aead_session_t *to_release = NULL;
+    uint64_t elapsed_ns   = 0ULL;
+    bool     did_shred    = false;
+    uint64_t total_events = 0ULL;
+    int      rc           = Q4_AEAD_OK;
+
+    pthread_mutex_lock(&box->mu);
+    if (box->sess) {
+        if (!q4_kv_aead_session_is_shredded(box->sess)) {
+            int src = q4_kv_aead_session_shred(box->sess);
+            q4_kv_aead_stats_t ast;
+            q4_kv_aead_session_get_stats(box->sess, &ast);
+            elapsed_ns = ast.shred_elapsed_ns;
+            box->shred_events++;
+            box->last_shred_ns = elapsed_ns;
+            memcpy(box->last_shred_reason, clean_reason, sizeof(clean_reason));
+            did_shred = true;
+            if (src != Q4_AEAD_OK) rc = src;
+        } else {
+            elapsed_ns = box->last_shred_ns;
+        }
+        if (rearm_fresh_session && box->enabled) {
+            to_release = box->sess;
+            box->sess  = q4_kv_aead_session_create();
+            if (!box->sess) {
+                rc = Q4_AEAD_ERR_ENTROPY;
+            }
+        }
+    } else if (rearm_fresh_session && box->enabled) {
+        box->sess = q4_kv_aead_session_create();
+        if (!box->sess) {
+            rc = Q4_AEAD_ERR_ENTROPY;
+        }
+    }
+    total_events = box->shred_events;
+    pthread_mutex_unlock(&box->mu);
+
+    if (to_release) aead_session_release(to_release);
+    if (out_elapsed_ns_opt)   *out_elapsed_ns_opt   = elapsed_ns;
+    if (out_did_shred_opt)    *out_did_shred_opt    = did_shred;
+    if (out_total_events_opt) *out_total_events_opt = total_events;
+    return rc;
+}
+
+void q4_kv_aead_box_get_snapshot(const q4_kv_aead_box_t *box,
+                                 q4_kv_aead_box_snapshot_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->backend   = q4_kv_aead_default_backend();
+    out->hw_crypto = q4_kv_aead_hw_crypto_available();
+    out->shredded  = true;
+    memcpy(out->last_shred_reason, "none", 5u);
+    if (!box) return;
+
+    q4_kv_aead_box_t *m = (q4_kv_aead_box_t *)box;
+    pthread_mutex_lock(&m->mu);
+    out->enabled              = m->enabled;
+    out->shred_events         = m->shred_events;
+    out->last_shred_ns        = m->last_shred_ns;
+    memcpy(out->last_shred_reason, m->last_shred_reason, sizeof(out->last_shred_reason));
+    out->sealed_files         = m->sealed_files;
+    out->opened_files         = m->opened_files;
+    out->shred_rejected_opens = m->shred_rejected_opens;
+    out->sealed_pages         = m->sealed_pages;
+    out->opened_pages         = m->opened_pages;
+    if (m->sess) {
+        q4_kv_aead_stats_t ast;
+        q4_kv_aead_session_get_stats(m->sess, &ast);
+        out->shredded      = ast.shredded;
+        out->session_epoch = ast.session_epoch;
+        out->backend       = ast.active_backend;
+    } else {
+        out->shredded = true;
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
+q4_kv_aead_session_t *q4_kv_aead_box_peek_session(q4_kv_aead_box_t *box) {
+    if (!box) return NULL;
+    pthread_mutex_lock(&box->mu);
+    q4_kv_aead_session_t *s = box->sess;
+    pthread_mutex_unlock(&box->mu);
+    return s;
+}
+
+int q4_kv_aead_box_seal_file_atomic(q4_kv_aead_box_t *box,
+                                    const char *dst_path,
+                                    uint16_t artifact_kind,
+                                    uint64_t generation_id,
+                                    const uint8_t *aad,
+                                    size_t aad_len,
+                                    const uint8_t *pt,
+                                    size_t pt_len,
+                                    uint64_t *out_file_bytes_opt) {
+    if (out_file_bytes_opt) *out_file_bytes_opt = 0ULL;
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&box->mu);
+    if (!box->enabled || !box->sess) {
+        pthread_mutex_unlock(&box->mu);
+        return Q4_AEAD_ERR_SHREDDED;
+    }
+    q4_kv_aead_session_t *s = box->sess;
+    aead_session_retain(s);
+    pthread_mutex_unlock(&box->mu);
+
+    int rc = q4_kv_aead_seal_file_atomic(s, dst_path,
+                                         (q4_aead_artifact_kind_t)artifact_kind,
+                                         generation_id, aad, aad_len,
+                                         pt, pt_len, out_file_bytes_opt);
+    aead_session_release(s);
+    if (rc == Q4_AEAD_OK) {
+        pthread_mutex_lock(&box->mu);
+        box->sealed_files++;
+        pthread_mutex_unlock(&box->mu);
+    }
+    return rc;
+}
+
+int q4_kv_aead_box_open_file_verified(q4_kv_aead_box_t *box,
+                                      const char *src_path,
+                                      uint16_t expected_kind,
+                                      uint64_t expected_generation_id,
+                                      const uint8_t *expected_aad,
+                                      size_t expected_aad_len,
+                                      uint8_t **out_pt,
+                                      size_t *out_pt_len) {
+    if (out_pt) *out_pt = NULL;
+    if (out_pt_len) *out_pt_len = 0u;
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&box->mu);
+    if (!box->sess) {
+        box->shred_rejected_opens++;
+        pthread_mutex_unlock(&box->mu);
+        return Q4_AEAD_ERR_SHREDDED;
+    }
+    q4_kv_aead_session_t *s = box->sess;
+    aead_session_retain(s);
+    pthread_mutex_unlock(&box->mu);
+
+    int rc = q4_kv_aead_open_file_verified(s, src_path,
+                                           (q4_aead_artifact_kind_t)expected_kind,
+                                           expected_generation_id,
+                                           expected_aad, expected_aad_len,
+                                           out_pt, out_pt_len);
+    aead_session_release(s);
+    pthread_mutex_lock(&box->mu);
+    if (rc == Q4_AEAD_OK) {
+        box->opened_files++;
+    } else if (rc == Q4_AEAD_ERR_SHREDDED || rc == Q4_AEAD_ERR_AUTH_FAILED) {
+        box->shred_rejected_opens++;
+    }
+    pthread_mutex_unlock(&box->mu);
+    return rc;
+}
+
+int q4_kv_aead_box_seal_buf(q4_kv_aead_box_t *box,
+                            const uint8_t *aad,
+                            size_t aad_len,
+                            const uint8_t *pt,
+                            size_t len,
+                            uint8_t out_nonce[Q4_AEAD_NONCE_BYTES],
+                            uint8_t *out_ct,
+                            uint8_t out_tag[Q4_AEAD_TAG_BYTES],
+                            uint32_t *out_epoch_opt) {
+    if (out_epoch_opt) *out_epoch_opt = 0u;
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&box->mu);
+    if (!box->enabled || !box->sess) {
+        pthread_mutex_unlock(&box->mu);
+        return Q4_AEAD_ERR_SHREDDED;
+    }
+    q4_kv_aead_session_t *s = box->sess;
+    aead_session_retain(s);
+    pthread_mutex_unlock(&box->mu);
+
+    q4_kv_aead_stats_t ast;
+    q4_kv_aead_session_get_stats(s, &ast);
+    int rc = q4_kv_aead_seal_buf(s, aad, aad_len, pt, len, out_nonce, out_ct, out_tag);
+    aead_session_release(s);
+    if (rc == Q4_AEAD_OK) {
+        if (out_epoch_opt) *out_epoch_opt = ast.session_epoch;
+        pthread_mutex_lock(&box->mu);
+        box->sealed_pages++;
+        pthread_mutex_unlock(&box->mu);
+    }
+    return rc;
+}
+
+int q4_kv_aead_box_open_buf(q4_kv_aead_box_t *box,
+                            uint32_t expected_epoch,
+                            const uint8_t nonce[Q4_AEAD_NONCE_BYTES],
+                            const uint8_t *aad,
+                            size_t aad_len,
+                            const uint8_t *ct,
+                            size_t len,
+                            const uint8_t tag[Q4_AEAD_TAG_BYTES],
+                            uint8_t *out_pt) {
+    if (!box) return Q4_AEAD_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&box->mu);
+    if (!box->sess) {
+        box->shred_rejected_opens++;
+        pthread_mutex_unlock(&box->mu);
+        if (out_pt && len > 0u) q4_kv_aead_secure_zero(out_pt, len);
+        return Q4_AEAD_ERR_SHREDDED;
+    }
+    q4_kv_aead_session_t *s = box->sess;
+    aead_session_retain(s);
+    pthread_mutex_unlock(&box->mu);
+
+    q4_kv_aead_stats_t ast;
+    q4_kv_aead_session_get_stats(s, &ast);
+    int rc;
+    if (ast.shredded) {
+        if (out_pt && len > 0u) q4_kv_aead_secure_zero(out_pt, len);
+        rc = Q4_AEAD_ERR_SHREDDED;
+    } else if (expected_epoch != 0u && ast.session_epoch != expected_epoch) {
+        if (out_pt && len > 0u) q4_kv_aead_secure_zero(out_pt, len);
+        rc = Q4_AEAD_ERR_AUTH_FAILED;
+    } else {
+        rc = q4_kv_aead_open_buf(s, nonce, aad, aad_len, ct, len, tag, out_pt);
+    }
+    aead_session_release(s);
+    pthread_mutex_lock(&box->mu);
+    if (rc == Q4_AEAD_OK) {
+        box->opened_pages++;
+    } else if (rc == Q4_AEAD_ERR_SHREDDED || rc == Q4_AEAD_ERR_AUTH_FAILED) {
+        box->shred_rejected_opens++;
+    }
+    pthread_mutex_unlock(&box->mu);
+    return rc;
 }

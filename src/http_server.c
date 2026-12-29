@@ -2096,15 +2096,12 @@ struct q4_http_server {
     _Atomic uint64_t deferred_shrink_executions;
     _Atomic uint64_t deferred_shrink_last_bytes;
     _Atomic uint32_t deferred_shrink_last_chunks;
-    /* v4.2 [M2]: Lock-step Engine <-> Android APK HorizonKV v0.5.1 + Ephemeral AEAD + [q4:perf].
+    /* v4.2 [M2] + #326: Lock-step Engine <-> Android APK HorizonKV v0.5.1 + Ephemeral AEAD + [q4:perf].
      * aead_mu is a strict leaf mutex (lock order: gen_mu -> eng_rwlock -> aead_mu). */
     pthread_mutex_t           aead_mu;
     q4_http_v42_bridge_cfg_t  v42_cfg;
     q4_hkv_stagger_scheduler_t hkv_sched;
-    q4_kv_aead_session_t     *kv_aead;
-    uint64_t                  kv_aead_shred_events;
-    uint64_t                  kv_aead_last_shred_ns;
-    char                      kv_aead_last_shred_reason[32];
+    q4_kv_aead_box_t         *kv_aead_box;
 };
 
 static bool v42_parse_bool_env(const char *val, bool default_val) {
@@ -2254,17 +2251,30 @@ void q4_http_apply_v42_bridge_cfg(q4_http_server_t *srv,
     pthread_mutex_lock(&srv->aead_mu);
     srv->v42_cfg = clean;
     (void)q4_hkv_stagger_init(&srv->hkv_sched, &pol);
-    if (clean.kv_aead_enabled) {
-        if (!srv->kv_aead || q4_kv_aead_session_is_shredded(srv->kv_aead)) {
-            if (srv->kv_aead) q4_kv_aead_session_destroy(srv->kv_aead);
-            srv->kv_aead = q4_kv_aead_session_create();
-        }
-    } else if (srv->kv_aead) {
-        (void)q4_kv_aead_session_shred(srv->kv_aead);
-        q4_kv_aead_session_destroy(srv->kv_aead);
-        srv->kv_aead = NULL;
+    q4_kv_aead_box_t *box = srv->kv_aead_box;
+    if (!box) {
+        box = q4_kv_aead_box_create(clean.kv_aead_enabled);
+        srv->kv_aead_box = box;
+    } else {
+        (void)q4_kv_aead_box_set_enabled(box, clean.kv_aead_enabled);
     }
+    q4_kv_aead_box_t *box_ref = box ? q4_kv_aead_box_retain(box) : NULL;
     pthread_mutex_unlock(&srv->aead_mu);
+
+    /* Push actual HKV policy + shared AEAD box into live engine (strict lock order: eng_rwlock -> flashkv_mu). */
+    pthread_rwlock_rdlock(&srv->eng_rwlock);
+    if (srv->eng) {
+        if (box_ref) {
+            q4_engine_attach_kv_aead_box(srv->eng, box_ref);
+        }
+        (void)q4_engine_set_hkv_policy(srv->eng,
+                                       clean.hkv_refresh_interval,
+                                       clean.hkv_stagger,
+                                       clean.hkv_drift_tau,
+                                       clean.hkv_allow_ri16);
+    }
+    pthread_rwlock_unlock(&srv->eng_rwlock);
+    if (box_ref) q4_kv_aead_box_release(box_ref);
 }
 
 void q4_http_get_v42_bridge_cfg(const q4_http_server_t *srv,
@@ -2278,47 +2288,52 @@ void q4_http_get_v42_bridge_cfg(const q4_http_server_t *srv,
     pthread_mutex_unlock(&msrv->aead_mu);
 }
 
-int q4_http_shred_kv_aead(q4_http_server_t *srv,
-                          const char *reason,
-                          bool rearm_fresh_session,
-                          uint64_t *out_elapsed_ns_opt) {
-    if (out_elapsed_ns_opt) *out_elapsed_ns_opt = 0ULL;
+int q4_http_shred_kv_aead_ex(q4_http_server_t *srv,
+                             const char *reason,
+                             bool rearm_fresh_session,
+                             uint64_t *out_elapsed_ns_opt,
+                             bool *out_did_shred_opt,
+                             uint64_t *out_total_events_opt) {
+    if (out_elapsed_ns_opt)   *out_elapsed_ns_opt   = 0ULL;
+    if (out_did_shred_opt)    *out_did_shred_opt    = false;
+    if (out_total_events_opt) *out_total_events_opt = 0ULL;
     if (!srv) return -1;
     char clean_reason[32];
     v42_sanitize_reason(reason, clean_reason);
 
     pthread_mutex_lock(&srv->aead_mu);
-    uint64_t elapsed_ns = 0ULL;
-    int rc = 0;
-    if (srv->kv_aead) {
-        if (!q4_kv_aead_session_is_shredded(srv->kv_aead)) {
-            int src = q4_kv_aead_session_shred(srv->kv_aead);
-            q4_kv_aead_stats_t ast;
-            q4_kv_aead_session_get_stats(srv->kv_aead, &ast);
-            elapsed_ns = ast.shred_elapsed_ns;
-            srv->kv_aead_shred_events++;
-            srv->kv_aead_last_shred_ns = elapsed_ns;
-            memcpy(srv->kv_aead_last_shred_reason, clean_reason, sizeof(clean_reason));
-            if (src != Q4_AEAD_OK) rc = -1;
-        } else {
-            elapsed_ns = srv->kv_aead_last_shred_ns;
-        }
-        if (rearm_fresh_session && srv->v42_cfg.kv_aead_enabled) {
-            q4_kv_aead_session_destroy(srv->kv_aead);
-            srv->kv_aead = q4_kv_aead_session_create();
-        }
-    }
+    q4_kv_aead_box_t *box_ref = srv->kv_aead_box ? q4_kv_aead_box_retain(srv->kv_aead_box) : NULL;
     pthread_mutex_unlock(&srv->aead_mu);
-    if (out_elapsed_ns_opt) *out_elapsed_ns_opt = elapsed_ns;
-    return rc;
+
+    if (!box_ref) return 0;
+    int src = q4_kv_aead_box_shred(box_ref, clean_reason, rearm_fresh_session,
+                                   out_elapsed_ns_opt, out_did_shred_opt, out_total_events_opt);
+    q4_kv_aead_box_release(box_ref);
+    return (src == Q4_AEAD_OK) ? 0 : -1;
+}
+
+int q4_http_shred_kv_aead(q4_http_server_t *srv,
+                          const char *reason,
+                          bool rearm_fresh_session,
+                          uint64_t *out_elapsed_ns_opt) {
+    return q4_http_shred_kv_aead_ex(srv, reason, rearm_fresh_session,
+                                    out_elapsed_ns_opt, NULL, NULL);
+}
+
+struct q4_kv_aead_box *q4_http_get_kv_aead_box(q4_http_server_t *srv) {
+    if (!srv) return NULL;
+    pthread_mutex_lock(&srv->aead_mu);
+    q4_kv_aead_box_t *b = srv->kv_aead_box;
+    pthread_mutex_unlock(&srv->aead_mu);
+    return b;
 }
 
 q4_kv_aead_session_t *q4_http_get_kv_aead(q4_http_server_t *srv) {
     if (!srv) return NULL;
     pthread_mutex_lock(&srv->aead_mu);
-    q4_kv_aead_session_t *s = srv->kv_aead;
+    q4_kv_aead_box_t *b = srv->kv_aead_box;
     pthread_mutex_unlock(&srv->aead_mu);
-    return s;
+    return q4_kv_aead_box_peek_session(b);
 }
 
 /* Execute elastic shrink while caller holds srv->gen_mu (strict order: gen_mu -> eng_rwlock). */
@@ -6190,15 +6205,10 @@ static void conn_handle_client(q4_http_server_t *srv, int fd) {
         uint64_t kv_aead_shred_events = 0ULL;
         if (trim_level == Q4_TRIM_CRITICAL || req_shred_aead) {
             const char *sreason = req_shred_reason[0] ? req_shred_reason : "trim_critical";
-            pthread_mutex_lock(&srv->aead_mu);
-            const uint64_t events_before = srv->kv_aead_shred_events;
-            pthread_mutex_unlock(&srv->aead_mu);
-            if (q4_http_shred_kv_aead(srv, sreason, true, &kv_aead_shred_ns) == 0) {
-                pthread_mutex_lock(&srv->aead_mu);
-                kv_aead_shred_events = srv->kv_aead_shred_events;
-                kv_aead_shredded = (kv_aead_shred_events > events_before);
-                pthread_mutex_unlock(&srv->aead_mu);
-            }
+            (void)q4_http_shred_kv_aead_ex(srv, sreason, true,
+                                           &kv_aead_shred_ns,
+                                           &kv_aead_shredded,
+                                           &kv_aead_shred_events);
         }
         tr.elapsed_ms = (double)(q4_now_ns() - t0_trim) * 1e-6;
         char tjson[640];
@@ -6904,7 +6914,6 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     pthread_cond_init(&srv->conn_cv, NULL);
     pthread_mutex_init(&srv->deferred_shrink_mu, NULL);
     pthread_mutex_init(&srv->aead_mu, NULL);
-    memcpy(srv->kv_aead_last_shred_reason, "none", 5u);
     srv->active_conns = 0u;
     atomic_init(&srv->stop, false);
     atomic_init(&srv->suspended, false);
@@ -6941,6 +6950,27 @@ q4_http_server_t *q4_http_start(q4_engine_t *eng, const q4_http_config_t *cfg) {
     {
         q4_http_v42_bridge_cfg_t bcfg;
         q4_http_v42_bridge_cfg_from_env(&bcfg);
+        bcfg.no_dmabuf_sync = q4_engine_no_dmabuf_sync(eng);
+        /* Preserve explicit engine HKV policy when Q4_HKV_* env overrides are unset. */
+        const char *e_ri = getenv("Q4_HKV_REFRESH_INTERVAL");
+        const char *e_st = getenv("Q4_HKV_STAGGER");
+        const char *e_dt = getenv("Q4_HKV_DRIFT_TAU");
+        const char *e_16 = getenv("Q4_HKV_ALLOW_RI16");
+        if ((!e_ri || !e_ri[0]) && (!e_st || !e_st[0]) &&
+            (!e_dt || !e_dt[0]) && (!e_16 || !e_16[0])) {
+            q4_engine_get_hkv_policy(eng,
+                                     &bcfg.hkv_refresh_interval,
+                                     &bcfg.hkv_stagger,
+                                     &bcfg.hkv_drift_tau,
+                                     &bcfg.hkv_allow_ri16);
+        }
+        /* Share any AEAD box already created on eng (or create & attach a shared one). */
+        q4_kv_aead_box_t *eng_box = q4_engine_get_kv_aead_box(eng);
+        if (eng_box) {
+            srv->kv_aead_box = q4_kv_aead_box_retain(eng_box);
+        } else {
+            srv->kv_aead_box = q4_kv_aead_box_create(bcfg.kv_aead_enabled);
+        }
         q4_http_apply_v42_bridge_cfg(srv, &bcfg);
     }
     snprintf(srv->host_copy, sizeof(srv->host_copy), "%s",
@@ -7332,6 +7362,13 @@ int q4_http_rebind_engine(q4_http_server_t *srv, q4_engine_t *new_eng) {
         atomic_store_explicit(&srv->owner_epoch, q4_engine_get_owner_epoch(new_eng), memory_order_release);
         atomic_store_explicit(&srv->release_proof_bits, 0u, memory_order_release);
         atomic_store_explicit(&srv->release_proof_epoch, 0ULL, memory_order_release);
+        pthread_mutex_lock(&srv->aead_mu);
+        q4_kv_aead_box_t *box_ref = srv->kv_aead_box ? q4_kv_aead_box_retain(srv->kv_aead_box) : NULL;
+        pthread_mutex_unlock(&srv->aead_mu);
+        if (box_ref) {
+            q4_engine_attach_kv_aead_box(new_eng, box_ref);
+            q4_kv_aead_box_release(box_ref);
+        }
     }
     pthread_rwlock_unlock(&srv->eng_rwlock);
     if (srv->v8_orch) {
@@ -7479,7 +7516,16 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
     const uint32_t rp_bits = srv
         ? atomic_load_explicit(&srv->release_proof_bits, memory_order_acquire)
         : 0u;
-    char nums[1024];
+    double fastrpc_rtt_ms = 0.0;
+    double fastrpc_p95_ms = 0.0;
+    if (live_eng) {
+        q4_engine_get_fastrpc_rtt_ms(live_eng, &fastrpc_rtt_ms, &fastrpc_p95_ms);
+    }
+    const q4_adpf_hint_t *eff_adpf = (srv && srv->adpf)
+        ? srv->adpf
+        : (live_eng ? q4_engine_get_adpf(live_eng) : NULL);
+    const bool adpf_active = (eff_adpf != NULL && q4_adpf_hint_is_session_open(eff_adpf));
+    char nums[1152];
     snprintf(nums, sizeof(nums),
              ",\"port\":%u,\"busy\":%s,\"prewarm_active\":%s,\"vision\":%s,\"ple_cache_mb\":%.1f,"
              "\"mem_total_mb\":%.1f,\"mem_avail_mb\":%.1f,\"swap_total_mb\":%.1f,"
@@ -7490,6 +7536,7 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
              "\"release_proof\":{\"owner_epoch\":%llu,\"vtcm_released\":%s,"
              "\"hmx_released\":%s,\"vulkan_destroyed\":%s,\"dmabuf_slabs_freed\":%s},"
              "\"last_write_tps\":%.2f,\"last_read_tps\":%.2f,\"last_zero_miss_tps\":%.2f,"
+             "\"fastrpc_rtt_ms\":%.3f,\"fastrpc_p95_ms\":%.3f,\"adpf_active\":%s,"
              "\"engram_odirect\":%s,\"dsp_available\":%s,\"error_msg\":",
              (unsigned)ls.port,
              busy ? "true" : "false",
@@ -7516,45 +7563,86 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
              ht.write_tok_s,
              ht.read_tok_s,
              ht.zero_miss_tok_s,
+             fastrpc_rtt_ms,
+             fastrpc_p95_ms,
+             adpf_active ? "true" : "false",
              engram_od ? "true" : "false",
              dsp_avail ? "true" : "false");
     sbuf_puts(&b, nums);
     sbuf_json_str(&b, err_s, strlen(err_s));
 
-    /* v4.2 [M2]: Emit live [q4:perf] fast-path telemetry ("q4_perf_line" + structured "q4_perf"),
-     * HorizonKV v0.5.1 policy ("hkv_policy"), and PII-free AEAD crypto-shred status ("kv_aead")
-     * matching Android V42KvAeadAndPerfControls.kt 1:1. */
+    /* v4.2 [M2] + #326: Emit live [q4:perf] fast-path telemetry ("q4_perf_line" + structured "q4_perf"),
+     * engine's ACTUAL effective HorizonKV v0.5.1 policy ("hkv_policy"), and PII-free wired AEAD
+     * crypto-shred telemetry ("kv_aead") matching Android V42KvAeadAndPerfControls.kt 1:1. */
     q4_http_v42_bridge_cfg_t v42_snap;
     q4_http_v42_bridge_cfg_default(&v42_snap);
     uint32_t hkv_peak_layers = q4_hkv_stagger_max_concurrent_layers(
         Q4_FA_QSA_LAYERS, v42_snap.hkv_refresh_interval, v42_snap.hkv_stagger);
     bool aead_shredded = !v42_snap.kv_aead_enabled;
+    bool aead_wired    = false;
     uint32_t aead_epoch = 0u;
     uint64_t aead_shred_events = 0ULL;
     uint64_t aead_last_shred_ns = 0ULL;
+    uint64_t aead_sealed_files = 0ULL;
+    uint64_t aead_opened_files = 0ULL;
+    uint64_t aead_shred_rejected = 0ULL;
     char aead_reason[32];
     memcpy(aead_reason, "none", 5u);
     q4_aead_backend_t aead_backend = q4_kv_aead_default_backend();
-    const bool aead_hw_crypto = q4_kv_aead_hw_crypto_available();
+    bool aead_hw_crypto = q4_kv_aead_hw_crypto_available();
 
     if (srv) {
         q4_http_server_t *msrv = (q4_http_server_t *)srv;
         pthread_mutex_lock(&msrv->aead_mu);
-        v42_snap           = srv->v42_cfg;
-        hkv_peak_layers    = srv->hkv_sched.stats.theoretical_stagger_peak;
-        aead_shred_events  = srv->kv_aead_shred_events;
-        aead_last_shred_ns = srv->kv_aead_last_shred_ns;
-        memcpy(aead_reason, srv->kv_aead_last_shred_reason, sizeof(aead_reason));
-        if (srv->kv_aead) {
-            q4_kv_aead_stats_t ast;
-            q4_kv_aead_session_get_stats(srv->kv_aead, &ast);
-            aead_shredded = ast.shredded;
-            aead_epoch    = ast.session_epoch;
-            aead_backend  = ast.active_backend;
+        v42_snap        = srv->v42_cfg;
+        hkv_peak_layers = srv->hkv_sched.stats.theoretical_stagger_peak;
+        q4_kv_aead_box_t *box_ref = srv->kv_aead_box ? q4_kv_aead_box_retain(srv->kv_aead_box) : NULL;
+        pthread_mutex_unlock(&msrv->aead_mu);
+        if (box_ref) {
+            q4_kv_aead_box_snapshot_t bsnap;
+            q4_kv_aead_box_get_snapshot(box_ref, &bsnap);
+            aead_wired          = true;
+            aead_shredded       = bsnap.shredded;
+            aead_epoch          = bsnap.session_epoch;
+            aead_backend        = bsnap.backend;
+            aead_hw_crypto      = bsnap.hw_crypto;
+            aead_shred_events   = bsnap.shred_events;
+            aead_last_shred_ns  = bsnap.last_shred_ns;
+            aead_sealed_files   = bsnap.sealed_files;
+            aead_opened_files   = bsnap.opened_files;
+            aead_shred_rejected = bsnap.shred_rejected_opens;
+            memcpy(aead_reason, bsnap.last_shred_reason, sizeof(aead_reason));
+            q4_kv_aead_box_release(box_ref);
         } else {
             aead_shredded = true;
         }
-        pthread_mutex_unlock(&msrv->aead_mu);
+    }
+
+    if (live_eng) {
+        /* Always report engine's ACTUAL effective HKV policy & real no_dmabuf_sync flag! */
+        q4_engine_get_hkv_policy(live_eng,
+                                 &v42_snap.hkv_refresh_interval,
+                                 &v42_snap.hkv_stagger,
+                                 &v42_snap.hkv_drift_tau,
+                                 &v42_snap.hkv_allow_ri16);
+        hkv_peak_layers = q4_hkv_stagger_max_concurrent_layers(
+            Q4_FA_QSA_LAYERS, v42_snap.hkv_refresh_interval, v42_snap.hkv_stagger);
+        v42_snap.no_dmabuf_sync = q4_engine_no_dmabuf_sync(live_eng);
+        if (!aead_wired && q4_engine_get_kv_aead_box(live_eng) != NULL) {
+            q4_kv_aead_box_snapshot_t bsnap;
+            q4_kv_aead_box_get_snapshot(q4_engine_get_kv_aead_box(live_eng), &bsnap);
+            aead_wired          = true;
+            aead_shredded       = bsnap.shredded;
+            aead_epoch          = bsnap.session_epoch;
+            aead_backend        = bsnap.backend;
+            aead_hw_crypto      = bsnap.hw_crypto;
+            aead_shred_events   = bsnap.shred_events;
+            aead_last_shred_ns  = bsnap.last_shred_ns;
+            aead_sealed_files   = bsnap.sealed_files;
+            aead_opened_files   = bsnap.opened_files;
+            aead_shred_rejected = bsnap.shred_rejected_opens;
+            memcpy(aead_reason, bsnap.last_shred_reason, sizeof(aead_reason));
+        }
     }
 
     char perf_line[512];
@@ -7596,14 +7684,9 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
         q4_perf_state_set(&ps, Q4_PERF_PDLRU_GSP,
                           (mt.ace_gsp_loaded || mt.pdlru_promotions > 0ULL || mt.ace_experts_skipped > 0ULL)
                               ? Q4_PERF_ON : Q4_PERF_OFF_NOT_APPLICABLE);
-        uint64_t scalar_fb = 0ULL;
-        q4_expert_cache_t *ec = q4_engine_ecache(live_eng);
-        if (ec && !is_cpu_ref) {
-            q4_expert_cache_stats_t ecs;
-            q4_ecache_get_stats(ec, &ecs);
-            scalar_fb = ecs.t2_scalar_fallback_calls;
-        }
-        q4_perf_state_record_anomalies(&ps, scalar_fb, 0ULL, 0ULL, 0ULL);
+        uint64_t scalar_fb = 0ULL, tile32_fb = 0ULL, rot_rej = 0ULL, dmabuf_fb = 0ULL;
+        q4_engine_get_perf_anomalies(live_eng, &scalar_fb, &tile32_fb, &rot_rej, &dmabuf_fb);
+        q4_perf_state_record_anomalies(&ps, scalar_fb, tile32_fb, rot_rej, dmabuf_fb);
         perf_warn = q4_perf_state_has_unexpected_slowpath(&ps);
         char base_line[448];
         (void)q4_perf_state_format_line(&ps, base_line, sizeof(base_line));
@@ -7670,7 +7753,16 @@ int q4_http_format_telemetry_json(const q4_http_server_t *srv,
              (unsigned long long)aead_last_shred_ns);
     sbuf_puts(&b, v42_tail);
     sbuf_json_str(&b, aead_reason, strlen(aead_reason));
-    sbuf_puts(&b, "}}");
+    char aead_extra[224];
+    const bool aead_active = (aead_wired && v42_snap.kv_aead_enabled && !aead_shredded);
+    snprintf(aead_extra, sizeof(aead_extra),
+             ",\"wired\":%s,\"active\":%s,\"sealed_files\":%llu,\"opened_files\":%llu,\"shred_rejected_opens\":%llu}}",
+             aead_wired ? "true" : "false",
+             aead_active ? "true" : "false",
+             (unsigned long long)aead_sealed_files,
+             (unsigned long long)aead_opened_files,
+             (unsigned long long)aead_shred_rejected);
+    sbuf_puts(&b, aead_extra);
 
     if (!b.data || b.len >= cap) {
         sbuf_free(&b);
@@ -7708,12 +7800,13 @@ void q4_http_destroy(q4_http_server_t *srv) {
     srv->vis_cache = NULL;
     q4_agent_pool_destroy(srv->agent_pool);
     srv->agent_pool = NULL;
-    if (srv->kv_aead) {
+    if (srv->kv_aead_box) {
         (void)q4_http_shred_kv_aead(srv, "http_destroy", false, NULL);
         pthread_mutex_lock(&srv->aead_mu);
-        q4_kv_aead_session_destroy(srv->kv_aead);
-        srv->kv_aead = NULL;
+        q4_kv_aead_box_t *b = srv->kv_aead_box;
+        srv->kv_aead_box = NULL;
         pthread_mutex_unlock(&srv->aead_mu);
+        q4_kv_aead_box_release(b);
     }
     pthread_rwlock_destroy(&srv->eng_rwlock);
     pthread_mutex_destroy(&srv->aead_mu);

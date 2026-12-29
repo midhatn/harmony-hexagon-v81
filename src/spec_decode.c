@@ -3533,16 +3533,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                           akind != (uint8_t)Q4_PC_ANCHOR_COARSE &&
                                           pos > pc_restored_pos &&
                                           (pos - pc_restored_pos) < 64u);
-                    bool skip_resave_delta = !q4_prefix_should_resave_disk(pos, pc_restored_pos, akind);
-                    if (skip_resave_delta) {
-                        q4_prefix_cache_note_resave_delta_skip(pc);
-                    } else if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
+                    if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
                         q4_prefix_state_t snap;
                         if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
                             snap.has_rng = true;
                             memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state));
-                            (void)q4_prefix_cache_save_move(pc, prompt_ids, pos,
-                                                            (q4_pc_anchor_kind_t)akind, &snap);
+                            (void)q4_prefix_cache_save_move_ex(pc, prompt_ids, pos,
+                                                               (q4_pc_anchor_kind_t)akind, &snap,
+                                                               pc_restored_pos, multi_turn_think_cont);
                         }
                     }
                     if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u &&
@@ -3707,16 +3705,14 @@ q4_finish_reason_t q4_generate(q4_engine_t *eng,
                                   akind != (uint8_t)Q4_PC_ANCHOR_COARSE &&
                                   pos > pc_restored_pos &&
                                   (pos - pc_restored_pos) < 64u);
-            bool skip_resave_delta = !q4_prefix_should_resave_disk(pos, pc_restored_pos, akind);
-            if (skip_resave_delta) {
-                q4_prefix_cache_note_resave_delta_skip(pc);
-            } else if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
+            if (!tiny_post_hit && !q4_prefix_cache_has_exact(pc, prompt_ids, pos)) {
                 q4_prefix_state_t snap;
                 if (q4_engine_export_state(eng, prompt_ids, pos, &snap) == 0) {
                     snap.has_rng = true;
                     memcpy(snap.rng_state, rng.s, sizeof(snap.rng_state)); /* B11 */
-                    (void)q4_prefix_cache_save_move(pc, prompt_ids, pos,
-                                                    (q4_pc_anchor_kind_t)akind, &snap);
+                    (void)q4_prefix_cache_save_move_ex(pc, prompt_ids, pos,
+                                                       (q4_pc_anchor_kind_t)akind, &snap,
+                                                       pc_restored_pos, multi_turn_think_cont);
                 }
             }
             if (q4_engine_supports_q4pc_slot(eng) && pos >= 64u &&
