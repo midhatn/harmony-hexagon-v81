@@ -485,6 +485,10 @@ typedef struct q4_img_svd_accum_a_4x64_arg_s {
 
 void q4_img_hvx_svd_proj_b_4x4_v81(const q4_img_svd_proj_b_4x4_arg_t *arg);
 void q4_img_hvx_svd_accum_a_4x64_v81(const q4_img_svd_accum_a_4x64_arg_t *arg);
+void q4_img_hvx_cv2_w4_prep_meta64_v81(const void *meta_256b,
+                                       void *bias_1k_vtcm,
+                                       float *sc_64_ddr,
+                                       float scale_base);
 void q4_img_hvx_qk_rmsnorm_hd128_f32_v81(float *x_inout, const float *w_128,
                                          uint32_t n_heads, float eps, uint32_t plus_one);
 void q4_img_hvx_kblk_center_quant_s8_v81(const float *k_base, uint32_t k_stride_b,

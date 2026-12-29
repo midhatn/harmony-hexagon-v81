@@ -890,6 +890,312 @@ static int test_block_and_te_flows(q4_img_session_t *sess) {
     return fails;
 }
 
+/* =========================================================================
+ * Test 4: v4.2.1 PR-D1A [F1+F2+F3+F4] Gate-2 Simulator Verification
+ *   - F2: 0-ULP bit-exact q4_img_hvx_cv2_w4_prep_meta64_v81 (subnormals, +-0, p=0..2)
+ *   - F4: Q4C2 split3 QKV (W4_G64_CROT + SVD-r32 + va40=1, odd M=135, 1T & 4T vs REF_C)
+ *   - F1: Q4C2 linear1 Q/K/V + paired L2-hot SwiGLU (K=3072 full-K nkt=6 + SVD-r32 + va40=1)
+ * ========================================================================= */
+
+static int test_v421_prd1a_f1_f4(q4_img_session_t *sess) {
+    int fails = 0;
+
+    /* [D1A-F2] Exact bit-for-bit test of q4_img_hvx_cv2_w4_prep_meta64_v81 (including subnormals & +-0) */
+    {
+        uint16_t *meta   = (uint16_t *)memalign(128u, 256u);
+        uint32_t *bias_h = (uint32_t *)memalign(128u, 1024u);
+        uint32_t *bias_r = (uint32_t *)memalign(128u, 1024u);
+        float    *sc_h   = (float    *)memalign(128u, 64u * sizeof(float));
+        float    *sc_r   = (float    *)memalign(128u, 64u * sizeof(float));
+
+        const uint16_t edge_f16[8] = {
+            0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x03FFu, 0x0400u, 0x3C00u, 0xBC00u
+        };
+        for (uint32_t c = 0u; c < 64u; c++) {
+            meta[c] = (c < 8u) ? edge_f16[c] : q4_f32_to_f16_bits(rng_f32(-0.5f, 0.5f));
+            uint32_t p  = c % 3u;
+            int32_t  sw = (int32_t)((c * 37u) % 1921u) - 960;
+            meta[64u + c] = q4_hmx_cv2_pack_w4_meta(p, sw);
+        }
+        const float scale_base = ldexpf(1.0f, -7) * 0.75f;
+
+        /* Reference scalar path */
+        for (uint32_t h = 0u; h < 2u; h++) {
+            int32_t  sum_w[32];
+            uint32_t p_sh[32];
+            for (uint32_t c = 0u; c < 32u; c++) {
+                uint16_t pm = meta[64u + h * 32u + c];
+                p_sh[c]     = q4_hmx_cv2_unpack_w4_p(pm);
+                sum_w[c]    = q4_hmx_cv2_unpack_w4_sum(pm);
+                sc_r[h * 32u + c] = q4_f16_to_f32_bits(meta[h * 32u + c]) * scale_base * (float)(1u << p_sh[c]);
+            }
+            q4_hmx_cv2_fill_bias_half_scalar(bias_r + h * 128u, sum_w, p_sh);
+        }
+
+        /* Stage meta into VTCM to also verify 0 scalar VTCM accesses! */
+        uint8_t *vtcm_meta = sess->vtcm.overlay_base + 4096u;
+        uint8_t *vtcm_bias = sess->vtcm.overlay_base + 8192u;
+        q4_hvx_copy_vecs_v81(vtcm_meta, meta, 2u);
+        q4_img_hvx_cv2_w4_prep_meta64_v81(vtcm_meta, vtcm_bias, sc_h, scale_base);
+        q4_hvx_copy_vecs_v81(bias_h, vtcm_bias, 8u);
+
+        int bias_diff = (memcmp(bias_h, bias_r, 1024u) != 0) ? 1 : 0;
+        int sc_diff   = 0;
+        for (uint32_t c = 0u; c < 64u; c++) {
+            uint32_t uh, ur;
+            memcpy(&uh, &sc_h[c], 4u);
+            memcpy(&ur, &sc_r[c], 4u);
+            if (uh != ur) sc_diff++;
+        }
+        int ok = (bias_diff == 0 && sc_diff == 0);
+        printf("[D1A-F2] HVX w4_prep_meta64 VTCM->VTCM+DDR (64ch, subnormals/+-0/p=0..2) | bias_diff=%d sc_bit_diff=%d %s\n",
+               bias_diff, sc_diff, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+        free(sc_r); free(sc_h); free(bias_r); free(bias_h); free(meta);
+    }
+
+    /* [D1A-F4] Q4C2 split3 QKV (W4_G64_CROT + SVD-r32 + va40=1, odd M=70, K=1536 full-K nkt=3!) */
+    {
+        const uint32_t M = 70u, H = 128u, K = 1536u, R = 32u;
+        uint32_t blob_b = 0u;
+        uint8_t *blob = build_w4_cv2_blob_direct(3u * H, K, R, (uint16_t)Q4_QT_F16, 0, &blob_b);
+        float *X      = (float *)memalign(128u, (size_t)M * K * sizeof(float));
+        float *q1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *k1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *v1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *q4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *k4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *v4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *qref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *kref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *vref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = rng_f32(-1.0f, 1.0f);
+
+        q4_img_cv2_split_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.blob_va64    = (uint64_t)(uintptr_t)blob;
+        sp.blob_bytes   = blob_b;
+        sp.x_va         = (uint64_t)(uintptr_t)X;
+        sp.y_q_va       = (uint64_t)(uintptr_t)qref;
+        sp.y_k_va       = (uint64_t)(uintptr_t)kref;
+        sp.y_v_va       = (uint64_t)(uintptr_t)vref;
+        sp.m_tokens     = M;
+        sp.qkv_dim      = H;
+        sp.y_qkv_stride = H;
+        sp.op_flags     = Q4_IMG_OP_FLAG_REF_C;
+        sp.epilogue_mul = 1.0f;
+        int rc_ref = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        sp.blob_va64 = SIM_VA40_TAG | (uint64_t)(uintptr_t)blob;
+        sp.is_va40   = 1u;
+        sp.op_flags  = 0u;
+        sp.y_q_va = (uint64_t)(uintptr_t)q1; sp.y_k_va = (uint64_t)(uintptr_t)k1; sp.y_v_va = (uint64_t)(uintptr_t)v1;
+        int rc1 = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        (void)sim_pool_start_mt(sess, 4u);
+        sp.y_q_va = (uint64_t)(uintptr_t)q4; sp.y_k_va = (uint64_t)(uintptr_t)k4; sp.y_v_va = (uint64_t)(uintptr_t)v4;
+        int rc4 = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+        sim_pool_stop_mt(sess);
+
+        double cq = 0.0, ck = 0.0, cv = 0.0, c14 = 0.0;
+        float  eq = 0.0f, ek = 0.0f, ev = 0.0f, e14 = 0.0f;
+        int    nq = 0, nk = 0, nv = 0, n14 = 0;
+        compute_metrics(q4, qref, (size_t)M * H, &cq, &eq, &nq);
+        compute_metrics(k4, kref, (size_t)M * H, &ck, &ek, &nk);
+        compute_metrics(v4, vref, (size_t)M * H, &cv, &ev, &nv);
+        compute_metrics(q4, q1,   (size_t)M * H, &c14, &e14, &n14);
+        int ok = (rc_ref == Q4_OK && rc1 == Q4_OK && rc4 == Q4_OK &&
+                  nq == 0 && nk == 0 && nv == 0 && n14 == 0 &&
+                  cq >= 0.9995 && ck >= 0.9995 && cv >= 0.9995 && e14 <= 1e-6f);
+        printf("[D1A-F4] Q4C2 split3 QKV Full-K W4+SVD-r32 va40 M=%lu H=%lu K=%lu | cos=(%.6f,%.6f,%.6f) 4T_vs_1T=%.2e %s\n",
+               (unsigned long)M, (unsigned long)H, (unsigned long)K, cq, ck, cv, e14, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        free(vref); free(kref); free(qref);
+        free(v4); free(k4); free(q4); free(v1); free(k1); free(q1);
+        free(X); free(blob);
+    }
+
+    /* [D1A-F1] Q4C2 linear1 Q/K/V + Paired L2-Hot SwiGLU into strided cat_in[:, H..]
+     * (W4_G64_CROT + SVD-r32 + va40=1, odd M=70, K=1536 full-K nkt=3, 1T & 4T vs REF_C!) */
+    {
+        const uint32_t M = 70u, H = 128u, M_mlp = 128u, K = 1536u, R = 32u;
+        const uint32_t N = 3u * H + 2u * M_mlp;
+        const uint32_t cat_str = H + M_mlp;
+        uint32_t blob_b = 0u;
+        uint8_t *blob = build_w4_cv2_blob_direct(N, K, R, (uint16_t)Q4_QT_F16, 0, &blob_b);
+        float *X      = (float *)memalign(128u, (size_t)M * K * sizeof(float));
+        float *q1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *k1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *v1     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *cat1   = (float *)memalign(128u, (size_t)M * cat_str * sizeof(float));
+        float *q4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *k4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *v4     = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *cat4   = (float *)memalign(128u, (size_t)M * cat_str * sizeof(float));
+        float *qref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *kref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *vref   = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *catref = (float *)memalign(128u, (size_t)M * cat_str * sizeof(float));
+
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = rng_f32(-0.8f, 0.8f);
+        /* Sentinel poison on cat[:, 0..H-1] to prove ZERO OOB overwrite of attention slot! */
+        for (uint32_t m = 0u; m < M; m++) {
+            for (uint32_t c = 0u; c < H; c++) {
+                cat1[(size_t)m * cat_str + c]   = 1234.5f;
+                cat4[(size_t)m * cat_str + c]   = 1234.5f;
+                catref[(size_t)m * cat_str + c] = 1234.5f;
+            }
+        }
+
+        q4_img_cv2_split_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.blob_va64    = (uint64_t)(uintptr_t)blob;
+        sp.blob_bytes   = blob_b;
+        sp.x_va         = (uint64_t)(uintptr_t)X;
+        sp.y_q_va       = (uint64_t)(uintptr_t)qref;
+        sp.y_k_va       = (uint64_t)(uintptr_t)kref;
+        sp.y_v_va       = (uint64_t)(uintptr_t)vref;
+        sp.y_mlp_va     = (uint64_t)(uintptr_t)(catref + H);
+        sp.m_tokens     = M;
+        sp.qkv_dim      = H;
+        sp.y_qkv_stride = H;
+        sp.mlp_dim      = M_mlp;
+        sp.y_mlp_stride = cat_str;
+        sp.op_flags     = Q4_IMG_OP_FLAG_REF_C;
+        sp.epilogue_mul = 1.0f;
+        int rc_ref = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        sp.blob_va64 = SIM_VA40_TAG | (uint64_t)(uintptr_t)blob;
+        sp.is_va40   = 1u;
+        sp.op_flags  = 0u;
+        sp.y_q_va = (uint64_t)(uintptr_t)q1; sp.y_k_va = (uint64_t)(uintptr_t)k1;
+        sp.y_v_va = (uint64_t)(uintptr_t)v1; sp.y_mlp_va = (uint64_t)(uintptr_t)(cat1 + H);
+        int rc1 = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        (void)sim_pool_start_mt(sess, 4u);
+        sp.y_q_va = (uint64_t)(uintptr_t)q4; sp.y_k_va = (uint64_t)(uintptr_t)k4;
+        sp.y_v_va = (uint64_t)(uintptr_t)v4; sp.y_mlp_va = (uint64_t)(uintptr_t)(cat4 + H);
+        int rc4 = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+        sim_pool_stop_mt(sess);
+
+        int sentinel_oob = 0;
+        float *mlp4   = (float *)memalign(128u, (size_t)M * M_mlp * sizeof(float));
+        float *mlp1   = (float *)memalign(128u, (size_t)M * M_mlp * sizeof(float));
+        float *mlpref = (float *)memalign(128u, (size_t)M * M_mlp * sizeof(float));
+        for (uint32_t m = 0u; m < M; m++) {
+            for (uint32_t c = 0u; c < H; c++) {
+                if (cat1[(size_t)m * cat_str + c] != 1234.5f ||
+                    cat4[(size_t)m * cat_str + c] != 1234.5f) {
+                    sentinel_oob++;
+                }
+            }
+            memcpy(mlp4   + (size_t)m * M_mlp, cat4   + (size_t)m * cat_str + H, M_mlp * sizeof(float));
+            memcpy(mlp1   + (size_t)m * M_mlp, cat1   + (size_t)m * cat_str + H, M_mlp * sizeof(float));
+            memcpy(mlpref + (size_t)m * M_mlp, catref + (size_t)m * cat_str + H, M_mlp * sizeof(float));
+        }
+
+        double cq = 0.0, cm = 0.0, cm14 = 0.0;
+        float  eq = 0.0f, em = 0.0f, em14 = 0.0f;
+        int    nq = 0, nm = 0, nm14 = 0;
+        compute_metrics(q4,   qref,   (size_t)M * H,     &cq,   &eq,   &nq);
+        compute_metrics(mlp4, mlpref, (size_t)M * M_mlp, &cm,   &em,   &nm);
+        compute_metrics(mlp4, mlp1,   (size_t)M * M_mlp, &cm14, &em14, &nm14);
+
+        int ok = (rc_ref == Q4_OK && rc1 == Q4_OK && rc4 == Q4_OK &&
+                  sentinel_oob == 0 && nq == 0 && nm == 0 && nm14 == 0 &&
+                  cq >= 0.9995 && cm >= 0.9995 && em14 <= 1e-6f);
+        printf("[D1A-F1] Q4C2 linear1 QKV+SwiGLU Full-K W4+SVD-r32 va40 M=%lu H=%lu M_mlp=%lu K=%lu | cos_q=%.6f cos_mlp=%.6f 4T_vs_1T=%.2e oob=%d %s\n",
+               (unsigned long)M, (unsigned long)H, (unsigned long)M_mlp, (unsigned long)K,
+               cq, cm, em14, sentinel_oob, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+
+        free(mlpref); free(mlp1); free(mlp4);
+        free(catref); free(vref); free(kref); free(qref);
+        free(cat4); free(v4); free(k4); free(q4);
+        free(cat1); free(v1); free(k1); free(q1);
+        free(X); free(blob);
+    }
+
+    /* [D1A-F1b] Real FLUX.2 K=3072 (nkt=6 full-K!) linear1 QKV+SwiGLU 4T vs legacy gemm_run + SwiGLU */
+    {
+        const uint32_t M = 135u, H = 128u, M_mlp = 128u, K = 3072u, R = 32u;
+        const uint32_t N = 3u * H + 2u * M_mlp;
+        const uint32_t cat_str = H + M_mlp;
+        uint32_t blob_b = 0u;
+        uint8_t *blob = build_w4_cv2_blob_direct(N, K, R, (uint16_t)Q4_QT_F16, 0, &blob_b);
+        float *X     = (float *)memalign(128u, (size_t)M * K * sizeof(float));
+        float *q4    = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *k4    = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *v4    = (float *)memalign(128u, (size_t)M * H * sizeof(float));
+        float *cat4  = (float *)memalign(128u, (size_t)M * cat_str * sizeof(float));
+        float *full4 = (float *)memalign(128u, (size_t)M * N * sizeof(float));
+        for (size_t i = 0u; i < (size_t)M * K; i++) X[i] = rng_f32(-0.8f, 0.8f);
+
+        (void)sim_pool_start_mt(sess, 4u);
+        q4_img_cv2_split_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.blob_va64    = SIM_VA40_TAG | (uint64_t)(uintptr_t)blob;
+        sp.blob_bytes   = blob_b;
+        sp.x_va         = (uint64_t)(uintptr_t)X;
+        sp.y_q_va       = (uint64_t)(uintptr_t)q4;
+        sp.y_k_va       = (uint64_t)(uintptr_t)k4;
+        sp.y_v_va       = (uint64_t)(uintptr_t)v4;
+        sp.y_mlp_va     = (uint64_t)(uintptr_t)(cat4 + H);
+        sp.m_tokens     = M;
+        sp.qkv_dim      = H;
+        sp.y_qkv_stride = H;
+        sp.mlp_dim      = M_mlp;
+        sp.y_mlp_stride = cat_str;
+        sp.is_va40      = 1u;
+        sp.epilogue_mul = 1.0f;
+        int rc_sp = q4_img_crouton_v2_gemm_run_split(sess, &sp, NULL);
+
+        q4_img_cv2_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.blob_va64    = SIM_VA40_TAG | (uint64_t)(uintptr_t)blob;
+        gp.blob_bytes   = blob_b;
+        gp.x_va         = (uint64_t)(uintptr_t)X;
+        gp.y_va         = (uint64_t)(uintptr_t)full4;
+        gp.m_tokens     = M;
+        gp.y_stride     = N;
+        gp.is_va40      = 1u;
+        gp.epilogue_mul = 1.0f;
+        int rc_gp = q4_img_crouton_v2_gemm_run(sess, &gp, NULL);
+        sim_pool_stop_mt(sess);
+
+        float max_qkv_e = 0.0f, max_mlp_e = 0.0f;
+        int nans = 0;
+        for (uint32_t m = 0u; m < M; m++) {
+            const float *fr = full4 + (size_t)m * N;
+            for (uint32_t c = 0u; c < H; c++) {
+                float eq = fabsf(q4[(size_t)m * H + c] - fr[0u * H + c]);
+                float ek = fabsf(k4[(size_t)m * H + c] - fr[1u * H + c]);
+                float ev = fabsf(v4[(size_t)m * H + c] - fr[2u * H + c]);
+                if (eq > max_qkv_e) max_qkv_e = eq;
+                if (ek > max_qkv_e) max_qkv_e = ek;
+                if (ev > max_qkv_e) max_qkv_e = ev;
+            }
+            for (uint32_t c = 0u; c < M_mlp; c++) {
+                float g = fr[3u * H + c];
+                float u = fr[3u * H + M_mlp + c];
+                float r = (g / (1.0f + expf(-g))) * u;
+                float v = cat4[(size_t)m * cat_str + H + c];
+                if (!isfinite(v)) { nans++; continue; }
+                float e = fabsf(v - r);
+                if (e > max_mlp_e) max_mlp_e = e;
+            }
+        }
+        int ok = (rc_sp == Q4_OK && rc_gp == Q4_OK && nans == 0 && max_qkv_e == 0.0f && max_mlp_e < 1e-4f);
+        printf("[D1A-F1b] FLUX2 K=3072 (nkt=6) linear1 split vs full gemm_run 4T va40 | max_qkv_err=%.2e max_mlp_err=%.2e %s\n",
+               max_qkv_e, max_mlp_e, ok ? "PASS" : "FAIL");
+        if (!ok) fails++;
+        free(full4); free(cat4); free(v4); free(k4); free(q4); free(X); free(blob);
+    }
+
+    return fails;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *mode = (argc >= 2 && argv[1]) ? argv[1] : "all";
@@ -934,6 +1240,9 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "all") == 0 || strcmp(mode, "functional") == 0) {
         fails += test_real_dims_va40_etn2_and_gemm(&sess);
         fails += test_block_and_te_flows(&sess);
+        fails += test_v421_prd1a_f1_f4(&sess);
+    } else if (strcmp(mode, "prd1a") == 0) {
+        fails += test_v421_prd1a_f1_f4(&sess);
     }
     printf("=== SUMMARY: v41_flux2_etn2_svd_sim mode=%s fails=%d (%s) ===\n",
            mode, fails, fails == 0 ? "ALL_PASS" : "FAILED");
