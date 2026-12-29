@@ -5733,13 +5733,13 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
                                            ((uintptr_t)w_out->data >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
                         const int q_ddr = (((uintptr_t)ctx->buf_qkvz < (uintptr_t)vtcm_c->base) ||
                                            ((uintptr_t)ctx->buf_qkvz >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
-                        const int want_u = (!ctx->dma_busy_moe && dma_c && dma_c->udma_enabled) ? 1 : 0;
+                        const int want_u = (!ctx->dma_busy_moe && dma_c && dma_c->udma_enabled) ? 2 : 0;
                         if (w_ddr && q_ddr &&
                             q4_fitq_hmx_plan_vtcm_ex(&fvlay, (uintptr_t)vtcm_c->overlay_base,
                                                      vtcm_c->overlay_bytes, 4096u, 2u,
                                                      262144u, 65536u, 8192u, raw_sub_b, want_u)) {
                             fuse_fitq    = 1;
-                            clean_act_u8 = want_u;
+                            clean_act_u8 = (want_u != 0) ? 1 : 0;
                         }
                     }
 #else
@@ -5770,14 +5770,14 @@ static int q4_deltanet_hmx_pp_stream_run(q4_engine_ctx_t *ctx, uint32_t layer_id
                                            ((uintptr_t)w_out->data >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
                         const int q_ddr = (((uintptr_t)ctx->buf_qkvz < (uintptr_t)vtcm_c->base) ||
                                            ((uintptr_t)ctx->buf_qkvz >= (uintptr_t)(vtcm_c->base + vtcm_c->usable_size))) ? 1 : 0;
-                        const int want_u = (!ctx->dma_busy_moe && dma_c && dma_c->udma_enabled) ? 1 : 0;
+                        const int want_u = (!ctx->dma_busy_moe && dma_c && dma_c->udma_enabled) ? 2 : 0;
                         if (w_ddr && q_ddr &&
                             q4_fitq_hmx_plan_vtcm_ex(&fvlay, (uintptr_t)vtcm_c->overlay_base,
                                                      vtcm_c->overlay_bytes, 4096u, 2u,
                                                      262144u, 65536u, 8192u, raw_sub_b, want_u)) {
                             fuse_fitq    = 1;
                             fuse_fitq2   = 1;
-                            clean_act_u8 = want_u;
+                            clean_act_u8 = (want_u != 0) ? 1 : 0;
                         }
                     }
 #else

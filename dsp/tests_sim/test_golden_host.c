@@ -23826,6 +23826,285 @@ static int run_v42_dsp_hardening_299_303_unit(void) {
     return fails;
 }
 
+static int run_v421_dsp_wave_b1_unit(void) {
+    printf("\n=== [UNIT-62] v4.2.1 Wave B1 DSP Speedups (#2 VTCM uDMA, #3/#8a W2 Adaptive+Draft32, #1a FQ4 k8/W8A8-17, #9a Shared) ===\n");
+    int fails = 0;
+
+    /* B1-1 (#2): Exhaustive 2,048-offset 4 MiB TLB sweep of q4_fitq_hmx_plan_vtcm_ex
+     * across K=4096 FQ4/FQ5/FQ6 for B=8 W8A16 (want_udma=1, pin_act=1) & WS W8A8 (want_udma=2). */
+    {
+        const size_t ov_budget = 8096u * 1024u;
+        const uint32_t raw_b[3] = { 1024u * 1024u, 1280u * 1024u, 1536u * 1024u };
+        const char *cname[3]    = { "FQ4", "FQ5", "FQ6" };
+        const uint32_t min_u_b8[3]  = { 2048u, 1990u, 1600u };
+        const uint32_t min_u_ws1[3] = { 2048u, 2000u, 1700u };
+        int f_vtcm = 0;
+
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            uint32_t ok_b8 = 0u, u_b8 = 0u, inv_b8 = 0u;
+            uint32_t ok_ws = 0u, u_ws = 0u;
+            for (uint32_t step = 0u; step < 2048u; ++step) {
+                const uintptr_t bva = (uintptr_t)0x10000000u + (uintptr_t)step * 2048u;
+                q4_fitq_hmx_vtcm_layout_t L1, L0, Lw;
+                const int r1 = q4_fitq_hmx_plan_vtcm_ex(&L1, bva, ov_budget, 4096u, 1u,
+                                                        256u * 1024u, 32u * 1024u, 4096u, raw_b[ci], 1);
+                const int r0 = q4_fitq_hmx_plan_vtcm_ex(&L0, bva, ov_budget, 4096u, 1u,
+                                                        256u * 1024u, 32u * 1024u, 4096u, 0u, 0);
+                if (r1 && r0 &&
+                    u38_check_layout_ranges(&L1, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, raw_b[ci]) &&
+                    u38_check_layout_ranges(&L0, bva, ov_budget, 1u, 256u * 1024u, 2048u * 1024u, 32u * 1024u, 0u)) {
+                    ok_b8++;
+                    if (L1.use_udma) u_b8++;
+                    if (L1.off_act[0] == L0.off_act[0]) inv_b8++;
+                }
+                const int rw = q4_fitq_hmx_plan_vtcm_ex(&Lw, bva, ov_budget, 4096u, 2u,
+                                                        256u * 1024u, 64u * 1024u, 8192u, raw_b[ci], 2);
+                if (rw &&
+                    u38_check_layout_ranges(&Lw, bva, ov_budget, 2u, 256u * 1024u, 2048u * 1024u, 64u * 1024u, raw_b[ci])) {
+                    ok_ws++;
+                    if (Lw.use_udma) u_ws++;
+                }
+            }
+            const int c_ok = (ok_b8 == 2048u && inv_b8 == 2048u && u_b8 >= min_u_b8[ci] &&
+                              ok_ws == 2048u && u_ws >= min_u_ws1[ci]);
+            printf("  [%s] B1-1 #2 K=4096 %s: B8 valid=%u/2048 inv=%u udma=%u (>=%u); WS-c1 valid=%u udma=%u (>=%u)\n",
+                   c_ok ? "PASS" : "FAIL", cname[ci], ok_b8, inv_b8, u_b8, min_u_b8[ci], ok_ws, u_ws, min_u_ws1[ci]);
+            if (!c_ok) f_vtcm++;
+        }
+        fails += f_vtcm;
+    }
+
+    /* B1-2 (#3a/b + #8a): Single-scan W2 adaptive greedy LM-head (B=1 without VERIFY_NOMUT
+     * AND B=8 mixed accepted + forced-fallback rows) == 0-ULP bit-exact vs top_m=1024,
+     * plus draft-only w2_top_m=32 (use_df2_vband=1) check! */
+    {
+        uint32_t rng = 0x421B1002u;
+        const uint32_t V = 2048u, K = 256u;
+        uint32_t lm_bytes = 0u;
+        uint8_t *lm_blob = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4P5, V, K, 1u, 1u, 128u, 0, &rng, &lm_bytes);
+        float   *lm_f32  = (float *)aligned_alloc(128u, (size_t)V * K * sizeof(float));
+        uint8_t *w2_blob = (uint8_t *)aligned_alloc(128u, (q4_w2_lmhead_payload_bytes(V, K) + 127u) & ~(size_t)127u);
+        float   *x8      = (float *)aligned_alloc(128u, (size_t)8u * K * sizeof(float));
+        int f_lm = 0;
+        if (!lm_blob || !lm_f32 || !w2_blob || !x8) {
+            f_lm++;
+        } else {
+            q4_tensor_desc_t td_lm, td_w2;
+            memset(&td_lm, 0, sizeof(td_lm));
+            memset(&td_w2, 0, sizeof(td_w2));
+            td_lm.byte_size = lm_bytes;
+            td_lm.qtype = Q4_QT_HVX_FITQ2_FQ4P5; td_lm.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+            q4_tensor_view_t tv_lm = { lm_blob, &td_lm, {0}, K, V, 0, 0, Q4_QT_HVX_FITQ2_FQ4P5, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+            for (uint32_t r = 0u; r < V; ++r) {
+                (void)q4_dequant_row_ref(tv_lm.qtype, tv_lm.layout_mode, 0u, 0, lm_blob, tv_lm.plane_off,
+                                         r, K, lm_f32 + (size_t)r * K);
+            }
+            const size_t sc_off = q4_w2_lmhead_scales_off(V, K);
+            uint16_t *al = (uint16_t *)(w2_blob + sc_off);
+            for (uint32_t ti = 0u; ti < V / Q4_W2_TILE_ROWS; ++ti) {
+                q4_w2_lmhead_pack_tile128_ref(
+                    lm_f32 + (size_t)ti * Q4_W2_TILE_ROWS * K, K,
+                    w2_blob + (size_t)ti * q4_w2_lmhead_tile_bytes(K),
+                    al + (size_t)ti * Q4_W2_TILE_ROWS);
+            }
+            td_w2.byte_size = q4_w2_lmhead_payload_bytes(V, K);
+            td_w2.qtype = Q4_QT_HVX_W2_LMHEAD; td_w2.layout_mode = Q4_LAYOUT_HVX_TILE128_W2;
+            q4_tensor_view_t tv_w2 = { w2_blob, &td_w2, { 0u, (uint32_t)sc_off, 0u, 0u }, K, V, 0, 0, Q4_QT_HVX_W2_LMHEAD, 0, Q4_LAYOUT_HVX_TILE128_W2, 0 };
+
+            /* Rows 0..3: strongly peaked toward target rows (accepted at top_m=256).
+             * Rows 4..7: low-gap / flat noise (forces Pass-2 tail-only fallback [256..1023]!). */
+            const uint32_t peaked[4] = { 17u, 523u, 1189u, 1991u };
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) x8[(size_t)r * K + k] = lm_f32[(size_t)peaked[r] * K + k] * 6.0f;
+            }
+            for (uint32_t r = 4u; r < 8u; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    rng = rng * 1664525u + 1013904223u;
+                    x8[(size_t)r * K + k] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 0.02f;
+                }
+            }
+
+            q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+            hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 1u;
+            hdr.hidden_size = Q4_HIDDEN_SIZE; hdr.rms_norm_eps = 1e-6f;
+            q4_state_desc_t st; memset(&st, 0, sizeof(st));
+            st.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+            q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+            if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 16u) != Q4_OK) {
+                f_lm++;
+            } else {
+                ctx.global_t[Q4_TID_OUTPUT_LM_HEAD] = tv_lm;
+                ctx.global_t[Q4_TID_LM_HEAD_2BIT]   = tv_w2;
+
+                uint32_t am_full[8] = {0}, am_adp[8] = {0}, am_b1 = 0u, am_df[2] = {0};
+                float    av_full[8] = {0}, av_adp[8] = {0}, av_b1 = 0.0f;
+                uint32_t t16i[32]   = {0};
+                float    t16v[32]   = {0};
+                int rc_f  = q4_lm_head_shortlist_w2_batch_f32_v(&ctx, &tv_lm, &tv_w2, x8, 8u, 0u, 1024u,
+                                                                NULL, NULL, NULL, am_full, av_full, 0u, 0u, NULL, 0u);
+                int rc_a  = q4_lm_head_shortlist_w2_adaptive_greedy_f32(&ctx, &tv_lm, &tv_w2, x8, 8u, 0u,
+                                                                        256u, 1024u, am_adp, av_adp, 0u, 0u, NULL, 0u);
+                /* B=1 greedy WITHOUT Q4_STEP_FLAG_VERIFY_NOMUT (#3a) via q4_engine_lm_head_ex2 */
+                int rc_b1 = q4_engine_lm_head_ex2(&ctx, x8, 1u, Q4_STEP_FLAG_GREEDY_ARGMAX,
+                                                  NULL, &am_b1, &av_b1, NULL, NULL, NULL, 0);
+                /* Draft-only w2_top_m=32 (#8a) via use_df2_vband=1 */
+                int rc_df = q4_engine_lm_head_ex2(&ctx, x8, 2u, Q4_STEP_FLAG_LM_HEAD_SHORTLIST,
+                                                  NULL, am_df, NULL, t16i, t16v, NULL, 1);
+
+                int eq8 = (rc_f == Q4_OK && rc_a == Q4_OK);
+                for (uint32_t r = 0u; r < 8u && eq8; ++r) {
+                    if (am_adp[r] != am_full[r] || fabsf(av_adp[r] - av_full[r]) > 1e-6f) eq8 = 0;
+                }
+                int eq1 = (rc_b1 == Q4_OK && am_b1 == am_full[0] && fabsf(av_b1 - av_full[0]) <= 1e-6f);
+                int df_ok = (rc_df == Q4_OK && am_df[0] == am_full[0] && am_df[1] == am_full[1] &&
+                             t16i[0] == am_full[0] && t16i[16] == am_full[1] && t16v[0] >= t16v[15]);
+                printf("  [%s] B1-2 #3/#8a Single-Scan W2 Adaptive (B8 exact=%d, B1-no-VERIFY_NOMUT=%d, draft-top32=%d rc=%d am=%u/%u exp=%u/%u t16=%u/%u v0=%.3f v15=%.3f)\n",
+                       (eq8 && eq1 && df_ok) ? "PASS" : "FAIL", eq8, eq1, df_ok,
+                       rc_df, am_df[0], am_df[1], am_full[0], am_full[1], t16i[0], t16i[16], t16v[0], t16v[15]);
+                if (!eq8 || !eq1 || !df_ok) f_lm++;
+                q4_engine_destroy(&ctx);
+            }
+        }
+        free(lm_blob); free(lm_f32); free(w2_blob); free(x8);
+        fails += f_lm;
+    }
+
+    /* B1-3 (#1a): FITQ2 FQ4 blk128 B=8 wide-worker_dq path (splits>1 & splits==1) +
+     * paired FQ4+FQ4 B=8 + B=17 W8A8 cutoff parity vs REF_C! */
+    {
+        uint32_t rng = 0x421B1003u;
+        q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 1u;
+        hdr.hidden_size = Q4_HIDDEN_SIZE; hdr.rms_norm_eps = 1e-6f;
+        q4_state_desc_t st; memset(&st, 0, sizeof(st));
+        st.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+        q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+        int f_fq = 0;
+        if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 32u) != Q4_OK) {
+            f_fq++;
+        } else {
+            const uint32_t K = 512u, N0 = 512u, N1 = 1024u;
+            uint32_t b0 = 0u, b1 = 0u;
+            uint8_t *w0 = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, N0, K, 512u, 512u, 128u, 0, &rng, &b0);
+            uint8_t *w1 = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, N1, K, 512u, 512u, 128u, 0, &rng, &b1);
+            float *x17 = (float *)aligned_alloc(128u, (size_t)17u * K * sizeof(float));
+            float *y0_r = (float *)aligned_alloc(128u, (size_t)17u * N0 * sizeof(float));
+            float *y0_g = (float *)aligned_alloc(128u, (size_t)17u * N0 * sizeof(float));
+            float *y1_r = (float *)aligned_alloc(128u, (size_t)17u * N1 * sizeof(float));
+            float *y1_g = (float *)aligned_alloc(128u, (size_t)17u * N1 * sizeof(float));
+            if (!w0 || !w1 || !x17 || !y0_r || !y0_g || !y1_r || !y1_g) {
+                f_fq++;
+            } else {
+                for (uint32_t i = 0u; i < 17u * K; ++i) {
+                    rng = rng * 1664525u + 1013904223u;
+                    x17[i] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * 1.5f;
+                }
+                q4_tensor_desc_t td0, td1;
+                memset(&td0, 0, sizeof(td0)); memset(&td1, 0, sizeof(td1));
+                td0.byte_size = b0;
+                td0.qtype = Q4_QT_HVX_FITQ2_FQ4; td0.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                td1.byte_size = b1;
+                td1.qtype = Q4_QT_HVX_FITQ2_FQ4; td1.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                q4_tensor_view_t tv0 = { w0, &td0, {0}, K, N0, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+                q4_tensor_view_t tv1 = { w1, &td1, {0}, K, N1, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+
+                /* B=8 paired FQ4+FQ4 (both take HVX k8 wide worker_dq since 8 < 12!) */
+                q4_linear_f32(&ctx, &tv0, x17, 8u, 0u, N0, Q4_STEP_FLAG_REF_C_KERNELS, y0_r, N0);
+                q4_linear_f32(&ctx, &tv1, x17, 8u, 0u, N1, Q4_STEP_FLAG_REF_C_KERNELS, y1_r, N1);
+                q4_linear_pair_shared_x(&ctx, &tv0, N0, y0_g, N0, &tv1, N1, y1_g, N1, x17, 8u, Q4_STEP_FLAG_USE_HMX);
+                cmp_stat_t c0 = cmp_f32(y0_g, y0_r, 8u * N0);
+                cmp_stat_t c1 = cmp_f32(y1_g, y1_r, 8u * N1);
+
+                /* B=17 (hits Q4_FITQ_HMX_W8A8_MIN_BK == 17u!) */
+                q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_REF_C_KERNELS, y0_r, N0);
+                q4_linear_f32(&ctx, &tv0, x17, 17u, 0u, N0, Q4_STEP_FLAG_USE_HMX, y0_g, N0);
+                cmp_stat_t c17 = cmp_f32(y0_g, y0_r, 17u * N0);
+
+                const int ok_fq = (c0.cos_sim > 0.999999 && c0.max_abs < 1e-4f &&
+                                   c1.cos_sim > 0.999999 && c1.max_abs < 1e-4f &&
+                                   c17.cos_sim > 0.999);
+                printf("  [%s] B1-3 #1a FQ4 blk128 B=8 pair (cos=%.7f/%.7f, max=%.2e) + B=17 W8A8 (cos=%.6f)\n",
+                       ok_fq ? "PASS" : "FAIL", c0.cos_sim, c1.cos_sim,
+                       (c0.max_abs > c1.max_abs) ? c0.max_abs : c1.max_abs, c17.cos_sim);
+                if (!ok_fq) f_fq++;
+            }
+            free(w0); free(w1); free(x17); free(y0_r); free(y0_g); free(y1_r); free(y1_g);
+            q4_engine_destroy(&ctx);
+        }
+        fails += f_fq;
+    }
+
+    /* B1-4 (#9a): FITQ2 Shared Expert (q4_moe_eval_shared_ws_fused_w8a8) across 3 slabs
+     * (slab 0 normal -> slab 1 4x norm spike -> slab 2 normal) vs unfused REF_C! */
+    {
+        uint32_t rng = 0x421B1004u;
+        q4_rm_header_t hdr; memset(&hdr, 0, sizeof(hdr));
+        hdr.magic = Q4_MAGIC_RM; hdr.version = 1u; hdr.n_layers = 1u;
+        hdr.hidden_size = 2048u; hdr.rms_norm_eps = 1e-6f;
+        q4_state_desc_t st; memset(&st, 0, sizeof(st));
+        st.rm_header_vaddr = (uint64_t)(uintptr_t)&hdr;
+        q4_engine_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+        int f_sh = 0;
+        if (q4_engine_init(&ctx, NULL, NULL, &st, NULL, 192u) != Q4_OK) {
+            f_sh++;
+        } else {
+            const uint32_t S = 192u;
+            uint32_t bg = 0u, bu = 0u, bd = 0u;
+            uint8_t *wg = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, 2048u, 512u, 512u, 128u, 0, &rng, &bg);
+            uint8_t *wu = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 512u, 2048u, 512u, 512u, 128u, 0, &rng, &bu);
+            uint8_t *wd = v7d_pack_ftq2_mat(Q4_QT_HVX_FITQ2_FQ4, 2048u, 512u, 512u, 512u, 128u, 0, &rng, &bd);
+            float *xin = (float *)aligned_alloc(128u, (size_t)S * 2048u * sizeof(float));
+            float *yo  = (float *)aligned_alloc(128u, (size_t)S * 2048u * sizeof(float));
+            float *yr  = (float *)aligned_alloc(128u, (size_t)S * 2048u * sizeof(float));
+            float *yg  = (float *)aligned_alloc(128u, (size_t)S * 512u * sizeof(float));
+            float *yu  = (float *)aligned_alloc(128u, (size_t)S * 512u * sizeof(float));
+            if (!wg || !wu || !wd || !xin || !yo || !yr || !yg || !yu) {
+                f_sh++;
+            } else {
+                /* Make gate & up share identical in_signs (matching real model weights). */
+                q4_fitq2_mat_hdr_t hg, hu;
+                (void)q4_fitq2_read_validate_hdr(wg, bg, Q4_QT_HVX_FITQ2_FQ4, 512u, 2048u, &hg);
+                (void)q4_fitq2_read_validate_hdr(wu, bu, Q4_QT_HVX_FITQ2_FQ4, 512u, 2048u, &hu);
+                if ((hg.flags & Q4_FITQ2_FLAG_IN_SIGNS) && (hu.flags & Q4_FITQ2_FLAG_IN_SIGNS)) {
+                    memcpy(wu + hu.insign_off, wg + hg.insign_off, 2048u / 8u);
+                }
+                for (uint32_t t = 0u; t < S; ++t) {
+                    const float amp = (t >= 64u && t < 128u) ? 4.0f : 1.0f;
+                    for (uint32_t k = 0u; k < 2048u; ++k) {
+                        rng = rng * 1664525u + 1013904223u;
+                        xin[(size_t)t * 2048u + k] = ((float)((int32_t)(rng >> 16) - 32768) / 32768.0f) * amp;
+                    }
+                }
+                q4_tensor_desc_t tdg, tdu, tdd;
+                memset(&tdg, 0, sizeof(tdg)); memset(&tdu, 0, sizeof(tdu)); memset(&tdd, 0, sizeof(tdd));
+                tdg.byte_size = bg; tdg.qtype = Q4_QT_HVX_FITQ2_FQ4; tdg.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                tdu.byte_size = bu; tdu.qtype = Q4_QT_HVX_FITQ2_FQ4; tdu.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                tdd.byte_size = bd; tdd.qtype = Q4_QT_HVX_FITQ2_FQ4; tdd.layout_mode = Q4_LAYOUT_HVX_FITQ2_32;
+                q4_tensor_view_t tvg = { wg, &tdg, {0}, 2048u, 512u, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+                q4_tensor_view_t tvu = { wu, &tdu, {0}, 2048u, 512u, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+                q4_tensor_view_t tvd = { wd, &tdd, {0},  512u, 2048u, 0, 0, Q4_QT_HVX_FITQ2_FQ4, 0, Q4_LAYOUT_HVX_FITQ2_32, 0 };
+
+                int ok_sh = q4_moe_eval_shared_ws_fused_w8a8(&ctx, NULL, &tvg, &tvu, &tvd,
+                                                             xin, S, Q4_STEP_FLAG_USE_HMX, yo);
+                q4_linear_f32(&ctx, &tvg, xin, S, 0u, 512u, Q4_STEP_FLAG_REF_C_KERNELS, yg, 512u);
+                q4_linear_f32(&ctx, &tvu, xin, S, 0u, 512u, Q4_STEP_FLAG_REF_C_KERNELS, yu, 512u);
+                for (uint32_t i = 0u; i < S * 512u; ++i) yg[i] = (yg[i] / (1.0f + expf(-yg[i]))) * yu[i];
+                q4_linear_f32(&ctx, &tvd, yg, S, 0u, 2048u, Q4_STEP_FLAG_REF_C_KERNELS, yr, 2048u);
+                cmp_stat_t cs = cmp_f32(yo, yr, (size_t)S * 2048u);
+                const int pass_sh = (ok_sh == 1 && cs.cos_sim > 0.999);
+                printf("  [%s] B1-4 #9a FITQ2 Shared 3-slab spike (ok=%d, cos=%.6f)\n",
+                       pass_sh ? "PASS" : "FAIL", ok_sh, cs.cos_sim);
+                if (!pass_sh) f_sh++;
+            }
+            free(wg); free(wu); free(wd); free(xin); free(yo); free(yr); free(yg); free(yu);
+            q4_engine_destroy(&ctx);
+        }
+        fails += f_sh;
+    }
+
+    return fails;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -23972,6 +24251,7 @@ int main(int argc, char **argv) {
         { "run_wave2_dsp_lpm_fitq2_unit",               run_wave2_dsp_lpm_fitq2_unit,               1u },
         { "run_v41_df2_sink_kv_unit",                   run_v41_df2_sink_kv_unit,                   1u },
         { "run_v42_dsp_hardening_299_303_unit",         run_v42_dsp_hardening_299_303_unit,         1u },
+        { "run_v421_dsp_wave_b1_unit",                  run_v421_dsp_wave_b1_unit,                  2u },
     };
     const size_t n_golden_units = sizeof(k_golden_units) / sizeof(k_golden_units[0]);
     uint32_t unit_buckets[128];
