@@ -525,6 +525,19 @@ static bool j_parse_bool(jcur_t *c, bool *out) {
     return false;
 }
 
+static bool j_try_consume_null(jcur_t *c) {
+    j_ws(c);
+    if (c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) {
+        if (c->end - c->p == 4 ||
+            c->p[4] == ',' || c->p[4] == '}' || c->p[4] == ']' ||
+            c->p[4] == ' ' || c->p[4] == '\t' || c->p[4] == '\r' || c->p[4] == '\n') {
+            c->p += 4;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ---- Parsed chat completion request (v47: tools, tool_calls, video, video_url, chat_template_kwargs) ---- */
 typedef struct owned_part {
     q4_part_kind_t kind;
@@ -1259,14 +1272,14 @@ static bool parse_chat_req_ex(const char *body, size_t len,
         } else if (strcmp(key, "tools") == 0) {
             const char *ts = c.p;
             if (c.p < c.end && *c.p == '[') {
-                if (!j_skip_value(&c, 1)) { free(key); return false; }
+                if (!j_skip_value(&c, 1)) { free(key); free(sys_prepend); return false; }
                 q4_tools_free(r->tools, r->n_tools);
                 r->tools = NULL; r->n_tools = 0u;
                 if (q4_tools_parse_json_array(ts, (size_t)(c.p - ts), &r->tools, &r->n_tools) != 0) {
                     req_set_err(r, "Invalid tools[] JSON schema definition");
                 }
-            } else if (c.end - c.p >= 4 && memcmp(c.p, "null", 4) == 0) {
-                c.p += 4;
+            } else if (j_try_consume_null(&c)) {
+                /* OpenAI/Anthropic SDK explicit null = unset */
             } else {
                 req_set_err(r, "tools must be a JSON array");
                 j_skip_value(&c, 1);
@@ -1410,7 +1423,15 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 if (c.p < c.end && *c.p == ',') c.p++;
             }
         } else if (strcmp(key, "stream") == 0) {
-            bool b = false; if (j_parse_bool(&c, &b)) r->stream = b; else j_skip_value(&c, 1);
+            bool b = false;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = default (false) */
+            } else if (j_parse_bool(&c, &b)) {
+                r->stream = b;
+            } else {
+                req_set_err(r, "stream must be a boolean");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "logprobs") == 0) {
             bool b = false;
             if (j_parse_bool(&c, &b)) {
@@ -1461,24 +1482,38 @@ static bool parse_chat_req_ex(const char *body, size_t len,
             }
         } else if (strcmp(key, "enable_thinking") == 0) {
             bool b = false;
-            if (j_parse_bool(&c, &b)) { r->has_enable_thinking = true; r->enable_thinking = b; }
-            else j_skip_value(&c, 1);
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_bool(&c, &b)) {
+                r->has_enable_thinking = true;
+                r->enable_thinking     = b;
+            } else {
+                req_set_err(r, "enable_thinking must be a boolean");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "preserve_thinking") == 0) {
             bool b = true; if (j_parse_bool(&c, &b)) r->preserve_thinking = b; else j_skip_value(&c, 1);
         } else if (strcmp(key, "reasoning_effort") == 0) {
-            char *v = j_parse_string(&c);
-            if (v) {
-                q4_think_effort_t ef;
-                if (strcasecmp(v, "auto") == 0) {
-                    r->effort_auto = true;
-                    r->has_effort  = false;
-                } else if (q4_think_from_str(v, &ef)) {
-                    r->effort      = ef;
-                    r->has_effort  = true;
-                    r->effort_auto = false;
-                } else req_set_err(r, "Invalid reasoning_effort (use none|off|low|medium|high|xhigh|auto)");
-                free(v);
-            } else j_skip_value(&c, 1);
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else {
+                char *v = j_parse_string(&c);
+                if (v) {
+                    q4_think_effort_t ef;
+                    if (strcasecmp(v, "auto") == 0) {
+                        r->effort_auto = true;
+                        r->has_effort  = false;
+                    } else if (q4_think_from_str(v, &ef)) {
+                        r->effort      = ef;
+                        r->has_effort  = true;
+                        r->effort_auto = false;
+                    } else req_set_err(r, "Invalid reasoning_effort (use none|off|low|medium|high|xhigh|auto)");
+                    free(v);
+                } else {
+                    req_set_err(r, "reasoning_effort must be a string (none|off|low|medium|high|xhigh|auto)");
+                    j_skip_value(&c, 1);
+                }
+            }
         } else if (strcmp(key, "harmony_reflex_fastpath") == 0) {
             bool b = false;
             if (j_parse_bool(&c, &b)) {
@@ -1520,26 +1555,104 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "temperature") == 0) {
-            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.temperature = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 1.0;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < 0.0) {
+                    req_set_err(r, "temperature must be a finite number >= 0");
+                } else {
+                    r->gp.sample.temperature = j_clamp_f32(d);
+                }
+            } else {
+                req_set_err(r, "temperature must be a finite number >= 0");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "top_p") == 0) {
-            double d = 0.95; if (j_parse_number(&c, &d)) r->gp.sample.top_p = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 0.95;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d <= 0.0 || d > 1.0) {
+                    req_set_err(r, "top_p must be a finite number in (0, 1]");
+                } else {
+                    r->gp.sample.top_p = (float)d;
+                }
+            } else {
+                req_set_err(r, "top_p must be a finite number in (0, 1]");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "top_k") == 0) {
             double d = 20.0;
-            if (j_parse_number(&c, &d)) {
-                if (d < 0.0) d = 0.0;
-                if (d > (double)INT32_MAX) d = (double)INT32_MAX;
-                r->gp.sample.top_k = (int32_t)d;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < 0.0 || floor(d) != d) {
+                    req_set_err(r, "top_k must be a non-negative integer");
+                } else {
+                    if (d > (double)INT32_MAX) d = (double)INT32_MAX;
+                    r->gp.sample.top_k = (int32_t)d;
+                }
             } else {
+                req_set_err(r, "top_k must be a non-negative integer");
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "min_p") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.min_p = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 0.0;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < 0.0 || d > 1.0) {
+                    req_set_err(r, "min_p must be a finite number in [0, 1]");
+                } else {
+                    r->gp.sample.min_p = (float)d;
+                }
+            } else {
+                req_set_err(r, "min_p must be a finite number in [0, 1]");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "repetition_penalty") == 0) {
-            double d = 1.0; if (j_parse_number(&c, &d)) r->gp.sample.repetition_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 1.0;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d <= 0.0) {
+                    req_set_err(r, "repetition_penalty must be a finite number > 0");
+                } else {
+                    r->gp.sample.repetition_penalty = j_clamp_f32(d);
+                }
+            } else {
+                req_set_err(r, "repetition_penalty must be a finite number > 0");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "presence_penalty") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.presence_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 0.0;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < -2.0 || d > 2.0) {
+                    req_set_err(r, "presence_penalty must be a finite number in [-2, 2]");
+                } else {
+                    r->gp.sample.presence_penalty = (float)d;
+                }
+            } else {
+                req_set_err(r, "presence_penalty must be a finite number in [-2, 2]");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "frequency_penalty") == 0) {
-            double d = 0.0; if (j_parse_number(&c, &d)) r->gp.sample.frequency_penalty = j_clamp_f32(d); else j_skip_value(&c, 1);
+            double d = 0.0;
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < -2.0 || d > 2.0) {
+                    req_set_err(r, "frequency_penalty must be a finite number in [-2, 2]");
+                } else {
+                    r->gp.sample.frequency_penalty = (float)d;
+                }
+            } else {
+                req_set_err(r, "frequency_penalty must be a finite number in [-2, 2]");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "thinking_budget") == 0 || strcmp(key, "max_think_tokens") == 0) {
             double d = 0.0;
             if (j_parse_number(&c, &d)) {
@@ -1666,15 +1779,72 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 j_ws(&c);
                 if (c.p < c.end && *c.p == ',') c.p++;
             }
+        } else if (strcmp(key, "output_config") == 0) {
+            /* ik#3350 / ik#3372: Anthropic Messages output_config: {"effort":"low"|"medium"|"high"|"max"|...} */
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (c.p < c.end && *c.p == '{') {
+                c.p++;
+                while (c.p < c.end) {
+                    j_ws(&c);
+                    if (*c.p == '}') { c.p++; break; }
+                    char *ok_key = j_parse_string(&c);
+                    if (!ok_key) break;
+                    j_ws(&c);
+                    if (c.p < c.end && *c.p == ':') c.p++;
+                    j_ws(&c);
+                    if (strcmp(ok_key, "effort") == 0) {
+                        if (j_try_consume_null(&c)) {
+                            /* explicit null = unset */
+                        } else {
+                            char *ov = j_parse_string(&c);
+                            if (ov) {
+                                q4_think_effort_t ef;
+                                if (strcasecmp(ov, "auto") == 0) {
+                                    r->effort_auto = true;
+                                    r->has_effort  = false;
+                                } else if (strcasecmp(ov, "max") == 0) {
+                                    r->effort      = Q4_THINK_XHIGH;
+                                    r->has_effort  = true;
+                                    r->effort_auto = false;
+                                } else if (q4_think_from_str(ov, &ef)) {
+                                    r->effort      = ef;
+                                    r->has_effort  = true;
+                                    r->effort_auto = false;
+                                } else {
+                                    req_set_err(r, "Invalid output_config.effort (use none|off|low|medium|high|max|xhigh|auto)");
+                                }
+                                free(ov);
+                            } else {
+                                req_set_err(r, "output_config.effort must be a string");
+                                j_skip_value(&c, 2);
+                            }
+                        }
+                    } else {
+                        j_skip_value(&c, 2);
+                    }
+                    free(ok_key);
+                    j_ws(&c);
+                    if (c.p < c.end && *c.p == ',') c.p++;
+                }
+            } else {
+                req_set_err(r, "output_config must be an object or null");
+                j_skip_value(&c, 1);
+            }
         } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0 ||
                    strcmp(key, "max_output_tokens") == 0) {
             double d = 1024.0;
-            if (j_parse_number(&c, &d)) {
-                if (isfinite(d) && d > 0.0) {
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < 1.0 || floor(d) != d) {
+                    req_set_err(r, "max_tokens must be a positive integer >= 1");
+                } else {
                     const double clamped = (d > 65536.0) ? 65536.0 : d;
                     r->gp.max_tokens = (int32_t)clamped;
                 }
             } else {
+                req_set_err(r, "max_tokens must be a positive integer >= 1");
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "draft_n") == 0) {
@@ -1705,7 +1875,11 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "response_format") == 0) {
-            if (c.p < c.end && *c.p == '{') {
+            /* Nexa#1784 / #1767: Fail closed on unsupported response_format types */
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (c.p < c.end && *c.p == '{') {
+                bool saw_type = false;
                 c.p++;
                 while (c.p < c.end) {
                     j_ws(&c);
@@ -1718,15 +1892,19 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     if (strcmp(sk, "type") == 0) {
                         char *tv = j_parse_string(&c);
                         if (tv) {
+                            saw_type = true;
                             if (strcmp(tv, "json_object") == 0 || strcmp(tv, "json_schema") == 0) {
                                 r->gp.grammar_mode = Q4_GRAMMAR_JSON;
                             } else if (strcmp(tv, "cua_action") == 0) {
                                 r->gp.grammar_mode = Q4_GRAMMAR_CUA;
                             } else if (strcmp(tv, "text") == 0) {
                                 r->gp.grammar_mode = Q4_GRAMMAR_OFF;
+                            } else {
+                                req_set_err(r, "Unsupported response_format.type (use text|json_object|json_schema|cua_action)");
                             }
                             free(tv);
                         } else {
+                            req_set_err(r, "response_format.type must be a string");
                             j_skip_value(&c, 2);
                         }
                     } else {
@@ -1736,16 +1914,27 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                     j_ws(&c);
                     if (c.p < c.end && *c.p == ',') c.p++;
                 }
+                if (!saw_type) {
+                    req_set_err(r, "response_format object requires a 'type' field");
+                }
             } else {
+                req_set_err(r, "response_format must be an object or null");
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "seed") == 0) {
             double d = 0.0;
-            if (j_parse_number(&c, &d)) {
-                if (isfinite(d) && d >= 0.0 && d < 18446744073709551616.0) {
+            if (j_try_consume_null(&c)) {
+                /* explicit null = unset */
+            } else if (j_parse_number(&c, &d)) {
+                if (!isfinite(d) || d < 0.0 || floor(d) != d) {
+                    req_set_err(r, "seed must be a non-negative integer");
+                } else if (d >= 18446744073709551616.0) {
+                    r->gp.sample.seed = UINT64_MAX;
+                } else {
                     r->gp.sample.seed = (uint64_t)d;
                 }
             } else {
+                req_set_err(r, "seed must be a non-negative integer");
                 j_skip_value(&c, 1);
             }
         } else if (strcmp(key, "stop") == 0 || strcmp(key, "stop_sequences") == 0) {
@@ -1770,7 +1959,7 @@ static bool parse_chat_req_ex(const char *body, size_t len,
                 }
             } else j_skip_value(&c, 1);
         } else {
-            if (!j_skip_value(&c, 1)) { free(key); return false; }
+            if (!j_skip_value(&c, 1)) { free(key); free(sys_prepend); return false; }
         }
         free(key);
         j_ws(&c);
