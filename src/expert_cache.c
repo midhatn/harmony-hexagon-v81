@@ -1333,7 +1333,7 @@ static void *ec_io_worker(void *arg) {
                 }
             } else {
                 r = pread_full(ec->fd, task.dst_ptr, task.read_bytes, task.file_offset, ec->o_direct);
-                if (r < 0 && errno == EFAULT && ec->o_direct) {
+                if (r < 0 && (errno == EFAULT || errno == EINVAL) && ec->o_direct) {
                     uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
                     if (bb) {
                         r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
@@ -1508,7 +1508,7 @@ static void *ec_io_worker(void *arg) {
                 }
             } else {
                 r = pread_full(ec->fd, task.dst_ptr, task.read_bytes, task.file_offset, ec->o_direct);
-                if (r < 0 && errno == EFAULT && ec->o_direct) {
+                if (r < 0 && (errno == EFAULT || errno == EINVAL) && ec->o_direct) {
                     uint8_t *bb = ec_ensure_bounce(&bounce, &bounce_cap, task.read_bytes);
                     if (bb) {
                         r = pread_full(ec->fd, bb, task.read_bytes, task.file_offset, ec->o_direct);
@@ -5002,11 +5002,12 @@ static uint32_t ec_plan_parallel_ufs_tasks(q4_expert_cache_t *ec,
         uint32_t ns = 1u;
         if (can_stripe) {
             const uint32_t total_pages = tk->read_bytes >> 12;
+            const uint32_t rem_after   = (n_stage > i + 1u) ? (n_stage - 1u - i) : 0u;
             ns = stripes_target;
             if (total_pages < ns * EC_STRIPE_MIN_CHUNK_PG) {
                 ns = total_pages / EC_STRIPE_MIN_CHUNK_PG;
             }
-            if (ns < 2u || n_out + ns > out_cap) {
+            if (ns < 2u || n_out + ns + rem_after > out_cap) {
                 can_stripe = false;
             }
         }

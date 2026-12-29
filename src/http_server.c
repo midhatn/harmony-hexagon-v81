@@ -2605,6 +2605,13 @@ static bool http_poll_deferred_shrink_locked_ex(q4_http_server_t *srv,
     const uint32_t fast_done = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_relaxed);
     if (fast_gen == fast_done) return false;
 
+    /* Wave C1 [P1-1c]: Never advance done_gen or run mid-stream shrink while async OP=19
+     * is in-flight on the DSP; mark pending so the next step forces a quiescent safe-point! */
+    if (mid_stream && srv->eng && !q4_engine_is_dsp_quiescent(srv->eng)) {
+        q4_engine_set_deferred_shrink_pending(srv->eng, true);
+        return false;
+    }
+
     pthread_mutex_lock(&srv->deferred_shrink_mu);
     const uint32_t req_gen  = atomic_load_explicit(&srv->deferred_shrink_gen, memory_order_relaxed);
     const uint32_t done_gen = atomic_load_explicit(&srv->deferred_shrink_done_gen, memory_order_relaxed);
@@ -2619,6 +2626,7 @@ static bool http_poll_deferred_shrink_locked_ex(q4_http_server_t *srv,
 
     q4_elastic_result_t er;
     const int erc = http_exec_elastic_shrink_locked(srv, target_b, min_ch, mid_stream, &er);
+    if (srv->eng) q4_engine_set_deferred_shrink_pending(srv->eng, false);
     if (out_er) *out_er = er;
     if (out_erc) *out_erc = erc;
 

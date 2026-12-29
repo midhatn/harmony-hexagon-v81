@@ -1169,6 +1169,8 @@ int q4_kv_serve_mailbox(q4_kv_paging_host_ctx_t *pctx, q4_miss_mailbox_t *mb) {
             q4_kv_format_strides(pctx->kv_format, &kb, &vb, &sb);
             if (!pctx->no_dmabuf_sync && pctx->sync_cb && pctx->kv_slab_fd >= 0) {
                 pctx->sync_cb(pctx->kv_slab_fd, false);
+            } else {
+                kv_arm64_dsb_osh();
             }
             const size_t tok_start = (size_t)ring_page_slot * Q4_KV_PAGE_TOKS;
             const uint8_t *k_ptr = NULL;
@@ -1234,6 +1236,8 @@ int q4_kv_serve_mailbox(q4_kv_paging_host_ctx_t *pctx, q4_miss_mailbox_t *mb) {
                 io_bytes = (now_rd >= prev_rd) ? (now_rd - prev_rd) : 0ULL;
                 if (!pctx->no_dmabuf_sync && pctx->sync_cb && pctx->kv_slab_fd >= 0) {
                     pctx->sync_cb(pctx->kv_slab_fd, true);
+                } else {
+                    kv_arm64_dsb_osh();
                 }
             }
         }
