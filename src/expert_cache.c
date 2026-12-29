@@ -9613,10 +9613,12 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
 
     if (min_base_chunks > ec->n_t2_chunks) min_base_chunks = ec->n_t2_chunks;
 
-    /* 3. Walk tail growth chunks in strict LIFO order [n_t2_chunks - 1 .. min_base_chunks].
-     *    MobiInfer#776 two-pass eviction-floor protection for targeted partial shrinks:
-     *      Pass 1 keeps auto_pressure_floor chunks intact when target_reclaim_bytes > 0;
-     *      Pass 2 relaxes down to min_base_chunks only if Pass 1 did not satisfy target. */
+    /* 3. Walk global tail growth slabs in strict LIFO order [n_t2_chunks - 1 .. min_base_chunks].
+     *    MobiInfer#776 two-pass eviction-floor protection for targeted partial shrinks
+     *    (per-layer chunk planning is provided separately by q4_evict_floor_plan()):
+     *      Pass 0 scans [n_t2_chunks - 1 .. pass1_floor];
+     *      Pass 1 scans ONLY [pass1_floor - 1 .. min_base_chunks] if target not met,
+     *      preventing double-counting res.chunks_skipped_busy on upper slabs. */
     uint32_t pass1_floor = min_base_chunks;
     if (target_reclaim_bytes > 0ULL && min_base_chunks > 0u && ec->n_t2_chunks > min_base_chunks + 1u) {
         uint32_t auto_fl = q4_evict_floor_compute_auto(
@@ -9628,8 +9630,9 @@ uint64_t q4_ecache_elastic_shrink_dmabuf(q4_expert_cache_t *ec,
     const uint32_t n_passes = (pass1_floor > min_base_chunks) ? 2u : 1u;
 
     for (uint32_t pass = 0u; pass < n_passes; pass++) {
-        const uint32_t floor_ch = (pass == 0u) ? pass1_floor : min_base_chunks;
-        for (uint32_t rev = ec->n_t2_chunks; rev > floor_ch; rev--) {
+        const uint32_t rev_start = (pass == 0u) ? ec->n_t2_chunks : pass1_floor;
+        const uint32_t floor_ch  = (pass == 0u) ? pass1_floor : min_base_chunks;
+        for (uint32_t rev = rev_start; rev > floor_ch; rev--) {
             if (target_reclaim_bytes > 0ULL && planned_bytes >= target_reclaim_bytes) break;
             const uint32_t ch = rev - 1u;
             ec_t2_chunk_t *ck = &ec->t2_chunks[ch];

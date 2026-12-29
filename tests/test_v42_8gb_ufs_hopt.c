@@ -145,10 +145,12 @@ static void test_pillar1_hkv45_tls_mmap_pool(void) {
     q4_odirect_tls_release(bo, ocap, oeph);
 
     q4_odirect_tls_destroy_current();
+    /* [P1-2] Idempotent double-destroy safety */
+    q4_odirect_tls_destroy_current();
     q4_odirect_tls_get_stats(&st);
     CHECK(st.active_threads == 0ULL && st.mapped_bytes_current == 0ULL &&
           st.pool_oversized_calls == 1ULL && st.pool_trims == 1ULL,
-          "HKV#45 destroy_current unmaps cleanly (active_threads=0, mapped_bytes_current=0)");
+          "HKV#45 destroy_current is idempotent and unmaps cleanly (active=0, mapped=0)");
 
     /* 2. 16-thread concurrent pool stress + automatic pthread_key_t destructor cleanup */
     pthread_t th[16];
@@ -222,6 +224,38 @@ static void test_pillar1_hkv45_tls_mmap_pool(void) {
             q4_odirect_tls_get_stats(&st);
             CHECK(io_ok && st.pool_hits >= 15ULL && st.pool_misses_mmap <= 1ULL,
                   "HKV#45 live q4_8gb_exec_preadv_runs reuses TLS mmap pool (15+ hits, <=1 mmap)");
+
+            /* [P1-1] Regression: oversized (>4 MiB) ephemeral bounce followed by failing run
+             * MUST clear *io_bounce immediately after release (zero double-munmap / UAF)! */
+            {
+                const size_t big_sz = 5u * 1024u * 1024u;
+                uint8_t *big_dst = (uint8_t *)calloc(1u, big_sz);
+                if (big_dst) {
+                    q4_8gb_io_req_t bad_reqs[2];
+                    memset(bad_reqs, 0, sizeof(bad_reqs));
+                    bad_reqs[0].file_offset = 0u;
+                    bad_reqs[0].byte_len    = (uint32_t)big_sz; /* > 4 MiB ephemeral cap, fails EOF */
+                    bad_reqs[0].dst_ptr     = big_dst;
+                    bad_reqs[0].is_dmabuf   = true;
+                    bad_reqs[1].file_offset = (uint64_t)big_sz + 4096u;
+                    bad_reqs[1].byte_len    = 8u * 1024u * 1024u; /* larger grow -> releases prior */
+                    bad_reqs[1].dst_ptr     = big_dst;
+                    bad_reqs[1].is_dmabuf   = true;
+                    uint32_t bord[2] = { 0u, 1u };
+                    q4_8gb_preadv_run_t bruns[2];
+                    memset(bruns, 0, sizeof(bruns));
+                    bruns[0].first_sorted = 0u; bruns[0].count = 1u;
+                    bruns[0].file_offset  = 0u; bruns[0].total_bytes = (uint32_t)big_sz;
+                    bruns[0].any_dmabuf   = true;
+                    bruns[1].first_sorted = 1u; bruns[1].count = 1u;
+                    bruns[1].file_offset  = (uint64_t)big_sz + 4096u;
+                    bruns[1].total_bytes  = 8u * 1024u * 1024u;
+                    bruns[1].any_dmabuf   = true;
+                    int brc = q4_8gb_exec_preadv_runs(fd, true, bad_reqs, 2u, bord, bruns, 2u, NULL);
+                    CHECK(brc < 0, "[P1-1] oversized ephemeral bounce error path cleans up with 0 double-munmap");
+                    free(big_dst);
+                }
+            }
             q4_odirect_tls_destroy_current();
         }
         free(ref);
@@ -432,6 +466,14 @@ static void test_pillar2_zero_io_prefill_harvest(void) {
 /* =========================================================================
  * Pillar 3: MobiInfer#776/#721/#777 Eviction Floor, KV-over-MoE & Cooldown
  * ========================================================================= */
+static int test_p21_noop_unmap(void *u, uint32_t idx,
+                               const q4_rpc_chunk_desc_t *d,
+                               bool is_ext40, int32_t *out_rc) {
+    (void)u; (void)idx; (void)d; (void)is_ext40;
+    if (out_rc) *out_rc = 0;
+    return 0;
+}
+
 static void test_pillar3_floor_ladder_urgent(void) {
     printf("[test] Pillar 3 (MobiInfer#776/#721/#777): Per-layer floor, KV-over-MoE & urgent bypass...\n");
 
@@ -562,20 +604,124 @@ static void test_pillar3_floor_ladder_urgent(void) {
     CHECK(!d4.should_shrink && uc.next_routine_allowed_ns == saved_dl,
           "#777 routine deadline remains strictly intact after urgent bypass");
 
-    /* 6. Live engine urgent reclaim & KV-over-MoE shrink/reclaim integration */
+    /* 6. Live engine urgent reclaim & KV-over-MoE shrink/reclaim integration ([P1-3], [P1-4]) */
     q4_engine_config_t ecfg;
     q4_engine_config_default(&ecfg);
-    ecfg.cpu_ref_mode = true;
-    ecfg.max_context  = 512u;
+    ecfg.cpu_ref_mode                     = true;
+    ecfg.max_context                      = 512u;
+    ecfg.elastic_no_regrow_churn          = true;
+    ecfg.elastic_no_regrow_churn_explicit = true;
     q4_engine_t *eng = q4_engine_open(&ecfg);
     CHECK(eng != NULL, "#721/#777 open cpu-ref engine for live elastic tests");
     if (eng) {
-        q4_elastic_result_t eres;
-        CHECK(q4_engine_request_urgent_reclaim(eng, 0ULL, 64u, 0u, &eres) == 0 && eres.shrunk,
-              "#777 live q4_engine_request_urgent_reclaim(need_mb=64, cooldown_ms=0) triggers cleanly");
-        CHECK(q4_engine_elastic_reclaim_ex(eng, true, &eres) == 0 && !eres.shrunk,
-              "#721 live q4_engine_elastic_reclaim_ex restores cleanly");
+        /* [P1-3] Routine shrink arms persistent 30s deadline; 2nd routine is blocked;
+         * urgent (cooldown_ms=0, need_mb=64) bypasses immediately WITHOUT pushing out or
+         * rewinding the routine deadline (3rd routine right after is STILL blocked)! */
+        q4_elastic_result_t r_rout1, r_rout2, r_urg, r_rout3;
+        CHECK(q4_engine_request_urgent_reclaim(eng, UINT64_MAX / 4ULL, 0u, 30000u, &r_rout1) == 0 &&
+              r_rout1.shrunk && r_rout1.elapsed_ms > 0.0,
+              "[P1-3] routine urgent_reclaim triggers when mem_avail < caller_low_kb and arms 30s deadline");
+        CHECK(q4_engine_request_urgent_reclaim(eng, UINT64_MAX / 4ULL, 0u, 30000u, &r_rout2) == 0 &&
+              r_rout2.elapsed_ms == 0.0,
+              "[P1-3] second routine call inside 30s cooldown is blocked");
+        CHECK(q4_engine_request_urgent_reclaim(eng, 0ULL, 64u, 0u, &r_urg) == 0 &&
+              r_urg.shrunk && r_urg.elapsed_ms > 0.0,
+              "[P1-3] urgent (cooldown_ms=0, need_mb=64) bypasses active routine cooldown immediately");
+        CHECK(q4_engine_request_urgent_reclaim(eng, UINT64_MAX / 4ULL, 0u, 30000u, &r_rout3) == 0 &&
+              r_rout3.elapsed_ms == 0.0,
+              "[P1-3] urgent bypass preserves original 30s routine deadline (subsequent routine still blocked)");
+
+        /* [P1-4] Under HyperOS sticky floor, elastic_reclaim restores KV before early-return
+         * while still keeping regrow_blocked_churn_guard=true; force_override clears floor. */
+        q4_elastic_result_t r_sticky, r_ov;
+        CHECK(q4_engine_elastic_reclaim(eng, &r_sticky) == 0 &&
+              r_sticky.regrow_blocked_churn_guard && r_sticky.shrunk,
+              "[P1-4] HyperOS sticky floor preserves MoE churn guard after KV-first restore");
+        CHECK(q4_engine_elastic_reclaim_ex(eng, true, &r_ov) == 0 && !r_ov.shrunk,
+              "#721 live q4_engine_elastic_reclaim_ex override restores cleanly");
         q4_engine_close(eng);
+    }
+
+    /* 7. [P2-1] Regression: two-pass targeted DMA-BUF shrink MUST NOT double-count busy upper chunks */
+    {
+        const uint32_t nl_b = 2u, ne_b = 16u, n_tot_b = nl_b * ne_b, exp_sz_b = 4096u;
+        const char *tmpd = getenv("TMPDIR");
+        if (!tmpd || !tmpd[0]) tmpd = "/tmp";
+        char tmpl[256];
+        snprintf(tmpl, sizeof(tmpl), "%s/q4_test_p21_busy_XXXXXX", tmpd);
+        int bfd = mkstemp(tmpl);
+        if (bfd >= 0) {
+            uint8_t *fbuf = (uint8_t *)calloc(n_tot_b, exp_sz_b);
+            q4_expert_loc_t *locs = (q4_expert_loc_t *)calloc(n_tot_b, sizeof(*locs));
+            uint8_t *t1_m = NULL;
+            uint8_t *t2_m[4] = { NULL, NULL, NULL, NULL };
+            if (posix_memalign((void **)&t1_m, 4096u, 4u * exp_sz_b) == 0 && t1_m) {
+                memset(t1_m, 0, 4u * exp_sz_b);
+            }
+            for (int i = 0; i < 4; i++) {
+                if (posix_memalign((void **)&t2_m[i], 4096u, 4u * exp_sz_b) == 0 && t2_m[i]) {
+                    memset(t2_m[i], 0, 4u * exp_sz_b);
+                }
+            }
+            if (fbuf && locs && t1_m && t2_m[0] && t2_m[1] && t2_m[2] && t2_m[3]) {
+                for (uint32_t k = 0u; k < n_tot_b; k++) {
+                    locs[k].file_offset  = (uint64_t)k * exp_sz_b;
+                    locs[k].byte_size    = exp_sz_b;
+                    locs[k].aligned_size = exp_sz_b;
+                }
+                ssize_t bwr = pwrite(bfd, fbuf, (size_t)n_tot_b * exp_sz_b, 0);
+                CHECK(bwr == (ssize_t)((size_t)n_tot_b * exp_sz_b), "[P2-1] write mock expert file");
+
+                q4_rpc_chunk_desc_t t1c;
+                memset(&t1c, 0, sizeof(t1c));
+                t1c.dmabuf_fd = -1; t1c.host_ptr = t1_m; t1c.size_bytes = 4u * exp_sz_b;
+                q4_expert_cache_t *ec = q4_ecache_create(tmpl, nl_b, ne_b, locs, exp_sz_b, &t1c, 1u, 1, NULL);
+                if (ec) {
+                    q4_rpc_chunk_desc_t t2c[4];
+                    for (int i = 0; i < 4; i++) {
+                        memset(&t2c[i], 0, sizeof(t2c[i]));
+                        t2c[i].dmabuf_fd  = 100 + i;
+                        t2c[i].host_ptr   = t2_m[i];
+                        t2c[i].dsp_addr   = 0x100000000ULL + (uint64_t)i * 0x100000ULL;
+                        t2c[i].size_bytes = 4u * exp_sz_b;
+                    }
+                    q4_ecache_set_tier2_mode(ec, Q4_T2_DMA40);
+                    (void)q4_ecache_attach_tier2(ec, t2c, 4u);
+                    q4_exp_cache_hdr_t sh_hdr;
+                    memset(&sh_hdr, 0, sizeof(sh_hdr));
+                    uint32_t sh_lkp[32];
+                    for (int i = 0; i < 32; i++) sh_lkp[i] = Q4_SLOT_INVALID;
+                    q4_exp_slot_t sh_sl[20];
+                    memset(sh_sl, 0, sizeof(sh_sl));
+                    q4_ecache_bind_shared_table(ec, &sh_hdr, sh_lkp, sh_sl);
+                    CHECK(sh_hdr.max_slots == 20u,
+                          "[P2-1] 4KiB-aligned T1(4)+T2(16) DMA40 exposes exact 20 shared slots");
+
+                    /* Mark top chunk 3 (T2 slots 12..15 -> sh_slots 16..19) busy with ref_count=1 */
+                    sh_sl[4u + 12u].ref_count = 1u;
+
+                    q4_ecache_chunk_ops_t cops;
+                    memset(&cops, 0, sizeof(cops));
+                    cops.unmap_and_free_chunk = test_p21_noop_unmap;
+                    q4_ecache_set_chunk_ops(ec, &cops);
+
+                    /* Target 3 chunks across Pass 0 ([3,2]) + Pass 1 ([1]): chunk 3 is busy! */
+                    q4_ecache_elastic_dmabuf_result_t dres;
+                    (void)q4_ecache_elastic_shrink_dmabuf(ec, 3ULL * 4ULL * exp_sz_b, 1u, &dres);
+                    CHECK(dres.chunks_skipped_busy == 1u && dres.chunks_shrunk == 2u &&
+                          dres.chunks_active == 2u,
+                          "[P2-1] two-pass targeted shrink scans upper busy chunk strictly once (skipped_busy==1, shrunk==2)");
+                    sh_sl[4u + 12u].ref_count = 0u;
+                    q4_ecache_destroy(ec);
+                }
+            }
+            for (int i = 0; i < 4; i++) free(t2_m[i]);
+            free(t1_m);
+            free(locs);
+            free(fbuf);
+            close(bfd);
+            (void)unlink(tmpl);
+        }
     }
 }
 
@@ -803,6 +949,56 @@ static void test_pillar4_hopt_and_calibrated_lattice(void) {
     tv_st *= 0.5;
     CHECK(tv_st < 0.008,
           "#36131 stochastic T>0 sibling verify w/ O(1) sibling_norm preserves exact target P(x) (TV<0.008)");
+
+    /* [P2-2] Regression: zero-alloc _ws workspace, unnormalized q_row, and new_sum == 0.0 guard */
+    {
+        double ws_buf[8];
+        float q_unnorm[4 * 8];
+        for (uint32_t i = 0u; i < 4u * 8u; i++) q_unnorm[i] = q_flat[i] * 10.0f;
+        /* Exact p == q dominated case where token 0 has 0 target probability */
+        float p_zero0[4 * 8];
+        float q_zero0[4 * 8];
+        memset(p_zero0, 0, sizeof(p_zero0));
+        memset(q_zero0, 0, sizeof(q_zero0));
+        const float pz[8] = { 0.0f, 0.0f, 0.0f, 0.50f, 0.50f, 0.0f, 0.0f, 0.0f };
+        for (uint32_t n = 0u; n < 4u; n++) {
+            memcpy(p_zero0 + n * V, pz, sizeof(pz));
+            memcpy(q_zero0 + n * V, pz, sizeof(pz));
+        }
+        /* Force rejection of child token 1 (p[1]==0, q_c=0.5 -> alpha=0, p_res - q_cond == 0? No:
+         * set q_zero0[3]=0.5, q_zero0[4]=0.5 and child tok=3 with inflated q_prob=0.99 so alpha<1
+         * can reject, leaving p_res - q_cond_vec <= 0 everywhere!) */
+        q4_spec_tree_t ztree;
+        q4_tree_calib_meta_t zmeta;
+        memset(&ztree, 0, sizeof(ztree));
+        memset(&zmeta, 0, sizeof(zmeta));
+        for (uint32_t i = 0u; i < Q4_TREE_MAX_NODES; i++) {
+            ztree.parent_idx[i] = 0xFFu;
+            ztree.slot_idx[i]   = 0xFFu;
+        }
+        ztree.k_nodes = 2u; ztree.tokens[0] = 0; ztree.tokens[1] = 3;
+        ztree.parent_idx[1] = 0u; ztree.depth[1] = 1u; ztree.slot_idx[1] = 0u;
+        zmeta.q_prob[0] = 1.0f; zmeta.sibling_norm[0] = 1.0f;
+        zmeta.q_prob[1] = 0.99f; zmeta.sibling_norm[1] = 0.50f; /* q_cond > p -> triggers new_sum == 0 */
+        bool zero0_safe = true;
+        uint64_t rng2 = 0x123456789ABCDEF0ULL;
+        for (int it = 0; it < 200; it++) {
+            q4_tree_win_path_t zw;
+            if (q4_tree_verify_sample_stoch_t_gt_0_ws(&ztree, &zmeta, p_zero0, q_zero0,
+                                                      V, 1u, &rng2, ws_buf, &zw) != 0) {
+                zero0_safe = false;
+                break;
+            }
+            int32_t em = (zw.n_accepted > 0u) ? zw.accepted_toks[0] : zw.next_tok;
+            if (em != 3 && em != 4) { zero0_safe = false; break; }
+        }
+        /* Also verify unnormalized q_unnorm (sum=10) runs cleanly via _ws */
+        q4_tree_win_path_t uw;
+        int urc = q4_tree_verify_sample_stoch_t_gt_0_ws(&mc_tree, &mc_meta, p_flat, q_unnorm,
+                                                        V, 1u, &rng2, ws_buf, &uw);
+        CHECK(zero0_safe && urc == 0,
+              "[P2-2] zero-alloc _ws normalizes q_row and never falls back to token 0 when new_sum==0");
+    }
 
     /* 5. Live E2E q4_generate() parity under Q4_TREE_CALIB_TAU=1.5 vs --spec off */
     q4_engine_config_t ecfg;

@@ -552,9 +552,13 @@ static int ensure_aligned_bounce(uint8_t **io_bounce,
                 & ~(size_t)(Q4_8GB_ODIRECT_ALIGN - 1u);
     if (need < Q4_8GB_ODIRECT_ALIGN) need = Q4_8GB_ODIRECT_ALIGN;
     if (!(*io_bounce) || *io_bounce_cap < need) {
-        /* Release any prior ephemeral oversized slab before acquiring from TLS mmap pool (HKV#45) */
+        /* Release any prior ephemeral oversized slab before acquiring from TLS mmap pool (HKV#45).
+         * Immediately clear caller pointers so an acquire failure can never double-munmap. */
         if (*io_bounce && *io_bounce_ephemeral) {
             q4_odirect_tls_release(*io_bounce, *io_bounce_cap, true);
+            *io_bounce           = NULL;
+            *io_bounce_cap       = 0u;
+            *io_bounce_ephemeral = false;
         }
         size_t cap = 0u;
         bool   eph = false;

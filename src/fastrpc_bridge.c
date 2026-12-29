@@ -14703,6 +14703,10 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
         return -1;
     }
 
+    /* MobiInfer#721: Always restore unpinned/spilled KV residency BEFORE MoE chunk regrowth,
+     * even when Xiaomi/HyperOS sticky floor blocks MoE DMA-BUF chunk regrow churn! */
+    if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
+
     /* P0-1: Xiaomi/HyperOS no-regrow-churn sticky floor guard — prevents OOM/LMKD sawtooth kill! */
     if (!force_override_churn_guard &&
         eng->pressure_guard.no_regrow_churn &&
@@ -14722,9 +14726,6 @@ int q4_engine_elastic_reclaim_ex(q4_engine_t *eng,
     if (force_override_churn_guard) {
         eng->pressure_guard.sticky_floor_active = false;
     }
-
-    /* MobiInfer#721: Always restore unpinned/spilled KV residency BEFORE MoE chunk regrowth! */
-    if (eng->kv_spill) q4_kv_elastic_reclaim(eng->kv_spill);
 
     bool still_shrunk = false;
     if (eng->ecache) {
@@ -14844,10 +14845,13 @@ int q4_engine_request_urgent_reclaim(q4_engine_t *eng,
 
     q4_urgent_cooldown_t ucd;
     q4_urgent_cooldown_init(&ucd, shrink_low_kb, eng->pressure_guard.regrow_cooldown_ms);
-    if (eng->pressure_guard.last_shrink_ns > 0ULL) {
+    if (eng->pressure_guard.next_routine_shrink_ns > 0ULL) {
+        ucd.next_routine_allowed_ns = eng->pressure_guard.next_routine_shrink_ns;
+    } else if (eng->pressure_guard.last_shrink_ns > 0ULL) {
         ucd.next_routine_allowed_ns = eng->pressure_guard.last_shrink_ns + ucd.routine_cooldown_ns;
     }
     const uint64_t saved_last_shrink_ns = eng->pressure_guard.last_shrink_ns;
+    const uint64_t saved_next_routine_ns = ucd.next_routine_allowed_ns;
     q4_urgent_decision_t dec;
     q4_urgent_cooldown_eval(&ucd, q4_now_ns(), mem_avail_kb, caller_low_kb,
                             need_mb, cooldown_ms, &dec);
@@ -14859,11 +14863,16 @@ int q4_engine_request_urgent_reclaim(q4_engine_t *eng,
 
     const uint64_t target_b = (dec.deficit_kb > 0ULL)
                             ? (dec.deficit_kb * 1024ULL) : ((uint64_t)need_mb << 20);
-    const uint32_t min_base = (need_mb > 0u && cooldown_ms == 0u) ? 1u : 1u;
+    const uint32_t min_base = 1u;
     int rc = q4_engine_elastic_shrink_ex(eng, target_b, min_base, &res);
-    /* Preserve monotonic routine cooldown deadline on urgent bypass (never rewind!) */
-    if (dec.bypassed_cooldown && saved_last_shrink_ns > eng->pressure_guard.last_shrink_ns) {
-        eng->pressure_guard.last_shrink_ns = saved_last_shrink_ns;
+    /* Preserve monotonic routine cooldown deadline on urgent bypass (never push out or rewind!) */
+    if (dec.bypassed_cooldown) {
+        if (saved_last_shrink_ns > 0ULL) {
+            eng->pressure_guard.last_shrink_ns = saved_last_shrink_ns;
+        }
+        eng->pressure_guard.next_routine_shrink_ns = saved_next_routine_ns;
+    } else if (dec.next_routine_allowed_ns > eng->pressure_guard.next_routine_shrink_ns) {
+        eng->pressure_guard.next_routine_shrink_ns = dec.next_routine_allowed_ns;
     }
     if (out) *out = res;
     return rc;

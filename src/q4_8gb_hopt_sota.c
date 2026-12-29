@@ -5,7 +5,8 @@
  * q4_8gb_hopt_sota.c - Clean-room v4.2 8 GB UFS Streaming & H-OPT SOTA Implementation
  *
  * Zero third-party dependencies, strict C11 (-Wall -Wextra -Werror), zero hot-loop
- * malloc/free, zero io_uring, zero O_DIRECT into ION/DMA-BUF VM_PFNMAP pages.
+ * malloc/free on I/O pool & _ws workspace paths, zero io_uring, zero O_DIRECT into
+ * ION/DMA-BUF VM_PFNMAP pages.
  */
 #define _GNU_SOURCE
 #include "q4_8gb_hopt_sota.h"
@@ -80,20 +81,22 @@ static void odirect_update_peak(uint64_t cur) {
 
 static void odirect_release_slot(q4_odirect_tls_slot_t *slot) {
     if (!slot) return;
-    uint8_t *buf = slot->buf;
-    size_t   cap = slot->cap;
-    slot->buf = NULL;
-    slot->cap = 0u;
-    if (buf && cap > 0u) {
-        (void)munmap(buf, cap);
-        atomic_fetch_sub_explicit(&g_stat_mapped_cur, (uint64_t)cap, memory_order_relaxed);
-    }
+    uint8_t *buf = NULL;
+    size_t   cap = 0u;
     pthread_mutex_lock(&g_tls_mu);
     if (slot->in_use) {
+        buf = slot->buf;
+        cap = slot->cap;
+        slot->buf    = NULL;
+        slot->cap    = 0u;
         slot->in_use = false;
         atomic_fetch_sub_explicit(&g_stat_active_thr, 1ULL, memory_order_relaxed);
     }
     pthread_mutex_unlock(&g_tls_mu);
+    if (buf && cap > 0u) {
+        (void)munmap(buf, cap);
+        atomic_fetch_sub_explicit(&g_stat_mapped_cur, (uint64_t)cap, memory_order_relaxed);
+    }
 }
 
 static void odirect_tls_destructor(void *ptr) {
@@ -103,24 +106,8 @@ static void odirect_tls_destructor(void *ptr) {
 }
 
 static void odirect_tls_atexit(void) {
-    /* Cleanly release main-thread or still-registered mappings at process exit */
-    pthread_mutex_lock(&g_tls_mu);
-    for (uint32_t i = 0u; i < Q4_ODIRECT_TLS_MAX_THREADS; i++) {
-        if (g_tls_slots[i].in_use) {
-            if (g_tls_slots[i].buf && g_tls_slots[i].cap > 0u) {
-                (void)munmap(g_tls_slots[i].buf, g_tls_slots[i].cap);
-                atomic_fetch_sub_explicit(&g_stat_mapped_cur,
-                                          (uint64_t)g_tls_slots[i].cap,
-                                          memory_order_relaxed);
-            }
-            g_tls_slots[i].buf    = NULL;
-            g_tls_slots[i].cap    = 0u;
-            g_tls_slots[i].in_use = false;
-            atomic_fetch_sub_explicit(&g_stat_active_thr, 1ULL, memory_order_relaxed);
-        }
-    }
-    pthread_mutex_unlock(&g_tls_mu);
-    g_tls_my_slot = NULL;
+    /* Only unmap the calling thread's own slot; never cross-thread munmap live workers. */
+    q4_odirect_tls_destroy_current();
 }
 
 static void odirect_tls_init_once(void) {
@@ -1150,23 +1137,22 @@ int q4_tree_verify_sample_lattice_t_gt_0(const q4_spec_tree_t *tree,
     return 0;
 }
 
-int q4_tree_verify_sample_stoch_t_gt_0(const q4_spec_tree_t *tree,
-                                       const q4_tree_calib_meta_t *meta,
-                                       const float *target_probs_flat,
-                                       const float *draft_probs_flat,
-                                       uint32_t vocab,
-                                       uint32_t max_accept,
-                                       uint64_t *rng_state,
-                                       q4_tree_win_path_t *out_win) {
+int q4_tree_verify_sample_stoch_t_gt_0_ws(const q4_spec_tree_t *tree,
+                                          const q4_tree_calib_meta_t *meta,
+                                          const float *target_probs_flat,
+                                          const float *draft_probs_flat,
+                                          uint32_t vocab,
+                                          uint32_t max_accept,
+                                          uint64_t *rng_state,
+                                          double *scratch_vocab,
+                                          q4_tree_win_path_t *out_win) {
     if (!tree || !meta || !target_probs_flat || !draft_probs_flat ||
-        vocab == 0u || !rng_state || !out_win) {
+        vocab == 0u || !rng_state || !scratch_vocab || !out_win) {
         return -1;
     }
     if (!q4_tree_validate_general(tree)) return -1;
 
-    double *p_res = (double *)malloc((size_t)vocab * sizeof(double));
-    if (!p_res) return -1;
-
+    double *p_res = scratch_vocab;
     memset(out_win, 0, sizeof(*out_win));
     out_win->win_path[0] = 0u;
     out_win->n_keep      = 1u;
@@ -1193,15 +1179,22 @@ int q4_tree_verify_sample_stoch_t_gt_0(const q4_spec_tree_t *tree,
             }
         }
         if (n_ch == 0u) {
-            out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, 1.0, rng_state);
-            free(p_res);
+            out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, (sum_p > 0.0) ? 1.0 : 0.0, rng_state);
             return 0;
         }
 
         const float *q_row = draft_probs_flat + (size_t)cur * (size_t)vocab;
+        /* Normalize q_row so unnormalized draft vectors still satisfy sum(q) == 1 */
+        double sum_q = 0.0;
+        for (uint32_t v = 0u; v < vocab; v++) {
+            if (isfinite(q_row[v]) && q_row[v] > 0.0f) sum_q += (double)q_row[v];
+        }
+        const double inv_sum_q = (sum_q > 0.0) ? (1.0 / sum_q) : 0.0;
+
         bool accepted_any = false;
         uint32_t excl_toks[Q4_TREE_MAX_NODES];
         uint32_t n_excl = 0u;
+        double cur_p_mass = (sum_p > 0.0) ? 1.0 : 0.0;
 
         /* Sequential SpecInfer rejection using exact uncalibrated q_prob & O(1) sibling_norm */
         for (uint32_t i = 0u; i < n_ch; i++) {
@@ -1236,23 +1229,35 @@ int q4_tree_verify_sample_stoch_t_gt_0(const q4_spec_tree_t *tree,
                     if (excl_toks[e] == v) { was_ex = true; break; }
                 }
                 double qv = 0.0;
-                if (!was_ex && isfinite(q_row[v]) && q_row[v] > 0.0f) {
-                    qv = (double)q_row[v] / norm_q;
+                if (!was_ex && inv_sum_q > 0.0 && isfinite(q_row[v]) && q_row[v] > 0.0f) {
+                    qv = ((double)q_row[v] * inv_sum_q) / norm_q;
                 }
                 double diff = p_res[v] - qv;
-                p_res[v] = (diff > 0.0) ? diff : 0.0;
-                new_sum += p_res[v];
+                if (diff > 0.0) new_sum += diff;
             }
             if (new_sum > 0.0) {
                 const double inv = 1.0 / new_sum;
-                for (uint32_t v = 0u; v < vocab; v++) p_res[v] *= inv;
+                for (uint32_t v = 0u; v < vocab; v++) {
+                    bool was_ex = false;
+                    for (uint32_t e = 0u; e < n_excl; e++) {
+                        if (excl_toks[e] == v) { was_ex = true; break; }
+                    }
+                    double qv = 0.0;
+                    if (!was_ex && inv_sum_q > 0.0 && isfinite(q_row[v]) && q_row[v] > 0.0f) {
+                        qv = ((double)q_row[v] * inv_sum_q) / norm_q;
+                    }
+                    double diff = p_res[v] - qv;
+                    p_res[v] = (diff > 0.0) ? (diff * inv) : 0.0;
+                }
+                cur_p_mass = 1.0;
             }
+            /* If new_sum == 0.0 (exact p_res == q_cond_vec), retain previous valid p_res
+             * so fallback sampling still draws from exact target support (never token 0). */
             excl_toks[n_excl++] = (uint32_t)tok;
         }
 
         if (!accepted_any) {
-            out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, 1.0, rng_state);
-            free(p_res);
+            out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, cur_p_mass, rng_state);
             return 0;
         }
     }
@@ -1266,8 +1271,31 @@ int q4_tree_verify_sample_stoch_t_gt_0(const q4_spec_tree_t *tree,
         sum_p += pv;
     }
     out_win->next_tok = sample_from_unnorm_vec(p_res, vocab, sum_p, rng_state);
-    free(p_res);
     return 0;
+}
+
+int q4_tree_verify_sample_stoch_t_gt_0(const q4_spec_tree_t *tree,
+                                       const q4_tree_calib_meta_t *meta,
+                                       const float *target_probs_flat,
+                                       const float *draft_probs_flat,
+                                       uint32_t vocab,
+                                       uint32_t max_accept,
+                                       uint64_t *rng_state,
+                                       q4_tree_win_path_t *out_win) {
+    if (vocab == 0u) return -1;
+    if (vocab <= 1024u) {
+        double stack_ws[1024];
+        return q4_tree_verify_sample_stoch_t_gt_0_ws(tree, meta, target_probs_flat,
+                                                     draft_probs_flat, vocab, max_accept,
+                                                     rng_state, stack_ws, out_win);
+    }
+    double *heap_ws = (double *)malloc((size_t)vocab * sizeof(double));
+    if (!heap_ws) return -1;
+    int rc = q4_tree_verify_sample_stoch_t_gt_0_ws(tree, meta, target_probs_flat,
+                                                   draft_probs_flat, vocab, max_accept,
+                                                   rng_state, heap_ws, out_win);
+    free(heap_ws);
+    return rc;
 }
 
 void q4_hopt_init(q4_hopt_ctrl_t *h,

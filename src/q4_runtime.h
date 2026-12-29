@@ -121,6 +121,7 @@ typedef struct q4_mem_pressure_guard {
     bool                    sticky_floor_active; /* Latched true after first shrink when no_regrow_churn */
     q4_mem_pressure_level_t last_level;
     uint64_t                last_shrink_ns;
+    uint64_t                next_routine_shrink_ns; /* MobiInfer#777 monotonic routine deadline */
     uint64_t                last_poll_ns;
     uint64_t                shrink_events;
     uint64_t                regrow_blocked_events;

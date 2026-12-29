@@ -341,7 +341,18 @@ int q4_tree_verify_sample_lattice_t_gt_0(const struct q4_spec_tree *tree,
                                          struct q4_tree_win_path *out_win);
 
 /* Exact TV=0 lossless T>0 sequential multi-sibling rejection sampling for stochastically
- * sampled trees using exact uncalibrated meta->q_prob[] and O(1) meta->sibling_norm[]. */
+ * sampled trees using exact uncalibrated meta->q_prob[] and O(1) meta->sibling_norm[].
+ * _ws() accepts a caller-owned double[vocab] workspace (zero heap alloc on hot paths);
+ * the wrapper uses a 1024-double stack fast path for small vocabularies. */
+int q4_tree_verify_sample_stoch_t_gt_0_ws(const struct q4_spec_tree *tree,
+                                          const q4_tree_calib_meta_t *meta,
+                                          const float *target_probs_flat,
+                                          const float *draft_probs_flat,
+                                          uint32_t vocab,
+                                          uint32_t max_accept,
+                                          uint64_t *rng_state,
+                                          double *scratch_vocab,
+                                          struct q4_tree_win_path *out_win);
 int q4_tree_verify_sample_stoch_t_gt_0(const struct q4_spec_tree *tree,
                                        const q4_tree_calib_meta_t *meta,
                                        const float *target_probs_flat,
