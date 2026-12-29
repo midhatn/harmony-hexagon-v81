@@ -221,6 +221,42 @@ void q4_img_vae_bpb_cfg_default(q4_img_vae_bpb_cfg_t *cfg,
                                 uint32_t out_h,
                                 uint32_t scale_factor);
 
+/* Live free-RAM FLUX.2 Stage-3 VAE decode planner (clean-room Apache-2.0):
+ * estimates exact OpenCL / CPU activation + weight peak bytes and selects
+ * untiled vs blend_per_batch tiled decode (512 -> 384 -> 256 px) against live
+ * MemAvailable minus an OS/LMKD safety cushion so 8 GB and busy 12/16 GB phones
+ * never OOM at Stage 3 after DiT sampling finishes. */
+typedef struct q4_img_flux2_decode_plan {
+    bool     use_blend_per_batch;
+    uint32_t tile_px;
+    uint32_t overlap_px;
+    uint64_t full_est_peak_bytes;
+    uint64_t planned_est_peak_bytes;
+    uint64_t live_avail_bytes;
+    uint64_t reserve_floor_bytes;
+} q4_img_flux2_decode_plan_t;
+
+uint64_t q4_img_flux2_vae_est_peak_bytes(uint32_t w_px,
+                                         uint32_t h_px,
+                                         uint32_t c0,
+                                         uint32_t c1,
+                                         uint32_t c2,
+                                         uint32_t c3,
+                                         bool gpu_opencl);
+
+void q4_img_flux2_vae_plan_decode_live(uint32_t dec_w,
+                                       uint32_t dec_h,
+                                       uint32_t c0,
+                                       uint32_t c1,
+                                       uint32_t c2,
+                                       uint32_t c3,
+                                       bool gpu_opencl,
+                                       uint64_t live_avail_bytes,
+                                       bool low_ram_device,
+                                       bool force_bpb,
+                                       uint32_t req_tile_px,
+                                       q4_img_flux2_decode_plan_t *out_plan);
+
 /* Rule-2 analytical & exact scratch-buffer memory accounting for blend_per_batch VAE decode. */
 int  q4_img_vae_bpb_estimate_memory(uint32_t out_w,
                                     uint32_t out_h,
