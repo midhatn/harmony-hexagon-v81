@@ -976,6 +976,7 @@ Java_com_harmony_qwen4_engine_HarmonyNative_nativeProbeNpuFastRpc(
             pr.dsp_skel_found     = true;
             pr.unsigned_pd_ok     = hw->unsigned_pd;
             pr.ping_ok            = true;
+            q4_engine_get_fastrpc_rtt_ms(g_eng, &pr.ping_rtt_ms, NULL);
             pr.vtcm_mb            = (double)hw->vtcm_bytes / (1024.0 * 1024.0);
             pr.dma40_ok           = hw->extended_map;
             pr.mem_total_mb       = si.mem_total_mb;

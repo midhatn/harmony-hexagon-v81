@@ -8352,7 +8352,7 @@ struct q4_engine {
 #endif
 };
 
-static inline void eng_record_fastrpc_rtt_ms_sample(q4_engine_t *eng, double rtt_ms) {
+static inline __attribute__((unused)) void eng_record_fastrpc_rtt_ms_sample(q4_engine_t *eng, double rtt_ms) {
     if (!eng || !isfinite(rtt_ms) || rtt_ms < 0.0) return;
     pthread_mutex_lock(&eng->stat_mu);
     eng->fastrpc_rtt_ring_ms[eng->fastrpc_rtt_head] = rtt_ms;
@@ -12274,7 +12274,10 @@ static void eng_hist_commit_verify(q4_engine_t *eng,
 }
 
 static bool fb_aead_box_is_active_cb(void *ctx) {
-    return q4_kv_aead_box_is_active((const q4_kv_aead_box_t *)ctx);
+    /* Fail-closed contract (#326 R2): whenever Q4_KV_AEAD=1 is enabled, persistence
+     * writers MUST take the AEAD path even if shredded or unarmed (box->sess == NULL),
+     * where q4_kv_aead_box_seal_* returns Q4_AEAD_ERR_SHREDDED with zero plaintext I/O. */
+    return q4_kv_aead_box_is_enabled((const q4_kv_aead_box_t *)ctx);
 }
 
 static int fb_aead_box_seal_file_cb(void *ctx,
@@ -16639,6 +16642,14 @@ struct q4_kv_aead_box *q4_engine_get_kv_aead_box(q4_engine_t *eng) {
     if (!eng || !eng->flashkv_mu_init) return NULL;
     pthread_mutex_lock(&eng->flashkv_mu);
     q4_kv_aead_box_t *b = eng->kv_aead_box;
+    pthread_mutex_unlock(&eng->flashkv_mu);
+    return b;
+}
+
+struct q4_kv_aead_box *q4_engine_retain_kv_aead_box(q4_engine_t *eng) {
+    if (!eng || !eng->flashkv_mu_init) return NULL;
+    pthread_mutex_lock(&eng->flashkv_mu);
+    q4_kv_aead_box_t *b = eng->kv_aead_box ? q4_kv_aead_box_retain(eng->kv_aead_box) : NULL;
     pthread_mutex_unlock(&eng->flashkv_mu);
     return b;
 }

@@ -507,6 +507,13 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             ])
             self.assertEqual(rc_ok, 0)
 
+            # Passing --strict-env-contract WITHOUT --android-root MUST fail closed!
+            rc_no_andr = vabi.main([
+                "--engine-root", str(eng),
+                "--strict-env-contract",
+            ])
+            self.assertEqual(rc_no_andr, 1)
+
     def test_17_section_stripped_elf_uses_pt_dynamic_and_fails_closed_without_dynamic(self) -> None:
         """[#326-5.2] Stripped ELFs (e_shnum=0) parse PT_DYNAMIC cleanly and fail closed when PT_DYNAMIC is absent."""
         with tempfile.TemporaryDirectory() as td:
@@ -598,12 +605,18 @@ class TestVerifyV42JniAbiParity(unittest.TestCase):
             so_64k.write_bytes(vabi.build_synthetic_elf64_arm64(spec.so_filename, syms, pt_load_align=0x10000))
             self.assertTrue(vabi.audit_arm64_jni_so(spec, so_64k, exp_java, nm_bin=None).passed)
 
-            # 0x6000 (not a multiple of 0x4000) fails!
+            # 0x6000 (not a multiple of 0x4000) and 0xC000 (multiple of 0x4000 but NOT a power of 2!) fail!
             so_24k = tmp / "bad_24k.so"
             so_24k.write_bytes(vabi.build_synthetic_elf64_arm64(spec.so_filename, syms, pt_load_align=0x6000))
             r_24k = vabi.audit_arm64_jni_so(spec, so_24k, exp_java, nm_bin=None)
             self.assertFalse(r_24k.passed)
             self.assertTrue(any("Non-16KB PT_LOAD alignment" in f for f in r_24k.failures), r_24k.failures)
+
+            so_48k = tmp / "bad_48k.so"
+            so_48k.write_bytes(vabi.build_synthetic_elf64_arm64(spec.so_filename, syms, pt_load_align=0xC000))
+            r_48k = vabi.audit_arm64_jni_so(spec, so_48k, exp_java, nm_bin=None)
+            self.assertFalse(r_48k.passed)
+            self.assertTrue(any("Non-16KB PT_LOAD alignment" in f for f in r_48k.failures), r_48k.failures)
 
             # p_align=0x4000 but p_offset=0, p_vaddr=0x1000 (non-congruent mod 16KB!) MUST fail!
             so_incong = tmp / "bad_congruence.so"

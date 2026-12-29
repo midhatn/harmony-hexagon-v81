@@ -1035,7 +1035,7 @@ static bool test_find_first_file_with_ext(const char *dir, const char *ext,
 }
 
 static bool test_fa_aead_is_active_cb(void *ctx) {
-    return q4_kv_aead_box_is_active((const q4_kv_aead_box_t *)ctx);
+    return q4_kv_aead_box_is_enabled((const q4_kv_aead_box_t *)ctx);
 }
 static int test_fa_aead_seal_cb(void *ctx, const uint8_t *aad, size_t aad_len,
                                 const uint8_t *pt, size_t len,
@@ -1562,7 +1562,33 @@ static void test_326_6_p2_hardening_and_bug7_telemetry(void) {
     CHECK(srv != NULL, "#326-6.1 start HTTP server for P2 hardening tests");
     if (!srv) { q4_engine_close(eng); return; }
 
-    /* 1) Re-arm session_create() == NULL MUST return -1 cleanly */
+    /* 1) Re-arm session_create() == NULL MUST return -1 cleanly AND keep persistence fail-closed! */
+    char r2_root[256], r2_pc_dir[320], r2_ks_dir[320], r2_fa_path[320], r2_live_oom[320], r2_live_shred[320], r2_live_plain[320];
+    snprintf(r2_root, sizeof(r2_root), "/tmp/harmony_326_r2fc_%ld_%llu",
+             (long)getpid(), (unsigned long long)now_ms());
+    snprintf(r2_pc_dir,     sizeof(r2_pc_dir),     "%s/pc", r2_root);
+    snprintf(r2_ks_dir,     sizeof(r2_ks_dir),     "%s/ks", r2_root);
+    snprintf(r2_fa_path,    sizeof(r2_fa_path),    "%s/fa.bin", r2_root);
+    snprintf(r2_live_oom,   sizeof(r2_live_oom),   "%s/oom.q4state", r2_root);
+    snprintf(r2_live_shred, sizeof(r2_live_shred), "%s/shred.q4state", r2_root);
+    snprintf(r2_live_plain, sizeof(r2_live_plain), "%s/plain.q4state", r2_root);
+    CHECK(mkdir(r2_root, 0700) == 0 && mkdir(r2_pc_dir, 0700) == 0 && mkdir(r2_ks_dir, 0700) == 0,
+          "#326-R2 create fail-closed AEAD test dirs");
+
+    q4_engine_config_t fc_ecfg;
+    q4_engine_config_default(&fc_ecfg);
+    fc_ecfg.cpu_ref_mode           = true;
+    fc_ecfg.state_cache_dir        = r2_pc_dir;
+    fc_ecfg.state_cache_max_mb     = 32u;
+    fc_ecfg.prefix_cache_ram_slots = 1u;
+    fc_ecfg.kv_snapshot_dir        = r2_ks_dir;
+    fc_ecfg.kv_snapshot_max_bytes  = 32ULL * 1024ULL * 1024ULL;
+    fc_ecfg.kv_aead_box            = q4_engine_retain_kv_aead_box(eng);
+    q4_engine_t *fc_eng = q4_engine_open(&fc_ecfg);
+    CHECK(fc_eng != NULL && fc_ecfg.kv_aead_box != NULL,
+          "#326-R2 retain_kv_aead_box wires shared box into fail-closed test engine");
+    if (fc_ecfg.kv_aead_box) q4_kv_aead_box_release(fc_ecfg.kv_aead_box);
+
     q4_kv_aead_set_mock_create_fail(true);
     bool did_shred = false;
     uint64_t ev_cnt = 0ULL;
@@ -1570,6 +1596,106 @@ static void test_326_6_p2_hardening_and_bug7_telemetry(void) {
           did_shred && ev_cnt == 1ULL,
           "#326-6.1 q4_http_shred_kv_aead_ex returns -1 when re-arm session_create fails");
     q4_kv_aead_set_mock_create_fail(false);
+
+    /* R2 [P1] Fail-closed proof after re-arm OOM (enabled==true, sess==NULL): ZERO plaintext writes! */
+    if (fc_eng) {
+        q4_kv_aead_box_t *fc_box = q4_engine_retain_kv_aead_box(fc_eng);
+        CHECK(fc_box != NULL && q4_kv_aead_box_is_enabled(fc_box) && !q4_kv_aead_box_is_active(fc_box),
+              "#326-R2 post-OOM box reports enabled=true, active=false");
+        const int32_t fc_toks[8] = { 11, 22, 33, 44, 55, 66, 77, 88 };
+        q4_prefix_state_t fc_ps;
+        test_make_dummy_prefix_state(&fc_ps, 8u, 512u, 0u);
+        char found_path[512];
+
+        CHECK(q4_engine_export_live_state_file(fc_eng, r2_live_oom, NULL) != 0 &&
+              access(r2_live_oom, F_OK) != 0,
+              "#326-R2 post-OOM .q4state export fails closed with zero plaintext file");
+        (void)q4_prefix_cache_save(q4_engine_prefix_cache(fc_eng), fc_toks, 8u, Q4_PC_ANCHOR_EXACT, &fc_ps);
+        CHECK(!test_find_first_file_with_ext(r2_pc_dir, ".q4state", found_path, sizeof(found_path)) &&
+              !test_find_first_file_with_ext(r2_pc_dir, ".q4pc", found_path, sizeof(found_path)),
+              "#326-R2 post-OOM prefix_cache disk save writes zero plaintext .q4state/.q4pc");
+        CHECK(q4_kv_snapshot_save(q4_engine_kv_snapshot(fc_eng), fc_toks, 8u, Q4_PC_ANCHOR_EXACT, &fc_ps) != 0 &&
+              !test_find_first_file_with_ext(r2_ks_dir, ".q4ks", found_path, sizeof(found_path)),
+              "#326-R2 post-OOM kv_snapshot save fails closed with zero plaintext .q4ks");
+
+        q4_fa_config_t faf;
+        q4_fa_config_default(&faf);
+        faf.n_qsa_layers         = 1u;
+        faf.active_ring_layers   = 1u;
+        faf.max_ctx_toks         = 64u;
+        faf.min_spill_ctx_toks   = 8u;
+        faf.topk_tokens          = 8u;
+        faf.cache_capacity_pages = 2u;
+        faf.spill_path           = r2_fa_path;
+        q4_flashadapter_kv_t *fc_fa = q4_fa_create(&faf);
+        CHECK(fc_fa != NULL, "#326-R2 create FlashAdapter-KV for fail-closed spill test");
+        if (fc_fa && fc_box) {
+            q4_fa_aead_hooks_t fah;
+            memset(&fah, 0, sizeof(fah));
+            fah.ctx       = fc_box;
+            fah.is_active = test_fa_aead_is_active_cb;
+            fah.seal_buf  = test_fa_aead_seal_cb;
+            fah.open_buf  = test_fa_aead_open_cb;
+            fah.retain    = test_fa_aead_retain_cb;
+            fah.release   = test_fa_aead_release_cb;
+            q4_fa_set_aead_hooks(fc_fa, &fah);
+            float k_in[512], v_in[512], k_ix[128];
+            for (uint32_t d = 0u; d < 512u; ++d) { k_in[d] = 0.01f * (float)(d + 1u); v_in[d] = -0.02f * (float)(d + 1u); }
+            for (uint32_t d = 0u; d < 128u; ++d) k_ix[d] = 0.05f * (float)(d + 1u);
+            int spill_fail_cnt = 0;
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                if (q4_fa_ingest_token(fc_fa, 0u, t, k_in, v_in, k_ix) != Q4_FA_OK) spill_fail_cnt++;
+            }
+            q4_fa_stats_t fast;
+            q4_fa_get_stats(fc_fa, &fast);
+            CHECK(spill_fail_cnt >= 1 && fast.pages_spilled == 0ULL &&
+                  fast.ufs_bytes_written == 0ULL && fast.aead_pages_sealed == 0ULL &&
+                  fast.io_errors >= 1ULL,
+                  "#326-R2 post-OOM FlashAdapter-KV spill fails closed with zero plaintext 4 KiB writes");
+
+            /* Also verify explicit shred with rearm=false fails closed across all 4 writers! */
+            CHECK(q4_http_shred_kv_aead_ex(srv, "rearm_for_r2", true, NULL, NULL, NULL) == 0 &&
+                  q4_kv_aead_box_is_active(fc_box),
+                  "#326-R2 re-arm box before rearm=false shred proof");
+            CHECK(q4_http_shred_kv_aead_ex(srv, "bg_no_rearm", false, NULL, NULL, NULL) == 0 &&
+                  q4_kv_aead_box_is_enabled(fc_box) && !q4_kv_aead_box_is_active(fc_box),
+                  "#326-R2 shred(rearm=false) leaves enabled=true, active=false");
+            CHECK(q4_engine_export_live_state_file(fc_eng, r2_live_shred, NULL) != 0 &&
+                  access(r2_live_shred, F_OK) != 0,
+                  "#326-R2 shred(rearm=false) .q4state export fails closed with zero plaintext file");
+            (void)q4_prefix_cache_save(q4_engine_prefix_cache(fc_eng), fc_toks, 8u, Q4_PC_ANCHOR_EXACT, &fc_ps);
+            CHECK(!test_find_first_file_with_ext(r2_pc_dir, ".q4state", found_path, sizeof(found_path)) &&
+                  !test_find_first_file_with_ext(r2_pc_dir, ".q4pc", found_path, sizeof(found_path)),
+                  "#326-R2 shred(rearm=false) prefix_cache writes zero plaintext .q4state/.q4pc");
+            CHECK(q4_kv_snapshot_save(q4_engine_kv_snapshot(fc_eng), fc_toks, 8u, Q4_PC_ANCHOR_EXACT, &fc_ps) != 0 &&
+                  !test_find_first_file_with_ext(r2_ks_dir, ".q4ks", found_path, sizeof(found_path)),
+                  "#326-R2 shred(rearm=false) kv_snapshot fails closed with zero plaintext .q4ks");
+            int shred_spill_fails = 0;
+            for (uint32_t t = 16u; t < 24u; ++t) {
+                if (q4_fa_ingest_token(fc_fa, 0u, t, k_in, v_in, k_ix) != Q4_FA_OK) shred_spill_fails++;
+            }
+            q4_fa_get_stats(fc_fa, &fast);
+            CHECK(shred_spill_fails >= 1 && fast.pages_spilled == 0ULL && fast.ufs_bytes_written == 0ULL,
+                  "#326-R2 shred(rearm=false) FlashAdapter-KV spill fails closed with zero plaintext writes");
+
+            /* Confirm Q4_KV_AEAD=0 opt-out (enabled=false) still writes plaintext Q4ST cleanly,
+             * then restore enabled=true + shredded for the subsequent telemetry assertion below. */
+            CHECK(q4_kv_aead_box_set_enabled(fc_box, false) == 0 && !q4_kv_aead_box_is_enabled(fc_box),
+                  "#326-R2 Q4_KV_AEAD=0 opt-out sets enabled=false");
+            uint32_t plain_magic = 0u;
+            CHECK(q4_engine_export_live_state_file(fc_eng, r2_live_plain, NULL) == 0 &&
+                  test_read_file_magic(r2_live_plain, &plain_magic) && plain_magic != Q4_AEAD_MAGIC_LE,
+                  "#326-R2 Q4_KV_AEAD=0 opt-out permits normal plaintext .q4state export");
+            CHECK(q4_kv_aead_box_set_enabled(fc_box, true) == 0 &&
+                  q4_http_shred_kv_aead_ex(srv, "restore_shred", false, NULL, NULL, NULL) == 0,
+                  "#326-R2 restore enabled=true + shredded state for telemetry check");
+            q4_fa_destroy(fc_fa);
+        }
+        q4_prefix_state_free(&fc_ps);
+        if (fc_box) q4_kv_aead_box_release(fc_box);
+        q4_engine_close(fc_eng);
+    }
+    test_rm_tree(r2_root);
 
     /* 2) Real [q4:perf] anomalies (incl. live invalid rot_in counter + mock counters) & Bug #7 RTT/ADPF telemetry */
     q4_engine_set_mock_perf_anomalies(eng, 3ULL, 2ULL, 1ULL);
