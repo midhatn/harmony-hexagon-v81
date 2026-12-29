@@ -62,6 +62,8 @@ typedef void     *ocl_event;
 #define OCL_DEVICE_TYPE_GPU            (1ULL << 2)
 #define OCL_DEVICE_MAX_COMPUTE_UNITS   0x1002u
 #define OCL_DEVICE_MAX_WORK_GROUP_SIZE 0x1004u
+#define OCL_DEVICE_MAX_MEM_ALLOC_SIZE  0x1010u
+#define OCL_DEVICE_GLOBAL_MEM_SIZE     0x101Fu
 #define OCL_DEVICE_NAME                0x102Bu
 #define OCL_DEVICE_EXTENSIONS          0x1030u
 #define OCL_DEVICE_OPENCL_C_VERSION    0x103Du
@@ -1075,9 +1077,26 @@ typedef struct ocl_vae_ctx {
     uint32_t          max_cu;
     uint32_t          max_wg;
     uint32_t          wave_sz;
+    uint64_t          max_mem_alloc_bytes;
+    uint64_t          global_mem_bytes;
     bool              cache_hit;
     bool              prof_on;
 } ocl_vae_ctx_t;
+
+bool q4_img_ocl_alloc_within_limits(uint64_t single_buf_bytes,
+                                    uint64_t total_buf_bytes,
+                                    uint64_t max_mem_alloc_bytes,
+                                    uint64_t global_mem_bytes) {
+    if (single_buf_bytes == 0ULL || total_buf_bytes == 0ULL) return false;
+    if (max_mem_alloc_bytes > 0ULL && single_buf_bytes > max_mem_alloc_bytes) {
+        return false;
+    }
+    if (global_mem_bytes > 0ULL) {
+        const uint64_t usable_global = global_mem_bytes - (global_mem_bytes / 8ULL);
+        if (total_buf_bytes > usable_global) return false;
+    }
+    return true;
+}
 
 static void ocl_ctx_destroy(ocl_vae_ctx_t *o) {
     if (!o) return;
@@ -1401,13 +1420,19 @@ static bool ocl_ctx_init(ocl_vae_ctx_t *o, const char *pack_path) {
     const bool has_subgrp  = (has_cl2 && strstr(ext_buf, "cl_khr_subgroups") != NULL);
     const bool has_qperf   = (strstr(ext_buf, "cl_qcom_perf_hint") != NULL);
 
-    ocl_uint max_cu = 0u;
-    size_t   max_wg = 0u;
+    ocl_uint  max_cu    = 0u;
+    size_t    max_wg    = 0u;
+    ocl_ulong max_alloc = 0ULL;
+    ocl_ulong glob_mem  = 0ULL;
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_COMPUTE_UNITS, sizeof(max_cu), &max_cu, NULL);
     (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
-    o->max_cu  = (max_cu > 0u) ? max_cu : 12u;
-    o->max_wg  = (max_wg >= 64u && max_wg <= 4096u) ? (uint32_t)max_wg : 256u;
-    o->wave_sz = has_qcom_sg ? 64u : 32u;
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_alloc), &max_alloc, NULL);
+    (void)o->cl.GetDeviceInfo(dev, OCL_DEVICE_GLOBAL_MEM_SIZE, sizeof(glob_mem), &glob_mem, NULL);
+    o->max_cu              = (max_cu > 0u) ? max_cu : 12u;
+    o->max_wg              = (max_wg >= 64u && max_wg <= 4096u) ? (uint32_t)max_wg : 256u;
+    o->wave_sz             = has_qcom_sg ? 64u : 32u;
+    o->max_mem_alloc_bytes = (uint64_t)max_alloc;
+    o->global_mem_bytes    = (uint64_t)glob_mem;
 
     intptr_t props[8];
     int pi = 0;
@@ -2278,6 +2303,23 @@ static int wan_vae_decode_ocl_locked(q4_img_vae_ocl_cache_t *c,
     const size_t sp0           = (size_t)h_lat * (size_t)w_lat;
     const size_t max_f32_bytes = 6144u  * sp0 * sizeof(float);
     const size_t max_f16_bytes = 12288u * sp0 * sizeof(uint16_t);
+    const uint64_t wan_single_b = (max_f32_bytes >= max_f16_bytes)
+                                ? (uint64_t)max_f32_bytes : (uint64_t)max_f16_bytes;
+    const uint64_t wan_total_b  = 3ULL * (uint64_t)max_f32_bytes + (uint64_t)max_f16_bytes +
+                                  16ULL * (uint64_t)sp0 * (uint64_t)sizeof(float);
+    if (!q4_img_ocl_alloc_within_limits(wan_single_b, wan_total_b,
+                                        o->max_mem_alloc_bytes, o->global_mem_bytes)) {
+        if (log_banner) {
+            fprintf(stderr,
+                    "[q4-img] WanVAE OpenCL pre-check: single=%.0f MiB total=%.0f MiB exceeds device limit "
+                    "(max_alloc=%.0f MiB, global=%.0f MiB); requesting tiled/fallback decode\n",
+                    (double)wan_single_b / (1024.0 * 1024.0),
+                    (double)wan_total_b / (1024.0 * 1024.0),
+                    (double)o->max_mem_alloc_bytes / (1024.0 * 1024.0),
+                    (double)o->global_mem_bytes / (1024.0 * 1024.0));
+        }
+        return Q4_IMG_ERR_OOM;
+    }
     ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
     ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
     cur     = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, max_f32_bytes, NULL, &e0);
@@ -2584,6 +2626,28 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     if ((size_t)3u * C3 * sp0 > peak_f32_el) peak_f32_el = (size_t)3u * C3 * sp0;
     if (peak_f32_el > peak_f16_el) peak_f16_el = peak_f32_el;
 
+    /* Pre-check against CL_DEVICE_MAX_MEM_ALLOC_SIZE & CL_DEVICE_GLOBAL_MEM_SIZE before
+     * calling clCreateBuffer (guards Adreno 840 1,385 MiB / mid-tier 512 MiB driver limits!). */
+    const uint64_t f32_buf_b = (uint64_t)peak_f32_el * (uint64_t)sizeof(float);
+    const uint64_t f16_buf_b = (uint64_t)peak_f16_el * (uint64_t)sizeof(uint16_t);
+    const uint64_t in_buf_b  = 32ULL * (uint64_t)sp0 * (uint64_t)sizeof(float);
+    const uint64_t single_b  = (f32_buf_b >= f16_buf_b) ? f32_buf_b : f16_buf_b;
+    const uint64_t total_b   = 3ULL * f32_buf_b + f16_buf_b + in_buf_b;
+    if (!q4_img_ocl_alloc_within_limits(single_b, total_b,
+                                        o->max_mem_alloc_bytes, o->global_mem_bytes)) {
+        fprintf(stderr,
+                "[q4-img] Flux2VAE OpenCL pre-check: single=%.0f MiB total=%.0f MiB exceeds device limit "
+                "(max_alloc=%.0f MiB, global=%.0f MiB); requesting tiled decode\n",
+                (double)single_b / (1024.0 * 1024.0),
+                (double)total_b / (1024.0 * 1024.0),
+                (double)o->max_mem_alloc_bytes / (1024.0 * 1024.0),
+                (double)o->global_mem_bytes / (1024.0 * 1024.0));
+        free(z32_host);
+        pthread_mutex_unlock(&c->mu);
+        if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
+        return Q4_IMG_ERR_OOM;
+    }
+
     /* Alias mid_attn qkv_nc4 -> tmp_f32 and qkv_row -> nxt (in-order queue; -36/-144 MiB GPU RAM!). */
     ocl_mem cur = NULL, nxt = NULL, tmp_f32 = NULL, tmp_f16 = NULL, d_in = NULL;
     ocl_int e0 = OCL_SUCCESS, e1 = OCL_SUCCESS, e2 = OCL_SUCCESS, e3 = OCL_SUCCESS, e6 = OCL_SUCCESS;
@@ -2593,11 +2657,12 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     tmp_f16 = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_WRITE, peak_f16_el * sizeof(uint16_t), NULL, &e3);
     d_in    = o->cl.CreateBuffer(o->ctx, OCL_MEM_READ_ONLY | OCL_MEM_COPY_HOST_PTR,
                                  32u * sp0 * sizeof(float), (void *)z32_ptr, &e6);
-    bool ok = (cur && e0 == OCL_SUCCESS &&
-               nxt && e1 == OCL_SUCCESS &&
-               tmp_f32 && e2 == OCL_SUCCESS &&
-               tmp_f16 && e3 == OCL_SUCCESS &&
-               d_in && e6 == OCL_SUCCESS);
+    const bool alloc_ok = (cur && e0 == OCL_SUCCESS &&
+                           nxt && e1 == OCL_SUCCESS &&
+                           tmp_f32 && e2 == OCL_SUCCESS &&
+                           tmp_f16 && e3 == OCL_SUCCESS &&
+                           d_in && e6 == OCL_SUCCESS);
+    bool ok = alloc_ok;
 
     if (ok) {
         uint32_t H = H0, W = W0;
@@ -2665,7 +2730,7 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
                 W0 * 8u, H0 * 8u, C0, C1, C2, C3, o->cache_hit ? "hit" : "miss",
                 warm_hit ? "hit" : "cold",
                 (double)(t_run0 - t_init0) * 1e-6, gpu_ms);
-    } else {
+    } else if (alloc_ok) {
         fprintf(stderr, "[q4-img] Flux2VAE OpenCL v6 GPU decode failed; falling back to Hexagon/CPU\n");
     }
 
@@ -2677,7 +2742,8 @@ int q4_img_flux2_vae_decode_ocl_cached(q4_img_vae_ocl_cache_t *cache,
     if (tmp_f16) o->cl.ReleaseMemObject(tmp_f16);
     pthread_mutex_unlock(&c->mu);
     if (owned_cache) q4_img_vae_ocl_cache_destroy(c);
-    return ok ? Q4_IMG_OK : Q4_IMG_ERR_DSP;
+    if (ok) return Q4_IMG_OK;
+    return alloc_ok ? Q4_IMG_ERR_DSP : Q4_IMG_ERR_OOM;
 }
 
 int q4_img_flux2_vae_decode_ocl_f32(const q4_img_file_t *vae_file,

@@ -2310,14 +2310,36 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
     uint32_t facefix_count = 0u;
 
     if (q4_img_flux2_vae_file_valid(eng->vae)) {
-        const bool want_bpb = req->tiled_vae_blend_per_batch ||
-                              (q4_img_is_low_ram_device() && (dec_w > 512u || dec_h > 512u));
-        if (want_bpb && !(req->dump_stage_dir && req->dump_stage_dir[0])) {
+        q4_img_flux2_vae_layout_t vae_lay;
+        uint32_t vc0 = 128u, vc1 = 256u, vc2 = 512u, vc3 = 512u;
+        if (q4_img_flux2_vae_parse_layout(eng->vae, &vae_lay)) {
+            vc0 = vae_lay.c_stage[0]; vc1 = vae_lay.c_stage[1];
+            vc2 = vae_lay.c_stage[2]; vc3 = vae_lay.c_stage[3];
+        }
+        const uint64_t live_avail_b = q4_img_mem_available_bytes();
+        q4_img_flux2_decode_plan_t dplan;
+        q4_img_flux2_vae_plan_decode_live(dec_w, dec_h, vc0, vc1, vc2, vc3,
+                                          !req->disable_gpu_vae,
+                                          live_avail_b,
+                                          q4_img_is_low_ram_device(),
+                                          req->tiled_vae_blend_per_batch,
+                                          req->vae_tile_px,
+                                          &dplan);
+        const bool can_bpb  = !(req->dump_stage_dir && req->dump_stage_dir[0]);
+        const bool want_bpb = can_bpb && dplan.use_blend_per_batch;
+        if (want_bpb) {
             q4_img_vae_bpb_cfg_t bpb_cfg;
             q4_img_vae_bpb_cfg_default(&bpb_cfg, dec_w, dec_h, 16u);
-            if (req->vae_tile_px >= 64u && req->vae_tile_px <= 1024u) {
-                bpb_cfg.tile_px    = req->vae_tile_px;
-                bpb_cfg.overlap_px = (bpb_cfg.tile_px >= 512u) ? 64u : 32u;
+            bpb_cfg.tile_px    = dplan.tile_px;
+            bpb_cfg.overlap_px = dplan.overlap_px;
+            if (live_avail_b > 0ULL) {
+                fprintf(stderr,
+                        "[q4-img] Flux2VAE live-RAM plan: blend_per_batch tile=%u ov=%u "
+                        "(full_est=%.0f MiB, tile_est=%.0f MiB, avail=%.0f MiB)\n",
+                        bpb_cfg.tile_px, bpb_cfg.overlap_px,
+                        (double)dplan.full_est_peak_bytes / (1024.0 * 1024.0),
+                        (double)dplan.planned_est_peak_bytes / (1024.0 * 1024.0),
+                        (double)live_avail_b / (1024.0 * 1024.0));
             }
             flux2_bpb_tile_ctx_t bctx = { eng, req->disable_gpu_vae, &vae_used_gpu, &vae_tm };
             q4_img_vae_bpb_stats_t bstats = {0};
@@ -2330,35 +2352,54 @@ static int run_flux2_klein_4b_generate(q4_img_engine_t *eng,
         } else {
             float *rgb_f32 = (float *)malloc(3u * sp_out * sizeof(float));
             if (!rgb_f32) {
-                free(latents_chw); free(final_rgb);
-                free(canvas_rgb); free(mask_u8); free(soft_alpha);
-                eng_set_err(eng, "Stage 3 FLUX.2 VAE FP32 RGB allocation failed");
-                return Q4_IMG_ERR_OOM;
+                rc = Q4_IMG_ERR_OOM;
+            } else {
+                rc = Q4_IMG_ERR_DSP;
+                if (!req->disable_gpu_vae) {
+                    rc = q4_img_flux2_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
+                                                            h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+                    if (rc == Q4_IMG_OK) vae_used_gpu = true;
+                }
+                /* If OpenCL rejected untiled decode with Q4_IMG_ERR_OOM (e.g. CL_DEVICE_MAX_MEM_ALLOC_SIZE)
+                 * on a >256px tileable frame, skip untiled CPU fallback and go straight to 256px
+                 * blend_per_batch GPU/CPU rescue below! */
+                const bool ocl_oom_can_tile = (rc == Q4_IMG_ERR_OOM && can_bpb &&
+                                               (dec_w > 256u || dec_h > 256u));
+                if (rc != Q4_IMG_OK && !ocl_oom_can_tile) {
+                    rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
+                                                            h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+                }
+                if (rc == Q4_IMG_OK) {
+                    if (req->dump_stage_dir && req->dump_stage_dir[0]) {
+                        (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgb_f32.bin",
+                                                  rgb_f32, 3u * sp_out);
+                    }
+                    for (size_t p = 0u; p < sp_out; p++) {
+                        final_rgb[p * 3u + 0u] = f32_to_u8_px(rgb_f32[0u * sp_out + p]);
+                        final_rgb[p * 3u + 1u] = f32_to_u8_px(rgb_f32[1u * sp_out + p]);
+                        final_rgb[p * 3u + 2u] = f32_to_u8_px(rgb_f32[2u * sp_out + p]);
+                    }
+                }
+                free(rgb_f32);
             }
-            rc = Q4_IMG_ERR_DSP;
-            if (!req->disable_gpu_vae) {
-                rc = q4_img_flux2_vae_decode_ocl_cached(eng->vae_ocl_cache, eng->vae, latents_chw,
-                                                        h_lat, w_lat, true, true, rgb_f32, &vae_tm);
-                if (rc == Q4_IMG_OK) vae_used_gpu = true;
-            }
-            if (rc != Q4_IMG_OK) {
-                rc = q4_img_flux2_vae_decode_rgb_f32_ex(eng->vae, eng->rpc, latents_chw,
-                                                        h_lat, w_lat, true, true, rgb_f32, &vae_tm);
+            /* OOM rescue: if untiled decode OOMs on >256px frame, retry via 256px blend_per_batch! */
+            if (rc == Q4_IMG_ERR_OOM && can_bpb && (dec_w > 256u || dec_h > 256u)) {
+                q4_img_vae_bpb_cfg_t rescue_cfg;
+                q4_img_vae_bpb_cfg_default(&rescue_cfg, dec_w, dec_h, 16u);
+                rescue_cfg.tile_px    = 256u;
+                rescue_cfg.overlap_px = 32u;
+                fprintf(stderr,
+                        "[q4-img] Flux2VAE untiled decode hit OOM (%ux%u); retrying 256px blend_per_batch rescue\n",
+                        dec_w, dec_h);
+                flux2_bpb_tile_ctx_t bctx = { eng, req->disable_gpu_vae, &vae_used_gpu, &vae_tm };
+                q4_img_vae_bpb_stats_t bstats = {0};
+                rc = q4_img_vae_decode_blend_per_batch_rgb_u8(latents_chw, 128u, h_lat, w_lat,
+                                                              &rescue_cfg, flux2_vae_bpb_tile_cb,
+                                                              &bctx, final_rgb, &bstats);
+                if (rc == Q4_IMG_OK) vae_used_bpb = true;
             }
             free(latents_chw);
             latents_chw = NULL;
-            if (rc == Q4_IMG_OK) {
-                if (req->dump_stage_dir && req->dump_stage_dir[0]) {
-                    (void)write_f32_stage_bin(req->dump_stage_dir, "vae_rgb_f32.bin",
-                                              rgb_f32, 3u * sp_out);
-                }
-                for (size_t p = 0u; p < sp_out; p++) {
-                    final_rgb[p * 3u + 0u] = f32_to_u8_px(rgb_f32[0u * sp_out + p]);
-                    final_rgb[p * 3u + 1u] = f32_to_u8_px(rgb_f32[1u * sp_out + p]);
-                    final_rgb[p * 3u + 2u] = f32_to_u8_px(rgb_f32[2u * sp_out + p]);
-                }
-            }
-            free(rgb_f32);
         }
     } else {
         float *lat_hwc = (float *)malloc(n_lat_el * sizeof(float));

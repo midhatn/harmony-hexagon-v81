@@ -720,6 +720,175 @@ void q4_img_vae_bpb_cfg_default(q4_img_vae_bpb_cfg_t *cfg,
     cfg->cosine_feather = false; /* Exact parity with linear feathering by default */
 }
 
+static uint64_t bpb_u64_mul_sat(uint64_t a, uint64_t b) {
+    if (a == 0ULL || b == 0ULL) return 0ULL;
+    if (a > UINT64_MAX / b) return UINT64_MAX;
+    return a * b;
+}
+
+static uint64_t bpb_u64_add_sat(uint64_t a, uint64_t b) {
+    if (a > UINT64_MAX - b) return UINT64_MAX;
+    return a + b;
+}
+
+uint64_t q4_img_flux2_vae_est_peak_bytes(uint32_t w_px,
+                                         uint32_t h_px,
+                                         uint32_t c0,
+                                         uint32_t c1,
+                                         uint32_t c2,
+                                         uint32_t c3,
+                                         bool gpu_opencl) {
+    if (w_px == 0u || h_px == 0u) return 0ULL;
+    const uint64_t ch0 = (c0 > 0u) ? (uint64_t)c0 : 128ULL;
+    const uint64_t ch1 = (c1 > 0u) ? (uint64_t)c1 : 256ULL;
+    const uint64_t ch2 = (c2 > 0u) ? (uint64_t)c2 : 512ULL;
+    const uint64_t ch3 = (c3 > 0u) ? (uint64_t)c3 : 512ULL;
+
+    const uint64_t w0  = ((uint64_t)w_px + 7ULL) / 8ULL;
+    const uint64_t h0  = ((uint64_t)h_px + 7ULL) / 8ULL;
+    const uint64_t sp0 = bpb_u64_mul_sat(w0, h0);
+
+    const uint64_t sp4  = bpb_u64_mul_sat(sp0, 4ULL);
+    const uint64_t sp16 = bpb_u64_mul_sat(sp0, 16ULL);
+    const uint64_t sp64 = bpb_u64_mul_sat(sp0, 64ULL);
+
+    const uint64_t cands[8] = {
+        bpb_u64_mul_sat(ch3, sp0),
+        bpb_u64_mul_sat(ch2, sp4),
+        bpb_u64_mul_sat(ch1, sp16),
+        bpb_u64_mul_sat(ch0, sp64),
+        bpb_u64_mul_sat(ch3, sp4),
+        bpb_u64_mul_sat(ch2, sp16),
+        bpb_u64_mul_sat(ch1, sp64),
+        bpb_u64_mul_sat(bpb_u64_mul_sat(3ULL, ch3), sp0)
+    };
+    uint64_t peak_el = cands[0];
+    for (int i = 1; i < 8; i++) {
+        if (cands[i] > peak_el) peak_el = cands[i];
+    }
+
+    /* OpenCL decoder keeps 3x FP32 (cur, nxt, tmp_f32) + 1x FP16 (tmp_f16) = 14 B/elem;
+     * CPU/Hexagon decoder keeps 2x FP32 + conv2d/upsample staging ~= 10 B/elem. */
+    const uint64_t act_bpe  = gpu_opencl ? 14ULL : 10ULL;
+    const uint64_t act_b    = bpb_u64_mul_sat(peak_el, act_bpe);
+    const uint64_t rgb_b    = bpb_u64_mul_sat(bpb_u64_mul_sat((uint64_t)w_px, (uint64_t)h_px),
+                                              3ULL * (uint64_t)sizeof(float));
+    /* Loaded BF16/FP16 VAE weights (~169 MiB) + OpenCL/host allocator overhead. */
+    const uint64_t base_w_b = 192ULL * 1024ULL * 1024ULL;
+    return bpb_u64_add_sat(bpb_u64_add_sat(act_b, rgb_b), base_w_b);
+}
+
+static uint32_t bpb_overlap_for_tile(uint32_t tile_px) {
+    if (tile_px >= 512u) return 64u;
+    if (tile_px >= 384u) return 48u;
+    return 32u;
+}
+
+void q4_img_flux2_vae_plan_decode_live(uint32_t dec_w,
+                                       uint32_t dec_h,
+                                       uint32_t c0,
+                                       uint32_t c1,
+                                       uint32_t c2,
+                                       uint32_t c3,
+                                       bool gpu_opencl,
+                                       uint64_t live_avail_bytes,
+                                       bool low_ram_device,
+                                       bool force_bpb,
+                                       uint32_t req_tile_px,
+                                       q4_img_flux2_decode_plan_t *out_plan) {
+    if (!out_plan) return;
+    memset(out_plan, 0, sizeof(*out_plan));
+    if (dec_w == 0u || dec_h == 0u) return;
+
+    const uint64_t k_os_floor = 1024ULL * 1024ULL * 1024ULL; /* 1.0 GiB Android LMKD reserve */
+    const uint64_t full_peak  = q4_img_flux2_vae_est_peak_bytes(dec_w, dec_h, c0, c1, c2, c3,
+                                                                gpu_opencl);
+    const uint32_t max_side   = (dec_w > dec_h) ? dec_w : dec_h;
+    const bool     can_tile   = (dec_w > 256u || dec_h > 256u);
+
+    out_plan->full_est_peak_bytes    = full_peak;
+    out_plan->planned_est_peak_bytes = full_peak;
+    out_plan->live_avail_bytes       = live_avail_bytes;
+    out_plan->reserve_floor_bytes    = k_os_floor;
+
+    const bool has_req_tile = (req_tile_px >= 64u && req_tile_px <= 1024u);
+
+    if (live_avail_bytes == 0ULL) {
+        /* Non-Linux or unreadable /proc/meminfo: preserve exact legacy heuristic. */
+        const bool want_bpb = force_bpb || (low_ram_device && (dec_w > 512u || dec_h > 512u));
+        out_plan->use_blend_per_batch = want_bpb;
+        if (want_bpb) {
+            const uint32_t tpx = has_req_tile ? req_tile_px : ((max_side >= 768u) ? 512u : 256u);
+            const uint32_t tw  = (tpx < dec_w) ? tpx : dec_w;
+            const uint32_t th  = (tpx < dec_h) ? tpx : dec_h;
+            out_plan->tile_px    = tpx;
+            out_plan->overlap_px = bpb_overlap_for_tile(tpx);
+            out_plan->planned_est_peak_bytes =
+                q4_img_flux2_vae_est_peak_bytes(tw, th, c0, c1, c2, c3, gpu_opencl);
+        }
+        return;
+    }
+
+    const uint64_t usable_b = (live_avail_bytes > k_os_floor)
+                            ? (live_avail_bytes - k_os_floor)
+                            : 0ULL;
+    const bool need_bpb_for_mem = can_tile && (full_peak > usable_b);
+    const bool want_bpb = force_bpb || need_bpb_for_mem ||
+                          (low_ram_device && (dec_w > 512u || dec_h > 512u));
+
+    out_plan->use_blend_per_batch = want_bpb;
+    if (!want_bpb) return;
+
+    if (has_req_tile) {
+        const uint32_t tw = (req_tile_px < dec_w) ? req_tile_px : dec_w;
+        const uint32_t th = (req_tile_px < dec_h) ? req_tile_px : dec_h;
+        const uint64_t tile_b  = q4_img_flux2_vae_est_peak_bytes(tw, th, c0, c1, c2, c3, gpu_opencl);
+        const uint64_t strip_b = bpb_u64_mul_sat(bpb_u64_mul_sat((uint64_t)th, (uint64_t)dec_w),
+                                                 4ULL * (uint64_t)sizeof(float));
+        out_plan->tile_px                = req_tile_px;
+        out_plan->overlap_px             = bpb_overlap_for_tile(req_tile_px);
+        out_plan->planned_est_peak_bytes = bpb_u64_add_sat(tile_b, strip_b);
+        return;
+    }
+
+    /* Automatic tile selection from live MemAvailable: choose the largest candidate
+     * tile strictly smaller than max_side (or 256 if force_bpb on <= 256px) whose
+     * activation + rolling-strip footprint fits within usable_b; fall back to 256px. */
+    static const uint32_t k_cands[3] = { 512u, 384u, 256u };
+    uint32_t chosen_tpx = 256u;
+    uint64_t chosen_est = 0ULL;
+    bool     found_fit  = false;
+    for (int i = 0; i < 3; i++) {
+        const uint32_t tpx = k_cands[i];
+        if (tpx >= max_side && tpx > 256u) continue;
+        const uint32_t tw = (tpx < dec_w) ? tpx : dec_w;
+        const uint32_t th = (tpx < dec_h) ? tpx : dec_h;
+        const uint64_t tile_b  = q4_img_flux2_vae_est_peak_bytes(tw, th, c0, c1, c2, c3, gpu_opencl);
+        const uint64_t strip_b = bpb_u64_mul_sat(bpb_u64_mul_sat((uint64_t)th, (uint64_t)dec_w),
+                                                 4ULL * (uint64_t)sizeof(float));
+        const uint64_t tot_b   = bpb_u64_add_sat(tile_b, strip_b);
+        chosen_tpx = tpx;
+        chosen_est = tot_b;
+        if (tot_b <= usable_b) {
+            found_fit = true;
+            break;
+        }
+    }
+    if (!found_fit) {
+        const uint32_t tw = (256u < dec_w) ? 256u : dec_w;
+        const uint32_t th = (256u < dec_h) ? 256u : dec_h;
+        const uint64_t tile_b  = q4_img_flux2_vae_est_peak_bytes(tw, th, c0, c1, c2, c3, gpu_opencl);
+        const uint64_t strip_b = bpb_u64_mul_sat(bpb_u64_mul_sat((uint64_t)th, (uint64_t)dec_w),
+                                                 4ULL * (uint64_t)sizeof(float));
+        chosen_tpx = 256u;
+        chosen_est = bpb_u64_add_sat(tile_b, strip_b);
+    }
+
+    out_plan->tile_px                = chosen_tpx;
+    out_plan->overlap_px             = bpb_overlap_for_tile(chosen_tpx);
+    out_plan->planned_est_peak_bytes = chosen_est;
+}
+
 static uint32_t bpb_count_tiles_1d(uint32_t total_lat, uint32_t tile_lat, uint32_t stride_lat) {
     if (total_lat <= tile_lat) return 1u;
     uint32_t cnt = 0u;

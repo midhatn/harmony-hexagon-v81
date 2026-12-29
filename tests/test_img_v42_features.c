@@ -1808,6 +1808,119 @@ static void test_flux2_vae_encoder_and_patchify(void) {
     (void)unlink(deconly_path);
 }
 
+static void test_flux2_live_ram_vae_decode_planner(void) {
+    printf("[TEST 8] FLUX.2 Stage-3 Live Free-RAM VAE Decode Planner (512->384->256 Auto-Tiling)\n");
+
+    const uint64_t MiB = 1024ULL * 1024ULL;
+    const uint64_t GiB = 1024ULL * MiB;
+
+    /* 8a. Analytical peak bytes for full AutoencoderKLFlux2 [128,256,512,512] OpenCL vs CPU */
+    const uint64_t gpu_1024 = q4_img_flux2_vae_est_peak_bytes(1024u, 1024u, 128u, 256u, 512u, 512u, true);
+    const uint64_t gpu_512  = q4_img_flux2_vae_est_peak_bytes(512u,  512u,  128u, 256u, 512u, 512u, true);
+    const uint64_t gpu_384  = q4_img_flux2_vae_est_peak_bytes(384u,  384u,  128u, 256u, 512u, 512u, true);
+    const uint64_t gpu_256  = q4_img_flux2_vae_est_peak_bytes(256u,  256u,  128u, 256u, 512u, 512u, true);
+    const uint64_t cpu_1024 = q4_img_flux2_vae_est_peak_bytes(1024u, 1024u, 128u, 256u, 512u, 512u, false);
+    const uint64_t sm_1024  = q4_img_flux2_vae_est_peak_bytes(1024u, 1024u, 96u,  192u, 384u, 384u, true);
+
+    CHECK(gpu_1024 == 3788ULL * MiB, "VAE-Plan: 1024x1024 OpenCL peak == 3788 MiB (3.70 GiB)");
+    CHECK(gpu_512  == 1091ULL * MiB, "VAE-Plan: 512x512 OpenCL peak == 1091 MiB");
+    CHECK(gpu_384 > 690ULL * MiB && gpu_384 < 710ULL * MiB, "VAE-Plan: 384x384 OpenCL peak ~= 698 MiB");
+    CHECK(gpu_256 > 415ULL * MiB && gpu_256 < 420ULL * MiB, "VAE-Plan: 256x256 OpenCL peak ~= 417 MiB");
+    CHECK(cpu_1024 < gpu_1024 && cpu_1024 > 2700ULL * MiB, "VAE-Plan: 1024x1024 CPU peak < OpenCL peak and > 2.7 GiB");
+    CHECK(sm_1024 < gpu_1024 && sm_1024 == 2892ULL * MiB, "VAE-Plan: small-decoder [96,192,384,384] estimates exact 2892 MiB");
+
+    /* Overflow-safe saturation on adversarial extreme dimensions */
+    CHECK(q4_img_flux2_vae_est_peak_bytes(0u, 512u, 128u, 256u, 512u, 512u, true) == 0ULL &&
+          q4_img_flux2_vae_est_peak_bytes(UINT32_MAX, UINT32_MAX, 128u, 256u, 512u, 512u, true) == UINT64_MAX,
+          "VAE-Plan: zero dims return 0 and extreme UINT32_MAX dims saturate cleanly without UB");
+
+    /* 8b. Roomy 16 GB phone (8 GiB free): 1024x1024 runs untiled (0 overhead on flagship!) */
+    q4_img_flux2_decode_plan_t p;
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 8ULL * GiB, false, false, 0u, &p);
+    CHECK(!p.use_blend_per_batch && p.planned_est_peak_bytes == gpu_1024,
+          "VAE-Plan: roomy 16 GB (8 GiB avail) @ 1024px stays untiled for max speed");
+
+    /* 8c. Busy 12 GB / 16 GB phone (4.6 GiB free, low_ram_device == false!):
+     * previously ran untiled 3.70 GiB -> LMKD/OOM; now auto-engages 512px blend_per_batch! */
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 4600ULL * MiB, false, false, 0u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 512u && p.overlap_px == 64u,
+          "VAE-Plan: busy 12/16 GB (4.6 GiB avail) @ 1024px auto-engages 512px blend_per_batch");
+
+    /* 8d. Busy 12/16 GB (4.6 GiB avail) with small-decoder [96,192,384,384] (2.82 GiB < 3.6 GiB usable) stays untiled! */
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 96u, 192u, 384u, 384u,
+                                      true, 4600ULL * MiB, false, false, 0u, &p);
+    CHECK(!p.use_blend_per_batch,
+          "VAE-Plan: small-decoder [96,192,384,384] stays untiled at 4.6 GiB avail");
+
+    /* 8e. 8 GB phone (2.0 GiB avail) @ 1024px: 512px tile (1091 MiB) > 1024 MiB usable -> steps down to 384px! */
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 2ULL * GiB, true, false, 0u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 384u && p.overlap_px == 48u &&
+          p.planned_est_peak_bytes <= (2ULL * GiB - p.reserve_floor_bytes),
+          "VAE-Plan: 8 GB (2.0 GiB avail) @ 1024px steps down 512 -> 384px tile");
+
+    /* 8f. Tight 8 GB phone (1.4 GiB avail) @ 1024px & 512px: steps down to 256px tile (~417 MiB)! */
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 1400ULL * MiB, true, false, 0u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 256u && p.overlap_px == 32u,
+          "VAE-Plan: tight 8 GB (1.4 GiB avail) @ 1024px steps down to 256px tile");
+
+    q4_img_flux2_vae_plan_decode_live(512u, 512u, 128u, 256u, 512u, 512u,
+                                      true, 1600ULL * MiB, true, false, 0u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 256u && p.overlap_px == 32u,
+          "VAE-Plan: tight 8 GB (1.6 GiB avail) @ 512px auto-tiles with 256px (previously untiled 1091 MiB!)");
+
+    /* 8g. Small 256x256 frame stays untiled even under tight RAM unless force_bpb == true */
+    q4_img_flux2_vae_plan_decode_live(256u, 256u, 128u, 256u, 512u, 512u,
+                                      true, 1200ULL * MiB, true, false, 0u, &p);
+    CHECK(!p.use_blend_per_batch,
+          "VAE-Plan: 256x256 frame stays untiled without force_bpb");
+
+    /* 8h. Explicit req_tile_px override honored + live_avail == 0 preserves legacy behavior */
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 1400ULL * MiB, true, true, 512u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 512u && p.overlap_px == 64u,
+          "VAE-Plan: explicit req_tile_px=512 override honored");
+
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 0ULL, true, false, 0u, &p);
+    CHECK(p.use_blend_per_batch && p.tile_px == 512u && p.overlap_px == 64u,
+          "VAE-Plan: live_avail=0 preserves exact legacy low-RAM heuristic");
+
+    q4_img_flux2_vae_plan_decode_live(1024u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 0ULL, false, false, 0u, &p);
+    CHECK(!p.use_blend_per_batch,
+          "VAE-Plan: live_avail=0 + non-low-RAM preserves exact legacy untiled default");
+
+    q4_img_flux2_vae_plan_decode_live(0u, 1024u, 128u, 256u, 512u, 512u,
+                                      true, 1024ULL * MiB, true, true, 0u, &p);
+    CHECK(!p.use_blend_per_batch && p.full_est_peak_bytes == 0ULL && p.tile_px == 0u,
+          "VAE-Plan: zero dimensions fail closed with zeroed plan");
+
+    /* 8i. CL_DEVICE_MAX_MEM_ALLOC_SIZE & CL_DEVICE_GLOBAL_MEM_SIZE pre-check (Adreno 840 / mid-tier) */
+    CHECK(!q4_img_ocl_alloc_within_limits(0ULL, 1024ULL, 1385ULL * MiB, 8ULL * GiB) &&
+          !q4_img_ocl_alloc_within_limits(1024ULL, 0ULL, 1385ULL * MiB, 8ULL * GiB),
+          "VAE-OCL: zero buffer size rejected fail-closed");
+    /* Adreno 840 (1385 MiB max_alloc, 12 GiB global): 1024px single buf 1024 MiB fits, 1536px 2304 MiB rejected */
+    CHECK(q4_img_ocl_alloc_within_limits(1024ULL * MiB, 3584ULL * MiB, 1385ULL * MiB, 12ULL * GiB),
+          "VAE-OCL: Adreno 840 (1385 MiB max_alloc, 12 GiB global) allows 1024px (1024 MiB buf / 3584 MiB total)");
+    CHECK(!q4_img_ocl_alloc_within_limits(2304ULL * MiB, 8064ULL * MiB, 1385ULL * MiB, 12ULL * GiB),
+          "VAE-OCL: Adreno 840 rejects single buf > 1385 MiB CL_DEVICE_MAX_MEM_ALLOC_SIZE");
+    /* Mid-tier Adreno (512 MiB max_alloc, 6 GiB global): 1024px untiled rejected -> 256px tile (64 MiB/224 MiB) fits! */
+    CHECK(!q4_img_ocl_alloc_within_limits(1024ULL * MiB, 3584ULL * MiB, 512ULL * MiB, 6ULL * GiB) &&
+          q4_img_ocl_alloc_within_limits(64ULL * MiB, 224ULL * MiB, 512ULL * MiB, 6ULL * GiB),
+          "VAE-OCL: mid-tier Adreno (512 MiB max_alloc) rejects untiled 1024px and accepts 256px tile");
+    /* Global-mem 87.5% ceiling guard: 4 GiB global -> 3.5 GiB usable -> 3584 MiB (3.50 GiB) passes, 3585 MiB rejected */
+    CHECK(q4_img_ocl_alloc_within_limits(1024ULL * MiB, 3584ULL * MiB, 0ULL, 4ULL * GiB) &&
+          !q4_img_ocl_alloc_within_limits(1024ULL * MiB, 3585ULL * MiB, 0ULL, 4ULL * GiB),
+          "VAE-OCL: CL_DEVICE_GLOBAL_MEM_SIZE 87.5% ceiling enforced cleanly");
+    /* Unknown limits (0, 0) pass non-zero allocations */
+    CHECK(q4_img_ocl_alloc_within_limits(1024ULL * MiB, 3584ULL * MiB, 0ULL, 0ULL),
+          "VAE-OCL: zero/unknown device limits preserve fallback pass-through");
+}
+
 int main(void) {
     printf("========================================================================\n");
     printf("Harmony v4.2 FLUX.2 Mobile Image Studio Clean-Room Unit & Parity Suite\n");
@@ -1820,6 +1933,7 @@ int main(void) {
     test_negative_boundaries();
     test_env_override_contract();
     test_flux2_vae_encoder_and_patchify();
+    test_flux2_live_ram_vae_decode_planner();
 
     printf("========================================================================\n");
     printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
