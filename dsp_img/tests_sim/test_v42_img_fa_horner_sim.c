@@ -380,7 +380,7 @@ static int run_tail_and_4t_case(q4_img_session_t *sess, const char *name,
     int rc_r = q4_img_attn_run(sess, &p);
 
     p.o_va = (uint64_t)(uintptr_t)O_hmx;
-    p.flags = use_sage ? (1u << 1) : 0u; /* IMG_ATTN_FLAG_SAGE_INT8_QK */
+    p.flags = use_sage ? IMG_ATTN_FLAG_SAGE_INT8_QK : 0u;
     unsigned long long c0 = hexagon_sim_read_pcycles();
     int rc_h = q4_img_attn_run(sess, &p);
     unsigned long long cyc = hexagon_sim_read_pcycles() - c0;
