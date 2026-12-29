@@ -280,7 +280,7 @@ jobs:
   dsp-golden-host:
     name: DSP Golden Reference Unit Suite (test_golden_host)
     needs: [changes, dsp-golden-shard]
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -288,14 +288,19 @@ jobs:
     steps:
       - name: Verify DSP golden shards result (fail-closed)
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RES: ${{ needs.changes.result }}
           RUN_DSP: ${{ needs.changes.outputs.run_dsp }}
           SHARD_RES: ${{ needs.dsp-golden-shard.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RES} run_dsp=${RUN_DSP} dsp-golden-shard=${SHARD_RES}"
+          echo "event=${EVENT_NAME} changes=${CHANGES_RES} run_dsp=${RUN_DSP} dsp-golden-shard=${SHARD_RES}"
           if [[ "${CHANGES_RES}" != "success" ]]; then
             echo "FAIL: changes classification job did not succeed (${CHANGES_RES})" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" != "pull_request" && "${RUN_DSP}" != "true" ]]; then
+            echo "FAIL: non-PR event (${EVENT_NAME}) must not skip DSP golden suite (run_dsp=${RUN_DSP})" >&2
             exit 1
           fi
           if [[ "${RUN_DSP}" == "true" ]]; then
@@ -568,7 +573,7 @@ jobs:
       - c11-multimodal-units
       - eg-b12-formal-contracts
       - clang-static-analyzer
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -576,6 +581,7 @@ jobs:
     steps:
       - name: Verify all Host C11 pillars, formal contracts & static analyzer shards (fail-closed)
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RES: ${{ needs.changes.result }}
           RUN_HOST: ${{ needs.changes.outputs.run_host }}
           LLM_RES: ${{ needs.c11-llm-units.result }}
@@ -584,9 +590,13 @@ jobs:
           S3_RES: ${{ needs.clang-static-analyzer.result }}
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RES} run_host=${RUN_HOST} llm=${LLM_RES} mm=${MM_RES} s1=${S1_RES} s3=${S3_RES}"
+          echo "event=${EVENT_NAME} changes=${CHANGES_RES} run_host=${RUN_HOST} llm=${LLM_RES} mm=${MM_RES} s1=${S1_RES} s3=${S3_RES}"
           if [[ "${CHANGES_RES}" != "success" ]]; then
             echo "FAIL: changes classification job did not succeed (${CHANGES_RES})" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" != "pull_request" && "${RUN_HOST}" != "true" ]]; then
+            echo "FAIL: non-PR event (${EVENT_NAME}) must not skip Host C11 suites (run_host=${RUN_HOST})" >&2
             exit 1
           fi
           if [[ "${RUN_HOST}" == "true" ]]; then
@@ -614,7 +624,7 @@ jobs:
   hw-quant-python:
     name: Python hw_quant Unit Suites (audio, dflash2, image, ocr, reflex, v6, v7, video)
     needs: [changes]
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -622,12 +632,17 @@ jobs:
     steps:
       - name: Verify path classifier succeeded
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RES: ${{ needs.changes.result }}
           RUN_HWQ: ${{ needs.changes.outputs.run_hw_quant }}
         run: |
           set -euo pipefail
           if [[ "${CHANGES_RES}" != "success" ]]; then
             echo "FAIL: changes job result=${CHANGES_RES}" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" != "pull_request" && "${RUN_HWQ}" != "true" ]]; then
+            echo "FAIL: non-PR event (${EVENT_NAME}) must not skip Python hw_quant suites (run_hw_quant=${RUN_HWQ})" >&2
             exit 1
           fi
           if [[ "${RUN_HWQ}" != "true" ]]; then
